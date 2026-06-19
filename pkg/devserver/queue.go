@@ -220,9 +220,7 @@ func newQueueManagers(p queueManagersParams) (queueManagers, error) {
 		RateLimiter: ratelimit.New(p.Context, p.Clients.unsharded, "{ratelimit}:"),
 		Batcher:     batch.NewRedisBatchManager(p.Sharded.Batch(), p.Queue, batchOpts...),
 		Debouncer:   debouncer,
-		Croner: cron.NewManager(p.Shard, p.Queue, p.Log, cron.WithSplitCronPartitionByWorkspace(func(_ context.Context, _ uuid.UUID) bool {
-			return true
-		})),
-		Singleton: singleton.New(p.Context, p.Registry),
+		Croner:      cron.NewManager(p.Shard, p.Queue, p.Log),
+		Singleton:   singleton.New(p.Context, p.Registry),
 	}, nil
 }
