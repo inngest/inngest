@@ -224,6 +224,7 @@ func (p apiParams) addV1Routes(r chi.Router, core *coreapi.CoreAPI, authMiddlewa
 		TracerProvider:         p.TracerProvider,
 		SyncLifecycleListeners: p.DualWrite.listeners,
 		State:                  p.RunService,
+		LoopStore:              loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 		RealtimeJWTSecret:      consts.DevServerRealtimeJWTSecret,
 
 		CheckpointOpts: apiv1.CheckpointAPIOpts{

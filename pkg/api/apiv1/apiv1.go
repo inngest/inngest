@@ -14,6 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
+	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/state/v2"
@@ -85,6 +86,9 @@ type Opts struct {
 	EventPublisher event.Publisher
 	// TracerProvider is used to create spans within the APIv1 endpoints and allows the checkpointing API to write traces.
 	TracerProvider tracing.TracerProvider
+	// LoopStore reads loop instances.  the loop state route answers 501
+	// without it.
+	LoopStore loops.Store
 	// State allows loading and mutating state from various checkpointing APIs.
 	State state.RunService
 
@@ -224,6 +228,7 @@ func (a *router) setup() {
 			r.Post("/runs/{runID}/metadata", a.addRunMetadata)
 
 			r.Get("/apps/{appName}/functions", a.GetAppFunctions) // Returns an app and all of its functions.
+			r.Get("/apps/{appName}/functions/{fnSlug}/loop", a.getLoopState)
 
 			r.Post("/cancellations", a.createCancellation)
 			r.Get("/cancellations", a.getCancellations)
