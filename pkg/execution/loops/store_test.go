@@ -830,6 +830,24 @@ func TestInputFromEvent(t *testing.T) {
 			},
 			wantMsg: "has no wake id",
 		},
+		{
+			name: "inbox reads the key, the inbox id, and the loop id from data",
+			evt:  NewInboxEvent("user-1", "orders", loopID).Map(),
+			want: Input{
+				Kind:   InputSubscription,
+				Key:    "user-1",
+				ID:     "orders",
+				LoopID: loopID,
+			},
+		},
+		{
+			name: "inbox without an id",
+			evt: map[string]any{
+				"name": EventInbox,
+				"data": map[string]any{"key": "user-1"},
+			},
+			wantMsg: "has no inbox id",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

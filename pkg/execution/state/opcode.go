@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/util/gateway"
 	"github.com/inngest/inngest/pkg/util/interval"
 	"github.com/inngest/inngest/pkg/util/strtimeout"
+	"github.com/oklog/ulid/v2"
 	"github.com/xhit/go-str2duration/v2"
 )
 
@@ -617,6 +618,10 @@ type LoopReturn struct {
 	End         bool            `json:"end"`
 	Subscribe   []LoopSubscribe `json:"subscribe,omitempty"`
 	Unsubscribe []string        `json:"unsubscribe,omitempty"`
+	// Read has the ids of the events the run read, by inbox id.  the ids are
+	// the ones the run was given in its inbox step.  the commit removes those
+	// events from the inbox, and an id that is not in the inbox is ignored.
+	Read map[string][]ulid.ULID `json:"read,omitempty"`
 }
 
 // LoopWake starts a new run of the loop after the given duration.

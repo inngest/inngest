@@ -6,6 +6,7 @@ package loops
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,15 @@ const (
 	ReturnStepID = "inngest.loop.return"
 )
 
+// InboxStepID is the step id under which the first SDK request of a run
+// saves the unread events of each inbox.  the SDK reads the inboxes from
+// this step, so every request of the run sees the same events.  it is
+// sha1("inngest.loop.inbox") as hex, which is how the SDK hashes a step id.
+var InboxStepID = func() string {
+	sum := sha1.Sum([]byte("inngest.loop.inbox"))
+	return hex.EncodeToString(sum[:])
+}()
+
 // input kinds say why a run was started.  the executor derives one from
 // the run's first event on every request and the SDK receives it in the
 // loop request block.  nothing about the loop is stored on the run.
@@ -54,12 +64,13 @@ const (
 	InputTick         = "tick"
 )
 
-// internal event names that start a tick run and a wake run.  the event
-// data contains the loop key and the loop id of the record, and for a
-// wake the wake id.
+// internal event names that start a tick run, a wake run, and an inbox run.
+// the event data contains the loop key and the loop id of the record, and
+// for a wake the wake id and for an inbox the inbox id.
 const (
-	EventTick = "inngest/loop.tick"
-	EventWake = "inngest/loop.wake"
+	EventTick  = "inngest/loop.tick"
+	EventWake  = "inngest/loop.wake"
+	EventInbox = "inngest/loop.inbox"
 )
 
 // Input names the loop instance a run belongs to and the input that
@@ -98,6 +109,17 @@ func NewWakeEvent(key LoopKey, wakeID string, loopID ulid.ULID) event.Event {
 	})
 }
 
+// NewInboxEvent returns the event that starts a run for key after an event
+// went into the inbox with the given id.  loopID is the LoopID of the record
+// that owns the inbox.
+func NewInboxEvent(key LoopKey, inboxID string, loopID ulid.ULID) event.Event {
+	return newLoopEvent(EventInbox, map[string]any{
+		"key":     key,
+		"id":      inboxID,
+		"loop_id": loopID.String(),
+	})
+}
+
 func newLoopEvent(name string, data map[string]any) event.Event {
 	return event.Event{
 		ID:        ulid.MustNew(ulid.Now(), rand.Reader).String(),
@@ -108,15 +130,16 @@ func newLoopEvent(name string, data map[string]any) event.Event {
 }
 
 // InputFromEvent derives the input from the event map of a run's first
-// event.  a tick event and a wake event carry the key, the loop id, and the
-// wake id in their data.  any other event is a trigger, and the key comes
-// from the loop key expression.  a tick or a wake event with no valid
-// loop id gives a zero LoopID.  every record has a non-zero loop id, so
-// that input matches no record and the executor drops it.
+// event.  a tick, a wake, and an inbox event carry the key and the loop id
+// in their data, and a wake or an inbox event also carries its id.  any other
+// event is a trigger, and the key comes from the loop key expression.  a tick,
+// a wake, or an inbox event with no valid loop id gives a zero LoopID.  every
+// record has a non-zero loop id, so that input matches no record and the
+// executor drops it.
 func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) (Input, error) {
 	name, _ := evt["name"].(string)
 	switch name {
-	case EventTick, EventWake:
+	case EventTick, EventWake, EventInbox:
 	default:
 		key, err := EvaluateKey(ctx, loop.Key, evt)
 		if err != nil {
@@ -142,12 +165,20 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 			in.LoopID = loopID
 		}
 	}
-	if name == EventWake {
+	idName := ""
+	switch name {
+	case EventWake:
 		in.Kind = InputWake
-		in.ID, _ = data["id"].(string)
-		if in.ID == "" {
-			return Input{}, fmt.Errorf("loop: event %s has no wake id", name)
-		}
+		idName = "wake id"
+	case EventInbox:
+		in.Kind = InputSubscription
+		idName = "inbox id"
+	default:
+		return in, nil
+	}
+	in.ID, _ = data["id"].(string)
+	if in.ID == "" {
+		return Input{}, fmt.Errorf("loop: event %s has no %s", name, idName)
 	}
 	return in, nil
 }

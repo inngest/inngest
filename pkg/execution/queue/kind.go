@@ -22,4 +22,5 @@ const (
 	KindLoopWake        = "loop-wake"         // a loop wake timer.  the payload is PayloadLoop.
 	KindLoopTick        = "loop-tick"         // a loop tick timer.  the payload is PayloadLoop.
 	KindLoopExpire      = "loop-expire"       // expires and cleans up a loop instance.  the payload is PayloadLoop.
+	KindLoopInbox       = "loop-inbox"        // starts a loop run after an event goes into an inbox.  the payload is PayloadLoop.
 )

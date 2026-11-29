@@ -272,7 +272,7 @@ func (s *Service) Run(ctx context.Context) error {
 			// Function pausing and unpausing is not implemented in the dev server.
 		case queue.KindJobPromote:
 			err = s.handleJobPromote(ctx, item)
-		case queue.KindLoopTick, queue.KindLoopWake:
+		case queue.KindLoopTick, queue.KindLoopWake, queue.KindLoopInbox:
 			err = s.handleLoopInput(ctx, item)
 		case queue.KindLoopExpire:
 			err = s.handleLoopExpire(ctx, item)
@@ -1161,15 +1161,15 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 	return err
 }
 
-// handleLoopInput starts one run for a tick or a wake item.  the run's
-// first event is the tick or wake event, which carries the key, the loop id
-// of the loop record, and the wake id, so the executor derives the input
-// from it like any other run.  the event is published to the event stream
+// handleLoopInput starts one run for a tick, a wake, or an inbox item.  the
+// run's first event is the tick, wake, or inbox event, which carries the key,
+// the loop id of the loop record, and the wake id or the inbox id, so the
+// executor derives the input from it like any other run.  the event is published to the event stream
 // the way a cron event is, so the dashboard shows it as the run's trigger.
 // an ended instance, a missing function, and a function that is no longer a
 // loop all drop the item.  an item whose loop id is not the loop id of the
 // record in the store counts as one for an ended instance.  a skipped wake
-// is dropped.  a tick that is skipped, or that fails on its last attempt,
+// or inbox item is dropped.  a tick that is skipped, or that fails on its last attempt,
 // runs again one tick interval later.
 //
 // the event id is random, so a second run of the same item starts a second
@@ -1211,15 +1211,19 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 		evt = loops.NewTickEvent(payload.Key, payload.LoopID)
 	case loops.InputWake:
 		evt = loops.NewWakeEvent(payload.Key, payload.ID, payload.LoopID)
+	case loops.InputSubscription:
+		evt = loops.NewInboxEvent(payload.Key, payload.ID, payload.LoopID)
 	default:
 		return queue.NeverRetryError(fmt.Errorf("unexpected loop input kind %q", payload.Kind))
 	}
 	tracked := event.NewBaseTrackedEvent(evt, nil)
 
+	// the app id comes from the function, since an inbox item is enqueued from
+	// a pause, which has no app id.
 	_, _, err = s.Executor().Schedule(ctx, execution.ScheduleRequest{
 		AccountID:   item.Identifier.AccountID,
 		WorkspaceID: item.Identifier.WorkspaceID,
-		AppID:       item.Identifier.AppID,
+		AppID:       fn.AppID,
 		Function:    *conf,
 		Events:      []event.TrackedEvent{tracked},
 	})

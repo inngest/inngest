@@ -614,7 +614,7 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
-	case KindLoopWake, KindLoopTick, KindLoopExpire:
+	case KindLoopWake, KindLoopTick, KindLoopExpire, KindLoopInbox:
 		p := &PayloadLoop{}
 		if err := json.Unmarshal(payload, p); err != nil {
 			return nil, err
@@ -676,7 +676,7 @@ type PayloadLoop struct {
 	// Kind is one of the loops package input kinds.  it is empty for a
 	// KindLoopExpire item, which starts no run.
 	Kind string `json:"kind"`
-	// ID is the wake id.  it is empty for a tick.
+	// ID is the wake id or the inbox id.  it is empty for a tick.
 	ID string `json:"id,omitempty"`
 	// LoopID is the LoopID of the loop record the item was enqueued for.
 	// the item is dropped when the record in the store has another loop id,

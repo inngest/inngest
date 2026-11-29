@@ -1358,7 +1358,41 @@ func TestLoopReturnValidation(t *testing.T) {
 			want: "is not a loop",
 		},
 		{
-			name: "subscribe present",
+			name: "subscribe without an id",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								Event: "app/event",
+							},
+						},
+					}),
+				},
+			},
+			want: "loop subscription has no id",
+		},
+		{
+			name: "subscribe without an event",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID: "s1",
+							},
+						},
+					}),
+				},
+			},
+			want: "has no event",
+		},
+		{
+			name: "subscribe with a ttl",
 			driver: &loopReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					loopReturnOp(t, state.LoopReturn{
@@ -1368,12 +1402,32 @@ func TestLoopReturnValidation(t *testing.T) {
 							{
 								ID:    "s1",
 								Event: "app/event",
+								TTL:   "1h",
 							},
 						},
 					}),
 				},
 			},
-			want: "subscriptions are not supported yet",
+			want: "has a ttl, which is not supported yet",
+		},
+		{
+			name: "subscribe with an invalid if",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID:    "s1",
+								Event: "app/event",
+								If:    "async.data.n >",
+							},
+						},
+					}),
+				},
+			},
+			want: "has an invalid if expression",
 		},
 		{
 			name: "unsubscribe present",
@@ -1386,7 +1440,7 @@ func TestLoopReturnValidation(t *testing.T) {
 					}),
 				},
 			},
-			want: "subscriptions are not supported yet",
+			want: "unsubscribe is not supported yet",
 		},
 		{
 			name: "state over the cap",

@@ -238,6 +238,28 @@ func TestHandleLoopInput(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("inbox item starts a run with the inbox event", func(t *testing.T) {
+		h := newLoopHarness(t)
+		h.openAndCommit(t)
+		s, exec, _ := h.loopService(t, h.req.Function)
+
+		item := h.timerItem(t, queue.KindLoopInbox, loops.InputSubscription, "orders")
+		require.NoError(t, s.handleLoopInput(h.ctx, item))
+
+		require.Len(t, exec.reqs, 1)
+		require.Equal(t, h.req.AppID, exec.reqs[0].AppID)
+		evt := exec.reqs[0].Events[0].GetEvent()
+		require.Equal(t, loops.EventInbox, evt.Name)
+		require.Equal(t, map[string]any{
+			"key":     "user-1",
+			"id":      "orders",
+			"loop_id": h.instanceLoopID(t).String(),
+		}, evt.Data)
+		require.NotNil(t, exec.mds[0])
+		_, err := h.e.smv2.LoadMetadata(h.ctx, exec.mds[0].ID)
+		require.NoError(t, err)
+	})
+
 	t.Run("tick for an ended instance schedules nothing", func(t *testing.T) {
 		h := newLoopHarness(t)
 		s, exec, pub := h.loopService(t, h.req.Function)
