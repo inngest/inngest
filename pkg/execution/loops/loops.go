@@ -6,7 +6,6 @@ package loops
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,14 +44,15 @@ const (
 	ReturnStepID = "inngest.loop.return"
 )
 
-// InboxStepID is the step id under which the first SDK request of a run
-// saves the unread events of each inbox.  the SDK reads the inboxes from
-// this step, so every request of the run sees the same events.  it is
-// sha1("inngest.loop.inbox") as hex, which is how the SDK hashes a step id.
-var InboxStepID = func() string {
-	sum := sha1.Sum([]byte("inngest.loop.inbox"))
-	return hex.EncodeToString(sum[:])
-}()
+// InboxSnapshot is saved per run in InboxStore on the first request of a loop
+// run.  Inboxes has the ids of the unread events of each inbox at that time,
+// oldest first.  every request of the run and the inbox API give the SDK only
+// these events, so a retry sees the same events and never an event that
+// arrived later.
+type InboxSnapshot struct {
+	LoopID  ulid.ULID              `json:"loop_id"`
+	Inboxes map[string][]ulid.ULID `json:"inboxes"`
+}
 
 // input kinds say why a run was started.  the executor derives one from
 // the run's first event on every request and the SDK receives it in the

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -26,33 +25,29 @@ import (
 
 // loopInboxDriver answers request n with calls[n].  it copies the version
 // from the request's loop block into a LoopReturn, the way an SDK does, and
-// records the inbox step that each request was given.
+// records the inbox metadata that each request was given.
 type loopInboxDriver struct {
 	calls [][]*state.GeneratorOpcode
 	n     int
-	// inboxes has the inbox step of each request, or nil when the request
-	// had none.
-	inboxes []json.RawMessage
+	// inboxes has loop.Inboxes of each request, or nil when the request had
+	// none.
+	inboxes []map[string]driver.SDKLoopInbox
 }
 
 func (d *loopInboxDriver) Name() string {
 	return "http"
 }
 
-func (d *loopInboxDriver) Execute(ctx context.Context, sl sv2.StateLoader, md sv2.Metadata, _ queue.Item, _ inngest.Edge, step inngest.Step, _ int, _ int) (*state.DriverResponse, error) {
-	var saved json.RawMessage
-	if slices.Contains(md.Stack, loops.InboxStepID) {
-		steps, err := sl.LoadSteps(ctx, md.ID)
-		if err != nil {
-			return nil, err
-		}
-		saved = steps[loops.InboxStepID]
+func (d *loopInboxDriver) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2.Metadata, _ queue.Item, _ inngest.Edge, step inngest.Step, _ int, _ int) (*state.DriverResponse, error) {
+	loop := driver.LoopFromContext(ctx)
+	if loop != nil {
+		d.inboxes = append(d.inboxes, loop.Inboxes)
+	} else {
+		d.inboxes = append(d.inboxes, nil)
 	}
-	d.inboxes = append(d.inboxes, saved)
 
 	ops := d.calls[d.n]
 	d.n++
-	loop := driver.LoopFromContext(ctx)
 	for i, op := range ops {
 		if op.Op != enums.OpcodeLoopReturn || loop == nil {
 			continue
@@ -142,7 +137,7 @@ func (h *loopHarness) subscribeOrders(t *testing.T) ulid.ULID {
 	_, resp, err := h.runInbox(t, d, nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
-	require.Equal(t, []json.RawMessage{nil}, d.inboxes)
+	require.Equal(t, []map[string]driver.SDKLoopInbox{nil}, d.inboxes)
 	return h.instanceLoopID(t)
 }
 
@@ -196,18 +191,14 @@ func (h *loopHarness) pauseOf(sub loops.Subscription) (*state.Pause, error) {
 	}, sub.PauseID)
 }
 
-// pushOrder pushes one event with data n to the test inbox and returns it as
-// the inbox step has it.
-func (h *loopHarness) pushOrder(t *testing.T, loopID ulid.ULID, n int) loopInboxEvent {
+// pushOrder pushes one event with data n to the test inbox and returns it.
+func (h *loopHarness) pushOrder(t *testing.T, loopID ulid.ULID, n int) loops.InboxEvent {
 	t.Helper()
-	ev := loopInboxEvent{
+	ev := loops.InboxEvent{
 		ID:    ulid.Make(),
 		Event: json.RawMessage(fmt.Sprintf(`{"name":%q,"data":{"n":%d}}`, testInboxEvent, n)),
 	}
-	require.NoError(t, h.e.loopInbox.Push(h.ctx, h.ordersInbox(loopID), loops.InboxEvent{
-		ID:    ev.ID,
-		Event: ev.Event,
-	}))
+	require.NoError(t, h.e.loopInbox.Push(h.ctx, h.ordersInbox(loopID), ev))
 	return ev
 }
 
@@ -301,19 +292,14 @@ func TestLoopInboxRead(t *testing.T) {
 	loopID := h.subscribeOrders(t)
 	first := h.pushOrder(t, loopID, 1)
 	second := h.pushOrder(t, loopID, 2)
-	want, err := json.Marshal(loopInboxesStep{
-		Data: map[string][]loopInboxEvent{
-			testInbox: {
-				first,
-				second,
-			},
-		},
-	})
-	require.NoError(t, err)
+	wantMeta := map[string]driver.SDKLoopInbox{
+		testInbox: {Count: 2},
+	}
 
 	// the first request runs a step.  an event that arrives before the
-	// second request is not in the second request's inbox step, so both
-	// requests see the same events.
+	// second request is not in the second request's watermark, so both
+	// requests see the same count without copying event payloads into run
+	// state.
 	d := &loopInboxDriver{
 		calls: [][]*state.GeneratorOpcode{
 			{
@@ -339,15 +325,34 @@ func TestLoopInboxRead(t *testing.T) {
 	id, resp, err := h.runInbox(t, d, h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
+
+	// InboxStore holds the per-run snapshot (not run state actions/stack).
+	tenant := h.loopID("user-1").Tenant
+	savedSnap, err := h.e.loopInbox.LoadSnapshot(h.ctx, tenant, id.RunID)
+	require.NoError(t, err)
+	require.Equal(t, loops.InboxSnapshot{
+		LoopID: loopID,
+		Inboxes: map[string][]ulid.ULID{
+			testInbox: {
+				first.ID,
+				second.ID,
+			},
+		},
+	}, savedSnap)
+
 	h.pushOrder(t, loopID, 3)
 	resp, err = h.executeEdge(t, id)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 
 	require.Len(t, d.inboxes, 2)
-	require.JSONEq(t, string(want), string(d.inboxes[0]))
-	require.JSONEq(t, string(want), string(d.inboxes[1]))
+	require.Equal(t, wantMeta, d.inboxes[0])
+	require.Equal(t, wantMeta, d.inboxes[1])
 	h.requireRunGone(t, id)
+
+	// Finalize deletes the per-run snapshot along with run state.
+	_, err = h.e.loopInbox.LoadSnapshot(h.ctx, tenant, id.RunID)
+	require.ErrorIs(t, err, loops.ErrNotFound)
 
 	// the commit removed the one event the run read.
 	h.requireOrders(t, loopID, 2, 3)

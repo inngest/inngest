@@ -43,6 +43,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   tags: { name: "Events"       description: "Send events" }
   tags: { name: "Functions"    description: "Invoke and manage functions" }
   tags: { name: "Runs"         description: "Inspect function runs" }
+  tags: { name: "Execution"    description: "Runtime execution APIs" }
   tags: { name: "Insights"     description: "Query event and function data" }
   tags: { name: "Sandboxes"    description: "Create and manage isolated compute sandboxes" }
   tags: { name: "Builds"       description: "Build images for sandboxes and compute" }
@@ -3092,6 +3093,23 @@ service V2 {
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
+
+  rpc GetLoopInbox(GetLoopInboxRequest) returns (GetLoopInboxResponse) {
+    option (google.api.http) = {
+      get: "/execution/runs/{run_id}/loop/inboxes/{inbox}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:get"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get loop inbox events"
+      tags: "Execution"
+      tags: "Beta"
+      description: "Fetches unread events from a loop inbox for a run, capped at the watermark saved on the run's first request."
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
 }
 
 message HealthRequest {
@@ -5348,4 +5366,42 @@ message FeedbackData {
       description: "True only after the support ticket was created."
     }
   ];
+}
+
+message GetLoopInboxRequest {
+  string run_id = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "ULID of the loop run"
+    }
+  ];
+  string inbox = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Subscribed inbox name"
+    }
+  ];
+  optional int32 limit = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Maximum number of events to return, clamped to the run's saved watermark"
+    }
+  ];
+}
+
+message LoopInboxEvent {
+  string id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Internal ULID of the event in the inbox, echoed back in LoopReturn.Read"
+    }
+  ];
+  google.protobuf.Struct event = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Event payload as delivered to the SDK"
+    }
+  ];
+}
+
+message GetLoopInboxResponse {
+  repeated LoopInboxEvent data = 1;
+  ResponseMetadata metadata = 2;
 }

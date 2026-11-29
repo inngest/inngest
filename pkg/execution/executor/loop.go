@@ -142,8 +142,10 @@ func loopInput(ctx context.Context, fn inngest.Function, events []json.RawMessag
 // left at its time, since the item reads the record again when it runs.
 // the item cleans up the expired instance without waiting for another run.
 //
-// the first request of a run saves the unread events of the instance's
-// inboxes in run state, and the SDK reads them from there.
+// the first request of a run saves a per-run inbox snapshot (LoopID and
+// unread event ids per inbox) in InboxStore, and sends the counts in the loop
+// request block.  the SDK fetches inbox events on demand from the API, which
+// returns only the saved ids.
 //
 // what the handler of the response needs is set on i.loop.
 func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDKLoopRequest, *state.DriverResponse, error) {
@@ -235,7 +237,8 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 			return nil, nil, fmt.Errorf("error enqueueing loop expiry: %w", err)
 		}
 	}
-	if err := e.saveLoopInboxes(ctx, i, id.Tenant, snap.LoopID); err != nil {
+	inboxes, err := e.loopInboxMeta(ctx, i, id.Tenant, snap.LoopID)
+	if err != nil {
 		return nil, nil, err
 	}
 	i.loop = loopRequestInfo{
@@ -249,6 +252,7 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 			Kind: in.Kind,
 			ID:   in.ID,
 		},
+		Inboxes: inboxes,
 	}, nil, nil
 }
 
@@ -1212,78 +1216,74 @@ func loopTimerItem(md sv2.Metadata, id loops.ID, loopID ulid.ULID, jobID string,
 	}
 }
 
-// loopInboxesStep is the value saved under loops.InboxStepID.  Data has the
-// unread events of each inbox by inbox id, oldest first.
-type loopInboxesStep struct {
-	Data map[string][]loopInboxEvent `json:"data"`
-}
-
-// loopInboxEvent is one event in the inbox step.  ID is the id of the event
-// in the inbox, which the SDK sends back in LoopReturn.Read.  it is not the
-// id in the event JSON, which the sender sets.
-type loopInboxEvent struct {
-	ID    ulid.ULID       `json:"id"`
-	Event json.RawMessage `json:"event"`
-}
-
-// saveLoopInboxes saves the unread events of each inbox of the instance with
-// loopID under loops.InboxStepID, on the first request of a run.  the SDK
-// reads its inboxes from that step, so a retry or a later request of the same
-// run sees the same events, even when more events arrived since.  an instance
-// with no inboxes saves nothing.
-//
-// this copies every unread event into each run, even a run that reads none of
-// them.  the other way is to save only how many events each inbox had and to
-// send the events again with every request.  we copy because one full inbox
-// can be as large as the largest request we can send, and saved run data that
-// is too large is already fetched another way.
-func (e *executor) saveLoopInboxes(ctx context.Context, i *runInstance, tenant domain.Tenant, loopID ulid.ULID) error {
-	if e.loopInbox == nil || slices.Contains(i.md.Stack, loops.InboxStepID) {
-		return nil
+// loopInboxMeta returns how many events each inbox gives this run.  the first
+// request saves the ids of the unread events of each inbox in InboxStore, and
+// later requests and retries read them back.  the SDK fetches the events from
+// the inbox API, which returns only the saved ids.  an instance with no
+// subscriptions saves nothing and returns nil.
+func (e *executor) loopInboxMeta(ctx context.Context, i *runInstance, tenant domain.Tenant, loopID ulid.ULID) (map[string]driver.SDKLoopInbox, error) {
+	if e.loopInbox == nil {
+		return nil, nil
+	}
+	snap, err := e.loopInbox.LoadSnapshot(ctx, tenant, i.md.ID.RunID)
+	if err == nil {
+		return sdkLoopInboxes(snap.Inboxes), nil
+	}
+	if !errors.Is(err, loops.ErrNotFound) {
+		return nil, fmt.Errorf("error loading loop inbox snapshot: %w", err)
+	}
+	// a run that already has completed steps and no snapshot had no
+	// subscriptions on its first request.  subscriptions only change on
+	// LoopReturn when the run ends, so later requests have none either.
+	if len(i.md.Stack) > 0 {
+		return nil, nil
 	}
 	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
 	if err != nil {
-		return fmt.Errorf("error reading loop subscriptions: %w", err)
+		return nil, fmt.Errorf("error reading loop subscriptions: %w", err)
 	}
 	if len(subs) == 0 {
-		return nil
+		return nil, nil
 	}
-	step := loopInboxesStep{
-		Data: make(map[string][]loopInboxEvent, len(subs)),
+	snap = loops.InboxSnapshot{
+		LoopID:  loopID,
+		Inboxes: make(map[string][]ulid.ULID, len(subs)),
 	}
 	for _, sub := range subs {
-		name := sub.Name
-		in := loops.Inbox{
+		events, err := e.loopInbox.Peek(ctx, loops.Inbox{
 			Tenant: tenant,
 			LoopID: loopID,
-			Name:   name,
-		}
-		events, err := e.loopInbox.Peek(ctx, in, 0)
+			Name:   sub.Name,
+		}, 0)
 		if err != nil {
-			return fmt.Errorf("error reading loop inbox %q: %w", name, err)
+			return nil, fmt.Errorf("error reading loop inbox %q: %w", sub.Name, err)
 		}
-		list := make([]loopInboxEvent, len(events))
+		ids := make([]ulid.ULID, len(events))
 		for n, ev := range events {
-			list[n] = loopInboxEvent{
-				ID:    ev.ID,
-				Event: ev.Event,
-			}
+			ids[n] = ev.ID
 		}
-		step.Data[name] = list
+		snap.Inboxes[sub.Name] = ids
 	}
-	data, err := json.Marshal(step)
+	saved, err := e.loopInbox.SaveSnapshot(ctx, tenant, i.md.ID.RunID, snap)
 	if err != nil {
-		return queue.NeverRetryError(fmt.Errorf("error encoding loop inboxes: %w", err))
+		return nil, fmt.Errorf("error saving loop inbox snapshot: %w", err)
 	}
-	// a step that is already saved is the one this run reads, since the
-	// stack loaded at the start of this attempt can be older than the step.
-	_, err = e.smv2.SaveStep(ctx, i.md.ID, loops.InboxStepID, data)
-	if err != nil && !errors.Is(err, state.ErrDuplicateResponse) && !errors.Is(err, state.ErrIdempotentResponse) {
-		return fmt.Errorf("error saving loop inboxes: %w", err)
+	return sdkLoopInboxes(saved.Inboxes), nil
+}
+
+// sdkLoopInboxes returns the number of events each inbox gives the run, for
+// the loop block of the SDK request.
+func sdkLoopInboxes(inboxes map[string][]ulid.ULID) map[string]driver.SDKLoopInbox {
+	if len(inboxes) == 0 {
+		return nil
 	}
-	// the driver sends only the steps that the stack names.
-	i.md.Stack = append(i.md.Stack, loops.InboxStepID)
-	return nil
+	out := make(map[string]driver.SDKLoopInbox, len(inboxes))
+	for name, ids := range inboxes {
+		out[name] = driver.SDKLoopInbox{
+			Count: len(ids),
+		}
+	}
+	return out
 }
 
 // validateLoopSubscribe checks one subscription of a LoopReturn.

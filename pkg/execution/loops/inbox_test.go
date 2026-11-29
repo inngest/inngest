@@ -516,3 +516,49 @@ func subscriptionNames(subs []Subscription) []string {
 	}
 	return names
 }
+
+func TestInboxSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s, r := newInboxStore(t)
+	in := testInbox()
+	tenant, loopID := in.Tenant, in.LoopID
+	runID := ulid.Make()
+	ev1, ev2, ev3 := ulid.Make(), ulid.Make(), ulid.Make()
+
+	_, err := s.LoadSnapshot(ctx, tenant, runID)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
+
+	first := InboxSnapshot{
+		LoopID: loopID,
+		Inboxes: map[string][]ulid.ULID{
+			"orders": {ev1, ev2},
+		},
+	}
+	saved, err := s.SaveSnapshot(ctx, tenant, runID, first)
+	require.NoError(t, err)
+	require.Equal(t, first, saved)
+
+	key := onlyKey(t, r)
+	require.Equal(t, InboxTTL, r.TTL(key))
+
+	// a second SaveSnapshot for the same run keeps and returns the first one.
+	second := InboxSnapshot{
+		LoopID: loopID,
+		Inboxes: map[string][]ulid.ULID{
+			"orders": {ev1, ev2, ev3},
+		},
+	}
+	saved, err = s.SaveSnapshot(ctx, tenant, runID, second)
+	require.NoError(t, err)
+	require.Equal(t, first, saved)
+
+	loaded, err := s.LoadSnapshot(ctx, tenant, runID)
+	require.NoError(t, err)
+	require.Equal(t, first, loaded)
+
+	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
+	_, err = s.LoadSnapshot(ctx, tenant, runID)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Empty(t, r.Keys())
+}

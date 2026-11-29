@@ -99,10 +99,17 @@ type SDKDeferEntry struct {
 // the run.  it is resent on every re-entry of the run, like the step memo.
 type SDKLoopRequest struct {
 	// State is null until the first commit.
-	State   json.RawMessage `json:"state"`
-	Version int64           `json:"version"`
-	Key     string          `json:"key"`
-	Input   SDKLoopInput    `json:"input"`
+	State   json.RawMessage         `json:"state"`
+	Version int64                   `json:"version"`
+	Key     string                  `json:"key"`
+	Input   SDKLoopInput            `json:"input"`
+	Inboxes map[string]SDKLoopInbox `json:"inboxes,omitempty"`
+}
+
+// SDKLoopInbox says how many events one inbox gives the run.  the SDK
+// fetches the events from the inbox API.
+type SDKLoopInbox struct {
+	Count int `json:"count"`
 }
 
 // SDKLoopInput says why the run was invoked.  Kind is one of the loops

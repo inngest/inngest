@@ -26,6 +26,11 @@ const (
 	// SubscriptionNamespace is the kv namespace that prefixes every
 	// subscription index.  every write to an index sets InboxTTL.
 	SubscriptionNamespace = "loop_subs"
+
+	// SnapshotNamespace is the kv namespace that prefixes every per-run inbox
+	// snapshot.  every write sets InboxTTL, and Finalize deletes the snapshot
+	// when the run finishes.
+	SnapshotNamespace = "loop_inbox_snap"
 )
 
 var (
@@ -83,6 +88,17 @@ type InboxStore interface {
 	// loopID.  it does not delete the inboxes.  a missing index is not an
 	// error.
 	ClearSubscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) error
+
+	// SaveSnapshot writes snap for runID only when no snapshot exists yet.
+	// if a snapshot is already saved, it returns the saved snapshot and no
+	// error, so retries of a run's first request see the same snapshot.
+	SaveSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID, snap InboxSnapshot) (InboxSnapshot, error)
+	// LoadSnapshot returns the snapshot saved for runID.  when no snapshot is
+	// saved, it returns ErrNotFound.
+	LoadSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) (InboxSnapshot, error)
+	// DeleteSnapshot removes the snapshot saved for runID.  a missing
+	// snapshot is not an error.
+	DeleteSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) error
 }
 
 // Inbox represents an inbox of events for a specific loop instance.
@@ -101,10 +117,10 @@ type InboxEvent struct {
 	// ID is the internal id of the event.  a push with an ID that is already
 	// in the inbox writes nothing, so an event that is pushed twice before it
 	// is read is in the inbox once.
-	ID ulid.ULID
+	ID ulid.ULID `json:"id"`
 	// Event is the event as JSON, in the form the SDK receives it.  a store
 	// returns the same bytes that were pushed.
-	Event json.RawMessage
+	Event json.RawMessage `json:"event"`
 }
 
 // kvKey returns the kv key for the inbox.  the key part is
@@ -124,14 +140,25 @@ func (in Inbox) kvKey() (kv.Key, error) {
 	}, nil
 }
 
-// inboxStore keeps one kv list per inbox.  the item id is the event id as
-// text and the item value is the event.
+// InboxKV is the subset of kv that InboxStore uses: lists for inboxes and
+// subscriptions, and key-value entries for per-run inbox snapshots.
+type InboxKV interface {
+	kv.Store
+	kv.ListStore
+}
+
+// inboxStore keeps one kv list per inbox, one kv list per subscription index,
+// and one kv entry per run inbox snapshot.
 type inboxStore struct {
+	kv    kv.Store
 	lists kv.ListStore
 }
 
-func NewInboxStore(lists kv.ListStore) InboxStore {
-	return &inboxStore{lists: lists}
+func NewInboxStore(store InboxKV) InboxStore {
+	return &inboxStore{
+		kv:    store,
+		lists: store,
+	}
 }
 
 func (s *inboxStore) Push(ctx context.Context, in Inbox, ev InboxEvent) error {
@@ -302,4 +329,57 @@ func (s *inboxStore) ClearSubscriptions(ctx context.Context, tenant domain.Tenan
 		return err
 	}
 	return s.lists.Clear(ctx, key)
+}
+
+func snapshotKVKey(tenant domain.Tenant, runID ulid.ULID) kv.Key {
+	return kv.Key{
+		Tenant:    tenant,
+		Namespace: SnapshotNamespace,
+		Key:       runID.String(),
+	}
+}
+
+func (s *inboxStore) SaveSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID, snap InboxSnapshot) (InboxSnapshot, error) {
+	if snap.LoopID == (ulid.ULID{}) {
+		return InboxSnapshot{}, ErrNoLoopID
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return InboxSnapshot{}, fmt.Errorf("loop: encoding inbox snapshot: %w", err)
+	}
+	_, err = s.kv.Set(
+		ctx,
+		kv.Entry{
+			Key:   snapshotKVKey(tenant, runID),
+			Value: data,
+		},
+		kv.WithExpected(0),
+		kv.WithTTL(InboxTTL),
+	)
+	if errors.Is(err, kv.ErrConflict) {
+		return s.LoadSnapshot(ctx, tenant, runID)
+	}
+	if err != nil {
+		return InboxSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func (s *inboxStore) LoadSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) (InboxSnapshot, error) {
+	entry, err := s.kv.Get(ctx, snapshotKVKey(tenant, runID))
+	if errors.Is(err, kv.ErrNotFound) {
+		return InboxSnapshot{}, ErrNotFound
+	}
+	if err != nil {
+		return InboxSnapshot{}, err
+	}
+	var snap InboxSnapshot
+	if err := json.Unmarshal(entry.Value, &snap); err != nil {
+		return InboxSnapshot{}, fmt.Errorf("loop: decoding inbox snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+func (s *inboxStore) DeleteSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) error {
+	return s.kv.Delete(ctx, snapshotKVKey(tenant, runID))
 }
