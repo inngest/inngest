@@ -20,6 +20,7 @@ import (
 const (
 	cronScheduleKey   = "__cron"
 	fnslugKey         = "__fnslug"
+	appNameKey        = "__appname"
 	traceLinkKey      = "__tracelink"
 	debounceKey       = "__debounce"
 	evtmapKey         = "__evtmap"
@@ -145,6 +146,11 @@ type Config struct {
 	// StartedAt stores the time that the first step started.  This allows us to
 	// track wall time for `timeout.finish` configuration.
 	StartedAt time.Time
+	// ScheduledAt stores the time the run was due to start, fixed when the
+	// run is scheduled.  This differs from the run ID's timestamp (queued at)
+	// for delayed runs, eg. debounces, future event timestamps, and cron.
+	// Zero for runs whose state predates this field.
+	ScheduledAt time.Time
 	// EventIDs represents the IDs of the event(s) that trirgger the function.
 	EventIDs []ulid.ULID
 	// RequestVersion represents the executor request versioning/hashing style
@@ -270,6 +276,33 @@ func (c *Config) FunctionSlug() string {
 	if v, ok := c.Context[fnslugKey]; ok {
 		if slug, ok := v.(string); ok {
 			return slug
+		}
+	}
+
+	return ""
+}
+
+func (c *Config) SetAppName(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.initContext()
+	c.Context[appNameKey] = name
+}
+
+// AppName retrieves the stored app name if available. Runs scheduled before
+// it was stored have none.
+func (c *Config) AppName() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.Context == nil {
+		return ""
+	}
+
+	if v, ok := c.Context[appNameKey]; ok {
+		if name, ok := v.(string); ok {
+			return name
 		}
 	}
 

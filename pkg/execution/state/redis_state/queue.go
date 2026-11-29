@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"strconv"
 	"strings"
@@ -46,9 +47,12 @@ func (q *queue) ShardAssignmentConfig() osqueue.ShardAssignmentConfig {
 }
 
 type RedisQueueShard interface {
+	HasPendingMigrationItems(context.Context, osqueue.Scope, string) (bool, error)
 	osqueue.QueueShard
 	osqueue.BacklogOperations
 	Client() *QueueClient
+	ItemsByPartitionSeq2(context.Context, osqueue.Scope, string, time.Time, time.Time, ...osqueue.QueueIterOpt) (iter.Seq2[*osqueue.QueueItem, error], error)
+	SingletonMigrationKey(context.Context, osqueue.QueueItem) (string, error)
 
 	QueueIterator(ctx context.Context, opts QueueIteratorOpts) (partitionCount int64, queueItemCount int64, err error)
 }
@@ -131,6 +135,13 @@ func (q *queue) EnqueueItem(ctx context.Context, i osqueue.QueueItem, at time.Ti
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "EnqueueItem"), redis_telemetry.ScopeQueue)
 
 	kg := q.RedisClient.kg
+	singleton := i.Data.Singleton
+	if opts.SingletonMigrationKey != "" {
+		if !opts.PassthroughJobId || opts.NormalizeFromBacklogID != "" {
+			return i, fmt.Errorf("singleton migration requires a preserved job ID and no normalization")
+		}
+		singleton = &osqueue.Singleton{Key: opts.SingletonMigrationKey}
+	}
 
 	if len(i.ID) == 0 {
 		i.SetID(ctx, ulid.MustNew(ulid.Now(), rnd).String())
@@ -160,6 +171,10 @@ func (q *queue) EnqueueItem(ctx context.Context, i osqueue.QueueItem, at time.Ti
 	if i.Data.JobID == nil {
 		i.Data.JobID = &i.ID
 	}
+
+	// Compare normalization against the original snapshot, before promoting a
+	// legacy generation-zero item to generation one for its next dispatch.
+	normalizationGeneration := i.GenerationID
 
 	// Start GenerationID at 1 so the very first dispatch carries a non-zero
 	// value to the SDK. The validator treats 0 as "no value sent"
@@ -231,7 +246,7 @@ func (q *queue) EnqueueItem(ctx context.Context, i osqueue.QueueItem, at time.Ti
 
 		// Singletons
 		kg.SingletonRunKey(i.Data.Identifier.RunID.String()),
-		kg.SingletonKey(i.Data.Singleton),
+		kg.SingletonKey(singleton),
 	}
 	// Append indexes
 	for _, idx := range q.itemIndexer(ctx, i, q.RedisClient.kg) {
@@ -262,6 +277,8 @@ func (q *queue) EnqueueItem(ctx context.Context, i osqueue.QueueItem, at time.Ti
 		backlog.BacklogID,
 
 		opts.NormalizeFromBacklogID,
+		opts.SingletonMigrationKey != "",
+		normalizationGeneration,
 	})
 	if err != nil {
 		return i, err
@@ -286,6 +303,10 @@ func (q *queue) EnqueueItem(ctx context.Context, i osqueue.QueueItem, at time.Ti
 		return i, fmt.Errorf("error enqueueing item: %w", err)
 	}
 	switch status {
+	case -1:
+		return i, osqueue.ErrQueueItemNotFound
+	case -2:
+		return i, osqueue.ErrQueueItemAlreadyLeased
 	case 0:
 		return i, nil
 	case 1:
@@ -927,6 +948,7 @@ func (q *queue) Lease(
 		now.UnixMilli(),
 		setEarliestPeekTime,
 		item.EarliestPeekTime,
+		item.GenerationID,
 	})
 	if err != nil {
 		return nil, err
@@ -1187,6 +1209,7 @@ func (q *queue) PartitionLease(
 		if result[0] > p.Last {
 			p.Last = result[0]
 		}
+		p.CapacityReleased = len(result) > 1 && result[1] == 1
 
 		return &leaseID, nil
 	}
@@ -1334,12 +1357,13 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 	client := q.RedisClient.Client()
 	kg := q.RedisClient.kg
 
-	if limit > osqueue.PartitionPeekMax {
-		return nil, osqueue.ErrPartitionPeekMaxExceedsLimits
-	}
+	// The scanner already resolves the dynamic limit and divides it across accounts.
+	// Honor that budget without re-evaluating the getter or applying its floor;
+	// direct callers still get a default for non-positive limits and an absolute cap.
 	if limit <= 0 {
 		limit = osqueue.PartitionPeekMax
 	}
+	limit = min(limit, osqueue.AbsolutePartitionPeekMax)
 
 	// TODO(tony): If this is an allowlist, only peek the given partitions.  Use ZMSCORE
 	// to fetch the scores for all allowed partitions, then filter where score <= until.
@@ -1615,7 +1639,7 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 	// Some scanners run sequentially, ensuring we always work on the functions with
 	// the oldest run at times in order, no matter the priority.
 	if sequential {
-		n := int(math.Min(float64(len(items)), float64(osqueue.PartitionSelectionMax)))
+		n := min(len(items), int(osqueue.PartitionSelectionMax))
 		return items[0:n], nil
 	}
 
@@ -1685,11 +1709,20 @@ func (q *queue) AccountPeek(ctx context.Context, sequential bool, until time.Tim
 		items[i] = parsed
 	}
 
+	// Look up each account's priority concurrently. The lookups are independent
+	// and can each wait on a remote cache; done one after another, they stall
+	// the scan loop while many accounts have work due, such as during a burst
+	// of cron runs scheduled for the same time.
 	weights := make([]float64, len(items))
+	eg := errgroup.Group{}
+	eg.SetLimit(int(osqueue.AccountPeekMax))
 	for i := range items {
-		accountPriority := q.AccountPriorityFinder(ctx, items[i])
-		weights[i] = float64(10 - accountPriority)
+		eg.Go(func() error {
+			weights[i] = float64(10 - q.AccountPriorityFinder(ctx, items[i]))
+			return nil
+		})
 	}
+	_ = eg.Wait()
 
 	// Some scanners run sequentially, ensuring we always work on the accounts with
 	// the oldest run at times in order, no matter the priority.

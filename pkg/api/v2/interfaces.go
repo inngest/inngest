@@ -11,7 +11,9 @@ import (
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
+	v2pb "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -67,6 +69,44 @@ type GetAppsResult struct {
 	HasMore bool
 }
 
+type AppSyncProvider interface {
+	// ListAppSyncs returns syncs scoped to app and the current environment,
+	// ordered by created_at DESC, id DESC. Cursor is the last returned sync ID
+	// and is exclusive; an unknown cursor or one belonging to another app or
+	// environment returns ErrInvalidCursor (HTTP 400).
+	ListAppSyncs(ctx context.Context, app App, opts ListAppSyncsOpts) (*ListAppSyncsResult, error)
+	// GetAppSync is scoped to app and the current environment. Missing syncs,
+	// including those belonging to another app or environment, return ErrAppSyncNotFound.
+	GetAppSync(ctx context.Context, app App, syncID uuid.UUID) (AppSyncRecord, error)
+}
+
+type ListAppSyncsOpts struct {
+	Cursor uuid.UUID
+	Limit  int
+}
+
+type ListAppSyncsResult struct {
+	Syncs   []AppSyncRecord
+	HasMore bool
+}
+
+type AppSyncRecord struct {
+	ID          uuid.UUID
+	Status      string
+	URL         string
+	SDKLanguage string
+	SDKVersion  string
+	Framework   string
+	AppVersion  string
+	Error       *SyncError
+	CreatedAt   time.Time
+}
+
+type SyncError struct {
+	Code    string
+	Message string
+}
+
 type FunctionScheduler interface {
 	// Schedule initializes a new function run, ensuring that the function will be
 	// executed via our async execution engine as quickly as possible.
@@ -85,6 +125,17 @@ type EventPublisher interface {
 
 type EventSender func(context.Context, *event.Event) (string, error)
 
+type EventProvider interface {
+	GetEvent(ctx context.Context, id ulid.ULID) (*cqrs.Event, error)
+	GetEvents(ctx context.Context, opts *cqrs.WorkspaceEventsOpts) ([]*cqrs.Event, error)
+}
+
+type FunctionPauser interface {
+	// idempotent pause and resume; may apply asynchronously
+	PauseFunction(context.Context, inngest.DeployedFunction) (inngest.DeployedFunction, error)
+	ResumeFunction(context.Context, inngest.DeployedFunction) (inngest.DeployedFunction, error)
+}
+
 type GetRunOpts struct {
 	IncludeOutput bool
 }
@@ -97,12 +148,21 @@ type GetRunsOpts struct {
 	From          *time.Time
 	Until         *time.Time
 	TimeField     RunTimeField
-	Status        []enums.RunStatus
+	Status        []v2pb.FunctionRunStatus
 	AppIDs        []string
 	FunctionIDs   []string
 	IsDeferred    *bool
 	Order         OrderDirection
+	CEL           string
+	Include       []RunListInclude
 }
+
+// RunListInclude is an expansion understood by the run provider.
+type RunListInclude uint8
+
+const (
+	RunListIncludeDeferredFrom RunListInclude = iota + 1
+)
 
 type RunTimeField int
 
@@ -122,6 +182,7 @@ const (
 type RunListItem struct {
 	RunID        ulid.ULID
 	Cursor       string
+	QueuedAt     time.Time
 	RunStartedAt time.Time
 	EventID      ulid.ULID
 	BatchID      *ulid.ULID
@@ -132,12 +193,49 @@ type RunListItem struct {
 
 	FunctionID   string
 	FunctionName string
-	AppID        string
+	FunctionSlug string
+	// FunctionPaused carries function state that is not stored on the run itself.
+	FunctionPaused bool
+	AppID          string
+	EventName      string
+	IsDeferred     *bool
+	DeferredFrom   *RunDeferredFrom
+}
+
+// RunDeferredFrom intentionally omits parent run IDs. No run-list consumer
+// uses them, and the underlying linkage can contain multiple IDs, so including
+// them would make the expansion size depend on linkage count. Add them here
+// when a run-list consumer needs them.
+type RunDeferredFrom struct {
+	FunctionSlug string
+	FunctionName string
 }
 
 type GetRunsResult struct {
 	Runs    []*RunListItem
+	Cursor  string
 	HasMore bool
+}
+
+type CreateReplayOpts struct {
+	AppID      string
+	Name       string
+	FunctionID string
+	From       time.Time
+	Until      time.Time
+	Statuses   []enums.ReplayRunStatus
+}
+
+type ReplayResult struct {
+	ID        uuid.UUID
+	CreatedAt time.Time
+}
+
+type ReplayProvider interface {
+	// CreateReplay starts a replay for one function in the authenticated environment.
+	// Cloud uses the existing function replay worker. Local work is asynchronous,
+	// in memory, and lost on restart. Retrying creation creates another replay.
+	CreateReplay(ctx context.Context, opts CreateReplayOpts) (ReplayResult, error)
 }
 
 type RunProvider interface {
@@ -190,4 +288,13 @@ type ScoreProvider interface {
 	// missing runs or steps may not surface in queries. Implementations return
 	// ErrScoresNotEnabled when the account cannot submit scores.
 	CreateScores(ctx context.Context, params CreateScoresParams) error
+}
+
+type CreateCancellationOpts struct {
+	From, Until time.Time
+	If, Name    *string
+}
+
+type CancellationCreator interface {
+	CreateCancellation(context.Context, inngest.DeployedFunction, CreateCancellationOpts) (*cqrs.Cancellation, error)
 }

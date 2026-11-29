@@ -62,6 +62,22 @@ type OtelSpan struct {
 	Children []*OtelSpan `json:"children,omitempty,omitzero"`
 
 	Metadata []*SpanMetadata `json:"metadata,omitempty,omitzero"`
+
+	// Ticks are the small events of this row, such as the messages that
+	// arrived at an inbox or the ones a read took. They are never rows.
+	Ticks []*SpanTick `json:"ticks,omitempty,omitzero"`
+}
+
+// SpanTick is one tick on a row.
+type SpanTick struct {
+	// ID is what ticked, such as a message's step id.
+	ID string `json:"id"`
+	// Sources are the pauses of the sources it came through, on an arrival.
+	Sources []string `json:"sources"`
+	// At is when it arrived.
+	At time.Time `json:"at"`
+	// ReadAt is when a read took it, on a read's row.
+	ReadAt *time.Time `json:"read_at,omitempty"`
 }
 
 func (s *OtelSpan) GetAppID() uuid.UUID {
@@ -354,37 +370,44 @@ type SpanLink struct {
 }
 
 type SpanMetadata struct {
-	Scope     metadata.Scope  `json:"scope"`
+	Scope metadata.Scope `json:"scope"`
+	// Kind is the full kind (e.g. "userland.foo") on the cqrs read path, but
+	// stripped of its userland/inngest prefix (e.g. "foo") when read from
+	// DuckDB's inngest.run_metadata. IsUser tells the two apart either way.
 	Kind      metadata.Kind   `json:"kind"`
+	IsUser    bool            `json:"is_user"`
 	Values    metadata.Values `json:"values"`
 	UpdatedAt time.Time       `json:"updated_at"`
 }
 
 // TraceRun represents a function run backed by a trace
 type TraceRun struct {
-	AccountID    uuid.UUID       `json:"account_id"`
-	WorkspaceID  uuid.UUID       `json:"workspace_id"`
-	AppID        uuid.UUID       `json:"app_id"`
-	FunctionID   uuid.UUID       `json:"function_id"`
-	TraceID      string          `json:"trace_id"`
-	RunID        string          `json:"run_id"`
-	QueuedAt     time.Time       `json:"queued_at"`
-	StartedAt    time.Time       `json:"started_at,omitempty"`
-	EndedAt      time.Time       `json:"ended_at,omitempty"`
-	Duration     time.Duration   `json:"duration"`
-	SourceID     string          `json:"source_id,omitempty"`
-	TriggerIDs   []string        `json:"trigger_ids"`
-	Triggers     [][]byte        `json:"triggers"`
-	Output       []byte          `json:"output,omitempty"`
-	Status       enums.RunStatus `json:"status"`
-	IsDeferred   bool            `json:"is_deferred"`
-	IsBatch      bool            `json:"is_batch"`
-	IsDebounce   bool            `json:"is_debounce"`
-	HasAI        bool            `json:"has_ai"`
-	BatchID      *ulid.ULID      `json:"batch_id,omitempty"`
-	CronSchedule *string         `json:"cron_schedule,omitempty"`
+	AccountID               uuid.UUID       `json:"account_id"`
+	WorkspaceID             uuid.UUID       `json:"workspace_id"`
+	AppID                   uuid.UUID       `json:"app_id"`
+	FunctionID              uuid.UUID       `json:"function_id"`
+	TraceID                 string          `json:"trace_id"`
+	RunID                   string          `json:"run_id"`
+	QueuedAt                time.Time       `json:"queued_at"`
+	StartedAt               time.Time       `json:"started_at,omitempty"`
+	EndedAt                 time.Time       `json:"ended_at,omitempty"`
+	Duration                time.Duration   `json:"duration"`
+	SourceID                string          `json:"source_id,omitempty"`
+	TriggerIDs              []string        `json:"trigger_ids"`
+	Triggers                [][]byte        `json:"triggers"`
+	Output                  []byte          `json:"output,omitempty"`
+	Status                  enums.RunStatus `json:"status"`
+	IsDeferred              bool            `json:"is_deferred"`
+	DeferParentFunctionSlug string          `json:"defer_parent_function_slug,omitempty"`
+	IsBatch                 bool            `json:"is_batch"`
+	IsDebounce              bool            `json:"is_debounce"`
+	HasAI                   bool            `json:"has_ai"`
+	BatchID                 *ulid.ULID      `json:"batch_id,omitempty"`
+	CronSchedule            *string         `json:"cron_schedule,omitempty"`
 	// Cursor is a composite cursor used for pagination
 	Cursor string `json:"cursor"`
+
+	SkipReason *enums.SkipReason `json:"skip_reason,omitempty"`
 
 	AppName      string `json:"app_name,omitempty"`
 	FunctionSlug string `json:"function_slug,omitempty"`
@@ -456,6 +479,8 @@ type GetTraceRunOpt struct {
 	Cursor        string
 	Items         uint
 	IncludeOutput bool
+	// IncludeSkipped exposes skipped runs for replay selection; ordinary run lists omit them.
+	IncludeSkipped bool
 	// Whether the run list should use the tracing preview stores
 	Preview bool
 }
@@ -612,4 +637,7 @@ type TraceCursor struct {
 	Field string `json:"f"`
 	// Value represents the value used for this cursor
 	Value int64 `json:"v"`
+	// NanosecondRemainder preserves sub-microsecond precision for span timestamps.
+	// Older cursors omit this field and retain their original precision.
+	NanosecondRemainder int64 `json:"ns,omitempty"`
 }

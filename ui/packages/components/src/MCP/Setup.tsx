@@ -7,16 +7,17 @@ import { InlineCode } from '@inngest/components/Code';
 import CommandBlock, { type TabsProps } from '@inngest/components/CodeBlock/CommandBlock';
 import { CodeLine } from '@inngest/components/CodeLine';
 import { Search } from '@inngest/components/Forms/Search';
+import { defaultLinkStyles } from '@inngest/components/Link';
 import { Pill } from '@inngest/components/Pill';
 import { Skeleton } from '@inngest/components/Skeleton';
 import TabCards from '@inngest/components/TabCards/TabCards';
-import { IconClaude } from '@inngest/components/icons/ai/Claude';
-import { IconCursor } from '@inngest/components/icons/ai/Cursor';
-import { IconOpenAI } from '@inngest/components/icons/ai/OpenAI';
 import { LINE_HEIGHT } from '@inngest/components/utils/monaco';
 import { RiBookOpenLine, RiBugLine, RiCheckLine, RiFlaskLine } from '@remixicon/react';
 import { useQuery } from '@tanstack/react-query';
 import { ClientOnly } from '@tanstack/react-router';
+
+import { SetupStep as Step } from './SetupStep';
+import { createMCPClients, type MCPClient } from './clients';
 
 type JSONSchema = {
   properties?: Record<string, JSONSchemaProperty>;
@@ -74,73 +75,6 @@ const toolType = (schema: JSONSchemaProperty) => {
   return schema.enum ? 'enum' : schema.type ?? 'value';
 };
 
-type MCPClient = {
-  id: 'claude' | 'codex' | 'cursor';
-  name: string;
-  Icon: ComponentType<{ className?: string; size?: number }>;
-  snippet: TabsProps;
-};
-
-const createClients = (
-  endpoint: string,
-  isDevServer: boolean,
-  bearerTokenEnvVar?: string
-): MCPClient[] => {
-  const serverName = isDevServer ? 'inngest-dev' : 'inngest-cloud';
-  const authorizationHeader = bearerTokenEnvVar
-    ? ` --header "Authorization: Bearer $${bearerTokenEnvVar}"`
-    : '';
-  const bearerTokenOption = bearerTokenEnvVar ? ` --bearer-token-env-var ${bearerTokenEnvVar}` : '';
-
-  return [
-    {
-      id: 'claude',
-      name: 'Claude Code',
-      Icon: IconClaude,
-      snippet: {
-        title: 'Terminal command',
-        language: 'shell',
-        content: `claude mcp add --transport http ${serverName} ${endpoint}${authorizationHeader}`,
-      },
-    },
-    {
-      id: 'codex',
-      name: 'Codex CLI',
-      Icon: IconOpenAI,
-      snippet: {
-        title: 'Terminal command',
-        language: 'shell',
-        content: `codex mcp add ${serverName} --url ${endpoint}${bearerTokenOption}`,
-      },
-    },
-    {
-      id: 'cursor',
-      name: 'Cursor',
-      Icon: IconCursor,
-      snippet: {
-        title: 'mcp.json',
-        language: 'json',
-        content: JSON.stringify(
-          {
-            mcpServers: {
-              [serverName]: {
-                url: endpoint,
-                ...(bearerTokenEnvVar && {
-                  headers: {
-                    Authorization: `Bearer \${env:${bearerTokenEnvVar}}`,
-                  },
-                }),
-              },
-            },
-          },
-          null,
-          2
-        ),
-      },
-    },
-  ];
-};
-
 // Approximate rendered height of a CommandBlock (tabs header + monaco padding
 // + content lines) so the SSR fallback skeleton matches and hydration doesn't
 // shift the page.
@@ -176,18 +110,21 @@ const useMCPTools = (operationsEndpoint: string) => {
 
 export const MCPSetup = ({
   apiKeysHref,
-  bearerTokenEnvVar,
+  bearerTokenEnvVar: apiKeyEnvVar,
   endpoint,
   isDevServer = false,
   operationsEndpoint,
 }: MCPSetupProps) => {
+  const [useAPIKey, setUseAPIKey] = useState(false);
+  const bearerTokenEnvVar = isDevServer || useAPIKey ? apiKeyEnvVar : undefined;
+  const usesOAuth = !isDevServer && !bearerTokenEnvVar;
   const surfaceName = isDevServer ? 'Dev Server' : 'Cloud';
   const { error, loading, retry, tools } = useMCPTools(operationsEndpoint);
-  const clients = createClients(endpoint, isDevServer, bearerTokenEnvVar);
+  const clients = createMCPClients(endpoint, isDevServer, bearerTokenEnvVar);
   const examples = isDevServer ? devServerExamples : cloudExamples;
   const hasAuthStep = Boolean(bearerTokenEnvVar);
   const connectStep = hasAuthStep ? 2 : 1;
-  const tryStep = connectStep + 1;
+  const tryStep = connectStep + (usesOAuth ? 2 : 1);
 
   return (
     <div className="bg-canvasBase min-h-full">
@@ -201,6 +138,24 @@ export const MCPSetup = ({
 
         <section className="mb-12">
           <h2 className="text-basis mb-6 text-lg font-medium">Get started</h2>
+
+          {!isDevServer && apiKeyEnvVar && (
+            <div className="mb-6">
+              <p className="text-muted mb-2 text-sm">
+                Cloud MCP supports OAuth. Connect your client, then sign in to approve access.
+              </p>
+              <p className="text-muted text-sm">
+                {useAPIKey ? 'Prefer to sign in? ' : 'You can also connect with an API key. '}
+                <button
+                  type="button"
+                  className={defaultLinkStyles}
+                  onClick={() => setUseAPIKey((current) => !current)}
+                >
+                  {useAPIKey ? 'View OAuth instructions' : 'View API-key instructions'}
+                </button>
+              </p>
+            </div>
+          )}
 
           {bearerTokenEnvVar && (
             <Step number={1} title="Create an API key">
@@ -222,6 +177,11 @@ export const MCPSetup = ({
                 className={mutedCopyButton}
                 code={`export ${bearerTokenEnvVar}=<your-api-key>`}
               />
+              {!isDevServer && (
+                <p className="text-muted mt-3 text-sm">
+                  Environment limits apply to every tool call. New keys also enforce permissions.
+                </p>
+              )}
               {apiKeysHref && (
                 <div className="mt-3">
                   <Button href={apiKeysHref} kind="primary" label="Create API key" />
@@ -237,11 +197,21 @@ export const MCPSetup = ({
             </p>
             <CodeLine className={`mb-4 ${mutedCopyButton}`} code={endpoint} />
             <ClientPicker
+              key={bearerTokenEnvVar ?? 'oauth'}
               bearerTokenEnvVar={bearerTokenEnvVar}
               clients={clients}
               isDevServer={isDevServer}
             />
           </Step>
+
+          {usesOAuth && (
+            <Step number={connectStep + 1} title="Sign in and approve access">
+              <p className="text-muted text-sm">
+                Sign in to Inngest in your browser. Choose an account, environment, and permissions,
+                then approve access. No API key is needed.
+              </p>
+            </Step>
+          )}
 
           <Step isLast number={tryStep} title="Try it">
             <p className="text-muted mb-3 text-sm">
@@ -252,6 +222,11 @@ export const MCPSetup = ({
                 <CodeLine className={mutedCopyButton} code={example} key={example} />
               ))}
             </div>
+            {!isDevServer && (
+              <p className="text-muted mt-3 text-sm">
+                If you grant access to all environments, specify the environment in your requests.
+              </p>
+            )}
           </Step>
         </section>
 
@@ -295,31 +270,6 @@ export const MCPSetup = ({
     </div>
   );
 };
-
-const Step = ({
-  children,
-  isLast = false,
-  number,
-  title,
-}: {
-  children: ReactNode;
-  isLast?: boolean;
-  number: number;
-  title: string;
-}) => (
-  <div className="flex gap-4">
-    <div className="flex flex-col items-center">
-      <div className="border-subtle bg-canvasBase text-basis flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs font-medium">
-        {number}
-      </div>
-      <div className="border-subtle my-1 w-px flex-1 border-l" />
-    </div>
-    <div className={`min-w-0 flex-1 ${isLast ? '' : 'pb-8'}`}>
-      <h3 className="text-basis mb-2 text-base font-medium leading-7">{title}</h3>
-      {children}
-    </div>
-  </div>
-);
 
 const ClientPicker = ({
   bearerTokenEnvVar,
@@ -395,10 +345,14 @@ const ClientNotes = ({
             cloud, so it cannot reach this localhost endpoint directly. That flow requires a
             publicly reachable MCP URL under <strong>Customize → Connectors</strong>.
           </p>
+        ) : bearerTokenEnvVar ? (
+          <p className="mt-2">
+            These API-key instructions are for Claude Code. Use OAuth to connect without an API key.
+          </p>
         ) : (
           <p className="mt-2">
-            Claude Desktop&apos;s main chat uses remote connectors with OAuth. Cloud MCP currently
-            uses API key authentication, so use the Code tab for this connection.
+            In Claude Code, run <InlineCode>/mcp</InlineCode>, select{' '}
+            <InlineCode>inngest-cloud</InlineCode>, and authenticate.
           </p>
         )}
       </div>
@@ -407,6 +361,12 @@ const ClientNotes = ({
   if (client === 'codex') {
     return (
       <div className="text-muted mt-3 text-sm">
+        {!isDevServer && !bearerTokenEnvVar && (
+          <div className="mb-3">
+            <p className="mb-2">Then start browser sign-in:</p>
+            <CodeLine className={mutedCopyButton} code="codex mcp login inngest-cloud" />
+          </div>
+        )}
         {bearerTokenEnvVar && (
           <p className="mb-2">
             Codex reads <InlineCode>{bearerTokenEnvVar}</InlineCode> on every launch, so keep the
@@ -430,6 +390,12 @@ const ClientNotes = ({
           <InlineCode>~/.cursor/mcp.json</InlineCode> to enable it in every project, then reload
           Cursor.
         </p>
+        {!isDevServer && !bearerTokenEnvVar && (
+          <p className="mt-2">
+            Until Cursor supports Client ID Metadata Documents (CIMD), use the static{' '}
+            <InlineCode>auth.CLIENT_ID</InlineCode> shown above to sign in with OAuth.
+          </p>
+        )}
         {bearerTokenEnvVar && (
           <p className="mt-2">
             Cursor reads <InlineCode>{`\${env:${bearerTokenEnvVar}}`}</InlineCode> on launch, so
@@ -722,20 +688,27 @@ const Troubleshooting = ({
           </ul>
         </AccordionList.Content>
       </AccordionList.Item>
-      {!isDevServer && bearerTokenEnvVar && (
+      {!isDevServer && (
         <AccordionList.Item value="unauthorized">
           <AccordionList.Trigger>
             <span className="text-basis font-medium">Requests fail with HTTP 401</span>
           </AccordionList.Trigger>
           <AccordionList.Content className="data-[state=closed]:hidden" forceMount>
-            <ul className="text-basis ml-4 list-disc space-y-1 text-sm">
-              <li>
-                Confirm <InlineCode>{bearerTokenEnvVar}</InlineCode> is exported in the shell your
-                client runs from, then restart the client.
-              </li>
-              <li>Check that the API key has not been deleted or expired.</li>
-              <li>Terminal-based clients do not see keys exported in another terminal window.</li>
-            </ul>
+            {bearerTokenEnvVar ? (
+              <ul className="text-basis ml-4 list-disc space-y-1 text-sm">
+                <li>
+                  Confirm <InlineCode>{bearerTokenEnvVar}</InlineCode> is exported in the shell your
+                  client runs from, then restart the client.
+                </li>
+                <li>Check that the API key has not been deleted or expired.</li>
+                <li>Terminal-based clients do not see keys exported in another terminal window.</li>
+              </ul>
+            ) : (
+              <p className="text-basis text-sm">
+                Sign in again through your MCP client if your session has expired or been revoked.
+                Remove any old API-key headers from the client configuration before using OAuth.
+              </p>
+            )}
           </AccordionList.Content>
         </AccordionList.Item>
       )}

@@ -2,6 +2,7 @@ import LogoWall from '@/components/SignIn/LogoWall';
 import SplitView from '@/components/SignIn/SplitView';
 import TrustPanel from '@/components/SignIn/TrustPanel';
 import { absoluteUrl, canonicalLink } from '@/utils/urls';
+import { useSignupMetadata } from '@/utils/useSignupMetadata';
 import { ClerkLoaded, ClerkLoading, SignUp } from '@clerk/tanstack-react-start';
 import { InngestLogo } from '@inngest/components/icons/logos/InngestLogo';
 import { cn } from '@inngest/components/utils/classNames';
@@ -23,18 +24,6 @@ import { Link, createFileRoute, useLocation } from '@tanstack/react-router';
  */
 const MARKETING_CTA =
   '!bg-[#F65C4F] hover:!bg-[#DD5347] focus:!bg-[#DD5347] active:!bg-[#C54A3F]';
-
-const getAnonymousId = () => {
-  if (typeof document === 'undefined') {
-    return null;
-  }
-
-  const cookie = document.cookie
-    .split('; ')
-    .find((c) => c.startsWith('ajs_anonymous_id='));
-
-  return cookie ? cookie.split('=')[1] : null;
-};
 
 const TITLE = 'Create a free account | Inngest';
 const DESCRIPTION =
@@ -104,8 +93,8 @@ function FormSkeleton() {
 }
 
 function RouteComponent() {
-  const anonymousId = getAnonymousId();
   const { pathname } = useLocation();
+  const signupMetadata = useSignupMetadata();
 
   // Clerk renders its "Already have an account?" action inside the card, which
   // puts it above our trust and legal copy. On the first step we hide that
@@ -136,9 +125,7 @@ function RouteComponent() {
             <ClerkLoading>{isStartStep ? <FormSkeleton /> : null}</ClerkLoading>
             <ClerkLoaded>
               <SignUp
-                unsafeMetadata={{
-                  ...(anonymousId && { anonymousID: anonymousId }),
-                }}
+                unsafeMetadata={signupMetadata}
                 appearance={{
                   elements: {
                     footer: isStartStep ? 'hidden' : 'bg-none',

@@ -10,6 +10,7 @@ import (
 	"github.com/inngest/inngest/pkg/dateutil"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
+	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
 	"github.com/inngest/inngest/pkg/util"
 	"github.com/inngest/inngest/pkg/util/aigateway"
@@ -156,22 +157,16 @@ func (g GeneratorOpcode) IsError() bool {
 
 type GenericOpts struct {
 	StackLine string `json:"stackLine,omitempty,omitzero"`
+	// Span lists the span groups the SDK called the step in, outermost first.
+	Span lenient[[]meta.SpanPathElement] `json:"span,omitempty"`
+	// Origin is the library that created the step on the user's behalf, as
+	// "<package>@<version>".
+	Origin lenient[string] `json:"origin,omitempty"`
 }
 
 func (r *GenericOpts) UnmarshalAny(a any) error {
 	opts := GenericOpts{}
-	var mappedByt []byte
-	switch typ := a.(type) {
-	case []byte:
-		mappedByt = typ
-	default:
-		byt, err := json.Marshal(a)
-		if err != nil {
-			return err
-		}
-		mappedByt = byt
-	}
-	if err := json.Unmarshal(mappedByt, &opts); err != nil {
+	if err := unmarshalOpts(a, &opts); err != nil {
 		return err
 	}
 
@@ -179,17 +174,32 @@ func (r *GenericOpts) UnmarshalAny(a any) error {
 	return nil
 }
 
-func (g GeneratorOpcode) StackLine() (*string, error) {
-	opts := &GenericOpts{}
-	if err := opts.UnmarshalAny(g.Opts); err != nil {
-		return nil, err
+// SetOpt sets one key in the opcode's opts, keeping every other key the SDK
+// sent, such as stackLine and parallelMode.
+func (g *GeneratorOpcode) SetOpt(key string, value any) error {
+	var opts map[string]any
+	if err := unmarshalOpts(g.Opts, &opts); err != nil {
+		return err
+	}
+	if opts == nil {
+		opts = map[string]any{}
 	}
 
-	if opts.StackLine == "" {
-		return nil, nil
-	}
+	opts[key] = value
+	g.Opts = opts
+	return nil
+}
 
-	return &opts.StackLine, nil
+// unmarshalOpts decodes opts, raw JSON or already decoded, into v.
+func unmarshalOpts(opts any, v any) error {
+	byt, ok := opts.([]byte)
+	if !ok {
+		var err error
+		if byt, err = json.Marshal(opts); err != nil {
+			return err
+		}
+	}
+	return json.Unmarshal(byt, v)
 }
 
 // Returns, if any, the type of a StepRun operation.
@@ -251,6 +261,107 @@ func (g GeneratorOpcode) RunOpts() (*RunOpts, error) {
 	if err := opts.UnmarshalAny(g.Opts); err != nil {
 		return nil, err
 	}
+	return opts, nil
+}
+
+// SubscribeSource is one source of an inbox: an event name and an optional
+// expression, written like a function trigger.
+type SubscribeSource struct {
+	Event string  `json:"event"`
+	If    *string `json:"if,omitempty"`
+}
+
+// SubscribeOpts are the options of an OpcodeSubscribe op, which opens an inbox.
+type SubscribeOpts struct {
+	Sources []SubscribeSource `json:"sources"`
+}
+
+// SubscribeWaitOpts are the options of an OpcodeSubscribeWait op, a read of an
+// inbox that has nothing unread.
+type SubscribeWaitOpts struct {
+	// Inbox is the id of the op that opened the inbox.
+	Inbox string `json:"inbox"`
+	// Seen is the last step id of the stack the SDK had loaded.
+	Seen string `json:"seen"`
+	// Timeout is how long the read waits for a message before it gets a null:
+	// a duration or a timestamp, like the timeout of waitForEvent. Empty means
+	// the read waits for as long as the run lives.
+	Timeout string `json:"timeout,omitempty"`
+	// Batch is set when the read is a batch read (`drain()` or `nextBatch()`):
+	// the executor answers it with a cut at the last message saved after
+	// Seen, and the answer is the read's result.
+	Batch *SubscribeBatchOpts `json:"batch,omitempty"`
+}
+
+// SubscribeBatchOpts are what a batch read adds to a SubscribeWaitOpts.
+type SubscribeBatchOpts struct {
+	// Drain is whether the read never waits: it is answered at once, with no
+	// messages if there are none.
+	Drain bool `json:"drain,omitempty"`
+	// Unread is whether the SDK already holds unread messages from the state it
+	// loaded, so the read is answered at once even if nothing was saved since.
+	Unread bool `json:"unread,omitempty"`
+	// Max is how many messages the answer may cover, oldest first. Missing
+	// means all of them.
+	Max *int `json:"max,omitempty"`
+}
+
+// SubscribeReadOpts are the options of an OpcodeSubscribeRead op, which reports
+// the messages a read of an inbox took.
+type SubscribeReadOpts struct {
+	// Inbox is the id of the op that opened the inbox.
+	Inbox string `json:"inbox"`
+	// Messages are the step ids of the messages the read took.
+	Messages []string `json:"messages"`
+	// Draw is whether the read has no row of its own yet: the read was answered
+	// from state, so no step drew it. A batch read is a step with a row already.
+	Draw bool `json:"draw,omitempty"`
+	// Row is the step whose row the messages go under, when the read is a step
+	// whose op has an id of its own (a batch read). Empty means the read's own
+	// id.
+	Row string `json:"row,omitempty"`
+}
+
+func (g GeneratorOpcode) SubscribeReadOpts() (*SubscribeReadOpts, error) {
+	opts := &SubscribeReadOpts{}
+	if err := unmarshalOpts(g.Opts, opts); err != nil {
+		return nil, err
+	}
+
+	return opts, nil
+}
+
+// SubscribeCloseOpts are the options of an OpcodeSubscribeClose op, which closes
+// an inbox.
+type SubscribeCloseOpts struct {
+	// Inbox is the id of the op that opened the inbox.
+	Inbox string `json:"inbox"`
+}
+
+func (g GeneratorOpcode) SubscribeCloseOpts() (*SubscribeCloseOpts, error) {
+	opts := &SubscribeCloseOpts{}
+	if err := unmarshalOpts(g.Opts, opts); err != nil {
+		return nil, err
+	}
+
+	return opts, nil
+}
+
+func (g GeneratorOpcode) SubscribeOpts() (*SubscribeOpts, error) {
+	opts := &SubscribeOpts{}
+	if err := unmarshalOpts(g.Opts, opts); err != nil {
+		return nil, err
+	}
+
+	return opts, nil
+}
+
+func (g GeneratorOpcode) SubscribeWaitOpts() (*SubscribeWaitOpts, error) {
+	opts := &SubscribeWaitOpts{}
+	if err := unmarshalOpts(g.Opts, opts); err != nil {
+		return nil, err
+	}
+
 	return opts, nil
 }
 
@@ -505,6 +616,8 @@ func (g GeneratorOpcode) DeferAbortOpts() (*DeferAbortOpts, error) {
 
 type DeferAbortOpts struct {
 	TargetHashedID string `json:"target_hashed_id"`
+
+	FnSlug string `json:"fn_slug"`
 }
 
 func (d *DeferAbortOpts) Validate() error {
@@ -725,4 +838,18 @@ func (g *GeneratorOpcode) ParallelMode() enums.ParallelMode {
 	}
 
 	return mode
+}
+
+// lenient decodes to its zero value, rather than failing the whole decode, when
+// the SDK sends a value of the wrong shape.
+type lenient[T any] struct {
+	Value T
+}
+
+func (l *lenient[T]) UnmarshalJSON(byt []byte) error {
+	if err := json.Unmarshal(byt, &l.Value); err != nil {
+		var zero T
+		l.Value = zero
+	}
+	return nil
 }

@@ -100,9 +100,10 @@ func (m *Manager) release(nowMS int64, req *constraintapi.CapacityReleaseRequest
 	}
 	set := rs.set
 
-	// the sweeper reclaims a lease whose holder is gone, so a manual release
-	// semaphore is given back too.  holding it would block every later run.
-	force := req.Source.Location == constraintapi.CallerLocationLeaseScavenge
+	// the sweeper reclaims a lease whose holder is gone, and callers can set
+	// ForceReleaseSemaphores when a run exits before starting, so a manual
+	// release semaphore is given back too.  holding it would block every later run.
+	force := req.Source.Location == constraintapi.CallerLocationLeaseScavenge || req.ForceReleaseSemaphores
 
 	l := m.log.Load()
 	var batch *Batch

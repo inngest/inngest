@@ -53,6 +53,12 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 	}
 
 	readOnly := endpoint.HTTPMethod == http.MethodGet
+	idempotent := readOnly || endpoint.HTTPMethod == http.MethodPut || endpoint.HTTPMethod == http.MethodDelete
+	// idempotent despite post
+	switch endpoint.MethodName {
+	case "PauseFunction", "ResumeFunction", "PauseFunctions", "ResumeFunctions", "UpdateWebhook":
+		idempotent = true
+	}
 	return &mcp.Tool{
 		Name:        endpoint.ToolName,
 		Title:       endpoint.Summary,
@@ -61,7 +67,7 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    readOnly,
 			DestructiveHint: new(!readOnly),
-			IdempotentHint:  readOnly || endpoint.HTTPMethod == http.MethodPut || endpoint.HTTPMethod == http.MethodDelete,
+			IdempotentHint:  idempotent,
 			OpenWorldHint:   new(false),
 		},
 	}
@@ -76,7 +82,7 @@ func inputSchema(endpoint apiv2endpoint.Endpoint, includeEnv bool) map[string]an
 	if includeEnv {
 		properties["env"] = map[string]any{
 			"type":        "string",
-			"description": "Environment slug. Defaults to the production environment for account-scoped credentials.",
+			"description": "Environment slug. Required for environment-specific tools when the credential can access all environments.",
 		}
 	}
 	required := []string{}
@@ -243,8 +249,18 @@ func fieldSchema(field protoreflect.FieldDescriptor, seen map[protoreflect.FullN
 	if field.IsList() && !field.IsMap() {
 		schema = map[string]any{"type": "array", "items": schema}
 	}
+	if values := apiv2endpoint.FieldEnum(field); len(values) > 0 {
+		target := schema
+		if items, ok := schema["items"].(map[string]any); ok {
+			target = items
+		}
+		target["enum"] = values
+	}
 	if description := apiv2endpoint.FieldDescription(field); description != "" {
 		schema["description"] = description
+	}
+	if apiv2endpoint.IsDeprecated(field) {
+		schema["deprecated"] = true
 	}
 	return schema
 }

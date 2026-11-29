@@ -45,6 +45,20 @@ type AccountShardIterationEnabled func(ctx context.Context, accountID uuid.UUID)
 // be ignored for an account while semaphores are rolled out.
 type DisableSemaphoreConstraintChecks func(ctx context.Context, accountID uuid.UUID) bool
 
+// CapacityReleaseWakeEnabled controls whether Redis partitions are woken, and
+// skip cached constraint exhaustion on their next scan, after capacity is
+// released for an account.
+type CapacityReleaseWakeEnabled func(ctx context.Context, accountID uuid.UUID) bool
+
+// BypassArchivedWorkspaceAppSemaphore reports whether the app semaphore may be
+// omitted so an item for an archived workspace can reach executor cleanup.
+type BypassArchivedWorkspaceAppSemaphore func(ctx context.Context, accountID, workspaceID uuid.UUID) bool
+
+// PermanentConstraintErrorHandler cleans up application state associated with
+// a queue item that cannot be routed to its configured constraint shard. The
+// queue only dequeues the item after this handler succeeds.
+type PermanentConstraintErrorHandler func(ctx context.Context, item QueueItem, cause error) error
+
 // QueueItemEarliestPeekTimeConfig controls earliest-peek-time side-key stamping.
 // Items already visited by the iterator are stamped individually when Enabled is
 // true. BulkStampLimit is only the additional tail budget used if the iterator
@@ -81,6 +95,28 @@ func WithPartitionPausedGetter(partitionPausedGetter PartitionPausedGetter) Queu
 	return func(q *QueueOptions) {
 		q.PartitionPausedGetter = partitionPausedGetter
 	}
+}
+
+// WithPartitionPeekMaxGetter overrides the partition scan limit at runtime for
+// each queue shard. The getter may be called concurrently and must be safe for
+// concurrent use. Non-positive values fall back to PartitionPeekMax.
+func WithPartitionPeekMaxGetter(getter func(context.Context, string) int64) QueueOpt {
+	return func(q *QueueOptions) {
+		q.partitionPeekMaxGetter = getter
+	}
+}
+
+// PartitionPeekLimit returns the current partition peek limit for a shard.
+// The default is PartitionPeekMax, but this can be overridden by WithPartitionPeekMaxGetter.
+// Positive values are clamped between PartitionSelectionMax and AbsolutePartitionPeekMax.
+func (o *QueueOptions) PartitionPeekLimit(ctx context.Context, shardName string) int64 {
+	limit := int64(PartitionPeekMax)
+	if o.partitionPeekMaxGetter != nil {
+		if value := o.partitionPeekMaxGetter(ctx, shardName); value > 0 {
+			limit = value
+		}
+	}
+	return min(max(limit, PartitionSelectionMax), AbsolutePartitionPeekMax)
 }
 
 func WithAccountPriorityFinder(apf AccountPriorityFinder) QueueOpt {
@@ -444,6 +480,7 @@ type QueueRunMode struct {
 }
 
 type QueueOptions struct {
+	itemHints                        *ItemHintOptions
 	PartitionPriorityFinder          PartitionPriorityFinder
 	AccountPriorityFinder            AccountPriorityFinder
 	AccountExists                    AccountExists
@@ -453,8 +490,11 @@ type QueueOptions struct {
 
 	lifecycles QueueLifecycleListeners
 
-	AllowKeyQueues                  AllowKeyQueues
-	PartitionConstraintConfigGetter PartitionConstraintConfigGetter
+	AllowKeyQueues                    AllowKeyQueues
+	AllowKeyQueueRefill               AllowKeyQueueRefill
+	AllowKeyQueueCapacityLeaseRepair  AllowKeyQueueCapacityLeaseRepair
+	keyQueueCapacityLeaseRepairBudget *KeyQueueCapacityLeaseRepairBudget
+	PartitionConstraintConfigGetter   PartitionConstraintConfigGetter
 
 	shadowPartitionProcessCount QueueShadowPartitionProcessCount
 
@@ -479,8 +519,9 @@ type QueueOptions struct {
 	// numBacklogNormalizationWorkers stores the maximum number of workers available to concurrenctly scan normalization partitions
 	numBacklogNormalizationWorkers int32
 	// peek min & max sets the range for partitions to peek for items
-	PeekMin int64
-	PeekMax int64
+	PeekMin                int64
+	PeekMax                int64
+	partitionPeekMaxGetter func(context.Context, string) int64
 	// PeekSizeExponent is the exp. on the random skewed distribution
 	PeekSizeExponent float64
 	// usePeekEWMA specifies whether we should use EWMA for peeking.
@@ -558,10 +599,13 @@ type QueueOptions struct {
 	latencyPartition *LatencyPartitionOptions
 
 	CapacityManager                     constraintapi.CapacityManager
+	PermanentConstraintErrorHandler     PermanentConstraintErrorHandler
 	EnableCapacityLeaseInstrumentation  constraintapi.EnableHighCardinalityInstrumentation
 	CapacityLeaseExtendInterval         time.Duration
 	AcquireCapacityLeaseOnBacklogRefill bool
 	DisableSemaphoreConstraintChecks    DisableSemaphoreConstraintChecks
+	BypassArchivedWorkspaceAppSemaphore BypassArchivedWorkspaceAppSemaphore
+	CapacityReleaseWakeEnabled          CapacityReleaseWakeEnabled
 
 	ConditionalTracer trace.ConditionalTracer
 
@@ -613,6 +657,30 @@ func WithAllowKeyQueues(kq AllowKeyQueues) QueueOpt {
 	return func(q *QueueOptions) {
 		q.AllowKeyQueues = kq
 	}
+}
+
+// AllowKeyQueueRefill controls backlog admission independently of key-queue routing,
+// ready-item execution, and backlog normalization. Returning false pauses all
+// refills for the function, including subsequent steps of existing runs.
+type AllowKeyQueueRefill func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool
+
+func WithAllowKeyQueueRefill(allow AllowKeyQueueRefill) QueueOpt {
+	return func(q *QueueOptions) {
+		q.AllowKeyQueueRefill = allow
+	}
+}
+
+// AllowKeyQueueCapacityLeaseRepair gates automatic repair independently of key
+// queue routing and refill. It defaults off so item-leasing processes can deploy
+// generation fencing before any scanner starts repairing legacy items.
+type AllowKeyQueueCapacityLeaseRepair func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool
+
+func WithAllowKeyQueueCapacityLeaseRepair(allow AllowKeyQueueCapacityLeaseRepair) QueueOpt {
+	return func(q *QueueOptions) { q.AllowKeyQueueCapacityLeaseRepair = allow }
+}
+
+func WithKeyQueueCapacityLeaseRepairBudget(budget *KeyQueueCapacityLeaseRepairBudget) QueueOpt {
+	return func(q *QueueOptions) { q.keyQueueCapacityLeaseRepairBudget = budget }
 }
 
 // QueueShadowPartitionProcessCount determines how many times the shadow scanner
@@ -716,6 +784,15 @@ func WithCapacityManager(capacityManager constraintapi.CapacityManager) QueueOpt
 	}
 }
 
+// WithPermanentConstraintErrorHandler allows permanently unroutable queue
+// items to be cleaned up and dequeued instead of blocking every future scan.
+// Without this option, the queue retains its existing retry behavior.
+func WithPermanentConstraintErrorHandler(handler PermanentConstraintErrorHandler) QueueOpt {
+	return func(q *QueueOptions) {
+		q.PermanentConstraintErrorHandler = handler
+	}
+}
+
 func WithCapacityLeaseExtendInterval(interval time.Duration) QueueOpt {
 	return func(q *QueueOptions) {
 		q.CapacityLeaseExtendInterval = interval
@@ -737,6 +814,20 @@ func WithAcquireCapacityLeaseOnBacklogRefill(acquire bool) QueueOpt {
 func WithDisableSemaphoreConstraintChecks(f DisableSemaphoreConstraintChecks) QueueOpt {
 	return func(q *QueueOptions) {
 		q.DisableSemaphoreConstraintChecks = f
+	}
+}
+
+func WithBypassArchivedWorkspaceAppSemaphore(f BypassArchivedWorkspaceAppSemaphore) QueueOpt {
+	return func(q *QueueOptions) {
+		q.BypassArchivedWorkspaceAppSemaphore = f
+	}
+}
+
+// WithCapacityReleaseWakeEnabled gates CapacityReleaseNotifier wakes per
+// account. When unset, wakes are disabled for every account.
+func WithCapacityReleaseWakeEnabled(f CapacityReleaseWakeEnabled) QueueOpt {
+	return func(q *QueueOptions) {
+		q.CapacityReleaseWakeEnabled = f
 	}
 }
 
@@ -803,7 +894,9 @@ type ProcessItem struct {
 	CapacityLease *CapacityLease
 
 	ConditionalTraceCtx context.Context
-	result              *dispatchedItemHandle
+	// fromHint identifies the dispatch that won the lease, not enqueue intent.
+	fromHint bool
+	result   *dispatchedItemHandle
 }
 
 type capacityLease struct {
@@ -931,6 +1024,9 @@ func NewQueueOptions(
 		},
 		AllowKeyQueues: func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool {
 			return false
+		},
+		AllowKeyQueueRefill: func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool {
+			return true
 		},
 		QueueItemEarliestPeekTimeEnabled: func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) QueueItemEarliestPeekTimeConfig {
 			return QueueItemEarliestPeekTimeConfig{}

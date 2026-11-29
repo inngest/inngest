@@ -13,7 +13,6 @@ import {
 import { Link } from '../Link';
 import type { Run as InitialRunData } from '../RunsPage/types';
 import { usePathCreator } from '../SharedContext/usePathCreator';
-import { AICell } from '../Table/Cell';
 import { toMaybeDate } from '../utils/date';
 import { isLazyDone, type Lazy } from '../utils/lazyLoad';
 import { Actions } from './Actions';
@@ -28,6 +27,7 @@ type Props = {
   runID: string;
   isDurableEndpoint?: boolean;
   readOnly?: boolean;
+  additionalAction?: React.ReactNode;
 };
 
 type Run = {
@@ -51,7 +51,6 @@ type Run = {
     stepID?: string | null;
     debugSessionID?: string | null;
   };
-  hasAI: boolean;
 };
 
 export const RunInfo = ({
@@ -61,6 +60,7 @@ export const RunInfo = ({
   standalone,
   isDurableEndpoint,
   readOnly,
+  additionalAction,
 }: Props) => {
   const [expanded, setExpanded] = useState(true);
   const allowCancel = isLazyDone(run) && !Boolean(run.trace.endedAt);
@@ -96,6 +96,7 @@ export const RunInfo = ({
 
         {!readOnly && (
           <div className="flex items-center gap-2">
+            {additionalAction}
             <Actions
               runID={runID}
               fnID={isLazyDone(run) ? run.fn.id : undefined}
@@ -142,7 +143,7 @@ export const RunInfo = ({
             {(run: Run) => {
               return (
                 <LinkElement href={pathCreator.function({ functionSlug: run.fn.slug })}>
-                  {run.hasAI ? <AICell>{run.fn.name}</AICell> : run.fn.name}
+                  {run.fn.name}
                 </LinkElement>
               );
             }}

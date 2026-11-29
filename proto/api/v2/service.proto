@@ -5,6 +5,8 @@ import "google/protobuf/timestamp.proto";
 import "google/protobuf/struct.proto";
 import "third_party/google/api/httpbody.proto";
 import "api/v2/sandbox.proto";
+import "api/v2/image.proto";
+import "api/v2/deploy.proto";
 import "third_party/google/api/annotations.proto";
 import "third_party/google/api/field_behavior.proto";
 import "api/v2/options.proto";
@@ -33,6 +35,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     }
   }
   tags: { name: "Account"      description: "Manage your account" }
+  tags: { name: "Feedback"     description: "Submit product feedback" }
   tags: { name: "Environments" description: "Create and manage environments" }
   tags: { name: "Keys"         description: "Manage event and signing keys" }
   tags: { name: "Webhooks"     description: "Create and manage inbound webhooks" }
@@ -42,6 +45,8 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   tags: { name: "Runs"         description: "Inspect function runs" }
   tags: { name: "Insights"     description: "Query event and function data" }
   tags: { name: "Sandboxes"    description: "Create and manage isolated compute sandboxes" }
+  tags: { name: "Builds"       description: "Build images for sandboxes and compute" }
+  tags: { name: "Deploys"      description: "Deploy apps to compute" }
   tags: { name: "Experiments"  description: "Inspect experiment variants and aggregates" }
   tags: { name: "Sessions"     description: "Inspect session-grouped runs" }
   tags: { name: "Partner API"  description: "Partner account management" }
@@ -104,6 +109,7 @@ service V2 {
     };
     option (authz) = {
       require_authz: true
+      permission: "partners:write:create_account"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create partner account"
@@ -188,6 +194,10 @@ service V2 {
     option (google.api.http) = {
       post: "/envs",
       body : "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "environments:write:create"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create environment"
@@ -274,6 +284,7 @@ service V2 {
     };
     option (authz) = {
       require_authz: true
+      permission: "partners:read:list_accounts"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List partner accounts"
@@ -347,6 +358,10 @@ service V2 {
     option (google.api.http) = {
       get: "/account"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "accounts:read:get"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get account"
       description: "Returns the account for the authenticated user"
@@ -404,9 +419,100 @@ service V2 {
     };
   }
 
+  rpc GetAccountUsage(GetAccountUsageRequest) returns (GetAccountUsageResponse) {
+    option (google.api.http) = {
+      get: "/account/usage"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "accounts:read:usage"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get account usage"
+      description: "Returns the account's execution usage for the current UTC calendar month, plus current seat usage and effective capacity limits. For accounts with a finite execution cap, uses the same monthly execution total as the dashboard cap indicator. Other accounts use billing-page usage, which may be cached for up to 24 hours. Usage can lag recent activity. Includes configured execution-cap policy, not live blocked status. Only available in Inngest Cloud. The dev server returns 501 with guidance to run: inngest api --prod get-account-usage."
+      tags: "Account"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+      responses: {
+        key: "200"
+        value: {
+          description: "Account usage"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2GetAccountUsageResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "401"
+        value: {
+          description: "Unauthorized - authentication required"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "403"
+        value: {
+          description: "Forbidden - Insufficient permissions"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "Too Many Requests - API rate limit exceeded"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "Internal Server Error"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "501"
+        value: {
+          description: "Not Implemented - account usage is only available in Inngest Cloud"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+    };
+  }
+
   rpc FetchAccountEnvs(FetchAccountEnvsRequest) returns (FetchAccountEnvsResponse) {
     option (google.api.http) = {
       get: "/envs"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "environments:read:list"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List environments"
@@ -490,6 +596,10 @@ service V2 {
   rpc FetchAccountEventKeys(FetchAccountEventKeysRequest) returns (FetchAccountEventKeysResponse) {
     option (google.api.http) = {
       get: "/keys/events"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "event_keys:read:list"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List account event keys"
@@ -582,6 +692,10 @@ service V2 {
     option (google.api.http) = {
       get: "/keys/signing"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "signing_keys:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List account signing keys"
       tags: "Keys"
@@ -671,12 +785,20 @@ service V2 {
 
   rpc CreateWebhook(CreateWebhookRequest) returns (CreateWebhookResponse) {
     option (google.api.http) = {
-      post: "/env/webhooks",
+      post: "/webhooks",
       body: "*"
+      additional_bindings: {
+        post: "/env/webhooks"
+        body: "*"
+      }
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "webhooks:write:create"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create webhook"
-      description: "Creates a new webhook for receiving events"
+      description: "Creates a new webhook for receiving events. Prefer POST /v2/webhooks. The POST /v2/env/webhooks alias is deprecated but remains supported for backward compatibility."
       tags: "Webhooks"
       parameters: {
         headers: {
@@ -774,11 +896,18 @@ service V2 {
 
   rpc ListWebhooks(ListWebhooksRequest) returns (ListWebhooksResponse) {
     option (google.api.http) = {
-      get: "/env/webhooks"
+      get: "/webhooks"
+      additional_bindings: {
+        get: "/env/webhooks"
+      }
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "webhooks:read:list"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List webhooks"
-      description: "Lists all webhooks in the specified environment"
+      description: "Lists all webhooks in the specified environment. Prefer GET /v2/webhooks. The GET /v2/env/webhooks alias is deprecated but remains supported for backward compatibility."
       tags: "Webhooks"
       parameters: {
         headers: {
@@ -852,10 +981,132 @@ service V2 {
     };
   }
 
+  rpc UpdateWebhook(UpdateWebhookRequest) returns (UpdateWebhookResponse) {
+    option (google.api.http) = {
+      post: "/webhooks/{id}",
+      body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "webhooks:write:update"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Update webhook"
+      description: "Updates a webhook's name or transform. Omitted fields are left unchanged."
+      tags: "Webhooks"
+      parameters: {
+        headers: {
+          name: "X-Inngest-Env"
+          description: "Target environment for the webhook (e.g., 'production', 'staging', 'development')"
+          type: STRING
+          required: true
+        }
+      }
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+      responses: {
+        key: "200"
+        value: {
+          description: "Webhook successfully updated"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2UpdateWebhookResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "400"
+        value: {
+          description: "Bad Request - invalid input data"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "401"
+        value: {
+          description: "Unauthorized - authentication required"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "403"
+        value: {
+          description: "Forbidden - insufficient permissions"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "Webhook not found"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "413"
+        value: {
+          description: "Request body too large (max 16KiB)"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "Too Many Requests - rate limit exceeded"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "Internal Server Error"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+    };
+  }
+
   rpc PatchEnv(PatchEnvRequest) returns (PatchEnvsResponse) {
     option (google.api.http) = {
       patch: "/envs/{id}",
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "environments:write:update"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Update environment"
@@ -951,6 +1202,10 @@ service V2 {
     option (google.api.http) = {
       get: "/runs/{run_id}"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:get"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get function run"
       tags: "Runs"
@@ -968,6 +1223,10 @@ service V2 {
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse) {
     option (google.api.http) = {
       get: "/runs"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:list"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List runs"
@@ -987,6 +1246,10 @@ service V2 {
     option (google.api.http) = {
       get: "/apps/{app_id}/functions/{function_id}/runs"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List runs for a function"
       tags: "Runs"
@@ -1005,6 +1268,10 @@ service V2 {
     option (google.api.http) = {
       get: "/events/{event_id}/runs"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get event runs"
       tags: "Runs"
@@ -1019,10 +1286,59 @@ service V2 {
     };
   }
 
+  rpc CreateReplay(CreateReplayRequest) returns (CreateReplayResponse) {
+    option (google.api.http) = {
+      post: "/apps/{app_id}/functions/{function_id}/replays"
+      body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:write:replay"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Create replay"
+      tags: "Runs"
+      tags: "Beta"
+      description: "Creates an asynchronous replay for matching runs of one function. Cloud bounds have millisecond precision: from rounds down; until includes the end of its millisecond. Dev server bounds are inclusive at stored timestamp precision. Dev server replays run in memory and are lost on restart. Requests are not idempotent: retrying creates another replay. In Inngest Cloud, replays are listed on the function's Replays page in the dashboard. Scheduling is best effort and does not preserve event order."
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+      responses: {
+        key: "201"
+        value: {
+          description: "Replay successfully created"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2CreateReplayResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "400"
+        value: {
+          description: "Bad Request - invalid input data"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+    };
+  }
+
   rpc Rerun(RerunRequest) returns (RerunResponse) {
     option (google.api.http) = {
       post: "/runs/{run_id}/rerun"
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:write:rerun"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Rerun function run"
@@ -1043,6 +1359,10 @@ service V2 {
       post: "/runs/{run_id}/cancel"
       body: "*"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:write:cancel"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Cancel function run"
       tags: "Runs"
@@ -1060,6 +1380,10 @@ service V2 {
   rpc GetApp(GetAppRequest) returns (GetAppResponse) {
     option (google.api.http) = {
       get: "/apps/{app_id}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:read:get"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get app"
@@ -1079,6 +1403,10 @@ service V2 {
     option (google.api.http) = {
       get: "/apps"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get apps"
       tags: "Apps"
@@ -1093,10 +1421,108 @@ service V2 {
     };
   }
 
+  rpc CreateBuild(CreateBuildRequest) returns (CreateBuildResponse) {
+    option (google.api.http) = { post: "/builds/{name}" body: "*" };
+    option (authz) = { require_authz: true permission: "images:write:create" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Create a build"
+      description: "Upload one linux/amd64 docker-save tar or tar.gz to upload_url in a PUT request with every header in upload_headers, then commit the upload to start conversion. Requires image-build access."
+      tags: "Builds" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc CommitBuild(CommitBuildRequest) returns (BuildResponse) {
+    option (google.api.http) = { post: "/builds/{name}/{build_id}/commit" body: "*" };
+    option (authz) = { require_authz: true permission: "images:write:create" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Commit an upload and start the build"
+      tags: "Builds" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc GetBuild(GetBuildRequest) returns (BuildResponse) {
+    option (google.api.http) = { get: "/builds/{build_id}" };
+    option (authz) = { require_authz: true permission: "images:read:get" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get a build"
+      tags: "Builds" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc ListBuilds(ListBuildsRequest) returns (ListBuildsResponse) {
+    option (google.api.http) = { get: "/builds" };
+    option (authz) = { require_authz: true permission: "images:read:list" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List recent workspace builds"
+      tags: "Builds" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc CancelBuild(CancelBuildRequest) returns (BuildResponse) {
+    option (google.api.http) = { post: "/builds/{build_id}/cancel" body: "*" };
+    option (authz) = { require_authz: true permission: "images:write:cancel" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Cancel an unfinished build"
+      tags: "Builds" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+
+  rpc CreateDeploy(CreateDeployRequest) returns (CreateDeployResponse) {
+    option (google.api.http) = { post: "/deploys/{name}" body: "*" };
+    option (authz) = { require_authz: true permission: "images:write:create" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Create a deploy"
+      description: "Provide config from the selected apps entry in inngest.toml with exactly one of serve or connect. Memory defaults to 2048 MiB, CPU to 1 vCPU, and connect replicas to 1. Serve path defaults to /api/inngest and an omitted port is discovered from the image's exposed ports at launch. Omitted serve_config settings use node defaults. Upload one linux/amd64 docker-save tar or tar.gz to upload_url in a PUT request with every header in upload_headers, then commit the upload to build a function artifact. Runtime ENV, ENTRYPOINT, and CMD come from the image. Requires image-build access."
+      tags: "Deploys" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc CommitDeploy(CommitDeployRequest) returns (DeployResponse) {
+    option (google.api.http) = { post: "/deploys/{name}/{deploy_id}/commit" body: "*" };
+    option (authz) = { require_authz: true permission: "images:write:create" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Commit an upload and start the deploy"
+      tags: "Deploys" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc GetDeploy(GetDeployRequest) returns (DeployResponse) {
+    option (google.api.http) = { get: "/deploys/{deploy_id}" };
+    option (authz) = { require_authz: true permission: "images:read:get" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get a deploy"
+      tags: "Deploys" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc ListDeploys(ListDeploysRequest) returns (ListDeploysResponse) {
+    option (google.api.http) = { get: "/deploys" };
+    option (authz) = { require_authz: true permission: "images:read:list" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List recent workspace deploys"
+      tags: "Deploys" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+  rpc CancelDeploy(CancelDeployRequest) returns (DeployResponse) {
+    option (google.api.http) = { post: "/deploys/{deploy_id}/cancel" body: "*" };
+    option (authz) = { require_authz: true permission: "images:write:cancel" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Cancel an unfinished deploy"
+      tags: "Deploys" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+
   rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse) {
     option (google.api.http) = {
       post: "/sandboxes"
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:create"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create a sandbox"
@@ -1113,6 +1539,10 @@ service V2 {
 
   rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse) {
     option (google.api.http) = { get: "/sandboxes" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List sandboxes"
       tags: "Sandboxes"
@@ -1128,6 +1558,10 @@ service V2 {
 
   rpc GetSandbox(GetSandboxRequest) returns (GetSandboxResponse) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:get"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get a sandbox"
       tags: "Sandboxes"
@@ -1143,8 +1577,129 @@ service V2 {
 
   rpc DestroySandbox(DestroySandboxRequest) returns (DestroySandboxResponse) {
     option (google.api.http) = { delete: "/sandboxes/{sandbox_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:destroy"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Destroy a sandbox"
+      tags: "Sandboxes"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse) {
+    option (google.api.http) = { post: "/sandboxes/{sandbox_id}/pause" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:pause"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Pause a sandbox"
+      tags: "Sandboxes"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse) {
+    option (google.api.http) = { post: "/sandboxes/{sandbox_id}/resume" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:resume"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Resume a sandbox"
+      tags: "Sandboxes"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc CreateSandboxSnapshot(CreateSandboxSnapshotRequest) returns (CreateSandboxSnapshotResponse) {
+    option (google.api.http) = {
+      post: "/sandboxes/{sandbox_id}/snapshots"
+      body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:create_snapshot"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Create a sandbox snapshot"
+      tags: "Sandboxes"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc ListSandboxSnapshots(ListSandboxSnapshotsRequest) returns (ListSandboxSnapshotsResponse) {
+    option (google.api.http) = { get: "/snapshots" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:list_snapshots"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List sandbox snapshots"
+      tags: "Sandboxes"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc GetSandboxSnapshot(GetSandboxSnapshotRequest) returns (GetSandboxSnapshotResponse) {
+    option (google.api.http) = { get: "/snapshots/{snapshot_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:get_snapshot"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get a sandbox snapshot"
+      tags: "Sandboxes"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc DeleteSandboxSnapshot(DeleteSandboxSnapshotRequest) returns (DeleteSandboxSnapshotResponse) {
+    option (google.api.http) = { delete: "/snapshots/{snapshot_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:delete_snapshot"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Delete a sandbox snapshot"
       tags: "Sandboxes"
       tags: "Beta"
       security: {
@@ -1161,6 +1716,10 @@ service V2 {
       post: "/sandboxes/{sandbox_id}/exec"
       body: "*"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:exec"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Execute a command in a sandbox"
       tags: "Sandboxes"
@@ -1176,6 +1735,10 @@ service V2 {
 
   rpc StreamSandboxLogs(StreamSandboxLogsRequest) returns (stream StreamSandboxLogsResponse) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}/logs" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:stream_logs"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Stream sandbox logs"
       tags: "Sandboxes"
@@ -1194,6 +1757,10 @@ service V2 {
       put: "/sandboxes/{sandbox_id}/files"
       body: "body"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:write_file"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Write a sandbox file"
       tags: "Sandboxes"
@@ -1209,6 +1776,10 @@ service V2 {
 
   rpc ReadSandboxFile(ReadSandboxFileRequest) returns (stream google.api.HttpBody) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}/files" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:read_file"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Read a sandbox file"
       tags: "Sandboxes"
@@ -1227,6 +1798,10 @@ service V2 {
       post: "/sandboxes/{sandbox_id}/processes"
       body: "*"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:start_process"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Start a sandbox process"
       tags: "Sandboxes"
@@ -1242,6 +1817,10 @@ service V2 {
 
   rpc ListSandboxProcesses(ListSandboxProcessesRequest) returns (ListSandboxProcessesResponse) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}/processes" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:list_processes"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List sandbox processes"
       tags: "Sandboxes"
@@ -1257,6 +1836,10 @@ service V2 {
 
   rpc GetSandboxProcess(GetSandboxProcessRequest) returns (GetSandboxProcessResponse) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}/processes/{process_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:get_process"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get a sandbox process"
       tags: "Sandboxes"
@@ -1275,6 +1858,10 @@ service V2 {
       post: "/sandboxes/{sandbox_id}/processes/{process_id}/signals"
       body: "*"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:write:signal_process"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Signal a sandbox process"
       tags: "Sandboxes"
@@ -1290,6 +1877,10 @@ service V2 {
 
   rpc WaitSandboxProcess(WaitSandboxProcessRequest) returns (WaitSandboxProcessResponse) {
     option (google.api.http) = { post: "/sandboxes/{sandbox_id}/processes/{process_id}/wait" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:wait_process"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Wait for a sandbox process"
       tags: "Sandboxes"
@@ -1305,6 +1896,10 @@ service V2 {
 
   rpc GetSandboxProcessOutput(GetSandboxProcessOutputRequest) returns (GetSandboxProcessOutputResponse) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}/processes/{process_id}/output" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:get_process_output"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get sandbox process output"
       tags: "Sandboxes"
@@ -1320,6 +1915,10 @@ service V2 {
 
   rpc StreamSandboxProcessOutput(StreamSandboxProcessOutputRequest) returns (stream StreamSandboxProcessOutputResponse) {
     option (google.api.http) = { get: "/sandboxes/{sandbox_id}/processes/{process_id}/output/stream" };
+    option (authz) = {
+      require_authz: true
+      permission: "sandboxes:read:stream_process_output"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Stream sandbox process output"
       tags: "Sandboxes"
@@ -1337,6 +1936,10 @@ service V2 {
     option (google.api.http) = {
       post: "/runs/{run_id}/scores",
       body: "scores"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:write:create_score"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create score"
@@ -1356,6 +1959,10 @@ service V2 {
     option (google.api.http) = {
       post: "/apps/{app_id}/syncs",
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:write:sync"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Sync app"
@@ -1448,9 +2055,53 @@ service V2 {
     };
   }
 
+  rpc ListAppSyncs(ListAppSyncsRequest) returns (ListAppSyncsResponse) {
+    option (google.api.http) = { get: "/apps/{app_id}/syncs" };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:read:list_syncs"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List app syncs"
+      tags: "Apps"
+      tags: "Beta"
+      description: "Lists app syncs newest first. Cloud keeps syncs until the app is deleted, with no separate retention window. The dev server does not support sync history and returns 501 for both list and get. Use GetApp latestSync for the dev server's current state."
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc GetAppSync(GetAppSyncRequest) returns (GetAppSyncResponse) {
+    option (google.api.http) = { get: "/apps/{app_id}/syncs/{sync_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:read:get_sync"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get app sync"
+      tags: "Apps"
+      tags: "Beta"
+      description: "Gets an app sync. Cloud keeps syncs until the app is deleted, with no separate retention window. The dev server does not support sync history and returns 501 for both list and get. Use GetApp latestSync for the dev server's current state."
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
   rpc GetFunctionTrace(GetFunctionTraceRequest) returns (GetFunctionTraceResponse) {
     option (google.api.http) = {
       get: "/runs/{run_id}/trace"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:get_trace"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get function trace"
@@ -1470,9 +2121,214 @@ service V2 {
     option (google.api.http) = {
       get: "/apps/{app_id}/functions/{function_id}"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:read:get"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get function"
       description: "Fetches function configuration and status details for a function within an app"
+      tags: "Functions"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc CreateCancellation(CreateCancellationRequest) returns (CreateCancellationResponse) {
+    option (google.api.http) = {
+      post: "/apps/{app_id}/functions/{function_id}/cancellations"
+      body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:write:bulk_cancel"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Create a cancellation"
+      description: "Cancels a function's runs queued between from and until, inclusive, with millisecond precision. until may be up to now plus five seconds. There is no cap on range width; a from far in the past includes all queued runs through until. Includes runs that have never started, even when the function is paused. Running runs stop before their next step; sleeping or waiting runs are cancelled when they next resume. A step already executing may finish. The optional if expression filters the triggering event. Returns 201 when created; cancellation happens asynchronously. Not idempotent: each request creates another cancellation."
+      tags: "Runs"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+      responses: {
+        key: "201"
+        value: {
+          description: "Cancellation created"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2CreateCancellationResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "400"
+        value: {
+          description: "Invalid cancellation request"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "401"
+        value: {
+          description: "Authentication required"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "403"
+        value: {
+          description: "Permission denied"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "Function not found"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "Rate limit exceeded"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "Unable to create cancellation"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "501"
+        value: {
+          description: "Cancellation creation is not implemented"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+    };
+  }
+
+  rpc PauseFunction(PauseFunctionRequest) returns (PauseFunctionResponse) {
+    option (google.api.http) = {
+      post: "/apps/{app_id}/functions/{function_id}/pause"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:write:pause"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Pause a function"
+      description: "Pauses a function. Idempotent: pausing a paused function returns 200 and changes nothing. Send no request body. Runs already executing may continue. In Cloud, the pause can take up to a minute to apply, new runs are skipped while paused, and runs still unfinished after 7 days paused are cancelled, same as pausing in the dashboard. Wait for a pause or resume to finish before sending the opposite action: requests sent close together can be skipped or apply out of order. Confirm with GetFunction after the cache has refreshed and retry if needed. In the dev server, the pause applies right away, new runs stay queued, and it lasts until resumed or restarted. Use PauseFunctions to pause up to 500 functions in one request."
+      tags: "Functions"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc ResumeFunction(ResumeFunctionRequest) returns (ResumeFunctionResponse) {
+    option (google.api.http) = {
+      post: "/apps/{app_id}/functions/{function_id}/resume"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:write:resume"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Resume a function"
+      description: "Resumes a paused function. Idempotent: resuming a function that is not paused returns 200 with isPaused: false. The dev server still wakes the queue so retries can recover a failed wake. Send no request body. In Cloud, the response reflects the requested state; the resume can take up to a minute to apply. A future scheduled pause returns 409 and is left unchanged. New runs skipped while paused are not recreated. Wait for a pause or resume to finish before sending the opposite action: requests sent close together can be skipped or apply out of order. Confirm with GetFunction after the cache has refreshed and retry if needed. In the dev server, resume clears the pause after waking the queue; a failed wake leaves the pause in place. Queued runs can then start. Use ResumeFunctions to resume up to 500 functions in one request."
+      tags: "Functions"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc PauseFunctions(PauseFunctionsRequest) returns (PauseFunctionsResponse) {
+    option (google.api.http) = {
+      post: "/apps/{app_id}/functions/pause"
+      body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:write:pause"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Pause functions"
+      description: "Pauses functions in one app. Idempotent. Accepts up to 500 unique IDs, at most 256 bytes each, in a body of at most 256 KiB of JSON. Split larger sets into multiple requests. Cloud limits bulk calls to a lower rate (about 1 per 5 seconds on most plans), so quick retries can get a 429. Returns one result per ID in request order; failures do not stop the rest. An unknown app returns 200 with not_found for every ID, so check each result. The path app ID is used; any appId in the body is ignored. Running work may continue. In Cloud, pauses can take up to a minute to apply, new runs are skipped, and unfinished runs are cancelled after 7 days paused. In the dev server, pauses apply immediately, new runs stay queued, and pauses last until resumed or restarted. Wait for each pause or resume request to finish before sending the opposite action; confirm with GetFunction after the cache refreshes and retry if needed."
+      tags: "Functions"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc ResumeFunctions(ResumeFunctionsRequest) returns (ResumeFunctionsResponse) {
+    option (google.api.http) = {
+      post: "/apps/{app_id}/functions/resume"
+      body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:write:resume"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Resume functions"
+      description: "Resumes functions in one app. Idempotent. Accepts up to 500 unique IDs, at most 256 bytes each, in a body of at most 256 KiB of JSON. Split larger sets into multiple requests. Cloud limits bulk calls to a lower rate (about 1 per 5 seconds on most plans), so quick retries can get a 429. Returns one result per ID in request order; failures do not stop the rest. An unknown app returns 200 with not_found for every ID, so check each result. The path app ID is used; any appId in the body is ignored. In Cloud, the response reflects the requested state; resumes can take up to a minute to apply. Future scheduled pauses return per-function errors and stay unchanged. Skipped runs are not recreated. In the dev server, each queue is woken before its pause is cleared; a failed wake leaves that function paused. Retries wake queues again. Wait for each pause or resume request to finish before sending the opposite action; confirm with GetFunction after the cache refreshes and retry if needed."
       tags: "Functions"
       tags: "Beta"
       security: {
@@ -1488,6 +2344,10 @@ service V2 {
     option (google.api.http) = {
       get: "/apps/{app_id}/functions"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get functions"
       description: "Lists function configuration and status details for an app"
@@ -1502,10 +2362,44 @@ service V2 {
     };
   }
 
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse) {
+    option (google.api.http) = { get: "/events" };
+    option (authz) = {
+      require_authz: true
+      permission: "events:read:list"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List events"
+      description: "Lists events in descending internal-ID order, excluding internal inngest/ events. Time filters use received time; client-seeded IDs can differ from received-time order. Payloads are omitted unless include=payload. The dev server returns events stored in its database, which is in-memory by default and lost on restart. Cloud returns the same events as the dashboard and v1 API, subject to the plan's event retention."
+      tags: "Events"
+      tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+
+  rpc GetEvent(GetEventRequest) returns (GetEventResponse) {
+    option (google.api.http) = { get: "/events/{event_id}" };
+    option (authz) = {
+      require_authz: true
+      permission: "events:read:get"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get an event"
+      description: "Gets an event by its internal ID. Internal inngest/ events are not returned. Payloads are omitted unless include=payload. The dev server returns events stored in its database, which is in-memory by default and lost on restart. Cloud returns the same events as the dashboard and v1 API, subject to the plan's event retention."
+      tags: "Events"
+      tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+
   rpc SendEvent(SendEventRequest) returns (SendEventResponse) {
     option (google.api.http) = {
       post: "/events",
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "events:write:send"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Send event"
@@ -1601,6 +2495,10 @@ service V2 {
     option (google.api.http) = {
       post: "/apps/{app_id}/functions/{function_id}/invoke",
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:write:invoke"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Invoke function"
@@ -1740,6 +2638,10 @@ service V2 {
     option (google.api.http) = {
       get: "/insights/tables"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "insights:read:list_tables"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List insights tables"
       tags: "Insights"
@@ -1801,6 +2703,10 @@ service V2 {
   rpc ListInsightsEventSchemas(ListInsightsEventSchemasRequest) returns (ListInsightsEventSchemasResponse) {
     option (google.api.http) = {
       get: "/insights/events/schemas"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "insights:read:list_event_schemas"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List event type schemas"
@@ -1875,6 +2781,10 @@ service V2 {
     option (google.api.http) = {
       post: "/insights/query/prompt",
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "insights:read:prompt"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Generate insights query from prompt"
@@ -1960,6 +2870,10 @@ service V2 {
     option (google.api.http) = {
       post: "/insights/query",
       body: "*"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "insights:read:query"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Query insights"
@@ -2059,6 +2973,10 @@ service V2 {
         get: "/apps/{app_id}/functions/{function_id}/experiments"
       }
     };
+    option (authz) = {
+      require_authz: true
+      permission: "experiments:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List experiments"
       tags: "Experiments"
@@ -2076,6 +2994,10 @@ service V2 {
   rpc GetExperiment(GetExperimentRequest) returns (GetExperimentResponse) {
     option (google.api.http) = {
       get: "/apps/{app_id}/functions/{function_id}/experiments/{experiment_id=**}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "experiments:read:get"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get experiment aggregates"
@@ -2095,6 +3017,10 @@ service V2 {
     option (google.api.http) = {
       get: "/sessions"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "sessions:read:list_keys"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List session keys"
       tags: "Sessions"
@@ -2112,6 +3038,10 @@ service V2 {
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse) {
     option (google.api.http) = {
       get: "/sessions/{session_key}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "sessions:read:list"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List sessions"
@@ -2131,6 +3061,10 @@ service V2 {
     option (google.api.http) = {
       get: "/sessions/{session_key}/{session_id=**}/runs"
     };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:list"
+    };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List session runs"
       tags: "Sessions"
@@ -2142,6 +3076,20 @@ service V2 {
           value: {}
         }
       }
+    };
+  }
+
+  rpc SubmitFeedback(SubmitFeedbackRequest) returns (SubmitFeedbackResponse) {
+    option (google.api.http) = { post: "/feedback", body: "*" };
+    option (authz) = {
+      require_authz: true
+      permission: "feedback:write:create"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Submit product feedback"
+      tags: "Feedback"
+      description: "Sends user-requested product feedback to Inngest support. Cloud only. Submit only feedback the user has asked to share; do not include credentials, secrets, or run payloads. Creates a support ticket, so retries may create duplicates. Requires feedback:write:create. No environment selection is required."
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
 }
@@ -2190,6 +3138,11 @@ enum FunctionRunStatus {
   FUNCTION_RUN_STATUS_COMPLETED = 3;
   FUNCTION_RUN_STATUS_FAILED = 4;
   FUNCTION_RUN_STATUS_CANCELLED = 5;
+  FUNCTION_RUN_STATUS_SKIPPED = 6;
+  // PAUSED is synthetic: the run is RUNNING, but its function is paused.
+  FUNCTION_RUN_STATUS_PAUSED = 7;
+  // UNKNOWN is returned when the persisted run status cannot be recognized.
+  FUNCTION_RUN_STATUS_UNKNOWN = 8;
 }
 
 enum TraceSpanStatus {
@@ -2217,6 +3170,7 @@ message FunctionRef {
   string id = 1;
   string name = 2;
   AppRef app = 3;
+  optional string slug = 4;
 }
 
 message AppRef {
@@ -2353,11 +3307,32 @@ message FunctionRun {
   optional uint64 duration_ms = 8;
   RunTrigger trigger = 9;
   optional google.protobuf.Struct output = 10;
+  optional bool is_deferred = 11;
+  // Prevent reuse from causing old protobuf, JSON, or TextFormat payloads to be
+  // interpreted with different field semantics.
+  reserved 12;
+  reserved "has_ai";
+  RunDeferredFrom deferred_from = 13 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The function that deferred this run. Present when requested with include=deferredFrom."
+    }
+  ];
 }
 
 message GetFunctionRunRequest {
   string run_id = 1;
-  optional bool include_output = 2;
+  optional bool include_output = 2 [
+    deprecated = true,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Deprecated. Use include=output."
+    }
+  ];
+  repeated string include = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional run expansions selected by their lowerCamelCase API names."
+      enum: "output"
+    }
+  ];
 }
 
 message GetFunctionRunResponse {
@@ -2367,7 +3342,12 @@ message GetFunctionRunResponse {
 
 message GetEventRunsRequest {
   string event_id = 1;
-  optional bool include_output = 2;
+  optional bool include_output = 2 [
+    deprecated = true,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Deprecated. Use include=output."
+    }
+  ];
   optional string cursor = 3 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Pagination cursor from previous response"
@@ -2377,6 +3357,12 @@ message GetEventRunsRequest {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Number of runs to return per page (min: 1, max: 40)"
       default: "20"
+    }
+  ];
+  repeated string include = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional run expansions selected by their lowerCamelCase API names."
+      enum: "output"
     }
   ];
 }
@@ -2430,6 +3416,9 @@ message TraceSpanMetadata {
   string kind = 2;
   map<string, string> values = 3;
   google.protobuf.Timestamp updated_at = 4;
+  // Whether kind is user-defined. kind may be returned without its
+  // userland/inngest prefix, so this tells a user kind from an internal one.
+  bool is_user = 5;
 }
 
 message TraceSpan {
@@ -2446,6 +3435,15 @@ message TraceSpan {
   optional google.protobuf.Struct output = 11;
   repeated TraceSpanMetadata metadata = 12;
   repeated TraceSpan children = 13;
+  // The kind of step this span is, such as "RUN" or "SLEEP". "SPAN_GROUP"
+  // marks a virtual span grouping the steps called inside an SDK span group.
+  optional string step_type = 14;
+  // The kind its caller gave a span group, such as "job" or "agent". Absent
+  // for steps and for groups without one.
+  optional string group_kind = 15;
+  // The library that created this step or span group on the user's behalf,
+  // as "<package>@<version>", such as "@inngest/ci@0.1.0". Absent otherwise.
+  optional string origin = 16;
 }
 
 message FunctionTrace {
@@ -2455,7 +3453,18 @@ message FunctionTrace {
 
 message GetFunctionTraceRequest {
   string run_id = 1;
-  optional bool include_output = 2;
+  optional bool include_output = 2 [
+    deprecated = true,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Deprecated. Use include=output."
+    }
+  ];
+  repeated string include = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional trace expansions selected by their lowerCamelCase API names."
+      enum: "output"
+    }
+  ];
 }
 
 message GetFunctionTraceResponse {
@@ -2478,6 +3487,7 @@ enum AppMethod {
   APP_METHOD_SERVE = 1;
   APP_METHOD_CONNECT = 2;
   APP_METHOD_API = 3;
+  APP_METHOD_INNGEST_SERVE = 4;
 }
 
 message App {
@@ -2716,6 +3726,82 @@ message FetchAccountResponse {
   ResponseMetadata metadata = 2;
 }
 
+message GetAccountUsageRequest {}
+
+message AccountUsage {
+  int64 executions = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Executions used in the current period: function runs plus steps, across all environments. May lag recent activity; accounts without a finite execution cap may use counts cached for up to 24 hours"
+    }
+  ];
+  optional int64 executions_limit = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Executions included in the plan for the period. Usage can go past it when the plan allows overage. Omitted when unlimited"
+    }
+  ];
+  google.protobuf.Timestamp period_start = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Start of the current period, inclusive"
+    }
+  ];
+  google.protobuf.Timestamp period_end = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "End of the current period, exclusive"
+    }
+  ];
+  AccountUsageExecutionCap execution_cap = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Configured execution-cap policy. Omitted when no finite cap is configured. Does not report whether the account is currently blocked"
+    }
+  ];
+  AccountUsageSeats seats = 6;
+  AccountUsageLimits limits = 7;
+}
+
+message AccountUsageExecutionCap {
+  int64 limit = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Execution threshold for refusing new runs when enforcement is enabled: included allowance plus the configured overage buffer"
+    }
+  ];
+  bool enforced = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Whether execution-cap enforcement is enabled for the account"
+    }
+  ];
+}
+
+message AccountUsageSeats {
+  int64 used = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Current account membership count, not a monthly total"
+    }
+  ];
+  optional int64 limit = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Effective seat allowance, including add-ons and account overrides. Omitted when unlimited"
+    }
+  ];
+}
+
+message AccountUsageLimits {
+  optional int64 concurrent_steps = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Effective base concurrent-step limit, including the platform ceiling and excluding burst capacity. Does not report current utilization"
+    }
+  ];
+  optional int64 workers = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Effective limit on concurrent Connect worker connections, including the platform ceiling. Does not report current utilization"
+    }
+  ];
+}
+
+message GetAccountUsageResponse {
+  AccountUsage data = 1;
+  ResponseMetadata metadata = 2;
+}
+
 message Account {
   string id = 1;
   string email = 2;
@@ -2809,7 +3895,7 @@ message SigningKey {
 message CreateWebhookRequest {
   string name = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Descriptive name for the webhook"
+      description: "Descriptive name for the webhook (max 128 characters)"
       example: "\"Payment Processing Webhook\""
     }
   ];
@@ -2874,6 +3960,31 @@ message ListWebhooksResponse {
   repeated Webhook data = 1;
   ResponseMetadata metadata = 2;
   Page page = 3;
+}
+
+message UpdateWebhookRequest {
+  string id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The ID of the webhook to update"
+    }
+  ];
+  optional string name = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "New name for the webhook (max 128 characters)"
+      example: "\"Payment Processing Webhook\""
+    }
+  ];
+  optional string transform = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "New inline JS transform function for incoming events"
+      example: "\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\""
+    }
+  ];
+}
+
+message UpdateWebhookResponse {
+  Webhook data = 1;
+  ResponseMetadata metadata = 2;
 }
 
 message Webhook {
@@ -3161,6 +4272,106 @@ message SyncAppError {
   string message = 2;
 }
 
+message ListAppSyncsRequest {
+  string app_id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The user-defined app ID"
+    }
+  ];
+  optional string cursor = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Pagination cursor from previous response: the UUID of the last returned sync"
+    }
+  ];
+  optional int32 limit = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Number of syncs to return per page: 1-100; 0 or omitted uses 20"
+      default: "20"
+    }
+  ];
+}
+
+message ListAppSyncsResponse {
+  repeated Sync data = 1;
+  ResponseMetadata metadata = 2;
+  Page page = 3;
+}
+
+message GetAppSyncRequest {
+  string app_id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The user-defined app ID"
+    }
+  ];
+  string sync_id = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Sync UUID"
+    }
+  ];
+}
+
+message GetAppSyncResponse {
+  Sync data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message Sync {
+  string id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Sync UUID, matching the ID returned by SyncApp"
+    }
+  ];
+  string app_id = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The user-defined app ID"
+    }
+  ];
+  string status = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Status of the sync. `success` and `duplicate` are successful terminal states. `duplicate` means the sync payload matched the previous successful sync, so no function configuration changes were applied. `error` is a failed terminal state, and `pending` means the sync is still in progress."
+      enum: "pending"
+      enum: "success"
+      enum: "error"
+      enum: "duplicate"
+    }
+  ];
+  optional string url = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "URL for the Inngest endpoint in the app"
+    }
+  ];
+  optional string sdk_language = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SDK language reported by this sync"
+    }
+  ];
+  optional string sdk_version = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SDK version reported by this sync"
+    }
+  ];
+  optional string framework = 7 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Framework reported by this sync"
+    }
+  ];
+  optional string app_version = 8 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "App version reported by this sync"
+    }
+  ];
+  optional SyncAppError error = 9 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Error, including a code and message"
+    }
+  ];
+  google.protobuf.Timestamp created_at = 13 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "When the sync was created"
+    }
+  ];
+}
+
 message QueryInsightsRequest {
   string query = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -3190,6 +4401,29 @@ message QueryInsightsData {
       description: "Any non-fatal diagnostics related to the insights query execution"
     }
   ];
+  InsightsQueryInfo info = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Which tables the query read and whether its result was capped by the default row limit"
+    }
+  ];
+}
+
+message InsightsQueryInfo {
+  optional string primary_table = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The table the query's outermost FROM reads, if there is exactly one"
+    }
+  ];
+  repeated string tables = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Every table the query reads"
+    }
+  ];
+  bool limited = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Whether the server applied the default row limit or reduced an explicit LIMIT to the maximum"
+    }
+  ];
 }
 
 message InsightsOutputColumn {
@@ -3203,6 +4437,47 @@ message InsightsOutputColumn {
       description: "Data type of the column (e.g., 'string', 'number', 'boolean')"
     }
   ];
+  repeated InsightsPathHint path_hints = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "What kind of ID each JSON path into this column's values holds (an empty path is the column's own value), e.g. runs.inputs' [*].id path holds event IDs. Empty when the column isn't traceable to a known table column."
+    }
+  ];
+}
+
+message InsightsPathHint {
+  repeated InsightsPathSegment path = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Path into the column's value; empty for the column's own value"
+    }
+  ];
+  InsightsColumnHint hint = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "What the value at path holds"
+    }
+  ];
+}
+
+message InsightsPathSegment {
+  optional string key = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Object key, unset when wildcard is true"
+    }
+  ];
+  bool wildcard = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Every element of an array"
+    }
+  ];
+}
+
+enum InsightsColumnHint {
+  INSIGHTS_COLUMN_HINT_UNSPECIFIED = 0;
+  INSIGHTS_COLUMN_HINT_APP_ID = 1;
+  INSIGHTS_COLUMN_HINT_FUNCTION_ID = 2;
+  INSIGHTS_COLUMN_HINT_RUN_ID = 3;
+  INSIGHTS_COLUMN_HINT_EVENT_ID = 4;
+  // A session reference: a {key, id} object, not a bare ID string.
+  INSIGHTS_COLUMN_HINT_SESSION = 5;
 }
 
 enum InsightsOutputColumnType {
@@ -3217,7 +4492,7 @@ enum InsightsOutputColumnType {
 message InsightsRow {
   repeated google.protobuf.Value values = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Values for a single row of the insights query result, where each value corresponds to a column. The value is represented as a JSON object to allow for flexible typing (e.g., string, number, boolean, etc.)"
+      description: "Values for a single row of the insights query result, where each value corresponds to a column. The value is represented as a JSON object to allow for flexible typing (e.g., string, number, boolean, etc.)."
     }
   ];
 }
@@ -3561,7 +4836,12 @@ message SessionRun {
 }
 
 message ListRunsRequest {
-  optional bool include_output = 1;
+  optional bool include_output = 1 [
+    deprecated = true,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Deprecated. Use include=output."
+    }
+  ];
   optional string cursor = 2 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Pagination cursor from previous response"
@@ -3591,7 +4871,7 @@ message ListRunsRequest {
   ];
   repeated string status = 7 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Statuses to include, using response status values such as COMPLETED, FAILED, RUNNING, QUEUED, or CANCELLED"
+      description: "Statuses to include, using response status values such as COMPLETED, FAILED, RUNNING, QUEUED, CANCELLED, SKIPPED, or PAUSED"
     }
   ];
   repeated string app_id = 8 [
@@ -3615,12 +4895,29 @@ message ListRunsRequest {
       default: "DESC"
     }
   ];
+  optional string query = 12 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "CEL expression used to filter runs by event, output, or error data"
+    }
+  ];
+  repeated string include = 13 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional run expansions selected by their lowerCamelCase API names."
+      enum: "output"
+      enum: "deferredFrom"
+    }
+  ];
 }
 
 message ListFunctionRunsRequest {
   string app_id = 1;
   string function_id = 2;
-  optional bool include_output = 3;
+  optional bool include_output = 3 [
+    deprecated = true,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Deprecated. Use include=output."
+    }
+  ];
   optional string cursor = 4 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Pagination cursor from previous response"
@@ -3650,7 +4947,7 @@ message ListFunctionRunsRequest {
   ];
   repeated string status = 9 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Statuses to include, using response status values such as COMPLETED, FAILED, RUNNING, QUEUED, or CANCELLED"
+      description: "Statuses to include, using response status values such as COMPLETED, FAILED, RUNNING, QUEUED, CANCELLED, SKIPPED, or PAUSED"
     }
   ];
   optional bool is_deferred = 10 [
@@ -3662,6 +4959,18 @@ message ListFunctionRunsRequest {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Sort direction. Accepts ASC or DESC."
       default: "DESC"
+    }
+  ];
+  optional string query = 12 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "CEL expression used to filter runs by event, output, or error data"
+    }
+  ];
+  repeated string include = 13 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional run expansions selected by their lowerCamelCase API names."
+      enum: "output"
+      enum: "deferredFrom"
     }
   ];
 }
@@ -3692,6 +5001,351 @@ message CancelRunData {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Cancelled run ID"
       example: "\"01hp1zx8m3ng9vp6qn0xk7j4cy\""
+    }
+  ];
+}
+
+message RunDeferredFrom {
+  string function_slug = 1;
+  optional string function_name = 2;
+}
+
+message PauseFunctionRequest {
+  // App ID.
+  string app_id = 1;
+  // Function ID.
+  string function_id = 2;
+}
+
+message PauseFunctionResponse {
+  Function data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message ResumeFunctionRequest {
+  // App ID.
+  string app_id = 1;
+  // Function ID.
+  string function_id = 2;
+}
+
+message ResumeFunctionResponse {
+  Function data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message PauseFunctionsRequest {
+  string app_id = 1;
+  repeated string function_ids = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Function IDs in the app. 1 to 500 unique strings, at most 256 bytes each. Send IDs as plain strings, not URL-encoded."
+      example: "[\"send-welcome-email\", \"sync-user\"]"
+      min_items: 1
+      max_items: 500
+    }
+  ];
+}
+
+message PauseFunctionsResponse {
+  repeated FunctionPauseResult data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message ResumeFunctionsRequest {
+  string app_id = 1;
+  repeated string function_ids = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Function IDs in the app. 1 to 500 unique strings, at most 256 bytes each. Send IDs as plain strings, not URL-encoded."
+      example: "[\"send-welcome-email\", \"sync-user\"]"
+      min_items: 1
+      max_items: 500
+    }
+  ];
+}
+
+message ResumeFunctionsResponse {
+  repeated FunctionPauseResult data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message FunctionPauseResult {
+  string function_id = 1;
+  oneof result {
+    Function function = 2;
+    Error error = 3;
+  }
+}
+
+message ListEventsRequest {
+  optional string cursor = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "ID of the last returned event from the previous response. Reuse the same filters and metadata.timeRange on subsequent pages."
+    }
+  ];
+  optional int32 limit = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Number of events per page (min: 1, max: 50). With include=payload the maximum and default are 5; otherwise the default is 40. Zero uses the default. Events can be up to 5 MiB in Cloud (less on lower plans)."
+      default: "40"
+    }
+  ];
+  optional google.protobuf.Timestamp from = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive received-time lower bound. Defaults to one hour before until, or one hour before the current time if until is omitted. Must not be after until. The effective window is returned in metadata.timeRange."
+    }
+  ];
+  optional google.protobuf.Timestamp until = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive received-time upper bound. Defaults to the current time. When from is omitted, it defaults to one hour before this bound. The effective window is returned in metadata.timeRange."
+    }
+  ];
+  repeated string name = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Exact event names to include. Repeat to match any of up to 20 names, with up to 256 characters each and no backslashes or control characters."
+    }
+  ];
+  repeated string include = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional event expansions. Use payload to return the stored event JSON. Payloads can contain personal data and be large, so request them only when needed. Default CLI and MCP OAuth scopes include events:read:*, so agents can read payloads."
+      enum: "payload"
+    }
+  ];
+}
+
+message GetEventRequest {
+  string event_id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Internal event ULID, also used by GetEventRuns."
+    }
+  ];
+  repeated string include = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional event expansions. Use payload to return the stored event JSON. Payloads can contain personal data and be large, so request them only when needed. Default CLI and MCP OAuth scopes include events:read:*, so agents can read payloads. Events can be up to 5 MiB in Cloud (less on lower plans)."
+      enum: "payload"
+    }
+  ];
+}
+
+message ListEventsResponse {
+  repeated Event data = 1;
+  ResponseMetadata metadata = 2;
+  Page page = 3;
+}
+
+message GetEventResponse {
+  Event data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message Event {
+  string id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Internal event ULID, also used by GetEventRuns."
+    }
+  ];
+  string name = 2;
+  google.protobuf.Timestamp received_at = 3;
+  google.protobuf.Timestamp occurred_at = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Event timestamp supplied by the sender. Omitted when the stored timestamp is zero."
+    }
+  ];
+  EventSource source = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Event source, when available. Usually absent in the dev server."
+    }
+  ];
+  string idempotency_key = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Sender-supplied event ID used for idempotency."
+    }
+  ];
+  optional string version = 7;
+  google.protobuf.Struct payload = 8 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Stored event JSON (name, data, user, ts, id, v). Present only with include=payload. Payloads can contain personal data and be large, so request them only when needed. Numbers in payloads are JSON float64, so integers above 2^53 may lose precision."
+    }
+  ];
+}
+
+message EventSource {
+  optional string id = 1;
+  optional string name = 2;
+}
+
+message CreateReplayRequest {
+  string app_id = 6 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SDK app ID containing the function"
+      example: "\"my-app\""
+    }
+  ];
+  string name = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Replay name, between 3 and 64 characters"
+      example: "\"Replay cancelled orders\""
+    }
+  ];
+  string function_id = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SDK function ID within the app. Legacy app-prefixed function IDs are also accepted (at most 256 bytes)."
+    }
+  ];
+  google.protobuf.Timestamp from = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive start of the queued-at time range"
+    }
+  ];
+  google.protobuf.Timestamp until = 4 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive end of the queued-at time range. May equal from. Values up to 5 seconds in the future are accepted for clock skew and clamped to the current server time; later values return HTTP 400."
+    }
+  ];
+  repeated string statuses = 5 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Run statuses to replay. Accepts ALL, COMPLETED, FAILED, CANCELLED, or SKIPPED_PAUSED. ALL cannot be combined with another status. Between 1 and 5 values are required, including duplicates; exceeding this limit returns HTTP 400."
+      enum: "ALL"
+      enum: "COMPLETED"
+      enum: "FAILED"
+      enum: "CANCELLED"
+      enum: "SKIPPED_PAUSED"
+    }
+  ];
+}
+
+message CreateReplayResponse {
+  Replay data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message Replay {
+  string id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Replay ID"
+      example: "\"550e8400-e29b-41d4-a716-446655440000\""
+    }
+  ];
+  google.protobuf.Timestamp created_at = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Time the replay was created"
+    }
+  ];
+  string name = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Replay name, between 3 and 64 characters. Echoes the request after trimming surrounding whitespace."
+    }
+  ];
+  string function_id = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SDK function ID within the app. Legacy app-prefixed function IDs are also accepted (at most 256 bytes)."
+    }
+  ];
+  google.protobuf.Timestamp from = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive start of the queued-at time range. Echoes the request timestamp normalized to UTC."
+    }
+  ];
+  google.protobuf.Timestamp until = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive end of the queued-at time range. May equal from. Values up to 5 seconds in the future are accepted for clock skew and clamped to the current server time; later values return HTTP 400. Echoes the request timestamp normalized to UTC and clamped when necessary."
+    }
+  ];
+  repeated string statuses = 7 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Run statuses to replay. Accepts ALL, COMPLETED, FAILED, CANCELLED, or SKIPPED_PAUSED. ALL cannot be combined with another status. Between 1 and 5 values are required, including duplicates; exceeding this limit returns HTTP 400. Echoes the normalized request with surrounding whitespace trimmed, values uppercased, and duplicates removed."
+      enum: "ALL"
+      enum: "COMPLETED"
+      enum: "FAILED"
+      enum: "CANCELLED"
+      enum: "SKIPPED_PAUSED"
+    }
+  ];
+}
+
+message CreateCancellationRequest {
+  string app_id = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SDK app ID containing the function"
+      example: "\"my-app\""
+    }
+  ];
+  string function_id = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = { description: "SDK function ID within the app. Legacy app-prefixed function IDs are also accepted (at most 256 bytes)." }
+  ];
+  google.protobuf.Timestamp from = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = { description: "Inclusive lower bound on run queued time, with millisecond precision. No limit on range width." }
+  ];
+  google.protobuf.Timestamp until = 4 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = { description: "Inclusive upper bound on run queued time, with millisecond precision. May be up to now plus five seconds." }
+  ];
+  optional string if = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = { description: "CEL expression over event, the triggering event. Maximum 1024 characters; macros and non-logical functions are restricted." }
+  ];
+  optional string name = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = { description: "Optional name, trimmed of surrounding whitespace. Must contain 1 to 255 characters when provided." }
+  ];
+}
+
+message CreateCancellationResponse {
+  Cancellation data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message Cancellation {
+  string id = 1;
+  string app_id = 2;
+  string function_id = 3;
+  optional string name = 4;
+  google.protobuf.Timestamp from = 5;
+  google.protobuf.Timestamp until = 6;
+  optional string if = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
+
+message SubmitFeedbackRequest {
+  string feedback = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Feedback to share with Inngest support, up to 10000 characters. Do not include secrets or sensitive run data."
+    }
+  ];
+  optional string operation = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional API operation, CLI command, or MCP tool this feedback concerns, up to 200 characters."
+    }
+  ];
+  optional string email = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional reply-to email, up to 254 characters. Treated as unverified contact information, not as the submitter identity."
+    }
+  ];
+  optional string name = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Optional contact name, up to 200 characters. Treated as caller-supplied contact information."
+    }
+  ];
+}
+
+message SubmitFeedbackResponse {
+  FeedbackData data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message FeedbackData {
+  bool accepted = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "True only after the support ticket was created."
     }
   ];
 }

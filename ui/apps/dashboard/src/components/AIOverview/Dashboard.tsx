@@ -109,8 +109,10 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
   const parsedStart = toDate(start);
   const parsedEnd = toDate(end);
 
-  // `loadedAt` bumps on router.invalidate(), so RefreshButton refires queries.
-  const loadedAt = useRouterState({ select: (s) => s.loadedAt });
+  // `updatedAt` bumps on router.invalidate(), so RefreshButton refires queries.
+  const updatedAt = useRouterState({
+    select: (s) => s.matches.at(-1)?.updatedAt,
+  });
 
   const range = useMemo(() => {
     if (parsedStart && parsedEnd) {
@@ -119,7 +121,7 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
     const to = new Date();
     const dur = parsedDuration || DEFAULT_DURATION;
     return { from: subtractDuration(to, dur), to };
-  }, [start, end, duration, loadedAt]);
+  }, [start, end, duration, updatedAt]);
 
   const timeRange = useMemo(
     () => ({ from: range.from.toISOString(), to: range.to.toISOString() }),
@@ -263,11 +265,11 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
         };
 
   return (
-    <div className="bg-canvasBase mx-auto flex h-full w-full max-w-[1500px] flex-col px-6">
-      {showEmptyState && <AIOverviewEmptyState compact className="mt-3" />}
-      {error && <Error message="There was an error loading the AI Overview." />}
+    <div className="bg-canvasBase no-scrollbar min-h-0 w-full flex-1 overflow-y-auto [&::-webkit-scrollbar]:hidden">
+      <div className="mx-auto w-full max-w-[1500px] px-6 pb-6">
+        {showEmptyState && <AIOverviewEmptyState compact className="mt-3" />}
+        {error && <Error message="There was an error loading the AI Overview." />}
 
-      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [&::-webkit-scrollbar]:hidden">
         <div className="bg-canvasBase flex flex-row items-center gap-1.5 pb-3 pt-6">
           <SelectGroup>
             <span className="border-muted bg-modalBase text-muted box-content flex h-[24px] items-center rounded border px-1.5 text-[13px]">

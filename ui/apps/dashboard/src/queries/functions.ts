@@ -25,6 +25,7 @@ const GetFunctionsUsageDocument = graphql(`
           name
           isPaused
           isArchived
+          isDraining
           triggers {
             type
             value
@@ -87,6 +88,7 @@ const GetFunctionsDocument = graphql(`
           name
           isPaused
           isArchived
+          isDraining
           triggers {
             type
             value
@@ -220,6 +222,7 @@ const GetFunctionDocument = graphql(`
           }
         }
         keyQueuesEnabled
+        isDraining
       }
     }
   }
@@ -227,16 +230,19 @@ const GetFunctionDocument = graphql(`
 
 type UseFunctionParams = {
   functionSlug: string;
+  pause?: boolean;
 };
 
 export const useFunction = ({
   functionSlug,
+  pause,
 }: UseFunctionParams): UseQueryResponse<
   GetFunctionQuery,
   { environmentID: string; slug: string }
 > => {
   const environment = useEnvironment();
   const [result, refetch] = useQuery({
+    pause,
     query: GetFunctionDocument,
     variables: {
       environmentID: environment.id,

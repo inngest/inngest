@@ -14,8 +14,14 @@ import (
 var (
 	privateIPBlocks []*net.IPNet
 	nat64blocks     []*net.IPNet
-	cachedResolver  dnscache.DNSResolver
-	once            sync.Once
+	// nat64WellKnownPrefix is the RFC 6052 prefix that NAT64 gateways
+	// translate to the IPv4 address in the last four bytes.
+	nat64WellKnownPrefix = &net.IPNet{
+		IP:   net.ParseIP("64:ff9b::"),
+		Mask: net.CIDRMask(96, 128),
+	}
+	cachedResolver dnscache.DNSResolver
+	once           sync.Once
 )
 
 const (
@@ -68,15 +74,16 @@ type SecureDialerOpts struct {
 	// dial is a function used to actually dial, allowed to override in testing
 	// for success.
 	dial DialFunc
+
+	// resolver replaces the shared caching resolver in tests.
+	resolver dnscache.DNSResolver
 }
 
 func SecureDialer(o SecureDialerOpts) DialFunc {
 	// make sure to initialize it if absent
 	resolver := initResolver()
-
-	dial := resolver.Dialer()
-	if o.dial != nil {
-		dial = o.dial
+	if o.resolver != nil {
+		resolver = o.resolver
 	}
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -87,7 +94,7 @@ func SecureDialer(o SecureDialerOpts) DialFunc {
 		// "[fe80::1%lo0]:53".
 		//
 		// We always want to ensure we translate the domains to IP addresses.
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +125,12 @@ func SecureDialer(o SecureDialerOpts) DialFunc {
 			}
 		}
 
-		return dial(ctx, network, addr)
+		if o.dial != nil {
+			return o.dial(ctx, network, addr)
+		}
+		// dial the addresses checked above.  a second lookup could return
+		// different, unchecked addresses.
+		return resolver.DialIPs(ctx, network, port, ips, o.AllowNAT64)
 	}
 }
 
@@ -149,6 +161,12 @@ func isPrivateHost(host string) bool {
 }
 
 func isPrivateIP(ip net.IP) bool {
+	// check the IPv4 address that the NAT64 gateway connects to.  without this,
+	// 64:ff9b::a9fe:a9fe reaches 169.254.169.254 when NAT64 addresses are allowed.
+	if ip.To4() == nil && nat64WellKnownPrefix.Contains(ip) {
+		ip = ip[12:]
+	}
+
 	if ip.IsLoopback() ||
 		ip.IsUnspecified() ||
 		ip.IsLinkLocalUnicast() ||

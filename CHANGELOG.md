@@ -2,6 +2,404 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.54.0] - 2026-11-20
+
+### 🚀 Features
+
+- *(pauses)* Opt into event body field expiry (#5255)
+- *(exechttp)* Preserve opt-in HTTP trace on TCP resets (#5256)
+- *(api)* Update a webhook via v2 api, cli & mcp (#5223)
+- *(duckdb)* Add an embedded Iceberg REST catalog (#5178)
+- *(duckdb)* Move the lake from DuckLake to Iceberg (#5187)
+- *(duckdb)* Vend storage credentials from the embedded Iceberg catalog (#5276)
+- *(federate)* Prune delta columns for multi-table Iceberg queries (#5281)
+- *(api)* Get account usage and limits via v2 api, cli & mcp (#5280)
+
+### 🐛 Bug Fixes
+
+- *(constraintapi)* Add retry support for fn level concurrency (#5236)
+- *(ui)* Read parsed boolean search parameters (#5214)
+- *(executor)* Stop invalid function timeouts from panicking runs (#5210)
+- *(util)* Return an error when a crit section panics (#4834)
+- *(connect)* Don't route new requests to a draining gateway (#5034)
+- *(executor)* Add worker concurrency semaphores to planned step items (#5023)
+- *(connect)* Restore routing test compilation (#5274)
+- *(duckdb)* Retry failed dual-write flushes and build run rows from the batch (#5203)
+- *(httpdriver)* Cut DNS lookups from the executor (#5285)
+- *(federate)* Read nested subqueries and set op clauses in the delta lineage, and fix star REPLACE/RENAME gaps (#5291)
+- *(duckdb)* Store the app name in run state and add it to the dual-write's spans (#5292)
+- *(queue)* Don't block ProcessItem goroutines on a full errCh (#5295)
+
+### ⚡ Performance
+
+- *(executor)* Reuse serialized event payloads across fan-out (#4967)
+
+### 🧪 Testing
+
+- *(util)* Synchronize critical context timeout test (#5173)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(execution)* Change return type of schedule with routing errors (#5251)
+- Refactor to use fx (#5252)
+
+## [v1.53.0] - 2026-11-12
+
+### 🚀 Features
+
+- *(cli)* Send non-default dev flags in telemetry (#5241)
+- *(duckdb)* Store lake JSON as JSON text instead of VARIANT (#5206)
+- *(duckdb)* Split the lake's output into output and error columns (#5237)
+
+### 🐛 Bug Fixes
+
+- *(connect)* Send X-Inngest-Platform on gateway app sync (#5239)
+- *(executor)* Prevent sleep ID collisions between runs (#5177)
+
+### ⚡ Performance
+
+- *(duckdbseed)* Write each table from its own appender (#5207)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.53.0 (#5242)
+
+## [v1.52.0] - 2026-11-10
+
+### 🚀 Features
+
+- *(api)* Get app sync history via v2 api (#5163)
+- *(executor)* Step.subscribe inboxes (#5149)
+- *(cli)* Add inngest deploy for apps in inngest.toml (INF-801) (#5226)
+- *(dashboard)* Show webhook health (#5171)
+
+### 🐛 Bug Fixes
+
+- *(ui)* Don't report dev server flags as ready before they load (#5201)
+- *(ui)* Reset run-scoped state when navigating between runs (#5222)
+- *(executor)* Don't emit lifecycle events for runs triggered by function.cancelled (#5220)
+- *(insights)* Show a JSON column's string values unquoted (#5225)
+
+### 🧪 Testing
+
+- *(insights)* Loosen the deep nesting transpile budget to 2s (#5233)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(duckdb)* Remove cmd/duckdbbench (#5228)
+- *(release)* V1.52.0 (#5202)
+
+## [v1.51.0] - 2026-11-06
+
+### 🚀 Features
+
+- *(drivers)* Allow drivers to be registered with schemes at init (#5198)
+- *(api)* Bulk pause/resume functions via v2 api, cli & mcp (#5152)
+- *(duckdb)* Stamp lake rows w/ bucket_at and read tables by name (#5160)
+- *(duckdb)* Stream query relations into DuckDB over quack (#5154)
+- *(duckdb)* Federate reads across the lake and a buffer (#5155)
+- *(insights)* Add raw mode and federated reads (#5156)
+- *(duckdb)* Aggregate federated reads (#5157)
+- *(duckdb)* Push a query's top-n into federated sources (#5158)
+- *(duckdb)* Skip the raw_runs collapse for flat lakes and use TIMESTAMPTZ in federate (#5159)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.51.0 (#5199)
+
+## [v1.50.0] - 2026-11-06
+
+### 🚀 Features
+
+- *(dashboard)* Simplify Runs AI plugin setup (#5078)
+- *(duckdb)* Dual-write duckdb POC (#4880)
+- *(duckdb)* Duckdb-backed Insights  (#4882)
+- *(duckdb)* Add Insights & Sessions UI pages (#4885)
+- *(batch)* Support account-scoped migration (#5104)
+- *(dashboard)* Show when a function is draining (#5077)
+- *(dashboard)* Show paused and draining status in function lists (#5115)
+- *(batch)* Report debug batch API results per store (#5127)
+- *(batch)* Tag batch metrics by store and add per-call metrics (#5139)
+- *(api)* V2 list and get events (#5095)
+- *(queue)* Add queue_item_start_latency metric, comparable across queue backends (#5151)
+- *(api)* Paginate GQL Sessions queries (#5120)
+- *(connect)* Optimize routing (#5166)
+- *(queue)* EnqueueOpts.CallerLease to lease an item for its enqueuing caller (#5147)
+- *(dev-server-ui)* Add AI-assisted onboarding (#5100)
+- *(api)* Add deploy API proto stubs (#5169)
+- *(images)* Add `image` subcommands (#5041)
+- *(api)* Authed feedback api/cli/mcp -> plain (#4637)
+- *(api)* Bulk cancel a function's runs via v2 api, cli & mcp (#5058)
+
+### 🐛 Bug Fixes
+
+- *(connect)* Avoid blocking replies on unreachable executors (#5074)
+- *(queue)* Wake Redis partitions after confirmed capacity release (#5088)
+- *(insights)* Fix JSONPath index hang and list_aggregate argument forwarding (#5105)
+- *(connect)* Release leases for undispatched requests (#5101)
+- *(dashboard)* Add copyable chart tooltip timestamps (#5125)
+- *(executor)* Accept successful pause iterator completion (#5129)
+- *(pauses)* Delete from existing blocks regardless of feature flags (#5128)
+- *(queue)* Preserve singleton ownership and report migration read failures (#5131)
+- *(trace)* Failed step timing after sleep (#5130)
+- *(api)* Match REST Insights to GQL's info, hints and metrics (#5117)
+- *(connect)* Bound gateway Forward and accept keepalive pings (#5102)
+- *(connect)* Hash function config independent of function order (#5126)
+- *(duckdb)* Break latest-run-row ties by lifecycle stage (#5118)
+- *(executor)* Resume invoke pauses with missing correlation indexes (#5134)
+- *(connect)* Enable gRPC client keepalive for Connect peers (#5103)
+- *(api)* Encode non-finite floats and big ints in Insights results (#5116)
+- *(pauses)* Make block deletion by ID retry-safe (#5138)
+- *(batch)* Bound batch payloads across append paths (#5143)
+- *(api)* Return 400s for bad Sessions time ranges and cursors (#5121)
+- *(duckdb)* Use exported session time-range resolver (#5162)
+- *(insights)* Close transpiler gaps from the DuckDB Insights review (#5109)
+- *(parser)* Make written SQL match the AST (#5110)
+- *(duckdb)* Bound Insights queries' cancellation, memory and size args (#5111)
+- *(duckdb)* Make CEL run/event search match CEL semantics (#5112)
+- *(registration)* Keep inngest://serve app URLs (INF-765) (#5167)
+- *(batch)* Only send delete keys to secondary if absent in primary (#5170)
+- *(util)* Apply De Morgan in NormalizeAppURL to fix lint (INF-765) (#5174)
+
+### 🚜 Refactor
+
+- *(checkpoint)* Remove step size enforcement option (#5153)
+
+### ⚡ Performance
+
+- *(duckdb)* Filter Sessions by time before collapsing runs (#5119)
+- *(executor)* Look up invoke pauses by deterministic ID first (#5140)
+- *(expressions)* Share lifted CEL execution plans (#4965)
+
+### 🎨 Styling
+
+- *(ui)* Unify dropdown styling across dashboard and dev server (#5016)
+
+### ⚙️ Miscellaneous Tasks
+
+- Add how to revert section to pr template (#5082)
+- Run DuckDB tests in the unit test job (#5123)
+- *(batch)* Log primary store name on fallback reads (#5161)
+- *(deploys)* Add new deploy types (#5045)
+- *(release)* V1.50.0 (#5075)
+
+## [v1.49.0] - 2026-10-23
+
+### 🚀 Features
+
+- *(api)* Resume a function via v2 api, cli & mcp (#5054)
+- *(api)* Add function replays to v2 (#5010)
+
+### 🐛 Bug Fixes
+
+- *(cqrs)* Include skipped runs and keep precise paging (#5015)
+- *(api)* Enforce request limits before parsing (#5025)
+- *(dashboard)* Show replay failures and correct skipped counts (#5018)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.49.0 (#5072)
+
+## [v1.48.0] - 2026-10-22
+
+### 🚀 Features
+
+- *(dashboard)* Add failed run AI debugging handoff (#5061)
+
+### 🐛 Bug Fixes
+
+- *(connect)* Raise gRPC receive limits and stop retrying oversized messages (#5048)
+- *(executor)* Preserve step invokes after execution cap (#5051)
+- *(connect)* Resume requests across executor recovery (#5063)
+- *(connect)* Expire renewed worker capacity reservations (#5062)
+- *(ui)* Upgrade Next and Sharp for image optimizer security (#5070)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.48.0 (#5064)
+
+## [v1.47.0] - 2026-10-21
+
+### 🚀 Features
+
+- *(state)* Persist a run's scheduled_at in run state (#4972)
+- *(dashboard)* Prompt sandbox upgrades on unpaid plans (#4984)
+- *(dashboard)* Make the Insights link more prominent in runs search (#4981)
+- *(api)* Expose generated include selector parsers (#4982)
+- *(api)* Share typed include selectors across run endpoints (#4940)
+- *(api)* Allow naming sandbox snapshots and listing by name (#4985)
+- *(metadata)* Accept per-name score & warning kinds (#4992)
+- *(metadata)* Write all metadata as set (#4993)
+- *(tracing)* Add custom trace spans and groups (#4990)
+- *(tracing)* Show `inngest.warnings` more obviously (#4991)
+- *(api)* Add sandbox image selection contract (#4989)
+- *(api)* Pause a function via v2 api, cli & mcp (#5035)
+
+### 🐛 Bug Fixes
+
+- *(expressions)* Evaluate presence against concrete data (#4971)
+- *(api)* Support camelCase (and snake_case) run include selectors (#4939)
+- *(event)* Reject NUL characters in event names (#4973)
+- *(api)* Set Retry-After on extended-trace cap 429s (#4987)
+- *(executor)* Validate SDK step metadata kinds (#4994)
+- *(executor)* Always retry failed discovery enqueues (#5001)
+- *(executor)* Finalize runs of permanently failed jobs (#5002)
+- *(api)* Handle every event in a batch like Cloud (#5011)
+- *(queue)* Reject singleton conflicts before writing items (#5005)
+- Extend scheduling retry protection past delivery backoff (#5020)
+- *(executor)* Preserve singleton runs on scheduling retries (#5030)
+- *(queue)* Enforce throttling per execution attempt (#5026)
+- *(dashboard)* Use full-width page scrollers below fixed headers (#5027)
+- *(exechttp)* Synchronize HTTP timing during cancellation (#4961)
+- *(state)* Expose idempotency lookup over the state RPC (#5038)
+- *(devserver)* Do not clobber checksum/error on named apps during -u sdk-url startup (#5003)
+- *(httpdriver)* Amend dns lookups with misconfigured AAAA (#5055)
+- *(connect)* Preserve refreshed connections during cleanup (#5060)
+
+### 🚜 Refactor
+
+- *(state)* Return ErrIdempotentResponse from v2 SaveStep (#5008)
+
+### ⚡ Performance
+
+- *(queue)* Look up account priorities concurrently in AccountPeek (#4976)
+- *(constraintapi)* Let a capacity-release wake skip the limiting-constraint cache (#4983)
+
+### 🧪 Testing
+
+- *(batch)* Adding batching tests for valkey 9 (#4980)
+- *(queue)* Isolate capacity lease expiry test lifecycle (#5037)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(api)* Soft-deprecate includeOutput (#4979)
+- *(codeql)* Scan fork pull requests (#5032)
+- *(http)* Improve no route errors (#5056)
+- *(release)* V1.47.0 (#4977)
+
+## [v1.46.0] - 2026-10-06
+
+### 🚀 Features
+
+- *(api)* Add sandbox secret name arrays (#4864)
+- *(queue)* Support pooled role leases (#4896)
+- *(queue)* Support dynamic partition peek limits per shard (#4877)
+- *(dashboard)* Add REST backed run lists (using backend traces v2) (#4890)
+- *(dashboard)* Manage sandbox secrets in the sidebar (#4876)
+- *(tracing)* Include custom concurrency keys in spans (#4915)
+- *(api)* Add async checkpoint routing hook (#4925)
+- *(execution)* Add SyncLifecycleListeners & supporting logic (#4879)
+- *(dashboard)* Add api keys with permissions (#4891)
+- *(queue)* Accept bounded direct item hints (#4918)
+- *(dashboard)* Link progressive searches to Insights (#4949)
+- *(dashboard)* Link Insights resource IDs (#4951)
+- *(dev)* Connect local workflows to Cloud sandboxes (#4886)
+
+### 🐛 Bug Fixes
+
+- *(api)* Preserve run list timestamps (#4887)
+- *(dashboard)* Resolve failed boolean flags to ready on error (#4900)
+- *(ui)* Require registered client feature flags (#4904)
+- *(dashboard)* Fix UI for progressive CEL search status (#4913)
+- *(queue)* Notify shards after capacity release (#4914)
+- *(jank)* Remove code block title scrollbar (#4920)
+- *(dashboard)* Switch function runs from nested route to /v2/runs (#4922)
+- *(mcp)* Document cursor static mcp client config (#4916)
+- *(queue)* Prevent key queue step backlog overcounting (#4937)
+- *(queue)* Guard key queue backlog metric counting against no progress (#4945)
+- *(queue)* Drain archived connect queues (#4950)
+- *(queue)* Preserve hint receivers and in-flight leases (#4948)
+- Page crash locally on refresh because of cjs import (#4678)
+- *(realtime)* Bound publishing and protect authorization tokens (#4944)
+- *(executor)* Retry sleep completion saves (#4960)
+
+### 🚜 Refactor
+
+- *(dashboard)* Omit unused deferred parent run IDs (#4888)
+- *(ui)* Use shared relative time helper (#4919)
+- *(api-docs)* Clean up generation and deployment (#4931)
+
+### ⚡ Performance
+
+- *(queue)* Reduce Redis work during enqueue and dequeue (#4955)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(dashboard)* Run Vitest tests and align UI on Node 22 (#4902)
+- *(ci)* Pin GitHub Actions to commit SHAs (#4932)
+- *(dashboard)* Make runs list REST + v2 traces backed only and v2 traces only for every other runs data (#4928)
+- *(queue)* Set Scope.EnvID from Item if Item.Identifier is not available (#4954)
+- *(release)* V1.46.0 (#4889)
+
+### 🛡️ Security
+
+- *(ui)* Bump TanStack Start to 1.168.60 for CVE-2026-102989 (#4956)
+
+## [v1.45.1] - 2026-09-17
+
+### 🐛 Bug Fixes
+
+- *(cli)* Better message when cli is unauthed (#4883)
+- *(queue)* Drop permanently unroutable items (#4878)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.45.1 (#4884)
+
+## [v1.45.0] - 2026-09-17
+
+### 🚀 Features
+
+- *(sandbox)* Accept snapshot ID when creating sandboxes (#4767)
+- *(traces)* Remove preview=false legacy trace path (#4799)
+- *(dashboard)* Add hobby execution limit notices (#4819)
+- *(api)* Reject unmapped v2 request fields via grpc-gateway fork (#4816)
+- *(api)* Support CEL queries in REST run lists (#4858)
+- *(api)* Define sandbox lifecycle contract (#4870)
+- *(queue)* Configure partition peek limit (#4875)
+- *(api)* Add include option for deferred parents (#4874)
+- *(auth)* Add cli oauth login (#4780)
+- *(auth)* Add mcp oauth support (#4781)
+
+### 🐛 Bug Fixes
+
+- *(debounce)* Handle removed config during execution (#4788)
+- *(cqrs)* Close query rows (#2680)
+- *(queue)* Reduce semaphore requeue churn (#4807)
+- *(api)* Serialize sandbox bytes written as a number (#4789)
+- *(semaphores)* Improve semaphore iteration, breaking early, etc (#4818)
+- *(deps)* Remove stale Tencent SDK replacement (#4829)
+- *(cel)* Improve certain classes of cel filter errors (#4832)
+- Preserve newer debounce events during queue item recovery (#4800)
+- *(queue)* Route requeues to current shard (#4844)
+- *(ui)* Update Next.js past critical advisories (#4847)
+- *(queue)* Close migration requeue routing window (#4849)
+- *(api)* Normalize unknown REST v2 body field errors (#4813)
+- *(api)* Return error when event run status lookup fails (#4855)
+- *(components)* NewCodeBlock drag-to-select breaks when a mid-drag resize hits the editor (#4856)
+- *(api)* REST v1 GET requests should keep their error codes (#4857)
+- *(debounce)* Finish source cleanup before execution (#4863)
+- *(ui)* Hide unknown run status filter (#4867)
+- *(api)* Return unknown run statuses accurately (#4868)
+- *(dashboard)* Remove dead run-level AI treatment (#4871)
+- *(rest)* Remove mistakenly added run-level has_ai field (#4872)
+
+### 🚜 Refactor
+
+- *(event-cel)* Remove unused package (#4792)
+- *(debug)* Remove unused/incomplete run debug feature (#4801)
+- *(metadata)* Remove span metadata feature flag (#4820)
+- *(cqrs)* Remove unused span stack reader (#4825)
+- *(cqrs)* Remove legacy trace spans reader (#4826)
+- Use go 1.26 new expressions (#4845)
+- *(queue)* Drop iterator APIs from the queue reader interfaces (#4859)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(metrics)* Remove unused pkg/usage (#4793)
+- *(api)* Add proto permission metadata (#4833)
+- *(release)* V1.45.0 (#4790)
+
 ## [v1.44.0] - 2026-08-26
 
 ### 🚀 Features
@@ -29,6 +427,7 @@ All notable changes to this project will be documented in this file.
 
 - Update CODEOWNERS (#4771)
 - Remove former owners from CODEOWNERS (#4785)
+- *(release)* V1.44.0 (#4764)
 
 ## [v1.43.0] - 2026-08-20
 

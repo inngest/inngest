@@ -304,6 +304,13 @@ type CapacityReleaseRequest struct {
 	// CommitLevel overrides how many copies of this write must exist before
 	// the caller is answered.  zero uses the default of the operation.
 	CommitLevel CommitLevel
+
+	// ForceReleaseSemaphores decrements manual-release semaphores on this
+	// lease as if they were auto-release.  the queue sets it when a start
+	// item exits and its run has not started.  Finalize releases only for a
+	// run that has StartedAt in run metadata, so without it the slot stays
+	// taken.
+	ForceReleaseSemaphores bool
 }
 
 type CapacityReleaseResponse struct {

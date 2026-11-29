@@ -332,7 +332,6 @@ export const GET_RUNS = gql`
           endedAt
           startedAt
           status
-          hasAI
           isDeferred
           deferredFrom {
             runID
@@ -397,6 +396,7 @@ export const TRACE_DETAILS_FRAGMENT = gql`
     metadata {
       scope
       kind
+      isUser
       values
       updatedAt
     }
@@ -408,6 +408,14 @@ export const TRACE_DETAILS_FRAGMENT = gql`
     stepID
     stepOp
     stepType
+    groupKind
+    origin
+    ticks {
+      id
+      sources
+      at
+      readAt
+    }
     stepInfo {
       __typename
       ... on InvokeStepInfo {
@@ -444,6 +452,8 @@ export const TRACE_DETAILS_FRAGMENT = gql`
   }
 `;
 
+// Deep enough for three levels of span groups:
+// run → group → group → group → step → attempt → userland → userland.
 export const GET_RUN = gql`
   query GetRun($runID: String!) {
     run(runID: $runID) {
@@ -467,12 +477,20 @@ export const GET_RUN = gql`
               ...TraceDetails
               childrenSpans {
                 ...TraceDetails
+                childrenSpans {
+                  ...TraceDetails
+                  childrenSpans {
+                    ...TraceDetails
+                    childrenSpans {
+                      ...TraceDetails
+                    }
+                  }
+                }
               }
             }
           }
         }
       }
-      hasAI
     }
   }
 `;
@@ -717,6 +735,51 @@ export const GET_EVENT_RUNS = gql`
           skipReason
           skipExistingRunID
         }
+      }
+    }
+  }
+`;
+
+// Local onboarding observes existing run state; invocation still uses InvokeFunction.
+export const QUICKSTART_RUNS = gql`query QuickstartRuns($functionIDs: [UUID!]!, $from: Time!, $status: [FunctionRunStatus!]) {
+  runs(first: 20, filter: { functionIDs: $functionIDs, from: $from, status: $status, timeField: QUEUED_AT },
+    orderBy: [{ field: QUEUED_AT, direction: DESC }]) {
+    edges { node { id appID status queuedAt endedAt function { id name slug } } }
+    pageInfo { hasNextPage }
+  }
+}`;
+export const EXECUTE_INSIGHTS_QUERY = gql`
+  query ExecuteInsightsQuery($sql: String!) {
+    insights(sql: $sql) {
+      columns {
+        name
+        type
+        pathHints {
+          path {
+            key
+            wildcard
+          }
+          hint
+        }
+      }
+      rows
+      info {
+        primaryTable
+        tables
+        limited
+      }
+      diagnostics {
+        start {
+          line
+          column
+        }
+        end {
+          line
+          column
+        }
+        severity
+        code
+        message
       }
     }
   }

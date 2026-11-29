@@ -40,6 +40,8 @@ const traceDetailsFragment = graphql(`
     groupID
     stepOp
     stepType
+    groupKind
+    origin
     stepInfo {
       __typename
       ... on InvokeStepInfo {
@@ -68,6 +70,11 @@ const traceDetailsFragment = graphql(`
   }
 `);
 
+// Cloud caps query complexity at 600 (`ComplexityLimit` in the monorepo's
+// pkg/config/appconfig/appconfig.go). Each level costs ~65, so these 5 levels
+// cost ~324 of it. Deeper spans (extra machines, command retries, failed
+// attempts in CI traces) aren't shown until span children are loaded lazily.
+// The budget is checked in src/gql/runTraceComplexity.test.ts.
 const query = graphql(`
   query GetRunTrace($envID: ID!, $runID: String!, $preview: Boolean) {
     workspace(id: $envID) {
@@ -97,7 +104,6 @@ const query = graphql(`
             }
           }
         }
-        hasAI
       }
     }
   }

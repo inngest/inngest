@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/connect/routing"
 	"github.com/inngest/inngest/pkg/connect/state"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/syscode"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -56,6 +57,7 @@ type grpcConnector struct {
 	tracer trace.ConditionalTracer
 
 	stateManager state.StateManager
+	router       *routing.Router
 	rnd          *util.FrandRNG
 
 	enforceLeaseExpiry EnforceLeaseExpiryFunc
@@ -100,6 +102,7 @@ func newGRPCConnector(ctx context.Context, opts GRPCConnectorOpts, options ...GR
 	for _, option := range options {
 		option(connector)
 	}
+	connector.router = routing.NewRouter(connector.stateManager)
 
 	// Create default gateway manager if not provided via options
 	if connector.gatewayGRPCManager == nil {
@@ -180,6 +183,13 @@ func (i *grpcConnector) Proxy(ctx, traceCtx context.Context, opts ProxyOpts) (*c
 			})
 			// We have a response already, return it
 			l.Debug("found buffered response")
+
+			cleanupWorkerRequestOrLogError(ctx, i.stateManager, opts.EnvID, "", opts.Data.RequestId,
+				l, "could not delete worker lease after recovering buffered response")
+			if err := i.stateManager.DeleteLease(ctx, opts.EnvID, opts.Data.RequestId); err != nil {
+				span.RecordError(err)
+				l.ReportError(err, "could not delete recovered request lease")
+			}
 
 			// The response has a short TTL so it will be cleaned up, but we should try
 			// to garbage-collect unused state as quickly as possible
@@ -375,8 +385,23 @@ func (i *grpcConnector) Proxy(ctx, traceCtx context.Context, opts ProxyOpts) (*c
 	// Forward message to the gateway if the request wasn't already running
 	var routedInstanceID string
 	if leaseID != nil {
+		forwardAttempted := false
+		defer func() {
+			// A routing/assignment rejection must not make the next dispatch
+			// wait for SDK work that was never sent. Preserve the lease once
+			// forwarding starts, since an error may still mean SDK delivery.
+			if forwardAttempted {
+				return
+			}
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := i.stateManager.ReleaseRequestLease(cleanupCtx, opts.EnvID, opts.Data.RequestId, *leaseID); err != nil {
+				l.ReportError(err, "could not release unsent request lease")
+			}
+		}()
+
 		// Determine the most suitable connection
-		route, err := routing.GetRoute(ctx, i.stateManager, i.rnd, i.tracer, l, opts.Data)
+		route, err := i.router.GetRoute(ctx, i.rnd, i.tracer, l, opts.Data)
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, "failed to route message")
@@ -438,8 +463,22 @@ func (i *grpcConnector) Proxy(ctx, traceCtx context.Context, opts ProxyOpts) (*c
 
 			// Forward now awaits the SDK to ack a job, so an error means that it's likely
 			// safe to retry through a different route (in case workers/gateways are unavailable)
+			forwardAttempted = true
 			err = i.gatewayGRPCManager.Forward(ctx, route.GatewayID, route.ConnectionID, opts.Data)
 			if err == nil {
+				break
+			}
+			i.router.InvalidateConnections(opts.EnvID, opts.AppID)
+
+			// A Forward stuck on a dead connection can fail after the worker already
+			// received the request and replied. Re-routing would run it twice, so
+			// use the response that arrived instead.
+			if ctx.Err() == nil && waitForResponseCtx.Err() != nil {
+				l.Warn("forward to gateway failed after the response arrived, not re-routing", "err", err)
+				metrics.IncrConnectProxyForwardFailedAfterResponseCount(ctx, metrics.CounterOpt{
+					PkgName: pkgName,
+				})
+				err = nil
 				break
 			}
 
@@ -447,13 +486,27 @@ func (i *grpcConnector) Proxy(ctx, traceCtx context.Context, opts ProxyOpts) (*c
 			cleanupWorkerRequestOrLogError(ctx, i.stateManager, opts.EnvID, routedInstanceID, opts.Data.RequestId,
 				l, "could not clean up worker lease after forward failure")
 
+			// Another route cannot fix a payload that exceeds the transport limit.
+			// Preserve this decision through the driver and outer execution queue.
+			if util.IsGRPCMessageSizeError(err) {
+				err = queue.NeverRetryError(err)
+				break
+			}
+
 			if forwardAttempt == maxForwardAttempts-1 {
+				break
+			}
+
+			// A Forward stuck until its timeout outlives the request lease. Re-routing
+			// now would start the work on a new worker while the lease watcher has
+			// already given up on it, so fail and let the step be retried instead.
+			if leaseCtx.Err() != nil {
 				break
 			}
 
 			l.Warn("forward to gateway failed, re-routing", "attempt", forwardAttempt+1, "err", err)
 
-			route, err = routing.GetRoute(ctx, i.stateManager, i.rnd, i.tracer, l, opts.Data)
+			route, err = i.router.GetRoute(ctx, i.rnd, i.tracer, l, opts.Data)
 			if err != nil {
 				l.Warn("re-route failed", "attempt", forwardAttempt+1, "err", err)
 				break
@@ -475,6 +528,19 @@ func (i *grpcConnector) Proxy(ctx, traceCtx context.Context, opts ProxyOpts) (*c
 
 			span.RecordError(err)
 			span.SetStatus(codes.Error, "could not forward request to gateway")
+
+			// Report a Forward that outlived the request lease the same way as a
+			// lease that expires while waiting for the response.
+			if ctx.Err() == nil && leaseCtx.Err() != nil {
+				metrics.IncrConnectProxyLeaseExpiredCount(ctx, metrics.CounterOpt{
+					PkgName: pkgName,
+				})
+
+				return nil, syscode.Error{
+					Code:    syscode.CodeConnectWorkerStoppedResponding,
+					Message: "The worker stopped responding to the request.",
+				}
+			}
 
 			return nil, fmt.Errorf("failed to route request to gateway: %w", err)
 		}
@@ -583,10 +649,18 @@ func cleanupWorkerRequestOrLogError(ctx context.Context, stateManager state.Stat
 	// log the cleanup of the worker request
 	l.Trace("cleaning up worker lease", "instance_id", instanceID, "request_id", requestID, "env_id", envID.String())
 
-	// if the instance ID is not set, we need to return an error
+	// A replacement executor can resume an existing lease without routing the
+	// request itself. Recover the assigned worker so completion still frees its slot.
 	if instanceID == "" {
-		l.Info(fmt.Sprintf("%s: %s", state.ErrNoInstanceIDFound.Error(), message))
-		return
+		var err error
+		instanceID, err = stateManager.GetAssignedWorkerID(ctx, envID, requestID)
+		if err != nil {
+			l.ReportError(err, "could not recover assigned worker for cleanup")
+			return
+		}
+		if instanceID == "" {
+			return
+		}
 	}
 
 	if err := stateManager.DeleteRequestFromWorker(ctx, envID, instanceID, requestID); err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"sync"
@@ -29,7 +30,6 @@ import (
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/pubsub"
-	"github.com/inngest/inngest/pkg/service"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/oklog/ulid/v2"
@@ -43,10 +43,14 @@ const (
 
 type Opt func(s *svc)
 
-// Runner is the interface for the runner, which provides a standard Service
-// and the ability to re-initialize crons.
+// Runner starts the function runs that events trigger, and can re-initialize
+// crons.
 type Runner interface {
-	service.Service
+	// Run initializes the crons, then handles the events on the event stream
+	// until ctx is done.
+	Run(ctx context.Context) error
+	// Stop closes the batch manager.  call it after Run returns.
+	Stop(ctx context.Context) error
 
 	// This allows publishing of events to local CQRS for development.
 	event.Publisher
@@ -109,12 +113,44 @@ func WithLogger(l logger.Logger) func(s *svc) {
 	}
 }
 
-func NewService(c config.Config, opts ...Opt) Runner {
-	svc := &svc{config: c, log: logger.StdlibLogger(context.Background())}
-	for _, o := range opts {
-		o(svc)
+func WithSyncLifecycleListeners(l ...execution.SyncLifecycleListener) func(s *svc) {
+	return func(s *svc) {
+		s.syncLifecycles = append(s.syncLifecycles, l...)
 	}
-	return svc
+}
+
+// NewService creates the runner and subscribes it to the event stream of c.
+// without WithStateManager, it uses the state manager of c.
+func NewService(ctx context.Context, c config.Config, opts ...Opt) (Runner, error) {
+	s := &svc{config: c, log: logger.StdlibLogger(context.Background())}
+	for _, o := range opts {
+		o(s)
+	}
+
+	var err error
+	s.log.Info("starting event stream", "backend", s.config.Queue.Service.Backend)
+	s.pubsub, err = pubsub.NewPublishSubscriber(ctx, s.config.EventStream.Service)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.state == nil {
+		s.state, err = s.config.State.Service.Concrete.SingleClusterManager(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return s, nil
+}
+
+// notifySyncLifecyclesEventReceived invokes all registered sync lifecycle
+// listeners synchronously (inline) whenever an event is durably created,
+// regardless of whether it later matches a function.
+func (s *svc) notifySyncLifecyclesEventReceived(ctx context.Context, evt event.TrackedEvent) {
+	execution.SafelyInvokeSyncListeners(ctx, s.log, s.syncLifecycles, "OnEventReceived", func(l execution.SyncLifecycleListener) {
+		l.OnEventReceived(ctx, evt)
+	})
 }
 
 type svc struct {
@@ -138,30 +174,11 @@ type svc struct {
 	// croner handles cron operations
 	croner cron.CronManager
 
+	// syncLifecycles are invoked synchronously (inline) whenever an event is
+	// durably created, regardless of whether it later matches a function.
+	syncLifecycles []execution.SyncLifecycleListener
+
 	log logger.Logger
-}
-
-func (s svc) Name() string {
-	return "runner"
-}
-
-func (s *svc) Pre(ctx context.Context) error {
-	var err error
-
-	s.log.Info("starting event stream", "backend", s.config.Queue.Service.Backend)
-	s.pubsub, err = pubsub.NewPublishSubscriber(ctx, s.config.EventStream.Service)
-	if err != nil {
-		return err
-	}
-
-	if s.state == nil {
-		s.state, err = s.config.State.Service.Concrete.SingleClusterManager(ctx, nil)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 func (s *svc) Run(ctx context.Context) error {
@@ -306,6 +323,7 @@ func (s *svc) handleMessage(ctx context.Context, m pubsub.Message) error {
 	if err != nil {
 		return err
 	}
+	s.notifySyncLifecyclesEventReceived(ctx, tracked)
 
 	l := s.log.With(
 		"event", tracked.GetEvent().Name,
@@ -710,8 +728,8 @@ func Initialize(ctx context.Context, opts InitOpts) (*sv2.Metadata, error) {
 		},
 	})
 
-	switch err {
-	case executor.ErrFunctionRateLimited:
+	switch {
+	case errors.Is(err, executor.ErrFunctionRateLimited):
 		if opts.evt.GetEvent().IsInvokeEvent() {
 			// This function was invoked by another function, so we need to
 			// ensure that the invoker fails. If we don't do this, it'll
@@ -728,10 +746,10 @@ func Initialize(ctx context.Context, opts InitOpts) (*sv2.Metadata, error) {
 		}
 
 		return nil, nil
-	case executor.ErrFunctionDebounced,
-		executor.ErrFunctionSkipped,
-		executor.ErrFunctionSkippedIdempotency,
-		state.ErrIdentifierExists:
+	case errors.Is(err, executor.ErrFunctionDebounced),
+		errors.Is(err, executor.ErrFunctionSkipped),
+		errors.Is(err, executor.ErrFunctionSkippedIdempotency),
+		errors.Is(err, state.ErrIdentifierExists):
 		return nil, nil
 	}
 

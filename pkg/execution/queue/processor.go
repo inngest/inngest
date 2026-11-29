@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/VividCortex/ewma"
@@ -128,6 +129,7 @@ func New(
 }
 
 type queueProcessor struct {
+	hintsStopped atomic.Bool
 	*QueueOptions
 
 	Producer
@@ -186,6 +188,8 @@ type queueProcessor struct {
 	// this lets us optimize running consecutive steps for a function, as a continuation, to a specific limit.
 	continues        map[string]continuation
 	continueCooldown map[string]time.Time
+	// repairRetry prevents continuations from bypassing deferred repair scans.
+	repairRetry sync.Map
 
 	// peekSizeCache stores ewma peek sizes for partitions.
 	peekSizeCache *ccache.Cache[int64]
@@ -293,7 +297,9 @@ func (q *queueProcessor) Run(ctx context.Context, f RunFunc) error {
 		return ErrQueueScannerMissingLeaser
 	}
 
+	stopHints := q.startItemHints(ctx, dispatch)
 	err := scanner.Run(ctx, rt)
+	stopHints()
 
 	l.Info("queue waiting to quit", "err", err)
 	q.wg.Wait()

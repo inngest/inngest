@@ -21,7 +21,9 @@ var hiddenMethods = map[string]struct{}{
 }
 
 var commandNames = map[string]string{
-	"ListRuns": "get-function-runs",
+	"ListRuns":     "get-function-runs",
+	"ListEvents":   "list-events",
+	"ListAppSyncs": "list-app-syncs",
 }
 
 var toolNames = map[string]string{
@@ -41,6 +43,7 @@ type Endpoint struct {
 	Summary             string
 	Description         string
 	Body                string
+	AuthzPermission     string
 	Input               protoreflect.MessageDescriptor
 	PathParams          []string
 	ServerStreaming     bool
@@ -82,6 +85,7 @@ func Discover() []Endpoint {
 			Summary:             summary,
 			Description:         description,
 			Body:                rule.Body,
+			AuthzPermission:     AuthzPermission(method),
 			Input:               method.Input(),
 			PathParams:          PathParams(path),
 			ServerStreaming:     method.IsStreamingServer(),
@@ -129,6 +133,29 @@ func HTTPRule(method protoreflect.MethodDescriptor) *annotations.HttpRule {
 	}
 	rule, _ := proto.GetExtension(opts, annotations.E_Http).(*annotations.HttpRule)
 	return rule
+}
+
+func HTTPBindings(method protoreflect.MethodDescriptor) []*annotations.HttpRule {
+	rule := HTTPRule(method)
+	if rule == nil {
+		return nil
+	}
+	return append([]*annotations.HttpRule{rule}, rule.AdditionalBindings...)
+}
+
+func AuthzPermission(method protoreflect.MethodDescriptor) string {
+	opts := method.Options()
+	if !proto.HasExtension(opts, apiv2.E_Authz) {
+		return ""
+	}
+	authzOpts, ok := proto.GetExtension(opts, apiv2.E_Authz).(*apiv2.AuthzOptions)
+	if !ok {
+		return ""
+	}
+	if !authzOpts.GetRequireAuthz() {
+		return ""
+	}
+	return authzOpts.GetPermission()
 }
 
 func MethodAndPath(rule *annotations.HttpRule) (string, string) {

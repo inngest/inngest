@@ -216,6 +216,33 @@ func TestHTTPGateway_SendEvent(t *testing.T) {
 	require.Equal(t, map[string]any{"message": "hello"}, sender.event.Data)
 }
 
+func TestHTTPGateway_SendEventRejectsQueryForBodyMappedField(t *testing.T) {
+	sender := &testEventSender{}
+	handler, err := newTestHTTPHandler(context.Background(), ServiceOptions{EventSender: sender.Send}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v2/events?name=query/event",
+		strings.NewReader(`{"name":"body/event"}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	require.Nil(t, sender.event)
+	var response errorResponse
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Len(t, response.Errors, 1)
+	require.Equal(
+		t,
+		`query parameter "name" is mapped to the request body or path and cannot be set in the query string`,
+		response.Errors[0].Message,
+	)
+}
+
 func TestHTTPGateway_SendEventNullFields(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -313,4 +340,51 @@ func TestHTTPGateway_SendEventBodyLimitDoesNotApplyToOtherRoutes(t *testing.T) {
 	handler.ServeHTTP(recorder, req)
 
 	require.NotEqual(t, http.StatusRequestEntityTooLarge, recorder.Code)
+}
+
+func TestHTTPGateway_RequestBodyLimitsNormalizePaths(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		body  string
+		limit int
+	}{
+		{"/api/v2/events/", `{"name":"test/event"}`, consts.AbsoluteMaxEventSize},
+		{"/v2/events", `{"name":"test/event"}`, consts.AbsoluteMaxEventSize},
+		{"/v2/apps/my-app/functions/pause", `{"functionIds":["echo"]}`, 256 << 10},
+		{"/api/v2/apps/my-app/functions/resume/", `{"functionIds":["echo"]}`, 256 << 10},
+		{"/v2/apps/my-app/functions/orders-created/replays", `{"name":"Replay test","functionId":"orders-created","from":"2026-01-01T00:00:00Z","until":"2026-01-02T00:00:00Z","statuses":["ALL"]}`, 64 << 10},
+		{"/api/v2/apps/my-app/functions/orders-created/replays/", `{"name":"Replay test","functionId":"orders-created","from":"2026-01-01T00:00:00Z","until":"2026-01-02T00:00:00Z","statuses":["ALL"]}`, 64 << 10},
+	} {
+		for _, streamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/streamed=%t", tc.path, streamed), func(t *testing.T) {
+				sender := &testEventSender{}
+				provider := &mockReplayProvider{}
+				handler, err := newTestHTTPHandler(context.Background(), ServiceOptions{EventSender: sender.Send, Replays: provider}, HTTPHandlerOptions{})
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(strings.Repeat(" ", tc.limit)+tc.body))
+				if streamed {
+					req.ContentLength = -1
+				}
+				req.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, req)
+				require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code, recorder.Body.String())
+				require.Nil(t, sender.event)
+				require.Empty(t, provider.Calls)
+			})
+		}
+	}
+}
+
+func TestHTTPGateway_TrailingSlashMethodNotAllowed(t *testing.T) {
+	sender := &testEventSender{}
+	handler, err := newTestHTTPHandler(context.Background(), ServiceOptions{EventSender: sender.Send}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/events/", strings.NewReader(`{"name":"test/event"}`))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusNotImplemented, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "Method Not Allowed")
+	require.Nil(t, sender.event)
 }

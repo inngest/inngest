@@ -33,6 +33,16 @@ enum SandboxLogStream {
   SANDBOX_LOG_STREAM_STDERR = 2;
 }
 
+enum SandboxSnapshotStatus {
+  SANDBOX_SNAPSHOT_STATUS_UNSPECIFIED = 0;
+  SANDBOX_SNAPSHOT_STATUS_CREATING = 1;
+  SANDBOX_SNAPSHOT_STATUS_READY = 2;
+  SANDBOX_SNAPSHOT_STATUS_DELETING = 3;
+  SANDBOX_SNAPSHOT_STATUS_DELETED = 4;
+  SANDBOX_SNAPSHOT_STATUS_FAILED = 5;
+  SANDBOX_SNAPSHOT_STATUS_LOST = 6;
+}
+
 message SandboxResourceSpec {
   uint32 vcpu = 1;
   uint32 memory_mb = 2;
@@ -59,6 +69,9 @@ message Sandbox {
   optional google.protobuf.Timestamp started_at = 8;
   optional google.protobuf.Timestamp ended_at = 9;
   optional string error = 10;
+  // The pinned launch artifact, formatted as sha256:<hex>. Absent for legacy
+  // sandboxes without a catalog image. This is not the rootfs file checksum.
+  optional string image_digest = 11;
 }
 
 message CreateSandboxResponse {
@@ -82,6 +95,19 @@ message CreateSandboxRequest {
   uint32 memory_mb = 3;
   map<string, string> environment = 4;
   optional string snapshot_id = 5;
+  // Exact workspace secret names, each injected under that same environment
+  // variable name. Names must be unique, valid environment keys, and must not
+  // overlap with environment. Names resolve to UUID bindings when creating the
+  // workload; create recovery retains those bindings even if a secret is archived
+  // and its name reused. Values are fetched at launch and may remain in the guest
+  // and its snapshots. Cannot be supplied with snapshot_id.
+  repeated string secrets = 6;
+  // An already-published image accessible to this workspace: name[:tag],
+  // name@sha256:<hex>, or sha256:<hex>. Omitted tags mean latest. Omit image
+  // to use the default base image. Cannot be supplied with snapshot_id.
+  // Resolves once for a new sandbox; name-idempotent retries keep the original
+  // artifact even when a tag moves. Does not build or upload an image.
+  optional string image = 7;
 }
 
 message ListSandboxesRequest {
@@ -102,6 +128,81 @@ message GetSandboxRequest {
 message DestroySandboxRequest {
   string sandbox_id = 1;
 }
+
+message PauseSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message PauseSandboxResponse {
+  Sandbox data = 1;
+  SandboxResponseMetadata metadata = 2;
+}
+
+message ResumeSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message ResumeSandboxResponse {
+  Sandbox data = 1;
+  SandboxResponseMetadata metadata = 2;
+}
+
+message SandboxSnapshot {
+  string id = 1;
+  string source_image_id = 2;
+  SandboxSnapshotStatus status = 3;
+  optional string compatibility_id = 4;
+  SandboxResourceSpec resources = 5;
+  uint32 memory_pack_count = 6;
+  uint32 disk_pack_count = 7;
+  uint64 stored_bytes = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+  google.protobuf.Timestamp expires_at = 11;
+  optional string error = 12;
+  optional string name = 13;
+}
+
+message CreateSandboxSnapshotRequest {
+  string sandbox_id = 1;
+  // Unique in the environment among snapshots that are creating, or ready and
+  // not expired. A name held by such a snapshot is rejected with
+  // sandbox_snapshot_name_taken; any other snapshot's name can be reused.
+  optional string name = 2;
+}
+
+message CreateSandboxSnapshotResponse {
+  SandboxSnapshot data = 1;
+  SandboxResponseMetadata metadata = 2;
+}
+
+message ListSandboxSnapshotsRequest {
+  optional string cursor = 1;
+  optional int32 limit = 2;
+  // Only snapshots with exactly this name, newest first.
+  optional string name = 3;
+}
+
+message ListSandboxSnapshotsResponse {
+  repeated SandboxSnapshot data = 1;
+  SandboxResponseMetadata metadata = 2;
+  SandboxPage page = 3;
+}
+
+message GetSandboxSnapshotRequest {
+  string snapshot_id = 1;
+}
+
+message GetSandboxSnapshotResponse {
+  SandboxSnapshot data = 1;
+  SandboxResponseMetadata metadata = 2;
+}
+
+message DeleteSandboxSnapshotRequest {
+  string snapshot_id = 1;
+}
+
+message DeleteSandboxSnapshotResponse {}
 
 message ExecSandboxRequest {
   string sandbox_id = 1;

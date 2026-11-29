@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi"
@@ -63,6 +62,9 @@ type LeaseItemRequest struct {
 	ContinueCount              uint
 	EarliestPeekTimeFallbackMS int64
 	StaticTime                 time.Time
+	// SkipRequeueOnLimit leaves a constraint-limited item where it is instead of
+	// requeueing the caller's copy. Direct hints set it: their copy may be stale.
+	SkipRequeueOnLimit bool
 }
 
 type LeaseItemStatus int
@@ -79,6 +81,7 @@ const (
 	LeaseItemStatusNotFound
 	LeaseItemStatusLeaseContention
 	LeaseItemStatusLeaseError
+	LeaseItemStatusDropped
 )
 
 type LeaseItemResult struct {
@@ -101,14 +104,42 @@ type ProcessItemResult struct {
 }
 
 type EnqueueOpts struct {
+	// OnEnqueued optionally observes the finalized item and selected shard after
+	// durable enqueue succeeds. It runs synchronously; observers must not block.
+	// Queue proxies carry the result back to the caller, not the callback itself.
+	OnEnqueued             func(QueueItem, string) `json:"-"`
 	PassthroughJobId       bool
 	ForceQueueShardName    string
 	NormalizeFromBacklogID string
+	// SingletonMigrationKey acquires this run's lock atomically with a migrated
+	// item, without adding start-item singleton metadata to continuation payloads.
+	SingletonMigrationKey string
 	// IdempotencyPeriod allows customizing the idempotency period for this queue
 	// item.  For example, after a debounce queue has been consumed we want to remove
 	// the idempotency key immediately;  the same debounce key should become available
 	// for another debounced function run.
 	IdempotencyPeriod *time.Duration `json:"ip,omitempty"`
+	// CallerLease optionally asks the queue to write the item already leased
+	// for the caller, in the enqueue commit, when it lands on one of the
+	// caller's shards. The finalized item passed to OnEnqueued then carries
+	// the lease, and the caller runs it without leasing it again. Queues that
+	// do not support it ignore it and enqueue normally.
+	CallerLease *CallerLease `json:"-"`
+}
+
+// CallerLease is an enqueue's request to be leased for its caller.
+type CallerLease struct {
+	// Shards are the queue shards whose items the caller can run.
+	Shards []string
+	// LeaseID is the lease to write: chosen by the caller, unique per enqueue
+	// call (retries of the call reuse it), with its time set to the lease
+	// expiry.
+	LeaseID ulid.ULID
+	// AtLimit: the caller hands the item its run's concurrency slot (it holds
+	// the previous item's capacity lease), so a queue that supports it may
+	// lease the item while its function or key is at a limit, oldest run
+	// first, instead of queueing it behind the limit.
+	AtLimit bool
 }
 
 type Producer interface {
@@ -299,8 +330,6 @@ type QueuePartitionReader interface {
 	// PartitionSize returns the point-in-time ready queue size of a partition.
 	PartitionSize(ctx context.Context, scope Scope, partitionID string, until time.Time) (int64, error)
 
-	// ItemsByPartition returns a queue item iterator for a function within a specific time range
-	ItemsByPartition(ctx context.Context, queueShard QueueShard, scope Scope, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error)
 	// PartitionByID retrieves the partition by the partition ID
 	PartitionByID(ctx context.Context, queueShard QueueShard, scope Scope, partitionID string) (*PartitionInspectionResult, error)
 }
@@ -312,10 +341,6 @@ type QueueBacklogReader interface {
 	// by summing the size of all backlogs in that partition.
 	PartitionBacklogSize(ctx context.Context, scope Scope, partitionID string) (int64, error)
 
-	// ItemsByBacklog returns a queue item iterator for a backlog within a specific time range
-	ItemsByBacklog(ctx context.Context, queueShard QueueShard, backlogID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error)
-	// BacklogsByPartition returns an iterator for the partition's backlogs
-	BacklogsByPartition(ctx context.Context, queueShard QueueShard, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueBacklog], error)
 	// BacklogSize retrieves the number of items in the specified backlog
 	BacklogSize(ctx context.Context, queueShard QueueShard, backlogID string) (int64, error)
 	// BacklogByID retrieves a single backlog by its ID

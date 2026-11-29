@@ -1,3 +1,4 @@
+import { menuDangerItemClassName } from '@inngest/components/DropdownMenu/menuStyles';
 import { graphql } from '@/gql';
 import { EnvironmentType } from '@/gql/graphql';
 import { useEnvironment } from '@/components/Environments/environment-context';
@@ -20,6 +21,7 @@ import EditKeyNameModal from '@/components/Manage/EditKeyNameModal';
 import TransformEvent from '@/components/Manage/TransformEvent';
 import DeleteKeyModal from '@/components/Manage/DeleteKeyModal';
 import FilterEvents from '@/components/Manage/FilterEvents';
+import WebhookHealth from '@/components/Manage/WebhookHealth';
 import { Provider } from '@/components/Manage/Context';
 
 const GetKeyDocument = graphql(`
@@ -137,7 +139,7 @@ function KeyComponent() {
                   )}
                   <DropdownMenuItem
                     onSelect={() => setIsDeleteKeyModalVisible(true)}
-                    className="text-error"
+                    className={menuDangerItemClassName}
                   >
                     <RiDeleteBinLine className="h-4 w-4" />
                     Delete
@@ -183,6 +185,9 @@ function KeyComponent() {
             }}
             keyName={key.name}
           />
+          {ingestKeys === 'webhooks' && (
+            <WebhookHealth key={keyID} keyID={keyID} />
+          )}
         </Provider>
       </div>
     </div>
