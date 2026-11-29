@@ -129,6 +129,14 @@ type logBuffer struct {
 type Log struct {
 	bufs [logBuffers]logBuffer
 
+	// drops holds RecSetDrop records.  Drain copies drops before it empties
+	// the 64 buffers and appends the copy after all buffer records.  a drop
+	// queued while Drain runs goes to the next cycle, so a follower never
+	// gets it before a RecGrant that saw dropped=false.
+	dropMu     sync.Mutex
+	drops      []Record
+	drainDrops []Record
+
 	// cur is the handle now in the buffers and n is its cycle number.  only
 	// Drain and Fail touch them.
 	cur *Batch
@@ -164,11 +172,20 @@ func (l *Log) Drain(dst []Record) ([]Record, *Batch) {
 			b.buf = b.buf[:0]
 			b.mu.Unlock()
 		}
+		l.dropMu.Lock()
+		clear(l.drops)
+		l.drops = l.drops[:0]
+		l.dropMu.Unlock()
 		return dst, l.cur
 	}
 	old := l.cur
 	l.n++
 	next := newBatch(l, l.n)
+	l.dropMu.Lock()
+	l.drainDrops = append(l.drainDrops[:0], l.drops...)
+	clear(l.drops)
+	l.drops = l.drops[:0]
+	l.dropMu.Unlock()
 	for i := range l.bufs {
 		b := &l.bufs[i]
 		b.mu.Lock()
@@ -178,8 +195,22 @@ func (l *Log) Drain(dst []Record) ([]Record, *Batch) {
 		b.batch = next
 		b.mu.Unlock()
 	}
+	dst = append(dst, l.drainDrops...)
+	clear(l.drainDrops)
+	l.drainDrops = l.drainDrops[:0]
 	l.cur = next
 	return dst, old
+}
+
+// appendDrop queues a RecSetDrop to be emitted after all regular log buffers
+// in the next Drain cycle.
+func (l *Log) appendDrop(setID uint64) {
+	l.dropMu.Lock()
+	l.drops = append(l.drops, Record{
+		Kind:  RecSetDrop,
+		SetID: setID,
+	})
+	l.dropMu.Unlock()
 }
 
 // Fail ends the log.  the handle now in the buffers fails with err, so every

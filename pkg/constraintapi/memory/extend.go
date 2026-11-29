@@ -20,6 +20,10 @@ func (m *Manager) ExtendLease(ctx context.Context, req *constraintapi.CapacityEx
 	extKey := opKey(req.AccountID, "ext", req.IdempotencyKey)
 
 	mu := m.lock(extKey)
+	if m.fenced.Load() {
+		mu.Unlock()
+		return nil, errs.Wrap(0, true, "%w", ErrFenced)
+	}
 	cached, hit := m.extIdem.get(nowMS, extKey)
 	var batch *Batch
 	if !hit {

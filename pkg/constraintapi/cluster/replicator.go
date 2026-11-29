@@ -273,8 +273,10 @@ func (rp *replicator) appendLocked(recs []memory.Record, h *memory.Batch) {
 			recs = recs[n:]
 		}
 		rp.r.lastLSN.Store(rp.lastLSN)
-		for _, fc := range rp.conns {
-			fc.nudge()
+		if !rp.stopped {
+			for _, fc := range rp.conns {
+				fc.nudge()
+			}
 		}
 	}
 	rp.pending = append(rp.pending, pendingHandle{
@@ -282,7 +284,9 @@ func (rp *replicator) appendLocked(recs []memory.Record, h *memory.Batch) {
 		b:   h,
 		at:  now,
 	})
-	rp.resolveLocked()
+	if !rp.stopped {
+		rp.resolveLocked()
+	}
 }
 
 // marksLocked returns how far the log is on one in-sync follower and on
@@ -801,16 +805,22 @@ func (rp *replicator) best() (node string, caughtUp bool, lastLSN uint64) {
 	return node, node != "" && bestAck == rp.lastLSN, rp.lastLSN
 }
 
-// stop ends the replicator.  every open handle and every later one fails
-// with err, and every follower stream is closed.
+// stop ends the replicator.  it fences the manager first so every in-flight
+// mutation finishes, drains the remaining records into the tail so the
+// manager stays exact at lastLSN, fails every open handle and every later
+// one with err, and closes every follower stream.
 func (rp *replicator) stop(err error) {
 	rp.once.Do(func() {
+		rp.mgr.Fence()
+
 		rp.mu.Lock()
 		rp.stopped = true
 		rp.mu.Unlock()
 		rp.cancel()
 		close(rp.stopCh)
 		<-rp.done
+
+		rp.cycle()
 
 		rp.mu.Lock()
 		for _, p := range rp.pending {

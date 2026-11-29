@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/util/errs"
 )
 
 // semResult is what one semaphore write produced.  applied is false on a
@@ -30,6 +31,10 @@ func (m *Manager) semWrite(ctx context.Context, accountID uuid.UUID, op, idempot
 
 	var batch *Batch
 	mu := m.lock(key)
+	if m.fenced.Load() {
+		mu.Unlock()
+		return semResult{}, errs.Wrap(0, true, "%w", ErrFenced)
+	}
 	value, hit := m.semIdem.get(nowMS, key)
 	if !hit {
 		expiresAtMS := idemExpiry(nowMS, constraintapi.SemaphoreIdempotencyTTL)

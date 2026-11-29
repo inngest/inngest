@@ -196,11 +196,29 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 	}
 	ctx := b.ctx
 
+	respErr := func(err error) *ResponseError {
+		e := responseError(err)
+		if e.NotPrimary == nil && errors.Is(err, memory.ErrFenced) {
+			e.Retryable = true
+			// the client retries only on NotPrimary.  this node can be the
+			// primary again by now, and the caller then gets ErrFenced.
+			e.NotPrimary = &NotPrimaryError{
+				Shard:   shard,
+				Version: tbl.Version,
+			}
+			var np *NotPrimaryError
+			if _, perr := n.Primary(shard); errors.As(perr, &np) {
+				e.NotPrimary = np
+			}
+		}
+		return e
+	}
+
 	switch q.Op {
 	case OpAcquire:
 		resp, ierr := mgr.Acquire(ctx, q.Acquire)
 		if ierr != nil {
-			p.Err = responseError(ierr)
+			p.Err = respErr(ierr)
 			return shard, false
 		}
 		p.Acquire = resp
@@ -208,7 +226,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 	case OpExtend:
 		resp, ierr := mgr.ExtendLease(ctx, q.Extend)
 		if ierr != nil {
-			p.Err = responseError(ierr)
+			p.Err = respErr(ierr)
 			return shard, false
 		}
 		p.Extend = resp
@@ -216,7 +234,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 	case OpRelease:
 		resp, ierr := mgr.Release(ctx, q.Release)
 		if ierr != nil {
-			p.Err = responseError(ierr)
+			p.Err = respErr(ierr)
 			return shard, false
 		}
 		p.Release = resp
@@ -225,7 +243,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 		resp, uerr, ierr := mgr.Check(ctx, q.Check)
 		switch {
 		case ierr != nil:
-			p.Err = responseError(ierr)
+			p.Err = respErr(ierr)
 		case uerr != nil:
 			p.Err = responseError(uerr)
 			p.Err.User = true
@@ -236,7 +254,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 		a := q.Semaphore
 		res, err := mgr.SetCapacity(ctx, a.AccountID, a.Name, a.IdempotencyKey, a.Value)
 		if err != nil {
-			p.Err = responseError(err)
+			p.Err = respErr(err)
 			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{
@@ -248,7 +266,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 		a := q.Semaphore
 		res, err := mgr.AdjustCapacity(ctx, a.AccountID, a.Name, a.IdempotencyKey, a.Value)
 		if err != nil {
-			p.Err = responseError(err)
+			p.Err = respErr(err)
 			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{
@@ -260,7 +278,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 		a := q.Semaphore
 		capacity, usage, err := mgr.GetCapacity(ctx, a.AccountID, a.Name, a.EvaluatedKeyHash)
 		if err != nil {
-			p.Err = responseError(err)
+			p.Err = respErr(err)
 			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{
@@ -270,7 +288,7 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 	case OpReleaseSemaphore:
 		a := q.Semaphore
 		if err := mgr.ReleaseSemaphore(ctx, a.AccountID, a.Name, a.EvaluatedKeyHash, a.IdempotencyKey, a.Value); err != nil {
-			p.Err = responseError(err)
+			p.Err = respErr(err)
 			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{Applied: true}

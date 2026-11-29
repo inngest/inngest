@@ -25,6 +25,10 @@ func (m *Manager) doRelease(ctx context.Context, req *constraintapi.CapacityRele
 	relKey := opKey(req.AccountID, "rel", req.IdempotencyKey)
 
 	mu := m.lock(relKey)
+	if m.fenced.Load() {
+		mu.Unlock()
+		return nil, false, errs.Wrap(0, true, "%w", ErrFenced)
+	}
 	cached, hit := m.relIdem.get(nowMS, relKey)
 	var released bool
 	var batch *Batch

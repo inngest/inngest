@@ -92,6 +92,11 @@ type Manager struct {
 	// primary of a replicated shard.  nil when nothing is replicated.
 	log atomic.Pointer[Log]
 
+	// fenced is true after a primary loses its seat.  operations that enter
+	// their locked section while fenced return ErrFenced without mutating
+	// state, so a deposed primary stays consistent with its last drained LSN.
+	fenced atomic.Bool
+
 	// hkMu is the housekeeping mutex.  the sweeper tick and Freeze take it,
 	// so a state export never runs in the middle of a sweep.  capMu makes a
 	// capacity write and its log append one step.  an operation takes its

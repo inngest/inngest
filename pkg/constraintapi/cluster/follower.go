@@ -193,19 +193,20 @@ func (f *follower) serve(s Stream) error {
 				r.n.log().Error("decoding a batch failed", "shard", r.shard, "err", err)
 				return errRebuild
 			}
-			recs = r.keep(recs, v.FirstLSN, v.Data)
-			last += uint64(len(recs))
-			r.lastLSN.Store(last)
-			// acknowledge on receipt.  the records are applied before this
-			// goroutine does anything else, also when the send fails.
-			sendErr := s.Send(Ack{LSN: last})
-			if err := mgr.Apply(recs); err != nil {
+			// apply before keeping and acknowledging, so a failed Apply never
+			// advances lastLSN or acknowledges a write to the primary.
+			skip := (last + 1) - v.FirstLSN
+			applyRecs := recs[skip:]
+			if err := mgr.Apply(applyRecs); err != nil {
 				r.n.log().Error("applying a batch failed", "shard", r.shard, "err", err)
 				return errRebuild
 			}
+			r.keep(recs, v.FirstLSN, v.Data)
+			last += uint64(len(applyRecs))
+			r.lastLSN.Store(last)
 			r.applied.Store(last)
-			if sendErr != nil {
-				return sendErr
+			if err := s.Send(Ack{LSN: last}); err != nil {
+				return err
 			}
 		}
 

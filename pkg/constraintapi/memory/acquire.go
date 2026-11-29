@@ -41,10 +41,12 @@ type constraintSet struct {
 
 	// id names the set in log records.  def is what a follower builds the
 	// set from.  logged has one bit per log buffer that already carries def,
-	// so a grant writes the definition once per buffer.
-	id     uint64
-	def    *SetDef
-	logged atomic.Uint64
+	// so a grant writes the definition once per buffer.  dropped is set when
+	// housekeeping schedules RecSetDrop so any delayed grant re-emits RecSet.
+	id      uint64
+	def     *SetDef
+	logged  atomic.Uint64
+	dropped atomic.Bool
 }
 
 // requestState is shared by every lease one Acquire granted.  slots point at
@@ -368,6 +370,10 @@ func (m *Manager) Acquire(ctx context.Context, req *constraintapi.CapacityAcquir
 	// one performs the acquire and every later one replays its record, the
 	// way a second Lua call finds the first call's record.
 	mu := m.lock(acqKey)
+	if m.fenced.Load() {
+		mu.Unlock()
+		return nil, errs.Wrap(0, true, "%w", ErrFenced)
+	}
 	rec, hit := m.acqIdem.get(pc.nowMS, acqKey)
 	var batch *Batch
 	if !hit {
@@ -716,7 +722,8 @@ func (m *Manager) logAcquire(l *Log, route uint8, set *constraintSet, st *acquir
 	}
 	var h *Batch
 	if grant != nil {
-		if set.logged.Load()&bit == 0 {
+		dropped := set.dropped.Load()
+		if dropped || set.logged.Load()&bit == 0 {
 			b.buf = append(b.buf, Record{
 				Kind:  RecSet,
 				SetID: set.id,
@@ -725,6 +732,11 @@ func (m *Manager) logAcquire(l *Log, route uint8, set *constraintSet, st *acquir
 			set.logged.Or(bit)
 		}
 		b.buf = append(b.buf, *grant)
+		// the RecSet above puts a dropped set back on the follower.  without
+		// a second drop the follower keeps it until it is promoted.
+		if dropped {
+			l.appendDrop(set.id)
+		}
 		h = b.batch
 	}
 	b.mu.Unlock()

@@ -321,3 +321,137 @@ func TestFollowerRecExtendFreesOldArenaPages(t *testing.T) {
 	require.Greater(t, freed, 0, "follower old arena pages must be freed even while the extended lease stays live")
 	require.LessOrEqual(t, m.reqs.pageCount(), slabShards, "only current allocation pages should remain")
 }
+
+func TestManagerFenceBlocksMutationsAndSetLogResumes(t *testing.T) {
+	l1 := NewLog()
+	m, err := NewManager(WithShardName("fence-test"), WithLog(l1), WithSweepInterval(0))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Close() })
+
+	ctx := context.Background()
+	accountID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	cfg := constraintapi.ConstraintConfig{
+		FunctionVersion: 1,
+		Concurrency:     constraintapi.ConcurrencyConfig{FunctionConcurrency: 10},
+	}
+	items := []constraintapi.ConstraintItem{{
+		Kind: constraintapi.ConstraintKindConcurrency,
+		Concurrency: &constraintapi.ConcurrencyConstraint{
+			Mode:  enums.ConcurrencyModeStep,
+			Scope: enums.ConcurrencyScopeFn,
+		},
+	}}
+	req := func(key string) *constraintapi.CapacityAcquireRequest {
+		return &constraintapi.CapacityAcquireRequest{
+			IdempotencyKey:       key,
+			AccountID:            accountID,
+			EnvID:                envID,
+			FunctionID:           fnID,
+			Configuration:        cfg,
+			Constraints:          items,
+			Amount:               1,
+			LeaseIdempotencyKeys: []string{key},
+			CurrentTime:          time.Now(),
+			Duration:             30 * time.Second,
+			MaximumLifetime:      time.Hour,
+			CommitLevel:          constraintapi.CommitLevelPrimary,
+			Source: constraintapi.LeaseSource{
+				Service:  constraintapi.ServiceExecutor,
+				Location: constraintapi.CallerLocationItemLease,
+			},
+		}
+	}
+
+	resp, ierr := m.Acquire(ctx, req("before"))
+	require.NoError(t, ierr)
+	require.Len(t, resp.Leases, 1)
+
+	m.Fence()
+
+	_, ierr = m.Acquire(ctx, req("during"))
+	require.ErrorIs(t, ierr, ErrFenced)
+	require.True(t, ierr.Retryable())
+
+	_, serr := m.SetCapacity(ctx, accountID, "app:x", "sc1", 5)
+	require.ErrorIs(t, serr, ErrFenced)
+
+	// no counter changed while fenced.
+	chk, uerr, ierr := m.Check(ctx, &constraintapi.CapacityCheckRequest{
+		AccountID:     accountID,
+		EnvID:         envID,
+		FunctionID:    fnID,
+		Configuration: cfg,
+		Constraints:   items,
+	})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+	require.Equal(t, 1, chk.Usage[0].Used)
+
+	// a new log after re-election lets writes run again.
+	m.SetLog(NewLog())
+	resp2, ierr := m.Acquire(ctx, req("after"))
+	require.NoError(t, ierr)
+	require.Len(t, resp2.Leases, 1)
+}
+
+func TestLogRecSetDropOrderedAfterRecGrantAndReemits(t *testing.T) {
+	l := NewLog()
+	m, err := NewManager(WithShardName("setdrop-order"), WithLog(l), WithSweepInterval(0))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Close() })
+
+	follower, err := NewManager(WithShardName("setdrop-follower"), WithFollower(), WithSweepInterval(0))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = follower.Close() })
+
+	set := m.buildSet(uuid.New(), uuid.New(), uuid.New(), uuid.New(), constraintapi.ConstraintConfig{
+		FunctionVersion: 1,
+		Concurrency:     constraintapi.ConcurrencyConfig{FunctionConcurrency: 10},
+	}, []constraintapi.ConstraintItem{{
+		Kind: constraintapi.ConstraintKindConcurrency,
+		Concurrency: &constraintapi.ConcurrencyConstraint{
+			Mode:  enums.ConcurrencyModeStep,
+			Scope: enums.ConcurrencyScopeFn,
+		},
+	}})
+
+	// the drop is queued before the grant on the last buffer, in the same
+	// cycle.  Drain must still emit RecSet and RecGrant before RecSetDrop.
+	set.dropped.Store(true)
+	l.appendDrop(set.id)
+	var st acquireState
+	m.logAcquire(l, logBuffers-1, set, &st, &Record{
+		Kind:        RecGrant,
+		SetID:       set.id,
+		Seqs:        []uint64{1},
+		ExpiresAtMS: 30_000,
+		Requested:   1,
+		Granted:     1,
+	})
+
+	recs, _ := l.Drain(nil)
+	require.Len(t, recs, 4)
+	require.Equal(t, RecSet, recs[0].Kind)
+	require.Equal(t, RecGrant, recs[1].Kind)
+	require.Equal(t, RecSetDrop, recs[2].Kind)
+	require.Equal(t, RecSetDrop, recs[3].Kind)
+	require.NoError(t, follower.Apply(recs))
+
+	// a late grant after the drain sends RecSet again because set.dropped is
+	// true, and queues the drop again so the follower deletes the set.
+	m.logAcquire(l, logBuffers-1, set, &st, &Record{
+		Kind:        RecGrant,
+		SetID:       set.id,
+		Seqs:        []uint64{2},
+		ExpiresAtMS: 30_000,
+		Requested:   1,
+		Granted:     1,
+	})
+	recs2, _ := l.Drain(nil)
+	require.Len(t, recs2, 3)
+	require.Equal(t, RecSet, recs2[0].Kind)
+	require.Equal(t, RecGrant, recs2[1].Kind)
+	require.Equal(t, RecSetDrop, recs2[2].Kind)
+	require.NoError(t, follower.Apply(recs2))
+	require.NotContains(t, follower.replSets, set.id)
+}

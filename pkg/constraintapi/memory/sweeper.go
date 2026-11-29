@@ -19,6 +19,9 @@ func (m *Manager) Scavenge(ctx context.Context) (int, error) {
 // scavenge is the body of Scavenge.  the caller has the housekeeping mutex,
 // so Freeze never runs in the middle of a sweep.
 func (m *Manager) scavenge(ctx context.Context) (int, error) {
+	if m.fenced.Load() {
+		return 0, nil
+	}
 	now := m.clock.Now()
 	nowMS := now.UnixMilli()
 
@@ -96,6 +99,9 @@ type setDrop struct {
 // counters that read zero or expired, and drops constraint sets nobody used.
 // the caller has the housekeeping mutex.
 func (m *Manager) housekeep(nowMS int64) {
+	if m.fenced.Load() {
+		return
+	}
 	m.acqIdem.rotate(nowMS)
 	m.extIdem.rotate(nowMS)
 	m.relIdem.rotate(nowMS)
@@ -123,10 +129,8 @@ func (m *Manager) housekeep(nowMS int64) {
 				keep = append(keep, d)
 				continue
 			}
-			l.append(uint8(d.set.id%logBuffers), Record{
-				Kind:  RecSetDrop,
-				SetID: d.set.id,
-			})
+			d.set.dropped.Store(true)
+			l.appendDrop(d.set.id)
 		}
 		m.setDrops = keep
 	}

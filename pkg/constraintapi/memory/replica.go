@@ -1,11 +1,16 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/constraintapi"
 )
+
+// ErrFenced is returned by mutating operations after a primary has been
+// deposed via Fence.  the manager state was not modified.
+var ErrFenced = errors.New("memory: primary is fenced")
 
 // WithLog attaches a log.  the manager then appends a Record for every
 // change, and an operation waits for its commit level before it answers.
@@ -14,11 +19,21 @@ func WithLog(l *Log) Option {
 	return func(m *Manager) { m.log.Store(l) }
 }
 
-// SetLog replaces the log of a primary.  a primary that lost its seat and
-// got it back uses it, because the log it had was ended with Fail.  nothing
-// may run an operation on the manager at the same time.
+// Fence stops all further mutations on this primary and waits for every
+// in-flight mutation and sweeper tick to finish.  after Fence returns, no
+// operation can mutate the manager or append to its log until SetLog.
+func (m *Manager) Fence() {
+	m.fenced.Store(true)
+	m.Freeze(func() {})
+}
+
+// SetLog replaces the log of a primary and clears the fenced state.  a
+// primary that lost its seat and got it back uses it, because the log it had
+// was ended with Fail.  nothing may run an operation on the manager at the
+// same time.
 func (m *Manager) SetLog(l *Log) {
 	m.log.Store(l)
+	m.fenced.Store(false)
 }
 
 // WithNonce sets the nonce in every lease ID instead of drawing one.  every
