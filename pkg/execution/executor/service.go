@@ -1277,8 +1277,8 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 	return nil
 }
 
-// handleLoopExpire hands the expiry item to the executor that owns the loop
-// store.
+// handleLoopExpire hands an expiry item to the executor, which has the loop
+// store, the inbox store, and the pause manager that the cleanup uses.
 func (s *Service) handleLoopExpire(ctx context.Context, item queue.Item) error {
 	e, ok := s.exec.(*executor)
 	if !ok {

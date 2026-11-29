@@ -177,9 +177,10 @@ type executor struct {
 	// using trees.
 	exprAggregator expragg.Aggregator
 
-	pm    pauses.Manager
-	smv2  sv2.RunService
-	loops loops.Store
+	pm        pauses.Manager
+	smv2      sv2.RunService
+	loops     loops.Store
+	loopInbox loops.InboxStore
 
 	rateLimiter  ratelimit.RateLimiter
 	queue        queue.Queue

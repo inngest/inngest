@@ -228,7 +228,8 @@ type Snapshot struct {
 	// key generates a new id, so it names one lifecycle of the key.  an end
 	// that is replayed after a crash compares it with the value it saved, so
 	// a record that a later trigger created is left alone.  a tick item, a
-	// wake item, and an expiry item have it too.
+	// wake item, and an expiry item have it too, and inbox pauses are owned
+	// by it.
 	LoopID ulid.ULID
 	// State is the marshalled state for the loop.  the state is one kv
 	// entry.  it is nil until the first commit.

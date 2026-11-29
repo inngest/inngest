@@ -258,14 +258,15 @@ func newExecutor(p executorParams) (execution.Executor, error) {
 	agg := expragg.NewAggregator(p.Context, 100, 100, p.Pauses, expressions.ExprEvaluator, nil, nil)
 	topic := p.Opts.Config.EventStream.Service.Concrete.TopicName()
 
-	// loop records live under "{kv}:".  the key text after the prefix
-	// starts with the tenant.
-	loopStore := loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:"))
+	// loop records, loop inboxes, and subscription indexes live under
+	// "{kv}:".  the key text after the prefix starts with the tenant.
+	loopKV := kvredis.New(p.Clients.unsharded, "{kv}:")
 
 	return executor.NewExecutor(
 		executor.WithHTTPClient(p.HTTPClient),
 		executor.WithStateManager(p.RunService),
-		executor.WithLoopStore(loopStore),
+		executor.WithLoopStore(loops.NewStore(loopKV)),
+		executor.WithLoopInboxStore(loops.NewInboxStore(loopKV)),
 		executor.WithPauseManager(p.Pauses),
 		executor.WithDriverV1(drivers...),
 		executor.WithDriverV2(httpv2.NewDriver(p.HTTPClient)),

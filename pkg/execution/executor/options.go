@@ -68,6 +68,13 @@ func WithLoopStore(s loops.Store) ExecutorOpt {
 	return set(func(e *executor) { e.loops = s })
 }
 
+// WithLoopInboxStore sets the store that contains loop inboxes and their
+// subscription index.  without it the cleanup of an ended or expired loop
+// instance deletes no inbox, and each inbox stays until loops.InboxTTL.
+func WithLoopInboxStore(s loops.InboxStore) ExecutorOpt {
+	return set(func(e *executor) { e.loopInbox = s })
+}
+
 // WithQueue sets which state manager to use when creating an executor.
 func WithQueue(q queue.Queue) ExecutorOpt {
 	return set(func(e *executor) { e.queue = q })

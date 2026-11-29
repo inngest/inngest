@@ -10,14 +10,120 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
+	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/jonboulle/clockwork"
 	"github.com/oklog/ulid/v2"
+	"github.com/redis/rueidis"
 	"github.com/stretchr/testify/require"
 )
+
+// withLoopCleanup gives the harness executor a pause manager and an inbox
+// store on the harness redis.  without them the cleanup of an instance skips
+// the pauses and the inboxes.
+func (h *loopHarness) withLoopCleanup(t *testing.T) {
+	t.Helper()
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{h.mr.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(rc.Close)
+	uc := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
+	h.e.pm = pauses.NewPauseStoreManager(uc)
+	h.e.loopInbox = loops.NewInboxStore(kvredis.New(rc, ""))
+}
+
+// loopLeftovers is the data that leaveLoopData writes for one loop id.
+type loopLeftovers struct {
+	loopID  ulid.ULID
+	pause   state.Pause
+	inboxes []loops.Inbox
+}
+
+// leaveLoopData writes what the instance of the harness key with loopID
+// leaves behind.  that is one inbox pause under the loop id, two inboxes
+// with one event each, and a subscription index that names both.
+func (h *loopHarness) leaveLoopData(t *testing.T, loopID ulid.ULID) loopLeftovers {
+	t.Helper()
+	id := h.loopID("user-1")
+	evt := "app/inbox"
+	p := state.Pause{
+		ID:          uuid.New(),
+		WorkspaceID: h.req.WorkspaceID,
+		Identifier: state.PauseIdentifier{
+			RunID:      loopID,
+			FunctionID: h.req.Function.ID,
+			AccountID:  h.req.AccountID,
+		},
+		Event:   &evt,
+		Expires: state.Time(time.Now().Add(consts.MaxWaitForEventTimeout)),
+	}
+	_, err := h.e.pm.Write(h.ctx, pauses.Index{
+		WorkspaceID: h.req.WorkspaceID,
+		EventName:   evt,
+	}, &p)
+	require.NoError(t, err)
+
+	left := loopLeftovers{
+		loopID: loopID,
+		pause:  p,
+	}
+	for _, name := range []string{"inbox-1", "inbox-2"} {
+		in := loops.Inbox{
+			Tenant: id.Tenant,
+			LoopID: loopID,
+			Name:   name,
+		}
+		require.NoError(t, h.e.loopInbox.Push(h.ctx, in, loops.InboxEvent{
+			ID:    ulid.Make(),
+			Event: json.RawMessage(`{"name":"app/inbox"}`),
+		}))
+		require.NoError(t, h.e.loopInbox.AddSubscription(h.ctx, in))
+		left.inboxes = append(left.inboxes, in)
+	}
+	h.requireLeftovers(t, left, true)
+	return left
+}
+
+// requireLeftovers checks that all of the data in left is there, or that
+// none of it is.
+func (h *loopHarness) requireLeftovers(t *testing.T, left loopLeftovers, there bool) {
+	t.Helper()
+	_, err := h.e.pm.PauseByID(h.ctx, pauses.Index{
+		WorkspaceID: h.req.WorkspaceID,
+		EventName:   *left.pause.Event,
+	}, left.pause.ID)
+	if there {
+		require.NoError(t, err)
+	} else {
+		require.ErrorIs(t, err, state.ErrPauseNotFound)
+	}
+
+	names, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, left.loopID)
+	require.NoError(t, err)
+	if there {
+		require.Equal(t, []string{"inbox-1", "inbox-2"}, names)
+	} else {
+		require.Empty(t, names)
+	}
+
+	for _, in := range left.inboxes {
+		evts, err := h.e.loopInbox.Peek(h.ctx, in, 0)
+		require.NoError(t, err)
+		if there {
+			require.Len(t, evts, 1)
+		} else {
+			require.Empty(t, evts)
+		}
+	}
+}
 
 // loadExpire loads the expiry item of the instance of the harness key with
 // loopID.
@@ -128,6 +234,22 @@ func requireLoopExpireRecheck(t *testing.T, err error, item queue.Item, at time.
 	require.WithinDuration(t, at, *retry.NextRetryAt(), 5*time.Second)
 }
 
+// failingLoopInbox fails the first n clears of a subscription index.
+type failingLoopInbox struct {
+	loops.InboxStore
+	clearFails int
+}
+
+var errInboxCrashed = errors.New("inbox store crashed")
+
+func (s *failingLoopInbox) ClearSubscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) error {
+	if s.clearFails > 0 {
+		s.clearFails--
+		return errInboxCrashed
+	}
+	return s.InboxStore.ClearSubscriptions(ctx, tenant, loopID)
+}
+
 // failingLoadStore fails every Load.
 type failingLoadStore struct {
 	loops.Store
@@ -183,6 +305,7 @@ func TestLoopExpireEnqueued(t *testing.T) {
 				return true
 			}),
 		)
+		h.withLoopCleanup(t)
 		id := h.loopID("user-1")
 		snap, err := h.store.Open(h.ctx, id)
 		require.NoError(t, err)
@@ -195,6 +318,7 @@ func TestLoopExpireEnqueued(t *testing.T) {
 			ExpiresAt: expiresAt,
 		})
 		require.NoError(t, err)
+		left := h.leaveLoopData(t, snap.LoopID)
 		require.NoError(t, h.e.enqueueLoopExpire(h.ctx, h.loopMetadata(), id, snap.LoopID, expiresAt))
 
 		until := time.Now().Add(time.Second)
@@ -208,8 +332,7 @@ func TestLoopExpireEnqueued(t *testing.T) {
 		require.Len(t, items, 1)
 		require.Equal(t, queue.KindLoopExpire, items[0].Data.Kind)
 		require.NoError(t, h.e.handleLoopExpire(h.ctx, items[0].Data))
-		_, err = h.store.Load(h.ctx, id)
-		require.ErrorIs(t, err, loops.ErrNotFound)
+		h.requireLeftovers(t, left, false)
 	})
 
 	for _, tt := range []struct {
@@ -344,11 +467,15 @@ func TestLoopExpireEnqueued(t *testing.T) {
 }
 
 func TestHandleLoopExpire(t *testing.T) {
-	t.Run("a missing record finishes the expiry item", func(t *testing.T) {
+	t.Run("a record that is gone is cleaned up", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loopID := opened.LoopID
+		left := h.leaveLoopData(t, loopID)
+		// another instance of the same key keeps its data.
+		other := h.leaveLoopData(t, ulid.Make())
 		item := h.expireItem(t, loopID)
 
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
@@ -356,16 +483,22 @@ func TestHandleLoopExpire(t *testing.T) {
 		require.NoError(t, h.store.End(h.ctx, snap))
 
 		require.NoError(t, h.e.handleLoopExpire(h.ctx, item))
+		h.requireLeftovers(t, left, false)
+		h.requireLeftovers(t, other, true)
 
 		// a second run of the item finds nothing and is not an error.
 		require.NoError(t, h.e.handleLoopExpire(h.ctx, item))
+		h.requireLeftovers(t, left, false)
+		h.requireLeftovers(t, other, true)
 	})
 
-	t.Run("a matching expired record is deleted", func(t *testing.T) {
+	t.Run("a record that expired is cleaned up", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loopID := opened.LoopID
+		left := h.leaveLoopData(t, loopID)
 		item := h.expireItem(t, loopID)
 
 		// the record is past its expiry and still in the store.
@@ -373,15 +506,18 @@ func TestHandleLoopExpire(t *testing.T) {
 		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.e.handleLoopExpire(h.ctx, item))
+		h.requireLeftovers(t, left, false)
 		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
 		require.ErrorIs(t, err, loops.ErrNotFound)
 	})
 
-	t.Run("a replacement record is kept", func(t *testing.T) {
+	t.Run("a record with another loop id cleans up the item's loop id", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loopID := opened.LoopID
+		left := h.leaveLoopData(t, loopID)
 		item := h.expireItem(t, loopID)
 
 		// the key ends and a later trigger opens a new instance before the
@@ -391,8 +527,11 @@ func TestHandleLoopExpire(t *testing.T) {
 		require.NoError(t, h.store.End(h.ctx, snap))
 		fresh, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
+		kept := h.leaveLoopData(t, fresh.LoopID)
 
 		require.NoError(t, h.e.handleLoopExpire(h.ctx, item))
+		h.requireLeftovers(t, left, false)
+		h.requireLeftovers(t, kept, true)
 		snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, fresh, snap)
@@ -400,6 +539,7 @@ func TestHandleLoopExpire(t *testing.T) {
 
 	t.Run("a live record runs the item again after its expiry", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loopID := opened.LoopID
@@ -412,32 +552,39 @@ func TestHandleLoopExpire(t *testing.T) {
 			ExpiresAt: time.Now().Add(3 * time.Hour),
 		})
 		require.NoError(t, err)
+		left := h.leaveLoopData(t, loopID)
 		item := h.expireItem(t, loopID)
 
 		err = h.e.handleLoopExpire(h.ctx, item)
 		requireLoopExpireRecheck(t, err, item, snap.ExpiresAt.Add(loopExpireMargin))
+		h.requireLeftovers(t, left, true)
 	})
 
 	t.Run("a touched record runs the item again after the touched expiry", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loopID := opened.LoopID
 		touched := time.Now().Add(loops.OpenTTL + 3*time.Hour).UTC()
 		require.NoError(t, h.store.Touch(h.ctx, h.loopID("user-1"), touched))
+		left := h.leaveLoopData(t, loopID)
 		item := h.expireItem(t, loopID)
 
 		// the item runs at the expiry of the open.
 		h.e.clock = clockwork.NewFakeClockAt(time.Now().Add(loops.OpenTTL + loopExpireMargin))
 		err = h.e.handleLoopExpire(h.ctx, item)
 		requireLoopExpireRecheck(t, err, item, touched.Add(loopExpireMargin))
+		h.requireLeftovers(t, left, true)
 	})
 
 	t.Run("a record touched during the check is checked again", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loopID := opened.LoopID
+		left := h.leaveLoopData(t, loopID)
 		item := h.expireItem(t, loopID)
 
 		touched := time.Now().Add(loops.OpenTTL + 3*time.Hour).UTC()
@@ -448,6 +595,7 @@ func TestHandleLoopExpire(t *testing.T) {
 		h.e.clock = clockwork.NewFakeClockAt(time.Now().Add(loops.OpenTTL + loopExpireMargin))
 		err = h.e.handleLoopExpire(h.ctx, item)
 		requireLoopExpireRecheck(t, err, item, touched.Add(loopExpireMargin))
+		h.requireLeftovers(t, left, true)
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, loopID, snap.LoopID)
@@ -473,6 +621,25 @@ func TestHandleLoopExpire(t *testing.T) {
 		require.WithinDuration(t, now.Add(loopExpireErrorDelay), *retry.NextRetryAt(), 5*time.Second)
 	})
 
+	t.Run("no pause manager and no inbox store is not an error", func(t *testing.T) {
+		h := newLoopHarness(t)
+		item := h.expireItem(t, ulid.Make())
+		require.NoError(t, h.e.handleLoopExpire(h.ctx, item))
+	})
+
+	t.Run("an item without a loop id cleans up nothing", func(t *testing.T) {
+		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
+		loopID := ulid.Make()
+		left := h.leaveLoopData(t, loopID)
+		item := h.expireItem(t, loopID)
+		item.Payload = queue.PayloadLoop{
+			Key: "user-1",
+		}
+		require.NoError(t, h.e.handleLoopExpire(h.ctx, item))
+		h.requireLeftovers(t, left, true)
+	})
+
 	t.Run("bad payload never retries", func(t *testing.T) {
 		h := newLoopHarness(t)
 		err := h.e.handleLoopExpire(h.ctx, queue.Item{
@@ -486,43 +653,54 @@ func TestHandleLoopExpire(t *testing.T) {
 }
 
 func TestLoopEndCleanup(t *testing.T) {
-	t.Run("an end dequeues the expiry item", func(t *testing.T) {
+	t.Run("an end cleans up and dequeues the expiry item", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		loopID := h.openThroughRun(t)
+		left := h.leaveLoopData(t, loopID)
+		other := h.leaveLoopData(t, ulid.Make())
 
 		_, resp, err := h.runLoop(t, endDriver(t), h.tick(t))
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
 		require.ErrorIs(t, err, loops.ErrNotFound)
+		h.requireLeftovers(t, left, false)
+		h.requireLeftovers(t, other, true)
 		_, err = h.loadExpire(t, loopID)
 		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 	})
 
-	t.Run("a replayed end dequeues the old expiry item", func(t *testing.T) {
+	t.Run("a replayed end with the record gone cleans up", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		loopID := h.openThroughRun(t)
+		left := h.leaveLoopData(t, loopID)
 		h.e.loops = &crashingStore{
 			Store:    h.store,
 			endFails: 1,
 		}
 
-		// the delete lands and the attempt fails before the dequeue.
+		// the delete lands and the attempt fails before the cleanup.
 		id, _, err := h.runLoop(t, endDriver(t), h.tick(t))
 		require.ErrorIs(t, err, errStoreCrashed)
 		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
 		require.ErrorIs(t, err, loops.ErrNotFound)
+		h.requireLeftovers(t, left, true)
 		_, err = h.loadExpire(t, loopID)
 		require.NoError(t, err)
 
 		// a later trigger opens a fresh instance before the retry.
 		reopened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
+		kept := h.leaveLoopData(t, reopened.LoopID)
 
 		resp, err := h.retry(t, id, 1)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 		h.requireRunGone(t, id)
+		h.requireLeftovers(t, left, false)
+		h.requireLeftovers(t, kept, true)
 		_, err = h.loadExpire(t, loopID)
 		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 		fresh, err := h.store.Load(h.ctx, h.loopID("user-1"))
@@ -530,9 +708,37 @@ func TestLoopEndCleanup(t *testing.T) {
 		require.Equal(t, reopened.LoopID, fresh.LoopID)
 	})
 
-	t.Run("an end conflict keeps the expiry item", func(t *testing.T) {
+	t.Run("a cleanup error is retried and the retry cleans up", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		loopID := h.openThroughRun(t)
+		left := h.leaveLoopData(t, loopID)
+		h.e.loopInbox = &failingLoopInbox{
+			InboxStore: h.e.loopInbox,
+			clearFails: 1,
+		}
+
+		id, _, err := h.runLoop(t, endDriver(t), h.tick(t))
+		require.ErrorIs(t, err, errInboxCrashed)
+		require.True(t, queue.ShouldRetry(err, 0, 3))
+		// the failed attempt leaves the expiry item in the queue.
+		_, err = h.loadExpire(t, loopID)
+		require.NoError(t, err)
+
+		resp, err := h.retry(t, id, 1)
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		h.requireRunGone(t, id)
+		h.requireLeftovers(t, left, false)
+		_, err = h.loadExpire(t, loopID)
+		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
+	})
+
+	t.Run("an end conflict cleans up nothing", func(t *testing.T) {
+		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
+		loopID := h.openThroughRun(t)
+		left := h.leaveLoopData(t, loopID)
 
 		// the end names version 0 and the record is at version 1.
 		d := &loopReturnDriver{
@@ -549,6 +755,7 @@ func TestLoopEndCleanup(t *testing.T) {
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, loopID, snap.LoopID)
+		h.requireLeftovers(t, left, true)
 		_, err = h.loadExpire(t, loopID)
 		require.NoError(t, err)
 	})
@@ -557,11 +764,9 @@ func TestLoopEndCleanup(t *testing.T) {
 func TestServiceLoopExpire(t *testing.T) {
 	t.Run("the service run loop dispatches an expiry item", func(t *testing.T) {
 		h := newLoopHarness(t)
-		id := h.loopID("user-1")
-		snap, err := h.store.Open(h.ctx, id)
-		require.NoError(t, err)
-		h.e.clock = clockwork.NewFakeClockAt(snap.ExpiresAt.Add(time.Minute))
-		loopID := snap.LoopID
+		h.withLoopCleanup(t)
+		loopID := ulid.Make()
+		left := h.leaveLoopData(t, loopID)
 		item := h.expireItem(t, loopID)
 		require.Equal(t, queue.KindLoopExpire, item.Kind)
 		require.Equal(t, queue.PayloadLoop{
@@ -575,8 +780,7 @@ func TestServiceLoopExpire(t *testing.T) {
 			items: []queue.Item{item},
 		}
 		require.NoError(t, s.Run(h.ctx))
-		_, err = h.store.Load(h.ctx, id)
-		require.ErrorIs(t, err, loops.ErrNotFound)
+		h.requireLeftovers(t, left, false)
 	})
 
 	t.Run("a check again is not an unexpected error", func(t *testing.T) {
@@ -625,11 +829,14 @@ func TestCheckLoopInstanceExpired(t *testing.T) {
 
 	t.Run("an expired record is deleted and the tick dropped", func(t *testing.T) {
 		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
 		opened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
+		left := h.leaveLoopData(t, opened.LoopID)
 
 		h.e.clock = clockwork.NewFakeClockAt(time.Now().Add(loops.OpenTTL + time.Minute))
 		require.ErrorIs(t, h.e.checkLoopInstance(h.ctx, h.req, tickOf(opened.LoopID)), ErrLoopEnded)
+		h.requireLeftovers(t, left, false)
 		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
 		require.ErrorIs(t, err, loops.ErrNotFound)
 	})

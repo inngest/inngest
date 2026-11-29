@@ -135,7 +135,7 @@ func loopInput(ctx context.Context, fn inngest.Function, events []json.RawMessag
 // instance when it is missing.  that includes a record whose opening run
 // stopped before it enqueued the item.  an item that is already queued is
 // left at its time, since the item reads the record again when it runs.
-// the item deletes the expired record without waiting for another run.
+// the item cleans up the expired instance without waiting for another run.
 //
 // what the handler of the response needs is set on i.loop.
 func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDKLoopRequest, *state.DriverResponse, error) {
@@ -410,8 +410,8 @@ func (e *executor) runFunction(ctx context.Context, runCtx execution.RunContext)
 // a return with end saves the return under loops.ReturnStepID in run state,
 // then deletes the instance in one compare and swap on the echoed version
 // and skips the commit.  an instance that is already gone counts as ended.
-// after the delete the executor dequeues the expiry item.  any other
-// return enqueues the wake and the tick, moves the
+// after the delete the instance is cleaned up and its expiry item is
+// dequeued.  any other return enqueues the wake and the tick, moves the
 // expiry item to the expiry of the commit, and commits last.  a commit can
 // make the instance expire earlier than the time of the item.  both timers
 // name the record by its LoopID.  after an end the timer handler drops any
@@ -632,8 +632,9 @@ func (e *executor) saveLoopReturn(ctx context.Context, id sv2.ID, saved savedLoo
 // end never landed.  the record is read first.  a record that is gone, or
 // that a later trigger created, is left alone.  the saved counter is the
 // compare and swap, so a record that moved since fails the run without
-// retry like a first end.  a replayed end also dequeues the expiry item,
-// since the first attempt can fail between the delete and the dequeue.
+// retry like a first end.  a replayed end that does not conflict also cleans
+// up the instance of the saved loop id, since the first attempt can fail after
+// the delete and before the cleanup.
 func (e *executor) endLoopAgain(ctx context.Context, id loops.ID, saved savedLoopReturn) error {
 	if saved.LoopID == (ulid.ULID{}) {
 		return nil
@@ -683,11 +684,17 @@ func (e *executor) resolveLoopShard(ctx context.Context, id loops.ID, kind *stri
 	return scope, shard, nil
 }
 
-// cleanupEndedLoop dequeues the expiry item.  if the item is running,
-// its next check is dropped when it tries to requeue.
+// cleanupEndedLoop cleans up the instance with loopID after a run ended it,
+// and then dequeues the expiry item of the instance.  a missing item is not
+// an error.  a leased item is dequeued too, and the queue then drops the
+// check again that the item returns.  a cleanup error leaves the item in the
+// queue, so the item cleans up the instance when no retry of the run does.
 func (e *executor) cleanupEndedLoop(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
 	if loopID == (ulid.ULID{}) {
 		return nil
+	}
+	if err := e.cleanupLoopInstance(ctx, id, loopID); err != nil {
+		return err
 	}
 	if e.shards == nil {
 		return nil
@@ -704,9 +711,49 @@ func (e *executor) cleanupEndedLoop(ctx context.Context, id loops.ID, loopID uli
 	return nil
 }
 
+// cleanupLoopInstance removes what the instance with loopID leaves behind.
+// it deletes the inbox pauses first, so events that arrive later match
+// nothing, then the inboxes the subscription index names, then the index.
+// an event that matched a pause before the delete can still push to its
+// inbox after the cleanup.
+// each step deletes only data keyed by loopID, so a later instance of the
+// same key keeps its data and a second cleanup finds nothing to delete.
+func (e *executor) cleanupLoopInstance(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
+	if loopID == (ulid.ULID{}) {
+		return nil
+	}
+	if e.pm != nil {
+		if err := e.pm.DeletePausesForRun(ctx, loopID, id.Tenant.EnvID()); err != nil {
+			return fmt.Errorf("error deleting loop inbox pauses: %w", err)
+		}
+	}
+	if e.loopInbox == nil {
+		return nil
+	}
+	names, err := e.loopInbox.Subscriptions(ctx, id.Tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, name := range names {
+		in := loops.Inbox{
+			Tenant: id.Tenant,
+			LoopID: loopID,
+			Name:   name,
+		}
+		if err := e.loopInbox.Delete(ctx, in); err != nil {
+			return fmt.Errorf("error deleting loop inbox %q: %w", name, err)
+		}
+	}
+	if err := e.loopInbox.ClearSubscriptions(ctx, id.Tenant, loopID); err != nil {
+		return fmt.Errorf("error deleting loop subscriptions: %w", err)
+	}
+	return nil
+}
+
 // expireLoopInstance deletes an expired record when its loop id, counter,
-// and expiry match snap, then dequeues its expiry item.  it returns false
-// when a touch, a commit, or a new open changed the record first.
+// and expiry are still the ones in snap, then cleans up the instance and
+// dequeues its expiry item.  it returns false when a touch, a commit, or a
+// new open changed the record first, and that record is left alone.
 func (e *executor) expireLoopInstance(ctx context.Context, snap loops.Snapshot) (bool, error) {
 	err := e.loops.Expire(ctx, snap, e.now())
 	switch {
@@ -736,7 +783,9 @@ const loopExpireErrorDelay = 5 * time.Minute
 // errLoopNotExpired makes the queue run an expiry item again later.
 var errLoopNotExpired = errors.New("loop instance has not expired")
 
-// handleLoopExpire deletes a matching expired record.  a matching record
+// handleLoopExpire deletes a matching expired record and cleans up its
+// subscription data.  if the record is gone or has another LoopID, it cleans
+// up only the subscription data for the item's LoopID.  a matching record
 // with a future deadline requeues the item without using an attempt.
 func (e *executor) handleLoopExpire(ctx context.Context, item queue.Item) error {
 	payload, ok := item.Payload.(queue.PayloadLoop)
@@ -771,12 +820,12 @@ func (e *executor) checkLoopExpire(ctx context.Context, id loops.ID, loopID ulid
 		snap, err := e.loops.Load(ctx, id)
 		switch {
 		case errors.Is(err, loops.ErrNotFound):
-			return nil, nil
+			return nil, e.cleanupLoopInstance(ctx, id, loopID)
 		case err != nil:
 			return nil, fmt.Errorf("error loading loop instance to check its expiry: %w", err)
 		}
 		if snap.LoopID != loopID {
-			return nil, nil
+			return nil, e.cleanupLoopInstance(ctx, id, loopID)
 		}
 		if snap.ExpiresAt.IsZero() {
 			return nil, nil
@@ -786,10 +835,12 @@ func (e *executor) checkLoopExpire(ctx context.Context, id loops.ID, loopID ulid
 			at := snap.ExpiresAt.Add(loopExpireMargin)
 			return &at, nil
 		}
+		// the record is deleted before the cleanup.  a cleanup that fails
+		// then runs again on the next check, which finds no record.
 		err = e.loops.Expire(ctx, snap, now)
 		switch {
 		case err == nil, errors.Is(err, loops.ErrNotFound):
-			return nil, nil
+			return nil, e.cleanupLoopInstance(ctx, id, loopID)
 		case !errors.Is(err, loops.ErrConflict):
 			return nil, fmt.Errorf("error expiring loop instance: %w", err)
 		}

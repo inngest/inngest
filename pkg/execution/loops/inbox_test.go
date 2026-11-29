@@ -13,6 +13,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/oklog/ulid/v2"
 	"github.com/redis/rueidis"
@@ -33,9 +34,9 @@ func newInboxStore(t testing.TB) (InboxStore, *miniredis.Miniredis) {
 
 func testInbox() Inbox {
 	return Inbox{
-		Loop:     testID(),
-		OpenedBy: ulid.Make(),
-		Name:     "inbox-1",
+		Tenant: testID().Tenant,
+		LoopID: ulid.Make(),
+		Name:   "inbox-1",
 	}
 }
 
@@ -239,7 +240,7 @@ func TestInboxKey(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, k.Validate())
 	require.Equal(t, InboxNamespace, k.Namespace)
-	require.Equal(t, in.Loop.Tenant, k.Tenant)
+	require.Equal(t, in.Tenant, k.Tenant)
 	require.Len(t, k.Key, 32)
 
 	// a name that is not a valid kv key part still gives a valid key.
@@ -249,17 +250,15 @@ func TestInboxKey(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, oddKey.Validate())
 
-	opener := in
-	opener.OpenedBy = ulid.Make()
+	otherLoop := in
+	otherLoop.LoopID = ulid.Make()
 	name := in
 	name.Name = "inbox-2"
-	loopKey := in
-	loopKey.Loop.Key = "app-2"
-	fn := in
-	fn.Loop.FunctionID = uuid.New()
+	otherTenant := in
+	otherTenant.Tenant = domain.NewTenant(uuid.New(), uuid.New())
 
 	require.NoError(t, s.Push(ctx, in, testEvent(1)))
-	for _, other := range []Inbox{opener, name, loopKey, fn, odd} {
+	for _, other := range []Inbox{otherLoop, name, otherTenant, odd} {
 		otherKey, err := other.kvKey()
 		require.NoError(t, err)
 		require.NotEqual(t, k, otherKey)
@@ -267,7 +266,7 @@ func TestInboxKey(t *testing.T) {
 	}
 
 	// an inbox does not share a key with the instance record.
-	require.NotEqual(t, in.Loop.kvKey(), k)
+	require.NotEqual(t, testID().kvKey(), k)
 }
 
 func TestInboxInvalid(t *testing.T) {
@@ -277,8 +276,8 @@ func TestInboxInvalid(t *testing.T) {
 
 	noName := in
 	noName.Name = ""
-	noOpener := in
-	noOpener.OpenedBy = ulid.ULID{}
+	noLoopID := in
+	noLoopID.LoopID = ulid.ULID{}
 	for _, tc := range []struct {
 		in   Inbox
 		want error
@@ -288,8 +287,8 @@ func TestInboxInvalid(t *testing.T) {
 			want: ErrEmptyInboxName,
 		},
 		{
-			in:   noOpener,
-			want: ErrNoInboxOpener,
+			in:   noLoopID,
+			want: ErrNoLoopID,
 		},
 	} {
 		require.ErrorIs(t, s.Push(ctx, tc.in, testEvent(1)), tc.want)
@@ -309,6 +308,132 @@ func TestInboxInvalid(t *testing.T) {
 		}
 		require.ErrorIs(t, s.Push(ctx, in, ev), ErrInvalidInboxEvent)
 	}
+	require.Empty(t, r.Keys())
+}
+
+func TestSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	s, r := newInboxStore(t)
+	in := testInbox()
+	tenant, loopID := in.Tenant, in.LoopID
+	named := func(name string) Inbox {
+		out := in
+		out.Name = name
+		return out
+	}
+	odd := "inbox / with spaces and ünïcode " + strings.Repeat("x", 100)
+
+	// a missing index has no names.
+	names, err := s.Subscriptions(ctx, tenant, loopID)
+	require.NoError(t, err)
+	require.Empty(t, names)
+	require.NoError(t, s.RemoveSubscription(ctx, in))
+	require.NoError(t, s.ClearSubscriptions(ctx, tenant, loopID))
+
+	// a name that is added again is in the index once, and the names keep
+	// the order they were added.
+	for _, name := range []string{"inbox-1", "inbox-2", "inbox-1", odd} {
+		require.NoError(t, s.AddSubscription(ctx, named(name)))
+	}
+	names, err = s.Subscriptions(ctx, tenant, loopID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"inbox-1", "inbox-2", odd}, names)
+	key := onlyKey(t, r)
+	require.Equal(t, InboxTTL, r.TTL(key))
+
+	// a remove takes out one name and a name that is gone is ignored.
+	require.NoError(t, s.RemoveSubscription(ctx, named("inbox-2")))
+	require.NoError(t, s.RemoveSubscription(ctx, named("inbox-2")))
+	names, err = s.Subscriptions(ctx, tenant, loopID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"inbox-1", odd}, names)
+
+	// the index is not an inbox, so the inbox of a name has no events.
+	require.Empty(t, inboxIDs(t, s, in))
+
+	require.NoError(t, s.ClearSubscriptions(ctx, tenant, loopID))
+	names, err = s.Subscriptions(ctx, tenant, loopID)
+	require.NoError(t, err)
+	require.Empty(t, names)
+	require.Empty(t, r.Keys())
+}
+
+func TestSubscriptionsTTL(t *testing.T) {
+	ctx := context.Background()
+	s, r := newInboxStore(t)
+	in := testInbox()
+
+	require.NoError(t, s.AddSubscription(ctx, in))
+	key := onlyKey(t, r)
+	require.Equal(t, InboxTTL, r.TTL(key))
+
+	r.FastForward(time.Hour)
+	other := in
+	other.Name = "inbox-2"
+	require.NoError(t, s.AddSubscription(ctx, other))
+	require.Equal(t, InboxTTL, r.TTL(key))
+
+	r.FastForward(time.Hour)
+	require.NoError(t, s.RemoveSubscription(ctx, other))
+	require.Equal(t, InboxTTL, r.TTL(key))
+}
+
+// TestSubscriptionsIsolated checks that the index of one instance does not
+// read or change the index of another loop id or tenant.
+func TestSubscriptionsIsolated(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newInboxStore(t)
+	in := testInbox()
+
+	otherLoop := in
+	otherLoop.LoopID = ulid.Make()
+	otherTenant := in
+	otherTenant.Tenant = domain.NewTenant(uuid.New(), uuid.New())
+	others := []Inbox{otherLoop, otherTenant}
+
+	require.NoError(t, s.AddSubscription(ctx, in))
+	for _, other := range others {
+		names, err := s.Subscriptions(ctx, other.Tenant, other.LoopID)
+		require.NoError(t, err)
+		require.Empty(t, names)
+		require.NoError(t, s.AddSubscription(ctx, other))
+	}
+
+	require.NoError(t, s.RemoveSubscription(ctx, otherLoop))
+	require.NoError(t, s.ClearSubscriptions(ctx, otherTenant.Tenant, otherTenant.LoopID))
+	names, err := s.Subscriptions(ctx, in.Tenant, in.LoopID)
+	require.NoError(t, err)
+	require.Equal(t, []string{in.Name}, names)
+
+	// the index of an instance does not share a key with its inboxes or its
+	// record.
+	idx, err := subscriptionsKey(in.Tenant, in.LoopID)
+	require.NoError(t, err)
+	require.NoError(t, idx.Validate())
+	require.Equal(t, SubscriptionNamespace, idx.Namespace)
+	inboxKey, err := in.kvKey()
+	require.NoError(t, err)
+	require.NotEqual(t, inboxKey, idx)
+	require.NotEqual(t, testID().kvKey(), idx)
+}
+
+func TestSubscriptionsInvalid(t *testing.T) {
+	ctx := context.Background()
+	s, r := newInboxStore(t)
+	in := testInbox()
+
+	noName := in
+	noName.Name = ""
+	require.ErrorIs(t, s.AddSubscription(ctx, noName), ErrEmptyInboxName)
+	require.ErrorIs(t, s.RemoveSubscription(ctx, noName), ErrEmptyInboxName)
+
+	noLoopID := in
+	noLoopID.LoopID = ulid.ULID{}
+	require.ErrorIs(t, s.AddSubscription(ctx, noLoopID), ErrNoLoopID)
+	require.ErrorIs(t, s.RemoveSubscription(ctx, noLoopID), ErrNoLoopID)
+	_, err := s.Subscriptions(ctx, in.Tenant, ulid.ULID{})
+	require.ErrorIs(t, err, ErrNoLoopID)
+	require.ErrorIs(t, s.ClearSubscriptions(ctx, in.Tenant, ulid.ULID{}), ErrNoLoopID)
 	require.Empty(t, r.Keys())
 }
 
