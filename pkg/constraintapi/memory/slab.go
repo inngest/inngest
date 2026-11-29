@@ -27,13 +27,14 @@ const (
 
 // slot is one lease record.  it is written once by alloc and taken once by
 // the release, extend or sweep that wins the CAS.  seqs never repeat, so a
-// slot never goes back to live.  the owner clears req when it is done so the
-// request state is collected as soon as its last lease is gone, instead of
-// living as long as the page.
+// slot never goes back to live.  req holds a reqArena handle (0 when cleared)
+// rather than a pointer so slab pages are pointer-free (noscan) and the GC
+// never scans them.
 type slot struct {
 	state       atomic.Uint32
+	_           uint32
 	expiresAtMS int64
-	req         atomic.Pointer[requestState]
+	req         atomic.Uint64
 }
 
 // take moves the slot from live to taken.  the winner owns the record and is
@@ -73,14 +74,14 @@ type slab struct {
 }
 
 // alloc returns a live slot for a lease that expires at expiresAtMS.
-func (s *slab) alloc(nowMS, expiresAtMS int64, req *requestState) (seq uint64, sl *slot) {
+func (s *slab) alloc(nowMS, expiresAtMS int64, req uint64) (seq uint64, sl *slot) {
 	return s.allocIn(int(rand.Uint32()%slabShards), expiresAtMS, req)
 }
 
 // allocIn allocates from one shard.  every shard counts from 1, so seq 0 and
 // the first slot of each shard's first page are never handed out.  that slot
 // is marked taken when the page is created so the page can still be freed.
-func (s *slab) allocIn(shard int, expiresAtMS int64, req *requestState) (seq uint64, sl *slot) {
+func (s *slab) allocIn(shard int, expiresAtMS int64, req uint64) (seq uint64, sl *slot) {
 	seq = uint64(shard)<<shardShift | s.shards[shard].next.Add(1)
 	p := s.pageFor(seq)
 	sl = &p.slots[seq&(pageSize-1)]
@@ -111,7 +112,7 @@ const seqMask = 1<<shardShift - 1
 // allocAt places a live slot at a seq another Manager handed out, and raises
 // the shard counter to it.  a follower calls it for every replicated lease.
 // it returns false when the slot was already used and nothing changed.
-func (s *slab) allocAt(seq uint64, expiresAtMS int64, req *requestState) bool {
+func (s *slab) allocAt(seq uint64, expiresAtMS int64, req uint64) bool {
 	s.raise(int(seq>>shardShift)%slabShards, seq&seqMask)
 	sl := &s.pageFor(seq).slots[seq&(pageSize-1)]
 	if sl.state.Load() != slotEmpty {

@@ -81,7 +81,8 @@ func (m *Manager) extend(nowMS, leaseExpiryMS int64, req *constraintapi.Capacity
 		m.stats.foreign("extend")
 		return res, nil
 	}
-	rs := sl.req.Load()
+	reqID := sl.req.Load()
+	rs := m.reqs.get(reqID)
 	if rs == nil || rs.set.accountID != req.AccountID {
 		return res, nil
 	}
@@ -89,9 +90,13 @@ func (m *Manager) extend(nowMS, leaseExpiryMS int64, req *constraintapi.Capacity
 		return res, nil
 	}
 
+	// move the extended lease to a fresh arena entry so it does not pin the
+	// old arena page for the lifetime of a long-running lease chain.
+	newReqID, _ := m.reqs.clone(rs)
+
 	// the extend is logged before the new lease reaches the expiry index, so
 	// a reclaim of the new lease is always logged after it
-	newSeq, _ := m.slab.alloc(nowMS, leaseExpiryMS, rs)
+	newSeq, _ := m.slab.alloc(nowMS, leaseExpiryMS, newReqID)
 	idemExpiryMS := idemExpiry(nowMS, m.operationIdempotencyTTL)
 	var batch *Batch
 	if l := m.log.Load(); l != nil {
@@ -105,7 +110,10 @@ func (m *Manager) extend(nowMS, leaseExpiryMS int64, req *constraintapi.Capacity
 		})
 	}
 	m.expiry.add(leaseExpiryMS, newSeq)
-	sl.req.Store(nil)
+	if rs.active.Add(-1) == 0 {
+		m.reqs.release(reqID)
+	}
+	sl.req.Store(0)
 
 	newID := encodeLeaseID(leaseExpiryMS, newSeq, m.nonce)
 	res.LeaseID = &newID

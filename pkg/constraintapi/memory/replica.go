@@ -77,22 +77,23 @@ func (m *Manager) apply(r *Record) error {
 			return nil
 		}
 		m.keepAcquire(r, set)
-		rs := &requestState{
-			set:             set,
-			requestedAmount: r.Requested,
-			grantedAmount:   r.Granted,
-			maximumLifetime: r.MaximumLifetime,
-			source:          r.Source,
-			route:           uint8(r.Seqs[0] % logBuffers),
-		}
+		reqID, rs := m.reqs.alloc()
+		rs.set = set
+		rs.requestedAmount = r.Requested
+		rs.grantedAmount = r.Granted
+		rs.maximumLifetime = r.MaximumLifetime
+		rs.source = r.Source
+		rs.route = uint8(r.Seqs[0] % logBuffers)
+		m.reqs.publish(reqID)
 		var placed int64
 		for _, seq := range r.Seqs {
-			if m.slab.allocAt(seq, r.ExpiresAtMS, rs) {
+			if m.slab.allocAt(seq, r.ExpiresAtMS, reqID) {
 				placed++
 			}
 		}
 		rs.active.Store(placed)
 		if placed == 0 {
+			m.reqs.release(reqID)
 			return nil
 		}
 		for i := range set.constraints {
@@ -108,25 +109,35 @@ func (m *Manager) apply(r *Record) error {
 		if sl == nil {
 			return nil
 		}
-		rs := sl.req.Load()
+		reqID := sl.req.Load()
+		rs := m.reqs.get(reqID)
 		if rs == nil || !sl.take() {
 			return nil
 		}
 		m.takeBack(rs.set, r.Force)
-		rs.active.Add(-1)
-		sl.req.Store(nil)
+		if rs.active.Add(-1) == 0 {
+			m.reqs.release(reqID)
+		}
+		sl.req.Store(0)
 
 	case RecExtend:
 		sl := m.slab.get(r.Seq)
 		if sl == nil {
 			return nil
 		}
-		rs := sl.req.Load()
+		reqID := sl.req.Load()
+		rs := m.reqs.get(reqID)
 		if rs == nil || !sl.take() {
 			return nil
 		}
-		m.slab.allocAt(r.NewSeq, r.ExpiresAtMS, rs)
-		sl.req.Store(nil)
+		newReqID, _ := m.reqs.clone(rs)
+		if !m.slab.allocAt(r.NewSeq, r.ExpiresAtMS, newReqID) {
+			m.reqs.release(newReqID)
+		}
+		if rs.active.Add(-1) == 0 {
+			m.reqs.release(reqID)
+		}
+		sl.req.Store(0)
 		m.keepExtend(r, rs.set)
 
 	case RecTAT:
@@ -229,6 +240,7 @@ func (m *Manager) FollowerHousekeep() {
 	m.extIdem.rotate(nowMS)
 	m.semIdem.rotate(nowMS)
 	m.slab.freeIdlePages()
+	m.reqs.freePages()
 	m.sems.Range(func(k, v any) bool {
 		if v.(*semaphoreCell).kill() {
 			m.sems.CompareAndDelete(k, v)
@@ -310,7 +322,7 @@ func (m *Manager) Export(emit func(Record)) {
 		emitSet(s)
 	}
 	m.slab.each(func(_ uint64, sl *slot) {
-		if rs := sl.req.Load(); rs != nil {
+		if rs := m.reqs.get(sl.req.Load()); rs != nil {
 			emitSet(rs.set)
 		}
 	})
@@ -323,7 +335,7 @@ func (m *Manager) Export(emit func(Record)) {
 	// above the primary's value.
 	usage := map[cellKey]struct{}{}
 	m.slab.each(func(seq uint64, sl *slot) {
-		rs := sl.req.Load()
+		rs := m.reqs.get(sl.req.Load())
 		if rs == nil {
 			return
 		}
@@ -457,7 +469,7 @@ func (m *Manager) recount() {
 	sum := map[cellKey]int64{}
 	manual := map[cellKey]struct{}{}
 	m.slab.each(func(_ uint64, sl *slot) {
-		rs := sl.req.Load()
+		rs := m.reqs.get(sl.req.Load())
 		if rs == nil {
 			return
 		}

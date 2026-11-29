@@ -1,27 +1,33 @@
 package memory
 
 import (
+	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/enums"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSlabAllocAndGet(t *testing.T) {
 	var s slab
-	rs := &requestState{}
+	const reqID uint64 = 42
 
-	seq1, sl1 := s.allocIn(0, 5_000, rs)
+	seq1, sl1 := s.allocIn(0, 5_000, reqID)
 	require.Equal(t, uint64(1), seq1, "seq starts at one so a zero ULID never matches")
 	require.NotNil(t, sl1)
 	require.Equal(t, int64(5_000), sl1.expiresAtMS)
-	require.Same(t, rs, sl1.req.Load())
+	require.Equal(t, reqID, sl1.req.Load())
 
-	seq2, _ := s.allocIn(0, 6_000, rs)
+	seq2, _ := s.allocIn(0, 6_000, reqID)
 	require.Equal(t, uint64(2), seq2)
 
-	seq3, sl3 := s.allocIn(3, 7_000, rs)
+	seq3, sl3 := s.allocIn(3, 7_000, reqID)
 	require.Equal(t, uint64(3)<<shardShift|1, seq3, "the shard is in the top byte")
 	require.Same(t, sl3, s.get(seq3))
 	require.Equal(t, 2, s.pageCount(), "each shard fills its own pages")
@@ -32,14 +38,14 @@ func TestSlabAllocAndGet(t *testing.T) {
 	require.Nil(t, s.get(1<<40), "no page")
 
 	// alloc picks a shard at random
-	seq4, sl4 := s.alloc(0, 8_000, rs)
+	seq4, sl4 := s.alloc(0, 8_000, reqID)
 	require.NotZero(t, seq4)
 	require.Same(t, sl4, s.get(seq4))
 }
 
 func TestSlotTakeExactlyOnce(t *testing.T) {
 	var s slab
-	seq, _ := s.alloc(0, 1_000, &requestState{})
+	seq, _ := s.alloc(0, 1_000, 1)
 
 	var winners atomic.Int64
 	var wg sync.WaitGroup
@@ -61,13 +67,13 @@ func TestSlotTakeExactlyOnce(t *testing.T) {
 func TestSlabFreePages(t *testing.T) {
 	var s slab
 
-	first, firstSlot := s.allocIn(0, 1_000, &requestState{})
+	first, firstSlot := s.allocIn(0, 1_000, 1)
 	// fill the rest of page zero of shard zero and step into its page one
 	for i := 1; i < pageSize; i++ {
-		_, sl := s.allocIn(0, 1_000, &requestState{})
+		_, sl := s.allocIn(0, 1_000, 1)
 		require.True(t, sl.take())
 	}
-	current, _ := s.allocIn(0, 1_000, &requestState{})
+	current, _ := s.allocIn(0, 1_000, 1)
 	require.Equal(t, uint64(pageSize+1), current)
 	require.Equal(t, 2, s.pageCount())
 
@@ -89,10 +95,10 @@ func TestSlabFreePages(t *testing.T) {
 	// a slot claimed but not yet published keeps its page
 	var other slab
 	for i := 1; i < pageSize; i++ {
-		_, sl := other.allocIn(0, 1_000, &requestState{})
+		_, sl := other.allocIn(0, 1_000, 1)
 		require.True(t, sl.take())
 	}
-	next, _ := other.allocIn(0, 1_000, &requestState{})
+	next, _ := other.allocIn(0, 1_000, 1)
 	require.Equal(t, uint64(pageSize), next, "the first seq of page one")
 	require.Equal(t, 2, other.pageCount())
 	other.page(1).slots[5].state.Store(slotEmpty)
@@ -100,4 +106,218 @@ func TestSlabFreePages(t *testing.T) {
 	other.page(1).slots[5].state.Store(slotTaken)
 	require.Equal(t, 1, other.freePages())
 	require.Nil(t, other.page(1))
+}
+
+func TestReplicaRecExtendCollisionReleasesArenaEntry(t *testing.T) {
+	m, err := NewManager(WithShardName("extend-collision"), WithFollower(), WithSweepInterval(0))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Close() })
+
+	require.NoError(t, m.Apply([]Record{
+		{
+			Kind:  RecSet,
+			SetID: 1,
+			Set:   &SetDef{ID: 1},
+		},
+		{
+			Kind:        RecGrant,
+			SetID:       1,
+			Seqs:        []uint64{1},
+			ExpiresAtMS: 10_000,
+			Requested:   1,
+			Granted:     1,
+		},
+		{
+			Kind:        RecGrant,
+			SetID:       1,
+			Seqs:        []uint64{2},
+			ExpiresAtMS: 10_000,
+			Requested:   1,
+			Granted:     1,
+		},
+	}))
+
+	reqID := m.slab.get(1).req.Load()
+	require.NotZero(t, reqID)
+
+	// Extend seq 1 into seq 2 (which is already occupied, so allocAt returns false).
+	// The arena entry for seq 1 must be marked slotTaken instead of leaking forever.
+	require.NoError(t, m.Apply([]Record{
+		{
+			Kind:        RecExtend,
+			Seq:         1,
+			NewSeq:      2,
+			ExpiresAtMS: 20_000,
+		},
+	}))
+
+	p := m.reqs.page(reqID)
+	require.NotNil(t, p)
+	require.Equal(t, slotTaken, p.slots[reqID&(reqPageSize-1)].state.Load())
+}
+
+func TestExtendFreesOldArenaPages(t *testing.T) {
+	m, err := NewManager(WithShardName("extend-arena"), WithSweepInterval(0))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Close() })
+
+	ctx := context.Background()
+	accountID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	cfg := constraintapi.ConstraintConfig{
+		FunctionVersion: 1,
+		Concurrency:     constraintapi.ConcurrencyConfig{FunctionConcurrency: 100},
+	}
+	items := []constraintapi.ConstraintItem{{
+		Kind: constraintapi.ConstraintKindConcurrency,
+		Concurrency: &constraintapi.ConcurrencyConstraint{
+			Mode:  enums.ConcurrencyModeStep,
+			Scope: enums.ConcurrencyScopeFn,
+		},
+	}}
+	src := constraintapi.LeaseSource{
+		Service:  constraintapi.ServiceExecutor,
+		Location: constraintapi.CallerLocationItemLease,
+	}
+
+	acquireOne := func(key string) *constraintapi.CapacityAcquireResponse {
+		resp, err := m.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+			IdempotencyKey:       key,
+			AccountID:            accountID,
+			EnvID:                envID,
+			FunctionID:           fnID,
+			Configuration:        cfg,
+			Constraints:          items,
+			Amount:               1,
+			LeaseIdempotencyKeys: []string{key},
+			CurrentTime:          time.Now(),
+			Duration:             30 * time.Second,
+			MaximumLifetime:      time.Hour,
+			Source:               src,
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Leases, 1)
+		return resp
+	}
+
+	// Acquire a long-lived lease and extend it periodically while churning
+	// through enough requests to roll past the first arena page on every shard.
+	longLease := acquireOne("long").Leases[0].LeaseID
+	total := slabShards*reqPageSize + slabShards*512
+	extN := 0
+	for i := range total {
+		if i > 0 && i%4096 == 0 {
+			extN++
+			ext, err := m.ExtendLease(ctx, &constraintapi.CapacityExtendLeaseRequest{
+				IdempotencyKey: "ext-" + strconv.Itoa(extN),
+				AccountID:      accountID,
+				LeaseID:        longLease,
+				Duration:       30 * time.Second,
+				Source:         src,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, ext.LeaseID)
+			longLease = *ext.LeaseID
+		}
+		k := "churn-" + strconv.Itoa(i)
+		resp := acquireOne(k)
+		_, err := m.Release(ctx, &constraintapi.CapacityReleaseRequest{
+			IdempotencyKey: "rel-" + k,
+			AccountID:      accountID,
+			LeaseID:        resp.Leases[0].LeaseID,
+			Source:         src,
+		})
+		require.NoError(t, err)
+	}
+	// One final extend so longLease sits on a current page.
+	extN++
+	ext, err := m.ExtendLease(ctx, &constraintapi.CapacityExtendLeaseRequest{
+		IdempotencyKey: "ext-" + strconv.Itoa(extN),
+		AccountID:      accountID,
+		LeaseID:        longLease,
+		Duration:       30 * time.Second,
+		Source:         src,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, ext.LeaseID)
+
+	freed := m.reqs.freePages()
+	require.Greater(t, freed, 0, "old arena pages must be freed even while the extended lease stays live")
+	require.LessOrEqual(t, m.reqs.pageCount(), slabShards, "only current allocation pages should remain")
+}
+
+func TestFollowerRecExtendFreesOldArenaPages(t *testing.T) {
+	m, err := NewManager(WithShardName("follower-extend-arena"), WithFollower(), WithSweepInterval(0))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Close() })
+
+	require.NoError(t, m.Apply([]Record{
+		{
+			Kind:  RecSet,
+			SetID: 1,
+			Set:   &SetDef{ID: 1},
+		},
+		{
+			Kind:        RecGrant,
+			SetID:       1,
+			Seqs:        []uint64{1},
+			ExpiresAtMS: 30_000,
+			Requested:   1,
+			Granted:     1,
+		},
+	}))
+
+	longSeq := uint64(1)
+	nextSeq := uint64(2)
+	total := slabShards*reqPageSize + slabShards*512
+	recs := make([]Record, 0, 256)
+	flush := func() {
+		if len(recs) == 0 {
+			return
+		}
+		require.NoError(t, m.Apply(recs))
+		recs = recs[:0]
+	}
+	for i := range total {
+		if i > 0 && i%4096 == 0 {
+			newSeq := nextSeq
+			nextSeq++
+			recs = append(recs, Record{
+				Kind:        RecExtend,
+				Seq:         longSeq,
+				NewSeq:      newSeq,
+				ExpiresAtMS: 60_000,
+			})
+			longSeq = newSeq
+		}
+		seq := nextSeq
+		nextSeq++
+		recs = append(recs,
+			Record{
+				Kind:        RecGrant,
+				SetID:       1,
+				Seqs:        []uint64{seq},
+				ExpiresAtMS: 30_000,
+				Requested:   1,
+				Granted:     1,
+			},
+			Record{
+				Kind: RecTake,
+				Seq:  seq,
+			},
+		)
+		if len(recs) >= 256 {
+			flush()
+		}
+	}
+	recs = append(recs, Record{
+		Kind:        RecExtend,
+		Seq:         longSeq,
+		NewSeq:      nextSeq,
+		ExpiresAtMS: 90_000,
+	})
+	flush()
+
+	freed := m.reqs.freePages()
+	require.Greater(t, freed, 0, "follower old arena pages must be freed even while the extended lease stays live")
+	require.LessOrEqual(t, m.reqs.pageCount(), slabShards, "only current allocation pages should remain")
 }

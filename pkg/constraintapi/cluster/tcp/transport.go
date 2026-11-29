@@ -155,7 +155,7 @@ func (s *stream) Send(m cluster.Message) error {
 		return *err
 	}
 	bp := sendBufs.Get().(*[]byte)
-	b, err := cluster.EncodeMessage(append((*bp)[:0], make([]byte, headerSize)...), m)
+	b, err := cluster.EncodeMessage(append((*bp)[:0], 0, 0, 0, 0), m)
 	if n := len(b) - headerSize; err == nil && n > maxFrame {
 		err = fmt.Errorf("tcp: message of %d bytes is above the limit of %d", n, maxFrame)
 	}

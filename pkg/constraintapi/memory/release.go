@@ -86,7 +86,8 @@ func (m *Manager) release(nowMS int64, req *constraintapi.CapacityReleaseRequest
 		m.stats.foreign("release")
 		return res, false, nil
 	}
-	rs := sl.req.Load()
+	reqID := sl.req.Load()
+	rs := m.reqs.get(reqID)
 	if rs == nil || rs.set.accountID != req.AccountID {
 		return res, false, nil
 	}
@@ -131,8 +132,10 @@ func (m *Manager) release(nowMS int64, req *constraintapi.CapacityReleaseRequest
 		}
 	}
 
-	rs.active.Add(-1)
-	sl.req.Store(nil)
+	if rs.active.Add(-1) == 0 {
+		m.reqs.release(reqID)
+	}
+	sl.req.Store(0)
 
 	res.EnvID = set.envID
 	res.FunctionID = set.functionID

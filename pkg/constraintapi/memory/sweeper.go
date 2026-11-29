@@ -29,7 +29,7 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 		if sl == nil {
 			return
 		}
-		rs := sl.req.Load()
+		rs := m.reqs.get(sl.req.Load())
 		if rs == nil {
 			// taken by a release between get and here
 			return
@@ -103,6 +103,7 @@ func (m *Manager) housekeep(nowMS int64) {
 	m.semIdem.rotate(nowMS)
 
 	m.slab.freePages()
+	m.reqs.freePages()
 
 	m.sems.Range(func(k, v any) bool {
 		if v.(*semaphoreCell).kill() {

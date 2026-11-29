@@ -3,46 +3,30 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/constraintapi/memory"
 )
 
-// serverPipeline is how many answered frames of one client stream may wait
-// for their commit.  when it is full the node stops reading the stream, and
-// the transport pushes back on the client.
+// serverPipeline is how many answered batches of one shard on one client stream
+// may wait for their commit before the reader applies backpressure.
 const serverPipeline = 64
 
-// frameWait is one request of a frame that asked to wait for its commit.
-type frameWait struct {
-	idx   int
-	shard int
-}
-
-// frameWork is one request frame on its way through a client stream.  the
-// reader fills it and the committer waits on it and sends the answers.
-// pend and ctxs are indexed by shard, so one failed shard fails only its
-// own requests.  a ctxs entry points at the pend entry of the same shard
-// and is reused with it.
-type frameWork struct {
+// shardWork is the waiting requests of one shard from a single RequestFrame.
+type shardWork struct {
 	resps []Response
-	waits []frameWait
-	used  []int
-	pend  []memory.Pending
-	ctxs  []context.Context
-	seen  []bool
+	pend  memory.Pending
 }
 
-// ctx returns the context that collects the commit handles of one shard.
-func (w *frameWork) ctx(base context.Context, shard int) context.Context {
-	if !w.seen[shard] {
-		w.seen[shard] = true
-		w.used = append(w.used, shard)
-	}
-	if w.ctxs[shard] == nil {
-		w.ctxs[shard] = memory.WithPending(base, &w.pend[shard])
-	}
-	return w.ctxs[shard]
+// shardBatch collects waiting responses and their commit handles for one shard
+// while a RequestFrame is being served.
+type shardBatch struct {
+	resps   []Response
+	pend    memory.Pending
+	ctx     context.Context
+	touched bool
+	used    bool
 }
 
 // track counts a client stream handler in the node's wait group.  it is
@@ -63,10 +47,12 @@ func (n *Node) onTable(_ Message, s Stream) {
 	_ = s.Close()
 }
 
-// onRequests serves one client stream.  this goroutine reads frames and
-// runs their requests.  a second one waits for each frame's commit and
-// sends the answers in order, so the reader never waits on a follower and
-// frames pipeline.
+// onRequests serves one client stream.  this goroutine reads frames and runs
+// their requests.  responses that do not wait for a follower (reads, primary
+// level writes, denials, errors) are sent immediately.  waiting responses are
+// grouped by shard and handed to a per-shard waiter goroutine, so a slow or
+// stalled shard never head-of-line blocks other shards or non-waiting ops on
+// the same stream.  the client matches responses by Request.ID.
 func (n *Node) onRequests(first Message, s Stream) {
 	if !n.track() {
 		_ = s.Close()
@@ -79,30 +65,41 @@ func (n *Node) onRequests(first Message, s Stream) {
 	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
 	defer stop()
 
-	out := make(chan *frameWork, serverPipeline)
-	free := make(chan *frameWork, serverPipeline)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for w := range out {
-			for _, shard := range w.used {
-				if err := w.pend[shard].Wait(ctx); err != nil {
-					n.failWaits(w, shard, err)
-				}
-				w.seen[shard] = false
-			}
-			if err := s.Send(ResponseFrame{Resps: w.resps}); err != nil {
-				// the reader sees the closed stream and ends.  the frames
-				// still queued are waited on with a dead context.
-				cancel()
-			}
-			w.resps, w.waits, w.used = nil, w.waits[:0], w.used[:0]
-			select {
-			case free <- w:
-			default:
-			}
+	var wg sync.WaitGroup
+	var shardChs []chan *shardWork
+	var batches []shardBatch
+	var touchedShards []int
+
+	sendResp := func(ack bool, resps []Response) {
+		if err := s.Send(ResponseFrame{Ack: ack, Resps: resps}); err != nil {
+			cancel()
 		}
-	}()
+	}
+
+	getShardCh := func(shard int) chan *shardWork {
+		if shard >= len(shardChs) {
+			grown := make([]chan *shardWork, shard+1)
+			copy(grown, shardChs)
+			shardChs = grown
+		}
+		ch := shardChs[shard]
+		if ch != nil {
+			return ch
+		}
+		ch = make(chan *shardWork, serverPipeline)
+		shardChs[shard] = ch
+		wg.Add(1)
+		go func(shard int, ch <-chan *shardWork) {
+			defer wg.Done()
+			for sw := range ch {
+				if err := sw.pend.Wait(ctx); err != nil {
+					n.failShard(sw.resps, shard, err)
+				}
+				sendResp(false, sw.resps)
+			}
+		}(shard, ch)
+		return ch
+	}
 
 	m := first
 	for {
@@ -111,63 +108,100 @@ func (n *Node) onRequests(first Message, s Stream) {
 			break
 		}
 		tbl := n.table.Load()
-		var w *frameWork
-		select {
-		case w = <-free:
-		default:
-			w = &frameWork{}
+		if len(batches) < len(tbl.Shards) {
+			batches = make([]shardBatch, len(tbl.Shards))
 		}
-		if len(w.pend) != len(tbl.Shards) {
-			w.pend = make([]memory.Pending, len(tbl.Shards))
-			w.ctxs = make([]context.Context, len(tbl.Shards))
-			w.seen = make([]bool, len(tbl.Shards))
-		}
-		// the answers are a new slice per frame.  an in-process transport
-		// passes the frame by reference, so the client still reads it after
-		// the work is reused.
-		w.resps = make([]Response, len(frame.Reqs))
+		touchedShards = touchedShards[:0]
+		var fast []Response
+
 		for i := range frame.Reqs {
-			n.serve(ctx, tbl, w, i, &frame.Reqs[i])
+			var resp Response
+			shard, waits := n.serve(ctx, tbl, batches, &resp, &frame.Reqs[i])
+			if shard >= 0 && shard < len(batches) {
+				b := &batches[shard]
+				if !b.touched {
+					b.touched = true
+					touchedShards = append(touchedShards, shard)
+				}
+				if waits {
+					b.used = true
+					b.resps = append(b.resps, resp)
+					continue
+				}
+			}
+			fast = append(fast, resp)
 		}
-		out <- w
+
+		// always acknowledge the RequestFrame once (piggybacking any
+		// non-waiting responses) so the client can bound in-flight frames
+		// through the server reader without a stalled shard blocking the stream.
+		sendResp(true, fast)
+		for _, shard := range touchedShards {
+			b := &batches[shard]
+			b.touched = false
+			if !b.used {
+				// discard any commit handle added by an op that returned
+				// waits=false (e.g. a grant whose lifecycle hook failed) so
+				// it cannot attach to a later unrelated request.
+				b.pend.Reset()
+				continue
+			}
+			sw := &shardWork{resps: b.resps}
+			b.pend.MoveTo(&sw.pend)
+			b.resps = nil
+			b.used = false
+			select {
+			case getShardCh(shard) <- sw:
+			case <-ctx.Done():
+			}
+		}
+
 		var err error
 		if m, err = s.Recv(); err != nil {
 			break
 		}
 	}
-	close(out)
-	<-done
+
+	for _, ch := range shardChs {
+		if ch != nil {
+			close(ch)
+		}
+	}
+	wg.Wait()
 	_ = s.Close()
 }
 
-// serve runs one request and fills its answer.  a mutation goes to the open
-// primary of the account's shard.  a read is also served by a follower.
-func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q *Request) {
-	p := &w.resps[idx]
+// serve runs one request and fills resp.  a mutation goes to the open primary
+// of the account's shard.  a read is also served by a follower.  it returns
+// the shard and whether resp must wait for that shard's commit handle.
+func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *Response, q *Request) (shard int, waits bool) {
 	p.ID = q.ID
 	account, ok := q.account()
 	if !ok {
 		p.Err = &ResponseError{Message: "cluster: request has no body for its op"}
-		return
+		return -1, false
 	}
-	shard := tbl.ShardOf(account)
+	shard = tbl.ShardOf(account)
 	mgr, err := n.Primary(shard)
 	if err != nil && (q.Op == OpCheck || q.Op == OpGetCapacity) {
 		mgr = n.Replica(shard)
 	}
 	if mgr == nil {
 		p.Err = responseError(err)
-		return
+		return shard, false
 	}
-	ctx := w.ctx(base, shard)
+	b := &batches[shard]
+	if b.ctx == nil {
+		b.ctx = memory.WithPending(base, &b.pend)
+	}
+	ctx := b.ctx
 
-	waits := false
 	switch q.Op {
 	case OpAcquire:
 		resp, ierr := mgr.Acquire(ctx, q.Acquire)
 		if ierr != nil {
 			p.Err = responseError(ierr)
-			return
+			return shard, false
 		}
 		p.Acquire = resp
 		waits = len(resp.Leases) > 0 && q.Acquire.CommitLevel != constraintapi.CommitLevelPrimary
@@ -175,7 +209,7 @@ func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q 
 		resp, ierr := mgr.ExtendLease(ctx, q.Extend)
 		if ierr != nil {
 			p.Err = responseError(ierr)
-			return
+			return shard, false
 		}
 		p.Extend = resp
 		waits = resp.LeaseID != nil && q.Extend.CommitLevel != constraintapi.CommitLevelPrimary
@@ -183,7 +217,7 @@ func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q 
 		resp, ierr := mgr.Release(ctx, q.Release)
 		if ierr != nil {
 			p.Err = responseError(ierr)
-			return
+			return shard, false
 		}
 		p.Release = resp
 		waits = q.Release.CommitLevel >= constraintapi.CommitLevelTwo
@@ -203,7 +237,7 @@ func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q 
 		res, err := mgr.SetCapacity(ctx, a.AccountID, a.Name, a.IdempotencyKey, a.Value)
 		if err != nil {
 			p.Err = responseError(err)
-			return
+			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{
 			Applied:  res.Applied,
@@ -215,7 +249,7 @@ func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q 
 		res, err := mgr.AdjustCapacity(ctx, a.AccountID, a.Name, a.IdempotencyKey, a.Value)
 		if err != nil {
 			p.Err = responseError(err)
-			return
+			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{
 			Applied:  res.Applied,
@@ -227,7 +261,7 @@ func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q 
 		capacity, usage, err := mgr.GetCapacity(ctx, a.AccountID, a.Name, a.EvaluatedKeyHash)
 		if err != nil {
 			p.Err = responseError(err)
-			return
+			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{
 			Capacity: capacity,
@@ -237,25 +271,19 @@ func (n *Node) serve(base context.Context, tbl *Table, w *frameWork, idx int, q 
 		a := q.Semaphore
 		if err := mgr.ReleaseSemaphore(ctx, a.AccountID, a.Name, a.EvaluatedKeyHash, a.IdempotencyKey, a.Value); err != nil {
 			p.Err = responseError(err)
-			return
+			return shard, false
 		}
 		p.Semaphore = &SemaphoreResult{Applied: true}
 		waits = true
 	default:
 		p.Err = &ResponseError{Message: "cluster: unknown op"}
 	}
-	if waits {
-		w.waits = append(w.waits, frameWait{
-			idx:   idx,
-			shard: shard,
-		})
-	}
+	return shard, waits
 }
 
-// failWaits replaces the answer of every request of the frame that waited
-// on the shard.  the change is on this node and may be on a follower, so
-// the error is retryable and the caller sends the request again.
-func (n *Node) failWaits(w *frameWork, shard int, err error) {
+// failShard replaces every waiting response of shard with a retryable error.
+// the change is on this node and may be on a follower, so the caller retries.
+func (n *Node) failShard(resps []Response, shard int, err error) {
 	e := responseError(err)
 	e.Retryable = true
 	if e.NotPrimary == nil && errors.Is(err, ErrNotPrimary) {
@@ -264,12 +292,9 @@ func (n *Node) failWaits(w *frameWork, shard int, err error) {
 			e.NotPrimary = np
 		}
 	}
-	for _, fw := range w.waits {
-		if fw.shard != shard {
-			continue
-		}
-		w.resps[fw.idx] = Response{
-			ID:  w.resps[fw.idx].ID,
+	for i := range resps {
+		resps[i] = Response{
+			ID:  resps[i].ID,
 			Err: e,
 		}
 	}

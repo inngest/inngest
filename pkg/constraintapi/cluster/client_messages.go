@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
-	pb "github.com/inngest/inngest/proto/gen/constraintapi/v1"
+	"github.com/inngest/inngest/pkg/enums"
 	"github.com/oklog/ulid/v2"
-	"google.golang.org/protobuf/proto"
 )
 
 // Op names the call one Request carries.
@@ -111,9 +112,14 @@ type RequestFrame struct {
 	Reqs []Request
 }
 
-// ResponseFrame answers one RequestFrame.  Resps[i] answers Reqs[i], and
-// frames come back in the order they were sent.
+// ResponseFrame carries answers to requests from one or more RequestFrames.
+// Responses for different shards or non-waiting ops (reads, primary-level
+// writes, denials, errors) may arrive in separate frames and out of order;
+// callers match each Response by ID.  Ack is true on the single immediate
+// frame the server sends after serving each RequestFrame (even when Resps is
+// empty), so the client knows when a RequestFrame has been served.
 type ResponseFrame struct {
+	Ack   bool
 	Resps []Response
 }
 
@@ -227,20 +233,310 @@ func appendBool(dst []byte, v bool) []byte {
 	return append(dst, 0)
 }
 
-// appendProto appends m with a length prefix.
-func appendProto(dst []byte, m proto.Message) ([]byte, error) {
-	dst = binary.AppendUvarint(dst, uint64(proto.Size(m)))
-	return proto.MarshalOptions{}.MarshalAppend(dst, m)
+func (r *wireReader) uuid() (id uuid.UUID) {
+	copy(id[:], r.fixed(16))
+	return id
 }
 
-func (r *wireReader) proto(m proto.Message) {
-	b := r.bytes()
-	if r.err != nil {
-		return
+func (r *wireReader) ulid() (id ulid.ULID) {
+	copy(id[:], r.fixed(16))
+	return id
+}
+
+func appendTime(dst []byte, t time.Time) []byte {
+	if t.IsZero() {
+		return append(dst, 0)
 	}
-	if err := proto.Unmarshal(b, m); err != nil {
-		r.err = err
+	dst = append(dst, 1)
+	return binary.AppendVarint(dst, t.UnixNano())
+}
+
+func (r *wireReader) time() time.Time {
+	if r.byte() == 0 {
+		return time.Time{}
 	}
+	return time.Unix(0, r.varint()).UTC()
+}
+
+func appendSource(dst []byte, s constraintapi.LeaseSource) []byte {
+	dst = binary.AppendVarint(dst, int64(s.Service))
+	dst = binary.AppendVarint(dst, int64(s.Location))
+	return binary.AppendVarint(dst, int64(s.RunProcessingMode))
+}
+
+func (r *wireReader) source() constraintapi.LeaseSource {
+	return constraintapi.LeaseSource{
+		Service:           constraintapi.LeaseService(r.varint()),
+		Location:          constraintapi.CallerLocation(r.varint()),
+		RunProcessingMode: constraintapi.RunProcessingMode(r.varint()),
+	}
+}
+
+const (
+	wireKindUnknown byte = iota
+	wireKindRateLimit
+	wireKindConcurrency
+	wireKindThrottle
+	wireKindSemaphore
+)
+
+func encodeKind(k constraintapi.ConstraintKind) byte {
+	switch k {
+	case constraintapi.ConstraintKindRateLimit:
+		return wireKindRateLimit
+	case constraintapi.ConstraintKindConcurrency:
+		return wireKindConcurrency
+	case constraintapi.ConstraintKindThrottle:
+		return wireKindThrottle
+	case constraintapi.ConstraintKindSemaphore:
+		return wireKindSemaphore
+	default:
+		return wireKindUnknown
+	}
+}
+
+func decodeKind(b byte) constraintapi.ConstraintKind {
+	switch b {
+	case wireKindRateLimit:
+		return constraintapi.ConstraintKindRateLimit
+	case wireKindConcurrency:
+		return constraintapi.ConstraintKindConcurrency
+	case wireKindThrottle:
+		return constraintapi.ConstraintKindThrottle
+	case wireKindSemaphore:
+		return constraintapi.ConstraintKindSemaphore
+	default:
+		return ""
+	}
+}
+
+func appendConstraintItem(dst []byte, item *constraintapi.ConstraintItem) []byte {
+	dst = append(dst, encodeKind(item.Kind))
+	var mask byte
+	if item.Concurrency != nil {
+		mask |= 1 << 0
+	}
+	if item.Throttle != nil {
+		mask |= 1 << 1
+	}
+	if item.RateLimit != nil {
+		mask |= 1 << 2
+	}
+	if item.Semaphore != nil {
+		mask |= 1 << 3
+	}
+	dst = append(dst, mask)
+	if c := item.Concurrency; c != nil {
+		dst = binary.AppendVarint(dst, int64(c.Mode))
+		dst = binary.AppendVarint(dst, int64(c.Scope))
+		dst = appendString(dst, c.KeyExpressionHash)
+		dst = appendString(dst, c.EvaluatedKeyHash)
+	}
+	if t := item.Throttle; t != nil {
+		dst = binary.AppendVarint(dst, int64(t.Scope))
+		dst = appendString(dst, t.KeyExpressionHash)
+		dst = appendString(dst, t.EvaluatedKeyHash)
+	}
+	if rl := item.RateLimit; rl != nil {
+		dst = binary.AppendVarint(dst, int64(rl.Scope))
+		dst = appendString(dst, rl.KeyExpressionHash)
+		dst = appendString(dst, rl.EvaluatedKeyHash)
+	}
+	if s := item.Semaphore; s != nil {
+		dst = appendString(dst, s.ID)
+		dst = appendString(dst, s.EvaluatedKeyHash)
+		dst = binary.AppendVarint(dst, s.Weight)
+		dst = binary.AppendVarint(dst, int64(s.Release))
+	}
+	return dst
+}
+
+func (r *wireReader) constraintItem() constraintapi.ConstraintItem {
+	item := constraintapi.ConstraintItem{Kind: decodeKind(r.byte())}
+	mask := r.byte()
+	if mask&(1<<0) != 0 {
+		item.Concurrency = &constraintapi.ConcurrencyConstraint{
+			Mode:              enums.ConcurrencyMode(r.varint()),
+			Scope:             enums.ConcurrencyScope(r.varint()),
+			KeyExpressionHash: r.str(),
+			EvaluatedKeyHash:  r.str(),
+		}
+	}
+	if mask&(1<<1) != 0 {
+		item.Throttle = &constraintapi.ThrottleConstraint{
+			Scope:             enums.ThrottleScope(r.varint()),
+			KeyExpressionHash: r.str(),
+			EvaluatedKeyHash:  r.str(),
+		}
+	}
+	if mask&(1<<2) != 0 {
+		item.RateLimit = &constraintapi.RateLimitConstraint{
+			Scope:             enums.RateLimitScope(r.varint()),
+			KeyExpressionHash: r.str(),
+			EvaluatedKeyHash:  r.str(),
+		}
+	}
+	if mask&(1<<3) != 0 {
+		item.Semaphore = &constraintapi.SemaphoreConstraint{
+			ID:               r.str(),
+			EvaluatedKeyHash: r.str(),
+			Weight:           r.varint(),
+			Release:          constraintapi.SemaphoreReleaseMode(r.varint()),
+		}
+	}
+	return item
+}
+
+func appendConstraintItems(dst []byte, items []constraintapi.ConstraintItem) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(items)))
+	for i := range items {
+		dst = appendConstraintItem(dst, &items[i])
+	}
+	return dst
+}
+
+func (r *wireReader) constraintItems() []constraintapi.ConstraintItem {
+	n := r.count()
+	if n == 0 {
+		return nil
+	}
+	out := make([]constraintapi.ConstraintItem, n)
+	for i := range out {
+		out[i] = r.constraintItem()
+	}
+	return out
+}
+
+func appendConstraintConfig(dst []byte, cfg *constraintapi.ConstraintConfig) []byte {
+	dst = binary.AppendVarint(dst, int64(cfg.FunctionVersion))
+
+	dst = binary.AppendVarint(dst, int64(cfg.Concurrency.AccountConcurrency))
+	dst = binary.AppendVarint(dst, int64(cfg.Concurrency.FunctionConcurrency))
+	dst = binary.AppendVarint(dst, int64(cfg.Concurrency.AccountRunConcurrency))
+	dst = binary.AppendVarint(dst, int64(cfg.Concurrency.FunctionRunConcurrency))
+	dst = binary.AppendUvarint(dst, uint64(len(cfg.Concurrency.CustomConcurrencyKeys)))
+	for i := range cfg.Concurrency.CustomConcurrencyKeys {
+		k := &cfg.Concurrency.CustomConcurrencyKeys[i]
+		dst = binary.AppendVarint(dst, int64(k.Mode))
+		dst = binary.AppendVarint(dst, int64(k.Scope))
+		dst = binary.AppendVarint(dst, int64(k.Limit))
+		dst = appendString(dst, k.KeyExpressionHash)
+	}
+
+	dst = binary.AppendUvarint(dst, uint64(len(cfg.RateLimit)))
+	for i := range cfg.RateLimit {
+		rl := &cfg.RateLimit[i]
+		dst = binary.AppendVarint(dst, int64(rl.Scope))
+		dst = binary.AppendVarint(dst, int64(rl.Limit))
+		dst = binary.AppendVarint(dst, int64(rl.Period))
+		dst = appendString(dst, rl.KeyExpressionHash)
+	}
+
+	dst = binary.AppendUvarint(dst, uint64(len(cfg.Throttle)))
+	for i := range cfg.Throttle {
+		t := &cfg.Throttle[i]
+		dst = binary.AppendVarint(dst, int64(t.Scope))
+		dst = appendString(dst, t.KeyExpressionHash)
+		dst = binary.AppendVarint(dst, int64(t.Limit))
+		dst = binary.AppendVarint(dst, int64(t.Burst))
+		dst = binary.AppendVarint(dst, int64(t.Period))
+	}
+
+	dst = binary.AppendUvarint(dst, uint64(len(cfg.Semaphores)))
+	for i := range cfg.Semaphores {
+		s := &cfg.Semaphores[i]
+		dst = appendString(dst, s.ID)
+		dst = appendString(dst, s.EvaluatedKeyHash)
+		dst = binary.AppendVarint(dst, s.Weight)
+		dst = binary.AppendVarint(dst, int64(s.Release))
+	}
+	return dst
+}
+
+func (r *wireReader) constraintConfig() constraintapi.ConstraintConfig {
+	var cfg constraintapi.ConstraintConfig
+	cfg.FunctionVersion = int(r.varint())
+
+	cfg.Concurrency.AccountConcurrency = int(r.varint())
+	cfg.Concurrency.FunctionConcurrency = int(r.varint())
+	cfg.Concurrency.AccountRunConcurrency = int(r.varint())
+	cfg.Concurrency.FunctionRunConcurrency = int(r.varint())
+	if n := r.count(); n > 0 {
+		cfg.Concurrency.CustomConcurrencyKeys = make([]constraintapi.CustomConcurrencyLimit, n)
+		for i := range cfg.Concurrency.CustomConcurrencyKeys {
+			cfg.Concurrency.CustomConcurrencyKeys[i] = constraintapi.CustomConcurrencyLimit{
+				Mode:              enums.ConcurrencyMode(r.varint()),
+				Scope:             enums.ConcurrencyScope(r.varint()),
+				Limit:             int(r.varint()),
+				KeyExpressionHash: r.str(),
+			}
+		}
+	}
+
+	if n := r.count(); n > 0 {
+		cfg.RateLimit = make([]constraintapi.RateLimitConfig, n)
+		for i := range cfg.RateLimit {
+			cfg.RateLimit[i] = constraintapi.RateLimitConfig{
+				Scope:             enums.RateLimitScope(r.varint()),
+				Limit:             int(r.varint()),
+				Period:            int(r.varint()),
+				KeyExpressionHash: r.str(),
+			}
+		}
+	}
+
+	if n := r.count(); n > 0 {
+		cfg.Throttle = make([]constraintapi.ThrottleConfig, n)
+		for i := range cfg.Throttle {
+			cfg.Throttle[i] = constraintapi.ThrottleConfig{
+				Scope:             enums.ThrottleScope(r.varint()),
+				KeyExpressionHash: r.str(),
+				Limit:             int(r.varint()),
+				Burst:             int(r.varint()),
+				Period:            int(r.varint()),
+			}
+		}
+	}
+
+	if n := r.count(); n > 0 {
+		cfg.Semaphores = make([]constraintapi.Semaphore, n)
+		for i := range cfg.Semaphores {
+			cfg.Semaphores[i] = constraintapi.Semaphore{
+				ID:               r.str(),
+				EvaluatedKeyHash: r.str(),
+				Weight:           r.varint(),
+				Release:          constraintapi.SemaphoreReleaseMode(r.varint()),
+			}
+		}
+	}
+	return cfg
+}
+
+func appendUsage(dst []byte, usage []constraintapi.ConstraintUsage) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(usage)))
+	for i := range usage {
+		u := &usage[i]
+		dst = appendConstraintItem(dst, &u.Constraint)
+		dst = binary.AppendVarint(dst, int64(u.Used))
+		dst = binary.AppendVarint(dst, int64(u.Limit))
+	}
+	return dst
+}
+
+func (r *wireReader) usage() []constraintapi.ConstraintUsage {
+	n := r.count()
+	if n == 0 {
+		return nil
+	}
+	out := make([]constraintapi.ConstraintUsage, n)
+	for i := range out {
+		out[i] = constraintapi.ConstraintUsage{
+			Constraint: r.constraintItem(),
+			Used:       int(r.varint()),
+			Limit:      int(r.varint()),
+		}
+	}
+	return out
 }
 
 func encodeRequestFrame(dst []byte, m Message) ([]byte, error) {
@@ -263,16 +559,77 @@ func appendRequest(dst []byte, q *Request) ([]byte, error) {
 	dst = append(dst, byte(q.Op))
 	switch q.Op {
 	case OpAcquire:
-		dst = append(dst, byte(q.Acquire.CommitLevel))
-		return appendProto(dst, constraintapi.CapacityAcquireRequestToProto(q.Acquire))
+		a := q.Acquire
+		dst = append(dst, byte(a.CommitLevel))
+		dst = appendString(dst, a.IdempotencyKey)
+		dst = append(dst, a.AccountID[:]...)
+		dst = append(dst, a.EnvID[:]...)
+		dst = append(dst, a.FunctionID[:]...)
+		dst = append(dst, a.AppID[:]...)
+		dst = appendConstraintConfig(dst, &a.Configuration)
+		dst = appendConstraintItems(dst, a.Constraints)
+		dst = binary.AppendVarint(dst, int64(a.Amount))
+		dst = binary.AppendUvarint(dst, uint64(len(a.LeaseIdempotencyKeys)))
+		for _, k := range a.LeaseIdempotencyKeys {
+			dst = appendString(dst, k)
+		}
+		dst = binary.AppendUvarint(dst, uint64(len(a.LeaseRunIDs)))
+		switch len(a.LeaseRunIDs) {
+		case 0:
+		case 1:
+			for k, v := range a.LeaseRunIDs {
+				dst = appendString(dst, k)
+				dst = append(dst, v[:]...)
+			}
+		default:
+			keys := make([]string, 0, len(a.LeaseRunIDs))
+			for k := range a.LeaseRunIDs {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				v := a.LeaseRunIDs[k]
+				dst = appendString(dst, k)
+				dst = append(dst, v[:]...)
+			}
+		}
+		dst = appendTime(dst, a.CurrentTime)
+		dst = binary.AppendVarint(dst, int64(a.Duration))
+		dst = binary.AppendVarint(dst, int64(a.MaximumLifetime))
+		dst = binary.AppendVarint(dst, int64(a.BlockingThreshold))
+		dst = appendSource(dst, a.Source)
+		dst = binary.AppendVarint(dst, int64(a.RequestAttempt))
+		dst = appendTime(dst, a.RequestTime)
+		return dst, nil
 	case OpExtend:
-		dst = append(dst, byte(q.Extend.CommitLevel))
-		return appendProto(dst, constraintapi.CapacityExtendLeaseRequestToProto(q.Extend))
+		e := q.Extend
+		dst = append(dst, byte(e.CommitLevel))
+		dst = appendString(dst, e.IdempotencyKey)
+		dst = append(dst, e.AccountID[:]...)
+		dst = append(dst, e.LeaseID[:]...)
+		dst = binary.AppendVarint(dst, int64(e.Duration))
+		dst = appendSource(dst, e.Source)
+		dst = binary.AppendVarint(dst, int64(e.RequestAttempt))
+		dst = appendTime(dst, e.LeaseIssuedAt)
+		return dst, nil
 	case OpRelease:
-		dst = append(dst, byte(q.Release.CommitLevel))
-		return appendProto(dst, constraintapi.CapacityReleaseRequestToProto(q.Release))
+		rl := q.Release
+		dst = append(dst, byte(rl.CommitLevel))
+		dst = appendString(dst, rl.IdempotencyKey)
+		dst = append(dst, rl.AccountID[:]...)
+		dst = append(dst, rl.LeaseID[:]...)
+		dst = appendSource(dst, rl.Source)
+		dst = binary.AppendVarint(dst, int64(rl.RequestAttempt))
+		dst = appendTime(dst, rl.LeaseIssuedAt)
+		return dst, nil
 	case OpCheck:
-		return appendProto(dst, constraintapi.CapacityCheckRequestToProto(q.Check))
+		c := q.Check
+		dst = append(dst, c.AccountID[:]...)
+		dst = append(dst, c.EnvID[:]...)
+		dst = append(dst, c.FunctionID[:]...)
+		dst = appendConstraintConfig(dst, &c.Configuration)
+		dst = appendConstraintItems(dst, c.Constraints)
+		return dst, nil
 	}
 	s := q.Semaphore
 	dst = append(dst, s.AccountID[:]...)
@@ -298,58 +655,81 @@ func decodeRequestFrame(b []byte) (Message, error) {
 func readRequest(r *wireReader, q *Request) {
 	q.ID = r.uvarint()
 	q.Op = Op(r.byte())
-	var err error
 	switch q.Op {
 	case OpAcquire:
-		level := constraintapi.CommitLevel(r.byte())
-		var p pb.CapacityAcquireRequest
-		r.proto(&p)
-		if r.err != nil {
-			return
+		a := &constraintapi.CapacityAcquireRequest{
+			CommitLevel:    constraintapi.CommitLevel(r.byte()),
+			IdempotencyKey: r.str(),
+			AccountID:      r.uuid(),
+			EnvID:          r.uuid(),
+			FunctionID:     r.uuid(),
+			AppID:          r.uuid(),
+			Configuration:  r.constraintConfig(),
+			Constraints:    r.constraintItems(),
+			Amount:         int(r.varint()),
 		}
-		if q.Acquire, err = constraintapi.CapacityAcquireRequestFromProto(&p); err == nil {
-			q.Acquire.CommitLevel = level
+		if n := r.count(); n > 0 {
+			a.LeaseIdempotencyKeys = make([]string, n)
+			for i := range a.LeaseIdempotencyKeys {
+				a.LeaseIdempotencyKeys[i] = r.str()
+			}
 		}
+		if n := r.count(); n > 0 {
+			a.LeaseRunIDs = make(map[string]ulid.ULID, n)
+			for range n {
+				k := r.str()
+				a.LeaseRunIDs[k] = r.ulid()
+			}
+		}
+		a.CurrentTime = r.time()
+		a.Duration = time.Duration(r.varint())
+		a.MaximumLifetime = time.Duration(r.varint())
+		a.BlockingThreshold = time.Duration(r.varint())
+		a.Source = r.source()
+		a.RequestAttempt = int(r.varint())
+		a.RequestTime = r.time()
+		q.Acquire = a
 	case OpExtend:
-		level := constraintapi.CommitLevel(r.byte())
-		var p pb.CapacityExtendLeaseRequest
-		r.proto(&p)
-		if r.err != nil {
-			return
-		}
-		if q.Extend, err = constraintapi.CapacityExtendLeaseRequestFromProto(&p); err == nil {
-			q.Extend.CommitLevel = level
+		q.Extend = &constraintapi.CapacityExtendLeaseRequest{
+			CommitLevel:    constraintapi.CommitLevel(r.byte()),
+			IdempotencyKey: r.str(),
+			AccountID:      r.uuid(),
+			LeaseID:        r.ulid(),
+			Duration:       time.Duration(r.varint()),
+			Source:         r.source(),
+			RequestAttempt: int(r.varint()),
+			LeaseIssuedAt:  r.time(),
 		}
 	case OpRelease:
-		level := constraintapi.CommitLevel(r.byte())
-		var p pb.CapacityReleaseRequest
-		r.proto(&p)
-		if r.err != nil {
-			return
-		}
-		if q.Release, err = constraintapi.CapacityReleaseRequestFromProto(&p); err == nil {
-			q.Release.CommitLevel = level
+		q.Release = &constraintapi.CapacityReleaseRequest{
+			CommitLevel:    constraintapi.CommitLevel(r.byte()),
+			IdempotencyKey: r.str(),
+			AccountID:      r.uuid(),
+			LeaseID:        r.ulid(),
+			Source:         r.source(),
+			RequestAttempt: int(r.varint()),
+			LeaseIssuedAt:  r.time(),
 		}
 	case OpCheck:
-		var p pb.CapacityCheckRequest
-		r.proto(&p)
-		if r.err != nil {
-			return
+		q.Check = &constraintapi.CapacityCheckRequest{
+			AccountID:     r.uuid(),
+			EnvID:         r.uuid(),
+			FunctionID:    r.uuid(),
+			Configuration: r.constraintConfig(),
+			Constraints:   r.constraintItems(),
 		}
-		q.Check, err = constraintapi.CapacityCheckRequestFromProto(&p)
 	case OpSetCapacity, OpAdjustCapacity, OpGetCapacity, OpReleaseSemaphore:
-		s := &SemaphoreArgs{}
-		copy(s.AccountID[:], r.fixed(16))
-		s.Name = r.str()
-		s.EvaluatedKeyHash = r.str()
-		s.IdempotencyKey = r.str()
-		s.Value = r.varint()
-		q.Semaphore = s
+		q.Semaphore = &SemaphoreArgs{
+			AccountID:        r.uuid(),
+			Name:             r.str(),
+			EvaluatedKeyHash: r.str(),
+			IdempotencyKey:   r.str(),
+			Value:            r.varint(),
+		}
 	default:
-		err = fmt.Errorf("cluster: unknown op %d", q.Op)
-	}
-	if err != nil && r.err == nil {
-		r.err = err
+		if r.err == nil {
+			r.err = fmt.Errorf("cluster: unknown op %d", q.Op)
+		}
 	}
 }
 
@@ -365,6 +745,7 @@ const (
 
 func encodeResponseFrame(dst []byte, m Message) ([]byte, error) {
 	f := m.(ResponseFrame)
+	dst = appendBool(dst, f.Ack)
 	dst = binary.AppendUvarint(dst, uint64(len(f.Resps)))
 	var err error
 	for i := range f.Resps {
@@ -392,24 +773,56 @@ func appendResponse(dst []byte, p *Response) ([]byte, error) {
 	}
 	switch {
 	case p.Acquire != nil:
-		// the proto has no field for the request ID.
+		a := p.Acquire
 		dst = append(dst, bodyAcquire)
-		dst = append(dst, p.Acquire.RequestID[:]...)
-		return appendProto(dst, constraintapi.CapacityAcquireResponseToProto(p.Acquire))
+		dst = append(dst, a.RequestID[:]...)
+		dst = binary.AppendUvarint(dst, uint64(len(a.Leases)))
+		for i := range a.Leases {
+			dst = append(dst, a.Leases[i].LeaseID[:]...)
+			dst = appendString(dst, a.Leases[i].IdempotencyKey)
+		}
+		dst = appendConstraintItems(dst, a.LimitingConstraints)
+		dst = appendConstraintItems(dst, a.ExhaustedConstraints)
+		dst = binary.AppendVarint(dst, int64(a.FairnessReduction))
+		dst = appendUsage(dst, a.Usage)
+		dst = appendBool(dst, a.OperationIdempotencyHit)
+		dst = appendTime(dst, a.RetryAfter)
+		return dst, nil
 	case p.Extend != nil:
+		e := p.Extend
 		dst = append(dst, bodyExtend)
-		return appendProto(dst, constraintapi.CapacityExtendLeaseResponseToProto(p.Extend))
+		dst = appendBool(dst, e.LeaseID != nil)
+		if e.LeaseID != nil {
+			dst = append(dst, (*e.LeaseID)[:]...)
+		}
+		dst = append(dst, e.AccountID[:]...)
+		dst = append(dst, e.EnvID[:]...)
+		dst = append(dst, e.AppID[:]...)
+		dst = append(dst, e.FunctionID[:]...)
+		dst = appendUsage(dst, e.Usage)
+		dst = appendBool(dst, e.OperationIdempotencyHit)
+		return dst, nil
 	case p.Release != nil:
-		// the proto has no field for the creation source.
-		src := p.Release.CreationSource
+		rl := p.Release
 		dst = append(dst, bodyRelease)
-		dst = binary.AppendVarint(dst, int64(src.Service))
-		dst = binary.AppendVarint(dst, int64(src.Location))
-		dst = binary.AppendVarint(dst, int64(src.RunProcessingMode))
-		return appendProto(dst, constraintapi.CapacityReleaseResponseToProto(p.Release))
+		dst = append(dst, rl.AccountID[:]...)
+		dst = append(dst, rl.EnvID[:]...)
+		dst = append(dst, rl.AppID[:]...)
+		dst = append(dst, rl.FunctionID[:]...)
+		dst = appendSource(dst, rl.CreationSource)
+		dst = appendUsage(dst, rl.Usage)
+		dst = appendBool(dst, rl.OperationIdempotencyHit)
+		return dst, nil
 	case p.Check != nil:
+		c := p.Check
 		dst = append(dst, bodyCheck)
-		return appendProto(dst, constraintapi.CapacityCheckResponseToProto(p.Check))
+		dst = binary.AppendVarint(dst, int64(c.AvailableCapacity))
+		dst = appendConstraintItems(dst, c.LimitingConstraints)
+		dst = appendConstraintItems(dst, c.ExhaustedConstraints)
+		dst = appendUsage(dst, c.Usage)
+		dst = binary.AppendVarint(dst, int64(c.FairnessReduction))
+		dst = appendTime(dst, c.RetryAfter)
+		return dst, nil
 	case p.Semaphore != nil:
 		dst = append(dst, bodySemaphore)
 		dst = appendBool(dst, p.Semaphore.Applied)
@@ -421,8 +834,12 @@ func appendResponse(dst []byte, p *Response) ([]byte, error) {
 
 func decodeResponseFrame(b []byte) (Message, error) {
 	r := &wireReader{b: b}
+	ack := r.byte() != 0
 	n := r.count()
-	f := ResponseFrame{Resps: make([]Response, n)}
+	f := ResponseFrame{
+		Ack:   ack,
+		Resps: make([]Response, n),
+	}
 	for i := 0; i < n && r.err == nil; i++ {
 		readResponse(r, &f.Resps[i])
 	}
@@ -449,59 +866,70 @@ func readResponse(r *wireReader, p *Response) {
 		}
 		p.Err = e
 	}
-	var err error
 	switch kind := r.byte(); kind {
 	case bodyNone:
 	case bodyAcquire:
-		var id ulid.ULID
-		copy(id[:], r.fixed(len(id)))
-		var m pb.CapacityAcquireResponse
-		r.proto(&m)
-		if r.err != nil {
-			return
+		a := &constraintapi.CapacityAcquireResponse{
+			RequestID: r.ulid(),
 		}
-		if p.Acquire, err = constraintapi.CapacityAcquireResponseFromProto(&m); err == nil {
-			p.Acquire.RequestID = id
+		if n := r.count(); n > 0 {
+			a.Leases = make([]constraintapi.CapacityLease, n)
+			for i := range a.Leases {
+				a.Leases[i] = constraintapi.CapacityLease{
+					LeaseID:        r.ulid(),
+					IdempotencyKey: r.str(),
+				}
+			}
 		}
+		a.LimitingConstraints = r.constraintItems()
+		a.ExhaustedConstraints = r.constraintItems()
+		a.FairnessReduction = int(r.varint())
+		a.Usage = r.usage()
+		a.OperationIdempotencyHit = r.byte() != 0
+		a.RetryAfter = r.time()
+		p.Acquire = a
 	case bodyExtend:
-		var m pb.CapacityExtendLeaseResponse
-		r.proto(&m)
-		if r.err != nil {
-			return
+		e := &constraintapi.CapacityExtendLeaseResponse{}
+		if r.byte() != 0 {
+			id := r.ulid()
+			e.LeaseID = &id
 		}
-		p.Extend, err = constraintapi.CapacityExtendLeaseResponseFromProto(&m)
+		e.AccountID = r.uuid()
+		e.EnvID = r.uuid()
+		e.AppID = r.uuid()
+		e.FunctionID = r.uuid()
+		e.Usage = r.usage()
+		e.OperationIdempotencyHit = r.byte() != 0
+		p.Extend = e
 	case bodyRelease:
-		src := constraintapi.LeaseSource{
-			Service:           constraintapi.LeaseService(r.varint()),
-			Location:          constraintapi.CallerLocation(r.varint()),
-			RunProcessingMode: constraintapi.RunProcessingMode(r.varint()),
-		}
-		var m pb.CapacityReleaseResponse
-		r.proto(&m)
-		if r.err != nil {
-			return
-		}
-		if p.Release, err = constraintapi.CapacityReleaseResponseFromProto(&m); err == nil {
-			p.Release.CreationSource = src
+		p.Release = &constraintapi.CapacityReleaseResponse{
+			AccountID:               r.uuid(),
+			EnvID:                   r.uuid(),
+			AppID:                   r.uuid(),
+			FunctionID:              r.uuid(),
+			CreationSource:          r.source(),
+			Usage:                   r.usage(),
+			OperationIdempotencyHit: r.byte() != 0,
 		}
 	case bodyCheck:
-		var m pb.CapacityCheckResponse
-		r.proto(&m)
-		if r.err != nil {
-			return
+		p.Check = &constraintapi.CapacityCheckResponse{
+			AvailableCapacity:    int(r.varint()),
+			LimitingConstraints:  r.constraintItems(),
+			ExhaustedConstraints: r.constraintItems(),
+			Usage:                r.usage(),
+			FairnessReduction:    int(r.varint()),
+			RetryAfter:           r.time(),
 		}
-		p.Check = constraintapi.CapacityCheckResponseFromProto(&m)
 	case bodySemaphore:
-		s := &SemaphoreResult{}
-		s.Applied = r.byte() != 0
-		s.Capacity = r.varint()
-		s.Usage = r.varint()
-		p.Semaphore = s
+		p.Semaphore = &SemaphoreResult{
+			Applied:  r.byte() != 0,
+			Capacity: r.varint(),
+			Usage:    r.varint(),
+		}
 	default:
-		err = fmt.Errorf("cluster: unknown response body %d", kind)
-	}
-	if err != nil && r.err == nil {
-		r.err = err
+		if r.err == nil {
+			r.err = fmt.Errorf("cluster: unknown response body %d", kind)
+		}
 	}
 }
 

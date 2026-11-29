@@ -622,19 +622,19 @@ func (m *Manager) acquire(pc passCtx, leaseExpiryMS int64, req *constraintapi.Ca
 		return m.record(req, set, &st, 0, leaseExpiryMS, nil), nil
 	}
 
-	rs := &requestState{
-		set:             set,
-		requestedAmount: int32(req.Amount),
-		grantedAmount:   int32(granted),
-		maximumLifetime: req.MaximumLifetime,
-		source:          req.Source,
-		route:           route,
-	}
+	reqID, rs := m.reqs.alloc()
+	rs.set = set
+	rs.requestedAmount = int32(req.Amount)
+	rs.grantedAmount = int32(granted)
+	rs.maximumLifetime = req.MaximumLifetime
+	rs.source = req.Source
+	rs.route = route
 	rs.active.Store(int64(granted))
+	m.reqs.publish(reqID)
 
 	seqs := make([]uint64, granted)
 	for i := range seqs {
-		seqs[i], _ = m.slab.alloc(pc.nowMS, leaseExpiryMS, rs)
+		seqs[i], _ = m.slab.alloc(pc.nowMS, leaseExpiryMS, reqID)
 	}
 
 	// the grant is logged before the leases reach the expiry index, which is

@@ -125,15 +125,17 @@ type clientSlot struct {
 
 // clientStream is one stream to a node.  callers append to queue, and the
 // writer sends everything queued as one frame of at most max requests.  the
-// writer sends only while fewer than maxInFlight frames are unanswered.
-// under load a frame then carries every request that arrived during a round
-// trip, and an idle stream sends the first request at once.  frames are
-// answered in the order sent, so the reader matches an answer frame to the
-// oldest frame in flight.
+// writer sends while fewer than maxInFlight batches are outstanding and total
+// in-flight requests are below the stream cap.  under load a frame then
+// carries every request that arrived during a round trip, and an idle stream
+// sends the first request at once.  the server may answer requests from a
+// frame in multiple ResponseFrames and out of order across shards, so the
+// reader matches each response to its call by Request.ID.
 type clientStream struct {
 	s           Stream
 	max         int
 	maxInFlight int
+	maxReqs     int
 	// wake has room for one signal.  only the goroutine that set waiting to
 	// false sends on it, so the send never blocks.
 	wake chan struct{}
@@ -143,13 +145,16 @@ type clientStream struct {
 	mu sync.Mutex
 	// queue is the calls that no frame carries yet, oldest first.
 	queue []*call
-	// inflight is the frames sent and not answered, oldest first.
-	inflight [][]*call
+	// inflight maps Request.ID to the call awaiting its response.
+	inflight map[uint64]*call
+	// outstanding counts request frames the server has not yet acknowledged
+	// serving.  it bounds round trips through the server reader so frames
+	// coalesce under load without a stalled shard blocking the stream.
+	outstanding int
 	// waiting is true while the writer sleeps on wake.
 	waiting bool
-	// spare is the call slices of answered frames.  the writer uses them
-	// again, so a frame under steady load allocates no call slice.
-	spare [][]*call
+	// spare is a reusable call slice for take().
+	spare []*call
 }
 
 // failCalls ends every call with a broken stream.
@@ -179,9 +184,14 @@ func (st *clientStream) fail() {
 	}
 	_ = st.s.Close()
 	failCalls(queue)
-	for _, calls := range inflight {
-		failCalls(calls)
+	for _, cl := range inflight {
+		cl.down = true
+		cl.done <- struct{}{}
 	}
+}
+
+func (st *clientStream) canSendLocked() bool {
+	return len(st.queue) > 0 && st.outstanding < st.maxInFlight && len(st.inflight) < st.maxReqs
 }
 
 // enqueue adds a call to the next frame.  it is false when the stream is
@@ -193,7 +203,7 @@ func (st *clientStream) enqueue(cl *call) bool {
 		return false
 	}
 	st.queue = append(st.queue, cl)
-	wake := st.waiting && len(st.inflight) < st.maxInFlight
+	wake := st.waiting && st.canSendLocked()
 	if wake {
 		st.waiting = false
 	}
@@ -206,19 +216,16 @@ func (st *clientStream) enqueue(cl *call) bool {
 
 // take removes the calls of the next frame from queue.  the caller has mu.
 func (st *clientStream) take() []*call {
-	var spare []*call
-	if n := len(st.spare); n > 0 {
-		spare = st.spare[n-1]
-		st.spare[n-1] = nil
-		st.spare = st.spare[:n-1]
-	}
-	if len(st.queue) <= st.max {
+	spare := st.spare
+	st.spare = nil
+	limit := min(st.max, st.maxReqs-len(st.inflight))
+	if len(st.queue) <= limit {
 		calls := st.queue
 		st.queue = spare
 		return calls
 	}
-	calls := append(spare, st.queue[:st.max]...)
-	n := copy(st.queue, st.queue[st.max:])
+	calls := append(spare, st.queue[:limit]...)
+	n := copy(st.queue, st.queue[limit:])
 	clear(st.queue[n:])
 	st.queue = st.queue[:n]
 	return calls
@@ -228,7 +235,7 @@ func (st *clientStream) write() {
 	var id uint64
 	for {
 		st.mu.Lock()
-		for len(st.queue) == 0 || len(st.inflight) >= st.maxInFlight {
+		for !st.canSendLocked() {
 			if st.dead.Load() {
 				st.mu.Unlock()
 				return
@@ -238,17 +245,20 @@ func (st *clientStream) write() {
 			<-st.wake
 			st.mu.Lock()
 		}
-		// the requests are copied with mu locked.  after the frame is in
-		// inflight, fail can end its calls, and their callers put them back
-		// in the pool.
+		// the requests are copied with mu locked.  after the calls are in
+		// inflight, fail can end them, and their callers put them back in
+		// the pool.
 		calls := st.take()
 		reqs := make([]Request, len(calls))
 		for i, cl := range calls {
 			id++
 			cl.req.ID = id
 			reqs[i] = cl.req
+			st.inflight[id] = cl
 		}
-		st.inflight = append(st.inflight, calls)
+		st.outstanding++
+		clear(calls)
+		st.spare = calls[:0]
 		st.mu.Unlock()
 		if err := st.s.Send(RequestFrame{Reqs: reqs}); err != nil {
 			st.fail()
@@ -259,7 +269,7 @@ func (st *clientStream) write() {
 
 func (st *clientStream) read() {
 	defer st.fail()
-	var answered []*call
+	var matched []*call
 	for {
 		m, err := st.s.Recv()
 		if err != nil {
@@ -269,22 +279,28 @@ func (st *clientStream) read() {
 		if !ok {
 			return
 		}
+		matched = matched[:0]
 		st.mu.Lock()
-		if answered != nil {
-			st.spare = append(st.spare, answered)
-			answered = nil
-		}
-		if len(st.inflight) == 0 {
+		if st.dead.Load() {
 			st.mu.Unlock()
 			return
 		}
-		calls := st.inflight[0]
-		n := copy(st.inflight, st.inflight[1:])
-		st.inflight[n] = nil
-		st.inflight = st.inflight[:n]
+		for i := range f.Resps {
+			id := f.Resps[i].ID
+			cl, ok := st.inflight[id]
+			if !ok {
+				st.mu.Unlock()
+				return
+			}
+			delete(st.inflight, id)
+			matched = append(matched, cl)
+		}
+		if f.Ack && st.outstanding > 0 {
+			st.outstanding--
+		}
 		// the writer goes first, so the next frame is on its way while this
 		// one is handed to its callers.
-		wake := st.waiting && len(st.queue) > 0
+		wake := st.waiting && st.canSendLocked()
 		if wake {
 			st.waiting = false
 		}
@@ -292,20 +308,11 @@ func (st *clientStream) read() {
 		if wake {
 			st.wake <- struct{}{}
 		}
-		if len(calls) != len(f.Resps) {
-			failCalls(calls)
-			return
-		}
-		for i, cl := range calls {
-			if f.Resps[i].ID != cl.req.ID {
-				failCalls(calls[i:])
-				return
-			}
+		for i, cl := range matched {
 			cl.resp = f.Resps[i]
 			cl.done <- struct{}{}
 		}
-		clear(calls)
-		answered = calls[:0]
+		clear(matched)
 	}
 }
 
@@ -347,7 +354,9 @@ func (c *Client) stream(ctx context.Context, addr string) (*clientStream, error)
 		s:           s,
 		max:         c.cfg.MaxFrame,
 		maxInFlight: c.cfg.MaxInFlight,
+		maxReqs:     max(c.cfg.MaxInFlight*c.cfg.MaxFrame, 1024),
 		wake:        make(chan struct{}, 1),
+		inflight:    make(map[uint64]*call, c.cfg.MaxFrame),
 	}
 	go st.write()
 	go st.read()

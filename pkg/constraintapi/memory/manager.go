@@ -76,6 +76,7 @@ type Manager struct {
 	sets sync.Map // cellKey -> *constraintSet
 
 	slab   slab
+	reqs   reqArena
 	expiry *expiryIndex
 
 	acqIdem   *ttlMap[*acquireRecord]

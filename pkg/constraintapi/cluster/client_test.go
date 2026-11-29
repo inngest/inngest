@@ -176,7 +176,7 @@ func TestClientCodecRoundTrip(t *testing.T) {
 		Used:       2,
 		Limit:      7,
 	}}
-	resps := ResponseFrame{Resps: []Response{
+	resps := ResponseFrame{Ack: true, Resps: []Response{
 		{
 			ID: 1,
 			Acquire: &constraintapi.CapacityAcquireResponse{
@@ -522,17 +522,31 @@ func TestClientSemaphoreCalls(t *testing.T) {
 	}
 }
 
-// frameCall sends one frame on a new stream to a node and returns the
-// answer frame.
+// frameCall sends one frame on a new stream to a node and collects responses
+// until every request ID in f has been answered, returning them in request
+// order.
 func frameCall(t *testing.T, tr Transport, addr string, f RequestFrame) ResponseFrame {
 	t.Helper()
 	s, err := tr.Dial(context.Background(), addr)
 	require.NoError(t, err)
 	defer s.Close()
 	require.NoError(t, s.Send(f))
-	m, err := s.Recv()
-	require.NoError(t, err)
-	return m.(ResponseFrame)
+	byID := make(map[uint64]Response, len(f.Reqs))
+	for len(byID) < len(f.Reqs) {
+		m, err := s.Recv()
+		require.NoError(t, err)
+		rf := m.(ResponseFrame)
+		for _, r := range rf.Resps {
+			byID[r.ID] = r
+		}
+	}
+	ordered := make([]Response, len(f.Reqs))
+	for i, q := range f.Reqs {
+		r, ok := byID[q.ID]
+		require.True(t, ok, "missing response for ID %d", q.ID)
+		ordered[i] = r
+	}
+	return ResponseFrame{Resps: ordered}
 }
 
 func TestServerAnswersAMixedFrame(t *testing.T) {
@@ -625,7 +639,8 @@ func stalledPrimary(t *testing.T) (*testCluster, ShardRow, *testAccount, Stream)
 	return c, row, a, s
 }
 
-// answersOf receives every message of a stream on a channel.
+// answersOf receives every non-empty ResponseFrame of a stream on a channel.
+// Empty Ack-only frames are skipped so callers wait for actual responses.
 func answersOf(s Stream) <-chan Message {
 	ch := make(chan Message, 16)
 	go func() {
@@ -634,6 +649,9 @@ func answersOf(s Stream) <-chan Message {
 			m, err := s.Recv()
 			if err != nil {
 				return
+			}
+			if rf, ok := m.(ResponseFrame); ok && len(rf.Resps) == 0 {
+				continue
 			}
 			ch <- m
 		}
@@ -669,9 +687,22 @@ func TestServerRunsLaterFramesWhileOneWaits(t *testing.T) {
 		return uerr == nil && ierr == nil && got.Usage[0].Used == 2
 	}, "the second frame was not run while the first waited")
 
-	// neither is answered.  answers keep the order of the frames, so the
-	// second one waits behind the first.
+	// the second frame does not wait on a follower, so it is answered
+	// immediately without head-of-line blocking behind the first frame.
 	answers := answersOf(s)
+	select {
+	case m, ok := <-answers:
+		require.True(t, ok)
+		got := m.(ResponseFrame)
+		require.Len(t, got.Resps, 1)
+		require.Equal(t, uint64(2), got.Resps[0].ID)
+		require.Nil(t, got.Resps[0].Err)
+		require.Len(t, got.Resps[0].Acquire.Leases, 1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the non-waiting second frame was blocked behind the first")
+	}
+
+	// the first frame still waits for follower acknowledgement.
 	select {
 	case m := <-answers:
 		t.Fatalf("answered %+v with no follower acknowledgement", m)
@@ -681,15 +712,13 @@ func TestServerRunsLaterFramesWhileOneWaits(t *testing.T) {
 	for _, f := range followersOf(row) {
 		c.net.Unstall(row.Primary, f)
 	}
-	for id := uint64(1); id <= 2; id++ {
-		m, ok := <-answers
-		require.True(t, ok)
-		got := m.(ResponseFrame)
-		require.Len(t, got.Resps, 1)
-		require.Equal(t, id, got.Resps[0].ID)
-		require.Nil(t, got.Resps[0].Err)
-		require.Len(t, got.Resps[0].Acquire.Leases, 1)
-	}
+	m, ok := <-answers
+	require.True(t, ok)
+	got := m.(ResponseFrame)
+	require.Len(t, got.Resps, 1)
+	require.Equal(t, uint64(1), got.Resps[0].ID)
+	require.Nil(t, got.Resps[0].Err)
+	require.Len(t, got.Resps[0].Acquire.Leases, 1)
 }
 
 func TestServerFailsAWaitWhenThePrimaryLosesItsSeat(t *testing.T) {
@@ -707,6 +736,20 @@ func TestServerFailsAWaitWhenThePrimaryLosesItsSeat(t *testing.T) {
 		},
 	}}))
 	answers := answersOf(s)
+	// the request of the same frame that did not ask to wait is answered
+	// immediately without blocking behind the waiting request.
+	select {
+	case m, ok := <-answers:
+		require.True(t, ok)
+		fast := m.(ResponseFrame)
+		require.Len(t, fast.Resps, 1)
+		require.Equal(t, uint64(2), fast.Resps[0].ID)
+		require.Nil(t, fast.Resps[0].Err)
+		require.Len(t, fast.Resps[0].Acquire.Leases, 1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the non-waiting request was blocked behind the waiting request")
+	}
+
 	select {
 	case m := <-answers:
 		t.Fatalf("answered %+v with no follower acknowledgement", m)
@@ -729,16 +772,95 @@ func TestServerFailsAWaitWhenThePrimaryLosesItsSeat(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the waiting frame was never answered")
 	}
-	require.Len(t, got.Resps, 2)
+	require.Len(t, got.Resps, 1)
+	require.Equal(t, uint64(1), got.Resps[0].ID)
 	require.NotNil(t, got.Resps[0].Err)
 	require.True(t, got.Resps[0].Err.Retryable)
 	require.NotNil(t, got.Resps[0].Err.NotPrimary)
 	require.Equal(t, next, got.Resps[0].Err.NotPrimary.Primary)
+}
 
-	// the request of the same frame that did not ask to wait keeps its
-	// answer.
-	require.Nil(t, got.Resps[1].Err)
-	require.Len(t, got.Resps[1].Acquire.Leases, 1)
+func TestServerNoCrossShardHeadOfLineBlocking(t *testing.T) {
+	// 3 nodes, 3 shards, RF 2:
+	//   shard 0: [n0, n1] (primary n0, follower n1)
+	//   shard 2: [n2, n0] (primary n2, follower n0)
+	// Move shard 2's primary to n0 so n0 leads two shards with distinct
+	// followers (n1 and n2).  Stalling n0<->n1 stalls shard 0 only.
+	c := newNodeClusterAck(t, 3, 3, 2, 10*time.Second)
+	tbl := c.Table()
+	require.NoError(t, c.co.Node("n0").Propose(context.Background(), ElectPrimary{
+		Shard: 2,
+		Epoch: tbl.Shards[2].Epoch,
+		Node:  "n0",
+	}))
+	eventually(t, 5*time.Second, func() bool {
+		_, err := c.node("n0").Primary(2)
+		return err == nil
+	}, "n0 did not open as primary of shard 2")
+
+	acctStalled := newTestAccount(t, c, 0, 5)
+	acctHealthy := newTestAccount(t, c, 2, 20)
+
+	// Force all traffic through a single client stream to n0 with MaxInFlight=2.
+	const maxInFlight = 2
+	cl, err := NewClient(ClientConfig{
+		Transport:      c.net.Transport(fmt.Sprintf("client-%d", testClientSeq.Add(1))),
+		Seeds:          c.names,
+		StreamsPerNode: 1,
+		MaxInFlight:    maxInFlight,
+		RetryBackoff:   5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cl.Close() })
+
+	// Warm the client's table and stream.
+	_, err = cl.Acquire(context.Background(), acctHealthy.acquireReq(constraintapi.CommitLevelAll))
+	require.NoError(t, err)
+
+	// Stall shard 0's only follower (n1).
+	c.net.Stall("n0", "n1")
+
+	// Send MaxInFlight+1 separate frames that contain ONLY stalled shard-0
+	// requests.  Wait briefly between sends so each one goes out in its own
+	// RequestFrame, verifying that Ack-based flow control does not let
+	// MaxInFlight stalled-only frames block the stream.
+	const stalledCount = maxInFlight + 1
+	stalledDone := make(chan error, stalledCount)
+	for range stalledCount {
+		req := acctStalled.acquireReq(constraintapi.CommitLevelAll)
+		go func(req *constraintapi.CapacityAcquireRequest) {
+			_, err := cl.Acquire(context.Background(), req)
+			stalledDone <- err
+		}(req)
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Healthy shard 2 must keep answering on the exact same stream without
+	// waiting for shard 0.
+	for range 10 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resp, err := cl.Acquire(ctx, acctHealthy.acquireReq(constraintapi.CommitLevelAll))
+		cancel()
+		require.NoError(t, err)
+		require.Len(t, resp.Leases, 1)
+	}
+
+	// Shard 0 is still blocked until n1 is unstalled.
+	select {
+	case err := <-stalledDone:
+		t.Fatalf("stalled shard 0 returned early: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	c.net.Unstall("n0", "n1")
+	for range stalledCount {
+		select {
+		case err := <-stalledDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("stalled shard 0 did not complete after unstall")
+		}
+	}
 }
 
 func TestClientErrorMapping(t *testing.T) {
@@ -852,7 +974,7 @@ func startAnswerNode(t *testing.T, net *MemNetwork, name string, gate chan struc
 						Acquire: &constraintapi.CapacityAcquireResponse{},
 					}
 				}
-				if err := s.Send(ResponseFrame{Resps: resps}); err != nil {
+				if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
 					return
 				}
 			}

@@ -360,6 +360,25 @@ func (p *Pending) add(b *Batch, level constraintapi.CommitLevel) {
 	})
 }
 
+// Reset discards any collected handles without waiting on them.
+func (p *Pending) Reset() {
+	p.mu.Lock()
+	p.entries = nil
+	p.mu.Unlock()
+}
+
+// MoveTo transfers all collected handles from p to dst and clears p.
+func (p *Pending) MoveTo(dst *Pending) {
+	p.mu.Lock()
+	entries := p.entries
+	p.entries = nil
+	p.mu.Unlock()
+
+	dst.mu.Lock()
+	dst.entries = append(dst.entries, entries...)
+	dst.mu.Unlock()
+}
+
 // Wait blocks until every collected handle is resolved at its level.  it
 // returns the first error.  the collected handles are cleared, so a Pending
 // can be used again.
