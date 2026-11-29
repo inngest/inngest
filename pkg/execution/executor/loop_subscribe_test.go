@@ -146,6 +146,24 @@ func (h *loopHarness) subscribeOrders(t *testing.T) ulid.ULID {
 	return h.instanceLoopID(t)
 }
 
+// loopSubscriptionNames returns the names of subs, in order.
+func loopSubscriptionNames(subs []loops.Subscription) []string {
+	names := make([]string, len(subs))
+	for i, sub := range subs {
+		names[i] = sub.Name
+	}
+	return names
+}
+
+// subscriptionNames returns the inbox names in the subscription index of the
+// instance of the harness key with loopID.
+func (h *loopHarness) subscriptionNames(t *testing.T, loopID ulid.ULID) []string {
+	t.Helper()
+	subs, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
+	require.NoError(t, err)
+	return loopSubscriptionNames(subs)
+}
+
 // ordersInbox returns the test inbox of the instance with loopID.
 func (h *loopHarness) ordersInbox(loopID ulid.ULID) loops.Inbox {
 	return loops.Inbox{
@@ -155,13 +173,27 @@ func (h *loopHarness) ordersInbox(loopID ulid.ULID) loops.Inbox {
 	}
 }
 
-// ordersPause loads the pause of the test inbox of the instance with loopID.
-func (h *loopHarness) ordersPause(loopID ulid.ULID) (*state.Pause, error) {
-	pauseID := inngest.DeterministicSha1UUID(loopID.String() + "\x00" + testInbox + "\x00" + testInboxEvent + "\x00" + testInboxIf)
+// ordersSubscription returns the index entry of the test inbox of the
+// instance with loopID.  the test fails when the inbox is not subscribed.
+func (h *loopHarness) ordersSubscription(t *testing.T, loopID ulid.ULID) loops.Subscription {
+	t.Helper()
+	subs, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
+	require.NoError(t, err)
+	for _, sub := range subs {
+		if sub.Name == testInbox {
+			return sub
+		}
+	}
+	require.FailNow(t, "the test inbox is not subscribed")
+	return loops.Subscription{}
+}
+
+// pauseOf loads the pause that the index entry sub names.
+func (h *loopHarness) pauseOf(sub loops.Subscription) (*state.Pause, error) {
 	return h.e.pm.PauseByID(h.ctx, pauses.Index{
 		WorkspaceID: h.req.WorkspaceID,
-		EventName:   testInboxEvent,
-	}, pauseID)
+		EventName:   sub.Event,
+	}, sub.PauseID)
 }
 
 // pushOrder pushes one event with data n to the test inbox and returns it as
@@ -205,13 +237,12 @@ func TestLoopSubscribe(t *testing.T) {
 	h.withLoopCleanup(t)
 	loopID := h.subscribeOrders(t)
 
-	names, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
-	require.NoError(t, err)
-	require.Equal(t, []string{testInbox}, names)
+	require.Equal(t, []string{testInbox}, h.subscriptionNames(t, loopID))
 
 	// the pause belongs to the instance, so the cleanup of the loop id
 	// deletes it.
-	pause, err := h.ordersPause(loopID)
+	orders := h.ordersSubscription(t, loopID)
+	pause, err := h.pauseOf(orders)
 	require.NoError(t, err)
 	require.Equal(t, loopID, pause.Identifier.RunID)
 	require.Equal(t, h.req.Function.ID, pause.Identifier.FunctionID)
@@ -242,9 +273,8 @@ func TestLoopSubscribe(t *testing.T) {
 	_, resp, err := h.runInbox(t, d, h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
-	names, err = h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
-	require.NoError(t, err)
-	require.Equal(t, []string{testInbox}, names)
+	require.Equal(t, []string{testInbox}, h.subscriptionNames(t, loopID))
+	require.Equal(t, orders, h.ordersSubscription(t, loopID))
 
 	// an end cleans up the pause and the inbox.
 	d = &loopInboxDriver{
@@ -260,11 +290,9 @@ func TestLoopSubscribe(t *testing.T) {
 	_, resp, err = h.runInbox(t, d, h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
-	_, err = h.ordersPause(loopID)
+	_, err = h.pauseOf(orders)
 	require.ErrorIs(t, err, state.ErrPauseNotFound)
-	names, err = h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
-	require.NoError(t, err)
-	require.Empty(t, names)
+	require.Empty(t, h.subscriptionNames(t, loopID))
 }
 
 func TestLoopInboxRead(t *testing.T) {
@@ -341,7 +369,8 @@ func TestLoopInboxArrival(t *testing.T) {
 	h := newLoopHarness(t)
 	h.withLoopCleanup(t)
 	loopID := h.subscribeOrders(t)
-	pause, err := h.ordersPause(loopID)
+	orders := h.ordersSubscription(t, loopID)
+	pause, err := h.pauseOf(orders)
 	require.NoError(t, err)
 
 	evt := event.NewBaseTrackedEvent(event.Event{
@@ -362,7 +391,7 @@ func TestLoopInboxArrival(t *testing.T) {
 	// it is enqueued.  the pause stays.
 	arrive()
 	h.requireOrders(t, loopID, 2)
-	_, err = h.ordersPause(loopID)
+	_, err = h.pauseOf(orders)
 	require.NoError(t, err)
 
 	jobID := fmt.Sprintf("inbox:%s:%s", loopID, testInbox)
@@ -436,23 +465,307 @@ func TestLoopSubscriptionLimit(t *testing.T) {
 		}
 	}
 	names := func() []string {
-		names, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
-		require.NoError(t, err)
-		return names
+		return h.subscriptionNames(t, loopID)
 	}
 
-	// one inbox and five new ones are past the limit.  the run fails and
-	// nothing is written.
+	// one inbox and the limit of new ones are past the limit.  the run fails
+	// and nothing is written.
 	id, resp, err := h.runInbox(t, subscribe(consts.MaxLoopSubscriptions), h.tick(t))
-	h.requireLoopFailed(t, id, resp, err, "loop subscribes to 6 inboxes, the limit is 5")
+	h.requireLoopFailed(t, id, resp, err, fmt.Sprintf("loop subscribes to %d inboxes, the limit is %d", consts.MaxLoopSubscriptions+1, consts.MaxLoopSubscriptions))
 	require.Equal(t, []string{testInbox}, names())
 	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 
-	// the inbox that exists counts once, so four new ones reach the limit.
+	// the inbox that exists counts once, so one less than the limit of new
+	// ones reaches the limit.
 	_, resp, err = h.runInbox(t, subscribe(consts.MaxLoopSubscriptions-1), h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.Len(t, names(), consts.MaxLoopSubscriptions)
+}
+
+func TestLoopUnsubscribe(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+	first := h.pushOrder(t, loopID, 1)
+	h.pushOrder(t, loopID, 2)
+
+	// unsubscribe returns a run that reads ids and ends the test inbox.
+	unsubscribe := func(read ...ulid.ULID) *loopInboxDriver {
+		ret := state.LoopReturn{
+			State: json.RawMessage(`{"n":2}`),
+			Unsubscribe: []string{
+				testInbox,
+			},
+		}
+		if len(read) > 0 {
+			ret.Read = map[string][]ulid.ULID{
+				testInbox: read,
+			}
+		}
+		return &loopInboxDriver{
+			calls: [][]*state.GeneratorOpcode{
+				{
+					loopReturnOp(t, ret),
+				},
+			},
+		}
+	}
+
+	// a run that reads one event and ends the inbox commits.  the pause,
+	// the inbox with its other event, and the index entry are gone.
+	orders := h.ordersSubscription(t, loopID)
+	_, resp, err := h.runInbox(t, unsubscribe(first.ID), h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+	_, err = h.pauseOf(orders)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
+	h.requireOrders(t, loopID)
+	require.Empty(t, h.subscriptionNames(t, loopID))
+	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	require.NoError(t, err)
+	require.Equal(t, int64(2), snap.Counter)
+
+	// ending an inbox that is gone does nothing.
+	_, resp, err = h.runInbox(t, unsubscribe(), h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+	snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
+	require.NoError(t, err)
+	require.Equal(t, int64(3), snap.Counter)
+}
+
+func TestLoopUnsubscribeFreesLimit(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+
+	subs := []state.LoopSubscribe{}
+	for i := range consts.MaxLoopSubscriptions - 1 {
+		subs = append(subs, state.LoopSubscribe{
+			ID:    fmt.Sprintf("extra-%d", i),
+			Event: "app/extra",
+		})
+	}
+	run := func(ret state.LoopReturn) {
+		t.Helper()
+		_, resp, err := h.runInbox(t, &loopInboxDriver{
+			calls: [][]*state.GeneratorOpcode{
+				{
+					loopReturnOp(t, ret),
+				},
+			},
+		}, h.tick(t))
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+	}
+	run(state.LoopReturn{
+		State:     json.RawMessage(`{"n":2}`),
+		Subscribe: subs,
+	})
+	require.Len(t, h.subscriptionNames(t, loopID), consts.MaxLoopSubscriptions)
+
+	// a new inbox and an end of the test inbox in one return stay at the
+	// limit.
+	run(state.LoopReturn{
+		State: json.RawMessage(`{"n":3}`),
+		Subscribe: []state.LoopSubscribe{
+			{
+				ID:    "replacement",
+				Event: "app/extra",
+			},
+		},
+		Unsubscribe: []string{
+			testInbox,
+		},
+	})
+	names := h.subscriptionNames(t, loopID)
+	require.Len(t, names, consts.MaxLoopSubscriptions)
+	require.NotContains(t, names, testInbox)
+	require.Contains(t, names, "replacement")
+
+	// unsubscribing and re-subscribing the same name plus a new one exceeds
+	// the limit because unsubscribes run before subscribes.
+	id, resp, err := h.runInbox(t, &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":4}`),
+					Unsubscribe: []string{
+						"replacement",
+					},
+					Subscribe: []state.LoopSubscribe{
+						{
+							ID:    "replacement",
+							Event: "app/extra.v2",
+						},
+						{
+							ID:    "over-limit",
+							Event: "app/extra",
+						},
+					},
+				}),
+			},
+		},
+	}, h.tick(t))
+	h.requireLoopFailed(t, id, resp, err, fmt.Sprintf("loop subscribes to %d inboxes, the limit is %d", consts.MaxLoopSubscriptions+1, consts.MaxLoopSubscriptions))
+}
+
+func TestLoopSubscribeReplace(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+	h.pushOrder(t, loopID, 1)
+	orders := h.ordersSubscription(t, loopID)
+
+	// subscribing to the same id with a different event and expression replaces
+	// the old pause, inbox, and index entry.
+	next := loops.Subscription{
+		Name:  testInbox,
+		Event: "app/order.updated",
+		If:    "async.data.status == 'paid'",
+	}
+	_, resp, err := h.runInbox(t, &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":2}`),
+					Subscribe: []state.LoopSubscribe{
+						{
+							ID:    next.Name,
+							Event: next.Event,
+							If:    next.If,
+						},
+					},
+				}),
+			},
+		},
+	}, h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+
+	_, err = h.pauseOf(orders)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
+	h.requireOrders(t, loopID)
+
+	next.PauseID = h.ordersSubscription(t, loopID).PauseID
+	pause, err := h.pauseOf(next)
+	require.NoError(t, err)
+	require.Equal(t, next.Event, *pause.Event)
+	require.Equal(t, next.If, *pause.Expression)
+
+	subs, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
+	require.NoError(t, err)
+	require.Equal(t, []loops.Subscription{next}, subs)
+
+	// unsubscribing and subscribing to the same id in one return applies the
+	// unsubscribe first and leaves the new subscription active.
+	third := loops.Subscription{
+		Name:  testInbox,
+		Event: "app/order.shipped",
+	}
+	_, resp, err = h.runInbox(t, &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":3}`),
+					Unsubscribe: []string{
+						testInbox,
+					},
+					Subscribe: []state.LoopSubscribe{
+						{
+							ID:    third.Name,
+							Event: third.Event,
+						},
+					},
+				}),
+			},
+		},
+	}, h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+
+	_, err = h.pauseOf(next)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
+	third.PauseID = h.ordersSubscription(t, loopID).PauseID
+	pause, err = h.pauseOf(third)
+	require.NoError(t, err)
+	require.Equal(t, third.Event, *pause.Event)
+	require.Nil(t, pause.Expression)
+
+	subs, err = h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
+	require.NoError(t, err)
+	require.Equal(t, []loops.Subscription{third}, subs)
+
+	// unsubscribing deletes the replacement pause cleanly.
+	_, resp, err = h.runInbox(t, &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":4}`),
+					Unsubscribe: []string{
+						testInbox,
+					},
+				}),
+			},
+		},
+	}, h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+
+	_, err = h.pauseOf(third)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
+	require.Empty(t, h.subscriptionNames(t, loopID))
+}
+
+// TestLoopResubscribeNewPauseID checks that a subscribe in a later run writes
+// its pause with a new id, even with the same event and expression.  the pause
+// store keeps a deleted id for a while, and a pause written again with that id
+// cannot be deleted later.
+func TestLoopResubscribeNewPauseID(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+	first := h.ordersSubscription(t, loopID)
+
+	run := func(ret state.LoopReturn) {
+		t.Helper()
+		_, resp, err := h.runInbox(t, &loopInboxDriver{
+			calls: [][]*state.GeneratorOpcode{
+				{
+					loopReturnOp(t, ret),
+				},
+			},
+		}, h.tick(t))
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+	}
+	run(state.LoopReturn{
+		State: json.RawMessage(`{"n":2}`),
+		Unsubscribe: []string{
+			testInbox,
+		},
+	})
+	_, err := h.pauseOf(first)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
+
+	run(state.LoopReturn{
+		State: json.RawMessage(`{"n":3}`),
+		Subscribe: []state.LoopSubscribe{
+			{
+				ID:    testInbox,
+				Event: testInboxEvent,
+				If:    testInboxIf,
+			},
+		},
+	})
+	again := h.ordersSubscription(t, loopID)
+	require.NotEqual(t, first.PauseID, again.PauseID)
+	pause, err := h.pauseOf(again)
+	require.NoError(t, err)
+	require.Equal(t, testInboxIf, *pause.Expression)
+	_, err = h.pauseOf(first)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
 }

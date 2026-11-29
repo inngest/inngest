@@ -332,12 +332,35 @@ func TestSubscriptions(t *testing.T) {
 
 	// a name that is added again is in the index once, and the names keep
 	// the order they were added.
-	for _, name := range []string{"inbox-1", "inbox-2", "inbox-1", odd} {
-		require.NoError(t, s.AddSubscription(ctx, named(name)))
+	pauseIDs := map[string]uuid.UUID{}
+	for _, name := range []string{"inbox-1", "inbox-2", odd} {
+		pauseIDs[name] = uuid.New()
+		require.NoError(t, s.AddSubscription(ctx, named(name), "app/"+name, "async.data.n > 1", pauseIDs[name]))
 	}
+	// a name that is added again keeps its first entry.
+	require.NoError(t, s.AddSubscription(ctx, named("inbox-1"), "app/other", "", uuid.New()))
 	names, err = s.Subscriptions(ctx, tenant, loopID)
 	require.NoError(t, err)
-	require.Equal(t, []string{"inbox-1", "inbox-2", odd}, names)
+	require.Equal(t, []Subscription{
+		{
+			Name:    "inbox-1",
+			Event:   "app/inbox-1",
+			If:      "async.data.n > 1",
+			PauseID: pauseIDs["inbox-1"],
+		},
+		{
+			Name:    "inbox-2",
+			Event:   "app/inbox-2",
+			If:      "async.data.n > 1",
+			PauseID: pauseIDs["inbox-2"],
+		},
+		{
+			Name:    odd,
+			Event:   "app/" + odd,
+			If:      "async.data.n > 1",
+			PauseID: pauseIDs[odd],
+		},
+	}, names)
 	key := onlyKey(t, r)
 	require.Equal(t, InboxTTL, r.TTL(key))
 
@@ -346,7 +369,7 @@ func TestSubscriptions(t *testing.T) {
 	require.NoError(t, s.RemoveSubscription(ctx, named("inbox-2")))
 	names, err = s.Subscriptions(ctx, tenant, loopID)
 	require.NoError(t, err)
-	require.Equal(t, []string{"inbox-1", odd}, names)
+	require.Equal(t, []string{"inbox-1", odd}, subscriptionNames(names))
 
 	// the index is not an inbox, so the inbox of a name has no events.
 	require.Empty(t, inboxIDs(t, s, in))
@@ -363,14 +386,14 @@ func TestSubscriptionsTTL(t *testing.T) {
 	s, r := newInboxStore(t)
 	in := testInbox()
 
-	require.NoError(t, s.AddSubscription(ctx, in))
+	require.NoError(t, s.AddSubscription(ctx, in, "app/inbox", "", uuid.New()))
 	key := onlyKey(t, r)
 	require.Equal(t, InboxTTL, r.TTL(key))
 
 	r.FastForward(time.Hour)
 	other := in
 	other.Name = "inbox-2"
-	require.NoError(t, s.AddSubscription(ctx, other))
+	require.NoError(t, s.AddSubscription(ctx, other, "app/inbox", "", uuid.New()))
 	require.Equal(t, InboxTTL, r.TTL(key))
 
 	r.FastForward(time.Hour)
@@ -391,19 +414,19 @@ func TestSubscriptionsIsolated(t *testing.T) {
 	otherTenant.Tenant = domain.NewTenant(uuid.New(), uuid.New())
 	others := []Inbox{otherLoop, otherTenant}
 
-	require.NoError(t, s.AddSubscription(ctx, in))
+	require.NoError(t, s.AddSubscription(ctx, in, "app/inbox", "", uuid.New()))
 	for _, other := range others {
 		names, err := s.Subscriptions(ctx, other.Tenant, other.LoopID)
 		require.NoError(t, err)
 		require.Empty(t, names)
-		require.NoError(t, s.AddSubscription(ctx, other))
+		require.NoError(t, s.AddSubscription(ctx, other, "app/inbox", "", uuid.New()))
 	}
 
 	require.NoError(t, s.RemoveSubscription(ctx, otherLoop))
 	require.NoError(t, s.ClearSubscriptions(ctx, otherTenant.Tenant, otherTenant.LoopID))
 	names, err := s.Subscriptions(ctx, in.Tenant, in.LoopID)
 	require.NoError(t, err)
-	require.Equal(t, []string{in.Name}, names)
+	require.Equal(t, []string{in.Name}, subscriptionNames(names))
 
 	// the index of an instance does not share a key with its inboxes or its
 	// record.
@@ -424,12 +447,12 @@ func TestSubscriptionsInvalid(t *testing.T) {
 
 	noName := in
 	noName.Name = ""
-	require.ErrorIs(t, s.AddSubscription(ctx, noName), ErrEmptyInboxName)
+	require.ErrorIs(t, s.AddSubscription(ctx, noName, "app/inbox", "", uuid.New()), ErrEmptyInboxName)
 	require.ErrorIs(t, s.RemoveSubscription(ctx, noName), ErrEmptyInboxName)
 
 	noLoopID := in
 	noLoopID.LoopID = ulid.ULID{}
-	require.ErrorIs(t, s.AddSubscription(ctx, noLoopID), ErrNoLoopID)
+	require.ErrorIs(t, s.AddSubscription(ctx, noLoopID, "app/inbox", "", uuid.New()), ErrNoLoopID)
 	require.ErrorIs(t, s.RemoveSubscription(ctx, noLoopID), ErrNoLoopID)
 	_, err := s.Subscriptions(ctx, in.Tenant, ulid.ULID{})
 	require.ErrorIs(t, err, ErrNoLoopID)
@@ -483,4 +506,13 @@ func TestInboxConcurrentPush(t *testing.T) {
 	for _, id := range got {
 		require.True(t, added[id], "event %s is in the inbox but its push failed", id)
 	}
+}
+
+// subscriptionNames returns the names of subs, in order.
+func subscriptionNames(subs []Subscription) []string {
+	names := make([]string, len(subs))
+	for i, sub := range subs {
+		names[i] = sub.Name
+	}
+	return names
 }

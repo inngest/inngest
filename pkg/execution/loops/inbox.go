@@ -66,14 +66,15 @@ type InboxStore interface {
 	Delete(context.Context, Inbox) error
 
 	// AddSubscription adds the inbox name to the subscription index of the
-	// instance with the inbox's LoopID.  the cleanup of the instance
-	// deletes only the inboxes the index names.  a name that is already in
-	// the index writes nothing.
-	AddSubscription(context.Context, Inbox) error
-	// Subscriptions returns the inbox names in the subscription index of the
-	// instance with loopID, in the order they were added.  a missing index
-	// returns no names and no error.
-	Subscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) ([]string, error)
+	// instance with the inbox's LoopID, with the event name, the expression,
+	// and the id of the pause that fill the inbox.  the cleanup of the
+	// instance deletes only the inboxes the index names.  a name that is
+	// already in the index writes nothing and keeps its first entry.
+	AddSubscription(ctx context.Context, in Inbox, event string, expr string, pauseID uuid.UUID) error
+	// Subscriptions returns the subscription index of the instance with
+	// loopID, in the order the names were added.  a missing index returns no
+	// subscriptions and no error.
+	Subscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) ([]Subscription, error)
 	// RemoveSubscription removes the inbox name from the subscription index.
 	// it does not delete the inbox.  a name or an index that is missing is
 	// not an error.
@@ -205,9 +206,14 @@ func (s *inboxStore) Delete(ctx context.Context, in Inbox) error {
 	return s.lists.Clear(ctx, key)
 }
 
-// subscription is the item value in a subscription index.
-type subscription struct {
-	Name string `json:"name"`
+// Subscription is one entry in a subscription index.  Event and If are the
+// event name and the expression of the inbox pause, and PauseID is its id.
+// an unsubscribe finds the pause with Event and PauseID and deletes it.
+type Subscription struct {
+	Name    string    `json:"name"`
+	Event   string    `json:"event,omitempty"`
+	If      string    `json:"if,omitempty"`
+	PauseID uuid.UUID `json:"pause_id"`
 }
 
 // subscriptionsKey returns the kv key of the subscription index of the
@@ -234,7 +240,7 @@ func subscriptionItemID(in Inbox) (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
-func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox) error {
+func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox, event string, expr string, pauseID uuid.UUID) error {
 	key, err := subscriptionsKey(in.Tenant, in.LoopID)
 	if err != nil {
 		return err
@@ -243,7 +249,12 @@ func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox) error {
 	if err != nil {
 		return err
 	}
-	val, err := json.Marshal(subscription{Name: in.Name})
+	val, err := json.Marshal(Subscription{
+		Name:    in.Name,
+		Event:   event,
+		If:      expr,
+		PauseID: pauseID,
+	})
 	if err != nil {
 		return fmt.Errorf("loop: encoding subscription: %w", err)
 	}
@@ -255,7 +266,7 @@ func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox) error {
 	return err
 }
 
-func (s *inboxStore) Subscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) ([]string, error) {
+func (s *inboxStore) Subscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) ([]Subscription, error) {
 	key, err := subscriptionsKey(tenant, loopID)
 	if err != nil {
 		return nil, err
@@ -264,15 +275,13 @@ func (s *inboxStore) Subscriptions(ctx context.Context, tenant domain.Tenant, lo
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, len(items))
+	subs := make([]Subscription, len(items))
 	for i, it := range items {
-		var sub subscription
-		if err := json.Unmarshal(it.Value, &sub); err != nil {
+		if err := json.Unmarshal(it.Value, &subs[i]); err != nil {
 			return nil, fmt.Errorf("loop: decoding subscription %q: %w", it.ID, err)
 		}
-		names[i] = sub.Name
 	}
-	return names, nil
+	return subs, nil
 }
 
 func (s *inboxStore) RemoveSubscription(ctx context.Context, in Inbox) error {

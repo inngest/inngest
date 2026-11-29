@@ -1430,17 +1430,17 @@ func TestLoopReturnValidation(t *testing.T) {
 			want: "has an invalid if expression",
 		},
 		{
-			name: "unsubscribe present",
+			name: "unsubscribe without an id",
 			driver: &loopReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					loopReturnOp(t, state.LoopReturn{
 						State:       json.RawMessage(`{}`),
 						Version:     0,
-						Unsubscribe: []string{"s1"},
+						Unsubscribe: []string{""},
 					}),
 				},
 			},
-			want: "unsubscribe is not supported yet",
+			want: "loop unsubscribe has no id",
 		},
 		{
 			name: "state over the cap",

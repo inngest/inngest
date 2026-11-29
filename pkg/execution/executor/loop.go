@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/domain"
@@ -422,8 +423,8 @@ func (e *executor) runFunction(ctx context.Context, runCtx execution.RunContext)
 // and skips the commit.  an instance that is already gone counts as ended.
 // after the delete the instance is cleaned up and its expiry item is
 // dequeued.  any other return enqueues the wake and the tick, moves the
-// expiry item to the expiry of the commit, writes the new subscriptions, and
-// commits.  after the commit it removes the inbox events the run read.  a
+// expiry item to the expiry of the commit, applies the unsubscribes and
+// subscriptions, and commits.  after the commit it removes the inbox events the run read.  a
 // crash before that remove gives the same events to the next run again.  a commit can
 // make the instance expire earlier than the time of the item.  both timers
 // name the record by its LoopID.  after an end the timer handler drops any
@@ -466,8 +467,10 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 	if err != nil {
 		return loopInvalid(fmt.Sprintf("invalid LoopReturn: %s", err))
 	}
-	if len(ret.Unsubscribe) > 0 {
-		return loopInvalid("unsubscribe is not supported yet")
+	for _, name := range ret.Unsubscribe {
+		if name == "" {
+			return loopInvalid("loop unsubscribe has no id")
+		}
 	}
 	for _, sub := range ret.Subscribe {
 		if err := validateLoopSubscribe(ctx, sub); err != nil {
@@ -507,7 +510,7 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 		}
 	}
 	if !replay && !ret.End {
-		if err := e.checkLoopSubscriptionCount(ctx, id.Tenant, loopID, ret.Subscribe); err != nil {
+		if err := e.checkLoopSubscriptionCount(ctx, id.Tenant, loopID, ret.Subscribe, ret.Unsubscribe); err != nil {
 			return err
 		}
 	}
@@ -570,6 +573,9 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 		if !replay && loopID != (ulid.ULID{}) {
 			if err := e.moveLoopExpire(ctx, *md, id, loopID, commit.ExpiresAt); err != nil {
 				return fmt.Errorf("error moving loop expiry: %w", err)
+			}
+			if err := e.unsubscribeLoopInboxes(ctx, id.Tenant, loopID, ret.Unsubscribe); err != nil {
+				return err
 			}
 			if err := e.subscribeLoopInboxes(ctx, *md, id, loopID, ret.Subscribe); err != nil {
 				return err
@@ -746,12 +752,10 @@ func (e *executor) cleanupEndedLoop(ctx context.Context, id loops.ID, loopID uli
 }
 
 // cleanupLoopInstance removes what the instance with loopID leaves behind.
-// it deletes the inbox pauses first, so events that arrive later match
-// nothing, then the inboxes the subscription index names, then the index.
-// an event that matched a pause before the delete can still push to its
-// inbox after the cleanup.
-// each step deletes only data keyed by loopID, so a later instance of the
-// same key keeps its data and a second cleanup finds nothing to delete.
+// it deletes every pause of loopID first, so events that arrive later match
+// nothing, then removes each inbox the subscription index names, then the
+// index.  each step deletes only data keyed by loopID, so a later instance of
+// the same key keeps its data and a second cleanup finds nothing to delete.
 func (e *executor) cleanupLoopInstance(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
 	if loopID == (ulid.ULID{}) {
 		return nil
@@ -764,24 +768,100 @@ func (e *executor) cleanupLoopInstance(ctx context.Context, id loops.ID, loopID 
 	if e.loopInbox == nil {
 		return nil
 	}
-	names, err := e.loopInbox.Subscriptions(ctx, id.Tenant, loopID)
+	subs, err := e.loopInbox.Subscriptions(ctx, id.Tenant, loopID)
 	if err != nil {
 		return fmt.Errorf("error reading loop subscriptions: %w", err)
 	}
-	for _, name := range names {
-		in := loops.Inbox{
-			Tenant: id.Tenant,
-			LoopID: loopID,
-			Name:   name,
-		}
-		if err := e.loopInbox.Delete(ctx, in); err != nil {
-			return fmt.Errorf("error deleting loop inbox %q: %w", name, err)
+	for _, sub := range subs {
+		if err := e.removeLoopInbox(ctx, id.Tenant, loopID, sub); err != nil {
+			return err
 		}
 	}
 	if err := e.loopInbox.ClearSubscriptions(ctx, id.Tenant, loopID); err != nil {
 		return fmt.Errorf("error deleting loop subscriptions: %w", err)
 	}
 	return nil
+}
+
+// unsubscribeLoopInboxes removes the inboxes with the given names from the
+// instance with loopID.  a name that the subscription index does not have is
+// ignored, so a retry after a crash removes nothing twice.
+func (e *executor) unsubscribeLoopInboxes(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	if e.loopInbox == nil {
+		return queue.NeverRetryError(fmt.Errorf("executor has no loop inbox store"))
+	}
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if !slices.Contains(names, sub.Name) {
+			continue
+		}
+		if err := e.removeLoopInbox(ctx, tenant, loopID, sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeLoopInbox removes one inbox of the instance with loopID.  it deletes
+// the pause first, so events that arrive later match nothing, then the inbox
+// and its events, then the entry in the subscription index.  an unsubscribe
+// and the cleanup of the instance both use it.  a step that finds nothing to
+// delete is not an error, so a retry after a crash finishes the removal.  an
+// event that matched the pause before the delete can still create the inbox
+// again.  InboxTTL removes it, and a later subscribe to the same name reads
+// that event.
+func (e *executor) removeLoopInbox(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, sub loops.Subscription) error {
+	_, err := util.WithRetry(ctx, "loop.removeLoopInbox", func(ctx context.Context) (struct{}, error) {
+		if e.pm != nil && sub.Event != "" && sub.PauseID != uuid.Nil {
+			idx := pauses.Index{
+				WorkspaceID: tenant.EnvID(),
+				EventName:   sub.Event,
+			}
+			pause, err := e.pm.PauseByID(ctx, idx, sub.PauseID)
+			switch {
+			case errors.Is(err, state.ErrPauseNotFound), err == nil && pause == nil:
+			case err != nil:
+				return struct{}{}, fmt.Errorf("error loading loop inbox pause %q: %w", sub.Name, err)
+			default:
+				if err := e.pm.Delete(ctx, idx, *pause); err != nil {
+					return struct{}{}, fmt.Errorf("error deleting loop inbox pause %q: %w", sub.Name, err)
+				}
+				if e.exprAggregator != nil {
+					if err := e.exprAggregator.RemovePause(ctx, pause); err != nil {
+						e.log.Warn("error removing loop inbox pause from the aggregator", "error", err)
+					}
+				}
+			}
+		}
+		in := loops.Inbox{
+			Tenant: tenant,
+			LoopID: loopID,
+			Name:   sub.Name,
+		}
+		if err := e.loopInbox.Delete(ctx, in); err != nil {
+			return struct{}{}, fmt.Errorf("error deleting loop inbox %q: %w", sub.Name, err)
+		}
+		if err := e.loopInbox.RemoveSubscription(ctx, in); err != nil {
+			return struct{}{}, fmt.Errorf("error removing loop subscription %q: %w", sub.Name, err)
+		}
+		return struct{}{}, nil
+	}, util.NewRetryConf())
+	return err
+}
+
+// loopInboxPauseID returns the id of the pause that the run with runID writes
+// to fill the inbox of sub in the instance with loopID.  a retry of the run
+// gets the same id.  a subscribe in a later run gets a new id.  the pause store
+// keeps a deleted pause id for 15 minutes, and a pause that is written again
+// with that id in that time cannot be deleted later.
+func loopInboxPauseID(loopID ulid.ULID, runID ulid.ULID, sub loops.Subscription) uuid.UUID {
+	return inngest.DeterministicSha1UUID(loopID.String() + "\x00" + runID.String() + "\x00" + sub.Name + "\x00" + sub.Event + "\x00" + sub.If)
 }
 
 // expireLoopInstance deletes an expired record when its loop id, counter,
@@ -1161,17 +1241,18 @@ func (e *executor) saveLoopInboxes(ctx context.Context, i *runInstance, tenant d
 	if e.loopInbox == nil || slices.Contains(i.md.Stack, loops.InboxStepID) {
 		return nil
 	}
-	names, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
 	if err != nil {
 		return fmt.Errorf("error reading loop subscriptions: %w", err)
 	}
-	if len(names) == 0 {
+	if len(subs) == 0 {
 		return nil
 	}
 	step := loopInboxesStep{
-		Data: make(map[string][]loopInboxEvent, len(names)),
+		Data: make(map[string][]loopInboxEvent, len(subs)),
 	}
-	for _, name := range names {
+	for _, sub := range subs {
+		name := sub.Name
 		in := loops.Inbox{
 			Tenant: tenant,
 			LoopID: loopID,
@@ -1227,18 +1308,23 @@ func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe) error {
 
 // checkLoopSubscriptionCount fails the run without retry when the new
 // subscriptions take the instance with loopID past consts.MaxLoopSubscriptions
-// inboxes.  it reads the subscription index and writes nothing.
-func (e *executor) checkLoopSubscriptionCount(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, subs []state.LoopSubscribe) error {
+// inboxes.  the unsubscribes of the same return are applied before the
+// subscribes, so they are removed before the new ones are counted.  it reads
+// the subscription index and writes nothing.
+func (e *executor) checkLoopSubscriptionCount(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, subs []state.LoopSubscribe, unsubs []string) error {
 	if len(subs) == 0 || e.loopInbox == nil || loopID == (ulid.ULID{}) {
 		return nil
 	}
-	names, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	existing, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
 	if err != nil {
 		return fmt.Errorf("error reading loop subscriptions: %w", err)
 	}
-	inboxes := make(map[string]struct{}, len(names)+len(subs))
-	for _, name := range names {
-		inboxes[name] = struct{}{}
+	inboxes := make(map[string]struct{}, len(existing)+len(subs))
+	for _, sub := range existing {
+		inboxes[sub.Name] = struct{}{}
+	}
+	for _, name := range unsubs {
+		delete(inboxes, name)
 	}
 	for _, sub := range subs {
 		inboxes[sub.ID] = struct{}{}
@@ -1253,8 +1339,11 @@ func (e *executor) checkLoopSubscriptionCount(ctx context.Context, tenant domain
 // instance with loopID, then writes the pause that fills the inbox.  the
 // index comes first, so the cleanup of the instance finds every inbox a pause
 // can push to.  the pause belongs to the instance and not to the run, so the
-// cleanup deletes it with the other pauses of loopID.  a subscription that
-// already exists writes nothing new.
+// cleanup deletes it with the other pauses of loopID.  a subscription that an
+// earlier run made with the same event and expression is left as it is.  one
+// with a different event or expression removes the old pause, inbox, and index
+// entry first so the new subscription replaces it.  a retry of the same run
+// writes the same entry and pause again, which changes nothing.
 func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, subs []state.LoopSubscribe) error {
 	if len(subs) == 0 {
 		return nil
@@ -1262,18 +1351,44 @@ func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id
 	if e.pm == nil || e.loopInbox == nil {
 		return queue.NeverRetryError(fmt.Errorf("executor has no pause manager or loop inbox store"))
 	}
+	existing, err := e.loopInbox.Subscriptions(ctx, id.Tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	byName := make(map[string]loops.Subscription, len(existing)+len(subs))
+	for _, sub := range existing {
+		byName[sub.Name] = sub
+	}
 	now := e.now()
 	for _, sub := range subs {
+		next := loops.Subscription{
+			Name:  sub.ID,
+			Event: sub.Event,
+			If:    sub.If,
+		}
+		next.PauseID = loopInboxPauseID(loopID, md.ID.RunID, next)
+		if prev, ok := byName[sub.ID]; ok {
+			same := prev.Event == next.Event && prev.If == next.If
+			if same && prev.PauseID != next.PauseID {
+				continue
+			}
+			if !same {
+				if err := e.removeLoopInbox(ctx, id.Tenant, loopID, prev); err != nil {
+					return err
+				}
+			}
+		}
 		in := loops.Inbox{
 			Tenant: id.Tenant,
 			LoopID: loopID,
 			Name:   sub.ID,
 		}
-		if err := e.loopInbox.AddSubscription(ctx, in); err != nil {
+		if err := e.loopInbox.AddSubscription(ctx, in, sub.Event, sub.If, next.PauseID); err != nil {
 			return fmt.Errorf("error adding loop subscription %q: %w", sub.ID, err)
 		}
+		byName[sub.ID] = next
 		pause := state.Pause{
-			ID:          inngest.DeterministicSha1UUID(loopID.String() + "\x00" + sub.ID + "\x00" + sub.Event + "\x00" + sub.If),
+			ID:          next.PauseID,
 			WorkspaceID: md.ID.Tenant.EnvID,
 			Identifier: state.PauseIdentifier{
 				RunID:      loopID,

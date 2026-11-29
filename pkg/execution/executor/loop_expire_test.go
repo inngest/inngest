@@ -85,7 +85,7 @@ func (h *loopHarness) leaveLoopData(t *testing.T, loopID ulid.ULID) loopLeftover
 			ID:    ulid.Make(),
 			Event: json.RawMessage(`{"name":"app/inbox"}`),
 		}))
-		require.NoError(t, h.e.loopInbox.AddSubscription(h.ctx, in))
+		require.NoError(t, h.e.loopInbox.AddSubscription(h.ctx, in, evt, "", p.ID))
 		left.inboxes = append(left.inboxes, in)
 	}
 	h.requireLeftovers(t, left, true)
@@ -106,8 +106,9 @@ func (h *loopHarness) requireLeftovers(t *testing.T, left loopLeftovers, there b
 		require.ErrorIs(t, err, state.ErrPauseNotFound)
 	}
 
-	names, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, left.loopID)
+	subs, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, left.loopID)
 	require.NoError(t, err)
+	names := loopSubscriptionNames(subs)
 	if there {
 		require.Equal(t, []string{"inbox-1", "inbox-2"}, names)
 	} else {
