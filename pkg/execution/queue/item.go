@@ -614,7 +614,7 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
-	case KindLoopWake, KindLoopTick:
+	case KindLoopWake, KindLoopTick, KindLoopExpire:
 		p := &PayloadLoop{}
 		if err := json.Unmarshal(payload, p); err != nil {
 			return nil, err
@@ -673,15 +673,16 @@ type PayloadPauseTimeout struct {
 type PayloadLoop struct {
 	// Key is the loop key the instance was opened with.
 	Key string `json:"key"`
-	// Kind is one of the loops package input kinds.
+	// Kind is one of the loops package input kinds.  it is empty for a
+	// KindLoopExpire item, which starts no run.
 	Kind string `json:"kind"`
 	// ID is the wake id.  it is empty for a tick.
 	ID string `json:"id,omitempty"`
-	// OpenedBy is the OpenedBy of the loop record the item was enqueued
-	// for.  the item is dropped when the record in the store has another
-	// opener, so a timer of an ended instance does not start a run on a
-	// new instance of the same key.  an item without it is dropped.
-	OpenedBy ulid.ULID `json:"opened_by"`
+	// LoopID is the LoopID of the loop record the item was enqueued for.
+	// the item is dropped when the record in the store has another loop id,
+	// so a timer of an ended instance does not start a run on a new instance
+	// of the same key.  an item without it is dropped.
+	LoopID ulid.ULID `json:"loop_id"`
 }
 
 // PayloadPauseFunction represents the queue item payload for the internal system queue for

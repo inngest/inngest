@@ -9,78 +9,104 @@ import (
 
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/state/kv"
+	"github.com/oklog/ulid/v2"
 )
 
 type Store interface {
 	// Open returns the instance for a declared trigger, and creates it at
-	// counter 0 when it is missing, with the run id as OpenedBy.  a record
-	// that never commits expires after OpenTTL.
-	Open(context.Context, ID, domain.RunID) (Snapshot, error)
+	// counter 0 with a fresh LoopID and the tenant's initial expiry when it
+	// is missing.
+	Open(context.Context, ID) (Snapshot, error)
 	// Load returns the instance for a tick, a wake, a subscription, or the
 	// API.  after loop.end it returns ErrNotFound.  the executor then
 	// discards the input without starting a run, so a late timer or a late
 	// subscription match cannot recreate an ended instance.
 	Load(context.Context, ID) (Snapshot, error)
-	// Commit writes the run's state, as long as the Commit's counter matches
-	// the existing counter in the state store.
+	// Commit writes the run's state, as long as the Commit's counter (and
+	// LoopID, when non-zero) matches the stored record.
 	//
-	// a nil State means unchanged and keeps the stored state.  a zero
-	// OpenedBy is read from the record first, which costs one read.  a second
+	// a nil State means unchanged and keeps the stored state.  a second
 	// commit by the same run returns the current snapshot and no error.
 	// ErrConflict means the record moved or is gone, and the run fails
 	// without retry.
 	Commit(context.Context, Commit) (Snapshot, error)
-	// End deletes the instance as long as the snapshot's counter matches
-	// the stored counter.  ErrConflict means the record moved.  ErrNotFound
-	// means the record is already gone.
+	// End deletes the instance as long as the snapshot's counter (and LoopID,
+	// when non-zero) matches the stored record.  ErrConflict means the record
+	// moved.  ErrNotFound means the record is already gone.
 	End(context.Context, Snapshot) error
-	// Touch moves the instance's expiry to expiresAt when that is later
-	// than the expiry it has.  the record and the counter do not change, so
-	// a touch cannot make a commit fail.  ErrNotFound means the record is
-	// gone, and a touch does not create it.
+	// Expire deletes the instance when the snapshot is expired at now and
+	// the loop id, counter, and expiry of the record still match it.
+	// ErrConflict means the snapshot is not expired, or the record was
+	// touched, committed, or replaced.  ErrNotFound means the record is gone.
+	Expire(ctx context.Context, snap Snapshot, now time.Time) error
+	// Touch moves the instance's stored expiry to expiresAt when that is
+	// later than the expiry it has.  the counter does not change, so a touch
+	// cannot make a commit fail.  ErrNotFound means the record is gone, and
+	// a touch does not create it.
 	Touch(ctx context.Context, id ID, expiresAt time.Time) error
 }
 
-// openAttempts bounds the create then read loop in Open.  each extra pass
-// covers an End that ran between the two calls.
-const openAttempts = 3
+// casAttempts bounds the read-modify-write loops in Open, Commit, End, and
+// Touch.  each extra pass covers a concurrent Touch or End.
+const casAttempts = 3
 
-// record is the value stored in the kv entry.  ExpiresAt is the expiry that
-// the last Open or Commit set.  a Touch moves the ttl of the kv entry
-// without a write to the record, so the entry can expire later than
-// ExpiresAt.
+// record is the value stored in the kv entry.  Counter is in the record
+// and not the kv version, so a Touch that writes ExpiresAt does not change
+// it.  a record past ExpiresAt is expired but stays in the store until End
+// or Expire deletes it, or until its kv entry expires ExpiredTTL later.
 type record struct {
-	OpenedBy  domain.RunID    `json:"o"`
+	LoopID    ulid.ULID       `json:"l"`
 	LastRunID *domain.RunID   `json:"r,omitempty"`
+	Counter   int64           `json:"c,omitempty"`
 	UpdatedAt time.Time       `json:"u"`
 	ExpiresAt time.Time       `json:"e,omitzero"`
 	State     json.RawMessage `json:"s"`
 }
 
-// store keeps one kv entry per instance.  the kv version is the lock.  Open
-// writes the entry at kv version 1, which is Counter 0, and every Commit
-// adds one to both, so Counter is always the kv version minus one.  a Touch
-// moves the expiry of the entry and writes nothing.
+// store keeps one kv entry per instance.  the kv version guards each
+// individual write against concurrent mutations, while record.Counter is
+// the logical commit counter that Commit and End compare against.
 type store struct {
-	kv kv.Store
+	kv      kv.Store
+	openTTL func(context.Context, domain.Tenant) time.Duration
 }
 
-func NewStore(kv kv.Store) Store {
-	return &store{kv: kv}
+type StoreOpt func(*store)
+
+// WithOpenTTL sets the initial expiry for a tenant's new loop records.
+// a nil function or a duration of zero or less uses OpenTTL.
+func WithOpenTTL(fn func(context.Context, domain.Tenant) time.Duration) StoreOpt {
+	return func(s *store) { s.openTTL = fn }
 }
 
-func (s *store) Open(ctx context.Context, id ID, runID domain.RunID) (Snapshot, error) {
+func NewStore(kv kv.Store, opts ...StoreOpt) Store {
+	s := &store{kv: kv}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+func (s *store) Open(ctx context.Context, id ID) (Snapshot, error) {
+	var ttl time.Duration
+	if s.openTTL != nil {
+		ttl = s.openTTL(ctx, id.Tenant)
+	}
+	if ttl <= 0 {
+		ttl = OpenTTL
+	}
 	key := id.kvKey()
 	var lastErr error
-	for range openAttempts {
+	for range casAttempts {
 		now := time.Now().UTC()
 		rec := record{
-			OpenedBy:  runID,
+			LoopID:    ulid.Make(),
+			Counter:   0,
 			UpdatedAt: now,
-			ExpiresAt: now.Add(OpenTTL),
+			ExpiresAt: now.Add(ttl),
 			State:     json.RawMessage("null"),
 		}
-		e, err := s.write(ctx, key, rec, kv.WithExpected(0), kv.WithTTL(OpenTTL))
+		e, err := s.write(ctx, key, rec, kv.WithExpected(0))
 		if err == nil {
 			return toSnapshot(id, e, rec)
 		}
@@ -96,70 +122,78 @@ func (s *store) Open(ctx context.Context, id ID, runID domain.RunID) (Snapshot, 
 		}
 		lastErr = err
 	}
-	return Snapshot{}, fmt.Errorf("loop: open gave up after %d attempts: %w", openAttempts, lastErr)
+	return Snapshot{}, fmt.Errorf("loop: open gave up after %d attempts: %w", casAttempts, lastErr)
 }
 
 func (s *store) Load(ctx context.Context, id ID) (Snapshot, error) {
-	e, err := s.kv.Get(ctx, id.kvKey())
+	e, rec, err := s.loadEntry(ctx, id.kvKey())
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return toSnapshot(id, e, rec)
+}
+
+func (s *store) loadEntry(ctx context.Context, key kv.Key) (kv.Entry, record, error) {
+	e, err := s.kv.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, kv.ErrNotFound) {
-			return Snapshot{}, ErrNotFound
+			return kv.Entry{}, record{}, ErrNotFound
 		}
-		return Snapshot{}, err
+		return kv.Entry{}, record{}, err
 	}
 	var rec record
 	if err := json.Unmarshal(e.Value, &rec); err != nil {
-		return Snapshot{}, fmt.Errorf("loop: decoding record: %w", err)
+		return kv.Entry{}, record{}, fmt.Errorf("loop: decoding record: %w", err)
 	}
-	return toSnapshot(id, e, rec)
+	return e, rec, nil
 }
 
 func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 	key := c.ID.kvKey()
 	runID := c.RunID
-	rec := record{
-		OpenedBy:  c.OpenedBy,
-		LastRunID: &runID,
-		UpdatedAt: time.Now().UTC(),
-		ExpiresAt: c.ExpiresAt.UTC(),
-		State:     c.State,
-	}
-
-	if rec.State == nil || rec.OpenedBy == (domain.RunID{}) {
-		// unchanged state and an unknown opener still have to be written
-		// back, since the kv entry holds the whole record.  read the
-		// current bytes first.
-		cur, err := s.Load(ctx, c.ID)
+	for range casAttempts {
+		e, cur, err := s.loadEntry(ctx, key)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return Snapshot{}, ErrConflict
 			}
 			return Snapshot{}, err
 		}
+		if c.LoopID != (ulid.ULID{}) && cur.LoopID != c.LoopID {
+			return Snapshot{}, ErrConflict
+		}
 		if cur.Counter != c.Counter {
-			return s.resolveConflict(cur, c)
+			curSnap, err := toSnapshot(c.ID, e, cur)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			return s.resolveConflict(curSnap, c)
 		}
-		if rec.State == nil {
-			rec.State = cur.State
+		state := c.State
+		if state == nil {
+			state = cur.State
 		}
-		if rec.State == nil {
-			rec.State = json.RawMessage("null")
+		if state == nil {
+			state = json.RawMessage("null")
 		}
-		rec.OpenedBy = cur.OpenedBy
+		rec := record{
+			LoopID:    cur.LoopID,
+			LastRunID: &runID,
+			Counter:   c.Counter + 1,
+			UpdatedAt: time.Now().UTC(),
+			ExpiresAt: c.ExpiresAt.UTC(),
+			State:     state,
+		}
+		written, err := s.write(ctx, key, rec, kv.WithExpected(e.Version))
+		if err == nil {
+			return toSnapshot(c.ID, written, rec)
+		}
+		if !errors.Is(err, kv.ErrConflict) {
+			return Snapshot{}, err
+		}
+		// retry in case a concurrent Touch bumped the kv version without
+		// moving Counter.
 	}
-
-	opts := []kv.Option{kv.WithExpected(c.Counter + 1)}
-	if !c.ExpiresAt.IsZero() {
-		opts = append(opts, kv.WithTTL(ttlUntil(c.ExpiresAt)))
-	}
-	e, err := s.write(ctx, key, rec, opts...)
-	if err == nil {
-		return toSnapshot(c.ID, e, rec)
-	}
-	if !errors.Is(err, kv.ErrConflict) {
-		return Snapshot{}, err
-	}
-
 	cur, err := s.Load(ctx, c.ID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -173,6 +207,9 @@ func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 // resolveConflict returns the current snapshot when the same run already
 // committed it, and ErrConflict otherwise.
 func (s *store) resolveConflict(cur Snapshot, c Commit) (Snapshot, error) {
+	if c.LoopID != (ulid.ULID{}) && cur.LoopID != c.LoopID {
+		return Snapshot{}, ErrConflict
+	}
 	if cur.LastRunID != nil && *cur.LastRunID == c.RunID && cur.Counter == c.Counter+1 {
 		return cur, nil
 	}
@@ -180,7 +217,38 @@ func (s *store) resolveConflict(cur Snapshot, c Commit) (Snapshot, error) {
 }
 
 func (s *store) End(ctx context.Context, snap Snapshot) error {
-	err := s.kv.Delete(ctx, snap.ID.kvKey(), kv.WithExpected(snap.Counter+1))
+	key := snap.ID.kvKey()
+	for range casAttempts {
+		e, cur, err := s.loadEntry(ctx, key)
+		if err != nil {
+			return err
+		}
+		if (snap.LoopID != (ulid.ULID{}) && cur.LoopID != snap.LoopID) || cur.Counter != snap.Counter {
+			return ErrConflict
+		}
+		err = s.kv.Delete(ctx, key, kv.WithExpected(e.Version))
+		if !errors.Is(err, kv.ErrConflict) {
+			return err
+		}
+		// retry in case a concurrent Touch bumped the kv version without
+		// moving Counter.
+	}
+	return s.conflictOrGone(ctx, snap.ID)
+}
+
+func (s *store) Expire(ctx context.Context, snap Snapshot, now time.Time) error {
+	if !snap.IsExpired(now) {
+		return ErrConflict
+	}
+	key := snap.ID.kvKey()
+	e, cur, err := s.loadEntry(ctx, key)
+	if err != nil {
+		return err
+	}
+	if cur.LoopID != snap.LoopID || cur.Counter != snap.Counter || !cur.ExpiresAt.Equal(snap.ExpiresAt) {
+		return ErrConflict
+	}
+	err = s.kv.Delete(ctx, key, kv.WithExpected(e.Version))
 	if !errors.Is(err, kv.ErrConflict) {
 		return err
 	}
@@ -188,11 +256,26 @@ func (s *store) End(ctx context.Context, snap Snapshot) error {
 }
 
 func (s *store) Touch(ctx context.Context, id ID, expiresAt time.Time) error {
-	err := s.kv.Extend(ctx, id.kvKey(), ttlUntil(expiresAt))
-	if errors.Is(err, kv.ErrNotFound) {
-		return ErrNotFound
+	key := id.kvKey()
+	expiresAt = expiresAt.UTC()
+	for range casAttempts {
+		e, cur, err := s.loadEntry(ctx, key)
+		if err != nil {
+			return err
+		}
+		if cur.ExpiresAt.IsZero() || !expiresAt.After(cur.ExpiresAt) {
+			return nil
+		}
+		cur.ExpiresAt = expiresAt
+		_, err = s.write(ctx, key, cur, kv.WithExpected(e.Version))
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, kv.ErrConflict) {
+			return err
+		}
 	}
-	return err
+	return fmt.Errorf("loop: touch gave up after %d attempts: %w", casAttempts, ErrConflict)
 }
 
 // conflictOrGone returns ErrNotFound when the record is gone and
@@ -211,11 +294,15 @@ func (s *store) conflictOrGone(ctx context.Context, id ID) error {
 
 // write encodes rec and stores it under key.  the caller sets UpdatedAt and
 // ExpiresAt in utc, which has no monotonic reading, so a snapshot read back
-// equals the one the writer returned.
+// equals the one the writer returned.  a record with an ExpiresAt gets a kv
+// TTL that ends ExpiredTTL after it.
 func (s *store) write(ctx context.Context, key kv.Key, rec record, opts ...kv.Option) (kv.Entry, error) {
 	val, err := json.Marshal(rec)
 	if err != nil {
 		return kv.Entry{}, fmt.Errorf("loop: encoding record: %w", err)
+	}
+	if !rec.ExpiresAt.IsZero() {
+		opts = append(opts, kv.WithTTL(max(time.Until(rec.ExpiresAt.Add(ExpiredTTL)), time.Millisecond)))
 	}
 	e := kv.Entry{
 		Key:   key,
@@ -236,21 +323,11 @@ func toSnapshot(id ID, e kv.Entry, rec record) (Snapshot, error) {
 	}
 	return Snapshot{
 		ID:        id,
-		OpenedBy:  rec.OpenedBy,
+		LoopID:    rec.LoopID,
 		State:     state,
 		LastRunID: rec.LastRunID,
-		Counter:   e.Version - 1,
+		Counter:   rec.Counter,
 		UpdatedAt: rec.UpdatedAt.UTC(),
 		ExpiresAt: rec.ExpiresAt.UTC(),
 	}, nil
-}
-
-// ttlUntil returns the time left until t.  a time in the past expires the
-// record as soon as the store allows.
-func ttlUntil(t time.Time) time.Duration {
-	d := time.Until(t)
-	if d < time.Millisecond {
-		return time.Millisecond
-	}
-	return d
 }

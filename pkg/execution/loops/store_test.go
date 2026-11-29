@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newStore(t testing.TB) (Store, *miniredis.Miniredis) {
+func newStore(t testing.TB, opts ...StoreOpt) (Store, *miniredis.Miniredis) {
 	t.Helper()
 	r := miniredis.RunT(t)
 	rc, err := rueidis.NewClient(rueidis.ClientOption{
@@ -25,7 +25,13 @@ func newStore(t testing.TB) (Store, *miniredis.Miniredis) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(rc.Close)
-	return NewStore(kvredis.New(rc, "")), r
+	return NewStore(kvredis.New(rc, ""), opts...), r
+}
+
+// requireTTL checks that the kv entry at key expires want from now.
+func requireTTL(t *testing.T, r *miniredis.Miniredis, key string, want time.Duration) {
+	t.Helper()
+	require.InDelta(t, want.Seconds(), r.TTL(key).Seconds(), 5)
 }
 
 func testID() ID {
@@ -59,45 +65,56 @@ func TestOpenCreatesOnce(t *testing.T) {
 	s, r := newStore(t)
 	id := testID()
 
-	opener := ulid.Make()
-	snap, err := s.Open(ctx, id, opener)
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, id, snap.ID)
-	require.Equal(t, opener, snap.OpenedBy)
+	require.NotEqual(t, ulid.ULID{}, snap.LoopID)
 	require.Nil(t, snap.State)
 	require.Nil(t, snap.LastRunID)
 	require.Equal(t, int64(0), snap.Counter)
 	require.WithinDuration(t, time.Now(), snap.UpdatedAt, time.Minute)
-	require.Equal(t, OpenTTL, r.TTL(id.kvKey().String()))
+	require.WithinDuration(t, time.Now().Add(OpenTTL), snap.ExpiresAt, time.Minute)
+	requireTTL(t, r, id.kvKey().String(), OpenTTL+ExpiredTTL)
+	loopID := snap.LoopID
 
-	// a second open keeps the first opener.
-	again, err := s.Open(ctx, id, ulid.Make())
+	// a second open keeps the first loop id.
+	again, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, snap, again)
 
-	// a commit writes the opener back.
+	// a commit preserves the loop id.
 	run := ulid.Make()
 	committed, err := s.Commit(ctx, Commit{
-		ID:       id,
-		RunID:    run,
-		Counter:  snap.Counter,
-		State:    json.RawMessage(`{"n":1}`),
-		OpenedBy: snap.OpenedBy,
+		ID:      id,
+		RunID:   run,
+		LoopID:  snap.LoopID,
+		Counter: snap.Counter,
+		State:   json.RawMessage(`{"n":1}`),
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), committed.Counter)
-	require.Equal(t, opener, committed.OpenedBy)
+	require.Equal(t, loopID, committed.LoopID)
 
-	// a commit with unchanged state reads the opener from the record.
+	// a commit with a mismatched loop id conflicts.
+	_, err = s.Commit(ctx, Commit{
+		ID:      id,
+		RunID:   ulid.Make(),
+		LoopID:  ulid.Make(),
+		Counter: committed.Counter,
+		State:   json.RawMessage(`{"n":99}`),
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	// a commit with unchanged state preserves the loop id.
 	committed, err = s.Commit(ctx, Commit{
 		ID:      id,
 		RunID:   ulid.Make(),
 		Counter: committed.Counter,
 	})
 	require.NoError(t, err)
-	require.Equal(t, opener, committed.OpenedBy)
+	require.Equal(t, loopID, committed.LoopID)
 
-	// a commit without an opener reads it from the record as well.
+	// a commit without a loop id preserves it from the record as well.
 	committed, err = s.Commit(ctx, Commit{
 		ID:      id,
 		RunID:   ulid.Make(),
@@ -105,21 +122,71 @@ func TestOpenCreatesOnce(t *testing.T) {
 		State:   json.RawMessage(`{"n":2}`),
 	})
 	require.NoError(t, err)
-	require.Equal(t, opener, committed.OpenedBy)
+	require.Equal(t, loopID, committed.LoopID)
 	require.JSONEq(t, `{"n":2}`, string(committed.State))
 
 	// open on an existing instance returns it unchanged.
-	again, err = s.Open(ctx, id, ulid.Make())
+	again, err = s.Open(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, committed, again)
 
-	// an end and a new open is a new opener.
+	// an end with a mismatched loop id conflicts.
+	wrongEnd := committed
+	wrongEnd.LoopID = ulid.Make()
+	require.ErrorIs(t, s.End(ctx, wrongEnd), ErrConflict)
+
+	// an end and a new open gives a new loop id.
 	require.NoError(t, s.End(ctx, committed))
-	reopener := ulid.Make()
-	fresh, err := s.Open(ctx, id, reopener)
+	fresh, err := s.Open(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, reopener, fresh.OpenedBy)
+	require.NotEqual(t, ulid.ULID{}, fresh.LoopID)
+	require.NotEqual(t, loopID, fresh.LoopID)
 	require.Equal(t, int64(0), fresh.Counter)
+}
+
+func TestOpenUsesTenantTTL(t *testing.T) {
+	ctx := context.Background()
+	id := testID()
+	other := id
+	other.Tenant = domain.NewTenant(id.Tenant.AccountID(), uuid.New())
+	defaultID := testID()
+	negativeID := testID()
+	ttls := map[domain.Tenant]time.Duration{
+		id.Tenant:         4 * time.Hour,
+		other.Tenant:      48 * time.Hour,
+		negativeID.Tenant: -time.Second,
+	}
+	s, r := newStore(t, WithOpenTTL(func(_ context.Context, tenant domain.Tenant) time.Duration {
+		return ttls[tenant]
+	}))
+
+	for _, tt := range []struct {
+		id  ID
+		ttl time.Duration
+	}{
+		{id: id, ttl: 4 * time.Hour},
+		{id: other, ttl: 48 * time.Hour},
+		{id: defaultID, ttl: OpenTTL},
+		{id: negativeID, ttl: OpenTTL},
+	} {
+		snap, err := s.Open(ctx, tt.id)
+		require.NoError(t, err)
+		require.Equal(t, tt.ttl, snap.ExpiresAt.Sub(snap.UpdatedAt))
+		requireTTL(t, r, tt.id.kvKey().String(), tt.ttl+ExpiredTTL)
+	}
+
+	current, err := s.Load(ctx, id)
+	require.NoError(t, err)
+	ttls[id.Tenant] = time.Hour
+	loaded, err := s.Open(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, current, loaded)
+
+	require.NoError(t, s.End(ctx, current))
+	fresh, err := s.Open(ctx, id)
+	require.NoError(t, err)
+	require.NotEqual(t, current.LoopID, fresh.LoopID)
+	require.Equal(t, time.Hour, fresh.ExpiresAt.Sub(fresh.UpdatedAt))
 }
 
 func TestLoadMissing(t *testing.T) {
@@ -130,7 +197,7 @@ func TestLoadMissing(t *testing.T) {
 	_, err := s.Load(ctx, id)
 	require.ErrorIs(t, err, ErrNotFound)
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	loaded, err := s.Load(ctx, id)
 	require.NoError(t, err)
@@ -146,7 +213,7 @@ func TestCommit(t *testing.T) {
 	s, _ := newStore(t)
 	id := testID()
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 
 	run1 := ulid.Make()
@@ -190,7 +257,7 @@ func TestCommitSameRunRetry(t *testing.T) {
 	s, _ := newStore(t)
 	id := testID()
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 
 	run := ulid.Make()
@@ -231,7 +298,7 @@ func TestCommitStaleCounter(t *testing.T) {
 	s, _ := newStore(t)
 	id := testID()
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 
 	_, err = s.Commit(ctx, Commit{
@@ -271,7 +338,7 @@ func TestEndStaleCounter(t *testing.T) {
 	s, _ := newStore(t)
 	id := testID()
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 
 	committed, err := s.Commit(ctx, Commit{
@@ -315,8 +382,9 @@ func TestCommitTTL(t *testing.T) {
 	id := testID()
 	key := id.kvKey().String()
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
+	requireTTL(t, r, key, OpenTTL+ExpiredTTL)
 
 	expires := time.Now().Add(time.Hour)
 	c1, err := s.Commit(ctx, Commit{
@@ -327,21 +395,25 @@ func TestCommitTTL(t *testing.T) {
 		ExpiresAt: expires,
 	})
 	require.NoError(t, err)
-	require.WithinDuration(t, expires, time.Now().Add(r.TTL(key)), time.Second)
+	require.True(t, expires.Equal(c1.ExpiresAt))
+	requireTTL(t, r, key, time.Hour+ExpiredTTL)
+	require.False(t, c1.IsExpired(time.Now()))
+	require.True(t, c1.IsExpired(expires))
+	require.True(t, c1.IsExpired(expires.Add(time.Second)))
 
-	r.FastForward(30 * time.Minute)
-	_, err = s.Load(ctx, id)
-	require.NoError(t, err)
-
-	// a commit without an expiry makes the instance live forever.
+	// a commit without an expiry stores zero and never expires.
 	c2, err := s.Commit(ctx, Commit{
 		ID:      id,
 		RunID:   ulid.Make(),
 		Counter: c1.Counter,
 	})
 	require.NoError(t, err)
+	require.True(t, c2.ExpiresAt.IsZero())
 	require.Zero(t, r.TTL(key))
+	require.False(t, c2.IsExpired(time.Now().Add(365*24*time.Hour)))
 
+	// an expired record stays in the store until ExpiredTTL after its
+	// expiry.
 	c3, err := s.Commit(ctx, Commit{
 		ID:        id,
 		RunID:     ulid.Make(),
@@ -351,8 +423,59 @@ func TestCommitTTL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(3), c3.Counter)
 	r.FastForward(2 * time.Minute)
+	loaded, err := s.Load(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, c3, loaded)
+	require.True(t, loaded.IsExpired(time.Now().Add(2*time.Minute)))
+	r.FastForward(ExpiredTTL)
 	_, err = s.Load(ctx, id)
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestExpire(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t)
+	id := testID()
+
+	snap, err := s.Open(ctx, id)
+	require.NoError(t, err)
+
+	// a record that is not expired yet stays.
+	require.ErrorIs(t, s.Expire(ctx, snap, time.Now()), ErrConflict)
+	_, err = s.Load(ctx, id)
+	require.NoError(t, err)
+
+	// Expire fails with ErrConflict if a Touch extended ExpiresAt.
+	touchedAt := time.Now().Add(2 * OpenTTL)
+	require.NoError(t, s.Touch(ctx, id, touchedAt))
+	require.ErrorIs(t, s.Expire(ctx, snap, time.Now().Add(OpenTTL+time.Minute)), ErrConflict)
+
+	loaded, err := s.Load(ctx, id)
+	require.NoError(t, err)
+	require.True(t, touchedAt.Equal(loaded.ExpiresAt))
+
+	// Expire fails with ErrConflict if loop id or counter doesn't match.
+	wrongLoopID := loaded
+	wrongLoopID.LoopID = ulid.Make()
+	expired := touchedAt.Add(time.Minute)
+	require.ErrorIs(t, s.Expire(ctx, wrongLoopID, expired), ErrConflict)
+
+	wrongCounter := loaded
+	wrongCounter.Counter++
+	require.ErrorIs(t, s.Expire(ctx, wrongCounter, expired), ErrConflict)
+
+	// a record with no expiry never expires.
+	noExpiry := loaded
+	noExpiry.ExpiresAt = time.Time{}
+	require.ErrorIs(t, s.Expire(ctx, noExpiry, expired), ErrConflict)
+
+	// Expire succeeds when loop id, counter, and ExpiresAt all match.
+	require.NoError(t, s.Expire(ctx, loaded, expired))
+	_, err = s.Load(ctx, id)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// expiring a missing record returns ErrNotFound.
+	require.ErrorIs(t, s.Expire(ctx, loaded, expired), ErrNotFound)
 }
 
 func TestTouch(t *testing.T) {
@@ -361,36 +484,35 @@ func TestTouch(t *testing.T) {
 	id := testID()
 	key := id.kvKey().String()
 
-	opener := ulid.Make()
-	snap, err := s.Open(ctx, id, opener)
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	run := ulid.Make()
 	committed, err := s.Commit(ctx, Commit{
 		ID:        id,
 		RunID:     run,
+		LoopID:    snap.LoopID,
 		Counter:   snap.Counter,
 		State:     json.RawMessage(`{"n":1}`),
-		OpenedBy:  snap.OpenedBy,
 		ExpiresAt: time.Now().Add(time.Minute),
 	})
 	require.NoError(t, err)
 
-	// a touch moves the store's expiry and leaves the record as it is.
+	// a touch moves the stored expiry and leaves the counter and state as they are.
 	expires := time.Now().Add(time.Hour)
 	require.NoError(t, s.Touch(ctx, id, expires))
-	require.WithinDuration(t, expires, time.Now().Add(r.TTL(key)), time.Second)
+	requireTTL(t, r, key, time.Hour+ExpiredTTL)
 	loaded, err := s.Load(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, committed, loaded)
+	require.True(t, expires.Equal(loaded.ExpiresAt))
+	require.Equal(t, committed.Counter, loaded.Counter)
+	require.Equal(t, committed.State, loaded.State)
+	require.Equal(t, committed.UpdatedAt, loaded.UpdatedAt)
 
 	// an earlier expiry changes nothing.
 	require.NoError(t, s.Touch(ctx, id, time.Now().Add(time.Minute)))
-	require.WithinDuration(t, expires, time.Now().Add(r.TTL(key)), time.Second)
-
-	// the record lives past the expiry it had before the touch.
-	r.FastForward(2 * time.Minute)
-	_, err = s.Load(ctx, id)
+	loaded, err = s.Load(ctx, id)
 	require.NoError(t, err)
+	require.True(t, expires.Equal(loaded.ExpiresAt))
 
 	// a commit on the counter from before the touch is the next commit.
 	next, err := s.Commit(ctx, Commit{
@@ -400,6 +522,12 @@ func TestTouch(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, committed.Counter+1, next.Counter)
+
+	// a touch on a record with no expiry leaves it as no expiry.
+	require.NoError(t, s.Touch(ctx, id, expires))
+	loaded, err = s.Load(ctx, id)
+	require.NoError(t, err)
+	require.True(t, loaded.ExpiresAt.IsZero())
 
 	// a touch on a record that is gone does not create it.
 	require.NoError(t, s.End(ctx, next))
@@ -415,15 +543,18 @@ func TestTouchOpened(t *testing.T) {
 	key := id.kvKey().String()
 
 	// a record with no commit stays at counter 0 with its null state.
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	expires := time.Now().Add(2 * OpenTTL)
 	require.NoError(t, s.Touch(ctx, id, expires))
-	require.WithinDuration(t, expires, time.Now().Add(r.TTL(key)), time.Second)
+	requireTTL(t, r, key, 2*OpenTTL+ExpiredTTL)
 
 	loaded, err := s.Load(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, snap, loaded)
+	require.Equal(t, snap.Counter, loaded.Counter)
+	require.Equal(t, snap.LoopID, loaded.LoopID)
+	require.Nil(t, loaded.State)
+	require.True(t, expires.Equal(loaded.ExpiresAt))
 }
 
 func TestExpiresAt(t *testing.T) {
@@ -431,7 +562,7 @@ func TestExpiresAt(t *testing.T) {
 	s, _ := newStore(t)
 	id := testID()
 
-	snap, err := s.Open(ctx, id, ulid.Make())
+	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now().Add(OpenTTL), snap.ExpiresAt, time.Minute)
 	loaded, err := s.Load(ctx, id)
@@ -453,11 +584,14 @@ func TestExpiresAt(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, c1, loaded)
 
-	// a touch moves the kv expiry and leaves the stored expiry as it is.
-	require.NoError(t, s.Touch(ctx, id, time.Now().Add(2*time.Hour)))
+	// a touch updates the stored expiry in utc.
+	touched := time.Now().Add(2 * time.Hour)
+	require.NoError(t, s.Touch(ctx, id, touched))
 	loaded, err = s.Load(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, c1, loaded)
+	require.True(t, touched.Equal(loaded.ExpiresAt))
+	require.Equal(t, time.UTC, loaded.ExpiresAt.Location())
+	require.Equal(t, c1.Counter, loaded.Counter)
 
 	// a commit with no expiry stores zero.
 	c2, err := s.Commit(ctx, Commit{
@@ -492,7 +626,7 @@ func TestKVIsolation(t *testing.T) {
 	s, _ := newStore(t)
 	id := testID()
 
-	_, err := s.Open(ctx, id, ulid.Make())
+	_, err := s.Open(ctx, id)
 	require.NoError(t, err)
 
 	other := id
@@ -557,24 +691,24 @@ func TestEvaluateKey(t *testing.T) {
 }
 
 func TestNewLoopEvents(t *testing.T) {
-	opener := ulid.Make()
-	tick := NewTickEvent("user-1", opener)
+	loopID := ulid.Make()
+	tick := NewTickEvent("user-1", loopID)
 	require.Equal(t, EventTick, tick.Name)
 	require.Equal(t, map[string]any{
-		"key":       "user-1",
-		"opened_by": opener.String(),
+		"key":     "user-1",
+		"loop_id": loopID.String(),
 	}, tick.Data)
 	_, err := ulid.Parse(tick.ID)
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now(), time.UnixMilli(tick.Timestamp), 5*time.Second)
 	require.True(t, tick.IsInternal())
 
-	wake := NewWakeEvent("user-1", "wake-1", opener)
+	wake := NewWakeEvent("user-1", "wake-1", loopID)
 	require.Equal(t, EventWake, wake.Name)
 	require.Equal(t, map[string]any{
-		"key":       "user-1",
-		"id":        "wake-1",
-		"opened_by": opener.String(),
+		"key":     "user-1",
+		"id":      "wake-1",
+		"loop_id": loopID.String(),
 	}, wake.Data)
 	_, err = ulid.Parse(wake.ID)
 	require.NoError(t, err)
@@ -583,8 +717,8 @@ func TestNewLoopEvents(t *testing.T) {
 	require.True(t, wake.IsInternal())
 
 	// two events for the same key have different ids.
-	require.NotEqual(t, tick.ID, NewTickEvent("user-1", opener).ID)
-	require.NotEqual(t, wake.ID, NewWakeEvent("user-1", "wake-1", opener).ID)
+	require.NotEqual(t, tick.ID, NewTickEvent("user-1", loopID).ID)
+	require.NotEqual(t, wake.ID, NewWakeEvent("user-1", "wake-1", loopID).ID)
 }
 
 func TestInputFromEvent(t *testing.T) {
@@ -593,10 +727,10 @@ func TestInputFromEvent(t *testing.T) {
 		Kind: "loop",
 		Key:  "event.data.id",
 	}
-	opener := ulid.Make()
+	loopID := ulid.Make()
 	// stored is a wake event the way run state returns it, decoded from
 	// JSON.
-	raw, err := json.Marshal(NewWakeEvent("user-1", "wake-1", opener))
+	raw, err := json.Marshal(NewWakeEvent("user-1", "wake-1", loopID))
 	require.NoError(t, err)
 	stored := map[string]any{}
 	require.NoError(t, json.Unmarshal(raw, &stored))
@@ -627,36 +761,36 @@ func TestInputFromEvent(t *testing.T) {
 			wantErr: ErrNoKey,
 		},
 		{
-			name: "tick reads the key and the opener from data",
-			evt:  NewTickEvent("user-1", opener).Map(),
+			name: "tick reads the key and the loop id from data",
+			evt:  NewTickEvent("user-1", loopID).Map(),
 			want: Input{
-				Kind:     InputTick,
-				Key:      "user-1",
-				OpenedBy: opener,
+				Kind:   InputTick,
+				Key:    "user-1",
+				LoopID: loopID,
 			},
 		},
 		{
-			name: "wake reads the key, the id, and the opener from data",
-			evt:  NewWakeEvent("user-1", "wake-1", opener).Map(),
+			name: "wake reads the key, the id, and the loop id from data",
+			evt:  NewWakeEvent("user-1", "wake-1", loopID).Map(),
 			want: Input{
-				Kind:     InputWake,
-				Key:      "user-1",
-				ID:       "wake-1",
-				OpenedBy: opener,
+				Kind:   InputWake,
+				Key:    "user-1",
+				ID:     "wake-1",
+				LoopID: loopID,
 			},
 		},
 		{
 			name: "wake event read back from run state",
 			evt:  stored,
 			want: Input{
-				Kind:     InputWake,
-				Key:      "user-1",
-				ID:       "wake-1",
-				OpenedBy: opener,
+				Kind:   InputWake,
+				Key:    "user-1",
+				ID:     "wake-1",
+				LoopID: loopID,
 			},
 		},
 		{
-			name: "tick without an opener has a zero opener",
+			name: "tick without a loop id has a zero loop id",
 			evt: map[string]any{
 				"name": EventTick,
 				"data": map[string]any{"key": "user-1"},
@@ -667,12 +801,12 @@ func TestInputFromEvent(t *testing.T) {
 			},
 		},
 		{
-			name: "tick with an invalid opener has a zero opener",
+			name: "tick with an invalid loop id has a zero loop id",
 			evt: map[string]any{
 				"name": EventTick,
 				"data": map[string]any{
-					"key":       "user-1",
-					"opened_by": "not-a-run-id",
+					"key":     "user-1",
+					"loop_id": "not-a-loop-id",
 				},
 			},
 			want: Input{

@@ -54,14 +54,14 @@ func (h *loopHarness) commitExpiring(t *testing.T, d time.Duration) loops.Snapsh
 	return snap
 }
 
-// TestLoopRequestTouch covers the touch that every request makes.  the
-// harness redis time moves forward to show which expiry the record has.
+// TestLoopRequestTouch covers the touch that every request makes.
 func TestLoopRequestTouch(t *testing.T) {
 	t.Run("a request moves the expiry and not the counter", func(t *testing.T) {
 		h := newLoopHarness(t)
 		h.req.Function.Loop.IdleTTL = time.Hour
 		committed := h.commitExpiring(t, 2*time.Minute)
 
+		start := time.Now()
 		_, run := h.scheduleRun(t, h.tick(t))
 		loop, replay, err := h.e.loopRequest(h.ctx, run)
 		require.NoError(t, err)
@@ -69,21 +69,17 @@ func TestLoopRequestTouch(t *testing.T) {
 		require.Equal(t, committed.Counter, loop.Version)
 		require.JSONEq(t, `{"n":1}`, string(loop.State))
 
-		// the record is past the expiry of its commit and has not changed.
-		h.mr.FastForward(30 * time.Minute)
+		// the new expiry is the idle ttl plus the longest request after the
+		// request, and the counter and state did not change.
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
-		require.Equal(t, committed, snap)
-
-		// the new expiry is the idle ttl plus the longest request after the
-		// request.  the record is there at the end of the longest request
-		// and gone one idle ttl later.
-		h.mr.FastForward(consts.MaxFunctionTimeout)
-		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-		require.NoError(t, err)
-		h.mr.FastForward(31 * time.Minute)
-		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-		require.ErrorIs(t, err, loops.ErrNotFound)
+		require.Equal(t, committed.Counter, snap.Counter)
+		require.Equal(t, committed.State, snap.State)
+		wantExpiry := start.Add(time.Hour + consts.MaxFunctionTimeout)
+		require.WithinDuration(t, wantExpiry, snap.ExpiresAt, 5*time.Second)
+		require.False(t, snap.IsExpired(start.Add(30*time.Minute)))
+		require.False(t, snap.IsExpired(start.Add(30*time.Minute+consts.MaxFunctionTimeout)))
+		require.True(t, snap.IsExpired(wantExpiry.Add(time.Minute)))
 	})
 
 	t.Run("a request of a run with saved steps moves the expiry", func(t *testing.T) {
@@ -91,15 +87,16 @@ func TestLoopRequestTouch(t *testing.T) {
 		h.req.Function.Loop.IdleTTL = time.Hour
 		committed := h.commitExpiring(t, 2*time.Minute)
 
+		start := time.Now()
 		_, run := h.scheduleRun(t, h.tick(t), "step-1")
 		loop, _, err := h.e.loopRequest(h.ctx, run)
 		require.NoError(t, err)
 		require.Equal(t, committed.Counter, loop.Version)
 
-		h.mr.FastForward(30 * time.Minute)
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
-		require.Equal(t, committed, snap)
+		require.Equal(t, committed.Counter, snap.Counter)
+		require.WithinDuration(t, start.Add(time.Hour+consts.MaxFunctionTimeout), snap.ExpiresAt, 5*time.Second)
 	})
 
 	t.Run("an expiry further out is kept", func(t *testing.T) {
@@ -114,7 +111,6 @@ func TestLoopRequestTouch(t *testing.T) {
 
 		// the touch asks for three hours, the idle ttl plus the longest
 		// request.  the record still has the six hours of its commit.
-		h.mr.FastForward(5 * time.Hour)
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, committed, snap)
@@ -153,21 +149,24 @@ func TestLoopRequestTouch(t *testing.T) {
 		_, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.ErrorIs(t, err, loops.ErrNotFound)
 
+		start := time.Now()
 		loop, _, err := h.e.loopRequest(h.ctx, run)
 		require.NoError(t, err)
 		require.Equal(t, int64(0), loop.Version)
 		require.Nil(t, loop.State)
 
-		h.mr.FastForward(loops.OpenTTL + time.Hour)
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, int64(0), snap.Counter)
-		require.Equal(t, run.md.ID.RunID, snap.OpenedBy)
+		require.NotEqual(t, ulid.ULID{}, snap.LoopID)
+		require.NotEqual(t, run.md.ID.RunID, snap.LoopID)
+		require.WithinDuration(t, start.Add(consts.DefaultLoopIdleTTL+consts.MaxFunctionTimeout), snap.ExpiresAt, 5*time.Second)
 	})
 
 	t.Run("a record another run opened stays at counter 0", func(t *testing.T) {
 		h := newLoopHarness(t)
-		_, first := h.open(t)
+		h.open(t)
+		firstLoopID := h.instanceLoopID(t)
 
 		_, run := h.scheduleRun(t, h.tick(t))
 		loop, _, err := h.e.loopRequest(h.ctx, run)
@@ -176,7 +175,7 @@ func TestLoopRequestTouch(t *testing.T) {
 		require.Nil(t, loop.State)
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
-		require.Equal(t, first.RunID, snap.OpenedBy)
+		require.Equal(t, firstLoopID, snap.LoopID)
 		require.Equal(t, int64(0), snap.Counter)
 	})
 }
@@ -245,10 +244,11 @@ func TestLoopRequestMissingInstance(t *testing.T) {
 			snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 			require.NoError(t, err)
 			require.NoError(t, h.store.End(h.ctx, snap))
-			reopener := ulid.Make()
+			var reopened ulid.ULID
 			if tt.reopen {
-				_, err = h.store.Open(h.ctx, h.loopID("user-1"), reopener)
+				fresh, err := h.store.Open(h.ctx, h.loopID("user-1"))
 				require.NoError(t, err)
+				reopened = fresh.LoopID
 			}
 
 			resp, err := h.execute(t, id)
@@ -259,7 +259,8 @@ func TestLoopRequestMissingInstance(t *testing.T) {
 				require.Equal(t, int64(0), d.seen.Version)
 				snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 				require.NoError(t, err)
-				require.Equal(t, id.RunID, snap.OpenedBy)
+				require.NotEqual(t, ulid.ULID{}, snap.LoopID)
+				require.NotEqual(t, id.RunID, snap.LoopID)
 				return
 			case tt.cancel:
 				require.ErrorIs(t, err, state.ErrFunctionCancelled)
@@ -274,7 +275,7 @@ func TestLoopRequestMissingInstance(t *testing.T) {
 				// the new instance is as the later trigger opened it.
 				snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 				require.NoError(t, err)
-				require.Equal(t, reopener, snap.OpenedBy)
+				require.Equal(t, reopened, snap.LoopID)
 				require.Equal(t, int64(0), snap.Counter)
 				require.Nil(t, snap.LastRunID)
 				return

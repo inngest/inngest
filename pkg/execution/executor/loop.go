@@ -20,6 +20,7 @@ import (
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/util"
+	"github.com/oklog/ulid/v2"
 	"github.com/xhit/go-str2duration/v2"
 )
 
@@ -40,7 +41,7 @@ func setLoopSemaphoreKey(sems []constraintapi.Semaphore, fn inngest.Function, ke
 
 // checkLoopInstance drops a tick or a wake whose instance is gone, before
 // the run is created.  it returns ErrLoopEnded for one.  a tick or a wake
-// names its record by OpenedBy.  a record with a different OpenedBy is a new
+// names its record by LoopID.  a record with a different LoopID is a new
 // instance of the same key, and the input is dropped the same way.  without
 // that check a timer of an ended instance starts a run on the new one.  a
 // trigger is not checked and writes nothing here.  the first request of its
@@ -60,8 +61,27 @@ func (e *executor) checkLoopInstance(ctx context.Context, req execution.Schedule
 	case err != nil:
 		return fmt.Errorf("error loading loop instance: %w", err)
 	}
-	if snap.OpenedBy != in.OpenedBy {
+	if snap.LoopID != in.LoopID {
 		return ErrLoopEnded
+	}
+	if snap.IsExpired(e.now()) {
+		expired, err := e.expireLoopInstance(ctx, snap)
+		if err != nil {
+			return err
+		}
+		if expired {
+			return ErrLoopEnded
+		}
+		snap, err = e.loops.Load(ctx, id)
+		switch {
+		case errors.Is(err, loops.ErrNotFound):
+			return ErrLoopEnded
+		case err != nil:
+			return fmt.Errorf("error reloading loop instance: %w", err)
+		}
+		if snap.LoopID != in.LoopID {
+			return ErrLoopEnded
+		}
 	}
 	return nil
 }
@@ -97,7 +117,7 @@ func loopInput(ctx context.Context, fn inngest.Function, events []json.RawMessag
 // both apply only to a run with no saved steps.  a run with saved steps
 // whose instance is gone fails without retry, since its steps ran against
 // state that no longer exists.  a tick or a wake names its record by
-// OpenedBy.  a record with a different OpenedBy is a new instance of the
+// LoopID.  a record with a different LoopID is a new instance of the
 // same key, and the instance of the input counts as gone.
 //
 // every request moves the expiry to now plus the idle TTL plus
@@ -108,6 +128,14 @@ func loopInput(ctx context.Context, fn inngest.Function, events []json.RawMessag
 // gap between two requests of one run that is shorter than the idle TTL
 // then does not expire the record.  a commit sets the expiry again, so the
 // extra time only stays on a record whose run did not commit.
+//
+// a trigger opens the record with a new LoopID, so a record that a retry
+// of the same run opens after the first one expired shares no data with it.
+// a request on a record at counter 0 enqueues the expiry item of the
+// instance when it is missing.  that includes a record whose opening run
+// stopped before it enqueued the item.  an item that is already queued is
+// left at its time, since the item reads the record again when it runs.
+// the item deletes the expired record without waiting for another run.
 //
 // what the handler of the response needs is set on i.loop.
 func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDKLoopRequest, *state.DriverResponse, error) {
@@ -134,8 +162,8 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 			st = json.RawMessage("null")
 		}
 		i.loop = loopRequestInfo{
-			replay:   true,
-			openedBy: snap.OpenedBy,
+			replay: true,
+			loopID: snap.LoopID,
 		}
 		return nil, loopReplay(fn, state.LoopReturn{
 			State:   st,
@@ -156,7 +184,22 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		}
 		return nil, loopReplay(fn, saved.Return), nil
 	}
-	if found && in.Kind != loops.InputEvent && snap.OpenedBy != in.OpenedBy {
+	if found && snap.IsExpired(e.now()) {
+		expired, err := e.expireLoopInstance(ctx, snap)
+		if err != nil {
+			return nil, nil, err
+		}
+		if expired {
+			found = false
+		} else {
+			snap, err = e.loops.Load(ctx, id)
+			found = err == nil
+			if err != nil && !errors.Is(err, loops.ErrNotFound) {
+				return nil, nil, fmt.Errorf("error reloading loop instance: %w", err)
+			}
+		}
+	}
+	if found && in.Kind != loops.InputEvent && snap.LoopID != in.LoopID {
 		found = false
 	}
 	if !found {
@@ -166,16 +209,26 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		if in.Kind != loops.InputEvent {
 			return nil, nil, fmt.Errorf("%w: run %s", ErrLoopEnded, md.ID.RunID)
 		}
-		snap, err = e.loops.Open(ctx, id, md.ID.RunID)
+		snap, err = e.loops.Open(ctx, id)
 		if err != nil {
 			return nil, nil, fmt.Errorf("error opening loop instance: %w", err)
 		}
 	}
-	if err := e.loops.Touch(ctx, id, e.now().Add(loopIdleTTL(fn)+consts.MaxFunctionTimeout)); err != nil {
+	touchAt := e.now().Add(loopIdleTTL(fn) + consts.MaxFunctionTimeout)
+	if err := e.loops.Touch(ctx, id, touchAt); err != nil {
 		return nil, nil, fmt.Errorf("error moving loop instance expiry: %w", err)
 	}
+	if snap.Counter == 0 {
+		expiresAt := snap.ExpiresAt
+		if !expiresAt.IsZero() && touchAt.After(expiresAt) {
+			expiresAt = touchAt
+		}
+		if err := e.enqueueLoopExpire(ctx, md, id, snap.LoopID, expiresAt); err != nil {
+			return nil, nil, fmt.Errorf("error enqueueing loop expiry: %w", err)
+		}
+	}
 	i.loop = loopRequestInfo{
-		openedBy: snap.OpenedBy,
+		loopID: snap.LoopID,
 	}
 	return &driver.SDKLoopRequest{
 		State:   snap.State,
@@ -196,21 +249,21 @@ type loopRequestInfo struct {
 	// from the saved loop return in place of an SDK request.  the handler
 	// then enqueues no timer and saves nothing.
 	replay bool
-	// openedBy is the OpenedBy of the loop record the request was built
-	// from.  the handler writes it back on commit and saves it with an
-	// end.  it is zero for a replay of a saved return.
-	openedBy domain.RunID
+	// loopID is the LoopID of the loop record the request was built from.
+	// the handler guards commits and ends with it and saves it with an end.
+	// it is zero for a replay of a saved return.
+	loopID ulid.ULID
 	// saved is the saved return a replayed end was built from.
 	saved *savedLoopReturn
 }
 
 // savedLoopReturn is the value a run saves under loops.ReturnStepID before
-// it ends the loop.  OpenedBy and Counter name the record the end is for,
+// it ends the loop.  LoopID and Counter name the record the end is for,
 // so a replayed end deletes that record and no other.
 type savedLoopReturn struct {
-	Return   state.LoopReturn `json:"return"`
-	OpenedBy domain.RunID     `json:"opened_by"`
-	Counter  int64            `json:"counter"`
+	Return  state.LoopReturn `json:"return"`
+	LoopID  ulid.ULID        `json:"loop_id"`
+	Counter int64            `json:"counter"`
 }
 
 // loadLoopReturn reads the return a run saved before it ended the loop.
@@ -357,16 +410,19 @@ func (e *executor) runFunction(ctx context.Context, runCtx execution.RunContext)
 // a return with end saves the return under loops.ReturnStepID in run state,
 // then deletes the instance in one compare and swap on the echoed version
 // and skips the commit.  an instance that is already gone counts as ended.
-// any other return enqueues the wake and the tick first and commits second.
-// both timers name the record by its OpenedBy.  an end does not delete the
-// timers of the instance, and the timer handler drops them when they run.
-// a timer that lands without its commit is harmless, since the timer
-// handler drops an input for an instance that is gone, and the SDK handler
-// receives a wake id its state does not know and ignores it.  an error
-// after the save or the commit retries the attempt, and loopRequest replays
-// the saved or committed return on the retry, so the SDK never sees the
-// same input twice.  a replay enqueues no timer.  a replayed end deletes
-// the record only when it is the one the run saved, by OpenedBy, since a
+// after the delete the executor dequeues the expiry item.  any other
+// return enqueues the wake and the tick, moves the
+// expiry item to the expiry of the commit, and commits last.  a commit can
+// make the instance expire earlier than the time of the item.  both timers
+// name the record by its LoopID.  after an end the timer handler drops any
+// tick or wake still in the queue.  a timer that lands without its commit
+// is harmless.  the timer handler drops an input for an instance that is
+// gone, and the SDK handler ignores an unknown wake id.
+//
+// an error after the save or the commit retries the attempt, and loopRequest
+// replays the saved or committed return on the retry, so the SDK never sees
+// the same input twice.  a replay enqueues no timer.  a replayed end deletes
+// the record only when it is the one the run saved, by LoopID, since a
 // new trigger may have opened a fresh instance since.  a replayed commit
 // is answered by the store with the state the run already committed.
 func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
@@ -387,12 +443,12 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 	}
 	// a RunContext that is not the executor's own run instance has no
 	// request info.  the return is then handled as a first return, and the
-	// opener is read from the record below.
+	// loop id is read from the record below.
 	var info loopRequestInfo
 	if i, ok := runCtx.(*runInstance); ok {
 		info = i.loop
 	}
-	replay, openedBy, saved := info.replay, info.openedBy, info.saved
+	replay, loopID, saved := info.replay, info.loopID, info.saved
 
 	ret, err := gen.LoopReturn()
 	if err != nil {
@@ -428,7 +484,7 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 	id := loops.NewID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Key)
 	output := ret.State
 	if !replay {
-		openedBy, err = e.loopOpenedBy(ctx, id, openedBy)
+		loopID, err = e.resolveLoopID(ctx, id, loopID)
 		if err != nil {
 			return err
 		}
@@ -442,14 +498,15 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			}
 		} else {
 			if err := e.saveLoopReturn(ctx, md.ID, savedLoopReturn{
-				Return:   *ret,
-				OpenedBy: openedBy,
-				Counter:  ret.Version,
+				Return:  *ret,
+				LoopID:  loopID,
+				Counter: ret.Version,
 			}); err != nil {
 				return err
 			}
 			err := e.loops.End(ctx, loops.Snapshot{
 				ID:      id,
+				LoopID:  loopID,
 				Counter: ret.Version,
 			})
 			switch {
@@ -459,24 +516,27 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			case err != nil:
 				return fmt.Errorf("error ending loop instance: %w", err)
 			}
+			if err := e.cleanupEndedLoop(ctx, id, loopID); err != nil {
+				return err
+			}
 		}
 	} else {
 		if ret.Wake != nil && !replay {
-			if err := e.enqueueLoopWake(ctx, *md, id, openedBy, ret.Wake.ID, after); err != nil {
+			if err := e.enqueueLoopWake(ctx, *md, id, loopID, ret.Wake.ID, after); err != nil {
 				return fmt.Errorf("error enqueueing loop wake: %w", err)
 			}
 		}
 		if !replay {
-			if err := e.enqueueLoopTick(ctx, *md, fn, id, openedBy); err != nil {
+			if err := e.enqueueLoopTick(ctx, *md, fn, id, loopID); err != nil {
 				return fmt.Errorf("error enqueueing loop tick: %w", err)
 			}
 		}
 		commit := loops.Commit{
-			ID:       id,
-			RunID:    md.ID.RunID,
-			Counter:  ret.Version,
-			State:    ret.State,
-			OpenedBy: openedBy,
+			ID:      id,
+			RunID:   md.ID.RunID,
+			LoopID:  loopID,
+			Counter: ret.Version,
+			State:   ret.State,
 		}
 		// a wake gets one hour past its time, so a wake at the full TTL that
 		// the queue runs late still finds the instance.
@@ -485,6 +545,11 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			expiry = max(ttl, after+time.Hour)
 		}
 		commit.ExpiresAt = e.now().Add(expiry)
+		if !replay && loopID != (ulid.ULID{}) {
+			if err := e.moveLoopExpire(ctx, *md, id, loopID, commit.ExpiresAt); err != nil {
+				return fmt.Errorf("error moving loop expiry: %w", err)
+			}
+		}
 		snap, err := e.loops.Commit(ctx, commit)
 		switch {
 		case errors.Is(err, loops.ErrConflict):
@@ -525,24 +590,24 @@ func loopIdleTTL(fn inngest.Function) time.Duration {
 	return fn.Loop.IdleTTL
 }
 
-// loopOpenedBy returns the opener of the record a return is for.  a known
-// opener is returned as is.  a zero one, from a RunContext that is not the
+// resolveLoopID returns the loop id of the record a return is for.  a known
+// loop id is returned as is.  a zero one, from a RunContext that is not the
 // executor's own run instance, is read from the record.  the saved return
 // then names the record, so a replayed end can delete it, and the timers
 // name the record, so they are not dropped when they run.  a record that
 // is gone gives zero.
-func (e *executor) loopOpenedBy(ctx context.Context, id loops.ID, openedBy domain.RunID) (domain.RunID, error) {
-	if openedBy != (domain.RunID{}) {
-		return openedBy, nil
+func (e *executor) resolveLoopID(ctx context.Context, id loops.ID, loopID ulid.ULID) (ulid.ULID, error) {
+	if loopID != (ulid.ULID{}) {
+		return loopID, nil
 	}
 	snap, err := e.loops.Load(ctx, id)
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
-		return domain.RunID{}, nil
+		return ulid.ULID{}, nil
 	case err != nil:
-		return domain.RunID{}, fmt.Errorf("error loading loop instance for its opener: %w", err)
+		return ulid.ULID{}, fmt.Errorf("error loading loop instance for its loop id: %w", err)
 	}
-	return snap.OpenedBy, nil
+	return snap.LoopID, nil
 }
 
 // saveLoopReturn writes the return under loops.ReturnStepID in run state.
@@ -567,40 +632,178 @@ func (e *executor) saveLoopReturn(ctx context.Context, id sv2.ID, saved savedLoo
 // end never landed.  the record is read first.  a record that is gone, or
 // that a later trigger created, is left alone.  the saved counter is the
 // compare and swap, so a record that moved since fails the run without
-// retry like a first end.
+// retry like a first end.  a replayed end also dequeues the expiry item,
+// since the first attempt can fail between the delete and the dequeue.
 func (e *executor) endLoopAgain(ctx context.Context, id loops.ID, saved savedLoopReturn) error {
-	if saved.OpenedBy == (domain.RunID{}) {
+	if saved.LoopID == (ulid.ULID{}) {
 		return nil
 	}
 	snap, err := e.loops.Load(ctx, id)
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
-		return nil
+		return e.cleanupEndedLoop(ctx, id, saved.LoopID)
 	case err != nil:
 		return fmt.Errorf("error loading loop instance to end it again: %w", err)
 	}
-	if snap.OpenedBy != saved.OpenedBy {
-		return nil
+	if snap.LoopID != saved.LoopID {
+		return e.cleanupEndedLoop(ctx, id, saved.LoopID)
 	}
 	err = e.loops.End(ctx, loops.Snapshot{
 		ID:      id,
+		LoopID:  saved.LoopID,
 		Counter: saved.Counter,
 	})
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
-		return nil
 	case errors.Is(err, loops.ErrConflict):
 		return loopInvalid(fmt.Sprintf("loop state moved under the run, version %d is stale", saved.Counter))
 	case err != nil:
 		return fmt.Errorf("error ending loop instance again: %w", err)
 	}
+	return e.cleanupEndedLoop(ctx, id, saved.LoopID)
+}
+
+// noLoopIdempotency disables queue idempotency for loop timer and expiry
+// items so completed items do not block a later enqueue with the same job id.
+var noLoopIdempotency = time.Duration(0)
+
+// resolveLoopShard uses the system queue shard when kind is set.  a wake
+// uses the function's shard.
+func (e *executor) resolveLoopShard(ctx context.Context, id loops.ID, kind *string) (queue.Scope, queue.QueueShard, error) {
+	scope := queue.Scope{
+		IsSystem:   kind != nil,
+		AccountID:  id.Tenant.AccountID(),
+		EnvID:      id.Tenant.EnvID(),
+		FunctionID: id.FunctionID,
+	}
+	shard, err := e.shards.Resolve(ctx, scope, kind)
+	if err != nil {
+		return queue.Scope{}, nil, err
+	}
+	return scope, shard, nil
+}
+
+// cleanupEndedLoop dequeues the expiry item.  if the item is running,
+// its next check is dropped when it tries to requeue.
+func (e *executor) cleanupEndedLoop(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
+	if loopID == (ulid.ULID{}) {
+		return nil
+	}
+	if e.shards == nil {
+		return nil
+	}
+	kind := queue.KindLoopExpire
+	_, shard, err := e.resolveLoopShard(ctx, id, &kind)
+	if err != nil {
+		return fmt.Errorf("error resolving shard for loop expiry: %w", err)
+	}
+	err = shard.DequeueByJobID(ctx, queue.HashID(ctx, loopExpireJobID(loopID)))
+	if err != nil && !errors.Is(err, queue.ErrQueueItemNotFound) {
+		return fmt.Errorf("error dequeueing loop expiry: %w", err)
+	}
 	return nil
 }
 
+// expireLoopInstance deletes an expired record when its loop id, counter,
+// and expiry match snap, then dequeues its expiry item.  it returns false
+// when a touch, a commit, or a new open changed the record first.
+func (e *executor) expireLoopInstance(ctx context.Context, snap loops.Snapshot) (bool, error) {
+	err := e.loops.Expire(ctx, snap, e.now())
+	switch {
+	case errors.Is(err, loops.ErrNotFound):
+	case errors.Is(err, loops.ErrConflict):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("error expiring loop instance: %w", err)
+	}
+	if err := e.cleanupEndedLoop(ctx, snap.ID, snap.LoopID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// loopExpireMargin is how long after the expiry of a loop record its expiry
+// item runs.  the hosts that write the expiry and the host that runs the
+// item can have clocks that differ a little.
+const loopExpireMargin = time.Minute
+
+// loopExpireErrorDelay is how long an expiry item waits after an error
+// before it checks again.  the error does not use an attempt, because one
+// item checks for the whole life of its instance and the queue drops an item
+// with no attempts left.
+const loopExpireErrorDelay = 5 * time.Minute
+
+// errLoopNotExpired makes the queue run an expiry item again later.
+var errLoopNotExpired = errors.New("loop instance has not expired")
+
+// handleLoopExpire deletes a matching expired record.  a matching record
+// with a future deadline requeues the item without using an attempt.
+func (e *executor) handleLoopExpire(ctx context.Context, item queue.Item) error {
+	payload, ok := item.Payload.(queue.PayloadLoop)
+	if !ok {
+		return queue.NeverRetryError(fmt.Errorf("unexpected loop expiry payload: %T", item.Payload))
+	}
+	if e.loops == nil {
+		return queue.NeverRetryError(ErrNoLoopStore)
+	}
+	id := loops.NewID(domain.NewTenant(item.Identifier.AccountID, item.Identifier.WorkspaceID), item.Identifier.WorkflowID, payload.Key)
+	at, err := e.checkLoopExpire(ctx, id, payload.LoopID)
+	if err != nil {
+		e.log.Warn("error checking loop expiry, checking again later",
+			"error", err,
+			"fn_id", item.Identifier.WorkflowID,
+			"loop_id", payload.LoopID,
+		)
+		retry := e.now().Add(loopExpireErrorDelay)
+		return queue.RetryAtError(queue.AlwaysRetryError(err), &retry)
+	}
+	if at == nil {
+		return nil
+	}
+	return queue.RetryAtError(queue.AlwaysRetryError(errLoopNotExpired), at)
+}
+
+// checkLoopExpire uses the stored deadline because a touch or commit can
+// move it after enqueue.  it returns the time to check again when the
+// matching record has a future deadline.
+func (e *executor) checkLoopExpire(ctx context.Context, id loops.ID, loopID ulid.ULID) (*time.Time, error) {
+	for range 2 {
+		snap, err := e.loops.Load(ctx, id)
+		switch {
+		case errors.Is(err, loops.ErrNotFound):
+			return nil, nil
+		case err != nil:
+			return nil, fmt.Errorf("error loading loop instance to check its expiry: %w", err)
+		}
+		if snap.LoopID != loopID {
+			return nil, nil
+		}
+		if snap.ExpiresAt.IsZero() {
+			return nil, nil
+		}
+		now := e.now()
+		if !snap.IsExpired(now) {
+			at := snap.ExpiresAt.Add(loopExpireMargin)
+			return &at, nil
+		}
+		err = e.loops.Expire(ctx, snap, now)
+		switch {
+		case err == nil, errors.Is(err, loops.ErrNotFound):
+			return nil, nil
+		case !errors.Is(err, loops.ErrConflict):
+			return nil, fmt.Errorf("error expiring loop instance: %w", err)
+		}
+		// a touch or a commit changed the record after the load.  the next
+		// pass reads it again.
+	}
+	at := e.now().Add(loopExpireMargin)
+	return &at, nil
+}
+
 // enqueueLoopWake puts one KindLoopWake item on the function's partition at
-// now plus after.  the job id is wake:<instance>:<opener>:<wake id>, so a
-// later return with the same wake id moves that item instead of adding one.
-// a new instance of the same key has another opener, so its wake does not
+// now plus after.  the job id is wake:<loop_id>:<wake id>, so a later
+// return with the same wake id moves that item instead of adding one.
+// a new instance of the same key has another loop id, so its wake does not
 // move the item of an ended instance.  the item has no run id, no
 // semaphore, no concurrency key, and no idempotency period, so a wake id
 // can be used again once its item ran.  an item that is leased right now is
@@ -608,28 +811,22 @@ func (e *executor) endLoopAgain(ctx context.Context, id loops.ID, saved savedLoo
 // requeue happens before the commit, so a commit conflict after it leaves
 // the moved item at its new time.  the wake then runs at the time the
 // losing run asked for, and the SDK sees a wake id its state may not know.
-func (e *executor) enqueueLoopWake(ctx context.Context, md sv2.Metadata, id loops.ID, openedBy domain.RunID, wakeID string, after time.Duration) error {
+func (e *executor) enqueueLoopWake(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, wakeID string, after time.Duration) error {
 	if e.shards == nil {
 		return fmt.Errorf("executor has no shard registry")
 	}
-	jobID := loopTimerJobID(id, openedBy, loops.InputWake, wakeID)
+	jobID := loopTimerJobID(loopID, loops.InputWake, wakeID)
 	at := e.now().Add(after)
-	item := loopTimerItem(md, id, openedBy, jobID, queue.KindLoopWake, loops.InputWake, wakeID)
-	noIdempotency := time.Duration(0)
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopWake, loops.InputWake, wakeID)
 	opts := queue.EnqueueOpts{
-		IdempotencyPeriod: &noIdempotency,
+		IdempotencyPeriod: &noLoopIdempotency,
 	}
 	err := e.queue.Enqueue(ctx, item, at, opts)
 	if !errors.Is(err, queue.ErrQueueItemExists) {
 		return err
 	}
 
-	scope := queue.Scope{
-		AccountID:  md.ID.Tenant.AccountID,
-		EnvID:      md.ID.Tenant.EnvID,
-		FunctionID: md.ID.FunctionID,
-	}
-	shard, err := e.shards.Resolve(ctx, scope, nil)
+	scope, shard, err := e.resolveLoopShard(ctx, id, nil)
 	if err != nil {
 		return fmt.Errorf("error resolving shard for loop wake: %w", err)
 	}
@@ -648,22 +845,68 @@ func (e *executor) enqueueLoopWake(ctx context.Context, md sv2.Metadata, id loop
 }
 
 // enqueueLoopTick puts one KindLoopTick item on the function's partition at
-// now plus the function's tick.  the job id is tick:<instance>:<opener>, so
-// a pending tick is kept and a second one is not added.  a pending tick of
-// an ended instance has another opener and does not stop the tick of a new
-// instance of the same key.  a function without a tick enqueues nothing.
-func (e *executor) enqueueLoopTick(ctx context.Context, md sv2.Metadata, fn inngest.Function, id loops.ID, openedBy domain.RunID) error {
+// now plus the function's tick.  the job id is tick:<loop_id>, so a pending
+// tick is kept and a second one is not added.  a pending tick of an ended
+// instance has another loop id and does not stop the tick of a new instance
+// of the same key.  a function without a tick enqueues nothing.
+func (e *executor) enqueueLoopTick(ctx context.Context, md sv2.Metadata, fn inngest.Function, id loops.ID, loopID ulid.ULID) error {
 	if fn.Loop == nil || fn.Loop.Tick <= 0 {
 		return nil
 	}
-	jobID := loopTimerJobID(id, openedBy, loops.InputTick, "")
+	jobID := loopTimerJobID(loopID, loops.InputTick, "")
 	at := e.now().Add(fn.Loop.Tick)
-	item := loopTimerItem(md, id, openedBy, jobID, queue.KindLoopTick, loops.InputTick, "")
-	noIdempotency := time.Duration(0)
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopTick, loops.InputTick, "")
 	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{
-		IdempotencyPeriod: &noIdempotency,
+		IdempotencyPeriod: &noLoopIdempotency,
 	})
 	if errors.Is(err, queue.ErrQueueItemExists) {
+		return nil
+	}
+	return err
+}
+
+// enqueueLoopExpire puts the expiry item on a system queue so cleanup runs
+// when the function is paused.  an item that is already queued keeps its
+// time, and a finished item does not block a later enqueue.
+func (e *executor) enqueueLoopExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, expiresAt time.Time) error {
+	if loopID == (ulid.ULID{}) || expiresAt.IsZero() {
+		return nil
+	}
+	jobID := loopExpireJobID(loopID)
+	kind := queue.KindLoopExpire
+	item := loopTimerItem(md, id, loopID, jobID, kind, "", "")
+	item.QueueName = &kind
+	err := e.queue.Enqueue(ctx, item, expiresAt.Add(loopExpireMargin), queue.EnqueueOpts{
+		IdempotencyPeriod: &noLoopIdempotency,
+	})
+	if errors.Is(err, queue.ErrQueueItemExists) {
+		return nil
+	}
+	return err
+}
+
+// moveLoopExpire moves the expiry item of the instance with loopID to one
+// margin past expiresAt, and enqueues it when it is missing.  a leased item
+// is left as it is and queues itself again for the expiry it read.  when
+// that read came before a commit, the cleanup of an instance that then goes
+// idle runs up to consts.MaxFunctionTimeout late.
+func (e *executor) moveLoopExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, expiresAt time.Time) error {
+	if loopID == (ulid.ULID{}) || expiresAt.IsZero() {
+		return nil
+	}
+	if e.shards == nil {
+		return e.enqueueLoopExpire(ctx, md, id, loopID, expiresAt)
+	}
+	kind := queue.KindLoopExpire
+	_, shard, err := e.resolveLoopShard(ctx, id, &kind)
+	if err != nil {
+		return fmt.Errorf("error resolving shard for loop expiry: %w", err)
+	}
+	err = shard.RequeueByJobID(ctx, loopExpireJobID(loopID), expiresAt.Add(loopExpireMargin))
+	switch {
+	case errors.Is(err, queue.ErrQueueItemNotFound):
+		return e.enqueueLoopExpire(ctx, md, id, loopID, expiresAt)
+	case errors.Is(err, queue.ErrQueueItemAlreadyLeased):
 		return nil
 	}
 	return err
@@ -673,7 +916,7 @@ func (e *executor) enqueueLoopTick(ctx context.Context, md sv2.Metadata, fn inng
 // failed or cancelled, so the instance keeps going.  a completed run
 // enqueued its tick in the LoopReturn handler.  the function and the loop
 // record are loaded here, since the run stores nothing about the loop beyond
-// its semaphore.  the tick names the record by its OpenedBy.  a record that
+// its semaphore.  the tick names the record by its LoopID.  a record that
 // is gone gets no tick, and a tick or a wake run of an ended instance
 // enqueues no tick for a new instance of the same key.  the run is already
 // final, so an error is logged and not returned.
@@ -721,10 +964,13 @@ func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, stat
 		)
 		return
 	}
-	if in.Kind != loops.InputEvent && snap.OpenedBy != in.OpenedBy {
+	if snap.IsExpired(e.now()) {
 		return
 	}
-	if err := e.enqueueLoopTick(ctx, md, fn, id, snap.OpenedBy); err != nil {
+	if in.Kind != loops.InputEvent && snap.LoopID != in.LoopID {
+		return
+	}
+	if err := e.enqueueLoopTick(ctx, md, fn, id, snap.LoopID); err != nil {
 		e.log.Error("error enqueueing loop tick after a finished run",
 			"error", err,
 			"run_id", md.ID.RunID,
@@ -733,23 +979,28 @@ func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, stat
 }
 
 // loopTimerJobID returns the queue job id of the tick item or the wake
-// item of an instance.  the instance id is the same for every record of
-// one key, so the id also has the OpenedBy of the record.  without it the
+// item of an instance.  each lifecycle of a key has its own LoopID, so the
 // timers of an ended instance and of a new instance of the same key are
-// one queue item.
-func loopTimerJobID(id loops.ID, openedBy domain.RunID, kind string, wakeID string) string {
+// distinct queue items.
+func loopTimerJobID(loopID ulid.ULID, kind string, wakeID string) string {
 	if kind == loops.InputWake {
-		return fmt.Sprintf("wake:%s:%s:%s", id.InstanceID(), openedBy, wakeID)
+		return fmt.Sprintf("wake:%s:%s", loopID, wakeID)
 	}
-	return fmt.Sprintf("tick:%s:%s", id.InstanceID(), openedBy)
+	return fmt.Sprintf("tick:%s", loopID)
 }
 
-// loopTimerItem builds the queue item for a tick or a wake.  the item has
-// the function, account, env, and app ids and no run id, no semaphore, and
-// no concurrency key.  the run is created when the item is handled.  the
-// payload has the OpenedBy of the record, which the handler compares with
-// the record in the store.
-func loopTimerItem(md sv2.Metadata, id loops.ID, openedBy domain.RunID, jobID string, kind string, input string, inputID string) queue.Item {
+// loopExpireJobID returns the queue job id of the expiry item of the
+// instance with loopID.  each record of a key has its own item.
+func loopExpireJobID(loopID ulid.ULID) string {
+	return fmt.Sprintf("expire:%s", loopID)
+}
+
+// loopTimerItem builds the queue item for a tick, a wake, or an expiry.  the
+// item has the function, account, env, and app ids and no run id, no
+// semaphore, and no concurrency key.  a tick or a wake creates its run when
+// the item is handled.  the payload has the LoopID of the record, which
+// the handler compares with the record in the store.
+func loopTimerItem(md sv2.Metadata, id loops.ID, loopID ulid.ULID, jobID string, kind string, input string, inputID string) queue.Item {
 	maxAttempts := consts.MaxRetries + 1
 	return queue.Item{
 		JobID:       &jobID,
@@ -764,10 +1015,10 @@ func loopTimerItem(md sv2.Metadata, id loops.ID, openedBy domain.RunID, jobID st
 		Attempt:     0,
 		MaxAttempts: &maxAttempts,
 		Payload: queue.PayloadLoop{
-			Key:      id.Key,
-			Kind:     input,
-			ID:       inputID,
-			OpenedBy: openedBy,
+			Key:    id.Key,
+			Kind:   input,
+			ID:     inputID,
+			LoopID: loopID,
 		},
 	}
 }

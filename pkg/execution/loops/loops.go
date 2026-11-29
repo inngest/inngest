@@ -27,9 +27,14 @@ const (
 	// namespaces allow only letters, digits, '-', and '_'.
 	Namespace = "loops"
 
-	// OpenTTL is how long a record that was created by Open and never
-	// committed stays in the store.
+	// OpenTTL is the default initial expiry for a loop record.
 	OpenTTL = 24 * time.Hour
+
+	// ExpiredTTL is how long the kv entry of a record stays after its
+	// ExpiresAt.  the expiry item or the next run of the key deletes an
+	// expired record before then.  a record that neither deletes, for
+	// example one whose expiry item was lost, is still removed.
+	ExpiredTTL = 7 * 24 * time.Hour
 
 	// ReturnStepID is the step id under which a run saves its LoopReturn
 	// with end set, before the instance is deleted.  the instance record is
@@ -50,7 +55,7 @@ const (
 )
 
 // internal event names that start a tick run and a wake run.  the event
-// data contains the loop key and the opener of the loop record, and for a
+// data contains the loop key and the loop id of the record, and for a
 // wake the wake id.
 const (
 	EventTick = "inngest/loop.tick"
@@ -64,32 +69,32 @@ type Input struct {
 	Kind string
 	Key  LoopKey
 	ID   string
-	// OpenedBy is the OpenedBy of the record a tick or a wake was enqueued
+	// LoopID is the LoopID of the record a tick or a wake was enqueued
 	// for.  the executor drops the input when the record in the store has
-	// another opener.  without it a timer of an ended instance is delivered
+	// another loop id.  without it a timer of an ended instance is delivered
 	// to a new instance of the same key.  it is zero for a trigger.
-	OpenedBy domain.RunID
+	LoopID ulid.ULID
 }
 
-// NewTickEvent returns the event that starts a tick run for key.  openedBy
-// is the OpenedBy of the record the tick was enqueued for.  the event id is
+// NewTickEvent returns the event that starts a tick run for key.  loopID
+// is the LoopID of the record the tick was enqueued for.  the event id is
 // random and the timestamp is now, the time the input is handled.
-func NewTickEvent(key LoopKey, openedBy domain.RunID) event.Event {
+func NewTickEvent(key LoopKey, loopID ulid.ULID) event.Event {
 	return newLoopEvent(EventTick, map[string]any{
-		"key":       key,
-		"opened_by": openedBy.String(),
+		"key":     key,
+		"loop_id": loopID.String(),
 	})
 }
 
 // NewWakeEvent returns the event that starts a wake run for key with the
-// wake id.  openedBy is the OpenedBy of the record the wake was enqueued
+// wake id.  loopID is the LoopID of the record the wake was enqueued
 // for.  the event id is random and the timestamp is now, the time the
 // input is handled.
-func NewWakeEvent(key LoopKey, wakeID string, openedBy domain.RunID) event.Event {
+func NewWakeEvent(key LoopKey, wakeID string, loopID ulid.ULID) event.Event {
 	return newLoopEvent(EventWake, map[string]any{
-		"key":       key,
-		"id":        wakeID,
-		"opened_by": openedBy.String(),
+		"key":     key,
+		"id":      wakeID,
+		"loop_id": loopID.String(),
 	})
 }
 
@@ -103,11 +108,11 @@ func newLoopEvent(name string, data map[string]any) event.Event {
 }
 
 // InputFromEvent derives the input from the event map of a run's first
-// event.  a tick event and a wake event carry the key, the opener, and the
+// event.  a tick event and a wake event carry the key, the loop id, and the
 // wake id in their data.  any other event is a trigger, and the key comes
 // from the loop key expression.  a tick or a wake event with no valid
-// opener gives a zero OpenedBy.  every record has the id of the run that
-// opened it, so that input matches no record and the executor drops it.
+// loop id gives a zero LoopID.  every record has a non-zero loop id, so
+// that input matches no record and the executor drops it.
 func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) (Input, error) {
 	name, _ := evt["name"].(string)
 	switch name {
@@ -132,9 +137,9 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 		Kind: InputTick,
 		Key:  key,
 	}
-	if s, _ := data["opened_by"].(string); s != "" {
-		if openedBy, err := ulid.Parse(s); err == nil {
-			in.OpenedBy = openedBy
+	if s, _ := data["loop_id"].(string); s != "" {
+		if loopID, err := ulid.Parse(s); err == nil {
+			in.LoopID = loopID
 		}
 	}
 	if name == EventWake {
@@ -201,8 +206,7 @@ type ID struct {
 }
 
 // InstanceID returns uuid5(FunctionID, Key).  two loops in one env keyed by
-// the same value get different ids.  the same id names the instance's
-// pauses, so loop.end can delete them by it.
+// the same value get different ids.
 func (id ID) InstanceID() uuid.UUID {
 	return uuid.NewSHA1(id.FunctionID, []byte(id.Key))
 }
@@ -220,12 +224,12 @@ func (id ID) kvKey() kv.Key {
 
 type Snapshot struct {
 	ID ID
-	// OpenedBy is the run that created the record.  an end that is replayed
-	// after a crash compares it with the value it saved, so a record that a
-	// later trigger created is left alone.  a tick item and a wake item have
-	// it too, so a timer of an ended instance is not delivered to a record
-	// that a later trigger created.
-	OpenedBy domain.RunID
+	// LoopID is the unique id that Open gave this instance.  each Open of a
+	// key generates a new id, so it names one lifecycle of the key.  an end
+	// that is replayed after a crash compares it with the value it saved, so
+	// a record that a later trigger created is left alone.  a tick item, a
+	// wake item, and an expiry item have it too.
+	LoopID ulid.ULID
 	// State is the marshalled state for the loop.  the state is one kv
 	// entry.  it is nil until the first commit.
 	State     json.RawMessage
@@ -235,12 +239,17 @@ type Snapshot struct {
 	// at 0.
 	Counter int64
 	// UpdatedAt is when the last Open or Commit wrote the record.  a Touch
-	// does not write the record and does not change it.
+	// does not change it.
 	UpdatedAt time.Time
-	// ExpiresAt is the expiry that the last Open or Commit set.  zero means
-	// no expiry.  a Touch can move the real expiry of the record later and
-	// does not change this value.
+	// ExpiresAt is when the instance expires.  zero means no expiry.  Open
+	// and Commit set it, and a Touch moves it later.  a record past it is
+	// expired even though it is still in the store.
 	ExpiresAt time.Time
+}
+
+// IsExpired reports whether the snapshot has an expiry at or before now.
+func (s Snapshot) IsExpired(now time.Time) bool {
+	return !s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now)
 }
 
 // Commit represents a commit to the loops state, which happens at the end of a function
@@ -248,16 +257,16 @@ type Snapshot struct {
 type Commit struct {
 	ID    ID
 	RunID domain.RunID
+	// LoopID is the LoopID of the snapshot the run loaded.  when non-zero,
+	// the commit fails with ErrConflict if the stored record has a different
+	// LoopID.
+	LoopID ulid.ULID
 	// Counter is the Counter of the snapshot the run loaded.  the commit
 	// happens only when the store is still at it.
 	Counter int64
 	// State is the new state.  nil leaves the state unchanged.  for empty
 	// state write the JSON object "{}".
 	State json.RawMessage
-	// ExpiresAt is when the store drops the instance.  zero means never.
+	// ExpiresAt sets the instance's expiry deadline.  zero clears the deadline.
 	ExpiresAt time.Time
-	// OpenedBy is the OpenedBy of the snapshot the run loaded.  the kv
-	// entry stores the whole record, so the commit writes it back.  zero
-	// makes the commit read it from the record first.
-	OpenedBy domain.RunID
 }

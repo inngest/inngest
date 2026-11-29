@@ -274,6 +274,8 @@ func (s *Service) Run(ctx context.Context) error {
 			err = s.handleJobPromote(ctx, item)
 		case queue.KindLoopTick, queue.KindLoopWake:
 			err = s.handleLoopInput(ctx, item)
+		case queue.KindLoopExpire:
+			err = s.handleLoopExpire(ctx, item)
 		default:
 			err = fmt.Errorf("unknown payload type: %T", item.Payload)
 		}
@@ -1160,12 +1162,12 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 }
 
 // handleLoopInput starts one run for a tick or a wake item.  the run's
-// first event is the tick or wake event, which carries the key, the opener
+// first event is the tick or wake event, which carries the key, the loop id
 // of the loop record, and the wake id, so the executor derives the input
 // from it like any other run.  the event is published to the event stream
 // the way a cron event is, so the dashboard shows it as the run's trigger.
 // an ended instance, a missing function, and a function that is no longer a
-// loop all drop the item.  an item whose opener is not the opener of the
+// loop all drop the item.  an item whose loop id is not the loop id of the
 // record in the store counts as one for an ended instance.  a skipped wake
 // is dropped.  a tick that is skipped, or that fails on its last attempt,
 // runs again one tick interval later.
@@ -1206,9 +1208,9 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 	var evt event.Event
 	switch payload.Kind {
 	case loops.InputTick:
-		evt = loops.NewTickEvent(payload.Key, payload.OpenedBy)
+		evt = loops.NewTickEvent(payload.Key, payload.LoopID)
 	case loops.InputWake:
-		evt = loops.NewWakeEvent(payload.Key, payload.ID, payload.OpenedBy)
+		evt = loops.NewWakeEvent(payload.Key, payload.ID, payload.LoopID)
 	default:
 		return queue.NeverRetryError(fmt.Errorf("unexpected loop input kind %q", payload.Kind))
 	}
@@ -1273,6 +1275,16 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 		}(context.WithoutCancel(ctx))
 	}
 	return nil
+}
+
+// handleLoopExpire hands the expiry item to the executor that owns the loop
+// store.
+func (s *Service) handleLoopExpire(ctx context.Context, item queue.Item) error {
+	e, ok := s.exec.(*executor)
+	if !ok {
+		return fmt.Errorf("executor %T cannot handle loop expiry items", s.exec)
+	}
+	return e.handleLoopExpire(ctx, item)
 }
 
 // requeueLoopTick returns the error that makes the queue run the same tick

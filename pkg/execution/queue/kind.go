@@ -21,4 +21,5 @@ const (
 	KindLatencyTrack    = "ltc"               // latency tracking canary job
 	KindLoopWake        = "loop-wake"         // a loop wake timer.  the payload is PayloadLoop.
 	KindLoopTick        = "loop-tick"         // a loop tick timer.  the payload is PayloadLoop.
+	KindLoopExpire      = "loop-expire"       // expires and cleans up a loop instance.  the payload is PayloadLoop.
 )
