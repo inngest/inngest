@@ -59,6 +59,11 @@ const (
 	// contain.  an event that takes the inbox past it is dropped.
 	MaxLoopInboxSize = 4 * 1024 * 1024
 
+	// MaxLoopSubscriptions is the most inboxes one loop instance can subscribe
+	// to.  every run copies the unread events of each inbox into its state, so
+	// this many full inboxes use 20MB of the 32MB default state limit.
+	MaxLoopSubscriptions = 5
+
 	// MinLoopIdleTTL is the shortest idle_ttl a loop can sync with.
 	MinLoopIdleTTL = 5 * time.Minute
 

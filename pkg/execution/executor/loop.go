@@ -506,6 +506,11 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			return err
 		}
 	}
+	if !replay && !ret.End {
+		if err := e.checkLoopSubscriptionCount(ctx, id.Tenant, loopID, ret.Subscribe); err != nil {
+			return err
+		}
+	}
 	if ret.End {
 		if replay {
 			if saved != nil {
@@ -1216,6 +1221,30 @@ func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe) error {
 		if errors.Is(err, expressions.ErrCompileFailed) {
 			return loopInvalid(fmt.Sprintf("loop subscription %q has an invalid if expression: %s", sub.ID, err))
 		}
+	}
+	return nil
+}
+
+// checkLoopSubscriptionCount fails the run without retry when the new
+// subscriptions take the instance with loopID past consts.MaxLoopSubscriptions
+// inboxes.  it reads the subscription index and writes nothing.
+func (e *executor) checkLoopSubscriptionCount(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, subs []state.LoopSubscribe) error {
+	if len(subs) == 0 || e.loopInbox == nil || loopID == (ulid.ULID{}) {
+		return nil
+	}
+	names, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	inboxes := make(map[string]struct{}, len(names)+len(subs))
+	for _, name := range names {
+		inboxes[name] = struct{}{}
+	}
+	for _, sub := range subs {
+		inboxes[sub.ID] = struct{}{}
+	}
+	if len(inboxes) > consts.MaxLoopSubscriptions {
+		return loopInvalid(fmt.Sprintf("loop subscribes to %d inboxes, the limit is %d", len(inboxes), consts.MaxLoopSubscriptions))
 	}
 	return nil
 }

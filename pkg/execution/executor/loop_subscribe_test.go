@@ -402,3 +402,57 @@ func TestLoopInboxArrival(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, consts.MaxLoopInboxEvents)
 }
+
+func TestLoopSubscriptionLimit(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+
+	// subscribe returns a run that subscribes to n new inboxes and to the
+	// test inbox again.
+	subscribe := func(n int) *loopInboxDriver {
+		subs := []state.LoopSubscribe{
+			{
+				ID:    testInbox,
+				Event: testInboxEvent,
+				If:    testInboxIf,
+			},
+		}
+		for i := range n {
+			subs = append(subs, state.LoopSubscribe{
+				ID:    fmt.Sprintf("extra-%d", i),
+				Event: "app/extra",
+			})
+		}
+		return &loopInboxDriver{
+			calls: [][]*state.GeneratorOpcode{
+				{
+					loopReturnOp(t, state.LoopReturn{
+						State:     json.RawMessage(`{"n":2}`),
+						Subscribe: subs,
+					}),
+				},
+			},
+		}
+	}
+	names := func() []string {
+		names, err := h.e.loopInbox.Subscriptions(h.ctx, h.loopID("user-1").Tenant, loopID)
+		require.NoError(t, err)
+		return names
+	}
+
+	// one inbox and five new ones are past the limit.  the run fails and
+	// nothing is written.
+	id, resp, err := h.runInbox(t, subscribe(consts.MaxLoopSubscriptions), h.tick(t))
+	h.requireLoopFailed(t, id, resp, err, "loop subscribes to 6 inboxes, the limit is 5")
+	require.Equal(t, []string{testInbox}, names())
+	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	require.NoError(t, err)
+	require.Equal(t, int64(1), snap.Counter)
+
+	// the inbox that exists counts once, so four new ones reach the limit.
+	_, resp, err = h.runInbox(t, subscribe(consts.MaxLoopSubscriptions-1), h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+	require.Len(t, names(), consts.MaxLoopSubscriptions)
+}
