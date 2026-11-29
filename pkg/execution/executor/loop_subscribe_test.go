@@ -350,7 +350,7 @@ func TestLoopInboxRead(t *testing.T) {
 	require.Equal(t, wantMeta, d.inboxes[1])
 	h.requireRunGone(t, id)
 
-	// Finalize deletes the per-run snapshot along with run state.
+	// the LoopReturn handler deletes the snapshot of a run that completes.
 	_, err = h.e.loopInbox.LoadSnapshot(h.ctx, tenant, id.RunID)
 	require.ErrorIs(t, err, loops.ErrNotFound)
 
@@ -773,4 +773,40 @@ func TestLoopResubscribeNewPauseID(t *testing.T) {
 	require.Equal(t, testInboxIf, *pause.Expression)
 	_, err = h.pauseOf(first)
 	require.ErrorIs(t, err, state.ErrPauseNotFound)
+}
+
+// TestLoopInboxSnapshotDeletedOnFailure checks that a loop run that fails
+// deletes its inbox snapshot when it finishes.
+func TestLoopInboxSnapshotDeletedOnFailure(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+	h.pushOrder(t, loopID, 1)
+
+	// the run saves a snapshot on its request, then fails, since a
+	// subscription without an event is invalid.
+	d := &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":2}`),
+					Subscribe: []state.LoopSubscribe{
+						{
+							ID: "no-event",
+						},
+					},
+				}),
+			},
+		},
+	}
+	id, resp, err := h.runInbox(t, d, h.tick(t))
+	h.requireLoopFailed(t, id, resp, err, "has no event")
+	require.Equal(t, map[string]driver.SDKLoopInbox{
+		testInbox: {
+			Count: 1,
+		},
+	}, d.inboxes[0])
+
+	_, err = h.e.loopInbox.LoadSnapshot(h.ctx, h.loopID("user-1").Tenant, id.RunID)
+	require.ErrorIs(t, err, loops.ErrNotFound)
 }

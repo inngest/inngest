@@ -178,13 +178,13 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 	})
 }
 
-// failingStateManager fails every Load with err.
+// failingStateManager fails every Metadata call with err.
 type failingStateManager struct {
 	state.Manager
 	err error
 }
 
-func (m failingStateManager) Load(context.Context, uuid.UUID, ulid.ULID) (state.State, error) {
+func (m failingStateManager) Metadata(context.Context, uuid.UUID, ulid.ULID) (*state.Metadata, error) {
 	return nil, m.err
 }
 

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/consts"
-	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
@@ -181,17 +180,6 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 			"error", err,
 			"run_id", opts.Metadata.ID.RunID,
 		)
-	}
-
-	if e.loopInbox != nil && len(opts.Metadata.Config.Semaphores) > 0 {
-		tenant := domain.NewTenant(opts.Metadata.ID.Tenant.AccountID, opts.Metadata.ID.Tenant.EnvID)
-		if snapErr := e.loopInbox.DeleteSnapshot(ctx, tenant, opts.Metadata.ID.RunID); snapErr != nil {
-			l.Error(
-				"error deleting loop inbox snapshot in finalize",
-				"error", snapErr,
-				"run_id", opts.Metadata.ID.RunID,
-			)
-		}
 	}
 
 	metricTags := e.finalizeMetricTags(ctx, status, opts)

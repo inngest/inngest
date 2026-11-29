@@ -620,7 +620,25 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			}
 		}
 	}
+	e.deleteLoopInboxSnapshot(ctx, md.ID)
 	return e.handleGeneratorFunctionFinished(ctx, runCtx, done, edge)
+}
+
+// deleteLoopInboxSnapshot deletes the inbox snapshot of a loop run that is
+// finished.  no request of the run reads it again.  a retry after the delete
+// replays the return and does not call the SDK.  an error is logged, and the
+// snapshot expires after loops.InboxTTL.
+func (e *executor) deleteLoopInboxSnapshot(ctx context.Context, id sv2.ID) {
+	if e.loopInbox == nil {
+		return
+	}
+	tenant := domain.NewTenant(id.Tenant.AccountID, id.Tenant.EnvID)
+	if err := e.loopInbox.DeleteSnapshot(ctx, tenant, id.RunID); err != nil {
+		e.log.Error("error deleting loop inbox snapshot",
+			"error", err,
+			"run_id", id.RunID,
+		)
+	}
 }
 
 // loopIdleTTL returns the function's idle TTL, or the default when it has
@@ -1082,8 +1100,8 @@ func (e *executor) moveLoopExpire(ctx context.Context, md sv2.Metadata, id loops
 }
 
 // loopTickOnFinalize enqueues the tick for a loop run that finishes as
-// failed or cancelled, so the instance keeps going.  a completed run
-// enqueued its tick in the LoopReturn handler.  the function and the loop
+// failed or cancelled, so the instance keeps going, and deletes the inbox
+// snapshot of the run.  a completed run did both in the LoopReturn handler.  the function and the loop
 // record are loaded here, since the run stores nothing about the loop beyond
 // its semaphore.  the tick names the record by its LoopID.  a record that
 // is gone gets no tick, and a tick or a wake run of an ended instance
@@ -1109,7 +1127,11 @@ func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, stat
 		)
 		return
 	}
-	if ef == nil || ef.Function == nil || ef.Function.Loop == nil || ef.Function.Loop.Tick <= 0 {
+	if ef == nil || ef.Function == nil || ef.Function.Loop == nil {
+		return
+	}
+	e.deleteLoopInboxSnapshot(ctx, md.ID)
+	if ef.Function.Loop.Tick <= 0 {
 		return
 	}
 	fn := *ef.Function

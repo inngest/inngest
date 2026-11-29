@@ -25,9 +25,9 @@ type StateLoopInboxProviderOptions struct {
 	Auth      LoopInboxAuthResolver
 }
 
-// NewStateLoopInboxProvider returns a LoopInboxProvider backed by run state
-// (for the saved InboxSnapshot watermark) and loops.InboxStore (for the event
-// payloads).
+// NewStateLoopInboxProvider returns a LoopInboxProvider that reads the run's
+// metadata to find its tenant, and reads the snapshot and the events from
+// loops.InboxStore.
 func NewStateLoopInboxProvider(opts StateLoopInboxProviderOptions) LoopInboxProvider {
 	return &stateLoopInboxProvider{
 		state:     opts.State,
@@ -48,15 +48,17 @@ func (p *stateLoopInboxProvider) GetLoopInbox(ctx context.Context, runID ulid.UL
 		return nil, err
 	}
 
-	st, err := p.state.Load(ctx, accountID, runID)
+	// only the metadata is read.  a full load reads every step output of the
+	// run, and the SDK calls this on every request.
+	md, err := p.state.Metadata(ctx, accountID, runID)
 	if errors.Is(err, state.ErrRunNotFound) {
 		return nil, fmt.Errorf("%w: %v", ErrLoopRunStateGone, err)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("error loading loop run state: %w", err)
+		return nil, fmt.Errorf("error loading loop run metadata: %w", err)
 	}
 
-	id := st.Identifier()
+	id := md.Identifier
 	tenant := domain.NewTenant(id.AccountID, id.WorkspaceID)
 	snap, err := p.loopInbox.LoadSnapshot(ctx, tenant, runID)
 	if errors.Is(err, loops.ErrNotFound) {
