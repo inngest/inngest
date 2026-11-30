@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/inngest/inngest/pkg/domain"
@@ -59,6 +60,12 @@ func (a router) getLoopState(w http.ResponseWriter, r *http.Request) {
 		if err != nil && !errors.Is(err, loops.ErrNotFound) {
 			_ = publicerr.WriteHTTP(w, publicerr.Wrap(err, 500, "Unable to load loop state"))
 			return
+		}
+
+		// an expired record stays in the store until its expiry item
+		// deletes it.  the instance is already gone.
+		if snap.IsExpired(time.Now()) {
+			snap = loops.Snapshot{}
 		}
 
 		st := snap.State
