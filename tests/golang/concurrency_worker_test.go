@@ -68,16 +68,32 @@ func TestWorkerConcurrency(t *testing.T) {
 	require.NoError(t, err)
 
 	connectCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	// Connect with MaxWorkerConcurrency=1
 	maxConcurrency := int64(1)
-	_, err = inngestgo.Connect(connectCtx, inngestgo.ConnectOpts{
+	wc, err := inngestgo.Connect(connectCtx, inngestgo.ConnectOpts{
 		InstanceID:           new("worker-concurrency-test"),
 		Apps:                 []inngestgo.Client{inngestClient},
 		MaxWorkerConcurrency: &maxConcurrency,
 	})
 	require.NoError(t, err)
+	defer func() {
+		cancel()
+		_ = wc.Close()
+		assert.EventuallyWithT(t, func(collect *assert.CollectT) {
+			a := assert.New(collect)
+			resp, err := http.Get(fmt.Sprintf("%s/v0/connect/envs/dev/conns", DEV_URL))
+			a.NoError(err)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+
+			var reply rest.ShowConnsReply
+			a.NoError(json.NewDecoder(resp.Body).Decode(&reply))
+			a.Empty(reply.Data, "worker connection should be closed")
+		}, 5*time.Second, 100*time.Millisecond)
+	}()
 
 	// Wait for the worker to be connected and synced
 	var appID string
