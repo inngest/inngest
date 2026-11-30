@@ -126,6 +126,10 @@ type Node struct {
 	draining atomic.Bool
 	// removed is true after the table replaced this node.
 	removed atomic.Bool
+	// seenOwnBoot is true once this node has observed a table containing its
+	// own bootID.  a later table with a different bootID for the same name
+	// means a newer process superseded this one.
+	seenOwnBoot atomic.Bool
 	// refused is the error of the registration that the table refused
 	// because the node does not speak the active protocol version.
 	refused atomic.Pointer[error]
@@ -254,7 +258,13 @@ func (n *Node) run() {
 			n.retire()
 			return
 		}
-		n.observe(tbl)
+		if boot := tbl.Nodes[n.cfg.Name].BootID; boot == n.bootID {
+			n.seenOwnBoot.Store(true)
+			n.observe(tbl)
+		} else if boot != "" && n.seenOwnBoot.Load() {
+			n.retire()
+			return
+		}
 		select {
 		case <-ch:
 		case <-n.ctx.Done():
@@ -349,6 +359,9 @@ func (n *Node) heartbeat() {
 		case <-tick.C:
 		case <-n.ctx.Done():
 			return
+		}
+		if !n.seenOwnBoot.Load() {
+			continue
 		}
 		lsn := map[int]uint64{}
 		now := time.Now()
@@ -512,13 +525,21 @@ func (n *Node) Primary(shard int) (*memory.Manager, error) {
 	return nil, e
 }
 
-// Replica returns whatever manager this node has for the shard, or nil.  a
-// follower's manager serves reads at most one replication lag behind.
+// Replica returns the shard's manager while this node is its primary or an
+// in-sync follower with valid state, or nil otherwise.  a follower's manager
+// serves reads at most one replication lag behind.
 func (n *Node) Replica(shard int) *memory.Manager {
-	if r := n.replica(shard); r != nil {
-		return r.mgr.Load()
+	r := n.replica(shard)
+	if r == nil {
+		return nil
 	}
-	return nil
+	r.mu.Lock()
+	ok := !r.closed && !r.transferring && (r.mode == modePrimary || (r.mode == modeFollower && r.row.Primary != "" && slices.Contains(r.row.InSync, n.cfg.Name)))
+	r.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return r.mgr.Load()
 }
 
 // Table returns the newest table the node has acted on.

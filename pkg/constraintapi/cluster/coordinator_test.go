@@ -263,6 +263,13 @@ func TestMemCoordinatorElectsAfterReportsStop(t *testing.T) {
 
 func TestMemCoordinatorIgnoresReportWithOldBootID(t *testing.T) {
 	co := newTestCoordinator(t, 4*time.Millisecond, 100*time.Millisecond)
+	// a report with a mismatched boot ID is rejected with ErrRemoved so a
+	// superseded process retires.
+	require.ErrorIs(t, co.Node("a").Report(context.Background(), Report{
+		Node:   "a",
+		BootID: "a-boot-0",
+	}), ErrRemoved)
+
 	// this process of a was replaced.  its reports must not keep a live.
 	defer reportEvery(co, 4*time.Millisecond, "a", "a-boot-0", 9)()
 	defer reportEvery(co, 4*time.Millisecond, "b", "b-boot-1", 5)()

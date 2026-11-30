@@ -72,7 +72,8 @@ func testPlan(stage raftcoord.RecoverStage) raftcoord.RecoverPlan {
 func TestRecoverMessagesRoundTrip(t *testing.T) {
 	msgs := []cluster.Message{
 		admin.RecoverRequest{
-			DryRun: true,
+			DryRun:    true,
+			Confirmed: true,
 			ForceDead: []string{
 				"n1",
 			},
@@ -138,6 +139,33 @@ func TestRecoverGoesToTheNode(t *testing.T) {
 		DryRun: true,
 	})
 	require.Error(t, err)
+}
+
+// TestRecoverServerRequiresConfirmation verifies that the server rejects a
+// raw destructive RecoverRequest (DryRun=false) when Confirmed is false,
+// without invoking Recoverer.Recover.
+func TestRecoverServerRequiresConfirmation(t *testing.T) {
+	net := cluster.NewMemNetwork()
+	p := listen(t, net, "n0")
+	fake := &fakeRecoverer{
+		plan: testPlan(raftcoord.RecoverDone),
+	}
+	admin.NewServer(nil, fake, p.mux)
+	tr := net.Transport("client")
+
+	st, err := tr.Dial(context.Background(), "n0")
+	require.NoError(t, err)
+	defer st.Close()
+	require.NoError(t, st.Send(admin.RecoverRequest{
+		DryRun:    false,
+		Confirmed: false,
+	}))
+	m, err := st.Recv()
+	require.NoError(t, err)
+	reply, ok := m.(admin.RecoverReply)
+	require.True(t, ok, "expected RecoverReply, got %T", m)
+	require.Equal(t, admin.ErrNotConfirmed.Error(), reply.Error)
+	require.Empty(t, fake.dryRun, "server must not invoke Recover without confirmation")
 }
 
 // TestRecoverRefusedByARaftNode sends a recovery to a node of a cluster

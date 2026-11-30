@@ -230,6 +230,42 @@ func TestJoinRefusedForAVoter(t *testing.T) {
 	})
 }
 
+// TestJoinRejectsRaftAddrCollisionWithLiveVoter checks that a JoinRequest
+// whose RaftAddr collides with the leader or another live voter is rejected
+// instead of evicting a live voter.
+func TestJoinRejectsRaftAddrCollisionWithLiveVoter(t *testing.T) {
+	const interval, timeout = 10 * time.Millisecond, 200 * time.Millisecond
+	tc := newTestCluster(t, 3, interval, timeout)
+	tc.setup()
+	tc.startReports(interval, nil)
+	tc.reported()
+
+	lead := tc.leader()
+	follower := tc.other(lead)
+	// wait past the leader's grace period so the follower's liveness is
+	// proven by its reports rather than the grace window alone.
+	eventually(t, func() bool {
+		lead.coord.mu.Lock()
+		defer lead.coord.mu.Unlock()
+		return lead.coord.leader && !time.Now().Before(lead.coord.graceUntil)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	defer cancel()
+	for _, target := range []*testNode{lead, follower} {
+		err := follower.coord.send(ctx, lead.id, JoinRequest{
+			ID:       "intruder",
+			RaftAddr: "raft-" + target.id,
+		})
+		require.ErrorIs(t, err, cluster.ErrRejected, "colliding with %s", target.id)
+	}
+	tc.waitMembers(map[string]bool{
+		"n0": true,
+		"n1": true,
+		"n2": true,
+	})
+}
+
 // TestJoinWhenTheLeaderDies kills the Raft leader right after a node asked
 // to join.  the node asks again and the next leader adds it.
 func TestJoinWhenTheLeaderDies(t *testing.T) {

@@ -33,34 +33,37 @@ func (c *semaphoreCell) load() (v int64, ok bool) {
 	return v, true
 }
 
-// take adds w*q and returns how many of q fit under capacity, rolling the
-// rest back exactly, and the counter value once this take is accounted.  the
-// counter overshoots by the rolled back amount for a few nanoseconds, which
-// can make a concurrent take fit less, never more.  ok is false when the
-// cell is dead and nothing was added.
+// take fits as many of q units of weight w under capacity as the counter
+// allows, returning how many fit and the counter value once this take is
+// accounted.  a CAS loop ensures the counter never transiently overshoots
+// capacity and cannot be driven negative by a concurrent giveApplied.  ok is
+// false when the cell is dead and nothing changed.
 func (c *semaphoreCell) take(capacity, w int64, q int) (fit int, after int64, ok bool) {
 	if q <= 0 {
 		v := c.v.Load()
 		return 0, v, !isDead(v)
 	}
-	added := w * int64(q)
-	after = c.v.Add(added)
-	before := after - added
-	if isDead(before) {
-		c.v.Add(-added)
-		return 0, 0, false
-	}
-	if avail := capacity - before; avail >= w {
-		fit = int(avail / w)
-		if fit > q {
-			fit = q
+	for {
+		old := c.v.Load()
+		if isDead(old) {
+			return 0, 0, false
+		}
+		fit = 0
+		if avail := capacity - old; avail >= w {
+			if n := avail / w; n > int64(q) {
+				fit = q
+			} else {
+				fit = int(n)
+			}
+		}
+		if fit == 0 {
+			return 0, old, true
+		}
+		next := old + w*int64(fit)
+		if c.v.CompareAndSwap(old, next) {
+			return fit, next, true
 		}
 	}
-	if fit < q {
-		c.v.Add(-w * int64(q-fit))
-		after = before + w*int64(fit)
-	}
-	return fit, after, true
 }
 
 // give subtracts w and clamps at zero.  a CAS loop, not Add and fix up,

@@ -3,6 +3,7 @@
 package raftcoord
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,7 @@ import (
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
@@ -104,6 +107,12 @@ type Config struct {
 	// HeartbeatTimeout is the age of a node's last report at which the
 	// controller treats the node as dead.
 	HeartbeatTimeout time.Duration
+	// Logger receives HashiCorp Raft diagnostic logs (elections, snapshots,
+	// transport errors, recovery).  nil discards Raft logs.
+	Logger logger.Logger
+	// LogLevel sets HashiCorp Raft's log level when Logger is non-nil
+	// ("TRACE", "DEBUG", "INFO", "WARN", "ERROR").  empty defaults to "INFO".
+	LogLevel string
 
 	// RaftTransport replaces the TCP transport.  tests use it.
 	RaftTransport raft.Transport
@@ -255,10 +264,17 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	c.raftAddr = self.RaftAddr
 
+	logOut := io.Discard
+	logLevel := "OFF"
+	if cfg.Logger != nil {
+		logOut = raftLogWriter{logr: cfg.Logger}
+		logLevel = cmp.Or(cfg.LogLevel, "INFO")
+	}
+
 	conf := raft.DefaultConfig()
 	conf.LocalID = raft.ServerID(cfg.ID)
-	conf.LogOutput = io.Discard
-	conf.LogLevel = "OFF"
+	conf.LogOutput = logOut
+	conf.LogLevel = logLevel
 	if cfg.tune != nil {
 		cfg.tune(conf)
 	}
@@ -279,7 +295,7 @@ func New(cfg Config) (*Coordinator, error) {
 		}
 		c.store = store
 		logs, stable = store, store
-		if snaps, err = raft.NewFileSnapshotStore(cfg.DataDir, 2, io.Discard); err != nil {
+		if snaps, err = raft.NewFileSnapshotStore(cfg.DataDir, 2, logOut); err != nil {
 			return fail(err)
 		}
 	}
@@ -291,7 +307,7 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	if trans == nil {
 		var err error
-		if trans, err = tcpTransport(self.RaftAddr); err != nil {
+		if trans, err = tcpTransport(self.RaftAddr, logOut); err != nil {
 			return fail(err)
 		}
 	}
@@ -313,6 +329,13 @@ func New(cfg Config) (*Coordinator, error) {
 		return fail(err)
 	}
 	c.current.Store(r)
+	if c.Err() != nil {
+		// failStop ran during raft.NewRaft (e.g. snapshot Restore or early
+		// Apply) before c.current was published, so it could not shut down r.
+		c.raftMu.Lock()
+		_ = r.Shutdown().Error()
+		c.raftMu.Unlock()
+	}
 	c.conf, c.logs, c.stable, c.snaps = conf, logs, stable, snaps
 	c.metrics.applyDuration, _ = metrics.PrepareConstraintStoreRaftApplyDuration(ctx, metrics.HistogramOpt{
 		PkgName: storemetrics.PkgName,
@@ -340,13 +363,50 @@ func New(cfg Config) (*Coordinator, error) {
 func (c *Coordinator) Close() error {
 	c.cancel()
 	c.raftMu.Lock()
-	err := c.raft().Shutdown().Error()
+	r := c.raft()
+	var transferDone chan struct{}
+	if r != nil && c.Err() == nil && r.State() == raft.Leader && voterCount(r) >= 2 {
+		transferDone = make(chan struct{})
+		go func() {
+			_ = r.LeadershipTransfer().Error()
+			close(transferDone)
+		}()
+		timeout := 2 * time.Second
+		if c.conf != nil && c.conf.ElectionTimeout > 0 && c.conf.ElectionTimeout*2 < timeout {
+			timeout = c.conf.ElectionTimeout * 2
+		}
+		select {
+		case <-transferDone:
+		case <-time.After(timeout):
+		}
+	}
+	var err error
+	if r != nil {
+		err = r.Shutdown().Error()
+	}
+	if transferDone != nil {
+		<-transferDone
+	}
 	c.raftMu.Unlock()
 	<-c.done
 	if c.store != nil {
 		err = errors.Join(err, c.store.Close())
 	}
 	return err
+}
+
+func voterCount(r *raft.Raft) int {
+	f := r.GetConfiguration()
+	if f.Error() != nil {
+		return 0
+	}
+	n := 0
+	for _, s := range f.Configuration().Servers {
+		if s.Suffrage == raft.Voter {
+			n++
+		}
+	}
+	return n
 }
 
 // raft returns the Raft instance that runs now.
@@ -356,16 +416,51 @@ func (c *Coordinator) raft() *raft.Raft {
 
 // tcpTransport makes a Raft TCP transport that listens at addr and gives
 // addr to the other servers.
-func tcpTransport(addr string) (raft.Transport, error) {
+func tcpTransport(addr string, logOut io.Writer) (raft.Transport, error) {
 	advertise, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	t, err := raft.NewTCPTransport(addr, advertise, 3, 10*time.Second, io.Discard)
+	if logOut == nil {
+		logOut = io.Discard
+	}
+	t, err := raft.NewTCPTransport(addr, advertise, 3, 10*time.Second, logOut)
 	if err != nil {
 		return nil, err
 	}
 	return t, nil
+}
+
+// raftLogWriter bridges HashiCorp Raft's hclog line output to logger.Logger.
+type raftLogWriter struct {
+	logr logger.Logger
+}
+
+func (w raftLogWriter) Write(p []byte) (int, error) {
+	for line := range bytes.SplitSeq(p, []byte{'\n'}) {
+		s := strings.TrimSpace(string(line))
+		if s == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(s, "[ERROR]"):
+			w.logr.Error(stripRaftPrefix(s, "[ERROR]"))
+		case strings.Contains(s, "[WARN]"):
+			w.logr.Warn(stripRaftPrefix(s, "[WARN]"))
+		case strings.Contains(s, "[DEBUG]") || strings.Contains(s, "[TRACE]"):
+			w.logr.Debug(stripRaftPrefix(s, "[DEBUG]"))
+		default:
+			w.logr.Info(stripRaftPrefix(s, "[INFO]"))
+		}
+	}
+	return len(p), nil
+}
+
+func stripRaftPrefix(line, tag string) string {
+	if _, after, ok := strings.Cut(line, tag); ok {
+		return strings.TrimSpace(after)
+	}
+	return line
 }
 
 // Table returns the newest applied table and a channel that is closed when a
@@ -496,25 +591,39 @@ func (c *Coordinator) control() {
 		// the channel is read again on every turn.  after Recover starts a
 		// new Raft, the loop sees its channel after the next tick.
 		case leader := <-c.raft().LeaderCh():
-			// a new leader has no reports.  it waits one heartbeat
-			// timeout so that every live node has time to report.  without
-			// the wait a Raft leader change moves primaries off live nodes.
-			kind := "lost"
-			if leader {
-				kind = "gained"
-			}
-			c.metrics.events.Inc(evLeaderChanges, kind, "")
-			c.mu.Lock()
-			c.leader = leader
-			c.reports = map[string]report{}
-			c.leaderSince = time.Now()
-			c.graceUntil = c.leaderSince.Add(c.cfg.HeartbeatTimeout)
-			c.mu.Unlock()
+			c.setLeader(leader)
 		case <-tick.C:
+			// HashiCorp Raft's LeaderCh is 1-buffered and non-blocking, so a
+			// rapid transition can drop the latest edge and leave c.leader
+			// out of sync with Raft's actual state.
+			actual := c.raft().State() == raft.Leader
+			c.mu.Lock()
+			currentLeader := c.leader
+			c.mu.Unlock()
+			if actual != currentLeader {
+				c.setLeader(actual)
+			}
 			c.plan(time.Now())
 			c.reconcile()
 		}
 	}
+}
+
+// setLeader records a Raft leadership transition.  a new leader has no
+// reports, so it waits one heartbeat timeout before acting so that every live
+// node has time to report.
+func (c *Coordinator) setLeader(leader bool) {
+	kind := "lost"
+	if leader {
+		kind = "gained"
+	}
+	c.metrics.events.Inc(evLeaderChanges, kind, "")
+	c.mu.Lock()
+	c.leader = leader
+	c.reports = map[string]report{}
+	c.leaderSince = time.Now()
+	c.graceUntil = c.leaderSince.Add(c.cfg.HeartbeatTimeout)
+	c.mu.Unlock()
 }
 
 // plan runs the controller once.  before Init it only proposes Init.
@@ -592,12 +701,18 @@ func (c *Coordinator) failStop(reason string, err error) {
 	c.failOnce.Do(func() {
 		c.failErr = err
 		c.metrics.events.Inc(evFailStops, reason, "")
-		close(c.failed)
-		go func() {
-			c.raftMu.Lock()
-			defer c.raftMu.Unlock()
-			_ = c.raft().Shutdown().Error()
-		}()
+		if c.failed != nil {
+			close(c.failed)
+		}
+		if c.raft() != nil {
+			go func() {
+				c.raftMu.Lock()
+				defer c.raftMu.Unlock()
+				if r := c.raft(); r != nil {
+					_ = r.Shutdown().Error()
+				}
+			}()
+		}
 	})
 }
 
@@ -880,12 +995,23 @@ func (c *Coordinator) addMember(id, raftAddr string) error {
 			return fmt.Errorf("%w: node %q is a voter and cannot join again", cluster.ErrRejected, id)
 		}
 	}
+	now := time.Now()
 	for _, s := range f.Configuration().Servers {
-		// only one process can listen on a Raft address, so the server that
-		// has it is gone.  Raft refuses a second server with the same
-		// address, and a pod that restarts with the same IP cannot join
-		// without this.
+		// only one process can listen on a Raft address, so a pod that
+		// restarts with the same IP needs the dead server removed before it
+		// can join.  never evict the leader itself or a server that is still
+		// live (or while this leader is still in its grace period).
 		if string(s.Address) == raftAddr && string(s.ID) != id {
+			if string(s.ID) == c.cfg.ID {
+				return fmt.Errorf("%w: Raft address %q is in use by node %q", cluster.ErrRejected, raftAddr, s.ID)
+			}
+			c.mu.Lock()
+			_, oldRemoved := c.table.Removed[string(s.ID)]
+			alive := !oldRemoved && (!c.leader || now.Before(c.graceUntil) || c.liveAt(c.table, now)(string(s.ID)))
+			c.mu.Unlock()
+			if alive {
+				return fmt.Errorf("%w: Raft address %q is in use by live node %q", cluster.ErrRejected, raftAddr, s.ID)
+			}
 			err := c.raft().RemoveServer(s.ID, 0, applyTimeout).Error()
 			c.metrics.events.Inc(evMembership, "remove_address_reuse", resultOf(err))
 			if err != nil {

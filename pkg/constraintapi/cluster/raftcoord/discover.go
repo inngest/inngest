@@ -78,10 +78,12 @@ func (c *Coordinator) discoverOnce() string {
 	c.mu.Unlock()
 	// a node in a cluster adds this one with no vote.  a refusal comes when
 	// this node is a voter in it already, and the next round sees that.
+	seenCluster := false
 	for addr, r := range replies {
 		if !r.InCluster || r.ID == c.cfg.ID {
 			continue
 		}
+		seenCluster = true
 		joinCtx, cancelJoin := context.WithTimeout(c.ctx, timeout)
 		err := c.send(joinCtx, addr, JoinRequest{
 			ID:       c.cfg.ID,
@@ -92,6 +94,14 @@ func (c *Coordinator) discoverOnce() string {
 		if err == nil || errors.Is(err, cluster.ErrRemoved) {
 			return "joined"
 		}
+	}
+	// never fall through to bootstrap a second cluster when an existing
+	// cluster was seen, even if every JoinRequest failed transiently.
+	if seenCluster {
+		c.mu.Lock()
+		c.fresh = nil
+		c.mu.Unlock()
+		return "waiting"
 	}
 
 	byID := map[string]DiscoverReply{}

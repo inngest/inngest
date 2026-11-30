@@ -520,3 +520,80 @@ func TestReplaceThroughAFollower(t *testing.T) {
 	})
 	require.ErrorIs(t, err, cluster.ErrRejected)
 }
+
+// TestDrainChangesDefaultTimeout verifies that DrainChanges with timeout <= 0
+// defaults to DefaultDrainTimeout instead of failing immediately with
+// context.DeadlineExceeded.
+func TestDrainChangesDefaultTimeout(t *testing.T) {
+	net, _, _ := startMemCluster(t)
+	cl := admin.NewClient(net.Transport("admin"), []string{"n0"})
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+
+	res, err := cl.DrainChanges(ctx, "n1", 0)
+	require.NoError(t, err)
+	require.NoError(t, res.Err())
+	require.Equal(t, "n1", res.Node)
+	require.Len(t, res.Changed, 3)
+}
+
+// TestOnDrainCapsExcessiveTimeout verifies that Server.onDrain caps excessive
+// DrainRequest.Timeout values to its configured maximum and that DrainChanges
+// preserves the server's DrainReply.Error instead of masking it with client
+// context.DeadlineExceeded.
+func TestOnDrainCapsExcessiveTimeout(t *testing.T) {
+	net := cluster.NewMemNetwork()
+	co := cluster.NewMemCoordinator(testHeartbeatInterval, testHeartbeatTimeout)
+	t.Cleanup(func() { _ = co.Close() })
+
+	p := listen(t, net, "n0")
+	var err error
+	p.node, err = cluster.NewNode(cluster.Config{
+		Name:              p.name,
+		Transport:         net.Transport(p.name),
+		Coordinator:       co.Node(p.name),
+		Mux:               p.mux,
+		AckTimeout:        30 * time.Second,
+		HeartbeatInterval: testHeartbeatInterval,
+		DialBackoff:       5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	srv := admin.NewServer(p.node, nil, p.mux)
+
+	require.Eventually(t, func() bool {
+		tbl, _ := co.Node("n0").Table()
+		return len(tbl.Nodes) == 1
+	}, testWait, 5*time.Millisecond, "node did not register")
+
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+	require.NoError(t, co.Node("n0").Propose(ctx, cluster.Init{
+		Shards: 1,
+		RF:     1,
+		Nodes:  []string{"n0"},
+	}))
+	require.Eventually(t, func() bool {
+		tbl, _ := co.Node("n0").Table()
+		return stable(tbl, []*proc{p})
+	}, testWait, 5*time.Millisecond, "cluster did not become stable")
+
+	// Cap the server's drain timeout tightly and send an excessive 1h timeout.
+	srv.SetMaxDrainTimeout(150 * time.Millisecond)
+	cl := admin.NewClient(net.Transport("admin"), []string{"n0"})
+
+	start := time.Now()
+	err = cl.Drain(ctx, "n0", time.Hour)
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "expected server DrainReply.Error, not client deadline")
+	require.Less(t, elapsed, 2*time.Second, "onDrain did not cap excessive timeout")
+
+	// Restore default cap and verify DrainChanges gives the client context a
+	// grace margin so the server's DrainReply.Error is returned rather than
+	// being masked by client context.DeadlineExceeded.
+	srv.SetMaxDrainTimeout(admin.MaxDrainTimeout)
+	res, err := cl.DrainChanges(ctx, "n0", 150*time.Millisecond)
+	require.NoError(t, err)
+	require.Error(t, res.Err())
+	require.Contains(t, res.Error, "context deadline exceeded")
+}

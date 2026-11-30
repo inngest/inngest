@@ -495,3 +495,87 @@ func TestRestartFromDisk(t *testing.T) {
 	})
 	require.Equal(t, want, got)
 }
+
+// TestAddrPrefersTableOverCachedAddrs checks that leaderAddr and checkOthers
+// prefer the authoritative address in table.Nodes over a stale entry in addrs.
+func TestAddrPrefersTableOverCachedAddrs(t *testing.T) {
+	tc := newTestCluster(t, 3, 20*time.Millisecond, time.Second)
+	tc.setup()
+	lead := tc.leader()
+	follower := tc.other(lead)
+
+	newAddr := "updated-" + lead.id
+	tc.propose(lead, cluster.RegisterNode{
+		ID:     lead.id,
+		Addr:   newAddr,
+		BootID: "boot-updated-" + lead.id,
+	})
+	table := waitTable(t, follower.coord, func(table *cluster.Table) bool {
+		return table.Nodes[lead.id].Addr == newAddr
+	})
+
+	// simulate a stale cached address in addrs.
+	follower.coord.mu.Lock()
+	follower.coord.addrs[raft.ServerID(lead.id)] = "stale-" + lead.id
+	follower.coord.mu.Unlock()
+
+	require.Equal(t, newAddr, follower.coord.leaderAddr())
+
+	var plan RecoverPlan
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = follower.coord.checkOthers(ctx, &plan, table, []raft.Server{
+		{ID: raft.ServerID(lead.id), Suffrage: raft.Voter},
+	}, []string{lead.id})
+	var found *RecoverNode
+	for i := range plan.Nodes {
+		if plan.Nodes[i].ID == lead.id {
+			found = &plan.Nodes[i]
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, newAddr, found.Addr)
+}
+
+// TestControlReconcilesStaleLeaderFlag verifies that if c.leader gets out of
+// sync with Raft's actual leader state (for example due to a dropped edge on
+// HashiCorp Raft's 1-buffered LeaderCh), the next control tick reconciles
+// c.leader back to true and resumes planning.
+func TestControlReconcilesStaleLeaderFlag(t *testing.T) {
+	tc := newTestCluster(t, 3, 20*time.Millisecond, 150*time.Millisecond)
+	tc.setup()
+	lead := tc.leader()
+	tc.startReports(20*time.Millisecond, map[string]uint64{
+		"n0": 1,
+		"n1": 1,
+		"n2": 1,
+	})
+	tc.reported()
+
+	// Simulate a missed LeaderCh edge: Raft is Leader, but c.leader is false.
+	lead.coord.mu.Lock()
+	require.Equal(t, raft.Leader, lead.coord.raft().State())
+	lead.coord.leader = false
+	lead.coord.mu.Unlock()
+
+	// The next tick should reconcile c.leader back to true.
+	eventually(t, func() bool {
+		lead.coord.mu.Lock()
+		defer lead.coord.mu.Unlock()
+		return lead.coord.leader
+	})
+
+	// Planning should resume: stopping a follower's reports triggers failover
+	// of its primary shard.
+	follower := tc.other(lead)
+	follower.stopReports()
+	waitTable(t, lead.coord, func(table *cluster.Table) bool {
+		for _, shard := range table.Shards {
+			if shard.Primary == follower.id {
+				return false
+			}
+		}
+		return true
+	})
+}

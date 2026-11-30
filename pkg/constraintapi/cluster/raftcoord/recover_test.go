@@ -1075,3 +1075,125 @@ func TestRecoverFencesANonVoter(t *testing.T) {
 	eventually(t, func() bool { return len(openShards(nodes["n3"])) == 0 })
 	eventually(t, func() bool { return slices.Equal(openShards(nodes["n0"]), []int{0, 1, 2, 3}) })
 }
+
+// TestRecoverWithHigherProtocolVersion runs Recover (both dry-run and real)
+// on a cluster whose log and snapshot contain SetProtocol{Version: 2}.
+func TestRecoverWithHigherProtocolVersion(t *testing.T) {
+	both := cluster.ProtocolRange{Min: 1, Max: 2}
+	var tc *testCluster
+	tc, _ = formFresh(t, func(cfg *Config) {
+		cfg.ReplaceAfter = time.Hour
+		cfg.Protocols = both
+		newTransports(func() *testCluster { return tc }, reachAll)(cfg)
+	})
+	lead := tc.leader()
+	for _, id := range []string{"n0", "n1", "n2"} {
+		tc.propose(lead, cluster.RegisterNode{
+			ID:        id,
+			Addr:      id,
+			BootID:    "boot-" + id,
+			Protocols: both,
+		})
+	}
+	survivor := tc.nodes[0]
+	waitTable(t, survivor.coord, func(table *cluster.Table) bool {
+		return table.ActiveProtocol() == 2
+	})
+	require.NoError(t, survivor.coord.raft().Snapshot().Error())
+	tc.kill(tc.nodes[1])
+	tc.kill(tc.nodes[2])
+	eventually(t, func() bool { return survivor.coord.Leader() == "" })
+
+	opts := RecoverOptions{
+		DryRun:    true,
+		ForceDead: []string{"n1", "n2"},
+	}
+	plan, err := recoverWith(t, survivor, opts)
+	require.NoError(t, err)
+	require.Equal(t, RecoverUnchanged, plan.Stage)
+
+	opts.DryRun = false
+	plan, err = recoverWith(t, survivor, opts)
+	require.NoError(t, err)
+	require.Equal(t, RecoverDone, plan.Stage)
+	table, _ := survivor.coord.Table()
+	require.Equal(t, 2, table.ActiveProtocol())
+}
+
+// TestRecoverWithCorruptLogEntry verifies that Recover (both dry-run and real)
+// returns an error instead of panicking when the Raft log contains an
+// undecodable or unsupported command.
+func TestRecoverWithCorruptLogEntry(t *testing.T) {
+	_, _, survivor := killTwo(t, nil)
+
+	last, err := survivor.coord.logs.LastIndex()
+	require.NoError(t, err)
+	var prev raft.Log
+	require.NoError(t, survivor.coord.logs.GetLog(last, &prev))
+	require.NoError(t, survivor.coord.logs.StoreLog(&raft.Log{
+		Index: last + 1,
+		Term:  prev.Term,
+		Type:  raft.LogCommand,
+		Data:  []byte(`{"type":"split_shard","cmd":{"Shard":1}}`),
+	}))
+
+	for _, dryRun := range []bool{true, false} {
+		plan, err := recoverWith(t, survivor, RecoverOptions{
+			DryRun:    dryRun,
+			ForceDead: []string{"n1", "n2"},
+		})
+		require.Error(t, err, "dryRun=%v", dryRun)
+		require.ErrorContains(t, err, "Raft log entry", "dryRun=%v", dryRun)
+		require.Equal(t, RecoverUnchanged, plan.Stage, "dryRun=%v", dryRun)
+	}
+}
+
+// TestRetireAlreadyInTableRemoved verifies that a node already present in
+// table.Removed (for example from ReplaceNode before quorum loss) still shuts
+// down Raft and writes retiredKey when RetireRequest arrives.
+func TestRetireAlreadyInTableRemoved(t *testing.T) {
+	var tc *testCluster
+	tc, _ = formFresh(t, func(cfg *Config) {
+		cfg.ReplaceAfter = time.Hour
+		newTransports(func() *testCluster { return tc }, reachAll)(cfg)
+	})
+	survivor, target := tc.nodes[0], tc.nodes[1]
+	waitTable(t, survivor.coord, func(table *cluster.Table) bool {
+		return len(table.Shards) == 3 && len(table.Nodes) == 3
+	})
+	tc.cutRaft()
+
+	// Simulate target already having itself in table.Removed (e.g. from
+	// ReplaceNode before quorum was lost), while Raft is still running and
+	// retiredKey has not been written.
+	target.coord.mu.Lock()
+	next := target.coord.table.Clone()
+	if next.Removed == nil {
+		next.Removed = map[string]string{}
+	}
+	next.Removed[target.id] = "n3"
+	(*fsm)(target.coord).publish(next)
+	target.coord.mu.Unlock()
+
+	require.NotEqual(t, raft.Shutdown, target.coord.raft().State())
+	_, err := target.coord.stable.Get([]byte(retiredKey))
+	require.Error(t, err)
+
+	plan, err := recoverNow(t, survivor, false)
+	require.NoError(t, err)
+	require.Equal(t, RecoverDone, plan.Stage)
+	require.Equal(t, raft.Shutdown, target.coord.raft().State())
+	require.Error(t, target.coord.ctx.Err())
+	by, err := target.coord.stable.Get([]byte(retiredKey))
+	require.NoError(t, err)
+	require.Equal(t, survivor.id, string(by))
+
+	// A repeated RetireRequest after full retirement short-circuits cleanly.
+	err = target.coord.retire(RetireRequest{
+		ID:      target.id,
+		By:      survivor.id,
+		Addr:    survivor.id,
+		Attempt: "late-attempt",
+	})
+	require.NoError(t, err)
+}

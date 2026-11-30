@@ -32,6 +32,17 @@ func (m *Manager) Fence() {
 // was ended with Fail.  nothing may run an operation on the manager at the
 // same time.
 func (m *Manager) SetLog(l *Log) {
+	m.hkMu.Lock()
+	defer m.hkMu.Unlock()
+	// reset logged bitmasks so cached constraint sets re-emit RecSet on the
+	// new log rather than assuming followers of the new log already have them.
+	m.sets.Range(func(_, v any) bool {
+		v.(*constraintSet).logged.Store(0)
+		return true
+	})
+	for _, d := range m.setDrops {
+		d.set.logged.Store(0)
+	}
 	m.log.Store(l)
 	m.fenced.Store(false)
 }
@@ -300,6 +311,13 @@ func (m *Manager) Freeze(fn func()) {
 // acquire and extend idempotency records are left out.  a follower built
 // from an export does not replay a request the primary answered before the
 // export.  it must not become a primary before IdempotencyEnd.
+//
+// KNOWN LIMITATION: checkIdem (5-minute GCRA constraint-check idempotency) is
+// intentionally omitted from both the WAL and Export() because replicating an
+// entry per acquire and per granted lease is too noisy/verbose on the WAL and
+// snapshot path.  As a result, retries within constraintCheckIdempotencyTTL
+// (5 minutes) of a shard failover will not skip GCRA on the new primary and
+// can double-charge rate limits and throttles.
 func (m *Manager) Export(emit func(Record)) {
 	nowMS := m.nowMS()
 
@@ -428,6 +446,11 @@ func (m *Manager) Export(emit func(Record)) {
 // has expired.  a follower built from an Export of the same Freeze has every
 // record that is still live after that time, because the log carried them.
 // call it inside Freeze.
+//
+// KNOWN LIMITATION: this intentionally excludes checkIdem (5-minute GCRA
+// check idempotency), which is primary-local and never replicated via the WAL
+// or Export() due to WAL/snapshot verbosity.  Retries within 5 minutes of a
+// shard failover can therefore double-charge rate limits and throttles.
 func (m *Manager) IdempotencyEnd() int64 {
 	return max(m.acqIdem.lastExpiry(), m.extIdem.lastExpiry())
 }
@@ -472,14 +495,13 @@ func (m *Manager) Promote(l *Log) {
 	m.follower = false
 	m.log.Store(l)
 
-	select {
-	case <-m.stop:
-		return
-	default:
-	}
 	if m.sweepInterval > 0 {
-		m.wg.Add(1)
-		go m.run()
+		m.stopMu.Lock()
+		if !m.closed {
+			m.wg.Add(1)
+			go m.run()
+		}
+		m.stopMu.Unlock()
 	}
 }
 

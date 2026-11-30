@@ -50,6 +50,13 @@ func (n *Node) track() bool {
 
 // onTable answers one TableRequest and closes the stream.
 func (n *Node) onTable(_ Message, s Stream) {
+	if !n.track() {
+		_ = s.Close()
+		return
+	}
+	defer n.wg.Done()
+	stop := context.AfterFunc(n.ctx, func() { _ = s.Close() })
+	defer stop()
 	_ = s.Send(TableReply{Table: n.table.Load()})
 	_ = s.Close()
 }
@@ -82,6 +89,19 @@ func (n *Node) onRequests(first Message, s Stream) {
 	var touchedShards []int
 	var tally requestTally
 
+	defer func() {
+		for _, ch := range shardChs {
+			if ch != nil {
+				close(ch)
+			}
+		}
+		wg.Wait()
+		_ = s.Close()
+	}()
+	// the stop runs before the deferred wait above.  that wait can block on
+	// a shard waiter, and the node would then never stop.
+	defer crashOnPanic(n.logr, "the request handler")
+
 	sendResp := func(ack bool, resps []Response) {
 		if err := s.Send(ResponseFrame{Ack: ack, Resps: resps}); err != nil {
 			cancel()
@@ -103,6 +123,7 @@ func (n *Node) onRequests(first Message, s Stream) {
 		wg.Add(1)
 		go func(shard int, ch <-chan *shardWork) {
 			defer wg.Done()
+			defer crashOnPanic(n.logr, "a shard waiter")
 			for sw := range ch {
 				waited := 0
 				if err := sw.pend.Wait(ctx); err != nil {
@@ -193,14 +214,6 @@ func (n *Node) onRequests(first Message, s Stream) {
 			break
 		}
 	}
-
-	for _, ch := range shardChs {
-		if ch != nil {
-			close(ch)
-		}
-	}
-	wg.Wait()
-	_ = s.Close()
 }
 
 // serve runs one request and fills resp.  a mutation goes to the open primary

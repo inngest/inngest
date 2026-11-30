@@ -81,9 +81,16 @@ type Manager struct {
 	reqs   reqArena
 	expiry *expiryIndex
 
-	acqIdem   *ttlMap[*acquireRecord]
-	extIdem   *ttlMap[*constraintapi.CapacityExtendLeaseResponse]
-	relIdem   *ttlMap[*constraintapi.CapacityReleaseResponse]
+	acqIdem *ttlMap[*acquireRecord]
+	extIdem *ttlMap[*constraintapi.CapacityExtendLeaseResponse]
+	relIdem *ttlMap[*constraintapi.CapacityReleaseResponse]
+	// KNOWN LIMITATION: checkIdem (5-minute GCRA constraint-check idempotency)
+	// is intentionally primary-local and is NOT replicated via the WAL or
+	// included in Export().  Replicating an entry for every acquire and every
+	// granted lease is too noisy/verbose on the WAL and snapshot path.
+	// Tradeoff: retries within constraintCheckIdempotencyTTL (5 minutes) after
+	// a shard failover will miss checkIdem on the new primary and can
+	// double-charge rate limits and throttles.
 	checkIdem *ttlMap[struct{}]
 	semIdem   *ttlMap[int64]
 
@@ -119,6 +126,8 @@ type Manager struct {
 	nonceSet bool
 	replSets map[uint64]*constraintSet
 
+	stopMu    sync.Mutex
+	closed    bool
 	stop      chan struct{}
 	done      chan struct{}
 	wg        sync.WaitGroup
@@ -230,10 +239,6 @@ func NewManager(opts ...Option) (*Manager, error) {
 		m.wg.Add(1)
 		go m.run()
 	}
-	go func() {
-		m.wg.Wait()
-		close(m.done)
-	}()
 
 	return m, nil
 }
@@ -241,7 +246,14 @@ func NewManager(opts ...Option) (*Manager, error) {
 // Close stops the sweeper and the metrics goroutine and waits for them.
 // leases and counters stay in memory until the Manager is garbage collected.
 func (m *Manager) Close() error {
-	m.closeOnce.Do(func() { close(m.stop) })
+	m.closeOnce.Do(func() {
+		m.stopMu.Lock()
+		m.closed = true
+		close(m.stop)
+		m.stopMu.Unlock()
+		m.wg.Wait()
+		close(m.done)
+	})
 	<-m.done
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -53,12 +54,24 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal, extra ...fx.
 	}
 
 	var (
-		store    *Store
-		services *servicefx.Runner
+		store        *Store
+		services     *servicefx.Runner
+		shutdownOnce sync.Once
 	)
+	shutdown := make(chan struct{})
 	app := fx.New(
 		Module(cfg),
 		servicefx.Module(ctx),
+		// Intercept programmatic fx.Shutdowner calls instead of calling
+		// app.Wait(), because app.Wait() registers its own signal.Notify for
+		// SIGINT/SIGTERM which would race with Run's signals channel and cause
+		// a single SIGTERM to skip Drain().
+		fx.Decorate(func(s fx.Shutdowner) fx.Shutdowner {
+			return shutdownNotifier{
+				Shutdowner: s,
+				onShutdown: func() { shutdownOnce.Do(func() { close(shutdown) }) },
+			}
+		}),
 		fx.Populate(&store, &services),
 		fx.Options(extra...),
 		fx.WithLogger(func() fxevent.Logger {
@@ -74,7 +87,6 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal, extra ...fx.
 	if err := app.Err(); err != nil {
 		return err
 	}
-	shutdown := app.Wait()
 
 	startCtx, cancelStart := context.WithTimeout(ctx, app.StartTimeout())
 	defer cancelStart()
@@ -109,4 +121,14 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal, extra ...fx.
 	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), app.StopTimeout())
 	defer cancelStop()
 	return errors.Join(services.Err(), app.Stop(stopCtx))
+}
+
+type shutdownNotifier struct {
+	fx.Shutdowner
+	onShutdown func()
+}
+
+func (n shutdownNotifier) Shutdown(opts ...fx.ShutdownOption) error {
+	n.onShutdown()
+	return n.Shutdowner.Shutdown(opts...)
 }

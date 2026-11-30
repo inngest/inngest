@@ -20,6 +20,11 @@ const pollInterval = 500 * time.Millisecond
 // statusTimeout limits the status reads before and after a drain.
 const statusTimeout = 10 * time.Second
 
+// drainClientGrace is added to DrainRequest.Timeout for the client RPC context
+// in DrainChanges so the server's DrainReply.Error is not masked by client
+// context.DeadlineExceeded.
+const drainClientGrace = 5 * time.Second
+
 // retry calls f until it returns an error that does not wrap
 // cluster.ErrUnavailable or ctx ends.  a cluster with no Raft leader answers
 // with that error, and it gets one again within an election.
@@ -86,13 +91,20 @@ func (r DrainResult) Err() error {
 // the error is set only when a status read fails.  the error of the drain
 // is in the result.
 func (c *Client) DrainChanges(ctx context.Context, node string, timeout time.Duration) (DrainResult, error) {
+	if timeout <= 0 {
+		timeout = DefaultDrainTimeout
+	}
 	beforeCtx, cancelBefore := context.WithTimeout(ctx, statusTimeout)
 	before, err := c.Status(beforeCtx)
 	cancelBefore()
 	if err != nil {
 		return DrainResult{}, err
 	}
-	drainCtx, cancelDrain := context.WithTimeout(ctx, timeout)
+	clientTimeout := timeout + drainClientGrace
+	if clientTimeout < timeout {
+		clientTimeout = timeout
+	}
+	drainCtx, cancelDrain := context.WithTimeout(ctx, clientTimeout)
 	drainErr := c.Drain(drainCtx, node, timeout)
 	cancelDrain()
 	afterCtx, cancelAfter := context.WithTimeout(ctx, statusTimeout)

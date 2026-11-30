@@ -169,10 +169,7 @@ func (c *Coordinator) leaderAddr() string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if addr := c.addrs[id]; addr != "" {
-		return addr
-	}
-	return c.table.Nodes[string(id)].Addr
+	return cmp.Or(c.table.Nodes[string(id)].Addr, c.addrs[id])
 }
 
 // members returns every cluster transport address this node knows, without

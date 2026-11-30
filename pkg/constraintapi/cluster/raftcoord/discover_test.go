@@ -387,3 +387,48 @@ func TestJoinWithHangingSeed(t *testing.T) {
 		"n3": false,
 	})
 }
+
+// TestDiscoverWaitsWhenExistingClusterRejectsJoin checks that fresh nodes
+// never bootstrap a second split-brain cluster when an existing InCluster
+// peer fails JoinRequest (e.g. during a transient Raft election).
+func TestDiscoverWaitsWhenExistingClusterRejectsJoin(t *testing.T) {
+	tc := newTestCluster(t, 0, 0, 0)
+	s := &seeds{}
+
+	var joins atomic.Int32
+	mux := cluster.NewMux()
+	mux.Handle(DiscoverRequest{}, func(_ cluster.Message, st cluster.Stream) {
+		defer st.Close()
+		_ = st.Send(DiscoverReply{
+			ID:        "existing",
+			RaftAddr:  "raft-existing",
+			Addr:      "existing",
+			InCluster: true,
+		})
+	})
+	mux.Handle(JoinRequest{}, func(_ cluster.Message, st cluster.Stream) {
+		defer st.Close()
+		joins.Add(1)
+		_ = st.Send(replyOf(unavailable(raft.ErrNotLeader)))
+	})
+	ln, err := tc.net.Transport("existing").Listen("existing", mux.Accept)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	s.add("existing")
+
+	fresh := []*testNode{
+		tc.startFresh(s, "n0", "raft-n0", nil),
+		tc.startFresh(s, "n1", "raft-n1", nil),
+		tc.startFresh(s, "n2", "raft-n2", nil),
+	}
+
+	eventually(t, func() bool { return joins.Load() >= 3 })
+	time.Sleep(30 * freshInterval)
+	for _, node := range fresh {
+		require.Empty(t, members(t, node), node.id)
+		require.Empty(t, node.coord.Leader(), node.id)
+		node.coord.mu.Lock()
+		require.Empty(t, node.coord.fresh, node.id)
+		node.coord.mu.Unlock()
+	}
+}

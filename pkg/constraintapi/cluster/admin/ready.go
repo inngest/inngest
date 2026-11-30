@@ -13,15 +13,19 @@ import (
 type UnreadyReason string
 
 const (
-	ReasonReady         UnreadyReason = ""
-	ReasonReplaced      UnreadyReason = "replaced"
-	ReasonDraining      UnreadyReason = "draining"
-	ReasonNotRegistered UnreadyReason = "not_registered"
-	ReasonNoShards      UnreadyReason = "no_shards"
-	ReasonNotInSync     UnreadyReason = "not_in_sync"
-	ReasonNoSeat        UnreadyReason = "no_seat"
-	ReasonVoters        UnreadyReason = "voters_below_target"
-	ReasonNoMembership  UnreadyReason = "membership_unreadable"
+	ReasonReady               UnreadyReason = ""
+	ReasonReplaced            UnreadyReason = "replaced"
+	ReasonDraining            UnreadyReason = "draining"
+	ReasonNotRegistered       UnreadyReason = "not_registered"
+	ReasonNoShards            UnreadyReason = "no_shards"
+	ReasonNotInSync           UnreadyReason = "not_in_sync"
+	ReasonNoSeat              UnreadyReason = "no_seat"
+	ReasonReplicaBroken       UnreadyReason = "replica_broken"
+	ReasonReplicaTransferring UnreadyReason = "replica_transferring"
+	ReasonPrimaryNotOpen      UnreadyReason = "primary_not_open"
+	ReasonVoters              UnreadyReason = "voters_below_target"
+	ReasonNoLeader            UnreadyReason = "no_leader"
+	ReasonNoMembership        UnreadyReason = "membership_unreadable"
 	// ReasonClosed is a node whose process stops.
 	ReasonClosed UnreadyReason = "closed"
 )
@@ -34,15 +38,20 @@ var UnreadyReasons = []UnreadyReason{
 	ReasonNoShards,
 	ReasonNotInSync,
 	ReasonNoSeat,
+	ReasonReplicaBroken,
+	ReasonReplicaTransferring,
+	ReasonPrimaryNotOpen,
 	ReasonVoters,
+	ReasonNoLeader,
 	ReasonNoMembership,
 	ReasonClosed,
 }
 
 // Unready returns why a node is not ready, or "" when it is ready.  a node is
 // ready when the table it acts on has its boot ID and shards, the node has a
-// seat, it is in every in-sync set of its seats, and Raft has at least
-// wantVoters voters.  zero wantVoters skips the voter check.
+// seat, it is in every in-sync set of its seats, none of its local replicas
+// are broken, transferring, or an unopened primary, and Raft has at least a
+// quorum of wantVoters voters.  zero wantVoters skips the voter check.
 func Unready(st cluster.NodeStatus, tbl *cluster.Table, voters, wantVoters int) string {
 	_, why := Readiness(st, tbl, voters, wantVoters)
 	return why
@@ -73,8 +82,23 @@ func Readiness(st cluster.NodeStatus, tbl *cluster.Table, voters, wantVoters int
 	if seats == 0 {
 		return ReasonNoSeat, "the node has no seat"
 	}
-	if voters < wantVoters {
-		return ReasonVoters, fmt.Sprintf("Raft has %d of %d voters", voters, wantVoters)
+	for _, r := range st.Replicas {
+		if r.Role == "broken" {
+			return ReasonReplicaBroken, fmt.Sprintf("replica for shard %d is broken", r.Shard)
+		}
+		if r.Transferring {
+			return ReasonReplicaTransferring, fmt.Sprintf("replica for shard %d is transferring", r.Shard)
+		}
+		isPrimary := r.Role == "primary" || (r.Shard >= 0 && r.Shard < len(tbl.Shards) && tbl.Shards[r.Shard].Primary == st.Name)
+		if isPrimary && !r.Open {
+			return ReasonPrimaryNotOpen, fmt.Sprintf("primary replica for shard %d is not open", r.Shard)
+		}
+	}
+	if wantVoters > 0 {
+		quorum := wantVoters/2 + 1
+		if voters < quorum {
+			return ReasonVoters, fmt.Sprintf("Raft has %d of %d voters needed for quorum (target %d)", voters, quorum, wantVoters)
+		}
 	}
 	return ReasonReady, ""
 }
@@ -91,6 +115,7 @@ func NodeUnready(node *cluster.Node, members Membership, wantVoters int) string 
 // NodeReadiness is NodeUnready with the reason as a short fixed name.
 func NodeReadiness(node *cluster.Node, members Membership, wantVoters int) (UnreadyReason, string) {
 	voters := 0
+	hasLeader := true
 	if members != nil {
 		list, err := members.Members()
 		if err != nil {
@@ -101,6 +126,13 @@ func NodeReadiness(node *cluster.Node, members Membership, wantVoters int) (Unre
 				voters++
 			}
 		}
+		hasLeader = members.Leader() != ""
 	}
-	return Readiness(node.Status(), node.Table(), voters, wantVoters)
+	if reason, why := Readiness(node.Status(), node.Table(), voters, wantVoters); reason != ReasonReady {
+		return reason, why
+	}
+	if !hasLeader {
+		return ReasonNoLeader, "Raft has no leader"
+	}
+	return ReasonReady, ""
 }

@@ -560,6 +560,11 @@ func (st *acquireState) exhaust(i int, retryAt int64) {
 // waits on them.
 func (m *Manager) acquire(pc passCtx, leaseExpiryMS int64, req *constraintapi.CapacityAcquireRequest, set *constraintSet, acqKey uint64) (*acquireRecord, *Batch) {
 	var st acquireState
+	// KNOWN LIMITATION: checkIdem is primary-local (intentionally omitted from
+	// the WAL and Export() because replicating it is too noisy/verbose).  After
+	// a shard failover, retries within constraintCheckIdempotencyTTL (5 minutes)
+	// will see skipGCRA == false on the new primary and can double-charge rate
+	// limits and throttles.
 	pc.skipGCRA = m.hasCheckIdem(pc.nowMS, req.AccountID, req.IdempotencyKey)
 
 	available := req.Amount
@@ -663,6 +668,11 @@ func (m *Manager) acquire(pc passCtx, leaseExpiryMS int64, req *constraintapi.Ca
 		})
 	}
 
+	// KNOWN LIMITATION: checkIdem entries are intentionally kept primary-local
+	// and omitted from the WAL and Export() because replicating an entry for
+	// every acquire and every granted lease is too noisy/verbose.  As a result,
+	// retries within constraintCheckIdempotencyTTL (5 minutes) of a shard
+	// failover can double-charge rate limits and throttles.
 	ccExpiry := idemExpiry(pc.nowMS, m.constraintCheckIdempotencyTTL)
 	for i, seq := range seqs {
 		m.expiry.add(leaseExpiryMS, seq)

@@ -2,7 +2,11 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1074,4 +1078,362 @@ func TestClientConfigNeedsASeed(t *testing.T) {
 	require.Error(t, err)
 	_, err = NewClient(ClientConfig{Seeds: []string{"n0"}})
 	require.Error(t, err)
+}
+
+func TestClientCodecForceReleaseSemaphores(t *testing.T) {
+	account := uuid.New()
+	lease := ulid.Make()
+	for _, force := range []bool{false, true} {
+		in := RequestFrame{Reqs: []Request{{
+			ID: 1,
+			Op: OpRelease,
+			Release: &constraintapi.CapacityReleaseRequest{
+				IdempotencyKey:         "rel-force",
+				AccountID:              account,
+				LeaseID:                lease,
+				Source:                 ledgerSource(),
+				CommitLevel:            constraintapi.CommitLevelAll,
+				ForceReleaseSemaphores: force,
+			},
+		}}}
+		out, first, second := reencode(t, in)
+		require.Equal(t, first, second)
+		got := out.(RequestFrame)
+		require.Len(t, got.Reqs, 1)
+		require.Equal(t, force, got.Reqs[0].Release.ForceReleaseSemaphores)
+	}
+}
+
+func TestClientCodecRejectsHugeCount(t *testing.T) {
+	// Crafted RequestFrame with a huge count varint (1<<30) and a tiny payload.
+	// Must fail immediately without OOMing.
+	reqBody := binary.AppendUvarint(nil, 1<<30)
+	reqWire := append([]byte{MessageIDClient, 1}, reqBody...)
+	_, err := DecodeMessage(reqWire)
+	require.Error(t, err)
+
+	// Crafted ResponseFrame with ack=1 and huge count varint (1<<30).
+	respBody := append([]byte{1}, binary.AppendUvarint(nil, 1<<30)...)
+	respWire := append([]byte{MessageIDClient + 1, 1}, respBody...)
+	_, err = DecodeMessage(respWire)
+	require.Error(t, err)
+
+	// Crafted RequestFrame where count fits 1-byte-per-entry but violates the
+	// 18-byte minimum per Request entry.
+	smallBuf := make([]byte, 100)
+	n := binary.PutUvarint(smallBuf, 50)
+	reqWire2 := append([]byte{MessageIDClient, 1}, smallBuf[:n+60]...)
+	_, err = DecodeMessage(reqWire2)
+	require.Error(t, err)
+}
+
+func TestClientCanceledCallerIsNotSent(t *testing.T) {
+	net := NewMemNetwork()
+	gate := make(chan struct{})
+
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "boot"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 1, Nodes: []string{"n0"}}))
+
+	var seenMu sync.Mutex
+	seenKeys := map[string]bool{}
+	firstArrived := make(chan struct{}, 1)
+
+	ln, err := net.Transport("n0").Listen("n0", func(s Stream) {
+		defer s.Close()
+		for {
+			m, err := s.Recv()
+			if err != nil {
+				return
+			}
+			switch f := m.(type) {
+			case TableRequest:
+				_ = s.Send(TableReply{Table: tbl})
+				return
+			case RequestFrame:
+				select {
+				case firstArrived <- struct{}{}:
+				default:
+				}
+				<-gate
+				resps := make([]Response, len(f.Reqs))
+				seenMu.Lock()
+				for i, q := range f.Reqs {
+					if q.Acquire != nil {
+						seenKeys[q.Acquire.IdempotencyKey] = true
+					}
+					resps[i] = Response{
+						ID:      q.ID,
+						Acquire: &constraintapi.CapacityAcquireResponse{},
+					}
+				}
+				seenMu.Unlock()
+				if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+					return
+				}
+			}
+		}
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	cl, err := NewClient(ClientConfig{
+		Transport:      net.Transport("client"),
+		Seeds:          []string{"n0"},
+		StreamsPerNode: 1,
+		MaxInFlight:    1,
+		RetryBackoff:   5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Saturate the single in-flight frame so subsequent requests sit in st.queue.
+	blockerDone := make(chan error, 1)
+	go func() {
+		_, err := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{
+			AccountID:      uuid.New(),
+			IdempotencyKey: "blocker",
+		})
+		blockerDone <- err
+	}()
+	select {
+	case <-firstArrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocker frame never reached server")
+	}
+
+	// Enqueue a request that cancels while sitting in st.queue.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	canceledDone := make(chan error, 1)
+	go func() {
+		_, err := cl.Acquire(cancelCtx, &constraintapi.CapacityAcquireRequest{
+			AccountID:      uuid.New(),
+			IdempotencyKey: "canceled-zombie",
+		})
+		canceledDone <- err
+	}()
+
+	// Wait until the canceled request is queued on the stream.
+	eventually(t, 5*time.Second, func() bool {
+		cn := (*cl.conns.Load())["n0"]
+		if cn == nil {
+			return false
+		}
+		st := cn.slots[0].st.Load()
+		if st == nil {
+			return false
+		}
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return len(st.queue) == 1
+	}, "canceled request did not enter stream queue")
+
+	cancel()
+	require.ErrorIs(t, <-canceledDone, context.Canceled)
+
+	// Enqueue a live request behind it so the queue drains when gate opens.
+	liveDone := make(chan error, 1)
+	go func() {
+		_, err := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{
+			AccountID:      uuid.New(),
+			IdempotencyKey: "live-after-cancel",
+		})
+		liveDone <- err
+	}()
+
+	close(gate)
+	require.NoError(t, <-blockerDone)
+	require.NoError(t, <-liveDone)
+
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	require.True(t, seenKeys["blocker"])
+	require.True(t, seenKeys["live-after-cancel"])
+	require.False(t, seenKeys["canceled-zombie"], "canceled caller's request must not be sent on the wire")
+}
+
+func TestClientBlackholedStreamFailsOverAndRefreshes(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{}
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tblV1.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	// Ensure n0 is primary in v1.
+	tblV2 := tblV1.Clone()
+	oldPrimary := tblV1.Shards[0].Primary
+	newPrimary := "n1"
+	if oldPrimary == "n1" {
+		newPrimary = "n0"
+	}
+	require.NoError(t, tblV2.Apply(ElectPrimary{
+		Shard: 0,
+		Epoch: tblV1.Shards[0].Epoch,
+		Node:  newPrimary,
+	}))
+
+	var tablePtr atomic.Pointer[Table]
+	tablePtr.Store(tblV1)
+
+	// Old primary answers normally until stalled (blackholed).
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tablePtr.Load()})
+					return
+				case RequestFrame:
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{
+							ID:      q.ID,
+							Acquire: &constraintapi.CapacityAcquireResponse{},
+						}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:          net.Transport("client"),
+		Seeds:              []string{oldPrimary, newPrimary},
+		StreamsPerNode:     1,
+		RetryBackoff:       5 * time.Millisecond,
+		StreamStaleTimeout: 100 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Warm table + stream to oldPrimary.
+	_, err = cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, err)
+
+	// Blackhole client <-> oldPrimary (messages hang, stream stays open) and
+	// promote newPrimary in the table served by newPrimary.
+	tablePtr.Store(tblV2)
+	net.Stall("client", oldPrimary)
+
+	// A caller with a short timeout hits the blackholed stream and times out;
+	// this should fail the stale stream and trigger a detached table refresh.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	_, ierr := cl.Acquire(shortCtx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	cancel()
+	require.ErrorIs(t, ierr, context.DeadlineExceeded)
+
+	// The next caller should seamlessly succeed on newPrimary.
+	ctx, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	_, ierr = cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+}
+
+func TestClientShortDeadlineDoesNotPoisonRefresh(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 1, Nodes: []string{"n0"}}))
+
+	// Delay replies from n0 by 40ms so a 5ms caller times out during refresh.
+	net.SetDelay("client", "n0", 40*time.Millisecond)
+	startAnswerNode(t, net, "n0", nil)
+
+	cl, err := NewClient(ClientConfig{
+		Transport:    net.Transport("client"),
+		Seeds:        []string{"n0"},
+		RetryBackoff: 200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Short-deadline caller aborts before the 40ms table fetch finishes.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	_, ierr := cl.Acquire(shortCtx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	cancel()
+	require.ErrorIs(t, ierr, context.DeadlineExceeded)
+
+	// Immediately follow with a healthy caller: the detached refresh completes
+	// and populates the table without being poisoned by RetryBackoff=200ms.
+	healthyCtx, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	_, ierr = cl.Acquire(healthyCtx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+}
+
+func TestMuxAcceptStopsTheProcessOnPanic(t *testing.T) {
+	exited := make(chan int, 1)
+	exitOnPanic = func(code int) { exited <- code }
+	t.Cleanup(func() { exitOnPanic = os.Exit })
+
+	net := NewMemNetwork()
+	mux := NewMux()
+	mux.Handle(TableRequest{}, func(first Message, s Stream) {
+		panic("boom")
+	})
+	ln, err := net.Transport("srv").Listen("srv", mux.Accept)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	s, err := net.Transport("cli").Dial(context.Background(), "srv")
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.Send(TableRequest{}))
+
+	select {
+	case code := <-exited:
+		require.Equal(t, 2, code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a panic in a stream handler did not stop the process")
+	}
+}
+
+// TestClientQueueFullIsOverload checks that a full queue to a slow primary
+// gives ErrQueueFull.  the client must not report the primary as down.
+func TestClientQueueFullIsOverload(t *testing.T) {
+	net := NewMemNetwork()
+	gate := make(chan struct{})
+	t.Cleanup(func() { close(gate) })
+	startAnswerNode(t, net, "n0", gate)
+	cl, err := NewClient(ClientConfig{
+		Transport:      net.Transport("client"),
+		Seeds:          []string{"n0"},
+		StreamsPerNode: 1,
+		MaxInFlight:    1,
+		MaxFrame:       1,
+		MaxQueue:       2,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cl.Close() })
+
+	acquire := func(ctx context.Context) error {
+		_, err := cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+			IdempotencyKey: "k",
+			AccountID:      uuid.New(),
+			Amount:         1,
+		})
+		return err
+	}
+	// one call goes out and waits at the gate, and two fill the queue.
+	for range 3 {
+		go func() { _ = acquire(context.Background()) }()
+	}
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		err := acquire(ctx)
+		return errors.Is(err, ErrQueueFull) && strings.Contains(err.Error(), "the primary is overloaded")
+	}, 5*time.Second, 10*time.Millisecond)
 }

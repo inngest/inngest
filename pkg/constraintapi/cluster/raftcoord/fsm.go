@@ -63,6 +63,9 @@ func (f *fsm) Apply(l *raft.Log) any {
 // Snapshot returns the current table.  no copy is made because a published
 // table never changes.
 func (f *fsm) Snapshot() (raft.FSMSnapshot, error) {
+	if err := (*Coordinator)(f).Err(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return snapshot{table: f.table}, nil
@@ -110,6 +113,13 @@ func (f *fsm) publish(table *cluster.Table) {
 	for n := range f.registered {
 		if _, ok := table.Nodes[n]; !ok {
 			delete(f.registered, n)
+		}
+	}
+	if f.addrs != nil {
+		for id, info := range table.Nodes {
+			if info.Addr != "" {
+				f.addrs[raft.ServerID(id)] = info.Addr
+			}
 		}
 	}
 	close(f.changed)

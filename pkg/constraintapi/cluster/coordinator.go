@@ -255,11 +255,15 @@ func (h *memHandle) Report(ctx context.Context, r Report) error {
 	if by, ok := c.table.Removed[r.Node]; ok {
 		return fmt.Errorf("%w by node %q", ErrRemoved, by)
 	}
-	// a report from a boot ID the table does not have comes from a process
-	// that has not registered or that was replaced.  it must not keep the
-	// node live.
-	if info, ok := c.table.Nodes[r.Node]; !ok || info.BootID != r.BootID {
+	// a report from an unregistered node is ignored; a report whose boot ID
+	// does not match the table's registered boot ID comes from a superseded
+	// process and is rejected with ErrRemoved so it retires.
+	info, ok := c.table.Nodes[r.Node]
+	if !ok || r.BootID == "" {
 		return nil
+	}
+	if info.BootID != r.BootID {
+		return fmt.Errorf("%w: node %q has boot ID %q, not %q", ErrRemoved, r.Node, info.BootID, r.BootID)
 	}
 	c.reports[r.Node] = memReport{
 		at:     time.Now(),

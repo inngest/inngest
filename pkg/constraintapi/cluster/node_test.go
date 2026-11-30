@@ -1243,3 +1243,105 @@ func TestRecoverCheck(t *testing.T) {
 	tbl.Shards[0].Term = 2
 	require.NoError(t, n.RecoverCheck(tbl))
 }
+
+func TestNodeRetiresWhenSupersededBySameName(t *testing.T) {
+	c := newNodeCluster(t, 3, 1, 3)
+	pName := c.Table().Shards[0].Primary
+	old := c.node(pName)
+
+	_, err := old.Primary(0)
+	require.NoError(t, err)
+
+	// A second process registers with the same Name and a new BootID.
+	require.NoError(t, c.co.Node("admin").Propose(context.Background(), RegisterNode{
+		ID:     pName,
+		Addr:   pName + "-new",
+		BootID: "superseded-boot-id",
+	}))
+
+	eventually(t, 5*time.Second, func() bool {
+		if !old.Removed() {
+			return false
+		}
+		_, perr := old.Primary(0)
+		return errors.Is(perr, ErrNotPrimary) && old.Replica(0) == nil
+	}, "superseded node did not retire and stop serving as primary")
+}
+
+func TestNodeReplicaReturnsNilWhenUnavailable(t *testing.T) {
+	n := &Node{
+		cfg: Config{
+			Name: "n0",
+		},
+		replicas: map[int]*replica{},
+	}
+	makeMgr := func(shard int) *memory.Manager {
+		mgr, err := n.newManager(shard, 1)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = mgr.Close() })
+		return mgr
+	}
+
+	rPrimary := &replica{mode: modePrimary}
+	rPrimary.mgr.Store(makeMgr(0))
+	n.replicas[0] = rPrimary
+
+	rSyncedFollower := &replica{
+		mode: modeFollower,
+		row:  ShardRow{Primary: "n1", InSync: []string{"n1", "n0"}},
+	}
+	rSyncedFollower.mgr.Store(makeMgr(1))
+	n.replicas[1] = rSyncedFollower
+
+	rTransferring := &replica{
+		mode:         modeFollower,
+		transferring: true,
+		row:          ShardRow{Primary: "n1", InSync: []string{"n1", "n0"}},
+	}
+	rTransferring.mgr.Store(makeMgr(2))
+	n.replicas[2] = rTransferring
+
+	rBroken := &replica{
+		mode: modeBroken,
+		row:  ShardRow{Primary: "n1", InSync: []string{"n1", "n0"}},
+	}
+	rBroken.mgr.Store(makeMgr(3))
+	n.replicas[3] = rBroken
+
+	rDeposed := &replica{
+		mode: modeDeposed,
+		row:  ShardRow{Primary: "n1", InSync: []string{"n1", "n0"}},
+	}
+	rDeposed.mgr.Store(makeMgr(4))
+	n.replicas[4] = rDeposed
+
+	rIdle := &replica{
+		mode: modeFollower,
+		row:  ShardRow{Primary: "", InSync: []string{"n0"}},
+	}
+	rIdle.mgr.Store(makeMgr(5))
+	n.replicas[5] = rIdle
+
+	rUnsyncedFollower := &replica{
+		mode: modeFollower,
+		row:  ShardRow{Primary: "n1", InSync: []string{"n1"}},
+	}
+	rUnsyncedFollower.mgr.Store(makeMgr(6))
+	n.replicas[6] = rUnsyncedFollower
+
+	rClosed := &replica{
+		mode:   modePrimary,
+		closed: true,
+	}
+	rClosed.mgr.Store(makeMgr(7))
+	n.replicas[7] = rClosed
+
+	require.NotNil(t, n.Replica(0), "open primary should return manager")
+	require.NotNil(t, n.Replica(1), "in-sync follower should return manager")
+	require.Nil(t, n.Replica(2), "transferring replica must return nil")
+	require.Nil(t, n.Replica(3), "broken replica must return nil")
+	require.Nil(t, n.Replica(4), "deposed replica must return nil")
+	require.Nil(t, n.Replica(5), "idle replica (no primary) must return nil")
+	require.Nil(t, n.Replica(6), "out-of-sync follower must return nil")
+	require.Nil(t, n.Replica(7), "closed replica must return nil")
+}

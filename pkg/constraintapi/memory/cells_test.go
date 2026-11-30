@@ -117,6 +117,57 @@ func TestSemaphoreCellGiveClampsAtZero(t *testing.T) {
 	require.Equal(t, int64(0), v)
 }
 
+func TestSemaphoreCellTakeAndGiveAppliedNeverNegative(t *testing.T) {
+	const capacity = int64(4)
+	var c semaphoreCell
+	var negative atomic.Int64
+	var overshoot atomic.Int64
+
+	var wg sync.WaitGroup
+	// Takers request far more than capacity so any Add+rollback implementation
+	// would transiently overshoot capacity and race with giveApplied.
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5000; i++ {
+				_, after, ok := c.take(capacity, 1, 20)
+				if !ok || after < 0 {
+					negative.Add(1)
+				}
+				if after > capacity {
+					overshoot.Add(1)
+				}
+			}
+		}()
+	}
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5000; i++ {
+				v, _, ok := c.giveApplied(20)
+				if !ok || v < 0 {
+					negative.Add(1)
+				}
+				if cur, ok := c.load(); !ok || cur < 0 {
+					negative.Add(1)
+				} else if cur > capacity {
+					overshoot.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	require.Zero(t, negative.Load(), "counter must never go negative under concurrent take and giveApplied")
+	require.Zero(t, overshoot.Load(), "counter must never overshoot capacity")
+	v, ok := c.load()
+	require.True(t, ok)
+	require.GreaterOrEqual(t, v, int64(0))
+	require.LessOrEqual(t, v, capacity)
+}
+
 func TestSemaphoreCellAdjustClampsAtZero(t *testing.T) {
 	var c semaphoreCell
 	require.True(t, c.set(5))

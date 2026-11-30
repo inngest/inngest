@@ -27,7 +27,8 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 
 	var expired, reclaimed int
 	var firstErr error
-	reclaim := func(seq uint64) {
+	var requeue []uint64
+	reclaim := func(seq uint64, fromDrain bool) {
 		sl := m.slab.get(seq)
 		if sl == nil {
 			return
@@ -56,6 +57,9 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 			if firstErr == nil {
 				firstErr = err
 			}
+			if fromDrain {
+				requeue = append(requeue, seq)
+			}
 			return
 		}
 		if released {
@@ -65,12 +69,22 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 
 	// whole seconds behind now hold only expired leases.  the current second
 	// is checked lease by lease and left in place.
-	m.expiry.drain(nowMS, reclaim)
+	m.expiry.drain(nowMS, func(seq uint64) {
+		reclaim(seq, true)
+	})
 	m.expiry.scan(nowMS, func(seq uint64) {
 		if sl := m.slab.get(seq); sl != nil && sl.expiresAtMS < nowMS {
-			reclaim(seq)
+			reclaim(seq, false)
 		}
 	})
+	// Re-add drained leases whose release failed (e.g. Fence ran mid-drain)
+	// after drain has advanced swept to nowSec-1, so expiry.add places them in
+	// the current second's bucket where the next scan or drain will find them.
+	for _, seq := range requeue {
+		if sl := m.slab.get(seq); sl != nil {
+			m.expiry.add(sl.expiresAtMS, seq)
+		}
+	}
 	if m.sweepInterval <= 0 {
 		m.housekeep(nowMS)
 	}

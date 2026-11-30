@@ -245,8 +245,10 @@ func (c *Coordinator) checkLocal(table *cluster.Table, alone bool, local func(*c
 // it then passes for a recovery that fails after Raft changed.
 func (c *Coordinator) predict() (*cluster.Table, []raft.Server, error) {
 	scratch := &Coordinator{
+		cfg:     Config{Protocols: c.cfg.Protocols},
 		table:   &cluster.Table{},
 		changed: make(chan struct{}),
+		failed:  make(chan struct{}),
 	}
 	var servers []raft.Server
 	snaps, err := c.snaps.List()
@@ -262,11 +264,17 @@ func (c *Coordinator) predict() (*cluster.Table, []raft.Server, error) {
 		if err := (*fsm)(scratch).Restore(rc); err != nil {
 			continue
 		}
+		if err := scratch.Err(); err != nil {
+			return nil, nil, err
+		}
 		from = meta.Index
 		servers = meta.Configuration.Servers
 		break
 	}
 	if len(snaps) > 0 && from == 0 {
+		if err := scratch.Err(); err != nil {
+			return nil, nil, err
+		}
 		return nil, nil, errors.New("no snapshot of this node can be read")
 	}
 	last, err := c.logs.LastIndex()
@@ -281,6 +289,9 @@ func (c *Coordinator) predict() (*cluster.Table, []raft.Server, error) {
 		switch entry.Type {
 		case raft.LogCommand:
 			_ = (*fsm)(scratch).Apply(&entry)
+			if err := scratch.Err(); err != nil {
+				return nil, nil, err
+			}
 		case raft.LogConfiguration:
 			servers = raft.DecodeConfiguration(entry.Data).Servers
 		}
@@ -342,7 +353,7 @@ type answer struct {
 func (c *Coordinator) checkOthers(ctx context.Context, plan *RecoverPlan, table *cluster.Table, servers []raft.Server, forceDead []string) error {
 	c.mu.Lock()
 	addrOf := func(id string) string {
-		return cmp.Or(c.addrs[raft.ServerID(id)], table.Nodes[id].Addr)
+		return cmp.Or(table.Nodes[id].Addr, c.addrs[raft.ServerID(id)])
 	}
 	var addrs []string
 	add := func(addr string) {
@@ -550,10 +561,8 @@ func (c *Coordinator) retire(req RetireRequest) error {
 		return unavailable(errors.New("the node is busy with a Raft operation"))
 	}
 	defer c.raftMu.Unlock()
-	c.mu.Lock()
-	_, retired := c.table.Removed[c.cfg.ID]
-	c.mu.Unlock()
-	if retired {
+	if by, err := c.stable.Get([]byte(retiredKey)); err == nil && len(by) > 0 &&
+		c.raft().State() == raft.Shutdown && c.ctx.Err() != nil {
 		return nil
 	}
 	if id := c.Leader(); id != "" {
@@ -603,7 +612,7 @@ func (c *Coordinator) restartAlone() error {
 	newTransport := c.cfg.newRaftTransport
 	if newTransport == nil {
 		newTransport = func() (raft.Transport, error) {
-			return tcpTransport(c.raftAddr)
+			return tcpTransport(c.raftAddr, c.conf.LogOutput)
 		}
 	}
 	trans, err := newTransport()
@@ -613,8 +622,10 @@ func (c *Coordinator) restartAlone() error {
 	// the log is replayed into an empty table.  the table of this node
 	// already has the commands, and a second run of them changes it.
 	scratch := &Coordinator{
+		cfg:     Config{Protocols: c.cfg.Protocols},
 		table:   &cluster.Table{},
 		changed: make(chan struct{}),
+		failed:  make(chan struct{}),
 	}
 	membership := raft.Configuration{
 		Servers: []raft.Server{{
@@ -632,5 +643,8 @@ func (c *Coordinator) restartAlone() error {
 		return errors.Join(recoverErr, err)
 	}
 	c.current.Store(r)
+	if c.Err() != nil {
+		_ = r.Shutdown().Error()
+	}
 	return recoverErr
 }

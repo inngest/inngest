@@ -104,6 +104,7 @@ func testStatus() admin.ClusterStatus {
 					cluster.ReplicaStatus{
 						Shard:   0,
 						Role:    "primary",
+						Open:    true,
 						LastLSN: 100,
 					},
 					cluster.ReplicaStatus{

@@ -3,6 +3,7 @@ package clusterfx
 import (
 	"context"
 	"errors"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -136,4 +137,49 @@ func TestPprof(t *testing.T) {
 	require.Empty(t, on.probe("/debug/pprof/"))
 	require.Empty(t, on.probe("/debug/pprof/cmdline"))
 	require.Equal(t, "404 404 page not found", off.probe("/debug/pprof/"))
+}
+
+// TestSingleSignalNeverCutsDrain sends a real SIGTERM to Run and verifies
+// that a single OS signal always enters Drain() instead of triggering
+// cutDrain() through a duplicate signal.Notify registration.
+func TestSingleSignalNeverCutsDrain(t *testing.T) {
+	for i := range 3 {
+		cfg := testConfigs(t, 1, 1, 1, 1)[0]
+		cfg.AckTimeout = 30 * time.Second
+		cfg.DrainTimeout = time.Minute
+
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(context.Background(), cfg)
+		}()
+		n := &testNode{
+			t:    t,
+			cfg:  cfg,
+			name: cfg.NamePrefix,
+		}
+		waitReady(t, "start", []*testNode{n})
+
+		// First SIGTERM must start Drain and NOT cut it.
+		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+		require.Eventually(t, func() bool {
+			return n.probe("/ready") == "503 the node drains"
+		}, testWait, 10*time.Millisecond, "iteration %d: first SIGTERM did not enter drain", i)
+
+		select {
+		case err := <-done:
+			t.Fatalf("iteration %d: Run exited after a single SIGTERM (cutDrain triggered): %v", i, err)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Second SIGTERM cuts the drain and stops Run promptly.
+		cut := time.Now()
+		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+		select {
+		case err := <-done:
+			require.NoError(t, err, "iteration %d", i)
+		case <-time.After(testWait):
+			t.Fatalf("iteration %d: Run did not stop after second SIGTERM", i)
+		}
+		require.Less(t, time.Since(cut), 5*time.Second, "iteration %d: second SIGTERM did not cut drain", i)
+	}
 }

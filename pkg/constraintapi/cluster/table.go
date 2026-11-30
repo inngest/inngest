@@ -581,6 +581,12 @@ func (t *Table) expandInSync(c ExpandInSync) error {
 	if err != nil {
 		return err
 	}
+	if _, ok := t.Removed[c.Node]; ok {
+		return rejectf("node %q was removed", c.Node)
+	}
+	if _, ok := t.Nodes[c.Node]; !ok {
+		return rejectf("node %q is not registered", c.Node)
+	}
 	if !slices.Contains(row.Replicas, c.Node) {
 		return rejectf("node %q is not a replica of shard %d", c.Node, c.Shard)
 	}

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -294,7 +295,10 @@ func (rp *replicator) appendLocked(recs []memory.Record, h *memory.Batch) {
 // marksLocked returns how far the log is on one in-sync follower and on
 // every replica the primary waits on.  with nobody to wait on both are the
 // last LSN.  a follower the primary waits on before the table lists it
-// counts for all, and not for two, because it cannot be elected yet.
+// counts for all; when no other replica is in sync yet and an ExpandInSync
+// proposal is already in flight, two must also wait on the proposed
+// expanding follower(s) so a CommitLevelTwo write is not lost if
+// ExpandInSync commits and this primary crashes.
 func (rp *replicator) marksLocked() (two, all uint64) {
 	me := rp.r.n.cfg.Name
 	all = rp.lastLSN
@@ -311,9 +315,13 @@ func (rp *replicator) marksLocked() (two, all uint64) {
 	if n == 0 {
 		two = rp.lastLSN
 	}
-	for node := range rp.expanding {
+	for node, ex := range rp.expanding {
 		if !slices.Contains(rp.row.InSync, node) {
-			all = min(all, rp.acks[node])
+			a := rp.acks[node]
+			all = min(all, a)
+			if n == 0 && ex.proposed {
+				two = min(two, a)
+			}
 		}
 	}
 	return two, all
@@ -394,7 +402,18 @@ func (rp *replicator) maintainLocked(now time.Time) {
 		}
 	}
 
+	tbl := rp.r.n.table.Load()
+	for node := range rp.expanding {
+		if _, removed := tbl.Removed[node]; removed || !slices.Contains(rp.row.Replicas, node) {
+			delete(rp.expanding, node)
+		}
+	}
+
 	for node, fc := range rp.conns {
+		if _, removed := tbl.Removed[node]; removed || !slices.Contains(rp.row.Replicas, node) {
+			rp.dropLocked(fc)
+			continue
+		}
 		if slices.Contains(rp.row.InSync, node) {
 			continue
 		}
@@ -488,13 +507,18 @@ func (rp *replicator) expand(node string, ex *expansion) {
 	}
 	for {
 		ctx, cancel := context.WithTimeout(rp.ctx, cfg.proposeTimeout())
-		_ = cfg.Coordinator.Propose(ctx, cmd)
+		err := cfg.Coordinator.Propose(ctx, cmd)
 		cancel()
+		// a rejection can come from an earlier try of this command that
+		// committed after its timeout.  the follower is then in sync and this
+		// node's table is behind.  the wait below gives the table time to
+		// show that before the follower is dropped.
+		rejected := errors.Is(err, ErrRejected)
 
 		deadline := time.NewTimer(cfg.proposeTimeout())
 		for {
 			rp.mu.Lock()
-			decided := rp.stopped || rp.row.Epoch > ex.epoch || rp.expanding[node] != ex
+			decided := rp.stopped || rp.row.Epoch > ex.epoch || rp.expanding[node] != ex || !slices.Contains(rp.row.Replicas, node)
 			ch := rp.rowCh
 			if decided {
 				if rp.expanding[node] == ex {
@@ -515,9 +539,30 @@ func (rp *replicator) expand(node string, ex *expansion) {
 				continue
 			case <-deadline.C:
 			}
+			if rejected {
+				rp.abandon(node, ex)
+				return
+			}
 			break
 		}
 	}
+}
+
+// abandon ends an expansion that the table rejected.  writes at level
+// all then stop waiting for the follower, and the follower must connect
+// again before the next expansion.  without the drop a rejected expansion
+// starts again at once.
+func (rp *replicator) abandon(node string, ex *expansion) {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	if rp.expanding[node] == ex {
+		delete(rp.expanding, node)
+	}
+	if fc := rp.conns[node]; fc != nil && !slices.Contains(rp.row.InSync, node) {
+		rp.dropLocked(fc)
+	}
+	rp.maintainLocked(time.Now())
+	rp.resolveLocked()
 }
 
 func (rp *replicator) dropLocked(fc *followerConn) {
@@ -582,7 +627,9 @@ func (rp *replicator) accept(h Hello, s Stream) {
 	cfg := &rp.r.n.cfg
 	for {
 		rp.mu.Lock()
-		if rp.stopped || h.Term > rp.term || !slices.Contains(rp.row.Replicas, h.Node) {
+		tbl := rp.r.n.table.Load()
+		_, removed := tbl.Removed[h.Node]
+		if rp.stopped || h.Term > rp.term || removed || !slices.Contains(rp.row.Replicas, h.Node) {
 			rp.mu.Unlock()
 			_ = s.Close()
 			return
@@ -667,7 +714,9 @@ func (rp *replicator) transfer(j joinRequest) {
 		// a node whose ExpandInSync is still open may enter the in-sync set
 		// at any moment.  it must not start from an empty state then.
 		ex := rp.expanding[j.node]
-		if rp.stopped || slices.Contains(rp.row.InSync, j.node) || (ex != nil && ex.proposed) {
+		tbl := rp.r.n.table.Load()
+		_, removed := tbl.Removed[j.node]
+		if rp.stopped || removed || !slices.Contains(rp.row.Replicas, j.node) || slices.Contains(rp.row.InSync, j.node) || (ex != nil && ex.proposed) {
 			rp.mu.Unlock()
 			return
 		}

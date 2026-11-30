@@ -214,12 +214,19 @@ func (r *wireReader) str() string {
 	return string(r.bytes())
 }
 
-// count returns a list length.  a length the rest of the message cannot
-// fit, at one byte an entry, is a failure, so a bad length never sizes an
-// allocation.
-func (r *wireReader) count() int {
+func (r *wireReader) bool() bool {
+	return r.byte() != 0
+}
+
+// count returns a list length whose entries take at least minElemBytes each.
+// a length the rest of the message cannot fit is a failure, so a bad length
+// never sizes an allocation.
+func (r *wireReader) count(minElemBytes int) int {
 	n := r.uvarint()
-	if n > uint64(len(r.b)) {
+	if minElemBytes < 1 {
+		minElemBytes = 1
+	}
+	if n > uint64(len(r.b)/minElemBytes) {
 		r.fail()
 		return 0
 	}
@@ -401,13 +408,13 @@ func appendConstraintItems(dst []byte, items []constraintapi.ConstraintItem) []b
 }
 
 func (r *wireReader) constraintItems() []constraintapi.ConstraintItem {
-	n := r.count()
+	n := r.count(2)
 	if n == 0 {
 		return nil
 	}
-	out := make([]constraintapi.ConstraintItem, n)
-	for i := range out {
-		out[i] = r.constraintItem()
+	out := make([]constraintapi.ConstraintItem, 0, min(n, maxPrealloc))
+	for i := 0; i < n && r.err == nil; i++ {
+		out = append(out, r.constraintItem())
 	}
 	return out
 }
@@ -466,52 +473,52 @@ func (r *wireReader) constraintConfig() constraintapi.ConstraintConfig {
 	cfg.Concurrency.FunctionConcurrency = int(r.varint())
 	cfg.Concurrency.AccountRunConcurrency = int(r.varint())
 	cfg.Concurrency.FunctionRunConcurrency = int(r.varint())
-	if n := r.count(); n > 0 {
-		cfg.Concurrency.CustomConcurrencyKeys = make([]constraintapi.CustomConcurrencyLimit, n)
-		for i := range cfg.Concurrency.CustomConcurrencyKeys {
-			cfg.Concurrency.CustomConcurrencyKeys[i] = constraintapi.CustomConcurrencyLimit{
+	if n := r.count(4); n > 0 {
+		cfg.Concurrency.CustomConcurrencyKeys = make([]constraintapi.CustomConcurrencyLimit, 0, min(n, maxPrealloc))
+		for i := 0; i < n && r.err == nil; i++ {
+			cfg.Concurrency.CustomConcurrencyKeys = append(cfg.Concurrency.CustomConcurrencyKeys, constraintapi.CustomConcurrencyLimit{
 				Mode:              enums.ConcurrencyMode(r.varint()),
 				Scope:             enums.ConcurrencyScope(r.varint()),
 				Limit:             int(r.varint()),
 				KeyExpressionHash: r.str(),
-			}
+			})
 		}
 	}
 
-	if n := r.count(); n > 0 {
-		cfg.RateLimit = make([]constraintapi.RateLimitConfig, n)
-		for i := range cfg.RateLimit {
-			cfg.RateLimit[i] = constraintapi.RateLimitConfig{
+	if n := r.count(4); n > 0 {
+		cfg.RateLimit = make([]constraintapi.RateLimitConfig, 0, min(n, maxPrealloc))
+		for i := 0; i < n && r.err == nil; i++ {
+			cfg.RateLimit = append(cfg.RateLimit, constraintapi.RateLimitConfig{
 				Scope:             enums.RateLimitScope(r.varint()),
 				Limit:             int(r.varint()),
 				Period:            int(r.varint()),
 				KeyExpressionHash: r.str(),
-			}
+			})
 		}
 	}
 
-	if n := r.count(); n > 0 {
-		cfg.Throttle = make([]constraintapi.ThrottleConfig, n)
-		for i := range cfg.Throttle {
-			cfg.Throttle[i] = constraintapi.ThrottleConfig{
+	if n := r.count(5); n > 0 {
+		cfg.Throttle = make([]constraintapi.ThrottleConfig, 0, min(n, maxPrealloc))
+		for i := 0; i < n && r.err == nil; i++ {
+			cfg.Throttle = append(cfg.Throttle, constraintapi.ThrottleConfig{
 				Scope:             enums.ThrottleScope(r.varint()),
 				KeyExpressionHash: r.str(),
 				Limit:             int(r.varint()),
 				Burst:             int(r.varint()),
 				Period:            int(r.varint()),
-			}
+			})
 		}
 	}
 
-	if n := r.count(); n > 0 {
-		cfg.Semaphores = make([]constraintapi.Semaphore, n)
-		for i := range cfg.Semaphores {
-			cfg.Semaphores[i] = constraintapi.Semaphore{
+	if n := r.count(4); n > 0 {
+		cfg.Semaphores = make([]constraintapi.Semaphore, 0, min(n, maxPrealloc))
+		for i := 0; i < n && r.err == nil; i++ {
+			cfg.Semaphores = append(cfg.Semaphores, constraintapi.Semaphore{
 				ID:               r.str(),
 				EvaluatedKeyHash: r.str(),
 				Weight:           r.varint(),
 				Release:          constraintapi.SemaphoreReleaseMode(r.varint()),
-			}
+			})
 		}
 	}
 	return cfg
@@ -529,17 +536,17 @@ func appendUsage(dst []byte, usage []constraintapi.ConstraintUsage) []byte {
 }
 
 func (r *wireReader) usage() []constraintapi.ConstraintUsage {
-	n := r.count()
+	n := r.count(4)
 	if n == 0 {
 		return nil
 	}
-	out := make([]constraintapi.ConstraintUsage, n)
-	for i := range out {
-		out[i] = constraintapi.ConstraintUsage{
+	out := make([]constraintapi.ConstraintUsage, 0, min(n, maxPrealloc))
+	for i := 0; i < n && r.err == nil; i++ {
+		out = append(out, constraintapi.ConstraintUsage{
 			Constraint: r.constraintItem(),
 			Used:       int(r.varint()),
 			Limit:      int(r.varint()),
-		}
+		})
 	}
 	return out
 }
@@ -626,6 +633,7 @@ func appendRequest(dst []byte, q *Request) ([]byte, error) {
 		dst = appendSource(dst, rl.Source)
 		dst = binary.AppendVarint(dst, int64(rl.RequestAttempt))
 		dst = appendTime(dst, rl.LeaseIssuedAt)
+		dst = appendBool(dst, rl.ForceReleaseSemaphores)
 		return dst, nil
 	case OpCheck:
 		c := q.Check
@@ -646,10 +654,12 @@ func appendRequest(dst []byte, q *Request) ([]byte, error) {
 
 func decodeRequestFrame(b []byte) (Message, error) {
 	r := &wireReader{b: b}
-	n := r.count()
-	f := RequestFrame{Reqs: make([]Request, n)}
+	n := r.count(18)
+	f := RequestFrame{Reqs: make([]Request, 0, min(n, maxPrealloc))}
 	for i := 0; i < n && r.err == nil; i++ {
-		readRequest(r, &f.Reqs[i])
+		var q Request
+		readRequest(r, &q)
+		f.Reqs = append(f.Reqs, q)
 	}
 	if r.err != nil {
 		return nil, r.err
@@ -673,15 +683,15 @@ func readRequest(r *wireReader, q *Request) {
 			Constraints:    r.constraintItems(),
 			Amount:         int(r.varint()),
 		}
-		if n := r.count(); n > 0 {
-			a.LeaseIdempotencyKeys = make([]string, n)
-			for i := range a.LeaseIdempotencyKeys {
-				a.LeaseIdempotencyKeys[i] = r.str()
+		if n := r.count(1); n > 0 {
+			a.LeaseIdempotencyKeys = make([]string, 0, min(n, maxPrealloc))
+			for i := 0; i < n && r.err == nil; i++ {
+				a.LeaseIdempotencyKeys = append(a.LeaseIdempotencyKeys, r.str())
 			}
 		}
-		if n := r.count(); n > 0 {
-			a.LeaseRunIDs = make(map[string]ulid.ULID, n)
-			for range n {
+		if n := r.count(17); n > 0 {
+			a.LeaseRunIDs = make(map[string]ulid.ULID, min(n, maxPrealloc))
+			for i := 0; i < n && r.err == nil; i++ {
 				k := r.str()
 				a.LeaseRunIDs[k] = r.ulid()
 			}
@@ -707,13 +717,14 @@ func readRequest(r *wireReader, q *Request) {
 		}
 	case OpRelease:
 		q.Release = &constraintapi.CapacityReleaseRequest{
-			CommitLevel:    constraintapi.CommitLevel(r.byte()),
-			IdempotencyKey: r.str(),
-			AccountID:      r.uuid(),
-			LeaseID:        r.ulid(),
-			Source:         r.source(),
-			RequestAttempt: int(r.varint()),
-			LeaseIssuedAt:  r.time(),
+			CommitLevel:            constraintapi.CommitLevel(r.byte()),
+			IdempotencyKey:         r.str(),
+			AccountID:              r.uuid(),
+			LeaseID:                r.ulid(),
+			Source:                 r.source(),
+			RequestAttempt:         int(r.varint()),
+			LeaseIssuedAt:          r.time(),
+			ForceReleaseSemaphores: r.bool(),
 		}
 	case OpCheck:
 		q.Check = &constraintapi.CapacityCheckRequest{
@@ -839,14 +850,16 @@ func appendResponse(dst []byte, p *Response) ([]byte, error) {
 
 func decodeResponseFrame(b []byte) (Message, error) {
 	r := &wireReader{b: b}
-	ack := r.byte() != 0
-	n := r.count()
+	ack := r.bool()
+	n := r.count(3)
 	f := ResponseFrame{
 		Ack:   ack,
-		Resps: make([]Response, n),
+		Resps: make([]Response, 0, min(n, maxPrealloc)),
 	}
 	for i := 0; i < n && r.err == nil; i++ {
-		readResponse(r, &f.Resps[i])
+		var resp Response
+		readResponse(r, &resp)
+		f.Resps = append(f.Resps, resp)
 	}
 	if r.err != nil {
 		return nil, r.err
@@ -877,13 +890,13 @@ func readResponse(r *wireReader, p *Response) {
 		a := &constraintapi.CapacityAcquireResponse{
 			RequestID: r.ulid(),
 		}
-		if n := r.count(); n > 0 {
-			a.Leases = make([]constraintapi.CapacityLease, n)
-			for i := range a.Leases {
-				a.Leases[i] = constraintapi.CapacityLease{
+		if n := r.count(17); n > 0 {
+			a.Leases = make([]constraintapi.CapacityLease, 0, min(n, maxPrealloc))
+			for i := 0; i < n && r.err == nil; i++ {
+				a.Leases = append(a.Leases, constraintapi.CapacityLease{
 					LeaseID:        r.ulid(),
 					IdempotencyKey: r.str(),
-				}
+				})
 			}
 		}
 		a.LimitingConstraints = r.constraintItems()

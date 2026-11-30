@@ -51,6 +51,9 @@ type replica struct {
 	transferring bool
 	selfShrinkAt time.Time
 	closed       bool
+	// stopping holds done channels of in-flight fol.stop() / rep.stop() calls
+	// so fence() and close() wait for them before reading lastLSN or closing mgr.
+	stopping []chan struct{}
 
 	// applyMu is taken by whoever changes the manager, the tail and lastLSN
 	// together outside the follower goroutine.
@@ -179,23 +182,56 @@ func (r *replica) reconcile(ctx context.Context, row ShardRow) {
 	}
 }
 
-// reset starts the shard empty with a new nonce.  the table does this when
-// no copy with every answered write is left.
-func (r *replica) reset(nonce uint32) {
-	r.mu.Lock()
-	fol, rep := r.fol, r.rep
-	r.fol, r.rep = nil, nil
-	r.mode = modeFollower
-	r.open.Store(false)
-	r.nonce = nonce
-	r.transferring = false
-	r.mu.Unlock()
+// detachLocked takes fol and/or rep off the replica and registers a done
+// channel so concurrent fence() / close() calls wait for their stop() to
+// finish.  caller holds r.mu.
+func (r *replica) detachLocked(takeFol, takeRep bool) (*follower, *replicator, chan struct{}) {
+	var fol *follower
+	var rep *replicator
+	if takeFol {
+		fol, r.fol = r.fol, nil
+	}
+	if takeRep {
+		rep, r.rep = r.rep, nil
+	}
+	if fol == nil && rep == nil {
+		return nil, nil, nil
+	}
+	done := make(chan struct{})
+	r.stopping = append(r.stopping, done)
+	return fol, rep, done
+}
+
+// finishStop stops fol and rep without holding r.mu and signals done.
+func (r *replica) finishStop(fol *follower, rep *replicator, done chan struct{}) {
+	if done == nil {
+		return
+	}
 	if fol != nil {
 		fol.stop()
 	}
 	if rep != nil {
 		rep.stop(ErrNotPrimary)
 	}
+	close(done)
+	r.mu.Lock()
+	if i := slices.Index(r.stopping, done); i >= 0 {
+		r.stopping = slices.Delete(r.stopping, i, i+1)
+	}
+	r.mu.Unlock()
+}
+
+// reset starts the shard empty with a new nonce.  the table does this when
+// no copy with every answered write is left.
+func (r *replica) reset(nonce uint32) {
+	r.mu.Lock()
+	fol, rep, done := r.detachLocked(true, true)
+	r.mode = modeFollower
+	r.open.Store(false)
+	r.nonce = nonce
+	r.transferring = false
+	r.mu.Unlock()
+	r.finishStop(fol, rep, done)
 	if _, err := r.replaceManager(); err != nil {
 		r.n.log().Error("building a manager failed", "shard", r.shard, "err", err)
 	}
@@ -266,16 +302,13 @@ func (r *replica) follow(row ShardRow) {
 		return
 	}
 	if r.mode != modeFollower {
-		rep := r.rep
-		r.rep = nil
+		_, rep, done := r.detachLocked(false, true)
 		if r.mode == modePrimary {
 			r.mode = modeDeposed
 			r.open.Store(false)
 		}
 		r.mu.Unlock()
-		if rep != nil {
-			rep.stop(ErrNotPrimary)
-		}
+		r.finishStop(nil, rep, done)
 		if slices.Contains(row.InSync, me) {
 			// the table can still elect this node.  it keeps the state it
 			// has until the table shows it out of the in-sync set.
@@ -287,24 +320,21 @@ func (r *replica) follow(row ShardRow) {
 			return
 		}
 		r.mu.Lock()
-		if r.mode == modePrimary {
+		if row.Term < r.term || r.closed || r.mode == modePrimary {
 			r.mu.Unlock()
 			return
 		}
 		r.mode = modeFollower
 		r.transferring = false
 	}
-	r.term = row.Term
+	r.term = max(r.term, row.Term)
 	if r.fol != nil && r.fol.primary == row.Primary && r.fol.term == row.Term {
 		r.mu.Unlock()
 		return
 	}
-	old := r.fol
-	r.fol = nil
+	old, _, done := r.detachLocked(true, false)
 	r.mu.Unlock()
-	if old != nil {
-		old.stop()
-	}
+	r.finishStop(old, nil, done)
 	if r.n.draining.Load() {
 		return
 	}
@@ -342,19 +372,13 @@ func (r *replica) shrinkSelf(row ShardRow) {
 // idle stops the replica's work while the row names no primary.
 func (r *replica) idle() {
 	r.mu.Lock()
-	fol, rep := r.fol, r.rep
-	r.fol, r.rep = nil, nil
+	fol, rep, done := r.detachLocked(true, true)
 	if r.mode == modePrimary {
 		r.mode = modeDeposed
 		r.open.Store(false)
 	}
 	r.mu.Unlock()
-	if fol != nil {
-		fol.stop()
-	}
-	if rep != nil {
-		rep.stop(ErrNotPrimary)
-	}
+	r.finishStop(fol, rep, done)
 }
 
 // lead makes the replica the primary of the row's term.
@@ -371,8 +395,7 @@ func (r *replica) lead(ctx context.Context, row ShardRow) {
 		return
 	}
 	r.term = row.Term
-	fol, rep := r.fol, r.rep
-	r.fol, r.rep = nil, nil
+	fol, rep, done := r.detachLocked(true, true)
 	if r.mode == modePrimary {
 		r.mode = modeDeposed
 		r.open.Store(false)
@@ -381,12 +404,7 @@ func (r *replica) lead(ctx context.Context, row ShardRow) {
 	r.promoteCancel = cancel
 	r.mu.Unlock()
 
-	if fol != nil {
-		fol.stop()
-	}
-	if rep != nil {
-		rep.stop(ErrNotPrimary)
-	}
+	r.finishStop(fol, rep, done)
 	r.promote(pctx, row.Term)
 
 	r.mu.Lock()
@@ -602,9 +620,17 @@ func (r *replica) applyTail(ctx context.Context, reply TailReply) bool {
 		err = fmt.Errorf("cluster: reply says %d records and has %d", reply.Count, len(recs))
 	}
 	if err == nil {
-		recs = r.keep(recs, reply.FirstLSN, reply.Data)
-		r.lastLSN.Store(last + uint64(len(recs)))
-		err = r.mgr.Load().Apply(recs)
+		// apply before keeping and advancing lastLSN, so a failed Apply never
+		// leaves an inflated tail/lastLSN on a broken replica.
+		skip := (last + 1) - reply.FirstLSN
+		applyRecs := recs[skip:]
+		err = r.mgr.Load().Apply(applyRecs)
+		if err == nil {
+			r.keep(recs, reply.FirstLSN, reply.Data)
+			next := last + uint64(len(applyRecs))
+			r.lastLSN.Store(next)
+			r.applied.Store(next)
+		}
 	}
 	if err != nil {
 		r.n.log().Error("applying pulled records failed", "shard", r.shard, "err", err)
@@ -615,7 +641,6 @@ func (r *replica) applyTail(ctx context.Context, reply TailReply) bool {
 		r.mu.Unlock()
 		return false
 	}
-	r.applied.Store(r.lastLSN.Load())
 	return true
 }
 
@@ -672,8 +697,8 @@ func (r *replica) fence(term uint64) (lastLSN uint64, ok bool) {
 		return 0, false
 	}
 	r.term = term
-	fol, rep := r.fol, r.rep
-	r.fol, r.rep = nil, nil
+	wait := slices.Clone(r.stopping)
+	fol, rep, done := r.detachLocked(true, true)
 	cancel := r.promoteCancel
 	if r.mode == modePrimary {
 		r.mode = modeDeposed
@@ -684,15 +709,21 @@ func (r *replica) fence(term uint64) (lastLSN uint64, ok bool) {
 	if cancel != nil {
 		cancel()
 	}
-	if fol != nil {
-		fol.stop()
-	}
-	if rep != nil {
-		rep.stop(ErrNotPrimary)
+	r.finishStop(fol, rep, done)
+	for _, ch := range wait {
+		<-ch
 	}
 	r.applyMu.Lock()
-	lastLSN = r.lastLSN.Load()
+	r.mu.Lock()
+	invalid := r.closed || r.mode == modeBroken || r.transferring || r.term > term
+	if !invalid {
+		lastLSN = r.lastLSN.Load()
+	}
+	r.mu.Unlock()
 	r.applyMu.Unlock()
+	if invalid {
+		return 0, false
+	}
 	r.nudge()
 	return lastLSN, true
 }
@@ -819,19 +850,17 @@ func (r *replica) leaveInSync(ctx context.Context) error {
 func (r *replica) close() {
 	r.mu.Lock()
 	r.closed = true
-	fol, rep := r.fol, r.rep
-	r.fol, r.rep = nil, nil
+	wait := slices.Clone(r.stopping)
+	fol, rep, done := r.detachLocked(true, true)
 	cancel := r.promoteCancel
 	r.open.Store(false)
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if fol != nil {
-		fol.stop()
-	}
-	if rep != nil {
-		rep.stop(ErrNotPrimary)
+	r.finishStop(fol, rep, done)
+	for _, ch := range wait {
+		<-ch
 	}
 	if mgr := r.mgr.Load(); mgr != nil {
 		_ = mgr.Close()

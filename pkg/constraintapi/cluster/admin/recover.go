@@ -23,6 +23,9 @@ const recoverTimeout = time.Minute
 type RecoverRequest struct {
 	// DryRun returns the plan and changes nothing.
 	DryRun bool `json:",omitempty"`
+	// Confirmed must be true when DryRun is false.  the server refuses a
+	// destructive recovery request that does not set Confirmed.
+	Confirmed bool `json:",omitempty"`
 	// ForceDead is the IDs of the dropped nodes that the operator stopped.
 	// see raftcoord.RecoverOptions.
 	ForceDead []string `json:",omitempty"`
@@ -63,9 +66,15 @@ func (s *Server) handleRecover(mux *cluster.Mux) {
 	// context after it stops Raft.
 	mux.Handle(RecoverRequest{}, func(first cluster.Message, st cluster.Stream) {
 		defer st.Close()
+		req := first.(RecoverRequest)
+		if !req.DryRun && !req.Confirmed {
+			_ = st.Send(RecoverReply{
+				Error: ErrNotConfirmed.Error(),
+			})
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), recoverTimeout)
 		defer cancel()
-		req := first.(RecoverRequest)
 		plan, err := r.Recover(ctx, raftcoord.RecoverOptions{
 			DryRun:    req.DryRun,
 			ForceDead: req.ForceDead,
@@ -107,6 +116,7 @@ func (c *Client) Recover(ctx context.Context, addr string, opts RecoverOptions) 
 	confirmed := opts.DryRun || opts.Confirm
 	m, err := c.call(ctx, addr, RecoverRequest{
 		DryRun:    opts.DryRun || !confirmed,
+		Confirmed: !opts.DryRun && opts.Confirm,
 		ForceDead: opts.ForceDead,
 	})
 	if err != nil {

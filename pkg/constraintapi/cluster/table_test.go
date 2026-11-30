@@ -1032,3 +1032,29 @@ func TestTableReplaceRecoveredSeat(t *testing.T) {
 		"c": "e",
 	}, tbl.Removed)
 }
+
+func TestTableExpandInSyncRejectsRemovedNode(t *testing.T) {
+	tbl := newTable(t, 3)
+	require.NoError(t, tbl.Apply(Recover{
+		Node: "a",
+	}))
+	// b still holds a replica seat after Recover, but it is in Removed and
+	// deleted from Nodes, so it must not re-enter InSync and block ReplaceNode.
+	require.Contains(t, tbl.Shards[0].Replicas, "b")
+	require.Contains(t, tbl.Removed, "b")
+	requireRejected(t, tbl, ExpandInSync{
+		Shard: 0,
+		Epoch: tbl.Shards[0].Epoch,
+		Node:  "b",
+	})
+
+	require.NoError(t, tbl.Apply(RegisterNode{
+		ID:     "d",
+		Addr:   "d-addr",
+		BootID: "d-boot-1",
+	}))
+	require.NoError(t, tbl.Apply(ReplaceNode{
+		Old: "b",
+		New: "d",
+	}))
+}

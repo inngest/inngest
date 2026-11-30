@@ -15,6 +15,10 @@ import (
 // no timeout.
 const DefaultDrainTimeout = 30 * time.Second
 
+// MaxDrainTimeout caps DrainRequest.Timeout so a caller cannot keep a drain
+// goroutine running indefinitely.
+const MaxDrainTimeout = 5 * time.Minute
+
 // StatusRequest asks one node for its status.  the node answers with one
 // StatusReply.
 type StatusRequest struct{}
@@ -82,16 +86,18 @@ type Membership interface {
 
 // Server answers the admin messages for one node.
 type Server struct {
-	node    *cluster.Node
-	members Membership
+	node            *cluster.Node
+	members         Membership
+	maxDrainTimeout time.Duration
 }
 
 // NewServer adds the admin handlers to mux.  members is nil when the node
 // runs no Raft.
 func NewServer(node *cluster.Node, members Membership, mux *cluster.Mux) *Server {
 	s := &Server{
-		node:    node,
-		members: members,
+		node:            node,
+		members:         members,
+		maxDrainTimeout: MaxDrainTimeout,
 	}
 	mux.Handle(StatusRequest{}, s.onStatus)
 	mux.Handle(DrainRequest{}, s.onDrain)
@@ -125,6 +131,9 @@ func (s *Server) onDrain(first cluster.Message, st cluster.Stream) {
 	timeout := first.(DrainRequest).Timeout
 	if timeout <= 0 {
 		timeout = DefaultDrainTimeout
+	}
+	if s.maxDrainTimeout > 0 && timeout > s.maxDrainTimeout {
+		timeout = s.maxDrainTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

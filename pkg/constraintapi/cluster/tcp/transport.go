@@ -28,26 +28,74 @@ const (
 	maxKept = 1 << 20
 	// headerSize is the big endian body length in front of every message.
 	headerSize = 4
+
+	defaultDialTimeout     = 5 * time.Second
+	defaultWriteTimeout    = 10 * time.Second
+	defaultKeepAlivePeriod = 15 * time.Second
+	defaultMaxConns        = 10_000
 )
 
 var sendBufs = sync.Pool{
 	New: func() any { return new([]byte) },
 }
 
-// Transport opens one TCP connection per stream.
-type Transport struct{}
+// Transport opens one TCP connection per stream.  zero-value fields use
+// safe defaults.
+type Transport struct {
+	// DialTimeout bounds TCP dials.  default 5s.
+	DialTimeout time.Duration
+	// WriteTimeout bounds each Send write call so a stalled peer cannot
+	// block a writer goroutine indefinitely.  default 10s.
+	WriteTimeout time.Duration
+	// KeepAlivePeriod is the TCP keepalive period.  default 15s.
+	KeepAlivePeriod time.Duration
+	// MaxConns caps concurrent accepted connections per Listener.  default 10000.
+	MaxConns int
+}
 
 // New returns a transport.  it has no state and is safe for concurrent use.
 func New() *Transport {
 	return &Transport{}
 }
 
+func (t *Transport) dialTimeout() time.Duration {
+	if t.DialTimeout > 0 {
+		return t.DialTimeout
+	}
+	return defaultDialTimeout
+}
+
+func (t *Transport) writeTimeout() time.Duration {
+	if t.WriteTimeout > 0 {
+		return t.WriteTimeout
+	}
+	return defaultWriteTimeout
+}
+
+func (t *Transport) keepAlivePeriod() time.Duration {
+	if t.KeepAlivePeriod > 0 {
+		return t.KeepAlivePeriod
+	}
+	return defaultKeepAlivePeriod
+}
+
+func (t *Transport) maxConns() int {
+	if t.MaxConns > 0 {
+		return t.MaxConns
+	}
+	return defaultMaxConns
+}
+
 var _ cluster.Transport = (*Transport)(nil)
 
 // Listener is the closer that Listen returns.
 type Listener struct {
-	ln   net.Listener
-	done chan struct{}
+	ln              net.Listener
+	done            chan struct{}
+	maxConns        int
+	writeTimeout    time.Duration
+	keepAlivePeriod time.Duration
+	active          atomic.Int64
 }
 
 // Listen accepts TCP connections at addr and calls accept on a new goroutine
@@ -58,8 +106,11 @@ func (t *Transport) Listen(addr string, accept func(cluster.Stream)) (io.Closer,
 		return nil, err
 	}
 	l := &Listener{
-		ln:   ln,
-		done: make(chan struct{}),
+		ln:              ln,
+		done:            make(chan struct{}),
+		maxConns:        t.maxConns(),
+		writeTimeout:    t.writeTimeout(),
+		keepAlivePeriod: t.keepAlivePeriod(),
 	}
 	go l.serve(accept)
 	return l, nil
@@ -78,7 +129,15 @@ func (l *Listener) serve(accept func(cluster.Stream)) {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		go accept(newStream(conn))
+		if l.active.Add(1) > int64(l.maxConns) {
+			l.active.Add(-1)
+			_ = conn.Close()
+			continue
+		}
+		s := newStream(conn, l.writeTimeout, l.keepAlivePeriod, func() {
+			l.active.Add(-1)
+		})
+		go accept(s)
 	}
 }
 
@@ -99,7 +158,10 @@ func (l *Listener) Close() error {
 // and the error of the dial unless ctx ended first.
 func (t *Transport) Dial(ctx context.Context, addr string) (cluster.Stream, error) {
 	stats.start()
-	var d net.Dialer
+	d := net.Dialer{
+		Timeout:   t.dialTimeout(),
+		KeepAlive: t.keepAlivePeriod(),
+	}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -110,12 +172,14 @@ func (t *Transport) Dial(ctx context.Context, addr string) (cluster.Stream, erro
 		return nil, fmt.Errorf("%w: %w", cluster.ErrDialRefused, err)
 	}
 	stats.dials[dialOK].Add(1)
-	return newStream(conn), nil
+	return newStream(conn, t.writeTimeout(), t.keepAlivePeriod(), nil), nil
 }
 
 // stream is one end of a connection.
 type stream struct {
-	conn net.Conn
+	conn         net.Conn
+	writeTimeout time.Duration
+	onClose      func()
 	// failed is the first error of the stream.  the connection is closed
 	// when it is set, and every later Send and Recv returns it.
 	failed atomic.Pointer[error]
@@ -130,19 +194,31 @@ type stream struct {
 	counter *byteCounter
 }
 
-func newStream(conn net.Conn) *stream {
+func newStream(conn net.Conn, writeTimeout, keepAlivePeriod time.Duration, onClose func()) *stream {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		// a small message such as an Ack goes out at once and does not wait
 		// for more bytes.
 		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		if keepAlivePeriod > 0 {
+			_ = tc.SetKeepAlivePeriod(keepAlivePeriod)
+		}
 	}
 	stats.start()
 	stats.connections.Add(1)
 	return &stream{
-		conn:    conn,
-		br:      bufio.NewReaderSize(conn, 64<<10),
-		counter: stats.counter(),
+		conn:         conn,
+		writeTimeout: writeTimeout,
+		onClose:      onClose,
+		br:           bufio.NewReaderSize(conn, 64<<10),
+		counter:      stats.counter(),
 	}
+}
+
+// SetReadDeadline sets the deadline for future Recv calls.  a zero value
+// clears the deadline.
+func (s *stream) SetReadDeadline(t time.Time) error {
+	return s.conn.SetReadDeadline(t)
 }
 
 // fail ends the stream with err unless it has ended already.  it returns
@@ -151,6 +227,9 @@ func (s *stream) fail(err error) error {
 	if s.failed.CompareAndSwap(nil, &err) {
 		_ = s.conn.Close()
 		stats.connections.Add(-1)
+		if s.onClose != nil {
+			s.onClose()
+		}
 	}
 	return *s.failed.Load()
 }
@@ -173,6 +252,11 @@ func (s *stream) Send(m cluster.Message) error {
 	if err == nil {
 		binary.BigEndian.PutUint32(b, uint32(len(b)-headerSize))
 		s.wmu.Lock()
+		// the deadline stays set after the write.  the next Send sets a new
+		// one before it writes, so one timer change per frame is enough.
+		if s.writeTimeout > 0 {
+			_ = s.conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+		}
 		_, err = s.conn.Write(b)
 		s.wmu.Unlock()
 		if err != nil {

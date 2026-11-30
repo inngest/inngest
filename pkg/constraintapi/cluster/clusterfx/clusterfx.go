@@ -273,6 +273,7 @@ func (s *Store) start(context.Context) error {
 		Mux:               s.mux,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		HeartbeatTimeout:  cfg.HeartbeatTimeout,
+		Logger:            s.logr.With("component", "raft"),
 		Protocols:         cfg.protocols,
 		MaxActiveProtocol: cfg.MaxActiveProtocol,
 		InMemory:          true,
@@ -302,6 +303,9 @@ func (s *Store) start(context.Context) error {
 		s.close()
 		return err
 	}
+	// Admin RPCs share Addr with cluster traffic (admin.Client discovers nodes
+	// through Table.Nodes[].Addr); isolate Addr at the network layer and keep
+	// RecoverRequest.Confirmed as the server-side guard.
 	admin.NewServer(s.node, s.coord, s.mux)
 	if err := s.startHealth(); err != nil {
 		s.close()
@@ -325,6 +329,7 @@ func (s *Store) run(ctx context.Context) error {
 	defer tick.Stop()
 	metricsTick := time.NewTicker(metricsEvery)
 	defer metricsTick.Stop()
+	var removedAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -335,6 +340,18 @@ func (s *Store) run(ctx context.Context) error {
 			return s.incompatible(s.coord.Err())
 		case <-tick.C:
 			if s.node.Removed() {
+				// Keep the Raft coordinator alive until Raft membership
+				// reconciliation removes this node as a voter, so a replaced
+				// voter (e.g. in a 2-voter cluster) does not shut down before
+				// its vote is used to commit RemoveServer(self).
+				if s.isRaftVoter() {
+					if removedAt.IsZero() {
+						removedAt = time.Now()
+					}
+					if time.Since(removedAt) < s.cfg.DrainTimeout {
+						continue
+					}
+				}
 				return ErrReplaced
 			}
 			if err := s.node.Refused(); err != nil {
@@ -342,6 +359,22 @@ func (s *Store) run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+func (s *Store) isRaftVoter() bool {
+	if s.coord == nil {
+		return false
+	}
+	members, err := s.coord.Members()
+	if err != nil {
+		return false
+	}
+	for _, m := range members {
+		if m.ID == s.name && m.Voter {
+			return true
+		}
+	}
+	return false
 }
 
 // incompatible logs why the node cannot follow the cluster and returns the
@@ -403,22 +436,23 @@ func (s *Store) drainCut() bool {
 	}
 }
 
-// close closes what start opened.  the node goes first, because a node
-// with a closed coordinator still reaches the Raft leader through the
-// transport.
+// close closes what start opened.  the health server and listener close
+// first so no new inbound connections or probes are accepted while the node
+// and coordinator shut down.  the node closes before the coordinator because
+// outbound RPCs use the transport dialer, not the listener.
 func (s *Store) close() {
 	s.closed.Store(true)
 	s.reportReady(context.Background())
+	if s.health != nil {
+		_ = s.health.Close()
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
 	if s.node != nil {
 		_ = s.node.Close()
 	}
 	if s.coord != nil {
 		_ = s.coord.Close()
-	}
-	if s.listener != nil {
-		_ = s.listener.Close()
-	}
-	if s.health != nil {
-		_ = s.health.Close()
 	}
 }

@@ -1276,3 +1276,282 @@ func TestReplicaReplayExpires(t *testing.T) {
 	follower.FollowerHousekeep()
 	require.Zero(t, follower.acqIdem.len())
 }
+
+// TestPromoteCloseConcurrent verifies that concurrent Promote and Close never
+// panic on sync.WaitGroup or leak the sweeper goroutine.
+func TestPromoteCloseConcurrent(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		m, err := NewManager(
+			WithShardName("follower"),
+			WithSweepInterval(time.Millisecond),
+			WithNonce(replNonce),
+			WithFollower(),
+		)
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			m.Promote(nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			require.NoError(t, m.Close())
+		}()
+		close(start)
+		wg.Wait()
+
+		// Close must be idempotent and done must be closed once Close returns.
+		require.NoError(t, m.Close())
+		select {
+		case <-m.done:
+		default:
+			t.Fatal("manager done channel not closed after Close")
+		}
+	}
+}
+
+// TestSetLogResetsConstraintSetLogged verifies that after Fence -> Fail ->
+// SetLog(newLog), a subsequent Acquire re-emits RecSet on the new log even
+// when hitting the exact same log buffer as before, so a follower applies it
+// cleanly without "grant for unknown constraint set".
+func TestSetLogResetsConstraintSetLogged(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClockAt(replStart)
+	primary, l1 := newReplPrimary(t, clock)
+	pump1 := startReplPump(t, l1)
+
+	shape := replShapes(1)[0]
+	req1 := shape.acquire(clock, "before-fence", 1)
+	_, acqKey1, ierr := primary.resolve(req1)
+	require.NoError(t, ierr)
+	route1 := acqKey1 % logBuffers
+
+	// First acquire populates primary.sets and sets the logged bit for route1.
+	resp1, err := primary.Acquire(ctx, req1)
+	require.NoError(t, err)
+	require.Len(t, resp1.Leases, 1)
+
+	// Depose primary: Fence, stop old pump, fail old log.
+	primary.Fence()
+	pump1.close()
+	l1.Fail(errors.New("deposed"))
+
+	// Find a second idempotency key that hashes to the exact same log buffer
+	// route as req1 so that failing to reset set.logged would omit RecSet.
+	var req2 *constraintapi.CapacityAcquireRequest
+	for i := 0; ; i++ {
+		cand := shape.acquire(clock, fmt.Sprintf("after-setlog-%d", i), 1)
+		_, k, ierr := primary.resolve(cand)
+		require.NoError(t, ierr)
+		if k%logBuffers == route1 {
+			req2 = cand
+			break
+		}
+	}
+
+	// Regain leadership with a fresh log and a fresh follower that has not
+	// seen l1's RecSet.
+	l2 := NewLog()
+	follower := newReplFollower(t, clock)
+	primary.SetLog(l2)
+	pump2 := startReplPump(t, l2, follower)
+	defer pump2.close()
+
+	resp2, err := primary.Acquire(ctx, req2)
+	require.NoError(t, err)
+	require.Len(t, resp2.Leases, 1)
+
+	// Drain and verify the follower applied both RecSet and RecGrant cleanly.
+	pump2.do(func() { pump2.cycle() })
+	leases, _ := follower.Usage()
+	require.Equal(t, 1, leases, "follower should have applied the grant on the new log")
+}
+
+// fenceOnReleaseHook triggers Fence on the first release callback to deterministically
+// exercise Fence() racing with scavenge() mid-drain.
+type fenceOnReleaseHook struct {
+	constraintapi.ConstraintApiDebugLifecycles
+	once      sync.Once
+	onRelease func()
+}
+
+func (h *fenceOnReleaseHook) OnCapacityLeaseReleased(ctx context.Context, data constraintapi.OnCapacityLeaseReleasedData) error {
+	h.once.Do(h.onRelease)
+	return nil
+}
+
+// TestScavengeFenceRequeuesUnreclaimedLeases verifies that if Fence() runs
+// mid-scavenge and doRelease fails with ErrFenced, the un-reclaimed expired
+// lease is re-added to the expiry index so a subsequent Scavenge after SetLog
+// reclaims it and restores capacity.
+func TestScavengeFenceRequeuesUnreclaimedLeases(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClockAt(replStart)
+	l1 := NewLog()
+
+	var primary *Manager
+	fenceDone := make(chan struct{})
+	hook := &fenceOnReleaseHook{
+		onRelease: func() {
+			go func() {
+				defer close(fenceDone)
+				primary.Fence()
+			}()
+			for !primary.fenced.Load() {
+				time.Sleep(time.Millisecond)
+			}
+		},
+	}
+
+	var err error
+	primary, err = NewManager(
+		WithShardName("primary"),
+		WithClock(clock),
+		WithSweepInterval(0),
+		WithNonce(replNonce),
+		WithLog(l1),
+		WithLifecycles(hook),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = primary.Close() })
+
+	pump1 := startReplPump(t, l1)
+
+	shape := replShapes(1)[0]
+	shape.config.Concurrency.FunctionConcurrency = 2
+
+	// Saturate function concurrency with 2 leases expiring at the same time.
+	resp, err := primary.Acquire(ctx, shape.acquire(clock, "fill", 2))
+	require.NoError(t, err)
+	require.Len(t, resp.Leases, 2)
+
+	// Confirm capacity is exhausted.
+	full, err := primary.Acquire(ctx, shape.acquire(clock, "blocked", 1))
+	require.NoError(t, err)
+	require.Empty(t, full.Leases)
+
+	// Advance past expiry by whole seconds so both leases are drained via expiry.drain.
+	clock.Advance(10 * time.Second)
+
+	// First lease reclaims and triggers Fence(); second lease fails with ErrFenced.
+	reclaimed, scavengeErr := primary.Scavenge(ctx)
+	require.Equal(t, 1, reclaimed)
+	require.ErrorIs(t, scavengeErr, ErrFenced)
+	<-fenceDone
+
+	// One lease is still live and holding capacity.
+	live, _ := primary.Usage()
+	require.Equal(t, 1, live)
+
+	// Regain leadership with a fresh log.
+	pump1.close()
+	l1.Fail(errors.New("deposed"))
+	l2 := NewLog()
+	primary.SetLog(l2)
+	pump2 := startReplPump(t, l2)
+	defer pump2.close()
+
+	// Without advancing the clock, the next Scavenge must find the re-queued
+	// lease in the current second's bucket and reclaim it.
+	reclaimed2, scavengeErr2 := primary.Scavenge(ctx)
+	require.NoError(t, scavengeErr2)
+	require.Equal(t, 1, reclaimed2)
+
+	live, _ = primary.Usage()
+	require.Equal(t, 0, live)
+
+	// Full capacity (2) is restored.
+	after, err := primary.Acquire(ctx, shape.acquire(clock, "restored", 2))
+	require.NoError(t, err)
+	require.Len(t, after.Leases, 2)
+}
+
+// TestSetLogResetsSetDropsLogged verifies that SetLog resets the logged bitmask
+// on constraint sets sitting in m.setDrops, so a delayed Acquire holding a
+// pointer to such a set re-emits RecSet on the new log and applies cleanly on
+// a follower.
+func TestSetLogResetsSetDropsLogged(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClockAt(replStart)
+	primary, l1 := newReplPrimary(t, clock)
+	pump1 := startReplPump(t, l1)
+
+	shape := replShapes(1)[0]
+	req1 := shape.acquire(clock, "before-drop", 1)
+	set, acqKey1, ierr := primary.resolve(req1)
+	require.NoError(t, ierr)
+	route1 := acqKey1 % logBuffers
+
+	// First acquire populates primary.sets and sets the logged bit for route1.
+	resp1, err := primary.Acquire(ctx, req1)
+	require.NoError(t, err)
+	require.Len(t, resp1.Leases, 1)
+	require.NotZero(t, set.logged.Load()&(1<<route1))
+
+	// Find a second request that hashes to the exact same log buffer route as
+	// req1, simulating an Acquire that already resolved `set` before housekeeping
+	// evicted it from primary.sets into primary.setDrops.
+	var req2 *constraintapi.CapacityAcquireRequest
+	var acqKey2 uint64
+	for i := 0; ; i++ {
+		cand := shape.acquire(clock, fmt.Sprintf("delayed-after-setlog-%d", i), 1)
+		s2, k, ierr := primary.resolve(cand)
+		require.NoError(t, ierr)
+		require.Same(t, set, s2)
+		if k%logBuffers == route1 {
+			req2 = cand
+			acqKey2 = k
+			break
+		}
+	}
+
+	// Two housekeeping rounds with no use move `set` from primary.sets into
+	// primary.setDrops (before setDropDelay elapses, so set.dropped is false).
+	_, _ = primary.Scavenge(ctx)
+	_, _ = primary.Scavenge(ctx)
+
+	inSets := false
+	primary.sets.Range(func(_, v any) bool {
+		if v == set {
+			inSets = true
+			return false
+		}
+		return true
+	})
+	require.False(t, inSets, "set should have left primary.sets")
+	require.False(t, set.dropped.Load(), "set should not yet be marked dropped")
+	require.Len(t, primary.setDrops, 1)
+	require.Same(t, set, primary.setDrops[0].set)
+
+	// Depose primary and regain leadership with a fresh log and fresh follower.
+	primary.Fence()
+	pump1.close()
+	l1.Fail(errors.New("deposed"))
+
+	l2 := NewLog()
+	follower := newReplFollower(t, clock)
+	primary.SetLog(l2)
+	require.Zero(t, set.logged.Load(), "SetLog must reset logged bitmask on sets in m.setDrops")
+
+	pump2 := startReplPump(t, l2, follower)
+	defer pump2.close()
+
+	// Complete the delayed Acquire using the previously resolved `set` pointer.
+	now := clock.Now()
+	pc := passCtx{nowMS: now.UnixMilli(), nowNS: now.UnixNano()}
+	mu := primary.lock(acqKey2)
+	rec, batch := primary.acquire(pc, now.Add(req2.Duration).UnixMilli(), req2, set, acqKey2)
+	mu.Unlock()
+	require.EqualValues(t, 1, rec.granted)
+	require.NoError(t, primary.awaitCommit(ctx, batch, req2.CommitLevel, constraintapi.CommitLevelAll))
+
+	// Drain and verify the follower applied both RecSet and RecGrant cleanly.
+	pump2.do(func() { pump2.cycle() })
+	leases, _ := follower.Usage()
+	require.Equal(t, 1, leases, "follower should have applied the grant on the new log")
+}

@@ -509,3 +509,106 @@ func mixedBatch(rng *rand.Rand, n int) []memory.Record {
 	}
 	return recs[:n]
 }
+
+func TestListenerMaxConns(t *testing.T) {
+	tr := &Transport{MaxConns: 2}
+	accepted := make(chan cluster.Stream, 4)
+	ln, err := tr.Listen("127.0.0.1:0", func(s cluster.Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+	addr := ln.(*Listener).Addr().String()
+
+	c1, err := tr.Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c1.Close()
+	s1 := soon(t, accepted)
+	defer s1.Close()
+
+	c2, err := tr.Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c2.Close()
+	s2 := soon(t, accepted)
+	defer s2.Close()
+
+	// Third concurrent connection exceeds MaxConns=2 and is closed immediately.
+	c3, err := tr.Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c3.Close()
+	_, err = c3.Recv()
+	require.Error(t, err)
+
+	// Closing one accepted stream frees a slot for a new connection.
+	require.NoError(t, s1.Close())
+	require.Eventually(t, func() bool {
+		return ln.(*Listener).active.Load() == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	c4, err := tr.Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c4.Close()
+	s4 := soon(t, accepted)
+	defer s4.Close()
+	require.NoError(t, c4.Send(cluster.Ack{LSN: 42}))
+	m, err := s4.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 42}, m)
+}
+
+func TestMuxHandshakeTimeoutClosesIdleTCPConn(t *testing.T) {
+	tr := New()
+	mux := cluster.NewMux()
+	mux.HandshakeTimeout = 100 * time.Millisecond
+	ln, err := tr.Listen("127.0.0.1:0", mux.Accept)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	// Connect and send nothing (port-scan / idle client).
+	conn, err := net.Dial("tcp", ln.(*Listener).Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	_, err = conn.Read(buf)
+	require.Error(t, err, "idle connection should be closed by mux handshake timeout")
+}
+
+func TestStreamWriteTimeout(t *testing.T) {
+	tr := &Transport{WriteTimeout: 100 * time.Millisecond}
+	accepted := make(chan cluster.Stream, 1)
+	ln, err := tr.Listen("127.0.0.1:0", func(s cluster.Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	client, err := tr.Dial(context.Background(), ln.(*Listener).Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	server := soon(t, accepted)
+	defer server.Close()
+
+	// Peer never reads; Send fills socket buffers and must fail with a write
+	// timeout instead of blocking forever.
+	batch := cluster.Batch{
+		Count: benchBatch,
+		Data:  cluster.AppendRecords(nil, mixedBatch(rand.New(rand.NewSource(9)), benchBatch)),
+	}
+	done := make(chan error, 1)
+	go func() {
+		for {
+			if err := client.Send(batch); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, cluster.ErrStreamBroken)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send blocked past WriteTimeout")
+	}
+}

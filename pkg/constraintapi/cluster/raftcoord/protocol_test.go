@@ -162,3 +162,81 @@ func TestReplyKeepsUnsupportedProtocol(t *testing.T) {
 	require.ErrorIs(t, got, cluster.ErrRejected)
 	require.Equal(t, err.Error(), got.Error())
 }
+
+// TestSnapshotFailsAfterFailStop checks that fsm.Snapshot refuses to persist
+// a frozen/stale table once the coordinator has fail-stopped.
+func TestSnapshotFailsAfterFailStop(t *testing.T) {
+	c := newSingle(t)
+	f := (*fsm)(c)
+	res := f.Apply(&raft.Log{
+		Index: 9,
+		Data:  []byte(`{"type":"split_shard","cmd":{"Shard":1}}`),
+	})
+	require.Error(t, res.(error))
+	requireStopped(t, c, "Raft log entry 9")
+
+	snap, err := f.Snapshot()
+	require.Nil(t, snap)
+	require.ErrorIs(t, err, c.Err())
+}
+
+// TestNewShutsDownRaftOnSnapshotProtocolFailStop checks that when a node on an
+// older protocol release restarts against a snapshot with a higher active
+// protocol version, New() shuts down the Raft instance instead of leaving a
+// fail-stopped voter running.
+func TestNewShutsDownRaftOnSnapshotProtocolFailStop(t *testing.T) {
+	dir := t.TempDir()
+	tr := cluster.NewMemNetwork().Transport("a")
+	next := cluster.ProtocolVersion + 1
+
+	start := func(protocols cluster.ProtocolRange) (*Coordinator, func()) {
+		mux := cluster.NewMux()
+		ln, err := tr.Listen("a", mux.Accept)
+		require.NoError(t, err)
+		_, rtr := raft.NewInmemTransport("a-raft")
+		c, err := New(Config{
+			ID:        "a",
+			Addr:      "a",
+			DataDir:   dir,
+			Protocols: protocols,
+			Peers: []Peer{{
+				ID:       "a",
+				RaftAddr: "a-raft",
+				Addr:     "a",
+				Voter:    true,
+			}},
+			Transport:         tr,
+			Mux:               mux,
+			RaftTransport:     rtr,
+			HeartbeatInterval: 20 * time.Millisecond,
+			HeartbeatTimeout:  200 * time.Millisecond,
+			tune:              fastRaft,
+		})
+		require.NoError(t, err)
+		return c, func() {
+			_ = c.Close()
+			_ = ln.Close()
+		}
+	}
+
+	// Start with protocol 1..next, raise protocol to next, and take a snapshot.
+	c1, stop1 := start(cluster.ProtocolRange{Min: cluster.ProtocolVersion, Max: next})
+	eventually(t, func() bool { return c1.Leader() == "a" })
+	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	defer cancel()
+	require.NoError(t, c1.Propose(ctx, cluster.RegisterNode{
+		ID:        "a",
+		BootID:    "a-boot",
+		Protocols: cluster.ProtocolRange{Min: cluster.ProtocolVersion, Max: next},
+	}))
+	require.NoError(t, c1.Propose(ctx, cluster.SetProtocol{Version: next}))
+	require.NoError(t, c1.raft().Snapshot().Error())
+	stop1()
+
+	// Restart on the same DataDir speaking only protocol 1.
+	c2, stop2 := start(cluster.ProtocolRange{Min: cluster.ProtocolVersion, Max: cluster.ProtocolVersion})
+	t.Cleanup(stop2)
+
+	requireStopped(t, c2, fmt.Sprintf("the cluster uses protocol version %d", next))
+	require.Equal(t, raft.Shutdown, c2.raft().State(), "fail-stopped Raft instance must be shut down")
+}
