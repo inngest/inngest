@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -15,8 +16,11 @@ import (
 // LoopState is the committed state of one loop instance.  State is null and
 // Version is 0 when the instance does not exist or has not committed yet.
 type LoopState struct {
-	State   json.RawMessage `json:"state"`
+	State   json.RawMessage `json:"state,omitempty"`
 	Version int64           `json:"version"`
+	// Unchanged is set, and State left out, when the caller already has
+	// Version.
+	Unchanged bool `json:"unchanged,omitempty"`
 }
 
 // getLoopState returns the committed state of the instance of a loop
@@ -66,6 +70,13 @@ func (a router) getLoopState(w http.ResponseWriter, r *http.Request) {
 		// deletes it.  the instance is already gone.
 		if snap.IsExpired(time.Now()) {
 			snap = loops.Snapshot{}
+		}
+
+		// a caller that says which version it has gets the state only when
+		// a later commit moved it.
+		if have, err := strconv.ParseInt(r.URL.Query().Get("version"), 10, 64); err == nil && have > 0 && have == snap.Counter {
+			_ = json.NewEncoder(w).Encode(LoopState{Version: snap.Counter, Unchanged: true})
+			return
 		}
 
 		st := snap.State
