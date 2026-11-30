@@ -77,6 +77,8 @@ func init() {
 	registerJSON[Reply](cluster.MessageIDCoordinator + 2)
 	registerJSON[JoinRequest](cluster.MessageIDCoordinator + 3)
 	registerJSON[ReplaceRequest](cluster.MessageIDCoordinator + 4)
+	registerJSON[DiscoverRequest](cluster.MessageIDCoordinator + 5)
+	registerJSON[DiscoverReply](cluster.MessageIDCoordinator + 6)
 }
 
 func registerJSON[M any](id uint8) {
@@ -151,11 +153,11 @@ func (c *Coordinator) leaderAddr() string {
 	if id == "" || string(id) == c.cfg.ID {
 		return ""
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if addr := c.addrs[id]; addr != "" {
 		return addr
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	return c.table.Nodes[string(id)].Addr
 }
 
@@ -173,6 +175,9 @@ func (c *Coordinator) members() []string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, addr := range c.addrs {
+		add(addr)
+	}
 	for _, info := range c.table.Nodes {
 		add(info.Addr)
 	}

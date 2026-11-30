@@ -90,6 +90,12 @@ func (f *follower) run() {
 	defer close(f.done)
 	n := f.r.n
 	for f.ctx.Err() == nil {
+		// a primary takes a follower that dials again back into the in-sync
+		// set after a state transfer.  a drained node that dials again is
+		// then in sync again, and the table refuses to replace it.
+		if n.draining.Load() {
+			return
+		}
 		addr := n.addrOf(f.primary)
 		if addr == "" {
 			f.sleep()

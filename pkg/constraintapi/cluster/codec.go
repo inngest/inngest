@@ -16,6 +16,8 @@ const (
 	MessageIDClient uint8 = 32
 	// MessageIDCoordinator is the first ID of the raftcoord messages.
 	MessageIDCoordinator uint8 = 64
+	// MessageIDAdmin is the first ID of the admin messages.
+	MessageIDAdmin uint8 = 96
 )
 
 type messageCodec struct {

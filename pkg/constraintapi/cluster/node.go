@@ -467,6 +467,72 @@ func (n *Node) Table() *Table {
 	return n.table.Load()
 }
 
+// NodeStatus is what one node reports about itself to an operator.
+type NodeStatus struct {
+	Name     string
+	BootID   string
+	Draining bool
+	Removed  bool
+	// Replicas is sorted by shard.
+	Replicas []ReplicaStatus
+}
+
+// ReplicaStatus is the state of one replica of a node.
+type ReplicaStatus struct {
+	Shard int
+	// Role is primary, follower, deposed or broken.
+	Role string
+	// Open is true while the replica answers requests as the primary.
+	Open       bool
+	LastLSN    uint64
+	AppliedLSN uint64
+	// Transferring is true while the replica receives the state of the
+	// shard from its primary.
+	Transferring bool
+}
+
+// Status returns the node's own view of itself and of its replicas.
+func (n *Node) Status() NodeStatus {
+	n.mu.Lock()
+	replicas := make([]*replica, 0, len(n.replicas))
+	for _, r := range n.replicas {
+		replicas = append(replicas, r)
+	}
+	n.mu.Unlock()
+	sort.Slice(replicas, func(i, j int) bool { return replicas[i].shard < replicas[j].shard })
+
+	st := NodeStatus{
+		Name:     n.cfg.Name,
+		BootID:   n.bootID,
+		Draining: n.draining.Load(),
+		Removed:  n.removed.Load(),
+		Replicas: make([]ReplicaStatus, 0, len(replicas)),
+	}
+	for _, r := range replicas {
+		r.mu.Lock()
+		mode, transferring := r.mode, r.transferring
+		r.mu.Unlock()
+		role := "follower"
+		switch mode {
+		case modePrimary:
+			role = "primary"
+		case modeDeposed:
+			role = "deposed"
+		case modeBroken:
+			role = "broken"
+		}
+		st.Replicas = append(st.Replicas, ReplicaStatus{
+			Shard:        r.shard,
+			Role:         role,
+			Open:         r.open.Load(),
+			LastLSN:      r.lastLSN.Load(),
+			AppliedLSN:   r.applied.Load(),
+			Transferring: transferring,
+		})
+	}
+	return st
+}
+
 // Drain is the planned stop.  it moves every primary seat this node has to
 // an in-sync follower and takes the node out of every in-sync set, so a
 // Close after it loses nothing and stalls nobody.  the node starts no new

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -121,4 +122,117 @@ func TestPlanCommandsApplyAndCoverEveryShard(t *testing.T) {
 		require.NoError(t, tbl.Apply(cmd))
 	}
 	require.Empty(t, Plan(tbl, liveSet("b", "c"), lsnTable(nil)))
+}
+
+// leaveInSync takes node out of every in-sync set.  a shard that has node as
+// its primary gets move as its primary.
+func leaveInSync(t *testing.T, tbl *Table, node, move string) {
+	t.Helper()
+	for i, row := range tbl.Shards {
+		if row.Primary == node {
+			require.NoError(t, tbl.Apply(MovePrimary{
+				Shard: i,
+				Epoch: row.Epoch,
+				Node:  move,
+			}))
+			continue
+		}
+		require.NoError(t, tbl.Apply(ShrinkInSync{
+			Shard: i,
+			Epoch: row.Epoch,
+			Node:  node,
+		}))
+	}
+}
+
+func deadSince(d map[string]time.Duration) func(string) time.Duration {
+	return func(node string) time.Duration {
+		return d[node]
+	}
+}
+
+func registerSpares(t *testing.T, tbl *Table, nodes ...string) {
+	t.Helper()
+	for _, n := range nodes {
+		require.NoError(t, tbl.Apply(RegisterNode{
+			ID:     n,
+			Addr:   n + "-addr",
+			BootID: n + "-boot-1",
+		}))
+	}
+}
+
+func TestPlanReplaceSkipsAnInSyncNode(t *testing.T) {
+	tbl := newTable(t, 3)
+	registerSpares(t, tbl, "d")
+	dead := deadSince(map[string]time.Duration{
+		"a": time.Hour,
+	})
+	require.Empty(t, PlanReplace(tbl, liveSet("b", "c", "d"), dead, 10*time.Second))
+}
+
+func TestPlanReplaceWaitsForTheDelay(t *testing.T) {
+	tbl := newTable(t, 3)
+	registerSpares(t, tbl, "d")
+	leaveInSync(t, tbl, "a", "b")
+	live := liveSet("b", "c", "d")
+	dead := map[string]time.Duration{
+		"a": 9 * time.Second,
+	}
+	require.Empty(t, PlanReplace(tbl, live, deadSince(dead), 10*time.Second))
+
+	dead["a"] = 10 * time.Second
+	cmds := PlanReplace(tbl, live, deadSince(dead), 10*time.Second)
+	require.Equal(t, []ReplaceNode{{
+		Old: "a",
+		New: "d",
+	}}, cmds)
+	require.NoError(t, tbl.Apply(cmds[0]))
+}
+
+func TestPlanReplaceNeedsASpare(t *testing.T) {
+	tbl := newTable(t, 3)
+	leaveInSync(t, tbl, "a", "b")
+	dead := deadSince(map[string]time.Duration{
+		"a": time.Hour,
+	})
+	require.Empty(t, PlanReplace(tbl, liveSet("b", "c"), dead, 10*time.Second))
+
+	// a registered spare that is not live is not used.
+	registerSpares(t, tbl, "d")
+	require.Empty(t, PlanReplace(tbl, liveSet("b", "c"), dead, 10*time.Second))
+}
+
+func TestPlanReplaceOneSpareForTwoDeadNodes(t *testing.T) {
+	tbl := newTable(t, 3)
+	registerSpares(t, tbl, "e", "d")
+	leaveInSync(t, tbl, "b", "c")
+	leaveInSync(t, tbl, "a", "c")
+	dead := deadSince(map[string]time.Duration{
+		"a": time.Hour,
+		"b": time.Hour,
+	})
+	// only d is live.  the dead nodes are taken in sorted order.
+	cmds := PlanReplace(tbl, liveSet("c", "d"), dead, 10*time.Second)
+	require.Equal(t, []ReplaceNode{{
+		Old: "a",
+		New: "d",
+	}}, cmds)
+
+	// with two spares each dead node gets one, both in sorted order.
+	cmds = PlanReplace(tbl, liveSet("c", "d", "e"), dead, 10*time.Second)
+	require.Equal(t, []ReplaceNode{
+		{
+			Old: "a",
+			New: "d",
+		},
+		{
+			Old: "b",
+			New: "e",
+		},
+	}, cmds)
+	for _, cmd := range cmds {
+		require.NoError(t, tbl.Apply(cmd))
+	}
+	require.Empty(t, PlanReplace(tbl, liveSet("c", "d", "e"), dead, 10*time.Second))
 }

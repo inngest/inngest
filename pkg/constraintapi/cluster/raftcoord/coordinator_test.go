@@ -189,41 +189,47 @@ func (tc *testCluster) propose(node *testNode, cmd cluster.Command) {
 // gives the LSN a node reports for every shard.
 func (tc *testCluster) startReports(interval time.Duration, lsn map[string]uint64) {
 	for _, node := range tc.nodes {
-		r := cluster.Report{
-			Node:   node.id,
-			BootID: "boot-" + node.id,
-			LSN:    map[int]uint64{},
-		}
-		for shard := range tc.nodes {
-			r.LSN[shard] = lsn[node.id]
-		}
-		stop := make(chan struct{})
-		done := make(chan struct{})
-		var last time.Time
-		go func() {
-			defer close(done)
-			tick := time.NewTicker(interval)
-			defer tick.Stop()
-			for {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				sent := time.Now()
-				if node.coord.Report(ctx, r) == nil {
-					last = sent
-				}
-				cancel()
-				select {
-				case <-stop:
-					return
-				case <-tick.C:
-				}
+		tc.startReport(node, interval, lsn[node.id])
+	}
+}
+
+// startReport makes one node report through its own coordinator with the
+// same LSN for every shard.
+func (tc *testCluster) startReport(node *testNode, interval time.Duration, lsn uint64) {
+	r := cluster.Report{
+		Node:   node.id,
+		BootID: "boot-" + node.id,
+		LSN:    map[int]uint64{},
+	}
+	for shard := range tc.nodes {
+		r.LSN[shard] = lsn
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var last time.Time
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			sent := time.Now()
+			if node.coord.Report(ctx, r) == nil {
+				last = sent
 			}
-		}()
-		var once sync.Once
-		node.stopReports = func() time.Time {
-			once.Do(func() { close(stop) })
-			<-done
-			return last
+			cancel()
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
 		}
+	}()
+	var once sync.Once
+	node.stopReports = func() time.Time {
+		once.Do(func() { close(stop) })
+		<-done
+		return last
 	}
 }
 

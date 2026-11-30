@@ -344,3 +344,28 @@ func TestReplaceLiveNodeAfterDrain(t *testing.T) {
 	require.NoError(t, l.checkExtendable(ctx, rt))
 	require.Greater(t, len(l.events), 100)
 }
+
+// TestDrainedNodeStaysOutOfInSync drains a node and lets it run on.  no
+// primary takes it back into an in-sync set, so the table takes a replace
+// long after the drain.
+func TestDrainedNodeStaysOutOfInSync(t *testing.T) {
+	c := newFailoverCluster(t, 3, 3, 3)
+	leaving := c.Table().Shards[0].Primary
+	old := c.node(leaving)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, old.Drain(ctx))
+
+	// a follower that dials again gets a state transfer and an
+	// ExpandInSync in well under this time on an idle shard.
+	time.Sleep(time.Second)
+	for i, row := range c.Table().Shards {
+		require.NotContains(t, row.InSync, leaving, "shard %d, table %s", i, tableString(c))
+	}
+	c.add(t, "n3")
+	require.NoError(t, c.co.Node("harness").Propose(ctx, ReplaceNode{
+		Old: leaving,
+		New: "n3",
+	}))
+	eventually(t, 5*time.Second, old.Removed, "the node that was replaced did not stop")
+}
