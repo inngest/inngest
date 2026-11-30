@@ -87,6 +87,10 @@ var (
 	// loop instance that no longer exists.  no run is created.
 	ErrLoopEnded   = fmt.Errorf("loop instance ended")
 	ErrNoLoopStore = fmt.Errorf("loop function scheduled without executor.WithLoopStore")
+	// errLoopSubscriptionRenewed means an expired run found its subscription
+	// in the index again.  a run that was in progress at the ttl subscribed
+	// again, so the subscription did not end and the run is cancelled.
+	errLoopSubscriptionRenewed = fmt.Errorf("loop subscription subscribed again after its ttl")
 	// ErrNoLoopSemaphore means the function was synced before the keyed
 	// semaphore was injected.  no run is created.
 	ErrNoLoopSemaphore = fmt.Errorf("loop function has no keyed semaphore, sync the app again")
@@ -2648,10 +2652,14 @@ func (e *executor) run(ctx context.Context, i *runInstance) (*state.DriverRespon
 
 	// a loop run whose return already took effect gets a replay in place
 	// of a request.  no step starts and the SDK is not called.  a tick or
-	// a wake whose instance ended before the run started is cancelled.
+	// a wake whose instance ended before the run started is cancelled, and
+	// so is an expired run whose subscription was subscribed again.
 	loop, replay, err := e.loopRequest(ctx, i)
 	if errors.Is(err, ErrLoopEnded) {
-		return nil, e.cancelLoopRun(ctx, i)
+		return nil, e.cancelLoopRun(ctx, i, "loop-ended")
+	}
+	if errors.Is(err, errLoopSubscriptionRenewed) {
+		return nil, e.cancelLoopRun(ctx, i, "loop-subscription-renewed")
 	}
 	if err != nil {
 		return nil, err

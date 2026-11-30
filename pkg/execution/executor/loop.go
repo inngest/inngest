@@ -224,6 +224,15 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 			return nil, nil, fmt.Errorf("error opening loop instance: %w", err)
 		}
 	}
+	if in.Kind == loops.InputExpired && len(md.Stack) == 0 {
+		renewed, err := e.loopSubscriptionExists(ctx, id.Tenant, snap.LoopID, in.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if renewed {
+			return nil, nil, fmt.Errorf("%w: run %s", errLoopSubscriptionRenewed, md.ID.RunID)
+		}
+	}
 	touchAt := e.now().Add(loopIdleTTL(fn) + consts.MaxFunctionTimeout)
 	if err := e.loops.Touch(ctx, id, touchAt); err != nil {
 		return nil, nil, fmt.Errorf("error moving loop instance expiry: %w", err)
@@ -300,11 +309,12 @@ func (e *executor) loadLoopReturn(ctx context.Context, id sv2.ID) (savedLoopRetu
 	return saved, nil
 }
 
-// cancelLoopRun finishes a tick or wake run whose instance ended after the
-// item was enqueued.  the SDK is not called, the run has no output, and
-// the run finishes as cancelled.  the error returned is
-// state.ErrFunctionCancelled, which the queue drops without a retry.
-func (e *executor) cancelLoopRun(ctx context.Context, i *runInstance) error {
+// cancelLoopRun finishes a loop run that must not call the SDK, for example
+// a tick or wake run whose instance ended after the item was enqueued.  the
+// run has no output and finishes as cancelled with reason.  the error
+// returned is state.ErrFunctionCancelled, which the queue drops without a
+// retry.
+func (e *executor) cancelLoopRun(ctx context.Context, i *runInstance, reason string) error {
 	if err := e.Finalize(ctx, execution.FinalizeOpts{
 		Metadata: i.md,
 		Response: execution.FinalizeResponse{
@@ -315,7 +325,7 @@ func (e *executor) cancelLoopRun(ctx context.Context, i *runInstance) error {
 			FnSlug:      i.f.GetSlug(),
 			InputEvents: i.events,
 			Cancel:      true,
-			Reason:      "loop-ended",
+			Reason:      reason,
 		},
 	}); err != nil {
 		return fmt.Errorf("error finalizing run of an ended loop: %w", err)
@@ -1323,7 +1333,7 @@ func (e *executor) loopMaxSubscriptionTTL(ctx context.Context, tenant domain.Ten
 }
 
 // validateLoopSubscribe checks one subscription of a LoopReturn.  a ttl must
-// be above zero and no longer than maxTTL.
+// be at least loops.MinSubscriptionTTL and no longer than maxTTL.
 func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe, maxTTL time.Duration) error {
 	if sub.ID == "" {
 		return loopInvalid("loop subscription has no id")
@@ -1335,6 +1345,9 @@ func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe, maxTTL 
 		ttl, err := str2duration.ParseDuration(sub.TTL)
 		if err != nil || ttl <= 0 {
 			return loopInvalid(fmt.Sprintf("loop subscription %q has an invalid ttl %q", sub.ID, sub.TTL))
+		}
+		if ttl < loops.MinSubscriptionTTL {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has a ttl of %s, the minimum is %s", sub.ID, ttl, loops.MinSubscriptionTTL))
 		}
 		if ttl > maxTTL {
 			return loopInvalid(fmt.Sprintf("loop subscription %q has a ttl of %s, the limit is %s", sub.ID, ttl, maxTTL))
@@ -1482,15 +1495,19 @@ func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id
 }
 
 // enqueueLoopSubscriptionExpire puts the KindLoopSubscriptionExpire item of
-// one subscription on the function's partition, to run at the subscription's
-// ttl.  the job id contains the pause id, so each subscription of a name has
-// its own item and a retry of the same run keeps the item that is queued.
+// one subscription on a system queue, to run at the subscription's ttl.  the
+// system queue runs the removal even when the account has no free
+// concurrency.  the job id contains the pause id, so each subscription of a
+// name has its own item and a retry of the same run keeps the item that is
+// queued.
 func (e *executor) enqueueLoopSubscriptionExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, inboxID string, pauseID uuid.UUID, at time.Time) error {
 	jobID := loopJobID("expired", loopID, inboxID+":"+pauseID.String())
 	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopSubscriptionExpire, loops.InputExpired, inboxID)
 	payload := item.Payload.(queue.PayloadLoop)
 	payload.PauseID = pauseID
 	item.Payload = payload
+	kind := queue.KindLoopSubscriptionExpire
+	item.QueueName = &kind
 	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{
 		IdempotencyPeriod: &noLoopIdempotency,
 	})
@@ -1498,6 +1515,25 @@ func (e *executor) enqueueLoopSubscriptionExpire(ctx context.Context, md sv2.Met
 		return nil
 	}
 	return err
+}
+
+// loopSubscriptionExists reports whether the instance with loopID has a
+// subscription named name.  an expired run checks it on its first request,
+// which runs after every earlier run of the key finished.
+func (e *executor) loopSubscriptionExists(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, name string) (bool, error) {
+	if e.loopInbox == nil {
+		return false, nil
+	}
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return false, fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if sub.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // expireLoopSubscription removes the subscription of a

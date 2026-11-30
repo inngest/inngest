@@ -28,7 +28,9 @@ var ErrNotInFunction = step.ErrNotInFunction
 // after it is created.  a zero TTL has no limit, and a negative TTL fails the
 // run.  at the TTL the subscription is removed as Inbox.End removes it, and
 // the instance runs once with Loop.Kind set to expired and Loop.ID set to the
-// subscription id.  a TTL above the server's limit fails the run.
+// subscription id.  a run that is in progress at the TTL and subscribes again
+// keeps the subscription, and the expired run does not happen.  a TTL below
+// one minute or above the server's limit fails the run.
 type SubscribeOpts struct {
 	Event string
 	If    string

@@ -423,7 +423,7 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 		trigger = "test/loop.ttl"
 		order   = "test/loop.ttl.order"
 		inboxID = "orders"
-		ttl     = 3 * time.Second
+		ttl     = time.Minute
 	)
 	// key keeps this test's subscription away from orders that other runs
 	// of the test send to the same dev server.
@@ -552,7 +552,7 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 	})
 
 	t.Run("the ttl starts one expired run", func(t *testing.T) {
-		run := waitRuns(t, 3, 20*time.Second)
+		run := waitRuns(t, 3, ttl+20*time.Second)
 		require.Equal(t, string(inngestgo.LoopInputExpired), run.Kind)
 		require.Equal(t, inboxID, run.ID)
 		require.GreaterOrEqual(t, run.At.Sub(first.At), ttl)

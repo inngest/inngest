@@ -1430,6 +1430,25 @@ func TestLoopReturnValidation(t *testing.T) {
 			want: "has a ttl of 744h0m0s, the limit is 720h0m0s",
 		},
 		{
+			name: "subscribe with a ttl below the minimum",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID:    "s1",
+								Event: "app/event",
+								TTL:   "30s",
+							},
+						},
+					}),
+				},
+			},
+			want: "has a ttl of 30s, the minimum is 1m0s",
+		},
+		{
 			name: "subscribe with an invalid if",
 			driver: &loopReturnDriver{
 				ops: []*state.GeneratorOpcode{

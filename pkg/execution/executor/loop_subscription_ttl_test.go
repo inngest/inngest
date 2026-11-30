@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/domain"
+	"github.com/inngest/inngest/pkg/event"
+	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
@@ -233,6 +235,83 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 		removed, err := h.e.expireLoopSubscription(h.ctx, item)
 		require.NoError(t, err)
 		require.False(t, removed)
+	})
+
+	// runExpired schedules and runs the expired run of the test inbox with d.
+	runExpired := func(t *testing.T, h *loopHarness, loopID ulid.ULID, d *loopReturnDriver) (sv2.ID, *state.DriverResponse, error) {
+		t.Helper()
+		h.e.driverv1 = map[string]driver.DriverV1{
+			d.Name(): d,
+		}
+		ev := loops.NewExpiredEvent("user-1", testInbox, loopID)
+		req, id := h.request(&ev)
+		_, _, err := h.e.Schedule(h.ctx, req)
+		require.NoError(t, err)
+		resp, err := h.execute(t, id)
+		return id, resp, err
+	}
+
+	t.Run("an expired run is cancelled when a run subscribed again", func(t *testing.T) {
+		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
+		_, resp, err := h.subscribeOrdersTTL(t, loops.InputEvent, "1h")
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		loopID := h.instanceLoopID(t)
+		item := h.subscriptionExpireItem(t, loopID, h.ordersSubscription(t, loopID))
+		removed, err := h.e.expireLoopSubscription(h.ctx, item)
+		require.NoError(t, err)
+		require.True(t, removed)
+
+		// a run that was in progress at the ttl commits its subscribe after
+		// the removal.
+		_, resp, err = h.subscribeOrdersTTL(t, loops.InputTick, "1h")
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		renewed := h.ordersSubscription(t, loopID)
+
+		d := &loopReturnDriver{
+			echo: true,
+			ops: []*state.GeneratorOpcode{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":2}`),
+				}),
+			},
+		}
+		id, resp, err := runExpired(t, h, loopID, d)
+		require.ErrorIs(t, err, state.ErrFunctionCancelled)
+		require.Nil(t, resp)
+		require.Equal(t, 0, d.calls)
+		h.requireRunGone(t, id)
+		require.Equal(t, event.FnCancelledName, h.lastFinished(t, event.FnCancelledName).Name)
+		require.Equal(t, renewed, h.ordersSubscription(t, loopID))
+	})
+
+	t.Run("an expired run calls the SDK when the subscription is gone", func(t *testing.T) {
+		h := newLoopHarness(t)
+		h.withLoopCleanup(t)
+		_, resp, err := h.subscribeOrdersTTL(t, loops.InputEvent, "1h")
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		loopID := h.instanceLoopID(t)
+		item := h.subscriptionExpireItem(t, loopID, h.ordersSubscription(t, loopID))
+		removed, err := h.e.expireLoopSubscription(h.ctx, item)
+		require.NoError(t, err)
+		require.True(t, removed)
+
+		d := &loopReturnDriver{
+			echo: true,
+			ops: []*state.GeneratorOpcode{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"n":2}`),
+				}),
+			},
+		}
+		_, resp, err = runExpired(t, h, loopID, d)
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		require.Equal(t, 1, d.calls)
+		require.Empty(t, h.subscriptionNames(t, loopID))
 	})
 
 	t.Run("the max ttl comes from the option", func(t *testing.T) {

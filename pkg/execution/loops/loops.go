@@ -34,6 +34,10 @@ const (
 	// have.  a run that subscribes with a longer ttl fails without retry.
 	MaxSubscriptionTTL = 30 * 24 * time.Hour
 
+	// MinSubscriptionTTL is the shortest ttl a loop subscription can have.  a
+	// run that subscribes with a shorter ttl fails without retry.
+	MinSubscriptionTTL = time.Minute
+
 	// ExpiredTTL is how long the kv entry of a record stays after its
 	// ExpiresAt.  the expiry item or the next run of the key deletes an
 	// expired record before then.  a record that neither deletes, for
