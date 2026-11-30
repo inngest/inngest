@@ -389,8 +389,8 @@ func WithScavengePeekSizeForQueue(mapping map[string]int64) QueueOpt {
 	}
 }
 
-func (q QueueOptions) ScavengePeekSizeForQueue(queueName string) int64 {
-	if limit := q.scavengePeekSizes[queueName]; limit > 0 {
+func (o QueueOptions) ScavengePeekSizeForQueue(queueName string) int64 {
+	if limit := o.scavengePeekSizes[queueName]; limit > 0 {
 		return limit
 	}
 	return ScavengeConcurrencyQueuePeekSize
