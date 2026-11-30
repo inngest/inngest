@@ -2,8 +2,16 @@ package raftcoord
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"sync"
 	"testing"
@@ -577,5 +585,218 @@ func TestControlReconcilesStaleLeaderFlag(t *testing.T) {
 			}
 		}
 		return true
+	})
+}
+
+func generateTestRaftPKI(t testing.TB, dnsName string) (caPEM, certPEM, keyPEM []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-raft-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	require.NoError(t, err)
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+}
+
+func freeLoopbackAddrs(t testing.TB, n int) []string {
+	t.Helper()
+	var addrs []string
+	var lns []net.Listener
+	for range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		lns = append(lns, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
+	return addrs
+}
+
+func TestRaftMTLS(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestRaftPKI(t, "constraint-raft")
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(caPEM))
+	serverTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+	clientTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      pool,
+		ServerName:   "constraint-raft",
+		MinVersion:   tls.VersionTLS13,
+	}
+
+	raftAddrs := freeLoopbackAddrs(t, 3)
+	netw := cluster.NewMemNetwork()
+	var peers []Peer
+	for i := range 3 {
+		id := fmt.Sprintf("n%d", i)
+		peers = append(peers, Peer{
+			ID:       id,
+			RaftAddr: raftAddrs[i],
+			Addr:     id,
+			Voter:    true,
+		})
+	}
+
+	coords := make([]*Coordinator, 3)
+	for i, p := range peers {
+		mux := cluster.NewMux()
+		tr := netw.Transport(p.ID)
+		_, err := tr.Listen(p.Addr, mux.Accept)
+		require.NoError(t, err)
+		c, err := New(Config{
+			ID:                p.ID,
+			Addr:              p.Addr,
+			Peers:             peers,
+			Transport:         tr,
+			Mux:               mux,
+			HeartbeatInterval: 20 * time.Millisecond,
+			HeartbeatTimeout:  200 * time.Millisecond,
+			RaftServerTLS:     serverTLS,
+			RaftClientTLS:     clientTLS,
+			LoopbackOnly:      true,
+			InMemory:          true,
+			tune:              fastRaft,
+		})
+		require.NoError(t, err)
+		coords[i] = c
+	}
+	t.Cleanup(func() {
+		for _, c := range coords {
+			_ = c.Close()
+		}
+	})
+
+	// Wait for a leader to be elected over mTLS Raft TCP connections.
+	var leader *Coordinator
+	eventually(t, func() bool {
+		leader = nil
+		for _, c := range coords {
+			if c.raft().State() == raft.Leader {
+				leader = c
+			}
+		}
+		if leader == nil {
+			return false
+		}
+		for _, c := range coords {
+			if c.Leader() != leader.cfg.ID {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Propose a command through a follower and verify every node applies it.
+	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	defer cancel()
+	for _, p := range peers {
+		require.NoError(t, coords[0].Propose(ctx, cluster.RegisterNode{
+			ID:     p.ID,
+			Addr:   p.Addr,
+			BootID: "boot-" + p.ID,
+		}))
+	}
+	require.NoError(t, coords[1].Propose(ctx, cluster.Init{
+		Shards: 2,
+		RF:     3,
+		Nodes:  []string{"n0", "n1", "n2"},
+	}))
+	for _, c := range coords {
+		waitTable(t, c, func(tbl *cluster.Table) bool {
+			return len(tbl.Shards) == 2
+		})
+	}
+}
+
+func TestRaftLoopbackOnly(t *testing.T) {
+	netw := cluster.NewMemNetwork()
+	for _, bad := range []string{"0.0.0.0:9000", ":9000", "[::]:9000", "192.0.2.1:9000"} {
+		mux := cluster.NewMux()
+		tr := netw.Transport("n0")
+		_, err := New(Config{
+			ID:   "n0",
+			Addr: "n0",
+			Peers: []Peer{{
+				ID:       "n0",
+				RaftAddr: bad,
+				Addr:     "n0",
+				Voter:    true,
+			}},
+			Transport:         tr,
+			Mux:               mux,
+			HeartbeatInterval: 20 * time.Millisecond,
+			HeartbeatTimeout:  200 * time.Millisecond,
+			LoopbackOnly:      true,
+			InMemory:          true,
+			tune:              fastRaft,
+		})
+		require.ErrorIs(t, err, ErrLoopbackOnly, "RaftAddr %q should be rejected", bad)
+	}
+
+	// LoopbackOnly with zero TLS works cleanly.
+	raftAddr := freeLoopbackAddrs(t, 1)[0]
+	mux := cluster.NewMux()
+	tr := netw.Transport("solo")
+	_, err := tr.Listen("solo", mux.Accept)
+	require.NoError(t, err)
+	c, err := New(Config{
+		ID:   "solo",
+		Addr: "solo",
+		Peers: []Peer{{
+			ID:       "solo",
+			RaftAddr: raftAddr,
+			Addr:     "solo",
+			Voter:    true,
+		}},
+		Transport:         tr,
+		Mux:               mux,
+		HeartbeatInterval: 20 * time.Millisecond,
+		HeartbeatTimeout:  200 * time.Millisecond,
+		LoopbackOnly:      true,
+		InMemory:          true,
+		tune:              fastRaft,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	eventually(t, func() bool {
+		return c.raft().State() == raft.Leader
 	})
 }

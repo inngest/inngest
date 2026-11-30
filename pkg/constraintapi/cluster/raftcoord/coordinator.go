@@ -6,11 +6,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -113,6 +113,24 @@ type Config struct {
 	// LogLevel sets HashiCorp Raft's log level when Logger is non-nil
 	// ("TRACE", "DEBUG", "INFO", "WARN", "ERROR").  empty defaults to "INFO".
 	LogLevel string
+
+	// RaftServerTLS, when non-nil, wraps accepted Raft TCP connections with
+	// TLS (enforcing TLS 1.3 minimum if MinVersion is zero).
+	RaftServerTLS *tls.Config
+	// RaftClientTLS, when non-nil, dials Raft peers over TLS (enforcing
+	// TLS 1.3 minimum if MinVersion is zero).
+	RaftClientTLS *tls.Config
+	// LoopbackOnly restricts RaftAddr listening and peer dialing to loopback
+	// addresses and rejects non-loopback remote peers.
+	LoopbackOnly bool
+	// RaftPassword is sent on each Raft connection that this node dials, and
+	// the Raft listener refuses a connection without it or an accepted
+	// password.  without it any host that reaches RaftAddr can send Raft RPCs
+	// and change the table.
+	RaftPassword string
+	// RaftAcceptedPasswords are more passwords that the Raft listener
+	// accepts while the cluster changes its password.
+	RaftAcceptedPasswords []string
 
 	// RaftTransport replaces the TCP transport.  tests use it.
 	RaftTransport raft.Transport
@@ -307,7 +325,7 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	if trans == nil {
 		var err error
-		if trans, err = tcpTransport(self.RaftAddr, logOut); err != nil {
+		if trans, err = tcpTransport(self.RaftAddr, logOut, cfg); err != nil {
 			return fail(err)
 		}
 	}
@@ -412,23 +430,6 @@ func voterCount(r *raft.Raft) int {
 // raft returns the Raft instance that runs now.
 func (c *Coordinator) raft() *raft.Raft {
 	return c.current.Load()
-}
-
-// tcpTransport makes a Raft TCP transport that listens at addr and gives
-// addr to the other servers.
-func tcpTransport(addr string, logOut io.Writer) (raft.Transport, error) {
-	advertise, err := net.ResolveTCPAddr("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	if logOut == nil {
-		logOut = io.Discard
-	}
-	t, err := raft.NewTCPTransport(addr, advertise, 3, 10*time.Second, logOut)
-	if err != nil {
-		return nil, err
-	}
-	return t, nil
 }
 
 // raftLogWriter bridges HashiCorp Raft's hclog line output to logger.Logger.

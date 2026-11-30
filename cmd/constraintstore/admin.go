@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/admin"
-	"github.com/inngest/inngest/pkg/constraintapi/cluster/tcp"
 	"github.com/urfave/cli/v3"
 )
 
@@ -23,7 +22,11 @@ func client(cmd *cli.Command) (*admin.Client, error) {
 	if len(seeds) == 0 {
 		return nil, cli.Exit("--seeds or "+envPrefix+"SEEDS is required", 2)
 	}
-	return admin.NewClient(tcp.New(), seeds), nil
+	tr, err := clientTransport(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return admin.NewClient(tr, seeds), nil
 }
 
 // nodeAddrClient returns a client whose only seed is --node-addr.
@@ -32,7 +35,11 @@ func nodeAddrClient(cmd *cli.Command) (*admin.Client, error) {
 	if addr == "" {
 		return nil, cli.Exit("--node-addr or "+envPrefix+"ADDR is required", 2)
 	}
-	return admin.NewClient(tcp.New(), []string{addr}), nil
+	tr, err := clientTransport(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return admin.NewClient(tr, []string{addr}), nil
 }
 
 func statusCommand() *cli.Command {

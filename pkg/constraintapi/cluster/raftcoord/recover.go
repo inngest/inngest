@@ -612,7 +612,7 @@ func (c *Coordinator) restartAlone() error {
 	newTransport := c.cfg.newRaftTransport
 	if newTransport == nil {
 		newTransport = func() (raft.Transport, error) {
-			return tcpTransport(c.raftAddr, c.conf.LogOutput)
+			return tcpTransport(c.raftAddr, c.conf.LogOutput, c.cfg)
 		}
 	}
 	trans, err := newTransport()

@@ -23,9 +23,12 @@ const (
 	dialOK = iota
 	dialFailed
 	dialCanceled
+	// dialAuthFailed is a dial whose TLS handshake or password check failed.
+	// a wrong password or certificate then shows apart from a network outage.
+	dialAuthFailed
 )
 
-var dialNames = [...]string{"ok", "failed", "canceled"}
+var dialNames = [...]string{"ok", "failed", "canceled", "auth_failed"}
 
 // byteCounter is the bytes some streams wrote and read, on its own cache
 // line.

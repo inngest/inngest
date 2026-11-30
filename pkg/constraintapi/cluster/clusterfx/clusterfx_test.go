@@ -2,12 +2,23 @@ package clusterfx
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"io"
+	"math/big"
+	"net"
 	"os"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/admin"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/tcp"
@@ -182,4 +193,230 @@ func TestSingleSignalNeverCutsDrain(t *testing.T) {
 		}
 		require.Less(t, time.Since(cut), 5*time.Second, "iteration %d: second SIGTERM did not cut drain", i)
 	}
+}
+
+func generateTestClusterPKI(t testing.TB, dnsName string) (caPEM, certPEM, keyPEM []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-cluster-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	require.NoError(t, err)
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+}
+
+func TestTLSAndPasswordEndToEnd(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestClusterPKI(t, "constraint-store")
+	serverTLS, clientTLS, err := tcp.PeerTLSFromPEM(certPEM, keyPEM, caPEM, "constraint-store")
+	require.NoError(t, err)
+
+	const password = "cluster-shared-password"
+	cfgs := testConfigs(t, 2, 2, 2, 2)
+	for i := range cfgs {
+		cfgs[i].ServerTLS = serverTLS
+		cfgs[i].ClientTLS = clientTLS
+		cfgs[i].Password = password
+		cfgs[i].LoopbackOnly = true
+	}
+
+	nodes := []*testNode{
+		startNode(t, cfgs[0]),
+		startNode(t, cfgs[1]),
+	}
+	waitReady(t, "tls-start", nodes)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+
+	// Authenticated client with CA-only ClientTLS + Password can Acquire and Release.
+	caOnlyTLS, err := tcp.ClientTLSFromCA(caPEM, "constraint-store")
+	require.NoError(t, err)
+	cl, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: &tcp.Transport{
+			ClientTLS:    caOnlyTLS,
+			Password:     password,
+			LoopbackOnly: true,
+		},
+		Seeds: seedsOf(nodes),
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	acc := &account{
+		id:  uuid.New(),
+		env: uuid.New(),
+		fn:  uuid.New(),
+	}
+	leaseID, err := acc.acquire(ctx, cl)
+	require.NoError(t, err)
+	_, err = cl.Release(ctx, &constraintapi.CapacityReleaseRequest{
+		IdempotencyKey: "rel-1",
+		AccountID:      acc.id,
+		LeaseID:        leaseID,
+		Source:         source(),
+		CommitLevel:    constraintapi.CommitLevelAll,
+	})
+	require.NoError(t, err)
+
+	// Wrong-password client is rejected.
+	badPassCl, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: &tcp.Transport{
+			ClientTLS:    caOnlyTLS,
+			Password:     "wrong-password",
+			LoopbackOnly: true,
+		},
+		Seeds: seedsOf(nodes),
+	})
+	require.NoError(t, err)
+	defer badPassCl.Close()
+	shortCtx, shortCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer shortCancel()
+	_, err = acc.acquire(shortCtx, badPassCl)
+	require.Error(t, err)
+
+	// Unauthenticated client (no password) is rejected.
+	noPassCl, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: &tcp.Transport{
+			ClientTLS:    caOnlyTLS,
+			LoopbackOnly: true,
+		},
+		Seeds: seedsOf(nodes),
+	})
+	require.NoError(t, err)
+	defer noPassCl.Close()
+	shortCtx2, shortCancel2 := context.WithTimeout(ctx, 2*time.Second)
+	defer shortCancel2()
+	_, err = acc.acquire(shortCtx2, noPassCl)
+	require.Error(t, err)
+}
+
+func TestLoopbackOnlyNoTLSNoPassword(t *testing.T) {
+	cfg := testConfigs(t, 1, 1, 2, 1)[0]
+	cfg.LoopbackOnly = true
+	// Explicitly leave ServerTLS, ClientTLS, Password, and AcceptedPasswords zero.
+	n := startNode(t, cfg)
+	waitReady(t, "loopback-dev-start", []*testNode{n})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+
+	cl, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: cfg.ClientTransport(),
+		Seeds:     []string{cfg.Addr},
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	acc := &account{
+		id:  uuid.New(),
+		env: uuid.New(),
+		fn:  uuid.New(),
+	}
+	leaseID, err := acc.acquire(ctx, cl)
+	require.NoError(t, err)
+	_, err = cl.Release(ctx, &constraintapi.CapacityReleaseRequest{
+		IdempotencyKey: "rel-dev-1",
+		AccountID:      acc.id,
+		LeaseID:        leaseID,
+		Source:         source(),
+		CommitLevel:    constraintapi.CommitLevelAll,
+	})
+	require.NoError(t, err)
+}
+
+func TestLoopbackOnlyValidation(t *testing.T) {
+	base := Config{
+		Addr:            "127.0.0.1:9001",
+		RaftAddr:        "127.0.0.1:9002",
+		HealthAddr:      "127.0.0.1:9003",
+		BootstrapExpect: 1,
+		LoopbackOnly:    true,
+	}
+	require.NoError(t, base.defaults())
+
+	// Empty HealthAddr is allowed.
+	noHealth := base
+	noHealth.HealthAddr = ""
+	require.NoError(t, noHealth.defaults())
+
+	// Non-loopback Addr is rejected.
+	badAddr := base
+	badAddr.Addr = "0.0.0.0:9001"
+	require.ErrorIs(t, badAddr.defaults(), tcp.ErrLoopbackOnly)
+
+	// Non-loopback RaftAddr is rejected.
+	badRaft := base
+	badRaft.RaftAddr = ":9002"
+	require.ErrorIs(t, badRaft.defaults(), tcp.ErrLoopbackOnly)
+
+	// Non-loopback HealthAddr is rejected.
+	badHealth := base
+	badHealth.HealthAddr = "[::]:9003"
+	require.ErrorIs(t, badHealth.defaults(), tcp.ErrLoopbackOnly)
+}
+
+// TestAcceptedPasswordsNeedPassword checks that a config with accepted
+// passwords and no password is refused.  such nodes ask for a password and
+// send none, so every node refuses every other node.
+func TestAcceptedPasswordsNeedPassword(t *testing.T) {
+	cfg := Config{
+		Addr:            "127.0.0.1:9001",
+		RaftAddr:        "127.0.0.1:9002",
+		BootstrapExpect: 1,
+		AcceptedPasswords: []string{
+			"old",
+		},
+	}
+	require.ErrorContains(t, cfg.defaults(), "accepted passwords need a password")
+	cfg.Password = "new"
+	require.NoError(t, cfg.defaults())
+}
+
+// TestRaftPortAsksForPassword checks that the node sends Config.Password to
+// its Raft listener.  a connection that sends the start of a Raft RPC and no
+// password gets the refusal byte and is closed.
+func TestRaftPortAsksForPassword(t *testing.T) {
+	cfg := testConfigs(t, 1, 1, 1, 1)[0]
+	cfg.Password = "cluster-shared-password"
+	n := startNode(t, cfg)
+	waitReady(t, "password-start", []*testNode{n})
+
+	conn, err := net.Dial("tcp", cfg.RaftAddr)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte{0, 0x85, 0xa4, 'T', 'e', 'r'})
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+	got, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, got)
 }

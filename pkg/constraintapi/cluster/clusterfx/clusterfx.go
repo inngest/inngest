@@ -5,8 +5,10 @@
 package clusterfx
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -108,9 +110,48 @@ type Config struct {
 	// the app's context.
 	Logger logger.Logger
 
+	// Password is the shared password used on the cluster and Raft ports.
+	// Optional; when empty (and AcceptedPasswords is empty), no auth handshake
+	// is performed.
+	Password string
+	// AcceptedPasswords lists additional passwords accepted by the listener
+	// for zero-downtime password rotation.
+	AcceptedPasswords []string
+	// ServerTLS, when non-nil, enables TLS on Addr (and on RaftAddr unless
+	// RaftServerTLS is set).
+	ServerTLS *tls.Config
+	// ClientTLS, when non-nil, enables TLS for outbound cluster dials (and
+	// outbound Raft dials unless RaftClientTLS is set).
+	ClientTLS *tls.Config
+	// RaftServerTLS overrides ServerTLS for the Raft listener on RaftAddr.
+	// If nil and ServerTLS is non-nil, ServerTLS is used.
+	RaftServerTLS *tls.Config
+	// RaftClientTLS overrides ClientTLS for outbound Raft dials.
+	// If nil and ClientTLS is non-nil, ClientTLS is used.
+	RaftClientTLS *tls.Config
+	// LoopbackOnly restricts Addr, RaftAddr, HealthAddr, and all outbound/inbound
+	// cluster and Raft TCP connections to loopback addresses.  Intended for
+	// in-process dev mode; TLS and Password remain optional when enabled.
+	LoopbackOnly bool
+	// SkipDrain skips draining shard leadership during Stop.  Intended for
+	// single-node (RF=1) in-process dev mode where there is no follower to
+	// transfer seats to.
+	SkipDrain bool
+
 	// protocols replaces the protocol versions of this release.  tests set
 	// it to run two releases in one process.
 	protocols cluster.ProtocolRange
+}
+
+// ClientTransport returns a *tcp.Transport pre-configured with this config's
+// ClientTLS, Password, and LoopbackOnly settings so callers (such as in-process
+// clients or tests) can dial the cluster directly.
+func (c Config) ClientTransport() *tcp.Transport {
+	return &tcp.Transport{
+		ClientTLS:    c.ClientTLS,
+		Password:     c.Password,
+		LoopbackOnly: c.LoopbackOnly,
+	}
 }
 
 // the values of Config.Metrics.
@@ -128,6 +169,20 @@ func (c *Config) defaults() error {
 	}
 	if c.Addr == "" || c.RaftAddr == "" {
 		return errors.New("clusterfx: the cluster address and the Raft address are required")
+	}
+	if c.LoopbackOnly {
+		if !tcp.IsLoopbackAddr(c.Addr) {
+			return fmt.Errorf("clusterfx: %w: Addr %q", tcp.ErrLoopbackOnly, c.Addr)
+		}
+		if !tcp.IsLoopbackAddr(c.RaftAddr) {
+			return fmt.Errorf("clusterfx: %w: RaftAddr %q", tcp.ErrLoopbackOnly, c.RaftAddr)
+		}
+		if c.HealthAddr != "" && !tcp.IsLoopbackAddr(c.HealthAddr) {
+			return fmt.Errorf("clusterfx: %w: HealthAddr %q", tcp.ErrLoopbackOnly, c.HealthAddr)
+		}
+	}
+	if c.Password == "" && len(c.AcceptedPasswords) > 0 {
+		return errors.New("clusterfx: accepted passwords need a password.  the listeners ask for a password and the dials send none, so every node refuses every other node")
 	}
 	if c.BootstrapExpect < 1 {
 		return errors.New("clusterfx: the expected number of voters must be at least 1")
@@ -191,6 +246,13 @@ func Module(cfg Config) fx.Option {
 	)
 }
 
+// NewStore constructs a Store from cfg without opening any listeners.  Call
+// Start, WaitReady, and Stop to manage its lifecycle directly outside of
+// Module.
+func NewStore(ctx context.Context, cfg Config) (*Store, error) {
+	return newStore(ctx, cfg)
+}
+
 func newStore(ctx context.Context, cfg Config) (*Store, error) {
 	if err := cfg.defaults(); err != nil {
 		return nil, err
@@ -202,14 +264,27 @@ func newStore(ctx context.Context, cfg Config) (*Store, error) {
 		logr = logger.StdlibLogger(ctx)
 	}
 	return &Store{
-		cfg:     cfg,
-		name:    cfg.NamePrefix + "-" + hex.EncodeToString(suffix),
-		logr:    logr,
-		tr:      tcp.New(),
+		cfg:  cfg,
+		name: cfg.NamePrefix + "-" + hex.EncodeToString(suffix),
+		logr: logr,
+		tr: &tcp.Transport{
+			ServerTLS:         cfg.ServerTLS,
+			ClientTLS:         cfg.ClientTLS,
+			Password:          cfg.Password,
+			AcceptedPasswords: cfg.AcceptedPasswords,
+			LoopbackOnly:      cfg.LoopbackOnly,
+			Logger:            logr.With("component", "transport"),
+		},
 		mux:     cluster.NewMux(),
 		started: make(chan struct{}),
 		cut:     make(chan struct{}),
 	}, nil
+}
+
+// ClientTransport returns a *tcp.Transport pre-configured with this store's
+// ClientTLS, Password, and LoopbackOnly settings.
+func (s *Store) ClientTransport() *tcp.Transport {
+	return s.cfg.ClientTransport()
 }
 
 // Name is the node's name in the table.
@@ -236,6 +311,44 @@ func (s *Store) Coordinator() *raftcoord.Coordinator {
 	default:
 		return nil
 	}
+}
+
+// Start opens the listener, Raft coordinator, node, admin server, and
+// optional health server.
+func (s *Store) Start(ctx context.Context) error {
+	return s.start(ctx)
+}
+
+// WaitReady blocks until the node is ready to serve requests, the coordinator
+// fails, or ctx ends.  Start must be called before WaitReady.
+func (s *Store) WaitReady(ctx context.Context) error {
+	select {
+	case <-s.started:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if s.unready() == "" {
+		return nil
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("clusterfx: store not ready (%s): %w", s.unready(), ctx.Err())
+		case <-s.coord.Failed():
+			return s.incompatible(s.coord.Err())
+		case <-tick.C:
+			if s.unready() == "" {
+				return nil
+			}
+		}
+	}
+}
+
+// Stop drains the node (unless Config.SkipDrain is true) and closes everything.
+func (s *Store) Stop(ctx context.Context) error {
+	return s.stop(ctx)
 }
 
 func (s *Store) task() servicefx.Task {
@@ -276,7 +389,13 @@ func (s *Store) start(context.Context) error {
 		Logger:            s.logr.With("component", "raft"),
 		Protocols:         cfg.protocols,
 		MaxActiveProtocol: cfg.MaxActiveProtocol,
+		RaftServerTLS:     cmp.Or(cfg.RaftServerTLS, cfg.ServerTLS),
+		RaftClientTLS:     cmp.Or(cfg.RaftClientTLS, cfg.ClientTLS),
+		LoopbackOnly:      cfg.LoopbackOnly,
 		InMemory:          true,
+
+		RaftPassword:          cfg.Password,
+		RaftAcceptedPasswords: cfg.AcceptedPasswords,
 	})
 	if err != nil {
 		s.close()
@@ -390,15 +509,15 @@ func (s *Store) incompatible(err error) error {
 // stopped reports whether the node stopped before the app stops.  such a
 // node has nothing to drain.
 func (s *Store) stopped() bool {
-	return s.node.Removed() || s.node.Refused() != nil || s.coord.Err() != nil
+	return s.node == nil || s.coord == nil || s.node.Removed() || s.node.Refused() != nil || s.coord.Err() != nil
 }
 
 // stop drains the node and closes everything.  the drain ends at
 // DrainTimeout, when ctx ends, or when cutDrain is called.  a node that
-// stopped before has nothing to drain.
+// stopped before or has SkipDrain set has nothing to drain.
 func (s *Store) stop(ctx context.Context) error {
 	var err error
-	if !s.stopped() && !s.drainCut() {
+	if !s.cfg.SkipDrain && !s.stopped() && !s.drainCut() {
 		started := time.Now()
 		dctx, cancel := context.WithTimeout(ctx, s.cfg.DrainTimeout)
 		go func() {

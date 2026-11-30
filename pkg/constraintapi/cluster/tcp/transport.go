@@ -1,22 +1,27 @@
 // Package tcp is the TCP implementation of cluster.Transport.  the wire
 // encoding of every message is in the package that owns the message.
-// connections have no TLS and no authentication.  the network must let only nodes of the cluster reach a
-// listener.
+// Connections optionally use TLS 1.3, shared-password authentication, and
+// loopback-only address enforcement.
 package tcp
 
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
+	"github.com/inngest/inngest/pkg/logger"
 )
 
 const (
@@ -33,6 +38,14 @@ const (
 	defaultWriteTimeout    = 10 * time.Second
 	defaultKeepAlivePeriod = 15 * time.Second
 	defaultMaxConns        = 10_000
+
+	// Auth handshake wire framing: 4-byte magic + 2-byte big-endian password
+	// length + password bytes; server responds with 1-byte ack (0x01 or 0x00).
+	authMagic          = "CSAU"
+	authMaxPassLen     = 4096
+	authAckOK          = 0x01
+	authAckFail        = 0x00
+	defaultAuthTimeout = 5 * time.Second
 )
 
 var sendBufs = sync.Pool{
@@ -51,6 +64,26 @@ type Transport struct {
 	KeepAlivePeriod time.Duration
 	// MaxConns caps concurrent accepted connections per Listener.  default 10000.
 	MaxConns int
+
+	// ServerTLS, when non-nil, wraps accepted connections with TLS (cloned,
+	// enforcing TLS 1.3 minimum if MinVersion is zero).
+	ServerTLS *tls.Config
+	// ClientTLS, when non-nil, dials peers over TLS (cloned, enforcing
+	// TLS 1.3 minimum if MinVersion is zero).
+	ClientTLS *tls.Config
+	// Password is the shared password sent by Dial on new connections and
+	// accepted by Listen (alongside AcceptedPasswords).  When neither Password
+	// nor AcceptedPasswords is set, no auth handshake bytes are sent or read.
+	Password string
+	// AcceptedPasswords lists additional passwords accepted by Listen for
+	// zero-downtime password rotation.
+	AcceptedPasswords []string
+	// LoopbackOnly restricts Listen and Dial to loopback addresses and rejects
+	// accepted connections from non-loopback remote IPs.
+	LoopbackOnly bool
+	// Logger receives a line when the listener refuses a connection for a
+	// failed TLS handshake or a wrong password.  nil means the stdlib logger.
+	Logger logger.Logger
 }
 
 // New returns a transport.  it has no state and is safe for concurrent use.
@@ -86,6 +119,24 @@ func (t *Transport) maxConns() int {
 	return defaultMaxConns
 }
 
+// passwordDigests returns the SHA-256 digest of password and of each
+// accepted password, without empty passwords and duplicates.  the server
+// compares digests, so the time of a check does not show the length of an
+// accepted password.
+func passwordDigests(password string, accepted []string) [][sha256.Size]byte {
+	var out [][sha256.Size]byte
+	for _, p := range append([]string{password}, accepted...) {
+		if p == "" {
+			continue
+		}
+		d := sha256.Sum256([]byte(p))
+		if !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 var _ cluster.Transport = (*Transport)(nil)
 
 // Listener is the closer that Listen returns.
@@ -95,12 +146,17 @@ type Listener struct {
 	maxConns        int
 	writeTimeout    time.Duration
 	keepAlivePeriod time.Duration
+	auth            *ServerAuth
+	loopbackOnly    bool
 	active          atomic.Int64
 }
 
 // Listen accepts TCP connections at addr and calls accept on a new goroutine
 // for each one.  the result is a *Listener.
 func (t *Transport) Listen(addr string, accept func(cluster.Stream)) (io.Closer, error) {
+	if t.LoopbackOnly && !IsLoopbackAddr(addr) {
+		return nil, fmt.Errorf("%w: listen address %q", ErrLoopbackOnly, addr)
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -111,6 +167,8 @@ func (t *Transport) Listen(addr string, accept func(cluster.Stream)) (io.Closer,
 		maxConns:        t.maxConns(),
 		writeTimeout:    t.writeTimeout(),
 		keepAlivePeriod: t.keepAlivePeriod(),
+		auth:            NewServerAuth(t.ServerTLS, t.Password, t.AcceptedPasswords, t.Logger),
+		loopbackOnly:    t.LoopbackOnly,
 	}
 	go l.serve(accept)
 	return l, nil
@@ -129,16 +187,32 @@ func (l *Listener) serve(accept func(cluster.Stream)) {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
+		if l.loopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
+			_ = conn.Close()
+			continue
+		}
 		if l.active.Add(1) > int64(l.maxConns) {
 			l.active.Add(-1)
 			_ = conn.Close()
 			continue
 		}
-		s := newStream(conn, l.writeTimeout, l.keepAlivePeriod, func() {
-			l.active.Add(-1)
-		})
-		go accept(s)
+		// Run TLS and auth handshakes in the per-connection goroutine so a
+		// stalled client cannot block Accept() for other peers.
+		go l.handleConn(conn, accept)
 	}
+}
+
+func (l *Listener) handleConn(conn net.Conn, accept func(cluster.Stream)) {
+	tuneTCPConn(conn, l.keepAlivePeriod)
+	conn, err := l.auth.Handshake(conn)
+	if err != nil {
+		l.active.Add(-1)
+		return
+	}
+	s := newStream(conn, l.writeTimeout, l.keepAlivePeriod, func() {
+		l.active.Add(-1)
+	})
+	accept(s)
 }
 
 // Addr returns the address the listener is bound to.  it carries the real
@@ -158,21 +232,147 @@ func (l *Listener) Close() error {
 // and the error of the dial unless ctx ended first.
 func (t *Transport) Dial(ctx context.Context, addr string) (cluster.Stream, error) {
 	stats.start()
+	if t.LoopbackOnly && !IsLoopbackAddr(addr) {
+		stats.dials[dialFailed].Add(1)
+		return nil, fmt.Errorf("%w: %w: %q", cluster.ErrDialRefused, ErrLoopbackOnly, addr)
+	}
 	d := net.Dialer{
 		Timeout:   t.dialTimeout(),
 		KeepAlive: t.keepAlivePeriod(),
 	}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if t.ClientTLS != nil {
+		td := tls.Dialer{
+			NetDialer: &d,
+			Config:    CloneTLSConfig(t.ClientTLS),
+		}
+		conn, err = td.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			stats.dials[dialCanceled].Add(1)
 			return nil, ctx.Err()
 		}
-		stats.dials[dialFailed].Add(1)
+		stats.dials[failedDial(err)].Add(1)
 		return nil, fmt.Errorf("%w: %w", cluster.ErrDialRefused, err)
+	}
+	if t.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
+		_ = conn.Close()
+		stats.dials[dialFailed].Add(1)
+		return nil, fmt.Errorf("%w: %w: %q resolved to %s", cluster.ErrDialRefused, ErrLoopbackOnly, addr, conn.RemoteAddr())
+	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		tuneTCPConn(tc.NetConn(), t.keepAlivePeriod())
+	} else {
+		tuneTCPConn(conn, t.keepAlivePeriod())
+	}
+	if t.Password != "" {
+		if err := ClientAuthHandshake(ctx, conn, t.Password, t.writeTimeout()); err != nil {
+			_ = conn.Close()
+			if ctx.Err() != nil {
+				stats.dials[dialCanceled].Add(1)
+				return nil, ctx.Err()
+			}
+			stats.dials[dialAuthFailed].Add(1)
+			return nil, err
+		}
 	}
 	stats.dials[dialOK].Add(1)
 	return newStream(conn, t.writeTimeout(), t.keepAlivePeriod(), nil), nil
+}
+
+// serverAuthHandshake reads the password frame from conn and answers with
+// one ack byte.  it returns nil when the SHA-256 digest of the password is
+// in digests.
+func serverAuthHandshake(conn net.Conn, digests [][sha256.Size]byte) error {
+	var hdr [len(authMagic) + 2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return fmt.Errorf("read the password: %w", err)
+	}
+	if string(hdr[:len(authMagic)]) != authMagic {
+		_, _ = conn.Write([]byte{authAckFail})
+		return errNoPassword
+	}
+	n := int(binary.BigEndian.Uint16(hdr[len(authMagic):]))
+	if n == 0 || n > authMaxPassLen {
+		_, _ = conn.Write([]byte{authAckFail})
+		return errNoPassword
+	}
+	got := make([]byte, n)
+	if _, err := io.ReadFull(conn, got); err != nil {
+		return fmt.Errorf("read the password: %w", err)
+	}
+	// the loop compares with every digest and does not stop at a match.  the
+	// time of the check then does not show which password matched.
+	sum := sha256.Sum256(got)
+	matched := 0
+	for _, want := range digests {
+		matched |= subtle.ConstantTimeCompare(sum[:], want[:])
+	}
+	if matched != 1 {
+		_, _ = conn.Write([]byte{authAckFail})
+		return errWrongPassword
+	}
+	if _, err := conn.Write([]byte{authAckOK}); err != nil {
+		return fmt.Errorf("write the ack: %w", err)
+	}
+	return nil
+}
+
+// ClientAuthHandshake sends password on conn and reads the server's ack.
+// the error wraps ErrAuthFailed when the server refuses the password or the
+// exchange fails.
+func ClientAuthHandshake(ctx context.Context, conn net.Conn, password string, writeTimeout time.Duration) error {
+	if len(password) > authMaxPassLen {
+		return fmt.Errorf("%w: %w: password exceeds %d bytes", cluster.ErrDialRefused, ErrAuthFailed, authMaxPassLen)
+	}
+	timeout := defaultAuthTimeout
+	if writeTimeout > 0 && writeTimeout < timeout {
+		timeout = writeTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
+	frame := make([]byte, len(authMagic)+2+len(password))
+	copy(frame, authMagic)
+	binary.BigEndian.PutUint16(frame[len(authMagic):], uint16(len(password)))
+	copy(frame[len(authMagic)+2:], password)
+	if _, err := conn.Write(frame); err != nil {
+		return fmt.Errorf("%w: %w: %v", cluster.ErrDialRefused, ErrAuthFailed, err)
+	}
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
+		return fmt.Errorf("%w: %w: %v", cluster.ErrDialRefused, ErrAuthFailed, err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if ack[0] != authAckOK {
+		return fmt.Errorf("%w: %w", cluster.ErrDialRefused, ErrAuthFailed)
+	}
+	return nil
+}
+
+func tuneTCPConn(conn net.Conn, keepAlivePeriod time.Duration) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		// a small message such as an Ack goes out at once and does not wait
+		// for more bytes.
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		if keepAlivePeriod > 0 {
+			_ = tc.SetKeepAlivePeriod(keepAlivePeriod)
+		}
+	}
 }
 
 // stream is one end of a connection.
@@ -195,15 +395,7 @@ type stream struct {
 }
 
 func newStream(conn net.Conn, writeTimeout, keepAlivePeriod time.Duration, onClose func()) *stream {
-	if tc, ok := conn.(*net.TCPConn); ok {
-		// a small message such as an Ack goes out at once and does not wait
-		// for more bytes.
-		_ = tc.SetNoDelay(true)
-		_ = tc.SetKeepAlive(true)
-		if keepAlivePeriod > 0 {
-			_ = tc.SetKeepAlivePeriod(keepAlivePeriod)
-		}
-	}
+	tuneTCPConn(conn, keepAlivePeriod)
 	stats.start()
 	stats.connections.Add(1)
 	return &stream{

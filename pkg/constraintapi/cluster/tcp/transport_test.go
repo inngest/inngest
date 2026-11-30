@@ -2,11 +2,20 @@ package tcp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
@@ -611,4 +620,235 @@ func TestStreamWriteTimeout(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Send blocked past WriteTimeout")
 	}
+}
+
+// generateTestPKI creates an ephemeral CA and leaf certificate signed by that
+// CA with the given DNS SANs (and no IP SANs, so tests verify ServerName
+// verification when dialing 127.0.0.1).
+func generateTestPKI(t testing.TB, dnsNames ...string) (caPEM, certPEM, keyPEM []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(cryptorand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsNames[0]},
+		DNSNames:     dnsNames,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(cryptorand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	require.NoError(t, err)
+
+	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+	return caPEM, certPEM, keyPEM
+}
+
+func TestTransportTLS(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestPKI(t, "constraint-store")
+	otherCAPEM, _, _ := generateTestPKI(t, "constraint-store")
+
+	serverTLS, clientTLS, err := PeerTLSFromPEM(certPEM, keyPEM, caPEM, "constraint-store")
+	require.NoError(t, err)
+
+	serverTr := &Transport{ServerTLS: serverTLS}
+	accepted := make(chan cluster.Stream, 4)
+	ln, err := serverTr.Listen("127.0.0.1:0", func(s cluster.Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+	addr := ln.(*Listener).Addr().String()
+
+	// Valid CA + matching ServerName succeeds when dialing 127.0.0.1.
+	clientTr := &Transport{ClientTLS: clientTLS}
+	c, err := clientTr.Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c.Close()
+	s := soon(t, accepted)
+	defer s.Close()
+
+	require.NoError(t, c.Send(cluster.Ack{LSN: 77}))
+	m, err := s.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 77}, m)
+
+	// File-based constructors also work.
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+	caFile := filepath.Join(dir, "ca.pem")
+	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
+	require.NoError(t, os.WriteFile(caFile, caPEM, 0o600))
+
+	fileSrvTLS, err := ServerTLSFromFiles(certFile, keyFile)
+	require.NoError(t, err)
+	fileCliTLS, err := ClientTLSFromCAFile(caFile, "constraint-store")
+	require.NoError(t, err)
+
+	fileAccepted := make(chan cluster.Stream, 1)
+	fileLn, err := (&Transport{ServerTLS: fileSrvTLS}).Listen("127.0.0.1:0", func(st cluster.Stream) {
+		fileAccepted <- st
+	})
+	require.NoError(t, err)
+	defer fileLn.Close()
+	fc, err := (&Transport{ClientTLS: fileCliTLS}).Dial(context.Background(), fileLn.(*Listener).Addr().String())
+	require.NoError(t, err)
+	defer fc.Close()
+	fs := soon(t, fileAccepted)
+	defer fs.Close()
+	require.NoError(t, fc.Send(cluster.Ack{LSN: 88}))
+	m, err = fs.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 88}, m)
+
+	// Untrusted CA is rejected.
+	untrustedTLS, err := ClientTLSFromCA(otherCAPEM, "constraint-store")
+	require.NoError(t, err)
+	_, err = (&Transport{ClientTLS: untrustedTLS}).Dial(context.Background(), addr)
+	require.ErrorIs(t, err, cluster.ErrDialRefused)
+
+	// Wrong ServerName is rejected.
+	wrongNameTLS, err := ClientTLSFromCA(caPEM, "wrong-name")
+	require.NoError(t, err)
+	_, err = (&Transport{ClientTLS: wrongNameTLS}).Dial(context.Background(), addr)
+	require.ErrorIs(t, err, cluster.ErrDialRefused)
+}
+
+func TestTransportPasswordAuth(t *testing.T) {
+	serverTr := &Transport{
+		Password:          "new-secret",
+		AcceptedPasswords: []string{"old-secret"},
+	}
+	accepted := make(chan cluster.Stream, 4)
+	ln, err := serverTr.Listen("127.0.0.1:0", func(s cluster.Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+	addr := ln.(*Listener).Addr().String()
+
+	// Primary password succeeds.
+	c1, err := (&Transport{Password: "new-secret"}).Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c1.Close()
+	s1 := soon(t, accepted)
+	defer s1.Close()
+	require.NoError(t, c1.Send(cluster.Ack{LSN: 1}))
+	m, err := s1.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 1}, m)
+
+	// Rotated password in AcceptedPasswords also succeeds.
+	c2, err := (&Transport{Password: "old-secret"}).Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c2.Close()
+	s2 := soon(t, accepted)
+	defer s2.Close()
+	require.NoError(t, c2.Send(cluster.Ack{LSN: 2}))
+	m, err = s2.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 2}, m)
+
+	// Wrong password fails with ErrAuthFailed + ErrDialRefused.
+	_, err = (&Transport{Password: "wrong-secret"}).Dial(context.Background(), addr)
+	require.ErrorIs(t, err, ErrAuthFailed)
+	require.ErrorIs(t, err, cluster.ErrDialRefused)
+
+	// Missing password: client sends a normal frame, server rejects and closes.
+	cNoAuth, err := New().Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer cNoAuth.Close()
+	_ = cNoAuth.Send(cluster.Ack{LSN: 3})
+	_, err = cNoAuth.Recv()
+	require.Error(t, err)
+}
+
+func TestTransportTLSAndPassword(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestPKI(t, "constraint-store")
+	serverTLS, clientTLS, err := PeerTLSFromPEM(certPEM, keyPEM, caPEM, "constraint-store")
+	require.NoError(t, err)
+
+	serverTr := &Transport{
+		ServerTLS: serverTLS,
+		Password:  "top-secret",
+	}
+	accepted := make(chan cluster.Stream, 4)
+	ln, err := serverTr.Listen("127.0.0.1:0", func(s cluster.Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+	addr := ln.(*Listener).Addr().String()
+
+	// Both TLS and password match.
+	c, err := (&Transport{ClientTLS: clientTLS, Password: "top-secret"}).Dial(context.Background(), addr)
+	require.NoError(t, err)
+	defer c.Close()
+	s := soon(t, accepted)
+	defer s.Close()
+	require.NoError(t, c.Send(cluster.Ack{LSN: 99}))
+	m, err := s.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 99}, m)
+
+	// Valid TLS + wrong password fails.
+	_, err = (&Transport{ClientTLS: clientTLS, Password: "bad"}).Dial(context.Background(), addr)
+	require.ErrorIs(t, err, ErrAuthFailed)
+	require.ErrorIs(t, err, cluster.ErrDialRefused)
+}
+
+func TestTransportLoopbackOnly(t *testing.T) {
+	// LoopbackOnly explicitly allows zero TLS and zero password.
+	tr := &Transport{LoopbackOnly: true}
+
+	for _, bad := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:9000", "example.com:9000"} {
+		_, err := tr.Listen(bad, func(cluster.Stream) {})
+		require.ErrorIs(t, err, ErrLoopbackOnly, "Listen(%q) should fail", bad)
+	}
+
+	for _, bad := range []string{"192.0.2.1:9000", "example.com:9000", "0.0.0.0:9000"} {
+		_, err := tr.Dial(context.Background(), bad)
+		require.ErrorIs(t, err, ErrLoopbackOnly, "Dial(%q) should fail", bad)
+		require.ErrorIs(t, err, cluster.ErrDialRefused, "Dial(%q) should wrap ErrDialRefused", bad)
+	}
+
+	accepted := make(chan cluster.Stream, 1)
+	ln, err := tr.Listen("127.0.0.1:0", func(s cluster.Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	c, err := tr.Dial(context.Background(), ln.(*Listener).Addr().String())
+	require.NoError(t, err)
+	defer c.Close()
+	s := soon(t, accepted)
+	defer s.Close()
+	require.NoError(t, c.Send(cluster.Ack{LSN: 123}))
+	m, err := s.Recv()
+	require.NoError(t, err)
+	require.Equal(t, cluster.Ack{LSN: 123}, m)
 }

@@ -33,7 +33,7 @@ func Command() *cli.Command {
 	return &cli.Command{
 		Name:  "constraint-store",
 		Usage: "Run and operate the replicated in-memory constraint store.",
-		Flags: []cli.Flag{
+		Flags: append([]cli.Flag{
 			&cli.StringSliceFlag{
 				Name:    "seeds",
 				Sources: env("SEEDS"),
@@ -44,7 +44,7 @@ func Command() *cli.Command {
 				Sources: env("ADDR"),
 				Usage:   "Cluster address of the one node that recover and debug talk to.  Inside a pod it is the address of the pod's own node.",
 			},
-		},
+		}, securityFlags()...),
 		Commands: []*cli.Command{
 			nodeCommand(),
 			statusCommand(),
@@ -78,6 +78,12 @@ The Raft leader raises the active version when every node in the table speaks
 the newer one.  After that a node of an older release cannot join, so a
 rollback is not possible.  --max-active-protocol keeps the version down
 during a deploy.
+
+With --password-file or CONSTRAINT_STORE_PASSWORD, each connection to --addr
+and --raft-addr must send the password, and the node refuses others.
+--accepted-passwords-file adds passwords that the node also accepts during a
+password change.  With --tls-cert, --tls-key, --tls-ca and --tls-server-name,
+both ports use TLS 1.3.  The node reads the files again when they change.
 
 GOGC is left to the environment.  GOGC=200 gave a P99 of 1.10 ms against
 1.29 ms at 500k req/s, for 2.4 GB more memory.
@@ -201,13 +207,46 @@ func nodeCommand() *cli.Command {
 				Sources: env("MAX_ACTIVE_PROTOCOL"),
 				Usage:   "Highest protocol version the Raft leader activates.  0 means the newest version of this release.  Set it to the version of the previous release during a deploy to keep a rollback possible.",
 			},
+			&cli.StringFlag{
+				Name:      "accepted-passwords-file",
+				Sources:   env("ACCEPTED_PASSWORDS_FILE"),
+				TakesFile: true,
+				Usage:     "File with more passwords that the node accepts, one per line.  Use it to change the cluster password with no downtime.",
+			},
+			&cli.BoolFlag{
+				Name:    "raft-mtls",
+				Sources: env("RAFT_MTLS"),
+				Usage:   "Raft connections also check a client certificate.  Each node sends --tls-cert and refuses a peer without a certificate signed by --tls-ca.",
+			},
 		},
 		Action: runNode,
 	}
 }
 
 func runNode(ctx context.Context, cmd *cli.Command) error {
-	err := clusterfx.Run(ctx, clusterfx.Config{
+	cfg, err := nodeConfig(ctx, cmd)
+	if err != nil {
+		return err
+	}
+	return exitCode(clusterfx.Run(ctx, cfg))
+}
+
+// nodeConfig builds the config of the node from the flags.
+func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error) {
+	logr := logger.StdlibLogger(ctx)
+	pw, err := password(cmd)
+	if err != nil {
+		return clusterfx.Config{}, err
+	}
+	accepted, err := acceptedPasswords(cmd)
+	if err != nil {
+		return clusterfx.Config{}, err
+	}
+	tlsCfg, err := readNodeTLS(cmd, logr.With("component", "tls"))
+	if err != nil {
+		return clusterfx.Config{}, err
+	}
+	return clusterfx.Config{
 		NamePrefix:         cmd.String("name-prefix"),
 		Addr:               cmd.String("addr"),
 		RaftAddr:           cmd.String("raft-addr"),
@@ -228,9 +267,14 @@ func runNode(ctx context.Context, cmd *cli.Command) error {
 		ConstraintCheckTTL: cmd.Duration("constraint-check-ttl"),
 		DrainTimeout:       cmd.Duration("drain-timeout"),
 		MaxActiveProtocol:  cmd.Int("max-active-protocol"),
-		Logger:             logger.StdlibLogger(ctx),
-	})
-	return exitCode(err)
+		Logger:             logr,
+		Password:           pw,
+		AcceptedPasswords:  accepted,
+		ServerTLS:          tlsCfg.server,
+		ClientTLS:          tlsCfg.client,
+		RaftServerTLS:      tlsCfg.raftServer,
+		RaftClientTLS:      tlsCfg.raftClient,
+	}, nil
 }
 
 // exitCode gives the error of a node that stopped by itself its exit code.
