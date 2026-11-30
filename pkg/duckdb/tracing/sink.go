@@ -4,23 +4,12 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
 
-// Sink receives every entity the listener produces, one call per entity.
-//
-// Calls happen synchronously on the calling hook's goroutine, which is the
-// executor's and runner's critical path, so implementations must never block
-// on I/O: buffer and drop, or hand off asynchronously (e.g. an async Kafka
-// producer). A Sink may also implement interface{ Close(context.Context) error },
-// which the listener's Close calls.
-//
-// BatchingSink is the in-process implementation: per-entity channels drained
-// by batchers into an Inserter.
-type Sink interface {
-	SendSpan(ctx context.Context, s Span)
-	SendEvent(ctx context.Context, e Event)
-	SendRunMetadata(ctx context.Context, m RunMetadata)
-}
+// Sink aliases tracingv3.Sink so existing pkg/duckdb/tracing callers stay compatible.
+type Sink = tracingv3.Sink
 
 // BatchingSink buffers each entity type on its own bounded channel, drained
 // by a background batcher (batch.go) that flushes through an Inserter. Sends
