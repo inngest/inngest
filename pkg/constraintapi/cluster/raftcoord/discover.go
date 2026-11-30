@@ -31,12 +31,15 @@ type DiscoverReply struct {
 	// Fresh is the sorted IDs of the nodes with no cluster that the node saw
 	// in its last discovery round, the node included.
 	Fresh []string `json:",omitempty"`
+	// Leader is the Raft ID of the leader that the node knows.  Recover on
+	// another node refuses to run while it is set.
+	Leader string `json:",omitempty"`
 }
 
 // discover runs one discovery round every heartbeat interval until this node
 // is in a cluster.
 func (c *Coordinator) discover() {
-	for !c.inCluster() && !c.discoverOnce() {
+	for !c.inCluster() && !c.discoverRound() {
 		select {
 		case <-c.ctx.Done():
 			return
@@ -45,12 +48,20 @@ func (c *Coordinator) discover() {
 	}
 }
 
+// discoverRound runs discoverOnce and counts its result.
+func (c *Coordinator) discoverRound() bool {
+	result := c.discoverOnce()
+	c.metrics.events.Inc(evDiscovery, result, "")
+	return result == "joined" || result == "bootstrapped"
+}
+
 // discoverOnce asks every node at the seeds whether it is in a cluster.  it
 // returns true when this node joined a cluster or bootstrapped one.  only
 // the first BootstrapExpect nodes by ID bootstrap, and only when each of
 // them saw the same first nodes.  without that check, two nodes that saw
-// different nodes can bootstrap two clusters.
-func (c *Coordinator) discoverOnce() bool {
+// different nodes can bootstrap two clusters.  it returns joined,
+// bootstrapped, bootstrap_failed or waiting.
+func (c *Coordinator) discoverOnce() string {
 	timeout := min(cmp.Or(c.cfg.HeartbeatTimeout, applyTimeout), applyTimeout)
 	askCtx, cancelAsk := context.WithTimeout(c.ctx, timeout)
 	replies := c.askSeeds(askCtx)
@@ -79,7 +90,7 @@ func (c *Coordinator) discoverOnce() bool {
 		})
 		cancelJoin()
 		if err == nil || errors.Is(err, cluster.ErrRemoved) {
-			return true
+			return "joined"
 		}
 	}
 
@@ -101,14 +112,14 @@ func (c *Coordinator) discoverOnce() bool {
 
 	n := c.cfg.BootstrapExpect
 	if len(fresh) < n || !slices.Contains(fresh[:n], c.cfg.ID) {
-		return false
+		return "waiting"
 	}
 	first := fresh[:n]
 	var servers []raft.Server
 	for _, id := range first {
 		r := byID[id]
 		if id != c.cfg.ID && (len(r.Fresh) < n || !slices.Equal(r.Fresh[:n], first)) {
-			return false
+			return "waiting"
 		}
 		servers = append(servers, raft.Server{
 			Suffrage: raft.Voter,
@@ -116,7 +127,10 @@ func (c *Coordinator) discoverOnce() bool {
 			Address:  raft.ServerAddress(r.RaftAddr),
 		})
 	}
-	return c.raft.BootstrapCluster(raft.Configuration{Servers: servers}).Error() == nil
+	if c.raft().BootstrapCluster(raft.Configuration{Servers: servers}).Error() != nil {
+		return "bootstrap_failed"
+	}
+	return "bootstrapped"
 }
 
 // askSeeds resolves every seed and sends a DiscoverRequest to each address
@@ -209,7 +223,7 @@ func resolveSeed(ctx context.Context, seed string) ([]string, error) {
 // without the check of its own ID it stops the discovery, never joins, and
 // the dead server keeps its seats.
 func (c *Coordinator) inCluster() bool {
-	f := c.raft.GetConfiguration()
+	f := c.raft().GetConfiguration()
 	if f.Error() != nil {
 		return false
 	}
@@ -238,5 +252,6 @@ func (c *Coordinator) handleDiscover(_ cluster.Message, s cluster.Stream) {
 		Addr:      c.cfg.Addr,
 		InCluster: c.inCluster(),
 		Fresh:     fresh,
+		Leader:    c.Leader(),
 	})
 }

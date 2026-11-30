@@ -123,19 +123,24 @@ type ResponseFrame struct {
 	Resps []Response
 }
 
-// TableRequest asks a node for the newest table it has.
+// TableRequest asks a node for the newest table it has.  a client sends it
+// to a seed before it knows the protocol versions of the seed, so its format
+// never changes.
 type TableRequest struct{}
 
-// TableReply answers a TableRequest.  the table is shared and read only.
+// TableReply answers a TableRequest.  the table is shared and read only.  a
+// client drops a table field that it does not know and routes with the
+// fields it knows.  the format of TableReply never changes for the same
+// reason as TableRequest.
 type TableReply struct {
 	Table *Table
 }
 
 func init() {
-	RegisterMessage(MessageIDClient, RequestFrame{}, encodeRequestFrame, decodeRequestFrame)
-	RegisterMessage(MessageIDClient+1, ResponseFrame{}, encodeResponseFrame, decodeResponseFrame)
-	RegisterMessage(MessageIDClient+2, TableRequest{}, encodeTableRequest, decodeTableRequest)
-	RegisterMessage(MessageIDClient+3, TableReply{}, encodeTableReply, decodeTableReply)
+	RegisterMessage(MessageIDClient, 1, RequestFrame{}, encodeRequestFrame, decodeRequestFrame)
+	RegisterMessage(MessageIDClient+1, 1, ResponseFrame{}, encodeResponseFrame, decodeResponseFrame)
+	RegisterMessage(MessageIDClient+2, 1, TableRequest{}, encodeTableRequest, decodeTableRequest)
+	RegisterMessage(MessageIDClient+3, 1, TableReply{}, encodeTableReply, decodeTableReply)
 }
 
 var errShortMessage = errors.New("cluster: message is cut short")

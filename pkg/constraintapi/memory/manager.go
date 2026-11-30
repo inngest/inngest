@@ -57,8 +57,10 @@ var (
 // process.  construct it with NewManager and stop it with Close.
 type Manager struct {
 	shardName string
-	clock     clockwork.Clock
-	nonce     uint32
+	// metricShard is the shard tag on every metric.
+	metricShard string
+	clock       clockwork.Clock
+	nonce       uint32
 
 	lifecycles                           []constraintapi.ConstraintAPILifecycleHooks
 	enableHighCardinalityInstrumentation constraintapi.EnableHighCardinalityInstrumentation
@@ -126,9 +128,17 @@ type Manager struct {
 // Option configures a Manager.
 type Option func(m *Manager)
 
-// WithShardName sets the shard tag on every metric.  required.
+// WithShardName sets the shard name in log lines and, unless
+// WithMetricShardName is set, the shard tag on every metric.  required.
 func WithShardName(name string) Option {
 	return func(m *Manager) { m.shardName = name }
+}
+
+// WithMetricShardName sets the shard tag on every metric.  a process with
+// many managers passes one fixed value, so the number of metric series does
+// not grow with the managers or with their names.
+func WithMetricShardName(name string) Option {
+	return func(m *Manager) { m.metricShard = name }
 }
 
 // WithClock replaces the wall clock.  tests pass a fake clock and drive
@@ -194,6 +204,9 @@ func NewManager(opts ...Option) (*Manager, error) {
 	if m.shardName == "" {
 		return nil, fmt.Errorf("missing shard name")
 	}
+	if m.metricShard == "" {
+		m.metricShard = m.shardName
+	}
 	if m.clock == nil {
 		m.clock = clockwork.NewRealClock()
 	}
@@ -206,7 +219,7 @@ func NewManager(opts ...Option) (*Manager, error) {
 		m.nonce = nonce
 	}
 	m.expiry = newExpiryIndex(m.nowMS())
-	m.stats = newStats(m.shardName)
+	m.stats = newStats(m.metricShard)
 
 	m.wg.Add(1)
 	go func() {

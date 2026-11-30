@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/inngest/inngest/pkg/util/errs"
 )
 
@@ -31,6 +33,9 @@ type ClientConfig struct {
 	// RetryBackoff is the wait before a request is sent again after a
 	// not-primary answer or a broken stream.  default 10ms.
 	RetryBackoff time.Duration
+	// Protocols is the protocol versions the client speaks.  zero is the
+	// range of this binary.  tests set it to act as another release.
+	Protocols ProtocolRange
 }
 
 var (
@@ -59,6 +64,10 @@ type Client struct {
 
 	next  atomic.Uint64
 	calls sync.Pool
+
+	metrics  clientMetrics
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // NewClient returns a client.  it dials nothing until the first call.
@@ -78,16 +87,23 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.RetryBackoff <= 0 {
 		cfg.RetryBackoff = 10 * time.Millisecond
 	}
-	c := &Client{cfg: cfg}
+	cfg.Protocols = cfg.Protocols.orBinary()
+	c := &Client{
+		cfg:  cfg,
+		stop: make(chan struct{}),
+	}
 	c.conns.Store(&map[string]*clientConn{})
 	c.calls.New = func() any {
 		return &call{done: make(chan struct{}, 1)}
 	}
+	c.metrics.prepare(context.Background())
+	go c.reportMetrics()
 	return c, nil
 }
 
 // Close breaks every stream.  calls in flight return a retryable error.
 func (c *Client) Close() error {
+	c.stopOnce.Do(func() { close(c.stop) })
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
 	c.closed.Store(true)
@@ -317,8 +333,9 @@ func (st *clientStream) read() {
 }
 
 // stream returns a live stream to addr, dialing one when the slot is empty
-// or its stream broke.
-func (c *Client) stream(ctx context.Context, addr string) (*clientStream, error) {
+// or its stream broke.  peer is the protocol range the table has for the
+// node at addr.  only a dial checks it.
+func (c *Client) stream(ctx context.Context, addr string, peer ProtocolRange) (*clientStream, error) {
 	cn := (*c.conns.Load())[addr]
 	if cn == nil {
 		c.connMu.Lock()
@@ -346,6 +363,9 @@ func (c *Client) stream(ctx context.Context, addr string) (*clientStream, error)
 	if c.closed.Load() {
 		return nil, errClientClosed
 	}
+	if err := checkSend(RequestFrame{}, c.cfg.Protocols, peer); err != nil {
+		return nil, err
+	}
 	s, err := c.cfg.Transport.Dial(ctx, addr)
 	if err != nil {
 		return nil, err
@@ -368,7 +388,7 @@ func (c *Client) stream(ctx context.Context, addr string) (*clientStream, error)
 }
 
 // send queues one request on a stream to addr and waits for its answer.
-func (c *Client) send(ctx context.Context, addr string, req *Request) (Response, error) {
+func (c *Client) send(ctx context.Context, addr string, peer ProtocolRange, req *Request) (Response, error) {
 	// done is nil for a context that never ends.
 	done := ctx.Done()
 	if done != nil {
@@ -378,7 +398,7 @@ func (c *Client) send(ctx context.Context, addr string, req *Request) (Response,
 		default:
 		}
 	}
-	st, err := c.stream(ctx, addr)
+	st, err := c.stream(ctx, addr, peer)
 	if err != nil {
 		return Response{}, err
 	}
@@ -477,9 +497,11 @@ func (c *Client) refresh(ctx context.Context, hint string, have uint64) {
 		}
 		if cur == nil || tbl.Version > cur.Version {
 			c.table.Store(tbl)
+			c.metrics.refreshes[refreshUpdated].Add(1)
 			return
 		}
 	}
+	c.metrics.refreshes[refreshNotFound].Add(1)
 }
 
 // do sends one request to the primary of the account's shard.  a broken
@@ -487,34 +509,49 @@ func (c *Client) refresh(ctx context.Context, hint string, have uint64) {
 // table and send again, until ctx ends.  every other answer is returned.
 func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Response, errs.InternalError) {
 	var last error = errors.New("no table")
+	var start time.Time
+	if rand.Uint32()%clientSampleEvery == 0 {
+		start = time.Now()
+	}
+	op := min(int(req.Op), len(opNames)-1)
 	for {
 		if c.closed.Load() {
+			c.metrics.unavailable[op].Add(1)
 			return Response{}, errs.Wrap(0, true, "%w", errClientClosed)
 		}
 		var have uint64
 		hint := ""
+		retry := retryNoTable
 		if tbl := c.table.Load(); tbl != nil {
 			have = tbl.Version
 			if shard := tbl.ShardOf(account); shard >= 0 {
 				row := tbl.Shards[shard]
-				if addr := tbl.Nodes[row.Primary].Addr; addr != "" {
-					resp, err := c.send(ctx, addr, req)
+				if info := tbl.Nodes[row.Primary]; info.Addr != "" {
+					addr := info.Addr
+					resp, err := c.send(ctx, addr, info.Protocols, req)
 					switch {
 					case err != nil:
 						last = err
+						retry = retrySendFailed
 					case resp.Err == nil || resp.Err.NotPrimary == nil:
+						if !start.IsZero() {
+							c.metrics.duration[op].Observe(metrics.ConstraintStoreLatencyBoundaries, time.Since(start).Microseconds())
+						}
 						return resp, nil
 					default:
 						last = resp.Err.NotPrimary
+						retry = retryNotPrimary
 						if resp.Err.NotPrimary.Addr != addr {
 							hint = resp.Err.NotPrimary.Addr
 						}
 					}
 				} else {
 					last = fmt.Errorf("shard %d has no primary", shard)
+					retry = retryNoPrimary
 				}
 			}
 		}
+		c.metrics.retries[retry].Add(1)
 		if ctx.Err() == nil {
 			c.refresh(ctx, hint, have)
 		}
@@ -524,6 +561,7 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 		select {
 		case <-time.After(c.cfg.RetryBackoff):
 		case <-ctx.Done():
+			c.metrics.unavailable[op].Add(1)
 			return Response{}, errs.Wrap(0, true, "cluster: no answer from a primary: %w: last error: %v", ctx.Err(), last)
 		}
 	}

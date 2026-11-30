@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +52,10 @@ type Config struct {
 	// inside both limits, or it starts again.
 	TailWindow time.Duration
 
+	// Protocols is the protocol versions the node speaks.  zero is the range
+	// of this binary.  tests set it to run two releases in one process.
+	Protocols ProtocolRange
+
 	// ManagerOptions are passed to every memory.Manager the node builds.
 	ManagerOptions []memory.Option
 
@@ -68,6 +74,7 @@ func (c *Config) defaults() error {
 	if c.Addr == "" {
 		c.Addr = c.Name
 	}
+	c.Protocols = c.Protocols.orBinary()
 	if c.AckTimeout <= 0 {
 		c.AckTimeout = 300 * time.Millisecond
 	}
@@ -119,6 +126,9 @@ type Node struct {
 	draining atomic.Bool
 	// removed is true after the table replaced this node.
 	removed atomic.Bool
+	// refused is the error of the registration that the table refused
+	// because the node does not speak the active protocol version.
+	refused atomic.Pointer[error]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -128,7 +138,9 @@ type Node struct {
 	replicas map[int]*replica
 	closed   bool
 
-	stats nodeStats
+	stats   nodeStats
+	metrics nodeMetrics
+	started time.Time
 }
 
 // nodeStats counts the state transfers this node started as a primary.
@@ -175,8 +187,10 @@ func NewNode(cfg Config) (*Node, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 		replicas: map[int]*replica{},
+		started:  time.Now(),
 	}
 	n.table.Store(&Table{})
+	n.metrics.prepare(ctx)
 
 	mux := cfg.Mux
 	if mux == nil {
@@ -196,9 +210,10 @@ func NewNode(cfg Config) (*Node, error) {
 		n.listener = l
 	}
 
-	n.wg.Add(2)
+	n.wg.Add(3)
 	go n.run()
 	go n.heartbeat()
+	go n.reportMetrics()
 	return n, nil
 }
 
@@ -211,15 +226,20 @@ func (n *Node) run() {
 	defer n.wg.Done()
 	for {
 		err := n.propose(n.ctx, RegisterNode{
-			ID:     n.cfg.Name,
-			Addr:   n.cfg.Addr,
-			BootID: n.bootID,
+			ID:        n.cfg.Name,
+			Addr:      n.cfg.Addr,
+			BootID:    n.bootID,
+			Protocols: n.cfg.Protocols,
 		})
 		if err == nil {
 			break
 		}
 		if errors.Is(err, ErrRemoved) {
 			n.retire()
+			return
+		}
+		if errors.Is(err, ErrUnsupportedProtocol) {
+			n.refuse(err)
 			return
 		}
 		select {
@@ -258,6 +278,28 @@ func (n *Node) retire() {
 	}
 	n.logr.Warn("the node was replaced and stops")
 	// Close waits for the goroutine that calls retire.
+	go func() { _ = n.Close() }()
+}
+
+// Refused returns the error of the registration that the table refused
+// because the node does not speak the active protocol version, or nil.  the
+// node closes then.
+func (n *Node) Refused() error {
+	if err := n.refused.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// refuse closes the node after the table refused its registration.  the
+// node cannot read what the other nodes send, so it must not serve.
+func (n *Node) refuse(err error) {
+	if !n.refused.CompareAndSwap(nil, &err) {
+		return
+	}
+	n.metrics.events.Inc(evFailStops, "registration", "")
+	n.logr.Error("the table refused the node, and the node stops.  start a release that speaks the active protocol version", "err", err)
+	// Close waits for the goroutine that calls refuse.
 	go func() { _ = n.Close() }()
 }
 
@@ -339,17 +381,24 @@ func (n *Node) propose(ctx context.Context, cmd Command) error {
 	return n.cfg.Coordinator.Propose(ctx, cmd)
 }
 
-// addrOf returns the address the table has for a node, or "".
-func (n *Node) addrOf(name string) string {
-	return n.table.Load().Nodes[name].Addr
-}
-
-// call opens a stream, sends req and returns the first answer.
-func (n *Node) call(ctx context.Context, addr string, req Message) (Message, error) {
-	if addr == "" {
+// dial opens a stream to the node peer.  first is the first message of the
+// stream.  it refuses without a dial when the table says that peer cannot
+// read first.
+func (n *Node) dial(ctx context.Context, peer string, first Message) (Stream, error) {
+	info := n.table.Load().Nodes[peer]
+	if info.Addr == "" {
 		return nil, ErrDialRefused
 	}
-	s, err := n.cfg.Transport.Dial(ctx, addr)
+	if err := checkSend(first, n.cfg.Protocols, info.Protocols); err != nil {
+		return nil, err
+	}
+	return n.cfg.Transport.Dial(ctx, info.Addr)
+}
+
+// call opens a stream to the node peer, sends req and returns the first
+// answer.
+func (n *Node) call(ctx context.Context, peer string, req Message) (Message, error) {
+	s, err := n.dial(ctx, peer, req)
 	if err != nil {
 		return nil, err
 	}
@@ -378,9 +427,19 @@ func (n *Node) call(ctx context.Context, addr string, req Message) (Message, err
 	}
 }
 
+// metricShardName is the shard tag on the metrics of every manager of a
+// node.
+const metricShardName = "cluster"
+
 // newManager builds an empty follower manager for a shard.
 func (n *Node) newManager(shard int, nonce uint32) (*memory.Manager, error) {
-	opts := []memory.Option{memory.WithShardName(fmt.Sprintf("%s-%d", n.cfg.Name, shard))}
+	// the metrics of every manager carry one shard tag.  a tag with the node
+	// name and the shard makes up to one new series for each shard and
+	// metric at every process start, because every start has a new name.
+	opts := []memory.Option{
+		memory.WithShardName(fmt.Sprintf("%s-%d", n.cfg.Name, shard)),
+		memory.WithMetricShardName(metricShardName),
+	}
 	opts = append(opts, n.cfg.ManagerOptions...)
 	opts = append(opts, memory.WithNonce(nonce), memory.WithFollower())
 	return memory.NewManager(opts...)
@@ -512,18 +571,9 @@ func (n *Node) Status() NodeStatus {
 		r.mu.Lock()
 		mode, transferring := r.mode, r.transferring
 		r.mu.Unlock()
-		role := "follower"
-		switch mode {
-		case modePrimary:
-			role = "primary"
-		case modeDeposed:
-			role = "deposed"
-		case modeBroken:
-			role = "broken"
-		}
 		st.Replicas = append(st.Replicas, ReplicaStatus{
 			Shard:        r.shard,
-			Role:         role,
+			Role:         mode.role(),
 			Open:         r.open.Load(),
 			LastLSN:      r.lastLSN.Load(),
 			AppliedLSN:   r.applied.Load(),
@@ -531,6 +581,278 @@ func (n *Node) Status() NodeStatus {
 		})
 	}
 	return st
+}
+
+// RecoverCheck returns an error that wraps ErrRejected when this node cannot
+// be the only copy of every shard of tbl.  each replica must exist, must not
+// be broken, must have no state transfer running, and as a follower must
+// have applied every record it received.  the table can still list a broken
+// follower in sync when Raft has no leader, and a recovery from it loses
+// the state of the shard.  a replica that saw a higher term than recovery
+// gives it refuses to become primary, so that shard would stay closed.
+func (n *Node) RecoverCheck(tbl *Table) error {
+	var bad []string
+	for i, row := range tbl.Shards {
+		r := n.replica(i)
+		if r == nil {
+			bad = append(bad, fmt.Sprintf("%d (no replica)", i))
+			continue
+		}
+		r.mu.Lock()
+		mode, transferring, term := r.mode, r.transferring, r.term
+		r.mu.Unlock()
+		applied, last := r.applied.Load(), r.lastLSN.Load()
+		recoveryTerm := row.Term + 1
+		switch {
+		case mode == modeBroken:
+			bad = append(bad, fmt.Sprintf("%d (broken)", i))
+		case transferring:
+			bad = append(bad, fmt.Sprintf("%d (state transfer running)", i))
+		case term > recoveryTerm:
+			bad = append(bad, fmt.Sprintf("%d (replica term %d is higher than recovery term %d)", i, term, recoveryTerm))
+		case mode == modeFollower && applied != last:
+			bad = append(bad, fmt.Sprintf("%d (applied %d of %d records)", i, applied, last))
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%w: node %q cannot be the only copy of shards %s", ErrRejected, n.cfg.Name, strings.Join(bad, ", "))
+	}
+	return nil
+}
+
+// role is the name of the mode in ReplicaStatus.Role.
+func (m replicaMode) role() string {
+	switch m {
+	case modePrimary:
+		return "primary"
+	case modeDeposed:
+		return "deposed"
+	case modeBroken:
+		return "broken"
+	}
+	return "follower"
+}
+
+// ShardDebug is one replica of a node as an operator sees it.  each part is
+// read under its own lock, so two parts can come from different moments.
+type ShardDebug struct {
+	ReplicaStatus
+	// Term is the highest term the replica has seen, from the table or from
+	// a Fence.
+	Term    uint64
+	Nonce   uint32
+	Version uint64
+	Row     ShardRow
+	Tail    TailDebug
+	// Replicator is set while the replica has a replicator, which is while
+	// it is the primary.
+	Replicator *ReplicatorDebug `json:",omitempty"`
+	// Follower is set while the replica follows a primary.
+	Follower *FollowerDebug `json:",omitempty"`
+	Manager  ManagerDebug
+}
+
+// TailDebug is the tail of one replica.
+type TailDebug struct {
+	// FirstLSN is the lowest LSN the tail can send.  NextLSN is the LSN
+	// after its last record.
+	FirstLSN uint64
+	NextLSN  uint64
+	Records  int
+	Chunks   int
+	// Bytes is what the tail counts against MaxBytes.
+	Bytes    int
+	MaxBytes int
+	Window   time.Duration
+	// OldestAge is the age of the oldest chunk.  a chunk older than Window
+	// leaves the tail at the next append or report.
+	OldestAge time.Duration
+}
+
+// ReplicatorDebug is the primary side of one shard.
+type ReplicatorDebug struct {
+	Term uint64
+	// Epoch is the epoch of the row the replicator acts on.
+	Epoch   uint64
+	LastLSN uint64
+	// Pending is the number of drain cycles whose records wait for an
+	// acknowledgement.  PendingTwo of them are acknowledged at level two.
+	Pending    int
+	PendingTwo int
+	// OldestPending is how long the oldest of them has waited.
+	OldestPending time.Duration
+	Stopped       bool
+	// Followers is every replica of the row, every connected follower and
+	// every follower the replicator has state for, sorted by name.
+	Followers []ReplicaFollowerDebug
+}
+
+// ReplicaFollowerDebug is one follower as its primary sees it.
+type ReplicaFollowerDebug struct {
+	Node      string
+	InSync    bool
+	Connected bool
+	// Acked is the last LSN the follower acknowledged on its newest stream.
+	Acked uint64
+	// Silent is the time since the follower last acknowledged or last had
+	// every record.  an in-sync follower that is behind and silent for
+	// AckTimeout leaves the in-sync set.
+	Silent time.Duration
+	// Next is the LSN the sender sends next.  Ready is false until a
+	// follower that takes the whole state has acknowledged it.
+	Next     uint64
+	Ready    bool
+	Transfer bool
+	// Broken is true when the stream of an in-sync follower broke.
+	Broken bool
+	// Expanding is true while the primary waits on the follower before it
+	// enters the in-sync set.  the primary proposes ExpandInSync when the
+	// follower has ExpandTarget.
+	Expanding      bool
+	ExpandTarget   uint64
+	ExpandProposed bool
+}
+
+// FollowerDebug is the follower side of one shard.
+type FollowerDebug struct {
+	Primary string
+	Term    uint64
+	// Connected is true while the follower has an open stream to the
+	// primary.
+	Connected bool
+}
+
+// ManagerDebug is the clock of a shard's manager and its idempotency
+// records.
+type ManagerDebug struct {
+	NowMS int64
+	// IdempotencyEndMS is when every acquire and extend idempotency record
+	// in the manager has expired.
+	IdempotencyEndMS int64
+}
+
+// ShardDebug returns the state of this node's replica of a shard.  it is
+// false when the node has no replica of the shard.
+func (n *Node) ShardDebug(shard int) (ShardDebug, bool) {
+	r := n.replica(shard)
+	if r == nil {
+		return ShardDebug{}, false
+	}
+	now := time.Now()
+	r.mu.Lock()
+	d := ShardDebug{
+		ReplicaStatus: ReplicaStatus{
+			Shard:        r.shard,
+			Role:         r.mode.role(),
+			Transferring: r.transferring,
+		},
+		Term:    r.term,
+		Nonce:   r.nonce,
+		Version: r.version,
+		Row:     r.row,
+	}
+	fol, rep := r.fol, r.rep
+	r.mu.Unlock()
+	d.Open = r.open.Load()
+	d.LastLSN = r.lastLSN.Load()
+	d.AppliedLSN = r.applied.Load()
+	d.Tail = r.tail.debug(now)
+	if rep != nil {
+		d.Replicator = rep.debug(now)
+	}
+	if fol != nil {
+		fol.mu.Lock()
+		d.Follower = &FollowerDebug{
+			Primary:   fol.primary,
+			Term:      fol.term,
+			Connected: fol.s != nil,
+		}
+		fol.mu.Unlock()
+	}
+	if mgr := r.mgr.Load(); mgr != nil {
+		d.Manager = ManagerDebug{
+			NowMS:            mgr.NowMS(),
+			IdempotencyEndMS: mgr.IdempotencyEnd(),
+		}
+	}
+	return d, true
+}
+
+func (t *tail) debug(now time.Time) TailDebug {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d := TailDebug{
+		FirstLSN: t.firstLocked(),
+		NextLSN:  t.next,
+		Chunks:   t.n,
+		Bytes:    t.bytes,
+		MaxBytes: t.maxBytes,
+		Window:   t.window,
+	}
+	for i := range t.n {
+		d.Records += t.chunk(i).count
+	}
+	if t.n > 0 {
+		d.OldestAge = now.Sub(t.chunk(0).at)
+	}
+	return d
+}
+
+func (rp *replicator) debug(now time.Time) *ReplicatorDebug {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	d := &ReplicatorDebug{
+		Term:       rp.term,
+		Epoch:      rp.row.Epoch,
+		LastLSN:    rp.lastLSN,
+		Pending:    len(rp.pending),
+		PendingTwo: rp.twoDone,
+		Stopped:    rp.stopped,
+	}
+	if len(rp.pending) > 0 {
+		d.OldestPending = now.Sub(rp.pending[0].at)
+	}
+	names := map[string]bool{}
+	for _, node := range rp.row.Replicas {
+		names[node] = true
+	}
+	for node := range rp.broken {
+		names[node] = true
+	}
+	for node := range rp.conns {
+		names[node] = true
+	}
+	for node := range rp.acks {
+		names[node] = true
+	}
+	for node := range rp.expanding {
+		names[node] = true
+	}
+	delete(names, rp.r.n.cfg.Name)
+	for _, node := range slices.Sorted(maps.Keys(names)) {
+		f := ReplicaFollowerDebug{
+			Node:   node,
+			InSync: slices.Contains(rp.row.InSync, node),
+			Acked:  rp.acks[node],
+			Broken: rp.broken[node],
+		}
+		if at, ok := rp.progress[node]; ok {
+			f.Silent = now.Sub(at)
+		}
+		if fc := rp.conns[node]; fc != nil {
+			f.Connected = true
+			f.Next = fc.next
+			f.Ready = fc.ready
+			f.Transfer = fc.transfer
+		}
+		if ex := rp.expanding[node]; ex != nil {
+			f.Expanding = true
+			f.ExpandTarget = ex.target
+			f.ExpandProposed = ex.proposed
+		}
+		d.Followers = append(d.Followers, f)
+	}
+	return d
 }
 
 // Drain is the planned stop.  it moves every primary seat this node has to

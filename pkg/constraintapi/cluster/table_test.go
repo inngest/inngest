@@ -608,6 +608,9 @@ func TestCommandJSONRoundTrip(t *testing.T) {
 			New:   "d",
 			Voter: true,
 		},
+		Recover{
+			Node: "a",
+		},
 	}
 	for _, cmd := range cmds {
 		b, err := EncodeCommand(cmd)
@@ -890,4 +893,142 @@ func TestTableRegisterKeepsVoter(t *testing.T) {
 		BootID: "d-boot-2",
 		Voter:  true,
 	}, tbl.Nodes["d"])
+}
+
+func TestTableRecover(t *testing.T) {
+	tbl := newTable(t, 3)
+	require.NoError(t, tbl.Apply(RegisterNode{
+		ID:     "d",
+		Addr:   "d-addr",
+		BootID: "d-boot-1",
+	}))
+	before := tbl.Clone()
+	require.NoError(t, tbl.Apply(Recover{
+		Node: "b",
+	}))
+
+	require.Equal(t, before.Version+1, tbl.Version)
+	for i, row := range tbl.Shards {
+		was := before.Shards[i]
+		require.Equal(t, "b", row.Primary, "shard %d", i)
+		require.Equal(t, []string{"b"}, row.InSync, "shard %d", i)
+		require.Equal(t, was.Replicas, row.Replicas, "the removed nodes keep their seats")
+		require.Equal(t, was.Nonce, row.Nonce, "shard %d", i)
+		require.Equal(t, was.Term+1, row.Term, "shard %d", i)
+		require.Equal(t, was.Epoch+1, row.Epoch, "shard %d", i)
+	}
+	require.Equal(t, map[string]NodeInfo{
+		"b": before.Nodes["b"],
+	}, tbl.Nodes)
+	require.Equal(t, map[string]string{
+		"a": "b",
+		"c": "b",
+		"d": "b",
+	}, tbl.Removed)
+
+	// a node that still runs learns that it was removed when it registers.
+	err := tbl.Apply(RegisterNode{
+		ID:     "a",
+		Addr:   "a-addr",
+		BootID: "a-boot-1",
+	})
+	require.ErrorIs(t, err, ErrRemoved)
+}
+
+func TestTableRecoverRejected(t *testing.T) {
+	tbl := newTable(t, 3)
+	requireRejected(t, tbl, Recover{
+		Node: "x",
+	})
+	requireRejected(t, tbl, Recover{
+		Node: "",
+	})
+
+	// a is out of the in-sync set of shards 1 and 2.  it does not have
+	// every write that b and c answered there.
+	for _, i := range []int{1, 2} {
+		row := tbl.Shards[i]
+		if row.Primary == "a" {
+			require.NoError(t, tbl.Apply(MovePrimary{
+				Shard: i,
+				Epoch: row.Epoch,
+				Node:  "b",
+			}))
+			continue
+		}
+		require.NoError(t, tbl.Apply(ShrinkInSync{
+			Shard: i,
+			Epoch: row.Epoch,
+			Node:  "a",
+		}))
+	}
+	requireRejected(t, tbl, Recover{
+		Node: "a",
+	})
+	err := tbl.Clone().Apply(Recover{
+		Node: "a",
+	})
+	require.ErrorContains(t, err, "shards 1, 2")
+
+	// a node that another node replaced cannot recover the table.
+	require.NoError(t, tbl.Apply(Recover{
+		Node: "b",
+	}))
+	requireRejected(t, tbl, Recover{
+		Node: "c",
+	})
+}
+
+// TestTableReplaceRecoveredSeat checks that the seats that Recover left with
+// a removed node go to new nodes, one removed node at a time.
+func TestTableReplaceRecoveredSeat(t *testing.T) {
+	tbl := newTable(t, 3)
+	require.NoError(t, tbl.Apply(Recover{
+		Node: "a",
+	}))
+	for _, n := range []string{"d", "e"} {
+		require.NoError(t, tbl.Apply(RegisterNode{
+			ID:     n,
+			Addr:   n + "-addr",
+			BootID: n + "-boot-1",
+		}))
+	}
+	before := tbl.Clone()
+	require.NoError(t, tbl.Apply(ReplaceNode{
+		Old:   "b",
+		New:   "d",
+		Voter: true,
+	}))
+	for i, row := range tbl.Shards {
+		require.Equal(t, slices.Index(before.Shards[i].Replicas, "b"), slices.Index(row.Replicas, "d"), "d has the seat b had")
+		require.Equal(t, []string{"a"}, row.InSync)
+		require.Equal(t, "a", row.Primary)
+	}
+	require.Equal(t, "d", tbl.Removed["b"])
+	require.True(t, tbl.Nodes["d"].Voter)
+
+	// the same command again changes nothing, and b has no seat to give e.
+	after := tbl.Clone()
+	require.NoError(t, tbl.Apply(ReplaceNode{
+		Old: "b",
+		New: "d",
+	}))
+	after.Version++
+	require.Equal(t, after, tbl)
+	requireRejected(t, tbl, ReplaceNode{
+		Old: "b",
+		New: "e",
+	})
+
+	require.NoError(t, tbl.Apply(ReplaceNode{
+		Old: "c",
+		New: "e",
+	}))
+	for i, row := range tbl.Shards {
+		require.ElementsMatch(t, []string{"a", "d", "e"}, row.Replicas, "shard %d", i)
+	}
+	require.Equal(t, map[string]string{
+		"b": "d",
+		"c": "e",
+	}, tbl.Removed)
 }

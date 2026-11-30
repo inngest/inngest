@@ -21,9 +21,10 @@ const (
 )
 
 type messageCodec struct {
-	id  uint8
-	enc func(dst []byte, m Message) ([]byte, error)
-	dec func(b []byte) (Message, error)
+	id      uint8
+	version int
+	enc     func(dst []byte, m Message) ([]byte, error)
+	dec     func(b []byte) (Message, error)
 }
 
 var (
@@ -32,11 +33,15 @@ var (
 	codecByGo = map[reflect.Type]*messageCodec{}
 )
 
-// RegisterMessage makes one message type known to the wire.  enc appends the
-// body to dst.  dec returns the same Go type as example, a value and not a
-// pointer, because Mux routes by that type.  it panics on a duplicate ID or
-// type, which is a programming error found at start.
-func RegisterMessage(id uint8, example Message, enc func(dst []byte, m Message) ([]byte, error), dec func(b []byte) (Message, error)) {
+// RegisterMessage makes one message type known to the wire.  version is the
+// protocol version that introduced the type.  a node opens a stream with
+// the type only to a peer that speaks that version.  a receiver keeps the
+// decoder of every older type, because a peer of the previous release still
+// sends it.  enc appends the body to dst.  dec returns the same Go type as
+// example, a value and not a pointer, because Mux routes by that type.  it
+// panics on a duplicate ID or type, which is a programming error found at
+// start.
+func RegisterMessage(id uint8, version int, example Message, enc func(dst []byte, m Message) ([]byte, error), dec func(b []byte) (Message, error)) {
 	t := reflect.TypeOf(example)
 	codecMu.Lock()
 	defer codecMu.Unlock()
@@ -47,12 +52,25 @@ func RegisterMessage(id uint8, example Message, enc func(dst []byte, m Message) 
 		panic(fmt.Sprintf("cluster: message type %s registered twice", t))
 	}
 	c := &messageCodec{
-		id:  id,
-		enc: enc,
-		dec: dec,
+		id:      id,
+		version: version,
+		enc:     enc,
+		dec:     dec,
 	}
 	codecByID[id] = c
 	codecByGo[t] = c
+}
+
+// messageVersion returns the protocol version that introduced the type of m,
+// or 0 when the type is not registered.
+func messageVersion(m Message) int {
+	codecMu.RLock()
+	c := codecByGo[reflect.TypeOf(m)]
+	codecMu.RUnlock()
+	if c == nil {
+		return 0
+	}
+	return c.version
 }
 
 // EncodeMessage appends the ID byte and the body of m to dst.

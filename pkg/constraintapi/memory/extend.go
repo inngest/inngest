@@ -90,7 +90,7 @@ func (m *Manager) extend(nowMS, leaseExpiryMS int64, req *constraintapi.Capacity
 	if rs == nil || rs.set.accountID != req.AccountID {
 		return res, nil
 	}
-	if !sl.take() {
+	if !m.slab.take(seq, sl) {
 		return res, nil
 	}
 

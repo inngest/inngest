@@ -64,6 +64,43 @@ func TestSlotTakeExactlyOnce(t *testing.T) {
 	require.Nil(t, s.get(seq), "a taken slot is not returned")
 }
 
+func TestSlabLiveCount(t *testing.T) {
+	walk := func(s *slab) int {
+		n := 0
+		s.each(func(uint64, *slot) { n++ })
+		return n
+	}
+
+	var s slab
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 5_000 {
+				seq, _ := s.alloc(0, 10_000, 1)
+				// every third lease ends, and two callers race to take it.
+				if i%3 == g%3 {
+					sl := s.get(seq)
+					wg.Go(func() { s.take(seq, sl) })
+					s.take(seq, sl)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, walk(&s), s.live())
+
+	// a follower places seqs that another manager handed out.  a seq it
+	// already has changes nothing.
+	var f slab
+	for _, seq := range []uint64{5, 3<<shardShift | 9, 5} {
+		f.allocAt(seq, 10_000, 1)
+	}
+	require.Equal(t, 2, f.live())
+	require.True(t, f.take(5, f.get(5)))
+	require.Equal(t, walk(&f), f.live())
+	require.Equal(t, 1, f.live())
+}
+
 func TestSlabFreePages(t *testing.T) {
 	var s slab
 

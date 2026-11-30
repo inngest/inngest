@@ -38,7 +38,8 @@ type slot struct {
 }
 
 // take moves the slot from live to taken.  the winner owns the record and is
-// the only caller allowed to give back the counters it holds.
+// the only caller allowed to give back the counters it holds.  code outside
+// slab.go calls slab.take, which also lowers the live count.
 func (s *slot) take() bool {
 	return s.state.CompareAndSwap(slotLive, slotTaken)
 }
@@ -60,10 +61,13 @@ func (p *page) allTaken() bool {
 	return true
 }
 
-// seqShard is one sequence counter on its own cache line.
+// seqShard is one sequence counter on its own cache line.  live counts the
+// live slots of the shard's seqs.  an alloc already writes next, so the count
+// adds no cache line to the request path.
 type seqShard struct {
 	next atomic.Uint64
-	_    [56]byte
+	live atomic.Int64
+	_    [48]byte
 }
 
 // slab hands out lease records by sequence number.  pages are created on
@@ -88,7 +92,18 @@ func (s *slab) allocIn(shard int, expiresAtMS int64, req uint64) (seq uint64, sl
 	sl.expiresAtMS = expiresAtMS
 	sl.req.Store(req)
 	sl.state.Store(slotLive)
+	s.shards[shard].live.Add(1)
 	return seq, sl
+}
+
+// take moves the slot of seq from live to taken and lowers the live count.
+// it returns false when another caller took the slot first.
+func (s *slab) take(seq uint64, sl *slot) bool {
+	if !sl.take() {
+		return false
+	}
+	s.shards[int(seq>>shardShift)%slabShards].live.Add(-1)
+	return true
 }
 
 // pageFor returns the page that contains seq, creating it on first use.
@@ -121,6 +136,7 @@ func (s *slab) allocAt(seq uint64, expiresAtMS int64, req uint64) bool {
 	sl.expiresAtMS = expiresAtMS
 	sl.req.Store(req)
 	sl.state.Store(slotLive)
+	s.shards[int(seq>>shardShift)%slabShards].live.Add(1)
 	return true
 }
 
@@ -171,6 +187,18 @@ func (s *slab) each(fn func(seq uint64, sl *slot)) {
 		}
 		return true
 	})
+}
+
+// live returns the number of live slots from the shard counts.  it reads no
+// page, so the metrics collection does not slow the request path.
+func (s *slab) live() int {
+	var n int64
+	for i := range s.shards {
+		n += s.shards[i].live.Load()
+	}
+	// the shards are read one at a time, so a take read before its alloc
+	// can make the sum negative for a moment.
+	return int(max(n, 0))
 }
 
 // noLive is true when no slot in the page is live.

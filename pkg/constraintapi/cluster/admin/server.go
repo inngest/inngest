@@ -47,18 +47,21 @@ type DrainReply struct {
 	Error string `json:",omitempty"`
 }
 
-// the offsets below are the wire IDs of the messages.  the bodies are JSON
-// because an operator sends few of them.
+// the offsets below are the wire IDs of the messages, and the second
+// argument is the protocol version that introduced each one.  the bodies are
+// JSON because an operator sends few of them.  a body with a field that the
+// type does not have decodes with no error, so a CLI of another release
+// reads the status of a node.
 func init() {
-	registerJSON[StatusRequest](cluster.MessageIDAdmin)
-	registerJSON[StatusReply](cluster.MessageIDAdmin + 1)
-	registerJSON[DrainRequest](cluster.MessageIDAdmin + 2)
-	registerJSON[DrainReply](cluster.MessageIDAdmin + 3)
+	registerJSON[StatusRequest](cluster.MessageIDAdmin, 1)
+	registerJSON[StatusReply](cluster.MessageIDAdmin+1, 1)
+	registerJSON[DrainRequest](cluster.MessageIDAdmin+2, 1)
+	registerJSON[DrainReply](cluster.MessageIDAdmin+3, 1)
 }
 
-func registerJSON[M any](id uint8) {
+func registerJSON[M any](id uint8, version int) {
 	var zero M
-	cluster.RegisterMessage(id, zero, func(dst []byte, m cluster.Message) ([]byte, error) {
+	cluster.RegisterMessage(id, version, zero, func(dst []byte, m cluster.Message) ([]byte, error) {
 		body, err := json.Marshal(m)
 		return append(dst, body...), err
 	}, func(b []byte) (cluster.Message, error) {
@@ -92,6 +95,8 @@ func NewServer(node *cluster.Node, members Membership, mux *cluster.Mux) *Server
 	}
 	mux.Handle(StatusRequest{}, s.onStatus)
 	mux.Handle(DrainRequest{}, s.onDrain)
+	s.handleDebug(mux)
+	s.handleRecover(mux)
 	return s
 }
 

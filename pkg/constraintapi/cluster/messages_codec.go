@@ -16,7 +16,7 @@ var errTrailing = errors.New("cluster: bytes left after the message")
 // offset makes two versions of the binary unable to talk to each other.
 func init() {
 	id := MessageIDReplication
-	register(id+0, func(dst []byte, m Hello) []byte {
+	register(id+0, 1, func(dst []byte, m Hello) []byte {
 		dst = binary.AppendVarint(dst, int64(m.Shard))
 		dst = binary.AppendUvarint(dst, uint64(len(m.Node)))
 		dst = append(dst, m.Node...)
@@ -30,17 +30,17 @@ func init() {
 			LastLSN: r.uvarint(),
 		}
 	})
-	register(id+1, func(dst []byte, m Resume) []byte {
+	register(id+1, 1, func(dst []byte, m Resume) []byte {
 		return binary.AppendUvarint(dst, m.Term)
 	}, func(r *reader) Resume {
 		return Resume{Term: r.uvarint()}
 	})
-	register(id+2, func(dst []byte, m StateBegin) []byte {
+	register(id+2, 1, func(dst []byte, m StateBegin) []byte {
 		return binary.AppendUvarint(dst, m.Term)
 	}, func(r *reader) StateBegin {
 		return StateBegin{Term: r.uvarint()}
 	})
-	register(id+3, func(dst []byte, m StateRecords) []byte {
+	register(id+3, 1, func(dst []byte, m StateRecords) []byte {
 		dst = binary.AppendUvarint(dst, uint64(m.Count))
 		return append(dst, m.Data...)
 	}, func(r *reader) StateRecords {
@@ -49,12 +49,12 @@ func init() {
 			Data:  r.rest(),
 		}
 	})
-	register(id+4, func(dst []byte, m StateEnd) []byte {
+	register(id+4, 1, func(dst []byte, m StateEnd) []byte {
 		return binary.AppendUvarint(dst, m.LSN)
 	}, func(r *reader) StateEnd {
 		return StateEnd{LSN: r.uvarint()}
 	})
-	register(id+5, func(dst []byte, m Batch) []byte {
+	register(id+5, 1, func(dst []byte, m Batch) []byte {
 		dst = binary.AppendUvarint(dst, m.Term)
 		dst = binary.AppendUvarint(dst, m.FirstLSN)
 		dst = binary.AppendUvarint(dst, uint64(m.Count))
@@ -67,12 +67,12 @@ func init() {
 			Data:     r.rest(),
 		}
 	})
-	register(id+6, func(dst []byte, m Ack) []byte {
+	register(id+6, 1, func(dst []byte, m Ack) []byte {
 		return binary.AppendUvarint(dst, m.LSN)
 	}, func(r *reader) Ack {
 		return Ack{LSN: r.uvarint()}
 	})
-	register(id+7, func(dst []byte, m Fence) []byte {
+	register(id+7, 1, func(dst []byte, m Fence) []byte {
 		dst = binary.AppendVarint(dst, int64(m.Shard))
 		return binary.AppendUvarint(dst, m.Term)
 	}, func(r *reader) Fence {
@@ -81,7 +81,7 @@ func init() {
 			Term:  r.uvarint(),
 		}
 	})
-	register(id+8, func(dst []byte, m FenceReply) []byte {
+	register(id+8, 1, func(dst []byte, m FenceReply) []byte {
 		dst = appendBool(dst, m.OK)
 		return binary.AppendUvarint(dst, m.LastLSN)
 	}, func(r *reader) FenceReply {
@@ -90,7 +90,7 @@ func init() {
 			LastLSN: r.uvarint(),
 		}
 	})
-	register(id+9, func(dst []byte, m TailRequest) []byte {
+	register(id+9, 1, func(dst []byte, m TailRequest) []byte {
 		dst = binary.AppendVarint(dst, int64(m.Shard))
 		return binary.AppendUvarint(dst, m.FromLSN)
 	}, func(r *reader) TailRequest {
@@ -99,7 +99,7 @@ func init() {
 			FromLSN: r.uvarint(),
 		}
 	})
-	register(id+10, func(dst []byte, m TailReply) []byte {
+	register(id+10, 1, func(dst []byte, m TailReply) []byte {
 		dst = appendBool(dst, m.OK)
 		dst = binary.AppendUvarint(dst, m.FirstLSN)
 		dst = binary.AppendUvarint(dst, uint64(m.Count))
@@ -120,11 +120,12 @@ func (r *reader) recordCount() int {
 	return r.count(2)
 }
 
-// register adds one message type to the cluster codec.  the decoder returns
-// an error when the body is cut short or has bytes left over.
-func register[M any](id uint8, enc func(dst []byte, m M) []byte, dec func(r *reader) M) {
+// register adds one message type of protocol version version to the cluster
+// codec.  the decoder returns an error when the body is cut short or has
+// bytes left over.
+func register[M any](id uint8, version int, enc func(dst []byte, m M) []byte, dec func(r *reader) M) {
 	var zero M
-	RegisterMessage(id, zero, func(dst []byte, m Message) ([]byte, error) {
+	RegisterMessage(id, version, zero, func(dst []byte, m Message) ([]byte, error) {
 		return enc(dst, m.(M)), nil
 	}, func(b []byte) (Message, error) {
 		r := reader{b: b}

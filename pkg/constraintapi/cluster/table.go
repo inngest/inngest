@@ -1,11 +1,16 @@
 package cluster
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
@@ -30,6 +35,9 @@ type NodeInfo struct {
 	// node that replaces a voter gets it.  false says nothing about the
 	// vote of a node.
 	Voter bool `json:",omitempty"`
+	// Protocols is the protocol versions the node speaks.  a node or a
+	// client checks them before it opens a stream to this node.
+	Protocols ProtocolRange `json:",omitzero"`
 }
 
 // ShardRow is the table's record of one shard.
@@ -62,11 +70,21 @@ type Table struct {
 	Removed map[string]string `json:",omitempty"`
 	// Shards is empty until Init.
 	Shards []ShardRow
+	// Protocol is the active protocol version.  every node in Nodes speaks
+	// it, and no command of a newer version enters the Raft log.  it never
+	// goes down.  zero is version 1.
+	Protocol int `json:",omitempty"`
+}
+
+// ActiveProtocol returns the active protocol version.
+func (t *Table) ActiveProtocol() int {
+	return max(t.Protocol, 1)
 }
 
 // Command is one change to the table.
 type Command interface {
 	kind() string
+	apply(t *Table) error
 }
 
 // Init creates the shards.  shard i gets the replicas Nodes[(i+j) % len(Nodes)]
@@ -84,6 +102,9 @@ type RegisterNode struct {
 	ID     string
 	Addr   string
 	BootID string
+	// Protocols must include the active protocol version, or the table
+	// refuses the node with ErrUnsupportedProtocol.
+	Protocols ProtocolRange `json:",omitzero"`
 }
 
 // ShrinkInSync removes a node that is not the primary from the in-sync set.
@@ -119,11 +140,28 @@ type MovePrimary struct {
 // the table.  Old must be out of every in-sync set, so the command loses no
 // record.  New must be registered.  New starts outside the in-sync sets and
 // joins them by state transfer.  Voter says that Old had a vote in the
-// coordinator, and New gets it.
+// coordinator, and New gets it.  a node that Recover removed still has its
+// seats, and this command gives them to New.
 type ReplaceNode struct {
 	Old   string
 	New   string
 	Voter bool
+}
+
+// Recover makes Node the primary and the only in-sync member of every shard,
+// and removes every other node.  an operator sends it after the coordinator
+// lost the voters it needs to elect a leader.  Node must be in sync on every
+// shard, so no write answered at level all is lost.  the removed nodes keep
+// their seats until ReplaceNode gives them to other nodes.
+type Recover struct {
+	Node string
+}
+
+// SetProtocol raises the active protocol version to Version.  every node in
+// the table must speak Version.  after it a node that does not speak Version
+// cannot register.
+type SetProtocol struct {
+	Version int
 }
 
 func (Init) kind() string         { return "init" }
@@ -133,6 +171,68 @@ func (ExpandInSync) kind() string { return "expand_in_sync" }
 func (ElectPrimary) kind() string { return "elect_primary" }
 func (MovePrimary) kind() string  { return "move_primary" }
 func (ReplaceNode) kind() string  { return "replace_node" }
+func (Recover) kind() string      { return "recover" }
+func (SetProtocol) kind() string  { return "set_protocol" }
+
+func (c Init) apply(t *Table) error         { return t.init(c) }
+func (c RegisterNode) apply(t *Table) error { return t.registerNode(c) }
+func (c ShrinkInSync) apply(t *Table) error { return t.shrinkInSync(c) }
+func (c ExpandInSync) apply(t *Table) error { return t.expandInSync(c) }
+func (c ReplaceNode) apply(t *Table) error  { return t.replaceNode(c) }
+func (c Recover) apply(t *Table) error      { return t.recover(c) }
+func (c SetProtocol) apply(t *Table) error  { return t.setProtocol(c) }
+
+func (c ElectPrimary) apply(t *Table) error {
+	return t.electPrimary(c.Shard, c.Epoch, c.Node, false)
+}
+
+func (c MovePrimary) apply(t *Table) error {
+	return t.electPrimary(c.Shard, c.Epoch, c.Node, true)
+}
+
+// commandType is how DecodeCommand reads one command kind.  version is the
+// protocol version that introduced the kind.
+type commandType struct {
+	version int
+	decode  func(b []byte) (Command, error)
+}
+
+// commandTypes is written only by init functions.
+var commandTypes = map[string]commandType{}
+
+// registerCommand makes one command kind known to DecodeCommand.  a binary
+// keeps every kind it ever registered, because a node that joins replays
+// the Raft log from the last snapshot.
+func registerCommand[C Command](version int) {
+	var zero C
+	commandTypes[zero.kind()] = commandType{
+		version: version,
+		decode:  decodeCommand[C],
+	}
+}
+
+func init() {
+	registerCommand[Init](1)
+	registerCommand[RegisterNode](1)
+	registerCommand[ShrinkInSync](1)
+	registerCommand[ExpandInSync](1)
+	registerCommand[ElectPrimary](1)
+	registerCommand[MovePrimary](1)
+	registerCommand[ReplaceNode](1)
+	registerCommand[Recover](1)
+	registerCommand[SetProtocol](1)
+}
+
+// CommandKind returns the type tag of a command, such as "elect_primary".
+func CommandKind(cmd Command) string {
+	return cmd.kind()
+}
+
+// CommandVersion returns the protocol version that introduced the kind of
+// cmd.
+func CommandVersion(cmd Command) int {
+	return commandTypes[cmd.kind()].version
+}
 
 type commandEnvelope struct {
 	Type string          `json:"type"`
@@ -151,37 +251,52 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 	})
 }
 
-// DecodeCommand reads what EncodeCommand wrote.
+// DecodeCommand reads what EncodeCommand wrote.  an unknown kind and a
+// field that the kind does not have are errors.  a node that applied the
+// command without the field would have a table that differs from the
+// others.
 func DecodeCommand(b []byte) (Command, error) {
 	var env commandEnvelope
-	if err := json.Unmarshal(b, &env); err != nil {
-		return nil, err
+	if err := decodeStrict(b, &env); err != nil {
+		return nil, fmt.Errorf("cluster: decode command: %w", err)
 	}
-	switch env.Type {
-	case Init{}.kind():
-		return decodeCommand[Init](env.Cmd)
-	case RegisterNode{}.kind():
-		return decodeCommand[RegisterNode](env.Cmd)
-	case ShrinkInSync{}.kind():
-		return decodeCommand[ShrinkInSync](env.Cmd)
-	case ExpandInSync{}.kind():
-		return decodeCommand[ExpandInSync](env.Cmd)
-	case ElectPrimary{}.kind():
-		return decodeCommand[ElectPrimary](env.Cmd)
-	case MovePrimary{}.kind():
-		return decodeCommand[MovePrimary](env.Cmd)
-	case ReplaceNode{}.kind():
-		return decodeCommand[ReplaceNode](env.Cmd)
+	ct, ok := commandTypes[env.Type]
+	if !ok {
+		return nil, fmt.Errorf("cluster: unknown command type %q", env.Type)
 	}
-	return nil, fmt.Errorf("cluster: unknown command type %q", env.Type)
+	return ct.decode(env.Cmd)
 }
 
 func decodeCommand[C Command](b []byte) (Command, error) {
 	var c C
-	if err := json.Unmarshal(b, &c); err != nil {
-		return nil, err
+	if err := decodeStrict(b, &c); err != nil {
+		return nil, fmt.Errorf("cluster: decode command %s: %w", c.kind(), err)
 	}
 	return c, nil
+}
+
+// DecodeTable reads the JSON of a table.  a field that the table does not
+// have is an error for the same reason as in DecodeCommand.
+func DecodeTable(b []byte) (*Table, error) {
+	t := &Table{}
+	if err := decodeStrict(b, t); err != nil {
+		return nil, fmt.Errorf("cluster: decode table: %w", err)
+	}
+	return t, nil
+}
+
+// decodeStrict is json.Unmarshal that fails on an unknown field and on
+// bytes after the value.
+func decodeStrict(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("bytes after the value")
+	}
+	return nil
 }
 
 // Clone returns a deep copy.
@@ -208,29 +323,28 @@ func (t *Table) ShardOf(accountID uuid.UUID) int {
 // Apply runs one command.  an error that wraps ErrRejected leaves the table
 // unchanged.
 func (t *Table) Apply(cmd Command) error {
-	var err error
-	switch c := cmd.(type) {
-	case Init:
-		err = t.init(c)
-	case RegisterNode:
-		err = t.registerNode(c)
-	case ShrinkInSync:
-		err = t.shrinkInSync(c)
-	case ExpandInSync:
-		err = t.expandInSync(c)
-	case ElectPrimary:
-		err = t.electPrimary(c.Shard, c.Epoch, c.Node, false)
-	case MovePrimary:
-		err = t.electPrimary(c.Shard, c.Epoch, c.Node, true)
-	case ReplaceNode:
-		err = t.replaceNode(c)
-	default:
-		err = rejectf("unknown command %T", cmd)
+	// Apply takes commands by value, as DecodeCommand returns them.
+	if cmd == nil || reflect.TypeOf(cmd).Kind() == reflect.Pointer {
+		return rejectf("unknown command %T", cmd)
 	}
-	if err != nil {
+	if err := t.CheckProtocol(cmd); err != nil {
+		return err
+	}
+	if err := cmd.apply(t); err != nil {
 		return err
 	}
 	t.Version++
+	return nil
+}
+
+// CheckProtocol returns an error that wraps ErrRejected when the kind of cmd
+// is newer than the active protocol version.  a node that speaks only the
+// active version cannot read such a command, so the command must not enter
+// the Raft log.
+func (t *Table) CheckProtocol(cmd Command) error {
+	if v := CommandVersion(cmd); v > t.ActiveProtocol() {
+		return rejectf("command %s is from protocol version %d and the cluster uses version %d", cmd.kind(), v, t.ActiveProtocol())
+	}
 	return nil
 }
 
@@ -293,14 +407,18 @@ func (t *Table) registerNode(c RegisterNode) error {
 	if by, ok := t.Removed[c.ID]; ok {
 		return fmt.Errorf("%w by node %q", ErrRemoved, by)
 	}
+	if !c.Protocols.Speaks(t.ActiveProtocol()) {
+		return fmt.Errorf("%w.  node %q speaks protocol versions %s and the cluster uses version %d", ErrUnsupportedProtocol, c.ID, c.Protocols, t.ActiveProtocol())
+	}
 	old, known := t.Nodes[c.ID]
 	if t.Nodes == nil {
 		t.Nodes = map[string]NodeInfo{}
 	}
 	t.Nodes[c.ID] = NodeInfo{
-		Addr:   c.Addr,
-		BootID: c.BootID,
-		Voter:  old.Voter,
+		Addr:      c.Addr,
+		BootID:    c.BootID,
+		Voter:     old.Voter,
+		Protocols: c.Protocols,
 	}
 	if !known || old.BootID == c.BootID {
 		return nil
@@ -338,7 +456,7 @@ func (t *Table) replaceNode(c ReplaceNode) error {
 	if c.Old == "" || c.New == "" || c.Old == c.New {
 		return rejectf("replace node %q by node %q", c.Old, c.New)
 	}
-	if by, ok := t.Removed[c.Old]; ok {
+	if by, ok := t.Removed[c.Old]; ok && !t.seated(c.Old) {
 		if by != c.New {
 			return rejectf("node %q was replaced by node %q", c.Old, by)
 		}
@@ -381,6 +499,61 @@ func (t *Table) replaceNode(c ReplaceNode) error {
 	t.Removed[c.Old] = c.New
 	info.Voter = info.Voter || c.Voter
 	t.Nodes[c.New] = info
+	return nil
+}
+
+// seated reports whether node is a replica of a shard.
+func (t *Table) seated(node string) bool {
+	for _, row := range t.Shards {
+		if slices.Contains(row.Replicas, node) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Table) recover(c Recover) error {
+	if _, ok := t.Nodes[c.Node]; !ok {
+		return rejectf("node %q is not registered", c.Node)
+	}
+	var behind []string
+	for i, row := range t.Shards {
+		if !slices.Contains(row.InSync, c.Node) {
+			behind = append(behind, strconv.Itoa(i))
+		}
+	}
+	if len(behind) > 0 {
+		return rejectf("node %q is not in sync on shards %s", c.Node, strings.Join(behind, ", "))
+	}
+	for i := range t.Shards {
+		row := &t.Shards[i]
+		row.Primary = c.Node
+		row.InSync = []string{c.Node}
+		row.Term++
+		row.Epoch++
+	}
+	if t.Removed == nil {
+		t.Removed = map[string]string{}
+	}
+	for n := range t.Nodes {
+		if n != c.Node {
+			t.Removed[n] = c.Node
+			delete(t.Nodes, n)
+		}
+	}
+	return nil
+}
+
+func (t *Table) setProtocol(c SetProtocol) error {
+	if c.Version <= t.ActiveProtocol() {
+		return rejectf("protocol version %d is not above the active version %d", c.Version, t.ActiveProtocol())
+	}
+	for _, id := range slices.Sorted(maps.Keys(t.Nodes)) {
+		if r := t.Nodes[id].Protocols; !r.Speaks(c.Version) {
+			return rejectf("node %q speaks protocol versions %s, not %d", id, r, c.Version)
+		}
+	}
+	t.Protocol = c.Version
 	return nil
 }
 

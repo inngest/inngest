@@ -2,22 +2,13 @@ package constraintstore
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"os"
 	"time"
 
-	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/admin"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/tcp"
 	"github.com/urfave/cli/v3"
 )
-
-// pollInterval is the wait between two tries of a request and between two
-// status reads.
-const pollInterval = 500 * time.Millisecond
 
 func timeoutFlag(value time.Duration) cli.Flag {
 	return &cli.DurationFlag{
@@ -35,27 +26,13 @@ func client(cmd *cli.Command) (*admin.Client, error) {
 	return admin.NewClient(tcp.New(), seeds), nil
 }
 
-// retry calls f until it returns an error that does not wrap
-// cluster.ErrUnavailable or ctx ends.  a cluster with no Raft leader answers
-// with that error, and it gets one again within an election.
-func retry(ctx context.Context, f func() error) error {
-	for {
-		err := f()
-		if !errors.Is(err, cluster.ErrUnavailable) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(pollInterval):
-		}
+// nodeAddrClient returns a client whose only seed is --node-addr.
+func nodeAddrClient(cmd *cli.Command) (*admin.Client, error) {
+	addr := cmd.String("node-addr")
+	if addr == "" {
+		return nil, cli.Exit("--node-addr or "+envPrefix+"ADDR is required", 2)
 	}
-}
-
-func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	return admin.NewClient(tcp.New(), []string{addr}), nil
 }
 
 func statusCommand() *cli.Command {
@@ -76,11 +53,7 @@ func statusCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
-			if cmd.Bool("json") {
-				return writeJSON(os.Stdout, st)
-			}
-			renderStatus(os.Stdout, st)
-			return nil
+			return admin.RenderStatus(os.Stdout, st, cmd.Bool("json"))
 		},
 	}
 }
@@ -97,47 +70,18 @@ func drainCommand() *cli.Command {
 			if cmd.Args().Len() != 1 {
 				return cli.Exit("drain takes one node name", 2)
 			}
-			node := cmd.Args().First()
 			cl, err := client(cmd)
 			if err != nil {
 				return err
 			}
-			timeout := cmd.Duration("timeout")
-			beforeCtx, cancelBefore := context.WithTimeout(ctx, 10*time.Second)
-			before, err := cl.Status(beforeCtx)
-			cancelBefore()
+			res, err := cl.DrainChanges(ctx, cmd.Args().First(), cmd.Duration("timeout"))
 			if err != nil {
 				return err
 			}
-			drainCtx, cancelDrain := context.WithTimeout(ctx, timeout)
-			drainErr := cl.Drain(drainCtx, node, timeout)
-			cancelDrain()
-			afterCtx, cancelAfter := context.WithTimeout(ctx, 10*time.Second)
-			after, err := cl.Status(afterCtx)
-			cancelAfter()
-			if err != nil {
-				return errors.Join(drainErr, err)
+			if err := admin.RenderDrain(os.Stdout, res, cmd.Bool("json")); err != nil {
+				return err
 			}
-			changes := changedRows(before.Table, after.Table)
-			if cmd.Bool("json") {
-				out := struct {
-					Node    string
-					Error   string `json:",omitempty"`
-					Changed []rowChange
-				}{
-					Node:    node,
-					Changed: changes,
-				}
-				if drainErr != nil {
-					out.Error = drainErr.Error()
-				}
-				if err := writeJSON(os.Stdout, out); err != nil {
-					return err
-				}
-			} else {
-				renderChanges(os.Stdout, changes)
-			}
-			return drainErr
+			return res.Err()
 		},
 	}
 }
@@ -148,7 +92,8 @@ func replaceCommand() *cli.Command {
 		Usage:     "Give the seats and the Raft vote of a node to a spare.",
 		ArgsUsage: "<old> <new>",
 		Description: "The old node must be out of every in-sync set, which a drain or its death does.  " +
-			"The new node must be registered.  The command waits until the new node is in every in-sync set of its shards and has a Raft vote.",
+			"The new node must be registered.  The command waits until the new node is in every in-sync set of its shards and has a Raft vote.  " +
+			"It writes its progress to stderr.",
 		Flags: []cli.Flag{
 			timeoutFlag(5 * time.Minute),
 		},
@@ -163,46 +108,10 @@ func replaceCommand() *cli.Command {
 			}
 			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
 			defer cancel()
-			st, err := cl.Status(ctx)
-			if err != nil {
+			if err := cl.ReplaceWait(ctx, old, by, os.Stderr); err != nil {
 				return err
 			}
-			if why := replaceBlocker(st.Table, old, by); why != "" {
-				return cli.Exit(why, 1)
-			}
-			if err := retry(ctx, func() error { return cl.Replace(ctx, old, by) }); err != nil {
-				return err
-			}
-			text := !cmd.Bool("json")
-			if text {
-				fmt.Printf("the table gave the seats of %s to %s\n", old, by)
-			}
-			last := ""
-			for {
-				st, err := cl.Status(ctx)
-				if err == nil {
-					line, done := replaceProgress(st, by)
-					if text && line != last {
-						fmt.Println(line)
-						last = line
-					}
-					if done {
-						break
-					}
-				}
-				select {
-				case <-ctx.Done():
-					return fmt.Errorf("%s did not finish the replace: %w", by, ctx.Err())
-				case <-time.After(pollInterval):
-				}
-			}
-			if !text {
-				return writeJSON(os.Stdout, map[string]string{
-					"Old": old,
-					"New": by,
-				})
-			}
-			return nil
+			return admin.RenderReplace(os.Stdout, old, by, cmd.Bool("json"))
 		},
 	}
 }
@@ -237,19 +146,11 @@ func initCommand() *cli.Command {
 			}
 			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
 			defer cancel()
-			shards, rf, nodes := cmd.Int("shards"), cmd.Int("rf"), cmd.StringSlice("nodes")
-			if err := retry(ctx, func() error { return cl.Init(ctx, shards, rf, nodes) }); err != nil {
-				return err
-			}
-			st, err := cl.Status(ctx)
+			tbl, err := cl.InitWait(ctx, cmd.Int("shards"), cmd.Int("rf"), cmd.StringSlice("nodes"))
 			if err != nil {
 				return err
 			}
-			if cmd.Bool("json") {
-				return writeJSON(os.Stdout, st.Table)
-			}
-			fmt.Printf("the table has %d shards with %d replicas each\n", len(st.Table.Shards), st.Table.RF)
-			return nil
+			return admin.RenderInit(os.Stdout, tbl, cmd.Bool("json"))
 		},
 	}
 }

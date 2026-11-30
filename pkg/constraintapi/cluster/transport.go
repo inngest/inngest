@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -272,7 +273,8 @@ func (t *memTransport) Dial(ctx context.Context, addr string) (Stream, error) {
 	defer n.mu.Unlock()
 	listener, ok := n.listeners[addr]
 	if !ok {
-		return nil, fmt.Errorf("%w: nothing listens at %q", ErrDialRefused, addr)
+		// a TCP dial gets the same error from a host where nothing listens.
+		return nil, fmt.Errorf("%w: nothing listens at %q: %w", ErrDialRefused, addr, syscall.ECONNREFUSED)
 	}
 	l := n.link(t.node, addr)
 	l.mu.Lock()

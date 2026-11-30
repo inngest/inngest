@@ -96,16 +96,20 @@ func (l *Listener) Close() error {
 }
 
 // Dial opens a connection to addr.  the error wraps cluster.ErrDialRefused
-// unless ctx ended first.
+// and the error of the dial unless ctx ended first.
 func (t *Transport) Dial(ctx context.Context, addr string) (cluster.Stream, error) {
+	stats.start()
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctx.Err() != nil {
+			stats.dials[dialCanceled].Add(1)
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%w: %v", cluster.ErrDialRefused, err)
+		stats.dials[dialFailed].Add(1)
+		return nil, fmt.Errorf("%w: %w", cluster.ErrDialRefused, err)
 	}
+	stats.dials[dialOK].Add(1)
 	return newStream(conn), nil
 }
 
@@ -121,6 +125,9 @@ type stream struct {
 	rmu sync.Mutex
 	br  *bufio.Reader
 	buf []byte
+
+	// counter is this stream's byte counters in stats.
+	counter *byteCounter
 }
 
 func newStream(conn net.Conn) *stream {
@@ -129,9 +136,12 @@ func newStream(conn net.Conn) *stream {
 		// for more bytes.
 		_ = tc.SetNoDelay(true)
 	}
+	stats.start()
+	stats.connections.Add(1)
 	return &stream{
-		conn: conn,
-		br:   bufio.NewReaderSize(conn, 64<<10),
+		conn:    conn,
+		br:      bufio.NewReaderSize(conn, 64<<10),
+		counter: stats.counter(),
 	}
 }
 
@@ -140,6 +150,7 @@ func newStream(conn net.Conn) *stream {
 func (s *stream) fail(err error) error {
 	if s.failed.CompareAndSwap(nil, &err) {
 		_ = s.conn.Close()
+		stats.connections.Add(-1)
 	}
 	return *s.failed.Load()
 }
@@ -166,6 +177,8 @@ func (s *stream) Send(m cluster.Message) error {
 		s.wmu.Unlock()
 		if err != nil {
 			err = broken(err)
+		} else {
+			s.counter.sent.Add(int64(len(b)))
 		}
 	}
 	if cap(b) <= maxKept {
@@ -214,6 +227,7 @@ func (s *stream) read() (cluster.Message, error) {
 	if _, err := io.ReadFull(s.br, b); err != nil {
 		return nil, broken(err)
 	}
+	s.counter.received.Add(int64(headerSize + n))
 	if cap(s.buf) > maxKept {
 		s.buf = nil
 	}

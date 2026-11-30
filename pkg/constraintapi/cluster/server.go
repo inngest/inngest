@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/constraintapi/memory"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 // serverPipeline is how many answered batches of one shard on one client stream
@@ -14,9 +16,13 @@ import (
 const serverPipeline = 64
 
 // shardWork is the waiting requests of one shard from a single RequestFrame.
+// classes is the set of request classes in resps and start is when the
+// frame arrived.
 type shardWork struct {
-	resps []Response
-	pend  memory.Pending
+	resps   []Response
+	pend    memory.Pending
+	classes uint64
+	start   time.Time
 }
 
 // shardBatch collects waiting responses and their commit handles for one shard
@@ -25,6 +31,7 @@ type shardBatch struct {
 	resps   []Response
 	pend    memory.Pending
 	ctx     context.Context
+	classes uint64
 	touched bool
 	used    bool
 }
@@ -65,10 +72,15 @@ func (n *Node) onRequests(first Message, s Stream) {
 	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
 	defer stop()
 
+	nm := &n.metrics
+	nm.streams.Add(1)
+	defer nm.streams.Add(-1)
+
 	var wg sync.WaitGroup
 	var shardChs []chan *shardWork
 	var batches []shardBatch
 	var touchedShards []int
+	var tally requestTally
 
 	sendResp := func(ack bool, resps []Response) {
 		if err := s.Send(ResponseFrame{Ack: ack, Resps: resps}); err != nil {
@@ -92,10 +104,13 @@ func (n *Node) onRequests(first Message, s Stream) {
 		go func(shard int, ch <-chan *shardWork) {
 			defer wg.Done()
 			for sw := range ch {
+				waited := 0
 				if err := sw.pend.Wait(ctx); err != nil {
 					n.failShard(sw.resps, shard, err)
+					waited = 1
 				}
 				sendResp(false, sw.resps)
+				nm.answered(sw.classes, sw.start, len(sw.resps), waited)
 			}
 		}(shard, ch)
 		return ch
@@ -113,10 +128,17 @@ func (n *Node) onRequests(first Message, s Stream) {
 		}
 		touchedShards = touchedShards[:0]
 		var fast []Response
+		var fastClasses uint64
+		start := time.Now()
+		nm.frameSize.Observe(metrics.ConstraintStoreFrameBoundaries, int64(len(frame.Reqs)))
+		nm.inFlight.Add(int64(len(frame.Reqs)))
 
 		for i := range frame.Reqs {
 			var resp Response
-			shard, waits := n.serve(ctx, tbl, batches, &resp, &frame.Reqs[i])
+			q := &frame.Reqs[i]
+			shard, waits := n.serve(ctx, tbl, batches, &resp, q)
+			class := requestClass(q)
+			tally.add(class, responseResult(&resp))
 			if shard >= 0 && shard < len(batches) {
 				b := &batches[shard]
 				if !b.touched {
@@ -125,10 +147,12 @@ func (n *Node) onRequests(first Message, s Stream) {
 				}
 				if waits {
 					b.used = true
+					b.classes |= 1 << class
 					b.resps = append(b.resps, resp)
 					continue
 				}
 			}
+			fastClasses |= 1 << class
 			fast = append(fast, resp)
 		}
 
@@ -136,6 +160,8 @@ func (n *Node) onRequests(first Message, s Stream) {
 		// non-waiting responses) so the client can bound in-flight frames
 		// through the server reader without a stalled shard blocking the stream.
 		sendResp(true, fast)
+		nm.answered(fastClasses, start, len(fast), -1)
+		tally.flush(nm)
 		for _, shard := range touchedShards {
 			b := &batches[shard]
 			b.touched = false
@@ -146,13 +172,19 @@ func (n *Node) onRequests(first Message, s Stream) {
 				b.pend.Reset()
 				continue
 			}
-			sw := &shardWork{resps: b.resps}
+			sw := &shardWork{
+				resps:   b.resps,
+				classes: b.classes,
+				start:   start,
+			}
 			b.pend.MoveTo(&sw.pend)
 			b.resps = nil
 			b.used = false
+			b.classes = 0
 			select {
 			case getShardCh(shard) <- sw:
 			case <-ctx.Done():
+				nm.inFlight.Add(-int64(len(sw.resps)))
 			}
 		}
 

@@ -933,6 +933,61 @@ func TestDrainUnderLoadLosesNothing(t *testing.T) {
 	require.NoError(t, l.checkExtendable(check, rt))
 }
 
+// shrinkFirstMove is the coordinator handle of a node that drains.  before
+// it sends the first MovePrimary, it takes the target of the move out of the
+// in-sync set, as a primary does with a follower that falls behind.
+type shrinkFirstMove struct {
+	Coordinator
+
+	mu     sync.Mutex
+	target string
+}
+
+func (c *shrinkFirstMove) Propose(ctx context.Context, cmd Command) error {
+	if mv, ok := cmd.(MovePrimary); ok {
+		c.mu.Lock()
+		first := c.target == ""
+		if first {
+			c.target = mv.Node
+		}
+		c.mu.Unlock()
+		if first {
+			err := c.Coordinator.Propose(ctx, ShrinkInSync{
+				Shard: mv.Shard,
+				Epoch: mv.Epoch,
+				Node:  mv.Node,
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return c.Coordinator.Propose(ctx, cmd)
+}
+
+// TestDrainSurvivesTargetLeavingTheInSyncSet takes the target of a drain's
+// move out of the in-sync set after the drain picked it.  the drain must
+// give the seat to a follower that is still in sync and return no error.
+func TestDrainSurvivesTargetLeavingTheInSyncSet(t *testing.T) {
+	hook := &shrinkFirstMove{}
+	c := newNodeClusterCfg(t, 3, 1, 3, func(cfg *Config) {
+		if cfg.Name == "n0" {
+			hook.Coordinator = cfg.Coordinator
+			cfg.Coordinator = hook
+		}
+	})
+	require.Equal(t, "n0", c.Table().Shards[0].Primary)
+
+	require.NoError(t, c.Drain("n0"))
+	hook.mu.Lock()
+	target := hook.target
+	hook.mu.Unlock()
+	require.NotEmpty(t, target, "the drain proposed no MovePrimary")
+	row := c.Table().Shards[0]
+	require.NotEqual(t, "n0", row.Primary)
+	require.NotContains(t, row.InSync, "n0")
+}
+
 func TestFaultScheduleKeepsAnsweredGrants(t *testing.T) {
 	seeds := []int64{1}
 	faults, span := 6, 2*time.Second
@@ -1140,4 +1195,51 @@ func TestShardStartsEmptyWhenItsLastCopyRestarts(t *testing.T) {
 	for _, f := range followersOf(now) {
 		require.Equal(t, want, canonState(t, c.node(f).Replica(0)), "follower %s", f)
 	}
+}
+
+// TestRecoverCheck checks that a node refuses to be the only copy of a shard
+// where its replica is broken, receives a state transfer, has not applied
+// every record, or is missing.
+func TestRecoverCheck(t *testing.T) {
+	n := &Node{
+		cfg: Config{
+			Name: "n0",
+		},
+		replicas: map[int]*replica{},
+	}
+	behind := &replica{
+		mode: modeFollower,
+	}
+	behind.lastLSN.Store(5)
+	behind.applied.Store(4)
+	n.replicas[0] = &replica{
+		mode: modePrimary,
+	}
+	n.replicas[1] = &replica{
+		mode: modeBroken,
+	}
+	n.replicas[2] = &replica{
+		mode:         modeFollower,
+		transferring: true,
+	}
+	n.replicas[3] = behind
+	tbl := &Table{
+		Shards: make([]ShardRow, 5),
+	}
+	err := n.RecoverCheck(tbl)
+	require.ErrorIs(t, err, ErrRejected)
+	require.ErrorContains(t, err, `node "n0" cannot be the only copy of shards 1 (broken), 2 (state transfer running), 3 (applied 4 of 5 records), 4 (no replica)`)
+
+	tbl.Shards = tbl.Shards[:1]
+	require.NoError(t, n.RecoverCheck(tbl))
+
+	_, ok := n.replicas[0].fence(3)
+	require.True(t, ok)
+	tbl.Shards[0].Term = 1
+	err = n.RecoverCheck(tbl)
+	require.ErrorIs(t, err, ErrRejected)
+	require.ErrorContains(t, err, "0 (replica term 3 is higher than recovery term 2)")
+
+	tbl.Shards[0].Term = 2
+	require.NoError(t, n.RecoverCheck(tbl))
 }

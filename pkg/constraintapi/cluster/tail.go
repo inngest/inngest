@@ -43,6 +43,10 @@ type tail struct {
 	// spare is an empty block.  the next block the tail adds is this one.
 	spare *[tailBlock]tailChunk
 	bytes int
+	// evictedSize and evictedAge count the chunks that left the tail for
+	// the byte limit and for the window, until takeEvictions reads them.
+	evictedSize int
+	evictedAge  int
 }
 
 func newTail(maxBytes int, window time.Duration) *tail {
@@ -119,6 +123,11 @@ func (t *tail) evictLocked(now time.Time) {
 		if t.bytes <= t.maxBytes && now.Sub(c.at) <= t.window {
 			break
 		}
+		if t.bytes > t.maxBytes {
+			t.evictedSize++
+		} else {
+			t.evictedAge++
+		}
 		t.bytes -= len(c.data) + chunkOverhead
 		*c = tailChunk{}
 		t.head++
@@ -187,6 +196,23 @@ func (t *tail) read(from uint64, limit int) (first uint64, count int, data []byt
 		data = append(data, t.chunk(j).data...)
 	}
 	return start.first, count, data, true
+}
+
+// bytesUsed returns the bytes the tail counts against its limit.
+func (t *tail) bytesUsed() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.bytes
+}
+
+// takeEvictions returns the chunks that left the tail for the byte limit
+// and for the window since the last call.
+func (t *tail) takeEvictions() (size, age int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	size, age = t.evictedSize, t.evictedAge
+	t.evictedSize, t.evictedAge = 0, 0
+	return size, age
 }
 
 // size returns the bytes the tail counts against its limit and how many

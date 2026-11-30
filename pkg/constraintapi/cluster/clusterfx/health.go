@@ -4,15 +4,16 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"slices"
+	"net/http/pprof"
 	"time"
 
-	"github.com/inngest/inngest/pkg/constraintapi/cluster"
+	"github.com/inngest/inngest/pkg/constraintapi/cluster/admin"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
-// startHealth serves /health and /ready on HealthAddr.  the handlers read
-// only the state of this process, so they answer also when the rest of the
-// cluster is down.
+// startHealth serves /health and /ready on HealthAddr, /metrics when Metrics
+// is MetricsPrometheus, and /debug/pprof when Pprof is set.  the handlers read only the state of this process, so they
+// answer also when the rest of the cluster is down.
 func (s *Store) startHealth() error {
 	if s.cfg.HealthAddr == "" {
 		return nil
@@ -39,6 +40,16 @@ func (s *Store) startHealth() error {
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	if s.cfg.Metrics == MetricsPrometheus {
+		mux.Handle("GET /metrics", metricsHandler(prometheus.DefaultGatherer))
+	}
+	if s.cfg.Pprof {
+		mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+		mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	}
 	s.health = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -50,52 +61,13 @@ func (s *Store) startHealth() error {
 // unready returns why this node must not get traffic yet, or "" when it is
 // ready.
 func (s *Store) unready() string {
-	if s.closed.Load() {
-		return "the node is closed"
-	}
-	members, err := s.coord.Members()
-	if err != nil {
-		return "the Raft membership is not readable"
-	}
-	voters := 0
-	for _, m := range members {
-		if m.Voter {
-			voters++
-		}
-	}
-	return Unready(s.node.Status(), s.node.Table(), voters, s.cfg.BootstrapExpect)
+	_, why := s.readiness()
+	return why
 }
 
-// Unready returns why a node is not ready, or "" when it is ready.  a node is
-// ready when the table it acts on has its boot ID and shards, the node has a
-// seat, it is in every in-sync set of its seats, and Raft has at least
-// wantVoters voters.  zero wantVoters skips the voter check.
-func Unready(st cluster.NodeStatus, tbl *cluster.Table, voters, wantVoters int) string {
-	switch {
-	case st.Removed:
-		return "the node was replaced"
-	case st.Draining:
-		return "the node drains"
-	case tbl == nil || tbl.Nodes[st.Name].BootID != st.BootID:
-		return "the node is not registered"
-	case len(tbl.Shards) == 0:
-		return "the table has no shards"
+func (s *Store) readiness() (admin.UnreadyReason, string) {
+	if s.closed.Load() {
+		return admin.ReasonClosed, "the node is closed"
 	}
-	seats := 0
-	for i, row := range tbl.Shards {
-		if !slices.Contains(row.Replicas, st.Name) {
-			continue
-		}
-		seats++
-		if !slices.Contains(row.InSync, st.Name) {
-			return fmt.Sprintf("the node is not in sync in shard %d", i)
-		}
-	}
-	if seats == 0 {
-		return "the node has no seat"
-	}
-	if voters < wantVoters {
-		return fmt.Sprintf("Raft has %d of %d voters", voters, wantVoters)
-	}
-	return ""
+	return admin.NodeReadiness(s.node, s.coord, s.cfg.BootstrapExpect)
 }

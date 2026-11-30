@@ -78,7 +78,7 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 	constraintapi.ScavengeResult{
 		TotalExpiredLeasesCount: expired,
 		ReclaimedLeases:         reclaimed,
-	}.Report(ctx, m.shardName)
+	}.Report(ctx, m.metricShard)
 
 	return reclaimed, firstErr
 }
@@ -168,12 +168,24 @@ func (m *Manager) run() {
 		case <-ticker.Chan():
 		}
 		m.hkMu.Lock()
+		start := time.Now()
 		if _, err := m.scavenge(ctx); err != nil {
 			m.logger(ctx).Error("scavenging expired leases failed", "err", err)
 		}
+		m.stats.record(metricEvent{
+			kind:  histSweep,
+			op:    "scavenge",
+			value: time.Since(start),
+		})
 		ticks++
 		if ticks%housekeepEvery == 0 {
+			start = time.Now()
 			m.housekeep(m.nowMS())
+			m.stats.record(metricEvent{
+				kind:  histSweep,
+				op:    "housekeep",
+				value: time.Since(start),
+			})
 		}
 		m.hkMu.Unlock()
 	}

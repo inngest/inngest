@@ -36,11 +36,13 @@ func TestSecondSignalCutsTheDrain(t *testing.T) {
 	require.NotEmpty(t, n.probe("/health"), "the health server still answers")
 }
 
-// TestFirstSignalDrains stops one of two nodes with one signal.  run returns
-// nil only when the drain moved every primary seat and left every in-sync
-// set, and the other node then sees that.
+// TestFirstSignalDrains stops one of three nodes with one signal.  run
+// returns nil only when the drain moved every primary seat and left every
+// in-sync set, and the other nodes then see that.  two nodes stay, so they
+// keep a Raft majority and see the last command of the drain also when the
+// drained node was the Raft leader.
 func TestFirstSignalDrains(t *testing.T) {
-	cfgs := testConfigs(t, 2, 2, 2, 2)
+	cfgs := testConfigs(t, 3, 3, 3, 2)
 	var nodes []*testNode
 	for _, cfg := range cfgs {
 		nodes = append(nodes, startNode(t, cfg))
@@ -118,139 +120,20 @@ func TestModuleInAnApp(t *testing.T) {
 	require.NotEmpty(t, n.probe("/health"))
 }
 
-func TestUnready(t *testing.T) {
-	tbl := &cluster.Table{
-		Nodes: map[string]cluster.NodeInfo{
-			"a": {
-				BootID: "a1",
-			},
-			"b": {
-				BootID: "b1",
-			},
-			"c": {
-				BootID: "c1",
-			},
-		},
-		Shards: []cluster.ShardRow{
-			{
-				Primary:  "a",
-				Replicas: []string{"a", "b"},
-				InSync:   []string{"a", "b"},
-			},
-			{
-				Primary:  "b",
-				Replicas: []string{"b", "a"},
-				InSync:   []string{"b"},
-			},
-		},
-	}
-	tests := []struct {
-		name       string
-		st         cluster.NodeStatus
-		tbl        *cluster.Table
-		voters     int
-		wantVoters int
-		want       string
-	}{
-		{
-			name: "ready",
-			st: cluster.NodeStatus{
-				Name:   "b",
-				BootID: "b1",
-			},
-			tbl:        tbl,
-			voters:     3,
-			wantVoters: 3,
-		},
-		{
-			name: "voter check skipped",
-			st: cluster.NodeStatus{
-				Name:   "b",
-				BootID: "b1",
-			},
-			tbl: tbl,
-		},
-		{
-			name: "replaced",
-			st: cluster.NodeStatus{
-				Name:    "b",
-				BootID:  "b1",
-				Removed: true,
-			},
-			tbl:  tbl,
-			want: "the node was replaced",
-		},
-		{
-			name: "draining",
-			st: cluster.NodeStatus{
-				Name:     "b",
-				BootID:   "b1",
-				Draining: true,
-			},
-			tbl:  tbl,
-			want: "the node drains",
-		},
-		{
-			name: "other boot ID",
-			st: cluster.NodeStatus{
-				Name:   "b",
-				BootID: "b2",
-			},
-			tbl:  tbl,
-			want: "the node is not registered",
-		},
-		{
-			name: "no table",
-			st: cluster.NodeStatus{
-				Name:   "b",
-				BootID: "b1",
-			},
-			want: "the node is not registered",
-		},
-		{
-			name: "no shards",
-			st: cluster.NodeStatus{
-				Name:   "b",
-				BootID: "b1",
-			},
-			tbl: &cluster.Table{
-				Nodes: tbl.Nodes,
-			},
-			want: "the table has no shards",
-		},
-		{
-			name: "no seat",
-			st: cluster.NodeStatus{
-				Name:   "c",
-				BootID: "c1",
-			},
-			tbl:  tbl,
-			want: "the node has no seat",
-		},
-		{
-			name: "out of sync",
-			st: cluster.NodeStatus{
-				Name:   "a",
-				BootID: "a1",
-			},
-			tbl:  tbl,
-			want: "the node is not in sync in shard 1",
-		},
-		{
-			name: "too few voters",
-			st: cluster.NodeStatus{
-				Name:   "b",
-				BootID: "b1",
-			},
-			tbl:        tbl,
-			voters:     2,
-			wantVoters: 3,
-			want:       "Raft has 2 of 3 voters",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, Unready(tt.st, tt.tbl, tt.voters, tt.wantVoters))
-		})
-	}
+// TestPprof starts two clusters of one node, one with /debug/pprof and one
+// without.  only the first one serves it.
+func TestPprof(t *testing.T) {
+	cfgs := testConfigs(t, 2, 1, 1, 1)
+	cfgs[0].Pprof = true
+	cfgs[0].Seeds = cfgs[0].Seeds[:1]
+	cfgs[1].Seeds = cfgs[1].Seeds[1:]
+	on := startNode(t, cfgs[0])
+	off := startNode(t, cfgs[1])
+	require.Eventually(t, func() bool {
+		return on.probe("/health") == "" && off.probe("/health") == ""
+	}, testWait, 10*time.Millisecond, "the health servers did not start")
+
+	require.Empty(t, on.probe("/debug/pprof/"))
+	require.Empty(t, on.probe("/debug/pprof/cmdline"))
+	require.Equal(t, "404 404 page not found", off.probe("/debug/pprof/"))
 }

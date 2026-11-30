@@ -215,6 +215,91 @@ func TestAutoReplace(t *testing.T) {
 	})
 }
 
+// TestAutoRemoveNodeWithNoSeat kills a spare that has no seat and speaks
+// only the old protocol version.  the leader removes it from the table and
+// from Raft, and then raises the protocol version.
+func TestAutoRemoveNodeWithNoSeat(t *testing.T) {
+	both := cluster.ProtocolRange{
+		Min: 1,
+		Max: 2,
+	}
+	tc, s := formFresh(t, func(cfg *Config) {
+		cfg.ReplaceAfter = freshTimeout
+		cfg.Protocols = both
+	})
+	spare := tc.startFresh(s, "n3", "raft-n3", nil)
+	tc.up(spare)
+	tc.waitMembers(map[string]bool{
+		"n0": true,
+		"n1": true,
+		"n2": true,
+		"n3": false,
+	})
+	lead := tc.leader()
+	for _, id := range []string{"n0", "n1", "n2"} {
+		tc.propose(lead, cluster.RegisterNode{
+			ID:        id,
+			Addr:      id,
+			BootID:    "boot-" + id,
+			Protocols: both,
+		})
+	}
+	table, _ := lead.coord.Table()
+	_, ok := cluster.PlanProtocol(table, both.High())
+	require.False(t, ok)
+	require.Equal(t, 1, table.ActiveProtocol())
+
+	tc.kill(spare)
+	table = waitTable(t, lead.coord, func(table *cluster.Table) bool {
+		_, ok := table.Nodes[spare.id]
+		return !ok
+	})
+	require.Equal(t, "n0", table.Removed[spare.id])
+	tc.waitMembers(map[string]bool{
+		"n0": true,
+		"n1": true,
+		"n2": true,
+	})
+	waitTable(t, lead.coord, func(table *cluster.Table) bool {
+		return table.ActiveProtocol() == both.High()
+	})
+}
+
+// TestPlanReplaceCountsFromRegistration checks that a node with no seat
+// that registered after this node became the leader is not dead before its
+// first report.  the leader's own node and a live node that is not in Raft
+// are never removed.
+func TestPlanReplaceCountsFromRegistration(t *testing.T) {
+	c := newSingle(t)
+	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	defer cancel()
+	for _, id := range []string{"a", "b", "l", c.cfg.ID} {
+		require.NoError(t, c.Propose(ctx, cluster.RegisterNode{
+			ID:     id,
+			BootID: "boot-" + id,
+		}))
+	}
+	require.NoError(t, c.Propose(ctx, cluster.Init{
+		Shards: 1,
+		RF:     1,
+		Nodes:  []string{"a"},
+	}))
+
+	live := func(node string) bool {
+		return node == "a" || node == "l"
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.leaderSince = time.Now().Add(-time.Hour)
+	table := c.table
+	now := time.Now()
+	require.Empty(t, c.planReplace(table, live, now, nil))
+	require.Equal(t, []cluster.ReplaceNode{{
+		Old: "b",
+		New: "a",
+	}}, c.planReplace(table, live, now.Add(defaultReplaceAfter), nil))
+}
+
 // TestJoinAtTheAddressOfADeadServer starts a node with a new name at the
 // Raft address of a dead voter, as a pod that restarts with its old IP
 // does.  the leader removes the dead server and adds the new one.  after the

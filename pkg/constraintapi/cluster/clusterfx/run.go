@@ -24,7 +24,8 @@ const (
 // Run runs one node until ctx ends, the process gets SIGINT or SIGTERM, or
 // the table replaces the node.  the first signal stops the node with a
 // drain.  a second signal stops the drain at once.  the error wraps
-// ErrReplaced when the node was replaced.
+// ErrReplaced when the node was replaced, and ErrIncompatible when the node
+// cannot follow the cluster.
 func Run(ctx context.Context, cfg Config) error {
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -36,6 +37,11 @@ func Run(ctx context.Context, cfg Config) error {
 func run(ctx context.Context, cfg Config, signals <-chan os.Signal, extra ...fx.Option) error {
 	if err := cfg.defaults(); err != nil {
 		return err
+	}
+	if shutdown, err := setupMeter(cfg.Metrics); err != nil {
+		return err
+	} else if shutdown != nil {
+		defer shutdown()
 	}
 	// cancelling ctx when run returns ends the goroutines that the
 	// constructors start, also when the app fails to build or start.

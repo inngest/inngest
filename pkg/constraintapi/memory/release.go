@@ -95,7 +95,7 @@ func (m *Manager) release(nowMS int64, req *constraintapi.CapacityReleaseRequest
 	if rs == nil || rs.set.accountID != req.AccountID {
 		return res, false, nil
 	}
-	if !sl.take() {
+	if !m.slab.take(seq, sl) {
 		return res, false, nil
 	}
 	set := rs.set

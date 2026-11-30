@@ -19,6 +19,11 @@ const envPrefix = "CONSTRAINT_STORE_"
 // exitReplaced is the exit code of a node that another node replaced.
 const exitReplaced = 3
 
+// exitIncompatible is the exit code of a node that cannot follow the
+// cluster.  the table refused its protocol versions, or it could not read
+// the Raft log, a snapshot or the active protocol version.
+const exitIncompatible = 4
+
 func env(name string) cli.ValueSourceChain {
 	return cli.EnvVars(envPrefix + name)
 }
@@ -34,6 +39,11 @@ func Command() *cli.Command {
 				Sources: env("SEEDS"),
 				Usage:   "Cluster addresses of nodes as host:port.  A node looks up each host in DNS in every discovery round.",
 			},
+			&cli.StringFlag{
+				Name:    "node-addr",
+				Sources: env("ADDR"),
+				Usage:   "Cluster address of the one node that recover and debug talk to.  Inside a pod it is the address of the pod's own node.",
+			},
 		},
 		Commands: []*cli.Command{
 			nodeCommand(),
@@ -41,6 +51,8 @@ func Command() *cli.Command {
 			drainCommand(),
 			replaceCommand(),
 			initCommand(),
+			recoverCommand(),
+			debugCommand(),
 		},
 	}
 }
@@ -59,12 +71,22 @@ stops it.  A second signal stops it at once.
 
 A node that another node replaced exits with code 3.
 
+A node that cannot follow the cluster exits with code 4.  The table refused
+its protocol versions, or it could not read a Raft log entry, a snapshot or
+the active protocol version.  Start a release that speaks the active version.
+The Raft leader raises the active version when every node in the table speaks
+the newer one.  After that a node of an older release cannot join, so a
+rollback is not possible.  --max-active-protocol keeps the version down
+during a deploy.
+
 GOGC is left to the environment.  GOGC=200 gave a P99 of 1.10 ms against
 1.29 ms at 500k req/s, for 2.4 GB more memory.
 
 /health on --health-addr answers 200 while the node is open.  /ready answers
 200 when the node is registered, has a seat, is in sync in every shard where it
-has a seat, and Raft has --bootstrap-expect voters.`
+has a seat, and Raft has --bootstrap-expect voters.  With --metrics prometheus,
+/metrics on --health-addr serves the metrics of the store and of the Go
+runtime.`
 
 func nodeCommand() *cli.Command {
 	return &cli.Command{
@@ -112,6 +134,17 @@ func nodeCommand() *cli.Command {
 				Value:   ":8080",
 				Sources: env("HEALTH_ADDR"),
 				Usage:   "Address of the HTTP server with /health and /ready.  Empty turns it off.",
+			},
+			&cli.StringFlag{
+				Name:    "metrics",
+				Value:   clusterfx.MetricsPrometheus,
+				Sources: env("METRICS"),
+				Usage:   "Where metrics go.  prometheus serves /metrics on --health-addr, otlp sends them to OTEL_METRICS_COLLECTOR_ENDPOINT, none turns them off.",
+			},
+			&cli.BoolFlag{
+				Name:    "pprof",
+				Sources: env("PPROF"),
+				Usage:   "Serve /debug/pprof on --health-addr.  Anyone who can reach that address can read profiles of the process.",
 			},
 			&cli.DurationFlag{
 				Name:    "ack-timeout",
@@ -163,6 +196,11 @@ func nodeCommand() *cli.Command {
 				Sources: env("DRAIN_TIMEOUT"),
 				Usage:   "Longest drain on the first signal.  Keep the pod's termination grace period above it.",
 			},
+			&cli.IntFlag{
+				Name:    "max-active-protocol",
+				Sources: env("MAX_ACTIVE_PROTOCOL"),
+				Usage:   "Highest protocol version the Raft leader activates.  0 means the newest version of this release.  Set it to the version of the previous release during a deploy to keep a rollback possible.",
+			},
 		},
 		Action: runNode,
 	}
@@ -178,6 +216,8 @@ func runNode(ctx context.Context, cmd *cli.Command) error {
 		Shards:             cmd.Int("shards"),
 		RF:                 cmd.Int("rf"),
 		HealthAddr:         cmd.String("health-addr"),
+		Pprof:              cmd.Bool("pprof"),
+		Metrics:            cmd.String("metrics"),
 		AckTimeout:         cmd.Duration("ack-timeout"),
 		DialBackoff:        cmd.Duration("dial-backoff"),
 		TailBytes:          cmd.Int("tail-bytes"),
@@ -187,10 +227,19 @@ func runNode(ctx context.Context, cmd *cli.Command) error {
 		ReplaceAfter:       cmd.Duration("replace-after"),
 		ConstraintCheckTTL: cmd.Duration("constraint-check-ttl"),
 		DrainTimeout:       cmd.Duration("drain-timeout"),
+		MaxActiveProtocol:  cmd.Int("max-active-protocol"),
 		Logger:             logger.StdlibLogger(ctx),
 	})
-	if errors.Is(err, clusterfx.ErrReplaced) {
+	return exitCode(err)
+}
+
+// exitCode gives the error of a node that stopped by itself its exit code.
+func exitCode(err error) error {
+	switch {
+	case errors.Is(err, clusterfx.ErrReplaced):
 		return cli.Exit("the node was replaced", exitReplaced)
+	case errors.Is(err, clusterfx.ErrIncompatible):
+		return cli.Exit(err.Error(), exitIncompatible)
 	}
 	return err
 }

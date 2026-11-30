@@ -20,6 +20,8 @@ import (
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
+	"github.com/inngest/inngest/pkg/constraintapi/cluster/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 // applyTimeout is the longest the leader waits for Raft on a forwarded
@@ -80,6 +82,15 @@ type Config struct {
 	// the node must also be out of every in-sync set.  zero means 10 s.  a
 	// new leader counts the time from when it became the leader.
 	ReplaceAfter time.Duration
+	// Protocols is the protocol versions this node speaks.  zero is
+	// cluster.Protocols().  tests set it to run two releases in one process.
+	Protocols cluster.ProtocolRange
+	// MaxActiveProtocol is the highest protocol version that this node
+	// activates as the Raft leader.  zero means the newest version in
+	// Protocols.  an operator sets it to the version of the previous release
+	// during a deploy, so a rollback to that release stays possible.  it
+	// never lowers the active version.
+	MaxActiveProtocol int
 	// DataDir gets the Raft log, the stable store and the snapshots.
 	DataDir string
 	// Transport dials the leader to forward a proposal or a report.
@@ -103,6 +114,14 @@ type Config struct {
 	// tune changes the Raft config before the start.  tests use it to
 	// shorten the Raft timeouts.
 	tune func(*raft.Config)
+	// newRaftTransport makes the Raft transport that Recover starts Raft
+	// with.  Raft closes its transport when it stops, so Recover needs a
+	// new one.  nil makes a TCP transport at this node's Raft address.
+	newRaftTransport func() (raft.Transport, error)
+	// beforeRecoverCommand runs in Recover after the Raft restart and before
+	// the Recover command.  an error from it stops Recover there.  tests use
+	// it to fail a recovery after Raft changed.
+	beforeRecoverCommand func() error
 }
 
 // Coordinator is one node's handle to the shard table in Raft.
@@ -114,7 +133,21 @@ type Coordinator struct {
 	addrs map[raft.ServerID]string
 	// raftAddr is this node's Raft address.
 	raftAddr string
-	raft     *raft.Raft
+	// current is the Raft instance.  Recover stops it and starts a new one
+	// on the same stores.
+	current atomic.Pointer[raft.Raft]
+	// raftMu makes Recover and Close run one at a time.  without it these
+	// events can occur.
+	//  1. Recover stops the old Raft.
+	//  2. Close stops the old Raft again and returns.
+	//  3. Recover starts a new Raft, which keeps the Raft port open after
+	//     Close.
+	raftMu sync.Mutex
+	// conf and the stores are what Recover starts Raft with again.
+	conf   *raft.Config
+	logs   raft.LogStore
+	stable raft.StableStore
+	snaps  raft.SnapshotStore
 	// store is nil when the Raft log is in memory.
 	store *raftboltdb.BoltStore
 	// ctx ends at Close.
@@ -131,6 +164,9 @@ type Coordinator struct {
 	leader bool
 	// reports is emptied on every leadership change of this node.
 	reports map[string]report
+	// registered is when this node applied the last RegisterNode of each
+	// node in the table.  lsn is always nil.
+	registered map[string]report
 	// graceUntil is when the controller starts to plan after this node
 	// became the Raft leader.
 	graceUntil time.Time
@@ -140,6 +176,19 @@ type Coordinator struct {
 	// fresh is the sorted IDs of the nodes with no cluster that the last
 	// discovery round saw, this node included.  a DiscoverReply carries it.
 	fresh []string
+	// fencing is the attempt ID of the recovery that sends RetireRequests
+	// now, or "" when none does.  a node that gets a RetireRequest asks
+	// this node with a RetireCheck and stops only when the IDs match.
+	fencing string
+
+	metrics coordMetrics
+
+	// failed is closed when the coordinator stops because it cannot read a
+	// Raft log entry, a snapshot or the active protocol version.  failErr is
+	// set before the close.
+	failed   chan struct{}
+	failOnce sync.Once
+	failErr  error
 
 	// holdMembership stops reconcile on this node.  tests set it to stop a
 	// leader between the table command and the Raft change.
@@ -167,6 +216,10 @@ func New(cfg Config) (*Coordinator, error) {
 		table:   &cluster.Table{},
 		changed: make(chan struct{}),
 		reports: map[string]report{},
+		failed:  make(chan struct{}),
+	}
+	if c.cfg.Protocols == (cluster.ProtocolRange{}) {
+		c.cfg.Protocols = cluster.Protocols()
 	}
 	trans := cfg.RaftTransport
 	fail := func(err error) (*Coordinator, error) {
@@ -230,12 +283,15 @@ func New(cfg Config) (*Coordinator, error) {
 			return fail(err)
 		}
 	}
+	// retire writes this marker before it acknowledges.  without the check a
+	// retired voter that restarts on its store can elect a leader of the old
+	// membership with another retired voter.
+	if by, err := stable.Get([]byte(retiredKey)); err == nil && len(by) > 0 {
+		return fail(fmt.Errorf("node %q was retired by the recovery on node %q.  start it under a new name with an empty store", cfg.ID, by))
+	}
 	if trans == nil {
-		advertise, err := net.ResolveTCPAddr("tcp", self.RaftAddr)
-		if err != nil {
-			return fail(err)
-		}
-		if trans, err = raft.NewTCPTransport(self.RaftAddr, advertise, 3, 10*time.Second, io.Discard); err != nil {
+		var err error
+		if trans, err = tcpTransport(self.RaftAddr); err != nil {
 			return fail(err)
 		}
 	}
@@ -252,15 +308,23 @@ func New(cfg Config) (*Coordinator, error) {
 			return fail(err)
 		}
 	}
-	if c.raft, err = raft.NewRaft(conf, (*fsm)(c), logs, stable, snaps, trans); err != nil {
+	r, err := raft.NewRaft(conf, (*fsm)(c), logs, stable, snaps, trans)
+	if err != nil {
 		return fail(err)
 	}
+	c.current.Store(r)
+	c.conf, c.logs, c.stable, c.snaps = conf, logs, stable, snaps
+	c.metrics.applyDuration, _ = metrics.PrepareConstraintStoreRaftApplyDuration(ctx, metrics.HistogramOpt{
+		PkgName: storemetrics.PkgName,
+	})
 
 	cfg.Mux.Handle(ProposeRequest{}, c.handlePropose)
 	cfg.Mux.Handle(ReportRequest{}, c.handleReport)
 	cfg.Mux.Handle(JoinRequest{}, c.handleJoin)
 	cfg.Mux.Handle(ReplaceRequest{}, c.handleReplace)
 	cfg.Mux.Handle(DiscoverRequest{}, c.handleDiscover)
+	cfg.Mux.Handle(RetireRequest{}, c.handleRetire)
+	cfg.Mux.Handle(RetireCheck{}, c.handleRetireCheck)
 	if join {
 		go c.join(self.RaftAddr)
 	}
@@ -275,12 +339,33 @@ func New(cfg Config) (*Coordinator, error) {
 // handlers stay on the Mux and answer that the node is unavailable.
 func (c *Coordinator) Close() error {
 	c.cancel()
-	err := c.raft.Shutdown().Error()
+	c.raftMu.Lock()
+	err := c.raft().Shutdown().Error()
+	c.raftMu.Unlock()
 	<-c.done
 	if c.store != nil {
 		err = errors.Join(err, c.store.Close())
 	}
 	return err
+}
+
+// raft returns the Raft instance that runs now.
+func (c *Coordinator) raft() *raft.Raft {
+	return c.current.Load()
+}
+
+// tcpTransport makes a Raft TCP transport that listens at addr and gives
+// addr to the other servers.
+func tcpTransport(addr string) (raft.Transport, error) {
+	advertise, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	t, err := raft.NewTCPTransport(addr, advertise, 3, 10*time.Second, io.Discard)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 // Table returns the newest applied table and a channel that is closed when a
@@ -293,16 +378,24 @@ func (c *Coordinator) Table() (*cluster.Table, <-chan struct{}) {
 
 // Propose applies one command through Raft.  a node that is not the leader
 // forwards it to the leader.  after an error that wraps
-// cluster.ErrUnavailable the command can still apply later.
+// cluster.ErrUnavailable the command can still apply later.  it refuses a
+// cluster.Recover, which only Recover applies.
 func (c *Coordinator) Propose(ctx context.Context, cmd cluster.Command) error {
-	data, err := cluster.EncodeCommand(cmd)
-	if err != nil {
-		return err
+	switch cmd.(type) {
+	case cluster.Recover, *cluster.Recover:
+		return errRecoverProposal
 	}
-	if c.raft.State() == raft.Leader {
-		return c.apply(ctx, data)
+	var err error
+	if c.raft().State() == raft.Leader {
+		err = c.apply(ctx, cmd)
+	} else {
+		var data []byte
+		if data, err = cluster.EncodeCommand(cmd); err == nil {
+			err = c.forward(ctx, ProposeRequest{Command: data})
+		}
 	}
-	return c.forward(ctx, ProposeRequest{Command: data})
+	c.metrics.events.Inc(evProposals, cluster.CommandKind(cmd), statusOf(err))
+	return err
 }
 
 // Report records the report in the leader's memory.  a node that is not the
@@ -312,18 +405,39 @@ func (c *Coordinator) Report(ctx context.Context, r cluster.Report) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.raft.State() == raft.Leader {
+	if c.raft().State() == raft.Leader {
 		return c.record(r)
 	}
 	return c.forward(ctx, ReportRequest{Report: r})
 }
 
-// apply appends one encoded command to the Raft log and waits until the
-// state machine has run it or ctx ends.  it works only on the leader.
-func (c *Coordinator) apply(ctx context.Context, data []byte) error {
+// apply appends one command to the Raft log and waits until the state
+// machine has run it or ctx ends.  it works only on the leader.  it refuses
+// a command that is newer than the active protocol version, because a node
+// that speaks only that version stops when it reads the command.
+func (c *Coordinator) apply(ctx context.Context, cmd cluster.Command) error {
+	table, _ := c.Table()
+	if err := table.CheckProtocol(cmd); err != nil {
+		return err
+	}
+	data, err := cluster.EncodeCommand(cmd)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	err = c.applyOnce(ctx, data)
+	if c.metrics.applyDuration != nil {
+		c.metrics.applyDuration.RecordDuration(ctx, time.Since(start))
+	}
+	c.metrics.events.Inc(evApplies, statusOf(err), "")
+	return err
+}
+
+// applyOnce is the body of apply.
+func (c *Coordinator) applyOnce(ctx context.Context, data []byte) error {
 	done := make(chan error, 1)
 	go func() {
-		f := c.raft.Apply(data, applyTimeout)
+		f := c.raft().Apply(data, applyTimeout)
 		if err := f.Error(); err != nil {
 			done <- unavailable(err)
 			return
@@ -360,6 +474,7 @@ func (c *Coordinator) record(r cluster.Report) error {
 		bootID: r.BootID,
 		lsn:    maps.Clone(r.LSN),
 	}
+	c.metrics.events.Inc(evReports, "", "")
 	return nil
 }
 
@@ -369,14 +484,26 @@ func (c *Coordinator) control() {
 	defer close(c.done)
 	tick := time.NewTicker(max(c.cfg.HeartbeatInterval/2, time.Microsecond))
 	defer tick.Stop()
+	metricsTick := time.NewTicker(metricsEvery)
+	defer metricsTick.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
+			c.flushMetrics(context.Background(), false)
 			return
-		case leader := <-c.raft.LeaderCh():
+		case <-metricsTick.C:
+			c.flushMetrics(c.ctx, true)
+		// the channel is read again on every turn.  after Recover starts a
+		// new Raft, the loop sees its channel after the next tick.
+		case leader := <-c.raft().LeaderCh():
 			// a new leader has no reports.  it waits one heartbeat
 			// timeout so that every live node has time to report.  without
 			// the wait a Raft leader change moves primaries off live nodes.
+			kind := "lost"
+			if leader {
+				kind = "gained"
+			}
+			c.metrics.events.Inc(evLeaderChanges, kind, "")
 			c.mu.Lock()
 			c.leader = leader
 			c.reports = map[string]report{}
@@ -393,7 +520,7 @@ func (c *Coordinator) control() {
 // plan runs the controller once.  before Init it only proposes Init.
 func (c *Coordinator) plan(now time.Time) {
 	var servers []raft.Server
-	if f := c.raft.GetConfiguration(); f.Error() == nil {
+	if f := c.raft().GetConfiguration(); f.Error() == nil {
 		servers = f.Configuration().Servers
 	}
 	c.mu.Lock()
@@ -417,15 +544,61 @@ func (c *Coordinator) plan(now time.Time) {
 			cmds = append(cmds, cmd)
 		}
 	}
+	if cmd, ok := cluster.PlanProtocol(table, c.protocolLimit()); ok {
+		cmds = append(cmds, cmd)
+	}
 	c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.HeartbeatTimeout)
 	defer cancel()
 	for _, cmd := range cmds {
-		if data, err := cluster.EncodeCommand(cmd); err == nil {
-			_ = c.apply(ctx, data)
-		}
+		err := c.apply(ctx, cmd)
+		c.metrics.events.Inc(evControllerCommands, cluster.CommandKind(cmd), statusOf(err))
 	}
+}
+
+// protocolLimit is the highest protocol version this node activates as the
+// Raft leader.
+func (c *Coordinator) protocolLimit() int {
+	limit := c.cfg.Protocols.High()
+	if c.cfg.MaxActiveProtocol > 0 {
+		limit = min(limit, c.cfg.MaxActiveProtocol)
+	}
+	return limit
+}
+
+// Failed returns a channel that is closed when the coordinator stops because
+// it cannot read a Raft log entry, a snapshot or the active protocol
+// version.  its table does not change after that, and Raft shuts down.
+func (c *Coordinator) Failed() <-chan struct{} {
+	return c.failed
+}
+
+// Err returns why the coordinator stopped, or nil while Failed is open.
+func (c *Coordinator) Err() error {
+	select {
+	case <-c.failed:
+		return c.failErr
+	default:
+		return nil
+	}
+}
+
+// failStop stops the coordinator.  without the stop this node keeps a table
+// that differs from the table of every other node, and serves it.  Raft's
+// state machine goroutine calls it, and Raft waits for that goroutine when
+// it shuts down, so the shutdown runs on a new goroutine.
+func (c *Coordinator) failStop(reason string, err error) {
+	c.failOnce.Do(func() {
+		c.failErr = err
+		c.metrics.events.Inc(evFailStops, reason, "")
+		close(c.failed)
+		go func() {
+			c.raftMu.Lock()
+			defer c.raftMu.Unlock()
+			_ = c.raft().Shutdown().Error()
+		}()
+	})
 }
 
 // liveAt returns whether a node is live at now.  a node is live while its
@@ -492,14 +665,28 @@ func (c *Coordinator) planReplace(table *cluster.Table, live func(string) bool, 
 		if r, ok := c.reports[node]; ok && r.bootID == table.Nodes[node].BootID {
 			since = r.at
 		}
+		// a node with no seat is dead from its registration at the
+		// earliest.  without this the controller removes a new spare
+		// before its first report arrives.
+		if r, ok := c.registered[node]; ok && !seated[node] && r.bootID == table.Nodes[node].BootID && r.at.After(since) {
+			since = r.at
+		}
 		return now.Sub(since)
 	}
 	cmds := cluster.PlanReplace(table, eligible, deadFor, cmp.Or(c.cfg.ReplaceAfter, defaultReplaceAfter))
+	// a live node that has not joined Raft yet is not eligible, but it is
+	// not dead.  the removal of this node's own entry makes the next
+	// reconcile remove the leader from Raft.
+	cmds = slices.DeleteFunc(cmds, func(cmd cluster.ReplaceNode) bool {
+		return !seated[cmd.Old] && (cmd.Old == c.cfg.ID || live(cmd.Old))
+	})
 	for i := range cmds {
 		switch {
 		case voter[cmds[i].Old]:
 			cmds[i].Voter = true
-		case missing > 0:
+		// a node with no seat gives up no seats, so it does not fill the
+		// voter target.
+		case missing > 0 && seated[cmds[i].Old]:
 			cmds[i].Voter = true
 			missing--
 		}
@@ -530,7 +717,7 @@ type Member struct {
 
 // Members returns the Raft membership this node has.
 func (c *Coordinator) Members() ([]Member, error) {
-	f := c.raft.GetConfiguration()
+	f := c.raft().GetConfiguration()
 	if err := f.Error(); err != nil {
 		return nil, unavailable(err)
 	}
@@ -547,7 +734,7 @@ func (c *Coordinator) Members() ([]Member, error) {
 // Leader returns the Raft ID of the leader that this node knows, or "" when
 // it knows none.
 func (c *Coordinator) Leader() string {
-	_, id := c.raft.LeaderWithID()
+	_, id := c.raft().LeaderWithID()
 	return string(id)
 }
 
@@ -557,13 +744,13 @@ func (c *Coordinator) Leader() string {
 // from Raft, and when old had a vote it gives by a vote.  a call that is
 // repeated after any error is safe.
 func (c *Coordinator) ReplaceNode(ctx context.Context, old, by string) error {
-	if c.raft.State() != raft.Leader {
+	if c.raft().State() != raft.Leader {
 		return c.forward(ctx, ReplaceRequest{
 			Old: old,
 			New: by,
 		})
 	}
-	f := c.raft.GetConfiguration()
+	f := c.raft().GetConfiguration()
 	if err := f.Error(); err != nil {
 		return unavailable(err)
 	}
@@ -579,15 +766,11 @@ func (c *Coordinator) ReplaceNode(ctx context.Context, old, by string) error {
 	if !joined {
 		return fmt.Errorf("%w: node %q has not joined Raft", cluster.ErrRejected, by)
 	}
-	data, err := cluster.EncodeCommand(cluster.ReplaceNode{
+	return c.apply(ctx, cluster.ReplaceNode{
 		Old:   old,
 		New:   by,
 		Voter: voter,
 	})
-	if err != nil {
-		return err
-	}
-	return c.apply(ctx, data)
 }
 
 // reconcile makes the Raft membership follow the table, one change per
@@ -605,20 +788,22 @@ func (c *Coordinator) reconcile() {
 	if !leader || c.holdMembership.Load() {
 		return
 	}
-	f := c.raft.GetConfiguration()
+	f := c.raft().GetConfiguration()
 	if f.Error() != nil {
 		return
 	}
 	servers := f.Configuration().Servers
 	for _, s := range servers {
 		if _, ok := table.Removed[string(s.ID)]; ok {
-			_ = c.raft.RemoveServer(s.ID, 0, applyTimeout).Error()
+			err := c.raft().RemoveServer(s.ID, 0, applyTimeout).Error()
+			c.metrics.events.Inc(evMembership, "remove", resultOf(err))
 			return
 		}
 	}
 	for _, s := range servers {
 		if s.Suffrage != raft.Voter && table.Nodes[string(s.ID)].Voter {
-			_ = c.raft.AddVoter(s.ID, s.Address, 0, applyTimeout).Error()
+			err := c.raft().AddVoter(s.ID, s.Address, 0, applyTimeout).Error()
+			c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
 			return
 		}
 	}
@@ -643,7 +828,8 @@ func (c *Coordinator) reconcile() {
 	}
 	c.mu.Unlock()
 	if next != nil && voters < c.targetVoters() {
-		_ = c.raft.AddVoter(next.ID, next.Address, 0, applyTimeout).Error()
+		err := c.raft().AddVoter(next.ID, next.Address, 0, applyTimeout).Error()
+		c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
 	}
 }
 
@@ -661,9 +847,11 @@ func (c *Coordinator) join(raftAddr string) {
 			err := c.send(ctx, addr, req)
 			cancel()
 			if err == nil || errors.Is(err, cluster.ErrRemoved) {
+				c.metrics.events.Inc(evDiscovery, "joined", "")
 				return
 			}
 		}
+		c.metrics.events.Inc(evDiscovery, "waiting", "")
 		select {
 		case <-c.ctx.Done():
 			return
@@ -680,7 +868,7 @@ func (c *Coordinator) addMember(id, raftAddr string) error {
 	if removed {
 		return fmt.Errorf("%w by node %q", cluster.ErrRemoved, by)
 	}
-	f := c.raft.GetConfiguration()
+	f := c.raft().GetConfiguration()
 	if err := f.Error(); err != nil {
 		return unavailable(err)
 	}
@@ -698,12 +886,16 @@ func (c *Coordinator) addMember(id, raftAddr string) error {
 		// address, and a pod that restarts with the same IP cannot join
 		// without this.
 		if string(s.Address) == raftAddr && string(s.ID) != id {
-			if err := c.raft.RemoveServer(s.ID, 0, applyTimeout).Error(); err != nil {
+			err := c.raft().RemoveServer(s.ID, 0, applyTimeout).Error()
+			c.metrics.events.Inc(evMembership, "remove_address_reuse", resultOf(err))
+			if err != nil {
 				return unavailable(err)
 			}
 		}
 	}
-	if err := c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, applyTimeout).Error(); err != nil {
+	err := c.raft().AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, applyTimeout).Error()
+	c.metrics.events.Inc(evMembership, "add_nonvoter", resultOf(err))
+	if err != nil {
 		return unavailable(err)
 	}
 	return nil

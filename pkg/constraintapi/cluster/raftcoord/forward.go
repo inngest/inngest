@@ -67,23 +67,30 @@ const (
 	// StatusRemoved means the table replaced the sender.  the sender
 	// returns an error that wraps cluster.ErrRemoved.
 	StatusRemoved
+	// StatusUnsupportedProtocol means the table refused a node that does
+	// not speak the active protocol version.  the sender returns an error
+	// that wraps cluster.ErrUnsupportedProtocol.
+	StatusUnsupportedProtocol
 )
 
-// the offsets below are the wire IDs of the messages.  the bodies are JSON
-// because a forward is rare.
+// the offsets below are the wire IDs of the messages, and the second
+// argument is the protocol version that introduced each one.  the bodies are
+// JSON because a forward is rare.
 func init() {
-	registerJSON[ProposeRequest](cluster.MessageIDCoordinator)
-	registerJSON[ReportRequest](cluster.MessageIDCoordinator + 1)
-	registerJSON[Reply](cluster.MessageIDCoordinator + 2)
-	registerJSON[JoinRequest](cluster.MessageIDCoordinator + 3)
-	registerJSON[ReplaceRequest](cluster.MessageIDCoordinator + 4)
-	registerJSON[DiscoverRequest](cluster.MessageIDCoordinator + 5)
-	registerJSON[DiscoverReply](cluster.MessageIDCoordinator + 6)
+	registerJSON[ProposeRequest](cluster.MessageIDCoordinator, 1)
+	registerJSON[ReportRequest](cluster.MessageIDCoordinator+1, 1)
+	registerJSON[Reply](cluster.MessageIDCoordinator+2, 1)
+	registerJSON[JoinRequest](cluster.MessageIDCoordinator+3, 1)
+	registerJSON[ReplaceRequest](cluster.MessageIDCoordinator+4, 1)
+	registerJSON[DiscoverRequest](cluster.MessageIDCoordinator+5, 1)
+	registerJSON[DiscoverReply](cluster.MessageIDCoordinator+6, 1)
+	registerJSON[RetireRequest](cluster.MessageIDCoordinator+7, 1)
+	registerJSON[RetireCheck](cluster.MessageIDCoordinator+8, 1)
 }
 
-func registerJSON[M any](id uint8) {
+func registerJSON[M any](id uint8, version int) {
 	var zero M
-	cluster.RegisterMessage(id, zero, func(dst []byte, m cluster.Message) ([]byte, error) {
+	cluster.RegisterMessage(id, version, zero, func(dst []byte, m cluster.Message) ([]byte, error) {
 		body, err := json.Marshal(m)
 		return append(dst, body...), err
 	}, func(b []byte) (cluster.Message, error) {
@@ -112,6 +119,8 @@ func replyOf(err error) Reply {
 		return r
 	case errors.Is(err, cluster.ErrRemoved):
 		r.Status = StatusRemoved
+	case errors.Is(err, cluster.ErrUnsupportedProtocol):
+		r.Status = StatusUnsupportedProtocol
 	case errors.Is(err, cluster.ErrRejected):
 		r.Status = StatusRejected
 	case errors.Is(err, cluster.ErrUnavailable):
@@ -142,6 +151,11 @@ func (r Reply) err() error {
 			text: r.Error,
 			base: cluster.ErrRemoved,
 		}
+	case StatusUnsupportedProtocol:
+		return &remoteError{
+			text: r.Error,
+			base: cluster.ErrUnsupportedProtocol,
+		}
 	}
 	return errors.New(r.Error)
 }
@@ -149,7 +163,7 @@ func (r Reply) err() error {
 // leaderAddr returns the cluster transport address of the Raft leader, or
 // "" when this node knows no leader or is the leader.
 func (c *Coordinator) leaderAddr() string {
-	_, id := c.raft.LeaderWithID()
+	_, id := c.raft().LeaderWithID()
 	if id == "" || string(id) == c.cfg.ID {
 		return ""
 	}
@@ -208,6 +222,13 @@ func relayed(req cluster.Message, relay bool) cluster.Message {
 // one of them sends it on.  a node that joins and a node that Raft removed
 // know no leader.
 func (c *Coordinator) forward(ctx context.Context, req cluster.Message) error {
+	err := c.forwardOnce(ctx, req)
+	c.metrics.events.Inc(evForwards, requestKind(req), statusOf(err))
+	return err
+}
+
+// forwardOnce is the body of forward.
+func (c *Coordinator) forwardOnce(ctx context.Context, req cluster.Message) error {
 	if addr := c.leaderAddr(); addr != "" {
 		return c.send(ctx, addr, relayed(req, false))
 	}
@@ -252,7 +273,7 @@ func (c *Coordinator) serve(s cluster.Stream, req cluster.Message, relay bool, l
 	defer s.Close()
 	ctx, cancel := context.WithTimeout(c.ctx, applyTimeout)
 	defer cancel()
-	if c.raft.State() == raft.Leader {
+	if c.raft().State() == raft.Leader {
 		_ = s.Send(replyOf(lead(ctx)))
 		return
 	}
@@ -264,10 +285,24 @@ func (c *Coordinator) serve(s cluster.Stream, req cluster.Message, relay bool, l
 	_ = s.Send(replyOf(c.send(ctx, addr, relayed(req, false))))
 }
 
+// errRecoverProposal is the refusal of a Recover command that comes as a
+// proposal.  a leader that applies one removes every other node with none of
+// the checks of Recover.
+var errRecoverProposal = fmt.Errorf("%w: a Recover command applies only through Recover on the node that recovers", cluster.ErrRejected)
+
 func (c *Coordinator) handlePropose(first cluster.Message, s cluster.Stream) {
 	req := first.(ProposeRequest)
 	c.serve(s, req, req.Relay, func(ctx context.Context) error {
-		return c.apply(ctx, req.Command)
+		// a command that the leader cannot read stops every node of the
+		// leader's release that reads it from the Raft log.
+		cmd, err := cluster.DecodeCommand(req.Command)
+		if err != nil {
+			return fmt.Errorf("%w: %w", cluster.ErrRejected, err)
+		}
+		if _, ok := cmd.(cluster.Recover); ok {
+			return errRecoverProposal
+		}
+		return c.apply(ctx, cmd)
 	})
 }
 

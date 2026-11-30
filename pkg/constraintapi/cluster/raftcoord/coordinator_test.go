@@ -115,7 +115,7 @@ func (tc *testCluster) leader() *testNode {
 	eventually(tc.t, func() bool {
 		lead = nil
 		for _, node := range tc.live() {
-			if node.coord.raft.State() == raft.Leader {
+			if node.coord.raft().State() == raft.Leader {
 				lead = node
 			}
 		}
@@ -123,7 +123,7 @@ func (tc *testCluster) leader() *testNode {
 			return false
 		}
 		for _, node := range tc.live() {
-			if _, id := node.coord.raft.LeaderWithID(); string(id) != lead.id {
+			if _, id := node.coord.raft().LeaderWithID(); string(id) != lead.id {
 				return false
 			}
 		}
@@ -477,7 +477,7 @@ func TestRestartFromDisk(t *testing.T) {
 	})
 	// the snapshot has the first two commands.  the third is only in the
 	// Raft log, so the restart reads both files.
-	require.NoError(t, c.raft.Snapshot().Error())
+	require.NoError(t, c.raft().Snapshot().Error())
 	propose(c, cluster.RegisterNode{
 		ID:     "n1",
 		Addr:   "n1",

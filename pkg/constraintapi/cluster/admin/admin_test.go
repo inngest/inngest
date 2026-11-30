@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -438,7 +439,8 @@ func TestStatusShowsRaft(t *testing.T) {
 // TestReplaceThroughAFollower drains a node, starts a new one and sends
 // Replace to a node that is not the Raft leader.  the table gives the
 // seats to the new node, the old node stops, and the new node takes the
-// vote.
+// vote.  ReplaceWait returns when the new node is in sync in every shard
+// and has the vote.
 func TestReplaceThroughAFollower(t *testing.T) {
 	net, procs := startRaftCluster(t)
 	leader, others := leaderAndOthers(t, procs)
@@ -484,9 +486,10 @@ func TestReplaceThroughAFollower(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testWait)
 	defer cancel()
 	require.NoError(t, cl.Drain(ctx, old.name, 10*time.Second))
-	require.NoError(t, retry(t, func(ctx context.Context) error {
-		return cl.Replace(ctx, old.name, p.name)
-	}))
+	var progress strings.Builder
+	require.NoError(t, cl.ReplaceWait(ctx, old.name, p.name, &progress))
+	require.True(t, strings.HasPrefix(progress.String(), "the table gave the seats of "+old.name+" to n3\n"), progress.String())
+	require.True(t, strings.HasSuffix(progress.String(), "n3 is in sync in 3 of 3 shards, Raft voter yes\n"), progress.String())
 
 	tbl, _ := leader.coord.Table()
 	require.Equal(t, p.name, tbl.Removed[old.name])

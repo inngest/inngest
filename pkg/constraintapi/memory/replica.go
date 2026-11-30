@@ -126,7 +126,7 @@ func (m *Manager) apply(r *Record) error {
 		}
 		reqID := sl.req.Load()
 		rs := m.reqs.get(reqID)
-		if rs == nil || !sl.take() {
+		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
 		m.takeBack(rs.set, r.Force)
@@ -142,7 +142,7 @@ func (m *Manager) apply(r *Record) error {
 		}
 		reqID := sl.req.Load()
 		rs := m.reqs.get(reqID)
-		if rs == nil || !sl.take() {
+		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
 		newReqID, _ := m.reqs.clone(rs)
@@ -430,6 +430,15 @@ func (m *Manager) Export(emit func(Record)) {
 // call it inside Freeze.
 func (m *Manager) IdempotencyEnd() int64 {
 	return max(m.acqIdem.lastExpiry(), m.extIdem.lastExpiry())
+}
+
+// Usage returns the live leases and the idempotency records of the manager.
+// the records include expired ones that housekeeping has not freed.  it
+// reads every lease slot and takes every idempotency lock, so a caller runs
+// it seldom.
+func (m *Manager) Usage() (leases, idempotency int) {
+	idempotency = m.acqIdem.len() + m.extIdem.len() + m.relIdem.len() + m.checkIdem.len() + m.semIdem.len()
+	return m.slab.live(), idempotency
 }
 
 // NowMS returns the manager's clock in milliseconds.  idempotency records

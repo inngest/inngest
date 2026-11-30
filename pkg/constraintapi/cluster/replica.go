@@ -440,11 +440,14 @@ func (r *replica) promote(ctx context.Context, term uint64) {
 					continue
 				}
 				again = true
-				_ = r.n.propose(ctx, ShrinkInSync{
+				err := r.n.propose(ctx, ShrinkInSync{
 					Shard: r.shard,
 					Epoch: row.Epoch,
 					Node:  p,
 				})
+				if err == nil {
+					r.n.metrics.events.Inc(evFollowerRemovals, "no_fence_answer", "")
+				}
 			}
 			if again {
 				r.wait(ctx, ch)
@@ -478,6 +481,7 @@ func (r *replica) promote(ctx context.Context, term uint64) {
 		if !reply.OK {
 			// best no longer has the records this replica lacks.  it has
 			// the state they led to, so it takes the seat.
+			r.n.metrics.events.Inc(evTailTooShort, "promote", "")
 			r.n.log().Warn("a replica that is ahead no longer has the records, it gets the seat", "shard", r.shard, "peer", best)
 			r.handoff(ctx, row, best)
 			r.wait(ctx, ch)
@@ -538,26 +542,33 @@ func (r *replica) fenceAll(ctx context.Context, peers []string, term uint64) map
 
 func (r *replica) fenceOne(ctx context.Context, peer string, term uint64) (uint64, bool) {
 	for ctx.Err() == nil {
-		m, err := r.n.call(ctx, r.n.addrOf(peer), Fence{
+		m, err := r.n.call(ctx, peer, Fence{
 			Shard: r.shard,
 			Term:  term,
 		})
 		if err == nil {
 			reply, ok := m.(FenceReply)
-			return reply.LastLSN, ok && reply.OK
+			ok = ok && reply.OK
+			result := "refused"
+			if ok {
+				result = "ok"
+			}
+			r.n.metrics.events.Inc(evFences, result, "")
+			return reply.LastLSN, ok
 		}
 		select {
 		case <-time.After(r.n.cfg.DialBackoff):
 		case <-ctx.Done():
 		}
 	}
+	r.n.metrics.events.Inc(evFences, "no_answer", "")
 	return 0, false
 }
 
 func (r *replica) fetchTail(ctx context.Context, peer string, from uint64) (TailReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.n.cfg.FenceTimeout)
 	defer cancel()
-	m, err := r.n.call(ctx, r.n.addrOf(peer), TailRequest{
+	m, err := r.n.call(ctx, peer, TailRequest{
 		Shard:   r.shard,
 		FromLSN: from,
 	})
@@ -727,46 +738,53 @@ func (r *replica) movePrimary(ctx context.Context) error {
 	// a request that got the manager before the seat closed can still
 	// append.  the move goes on once the log is quiet and the target has
 	// all of it, twice in a row.
-	var target string
-	var seen uint64
-	quiet := 0
-	noFollower := time.Now().Add(2 * cfg.AckTimeout)
-	for quiet < 2 {
-		node, caughtUp, last := rp.best()
-		switch {
-		case node == "" && time.Now().After(noFollower):
-			return fmt.Errorf("cluster: shard %d has no in-sync follower to take the seat", r.shard)
-		case node != "" && caughtUp && node == target && last == seen:
-			quiet++
-		default:
-			quiet = 0
-		}
-		target, seen = node, last
-		select {
-		case <-time.After(time.Millisecond):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
+pick:
 	for {
-		row, ch := r.current()
-		if row.Primary != cfg.Name {
-			moved = true
-			return nil
+		var target string
+		var seen uint64
+		quiet := 0
+		noFollower := time.Now().Add(2 * cfg.AckTimeout)
+		for quiet < 2 {
+			node, caughtUp, last := rp.best()
+			switch {
+			case node == "" && time.Now().After(noFollower):
+				return fmt.Errorf("cluster: shard %d has no in-sync follower to take the seat", r.shard)
+			case node != "" && caughtUp && node == target && last == seen:
+				quiet++
+			default:
+				quiet = 0
+			}
+			target, seen = node, last
+			select {
+			case <-time.After(time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		if !slices.Contains(row.InSync, target) {
-			return fmt.Errorf("cluster: shard %d target %s left the in-sync set", r.shard, target)
+
+		for {
+			row, ch := r.current()
+			if row.Primary != cfg.Name {
+				moved = true
+				return nil
+			}
+			if !slices.Contains(row.InSync, target) {
+				// the target can leave the in-sync set at any time, for
+				// example when the primary removes a follower that falls
+				// behind.  the move then picks a new target, so one removal
+				// does not fail the drain.
+				continue pick
+			}
+			err := r.n.propose(ctx, MovePrimary{
+				Shard: r.shard,
+				Epoch: row.Epoch,
+				Node:  target,
+			})
+			if err != nil && !errors.Is(err, ErrRejected) && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			r.wait(ctx, ch)
 		}
-		err := r.n.propose(ctx, MovePrimary{
-			Shard: r.shard,
-			Epoch: row.Epoch,
-			Node:  target,
-		})
-		if err != nil && !errors.Is(err, ErrRejected) && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		r.wait(ctx, ch)
 	}
 }
 

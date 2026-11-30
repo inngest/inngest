@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -235,4 +237,104 @@ func TestPlanReplaceOneSpareForTwoDeadNodes(t *testing.T) {
 		require.NoError(t, tbl.Apply(cmd))
 	}
 	require.Empty(t, PlanReplace(tbl, liveSet("c", "d", "e"), dead, 10*time.Second))
+}
+
+// TestPlanReplaceRemovedSeatAtOnce checks that the seats Recover left with
+// removed nodes go to spares with no wait.
+func TestPlanReplaceRemovedSeatAtOnce(t *testing.T) {
+	tbl := newTable(t, 3)
+	require.NoError(t, tbl.Apply(Recover{
+		Node: "a",
+	}))
+	registerSpares(t, tbl, "d", "e")
+	never := deadSince(map[string]time.Duration{})
+	cmds := PlanReplace(tbl, liveSet("a", "d", "e"), never, time.Hour)
+	require.Equal(t, []ReplaceNode{
+		{
+			Old: "b",
+			New: "d",
+		},
+		{
+			Old: "c",
+			New: "e",
+		},
+	}, cmds)
+	for _, cmd := range cmds {
+		require.NoError(t, tbl.Apply(cmd))
+	}
+	require.Empty(t, PlanReplace(tbl, liveSet("a", "d", "e"), never, time.Hour))
+}
+
+// TestPlanReplaceRemovesADeadNodeWithNoSeat checks that a node that died
+// before it got a seat leaves Nodes after the delay, and that the command
+// moves no seats.
+func TestPlanReplaceRemovesADeadNodeWithNoSeat(t *testing.T) {
+	tbl := newTable(t, 3)
+	registerSpares(t, tbl, "e", "d")
+	live := liveSet("c", "b")
+	dead := map[string]time.Duration{
+		"d": 9 * time.Second,
+	}
+	// e has not reported yet, and d has been dead for less than the delay.
+	require.Empty(t, PlanReplace(tbl, live, deadSince(dead), 10*time.Second))
+
+	// with no live node there is no New.
+	dead["d"] = 10 * time.Second
+	require.Empty(t, PlanReplace(tbl, liveSet(), deadSince(dead), 10*time.Second))
+
+	cmds := PlanReplace(tbl, live, deadSince(dead), 10*time.Second)
+	require.Equal(t, []ReplaceNode{{
+		Old: "d",
+		New: "b",
+	}}, cmds)
+	before := tbl.Clone()
+	require.NoError(t, tbl.Apply(cmds[0]))
+	require.NotContains(t, tbl.Nodes, "d")
+	require.Equal(t, "b", tbl.Removed["d"])
+	require.Equal(t, before.Nodes["b"], tbl.Nodes["b"])
+	require.Equal(t, before.Shards, tbl.Shards)
+	require.Empty(t, PlanReplace(tbl, live, deadSince(dead), 10*time.Second))
+}
+
+// TestPlanReplaceSeatedAndUnseated checks that a dead node with seats still
+// goes to a spare when a dead node with no seat is removed in the same plan.
+func TestPlanReplaceSeatedAndUnseated(t *testing.T) {
+	tbl := newTable(t, 3)
+	registerSpares(t, tbl, "e", "d")
+	leaveInSync(t, tbl, "a", "b")
+	dead := deadSince(map[string]time.Duration{
+		"a": time.Hour,
+		"d": time.Hour,
+	})
+	cmds := PlanReplace(tbl, liveSet("b", "c", "e"), dead, 10*time.Second)
+	require.Equal(t, []ReplaceNode{
+		{
+			Old: "a",
+			New: "e",
+		},
+		{
+			Old: "d",
+			New: "b",
+		},
+	}, cmds)
+	for _, cmd := range cmds {
+		require.NoError(t, tbl.Apply(cmd))
+	}
+	require.Equal(t, []string{"b", "c", "e"}, slices.Sorted(maps.Keys(tbl.Nodes)))
+}
+
+func TestPlanRecover(t *testing.T) {
+	tbl := newTable(t, 3)
+	leaveInSync(t, tbl, "c", "a")
+	before := tbl.Clone()
+
+	cmd, err := PlanRecover(tbl, "a")
+	require.NoError(t, err)
+	require.Equal(t, Recover{
+		Node: "a",
+	}, cmd)
+	_, err = PlanRecover(tbl, "c")
+	require.ErrorIs(t, err, ErrRejected)
+	require.ErrorContains(t, err, "shards 0, 1, 2")
+	require.Equal(t, before, tbl, "the plan does not change the table")
 }

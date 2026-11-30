@@ -44,6 +44,7 @@ type stats struct {
 	latency     map[int]*metrics.PreparedHistogram
 	retryAfter  map[constraintapi.LeaseSource]*metrics.PreparedHistogram
 	semDuration map[string]*metrics.PreparedHistogram
+	sweep       map[string]*metrics.PreparedHistogram
 	leaseAge    *metrics.PreparedHistogram
 	prepareErr  bool
 }
@@ -75,7 +76,13 @@ const (
 	histRetryAfter
 	histSemaphoreDuration
 	histLeaseAge
+	histSweep
 )
+
+// maxAttemptTag is the highest attempt tag on the request latency.  a
+// caller sets the attempt, and every new value is a new series, so a higher
+// attempt is counted as this one.
+const maxAttemptTag = 10
 
 type metricEvent struct {
 	kind    histKind
@@ -113,6 +120,7 @@ func newStats(shard string) *stats {
 		latency:     map[int]*metrics.PreparedHistogram{},
 		retryAfter:  map[constraintapi.LeaseSource]*metrics.PreparedHistogram{},
 		semDuration: map[string]*metrics.PreparedHistogram{},
+		sweep:       map[string]*metrics.PreparedHistogram{},
 	}
 }
 
@@ -259,13 +267,14 @@ func (s *stats) emit(ctx context.Context, ev metricEvent) {
 	var p *metrics.PreparedHistogram
 	switch ev.kind {
 	case histRequestLatency:
-		p = s.prepared(ctx, s.latency[ev.attempt], func() (*metrics.PreparedHistogram, error) {
+		attempt := min(ev.attempt, maxAttemptTag)
+		p = s.prepared(ctx, s.latency[attempt], func() (*metrics.PreparedHistogram, error) {
 			return metrics.PrepareConstraintAPIRequestLatency(ctx, metrics.HistogramOpt{
 				PkgName: pkgName,
-				Tags:    map[string]any{"operation": "acquire", "attempt": ev.attempt, "shard": s.shard},
+				Tags:    map[string]any{"operation": "acquire", "attempt": attempt, "shard": s.shard},
 			})
 		})
-		s.latency[ev.attempt] = p
+		s.latency[attempt] = p
 	case histRetryAfter:
 		p = s.prepared(ctx, s.retryAfter[ev.source], func() (*metrics.PreparedHistogram, error) {
 			return metrics.PrepareConstraintAPIRetryAfterDuration(ctx, metrics.HistogramOpt{PkgName: pkgName, Tags: s.sourceTags(ev.source)})
@@ -279,6 +288,14 @@ func (s *stats) emit(ctx context.Context, ev metricEvent) {
 			})
 		})
 		s.semDuration[ev.op] = p
+	case histSweep:
+		p = s.prepared(ctx, s.sweep[ev.op], func() (*metrics.PreparedHistogram, error) {
+			return metrics.PrepareConstraintStoreSweepDuration(ctx, metrics.HistogramOpt{
+				PkgName: pkgName,
+				Tags:    map[string]any{"stage": ev.op},
+			})
+		})
+		s.sweep[ev.op] = p
 	case histLeaseAge:
 		p = s.prepared(ctx, s.leaseAge, func() (*metrics.PreparedHistogram, error) {
 			return metrics.PrepareConstraintAPIScavengerLeaseAge(ctx, metrics.HistogramOpt{PkgName: pkgName, Tags: map[string]any{"shard": s.shard}})

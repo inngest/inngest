@@ -32,6 +32,13 @@ import (
 // again.
 var ErrReplaced = errors.New("clusterfx: the node was replaced")
 
+// ErrIncompatible is the error of the task's Run when the node stopped
+// because it cannot follow the cluster.  the table refused its protocol
+// versions, or its coordinator could not read a Raft log entry, a snapshot
+// or the active protocol version.  a process with the same release cannot
+// join, so the operator must start a release that speaks the active version.
+var ErrIncompatible = errors.New("clusterfx: the node cannot follow the cluster")
+
 // Config configures one node.
 type Config struct {
 	// NamePrefix starts the node's name.  the name is the prefix, a dash and
@@ -58,6 +65,17 @@ type Config struct {
 	// HealthAddr is where the HTTP server with /health and /ready listens.
 	// empty turns the server off.
 	HealthAddr string
+	// Pprof adds /debug/pprof to the server on HealthAddr.  anyone who can
+	// reach that address can then read profiles of the process and stop it
+	// for the time of a CPU profile.
+	Pprof bool
+	// Metrics is where the metrics of the process go.  MetricsPrometheus
+	// serves the default Prometheus registry at /metrics on HealthAddr,
+	// with the Go runtime metrics in it.  MetricsOTLP sends them to the
+	// collector at OTEL_METRICS_COLLECTOR_ENDPOINT.  Run sets up the meter
+	// provider for both.  an app that adds Module sets up its own provider.
+	// empty or MetricsNone sends them nowhere.
+	Metrics string
 
 	// AckTimeout, DialBackoff, TailBytes and TailWindow are passed to
 	// cluster.Config.  zero takes the default of package cluster.
@@ -79,13 +97,35 @@ type Config struct {
 	ConstraintCheckTTL time.Duration
 	// DrainTimeout limits the drain when the app stops.  zero means 30 s.
 	DrainTimeout time.Duration
+	// MaxActiveProtocol is the highest protocol version that the node
+	// activates as the Raft leader.  zero means the newest version of this
+	// release.  set it to the version of the previous release on every node
+	// during a deploy, so a rollback stays possible.  after the leader
+	// raises the version, a node of an older release cannot join.
+	MaxActiveProtocol int
 
 	// Logger receives the log lines of the node.  nil means the logger of
 	// the app's context.
 	Logger logger.Logger
+
+	// protocols replaces the protocol versions of this release.  tests set
+	// it to run two releases in one process.
+	protocols cluster.ProtocolRange
 }
 
+// the values of Config.Metrics.
+const (
+	MetricsNone       = "none"
+	MetricsPrometheus = "prometheus"
+	MetricsOTLP       = "otlp"
+)
+
 func (c *Config) defaults() error {
+	switch c.Metrics {
+	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
+	default:
+		return fmt.Errorf("clusterfx: metrics must be %s, %s or %s, not %q", MetricsNone, MetricsPrometheus, MetricsOTLP, c.Metrics)
+	}
 	if c.Addr == "" || c.RaftAddr == "" {
 		return errors.New("clusterfx: the cluster address and the Raft address are required")
 	}
@@ -233,6 +273,8 @@ func (s *Store) start(context.Context) error {
 		Mux:               s.mux,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		HeartbeatTimeout:  cfg.HeartbeatTimeout,
+		Protocols:         cfg.protocols,
+		MaxActiveProtocol: cfg.MaxActiveProtocol,
 		InMemory:          true,
 	})
 	if err != nil {
@@ -250,6 +292,7 @@ func (s *Store) start(context.Context) error {
 		DialBackoff:       cfg.DialBackoff,
 		TailBytes:         cfg.TailBytes,
 		TailWindow:        cfg.TailWindow,
+		Protocols:         cfg.protocols,
 		ManagerOptions: []memory.Option{
 			memory.WithConstraintCheckIdempotencyTTL(cfg.ConstraintCheckTTL),
 		},
@@ -274,29 +317,55 @@ func (s *Store) start(context.Context) error {
 	return nil
 }
 
-// run returns ErrReplaced when the table replaced the node.  it returns nil
-// when the app stops.
+// run returns ErrReplaced when the table replaced the node, and an error
+// that wraps ErrIncompatible when the node cannot follow the cluster.  it
+// returns nil when the app stops.
 func (s *Store) run(ctx context.Context) error {
 	tick := time.NewTicker(s.cfg.HeartbeatInterval)
 	defer tick.Stop()
+	metricsTick := time.NewTicker(metricsEvery)
+	defer metricsTick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-metricsTick.C:
+			s.reportReady(ctx)
+		case <-s.coord.Failed():
+			return s.incompatible(s.coord.Err())
 		case <-tick.C:
 			if s.node.Removed() {
 				return ErrReplaced
+			}
+			if err := s.node.Refused(); err != nil {
+				return s.incompatible(err)
 			}
 		}
 	}
 }
 
+// incompatible logs why the node cannot follow the cluster and returns the
+// error of run.
+func (s *Store) incompatible(err error) error {
+	s.logr.Error("the node cannot follow the cluster and stops.  start a release that speaks the active protocol version",
+		"node", s.name,
+		"err", err,
+	)
+	return fmt.Errorf("%w: %w", ErrIncompatible, err)
+}
+
+// stopped reports whether the node stopped before the app stops.  such a
+// node has nothing to drain.
+func (s *Store) stopped() bool {
+	return s.node.Removed() || s.node.Refused() != nil || s.coord.Err() != nil
+}
+
 // stop drains the node and closes everything.  the drain ends at
-// DrainTimeout, when ctx ends, or when cutDrain is called.  a node that the
-// table replaced has nothing to drain.
+// DrainTimeout, when ctx ends, or when cutDrain is called.  a node that
+// stopped before has nothing to drain.
 func (s *Store) stop(ctx context.Context) error {
 	var err error
-	if !s.node.Removed() && !s.drainCut() {
+	if !s.stopped() && !s.drainCut() {
 		started := time.Now()
 		dctx, cancel := context.WithTimeout(ctx, s.cfg.DrainTimeout)
 		go func() {
@@ -339,6 +408,7 @@ func (s *Store) drainCut() bool {
 // transport.
 func (s *Store) close() {
 	s.closed.Store(true)
+	s.reportReady(context.Background())
 	if s.node != nil {
 		_ = s.node.Close()
 	}

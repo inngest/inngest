@@ -74,6 +74,8 @@ type followerConn struct {
 	// ready is true once the follower has the state.  a resumed follower is
 	// ready from the start.
 	ready bool
+	// exported is when the primary exported the state of a transfer.
+	exported time.Time
 	// seenInSync is true once the table listed the node as in sync while
 	// this stream was open.
 	seenInSync bool
@@ -384,11 +386,11 @@ func (rp *replicator) maintainLocked(now time.Time) {
 		}
 		switch {
 		case fc == nil && rp.broken[node]:
-			rp.shrinkLocked(node, now)
+			rp.shrinkLocked(node, now, "stream_broken")
 		case fc == nil && now.Sub(rp.started) > cfg.AckTimeout:
-			rp.shrinkLocked(node, now)
+			rp.shrinkLocked(node, now, "not_connected")
 		case fc != nil && rp.acks[node] < rp.lastLSN && now.Sub(rp.progress[node]) > cfg.AckTimeout:
-			rp.shrinkLocked(node, now)
+			rp.shrinkLocked(node, now, "ack_timeout")
 		}
 	}
 
@@ -431,6 +433,7 @@ func (rp *replicator) warnSlowLocked(now time.Time, waited time.Duration) {
 			return
 		}
 		rp.slowWarn[node] = now
+		rp.r.n.metrics.events.Inc(evSlowCommits, "", "")
 		rp.r.n.log().Warn("records wait for the acknowledgement of a follower",
 			"shard", rp.r.shard,
 			"follower", node,
@@ -451,7 +454,8 @@ func (rp *replicator) warnSlowLocked(now time.Time, waited time.Duration) {
 
 // shrinkLocked proposes to remove a follower from the in-sync set.  the
 // primary keeps waiting on the follower until a row shows the removal.
-func (rp *replicator) shrinkLocked(node string, now time.Time) {
+// reason is the tag of the removal on the metrics.
+func (rp *replicator) shrinkLocked(node string, now time.Time, reason string) {
 	cfg := &rp.r.n.cfg
 	if t, ok := rp.shrinkTry[node]; ok && now.Sub(t) < cfg.DialBackoff {
 		return
@@ -465,7 +469,9 @@ func (rp *replicator) shrinkLocked(node string, now time.Time) {
 	go func() {
 		ctx, cancel := context.WithTimeout(rp.ctx, cfg.proposeTimeout())
 		defer cancel()
-		_ = cfg.Coordinator.Propose(ctx, cmd)
+		if cfg.Coordinator.Propose(ctx, cmd) == nil {
+			rp.r.n.metrics.events.Inc(evFollowerRemovals, reason, "")
+		}
 	}()
 }
 
@@ -530,6 +536,9 @@ func (rp *replicator) onBreak(fc *followerConn) {
 		return
 	}
 	rp.dropLocked(fc)
+	if fc.transfer && !fc.ready {
+		rp.r.n.metrics.events.Inc(evStateTransfers, "failed", "")
+	}
 	if ex := rp.expanding[fc.node]; ex != nil && !ex.proposed {
 		delete(rp.expanding, fc.node)
 	}
@@ -554,6 +563,13 @@ func (rp *replicator) onAck(fc *followerConn, lsn uint64) {
 	rp.acks[fc.node] = max(lsn, rp.acks[fc.node])
 	rp.progress[fc.node] = now
 	if lsn >= fc.stateLSN {
+		if fc.transfer && !fc.ready {
+			m := &rp.r.n.metrics
+			m.events.Inc(evStateTransfers, "finished", "")
+			if m.transferDuration != nil {
+				m.transferDuration.RecordDuration(context.Background(), now.Sub(fc.exported))
+			}
+		}
 		fc.ready = true
 	}
 	rp.maintainLocked(now)
@@ -609,7 +625,10 @@ func (rp *replicator) accept(h Hello, s Stream) {
 			rp.dropLocked(old)
 		}
 		rp.acks[h.Node] = 0
-		rp.shrinkLocked(h.Node, time.Now())
+		if !covered {
+			rp.r.n.metrics.events.Inc(evTailTooShort, "resume", "")
+		}
+		rp.shrinkLocked(h.Node, time.Now(), "resync")
 		ch := rp.rowCh
 		rp.mu.Unlock()
 		select {
@@ -658,6 +677,7 @@ func (rp *replicator) transfer(j joinRequest) {
 		delete(rp.expanding, j.node)
 		fc.stateLSN = rp.lastLSN
 		fc.idemEndMS = rp.mgr.IdempotencyEnd()
+		fc.exported = time.Now()
 		fc.next = rp.lastLSN + 1
 		rp.conns[j.node] = fc
 		rp.acks[j.node] = 0
@@ -698,6 +718,9 @@ func (rp *replicator) transfer(j joinRequest) {
 	st.transfers.Add(1)
 	st.stateRecords.Add(uint64(records))
 	st.stateBytes.Add(uint64(size))
+	ev := &rp.r.n.metrics.events
+	ev.Inc(evStateTransfers, "started", "")
+	ev.Add(evStateTransferBytes, int64(size), "", "")
 	go rp.send(fc)
 	go rp.recv(fc)
 }
@@ -722,6 +745,7 @@ func (rp *replicator) send(fc *followerConn) {
 		first, count, data, ok := rp.r.tail.read(next, maxBatchBytes)
 		if !ok {
 			// the follower fell out of the tail.
+			rp.r.n.metrics.events.Inc(evTailTooShort, "send", "")
 			rp.onBreak(fc)
 			return
 		}

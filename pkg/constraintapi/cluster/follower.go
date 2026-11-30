@@ -96,12 +96,7 @@ func (f *follower) run() {
 		if n.draining.Load() {
 			return
 		}
-		addr := n.addrOf(f.primary)
-		if addr == "" {
-			f.sleep()
-			continue
-		}
-		s, err := n.cfg.Transport.Dial(f.ctx, addr)
+		s, err := n.dial(f.ctx, f.primary, Hello{})
 		if err != nil {
 			f.sleep()
 			continue
