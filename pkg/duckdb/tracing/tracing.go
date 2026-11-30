@@ -113,7 +113,7 @@ func addRunSpanAttrs(attrs *meta.SerializableAttrs, md *sv2.Metadata) {
 // which spans and which attributes this package emits is expected to diverge
 // from sqlite over time.
 type SpanExporter struct {
-	sink Sink
+	sink tracingv3.Sink
 }
 
 // ExportSpans implements sdktrace.SpanExporter. The listener's private
@@ -145,7 +145,7 @@ func (se *SpanExporter) Shutdown(context.Context) error { return nil }
 // ID, or a marshaling failure) — attributes is NOT NULL, so a row silently
 // missing whatever it was trying to say is worse than not emitting it at
 // all.
-func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s Span, ok bool) {
+func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s tracingv3.Span, ok bool) {
 	traceID := span.SpanContext().TraceID().String()
 	spanID := span.SpanContext().SpanID().String()
 	parentID := span.Parent().SpanID().String()
@@ -193,23 +193,23 @@ func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s Span, ok 
 
 	if runID == "" {
 		l.Error("dualwrite: span export missing run ID", "span_id", spanID, "trace_id", traceID, "name", span.Name())
-		return Span{}, false
+		return tracingv3.Span{}, false
 	}
 	rid, err := ulid.Parse(runID)
 	if err != nil {
 		l.Error("dualwrite: span export run ID is not a valid ULID", "run_id", runID, "error", err)
-		return Span{}, false
+		return tracingv3.Span{}, false
 	}
 
 	attrsByt, err := json.Marshal(attrs)
 	if err != nil {
 		l.Error("dualwrite: failed to marshal span attributes", "span_id", spanID, "trace_id", traceID, "error", err)
-		return Span{}, false
+		return tracingv3.Span{}, false
 	}
 	// Split once here, so readers take output/error as stored rather than
 	// each unwrapping the envelope.
 	data, errVal, _ := cqrs.SplitSpanOutputEnvelope(anyToJSONBytes(output))
-	s = Span{
+	s = tracingv3.Span{
 		SpanID:       spanID,
 		TraceID:      traceID,
 		ParentSpanID: parentID,

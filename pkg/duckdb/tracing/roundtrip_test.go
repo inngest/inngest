@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/duckdb/icebergcatalog/icebergtest"
 	"github.com/inngest/inngest/pkg/duckdb/insights"
 	"github.com/inngest/inngest/pkg/duckdb/query"
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -38,8 +39,8 @@ func TestJSONRoundTripsByteForByte(t *testing.T) {
 	runID := ulid.Make()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	// Output is already split (spanExportRow splits the envelope).
-	span := func(spanID, name string, output, input string) Span {
-		return Span{
+	span := func(spanID, name string, output, input string) tracingv3.Span {
+		return tracingv3.Span{
 			AccountID: accountID.String(), EnvID: envID.String(), AppID: appID.String(), AppName: "app",
 			FunctionID: fnID.String(), FunctionSlug: "fn", RunID: runID.String(), RunQueuedAt: now,
 			TraceID: "trace-1", SpanID: spanID, Name: name, StartTime: now, EndTime: now,
@@ -47,7 +48,7 @@ func TestJSONRoundTripsByteForByte(t *testing.T) {
 			Output:     json.RawMessage(output), Input: json.RawMessage(input),
 		}
 	}
-	require.NoError(t, NewDuckDBInserter(db).InsertSpans(t.Context(), []Span{
+	require.NoError(t, NewDuckDBInserter(db).InsertSpans(t.Context(), []tracingv3.Span{
 		span("run-span", "executor.run", payload, input),
 		span("step-span", "executor.step", payload, payload),
 	}))

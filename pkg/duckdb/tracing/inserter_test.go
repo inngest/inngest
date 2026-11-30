@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/db/duckdb"
 	"github.com/inngest/inngest/pkg/duckdb/driver"
 	"github.com/inngest/inngest/pkg/duckdb/icebergcatalog/icebergtest"
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -52,7 +53,7 @@ func newTestIcebergLake(t *testing.T) *sql.DB {
 // kept verbatim (modulo the projection, which is shared) to compare against:
 // insert the spans, then project runs back out of the stored
 // run_trace_spans by span_id.
-func legacyMaterializeRuns(ctx context.Context, db *sql.DB, spans []Span) error {
+func legacyMaterializeRuns(ctx context.Context, db *sql.DB, spans []tracingv3.Span) error {
 	var spanIDs []any
 	for _, s := range spans {
 		if slices.Contains(runsMaterializingSpanNames, s.Name) {
@@ -71,7 +72,7 @@ func legacyRunsSQL(n int) string {
 	return strings.Replace(q, "\nWHERE ", "\nWHERE span_id IN ("+strings.TrimSuffix(strings.Repeat("?, ", n), ", ")+")\nAND ", 1)
 }
 
-func legacyInsertSpans(ctx context.Context, db *sql.DB, spans []Span) error {
+func legacyInsertSpans(ctx context.Context, db *sql.DB, spans []tracingv3.Span) error {
 	rows := make([][]any, len(spans))
 	for i, s := range spans {
 		rows[i] = []any{
@@ -86,10 +87,10 @@ func legacyInsertSpans(ctx context.Context, db *sql.DB, spans []Span) error {
 	return legacyMaterializeRuns(ctx, db, spans)
 }
 
-func runSpan(runID ulid.ULID, spanID, name string, attrs map[string]any) Span {
+func runSpan(runID ulid.ULID, spanID, name string, attrs map[string]any) tracingv3.Span {
 	byt, _ := json.Marshal(attrs)
 	now := time.UnixMilli(1_760_000_000_000).UTC()
-	return Span{
+	return tracingv3.Span{
 		AccountID: batchTestAccountID.String(), EnvID: batchTestEnvID.String(),
 		AppID: batchTestAppID.String(), AppName: "test-app",
 		FunctionID: batchTestFunctionID.String(), FunctionSlug: "test-fn",
@@ -107,7 +108,7 @@ func runSpan(runID ulid.ULID, spanID, name string, attrs map[string]any) Span {
 // queued/started/finished run spans (w/ and w/o the optional timing, event,
 // session and defer attributes, input/output), plus a step span that must
 // not produce a runs row.
-func spanBatch(runA, runB ulid.ULID) []Span {
+func spanBatch(runA, runB ulid.ULID) []tracingv3.Span {
 	ms := func(sec int64) int64 { return 1_760_000_000_000 + sec*1000 }
 
 	queued := runSpan(runA, "span-a-run", "executor.run.queued", map[string]any{
@@ -139,7 +140,7 @@ func spanBatch(runA, runB ulid.ULID) []Span {
 	step.ParentSpanID = "span-a-run"
 	step.Output = json.RawMessage(`{"step":"out"}`)
 
-	return []Span{queued, step, finished, started}
+	return []tracingv3.Span{queued, step, finished, started}
 }
 
 // normalized renders rows transport-independently: jsonlines and quack
@@ -214,7 +215,7 @@ func TestInsertSpansIgnoresSpansAlreadyInLake(t *testing.T) {
 	// unrelated run.
 	prior := runSpan(runA, "span-a-run", "executor.run.started", map[string]any{"_inngest.dynamic.status": "Running"})
 	unrelated := runSpan(ulid.Make(), "span-other", "executor.run", map[string]any{"_inngest.dynamic.status": "Completed"})
-	require.NoError(t, ins.InsertSpans(t.Context(), []Span{prior, unrelated}))
+	require.NoError(t, ins.InsertSpans(t.Context(), []tracingv3.Span{prior, unrelated}))
 
 	require.NoError(t, ins.InsertSpans(t.Context(), batch))
 
@@ -289,7 +290,7 @@ func TestInsertSpansAtomicity(t *testing.T) {
 			ins := NewDuckDBInserter(db)
 
 			runA := ulid.Make()
-			bad := []Span{
+			bad := []tracingv3.Span{
 				runSpan(runA, "span-step", "executor.step", map[string]any{}),
 				runSpan(runA, "span-run", "executor.run", map[string]any{}), // no status
 			}
@@ -332,7 +333,7 @@ func TestInsertSpansFailureDoesNotHangJSONLines(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	runA := ulid.Make()
-	err := NewDuckDBInserter(db).InsertSpans(ctx, []Span{runSpan(runA, "span-run", "executor.run", map[string]any{})})
+	err := NewDuckDBInserter(db).InsertSpans(ctx, []tracingv3.Span{runSpan(runA, "span-run", "executor.run", map[string]any{})})
 	require.ErrorIs(t, err, driver.ErrStatementFailed)
 	require.NoError(t, ctx.Err())
 }
@@ -346,7 +347,7 @@ func TestInsertRunMetadataBucketAt(t *testing.T) {
 
 	appID, functionID := uuid.NewString(), uuid.NewString()
 	stepType := "groupExperiment"
-	require.NoError(t, NewDuckDBInserter(db).InsertRunMetadata(t.Context(), []RunMetadata{{
+	require.NoError(t, NewDuckDBInserter(db).InsertRunMetadata(t.Context(), []tracingv3.RunMetadata{{
 		AccountID: uuid.NewString(), EnvID: uuid.NewString(), AppID: appID, AppName: "my-app",
 		FunctionID: functionID, FunctionSlug: "my-app-fn", RunID: ulid.Make().String(),
 		RunQueuedAt: time.Now(), SpanID: "span", Scope: "step",

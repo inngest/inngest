@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	duckdbdriver "github.com/inngest/inngest/pkg/duckdb/driver"
 	"github.com/inngest/inngest/pkg/logger"
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -35,8 +36,8 @@ var (
 // event_data/event_v/event_ts are all NOT NULL, so a test row omitting any
 // of them would trip a real constraint violation against the actual duckdb
 // subprocess.
-func testEvent(id, name string) Event {
-	return Event{
+func testEvent(id, name string) tracingv3.Event {
+	return tracingv3.Event{
 		AccountID:  batchTestAccountID,
 		EnvID:      batchTestEnvID,
 		InternalID: ulid.Make(),
@@ -55,7 +56,7 @@ func TestBatcherFlushesOnSize(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	ch := make(chan Event, 10)
+	ch := make(chan tracingv3.Event, 10)
 	b := newBatcher("events", ch, NewDuckDBInserter(db).InsertEvents, batcherOpts{maxSize: 2, flushInterval: time.Hour})
 	go b.run(t.Context())
 	defer b.stop()
@@ -77,7 +78,7 @@ func TestBatcherFlushesOnTimeout(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	ch := make(chan Event, 10)
+	ch := make(chan tracingv3.Event, 10)
 	b := newBatcher("events", ch, NewDuckDBInserter(db).InsertEvents, batcherOpts{maxSize: 100, flushInterval: 50 * time.Millisecond})
 	go b.run(t.Context())
 	defer b.stop()
@@ -105,12 +106,12 @@ func TestBatcherHandlesOptionalSpanColumnsInABatch(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	ch := make(chan Span, 10)
+	ch := make(chan tracingv3.Span, 10)
 	b := newBatcher("run_trace_spans", ch, NewDuckDBInserter(db).InsertSpans, batcherOpts{maxSize: 2, flushInterval: time.Hour})
 	go b.run(t.Context())
 	defer b.stop()
 
-	base := Span{
+	base := tracingv3.Span{
 		AccountID: batchTestAccountID.String(), EnvID: batchTestEnvID.String(),
 		RunID: ulid.Make().String(), RunQueuedAt: time.Now().UTC(),
 		AppID: batchTestAppID.String(), AppName: "test-app",
@@ -191,7 +192,7 @@ func TestBatcherDrainsChannelOnStopBeforeExiting(t *testing.T) {
 	defer cleanup()
 
 	const n = 50
-	ch := make(chan Event, n)
+	ch := make(chan tracingv3.Event, n)
 	b := newBatcher("events", ch, NewDuckDBInserter(db).InsertEvents, batcherOpts{maxSize: n * 10, flushInterval: time.Hour})
 
 	for i := 0; i < n; i++ {
@@ -250,7 +251,7 @@ func TestBatcherStopsFlushingOnceDriverDisabled(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	ch := make(chan Event, 100)
+	ch := make(chan tracingv3.Event, 100)
 	b := newBatcher("events", ch, NewDuckDBInserter(db).InsertEvents, batcherOpts{maxSize: 1, flushInterval: 10 * time.Millisecond})
 
 	done := make(chan struct{})
@@ -297,8 +298,8 @@ func TestDisabledStateSharedAcrossBatchersLogsOnce(t *testing.T) {
 
 	// Only this batcher ever gets a row, so only it can discover the
 	// terminal state.
-	discoverer := make(chan Event, 10)
-	bystander := make(chan RunMetadata, 10)
+	discoverer := make(chan tracingv3.Event, 10)
+	bystander := make(chan tracingv3.RunMetadata, 10)
 
 	ins := NewDuckDBInserter(db)
 	b1 := newBatcher("events", discoverer, ins.InsertEvents, batcherOpts{maxSize: 1, flushInterval: 10 * time.Millisecond, disabled: shared})
@@ -400,7 +401,7 @@ type flakyInserter struct {
 	calls int
 }
 
-func (f *flakyInserter) InsertEvents(ctx context.Context, events []Event) error {
+func (f *flakyInserter) InsertEvents(ctx context.Context, events []tracingv3.Event) error {
 	f.mu.Lock()
 	f.calls++
 	var err error
@@ -431,7 +432,7 @@ func TestBatcherRetriesTransientFlushFailureWithoutDuplicates(t *testing.T) {
 	defer cleanup()
 
 	ins := &flakyInserter{next: NewDuckDBInserter(db), errs: []error{errConflict, errConflict}}
-	ch := make(chan Event, 10)
+	ch := make(chan tracingv3.Event, 10)
 	b := newBatcher("events", ch, ins.InsertEvents, fastRetry(batcherOpts{maxSize: 2, flushInterval: time.Hour}))
 	go b.run(t.Context())
 	defer b.stop()
@@ -458,11 +459,11 @@ func TestBatcherDropsNonRetryableFlushFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, logs := logCtx(t)
 			var calls atomic.Int64
-			flush := func(context.Context, []Event) error {
+			flush := func(context.Context, []tracingv3.Event) error {
 				calls.Add(1)
 				return tc.err
 			}
-			ch := make(chan Event, 10)
+			ch := make(chan tracingv3.Event, 10)
 			b := newBatcher("events", ch, flush, fastRetry(batcherOpts{maxSize: 1, flushInterval: time.Hour}))
 			done := make(chan struct{})
 			go func() { b.run(ctx); close(done) }()
@@ -483,11 +484,11 @@ func TestBatcherDropsNonRetryableFlushFailure(t *testing.T) {
 func TestBatcherGivesUpAfterMaxAttempts(t *testing.T) {
 	ctx, logs := logCtx(t)
 	var calls atomic.Int64
-	flush := func(context.Context, []Event) error {
+	flush := func(context.Context, []tracingv3.Event) error {
 		calls.Add(1)
 		return errConflict
 	}
-	ch := make(chan Event, 10)
+	ch := make(chan tracingv3.Event, 10)
 	b := newBatcher("events", ch, flush, fastRetry(batcherOpts{maxSize: 1, flushInterval: time.Hour, maxAttempts: 3}))
 	go b.run(ctx)
 	defer b.stop()
@@ -505,7 +506,7 @@ func TestBatcherStopDuringBackoffKeepsBatchForFinalFlush(t *testing.T) {
 	var calls atomic.Int64
 	var flushed atomic.Int64
 	firstFailed := make(chan struct{})
-	flush := func(_ context.Context, items []Event) error {
+	flush := func(_ context.Context, items []tracingv3.Event) error {
 		if calls.Add(1) == 1 {
 			close(firstFailed)
 			return errConflict
@@ -513,7 +514,7 @@ func TestBatcherStopDuringBackoffKeepsBatchForFinalFlush(t *testing.T) {
 		flushed.Add(int64(len(items)))
 		return nil
 	}
-	ch := make(chan Event, 10)
+	ch := make(chan tracingv3.Event, 10)
 	// A long backoff, so stop always lands during it.
 	b := newBatcher("events", ch, flush, batcherOpts{maxSize: 1, flushInterval: time.Hour, retryBaseDelay: time.Hour, retryMaxDelay: time.Hour})
 	done := make(chan struct{})
@@ -537,16 +538,16 @@ func TestBatcherStopDuringBackoffKeepsBatchForFinalFlush(t *testing.T) {
 func TestBatcherFinalFlushIsBounded(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		flush func(ctx context.Context, _ []Event) error
+		flush func(ctx context.Context, _ []tracingv3.Event) error
 	}{
-		{"always conflicts", func(context.Context, []Event) error { return errConflict }},
-		{"hangs until ctx ends", func(ctx context.Context, _ []Event) error {
+		{"always conflicts", func(context.Context, []tracingv3.Event) error { return errConflict }},
+		{"hangs until ctx ends", func(ctx context.Context, _ []tracingv3.Event) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ch := make(chan Event, 10)
+			ch := make(chan tracingv3.Event, 10)
 			b := newBatcher("events", ch, tc.flush, batcherOpts{
 				maxSize: 100, flushInterval: time.Hour,
 				maxAttempts: 1000, retryBaseDelay: 10 * time.Millisecond, retryMaxDelay: 10 * time.Millisecond,
@@ -583,7 +584,7 @@ func TestBatcherRetriesOnlyUncommittedPart(t *testing.T) {
 				close(retried)
 				return nil
 			}
-			flush := func(context.Context, []Event) error {
+			flush := func(context.Context, []tracingv3.Event) error {
 				if flushes.Add(1) == 1 {
 					close(failed)
 					return &partialFlushError{err: errConflict, retry: retry}
@@ -594,7 +595,7 @@ func TestBatcherRetriesOnlyUncommittedPart(t *testing.T) {
 			if stopDuringBackoff {
 				opts.retryBaseDelay, opts.retryMaxDelay = time.Hour, time.Hour
 			}
-			ch := make(chan Event, 10)
+			ch := make(chan tracingv3.Event, 10)
 			b := newBatcher("run_trace_spans", ch, flush, opts)
 			done := make(chan struct{})
 			go func() { b.run(t.Context()); close(done) }()
@@ -641,7 +642,7 @@ func TestBatcherKeepsResumeInterruptedAgain(t *testing.T) {
 			return nil
 		}
 		var got []string
-		flush := func(_ context.Context, items []Event) error {
+		flush := func(_ context.Context, items []tracingv3.Event) error {
 			if flushes.Add(1) == 1 {
 				close(failed)
 				return &partialFlushError{err: errConflict, retry: retry}
@@ -652,7 +653,7 @@ func TestBatcherKeepsResumeInterruptedAgain(t *testing.T) {
 			return nil
 		}
 		opts := batcherOpts{maxSize: 1, flushInterval: time.Hour, retryBaseDelay: 100 * time.Millisecond, retryMaxDelay: 100 * time.Millisecond}
-		ch := make(chan Event, 10)
+		ch := make(chan tracingv3.Event, 10)
 		b := newBatcher("run_trace_spans", ch, flush, opts)
 		done := make(chan struct{})
 		go func() { b.run(t.Context()); close(done) }()
