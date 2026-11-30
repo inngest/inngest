@@ -3106,7 +3106,7 @@ service V2 {
       summary: "Get loop inbox events"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches unread events from a loop inbox for a run, capped at the watermark saved on the run's first request."
+      description: "Fetches the unread events from a loop inbox for a run.  Only events that were in the inbox at the run's first request are returned."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
@@ -5383,7 +5383,7 @@ message GetLoopInboxRequest {
   ];
   optional int32 limit = 3 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Maximum number of events to return, clamped to the run's saved watermark"
+      description: "Maximum number of events to return"
     }
   ];
 }

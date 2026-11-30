@@ -1392,7 +1392,7 @@ func TestLoopReturnValidation(t *testing.T) {
 			want: "has no event",
 		},
 		{
-			name: "subscribe with a ttl",
+			name: "subscribe with an invalid ttl",
 			driver: &loopReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					loopReturnOp(t, state.LoopReturn{
@@ -1402,13 +1402,32 @@ func TestLoopReturnValidation(t *testing.T) {
 							{
 								ID:    "s1",
 								Event: "app/event",
-								TTL:   "1h",
+								TTL:   "-1h",
 							},
 						},
 					}),
 				},
 			},
-			want: "has a ttl, which is not supported yet",
+			want: "has an invalid ttl",
+		},
+		{
+			name: "subscribe with a ttl above the limit",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID:    "s1",
+								Event: "app/event",
+								TTL:   "31d",
+							},
+						},
+					}),
+				},
+			},
+			want: "has a ttl of 744h0m0s, the limit is 720h0m0s",
 		},
 		{
 			name: "subscribe with an invalid if",

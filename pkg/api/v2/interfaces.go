@@ -300,8 +300,8 @@ type CancellationCreator interface {
 	CreateCancellation(context.Context, inngest.DeployedFunction, CreateCancellationOpts) (*cqrs.Cancellation, error)
 }
 
-// LoopInboxProvider reads unread events from a loop inbox for a run, capped
-// at the watermark saved on the run's first request.
+// LoopInboxProvider reads the unread events from a loop inbox for a run.  it
+// returns only events that were in the inbox at the run's first request.
 type LoopInboxProvider interface {
 	GetLoopInbox(ctx context.Context, runID ulid.ULID, inbox string, limit int) ([]loops.InboxEvent, error)
 }

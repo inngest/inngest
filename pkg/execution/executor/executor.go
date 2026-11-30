@@ -23,6 +23,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
+	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
@@ -181,6 +182,9 @@ type executor struct {
 	smv2      sv2.RunService
 	loops     loops.Store
 	loopInbox loops.InboxStore
+	// loopSubscriptionMaxTTL returns the longest ttl of a tenant's loop
+	// subscriptions.
+	loopSubscriptionMaxTTL func(context.Context, domain.Tenant) time.Duration
 
 	rateLimiter  ratelimit.RateLimiter
 	queue        queue.Queue

@@ -39,6 +39,9 @@ const (
 	// LoopInputTick is a run started by the tick interval in the loop
 	// config.
 	LoopInputTick LoopInputKind = "tick"
+	// LoopInputExpired is a run started after a subscription reached its
+	// ttl and was removed.  LoopCtx.ID is the subscription id.
+	LoopInputExpired LoopInputKind = "expired"
 )
 
 // LoopInput is the read-only input to a loop handler.  Event, Events, and

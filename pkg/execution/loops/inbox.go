@@ -94,7 +94,7 @@ type InboxStore interface {
 	// error, so retries of a run's first request see the same snapshot.
 	SaveSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID, snap InboxSnapshot) (InboxSnapshot, error)
 	// LoadSnapshot returns the snapshot saved for runID.  when no snapshot is
-	// saved, it returns ErrNotFound.
+	// saved, it returns ErrSnapshotNotFound.
 	LoadSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) (InboxSnapshot, error)
 	// DeleteSnapshot removes the snapshot saved for runID.  a missing
 	// snapshot is not an error.
@@ -140,8 +140,8 @@ func (in Inbox) kvKey() (kv.Key, error) {
 	}, nil
 }
 
-// InboxKV is the subset of kv that InboxStore uses: lists for inboxes and
-// subscriptions, and key-value entries for per-run inbox snapshots.
+// InboxKV is the kv store that InboxStore uses.  inboxes and subscriptions
+// are lists, and each run's inbox snapshot is a key-value entry.
 type InboxKV interface {
 	kv.Store
 	kv.ListStore
@@ -368,7 +368,7 @@ func (s *inboxStore) SaveSnapshot(ctx context.Context, tenant domain.Tenant, run
 func (s *inboxStore) LoadSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) (InboxSnapshot, error) {
 	entry, err := s.kv.Get(ctx, snapshotKVKey(tenant, runID))
 	if errors.Is(err, kv.ErrNotFound) {
-		return InboxSnapshot{}, ErrNotFound
+		return InboxSnapshot{}, ErrSnapshotNotFound
 	}
 	if err != nil {
 		return InboxSnapshot{}, err

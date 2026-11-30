@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -123,6 +124,9 @@ type Opts struct {
 	// Defaults to os.Getenv("INNGEST_DEV") if set as a URL (for development), and
 	// "https://api.inngest.com" in production.
 	APIBaseURL string
+	// HTTPClient sends the API requests that loop inbox reads make.  nil
+	// uses http.DefaultClient.
+	HTTPClient *http.Client
 }
 
 // NewManager returns an InvocationManager to manage the incoming executor request.  This
@@ -170,7 +174,7 @@ func NewManager(opts Opts) InvocationManager {
 		mw:                 opts.Middleware,
 		mode:               opts.Mode,
 		t:                  time.Now(),
-		loop:               newLoopCollector(),
+		loop:               newLoopCollector(opts.HTTPClient),
 		checkpointer: checkpoint.New(checkpoint.Opts{
 			RunID:              opts.Request.CallCtx.RunID,
 			FnID:               opts.Request.CallCtx.FunctionID,

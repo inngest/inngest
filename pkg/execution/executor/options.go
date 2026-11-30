@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/cqrs"
+	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/batch"
 	"github.com/inngest/inngest/pkg/execution/cancellation"
@@ -73,6 +74,13 @@ func WithLoopStore(s loops.Store) ExecutorOpt {
 // instance deletes no inbox, and each inbox stays until loops.InboxTTL.
 func WithLoopInboxStore(s loops.InboxStore) ExecutorOpt {
 	return set(func(e *executor) { e.loopInbox = s })
+}
+
+// WithLoopSubscriptionMaxTTL sets the longest ttl a tenant's loop
+// subscriptions can have.  a nil function or a duration of zero or less uses
+// loops.MaxSubscriptionTTL.
+func WithLoopSubscriptionMaxTTL(fn func(context.Context, domain.Tenant) time.Duration) ExecutorOpt {
+	return set(func(e *executor) { e.loopSubscriptionMaxTTL = fn })
 }
 
 // WithQueue sets which state manager to use when creating an executor.

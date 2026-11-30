@@ -90,12 +90,12 @@ func TestLoopEndWinsOverWake(t *testing.T) {
 func TestLoopSubscribe(t *testing.T) {
 	t.Run("repeated id keeps the last call", func(t *testing.T) {
 		c := newLoop(t, "sub", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
-			if err := loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+			if _, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 				Event: "github/pr.opened",
 			}); err != nil {
 				return err
 			}
-			if err := loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+			if _, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 				Event: "github/pr.reviewed",
 				If:    "event.data.pr == 123",
 			}); err != nil {
@@ -122,9 +122,10 @@ func TestLoopSubscribe(t *testing.T) {
 			if err := loop.Unsubscribe(ctx, "pr"); err != nil {
 				return err
 			}
-			return loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+			_, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 				Event: "github/pr.reviewed",
 			})
+			return err
 		})
 
 		ret := loopReturn(t, post(t, c, "resub", loopRequest(t, "a", eventLoop())))
@@ -140,29 +141,27 @@ func TestLoopSubscribe(t *testing.T) {
 	t.Run("ttl", func(t *testing.T) {
 		ttl := 7 * 24 * time.Hour
 		c := newLoop(t, "ttl", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
-			return loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+			_, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 				Event: "github/pr.reviewed",
 				TTL:   ttl,
 			})
+			return err
 		})
 
 		rec := post(t, c, "ttl", loopRequest(t, "a", eventLoop()))
 		ret := loopReturn(t, rec)
 		require.Len(t, ret.Subscribe, 1)
-		require.Equal(t, str2duration.String(ttl), ret.Subscribe[0].TTL)
 		parsed, err := str2duration.ParseDuration(ret.Subscribe[0].TTL)
 		require.NoError(t, err)
 		require.Equal(t, ttl, parsed)
-
-		// a ttl above zero is sent as a str2duration string.
-		require.Contains(t, rec.Body.String(), `"ttl"`)
 	})
 
 	t.Run("no ttl omits the key", func(t *testing.T) {
 		c := newLoop(t, "no-ttl", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
-			return loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+			_, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 				Event: "github/pr.reviewed",
 			})
+			return err
 		})
 
 		rec := post(t, c, "no-ttl", loopRequest(t, "a", eventLoop()))
@@ -223,9 +222,10 @@ func TestLoopRejectsWaitingSteps(t *testing.T) {
 
 func TestLoopSubscribeInFSM(t *testing.T) {
 	c := newFSM(t, "fsm-sub", func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
-		return loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+		_, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 			Event: "github/pr.reviewed",
 		})
+		return err
 	})
 
 	rec := post(t, c, "fsm-sub", loopRequest(t, "a", eventLoop()))
@@ -312,28 +312,45 @@ func TestLoopArgumentChecks(t *testing.T) {
 		{
 			name: "empty subscribe id",
 			call: func(ctx context.Context) error {
-				return loop.Subscribe(ctx, "", loop.SubscribeOpts{
+				_, err := loop.Subscribe[any](ctx, "", loop.SubscribeOpts{
 					Event: "github/pr.reviewed",
 				})
+				return err
 			},
 			text: "loop.Subscribe requires a non-empty id",
 		},
 		{
 			name: "empty subscribe event",
 			call: func(ctx context.Context) error {
-				return loop.Subscribe(ctx, "pr", loop.SubscribeOpts{})
+				_, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{})
+				return err
 			},
 			text: "loop.Subscribe requires a non-empty event",
 		},
 		{
 			name: "negative subscribe ttl",
 			call: func(ctx context.Context) error {
-				return loop.Subscribe(ctx, "pr", loop.SubscribeOpts{
+				_, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
 					Event: "github/pr.reviewed",
 					TTL:   -time.Second,
 				})
+				return err
 			},
 			text: "loop.Subscribe requires a ttl of zero or above",
+		},
+		{
+			name: "zero batch limit",
+			call: func(ctx context.Context) error {
+				inbox, err := loop.Subscribe[any](ctx, "pr", loop.SubscribeOpts{
+					Event: "github/pr.reviewed",
+				})
+				if err != nil {
+					return err
+				}
+				_, err = inbox.Batch(ctx, 0)
+				return err
+			},
+			text: "inbox.Batch requires one limit above zero, or no limit",
 		},
 		{
 			name: "empty unsubscribe id",

@@ -30,6 +30,10 @@ const (
 	// OpenTTL is the default initial expiry for a loop record.
 	OpenTTL = 24 * time.Hour
 
+	// MaxSubscriptionTTL is the default longest ttl a loop subscription can
+	// have.  a run that subscribes with a longer ttl fails without retry.
+	MaxSubscriptionTTL = 30 * 24 * time.Hour
+
 	// ExpiredTTL is how long the kv entry of a record stays after its
 	// ExpiresAt.  the expiry item or the next run of the key deletes an
 	// expired record before then.  a record that neither deletes, for
@@ -62,15 +66,18 @@ const (
 	InputSubscription = "subscription"
 	InputWake         = "wake"
 	InputTick         = "tick"
+	InputExpired      = "expired"
 )
 
-// internal event names that start a tick run, a wake run, and an inbox run.
-// the event data contains the loop key and the loop id of the record, and
-// for a wake the wake id and for an inbox the inbox id.
+// internal event names that start a tick run, a wake run, an inbox run, and
+// the run after a subscription expired.  the event data contains the loop
+// key and the loop id of the record, and for a wake the wake id and for an
+// inbox or an expired subscription the inbox id.
 const (
-	EventTick  = "inngest/loop.tick"
-	EventWake  = "inngest/loop.wake"
-	EventInbox = "inngest/loop.inbox"
+	EventTick    = "inngest/loop.tick"
+	EventWake    = "inngest/loop.wake"
+	EventInbox   = "inngest/loop.inbox"
+	EventExpired = "inngest/loop.expired"
 )
 
 // Input names the loop instance a run belongs to and the input that
@@ -120,6 +127,17 @@ func NewInboxEvent(key LoopKey, inboxID string, loopID ulid.ULID) event.Event {
 	})
 }
 
+// NewExpiredEvent returns the event that starts a run for key after the
+// subscription with the given inbox id expired.  loopID is the LoopID of the
+// record that owned the subscription.
+func NewExpiredEvent(key LoopKey, inboxID string, loopID ulid.ULID) event.Event {
+	return newLoopEvent(EventExpired, map[string]any{
+		"key":     key,
+		"id":      inboxID,
+		"loop_id": loopID.String(),
+	})
+}
+
 func newLoopEvent(name string, data map[string]any) event.Event {
 	return event.Event{
 		ID:        ulid.MustNew(ulid.Now(), rand.Reader).String(),
@@ -139,7 +157,7 @@ func newLoopEvent(name string, data map[string]any) event.Event {
 func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) (Input, error) {
 	name, _ := evt["name"].(string)
 	switch name {
-	case EventTick, EventWake, EventInbox:
+	case EventTick, EventWake, EventInbox, EventExpired:
 	default:
 		key, err := EvaluateKey(ctx, loop.Key, evt)
 		if err != nil {
@@ -173,6 +191,9 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 	case EventInbox:
 		in.Kind = InputSubscription
 		idName = "inbox id"
+	case EventExpired:
+		in.Kind = InputExpired
+		idName = "inbox id"
 	default:
 		return in, nil
 	}
@@ -185,6 +206,8 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 
 var (
 	ErrNotFound = errors.New("loop: instance not found")
+	// ErrSnapshotNotFound means no inbox snapshot is saved for the run.
+	ErrSnapshotNotFound = errors.New("loop: inbox snapshot not found")
 	// ErrNoKey means the key expression evaluated to nil, false, or the
 	// empty string.  no run is created for the event.
 	ErrNoKey = errors.New("loop: key expression evaluated to no value")

@@ -12808,11 +12808,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04data\x18\x01 \x01(\v2\x14.api.v2.FeedbackDataR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"`\n" +
 	"\fFeedbackData\x12P\n" +
-	"\baccepted\x18\x01 \x01(\bB4\x92A12/True only after the support ticket was created.R\baccepted\"\xf3\x01\n" +
+	"\baccepted\x18\x01 \x01(\bB4\x92A12/True only after the support ticket was created.R\baccepted\"\xcd\x01\n" +
 	"\x13GetLoopInboxRequest\x123\n" +
 	"\x06run_id\x18\x01 \x01(\tB\x1c\x92A\x162\x14ULID of the loop run\xe0A\x02R\x05runId\x123\n" +
-	"\x05inbox\x18\x02 \x01(\tB\x1d\x92A\x172\x15Subscribed inbox name\xe0A\x02R\x05inbox\x12h\n" +
-	"\x05limit\x18\x03 \x01(\x05BM\x92AJ2HMaximum number of events to return, clamped to the run's saved watermarkH\x00R\x05limit\x88\x01\x01B\b\n" +
+	"\x05inbox\x18\x02 \x01(\tB\x1d\x92A\x172\x15Subscribed inbox name\xe0A\x02R\x05inbox\x12B\n" +
+	"\x05limit\x18\x03 \x01(\x05B'\x92A$2\"Maximum number of events to returnH\x00R\x05limit\x88\x01\x01B\b\n" +
 	"\x06_limit\"\xc9\x01\n" +
 	"\x0eLoopInboxEvent\x12\\\n" +
 	"\x02id\x18\x01 \x01(\tBL\x92AI2GInternal ULID of the event in the inbox, echoed back in LoopReturn.ReadR\x02id\x12Y\n" +
@@ -12896,7 +12896,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xfe\xae\x02\n" +
+	"\x04INFO\x10\x032\x96\xaf\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -13773,10 +13773,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\bFeedback\x12\x17Submit product feedback\x1a\xaf\x02Sends user-requested product feedback to Inngest support. Cloud only. Submit only feedback the user has asked to share; do not include credentials, secrets, or run payloads. Creates a support ticket, so retries may create duplicates. Requires feedback:write:create. No environment selection is required.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15feedback:write:create\x82\xd3\xe4\x93\x02\x0e:\x01*\"\t/feedback\x12\xc2\x02\n" +
-	"\fGetLoopInbox\x12\x1b.api.v2.GetLoopInboxRequest\x1a\x1c.api.v2.GetLoopInboxResponse\"\xf6\x01\x92A\xa8\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15feedback:write:create\x82\xd3\xe4\x93\x02\x0e:\x01*\"\t/feedback\x12\xda\x02\n" +
+	"\fGetLoopInbox\x12\x1b.api.v2.GetLoopInboxRequest\x1a\x1c.api.v2.GetLoopInboxResponse\"\x8e\x02\x92A\xc0\x01\n" +
 	"\tExecution\n" +
-	"\x04Beta\x12\x15Get loop inbox events\x1alFetches unread events from a loop inbox for a run, capped at the watermark saved on the run's first request.b\x10\n" +
+	"\x04Beta\x12\x15Get loop inbox events\x1a\x83\x01Fetches the unread events from a loop inbox for a run.  Only events that were in the inbox at the run's first request are returned.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
 	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x02/\x12-/execution/runs/{run_id}/loop/inboxes/{inbox}B\xfd\a\x92A\xc6\a\x12\x9b\x01\n" +

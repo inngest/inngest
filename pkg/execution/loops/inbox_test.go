@@ -526,7 +526,7 @@ func TestInboxSnapshot(t *testing.T) {
 	ev1, ev2, ev3 := ulid.Make(), ulid.Make(), ulid.Make()
 
 	_, err := s.LoadSnapshot(ctx, tenant, runID)
-	require.ErrorIs(t, err, ErrNotFound)
+	require.ErrorIs(t, err, ErrSnapshotNotFound)
 	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
 
 	first := InboxSnapshot{
@@ -559,6 +559,6 @@ func TestInboxSnapshot(t *testing.T) {
 
 	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
 	_, err = s.LoadSnapshot(ctx, tenant, runID)
-	require.ErrorIs(t, err, ErrNotFound)
+	require.ErrorIs(t, err, ErrSnapshotNotFound)
 	require.Empty(t, r.Keys())
 }

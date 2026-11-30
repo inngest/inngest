@@ -352,7 +352,7 @@ func TestLoopInboxRead(t *testing.T) {
 
 	// the LoopReturn handler deletes the snapshot of a run that completes.
 	_, err = h.e.loopInbox.LoadSnapshot(h.ctx, tenant, id.RunID)
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	require.ErrorIs(t, err, loops.ErrSnapshotNotFound)
 
 	// the commit removed the one event the run read.
 	h.requireOrders(t, loopID, 2, 3)
@@ -808,5 +808,5 @@ func TestLoopInboxSnapshotDeletedOnFailure(t *testing.T) {
 	}, d.inboxes[0])
 
 	_, err = h.e.loopInbox.LoadSnapshot(h.ctx, h.loopID("user-1").Tenant, id.RunID)
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	require.ErrorIs(t, err, loops.ErrSnapshotNotFound)
 }

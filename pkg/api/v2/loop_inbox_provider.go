@@ -61,7 +61,7 @@ func (p *stateLoopInboxProvider) GetLoopInbox(ctx context.Context, runID ulid.UL
 	id := md.Identifier
 	tenant := domain.NewTenant(id.AccountID, id.WorkspaceID)
 	snap, err := p.loopInbox.LoadSnapshot(ctx, tenant, runID)
-	if errors.Is(err, loops.ErrNotFound) {
+	if errors.Is(err, loops.ErrSnapshotNotFound) {
 		return []loops.InboxEvent{}, nil
 	}
 	if err != nil {

@@ -127,4 +127,7 @@ const (
 	LoopInputWake = fn.LoopInputWake
 	// LoopInputTick is a run started by the tick interval in LoopOpts.
 	LoopInputTick = fn.LoopInputTick
+	// LoopInputExpired is a run started after a subscription reached its
+	// ttl and was removed.  LoopCtx.ID is the subscription id.
+	LoopInputExpired = fn.LoopInputExpired
 )

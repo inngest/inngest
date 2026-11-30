@@ -476,8 +476,9 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			return loopInvalid("loop unsubscribe has no id")
 		}
 	}
+	maxTTL := e.loopMaxSubscriptionTTL(ctx, domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID))
 	for _, sub := range ret.Subscribe {
-		if err := validateLoopSubscribe(ctx, sub); err != nil {
+		if err := validateLoopSubscribe(ctx, sub, maxTTL); err != nil {
 			return err
 		}
 	}
@@ -1099,15 +1100,15 @@ func (e *executor) moveLoopExpire(ctx context.Context, md sv2.Metadata, id loops
 	return err
 }
 
-// loopTickOnFinalize enqueues the tick for a loop run that finishes as
-// failed or cancelled, so the instance keeps going, and deletes the inbox
-// snapshot of the run.  a completed run did both in the LoopReturn handler.  the function and the loop
-// record are loaded here, since the run stores nothing about the loop beyond
-// its semaphore.  the tick names the record by its LoopID.  a record that
-// is gone gets no tick, and a tick or a wake run of an ended instance
+// finalizeFailedLoopRun deletes the inbox snapshot of a loop run that
+// finishes as failed or cancelled, and enqueues the tick so the instance
+// keeps going.  a completed run did both in the LoopReturn handler.  the
+// function and the loop record are loaded here, since the run stores
+// nothing about the loop beyond its semaphore.  the tick names the record
+// by its LoopID.  a record that is gone gets no tick, and a tick or a wake run of an ended instance
 // enqueues no tick for a new instance of the same key.  the run is already
 // final, so an error is logged and not returned.
-func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, status enums.StepStatus, events []json.RawMessage) {
+func (e *executor) finalizeFailedLoopRun(ctx context.Context, md sv2.Metadata, status enums.StepStatus, events []json.RawMessage) {
 	if status != enums.StepStatusFailed && status != enums.StepStatusCancelled {
 		return
 	}
@@ -1251,7 +1252,7 @@ func (e *executor) loopInboxMeta(ctx context.Context, i *runInstance, tenant dom
 	if err == nil {
 		return sdkLoopInboxes(snap.Inboxes), nil
 	}
-	if !errors.Is(err, loops.ErrNotFound) {
+	if !errors.Is(err, loops.ErrSnapshotNotFound) {
 		return nil, fmt.Errorf("error loading loop inbox snapshot: %w", err)
 	}
 	// a run that already has completed steps and no snapshot had no
@@ -1308,8 +1309,22 @@ func sdkLoopInboxes(inboxes map[string][]ulid.ULID) map[string]driver.SDKLoopInb
 	return out
 }
 
-// validateLoopSubscribe checks one subscription of a LoopReturn.
-func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe) error {
+// loopMaxSubscriptionTTL returns the longest ttl of the tenant's loop
+// subscriptions.
+func (e *executor) loopMaxSubscriptionTTL(ctx context.Context, tenant domain.Tenant) time.Duration {
+	var ttl time.Duration
+	if e.loopSubscriptionMaxTTL != nil {
+		ttl = e.loopSubscriptionMaxTTL(ctx, tenant)
+	}
+	if ttl <= 0 {
+		return loops.MaxSubscriptionTTL
+	}
+	return ttl
+}
+
+// validateLoopSubscribe checks one subscription of a LoopReturn.  a ttl must
+// be above zero and no longer than maxTTL.
+func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe, maxTTL time.Duration) error {
 	if sub.ID == "" {
 		return loopInvalid("loop subscription has no id")
 	}
@@ -1317,7 +1332,13 @@ func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe) error {
 		return loopInvalid(fmt.Sprintf("loop subscription %q has no event", sub.ID))
 	}
 	if sub.TTL != "" {
-		return loopInvalid(fmt.Sprintf("loop subscription %q has a ttl, which is not supported yet", sub.ID))
+		ttl, err := str2duration.ParseDuration(sub.TTL)
+		if err != nil || ttl <= 0 {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has an invalid ttl %q", sub.ID, sub.TTL))
+		}
+		if ttl > maxTTL {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has a ttl of %s, the limit is %s", sub.ID, ttl, maxTTL))
+		}
 	}
 	if sub.If != "" {
 		err := expressions.Validate(ctx, expressions.DefaultRestrictiveValidationPolicy(), sub.If)
@@ -1365,7 +1386,10 @@ func (e *executor) checkLoopSubscriptionCount(ctx context.Context, tenant domain
 // earlier run made with the same event and expression is left as it is.  one
 // with a different event or expression removes the old pause, inbox, and index
 // entry first so the new subscription replaces it.  a retry of the same run
-// writes the same entry and pause again, which changes nothing.
+// writes the same entry and pause again, which changes nothing.  a
+// subscription with a ttl gets a pause that expires at the ttl and a
+// KindLoopSubscriptionExpire item that removes it then.  a subscription that
+// is left as it is keeps the expiry it was created with.
 func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, subs []state.LoopSubscribe) error {
 	if len(subs) == 0 {
 		return nil
@@ -1389,6 +1413,11 @@ func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id
 			If:    sub.If,
 		}
 		next.PauseID = loopInboxPauseID(loopID, md.ID.RunID, next)
+		// validateLoopSubscribe already checked the ttl.
+		var ttl time.Duration
+		if sub.TTL != "" {
+			ttl, _ = str2duration.ParseDuration(sub.TTL)
+		}
 		if prev, ok := byName[sub.ID]; ok {
 			same := prev.Event == next.Event && prev.If == next.If
 			if same && prev.PauseID != next.PauseID {
@@ -1430,6 +1459,9 @@ func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id
 		if sub.If != "" {
 			pause.Expression = &sub.If
 		}
+		if ttl > 0 {
+			pause.Expires = state.Time(now.Add(ttl))
+		}
 		idx := pauses.Index{
 			WorkspaceID: md.ID.Tenant.EnvID,
 			EventName:   sub.Event,
@@ -1440,8 +1472,62 @@ func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id
 		if err != nil && !errors.Is(err, state.ErrPauseAlreadyExists) {
 			return fmt.Errorf("error writing loop inbox pause %q: %w", sub.ID, err)
 		}
+		if ttl > 0 {
+			if err := e.enqueueLoopSubscriptionExpire(ctx, md, id, loopID, sub.ID, next.PauseID, now.Add(ttl)); err != nil {
+				return fmt.Errorf("error enqueueing loop subscription expiry %q: %w", sub.ID, err)
+			}
+		}
 	}
 	return nil
+}
+
+// enqueueLoopSubscriptionExpire puts the KindLoopSubscriptionExpire item of
+// one subscription on the function's partition, to run at the subscription's
+// ttl.  the job id contains the pause id, so each subscription of a name has
+// its own item and a retry of the same run keeps the item that is queued.
+func (e *executor) enqueueLoopSubscriptionExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, inboxID string, pauseID uuid.UUID, at time.Time) error {
+	jobID := loopJobID("expired", loopID, inboxID+":"+pauseID.String())
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopSubscriptionExpire, loops.InputExpired, inboxID)
+	payload := item.Payload.(queue.PayloadLoop)
+	payload.PauseID = pauseID
+	item.Payload = payload
+	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{
+		IdempotencyPeriod: &noLoopIdempotency,
+	})
+	if errors.Is(err, queue.ErrQueueItemExists) {
+		return nil
+	}
+	return err
+}
+
+// expireLoopSubscription removes the subscription of a
+// KindLoopSubscriptionExpire item the way inbox.End does, and reports whether
+// it removed one.  it removes nothing when the index has no subscription with
+// the item's name and pause id, which is the case after an unsubscribe, a
+// replace, or the cleanup of the instance.
+func (e *executor) expireLoopSubscription(ctx context.Context, item queue.Item) (bool, error) {
+	payload, ok := item.Payload.(queue.PayloadLoop)
+	if !ok {
+		return false, queue.NeverRetryError(fmt.Errorf("unexpected loop subscription expiry payload: %T", item.Payload))
+	}
+	if e.loopInbox == nil {
+		return false, queue.NeverRetryError(fmt.Errorf("executor has no loop inbox store"))
+	}
+	tenant := domain.NewTenant(item.Identifier.AccountID, item.Identifier.WorkspaceID)
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, payload.LoopID)
+	if err != nil {
+		return false, fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if sub.Name != payload.ID || sub.PauseID != payload.PauseID {
+			continue
+		}
+		if err := e.removeLoopInbox(ctx, tenant, payload.LoopID, sub); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // removeLoopInboxReads removes the events with the ids the run read.  a

@@ -276,6 +276,8 @@ func (s *Service) Run(ctx context.Context) error {
 			err = s.handleLoopInput(ctx, item)
 		case queue.KindLoopExpire:
 			err = s.handleLoopExpire(ctx, item)
+		case queue.KindLoopSubscriptionExpire:
+			err = s.handleLoopSubscriptionExpire(ctx, item)
 		default:
 			err = fmt.Errorf("unknown payload type: %T", item.Payload)
 		}
@@ -1161,10 +1163,11 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 	return err
 }
 
-// handleLoopInput starts one run for a tick, a wake, or an inbox item.  the
-// run's first event is the tick, wake, or inbox event, which carries the key,
-// the loop id of the loop record, and the wake id or the inbox id, so the
-// executor derives the input from it like any other run.  the event is published to the event stream
+// handleLoopInput starts one run for a tick, a wake, an inbox, or an expired
+// subscription item.  the run's first event is the tick, wake, inbox, or
+// expired event, which carries the key, the loop id of the loop record, and
+// the wake id or the inbox id, so the executor derives the input from it
+// like any other run.  the event is published to the event stream
 // the way a cron event is, so the dashboard shows it as the run's trigger.
 // an ended instance, a missing function, and a function that is no longer a
 // loop all drop the item.  an item whose loop id is not the loop id of the
@@ -1213,6 +1216,8 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 		evt = loops.NewWakeEvent(payload.Key, payload.ID, payload.LoopID)
 	case loops.InputSubscription:
 		evt = loops.NewInboxEvent(payload.Key, payload.ID, payload.LoopID)
+	case loops.InputExpired:
+		evt = loops.NewExpiredEvent(payload.Key, payload.ID, payload.LoopID)
 	default:
 		return queue.NeverRetryError(fmt.Errorf("unexpected loop input kind %q", payload.Kind))
 	}
@@ -1289,6 +1294,24 @@ func (s *Service) handleLoopExpire(ctx context.Context, item queue.Item) error {
 		return fmt.Errorf("executor %T cannot handle loop expiry items", s.exec)
 	}
 	return e.handleLoopExpire(ctx, item)
+}
+
+// handleLoopSubscriptionExpire removes a subscription at its ttl and then
+// starts one run with the expired input kind.  the removal comes first, so a
+// subscribe in that run creates a new subscription with a new ttl.  an item
+// whose subscription is already gone starts no run.  if the run fails to
+// schedule after the removal, the retry of the item finds no subscription
+// and starts no run.
+func (s *Service) handleLoopSubscriptionExpire(ctx context.Context, item queue.Item) error {
+	e, ok := s.exec.(*executor)
+	if !ok {
+		return fmt.Errorf("executor %T cannot handle loop subscription expiry items", s.exec)
+	}
+	removed, err := e.expireLoopSubscription(ctx, item)
+	if err != nil || !removed {
+		return err
+	}
+	return s.handleLoopInput(ctx, item)
 }
 
 // requeueLoopTick returns the error that makes the queue run the same tick

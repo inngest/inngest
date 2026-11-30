@@ -1290,6 +1290,11 @@ func invoke(
 		fCtx = step.SetTargetStepID(fCtx, *stepID)
 	}
 
+	var httpClient *http.Client
+	if cImpl, ok := client.(*apiClient); ok {
+		httpClient = cImpl.HTTPClient
+	}
+
 	// This must be a pointer so that it can be mutated from within function tools.
 	mgr := sdkrequest.NewManager(sdkrequest.Opts{
 		Fn:                 sf,
@@ -1300,6 +1305,7 @@ func invoke(
 		SigningKeyFallback: signingKeyFallback,
 		Mode:               sdkrequest.StepModeYield,
 		APIBaseURL:         apiBaseURL,
+		HTTPClient:         httpClient,
 	})
 	defer mgr.CloseCheckpointer()
 	fCtx = sdkrequest.SetManager(fCtx, mgr)

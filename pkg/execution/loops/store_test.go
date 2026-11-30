@@ -848,6 +848,24 @@ func TestInputFromEvent(t *testing.T) {
 			},
 			wantMsg: "has no inbox id",
 		},
+		{
+			name: "expired reads the key, the inbox id, and the loop id from data",
+			evt:  NewExpiredEvent("user-1", "orders", loopID).Map(),
+			want: Input{
+				Kind:   InputExpired,
+				Key:    "user-1",
+				ID:     "orders",
+				LoopID: loopID,
+			},
+		},
+		{
+			name: "expired without an id",
+			evt: map[string]any{
+				"name": EventExpired,
+				"data": map[string]any{"key": "user-1"},
+			},
+			wantMsg: "has no inbox id",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

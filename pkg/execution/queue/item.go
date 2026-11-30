@@ -614,7 +614,7 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
-	case KindLoopWake, KindLoopTick, KindLoopExpire, KindLoopInbox:
+	case KindLoopWake, KindLoopTick, KindLoopExpire, KindLoopInbox, KindLoopSubscriptionExpire:
 		p := &PayloadLoop{}
 		if err := json.Unmarshal(payload, p); err != nil {
 			return nil, err
@@ -683,6 +683,11 @@ type PayloadLoop struct {
 	// so a timer of an ended instance does not start a run on a new instance
 	// of the same key.  an item without it is dropped.
 	LoopID ulid.ULID `json:"loop_id"`
+	// PauseID is the pause id of the subscription a
+	// KindLoopSubscriptionExpire item was enqueued for.  the item does
+	// nothing when the subscription in the index has another pause id, so
+	// the item of a replaced subscription does not remove the new one.
+	PauseID uuid.UUID `json:"pause_id,omitempty"`
 }
 
 // PayloadPauseFunction represents the queue item payload for the internal system queue for

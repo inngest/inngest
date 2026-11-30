@@ -116,7 +116,7 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 		return rec
 	}
 
-	t.Run("returns events up to saved watermark in v2 envelope", func(t *testing.T) {
+	t.Run("returns saved events in v2 envelope", func(t *testing.T) {
 		rec := doGet("/execution/runs/" + runID.String() + "/loop/inboxes/orders")
 		require.Equal(t, http.StatusOK, rec.Code)
 		var got respEnvelope
@@ -128,7 +128,7 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 		require.Equal(t, ev2.ID.String(), got.Data[1].ID)
 	})
 
-	t.Run("respects limit query param below watermark", func(t *testing.T) {
+	t.Run("respects limit query param", func(t *testing.T) {
 		rec := doGet("/execution/runs/" + runID.String() + "/loop/inboxes/orders?limit=1")
 		require.Equal(t, http.StatusOK, rec.Code)
 		var got respEnvelope
@@ -137,7 +137,7 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 		require.Equal(t, ev1.ID.String(), got.Data[0].ID)
 	})
 
-	t.Run("clamps limit query param to watermark", func(t *testing.T) {
+	t.Run("limit above the saved events returns all saved events", func(t *testing.T) {
 		rec := doGet("/execution/runs/" + runID.String() + "/loop/inboxes/orders?limit=10")
 		require.Equal(t, http.StatusOK, rec.Code)
 		var got respEnvelope
