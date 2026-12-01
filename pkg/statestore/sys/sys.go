@@ -1,0 +1,194 @@
+// Package sys defines the minimal production runtime interfaces (Clock,
+// FileStore, OSFileStore, ResourceStats, PauseDeleteRecorder, and slab poison
+// helpers) shared by pkg/statestore/{engine,wal,cold,cluster} and
+// pkg/statestore/sim without dragging test dependencies (such as the stdlib
+// testing package) into production binaries.
+package sys
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/oklog/ulid/v2"
+)
+
+// PoisonPattern is the 4-byte marker (0xDEADBEEF) written into freed off-heap
+// slab chunks in debug/simulation builds to catch use-after-free reads.
+var PoisonPattern = [4]byte{0xDE, 0xAD, 0xBE, 0xEF}
+
+// PoisonFill overwrites b with PoisonPattern (0xDEADBEEF) to surface UAF reads.
+func PoisonFill(b []byte) {
+	for i := range b {
+		b[i] = PoisonPattern[i&3]
+	}
+}
+
+// IsPoisoned reports whether a non-empty slice matches PoisonPattern at every byte.
+func IsPoisoned(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for i := range b {
+		if b[i] != PoisonPattern[i&3] {
+			return false
+		}
+	}
+	return true
+}
+
+// Timer is a cancellable/resettable timer returned by Clock.
+type Timer interface {
+	Stop() bool
+	Reset(d time.Duration) bool
+}
+
+// Clock abstracts wall-clock and monotonic time so engine and cluster code run
+// identically under real wall time and single-threaded discrete-event simulation.
+type Clock interface {
+	// Now returns the current wall-clock time (may include skew in simulation).
+	Now() time.Time
+	// NowMS returns the current wall-clock time in Unix milliseconds.
+	NowMS() int64
+	// MonoNow returns a monotonically non-decreasing duration since process start.
+	MonoNow() time.Duration
+	// AfterFunc schedules fn to run after duration d on this clock.
+	AfterFunc(d time.Duration, fn func()) Timer
+}
+
+// RealClock is the production Clock implementation backed by the OS clock.
+type RealClock struct {
+	start time.Time
+}
+
+// NewRealClock constructs a RealClock anchored at the current monotonic instant.
+func NewRealClock() *RealClock {
+	return &RealClock{start: time.Now()}
+}
+
+func (c *RealClock) Now() time.Time        { return time.Now() }
+func (c *RealClock) NowMS() int64          { return time.Now().UnixMilli() }
+func (c *RealClock) MonoNow() time.Duration { return time.Since(c.start) }
+
+func (c *RealClock) AfterFunc(d time.Duration, fn func()) Timer {
+	return &realTimer{t: time.AfterFunc(d, fn)}
+}
+
+type realTimer struct{ t *time.Timer }
+
+func (rt *realTimer) Stop() bool                 { return rt.t.Stop() }
+func (rt *realTimer) Reset(d time.Duration) bool { return rt.t.Reset(d) }
+
+// File is the minimal random-access durable file interface shared by the
+// production OS implementation and fault-injecting simulation filesystems.
+type File interface {
+	Pread(p []byte, off int64) (int, error)
+	Pwrite(p []byte, off int64) (int, error)
+	Fdatasync() error
+	Truncate(size int64) error
+	Size() (int64, error)
+	Close() error
+}
+
+// FileStore abstracts directory-scoped file management for WAL segments,
+// checkpoints, Raft snapshots, and 4 MB O_DIRECT block files.
+type FileStore interface {
+	Open(name string) (File, error)
+	Remove(name string) error
+	Rename(oldName, newName string) error
+	List() ([]string, error)
+	SyncDir() error
+}
+
+// OSFileStore is the production FileStore backed by the real OS filesystem.
+type OSFileStore struct {
+	dir string
+}
+
+// NewOSFileStore creates dir if needed and returns an OSFileStore rooted there.
+func NewOSFileStore(dir string) (*OSFileStore, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	return &OSFileStore{dir: dir}, nil
+}
+
+func (s *OSFileStore) Open(name string) (File, error) {
+	f, err := os.OpenFile(filepath.Join(s.dir, name), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &osFile{f: f}, nil
+}
+
+func (s *OSFileStore) Remove(name string) error {
+	return os.Remove(filepath.Join(s.dir, name))
+}
+
+func (s *OSFileStore) Rename(oldName, newName string) error {
+	return os.Rename(filepath.Join(s.dir, oldName), filepath.Join(s.dir, newName))
+}
+
+func (s *OSFileStore) List() ([]string, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (s *OSFileStore) SyncDir() error {
+	d, err := os.Open(s.dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+type osFile struct{ f *os.File }
+
+func (o *osFile) Pread(p []byte, off int64) (int, error)  { return o.f.ReadAt(p, off) }
+func (o *osFile) Pwrite(p []byte, off int64) (int, error) { return o.f.WriteAt(p, off) }
+func (o *osFile) Fdatasync() error                        { return o.f.Sync() }
+func (o *osFile) Truncate(size int64) error               { return o.f.Truncate(size) }
+func (o *osFile) Close() error                            { return o.f.Close() }
+func (o *osFile) Size() (int64, error) {
+	st, err := o.f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
+// PauseDeleteRecorder observes pause deletions triggered by RunService.Delete
+// so conformance tests and production adapters handle cascading pause deletion.
+type PauseDeleteRecorder interface {
+	DeletePausesForRun(ctx context.Context, runID ulid.ULID, workspaceID uuid.UUID) error
+}
+
+// ResourceStats reports engine resource accounting for quiescence conservation
+// checks (0 leaked DRAM slabs, 0 leaked 4 MB NVMe blocks, 0 WAL pin leaks).
+type ResourceStats struct {
+	LiveRuns             int64
+	AllocatedHotChunks   int64
+	AllocatedColdBlocks  int64
+	AllocatedJumboBlocks int64
+	PinnedWALSegments    int64
+}
+
+// ConservationReporter is implemented by storage engines to expose exact
+// resource accounting for quiescence conservation checks.
+type ConservationReporter interface {
+	ResourceStats() ResourceStats
+}
