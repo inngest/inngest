@@ -2254,7 +2254,7 @@ func (w wrapper) GetTraceRun(ctx context.Context, id cqrs.TraceRunIdentifier) (*
 	}
 
 	trun := traceRunToCQRS(run)
-	if err := w.applySpanDetailsToTraceRuns(ctx, []*cqrs.TraceRun{trun}); err != nil {
+	if err := w.applySpanDetailsToTraceRuns(ctx, []*cqrs.TraceRun{trun}, false); err != nil {
 		return nil, err
 	}
 
@@ -2307,7 +2307,12 @@ type traceRunSpanDetail struct {
 	status  *enums.RunStatus
 }
 
-func (w wrapper) applySpanDetailsToTraceRuns(ctx context.Context, runs []*cqrs.TraceRun) error {
+// applySpanDetailsToTraceRuns enriches trace_runs rows with final span status
+// (and span end_time when preserveEndedAt is false or EndedAt is missing).
+// When preserveEndedAt is true, non-zero trace_runs.ended_at values are kept
+// intact so results remain ordered consistently with SQL ORDER BY ended_at and
+// pagination cursors.
+func (w wrapper) applySpanDetailsToTraceRuns(ctx context.Context, runs []*cqrs.TraceRun, preserveEndedAt bool) error {
 	runIDs := make([]string, 0, len(runs))
 	for _, run := range runs {
 		if run != nil && run.RunID != "" {
@@ -2330,7 +2335,7 @@ func (w wrapper) applySpanDetailsToTraceRuns(ctx context.Context, runs []*cqrs.T
 		if detail.status != nil {
 			run.Status = *detail.status
 		}
-		if detail.endedAt != nil {
+		if detail.endedAt != nil && (!preserveEndedAt || run.EndedAt.UnixMilli() <= 0) {
 			run.EndedAt = *detail.endedAt
 			run.Duration = run.EndedAt.Sub(run.StartedAt)
 		}
@@ -2895,7 +2900,7 @@ func (w wrapper) getTraceRunsFromTable(ctx context.Context, opt cqrs.GetTraceRun
 	}
 
 	if opt.Preview && canReadEndedAtFromTraceRuns(opt) {
-		if err := w.applySpanDetailsToTraceRuns(ctx, res); err != nil {
+		if err := w.applySpanDetailsToTraceRuns(ctx, res, true); err != nil {
 			return nil, err
 		}
 	}
