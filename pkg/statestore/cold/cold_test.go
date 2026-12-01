@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -62,6 +63,14 @@ func makeRunData(rng *sim.Rand, wallMS uint64, gen uint32, metaLen, deferLen, st
 		EventsBytes: rng.Bytes(eventsLen),
 		StackIDs:    stackIDs,
 		Steps:       steps,
+	}
+}
+
+// recycleFreed recycles the Jumbo blocks that flushed tombstones freed.
+func recycleFreed(t *testing.T, st *cold.Store) {
+	t.Helper()
+	if _, err := st.RecycleFreedBlocks(); err != nil {
+		t.Fatalf("RecycleFreedBlocks: %v", err)
 	}
 }
 
@@ -214,10 +223,10 @@ func TestColdLargeRunSpannedJumboSteps4MiBTo16MiB(t *testing.T) {
 	}
 
 	cases := []struct {
-		name           string
-		stepSizes      []int
-		eventsLen      int
-		wantMinJumbos  int64
+		name          string
+		stepSizes     []int
+		eventsLen     int
+		wantMinJumbos int64
 	}{
 		{
 			name:          "exact-4MiB-step-spans-2-jumbos",
@@ -292,7 +301,7 @@ func TestColdLargeRunSpannedJumboSteps4MiBTo16MiB(t *testing.T) {
 			}
 			updatedMeta := rng.Bytes(1600)
 			updatedDefers := rng.Bytes(12 << 10)
-			newLoc, err := st.AppendDelta(loc, 2, updatedMeta, updatedDefers, []cold.ColdStep{deltaStep})
+			newLoc, err := st.AppendDelta(loc, 2, updatedMeta, updatedDefers, []cold.ColdStep{deltaStep}, cold.Summary{})
 			if err != nil {
 				t.Fatalf("AppendDelta: %v", err)
 			}
@@ -329,6 +338,7 @@ func TestColdLargeRunSpannedJumboSteps4MiBTo16MiB(t *testing.T) {
 			if _, err := st.FlushTombstones(); err != nil {
 				t.Fatalf("FlushTombstones: %v", err)
 			}
+			recycleFreed(t, st)
 			if got := st.Stats().AllocatedJumboBlocks; got != 0 {
 				t.Fatalf("leaked Jumbo blocks after FlushTombstones: got %d, want 0", got)
 			}
@@ -389,7 +399,7 @@ func TestColdDeltaSegmentDefragAndZeroLeakedBlocks(t *testing.T) {
 			Flags:      uint16(i + 1),
 		}
 		meta := rng.Bytes(1400)
-		newLoc, err := st.AppendDelta(index[largeRun.RunID].loc, gen, meta, nil, []cold.ColdStep{step})
+		newLoc, err := st.AppendDelta(index[largeRun.RunID].loc, gen, meta, nil, []cold.ColdStep{step}, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta(%d): %v", i, err)
 		}
@@ -920,6 +930,9 @@ func TestColdCrashRecoverySealedUnsealedBitRotAndFsyncgate(t *testing.T) {
 
 		// Inject bit-rot into Page 1023 BlockTrailer -> Recover MUST detect ErrCorruptData.
 		fs.InjectBitRot(blkName, int64(cold.BlockSize-16), 0x80)
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close st: %v", err)
+		}
 		st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
 		if err != nil {
 			t.Fatalf("Open st2: %v", err)
@@ -1273,7 +1286,7 @@ func TestColdDefragDeltaSegmentConcurrentAppendDeltaAndClose(t *testing.T) {
 			ID:         stepID,
 			Data:       stepData,
 			StackIndex: uint16(i + 1),
-		}})
+		}}, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta(init %d): %v", i, err)
 		}
@@ -1397,7 +1410,7 @@ func TestColdDefragDeltaSegmentConcurrentAppendDeltaAndClose(t *testing.T) {
 					ID:         stepID,
 					Data:       stepData,
 					StackIndex: uint16(10 + i),
-				}})
+				}}, cold.Summary{})
 				st.UnpinBlocks(pinIDs)
 				if aErr != nil {
 					if errors.Is(aErr, cold.ErrStoreClosed) {
@@ -1753,7 +1766,7 @@ func TestColdAppendDeltaLargeCompactBatchAndReadStackStepInputs(t *testing.T) {
 	}
 
 	newMeta := rng.Bytes(1200)
-	newLoc, err := st.AppendDelta(loc, 2, newMeta, nil, newSteps)
+	newLoc, err := st.AppendDelta(loc, 2, newMeta, nil, newSteps, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta(>4.2 MiB compact batch): %v", err)
 	}
@@ -1833,6 +1846,7 @@ func TestColdDeleteRunStaleManifestLocDoesNotFreeLiveJumbos(t *testing.T) {
 	if _, err := st.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones(L1): %v", err)
 	}
+	recycleFreed(t, st)
 	if st.Stats().AllocatedJumboBlocks != 1 {
 		t.Fatalf("AllocatedJumboBlocks after DeleteRun(L1)+FlushTombstones = %d, want 1 (L2's Jumbo must survive)", st.Stats().AllocatedJumboBlocks)
 	}
@@ -1848,7 +1862,7 @@ func TestColdDeleteRunStaleManifestLocDoesNotFreeLiveJumbos(t *testing.T) {
 		ID:         "delta-step",
 		Data:       rng.Bytes(8192),
 		StackIndex: 1,
-	}})
+	}}, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta(L2 -> M2): %v", err)
 	}
@@ -1858,6 +1872,7 @@ func TestColdDeleteRunStaleManifestLocDoesNotFreeLiveJumbos(t *testing.T) {
 	if _, err := st.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones(stale L2): %v", err)
 	}
+	recycleFreed(t, st)
 	if st.Stats().AllocatedJumboBlocks != 1 {
 		t.Fatalf("AllocatedJumboBlocks after DeleteRun(stale L2)+FlushTombstones = %d, want 1", st.Stats().AllocatedJumboBlocks)
 	}
@@ -1920,7 +1935,7 @@ func TestColdSealedMaxWriteSeqSurvivesRecoverAndDeltaDefrag(t *testing.T) {
 		StackIndex: 1,
 		Flags:      3,
 	}
-	loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(1024), nil, []cold.ColdStep{deltaStep})
+	loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(1024), nil, []cold.ColdStep{deltaStep}, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta(gen=2): %v", err)
 	}
@@ -1939,7 +1954,7 @@ func TestColdSealedMaxWriteSeqSurvivesRecoverAndDeltaDefrag(t *testing.T) {
 		}
 	}
 	meta3 := rng.Bytes(1200)
-	loc3, err := st.AppendDelta(loc2, 3, meta3, nil, nil)
+	loc3, err := st.AppendDelta(loc2, 3, meta3, nil, nil, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta(gen=3): %v", err)
 	}
@@ -2079,6 +2094,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 		if _, err := st.FlushTombstones(); err != nil {
 			t.Fatalf("FlushTombstones: %v", err)
 		}
+		recycleFreed(t, st)
 		if got := st.Stats().AllocatedJumboBlocks; got != 0 {
 			t.Fatalf("AllocatedJumboBlocks = %d, want 0", got)
 		}
@@ -2117,7 +2133,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 			Relocate: func(runID ulid.ULID, gen uint32, oldLoc, newLoc cold.ColdLoc) bool {
 				relocatedNewLoc = newLoc
 				var aErr error
-				appendedLoc, aErr = st.AppendDelta(newLoc, gen+1, rng.Bytes(1024), nil, []cold.ColdStep{deltaStep})
+				appendedLoc, aErr = st.AppendDelta(newLoc, gen+1, rng.Bytes(1024), nil, []cold.ColdStep{deltaStep}, cold.Summary{})
 				if aErr != nil {
 					t.Errorf("AppendDelta(newLoc) inside Relocate: %v", aErr)
 				}
@@ -2147,6 +2163,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 		if _, err := st.FlushTombstones(); err != nil {
 			t.Fatalf("FlushTombstones: %v", err)
 		}
+		recycleFreed(t, st)
 		if got := st.Stats().AllocatedJumboBlocks; got != 0 {
 			t.Fatalf("AllocatedJumboBlocks = %d, want 0", got)
 		}
@@ -2180,7 +2197,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 
 		loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(1024), nil, []cold.ColdStep{{
 			ID: "delta-1", Data: rng.Bytes(8192), StackIndex: 1,
-		}})
+		}}, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta(gen=2): %v", err)
 		}
@@ -2195,7 +2212,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 				t.Fatalf("WriteRun(pad3-%d): %v", i, err)
 			}
 		}
-		loc3, err := st.AppendDelta(loc2, 3, rng.Bytes(1024), nil, nil)
+		loc3, err := st.AppendDelta(loc2, 3, rng.Bytes(1024), nil, nil, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta(gen=3): %v", err)
 		}
@@ -2230,6 +2247,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 		if _, err := st.FlushTombstones(); err != nil {
 			t.Fatalf("FlushTombstones: %v", err)
 		}
+		recycleFreed(t, st)
 		if got := st.Stats().AllocatedJumboBlocks; got != 0 {
 			t.Fatalf("AllocatedJumboBlocks = %d, want 0", got)
 		}
@@ -2267,7 +2285,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 
 		loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(1024), nil, []cold.ColdStep{{
 			ID: "delta-1", Data: rng.Bytes(8192), StackIndex: 1,
-		}})
+		}}, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta(gen=2): %v", err)
 		}
@@ -2282,7 +2300,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 				t.Fatalf("WriteRun(pad3-%d): %v", i, err)
 			}
 		}
-		loc3, err := st.AppendDelta(loc2, 3, rng.Bytes(1024), nil, nil)
+		loc3, err := st.AppendDelta(loc2, 3, rng.Bytes(1024), nil, nil, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta(gen=3): %v", err)
 		}
@@ -2304,7 +2322,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 				var aErr error
 				appendedLoc, aErr = st.AppendDelta(newLoc, gen+1, rng.Bytes(1024), nil, []cold.ColdStep{{
 					ID: "delta-2", Data: rng.Bytes(4096), StackIndex: 2,
-				}})
+				}}, cold.Summary{})
 				if aErr != nil {
 					t.Errorf("AppendDelta(newLoc) inside delta Relocate: %v", aErr)
 				}
@@ -2338,6 +2356,7 @@ func TestColdDefragRelocateConcurrentDeleteAndAppendDelta(t *testing.T) {
 		if _, err := st.FlushTombstones(); err != nil {
 			t.Fatalf("FlushTombstones: %v", err)
 		}
+		recycleFreed(t, st)
 		if got := st.Stats().AllocatedJumboBlocks; got != 0 {
 			t.Fatalf("AllocatedJumboBlocks = %d, want 0", got)
 		}
@@ -2447,7 +2466,10 @@ func TestColdRecoverTwoPageBlockBitRot(t *testing.T) {
 	})
 
 	t.Run("UncommittedAllZeroPage1StillResetsToFree", func(t *testing.T) {
-		_, fs, clk, _ := newTestEnv(t, 9712)
+		st, fs, clk, _ := newTestEnv(t, 9712)
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
 
 		// Simulate power loss during initStandardBlockLocked: 8 KiB file with
 		// corrupt Page 0 and all-zero Page 1.
@@ -3030,6 +3052,7 @@ func TestColdDeleteDefersJumboFreeUntilFlushTombstones(t *testing.T) {
 	if _, err := st2.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones: %v", err)
 	}
+	recycleFreed(t, st2)
 	if got := st2.Stats().AllocatedJumboBlocks; got != 0 {
 		t.Fatalf("AllocatedJumboBlocks after FlushTombstones = %d, want 0", got)
 	}
@@ -3078,7 +3101,7 @@ func TestColdAppendDeltaCompactsAt255Segments(t *testing.T) {
 			Flags:      uint16(i & 0xFF),
 		}
 		meta := rng.Bytes(512)
-		nextLoc, err := st.AppendDelta(curLoc, gen, meta, nil, []cold.ColdStep{step})
+		nextLoc, err := st.AppendDelta(curLoc, gen, meta, nil, []cold.ColdStep{step}, cold.Summary{})
 		if err != nil {
 			t.Fatalf("AppendDelta cycle %d (gen=%d) failed: %v", i, gen, err)
 		}
@@ -3143,10 +3166,12 @@ func (b *blockingFileStore) Open(name string) (sys.File, error) {
 	return &blockingFile{File: f, parent: b, name: name}, nil
 }
 
-func (b *blockingFileStore) Remove(name string) error              { return b.inner.Remove(name) }
-func (b *blockingFileStore) Rename(oldName, newName string) error  { return b.inner.Rename(oldName, newName) }
-func (b *blockingFileStore) List() ([]string, error)               { return b.inner.List() }
-func (b *blockingFileStore) SyncDir() error                        { return b.inner.SyncDir() }
+func (b *blockingFileStore) Remove(name string) error { return b.inner.Remove(name) }
+func (b *blockingFileStore) Rename(oldName, newName string) error {
+	return b.inner.Rename(oldName, newName)
+}
+func (b *blockingFileStore) List() ([]string, error) { return b.inner.List() }
+func (b *blockingFileStore) SyncDir() error          { return b.inner.SyncDir() }
 
 type blockingFile struct {
 	sys.File
@@ -3864,10 +3889,12 @@ func (w *interceptFileStore) Open(name string) (sys.File, error) {
 	}
 	return &interceptFile{inner: f, store: w}, nil
 }
-func (w *interceptFileStore) Remove(name string) error          { return w.inner.Remove(name) }
-func (w *interceptFileStore) Rename(oldName, newName string) error { return w.inner.Rename(oldName, newName) }
-func (w *interceptFileStore) List() ([]string, error)           { return w.inner.List() }
-func (w *interceptFileStore) SyncDir() error                    { return w.inner.SyncDir() }
+func (w *interceptFileStore) Remove(name string) error { return w.inner.Remove(name) }
+func (w *interceptFileStore) Rename(oldName, newName string) error {
+	return w.inner.Rename(oldName, newName)
+}
+func (w *interceptFileStore) List() ([]string, error) { return w.inner.List() }
+func (w *interceptFileStore) SyncDir() error          { return w.inner.SyncDir() }
 
 type interceptFile struct {
 	inner sys.File
@@ -3900,12 +3927,12 @@ func (f *interceptFile) Truncate(size int64) error {
 func (f *interceptFile) Size() (int64, error) { return f.inner.Size() }
 func (f *interceptFile) Close() error         { return f.inner.Close() }
 
-// TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration verifies Bug #11a:
-// When a newer RecManifest points to a stale/recycled delta block epoch while an
-// older valid RecManifest (sharing the same Jumbo block(s)) exists in another
-// sealed block, Recover() MUST fall back to the older valid RecManifest and
-// preserve its Jumbo blocks instead of losing the run and reclaiming its Jumbos!
-func TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration(t *testing.T) {
+// TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable verifies that
+// defrag does not drop a delta segment of a run that the caller reports as
+// gone while no durable tombstone deletes the run.  the newest Manifest still
+// references that delta, and dropping it makes Recover fail for the run.
+// once the tombstone is durable, defrag drops the delta and Recover succeeds.
+func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T) {
 	st, fs, clk, rng := newTestEnv(t, 85_001)
 
 	// 1. Write large run R (gen 1 -> Jumbo block + Manifest M1 in Block 2).
@@ -3928,7 +3955,7 @@ func TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration(t *testin
 	var fillerIDs []ulid.ULID
 	var fillerLocs []cold.ColdLoc
 	// Write 16 large normal runs (~240 KiB each, 60 pages -> 960 pages total),
-	// then top off with 1-page normal runs until cursor == 1022 (<= 140 entries
+	// then top off with normal runs until cursor == 1022 (<= 47 entries
 	// total, so footer stays at exact 1 page -> footerCursor == 1023).
 	var batch []*cold.ColdRunData
 	for i := 0; i < 16; i++ {
@@ -3945,7 +3972,12 @@ func TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration(t *testin
 	deltaBlockID := fillerLocs[0].BlockID()
 	curPage := int(fillerLocs[len(fillerLocs)-1].PageOff() + fillerLocs[len(fillerLocs)-1].PageCnt())
 	for curPage < 1022 {
-		filler := makeRunData(rng, uint64(clk.NowMS()+100+int64(curPage)), 1, 256, 0, 0, 256, []int{1024})
+		// fewer, larger fillers keep the footer at one page.
+		stepBytes := 1024
+		if 1022-curPage > 16 {
+			stepBytes = 28 << 10
+		}
+		filler := makeRunData(rng, uint64(clk.NowMS()+100+int64(curPage)), 1, 256, 0, 0, 256, []int{stepBytes})
 		floc, err := st.WriteRun(filler)
 		if err != nil {
 			t.Fatalf("WriteRun(top-off %d): %v", curPage, err)
@@ -3964,7 +3996,7 @@ func TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration(t *testin
 		Data:       rng.Bytes(1024),
 		StackIndex: 1,
 	}
-	loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(512), nil, []cold.ColdStep{newStep})
+	loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(512), nil, []cold.ColdStep{newStep}, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta: %v", err)
 	}
@@ -3975,10 +4007,7 @@ func TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration(t *testin
 		t.Fatalf("SealActiveBlock(M2): %v", err)
 	}
 
-	// 3. Delete all filler runs in deltaBlockID so deltaBlockID is sparse and eligible
-	// for defrag, then defrag deltaBlockID treating D1 as dead (simulating an aborted
-	// relocation where deltaBlockID gets recycled to epoch++ while M2 in another sealed
-	// block still points to deltaBlockID@oldEpoch!).
+	// 3. delete all filler runs in deltaBlockID so it is sparse and eligible.
 	for i, fid := range fillerIDs {
 		if _, _, err := st.DeleteRun(fid, 1, fillerLocs[i]); err != nil {
 			t.Fatalf("DeleteRun(filler %d): %v", i, err)
@@ -3988,58 +4017,87 @@ func TestColdRecoverFallsBackFromInvalidManifestToPriorValidGeneration(t *testin
 		t.Fatalf("FlushTombstones: %v", err)
 	}
 
-	// Pin Block M1 and Block M2 so DefragOneBlock specifically targets deltaBlockID.
-	if err := st.PinBlock(loc1.BlockID()); err != nil {
-		t.Fatalf("PinBlock(M1): %v", err)
-	}
-	if err := st.PinBlock(loc2.BlockID()); err != nil {
-		t.Fatalf("PinBlock(M2): %v", err)
-	}
-	defragRes, err := st.DefragOneBlock(cold.DefragCallbacks{
+	// the callbacks report every run as gone, as the engine does for a run
+	// whose delete is not durable yet.
+	goneCallbacks := cold.DefragCallbacks{
 		IsLive: func(ulid.ULID, uint32, cold.ColdLoc) bool { return false },
 		LookupCurrentLoc: func(ulid.ULID) (cold.ColdLoc, uint32, bool) {
 			return 0, 0, false
 		},
 		IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return false },
-	})
-	st.UnpinBlock(loc1.BlockID())
-	st.UnpinBlock(loc2.BlockID())
-	if err != nil {
-		t.Fatalf("DefragOneBlock(deltaBlock): %v", err)
 	}
-	if defragRes.BlockID != deltaBlockID {
-		t.Fatalf("defragged block %d, want deltaBlockID %d", defragRes.BlockID, deltaBlockID)
+	defragDeltaBlock := func(st *cold.Store) (cold.DefragResult, error) {
+		t.Helper()
+		// pin the M1 and M2 blocks so defrag picks deltaBlockID.
+		if err := st.PinBlock(loc1.BlockID()); err != nil {
+			t.Fatalf("PinBlock(M1): %v", err)
+		}
+		if err := st.PinBlock(loc2.BlockID()); err != nil {
+			t.Fatalf("PinBlock(M2): %v", err)
+		}
+		defer st.UnpinBlock(loc1.BlockID())
+		defer st.UnpinBlock(loc2.BlockID())
+		return st.DefragOneBlock(goneCallbacks)
+	}
+
+	// 4. no tombstone deletes R, so defrag keeps D1 and deltaBlockID.
+	if _, err := defragDeltaBlock(st); !errors.Is(err, cold.ErrDefragAborted) {
+		t.Fatalf("DefragOneBlock without a durable tombstone err = %v, want ErrDefragAborted", err)
+	}
+	if meta, ok := st.BlockMetaCopy(deltaBlockID); !ok || meta.State != cold.BlockSealed {
+		t.Fatalf("deltaBlockID meta = (%+v, %v), want BlockSealed", meta, ok)
 	}
 	_ = st.Close()
 
-	// 4. Reopen and Recover(): M2 (gen 2) references stale deltaBlockID@oldEpoch,
-	// while M1 (gen 1) in Block 2 still validly references Jumbo J1!
-	// Recover() MUST fall back to M1 (gen 1) and preserve J1 (OrphanJumboReclaimed == 0)!
 	st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
 	if err != nil {
 		t.Fatalf("Open after restart: %v", err)
 	}
 	defer func() { _ = st2.Close() }()
-
 	rec, err := st2.Recover()
 	if err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
-	if rec.OrphanJumboReclaimed != 0 {
-		t.Fatalf("OrphanJumboReclaimed = %d, want 0 (Jumbo belongs to valid fallback M1!)", rec.OrphanJumboReclaimed)
-	}
 	rr, ok := rec.LiveRuns[runGen1.RunID]
-	if !ok {
-		t.Fatalf("run %v was LOST instead of falling back from invalid M2 to valid M1!", runGen1.RunID)
-	}
-	if rr.Generation != 1 || !rr.IsManifest {
-		t.Fatalf("recovered run = %+v, want Generation=1 IsManifest=true", rr)
+	if !ok || rr.Generation != 2 || rr.Loc != loc2 {
+		t.Fatalf("recovered run = (%+v, %v), want generation 2 at %v", rr, ok, loc2)
 	}
 	got, err := st2.ReadRun(rr.Loc)
 	if err != nil {
-		t.Fatalf("ReadRun(fallback M1): %v", err)
+		t.Fatalf("ReadRun(M2): %v", err)
 	}
-	assertRunDataEqual(t, got, runGen1)
+	if len(got.Steps) != 2 || got.Steps[1].ID != newStep.ID || !bytes.Equal(got.Steps[1].Data, newStep.Data) {
+		t.Fatalf("delta step of M2 lost after aborted defrag: got %d steps", len(got.Steps))
+	}
+
+	// 5. a durable tombstone lets defrag drop D1, and R stays deleted.
+	if _, _, err := st2.DeleteRun(runGen1.RunID, 2, rr.Loc); err != nil {
+		t.Fatalf("DeleteRun(R): %v", err)
+	}
+	if _, err := st2.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones(R): %v", err)
+	}
+	res, err := defragDeltaBlock(st2)
+	if err != nil {
+		t.Fatalf("DefragOneBlock with a durable tombstone: %v", err)
+	}
+	if res.BlockID != deltaBlockID {
+		t.Fatalf("defragged block %d, want deltaBlockID %d", res.BlockID, deltaBlockID)
+	}
+	_ = st2.Close()
+
+	st3, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
+	if err != nil {
+		t.Fatalf("Open st3: %v", err)
+	}
+	defer func() { _ = st3.Close() }()
+	rec3, err := st3.Recover()
+	if err != nil {
+		t.Fatalf("Recover st3: %v", err)
+	}
+	if _, ok := rec3.LiveRuns[runGen1.RunID]; ok {
+		t.Fatalf("deleted run %v came back after defrag dropped its delta", runGen1.RunID)
+	}
 }
 
 // TestColdDefragCoalescedBatchAndOffLockReads verifies Fix #5:
@@ -4345,14 +4403,14 @@ func TestColdCompactRunBlockSetAndTombSetSemantics(t *testing.T) {
 	}
 
 	// Write gen 2 into Block 2 and gen 3 into Block 3 -> run spans 3 blocks!
-	loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(512), nil, nil)
+	loc2, err := st.AppendDelta(loc1, 2, rng.Bytes(512), nil, nil, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta(gen2): %v", err)
 	}
 	if err := st.SealActiveBlock(); err != nil {
 		t.Fatalf("SealActiveBlock(2): %v", err)
 	}
-	loc3, err := st.AppendDelta(loc2, 3, rng.Bytes(512), nil, nil)
+	loc3, err := st.AppendDelta(loc2, 3, rng.Bytes(512), nil, nil, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta(gen3): %v", err)
 	}
@@ -4429,18 +4487,22 @@ func (w *noSyncAfterWriteFS) Open(name string) (sys.File, error) {
 	}
 	return &noSyncAfterWriteFile{inner: f, store: w}, nil
 }
-func (w *noSyncAfterWriteFS) Remove(name string) error          { return w.inner.Remove(name) }
-func (w *noSyncAfterWriteFS) Rename(oldName, newName string) error { return w.inner.Rename(oldName, newName) }
-func (w *noSyncAfterWriteFS) List() ([]string, error)           { return w.inner.List() }
-func (w *noSyncAfterWriteFS) SyncDir() error                    { return w.inner.SyncDir() }
+func (w *noSyncAfterWriteFS) Remove(name string) error { return w.inner.Remove(name) }
+func (w *noSyncAfterWriteFS) Rename(oldName, newName string) error {
+	return w.inner.Rename(oldName, newName)
+}
+func (w *noSyncAfterWriteFS) List() ([]string, error) { return w.inner.List() }
+func (w *noSyncAfterWriteFS) SyncDir() error          { return w.inner.SyncDir() }
 
 type noSyncAfterWriteFile struct {
 	inner sys.File
 	store *noSyncAfterWriteFS
 }
 
-func (f *noSyncAfterWriteFile) Pread(p []byte, off int64) (int, error)  { return f.inner.Pread(p, off) }
-func (f *noSyncAfterWriteFile) Pwrite(p []byte, off int64) (int, error) { return f.inner.Pwrite(p, off) }
+func (f *noSyncAfterWriteFile) Pread(p []byte, off int64) (int, error) { return f.inner.Pread(p, off) }
+func (f *noSyncAfterWriteFile) Pwrite(p []byte, off int64) (int, error) {
+	return f.inner.Pwrite(p, off)
+}
 func (f *noSyncAfterWriteFile) Fdatasync() error {
 	if f.store.dropSyncs.Load() {
 		return nil
@@ -4636,10 +4698,12 @@ func (w *tornJumboInjectFS) Open(name string) (sys.File, error) {
 	}
 	return &tornJumboInjectFile{inner: f, store: w, isTarget: isTarget}, nil
 }
-func (w *tornJumboInjectFS) Remove(name string) error          { return w.inner.Remove(name) }
-func (w *tornJumboInjectFS) Rename(oldName, newName string) error { return w.inner.Rename(oldName, newName) }
-func (w *tornJumboInjectFS) List() ([]string, error)           { return w.inner.List() }
-func (w *tornJumboInjectFS) SyncDir() error                    { return w.inner.SyncDir() }
+func (w *tornJumboInjectFS) Remove(name string) error { return w.inner.Remove(name) }
+func (w *tornJumboInjectFS) Rename(oldName, newName string) error {
+	return w.inner.Rename(oldName, newName)
+}
+func (w *tornJumboInjectFS) List() ([]string, error) { return w.inner.List() }
+func (w *tornJumboInjectFS) SyncDir() error          { return w.inner.SyncDir() }
 
 type tornJumboInjectFile struct {
 	inner    sys.File
@@ -5023,7 +5087,12 @@ func TestColdDefragDoesNotDropInFlightAppendDeltaSegment(t *testing.T) {
 	deltaBlockID := fillerLocs[0].BlockID()
 	curPage := int(fillerLocs[len(fillerLocs)-1].PageOff() + fillerLocs[len(fillerLocs)-1].PageCnt())
 	for curPage < 1022 {
-		filler := makeRunData(rng, uint64(clk.NowMS()+100+int64(curPage)), 1, 256, 0, 0, 256, []int{1024})
+		// fewer, larger fillers keep the footer at one page.
+		stepBytes := 1024
+		if 1022-curPage > 16 {
+			stepBytes = 28 << 10
+		}
+		filler := makeRunData(rng, uint64(clk.NowMS()+100+int64(curPage)), 1, 256, 0, 0, 256, []int{stepBytes})
 		floc, err := st.WriteRun(filler)
 		if err != nil {
 			t.Fatalf("WriteRun(top-off %d): %v", curPage, err)
@@ -5042,7 +5111,7 @@ func TestColdDefragDoesNotDropInFlightAppendDeltaSegment(t *testing.T) {
 		StackIndex: 1,
 	}
 	updatedMeta := rng.Bytes(512)
-	loc2, err := st.AppendDelta(loc1, 2, updatedMeta, nil, []cold.ColdStep{newStep})
+	loc2, err := st.AppendDelta(loc1, 2, updatedMeta, nil, []cold.ColdStep{newStep}, cold.Summary{})
 	if err != nil {
 		t.Fatalf("AppendDelta: %v", err)
 	}
@@ -5140,10 +5209,12 @@ func (w *gatingPreadFS) Open(name string) (sys.File, error) {
 	}
 	return &gatingPreadFile{inner: f, store: w, name: name}, nil
 }
-func (w *gatingPreadFS) Remove(name string) error          { return w.inner.Remove(name) }
-func (w *gatingPreadFS) Rename(oldName, newName string) error { return w.inner.Rename(oldName, newName) }
-func (w *gatingPreadFS) List() ([]string, error)           { return w.inner.List() }
-func (w *gatingPreadFS) SyncDir() error                    { return w.inner.SyncDir() }
+func (w *gatingPreadFS) Remove(name string) error { return w.inner.Remove(name) }
+func (w *gatingPreadFS) Rename(oldName, newName string) error {
+	return w.inner.Rename(oldName, newName)
+}
+func (w *gatingPreadFS) List() ([]string, error) { return w.inner.List() }
+func (w *gatingPreadFS) SyncDir() error          { return w.inner.SyncDir() }
 
 type gatingPreadFile struct {
 	inner sys.File
@@ -5166,10 +5237,9 @@ func (f *gatingPreadFile) Truncate(size int64) error               { return f.in
 func (f *gatingPreadFile) Size() (int64, error)                    { return f.inner.Size() }
 func (f *gatingPreadFile) Close() error                            { return f.inner.Close() }
 
-// TestColdRecycleWaitDoesNotBlockUnrelatedReads verifies Finding #14:
-// Waiting for in-flight readers to unpin a recycling Jumbo or defragged block
-// in waitBlockReadUnpinned MUST NOT hold s.mu, so unrelated ReadMetadata calls
-// complete immediately while a 60 ms Jumbo Pread is paused.
+// TestColdRecycleWaitDoesNotBlockUnrelatedReads verifies that a paused reader
+// of a freed Jumbo blocks neither unrelated reads nor the tombstone flush, and
+// that RecycleFreedBlocks recycles the Jumbo only after the reader finishes.
 func TestColdRecycleWaitDoesNotBlockUnrelatedReads(t *testing.T) {
 	rng := sim.NewRand(95_001)
 	clk := sim.NewSimClock(time.Date(2026, 9, 5, 0, 0, 0, 0, time.UTC))
@@ -5233,33 +5303,24 @@ func TestColdRecycleWaitDoesNotBlockUnrelatedReads(t *testing.T) {
 	}()
 	<-gate.enteredCh
 
-	// Queue DeleteRun and start FlushTombstones in background; it will flush the
-	// tombstone, mark Jumbo recycling=true, and wait off s.mu in waitBlockReadUnpinned.
+	// the flush makes the tombstone durable and queues the pinned Jumbo.  it
+	// does not wait for the reader.
 	if _, _, err := st.DeleteRun(jumboRun.RunID, 2, jumboLoc); err != nil {
 		close(gate.releaseCh)
 		t.Fatalf("DeleteRun(jumbo): %v", err)
 	}
-	flushErrCh := make(chan error, 1)
-	go func() {
-		_, fErr := st.FlushTombstones()
-		flushErrCh <- fErr
-	}()
-
-	// Hold the Jumbo Pread paused for 60 ms while measuring unrelated ReadMetadata latency.
-	time.Sleep(10 * time.Millisecond) // allow FlushTombstones to reach waitBlockReadUnpinned
+	if _, err := st.FlushTombstones(); err != nil {
+		close(gate.releaseCh)
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+	if n, err := st.RecycleFreedBlocks(); err != nil || n != 0 {
+		close(gate.releaseCh)
+		t.Fatalf("RecycleFreedBlocks with the Jumbo pinned = (%d, %v), want (0, nil)", n, err)
+	}
 
 	start := time.Now()
 	meta, err := st.ReadMetadata(otherLoc)
 	elapsed := time.Since(start)
-
-	// Keep Jumbo Pread paused for the remainder of 60 ms to prove we did not wait for it.
-	select {
-	case fErr := <-flushErrCh:
-		close(gate.releaseCh)
-		t.Fatalf("FlushTombstones returned prematurely while Jumbo Pread was still pinned (err=%v)", fErr)
-	default:
-	}
-	time.Sleep(50 * time.Millisecond)
 	close(gate.releaseCh)
 
 	if err != nil {
@@ -5269,14 +5330,17 @@ func TestColdRecycleWaitDoesNotBlockUnrelatedReads(t *testing.T) {
 		t.Fatalf("unrelated ReadMetadata returned wrong bytes")
 	}
 	if elapsed >= 25*time.Millisecond {
-		t.Fatalf("unrelated ReadMetadata stalled for %v (want < 25ms while Jumbo recycle waited 60ms on readPins)", elapsed)
+		t.Fatalf("unrelated ReadMetadata stalled for %v (want < 25ms while a Jumbo reader is paused)", elapsed)
 	}
 
 	if rErr := <-readErrCh; rErr != nil {
 		t.Fatalf("Jumbo ReadRun: %v", rErr)
 	}
-	if fErr := <-flushErrCh; fErr != nil {
-		t.Fatalf("FlushTombstones: %v", fErr)
+	if got := st.Stats().AllocatedJumboBlocks; got != 1 {
+		t.Fatalf("AllocatedJumboBlocks before recycle = %d, want 1", got)
+	}
+	if n, err := st.RecycleFreedBlocks(); err != nil || n != 1 {
+		t.Fatalf("RecycleFreedBlocks after the reader finished = (%d, %v), want (1, nil)", n, err)
 	}
 	if got := st.Stats().AllocatedJumboBlocks; got != 0 {
 		t.Fatalf("AllocatedJumboBlocks after recycle = %d, want 0", got)
@@ -5384,7 +5448,1030 @@ func TestColdFlushTombstonesUpToAndSealActiveBlockUpTo(t *testing.T) {
 	if len(flushed2) != 1 || flushed2[0].RunID != r2Jumbo.RunID {
 		t.Fatalf("FlushTombstonesUpTo(25) = %+v, want [r2Jumbo]", flushed2)
 	}
+	recycleFreed(t, st2)
 	if got := st2.Stats().AllocatedJumboBlocks; got != 0 {
 		t.Fatalf("AllocatedJumboBlocks after UpTo(25) = %d, want 0", got)
 	}
+}
+
+// pauseFS pauses chosen Pread and Fdatasync calls so a test can keep a read
+// pin or a flush open at a known point.
+type pauseFS struct {
+	inner sys.FileStore
+	mu    sync.Mutex
+	reads map[string][]*pausePoint
+	syncs []*pausePoint
+	all   []*pausePoint
+}
+
+type pausePoint struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *pausePoint) Release() { p.once.Do(func() { close(p.release) }) }
+
+func newPauseFS(inner sys.FileStore) *pauseFS {
+	return &pauseFS{
+		inner: inner,
+		reads: make(map[string][]*pausePoint),
+	}
+}
+
+func (p *pauseFS) newPoint() *pausePoint {
+	pp := &pausePoint{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	p.all = append(p.all, pp)
+	return pp
+}
+
+// pauseNextRead pauses the next Pread on name until Release.
+func (p *pauseFS) pauseNextRead(name string) *pausePoint {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pp := p.newPoint()
+	p.reads[name] = append(p.reads[name], pp)
+	return pp
+}
+
+// pauseNextSync pauses the next Fdatasync on any file until Release.
+func (p *pauseFS) pauseNextSync() *pausePoint {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pp := p.newPoint()
+	p.syncs = append(p.syncs, pp)
+	return pp
+}
+
+// releaseAll releases every pause point so no goroutine stays blocked.
+func (p *pauseFS) releaseAll() {
+	p.mu.Lock()
+	all := append([]*pausePoint(nil), p.all...)
+	p.mu.Unlock()
+	for _, pp := range all {
+		pp.Release()
+	}
+}
+
+func (p *pauseFS) takeRead(name string) *pausePoint {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.reads[name]
+	if len(q) == 0 {
+		return nil
+	}
+	p.reads[name] = q[1:]
+	return q[0]
+}
+
+func (p *pauseFS) takeSync() *pausePoint {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.syncs) == 0 {
+		return nil
+	}
+	pp := p.syncs[0]
+	p.syncs = p.syncs[1:]
+	return pp
+}
+
+func (p *pauseFS) Open(name string) (sys.File, error) {
+	f, err := p.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &pauseFile{inner: f, fs: p, name: name}, nil
+}
+func (p *pauseFS) Remove(name string) error             { return p.inner.Remove(name) }
+func (p *pauseFS) Rename(oldName, newName string) error { return p.inner.Rename(oldName, newName) }
+func (p *pauseFS) List() ([]string, error)              { return p.inner.List() }
+func (p *pauseFS) SyncDir() error                       { return p.inner.SyncDir() }
+
+type pauseFile struct {
+	inner sys.File
+	fs    *pauseFS
+	name  string
+}
+
+func (f *pauseFile) Pread(b []byte, off int64) (int, error) {
+	if pp := f.fs.takeRead(f.name); pp != nil {
+		close(pp.entered)
+		<-pp.release
+	}
+	return f.inner.Pread(b, off)
+}
+func (f *pauseFile) Pwrite(b []byte, off int64) (int, error) { return f.inner.Pwrite(b, off) }
+func (f *pauseFile) Fdatasync() error {
+	if pp := f.fs.takeSync(); pp != nil {
+		close(pp.entered)
+		<-pp.release
+	}
+	return f.inner.Fdatasync()
+}
+func (f *pauseFile) Truncate(size int64) error { return f.inner.Truncate(size) }
+func (f *pauseFile) Size() (int64, error)      { return f.inner.Size() }
+func (f *pauseFile) Close() error              { return f.inner.Close() }
+
+// openPauseStore opens a store over a pauseFS.  cleanup releases every pause
+// point before Close, because Close waits for paused readers.
+func openPauseStore(t *testing.T, seed uint64, opts ...cold.Option) (*cold.Store, *pauseFS, *sim.SimFS, *sim.SimClock, *sim.Rand) {
+	t.Helper()
+	rng := sim.NewRand(seed)
+	clk := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	base := sim.NewSimFS(rng.Derive("disk"))
+	base.SetRequireAlignedIO(cold.PageSize)
+	pfs := newPauseFS(base)
+	allOpts := append([]cold.Option{cold.WithClock(clk), cold.WithSyncIO(true)}, opts...)
+	st, err := cold.Open(pfs, allOpts...)
+	if err != nil {
+		t.Fatalf("cold.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		pfs.releaseAll()
+		_ = st.Close()
+	})
+	return st, pfs, base, clk, rng
+}
+
+// finishWithin runs fn and fails the test when fn does not return within d.
+func finishWithin(t *testing.T, d time.Duration, what string, fn func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	case <-time.After(d):
+		t.Fatalf("%s did not finish within %v", what, d)
+	}
+}
+
+// jumboBlocksOf returns the IDs of the allocated Jumbo blocks that runID
+// wrote at gen.
+func jumboBlocksOf(st *cold.Store, runID ulid.ULID, gen uint32) []uint32 {
+	var ids []uint32
+	for id := uint32(1); id < 256; id++ {
+		m, ok := st.BlockMetaCopy(id)
+		if ok && m.State == cold.BlockJumbo && m.OwnerRunID == runID && m.OwnerGen == gen {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func blockFileName(id uint32) string { return fmt.Sprintf("blk-%06d.dat", id) }
+
+// fillActiveBlockTo writes normal runs until the active block cursor is at
+// page.  all the runs sit in one block.
+func fillActiveBlockTo(t *testing.T, st *cold.Store, rng *sim.Rand, clk *sim.SimClock, page int) ([]*cold.ColdRunData, []cold.ColdLoc) {
+	t.Helper()
+	var (
+		runs    []*cold.ColdRunData
+		locs    []cold.ColdLoc
+		blockID uint32
+		cur     int
+	)
+	write := func(stepBytes int) {
+		r := makeRunData(rng, uint64(clk.NowMS())+uint64(len(runs)+1), 1, 256, 0, 0, 256, []int{stepBytes})
+		loc, err := st.WriteRun(r)
+		if err != nil {
+			t.Fatalf("WriteRun(filler %d): %v", len(runs), err)
+		}
+		if blockID == 0 {
+			blockID = loc.BlockID()
+		} else if loc.BlockID() != blockID {
+			t.Fatalf("filler %d rolled from block %d to block %d", len(runs), blockID, loc.BlockID())
+		}
+		runs = append(runs, r)
+		locs = append(locs, loc)
+		cur = int(loc.PageOff() + loc.PageCnt())
+	}
+	write(1024)
+	for cur < page {
+		// fewer, larger fillers keep the footer at one page.
+		switch {
+		case page-cur > 64:
+			write(238 << 10)
+		case page-cur > 16:
+			write(28 << 10)
+		default:
+			write(1024)
+		}
+	}
+	if cur != page {
+		t.Fatalf("filled active block to page %d, want %d", cur, page)
+	}
+	return runs, locs
+}
+
+// writeTwoGenerationRun writes generation 1 as Manifest M1 with Jumbo J1, then
+// AppendDelta adds generation 2 with a large step in a new Jumbo J2.  it
+// closes the store and returns the generation 2 data and the J2 block ID.
+func writeTwoGenerationRun(t *testing.T, st *cold.Store, rng *sim.Rand, clk *sim.SimClock) (*cold.ColdRunData, uint32) {
+	t.Helper()
+	base := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 128, 128, 512, []int{300 << 10})
+	loc1, err := st.WriteRun(base)
+	if err != nil {
+		t.Fatalf("WriteRun(gen 1): %v", err)
+	}
+	step := cold.ColdStep{
+		ID:         "big-delta",
+		Data:       rng.Bytes(300 << 10),
+		StackIndex: 1,
+	}
+	meta2 := rng.Bytes(512)
+	if _, err := st.AppendDelta(loc1, 2, meta2, nil, []cold.ColdStep{step}, cold.Summary{}); err != nil {
+		t.Fatalf("AppendDelta(gen 2): %v", err)
+	}
+	j2 := jumboBlocksOf(st, base.RunID, 2)
+	if len(j2) != 1 {
+		t.Fatalf("generation 2 Jumbo blocks = %v, want exactly 1", j2)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	want := *base
+	want.Generation = 2
+	want.MetaBytes = meta2
+	want.Steps = append(append([]cold.ColdStep(nil), base.Steps...), step)
+	want.StackIDs = append(append([]string(nil), base.StackIDs...), step.ID)
+	return &want, j2[0]
+}
+
+func recoverFresh(t *testing.T, fs *sim.SimFS, clk *sim.SimClock, opts ...cold.Option) (*cold.Store, *cold.RecoveredState, error) {
+	t.Helper()
+	allOpts := append([]cold.Option{cold.WithClock(clk), cold.WithSyncIO(true)}, opts...)
+	st, err := cold.Open(fs, allOpts...)
+	if err != nil {
+		t.Fatalf("cold.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	rec, err := st.Recover()
+	if err != nil {
+		_ = st.Close()
+	}
+	return st, rec, err
+}
+
+// assertFailsClosed checks that err names the run and the bad block.
+func assertFailsClosed(t *testing.T, err error, runID ulid.ULID, blockID uint32) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("Recover returned nil, want an error for run %s", runID)
+	}
+	if !errors.Is(err, cold.ErrCorruptData) {
+		t.Fatalf("Recover error %v does not wrap ErrCorruptData", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, runID.String()) || !strings.Contains(msg, fmt.Sprintf("block %d", blockID)) {
+		t.Fatalf("Recover error %q does not name run %s and block %d", msg, runID, blockID)
+	}
+}
+
+// TestColdRecoverFailsClosedWhenNewestGenerationIsUnusable verifies that
+// Recover returns an error instead of restoring an older generation, or
+// dropping the run, when the newest generation references a bad Jumbo.  it
+// also verifies that Recover leaves the bad Jumbo on disk.
+func TestColdRecoverFailsClosedWhenNewestGenerationIsUnusable(t *testing.T) {
+	t.Run("BitRotInNewestJumbo", func(t *testing.T) {
+		st, fs, clk, rng := newTestEnv(t, 99_101)
+		want, j2 := writeTwoGenerationRun(t, st, rng, clk)
+
+		fs.InjectBitRot(blockFileName(j2), cold.PageSize+4096, 0x01)
+		_, _, err := recoverFresh(t, fs, clk)
+		assertFailsClosed(t, err, want.RunID, j2)
+
+		// J2 is still on disk, so the run recovers at generation 2 once the
+		// bad bytes are repaired.
+		fs.ClearBitRot(blockFileName(j2))
+		st3, rec, err := recoverFresh(t, fs, clk)
+		if err != nil {
+			t.Fatalf("Recover after repair: %v", err)
+		}
+		rr, ok := rec.LiveRuns[want.RunID]
+		if !ok || rr.Generation != 2 {
+			t.Fatalf("recovered run = (%+v, %v), want generation 2", rr, ok)
+		}
+		got, err := st3.ReadRun(rr.Loc)
+		if err != nil {
+			t.Fatalf("ReadRun after repair: %v", err)
+		}
+		assertRunDataEqual(t, got, want)
+	})
+
+	t.Run("MissingNewestJumboFile", func(t *testing.T) {
+		st, fs, clk, rng := newTestEnv(t, 99_102)
+		want, j2 := writeTwoGenerationRun(t, st, rng, clk)
+
+		if err := fs.Remove(blockFileName(j2)); err != nil {
+			t.Fatalf("Remove(J2): %v", err)
+		}
+		if err := fs.SyncDir(); err != nil {
+			t.Fatalf("SyncDir: %v", err)
+		}
+		_, _, err := recoverFresh(t, fs, clk)
+		assertFailsClosed(t, err, want.RunID, j2)
+	})
+
+	t.Run("MissingJumboOfSingleGenerationRun", func(t *testing.T) {
+		st, fs, clk, rng := newTestEnv(t, 99_103)
+		run := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 128, 128, 512, []int{300 << 10})
+		if _, err := st.WriteRun(run); err != nil {
+			t.Fatalf("WriteRun: %v", err)
+		}
+		j1 := jumboBlocksOf(st, run.RunID, 1)
+		if len(j1) != 1 {
+			t.Fatalf("Jumbo blocks = %v, want exactly 1", j1)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := fs.Remove(blockFileName(j1[0])); err != nil {
+			t.Fatalf("Remove(J1): %v", err)
+		}
+		if err := fs.SyncDir(); err != nil {
+			t.Fatalf("SyncDir: %v", err)
+		}
+		_, _, err := recoverFresh(t, fs, clk)
+		assertFailsClosed(t, err, run.RunID, j1[0])
+	})
+}
+
+// TestColdRecoverPicksValidCopyOfSameGeneration verifies that Recover uses a
+// valid copy of the newest generation when a newer copy of the same
+// generation is invalid.  an aborted delta relocation writes copies M2' of
+// Manifest M2 that reference the relocated delta D', and a later defrag drops
+// D' because the live M2 does not reference it.
+func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 99_201)
+
+	base := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 128, 128, 512, []int{300 << 10})
+	loc1, err := st.WriteRun(base)
+	if err != nil {
+		t.Fatalf("WriteRun(base): %v", err)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(M1): %v", err)
+	}
+
+	// D lands on page 1022 of block X, and M2 rolls into block Y.
+	fillersX, fillerLocsX := fillActiveBlockTo(t, st, rng, clk, 1022)
+	blockX := fillerLocsX[0].BlockID()
+	step := cold.ColdStep{
+		ID:         "small-delta",
+		Data:       rng.Bytes(1024),
+		StackIndex: 1,
+	}
+	meta2 := rng.Bytes(512)
+	loc2, err := st.AppendDelta(loc1, 2, meta2, nil, []cold.ColdStep{step}, cold.Summary{})
+	if err != nil {
+		t.Fatalf("AppendDelta: %v", err)
+	}
+	if loc2.BlockID() == blockX {
+		t.Fatalf("setup: M2 is in block X %d, want a new block", blockX)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(M2): %v", err)
+	}
+	want := *base
+	want.Generation = 2
+	want.MetaBytes = meta2
+	want.Steps = append(append([]cold.ColdStep(nil), base.Steps...), step)
+	want.StackIDs = append(append([]string(nil), base.StackIDs...), step.ID)
+
+	for i, r := range fillersX {
+		if _, _, err := st.DeleteRun(r.RunID, 2, fillerLocsX[i]); err != nil {
+			t.Fatalf("DeleteRun(filler X %d): %v", i, err)
+		}
+	}
+	if _, err := st.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones(X): %v", err)
+	}
+
+	// D' lands on page 1022 of block A1, so each M2' rolls into block A2.
+	fillersA1, fillerLocsA1 := fillActiveBlockTo(t, st, rng, clk, 1022)
+	blockA1 := fillerLocsA1[0].BlockID()
+
+	callbacks := cold.DefragCallbacks{
+		IsLive: func(runID ulid.ULID, _ uint32, loc cold.ColdLoc) bool {
+			return runID == base.RunID && loc == loc2
+		},
+		LookupCurrentLoc: func(runID ulid.ULID) (cold.ColdLoc, uint32, bool) {
+			if runID == base.RunID {
+				return loc2, 2, true
+			}
+			return 0, 0, false
+		},
+		Relocate:          func(ulid.ULID, uint32, cold.ColdLoc, cold.ColdLoc) bool { return false },
+		IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return true },
+	}
+	pin := func(ids ...uint32) func() {
+		for _, id := range ids {
+			if err := st.PinBlock(id); err != nil {
+				t.Fatalf("PinBlock(%d): %v", id, err)
+			}
+		}
+		return func() {
+			for _, id := range ids {
+				st.UnpinBlock(id)
+			}
+		}
+	}
+
+	unpin := pin(loc1.BlockID(), loc2.BlockID())
+	_, err = st.DefragOneBlock(callbacks)
+	unpin()
+	if !errors.Is(err, cold.ErrDefragAborted) {
+		t.Fatalf("DefragOneBlock(X) err = %v, want ErrDefragAborted", err)
+	}
+	if meta, ok := st.BlockMetaCopy(blockA1); !ok || meta.State != cold.BlockSealed {
+		t.Fatalf("block A1 meta = (%+v, %v), want BlockSealed after M2' rolled", meta, ok)
+	}
+
+	for i, r := range fillersA1 {
+		if _, _, err := st.DeleteRun(r.RunID, 2, fillerLocsA1[i]); err != nil {
+			t.Fatalf("DeleteRun(filler A1 %d): %v", i, err)
+		}
+	}
+	if _, err := st.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones(A1): %v", err)
+	}
+	unpin = pin(loc1.BlockID(), loc2.BlockID(), blockX)
+	res, err := st.DefragOneBlock(callbacks)
+	unpin()
+	if err != nil {
+		t.Fatalf("DefragOneBlock(A1): %v", err)
+	}
+	if res.BlockID != blockA1 {
+		t.Fatalf("defragged block %d, want A1 %d", res.BlockID, blockA1)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	st2, rec, err := recoverFresh(t, fs, clk)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	rr, ok := rec.LiveRuns[base.RunID]
+	if !ok || rr.Generation != 2 || rr.Loc != loc2 {
+		t.Fatalf("recovered run = (%+v, %v), want generation 2 at M2 %v", rr, ok, loc2)
+	}
+	if rec.OrphanJumboReclaimed != 0 {
+		t.Fatalf("OrphanJumboReclaimed = %d, want 0", rec.OrphanJumboReclaimed)
+	}
+	got, err := st2.ReadRun(rr.Loc)
+	if err != nil {
+		t.Fatalf("ReadRun(M2): %v", err)
+	}
+	assertRunDataEqual(t, got, &want)
+}
+
+// TestColdDurableLSNFencesEveryTombstoneFlush verifies that with
+// WithDurableLSN no flush path writes a tombstone whose WAL record is not
+// durable.  FlushTombstones, FlushTombstonesUpTo, SealActiveBlock and Close
+// keep it pending, and a crash then leaves the run intact.
+func TestColdDurableLSNFencesEveryTombstoneFlush(t *testing.T) {
+	var durable atomic.Uint64
+	durable.Store(10)
+	st, fs, clk, rng := newTestEnv(t, 99_301, cold.WithDurableLSN(durable.Load))
+
+	jumboRun := makeRunData(rng, uint64(clk.NowMS()), 1, 256, 0, 0, 128, []int{300 << 10})
+	normalRun := makeRunData(rng, uint64(clk.NowMS()+1), 1, 256, 0, 0, 128, []int{512})
+	jumboLoc, err := st.WriteRun(jumboRun)
+	if err != nil {
+		t.Fatalf("WriteRun(jumbo): %v", err)
+	}
+	normalLoc, err := st.WriteRun(normalRun)
+	if err != nil {
+		t.Fatalf("WriteRun(normal): %v", err)
+	}
+	if _, _, err := st.DeleteRunWithLSN(jumboRun.RunID, 2, jumboLoc, 20); err != nil {
+		t.Fatalf("DeleteRunWithLSN(jumbo): %v", err)
+	}
+	if _, _, err := st.DeleteRunWithLSN(normalRun.RunID, 2, normalLoc, 5); err != nil {
+		t.Fatalf("DeleteRunWithLSN(normal): %v", err)
+	}
+
+	flushed, err := st.FlushTombstones()
+	if err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+	if len(flushed) != 1 || flushed[0].RunID != normalRun.RunID {
+		t.Fatalf("FlushTombstones flushed %+v, want only the normal run", flushed)
+	}
+	if flushed, err := st.FlushTombstonesUpTo(100); err != nil || len(flushed) != 0 {
+		t.Fatalf("FlushTombstonesUpTo(100) = (%+v, %v), want nothing above durable LSN 10", flushed, err)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock: %v", err)
+	}
+	if got := st.PendingTombstones(); got != 1 {
+		t.Fatalf("PendingTombstones after flush and seal = %d, want 1", got)
+	}
+	recycleFreed(t, st)
+	if got := st.Stats().AllocatedJumboBlocks; got != 1 {
+		t.Fatalf("AllocatedJumboBlocks = %d, want 1 while its tombstone is pending", got)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fs.Crash(sim.PowerLossDropAll)
+
+	st2, rec, err := recoverFresh(t, fs, clk, cold.WithDurableLSN(durable.Load))
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if _, ok := rec.LiveRuns[normalRun.RunID]; ok {
+		t.Fatalf("normal run with durable LSN 5 was not deleted")
+	}
+	rr, ok := rec.LiveRuns[jumboRun.RunID]
+	if !ok {
+		t.Fatalf("Jumbo run was deleted although its WAL LSN 20 was not durable")
+	}
+	got, err := st2.ReadRun(rr.Loc)
+	if err != nil {
+		t.Fatalf("ReadRun(jumbo): %v", err)
+	}
+	assertRunDataEqual(t, got, jumboRun)
+
+	// raising the durable LSN lets the tombstone flush.
+	if _, _, err := st2.DeleteRunWithLSN(jumboRun.RunID, 2, rr.Loc, 20); err != nil {
+		t.Fatalf("DeleteRunWithLSN(jumbo) on st2: %v", err)
+	}
+	if flushed, err := st2.FlushTombstones(); err != nil || len(flushed) != 0 {
+		t.Fatalf("FlushTombstones at durable LSN 10 = (%+v, %v), want nothing", flushed, err)
+	}
+	durable.Store(20)
+	if flushed, err := st2.FlushTombstones(); err != nil || len(flushed) != 1 {
+		t.Fatalf("FlushTombstones at durable LSN 20 = (%+v, %v), want the Jumbo run", flushed, err)
+	}
+	recycleFreed(t, st2)
+	if got := st2.Stats().AllocatedJumboBlocks; got != 0 {
+		t.Fatalf("AllocatedJumboBlocks after flush and recycle = %d, want 0", got)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("Close st2: %v", err)
+	}
+	fs.Crash(sim.PowerLossDropAll)
+
+	_, rec3, err := recoverFresh(t, fs, clk)
+	if err != nil {
+		t.Fatalf("Recover st3: %v", err)
+	}
+	if len(rec3.LiveRuns) != 0 {
+		t.Fatalf("LiveRuns after durable deletes = %d, want 0", len(rec3.LiveRuns))
+	}
+}
+
+// TestColdTombstoneFlushDoesNotWaitForJumboRecycle verifies that freeing the
+// Jumbo blocks of deleted runs never delays a tombstone flush, a delete or a
+// write, even while a reader of one of those blocks is paused.  freed blocks
+// are reused only after RecycleFreedBlocks rewrites them, and a crash before
+// that leaves exact block accounting.
+func TestColdTombstoneFlushDoesNotWaitForJumboRecycle(t *testing.T) {
+	const timeout = 2 * time.Second
+
+	t.Run("PausedJumboReader", func(t *testing.T) {
+		st, pfs, _, clk, rng := openPauseStore(t, 99_401)
+
+		jumboRuns := make([]*cold.ColdRunData, 4)
+		jumboLocs := make([]cold.ColdLoc, 4)
+		freed := make(map[uint32]bool)
+		for i := range jumboRuns {
+			jumboRuns[i] = makeRunData(rng, uint64(clk.NowMS()+int64(i)), 1, 256, 0, 0, 128, []int{300 << 10})
+			loc, err := st.WriteRun(jumboRuns[i])
+			if err != nil {
+				t.Fatalf("WriteRun(jumbo %d): %v", i, err)
+			}
+			jumboLocs[i] = loc
+			for _, id := range jumboBlocksOf(st, jumboRuns[i].RunID, 1) {
+				freed[id] = true
+			}
+		}
+		normalRun := makeRunData(rng, uint64(clk.NowMS()+10), 1, 256, 0, 0, 128, []int{512})
+		normalLoc, err := st.WriteRun(normalRun)
+		if err != nil {
+			t.Fatalf("WriteRun(normal): %v", err)
+		}
+
+		// a reader of the first run pauses inside its Jumbo Pread.
+		pinned := jumboBlocksOf(st, jumboRuns[0].RunID, 1)[0]
+		pause := pfs.pauseNextRead(blockFileName(pinned))
+		readDone := make(chan error, 1)
+		go func() {
+			got, err := st.ReadRun(jumboLocs[0])
+			if err == nil && !bytes.Equal(got.Steps[0].Data, jumboRuns[0].Steps[0].Data) {
+				err = errors.New("Jumbo reader got wrong bytes")
+			}
+			readDone <- err
+		}()
+		<-pause.entered
+
+		for i, r := range jumboRuns {
+			if _, _, err := st.DeleteRun(r.RunID, 2, jumboLocs[i]); err != nil {
+				t.Fatalf("DeleteRun(jumbo %d): %v", i, err)
+			}
+		}
+		finishWithin(t, timeout, "FlushTombstones of 4 Jumbo runs", func() error {
+			_, err := st.FlushTombstones()
+			return err
+		})
+		finishWithin(t, timeout, "DeleteRun and FlushTombstones of a normal run", func() error {
+			if _, _, err := st.DeleteRun(normalRun.RunID, 2, normalLoc); err != nil {
+				return err
+			}
+			_, err := st.FlushTombstones()
+			return err
+		})
+		newRun := makeRunData(rng, uint64(clk.NowMS()+20), 1, 256, 0, 0, 128, []int{300 << 10})
+		finishWithin(t, timeout, "WriteRun of a new Jumbo run", func() error {
+			_, err := st.WriteRun(newRun)
+			return err
+		})
+		for _, id := range jumboBlocksOf(st, newRun.RunID, 1) {
+			if freed[id] {
+				t.Fatalf("new run reused Jumbo block %d before it was recycled", id)
+			}
+		}
+
+		n, err := st.RecycleFreedBlocks()
+		if err != nil || n != len(freed)-1 {
+			t.Fatalf("RecycleFreedBlocks with one reader paused = (%d, %v), want (%d, nil)", n, err, len(freed)-1)
+		}
+		if got := st.Stats().AllocatedJumboBlocks; got != 2 {
+			t.Fatalf("AllocatedJumboBlocks = %d, want 2 (the paused block and the new run)", got)
+		}
+
+		pause.Release()
+		if err := <-readDone; err != nil {
+			t.Fatalf("paused Jumbo ReadRun: %v", err)
+		}
+		if n, err := st.RecycleFreedBlocks(); err != nil || n != 1 {
+			t.Fatalf("RecycleFreedBlocks after the reader finished = (%d, %v), want (1, nil)", n, err)
+		}
+		if got := st.Stats().AllocatedJumboBlocks; got != 1 {
+			t.Fatalf("AllocatedJumboBlocks = %d, want 1 (the new run)", got)
+		}
+	})
+
+	t.Run("PausedDefragReader", func(t *testing.T) {
+		st, pfs, _, clk, rng := openPauseStore(t, 99_402)
+
+		runs := make([]*cold.ColdRunData, 8)
+		for i := range runs {
+			runs[i] = makeRunData(rng, uint64(clk.NowMS()+int64(i)), 1, 256, 0, 0, 128, []int{512})
+		}
+		locs, err := st.WriteRunsBatch(runs)
+		if err != nil {
+			t.Fatalf("WriteRunsBatch: %v", err)
+		}
+		if err := st.SealActiveBlock(); err != nil {
+			t.Fatalf("SealActiveBlock: %v", err)
+		}
+		target := locs[0].BlockID()
+		for i := 1; i < len(runs); i++ {
+			if _, _, err := st.DeleteRun(runs[i].RunID, 2, locs[i]); err != nil {
+				t.Fatalf("DeleteRun(%d): %v", i, err)
+			}
+		}
+		if _, err := st.FlushTombstones(); err != nil {
+			t.Fatalf("FlushTombstones: %v", err)
+		}
+
+		// defrag pauses on its first read of the target, then a reader pins
+		// the target and pauses too.
+		defragPause := pfs.pauseNextRead(blockFileName(target))
+		defragDone := make(chan error, 1)
+		go func() {
+			_, err := st.DefragOneBlock(cold.DefragCallbacks{
+				IsLive: func(runID ulid.ULID, _ uint32, _ cold.ColdLoc) bool {
+					return runID == runs[0].RunID
+				},
+				IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return false },
+			})
+			defragDone <- err
+		}()
+		<-defragPause.entered
+		readerPause := pfs.pauseNextRead(blockFileName(target))
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := st.ReadRun(locs[0])
+			readDone <- err
+		}()
+		<-readerPause.entered
+		defragPause.Release()
+
+		// the target refuses new pins with a plain ErrInvalidColdLoc once
+		// defrag marks it for recycling and starts to wait for the paused
+		// reader.  ErrBlockDefragging also wraps ErrInvalidColdLoc.
+		deadline := time.Now().Add(timeout)
+		for {
+			err := st.PinBlock(target)
+			if errors.Is(err, cold.ErrInvalidColdLoc) && !errors.Is(err, cold.ErrBlockDefragging) {
+				break
+			}
+			if err == nil {
+				t.Fatalf("PinBlock(target) succeeded during defrag")
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("defrag did not reach the recycle step: PinBlock err = %v", err)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		other := makeRunData(rng, uint64(clk.NowMS()+100), 1, 256, 0, 0, 128, []int{512})
+		finishWithin(t, timeout, "WriteRun while defrag waits for a reader", func() error {
+			loc, err := st.WriteRun(other)
+			if err != nil {
+				return err
+			}
+			if _, _, err := st.DeleteRun(other.RunID, 2, loc); err != nil {
+				return err
+			}
+			_, err = st.FlushTombstones()
+			return err
+		})
+
+		readerPause.Release()
+		if err := <-readDone; err != nil {
+			t.Fatalf("paused ReadRun: %v", err)
+		}
+		if err := <-defragDone; err != nil {
+			t.Fatalf("DefragOneBlock: %v", err)
+		}
+	})
+
+	t.Run("CrashBeforeRecycle", func(t *testing.T) {
+		st, fs, clk, rng := newTestEnv(t, 99_403)
+		var runs []*cold.ColdRunData
+		var jumbos int
+		for i := 0; i < 3; i++ {
+			r := makeRunData(rng, uint64(clk.NowMS()+int64(i)), 1, 256, 0, 0, 128, []int{300 << 10})
+			loc, err := st.WriteRun(r)
+			if err != nil {
+				t.Fatalf("WriteRun(%d): %v", i, err)
+			}
+			jumbos += len(jumboBlocksOf(st, r.RunID, 1))
+			if _, _, err := st.DeleteRun(r.RunID, 2, loc); err != nil {
+				t.Fatalf("DeleteRun(%d): %v", i, err)
+			}
+			runs = append(runs, r)
+		}
+		keep := makeRunData(rng, uint64(clk.NowMS()+10), 1, 256, 0, 0, 128, []int{300 << 10})
+		if _, err := st.WriteRun(keep); err != nil {
+			t.Fatalf("WriteRun(keep): %v", err)
+		}
+		if _, err := st.FlushTombstones(); err != nil {
+			t.Fatalf("FlushTombstones: %v", err)
+		}
+		if got := st.Stats().AllocatedJumboBlocks; got != int64(jumbos+1) {
+			t.Fatalf("AllocatedJumboBlocks before recycle = %d, want %d", got, jumbos+1)
+		}
+		fs.Crash(sim.PowerLossDropAll)
+
+		st2, rec, err := recoverFresh(t, fs, clk)
+		if err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		for _, r := range runs {
+			if _, ok := rec.LiveRuns[r.RunID]; ok {
+				t.Fatalf("deleted run %v came back", r.RunID)
+			}
+		}
+		if _, ok := rec.LiveRuns[keep.RunID]; !ok {
+			t.Fatalf("kept run is missing")
+		}
+		if rec.OrphanJumboReclaimed != jumbos {
+			t.Fatalf("OrphanJumboReclaimed = %d, want %d", rec.OrphanJumboReclaimed, jumbos)
+		}
+		stats := st2.Stats()
+		if stats.AllocatedJumboBlocks != 1 || stats.FreeBlocks != int64(jumbos) {
+			t.Fatalf("after Recover AllocatedJumboBlocks = %d FreeBlocks = %d, want 1 and %d",
+				stats.AllocatedJumboBlocks, stats.FreeBlocks, jumbos)
+		}
+	})
+}
+
+// TestColdFlushTombstonesCoalescesConcurrentCallers verifies group commit.
+// callers that wait behind a running flush skip their own Fdatasync when an
+// earlier flush already wrote every tombstone queued before they started, and
+// PendingTombstones leaves out the tombstones that a running flush writes.
+func TestColdFlushTombstonesCoalescesConcurrentCallers(t *testing.T) {
+	st, pfs, base, clk, rng := openPauseStore(t, 99_501)
+
+	const numRuns = 200
+	runs := make([]*cold.ColdRunData, numRuns)
+	for i := range runs {
+		runs[i] = makeRunData(rng, uint64(clk.NowMS()+int64(i)), 1, 128, 0, 0, 128, []int{256})
+	}
+	locs, err := st.WriteRunsBatch(runs)
+	if err != nil {
+		t.Fatalf("WriteRunsBatch: %v", err)
+	}
+	deleteRange := func(from, to int) {
+		for i := from; i < to; i++ {
+			if _, _, err := st.DeleteRun(runs[i].RunID, 2, locs[i]); err != nil {
+				t.Fatalf("DeleteRun(%d): %v", i, err)
+			}
+		}
+	}
+
+	const followers = 8
+	waiting := make(chan struct{}, followers+1)
+	st.SetFlushWaitHook(func() { waiting <- struct{}{} })
+
+	syncsBefore := base.Stats().FdatasyncCount
+	deleteRange(0, 100)
+	leaderPause := pfs.pauseNextSync()
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := st.FlushTombstones()
+		leaderDone <- err
+	}()
+	<-leaderPause.entered
+	if got := st.PendingTombstones(); got != 0 {
+		t.Fatalf("PendingTombstones during the flush of 100 = %d, want 0", got)
+	}
+	// the leader also runs the hook before it takes writeMu.
+	<-waiting
+
+	deleteRange(100, 120)
+	if got := st.PendingTombstones(); got != 20 {
+		t.Fatalf("PendingTombstones = %d, want 20", got)
+	}
+	followerPause := pfs.pauseNextSync()
+	var wg sync.WaitGroup
+	errs := make(chan error, followers)
+	for i := 0; i < followers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := st.FlushTombstones(); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	for i := 0; i < followers; i++ {
+		<-waiting
+	}
+
+	leaderPause.Release()
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader FlushTombstones: %v", err)
+	}
+	// one follower flushes the 20.  deletes that arrive during its flush are
+	// newer than every follower's request.
+	<-followerPause.entered
+	deleteRange(120, 140)
+	followerPause.Release()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("follower FlushTombstones: %v", err)
+	}
+
+	if got := base.Stats().FdatasyncCount - syncsBefore; got != 2 {
+		t.Fatalf("Fdatasync calls for 1 leader and %d followers = %d, want 2", followers, got)
+	}
+	if got := st.PendingTombstones(); got != 20 {
+		t.Fatalf("PendingTombstones after the followers = %d, want 20", got)
+	}
+	if flushed, err := st.FlushTombstones(); err != nil || len(flushed) != 20 {
+		t.Fatalf("final FlushTombstones = (%d entries, %v), want (20, nil)", len(flushed), err)
+	}
+}
+
+// TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone verifies that
+// DefragOneBlock does not drop a delta segment (created at gen 2) and recycle
+// its block when a stale durable tombstone (runID, 2) exists on disk while a
+// newer Manifest M3 (gen 3) referencing that delta has only a pending unfenced
+// DeleteRunWithLSN tombstone (runID, 3).
+func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 99_601, cold.WithDurableLSN(func() uint64 { return 50 }))
+
+	// M1 (gen 1) on block A.
+	base := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 128, 128, 512, []int{300 << 10})
+	loc1, err := st.WriteRun(base)
+	if err != nil {
+		t.Fatalf("WriteRun(M1): %v", err)
+	}
+	if !loc1.IsManifest() {
+		t.Fatalf("expected Manifest loc for M1, got %v", loc1)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(A): %v", err)
+	}
+
+	// Delta D2 (e.Generation == 2) + M2 (gen 2) on block B.
+	step2 := cold.ColdStep{
+		ID:         "delta-step-2",
+		Data:       rng.Bytes(2048),
+		StackIndex: 1,
+	}
+	meta2 := rng.Bytes(512)
+	loc2, err := st.AppendDelta(loc1, 2, meta2, nil, []cold.ColdStep{step2}, cold.Summary{})
+	if err != nil {
+		t.Fatalf("AppendDelta(M2): %v", err)
+	}
+	blockB := loc2.BlockID()
+	if blockB == loc1.BlockID() {
+		t.Fatalf("setup: expected M2/D2 on a new block, got block %d", blockB)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(B): %v", err)
+	}
+
+	// Delta D3 + M3 (gen 3) on block C, referencing D2 on block B.
+	step3 := cold.ColdStep{
+		ID:         "delta-step-3",
+		Data:       rng.Bytes(2048),
+		StackIndex: 2,
+	}
+	meta3 := rng.Bytes(512)
+	loc3, err := st.AppendDelta(loc2, 3, meta3, nil, []cold.ColdStep{step3}, cold.Summary{})
+	if err != nil {
+		t.Fatalf("AppendDelta(M3): %v", err)
+	}
+	if loc3.BlockID() == blockB {
+		t.Fatalf("setup: expected M3 on a new block, got block %d", loc3.BlockID())
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(C): %v", err)
+	}
+
+	want := *base
+	want.Generation = 3
+	want.MetaBytes = meta3
+	want.Steps = append(append([]cold.ColdStep(nil), base.Steps...), step2, step3)
+	want.StackIDs = append(append([]string(nil), base.StackIDs...), step2.ID, step3.ID)
+
+	// Persist a stale durable tombstone (runID, gen=2) with walLSN <= durable (50).
+	if _, _, err := st.DeleteRunWithLSN(base.RunID, 2, loc2, 10); err != nil {
+		t.Fatalf("DeleteRunWithLSN(stale gen 2): %v", err)
+	}
+	flushed, err := st.FlushTombstones()
+	if err != nil {
+		t.Fatalf("FlushTombstones(stale gen 2): %v", err)
+	}
+	if len(flushed) != 1 || flushed[0].RunID != base.RunID || flushed[0].Generation != 2 {
+		t.Fatalf("FlushTombstones(stale gen 2) = %+v, want single (runID, 2)", flushed)
+	}
+
+	// Delete M3 with walLSN=100 > durable (50), so (runID, 3) remains pending.
+	if _, _, err := st.DeleteRunWithLSN(base.RunID, 3, loc3, 100); err != nil {
+		t.Fatalf("DeleteRunWithLSN(M3): %v", err)
+	}
+	if flushed, err := st.FlushTombstones(); err != nil || len(flushed) != 0 {
+		t.Fatalf("FlushTombstones(M3 unfenced) = (%+v, %v), want nothing flushed", flushed, err)
+	}
+	if got := st.PendingTombstones(); got != 1 {
+		t.Fatalf("PendingTombstones = %d, want 1", got)
+	}
+
+	// Pin blocks A and C so DefragOneBlock specifically targets block B (holding D2).
+	if err := st.PinBlock(loc1.BlockID()); err != nil {
+		t.Fatalf("PinBlock(A): %v", err)
+	}
+	defer st.UnpinBlock(loc1.BlockID())
+	if err := st.PinBlock(loc3.BlockID()); err != nil {
+		t.Fatalf("PinBlock(C): %v", err)
+	}
+	defer st.UnpinBlock(loc3.BlockID())
+
+	callbacks := cold.DefragCallbacks{
+		IsLive:            func(ulid.ULID, uint32, cold.ColdLoc) bool { return false },
+		LookupCurrentLoc:  func(ulid.ULID) (cold.ColdLoc, uint32, bool) { return 0, 0, false },
+		Relocate:          func(ulid.ULID, uint32, cold.ColdLoc, cold.ColdLoc) bool { return false },
+		IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return true },
+	}
+	_, err = st.DefragOneBlock(callbacks)
+	if !errors.Is(err, cold.ErrDefragAborted) {
+		t.Fatalf("DefragOneBlock(B) err = %v, want ErrDefragAborted", err)
+	}
+	if meta, ok := st.BlockMetaCopy(blockB); !ok || meta.State != cold.BlockSealed {
+		t.Fatalf("block B meta = (%+v, %v), want BlockSealed", meta, ok)
+	}
+
+	// Crash without flushing tombstone (runID, 3); M3 must recover intact.
+	fs.Crash(sim.PowerLossDropAll)
+
+	st2, rec, err := recoverFresh(t, fs, clk)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	rr, ok := rec.LiveRuns[base.RunID]
+	if !ok || rr.Generation != 3 || rr.Loc != loc3 {
+		t.Fatalf("recovered run = (%+v, %v), want generation 3 at M3 %v", rr, ok, loc3)
+	}
+	got, err := st2.ReadRun(rr.Loc)
+	if err != nil {
+		t.Fatalf("ReadRun(M3): %v", err)
+	}
+	assertRunDataEqual(t, got, &want)
 }

@@ -44,6 +44,15 @@ const (
 	coldTombRecorded uint64 = 2
 )
 
+const (
+	// coldTombFlushInterval is the longest time a queued cold tombstone waits
+	// for the flusher after its WAL record is durable.
+	coldTombFlushInterval = 100 * time.Millisecond
+	// coldTombHardCap bounds the memory of queued cold tombstones.  a Delete or
+	// Migrate that queues one at the cap waits for a flusher pass.
+	coldTombHardCap = 32 * cold.MaxTombstonesPerPage
+)
+
 // --- Cold MetaBytes Codec (Page 0 fast path) ---
 
 type decodedColdMeta struct {
@@ -297,6 +306,132 @@ func indexFlagsFromColdMeta(cm *decodedColdMeta) uint8 {
 		f |= FlagHasInbox
 	}
 	return f
+}
+
+// coldSummary is the decoded cold.Summary of a cold run.  recovery builds the
+// RunIndexEntry and the live idempotency key of the run from it, so recovery
+// reads the block footers and not the metadata of every run.
+//
+// the cold.Summary layout is little endian.
+//
+//	[0..4)   StateSize
+//	[4..8)   LastTouchSec
+//	[8..12)  MetadataSize
+//	[12..14) StepCount
+//	[14..16) ReqVersion
+//	[16]     RunIndexEntry.Flags
+//	[17]     DeferCount
+//	[18]     PendingCount
+//	[19]     coldSummary* flags
+//	[20..24) StartedAtDelta
+//	[24..32) FlushedLSN
+//	[32..40) idempotency key expiry in unix ms
+//	[40..56) idempotency key digest
+type coldSummary struct {
+	stateSize       uint32
+	lastTouchSec    uint32
+	metadataSize    uint32
+	stepCount       uint16
+	reqVersion      uint16
+	flags           uint8
+	deferCount      uint8
+	pendingCount    uint8
+	startedAtDelta  uint32
+	flushedLSN      uint64
+	idemExpiresAtMS int64
+	idemKey         idemKey
+	hasIdem         bool
+	// readMeta marks a run that Migrate wrote.  more keys than the one in
+	// the summary can map to it, so recovery reads its metadata.
+	readMeta bool
+}
+
+// flags in byte 19 of cold.Summary.  a record without coldSummaryValid has no
+// summary, and recovery reads its metadata.
+const (
+	coldSummaryValid    uint8 = 1 << 0
+	coldSummaryReadMeta uint8 = 1 << 1
+	coldSummaryHasIdem  uint8 = 1 << 2
+)
+
+// newColdSummary returns the summary of the run that cm describes.
+// idemKeyStr and prevKeys are the keys in cm.MetaAux.
+func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, idemKeyStr string, prevKeys []string) coldSummary {
+	expMS := cm.IdemExpiresAtMS
+	if expMS <= 0 && cm.CreatedAtMS > 0 {
+		expMS = cm.CreatedAtMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+	}
+	sum := coldSummary{
+		stateSize:       cm.StateSize,
+		lastTouchSec:    cm.LastTouchSec,
+		metadataSize:    clampUint32Cache(cm.MetadataSize),
+		stepCount:       satUint16(cm.StepCount),
+		reqVersion:      clampInt16Cache(cm.RequestVersion),
+		flags:           indexFlagsFromColdMeta(cm),
+		deferCount:      satUint8(uint32(cm.DeferCount)),
+		pendingCount:    satUint8(uint32(cm.PendingCount)),
+		startedAtDelta:  startedAtDeltaSec(runID, cm.StartedAtMS, cm.HdrFlags&hdrFlagStartedAtSet != 0),
+		flushedLSN:      cm.FlushedLSN,
+		idemExpiresAtMS: expMS,
+		readMeta:        cm.HdrFlags&(hdrFlagMigrated|hdrFlagHasLiveImplicitIdem) != 0 || len(prevKeys) > 0,
+	}
+	if !sum.readMeta {
+		sum.hasIdem = true
+		sum.idemKey = idemKeyForRun(cm.AccountID, cm.FunctionID, runID, idemKeyStr)
+	}
+	return sum
+}
+
+func (sum *coldSummary) encode() cold.Summary {
+	var b cold.Summary
+	le := binary.LittleEndian
+	le.PutUint32(b[0:4], sum.stateSize)
+	le.PutUint32(b[4:8], sum.lastTouchSec)
+	le.PutUint32(b[8:12], sum.metadataSize)
+	le.PutUint16(b[12:14], sum.stepCount)
+	le.PutUint16(b[14:16], sum.reqVersion)
+	b[16] = sum.flags
+	b[17] = sum.deferCount
+	b[18] = sum.pendingCount
+	f := coldSummaryValid
+	if sum.readMeta {
+		f |= coldSummaryReadMeta
+	}
+	if sum.hasIdem {
+		f |= coldSummaryHasIdem
+	}
+	b[19] = f
+	le.PutUint32(b[20:24], sum.startedAtDelta)
+	le.PutUint64(b[24:32], sum.flushedLSN)
+	le.PutUint64(b[32:40], uint64(sum.idemExpiresAtMS))
+	copy(b[40:56], sum.idemKey[:])
+	return b
+}
+
+// decodeColdSummary returns false when the record has no summary.
+func decodeColdSummary(b *cold.Summary) (coldSummary, bool) {
+	f := b[19]
+	if f&coldSummaryValid == 0 {
+		return coldSummary{}, false
+	}
+	le := binary.LittleEndian
+	sum := coldSummary{
+		stateSize:       le.Uint32(b[0:4]),
+		lastTouchSec:    le.Uint32(b[4:8]),
+		metadataSize:    le.Uint32(b[8:12]),
+		stepCount:       le.Uint16(b[12:14]),
+		reqVersion:      le.Uint16(b[14:16]),
+		flags:           b[16],
+		deferCount:      b[17],
+		pendingCount:    b[18],
+		startedAtDelta:  le.Uint32(b[20:24]),
+		flushedLSN:      le.Uint64(b[24:32]),
+		idemExpiresAtMS: int64(le.Uint64(b[32:40])),
+		hasIdem:         f&coldSummaryHasIdem != 0,
+		readMeta:        f&coldSummaryReadMeta != 0,
+	}
+	copy(sum.idemKey[:], b[40:56])
+	return sum, true
 }
 
 func coldMetaToStateV2Metadata(cm *decodedColdMeta, stack []string, omitStackAndMetrics bool) (statev2.Metadata, error) {
@@ -705,7 +840,7 @@ func (e *Engine) buildColdRunDataLocked(
 		return nil, err
 	}
 
-	idemExpMS, err := extractIdemExpiresAtMSFromMetaAux(metaAux)
+	idemKeyStr, prevKeys, idemExpMS, err := extractMetaAuxIdem(metaAux)
 	if err != nil {
 		return nil, err
 	}
@@ -746,6 +881,7 @@ func (e *Engine) buildColdRunDataLocked(
 	if err != nil {
 		return nil, err
 	}
+	sum := newColdSummary(hdr.RunID, cm, idemKeyStr, prevKeys)
 	return &cold.ColdRunData{
 		RunID:       hdr.RunID,
 		Generation:  gen,
@@ -755,11 +891,13 @@ func (e *Engine) buildColdRunDataLocked(
 		EventsBytes: eventsBytes,
 		StackIDs:    stackIDs,
 		Steps:       steps,
+		Summary:     sum.encode(),
 	}, nil
 }
 
 type hotDeltaSnapshot struct {
 	coldMeta   *decodedColdMeta
+	summary    cold.Summary
 	deferBytes []byte
 	deltaStack []string
 	deltaSteps []cold.ColdStep
@@ -789,7 +927,7 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 		return nil, err
 	}
 
-	idemExpMS, err := extractIdemExpiresAtMSFromMetaAux(metaAux)
+	idemKeyStr, prevKeys, idemExpMS, err := extractMetaAuxIdem(metaAux)
 	if err != nil {
 		return nil, err
 	}
@@ -825,8 +963,10 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 		Pending:         pendingBytes,
 		Inbox:           inboxBytes,
 	}
+	sum := newColdSummary(hdr.RunID, cm, idemKeyStr, prevKeys)
 	return &hotDeltaSnapshot{
 		coldMeta:   cm,
+		summary:    sum.encode(),
 		deferBytes: deferBytes,
 		deltaStack: deltaStack,
 		deltaSteps: deltaSteps,
@@ -1006,6 +1146,7 @@ func (e *Engine) flushRunWithOpts(
 							updatedMeta,
 							deltaSnap.deferBytes,
 							deltaSnap.deltaSteps,
+							deltaSnap.summary,
 						)
 					}
 				}
@@ -1056,10 +1197,19 @@ func (e *Engine) flushRunWithOpts(
 
 const (
 	// coldFlushBatchMaxRuns and coldFlushBatchMaxBytes cap the number of hot
-	// runs and serialized bytes staged in memory for a single coalesced cold
-	// WriteRunsBatch + Fdatasync call (flushing early when either cap is hit).
-	coldFlushBatchMaxRuns  = 64
-	coldFlushBatchMaxBytes = 1 << 20
+	// runs and serialized bytes staged in memory for a single flush wave
+	// (amortizing one e.wal.Flush() per wave).
+	coldFlushBatchMaxRuns  = 1024
+	coldFlushBatchMaxBytes = 16 << 20
+
+	// coldWriteSubChunkMaxRuns and coldWriteSubChunkMaxBytes bound each cold
+	// WriteRunsBatch call within a wave so cold.writeMu and TierFlushing are
+	// released every <= 2 MiB (1-2 Fdatasyncs; 256 4 KiB runs = 1 MiB matches
+	// cold.WriteRunsBatch's internal 1 MiB coalescing window with zero extra
+	// Fdatasyncs) instead of stalling concurrent Delete, SaveStep, tombstone
+	// flushes, and DefragStep across an entire 16 MiB wave.
+	coldWriteSubChunkMaxRuns  = 256
+	coldWriteSubChunkMaxBytes = 2 << 20
 )
 
 func estColdRunBytes(d *cold.ColdRunData) int {
@@ -1070,10 +1220,11 @@ func estColdRunBytes(d *cold.ColdRunData) int {
 	return n
 }
 
-// flushRunsBatch flushes candidate runs in bounded coalesced batches (up to
+// flushRunsBatch flushes candidate runs in bounded coalesced waves (up to
 // coldFlushBatchMaxRuns runs or coldFlushBatchMaxBytes serialized bytes per
-// Fdatasync). When stopUnderBytes > 0, flushing stops as soon as allocated slab
-// DRAM drops to or below stopUnderBytes.
+// WAL flush, split into <= 2 MiB cold WriteRunsBatch sub-chunks). When
+// stopUnderBytes > 0, flushing stops as soon as allocated slab DRAM drops to
+// or below stopUnderBytes.
 func (e *Engine) flushRunsBatch(
 	candidates []ulid.ULID,
 	checkAge bool,
@@ -1081,31 +1232,24 @@ func (e *Engine) flushRunsBatch(
 	stopUnderBytes int64,
 ) (int, error) {
 	type stagedItem struct {
-		runID ulid.ULID
-		hint  uint32
-		gen   uint32
-		data  *cold.ColdRunData
+		runID    ulid.ULID
+		hint     uint32
+		gen      uint32
+		estBytes int
+		data     *cold.ColdRunData
 	}
 
 	batch := make([]stagedItem, 0, min(len(candidates), coldFlushBatchMaxRuns))
 	datas := make([]*cold.ColdRunData, 0, min(len(candidates), coldFlushBatchMaxRuns))
 	batchBytes := 0
 	flushed := 0
+	// runs with a cold base flush one at a time through AppendDelta, which
+	// has no batch form.  they flush after the hot runs, so they do not split
+	// the hot batches into more Fdatasyncs.
+	var deltaRuns []ulid.ULID
 
-	flushChunk := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		var writeErr error
-		if e.wal != nil {
-			writeErr = e.wal.Flush()
-		}
-		var locs []cold.ColdLoc
-		if writeErr == nil {
-			locs, writeErr = e.cold.WriteRunsBatch(datas)
-		}
-
-		for i, item := range batch {
+	commitRange := func(items []stagedItem, locs []cold.ColdLoc) error {
+		for i, item := range items {
 			var loc cold.ColdLoc
 			if i < len(locs) {
 				loc = locs[i]
@@ -1113,9 +1257,6 @@ func (e *Engine) flushRunsBatch(
 			sp, bi, ok := e.index.tryLockSprig(item.runID)
 			if !ok {
 				e.notifyFlushDone()
-				batch = batch[:0]
-				datas = datas[:0]
-				batchBytes = 0
 				return ErrEngineClosed
 			}
 			slot, ent, found := sp.findLocked(bi, item.runID)
@@ -1137,14 +1278,56 @@ func (e *Engine) flushRunsBatch(
 				freeRunChunks(e.alloc, oldHotHandle, item.hint)
 			}
 		}
-
-		clear(batch)
-		clear(datas)
-		batch = batch[:0]
-		datas = datas[:0]
-		batchBytes = 0
 		e.notifyFlushDone()
-		return writeErr
+		return nil
+	}
+
+	flushChunk := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		defer func() {
+			clear(batch)
+			clear(datas)
+			batch = batch[:0]
+			datas = datas[:0]
+			batchBytes = 0
+		}()
+
+		if e.wal != nil {
+			if err := e.wal.Flush(); err != nil {
+				if cErr := commitRange(batch, nil); cErr != nil {
+					return cErr
+				}
+				return err
+			}
+		}
+
+		for start := 0; start < len(batch); {
+			end := start
+			subBytes := 0
+			for end < len(batch) {
+				if end > start && (end-start >= coldWriteSubChunkMaxRuns || subBytes+batch[end].estBytes > coldWriteSubChunkMaxBytes) {
+					break
+				}
+				subBytes += batch[end].estBytes
+				end++
+			}
+			locs, writeErr := e.cold.WriteRunsBatch(datas[start:end])
+			if cErr := commitRange(batch[start:end], locs); cErr != nil {
+				return cErr
+			}
+			if writeErr != nil {
+				if end < len(batch) {
+					if cErr := commitRange(batch[end:], nil); cErr != nil {
+						return cErr
+					}
+				}
+				return writeErr
+			}
+			start = end
+		}
+		return nil
 	}
 
 	for _, runID := range candidates {
@@ -1171,22 +1354,7 @@ func (e *Engine) flushRunsBatch(
 
 		if ent.TierState == TierColdWithHotDelta {
 			sp.mu.Unlock()
-			if err := flushChunk(); err != nil {
-				return flushed, err
-			}
-			if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
-				break
-			}
-			didFlush, err := e.flushRunWithOpts(runID, hint, checkAge, e.nowSec(), minAgeSec)
-			if err != nil {
-				if statev2.IsRunNotFound(err) {
-					continue
-				}
-				return flushed, err
-			}
-			if didFlush {
-				flushed++
-			}
+			deltaRuns = append(deltaRuns, runID)
 			continue
 		}
 
@@ -1218,14 +1386,16 @@ func (e *Engine) flushRunsBatch(
 		ent.TierState = TierFlushing
 		sp.mu.Unlock()
 
+		estBytes := estColdRunBytes(runData)
 		batch = append(batch, stagedItem{
-			runID: runID,
-			hint:  hint,
-			gen:   gen,
-			data:  runData,
+			runID:    runID,
+			hint:     hint,
+			gen:      gen,
+			estBytes: estBytes,
+			data:     runData,
 		})
 		datas = append(datas, runData)
-		batchBytes += estColdRunBytes(runData)
+		batchBytes += estBytes
 
 		if len(batch) >= coldFlushBatchMaxRuns || batchBytes >= coldFlushBatchMaxBytes {
 			if err := flushChunk(); err != nil {
@@ -1239,6 +1409,21 @@ func (e *Engine) flushRunsBatch(
 
 	if err := flushChunk(); err != nil {
 		return flushed, err
+	}
+	for _, runID := range deltaRuns {
+		if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
+			break
+		}
+		didFlush, err := e.flushRunWithOpts(runID, uint32(e.index.SprigFor(runID)), checkAge, e.nowSec(), minAgeSec)
+		if err != nil {
+			if statev2.IsRunNotFound(err) {
+				continue
+			}
+			return flushed, err
+		}
+		if didFlush {
+			flushed++
+		}
 	}
 	return flushed, nil
 }
@@ -1853,14 +2038,13 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 			if len(cst.slots) > 0 {
 				if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
 					cur := &cst.slots[slot]
-					if cur.occupied &&
-						cur.keyDigest == cand.Key &&
-						cur.token == cand.Token &&
-						cur.expiresAtMS == cand.ExpiresAtMS {
-						if cur.released {
-							cst.freeSlotLocked(slot)
-						} else {
+					if cur.occupied && cur.keyDigest == cand.Key {
+						cur.overridePending = false
+						if cur.token == cand.Token && cur.expiresAtMS == cand.ExpiresAtMS {
 							cur.spilling = false
+						}
+						if cur.released && !cur.spilling {
+							cst.freeSlotLocked(slot)
 						}
 					}
 				}
@@ -1890,6 +2074,12 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 					cst.mu.Unlock()
 					continue
 				}
+				if cur.occupied && cur.keyDigest == cand.Key && (cur.released || cur.token != cand.Token) {
+					cur.overridePending = true
+					if cur.token == cand.Token {
+						cur.spilling = false
+					}
+				}
 			}
 		}
 		cst.mu.Unlock()
@@ -1912,7 +2102,8 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 				if len(cst.slots) > 0 {
 					if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
 						cur := &cst.slots[slot]
-						if cur.occupied && cur.token == ov.Token && cur.released {
+						if cur.occupied && cur.keyDigest == ov.Key {
+							cur.overridePending = false
 							cur.spilling = false
 						}
 					}
@@ -1927,11 +2118,14 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 			if len(cst.slots) > 0 {
 				if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
 					cur := &cst.slots[slot]
-					if cur.occupied && cur.token == ov.Token && cur.released {
-						cst.freeSlotLocked(slot)
-						removed++
-						if cst == trackStripe {
-							removedInTrack++
+					if cur.occupied && cur.keyDigest == ov.Key {
+						cur.overridePending = false
+						if cur.released && !cur.spilling {
+							cst.freeSlotLocked(slot)
+							removed++
+							if cst == trackStripe {
+								removedInTrack++
+							}
 						}
 					}
 				}
@@ -1958,6 +2152,22 @@ func (e *Engine) restoreIdemWithSpill(ik idemKey, runID ulid.ULID, isTombstone b
 			return err
 		}
 	}
+}
+
+// restoreDeleteTombstoneWithSpill writes a tombstone recorded in RecDeleteRun.
+// the live Delete wrote it only where the key was free or already pointed at
+// runID, so an entry of another run found here is replaced.  without that the
+// key points at a different run after recovery than before the crash.
+func (e *Engine) restoreDeleteTombstoneWithSpill(ik idemKey, runID ulid.ULID, expiresAtMS int64, walLSN uint64, currentNowMS int64) error {
+	st := e.idem.stripeForKey(ik)
+	st.mu.Lock()
+	if len(st.slots) > 0 {
+		if slot := st.findSlotLocked(ik); slot != NilSlot && st.slots[slot].runID != runID {
+			st.freeSlotLocked(slot)
+		}
+	}
+	st.mu.Unlock()
+	return e.restoreIdemWithSpill(ik, runID, true, expiresAtMS, walLSN, currentNowMS)
 }
 
 // replayClaimWithSpill restores a finalization claim into e.claims during WAL
@@ -2026,10 +2236,13 @@ func (e *Engine) FlushTombstones() error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	return e.flushColdTombstonesUnlocked()
+	return e.flushColdTombstonesUnlocked(true)
 }
 
-func (e *Engine) flushColdTombstonesUnlocked() error {
+// flushColdTombstonesUnlocked writes the queued cold tombstones whose WAL
+// record is durable.  with flushWAL it first makes every staged WAL record
+// durable, so it writes every queued tombstone.
+func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 	if e.cold == nil {
 		return nil
 	}
@@ -2038,8 +2251,10 @@ func (e *Engine) flushColdTombstonesUnlocked() error {
 		hasWAL     bool
 	)
 	if e.wal != nil {
-		if err := e.wal.Flush(); err != nil {
-			return err
+		if flushWAL {
+			if err := e.wal.Flush(); err != nil {
+				return err
+			}
 		}
 		durableLSN = e.wal.DurableLSN()
 		hasWAL = true
@@ -2090,13 +2305,95 @@ func (e *Engine) SealActiveColdBlock() error {
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
-	if err := e.flushColdTombstonesUnlocked(); err != nil {
+	if err := e.flushColdTombstonesUnlocked(true); err != nil {
 		return err
 	}
 	if e.wal != nil {
 		return e.cold.SealActiveBlockUpTo(e.wal.DurableLSN())
 	}
 	return e.cold.SealActiveBlock()
+}
+
+// tombFlushLoop writes queued cold tombstones in the background, so Delete and
+// Migrate never wait for a cold Fdatasync.  it runs a pass when one of them
+// fills a tombstone page, and at least every coldTombFlushInterval.
+func (e *Engine) tombFlushLoop() {
+	defer e.maintWG.Done()
+	kick := e.kickTombFlusher
+	for {
+		timer := e.clock.AfterFunc(coldTombFlushInterval, kick)
+		select {
+		case <-e.maintStop:
+			timer.Stop()
+			return
+		case <-e.tombKick:
+		}
+		timer.Stop()
+		e.tombFlushPass()
+	}
+}
+
+// tombFlushPass writes the queued tombstones whose WAL record is durable and
+// recycles the Jumbo blocks they free.  at coldTombHardCap it first flushes
+// the WAL, because a Delete that waits at the cap waits for this pass.
+func (e *Engine) tombFlushPass() {
+	e.tombPassMu.Lock()
+	done := e.tombPassDone
+	e.tombPassDone = make(chan struct{})
+	e.tombPassMu.Unlock()
+	defer close(done)
+
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.cold == nil || e.cold.Halted() {
+		return
+	}
+	err := e.flushColdTombstonesUnlocked(e.cold.PendingTombstones() >= coldTombHardCap)
+	if err == nil {
+		_, err = e.cold.RecycleFreedBlocks()
+	}
+	e.reportMaintErr(err)
+}
+
+func (e *Engine) kickTombFlusher() {
+	select {
+	case e.tombKick <- struct{}{}:
+	default:
+	}
+}
+
+// queuedColdTombstone runs after Delete or Migrate queues a cold tombstone.  it
+// wakes the flusher when the tombstone fills a page.  it reports whether the
+// caller must call waitTombFlushPass after it unlocks lifecycleMu.
+func (e *Engine) queuedColdTombstone() (bool, error) {
+	n := e.cold.PendingTombstones()
+	if n < cold.MaxTombstonesPerPage {
+		return false, nil
+	}
+	if e.replaying {
+		// the flusher starts after WAL replay.  replay locks the WAL, and the
+		// records it replays are durable, so the WAL is not flushed here.
+		return false, e.flushColdTombstonesUnlocked(false)
+	}
+	// a kick for every Delete runs a pass for every Delete while the WAL
+	// records are not durable.  the timer runs a pass for a missed page.
+	if n%cold.MaxTombstonesPerPage == 0 {
+		e.kickTombFlusher()
+	}
+	return n >= coldTombHardCap, nil
+}
+
+// waitTombFlushPass waits for a flusher pass that starts after the call, or for
+// Close.  the caller does not lock lifecycleMu, because the pass locks it.
+func (e *Engine) waitTombFlushPass() {
+	e.tombPassMu.Lock()
+	done := e.tombPassDone
+	e.tombPassMu.Unlock()
+	e.kickTombFlusher()
+	select {
+	case <-done:
+	case <-e.maintStop:
+	}
 }
 
 // DefragStep defragments the sparsest eligible sealed cold block, atomically
@@ -2117,7 +2414,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			if !ok {
 				return false
 			}
-			_, ent, found := sp.findLocked(bi, runID)
+			slot, ent, found := sp.findLocked(bi, runID)
 			// Match on exact ColdLoc (which embeds BlockID, PageOff, PageCnt,
 			// IsManifest, and BlockGen) rather than Generation, because a woken
 			// TierColdWithHotDelta run bumps Generation on DRAM mutations while
@@ -2127,8 +2424,18 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			// the window between WriteRun/WriteRunsBatch returning and RunIndex
 			// committing ent.ColdLoc.
 			live := found && ent.IsLive() && (ent.ColdLoc == uint64(oldLoc) || (ent.TierState == TierFlushing && ent.Generation == gen))
+			var delLSN uint64
+			if !live && found && ent.TierState == TierTombstone && sp.syncMeta[slot].ColdTargetBlock == coldTombPending {
+				delLSN = sp.syncMeta[slot].DeleteLSN
+			}
 			sp.mu.RUnlock()
-			return live
+			if live {
+				return true
+			}
+			// a crash rolls back a Delete or Migrate whose WAL record is not
+			// durable, and the run then needs its cold records again.
+			delLSN = max(delLSN, e.unpersistedColdDeleteLSN(runID))
+			return e.wal != nil && delLSN > e.wal.DurableLSN()
 		},
 		LookupCurrentLoc: func(runID ulid.ULID) (cold.ColdLoc, uint32, bool) {
 			sp, bi, ok := e.index.tryRLockSprig(runID)
@@ -2210,7 +2517,6 @@ type runIdemInfo struct {
 	prevKeys        []string
 	idemExpiresAtMS int64
 	isMigrated      bool
-	hasLiveIdem     bool
 }
 
 func (e *Engine) hasUnpersistedColdDeletes() bool {
@@ -2218,6 +2524,15 @@ func (e *Engine) hasUnpersistedColdDeletes() bool {
 	n := len(e.unpersistedColdDeletes)
 	e.tombMu.Unlock()
 	return n > 0
+}
+
+// unpersistedColdDeleteLSN returns the WAL LSN of the Delete or Migrate whose
+// cold tombstone for runID is not durable yet, or 0 if there is none.
+func (e *Engine) unpersistedColdDeleteLSN(runID ulid.ULID) uint64 {
+	e.tombMu.Lock()
+	del := e.unpersistedColdDeletes[runID]
+	e.tombMu.Unlock()
+	return del.lsn
 }
 
 // recordUnpersistedColdDelete pins WAL reclamation back to lsn until a cold
@@ -2921,7 +3236,6 @@ func (e *Engine) extractIdemInfoFromCold(loc cold.ColdLoc) (runIdemInfo, error) 
 		prevKeys:        prevKeys,
 		idemExpiresAtMS: idemExpMS,
 		isMigrated:      cm.HdrFlags&hdrFlagMigrated != 0,
-		hasLiveIdem:     cm.HdrFlags&hdrFlagHasLiveIdem != 0,
 	}, nil
 }
 

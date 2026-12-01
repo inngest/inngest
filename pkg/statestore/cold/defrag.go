@@ -116,8 +116,8 @@ func (s *Store) DefragEligible() []uint32 {
 func (s *Store) defragEligibleLocked() []uint32 {
 	nowSec := s.nowSec()
 	const (
-		halfBlock   = BlockSize / 2
-		sleeperCap  = (BlockSize * 95) / 100
+		halfBlock  = BlockSize / 2
+		sleeperCap = (BlockSize * 95) / 100
 	)
 	type cand struct {
 		id        uint32
@@ -185,6 +185,10 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		return DefragResult{}, err
 	}
 	defer s.endOp()
+
+	if _, err := s.recycleQueuedBlocks(); err != nil {
+		return DefragResult{}, err
+	}
 
 	s.mu.Lock()
 	if err := s.checkWritableLocked(); err != nil {
@@ -326,6 +330,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 						runID:          rh.RunID,
 						gen:            rh.Generation,
 						flags:          rh.Flags,
+						summary:        rh.Summary,
 						payload:        payload,
 						pageCnt:        e.PageCnt,
 						countLiveBytes: true,
@@ -372,10 +377,10 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 				}
 
 				var (
-					subSpecs   []batchRecordSpec
-					subEnd     = off
-					subBytes   int
-					subPages   uint16
+					subSpecs []batchRecordSpec
+					subEnd   = off
+					subBytes int
+					subPages uint16
 				)
 				for subEnd < len(decoded) {
 					sp := decoded[subEnd].spec
@@ -514,7 +519,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		}
 
 		newBID, newBEpoch, newPOff, newPCnt, err := s.appendStandardRecordWriteLocked(
-			RecManifest, rh.RunID, rh.Generation, rh.Flags, payload, true,
+			RecManifest, rh.RunID, rh.Generation, rh.Flags, &rh.Summary, payload, true,
 		)
 		if err != nil {
 			s.writeMu.Unlock()
@@ -613,6 +618,14 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		// TierFlushing (its new Manifest is already in s.largeRuns or still
 		// inside AppendDelta's writeMu, while RunIndex still points to oldLoc).
 		checkInFlightDeltaOwner := func(curManLoc ColdLoc, curLive bool) bool {
+			// When the run is not live, the newest Manifest on disk can still
+			// reference this delta (even if a stale durable tombstone covers the
+			// delta's creation generation). Until every pending tombstone for
+			// runID is durable and a durable tombstone covers e.Generation,
+			// recycling the delta would make Recover fail for the run after a crash.
+			if !curLive && (s.hasPendingTombstone(e.RunID) || !s.hasDurableTombstone(e.RunID, e.Generation)) {
+				return true
+			}
 			s.writeMu.Lock()
 			s.mu.RLock()
 			acctLoc, acctGen, hasAcct := s.lookupLargeRunByDeltaLocked(e.RunID, targetID, oldEpoch, e.PageOff)
@@ -699,7 +712,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 			return restoreOnErr(err)
 		}
 		newDBID, newDEpoch, newDPOff, newDPCnt, err := s.appendStandardRecordWriteLocked(
-			RecDeltaSegment, e.RunID, curGen, e.Flags, deltaPayload, true,
+			RecDeltaSegment, e.RunID, curGen, e.Flags, &Summary{}, deltaPayload, true,
 		)
 		s.writeMu.Unlock()
 		if err != nil {
@@ -749,7 +762,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 			)
 			if canRelocate {
 				newMBID, newMEpoch, newMPOff, newMPCnt, err = s.appendStandardRecordWriteLocked(
-					RecManifest, e.RunID, curGen, 0, newManPayload, true,
+					RecManifest, e.RunID, curGen, 0, &curMan.Summary, newManPayload, true,
 				)
 				if err != nil {
 					s.writeMu.Unlock()
@@ -926,10 +939,8 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 	}
 
 	// Step 6: Recycle targetID with BlockEpoch++ (off s.mu) so Tombstone GC
-	// sees IsBlockRecycled == true.
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
+	// sees IsBlockRecycled == true.  this step does not take writeMu, so
+	// writers never wait while it waits for readers of targetID.
 	s.mu.Lock()
 	if err := s.checkWritableLocked(); err != nil {
 		if m, ok := s.blocks[targetID]; ok && m.State == BlockDefragging {
@@ -953,9 +964,10 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 
 	s.waitBlockReadUnpinned(m)
 
-	newEpoch, err := s.recycleBlockAlreadyPinnedWriteLocked(m)
+	newEpoch, err := s.recycleClaimedBlock(m)
 	if err != nil {
 		s.mu.Lock()
+		m.recycling = false
 		if cur, exists := s.blocks[targetID]; exists && cur.State == BlockDefragging {
 			cur.State = BlockSealed
 		}
@@ -968,6 +980,15 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 	s.mu.Unlock()
 	res.NewEpoch = newEpoch
 	return res, nil
+}
+
+// hasDurableTombstone reports whether a durable tombstone deletes runID at gen
+// or later.
+func (s *Store) hasDurableTombstone(runID ulid.ULID, gen uint32) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	set, ok := s.runTombBlocks[runID]
+	return ok && set.maxGen() >= gen
 }
 
 func (s *Store) readSealedBlockFooter(blockID uint32, wantEpoch uint64) ([]FooterEntry, error) {

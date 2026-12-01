@@ -7,6 +7,8 @@ package sys
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,8 +71,8 @@ func NewRealClock() *RealClock {
 	return &RealClock{start: time.Now()}
 }
 
-func (c *RealClock) Now() time.Time        { return time.Now() }
-func (c *RealClock) NowMS() int64          { return time.Now().UnixMilli() }
+func (c *RealClock) Now() time.Time         { return time.Now() }
+func (c *RealClock) NowMS() int64           { return time.Now().UnixMilli() }
 func (c *RealClock) MonoNow() time.Duration { return time.Since(c.start) }
 
 func (c *RealClock) AfterFunc(d time.Duration, fn func()) Timer {
@@ -110,7 +112,24 @@ type FileStore interface {
 	SyncDir() error
 }
 
+// ErrLocked is returned by Locker.Lock when another owner has the lock.
+var ErrLocked = errors.New("statestore/sys: lock is taken by another owner")
+
+// Locker is optionally implemented by a FileStore that can give one owner
+// exclusive use of a named lock in its directory.  A store such as the WAL,
+// the cold store or the spill store takes its own lock name at open, so two
+// processes that point at the same directory cannot write the same files.
+type Locker interface {
+	// Lock takes the exclusive lock name and returns at once.  It returns
+	// an error that wraps ErrLocked when another owner has the lock.
+	// Closing the returned io.Closer releases the lock.
+	Lock(name string) (io.Closer, error)
+}
+
 // OSFileStore is the production FileStore backed by the real OS filesystem.
+// On unix platforms with flock and on Windows (LockFileEx) it also implements
+// Locker. On other platforms it does not, and stores open without a directory
+// lock.
 type OSFileStore struct {
 	dir string
 }

@@ -114,6 +114,7 @@ type SimFS struct {
 	pendingRenames []pendingRename
 	openInodes     map[*simInode]int
 	crashEpoch     uint64
+	locks          map[string]*simLock
 
 	// Fault injection state.
 	writeErr          error
@@ -266,6 +267,50 @@ func (s *SimFS) Open(name string) (File, error) {
 	return &simFileHandle{fs: s, data: ino, epoch: s.crashEpoch}, nil
 }
 
+var _ sys.Locker = (*SimFS)(nil)
+
+// simLock is one owner's exclusive lock on a name in SimFS.
+type simLock struct {
+	fs   *SimFS
+	name string
+}
+
+// Lock takes the exclusive lock name, like flock with LOCK_NB on a real
+// directory, and materializes an empty lock file entry in liveDir so List()
+// matches OSFileStore. It returns an error that wraps sys.ErrLocked while
+// another owner has the lock. Crash releases every lock, the same way the
+// kernel releases flock when a process dies.
+func (s *SimFS) Lock(name string) (io.Closer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.locks[name]; ok {
+		return nil, fmt.Errorf("%w: %s", sys.ErrLocked, name)
+	}
+	if s.locks == nil {
+		s.locks = make(map[string]*simLock)
+	}
+	if _, exists := s.liveDir[name]; !exists {
+		s.liveDir[name] = &simInode{}
+	}
+	l := &simLock{
+		fs:   s,
+		name: name,
+	}
+	s.locks[name] = l
+	return l, nil
+}
+
+// Close releases the lock.  A lock that Crash already released does not
+// release the lock of the owner that took it after the crash.
+func (l *simLock) Close() error {
+	l.fs.mu.Lock()
+	defer l.fs.mu.Unlock()
+	if l.fs.locks[l.name] == l {
+		delete(l.fs.locks, l.name)
+	}
+	return nil
+}
+
 // Remove deletes a file from the live directory view (durable after SyncDir).
 func (s *SimFS) Remove(name string) error {
 	s.mu.Lock()
@@ -337,7 +382,7 @@ func (s *SimFS) SyncDir() error {
 // discarded. Under PowerLossReorderSubset, pending renames may also persist
 // with 50% seeded probability before un-Fdatasynced writes are reordered,
 // catching callers that omit Fdatasync before Rename. All pre-crash file
-// handles are invalidated.
+// handles are invalidated and every Lock is released.
 func (s *SimFS) Crash(mode PowerLossMode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -444,6 +489,7 @@ func (s *SimFS) Crash(mode PowerLossMode) {
 	}
 	s.liveDir = nextLive
 	s.openInodes = make(map[*simInode]int)
+	s.locks = nil
 	s.crashEpoch++
 	s.stats.OpenHandles = 0
 }

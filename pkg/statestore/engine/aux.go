@@ -879,10 +879,6 @@ func (s *idemStore) tombstoneKeyLocked(st *idemStripe, ik idemKey, runID ulid.UL
 	return st.tombstoneLocked(ik, runID, nowMS)
 }
 
-func (s *idemStore) tombstoneKeyWithLSNLocked(st *idemStripe, ik idemKey, runID ulid.ULID, nowMS int64, walLSN uint64) (bool, int64) {
-	return st.tombstoneWithLSNLocked(ik, runID, nowMS, walLSN)
-}
-
 // hasFreeSlotLocked reports whether st can accommodate needNew newly allocated
 // slots (sweeping all expired head entries if needed) WITHOUT incrementing
 // rejectedFull. Caller must hold st.mu.
@@ -1207,17 +1203,18 @@ func claimKeyForMetadata(md statev2.Metadata) claimKey {
 // claimEntry is a 64-byte (single cache line), pointer-free off-heap slot
 // stored inside claimStore's contiguous anonymous mmap region.
 type claimEntry struct {
-	keyDigest   [16]byte // 0..16
-	token       uint64   // 16..24
-	expiresAtMS int64    // 24..32
-	walLSN      uint64   // 32..40 (WAL LSN backing this active claim; 0 if none)
-	nextBucket  uint32   // 40..44 (NilSlot = end of bucket chain / free list)
-	fifoPrev    uint32   // 44..48 (0 = nil, else slotIdx+1)
-	fifoNext    uint32   // 48..52 (0 = nil, else slotIdx+1)
-	occupied    bool     // 52
-	spilling    bool     // 53 (in-flight spill to auxSpillStore; Release defers slot free)
-	released    bool     // 54 (released while spilling; spiller must emit IsReleased:true)
-	_           [9]byte  // 55..64
+	keyDigest       [16]byte // 0..16
+	token           uint64   // 16..24
+	expiresAtMS     int64    // 24..32
+	walLSN          uint64   // 32..40 (WAL LSN backing this active claim; 0 if none)
+	nextBucket      uint32   // 40..44 (NilSlot = end of bucket chain / free list)
+	fifoPrev        uint32   // 44..48 (0 = nil, else slotIdx+1)
+	fifoNext        uint32   // 48..52 (0 = nil, else slotIdx+1)
+	occupied        bool     // 52
+	spilling        bool     // 53 (in-flight spill to auxSpillStore; Release defers slot free)
+	released        bool     // 54 (released while spilling/overridePending; spiller must emit IsReleased:true)
+	overridePending bool     // 55 (S2 IsReleased override in flight; Release defers slot free)
+	_               [8]byte  // 56..64
 }
 
 // Compile-time assertion: claimEntry MUST be exactly 64 bytes (1 cache line).
@@ -1655,6 +1652,7 @@ func (st *claimStripe) tryPutLocked(k claimKey, token uint64, expiresAtMS int64,
 		ent := &st.slots[existingSlot]
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
+		ent.overridePending = ent.overridePending || ent.spilling
 		ent.spilling = false
 		ent.released = false
 		st.fifoLinkTailLocked(existingSlot)
@@ -1741,6 +1739,7 @@ func (s *claimStore) tryClaimWithHooks(
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
 		ent.walLSN = walLSN
+		ent.overridePending = ent.overridePending || ent.spilling
 		ent.spilling = false
 		ent.released = false
 		st.fifoLinkTailLocked(existingSlot)
@@ -1812,6 +1811,7 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 		ent.expiresAtMS = expiresAtMS
 		ent.spilling = false
 		ent.released = false
+		ent.overridePending = false
 		if walLSN > ent.walLSN {
 			ent.walLSN = walLSN
 		}

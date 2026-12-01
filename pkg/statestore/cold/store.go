@@ -19,6 +19,9 @@ import (
 const (
 	defaultMaxOpenHandles = 64
 
+	// lockName is the sys.Locker lock that Open takes on its FileStore.
+	lockName = "cold.lock"
+
 	// coldBatchWriteMaxBytes caps the contiguous 4 KiB-aligned staging buffer
 	// used by WriteRunsBatch before triggering an early Pwrite + Fdatasync.
 	coldBatchWriteMaxBytes = 1 << 20
@@ -34,6 +37,18 @@ type storeConfig struct {
 	syncIOSet            bool
 	maxOpenHandles       int
 	defragMaxBytesPerSec int64
+	durableLSN           func() uint64
+}
+
+// WithDurableLSN sets fn to report the highest WAL LSN that is durable.
+// every tombstone flush, including the flushes inside SealActiveBlock and
+// Close, writes only tombstones whose WAL LSN is 0 or at or below fn() and
+// keeps the rest pending.  without it a crash can keep a tombstone whose WAL
+// record was lost, which deletes a run that the WAL never deleted.
+func WithDurableLSN(fn func() uint64) Option {
+	return func(cfg *storeConfig) {
+		cfg.durableLSN = fn
+	}
 }
 
 // WithClock injects a sys.Clock (defaults to sys.NewRealClock()).
@@ -105,6 +120,8 @@ type RecoveredRun struct {
 	Loc        ColdLoc
 	Generation uint32
 	IsManifest bool
+	// Summary is the Summary written with the record at Loc.
+	Summary Summary
 }
 
 // RecoveredState is returned by Store.Recover so the caller (e.g. Engine) can
@@ -146,6 +163,14 @@ type largeRunAccounting struct {
 type pendingFreeJumbo struct {
 	ref    BlockRef
 	walLSN uint64
+}
+
+// pendingTombstone is a queued tombstone and the order in which DeleteRun
+// queued it.  a flush caller compares seq with the count it saw on entry to
+// skip a flush that another caller already made durable.
+type pendingTombstone struct {
+	TombstoneEntry
+	seq uint64
 }
 
 type blockSlot struct {
@@ -284,9 +309,15 @@ func (set runTombSet) maxGen() uint32 {
 // defragmentation fsyncs.
 type Store struct {
 	fs                   sys.FileStore
+	lock                 io.Closer // lockName on fs, nil when fs is not a sys.Locker
 	clock                sys.Clock
 	io                   *IOPool
 	defragMaxBytesPerSec int64
+	durableLSN           func() uint64
+
+	// flushWaitHook runs when a tombstone flush caller must wait for writeMu.
+	// only tests set it.
+	flushWaitHook func()
 
 	halted  atomic.Bool
 	haltMu  sync.Mutex
@@ -323,9 +354,19 @@ type Store struct {
 	activeCursor      uint16
 	activeEntries     []FooterEntry
 	activeMaxWriteSeq uint64
-	pendingTombstones []TombstoneEntry
+	pendingTombstones []pendingTombstone
 	pendingFreeJumbos []pendingFreeJumbo
-	defraggedBlocks   int64
+	// tombSeq counts tombstones that DeleteRun has queued.
+	tombSeq uint64
+	// tombInFlight counts the pending tombstones that the running flush
+	// writes.  PendingTombstones leaves them out so callers do not start
+	// another flush for them.
+	tombInFlight int
+	// recycleQueue lists freed Jumbo blocks that are marked recycling but
+	// still have their old page 0 on disk.  recycleQueuedBlocks returns them
+	// to freeBlocks once their readers finish.
+	recycleQueue    []*blockSlot
+	defraggedBlocks int64
 
 	handleMu       sync.Mutex
 	handlesClosed  bool
@@ -336,9 +377,20 @@ type Store struct {
 
 // Open constructs a cold Store backed by fs. Call Recover() after Open if the
 // directory may contain existing block files from a previous run.
+//
+// when fs implements sys.Locker, Open takes the lock "cold.lock" until Close.
+// a second Open on the same directory returns an error that wraps
+// sys.ErrLocked, because two stores recycle and overwrite each other's blocks.
 func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 	if fs == nil {
 		return nil, errors.New("cold: nil FileStore")
+	}
+	var lock io.Closer
+	if l, ok := fs.(sys.Locker); ok {
+		var err error
+		if lock, err = l.Lock(lockName); err != nil {
+			return nil, fmt.Errorf("cold: another store is open on this directory: %w", err)
+		}
 	}
 	cfg := storeConfig{
 		clock:          sys.NewRealClock(),
@@ -358,9 +410,11 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 
 	s := &Store{
 		fs:                   fs,
+		lock:                 lock,
 		clock:                cfg.clock,
 		io:                   NewIOPool(cfg.ioWorkers, syncMode),
 		defragMaxBytesPerSec: cfg.defragMaxBytesPerSec,
+		durableLSN:           cfg.durableLSN,
 		closingCh:            make(chan struct{}),
 		blocks:               make(map[uint32]*blockSlot),
 		largeRuns:            make(map[ColdLoc]*largeRunAccounting),
@@ -392,10 +446,10 @@ func (s *Store) endOp() {
 	s.opWG.Done()
 }
 
-// Close flushes pending tombstones (when not halted), waits for all active
-// operations (including DefragOneBlock and I/O reads/writes) to finish, closes
-// all cached open file handles, and stops any I/O worker goroutines. Close is
-// safe to call concurrently and idempotent.
+// Close flushes pending tombstones (when not halted), recycles freed Jumbo
+// blocks, waits for all active operations (including DefragOneBlock and I/O
+// reads/writes) to finish, closes all cached open file handles, and stops any
+// I/O worker goroutines. Close is safe to call concurrently and idempotent.
 func (s *Store) Close() error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
@@ -423,6 +477,11 @@ func (s *Store) Close() error {
 			firstErr = err
 		}
 	}
+	if !s.halted.Load() {
+		if _, err := s.recycleQueuedBlocks(); err != nil && firstErr == nil && !errors.Is(err, ErrStoreClosed) {
+			firstErr = err
+		}
+	}
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
@@ -439,6 +498,12 @@ func (s *Store) Close() error {
 	s.handleMu.Unlock()
 
 	s.io.Close()
+	if s.lock != nil {
+		if err := s.lock.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.lock = nil
+	}
 	return firstErr
 }
 
@@ -1113,6 +1178,7 @@ type batchRecordSpec struct {
 	runID          ulid.ULID
 	gen            uint32
 	flags          uint8
+	summary        Summary
 	payload        []byte
 	pageCnt        uint16
 	countLiveBytes bool
@@ -1133,6 +1199,7 @@ func (s *Store) appendStandardRecordWriteLocked(
 	runID ulid.ULID,
 	gen uint32,
 	flags uint8,
+	summary *Summary,
 	payload []byte,
 	countLiveBytes bool,
 ) (blockID uint32, blockEpoch uint64, pageOff, pageCnt uint16, err error) {
@@ -1183,6 +1250,7 @@ func (s *Store) appendStandardRecordWriteLocked(
 		Generation: gen,
 		Reserved:   0, // single-record write
 		WriteSeq:   writeSeq,
+		Summary:    *summary,
 	}, payload)
 
 	h, err := s.acquireHandle(blockID)
@@ -1212,6 +1280,7 @@ func (s *Store) appendStandardRecordWriteLocked(
 		RecordType: recType,
 		Flags:      flags,
 		Generation: gen,
+		Summary:    *summary,
 	})
 	if writeSeq > s.activeMaxWriteSeq {
 		s.activeMaxWriteSeq = writeSeq
@@ -1263,6 +1332,7 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 			Generation: sp.gen,
 			Reserved:   reserved,
 			WriteSeq:   ws,
+			Summary:    sp.summary,
 		}, sp.payload)
 		results[i] = batchRecordResult{
 			blockID:    blockID,
@@ -1307,6 +1377,7 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 			RecordType: sp.recType,
 			Flags:      sp.flags,
 			Generation: sp.gen,
+			Summary:    sp.summary,
 		})
 		if writeSeqs[i] > s.activeMaxWriteSeq {
 			s.activeMaxWriteSeq = writeSeqs[i]
@@ -1457,31 +1528,103 @@ func (s *Store) recycleBlockIO(blockID uint32, newEpoch uint64) error {
 	return nil
 }
 
-// freeJumboBlockWriteLocked recycles a Jumbo block back to BlockFree (or
-// retires it at MaxBlockGen), waiting for concurrent off-lock readers to unpin
-// it OFF s.mu and performing all disk I/O off s.mu.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// freeJumboBlockWriteLocked recycles a Jumbo block that a failed write
+// allocated and no Manifest references.  a block that a reader still uses
+// goes to recycleQueue instead, so this never waits for a reader.
+// the caller locks writeMu and does not lock s.mu.
 func (s *Store) freeJumboBlockWriteLocked(ref BlockRef) error {
 	s.mu.Lock()
 	meta, ok := s.blocks[ref.BlockID]
-	if !ok || meta.State != BlockJumbo || meta.BlockEpoch != ref.BlockEpoch {
+	if !ok || meta.State != BlockJumbo || meta.BlockEpoch != ref.BlockEpoch || meta.recycling {
 		s.mu.Unlock()
 		return nil
 	}
 	meta.recycling = true
+	if meta.readPins.Load() > 0 {
+		s.recycleQueue = append(s.recycleQueue, meta)
+		s.mu.Unlock()
+		return nil
+	}
 	s.mu.Unlock()
 
-	s.waitBlockReadUnpinned(meta)
-
-	_, err := s.recycleBlockAlreadyPinnedWriteLocked(meta)
-	return err
+	if _, err := s.recycleClaimedBlock(meta); err != nil {
+		s.mu.Lock()
+		s.recycleQueue = append(s.recycleQueue, meta)
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
-// recycleBlockAlreadyPinnedWriteLocked completes recycling a block that has
-// already had meta.recycling = true set under s.mu and readPins drained to 0
-// off s.mu.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
-func (s *Store) recycleBlockAlreadyPinnedWriteLocked(meta *blockSlot) (uint64, error) {
+// queueJumboRecycleLocked marks a freed Jumbo block as recycling, so no new
+// reader can pin it, and adds it to recycleQueue.  the block stays BlockJumbo
+// until recycleQueuedBlocks rewrites it, so a crash before that leaves an
+// orphan Jumbo that Recover reclaims.  the caller locks s.mu.
+func (s *Store) queueJumboRecycleLocked(ref BlockRef) {
+	meta, ok := s.blocks[ref.BlockID]
+	if !ok || meta.State != BlockJumbo || meta.BlockEpoch != ref.BlockEpoch || meta.recycling {
+		return
+	}
+	meta.recycling = true
+	s.recycleQueue = append(s.recycleQueue, meta)
+}
+
+// RecycleFreedBlocks recycles the Jumbo blocks that flushed tombstones and
+// AppendDelta compaction freed, and returns how many it recycled.  it skips a
+// block that a reader still uses and does not take writeMu, so writes,
+// deletes and tombstone flushes never wait for it.  a freed block stays
+// allocated until a call recycles it, and DefragOneBlock and Close also call
+// it.
+func (s *Store) RecycleFreedBlocks() (int, error) {
+	if err := s.beginOp(); err != nil {
+		return 0, err
+	}
+	defer s.endOp()
+	return s.recycleQueuedBlocks()
+}
+
+// recycleQueuedBlocks recycles every queued block with no read pins and keeps
+// the others queued.  it takes each block out of recycleQueue under s.mu, so
+// two callers never recycle the same block.
+func (s *Store) recycleQueuedBlocks() (int, error) {
+	s.mu.Lock()
+	if len(s.recycleQueue) == 0 {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	if err := s.checkWritableLocked(); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	var ready []*blockSlot
+	kept := s.recycleQueue[:0]
+	for _, meta := range s.recycleQueue {
+		if meta.readPins.Load() == 0 {
+			ready = append(ready, meta)
+		} else {
+			kept = append(kept, meta)
+		}
+	}
+	clear(s.recycleQueue[len(kept):])
+	s.recycleQueue = kept
+	s.mu.Unlock()
+
+	for i, meta := range ready {
+		if _, err := s.recycleClaimedBlock(meta); err != nil {
+			s.mu.Lock()
+			s.recycleQueue = append(s.recycleQueue, ready[i:]...)
+			s.mu.Unlock()
+			return i, err
+		}
+	}
+	return len(ready), nil
+}
+
+// recycleClaimedBlock writes a free page 0 with the next epoch to a block
+// that is marked recycling and has no read pins, truncates it, and returns it
+// to freeBlocks.  on error the block stays marked recycling and is not
+// reused.  the caller does not lock s.mu.
+func (s *Store) recycleClaimedBlock(meta *blockSlot) (uint64, error) {
 	s.mu.RLock()
 	blockID := meta.BlockID
 	oldEpoch := meta.BlockEpoch
@@ -1489,17 +1632,11 @@ func (s *Store) recycleBlockAlreadyPinnedWriteLocked(meta *blockSlot) (uint64, e
 	newEpoch := oldEpoch + 1
 
 	if err := s.recycleBlockIO(blockID, newEpoch); err != nil {
-		s.mu.Lock()
-		meta.recycling = false
-		s.mu.Unlock()
 		return 0, err
 	}
 
 	if newEpoch >= MaxBlockGen {
 		if err := s.retireBlockIO(blockID); err != nil {
-			s.mu.Lock()
-			meta.recycling = false
-			s.mu.Unlock()
 			return 0, err
 		}
 		s.mu.Lock()
@@ -1721,7 +1858,7 @@ func (s *Store) WriteRun(data *ColdRunData) (ColdLoc, error) {
 
 	if useNormal {
 		blockID, blockEpoch, pageOff, pageCnt, err := s.appendStandardRecordWriteLocked(
-			RecNormalRun, data.RunID, data.Generation, 0, payload, true,
+			RecNormalRun, data.RunID, data.Generation, 0, &data.Summary, payload, true,
 		)
 		if err != nil {
 			return 0, err
@@ -1856,6 +1993,7 @@ func (s *Store) WriteRunsBatch(runs []*ColdRunData) ([]ColdLoc, error) {
 			recType:        RecNormalRun,
 			runID:          data.RunID,
 			gen:            data.Generation,
+			summary:        data.Summary,
 			payload:        payload,
 			pageCnt:        pageCnt,
 			countLiveBytes: true,
@@ -2012,6 +2150,7 @@ func (s *Store) writeManifestRunWriteLocked(data *ColdRunData) (ColdLoc, error) 
 	m := &parsedManifest{
 		RunID:      data.RunID,
 		Generation: data.Generation,
+		Summary:    data.Summary,
 		Header: ManifestHeader{
 			EventsOff:    eventsOff,
 			EventsLen:    eventsLen,
@@ -2033,7 +2172,7 @@ func (s *Store) writeManifestRunWriteLocked(data *ColdRunData) (ColdLoc, error) 
 	}
 
 	blockID, blockEpoch, pageOff, pageCnt, err := s.appendStandardRecordWriteLocked(
-		RecManifest, data.RunID, data.Generation, 0, manPayload, true,
+		RecManifest, data.RunID, data.Generation, 0, &data.Summary, manPayload, true,
 	)
 	if err != nil {
 		rollbackJumbos()
@@ -2058,7 +2197,9 @@ func (s *Store) writeManifestRunWriteLocked(data *ColdRunData) (ColdLoc, error) 
 // For Manifest runs, only a compact RecDeltaSegment (plus new Jumbo blocks if
 // any new step or compact batch exceeds 256 KiB) and a new RecManifest are
 // written, and the old Manifest block's LiveBytes is decremented.
-func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep) (ColdLoc, error) {
+//
+// summary replaces the Summary of the run.
+func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep, summary Summary) (ColdLoc, error) {
 	if err := s.beginOp(); err != nil {
 		return 0, err
 	}
@@ -2073,6 +2214,14 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		}
 	}
 
+	// compaction queues the old Jumbo blocks.  they are recycled after writeMu
+	// is released, so other writers do not wait for that I/O.
+	var queuedFrees bool
+	defer func() {
+		if queuedFrees {
+			_, _ = s.recycleQueuedBlocks()
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -2088,15 +2237,20 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		return 0, ErrInvalidColdLoc
 	}
 	oldBlockEpoch := oldMeta.BlockEpoch
+	// defrag recycles blocks without writeMu, so the read of the old record
+	// pins its block.
+	oldMeta.readPins.Add(1)
 	s.mu.RUnlock()
 
 	if !isManifest {
 		// Read existing NormalRun off s.mu, merge updates, and write as NormalRun or promote to Manifest.
 		runData, err := s.readNormalRun(oldBlockID, oldBlockEpoch, oldPageOff, oldPageCnt)
+		s.unpinBlockForRead(oldMeta)
 		if err != nil {
 			return 0, err
 		}
 		runData.Generation = newGen
+		runData.Summary = summary
 		runData.MetaBytes = cloneBytes(updatedMeta)
 		if updatedDefers != nil {
 			runData.DeferBytes = cloneBytes(updatedDefers)
@@ -2116,7 +2270,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 				return 0, err
 			}
 			bID, bEpoch, pOff, pCnt, err := s.appendStandardRecordWriteLocked(
-				RecNormalRun, runData.RunID, newGen, 0, payload, true,
+				RecNormalRun, runData.RunID, newGen, 0, &summary, payload, true,
 			)
 			if err != nil {
 				return 0, err
@@ -2137,6 +2291,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	// Manifest incremental delta path: read ONLY the compact Manifest record
 	// off s.mu (never touching existing Jumbo blocks!).
 	oldMan, err := s.readManifest(oldBlockID, oldBlockEpoch, oldPageOff, oldPageCnt)
+	s.unpinBlockForRead(oldMeta)
 	if err != nil {
 		return 0, err
 	}
@@ -2193,6 +2348,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 			return 0, err
 		}
 		compacted.Generation = newGen
+		compacted.Summary = summary
 		compacted.MetaBytes = cloneBytes(updatedMeta)
 		if updatedDefers != nil {
 			compacted.DeferBytes = cloneBytes(updatedDefers)
@@ -2230,19 +2386,13 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 				}
 			}
 		}
-		var jumbosToFree []BlockRef
 		for _, jb := range oldAcct.JumboBlocks {
 			if !s.isJumboReferencedAnyLocked(jb) {
-				jumbosToFree = append(jumbosToFree, jb)
+				s.queueJumboRecycleLocked(jb)
+				queuedFrees = true
 			}
 		}
 		s.mu.Unlock()
-
-		for _, jb := range jumbosToFree {
-			if err := s.freeJumboBlockWriteLocked(jb); err != nil {
-				return 0, err
-			}
-		}
 		return newLoc, nil
 	}
 
@@ -2343,7 +2493,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 				newJumboRefs = append(newJumboRefs, ref)
 			} else {
 				dBlockID, dEpoch, dPageOff, dPageCnt, err := s.appendStandardRecordWriteLocked(
-					RecDeltaSegment, oldMan.RunID, newGen, 0, chunkBuf, true,
+					RecDeltaSegment, oldMan.RunID, newGen, 0, &Summary{}, chunkBuf, true,
 				)
 				if err != nil {
 					return err
@@ -2402,6 +2552,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	newMan := &parsedManifest{
 		RunID:        oldMan.RunID,
 		Generation:   newGen,
+		Summary:      summary,
 		Header:       oldMan.Header,
 		MetaBytes:    updatedMeta,
 		DeferBytes:   defers,
@@ -2418,7 +2569,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	}
 
 	mBlockID, mEpoch, mPageOff, mPageCnt, err := s.appendStandardRecordWriteLocked(
-		RecManifest, oldMan.RunID, newGen, 0, manPayload, true,
+		RecManifest, oldMan.RunID, newGen, 0, &summary, manPayload, true,
 	)
 	if err != nil {
 		rollbackNew()
@@ -3235,7 +3386,12 @@ func (s *Store) readManifest(blockID uint32, wantEpoch uint64, pageOff, pageCnt 
 	if rh.RecordType != RecManifest {
 		return nil, ErrCorruptData
 	}
-	return decodeManifestPayload(rh.RunID, rh.Generation, payload)
+	m, err := decodeManifestPayload(rh.RunID, rh.Generation, payload)
+	if err != nil {
+		return nil, err
+	}
+	m.Summary = rh.Summary
+	return m, nil
 }
 
 func (s *Store) readManifestLocked(blockID uint32, wantEpoch uint64, pageOff, pageCnt uint16) (*parsedManifest, error) {
@@ -3451,32 +3607,31 @@ func (s *Store) assembleManifestRunUnpinned(m *parsedManifest) (*ColdRunData, er
 	}, nil
 }
 
-// readManifestRunWriteLocked validates and reads the complete ColdRunData for a
-// parsed Manifest while the caller holds writeMu.Lock() without holding s.mu
-// across disk I/O (used during AppendDelta segment compaction).
+// readManifestRunWriteLocked validates, pins and reads the complete
+// ColdRunData of a parsed Manifest for AppendDelta segment compaction.  the
+// caller locks writeMu and does not lock s.mu.  the pins stop defrag, which
+// runs without writeMu, from recycling a segment block during the read.
 func (s *Store) readManifestRunWriteLocked(m *parsedManifest) (*ColdRunData, error) {
-	s.mu.RLock()
+	ranges := make([]segRange, 0, len(m.StepDir)+1)
 	if m.Header.EventsSegIdx != EventsInlineSegIdx && m.Header.EventsLen > 0 {
-		if err := s.validateSegmentRangeLocked(m.Segments, segRange{
+		ranges = append(ranges, segRange{
 			startSegIdx: m.Header.EventsSegIdx,
 			offInSeg:    m.Header.EventsOff,
 			length:      m.Header.EventsLen,
-		}, nil, nil); err != nil {
-			s.mu.RUnlock()
-			return nil, err
-		}
+		})
 	}
 	for _, e := range m.StepDir {
-		if err := s.validateSegmentRangeLocked(m.Segments, segRange{
+		ranges = append(ranges, segRange{
 			startSegIdx: e.SegIdx,
 			offInSeg:    e.OffsetInSeg,
 			length:      e.Len,
-		}, nil, nil); err != nil {
-			s.mu.RUnlock()
-			return nil, err
-		}
+		})
 	}
-	s.mu.RUnlock()
+	pins, err := s.validateAndPinSegments(m.Segments, ranges)
+	if err != nil {
+		return nil, err
+	}
+	defer s.unpinBlocksForRead(pins)
 	return s.assembleManifestRunUnpinned(m)
 }
 
@@ -3645,48 +3800,131 @@ func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLS
 		}
 	}
 
-	s.pendingTombstones = append(s.pendingTombstones, TombstoneEntry{
-		RunID:      runID,
-		Generation: gen,
-		WALlsn:     walLSN,
+	s.tombSeq++
+	s.pendingTombstones = append(s.pendingTombstones, pendingTombstone{
+		TombstoneEntry: TombstoneEntry{
+			RunID:      runID,
+			Generation: gen,
+			WALlsn:     walLSN,
+		},
+		seq: s.tombSeq,
 	})
 	s.mu.Unlock()
 	return targets, nil, nil
 }
 
-// PendingTombstones returns the number of queued, not-yet-flushed tombstone
-// entries awaiting an explicit FlushTombstones call.
+// PendingTombstones returns the number of queued tombstone entries that no
+// flush has started to write.  it leaves out the entries that a running
+// flush writes, so a caller that flushes at a threshold does not start a
+// second flush for them.
 func (s *Store) PendingTombstones() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.pendingTombstones)
+	return len(s.pendingTombstones) - s.tombInFlight
+}
+
+// hasPendingTombstone reports whether any unflushed tombstone is queued for runID.
+func (s *Store) hasPendingTombstone(runID ulid.ULID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.pendingTombstones {
+		if s.pendingTombstones[i].RunID == runID {
+			return true
+		}
+	}
+	return false
 }
 
 // FlushTombstones persists all queued TombstoneEntries as RecTombstoneBatch
-// records in the active write-block with Fdatasync, frees any deferred Jumbo
-// blocks once the tombstones are durable, and returns the exact entries
-// durably flushed.
+// records in the active write-block with Fdatasync, queues the deferred Jumbo
+// blocks of those runs for RecycleFreedBlocks, and returns the entries this
+// call flushed.  with WithDurableLSN it writes only the entries whose WAL LSN
+// is durable.  a call returns without an Fdatasync when another flush already
+// made every entry queued before the call durable.
 func (s *Store) FlushTombstones() ([]TombstoneEntry, error) {
 	return s.flushTombstonesWithFence(0, false)
 }
 
 // FlushTombstonesUpTo persists only queued TombstoneEntries whose WALlsn == 0
-// or WALlsn <= maxWALlsn, frees only their corresponding deferred Jumbo blocks,
-// and leaves any tombstones with WALlsn > maxWALlsn queued in memory.
+// or WALlsn <= maxWALlsn, queues only their deferred Jumbo blocks for
+// RecycleFreedBlocks, and leaves any tombstones with WALlsn > maxWALlsn queued
+// in memory.
 func (s *Store) FlushTombstonesUpTo(maxWALlsn uint64) ([]TombstoneEntry, error) {
 	return s.flushTombstonesWithFence(maxWALlsn, true)
 }
 
+// tombFence returns the WAL LSN limit for a tombstone flush.  the durable LSN
+// from WithDurableLSN lowers any limit the caller gives.
+func (s *Store) tombFence(maxWALlsn uint64, hasLimit bool) (uint64, bool) {
+	if s.durableLSN == nil {
+		return maxWALlsn, hasLimit
+	}
+	durable := s.durableLSN()
+	if hasLimit && maxWALlsn < durable {
+		return maxWALlsn, true
+	}
+	return durable, true
+}
+
+func tombEligible(walLSN, fence uint64, limited bool) bool {
+	return !limited || walLSN == 0 || walLSN <= fence
+}
+
+// hasUnflushedTombstonesLocked reports whether a pending tombstone queued at
+// or before seq, or a deferred Jumbo free, is eligible under fence.  the caller
+// locks s.mu.
+func (s *Store) hasUnflushedTombstonesLocked(seq, fence uint64, limited bool) bool {
+	for i := range s.pendingTombstones {
+		pt := &s.pendingTombstones[i]
+		if pt.seq <= seq && tombEligible(pt.WALlsn, fence, limited) {
+			return true
+		}
+	}
+	for _, pj := range s.pendingFreeJumbos {
+		if tombEligible(pj.walLSN, fence, limited) {
+			return true
+		}
+	}
+	return false
+}
+
+// flushTombstonesWithFence is a group commit.  a caller needs only the
+// tombstones queued before it started, and returns without an Fdatasync when
+// an earlier flush wrote them.  a flush writes every eligible pending
+// tombstone, so it also covers the callers that wait for writeMu behind it.
 func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) ([]TombstoneEntry, error) {
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
 	defer s.endOp()
 
+	fence, limited := s.tombFence(maxWALlsn, hasLimit)
+	s.mu.RLock()
+	if err := s.checkWritableLocked(); err != nil {
+		s.mu.RUnlock()
+		return nil, err
+	}
+	want := s.tombSeq
+	need := s.hasUnflushedTombstonesLocked(want, fence, limited)
+	s.mu.RUnlock()
+	if !need {
+		return nil, nil
+	}
+
+	if s.flushWaitHook != nil {
+		s.flushWaitHook()
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkWritable(); err != nil {
+	s.mu.RLock()
+	if err := s.checkWritableLocked(); err != nil {
+		s.mu.RUnlock()
 		return nil, err
+	}
+	need = s.hasUnflushedTombstonesLocked(want, fence, limited)
+	s.mu.RUnlock()
+	if !need {
+		return nil, nil
 	}
 	return s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit)
 }
@@ -3809,30 +4047,40 @@ func (s *Store) MaxTombstoneGen(runID ulid.ULID) uint32 {
 	return maxGen
 }
 
-func (s *Store) drainPendingFreeJumbosWriteLocked(eligible []pendingFreeJumbo) error {
-	for _, pj := range eligible {
-		s.mu.RLock()
-		referenced := s.isJumboReferencedAnyLocked(pj.ref)
-		s.mu.RUnlock()
-
-		if !referenced {
-			if err := s.freeJumboBlockWriteLocked(pj.ref); err != nil {
-				return err
+// queuePendingFreeJumbosLocked moves the eligible deferred Jumbo frees, whose
+// tombstones are durable, to recycleQueue.  eligible keeps the order of
+// s.pendingFreeJumbos, and the caller locks s.mu.
+func (s *Store) queuePendingFreeJumbosLocked(eligible []pendingFreeJumbo) {
+	j := 0
+	kept := s.pendingFreeJumbos[:0]
+	for _, cur := range s.pendingFreeJumbos {
+		if j < len(eligible) && cur == eligible[j] {
+			j++
+			if !s.isJumboReferencedAnyLocked(cur.ref) {
+				s.queueJumboRecycleLocked(cur.ref)
 			}
+			continue
 		}
-
-		s.mu.Lock()
-		for i, cur := range s.pendingFreeJumbos {
-			if cur == pj {
-				copy(s.pendingFreeJumbos[i:], s.pendingFreeJumbos[i+1:])
-				s.pendingFreeJumbos[len(s.pendingFreeJumbos)-1] = pendingFreeJumbo{}
-				s.pendingFreeJumbos = s.pendingFreeJumbos[:len(s.pendingFreeJumbos)-1]
-				break
-			}
-		}
-		s.mu.Unlock()
+		kept = append(kept, cur)
 	}
-	return nil
+	clear(s.pendingFreeJumbos[len(kept):])
+	s.pendingFreeJumbos = kept
+}
+
+// removePendingTombstonesLocked removes committed from s.pendingTombstones.
+// committed keeps the order of s.pendingTombstones, and the caller locks s.mu.
+func (s *Store) removePendingTombstonesLocked(committed []TombstoneEntry) {
+	j := 0
+	kept := s.pendingTombstones[:0]
+	for _, cur := range s.pendingTombstones {
+		if j < len(committed) && cur.TombstoneEntry == committed[j] {
+			j++
+			continue
+		}
+		kept = append(kept, cur)
+	}
+	clear(s.pendingTombstones[len(kept):])
+	s.pendingTombstones = kept
 }
 
 // writeTombstonePagesWriteLocked writes entries as coalesced 1-page
@@ -3912,24 +4160,30 @@ func (s *Store) flushTombstonesWriteLocked() ([]TombstoneEntry, error) {
 	return s.flushTombstonesUpToWriteLocked(0, false)
 }
 
+// flushTombstonesUpToWriteLocked writes every pending tombstone that is
+// eligible under the fence and then queues the deferred Jumbo frees of the
+// same runs.  it does no Jumbo recycle I/O, so the flush costs one coalesced
+// write and one Fdatasync per chunk.  the caller locks writeMu and does not
+// lock s.mu.
 func (s *Store) flushTombstonesUpToWriteLocked(maxWALlsn uint64, hasLimit bool) ([]TombstoneEntry, error) {
-	s.mu.RLock()
-	// Snapshot eligible pending tombstones AND eligible deferred Jumbo frees
-	// under the same RLock so a Jumbo is never freed before its own tombstone
-	// is durably flushed, and tombstones with WALlsn > maxWALlsn stay buffered.
+	fence, limited := s.tombFence(maxWALlsn, hasLimit)
+	s.mu.Lock()
+	// take the tombstones and the Jumbo frees under one lock, so a Jumbo is
+	// queued only after its own tombstone is durable.
 	var toFlush []TombstoneEntry
-	for _, te := range s.pendingTombstones {
-		if !hasLimit || te.WALlsn == 0 || te.WALlsn <= maxWALlsn {
-			toFlush = append(toFlush, te)
+	for i := range s.pendingTombstones {
+		if pt := &s.pendingTombstones[i]; tombEligible(pt.WALlsn, fence, limited) {
+			toFlush = append(toFlush, pt.TombstoneEntry)
 		}
 	}
 	var eligibleJumbos []pendingFreeJumbo
 	for _, pj := range s.pendingFreeJumbos {
-		if !hasLimit || pj.walLSN == 0 || pj.walLSN <= maxWALlsn {
+		if tombEligible(pj.walLSN, fence, limited) {
 			eligibleJumbos = append(eligibleJumbos, pj)
 		}
 	}
-	s.mu.RUnlock()
+	s.tombInFlight = len(toFlush)
+	s.mu.Unlock()
 
 	if len(toFlush) == 0 && len(eligibleJumbos) == 0 {
 		return nil, nil
@@ -3939,30 +4193,21 @@ func (s *Store) flushTombstonesUpToWriteLocked(maxWALlsn uint64, hasLimit bool) 
 	if len(toFlush) > 0 {
 		flushed = make([]TombstoneEntry, 0, len(toFlush))
 		err := s.writeTombstonePagesWriteLocked(toFlush, func(_ uint32, _ uint64, committed []TombstoneEntry) {
-			// Remove only the exact committed entries from s.pendingTombstones
-			// (preserving order and keeping any entries with WALlsn > maxWALlsn
-			// or concurrently appended entries intact).
-			for _, cte := range committed {
-				for i, cur := range s.pendingTombstones {
-					if cur == cte {
-						copy(s.pendingTombstones[i:], s.pendingTombstones[i+1:])
-						s.pendingTombstones[len(s.pendingTombstones)-1] = TombstoneEntry{}
-						s.pendingTombstones = s.pendingTombstones[:len(s.pendingTombstones)-1]
-						break
-					}
-				}
-			}
+			s.removePendingTombstonesLocked(committed)
+			s.tombInFlight -= len(committed)
 			flushed = append(flushed, committed...)
 		})
 		if err != nil {
+			s.mu.Lock()
+			s.tombInFlight = 0
+			s.mu.Unlock()
 			return flushed, err
 		}
 	}
-	if len(eligibleJumbos) > 0 {
-		if err := s.drainPendingFreeJumbosWriteLocked(eligibleJumbos); err != nil {
-			return flushed, err
-		}
-	}
+	s.mu.Lock()
+	s.tombInFlight = 0
+	s.queuePendingFreeJumbosLocked(eligibleJumbos)
+	s.mu.Unlock()
 	return flushed, nil
 }
 
@@ -4074,6 +4319,8 @@ func (s *Store) Recover() (*RecoveredState, error) {
 	s.activeMaxWriteSeq = 0
 	s.pendingTombstones = nil
 	s.pendingFreeJumbos = nil
+	s.tombInFlight = 0
+	s.recycleQueue = nil
 
 	type recCand struct {
 		blockID    uint32
@@ -4457,6 +4704,7 @@ func (s *Store) Recover() (*RecoveredState, error) {
 				RecordType: vrh.RecordType,
 				Flags:      vrh.Flags,
 				Generation: vrh.Generation,
+				Summary:    vrh.Summary,
 			}
 			entries = append(entries, fe)
 			if vrh.WriteSeq > blockMaxSeq {
@@ -4612,11 +4860,9 @@ func (s *Store) Recover() (*RecoveredState, error) {
 		}
 	}
 
-	// Collect ALL non-tombstoned RecNormalRun / RecManifest candidates per RunID
-	// so that if an aborted DeltaSegment relocation leaves a newer RecManifest
-	// pointing to a stale/recycled block epoch, recovery falls back cleanly to
-	// the next-highest valid candidate instead of losing the run and reclaiming
-	// its Jumbo blocks.
+	// Collect ALL non-tombstoned RecNormalRun / RecManifest candidates per RunID.
+	// defrag can leave more than one copy of the newest generation, and only
+	// some of them reference blocks that still exist.
 	resolveWriteSeq := func(rc *recCand) (uint64, error) {
 		if rc.hasSeq {
 			return rc.writeSeq, nil
@@ -4710,15 +4956,27 @@ func (s *Store) Recover() (*RecoveredState, error) {
 	s.nextWriteSeq = maxWriteSeq
 
 	// Phase 2: Reconstruct LiveBytes, LargeRunBlocks (keyed by ColdLoc), and
-	// referenced Jumbo blocks by picking the highest-ranked valid candidate per
-	// run, cross-checking corruptJumbos and uncommittedOrFree so genuine
-	// corruption of a committed Jumbo fails closed while torn uncommitted
-	// Jumbos are cleanly recycled to BlockFree.
+	// referenced Jumbo blocks by picking the highest-ranked valid candidate at
+	// each run's newest generation.  a Jumbo is durable before its Manifest,
+	// and the Jumbos of an older generation are freed only after a newer
+	// generation or a tombstone is durable.  so when no copy of the newest
+	// generation is valid, the run lost acknowledged data, and Recover fails
+	// instead of restoring an older generation.  torn uncommitted Jumbos that
+	// no Manifest references are recycled to BlockFree.
 	referencedJumbos := make(map[uint32]bool)
+	// suspectJumbos are the Jumbo blocks that a Manifest which failed
+	// validation references.  Recover never recycles them, so the data stays
+	// on disk for repair.
+	suspectJumbos := make(map[uint32]bool)
 	for runID, cands := range candsByRun {
-		sawCorruptJumbo := false
+		topGen := cands[0].entry.Generation
+		var badErr error
+		var badBlock uint32
 		recovered := false
 		for _, rc := range cands {
+			if rc.entry.Generation != topGen {
+				break
+			}
 			isMan := rc.entry.RecordType == RecManifest
 			loc := EncodeColdLoc(
 				rc.blockID,
@@ -4737,20 +4995,18 @@ func (s *Store) Recover() (*RecoveredState, error) {
 				valid := true
 				for segIdx, seg := range m.Segments {
 					if seg.Flags&SegFlagJumbo != 0 {
-						if _, isCorrupt := corruptJumbos[seg.BlockID]; isCorrupt {
-							sawCorruptJumbo = true
+						_, isCorrupt := corruptJumbos[seg.BlockID]
+						_, isUncommitted := uncommittedOrFree[seg.BlockID]
+						if isCorrupt || isUncommitted {
 							valid = false
-							break
-						}
-						if _, isUncommitted := uncommittedOrFree[seg.BlockID]; isUncommitted {
-							sawCorruptJumbo = true
-							valid = false
+							badBlock = seg.BlockID
 							break
 						}
 					}
 					bm, ok := s.blocks[seg.BlockID]
 					if !ok || bm.State == BlockFree || (bm.BlockEpoch&MaxSegmentEpoch) != seg.BlockEpoch {
 						valid = false
+						badBlock = seg.BlockID
 						break
 					}
 					switch {
@@ -4786,9 +5042,18 @@ func (s *Store) Recover() (*RecoveredState, error) {
 					}
 				}
 				if !valid {
-					// Fall back to the next-highest candidate (e.g., prior valid
-					// Manifest when an aborted DeltaSegment relocation left a
-					// dangling newer Manifest pointing to a recycled block epoch).
+					// another copy at the same generation can still be valid.
+					for _, seg := range m.Segments {
+						if seg.Flags&SegFlagJumbo != 0 {
+							suspectJumbos[seg.BlockID] = true
+						}
+					}
+					if badErr == nil {
+						badErr = fmt.Errorf(
+							"%w: run %s generation %d has no valid copy: manifest in block %d page %d references missing or invalid block %d",
+							ErrCorruptData, runID, topGen, rc.blockID, rc.entry.PageOff, badBlock,
+						)
+					}
 					continue
 				}
 				acct := buildLargeRunAccounting(runID, loc, rc.entry.Generation, m.Segments)
@@ -4810,18 +5075,19 @@ func (s *Store) Recover() (*RecoveredState, error) {
 				Loc:        loc,
 				Generation: rc.entry.Generation,
 				IsManifest: isMan,
+				Summary:    rc.entry.Summary,
 			}
 			recovered = true
 			break
 		}
-		if !recovered && sawCorruptJumbo {
-			return nil, ErrCorruptData
+		if !recovered {
+			return nil, badErr
 		}
 	}
 
 	// Reclaim orphan Jumbo blocks whose Manifest never committed or was deleted.
 	for _, jb := range jumboBlocks {
-		if referencedJumbos[jb.BlockID] {
+		if referencedJumbos[jb.BlockID] || suspectJumbos[jb.BlockID] {
 			continue
 		}
 		meta := s.blocks[jb.BlockID]
@@ -4839,7 +5105,9 @@ func (s *Store) Recover() (*RecoveredState, error) {
 	if len(corruptJumbos) > 0 {
 		corruptIDs := make([]uint32, 0, len(corruptJumbos))
 		for id := range corruptJumbos {
-			corruptIDs = append(corruptIDs, id)
+			if !suspectJumbos[id] {
+				corruptIDs = append(corruptIDs, id)
+			}
 		}
 		sort.Slice(corruptIDs, func(i, j int) bool { return corruptIDs[i] < corruptIDs[j] })
 		for _, id := range corruptIDs {
@@ -4877,7 +5145,9 @@ func (s *Store) Recover() (*RecoveredState, error) {
 	if len(uncommittedOrFree) > 0 {
 		freeIDs := make([]uint32, 0, len(uncommittedOrFree))
 		for id := range uncommittedOrFree {
-			freeIDs = append(freeIDs, id)
+			if !suspectJumbos[id] {
+				freeIDs = append(freeIDs, id)
+			}
 		}
 		sort.Slice(freeIDs, func(i, j int) bool { return freeIDs[i] < freeIDs[j] })
 		for _, id := range freeIDs {

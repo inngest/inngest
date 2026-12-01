@@ -1,6 +1,8 @@
 package wal
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -35,7 +37,17 @@ var (
 	// ErrCorruptBatch is returned when a batch frame fails CRC32C, LZ4, or
 	// framing validation during replay or recovery of a durable segment.
 	ErrCorruptBatch = errors.New("statestore/wal: corrupt batch")
+	// ErrStaleTerm is returned when a record's Term is below its shard's
+	// LastTerm.  Without this check, a deposed primary can write after a
+	// newer term has started on the shard.
+	ErrStaleTerm = errors.New("statestore/wal: term below shard last term")
+	// ErrInvalidTermBarrier is returned when a RecTermBarrier does not start
+	// a new term directly after the shard's last record.  See AppendTermBarrier.
+	ErrInvalidTermBarrier = errors.New("statestore/wal: invalid term barrier")
 )
+
+// lockName is the sys.Locker lock that Open takes on its FileStore.
+const lockName = "wal.lock"
 
 // Option configures a WAL instance.
 type Option func(*walConfig)
@@ -156,9 +168,11 @@ type segmentMeta struct {
 	name        string
 	file        sys.File // non-nil only for the active unsealed segment
 	sealed      bool
-	writeOff    int64 // active segment next write offset
-	dataEndOff  int64 // sealed segment end of batch frames (== footer offset)
-	fileSize    int64 // total file size in bytes
+	hdrCRC      uint32 // header CRC, the salt of the footer CRC
+	dataOff     int64  // offset of the first batch frame, after the shard states
+	writeOff    int64  // active segment next write offset
+	dataEndOff  int64  // sealed segment end of batch frames (== footer offset)
+	fileSize    int64  // total file size in bytes
 	minLSN      uint64
 	maxLSN      uint64
 	recordCount uint32
@@ -204,6 +218,7 @@ type WAL struct {
 	closing        bool
 
 	fs            sys.FileStore
+	lock          io.Closer // lockName on fs, nil when fs is not a sys.Locker
 	clock         sys.Clock
 	segmentBytes  int64
 	maxBatchBytes int
@@ -227,9 +242,9 @@ type WAL struct {
 	pendingDone         chan struct{}
 	pendingLeaderWaiter bool
 	firstPendingMono    time.Duration
-	recyclePending        []Record
-	recycleArena          []byte
-	encScratch            batchEncoderScratch
+	recyclePending      []Record
+	recycleArena        []byte
+	encScratch          batchEncoderScratch
 
 	flushTimer sys.Timer
 	timerGen   uint64
@@ -246,6 +261,12 @@ type WAL struct {
 	haltedAtomic atomic.Bool
 	haltErr      error
 	closed       bool
+
+	// ckptMu serializes SetCheckpoint and Close, and is locked before mu.
+	// SetCheckpoint does its file I/O without mu, so appends do not wait for
+	// that I/O.
+	ckptMu sync.Mutex
+	ckpts  map[uint32]uint64
 }
 
 type segFileInfo struct {
@@ -257,10 +278,15 @@ type segFileInfo struct {
 //
 // Sealed segments are loaded via their trailing per-shard index footer (fast
 // path without scanning batch payloads). An active or mid-seal trailing segment
-// is scanned forward from SegmentHeaderSize, truncating any torn or corrupt
+// is scanned forward from its first batch frame, truncating any torn or corrupt
 // tail, re-dirtying all recovered pages via Pwrite, and calling Fdatasync
 // before resuming appends.
-func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
+//
+// When fs implements sys.Locker, Open takes the lock "wal.lock" until Close.
+// A second Open on the same directory returns an error that wraps
+// sys.ErrLocked, because two writers truncate and overwrite each other's
+// segments.
+func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 	if fs == nil {
 		return nil, errors.New("statestore/wal: nil FileStore")
 	}
@@ -274,12 +300,25 @@ func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
 		cfg.clock = sys.NewRealClock()
 	}
 
+	var lock io.Closer
+	if l, ok := fs.(sys.Locker); ok {
+		if lock, err = l.Lock(lockName); err != nil {
+			return nil, fmt.Errorf("statestore/wal: another WAL is open on this directory: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				_ = lock.Close()
+			}
+		}()
+	}
+
 	names, err := fs.List()
 	if err != nil {
 		return nil, fmt.Errorf("statestore/wal: list segments: %w", err)
 	}
 
 	var segFiles []segFileInfo
+	hasCheckpoint := false
 	for _, name := range names {
 		if strings.HasPrefix(name, "wal-s") {
 			return nil, fmt.Errorf("%w: legacy striped WAL file %q is unsupported", ErrCorruptSegment, name)
@@ -287,6 +326,7 @@ func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
 		if id, ok := parseSegmentFilename(name); ok {
 			segFiles = append(segFiles, segFileInfo{id: id, name: name})
 		}
+		hasCheckpoint = hasCheckpoint || name == checkpointFilename
 	}
 	sort.Slice(segFiles, func(i, j int) bool {
 		return segFiles[i].id < segFiles[j].id
@@ -294,6 +334,7 @@ func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
 
 	w := &WAL{
 		fs:            fs,
+		lock:          lock,
 		clock:         cfg.clock,
 		segmentBytes:  cfg.segmentBytes,
 		maxBatchBytes: cfg.maxBatchBytes,
@@ -301,6 +342,7 @@ func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
 		nextSegID:     1,
 		durableShards: make(map[uint32]ShardState),
 		stagedShards:  make(map[uint32]ShardState),
+		ckpts:         make(map[uint32]uint64),
 	}
 	w.leaderCond = sync.NewCond(&w.mu)
 	w.walDelayNS.Store(int64(cfg.walDelay))
@@ -308,7 +350,13 @@ func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
 	hasOriginSegment := len(segFiles) > 0 && segFiles[0].id == 1
 	for i, sf := range segFiles {
 		isLast := i == len(segFiles)-1
-		if err := w.recoverSegment(sf, isLast, hasOriginSegment); err != nil {
+		if err := w.recoverSegment(sf, isLast, i > 0, hasOriginSegment); err != nil {
+			_ = w.closeActiveHandle()
+			return nil, err
+		}
+	}
+	if hasCheckpoint {
+		if err := w.loadCheckpoint(); err != nil {
 			_ = w.closeActiveHandle()
 			return nil, err
 		}
@@ -339,7 +387,7 @@ func (w *WAL) closeActiveHandle() error {
 	return nil
 }
 
-func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool) error {
+func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginSegment bool) error {
 	f, err := w.fs.Open(sf.name)
 	if err != nil {
 		return fmt.Errorf("statestore/wal: open %s: %w", sf.name, err)
@@ -355,25 +403,17 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool)
 		w.nextSegID = sf.id + 1
 	}
 
-	// Validate 40-byte segment header.
-	var hdrBuf [SegmentHeaderSize]byte
-	var hdr segmentHeader
-	headerValid := false
-	if size >= SegmentHeaderSize {
-		n, readErr := readFullAt(f, hdrBuf[:], 0)
-		if readErr == nil && n == SegmentHeaderSize {
-			var decErr error
-			hdr, decErr = decodeSegmentHeader(hdrBuf[:])
-			if decErr == nil && hdr.SegmentID == sf.id {
-				headerValid = true
-			}
-		}
-	}
+	hdr, headerValid := readSegmentHeader(f, sf.id, size)
 	if !headerValid {
+		// A trailing segment after a prior segment with no valid batch is an
+		// orphan left by a crash mid-rotation. The very first segment (id == 1)
+		// with size <= SegmentHeaderSize and no prior segment is a crash during
+		// initial creation. Any sole remaining segment with id > 1 holds
+		// BaseLSN and per-shard LastTerm floors after Reclaim and must fail closed.
+		orphan := (hasPriorSegment && isLast && (size <= SegmentHeaderSize || !hasValidBatchAfter(f, sf.id, SegmentHeaderSize, size, w.durableLSN))) ||
+			(!hasPriorSegment && isLast && sf.id == 1 && size <= SegmentHeaderSize)
 		_ = f.Close()
-		if isLast && size <= SegmentHeaderSize {
-			// Empty or torn trailing segment created during rotation before
-			// header durability; discard it cleanly.
+		if orphan {
 			if rmErr := w.fs.Remove(sf.name); rmErr != nil {
 				return fmt.Errorf("statestore/wal: remove orphan trailing segment %s: %w", sf.name, rmErr)
 			}
@@ -388,60 +428,52 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool)
 	// Preserve monotonic LSN floor across restarts even if all prior segments
 	// were reclaimed and the remaining active segment is empty.
 	w.durableLSN = max(w.durableLSN, hdr.BaseLSN)
+	dataOff := SegmentHeaderSize + int64(len(hdr.States))*shardStateSize
+	for _, st := range hdr.States {
+		if prev, ok := w.durableShards[st.ShardID]; ok && prev != st {
+			_ = f.Close()
+			return fmt.Errorf("%w: %s shard %d state %+v does not match earlier segments %+v", ErrCorruptSegment, sf.name, st.ShardID, st, prev)
+		}
+		w.durableShards[st.ShardID] = st
+	}
 
 	// Fast path: check for a valid trailing SegmentTrailer + SegmentFooter.
-	if size >= SegmentHeaderSize+SegmentTrailerSize {
-		var trBuf [SegmentTrailerSize]byte
-		if n, rErr := readFullAt(f, trBuf[:], size-SegmentTrailerSize); rErr == nil && n == SegmentTrailerSize {
-			if tr, trErr := decodeSegmentTrailer(trBuf[:]); trErr == nil {
-				if tr.FooterOff >= SegmentHeaderSize &&
-					tr.FooterLen >= footerHeaderSize &&
-					tr.FooterOff <= uint64(size-SegmentTrailerSize) &&
-					tr.FooterOff <= math.MaxInt64 &&
-					uint64(tr.FooterLen) == uint64(size-SegmentTrailerSize)-tr.FooterOff {
-					footerBuf := make([]byte, tr.FooterLen)
-					if fn, fErr := readFullAt(f, footerBuf, int64(tr.FooterOff)); fErr == nil && uint32(fn) == tr.FooterLen {
-						if footer, decErr := decodeSegmentFooter(footerBuf, trBuf[:], tr); decErr == nil {
-							// Valid sealed segment!
-							if footer.MinLSN > 0 && footer.MinLSN <= w.durableLSN {
-								_ = f.Close()
-								return fmt.Errorf("%w: %s non-monotonic LSN %d <= %d", ErrCorruptSegment, sf.name, footer.MinLSN, w.durableLSN)
-							}
-							_ = f.Close()
-							seg := &segmentMeta{
-								id:          sf.id,
-								name:        sf.name,
-								sealed:      true,
-								dataEndOff:  int64(tr.FooterOff),
-								fileSize:    size,
-								minLSN:      footer.MinLSN,
-								maxLSN:      footer.MaxLSN,
-								recordCount: footer.TotalRecords,
-								sortedSpans: footer.Spans,
-							}
-							if seg.maxLSN > w.durableLSN {
-								w.durableLSN = seg.maxLSN
-							}
-							for _, sp := range footer.Spans {
-								w.durableShards[sp.ShardID] = ShardState{
-									ShardID:    sp.ShardID,
-									LastTerm:   sp.LastTerm,
-									DurableLSN: sp.MaxLSN,
-									PrefixHash: sp.LastPrefixHash,
-								}
-							}
-							w.segments = append(w.segments, seg)
-							return nil
-						}
-					}
-				}
+	if footer, footerOff, ok := readSealedFooter(f, sf.id, hdr.CRC32C, dataOff, size); ok {
+		_ = f.Close()
+		if footer.MinLSN <= w.durableLSN {
+			return fmt.Errorf("%w: %s non-monotonic LSN %d <= %d", ErrCorruptSegment, sf.name, footer.MinLSN, w.durableLSN)
+		}
+		for _, sp := range footer.Spans {
+			if prev, ok := w.durableShards[sp.ShardID]; ok && sp.LastTerm < prev.LastTerm {
+				return fmt.Errorf("%w: %s shard %d term %d after term %d", ErrCorruptSegment, sf.name, sp.ShardID, sp.LastTerm, prev.LastTerm)
+			}
+			w.durableShards[sp.ShardID] = ShardState{
+				ShardID:    sp.ShardID,
+				LastTerm:   sp.LastTerm,
+				DurableLSN: sp.MaxLSN,
+				PrefixHash: sp.LastPrefixHash,
 			}
 		}
+		w.durableLSN = max(w.durableLSN, footer.MaxLSN)
+		w.segments = append(w.segments, &segmentMeta{
+			id:          sf.id,
+			name:        sf.name,
+			sealed:      true,
+			hdrCRC:      hdr.CRC32C,
+			dataOff:     dataOff,
+			dataEndOff:  footerOff,
+			fileSize:    size,
+			minLSN:      footer.MinLSN,
+			maxLSN:      footer.MaxLSN,
+			recordCount: footer.TotalRecords,
+			sortedSpans: footer.Spans,
+		})
+		return nil
 	}
 
 	// Slow path: unsealed active segment or crash mid-seal / bit-rotted footer.
-	// Scan batch frames sequentially from SegmentHeaderSize.
-	off := int64(SegmentHeaderSize)
+	// Scan batch frames sequentially from dataOff.
+	off := dataOff
 	lastValidOff := off
 	var failedFrameEnd int64
 	shardSpans := make(map[uint32]*ShardSpan)
@@ -487,6 +519,14 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool)
 		// Batch is valid; update recovered state.
 		for i := range recs {
 			rec := &recs[i]
+			prev := w.durableShards[rec.ShardID]
+			if err := checkTerm(prev, rec); err != nil {
+				_ = f.Close()
+				if errors.Is(err, ErrStaleTerm) {
+					return fmt.Errorf("%w: %s shard %d lsn %d term %d after term %d", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, rec.Term, prev.LastTerm)
+				}
+				return fmt.Errorf("%w: %s shard %d lsn %d: %v", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, err)
+			}
 			if segMinLSN == 0 {
 				segMinLSN = rec.LSN
 			}
@@ -564,6 +604,8 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool)
 			name:        sf.name,
 			file:        f,
 			sealed:      false,
+			hdrCRC:      hdr.CRC32C,
+			dataOff:     dataOff,
 			writeOff:    lastValidOff,
 			fileSize:    lastValidOff,
 			minLSN:      segMinLSN,
@@ -608,6 +650,8 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool)
 		id:          sf.id,
 		name:        sf.name,
 		sealed:      true,
+		hdrCRC:      hdr.CRC32C,
+		dataOff:     dataOff,
 		dataEndOff:  lastValidOff,
 		fileSize:    size,
 		minLSN:      segMinLSN,
@@ -617,6 +661,98 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool)
 	}
 	w.segments = append(w.segments, seg)
 	return nil
+}
+
+// readSegmentHeader reads the segment header and the shard states after it.
+// It returns false when they are torn, corrupt or belong to another segment.
+func readSegmentHeader(f sys.File, segID uint64, size int64) (segmentHeader, bool) {
+	var fixed [SegmentHeaderSize]byte
+	if size < SegmentHeaderSize {
+		return segmentHeader{}, false
+	}
+	if _, err := readFullAt(f, fixed[:], 0); err != nil {
+		return segmentHeader{}, false
+	}
+	buf := fixed[:]
+	if stateLen := headerStateLen(fixed[:]); stateLen > 0 {
+		if stateLen > size-SegmentHeaderSize {
+			return segmentHeader{}, false
+		}
+		buf = make([]byte, SegmentHeaderSize+stateLen)
+		copy(buf, fixed[:])
+		if _, err := readFullAt(f, buf[SegmentHeaderSize:], SegmentHeaderSize); err != nil {
+			return segmentHeader{}, false
+		}
+	}
+	hdr, err := decodeSegmentHeader(buf)
+	if err != nil || hdr.SegmentID != segID {
+		return segmentHeader{}, false
+	}
+	return hdr, true
+}
+
+// readSealedFooter reads the footer of a sealed segment and returns it with
+// its offset.  It returns false when the segment is not sealed.  The footer
+// CRC must use the segment's header CRC as salt, the first span must start at
+// dataOff with a batch frame ending at or before the footer, and the last batch
+// frame must verify its full CRC32C/payload and end exactly where the footer
+// starts.  Without these checks, a record payload that ends with footer and
+// trailer bytes makes Open treat an active segment as sealed.
+func readSealedFooter(f sys.File, segID uint64, salt uint32, dataOff, size int64) (segmentFooter, int64, bool) {
+	if size < dataOff+BatchHeaderSize+footerHeaderSize+SegmentTrailerSize {
+		return segmentFooter{}, 0, false
+	}
+	var trBuf [SegmentTrailerSize]byte
+	if _, err := readFullAt(f, trBuf[:], size-SegmentTrailerSize); err != nil {
+		return segmentFooter{}, 0, false
+	}
+	tr, err := decodeSegmentTrailer(trBuf[:])
+	if err != nil ||
+		tr.FooterLen < footerHeaderSize ||
+		tr.FooterOff > uint64(size-SegmentTrailerSize) ||
+		uint64(tr.FooterLen) != uint64(size-SegmentTrailerSize)-tr.FooterOff {
+		return segmentFooter{}, 0, false
+	}
+	footerOff := int64(tr.FooterOff)
+	footerBuf := make([]byte, tr.FooterLen)
+	if _, err := readFullAt(f, footerBuf, footerOff); err != nil {
+		return segmentFooter{}, 0, false
+	}
+	footer, err := decodeSegmentFooter(salt, dataOff, footerBuf, trBuf[:], tr)
+	if err != nil || footer.FirstBatchOff != dataOff || footer.LastBatchOff < dataOff {
+		return segmentFooter{}, 0, false
+	}
+	var firstHdrRaw [BatchHeaderSize]byte
+	if _, err := readFullAt(f, firstHdrRaw[:], dataOff); err != nil {
+		return segmentFooter{}, 0, false
+	}
+	firstHdr, err := decodeBatchHeader(firstHdrRaw[:])
+	if err != nil {
+		return segmentFooter{}, 0, false
+	}
+	firstEnd := dataOff + BatchHeaderSize + int64(firstHdr.CompressedLen)
+	if firstEnd < dataOff || firstEnd > footerOff {
+		return segmentFooter{}, 0, false
+	}
+	var bhdrRaw [BatchHeaderSize]byte
+	if _, err := readFullAt(f, bhdrRaw[:], footer.LastBatchOff); err != nil {
+		return segmentFooter{}, 0, false
+	}
+	bhdr, err := decodeBatchHeader(bhdrRaw[:])
+	if err != nil ||
+		bhdr.LastLSN != footer.MaxLSN ||
+		footer.LastBatchOff+BatchHeaderSize+int64(bhdr.CompressedLen) != footerOff {
+		return segmentFooter{}, 0, false
+	}
+	payload := make([]byte, bhdr.CompressedLen)
+	if _, err := readFullAt(f, payload, footer.LastBatchOff+BatchHeaderSize); err != nil {
+		return segmentFooter{}, 0, false
+	}
+	recs, err := decodeBatchPayload(segID, bhdrRaw[:], bhdr, payload)
+	if err != nil || len(recs) == 0 || recs[len(recs)-1].LSN != footer.MaxLSN {
+		return segmentFooter{}, 0, false
+	}
+	return footer, footerOff, true
 }
 
 // redirtyFileRange reads [0 .. endOff) from f and writes it back in bounded
@@ -897,6 +1033,9 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 	}
 
 	prevSt := w.stagedShards[r.ShardID]
+	if err := checkTerm(prevSt, &r); err != nil {
+		return StagedAppend{}, err
+	}
 	expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
 	if r.PrefixHash == 0 {
 		r.PrefixHash = expectedHash
@@ -1160,6 +1299,14 @@ func (w *WAL) AppendSync(rec Record) (uint64, error) {
 
 // AppendTermBarrier flushes all pending buffered records together with a
 // RecTermBarrier and immediately calls Fdatasync, bypassing any T_wal delay.
+//
+// The barrier starts term on shardID directly after the shard's last record.
+// term must be above the shard's LastTerm, prevTerm must equal LastTerm, and
+// prevLSN must equal the LSN of the shard's last staged record.  These are
+// ShardState(shardID).LastTerm and DurableLSN once Flush returns, or 0 and 0
+// for a shard with no records.  Otherwise it returns ErrInvalidTermBarrier
+// and writes nothing.  After the barrier, a record of shardID with a lower
+// term fails with ErrStaleTerm.
 func (w *WAL) AppendTermBarrier(shardID uint32, term, prevTerm, prevLSN uint64) (uint64, error) {
 	return w.AppendSync(Record{
 		Type:    RecTermBarrier,
@@ -1223,6 +1370,27 @@ func (w *WAL) MaybeFlush() (bool, error) {
 	return false, nil
 }
 
+// checkTerm checks r against prev, the last staged state of r's shard.  A
+// record must not have a term below prev.LastTerm, and a RecTermBarrier must
+// follow the rules in AppendTermBarrier.
+func checkTerm(prev ShardState, r *Record) error {
+	if r.Type == RecTermBarrier {
+		tb, err := DecodeTermBarrier(r.Payload)
+		if err != nil {
+			return err
+		}
+		if tb.Term != r.Term || tb.Term <= prev.LastTerm || tb.PrevTerm != prev.LastTerm || tb.PrevLSN != prev.DurableLSN {
+			return fmt.Errorf("%w: shard %d record term %d barrier %+v, shard last term %d last lsn %d",
+				ErrInvalidTermBarrier, r.ShardID, r.Term, tb, prev.LastTerm, prev.DurableLSN)
+		}
+		return nil
+	}
+	if r.Term < prev.LastTerm {
+		return fmt.Errorf("%w: shard %d term %d, last term %d", ErrStaleTerm, r.ShardID, r.Term, prev.LastTerm)
+	}
+	return nil
+}
+
 // prepareRecordsLocked validates and normalizes recs without mutating WAL state
 // so validation failures are completely atomic.
 func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error) {
@@ -1255,6 +1423,9 @@ func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error)
 		prevSt, ok := localShards[r.ShardID]
 		if !ok {
 			prevSt = w.stagedShards[r.ShardID]
+		}
+		if err := checkTerm(prevSt, &r); err != nil {
+			return nil, 0, 0, err
 		}
 		expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
 		if r.PrefixHash == 0 {
@@ -1327,7 +1498,31 @@ func (w *WAL) haltLocked(cause error) error {
 	return w.haltedErrLocked()
 }
 
-func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64) (*segmentMeta, error) {
+// shardStatesLocked returns every durable ShardState sorted by ShardID, for
+// the header of the next segment.
+func (w *WAL) shardStatesLocked() []ShardState {
+	if len(w.durableShards) == 0 {
+		return nil
+	}
+	states := make([]ShardState, 0, len(w.durableShards))
+	for _, st := range w.durableShards {
+		states = append(states, st)
+	}
+	sort.Slice(states, func(i, j int) bool {
+		return states[i].ShardID < states[j].ShardID
+	})
+	return states
+}
+
+func (w *WAL) nextSealNonce() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return binary.LittleEndian.Uint64(b[:])
+	}
+	return uint64(w.clock.Now().UnixNano())
+}
+
+func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, states []ShardState) (*segmentMeta, error) {
 	name := segmentFilename(segID)
 	f, err := w.fs.Open(name)
 	if err != nil {
@@ -1336,14 +1531,16 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64) 
 	if p, ok := f.(sys.Preallocator); ok && w.segmentBytes > 0 {
 		_ = p.Preallocate(w.segmentBytes)
 	}
-	hdr := encodeSegmentHeader(segmentHeader{
+	hdr, hdrCRC := encodeSegmentHeader(segmentHeader{
 		Version:    segmentVersion,
 		Flags:      0,
 		SegmentID:  segID,
 		CreatedSec: createdSec,
 		BaseLSN:    baseLSN,
+		SealNonce:  w.nextSealNonce(),
+		States:     states,
 	})
-	if n, wErr := f.Pwrite(hdr[:], 0); wErr != nil || n != len(hdr) {
+	if n, wErr := f.Pwrite(hdr, 0); wErr != nil || n != len(hdr) {
 		_ = f.Close()
 		if wErr == nil {
 			wErr = io.ErrShortWrite
@@ -1363,8 +1560,10 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64) 
 		name:       name,
 		file:       f,
 		sealed:     false,
-		writeOff:   SegmentHeaderSize,
-		fileSize:   SegmentHeaderSize,
+		hdrCRC:     hdrCRC,
+		dataOff:    int64(len(hdr)),
+		writeOff:   int64(len(hdr)),
+		fileSize:   int64(len(hdr)),
 		shardSpans: make(map[uint32]*ShardSpan),
 	}, nil
 }
@@ -1415,9 +1614,10 @@ func (w *WAL) leadFlushLocked() error {
 		segID := w.nextSegID
 		createdSec := w.clock.Now().Unix()
 		baseLSN := w.durableLSN
+		states := w.shardStatesLocked()
 		w.mu.Unlock()
 
-		newSeg, err := w.createSegmentFile(segID, createdSec, baseLSN)
+		newSeg, err := w.createSegmentFile(segID, createdSec, baseLSN, states)
 
 		w.mu.Lock()
 		if err != nil {
@@ -1619,7 +1819,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	seg := w.active
 	spans := sortedSpansFromMap(seg.shardSpans)
 	footerOff := seg.writeOff
-	footerAndTrailer, err := encodeFooterAndTrailer(uint64(footerOff), seg.minLSN, seg.maxLSN, spans)
+	footerAndTrailer, err := encodeFooterAndTrailer(seg.hdrCRC, uint64(footerOff), seg.minLSN, seg.maxLSN, spans)
 	if err != nil {
 		return w.haltLocked(err)
 	}
@@ -1628,6 +1828,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	nextSegID := w.nextSegID
 	createdSec := w.clock.Now().Unix()
 	baseLSN := w.durableLSN
+	states := w.shardStatesLocked()
 
 	// Release w.mu across footer write/Fdatasync and next-segment creation so
 	// concurrent writers keep staging into w.pending without blocking. Keep
@@ -1649,7 +1850,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	var newSeg *segmentMeta
 	var openErr error
 	if sealErr == nil {
-		newSeg, openErr = w.createSegmentFile(nextSegID, createdSec, baseLSN)
+		newSeg, openErr = w.createSegmentFile(nextSegID, createdSec, baseLSN, states)
 	}
 
 	w.mu.Lock()
@@ -1692,7 +1893,7 @@ func (w *WAL) Replay(fromLSN uint64, fn func(Record) error) error {
 		if seg.recordCount == 0 || seg.maxLSN < fromLSN {
 			continue
 		}
-		if err := w.replaySegmentRangeLocked(seg, SegmentHeaderSize, seg.endOfBatches(), false, 0, fromLSN, fn); err != nil {
+		if err := w.replaySegmentRangeLocked(seg, seg.dataOff, seg.endOfBatches(), false, 0, fromLSN, fn); err != nil {
 			return err
 		}
 	}
@@ -1765,6 +1966,13 @@ func (w *WAL) replaySegmentRangeLocked(
 	var hdrRaw [BatchHeaderSize]byte
 	off := startOff
 
+	var shardPrevTerm uint64
+	var hasShardPrevTerm bool
+	var lastTerms map[uint32]uint64
+	if !filterShard {
+		lastTerms = make(map[uint32]uint64)
+	}
+
 	for {
 		if filterShard {
 			if off > endLimit || off >= dataEnd {
@@ -1808,10 +2016,22 @@ func (w *WAL) replaySegmentRangeLocked(
 
 		for i := range recs {
 			rec := recs[i]
-			if rec.LSN < fromLSN {
-				continue
+			if filterShard {
+				if rec.ShardID != shardID {
+					continue
+				}
+				if hasShardPrevTerm && rec.Term < shardPrevTerm {
+					return fmt.Errorf("%w: %s shard %d lsn %d term %d after term %d", ErrCorruptBatch, seg.name, rec.ShardID, rec.LSN, rec.Term, shardPrevTerm)
+				}
+				shardPrevTerm = rec.Term
+				hasShardPrevTerm = true
+			} else {
+				if prevTerm, ok := lastTerms[rec.ShardID]; ok && rec.Term < prevTerm {
+					return fmt.Errorf("%w: %s shard %d lsn %d term %d after term %d", ErrCorruptBatch, seg.name, rec.ShardID, rec.LSN, rec.Term, prevTerm)
+				}
+				lastTerms[rec.ShardID] = rec.Term
 			}
-			if filterShard && rec.ShardID != shardID {
+			if rec.LSN < fromLSN {
 				continue
 			}
 			if err := fn(rec); err != nil {
@@ -1959,6 +2179,131 @@ func (w *WAL) Reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 	return reclaimed, nil
 }
 
+// loadCheckpoint reads the multi-shard checkpoint file during Open. For each
+// entry with LSN > 0 it raises durableLSN to at least LSN-1 so the WAL never
+// assigns an LSN that the next recovery skips.
+func (w *WAL) loadCheckpoint() error {
+	f, err := w.fs.Open(checkpointFilename)
+	if err != nil {
+		return fmt.Errorf("statestore/wal: open %s: %w", checkpointFilename, err)
+	}
+	defer func() { _ = f.Close() }()
+	size, err := f.Size()
+	if err != nil {
+		return fmt.Errorf("statestore/wal: stat %s: %w", checkpointFilename, err)
+	}
+	if size < checkpointHeaderSize+checkpointCRCSize || size > maxDecodableBatchRawBytes {
+		return fmt.Errorf("%w: %s size %d", ErrCorruptSegment, checkpointFilename, size)
+	}
+	buf := make([]byte, size)
+	if _, err := readFullAt(f, buf, 0); err != nil {
+		return fmt.Errorf("%w: %s read: %v", ErrCorruptSegment, checkpointFilename, err)
+	}
+	entries, ok := decodeCheckpoint(buf)
+	if !ok {
+		return fmt.Errorf("%w: %s fails its checksum", ErrCorruptSegment, checkpointFilename)
+	}
+	for _, e := range entries {
+		w.ckpts[e.ShardID] = e.LSN
+		if e.LSN > 0 {
+			w.durableLSN = max(w.durableLSN, e.LSN-1)
+		}
+	}
+	return nil
+}
+
+// Checkpoint returns the LSN that the last SetCheckpoint for shardID made
+// durable, or 0 when there is none. Recovery of shardID starts to replay at
+// this LSN.
+func (w *WAL) Checkpoint(shardID uint32) uint64 {
+	w.ckptMu.Lock()
+	defer w.ckptMu.Unlock()
+	return w.ckpts[shardID]
+}
+
+// SetCheckpoint durably records lsn as the LSN where recovery of shardID
+// starts to replay. The caller must first make the effect of every record of
+// shardID below lsn durable outside the WAL, because recovery skips those
+// records. An lsn above DurableLSN()+1 is lowered to DurableLSN()+1. An lsn of
+// 0 or at or below the recorded checkpoint for shardID writes nothing.
+//
+// Checkpoints are stored independently per shard in a sorted table inside
+// wal.ckpt. A failed directory sync halts the WAL, because the segment files
+// share that directory.
+func (w *WAL) SetCheckpoint(shardID uint32, lsn uint64) error {
+	w.ckptMu.Lock()
+	defer w.ckptMu.Unlock()
+
+	w.mu.RLock()
+	var stateErr error
+	switch {
+	case w.closed || w.closing:
+		stateErr = ErrWALClosed
+	case w.halted:
+		stateErr = w.haltedErrLocked()
+	}
+	durable := w.durableLSN
+	w.mu.RUnlock()
+	if stateErr != nil {
+		return stateErr
+	}
+	if durable < math.MaxUint64 {
+		lsn = min(lsn, durable+1)
+	}
+	if lsn == 0 || lsn <= w.ckpts[shardID] {
+		return nil
+	}
+
+	entries := make([]checkpointEntry, 0, len(w.ckpts)+1)
+	updated := false
+	for sid, clsn := range w.ckpts {
+		if sid == shardID {
+			entries = append(entries, checkpointEntry{ShardID: sid, LSN: lsn})
+			updated = true
+		} else {
+			entries = append(entries, checkpointEntry{ShardID: sid, LSN: clsn})
+		}
+	}
+	if !updated {
+		entries = append(entries, checkpointEntry{ShardID: shardID, LSN: lsn})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ShardID < entries[j].ShardID
+	})
+
+	buf := encodeCheckpoint(entries)
+	f, err := w.fs.Open(checkpointTmpFilename)
+	if err != nil {
+		return fmt.Errorf("statestore/wal: open %s: %w", checkpointTmpFilename, err)
+	}
+	n, err := f.Pwrite(buf, 0)
+	if err == nil && n != len(buf) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = f.Truncate(int64(len(buf)))
+	}
+	if err == nil {
+		err = f.Fdatasync()
+	}
+	if cErr := f.Close(); err == nil {
+		err = cErr
+	}
+	if err != nil {
+		return fmt.Errorf("statestore/wal: write %s: %w", checkpointTmpFilename, err)
+	}
+	if err := w.fs.Rename(checkpointTmpFilename, checkpointFilename); err != nil {
+		return fmt.Errorf("statestore/wal: rename %s: %w", checkpointTmpFilename, err)
+	}
+	if err := w.fs.SyncDir(); err != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.haltLocked(err)
+	}
+	w.ckpts[shardID] = lsn
+	return nil
+}
+
 func segCanReclaim(seg *segmentMeta, minCheckpointLSN func(shardID uint32) uint64) bool {
 	if minCheckpointLSN == nil {
 		return false
@@ -1989,6 +2334,8 @@ func (w *WAL) recomputeOldestRetainedLSNLocked() {
 // Close flushes any pending buffered records (unless the WAL is halted after a
 // durability error) and closes open file handles.
 func (w *WAL) Close() error {
+	w.ckptMu.Lock()
+	defer w.ckptMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -2021,6 +2368,10 @@ func (w *WAL) Close() error {
 		w.pendingLeaderWaiter = false
 	}
 	closeErr := w.closeActiveHandle()
+	if w.lock != nil {
+		closeErr = errors.Join(closeErr, w.lock.Close())
+		w.lock = nil
+	}
 	w.closed = true
 	w.closing = false
 	clear(w.pending)

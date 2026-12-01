@@ -393,7 +393,6 @@ type Engine struct {
 	wal                 *wal.WAL
 	walFS               sys.FileStore
 	walInitialBytes     int64
-	walStriped          bool
 	cold                *cold.Store
 	auxSpill            *auxSpillStore
 	auxSpillAge         time.Duration
@@ -412,10 +411,12 @@ type Engine struct {
 
 	// Single-threaded WAL replay state (mutated ONLY during New before Engine is
 	// returned to callers; read-only false thereafter for zero hot-path overhead).
-	replaying   bool
-	replayNowMS int64
-	replayLSN   uint64
-	replayGen   uint32
+	replaying       bool
+	replayNowMS     int64
+	replayLSN       uint64
+	replayGen       uint32
+	replayIdemExpMS int64
+	recovery        recoveryStats
 
 	// Background maintenance worker (optional, enabled via WithBackgroundMaintenance).
 	maintInterval          time.Duration
@@ -428,6 +429,12 @@ type Engine struct {
 	coldActiveBlockID      uint32
 	coldActiveFirstSeenSec uint32
 
+	// the cold tombstone flusher runs whenever a cold store exists.
+	// tombPassDone is closed when the next flusher pass ends.
+	tombKick     chan struct{}
+	tombPassMu   sync.Mutex
+	tombPassDone chan struct{}
+
 	// TierFlushing waiter coordination (touched only when a mutator hits TierFlushing).
 	flushMu    sync.Mutex
 	flushCond  *sync.Cond
@@ -437,6 +444,12 @@ type Engine struct {
 	userCanReclaimTomb     func(slotIdx uint32, ent *RunIndexEntry) bool
 	tombMu                 sync.Mutex
 	unpersistedColdDeletes map[ulid.ULID]unpersistedColdDelete
+
+	// In-flight spilled-claim Release WAL LSN pins (leaf lock) so ReclaimWAL
+	// never advances past a RecReleaseFinalization before IsReleased:true is
+	// durably persisted to auxSpill.
+	pendingClaimReleaseMu sync.Mutex
+	pendingClaimReleases  map[uint64]int
 }
 
 var (
@@ -457,6 +470,18 @@ func defaultAuxCapForMaxRuns(maxRuns int) int {
 		}
 	}
 	return capN
+}
+
+// recoveryStats counts the work that New did to recover.  New writes it, and
+// nothing changes it later.
+type recoveryStats struct {
+	// walRecords counts the WAL records that replay applied.
+	walRecords int64
+	// peakHotBytes is the largest slab arena use that replay saw.
+	peakHotBytes int64
+	// coldMetaReads counts the cold runs whose metadata recovery read from
+	// disk because their footer summary did not have all fields.
+	coldMetaReads int
 }
 
 // New constructs an off-heap tiered Engine with the provided options.
@@ -523,10 +548,21 @@ func New(opts ...Option) (*Engine, error) {
 		auxSpillFS = coldFS
 	}
 
-	var coldStore *cold.Store
+	var (
+		coldStore *cold.Store
+		walStore  *wal.WAL
+	)
 	if coldFS != nil {
-		cOpts := make([]cold.Option, 0, 2+len(cfg.coldOpts))
-		cOpts = append(cOpts, cold.WithClock(cfg.clock))
+		cOpts := make([]cold.Option, 0, 3+len(cfg.coldOpts))
+		// a cold tombstone that is durable before the WAL record of its Delete
+		// or Migrate deletes the run after a crash that loses the record.  the
+		// closure returns 0 until the WAL opens, and nothing flushes before.
+		cOpts = append(cOpts, cold.WithClock(cfg.clock), cold.WithDurableLSN(func() uint64 {
+			if walStore == nil {
+				return 0
+			}
+			return walStore.DurableLSN()
+		}))
 		if usedDataDir {
 			cOpts = append(cOpts, cold.WithDefragMaxBytesPerSec(defaultDataDirDefragMaxBytesPerSec))
 		}
@@ -538,7 +574,6 @@ func New(opts ...Option) (*Engine, error) {
 		}
 	}
 
-	var walStore *wal.WAL
 	if walFS != nil {
 		wOpts := make([]wal.Option, 0, 5+len(cfg.walOpts))
 		wOpts = append(wOpts, wal.WithClock(cfg.clock), wal.WithLZ4(cfg.lz4WAL), wal.WithWALDelay(cfg.walDelay))
@@ -653,7 +688,6 @@ func New(opts ...Option) (*Engine, error) {
 		wal:                    walStore,
 		walFS:                  walFS,
 		walInitialBytes:        sumWALSegmentBytes(walFS),
-		walStriped:             walStore != nil && walStore.IsStriped(),
 		cold:                   coldStore,
 		auxSpill:               auxSpill,
 		auxSpillAge:            cfg.auxSpillAge,
@@ -666,9 +700,17 @@ func New(opts ...Option) (*Engine, error) {
 		keepReplayBytes:        cfg.keepReplayBytes,
 		userCanReclaimTomb:     cfg.canReclaimTombstone,
 		unpersistedColdDeletes: make(map[ulid.ULID]unpersistedColdDelete),
+		pendingClaimReleases:   make(map[uint64]int),
 	}
 	e.flushCond = sync.NewCond(&e.flushMu)
 	e.walDelayNS.Store(int64(cfg.walDelay))
+	if walStore != nil {
+		// the WAL can reclaim every record of the shard, so replay finds no
+		// term.  the segment header keeps the last term of the shard, and the
+		// WAL rejects a record below it.
+		st, _ := walStore.ShardState(e.shardID)
+		e.term.Store(st.LastTerm)
+	}
 
 	if coldStore != nil || walStore != nil {
 		idx.CanReclaimTombstone = e.canReclaimTombstone
@@ -683,8 +725,17 @@ func New(opts ...Option) (*Engine, error) {
 		}
 	}
 
-	if e.maintInterval > 0 && (coldStore != nil || walStore != nil || auxSpill != nil) {
+	runMaint := e.maintInterval > 0 && (coldStore != nil || walStore != nil || auxSpill != nil)
+	if coldStore != nil || runMaint {
 		e.maintStop = make(chan struct{})
+	}
+	if coldStore != nil {
+		e.tombKick = make(chan struct{}, 1)
+		e.tombPassDone = make(chan struct{})
+		e.maintWG.Add(1)
+		go e.tombFlushLoop()
+	}
+	if runMaint {
 		e.maintWG.Add(1)
 		go e.maintenanceLoop()
 	}
@@ -692,6 +743,9 @@ func New(opts ...Option) (*Engine, error) {
 	return e, nil
 }
 
+// stopMaintenance stops the maintenance loop and the cold tombstone flusher
+// and waits for them.  Close and AbandonAfterCrash call it before LockAll,
+// because a flusher pass locks lifecycleMu.
 func (e *Engine) stopMaintenance() {
 	if e.maintStop == nil {
 		return
@@ -1242,6 +1296,9 @@ func (e *Engine) Create(_ context.Context, s statev2.CreateState) (statev2.State
 	nowMS := e.nowMS()
 	nowSec := uint32(max(nowMS/1000, 0))
 	idemExpiresAtMS := nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+	if e.replaying && e.replayIdemExpMS > 0 {
+		idemExpiresAtMS = e.replayIdemExpMS
+	}
 
 	var metaAuxScratch [128]byte
 	metaAux, err := encodeMetaAuxInto(metaAuxScratch[:0], &s.Metadata.Config, nil, idemExpiresAtMS)
@@ -1341,8 +1398,15 @@ func (e *Engine) Create(_ context.Context, s statev2.CreateState) (statev2.State
 	)
 	for {
 		stripe, ik = e.idem.lockStripeForRun(id.Tenant.AccountID, id.FunctionID, id.RunID, idemKeyStr)
-		hadClaim = false
-		if existing := stripe.getActiveLocked(ik, nowMS); existing != nil {
+		// a replayed record proves the live Create succeeded under this RunID.
+		// keys in the table or on disk can come from later operations and would
+		// move the run to another RunID, so replayFromWAL restores the key itself.
+		hadClaim = e.replaying
+		var existing *idemEntry
+		if !hadClaim {
+			existing = stripe.getActiveLocked(ik, nowMS)
+		}
+		if existing != nil {
 			if existing.isTombstone {
 				origRunID := existing.runID
 				stripe.mu.Unlock()
@@ -1405,7 +1469,7 @@ func (e *Engine) Create(_ context.Context, s statev2.CreateState) (statev2.State
 				binary.LittleEndian.PutUint64(metaAux[len(metaAux)-8:], uint64(idemExpiresAtMS))
 			}
 			hadClaim = true
-		} else if e.auxSpill != nil && !hadSpilledClaim {
+		} else if e.auxSpill != nil && !hadClaim && !hadSpilledClaim {
 			// Pure-RAM Bloom pre-check (~5 ns, 0 disk I/O) under stripe.mu;
 			// drop stripe.mu ONLY on the ~0.8% FPR or true old-key hit.
 			spillGen := e.auxSpill.IdemGen()
@@ -1904,13 +1968,16 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		ik := idemKeyForRun(peekInfo.acct, peekInfo.fnID, id.RunID, peekInfo.idemKey)
 		impKey := implicitIdemKey(peekInfo.acct, peekInfo.fnID, id.RunID)
 		var (
-			spilledIK      bool
-			spilledIKOther bool
-			spilledIKExp   int64
-			spilledImp     bool
-			spilledImpExp  int64
+			spilledIK        bool
+			spilledIKOther   bool
+			spilledIKExp     int64
+			spilledImp       bool
+			spilledImpExp    int64
+			spilledPrevOther map[idemKey]struct{}
+			spillGen         uint64
 		)
 		if e.auxSpill != nil {
+			spillGen = e.auxSpill.IdemGen()
 			if e.auxSpill.MayContainIdem(ik, nowMS) {
 				spEnt, foundSpill, lErr := e.auxSpill.LookupIdem(ik, nowMS)
 				if lErr != nil {
@@ -1935,6 +2002,25 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 				if foundSpill && spEnt.RunID == id.RunID {
 					spilledImp = true
 					spilledImpExp = spEnt.ExpiresAtMS
+				}
+			}
+			for _, pk := range peekInfo.prevKeys {
+				if pk == "" {
+					continue
+				}
+				pik := explicitIdemKey(peekInfo.acct, pk)
+				if e.auxSpill.MayContainIdem(pik, nowMS) {
+					spEnt, foundSpill, lErr := e.auxSpill.LookupIdem(pik, nowMS)
+					if lErr != nil {
+						e.lifecycleMu.RUnlock(hint)
+						return lErr
+					}
+					if foundSpill && spEnt.RunID != id.RunID {
+						if spilledPrevOther == nil {
+							spilledPrevOther = make(map[idemKey]struct{}, len(peekInfo.prevKeys))
+						}
+						spilledPrevOther[pik] = struct{}{}
+					}
 				}
 			}
 		}
@@ -2015,68 +2101,77 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		st := e.idem.stripeForKey(ik)
 		impSt := e.idem.stripeForKey(impKey)
 
-		// Determine whether Delete will actually tombstone the idempotency key
-		// and its exact original expiry BEFORE writing WAL so RecDeleteRun
-		// replay never resurrects >24h expired keys or extends original TTL.
-		// During WAL replay (e.replaying), skip idemStore inspection/mutation
-		// here because replayFromWAL immediately calls restoreDeleteTombstones
-		// with the exact keys and expiries recorded in RecDeleteRun (avoiding
-		// stale cold metadata when two-pass replay skips a pre-delete Migrate).
-		var walTombstoned bool
-		var walOrigExpiresAtMS int64
-		var walImplicitTombstoned bool
-		var impTombExpMS int64
-		var hotImp *idemEntry
-		var prevExpMS int64
+		// tombs lists every tombstone this Delete writes, with its final expiry.
+		// RecDeleteRun carries the same list, so replay writes the same keys
+		// with the same expiries instead of deciding again against another table.
+		var tombStack [8]walDeleteTomb
+		tombs := tombStack[:0]
 		if !e.replaying {
 			hotIK := st.getActiveLocked(ik, nowMS)
-			if hotIK != nil {
-				if hotIK.runID == id.RunID {
-					walTombstoned = true
-					walOrigExpiresAtMS = hotIK.expiresAtMS
-				}
-			} else if spilledIK {
-				walTombstoned = true
-				walOrigExpiresAtMS = spilledIKExp
-			} else if curInfo.isMigrated && !spilledIKOther {
-				walTombstoned = true
-				walOrigExpiresAtMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
-			}
-
+			var hotImp *idemEntry
 			if curInfo.idemKey != "" {
 				hotImp = impSt.getActiveLocked(impKey, nowMS)
-				if hotImp != nil && hotImp.runID == id.RunID {
-					walImplicitTombstoned = true
-					impTombExpMS = hotImp.expiresAtMS
-				} else if hotImp == nil && spilledImp && nowMS < spilledImpExp {
-					walImplicitTombstoned = true
-					impTombExpMS = spilledImpExp
-				}
 			}
-
-			prevExpMS = curInfo.idemExpiresAtMS
-			if prevExpMS <= 0 {
-				prevExpMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
-			}
-
-			// Pre-verify off-heap idemStore capacity across all target stripes
-			// BEFORE staging WAL or mutating RunIndex so Delete fails closed with
-			// ErrIdemFull atomically (or spills on-demand when auxSpill is configured).
-			var needKeyStack [8]idemKey
-			needKeys := needKeyStack[:0]
-			addNeed := func(k idemKey) {
-				for _, prev := range needKeys {
-					if prev == k {
-						return
+			// a spill that ran after the step 1b lookups moved the key from the
+			// table to disk.  without this retry Delete sees the key nowhere,
+			// writes no tombstone, and a later Create brings the deleted run back.
+			needSpillRetry := (hotIK == nil && !spilledIK && !spilledIKOther) ||
+				(curInfo.isMigrated && curInfo.idemKey != "" && hotImp == nil && !spilledImp)
+			if !needSpillRetry && e.auxSpill != nil && e.auxSpill.IdemGen() != spillGen && len(curInfo.prevKeys) > 0 {
+				for _, pk := range curInfo.prevKeys {
+					if pk == "" {
+						continue
+					}
+					pik := explicitIdemKey(curInfo.acct, pk)
+					if e.idem.stripeForKey(pik).getActiveLocked(pik, nowMS) == nil {
+						if _, other := spilledPrevOther[pik]; !other {
+							needSpillRetry = true
+							break
+						}
 					}
 				}
-				needKeys = append(needKeys, k)
 			}
-			if hotIK == nil && walTombstoned && nowMS < walOrigExpiresAtMS {
-				addNeed(ik)
+			if e.auxSpill != nil && e.auxSpill.IdemGen() != spillGen && needSpillRetry {
+				sp.mu.Unlock()
+				lockedStripes.unlock()
+				unlockWalCkpt()
+				continue
 			}
-			if curInfo.idemKey != "" && hotImp == nil && walImplicitTombstoned && nowMS < impTombExpMS {
-				addNeed(impKey)
+
+			switch {
+			case hotIK != nil:
+				if hotIK.runID == id.RunID {
+					tombs = append(tombs, walDeleteTomb{
+						Key:         ik,
+						ExpiresAtMS: hotIK.expiresAtMS,
+					})
+				}
+			case spilledIK:
+				tombs = append(tombs, walDeleteTomb{
+					Key:         ik,
+					ExpiresAtMS: spilledIKExp,
+				})
+			case curInfo.isMigrated && !spilledIKOther:
+				tombs = append(tombs, walDeleteTomb{
+					Key:         ik,
+					ExpiresAtMS: nowMS + consts.FunctionIdempotencyPeriod.Milliseconds(),
+				})
+			}
+			if hotImp != nil && hotImp.runID == id.RunID {
+				tombs = append(tombs, walDeleteTomb{
+					Key:         impKey,
+					ExpiresAtMS: hotImp.expiresAtMS,
+				})
+			} else if hotImp == nil && spilledImp && nowMS < spilledImpExp {
+				tombs = append(tombs, walDeleteTomb{
+					Key:         impKey,
+					ExpiresAtMS: spilledImpExp,
+				})
+			}
+
+			prevExpMS := curInfo.idemExpiresAtMS
+			if prevExpMS <= 0 {
+				prevExpMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
 			}
 			if nowMS < prevExpMS {
 				for _, pk := range curInfo.prevKeys {
@@ -2084,10 +2179,30 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 						continue
 					}
 					pik := explicitIdemKey(curInfo.acct, pk)
-					pst := e.idem.stripeForKey(pik)
-					if pst.getActiveLocked(pik, nowMS) == nil {
-						addNeed(pik)
+					expMS := prevExpMS
+					if cur := e.idem.stripeForKey(pik).getActiveLocked(pik, nowMS); cur != nil {
+						if cur.runID != id.RunID {
+							continue
+						}
+						expMS = min(expMS, cur.expiresAtMS)
+					} else if _, other := spilledPrevOther[pik]; other {
+						continue
 					}
+					tombs = append(tombs, walDeleteTomb{
+						Key:         pik,
+						ExpiresAtMS: expMS,
+					})
+				}
+			}
+
+			// Pre-verify off-heap idemStore capacity across all target stripes
+			// BEFORE staging WAL or mutating RunIndex so Delete fails closed with
+			// ErrIdemFull atomically (or spills on-demand when auxSpill is configured).
+			var needKeyStack [8]idemKey
+			needKeys := needKeyStack[:0]
+			for _, tb := range tombs {
+				if e.idem.stripeForKey(tb.Key).getActiveLocked(tb.Key, nowMS) == nil {
+					needKeys = append(needKeys, tb.Key)
 				}
 			}
 			fullStripeIdx := -1
@@ -2146,18 +2261,7 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 			if e.replaying {
 				delLSN = e.replayLSN
 			} else {
-				payload, encErr := encodeWALDeleteRun(
-					nowMS, id, dopts.IsMigration,
-					curInfo.acct, curInfo.fnID, curInfo.idemKey, curInfo.prevKeys,
-					walTombstoned, walImplicitTombstoned, walOrigExpiresAtMS, nextGen, prevExpMS,
-				)
-				if encErr != nil {
-					sp.mu.Unlock()
-					lockedStripes.unlock()
-					unlockWalCkpt()
-					e.lifecycleMu.RUnlock(hint)
-					return encErr
-				}
+				payload := encodeWALDeleteRun(nowMS, id, dopts.IsMigration, nextGen, tombs)
 				walSA, err = e.stageWAL(id.RunID, wal.RecDeleteRun, payload)
 				if err != nil {
 					sp.mu.Unlock()
@@ -2190,28 +2294,9 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		// During WAL replay, replayFromWAL applies the exact RecDeleteRun tombstones
 		// immediately via restoreDeleteTombstones.
 		if !e.replaying {
-			if walTombstoned {
-				if curInfo.isMigrated || spilledIK {
-					_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(st, ik, id.RunID, walOrigExpiresAtMS, nowMS, delLSN)
-				} else {
-					_, _ = e.idem.tombstoneKeyWithLSNLocked(st, ik, id.RunID, nowMS, delLSN)
-				}
-			}
 			e.recordRunAgeAtDelete(id.RunID, nowMS)
-			if walImplicitTombstoned {
-				if hotImp != nil {
-					_, _ = e.idem.tombstoneKeyWithLSNLocked(impSt, impKey, id.RunID, nowMS, delLSN)
-				} else {
-					_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(impSt, impKey, id.RunID, impTombExpMS, nowMS, delLSN)
-				}
-			}
-			for _, pk := range curInfo.prevKeys {
-				if pk == "" {
-					continue
-				}
-				pik := explicitIdemKey(curInfo.acct, pk)
-				pst := e.idem.stripeForKey(pik)
-				_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(pst, pik, id.RunID, prevExpMS, nowMS, delLSN)
+			for _, tb := range tombs {
+				_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(e.idem.stripeForKey(tb.Key), tb.Key, id.RunID, tb.ExpiresAtMS, nowMS, delLSN)
 			}
 		}
 		wasLive = true
@@ -2230,7 +2315,10 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		freeRunChunks(e.alloc, oldHandle, hint)
 	}
 
-	var coldDelErr error
+	var (
+		coldDelErr error
+		waitTombs  bool
+	)
 	if waitErr == nil && wasLive && !oldColdLoc.IsZero() && e.cold != nil {
 		// Record WAL pin right before cold.DeleteRun and clean it up if DeleteRun
 		// returns an error without queueing a tombstone (Finding #16).
@@ -2250,13 +2338,13 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 				}
 				sp.mu.Unlock()
 			}
-			// Finding #2: flush WAL FIRST, then cold tombstones once a full page is buffered.
-			if e.cold.PendingTombstones() >= cold.MaxTombstonesPerPage {
-				coldDelErr = e.flushColdTombstonesUnlocked()
-			}
+			waitTombs, coldDelErr = e.queuedColdTombstone()
 		}
 	}
 	e.lifecycleMu.RUnlock(hint)
+	if waitTombs {
+		e.waitTombFlushPass()
+	}
 
 	if wasLive && oldHandle != InvalidHandle && hasHook {
 		e.invokeReclaimHook(id.RunID, gen, oldHandle)
@@ -2462,11 +2550,11 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 	nowSec := uint32(max(nowMS/1000, 0))
 
 	var (
-		checkedColdLoc     cold.ColdLoc
-		coldStepFound      bool
-		coldStepData       []byte
-		coldInputFound     bool
-		coldInputLen       int
+		checkedColdLoc cold.ColdLoc
+		coldStepFound  bool
+		coldStepData   []byte
+		coldInputFound bool
+		coldInputLen   int
 	)
 
 	for {
@@ -2788,16 +2876,125 @@ func (e *Engine) ConsumePause(ctx context.Context, p state.Pause, opts state.Con
 //     preserves the old key(s) in MetaAux.PrevIdemKeys without removing them
 //     from idemStore so both live dedup and subsequent Delete tombstoning work.
 func (e *Engine) Migrate(ctx context.Context, s statev2.MigrateState) error {
-	return e.migrateInternal(ctx, s, nil, false, 0)
+	return e.migrateInternal(ctx, s, migrateIdem{})
 }
 
-func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extraPrevIdemKeys []string, extraHasLiveIdem bool, extraIdemExpiresAtMS int64) error {
+// hdrFlagHasLiveImplicitIdem marks a migrated run whose implicit key still
+// maps to it as a live entry while Config.Idempotency names an explicit key.
+// recovery reads it from the hot header, RecMigrateRun and cold metadata.
+const hdrFlagHasLiveImplicitIdem uint16 = 1 << 8
+
+// migrateIdem lists the keys that the idempotency table maps to a run as live
+// entries when Migrate replaces the run.  Migrate never writes these keys, so
+// recovery restores them from this list after the record that wrote them is
+// reclaimed.  a run has at most one such key, the one its Create wrote, so a
+// single expiry covers the list.
+type migrateIdem struct {
+	prevKeys    []string
+	hasLive     bool
+	hasImplicit bool
+	expiresAtMS int64
+}
+
+func (m migrateIdem) hdrFlags() uint16 {
+	var f uint16
+	if m.hasLive {
+		f |= hdrFlagHasLiveIdem
+	}
+	if m.hasImplicit {
+		f |= hdrFlagHasLiveImplicitIdem
+	}
+	return f
+}
+
+// migrateIdemKeys returns the explicit keys that can map to a migrated run
+// and the digests to lock for them, including the run's implicit key.
+func migrateIdemKeys(id statev2.ID, info runIdemInfo, newKey string, strBuf []string, keyBuf []idemKey) ([]string, []idemKey) {
+	strs := strBuf[:0]
+	add := func(k string) {
+		if k == "" {
+			return
+		}
+		for _, prev := range strs {
+			if prev == k {
+				return
+			}
+		}
+		strs = append(strs, k)
+	}
+	add(newKey)
+	add(info.idemKey)
+	for _, k := range info.prevKeys {
+		add(k)
+	}
+	keys := append(keyBuf[:0], implicitIdemKey(id.Tenant.AccountID, id.FunctionID, id.RunID))
+	for _, k := range strs {
+		keys = append(keys, explicitIdemKey(id.Tenant.AccountID, k))
+	}
+	return strs, keys
+}
+
+// migrateIdemLocked reads which of strs and the implicit key map to the run as
+// live entries.  the caller has locked the stripes of every key.  a spill
+// removes an entry from the table only after its segment is on disk, so a key
+// missing from the table is found on disk.
+func (e *Engine) migrateIdemLocked(id statev2.ID, strs []string, newKey string, nowMS int64) (migrateIdem, error) {
+	var out migrateIdem
+	owned := func(ik idemKey) (bool, error) {
+		if ent := e.idem.stripeForKey(ik).getActiveLocked(ik, nowMS); ent != nil {
+			if ent.runID != id.RunID || ent.isTombstone {
+				return false, nil
+			}
+			out.expiresAtMS = max(out.expiresAtMS, ent.expiresAtMS)
+			return true, nil
+		}
+		if e.auxSpill == nil || !e.auxSpill.MayContainIdem(ik, nowMS) {
+			return false, nil
+		}
+		spilled, found, err := e.auxSpill.LookupIdem(ik, nowMS)
+		if err != nil || !found || spilled.RunID != id.RunID || spilled.IsTombstone {
+			return false, err
+		}
+		out.expiresAtMS = max(out.expiresAtMS, spilled.ExpiresAtMS)
+		return true, nil
+	}
+	for _, k := range strs {
+		ok, err := owned(explicitIdemKey(id.Tenant.AccountID, k))
+		if err != nil {
+			return migrateIdem{}, err
+		}
+		switch {
+		case !ok:
+		case k == newKey:
+			out.hasLive = true
+		default:
+			out.prevKeys = append(out.prevKeys, k)
+		}
+	}
+	ok, err := owned(implicitIdemKey(id.Tenant.AccountID, id.FunctionID, id.RunID))
+	if err != nil {
+		return migrateIdem{}, err
+	}
+	if ok {
+		if newKey == "" {
+			out.hasLive = true
+		} else {
+			out.hasImplicit = true
+		}
+	}
+	return out, nil
+}
+
+// migrateInternal replaces a run's state.  during WAL replay, idem comes from
+// RecMigrateRun.  otherwise Migrate reads it from the idempotency table.
+func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, idem migrateIdem) error {
 	var (
 		oldHandle  SlabHandle
 		oldColdLoc cold.ColdLoc
 		oldColdGen uint32
 		oldGen     uint32
 		walSA      wal.StagedAppend
+		walLSN     uint64
 		hasHook    bool
 	)
 
@@ -2809,9 +3006,11 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		return ErrEngineClosed
 	}
 	var walCkptLocked bool
-	if !e.replaying && e.wal != nil {
-		e.walCkptMu.RLock()
-		walCkptLocked = true
+	lockWalCkpt := func() {
+		if !e.replaying && e.wal != nil && !walCkptLocked {
+			e.walCkptMu.RLock()
+			walCkptLocked = true
+		}
 	}
 	unlockWalCkpt := func() {
 		if walCkptLocked {
@@ -2890,79 +3089,72 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		return fmt.Errorf("engine: migrate metrics out of uint32 bounds")
 	}
 
-	computeMigrateIdem := func(info runIdemInfo, hasExisting bool) ([]string, bool, int64) {
-		newKey := s.Metadata.Config.Idempotency
-		var merged []string
-		if len(extraPrevIdemKeys) > 0 {
-			merged = mergePrevIdemKeys("", extraPrevIdemKeys, newKey)
+	// the keys that can map to the run come from its current metadata.  the
+	// sprig check below peeks again when a concurrent operation changed it.
+	newKey := s.Metadata.Config.Idempotency
+	var (
+		info          runIdemInfo
+		isLive        bool
+		peekedColdLoc cold.ColdLoc
+	)
+	peekRun := func() error {
+		info, isLive, peekedColdLoc = runIdemInfo{}, false, 0
+		sp, bi, ok := e.index.tryRLockSprig(id.RunID)
+		if !ok {
+			return ErrEngineClosed
 		}
-		hasLive := extraHasLiveIdem
-		idemExpMS := extraIdemExpiresAtMS
-		if hasExisting {
-			// Only carry info.idemKey into prevIdemKeys when it actually mapped
-			// to this run in idemStore. A prior Migrate(D, K) does not register K
-			// in idemStore (oldHasLive == false), so a subsequent Migrate(D, "")
-			// must NOT record K as owned by D or replay will steal K from a later
-			// live Create(C, K).
-			oldHasLive := !info.isMigrated || info.hasLiveIdem
-			oldKeyToCarry := ""
-			if oldHasLive {
-				oldKeyToCarry = info.idemKey
-			}
-			combined := make([]string, 0, len(merged)+len(info.prevKeys))
-			combined = append(combined, merged...)
-			combined = append(combined, info.prevKeys...)
-			merged = mergePrevIdemKeys(oldKeyToCarry, combined, newKey)
-
-			if oldHasLive && info.idemKey == newKey {
-				hasLive = true
-			}
-			if !hasLive && newKey != "" {
-				for _, pk := range info.prevKeys {
-					if pk == newKey {
-						hasLive = true
-						break
-					}
-				}
-			}
-			if info.idemExpiresAtMS > 0 {
-				idemExpMS = info.idemExpiresAtMS
-			}
-		}
-		return merged, hasLive, idemExpMS
-	}
-
-	// Peek any existing live run's idempotency keys so overwriting with a
-	// changed key preserves all prior keys for subsequent Delete tombstoning.
-	prevIdemKeys, hasLiveIdem, idemExpiresAtMS := computeMigrateIdem(runIdemInfo{}, false)
-	var peekedColdLoc cold.ColdLoc
-	if sp, bi, ok := e.index.tryRLockSprig(id.RunID); ok {
-		if _, ent, found := sp.findLocked(bi, id.RunID); found && ent.IsLive() {
-			if ent.TierState == TierCold {
-				loc := cold.ColdLoc(ent.ColdLoc)
-				sp.mu.RUnlock()
-				info, peekErr := e.extractIdemInfoFromCold(loc)
-				if peekErr == nil {
-					peekedColdLoc = loc
-					prevIdemKeys, hasLiveIdem, idemExpiresAtMS = computeMigrateIdem(info, true)
-				} else if !errors.Is(peekErr, cold.ErrInvalidColdLoc) {
-					unlockMigrate()
-					return peekErr
-				}
-			} else {
-				if info, peekErr := e.extractIdemInfoForEntryLocked(ent, id, hint); peekErr == nil {
-					prevIdemKeys, hasLiveIdem, idemExpiresAtMS = computeMigrateIdem(info, true)
-				}
-				sp.mu.RUnlock()
-			}
-		} else {
+		_, ent, found := sp.findLocked(bi, id.RunID)
+		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
+			return nil
+		}
+		isLive = true
+		if ent.TierState != TierCold {
+			if cur, err := e.extractIdemInfoForEntryLocked(ent, id, hint); err == nil {
+				info = cur
+			}
+			sp.mu.RUnlock()
+			return nil
+		}
+		loc := cold.ColdLoc(ent.ColdLoc)
+		sp.mu.RUnlock()
+		cur, err := e.extractIdemInfoFromCold(loc)
+		if err != nil && !errors.Is(err, cold.ErrInvalidColdLoc) {
+			return err
+		}
+		info, peekedColdLoc = cur, loc
+		return nil
+	}
+	if !e.replaying {
+		if err := peekRun(); err != nil {
+			unlockMigrate()
+			return err
 		}
 	}
 
+	var (
+		strBuf [4]string
+		keyBuf [8]idemKey
+	)
 	for {
+		lockWalCkpt()
+		var lockedStripes lockedIdemStripes
+		if !e.replaying {
+			strs, keys := migrateIdemKeys(id, info, newKey, strBuf[:0], keyBuf[:0])
+			lockedStripes = e.idem.lockStripesSorted(keys)
+			idem, err = e.migrateIdemLocked(id, strs, newKey, nowMS)
+			if err != nil {
+				lockedStripes.unlock()
+				unlockMigrate()
+				return err
+			}
+		}
+		prevIdemKeys := idem.prevKeys
+		idemExpiresAtMS := idem.expiresAtMS
+
 		metaAux, err := encodeMetaAux(&s.Metadata.Config, prevIdemKeys, idemExpiresAtMS)
 		if err != nil {
+			lockedStripes.unlock()
 			unlockMigrate()
 			return err
 		}
@@ -2971,11 +3163,12 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		// idempotent/failed Migrate leaves existing state untouched and leaks 0 chunks.
 		headH, headChunk, err := e.alloc.AllocClassHint(0, hint)
 		if err != nil {
+			lockedStripes.unlock()
 			unlockMigrate()
 			return err
 		}
 		hdr := hotRunHeader{
-			Flags:           hdrFlagMigrated,
+			Flags:           hdrFlagMigrated | idem.hdrFlags(),
 			RunID:           id.RunID,
 			FunctionID:      id.FunctionID,
 			AppID:           id.Tenant.AppID,
@@ -2987,9 +3180,6 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 			EventSize:       uint32(eventSize),
 			StateSize:       uint32(stateSize),
 			StepCount:       uint32(stepCount),
-		}
-		if hasLiveIdem {
-			hdr.Flags |= hdrFlagHasLiveIdem
 		}
 		if s.Metadata.Config.HasAI {
 			hdr.Flags |= hdrFlagHasAI
@@ -3009,6 +3199,7 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		abortBuild := func(err error) error {
 			hdr.encode(headChunk)
 			freeRunChunks(e.alloc, headH, hint)
+			lockedStripes.unlock()
 			unlockMigrate()
 			return err
 		}
@@ -3278,47 +3469,41 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		if !ok {
 			return abortBuild(ErrEngineClosed)
 		}
-		if slot, ent, found := sp.findLocked(bi, id.RunID); found {
-			if ent.TierState == TierFlushing {
-				epoch := e.flushEpoch.Load()
-				sp.mu.Unlock()
-				freeRunChunks(e.alloc, headH, hint)
-				e.waitFlushEpoch(epoch)
-				continue
-			}
-			if ent.IsLive() {
-				// Re-verify prior idempotency keys under the sprig write lock in
-				// case a concurrent Migrate or Create changed the live run.
+		slot, ent, found := sp.findLocked(bi, id.RunID)
+		if found && ent.TierState == TierFlushing {
+			epoch := e.flushEpoch.Load()
+			sp.mu.Unlock()
+			freeRunChunks(e.alloc, headH, hint)
+			lockedStripes.unlock()
+			unlockWalCkpt()
+			e.waitFlushEpoch(epoch)
+			continue
+		}
+		if !e.replaying {
+			// a concurrent Create, Migrate or Delete changed the run after the
+			// peek.  the locked keys then come from old metadata, and a key of
+			// the run is left out of its record.
+			changed := (found && ent.IsLive()) != isLive
+			if !changed && isLive {
 				if ent.TierState == TierCold {
-					if cold.ColdLoc(ent.ColdLoc) != peekedColdLoc {
-						loc := cold.ColdLoc(ent.ColdLoc)
-						sp.mu.Unlock()
-						freeRunChunks(e.alloc, headH, hint)
-						info, peekErr := e.extractIdemInfoFromCold(loc)
-						if peekErr != nil {
-							if errors.Is(peekErr, cold.ErrInvalidColdLoc) {
-								continue
-							}
-							unlockMigrate()
-							return peekErr
-						}
-						peekedColdLoc = loc
-						prevIdemKeys, hasLiveIdem, idemExpiresAtMS = computeMigrateIdem(info, true)
-						continue
-					}
-				} else if info, err := e.extractIdemInfoForEntryLocked(ent, id, hint); err == nil {
-					curMerged, curHasLive, curExpMS := computeMigrateIdem(info, true)
-					if !stringSlicesEqual(curMerged, prevIdemKeys) || curHasLive != hasLiveIdem || curExpMS != idemExpiresAtMS {
-						sp.mu.Unlock()
-						freeRunChunks(e.alloc, headH, hint)
-						prevIdemKeys = curMerged
-						hasLiveIdem = curHasLive
-						idemExpiresAtMS = curExpMS
-						continue
-					}
+					changed = cold.ColdLoc(ent.ColdLoc) != peekedColdLoc
+				} else if cur, err := e.extractIdemInfoForEntryLocked(ent, id, hint); err == nil {
+					changed = cur.idemKey != info.idemKey || !stringSlicesEqual(cur.prevKeys, info.prevKeys)
 				}
 			}
-
+			if changed {
+				sp.mu.Unlock()
+				freeRunChunks(e.alloc, headH, hint)
+				lockedStripes.unlock()
+				unlockWalCkpt()
+				if err := peekRun(); err != nil {
+					unlockMigrate()
+					return err
+				}
+				continue
+			}
+		}
+		if found {
 			var nextGen uint32
 			if e.replaying && e.replayGen > 0 {
 				nextGen = e.replayGen
@@ -3326,12 +3511,12 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 				nextGen = e.nextGenAboveColdTombstones(id.RunID, ent.Generation)
 			}
 
-			var walLSN uint64
+			walLSN = 0
 			if e.wal != nil || e.replaying {
 				if e.replaying {
 					walLSN = e.replayLSN
 				} else {
-					payload, encErr := encodeWALMigrateRun(nowMS, s, metaAux, encodedEvents, encodedStepInputs, hasLiveIdem, nextGen)
+					payload, encErr := encodeWALMigrateRun(nowMS, s, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
 					if encErr != nil {
 						sp.mu.Unlock()
 						return abortBuild(encErr)
@@ -3349,6 +3534,12 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 				oldHandle = SlabHandle(ent.HotHandle)
 				oldColdLoc = cold.ColdLoc(ent.ColdLoc)
 				oldColdGen = ent.Generation
+				if !oldColdLoc.IsZero() && e.cold != nil {
+					// the run has no ColdLoc after this.  with the pin, defrag keeps
+					// the old cold record until its tombstone is durable, because a
+					// crash before the Migrate record is durable rolls the run back.
+					e.recordUnpersistedColdDelete(id.RunID, walLSN, oldColdGen)
+				}
 			} else if ent.TierState == TierTombstone {
 				sp.unlinkTombstoneLocked(slot)
 				sp.liveCount.Store(sp.liveCount.Load() + 1)
@@ -3382,12 +3573,12 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 				nextGen = e.nextGenAboveColdTombstones(id.RunID, 0)
 			}
 
-			var walLSN uint64
+			walLSN = 0
 			if e.wal != nil || e.replaying {
 				if e.replaying {
 					walLSN = e.replayLSN
 				} else {
-					payload, encErr := encodeWALMigrateRun(nowMS, s, metaAux, encodedEvents, encodedStepInputs, hasLiveIdem, nextGen)
+					payload, encErr := encodeWALMigrateRun(nowMS, s, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
 					if encErr != nil {
 						sp.entries[newSlot] = RunIndexEntry{NextSlot: sp.freeHead}
 						sp.freeHead = newSlot
@@ -3426,6 +3617,7 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
 		}
 		sp.mu.Unlock()
+		lockedStripes.unlock()
 		break
 	}
 
@@ -3440,27 +3632,33 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 	if oldHandle != InvalidHandle && !hasHook {
 		freeRunChunks(e.alloc, oldHandle, hint)
 	}
-	var coldDelErr error
-	if waitErr == nil && !oldColdLoc.IsZero() && e.cold != nil {
-		// Pass oldColdGen (strictly < new ent.Generation) so the old cold copy is
-		// tombstoned and its Jumbo/standard blocks are accounted as dead while any
-		// future cold flush of the migrated run strictly dominates oldColdGen.
-		e.recordUnpersistedColdDelete(id.RunID, walSA.LSN, oldColdGen)
-		_, flushed, cErr := e.cold.DeleteRunWithLSN(id.RunID, oldColdGen, oldColdLoc, walSA.LSN)
-		if len(flushed) > 0 {
-			e.clearFlushedColdDeletes(flushed)
-		}
-		if cErr != nil {
+	var (
+		coldDelErr error
+		waitTombs  bool
+	)
+	if !oldColdLoc.IsZero() && e.cold != nil {
+		if waitErr != nil {
 			e.clearUnpersistedColdDelete(id.RunID, oldColdGen)
 		} else {
-			e.markQueuedColdDelete(id.RunID, oldColdGen)
-			// Finding #2: flush WAL FIRST, then cold tombstones once a full page is buffered.
-			if e.cold.PendingTombstones() >= cold.MaxTombstonesPerPage {
-				coldDelErr = e.flushColdTombstonesUnlocked()
+			// Pass oldColdGen (strictly < new ent.Generation) so the old cold copy is
+			// tombstoned and its Jumbo/standard blocks are accounted as dead while any
+			// future cold flush of the migrated run strictly dominates oldColdGen.
+			_, flushed, cErr := e.cold.DeleteRunWithLSN(id.RunID, oldColdGen, oldColdLoc, walLSN)
+			if len(flushed) > 0 {
+				e.clearFlushedColdDeletes(flushed)
+			}
+			if cErr != nil {
+				e.clearUnpersistedColdDelete(id.RunID, oldColdGen)
+			} else {
+				e.markQueuedColdDelete(id.RunID, oldColdGen)
+				waitTombs, coldDelErr = e.queuedColdTombstone()
 			}
 		}
 	}
 	unlockMigrate()
+	if waitTombs {
+		e.waitTombFlushPass()
+	}
 
 	if oldHandle != InvalidHandle && hasHook {
 		e.invokeReclaimHook(id.RunID, oldGen, oldHandle)
@@ -5760,6 +5958,7 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 			ent.token = token
 			ent.expiresAtMS = expiresAtMS
 			ent.walLSN = walLSN
+			ent.overridePending = ent.overridePending || ent.spilling
 			ent.spilling = false
 			ent.released = false
 			st.fifoLinkTailLocked(existingSlot)
@@ -5827,11 +6026,11 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 					}
 					relSA = sa
 				}
-				if st.slots[slot].spilling {
-					// Spill is in flight: keep slot pinned with released=true so
-					// concurrent ClaimFinalization immediately re-acquires in RAM
-					// while the in-flight spiller emits the IsReleased:true
-					// override to auxSpillStore before freeing the slot.
+				if st.slots[slot].spilling || st.slots[slot].overridePending {
+					// Spill or S2 override is in flight: keep slot pinned with
+					// released=true so concurrent ClaimFinalization immediately
+					// re-acquires in RAM while the in-flight spiller emits the
+					// IsReleased:true override to auxSpillStore before freeing the slot.
 					st.slots[slot].released = true
 				} else {
 					st.freeSlotLocked(slot)
@@ -5868,13 +6067,19 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 					return lErr
 				}
 				if foundSpill && spilled.Token == claimToken {
+					var releaseLSN uint64
 					if useWAL {
 						e.walCkptMu.RLock()
 						sa, sErr := e.stageWAL(runID, wal.RecReleaseFinalization, encodeWALReleaseFinalization(ck, claimToken))
+						if sErr == nil {
+							releaseLSN = sa.LSN
+							e.addPendingClaimRelease(releaseLSN)
+						}
 						e.walCkptMu.RUnlock()
 						if sErr != nil {
 							return sErr
 						}
+						defer e.removePendingClaimRelease(releaseLSN)
 						if wErr := e.waitWAL(sa); wErr != nil {
 							return wErr
 						}
@@ -5893,6 +6098,28 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 		}
 		return nil
 	}), nil
+}
+
+func (e *Engine) addPendingClaimRelease(lsn uint64) {
+	if lsn == 0 {
+		return
+	}
+	e.pendingClaimReleaseMu.Lock()
+	e.pendingClaimReleases[lsn]++
+	e.pendingClaimReleaseMu.Unlock()
+}
+
+func (e *Engine) removePendingClaimRelease(lsn uint64) {
+	if lsn == 0 {
+		return
+	}
+	e.pendingClaimReleaseMu.Lock()
+	if n := e.pendingClaimReleases[lsn]; n <= 1 {
+		delete(e.pendingClaimReleases, lsn)
+	} else {
+		e.pendingClaimReleases[lsn] = n - 1
+	}
+	e.pendingClaimReleaseMu.Unlock()
 }
 
 // --- Internal helpers ---
@@ -6398,7 +6625,7 @@ func (e *Engine) extractIdemInfoForEntryLocked(ent *RunIndexEntry, fallback stat
 }
 
 // extractIdemInfoLocked reads idempotency metadata (AccountID, FunctionID,
-// Config.Idempotency, PrevIdemKeys, isMigrated, hasLiveIdem) from a run's
+// Config.Idempotency, PrevIdemKeys, isMigrated) from a run's
 // HeadChunk. When MetaAux spilled off-chunk (e.g. large Context) and has no
 // PrevIdemKeys, it peeks only chunk 0 of MetaAuxHandle to avoid copying the
 // entire MetaAux blob on every Delete.
@@ -6412,10 +6639,9 @@ func (e *Engine) extractIdemInfoLocked(headHandle SlabHandle, hint uint32) (runI
 		return runIdemInfo{}, err
 	}
 	info := runIdemInfo{
-		acct:        hdr.AccountID,
-		fnID:        hdr.FunctionID,
-		isMigrated:  hdr.Flags&hdrFlagMigrated != 0,
-		hasLiveIdem: hdr.Flags&hdrFlagHasLiveIdem != 0,
+		acct:       hdr.AccountID,
+		fnID:       hdr.FunctionID,
+		isMigrated: hdr.Flags&hdrFlagMigrated != 0,
 	}
 	if hdr.MetaAuxHandle != InvalidHandle {
 		// Fast path: peek chunk 0 only when auxBitPrevIdemKeys is unset.
@@ -6461,31 +6687,6 @@ func (e *Engine) extractIdemInfoLocked(headHandle SlabHandle, hint uint32) (runI
 		return info, nil
 	}
 	return info, nil
-}
-
-// mergePrevIdemKeys collects oldKey and oldPrev (deduplicated, excluding empty
-// strings and newKey) so Migrate overwrites preserve all prior keys for Delete.
-func mergePrevIdemKeys(oldKey string, oldPrev []string, newKey string) []string {
-	if oldKey == "" && len(oldPrev) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(oldPrev)+1)
-	var out []string
-	add := func(k string) {
-		if k == "" || k == newKey {
-			return
-		}
-		if _, dup := seen[k]; dup {
-			return
-		}
-		seen[k] = struct{}{}
-		out = append(out, k)
-	}
-	for _, k := range oldPrev {
-		add(k)
-	}
-	add(oldKey)
-	return out
 }
 
 func stringSlicesEqual(a, b []string) bool {

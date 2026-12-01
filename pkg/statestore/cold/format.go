@@ -51,14 +51,19 @@ const (
 
 	// FormatVersion is the on-disk format version for block headers, trailers,
 	// needle headers, and manifest headers.
-	FormatVersion uint16 = 1
+	FormatVersion uint16 = 2
 
 	// BlockHeaderSize is the serialized header payload at the start of Page 0.
 	BlockHeaderSize = 60
-	// RecordHeaderSize is the fixed 56-byte self-delimiting frame header.
-	RecordHeaderSize = 56
-	// FooterEntrySize is the fixed 28-byte trailing footer index entry.
-	FooterEntrySize = 28
+	// SummarySize is the size of the Summary in every record header and
+	// footer entry.
+	SummarySize = 56
+	// RecordHeaderSize is the fixed 112-byte self-delimiting frame header.  56
+	// bytes of fields come before the Summary.
+	RecordHeaderSize = 56 + SummarySize
+	// FooterEntrySize is the fixed 84-byte trailing footer index entry.  28
+	// bytes of fields come before the Summary.
+	FooterEntrySize = 28 + SummarySize
 	// BlockTrailerSize is the fixed 64-byte trailer at the end of Page 1023.
 	BlockTrailerSize = 64
 	// NeedleHeaderSize is the fixed 64-byte Layout 1 header after RecordHeader.
@@ -166,7 +171,7 @@ func pagesForBytes(n int) uint16 {
 }
 
 // footerPagesForEntries returns the number of trailing 4 KiB pages required to
-// store entryCount 28-byte FooterEntries plus the 64-byte BlockTrailer.
+// store entryCount FooterEntries plus the 64-byte BlockTrailer.
 func footerPagesForEntries(entryCount int) uint16 {
 	total := entryCount*FooterEntrySize + BlockTrailerSize
 	return uint16((total + PageSize - 1) / PageSize)
@@ -311,7 +316,14 @@ func decodeBlockHeader(src []byte) (BlockHeader, error) {
 	return h, nil
 }
 
-// RecordHeader is the 56-byte self-delimiting frame header at the start of
+// Summary is an opaque, fixed-size description of a run that the writer of a
+// RecNormalRun or RecManifest supplies, or zero when it supplies none.  the
+// store keeps it in the record header and in the block footer, and Recover
+// returns it from Page 0 and the footer only.  without it, a caller that needs
+// fields of every run at startup reads the metadata of every run.
+type Summary [SummarySize]byte
+
+// RecordHeader is the 112-byte self-delimiting frame header at the start of
 // every 4 KiB-aligned record in a standard write-block.
 type RecordHeader struct {
 	BlockEpoch   uint64
@@ -324,6 +336,7 @@ type RecordHeader struct {
 	RecordCRC32C uint32
 	Reserved     uint32
 	WriteSeq     uint64
+	Summary      Summary
 }
 
 // packBatchReserved packs a coalesced multi-record Pwrite's starting page
@@ -341,7 +354,7 @@ func unpackBatchReserved(reserved uint32) (batchFirstPage, batchCount uint16) {
 	return uint16(reserved >> 16), uint16(reserved & 0xffff)
 }
 
-// encodeRecordFrame writes a 56-byte RecordHeader + payload into a 4 KiB-aligned
+// encodeRecordFrame writes a RecordHeader + payload into a 4 KiB-aligned
 // buffer and computes RecordCRC32C over header fields + payload.
 func encodeRecordFrame(h RecordHeader, payload []byte) []byte {
 	return appendRecordFrame(nil, h, payload)
@@ -369,8 +382,9 @@ func appendRecordFrame(dst []byte, h RecordHeader, payload []byte) []byte {
 	return dst
 }
 
-// stampRecordHeader writes h into buf[0:56] and sets RecordCRC32C over
-// buf[0:40], buf[44:56], and buf[56 : 56+h.PayloadLen].
+// stampRecordHeader writes h into the first RecordHeaderSize bytes of buf and
+// sets RecordCRC32C over the header bytes after the CRC field, the header
+// bytes before it and the payload.
 func stampRecordHeader(buf []byte, h RecordHeader) {
 	copy(buf[0:4], recordMagic[:])
 	binary.LittleEndian.PutUint64(buf[4:12], h.BlockEpoch)
@@ -382,9 +396,10 @@ func stampRecordHeader(buf []byte, h RecordHeader) {
 	binary.LittleEndian.PutUint32(buf[36:40], h.PayloadLen)
 	binary.LittleEndian.PutUint32(buf[44:48], h.Reserved)
 	binary.LittleEndian.PutUint64(buf[48:56], h.WriteSeq)
+	copy(buf[56:RecordHeaderSize], h.Summary[:])
 
 	crc := crc32.Update(0, crc32cTable, buf[0:40])
-	crc = crc32.Update(crc, crc32cTable, buf[44:56])
+	crc = crc32.Update(crc, crc32cTable, buf[44:RecordHeaderSize])
 	crc = crc32.Update(crc, crc32cTable, buf[RecordHeaderSize:RecordHeaderSize+int(h.PayloadLen)])
 	binary.LittleEndian.PutUint32(buf[40:44], crc)
 }
@@ -407,6 +422,7 @@ func decodeRecordHeader(src []byte) (RecordHeader, error) {
 	h.RecordCRC32C = binary.LittleEndian.Uint32(src[40:44])
 	h.Reserved = binary.LittleEndian.Uint32(src[44:48])
 	h.WriteSeq = binary.LittleEndian.Uint64(src[48:56])
+	copy(h.Summary[:], src[56:RecordHeaderSize])
 	if h.PageCount == 0 || int(h.PageCount) >= BlockPages {
 		return RecordHeader{}, ErrCorruptData
 	}
@@ -430,7 +446,7 @@ func verifyRecordFrame(frame []byte) (RecordHeader, []byte, error) {
 		return RecordHeader{}, nil, ErrCorruptData
 	}
 	crc := crc32.Update(0, crc32cTable, frame[0:40])
-	crc = crc32.Update(crc, crc32cTable, frame[44:56])
+	crc = crc32.Update(crc, crc32cTable, frame[44:RecordHeaderSize])
 	crc = crc32.Update(crc, crc32cTable, frame[RecordHeaderSize:RecordHeaderSize+int(h.PayloadLen)])
 	if crc != h.RecordCRC32C {
 		return RecordHeader{}, nil, ErrCorruptData
@@ -438,7 +454,7 @@ func verifyRecordFrame(frame []byte) (RecordHeader, []byte, error) {
 	return h, frame[RecordHeaderSize : RecordHeaderSize+int(h.PayloadLen)], nil
 }
 
-// FooterEntry is the 28-byte record descriptor packed backward from Page 1023.
+// FooterEntry is the 84-byte record descriptor packed backward from Page 1023.
 type FooterEntry struct {
 	RunID      ulid.ULID
 	PageOff    uint16
@@ -447,6 +463,7 @@ type FooterEntry struct {
 	Flags      uint8
 	Generation uint32
 	Reserved   uint16
+	Summary    Summary
 }
 
 func encodeFooterEntry(dst []byte, e FooterEntry) {
@@ -457,6 +474,7 @@ func encodeFooterEntry(dst []byte, e FooterEntry) {
 	dst[21] = e.Flags
 	binary.LittleEndian.PutUint32(dst[22:26], e.Generation)
 	binary.LittleEndian.PutUint16(dst[26:28], e.Reserved)
+	copy(dst[28:FooterEntrySize], e.Summary[:])
 }
 
 func decodeFooterEntry(src []byte) FooterEntry {
@@ -468,6 +486,7 @@ func decodeFooterEntry(src []byte) FooterEntry {
 	e.Flags = src[21]
 	e.Generation = binary.LittleEndian.Uint32(src[22:26])
 	e.Reserved = binary.LittleEndian.Uint16(src[26:28])
+	copy(e.Summary[:], src[28:FooterEntrySize])
 	return e
 }
 

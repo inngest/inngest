@@ -1575,11 +1575,6 @@ func extractIdemAndPrevKeysFromMetaAux(buf []byte) (string, []string, error) {
 	return idem, prevKeys, err
 }
 
-func extractIdemExpiresAtMSFromMetaAux(buf []byte) (int64, error) {
-	_, _, expMS, err := extractMetaAuxIdem(buf)
-	return expMS, err
-}
-
 func decodeMetaAux(buf []byte, cfg *statev2.Config) error {
 	if len(buf) == 0 {
 		return nil

@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"maps"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +50,14 @@ func TestWALLZ4AndRawRoundTrip(t *testing.T) {
 		for i, rt := range allTypes {
 			// Highly compressible JSON-like payload.
 			payload := bytes.Repeat([]byte(fmt.Sprintf(`{"step":"step-%d","status":"ok","type":"%s"}`, i, rt.String())), 16)
+			if rt == wal.RecTermBarrier {
+				// shard 0 last wrote term 2 at LSN 5, when i was 4.
+				payload = wal.EncodeTermBarrier(wal.TermBarrierPayload{
+					Term:     3,
+					PrevTerm: 2,
+					PrevLSN:  5,
+				})
+			}
 			origCopy := append([]byte(nil), payload...)
 			rec := wal.Record{
 				Type:    rt,
@@ -848,8 +859,8 @@ func TestWALBitRotAndOrphanRecovery(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		// Flip a bit inside the first sealed segment's batch payload (offset 80).
-		fs.InjectBitRot("wal-00000001.seg", 80, 0x04)
+		// Flip a bit inside the first sealed segment's batch payload.
+		fs.InjectBitRot("wal-00000001.seg", int64(wal.SegmentHeaderSize+wal.BatchHeaderSize+4), 0x04)
 
 		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithSegmentBytes(256), wal.WithLZ4(false))
 		if err != nil {
@@ -947,7 +958,8 @@ func TestWALBitRotAndOrphanRecovery(t *testing.T) {
 			t.Fatalf("DurableLSN=%d, want 1", w2.DurableLSN())
 		}
 		names, _ := fs.List()
-		if len(names) != 1 || names[0] != "wal-00000001.seg" {
+		segs := filterSegFiles(names)
+		if len(segs) != 1 || segs[0] != "wal-00000001.seg" {
 			t.Fatalf("expected orphan removed, got files %v", names)
 		}
 	})
@@ -1026,6 +1038,16 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 			shardTerm := make([]uint64, numShards)
 			for i := range shardTerm {
 				shardTerm[i] = 1
+			}
+			// shardLast is the last staged term and LSN of each shard, which a
+			// term barrier must name as its PrevTerm and PrevLSN.
+			shardLast := make(map[uint32]wal.ShardState)
+			stageRec := func(r wal.Record) {
+				shardLast[r.ShardID] = wal.ShardState{
+					ShardID:    r.ShardID,
+					LastTerm:   r.Term,
+					DurableLSN: r.LSN,
+				}
 			}
 			shardCheckpoints := make(map[uint32]uint64)
 			var maxAckedLSN uint64
@@ -1145,6 +1167,14 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 				if handles := fs.Stats().OpenHandles; handles > 1 {
 					t.Fatalf("seed=%d (%s): leaked OpenHandles=%d (want <= 1)", seed, stage, handles)
 				}
+
+				// Staged records that the crash dropped are gone, and a barrier
+				// that failed with an I/O error can still be on disk.
+				clear(shardLast)
+				for s, st := range w.AllShardStates() {
+					shardLast[s] = st
+					shardTerm[s] = max(shardTerm[s], st.LastTerm)
+				}
 			}
 
 			const steps = 120
@@ -1187,6 +1217,7 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 					rec.LSN = lsn
 					allAttempted[lsn] = rec
 					stagedBatch = append(stagedBatch, rec)
+					stageRec(rec)
 					promoteStagedToAcked(w.DurableLSN())
 
 				case op < 62:
@@ -1218,6 +1249,7 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 						batch[i].LSN = prevStaged + uint64(i+1)
 						allAttempted[batch[i].LSN] = batch[i]
 						stagedBatch = append(stagedBatch, batch[i])
+						stageRec(batch[i])
 					}
 					if lastLSN != prevStaged+uint64(n) {
 						t.Fatalf("seed=%d step=%d lastLSN=%d want %d", seed, step, lastLSN, prevStaged+uint64(n))
@@ -1227,9 +1259,9 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 				case op < 72:
 					// AppendTermBarrier (always immediate Fdatasync!).
 					shard := uint32(rng.IntN(numShards))
-					prevTerm := shardTerm[shard]
-					newTerm := prevTerm + 1
-					prevLSN := w.DurableLSN()
+					prevTerm := shardLast[shard].LastTerm
+					prevLSN := shardLast[shard].DurableLSN
+					newTerm := shardTerm[shard] + 1
 					lsn, err := w.AppendTermBarrier(shard, newTerm, prevTerm, prevLSN)
 					if err != nil {
 						if !errors.Is(err, wal.ErrWALHalted) {
@@ -1251,6 +1283,7 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 					}
 					allAttempted[lsn] = rec
 					stagedBatch = append(stagedBatch, rec)
+					stageRec(rec)
 					promoteStagedToAcked(w.DurableLSN())
 
 				case op < 80:
@@ -1298,12 +1331,14 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 					// Simulate ENOSPC fault -> verify WAL halts cleanly, then recover & reclaim.
 					curBytes := fs.Stats().TotalDurableBytes
 					fs.SetCapacityLimit(curBytes + 16)
-					_, err := w.Append(wal.Record{
+					enospcRec := wal.Record{
 						Type:    wal.RecSaveStep,
 						ShardID: 0,
 						Term:    shardTerm[0],
 						Payload: bytes.Repeat([]byte("n"), 256),
-					})
+					}
+					var err error
+					enospcRec.LSN, err = w.Append(enospcRec)
 					if err != nil {
 						if !errors.Is(err, wal.ErrWALHalted) {
 							t.Fatalf("seed=%d step=%d ENOSPC expected ErrWALHalted, got %v", seed, step, err)
@@ -1316,6 +1351,7 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 						// Reclaim to free space, then lift limit.
 						fs.SetCapacityLimit(0)
 					} else {
+						stageRec(enospcRec)
 						// Under T_wal > 0, Append only staged in memory; flush to hit ENOSPC.
 						if fErr := w.Flush(); fErr != nil {
 							if !errors.Is(fErr, wal.ErrWALHalted) {
@@ -1337,11 +1373,12 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 					// on a sealed segment (asserting detection) before clearing.
 					mode := modes[rng.IntN(len(modes))]
 					if rng.Chance(0.35) {
-						// Inject an un-fdatasynced partial write at the tail of the latest file
+						// Inject an un-fdatasynced partial write at the tail of the latest segment
 						// to exercise PowerLossTornPage / PowerLossReorderSubset tail recovery.
 						names, _ := fs.List()
-						if len(names) > 0 {
-							last := names[len(names)-1]
+						segs := filterSegFiles(names)
+						if len(segs) > 0 {
+							last := segs[len(segs)-1]
 							if f, oErr := fs.Open(last); oErr == nil {
 								if sz, sErr := f.Size(); sErr == nil {
 									_, _ = f.Pwrite(rng.Bytes(600), sz)
@@ -1360,18 +1397,37 @@ func TestWALCrashRecoveryFuzz(t *testing.T) {
 					// Optionally verify bit-rot detection on a sealed segment if one exists.
 					if rng.Chance(0.2) {
 						names, _ := fs.List()
-						if len(names) >= 2 {
-							target := names[0]
+						segs := filterSegFiles(names)
+						if len(segs) >= 2 {
+							target := segs[0]
 							snap := fs.DurableSnapshot()
-							if len(snap[target]) > wal.SegmentHeaderSize+wal.BatchHeaderSize+4 {
-								rotOff := int64(wal.SegmentHeaderSize + wal.BatchHeaderSize + 1)
+							// The first batch starts after the header and its
+							// shard states, which are StateLen bytes long.
+							dataOff := wal.SegmentHeaderSize
+							if len(snap[target]) >= wal.SegmentHeaderSize {
+								dataOff += int(binary.LittleEndian.Uint32(snap[target][36:40]))
+							}
+							if len(snap[target]) > dataOff+wal.BatchHeaderSize+4 {
+								rotOff := int64(dataOff + wal.BatchHeaderSize + 1)
 								fs.InjectBitRot(target, rotOff, 0x01)
-								wCheck := openWAL()
-								if rErr := wCheck.Replay(1, func(wal.Record) error { return nil }); !errors.Is(rErr, wal.ErrCorruptBatch) {
-									t.Fatalf("seed=%d step=%d expected ErrCorruptBatch on injected bit-rot in %s@%d, got %v",
-										seed, step, target, rotOff, rErr)
+								wCheck, openErr := wal.Open(fs,
+									wal.WithClock(clk),
+									wal.WithSegmentBytes(512),
+									wal.WithMaxBatchBytes(200),
+									wal.WithLZ4(true),
+								)
+								if openErr != nil {
+									if !errors.Is(openErr, wal.ErrCorruptBatch) {
+										t.Fatalf("seed=%d step=%d expected ErrCorruptBatch on injected bit-rot in %s@%d, got %v",
+											seed, step, target, rotOff, openErr)
+									}
+								} else {
+									if rErr := wCheck.Replay(1, func(wal.Record) error { return nil }); !errors.Is(rErr, wal.ErrCorruptBatch) {
+										t.Fatalf("seed=%d step=%d expected ErrCorruptBatch on injected bit-rot in %s@%d, got %v",
+											seed, step, target, rotOff, rErr)
+									}
+									_ = wCheck.Close()
 								}
-								_ = wCheck.Close()
 								fs.ClearBitRot(target)
 							}
 						}
@@ -1427,7 +1483,8 @@ func TestWALOSFileStoreSmoke(t *testing.T) {
 			t.Fatalf("Append %d: %v", i, err)
 		}
 	}
-	if _, err := w.AppendTermBarrier(0, 2, 1, 20); err != nil {
+	// shard 0 wrote every third record, so its last LSN is 19.
+	if _, err := w.AppendTermBarrier(0, 2, 1, 19); err != nil {
 		t.Fatalf("AppendTermBarrier: %v", err)
 	}
 	if err := w.Close(); err != nil {
@@ -1830,8 +1887,8 @@ func TestWALTrailingSegmentHeaderBitRotFailsClosed(t *testing.T) {
 			t.Fatalf("expected non-empty segment > %d bytes, got %d", wal.SegmentHeaderSize, sz)
 		}
 
-		// Test 1-bit flips across the 40-byte segment header (magic, SegmentID, BaseLSN, CRC, reserved).
-		for _, off := range []int64{0, 4, 8, 24, 32, 39} {
+		// Test 1-bit flips across the 48-byte segment header (magic, SegmentID, BaseLSN, CRC, StateLen, SealNonce).
+		for _, off := range []int64{0, 4, 8, 24, 32, 39, 47} {
 			fs.InjectBitRot("wal-00000001.seg", off, 0x01)
 			_, openErr := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false))
 			if !errors.Is(openErr, wal.ErrCorruptSegment) {
@@ -1842,7 +1899,8 @@ func TestWALTrailingSegmentHeaderBitRotFailsClosed(t *testing.T) {
 			if err != nil {
 				t.Fatalf("List: %v", err)
 			}
-			if len(names) != 1 || names[0] != "wal-00000001.seg" {
+			segs := filterSegFiles(names)
+			if len(segs) != 1 || segs[0] != "wal-00000001.seg" {
 				t.Fatalf("bit-rot at header offset %d: segment was deleted or altered, files=%v", off, names)
 			}
 			fs.ClearBitRot("wal-00000001.seg")
@@ -1899,7 +1957,8 @@ func TestWALTrailingSegmentHeaderBitRotFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
-		if len(names) != 2 || names[1] != "wal-00000002.seg" {
+		segs := filterSegFiles(names)
+		if len(segs) != 2 || segs[1] != "wal-00000002.seg" {
 			t.Fatalf("expected wal-00000002.seg preserved, got files=%v", names)
 		}
 		fs.ClearBitRot("wal-00000002.seg")
@@ -1921,7 +1980,7 @@ func TestWALTrailingSegmentHeaderBitRotFailsClosed(t *testing.T) {
 		}{
 			{name: "empty_0B", data: nil},
 			{name: "truncated_12B", data: []byte("IWAL\x01\x00\x00\x00\x02\x00\x00\x00")},
-			{name: "torn_full_40B_bad_crc", data: bytes.Repeat([]byte{0x00}, wal.SegmentHeaderSize)},
+			{name: "torn_full_header_bad_crc", data: bytes.Repeat([]byte{0x00}, wal.SegmentHeaderSize)},
 		}
 
 		for idx, tc := range cases {
@@ -1975,10 +2034,81 @@ func TestWALTrailingSegmentHeaderBitRotFailsClosed(t *testing.T) {
 				if err != nil {
 					t.Fatalf("List: %v", err)
 				}
-				if len(names) != 1 || names[0] != "wal-00000001.seg" {
+				segs := filterSegFiles(names)
+				if len(segs) != 1 || segs[0] != "wal-00000001.seg" {
 					t.Fatalf("expected orphan removed, got files=%v", names)
 				}
 			})
+		}
+	})
+
+	t.Run("sole_remaining_empty_active_segment_after_reclaim_fails_closed", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(1320))
+		clk := sim.NewSimClock(time.Time{})
+
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		lsn1, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("initial"),
+		})
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		barrierLSN, err := w.AppendTermBarrier(1, 7, 1, lsn1)
+		if err != nil {
+			t.Fatalf("AppendTermBarrier: %v", err)
+		}
+		if err := w.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		if n, err := w.Reclaim(func(uint32) uint64 { return math.MaxUint64 }, 0); err != nil || n != 1 {
+			t.Fatalf("Reclaim: n=%d err=%v, want 1 nil", n, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Only the empty active segment wal-00000002.seg remains, carrying BaseLSN and LastTerm=7.
+		names, err := fs.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		segs := filterSegFiles(names)
+		if len(segs) != 1 || segs[0] != "wal-00000002.seg" {
+			t.Fatalf("expected only wal-00000002.seg remaining, got %v", names)
+		}
+
+		// Bit-rot on its header MUST fail closed with ErrCorruptSegment and MUST NOT delete the file.
+		fs.InjectBitRot("wal-00000002.seg", 12, 0x04)
+		if _, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false)); !errors.Is(err, wal.ErrCorruptSegment) {
+			t.Fatalf("expected ErrCorruptSegment on sole remaining empty active segment bit-rot, got %v", err)
+		}
+		names, err = fs.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		segs = filterSegFiles(names)
+		if len(segs) != 1 || segs[0] != "wal-00000002.seg" {
+			t.Fatalf("sole remaining active segment was deleted on header bit-rot: files=%v", names)
+		}
+		fs.ClearBitRot("wal-00000002.seg")
+
+		// Clearing bit-rot confirms BaseLSN and LastTerm floor survived intact.
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false))
+		if err != nil {
+			t.Fatalf("Reopen after clearing bit-rot: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if w2.DurableLSN() != barrierLSN {
+			t.Fatalf("DurableLSN=%d, want %d", w2.DurableLSN(), barrierLSN)
+		}
+		if st, ok := w2.ShardState(1); !ok || st.LastTerm != 7 {
+			t.Fatalf("ShardState(1) = %+v ok=%v, want LastTerm 7", st, ok)
 		}
 	})
 }
@@ -2821,9 +2951,9 @@ func TestWALConcurrentGroupCommitTwalZero(t *testing.T) {
 		}
 
 		const (
-			workers    = 32
-			perWorker  = 5
-			totalRecs  = workers * perWorker
+			workers   = 32
+			perWorker = 5
+			totalRecs = workers * perWorker
 		)
 		start := make(chan struct{})
 		lsns := make(chan uint64, totalRecs)
@@ -3088,6 +3218,9 @@ func TestWALUnifiedStreamWithStripesNoOpAndOrderedReplay(t *testing.T) {
 				t.Fatalf("expected at least 1 segment file")
 			}
 			for _, name := range names {
+				if name == "wal.lock" {
+					continue
+				}
 				if !strings.HasPrefix(name, "wal-") || strings.HasPrefix(name, "wal-s") || !strings.HasSuffix(name, ".seg") {
 					t.Fatalf("unexpected WAL filename %q", name)
 				}
@@ -3363,11 +3496,12 @@ func TestWALRecoveryRedirtiesPagesBeforeFdatasync(t *testing.T) {
 		}
 	})
 
-	t.Run("header_only_active_segment_redirties_40B_header", func(t *testing.T) {
+	t.Run("header_only_active_segment_redirties_header", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(6102))
 		clk := sim.NewSimClock(time.Time{})
 
-		// Force rotation to create an empty segment 2 (only 40B header).
+		// Force rotation to create an empty segment 2 that holds only its
+		// header and the shard states after it.
 		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false), wal.WithSegmentBytes(128))
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -3383,6 +3517,10 @@ func TestWALRecoveryRedirtiesPagesBeforeFdatasync(t *testing.T) {
 		if err := w.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
+		hdrLen := len(fs.DurableSnapshot()["wal-00000002.seg"])
+		if hdrLen <= wal.SegmentHeaderSize {
+			t.Fatalf("segment 2 is %d bytes, want a header with shard states", hdrLen)
+		}
 
 		var order []string
 		var wroteHeader bool
@@ -3390,7 +3528,7 @@ func TestWALRecoveryRedirtiesPagesBeforeFdatasync(t *testing.T) {
 			FileStore: fs,
 			onPwrite: func(name string, off int64, n int) error {
 				order = append(order, fmt.Sprintf("pwrite:%s:%d:%d", name, off, n))
-				if name == "wal-00000002.seg" && off == 0 && n == wal.SegmentHeaderSize {
+				if name == "wal-00000002.seg" && off == 0 && n == hdrLen {
 					wroteHeader = true
 				}
 				return nil
@@ -3408,10 +3546,10 @@ func TestWALRecoveryRedirtiesPagesBeforeFdatasync(t *testing.T) {
 		defer func() { _ = w2.Close() }()
 
 		if !wroteHeader {
-			t.Fatalf("expected 40B header Pwrite on empty active segment, order=%v", order)
+			t.Fatalf("expected %dB header Pwrite on empty active segment, order=%v", hdrLen, order)
 		}
 		if len(order) != 2 || order[1] != "fdatasync" {
-			t.Fatalf("expected [pwrite:wal-00000002.seg:0:40 fdatasync], got %v", order)
+			t.Fatalf("expected [pwrite:wal-00000002.seg:0:%d fdatasync], got %v", hdrLen, order)
 		}
 	})
 
@@ -4710,4 +4848,764 @@ func TestWALSealActiveSegmentEnablesReclaim(t *testing.T) {
 	if err != nil || nextLSN != 4 {
 		t.Fatalf("Append after reopen: lsn=%d err=%v, want 4 nil", nextLSN, err)
 	}
+}
+
+// filterSegFiles returns only WAL segment filenames (wal-*.seg) from a FileStore.List result.
+func filterSegFiles(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if strings.HasPrefix(n, "wal-") && strings.HasSuffix(n, ".seg") {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// buildValidBatchFrame encodes a well-formed, CRC32C-valid uncompressed IBAT
+// batch frame salted with segID containing a single record.
+func buildValidBatchFrame(segID uint64, rec wal.Record) []byte {
+	const recordHeaderSize = 36
+	raw := make([]byte, recordHeaderSize+len(rec.Payload))
+	raw[0] = byte(rec.Type)
+	binary.LittleEndian.PutUint32(raw[4:8], rec.ShardID)
+	binary.LittleEndian.PutUint64(raw[8:16], rec.Term)
+	binary.LittleEndian.PutUint64(raw[16:24], rec.LSN)
+	binary.LittleEndian.PutUint64(raw[24:32], rec.PrefixHash)
+	binary.LittleEndian.PutUint32(raw[32:36], uint32(len(rec.Payload)))
+	copy(raw[recordHeaderSize:], rec.Payload)
+
+	frame := make([]byte, wal.BatchHeaderSize+len(raw))
+	copy(frame[0:4], "IBAT")
+	frame[4] = 1
+	binary.LittleEndian.PutUint32(frame[8:12], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(frame[12:16], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(frame[16:20], 1)
+	binary.LittleEndian.PutUint64(frame[20:28], rec.LSN)
+	binary.LittleEndian.PutUint64(frame[28:36], rec.LSN)
+	copy(frame[wal.BatchHeaderSize:], raw)
+
+	tab := crc32.MakeTable(crc32.Castagnoli)
+	var segIDBytes [8]byte
+	binary.LittleEndian.PutUint64(segIDBytes[:], segID)
+	crc := crc32.Update(0, tab, segIDBytes[:])
+	crc = crc32.Update(crc, tab, frame[4:36])
+	crc = crc32.Update(crc, tab, raw)
+	binary.LittleEndian.PutUint32(frame[36:40], crc)
+	return frame
+}
+
+// sealTail returns footer and then a trailer that points at footerOff.  The
+// trailer CRC is CRC32C over salt, the footer and the trailer, which is the
+// sealed segment format when salt is the segment's header CRC.
+func sealTail(footerOff int, salt []byte, footer []byte) []byte {
+	tr := make([]byte, wal.SegmentTrailerSize)
+	binary.LittleEndian.PutUint64(tr[0:8], uint64(footerOff))
+	binary.LittleEndian.PutUint32(tr[8:12], uint32(len(footer)))
+	copy(tr[16:20], "IEND")
+	binary.LittleEndian.PutUint16(tr[20:22], 1)
+	tab := crc32.MakeTable(crc32.Castagnoli)
+	crc := crc32.Update(0, tab, salt)
+	crc = crc32.Update(crc, tab, footer)
+	crc = crc32.Update(crc, tab, tr[0:12])
+	crc = crc32.Update(crc, tab, tr[16:24])
+	binary.LittleEndian.PutUint32(tr[12:16], crc)
+	return append(append([]byte(nil), footer...), tr...)
+}
+
+// footerBytes encodes a segment footer with the given LSN bounds and spans.
+func footerBytes(minLSN, maxLSN uint64, spans ...wal.ShardSpan) []byte {
+	b := make([]byte, 24+48*len(spans))
+	copy(b[0:4], "IFTR")
+	binary.LittleEndian.PutUint32(b[4:8], uint32(len(spans)))
+	binary.LittleEndian.PutUint64(b[8:16], minLSN)
+	binary.LittleEndian.PutUint64(b[16:24], maxLSN)
+	for i, sp := range spans {
+		e := b[24+48*i:]
+		binary.LittleEndian.PutUint32(e[0:4], sp.ShardID)
+		binary.LittleEndian.PutUint32(e[4:8], sp.FirstOff)
+		binary.LittleEndian.PutUint32(e[8:12], sp.LastOff)
+		binary.LittleEndian.PutUint64(e[12:20], sp.MinLSN)
+		binary.LittleEndian.PutUint64(e[20:28], sp.MaxLSN)
+		binary.LittleEndian.PutUint32(e[28:32], sp.RecordCount)
+		binary.LittleEndian.PutUint64(e[32:40], sp.LastTerm)
+		binary.LittleEndian.PutUint64(e[40:48], sp.LastPrefixHash)
+	}
+	return b
+}
+
+// TestWALForgedSealInPayloadIsNotTrusted appends a record whose payload ends
+// with a footer and trailer, so the active segment ends like a sealed one.
+// Close does not seal the active segment, so the next Open must scan it and
+// keep every acknowledged record.
+func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
+	// every record in a batch starts with a 36-byte record header.
+	const recordHeaderSize = 36
+	oneSpan := func(off int) wal.ShardSpan {
+		return wal.ShardSpan{
+			ShardID:     1,
+			FirstOff:    uint32(off),
+			LastOff:     uint32(off),
+			MinLSN:      4,
+			MaxLSN:      4,
+			RecordCount: 1,
+			LastTerm:    1,
+		}
+	}
+	forgeries := []struct {
+		name string
+		// tail returns the bytes that end the payload.  seg is the segment
+		// before the append, batchOff is where the payload's batch starts and
+		// tailOff is where the returned bytes start in the segment.
+		tail func(seg []byte, batchOff, tailOff int) []byte
+	}{
+		{
+			// the attack as reported, with no salt and no spans.
+			name: "unsalted_no_spans",
+			tail: func(seg []byte, batchOff, tailOff int) []byte {
+				return sealTail(tailOff, nil, footerBytes(0, 0))
+			},
+		},
+		{
+			// the correct salt, but the footer starts inside the payload
+			// of the last batch instead of where that batch ends.
+			name: "header_salt_footer_inside_batch",
+			tail: func(seg []byte, batchOff, tailOff int) []byte {
+				return sealTail(tailOff, seg[32:36], footerBytes(4, 4, oneSpan(batchOff)))
+			},
+		},
+		{
+			// a batch frame header inside the payload that ends where the
+			// footer starts, but no salt.
+			name: "embedded_frame_no_salt",
+			tail: func(seg []byte, batchOff, tailOff int) []byte {
+				frame := make([]byte, wal.BatchHeaderSize+8)
+				copy(frame[0:4], "IBAT")
+				frame[4] = 1
+				binary.LittleEndian.PutUint32(frame[8:12], 8)
+				binary.LittleEndian.PutUint32(frame[12:16], 8)
+				binary.LittleEndian.PutUint32(frame[16:20], 1)
+				binary.LittleEndian.PutUint64(frame[20:28], 4)
+				binary.LittleEndian.PutUint64(frame[28:36], 4)
+				footer := footerBytes(4, 4, oneSpan(tailOff))
+				return append(frame, sealTail(tailOff+len(frame), nil, footer)...)
+			},
+		},
+		{
+			// a complete, valid-CRC inner IBAT batch + salted IFTR + IEND using
+			// the real HeaderCRC32C read from disk (FirstOff != dataOff).
+			name: "embedded_valid_crc_frame_with_header_salt",
+			tail: func(seg []byte, batchOff, tailOff int) []byte {
+				frame := buildValidBatchFrame(1, wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					LSN:     4,
+					Payload: []byte("forged"),
+				})
+				footer := footerBytes(4, 4, oneSpan(tailOff))
+				return append(frame, sealTail(tailOff+len(frame), seg[32:36], footer)...)
+			},
+		},
+	}
+
+	for _, fg := range forgeries {
+		for _, lz4 := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/lz4=%v", fg.name, lz4), func(t *testing.T) {
+				rng := sim.NewRand(7301)
+				fs := sim.NewSimFS(rng)
+				clk := sim.NewSimClock(time.Time{})
+				open := func() *wal.WAL {
+					w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
+					if err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					return w
+				}
+
+				w := open()
+				var want [][]byte
+				for i := 0; i < 3; i++ {
+					p := []byte(fmt.Sprintf("acked-%d", i))
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 1,
+						Term:    1,
+						Payload: p,
+					}); err != nil {
+						t.Fatalf("Append %d: %v", i, err)
+					}
+					want = append(want, p)
+				}
+
+				seg := fs.DurableSnapshot()["wal-00000001.seg"]
+				batchOff := len(seg)
+				// a long random prefix costs LZ4 more in literal lengths than
+				// the zero bytes in the tail save, so the batch is stored raw
+				// and the tail is the last bytes of the segment.
+				payload := rng.Bytes(64 << 10)
+				tailOff := batchOff + wal.BatchHeaderSize + recordHeaderSize + len(payload)
+				payload = append(payload, fg.tail(seg, batchOff, tailOff)...)
+				if lsn, err := w.Append(wal.Record{
+					Type:    wal.RecDeferOp,
+					ShardID: 1,
+					Term:    1,
+					Payload: payload,
+				}); err != nil || lsn != 4 {
+					t.Fatalf("Append forged payload: lsn=%d err=%v, want 4", lsn, err)
+				}
+				want = append(want, payload)
+				if got := fs.DurableSnapshot()["wal-00000001.seg"]; !bytes.HasSuffix(got, payload) {
+					t.Fatalf("segment does not end with the raw payload")
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				w2 := open()
+				defer func() { _ = w2.Close() }()
+				if got := w2.DurableLSN(); got != 4 {
+					t.Fatalf("DurableLSN after reopen = %d, want 4", got)
+				}
+				lsn, err := w2.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("after-reopen"),
+				})
+				if err != nil || lsn != 5 {
+					t.Fatalf("Append after reopen: lsn=%d err=%v, want 5", lsn, err)
+				}
+				want = append(want, []byte("after-reopen"))
+
+				// a checkpoint of 0 keeps every segment that has a span, so
+				// only a segment with no spans can be reclaimed.
+				if _, err := w2.Reclaim(func(uint32) uint64 { return 0 }, 0); err != nil {
+					t.Fatalf("Reclaim: %v", err)
+				}
+				var got [][]byte
+				if err := w2.Replay(1, func(r wal.Record) error {
+					got = append(got, r.Payload)
+					return nil
+				}); err != nil {
+					t.Fatalf("Replay: %v", err)
+				}
+				if len(got) != len(want) {
+					t.Fatalf("replayed %d records, want %d", len(got), len(want))
+				}
+				for i := range want {
+					if !bytes.Equal(got[i], want[i]) {
+						t.Fatalf("record %d payload mismatch", i)
+					}
+				}
+			})
+		}
+	}
+
+	// Single-batch active segment attack: even when the attacker reads the real
+	// HeaderCRC32C from disk and sets FirstOff=dataOff, LastOff=tailOff with a
+	// complete valid-CRC inner IBAT batch + salted IFTR + IEND, Open must STILL
+	// reject the forged footer because the real first batch at dataOff extends
+	// past footerOff.
+	for _, lz4 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("single_batch_valid_crc_inner_frame_known_salt/lz4=%v", lz4), func(t *testing.T) {
+			rng := sim.NewRand(7399)
+			fs := sim.NewSimFS(rng)
+			clk := sim.NewSimClock(time.Time{})
+			open := func() *wal.WAL {
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				return w
+			}
+
+			w := open()
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte("seg1-rec"),
+			}); err != nil {
+				t.Fatalf("Append seg1: %v", err)
+			}
+			// Seal segment 1 so empty active segment 2 is on disk with its HeaderCRC32C readable.
+			if err := w.SealActiveSegment(); err != nil {
+				t.Fatalf("SealActiveSegment: %v", err)
+			}
+
+			seg2 := fs.DurableSnapshot()["wal-00000002.seg"]
+			dataOff := len(seg2)
+			payload := rng.Bytes(64 << 10)
+			tailOff := dataOff + wal.BatchHeaderSize + recordHeaderSize + len(payload)
+			innerFrame := buildValidBatchFrame(2, wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				LSN:     2,
+				Payload: []byte("inner-forged"),
+			})
+			forgedSpan := wal.ShardSpan{
+				ShardID:     1,
+				FirstOff:    uint32(dataOff),
+				LastOff:     uint32(tailOff),
+				MinLSN:      2,
+				MaxLSN:      2,
+				RecordCount: 1,
+				LastTerm:    1,
+			}
+			footer := footerBytes(2, 2, forgedSpan)
+			payload = append(payload, innerFrame...)
+			payload = append(payload, sealTail(tailOff+len(innerFrame), seg2[32:36], footer)...)
+
+			lsn, err := w.Append(wal.Record{
+				Type:    wal.RecDeferOp,
+				ShardID: 1,
+				Term:    1,
+				Payload: payload,
+			})
+			if err != nil || lsn != 2 {
+				t.Fatalf("Append forged single-batch payload: lsn=%d err=%v, want 2", lsn, err)
+			}
+			if got := fs.DurableSnapshot()["wal-00000002.seg"]; !bytes.HasSuffix(got, payload) {
+				t.Fatalf("segment 2 does not end with the raw forged payload")
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			w2 := open()
+			defer func() { _ = w2.Close() }()
+			if st := w2.Stats(); st.SealedSegments != 1 {
+				t.Fatalf("SealedSegments = %d, want 1 (segment 2 must NOT be treated as sealed)", st.SealedSegments)
+			}
+			var got [][]byte
+			if err := w2.Replay(1, func(r wal.Record) error {
+				got = append(got, r.Payload)
+				return nil
+			}); err != nil {
+				t.Fatalf("Replay: %v", err)
+			}
+			if len(got) != 2 || !bytes.Equal(got[0], []byte("seg1-rec")) || !bytes.Equal(got[1], payload) {
+				t.Fatalf("recovered records mismatch: got %d records", len(got))
+			}
+		})
+	}
+
+	t.Run("seal_nonce_makes_header_crc_unpredictable", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1700000000, 0))
+		makeFirstSeg := func(seed uint64) []byte {
+			fs := sim.NewSimFS(sim.NewRand(seed))
+			w, err := wal.Open(fs, wal.WithClock(clk))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("a")}); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			return fs.DurableSnapshot()["wal-00000001.seg"]
+		}
+		segA := makeFirstSeg(1)
+		segB := makeFirstSeg(2)
+		if bytes.Equal(segA[40:48], segB[40:48]) {
+			t.Fatalf("expected distinct random SealNonce across independent segments, both got %x", segA[40:48])
+		}
+		if bytes.Equal(segA[32:36], segB[32:36]) {
+			t.Fatalf("expected distinct HeaderCRC32C across independent segments, both got %x", segA[32:36])
+		}
+	})
+}
+
+// TestWALTermRules checks that a record cannot go back to an older term on
+// its shard, and that a term barrier must start a newer term directly after
+// the shard's last record.
+func TestWALTermRules(t *testing.T) {
+	t.Run("rejections", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(7401))
+		clk := sim.NewSimClock(time.Time{})
+		w, err := wal.Open(fs, wal.WithClock(clk))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		appendRec := func(w *wal.WAL, shard uint32, term uint64) (uint64, error) {
+			return w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: shard,
+				Term:    term,
+				Payload: []byte("p"),
+			})
+		}
+		if _, err := appendRec(w, 1, 1); err != nil {
+			t.Fatalf("Append shard 1: %v", err)
+		}
+		if _, err := appendRec(w, 2, 1); err != nil {
+			t.Fatalf("Append shard 2: %v", err)
+		}
+		if lsn, err := w.AppendTermBarrier(1, 7, 1, 1); err != nil || lsn != 3 {
+			t.Fatalf("AppendTermBarrier term 7: lsn=%d err=%v, want 3", lsn, err)
+		}
+
+		rejects := []struct {
+			name string
+			call func() error
+			want error
+		}{
+			{
+				name: "record_below_last_term",
+				call: func() error {
+					_, err := appendRec(w, 1, 3)
+					return err
+				},
+				want: wal.ErrStaleTerm,
+			},
+			{
+				name: "batch_record_below_last_term",
+				call: func() error {
+					_, err := w.AppendBatch([]wal.Record{
+						{Type: wal.RecSaveStep, ShardID: 2, Term: 1, Payload: []byte("ok")},
+						{Type: wal.RecSaveStep, ShardID: 1, Term: 6, Payload: []byte("stale")},
+					})
+					return err
+				},
+				want: wal.ErrStaleTerm,
+			},
+			{
+				name: "staged_record_below_last_term",
+				call: func() error {
+					_, err := w.AppendStaged(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 1,
+						Term:    6,
+						Payload: []byte("stale"),
+					}, false)
+					return err
+				},
+				want: wal.ErrStaleTerm,
+			},
+			{
+				name: "barrier_below_last_term",
+				call: func() error {
+					_, err := w.AppendTermBarrier(1, 2, 9, 999)
+					return err
+				},
+				want: wal.ErrInvalidTermBarrier,
+			},
+			{
+				name: "barrier_at_last_term",
+				call: func() error {
+					_, err := w.AppendTermBarrier(1, 7, 7, 3)
+					return err
+				},
+				want: wal.ErrInvalidTermBarrier,
+			},
+			{
+				name: "barrier_prev_term_not_last_term",
+				call: func() error {
+					_, err := w.AppendTermBarrier(1, 8, 1, 3)
+					return err
+				},
+				want: wal.ErrInvalidTermBarrier,
+			},
+			{
+				name: "barrier_prev_lsn_not_shard_last_lsn",
+				call: func() error {
+					_, err := w.AppendTermBarrier(1, 8, 7, 2)
+					return err
+				},
+				want: wal.ErrInvalidTermBarrier,
+			},
+			{
+				name: "barrier_record_term_not_payload_term",
+				call: func() error {
+					_, err := w.Append(wal.Record{
+						Type:    wal.RecTermBarrier,
+						ShardID: 1,
+						Term:    9,
+						Payload: wal.EncodeTermBarrier(wal.TermBarrierPayload{
+							Term:     8,
+							PrevTerm: 7,
+							PrevLSN:  3,
+						}),
+					})
+					return err
+				},
+				want: wal.ErrInvalidTermBarrier,
+			},
+			{
+				name: "barrier_payload_malformed",
+				call: func() error {
+					_, err := w.Append(wal.Record{
+						Type:    wal.RecTermBarrier,
+						ShardID: 1,
+						Term:    8,
+						Payload: []byte("not-a-barrier"),
+					})
+					return err
+				},
+				want: wal.ErrInvalidRecord,
+			},
+		}
+		for _, rc := range rejects {
+			if err := rc.call(); !errors.Is(err, rc.want) {
+				t.Fatalf("%s: got %v, want %v", rc.name, err, rc.want)
+			}
+			if w.StagedLSN() != 3 || w.DurableLSN() != 3 {
+				t.Fatalf("%s: rejected append moved staged=%d durable=%d, want 3", rc.name, w.StagedLSN(), w.DurableLSN())
+			}
+		}
+
+		if lsn, err := appendRec(w, 1, 7); err != nil || lsn != 4 {
+			t.Fatalf("Append at last term: lsn=%d err=%v, want 4", lsn, err)
+		}
+		if lsn, err := w.AppendTermBarrier(1, 8, 7, 4); err != nil || lsn != 5 {
+			t.Fatalf("AppendTermBarrier term 8: lsn=%d err=%v, want 5", lsn, err)
+		}
+		// a shard with no records has term 0 and last LSN 0.
+		if lsn, err := w.AppendTermBarrier(3, 1, 0, 0); err != nil || lsn != 6 {
+			t.Fatalf("AppendTermBarrier on new shard: lsn=%d err=%v, want 6", lsn, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		w2, err := wal.Open(fs, wal.WithClock(clk))
+		if err != nil {
+			t.Fatalf("Reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		for shard, wantTerm := range map[uint32]uint64{1: 8, 2: 1, 3: 1} {
+			if st, ok := w2.ShardState(shard); !ok || st.LastTerm != wantTerm {
+				t.Fatalf("shard %d after reopen: state=%+v found=%v, want LastTerm %d", shard, st, ok, wantTerm)
+			}
+		}
+		if _, err := appendRec(w2, 1, 7); !errors.Is(err, wal.ErrStaleTerm) {
+			t.Fatalf("Append below term after reopen: got %v, want ErrStaleTerm", err)
+		}
+	})
+
+	t.Run("barrier_follows_staged_record", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(7402))
+		clk := sim.NewSimClock(time.Time{})
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithWALDelay(5*time.Second))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("staged"),
+		})
+		if err != nil || w.DurableLSN() != 0 {
+			t.Fatalf("Append under T_wal: lsn=%d durable=%d err=%v", lsn, w.DurableLSN(), err)
+		}
+		if got, err := w.AppendTermBarrier(1, 2, 1, lsn); err != nil || got != lsn+1 {
+			t.Fatalf("AppendTermBarrier after staged record: lsn=%d err=%v", got, err)
+		}
+		if w.DurableLSN() != lsn+1 {
+			t.Fatalf("DurableLSN=%d, want %d", w.DurableLSN(), lsn+1)
+		}
+	})
+}
+
+// TestWALShardStateSurvivesReclaim seals and reclaims every segment that holds
+// a shard's records.  The header of the segment that remains keeps each shard's
+// term, last LSN and prefix hash, so a reopen still knows the term floor.
+func TestWALShardStateSurvivesReclaim(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7501))
+	clk := sim.NewSimClock(time.Time{})
+	open := func() *wal.WAL {
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithSegmentBytes(256))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		return w
+	}
+
+	w := open()
+	lastLSN := make(map[uint32]uint64)
+	for i := 0; i < 12; i++ {
+		shard := uint32(1 + i%2)
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: shard,
+			Term:    1,
+			Payload: bytes.Repeat([]byte{byte('a' + i)}, 48),
+		})
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		lastLSN[shard] = lsn
+	}
+	barrierLSN, err := w.AppendTermBarrier(1, 9, 1, lastLSN[1])
+	if err != nil {
+		t.Fatalf("AppendTermBarrier: %v", err)
+	}
+	want := w.AllShardStates()
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+	if n, err := w.Reclaim(func(uint32) uint64 { return math.MaxUint64 }, 0); err != nil || n < 2 {
+		t.Fatalf("Reclaim: n=%d err=%v, want >= 2 segments", n, err)
+	}
+	if st := w.Stats(); st.Segments != 1 || st.SealedSegments != 0 {
+		t.Fatalf("after Reclaim: %+v, want only the empty active segment", st)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w2 := open()
+	defer func() { _ = w2.Close() }()
+	if got := w2.AllShardStates(); !maps.Equal(got, want) {
+		t.Fatalf("AllShardStates after reclaim and reopen = %+v, want %+v", got, want)
+	}
+	if st, ok := w2.ShardState(1); !ok || st.LastTerm != 9 || st.DurableLSN != barrierLSN {
+		t.Fatalf("ShardState(1) = %+v found=%v, want LastTerm 9 DurableLSN %d", st, ok, barrierLSN)
+	}
+	if _, err := w2.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    8,
+		Payload: []byte("stale"),
+	}); !errors.Is(err, wal.ErrStaleTerm) {
+		t.Fatalf("Append below term floor: got %v, want ErrStaleTerm", err)
+	}
+
+	p := []byte("after-reclaim")
+	lsn, err := w2.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    9,
+		Payload: p,
+	})
+	if err != nil || lsn != barrierLSN+1 {
+		t.Fatalf("Append after reclaim: lsn=%d err=%v, want %d", lsn, err, barrierLSN+1)
+	}
+	var got []wal.Record
+	if err := w2.Replay(1, func(r wal.Record) error {
+		got = append(got, r)
+		return nil
+	}); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	wantHash := wal.NextPrefixHash(want[1].PrefixHash, 9, lsn, wal.RecSaveStep, p)
+	if len(got) != 1 || got[0].PrefixHash != wantHash {
+		t.Fatalf("replayed %+v, want one record with PrefixHash 0x%x", got, wantHash)
+	}
+	if _, err := w2.AppendTermBarrier(1, 10, 9, lsn); err != nil {
+		t.Fatalf("AppendTermBarrier after reclaim: %v", err)
+	}
+}
+
+// TestWALOpenLocksDirectory opens a second WAL on a directory while the first
+// one is open.  Two writers truncate and overwrite each other's segments, so
+// the second Open must fail until the first one closes.
+func TestWALOpenLocksDirectory(t *testing.T) {
+	stores := []struct {
+		name string
+		// pair returns two FileStores for one directory.
+		pair func(t *testing.T) (sys.FileStore, sys.FileStore)
+	}{
+		{
+			name: "sim",
+			pair: func(t *testing.T) (sys.FileStore, sys.FileStore) {
+				fs := sim.NewSimFS(sim.NewRand(7601))
+				return fs, fs
+			},
+		},
+		{
+			name: "os",
+			pair: func(t *testing.T) (sys.FileStore, sys.FileStore) {
+				dir := t.TempDir()
+				a, err := sys.NewOSFileStore(dir)
+				if err != nil {
+					t.Fatalf("NewOSFileStore: %v", err)
+				}
+				b, err := sys.NewOSFileStore(dir)
+				if err != nil {
+					t.Fatalf("NewOSFileStore: %v", err)
+				}
+				return a, b
+			},
+		},
+	}
+	appendRec := func(t *testing.T, w *wal.WAL) uint64 {
+		t.Helper()
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("p"),
+		})
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		return lsn
+	}
+
+	for _, st := range stores {
+		t.Run(st.name, func(t *testing.T) {
+			a, b := st.pair(t)
+			if _, ok := a.(sys.Locker); !ok {
+				t.Skip("OSFileStore does not implement sys.Locker on this platform")
+			}
+			w1, err := wal.Open(a)
+			if err != nil {
+				t.Fatalf("Open first: %v", err)
+			}
+			appendRec(t, w1)
+			if w2, err := wal.Open(b); !errors.Is(err, sys.ErrLocked) {
+				if w2 != nil {
+					_ = w2.Close()
+				}
+				t.Fatalf("Open second: got %v, want sys.ErrLocked", err)
+			}
+			if lsn := appendRec(t, w1); lsn != 2 {
+				t.Fatalf("Append after rejected Open: lsn=%d, want 2", lsn)
+			}
+			if err := w1.Close(); err != nil {
+				t.Fatalf("Close first: %v", err)
+			}
+
+			w2, err := wal.Open(b)
+			if err != nil {
+				t.Fatalf("Open after Close: %v", err)
+			}
+			if got := w2.DurableLSN(); got != 2 {
+				t.Fatalf("DurableLSN=%d, want 2", got)
+			}
+			if err := w2.Close(); err != nil {
+				t.Fatalf("Close second: %v", err)
+			}
+		})
+	}
+
+	t.Run("sim_crash_releases_lock", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(7602))
+		w1, err := wal.Open(fs)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		appendRec(t, w1)
+		fs.Crash(sim.PowerLossDropAll)
+
+		w2, err := wal.Open(fs)
+		if err != nil {
+			t.Fatalf("Open after crash: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		// closing the WAL from before the crash must not release the lock
+		// that w2 took after it.
+		_ = w1.Close()
+		if w3, err := wal.Open(fs); !errors.Is(err, sys.ErrLocked) {
+			if w3 != nil {
+				_ = w3.Close()
+			}
+			t.Fatalf("Open while w2 is open: got %v, want sys.ErrLocked", err)
+		}
+	})
 }

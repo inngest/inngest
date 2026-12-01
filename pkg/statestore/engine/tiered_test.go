@@ -91,11 +91,14 @@ func (noopSimTimer) Reset(time.Duration) bool { return false }
 // hardCrash simulates true abrupt power loss: stops all process timers, drops /
 // reorders / tears unflushed SimFS buffers, and abandons the Engine's mmap
 // arenas WITHOUT calling Close() (asserting zero post-crash writes to disk).
+// it stops the background workers first, so no flusher pass writes across the
+// crash.
 func hardCrash(t *testing.T, eng *Engine, pclk *processClock, walFS, coldFS *sim.SimFS, mode sim.PowerLossMode) {
 	t.Helper()
 	if pclk != nil {
 		pclk.Kill()
 	}
+	eng.stopMaintenance()
 	walFS.Crash(mode)
 	var coldBefore int64
 	if coldFS != nil {
@@ -2623,8 +2626,9 @@ func TestTieredFlushForPressure(t *testing.T) {
 	}
 }
 
-// TestTieredAppendTermBarrierRecovery calls AppendTermBarrier(5, 4, lsn), crashes
-// and reopens, and asserts recovered DurableLSN and term state survive.
+// TestTieredAppendTermBarrierRecovery starts term 5 directly after the last
+// record of the shard, crashes and reopens.  the barrier LSN and term 5 must
+// survive, and a barrier that does not raise the term must fail.
 func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC))
@@ -2663,7 +2667,7 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 		t.Fatalf("expected non-zero DurableLSN after Create")
 	}
 
-	barrierLSN, err := eng1.AppendTermBarrier(5, 4, prevLSN)
+	barrierLSN, err := eng1.AppendTermBarrier(5)
 	if err != nil {
 		t.Fatalf("AppendTermBarrier: %v", err)
 	}
@@ -2688,6 +2692,12 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 	}
 	if ex, err := eng2.Exists(ctx, id); err != nil || !ex {
 		t.Fatalf("recovered Exists(id) = (%v, %v), want (true, nil)", ex, err)
+	}
+	if _, err := eng2.AppendTermBarrier(5); !errors.Is(err, wal.ErrInvalidTermBarrier) {
+		t.Fatalf("AppendTermBarrier(5) again err = %v, want ErrInvalidTermBarrier", err)
+	}
+	if _, err := eng2.AppendTermBarrier(6); err != nil {
+		t.Fatalf("AppendTermBarrier(6): %v", err)
 	}
 }
 
@@ -5370,10 +5380,18 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	if len(walNames) == 0 {
 		t.Fatalf("expected WAL segment files on disk, got none")
 	}
+	segCount := 0
 	for _, n := range walNames {
+		if n == "wal.lock" {
+			continue
+		}
 		if !strings.HasPrefix(n, "wal-") {
 			t.Fatalf("expected wal-* filename, got %q", n)
 		}
+		segCount++
+	}
+	if segCount == 0 {
+		t.Fatalf("expected WAL segment files on disk, got %v", walNames)
 	}
 
 	// Age Wave 1 runs, flush them to cold, and reclaim sealed WAL segments across all stripes!
@@ -5457,8 +5475,8 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	eng2 := openEng(0, 2*time.Millisecond)
 	defer func() { _ = eng2.Close() }()
 
-	if eng2.walStriped || eng2.wal.Stripes() != 1 {
-		t.Fatalf("expected unified single-stream WAL on reopen, got walStriped=%v stripes=%d", eng2.walStriped, eng2.wal.Stripes())
+	if eng2.wal.Stripes() != 1 {
+		t.Fatalf("expected unified single-stream WAL on reopen, got stripes=%d", eng2.wal.Stripes())
 	}
 
 	// Verify 100% of live runs and all their steps survived intact.
@@ -6936,10 +6954,10 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn verifies
-// Finding #5: two-pass replayFromWAL skips allocating hot slabs for runs
-// deleted later in the same un-reclaimed WAL, so churning 2,000 runs of 32 KB
-// (~64 MiB total) inside an 8 MiB arena recovers cleanly with ZERO OOM.
+// TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn churns 2,000
+// runs of 32 KB (~64 MiB total) inside an 8 MiB arena without a WAL reclaim.
+// replay applies each Create, SaveStep and Delete in LSN order, so it never
+// needs more hot memory than the live engine used and recovers without OOM.
 func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
@@ -7017,7 +7035,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		}
 	}
 
-	// Also verify delete -> recreate of the same RunID survives two-pass replay!
+	// Also verify delete -> recreate of the same RunID survives replay!
 	rRec := makeTieredID(rng, clock, acct, env, app, fn)
 	if _, err := eng1.Create(ctx, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: rRec, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "rec-k1"})},
@@ -7058,7 +7076,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	}
 	stRec, err := eng2.LoadState(ctx, rRec)
 	if err != nil || stRec.Metadata.Config.FunctionVersion != 2 || string(stRec.Steps["s2"]) != `"recreated-ok"` {
-		t.Fatalf("recreated rRec after two-pass replay = (%+v, %v), want v2/recreated-ok", stRec.Metadata.Config, err)
+		t.Fatalf("recreated rRec after replay = (%+v, %v), want v2/recreated-ok", stRec.Metadata.Config, err)
 	}
 	for _, k := range append(sampleDeletedKeys, "rec-k1") {
 		if _, err := eng2.Create(ctx, statev2.CreateState{
@@ -7068,7 +7086,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 			},
 			Events: evt,
 		}); !errors.Is(err, state.ErrIdentifierTombstone) {
-			t.Fatalf("Create(deleted key %q) after two-pass replay = %v, want ErrIdentifierTombstone", k, err)
+			t.Fatalf("Create(deleted key %q) after replay = %v, want ErrIdentifierTombstone", k, err)
 		}
 	}
 }

@@ -7,3 +7,9 @@ func (s *Store) LargeRunCount() int {
 	defer s.mu.RUnlock()
 	return len(s.largeRuns)
 }
+
+// SetFlushWaitHook sets fn to run each time a tombstone flush caller must
+// wait for writeMu.  call it before any concurrent use of s.
+func (s *Store) SetFlushWaitHook(fn func()) {
+	s.flushWaitHook = fn
+}

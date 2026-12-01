@@ -20,19 +20,20 @@ const (
 	// triggers an automatic flush even when T_wal > 0.
 	DefaultMaxBatchBytes int = 256 << 10
 
-	// SegmentHeaderSize is the fixed 40-byte header at offset 0 of every segment.
-	SegmentHeaderSize = 40
+	// SegmentHeaderSize is the fixed 48-byte header at offset 0 of every segment.
+	SegmentHeaderSize = 48
 	// BatchHeaderSize is the fixed 40-byte header preceding every batch payload.
 	BatchHeaderSize = 40
 	// SegmentTrailerSize is the fixed 24-byte trailer at EOF of every sealed segment.
 	SegmentTrailerSize = 24
 
-	segmentVersion uint16 = 1
+	segmentVersion uint16 = 2
 	batchVersion   uint8  = 1
 	trailerVersion uint16 = 1
 
 	batchFlagLZ4 uint8 = 1 << 0
 
+	shardStateSize   = 28
 	footerHeaderSize = 24
 	shardSpanSize    = 48
 
@@ -98,7 +99,84 @@ func parseSegmentFilename(name string) (uint64, bool) {
 	return id, true
 }
 
-// Segment header layout (40 bytes):
+// The checkpoint file records where recovery starts to replay each shard.
+// SetCheckpoint writes checkpointTmpFilename, syncs it, and renames it over
+// checkpointFilename, so a crash leaves either the old or the new file and
+// never a torn one. Open ignores both names when scanning for segments.
+//
+//	[0..4)           Magic    "IWCK"
+//	[4..6)           Version  uint16 LE (1)
+//	[6..8)           Reserved uint16 LE (0)
+//	[8..12)          Count    uint32 LE
+//	[12..12+12*N)    Entries sorted ascending by ShardID:
+//	                   [0..4)  ShardID uint32 LE
+//	                   [4..12) LSN     uint64 LE
+//	[12+12*N..+4)    CRC32C   uint32 LE (CRC32C over all preceding bytes)
+const (
+	checkpointFilename    = "wal.ckpt"
+	checkpointTmpFilename = "wal.ckpt.tmp"
+	checkpointHeaderSize  = 12
+	checkpointEntrySize   = 12
+	checkpointCRCSize     = 4
+
+	checkpointVersion uint16 = 1
+)
+
+var checkpointMagic = [4]byte{'I', 'W', 'C', 'K'}
+
+type checkpointEntry struct {
+	ShardID uint32
+	LSN     uint64
+}
+
+func encodeCheckpoint(entries []checkpointEntry) []byte {
+	crcOff := checkpointHeaderSize + len(entries)*checkpointEntrySize
+	buf := make([]byte, crcOff+checkpointCRCSize)
+	copy(buf[0:4], checkpointMagic[:])
+	binary.LittleEndian.PutUint16(buf[4:6], checkpointVersion)
+	binary.LittleEndian.PutUint16(buf[6:8], 0)
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(entries)))
+	for i, e := range entries {
+		off := checkpointHeaderSize + i*checkpointEntrySize
+		binary.LittleEndian.PutUint32(buf[off:off+4], e.ShardID)
+		binary.LittleEndian.PutUint64(buf[off+4:off+12], e.LSN)
+	}
+	binary.LittleEndian.PutUint32(buf[crcOff:], crc32.Checksum(buf[:crcOff], crc32cTable))
+	return buf
+}
+
+func decodeCheckpoint(buf []byte) ([]checkpointEntry, bool) {
+	if len(buf) < checkpointHeaderSize+checkpointCRCSize ||
+		[4]byte(buf[0:4]) != checkpointMagic ||
+		binary.LittleEndian.Uint16(buf[4:6]) != checkpointVersion ||
+		binary.LittleEndian.Uint16(buf[6:8]) != 0 {
+		return nil, false
+	}
+	count := binary.LittleEndian.Uint32(buf[8:12])
+	expectedLen := uint64(checkpointHeaderSize) + uint64(count)*uint64(checkpointEntrySize) + uint64(checkpointCRCSize)
+	if expectedLen != uint64(len(buf)) {
+		return nil, false
+	}
+	crcOff := len(buf) - checkpointCRCSize
+	if binary.LittleEndian.Uint32(buf[crcOff:]) != crc32.Checksum(buf[:crcOff], crc32cTable) {
+		return nil, false
+	}
+	entries := make([]checkpointEntry, count)
+	for i := uint32(0); i < count; i++ {
+		off := checkpointHeaderSize + int(i)*checkpointEntrySize
+		e := checkpointEntry{
+			ShardID: binary.LittleEndian.Uint32(buf[off : off+4]),
+			LSN:     binary.LittleEndian.Uint64(buf[off+4 : off+12]),
+		}
+		if i > 0 && e.ShardID <= entries[i-1].ShardID {
+			return nil, false
+		}
+		entries[i] = e
+	}
+	return entries, true
+}
+
+// Segment header layout, 48 bytes followed by StateLen bytes of shard states.
 //
 //	[0..4)   Magic        "IWAL"
 //	[4..6)   Version      uint16 LE
@@ -106,31 +184,64 @@ func parseSegmentFilename(name string) (uint64, bool) {
 //	[8..16)  SegmentID    uint64 LE
 //	[16..24) CreatedSec   int64 LE
 //	[24..32) BaseLSN      uint64 LE (WAL durableLSN at segment creation)
-//	[32..36) HeaderCRC32C uint32 LE (CRC32C over [0..32) || [36..40))
-//	[36..40) Reserved     uint32 LE (0)
+//	[32..36) HeaderCRC32C uint32 LE (CRC32C over [0..32) || [36..48) || shard states)
+//	[36..40) StateLen     uint32 LE (byte length of the shard states)
+//	[40..48) SealNonce    uint64 LE (unguessable per-segment random salt)
+//
+// Shard states (StateLen/28 entries, sorted ascending by ShardID) are the
+// durable ShardState of every shard at BaseLSN.  Without them, a shard's term
+// floor and hash chain are lost when Reclaim deletes every segment that holds
+// its records.
+//
+//	[0..4)   ShardID    uint32 LE
+//	[4..12)  LastTerm   uint64 LE
+//	[12..20) DurableLSN uint64 LE
+//	[20..28) PrefixHash uint64 LE
 type segmentHeader struct {
 	Version    uint16
 	Flags      uint16
 	SegmentID  uint64
 	CreatedSec int64
 	BaseLSN    uint64
+	CRC32C     uint32
+	SealNonce  uint64
+	States     []ShardState
 }
 
-func encodeSegmentHeader(h segmentHeader) [SegmentHeaderSize]byte {
-	var buf [SegmentHeaderSize]byte
+// encodeSegmentHeader returns the encoded header with h.States and its CRC.
+func encodeSegmentHeader(h segmentHeader) ([]byte, uint32) {
+	buf := make([]byte, SegmentHeaderSize+len(h.States)*shardStateSize)
 	copy(buf[0:4], segmentMagic[:])
 	binary.LittleEndian.PutUint16(buf[4:6], h.Version)
 	binary.LittleEndian.PutUint16(buf[6:8], h.Flags)
 	binary.LittleEndian.PutUint64(buf[8:16], h.SegmentID)
 	binary.LittleEndian.PutUint64(buf[16:24], uint64(h.CreatedSec))
 	binary.LittleEndian.PutUint64(buf[24:32], h.BaseLSN)
-	// buf[36:40] Reserved = 0
+	binary.LittleEndian.PutUint32(buf[36:40], uint32(len(buf)-SegmentHeaderSize))
+	binary.LittleEndian.PutUint64(buf[40:48], h.SealNonce)
+	off := SegmentHeaderSize
+	for i := range h.States {
+		st := &h.States[i]
+		binary.LittleEndian.PutUint32(buf[off:off+4], st.ShardID)
+		binary.LittleEndian.PutUint64(buf[off+4:off+12], st.LastTerm)
+		binary.LittleEndian.PutUint64(buf[off+12:off+20], st.DurableLSN)
+		binary.LittleEndian.PutUint64(buf[off+20:off+28], st.PrefixHash)
+		off += shardStateSize
+	}
 	crc := crc32.Update(0, crc32cTable, buf[0:32])
-	crc = crc32.Update(crc, crc32cTable, buf[36:40])
+	crc = crc32.Update(crc, crc32cTable, buf[36:])
 	binary.LittleEndian.PutUint32(buf[32:36], crc)
-	return buf
+	return buf, crc
 }
 
+// headerStateLen returns the StateLen field of a 48-byte segment header.  The
+// value is not checked until decodeSegmentHeader verifies the header CRC.
+func headerStateLen(fixed []byte) int64 {
+	return int64(binary.LittleEndian.Uint32(fixed[36:40]))
+}
+
+// decodeSegmentHeader decodes buf, which must hold the 48-byte header and
+// exactly StateLen bytes of shard states.
 func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 	if len(buf) < SegmentHeaderSize {
 		return segmentHeader{}, errors.New("short segment header")
@@ -138,9 +249,12 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 	if buf[0] != segmentMagic[0] || buf[1] != segmentMagic[1] || buf[2] != segmentMagic[2] || buf[3] != segmentMagic[3] {
 		return segmentHeader{}, errors.New("bad segment magic")
 	}
+	if int64(len(buf)) != SegmentHeaderSize+headerStateLen(buf) {
+		return segmentHeader{}, errors.New("segment header length mismatch")
+	}
 	wantCRC := binary.LittleEndian.Uint32(buf[32:36])
 	gotCRC := crc32.Update(0, crc32cTable, buf[0:32])
-	gotCRC = crc32.Update(gotCRC, crc32cTable, buf[36:40])
+	gotCRC = crc32.Update(gotCRC, crc32cTable, buf[36:])
 	if gotCRC != wantCRC {
 		return segmentHeader{}, errors.New("segment header crc mismatch")
 	}
@@ -148,9 +262,25 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 	if ver != segmentVersion {
 		return segmentHeader{}, fmt.Errorf("unsupported segment version %d", ver)
 	}
-	reserved := binary.LittleEndian.Uint32(buf[36:40])
-	if reserved != 0 {
-		return segmentHeader{}, errors.New("non-zero segment header reserved field")
+	stateBytes := buf[SegmentHeaderSize:]
+	if len(stateBytes)%shardStateSize != 0 {
+		return segmentHeader{}, errors.New("segment shard states length mismatch")
+	}
+	var states []ShardState
+	if len(stateBytes) > 0 {
+		states = make([]ShardState, len(stateBytes)/shardStateSize)
+	}
+	for i := range states {
+		b := stateBytes[i*shardStateSize : (i+1)*shardStateSize]
+		states[i] = ShardState{
+			ShardID:    binary.LittleEndian.Uint32(b[0:4]),
+			LastTerm:   binary.LittleEndian.Uint64(b[4:12]),
+			DurableLSN: binary.LittleEndian.Uint64(b[12:20]),
+			PrefixHash: binary.LittleEndian.Uint64(b[20:28]),
+		}
+		if i > 0 && states[i].ShardID <= states[i-1].ShardID {
+			return segmentHeader{}, errors.New("unsorted segment shard states")
+		}
 	}
 	return segmentHeader{
 		Version:    ver,
@@ -158,6 +288,9 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 		SegmentID:  binary.LittleEndian.Uint64(buf[8:16]),
 		CreatedSec: int64(binary.LittleEndian.Uint64(buf[16:24])),
 		BaseLSN:    binary.LittleEndian.Uint64(buf[24:32]),
+		CRC32C:     wantCRC,
+		SealNonce:  binary.LittleEndian.Uint64(buf[40:48]),
+		States:     states,
 	}, nil
 }
 
@@ -397,10 +530,14 @@ func decodeBatchPayload(segID uint64, hdrBytes []byte, hdr batchHeader, payload 
 //
 //	[0..8)   FooterOff    uint64 LE
 //	[8..12)  FooterLen    uint32 LE
-//	[12..16) FooterCRC32C uint32 LE (CRC32C over footerBytes || trailer[0..12) || trailer[16..24))
+//	[12..16) FooterCRC32C uint32 LE (CRC32C over HeaderCRC32C_LE4 || footerBytes || trailer[0..12) || trailer[16..24))
 //	[16..20) TrailerMagic "IEND"
 //	[20..22) Version      uint16 LE (1)
 //	[22..24) Flags        uint16 LE (0)
+//
+// The HeaderCRC32C salt ties the footer to its own segment header.  Record
+// payloads are user input, so without the salt a payload that ends with a
+// footer and trailer makes Open treat the active segment as sealed.
 type segmentTrailer struct {
 	FooterOff    uint64
 	FooterLen    uint32
@@ -414,9 +551,26 @@ type segmentFooter struct {
 	MaxLSN       uint64
 	TotalRecords uint32
 	Spans        []ShardSpan
+	// FirstBatchOff is the smallest span FirstOff, which must equal the
+	// segment's dataOff (offset of the first batch frame).
+	FirstBatchOff int64
+	// LastBatchOff is the largest span LastOff, which is the offset of the
+	// last batch frame before the footer.
+	LastBatchOff int64
 }
 
-func encodeFooterAndTrailer(footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan) ([]byte, error) {
+func computeFooterCRC32C(salt uint32, footerBytes []byte, trBytes []byte) uint32 {
+	var saltBytes [4]byte
+	binary.LittleEndian.PutUint32(saltBytes[:], salt)
+	crc := crc32.Update(0, crc32cTable, saltBytes[:])
+	crc = crc32.Update(crc, crc32cTable, footerBytes)
+	crc = crc32.Update(crc, crc32cTable, trBytes[0:12])
+	return crc32.Update(crc, crc32cTable, trBytes[16:24])
+}
+
+// encodeFooterAndTrailer encodes the footer and trailer of a segment whose
+// header CRC is salt.
+func encodeFooterAndTrailer(salt uint32, footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan) ([]byte, error) {
 	footerLen64 := uint64(footerHeaderSize) + uint64(len(spans))*uint64(shardSpanSize)
 	if uint64(len(spans)) > math.MaxUint32 || footerLen64 > math.MaxUint32 {
 		return nil, fmt.Errorf("footer length %d exceeds uint32", footerLen64)
@@ -449,11 +603,7 @@ func encodeFooterAndTrailer(footerOff uint64, minLSN, maxLSN uint64, spans []Sha
 	copy(tr[16:20], trailerMagic[:])
 	binary.LittleEndian.PutUint16(tr[20:22], trailerVersion)
 	binary.LittleEndian.PutUint16(tr[22:24], 0)
-
-	crc := crc32.Update(0, crc32cTable, buf[:footerLen])
-	crc = crc32.Update(crc, crc32cTable, tr[0:12])
-	crc = crc32.Update(crc, crc32cTable, tr[16:24])
-	binary.LittleEndian.PutUint32(tr[12:16], crc)
+	binary.LittleEndian.PutUint32(tr[12:16], computeFooterCRC32C(salt, buf[:footerLen], tr))
 
 	return buf, nil
 }
@@ -482,29 +632,37 @@ func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
 	}, nil
 }
 
-func decodeSegmentFooter(footerBytes []byte, trBytes []byte, tr segmentTrailer) (segmentFooter, error) {
+// decodeSegmentFooter decodes the footer of a segment whose header CRC is
+// salt and whose batch frames begin at dataOff.  A sealed segment always holds
+// at least one record, so a footer with no spans is rejected.
+func decodeSegmentFooter(salt uint32, dataOff int64, footerBytes []byte, trBytes []byte, tr segmentTrailer) (segmentFooter, error) {
 	if len(footerBytes) < footerHeaderSize {
 		return segmentFooter{}, errors.New("short footer")
 	}
-	crc := crc32.Update(0, crc32cTable, footerBytes)
-	crc = crc32.Update(crc, crc32cTable, trBytes[0:12])
-	crc = crc32.Update(crc, crc32cTable, trBytes[16:24])
-	if crc != tr.FooterCRC32C {
+	if computeFooterCRC32C(salt, footerBytes, trBytes) != tr.FooterCRC32C {
 		return segmentFooter{}, errors.New("footer crc mismatch")
 	}
 	if footerBytes[0] != footerMagic[0] || footerBytes[1] != footerMagic[1] || footerBytes[2] != footerMagic[2] || footerBytes[3] != footerMagic[3] {
 		return segmentFooter{}, errors.New("bad footer magic")
 	}
 	entryCount := binary.LittleEndian.Uint32(footerBytes[4:8])
+	if entryCount == 0 {
+		return segmentFooter{}, errors.New("footer has no shard spans")
+	}
 	expectedLen := uint64(footerHeaderSize) + uint64(entryCount)*uint64(shardSpanSize)
 	if expectedLen != uint64(len(footerBytes)) {
 		return segmentFooter{}, errors.New("footer length mismatch")
 	}
 	minLSN := binary.LittleEndian.Uint64(footerBytes[8:16])
 	maxLSN := binary.LittleEndian.Uint64(footerBytes[16:24])
+	if minLSN == 0 || minLSN > maxLSN {
+		return segmentFooter{}, errors.New("invalid footer LSN range")
+	}
 
 	spans := make([]ShardSpan, entryCount)
 	var totalRecords uint32
+	var firstBatchOff int64
+	var lastBatchOff int64
 	off := footerHeaderSize
 	for i := uint32(0); i < entryCount; i++ {
 		sp := ShardSpan{
@@ -520,21 +678,30 @@ func decodeSegmentFooter(footerBytes []byte, trBytes []byte, tr segmentTrailer) 
 		if i > 0 && sp.ShardID <= spans[i-1].ShardID {
 			return segmentFooter{}, errors.New("unsorted shard spans in footer")
 		}
-		if sp.FirstOff < SegmentHeaderSize || sp.LastOff < sp.FirstOff || uint64(sp.LastOff) >= tr.FooterOff {
+		if sp.RecordCount == 0 {
+			return segmentFooter{}, errors.New("shard span has zero records")
+		}
+		if uint64(sp.FirstOff) < uint64(dataOff) || sp.LastOff < sp.FirstOff || uint64(sp.LastOff) >= tr.FooterOff {
 			return segmentFooter{}, errors.New("shard span offset out of bounds")
 		}
-		if sp.MinLSN == 0 || sp.MinLSN > sp.MaxLSN {
+		if sp.MinLSN == 0 || sp.MinLSN > sp.MaxLSN || sp.MinLSN < minLSN || sp.MaxLSN > maxLSN {
 			return segmentFooter{}, errors.New("invalid shard span LSN range")
 		}
 		totalRecords += sp.RecordCount
+		if i == 0 || int64(sp.FirstOff) < firstBatchOff {
+			firstBatchOff = int64(sp.FirstOff)
+		}
+		lastBatchOff = max(lastBatchOff, int64(sp.LastOff))
 		spans[i] = sp
 		off += shardSpanSize
 	}
 
 	return segmentFooter{
-		MinLSN:       minLSN,
-		MaxLSN:       maxLSN,
-		TotalRecords: totalRecords,
-		Spans:        spans,
+		MinLSN:        minLSN,
+		MaxLSN:        maxLSN,
+		TotalRecords:  totalRecords,
+		Spans:         spans,
+		FirstBatchOff: firstBatchOff,
+		LastBatchOff:  lastBatchOff,
 	}, nil
 }

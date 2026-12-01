@@ -16,7 +16,7 @@ const (
 	EventsInlineSegIdx uint8 = 0xFF
 
 	// MaxTombstonesPerPage is the number of 32-byte TombstoneEntries that fit
-	// inside a single 4 KiB RecTombstoneBatch record (4096 - 48) / 32 = 126.
+	// inside a single 4 KiB RecTombstoneBatch record (4096 - 112) / 32 = 124.
 	MaxTombstonesPerPage = (PageSize - RecordHeaderSize) / TombstoneEntrySize
 )
 
@@ -39,6 +39,9 @@ type ColdRunData struct {
 	EventsBytes []byte
 	StackIDs    []string
 	Steps       []ColdStep
+	// Summary is stored with the RecNormalRun or RecManifest record, and
+	// Recover returns it.
+	Summary Summary
 }
 
 // ColdMeta is returned by ReadMetadata without reading DeferBytes, StepInputs,
@@ -263,8 +266,8 @@ func decodeStackIDs(buf []byte) ([]string, error) {
 }
 
 // NeedleHeader is the 64-byte Layout 1 header placed immediately after the
-// 48-byte RecordHeader in RecNormalRun records. All section offsets are
-// relative to the start of the RecNormalRun payload (byte 48 of the record).
+// 112-byte RecordHeader in RecNormalRun records. All section offsets are
+// relative to the start of the RecNormalRun payload (byte 112 of the record).
 type NeedleHeader struct {
 	Version    uint16
 	MetaPages  uint16
@@ -381,7 +384,7 @@ func shouldUseNormalRun(data *ColdRunData) (bool, error) {
 }
 
 // encodeNormalRunPayload serializes a ColdRunData into Layout 1 RecNormalRun
-// payload bytes (without the 48-byte RecordHeader).
+// payload bytes (without the 112-byte RecordHeader).
 func encodeNormalRunPayload(data *ColdRunData) ([]byte, error) {
 	stackBytes, err := encodeStackIDs(data.StackIDs)
 	if err != nil {
@@ -572,7 +575,7 @@ func decodeNormalRunPayload(runID ulid.ULID, gen uint32, payload []byte) (*ColdR
 }
 
 // ManifestHeader is the 64-byte Layout 2 header placed immediately after the
-// 48-byte RecordHeader in RecManifest records.
+// 112-byte RecordHeader in RecManifest records.
 type ManifestHeader struct {
 	Version      uint16
 	MetaPages    uint16
@@ -660,6 +663,7 @@ func decodeManifestHeader(src []byte) (ManifestHeader, error) {
 type parsedManifest struct {
 	RunID        ulid.ULID
 	Generation   uint32
+	Summary      Summary
 	Header       ManifestHeader
 	MetaBytes    []byte
 	DeferBytes   []byte

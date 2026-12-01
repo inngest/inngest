@@ -20,19 +20,27 @@ import (
 )
 
 var (
-	// ErrCorruptAuxSpill is returned when an aux spill segment fails header,
-	// size, sort-order, or CRC32C validation on recovery or read.
+	// ErrCorruptAuxSpill is returned when the header, the trailer or an entry
+	// page of an aux spill segment fails its size or CRC32C check.
 	ErrCorruptAuxSpill = errors.New("statestore/engine: corrupt aux spill segment")
 
 	// ErrAuxSpillClosed is returned when operating on a closed auxSpillStore.
 	ErrAuxSpillClosed = errors.New("statestore/engine: aux spill store closed")
 )
 
+// a segment file is one header page, then the entry pages sorted by key, then
+// the trailer pages.  the trailer has the first key of each entry page and
+// then the bloom filter words, and the header has the trailer CRC32C.  open
+// reads only the header and the trailer, so each entry page has its own CRC32C
+// that every lookup and compaction read checks.
 const (
 	auxSpillPageSize       = 4096
 	auxSpillEntrySize      = 48
-	auxSpillEntriesPerPage = auxSpillPageSize / auxSpillEntrySize // 85 entries; 16B trailing zero pad
-	auxSpillVersion        = uint16(1)
+	auxSpillEntriesPerPage = auxSpillPageSize / auxSpillEntrySize // 85 entries; 16B trailing pad
+	// auxSpillPageCRCOff is the offset of the page CRC32C in the 16-byte pad
+	// after the last entry slot.  the CRC32C covers all bytes before it.
+	auxSpillPageCRCOff = auxSpillEntriesPerPage * auxSpillEntrySize
+	auxSpillVersion    = uint16(2)
 
 	auxSpillKindIdem  uint16 = 1
 	auxSpillKindClaim uint16 = 2
@@ -40,9 +48,9 @@ const (
 	auxSpillFlagIdemTombstone uint8 = 1 << 0
 	auxSpillFlagClaimReleased uint8 = 1 << 0
 
-	// Aligned 256 KiB I/O chunks for bulk segment writes and startup recovery scans.
+	// aligned 256 KiB I/O chunks for segment writes, trailer reads and
+	// compaction reads.
 	auxSpillChunkPages = 64
-	auxSpillChunkBytes = auxSpillChunkPages * auxSpillPageSize
 
 	// Compact Bloom filter: 16 bits/entry (~0.046% FPR/segment, ~1.1% combined
 	// across 24 hourly segments) with k = 11 Kirsch-Mitzenmacher probes.
@@ -53,13 +61,15 @@ const (
 	// (24 hourly expiry buckets + up to 4 staging segments in the current hour).
 	// Exceeding this cap triggers automatic newest-prefix compaction so Create
 	// and ClaimFinalization never probe unbounded segment lists.
-	auxSpillMaxSegments    = 28
-	auxSpillHourBucketMS   = int64(3_600_000)
+	auxSpillMaxSegments  = 28
+	auxSpillHourBucketMS = int64(3_600_000)
 
 	auxSpillIdemPrefix  = "aux-idem-"
 	auxSpillClaimPrefix = "aux-claim-"
 	auxSpillSegSuffix   = ".seg"
 	auxSpillTmpSuffix   = ".tmp"
+	// auxSpillLockName is the sys.Locker lock that openAuxSpillStore takes.
+	auxSpillLockName = "aux.lock"
 )
 
 var auxSpillMagic = [4]byte{'I', 'A', 'U', 'X'}
@@ -73,14 +83,18 @@ var auxSpillPagePool = sync.Pool{
 // AuxSpillStats reports point-in-time occupancy, Bloom filter efficiency, disk
 // I/O, and expiry GC metrics for an auxSpillStore.
 type AuxSpillStats struct {
-	IdemSegments        int
-	ClaimSegments       int
-	IdemEntries         int64
-	ClaimEntries        int64
-	BloomBytes          int64
-	DiskBytes           int64
-	BloomChecks         uint64
-	BloomHits           uint64
+	IdemSegments  int
+	ClaimSegments int
+	IdemEntries   int64
+	ClaimEntries  int64
+	BloomBytes    int64
+	DiskBytes     int64
+	// BloomChecks and BloomHits count the bloom filter probes of LookupIdem and
+	// LookupClaim only.  MayContainIdem and MayContainClaim do not count,
+	// because a shared counter there slows every Create under parallel load.
+	BloomChecks uint64
+	BloomHits   uint64
+	// DiskReads counts the entry pages that lookups read.
 	DiskReads           uint64
 	ExpiredFilesRemoved uint64
 }
@@ -111,18 +125,20 @@ type auxBloom struct {
 	numBits uint64
 }
 
-func newAuxBloom(entryCount int) auxBloom {
+// auxBloomWords returns the number of 64-bit words in the bloom filter of a
+// segment with entryCount entries.
+func auxBloomWords(entryCount int) int {
 	if entryCount < 1 {
 		entryCount = 1
 	}
-	minBits := uint64(entryCount) * auxBloomBitsPerEntry
-	numWords := (minBits + 63) / 64
-	if numWords == 0 {
-		numWords = 1
-	}
+	return (entryCount*auxBloomBitsPerEntry + 63) / 64
+}
+
+func newAuxBloom(entryCount int) auxBloom {
+	numWords := auxBloomWords(entryCount)
 	return auxBloom{
 		words:   make([]uint64, numWords),
-		numBits: numWords * 64,
+		numBits: uint64(numWords) * 64,
 	}
 }
 
@@ -170,7 +186,8 @@ type auxSpillHeader struct {
 	DataPageCount  uint32
 	MinExpiresAtMS int64
 	MaxExpiresAtMS int64
-	DataCRC32C     uint32
+	MaxToken       uint64
+	TrailerCRC32C  uint32
 }
 
 func encodeAuxSpillHeader(page *[auxSpillPageSize]byte, h auxSpillHeader) {
@@ -183,17 +200,18 @@ func encodeAuxSpillHeader(page *[auxSpillPageSize]byte, h auxSpillHeader) {
 	binary.LittleEndian.PutUint32(page[20:24], h.DataPageCount)
 	binary.LittleEndian.PutUint64(page[24:32], uint64(h.MinExpiresAtMS))
 	binary.LittleEndian.PutUint64(page[32:40], uint64(h.MaxExpiresAtMS))
-	binary.LittleEndian.PutUint32(page[40:44], h.DataCRC32C)
-	hdrCRC := crc32.Checksum(page[0:44], castagnoliTable)
-	binary.LittleEndian.PutUint32(page[44:48], hdrCRC)
+	binary.LittleEndian.PutUint64(page[40:48], h.MaxToken)
+	binary.LittleEndian.PutUint32(page[48:52], h.TrailerCRC32C)
+	hdrCRC := crc32.Checksum(page[0:52], castagnoliTable)
+	binary.LittleEndian.PutUint32(page[52:56], hdrCRC)
 }
 
 func decodeAuxSpillHeader(page []byte, expectedKind uint16, expectedSegID uint64, fileSize int64, name string) (auxSpillHeader, error) {
 	if len(page) != auxSpillPageSize {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: short header page (%d bytes)", ErrCorruptAuxSpill, name, len(page))
 	}
-	gotCRC := binary.LittleEndian.Uint32(page[44:48])
-	wantCRC := crc32.Checksum(page[0:44], castagnoliTable)
+	gotCRC := binary.LittleEndian.Uint32(page[52:56])
+	wantCRC := crc32.Checksum(page[0:52], castagnoliTable)
 	if gotCRC != wantCRC {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: header crc32c mismatch (got 0x%08x, want 0x%08x)", ErrCorruptAuxSpill, name, gotCRC, wantCRC)
 	}
@@ -221,7 +239,7 @@ func decodeAuxSpillHeader(page []byte, expectedKind uint16, expectedSegID uint64
 	if uint64(dataPageCount) != expectedPages {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: data page count mismatch (got %d, want %d)", ErrCorruptAuxSpill, name, dataPageCount, expectedPages)
 	}
-	expectedSize := int64(1+expectedPages) * auxSpillPageSize
+	expectedSize := auxSpillFileSize(int(entryCount), dataPageCount)
 	if fileSize != expectedSize {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: file size mismatch (got %d, want %d)", ErrCorruptAuxSpill, name, fileSize, expectedSize)
 	}
@@ -230,7 +248,6 @@ func decodeAuxSpillHeader(page []byte, expectedKind uint16, expectedSegID uint64
 	if minExp > maxExp {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: minExpiresAtMS (%d) > maxExpiresAtMS (%d)", ErrCorruptAuxSpill, name, minExp, maxExp)
 	}
-	dataCRC := binary.LittleEndian.Uint32(page[40:44])
 	return auxSpillHeader{
 		Kind:           kind,
 		SegID:          segID,
@@ -238,8 +255,70 @@ func decodeAuxSpillHeader(page []byte, expectedKind uint16, expectedSegID uint64
 		DataPageCount:  dataPageCount,
 		MinExpiresAtMS: minExp,
 		MaxExpiresAtMS: maxExp,
-		DataCRC32C:     dataCRC,
+		MaxToken:       binary.LittleEndian.Uint64(page[40:48]),
+		TrailerCRC32C:  binary.LittleEndian.Uint32(page[48:52]),
 	}, nil
+}
+
+// auxSpillTrailerPages returns the number of trailer pages after the entry
+// pages of a segment.
+func auxSpillTrailerPages(entryCount int, dataPageCount uint32) uint32 {
+	n := int64(dataPageCount)*16 + int64(auxBloomWords(entryCount))*8
+	return uint32((n + auxSpillPageSize - 1) / auxSpillPageSize)
+}
+
+func auxSpillFileSize(entryCount int, dataPageCount uint32) int64 {
+	return int64(1+dataPageCount+auxSpillTrailerPages(entryCount, dataPageCount)) * auxSpillPageSize
+}
+
+// encodeAuxSpillTrailer fills buf with the trailer bytes that start at offset
+// pos of the trailer.  the fence keys come first, then the bloom words, then
+// zeros to the page boundary.  pos and len(buf) must be multiples of 16.
+func encodeAuxSpillTrailer(buf []byte, pos int, fences [][16]byte, words []uint64) {
+	clear(buf)
+	fenceEnd := len(fences) * 16
+	wordEnd := fenceEnd + len(words)*8
+	for i := 0; i < len(buf) && pos+i < wordEnd; {
+		if p := pos + i; p < fenceEnd {
+			copy(buf[i:i+16], fences[p/16][:])
+			i += 16
+		} else {
+			binary.LittleEndian.PutUint64(buf[i:i+8], words[(p-fenceEnd)/8])
+			i += 8
+		}
+	}
+}
+
+// decodeAuxSpillTrailer is the inverse of encodeAuxSpillTrailer.
+func decodeAuxSpillTrailer(buf []byte, pos int, fences [][16]byte, words []uint64) {
+	fenceEnd := len(fences) * 16
+	wordEnd := fenceEnd + len(words)*8
+	for i := 0; i < len(buf) && pos+i < wordEnd; {
+		if p := pos + i; p < fenceEnd {
+			copy(fences[p/16][:], buf[i:i+16])
+			i += 16
+		} else {
+			words[(p-fenceEnd)/8] = binary.LittleEndian.Uint64(buf[i : i+8])
+			i += 8
+		}
+	}
+}
+
+// sealAuxSpillPage writes the CRC32C of an entry page into its pad.
+func sealAuxSpillPage(page []byte) {
+	binary.LittleEndian.PutUint32(page[auxSpillPageCRCOff:], crc32.Checksum(page[:auxSpillPageCRCOff], castagnoliTable))
+}
+
+// checkAuxSpillPage returns ErrCorruptAuxSpill when an entry page does not
+// match its CRC32C.  without it a flipped bit gives a wrong run ID, a wrong
+// claim token or a missed key.
+func checkAuxSpillPage(page []byte, name string, pageIdx int) error {
+	got := binary.LittleEndian.Uint32(page[auxSpillPageCRCOff:])
+	want := crc32.Checksum(page[:auxSpillPageCRCOff], castagnoliTable)
+	if got != want {
+		return fmt.Errorf("%w: %s: page %d crc32c mismatch (got 0x%08x, want 0x%08x)", ErrCorruptAuxSpill, name, pageIdx, got, want)
+	}
+	return nil
 }
 
 func encodeIdemEntry(dst []byte, e spilledIdemEntry) {
@@ -395,6 +474,7 @@ func (seg *auxSpillSegment) locatePage(key [16]byte) (int, bool) {
 // expiry pruning.
 type auxSpillStore struct {
 	fs    sys.FileStore
+	lock  io.Closer // auxSpillLockName on fs, nil when fs is not a sys.Locker
 	clock sys.Clock
 
 	closeMu sync.Mutex
@@ -419,10 +499,14 @@ type auxSpillStore struct {
 	maxClaimToken       uint64
 }
 
-// openAuxSpillStore opens or recovers an auxSpillStore backed by fs.
-// Any leftover aux-*.tmp orphans are deleted, expired segments (MaxExpiresAtMS <= nowMS)
-// are immediately removed, and all surviving segments are CRC32C-verified and
-// indexed into in-RAM Bloom filters and sparse 4 KiB fence indexes.
+// openAuxSpillStore opens or recovers an auxSpillStore backed by fs.  it
+// deletes leftover aux-*.tmp files and expired segments.  each live segment
+// loads its bloom filter and fence keys from its trailer, so open reads only
+// the header page and the trailer and never the entry pages.
+//
+// when fs implements sys.Locker, open takes the lock "aux.lock" until Close.
+// a second open on the same directory returns an error that wraps
+// sys.ErrLocked, because two stores delete each other's segments.
 func openAuxSpillStore(fs sys.FileStore, clock sys.Clock) (*auxSpillStore, error) {
 	if fs == nil {
 		return nil, errors.New("statestore/engine: aux spill store requires non-nil FileStore")
@@ -431,18 +515,25 @@ func openAuxSpillStore(fs sys.FileStore, clock sys.Clock) (*auxSpillStore, error
 		clock = sys.NewRealClock()
 	}
 
-	names, err := fs.List()
-	if err != nil {
-		return nil, fmt.Errorf("statestore/engine: list aux spill dir: %w", err)
+	var lock io.Closer
+	if l, ok := fs.(sys.Locker); ok {
+		var err error
+		if lock, err = l.Lock(auxSpillLockName); err != nil {
+			return nil, fmt.Errorf("statestore/engine: another aux spill store is open on this directory: %w", err)
+		}
 	}
 
 	s := &auxSpillStore{
 		fs:        fs,
+		lock:      lock,
 		clock:     clock,
 		nextSegID: 1,
 	}
 
 	closeAll := func() {
+		if s.lock != nil {
+			_ = s.lock.Close()
+		}
 		for _, seg := range s.idemSegs {
 			if seg.file != nil {
 				_ = seg.file.Close()
@@ -453,6 +544,12 @@ func openAuxSpillStore(fs sys.FileStore, clock sys.Clock) (*auxSpillStore, error
 				_ = seg.file.Close()
 			}
 		}
+	}
+
+	names, err := fs.List()
+	if err != nil {
+		closeAll()
+		return nil, fmt.Errorf("statestore/engine: list aux spill dir: %w", err)
 	}
 
 	nowMS := clock.NowMS()
@@ -568,76 +665,35 @@ func loadAuxSpillSegment(fs sys.FileStore, name string, expectedKind uint16, exp
 		return nil, true, nil
 	}
 
-	// Verify DataCRC32C and populate Bloom filter + sparse 4 KiB fence index
-	// using 256 KiB aligned reads.
 	bloom := newAuxBloom(int(hdr.EntryCount))
 	fenceKeys := make([][16]byte, hdr.DataPageCount)
+	trailerPages := auxSpillTrailerPages(int(hdr.EntryCount), hdr.DataPageCount)
+	chunkBuf := make([]byte, int(min(trailerPages, auxSpillChunkPages))*auxSpillPageSize)
 
-	chunkPages := uint32(auxSpillChunkPages)
-	if hdr.DataPageCount < chunkPages {
-		chunkPages = hdr.DataPageCount
-	}
-	chunkBuf := make([]byte, int(chunkPages)*auxSpillPageSize)
-
-	var dataCRC uint32
-	var prevKey [16]byte
-	var maxToken uint64
-	hasPrev := false
-
-	for page := uint32(0); page < hdr.DataPageCount; {
-		pagesToRead := hdr.DataPageCount - page
-		if pagesToRead > chunkPages {
-			pagesToRead = chunkPages
-		}
-		readBytes := int(pagesToRead) * auxSpillPageSize
-		buf := chunkBuf[:readBytes]
-		off := int64(1+page) * auxSpillPageSize
+	var trailerCRC uint32
+	for page := uint32(0); page < trailerPages; {
+		pagesToRead := min(trailerPages-page, auxSpillChunkPages)
+		buf := chunkBuf[:int(pagesToRead)*auxSpillPageSize]
+		off := int64(1+hdr.DataPageCount+page) * auxSpillPageSize
 
 		n, readErr := f.Pread(buf, off)
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-				return nil, false, fmt.Errorf("%w: %s: truncated data read at offset %d (%d/%d bytes)", ErrCorruptAuxSpill, name, off, n, readBytes)
+				return nil, false, fmt.Errorf("%w: %s: truncated trailer read at offset %d (%d/%d bytes)", ErrCorruptAuxSpill, name, off, n, len(buf))
 			}
-			return nil, false, fmt.Errorf("statestore/engine: read aux spill data %s at %d: %w", name, off, readErr)
+			return nil, false, fmt.Errorf("statestore/engine: read aux spill trailer %s at %d: %w", name, off, readErr)
 		}
-		if n != readBytes {
-			return nil, false, fmt.Errorf("%w: %s: short data read at offset %d (%d/%d bytes)", ErrCorruptAuxSpill, name, off, n, readBytes)
-		}
-
-		dataCRC = crc32.Update(dataCRC, castagnoliTable, buf)
-
-		for p := uint32(0); p < pagesToRead; p++ {
-			pageIdx := page + p
-			pageSlice := buf[int(p)*auxSpillPageSize : int(p+1)*auxSpillPageSize]
-			entriesInPage := auxSpillEntriesPerPage
-			if pageIdx == hdr.DataPageCount-1 {
-				entriesInPage = int(hdr.EntryCount) - int(pageIdx)*auxSpillEntriesPerPage
-			}
-			copy(fenceKeys[pageIdx][:], pageSlice[0:16])
-			for ei := 0; ei < entriesInPage; ei++ {
-				eOff := ei * auxSpillEntrySize
-				var k [16]byte
-				copy(k[:], pageSlice[eOff:eOff+16])
-				if hasPrev && bytes.Compare(prevKey[:], k[:]) >= 0 {
-					return nil, false, fmt.Errorf("%w: %s: keys not strictly sorted at page %d entry %d", ErrCorruptAuxSpill, name, pageIdx, ei)
-				}
-				prevKey = k
-				hasPrev = true
-				bloom.Add(k)
-				if expectedKind == auxSpillKindClaim {
-					tok := binary.LittleEndian.Uint64(pageSlice[eOff+16 : eOff+24])
-					if tok > maxToken {
-						maxToken = tok
-					}
-				}
-			}
+		if n != len(buf) {
+			return nil, false, fmt.Errorf("%w: %s: short trailer read at offset %d (%d/%d bytes)", ErrCorruptAuxSpill, name, off, n, len(buf))
 		}
 
+		trailerCRC = crc32.Update(trailerCRC, castagnoliTable, buf)
+		decodeAuxSpillTrailer(buf, int(page)*auxSpillPageSize, fenceKeys, bloom.words)
 		page += pagesToRead
 	}
 
-	if dataCRC != hdr.DataCRC32C {
-		return nil, false, fmt.Errorf("%w: %s: data crc32c mismatch (got 0x%08x, want 0x%08x)", ErrCorruptAuxSpill, name, dataCRC, hdr.DataCRC32C)
+	if trailerCRC != hdr.TrailerCRC32C {
+		return nil, false, fmt.Errorf("%w: %s: trailer crc32c mismatch (got 0x%08x, want 0x%08x)", ErrCorruptAuxSpill, name, trailerCRC, hdr.TrailerCRC32C)
 	}
 
 	closeOnErr = false
@@ -650,7 +706,7 @@ func loadAuxSpillSegment(fs sys.FileStore, name string, expectedKind uint16, exp
 		minExpiresAtMS: hdr.MinExpiresAtMS,
 		maxExpiresAtMS: hdr.MaxExpiresAtMS,
 		diskBytes:      sz,
-		maxToken:       maxToken,
+		maxToken:       hdr.MaxToken,
 		bloom:          bloom,
 		fenceKeys:      fenceKeys,
 		file:           f,
@@ -691,7 +747,7 @@ func (s *auxSpillStore) SpillIdem(entries []spilledIdemEntry) error {
 		}
 	}
 
-	seg, err := s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, func(i int, dst []byte) [16]byte {
+	seg, err := s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, 0, func(i int, dst []byte) [16]byte {
 		encodeIdemEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -727,6 +783,7 @@ func (s *auxSpillStore) SpillClaims(entries []spilledClaimEntry) error {
 
 	minExp := sorted[0].ExpiresAtMS
 	maxExp := sorted[0].ExpiresAtMS
+	maxToken := sorted[0].Token
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i].ExpiresAtMS < minExp {
 			minExp = sorted[i].ExpiresAtMS
@@ -734,9 +791,10 @@ func (s *auxSpillStore) SpillClaims(entries []spilledClaimEntry) error {
 		if sorted[i].ExpiresAtMS > maxExp {
 			maxExp = sorted[i].ExpiresAtMS
 		}
+		maxToken = max(maxToken, sorted[i].Token)
 	}
 
-	seg, err := s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, func(i int, dst []byte) [16]byte {
+	seg, err := s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, func(i int, dst []byte) [16]byte {
 		encodeClaimEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -899,6 +957,9 @@ func (s *auxSpillStore) readAllRawEntries(seg *auxSpillSegment, onEntry func(raw
 		}
 		for lp := 0; lp < nPages; lp++ {
 			page := readBuf[lp*auxSpillPageSize : (lp+1)*auxSpillPageSize]
+			if err := checkAuxSpillPage(page, seg.name, p+lp); err != nil {
+				return err
+			}
 			nEnt := seg.entriesInPage(p + lp)
 			for i := 0; i < nEnt; i++ {
 				onEntry(page[i*auxSpillEntrySize : (i+1)*auxSpillEntrySize])
@@ -947,7 +1008,7 @@ func (s *auxSpillStore) buildMergedIdemSegment(targets []*auxSpillSegment, nowMS
 	s.nextSegID++
 	s.mu.Unlock()
 
-	return s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, func(i int, dst []byte) [16]byte {
+	return s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, 0, func(i int, dst []byte) [16]byte {
 		encodeIdemEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -976,6 +1037,7 @@ func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowM
 	}
 	sorted := dedupeAndSortClaims(entries)
 	minExp, maxExp := sorted[0].ExpiresAtMS, sorted[0].ExpiresAtMS
+	maxToken := sorted[0].Token
 	for i := 1; i < len(sorted); i++ {
 		if sorted[i].ExpiresAtMS < minExp {
 			minExp = sorted[i].ExpiresAtMS
@@ -983,6 +1045,7 @@ func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowM
 		if sorted[i].ExpiresAtMS > maxExp {
 			maxExp = sorted[i].ExpiresAtMS
 		}
+		maxToken = max(maxToken, sorted[i].Token)
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -993,7 +1056,7 @@ func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowM
 	s.nextSegID++
 	s.mu.Unlock()
 
-	return s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, func(i int, dst []byte) [16]byte {
+	return s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, func(i int, dst []byte) [16]byte {
 		encodeClaimEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -1011,9 +1074,13 @@ func dedupeAndSortIdem(entries []spilledIdemEntry) []spilledIdemEntry {
 		j := i + 1
 		for j < len(cp) && cp[j].Key == best.Key {
 			cand := cp[j]
-			if cand.IsTombstone && !best.IsTombstone {
+			if cand.RunID != best.RunID {
+				// SliceStable preserves oldest-to-newest order: a newer run
+				// (e.g. after expiry/reuse) always supersedes an older run's entry.
 				best = cand
-			} else if cand.IsTombstone == best.IsTombstone && cand.ExpiresAtMS >= best.ExpiresAtMS {
+			} else if cand.IsTombstone || !best.IsTombstone {
+				// Same RunID: newer entry wins without downgrading an active
+				// tombstone back to live.
 				best = cand
 			}
 			j++
@@ -1116,14 +1183,12 @@ func (s *auxSpillStore) mayContain(kind uint16, key [16]byte, nowMS int64) bool 
 		if seg.maxExpiresAtMS <= nowMS {
 			continue
 		}
-		s.bloomChecks.Add(1)
 		if !seg.bloom.MayContain(key) {
 			continue
 		}
 		if len(seg.fenceKeys) == 0 || bytes.Compare(key[:], seg.fenceKeys[0][:]) < 0 {
 			continue
 		}
-		s.bloomHits.Add(1)
 		return true
 	}
 	return false
@@ -1139,21 +1204,23 @@ func insertSegmentDesc(segs []*auxSpillSegment, seg *auxSpillSegment) []*auxSpil
 	return segs
 }
 
-// writeSegment persists a sorted batch using the atomic durability protocol:
-// write data pages + Page 0 (all 4 KiB aligned) to .tmp -> Fdatasync -> Close
-// -> Rename(.tmp -> .seg) -> SyncDir -> reopen .seg for concurrent Preads.
+// writeSegment writes the entry pages, the trailer and then the header page to
+// a .tmp file, fdatasyncs it, renames it to .seg and syncs the directory.  a
+// crash before the rename leaves only the .tmp file, which open deletes.
 func (s *auxSpillStore) writeSegment(
 	kind uint16,
 	segID uint64,
 	entryCount int,
 	minExp int64,
 	maxExp int64,
+	maxToken uint64,
 	encodeAt func(idx int, dst []byte) [16]byte,
 ) (*auxSpillSegment, error) {
 	tmpName := auxSpillSegFileName(kind, segID, true)
 	segName := auxSpillSegFileName(kind, segID, false)
 
 	dataPageCount := uint32((uint64(entryCount) + auxSpillEntriesPerPage - 1) / auxSpillEntriesPerPage)
+	trailerPages := auxSpillTrailerPages(entryCount, dataPageCount)
 	bloom := newAuxBloom(entryCount)
 	fenceKeys := make([][16]byte, dataPageCount)
 
@@ -1168,32 +1235,31 @@ func (s *auxSpillStore) writeSegment(
 		}
 		_ = s.fs.Remove(tmpName)
 	}
-
-	chunkPages := uint32(auxSpillChunkPages)
-	if dataPageCount < chunkPages {
-		chunkPages = dataPageCount
+	pwrite := func(buf []byte, off int64) error {
+		n, wErr := f.Pwrite(buf, off)
+		if wErr == nil && n != len(buf) {
+			wErr = io.ErrShortWrite
+		}
+		if wErr != nil {
+			cleanupTmp(true)
+			return fmt.Errorf("statestore/engine: write aux spill %s at %d (%d/%d bytes): %w", tmpName, off, n, len(buf), wErr)
+		}
+		return nil
 	}
-	chunkBuf := make([]byte, int(chunkPages)*auxSpillPageSize)
 
-	var dataCRC uint32
+	chunkPages := min(dataPageCount, auxSpillChunkPages)
+	chunkBuf := make([]byte, int(chunkPages)*auxSpillPageSize)
 	entryIdx := 0
 
 	for page := uint32(0); page < dataPageCount; {
-		pagesToWrite := dataPageCount - page
-		if pagesToWrite > chunkPages {
-			pagesToWrite = chunkPages
-		}
-		writeBytes := int(pagesToWrite) * auxSpillPageSize
-		buf := chunkBuf[:writeBytes]
+		pagesToWrite := min(dataPageCount-page, chunkPages)
+		buf := chunkBuf[:int(pagesToWrite)*auxSpillPageSize]
 		clear(buf)
 
 		for p := uint32(0); p < pagesToWrite; p++ {
 			pageIdx := page + p
 			pageSlice := buf[int(p)*auxSpillPageSize : int(p+1)*auxSpillPageSize]
-			remaining := entryCount - entryIdx
-			if remaining > auxSpillEntriesPerPage {
-				remaining = auxSpillEntriesPerPage
-			}
+			remaining := min(entryCount-entryIdx, auxSpillEntriesPerPage)
 			for ei := 0; ei < remaining; ei++ {
 				eOff := ei * auxSpillEntrySize
 				key := encodeAt(entryIdx, pageSlice[eOff:eOff+auxSpillEntrySize])
@@ -1203,20 +1269,24 @@ func (s *auxSpillStore) writeSegment(
 				bloom.Add(key)
 				entryIdx++
 			}
+			sealAuxSpillPage(pageSlice)
 		}
 
-		dataCRC = crc32.Update(dataCRC, castagnoliTable, buf)
-		off := int64(1+page) * auxSpillPageSize
-		n, wErr := f.Pwrite(buf, off)
-		if wErr != nil {
-			cleanupTmp(true)
-			return nil, fmt.Errorf("statestore/engine: write aux spill data %s at %d: %w", tmpName, off, wErr)
+		if err := pwrite(buf, int64(1+page)*auxSpillPageSize); err != nil {
+			return nil, err
 		}
-		if n != writeBytes {
-			cleanupTmp(true)
-			return nil, fmt.Errorf("statestore/engine: short aux spill data write %s (%d/%d): %w", tmpName, n, writeBytes, io.ErrShortWrite)
-		}
+		page += pagesToWrite
+	}
 
+	var trailerCRC uint32
+	for page := uint32(0); page < trailerPages; {
+		pagesToWrite := min(trailerPages-page, chunkPages)
+		buf := chunkBuf[:int(pagesToWrite)*auxSpillPageSize]
+		encodeAuxSpillTrailer(buf, int(page)*auxSpillPageSize, fenceKeys, bloom.words)
+		trailerCRC = crc32.Update(trailerCRC, castagnoliTable, buf)
+		if err := pwrite(buf, int64(1+dataPageCount+page)*auxSpillPageSize); err != nil {
+			return nil, err
+		}
 		page += pagesToWrite
 	}
 
@@ -1228,16 +1298,11 @@ func (s *auxSpillStore) writeSegment(
 		DataPageCount:  dataPageCount,
 		MinExpiresAtMS: minExp,
 		MaxExpiresAtMS: maxExp,
-		DataCRC32C:     dataCRC,
+		MaxToken:       maxToken,
+		TrailerCRC32C:  trailerCRC,
 	})
-	n, wErr := f.Pwrite(hdrPage[:], 0)
-	if wErr != nil {
-		cleanupTmp(true)
-		return nil, fmt.Errorf("statestore/engine: write aux spill header %s: %w", tmpName, wErr)
-	}
-	if n != auxSpillPageSize {
-		cleanupTmp(true)
-		return nil, fmt.Errorf("statestore/engine: short aux spill header write %s (%d/%d): %w", tmpName, n, auxSpillPageSize, io.ErrShortWrite)
+	if err := pwrite(hdrPage[:], 0); err != nil {
+		return nil, err
 	}
 
 	if err := f.Fdatasync(); err != nil {
@@ -1269,7 +1334,8 @@ func (s *auxSpillStore) writeSegment(
 		dataPageCount:  dataPageCount,
 		minExpiresAtMS: minExp,
 		maxExpiresAtMS: maxExp,
-		diskBytes:      int64(1+uint64(dataPageCount)) * auxSpillPageSize,
+		diskBytes:      auxSpillFileSize(entryCount, dataPageCount),
+		maxToken:       maxToken,
 		bloom:          bloom,
 		fenceKeys:      fenceKeys,
 		file:           rdFile,
@@ -1299,21 +1365,24 @@ func (s *auxSpillStore) snapshotCandidateSegments(
 	}
 
 	pinned := stackBuf[:0]
+	var checks, hits uint64
 	for _, seg := range segs {
 		if seg.maxExpiresAtMS <= nowMS {
 			continue
 		}
-		s.bloomChecks.Add(1)
+		checks++
 		if !seg.bloom.MayContain(key) {
 			continue
 		}
-		s.bloomHits.Add(1)
+		hits++
 		if len(seg.fenceKeys) == 0 || bytes.Compare(key[:], seg.fenceKeys[0][:]) < 0 {
 			continue
 		}
 		seg.readers.Add(1)
 		pinned = append(pinned, seg)
 	}
+	s.bloomChecks.Add(checks)
+	s.bloomHits.Add(hits)
 	return pinned, nil
 }
 
@@ -1337,6 +1406,10 @@ func (s *auxSpillStore) readAndSearchPage(seg *auxSpillSegment, key [16]byte) ([
 	if n != auxSpillPageSize {
 		auxSpillPagePool.Put(buf)
 		return nil, nil, false, fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+	}
+	if err := checkAuxSpillPage(buf[:], seg.name, pageIdx); err != nil {
+		auxSpillPagePool.Put(buf)
+		return nil, nil, false, err
 	}
 
 	count := seg.entriesInPage(pageIdx)
@@ -1564,6 +1637,12 @@ func (s *auxSpillStore) Close() error {
 			}
 			seg.file = nil
 		}
+	}
+	if s.lock != nil {
+		if err := s.lock.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.lock = nil
 	}
 	return firstErr
 }
