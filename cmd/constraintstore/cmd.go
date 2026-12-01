@@ -89,10 +89,10 @@ GOGC is left to the environment.  GOGC=200 gave a P99 of 1.10 ms against
 1.29 ms at 500k req/s, for 2.4 GB more memory.
 
 /health on --health-addr answers 200 while the node is open.  /ready answers
-200 when the node is registered, has a seat, is in sync in every shard where it
-has a seat, and Raft has --bootstrap-expect voters.  With --metrics prometheus,
-/metrics on --health-addr serves the metrics of the store and of the Go
-runtime.`
+200 when the node is registered, has a seat, is in sync with healthy replicas
+in every shard where it has a seat, and Raft has quorum and a leader.  With
+--metrics prometheus, /metrics on --health-addr serves the metrics of the store
+and of the Go runtime.`
 
 func nodeCommand() *cli.Command {
 	return &cli.Command{

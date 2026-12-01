@@ -1437,3 +1437,91 @@ func TestClientQueueFullIsOverload(t *testing.T) {
 		return errors.Is(err, ErrQueueFull) && strings.Contains(err.Error(), "the primary is overloaded")
 	}, 5*time.Second, 10*time.Millisecond)
 }
+
+func TestClientRefreshPrefersLiveTableAndPrunesRemovedConns(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{
+		Version: 1,
+		RF:      2,
+		Nodes: map[string]NodeInfo{
+			"n0": {Addr: "n0", BootID: "b0"},
+			"n1": {Addr: "n1", BootID: "b1"},
+		},
+		Shards: []ShardRow{{Nonce: 1, Epoch: 1, Term: 1, Primary: "n0", Replicas: []string{"n0", "n1"}, InSync: []string{"n0", "n1"}}},
+	}
+	tblV2 := &Table{
+		Version: 2,
+		RF:      1,
+		Nodes: map[string]NodeInfo{
+			"n1": {Addr: "n1", BootID: "b1"},
+		},
+		Shards: []ShardRow{{Nonce: 1, Epoch: 2, Term: 2, Primary: "n1", Replicas: []string{"n1"}, InSync: []string{"n1"}}},
+	}
+
+	var curTbl atomic.Pointer[Table]
+	curTbl.Store(tblV1)
+
+	serve := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: curTbl.Load()})
+					return
+				case RequestFrame:
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Acquire: &constraintapi.CapacityAcquireResponse{}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serve("n0")
+	serve("n1")
+	// Three stalled static seeds that would exhaust the 3s refresh budget if
+	// queried ahead of live cur.Nodes.
+	for _, dead := range []string{"dead-seed-1", "dead-seed-2", "dead-seed-3"} {
+		serve(dead)
+		net.Stall("client", dead)
+	}
+
+	cl, err := NewClient(ClientConfig{
+		Transport:      net.Transport("client"),
+		Seeds:          []string{"dead-seed-1", "dead-seed-2", "dead-seed-3", "n0"},
+		StreamsPerNode: 1,
+		RetryBackoff:   5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Seed initial table (v1) and open a stream to n0.
+	cl.table.Store(tblV1)
+	_, ierr := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+	require.Contains(t, *cl.conns.Load(), "n0")
+
+	// Advance table to v2 (n0 removed), stall n0 so refresh must query live n1
+	// ahead of the three dead static seeds, and verify refresh completes quickly
+	// and prunes n0 from cl.conns.
+	curTbl.Store(tblV2)
+	net.Stall("client", "n0")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cl.doRefresh(ctx, "", "n0", tblV1)
+
+	got := cl.table.Load()
+	require.Equal(t, uint64(2), got.Version, "refresh should query live cur.Nodes before dead static seeds")
+	require.NotContains(t, *cl.conns.Load(), "n0", "removed node address should be pruned from conns")
+}

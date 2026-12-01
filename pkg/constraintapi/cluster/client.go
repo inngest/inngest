@@ -148,11 +148,15 @@ func (c *Client) watchStreams() {
 	for {
 		select {
 		case now := <-tick.C:
+			var failedAddr string
 			var failedAny bool
-			for _, cn := range *c.conns.Load() {
+			for addr, cn := range *c.conns.Load() {
 				for i := range cn.slots {
 					if st := cn.slots[i].st.Load(); st != nil && st.checkStale(now) {
 						failedAny = true
+						if failedAddr == "" {
+							failedAddr = addr
+						}
 					}
 				}
 			}
@@ -161,7 +165,7 @@ func (c *Client) watchStreams() {
 				if tbl := c.table.Load(); tbl != nil {
 					have = tbl.Version
 				}
-				c.refresh(nil, "", "", have)
+				c.refresh(nil, "", failedAddr, have)
 			}
 		case <-c.stop:
 			return
@@ -311,8 +315,15 @@ func (st *clientStream) checkStale(now time.Time) bool {
 }
 
 // recordTimeout notes a caller deadline expiration on this stream and fails
-// the stream if it has made no read progress for too long.
+// the stream if it has in-flight requests and has made no read progress for
+// too long.
 func (st *clientStream) recordTimeout(now time.Time) bool {
+	st.mu.Lock()
+	hasInflight := len(st.inflight) > 0
+	st.mu.Unlock()
+	if !hasInflight {
+		return false
+	}
 	n := st.consecutiveTimeouts.Add(1)
 	since := now.Sub(time.Unix(0, st.lastProgress.Load()))
 	if since >= st.staleTimeout || (n >= staleConsecutiveTimeouts && since >= min(st.staleTimeout, time.Second)) {
@@ -455,12 +466,14 @@ func (st *clientStream) read() {
 			return
 		}
 		for i := range f.Resps {
-			id := f.Resps[i].ID
-			cl, ok := st.inflight[id]
-			if !ok {
+			if _, ok := st.inflight[f.Resps[i].ID]; !ok {
 				st.mu.Unlock()
 				return
 			}
+		}
+		for i := range f.Resps {
+			id := f.Resps[i].ID
+			cl := st.inflight[id]
 			delete(st.inflight, id)
 			matched = append(matched, cl)
 		}
@@ -685,16 +698,18 @@ func (c *Client) doRefresh(ctx context.Context, hint, failedAddr string, cur *Ta
 	if hint != "" && hint != failedAddr {
 		addrs = append(addrs, hint)
 	}
-	for _, s := range c.cfg.Seeds {
-		if s != failedAddr {
-			addrs = append(addrs, s)
-		}
-	}
+	// Prefer live addresses from the current table before static seeds so
+	// rotated/dead seed IPs cannot starve refreshes on long-lived clients.
 	if cur != nil {
 		for _, n := range cur.Nodes {
 			if n.Addr != failedAddr {
 				addrs = append(addrs, n.Addr)
 			}
+		}
+	}
+	for _, s := range c.cfg.Seeds {
+		if s != failedAddr {
+			addrs = append(addrs, s)
 		}
 	}
 	if failedAddr != "" {
@@ -715,11 +730,51 @@ func (c *Client) doRefresh(ctx context.Context, hint, failedAddr string, cur *Ta
 		}
 		if cur == nil || tbl.Version > cur.Version {
 			c.table.Store(tbl)
+			c.pruneConns(tbl)
 			c.metrics.refreshes[refreshUpdated].Add(1)
 			return
 		}
 	}
 	c.metrics.refreshes[refreshNotFound].Add(1)
+}
+
+// pruneConns removes cached connection pools for addresses that are no longer
+// in tbl.Nodes and closes any open streams on them.
+func (c *Client) pruneConns(tbl *Table) {
+	if tbl == nil || len(tbl.Nodes) == 0 {
+		return
+	}
+	live := make(map[string]struct{}, len(tbl.Nodes))
+	for _, n := range tbl.Nodes {
+		if n.Addr != "" {
+			live[n.Addr] = struct{}{}
+		}
+	}
+	var removed []*clientConn
+	c.connMu.Lock()
+	old := *c.conns.Load()
+	for addr := range old {
+		if _, ok := live[addr]; !ok {
+			removed = append(removed, old[addr])
+		}
+	}
+	if len(removed) > 0 {
+		kept := make(map[string]*clientConn, len(old)-len(removed))
+		for addr, cn := range old {
+			if _, ok := live[addr]; ok {
+				kept[addr] = cn
+			}
+		}
+		c.conns.Store(&kept)
+	}
+	c.connMu.Unlock()
+	for _, cn := range removed {
+		for i := range cn.slots {
+			if st := cn.slots[i].st.Load(); st != nil {
+				st.fail()
+			}
+		}
+	}
 }
 
 // do sends one request to the primary of the account's shard.  a broken
