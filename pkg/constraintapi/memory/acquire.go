@@ -47,6 +47,11 @@ type constraintSet struct {
 	def     *SetDef
 	logged  atomic.Uint64
 	dropped atomic.Bool
+
+	// hllEpoch records the last topKTracker window epoch in which this set's
+	// constraint keys were added to the rolling HLL, so continuously active
+	// cached sets are re-recorded once per window instead of aging out.
+	hllEpoch atomic.Int64
 }
 
 // requestState is shared by every lease one Acquire granted.  slots point at
@@ -99,6 +104,11 @@ type resolvedConstraint struct {
 	gcra     atomic.Pointer[gcraCell]
 	period   float64
 	burst    int
+
+	// hot is the resolved counter identity precomputed once at set-build time
+	// so hot-path Top-K sampling keys by the exact resolved cellKey with zero
+	// allocations and accurate scope/function attribution.
+	hot hotKey
 }
 
 func (rc *resolvedConstraint) isGCRA() bool {
@@ -229,17 +239,22 @@ func (m *Manager) resolve(req *constraintapi.CapacityAcquireRequest) (*constrain
 
 // set returns the interned set for key, building it on first use.
 func (m *Manager) set(key cellKey, build func() *constraintSet) *constraintSet {
+	var s *constraintSet
 	if v, ok := m.sets.Load(key); ok {
-		s := v.(*constraintSet)
+		s = v.(*constraintSet)
 		if !s.used.Load() {
 			s.used.Store(true)
 		}
-		return s
+	} else {
+		built := build()
+		built.used.Store(true)
+		v, _ := m.sets.LoadOrStore(key, built)
+		s = v.(*constraintSet)
 	}
-	s := build()
-	s.used.Store(true)
-	v, _ := m.sets.LoadOrStore(key, s)
-	return v.(*constraintSet)
+	if tk := m.topk.Load(); tk != nil {
+		tk.ensureSetRecorded(m.nowMS(), s)
+	}
+	return s
 }
 
 func (m *Manager) buildSet(accountID, envID, functionID, appID uuid.UUID, config constraintapi.ConstraintConfig, constraints []constraintapi.ConstraintItem) *constraintSet {
@@ -297,49 +312,123 @@ func (m *Manager) buildSetFrom(def *SetDef) *constraintSet {
 				rc.weight = 1
 			}
 			rc.release = ci.Semaphore.Release
+			keyHash := ci.Semaphore.ID
+			if ci.Semaphore.EvaluatedKeyHash != "" {
+				keyHash = ci.Semaphore.ID + ":" + ci.Semaphore.EvaluatedKeyHash
+			}
+			rc.hot = hotKey{
+				cell:      rc.usageKey,
+				accountID: accountID,
+				scope:     "account",
+				kind:      ci.Kind,
+				keyHash:   keyHash,
+			}
 			rc.usage.Store(m.sem(rc.usageKey))
 			rc.capacity.Store(m.sem(rc.capacityKey))
 		case constraintapi.ConstraintKindConcurrency:
 			var entity uuid.UUID
+			var hotEnv, hotFn uuid.UUID
+			var scope string
 			switch ci.Concurrency.Scope {
 			case enums.ConcurrencyScopeAccount:
 				entity = accountID
+				scope = "account"
 			case enums.ConcurrencyScopeEnv:
 				entity = envID
+				hotEnv = envID
+				scope = "env"
 			case enums.ConcurrencyScopeFn:
 				entity = functionID
+				hotEnv = envID
+				hotFn = functionID
+				scope = "fn"
 			}
 			rc.usageKey = scopedKey('n', accountID, int(ci.Concurrency.Scope), entity, ci.Concurrency.KeyExpressionHash, ci.Concurrency.EvaluatedKeyHash)
 			rc.weight = 1
 			rc.release = constraintapi.SemaphoreReleaseAuto
+			keyHash := ""
+			if ci.Concurrency.KeyExpressionHash != "" {
+				keyHash = ci.Concurrency.EvaluatedKeyHash
+			}
+			rc.hot = hotKey{
+				cell:       rc.usageKey,
+				accountID:  accountID,
+				envID:      hotEnv,
+				functionID: hotFn,
+				scope:      scope,
+				kind:       ci.Kind,
+				keyHash:    keyHash,
+			}
 			rc.usage.Store(m.sem(rc.usageKey))
 		case constraintapi.ConstraintKindRateLimit:
 			var entity uuid.UUID
+			var hotEnv, hotFn uuid.UUID
+			var scope string
 			switch ci.RateLimit.Scope {
 			case enums.RateLimitScopeAccount:
 				entity = accountID
+				scope = "account"
 			case enums.RateLimitScopeEnv:
 				entity = envID
+				hotEnv = envID
+				scope = "env"
 			case enums.RateLimitScopeFn:
 				entity = functionID
+				hotEnv = envID
+				hotFn = functionID
+				scope = "fn"
 			}
 			rc.stateKey = scopedKey('r', accountID, int(ci.RateLimit.Scope), entity, ci.RateLimit.KeyExpressionHash, ci.RateLimit.EvaluatedKeyHash)
 			rc.period = float64(rc.limits.Period)
 			rc.burst = rc.limits.Burst
+			keyHash := ""
+			if ci.RateLimit.KeyExpressionHash != "" {
+				keyHash = ci.RateLimit.EvaluatedKeyHash
+			}
+			rc.hot = hotKey{
+				cell:       rc.stateKey,
+				accountID:  accountID,
+				envID:      hotEnv,
+				functionID: hotFn,
+				scope:      scope,
+				kind:       ci.Kind,
+				keyHash:    keyHash,
+			}
 			rc.gcra.Store(m.gcraCell(rc.stateKey))
 		case constraintapi.ConstraintKindThrottle:
 			var entity uuid.UUID
+			var hotEnv, hotFn uuid.UUID
+			var scope string
 			switch ci.Throttle.Scope {
 			case enums.ThrottleScopeAccount:
 				entity = accountID
+				scope = "account"
 			case enums.ThrottleScopeEnv:
 				entity = envID
+				hotEnv = envID
+				scope = "env"
 			case enums.ThrottleScopeFn:
 				entity = functionID
+				hotEnv = envID
+				hotFn = functionID
+				scope = "fn"
 			}
 			rc.stateKey = scopedKey('t', accountID, int(ci.Throttle.Scope), entity, ci.Throttle.KeyExpressionHash, ci.Throttle.EvaluatedKeyHash)
 			rc.period = float64(rc.limits.Period)
 			rc.burst = rc.limits.Limit + rc.limits.Burst - 1
+			keyHash := ""
+			if ci.Throttle.KeyExpressionHash != "" {
+				keyHash = ci.Throttle.EvaluatedKeyHash
+			}
+			rc.hot = hotKey{
+				cell:       rc.stateKey,
+				accountID:  accountID,
+				envID:      hotEnv,
+				functionID: hotFn,
+				scope:      scope,
+				kind:       ci.Kind,
+				keyHash:    keyHash,
+			}
 			rc.gcra.Store(m.gcraCell(rc.stateKey))
 		}
 	}
@@ -421,6 +510,7 @@ func (m *Manager) Acquire(ctx context.Context, req *constraintapi.CapacityAcquir
 		fn = req.FunctionID
 	}
 	m.stats.acquired(fn, int(rec.status), int(rec.requested), int(rec.granted), resp.LimitingConstraints, resp.ExhaustedConstraints, len(resp.Leases), req.Source)
+	m.observeAcquire(pc.nowMS, set, rec)
 
 	return resp, nil
 }

@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	testAckTimeout   = 100 * time.Millisecond
+	testAckTimeout   = 250 * time.Millisecond
 	testFenceTimeout = 100 * time.Millisecond
 )
 

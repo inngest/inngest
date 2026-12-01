@@ -799,6 +799,57 @@ func (n *Node) ShardDebug(shard int) (ShardDebug, bool) {
 	return d, true
 }
 
+// TopK returns rolling heavy-hitter, unique-key, and live active-set statistics
+// for open primary shards on this node, along with the number of shards queried.
+//
+// When shard >= 0, only that shard is queried (returning ErrNotPrimary if this
+// node is not its open primary).  When shard < 0 and opts.AccountID is non-nil,
+// only the shard owning opts.AccountID is queried.  Otherwise, all open primary
+// shards on this node are queried and merged via memory.MergeTopK.
+func (n *Node) TopK(opts memory.TopKOptions, shard int) (memory.TopKSnapshot, int, error) {
+	if shard >= 0 {
+		mgr, err := n.Primary(shard)
+		if err != nil {
+			return memory.TopKSnapshot{}, 0, err
+		}
+		return mgr.TopK(opts), 1, nil
+	}
+	if opts.AccountID != uuid.Nil {
+		tbl := n.table.Load()
+		s := tbl.ShardOf(opts.AccountID)
+		if s < 0 {
+			return memory.TopKSnapshot{}, 0, nil
+		}
+		mgr, err := n.Primary(s)
+		if err != nil {
+			return memory.TopKSnapshot{}, 0, err
+		}
+		return mgr.TopK(opts), 1, nil
+	}
+
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return memory.TopKSnapshot{}, 0, nil
+	}
+	replicas := make([]*replica, 0, len(n.replicas))
+	for _, r := range n.replicas {
+		replicas = append(replicas, r)
+	}
+	n.mu.Unlock()
+
+	var snaps []memory.TopKSnapshot
+	for _, r := range replicas {
+		if !r.open.Load() {
+			continue
+		}
+		if mgr := r.mgr.Load(); mgr != nil {
+			snaps = append(snaps, mgr.TopK(opts))
+		}
+	}
+	return memory.MergeTopK(snaps, opts.TopN), len(snaps), nil
+}
+
 func (t *tail) debug(now time.Time) TailDebug {
 	t.mu.Lock()
 	defer t.mu.Unlock()

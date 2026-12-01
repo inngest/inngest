@@ -2,11 +2,13 @@ package constraintstore
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/admin"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/raftcoord"
@@ -68,6 +70,86 @@ func debugCommand() *cli.Command {
 					return cl.Ready(ctx)
 				}, admin.RenderReady),
 			},
+			debugTopKCommand(),
+		},
+	}
+}
+
+func debugTopKCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "topk",
+		Usage: "Show rolling Top-K heavy hitters, rolling unique keys, active sets, and keys-per-function histogram.",
+		Flags: []cli.Flag{
+			&cli.IntFlag{
+				Name:  "top",
+				Value: 20,
+				Usage: "Maximum number of entries in each Top-K table (1-100).",
+			},
+			&cli.IntFlag{
+				Name:  "shard",
+				Value: -1,
+				Usage: "Query a single shard (-1 for all primary shards).",
+			},
+			&cli.StringFlag{
+				Name:  "account",
+				Usage: "Filter results to a single account UUID.",
+			},
+			&cli.BoolFlag{
+				Name:  "cluster",
+				Usage: "Fan out across all nodes in the cluster (uses --seeds, or --node-addr as seed).",
+			},
+		},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			opts := admin.TopKOptions{
+				TopN: cmd.Int("top"),
+			}
+			shard := cmd.Int("shard")
+			if shard < -1 {
+				return cli.Exit("--shard must be >= -1", 2)
+			}
+			if shard >= 0 {
+				opts.Shard = &shard
+			}
+			if acctStr := cmd.String("account"); acctStr != "" {
+				id, err := uuid.Parse(acctStr)
+				if err != nil {
+					return cli.Exit(fmt.Sprintf("invalid --account UUID %q: %v", acctStr, err), 2)
+				}
+				opts.AccountID = id
+			}
+
+			var (
+				cl  *admin.Client
+				err error
+			)
+			switch {
+			case cmd.Bool("cluster"):
+				if len(cmd.StringSlice("seeds")) > 0 {
+					cl, err = client(cmd)
+				} else if cmd.String("node-addr") != "" {
+					cl, err = nodeAddrClient(cmd)
+				} else {
+					cl, err = client(cmd)
+				}
+			case cmd.String("node-addr") != "":
+				opts.SingleNode = true
+				cl, err = nodeAddrClient(cmd)
+			case len(cmd.StringSlice("seeds")) > 0:
+				cl, err = client(cmd)
+			default:
+				cl, err = nodeAddrClient(cmd)
+			}
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
+			defer cancel()
+			res, err := cl.TopK(ctx, opts)
+			if err != nil {
+				return err
+			}
+			return admin.RenderTopK(os.Stdout, res, cmd.Bool("json"))
 		},
 	}
 }

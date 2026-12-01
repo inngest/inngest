@@ -116,6 +116,9 @@ func (m *Manager) housekeep(nowMS int64) {
 	if m.fenced.Load() {
 		return
 	}
+	if tk := m.topk.Load(); tk != nil {
+		tk.rotate(nowMS)
+	}
 	m.acqIdem.rotate(nowMS)
 	m.extIdem.rotate(nowMS)
 	m.relIdem.rotate(nowMS)

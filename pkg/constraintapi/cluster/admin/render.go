@@ -10,8 +10,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/raftcoord"
+	"github.com/inngest/inngest/pkg/constraintapi/memory"
 )
 
 // the Render functions write the answer of one CLI command.  asJSON writes
@@ -398,4 +400,117 @@ func RenderReady(w io.Writer, r DebugReadyReply, asJSON bool) error {
 	}
 	_, err := fmt.Fprintf(w, "%s is not ready, %s\n", r.Node, r.Unready)
 	return err
+}
+
+// RenderTopK writes Top-K traffic, rolling unique keys, live active-set counts,
+// and the keys-per-function histogram.
+func RenderTopK(w io.Writer, res TopKResult, asJSON bool) error {
+	if asJSON {
+		return writeJSON(w, res)
+	}
+	s := res.Snapshot
+	fmt.Fprintf(w, "nodes:                %d\n", res.Nodes)
+	fmt.Fprintf(w, "shards:               %d\n", res.Shards)
+	fmt.Fprintf(w, "window:               %.1fs\n", s.WindowSeconds)
+	fmt.Fprintf(w, "rolling unique keys:  %d\n", s.RollingUniqueKeys)
+	fmt.Fprintf(w, "live sets:            %d\n", s.LiveSets)
+	fmt.Fprintf(w, "live semaphores:      %d\n", s.LiveSemaphores)
+	fmt.Fprintf(w, "live gcra:            %d\n", s.LiveGCRA)
+	fmt.Fprintf(w, "live leases:          %d\n", s.LiveLeases)
+	fmt.Fprintf(w, "max keys/function:    %d\n", s.MaxFunctionKeys)
+
+	if len(res.NodeErrors) > 0 {
+		fmt.Fprintln(w, "\nnode errors:")
+		for _, name := range slices.Sorted(maps.Keys(res.NodeErrors)) {
+			fmt.Fprintf(w, "  %s: %s\n", name, res.NodeErrors[name])
+		}
+	}
+
+	hasBins := false
+	for _, n := range s.KeysPerFunctionBins {
+		if n > 0 {
+			hasBins = true
+			break
+		}
+	}
+	if hasBins {
+		fmt.Fprintln(w, "\nkeys per function:")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "KEYS/FUNCTION\tFUNCTIONS")
+		for i, n := range s.KeysPerFunctionBins {
+			if n == 0 {
+				continue
+			}
+			fmt.Fprintf(tw, "%s\t%d\n", memory.KeysPerFunctionBinLabels[i], n)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopAccountsByReqs) > 0 {
+		fmt.Fprintln(w, "\ntop accounts (by reqs):")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tEST REQS\tERR\tSAMPLES\tEST RPS\tEST LIMITED\tEST EXHAUSTED")
+		for _, e := range s.TopAccountsByReqs {
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%.1f\t%d\t%d\n", e.AccountID, e.EstReqs, e.EstReqsError, e.Samples, e.EstRPS, e.EstLimited, e.EstExhausted)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopFunctionsByReqs) > 0 {
+		fmt.Fprintln(w, "\ntop functions (by reqs):")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tENV\tFUNCTION\tEST REQS\tERR\tSAMPLES\tEST RPS\tEST LIMITED\tEST EXHAUSTED")
+		for _, e := range s.TopFunctionsByReqs {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%.1f\t%d\t%d\n", e.AccountID, e.EnvID, e.FunctionID, e.EstReqs, e.EstReqsError, e.Samples, e.EstRPS, e.EstLimited, e.EstExhausted)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopHotKeys) > 0 {
+		fmt.Fprintln(w, "\ntop hot keys:")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tSCOPE\tFUNCTION\tKIND\tKEY HASH\tEST REQS\tERR\tSAMPLES\tEST RPS\tEST LIMITED\tEST EXHAUSTED")
+		for _, e := range s.TopHotKeys {
+			fnStr := "-"
+			if e.FunctionID != (uuid.UUID{}) {
+				fnStr = e.FunctionID.String()
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%.1f\t%d\t%d\n", e.AccountID, orDash(e.Scope), fnStr, e.Kind, orDash(e.KeyHash), e.EstReqs, e.EstReqsError, e.Samples, e.EstRPS, e.EstLimited, e.EstExhausted)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopAccountsBySets) > 0 {
+		fmt.Fprintln(w, "\ntop accounts (by active sets):")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tACTIVE SETS")
+		for _, e := range s.TopAccountsBySets {
+			fmt.Fprintf(tw, "%s\t%d\n", e.AccountID, e.ActiveSets)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopFunctionsBySets) > 0 {
+		fmt.Fprintln(w, "\ntop functions (by active sets):")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tENV\tFUNCTION\tACTIVE SETS")
+		for _, e := range s.TopFunctionsBySets {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\n", e.AccountID, e.EnvID, e.FunctionID, e.ActiveSets)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

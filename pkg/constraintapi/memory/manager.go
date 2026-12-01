@@ -97,6 +97,10 @@ type Manager struct {
 	locks [stripeCount]paddedMutex
 	stats *stats
 
+	// topk tracks rolling heavy hitters and rolling unique keys on primaries
+	// only.  nil on followers so replica memory stays untouched.
+	topk atomic.Pointer[topKTracker]
+
 	// log receives a record for every change when this manager is the
 	// primary of a replicated shard.  nil when nothing is replicated.
 	log atomic.Pointer[Log]
@@ -229,6 +233,9 @@ func NewManager(opts ...Option) (*Manager, error) {
 	}
 	m.expiry = newExpiryIndex(m.nowMS())
 	m.stats = newStats(m.metricShard)
+	if !m.follower {
+		m.topk.Store(newTopKTracker(m.nowMS()))
+	}
 
 	m.wg.Add(1)
 	go func() {

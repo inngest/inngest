@@ -107,6 +107,7 @@ func (s *Server) handleDebug(mux *cluster.Mux) {
 	mux.Handle(DebugShardRequest{}, s.onDebugShard)
 	mux.Handle(DebugDiscoverRequest{}, s.onDebugDiscover)
 	mux.Handle(DebugReadyRequest{}, s.onDebugReady)
+	mux.Handle(DebugTopKRequest{}, s.onDebugTopK)
 }
 
 func (s *Server) raftDebug() (RaftDebug, bool) {

@@ -77,6 +77,8 @@ func (m *Manager) Check(ctx context.Context, req *constraintapi.CapacityCheckReq
 		retryAfter = time.Time{}
 	}
 
+	m.observeCheck(pc.nowMS, set)
+
 	return &constraintapi.CapacityCheckResponse{
 		AvailableCapacity:    available,
 		LimitingConstraints:  limiting,

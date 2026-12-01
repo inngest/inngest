@@ -493,6 +493,9 @@ func (m *Manager) Promote(l *Log) {
 
 	m.replSets = nil
 	m.follower = false
+	if m.topk.Load() == nil {
+		m.topk.Store(newTopKTracker(m.nowMS()))
+	}
 	m.log.Store(l)
 
 	if m.sweepInterval > 0 {
