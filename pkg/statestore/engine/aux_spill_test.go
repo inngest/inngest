@@ -1,0 +1,1044 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+)
+
+func makeRandomDigest(rng *sim.Rand) [16]byte {
+	var k [16]byte
+	for i := 0; i < 16; i++ {
+		k[i] = byte(rng.Uint64())
+	}
+	return k
+}
+
+func TestAuxSpillIdem10kSingleAndMultiSegment(t *testing.T) {
+	rng := sim.NewRand(1001)
+	clock := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			t.Errorf("Close: %v", closeErr)
+		}
+		if open := simFS.Stats().OpenHandles; open != 0 {
+			t.Errorf("leaked open handles after Close: %d", open)
+		}
+	}()
+
+	const totalEntries = 10_000
+	nowMS := clock.NowMS()
+	entries := make([]spilledIdemEntry, totalEntries)
+	for i := 0; i < totalEntries; i++ {
+		entries[i] = spilledIdemEntry{
+			Key:         makeRandomDigest(rng),
+			RunID:       rng.NewULID(uint64(nowMS + int64(i))),
+			ExpiresAtMS: nowMS + 24*3600*1000 + int64(i),
+			IsTombstone: i%7 == 0,
+		}
+	}
+
+	// --- Part 1: Single segment with 10,000 entries (118 x 4 KiB data pages) ---
+	if err := store.SpillIdem(entries); err != nil {
+		t.Fatalf("SpillIdem(10k): %v", err)
+	}
+
+	st := store.Stats()
+	const wantDataPages = (totalEntries + auxSpillEntriesPerPage - 1) / auxSpillEntriesPerPage // 118
+	wantDiskBytes := int64(1+wantDataPages) * auxSpillPageSize
+	if st.IdemSegments != 1 || st.IdemEntries != totalEntries {
+		t.Fatalf("Stats after single 10k spill = %+v, want 1 seg / %d entries", st, totalEntries)
+	}
+	if st.DiskBytes != wantDiskBytes {
+		t.Fatalf("DiskBytes = %d, want %d", st.DiskBytes, wantDiskBytes)
+	}
+
+	bytesReadBefore := simFS.Stats().BytesRead
+	for i, want := range entries {
+		got, ok, err := store.LookupIdem(want.Key, nowMS)
+		if err != nil {
+			t.Fatalf("LookupIdem[%d]: %v", i, err)
+		}
+		if !ok {
+			t.Fatalf("LookupIdem[%d] missed existing key", i)
+		}
+		if got != want {
+			t.Fatalf("LookupIdem[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+
+	stAfterHits := store.Stats()
+	if stAfterHits.DiskReads != totalEntries {
+		t.Fatalf("DiskReads for %d single-segment hits = %d, want exactly %d (1 Pread per hit)",
+			totalEntries, stAfterHits.DiskReads, totalEntries)
+	}
+	bytesReadDelta := simFS.Stats().BytesRead - bytesReadBefore
+	if bytesReadDelta != totalEntries*auxSpillPageSize {
+		t.Fatalf("SimFS BytesRead delta = %d, want exactly %d (1 x 4 KiB Pread per hit)",
+			bytesReadDelta, totalEntries*auxSpillPageSize)
+	}
+
+	// Query 10,000 unknown keys: Bloom filter must reject >98% with ZERO Preads.
+	readsBeforeMisses := stAfterHits.DiskReads
+	const unknownCount = 10_000
+	for i := 0; i < unknownCount; i++ {
+		unk := makeRandomDigest(rng)
+		_, ok, err := store.LookupIdem(unk, nowMS)
+		if err != nil {
+			t.Fatalf("LookupIdem(unknown %d): %v", i, err)
+		}
+		if ok {
+			t.Fatalf("LookupIdem(unknown %d) unexpectedly matched", i)
+		}
+	}
+	stAfterMisses := store.Stats()
+	missDiskReads := stAfterMisses.DiskReads - readsBeforeMisses
+	rejectedPct := 100.0 * float64(unknownCount-missDiskReads) / float64(unknownCount)
+	if rejectedPct <= 98.0 {
+		t.Fatalf("Bloom filter rejected %.2f%% of unknown keys (disk reads=%d/%d), want >98%%",
+			rejectedPct, missDiskReads, unknownCount)
+	}
+
+	// --- Part 2: Multi-segment (4 segments x 2,500 = 10,000 entries) ---
+	simFS2 := sim.NewSimFS(sim.NewRand(1002))
+	simFS2.SetRequireAlignedIO(4096)
+	store2, err := openAuxSpillStore(simFS2, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore(multi): %v", err)
+	}
+	defer func() {
+		if closeErr := store2.Close(); closeErr != nil {
+			t.Errorf("store2.Close: %v", closeErr)
+		}
+		if open := simFS2.Stats().OpenHandles; open != 0 {
+			t.Errorf("store2 leaked open handles: %d", open)
+		}
+	}()
+
+	const segCount = 4
+	const perSeg = totalEntries / segCount
+	for s := 0; s < segCount; s++ {
+		if err := store2.SpillIdem(entries[s*perSeg : (s+1)*perSeg]); err != nil {
+			t.Fatalf("SpillIdem(seg %d): %v", s, err)
+		}
+	}
+	st2 := store2.Stats()
+	if st2.IdemSegments != segCount || st2.IdemEntries != totalEntries {
+		t.Fatalf("multi-seg Stats = %+v, want %d segs / %d entries", st2, segCount, totalEntries)
+	}
+
+	// Every key in the newest segment must take strictly 1 Pread.
+	newestStart := (segCount - 1) * perSeg
+	for i := newestStart; i < totalEntries; i++ {
+		got, ok, err := store2.LookupIdem(entries[i].Key, nowMS)
+		if err != nil {
+			t.Fatalf("multi-seg newest LookupIdem[%d]: %v", i, err)
+		}
+		if !ok || got != entries[i] {
+			t.Fatalf("multi-seg newest LookupIdem[%d] = (%+v, %v), want (%+v, true)", i, got, ok, entries[i])
+		}
+	}
+	if reads := store2.Stats().DiskReads; reads != perSeg {
+		t.Fatalf("newest segment DiskReads = %d, want exactly %d", reads, perSeg)
+	}
+
+	// Verify all remaining older segments' entries match exactly.
+	for i := 0; i < newestStart; i++ {
+		got, ok, err := store2.LookupIdem(entries[i].Key, nowMS)
+		if err != nil {
+			t.Fatalf("multi-seg older LookupIdem[%d]: %v", i, err)
+		}
+		if !ok || got != entries[i] {
+			t.Fatalf("multi-seg older LookupIdem[%d] = (%+v, %v), want (%+v, true)", i, got, ok, entries[i])
+		}
+	}
+
+	// Verify per-segment Bloom rejection rate >98% across 10,000 unknown keys.
+	beforeChecks := store2.Stats().BloomChecks
+	beforeHits := store2.Stats().BloomHits
+	for i := 0; i < unknownCount; i++ {
+		unk := makeRandomDigest(rng)
+		_, ok, err := store2.LookupIdem(unk, nowMS)
+		if err != nil {
+			t.Fatalf("multi-seg LookupIdem(unknown %d): %v", i, err)
+		}
+		if ok {
+			t.Fatalf("multi-seg LookupIdem(unknown %d) unexpectedly matched", i)
+		}
+	}
+	afterStats := store2.Stats()
+	checksDelta := afterStats.BloomChecks - beforeChecks
+	hitsDelta := afterStats.BloomHits - beforeHits
+	if checksDelta != unknownCount*segCount {
+		t.Fatalf("multi-seg BloomChecks delta = %d, want %d", checksDelta, unknownCount*segCount)
+	}
+	perSegRejectPct := 100.0 * float64(checksDelta-hitsDelta) / float64(checksDelta)
+	if perSegRejectPct <= 98.0 {
+		t.Fatalf("multi-seg per-segment Bloom rejection = %.2f%% (hits=%d/%d), want >98%%",
+			perSegRejectPct, hitsDelta, checksDelta)
+	}
+}
+
+func TestAuxSpillIdemTombstoneAndClaimReleaseOverrides(t *testing.T) {
+	rng := sim.NewRand(2002)
+	clock := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	nowMS := clock.NowMS()
+	exp1 := nowMS + 3600*1000
+	exp2 := nowMS + 7200*1000
+
+	// --- Idem: newer segment tombstone overrides older live entry ---
+	idemK := makeRandomDigest(rng)
+	runID := rng.NewULID(uint64(nowMS))
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: idemK, RunID: runID, ExpiresAtMS: exp2, IsTombstone: false},
+	}); err != nil {
+		t.Fatalf("SpillIdem(live): %v", err)
+	}
+
+	gotIdem, ok, err := store.LookupIdem(idemK, nowMS)
+	if err != nil || !ok || gotIdem.IsTombstone || gotIdem.RunID != runID {
+		t.Fatalf("LookupIdem(live) = (%+v, %v, %v), want live entry", gotIdem, ok, err)
+	}
+
+	// Spill tombstone in newer segment.
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: idemK, RunID: runID, ExpiresAtMS: exp2, IsTombstone: true},
+	}); err != nil {
+		t.Fatalf("SpillIdem(tombstone): %v", err)
+	}
+
+	gotIdem, ok, err = store.LookupIdem(idemK, nowMS)
+	if err != nil || !ok || !gotIdem.IsTombstone || gotIdem.RunID != runID {
+		t.Fatalf("LookupIdem(tombstone override) = (%+v, %v, %v), want tombstone", gotIdem, ok, err)
+	}
+
+	// Expired lookup returns not found.
+	if _, ok, err := store.LookupIdem(idemK, exp2); err != nil || ok {
+		t.Fatalf("LookupIdem(at expiry) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// In-batch dedup for idem: tombstone wins over live even if live appears later.
+	dedupIdemK := makeRandomDigest(rng)
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: dedupIdemK, RunID: runID, ExpiresAtMS: exp1, IsTombstone: true},
+		{Key: dedupIdemK, RunID: runID, ExpiresAtMS: exp2, IsTombstone: false},
+	}); err != nil {
+		t.Fatalf("SpillIdem(batch dedup): %v", err)
+	}
+	gotDedup, ok, err := store.LookupIdem(dedupIdemK, nowMS)
+	if err != nil || !ok || !gotDedup.IsTombstone {
+		t.Fatalf("LookupIdem(batch dedup tombstone-wins) = (%+v, %v, %v), want tombstone", gotDedup, ok, err)
+	}
+
+	// --- Claim: newer segment IsReleased overrides older active claim ---
+	claimK := makeRandomDigest(rng)
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: claimK, Token: 42, ExpiresAtMS: exp2, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims(active): %v", err)
+	}
+
+	gotClaim, ok, err := store.LookupClaim(claimK, nowMS)
+	if err != nil || !ok || gotClaim.Token != 42 || gotClaim.IsReleased {
+		t.Fatalf("LookupClaim(active) = (%+v, %v, %v), want active token 42", gotClaim, ok, err)
+	}
+
+	// Spill release in newer segment -> overrides active claim in older segment.
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: claimK, Token: 42, ExpiresAtMS: exp2, IsReleased: true},
+	}); err != nil {
+		t.Fatalf("SpillClaims(released): %v", err)
+	}
+
+	gotClaim, ok, err = store.LookupClaim(claimK, nowMS)
+	if err != nil || ok {
+		t.Fatalf("LookupClaim(released override) = (%+v, %v, %v), want (zero, false, nil)", gotClaim, ok, err)
+	}
+
+	// Re-claiming in a subsequent segment becomes active again with new token.
+	claimReK := makeRandomDigest(rng)
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: claimReK, Token: 10, ExpiresAtMS: exp2, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims(reclaim 1): %v", err)
+	}
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: claimReK, Token: 10, ExpiresAtMS: exp2, IsReleased: true},
+	}); err != nil {
+		t.Fatalf("SpillClaims(reclaim 2): %v", err)
+	}
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: claimReK, Token: 99, ExpiresAtMS: exp2, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims(reclaim 3): %v", err)
+	}
+	gotReClaim, ok, err := store.LookupClaim(claimReK, nowMS)
+	if err != nil || !ok || gotReClaim.Token != 99 || gotReClaim.IsReleased {
+		t.Fatalf("LookupClaim(re-claimed) = (%+v, %v, %v), want active token 99", gotReClaim, ok, err)
+	}
+
+	// In-batch dedup for claims: latest entry in slice wins.
+	batchClaimK := makeRandomDigest(rng)
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: batchClaimK, Token: 7, ExpiresAtMS: exp2, IsReleased: false},
+		{Key: batchClaimK, Token: 7, ExpiresAtMS: exp2, IsReleased: true},
+	}); err != nil {
+		t.Fatalf("SpillClaims(batch dedup): %v", err)
+	}
+	if got, ok, err := store.LookupClaim(batchClaimK, nowMS); err != nil || ok {
+		t.Fatalf("LookupClaim(batch dedup released) = (%+v, %v, %v), want inactive", got, ok, err)
+	}
+
+	// Close and reopen to verify segment ordering and overrides survive restart.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	if got, ok, err := reopened.LookupIdem(idemK, nowMS); err != nil || !ok || !got.IsTombstone {
+		t.Fatalf("after reopen LookupIdem(tombstone) = (%+v, %v, %v), want tombstone", got, ok, err)
+	}
+	if got, ok, err := reopened.LookupClaim(claimK, nowMS); err != nil || ok {
+		t.Fatalf("after reopen LookupClaim(released) = (%+v, %v, %v), want inactive", got, ok, err)
+	}
+	if got, ok, err := reopened.LookupClaim(claimReK, nowMS); err != nil || !ok || got.Token != 99 {
+		t.Fatalf("after reopen LookupClaim(re-claimed) = (%+v, %v, %v), want active token 99", got, ok, err)
+	}
+}
+
+func TestAuxSpillPruneExpiredO1(t *testing.T) {
+	rng := sim.NewRand(3003)
+	baseMS := int64(1_700_000_000_000)
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	// Add a foreign file in the same FileStore to ensure auxSpillStore ignores it.
+	foreignFile, err := simFS.Open("wal-00000001.log")
+	if err != nil {
+		t.Fatalf("Open foreign file: %v", err)
+	}
+	var pad [4096]byte
+	if _, err := foreignFile.Pwrite(pad[:], 0); err != nil {
+		t.Fatalf("Pwrite foreign file: %v", err)
+	}
+	if err := foreignFile.Fdatasync(); err != nil {
+		t.Fatalf("Fdatasync foreign file: %v", err)
+	}
+	_ = foreignFile.Close()
+	if err := simFS.SyncDir(); err != nil {
+		t.Fatalf("SyncDir: %v", err)
+	}
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	kIdem1 := makeRandomDigest(rng)
+	kIdem2 := makeRandomDigest(rng)
+	kIdem3 := makeRandomDigest(rng)
+	kClaim1 := makeRandomDigest(rng)
+	kClaim2 := makeRandomDigest(rng)
+
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: kIdem1, RunID: rng.NewULID(uint64(baseMS)), ExpiresAtMS: baseMS + 1000},
+	}); err != nil {
+		t.Fatalf("SpillIdem 1: %v", err)
+	}
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: kIdem2, RunID: rng.NewULID(uint64(baseMS + 1)), ExpiresAtMS: baseMS + 2000},
+	}); err != nil {
+		t.Fatalf("SpillIdem 2: %v", err)
+	}
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: kIdem3, RunID: rng.NewULID(uint64(baseMS + 2)), ExpiresAtMS: baseMS + 5000},
+	}); err != nil {
+		t.Fatalf("SpillIdem 3: %v", err)
+	}
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: kClaim1, Token: 1, ExpiresAtMS: baseMS + 1500},
+	}); err != nil {
+		t.Fatalf("SpillClaims 1: %v", err)
+	}
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: kClaim2, Token: 2, ExpiresAtMS: baseMS + 5000},
+	}); err != nil {
+		t.Fatalf("SpillClaims 2: %v", err)
+	}
+
+	// Nothing expired yet at baseMS + 500.
+	removed, err := store.PruneExpired(baseMS + 500)
+	if err != nil || removed != 0 {
+		t.Fatalf("PruneExpired(+500) = (%d, %v), want (0, nil)", removed, err)
+	}
+
+	// At baseMS + 2000: kIdem1 (+1000), kIdem2 (+2000), kClaim1 (+1500) expire.
+	removed, err = store.PruneExpired(baseMS + 2000)
+	if err != nil || removed != 3 {
+		t.Fatalf("PruneExpired(+2000) = (%d, %v), want (3, nil)", removed, err)
+	}
+
+	st := store.Stats()
+	if st.IdemSegments != 1 || st.ClaimSegments != 1 || st.ExpiredFilesRemoved != 3 {
+		t.Fatalf("Stats after prune = %+v, want 1 idem / 1 claim / 3 expired", st)
+	}
+
+	// Surviving segments remain readable; expired ones are gone from disk.
+	if _, ok, err := store.LookupIdem(kIdem3, baseMS+2000); err != nil || !ok {
+		t.Fatalf("LookupIdem(kIdem3) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if _, ok, err := store.LookupClaim(kClaim2, baseMS+2000); err != nil || !ok {
+		t.Fatalf("LookupClaim(kClaim2) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	names, err := simFS.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(names) != 3 {
+		t.Fatalf("files on disk = %v, want 3 (2 surviving segs + foreign wal file)", names)
+	}
+
+	// Close, advance clock past +5000, and reopen: startup recovery must
+	// immediately delete the remaining 2 expired segments.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	clock.Advance(6 * time.Second)
+	reopened, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("reopen after expiry: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	rst := reopened.Stats()
+	if rst.IdemSegments != 0 || rst.ClaimSegments != 0 || rst.ExpiredFilesRemoved != 2 {
+		t.Fatalf("reopened Stats = %+v, want 0/0 segs and 2 expired removed on open", rst)
+	}
+	names, _ = simFS.List()
+	if len(names) != 1 || names[0] != "wal-00000001.log" {
+		t.Fatalf("files after expired reopen = %v, want only [wal-00000001.log]", names)
+	}
+}
+
+func TestAuxSpillCrashSafetyAndBitRot(t *testing.T) {
+	rng := sim.NewRand(4004)
+	baseMS := int64(1_700_000_000_000)
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	// Spill a committed segment spanning multiple pages.
+	const committedN = 200
+	committed := make([]spilledIdemEntry, committedN)
+	for i := 0; i < committedN; i++ {
+		committed[i] = spilledIdemEntry{
+			Key:         makeRandomDigest(rng),
+			RunID:       rng.NewULID(uint64(baseMS + int64(i))),
+			ExpiresAtMS: baseMS + 24*3600*1000,
+			IsTombstone: i%3 == 0,
+		}
+	}
+	if err := store.SpillIdem(committed); err != nil {
+		t.Fatalf("SpillIdem(committed): %v", err)
+	}
+
+	// Create leftover .tmp orphans (both synced and unsynced) simulating an
+	// abrupt crash mid-spill before Rename.
+	for _, orphanName := range []string{"aux-idem-00000002.tmp", "aux-claim-00000003.tmp"} {
+		f, err := simFS.Open(orphanName)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", orphanName, err)
+		}
+		var junk [4096]byte
+		junk[0] = 0xAB
+		if _, err := f.Pwrite(junk[:], 0); err != nil {
+			t.Fatalf("Pwrite(%s): %v", orphanName, err)
+		}
+		if err := f.Fdatasync(); err != nil {
+			t.Fatalf("Fdatasync(%s): %v", orphanName, err)
+		}
+		_ = f.Close()
+	}
+	if err := simFS.SyncDir(); err != nil {
+		t.Fatalf("SyncDir(orphans): %v", err)
+	}
+
+	// Also inject a Fdatasync error on a spill so the write fails mid-flight,
+	// exercising both error cleanup and PowerLossReorderSubset recovery.
+	simFS.InjectSyncError(sim.ErrInjectedIO, 1)
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: makeRandomDigest(rng), RunID: rng.NewULID(uint64(baseMS + 999)), ExpiresAtMS: baseMS + 24*3600*1000},
+	}); err == nil {
+		t.Fatalf("expected SpillIdem to fail under injected Fdatasync error")
+	}
+
+	// Simulate abrupt power loss with write/rename reordering.
+	simFS.Crash(sim.PowerLossReorderSubset)
+
+	reopened, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore after Crash: %v", err)
+	}
+
+	// Verify zero .tmp orphans remain.
+	names, err := simFS.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, n := range names {
+		if strings.HasSuffix(n, ".tmp") {
+			t.Fatalf("orphan .tmp file survived reopen: %s", n)
+		}
+	}
+
+	// Verify all committed entries survived intact.
+	for i, want := range committed {
+		got, ok, err := reopened.LookupIdem(want.Key, baseMS)
+		if err != nil || !ok || got != want {
+			t.Fatalf("post-crash LookupIdem[%d] = (%+v, %v, %v), want %+v", i, got, ok, err, want)
+		}
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close: %v", err)
+	}
+
+	// --- Bit-rot detection: header corruption fails closed with ErrCorruptAuxSpill ---
+	segName := auxSpillSegFileName(auxSpillKindIdem, 1, false)
+	simFS.InjectBitRot(segName, 16, 0x01) // flip bit in header EntryCount
+	if _, err := openAuxSpillStore(simFS, clock); !errors.Is(err, ErrCorruptAuxSpill) {
+		t.Fatalf("header bit-rot open err = %v, want ErrCorruptAuxSpill", err)
+	}
+	simFS.ClearBitRot(segName)
+
+	// --- Bit-rot detection: data page corruption fails closed with ErrCorruptAuxSpill ---
+	simFS.InjectBitRot(segName, auxSpillPageSize+200, 0x80) // flip bit inside Page 1 data
+	if _, err := openAuxSpillStore(simFS, clock); !errors.Is(err, ErrCorruptAuxSpill) {
+		t.Fatalf("data page bit-rot open err = %v, want ErrCorruptAuxSpill", err)
+	}
+	simFS.ClearBitRot(segName)
+
+	// After clearing bit-rot, reopen succeeds cleanly.
+	clean, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("reopen after ClearBitRot: %v", err)
+	}
+	if err := clean.Close(); err != nil {
+		t.Fatalf("clean.Close: %v", err)
+	}
+	if open := simFS.Stats().OpenHandles; open != 0 {
+		t.Fatalf("OpenHandles after clean.Close = %d, want 0", open)
+	}
+}
+
+func TestAuxSpillConcurrentRace(t *testing.T) {
+	rng := sim.NewRand(5005)
+	baseMS := int64(1_700_000_000_000)
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	// Pre-generate shared keys for concurrent spill/lookup/prune contention.
+	const numKeys = 512
+	idemKeys := make([][16]byte, numKeys)
+	claimKeys := make([][16]byte, numKeys)
+	for i := 0; i < numKeys; i++ {
+		idemKeys[i] = makeRandomDigest(rng)
+		claimKeys[i] = makeRandomDigest(rng)
+	}
+
+	// Seed initial segments so readers hit disk immediately.
+	seedIdem := make([]spilledIdemEntry, 100)
+	seedClaim := make([]spilledClaimEntry, 100)
+	for i := 0; i < 100; i++ {
+		seedIdem[i] = spilledIdemEntry{
+			Key:         idemKeys[i],
+			RunID:       rng.NewULID(uint64(baseMS + int64(i))),
+			ExpiresAtMS: baseMS + 10_000,
+		}
+		seedClaim[i] = spilledClaimEntry{
+			Key:         claimKeys[i],
+			Token:       uint64(i + 1),
+			ExpiresAtMS: baseMS + 10_000,
+		}
+	}
+	if err := store.SpillIdem(seedIdem); err != nil {
+		t.Fatalf("seed SpillIdem: %v", err)
+	}
+	if err := store.SpillClaims(seedClaim); err != nil {
+		t.Fatalf("seed SpillClaims: %v", err)
+	}
+
+	var nowAtomic atomic.Int64
+	nowAtomic.Store(baseMS)
+
+	errCh := make(chan error, 32)
+	reportErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	var wg sync.WaitGroup
+
+	// 2 Idem spillers (mix of short-TTL and long-TTL segments).
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			localRng := sim.NewRand(uint64(6000 + workerID))
+			for iter := 0; iter < 15; iter++ {
+				cur := nowAtomic.Load()
+				ttl := int64(500)
+				if iter%2 == 0 {
+					ttl = 100_000
+				}
+				batch := make([]spilledIdemEntry, 60)
+				for i := range batch {
+					idx := localRng.IntN(numKeys)
+					batch[i] = spilledIdemEntry{
+						Key:         idemKeys[idx],
+						RunID:       localRng.NewULID(uint64(cur + int64(i))),
+						ExpiresAtMS: cur + ttl,
+						IsTombstone: iter%3 == 0,
+					}
+				}
+				if err := store.SpillIdem(batch); err != nil {
+					reportErr(fmt.Errorf("SpillIdem worker %d iter %d: %w", workerID, iter, err))
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 1 Claim spiller.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		localRng := sim.NewRand(7000)
+		for iter := 0; iter < 15; iter++ {
+			cur := nowAtomic.Load()
+			ttl := int64(500)
+			if iter%2 == 0 {
+				ttl = 100_000
+			}
+			batch := make([]spilledClaimEntry, 60)
+			for i := range batch {
+				idx := localRng.IntN(numKeys)
+				batch[i] = spilledClaimEntry{
+					Key:         claimKeys[idx],
+					Token:       uint64(iter*100 + i + 1),
+					ExpiresAtMS: cur + ttl,
+					IsReleased:  iter%4 == 0,
+				}
+			}
+			if err := store.SpillClaims(batch); err != nil {
+				reportErr(fmt.Errorf("SpillClaims iter %d: %w", iter, err))
+				return
+			}
+		}
+	}()
+
+	// 4 concurrent readers exercising LookupIdem, LookupClaim, and Stats.
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(readerID int) {
+			defer wg.Done()
+			localRng := sim.NewRand(uint64(8000 + readerID))
+			for iter := 0; iter < 400; iter++ {
+				cur := nowAtomic.Load()
+				k := idemKeys[localRng.IntN(numKeys)]
+				if _, _, err := store.LookupIdem(k, cur); err != nil {
+					reportErr(fmt.Errorf("LookupIdem reader %d: %w", readerID, err))
+					return
+				}
+				ck := claimKeys[localRng.IntN(numKeys)]
+				if _, _, err := store.LookupClaim(ck, cur); err != nil {
+					reportErr(fmt.Errorf("LookupClaim reader %d: %w", readerID, err))
+					return
+				}
+				if iter%25 == 0 {
+					_ = store.Stats()
+				}
+			}
+		}(r)
+	}
+
+	// 1 concurrent pruner advancing virtual time and deleting expired segments.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for iter := 0; iter < 30; iter++ {
+			cur := nowAtomic.Add(200)
+			if _, err := store.PruneExpired(cur); err != nil {
+				reportErr(fmt.Errorf("PruneExpired iter %d: %w", iter, err))
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent error: %v", err)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Idempotent second Close.
+	if err := store.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if open := simFS.Stats().OpenHandles; open != 0 {
+		t.Fatalf("OpenHandles after concurrent test Close = %d, want 0", open)
+	}
+}
+
+func TestAuxSpillOSFileStore(t *testing.T) {
+	dir := t.TempDir()
+	osFS, err := sys.NewOSFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewOSFileStore: %v", err)
+	}
+	clock := sys.NewRealClock()
+	store, err := openAuxSpillStore(osFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore(OSFileStore): %v", err)
+	}
+
+	rng := sim.NewRand(9009)
+	nowMS := clock.NowMS()
+	k := makeRandomDigest(rng)
+	ck := makeRandomDigest(rng)
+	runID := rng.NewULID(uint64(nowMS))
+
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: k, RunID: runID, ExpiresAtMS: nowMS + 60_000, IsTombstone: true},
+	}); err != nil {
+		t.Fatalf("SpillIdem: %v", err)
+	}
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: ck, Token: 777, ExpiresAtMS: nowMS + 60_000, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := openAuxSpillStore(osFS, clock)
+	if err != nil {
+		t.Fatalf("reopen(OSFileStore): %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	gotI, ok, err := reopened.LookupIdem(k, nowMS)
+	if err != nil || !ok || !gotI.IsTombstone || gotI.RunID != runID {
+		t.Fatalf("LookupIdem = (%+v, %v, %v), want tombstone", gotI, ok, err)
+	}
+	gotC, ok, err := reopened.LookupClaim(ck, nowMS)
+	if err != nil || !ok || gotC.Token != 777 {
+		t.Fatalf("LookupClaim = (%+v, %v, %v), want token 777", gotC, ok, err)
+	}
+
+	removed, err := reopened.PruneExpired(nowMS + 120_000)
+	if err != nil || removed != 2 {
+		t.Fatalf("PruneExpired = (%d, %v), want (2, nil)", removed, err)
+	}
+}
+
+type blockingPreadFS struct {
+	sys.FileStore
+	onPread func()
+}
+
+func (b *blockingPreadFS) Open(name string) (sys.File, error) {
+	f, err := b.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingPreadFile{File: f, onPread: b.onPread}, nil
+}
+
+type blockingPreadFile struct {
+	sys.File
+	onPread func()
+}
+
+func (f *blockingPreadFile) Pread(p []byte, off int64) (int, error) {
+	if f.onPread != nil {
+		f.onPread()
+	}
+	return f.File.Pread(p, off)
+}
+
+func TestAuxSpillPruneWaitsForActiveReaderAndClosedErrors(t *testing.T) {
+	rng := sim.NewRand(9100)
+	baseMS := int64(1_700_000_000_000)
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	inPread := make(chan struct{})
+	releasePread := make(chan struct{})
+	var armed atomic.Bool
+	wrappedFS := &blockingPreadFS{
+		FileStore: simFS,
+		onPread: func() {
+			if armed.CompareAndSwap(true, false) {
+				close(inPread)
+				<-releasePread
+			}
+		},
+	}
+
+	store, err := openAuxSpillStore(wrappedFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	k := makeRandomDigest(rng)
+	runID := rng.NewULID(uint64(baseMS))
+	if err := store.SpillIdem([]spilledIdemEntry{
+		{Key: k, RunID: runID, ExpiresAtMS: baseMS + 1000},
+	}); err != nil {
+		t.Fatalf("SpillIdem: %v", err)
+	}
+
+	// Pause a LookupIdem mid-Pread and start PruneExpired concurrently.
+	armed.Store(true)
+	lookupDone := make(chan error, 1)
+	go func() {
+		got, ok, err := store.LookupIdem(k, baseMS)
+		if err != nil {
+			lookupDone <- err
+			return
+		}
+		if !ok || got.RunID != runID {
+			lookupDone <- fmt.Errorf("unexpected lookup result (%+v, %v)", got, ok)
+			return
+		}
+		lookupDone <- nil
+	}()
+
+	<-inPread
+
+	pruneDone := make(chan int, 1)
+	pruneErr := make(chan error, 1)
+	go func() {
+		n, err := store.PruneExpired(baseMS + 2000)
+		pruneDone <- n
+		pruneErr <- err
+	}()
+
+	// PruneExpired must block until the active reader unpins.
+	select {
+	case <-pruneDone:
+		t.Fatalf("PruneExpired completed before active Pread reader released")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(releasePread)
+
+	if err := <-lookupDone; err != nil {
+		t.Fatalf("blocked LookupIdem failed: %v", err)
+	}
+	if n, err := <-pruneDone, <-pruneErr; err != nil || n != 1 {
+		t.Fatalf("PruneExpired = (%d, %v), want (1, nil)", n, err)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := store.SpillIdem([]spilledIdemEntry{{Key: k, RunID: runID, ExpiresAtMS: baseMS + 5000}}); !errors.Is(err, ErrAuxSpillClosed) {
+		t.Fatalf("SpillIdem after Close = %v, want ErrAuxSpillClosed", err)
+	}
+	if _, _, err := store.LookupIdem(k, baseMS); !errors.Is(err, ErrAuxSpillClosed) {
+		t.Fatalf("LookupIdem after Close = %v, want ErrAuxSpillClosed", err)
+	}
+	if _, _, err := store.LookupClaim(k, baseMS); !errors.Is(err, ErrAuxSpillClosed) {
+		t.Fatalf("LookupClaim after Close = %v, want ErrAuxSpillClosed", err)
+	}
+	if _, err := store.PruneExpired(baseMS); !errors.Is(err, ErrAuxSpillClosed) {
+		t.Fatalf("PruneExpired after Close = %v, want ErrAuxSpillClosed", err)
+	}
+	if open := simFS.Stats().OpenHandles; open != 0 {
+		t.Fatalf("OpenHandles = %d, want 0", open)
+	}
+}
+
+func TestAuxSpillCompactsAndBoundsSegmentCount(t *testing.T) {
+	rng := sim.NewRand(6006)
+	baseMS := int64(1_700_000_000_000)
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	// Simulate 96 spills across 24 hours (4 spills per hour), including live->tombstone
+	// upgrades for idem keys and active->released upgrades for claims.
+	type wantIdem struct {
+		key  [16]byte
+		ent  spilledIdemEntry
+		tomb bool
+	}
+	var idemChecks []wantIdem
+	var releasedClaimKey [16]byte
+	var activeClaimKey [16]byte
+	var activeClaimToken uint64
+
+	for wave := 0; wave < 96; wave++ {
+		expMS := baseMS + int64(wave/4+1)*auxSpillHourBucketMS + int64(wave%4)*60_000
+		batchIdem := make([]spilledIdemEntry, 20)
+		batchClaim := make([]spilledClaimEntry, 10)
+		for i := 0; i < 20; i++ {
+			k := makeRandomDigest(rng)
+			rid := rng.NewULID(uint64(baseMS + int64(wave*100+i)))
+			ent := spilledIdemEntry{Key: k, RunID: rid, ExpiresAtMS: expMS, IsTombstone: i%2 == 0}
+			batchIdem[i] = ent
+			if i == 0 {
+				idemChecks = append(idemChecks, wantIdem{key: k, ent: ent, tomb: ent.IsTombstone})
+			}
+		}
+		// Upgrade an earlier live key from wave-1 into a tombstone in wave.
+		if wave > 0 && wave%4 == 3 {
+			prev := &idemChecks[len(idemChecks)-2]
+			prev.ent.IsTombstone = true
+			prev.tomb = true
+			batchIdem = append(batchIdem, prev.ent)
+		}
+		for i := 0; i < 10; i++ {
+			k := makeRandomDigest(rng)
+			tok := uint64(wave*100 + i + 1)
+			batchClaim[i] = spilledClaimEntry{Key: k, Token: tok, ExpiresAtMS: expMS}
+			if wave == 10 && i == 0 {
+				releasedClaimKey = k
+			}
+			if wave == 40 && i == 0 {
+				activeClaimKey = k
+				activeClaimToken = tok
+			}
+		}
+		if wave == 12 {
+			batchClaim = append(batchClaim, spilledClaimEntry{
+				Key:         releasedClaimKey,
+				Token:       1001,
+				ExpiresAtMS: expMS,
+				IsReleased:  true,
+			})
+		}
+
+		if err := store.SpillIdem(batchIdem); err != nil {
+			t.Fatalf("SpillIdem wave %d: %v", wave, err)
+		}
+		if err := store.SpillClaims(batchClaim); err != nil {
+			t.Fatalf("SpillClaims wave %d: %v", wave, err)
+		}
+		st := store.Stats()
+		if st.IdemSegments > auxSpillMaxSegments {
+			t.Fatalf("wave %d: IdemSegments = %d > cap %d", wave, st.IdemSegments, auxSpillMaxSegments)
+		}
+		if st.ClaimSegments > auxSpillMaxSegments {
+			t.Fatalf("wave %d: ClaimSegments = %d > cap %d", wave, st.ClaimSegments, auxSpillMaxSegments)
+		}
+	}
+
+	// Verify combined false-positive rate across all bounded segments is tiny (< 3%)
+	// with 16-bit/entry Bloom filters.
+	beforeReads := store.Stats().DiskReads
+	const unknownProbes = 2000
+	for i := 0; i < unknownProbes; i++ {
+		k := makeRandomDigest(rng)
+		if _, found, err := store.LookupIdem(k, baseMS); err != nil || found {
+			t.Fatalf("unknown probe %d: found=%v err=%v", i, found, err)
+		}
+	}
+	fpReads := store.Stats().DiskReads - beforeReads
+	if fpReads > unknownProbes*3/100 {
+		t.Fatalf("combined Bloom FPR across %d segments too high: %d/%d disk reads (>3%%)",
+			store.Stats().IdemSegments, fpReads, unknownProbes)
+	}
+
+	// Verify all tracked keys resolve accurately including tombstone & release overrides,
+	// both before and after simulated power loss + reopen.
+	verifyLookups := func(st *auxSpillStore) {
+		t.Helper()
+		for i, wc := range idemChecks {
+			got, ok, err := st.LookupIdem(wc.key, baseMS)
+			if err != nil || !ok {
+				t.Fatalf("LookupIdem[%d]: ok=%v err=%v", i, ok, err)
+			}
+			if got.RunID != wc.ent.RunID || got.IsTombstone != wc.tomb {
+				t.Fatalf("LookupIdem[%d]: got %+v, want RunID=%s IsTombstone=%v", i, got, wc.ent.RunID, wc.tomb)
+			}
+		}
+		if _, ok, err := st.LookupClaim(releasedClaimKey, baseMS); err != nil || ok {
+			t.Fatalf("released claim should not be active: ok=%v err=%v", ok, err)
+		}
+		gotCl, ok, err := st.LookupClaim(activeClaimKey, baseMS)
+		if err != nil || !ok || gotCl.Token != activeClaimToken {
+			t.Fatalf("active claim lookup: got=(%+v, %v, %v), want token=%d", gotCl, ok, err, activeClaimToken)
+		}
+	}
+
+	verifyLookups(store)
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	simFS.Crash(sim.PowerLossReorderSubset)
+	store2, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("reopen openAuxSpillStore: %v", err)
+	}
+	defer func() { _ = store2.Close() }()
+
+	if st := store2.Stats(); st.IdemSegments > auxSpillMaxSegments || st.ClaimSegments > auxSpillMaxSegments {
+		t.Fatalf("reopened segment counts exceed cap: %+v", st)
+	}
+	verifyLookups(store2)
+}
+

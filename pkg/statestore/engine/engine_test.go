@@ -2957,12 +2957,16 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 	if ex, _ := eng.Exists(ctx, r2); ex {
 		t.Fatalf("Exists(r2) = true, want false")
 	}
-	// New key "K2" and direct RunID r1 must ALSO return ErrIdentifierTombstone.
+	// New key "K2" must ALSO return ErrIdentifierTombstone, while recreating r1
+	// with a brand-new key "K3" is allowed (Redis & sim.Oracle parity).
 	if _, err := eng.Create(ctx, makeCS(makeID(), "K2")); !errors.Is(err, state.ErrIdentifierTombstone) {
 		t.Fatalf("Create(K2) after Delete+6m err = %v, want ErrIdentifierTombstone", err)
 	}
-	if _, err := eng.Create(ctx, makeCS(r1, "K3")); !errors.Is(err, state.ErrIdentifierTombstone) {
-		t.Fatalf("Create(r1 direct) after Delete+6m err = %v, want ErrIdentifierTombstone", err)
+	if _, err := eng.Create(ctx, makeCS(r1, "K3")); err != nil {
+		t.Fatalf("Create(r1, K3) after Delete+6m err = %v, want nil", err)
+	}
+	if err := eng.Delete(ctx, r1); err != nil {
+		t.Fatalf("Delete recreated r1: %v", err)
 	}
 
 	// 2. Chained Migrate key changes (A -> B -> C) -> Delete -> +6m -> all 3 tombstoned.
@@ -4374,4 +4378,349 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestEngineSaveStepAndConsumePauseNoUAFUnderPoison verifies Bug #6:
+// concurrent identical SaveStep / ConsumePause retries racing with Delete
+// (which immediately frees & 0xDEADBEEF-poisons off-heap slab chunks) NEVER
+// read freed slab memory after sp.mu.Unlock() and NEVER return a false
+// ErrDuplicateResponse or DidConsume==false on identical payload retries.
+func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
+	ctx := context.Background()
+	rng := sim.NewRand(6006)
+	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	eng, err := New(
+		WithClock(clock),
+		WithArenaBytes(32<<20),
+		WithMaxRuns(16384),
+		WithTombstoneTTL(time.Second),
+		WithPoisonOnFree(true),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
+	evt := []json.RawMessage{json.RawMessage(`{"name":"uaf/poison"}`)}
+
+	// Exercise both inline steps (inside HeadChunk) and external steps (> 4 KiB).
+	payloads := [][]byte{
+		[]byte(`{"step":"inline-payload","v":1234567890}`),
+		bytes.Repeat([]byte("x"), 6000),
+	}
+	payloads[1][0], payloads[1][len(payloads[1])-1] = '"', '"'
+
+	const rounds = 60
+	for r := 0; r < rounds; r++ {
+		payload := payloads[r%len(payloads)]
+		id := statev2.ID{
+			RunID:      rng.NewULID(uint64(clock.NowMS())),
+			FunctionID: fn,
+			Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
+		}
+		if _, err := eng.Create(ctx, statev2.CreateState{
+			Metadata: statev2.Metadata{
+				ID:     id,
+				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
+			},
+			Events: evt,
+		}); err != nil {
+			t.Fatalf("round %d Create: %v", r, err)
+		}
+		if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+			t.Fatalf("round %d seed SaveStep: %v", r, err)
+		}
+		pause := state.Pause{
+			Identifier: state.PauseIdentifier{
+				RunID:      id.RunID,
+				FunctionID: id.FunctionID,
+				AccountID:  acct,
+			},
+			WorkspaceID: env,
+			DataKey:     "s1",
+		}
+
+		startCh := make(chan struct{})
+		var (
+			wg      sync.WaitGroup
+			errMu   sync.Mutex
+			failErr error
+		)
+		setErr := func(err error) {
+			errMu.Lock()
+			if failErr == nil {
+				failErr = err
+			}
+			errMu.Unlock()
+		}
+
+		// 6 concurrent workers hammer identical SaveStep + ConsumePause retries.
+		for w := 0; w < 6; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				for i := 0; i < 40; i++ {
+					if (w+i)%2 == 0 {
+						_, err := eng.SaveStep(ctx, id, "s1", payload)
+						if errors.Is(err, statev2.ErrDuplicateResponse) {
+							setErr(fmt.Errorf("round %d: false ErrDuplicateResponse on identical SaveStep (UAF poison read!)", r))
+							return
+						}
+						if err != nil && !errors.Is(err, statev2.ErrIdempotentResponse) && !statev2.IsRunNotFound(err) {
+							setErr(fmt.Errorf("round %d SaveStep: %w", r, err))
+							return
+						}
+					} else {
+						res, err := eng.ConsumePause(ctx, pause, state.ConsumePauseOpts{Data: payload})
+						if err == nil && !res.DidConsume {
+							setErr(fmt.Errorf("round %d: false DidConsume=false on identical ConsumePause (UAF poison read!)", r))
+							return
+						}
+						if err != nil && !statev2.IsRunNotFound(err) {
+							setErr(fmt.Errorf("round %d ConsumePause: %w", r, err))
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		// Deleter frees & poisons off-heap chunks while retries are actively in flight.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if err := eng.Delete(ctx, id); err != nil {
+				setErr(fmt.Errorf("round %d Delete: %w", r, err))
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		if failErr != nil {
+			t.Fatal(failErr)
+		}
+		clock.Advance(2 * time.Second)
+	}
+
+	if err := sim.VerifyConservation(eng); err != nil {
+		t.Fatalf("VerifyConservation: %v", err)
+	}
+}
+
+// TestEngineEmptyKeyDeleteUsesSingleIdemSlot verifies empty-key runs use
+// implicitIdemKey(acct, fn, runID) so Create + Delete flips the single slot
+// in-place (LiveEntries == 1, NOT 2), blocks empty-key recreation with
+// ErrIdentifierTombstone, and allows recreation with a brand-new explicit key
+// (Redis & sim.Oracle parity).
+func TestEngineEmptyKeyDeleteUsesSingleIdemSlot(t *testing.T) {
+	ctx := context.Background()
+	rng := sim.NewRand(8001)
+	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	id := statev2.ID{
+		RunID:      rng.NewULID(uint64(clock.NowMS())),
+		FunctionID: rng.NewUUID(),
+		Tenant:     statev2.Tenant{AppID: rng.NewUUID(), EnvID: rng.NewUUID(), AccountID: rng.NewUUID()},
+	}
+	if _, err := eng.Create(ctx, statev2.CreateState{
+		Metadata: statev2.Metadata{
+			ID:     id,
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
+		},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"empty-key-1slot"}`)},
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if got := eng.IdemStats().LiveEntries; got != 1 {
+		t.Fatalf("IdemStats().LiveEntries after Create = %d, want 1", got)
+	}
+	// Duplicate Create with empty key sees live entry -> ErrIdentifierExists.
+	if _, err := eng.Create(ctx, statev2.CreateState{
+		Metadata: statev2.Metadata{
+			ID:     id,
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
+		},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"dup"}`)},
+	}); !errors.Is(err, state.ErrIdentifierExists) {
+		t.Fatalf("dup Create = %v, want ErrIdentifierExists", err)
+	}
+
+	// Delete flips the EXACT same slot in-place: LiveEntries MUST remain 1 (NOT 2)!
+	if err := eng.Delete(ctx, id); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got := eng.IdemStats().LiveEntries; got != 1 {
+		t.Fatalf("IdemStats().LiveEntries after empty-key Delete = %d, want 1 (allocated 2 slots!)", got)
+	}
+
+	// Recreating same RunID with empty key MUST return ErrIdentifierTombstone.
+	if _, err := eng.Create(ctx, statev2.CreateState{
+		Metadata: statev2.Metadata{
+			ID:     id,
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
+		},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"resurrect-empty"}`)},
+	}); !errors.Is(err, state.ErrIdentifierTombstone) {
+		t.Fatalf("Create(r1, '') after empty-key Delete = %v, want ErrIdentifierTombstone", err)
+	}
+
+	// Recreating same RunID with a brand-new explicit key is ALLOWED (Redis & Oracle parity).
+	if _, err := eng.Create(ctx, statev2.CreateState{
+		Metadata: statev2.Metadata{
+			ID:     id,
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K2"}),
+		},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"recreate-new-key"}`)},
+	}); err != nil {
+		t.Fatalf("Create(r1, K2) after empty-key Delete = %v, want nil", err)
+	}
+}
+
+// TestEngineWithAuxMaxEntriesAndDeleteFailClosed verifies Bug #8b/c:
+// WithAuxMaxEntries configures idemStore and claimStore capacity independently
+// of WithMaxRuns, and Delete fails closed with ErrIdemFull BEFORE mutating
+// RunIndex when a target tombstone stripe is full of unexpired entries.
+func TestEngineWithAuxMaxEntriesAndDeleteFailClosed(t *testing.T) {
+	ctx := context.Background()
+	rng := sim.NewRand(8002)
+	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	eng, err := New(
+		WithClock(clock),
+		WithArenaBytes(16<<20),
+		WithMaxRuns(1024),
+		WithAuxMaxEntries(4096),
+		WithPoisonOnFree(true),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	if eng.IdemStats().Capacity != eng.ClaimStats().Capacity {
+		t.Fatalf("WithAuxMaxEntries mismatch: idem=%d claim=%d", eng.IdemStats().Capacity, eng.ClaimStats().Capacity)
+	}
+	if eng.IdemStats().Capacity >= int64(defaultAuxMaxEntries) {
+		t.Fatalf("WithAuxMaxEntries(4096) did not reduce capacity below default: got %d", eng.IdemStats().Capacity)
+	}
+
+	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
+
+	// Install a migrated-only run with explicit key "mig-full-key" (not yet in idemStore).
+	targetID := statev2.ID{
+		RunID:      rng.NewULID(uint64(clock.NowMS())),
+		FunctionID: fn,
+		Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
+	}
+	targetKey := "mig-full-key"
+	if err := eng.Migrate(ctx, statev2.MigrateState{
+		Metadata: statev2.Metadata{
+			ID:     targetID,
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: targetKey}),
+		},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"atomic-del"}`)},
+	}); err != nil {
+		t.Fatalf("Migrate target: %v", err)
+	}
+
+	// Fill targetKey's idem stripe completely with unexpired entries.
+	targetStripeIdx := auxStripeIndex(explicitIdemKey(acct, targetKey))
+	st := &eng.idem.stripes[targetStripeIdx]
+	st.mu.Lock()
+	for int(st.liveCount.Load()) < len(st.slots) {
+		k := explicitIdemKey(acct, fmt.Sprintf("fill-%d", st.liveCount.Load()))
+		k[8] = byte(targetStripeIdx)
+		k[9] = byte(targetStripeIdx >> 8)
+		if _, err := st.tryPutLocked(k, rng.NewULID(uint64(clock.NowMS())), false, clock.NowMS()); err != nil {
+			st.mu.Unlock()
+			t.Fatalf("fill stripe: %v", err)
+		}
+	}
+	st.mu.Unlock()
+
+	// Delete MUST fail closed with ErrIdemFull WITHOUT deleting the live run!
+	if err := eng.Delete(ctx, targetID); !errors.Is(err, ErrIdemFull) {
+		t.Fatalf("Delete on full target stripe = %v, want ErrIdemFull", err)
+	}
+	ex, err := eng.Exists(ctx, targetID)
+	if err != nil || !ex {
+		t.Fatalf("run was half-deleted despite ErrIdemFull: exists=%v err=%v", ex, err)
+	}
+}
+
+// TestEngineConcurrentMigrateDeleteMarkerConsistency verifies concurrent
+// Migrate and Delete on the same RunID remain race-free and keep RunIndex and
+// idempotency state mutually consistent.
+func TestEngineConcurrentMigrateDeleteMarkerConsistency(t *testing.T) {
+	ctx := context.Background()
+	rng := sim.NewRand(8003)
+	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	id := statev2.ID{
+		RunID:      rng.NewULID(uint64(clock.NowMS())),
+		FunctionID: rng.NewUUID(),
+		Tenant:     statev2.Tenant{AppID: rng.NewUUID(), EnvID: rng.NewUUID(), AccountID: rng.NewUUID()},
+	}
+
+	for round := 0; round < 50; round++ {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for w := 0; w < 4; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 20; i++ {
+					if (w+i)%2 == 0 {
+						_ = eng.Migrate(ctx, statev2.MigrateState{
+							Metadata: statev2.Metadata{
+								ID: id,
+								Config: *statev2.InitConfig(&statev2.Config{
+									FunctionVersion: 1,
+									Idempotency:     fmt.Sprintf("k-%d-%d-%d", round, w, i),
+								}),
+							},
+							Events: []json.RawMessage{json.RawMessage(`{"name":"mig"}`)},
+						})
+					} else {
+						_ = eng.Delete(ctx, id)
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		ex, err := eng.Exists(ctx, id)
+		if err != nil {
+			t.Fatalf("round %d Exists: %v", round, err)
+		}
+		if ex {
+			if _, err := eng.LoadMetadata(ctx, id); err != nil {
+				t.Fatalf("round %d LoadMetadata on live run failed: %v", round, err)
+			}
+		} else {
+			if _, err := eng.LoadMetadata(ctx, id); !statev2.IsRunNotFound(err) {
+				t.Fatalf("round %d LoadMetadata on deleted run = %v, want ErrRunNotFound", round, err)
+			}
+		}
+	}
 }

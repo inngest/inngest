@@ -36,11 +36,14 @@ const (
 	maxAutoStepChunkClass = 3
 
 	// Header flags stored in hotRunHeader.Flags.
-	hdrFlagHasAI          uint16 = 1 << 0
-	hdrFlagForceStepPlan  uint16 = 1 << 1
-	hdrFlagStartedAtSet   uint16 = 1 << 2
-	hdrFlagScheduledAtSet uint16 = 1 << 3
-	hdrFlagMigrated       uint16 = 1 << 4
+	hdrFlagHasAI             uint16 = 1 << 0
+	hdrFlagForceStepPlan     uint16 = 1 << 1
+	hdrFlagStartedAtSet      uint16 = 1 << 2
+	hdrFlagScheduledAtSet    uint16 = 1 << 3
+	hdrFlagMigrated          uint16 = 1 << 4
+	hdrFlagColdDelta         uint16 = 1 << 5
+	hdrFlagColdHasStepInputs uint16 = 1 << 6
+	hdrFlagHasLiveIdem       uint16 = 1 << 7
 
 	// Common 16-byte header for linked slab chunks:
 	//   [nextHandle:8][usedBytes:4][meta:4]
@@ -70,9 +73,10 @@ const (
 	auxBitOriginalRunID uint16 = 1 << 4
 	auxBitPriority      uint16 = 1 << 5
 	auxBitConcurrency   uint16 = 1 << 6
-	auxBitContext       uint16 = 1 << 7
-	auxBitSemaphores    uint16 = 1 << 8
-	auxBitPrevIdemKeys  uint16 = 1 << 9
+	auxBitContext         uint16 = 1 << 7
+	auxBitSemaphores      uint16 = 1 << 8
+	auxBitPrevIdemKeys    uint16 = 1 << 9
+	auxBitIdemExpiresAtMS uint16 = 1 << 10
 )
 
 var (
@@ -303,61 +307,6 @@ func writeBlobChain(alloc *SlabAllocator, data []byte, hint uint32) (SlabHandle,
 		prevChunk = chunk
 	}
 	return head, nil
-}
-
-// rewriteBlobChainInPlace overwrites an existing blob chain with strictly
-// smaller-or-equal data without allocating any new slabs, freeing any trailing
-// chunks that are no longer needed. Returns ErrCorruptFrame if the existing
-// chain is shorter than data or corrupt.
-func rewriteBlobChainInPlace(alloc *SlabAllocator, head SlabHandle, data []byte, hint uint32) error {
-	if len(data) == 0 {
-		freeChunkChain(alloc, head, hint)
-		return nil
-	}
-	if uint64(len(data)) > math.MaxUint32 {
-		return ErrChunkTooLarge
-	}
-	totalLen := uint32(len(data))
-	rem := data
-	cur := head
-	isFirst := true
-
-	for hops := 0; len(rem) > 0; hops++ {
-		if cur == InvalidHandle || hops >= maxChainHops {
-			return ErrCorruptFrame
-		}
-		chunk, err := alloc.SliceHint(cur, hint)
-		if err != nil {
-			return err
-		}
-		if len(chunk) < chunkHeaderSize {
-			return ErrCorruptFrame
-		}
-		next := SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
-		avail := len(chunk) - chunkHeaderSize
-		n := len(rem)
-		if n > avail {
-			n = avail
-		}
-		copy(chunk[chunkHeaderSize:chunkHeaderSize+n], rem[:n])
-		binary.LittleEndian.PutUint32(chunk[8:12], uint32(n))
-		if isFirst {
-			binary.LittleEndian.PutUint32(chunk[12:16], totalLen)
-			isFirst = false
-		} else {
-			binary.LittleEndian.PutUint32(chunk[12:16], 0)
-		}
-		rem = rem[n:]
-		if len(rem) == 0 {
-			binary.LittleEndian.PutUint64(chunk[0:8], 0)
-			if next != InvalidHandle {
-				freeChunkChain(alloc, next, hint)
-			}
-			return nil
-		}
-		cur = next
-	}
-	return nil
 }
 
 func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, error) {
@@ -1367,11 +1316,16 @@ func appendBytes32(b []byte, v []byte) ([]byte, error) {
 	return append(b, v...), nil
 }
 
-// encodeMetaAux encodes optional Config fields and any prior idempotency keys
-// preserved across Migrate overwrites into a compact binary slice.
+// encodeMetaAux encodes optional Config fields, any prior idempotency keys
+// preserved across Migrate overwrites, and the run's exact idempotency expiry
+// timestamp (when > 0) into a compact binary slice.
 // Idempotency is placed first so Delete can extract it in O(1) from chunk 0
 // without decoding Context or Semaphores when prevIdemKeys is empty.
-func encodeMetaAux(cfg *statev2.Config, prevIdemKeys []string) ([]byte, error) {
+func encodeMetaAux(cfg *statev2.Config, prevIdemKeys []string, idemExpiresAtMS int64) ([]byte, error) {
+	return encodeMetaAuxInto(nil, cfg, prevIdemKeys, idemExpiresAtMS)
+}
+
+func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, prevIdemKeys []string, idemExpiresAtMS int64) ([]byte, error) {
 	var bits uint16
 	if cfg.SpanID != "" {
 		bits |= auxBitSpanID
@@ -1406,12 +1360,18 @@ func encodeMetaAux(cfg *statev2.Config, prevIdemKeys []string) ([]byte, error) {
 		}
 		bits |= auxBitPrevIdemKeys
 	}
+	if idemExpiresAtMS > 0 {
+		bits |= auxBitIdemExpiresAtMS
+	}
 	if bits == 0 && cfg.Idempotency == "" {
 		return nil, nil
 	}
 
 	var err error
-	buf := make([]byte, 0, 64)
+	buf := dst[:0]
+	if cap(buf) == 0 {
+		buf = make([]byte, 0, 64)
+	}
 	buf = appendUint16(buf, bits)
 	if buf, err = appendString16(buf, cfg.Idempotency); err != nil {
 		return nil, err
@@ -1478,18 +1438,21 @@ func encodeMetaAux(cfg *statev2.Config, prevIdemKeys []string) ([]byte, error) {
 			}
 		}
 	}
+	if bits&auxBitIdemExpiresAtMS != 0 {
+		buf = appendUint64(buf, uint64(idemExpiresAtMS))
+	}
 	return buf, nil
 }
 
-// extractIdemAndPrevKeysFromMetaAux extracts Config.Idempotency and any
-// preserved PrevIdemKeys without unmarshaling JSON fields (Context, Semaphores,
-// CustomConcurrencyKeys).
-func extractIdemAndPrevKeysFromMetaAux(buf []byte) (string, []string, error) {
+// extractMetaAuxIdem extracts Config.Idempotency, any preserved PrevIdemKeys,
+// and the run's persisted IdemExpiresAtMS (0 if absent) without unmarshaling
+// JSON fields (Context, Semaphores, CustomConcurrencyKeys).
+func extractMetaAuxIdem(buf []byte) (string, []string, int64, error) {
 	if len(buf) == 0 {
-		return "", nil, nil
+		return "", nil, 0, nil
 	}
 	if len(buf) < 4 {
-		return "", nil, ErrCorruptFrame
+		return "", nil, 0, ErrCorruptFrame
 	}
 	le := binary.LittleEndian
 	off := 0
@@ -1499,98 +1462,122 @@ func extractIdemAndPrevKeysFromMetaAux(buf []byte) (string, []string, error) {
 	idemLen := int(le.Uint16(buf[off : off+2]))
 	off += 2
 	if idemLen > len(buf)-off {
-		return "", nil, ErrCorruptFrame
+		return "", nil, 0, ErrCorruptFrame
 	}
 	idem := string(buf[off : off+idemLen])
 	off += idemLen
 
-	if bits&auxBitPrevIdemKeys == 0 {
-		return idem, nil, nil
+	if bits&(auxBitPrevIdemKeys|auxBitIdemExpiresAtMS) == 0 {
+		return idem, nil, 0, nil
 	}
 
 	// Skip intervening optional fields by length without decoding JSON.
 	if bits&auxBitSpanID != 0 {
 		if len(buf)-off < 2 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		n := int(le.Uint16(buf[off : off+2]))
 		off += 2
 		if n > len(buf)-off {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		off += n
 	}
 	if bits&auxBitBatchID != 0 {
 		if len(buf)-off < 16 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		off += 16
 	}
 	if bits&auxBitEventIDs != 0 {
 		if len(buf)-off < 4 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		n := uint64(le.Uint32(buf[off : off+4]))
 		off += 4
 		if n*16 > uint64(len(buf)-off) {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		off += int(n * 16)
 	}
 	if bits&auxBitReplayID != 0 {
 		if len(buf)-off < 16 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		off += 16
 	}
 	if bits&auxBitOriginalRunID != 0 {
 		if len(buf)-off < 16 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		off += 16
 	}
 	if bits&auxBitPriority != 0 {
 		if len(buf)-off < 8 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
 		off += 8
 	}
 	for _, bit := range [3]uint16{auxBitConcurrency, auxBitContext, auxBitSemaphores} {
 		if bits&bit != 0 {
 			if len(buf)-off < 4 {
-				return "", nil, ErrCorruptFrame
+				return "", nil, 0, ErrCorruptFrame
 			}
 			n := uint64(le.Uint32(buf[off : off+4]))
 			off += 4
 			if n > uint64(len(buf)-off) {
-				return "", nil, ErrCorruptFrame
+				return "", nil, 0, ErrCorruptFrame
 			}
 			off += int(n)
 		}
 	}
 
-	if len(buf)-off < 2 {
-		return "", nil, ErrCorruptFrame
-	}
-	cnt := int(le.Uint16(buf[off : off+2]))
-	off += 2
-	if uint64(cnt)*2 > uint64(len(buf)-off) {
-		return "", nil, ErrCorruptFrame
-	}
-	prevKeys := make([]string, cnt)
-	for i := 0; i < cnt; i++ {
+	var prevKeys []string
+	if bits&auxBitPrevIdemKeys != 0 {
 		if len(buf)-off < 2 {
-			return "", nil, ErrCorruptFrame
+			return "", nil, 0, ErrCorruptFrame
 		}
-		kl := int(le.Uint16(buf[off : off+2]))
+		cnt := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if kl > len(buf)-off {
-			return "", nil, ErrCorruptFrame
+		if uint64(cnt)*2 > uint64(len(buf)-off) {
+			return "", nil, 0, ErrCorruptFrame
 		}
-		prevKeys[i] = string(buf[off : off+kl])
-		off += kl
+		prevKeys = make([]string, cnt)
+		for i := 0; i < cnt; i++ {
+			if len(buf)-off < 2 {
+				return "", nil, 0, ErrCorruptFrame
+			}
+			kl := int(le.Uint16(buf[off : off+2]))
+			off += 2
+			if kl > len(buf)-off {
+				return "", nil, 0, ErrCorruptFrame
+			}
+			prevKeys[i] = string(buf[off : off+kl])
+			off += kl
+		}
 	}
-	return idem, prevKeys, nil
+
+	var idemExpiresAtMS int64
+	if bits&auxBitIdemExpiresAtMS != 0 {
+		if len(buf)-off < 8 {
+			return "", nil, 0, ErrCorruptFrame
+		}
+		idemExpiresAtMS = int64(le.Uint64(buf[off : off+8]))
+	}
+	return idem, prevKeys, idemExpiresAtMS, nil
+}
+
+// extractIdemAndPrevKeysFromMetaAux extracts Config.Idempotency and any
+// preserved PrevIdemKeys without unmarshaling JSON fields (Context, Semaphores,
+// CustomConcurrencyKeys).
+func extractIdemAndPrevKeysFromMetaAux(buf []byte) (string, []string, error) {
+	idem, prevKeys, _, err := extractMetaAuxIdem(buf)
+	return idem, prevKeys, err
+}
+
+func extractIdemExpiresAtMSFromMetaAux(buf []byte) (int64, error) {
+	_, _, expMS, err := extractMetaAuxIdem(buf)
+	return expMS, err
 }
 
 func decodeMetaAux(buf []byte, cfg *statev2.Config) error {
@@ -1743,6 +1730,11 @@ func decodeMetaAux(buf []byte, cfg *statev2.Config) error {
 				return ErrCorruptFrame
 			}
 			off += kl
+		}
+	}
+	if bits&auxBitIdemExpiresAtMS != 0 {
+		if len(buf)-off < 8 {
+			return ErrCorruptFrame
 		}
 	}
 	return nil

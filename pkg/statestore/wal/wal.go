@@ -1,0 +1,2161 @@
+package wal
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/sys"
+)
+
+var (
+	// ErrWALHalted is latched on the first durability I/O error (Pwrite,
+	// Fdatasync, or SyncDir). Because Linux fsyncgate clears dirty page bits on
+	// a failed fdatasync, retrying fdatasync would return nil while silently
+	// losing data on crash; callers must close and reopen/recover from disk.
+	ErrWALHalted = errors.New("statestore/wal: halted after durability I/O error")
+	// ErrWALClosed is returned when operating on a closed WAL.
+	ErrWALClosed = errors.New("statestore/wal: closed")
+	// ErrNonMonotonicLSN is returned when a caller-assigned LSN is not strictly
+	// greater than the WAL's last assigned LSN.
+	ErrNonMonotonicLSN = errors.New("statestore/wal: non-monotonic LSN")
+	// ErrPrefixHashMismatch is returned when a caller-supplied PrefixHash does
+	// not match the expected per-shard hash chain.
+	ErrPrefixHashMismatch = errors.New("statestore/wal: prefix hash mismatch")
+	// ErrInvalidRecord is returned when a Record has invalid fields (e.g. Type == 0).
+	ErrInvalidRecord = errors.New("statestore/wal: invalid record")
+	// ErrCorruptSegment is returned when a durable segment header is corrupt.
+	ErrCorruptSegment = errors.New("statestore/wal: corrupt segment")
+	// ErrCorruptBatch is returned when a batch frame fails CRC32C, LZ4, or
+	// framing validation during replay or recovery of a durable segment.
+	ErrCorruptBatch = errors.New("statestore/wal: corrupt batch")
+)
+
+// Option configures a WAL instance.
+type Option func(*walConfig)
+
+type walConfig struct {
+	clock         sys.Clock
+	segmentBytes  int64
+	maxBatchBytes int
+	lz4Enabled    bool
+	walDelay      time.Duration
+}
+
+func defaultConfig() walConfig {
+	return walConfig{
+		clock:         nil, // resolved to sys.NewRealClock() in Open
+		segmentBytes:  DefaultSegmentBytes,
+		maxBatchBytes: DefaultMaxBatchBytes,
+		lz4Enabled:    true,
+		walDelay:      0,
+	}
+}
+
+// WithClock injects a sys.Clock (defaults to sys.NewRealClock()).
+func WithClock(c sys.Clock) Option {
+	return func(cfg *walConfig) {
+		if c != nil {
+			cfg.clock = c
+		}
+	}
+}
+
+// WithSegmentBytes sets the target byte size at which an active WAL segment
+// seals and rotates. Defaults to 64 MiB (DefaultSegmentBytes).
+func WithSegmentBytes(n int64) Option {
+	return func(cfg *walConfig) {
+		if n <= 0 {
+			cfg.segmentBytes = DefaultSegmentBytes
+			return
+		}
+		if n > maxSegmentBytes {
+			n = maxSegmentBytes
+		}
+		cfg.segmentBytes = n
+	}
+}
+
+// WithMaxBatchBytes sets the pending buffer threshold (in raw record bytes)
+// that triggers an immediate flush when T_wal > 0. Defaults to 256 KiB.
+func WithMaxBatchBytes(n int) Option {
+	return func(cfg *walConfig) {
+		if n <= 0 {
+			cfg.maxBatchBytes = DefaultMaxBatchBytes
+			return
+		}
+		if n > maxDecodableBatchRawBytes {
+			n = maxDecodableBatchRawBytes
+		}
+		cfg.maxBatchBytes = n
+	}
+}
+
+// WithLZ4 enables or disables LZ4 block compression of batch frames (default true).
+func WithLZ4(enabled bool) Option {
+	return func(cfg *walConfig) {
+		cfg.lz4Enabled = enabled
+	}
+}
+
+// WithWALDelay configures the initial T_wal group-commit delay.
+// Default 0 performs an immediate Fdatasync on every Append/AppendBatch.
+func WithWALDelay(d time.Duration) Option {
+	return func(cfg *walConfig) {
+		if d < 0 {
+			d = 0
+		}
+		cfg.walDelay = d
+	}
+}
+
+// WithStripes is retained as a backwards-compatible no-op option. The WAL
+// always writes to a single unified segment stream so global LSN prefix
+// durability, single-fsync group commit, and atomic reclamation are preserved.
+func WithStripes(int) Option {
+	return func(*walConfig) {}
+}
+
+// StagedAppend is returned by AppendStaged after atomically assigning an LSN
+// and staging the record in memory (without blocking on disk Fdatasync).
+// Call WaitDurable(sa) AFTER releasing caller shard/sprig locks.
+type StagedAppend struct {
+	LSN      uint64
+	done     <-chan struct{}
+	needWait bool
+}
+
+// Stats reports WAL operational and conservation metrics.
+type Stats struct {
+	Segments          int
+	SealedSegments    int
+	SealedMaxLSN      uint64
+	PinnedSegments    int64
+	DurableLSN        uint64
+	StagedLSN         uint64
+	OldestRetainedLSN uint64
+	PendingRecords    int
+	PendingBytes      int
+	BatchesWritten    int64
+	LZ4Batches        int64
+	RecordsWritten    int64
+	RawBytesWritten   int64
+	DiskBytesWritten  int64
+	ReclaimedSegments int64
+	Halted            bool
+}
+
+type segmentMeta struct {
+	id          uint64
+	name        string
+	file        sys.File // non-nil only for the active unsealed segment
+	sealed      bool
+	writeOff    int64 // active segment next write offset
+	dataEndOff  int64 // sealed segment end of batch frames (== footer offset)
+	fileSize    int64 // total file size in bytes
+	minLSN      uint64
+	maxLSN      uint64
+	recordCount uint32
+
+	// shardSpans is populated for active unsealed segments; sortedSpans is
+	// sorted ascending by ShardID for sealed segments.
+	shardSpans  map[uint32]*ShardSpan
+	sortedSpans []ShardSpan
+}
+
+func (s *segmentMeta) findSpan(shardID uint32) (ShardSpan, bool) {
+	if s.sealed {
+		idx := sort.Search(len(s.sortedSpans), func(i int) bool {
+			return s.sortedSpans[i].ShardID >= shardID
+		})
+		if idx < len(s.sortedSpans) && s.sortedSpans[idx].ShardID == shardID {
+			return s.sortedSpans[idx], true
+		}
+		return ShardSpan{}, false
+	}
+	sp, ok := s.shardSpans[shardID]
+	if !ok {
+		return ShardSpan{}, false
+	}
+	return *sp, true
+}
+
+// WAL is an LZ4-compressed, segmented, CRC32C-protected write-ahead log
+// backed exclusively by sys.FileStore and sys.Clock.
+const (
+	// walScratchMaxCap caps idle heap retained by reusable WAL staging and
+	// batch-encoding scratch buffers after flushing; oversized bursts (e.g. a
+	// 16 MiB step) are released immediately on flush instead of pinning heap.
+	walScratchMaxCap = 2 << 20
+	walPendingMaxCap = 4096
+)
+
+type WAL struct {
+	mu             sync.RWMutex
+	leaderCond     *sync.Cond
+	flushing       bool
+	inFlightMaxLSN uint64
+	closing        bool
+
+	fs            sys.FileStore
+	clock         sys.Clock
+	segmentBytes  int64
+	maxBatchBytes int
+	lz4Enabled    bool
+	walDelayNS    atomic.Int64
+
+	segments  []*segmentMeta
+	active    *segmentMeta
+	nextSegID uint64
+
+	durableLSN        uint64
+	durableLSNAtomic  atomic.Uint64
+	stagedLSN         uint64
+	oldestRetainedLSN uint64
+	durableShards     map[uint32]ShardState
+	stagedShards      map[uint32]ShardState
+
+	pending             []Record
+	pendingArena        []byte
+	pendingBytes        int
+	pendingDone         chan struct{}
+	pendingLeaderWaiter bool
+	firstPendingMono    time.Duration
+	recyclePending        []Record
+	recycleArena          []byte
+	encScratch            batchEncoderScratch
+
+	flushTimer sys.Timer
+	timerGen   uint64
+
+	pinnedSegments    int64
+	batchesWritten    int64
+	lz4Batches        int64
+	recordsWritten    int64
+	rawBytesWritten   int64
+	diskBytesWritten  int64
+	reclaimedSegments int64
+
+	halted       bool
+	haltedAtomic atomic.Bool
+	haltErr      error
+	closed       bool
+}
+
+type segFileInfo struct {
+	id   uint64
+	name string
+}
+
+// Open opens or recovers a WAL stored in fs.
+//
+// Sealed segments are loaded via their trailing per-shard index footer (fast
+// path without scanning batch payloads). An active or mid-seal trailing segment
+// is scanned forward from SegmentHeaderSize, truncating any torn or corrupt
+// tail, re-dirtying all recovered pages via Pwrite, and calling Fdatasync
+// before resuming appends.
+func Open(fs sys.FileStore, opts ...Option) (*WAL, error) {
+	if fs == nil {
+		return nil, errors.New("statestore/wal: nil FileStore")
+	}
+	cfg := defaultConfig()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.clock == nil {
+		cfg.clock = sys.NewRealClock()
+	}
+
+	names, err := fs.List()
+	if err != nil {
+		return nil, fmt.Errorf("statestore/wal: list segments: %w", err)
+	}
+
+	var segFiles []segFileInfo
+	for _, name := range names {
+		if strings.HasPrefix(name, "wal-s") {
+			return nil, fmt.Errorf("%w: legacy striped WAL file %q is unsupported", ErrCorruptSegment, name)
+		}
+		if id, ok := parseSegmentFilename(name); ok {
+			segFiles = append(segFiles, segFileInfo{id: id, name: name})
+		}
+	}
+	sort.Slice(segFiles, func(i, j int) bool {
+		return segFiles[i].id < segFiles[j].id
+	})
+
+	w := &WAL{
+		fs:            fs,
+		clock:         cfg.clock,
+		segmentBytes:  cfg.segmentBytes,
+		maxBatchBytes: cfg.maxBatchBytes,
+		lz4Enabled:    cfg.lz4Enabled,
+		nextSegID:     1,
+		durableShards: make(map[uint32]ShardState),
+		stagedShards:  make(map[uint32]ShardState),
+	}
+	w.leaderCond = sync.NewCond(&w.mu)
+	w.walDelayNS.Store(int64(cfg.walDelay))
+
+	hasOriginSegment := len(segFiles) > 0 && segFiles[0].id == 1
+	for i, sf := range segFiles {
+		isLast := i == len(segFiles)-1
+		if err := w.recoverSegment(sf, isLast, hasOriginSegment); err != nil {
+			_ = w.closeActiveHandle()
+			return nil, err
+		}
+	}
+
+	w.durableLSNAtomic.Store(w.durableLSN)
+	w.stagedLSN = w.durableLSN
+	for shardID, st := range w.durableShards {
+		w.stagedShards[shardID] = st
+	}
+	w.recomputeOldestRetainedLSNLocked()
+
+	return w, nil
+}
+
+// Stripes returns 1; the WAL always writes to a single unified segment stream.
+func (w *WAL) Stripes() int { return 1 }
+
+// IsStriped returns false; the WAL always writes to a single unified segment stream.
+func (w *WAL) IsStriped() bool { return false }
+
+func (w *WAL) closeActiveHandle() error {
+	if w.active != nil && w.active.file != nil {
+		err := w.active.file.Close()
+		w.active.file = nil
+		return err
+	}
+	return nil
+}
+
+func (w *WAL) recoverSegment(sf segFileInfo, isLast bool, hasOriginSegment bool) error {
+	f, err := w.fs.Open(sf.name)
+	if err != nil {
+		return fmt.Errorf("statestore/wal: open %s: %w", sf.name, err)
+	}
+
+	size, err := f.Size()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("statestore/wal: stat %s: %w", sf.name, err)
+	}
+
+	if sf.id >= w.nextSegID {
+		w.nextSegID = sf.id + 1
+	}
+
+	// Validate 40-byte segment header.
+	var hdrBuf [SegmentHeaderSize]byte
+	var hdr segmentHeader
+	headerValid := false
+	if size >= SegmentHeaderSize {
+		n, readErr := readFullAt(f, hdrBuf[:], 0)
+		if readErr == nil && n == SegmentHeaderSize {
+			var decErr error
+			hdr, decErr = decodeSegmentHeader(hdrBuf[:])
+			if decErr == nil && hdr.SegmentID == sf.id {
+				headerValid = true
+			}
+		}
+	}
+	if !headerValid {
+		_ = f.Close()
+		if isLast && size <= SegmentHeaderSize {
+			// Empty or torn trailing segment created during rotation before
+			// header durability; discard it cleanly.
+			if rmErr := w.fs.Remove(sf.name); rmErr != nil {
+				return fmt.Errorf("statestore/wal: remove orphan trailing segment %s: %w", sf.name, rmErr)
+			}
+			if syncErr := w.fs.SyncDir(); syncErr != nil {
+				return fmt.Errorf("statestore/wal: sync dir after removing orphan %s: %w", sf.name, syncErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: %s invalid header (size=%d)", ErrCorruptSegment, sf.name, size)
+	}
+
+	// Preserve monotonic LSN floor across restarts even if all prior segments
+	// were reclaimed and the remaining active segment is empty.
+	w.durableLSN = max(w.durableLSN, hdr.BaseLSN)
+
+	// Fast path: check for a valid trailing SegmentTrailer + SegmentFooter.
+	if size >= SegmentHeaderSize+SegmentTrailerSize {
+		var trBuf [SegmentTrailerSize]byte
+		if n, rErr := readFullAt(f, trBuf[:], size-SegmentTrailerSize); rErr == nil && n == SegmentTrailerSize {
+			if tr, trErr := decodeSegmentTrailer(trBuf[:]); trErr == nil {
+				if tr.FooterOff >= SegmentHeaderSize &&
+					tr.FooterLen >= footerHeaderSize &&
+					tr.FooterOff <= uint64(size-SegmentTrailerSize) &&
+					tr.FooterOff <= math.MaxInt64 &&
+					uint64(tr.FooterLen) == uint64(size-SegmentTrailerSize)-tr.FooterOff {
+					footerBuf := make([]byte, tr.FooterLen)
+					if fn, fErr := readFullAt(f, footerBuf, int64(tr.FooterOff)); fErr == nil && uint32(fn) == tr.FooterLen {
+						if footer, decErr := decodeSegmentFooter(footerBuf, trBuf[:], tr); decErr == nil {
+							// Valid sealed segment!
+							if footer.MinLSN > 0 && footer.MinLSN <= w.durableLSN {
+								_ = f.Close()
+								return fmt.Errorf("%w: %s non-monotonic LSN %d <= %d", ErrCorruptSegment, sf.name, footer.MinLSN, w.durableLSN)
+							}
+							_ = f.Close()
+							seg := &segmentMeta{
+								id:          sf.id,
+								name:        sf.name,
+								sealed:      true,
+								dataEndOff:  int64(tr.FooterOff),
+								fileSize:    size,
+								minLSN:      footer.MinLSN,
+								maxLSN:      footer.MaxLSN,
+								recordCount: footer.TotalRecords,
+								sortedSpans: footer.Spans,
+							}
+							if seg.maxLSN > w.durableLSN {
+								w.durableLSN = seg.maxLSN
+							}
+							for _, sp := range footer.Spans {
+								w.durableShards[sp.ShardID] = ShardState{
+									ShardID:    sp.ShardID,
+									LastTerm:   sp.LastTerm,
+									DurableLSN: sp.MaxLSN,
+									PrefixHash: sp.LastPrefixHash,
+								}
+							}
+							w.segments = append(w.segments, seg)
+							return nil
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Slow path: unsealed active segment or crash mid-seal / bit-rotted footer.
+	// Scan batch frames sequentially from SegmentHeaderSize.
+	off := int64(SegmentHeaderSize)
+	lastValidOff := off
+	var failedFrameEnd int64
+	shardSpans := make(map[uint32]*ShardSpan)
+	var segMinLSN, segMaxLSN uint64
+	var segRecCount uint32
+
+	var hdrRaw [BatchHeaderSize]byte
+	for off < size {
+		failedFrameEnd = 0
+		if size-off < BatchHeaderSize {
+			break
+		}
+		if _, rErr := readFullAt(f, hdrRaw[:], off); rErr != nil {
+			break
+		}
+		bhdr, hErr := decodeBatchHeader(hdrRaw[:])
+		if hErr != nil {
+			break
+		}
+		if bhdr.FirstLSN <= w.durableLSN {
+			break
+		}
+		frameEnd := off + BatchHeaderSize + int64(bhdr.CompressedLen)
+		if frameEnd > size || frameEnd < off {
+			break
+		}
+		failedFrameEnd = frameEnd
+		payload := make([]byte, bhdr.CompressedLen)
+		if _, pErr := readFullAt(f, payload, off+BatchHeaderSize); pErr != nil {
+			break
+		}
+		recs, pErr := decodeBatchPayload(sf.id, hdrRaw[:], bhdr, payload)
+		if pErr != nil {
+			break
+		}
+
+		// Verify per-shard PrefixHash continuity for all records in this batch
+		// before committing the batch to recovered state.
+		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
+			break
+		}
+
+		// Batch is valid; update recovered state.
+		for i := range recs {
+			rec := &recs[i]
+			if segMinLSN == 0 {
+				segMinLSN = rec.LSN
+			}
+			segMaxLSN = rec.LSN
+			segRecCount++
+
+			sp, exists := shardSpans[rec.ShardID]
+			if !exists {
+				shardSpans[rec.ShardID] = &ShardSpan{
+					ShardID:        rec.ShardID,
+					FirstOff:       uint32(off),
+					LastOff:        uint32(off),
+					MinLSN:         rec.LSN,
+					MaxLSN:         rec.LSN,
+					RecordCount:    1,
+					LastTerm:       rec.Term,
+					LastPrefixHash: rec.PrefixHash,
+				}
+			} else {
+				sp.LastOff = uint32(off)
+				sp.MaxLSN = rec.LSN
+				sp.RecordCount++
+				sp.LastTerm = rec.Term
+				sp.LastPrefixHash = rec.PrefixHash
+			}
+			w.durableShards[rec.ShardID] = ShardState{
+				ShardID:    rec.ShardID,
+				LastTerm:   rec.Term,
+				DurableLSN: rec.LSN,
+				PrefixHash: rec.PrefixHash,
+			}
+		}
+		w.durableLSN = bhdr.LastLSN
+		off = frameEnd
+		lastValidOff = off
+	}
+
+	if isLast {
+		if lastValidOff < size {
+			// Because every batch is Fdatasync'd before the next write begins,
+			// a torn crash write can only appear at the tail. If any valid
+			// CRC32C-verified batch follows lastValidOff, fail closed instead
+			// of silently truncating durable history.
+			if (failedFrameEnd > lastValidOff && failedFrameEnd < size && isValidBatchAt(f, sf.id, failedFrameEnd, size, w.durableLSN)) ||
+				hasValidBatchAfter(f, sf.id, lastValidOff+1, size, w.durableLSN) {
+				_ = f.Close()
+				return fmt.Errorf("%w: %s mid-segment corruption at offset %d", ErrCorruptSegment, sf.name, lastValidOff)
+			}
+		}
+		// Re-dirty all recovered pages ([0 .. lastValidOff)) in bounded 256 KiB
+		// chunks via Pwrite BEFORE Truncate and Fdatasync. On Linux, a prior
+		// fsync failure clears the dirty bit on failed page-cache pages even
+		// though reads still return cached bytes, so a bare Fdatasync would be
+		// a no-op until Pwrite re-dirties them.
+		if err := redirtyFileRange(f, lastValidOff); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("statestore/wal: redirty %s on recovery: %w", sf.name, err)
+		}
+		if lastValidOff < size {
+			if tErr := f.Truncate(lastValidOff); tErr != nil {
+				_ = f.Close()
+				return fmt.Errorf("statestore/wal: truncate %s to %d: %w", sf.name, lastValidOff, tErr)
+			}
+		}
+		if sErr := f.Fdatasync(); sErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("statestore/wal: fdatasync %s on recovery: %w", sf.name, sErr)
+		}
+		if dErr := w.fs.SyncDir(); dErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("statestore/wal: sync dir %s on recovery: %w", sf.name, dErr)
+		}
+		seg := &segmentMeta{
+			id:          sf.id,
+			name:        sf.name,
+			file:        f,
+			sealed:      false,
+			writeOff:    lastValidOff,
+			fileSize:    lastValidOff,
+			minLSN:      segMinLSN,
+			maxLSN:      segMaxLSN,
+			recordCount: segRecCount,
+			shardSpans:  shardSpans,
+		}
+		w.segments = append(w.segments, seg)
+		w.active = seg
+		return nil
+	}
+
+	// Non-last segment whose footer/trailer failed validation.
+	// If the unread tail begins at a footer (only the footer/trailer suffered
+	// bit-rot while all batch frames are intact), reconstruct the in-memory
+	// index cleanly; otherwise surface batch corruption.
+	footerOnlyCorrupt := false
+	if lastValidOff == size {
+		footerOnlyCorrupt = true
+	} else if size-lastValidOff >= footerHeaderSize+SegmentTrailerSize {
+		var tailMagic [4]byte
+		if _, rErr := readFullAt(f, tailMagic[:], lastValidOff); rErr == nil {
+			if tailMagic == footerMagic {
+				footerOnlyCorrupt = true
+			}
+		}
+		if !footerOnlyCorrupt {
+			var trBuf [SegmentTrailerSize]byte
+			if _, rErr := readFullAt(f, trBuf[:], size-SegmentTrailerSize); rErr == nil {
+				if tr, trErr := decodeSegmentTrailer(trBuf[:]); trErr == nil && tr.FooterOff == uint64(lastValidOff) {
+					footerOnlyCorrupt = true
+				}
+			}
+		}
+	}
+	_ = f.Close()
+	if !footerOnlyCorrupt {
+		return fmt.Errorf("%w: %s corrupt batch at offset %d", ErrCorruptBatch, sf.name, lastValidOff)
+	}
+
+	seg := &segmentMeta{
+		id:          sf.id,
+		name:        sf.name,
+		sealed:      true,
+		dataEndOff:  lastValidOff,
+		fileSize:    size,
+		minLSN:      segMinLSN,
+		maxLSN:      segMaxLSN,
+		recordCount: segRecCount,
+		sortedSpans: sortedSpansFromMap(shardSpans),
+	}
+	w.segments = append(w.segments, seg)
+	return nil
+}
+
+// redirtyFileRange reads [0 .. endOff) from f and writes it back in bounded
+// 256 KiB chunks via Pwrite so Linux page-cache pages whose dirty bit was
+// cleared by an earlier failed fsync are guaranteed to be flushed by the
+// subsequent Fdatasync.
+func redirtyFileRange(f sys.File, endOff int64) error {
+	if endOff <= 0 {
+		return nil
+	}
+	const chunkSize = 256 << 10
+	bufLen := int64(chunkSize)
+	if endOff < bufLen {
+		bufLen = endOff
+	}
+	buf := make([]byte, bufLen)
+	for off := int64(0); off < endOff; {
+		n := endOff - off
+		if n > int64(len(buf)) {
+			n = int64(len(buf))
+		}
+		if _, err := readFullAt(f, buf[:n], off); err != nil {
+			return err
+		}
+		nw, err := f.Pwrite(buf[:n], off)
+		if err != nil {
+			return err
+		}
+		if int64(nw) != n {
+			return io.ErrShortWrite
+		}
+		off += n
+	}
+	return nil
+}
+
+func (w *WAL) verifyBatchPrefixHashes(recs []Record, isFirstEverSegment bool) bool {
+	local := make(map[uint32]uint64, len(recs))
+	for i := range recs {
+		rec := &recs[i]
+		prevHash, known := local[rec.ShardID]
+		if !known {
+			if st, ok := w.durableShards[rec.ShardID]; ok {
+				prevHash = st.PrefixHash
+				known = true
+			}
+		}
+		if known || isFirstEverSegment {
+			want := NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+			if rec.PrefixHash != want {
+				return false
+			}
+		}
+		local[rec.ShardID] = rec.PrefixHash
+	}
+	return true
+}
+
+func sortedSpansFromMap(m map[uint32]*ShardSpan) []ShardSpan {
+	if len(m) == 0 {
+		return nil
+	}
+	spans := make([]ShardSpan, 0, len(m))
+	for _, sp := range m {
+		spans = append(spans, *sp)
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		return spans[i].ShardID < spans[j].ShardID
+	})
+	return spans
+}
+
+func readFullAt(f sys.File, buf []byte, off int64) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := f.Pread(buf[total:], off+int64(total))
+		total += n
+		if err != nil {
+			if errors.Is(err, io.EOF) && total == len(buf) {
+				return total, nil
+			}
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	return total, nil
+}
+
+func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64) bool {
+	if off < SegmentHeaderSize || fileSize-off < BatchHeaderSize {
+		return false
+	}
+	var hdrRaw [BatchHeaderSize]byte
+	if _, err := readFullAt(f, hdrRaw[:], off); err != nil {
+		return false
+	}
+	bhdr, err := decodeBatchHeader(hdrRaw[:])
+	if err != nil || bhdr.FirstLSN <= minLSN {
+		return false
+	}
+	frameEnd := off + BatchHeaderSize + int64(bhdr.CompressedLen)
+	if frameEnd > fileSize || frameEnd < off {
+		return false
+	}
+	payload := make([]byte, bhdr.CompressedLen)
+	if _, err := readFullAt(f, payload, off+BatchHeaderSize); err != nil {
+		return false
+	}
+	_, err = decodeBatchPayload(segID, hdrRaw[:], bhdr, payload)
+	return err == nil
+}
+
+// hasValidBatchAfter scans [startOff, fileSize) in f for any complete,
+// SegmentID-salted CRC32C-verified batch frame with FirstLSN > minLSN.
+func hasValidBatchAfter(f sys.File, segID uint64, startOff, fileSize int64, minLSN uint64) bool {
+	if startOff < SegmentHeaderSize {
+		startOff = SegmentHeaderSize
+	}
+	if fileSize-startOff < BatchHeaderSize {
+		return false
+	}
+
+	const chunkSize = 64 << 10
+	buf := make([]byte, chunkSize)
+
+	pos := startOff
+	for pos+BatchHeaderSize <= fileSize {
+		readLen := int64(chunkSize)
+		if pos+readLen > fileSize {
+			readLen = fileSize - pos
+		}
+		n, err := readFullAt(f, buf[:readLen], pos)
+		if n < 4 {
+			return false
+		}
+		limit := n - 3
+		for i := 0; i < limit; i++ {
+			if buf[i] != batchMagic[0] || buf[i+1] != batchMagic[1] || buf[i+2] != batchMagic[2] || buf[i+3] != batchMagic[3] {
+				continue
+			}
+			candOff := pos + int64(i)
+			if isValidBatchAt(f, segID, candOff, fileSize, minLSN) {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+		if pos+int64(n) >= fileSize {
+			break
+		}
+		// Keep a 3-byte overlap so a 4-byte "IBAT" spanning a chunk boundary
+		// is never missed.
+		pos += int64(n) - 3
+	}
+	return false
+}
+
+func (w *WAL) stopFlushTimerLocked() {
+	w.timerGen++
+	if w.flushTimer != nil {
+		w.flushTimer.Stop()
+		w.flushTimer = nil
+	}
+}
+
+func (w *WAL) scheduleFlushTimerLocked(d time.Duration) {
+	if d <= 0 || w.closed || w.closing || w.halted {
+		return
+	}
+	w.stopFlushTimerLocked()
+	gen := w.timerGen
+	w.flushTimer = w.clock.AfterFunc(d, func() {
+		w.onFlushTimer(gen)
+	})
+}
+
+func (w *WAL) onFlushTimer(gen uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.closing || w.halted || gen != w.timerGen {
+		return
+	}
+	w.flushTimer = nil
+	if len(w.pending) == 0 {
+		return
+	}
+	delay := w.WALDelay()
+	if delay > 0 {
+		elapsed := w.clock.MonoNow() - w.firstPendingMono
+		if elapsed < delay {
+			w.scheduleFlushTimerLocked(delay - elapsed)
+			return
+		}
+	}
+	_ = w.waitOrLeadFlushLocked(w.stagedLSN)
+}
+
+// SetWALDelay live-updates T_wal atomically. Negative durations are clamped to 0.
+// When pending records exist, dropping T_wal to 0 (or below the current batch's
+// elapsed age) flushes immediately; otherwise the background flush timer is
+// reset to the remaining delay.
+func (w *WAL) SetWALDelay(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.walDelayNS.Store(int64(d))
+	if w.closed || w.closing || w.halted {
+		return
+	}
+	if d == 0 {
+		if len(w.pending) > 0 || w.durableLSN < w.stagedLSN {
+			_ = w.waitOrLeadFlushLocked(w.stagedLSN)
+		}
+		return
+	}
+	if len(w.pending) == 0 {
+		return
+	}
+	elapsed := w.clock.MonoNow() - w.firstPendingMono
+	if elapsed >= d {
+		_ = w.waitOrLeadFlushLocked(w.stagedLSN)
+		return
+	}
+	w.scheduleFlushTimerLocked(d - elapsed)
+}
+
+// WALDelay returns the currently configured T_wal duration.
+func (w *WAL) WALDelay() time.Duration {
+	return time.Duration(w.walDelayNS.Load())
+}
+
+// AppendStaged atomically validates rec, assigns its monotonic LSN and
+// per-shard PrefixHash, and stages it into the in-memory pending batch without
+// blocking on disk Fdatasync. Callers holding shard/sprig locks should release
+// them before calling WaitDurable(sa).
+func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.closing {
+		return StagedAppend{}, ErrWALClosed
+	}
+	if w.halted {
+		return StagedAppend{}, w.haltedErrLocked()
+	}
+
+	sz, err := encodedRecordSize(&rec)
+	if err != nil {
+		return StagedAppend{}, err
+	}
+	if sz > maxDecodableBatchRawBytes {
+		return StagedAppend{}, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, sz, maxDecodableBatchRawBytes)
+	}
+
+	for len(w.pending) > 0 && w.pendingBytes+sz > maxDecodableBatchRawBytes {
+		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+			return StagedAppend{}, err
+		}
+		if w.closed || w.closing {
+			return StagedAppend{}, ErrWALClosed
+		}
+		if w.halted {
+			return StagedAppend{}, w.haltedErrLocked()
+		}
+	}
+
+	r := rec
+	if r.LSN == 0 {
+		r.LSN = w.stagedLSN + 1
+	} else if r.LSN <= w.stagedLSN {
+		return StagedAppend{}, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, w.stagedLSN)
+	}
+
+	prevSt := w.stagedShards[r.ShardID]
+	expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+	if r.PrefixHash == 0 {
+		r.PrefixHash = expectedHash
+	} else if r.PrefixHash != expectedHash {
+		return StagedAppend{}, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+	}
+
+	if len(r.Payload) > 0 {
+		start := len(w.pendingArena)
+		w.pendingArena = append(w.pendingArena, r.Payload...)
+		r.Payload = w.pendingArena[start:len(w.pendingArena):len(w.pendingArena)]
+	} else {
+		r.Payload = nil
+	}
+
+	if len(w.pending) == 0 {
+		w.firstPendingMono = w.clock.MonoNow()
+	}
+	if w.pendingDone == nil {
+		w.pendingDone = make(chan struct{})
+	}
+	doneCh := w.pendingDone
+
+	w.pending = append(w.pending, r)
+	w.pendingBytes += sz
+	w.stagedLSN = r.LSN
+	w.stagedShards[r.ShardID] = ShardState{
+		ShardID:    r.ShardID,
+		LastTerm:   r.Term,
+		DurableLSN: r.LSN,
+		PrefixHash: r.PrefixHash,
+	}
+
+	return w.planFlushLocked(r.LSN, doneCh, forceSync), nil
+}
+
+// WaitDurable waits for a StagedAppend returned by AppendStaged to become
+// durable on disk (dynamically electing a flush leader if none is active).
+// Followers block solely on the per-batch completion channel and check
+// durableLSNAtomic lock-free on wakeup, eliminating thundering-herd contention
+// on w.mu. When sa.needWait is false (staged under T_wal > 0 before deadline),
+// WaitDurable returns nil immediately.
+func (w *WAL) WaitDurable(sa StagedAppend) error {
+	if !sa.needWait {
+		return nil
+	}
+	if w.durableLSNAtomic.Load() >= sa.LSN {
+		return nil
+	}
+
+	w.mu.Lock()
+	for {
+		if w.durableLSN >= sa.LSN {
+			w.mu.Unlock()
+			return nil
+		}
+		if w.halted {
+			err := w.haltedErrLocked()
+			w.mu.Unlock()
+			return err
+		}
+		if w.closed {
+			w.mu.Unlock()
+			return ErrWALClosed
+		}
+		if w.closing {
+			w.leaderCond.Wait()
+			continue
+		}
+		if !w.flushing {
+			if len(w.pending) == 0 {
+				w.mu.Unlock()
+				return nil
+			}
+			if err := w.leadFlushLocked(); err != nil {
+				w.mu.Unlock()
+				return err
+			}
+			continue
+		}
+
+		// A flush is already in flight. If our record is still in w.pending
+		// (not covered by the in-flight batch) and no live WaitDurable caller
+		// is parked to lead this pending batch yet, park on leaderCond so we
+		// immediately take over leadership once w.flushing becomes false.
+		if sa.LSN > w.inFlightMaxLSN && sa.done != nil && sa.done == w.pendingDone && !w.pendingLeaderWaiter {
+			w.pendingLeaderWaiter = true
+			myBatch := w.pendingDone
+			for w.flushing && w.pendingDone == myBatch && !w.halted && !w.closed && !w.closing {
+				w.leaderCond.Wait()
+			}
+			if w.pendingDone == myBatch {
+				w.pendingLeaderWaiter = false
+			}
+			continue
+		}
+
+		if sa.done != nil {
+			done := sa.done
+			w.mu.Unlock()
+			<-done
+			if w.durableLSNAtomic.Load() >= sa.LSN {
+				return nil
+			}
+			w.mu.Lock()
+			continue
+		}
+
+		w.leaderCond.Wait()
+	}
+}
+
+func (w *WAL) planFlushLocked(myLSN uint64, doneCh <-chan struct{}, forceSync bool) StagedAppend {
+	delay := w.WALDelay()
+	if forceSync || delay == 0 || w.pendingBytes >= w.maxBatchBytes {
+		if delay > 0 && w.flushTimer == nil {
+			rem := delay - (w.clock.MonoNow() - w.firstPendingMono)
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+			w.scheduleFlushTimerLocked(rem)
+		}
+		return StagedAppend{
+			LSN:      myLSN,
+			done:     doneCh,
+			needWait: true,
+		}
+	}
+	elapsed := w.clock.MonoNow() - w.firstPendingMono
+	if elapsed >= delay {
+		if w.flushing {
+			// A flush leader is already in flight and pendingBytes < maxBatchBytes:
+			// keep coalescing without stalling T_wal > 0 callers behind disk I/O.
+			return StagedAppend{LSN: myLSN, done: doneCh}
+		}
+		if w.flushTimer == nil {
+			w.scheduleFlushTimerLocked(time.Nanosecond)
+		}
+		return StagedAppend{
+			LSN:      myLSN,
+			done:     doneCh,
+			needWait: true,
+		}
+	}
+	if w.flushTimer == nil {
+		w.scheduleFlushTimerLocked(delay - elapsed)
+	}
+	return StagedAppend{LSN: myLSN, done: doneCh}
+}
+
+// Append appends a single record to the WAL.
+//
+// If rec.LSN == 0, the WAL assigns the next monotonic LSN; if rec.LSN > 0, it
+// must be strictly greater than StagedLSN. If rec.PrefixHash == 0, the WAL
+// computes and stamps the per-shard prefix hash chain; otherwise it validates
+// that rec.PrefixHash matches.
+//
+// When WALDelay() == 0, the record is written and Fdatasync'd immediately
+// (coalescing concurrent writers via leader/follower group commit).
+// When WALDelay() > 0, the record is staged and flushed automatically once
+// clock.MonoNow() - firstPendingMono >= WALDelay() (driven by a Clock timer),
+// or pendingBytes >= maxBatchBytes.
+func (w *WAL) Append(rec Record) (uint64, error) {
+	sa, err := w.AppendStaged(rec, false)
+	if err != nil {
+		return 0, err
+	}
+	if err := w.WaitDurable(sa); err != nil {
+		return 0, err
+	}
+	return sa.LSN, nil
+}
+
+func batchRawSize(recs []Record) (int, error) {
+	total := 0
+	for i := range recs {
+		sz, err := encodedRecordSize(&recs[i])
+		if err != nil {
+			return 0, err
+		}
+		total += sz
+		if total > maxDecodableBatchRawBytes {
+			return 0, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, total, maxDecodableBatchRawBytes)
+		}
+	}
+	return total, nil
+}
+
+// AppendBatch appends a slice of records atomically to the WAL, returning the
+// LSN of the last record in the batch (or StagedLSN if recs is empty).
+func (w *WAL) AppendBatch(recs []Record) (uint64, error) {
+	if len(recs) == 1 {
+		return w.Append(recs[0])
+	}
+	w.mu.Lock()
+
+	if w.closed || w.closing {
+		w.mu.Unlock()
+		return 0, ErrWALClosed
+	}
+	if w.halted {
+		err := w.haltedErrLocked()
+		w.mu.Unlock()
+		return 0, err
+	}
+	if len(recs) == 0 {
+		lsn := w.stagedLSN
+		w.mu.Unlock()
+		return lsn, nil
+	}
+
+	rawBytes, err := batchRawSize(recs)
+	if err != nil {
+		w.mu.Unlock()
+		return 0, err
+	}
+	for len(w.pending) > 0 && w.pendingBytes+rawBytes > maxDecodableBatchRawBytes {
+		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+			w.mu.Unlock()
+			return 0, err
+		}
+		if w.closed || w.closing {
+			w.mu.Unlock()
+			return 0, ErrWALClosed
+		}
+		if w.halted {
+			err := w.haltedErrLocked()
+			w.mu.Unlock()
+			return 0, err
+		}
+	}
+
+	prepared, addedBytes, lastLSN, err := w.prepareRecordsLocked(recs)
+	if err != nil {
+		w.mu.Unlock()
+		return 0, err
+	}
+
+	doneCh := w.commitStagedLocked(prepared, addedBytes, lastLSN)
+	sa := w.planFlushLocked(lastLSN, doneCh, false)
+	w.mu.Unlock()
+
+	if err := w.WaitDurable(sa); err != nil {
+		return 0, err
+	}
+	return sa.LSN, nil
+}
+
+// AppendSync appends a single record and immediately flushes and Fdatasyncs it
+// (along with any previously staged records), bypassing any configured T_wal delay.
+func (w *WAL) AppendSync(rec Record) (uint64, error) {
+	sa, err := w.AppendStaged(rec, true)
+	if err != nil {
+		return 0, err
+	}
+	if err := w.WaitDurable(sa); err != nil {
+		return 0, err
+	}
+	return sa.LSN, nil
+}
+
+// AppendTermBarrier flushes all pending buffered records together with a
+// RecTermBarrier and immediately calls Fdatasync, bypassing any T_wal delay.
+func (w *WAL) AppendTermBarrier(shardID uint32, term, prevTerm, prevLSN uint64) (uint64, error) {
+	return w.AppendSync(Record{
+		Type:    RecTermBarrier,
+		ShardID: shardID,
+		Term:    term,
+		Payload: EncodeTermBarrier(TermBarrierPayload{
+			Term:     term,
+			PrevTerm: prevTerm,
+			PrevLSN:  prevLSN,
+		}),
+	})
+}
+
+// Flush immediately writes and Fdatasyncs all pending buffered records.
+// When no records are pending and no flush is in flight, Flush is an O(1)
+// no-op performing no disk I/O.
+func (w *WAL) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.closing {
+		return ErrWALClosed
+	}
+	if w.halted {
+		return w.haltedErrLocked()
+	}
+	if len(w.pending) == 0 && !w.flushing {
+		return nil
+	}
+	return w.waitOrLeadFlushLocked(w.stagedLSN)
+}
+
+// FlushSync is an alias for Flush that forces an immediate durable Fdatasync
+// of all pending records (e.g., on RF=1 transition drain or checkpoint).
+func (w *WAL) FlushSync() error {
+	return w.Flush()
+}
+
+// MaybeFlush flushes pending records if any are buffered and either WALDelay()
+// is 0, the T_wal window has elapsed, or pendingBytes >= maxBatchBytes.
+func (w *WAL) MaybeFlush() (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.closing {
+		return false, ErrWALClosed
+	}
+	if w.halted {
+		return false, w.haltedErrLocked()
+	}
+	if len(w.pending) == 0 {
+		return false, nil
+	}
+	delay := w.WALDelay()
+	if delay == 0 || w.pendingBytes >= w.maxBatchBytes || w.clock.MonoNow()-w.firstPendingMono >= delay {
+		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// prepareRecordsLocked validates and normalizes recs without mutating WAL state
+// so validation failures are completely atomic.
+func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error) {
+	totalBytes := 0
+	nextLSN := w.stagedLSN
+	prepared := make([]Record, len(recs))
+	localShards := make(map[uint32]ShardState, len(recs))
+
+	for i := range recs {
+		sz, err := encodedRecordSize(&recs[i])
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		totalBytes += sz
+		if totalBytes > maxDecodableBatchRawBytes {
+			return nil, 0, 0, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, totalBytes, maxDecodableBatchRawBytes)
+		}
+
+		r := recs[i]
+		if r.LSN == 0 {
+			nextLSN++
+			r.LSN = nextLSN
+		} else {
+			if r.LSN <= nextLSN {
+				return nil, 0, 0, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, nextLSN)
+			}
+			nextLSN = r.LSN
+		}
+
+		prevSt, ok := localShards[r.ShardID]
+		if !ok {
+			prevSt = w.stagedShards[r.ShardID]
+		}
+		expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+		if r.PrefixHash == 0 {
+			r.PrefixHash = expectedHash
+		} else if r.PrefixHash != expectedHash {
+			return nil, 0, 0, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+		}
+
+		// Payload is copied into w.pendingArena during commitStagedLocked (after
+		// any pre-commit flush) so validation remains atomic without per-record allocs.
+		localShards[r.ShardID] = ShardState{
+			ShardID:    r.ShardID,
+			LastTerm:   r.Term,
+			DurableLSN: r.LSN,
+			PrefixHash: r.PrefixHash,
+		}
+		prepared[i] = r
+	}
+
+	return prepared, totalBytes, nextLSN, nil
+}
+
+func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint64) <-chan struct{} {
+	if len(w.pending) == 0 {
+		w.firstPendingMono = w.clock.MonoNow()
+	}
+	if w.pendingDone == nil {
+		w.pendingDone = make(chan struct{})
+	}
+	doneCh := w.pendingDone
+
+	for i := range prepared {
+		if len(prepared[i].Payload) > 0 {
+			start := len(w.pendingArena)
+			w.pendingArena = append(w.pendingArena, prepared[i].Payload...)
+			prepared[i].Payload = w.pendingArena[start:len(w.pendingArena):len(w.pendingArena)]
+		} else {
+			prepared[i].Payload = nil
+		}
+	}
+	w.pending = append(w.pending, prepared...)
+	w.pendingBytes += addedBytes
+	w.stagedLSN = lastLSN
+	for i := range prepared {
+		r := &prepared[i]
+		w.stagedShards[r.ShardID] = ShardState{
+			ShardID:    r.ShardID,
+			LastTerm:   r.Term,
+			DurableLSN: r.LSN,
+			PrefixHash: r.PrefixHash,
+		}
+	}
+	return doneCh
+}
+
+func (w *WAL) haltedErrLocked() error {
+	return fmt.Errorf("%w: %w", ErrWALHalted, w.haltErr)
+}
+
+func (w *WAL) haltLocked(cause error) error {
+	w.halted = true
+	w.haltErr = cause
+	w.haltedAtomic.Store(true)
+	w.stopFlushTimerLocked()
+	if w.pendingDone != nil {
+		close(w.pendingDone)
+		w.pendingDone = nil
+		w.pendingLeaderWaiter = false
+	}
+	return w.haltedErrLocked()
+}
+
+func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64) (*segmentMeta, error) {
+	name := segmentFilename(segID)
+	f, err := w.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if p, ok := f.(sys.Preallocator); ok && w.segmentBytes > 0 {
+		_ = p.Preallocate(w.segmentBytes)
+	}
+	hdr := encodeSegmentHeader(segmentHeader{
+		Version:    segmentVersion,
+		Flags:      0,
+		SegmentID:  segID,
+		CreatedSec: createdSec,
+		BaseLSN:    baseLSN,
+	})
+	if n, wErr := f.Pwrite(hdr[:], 0); wErr != nil || n != len(hdr) {
+		_ = f.Close()
+		if wErr == nil {
+			wErr = io.ErrShortWrite
+		}
+		return nil, wErr
+	}
+	if sErr := f.Fdatasync(); sErr != nil {
+		_ = f.Close()
+		return nil, sErr
+	}
+	if dErr := w.fs.SyncDir(); dErr != nil {
+		_ = f.Close()
+		return nil, dErr
+	}
+	return &segmentMeta{
+		id:         segID,
+		name:       name,
+		file:       f,
+		sealed:     false,
+		writeOff:   SegmentHeaderSize,
+		fileSize:   SegmentHeaderSize,
+		shardSpans: make(map[uint32]*ShardSpan),
+	}, nil
+}
+
+// waitOrLeadFlushLocked ensures all records with LSN <= targetLSN are durable
+// on disk via leader/follower group commit. Caller must hold w.mu.Lock(); on
+// return w.mu.Lock() is still held.
+func (w *WAL) waitOrLeadFlushLocked(targetLSN uint64) error {
+	for w.durableLSN < targetLSN {
+		if w.halted {
+			return w.haltedErrLocked()
+		}
+		if w.closed {
+			return ErrWALClosed
+		}
+		if w.closing || w.flushing {
+			w.leaderCond.Wait()
+			continue
+		}
+		if len(w.pending) == 0 {
+			break
+		}
+		if err := w.leadFlushLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// leadFlushLocked performs one group-commit batch write+Fdatasync as the sole
+// flush leader, releasing w.mu across segment creation, encoding, Pwrite,
+// Fdatasync, and post-sync segment rotation so concurrent writers keep staging
+// into a recycled pending buffer.
+// Caller must hold w.mu.Lock() with !w.flushing && len(w.pending) > 0.
+func (w *WAL) leadFlushLocked() error {
+	if w.halted {
+		return w.haltedErrLocked()
+	}
+	if len(w.pending) == 0 {
+		return nil
+	}
+
+	w.flushing = true
+	w.inFlightMaxLSN = 0
+
+	// Ensure an active segment exists off-lock.
+	if w.active == nil {
+		segID := w.nextSegID
+		createdSec := w.clock.Now().Unix()
+		baseLSN := w.durableLSN
+		w.mu.Unlock()
+
+		newSeg, err := w.createSegmentFile(segID, createdSec, baseLSN)
+
+		w.mu.Lock()
+		if err != nil {
+			hErr := w.haltLocked(err)
+			w.flushing = false
+			w.inFlightMaxLSN = 0
+			w.leaderCond.Broadcast()
+			return hErr
+		}
+		w.segments = append(w.segments, newSeg)
+		w.active = newSeg
+		w.nextSegID = segID + 1
+		if w.halted {
+			w.flushing = false
+			w.inFlightMaxLSN = 0
+			w.leaderCond.Broadcast()
+			return w.haltedErrLocked()
+		}
+		if len(w.pending) == 0 {
+			w.flushing = false
+			w.inFlightMaxLSN = 0
+			w.leaderCond.Broadcast()
+			return nil
+		}
+	}
+
+	// Guard uint32 ShardSpan offsets before appending.
+	if w.active.writeOff > math.MaxUint32 && w.active.recordCount > 0 {
+		if err := w.sealAndRotateOffLockLocked(); err != nil {
+			w.flushing = false
+			w.inFlightMaxLSN = 0
+			w.leaderCond.Broadcast()
+			return err
+		}
+		if len(w.pending) == 0 {
+			w.flushing = false
+			w.inFlightMaxLSN = 0
+			w.leaderCond.Broadcast()
+			return nil
+		}
+	}
+
+	// Stop the timer for the batch being flushed before releasing w.mu so any
+	// follower that stages new records during I/O can arm a fresh timer.
+	w.stopFlushTimerLocked()
+
+	batch := w.pending
+	batchArena := w.pendingArena
+	batchDone := w.pendingDone
+	w.pending = w.recyclePending[:0]
+	w.pendingArena = w.recycleArena[:0]
+	w.pendingDone = nil
+	w.pendingLeaderWaiter = false
+	w.inFlightMaxLSN = batch[len(batch)-1].LSN
+	w.recyclePending = nil
+	w.recycleArena = nil
+	w.pendingBytes = 0
+	w.firstPendingMono = 0
+
+	activeFile := w.active.file
+	activeSegID := w.active.id
+	batchOff := w.active.writeOff
+	lz4Enabled := w.lz4Enabled
+
+	w.mu.Unlock()
+
+	var ioErr error
+	frame, rawLen, compressed, encErr := encodeBatchFrameWithScratch(activeSegID, batch, lz4Enabled, &w.encScratch)
+	if encErr != nil {
+		ioErr = encErr
+	} else {
+		n, wErr := activeFile.Pwrite(frame, batchOff)
+		if wErr != nil || n != len(frame) {
+			if wErr == nil {
+				wErr = io.ErrShortWrite
+			}
+			ioErr = wErr
+		} else if sErr := activeFile.Fdatasync(); sErr != nil {
+			// fsyncgate: never retry Fdatasync; immediately latch halted state.
+			ioErr = sErr
+		}
+	}
+
+	w.mu.Lock()
+
+	if ioErr != nil {
+		clear(batch)
+		w.encScratch.resetOrShrink(walScratchMaxCap)
+		err := w.haltLocked(ioErr)
+		if batchDone != nil {
+			close(batchDone)
+		}
+		w.flushing = false
+		w.inFlightMaxLSN = 0
+		w.leaderCond.Broadcast()
+		return err
+	}
+
+	// Batch is now durable on disk. Advance active segment & WAL durable state.
+	w.active.writeOff = batchOff + int64(len(frame))
+	w.active.fileSize = w.active.writeOff
+
+	firstLSN := batch[0].LSN
+	lastLSN := batch[len(batch)-1].LSN
+	if w.active.minLSN == 0 {
+		w.active.minLSN = firstLSN
+	}
+	w.active.maxLSN = lastLSN
+	w.active.recordCount += uint32(len(batch))
+
+	for i := range batch {
+		r := &batch[i]
+		sp, exists := w.active.shardSpans[r.ShardID]
+		if !exists {
+			w.active.shardSpans[r.ShardID] = &ShardSpan{
+				ShardID:        r.ShardID,
+				FirstOff:       uint32(batchOff),
+				LastOff:        uint32(batchOff),
+				MinLSN:         r.LSN,
+				MaxLSN:         r.LSN,
+				RecordCount:    1,
+				LastTerm:       r.Term,
+				LastPrefixHash: r.PrefixHash,
+			}
+		} else {
+			sp.LastOff = uint32(batchOff)
+			sp.MaxLSN = r.LSN
+			sp.RecordCount++
+			sp.LastTerm = r.Term
+			sp.LastPrefixHash = r.PrefixHash
+		}
+		w.durableShards[r.ShardID] = ShardState{
+			ShardID:    r.ShardID,
+			LastTerm:   r.Term,
+			DurableLSN: r.LSN,
+			PrefixHash: r.PrefixHash,
+		}
+	}
+
+	w.durableLSN = lastLSN
+	w.durableLSNAtomic.Store(lastLSN)
+	w.recomputeOldestRetainedLSNLocked()
+
+	w.batchesWritten++
+	if compressed {
+		w.lz4Batches++
+	}
+	w.recordsWritten += int64(len(batch))
+	w.rawBytesWritten += int64(rawLen)
+	w.diskBytesWritten += int64(len(frame))
+
+	clear(batch)
+	if cap(batch) > walPendingMaxCap {
+		w.recyclePending = nil
+	} else {
+		w.recyclePending = batch[:0]
+	}
+	if cap(batchArena) > walScratchMaxCap {
+		w.recycleArena = nil
+	} else {
+		w.recycleArena = batchArena[:0]
+	}
+	w.encScratch.resetOrShrink(walScratchMaxCap)
+
+	// Wake all followers from this durable batch IMMEDIATELY — before any
+	// off-lock segment rotation runs! Because durableLSNAtomic >= lastLSN is
+	// already visible, followers return nil lock-free with zero rotation stall.
+	if batchDone != nil {
+		close(batchDone)
+	}
+
+	if w.active.writeOff >= w.segmentBytes {
+		// Batch is already Fdatasync-durable and committed in w.durableLSN.
+		// If post-sync rotation fails, sealAndRotateOffLockLocked latches
+		// w.halted for all future operations while THIS flush succeeds so
+		// callers do not roll back a mutation already committed on disk.
+		_ = w.sealAndRotateOffLockLocked()
+	}
+
+	w.flushing = false
+	w.inFlightMaxLSN = 0
+	if len(w.pending) > 0 && w.flushTimer == nil && !w.halted && !w.closing {
+		if delay := w.WALDelay(); delay > 0 {
+			rem := delay - (w.clock.MonoNow() - w.firstPendingMono)
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+			w.scheduleFlushTimerLocked(rem)
+		}
+	}
+	w.leaderCond.Broadcast()
+	return nil
+}
+
+// sealAndRotateOffLockLocked seals the active segment's footer and opens the
+// next active segment with all disk I/O executed off w.mu.
+// Caller must hold w.mu.Lock() with w.flushing == true and w.active != nil.
+func (w *WAL) sealAndRotateOffLockLocked() error {
+	seg := w.active
+	spans := sortedSpansFromMap(seg.shardSpans)
+	footerOff := seg.writeOff
+	footerAndTrailer, err := encodeFooterAndTrailer(uint64(footerOff), seg.minLSN, seg.maxLSN, spans)
+	if err != nil {
+		return w.haltLocked(err)
+	}
+
+	oldFile := seg.file
+	nextSegID := w.nextSegID
+	createdSec := w.clock.Now().Unix()
+	baseLSN := w.durableLSN
+
+	// Release w.mu across footer write/Fdatasync and next-segment creation so
+	// concurrent writers keep staging into w.pending without blocking. Keep
+	// oldFile open until we re-acquire exclusive w.mu.Lock() so any concurrent
+	// Replay holding w.mu.RLock() never reads from a closed handle.
+	w.mu.Unlock()
+
+	var sealErr error
+	n, wErr := oldFile.Pwrite(footerAndTrailer, footerOff)
+	if wErr != nil || n != len(footerAndTrailer) {
+		if wErr == nil {
+			wErr = io.ErrShortWrite
+		}
+		sealErr = wErr
+	} else if sErr := oldFile.Fdatasync(); sErr != nil {
+		sealErr = sErr
+	}
+
+	var newSeg *segmentMeta
+	var openErr error
+	if sealErr == nil {
+		newSeg, openErr = w.createSegmentFile(nextSegID, createdSec, baseLSN)
+	}
+
+	w.mu.Lock()
+
+	if sealErr != nil {
+		return w.haltLocked(sealErr)
+	}
+
+	// Footer is durable; detach and close oldFile under exclusive w.mu.Lock().
+	seg.file = nil
+	seg.sealed = true
+	seg.dataEndOff = footerOff
+	seg.fileSize = footerOff + int64(len(footerAndTrailer))
+	seg.sortedSpans = spans
+	seg.shardSpans = nil
+	w.active = nil
+	_ = oldFile.Close()
+
+	if openErr != nil {
+		return w.haltLocked(openErr)
+	}
+
+	w.segments = append(w.segments, newSeg)
+	w.active = newSeg
+	w.nextSegID = nextSegID + 1
+	return nil
+}
+
+// Replay replays all durable records with LSN >= fromLSN across all retained
+// segments in strict LSN order.
+func (w *WAL) Replay(fromLSN uint64, fn func(Record) error) error {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	if w.closed || w.closing {
+		return ErrWALClosed
+	}
+
+	for _, seg := range w.segments {
+		if seg.recordCount == 0 || seg.maxLSN < fromLSN {
+			continue
+		}
+		if err := w.replaySegmentRangeLocked(seg, SegmentHeaderSize, seg.endOfBatches(), false, 0, fromLSN, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReplayShard replays all durable records for shardID with LSN >= fromLSN.
+// Sealed segments (and the active segment) are filtered via their per-shard
+// index so unrelated segments perform zero disk reads, and matching segments
+// seek directly to ShardSpan.FirstOff and stop after ShardSpan.LastOff.
+func (w *WAL) ReplayShard(shardID uint32, fromLSN uint64, fn func(Record) error) error {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	if w.closed || w.closing {
+		return ErrWALClosed
+	}
+
+	for _, seg := range w.segments {
+		if seg.recordCount == 0 || seg.maxLSN < fromLSN {
+			continue
+		}
+		span, ok := seg.findSpan(shardID)
+		if !ok || span.MaxLSN < fromLSN {
+			continue
+		}
+		if err := w.replaySegmentRangeLocked(seg, int64(span.FirstOff), int64(span.LastOff), true, shardID, fromLSN, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *segmentMeta) endOfBatches() int64 {
+	if s.sealed {
+		return s.dataEndOff
+	}
+	return s.writeOff
+}
+
+// replaySegmentRangeLocked reads batch frames starting at startOff. When
+// filterShard is true, endLimit is inclusive of the batch starting at endLimit
+// (ShardSpan.LastOff); otherwise endLimit is the exclusive end of batch data.
+func (w *WAL) replaySegmentRangeLocked(
+	seg *segmentMeta,
+	startOff int64,
+	endLimit int64,
+	filterShard bool,
+	shardID uint32,
+	fromLSN uint64,
+	fn func(Record) error,
+) error {
+	var f sys.File
+	var closeAfter bool
+	if seg.file != nil {
+		f = seg.file
+	} else {
+		var err error
+		f, err = w.fs.Open(seg.name)
+		if err != nil {
+			return fmt.Errorf("statestore/wal: open %s for replay: %w", seg.name, err)
+		}
+		closeAfter = true
+	}
+	if closeAfter {
+		defer func() { _ = f.Close() }()
+	}
+
+	dataEnd := seg.endOfBatches()
+	var hdrRaw [BatchHeaderSize]byte
+	off := startOff
+
+	for {
+		if filterShard {
+			if off > endLimit || off >= dataEnd {
+				break
+			}
+		} else {
+			if off >= endLimit {
+				break
+			}
+		}
+
+		if dataEnd-off < BatchHeaderSize {
+			return fmt.Errorf("%w: %s truncated batch header at offset %d", ErrCorruptBatch, seg.name, off)
+		}
+		if _, err := readFullAt(f, hdrRaw[:], off); err != nil {
+			return fmt.Errorf("statestore/wal: read batch header %s@%d: %w", seg.name, off, err)
+		}
+		bhdr, err := decodeBatchHeader(hdrRaw[:])
+		if err != nil {
+			return fmt.Errorf("%w: %s@%d: %v", ErrCorruptBatch, seg.name, off, err)
+		}
+		nextOff := off + BatchHeaderSize + int64(bhdr.CompressedLen)
+		if nextOff > dataEnd || nextOff < off {
+			return fmt.Errorf("%w: %s@%d batch extends past segment end %d", ErrCorruptBatch, seg.name, off, dataEnd)
+		}
+
+		// Skip payload reads for batches entirely below fromLSN.
+		if bhdr.LastLSN < fromLSN {
+			off = nextOff
+			continue
+		}
+
+		payload := make([]byte, bhdr.CompressedLen)
+		if _, err := readFullAt(f, payload, off+BatchHeaderSize); err != nil {
+			return fmt.Errorf("statestore/wal: read batch payload %s@%d: %w", seg.name, off, err)
+		}
+		recs, err := decodeBatchPayload(seg.id, hdrRaw[:], bhdr, payload)
+		if err != nil {
+			return fmt.Errorf("%w: %s@%d: %v", ErrCorruptBatch, seg.name, off, err)
+		}
+
+		for i := range recs {
+			rec := recs[i]
+			if rec.LSN < fromLSN {
+				continue
+			}
+			if filterShard && rec.ShardID != shardID {
+				continue
+			}
+			if err := fn(rec); err != nil {
+				return err
+			}
+		}
+		off = nextOff
+	}
+	return nil
+}
+
+// SealActiveSegment flushes any pending buffered records and seals/rotates the
+// active WAL segment off-lock when it contains at least one record. This allows
+// quiet shards to seal an aging active segment so Reclaim can delete it instead
+// of pinning disk space indefinitely.
+func (w *WAL) SealActiveSegment() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.closing {
+		return ErrWALClosed
+	}
+	if w.halted {
+		return w.haltedErrLocked()
+	}
+	if len(w.pending) > 0 {
+		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+			return err
+		}
+	}
+	for w.flushing {
+		w.leaderCond.Wait()
+	}
+	if w.closed || w.closing {
+		return ErrWALClosed
+	}
+	if w.halted {
+		return w.haltedErrLocked()
+	}
+	if w.active == nil || w.active.recordCount == 0 {
+		return nil
+	}
+
+	w.flushing = true
+	w.inFlightMaxLSN = 0
+	err := w.sealAndRotateOffLockLocked()
+	w.flushing = false
+	w.inFlightMaxLSN = 0
+	if len(w.pending) > 0 && w.flushTimer == nil && !w.halted && !w.closing {
+		if delay := w.WALDelay(); delay > 0 {
+			rem := delay - (w.clock.MonoNow() - w.firstPendingMono)
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+			w.scheduleFlushTimerLocked(rem)
+		}
+	}
+	w.leaderCond.Broadcast()
+	return err
+}
+
+// Reclaim deletes the oldest sealed WAL segments whose per-shard index entries
+// all satisfy span.MaxLSN < minCheckpointLSN(span.ShardID), while retaining at
+// least keepReplayBytes of the newest sealed segments for follower rejoin.
+//
+// The active segment is never reclaimed. Reclamation stops at the first pinned
+// segment so the retained WAL always forms a contiguous LSN suffix.
+func (w *WAL) Reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBytes int64) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for w.flushing {
+		w.leaderCond.Wait()
+	}
+
+	if w.closed || w.closing {
+		return 0, ErrWALClosed
+	}
+	if w.halted {
+		return 0, w.haltedErrLocked()
+	}
+
+	// Collect sealed segments (all sealed segments precede the optional active segment).
+	sealedCount := 0
+	for _, seg := range w.segments {
+		if seg.sealed {
+			sealedCount++
+		}
+	}
+	if sealedCount == 0 {
+		w.pinnedSegments = 0
+		return 0, nil
+	}
+
+	// Never delete the last remaining WAL segment when there is no active
+	// segment so Open always retains the monotonic LSN floor across restarts.
+	maxReclaimable := sealedCount
+	if w.active == nil && maxReclaimable >= len(w.segments) && maxReclaimable > 0 {
+		maxReclaimable = len(w.segments) - 1
+	}
+
+	// Protect at least keepReplayBytes of the newest sealed segments.
+	keepFromIdx := maxReclaimable
+	if keepReplayBytes > 0 {
+		var retained int64
+		for i := sealedCount - 1; i >= 0 && retained < keepReplayBytes; i-- {
+			retained += w.segments[i].fileSize
+			if i < keepFromIdx {
+				keepFromIdx = i
+			}
+		}
+	}
+
+	reclaimed := 0
+	var removeErr error
+	for i := 0; i < keepFromIdx; i++ {
+		seg := w.segments[i]
+		if !segCanReclaim(seg, minCheckpointLSN) {
+			break
+		}
+		if err := w.fs.Remove(seg.name); err != nil {
+			removeErr = err
+			break
+		}
+		reclaimed++
+	}
+
+	if reclaimed > 0 {
+		rem := copy(w.segments, w.segments[reclaimed:])
+		clear(w.segments[rem:])
+		w.segments = w.segments[:rem]
+		w.reclaimedSegments += int64(reclaimed)
+		w.recomputeOldestRetainedLSNLocked()
+	}
+	w.pinnedSegments = int64(keepFromIdx - reclaimed)
+
+	if removeErr != nil {
+		return reclaimed, w.haltLocked(removeErr)
+	}
+	if reclaimed > 0 {
+		if err := w.fs.SyncDir(); err != nil {
+			return reclaimed, w.haltLocked(err)
+		}
+	}
+	return reclaimed, nil
+}
+
+func segCanReclaim(seg *segmentMeta, minCheckpointLSN func(shardID uint32) uint64) bool {
+	if minCheckpointLSN == nil {
+		return false
+	}
+	for i := range seg.sortedSpans {
+		sp := &seg.sortedSpans[i]
+		if sp.MaxLSN >= minCheckpointLSN(sp.ShardID) {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *WAL) recomputeOldestRetainedLSNLocked() {
+	for _, seg := range w.segments {
+		if seg.minLSN > 0 {
+			w.oldestRetainedLSN = seg.minLSN
+			return
+		}
+	}
+	if w.durableLSN > 0 {
+		w.oldestRetainedLSN = w.durableLSN + 1
+	} else {
+		w.oldestRetainedLSN = 0
+	}
+}
+
+// Close flushes any pending buffered records (unless the WAL is halted after a
+// durability error) and closes open file handles.
+func (w *WAL) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil
+	}
+	if w.closing {
+		for w.closing && !w.closed {
+			w.leaderCond.Wait()
+		}
+		return nil
+	}
+	w.closing = true
+	for w.flushing {
+		w.leaderCond.Wait()
+	}
+	w.stopFlushTimerLocked()
+
+	var flushErr error
+	if !w.halted && len(w.pending) > 0 {
+		flushErr = w.leadFlushLocked()
+	}
+	var haltedErr error
+	if w.halted && (len(w.pending) > 0 || w.durableLSN < w.stagedLSN) {
+		haltedErr = w.haltedErrLocked()
+	}
+	if w.pendingDone != nil {
+		close(w.pendingDone)
+		w.pendingDone = nil
+		w.pendingLeaderWaiter = false
+	}
+	closeErr := w.closeActiveHandle()
+	w.closed = true
+	w.closing = false
+	clear(w.pending)
+	clear(w.recyclePending)
+	w.pending = nil
+	w.pendingArena = nil
+	w.recyclePending = nil
+	w.recycleArena = nil
+	w.encScratch = batchEncoderScratch{}
+	w.leaderCond.Broadcast()
+	if flushErr != nil {
+		return flushErr
+	}
+	if haltedErr != nil {
+		return haltedErr
+	}
+	return closeErr
+}
+
+// DurableLSN returns the highest LSN guaranteed Fdatasync'd to disk.
+func (w *WAL) DurableLSN() uint64 {
+	return w.durableLSNAtomic.Load()
+}
+
+// StagedLSN returns the highest LSN accepted into the WAL (including buffered
+// records not yet flushed under T_wal > 0).
+func (w *WAL) StagedLSN() uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.stagedLSN
+}
+
+// LastLSN returns the highest LSN assigned by the WAL (equal to DurableLSN
+// after recovery or when no buffered records are pending).
+func (w *WAL) LastLSN() uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.stagedLSN
+}
+
+// OldestRetainedLSN returns the lowest LSN still present in any retained WAL
+// segment (or DurableLSN+1 if all prior segments were reclaimed).
+func (w *WAL) OldestRetainedLSN() uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.oldestRetainedLSN
+}
+
+// PinnedSegments returns the number of sealed segments eligible for reclamation
+// (older than keepReplayBytes) that remained pinned at the last Reclaim call.
+func (w *WAL) PinnedSegments() int64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.pinnedSegments
+}
+
+// ShardState returns the latest durable state for shardID.
+func (w *WAL) ShardState(shardID uint32) (ShardState, bool) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	st, ok := w.durableShards[shardID]
+	return st, ok
+}
+
+// AllShardStates returns a copy of all known durable per-shard states.
+func (w *WAL) AllShardStates() map[uint32]ShardState {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make(map[uint32]ShardState, len(w.durableShards))
+	for k, v := range w.durableShards {
+		out[k] = v
+	}
+	return out
+}
+
+// Halted reports whether the WAL has latched a durability error.
+func (w *WAL) Halted() bool {
+	return w.haltedAtomic.Load()
+}
+
+// HaltErr returns the underlying error that caused the WAL to halt, or nil.
+func (w *WAL) HaltErr() error {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.haltErr
+}
+
+// SegmentSpans returns a copy of the ShardSpan index for segment segID.
+func (w *WAL) SegmentSpans(segID uint64) ([]ShardSpan, bool) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for _, seg := range w.segments {
+		if seg.id != segID {
+			continue
+		}
+		if seg.sealed {
+			cp := make([]ShardSpan, len(seg.sortedSpans))
+			copy(cp, seg.sortedSpans)
+			return cp, true
+		}
+		return sortedSpansFromMap(seg.shardSpans), true
+	}
+	return nil, false
+}
+
+// Stats returns a point-in-time snapshot of WAL metrics.
+func (w *WAL) Stats() Stats {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	sealed := 0
+	var sealedMaxLSN uint64
+	for _, seg := range w.segments {
+		if seg.sealed {
+			sealed++
+			if seg.maxLSN > sealedMaxLSN {
+				sealedMaxLSN = seg.maxLSN
+			}
+		}
+	}
+	return Stats{
+		Segments:          len(w.segments),
+		SealedSegments:    sealed,
+		SealedMaxLSN:      sealedMaxLSN,
+		PinnedSegments:    w.pinnedSegments,
+		DurableLSN:        w.durableLSN,
+		StagedLSN:         w.stagedLSN,
+		OldestRetainedLSN: w.oldestRetainedLSN,
+		PendingRecords:    len(w.pending),
+		PendingBytes:      w.pendingBytes,
+		BatchesWritten:    w.batchesWritten,
+		LZ4Batches:        w.lz4Batches,
+		RecordsWritten:    w.recordsWritten,
+		RawBytesWritten:   w.rawBytesWritten,
+		DiskBytesWritten:  w.diskBytesWritten,
+		ReclaimedSegments: w.reclaimedSegments,
+		Halted:            w.halted,
+	}
+}

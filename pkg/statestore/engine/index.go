@@ -569,6 +569,62 @@ func (sp *indexSprig) pushTombstoneLocked(slot uint32) {
 	sp.tombCount++
 }
 
+// repositionTombstoneLocked inserts (or moves) slot into sp's intrusive FIFO
+// tombstone list in ascending LastTouchSec order so reclaimExpiredLocked always
+// sees oldest tombstones first even when recovery adjusts LastTouchSec.
+func (sp *indexSprig) repositionTombstoneLocked(slot uint32) {
+	if sp.isInTombListLocked(slot) {
+		sp.unlinkTombstoneLocked(slot)
+	}
+	ts := sp.entries[slot].LastTouchSec
+	sp.tombPrev[slot] = 0
+	sp.tombNext[slot] = 0
+
+	if sp.tombTail == NilSlot {
+		sp.tombHead = slot
+		sp.tombTail = slot
+		sp.tombCount++
+		return
+	}
+	// Fast path: newer or equal to tail.
+	if sp.entries[sp.tombTail].LastTouchSec <= ts {
+		sp.tombPrev[slot] = sp.tombTail + 1
+		sp.tombNext[sp.tombTail] = slot + 1
+		sp.tombTail = slot
+		sp.tombCount++
+		return
+	}
+	// Walk backward from tail to find the last node with LastTouchSec <= ts.
+	cur := sp.tombTail
+	for cur != NilSlot && sp.entries[cur].LastTouchSec > ts {
+		prevEnc := sp.tombPrev[cur]
+		if prevEnc == 0 {
+			cur = NilSlot
+		} else {
+			cur = prevEnc - 1
+		}
+	}
+	if cur == NilSlot {
+		// Insert at head.
+		oldHead := sp.tombHead
+		sp.tombNext[slot] = oldHead + 1
+		sp.tombPrev[oldHead] = slot + 1
+		sp.tombHead = slot
+	} else {
+		// Insert right after cur.
+		nextEnc := sp.tombNext[cur]
+		sp.tombPrev[slot] = cur + 1
+		sp.tombNext[slot] = nextEnc
+		sp.tombNext[cur] = slot + 1
+		if nextEnc != 0 {
+			sp.tombPrev[nextEnc-1] = slot + 1
+		} else {
+			sp.tombTail = slot
+		}
+	}
+	sp.tombCount++
+}
+
 // unlinkTombstoneLocked removes slot from sp's intrusive FIFO tombstone list in
 // O(1) and decrements tombCount (used on Migrate overwrite, tombstone reuse, or
 // stale non-tombstone link cleanup).

@@ -1,0 +1,540 @@
+package wal
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/pierrec/lz4/v4"
+)
+
+const (
+	// DefaultSegmentBytes is the default target size (64 MiB) at which an active
+	// WAL segment seals its per-shard index footer and rotates to the next segment.
+	DefaultSegmentBytes int64 = 64 << 20
+	// DefaultMaxBatchBytes is the default buffered batch size (256 KiB) that
+	// triggers an automatic flush even when T_wal > 0.
+	DefaultMaxBatchBytes int = 256 << 10
+
+	// SegmentHeaderSize is the fixed 40-byte header at offset 0 of every segment.
+	SegmentHeaderSize = 40
+	// BatchHeaderSize is the fixed 40-byte header preceding every batch payload.
+	BatchHeaderSize = 40
+	// SegmentTrailerSize is the fixed 24-byte trailer at EOF of every sealed segment.
+	SegmentTrailerSize = 24
+
+	segmentVersion uint16 = 1
+	batchVersion   uint8  = 1
+	trailerVersion uint16 = 1
+
+	batchFlagLZ4 uint8 = 1 << 0
+
+	footerHeaderSize = 24
+	shardSpanSize    = 48
+
+	// maxDecodableBatchRawBytes caps single-batch allocation during recovery so
+	// a corrupted RawLen header cannot trigger an OOM panic.
+	maxDecodableBatchRawBytes = 128 << 20
+	// maxSegmentBytes caps segment size so uint32 shard offsets in the footer
+	// cannot overflow.
+	maxSegmentBytes int64 = math.MaxUint32 - (64 << 20)
+)
+
+var (
+	segmentMagic = [4]byte{'I', 'W', 'A', 'L'}
+	batchMagic   = [4]byte{'I', 'B', 'A', 'T'}
+	footerMagic  = [4]byte{'I', 'F', 'T', 'R'}
+	trailerMagic = [4]byte{'I', 'E', 'N', 'D'}
+
+	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+)
+
+// ShardSpan records the byte range, LSN bounds, and latest shard state for a
+// single virtual shard inside a sealed (or active) WAL segment.
+type ShardSpan struct {
+	ShardID        uint32
+	FirstOff       uint32
+	LastOff        uint32
+	MinLSN         uint64
+	MaxLSN         uint64
+	RecordCount    uint32
+	LastTerm       uint64
+	LastPrefixHash uint64
+}
+
+// ShardState summarizes the latest durable position and hash chain for a shard.
+type ShardState struct {
+	ShardID    uint32
+	LastTerm   uint64
+	DurableLSN uint64
+	PrefixHash uint64
+}
+
+func segmentFilename(segID uint64) string {
+	return fmt.Sprintf("wal-%08d.seg", segID)
+}
+
+func parseSegmentFilename(name string) (uint64, bool) {
+	if !strings.HasPrefix(name, "wal-") || !strings.HasSuffix(name, ".seg") {
+		return 0, false
+	}
+	numStr := name[len("wal-") : len(name)-len(".seg")]
+	if len(numStr) == 0 {
+		return 0, false
+	}
+	for i := 0; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.ParseUint(numStr, 10, 64)
+	if err != nil || id == 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// Segment header layout (40 bytes):
+//
+//	[0..4)   Magic        "IWAL"
+//	[4..6)   Version      uint16 LE
+//	[6..8)   Flags        uint16 LE
+//	[8..16)  SegmentID    uint64 LE
+//	[16..24) CreatedSec   int64 LE
+//	[24..32) BaseLSN      uint64 LE (WAL durableLSN at segment creation)
+//	[32..36) HeaderCRC32C uint32 LE (CRC32C over [0..32) || [36..40))
+//	[36..40) Reserved     uint32 LE (0)
+type segmentHeader struct {
+	Version    uint16
+	Flags      uint16
+	SegmentID  uint64
+	CreatedSec int64
+	BaseLSN    uint64
+}
+
+func encodeSegmentHeader(h segmentHeader) [SegmentHeaderSize]byte {
+	var buf [SegmentHeaderSize]byte
+	copy(buf[0:4], segmentMagic[:])
+	binary.LittleEndian.PutUint16(buf[4:6], h.Version)
+	binary.LittleEndian.PutUint16(buf[6:8], h.Flags)
+	binary.LittleEndian.PutUint64(buf[8:16], h.SegmentID)
+	binary.LittleEndian.PutUint64(buf[16:24], uint64(h.CreatedSec))
+	binary.LittleEndian.PutUint64(buf[24:32], h.BaseLSN)
+	// buf[36:40] Reserved = 0
+	crc := crc32.Update(0, crc32cTable, buf[0:32])
+	crc = crc32.Update(crc, crc32cTable, buf[36:40])
+	binary.LittleEndian.PutUint32(buf[32:36], crc)
+	return buf
+}
+
+func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
+	if len(buf) < SegmentHeaderSize {
+		return segmentHeader{}, errors.New("short segment header")
+	}
+	if buf[0] != segmentMagic[0] || buf[1] != segmentMagic[1] || buf[2] != segmentMagic[2] || buf[3] != segmentMagic[3] {
+		return segmentHeader{}, errors.New("bad segment magic")
+	}
+	wantCRC := binary.LittleEndian.Uint32(buf[32:36])
+	gotCRC := crc32.Update(0, crc32cTable, buf[0:32])
+	gotCRC = crc32.Update(gotCRC, crc32cTable, buf[36:40])
+	if gotCRC != wantCRC {
+		return segmentHeader{}, errors.New("segment header crc mismatch")
+	}
+	ver := binary.LittleEndian.Uint16(buf[4:6])
+	if ver != segmentVersion {
+		return segmentHeader{}, fmt.Errorf("unsupported segment version %d", ver)
+	}
+	reserved := binary.LittleEndian.Uint32(buf[36:40])
+	if reserved != 0 {
+		return segmentHeader{}, errors.New("non-zero segment header reserved field")
+	}
+	return segmentHeader{
+		Version:    ver,
+		Flags:      binary.LittleEndian.Uint16(buf[6:8]),
+		SegmentID:  binary.LittleEndian.Uint64(buf[8:16]),
+		CreatedSec: int64(binary.LittleEndian.Uint64(buf[16:24])),
+		BaseLSN:    binary.LittleEndian.Uint64(buf[24:32]),
+	}, nil
+}
+
+// Batch frame header layout (40 bytes):
+//
+//	[0..4)   BatchMagic    "IBAT"
+//	[4..5)   Version       uint8 (1)
+//	[5..6)   Flags         uint8 (bit0 = LZ4)
+//	[6..8)   Reserved      uint16 LE (0)
+//	[8..12)  CompressedLen uint32 LE
+//	[12..16) RawLen        uint32 LE
+//	[16..20) RecordCount   uint32 LE
+//	[20..28) FirstLSN      uint64 LE
+//	[28..36) LastLSN       uint64 LE
+//	[36..40) BatchCRC32C   uint32 LE (CRC32C over segID_LE8 || hdr[4..36) || on-disk payload)
+type batchHeader struct {
+	Version       uint8
+	Flags         uint8
+	Reserved      uint16
+	CompressedLen uint32
+	RawLen        uint32
+	RecordCount   uint32
+	FirstLSN      uint64
+	LastLSN       uint64
+	CRC32C        uint32
+}
+
+type batchEncoderScratch struct {
+	rawBuf   []byte
+	frameBuf []byte
+	lz4Comp  lz4.Compressor
+}
+
+func (s *batchEncoderScratch) resetOrShrink(maxCap int) {
+	if cap(s.rawBuf) > maxCap {
+		s.rawBuf = nil
+	} else {
+		s.rawBuf = s.rawBuf[:0]
+	}
+	if cap(s.frameBuf) > maxCap {
+		s.frameBuf = nil
+	} else {
+		s.frameBuf = s.frameBuf[:0]
+	}
+}
+
+func computeBatchCRC32C(segID uint64, hdrFields []byte, payload []byte) uint32 {
+	var segIDBytes [8]byte
+	binary.LittleEndian.PutUint64(segIDBytes[:], segID)
+	crc := crc32.Update(0, crc32cTable, segIDBytes[:])
+	crc = crc32.Update(crc, crc32cTable, hdrFields)
+	return crc32.Update(crc, crc32cTable, payload)
+}
+
+func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
+	if len(recs) == 0 {
+		return nil, 0, false, errors.New("empty batch")
+	}
+	totalRaw := 0
+	for i := range recs {
+		sz, err := encodedRecordSize(&recs[i])
+		if err != nil {
+			return nil, 0, false, err
+		}
+		totalRaw += sz
+	}
+	if uint64(totalRaw) > maxDecodableBatchRawBytes {
+		return nil, 0, false, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, totalRaw, maxDecodableBatchRawBytes)
+	}
+
+	if cap(sc.rawBuf) < totalRaw {
+		sc.rawBuf = make([]byte, 0, totalRaw)
+	}
+	raw := sc.rawBuf[:0]
+	for i := range recs {
+		raw = appendEncodedRecord(raw, &recs[i])
+	}
+	sc.rawBuf = raw
+
+	bound := 0
+	if useLZ4 {
+		bound = lz4.CompressBlockBound(len(raw))
+	}
+	neededPayloadCap := len(raw)
+	if bound > neededPayloadCap {
+		neededPayloadCap = bound
+	}
+	neededFrameCap := BatchHeaderSize + neededPayloadCap
+	if cap(sc.frameBuf) < neededFrameCap {
+		sc.frameBuf = make([]byte, neededFrameCap)
+	}
+	frameBuf := sc.frameBuf[:neededFrameCap]
+
+	var payloadLen int
+	var flags uint8
+	if useLZ4 && bound > 0 {
+		n, compErr := sc.lz4Comp.CompressBlock(raw, frameBuf[BatchHeaderSize:BatchHeaderSize+bound])
+		if compErr == nil && n > 0 && n < len(raw) {
+			payloadLen = n
+			flags |= batchFlagLZ4
+			compressed = true
+		}
+	}
+	if !compressed {
+		copy(frameBuf[BatchHeaderSize:BatchHeaderSize+len(raw)], raw)
+		payloadLen = len(raw)
+	}
+
+	frame = frameBuf[:BatchHeaderSize+payloadLen]
+	copy(frame[0:4], batchMagic[:])
+	frame[4] = batchVersion
+	frame[5] = flags
+	frame[6] = 0
+	frame[7] = 0
+	binary.LittleEndian.PutUint32(frame[8:12], uint32(payloadLen))
+	binary.LittleEndian.PutUint32(frame[12:16], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(recs)))
+	binary.LittleEndian.PutUint64(frame[20:28], recs[0].LSN)
+	binary.LittleEndian.PutUint64(frame[28:36], recs[len(recs)-1].LSN)
+
+	crc := computeBatchCRC32C(segID, frame[4:36], frame[BatchHeaderSize:])
+	binary.LittleEndian.PutUint32(frame[36:40], crc)
+	return frame, len(raw), compressed, nil
+}
+
+func decodeBatchHeader(buf []byte) (batchHeader, error) {
+	if len(buf) < BatchHeaderSize {
+		return batchHeader{}, errors.New("short batch header")
+	}
+	if buf[0] != batchMagic[0] || buf[1] != batchMagic[1] || buf[2] != batchMagic[2] || buf[3] != batchMagic[3] {
+		return batchHeader{}, errors.New("bad batch magic")
+	}
+	h := batchHeader{
+		Version:       buf[4],
+		Flags:         buf[5],
+		Reserved:      binary.LittleEndian.Uint16(buf[6:8]),
+		CompressedLen: binary.LittleEndian.Uint32(buf[8:12]),
+		RawLen:        binary.LittleEndian.Uint32(buf[12:16]),
+		RecordCount:   binary.LittleEndian.Uint32(buf[16:20]),
+		FirstLSN:      binary.LittleEndian.Uint64(buf[20:28]),
+		LastLSN:       binary.LittleEndian.Uint64(buf[28:36]),
+		CRC32C:        binary.LittleEndian.Uint32(buf[36:40]),
+	}
+	if h.Version != batchVersion {
+		return batchHeader{}, fmt.Errorf("unsupported batch version %d", h.Version)
+	}
+	if h.Flags & ^batchFlagLZ4 != 0 {
+		return batchHeader{}, fmt.Errorf("unknown batch flags 0x%x", h.Flags)
+	}
+	if h.Reserved != 0 {
+		return batchHeader{}, errors.New("non-zero batch reserved bytes")
+	}
+	if h.RecordCount == 0 || h.RawLen == 0 || h.CompressedLen == 0 {
+		return batchHeader{}, errors.New("empty batch dimensions")
+	}
+	if h.RawLen > maxDecodableBatchRawBytes {
+		return batchHeader{}, fmt.Errorf("batch raw size %d exceeds limit", h.RawLen)
+	}
+	if h.Flags&batchFlagLZ4 == 0 {
+		if h.CompressedLen != h.RawLen {
+			return batchHeader{}, errors.New("uncompressed batch length mismatch")
+		}
+	} else if h.CompressedLen > maxDecodableBatchRawBytes {
+		return batchHeader{}, fmt.Errorf("batch compressed size %d exceeds limit", h.CompressedLen)
+	}
+	if h.FirstLSN == 0 || h.FirstLSN > h.LastLSN {
+		return batchHeader{}, errors.New("invalid batch LSN range")
+	}
+	return h, nil
+}
+
+func decodeBatchPayload(segID uint64, hdrBytes []byte, hdr batchHeader, payload []byte) ([]Record, error) {
+	if uint32(len(payload)) != hdr.CompressedLen {
+		return nil, errors.New("batch payload length mismatch")
+	}
+	gotCRC := computeBatchCRC32C(segID, hdrBytes[4:36], payload)
+	if gotCRC != hdr.CRC32C {
+		return nil, errors.New("batch crc mismatch")
+	}
+
+	var raw []byte
+	if hdr.Flags&batchFlagLZ4 != 0 {
+		raw = make([]byte, hdr.RawLen)
+		n, err := lz4.UncompressBlock(payload, raw)
+		if err != nil {
+			return nil, fmt.Errorf("lz4 decompress: %w", err)
+		}
+		if uint32(n) != hdr.RawLen {
+			return nil, fmt.Errorf("lz4 decompress size %d, want %d", n, hdr.RawLen)
+		}
+	} else {
+		raw = payload
+	}
+
+	recs := make([]Record, 0, hdr.RecordCount)
+	off := 0
+	var prevLSN uint64
+	for i := uint32(0); i < hdr.RecordCount; i++ {
+		rec, nextOff, err := decodeRecordAt(raw, off)
+		if err != nil {
+			return nil, fmt.Errorf("record %d: %w", i, err)
+		}
+		if rec.LSN == 0 || (i > 0 && rec.LSN <= prevLSN) {
+			return nil, fmt.Errorf("record %d non-monotonic LSN %d after %d", i, rec.LSN, prevLSN)
+		}
+		prevLSN = rec.LSN
+		off = nextOff
+		recs = append(recs, rec)
+	}
+	if off != len(raw) {
+		return nil, fmt.Errorf("trailing %d bytes after %d records", len(raw)-off, hdr.RecordCount)
+	}
+	if recs[0].LSN != hdr.FirstLSN || recs[len(recs)-1].LSN != hdr.LastLSN {
+		return nil, errors.New("batch header LSN bounds mismatch")
+	}
+	return recs, nil
+}
+
+// Segment footer layout (variable length, immediately preceding SegmentTrailer):
+//
+//	Header (24 bytes):
+//	  [0..4)   FooterMagic  "IFTR"
+//	  [4..8)   EntryCount   uint32 LE
+//	  [8..16)  MinLSN       uint64 LE
+//	  [16..24) MaxLSN       uint64 LE
+//	Entries (EntryCount * 48 bytes, sorted ascending by ShardID):
+//	  [0..4)   ShardID        uint32 LE
+//	  [4..8)   FirstOff       uint32 LE
+//	  [8..12)  LastOff        uint32 LE
+//	  [12..20) MinLSN         uint64 LE
+//	  [20..28) MaxLSN         uint64 LE
+//	  [28..32) RecordCount    uint32 LE
+//	  [32..40) LastTerm       uint64 LE
+//	  [40..48) LastPrefixHash uint64 LE
+//
+// Segment trailer layout (24 bytes at EOF):
+//
+//	[0..8)   FooterOff    uint64 LE
+//	[8..12)  FooterLen    uint32 LE
+//	[12..16) FooterCRC32C uint32 LE (CRC32C over footerBytes || trailer[0..12) || trailer[16..24))
+//	[16..20) TrailerMagic "IEND"
+//	[20..22) Version      uint16 LE (1)
+//	[22..24) Flags        uint16 LE (0)
+type segmentTrailer struct {
+	FooterOff    uint64
+	FooterLen    uint32
+	FooterCRC32C uint32
+	Version      uint16
+	Flags        uint16
+}
+
+type segmentFooter struct {
+	MinLSN       uint64
+	MaxLSN       uint64
+	TotalRecords uint32
+	Spans        []ShardSpan
+}
+
+func encodeFooterAndTrailer(footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan) ([]byte, error) {
+	footerLen64 := uint64(footerHeaderSize) + uint64(len(spans))*uint64(shardSpanSize)
+	if uint64(len(spans)) > math.MaxUint32 || footerLen64 > math.MaxUint32 {
+		return nil, fmt.Errorf("footer length %d exceeds uint32", footerLen64)
+	}
+	footerLen := int(footerLen64)
+	buf := make([]byte, footerLen+SegmentTrailerSize)
+
+	copy(buf[0:4], footerMagic[:])
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(spans)))
+	binary.LittleEndian.PutUint64(buf[8:16], minLSN)
+	binary.LittleEndian.PutUint64(buf[16:24], maxLSN)
+
+	off := footerHeaderSize
+	for i := range spans {
+		sp := &spans[i]
+		binary.LittleEndian.PutUint32(buf[off:off+4], sp.ShardID)
+		binary.LittleEndian.PutUint32(buf[off+4:off+8], sp.FirstOff)
+		binary.LittleEndian.PutUint32(buf[off+8:off+12], sp.LastOff)
+		binary.LittleEndian.PutUint64(buf[off+12:off+20], sp.MinLSN)
+		binary.LittleEndian.PutUint64(buf[off+20:off+28], sp.MaxLSN)
+		binary.LittleEndian.PutUint32(buf[off+28:off+32], sp.RecordCount)
+		binary.LittleEndian.PutUint64(buf[off+32:off+40], sp.LastTerm)
+		binary.LittleEndian.PutUint64(buf[off+40:off+48], sp.LastPrefixHash)
+		off += shardSpanSize
+	}
+
+	tr := buf[footerLen:]
+	binary.LittleEndian.PutUint64(tr[0:8], footerOff)
+	binary.LittleEndian.PutUint32(tr[8:12], uint32(footerLen))
+	copy(tr[16:20], trailerMagic[:])
+	binary.LittleEndian.PutUint16(tr[20:22], trailerVersion)
+	binary.LittleEndian.PutUint16(tr[22:24], 0)
+
+	crc := crc32.Update(0, crc32cTable, buf[:footerLen])
+	crc = crc32.Update(crc, crc32cTable, tr[0:12])
+	crc = crc32.Update(crc, crc32cTable, tr[16:24])
+	binary.LittleEndian.PutUint32(tr[12:16], crc)
+
+	return buf, nil
+}
+
+func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
+	if len(tr) < SegmentTrailerSize {
+		return segmentTrailer{}, errors.New("short segment trailer")
+	}
+	if tr[16] != trailerMagic[0] || tr[17] != trailerMagic[1] || tr[18] != trailerMagic[2] || tr[19] != trailerMagic[3] {
+		return segmentTrailer{}, errors.New("bad trailer magic")
+	}
+	ver := binary.LittleEndian.Uint16(tr[20:22])
+	if ver != trailerVersion {
+		return segmentTrailer{}, fmt.Errorf("unsupported trailer version %d", ver)
+	}
+	flags := binary.LittleEndian.Uint16(tr[22:24])
+	if flags != 0 {
+		return segmentTrailer{}, fmt.Errorf("unsupported trailer flags 0x%x", flags)
+	}
+	return segmentTrailer{
+		FooterOff:    binary.LittleEndian.Uint64(tr[0:8]),
+		FooterLen:    binary.LittleEndian.Uint32(tr[8:12]),
+		FooterCRC32C: binary.LittleEndian.Uint32(tr[12:16]),
+		Version:      ver,
+		Flags:        flags,
+	}, nil
+}
+
+func decodeSegmentFooter(footerBytes []byte, trBytes []byte, tr segmentTrailer) (segmentFooter, error) {
+	if len(footerBytes) < footerHeaderSize {
+		return segmentFooter{}, errors.New("short footer")
+	}
+	crc := crc32.Update(0, crc32cTable, footerBytes)
+	crc = crc32.Update(crc, crc32cTable, trBytes[0:12])
+	crc = crc32.Update(crc, crc32cTable, trBytes[16:24])
+	if crc != tr.FooterCRC32C {
+		return segmentFooter{}, errors.New("footer crc mismatch")
+	}
+	if footerBytes[0] != footerMagic[0] || footerBytes[1] != footerMagic[1] || footerBytes[2] != footerMagic[2] || footerBytes[3] != footerMagic[3] {
+		return segmentFooter{}, errors.New("bad footer magic")
+	}
+	entryCount := binary.LittleEndian.Uint32(footerBytes[4:8])
+	expectedLen := uint64(footerHeaderSize) + uint64(entryCount)*uint64(shardSpanSize)
+	if expectedLen != uint64(len(footerBytes)) {
+		return segmentFooter{}, errors.New("footer length mismatch")
+	}
+	minLSN := binary.LittleEndian.Uint64(footerBytes[8:16])
+	maxLSN := binary.LittleEndian.Uint64(footerBytes[16:24])
+
+	spans := make([]ShardSpan, entryCount)
+	var totalRecords uint32
+	off := footerHeaderSize
+	for i := uint32(0); i < entryCount; i++ {
+		sp := ShardSpan{
+			ShardID:        binary.LittleEndian.Uint32(footerBytes[off : off+4]),
+			FirstOff:       binary.LittleEndian.Uint32(footerBytes[off+4 : off+8]),
+			LastOff:        binary.LittleEndian.Uint32(footerBytes[off+8 : off+12]),
+			MinLSN:         binary.LittleEndian.Uint64(footerBytes[off+12 : off+20]),
+			MaxLSN:         binary.LittleEndian.Uint64(footerBytes[off+20 : off+28]),
+			RecordCount:    binary.LittleEndian.Uint32(footerBytes[off+28 : off+32]),
+			LastTerm:       binary.LittleEndian.Uint64(footerBytes[off+32 : off+40]),
+			LastPrefixHash: binary.LittleEndian.Uint64(footerBytes[off+40 : off+48]),
+		}
+		if i > 0 && sp.ShardID <= spans[i-1].ShardID {
+			return segmentFooter{}, errors.New("unsorted shard spans in footer")
+		}
+		if sp.FirstOff < SegmentHeaderSize || sp.LastOff < sp.FirstOff || uint64(sp.LastOff) >= tr.FooterOff {
+			return segmentFooter{}, errors.New("shard span offset out of bounds")
+		}
+		if sp.MinLSN == 0 || sp.MinLSN > sp.MaxLSN {
+			return segmentFooter{}, errors.New("invalid shard span LSN range")
+		}
+		totalRecords += sp.RecordCount
+		spans[i] = sp
+		off += shardSpanSize
+	}
+
+	return segmentFooter{
+		MinLSN:       minLSN,
+		MaxLSN:       maxLSN,
+		TotalRecords: totalRecords,
+		Spans:        spans,
+	}, nil
+}

@@ -584,6 +584,11 @@ func (s *SlabAllocator) AllocatedBytes() int64 {
 	return total
 }
 
+// ArenaBytes returns the total byte capacity of the anonymous mmap slab arena.
+func (s *SlabAllocator) ArenaBytes() int64 {
+	return int64(s.numSlabs) * SlabSize
+}
+
 // Stats returns a non-destructive snapshot of arena utilization without
 // draining per-class local caches.
 func (s *SlabAllocator) Stats() SlabStats {

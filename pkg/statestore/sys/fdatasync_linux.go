@@ -1,0 +1,58 @@
+//go:build linux
+
+package sys
+
+import (
+	"errors"
+
+	"golang.org/x/sys/unix"
+)
+
+// Fdatasync flushes file data and size-critical metadata without forcing full
+// inode metadata syncs via fsync.
+func (o *osFile) Fdatasync() error {
+	raw, err := o.f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var syncErr error
+	if err := raw.Control(func(fd uintptr) {
+		for {
+			syncErr = unix.Fdatasync(int(fd))
+			if !errors.Is(syncErr, unix.EINTR) {
+				break
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	return syncErr
+}
+
+// Preallocate reserves up to size bytes of disk extents via fallocate with
+// FALLOC_FL_KEEP_SIZE so logical file Size() remains unchanged while avoiding
+// incremental extent-tree allocations during sequential appends.
+func (o *osFile) Preallocate(size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	raw, err := o.f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var allocErr error
+	if err := raw.Control(func(fd uintptr) {
+		for {
+			allocErr = unix.Fallocate(int(fd), unix.FALLOC_FL_KEEP_SIZE, 0, size)
+			if !errors.Is(allocErr, unix.EINTR) {
+				break
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if errors.Is(allocErr, unix.EOPNOTSUPP) || errors.Is(allocErr, unix.ENOSYS) {
+		return nil
+	}
+	return allocErr
+}

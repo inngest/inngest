@@ -93,6 +93,13 @@ type File interface {
 	Close() error
 }
 
+// Preallocator is optionally implemented by File implementations (such as
+// Linux OS files) to preallocate disk extents without changing logical file
+// size, minimizing extent-allocation metadata updates during Fdatasync.
+type Preallocator interface {
+	Preallocate(size int64) error
+}
+
 // FileStore abstracts directory-scoped file management for WAL segments,
 // checkpoints, Raft snapshots, and 4 MB O_DIRECT block files.
 type FileStore interface {
@@ -160,7 +167,6 @@ type osFile struct{ f *os.File }
 
 func (o *osFile) Pread(p []byte, off int64) (int, error)  { return o.f.ReadAt(p, off) }
 func (o *osFile) Pwrite(p []byte, off int64) (int, error) { return o.f.WriteAt(p, off) }
-func (o *osFile) Fdatasync() error                        { return o.f.Sync() }
 func (o *osFile) Truncate(size int64) error               { return o.f.Truncate(size) }
 func (o *osFile) Close() error                            { return o.f.Close() }
 func (o *osFile) Size() (int64, error) {
