@@ -789,9 +789,11 @@ func (st *idemStripe) getActiveLocked(k idemKey, nowMS int64) *idemEntry {
 
 // tryPutLocked sweeps up to auxMaxSweepPop expired entries in O(1), replaces
 // any existing entry for k, or allocates a free/expired slot for a fresh 24h
-// entry linked at the FIFO tail. If the stripe is full of unexpired entries, it
-// sweeps all expired head entries and fails closed with ErrIdemFull without
-// evicting any unexpired entry.
+// entry. On the normal monotonic clock path the slot is appended to the FIFO
+// tail; if a backward wall-clock step yields an earlier expiry than the tail,
+// it inserts by ascending expiresAtMS so FIFO expiry scans remain sorted. If
+// the stripe is full of unexpired entries, it sweeps all expired head entries
+// and fails closed with ErrIdemFull without evicting any unexpired entry.
 func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64) (*idemEntry, error) {
 	if len(st.slots) == 0 {
 		return nil, ErrArenaClosed
@@ -804,7 +806,11 @@ func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool,
 		ent.runID = runID
 		ent.isTombstone = isTombstone
 		ent.expiresAtMS = expiresAtMS
-		st.fifoLinkTailLocked(existingSlot)
+		if st.fifoTail != NilSlot && expiresAtMS < st.slots[st.fifoTail].expiresAtMS {
+			st.fifoInsertByExpiryLocked(existingSlot)
+		} else {
+			st.fifoLinkTailLocked(existingSlot)
+		}
 		return ent, nil
 	}
 	slot, ok := st.allocSlotLocked(nowMS)
@@ -818,7 +824,11 @@ func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool,
 	ent.occupied = true
 	ent.isTombstone = isTombstone
 	st.bucketInsertLocked(slot, k)
-	st.fifoLinkTailLocked(slot)
+	if st.fifoTail != NilSlot && expiresAtMS < st.slots[st.fifoTail].expiresAtMS {
+		st.fifoInsertByExpiryLocked(slot)
+	} else {
+		st.fifoLinkTailLocked(slot)
+	}
 	st.liveCount.Store(st.liveCount.Load() + 1)
 	return ent, nil
 }

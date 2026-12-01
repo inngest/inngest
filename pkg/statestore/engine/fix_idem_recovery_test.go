@@ -365,6 +365,14 @@ func TestFixColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) 
 		t.Fatalf("LookupIdempotency(K1) after crash = %+v, want tombstone for %s", ie, r1.RunID)
 	}
 
+	ie2, err := h.eng.LookupIdempotency(h.ctx, r1, "K2")
+	if err != nil {
+		t.Fatalf("LookupIdempotency(K2): %v", err)
+	}
+	if ie2 == nil || ie2.IsTombstone || ie2.RunID != r1.RunID {
+		t.Fatalf("LookupIdempotency(K2) after crash = %+v, want live for %s", ie2, r1.RunID)
+	}
+
 	r2 := h.newID()
 	_, err = h.eng.Create(h.ctx, statev2.CreateState{
 		Metadata: statev2.Metadata{
@@ -374,5 +382,87 @@ func TestFixColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) 
 	})
 	if !errors.Is(err, state.ErrIdentifierTombstone) {
 		t.Fatalf("Create(R2, K1) after crash = %v, want ErrIdentifierTombstone", err)
+	}
+}
+
+// TestFixColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse covers
+// the case where gen-1 (R1, "K1") is still live on cold disk while gen-2
+// Delete(R1) and gen-3 Create(R1, "K2") exist only in the WAL. On recovery,
+// recoverFromDisk must ignore gen-1's stale cold idempotency key both for
+// regular deletes (keeping "K1" tombstoned) and migration deletes (keeping "K1"
+// cleared) while preserving "K2" as live.
+func TestFixColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing.T) {
+	for _, isMigration := range []bool{false, true} {
+		name := "regular_delete"
+		if isMigration {
+			name = "migration_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newFix2Env(t, 9106,
+				WithMaxIdemEntries(64),
+				WithAuxSpillAge(time.Millisecond),
+			)
+			h.open()
+
+			r1 := h.newID()
+			h.create(r1, "K1", []byte(`"v1"`))
+			if err := h.eng.FlushRun(r1.RunID); err != nil {
+				t.Fatalf("FlushRun(R1 gen-1): %v", err)
+			}
+
+			// Delete R1 without flushing cold tombstones so gen-1 stays live on
+			// cold disk while the delete and subsequent reuse live only in WAL.
+			var delOpts []statev2.DeleteOption
+			if isMigration {
+				delOpts = append(delOpts, statev2.WithIsMigration())
+			}
+			if err := h.eng.Delete(h.ctx, r1, delOpts...); err != nil {
+				t.Fatalf("Delete(R1): %v", err)
+			}
+
+			// Advance past RunIndex tombstone TTL (5m) and reuse R1 with K2 in
+			// hot memory only (do not flush gen-2 to cold).
+			h.clock.Advance(6 * time.Minute)
+			h.create(r1, "K2", []byte(`"v2"`))
+
+			// Force K1's stripe to spill during WAL replay so K1 is not in hot
+			// idemStore when recoverFromDisk filters coldIdems.
+			k1Stripe := auxStripeIndex(explicitIdemKey(h.acct, "K1"))
+			for n, colliders := 0, 0; colliders < 6; n++ {
+				cand := fmt.Sprintf("wal-reuse-collide-%d", n)
+				if auxStripeIndex(explicitIdemKey(h.acct, cand)) != k1Stripe {
+					continue
+				}
+				h.clock.Advance(time.Millisecond)
+				h.create(h.newID(), cand, []byte(`"c"`))
+				colliders++
+			}
+
+			h.crashAndReopen()
+			defer func() { _ = h.eng.Close() }()
+
+			ie1, err := h.eng.LookupIdempotency(h.ctx, r1, "K1")
+			if err != nil {
+				t.Fatalf("LookupIdempotency(K1): %v", err)
+			}
+			if isMigration {
+				if ie1 != nil {
+					t.Fatalf("LookupIdempotency(K1) after migration delete + reuse crash = %+v, want nil", ie1)
+				}
+			} else {
+				if ie1 == nil || !ie1.IsTombstone || ie1.RunID != r1.RunID {
+					t.Fatalf("LookupIdempotency(K1) after delete + reuse crash = %+v, want tombstone for %s", ie1, r1.RunID)
+				}
+			}
+
+			ie2, err := h.eng.LookupIdempotency(h.ctx, r1, "K2")
+			if err != nil {
+				t.Fatalf("LookupIdempotency(K2): %v", err)
+			}
+			if ie2 == nil || ie2.IsTombstone || ie2.RunID != r1.RunID {
+				t.Fatalf("LookupIdempotency(K2) after crash = %+v, want live for %s", ie2, r1.RunID)
+			}
+			h.mustStep(r1, []byte(`"v2"`))
+		})
 	}
 }

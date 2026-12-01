@@ -4895,16 +4895,19 @@ func buildValidBatchFrame(segID uint64, rec wal.Record) []byte {
 }
 
 // sealTail returns footer and then a trailer that points at footerOff.  The
-// trailer CRC is CRC32C over salt, the footer and the trailer, which is the
-// sealed segment format when salt is the segment's header CRC.
-func sealTail(footerOff int, salt []byte, footer []byte) []byte {
+// trailer CRC is CRC32C over (segID, sealNonce) LE16, the footer and the
+// trailer, matching the sealed segment format.
+func sealTail(footerOff int, segID, sealNonce uint64, footer []byte) []byte {
 	tr := make([]byte, wal.SegmentTrailerSize)
 	binary.LittleEndian.PutUint64(tr[0:8], uint64(footerOff))
 	binary.LittleEndian.PutUint32(tr[8:12], uint32(len(footer)))
 	copy(tr[16:20], "IEND")
 	binary.LittleEndian.PutUint16(tr[20:22], 1)
+	var salt [16]byte
+	binary.LittleEndian.PutUint64(salt[0:8], segID)
+	binary.LittleEndian.PutUint64(salt[8:16], sealNonce)
 	tab := crc32.MakeTable(crc32.Castagnoli)
-	crc := crc32.Update(0, tab, salt)
+	crc := crc32.Update(0, tab, salt[:])
 	crc = crc32.Update(crc, tab, footer)
 	crc = crc32.Update(crc, tab, tr[0:12])
 	crc = crc32.Update(crc, tab, tr[16:24])
@@ -4959,23 +4962,24 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 		tail func(seg []byte, batchOff, tailOff int) []byte
 	}{
 		{
-			// the attack as reported, with no salt and no spans.
+			// wrong salt and no spans.
 			name: "unsalted_no_spans",
 			tail: func(seg []byte, batchOff, tailOff int) []byte {
-				return sealTail(tailOff, nil, footerBytes(0, 0))
+				return sealTail(tailOff, 0, 0, footerBytes(0, 0))
 			},
 		},
 		{
-			// the correct salt, but the footer starts inside the payload
-			// of the last batch instead of where that batch ends.
+			// the correct (SegmentID, SealNonce) salt, but the footer starts
+			// inside the payload of the last batch instead of where that batch ends.
 			name: "header_salt_footer_inside_batch",
 			tail: func(seg []byte, batchOff, tailOff int) []byte {
-				return sealTail(tailOff, seg[32:36], footerBytes(4, 4, oneSpan(batchOff)))
+				sealNonce := binary.LittleEndian.Uint64(seg[40:48])
+				return sealTail(tailOff, 1, sealNonce, footerBytes(4, 4, oneSpan(batchOff)))
 			},
 		},
 		{
 			// a batch frame header inside the payload that ends where the
-			// footer starts, but no salt.
+			// footer starts, but wrong salt.
 			name: "embedded_frame_no_salt",
 			tail: func(seg []byte, batchOff, tailOff int) []byte {
 				frame := make([]byte, wal.BatchHeaderSize+8)
@@ -4987,12 +4991,12 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 				binary.LittleEndian.PutUint64(frame[20:28], 4)
 				binary.LittleEndian.PutUint64(frame[28:36], 4)
 				footer := footerBytes(4, 4, oneSpan(tailOff))
-				return append(frame, sealTail(tailOff+len(frame), nil, footer)...)
+				return append(frame, sealTail(tailOff+len(frame), 0, 0, footer)...)
 			},
 		},
 		{
 			// a complete, valid-CRC inner IBAT batch + salted IFTR + IEND using
-			// the real HeaderCRC32C read from disk (FirstOff != dataOff).
+			// the real (SegmentID, SealNonce) read from disk (FirstOff != dataOff).
 			name: "embedded_valid_crc_frame_with_header_salt",
 			tail: func(seg []byte, batchOff, tailOff int) []byte {
 				frame := buildValidBatchFrame(1, wal.Record{
@@ -5003,7 +5007,8 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 					Payload: []byte("forged"),
 				})
 				footer := footerBytes(4, 4, oneSpan(tailOff))
-				return append(frame, sealTail(tailOff+len(frame), seg[32:36], footer)...)
+				sealNonce := binary.LittleEndian.Uint64(seg[40:48])
+				return append(frame, sealTail(tailOff+len(frame), 1, sealNonce, footer)...)
 			},
 		},
 	}
@@ -5102,10 +5107,10 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 	}
 
 	// Single-batch active segment attack: even when the attacker reads the real
-	// HeaderCRC32C from disk and sets FirstOff=dataOff, LastOff=tailOff with a
-	// complete valid-CRC inner IBAT batch + salted IFTR + IEND, Open must STILL
-	// reject the forged footer because the real first batch at dataOff extends
-	// past footerOff.
+	// (SegmentID, SealNonce) from disk and sets FirstOff=dataOff, LastOff=tailOff
+	// with a complete valid-CRC inner IBAT batch + salted IFTR + IEND, Open must
+	// STILL reject the forged footer because the real first batch at dataOff
+	// extends past footerOff.
 	for _, lz4 := range []bool{true, false} {
 		t.Run(fmt.Sprintf("single_batch_valid_crc_inner_frame_known_salt/lz4=%v", lz4), func(t *testing.T) {
 			rng := sim.NewRand(7399)
@@ -5128,7 +5133,7 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Append seg1: %v", err)
 			}
-			// Seal segment 1 so empty active segment 2 is on disk with its HeaderCRC32C readable.
+			// Seal segment 1 so empty active segment 2 is on disk with its SealNonce readable.
 			if err := w.SealActiveSegment(); err != nil {
 				t.Fatalf("SealActiveSegment: %v", err)
 			}
@@ -5155,7 +5160,8 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 			}
 			footer := footerBytes(2, 2, forgedSpan)
 			payload = append(payload, innerFrame...)
-			payload = append(payload, sealTail(tailOff+len(innerFrame), seg2[32:36], footer)...)
+			sealNonce := binary.LittleEndian.Uint64(seg2[40:48])
+			payload = append(payload, sealTail(tailOff+len(innerFrame), 2, sealNonce, footer)...)
 
 			lsn, err := w.Append(wal.Record{
 				Type:    wal.RecDeferOp,
@@ -5719,22 +5725,28 @@ func TestWALRepeatedInitialSegmentENOSPCRecovers(t *testing.T) {
 		}
 	})
 
-	t.Run("sole_zero_byte_higher_id_orphan_removed_while_post_reclaim_bitrot_fails_closed", func(t *testing.T) {
+	t.Run("sole_partial_header_higher_id_orphan_removed_while_post_reclaim_bitrot_fails_closed", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(7712))
 		clk := sim.NewSimClock(time.Unix(1700000000, 0))
 
-		// A sole zero-byte file (even with id > 1) cannot carry any durable
-		// BaseLSN or shard floor and must be cleaned up on Open.
+		// A sole segment with size <= SegmentHeaderSize (even with id == 2,
+		// e.g. 20 bytes from a partial header write) cannot be a post-Reclaim
+		// active segment (which carries at least one shard state, >= 76 bytes)
+		// and must be cleaned up on Open without advancing nextSegID.
 		f, err := fs.Open("wal-00000002.seg")
 		if err != nil {
-			t.Fatalf("create zero-byte orphan: %v", err)
+			t.Fatalf("create partial-header orphan: %v", err)
 		}
+		if _, err := f.Pwrite(bytes.Repeat([]byte("I"), 20), 0); err != nil {
+			t.Fatalf("write partial header: %v", err)
+		}
+		_ = f.Fdatasync()
 		_ = f.Close()
 		_ = fs.SyncDir()
 
 		w, err := wal.Open(fs, wal.WithClock(clk))
 		if err != nil {
-			t.Fatalf("Open with sole zero-byte seg 2: %v", err)
+			t.Fatalf("Open with sole 20-byte partial-header seg 2: %v", err)
 		}
 		if _, err := w.Append(wal.Record{
 			Type:    wal.RecSaveStep,
@@ -5743,6 +5755,12 @@ func TestWALRepeatedInitialSegmentENOSPCRecovers(t *testing.T) {
 			Payload: []byte("before-reclaim"),
 		}); err != nil {
 			t.Fatalf("Append: %v", err)
+		}
+		// nextSegID must not have been advanced by the removed sole orphan.
+		if names, err := fs.List(); err != nil {
+			t.Fatalf("List: %v", err)
+		} else if segs := filterSegFiles(names); len(segs) != 1 || segs[0] != "wal-00000001.seg" {
+			t.Fatalf("expected sole orphan removal to keep nextSegID=1, got %v", segs)
 		}
 		if err := w.SealActiveSegment(); err != nil {
 			t.Fatalf("SealActiveSegment: %v", err)
@@ -5754,9 +5772,13 @@ func TestWALRepeatedInitialSegmentENOSPCRecovers(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		// Now only the empty active segment wal-00000002.seg (>= 48 bytes)
-		// remains with durable BaseLSN and shard term floor; bit-rot on its
-		// header must fail closed and must not delete the file.
+		// Now only the empty active segment wal-00000002.seg (>= 76 bytes,
+		// holding 48B header + 28B shard state) remains with durable BaseLSN
+		// and shard term floor; bit-rot on its header must fail closed and
+		// must not delete the file.
+		if gotSize := len(fs.DurableSnapshot()["wal-00000002.seg"]); gotSize < wal.SegmentHeaderSize+28 {
+			t.Fatalf("post-Reclaim active segment size=%d, want >= %d", gotSize, wal.SegmentHeaderSize+28)
+		}
 		fs.InjectBitRot("wal-00000002.seg", 8, 0x01)
 		if _, err := wal.Open(fs, wal.WithClock(clk)); !errors.Is(err, wal.ErrCorruptSegment) {
 			t.Fatalf("Open with bit-rot on sole post-Reclaim segment: got %v, want ErrCorruptSegment", err)
@@ -5771,15 +5793,14 @@ func TestWALRepeatedInitialSegmentENOSPCRecovers(t *testing.T) {
 	})
 }
 
-// TestWALSealedLastBatchCorruptionHandling verifies both trailing and non-last
-// sealed segment handling on Open:
-//   - A trailing sealed segment whose last batch payload is corrupted must fail
-//     closed with ErrCorruptSegment instead of falling through to unsealed tail
-//     truncation and reusing acknowledged LSNs.
-//   - A non-last sealed segment skips last-batch payload decompression on Open
-//     so bit-rot in already-checkpointed history does not block startup or
-//     reclamation, while Replay over that segment still fails closed with
-//     ErrCorruptBatch.
+// TestWALSealedLastBatchCorruptionHandling verifies both trailing (isLast) and
+// non-last sealed segment handling when the last batch payload suffers bit-rot:
+//   - Open trusts the verified (SegmentID, SealNonce)-salted footer without
+//     truncating the corrupt last batch: DurableLSN stays at the sealed MaxLSN
+//     and the next Append gets MaxLSN + 1 (never reusing an acknowledged LSN).
+//   - Replay over the corrupted segment fails closed with ErrCorruptBatch.
+//   - Once checkpoint advances past the corrupted segment, Reclaim deletes it
+//     cleanly and subsequent Replay succeeds.
 func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 	// Helper to locate the payload offset of the second batch in a segment that
 	// has zero initial shard states (segment 1) and two single-record batches.
@@ -5794,7 +5815,7 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 		return secondBatchOff + wal.BatchHeaderSize + 1
 	}
 
-	t.Run("trailing_sealed_corrupt_last_batch_fails_closed", func(t *testing.T) {
+	t.Run("trailing_sealed_corrupt_last_batch_opens_preserves_lsn_fails_replay_and_reclaims", func(t *testing.T) {
 		for _, lz4 := range []bool{false, true} {
 			t.Run(fmt.Sprintf("lz4=%v", lz4), func(t *testing.T) {
 				fs := sim.NewSimFS(sim.NewRand(7721))
@@ -5836,13 +5857,64 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 				rotOff := secondBatchPayloadOff(t, snap)
 				fs.InjectBitRot("wal-00000001.seg", rotOff, 0x01)
 
-				if _, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4)); !errors.Is(err, wal.ErrCorruptSegment) {
-					t.Fatalf("Open on trailing sealed segment with corrupt last batch: got %v, want ErrCorruptSegment", err)
+				// Open trusts the verified sealed footer without truncating the
+				// corrupt batch or rolling back DurableLSN.
+				w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
+				if err != nil {
+					t.Fatalf("Open on trailing sealed segment with corrupt last batch: %v", err)
 				}
+				defer func() { _ = w2.Close() }()
 
-				// The segment must not have been truncated on disk.
 				if gotSize := len(fs.DurableSnapshot()["wal-00000001.seg"]); gotSize != origSize {
 					t.Fatalf("trailing sealed segment was truncated: size=%d, want %d", gotSize, origSize)
+				}
+				if got := w2.DurableLSN(); got != 2 {
+					t.Fatalf("DurableLSN = %d, want 2", got)
+				}
+
+				// Replay over segment 1 must fail closed with ErrCorruptBatch.
+				if err := w2.Replay(0, func(wal.Record) error { return nil }); !errors.Is(err, wal.ErrCorruptBatch) {
+					t.Fatalf("Replay(0) over corrupt trailing sealed segment: got %v, want ErrCorruptBatch", err)
+				}
+
+				// Next Append gets MaxLSN + 1 (3), never reusing the corrupt batch's LSN,
+				// and creates active segment 2.
+				nextLSN, err := w2.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("after-corrupt-sealed"),
+				})
+				if err != nil || nextLSN != 3 {
+					t.Fatalf("Append after reopen: lsn=%d err=%v, want 3 nil", nextLSN, err)
+				}
+
+				// Replay starting past segment 1 (LSN 3) succeeds.
+				var liveLSNs []uint64
+				if err := w2.Replay(3, func(r wal.Record) error {
+					liveLSNs = append(liveLSNs, r.LSN)
+					return nil
+				}); err != nil {
+					t.Fatalf("Replay(3): %v", err)
+				}
+				if len(liveLSNs) != 1 || liveLSNs[0] != 3 {
+					t.Fatalf("Replay(3) LSNs = %v, want [3]", liveLSNs)
+				}
+
+				// Once checkpoint passes segment 1 (maxLSN=2 < 3), Reclaim removes it cleanly.
+				reclaimed, err := w2.Reclaim(func(uint32) uint64 { return 3 }, 0)
+				if err != nil || reclaimed != 1 {
+					t.Fatalf("Reclaim: reclaimed=%d err=%v, want 1 nil", reclaimed, err)
+				}
+				var afterLSNs []uint64
+				if err := w2.Replay(0, func(r wal.Record) error {
+					afterLSNs = append(afterLSNs, r.LSN)
+					return nil
+				}); err != nil {
+					t.Fatalf("Replay(0) after Reclaim: %v", err)
+				}
+				if len(afterLSNs) != 1 || afterLSNs[0] != 3 {
+					t.Fatalf("Replay(0) after Reclaim LSNs = %v, want [3]", afterLSNs)
 				}
 			})
 		}
@@ -5893,15 +5965,34 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 				// Corrupt a payload byte inside segment 1's last batch while
 				// keeping its footer CRC valid.
 				seg1Bytes := fs.DurableSnapshot()["wal-00000001.seg"]
+				origSize := len(seg1Bytes)
 				rotOff := secondBatchPayloadOff(t, seg1Bytes)
 				fs.InjectBitRot("wal-00000001.seg", rotOff, 0x01)
 
-				// Open must succeed because segment 1 is not the last segment.
+				// Open must succeed without truncating segment 1.
 				w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
 				if err != nil {
 					t.Fatalf("Open with bit-rot in non-last sealed segment: %v", err)
 				}
 				defer func() { _ = w2.Close() }()
+
+				if gotSize := len(fs.DurableSnapshot()["wal-00000001.seg"]); gotSize != origSize {
+					t.Fatalf("non-last sealed segment was truncated: size=%d, want %d", gotSize, origSize)
+				}
+				if got := w2.DurableLSN(); got != 4 {
+					t.Fatalf("DurableLSN = %d, want 4", got)
+				}
+
+				// Next Append gets MaxLSN + 1 (5).
+				nextLSN, err := w2.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("after-non-last-corrupt"),
+				})
+				if err != nil || nextLSN != 5 {
+					t.Fatalf("Append after reopen: lsn=%d err=%v, want 5 nil", nextLSN, err)
+				}
 
 				// Replay covering segment 1 must still fail closed with ErrCorruptBatch.
 				if err := w2.Replay(0, func(wal.Record) error { return nil }); !errors.Is(err, wal.ErrCorruptBatch) {
@@ -5916,8 +6007,8 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 				}); err != nil {
 					t.Fatalf("Replay(3): %v", err)
 				}
-				if len(liveLSNs) != 2 || liveLSNs[0] != 3 || liveLSNs[1] != 4 {
-					t.Fatalf("Replay(3) LSNs = %v, want [3 4]", liveLSNs)
+				if len(liveLSNs) != 3 || liveLSNs[0] != 3 || liveLSNs[1] != 4 || liveLSNs[2] != 5 {
+					t.Fatalf("Replay(3) LSNs = %v, want [3 4 5]", liveLSNs)
 				}
 
 				// Reclaim can delete segment 1 once its checkpoint passes (maxLSN=2 < 3).
@@ -5925,7 +6016,7 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 				if err != nil || reclaimed != 1 {
 					t.Fatalf("Reclaim: reclaimed=%d err=%v, want 1 nil", reclaimed, err)
 				}
-				// After segment 1 is reclaimed, Replay(0) succeeds cleanly over segment 2.
+				// After segment 1 is reclaimed, Replay(0) succeeds cleanly over segments 2 and 3.
 				var afterLSNs []uint64
 				if err := w2.Replay(0, func(r wal.Record) error {
 					afterLSNs = append(afterLSNs, r.LSN)
@@ -5933,8 +6024,8 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 				}); err != nil {
 					t.Fatalf("Replay(0) after Reclaim: %v", err)
 				}
-				if len(afterLSNs) != 2 || afterLSNs[0] != 3 || afterLSNs[1] != 4 {
-					t.Fatalf("Replay(0) after Reclaim LSNs = %v, want [3 4]", afterLSNs)
+				if len(afterLSNs) != 3 || afterLSNs[0] != 3 || afterLSNs[1] != 4 || afterLSNs[2] != 5 {
+					t.Fatalf("Replay(0) after Reclaim LSNs = %v, want [3 4 5]", afterLSNs)
 				}
 			})
 		}

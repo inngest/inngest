@@ -2047,8 +2047,11 @@ func (e *Engine) recoverFromDisk() error {
 			return fmt.Errorf("engine: cold recovery: %w", err)
 		}
 	}
+	var deletedInWAL map[ulid.ULID]struct{}
 	if e.wal != nil {
-		if err := e.replayFromWAL(coldFlushedLSN, coldRecoveredTombGen); err != nil {
+		var err error
+		deletedInWAL, err = e.replayFromWAL(coldFlushedLSN, coldRecoveredTombGen)
+		if err != nil {
 			return fmt.Errorf("engine: wal replay: %w", err)
 		}
 	}
@@ -2058,15 +2061,33 @@ func (e *Engine) recoverFromDisk() error {
 	// during WAL replay.
 	if len(coldIdems) > 0 {
 		realNowMS := e.clock.NowMS()
-		pending := make([]coldRecoveredIdem, 0, len(coldIdems))
-		seen := make(map[idemKey]struct{}, len(coldIdems))
+		var watermarkExpMS int64
+		if e.auxSpill != nil {
+			watermarkExpMS = e.auxSpill.IdemWatermarkExpMS()
+		}
+		var pending []coldRecoveredIdem
+		var seen map[idemKey]struct{}
 		for _, ci := range coldIdems {
 			if ci.ExpiresAtMS <= realNowMS {
+				continue
+			}
+			// Skip runs whose pre-delete cold snapshot was superseded by a WAL
+			// delete; any post-delete Create or Migrate in WAL already restored
+			// the replacement keys.
+			if _, deleted := deletedInWAL[ci.RunID]; deleted {
 				continue
 			}
 			ent, found := e.index.Lookup(ci.RunID)
 			if !found || !ent.IsLive() {
 				continue
+			}
+			// Keys at or below the durable spill watermark are already persisted
+			// in auxSpill, so skip disk probes and keep them out of hot RAM.
+			if watermarkExpMS > 0 && ci.ExpiresAtMS <= watermarkExpMS {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[idemKey]struct{})
 			}
 			if _, dup := seen[ci.KeyDigest]; dup {
 				continue
@@ -2292,7 +2313,7 @@ type claimReleaseKey struct {
 func (e *Engine) replayFromWAL(
 	coldFlushedLSN map[ulid.ULID]uint64,
 	coldRecoveredTombGen map[ulid.ULID]uint32,
-) error {
+) (map[ulid.ULID]struct{}, error) {
 	e.replaying = true
 	defer func() {
 		e.replaying = false
@@ -2304,6 +2325,7 @@ func (e *Engine) replayFromWAL(
 	ctx := context.Background()
 	realNowMS := e.clock.NowMS()
 	releasedClaims := make(map[claimReleaseKey]struct{})
+	deletedInWAL := make(map[ulid.ULID]struct{})
 
 	restoreDeleteTombstones := func(dec decodedWALDeleteRun, lsn uint64) error {
 		for _, tb := range dec.Tombs {
@@ -2516,6 +2538,10 @@ func (e *Engine) replayFromWAL(
 				// run, but still restore any unexpired key tombstones from this delete.
 				return restoreDeleteTombstones(dec, rec.LSN)
 			}
+			// Mark runID as deleted after its cold snapshot so recoverFromDisk
+			// ignores stale pre-delete cold idempotency keys even if a later
+			// WAL Create or Migrate reuses runID.
+			deletedInWAL[dec.ID.RunID] = struct{}{}
 			e.replayNowMS = dec.NowMS
 			// If already tombstoned or absent from RunIndex (e.g. cold-tombstoned
 			// run, or hot Create/Migrate below the WAL checkpoint), restore
@@ -2687,5 +2713,5 @@ func (e *Engine) replayFromWAL(
 	// were flushed and deleted long ago, which can fill the slab arena.
 	err := e.wal.ReplayShard(e.shardID, e.wal.Checkpoint(e.shardID), replayRec)
 	e.recovery.peakHotBytes = max(e.recovery.peakHotBytes, e.alloc.AllocatedBytes())
-	return err
+	return deletedInWAL, err
 }

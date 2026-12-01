@@ -1420,6 +1420,120 @@ func TestAuxSpillIdemCompactionNewerRunWinsOverOlderTombstone(t *testing.T) {
 	}
 }
 
+// TestAuxSpillIdemWatermarkPreservedAcrossCompactionAndReopen verifies that
+// SpillWatermarkExpMS never regresses on lower or zero watermarks, survives
+// automatic prefix compaction, survives pruning of the older segment that
+// originally recorded the max watermark, survives reopen, and rejects negative
+// watermark values in decodeAuxSpillHeader.
+func TestAuxSpillIdemWatermarkPreservedAcrossCompactionAndReopen(t *testing.T) {
+	rng := sim.NewRand(9602)
+	baseMS := int64(1_700_000_000_000)
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+
+	if got := store.IdemWatermarkExpMS(); got != 0 {
+		t.Fatalf("initial IdemWatermarkExpMS = %d, want 0", got)
+	}
+
+	wm1 := baseMS + 100_000
+	wmLow := baseMS + 50_000
+	wmMax := baseMS + 500_000
+
+	// Segment 1: sets watermark to wm1 in an early-expiring bucket.
+	earlyExp := baseMS + 10_000
+	if err := store.SpillIdemWithWatermark([]spilledIdemEntry{
+		{Key: makeRandomDigest(rng), RunID: rng.NewULID(uint64(baseMS)), ExpiresAtMS: earlyExp},
+	}, wm1); err != nil {
+		t.Fatalf("SpillIdemWithWatermark(wm1): %v", err)
+	}
+	if got := store.IdemWatermarkExpMS(); got != wm1 {
+		t.Fatalf("IdemWatermarkExpMS after wm1 = %d, want %d", got, wm1)
+	}
+
+	// Segment 2: lower watermark must not regress the durable watermark.
+	if err := store.SpillIdemWithWatermark([]spilledIdemEntry{
+		{Key: makeRandomDigest(rng), RunID: rng.NewULID(uint64(baseMS + 1)), ExpiresAtMS: earlyExp},
+	}, wmLow); err != nil {
+		t.Fatalf("SpillIdemWithWatermark(wmLow): %v", err)
+	}
+	if got := store.IdemWatermarkExpMS(); got != wm1 {
+		t.Fatalf("IdemWatermarkExpMS regressed after wmLow: got %d, want %d", got, wm1)
+	}
+
+	// Segment 3: advances watermark to wmMax in the early-expiring bucket.
+	if err := store.SpillIdemWithWatermark([]spilledIdemEntry{
+		{Key: makeRandomDigest(rng), RunID: rng.NewULID(uint64(baseMS + 2)), ExpiresAtMS: earlyExp},
+	}, wmMax); err != nil {
+		t.Fatalf("SpillIdemWithWatermark(wmMax): %v", err)
+	}
+	if got := store.IdemWatermarkExpMS(); got != wmMax {
+		t.Fatalf("IdemWatermarkExpMS after wmMax = %d, want %d", got, wmMax)
+	}
+
+	// Spill enough segments with plain SpillIdem (watermark 0) in a later expiry
+	// bucket to trigger automatic prefix compaction.
+	laterExp := baseMS + 2*auxSpillHourBucketMS
+	for s := 0; s < auxSpillMaxSegments+2; s++ {
+		if err := store.SpillIdem([]spilledIdemEntry{
+			{
+				Key:         makeRandomDigest(rng),
+				RunID:       rng.NewULID(uint64(baseMS + 100 + int64(s))),
+				ExpiresAtMS: laterExp,
+			},
+		}); err != nil {
+			t.Fatalf("SpillIdem filler %d: %v", s, err)
+		}
+	}
+	if st := store.Stats(); st.IdemSegments > auxSpillMaxSegments {
+		t.Fatalf("IdemSegments = %d > cap %d after compaction", st.IdemSegments, auxSpillMaxSegments)
+	}
+	if got := store.IdemWatermarkExpMS(); got != wmMax {
+		t.Fatalf("IdemWatermarkExpMS after compaction = %d, want %d", got, wmMax)
+	}
+
+	// Prune the early-expiring segments (including segment 3 that originally
+	// recorded wmMax); newer compacted segments must preserve wmMax on disk.
+	pruned, err := store.PruneExpired(earlyExp + 1)
+	if err != nil || pruned == 0 {
+		t.Fatalf("PruneExpired(earlyExp+1) = (%d, %v), want > 0 pruned", pruned, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	clock.Advance(20 * time.Second)
+	reopened, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("reopen openAuxSpillStore: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	if got := reopened.IdemWatermarkExpMS(); got != wmMax {
+		t.Fatalf("reopened IdemWatermarkExpMS = %d, want %d", got, wmMax)
+	}
+
+	// Negative SpillWatermarkExpMS in a header page must be rejected as corrupt.
+	var badPage [auxSpillPageSize]byte
+	encodeAuxSpillHeader(&badPage, auxSpillHeader{
+		Kind:                auxSpillKindIdem,
+		SegID:               1,
+		EntryCount:          1,
+		DataPageCount:       1,
+		MinExpiresAtMS:      baseMS,
+		MaxExpiresAtMS:      laterExp,
+		SpillWatermarkExpMS: -1,
+	})
+	if _, err := decodeAuxSpillHeader(badPage[:], auxSpillKindIdem, 1, auxSpillFileSize(1, 1), "bad.seg"); !errors.Is(err, ErrCorruptAuxSpill) {
+		t.Fatalf("decodeAuxSpillHeader(negative watermark) = %v, want ErrCorruptAuxSpill", err)
+	}
+}
+
 // BenchmarkAuxSpillMayContainParallel probes 28 live idem segments from
 // GOMAXPROCS goroutines with keys that are not in the store.  this is the
 // check Create runs under an idempotency stripe lock.

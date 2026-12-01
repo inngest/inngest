@@ -208,8 +208,8 @@ type segmentHeader struct {
 	States     []ShardState
 }
 
-// encodeSegmentHeader returns the encoded header with h.States and its CRC.
-func encodeSegmentHeader(h segmentHeader) ([]byte, uint32) {
+// encodeSegmentHeader returns the encoded header with h.States.
+func encodeSegmentHeader(h segmentHeader) []byte {
 	buf := make([]byte, SegmentHeaderSize+len(h.States)*shardStateSize)
 	copy(buf[0:4], segmentMagic[:])
 	binary.LittleEndian.PutUint16(buf[4:6], h.Version)
@@ -231,7 +231,7 @@ func encodeSegmentHeader(h segmentHeader) ([]byte, uint32) {
 	crc := crc32.Update(0, crc32cTable, buf[0:32])
 	crc = crc32.Update(crc, crc32cTable, buf[36:])
 	binary.LittleEndian.PutUint32(buf[32:36], crc)
-	return buf, crc
+	return buf
 }
 
 // headerStateLen returns the StateLen field of a 48-byte segment header.  The
@@ -530,14 +530,15 @@ func decodeBatchPayload(segID uint64, hdrBytes []byte, hdr batchHeader, payload 
 //
 //	[0..8)   FooterOff    uint64 LE
 //	[8..12)  FooterLen    uint32 LE
-//	[12..16) FooterCRC32C uint32 LE (CRC32C over HeaderCRC32C_LE4 || footerBytes || trailer[0..12) || trailer[16..24))
+//	[12..16) FooterCRC32C uint32 LE (CRC32C over SegmentID_LE8 || SealNonce_LE8 || footerBytes || trailer[0..12) || trailer[16..24))
 //	[16..20) TrailerMagic "IEND"
 //	[20..22) Version      uint16 LE (1)
 //	[22..24) Flags        uint16 LE (0)
 //
-// The HeaderCRC32C salt ties the footer to its own segment header.  Record
-// payloads are user input, so without the salt a payload that ends with a
-// footer and trailer makes Open treat the active segment as sealed.
+// The (SegmentID, SealNonce) salt ties the footer to its own segment header.
+// Record payloads are user input, so without the unguessable per-segment
+// nonce salt a payload that ends with a footer and trailer could make Open
+// treat the active segment as sealed.
 type segmentTrailer struct {
 	FooterOff    uint64
 	FooterLen    uint32
@@ -559,18 +560,19 @@ type segmentFooter struct {
 	LastBatchOff int64
 }
 
-func computeFooterCRC32C(salt uint32, footerBytes []byte, trBytes []byte) uint32 {
-	var saltBytes [4]byte
-	binary.LittleEndian.PutUint32(saltBytes[:], salt)
+func computeFooterCRC32C(segID, sealNonce uint64, footerBytes []byte, trBytes []byte) uint32 {
+	var saltBytes [16]byte
+	binary.LittleEndian.PutUint64(saltBytes[0:8], segID)
+	binary.LittleEndian.PutUint64(saltBytes[8:16], sealNonce)
 	crc := crc32.Update(0, crc32cTable, saltBytes[:])
 	crc = crc32.Update(crc, crc32cTable, footerBytes)
 	crc = crc32.Update(crc, crc32cTable, trBytes[0:12])
 	return crc32.Update(crc, crc32cTable, trBytes[16:24])
 }
 
-// encodeFooterAndTrailer encodes the footer and trailer of a segment whose
-// header CRC is salt.
-func encodeFooterAndTrailer(salt uint32, footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan) ([]byte, error) {
+// encodeFooterAndTrailer encodes the footer and trailer of a segment salted
+// with its (SegmentID, SealNonce).
+func encodeFooterAndTrailer(segID, sealNonce uint64, footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan) ([]byte, error) {
 	footerLen64 := uint64(footerHeaderSize) + uint64(len(spans))*uint64(shardSpanSize)
 	if uint64(len(spans)) > math.MaxUint32 || footerLen64 > math.MaxUint32 {
 		return nil, fmt.Errorf("footer length %d exceeds uint32", footerLen64)
@@ -603,7 +605,7 @@ func encodeFooterAndTrailer(salt uint32, footerOff uint64, minLSN, maxLSN uint64
 	copy(tr[16:20], trailerMagic[:])
 	binary.LittleEndian.PutUint16(tr[20:22], trailerVersion)
 	binary.LittleEndian.PutUint16(tr[22:24], 0)
-	binary.LittleEndian.PutUint32(tr[12:16], computeFooterCRC32C(salt, buf[:footerLen], tr))
+	binary.LittleEndian.PutUint32(tr[12:16], computeFooterCRC32C(segID, sealNonce, buf[:footerLen], tr))
 
 	return buf, nil
 }
@@ -632,14 +634,14 @@ func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
 	}, nil
 }
 
-// decodeSegmentFooter decodes the footer of a segment whose header CRC is
-// salt and whose batch frames begin at dataOff.  A sealed segment always holds
-// at least one record, so a footer with no spans is rejected.
-func decodeSegmentFooter(salt uint32, dataOff int64, footerBytes []byte, trBytes []byte, tr segmentTrailer) (segmentFooter, error) {
+// decodeSegmentFooter decodes the footer of a segment salted with
+// (segID, sealNonce) whose batch frames begin at dataOff.  A sealed segment
+// always holds at least one record, so a footer with no spans is rejected.
+func decodeSegmentFooter(segID, sealNonce uint64, dataOff int64, footerBytes []byte, trBytes []byte, tr segmentTrailer) (segmentFooter, error) {
 	if len(footerBytes) < footerHeaderSize {
 		return segmentFooter{}, errors.New("short footer")
 	}
-	if computeFooterCRC32C(salt, footerBytes, trBytes) != tr.FooterCRC32C {
+	if computeFooterCRC32C(segID, sealNonce, footerBytes, trBytes) != tr.FooterCRC32C {
 		return segmentFooter{}, errors.New("footer crc mismatch")
 	}
 	if footerBytes[0] != footerMagic[0] || footerBytes[1] != footerMagic[1] || footerBytes[2] != footerMagic[2] || footerBytes[3] != footerMagic[3] {

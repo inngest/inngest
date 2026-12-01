@@ -1714,7 +1714,17 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 
 	// 2. Durably persist idem spill segment, then remove exact matches from hot mmap.
 	if len(idemCands) > 0 {
-		if err := e.auxSpill.SpillIdem(idemCands); err != nil {
+		// Advance the durable spill watermark with a safety margin behind the
+		// cutoff so concurrent Create calls that read nowMS just before their
+		// stripe was scanned can never fall at or below the recorded watermark.
+		// When auxSpillAge <= 0, keep the watermark at 0 and rely on exact
+		// spill lookup during recovery.
+		var watermarkExpMS int64
+		if spillAgeMS > 0 {
+			marginMS := min(spillAgeMS/2, int64(time.Minute/time.Millisecond))
+			watermarkExpMS = max(spillCutoffExpMS-marginMS, 0)
+		}
+		if err := e.auxSpill.SpillIdemWithWatermark(idemCands, watermarkExpMS); err != nil {
 			return 0, 0, err
 		}
 		for _, cand := range idemCands {

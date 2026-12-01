@@ -180,14 +180,15 @@ func (b *auxBloom) Bytes() int64 {
 }
 
 type auxSpillHeader struct {
-	Kind           uint16
-	SegID          uint64
-	EntryCount     uint32
-	DataPageCount  uint32
-	MinExpiresAtMS int64
-	MaxExpiresAtMS int64
-	MaxToken       uint64
-	TrailerCRC32C  uint32
+	Kind                uint16
+	SegID               uint64
+	EntryCount          uint32
+	DataPageCount       uint32
+	MinExpiresAtMS      int64
+	MaxExpiresAtMS      int64
+	MaxToken            uint64
+	TrailerCRC32C       uint32
+	SpillWatermarkExpMS int64
 }
 
 func encodeAuxSpillHeader(page *[auxSpillPageSize]byte, h auxSpillHeader) {
@@ -202,16 +203,17 @@ func encodeAuxSpillHeader(page *[auxSpillPageSize]byte, h auxSpillHeader) {
 	binary.LittleEndian.PutUint64(page[32:40], uint64(h.MaxExpiresAtMS))
 	binary.LittleEndian.PutUint64(page[40:48], h.MaxToken)
 	binary.LittleEndian.PutUint32(page[48:52], h.TrailerCRC32C)
-	hdrCRC := crc32.Checksum(page[0:52], castagnoliTable)
-	binary.LittleEndian.PutUint32(page[52:56], hdrCRC)
+	binary.LittleEndian.PutUint64(page[52:60], uint64(h.SpillWatermarkExpMS))
+	hdrCRC := crc32.Checksum(page[0:60], castagnoliTable)
+	binary.LittleEndian.PutUint32(page[60:64], hdrCRC)
 }
 
 func decodeAuxSpillHeader(page []byte, expectedKind uint16, expectedSegID uint64, fileSize int64, name string) (auxSpillHeader, error) {
 	if len(page) != auxSpillPageSize {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: short header page (%d bytes)", ErrCorruptAuxSpill, name, len(page))
 	}
-	gotCRC := binary.LittleEndian.Uint32(page[52:56])
-	wantCRC := crc32.Checksum(page[0:52], castagnoliTable)
+	gotCRC := binary.LittleEndian.Uint32(page[60:64])
+	wantCRC := crc32.Checksum(page[0:60], castagnoliTable)
 	if gotCRC != wantCRC {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: header crc32c mismatch (got 0x%08x, want 0x%08x)", ErrCorruptAuxSpill, name, gotCRC, wantCRC)
 	}
@@ -248,15 +250,20 @@ func decodeAuxSpillHeader(page []byte, expectedKind uint16, expectedSegID uint64
 	if minExp > maxExp {
 		return auxSpillHeader{}, fmt.Errorf("%w: %s: minExpiresAtMS (%d) > maxExpiresAtMS (%d)", ErrCorruptAuxSpill, name, minExp, maxExp)
 	}
+	spillWatermarkExpMS := int64(binary.LittleEndian.Uint64(page[52:60]))
+	if spillWatermarkExpMS < 0 {
+		return auxSpillHeader{}, fmt.Errorf("%w: %s: negative spillWatermarkExpMS (%d)", ErrCorruptAuxSpill, name, spillWatermarkExpMS)
+	}
 	return auxSpillHeader{
-		Kind:           kind,
-		SegID:          segID,
-		EntryCount:     entryCount,
-		DataPageCount:  dataPageCount,
-		MinExpiresAtMS: minExp,
-		MaxExpiresAtMS: maxExp,
-		MaxToken:       binary.LittleEndian.Uint64(page[40:48]),
-		TrailerCRC32C:  binary.LittleEndian.Uint32(page[48:52]),
+		Kind:                kind,
+		SegID:               segID,
+		EntryCount:          entryCount,
+		DataPageCount:       dataPageCount,
+		MinExpiresAtMS:      minExp,
+		MaxExpiresAtMS:      maxExp,
+		MaxToken:            binary.LittleEndian.Uint64(page[40:48]),
+		TrailerCRC32C:       binary.LittleEndian.Uint32(page[48:52]),
+		SpillWatermarkExpMS: spillWatermarkExpMS,
 	}, nil
 }
 
@@ -415,17 +422,18 @@ func parseAuxSpillSegName(name string) (kind uint16, segID uint64, ok bool) {
 // auxSpillSegment represents one immutable, 4 KiB page-aligned sorted segment
 // on disk together with its in-RAM Bloom filter and sparse 4 KiB fence index.
 type auxSpillSegment struct {
-	kind           uint16
-	segID          uint64
-	name           string
-	entryCount     uint32
-	dataPageCount  uint32
-	minExpiresAtMS int64
-	maxExpiresAtMS int64
-	diskBytes      int64
-	maxToken       uint64
-	bloom          auxBloom
-	fenceKeys      [][16]byte // fenceKeys[i] = first key on data page i
+	kind                uint16
+	segID               uint64
+	name                string
+	entryCount          uint32
+	dataPageCount       uint32
+	minExpiresAtMS      int64
+	maxExpiresAtMS      int64
+	diskBytes           int64
+	maxToken            uint64
+	spillWatermarkExpMS int64
+	bloom               auxBloom
+	fenceKeys           [][16]byte // fenceKeys[i] = first key on data page i
 
 	file sys.File
 
@@ -480,11 +488,12 @@ type auxSpillStore struct {
 	closeMu sync.Mutex
 	writeMu sync.Mutex // serializes SpillIdem, SpillClaims, and prefix compaction (never held on Lookup)
 
-	mu        sync.RWMutex
-	closed    bool
-	nextSegID uint64
-	idemSegs  []*auxSpillSegment // sorted by segID descending (newest first)
-	claimSegs []*auxSpillSegment // sorted by segID descending (newest first)
+	mu                 sync.RWMutex
+	closed             bool
+	nextSegID          uint64
+	idemWatermarkExpMS int64
+	idemSegs           []*auxSpillSegment // sorted by segID descending (newest first)
+	claimSegs          []*auxSpillSegment // sorted by segID descending (newest first)
 
 	// Tracks in-flight Spill, Lookup, and PruneExpired operations so Close()
 	// waits for all active I/O before closing remaining file handles.
@@ -591,6 +600,9 @@ func openAuxSpillStore(fs sys.FileStore, clock sys.Clock) (*auxSpillStore, error
 
 		if kind == auxSpillKindIdem {
 			s.idemSegs = append(s.idemSegs, seg)
+			if seg.spillWatermarkExpMS > s.idemWatermarkExpMS {
+				s.idemWatermarkExpMS = seg.spillWatermarkExpMS
+			}
 		} else {
 			s.claimSegs = append(s.claimSegs, seg)
 			if seg.maxToken > s.maxClaimToken {
@@ -698,28 +710,41 @@ func loadAuxSpillSegment(fs sys.FileStore, name string, expectedKind uint16, exp
 
 	closeOnErr = false
 	return &auxSpillSegment{
-		kind:           hdr.Kind,
-		segID:          hdr.SegID,
-		name:           name,
-		entryCount:     hdr.EntryCount,
-		dataPageCount:  hdr.DataPageCount,
-		minExpiresAtMS: hdr.MinExpiresAtMS,
-		maxExpiresAtMS: hdr.MaxExpiresAtMS,
-		diskBytes:      sz,
-		maxToken:       hdr.MaxToken,
-		bloom:          bloom,
-		fenceKeys:      fenceKeys,
-		file:           f,
-		drained:        make(chan struct{}),
+		kind:                hdr.Kind,
+		segID:               hdr.SegID,
+		name:                name,
+		entryCount:          hdr.EntryCount,
+		dataPageCount:       hdr.DataPageCount,
+		minExpiresAtMS:      hdr.MinExpiresAtMS,
+		maxExpiresAtMS:      hdr.MaxExpiresAtMS,
+		diskBytes:           sz,
+		maxToken:            hdr.MaxToken,
+		spillWatermarkExpMS: hdr.SpillWatermarkExpMS,
+		bloom:               bloom,
+		fenceKeys:           fenceKeys,
+		file:                f,
+		drained:             make(chan struct{}),
 	}, false, nil
 }
 
 // SpillIdem writes a deduplicated, sorted batch of idempotency entries as a
-// new durable 4 KiB-aligned immutable segment. Duplicate keys within the batch
-// resolve via tombstone-wins, then highest ExpiresAtMS.
+// new durable 4 KiB-aligned immutable segment, carrying forward the existing
+// durable spill watermark. Duplicate keys within the batch resolve via
+// newer-run wins, then tombstone-wins for the same run.
 func (s *auxSpillStore) SpillIdem(entries []spilledIdemEntry) error {
+	return s.SpillIdemWithWatermark(entries, 0)
+}
+
+// SpillIdemWithWatermark writes a deduplicated, sorted batch of idempotency
+// entries as a new durable 4 KiB-aligned immutable segment and stamps its header
+// with at least watermarkExpMS (never regressing below the current durable
+// watermark so pruning older expired segments preserves the watermark).
+func (s *auxSpillStore) SpillIdemWithWatermark(entries []spilledIdemEntry, watermarkExpMS int64) error {
 	if len(entries) == 0 {
 		return nil
+	}
+	if watermarkExpMS < 0 {
+		watermarkExpMS = 0
 	}
 
 	s.writeMu.Lock()
@@ -747,7 +772,8 @@ func (s *auxSpillStore) SpillIdem(entries []spilledIdemEntry) error {
 		}
 	}
 
-	seg, err := s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, 0, func(i int, dst []byte) [16]byte {
+	stampedWatermark := max(watermarkExpMS, s.IdemWatermarkExpMS())
+	seg, err := s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, 0, stampedWatermark, func(i int, dst []byte) [16]byte {
 		encodeIdemEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -794,7 +820,7 @@ func (s *auxSpillStore) SpillClaims(entries []spilledClaimEntry) error {
 		maxToken = max(maxToken, sorted[i].Token)
 	}
 
-	seg, err := s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, func(i int, dst []byte) [16]byte {
+	seg, err := s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, 0, func(i int, dst []byte) [16]byte {
 		encodeClaimEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -902,6 +928,9 @@ func (s *auxSpillStore) maybeCompactWriteLocked(kind uint16, nowMS int64) error 
 		}
 		if kind == auxSpillKindIdem {
 			s.idemSegs = replace(s.idemSegs)
+			if newSeg != nil && newSeg.spillWatermarkExpMS > s.idemWatermarkExpMS {
+				s.idemWatermarkExpMS = newSeg.spillWatermarkExpMS
+			}
 			s.idemGen.Add(1)
 		} else {
 			s.claimSegs = replace(s.claimSegs)
@@ -999,6 +1028,12 @@ func (s *auxSpillStore) buildMergedIdemSegment(targets []*auxSpillSegment, nowMS
 			maxExp = sorted[i].ExpiresAtMS
 		}
 	}
+	stampedWatermark := s.IdemWatermarkExpMS()
+	for _, seg := range targets {
+		if seg.spillWatermarkExpMS > stampedWatermark {
+			stampedWatermark = seg.spillWatermarkExpMS
+		}
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -1008,7 +1043,7 @@ func (s *auxSpillStore) buildMergedIdemSegment(targets []*auxSpillSegment, nowMS
 	s.nextSegID++
 	s.mu.Unlock()
 
-	return s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, 0, func(i int, dst []byte) [16]byte {
+	return s.writeSegment(auxSpillKindIdem, segID, len(sorted), minExp, maxExp, 0, stampedWatermark, func(i int, dst []byte) [16]byte {
 		encodeIdemEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -1056,7 +1091,7 @@ func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowM
 	s.nextSegID++
 	s.mu.Unlock()
 
-	return s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, func(i int, dst []byte) [16]byte {
+	return s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, 0, func(i int, dst []byte) [16]byte {
 		encodeClaimEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
@@ -1127,11 +1162,23 @@ func (s *auxSpillStore) insertSegment(seg *auxSpillSegment) {
 	defer s.mu.Unlock()
 	if seg.kind == auxSpillKindIdem {
 		s.idemSegs = insertSegmentDesc(s.idemSegs, seg)
+		if seg.spillWatermarkExpMS > s.idemWatermarkExpMS {
+			s.idemWatermarkExpMS = seg.spillWatermarkExpMS
+		}
 		s.idemGen.Add(1)
 	} else {
 		s.claimSegs = insertSegmentDesc(s.claimSegs, seg)
 		s.claimGen.Add(1)
 	}
+}
+
+// IdemWatermarkExpMS returns the highest durable idempotency spill watermark
+// expiry timestamp (in unix ms) recorded across live idempotency spill segments.
+func (s *auxSpillStore) IdemWatermarkExpMS() int64 {
+	s.mu.RLock()
+	w := s.idemWatermarkExpMS
+	s.mu.RUnlock()
+	return w
 }
 
 // IdemGen returns a monotonic counter incremented each time a new idem spill
@@ -1214,6 +1261,7 @@ func (s *auxSpillStore) writeSegment(
 	minExp int64,
 	maxExp int64,
 	maxToken uint64,
+	spillWatermarkExpMS int64,
 	encodeAt func(idx int, dst []byte) [16]byte,
 ) (*auxSpillSegment, error) {
 	tmpName := auxSpillSegFileName(kind, segID, true)
@@ -1292,14 +1340,15 @@ func (s *auxSpillStore) writeSegment(
 
 	var hdrPage [auxSpillPageSize]byte
 	encodeAuxSpillHeader(&hdrPage, auxSpillHeader{
-		Kind:           kind,
-		SegID:          segID,
-		EntryCount:     uint32(entryCount),
-		DataPageCount:  dataPageCount,
-		MinExpiresAtMS: minExp,
-		MaxExpiresAtMS: maxExp,
-		MaxToken:       maxToken,
-		TrailerCRC32C:  trailerCRC,
+		Kind:                kind,
+		SegID:               segID,
+		EntryCount:          uint32(entryCount),
+		DataPageCount:       dataPageCount,
+		MinExpiresAtMS:      minExp,
+		MaxExpiresAtMS:      maxExp,
+		MaxToken:            maxToken,
+		TrailerCRC32C:       trailerCRC,
+		SpillWatermarkExpMS: spillWatermarkExpMS,
 	})
 	if err := pwrite(hdrPage[:], 0); err != nil {
 		return nil, err
@@ -1327,19 +1376,20 @@ func (s *auxSpillStore) writeSegment(
 	}
 
 	return &auxSpillSegment{
-		kind:           kind,
-		segID:          segID,
-		name:           segName,
-		entryCount:     uint32(entryCount),
-		dataPageCount:  dataPageCount,
-		minExpiresAtMS: minExp,
-		maxExpiresAtMS: maxExp,
-		diskBytes:      auxSpillFileSize(entryCount, dataPageCount),
-		maxToken:       maxToken,
-		bloom:          bloom,
-		fenceKeys:      fenceKeys,
-		file:           rdFile,
-		drained:        make(chan struct{}),
+		kind:                kind,
+		segID:               segID,
+		name:                segName,
+		entryCount:          uint32(entryCount),
+		dataPageCount:       dataPageCount,
+		minExpiresAtMS:      minExp,
+		maxExpiresAtMS:      maxExp,
+		diskBytes:           auxSpillFileSize(entryCount, dataPageCount),
+		maxToken:            maxToken,
+		spillWatermarkExpMS: spillWatermarkExpMS,
+		bloom:               bloom,
+		fenceKeys:           fenceKeys,
+		file:                rdFile,
+		drained:             make(chan struct{}),
 	}, nil
 }
 
