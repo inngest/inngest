@@ -91,9 +91,19 @@ func (c *Coordinator) discoverOnce() string {
 			Relay:    true,
 		})
 		cancelJoin()
-		if err == nil || errors.Is(err, cluster.ErrRemoved) {
+		if err == nil {
 			if c.cfg.Logger != nil {
 				c.cfg.Logger.Info("raft: joined cluster",
+					"node", c.cfg.ID,
+					"peer", r.ID,
+					"peer_addr", addr,
+				)
+			}
+			return "joined"
+		}
+		if errors.Is(err, cluster.ErrRemoved) {
+			if c.cfg.Logger != nil {
+				c.cfg.Logger.Warn("raft: join refused, node was replaced",
 					"node", c.cfg.ID,
 					"peer", r.ID,
 					"peer_addr", addr,
