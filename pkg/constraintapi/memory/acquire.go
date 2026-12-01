@@ -52,6 +52,10 @@ type constraintSet struct {
 	// constraint keys were added to the rolling HLL, so continuously active
 	// cached sets are re-recorded once per window instead of aging out.
 	hllEpoch atomic.Int64
+
+	// activeLeases tracks the exact number of live lease slots referencing
+	// this constraint set.
+	activeLeases atomic.Int64
 }
 
 // requestState is shared by every lease one Acquire granted.  slots point at
@@ -156,34 +160,66 @@ func appendSetIdentity(b []byte, accountID, envID, functionID, appID uuid.UUID, 
 	b = appendInt(b, len(constraints))
 	for _, ci := range constraints {
 		limits := ci.ResolveLimits(config)
-		b = appendStr(b, string(ci.Kind))
-		b = appendInt(b, limits.Limit)
-		b = appendInt(b, limits.Burst)
-		b = appendInt(b, limits.Period)
-		switch ci.Kind {
-		case constraintapi.ConstraintKindSemaphore:
-			b = appendStr(b, ci.Semaphore.ID)
-			b = appendStr(b, ci.Semaphore.EvaluatedKeyHash)
-			b = appendU64(b, uint64(ci.Semaphore.Weight))
-			b = appendInt(b, int(ci.Semaphore.Release))
-		case constraintapi.ConstraintKindRateLimit:
-			b = appendInt(b, int(ci.RateLimit.Scope))
-			b = appendStr(b, ci.RateLimit.KeyExpressionHash)
-			b = appendStr(b, ci.RateLimit.EvaluatedKeyHash)
-		case constraintapi.ConstraintKindThrottle:
-			b = appendInt(b, int(ci.Throttle.Scope))
-			b = appendStr(b, ci.Throttle.KeyExpressionHash)
-			b = appendStr(b, ci.Throttle.EvaluatedKeyHash)
-		case constraintapi.ConstraintKindConcurrency:
-			b = appendInt(b, int(ci.Concurrency.Mode))
-			b = appendInt(b, int(ci.Concurrency.Scope))
-			b = appendStr(b, ci.Concurrency.KeyExpressionHash)
-			b = appendStr(b, ci.Concurrency.EvaluatedKeyHash)
-		default:
-			return nil, errs.Wrap(0, false, "constraint kind %q is not implemented in the memory store", ci.Kind)
+		var ierr errs.InternalError
+		b, ierr = appendConstraintIdentity(b, ci, limits)
+		if ierr != nil {
+			return nil, ierr
 		}
 	}
 	return b, nil
+}
+
+func appendConstraintIdentity(b []byte, ci constraintapi.ConstraintItem, limits constraintapi.ConstraintLimits) ([]byte, errs.InternalError) {
+	b = appendStr(b, string(ci.Kind))
+	b = appendInt(b, limits.Limit)
+	b = appendInt(b, limits.Burst)
+	b = appendInt(b, limits.Period)
+	switch ci.Kind {
+	case constraintapi.ConstraintKindSemaphore:
+		b = appendStr(b, ci.Semaphore.ID)
+		b = appendStr(b, ci.Semaphore.EvaluatedKeyHash)
+		b = appendU64(b, uint64(ci.Semaphore.Weight))
+		b = appendInt(b, int(ci.Semaphore.Release))
+	case constraintapi.ConstraintKindRateLimit:
+		b = appendInt(b, int(ci.RateLimit.Scope))
+		b = appendStr(b, ci.RateLimit.KeyExpressionHash)
+		b = appendStr(b, ci.RateLimit.EvaluatedKeyHash)
+	case constraintapi.ConstraintKindThrottle:
+		b = appendInt(b, int(ci.Throttle.Scope))
+		b = appendStr(b, ci.Throttle.KeyExpressionHash)
+		b = appendStr(b, ci.Throttle.EvaluatedKeyHash)
+	case constraintapi.ConstraintKindConcurrency:
+		b = appendInt(b, int(ci.Concurrency.Mode))
+		b = appendInt(b, int(ci.Concurrency.Scope))
+		b = appendStr(b, ci.Concurrency.KeyExpressionHash)
+		b = appendStr(b, ci.Concurrency.EvaluatedKeyHash)
+	default:
+		return nil, errs.Wrap(0, false, "constraint kind %q is not implemented in the memory store", ci.Kind)
+	}
+	return b, nil
+}
+
+// setKeyFromDef recomputes the m.sets map key for a SetDef so promoted
+// followers can re-intern live sets into m.sets under their exact identity key.
+func setKeyFromDef(def *SetDef) (cellKey, bool) {
+	if def == nil || len(def.Items) != len(def.Limits) {
+		return cellKey{}, false
+	}
+	var arr [512]byte
+	b := appendUUID(arr[:0], def.AccountID)
+	b = appendUUID(b, def.EnvID)
+	b = appendUUID(b, def.FunctionID)
+	b = appendUUID(b, def.AppID)
+	b = appendInt(b, def.ConfigVersion)
+	b = appendInt(b, len(def.Items))
+	for i, ci := range def.Items {
+		var ierr errs.InternalError
+		b, ierr = appendConstraintIdentity(b, ci, def.Limits[i])
+		if ierr != nil {
+			return cellKey{}, false
+		}
+	}
+	return cellKey{a: xxhash.Sum64(b), b: sumSeeded(b, cellSeed)}, true
 }
 
 // resolve hashes the request into its set key and its acquire idempotency
@@ -737,6 +773,7 @@ func (m *Manager) acquire(pc passCtx, leaseExpiryMS int64, req *constraintapi.Ca
 	for i := range seqs {
 		seqs[i], _ = m.slab.alloc(pc.nowMS, leaseExpiryMS, reqID)
 	}
+	set.activeLeases.Add(int64(granted))
 
 	// the grant is logged before the leases reach the expiry index, which is
 	// the only way the sweeper finds them.  a reclaim is therefore always

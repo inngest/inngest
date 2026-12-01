@@ -99,6 +99,7 @@ func (m *Manager) release(nowMS int64, req *constraintapi.CapacityReleaseRequest
 		return res, false, nil
 	}
 	set := rs.set
+	set.activeLeases.Add(-1)
 
 	// the sweeper reclaims a lease whose holder is gone, and callers can set
 	// ForceReleaseSemaphores when a run exits before starting, so a manual

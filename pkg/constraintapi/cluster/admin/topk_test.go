@@ -341,14 +341,28 @@ func TestRenderTopK(t *testing.T) {
 				EstLimitedRPS: 0.2,
 			}},
 			TopAccountsBySets: []memory.AccountSetsEntry{{
-				AccountID:  acct,
-				ActiveSets: 10,
+				AccountID:    acct,
+				ActiveSets:   10,
+				ActiveLeases: 42,
 			}},
 			TopFunctionsBySets: []memory.FunctionSetsEntry{{
-				AccountID:  acct,
-				EnvID:      env,
-				FunctionID: fn,
-				ActiveSets: 10,
+				AccountID:    acct,
+				EnvID:        env,
+				FunctionID:   fn,
+				ActiveSets:   10,
+				ActiveLeases: 42,
+			}},
+			TopAccountsByLeases: []memory.AccountSetsEntry{{
+				AccountID:    acct,
+				ActiveSets:   10,
+				ActiveLeases: 42,
+			}},
+			TopFunctionsByLeases: []memory.FunctionSetsEntry{{
+				AccountID:    acct,
+				EnvID:        env,
+				FunctionID:   fn,
+				ActiveSets:   10,
+				ActiveLeases: 42,
 			}},
 		},
 	}
@@ -370,6 +384,9 @@ func TestRenderTopK(t *testing.T) {
 	require.Contains(t, s, "abc123")
 	require.Contains(t, s, "top accounts (by active sets):")
 	require.Contains(t, s, "top functions (by active sets):")
+	require.Contains(t, s, "ACTIVE LEASES")
+	require.Contains(t, s, "top accounts (by active leases):")
+	require.Contains(t, s, "top functions (by active leases):")
 
 	var jsonOut bytes.Buffer
 	require.NoError(t, admin.RenderTopK(&jsonOut, res, true))

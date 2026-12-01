@@ -153,6 +153,12 @@ func (m *Manager) housekeep(nowMS int64) {
 	}
 	m.sets.Range(func(k, v any) bool {
 		s := v.(*constraintSet)
+		if s.activeLeases.Load() > 0 {
+			// Keep sets with live leases interned so TopK/InspectAccount always
+			// observe every live lease and never drop an in-use set.
+			s.used.Store(true)
+			return true
+		}
 		if !s.used.Swap(false) && m.sets.CompareAndDelete(k, v) && l != nil {
 			m.setDrops = append(m.setDrops, setDrop{
 				set:         s,

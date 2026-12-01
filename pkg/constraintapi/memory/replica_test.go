@@ -1048,7 +1048,16 @@ func TestLogSetDrop(t *testing.T) {
 	pump := startReplPump(t, l, follower)
 
 	s := replShapes(1)[0]
-	_, err := primary.Acquire(ctx, s.acquire(clock, "a", 1))
+	resp, err := primary.Acquire(ctx, s.acquire(clock, "a", 1))
+	require.NoError(t, err)
+	require.Len(t, resp.Leases, 1)
+	// Release the lease so housekeeping can drop the set when unused.
+	_, err = primary.Release(ctx, &constraintapi.CapacityReleaseRequest{
+		IdempotencyKey: "rel-a",
+		AccountID:      s.account,
+		LeaseID:        resp.Leases[0].LeaseID,
+		Source:         replSource,
+	})
 	require.NoError(t, err)
 	// knows drains the log and says whether the follower has the set
 	knows := func(id uint64) bool {
@@ -1492,6 +1501,16 @@ func TestSetLogResetsSetDropsLogged(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp1.Leases, 1)
 	require.NotZero(t, set.logged.Load()&(1<<route1))
+
+	// Release the lease so housekeeping can evict `set` from primary.sets once
+	// unused (sets holding active leases are retained).
+	_, err = primary.Release(ctx, &constraintapi.CapacityReleaseRequest{
+		IdempotencyKey: "release-before-drop",
+		AccountID:      shape.account,
+		LeaseID:        resp1.Leases[0].LeaseID,
+		Source:         replSource,
+	})
+	require.NoError(t, err)
 
 	// Find a second request that hashes to the exact same log buffer route as
 	// req1, simulating an Acquire that already resolved `set` before housekeeping

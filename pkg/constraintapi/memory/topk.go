@@ -108,18 +108,33 @@ type HotKeyEntry struct {
 	EstExhaustedRPS float64                      `json:"est_exhausted_rps"`
 }
 
-// AccountSetsEntry is one account's exact active constraint set count.
+// AccountSetsEntry is one account's exact active constraint set and lease counts.
 type AccountSetsEntry struct {
-	AccountID  uuid.UUID `json:"account_id"`
-	ActiveSets int64     `json:"active_sets"`
+	AccountID    uuid.UUID `json:"account_id"`
+	ActiveSets   int64     `json:"active_sets"`
+	ActiveLeases int64     `json:"active_leases"`
 }
 
-// FunctionSetsEntry is one function's exact active constraint set count.
+// FunctionSetsEntry is one function's exact active constraint set and lease counts.
 type FunctionSetsEntry struct {
-	AccountID  uuid.UUID `json:"account_id"`
-	EnvID      uuid.UUID `json:"env_id"`
-	FunctionID uuid.UUID `json:"function_id"`
-	ActiveSets int64     `json:"active_sets"`
+	AccountID    uuid.UUID `json:"account_id"`
+	EnvID        uuid.UUID `json:"env_id"`
+	FunctionID   uuid.UUID `json:"function_id"`
+	ActiveSets   int64     `json:"active_sets"`
+	ActiveLeases int64     `json:"active_leases"`
+}
+
+// ShardMetricsSummary is a lightweight point-in-time summary of one shard's
+// rolling traffic and exact live state counts.
+type ShardMetricsSummary struct {
+	WindowSeconds     float64 `json:"window_seconds"`
+	EstRPS            float64 `json:"est_rps"`
+	EstLimitedRPS     float64 `json:"est_limited_rps"`
+	RollingUniqueKeys uint64  `json:"rolling_unique_keys"`
+	LiveSets          int64   `json:"live_sets"`
+	LiveSemaphores    int64   `json:"live_semaphores"`
+	LiveGCRA          int64   `json:"live_gcra"`
+	LiveLeases        int64   `json:"live_leases"`
 }
 
 // TopKSnapshot is a point-in-time snapshot of a shard's (or merged shards')
@@ -142,8 +157,10 @@ type TopKSnapshot struct {
 	TopFunctionsByReqs []FunctionTrafficEntry `json:"top_functions_by_reqs"`
 	TopHotKeys         []HotKeyEntry          `json:"top_hot_keys"`
 
-	TopAccountsBySets  []AccountSetsEntry  `json:"top_accounts_by_sets"`
-	TopFunctionsBySets []FunctionSetsEntry `json:"top_functions_by_sets"`
+	TopAccountsBySets    []AccountSetsEntry  `json:"top_accounts_by_sets"`
+	TopFunctionsBySets   []FunctionSetsEntry `json:"top_functions_by_sets"`
+	TopAccountsByLeases  []AccountSetsEntry  `json:"top_accounts_by_leases"`
+	TopFunctionsByLeases []FunctionSetsEntry `json:"top_functions_by_leases"`
 }
 
 type fnKey struct {
@@ -284,10 +301,12 @@ func hashCellKey(k cellKey) uint64 {
 }
 
 type topKWindowState struct {
-	accounts spaceSaving[uuid.UUID]
-	funcs    spaceSaving[fnKey]
-	keys     spaceSaving[hotKey]
-	hll      hll12
+	accounts     spaceSaving[uuid.UUID]
+	funcs        spaceSaving[fnKey]
+	keys         spaceSaving[hotKey]
+	hll          hll12
+	totalReqs    int64
+	totalLimited int64
 }
 
 type topKTracker struct {
@@ -383,7 +402,6 @@ func (m *Manager) observeAcquire(nowMS int64, set *constraintSet, rec *acquireRe
 	// while receiving a full grant sets rec.ne > 0 without being limited, so
 	// exhaustion is tracked separately.
 	isLimited := rec.granted < rec.requested
-	isExhausted := rec.ne > 0
 	var weight int64
 	if isLimited {
 		if rand.Uint32()&7 != 0 {
@@ -396,6 +414,12 @@ func (m *Manager) observeAcquire(nowMS int64, set *constraintSet, rec *acquireRe
 		}
 		weight = 64
 	}
+	tk.recordAcquire(nowMS, set, rec, weight)
+}
+
+func (t *topKTracker) recordAcquire(nowMS int64, set *constraintSet, rec *acquireRecord, weight int64) {
+	isLimited := rec.granted < rec.requested
+	isExhausted := rec.ne > 0
 	var limitedDelta, exhaustedDelta int64
 	if isLimited {
 		limitedDelta = weight
@@ -403,10 +427,12 @@ func (m *Manager) observeAcquire(nowMS int64, set *constraintSet, rec *acquireRe
 	if isExhausted {
 		exhaustedDelta = weight
 	}
-	tk.mu.Lock()
-	tk.rotateLocked(nowMS)
-	tk.cur.accounts.add(set.accountID, weight, limitedDelta, exhaustedDelta)
-	tk.cur.funcs.add(fnKey{
+	t.mu.Lock()
+	t.rotateLocked(nowMS)
+	t.cur.totalReqs += weight
+	t.cur.totalLimited += limitedDelta
+	t.cur.accounts.add(set.accountID, weight, limitedDelta, exhaustedDelta)
+	t.cur.funcs.add(fnKey{
 		accountID:  set.accountID,
 		envID:      set.envID,
 		functionID: set.functionID,
@@ -420,9 +446,9 @@ func (m *Manager) observeAcquire(nowMS int64, set *constraintSet, rec *acquireRe
 		if isExhausted && constraintInList(rec.exhausted[:rec.ne], uint8(i)) {
 			cExhausted = weight
 		}
-		tk.cur.keys.add(rc.hot, weight, cLimited, cExhausted)
+		t.cur.keys.add(rc.hot, weight, cLimited, cExhausted)
 	}
-	tk.mu.Unlock()
+	t.mu.Unlock()
 }
 
 func (m *Manager) observeCheck(nowMS int64, set *constraintSet) {
@@ -436,6 +462,7 @@ func (m *Manager) observeCheck(nowMS int64, set *constraintSet) {
 	const weight = int64(64)
 	tk.mu.Lock()
 	tk.rotateLocked(nowMS)
+	tk.cur.totalReqs += weight
 	tk.cur.accounts.add(set.accountID, weight, 0, 0)
 	tk.cur.funcs.add(fnKey{
 		accountID:  set.accountID,
@@ -675,57 +702,95 @@ func (m *Manager) TopK(opts TopKOptions) TopKSnapshot {
 	}
 
 	// 2. Walk live state read-only (safe concurrently with mutations).
-	acctSets := map[uuid.UUID]int64{}
-	fnSets := map[fnKey]int64{}
+	type setLeaseCounts struct {
+		sets   int64
+		leases int64
+	}
+	acctCounts := map[uuid.UUID]setLeaseCounts{}
+	fnCounts := map[fnKey]setLeaseCounts{}
 	m.sets.Range(func(_, v any) bool {
 		s := v.(*constraintSet)
 		if opts.AccountID != uuid.Nil && s.accountID != opts.AccountID {
 			return true
 		}
+		leases := s.activeLeases.Load()
 		snap.LiveSets++
-		acctSets[s.accountID]++
-		fnSets[fnKey{
+		ac := acctCounts[s.accountID]
+		ac.sets++
+		ac.leases += leases
+		acctCounts[s.accountID] = ac
+		fk := fnKey{
 			accountID:  s.accountID,
 			envID:      s.envID,
 			functionID: s.functionID,
-		}]++
+		}
+		fc := fnCounts[fk]
+		fc.sets++
+		fc.leases += leases
+		fnCounts[fk] = fc
 		return true
 	})
 
-	for _, count := range fnSets {
-		snap.KeysPerFunctionBins[keysPerFunctionBin(count)]++
-		if count > snap.MaxFunctionKeys {
-			snap.MaxFunctionKeys = count
+	for _, c := range fnCounts {
+		snap.KeysPerFunctionBins[keysPerFunctionBin(c.sets)]++
+		if c.sets > snap.MaxFunctionKeys {
+			snap.MaxFunctionKeys = c.sets
 		}
 	}
 
-	if len(acctSets) > 0 {
-		snap.TopAccountsBySets = make([]AccountSetsEntry, 0, len(acctSets))
-		for id, count := range acctSets {
-			snap.TopAccountsBySets = append(snap.TopAccountsBySets, AccountSetsEntry{
-				AccountID:  id,
-				ActiveSets: count,
-			})
+	if len(acctCounts) > 0 {
+		snap.TopAccountsBySets = make([]AccountSetsEntry, 0, len(acctCounts))
+		var byLeases []AccountSetsEntry
+		for id, c := range acctCounts {
+			e := AccountSetsEntry{
+				AccountID:    id,
+				ActiveSets:   c.sets,
+				ActiveLeases: c.leases,
+			}
+			snap.TopAccountsBySets = append(snap.TopAccountsBySets, e)
+			if c.leases > 0 {
+				byLeases = append(byLeases, e)
+			}
 		}
 		sortAccountSets(snap.TopAccountsBySets)
 		if len(snap.TopAccountsBySets) > topN {
 			snap.TopAccountsBySets = snap.TopAccountsBySets[:topN]
 		}
+		if len(byLeases) > 0 {
+			sortAccountLeases(byLeases)
+			if len(byLeases) > topN {
+				byLeases = byLeases[:topN]
+			}
+			snap.TopAccountsByLeases = byLeases
+		}
 	}
 
-	if len(fnSets) > 0 {
-		snap.TopFunctionsBySets = make([]FunctionSetsEntry, 0, len(fnSets))
-		for k, count := range fnSets {
-			snap.TopFunctionsBySets = append(snap.TopFunctionsBySets, FunctionSetsEntry{
-				AccountID:  k.accountID,
-				EnvID:      k.envID,
-				FunctionID: k.functionID,
-				ActiveSets: count,
-			})
+	if len(fnCounts) > 0 {
+		snap.TopFunctionsBySets = make([]FunctionSetsEntry, 0, len(fnCounts))
+		var byLeases []FunctionSetsEntry
+		for k, c := range fnCounts {
+			e := FunctionSetsEntry{
+				AccountID:    k.accountID,
+				EnvID:        k.envID,
+				FunctionID:   k.functionID,
+				ActiveSets:   c.sets,
+				ActiveLeases: c.leases,
+			}
+			snap.TopFunctionsBySets = append(snap.TopFunctionsBySets, e)
+			if c.leases > 0 {
+				byLeases = append(byLeases, e)
+			}
 		}
 		sortFunctionSets(snap.TopFunctionsBySets)
 		if len(snap.TopFunctionsBySets) > topN {
 			snap.TopFunctionsBySets = snap.TopFunctionsBySets[:topN]
+		}
+		if len(byLeases) > 0 {
+			sortFunctionLeases(byLeases)
+			if len(byLeases) > topN {
+				byLeases = byLeases[:topN]
+			}
+			snap.TopFunctionsByLeases = byLeases
 		}
 	}
 
@@ -746,6 +811,61 @@ func (m *Manager) TopK(opts TopKOptions) TopKSnapshot {
 	return snap
 }
 
+// ShardMetricsSummary returns a lightweight point-in-time summary of rolling
+// shard-level RPS, rolling unique keys, and exact live state counts without
+// copying or sorting heavy-hitter sketches.
+func (m *Manager) ShardMetricsSummary() ShardMetricsSummary {
+	nowMS := m.nowMS()
+	var out ShardMetricsSummary
+
+	if tk := m.topk.Load(); tk != nil {
+		tk.mu.Lock()
+		tk.rotateLocked(nowMS)
+
+		elapsedMS := max(nowMS-tk.curStartMS, 0)
+		totalMS := elapsedMS
+		totalReqs := tk.cur.totalReqs
+		totalLimited := tk.cur.totalLimited
+		mergedHLL := tk.cur.hll
+		if tk.hasPrev {
+			totalMS += topKWindowMS
+			totalReqs += tk.prev.totalReqs
+			totalLimited += tk.prev.totalLimited
+			mergedHLL.mergeFrom(&tk.prev.hll)
+		}
+		tk.mu.Unlock()
+
+		windowSec := float64(totalMS) / 1000.0
+		if windowSec < 1.0 {
+			windowSec = 1.0
+		}
+		out.WindowSeconds = windowSec
+		out.EstRPS = float64(totalReqs) / windowSec
+		out.EstLimitedRPS = float64(totalLimited) / windowSec
+		out.RollingUniqueKeys = mergedHLL.count()
+	}
+
+	m.sets.Range(func(_, _ any) bool {
+		out.LiveSets++
+		return true
+	})
+	m.sems.Range(func(_, v any) bool {
+		if _, alive := v.(*semaphoreCell).load(); alive {
+			out.LiveSemaphores++
+		}
+		return true
+	})
+	m.gcra.Range(func(_, v any) bool {
+		if v.(*gcraCell).alive() {
+			out.LiveGCRA++
+		}
+		return true
+	})
+	out.LiveLeases = int64(m.slab.live())
+
+	return out
+}
+
 type mergeHotKey struct {
 	cellKey    string
 	accountID  uuid.UUID
@@ -764,12 +884,16 @@ func MergeTopK(snaps []TopKSnapshot, topN int) TopKSnapshot {
 		return TopKSnapshot{}
 	}
 
+	type setLeaseCounts struct {
+		sets   int64
+		leases int64
+	}
 	var out TopKSnapshot
 	acctReqs := map[uuid.UUID]*AccountTrafficEntry{}
 	fnReqs := map[fnKey]*FunctionTrafficEntry{}
 	hotKeys := map[mergeHotKey]*HotKeyEntry{}
-	acctSets := map[uuid.UUID]int64{}
-	fnSets := map[fnKey]int64{}
+	acctCounts := map[uuid.UUID]setLeaseCounts{}
+	fnCounts := map[fnKey]setLeaseCounts{}
 
 	for i := range snaps {
 		s := &snaps[i]
@@ -850,12 +974,36 @@ func MergeTopK(snaps []TopKSnapshot, topN int) TopKSnapshot {
 				cur.EstExhaustedRPS += e.EstExhaustedRPS
 			}
 		}
+		// Deduplicate per snapshot across TopAccountsBySets and TopAccountsByLeases
+		// so an account appearing in both lists on one shard is never double-counted.
+		snapAccts := make(map[uuid.UUID]AccountSetsEntry, len(s.TopAccountsBySets)+len(s.TopAccountsByLeases))
 		for _, e := range s.TopAccountsBySets {
-			acctSets[e.AccountID] += e.ActiveSets
+			snapAccts[e.AccountID] = e
 		}
+		for _, e := range s.TopAccountsByLeases {
+			snapAccts[e.AccountID] = e
+		}
+		for id, e := range snapAccts {
+			cur := acctCounts[id]
+			cur.sets += e.ActiveSets
+			cur.leases += e.ActiveLeases
+			acctCounts[id] = cur
+		}
+
+		snapFns := make(map[fnKey]FunctionSetsEntry, len(s.TopFunctionsBySets)+len(s.TopFunctionsByLeases))
 		for _, e := range s.TopFunctionsBySets {
 			k := fnKey{accountID: e.AccountID, envID: e.EnvID, functionID: e.FunctionID}
-			fnSets[k] += e.ActiveSets
+			snapFns[k] = e
+		}
+		for _, e := range s.TopFunctionsByLeases {
+			k := fnKey{accountID: e.AccountID, envID: e.EnvID, functionID: e.FunctionID}
+			snapFns[k] = e
+		}
+		for k, e := range snapFns {
+			cur := fnCounts[k]
+			cur.sets += e.ActiveSets
+			cur.leases += e.ActiveLeases
+			fnCounts[k] = cur
 		}
 	}
 
@@ -892,33 +1040,59 @@ func MergeTopK(snaps []TopKSnapshot, topN int) TopKSnapshot {
 		}
 	}
 
-	if len(acctSets) > 0 {
-		out.TopAccountsBySets = make([]AccountSetsEntry, 0, len(acctSets))
-		for id, count := range acctSets {
-			out.TopAccountsBySets = append(out.TopAccountsBySets, AccountSetsEntry{
-				AccountID:  id,
-				ActiveSets: count,
-			})
+	if len(acctCounts) > 0 {
+		out.TopAccountsBySets = make([]AccountSetsEntry, 0, len(acctCounts))
+		var byLeases []AccountSetsEntry
+		for id, c := range acctCounts {
+			e := AccountSetsEntry{
+				AccountID:    id,
+				ActiveSets:   c.sets,
+				ActiveLeases: c.leases,
+			}
+			out.TopAccountsBySets = append(out.TopAccountsBySets, e)
+			if c.leases > 0 {
+				byLeases = append(byLeases, e)
+			}
 		}
 		sortAccountSets(out.TopAccountsBySets)
 		if len(out.TopAccountsBySets) > topN {
 			out.TopAccountsBySets = out.TopAccountsBySets[:topN]
 		}
+		if len(byLeases) > 0 {
+			sortAccountLeases(byLeases)
+			if len(byLeases) > topN {
+				byLeases = byLeases[:topN]
+			}
+			out.TopAccountsByLeases = byLeases
+		}
 	}
 
-	if len(fnSets) > 0 {
-		out.TopFunctionsBySets = make([]FunctionSetsEntry, 0, len(fnSets))
-		for k, count := range fnSets {
-			out.TopFunctionsBySets = append(out.TopFunctionsBySets, FunctionSetsEntry{
-				AccountID:  k.accountID,
-				EnvID:      k.envID,
-				FunctionID: k.functionID,
-				ActiveSets: count,
-			})
+	if len(fnCounts) > 0 {
+		out.TopFunctionsBySets = make([]FunctionSetsEntry, 0, len(fnCounts))
+		var byLeases []FunctionSetsEntry
+		for k, c := range fnCounts {
+			e := FunctionSetsEntry{
+				AccountID:    k.accountID,
+				EnvID:        k.envID,
+				FunctionID:   k.functionID,
+				ActiveSets:   c.sets,
+				ActiveLeases: c.leases,
+			}
+			out.TopFunctionsBySets = append(out.TopFunctionsBySets, e)
+			if c.leases > 0 {
+				byLeases = append(byLeases, e)
+			}
 		}
 		sortFunctionSets(out.TopFunctionsBySets)
 		if len(out.TopFunctionsBySets) > topN {
 			out.TopFunctionsBySets = out.TopFunctionsBySets[:topN]
+		}
+		if len(byLeases) > 0 {
+			sortFunctionLeases(byLeases)
+			if len(byLeases) > topN {
+				byLeases = byLeases[:topN]
+			}
+			out.TopFunctionsByLeases = byLeases
 		}
 	}
 
@@ -995,12 +1169,48 @@ func sortAccountSets(s []AccountSetsEntry) {
 		if c := cmp.Compare(b.ActiveSets, a.ActiveSets); c != 0 {
 			return c
 		}
+		if c := cmp.Compare(b.ActiveLeases, a.ActiveLeases); c != 0 {
+			return c
+		}
+		return compareUUID(a.AccountID, b.AccountID)
+	})
+}
+
+func sortAccountLeases(s []AccountSetsEntry) {
+	slices.SortFunc(s, func(a, b AccountSetsEntry) int {
+		if c := cmp.Compare(b.ActiveLeases, a.ActiveLeases); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.ActiveSets, a.ActiveSets); c != 0 {
+			return c
+		}
 		return compareUUID(a.AccountID, b.AccountID)
 	})
 }
 
 func sortFunctionSets(s []FunctionSetsEntry) {
 	slices.SortFunc(s, func(a, b FunctionSetsEntry) int {
+		if c := cmp.Compare(b.ActiveSets, a.ActiveSets); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.ActiveLeases, a.ActiveLeases); c != 0 {
+			return c
+		}
+		if c := compareUUID(a.AccountID, b.AccountID); c != 0 {
+			return c
+		}
+		if c := compareUUID(a.EnvID, b.EnvID); c != 0 {
+			return c
+		}
+		return compareUUID(a.FunctionID, b.FunctionID)
+	})
+}
+
+func sortFunctionLeases(s []FunctionSetsEntry) {
+	slices.SortFunc(s, func(a, b FunctionSetsEntry) int {
+		if c := cmp.Compare(b.ActiveLeases, a.ActiveLeases); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(b.ActiveSets, a.ActiveSets); c != 0 {
 			return c
 		}

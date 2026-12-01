@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/constraintapi/memory"
@@ -491,9 +492,9 @@ func RenderTopK(w io.Writer, res TopKResult, asJSON bool) error {
 	if len(s.TopAccountsBySets) > 0 {
 		fmt.Fprintln(w, "\ntop accounts (by active sets):")
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "ACCOUNT\tACTIVE SETS")
+		fmt.Fprintln(tw, "ACCOUNT\tACTIVE SETS\tACTIVE LEASES")
 		for _, e := range s.TopAccountsBySets {
-			fmt.Fprintf(tw, "%s\t%d\n", e.AccountID, e.ActiveSets)
+			fmt.Fprintf(tw, "%s\t%d\t%d\n", e.AccountID, e.ActiveSets, e.ActiveLeases)
 		}
 		if err := tw.Flush(); err != nil {
 			return err
@@ -503,9 +504,33 @@ func RenderTopK(w io.Writer, res TopKResult, asJSON bool) error {
 	if len(s.TopFunctionsBySets) > 0 {
 		fmt.Fprintln(w, "\ntop functions (by active sets):")
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "ACCOUNT\tENV\tFUNCTION\tACTIVE SETS")
+		fmt.Fprintln(tw, "ACCOUNT\tENV\tFUNCTION\tACTIVE SETS\tACTIVE LEASES")
 		for _, e := range s.TopFunctionsBySets {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\n", e.AccountID, e.EnvID, e.FunctionID, e.ActiveSets)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\n", e.AccountID, e.EnvID, e.FunctionID, e.ActiveSets, e.ActiveLeases)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopAccountsByLeases) > 0 {
+		fmt.Fprintln(w, "\ntop accounts (by active leases):")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tACTIVE LEASES\tACTIVE SETS")
+		for _, e := range s.TopAccountsByLeases {
+			fmt.Fprintf(tw, "%s\t%d\t%d\n", e.AccountID, e.ActiveLeases, e.ActiveSets)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	if len(s.TopFunctionsByLeases) > 0 {
+		fmt.Fprintln(w, "\ntop functions (by active leases):")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ACCOUNT\tENV\tFUNCTION\tACTIVE LEASES\tACTIVE SETS")
+		for _, e := range s.TopFunctionsByLeases {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\n", e.AccountID, e.EnvID, e.FunctionID, e.ActiveLeases, e.ActiveSets)
 		}
 		if err := tw.Flush(); err != nil {
 			return err
@@ -513,4 +538,97 @@ func RenderTopK(w io.Writer, res TopKResult, asJSON bool) error {
 	}
 
 	return nil
+}
+
+// RenderAccountInspect writes the live counter inspection for one account (or
+// function).
+func RenderAccountInspect(w io.Writer, res AccountInspectResult, asJSON bool) error {
+	if asJSON {
+		return writeJSON(w, res)
+	}
+	s := res.Snapshot
+	fmt.Fprintf(w, "node:           %s\n", orDash(res.Node))
+	fmt.Fprintf(w, "shard:          %d\n", res.Shard)
+	fmt.Fprintf(w, "account:        %s\n", s.AccountID)
+	if s.FunctionID != uuid.Nil {
+		fmt.Fprintf(w, "function:       %s\n", s.FunctionID)
+	}
+	fmt.Fprintf(w, "now:            %d ms\n", s.NowMS)
+	fmt.Fprintf(w, "active sets:    %d\n", s.ActiveSets)
+	fmt.Fprintf(w, "active leases:  %d\n", s.ActiveLeases)
+	if s.Truncated {
+		fmt.Fprintf(w, "counters:       %d of %d (truncated)\n", len(s.Counters), s.TotalCounters)
+	} else {
+		fmt.Fprintf(w, "counters:       %d\n", s.TotalCounters)
+	}
+
+	if len(s.Counters) == 0 {
+		return nil
+	}
+
+	fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SCOPE\tKIND\tFUNCTION\tKEY HASH\tUSAGE\tCAPACITY\tAVAIL\tLEASES\tEXHAUSTED\tDETAIL")
+	for _, c := range s.Counters {
+		fnStr := "-"
+		if c.FunctionID != uuid.Nil {
+			fnStr = c.FunctionID.String()
+		}
+		var detail string
+		switch c.Kind {
+		case constraintapi.ConstraintKindSemaphore:
+			detail = fmt.Sprintf("weight=%d mode=%s", c.Weight, orDash(c.ReleaseMode))
+		case constraintapi.ConstraintKindRateLimit, constraintapi.ConstraintKindThrottle:
+			detail = fmt.Sprintf("limit=%d/%dms burst=%d", c.Limit, c.PeriodMS, c.Burst)
+			if c.RetryAfterMS > 0 {
+				detail += fmt.Sprintf(" retry=%dms", c.RetryAfterMS)
+			}
+			if c.TATMS > 0 {
+				detail += fmt.Sprintf(" tat=%dms", c.TATMS)
+			}
+		default:
+			detail = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\n",
+			orDash(c.Scope), c.Kind, fnStr, orDash(c.KeyHash),
+			c.Usage, c.Capacity, c.Available, c.ActiveLeases, yesNo(c.Exhausted), detail)
+	}
+	return tw.Flush()
+}
+
+// RenderShards writes the hot-shard skew table.
+func RenderShards(w io.Writer, res ShardsResult, asJSON bool) error {
+	if asJSON {
+		return writeJSON(w, res)
+	}
+	fmt.Fprintf(w, "nodes:   %d\n", res.Nodes)
+	if len(res.Shards) < res.TotalShards {
+		fmt.Fprintf(w, "shards:  %d of %d\n", len(res.Shards), res.TotalShards)
+	} else {
+		fmt.Fprintf(w, "shards:  %d\n", res.TotalShards)
+	}
+	fmt.Fprintf(w, "sort:    %s\n", orDash(res.SortBy))
+
+	if len(res.NodeErrors) > 0 {
+		fmt.Fprintln(w, "\nnode errors:")
+		for _, name := range slices.Sorted(maps.Keys(res.NodeErrors)) {
+			fmt.Fprintf(w, "  %s: %s\n", name, res.NodeErrors[name])
+		}
+	}
+
+	if len(res.Shards) == 0 {
+		return nil
+	}
+
+	fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SHARD\tNODE\tIN SYNC\tEST RPS\tLIM RPS\tLEASES\tSETS\tSEMS\tGCRA\tKEYS\tTAIL BYTES\tTAIL RECS\tPENDING\tMAX LAG")
+	for _, s := range res.Shards {
+		fmt.Fprintf(tw, "%d\t%s\t%d/%d\t%.1f\t%.1f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+			s.Shard, s.Node, s.InSync, s.Replicas,
+			s.EstRPS, s.EstLimitedRPS,
+			s.LiveLeases, s.LiveSets, s.LiveSemaphores, s.LiveGCRA, s.RollingUniqueKeys,
+			s.TailBytes, s.TailRecords, s.Pending, s.MaxLag)
+	}
+	return tw.Flush()
 }

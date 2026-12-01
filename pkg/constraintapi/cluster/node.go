@@ -850,6 +850,132 @@ func (n *Node) TopK(opts memory.TopKOptions, shard int) (memory.TopKSnapshot, in
 	return memory.MergeTopK(snaps, opts.TopN), len(snaps), nil
 }
 
+// InspectAccount returns the live counter state for opts.AccountID (optionally
+// narrowed to opts.FunctionID) on the shard that owns opts.AccountID, along
+// with the shard number.  Returns ErrNotPrimary if this node is not the open
+// primary of that shard.
+func (n *Node) InspectAccount(opts memory.AccountInspectOptions) (memory.AccountInspectSnapshot, int, error) {
+	if opts.AccountID == uuid.Nil {
+		return memory.AccountInspectSnapshot{}, -1, errors.New("cluster: account_id is required")
+	}
+	tbl := n.table.Load()
+	shard := tbl.ShardOf(opts.AccountID)
+	if shard < 0 {
+		return memory.AccountInspectSnapshot{}, -1, errors.New("cluster: table has no shards")
+	}
+	mgr, err := n.Primary(shard)
+	if err != nil {
+		return memory.AccountInspectSnapshot{}, shard, err
+	}
+	return mgr.InspectAccount(opts), shard, nil
+}
+
+// ShardSummary is a compact per-shard health, replication, and load summary
+// for one open primary shard on a node.
+type ShardSummary struct {
+	Shard             int     `json:"shard"`
+	Node              string  `json:"node"`
+	Open              bool    `json:"open"`
+	Term              uint64  `json:"term"`
+	Epoch             uint64  `json:"epoch"`
+	InSync            int     `json:"in_sync"`
+	Replicas          int     `json:"replicas"`
+	WindowSeconds     float64 `json:"window_seconds"`
+	EstRPS            float64 `json:"est_rps"`
+	EstLimitedRPS     float64 `json:"est_limited_rps"`
+	RollingUniqueKeys uint64  `json:"rolling_unique_keys"`
+	LiveLeases        int64   `json:"live_leases"`
+	LiveSets          int64   `json:"live_sets"`
+	LiveSemaphores    int64   `json:"live_semaphores"`
+	LiveGCRA          int64   `json:"live_gcra"`
+	TailBytes         int     `json:"tail_bytes"`
+	TailRecords       int     `json:"tail_records"`
+	Pending           int     `json:"pending"`
+	MaxLag            uint64  `json:"max_lag"`
+}
+
+// ShardsSummary returns a ShardSummary for every open primary shard on this
+// node, sorted by shard ID.
+func (n *Node) ShardsSummary() []ShardSummary {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil
+	}
+	replicas := make([]*replica, 0, len(n.replicas))
+	for _, r := range n.replicas {
+		replicas = append(replicas, r)
+	}
+	n.mu.Unlock()
+
+	sort.Slice(replicas, func(i, j int) bool { return replicas[i].shard < replicas[j].shard })
+
+	now := time.Now()
+	out := make([]ShardSummary, 0, len(replicas))
+	for _, r := range replicas {
+		if !r.open.Load() {
+			continue
+		}
+		r.mu.Lock()
+		if r.closed || r.mode != modePrimary {
+			r.mu.Unlock()
+			continue
+		}
+		term := r.term
+		row := r.row
+		rep := r.rep
+		r.mu.Unlock()
+
+		s := ShardSummary{
+			Shard:    r.shard,
+			Node:     n.cfg.Name,
+			Open:     r.open.Load(),
+			Term:     term,
+			Epoch:    row.Epoch,
+			InSync:   len(row.InSync),
+			Replicas: len(row.Replicas),
+		}
+
+		td := r.tail.debug(now)
+		s.TailBytes = td.Bytes
+		s.TailRecords = td.Records
+
+		if rep != nil {
+			rep.mu.Lock()
+			s.Pending = len(rep.pending)
+			var maxLag uint64
+			for _, peer := range rep.row.InSync {
+				if peer == n.cfg.Name {
+					continue
+				}
+				ack := rep.acks[peer]
+				if rep.lastLSN > ack {
+					if lag := rep.lastLSN - ack; lag > maxLag {
+						maxLag = lag
+					}
+				}
+			}
+			s.MaxLag = maxLag
+			rep.mu.Unlock()
+		}
+
+		if mgr := r.mgr.Load(); mgr != nil {
+			ms := mgr.ShardMetricsSummary()
+			s.WindowSeconds = ms.WindowSeconds
+			s.EstRPS = ms.EstRPS
+			s.EstLimitedRPS = ms.EstLimitedRPS
+			s.RollingUniqueKeys = ms.RollingUniqueKeys
+			s.LiveLeases = ms.LiveLeases
+			s.LiveSets = ms.LiveSets
+			s.LiveSemaphores = ms.LiveSemaphores
+			s.LiveGCRA = ms.LiveGCRA
+		}
+
+		out = append(out, s)
+	}
+	return out
+}
+
 func (t *tail) debug(now time.Time) TailDebug {
 	t.mu.Lock()
 	defer t.mu.Unlock()

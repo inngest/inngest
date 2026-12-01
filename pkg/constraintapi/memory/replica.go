@@ -122,6 +122,7 @@ func (m *Manager) apply(r *Record) error {
 			m.reqs.release(reqID)
 			return nil
 		}
+		set.activeLeases.Add(placed)
 		for i := range set.constraints {
 			rc := &set.constraints[i]
 			switch rc.item.Kind {
@@ -140,6 +141,7 @@ func (m *Manager) apply(r *Record) error {
 		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
+		rs.set.activeLeases.Add(-1)
 		m.takeBack(rs.set, r.Force)
 		if rs.active.Add(-1) == 0 {
 			m.reqs.release(reqID)
@@ -159,6 +161,7 @@ func (m *Manager) apply(r *Record) error {
 		newReqID, _ := m.reqs.clone(rs)
 		if !m.slab.allocAt(r.NewSeq, r.ExpiresAtMS, newReqID) {
 			m.reqs.release(newReqID)
+			rs.set.activeLeases.Add(-1)
 		}
 		if rs.active.Add(-1) == 0 {
 			m.reqs.release(reqID)
@@ -508,13 +511,21 @@ func (m *Manager) Promote(l *Log) {
 	}
 }
 
-// recount sets usage counters from the live leases.  a counter that only
-// concurrency and auto release semaphore constraints reach is set to the sum
-// of the weights of its live leases.  a counter that a manual release
-// semaphore reaches is left alone, because its usage outlives the lease.  a
-// counter no live lease reaches is left alone too.  then every counter below
-// zero is set to zero.
+// recount sets usage counters and per-set activeLeases from the live leases.
+// a counter that only concurrency and auto release semaphore constraints reach
+// is set to the sum of the weights of its live leases.  a counter that a manual
+// release semaphore reaches is left alone, because its usage outlives the
+// lease.  a counter no live lease reaches is left alone too.  then every
+// counter below zero is set to zero.
 func (m *Manager) recount() {
+	m.sets.Range(func(_, v any) bool {
+		v.(*constraintSet).activeLeases.Store(0)
+		return true
+	})
+	for _, s := range m.replSets {
+		s.activeLeases.Store(0)
+	}
+	seenSets := map[*constraintSet]struct{}{}
 	sum := map[cellKey]int64{}
 	manual := map[cellKey]struct{}{}
 	m.slab.each(func(_ uint64, sl *slot) {
@@ -522,6 +533,11 @@ func (m *Manager) recount() {
 		if rs == nil {
 			return
 		}
+		if _, ok := seenSets[rs.set]; !ok {
+			seenSets[rs.set] = struct{}{}
+			rs.set.activeLeases.Store(0)
+		}
+		rs.set.activeLeases.Add(1)
 		for i := range rs.set.constraints {
 			rc := &rs.set.constraints[i]
 			switch rc.item.Kind {
@@ -536,6 +552,15 @@ func (m *Manager) recount() {
 			}
 		}
 	})
+	// Re-intern live sets from snapshot/WAL state into m.sets so TopK and
+	// InspectAccount immediately see them after promotion without waiting for
+	// a new Acquire.
+	for s := range seenSets {
+		if key, ok := setKeyFromDef(s.def); ok {
+			s.used.Store(true)
+			m.sets.LoadOrStore(key, s)
+		}
+	}
 	for key, v := range sum {
 		if _, ok := manual[key]; ok {
 			continue

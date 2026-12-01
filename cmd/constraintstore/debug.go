@@ -71,8 +71,34 @@ func debugCommand() *cli.Command {
 				}, admin.RenderReady),
 			},
 			debugTopKCommand(),
+			debugAccountCommand(),
+			debugShardsCommand(),
 		},
 	}
+}
+
+// debugClient builds an admin client and reports whether the command should
+// talk only to --node-addr (singleNode=true) or route/fan-out via the cluster
+// table (singleNode=false).
+func debugClient(cmd *cli.Command) (cl *admin.Client, singleNode bool, err error) {
+	switch {
+	case cmd.Bool("cluster"):
+		if len(cmd.StringSlice("seeds")) > 0 {
+			cl, err = client(cmd)
+		} else if cmd.String("node-addr") != "" {
+			cl, err = nodeAddrClient(cmd)
+		} else {
+			cl, err = client(cmd)
+		}
+	case cmd.String("node-addr") != "":
+		singleNode = true
+		cl, err = nodeAddrClient(cmd)
+	case len(cmd.StringSlice("seeds")) > 0:
+		cl, err = client(cmd)
+	default:
+		cl, err = nodeAddrClient(cmd)
+	}
+	return cl, singleNode, err
 }
 
 func debugTopKCommand() *cli.Command {
@@ -118,30 +144,11 @@ func debugTopKCommand() *cli.Command {
 				opts.AccountID = id
 			}
 
-			var (
-				cl  *admin.Client
-				err error
-			)
-			switch {
-			case cmd.Bool("cluster"):
-				if len(cmd.StringSlice("seeds")) > 0 {
-					cl, err = client(cmd)
-				} else if cmd.String("node-addr") != "" {
-					cl, err = nodeAddrClient(cmd)
-				} else {
-					cl, err = client(cmd)
-				}
-			case cmd.String("node-addr") != "":
-				opts.SingleNode = true
-				cl, err = nodeAddrClient(cmd)
-			case len(cmd.StringSlice("seeds")) > 0:
-				cl, err = client(cmd)
-			default:
-				cl, err = nodeAddrClient(cmd)
-			}
+			cl, singleNode, err := debugClient(cmd)
 			if err != nil {
 				return err
 			}
+			opts.SingleNode = singleNode
 
 			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
 			defer cancel()
@@ -150,6 +157,106 @@ func debugTopKCommand() *cli.Command {
 				return err
 			}
 			return admin.RenderTopK(os.Stdout, res, cmd.Bool("json"))
+		},
+	}
+}
+
+func debugAccountCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "account",
+		Usage:     "Inspect live constraint counters (concurrency, semaphore, rate limit, throttle) for an account.",
+		ArgsUsage: "<account-uuid>",
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:  "function",
+				Usage: "Filter counters to a single function UUID.",
+			},
+			&cli.IntFlag{
+				Name:  "limit",
+				Value: 200,
+				Usage: "Maximum number of counters to return (1-1000).",
+			},
+			&cli.BoolFlag{
+				Name:  "cluster",
+				Usage: "Route directly to the account's primary shard via the cluster table (uses --seeds, or --node-addr as seed).",
+			},
+		},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			if cmd.Args().Len() != 1 {
+				return cli.Exit("account takes one account UUID", 2)
+			}
+			acctID, err := uuid.Parse(cmd.Args().First())
+			if err != nil || acctID == uuid.Nil {
+				return cli.Exit(fmt.Sprintf("invalid account UUID %q", cmd.Args().First()), 2)
+			}
+			opts := admin.AccountInspectOptions{
+				AccountID: acctID,
+				Limit:     cmd.Int("limit"),
+			}
+			if fnStr := cmd.String("function"); fnStr != "" {
+				fnID, err := uuid.Parse(fnStr)
+				if err != nil {
+					return cli.Exit(fmt.Sprintf("invalid --function UUID %q: %v", fnStr, err), 2)
+				}
+				opts.FunctionID = fnID
+			}
+
+			cl, singleNode, err := debugClient(cmd)
+			if err != nil {
+				return err
+			}
+			opts.SingleNode = singleNode
+
+			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
+			defer cancel()
+			res, err := cl.InspectAccount(ctx, opts)
+			if err != nil {
+				return err
+			}
+			return admin.RenderAccountInspect(os.Stdout, res, cmd.Bool("json"))
+		},
+	}
+}
+
+func debugShardsCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "shards",
+		Usage: "Show hot-shard skew ranked by RPS, limited RPS, active leases, sets, tail bytes, pending commits, or follower lag.",
+		Flags: []cli.Flag{
+			&cli.IntFlag{
+				Name:  "top",
+				Value: 20,
+				Usage: "Maximum number of shards to display (1-256).",
+			},
+			&cli.StringFlag{
+				Name:  "sort",
+				Value: "rps",
+				Usage: "Sort descending by: rps, limited_rps, leases, sets, tail, pending, or lag.",
+			},
+			&cli.BoolFlag{
+				Name:  "cluster",
+				Usage: "Fan out across all nodes in the cluster (uses --seeds, or --node-addr as seed).",
+			},
+		},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			opts := admin.ShardsOptions{
+				TopN:   cmd.Int("top"),
+				SortBy: cmd.String("sort"),
+			}
+
+			cl, singleNode, err := debugClient(cmd)
+			if err != nil {
+				return err
+			}
+			opts.SingleNode = singleNode
+
+			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
+			defer cancel()
+			res, err := cl.Shards(ctx, opts)
+			if err != nil {
+				return err
+			}
+			return admin.RenderShards(os.Stdout, res, cmd.Bool("json"))
 		},
 	}
 }

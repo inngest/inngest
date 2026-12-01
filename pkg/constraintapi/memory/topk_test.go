@@ -462,8 +462,10 @@ func TestTopKFullyGrantedLastSlotNotLimited(t *testing.T) {
 
 	// Every acquire consumes the single slot (full grant: granted == 1 == requested)
 	// and immediately releases it, so every acquire exhausts the slot (rec.ne > 0)
-	// without ever suffering a grant shortfall.
-	for i := 0; i < 640; i++ {
+	// without ever suffering a grant shortfall.  Loop until at least 3 samples
+	// are recorded (capped at 4096) so the test is immune to sampling variance.
+	var snap TopKSnapshot
+	for i := 0; i < 4096; i++ {
 		req := makeConcurrencyReq(acct, env, fn, app, "", 1, clk.Now(), fmt.Sprintf("full-%d", i))
 		resp, err := m.Acquire(ctx, req)
 		require.NoError(t, err)
@@ -478,21 +480,32 @@ func TestTopKFullyGrantedLastSlotNotLimited(t *testing.T) {
 			Source:         req.Source,
 		})
 		require.NoError(t, err)
+
+		if (i+1)%64 == 0 {
+			snap = m.TopK(TopKOptions{TopN: 10})
+			if len(snap.TopAccountsByReqs) == 1 && snap.TopAccountsByReqs[0].Samples >= 3 {
+				break
+			}
+		}
 	}
 
-	snap := m.TopK(TopKOptions{TopN: 10})
+	snap = m.TopK(TopKOptions{TopN: 10})
 	require.Len(t, snap.TopAccountsByReqs, 1)
-	require.Equal(t, int64(0), snap.TopAccountsByReqs[0].EstLimited, "fully granted requests must not count as limited")
-	require.Greater(t, snap.TopAccountsByReqs[0].EstExhausted, int64(0), "exhaustion must be tracked separately")
-	require.Equal(t, snap.TopAccountsByReqs[0].EstReqs, snap.TopAccountsByReqs[0].EstExhausted)
+	got := snap.TopAccountsByReqs[0]
+	require.GreaterOrEqual(t, got.Samples, int64(3))
+	// Each fully-granted sample must take the 1-in-64 (weight=64) group, not 1-in-8.
+	require.Equal(t, got.Samples*64, got.EstReqs)
+	require.Equal(t, int64(0), got.EstLimited, "fully granted requests must not count as limited")
+	require.Equal(t, got.EstReqs, got.EstExhausted, "exhaustion must be tracked separately")
 	require.Equal(t, int64(0), snap.TopHotKeys[0].EstLimited)
-	require.Greater(t, snap.TopHotKeys[0].EstExhausted, int64(0))
+	require.Equal(t, got.EstReqs, snap.TopHotKeys[0].EstExhausted)
 }
 
 func TestTopKHotKeysSeparateScopesAndShareAccountCounters(t *testing.T) {
 	clk := clockwork.NewFakeClockAt(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
 	m := newTestManager(t, clk)
-	ctx := context.Background()
+	tk := m.topk.Load()
+	require.NotNil(t, tk)
 
 	acct := uuid.New()
 	env := uuid.New()
@@ -500,59 +513,65 @@ func TestTopKHotKeysSeparateScopesAndShareAccountCounters(t *testing.T) {
 	fn2 := uuid.New()
 	app := uuid.New()
 
-	sendBothScopes := func(fn uuid.UUID, prefix string, n int) {
-		cfg := constraintapi.ConstraintConfig{
-			FunctionVersion: 1,
-			Concurrency: constraintapi.ConcurrencyConfig{
-				AccountConcurrency:  1000,
-				FunctionConcurrency: 1000,
-			},
-		}
-		items := []constraintapi.ConstraintItem{
-			{
-				Kind: constraintapi.ConstraintKindConcurrency,
-				Concurrency: &constraintapi.ConcurrencyConstraint{
-					Mode:  enums.ConcurrencyModeStep,
-					Scope: enums.ConcurrencyScopeAccount,
+	buildReq := func(fn uuid.UUID, idem string) *constraintapi.CapacityAcquireRequest {
+		return &constraintapi.CapacityAcquireRequest{
+			AccountID:      acct,
+			EnvID:          env,
+			FunctionID:     fn,
+			AppID:          app,
+			IdempotencyKey: idem,
+			Constraints: []constraintapi.ConstraintItem{
+				{
+					Kind: constraintapi.ConstraintKindConcurrency,
+					Concurrency: &constraintapi.ConcurrencyConstraint{
+						Mode:  enums.ConcurrencyModeStep,
+						Scope: enums.ConcurrencyScopeAccount,
+					},
+				},
+				{
+					Kind: constraintapi.ConstraintKindConcurrency,
+					Concurrency: &constraintapi.ConcurrencyConstraint{
+						Mode:  enums.ConcurrencyModeStep,
+						Scope: enums.ConcurrencyScopeFn,
+					},
 				},
 			},
-			{
-				Kind: constraintapi.ConstraintKindConcurrency,
-				Concurrency: &constraintapi.ConcurrencyConstraint{
-					Mode:  enums.ConcurrencyModeStep,
-					Scope: enums.ConcurrencyScopeFn,
+			Amount: 1,
+			Configuration: constraintapi.ConstraintConfig{
+				FunctionVersion: 1,
+				Concurrency: constraintapi.ConcurrencyConfig{
+					AccountConcurrency:  1000,
+					FunctionConcurrency: 1000,
 				},
 			},
-		}
-		for i := 0; i < n; i++ {
-			idem := fmt.Sprintf("%s-%d", prefix, i)
-			resp, err := m.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
-				AccountID:            acct,
-				EnvID:                env,
-				FunctionID:           fn,
-				AppID:                app,
-				IdempotencyKey:       idem,
-				Constraints:          items,
-				Amount:               1,
-				Configuration:        cfg,
-				LeaseIdempotencyKeys: []string{idem + "-l"},
-				LeaseRunIDs:          map[string]ulid.ULID{},
-				CurrentTime:          clk.Now(),
-				Duration:             5 * time.Second,
-				MaximumLifetime:      time.Hour,
-				Source: constraintapi.LeaseSource{
-					Service:           constraintapi.ServiceExecutor,
-					Location:          constraintapi.CallerLocationItemLease,
-					RunProcessingMode: constraintapi.RunProcessingModeBackground,
-				},
-			})
-			require.NoError(t, err)
-			require.Len(t, resp.Leases, 1)
+			LeaseIdempotencyKeys: []string{idem + "-l"},
+			LeaseRunIDs:          map[string]ulid.ULID{},
+			CurrentTime:          clk.Now(),
+			Duration:             5 * time.Second,
+			MaximumLifetime:      time.Hour,
+			Source: constraintapi.LeaseSource{
+				Service:           constraintapi.ServiceExecutor,
+				Location:          constraintapi.CallerLocationItemLease,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
 		}
 	}
 
-	sendBothScopes(fn1, "f1", 400)
-	sendBothScopes(fn2, "f2", 400)
+	// Resolve real constraintSets via m.resolve so rc.hot counter identity
+	// matches production Acquire/Check, then feed deterministic samples.
+	set1, _, err := m.resolve(buildReq(fn1, "f1"))
+	require.NoError(t, err)
+	set2, _, err := m.resolve(buildReq(fn2, "f2"))
+	require.NoError(t, err)
+
+	rec := &acquireRecord{requested: 1, granted: 1}
+	nowMS := m.nowMS()
+	for range 3 {
+		tk.recordAcquire(nowMS, set1, rec, 64)
+	}
+	for range 5 {
+		tk.recordAcquire(nowMS, set2, rec, 64)
+	}
 
 	snap := m.TopK(TopKOptions{TopN: 10})
 	// Expect exactly 3 hot keys: 1 shared account concurrency counter, 1 fn1 counter, 1 fn2 counter.
@@ -575,8 +594,15 @@ func TestTopKHotKeysSeparateScopesAndShareAccountCounters(t *testing.T) {
 	require.Equal(t, uuid.Nil, acctEntry.FunctionID, "account-scoped counter must not carry a single function ID")
 	require.NotNil(t, fn1Entry, "fn1 concurrency counter must be separate from account concurrency")
 	require.NotNil(t, fn2Entry, "fn2 concurrency counter must be separate from account concurrency")
-	// Account counter receives every sampled request from both fn1 and fn2.
-	require.Equal(t, fn1Entry.EstReqs+fn2Entry.EstReqs, acctEntry.EstReqs)
+	require.Equal(t, int64(3*64), fn1Entry.EstReqs)
+	require.Equal(t, int64(3), fn1Entry.Samples)
+	require.Equal(t, int64(5*64), fn2Entry.EstReqs)
+	require.Equal(t, int64(5), fn2Entry.Samples)
+	require.Equal(t, int64(8*64), acctEntry.EstReqs)
+	require.Equal(t, int64(8), acctEntry.Samples)
+	require.NotEqual(t, acctEntry.CellKey, fn1Entry.CellKey)
+	require.NotEqual(t, acctEntry.CellKey, fn2Entry.CellKey)
+	require.NotEqual(t, fn1Entry.CellKey, fn2Entry.CellKey)
 }
 
 func TestTopKContinuousKeyDoesNotAgeOutOfHLL(t *testing.T) {
