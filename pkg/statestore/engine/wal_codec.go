@@ -1795,11 +1795,14 @@ func (e *Engine) stageAuxCheckpointLocked(cutoffLSN uint64) ([]stagedCheckpointC
 // removes exact matches from hot mmap so they never need WAL RecCheckpoint
 // carry-forward. Caller must NOT hold walCkptMu.
 func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []walCheckpointClaim) error {
+	// Always serialize behind auxSpillMu even when idems and claims are empty
+	// so any in-flight SpillAux / spillClaimStripeIfConfigured finishes writing
+	// IsReleased overrides before ReclaimWAL deletes obsolete WAL segments.
+	e.auxSpillMu.Lock()
+	defer e.auxSpillMu.Unlock()
 	if len(idems) == 0 && len(claims) == 0 {
 		return nil
 	}
-	e.auxSpillMu.Lock()
-	defer e.auxSpillMu.Unlock()
 
 	if len(idems) > 0 {
 		spilled := make([]spilledIdemEntry, len(idems))
@@ -1834,33 +1837,38 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 	}
 
 	if len(claims) > 0 {
-		spilled := make([]spilledClaimEntry, len(claims))
-		for i, cl := range claims {
-			spilled[i] = spilledClaimEntry{
-				Key:         cl.KeyDigest,
-				Token:       cl.Token,
-				ExpiresAtMS: cl.ExpiresAtMS,
-				IsReleased:  false,
-			}
-		}
-		if err := e.auxSpill.SpillClaims(spilled); err != nil {
-			return err
-		}
-		for _, cand := range spilled {
-			st := e.claims.stripeFor(cand.Key)
+		// Re-verify each candidate under st.mu and mark spilling=true so a
+		// claim released between collectExpiringBeforeLSN and auxSpillMu.Lock
+		// is skipped, and any concurrent Release during SpillClaims triggers
+		// an IsReleased:true override via commitSpilledClaimsLocked.
+		spilled := make([]spilledClaimEntry, 0, len(claims))
+		for _, cl := range claims {
+			st := e.claims.stripeFor(cl.KeyDigest)
 			st.mu.Lock()
 			if len(st.slots) > 0 {
-				if slot := st.findSlotLocked(cand.Key); slot != NilSlot {
+				if slot := st.findSlotLocked(cl.KeyDigest); slot != NilSlot {
 					cur := &st.slots[slot]
 					if cur.occupied &&
-						cur.keyDigest == cand.Key &&
-						cur.token == cand.Token &&
-						cur.expiresAtMS == cand.ExpiresAtMS {
-						st.freeSlotLocked(slot)
+						!cur.released &&
+						cur.keyDigest == cl.KeyDigest &&
+						cur.token == cl.Token &&
+						cur.expiresAtMS == cl.ExpiresAtMS {
+						cur.spilling = true
+						spilled = append(spilled, spilledClaimEntry{
+							Key:         cl.KeyDigest,
+							Token:       cl.Token,
+							ExpiresAtMS: cl.ExpiresAtMS,
+							IsReleased:  false,
+						})
 					}
 				}
 			}
 			st.mu.Unlock()
+		}
+		if len(spilled) > 0 {
+			if _, _, err := e.commitSpilledClaimsLocked(spilled, nil); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -2319,9 +2327,6 @@ func (e *Engine) replayFromWAL(
 		e.replayNowMS = 0
 		e.replayLSN = 0
 		e.replayGen = 0
-		e.replayOrigExpiresAtMS = 0
-		e.replayHasOrigExpiresAt = false
-		e.replayPrevIdemExpiresAtMS = 0
 	}()
 
 	runWALReplay := func(fn func(wal.Record) error) error {
@@ -2647,14 +2652,8 @@ func (e *Engine) replayFromWAL(
 				opts = append(opts, statev2.WithIsMigration())
 			}
 			e.replayGen = dec.Generation
-			e.replayOrigExpiresAtMS = dec.OrigExpiresAtMS
-			e.replayHasOrigExpiresAt = dec.OrigExpiresAtMS > 0
-			e.replayPrevIdemExpiresAtMS = dec.PrevIdemExpiresAtMS
 			err = e.Delete(ctx, dec.ID, opts...)
 			e.replayGen = 0
-			e.replayOrigExpiresAtMS = 0
-			e.replayHasOrigExpiresAt = false
-			e.replayPrevIdemExpiresAtMS = 0
 			if err != nil {
 				return err
 			}

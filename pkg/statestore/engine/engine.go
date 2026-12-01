@@ -412,13 +412,10 @@ type Engine struct {
 
 	// Single-threaded WAL replay state (mutated ONLY during New before Engine is
 	// returned to callers; read-only false thereafter for zero hot-path overhead).
-	replaying                 bool
-	replayNowMS               int64
-	replayLSN                 uint64
-	replayGen                 uint32
-	replayOrigExpiresAtMS     int64
-	replayHasOrigExpiresAt    bool
-	replayPrevIdemExpiresAtMS int64
+	replaying   bool
+	replayNowMS int64
+	replayLSN   uint64
+	replayGen   uint32
 
 	// Background maintenance worker (optional, enabled via WithBackgroundMaintenance).
 	maintInterval          time.Duration
@@ -1907,10 +1904,11 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		ik := idemKeyForRun(peekInfo.acct, peekInfo.fnID, id.RunID, peekInfo.idemKey)
 		impKey := implicitIdemKey(peekInfo.acct, peekInfo.fnID, id.RunID)
 		var (
-			spilledIK     bool
-			spilledIKExp  int64
-			spilledImp    bool
-			spilledImpExp int64
+			spilledIK      bool
+			spilledIKOther bool
+			spilledIKExp   int64
+			spilledImp     bool
+			spilledImpExp  int64
 		)
 		if e.auxSpill != nil {
 			if e.auxSpill.MayContainIdem(ik, nowMS) {
@@ -1919,9 +1917,13 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 					e.lifecycleMu.RUnlock(hint)
 					return lErr
 				}
-				if foundSpill && spEnt.RunID == id.RunID {
-					spilledIK = true
-					spilledIKExp = spEnt.ExpiresAtMS
+				if foundSpill {
+					if spEnt.RunID == id.RunID {
+						spilledIK = true
+						spilledIKExp = spEnt.ExpiresAtMS
+					} else {
+						spilledIKOther = true
+					}
 				}
 			}
 			if peekInfo.idemKey != "" && e.auxSpill.MayContainIdem(impKey, nowMS) {
@@ -2016,120 +2018,120 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		// Determine whether Delete will actually tombstone the idempotency key
 		// and its exact original expiry BEFORE writing WAL so RecDeleteRun
 		// replay never resurrects >24h expired keys or extends original TTL.
+		// During WAL replay (e.replaying), skip idemStore inspection/mutation
+		// here because replayFromWAL immediately calls restoreDeleteTombstones
+		// with the exact keys and expiries recorded in RecDeleteRun (avoiding
+		// stale cold metadata when two-pass replay skips a pre-delete Migrate).
 		var walTombstoned bool
 		var walOrigExpiresAtMS int64
-		hotIK := st.getActiveLocked(ik, nowMS)
-		if hotIK != nil {
-			if hotIK.runID == id.RunID {
-				walTombstoned = true
-				walOrigExpiresAtMS = hotIK.expiresAtMS
-			}
-		} else if spilledIK {
-			walTombstoned = true
-			walOrigExpiresAtMS = spilledIKExp
-		} else if curInfo.isMigrated {
-			walTombstoned = true
-			if e.replaying && e.replayHasOrigExpiresAt {
-				walOrigExpiresAtMS = e.replayOrigExpiresAtMS
-			} else {
-				walOrigExpiresAtMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
-			}
-		}
-
 		var walImplicitTombstoned bool
 		var impTombExpMS int64
 		var hotImp *idemEntry
-		if curInfo.idemKey != "" {
-			hotImp = impSt.getActiveLocked(impKey, nowMS)
-			if hotImp != nil && hotImp.runID == id.RunID {
-				walImplicitTombstoned = true
-				impTombExpMS = hotImp.expiresAtMS
-			} else if hotImp == nil && spilledImp && nowMS < spilledImpExp {
-				walImplicitTombstoned = true
-				impTombExpMS = spilledImpExp
+		var prevExpMS int64
+		if !e.replaying {
+			hotIK := st.getActiveLocked(ik, nowMS)
+			if hotIK != nil {
+				if hotIK.runID == id.RunID {
+					walTombstoned = true
+					walOrigExpiresAtMS = hotIK.expiresAtMS
+				}
+			} else if spilledIK {
+				walTombstoned = true
+				walOrigExpiresAtMS = spilledIKExp
+			} else if curInfo.isMigrated && !spilledIKOther {
+				walTombstoned = true
+				walOrigExpiresAtMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
 			}
-		}
 
-		prevExpMS := curInfo.idemExpiresAtMS
-		if e.replaying && e.replayPrevIdemExpiresAtMS > 0 {
-			prevExpMS = e.replayPrevIdemExpiresAtMS
-		}
-		if prevExpMS <= 0 {
-			prevExpMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
-		}
-
-		// Pre-verify off-heap idemStore capacity across all target stripes
-		// BEFORE staging WAL or mutating RunIndex so Delete fails closed with
-		// ErrIdemFull atomically (or spills on-demand when auxSpill is configured).
-		var needKeyStack [8]idemKey
-		needKeys := needKeyStack[:0]
-		addNeed := func(k idemKey) {
-			for _, prev := range needKeys {
-				if prev == k {
-					return
+			if curInfo.idemKey != "" {
+				hotImp = impSt.getActiveLocked(impKey, nowMS)
+				if hotImp != nil && hotImp.runID == id.RunID {
+					walImplicitTombstoned = true
+					impTombExpMS = hotImp.expiresAtMS
+				} else if hotImp == nil && spilledImp && nowMS < spilledImpExp {
+					walImplicitTombstoned = true
+					impTombExpMS = spilledImpExp
 				}
 			}
-			needKeys = append(needKeys, k)
-		}
-		if hotIK == nil && (curInfo.isMigrated || spilledIK) && nowMS < walOrigExpiresAtMS {
-			addNeed(ik)
-		}
-		if curInfo.idemKey != "" && hotImp == nil && spilledImp && nowMS < impTombExpMS {
-			addNeed(impKey)
-		}
-		if nowMS < prevExpMS {
-			for _, pk := range curInfo.prevKeys {
-				if pk == "" {
+
+			prevExpMS = curInfo.idemExpiresAtMS
+			if prevExpMS <= 0 {
+				prevExpMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+			}
+
+			// Pre-verify off-heap idemStore capacity across all target stripes
+			// BEFORE staging WAL or mutating RunIndex so Delete fails closed with
+			// ErrIdemFull atomically (or spills on-demand when auxSpill is configured).
+			var needKeyStack [8]idemKey
+			needKeys := needKeyStack[:0]
+			addNeed := func(k idemKey) {
+				for _, prev := range needKeys {
+					if prev == k {
+						return
+					}
+				}
+				needKeys = append(needKeys, k)
+			}
+			if hotIK == nil && walTombstoned && nowMS < walOrigExpiresAtMS {
+				addNeed(ik)
+			}
+			if curInfo.idemKey != "" && hotImp == nil && walImplicitTombstoned && nowMS < impTombExpMS {
+				addNeed(impKey)
+			}
+			if nowMS < prevExpMS {
+				for _, pk := range curInfo.prevKeys {
+					if pk == "" {
+						continue
+					}
+					pik := explicitIdemKey(curInfo.acct, pk)
+					pst := e.idem.stripeForKey(pik)
+					if pst.getActiveLocked(pik, nowMS) == nil {
+						addNeed(pik)
+					}
+				}
+			}
+			fullStripeIdx := -1
+			for i, nk := range needKeys {
+				si := auxStripeIndex(nk)
+				alreadyChecked := false
+				for j := 0; j < i; j++ {
+					if auxStripeIndex(needKeys[j]) == si {
+						alreadyChecked = true
+						break
+					}
+				}
+				if alreadyChecked {
 					continue
 				}
-				pik := explicitIdemKey(curInfo.acct, pk)
-				pst := e.idem.stripeForKey(pik)
-				if pst.getActiveLocked(pik, nowMS) == nil {
-					addNeed(pik)
+				needCount := 1
+				for j := i + 1; j < len(needKeys); j++ {
+					if auxStripeIndex(needKeys[j]) == si {
+						needCount++
+					}
 				}
-			}
-		}
-		fullStripeIdx := -1
-		for i, nk := range needKeys {
-			si := auxStripeIndex(nk)
-			alreadyChecked := false
-			for j := 0; j < i; j++ {
-				if auxStripeIndex(needKeys[j]) == si {
-					alreadyChecked = true
+				if !e.idem.stripes[si].hasFreeSlotLocked(needCount, nowMS) {
+					fullStripeIdx = si
 					break
 				}
 			}
-			if alreadyChecked {
-				continue
-			}
-			needCount := 1
-			for j := i + 1; j < len(needKeys); j++ {
-				if auxStripeIndex(needKeys[j]) == si {
-					needCount++
+			if fullStripeIdx >= 0 {
+				sp.mu.Unlock()
+				lockedStripes.unlock()
+				unlockWalCkpt()
+				if e.auxSpill != nil {
+					spilledN, spillErr := e.spillIdemStripeIfConfigured(fullStripeIdx)
+					if spillErr != nil {
+						e.lifecycleMu.RUnlock(hint)
+						return spillErr
+					}
+					if spilledN > 0 {
+						continue
+					}
 				}
+				e.idem.rejectedFull.Add(1)
+				e.lifecycleMu.RUnlock(hint)
+				return ErrIdemFull
 			}
-			if !e.idem.stripes[si].hasFreeSlotLocked(needCount, nowMS) {
-				fullStripeIdx = si
-				break
-			}
-		}
-		if fullStripeIdx >= 0 {
-			sp.mu.Unlock()
-			lockedStripes.unlock()
-			unlockWalCkpt()
-			if e.auxSpill != nil {
-				spilledN, spillErr := e.spillIdemStripeIfConfigured(fullStripeIdx)
-				if spillErr != nil {
-					e.lifecycleMu.RUnlock(hint)
-					return spillErr
-				}
-				if spilledN > 0 {
-					continue
-				}
-			}
-			e.idem.rejectedFull.Add(1)
-			e.lifecycleMu.RUnlock(hint)
-			return ErrIdemFull
 		}
 
 		nextGen := ent.Generation + 1
@@ -2185,28 +2187,32 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 
 		// Apply all idempotency tombstones atomically under lockedStripes -> sp.mu.
 		// Capacity was pre-verified above, so these writes cannot fail with ErrIdemFull.
-		if curInfo.isMigrated || spilledIK {
-			_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(st, ik, id.RunID, walOrigExpiresAtMS, nowMS, delLSN)
-		} else {
-			_, _ = e.idem.tombstoneKeyWithLSNLocked(st, ik, id.RunID, nowMS, delLSN)
-		}
+		// During WAL replay, replayFromWAL applies the exact RecDeleteRun tombstones
+		// immediately via restoreDeleteTombstones.
 		if !e.replaying {
+			if walTombstoned {
+				if curInfo.isMigrated || spilledIK {
+					_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(st, ik, id.RunID, walOrigExpiresAtMS, nowMS, delLSN)
+				} else {
+					_, _ = e.idem.tombstoneKeyWithLSNLocked(st, ik, id.RunID, nowMS, delLSN)
+				}
+			}
 			e.recordRunAgeAtDelete(id.RunID, nowMS)
-		}
-		if walImplicitTombstoned {
-			if hotImp != nil {
-				_, _ = e.idem.tombstoneKeyWithLSNLocked(impSt, impKey, id.RunID, nowMS, delLSN)
-			} else {
-				_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(impSt, impKey, id.RunID, impTombExpMS, nowMS, delLSN)
+			if walImplicitTombstoned {
+				if hotImp != nil {
+					_, _ = e.idem.tombstoneKeyWithLSNLocked(impSt, impKey, id.RunID, nowMS, delLSN)
+				} else {
+					_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(impSt, impKey, id.RunID, impTombExpMS, nowMS, delLSN)
+				}
 			}
-		}
-		for _, pk := range curInfo.prevKeys {
-			if pk == "" {
-				continue
+			for _, pk := range curInfo.prevKeys {
+				if pk == "" {
+					continue
+				}
+				pik := explicitIdemKey(curInfo.acct, pk)
+				pst := e.idem.stripeForKey(pik)
+				_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(pst, pik, id.RunID, prevExpMS, nowMS, delLSN)
 			}
-			pik := explicitIdemKey(curInfo.acct, pk)
-			pst := e.idem.stripeForKey(pik)
-			_, _ = e.idem.ensureTombstoneKeyWithExpAndLSNLocked(pst, pik, id.RunID, prevExpMS, nowMS, delLSN)
 		}
 		wasLive = true
 		sp.mu.Unlock()
@@ -2230,7 +2236,7 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		// returns an error without queueing a tombstone (Finding #16).
 		e.recordUnpersistedColdDelete(id.RunID, delLSN, gen)
 		var flushed []cold.TombstoneEntry
-		_, flushed, coldDelErr = e.cold.DeleteRun(id.RunID, gen, oldColdLoc)
+		_, flushed, coldDelErr = e.cold.DeleteRunWithLSN(id.RunID, gen, oldColdLoc, delLSN)
 		if len(flushed) > 0 {
 			e.clearFlushedColdDeletes(flushed)
 		}
@@ -2893,12 +2899,21 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		hasLive := extraHasLiveIdem
 		idemExpMS := extraIdemExpiresAtMS
 		if hasExisting {
+			// Only carry info.idemKey into prevIdemKeys when it actually mapped
+			// to this run in idemStore. A prior Migrate(D, K) does not register K
+			// in idemStore (oldHasLive == false), so a subsequent Migrate(D, "")
+			// must NOT record K as owned by D or replay will steal K from a later
+			// live Create(C, K).
+			oldHasLive := !info.isMigrated || info.hasLiveIdem
+			oldKeyToCarry := ""
+			if oldHasLive {
+				oldKeyToCarry = info.idemKey
+			}
 			combined := make([]string, 0, len(merged)+len(info.prevKeys))
 			combined = append(combined, merged...)
 			combined = append(combined, info.prevKeys...)
-			merged = mergePrevIdemKeys(info.idemKey, combined, newKey)
+			merged = mergePrevIdemKeys(oldKeyToCarry, combined, newKey)
 
-			oldHasLive := !info.isMigrated || info.hasLiveIdem
 			if oldHasLive && info.idemKey == newKey {
 				hasLive = true
 			}
@@ -3431,7 +3446,7 @@ func (e *Engine) migrateInternal(_ context.Context, s statev2.MigrateState, extr
 		// tombstoned and its Jumbo/standard blocks are accounted as dead while any
 		// future cold flush of the migrated run strictly dominates oldColdGen.
 		e.recordUnpersistedColdDelete(id.RunID, walSA.LSN, oldColdGen)
-		_, flushed, cErr := e.cold.DeleteRun(id.RunID, oldColdGen, oldColdLoc)
+		_, flushed, cErr := e.cold.DeleteRunWithLSN(id.RunID, oldColdGen, oldColdLoc, walSA.LSN)
 		if len(flushed) > 0 {
 			e.clearFlushedColdDeletes(flushed)
 		}
@@ -5678,7 +5693,7 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 		}
 		st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
 		existingSlot := st.findSlotLocked(ck)
-		if existingSlot != NilSlot && nowMS < st.slots[existingSlot].expiresAtMS {
+		if existingSlot != NilSlot && !st.slots[existingSlot].released && nowMS < st.slots[existingSlot].expiresAtMS {
 			st.mu.Unlock()
 			if useWAL {
 				e.walCkptMu.RUnlock()
@@ -5745,6 +5760,8 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 			ent.token = token
 			ent.expiresAtMS = expiresAtMS
 			ent.walLSN = walLSN
+			ent.spilling = false
+			ent.released = false
 			st.fifoLinkTailLocked(existingSlot)
 		} else {
 			ent, pErr := st.tryPutLocked(ck, token, expiresAtMS, nowMS)
@@ -5794,6 +5811,13 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 		}
 		if slot := st.findSlotLocked(ck); slot != NilSlot {
 			if st.slots[slot].token == claimToken {
+				if st.slots[slot].released {
+					st.mu.Unlock()
+					if useWAL {
+						e.walCkptMu.RUnlock()
+					}
+					return nil
+				}
 				if useWAL {
 					sa, sErr := e.stageWAL(runID, wal.RecReleaseFinalization, encodeWALReleaseFinalization(ck, claimToken))
 					if sErr != nil {
@@ -5803,7 +5827,15 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 					}
 					relSA = sa
 				}
-				st.freeSlotLocked(slot)
+				if st.slots[slot].spilling {
+					// Spill is in flight: keep slot pinned with released=true so
+					// concurrent ClaimFinalization immediately re-acquires in RAM
+					// while the in-flight spiller emits the IsReleased:true
+					// override to auxSpillStore before freeing the slot.
+					st.slots[slot].released = true
+				} else {
+					st.freeSlotLocked(slot)
+				}
 			}
 			st.mu.Unlock()
 			if useWAL {
@@ -5817,11 +5849,21 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 		}
 
 		// Not in hot claimStore: if this claim was spilled to NVMe auxSpillStore,
-		// persist an IsReleased marker segment so >1h claims release cleanly.
+		// persist an IsReleased marker segment so spilled claims release cleanly
+		// without racing against concurrent SpillAux / ReclaimWAL writes.
 		if e.auxSpill != nil {
 			nowMS := e.nowMS()
-			if nowMS < claimExpMS && e.auxSpill.MayContainClaim(ck, nowMS) {
-				spilled, foundSpill, lErr := e.auxSpill.LookupClaim(ck, nowMS)
+			if nowMS < claimExpMS {
+				e.auxSpillMu.Lock()
+				var (
+					spilled    spilledClaimEntry
+					foundSpill bool
+					lErr       error
+				)
+				if e.auxSpill.MayContainClaim(ck, nowMS) {
+					spilled, foundSpill, lErr = e.auxSpill.LookupClaim(ck, nowMS)
+				}
+				e.auxSpillMu.Unlock()
 				if lErr != nil {
 					return lErr
 				}
@@ -5837,12 +5879,15 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 							return wErr
 						}
 					}
-					return e.auxSpill.SpillClaims([]spilledClaimEntry{{
+					e.auxSpillMu.Lock()
+					sErr := e.auxSpill.SpillClaims([]spilledClaimEntry{{
 						Key:         ck,
 						Token:       claimToken,
 						ExpiresAtMS: spilled.ExpiresAtMS,
 						IsReleased:  true,
 					}})
+					e.auxSpillMu.Unlock()
+					return sErr
 				}
 			}
 		}

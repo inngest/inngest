@@ -2969,7 +2969,10 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 		t.Fatalf("Delete recreated r1: %v", err)
 	}
 
-	// 2. Chained Migrate key changes (A -> B -> C) -> Delete -> +6m -> all 3 tombstoned.
+	// 2. Chained Migrate key changes (A -> B -> C) -> Delete -> +6m:
+	//    - "chain-A" (registered by Create) and "chain-C" (current key at Delete) are tombstoned.
+	//    - "chain-B" (transient Migrate key never registered in idemStore and overwritten
+	//      before Delete) must NOT be claimed or tombstoned by rc.
 	rc := makeID()
 	stC, err := eng.Create(ctx, makeCS(rc, "chain-A"))
 	if err != nil {
@@ -2986,10 +2989,13 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 		t.Fatalf("Delete chain: %v", err)
 	}
 	clock.Advance(6 * time.Minute)
-	for _, k := range []string{"chain-A", "chain-B", "chain-C"} {
+	for _, k := range []string{"chain-A", "chain-C"} {
 		if _, err := eng.Create(ctx, makeCS(makeID(), k)); !errors.Is(err, state.ErrIdentifierTombstone) {
 			t.Fatalf("Create(%s) after chained Migrate+Delete+6m err = %v, want ErrIdentifierTombstone", k, err)
 		}
+	}
+	if _, err := eng.Create(ctx, makeCS(makeID(), "chain-B")); err != nil {
+		t.Fatalf("Create(chain-B) after transient Migrate overwrite err = %v, want nil", err)
 	}
 
 	// 3. Migrated-only runs (never created via Create) -> Delete -> +6m -> ErrIdentifierTombstone.

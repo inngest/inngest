@@ -97,14 +97,21 @@ func hardCrash(t *testing.T, eng *Engine, pclk *processClock, walFS, coldFS *sim
 		pclk.Kill()
 	}
 	walFS.Crash(mode)
-	coldFS.Crash(mode)
+	var coldBefore int64
+	if coldFS != nil {
+		coldFS.Crash(mode)
+		coldBefore = coldFS.Stats().BytesWritten
+	}
 	walBefore := walFS.Stats().BytesWritten
-	coldBefore := coldFS.Stats().BytesWritten
 	eng.AbandonAfterCrash()
-	if walFS.Stats().BytesWritten != walBefore || coldFS.Stats().BytesWritten != coldBefore {
+	var coldAfter int64
+	if coldFS != nil {
+		coldAfter = coldFS.Stats().BytesWritten
+	}
+	if walFS.Stats().BytesWritten != walBefore || coldAfter != coldBefore {
 		t.Fatalf("AbandonAfterCrash wrote after power loss: wal +%d B, cold +%d B",
 			walFS.Stats().BytesWritten-walBefore,
-			coldFS.Stats().BytesWritten-coldBefore)
+			coldAfter-coldBefore)
 	}
 }
 
@@ -7480,5 +7487,765 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 	cl3, err := eng2.ClaimFinalization(ctx, md0)
 	if err != nil || !cl3.Claimed() {
 		t.Fatalf("ClaimFinalization at 2h01m: claimed=%v err=%v, want true/nil", cl3.Claimed(), err)
+	}
+}
+
+// TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey verifies the critical
+// pre-M3 replay bug:
+//  1. Migrate(D, K) -> Migrate(D, "") -> Create(C, K) -> SaveStep(C) -> hardCrash
+//     must NOT hand K back to D on replay or drop C and its steps (both WAL-only
+//     and Cold+WAL, T_wal=0).
+//  2. Create(D, K1) -> Migrate(D, K2) -> Migrate(D, "") -> Create(C, K2) ->
+//     SaveStep(C) -> hardCrash must keep K1 -> D and K2 -> C intact.
+func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
+	for _, withCold := range []bool{false, true} {
+		mode := "wal_only"
+		if withCold {
+			mode = "cold_and_wal"
+		}
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+			rng := sim.NewRand(9701)
+			walFS, coldFS := newTieredSimFS(rng)
+			acct := uuid.New()
+			env := uuid.New()
+			fn := uuid.New()
+
+			openEng := func() (*Engine, *processClock) {
+				pClk := newProcessClock(clock)
+				opts := []Option{
+					WithClock(pClk),
+					WithArenaBytes(16 << 20),
+					WithMaxRuns(1024),
+					WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
+					WithWALDelay(0),
+				}
+				if withCold {
+					opts = append(opts, WithColdStore(coldFS, cold.WithSyncIO(true)))
+				}
+				eng, err := New(opts...)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				return eng, pClk
+			}
+
+			eng1, pClk1 := openEng()
+
+			// Scenario 1: Migrate(D, K) -> Migrate(D, "") -> Create(C, K) -> SaveStep(C) -> hardCrash.
+			idD := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS())), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
+			idC := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 1)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
+			const keyK = "mig-unowned-K"
+
+			if err := eng1.Migrate(ctx, statev2.MigrateState{
+				Metadata: statev2.Metadata{
+					ID:     idD,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"d/1"}`)},
+			}); err != nil {
+				t.Fatalf("Migrate(D, K): %v", err)
+			}
+			if withCold {
+				if err := eng1.FlushRun(idD.RunID); err != nil {
+					t.Fatalf("FlushRun(D) #1: %v", err)
+				}
+			}
+			if err := eng1.Migrate(ctx, statev2.MigrateState{
+				Metadata: statev2.Metadata{
+					ID:     idD,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: ""}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"d/2"}`)},
+			}); err != nil {
+				t.Fatalf("Migrate(D, ''): %v", err)
+			}
+			if _, err := eng1.Create(ctx, statev2.CreateState{
+				Metadata: statev2.Metadata{
+					ID:     idC,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"c/1"}`)},
+			}); err != nil {
+				t.Fatalf("Create(C, K) live: %v", err)
+			}
+			stepPayload := []byte(`{"ok":"c-step-1"}`)
+			if _, err := eng1.SaveStep(ctx, idC, "s1", stepPayload); err != nil {
+				t.Fatalf("SaveStep(C, s1): %v", err)
+			}
+
+			// Scenario 2: Create(D2, K1) -> Migrate(D2, K2) -> Migrate(D2, "") -> Create(C2, K2) -> SaveStep(C2).
+			idD2 := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 2)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
+			idC2 := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 3)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
+			const keyK1, keyK2 = "owned-K1", "transient-K2"
+			if _, err := eng1.Create(ctx, statev2.CreateState{
+				Metadata: statev2.Metadata{
+					ID:     idD2,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK1}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"d2/1"}`)},
+			}); err != nil {
+				t.Fatalf("Create(D2, K1): %v", err)
+			}
+			if err := eng1.Migrate(ctx, statev2.MigrateState{
+				Metadata: statev2.Metadata{
+					ID:     idD2,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: keyK2}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"d2/2"}`)},
+			}); err != nil {
+				t.Fatalf("Migrate(D2, K2): %v", err)
+			}
+			if err := eng1.Migrate(ctx, statev2.MigrateState{
+				Metadata: statev2.Metadata{
+					ID:     idD2,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3, Idempotency: ""}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"d2/3"}`)},
+			}); err != nil {
+				t.Fatalf("Migrate(D2, ''): %v", err)
+			}
+			if _, err := eng1.Create(ctx, statev2.CreateState{
+				Metadata: statev2.Metadata{
+					ID:     idC2,
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK2}),
+				},
+				Events: []json.RawMessage{json.RawMessage(`{"name":"c2/1"}`)},
+			}); err != nil {
+				t.Fatalf("Create(C2, K2) live: %v", err)
+			}
+			if _, err := eng1.SaveStep(ctx, idC2, "s2", []byte(`{"ok":"c2-step"}`)); err != nil {
+				t.Fatalf("SaveStep(C2, s2): %v", err)
+			}
+
+			if withCold {
+				hardCrash(t, eng1, pClk1, walFS, coldFS, sim.PowerLossDropAll)
+			} else {
+				hardCrash(t, eng1, pClk1, walFS, nil, sim.PowerLossDropAll)
+			}
+
+			eng2, _ := openEng()
+			defer func() { _ = eng2.Close() }()
+
+			// Verify Scenario 1: C and its step survive, and K maps to C (not D).
+			if ex, err := eng2.Exists(ctx, idC); err != nil || !ex {
+				t.Fatalf("after crash: Exists(C) = (%v, %v), want (true, nil) — replay dropped C!", ex, err)
+			}
+			stepsC, err := eng2.LoadSteps(ctx, idC)
+			if err != nil {
+				t.Fatalf("LoadSteps(C): %v", err)
+			}
+			if string(stepsC["s1"]) != string(stepPayload) {
+				t.Fatalf("LoadSteps(C)[s1] = %q, want %q", string(stepsC["s1"]), string(stepPayload))
+			}
+			ieK, err := eng2.LookupIdempotency(ctx, idC, keyK)
+			if err != nil || ieK == nil || ieK.IsTombstone || ieK.RunID != idC.RunID {
+				t.Fatalf("after crash: LookupIdempotency(K) = (%+v, %v), want {RunID:%s IsTombstone:false}", ieK, err, idC.RunID)
+			}
+			if ex, err := eng2.Exists(ctx, idD); err != nil || !ex {
+				t.Fatalf("after crash: Exists(D) = (%v, %v), want (true, nil)", ex, err)
+			}
+
+			// Verify Scenario 2: K1 -> D2 (preserved!), K2 -> C2 (not stolen by D2!), C2 + step survive.
+			if ex, err := eng2.Exists(ctx, idC2); err != nil || !ex {
+				t.Fatalf("after crash: Exists(C2) = (%v, %v), want (true, nil)", ex, err)
+			}
+			stepsC2, err := eng2.LoadSteps(ctx, idC2)
+			if err != nil || string(stepsC2["s2"]) != `{"ok":"c2-step"}` {
+				t.Fatalf("after crash: LoadSteps(C2) = (%v, %v), want s2", stepsC2, err)
+			}
+			ieK1, err := eng2.LookupIdempotency(ctx, idD2, keyK1)
+			if err != nil || ieK1 == nil || ieK1.IsTombstone || ieK1.RunID != idD2.RunID {
+				t.Fatalf("after crash: LookupIdempotency(K1) = (%+v, %v), want {RunID:%s IsTombstone:false}", ieK1, err, idD2.RunID)
+			}
+			ieK2, err := eng2.LookupIdempotency(ctx, idC2, keyK2)
+			if err != nil || ieK2 == nil || ieK2.IsTombstone || ieK2.RunID != idC2.RunID {
+				t.Fatalf("after crash: LookupIdempotency(K2) = (%+v, %v), want {RunID:%s IsTombstone:false}", ieK2, err, idC2.RunID)
+			}
+		})
+	}
+}
+
+// TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly runs
+// 50 randomized seeds in BOTH Cold+WAL and WAL-only modes (100 total runs) over
+// a small colliding pool of RunIDs and Idempotency keys, comparing live pre-crash
+// state against hardCrash-recovered state across every run, step, and key
+// (live vs tombstone vs nil, exact RunID).
+func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *testing.T) {
+	type runSnap struct {
+		exists bool
+		idem   string
+		fnVer  int
+		steps  map[string]string
+	}
+	type idemSnap struct {
+		present     bool
+		runID       ulid.ULID
+		isTombstone bool
+	}
+
+	const numSeeds = 50
+	keys := []string{"", "k1", "k2", "k3"}
+
+	type modeSpec struct {
+		name      string
+		withCold  bool
+		withSpill bool
+	}
+	modes := []modeSpec{
+		{name: "wal_only", withCold: false, withSpill: false},
+		{name: "cold_and_wal", withCold: true, withSpill: false},
+		{name: "cold_wal_and_auxspill", withCold: true, withSpill: true},
+	}
+
+	for _, ms := range modes {
+		mode := ms.name
+		withCold := ms.withCold
+		withSpill := ms.withSpill
+		t.Run(mode, func(t *testing.T) {
+			for seed := uint64(1); seed <= numSeeds; seed++ {
+				ctx := context.Background()
+				clock := sim.NewSimClock(time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC))
+				rng := sim.NewRand(98000 + seed)
+				walFS, coldFS := newTieredSimFS(rng)
+				var spillFS *sim.SimFS
+				if withSpill {
+					spillFS = sim.NewSimFS(rng)
+				}
+				acct := uuid.New()
+				env := uuid.New()
+				fn := uuid.New()
+
+				openEng := func() (*Engine, *processClock) {
+					pClk := newProcessClock(clock)
+					opts := []Option{
+						WithClock(pClk),
+						WithArenaBytes(16 << 20),
+						WithMaxRuns(512),
+						WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
+						WithWALDelay(0),
+					}
+					if withCold {
+						opts = append(opts, WithColdStore(coldFS, cold.WithSyncIO(true)))
+					}
+					if withSpill {
+						opts = append(opts, WithAuxSpillStore(spillFS), WithAuxSpillAge(0))
+					}
+					eng, err := New(opts...)
+					if err != nil {
+						t.Fatalf("mode=%s seed=%d New: %v", mode, seed, err)
+					}
+					return eng, pClk
+				}
+
+				runPool := make([]statev2.ID, 4)
+				for i := range runPool {
+					runPool[i] = statev2.ID{
+						RunID:      rng.NewULID(uint64(clock.NowMS()) + uint64(i)),
+						FunctionID: fn,
+						Tenant:     statev2.Tenant{AccountID: acct, EnvID: env},
+					}
+				}
+
+				eng, pClk := openEng()
+				var history []string
+				stepSeq := 0
+				for op := 0; op < 60; op++ {
+					clock.Advance(10 * time.Millisecond)
+					rIdx := rng.IntN(len(runPool))
+					id := runPool[rIdx]
+					k := keys[rng.IntN(len(keys))]
+					roll := rng.IntN(100)
+
+					switch {
+					case roll < 26:
+						// Create
+						_, err := eng.Create(ctx, statev2.CreateState{
+							Metadata: statev2.Metadata{
+								ID:     id,
+								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op + 1, Idempotency: k}),
+							},
+							Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"op":%d}`, op))},
+						})
+						history = append(history, fmt.Sprintf("op=%d Create(r%d,%q)=%v", op, rIdx, k, err))
+					case roll < 52:
+						// Migrate
+						err := eng.Migrate(ctx, statev2.MigrateState{
+							Metadata: statev2.Metadata{
+								ID:     id,
+								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op + 1, Idempotency: k}),
+							},
+							Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"mig":%d}`, op))},
+						})
+						if err != nil {
+							t.Fatalf("mode=%s seed=%d op=%d Migrate: %v", mode, seed, op, err)
+						}
+						history = append(history, fmt.Sprintf("op=%d Migrate(r%d,%q)", op, rIdx, k))
+					case roll < 68:
+						// SaveStep
+						stepSeq++
+						sID := fmt.Sprintf("s%d", stepSeq)
+						_, err := eng.SaveStep(ctx, id, sID, []byte(fmt.Sprintf(`{"v":%d}`, stepSeq)))
+						history = append(history, fmt.Sprintf("op=%d SaveStep(r%d,%s)=%v", op, rIdx, sID, err))
+					case roll < 82:
+						// Delete
+						err := eng.Delete(ctx, id)
+						if err != nil {
+							t.Fatalf("mode=%s seed=%d op=%d Delete: %v", mode, seed, op, err)
+						}
+						history = append(history, fmt.Sprintf("op=%d Delete(r%d)", op, rIdx))
+					case roll < 92 && withCold:
+						// FlushRun
+						err := eng.FlushRun(id.RunID)
+						if err != nil && !statev2.IsRunNotFound(err) {
+							t.Fatalf("mode=%s seed=%d op=%d FlushRun: %v", mode, seed, op, err)
+						}
+						history = append(history, fmt.Sprintf("op=%d FlushRun(r%d)=%v", op, rIdx, err))
+					case roll < 96 && withCold:
+						// FlushTombstones
+						if err := eng.FlushTombstones(); err != nil {
+							t.Fatalf("mode=%s seed=%d op=%d FlushTombstones: %v", mode, seed, op, err)
+						}
+						history = append(history, fmt.Sprintf("op=%d FlushTombstones", op))
+					case roll < 98 && withSpill:
+						// SpillAux
+						if _, _, err := eng.SpillAux(); err != nil {
+							t.Fatalf("mode=%s seed=%d op=%d SpillAux: %v", mode, seed, op, err)
+						}
+						history = append(history, fmt.Sprintf("op=%d SpillAux", op))
+					default:
+						// ReclaimWAL
+						if _, err := eng.ReclaimWAL(0); err != nil {
+							t.Fatalf("mode=%s seed=%d op=%d ReclaimWAL: %v", mode, seed, op, err)
+						}
+						history = append(history, fmt.Sprintf("op=%d ReclaimWAL", op))
+					}
+				}
+
+				// Snapshot exact live state before hardCrash.
+				wantRuns := make([]runSnap, len(runPool))
+				for i, id := range runPool {
+					ex, err := eng.Exists(ctx, id)
+					if err != nil {
+						t.Fatalf("mode=%s seed=%d pre-crash Exists: %v", mode, seed, err)
+					}
+					wantRuns[i].exists = ex
+					if ex {
+						md, err := eng.LoadMetadata(ctx, id)
+						if err != nil {
+							t.Fatalf("mode=%s seed=%d pre-crash LoadMetadata: %v", mode, seed, err)
+						}
+						wantRuns[i].idem = md.Config.Idempotency
+						wantRuns[i].fnVer = md.Config.FunctionVersion
+						steps, err := eng.LoadSteps(ctx, id)
+						if err != nil {
+							t.Fatalf("mode=%s seed=%d pre-crash LoadSteps: %v", mode, seed, err)
+						}
+						wantRuns[i].steps = make(map[string]string, len(steps))
+						for sk, sv := range steps {
+							wantRuns[i].steps[sk] = string(sv)
+						}
+					}
+				}
+				wantIdems := make(map[string]idemSnap, len(keys))
+				for _, k := range keys {
+					if k == "" {
+						continue
+					}
+					ie, err := eng.LookupIdempotency(ctx, runPool[0], k)
+					if err != nil {
+						t.Fatalf("mode=%s seed=%d pre-crash LookupIdempotency(%q): %v", mode, seed, k, err)
+					}
+					if ie != nil {
+						wantIdems[k] = idemSnap{present: true, runID: ie.RunID, isTombstone: ie.IsTombstone}
+					}
+				}
+
+				if withCold {
+					hardCrash(t, eng, pClk, walFS, coldFS, sim.PowerLossDropAll)
+				} else {
+					hardCrash(t, eng, pClk, walFS, nil, sim.PowerLossDropAll)
+				}
+				if withSpill {
+					spillFS.Crash(sim.PowerLossDropAll)
+				}
+
+				eng2, _ := openEng()
+				for i, id := range runPool {
+					ex, err := eng2.Exists(ctx, id)
+					if err != nil {
+						_ = eng2.Close()
+						t.Fatalf("mode=%s seed=%d post-crash Exists(r%d): %v", mode, seed, i, err)
+					}
+					if ex != wantRuns[i].exists {
+						_ = eng2.Close()
+						t.Fatalf("mode=%s seed=%d r%d Exists=%v, want %v\nhistory:\n%s",
+							mode, seed, i, ex, wantRuns[i].exists, strings.Join(history, "\n"))
+					}
+					if ex {
+						md, err := eng2.LoadMetadata(ctx, id)
+						if err != nil {
+							_ = eng2.Close()
+							t.Fatalf("mode=%s seed=%d post-crash LoadMetadata(r%d): %v", mode, seed, i, err)
+						}
+						if md.Config.Idempotency != wantRuns[i].idem || md.Config.FunctionVersion != wantRuns[i].fnVer {
+							_ = eng2.Close()
+							t.Fatalf("mode=%s seed=%d r%d meta=(idem=%q,ver=%d), want (idem=%q,ver=%d)\nhistory:\n%s",
+								mode, seed, i, md.Config.Idempotency, md.Config.FunctionVersion,
+								wantRuns[i].idem, wantRuns[i].fnVer, strings.Join(history, "\n"))
+						}
+						steps, err := eng2.LoadSteps(ctx, id)
+						if err != nil {
+							_ = eng2.Close()
+							t.Fatalf("mode=%s seed=%d post-crash LoadSteps(r%d): %v", mode, seed, i, err)
+						}
+						if len(steps) != len(wantRuns[i].steps) {
+							_ = eng2.Close()
+							t.Fatalf("mode=%s seed=%d r%d step count=%d, want %d\nhistory:\n%s",
+								mode, seed, i, len(steps), len(wantRuns[i].steps), strings.Join(history, "\n"))
+						}
+						for sk, wv := range wantRuns[i].steps {
+							if string(steps[sk]) != wv {
+								_ = eng2.Close()
+								t.Fatalf("mode=%s seed=%d r%d step[%s]=%q, want %q", mode, seed, i, sk, string(steps[sk]), wv)
+							}
+						}
+					}
+				}
+				for _, k := range keys {
+					if k == "" {
+						continue
+					}
+					ie, err := eng2.LookupIdempotency(ctx, runPool[0], k)
+					if err != nil {
+						_ = eng2.Close()
+						t.Fatalf("mode=%s seed=%d post-crash LookupIdempotency(%q): %v", mode, seed, k, err)
+					}
+					var got idemSnap
+					if ie != nil {
+						got = idemSnap{present: true, runID: ie.RunID, isTombstone: ie.IsTombstone}
+					}
+					if got != wantIdems[k] {
+						_ = eng2.Close()
+						t.Fatalf("mode=%s seed=%d key=%q post-crash idem=%+v, want %+v\nhistory:\n%s",
+							mode, seed, k, got, wantIdems[k], strings.Join(history, "\n"))
+					}
+				}
+				_ = eng2.Close()
+			}
+		})
+	}
+}
+
+// TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL verifies Bug 2:
+// with T_wal > 0, concurrent FlushTombstones() and SealActiveColdBlock() must
+// NEVER persist a cold tombstone queued by Migrate or Delete before that op's
+// WAL record is durable on disk.
+func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.T) {
+	ctx := context.Background()
+	clock := sim.NewSimClock(time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(9702)
+	walFS, coldFS := newTieredSimFS(rng)
+	acct := uuid.New()
+	env := uuid.New()
+	fn := uuid.New()
+
+	openEng := func(walDelay time.Duration) (*Engine, *processClock) {
+		pClk := newProcessClock(clock)
+		eng, err := New(
+			WithClock(pClk),
+			WithArenaBytes(16<<20),
+			WithMaxRuns(1024),
+			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
+			WithColdStore(coldFS, cold.WithSyncIO(true)),
+			WithWALDelay(walDelay),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return eng, pClk
+	}
+
+	eng1, pClk1 := openEng(0)
+
+	idA := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS())), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
+	idB := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 1)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
+
+	for _, pair := range []struct {
+		id  statev2.ID
+		key string
+	}{
+		{idA, "twal-run-A"},
+		{idB, "twal-run-B"},
+	} {
+		if _, err := eng1.Create(ctx, statev2.CreateState{
+			Metadata: statev2.Metadata{
+				ID:     pair.id,
+				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: pair.key}),
+			},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"durable"}`)},
+		}); err != nil {
+			t.Fatalf("Create %s: %v", pair.key, err)
+		}
+		if _, err := eng1.SaveStep(ctx, pair.id, "s1", []byte(`{"durable":true}`)); err != nil {
+			t.Fatalf("SaveStep %s: %v", pair.key, err)
+		}
+		if err := eng1.FlushRun(pair.id.RunID); err != nil {
+			t.Fatalf("FlushRun %s: %v", pair.key, err)
+		}
+	}
+	if err := eng1.FlushWAL(); err != nil {
+		t.Fatalf("FlushWAL: %v", err)
+	}
+
+	// Switch to large T_wal (10s): subsequent Migrate/Delete will stage WAL records
+	// with LSN > DurableLSN() and wait for WAL sync, while any cold tombstone queued
+	// with LSN > DurableLSN() MUST NOT be persisted by FlushTombstones or SealActiveColdBlock.
+	eng1.SetWALDelay(10 * time.Second)
+
+	// Directly verify cold tombstone LSN fence: queue tombstones tagged with
+	// LSN = DurableLSN()+1 and LSN = DurableLSN()+2 (exact state produced when a
+	// concurrent T_wal>0 Delete/Migrate stages WAL and queues into cold before WAL
+	// sync completes), then invoke both FlushTombstones() and SealActiveColdBlock()
+	// WITHOUT advancing T_wal (passing DurableLSN() as the fence).
+	durableBefore := eng1.wal.DurableLSN()
+	entA, okA := eng1.index.Lookup(idA.RunID)
+	entB, okB := eng1.index.Lookup(idB.RunID)
+	if !okA || !okB || entA.ColdLoc == 0 || entB.ColdLoc == 0 {
+		t.Fatalf("expected both runs to be TierCold with valid ColdLoc")
+	}
+	if _, _, err := eng1.cold.DeleteRunWithLSN(idA.RunID, entA.Generation, cold.ColdLoc(entA.ColdLoc), durableBefore+100); err != nil {
+		t.Fatalf("DeleteRunWithLSN A: %v", err)
+	}
+	if _, _, err := eng1.cold.DeleteRunWithLSN(idB.RunID, entB.Generation+1, cold.ColdLoc(entB.ColdLoc), durableBefore+101); err != nil {
+		t.Fatalf("DeleteRunWithLSN B: %v", err)
+	}
+
+	// Even when FlushTombstones() and SealActiveColdBlock() run right now,
+	// durableLSN == durableBefore < durableBefore+100, so NEITHER tombstone may
+	// hit cold disk!
+	if err := eng1.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+	if got := eng1.cold.PendingTombstones(); got != 2 {
+		t.Fatalf("PendingTombstones after FlushTombstones(fence=%d) = %d, want 2", durableBefore, got)
+	}
+	if err := eng1.SealActiveColdBlock(); err != nil {
+		t.Fatalf("SealActiveColdBlock: %v", err)
+	}
+	if got := eng1.cold.PendingTombstones(); got != 2 {
+		t.Fatalf("PendingTombstones after SealActiveColdBlock(fence=%d) = %d, want 2", durableBefore, got)
+	}
+
+	// Also race a live T_wal>0 Delete(idB) + Migrate(idA) goroutines with
+	// FlushTombstones/SealActiveColdBlock before hardCrash.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = eng1.Migrate(ctx, statev2.MigrateState{
+			Metadata: statev2.Metadata{
+				ID:     idA,
+				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "twal-run-A-mig"}),
+			},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"unsynced-mig"}`)},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = eng1.Delete(ctx, idB)
+	}()
+	time.Sleep(5 * time.Millisecond)
+
+	// Hard crash BEFORE T_wal (10s) fires!
+	hardCrash(t, eng1, pClk1, walFS, coldFS, sim.PowerLossDropAll)
+
+	// Reopen: BOTH A and B must still be 100% live and intact on cold disk!
+	eng2, _ := openEng(0)
+	defer func() { _ = eng2.Close() }()
+
+	for _, pair := range []struct {
+		id   statev2.ID
+		name string
+	}{
+		{idA, "A"},
+		{idB, "B"},
+	} {
+		if ex, err := eng2.Exists(ctx, pair.id); err != nil || !ex {
+			t.Fatalf("after pre-WAL hardCrash: Exists(%s) = (%v, %v), want (true, nil) — cold tombstone beat WAL!", pair.name, ex, err)
+		}
+		steps, err := eng2.LoadSteps(ctx, pair.id)
+		if err != nil || string(steps["s1"]) != `{"durable":true}` {
+			t.Fatalf("after pre-WAL hardCrash: LoadSteps(%s) = (%v, %v), want durable s1", pair.name, steps, err)
+		}
+	}
+}
+
+// TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims verifies Bug 3 under
+// real concurrency: 400 concurrent ClaimFinalization + Release cycles racing
+// with SpillAux() and ReclaimWAL(0) must leave 0 of 400 claims stuck — every
+// released claim must be immediately re-claimable both live and after hardCrash.
+func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
+	ctx := context.Background()
+	clock := sim.NewSimClock(time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(9703)
+	walFS, coldFS := newTieredSimFS(rng)
+	spillFS := sim.NewSimFS(rng)
+	acct := uuid.New()
+	env := uuid.New()
+	fn := uuid.New()
+
+	openEng := func() (*Engine, *processClock) {
+		pClk := newProcessClock(clock)
+		eng, err := New(
+			WithClock(pClk),
+			WithArenaBytes(16<<20),
+			WithMaxRuns(1024),
+			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
+			WithColdStore(coldFS, cold.WithSyncIO(true)),
+			WithAuxSpillStore(spillFS),
+			WithAuxSpillAge(0), // make every live claim immediately spill-eligible!
+			WithWALDelay(0),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return eng, pClk
+	}
+
+	eng, pClk := openEng()
+
+	const totalClaims = 400
+	const workers = 16
+	mds := make([]statev2.Metadata, totalClaims)
+	for i := 0; i < totalClaims; i++ {
+		mds[i] = statev2.Metadata{
+			ID: statev2.ID{
+				RunID:      rng.NewULID(uint64(clock.NowMS()) + uint64(i)),
+				FunctionID: fn,
+				Tenant:     statev2.Tenant{AccountID: acct, EnvID: env},
+			},
+			Config: *statev2.InitConfig(&statev2.Config{
+				FunctionVersion: 1,
+				Idempotency:     fmt.Sprintf("race-claim-%03d", i),
+			}),
+		}
+	}
+
+	stopSpill := make(chan struct{})
+	var spillWG sync.WaitGroup
+	spillWG.Add(2)
+	go func() {
+		defer spillWG.Done()
+		for {
+			select {
+			case <-stopSpill:
+				return
+			default:
+				_, _, _ = eng.SpillAux()
+			}
+		}
+	}()
+	go func() {
+		defer spillWG.Done()
+		for {
+			select {
+			case <-stopSpill:
+				return
+			default:
+				_, _ = eng.ReclaimWAL(0)
+			}
+		}
+	}()
+
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	perWorker := totalClaims / workers
+	for w := 0; w < workers; w++ {
+		start := w * perWorker
+		end := start + perWorker
+		if w == workers-1 {
+			end = totalClaims
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			for i := lo; i < hi; i++ {
+				cl, err := eng.ClaimFinalization(ctx, mds[i])
+				if err != nil {
+					recordErr(fmt.Errorf("claim %d: %w", i, err))
+					return
+				}
+				if !cl.Claimed() {
+					recordErr(fmt.Errorf("claim %d: Claimed()=false on fresh key", i))
+					return
+				}
+				if err := cl.Release(ctx); err != nil {
+					recordErr(fmt.Errorf("release %d: %w", i, err))
+					return
+				}
+			}
+		}(start, end)
+	}
+	wg.Wait()
+	close(stopSpill)
+	spillWG.Wait()
+
+	if firstErr != nil {
+		t.Fatalf("concurrent claim/release error: %v", firstErr)
+	}
+
+	// Verify 0 of 400 released claims remain stuck LIVE!
+	stuckLive := 0
+	for i := 0; i < totalClaims; i++ {
+		cl, err := eng.ClaimFinalization(ctx, mds[i])
+		if err != nil {
+			t.Fatalf("post-race ClaimFinalization(%d): %v", i, err)
+		}
+		if !cl.Claimed() {
+			stuckLive++
+			continue
+		}
+		if err := cl.Release(ctx); err != nil {
+			t.Fatalf("post-race Release(%d): %v", i, err)
+		}
+	}
+	if stuckLive > 0 {
+		t.Fatalf("%d of %d released claims remained stuck live after concurrent spill!", stuckLive, totalClaims)
+	}
+
+	// Hard crash and verify 0 of 400 claims are stuck after recovery!
+	hardCrash(t, eng, pClk, walFS, coldFS, sim.PowerLossDropAll)
+	spillFS.Crash(sim.PowerLossDropAll)
+
+	eng2, _ := openEng()
+	defer func() { _ = eng2.Close() }()
+
+	stuckAfterCrash := 0
+	for i := 0; i < totalClaims; i++ {
+		cl, err := eng2.ClaimFinalization(ctx, mds[i])
+		if err != nil {
+			t.Fatalf("post-crash ClaimFinalization(%d): %v", i, err)
+		}
+		if !cl.Claimed() {
+			stuckAfterCrash++
+			continue
+		}
+		if err := cl.Release(ctx); err != nil {
+			t.Fatalf("post-crash Release(%d): %v", i, err)
+		}
+	}
+	if stuckAfterCrash > 0 {
+		t.Fatalf("%d of %d released claims remained stuck after hardCrash + reopen!", stuckAfterCrash, totalClaims)
 	}
 }

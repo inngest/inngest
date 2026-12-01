@@ -1215,7 +1215,9 @@ type claimEntry struct {
 	fifoPrev    uint32   // 44..48 (0 = nil, else slotIdx+1)
 	fifoNext    uint32   // 48..52 (0 = nil, else slotIdx+1)
 	occupied    bool     // 52
-	_           [11]byte // 53..64
+	spilling    bool     // 53 (in-flight spill to auxSpillStore; Release defers slot free)
+	released    bool     // 54 (released while spilling; spiller must emit IsReleased:true)
+	_           [9]byte  // 55..64
 }
 
 // Compile-time assertion: claimEntry MUST be exactly 64 bytes (1 cache line).
@@ -1653,6 +1655,8 @@ func (st *claimStripe) tryPutLocked(k claimKey, token uint64, expiresAtMS int64,
 		ent := &st.slots[existingSlot]
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
+		ent.spilling = false
+		ent.released = false
 		st.fifoLinkTailLocked(existingSlot)
 		return ent, nil
 	}
@@ -1718,7 +1722,7 @@ func (s *claimStore) tryClaimWithHooks(
 	}
 	expiresAtMS := nowMS + ttlMS
 	if existingSlot := st.findSlotLocked(ck); existingSlot != NilSlot {
-		if nowMS < st.slots[existingSlot].expiresAtMS {
+		if !st.slots[existingSlot].released && nowMS < st.slots[existingSlot].expiresAtMS {
 			st.mu.Unlock()
 			return statev2.NewFinalizationClaim(false, nil), nil
 		}
@@ -1737,6 +1741,8 @@ func (s *claimStore) tryClaimWithHooks(
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
 		ent.walLSN = walLSN
+		ent.spilling = false
+		ent.released = false
 		st.fifoLinkTailLocked(existingSlot)
 		st.mu.Unlock()
 		return s.newClaimHandleWithHook(st, ck, token, beforeRelease), nil
@@ -1804,6 +1810,8 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 		ent := &st.slots[existingSlot]
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
+		ent.spilling = false
+		ent.released = false
 		if walLSN > ent.walLSN {
 			ent.walLSN = walLSN
 		}
@@ -1844,7 +1852,7 @@ func (s *claimStore) collectExpiringBeforeLSN(cutoffLSN uint64, nowMS int64) []w
 			cur := st.fifoHead
 			for cur != NilSlot {
 				e := &st.slots[cur]
-				if e.occupied && nowMS < e.expiresAtMS && e.walLSN > 0 && e.walLSN < cutoffLSN {
+				if e.occupied && !e.released && nowMS < e.expiresAtMS && e.walLSN > 0 && e.walLSN < cutoffLSN {
 					out = append(out, walCheckpointClaim{
 						KeyDigest:   claimKey(e.keyDigest),
 						Token:       e.token,

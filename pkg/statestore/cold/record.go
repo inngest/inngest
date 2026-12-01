@@ -52,9 +52,13 @@ type ColdMeta struct {
 }
 
 // TombstoneEntry is a 32-byte cold delete marker persisted in RecTombstoneBatch.
+// WALlsn is an optional in-memory-only WAL LSN fence (0 = unfenced) used by
+// FlushTombstonesUpTo and SealActiveBlockUpTo so cold tombstones never hit disk
+// before their corresponding WAL record is durable.
 type TombstoneEntry struct {
 	RunID      ulid.ULID
 	Generation uint32
+	WALlsn     uint64
 }
 
 // SegmentEntry is a 16-byte Manifest SegmentTable descriptor pointing to either

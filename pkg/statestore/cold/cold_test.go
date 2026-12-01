@@ -5282,3 +5282,109 @@ func TestColdRecycleWaitDoesNotBlockUnrelatedReads(t *testing.T) {
 		t.Fatalf("AllocatedJumboBlocks after recycle = %d, want 0", got)
 	}
 }
+
+func TestColdFlushTombstonesUpToAndSealActiveBlockUpTo(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 9841)
+
+	r1 := makeRunData(rng, uint64(clk.NowMS()), 1, 256, 0, 0, 128, []int{512})
+	r2Jumbo := makeRunData(rng, uint64(clk.NowMS()+1), 1, 256, 0, 0, 128, []int{300 << 10})
+	r3 := makeRunData(rng, uint64(clk.NowMS()+2), 1, 256, 0, 0, 128, []int{512})
+
+	loc1, err := st.WriteRun(r1)
+	if err != nil {
+		t.Fatalf("WriteRun r1: %v", err)
+	}
+	loc2, err := st.WriteRun(r2Jumbo)
+	if err != nil {
+		t.Fatalf("WriteRun r2Jumbo: %v", err)
+	}
+	if !loc2.IsManifest() || st.Stats().AllocatedJumboBlocks != 1 {
+		t.Fatalf("expected r2Jumbo to use 1 Jumbo block (manifest=%v jumbos=%d)", loc2.IsManifest(), st.Stats().AllocatedJumboBlocks)
+	}
+	loc3, err := st.WriteRun(r3)
+	if err != nil {
+		t.Fatalf("WriteRun r3: %v", err)
+	}
+
+	// Queue tombstones out of LSN order: LSN=10 (r1), LSN=25 (r2Jumbo), LSN=15 (r3).
+	if _, _, err := st.DeleteRunWithLSN(r1.RunID, 2, loc1, 10); err != nil {
+		t.Fatalf("DeleteRunWithLSN r1: %v", err)
+	}
+	if _, _, err := st.DeleteRunWithLSN(r2Jumbo.RunID, 2, loc2, 25); err != nil {
+		t.Fatalf("DeleteRunWithLSN r2Jumbo: %v", err)
+	}
+	if _, _, err := st.DeleteRunWithLSN(r3.RunID, 2, loc3, 15); err != nil {
+		t.Fatalf("DeleteRunWithLSN r3: %v", err)
+	}
+
+	// FlushTombstonesUpTo(15) must flush r1 (10) and r3 (15) while leaving r2Jumbo (25)
+	// queued and its Jumbo block intact.
+	flushed, err := st.FlushTombstonesUpTo(15)
+	if err != nil {
+		t.Fatalf("FlushTombstonesUpTo(15): %v", err)
+	}
+	if len(flushed) != 2 {
+		t.Fatalf("FlushTombstonesUpTo(15) flushed %d entries, want 2", len(flushed))
+	}
+	if got := st.PendingTombstones(); got != 1 {
+		t.Fatalf("PendingTombstones after UpTo(15) = %d, want 1", got)
+	}
+	if got := st.Stats().AllocatedJumboBlocks; got != 1 {
+		t.Fatalf("AllocatedJumboBlocks after UpTo(15) = %d, want 1", got)
+	}
+
+	// SealActiveBlockUpTo(15) must seal the active block WITHOUT persisting r2Jumbo (25)
+	// or freeing its Jumbo block.
+	if err := st.SealActiveBlockUpTo(15); err != nil {
+		t.Fatalf("SealActiveBlockUpTo(15): %v", err)
+	}
+	if got := st.PendingTombstones(); got != 1 {
+		t.Fatalf("PendingTombstones after SealActiveBlockUpTo(15) = %d, want 1", got)
+	}
+	if got := st.Stats().AllocatedJumboBlocks; got != 1 {
+		t.Fatalf("AllocatedJumboBlocks after SealActiveBlockUpTo(15) = %d, want 1", got)
+	}
+
+	// Simulate hard crash before LSN=25 becomes durable (never call st.Close()).
+	fs.Crash(sim.PowerLossDropAll)
+
+	st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
+	if err != nil {
+		t.Fatalf("Open st2: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	rec, err := st2.Recover()
+	if err != nil {
+		t.Fatalf("Recover st2: %v", err)
+	}
+	if _, ok := rec.LiveRuns[r1.RunID]; ok {
+		t.Fatalf("r1 (LSN=10) should be deleted after FlushTombstonesUpTo(15)")
+	}
+	if _, ok := rec.LiveRuns[r3.RunID]; ok {
+		t.Fatalf("r3 (LSN=15) should be deleted after FlushTombstonesUpTo(15)")
+	}
+	rr2, ok := rec.LiveRuns[r2Jumbo.RunID]
+	if !ok {
+		t.Fatalf("r2Jumbo (LSN=25) was prematurely tombstoned before WAL LSN 25 was durable!")
+	}
+	got2, err := st2.ReadRun(rr2.Loc)
+	if err != nil {
+		t.Fatalf("ReadRun r2Jumbo after crash: %v", err)
+	}
+	assertRunDataEqual(t, got2, r2Jumbo)
+
+	// Once LSN=25 is durable, FlushTombstonesUpTo(25) persists tombstone and frees Jumbo.
+	if _, _, err := st2.DeleteRunWithLSN(r2Jumbo.RunID, 2, rr2.Loc, 25); err != nil {
+		t.Fatalf("DeleteRunWithLSN r2Jumbo on st2: %v", err)
+	}
+	flushed2, err := st2.FlushTombstonesUpTo(25)
+	if err != nil {
+		t.Fatalf("FlushTombstonesUpTo(25): %v", err)
+	}
+	if len(flushed2) != 1 || flushed2[0].RunID != r2Jumbo.RunID {
+		t.Fatalf("FlushTombstonesUpTo(25) = %+v, want [r2Jumbo]", flushed2)
+	}
+	if got := st2.Stats().AllocatedJumboBlocks; got != 0 {
+		t.Fatalf("AllocatedJumboBlocks after UpTo(25) = %d, want 0", got)
+	}
+}

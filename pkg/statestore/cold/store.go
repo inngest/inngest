@@ -143,6 +143,11 @@ type largeRunAccounting struct {
 	isRelocTarget bool
 }
 
+type pendingFreeJumbo struct {
+	ref    BlockRef
+	walLSN uint64
+}
+
 type blockSlot struct {
 	BlockMeta
 	readPins  atomic.Int32
@@ -319,7 +324,7 @@ type Store struct {
 	activeEntries     []FooterEntry
 	activeMaxWriteSeq uint64
 	pendingTombstones []TombstoneEntry
-	pendingFreeJumbos []BlockRef
+	pendingFreeJumbos []pendingFreeJumbo
 	defraggedBlocks   int64
 
 	handleMu       sync.Mutex
@@ -951,6 +956,17 @@ func (s *Store) initStandardBlockWriteLocked() error {
 // SealActiveBlock writes the variable-length trailing footer to the current
 // active standard write-block, flips Page 0's FlagBlockSealed bit, and syncs.
 func (s *Store) SealActiveBlock() error {
+	return s.sealActiveBlockWithFence(0, false)
+}
+
+// SealActiveBlockUpTo flushes only pending tombstones whose WALlsn == 0 or
+// WALlsn <= maxWALlsn (leaving any tombstones backed by unsynced WAL records
+// buffered in memory) and then seals the active standard write-block.
+func (s *Store) SealActiveBlockUpTo(maxWALlsn uint64) error {
+	return s.sealActiveBlockWithFence(maxWALlsn, true)
+}
+
+func (s *Store) sealActiveBlockWithFence(maxWALlsn uint64, hasLimit bool) error {
 	if err := s.beginOp(); err != nil {
 		return err
 	}
@@ -961,13 +977,8 @@ func (s *Store) SealActiveBlock() error {
 	if err := s.checkWritable(); err != nil {
 		return err
 	}
-	s.mu.RLock()
-	needFlush := len(s.pendingTombstones) > 0 || len(s.pendingFreeJumbos) > 0
-	s.mu.RUnlock()
-	if needFlush {
-		if _, err := s.flushTombstonesWriteLocked(); err != nil {
-			return err
-		}
+	if _, err := s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit); err != nil {
+		return err
 	}
 	return s.sealActiveBlockWriteLocked()
 }
@@ -3485,6 +3496,13 @@ func (s *Store) readManifestRunWriteLocked(m *parsedManifest) (*ColdRunData, err
 // Callers must flush the WAL first and then invoke FlushTombstones explicitly;
 // the returned []TombstoneEntry slice is always nil.
 func (s *Store) DeleteRun(runID ulid.ULID, gen uint32, loc ColdLoc) ([]BlockRef, []TombstoneEntry, error) {
+	return s.DeleteRunWithLSN(runID, gen, loc, 0)
+}
+
+// DeleteRunWithLSN queues a cold tombstone fenced by walLSN (0 = unfenced) so
+// FlushTombstonesUpTo and SealActiveBlockUpTo never persist this tombstone or
+// free its Jumbo blocks before walLSN is durable in the WAL.
+func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLSN uint64) ([]BlockRef, []TombstoneEntry, error) {
 	if err := s.beginOp(); err != nil {
 		return nil, nil, err
 	}
@@ -3559,7 +3577,7 @@ func (s *Store) DeleteRun(runID ulid.ULID, gen uint32, loc ColdLoc) ([]BlockRef,
 		if acct != nil {
 			for _, jb := range acct.JumboBlocks {
 				if !s.isJumboReferencedElsewhereLocked(jb, loc) {
-					s.pendingFreeJumbos = append(s.pendingFreeJumbos, jb)
+					s.pendingFreeJumbos = append(s.pendingFreeJumbos, pendingFreeJumbo{ref: jb, walLSN: walLSN})
 				}
 			}
 			acct.JumboBlocks = nil
@@ -3630,6 +3648,7 @@ func (s *Store) DeleteRun(runID ulid.ULID, gen uint32, loc ColdLoc) ([]BlockRef,
 	s.pendingTombstones = append(s.pendingTombstones, TombstoneEntry{
 		RunID:      runID,
 		Generation: gen,
+		WALlsn:     walLSN,
 	})
 	s.mu.Unlock()
 	return targets, nil, nil
@@ -3648,6 +3667,17 @@ func (s *Store) PendingTombstones() int {
 // blocks once the tombstones are durable, and returns the exact entries
 // durably flushed.
 func (s *Store) FlushTombstones() ([]TombstoneEntry, error) {
+	return s.flushTombstonesWithFence(0, false)
+}
+
+// FlushTombstonesUpTo persists only queued TombstoneEntries whose WALlsn == 0
+// or WALlsn <= maxWALlsn, frees only their corresponding deferred Jumbo blocks,
+// and leaves any tombstones with WALlsn > maxWALlsn queued in memory.
+func (s *Store) FlushTombstonesUpTo(maxWALlsn uint64) ([]TombstoneEntry, error) {
+	return s.flushTombstonesWithFence(maxWALlsn, true)
+}
+
+func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) ([]TombstoneEntry, error) {
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3658,7 +3688,7 @@ func (s *Store) FlushTombstones() ([]TombstoneEntry, error) {
 	if err := s.checkWritable(); err != nil {
 		return nil, err
 	}
-	return s.flushTombstonesWriteLocked()
+	return s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit)
 }
 
 func (s *Store) recordRunBlockLocked(runID ulid.ULID, ref BlockRef) {
@@ -3779,28 +3809,26 @@ func (s *Store) MaxTombstoneGen(runID ulid.ULID) uint32 {
 	return maxGen
 }
 
-func (s *Store) drainPendingFreeJumbosWriteLocked(limit int) error {
-	for drained := 0; drained < limit; drained++ {
+func (s *Store) drainPendingFreeJumbosWriteLocked(eligible []pendingFreeJumbo) error {
+	for _, pj := range eligible {
 		s.mu.RLock()
-		if len(s.pendingFreeJumbos) == 0 {
-			s.mu.RUnlock()
-			return nil
-		}
-		jb := s.pendingFreeJumbos[0]
-		referenced := s.isJumboReferencedAnyLocked(jb)
+		referenced := s.isJumboReferencedAnyLocked(pj.ref)
 		s.mu.RUnlock()
 
 		if !referenced {
-			if err := s.freeJumboBlockWriteLocked(jb); err != nil {
+			if err := s.freeJumboBlockWriteLocked(pj.ref); err != nil {
 				return err
 			}
 		}
 
 		s.mu.Lock()
-		if len(s.pendingFreeJumbos) > 0 {
-			copy(s.pendingFreeJumbos, s.pendingFreeJumbos[1:])
-			s.pendingFreeJumbos[len(s.pendingFreeJumbos)-1] = BlockRef{}
-			s.pendingFreeJumbos = s.pendingFreeJumbos[:len(s.pendingFreeJumbos)-1]
+		for i, cur := range s.pendingFreeJumbos {
+			if cur == pj {
+				copy(s.pendingFreeJumbos[i:], s.pendingFreeJumbos[i+1:])
+				s.pendingFreeJumbos[len(s.pendingFreeJumbos)-1] = pendingFreeJumbo{}
+				s.pendingFreeJumbos = s.pendingFreeJumbos[:len(s.pendingFreeJumbos)-1]
+				break
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -3881,42 +3909,59 @@ func (s *Store) writeTombstonePagesWriteLocked(
 }
 
 func (s *Store) flushTombstonesWriteLocked() ([]TombstoneEntry, error) {
+	return s.flushTombstonesUpToWriteLocked(0, false)
+}
+
+func (s *Store) flushTombstonesUpToWriteLocked(maxWALlsn uint64, hasLimit bool) ([]TombstoneEntry, error) {
 	s.mu.RLock()
-	pendingLen := len(s.pendingTombstones)
-	jumboLen := len(s.pendingFreeJumbos)
-	if pendingLen == 0 && jumboLen == 0 {
-		s.mu.RUnlock()
-		return nil, nil
-	}
-	// Snapshot pending tombstones; keep them in s.pendingTombstones until
-	// committed to s.runTombBlocks so MaxTombstoneGen never observes a gap.
+	// Snapshot eligible pending tombstones AND eligible deferred Jumbo frees
+	// under the same RLock so a Jumbo is never freed before its own tombstone
+	// is durably flushed, and tombstones with WALlsn > maxWALlsn stay buffered.
 	var toFlush []TombstoneEntry
-	if pendingLen > 0 {
-		toFlush = make([]TombstoneEntry, pendingLen)
-		copy(toFlush, s.pendingTombstones)
+	for _, te := range s.pendingTombstones {
+		if !hasLimit || te.WALlsn == 0 || te.WALlsn <= maxWALlsn {
+			toFlush = append(toFlush, te)
+		}
+	}
+	var eligibleJumbos []pendingFreeJumbo
+	for _, pj := range s.pendingFreeJumbos {
+		if !hasLimit || pj.walLSN == 0 || pj.walLSN <= maxWALlsn {
+			eligibleJumbos = append(eligibleJumbos, pj)
+		}
 	}
 	s.mu.RUnlock()
+
+	if len(toFlush) == 0 && len(eligibleJumbos) == 0 {
+		return nil, nil
+	}
 
 	var flushed []TombstoneEntry
 	if len(toFlush) > 0 {
 		flushed = make([]TombstoneEntry, 0, len(toFlush))
 		err := s.writeTombstonePagesWriteLocked(toFlush, func(_ uint32, _ uint64, committed []TombstoneEntry) {
-			n := len(committed)
-			remaining := len(s.pendingTombstones) - n
-			if remaining < 0 {
-				remaining = 0
+			// Remove only the exact committed entries from s.pendingTombstones
+			// (preserving order and keeping any entries with WALlsn > maxWALlsn
+			// or concurrently appended entries intact).
+			for _, cte := range committed {
+				for i, cur := range s.pendingTombstones {
+					if cur == cte {
+						copy(s.pendingTombstones[i:], s.pendingTombstones[i+1:])
+						s.pendingTombstones[len(s.pendingTombstones)-1] = TombstoneEntry{}
+						s.pendingTombstones = s.pendingTombstones[:len(s.pendingTombstones)-1]
+						break
+					}
+				}
 			}
-			copy(s.pendingTombstones, s.pendingTombstones[n:])
-			clear(s.pendingTombstones[remaining:])
-			s.pendingTombstones = s.pendingTombstones[:remaining]
 			flushed = append(flushed, committed...)
 		})
 		if err != nil {
 			return flushed, err
 		}
 	}
-	if err := s.drainPendingFreeJumbosWriteLocked(jumboLen); err != nil {
-		return flushed, err
+	if len(eligibleJumbos) > 0 {
+		if err := s.drainPendingFreeJumbosWriteLocked(eligibleJumbos); err != nil {
+			return flushed, err
+		}
 	}
 	return flushed, nil
 }
