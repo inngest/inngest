@@ -56,8 +56,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: 1000,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
 
@@ -105,8 +104,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: 1075,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
 	if idx.LiveRuns() != 16 {
@@ -248,8 +246,7 @@ func TestRunIndexSlotSyncMetaSizeAndLifecycle(t *testing.T) {
 		TierState:    TierHot,
 		LastTouchSec: 1000,
 	})
-	sp.liveCount++
-	idx.liveRuns.Add(1)
+	sp.liveCount.Store(sp.liveCount.Load() + 1)
 
 	sm := sp.syncMetaAt(slot)
 	sm.InFlightLSN = 101
@@ -404,8 +401,7 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: nowSec,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		return slot, nil
 	}
 
@@ -467,8 +463,7 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 	}
 	ent2.TierState = TierHot
 	ent2.HotHandle = 99
-	sp.liveCount++
-	idx.liveRuns.Add(1)
+	sp.liveCount.Store(sp.liveCount.Load() + 1)
 	sp.mu.Unlock()
 
 	// Only ids[0] remains as a tombstone -> inserting 1 new run reclaims ids[0].
@@ -526,8 +521,7 @@ func TestRunIndexConcurrentCloseLifecycleSafety(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: 1000,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
 
@@ -611,8 +605,7 @@ func TestRunIndexFullMaxRunsCapacity(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: 1000,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
 
@@ -661,8 +654,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 				TierState:    TierHot,
 				LastTouchSec: nowSec,
 			})
-			sp.liveCount++
-			idx.liveRuns.Add(1)
+			sp.liveCount.Store(sp.liveCount.Load() + 1)
 			return nil
 		}
 
@@ -734,8 +726,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 				TierState:    TierHot,
 				LastTouchSec: 100,
 			})
-			sp.liveCount++
-			idx.liveRuns.Add(1)
+			sp.liveCount.Store(sp.liveCount.Load() + 1)
 			sp.mu.Unlock()
 		}
 
@@ -798,8 +789,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: 100,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 
 		oldH, gen, wasLive := idx.Delete(id, 105)
@@ -848,8 +838,7 @@ func TestRunIndexReclaimsExpiredBehindMoreThan64PinnedTombstones(t *testing.T) {
 			TierState:    TierHot,
 			LastTouchSec: nowSec,
 		})
-		sp.liveCount++
-		idx.liveRuns.Add(1)
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		return nil
 	}
 
@@ -924,8 +913,7 @@ func TestRunIndexPreFaultLifecycle(t *testing.T) {
 		LastTouchSec: 1000,
 	})
 	sp.syncMetaAt(slot).InFlightLSN = 777
-	sp.liveCount++
-	idx.liveRuns.Add(1)
+	sp.liveCount.Store(sp.liveCount.Load() + 1)
 	sp.mu.Unlock()
 
 	// PreFault on a live RunIndex must succeed and preserve existing entry & syncMeta.

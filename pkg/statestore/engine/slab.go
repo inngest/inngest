@@ -66,7 +66,8 @@ const (
 	numCachedClasses    = 4
 	localCacheBatch     = 32
 	localCacheCap       = localCacheBatch * 2
-	numLifecycleStripes = 16
+	numLifecycleStripes = 128
+	lifecycleStripeMask = numLifecycleStripes - 1
 )
 
 var (
@@ -190,20 +191,20 @@ type paddedRWMutex struct {
 // Compile-time assertion: paddedRWMutex MUST be exactly 64 bytes (1 cache line).
 var _ [64]byte = [unsafe.Sizeof(paddedRWMutex{})]byte{}
 
-// stripedRWMutex shards reader-side lifecycle locking across 16 cache-line-padded
+// stripedRWMutex shards reader-side lifecycle locking across 128 cache-line-padded
 // RWMutexes so concurrent Alloc/Free/Slice operations never bounce a single shared
-// reader-count cache line. Close acquires all 16 write locks in ascending order
-// 0..15 before unmapping the arena.
+// reader-count cache line. Close acquires all 128 write locks in ascending order
+// 0..127 before unmapping the arena.
 type stripedRWMutex struct {
 	stripes [numLifecycleStripes]paddedRWMutex
 }
 
 func (m *stripedRWMutex) RLock(stripe uint32) {
-	m.stripes[stripe&(numLifecycleStripes-1)].mu.RLock()
+	m.stripes[stripe&lifecycleStripeMask].mu.RLock()
 }
 
 func (m *stripedRWMutex) RUnlock(stripe uint32) {
-	m.stripes[stripe&(numLifecycleStripes-1)].mu.RUnlock()
+	m.stripes[stripe&lifecycleStripeMask].mu.RUnlock()
 }
 
 func (m *stripedRWMutex) LockAll() {
@@ -225,6 +226,15 @@ type paddedUint32 struct {
 
 // Compile-time assertion: paddedUint32 MUST be exactly 64 bytes (1 cache line).
 var _ [64]byte = [unsafe.Sizeof(paddedUint32{})]byte{}
+
+type paddedSlabCounters struct {
+	chunks atomic.Int64
+	bytes  atomic.Int64
+	_      [48]byte
+}
+
+// Compile-time assertion: paddedSlabCounters MUST be exactly 64 bytes (1 cache line).
+var _ [64]byte = [unsafe.Sizeof(paddedSlabCounters{})]byte{}
 
 type classPool struct {
 	mu          sync.Mutex
@@ -299,8 +309,8 @@ type SlabStats struct {
 //
 // Lock ordering (strictly acyclic):
 //
-//	lifecycleMu (stripe RLock, or Close LockAll 0..15) -> localClassCache.mu (never held across classPool.mu)
-//	lifecycleMu (stripe RLock, or Close LockAll 0..15) -> classPool.mu -> centralMu
+//	lifecycleMu (stripe RLock, or Close LockAll 0..127) -> localClassCache.mu (never held across classPool.mu)
+//	lifecycleMu (stripe RLock, or Close LockAll 0..127) -> classPool.mu -> centralMu
 type SlabAllocator struct {
 	lifecycleMu stripedRWMutex
 
@@ -327,8 +337,7 @@ type SlabAllocator struct {
 	localCaches [numCachedClasses][numLocalCaches]localClassCache
 	shardHint   [numCachedClasses]paddedUint32
 
-	allocatedChunks atomic.Int64
-	allocatedBytes  atomic.Int64
+	counters [numLifecycleStripes]paddedSlabCounters
 }
 
 // NewSlabAllocator creates an anonymous mmap arena of at least arenaBytes
@@ -559,12 +568,20 @@ func (s *SlabAllocator) ReleaseIdleSlabs(keepFreeSlabs int) int {
 
 // AllocatedChunks returns the exact count of currently live allocated chunks.
 func (s *SlabAllocator) AllocatedChunks() int64 {
-	return s.allocatedChunks.Load()
+	var total int64
+	for i := range s.counters {
+		total += s.counters[i].chunks.Load()
+	}
+	return total
 }
 
 // AllocatedBytes returns the sum of chunk sizes currently allocated.
 func (s *SlabAllocator) AllocatedBytes() int64 {
-	return s.allocatedBytes.Load()
+	var total int64
+	for i := range s.counters {
+		total += s.counters[i].bytes.Load()
+	}
+	return total
 }
 
 // Stats returns a non-destructive snapshot of arena utilization without
@@ -578,8 +595,10 @@ func (s *SlabAllocator) Stats() SlabStats {
 
 	var st SlabStats
 	st.TotalSlabs = s.numSlabs
-	st.AllocatedChunks = s.allocatedChunks.Load()
-	st.AllocatedBytes = s.allocatedBytes.Load()
+	for i := range s.counters {
+		st.AllocatedChunks += s.counters[i].chunks.Load()
+		st.AllocatedBytes += s.counters[i].bytes.Load()
+	}
 	st.ReassignmentsCount = s.reassignments.Load()
 	st.CorruptSlabs = int(s.corruptSlabs.Load())
 
@@ -737,8 +756,9 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 	}
 	s.chunkMeta[metaIdx].Store(chunkMetaAllocBit | gen)
 
-	s.allocatedChunks.Add(1)
-	s.allocatedBytes.Add(int64(chunkSize))
+	c := &s.counters[hint&lifecycleStripeMask]
+	c.chunks.Add(1)
+	c.bytes.Add(int64(chunkSize))
 
 	return encodeHandle(class, item.slabIdx, item.chunkIdx, gen), chunk, nil
 }
@@ -818,8 +838,9 @@ func (s *SlabAllocator) freeInternal(h SlabHandle, hint uint32, updateHint bool)
 	}
 
 	chunkSize := SizeClasses[class]
-	s.allocatedChunks.Add(-1)
-	s.allocatedBytes.Add(-int64(chunkSize))
+	c := &s.counters[hint&lifecycleStripeMask]
+	c.chunks.Add(-1)
+	c.bytes.Add(-int64(chunkSize))
 
 	if s.slabs[slabIdx].quarantined.Load() {
 		// Drop chunks belonging to a quarantined slab cleanly without caching

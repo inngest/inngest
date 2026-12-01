@@ -65,9 +65,9 @@ func TestIdemStoreFIFOExpiryAndBoundedO1Sweep(t *testing.T) {
 		}
 		st.putLocked(k, rng.NewULID(uint64(ts)), false, ts)
 	}
-	if st.count != total {
+	if st.liveCount.Load() != total {
 		st.mu.Unlock()
-		t.Fatalf("st.count = %d, want %d", st.count, total)
+		t.Fatalf("st.liveCount = %d, want %d", st.liveCount.Load(), total)
 	}
 
 	// Advance past TTL for the first 30 entries (baseMS + ttlMS + 60_000).
@@ -77,9 +77,9 @@ func TestIdemStoreFIFOExpiryAndBoundedO1Sweep(t *testing.T) {
 		st.mu.Unlock()
 		t.Fatalf("single O(1) sweep popped %d, want %d", popped, auxMaxSweepPop)
 	}
-	if st.count != total-auxMaxSweepPop {
+	if st.liveCount.Load() != total-auxMaxSweepPop {
 		st.mu.Unlock()
-		t.Fatalf("st.count after 1 sweep = %d, want %d", st.count, total-auxMaxSweepPop)
+		t.Fatalf("st.liveCount after 1 sweep = %d, want %d", st.liveCount.Load(), total-auxMaxSweepPop)
 	}
 
 	// Repeat bounded sweeps until all 30 expired entries are drained; the 30
@@ -96,9 +96,9 @@ func TestIdemStoreFIFOExpiryAndBoundedO1Sweep(t *testing.T) {
 		st.mu.Unlock()
 		t.Fatalf("total popped = %d, want 30", totalPopped)
 	}
-	if st.count != 30 {
+	if st.liveCount.Load() != 30 {
 		st.mu.Unlock()
-		t.Fatalf("remaining entries = %d, want 30", st.count)
+		t.Fatalf("remaining entries = %d, want 30", st.liveCount.Load())
 	}
 	// Verify remaining FIFO list matches exact count (30) and monotonic expiresAtMS.
 	listCount := 0
@@ -402,9 +402,9 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 		}
 	}
 	stats := idem.Stats()
-	if st.count != uint32(capSlots) || stats.LiveEntries != int64(capSlots) || stats.RejectedFull != 0 || stats.Capacity != int64(idem.Capacity()) {
+	if st.liveCount.Load() != uint32(capSlots) || stats.LiveEntries != int64(capSlots) || stats.RejectedFull != 0 || stats.Capacity != int64(idem.Capacity()) {
 		st.mu.Unlock()
-		t.Fatalf("after fill: count=%d stats=%+v, want count=%d LiveEntries=%d RejectedFull=0", st.count, stats, capSlots, capSlots)
+		t.Fatalf("after fill: count=%d stats=%+v, want count=%d LiveEntries=%d RejectedFull=0", st.liveCount.Load(), stats, capSlots, capSlots)
 	}
 
 	// Updating an existing key in a 100% full stripe must reuse its slot in place with 0 rejections.
@@ -414,9 +414,9 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 		t.Fatalf("updating existing key in full stripe failed: ent=%v err=%v", ent, err)
 	}
 	runs[0] = updatedRun0
-	if idem.Stats().RejectedFull != 0 || st.count != uint32(capSlots) || idem.Stats().LiveEntries != int64(capSlots) {
+	if idem.Stats().RejectedFull != 0 || st.liveCount.Load() != uint32(capSlots) || idem.Stats().LiveEntries != int64(capSlots) {
 		st.mu.Unlock()
-		t.Fatalf("updating existing key caused rejection or count drift: count=%d stats=%+v", st.count, idem.Stats())
+		t.Fatalf("updating existing key caused rejection or count drift: count=%d stats=%+v", st.liveCount.Load(), idem.Stats())
 	}
 
 	// Attempt to insert 3 additional new keys -> MUST fail closed with ErrIdemFull.
@@ -432,9 +432,9 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 		st.mu.Unlock()
 		t.Fatalf("putLocked on full stripe = %+v, want nil", ent)
 	}
-	if stats := idem.Stats(); stats.RejectedFull != 4 || idem.RejectedFull() != 4 || stats.LiveEntries != int64(capSlots) || st.count != uint32(capSlots) {
+	if stats := idem.Stats(); stats.RejectedFull != 4 || idem.RejectedFull() != 4 || stats.LiveEntries != int64(capSlots) || st.liveCount.Load() != uint32(capSlots) {
 		st.mu.Unlock()
-		t.Fatalf("after 4 rejected inserts: count=%d stats=%+v, want count=%d RejectedFull=4", st.count, stats, capSlots)
+		t.Fatalf("after 4 rejected inserts: count=%d stats=%+v, want count=%d RejectedFull=4", st.liveCount.Load(), stats, capSlots)
 	}
 
 	// Verify 100% of previously inserted unexpired keys are STILL present and active!
@@ -469,9 +469,9 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 			t.Fatalf("post-TTL tryPutLocked %d failed: ent=%v err=%v", i, ent, err)
 		}
 	}
-	if stats := idem.Stats(); stats.RejectedFull != 4 || stats.LiveEntries != int64(capSlots) || st.count != uint32(capSlots) {
+	if stats := idem.Stats(); stats.RejectedFull != 4 || stats.LiveEntries != int64(capSlots) || st.liveCount.Load() != uint32(capSlots) {
 		st.mu.Unlock()
-		t.Fatalf("after post-TTL refill: count=%d stats=%+v, want count=%d RejectedFull=4", st.count, stats, capSlots)
+		t.Fatalf("after post-TTL refill: count=%d stats=%+v, want count=%d RejectedFull=4", st.liveCount.Load(), stats, capSlots)
 	}
 	st.mu.Unlock()
 
@@ -572,9 +572,9 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 		cst.mu.Unlock()
 		t.Fatalf("direct post-TTL tryPutLocked failed: ent=%v err=%v", ent, err)
 	}
-	if cst.count != 1 || cs.Stats().LiveEntries != 1 || cs.Stats().RejectedFull != 4 {
+	if cst.liveCount.Load() != 1 || cs.Stats().LiveEntries != 1 || cs.Stats().RejectedFull != 4 {
 		cst.mu.Unlock()
-		t.Fatalf("after uncapped claim reclaim: count=%d stats=%+v, want count=1 LiveEntries=1 RejectedFull=4", cst.count, cs.Stats())
+		t.Fatalf("after uncapped claim reclaim: count=%d stats=%+v, want count=1 LiveEntries=1 RejectedFull=4", cst.liveCount.Load(), cs.Stats())
 	}
 	cst.mu.Unlock()
 }
@@ -812,9 +812,9 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 	// Unlink middle (1), then head (3), then tail (0), verifying remaining entries after each step.
 	st.unlinkLocked(ents[1])
 	delete(st.entries, colliding[1]) // mirrors engine.go compat call site
-	if st.count != 3 || st.getActiveLocked(colliding[1], nowMS+10) != nil {
+	if st.liveCount.Load() != 3 || st.getActiveLocked(colliding[1], nowMS+10) != nil {
 		st.mu.Unlock()
-		t.Fatalf("middle unlink failed: count=%d", st.count)
+		t.Fatalf("middle unlink failed: count=%d", st.liveCount.Load())
 	}
 	for _, idx := range []int{0, 2, 3} {
 		if got := st.getActiveLocked(colliding[idx], nowMS+10); got == nil || got.runID != runs[idx] {
@@ -825,9 +825,9 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 
 	// Unlink head (3).
 	st.unlinkLocked(ents[3])
-	if st.count != 2 || st.getActiveLocked(colliding[3], nowMS+10) != nil {
+	if st.liveCount.Load() != 2 || st.getActiveLocked(colliding[3], nowMS+10) != nil {
 		st.mu.Unlock()
-		t.Fatalf("head unlink failed: count=%d", st.count)
+		t.Fatalf("head unlink failed: count=%d", st.liveCount.Load())
 	}
 	for _, idx := range []int{0, 2} {
 		if got := st.getActiveLocked(colliding[idx], nowMS+10); got == nil || got.runID != runs[idx] {
@@ -841,9 +841,9 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 		st.mu.Unlock()
 		t.Fatalf("deleteLocked tail failed")
 	}
-	if st.count != 1 || st.getActiveLocked(colliding[0], nowMS+10) != nil {
+	if st.liveCount.Load() != 1 || st.getActiveLocked(colliding[0], nowMS+10) != nil {
 		st.mu.Unlock()
-		t.Fatalf("tail unlink failed: count=%d", st.count)
+		t.Fatalf("tail unlink failed: count=%d", st.liveCount.Load())
 	}
 	if got := st.getActiveLocked(colliding[2], nowMS+10); got == nil || got.runID != runs[2] {
 		st.mu.Unlock()
@@ -851,10 +851,10 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 	}
 	// Unlink last remaining (2) and verify bucket 0 is empty (0).
 	st.unlinkLocked(ents[2])
-	if st.count != 0 || st.buckets[0] != 0 || st.fifoHead != NilSlot || st.fifoTail != NilSlot {
+	if st.liveCount.Load() != 0 || st.buckets[0] != 0 || st.fifoHead != NilSlot || st.fifoTail != NilSlot {
 		st.mu.Unlock()
 		t.Fatalf("expected clean empty state: count=%d bucket0=%d head=%d tail=%d",
-			st.count, st.buckets[0], st.fifoHead, st.fifoTail)
+			st.liveCount.Load(), st.buckets[0], st.fifoHead, st.fifoTail)
 	}
 	st.mu.Unlock()
 
@@ -891,7 +891,7 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 		t.Fatalf("claim bucket chain broken after head unlink")
 	}
 	cst.freeSlotLocked(cst.findSlotLocked(cColliding[0]))
-	if cst.count != 0 || cst.buckets[0] != 0 || cst.fifoHead != NilSlot || cst.fifoTail != NilSlot {
+	if cst.liveCount.Load() != 0 || cst.buckets[0] != 0 || cst.fifoHead != NilSlot || cst.fifoTail != NilSlot {
 		cst.mu.Unlock()
 		t.Fatalf("claim stripe not cleanly empty after unlinking all colliding entries")
 	}
@@ -1120,12 +1120,12 @@ func TestAuxOffHeapGCProof(t *testing.T) {
 	var idemCount, claimCount uint64
 	for i := range idem.stripes {
 		idem.stripes[i].mu.Lock()
-		idemCount += uint64(idem.stripes[i].count)
+		idemCount += uint64(idem.stripes[i].liveCount.Load())
 		idem.stripes[i].mu.Unlock()
 	}
 	for i := range claims.stripes {
 		claims.stripes[i].mu.Lock()
-		claimCount += uint64(claims.stripes[i].count)
+		claimCount += uint64(claims.stripes[i].liveCount.Load())
 		claims.stripes[i].mu.Unlock()
 	}
 	runtime.KeepAlive(idem)

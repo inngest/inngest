@@ -590,9 +590,16 @@ func (e *Engine) Create(_ context.Context, s statev2.CreateState) (statev2.State
 	hint := lockStripe
 
 	// Refuse direct resurrection of a deleted RunID within its 24h tombstone
-	// window (even after RunIndex's 5m tombstone has been reclaimed).
-	if e.idem.isRunDeleted(id.RunID, nowMS) {
-		return tombstoneState(s.Metadata, id.RunID), state.ErrIdentifierTombstone
+	// window. If the ULID is fresh (< tombstoneTTL - 1s) and this sprig has
+	// never evicted a within-TTL tombstone early, any prior delete is guaranteed
+	// to still be TierTombstone in RunIndex (checked under sp.mu below), so we
+	// skip the extra isRunDeleted lock+lookup on the hot Create path.
+	ulidMS := id.RunID.Time()
+	ttlMS := int64(e.index.tombstoneTTLSec) * 1000
+	if ulidMS > uint64(math.MaxInt64) || nowMS < int64(ulidMS) || nowMS-int64(ulidMS) >= ttlMS-1000 || e.index.HadEarlyTombEviction(id.RunID) {
+		if e.idem.isRunDeleted(id.RunID, nowMS) {
+			return tombstoneState(s.Metadata, id.RunID), state.ErrIdentifierTombstone
+		}
 	}
 
 	// Lock ordering invariant: ALWAYS acquire idemStripe.mu BEFORE sprig.mu to
@@ -850,8 +857,7 @@ func (e *Engine) Create(_ context.Context, s statev2.CreateState) (statev2.State
 	} else {
 		sp.insertNewLocked(bi, slot, entry)
 	}
-	sp.liveCount++
-	e.index.liveRuns.Add(1)
+	sp.liveCount.Store(sp.liveCount.Load() + 1)
 
 	// Release both sprig.mu and idemStripe.mu BEFORE constructing the returned
 	// statev2.State directly from the pre-encoded inputs (avoiding redundant
@@ -999,7 +1005,6 @@ func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		}
 
 		oldHandle, gen = sp.markTombstoneLocked(slot, nowSec)
-		e.index.liveRuns.Add(-1)
 		if curMigrated {
 			// Migrated runs may never have been created via Create on this node;
 			// ensure a 24h tombstone exists without overwriting another run's key.
@@ -1810,8 +1815,7 @@ func (e *Engine) Migrate(_ context.Context, s statev2.MigrateState) error {
 				oldHandle = SlabHandle(ent.HotHandle)
 			} else if ent.TierState == TierTombstone {
 				sp.unlinkTombstoneLocked(slot)
-				sp.liveCount++
-				e.index.liveRuns.Add(1)
+				sp.liveCount.Store(sp.liveCount.Load() + 1)
 			}
 			ent.HotHandle = uint64(headH)
 			ent.ColdLoc = 0
@@ -1849,8 +1853,7 @@ func (e *Engine) Migrate(_ context.Context, s statev2.MigrateState) error {
 				PendingCount:   satUint8(uint32(hdr.PendingCount)),
 				StartedAtDelta: startedAtDeltaSec(id.RunID, hdr.StartedAtMS, hdr.Flags&hdrFlagStartedAtSet != 0),
 			})
-			sp.liveCount++
-			e.index.liveRuns.Add(1)
+			sp.liveCount.Store(sp.liveCount.Load() + 1)
 		}
 		sp.mu.Unlock()
 		break

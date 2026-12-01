@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -49,12 +50,21 @@ const (
 	defaultAuxMaxEntries = 1 << 18 // 262,144
 	maxAuxEntries        = 1 << 28 // ~268M upper bound against int overflow
 
-	// Domain separation tags for 128-bit SHA-256 key digests.
+	// Domain separation tags:
+	// - Input domain bytes distinguish every key namespace before hashing.
+	// - 2-bit output tags in digest[0] (bits 0..1) make the explicit (SHA-256),
+	//   implicit (xxhash), and deleted-run (xxhash) key domains mathematically
+	//   disjoint with 126 uniform hash bits.
 	auxDomainIdemExplicit  byte = 0x01
 	auxDomainIdemImplicit  byte = 0x02
 	auxDomainClaimExplicit byte = 0x03
 	auxDomainClaimImplicit byte = 0x04
 	domainDeletedRun       byte = 0x05
+
+	auxDigestTagMask       byte = 0xFC
+	auxDigestTagExplicit   byte = 0x00
+	auxDigestTagImplicit   byte = 0x01
+	auxDigestTagDeletedRun byte = 0x02
 
 	// Stack buffer size for zero-allocation key digesting:
 	// 1B domain + 16B accountID + up to 256B key string.
@@ -62,7 +72,8 @@ const (
 )
 
 // digestExplicitKey computes a deterministic, collision-free 128-bit digest for
-// an explicit key: SHA-256(domain || accountID[16] || keyBytes)[:16].
+// an explicit key: SHA-256(domain || accountID[16] || keyBytes)[:16] with
+// 2-bit domain tag 0x00 in digest[0].
 // Zero heap allocations for keys up to 256 bytes.
 func digestExplicitKey(domain byte, accountID uuid.UUID, key string) [16]byte {
 	needed := 1 + 16 + len(key)
@@ -82,44 +93,55 @@ func digestExplicitKey(domain byte, accountID uuid.UUID, key string) [16]byte {
 	}
 	var out [16]byte
 	copy(out[:], sum[:16])
+	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagExplicit
 	return out
 }
 
-// digestImplicitKey computes a deterministic, collision-free 128-bit digest for
-// an empty-key run namespace: SHA-256(domain || accountID[16] || fnID[16] || runID[16])[:16].
-// Always zero heap allocations.
+// digestImplicitKey computes a deterministic, fast 128-bit digest for an
+// empty-key run namespace using 2-pass xxhash.Sum64 over
+// (domain || accountID[16] || fnID[16] || runID[16]) with 2-bit domain tag
+// 0x01 in digest[0]. Always zero heap allocations.
 func digestImplicitKey(domain byte, accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) [16]byte {
 	var buf [1 + 16 + 16 + 16]byte
 	buf[0] = domain
 	copy(buf[1:17], accountID[:])
 	copy(buf[17:33], fnID[:])
 	copy(buf[33:49], runID[:])
-	sum := sha256.Sum256(buf[:])
+	h1 := xxhash.Sum64(buf[:])
+	buf[0] = domain ^ 0x80
+	h2 := xxhash.Sum64(buf[:])
 	var out [16]byte
-	copy(out[:], sum[:16])
+	binary.LittleEndian.PutUint64(out[0:8], h1)
+	binary.LittleEndian.PutUint64(out[8:16], h2)
+	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagImplicit
 	return out
 }
 
-// digestDeletedRunKey computes a deterministic, collision-free 128-bit digest
-// for a 24h deleted-run tombstone marker: SHA-256(domain || runID[16])[:16].
+// digestDeletedRunKey computes a deterministic, fast 128-bit digest for a 24h
+// deleted-run tombstone marker using 2-pass xxhash.Sum64 over
+// (domain || runID[16]) with 2-bit domain tag 0x02 in digest[0].
 // Always zero heap allocations.
 func digestDeletedRunKey(domain byte, runID ulid.ULID) [16]byte {
 	var buf [1 + 16]byte
 	buf[0] = domain
 	copy(buf[1:17], runID[:])
-	sum := sha256.Sum256(buf[:])
+	h1 := xxhash.Sum64(buf[:])
+	buf[0] = domain ^ 0x80
+	h2 := xxhash.Sum64(buf[:])
 	var out [16]byte
-	copy(out[:], sum[:16])
+	binary.LittleEndian.PutUint64(out[0:8], h1)
+	binary.LittleEndian.PutUint64(out[8:16], h2)
+	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagDeletedRun
 	return out
 }
 
 func auxStripeIndex(digest [16]byte) int {
-	h := binary.LittleEndian.Uint64(digest[0:8])
+	h := binary.LittleEndian.Uint64(digest[8:16])
 	return int(h & auxStripeMask)
 }
 
 func auxBucketIndex(digest [16]byte, bucketMask uint32) uint32 {
-	h := binary.LittleEndian.Uint64(digest[0:8])
+	h := binary.LittleEndian.Uint64(digest[8:16])
 	return uint32(h>>auxStripeBits) & bucketMask
 }
 
@@ -237,7 +259,7 @@ type idemStripe struct {
 	freeHead   uint32 // intrusive free list via slots[slot].nextBucket (NilSlot = empty)
 	fifoHead   uint32 // oldest entry slot (NilSlot = empty)
 	fifoTail   uint32 // newest entry slot (NilSlot = empty)
-	count      uint32
+	liveCount  atomic.Uint32
 	_          [32]byte // cache-line padding to prevent false sharing
 }
 
@@ -251,7 +273,6 @@ type idemStore struct {
 	mmapRegion   []byte
 	stripes      [numAuxStripes]idemStripe
 	capacity     int
-	liveEntries  atomic.Int64
 	rejectedFull atomic.Uint64
 	closed       atomic.Bool
 }
@@ -325,9 +346,8 @@ func (s *idemStore) Close() error {
 		s.stripes[i].freeHead = NilSlot
 		s.stripes[i].fifoHead = NilSlot
 		s.stripes[i].fifoTail = NilSlot
-		s.stripes[i].count = 0
+		s.stripes[i].liveCount.Store(0)
 	}
-	s.liveEntries.Store(0)
 	err := munmapAnon(s.mmapRegion)
 	s.mmapRegion = nil
 	for i := range s.stripes {
@@ -369,8 +389,12 @@ func (s *idemStore) RejectedFull() uint64 {
 // Stats returns a point-in-time snapshot of idemStore occupancy, capacity, and
 // fail-closed rejection counts.
 func (s *idemStore) Stats() AuxStats {
+	var live int64
+	for i := range s.stripes {
+		live += int64(s.stripes[i].liveCount.Load())
+	}
 	return AuxStats{
-		LiveEntries:  s.liveEntries.Load(),
+		LiveEntries:  live,
 		Capacity:     int64(s.capacity),
 		RejectedFull: s.rejectedFull.Load(),
 	}
@@ -515,11 +539,8 @@ func (st *idemStripe) freeSlotLocked(slot uint32) {
 	st.fifoUnlinkLocked(slot)
 	*e = idemEntry{nextBucket: st.freeHead}
 	st.freeHead = slot
-	if st.count > 0 {
-		st.count--
-	}
-	if st.owner != nil {
-		st.owner.liveEntries.Add(-1)
+	if c := st.liveCount.Load(); c > 0 {
+		st.liveCount.Store(c - 1)
 	}
 }
 
@@ -676,10 +697,7 @@ func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool,
 	ent.isTombstone = isTombstone
 	st.bucketInsertLocked(slot, k)
 	st.fifoLinkTailLocked(slot)
-	st.count++
-	if st.owner != nil {
-		st.owner.liveEntries.Add(1)
-	}
+	st.liveCount.Store(st.liveCount.Load() + 1)
 	return ent, nil
 }
 
@@ -882,7 +900,7 @@ type claimStripe struct {
 	freeHead   uint32 // intrusive free list via slots[slot].nextBucket (NilSlot = empty)
 	fifoHead   uint32 // oldest entry slot (NilSlot = empty)
 	fifoTail   uint32 // newest entry slot (NilSlot = empty)
-	count      uint32
+	liveCount  atomic.Uint32
 	_          [40]byte // cache-line padding to prevent false sharing
 }
 
@@ -897,7 +915,6 @@ type claimStore struct {
 	stripes      [numAuxStripes]claimStripe
 	capacity     int
 	nextToken    atomic.Uint64
-	liveEntries  atomic.Int64
 	rejectedFull atomic.Uint64
 	closed       atomic.Bool
 }
@@ -971,9 +988,8 @@ func (s *claimStore) Close() error {
 		s.stripes[i].freeHead = NilSlot
 		s.stripes[i].fifoHead = NilSlot
 		s.stripes[i].fifoTail = NilSlot
-		s.stripes[i].count = 0
+		s.stripes[i].liveCount.Store(0)
 	}
-	s.liveEntries.Store(0)
 	err := munmapAnon(s.mmapRegion)
 	s.mmapRegion = nil
 	for i := range s.stripes {
@@ -1015,8 +1031,12 @@ func (s *claimStore) RejectedFull() uint64 {
 // Stats returns a point-in-time snapshot of claimStore occupancy, capacity, and
 // fail-closed rejection counts.
 func (s *claimStore) Stats() AuxStats {
+	var live int64
+	for i := range s.stripes {
+		live += int64(s.stripes[i].liveCount.Load())
+	}
 	return AuxStats{
-		LiveEntries:  s.liveEntries.Load(),
+		LiveEntries:  live,
 		Capacity:     int64(s.capacity),
 		RejectedFull: s.rejectedFull.Load(),
 	}
@@ -1134,11 +1154,8 @@ func (st *claimStripe) freeSlotLocked(slot uint32) {
 	st.fifoUnlinkLocked(slot)
 	*e = claimEntry{nextBucket: st.freeHead}
 	st.freeHead = slot
-	if st.count > 0 {
-		st.count--
-	}
-	if st.owner != nil {
-		st.owner.liveEntries.Add(-1)
+	if c := st.liveCount.Load(); c > 0 {
+		st.liveCount.Store(c - 1)
 	}
 }
 
@@ -1237,10 +1254,7 @@ func (st *claimStripe) tryPutLocked(k claimKey, token uint64, expiresAtMS int64,
 	ent.occupied = true
 	st.bucketInsertLocked(slot, k)
 	st.fifoLinkTailLocked(slot)
-	st.count++
-	if st.owner != nil {
-		st.owner.liveEntries.Add(1)
-	}
+	st.liveCount.Store(st.liveCount.Load() + 1)
 	return ent, nil
 }
 

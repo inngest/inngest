@@ -114,26 +114,28 @@ func (e *RunIndexEntry) IsLive() bool {
 type ReclaimFunc func(runID ulid.ULID, generation uint32, release func())
 
 type indexSprig struct {
-	mu         sync.RWMutex
-	owner      *RunIndex
-	entries    []RunIndexEntry // slice into RunIndex.mmapRegion
-	buckets    []uint32        // stores slotIdx+1 (0 = empty), backed by mmapRegion
-	tombPrev   []uint32        // intrusive FIFO tombstone prev (slotIdx+1, 0 = nil), backed by mmapRegion
-	tombNext   []uint32        // intrusive FIFO tombstone next (slotIdx+1, 0 = nil), backed by mmapRegion
-	syncMeta   []SlotSyncMeta  // parallel M2/M3 LSN metadata, backed by syncMetaMmap
-	bucketMask uint32
-	sprigBits  uint
-	bumpSlot   uint32
-	freeHead   uint32 // intrusive free list via entries[slot].NextSlot (NilSlot = empty)
-	tombHead   uint32 // oldest tombstone slot (NilSlot = empty)
-	tombTail   uint32 // newest tombstone slot (NilSlot = empty)
-	liveCount  uint32
-	tombCount  uint32
-	_          [64]byte // pad to exact 256B (4x64B cache lines) to prevent false sharing
+	mu               sync.RWMutex
+	owner            *RunIndex
+	entries          []RunIndexEntry // slice into RunIndex.mmapRegion
+	buckets          []uint32        // stores slotIdx+1 (0 = empty), backed by mmapRegion
+	tombPrev         []uint32        // intrusive FIFO tombstone prev (slotIdx+1, 0 = nil), backed by mmapRegion
+	tombNext         []uint32        // intrusive FIFO tombstone next (slotIdx+1, 0 = nil), backed by mmapRegion
+	syncMeta         []SlotSyncMeta  // parallel M2/M3 LSN metadata, backed by syncMetaMmap
+	bucketMask       uint32
+	sprigBits        uint
+	bumpSlot         uint32
+	freeHead         uint32 // intrusive free list via entries[slot].NextSlot (NilSlot = empty)
+	tombHead         uint32 // oldest tombstone slot (NilSlot = empty)
+	tombTail         uint32 // newest tombstone slot (NilSlot = empty)
+	liveCount        atomic.Uint32
+	tombCount        uint32
+	earlyTombEvicted atomic.Bool
+	_                [60]byte // pad to exact 256B (4x64B cache lines) to prevent false sharing
 }
 
-// Compile-time assertion: indexSprig MUST be an exact multiple of 64 bytes
-// to eliminate false sharing between adjacent sprigs.
+// Compile-time assertions: indexSprig MUST be exactly 256 bytes (4x64B cache
+// lines) to eliminate false sharing between adjacent sprigs.
+var _ [256]byte = [unsafe.Sizeof(indexSprig{})]byte{}
 var _ [0]byte = [unsafe.Sizeof(indexSprig{}) % 64]byte{}
 
 // RunIndex is an off-heap mmap-backed primary index partitioned across
@@ -152,7 +154,6 @@ type RunIndex struct {
 	sprigMask       uint64
 	sprigBits       uint
 	tombstoneTTLSec uint32
-	liveRuns        atomic.Int64
 	closed          atomic.Bool
 }
 
@@ -327,6 +328,7 @@ func (idx *RunIndex) Close() error {
 			sprigs[i].tombPrev = nil
 			sprigs[i].tombNext = nil
 			sprigs[i].syncMeta = nil
+			sprigs[i].liveCount.Store(0)
 		}
 		var firstErr error
 		if err := munmapAnon(idx.mmapRegion); err != nil && firstErr == nil {
@@ -370,9 +372,40 @@ func (idx *RunIndex) PreFault() {
 	}
 }
 
-// LiveRuns returns the exact count of currently live runs across all sprigs.
+// LiveRuns returns the count of currently live runs across all sprigs.
 func (idx *RunIndex) LiveRuns() int64 {
-	return idx.liveRuns.Load()
+	if idx.closed.Load() {
+		return 0
+	}
+	spPtr := idx.sprigs.Load()
+	if spPtr == nil {
+		return 0
+	}
+	sprigs := *spPtr
+	var total int64
+	for i := range sprigs {
+		total += int64(sprigs[i].liveCount.Load())
+	}
+	return total
+}
+
+// HadEarlyTombEviction reports (lock-free) whether the sprig owning runID has
+// ever evicted a within-TTL tombstone early due to index pressure.
+func (idx *RunIndex) HadEarlyTombEviction(runID ulid.ULID) bool {
+	if idx.closed.Load() {
+		return false
+	}
+	spPtr := idx.sprigs.Load()
+	if spPtr == nil {
+		return false
+	}
+	sprigs := *spPtr
+	si := int(xxhash.Sum64(runID[:]) & idx.sprigMask)
+	return sprigs[si].hadEarlyTombEviction()
+}
+
+func (sp *indexSprig) hadEarlyTombEviction() bool {
+	return sp.earlyTombEvicted.Load()
 }
 
 // NumSprigs returns the number of lock-striped sprigs.
@@ -583,7 +616,9 @@ func (sp *indexSprig) markTombstoneLocked(slot uint32, nowSec uint32) (oldHandle
 	e.PendingCount = 0
 	e.DeferCount = 0
 	gen = e.Generation
-	sp.liveCount--
+	if c := sp.liveCount.Load(); c > 0 {
+		sp.liveCount.Store(c - 1)
+	}
 	sp.pushTombstoneLocked(slot)
 	return oldHandle, gen
 }
@@ -716,6 +751,9 @@ func (sp *indexSprig) evictWithinTTLLocked(maxEvict int, fullScan bool) int {
 		}
 		cur = nextSlot
 	}
+	if reclaimed > 0 {
+		sp.earlyTombEvicted.Store(true)
+	}
 	return reclaimed
 }
 
@@ -800,7 +838,6 @@ func (idx *RunIndex) Delete(runID ulid.ULID, nowSec uint32) (oldHandle SlabHandl
 		return InvalidHandle, 0, false
 	}
 	oldHandle, gen = sp.markTombstoneLocked(slot, nowSec)
-	idx.liveRuns.Add(-1)
 	return oldHandle, gen, true
 }
 
