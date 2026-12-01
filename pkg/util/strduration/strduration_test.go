@@ -96,6 +96,21 @@ func TestStringDurationUnmarshalJSONNumber(t *testing.T) {
 			expected: Duration(9223372036854775807),
 		},
 		{
+			name:     "largest decimal duration",
+			input:    `9223372036854775807.0`,
+			expected: Duration(9223372036854775807),
+		},
+		{
+			name:     "smallest exponent duration",
+			input:    `-9.223372036854775808e18`,
+			expected: Duration(-9223372036854775808),
+		},
+		{
+			name:     "fractional nanoseconds truncate toward zero",
+			input:    `-1.99`,
+			expected: Duration(-1),
+		},
+		{
 			name:     "float nanoseconds",
 			input:    `1.5e9`,
 			expected: Duration(1500 * time.Millisecond),
@@ -140,7 +155,7 @@ func TestStringDurationUnmarshalJSONErrors(t *testing.T) {
 }
 
 func TestStringDurationUnmarshalJSONNumericOverflow(t *testing.T) {
-	for _, input := range []string{`9223372036854775808`, `-9223372036854775809`, `1e20`} {
+	for _, input := range []string{`9223372036854775808`, `-9223372036854775809`, `1e20`, `-9223372036854775809.0`, `9.2233720368547758071e18`, `-9223372036854775808.1`} {
 		t.Run(input, func(t *testing.T) {
 			sd := Duration(123)
 			require.Error(t, json.Unmarshal([]byte(input), &sd))

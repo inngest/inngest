@@ -3,6 +3,8 @@ package strduration
 import (
 	"encoding/json"
 	"errors"
+	"math"
+	"math/big"
 	"strings"
 	"time"
 
@@ -37,14 +39,19 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 			return nil
 		}
 
-		var n float64
-		if err := json.Unmarshal(b, &n); err != nil {
+		// Keep enough precision for all decimal digits and the int64 bounds.
+		// A float64 can round an out-of-range number back into range.
+		n, _, err := big.ParseFloat(string(b), 10, 64+4*uint(len(b)), big.ToZero)
+		if err != nil {
 			return err
 		}
-		if n < -1<<63 || n >= 1<<63 {
+		min := new(big.Float).SetInt64(math.MinInt64)
+		max := new(big.Float).SetInt64(math.MaxInt64)
+		if n.Cmp(min) < 0 || n.Cmp(max) > 0 {
 			return errors.New("numeric duration is outside the int64 nanosecond range")
 		}
-		*d = Duration(n)
+		nanoseconds, _ := n.Int64()
+		*d = Duration(nanoseconds)
 		return nil
 	}
 
