@@ -1468,6 +1468,131 @@ func (s *auxSpillStore) LookupIdem(key [16]byte, nowMS int64) (spilledIdemEntry,
 	return spilledIdemEntry{}, false, nil
 }
 
+// BatchHasIdem reports which keys in keys currently have an unexpired entry
+// (live or tombstone) in any spilled idempotency segment. Keys are sorted and
+// each matching 4 KiB data page is read and CRC32C-verified at most once per
+// segment, avoiding per-key random I/O during crash recovery.
+func (s *auxSpillStore) BatchHasIdem(keys []idemKey, nowMS int64) ([]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, ErrAuxSpillClosed
+	}
+	var segs []*auxSpillSegment
+	for _, seg := range s.idemSegs {
+		if seg.maxExpiresAtMS <= nowMS {
+			continue
+		}
+		seg.readers.Add(1)
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		s.mu.RUnlock()
+		return make([]bool, len(keys)), nil
+	}
+	s.opWG.Add(1)
+	s.mu.RUnlock()
+
+	defer func() {
+		for _, seg := range segs {
+			seg.unpin()
+		}
+		s.opWG.Done()
+	}()
+
+	found := make([]bool, len(keys))
+
+	type candidate struct {
+		key idemKey
+		idx int
+	}
+	var cands []candidate
+	for i, k := range keys {
+		for _, seg := range segs {
+			if seg.bloom.MayContain(k) && len(seg.fenceKeys) > 0 && bytes.Compare(k[:], seg.fenceKeys[0][:]) >= 0 {
+				cands = append(cands, candidate{key: k, idx: i})
+				break
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return found, nil
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		return bytes.Compare(cands[i].key[:], cands[j].key[:]) < 0
+	})
+
+	decided := make([]bool, len(keys))
+	buf := auxSpillPagePool.Get().(*[auxSpillPageSize]byte)
+	defer auxSpillPagePool.Put(buf)
+
+	for _, seg := range segs {
+		if len(seg.fenceKeys) == 0 {
+			continue
+		}
+		cachedPage := -1
+		cachedCount := 0
+		for _, c := range cands {
+			if decided[c.idx] {
+				continue
+			}
+			if !seg.bloom.MayContain(c.key) {
+				continue
+			}
+			pageIdx, ok := seg.locatePage(c.key)
+			if !ok {
+				continue
+			}
+			if pageIdx != cachedPage {
+				off := int64(1+pageIdx) * auxSpillPageSize
+				s.diskReads.Add(1)
+				n, err := seg.file.Pread(buf[:], off)
+				if err != nil {
+					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+						return nil, fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+					}
+					return nil, fmt.Errorf("statestore/engine: pread aux spill %s page %d: %w", seg.name, pageIdx, err)
+				}
+				if n != auxSpillPageSize {
+					return nil, fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+				}
+				if err := checkAuxSpillPage(buf[:], seg.name, pageIdx); err != nil {
+					return nil, err
+				}
+				cachedPage = pageIdx
+				cachedCount = seg.entriesInPage(pageIdx)
+			}
+
+			lo, hi := 0, cachedCount
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				eOff := mid * auxSpillEntrySize
+				cmp := bytes.Compare(buf[eOff:eOff+16], c.key[:])
+				if cmp == 0 {
+					ent := decodeIdemEntry(buf[eOff : eOff+auxSpillEntrySize])
+					decided[c.idx] = true
+					if ent.ExpiresAtMS > nowMS {
+						found[c.idx] = true
+					}
+					break
+				}
+				if cmp < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+		}
+	}
+
+	return found, nil
+}
+
 // LookupClaim searches spilled finalization-claim segments newest-to-oldest
 // using per-segment Bloom filters and sparse 4 KiB fence indexes. If the newest
 // matching entry has IsReleased == true (or is expired), the claim is treated

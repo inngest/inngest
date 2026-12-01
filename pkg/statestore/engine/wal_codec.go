@@ -2034,7 +2034,6 @@ type coldRecoveredIdem struct {
 	RunID       ulid.ULID
 	KeyDigest   idemKey
 	ExpiresAtMS int64
-	ColdGen     uint32 // non-zero if from recoverFromCold; 0 if from WAL RecCreateRun
 }
 
 func (e *Engine) recoverFromDisk() error {
@@ -2049,16 +2048,18 @@ func (e *Engine) recoverFromDisk() error {
 		}
 	}
 	if e.wal != nil {
-		if err := e.replayFromWAL(coldFlushedLSN, coldRecoveredTombGen, &coldIdems); err != nil {
+		if err := e.replayFromWAL(coldFlushedLSN, coldRecoveredTombGen); err != nil {
 			return fmt.Errorf("engine: wal replay: %w", err)
 		}
 	}
 
 	// Restore cold-recovered idempotency keys AFTER replayFromWAL so a key
 	// tombstoned or reused by a newer WAL record is never shadowed or blocked
-	// during WAL replay (Finding #3).
+	// during WAL replay.
 	if len(coldIdems) > 0 {
 		realNowMS := e.clock.NowMS()
+		pending := make([]coldRecoveredIdem, 0, len(coldIdems))
+		seen := make(map[idemKey]struct{}, len(coldIdems))
 		for _, ci := range coldIdems {
 			if ci.ExpiresAtMS <= realNowMS {
 				continue
@@ -2067,45 +2068,42 @@ func (e *Engine) recoverFromDisk() error {
 			if !found || !ent.IsLive() {
 				continue
 			}
+			if _, dup := seen[ci.KeyDigest]; dup {
+				continue
+			}
 			// Skip if already present (tombstoned or reused) in hot idemStore.
 			st := e.idem.stripeForKey(ci.KeyDigest)
 			st.mu.Lock()
 			alreadyHot := st.getActiveLocked(ci.KeyDigest, realNowMS) != nil
 			st.mu.Unlock()
+			seen[ci.KeyDigest] = struct{}{}
 			if alreadyHot {
 				continue
 			}
-			// If ci came from WAL (ColdGen == 0) or the run's generation changed
-			// during WAL replay (e.g. Delete + Create/Migrate reusing RunID), the
-			// key may have been tombstoned or superseded and spilled to auxSpill.
-			// When the run is still the exact unmodified cold generation, a spilled
-			// entry can only map to this same live run, so we avoid O(N) startup
-			// spill page reads unless hot idemStore is full (where checking auxSpill
-			// prevents re-spilling already-spilled keys).
-			verifySpill := ci.ColdGen == 0 || ent.Generation != ci.ColdGen
-			if verifySpill && e.auxSpill != nil && e.auxSpill.MayContainIdem(ci.KeyDigest, realNowMS) {
-				_, foundSpill, err := e.auxSpill.LookupIdem(ci.KeyDigest, realNowMS)
-				if err != nil {
-					return fmt.Errorf("engine: cold idem recovery aux spill lookup: %w", err)
-				}
-				if foundSpill {
-					continue
-				}
+			pending = append(pending, ci)
+		}
+
+		// Probe auxSpill once in sorted page-cached order so keys already
+		// durable in auxSpill (live or tombstoned) are neither re-inserted
+		// into hot RAM nor re-spilled on restart.
+		var inSpill []bool
+		if e.auxSpill != nil && len(pending) > 0 {
+			keys := make([]idemKey, len(pending))
+			for i, ci := range pending {
+				keys[i] = ci.KeyDigest
 			}
-			err := e.idem.restoreKeyWithLSN(ci.KeyDigest, ci.RunID, false, ci.ExpiresAtMS, 0, realNowMS)
-			if errors.Is(err, ErrIdemFull) && e.auxSpill != nil {
-				if !verifySpill && e.auxSpill.MayContainIdem(ci.KeyDigest, realNowMS) {
-					_, foundSpill, lErr := e.auxSpill.LookupIdem(ci.KeyDigest, realNowMS)
-					if lErr != nil {
-						return fmt.Errorf("engine: cold idem recovery aux spill lookup: %w", lErr)
-					}
-					if foundSpill {
-						continue
-					}
-				}
-				err = e.restoreIdemWithSpill(ci.KeyDigest, ci.RunID, false, ci.ExpiresAtMS, 0, realNowMS)
-			}
+			var err error
+			inSpill, err = e.auxSpill.BatchHasIdem(keys, realNowMS)
 			if err != nil {
+				return fmt.Errorf("engine: cold idem recovery aux spill lookup: %w", err)
+			}
+		}
+
+		for i, ci := range pending {
+			if i < len(inSpill) && inSpill[i] {
+				continue
+			}
+			if err := e.restoreIdemWithSpill(ci.KeyDigest, ci.RunID, false, ci.ExpiresAtMS, 0, realNowMS); err != nil {
 				return fmt.Errorf("engine: cold idem recovery restore: %w", err)
 			}
 		}
@@ -2232,7 +2230,6 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, map[ulid.ULID]uint32, 
 					RunID:       rr.RunID,
 					KeyDigest:   sum.idemKey,
 					ExpiresAtMS: expMS,
-					ColdGen:     gen,
 				})
 			}
 			continue
@@ -2244,7 +2241,6 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, map[ulid.ULID]uint32, 
 				RunID:       rr.RunID,
 				KeyDigest:   idemKeyForRun(cm.AccountID, cm.FunctionID, rr.RunID, idemKeyStr),
 				ExpiresAtMS: expMS,
-				ColdGen:     gen,
 			})
 		}
 		if cm.HdrFlags&hdrFlagHasLiveImplicitIdem != 0 {
@@ -2252,7 +2248,6 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, map[ulid.ULID]uint32, 
 				RunID:       rr.RunID,
 				KeyDigest:   implicitIdemKey(cm.AccountID, cm.FunctionID, rr.RunID),
 				ExpiresAtMS: expMS,
-				ColdGen:     gen,
 			})
 		}
 		for _, pk := range prevKeys {
@@ -2261,7 +2256,6 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, map[ulid.ULID]uint32, 
 					RunID:       rr.RunID,
 					KeyDigest:   explicitIdemKey(cm.AccountID, pk),
 					ExpiresAtMS: expMS,
-					ColdGen:     gen,
 				})
 			}
 		}
@@ -2298,7 +2292,6 @@ type claimReleaseKey struct {
 func (e *Engine) replayFromWAL(
 	coldFlushedLSN map[ulid.ULID]uint64,
 	coldRecoveredTombGen map[ulid.ULID]uint32,
-	coldIdems *[]coldRecoveredIdem,
 ) error {
 	e.replaying = true
 	defer func() {
@@ -2412,15 +2405,8 @@ func (e *Engine) replayFromWAL(
 				dec.State.Metadata.Config.Idempotency,
 			)
 			if fLSN, ok := coldFlushedLSN[runID]; ok && rec.LSN <= fLSN {
-				// Already reflected in cold snapshot; defer idempotency key restoration
-				// until after replayFromWAL completes.
-				if realNowMS < expiresAtMS && coldIdems != nil {
-					*coldIdems = append(*coldIdems, coldRecoveredIdem{
-						RunID:       runID,
-						KeyDigest:   ik,
-						ExpiresAtMS: expiresAtMS,
-					})
-				}
+				// Already reflected in the cold snapshot; recoverFromCold
+				// already collected every live idempotency key for this run.
 				return nil
 			}
 			// Skip pre-delete WAL RecCreateRun ONLY when a recovered cold

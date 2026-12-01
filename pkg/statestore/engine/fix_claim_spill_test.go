@@ -274,9 +274,9 @@ func TestFixConcurrentClaimReleaseDuringSpill(t *testing.T) {
 	stuck("after crash")
 }
 
-// TestFixSpilledClaimReleasePinsWALUntilOverrideDurable verifies Race A:
-// when Release on an already-spilled claim has written RecReleaseFinalization
-// to the WAL and is parked before persisting IsReleased:true to auxSpill,
+// TestFixSpilledClaimReleasePinsWALUntilOverrideDurable verifies that when
+// Release on an already-spilled claim has written RecReleaseFinalization to
+// the WAL and is parked before persisting IsReleased:true to auxSpill,
 // CheckpointLSN / ReclaimWAL must NOT advance past that release LSN, so a
 // hard crash before SpillClaims completes still replays the release and frees
 // the claim.
@@ -285,7 +285,7 @@ func TestFixSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 	h.mustOpen()
 	md := statev2.Metadata{
 		ID:     h.newRunID(),
-		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "race-a-claim"}),
+		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "spilled-release-claim"}),
 	}
 	cl, err := h.eng.ClaimFinalization(h.ctx, md)
 	if err != nil || !cl.Claimed() {
@@ -298,9 +298,10 @@ func TestFixSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 
 	beforeReleaseLSN := h.eng.wal.LastLSN()
 
-	// Lock-step Release past hot-lookup (step 1) and auxSpill LookupClaim
-	// (step 2) so it parks deterministically at step 5 (auxSpillMu.Lock right
-	// AFTER stageWAL + addPendingClaimRelease + waitWAL, BEFORE SpillClaims).
+	// Lock-step Release past the hot lookup and auxSpill LookupClaim so it
+	// parks at auxSpillMu.Lock right after staging RecReleaseFinalization,
+	// registering the pending release LSN, and waiting for WAL durability,
+	// before SpillClaims runs.
 	h.eng.walCkptMu.Lock()
 	relDone := make(chan error, 1)
 	go func() {
@@ -308,18 +309,18 @@ func TestFixSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 	}()
 	waitForBlockedGoroutine(t, "ClaimFinalization", "(*RWMutex).RLock")
 
-	// Advance past step 1 (hot claimStore lookup) to step 2 (auxSpill LookupClaim).
+	// Advance past the hot claimStore lookup to the auxSpill LookupClaim lock.
 	h.eng.auxSpillMu.Lock()
 	h.eng.walCkptMu.Unlock()
 	waitForBlockedGoroutine(t, "ClaimFinalization", "(*Mutex).Lock")
 
-	// Advance past step 2 (LookupClaim) to step 3 (walCkptMu.RLock before stageWAL).
+	// Advance past LookupClaim to walCkptMu.RLock before staging the WAL release.
 	h.eng.walCkptMu.Lock()
 	h.eng.auxSpillMu.Unlock()
 	waitForBlockedGoroutine(t, "ClaimFinalization", "(*RWMutex).RLock")
 
-	// Advance past step 3 (stageWAL + addPendingClaimRelease) and step 4 (waitWAL)
-	// to step 5 (auxSpillMu.Lock before SpillClaims).
+	// Advance past stageWAL + addPendingClaimRelease + waitWAL to auxSpillMu.Lock
+	// right before SpillClaims.
 	h.eng.auxSpillMu.Lock()
 	h.eng.walCkptMu.Unlock()
 	waitForBlockedGoroutine(t, "ClaimFinalization", "(*Mutex).Lock")
@@ -330,7 +331,7 @@ func TestFixSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 		t.Fatalf("expected RecReleaseFinalization LSN > %d, got %d", beforeReleaseLSN, releaseLSN)
 	}
 
-	// Step 3: seal the WAL segment containing RecReleaseFinalization and verify
+	// Seal the WAL segment containing RecReleaseFinalization and verify
 	// CheckpointLSN remains pinned at releaseLSN so WAL reclaim cannot drop it.
 	h.sealWAL()
 	if err := h.eng.wal.SealActiveSegment(); err != nil {
@@ -351,7 +352,7 @@ func TestFixSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 		t.Fatalf("wal.Reclaim: %v", err)
 	}
 
-	// Step 4: hard crash BEFORE SpillClaims(IsReleased:true) ever runs.
+	// Hard crash BEFORE SpillClaims(IsReleased:true) ever runs.
 	old := h.eng
 	h.pclk.Kill()
 	h.walFS.Crash(sim.PowerLossDropAll)
@@ -374,19 +375,19 @@ func TestFixSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 	old.AbandonAfterCrash()
 }
 
-// TestFixClaimReacquireAndReleaseDuringS2Override verifies Race B:
-// while the S2 IsReleased:true override write for T1 is parked in flight,
-// ClaimFinalization #2 (T2) -> Release(T2) -> ClaimFinalization #3 (T3) must
-// all succeed live without exposing S1's un-overridden T1 on disk, and once S2
-// completes any released slot must be cleaned up cleanly.
-func TestFixClaimReacquireAndReleaseDuringS2Override(t *testing.T) {
+// TestFixClaimReacquireAndReleaseDuringOverrideWrite verifies that while an
+// IsReleased:true override write for a claim released during spill is parked
+// in flight, repeated ClaimFinalization and Release calls on the same key all
+// succeed live without exposing the stale spilled claim on disk, and once the
+// override write completes the pinned released slot is freed cleanly.
+func TestFixClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
 	h := newReplayDiffHarness(t, 9205, false, true)
 	pfs := &parkFS{FileStore: h.spillFS}
 	h.spill = pfs
 	h.mustOpen()
 	md := statev2.Metadata{
 		ID:     h.newRunID(),
-		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "race-b-claim"}),
+		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "override-reacquire-claim"}),
 	}
 	cl1, err := h.eng.ClaimFinalization(h.ctx, md)
 	if err != nil || !cl1.Claimed() {
@@ -394,7 +395,7 @@ func TestFixClaimReacquireAndReleaseDuringS2Override(t *testing.T) {
 	}
 	h.clock.Advance(2 * time.Millisecond)
 
-	// Park S1 (snapshot of T1).
+	// Park the initial claim spill write containing the first token.
 	pfs.arm(auxSpillClaimPrefix)
 	spillDone := make(chan error, 1)
 	go func() {
@@ -404,50 +405,51 @@ func TestFixClaimReacquireAndReleaseDuringS2Override(t *testing.T) {
 	select {
 	case <-pfs.parked:
 	case err := <-spillDone:
-		t.Fatalf("SpillAux finished without S1 write: %v", err)
+		t.Fatalf("SpillAux finished without initial spill write: %v", err)
 	}
 
-	// Release T1 while S1 is in flight -> triggers S2 releasedOverrides write.
+	// Release the first token while the initial spill is in flight so
+	// SpillAux must write a follow-up IsReleased:true override segment.
 	if err := cl1.Release(h.ctx); err != nil {
-		t.Fatalf("Release #1 during S1: %v", err)
+		t.Fatalf("Release #1 during initial spill: %v", err)
 	}
-	s1Resume := pfs.resume
-	pfs.arm(auxSpillClaimPrefix) // park S2
-	close(s1Resume)
+	firstSpillResume := pfs.resume
+	pfs.arm(auxSpillClaimPrefix) // park the IsReleased:true override write
+	close(firstSpillResume)
 	select {
 	case <-pfs.parked:
 	case err := <-spillDone:
-		t.Fatalf("SpillAux finished without S2 write: %v", err)
+		t.Fatalf("SpillAux finished without override write: %v", err)
 	}
 
-	// S2 is now parked in flight while S1's T1 is already visible in auxSpill.
-	// Claim #2 -> Release #2 -> Claim #3 -> Release #3 must all stay shielded
-	// by overridePending in hot claimStore.
+	// The override write is now parked in flight while the initial spilled
+	// token is already visible in auxSpill. Repeated re-acquire/release cycles
+	// must stay shielded by overridePending in hot claimStore.
 	cl2, err := h.eng.ClaimFinalization(h.ctx, md)
 	if err != nil || !cl2.Claimed() {
-		t.Fatalf("ClaimFinalization #2 during S2 = (%v, %v), want claimed", cl2.Claimed(), err)
+		t.Fatalf("ClaimFinalization #2 during override write = (%v, %v), want claimed", cl2.Claimed(), err)
 	}
 	if err := cl2.Release(h.ctx); err != nil {
-		t.Fatalf("Release #2 during S2: %v", err)
+		t.Fatalf("Release #2 during override write: %v", err)
 	}
 	cl3, err := h.eng.ClaimFinalization(h.ctx, md)
 	if err != nil || !cl3.Claimed() {
-		t.Fatalf("ClaimFinalization #3 during S2 = (%v, %v), want claimed (must not see stale S1 T1)", cl3.Claimed(), err)
+		t.Fatalf("ClaimFinalization #3 during override write = (%v, %v), want claimed (must not see stale spilled token)", cl3.Claimed(), err)
 	}
 	if err := cl3.Release(h.ctx); err != nil {
-		t.Fatalf("Release #3 during S2: %v", err)
+		t.Fatalf("Release #3 during override write: %v", err)
 	}
 
-	// Let S2 finish; it must free the pinned released slot cleanly.
+	// Let the override write finish; it must free the pinned released slot cleanly.
 	close(pfs.resume)
 	if err := <-spillDone; err != nil {
 		t.Fatalf("SpillAux: %v", err)
 	}
 	if got := h.eng.claims.LiveCount(); got != 0 {
-		t.Fatalf("hot claimStore LiveCount after S2 = %d, want 0", got)
+		t.Fatalf("hot claimStore LiveCount after override write = %d, want 0", got)
 	}
 
-	h.mustClaim(md, "after S2")
+	h.mustClaim(md, "after override write")
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
 	h.mustClaim(md, "after crash")

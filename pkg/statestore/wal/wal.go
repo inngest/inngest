@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
@@ -399,19 +400,16 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		return fmt.Errorf("statestore/wal: stat %s: %w", sf.name, err)
 	}
 
-	if sf.id >= w.nextSegID {
-		w.nextSegID = sf.id + 1
-	}
-
 	hdr, headerValid := readSegmentHeader(f, sf.id, size)
 	if !headerValid {
 		// A trailing segment after a prior segment with no valid batch is an
-		// orphan left by a crash mid-rotation. The very first segment (id == 1)
-		// with size <= SegmentHeaderSize and no prior segment is a crash during
-		// initial creation. Any sole remaining segment with id > 1 holds
-		// BaseLSN and per-shard LastTerm floors after Reclaim and must fail closed.
+		// orphan left by a crash mid-rotation. A sole zero-byte segment or a
+		// partial first segment (id == 1, size <= SegmentHeaderSize) is a crash
+		// or ENOSPC during initial creation. Any sole remaining segment with
+		// id > 1 and non-zero size holds BaseLSN and per-shard LastTerm floors
+		// after Reclaim and must fail closed.
 		orphan := (hasPriorSegment && isLast && (size <= SegmentHeaderSize || !hasValidBatchAfter(f, sf.id, SegmentHeaderSize, size, w.durableLSN))) ||
-			(!hasPriorSegment && isLast && sf.id == 1 && size <= SegmentHeaderSize)
+			(!hasPriorSegment && isLast && (size == 0 || (sf.id == 1 && size <= SegmentHeaderSize)))
 		_ = f.Close()
 		if orphan {
 			if rmErr := w.fs.Remove(sf.name); rmErr != nil {
@@ -423,6 +421,10 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 			return nil
 		}
 		return fmt.Errorf("%w: %s invalid header (size=%d)", ErrCorruptSegment, sf.name, size)
+	}
+
+	if sf.id >= w.nextSegID {
+		w.nextSegID = sf.id + 1
 	}
 
 	// Preserve monotonic LSN floor across restarts even if all prior segments
@@ -438,7 +440,12 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 	}
 
 	// Fast path: check for a valid trailing SegmentTrailer + SegmentFooter.
-	if footer, footerOff, ok := readSealedFooter(f, sf.id, hdr.CRC32C, dataOff, size); ok {
+	footer, footerOff, sealedOK, sealErr := readSealedFooter(f, sf.id, hdr.CRC32C, dataOff, size, isLast)
+	if sealErr != nil {
+		_ = f.Close()
+		return fmt.Errorf("%s: %w", sf.name, sealErr)
+	}
+	if sealedOK {
 		_ = f.Close()
 		if footer.MinLSN <= w.durableLSN {
 			return fmt.Errorf("%w: %s non-monotonic LSN %d <= %d", ErrCorruptSegment, sf.name, footer.MinLSN, w.durableLSN)
@@ -692,67 +699,74 @@ func readSegmentHeader(f sys.File, segID uint64, size int64) (segmentHeader, boo
 }
 
 // readSealedFooter reads the footer of a sealed segment and returns it with
-// its offset.  It returns false when the segment is not sealed.  The footer
-// CRC must use the segment's header CRC as salt, the first span must start at
-// dataOff with a batch frame ending at or before the footer, and the last batch
-// frame must verify its full CRC32C/payload and end exactly where the footer
-// starts.  Without these checks, a record payload that ends with footer and
-// trailer bytes makes Open treat an active segment as sealed.
-func readSealedFooter(f sys.File, segID uint64, salt uint32, dataOff, size int64) (segmentFooter, int64, bool) {
+// its offset. It returns (zero, 0, false, nil) when the segment is not sealed
+// so recovery falls through to the unsealed sequential scan. The footer CRC
+// must use the segment's header CRC as salt, the first batch must start at
+// dataOff and end at or before the footer, and the last batch header must end
+// exactly where the footer starts. When verifyLastBatch is true (the trailing
+// segment), the last batch payload is verified and corruption returns an
+// ErrCorruptSegment instead of falling through to unsealed tail truncation.
+// Non-last sealed segments skip payload decompression on Open so bit-rot in
+// already-checkpointed history does not block startup or reclamation while
+// Replay still verifies every batch CRC.
+func readSealedFooter(f sys.File, segID uint64, salt uint32, dataOff, size int64, verifyLastBatch bool) (segmentFooter, int64, bool, error) {
 	if size < dataOff+BatchHeaderSize+footerHeaderSize+SegmentTrailerSize {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	var trBuf [SegmentTrailerSize]byte
 	if _, err := readFullAt(f, trBuf[:], size-SegmentTrailerSize); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	tr, err := decodeSegmentTrailer(trBuf[:])
 	if err != nil ||
 		tr.FooterLen < footerHeaderSize ||
 		tr.FooterOff > uint64(size-SegmentTrailerSize) ||
 		uint64(tr.FooterLen) != uint64(size-SegmentTrailerSize)-tr.FooterOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	footerOff := int64(tr.FooterOff)
 	footerBuf := make([]byte, tr.FooterLen)
 	if _, err := readFullAt(f, footerBuf, footerOff); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	footer, err := decodeSegmentFooter(salt, dataOff, footerBuf, trBuf[:], tr)
 	if err != nil || footer.FirstBatchOff != dataOff || footer.LastBatchOff < dataOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	var firstHdrRaw [BatchHeaderSize]byte
 	if _, err := readFullAt(f, firstHdrRaw[:], dataOff); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	firstHdr, err := decodeBatchHeader(firstHdrRaw[:])
 	if err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	firstEnd := dataOff + BatchHeaderSize + int64(firstHdr.CompressedLen)
 	if firstEnd < dataOff || firstEnd > footerOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	var bhdrRaw [BatchHeaderSize]byte
 	if _, err := readFullAt(f, bhdrRaw[:], footer.LastBatchOff); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	bhdr, err := decodeBatchHeader(bhdrRaw[:])
 	if err != nil ||
 		bhdr.LastLSN != footer.MaxLSN ||
 		footer.LastBatchOff+BatchHeaderSize+int64(bhdr.CompressedLen) != footerOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
+	}
+	if !verifyLastBatch {
+		return footer, footerOff, true, nil
 	}
 	payload := make([]byte, bhdr.CompressedLen)
 	if _, err := readFullAt(f, payload, footer.LastBatchOff+BatchHeaderSize); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, fmt.Errorf("%w: sealed segment last batch corrupt", ErrCorruptSegment)
 	}
 	recs, err := decodeBatchPayload(segID, bhdrRaw[:], bhdr, payload)
 	if err != nil || len(recs) == 0 || recs[len(recs)-1].LSN != footer.MaxLSN {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, fmt.Errorf("%w: sealed segment last batch corrupt", ErrCorruptSegment)
 	}
-	return footer, footerOff, true
+	return footer, footerOff, true, nil
 }
 
 // redirtyFileRange reads [0 .. endOff) from f and writes it back in bounded
@@ -1514,12 +1528,22 @@ func (w *WAL) shardStatesLocked() []ShardState {
 	return states
 }
 
-func (w *WAL) nextSealNonce() uint64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		return binary.LittleEndian.Uint64(b[:])
+func (w *WAL) nextSealNonce(segID uint64, createdSec int64, baseLSN uint64, numStates int) uint64 {
+	if _, isReal := w.clock.(*sys.RealClock); isReal {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			return binary.LittleEndian.Uint64(b[:])
+		}
+		return uint64(w.clock.Now().UnixNano())
 	}
-	return uint64(w.clock.Now().UnixNano())
+	// Derive a deterministic salt under simulated clocks so same-seed runs
+	// produce byte-identical segment files on disk.
+	var buf [32]byte
+	binary.LittleEndian.PutUint64(buf[0:8], segID)
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(createdSec))
+	binary.LittleEndian.PutUint64(buf[16:24], baseLSN)
+	binary.LittleEndian.PutUint64(buf[24:32], uint64(numStates))
+	return xxhash.Sum64(buf[:])
 }
 
 func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, states []ShardState) (*segmentMeta, error) {
@@ -1537,7 +1561,7 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, 
 		SegmentID:  segID,
 		CreatedSec: createdSec,
 		BaseLSN:    baseLSN,
-		SealNonce:  w.nextSealNonce(),
+		SealNonce:  w.nextSealNonce(segID, createdSec, baseLSN, len(states)),
 		States:     states,
 	})
 	if n, wErr := f.Pwrite(hdr, 0); wErr != nil || n != len(hdr) {

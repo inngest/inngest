@@ -1196,35 +1196,54 @@ func (e *Engine) flushRunWithOpts(
 }
 
 const (
-	// coldFlushBatchMaxRuns and coldFlushBatchMaxBytes cap the number of hot
-	// runs and serialized bytes staged in memory for a single flush wave
-	// (amortizing one e.wal.Flush() per wave).
-	coldFlushBatchMaxRuns  = 1024
-	coldFlushBatchMaxBytes = 16 << 20
+	// coldFlushChunkMaxPages caps each staged batch to 256 4 KiB pages (1 MiB),
+	// matching cold.Store.WriteRunsBatch's internal 1 MiB coalescing window 1:1.
+	// Staging only one 1 MiB chunk at a time ensures every run stays in
+	// TierFlushing for at most one cold Fdatasync, keeps peak staging heap to
+	// ~1 MiB, and emits zero extra cold Fdatasyncs.
+	coldFlushChunkMaxPages = 256
 
-	// coldWriteSubChunkMaxRuns and coldWriteSubChunkMaxBytes bound each cold
-	// WriteRunsBatch call within a wave so cold.writeMu and TierFlushing are
-	// released every <= 2 MiB (1-2 Fdatasyncs; 256 4 KiB runs = 1 MiB matches
-	// cold.WriteRunsBatch's internal 1 MiB coalescing window with zero extra
-	// Fdatasyncs) instead of stalling concurrent Delete, SaveStep, tombstone
-	// flushes, and DefragStep across an entire 16 MiB wave.
-	coldWriteSubChunkMaxRuns  = 256
-	coldWriteSubChunkMaxBytes = 2 << 20
+	// coldStepFrameOverhead matches cold's per-step framing:
+	// [IDLen:2][DataLen:4][CRC32C:4].
+	coldStepFrameOverhead = 2 + 4 + 4
 )
 
-func estColdRunBytes(d *cold.ColdRunData) int {
-	n := len(d.MetaBytes) + len(d.DeferBytes) + len(d.StepInBytes) + len(d.EventsBytes)
-	for _, st := range d.Steps {
-		n += len(st.ID) + len(st.Data) + 32
+// estColdRunPages returns the exact 4 KiB page count occupied by d as a
+// Layout 1 normal run in cold.Store, or coldFlushChunkMaxPages for oversized
+// runs that use Layout 2 (Manifest + Jumbo blocks) so they flush promptly.
+func estColdRunPages(d *cold.ColdRunData) int {
+	total := cold.RecordHeaderSize + cold.NeedleHeaderSize +
+		len(d.MetaBytes) +
+		len(d.DeferBytes) +
+		len(d.StepInBytes) +
+		len(d.EventsBytes) +
+		4 // stack count
+	for _, id := range d.StackIDs {
+		total += 2 + len(id)
 	}
-	return n
+	for _, st := range d.Steps {
+		fsize := coldStepFrameOverhead + len(st.ID) + len(st.Data)
+		if len(st.Data) > cold.NormalRunMaxBytes || fsize > cold.NormalRunMaxBytes {
+			return coldFlushChunkMaxPages
+		}
+		total += cold.StepDirEntrySize + fsize
+	}
+	if total > cold.NormalRunMaxBytes {
+		return coldFlushChunkMaxPages
+	}
+	pages := (total + cold.PageSize - 1) / cold.PageSize
+	if pages < 1 {
+		pages = 1
+	}
+	return pages
 }
 
-// flushRunsBatch flushes candidate runs in bounded coalesced waves (up to
-// coldFlushBatchMaxRuns runs or coldFlushBatchMaxBytes serialized bytes per
-// WAL flush, split into <= 2 MiB cold WriteRunsBatch sub-chunks). When
-// stopUnderBytes > 0, flushing stops as soon as allocated slab DRAM drops to
-// or below stopUnderBytes.
+// flushRunsBatch flushes candidate runs in 1 MiB (256-page) page-rounded
+// chunks matching cold.Store.WriteRunsBatch's coalescing buffer. Only one
+// chunk is staged in TierFlushing at a time, and WAL flushes are amortized
+// across all chunks in the pass whenever no concurrent WAL append overtakes
+// walDurable. When stopUnderBytes > 0, flushing stops as soon as allocated
+// slab DRAM drops to or below stopUnderBytes.
 func (e *Engine) flushRunsBatch(
 	candidates []ulid.ULID,
 	checkAge bool,
@@ -1232,17 +1251,20 @@ func (e *Engine) flushRunsBatch(
 	stopUnderBytes int64,
 ) (int, error) {
 	type stagedItem struct {
-		runID    ulid.ULID
-		hint     uint32
-		gen      uint32
-		estBytes int
-		data     *cold.ColdRunData
+		runID ulid.ULID
+		hint  uint32
+		gen   uint32
 	}
 
-	batch := make([]stagedItem, 0, min(len(candidates), coldFlushBatchMaxRuns))
-	datas := make([]*cold.ColdRunData, 0, min(len(candidates), coldFlushBatchMaxRuns))
-	batchBytes := 0
+	batch := make([]stagedItem, 0, min(len(candidates), coldFlushChunkMaxPages))
+	datas := make([]*cold.ColdRunData, 0, min(len(candidates), coldFlushChunkMaxPages))
+	batchPages := 0
 	flushed := 0
+	var walDurable uint64
+	if e.wal != nil {
+		walDurable = e.wal.DurableLSN()
+	}
+	chunkNeedsWALFlush := false
 	// runs with a cold base flush one at a time through AppendDelta, which
 	// has no batch form.  they flush after the hot runs, so they do not split
 	// the hot batches into more Fdatasyncs.
@@ -1291,50 +1313,33 @@ func (e *Engine) flushRunsBatch(
 			clear(datas)
 			batch = batch[:0]
 			datas = datas[:0]
-			batchBytes = 0
+			batchPages = 0
+			chunkNeedsWALFlush = false
 		}()
 
-		if e.wal != nil {
+		if chunkNeedsWALFlush && e.wal != nil {
 			if err := e.wal.Flush(); err != nil {
 				if cErr := commitRange(batch, nil); cErr != nil {
 					return cErr
 				}
 				return err
 			}
+			walDurable = e.wal.DurableLSN()
 		}
 
-		for start := 0; start < len(batch); {
-			end := start
-			subBytes := 0
-			for end < len(batch) {
-				if end > start && (end-start >= coldWriteSubChunkMaxRuns || subBytes+batch[end].estBytes > coldWriteSubChunkMaxBytes) {
-					break
-				}
-				subBytes += batch[end].estBytes
-				end++
-			}
-			locs, writeErr := e.cold.WriteRunsBatch(datas[start:end])
-			if cErr := commitRange(batch[start:end], locs); cErr != nil {
-				return cErr
-			}
-			if writeErr != nil {
-				if end < len(batch) {
-					if cErr := commitRange(batch[end:], nil); cErr != nil {
-						return cErr
-					}
-				}
-				return writeErr
-			}
-			start = end
+		locs, writeErr := e.cold.WriteRunsBatch(datas)
+		if cErr := commitRange(batch, locs); cErr != nil {
+			return cErr
 		}
-		return nil
+		return writeErr
 	}
 
-	for _, runID := range candidates {
+	for i := 0; i < len(candidates); i++ {
 		if stopUnderBytes > 0 && len(batch) == 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
 			break
 		}
 
+		runID := candidates[i]
 		hint := uint32(e.index.SprigFor(runID))
 		sp, bi, ok := e.index.tryLockSprig(runID)
 		if !ok {
@@ -1358,7 +1363,8 @@ func (e *Engine) flushRunsBatch(
 			continue
 		}
 
-		// TierHot: snapshot under sprig lock and mark TierFlushing.
+		// TierHot: snapshot under sprig lock, and flush the current chunk
+		// before marking this run TierFlushing if adding it would exceed 1 MiB.
 		gen := ent.Generation
 		lastTouchSec := ent.LastTouchSec
 		var flushedLSN uint64
@@ -1383,21 +1389,36 @@ func (e *Engine) flushRunsBatch(
 			_ = flushChunk()
 			return flushed, err
 		}
+		estPages := estColdRunPages(runData)
+		if len(batch) > 0 && batchPages+estPages > coldFlushChunkMaxPages {
+			sp.mu.Unlock()
+			if err := flushChunk(); err != nil {
+				return flushed, err
+			}
+			if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
+				break
+			}
+			i--
+			continue
+		}
+		if e.wal != nil && flushedLSN > walDurable {
+			walDurable = e.wal.DurableLSN()
+			if flushedLSN > walDurable {
+				chunkNeedsWALFlush = true
+			}
+		}
 		ent.TierState = TierFlushing
 		sp.mu.Unlock()
 
-		estBytes := estColdRunBytes(runData)
 		batch = append(batch, stagedItem{
-			runID:    runID,
-			hint:     hint,
-			gen:      gen,
-			estBytes: estBytes,
-			data:     runData,
+			runID: runID,
+			hint:  hint,
+			gen:   gen,
 		})
 		datas = append(datas, runData)
-		batchBytes += estBytes
+		batchPages += estPages
 
-		if len(batch) >= coldFlushBatchMaxRuns || batchBytes >= coldFlushBatchMaxBytes {
+		if batchPages >= coldFlushChunkMaxPages {
 			if err := flushChunk(); err != nil {
 				return flushed, err
 			}

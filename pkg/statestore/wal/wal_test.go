@@ -5192,7 +5192,7 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 	}
 
 	t.Run("seal_nonce_makes_header_crc_unpredictable", func(t *testing.T) {
-		clk := sim.NewSimClock(time.Unix(1700000000, 0))
+		clk := sys.NewRealClock()
 		makeFirstSeg := func(seed uint64) []byte {
 			fs := sim.NewSimFS(sim.NewRand(seed))
 			w, err := wal.Open(fs, wal.WithClock(clk))
@@ -5214,6 +5214,29 @@ func TestWALForgedSealInPayloadIsNotTrusted(t *testing.T) {
 		}
 		if bytes.Equal(segA[32:36], segB[32:36]) {
 			t.Fatalf("expected distinct HeaderCRC32C across independent segments, both got %x", segA[32:36])
+		}
+	})
+
+	t.Run("sim_clock_seal_nonce_is_deterministic", func(t *testing.T) {
+		makeFirstSeg := func() []byte {
+			fs := sim.NewSimFS(sim.NewRand(7701))
+			clk := sim.NewSimClock(time.Unix(1700000000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("deterministic")}); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			return fs.DurableSnapshot()["wal-00000001.seg"]
+		}
+		segA := makeFirstSeg()
+		segB := makeFirstSeg()
+		if !bytes.Equal(segA, segB) {
+			t.Fatalf("expected byte-identical segment files under SimClock with same seed")
 		}
 	})
 }
@@ -5606,6 +5629,314 @@ func TestWALOpenLocksDirectory(t *testing.T) {
 				_ = w3.Close()
 			}
 			t.Fatalf("Open while w2 is open: got %v, want sys.ErrLocked", err)
+		}
+	})
+}
+
+// TestWALRepeatedInitialSegmentENOSPCRecovers verifies that repeated ENOSPC
+// failures during initial segment creation do not advance nextSegID or leave an
+// unrecoverable orphan, while bit-rot on a sole post-Reclaim empty active
+// segment (id > 1, non-zero header) still fails closed with ErrCorruptSegment.
+func TestWALRepeatedInitialSegmentENOSPCRecovers(t *testing.T) {
+	t.Run("repeated_enospc_on_initial_segment_creation", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(7711))
+		clk := sim.NewSimClock(time.Unix(1700000000, 0))
+
+		// Cap disk below SegmentHeaderSize so initial segment creation fails
+		// with ENOSPC after creating the file entry.
+		fs.SetCapacityLimit(16)
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			w, err := wal.Open(fs, wal.WithClock(clk))
+			if err != nil {
+				t.Fatalf("attempt %d Open: %v", attempt, err)
+			}
+			_, err = w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte("blocked"),
+			})
+			if !errors.Is(err, wal.ErrWALHalted) {
+				t.Fatalf("attempt %d Append under ENOSPC: got %v, want ErrWALHalted", attempt, err)
+			}
+			if closeErr := w.Close(); closeErr != nil && !errors.Is(closeErr, wal.ErrWALHalted) {
+				t.Fatalf("attempt %d Close: %v", attempt, closeErr)
+			}
+
+			// Simulate a torn partial header (<= SegmentHeaderSize) left behind
+			// on attempt 2 as well as the 0-byte file from attempt 1.
+			if attempt == 2 {
+				f, openErr := fs.Open("wal-00000001.seg")
+				if openErr != nil {
+					t.Fatalf("open partial seg: %v", openErr)
+				}
+				if _, wErr := f.Pwrite([]byte("IWAL\x01\x00\x00\x00"), 0); wErr != nil {
+					t.Fatalf("write partial header: %v", wErr)
+				}
+				_ = f.Fdatasync()
+				_ = f.Close()
+				_ = fs.SyncDir()
+			}
+		}
+
+		// Clear ENOSPC; Open must remove the orphan and allow clean Append + reopen.
+		fs.SetCapacityLimit(0)
+		w, err := wal.Open(fs, wal.WithClock(clk))
+		if err != nil {
+			t.Fatalf("Open after repeated ENOSPC: %v", err)
+		}
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("recovered-ok"),
+		})
+		if err != nil || lsn != 1 {
+			t.Fatalf("Append after recovery: lsn=%d err=%v, want 1 nil", lsn, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		w2, err := wal.Open(fs, wal.WithClock(clk))
+		if err != nil {
+			t.Fatalf("Reopen after recovery: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if w2.DurableLSN() != 1 {
+			t.Fatalf("DurableLSN=%d, want 1", w2.DurableLSN())
+		}
+		var got [][]byte
+		if err := w2.Replay(1, func(r wal.Record) error {
+			got = append(got, r.Payload)
+			return nil
+		}); err != nil {
+			t.Fatalf("Replay: %v", err)
+		}
+		if len(got) != 1 || !bytes.Equal(got[0], []byte("recovered-ok")) {
+			t.Fatalf("replayed %q, want [recovered-ok]", got)
+		}
+	})
+
+	t.Run("sole_zero_byte_higher_id_orphan_removed_while_post_reclaim_bitrot_fails_closed", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(7712))
+		clk := sim.NewSimClock(time.Unix(1700000000, 0))
+
+		// A sole zero-byte file (even with id > 1) cannot carry any durable
+		// BaseLSN or shard floor and must be cleaned up on Open.
+		f, err := fs.Open("wal-00000002.seg")
+		if err != nil {
+			t.Fatalf("create zero-byte orphan: %v", err)
+		}
+		_ = f.Close()
+		_ = fs.SyncDir()
+
+		w, err := wal.Open(fs, wal.WithClock(clk))
+		if err != nil {
+			t.Fatalf("Open with sole zero-byte seg 2: %v", err)
+		}
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    3,
+			Payload: []byte("before-reclaim"),
+		}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		if err := w.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		if n, err := w.Reclaim(func(uint32) uint64 { return math.MaxUint64 }, 0); err != nil || n != 1 {
+			t.Fatalf("Reclaim: n=%d err=%v, want 1 nil", n, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Now only the empty active segment wal-00000002.seg (>= 48 bytes)
+		// remains with durable BaseLSN and shard term floor; bit-rot on its
+		// header must fail closed and must not delete the file.
+		fs.InjectBitRot("wal-00000002.seg", 8, 0x01)
+		if _, err := wal.Open(fs, wal.WithClock(clk)); !errors.Is(err, wal.ErrCorruptSegment) {
+			t.Fatalf("Open with bit-rot on sole post-Reclaim segment: got %v, want ErrCorruptSegment", err)
+		}
+		names, err := fs.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if segs := filterSegFiles(names); len(segs) != 1 || segs[0] != "wal-00000002.seg" {
+			t.Fatalf("sole post-Reclaim segment must not be deleted on bit-rot, got %v", names)
+		}
+	})
+}
+
+// TestWALSealedLastBatchCorruptionHandling verifies both trailing and non-last
+// sealed segment handling on Open:
+//   - A trailing sealed segment whose last batch payload is corrupted must fail
+//     closed with ErrCorruptSegment instead of falling through to unsealed tail
+//     truncation and reusing acknowledged LSNs.
+//   - A non-last sealed segment skips last-batch payload decompression on Open
+//     so bit-rot in already-checkpointed history does not block startup or
+//     reclamation, while Replay over that segment still fails closed with
+//     ErrCorruptBatch.
+func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
+	// Helper to locate the payload offset of the second batch in a segment that
+	// has zero initial shard states (segment 1) and two single-record batches.
+	secondBatchPayloadOff := func(t *testing.T, segBytes []byte) int64 {
+		t.Helper()
+		dataOff := int64(wal.SegmentHeaderSize) + int64(binary.LittleEndian.Uint32(segBytes[36:40]))
+		firstCompLen := int64(binary.LittleEndian.Uint32(segBytes[dataOff+8 : dataOff+12]))
+		secondBatchOff := dataOff + wal.BatchHeaderSize + firstCompLen
+		if secondBatchOff+wal.BatchHeaderSize+1 >= int64(len(segBytes)) {
+			t.Fatalf("unexpected segment layout: len=%d secondBatchOff=%d", len(segBytes), secondBatchOff)
+		}
+		return secondBatchOff + wal.BatchHeaderSize + 1
+	}
+
+	t.Run("trailing_sealed_corrupt_last_batch_fails_closed", func(t *testing.T) {
+		for _, lz4 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lz4=%v", lz4), func(t *testing.T) {
+				fs := sim.NewSimFS(sim.NewRand(7721))
+				clk := sim.NewSimClock(time.Unix(1700000000, 0))
+
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				for i := 0; i < 2; i++ {
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 1,
+						Term:    1,
+						Payload: bytes.Repeat([]byte(fmt.Sprintf("batch-%d-", i)), 16),
+					}); err != nil {
+						t.Fatalf("Append %d: %v", i, err)
+					}
+				}
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("SealActiveSegment: %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				// Remove the empty newly rotated segment 2 so sealed segment 1
+				// is the trailing segment on disk (matching a crash right after
+				// sealing segment 1 before creating segment 2).
+				if err := fs.Remove("wal-00000002.seg"); err != nil {
+					t.Fatalf("Remove seg 2: %v", err)
+				}
+				if err := fs.SyncDir(); err != nil {
+					t.Fatalf("SyncDir: %v", err)
+				}
+
+				snap := fs.DurableSnapshot()["wal-00000001.seg"]
+				origSize := len(snap)
+				rotOff := secondBatchPayloadOff(t, snap)
+				fs.InjectBitRot("wal-00000001.seg", rotOff, 0x01)
+
+				if _, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4)); !errors.Is(err, wal.ErrCorruptSegment) {
+					t.Fatalf("Open on trailing sealed segment with corrupt last batch: got %v, want ErrCorruptSegment", err)
+				}
+
+				// The segment must not have been truncated on disk.
+				if gotSize := len(fs.DurableSnapshot()["wal-00000001.seg"]); gotSize != origSize {
+					t.Fatalf("trailing sealed segment was truncated: size=%d, want %d", gotSize, origSize)
+				}
+			})
+		}
+	})
+
+	t.Run("non_last_sealed_corrupt_last_batch_opens_reclaims_and_fails_replay", func(t *testing.T) {
+		for _, lz4 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lz4=%v", lz4), func(t *testing.T) {
+				fs := sim.NewSimFS(sim.NewRand(7722))
+				clk := sim.NewSimClock(time.Unix(1700000000, 0))
+
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				// Write two batches into segment 1 and seal it.
+				for i := 0; i < 2; i++ {
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 1,
+						Term:    1,
+						Payload: bytes.Repeat([]byte(fmt.Sprintf("seg1-batch-%d-", i)), 16),
+					}); err != nil {
+						t.Fatalf("Append seg1 %d: %v", i, err)
+					}
+				}
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("SealActiveSegment 1: %v", err)
+				}
+				// Write two batches into segment 2 and seal it.
+				for i := 0; i < 2; i++ {
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 1,
+						Term:    1,
+						Payload: bytes.Repeat([]byte(fmt.Sprintf("seg2-batch-%d-", i)), 16),
+					}); err != nil {
+						t.Fatalf("Append seg2 %d: %v", i, err)
+					}
+				}
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("SealActiveSegment 2: %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				// Corrupt a payload byte inside segment 1's last batch while
+				// keeping its footer CRC valid.
+				seg1Bytes := fs.DurableSnapshot()["wal-00000001.seg"]
+				rotOff := secondBatchPayloadOff(t, seg1Bytes)
+				fs.InjectBitRot("wal-00000001.seg", rotOff, 0x01)
+
+				// Open must succeed because segment 1 is not the last segment.
+				w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(lz4))
+				if err != nil {
+					t.Fatalf("Open with bit-rot in non-last sealed segment: %v", err)
+				}
+				defer func() { _ = w2.Close() }()
+
+				// Replay covering segment 1 must still fail closed with ErrCorruptBatch.
+				if err := w2.Replay(0, func(wal.Record) error { return nil }); !errors.Is(err, wal.ErrCorruptBatch) {
+					t.Fatalf("Replay(0) over corrupt non-last sealed segment: got %v, want ErrCorruptBatch", err)
+				}
+
+				// Replay starting after segment 1 (LSN 3) succeeds.
+				var liveLSNs []uint64
+				if err := w2.Replay(3, func(r wal.Record) error {
+					liveLSNs = append(liveLSNs, r.LSN)
+					return nil
+				}); err != nil {
+					t.Fatalf("Replay(3): %v", err)
+				}
+				if len(liveLSNs) != 2 || liveLSNs[0] != 3 || liveLSNs[1] != 4 {
+					t.Fatalf("Replay(3) LSNs = %v, want [3 4]", liveLSNs)
+				}
+
+				// Reclaim can delete segment 1 once its checkpoint passes (maxLSN=2 < 3).
+				reclaimed, err := w2.Reclaim(func(uint32) uint64 { return 3 }, 0)
+				if err != nil || reclaimed != 1 {
+					t.Fatalf("Reclaim: reclaimed=%d err=%v, want 1 nil", reclaimed, err)
+				}
+				// After segment 1 is reclaimed, Replay(0) succeeds cleanly over segment 2.
+				var afterLSNs []uint64
+				if err := w2.Replay(0, func(r wal.Record) error {
+					afterLSNs = append(afterLSNs, r.LSN)
+					return nil
+				}); err != nil {
+					t.Fatalf("Replay(0) after Reclaim: %v", err)
+				}
+				if len(afterLSNs) != 2 || afterLSNs[0] != 3 || afterLSNs[1] != 4 {
+					t.Fatalf("Replay(0) after Reclaim LSNs = %v, want [3 4]", afterLSNs)
+				}
+			})
 		}
 	})
 }

@@ -6027,7 +6027,7 @@ func (e *Engine) ClaimFinalization(_ context.Context, md statev2.Metadata) (stat
 					relSA = sa
 				}
 				if st.slots[slot].spilling || st.slots[slot].overridePending {
-					// Spill or S2 override is in flight: keep slot pinned with
+					// Spill or release-override write is in flight: keep slot pinned with
 					// released=true so concurrent ClaimFinalization immediately
 					// re-acquires in RAM while the in-flight spiller emits the
 					// IsReleased:true override to auxSpillStore before freeing the slot.

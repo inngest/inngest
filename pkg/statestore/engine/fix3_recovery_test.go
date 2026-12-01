@@ -246,11 +246,11 @@ func TestFix3SecondEngineOnDataDirFailsAtNew(t *testing.T) {
 }
 
 // TestFix3ColdRecoveryReadsFootersOnly flushes about 20K runs into many sealed
-// cold blocks, spills their idempotency keys and reopens.  recovery must build
-// every RunIndexEntry and key from the block footers, read no spill entry page
-// and read under 5% of the cold bytes.  reading the metadata of every run, or
-// one spill page per key, reads nearly every live byte, so startup time grows
-// with the data on disk.
+// cold blocks, spills their idempotency keys and reopens. Recovery must build
+// every RunIndexEntry and key from the block footers, read each spilled entry
+// page at most once (<= 300 pages instead of one random read per key), skip
+// re-inserting already-spilled keys into hot RAM, create no new spill segments,
+// and read under 5% of the cold bytes.
 func TestFix3ColdRecoveryReadsFootersOnly(t *testing.T) {
 	const runs = 20_000
 	h := newFix2Env(t, 7305)
@@ -304,6 +304,8 @@ func TestFix3ColdRecoveryReadsFootersOnly(t *testing.T) {
 	if idem, _, err := h.eng.SpillAux(); err != nil || idem == 0 {
 		t.Fatalf("SpillAux = (%d, %v), want spilled keys", idem, err)
 	}
+	hotIdemsBefore := h.eng.idem.LiveCount()
+	spillSegsBefore := h.eng.AuxSpillStats().IdemSegments
 	if err := h.eng.wal.SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
@@ -327,8 +329,9 @@ func TestFix3ColdRecoveryReadsFootersOnly(t *testing.T) {
 	defer func() { _ = h.eng.Close() }()
 	read := h.coldFS.Stats().BytesRead - readBefore
 	data := h.coldFS.Stats().TotalDurableBytes
-	t.Logf("recovered %d runs from %d cold bytes: read %d bytes (%.2f%%), %d metadata reads, %v",
-		len(ids), data, read, 100*float64(read)/float64(data), h.eng.recovery.coldMetaReads, elapsed)
+	spillStats := h.eng.AuxSpillStats()
+	t.Logf("recovered %d runs from %d cold bytes: read %d bytes (%.2f%%), %d metadata reads, %d spill page reads, %d hot idems, %v",
+		len(ids), data, read, 100*float64(read)/float64(data), h.eng.recovery.coldMetaReads, spillStats.DiskReads, h.eng.idem.LiveCount(), elapsed)
 
 	if got := h.eng.ResourceStats().LiveRuns; got != int64(len(ids)) {
 		t.Fatalf("LiveRuns = %d, want %d", got, len(ids))
@@ -339,8 +342,14 @@ func TestFix3ColdRecoveryReadsFootersOnly(t *testing.T) {
 	if got := h.eng.recovery.coldMetaReads; got != 0 {
 		t.Fatalf("recovery read the metadata of %d runs, want 0", got)
 	}
-	if got := h.eng.AuxSpillStats().DiskReads; got != 0 {
-		t.Fatalf("recovery read %d spill entry pages, want 0", got)
+	if got := spillStats.DiskReads; got > 300 {
+		t.Fatalf("recovery read %d spill entry pages, want <= 300", got)
+	}
+	if got := h.eng.idem.LiveCount(); got != hotIdemsBefore {
+		t.Fatalf("hot idem LiveCount after recovery = %d, want %d (spilled keys stay in auxSpill)", got, hotIdemsBefore)
+	}
+	if got := spillStats.IdemSegments; got != spillSegsBefore {
+		t.Fatalf("auxSpill IdemSegments after recovery = %d, want %d (no re-spilling on restart)", got, spillSegsBefore)
 	}
 	for i, id := range ids {
 		got, ok := h.eng.index.Lookup(id.RunID)
@@ -361,5 +370,111 @@ func TestFix3ColdRecoveryReadsFootersOnly(t *testing.T) {
 		if err != nil || !got.present || got.runID != ids[i].RunID || got.isTombstone {
 			t.Fatalf("implicit key of run %d after recovery = (%+v, %v), want live", i, got, err)
 		}
+	}
+}
+
+// TestFix3ColdRecoverySkipsAlreadySpilledIdems verifies that reopening 20K
+// cold runs whose idempotency keys are already spilled to auxSpill (even when
+// WAL segments containing RecCreateRun are retained) reads each spill page at
+// most once (<= 300 reads), does not re-insert spilled keys into hot RAM, and
+// does not create new spill segments — both when hot idemStore is smaller than
+// 20K and when it has room for all 20K keys.
+func TestFix3ColdRecoverySkipsAlreadySpilledIdems(t *testing.T) {
+	const runs = 20_000
+	cases := []struct {
+		name           string
+		maxIdemEntries int
+	}{
+		{name: "small_hot_idem", maxIdemEntries: 4096},
+		{name: "large_hot_idem", maxIdemEntries: 32 << 10},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFix2Env(t, 7306)
+			h.opts = []Option{
+				WithArenaBytes(64 << 20),
+				WithMaxRuns(32 << 10),
+				WithMaxIdemEntries(tc.maxIdemEntries),
+				WithFlushAge(time.Second),
+				WithAuxSpillAge(time.Second),
+				WithWALStore(h.walFS, wal.WithSegmentBytes(2<<20)),
+			}
+			h.open()
+
+			ids := make([]statev2.ID, runs)
+			for i := range ids {
+				ids[i] = h.newID()
+				key := ""
+				if i%10 == 0 {
+					key = fmt.Sprintf("spilled-k-%d", i)
+				}
+				if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+					Metadata: statev2.Metadata{
+						ID:     ids[i],
+						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
+					},
+					Events: []json.RawMessage{[]byte(`"e"`)},
+				}); err != nil {
+					t.Fatalf("Create %d: %v", i, err)
+				}
+				if i%1000 == 999 {
+					h.clock.Advance(2 * time.Second)
+					if _, err := h.eng.FlushAgedRuns(); err != nil {
+						t.Fatalf("FlushAgedRuns: %v", err)
+					}
+					if _, _, err := h.eng.SpillAux(); err != nil {
+						t.Fatalf("SpillAux: %v", err)
+					}
+				}
+			}
+			h.clock.Advance(2 * time.Second)
+			if _, _, err := h.eng.SpillAux(); err != nil {
+				t.Fatalf("final SpillAux: %v", err)
+			}
+			if got := h.eng.idem.LiveCount(); got != 0 {
+				t.Fatalf("hot idem LiveCount before crash = %d, want 0", got)
+			}
+			spillSegsBefore := h.eng.AuxSpillStats().IdemSegments
+			if spillSegsBefore == 0 {
+				t.Fatalf("expected spilled idem segments before crash")
+			}
+
+			// Deliberately keep WAL segments (do NOT ReclaimWAL) so replayFromWAL
+			// also visits RecCreateRun records with LSN <= coldFlushedLSN.
+			hardCrash(t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
+			h.open()
+			defer func() { _ = h.eng.Close() }()
+
+			spillStats := h.eng.AuxSpillStats()
+			t.Logf("%s: recovered %d runs, %d spill segments, %d spill page reads, %d hot idems",
+				tc.name, h.eng.ResourceStats().LiveRuns, spillStats.IdemSegments, spillStats.DiskReads, h.eng.idem.LiveCount())
+
+			if got := h.eng.ResourceStats().LiveRuns; got != runs {
+				t.Fatalf("LiveRuns = %d, want %d", got, runs)
+			}
+			if got := spillStats.DiskReads; got > 300 {
+				t.Fatalf("recovery read %d spill entry pages, want <= 300", got)
+			}
+			if got := h.eng.idem.LiveCount(); got != 0 {
+				t.Fatalf("hot idem LiveCount after recovery = %d, want 0", got)
+			}
+			if got := spillStats.IdemSegments; got != spillSegsBefore {
+				t.Fatalf("auxSpill IdemSegments after recovery = %d, want %d", got, spillSegsBefore)
+			}
+
+			for _, i := range []int{0, 5000, runs - 10} {
+				ie, err := h.eng.LookupIdempotency(h.ctx, ids[i], fmt.Sprintf("spilled-k-%d", i))
+				if err != nil || ie == nil || ie.RunID != ids[i].RunID || ie.IsTombstone {
+					t.Fatalf("key spilled-k-%d after recovery = (%+v, %v), want live", i, ie, err)
+				}
+			}
+			for _, i := range []int{1, 9999, runs - 1} {
+				got, err := lookupIdemDigest(h.eng, implicitIdemKey(ids[i].Tenant.AccountID, ids[i].FunctionID, ids[i].RunID))
+				if err != nil || !got.present || got.runID != ids[i].RunID || got.isTombstone {
+					t.Fatalf("implicit key of run %d after recovery = (%+v, %v), want live", i, got, err)
+				}
+			}
+		})
 	}
 }

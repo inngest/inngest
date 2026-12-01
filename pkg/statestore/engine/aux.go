@@ -1213,7 +1213,7 @@ type claimEntry struct {
 	occupied        bool     // 52
 	spilling        bool     // 53 (in-flight spill to auxSpillStore; Release defers slot free)
 	released        bool     // 54 (released while spilling/overridePending; spiller must emit IsReleased:true)
-	overridePending bool     // 55 (S2 IsReleased override in flight; Release defers slot free)
+	overridePending bool     // 55 (IsReleased override write in flight; Release defers slot free)
 	_               [8]byte  // 56..64
 }
 
