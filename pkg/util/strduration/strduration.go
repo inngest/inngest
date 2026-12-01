@@ -2,6 +2,7 @@ package strduration
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -24,13 +25,27 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
-	// if the value is a JSON number, parse it as a time.Duration
+	// Numeric durations are nanoseconds. Decode integers directly to avoid
+	// rounding large values before converting them to time.Duration.
 	if len(b) > 0 && (b[0] >= '0' && b[0] <= '9' || b[0] == '-') {
-		var n float64
-		if err := json.Unmarshal(b, &n); err == nil {
-			*d = Duration(time.Duration(n))
+		if !strings.ContainsAny(string(b), ".eE") {
+			var n int64
+			if err := json.Unmarshal(b, &n); err != nil {
+				return err
+			}
+			*d = Duration(n)
 			return nil
 		}
+
+		var n float64
+		if err := json.Unmarshal(b, &n); err != nil {
+			return err
+		}
+		if n < -1<<63 || n >= 1<<63 {
+			return errors.New("numeric duration is outside the int64 nanosecond range")
+		}
+		*d = Duration(n)
+		return nil
 	}
 
 	var s string
