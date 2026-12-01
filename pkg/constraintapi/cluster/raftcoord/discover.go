@@ -92,6 +92,13 @@ func (c *Coordinator) discoverOnce() string {
 		})
 		cancelJoin()
 		if err == nil || errors.Is(err, cluster.ErrRemoved) {
+			if c.cfg.Logger != nil {
+				c.cfg.Logger.Info("raft: joined cluster",
+					"node", c.cfg.ID,
+					"peer", r.ID,
+					"peer_addr", addr,
+				)
+			}
 			return "joined"
 		}
 	}
@@ -139,6 +146,12 @@ func (c *Coordinator) discoverOnce() string {
 	}
 	if c.raft().BootstrapCluster(raft.Configuration{Servers: servers}).Error() != nil {
 		return "bootstrap_failed"
+	}
+	if c.cfg.Logger != nil {
+		c.cfg.Logger.Info("raft: bootstrapped cluster",
+			"node", c.cfg.ID,
+			"voters", first,
+		)
 	}
 	return "bootstrapped"
 }

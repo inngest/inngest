@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/inngest/inngest/pkg/logger"
@@ -82,8 +84,30 @@ func (a *ServerAuth) Handshake(conn net.Conn) (net.Conn, error) {
 
 func (a *ServerAuth) refuse(conn net.Conn, reason error) error {
 	_ = conn.Close()
-	a.refusals.add(conn.RemoteAddr(), reason)
+	if isPeerAbort(reason) {
+		addr := ""
+		if remote := conn.RemoteAddr(); remote != nil {
+			addr = remote.String()
+		}
+		a.refusals.logr.Debug("tcp: peer closed connection during handshake",
+			"remote", addr,
+			"reason", reason.Error(),
+		)
+	} else {
+		a.refusals.add(conn.RemoteAddr(), reason)
+	}
 	return fmt.Errorf("%w: %w", ErrAuthFailed, reason)
+}
+
+// isPeerAbort reports whether err happened because the peer closed or reset
+// the TCP socket before finishing the handshake (for example, a cancelled
+// discovery probe), rather than a certificate or password mismatch.
+func isPeerAbort(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, net.ErrClosed)
 }
 
 // refusalLog writes at most one line per refusalLogEvery.  the line counts

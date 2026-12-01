@@ -55,11 +55,12 @@ func (s *Store) reportReady(ctx context.Context) {
 	if s.node == nil {
 		return
 	}
-	reason, _ := s.readiness()
+	reason, why := s.readiness()
 	ready := int64(0)
 	if reason == admin.ReasonReady {
 		ready = 1
 	}
+	s.logReadyTransition(reason, why)
 	metrics.GaugeConstraintStoreNodeReady(ctx, ready, metrics.GaugeOpt{
 		PkgName: storemetrics.PkgName,
 	})
@@ -73,4 +74,58 @@ func (s *Store) reportReady(ctx context.Context) {
 			Tags:    map[string]any{"reason": string(r)},
 		})
 	}
+}
+
+func (s *Store) logReadyTransition(reason admin.UnreadyReason, why string) {
+	if reason == admin.ReasonReady {
+		if s.wasReady {
+			return
+		}
+		s.wasReady = true
+		s.lastUnreadyReason = admin.ReasonReady
+
+		st := s.node.Status()
+		tbl := s.node.Table()
+		var tableVersion uint64
+		if tbl != nil {
+			tableVersion = tbl.Version
+		}
+		primaries := 0
+		for _, r := range st.Replicas {
+			if r.Role == "primary" {
+				primaries++
+			}
+		}
+		leader := ""
+		voters := 0
+		if s.coord != nil {
+			leader = s.coord.Leader()
+			if members, err := s.coord.Members(); err == nil {
+				for _, m := range members {
+					if m.Voter {
+						voters++
+					}
+				}
+			}
+		}
+		s.logr.Info("constraint store node ready",
+			"node", s.name,
+			"leader", leader,
+			"voters", voters,
+			"table_version", tableVersion,
+			"shards", len(st.Replicas),
+			"primaries", primaries,
+		)
+		return
+	}
+
+	if s.wasReady || (s.lastUnreadyReason != "" && s.lastUnreadyReason != reason) {
+		s.logr.Warn("constraint store node not ready",
+			"node", s.name,
+			"reason", string(reason),
+			"detail", why,
+		)
+	}
+	s.wasReady = false
+	s.lastUnreadyReason = reason
 }
