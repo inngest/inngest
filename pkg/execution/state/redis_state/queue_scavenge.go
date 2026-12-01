@@ -56,6 +56,7 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 	// Each of the items is a concurrency queue with lost items.
 	var resultErr error
 	for _, partitionID := range pKeys {
+		peekSize := q.ScavengePeekSizeForQueue(partitionID)
 		scavengePartition := func(queueKey string, kind string) (int, int, error) {
 			start := q.Clock.Now()
 			defer func() {
@@ -73,7 +74,7 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 				Min("-inf").
 				Max(now).
 				Byscore().
-				Limit(0, osqueue.ScavengeConcurrencyQueuePeekSize).
+				Limit(0, peekSize).
 				Build()
 			itemIDs, err := client.Do(ctx, cmd).AsStrSlice()
 			if err != nil && err != rueidis.Nil {
@@ -150,7 +151,7 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 			},
 		})
 
-		if peekedFromIndex < osqueue.ScavengeConcurrencyQueuePeekSize {
+		if int64(peekedFromIndex) < peekSize {
 			// Atomically attempt to drop empty pointer if we've processed all items
 			err := q.dropPartitionPointerIfEmpty(
 				ctx,
