@@ -173,7 +173,7 @@ func (f *follower) serve(s Stream) error {
 
 		case StateEnd:
 			r.endTransfer(v.LSN)
-			if err := s.Send(Ack{LSN: v.LSN}); err != nil {
+			if err := s.Send(Ack(v)); err != nil {
 				return err
 			}
 

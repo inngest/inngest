@@ -952,11 +952,7 @@ func (c *shrinkFirstMove) Propose(ctx context.Context, cmd Command) error {
 		}
 		c.mu.Unlock()
 		if first {
-			err := c.Coordinator.Propose(ctx, ShrinkInSync{
-				Shard: mv.Shard,
-				Epoch: mv.Epoch,
-				Node:  mv.Node,
-			})
+			err := c.Coordinator.Propose(ctx, ShrinkInSync(mv))
 			if err != nil {
 				return err
 			}

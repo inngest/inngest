@@ -165,7 +165,7 @@ func (c *Client) watchStreams() {
 				if tbl := c.table.Load(); tbl != nil {
 					have = tbl.Version
 				}
-				c.refresh(nil, "", failedAddr, have)
+				c.startRefresh("", failedAddr, have)
 			}
 		case <-c.stop:
 			return
@@ -639,30 +639,26 @@ func (c *Client) fetchTable(ctx context.Context, addr string) (*Table, error) {
 	return r.Table, nil
 }
 
-// refresh looks for a table newer than version have, at hint first, then at
-// the seeds, then at every node the current table names (deferring failedAddr
-// to last so a blackholed node does not delay querying healthy seeds).  the
-// lookup runs on a bounded detached context so refreshMu is never held across
-// network dials and short-deadline callers cannot abort or poison the refresh
-// for others.  if ctx is nil, refresh triggers the lookup asynchronously
-// without waiting.
-func (c *Client) refresh(ctx context.Context, hint, failedAddr string, have uint64) {
+// startRefresh kicks off an asynchronous singleflight table refresh on a
+// bounded detached context and returns a channel closed when it finishes, or
+// nil if no refresh was started.
+func (c *Client) startRefresh(hint, failedAddr string, have uint64) <-chan struct{} {
 	if c.closed.Load() {
-		return
+		return nil
 	}
 	if cur := c.table.Load(); cur != nil && cur.Version > have {
-		return
+		return nil
 	}
 	c.refreshMu.Lock()
 	cur := c.table.Load()
 	if cur != nil && cur.Version > have {
 		c.refreshMu.Unlock()
-		return
+		return nil
 	}
 	if c.refreshCh == nil {
 		if time.Since(c.lastRefresh) < c.cfg.RetryBackoff {
 			c.refreshMu.Unlock()
-			return
+			return nil
 		}
 		ch := make(chan struct{})
 		c.refreshCh = ch
@@ -683,8 +679,17 @@ func (c *Client) refresh(ctx context.Context, hint, failedAddr string, have uint
 	}
 	ch := c.refreshCh
 	c.refreshMu.Unlock()
+	return ch
+}
 
-	if ctx == nil {
+// refresh looks for a table newer than version have, at hint first, then live
+// nodes from the current table, then static seeds (deferring failedAddr to
+// last).  the lookup runs on a bounded detached context so refreshMu is never
+// held across network dials and short-deadline callers cannot abort or poison
+// the refresh for others.
+func (c *Client) refresh(ctx context.Context, hint, failedAddr string, have uint64) {
+	ch := c.startRefresh(hint, failedAddr, have)
+	if ch == nil {
 		return
 	}
 	select {
@@ -781,7 +786,7 @@ func (c *Client) pruneConns(tbl *Table) {
 // stream, a refused dial and a not-primary answer make it look for a newer
 // table and send again, until ctx ends.  every other answer is returned.
 func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Response, errs.InternalError) {
-	var last error = errors.New("no table")
+	last := errors.New("no table")
 	var start time.Time
 	if rand.Uint32()%clientSampleEvery == 0 {
 		start = time.Now()
@@ -840,7 +845,7 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			// Kick off a detached refresh so subsequent callers discover a
 			// failover even when individual callers time out.
-			c.refresh(nil, hint, failedAddr, have)
+			c.startRefresh(hint, failedAddr, have)
 		}
 		if ctx.Err() == nil {
 			if tbl := c.table.Load(); tbl != nil && tbl.Version > have {

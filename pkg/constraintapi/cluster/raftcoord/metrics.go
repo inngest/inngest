@@ -123,15 +123,6 @@ func requestKind(req cluster.Message) string {
 	return "unknown"
 }
 
-// commandKind is the kind tag of an encoded command.
-func commandKind(data []byte) string {
-	cmd, err := cluster.DecodeCommand(data)
-	if err != nil {
-		return "unknown"
-	}
-	return cluster.CommandKind(cmd)
-}
-
 // raftRoles is the role tag of each Raft state.
 var raftRoles = []raft.RaftState{raft.Follower, raft.Candidate, raft.Leader, raft.Shutdown}
 

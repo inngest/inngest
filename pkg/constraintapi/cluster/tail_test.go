@@ -281,21 +281,19 @@ func TestFollowerResumesInTheMiddleOfAChunk(t *testing.T) {
 	}
 	next := func(wantLSN uint64) Stream {
 		t.Helper()
-		for {
-			var s Stream
-			select {
-			case s = <-streams:
-			case <-ctx.Done():
-				t.Fatal("the follower did not dial")
-			}
-			m, err := s.Recv()
-			require.NoError(t, err)
-			h, ok := m.(Hello)
-			require.True(t, ok, "first message is %T", m)
-			require.Equal(t, "n1", h.Node)
-			require.Equal(t, wantLSN, h.LastLSN)
-			return s
+		var s Stream
+		select {
+		case s = <-streams:
+		case <-ctx.Done():
+			t.Fatal("the follower did not dial")
 		}
+		m, err := s.Recv()
+		require.NoError(t, err)
+		h, ok := m.(Hello)
+		require.True(t, ok, "first message is %T", m)
+		require.Equal(t, "n1", h.Node)
+		require.Equal(t, wantLSN, h.LastLSN)
+		return s
 	}
 	ack := func(s Stream) uint64 {
 		t.Helper()
