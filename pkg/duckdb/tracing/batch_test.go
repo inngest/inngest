@@ -112,10 +112,10 @@ func TestBatcherHandlesOptionalSpanColumnsInABatch(t *testing.T) {
 	defer b.stop()
 
 	base := tracingv3.Span{
-		AccountID: batchTestAccountID.String(), EnvID: batchTestEnvID.String(),
-		RunID: ulid.Make().String(), RunQueuedAt: time.Now().UTC(),
-		AppID: batchTestAppID.String(), AppName: "test-app",
-		FunctionID: batchTestFunctionID.String(), FunctionSlug: "test-fn",
+		AccountID: batchTestAccountID, EnvID: batchTestEnvID,
+		RunID: ulid.Make(), RunQueuedAt: time.Now().UTC(),
+		AppID: batchTestAppID, AppName: "test-app",
+		FunctionID: batchTestFunctionID, FunctionSlug: "test-fn",
 		Name: "executor.step", StartTime: time.Now().UTC(), EndTime: time.Now().UTC(),
 		TraceID: "trace-1", Attributes: json.RawMessage(`{}`),
 	}

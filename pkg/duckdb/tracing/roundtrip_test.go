@@ -41,8 +41,8 @@ func TestJSONRoundTripsByteForByte(t *testing.T) {
 	// Output is already split (spanExportRow splits the envelope).
 	span := func(spanID, name string, output, input string) tracingv3.Span {
 		return tracingv3.Span{
-			AccountID: accountID.String(), EnvID: envID.String(), AppID: appID.String(), AppName: "app",
-			FunctionID: fnID.String(), FunctionSlug: "fn", RunID: runID.String(), RunQueuedAt: now,
+			AccountID: accountID, EnvID: envID, AppID: appID, AppName: "app",
+			FunctionID: fnID, FunctionSlug: "fn", RunID: runID, RunQueuedAt: now,
 			TraceID: "trace-1", SpanID: spanID, Name: name, StartTime: now, EndTime: now,
 			Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Completed","_inngest.step.userland.id":"s"}`),
 			Output:     json.RawMessage(output), Input: json.RawMessage(input),

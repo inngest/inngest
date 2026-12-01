@@ -552,13 +552,13 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 	spanID := tracing.SpanContextFromMetadata(entry.Parent).SpanID().String()
 
 	m := tracingv3.RunMetadata{
-		AccountID:    entry.AccountID.String(),
-		EnvID:        entry.EnvID.String(),
-		AppID:        entry.AppID.String(),
+		AccountID:    entry.AccountID,
+		EnvID:        entry.EnvID,
+		AppID:        entry.AppID,
 		AppName:      entry.AppName,
-		FunctionID:   entry.FunctionID.String(),
+		FunctionID:   entry.FunctionID,
 		FunctionSlug: entry.FunctionSlug,
-		RunID:        entry.RunID.String(),
+		RunID:        entry.RunID,
 		RunQueuedAt:  ulid.Time(entry.RunID.Time()),
 		SpanID:       spanID,
 		Scope:        entry.Scope.String(),

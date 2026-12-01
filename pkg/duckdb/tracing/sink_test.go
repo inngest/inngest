@@ -95,8 +95,8 @@ func TestListenerWithInserterRoutesEntities(t *testing.T) {
 		}
 	}
 	require.NotNil(t, queued, "the run.queued span should reach InsertSpans")
-	require.Equal(t, md.ID.RunID.String(), queued.RunID)
-	require.Equal(t, md.ID.FunctionID.String(), queued.FunctionID)
+	require.Equal(t, md.ID.RunID, queued.RunID)
+	require.Equal(t, md.ID.FunctionID, queued.FunctionID)
 
 	require.NoError(t, l.(Closer).Close(context.Background()))
 	require.True(t, ins.closed, "Close should close an Inserter that implements Close")
@@ -198,16 +198,16 @@ func TestListenerWithSinkSendsEntitiesSynchronously(t *testing.T) {
 	var names []string
 	for _, s := range sink.spans {
 		names = append(names, s.Name)
-		require.Equal(t, md.ID.RunID.String(), s.RunID)
+		require.Equal(t, md.ID.RunID, s.RunID)
 	}
 	require.Contains(t, names, "executor.run.queued")
 
 	require.Len(t, sink.metadata, 1)
-	require.Equal(t, md.ID.Tenant.AppID.String(), sink.metadata[0].AppID)
+	require.Equal(t, md.ID.Tenant.AppID, sink.metadata[0].AppID)
 	require.Equal(t, "test-app", sink.metadata[0].AppName)
-	require.Equal(t, md.ID.FunctionID.String(), sink.metadata[0].FunctionID)
+	require.Equal(t, md.ID.FunctionID, sink.metadata[0].FunctionID)
 	require.Equal(t, "test-app-fn", sink.metadata[0].FunctionSlug)
-	require.Equal(t, md.ID.RunID.String(), sink.metadata[0].RunID)
+	require.Equal(t, md.ID.RunID, sink.metadata[0].RunID)
 	require.Equal(t, metadata.Kind("test.kind").Suffix(), sink.metadata[0].Kind)
 	require.Nil(t, sink.metadata[0].StepID, "run-scoped metadata has no step")
 	require.Nil(t, sink.metadata[0].StepType, "run-scoped metadata has no step type")

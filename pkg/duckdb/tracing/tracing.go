@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -200,6 +201,26 @@ func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s tracingv3
 		l.Error("dualwrite: span export run ID is not a valid ULID", "run_id", runID, "error", err)
 		return tracingv3.Span{}, false
 	}
+	acctUUID, err := parseOptionalUUID(accountID)
+	if err != nil {
+		l.Error("dualwrite: span export account ID is not a valid UUID", "account_id", accountID, "error", err)
+		return tracingv3.Span{}, false
+	}
+	envUUID, err := parseOptionalUUID(envID)
+	if err != nil {
+		l.Error("dualwrite: span export env ID is not a valid UUID", "env_id", envID, "error", err)
+		return tracingv3.Span{}, false
+	}
+	appUUID, err := parseOptionalUUID(appID)
+	if err != nil {
+		l.Error("dualwrite: span export app ID is not a valid UUID", "app_id", appID, "error", err)
+		return tracingv3.Span{}, false
+	}
+	fnUUID, err := parseOptionalUUID(functionID)
+	if err != nil {
+		l.Error("dualwrite: span export function ID is not a valid UUID", "function_id", functionID, "error", err)
+		return tracingv3.Span{}, false
+	}
 
 	attrsByt, err := json.Marshal(attrs)
 	if err != nil {
@@ -216,13 +237,13 @@ func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s tracingv3
 		Name:         span.Name(),
 		StartTime:    span.StartTime().Round(0), // strip monotonic clock reading, as dbExporter does
 		EndTime:      span.EndTime().Round(0),
-		RunID:        runID,
+		RunID:        rid,
 		RunQueuedAt:  rid.Timestamp(),
-		AccountID:    accountID,
-		EnvID:        envID,
-		AppID:        appID,
+		AccountID:    acctUUID,
+		EnvID:        envUUID,
+		AppID:        appUUID,
 		AppName:      appName,
-		FunctionID:   functionID,
+		FunctionID:   fnUUID,
 		FunctionSlug: functionSlug,
 		Attributes:   json.RawMessage(attrsByt),
 		Output:       data,
@@ -231,6 +252,13 @@ func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s tracingv3
 	}
 
 	return s, true
+}
+
+func parseOptionalUUID(s string) (uuid.UUID, error) {
+	if s == "" {
+		return uuid.Nil, nil
+	}
+	return uuid.Parse(s)
 }
 
 // anyToJSONBytes converts a value to []byte for storage in a JSON column,
