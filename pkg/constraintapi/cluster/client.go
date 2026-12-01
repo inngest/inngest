@@ -1,0 +1,1016 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
+	"github.com/inngest/inngest/pkg/util/errs"
+)
+
+// ClientConfig configures a Client.
+type ClientConfig struct {
+	Transport Transport
+	// Seeds are node addresses the client asks for the table.  one that
+	// answers is enough.
+	Seeds []string
+	// StreamsPerNode is how many streams the client keeps to each node.
+	// one stream is served by one goroutine on the node.  default 4.
+	StreamsPerNode int
+	// MaxFrame is the most requests one frame carries.  default 512.
+	MaxFrame int
+	// MaxInFlight is the most frames one stream has sent and not yet got an
+	// answer for.  while a stream is at this number its requests queue, and
+	// the next frame carries all of them.  default 2.
+	MaxInFlight int
+	// RetryBackoff is the initial wait before a request is sent again after a
+	// not-primary answer or a broken stream.  retries back off exponentially
+	// with jitter up to 500ms.  default 10ms.
+	RetryBackoff time.Duration
+	// DialTimeout bounds how long a single stream dial may hold its slot.
+	// default 5s.
+	DialTimeout time.Duration
+	// StreamStaleTimeout is how long a stream with in-flight requests may go
+	// without any read progress before it is failed and replaced.  default 5s.
+	StreamStaleTimeout time.Duration
+	// MaxQueue caps how many requests may wait in a single stream's unsent
+	// queue before new callers are rejected with ErrQueueFull.  default is
+	// max(MaxInFlight*MaxFrame*4, 4096).
+	MaxQueue int
+	// Protocols is the protocol versions the client speaks.  zero is the
+	// range of this binary.  tests set it to act as another release.
+	Protocols ProtocolRange
+}
+
+const (
+	defaultClientDialTimeout = 5 * time.Second
+	defaultRefreshTimeout    = 3 * time.Second
+	defaultStreamStale       = 5 * time.Second
+	maxRetryBackoff          = 500 * time.Millisecond
+	staleConsecutiveTimeouts = 3
+)
+
+var (
+	_ constraintapi.CapacityManager  = (*Client)(nil)
+	_ constraintapi.SemaphoreManager = (*Client)(nil)
+)
+
+var (
+	errStreamDown   = errors.New("cluster: client stream is down")
+	errClientClosed = errors.New("cluster: client is closed")
+	// ErrQueueFull is returned when MaxQueue requests already wait to be sent
+	// to the primary of the shard.  the primary is overloaded or slow, but it
+	// is not down, so the client backs off and does not look for a new table.
+	ErrQueueFull = errors.New("cluster: client queue to the primary is full")
+)
+
+// Client sends constraint calls to the primary of each account's shard.  it
+// is safe for concurrent use, and concurrent calls to one node share frames.
+type Client struct {
+	cfg ClientConfig
+
+	table       atomic.Pointer[Table]
+	refreshMu   sync.Mutex
+	refreshCh   chan struct{}
+	lastRefresh time.Time
+
+	// conns is replaced, never changed, so a request reads it with no lock.
+	conns  atomic.Pointer[map[string]*clientConn]
+	connMu sync.Mutex
+	closed atomic.Bool
+
+	next  atomic.Uint64
+	calls sync.Pool
+
+	metrics  clientMetrics
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	stop     chan struct{}
+	stopOnce sync.Once
+}
+
+// NewClient returns a client.  it dials nothing until the first call.
+func NewClient(cfg ClientConfig) (*Client, error) {
+	if cfg.Transport == nil || len(cfg.Seeds) == 0 {
+		return nil, errors.New("cluster: client needs a transport and a seed")
+	}
+	if cfg.StreamsPerNode <= 0 {
+		cfg.StreamsPerNode = 4
+	}
+	if cfg.MaxFrame <= 0 {
+		cfg.MaxFrame = 512
+	}
+	if cfg.MaxInFlight <= 0 {
+		cfg.MaxInFlight = 2
+	}
+	if cfg.RetryBackoff <= 0 {
+		cfg.RetryBackoff = 10 * time.Millisecond
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = defaultClientDialTimeout
+	}
+	if cfg.StreamStaleTimeout <= 0 {
+		cfg.StreamStaleTimeout = defaultStreamStale
+	}
+	cfg.Protocols = cfg.Protocols.orBinary()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	c := &Client{
+		cfg:      cfg,
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
+		stop:     make(chan struct{}),
+	}
+	c.conns.Store(&map[string]*clientConn{})
+	c.calls.New = func() any {
+		return &call{done: make(chan struct{}, 1)}
+	}
+	c.metrics.prepare(context.Background())
+	go c.reportMetrics()
+	go c.watchStreams()
+	return c, nil
+}
+
+// watchStreams periodically checks open streams for stalled/blackholed peers.
+// a stream that has requests in flight with no read progress for
+// StreamStaleTimeout is failed so waiting callers immediately retry and fail
+// over instead of hanging until TCP retransmission timeout.
+func (c *Client) watchStreams() {
+	interval := max(min(c.cfg.StreamStaleTimeout/2, time.Second), 20*time.Millisecond)
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case now := <-tick.C:
+			var failedAddr string
+			var failedAny bool
+			for addr, cn := range *c.conns.Load() {
+				for i := range cn.slots {
+					if st := cn.slots[i].st.Load(); st != nil && st.checkStale(now) {
+						failedAny = true
+						if failedAddr == "" {
+							failedAddr = addr
+						}
+					}
+				}
+			}
+			if failedAny {
+				have := uint64(0)
+				if tbl := c.table.Load(); tbl != nil {
+					have = tbl.Version
+				}
+				c.startRefresh("", failedAddr, have)
+			}
+		case <-c.stop:
+			return
+		}
+	}
+}
+
+// Close breaks every stream.  calls in flight return a retryable error.
+func (c *Client) Close() error {
+	c.stopOnce.Do(func() {
+		c.bgCancel()
+		close(c.stop)
+	})
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	c.closed.Store(true)
+	for _, cn := range *c.conns.Load() {
+		for i := range cn.slots {
+			if st := cn.slots[i].st.Load(); st != nil {
+				st.fail()
+			}
+		}
+	}
+	return nil
+}
+
+// call is one request waiting for its answer.  calls are pooled.  a call
+// whose caller gave up is marked canceled and is not put back, because the
+// stream may still inspect or write to it.
+type call struct {
+	req  Request
+	resp Response
+	// down is true when the stream broke before the answer arrived.
+	down bool
+	// canceled is set when the caller's context ends before done fires.
+	// the writer skips canceled calls so they are not sent on the wire.
+	canceled atomic.Bool
+	// done gets one signal, after resp or down is set.
+	done chan struct{}
+}
+
+// clientConn is the streams to one node.
+type clientConn struct {
+	slots []clientSlot
+}
+
+type clientSlot struct {
+	mu sync.Mutex
+	st atomic.Pointer[clientStream]
+}
+
+// clientStream is one stream to a node.  callers append to queue, and the
+// writer sends everything queued as one frame of at most max requests.  the
+// writer sends while fewer than maxInFlight batches are outstanding and total
+// in-flight requests are below the stream cap.  under load a frame then
+// carries every request that arrived during a round trip, and an idle stream
+// sends the first request at once.  the server may answer requests from a
+// frame in multiple ResponseFrames and out of order across shards, so the
+// reader matches each response to its call by Request.ID.
+type clientStream struct {
+	s            Stream
+	max          int
+	maxInFlight  int
+	maxReqs      int
+	maxQueue     int
+	staleTimeout time.Duration
+	// wake has room for one signal.  only the goroutine that set waiting to
+	// false sends on it, so the send never blocks.
+	wake chan struct{}
+	// dead is set once, with mu locked.  after that no call enters queue.
+	dead atomic.Bool
+
+	// lastProgress is the UnixNano timestamp of when inflight became
+	// non-empty or when the last ResponseFrame was received, whichever is
+	// newer.  used to detect wedged/blackholed streams.
+	lastProgress atomic.Int64
+	// consecutiveTimeouts counts caller DeadlineExceeded events since the
+	// last ResponseFrame was received on this stream.
+	consecutiveTimeouts atomic.Int32
+
+	mu sync.Mutex
+	// queue is the calls that no frame carries yet, oldest first.
+	queue []*call
+	// inflight maps Request.ID to the call awaiting its response.
+	inflight map[uint64]*call
+	// outstanding counts request frames the server has not yet acknowledged
+	// serving.  it bounds round trips through the server reader so frames
+	// coalesce under load without a stalled shard blocking the stream.
+	outstanding int
+	// waiting is true while the writer sleeps on wake.
+	waiting bool
+	// spare is a reusable call slice for take().
+	spare []*call
+}
+
+// failCalls ends every call with a broken stream.
+func failCalls(calls []*call) {
+	for _, cl := range calls {
+		cl.down = true
+		cl.done <- struct{}{}
+	}
+}
+
+// fail closes the stream and ends every call that has no answer.  without
+// it a caller with a context that never ends waits forever.
+func (st *clientStream) fail() {
+	st.mu.Lock()
+	if st.dead.Load() {
+		st.mu.Unlock()
+		return
+	}
+	st.dead.Store(true)
+	queue, inflight := st.queue, st.inflight
+	st.queue, st.inflight = nil, nil
+	wake := st.waiting
+	st.waiting = false
+	st.mu.Unlock()
+	if wake {
+		st.wake <- struct{}{}
+	}
+	_ = st.s.Close()
+	failCalls(queue)
+	for _, cl := range inflight {
+		cl.down = true
+		cl.done <- struct{}{}
+	}
+}
+
+func (st *clientStream) canSendLocked() bool {
+	return len(st.queue) > 0 && st.outstanding < st.maxInFlight && len(st.inflight) < st.maxReqs
+}
+
+// checkStale fails the stream if it has requests in flight and has made no
+// read progress for at least staleTimeout.
+func (st *clientStream) checkStale(now time.Time) bool {
+	if st.dead.Load() {
+		return false
+	}
+	st.mu.Lock()
+	stale := !st.dead.Load() && len(st.inflight) > 0 && now.Sub(time.Unix(0, st.lastProgress.Load())) >= st.staleTimeout
+	st.mu.Unlock()
+	if stale {
+		st.fail()
+		return true
+	}
+	return false
+}
+
+// recordTimeout notes a caller deadline expiration on this stream and fails
+// the stream if it has in-flight requests and has made no read progress for
+// too long.
+func (st *clientStream) recordTimeout(now time.Time) bool {
+	st.mu.Lock()
+	hasInflight := len(st.inflight) > 0
+	st.mu.Unlock()
+	if !hasInflight {
+		return false
+	}
+	n := st.consecutiveTimeouts.Add(1)
+	since := now.Sub(time.Unix(0, st.lastProgress.Load()))
+	if since >= st.staleTimeout || (n >= staleConsecutiveTimeouts && since >= min(st.staleTimeout, time.Second)) {
+		st.fail()
+		return true
+	}
+	return false
+}
+
+// enqueue adds a call to the next frame.  it returns errStreamDown when the
+// stream is down or stale, and ErrQueueFull when its queue is full.  the call
+// is then not queued and gets no signal.
+func (st *clientStream) enqueue(cl *call) error {
+	st.mu.Lock()
+	if st.dead.Load() {
+		st.mu.Unlock()
+		return errStreamDown
+	}
+	if len(st.inflight) > 0 && time.Since(time.Unix(0, st.lastProgress.Load())) >= st.staleTimeout {
+		st.mu.Unlock()
+		st.fail()
+		return errStreamDown
+	}
+	if len(st.queue) >= st.maxQueue {
+		// Drop canceled calls before rejecting for backpressure.
+		n := 0
+		for _, q := range st.queue {
+			if !q.canceled.Load() {
+				st.queue[n] = q
+				n++
+			}
+		}
+		clear(st.queue[n:])
+		st.queue = st.queue[:n]
+		if n := len(st.queue); n >= st.maxQueue {
+			st.mu.Unlock()
+			return fmt.Errorf("%w: %d requests wait to be sent", ErrQueueFull, n)
+		}
+	}
+	st.queue = append(st.queue, cl)
+	wake := st.waiting && st.canSendLocked()
+	if wake {
+		st.waiting = false
+	}
+	st.mu.Unlock()
+	if wake {
+		st.wake <- struct{}{}
+	}
+	return nil
+}
+
+// take removes the non-canceled calls of the next frame from queue.  the
+// caller has mu.
+func (st *clientStream) take() []*call {
+	limit := min(st.max, st.maxReqs-len(st.inflight))
+	calls := st.spare[:0]
+	st.spare = nil
+	i := 0
+	for i < len(st.queue) && len(calls) < limit {
+		cl := st.queue[i]
+		i++
+		if cl.canceled.Load() {
+			continue
+		}
+		calls = append(calls, cl)
+	}
+	if i == len(st.queue) {
+		clear(st.queue)
+		st.queue = st.queue[:0]
+	} else {
+		n := copy(st.queue, st.queue[i:])
+		clear(st.queue[n:])
+		st.queue = st.queue[:n]
+	}
+	return calls
+}
+
+func (st *clientStream) write() {
+	var id uint64
+	for {
+		st.mu.Lock()
+		for !st.canSendLocked() {
+			if st.dead.Load() {
+				st.mu.Unlock()
+				return
+			}
+			st.waiting = true
+			st.mu.Unlock()
+			<-st.wake
+			st.mu.Lock()
+		}
+		// the requests are copied with mu locked.  after the calls are in
+		// inflight, fail can end them, and their callers put them back in
+		// the pool.
+		calls := st.take()
+		if len(calls) == 0 {
+			st.spare = calls[:0]
+			st.mu.Unlock()
+			continue
+		}
+		if len(st.inflight) == 0 {
+			st.lastProgress.Store(time.Now().UnixNano())
+		}
+		reqs := make([]Request, len(calls))
+		for i, cl := range calls {
+			id++
+			cl.req.ID = id
+			reqs[i] = cl.req
+			st.inflight[id] = cl
+		}
+		st.outstanding++
+		clear(calls)
+		st.spare = calls[:0]
+		st.mu.Unlock()
+		if err := st.s.Send(RequestFrame{Reqs: reqs}); err != nil {
+			st.fail()
+			return
+		}
+	}
+}
+
+func (st *clientStream) read() {
+	defer st.fail()
+	var matched []*call
+	for {
+		m, err := st.s.Recv()
+		if err != nil {
+			return
+		}
+		f, ok := m.(ResponseFrame)
+		if !ok {
+			return
+		}
+		st.lastProgress.Store(time.Now().UnixNano())
+		st.consecutiveTimeouts.Store(0)
+		matched = matched[:0]
+		st.mu.Lock()
+		if st.dead.Load() {
+			st.mu.Unlock()
+			return
+		}
+		for i := range f.Resps {
+			if _, ok := st.inflight[f.Resps[i].ID]; !ok {
+				st.mu.Unlock()
+				return
+			}
+		}
+		for i := range f.Resps {
+			id := f.Resps[i].ID
+			cl := st.inflight[id]
+			delete(st.inflight, id)
+			matched = append(matched, cl)
+		}
+		if f.Ack && st.outstanding > 0 {
+			st.outstanding--
+		}
+		// the writer goes first, so the next frame is on its way while this
+		// one is handed to its callers.
+		wake := st.waiting && st.canSendLocked()
+		if wake {
+			st.waiting = false
+		}
+		st.mu.Unlock()
+		if wake {
+			st.wake <- struct{}{}
+		}
+		for i, cl := range matched {
+			cl.resp = f.Resps[i]
+			cl.done <- struct{}{}
+		}
+		clear(matched)
+	}
+}
+
+// stream returns a live stream to addr, dialing one when the slot is empty
+// or its stream broke.  peer is the protocol range the table has for the
+// node at addr.  only a dial checks it.
+func (c *Client) stream(ctx context.Context, addr string, peer ProtocolRange) (*clientStream, error) {
+	cn := (*c.conns.Load())[addr]
+	if cn == nil {
+		c.connMu.Lock()
+		old := *c.conns.Load()
+		if cn = old[addr]; cn == nil {
+			cn = &clientConn{slots: make([]clientSlot, c.cfg.StreamsPerNode)}
+			grown := make(map[string]*clientConn, len(old)+1)
+			for k, v := range old {
+				grown[k] = v
+			}
+			grown[addr] = cn
+			c.conns.Store(&grown)
+		}
+		c.connMu.Unlock()
+	}
+	slot := &cn.slots[c.next.Add(1)%uint64(len(cn.slots))]
+	if st := slot.st.Load(); st != nil && !st.dead.Load() {
+		return st, nil
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if st := slot.st.Load(); st != nil && !st.dead.Load() {
+		return st, nil
+	}
+	if c.closed.Load() {
+		return nil, errClientClosed
+	}
+	if err := checkSend(RequestFrame{}, c.cfg.Protocols, peer); err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
+	s, err := c.cfg.Transport.Dial(dialCtx, addr)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	maxReqs := max(c.cfg.MaxInFlight*c.cfg.MaxFrame, 1024)
+	maxQueue := c.cfg.MaxQueue
+	if maxQueue <= 0 {
+		maxQueue = max(maxReqs*4, 4096)
+	}
+	st := &clientStream{
+		s:            s,
+		max:          c.cfg.MaxFrame,
+		maxInFlight:  c.cfg.MaxInFlight,
+		maxReqs:      maxReqs,
+		maxQueue:     maxQueue,
+		staleTimeout: c.cfg.StreamStaleTimeout,
+		wake:         make(chan struct{}, 1),
+		inflight:     make(map[uint64]*call, c.cfg.MaxFrame),
+	}
+	st.lastProgress.Store(time.Now().UnixNano())
+	go st.write()
+	go st.read()
+	slot.st.Store(st)
+	if c.closed.Load() {
+		st.fail()
+	}
+	return st, nil
+}
+
+// send queues one request on a stream to addr and waits for its answer.
+func (c *Client) send(ctx context.Context, addr string, peer ProtocolRange, req *Request) (Response, error) {
+	// done is nil for a context that never ends.
+	done := ctx.Done()
+	if done != nil {
+		select {
+		case <-done:
+			return Response{}, ctx.Err()
+		default:
+		}
+	}
+	st, err := c.stream(ctx, addr, peer)
+	if err != nil {
+		return Response{}, err
+	}
+	cl := c.calls.Get().(*call)
+	cl.canceled.Store(false)
+	cl.req = *req
+	if err := st.enqueue(cl); err != nil {
+		c.put(cl)
+		return Response{}, err
+	}
+	if done == nil {
+		<-cl.done
+	} else {
+		select {
+		case <-cl.done:
+		case <-done:
+			cl.canceled.Store(true)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				st.recordTimeout(time.Now())
+			}
+			// Do not return cl to the pool: st still owns it and may write to it.
+			return Response{}, ctx.Err()
+		}
+	}
+	if cl.down {
+		c.put(cl)
+		return Response{}, errStreamDown
+	}
+	resp := cl.resp
+	c.put(cl)
+	return resp, nil
+}
+
+func (c *Client) put(cl *call) {
+	cl.req, cl.resp, cl.down = Request{}, Response{}, false
+	c.calls.Put(cl)
+}
+
+// fetchTable asks one node for its table.
+func (c *Client) fetchTable(ctx context.Context, addr string) (*Table, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	s, err := c.cfg.Transport.Dial(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	// the close also ends the receive when ctx ends first.
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	defer stop()
+	defer s.Close()
+	if err := s.Send(TableRequest{}); err != nil {
+		return nil, err
+	}
+	m, err := s.Recv()
+	if err != nil {
+		return nil, err
+	}
+	r, ok := m.(TableReply)
+	if !ok || r.Table == nil {
+		return nil, fmt.Errorf("cluster: %s sent no table", addr)
+	}
+	return r.Table, nil
+}
+
+// startRefresh kicks off an asynchronous singleflight table refresh on a
+// bounded detached context and returns a channel closed when it finishes, or
+// nil if no refresh was started.
+func (c *Client) startRefresh(hint, failedAddr string, have uint64) <-chan struct{} {
+	if c.closed.Load() {
+		return nil
+	}
+	if cur := c.table.Load(); cur != nil && cur.Version > have {
+		return nil
+	}
+	c.refreshMu.Lock()
+	cur := c.table.Load()
+	if cur != nil && cur.Version > have {
+		c.refreshMu.Unlock()
+		return nil
+	}
+	if c.refreshCh == nil {
+		if time.Since(c.lastRefresh) < c.cfg.RetryBackoff {
+			c.refreshMu.Unlock()
+			return nil
+		}
+		ch := make(chan struct{})
+		c.refreshCh = ch
+		go func() {
+			defer func() {
+				c.refreshMu.Lock()
+				if c.bgCtx.Err() == nil {
+					c.lastRefresh = time.Now()
+				}
+				c.refreshCh = nil
+				c.refreshMu.Unlock()
+				close(ch)
+			}()
+			rctx, cancel := context.WithTimeout(c.bgCtx, defaultRefreshTimeout)
+			defer cancel()
+			c.doRefresh(rctx, hint, failedAddr, cur)
+		}()
+	}
+	ch := c.refreshCh
+	c.refreshMu.Unlock()
+	return ch
+}
+
+// refresh looks for a table newer than version have, at hint first, then live
+// nodes from the current table, then static seeds (deferring failedAddr to
+// last).  the lookup runs on a bounded detached context so refreshMu is never
+// held across network dials and short-deadline callers cannot abort or poison
+// the refresh for others.
+func (c *Client) refresh(ctx context.Context, hint, failedAddr string, have uint64) {
+	ch := c.startRefresh(hint, failedAddr, have)
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	}
+}
+
+func (c *Client) doRefresh(ctx context.Context, hint, failedAddr string, cur *Table) {
+	addrs := make([]string, 0, len(c.cfg.Seeds)+4)
+	if hint != "" && hint != failedAddr {
+		addrs = append(addrs, hint)
+	}
+	// Prefer live addresses from the current table before static seeds so
+	// rotated/dead seed IPs cannot starve refreshes on long-lived clients.
+	if cur != nil {
+		for _, n := range cur.Nodes {
+			if n.Addr != failedAddr {
+				addrs = append(addrs, n.Addr)
+			}
+		}
+	}
+	for _, s := range c.cfg.Seeds {
+		if s != failedAddr {
+			addrs = append(addrs, s)
+		}
+	}
+	if failedAddr != "" {
+		addrs = append(addrs, failedAddr)
+	}
+	asked := make(map[string]bool, len(addrs))
+	for _, addr := range addrs {
+		if addr == "" || asked[addr] {
+			continue
+		}
+		asked[addr] = true
+		if ctx.Err() != nil {
+			return
+		}
+		tbl, err := c.fetchTable(ctx, addr)
+		if err != nil || len(tbl.Shards) == 0 {
+			continue
+		}
+		if cur == nil || tbl.Version > cur.Version {
+			c.table.Store(tbl)
+			c.pruneConns(tbl)
+			c.metrics.refreshes[refreshUpdated].Add(1)
+			return
+		}
+	}
+	c.metrics.refreshes[refreshNotFound].Add(1)
+}
+
+// pruneConns removes cached connection pools for addresses that are no longer
+// in tbl.Nodes and closes any open streams on them.
+func (c *Client) pruneConns(tbl *Table) {
+	if tbl == nil || len(tbl.Nodes) == 0 {
+		return
+	}
+	live := make(map[string]struct{}, len(tbl.Nodes))
+	for _, n := range tbl.Nodes {
+		if n.Addr != "" {
+			live[n.Addr] = struct{}{}
+		}
+	}
+	var removed []*clientConn
+	c.connMu.Lock()
+	old := *c.conns.Load()
+	for addr := range old {
+		if _, ok := live[addr]; !ok {
+			removed = append(removed, old[addr])
+		}
+	}
+	if len(removed) > 0 {
+		kept := make(map[string]*clientConn, len(old)-len(removed))
+		for addr, cn := range old {
+			if _, ok := live[addr]; ok {
+				kept[addr] = cn
+			}
+		}
+		c.conns.Store(&kept)
+	}
+	c.connMu.Unlock()
+	for _, cn := range removed {
+		for i := range cn.slots {
+			if st := cn.slots[i].st.Load(); st != nil {
+				st.fail()
+			}
+		}
+	}
+}
+
+// do sends one request to the primary of the account's shard.  a broken
+// stream, a refused dial and a not-primary answer make it look for a newer
+// table and send again, until ctx ends.  every other answer is returned.
+func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Response, errs.InternalError) {
+	last := errors.New("no table")
+	var start time.Time
+	if rand.Uint32()%clientSampleEvery == 0 {
+		start = time.Now()
+	}
+	op := min(int(req.Op), len(opNames)-1)
+	backoff := c.cfg.RetryBackoff
+	maxBackoff := max(c.cfg.RetryBackoff, maxRetryBackoff)
+	for {
+		if c.closed.Load() {
+			c.metrics.unavailable[op].Add(1)
+			return Response{}, errs.Wrap(0, true, "%w", errClientClosed)
+		}
+		var have uint64
+		hint := ""
+		failedAddr := ""
+		retry := retryNoTable
+		if tbl := c.table.Load(); tbl != nil {
+			have = tbl.Version
+			if shard := tbl.ShardOf(account); shard >= 0 {
+				row := tbl.Shards[shard]
+				if info := tbl.Nodes[row.Primary]; info.Addr != "" {
+					addr := info.Addr
+					resp, err := c.send(ctx, addr, info.Protocols, req)
+					switch {
+					case errors.Is(err, ErrQueueFull):
+						last = err
+						retry = retryQueueFull
+					case err != nil:
+						last = err
+						failedAddr = addr
+						retry = retrySendFailed
+					case resp.Err == nil || resp.Err.NotPrimary == nil:
+						if !start.IsZero() {
+							c.metrics.duration[op].Observe(metrics.ConstraintStoreLatencyBoundaries, time.Since(start).Microseconds())
+						}
+						return resp, nil
+					default:
+						last = resp.Err.NotPrimary
+						retry = retryNotPrimary
+						if resp.Err.NotPrimary.Addr != addr {
+							hint = resp.Err.NotPrimary.Addr
+						}
+					}
+				} else {
+					last = fmt.Errorf("shard %d has no primary", shard)
+					retry = retryNoPrimary
+				}
+			}
+		}
+		c.metrics.retries[retry].Add(1)
+		switch {
+		case retry == retryQueueFull:
+			// the table is right.  a refresh only adds load.
+		case ctx.Err() == nil:
+			c.refresh(ctx, hint, failedAddr, have)
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// Kick off a detached refresh so subsequent callers discover a
+			// failover even when individual callers time out.
+			c.startRefresh(hint, failedAddr, have)
+		}
+		if ctx.Err() == nil {
+			if tbl := c.table.Load(); tbl != nil && tbl.Version > have {
+				backoff = c.cfg.RetryBackoff
+				continue
+			}
+		}
+		half := backoff / 2
+		wait := half + time.Duration(rand.Int64N(int64(backoff-half)+1))
+		backoff = min(backoff*2, maxBackoff)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			c.metrics.unavailable[op].Add(1)
+			if retry == retryQueueFull {
+				return Response{}, errs.Wrap(0, true, "cluster: the primary is overloaded: %w: %w", ctx.Err(), last)
+			}
+			return Response{}, errs.Wrap(0, true, "cluster: no answer from a primary: %w: last error: %v", ctx.Err(), last)
+		}
+	}
+}
+
+// internalError is the error of an answered request.
+func internalError(e *ResponseError) errs.InternalError {
+	return errs.Wrap(0, e.Retryable, "%s", e.Message)
+}
+
+// Check implements constraintapi.CapacityManager.
+func (c *Client) Check(ctx context.Context, req *constraintapi.CapacityCheckRequest) (*constraintapi.CapacityCheckResponse, errs.UserError, errs.InternalError) {
+	resp, err := c.do(ctx, req.AccountID, &Request{
+		Op:    OpCheck,
+		Check: req,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if e := resp.Err; e != nil {
+		if e.User {
+			return nil, errs.WrapUser(0, e.Retryable, "%s", e.Message), nil
+		}
+		return nil, nil, internalError(e)
+	}
+	return resp.Check, nil, nil
+}
+
+// Acquire implements constraintapi.CapacityManager.
+func (c *Client) Acquire(ctx context.Context, req *constraintapi.CapacityAcquireRequest) (*constraintapi.CapacityAcquireResponse, errs.InternalError) {
+	resp, err := c.do(ctx, req.AccountID, &Request{
+		Op:      OpAcquire,
+		Acquire: req,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Err != nil {
+		return nil, internalError(resp.Err)
+	}
+	return resp.Acquire, nil
+}
+
+// ExtendLease implements constraintapi.CapacityManager.
+func (c *Client) ExtendLease(ctx context.Context, req *constraintapi.CapacityExtendLeaseRequest) (*constraintapi.CapacityExtendLeaseResponse, errs.InternalError) {
+	resp, err := c.do(ctx, req.AccountID, &Request{
+		Op:     OpExtend,
+		Extend: req,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Err != nil {
+		return nil, internalError(resp.Err)
+	}
+	return resp.Extend, nil
+}
+
+// Release implements constraintapi.CapacityManager.
+func (c *Client) Release(ctx context.Context, req *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
+	resp, err := c.do(ctx, req.AccountID, &Request{
+		Op:      OpRelease,
+		Release: req,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Err != nil {
+		return nil, internalError(resp.Err)
+	}
+	return resp.Release, nil
+}
+
+// semaphore runs one SemaphoreManager call.
+func (c *Client) semaphore(ctx context.Context, op Op, args *SemaphoreArgs) (*SemaphoreResult, error) {
+	resp, err := c.do(ctx, args.AccountID, &Request{
+		Op:        op,
+		Semaphore: args,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Err != nil {
+		return nil, internalError(resp.Err)
+	}
+	if resp.Semaphore == nil {
+		return nil, errs.Wrap(0, false, "cluster: semaphore answer has no body")
+	}
+	return resp.Semaphore, nil
+}
+
+// SetCapacity implements constraintapi.SemaphoreManager.
+func (c *Client) SetCapacity(ctx context.Context, accountID uuid.UUID, name, idempotencyKey string, capacity int64) (constraintapi.SetResult, error) {
+	res, err := c.semaphore(ctx, OpSetCapacity, &SemaphoreArgs{
+		AccountID:      accountID,
+		Name:           name,
+		IdempotencyKey: idempotencyKey,
+		Value:          capacity,
+	})
+	if err != nil {
+		return constraintapi.SetResult{}, err
+	}
+	return constraintapi.SetResult{
+		Applied:  res.Applied,
+		Capacity: res.Capacity,
+	}, nil
+}
+
+// AdjustCapacity implements constraintapi.SemaphoreManager.
+func (c *Client) AdjustCapacity(ctx context.Context, accountID uuid.UUID, name, idempotencyKey string, delta int64) (constraintapi.AdjustResult, error) {
+	res, err := c.semaphore(ctx, OpAdjustCapacity, &SemaphoreArgs{
+		AccountID:      accountID,
+		Name:           name,
+		IdempotencyKey: idempotencyKey,
+		Value:          delta,
+	})
+	if err != nil {
+		return constraintapi.AdjustResult{}, err
+	}
+	return constraintapi.AdjustResult{
+		Applied:  res.Applied,
+		Capacity: res.Capacity,
+	}, nil
+}
+
+// GetCapacity implements constraintapi.SemaphoreManager.
+func (c *Client) GetCapacity(ctx context.Context, accountID uuid.UUID, name, evaluatedKeyHash string) (capacity int64, usage int64, err error) {
+	res, err := c.semaphore(ctx, OpGetCapacity, &SemaphoreArgs{
+		AccountID:        accountID,
+		Name:             name,
+		EvaluatedKeyHash: evaluatedKeyHash,
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return res.Capacity, res.Usage, nil
+}
+
+// ReleaseSemaphore implements constraintapi.SemaphoreManager.
+func (c *Client) ReleaseSemaphore(ctx context.Context, accountID uuid.UUID, name, evaluatedKeyHash, idempotencyKey string, weight int64) error {
+	_, err := c.semaphore(ctx, OpReleaseSemaphore, &SemaphoreArgs{
+		AccountID:        accountID,
+		Name:             name,
+		EvaluatedKeyHash: evaluatedKeyHash,
+		IdempotencyKey:   idempotencyKey,
+		Value:            weight,
+	})
+	return err
+}

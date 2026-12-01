@@ -24,25 +24,33 @@ import (
 	"go.uber.org/fx"
 )
 
-// capacityManager is the capacity manager of the Constraint API.  the lease
-// scavenger uses it to release expired leases.
-type capacityManager interface {
-	constraintapi.CapacityManager
-	constraintapi.CapacityLeaseScavenger
+type constraintAPIParams struct {
+	fx.In
+
+	Context     context.Context
+	Experiments experiments
+	Log         logger.Logger
+	Clients     *redisClients
+	Lifecycle   fx.Lifecycle
 }
 
 type constraintAPI struct {
 	fx.Out
 
 	Semaphores constraintapi.SemaphoreManager
-	Capacity   capacityManager
+	Capacity   constraintapi.CapacityManager
+	Scavenger  constraintapi.CapacityLeaseScavenger
 }
 
-func newConstraintAPI(clients *redisClients) (constraintAPI, error) {
+func newConstraintAPI(p constraintAPIParams) (constraintAPI, error) {
+	if p.Experiments.inMemoryConstraintStore {
+		return newInMemoryConstraintAPI(p.Context, p.Log, p.Lifecycle)
+	}
+
 	cm, err := constraintapi.NewRedisCapacityManager(
 		constraintapi.WithClock(clockwork.NewRealClock()),
 		constraintapi.WithShardName("default"),
-		constraintapi.WithClient(clients.unsharded),
+		constraintapi.WithClient(p.Clients.unsharded),
 		constraintapi.WithEnableHighCardinalityInstrumentation(func(ctx context.Context, accountID, envID, functionID uuid.UUID) (enable bool) {
 			return false
 		}),
@@ -51,8 +59,9 @@ func newConstraintAPI(clients *redisClients) (constraintAPI, error) {
 		return constraintAPI{}, fmt.Errorf("could not create constraint API: %w", err)
 	}
 	return constraintAPI{
-		Semaphores: constraintapi.NewRedisSemaphoreManager(clients.unsharded),
+		Semaphores: constraintapi.NewRedisSemaphoreManager(p.Clients.unsharded),
 		Capacity:   cm,
+		Scavenger:  cm,
 	}, nil
 }
 
@@ -80,7 +89,7 @@ type queueParams struct {
 	CQRS        cqrs.Manager
 	Unsharded   *redis_state.UnshardedClient
 	RunService  sv2.RunService
-	Capacity    capacityManager
+	Capacity    constraintapi.CapacityManager
 }
 
 type queueResult struct {
