@@ -175,7 +175,10 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 	// any parent function that invoked this run. Defer events are published as
 	// part of the same finishHandler call.
 	if finalizationClaim.Claimed() {
-		if err := e.finalizeEvents(ctx, opts, deferEvents); err != nil {
+		_, err := util.WithRetry(ctx, "executor.finalizeEvents", func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, e.finalizeEvents(ctx, opts, deferEvents)
+		}, util.NewRetryConf())
+		if err != nil {
 			if releaseErr := finalizationClaim.Release(ctx); releaseErr != nil {
 				logger.StdlibLogger(ctx).Warn(
 					"error releasing finalization claim after failed publish",

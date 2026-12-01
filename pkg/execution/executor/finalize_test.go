@@ -16,6 +16,7 @@ import (
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/tracing"
+	"github.com/inngest/inngest/pkg/util"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -375,11 +376,10 @@ func TestFinalize_PreservesStateOnPublishFailure(t *testing.T) {
 	ms.On("LoadEvents", mock.Anything, mock.Anything).Return([]json.RawMessage{json.RawMessage(`{"name":"test.event"}`)}, nil)
 	ms.On("LoadDefers", mock.Anything, mock.Anything).Return(map[string]sv2.Defer{}, nil)
 
-	publishErr := errors.New("transient broker error")
-	finishHandlerCalled := false
+	finishHandlerCalls := 0
 	finishHandler := func(ctx context.Context, id sv2.ID, evts []event.Event) error {
-		finishHandlerCalled = true
-		return publishErr
+		finishHandlerCalls++
+		return errors.New("transient broker error")
 	}
 
 	e := &executor{
@@ -408,22 +408,25 @@ func TestFinalize_PreservesStateOnPublishFailure(t *testing.T) {
 
 	err := e.Finalize(context.Background(), opts)
 	require.Error(t, err)
-	require.ErrorIs(t, err, publishErr)
-	require.True(t, finishHandlerCalled)
+	require.ErrorIs(t, err, util.ErrMaxAttemptReached)
+	require.Equal(t, 5, finishHandlerCalls)
 
 	// Verify Delete was NOT called when publish failed so that state remains durable for retries
 	ms.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestFinalize_DeletesStateOnPublishSuccess(t *testing.T) {
+func TestFinalize_RetriesPublishBeforeDeletingState(t *testing.T) {
 	ms := new(mockRunServiceForFinalize)
 	ms.On("LoadEvents", mock.Anything, mock.Anything).Return([]json.RawMessage{json.RawMessage(`{"name":"test.event"}`)}, nil)
 	ms.On("LoadDefers", mock.Anything, mock.Anything).Return(map[string]sv2.Defer{}, nil)
 	ms.On("Delete", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	finishHandlerCalled := false
+	finishHandlerCalls := 0
 	finishHandler := func(ctx context.Context, id sv2.ID, evts []event.Event) error {
-		finishHandlerCalled = true
+		finishHandlerCalls++
+		if finishHandlerCalls < 3 {
+			return errors.New("transient broker error")
+		}
 		return nil
 	}
 
@@ -460,7 +463,7 @@ func TestFinalize_DeletesStateOnPublishSuccess(t *testing.T) {
 
 	err := e.Finalize(context.Background(), opts)
 	require.NoError(t, err)
-	require.True(t, finishHandlerCalled)
+	require.Equal(t, 3, finishHandlerCalls)
 
 	// Verify Delete was called after publish succeeded
 	ms.AssertCalled(t, "Delete", mock.Anything, opts.Metadata.ID, mock.Anything)
