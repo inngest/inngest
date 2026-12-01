@@ -230,6 +230,11 @@ type Store struct {
 	// cut is closed to stop the drain at once.
 	cut     chan struct{}
 	cutOnce sync.Once
+
+	// lastReady tracks readiness transitions in Store.run so we log once on
+	// becoming ready or dropping out of ready without per-second spam.
+	wasReady          bool
+	lastUnreadyReason admin.UnreadyReason
 }
 
 // Module provides a *Store and adds its servicefx.Task.  the app must also

@@ -1275,6 +1275,7 @@ func TestClientBlackholedStreamFailsOverAndRefreshes(t *testing.T) {
 	var tablePtr atomic.Pointer[Table]
 	tablePtr.Store(tblV1)
 
+	var newPrimaryReqs atomic.Int32
 	// Old primary answers normally until stalled (blackholed).
 	serveNode := func(name string) {
 		ln, err := net.Transport(name).Listen(name, func(s Stream) {
@@ -1289,6 +1290,9 @@ func TestClientBlackholedStreamFailsOverAndRefreshes(t *testing.T) {
 					_ = s.Send(TableReply{Table: tablePtr.Load()})
 					return
 				case RequestFrame:
+					if name == newPrimary {
+						newPrimaryReqs.Add(int32(len(f.Reqs)))
+					}
 					resps := make([]Response, len(f.Reqs))
 					for i, q := range f.Reqs {
 						resps[i] = Response{
@@ -1313,7 +1317,7 @@ func TestClientBlackholedStreamFailsOverAndRefreshes(t *testing.T) {
 		Seeds:              []string{oldPrimary, newPrimary},
 		StreamsPerNode:     1,
 		RetryBackoff:       5 * time.Millisecond,
-		StreamStaleTimeout: 100 * time.Millisecond,
+		StreamStaleTimeout: 120 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	defer cl.Close()
@@ -1327,18 +1331,20 @@ func TestClientBlackholedStreamFailsOverAndRefreshes(t *testing.T) {
 	tablePtr.Store(tblV2)
 	net.Stall("client", oldPrimary)
 
-	// A caller with a short timeout hits the blackholed stream and times out;
-	// this should fail the stale stream and trigger a detached table refresh.
-	shortCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	// A caller whose deadline is shorter than StreamStaleTimeout hits the
+	// blackholed stream and times out cleanly.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	_, ierr := cl.Acquire(shortCtx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
 	cancel()
 	require.ErrorIs(t, ierr, context.DeadlineExceeded)
 
-	// The next caller should seamlessly succeed on newPrimary.
+	// The next caller waits past StreamStaleTimeout; watchStreams fails the
+	// blackholed stream, refreshes the table, and fails over to newPrimary.
 	ctx, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
 	_, ierr = cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
 	require.NoError(t, ierr)
+	require.Positive(t, newPrimaryReqs.Load(), "failover request must be served by newPrimary")
 }
 
 func TestClientShortDeadlineDoesNotPoisonRefresh(t *testing.T) {

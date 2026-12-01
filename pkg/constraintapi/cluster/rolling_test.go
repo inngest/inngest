@@ -167,11 +167,17 @@ func TestRollingDeploy(t *testing.T) {
 	waitAll(t, "no raise", newNodes, func(tbl *cluster.Table) bool {
 		return tbl.ActiveProtocol() == cluster.ProtocolVersion
 	})
-	setAddr := cluster.FutureSetAddr{
-		Node: "n1",
-		Addr: "n1-moved",
+	// Pick a non-leader voter to test FutureSetAddr so moving its table address
+	// does not break follower -> leader proposal forwarding.
+	target := "n1"
+	if leader := coords["n0"].Leader(); leader == target {
+		target = "n0"
 	}
-	err := propose(t, coords["n1"], setAddr)
+	setAddr := cluster.FutureSetAddr{
+		Node: target,
+		Addr: target + "-moved",
+	}
+	err := propose(t, coords[target], setAddr)
 	require.ErrorIs(t, err, cluster.ErrRejected)
 	require.ErrorContains(t, err, "protocol version")
 
@@ -184,7 +190,7 @@ func TestRollingDeploy(t *testing.T) {
 	})
 	require.NoError(t, propose(t, coords["n2"], setAddr))
 	waitAll(t, "next command", newNodes, func(tbl *cluster.Table) bool {
-		return tbl.Nodes["n1"].Addr == "n1-moved"
+		return tbl.Nodes[target].Addr == target+"-moved"
 	})
 
 	// the node of the old release that gets the Raft log stops at the
@@ -197,7 +203,17 @@ func TestRollingDeploy(t *testing.T) {
 	}
 	require.ErrorContains(t, listener.Err(), "protocol version")
 	tbl, _ := listener.Table()
-	require.Equal(t, "n1", tbl.Nodes["n1"].Addr)
+	require.Equal(t, target, tbl.Nodes[target].Addr)
+
+	// Restore target's routable address before testing follower -> leader
+	// forwarding in case leadership shifts onto target.
+	require.NoError(t, propose(t, coords[target], cluster.FutureSetAddr{
+		Node: target,
+		Addr: target,
+	}))
+	waitAll(t, "restore addr", newNodes, func(tbl *cluster.Table) bool {
+		return tbl.Nodes[target].Addr == target
+	})
 
 	// a node of the old release cannot register after the raise.  the
 	// refusal passes through the Raft leader to a node that is not it.

@@ -1,14 +1,18 @@
 package clusterfx
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster/tcp"
+	"github.com/inngest/inngest/pkg/logger"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
@@ -134,4 +138,41 @@ func TestMetricsConfig(t *testing.T) {
 		cfg.Metrics = kind
 		require.NoError(t, cfg.defaults(), kind)
 	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestReadyAndBootstrapLogs(t *testing.T) {
+	cfgs := testConfigs(t, 3, 3, 4, 3)
+	var logs syncLogBuffer
+	logr := logger.FromSlog(slog.New(slog.NewTextHandler(&logs, nil)), slog.LevelInfo)
+	for i := range cfgs {
+		cfgs[i].Logger = logr
+	}
+	var nodes []*testNode
+	for _, cfg := range cfgs {
+		nodes = append(nodes, startNode(t, cfg))
+	}
+	waitReady(t, "formation", nodes)
+
+	require.Eventually(t, func() bool {
+		out := logs.String()
+		return strings.Contains(out, "raft: bootstrapped cluster") &&
+			strings.Count(out, "constraint store node ready") == 3
+	}, testWait, 50*time.Millisecond, logs.String())
 }

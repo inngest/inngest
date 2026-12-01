@@ -137,6 +137,10 @@ func (b *logBuffer) logger() logger.Logger {
 	return logger.FromSlog(slog.New(slog.NewTextHandler(b, nil)), slog.LevelInfo)
 }
 
+func (b *logBuffer) debugLogger() logger.Logger {
+	return logger.FromSlog(slog.New(slog.NewTextHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug})), slog.LevelDebug)
+}
+
 // TestPasswordLengths checks that the listener keeps only the SHA-256
 // digests of its passwords, accepts each of them and refuses a password
 // that is shorter, longer or different.
@@ -278,6 +282,23 @@ func TestRefusalLog(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(tlsLogs.String(), "TLS handshake")
 	}, 5*time.Second, 10*time.Millisecond)
+
+	// A peer closing the socket before sending a ClientHello (for example, a
+	// cancelled discovery probe) must not emit the scary credentials warning.
+	var abortLogs logBuffer
+	abortLn, err := (&Transport{
+		ServerTLS: serverTLS,
+		Logger:    abortLogs.debugLogger(),
+	}).Listen("127.0.0.1:0", func(s cluster.Stream) { _ = s.Close() })
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = abortLn.Close() })
+	raw, err := net.Dial("tcp", abortLn.(*Listener).Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+	require.Eventually(t, func() bool {
+		return strings.Contains(abortLogs.String(), "peer closed connection during handshake")
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NotContains(t, abortLogs.String(), "refused a connection")
 }
 
 // tlsListen starts a listener with serverTLS that accepts every stream.
