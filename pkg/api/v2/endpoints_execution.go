@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
+	"github.com/inngest/inngest/pkg/domain"
+	"github.com/inngest/inngest/pkg/execution/loops"
 	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/oklog/ulid/v2"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -76,5 +78,67 @@ func (s *Service) GetLoopInbox(ctx context.Context, req *apiv2.GetLoopInboxReque
 		Metadata: &apiv2.ResponseMetadata{
 			FetchedAt: timestamppb.New(time.Now()),
 		},
+	}, nil
+}
+
+// GetLoopState returns the committed state of the instance of a loop function
+// for a key.  it reads only, so a caller sees whatever the last run for the
+// key committed.
+func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateRequest) (*apiv2.GetLoopStateResponse, error) {
+	if req.AppId == "" || req.FunctionId == "" {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "App ID and function ID are required")
+	}
+	if req.Key == "" {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "A loop key is required")
+	}
+
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_GetLoopState_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited, "API rate limit exceeded")
+	}
+
+	if s.loopStates == nil || s.functions == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Get loop state is not implemented")
+	}
+
+	fn, err := s.functions.GetFunctionByApp(ctx, decodePathParam(req.AppId), decodePathParam(req.FunctionId))
+	if err != nil {
+		return nil, s.getFunctionError(err)
+	}
+
+	id := loops.NewID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, req.Key)
+
+	snap, err := s.loopStates.Load(ctx, id)
+	if err != nil && !errors.Is(err, loops.ErrNotFound) {
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to load loop state")
+	}
+
+	// an expired record stays in the store until its expiry item deletes
+	// it.  the instance is already gone.
+	if snap.IsExpired(time.Now()) {
+		snap = loops.Snapshot{}
+	}
+
+	metadata := &apiv2.ResponseMetadata{FetchedAt: timestamppb.New(time.Now())}
+
+	// a caller that says which version it has gets the state only when a
+	// later commit moved it.
+	if req.Version != nil && *req.Version > 0 && *req.Version == snap.Counter {
+		return &apiv2.GetLoopStateResponse{
+			Data:     &apiv2.LoopState{Version: snap.Counter, Unchanged: true},
+			Metadata: metadata,
+		}, nil
+	}
+
+	state := structpb.NewNullValue()
+	if snap.State != nil {
+		state = &structpb.Value{}
+		if err := state.UnmarshalJSON(snap.State); err != nil {
+			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to decode loop state")
+		}
+	}
+
+	return &apiv2.GetLoopStateResponse{
+		Data:     &apiv2.LoopState{State: state, Version: snap.Counter},
+		Metadata: metadata,
 	}, nil
 }

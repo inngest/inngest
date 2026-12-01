@@ -300,6 +300,12 @@ type CancellationCreator interface {
 	CreateCancellation(context.Context, inngest.DeployedFunction, CreateCancellationOpts) (*cqrs.Cancellation, error)
 }
 
+// LoopStateReader loads the record of one loop instance.  loops.Store
+// satisfies it.
+type LoopStateReader interface {
+	Load(ctx context.Context, id loops.ID) (loops.Snapshot, error)
+}
+
 // LoopInboxProvider reads the unread events from a loop inbox for a run.  it
 // returns only events that were in the inbox at the run's first request.
 type LoopInboxProvider interface {

@@ -224,7 +224,6 @@ func (p apiParams) addV1Routes(r chi.Router, core *coreapi.CoreAPI, authMiddlewa
 		TracerProvider:         p.TracerProvider,
 		SyncLifecycleListeners: p.DualWrite.listeners,
 		State:                  p.RunService,
-		LoopStore:              loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 		RealtimeJWTSecret:      consts.DevServerRealtimeJWTSecret,
 
 		CheckpointOpts: apiv1.CheckpointAPIOpts{
@@ -278,6 +277,7 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 			},
 			MissingStateLoader: scoreMetadataLoader(p.CQRS),
 		}),
+		LoopStates: loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 		LoopInbox: apiv2.NewStateLoopInboxProvider(apiv2.StateLoopInboxProviderOptions{
 			State:     p.Devserver.State,
 			LoopInbox: loops.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),

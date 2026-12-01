@@ -40,6 +40,7 @@ type Service struct {
 	maxEventSize   int
 	scores         ScoreProvider
 	loopInbox      LoopInboxProvider
+	loopStates     LoopStateReader
 	rateLimiter    RateLimitProvider
 	base           *apiv2base.Base
 	// duckDB is the dual-write DuckDB connection QueryInsights runs
@@ -71,6 +72,7 @@ type ServiceOptions struct {
 	MaxEventSize        int
 	Scores              ScoreProvider
 	LoopInbox           LoopInboxProvider
+	LoopStates          LoopStateReader
 	RateLimitProvider   RateLimitProvider
 	// DuckDB is the dual-write DuckDB connection backing QueryInsights --
 	// see Service.duckDB.
@@ -105,6 +107,7 @@ func NewService(opts ServiceOptions) *Service {
 		maxEventSize:   maxEventSize,
 		scores:         opts.Scores,
 		loopInbox:      opts.LoopInbox,
+		loopStates:     opts.LoopStates,
 		rateLimiter:    rateLimiter,
 		base:           apiv2base.NewBase(),
 		duckDB:         opts.DuckDB,
