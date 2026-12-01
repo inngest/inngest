@@ -144,6 +144,9 @@ func New(ctx context.Context, opts StartOpts) error {
 	if err := validateDuckDBPersistenceFlags(opts.Persist, opts.EnableDuckDB, exp.duckDBPersistence); err != nil {
 		return err
 	}
+	if err := validateInMemoryConstraintStore(exp.inMemoryConstraintStore, opts.Persist, opts.RedisURI); err != nil {
+		return err
+	}
 
 	// cancelling ctx when New returns ends the goroutines that the
 	// constructors start, also when the app fails to build or start.
