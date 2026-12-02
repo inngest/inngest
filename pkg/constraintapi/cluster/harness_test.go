@@ -767,7 +767,7 @@ func (l *ledger) failed(ctx context.Context, op string, err errs.Error) {
 // waitsForAll reports whether a grant or an extend at this level is
 // answered only when every in-sync replica has it.
 func waitsForAll(level constraintapi.CommitLevel) bool {
-	return level == constraintapi.CommitLevelDefault || level == constraintapi.CommitLevelAll
+	return level == constraintapi.CommitLevelAll
 }
 
 // survivesFailover reports whether a grant or an extend answered at this

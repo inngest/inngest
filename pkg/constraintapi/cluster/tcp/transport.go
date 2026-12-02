@@ -384,7 +384,8 @@ type stream struct {
 	// when it is set, and every later Send and Recv returns it.
 	failed atomic.Pointer[error]
 
-	wmu sync.Mutex
+	wmu              sync.Mutex
+	lastWriteDeadSet time.Time
 
 	rmu sync.Mutex
 	br  *bufio.Reader
@@ -444,10 +445,15 @@ func (s *stream) Send(m cluster.Message) error {
 	if err == nil {
 		binary.BigEndian.PutUint32(b, uint32(len(b)-headerSize))
 		s.wmu.Lock()
-		// the deadline stays set after the write.  the next Send sets a new
-		// one before it writes, so one timer change per frame is enough.
+		// Refresh the write deadline at most once per writeTimeout/4 so hot
+		// streams avoid modifying Go's netpoll timer heap on every frame while
+		// still bounding any stalled write within writeTimeout.
 		if s.writeTimeout > 0 {
-			_ = s.conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+			now := time.Now()
+			if s.lastWriteDeadSet.IsZero() || now.Sub(s.lastWriteDeadSet) >= s.writeTimeout/4 {
+				_ = s.conn.SetWriteDeadline(now.Add(s.writeTimeout))
+				s.lastWriteDeadSet = now
+			}
 		}
 		_, err = s.conn.Write(b)
 		s.wmu.Unlock()

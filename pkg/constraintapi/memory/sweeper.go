@@ -38,9 +38,13 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 			// taken by a release between get and here
 			return
 		}
+		set := rs.set.Load()
+		if set == nil {
+			return
+		}
 		expired++
 		leaseID := encodeLeaseID(sl.expiresAtMS, seq, m.nonce)
-		accountID := rs.set.accountID
+		accountID := set.accountID
 
 		m.stats.record(metricEvent{kind: histLeaseAge, value: now.Sub(time.UnixMilli(sl.expiresAtMS))})
 

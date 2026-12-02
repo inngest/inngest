@@ -338,3 +338,121 @@ func TestPlanRecover(t *testing.T) {
 	require.ErrorContains(t, err, "shards 0, 1, 2")
 	require.Equal(t, before, tbl, "the plan does not change the table")
 }
+
+func TestPlanBreaksLSNTiesByFewestPrimaries(t *testing.T) {
+	tbl := newTable(t, 6)
+	// a is primary of shards 0 and 3; b of 1 and 4; c of 2 and 5.
+	// When a dies with tied LSNs, its 2 shards split 1 to b and 1 to c.
+	cmds := Plan(tbl, liveSet("b", "c"), lsnTable(nil))
+	require.Len(t, cmds, 2)
+	for _, cmd := range cmds {
+		require.NoError(t, tbl.Apply(cmd))
+	}
+	counts := map[string]int{}
+	for _, row := range tbl.Shards {
+		counts[row.Primary]++
+	}
+	require.Equal(t, 3, counts["b"])
+	require.Equal(t, 3, counts["c"])
+}
+
+func TestPlanBalanceConvergesSkewedFiveNodeCluster(t *testing.T) {
+	tbl := &Table{}
+	nodes := []string{"n1", "n2", "n3", "n4", "n5"}
+	for _, id := range nodes {
+		require.NoError(t, tbl.Apply(RegisterNode{ID: id, BootID: id + "-1"}))
+	}
+	require.NoError(t, tbl.Apply(Init{Shards: 256, RF: 3, Nodes: nodes}))
+
+	// Already balanced: 51/51/51/51/52 -> no commands.
+	require.Empty(t, PlanBalance(tbl, liveSet(nodes...), 16))
+
+	// Skew primaries onto n1 and n2 (simulating a rolling deploy).
+	for i := range tbl.Shards {
+		row := &tbl.Shards[i]
+		target := ""
+		for _, candidate := range []string{"n1", "n2"} {
+			if slices.Contains(row.InSync, candidate) {
+				target = candidate
+				break
+			}
+		}
+		if target != "" && target != row.Primary {
+			require.NoError(t, tbl.Apply(ElectPrimary{
+				Shard: i,
+				Epoch: row.Epoch,
+				Node:  target,
+			}))
+		}
+	}
+
+	// If any shard is under-replicated or any node is dead, PlanBalance returns nil.
+	degraded := tbl.Clone()
+	shrinkTarget := degraded.Shards[0].InSync[len(degraded.Shards[0].InSync)-1]
+	if shrinkTarget == degraded.Shards[0].Primary {
+		shrinkTarget = degraded.Shards[0].InSync[0]
+	}
+	require.NoError(t, degraded.Apply(ShrinkInSync{
+		Shard: 0,
+		Epoch: degraded.Shards[0].Epoch,
+		Node:  shrinkTarget,
+	}))
+	require.Empty(t, PlanBalance(degraded, liveSet(nodes...), 16))
+	require.Empty(t, PlanBalance(tbl, liveSet("n1", "n2", "n3", "n4"), 16))
+
+	// Apply waves of at most 16 moves until balanced, verifying each wave
+	// deposes shards from at most one source node.
+	waves := 0
+	for {
+		cmds := PlanBalance(tbl, liveSet(nodes...), 16)
+		if len(cmds) == 0 {
+			break
+		}
+		require.LessOrEqual(t, len(cmds), 16)
+		sources := map[string]struct{}{}
+		for _, cmd := range cmds {
+			ep := cmd.(ElectPrimary)
+			sources[tbl.Shards[ep.Shard].Primary] = struct{}{}
+			require.NoError(t, tbl.Apply(cmd))
+		}
+		require.Len(t, sources, 1, "each balance wave must depose at most one source node")
+		waves++
+		require.Less(t, waves, 30, "rebalancing must converge quickly")
+	}
+
+	counts := map[string]int{}
+	for _, row := range tbl.Shards {
+		counts[row.Primary]++
+	}
+	minC, maxC := 256, 0
+	for _, id := range nodes {
+		minC = min(minC, counts[id])
+		maxC = max(maxC, counts[id])
+	}
+	require.LessOrEqual(t, maxC-minC, 1, "primaries must converge to max-min <= 1: %v", counts)
+}
+
+func TestPlanBalanceSkipsRF2(t *testing.T) {
+	nodes := []string{"n1", "n2", "n3"}
+	tbl := &Table{}
+	for _, id := range nodes {
+		require.NoError(t, tbl.Apply(RegisterNode{ID: id, Addr: id, BootID: "boot-" + id}))
+	}
+	require.NoError(t, tbl.Apply(Init{Shards: 12, RF: 2, Nodes: nodes}))
+
+	// Skew primaries heavily onto n1 (all shards where n1 is in-sync).
+	for i := range tbl.Shards {
+		row := tbl.Shards[i]
+		if row.Primary != "n1" && slices.Contains(row.InSync, "n1") {
+			require.NoError(t, tbl.Apply(ElectPrimary{
+				Shard: i,
+				Epoch: row.Epoch,
+				Node:  "n1",
+			}))
+		}
+	}
+
+	// RF=2 shards only have 2 in-sync copies; automatic rebalancing must not
+	// drop a healthy RF=2 shard to 1 in-sync copy while rebuilding.
+	require.Empty(t, PlanBalance(tbl, liveSet(nodes...), 16))
+}
