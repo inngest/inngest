@@ -2050,3 +2050,401 @@ func TestServerStreamWriterPiggybacksAckAndFlushesStalled(t *testing.T) {
 	require.True(t, f.Ack, "stalled frame must still receive Ack")
 	require.Empty(t, f.Resps)
 }
+
+type blockingSendStream struct {
+	block chan struct{}
+}
+
+func (b *blockingSendStream) Send(Message) error {
+	<-b.block
+	return ErrStreamClosed
+}
+
+func (b *blockingSendStream) Recv() (Message, error) { return nil, ErrStreamClosed }
+func (b *blockingSendStream) Close() error           { return nil }
+
+func TestServerStreamWriterCancelsWhenQueueOverflows(t *testing.T) {
+	st := &blockingSendStream{block: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		close(st.block)
+		cancel()
+	}()
+	w := newStreamWriter(st, cancel)
+
+	// Put writer into its blocking Send call.
+	w.enqueue([]Response{{ID: 1}}, true)
+	eventually(t, time.Second, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.resps) == 0 && w.pendingAcks == 0
+	}, "writer did not start sending initial frame")
+
+	// Exceed maxWriterQueuedResps while Send is blocked; writer must cancel
+	// the stream and drop buffered replies rather than growing without bound.
+	chunk := make([]Response, 1024)
+	for range (maxWriterQueuedResps / len(chunk)) + 2 {
+		w.enqueue(chunk, false)
+	}
+	require.ErrorIs(t, ctx.Err(), context.Canceled, "overflowing streamWriter must cancel the stream")
+	w.mu.Lock()
+	require.True(t, w.closed)
+	require.Empty(t, w.resps)
+	w.mu.Unlock()
+}
+
+func TestClientFastSwitchReadHedgesOnBlackholedPrimarySameVersion(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	primary := tbl.Shards[0].Primary
+	follower := "n1"
+	if primary == "n1" {
+		follower = "n0"
+	}
+
+	var followerChecks atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					// Both nodes have the same table version; failover has not happened yet.
+					_ = s.Send(TableReply{Table: tbl})
+					return
+				case RequestFrame:
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						if name == follower {
+							followerChecks.Add(1)
+						}
+						resps[i] = Response{ID: q.ID, Check: &constraintapi.CapacityCheckResponse{AvailableCapacity: 9}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:          net.Transport("client"),
+		Seeds:              []string{primary, follower},
+		StreamsPerNode:     1,
+		RetryBackoff:       5 * time.Millisecond,
+		StreamStaleTimeout: 5 * time.Second,
+		FastSwitchTimeout:  25 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Warm table + established stream to primary.
+	_, uerr, ierr := cl.Check(context.Background(), &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+
+	// Blackhole primary while follower still serves the same table version.
+	net.Stall("client", primary)
+
+	// Read with a 250ms deadline must hedge to the healthy follower quickly
+	// instead of waiting 1s on doRefresh probing the blackholed primary.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	resp, uerr, ierr := cl.Check(ctx, &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+	require.Equal(t, 9, resp.AvailableCapacity)
+	require.Less(t, time.Since(start), 150*time.Millisecond)
+	require.Equal(t, int32(1), followerChecks.Load())
+}
+
+func TestClientNotPrimaryHintDoesNotPingPongWithoutBackoff(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	var totalHits atomic.Int32
+	serveNode := func(name, other string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tbl})
+					return
+				case RequestFrame:
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						totalHits.Add(1)
+						resps[i] = Response{
+							ID: q.ID,
+							Err: &ResponseError{
+								Retryable:  true,
+								NotPrimary: &NotPrimaryError{Primary: other, Addr: other},
+							},
+						}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0", "n1")
+	serveNode("n1", "n0")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:         net.Transport("client"),
+		Seeds:             []string{"n0", "n1"},
+		RetryBackoff:      50 * time.Millisecond,
+		FastSwitchTimeout: -1,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	cl.table.Store(tbl)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, ierr := cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.ErrorIs(t, ierr, context.DeadlineExceeded)
+	// First attempt hits A, one immediate redirect hits B, then subsequent
+	// retries must enter backoff rather than spinning A -> B -> A.
+	require.LessOrEqual(t, totalHits.Load(), int32(10), "A -> B -> A hints must not spin without backoff")
+}
+
+func TestClientFastSwitchReadUsesRefreshedPrimaryAfterFailedHedge(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{
+		Version: 1,
+		RF:      3,
+		Nodes: map[string]NodeInfo{
+			"n0": {Addr: "n0", BootID: "b0"},
+			"n1": {Addr: "n1", BootID: "b1"},
+			"n2": {Addr: "n2", BootID: "b2"},
+		},
+		Shards: []ShardRow{{
+			Nonce:    1,
+			Epoch:    1,
+			Term:     1,
+			Primary:  "n0",
+			Replicas: []string{"n0", "n1", "n2"},
+			InSync:   []string{"n0", "n1"}, // only n1 is in-sync in v1 so immediate hedge picks n1
+		}},
+	}
+	tblV2 := &Table{
+		Version: 2,
+		RF:      3,
+		Nodes:   tblV1.Nodes,
+		Shards: []ShardRow{{
+			Nonce:    1,
+			Epoch:    2,
+			Term:     2,
+			Primary:  "n2",
+			Replicas: []string{"n0", "n1", "n2"},
+			InSync:   []string{"n2"},
+		}},
+	}
+
+	var curTbl atomic.Pointer[Table]
+	curTbl.Store(tblV1)
+
+	var n2Checks atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					// Delay table reply slightly so n1's failed hedge returns before refresh finishes.
+					if name == "n2" {
+						time.Sleep(15 * time.Millisecond)
+					}
+					_ = s.Send(TableReply{Table: curTbl.Load()})
+					return
+				case RequestFrame:
+					if name == "n1" {
+						// Fail the hedged read on n1 by dropping the stream.
+						return
+					}
+					if name == "n2" {
+						n2Checks.Add(int32(len(f.Reqs)))
+					}
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Check: &constraintapi.CapacityCheckResponse{AvailableCapacity: 11}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+	serveNode("n2")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:          net.Transport("client"),
+		Seeds:              []string{"n0", "n1", "n2"},
+		StreamsPerNode:     1,
+		RetryBackoff:       5 * time.Millisecond,
+		StreamStaleTimeout: 5 * time.Second,
+		FastSwitchTimeout:  20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	cl.table.Store(tblV1)
+	// Warm established stream to n0.
+	_, uerr, ierr := cl.Check(context.Background(), &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+
+	// Blackhole n0, elect n2 in tblV2, and keep n1 dropping request streams.
+	curTbl.Store(tblV2)
+	net.Stall("client", "n0")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	resp, uerr, ierr := cl.Check(ctx, &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+	require.Equal(t, 11, resp.AvailableCapacity)
+	require.Equal(t, int32(1), n2Checks.Load(), "must route to refreshed primary n2 after n1 hedge fails")
+}
+
+func TestClientLosingHedgeDoesNotReadCallerMutatedRequest(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	primary := tbl.Shards[0].Primary
+	follower := "n1"
+	if primary == "n1" {
+		follower = "n0"
+	}
+
+	origAccount := uuid.New()
+	replacementAccount := uuid.New()
+
+	primaryGate := make(chan struct{})
+	followerArrived := make(chan struct{}, 1)
+	followerGate := make(chan struct{})
+	followerAccount := make(chan uuid.UUID, 1)
+
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tbl})
+					return
+				case RequestFrame:
+					if name == primary {
+						<-primaryGate
+					} else {
+						select {
+						case followerArrived <- struct{}{}:
+						default:
+						}
+						<-followerGate
+						if len(f.Reqs) > 0 && f.Reqs[0].Check != nil {
+							followerAccount <- f.Reqs[0].Check.AccountID
+						}
+					}
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Check: &constraintapi.CapacityCheckResponse{AvailableCapacity: 5}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:         net.Transport("client"),
+		Seeds:             []string{primary, follower},
+		StreamsPerNode:    1,
+		RetryBackoff:      5 * time.Millisecond,
+		FastSwitchTimeout: 15 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+	cl.table.Store(tbl)
+
+	req := &constraintapi.CapacityCheckRequest{AccountID: origAccount}
+	done := make(chan error, 1)
+	go func() {
+		_, uerr, ierr := cl.Check(context.Background(), req)
+		if uerr != nil {
+			done <- uerr
+			return
+		}
+		done <- ierr
+	}()
+
+	// Wait until the hedged attempt reaches the follower, then let the primary
+	// win and return to the caller.
+	select {
+	case <-followerArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hedged check never reached follower")
+	}
+	close(primaryGate)
+	require.NoError(t, <-done)
+
+	// Caller immediately mutates and reuses req after Check returned.
+	req.AccountID = replacementAccount
+	close(followerGate)
+
+	select {
+	case got := <-followerAccount:
+		require.Equal(t, origAccount, got, "losing hedge must observe original request snapshot, not caller's mutated req")
+	case <-time.After(2 * time.Second):
+		t.Fatal("follower did not report observed account ID")
+	}
+}

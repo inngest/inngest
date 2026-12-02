@@ -744,9 +744,11 @@ func TestCommitWait(t *testing.T) {
 		return done, res
 	}
 
-	t.Run("acquire waits for every replica", func(t *testing.T) {
+	t.Run("level all waits for every replica", func(t *testing.T) {
 		m, l := newReplPrimary(t, clock)
-		done, res := start(m, ctx, s.acquire(clock, "a", 1))
+		req := s.acquire(clock, "a", 1)
+		req.CommitLevel = constraintapi.CommitLevelAll
+		done, res := start(m, ctx, req)
 		replWaitWake(t, l)
 		recs, b := l.Drain(nil)
 		require.NotEmpty(t, recs)
@@ -754,6 +756,18 @@ func TestCommitWait(t *testing.T) {
 		b.AckTwo()
 		replBlocked(t, done)
 		b.AckAll()
+		replAnswered(t, done)
+		require.NoError(t, res.err)
+		require.Len(t, res.resp.Leases, 1)
+	})
+
+	t.Run("default acquire answers on the first follower", func(t *testing.T) {
+		m, l := newReplPrimary(t, clock)
+		done, res := start(m, ctx, s.acquire(clock, "a", 1))
+		replWaitWake(t, l)
+		_, b := l.Drain(nil)
+		replBlocked(t, done)
+		b.AckTwo()
 		replAnswered(t, done)
 		require.NoError(t, res.err)
 		require.Len(t, res.resp.Leases, 1)

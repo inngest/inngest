@@ -426,3 +426,28 @@ func TestPlanBalanceConvergesSkewedFiveNodeCluster(t *testing.T) {
 	}
 	require.LessOrEqual(t, maxC-minC, 1, "primaries must converge to max-min <= 1: %v", counts)
 }
+
+func TestPlanBalanceSkipsRF2(t *testing.T) {
+	nodes := []string{"n1", "n2", "n3"}
+	tbl := &Table{}
+	for _, id := range nodes {
+		require.NoError(t, tbl.Apply(RegisterNode{ID: id, Addr: id, BootID: "boot-" + id}))
+	}
+	require.NoError(t, tbl.Apply(Init{Shards: 12, RF: 2, Nodes: nodes}))
+
+	// Skew primaries heavily onto n1 (all shards where n1 is in-sync).
+	for i := range tbl.Shards {
+		row := tbl.Shards[i]
+		if row.Primary != "n1" && slices.Contains(row.InSync, "n1") {
+			require.NoError(t, tbl.Apply(ElectPrimary{
+				Shard: i,
+				Epoch: row.Epoch,
+				Node:  "n1",
+			}))
+		}
+	}
+
+	// RF=2 shards only have 2 in-sync copies; automatic rebalancing must not
+	// drop a healthy RF=2 shard to 1 in-sync copy while rebuilding.
+	require.Empty(t, PlanBalance(tbl, liveSet(nodes...), 16))
+}

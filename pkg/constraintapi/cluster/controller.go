@@ -57,8 +57,10 @@ func Plan(t *Table, live func(node string) bool, lastLSN func(node string, shard
 
 // PlanBalance returns up to maxMoves ElectPrimary commands to spread primary
 // ownership evenly across live seated nodes when every shard is healthy and
-// fully in sync.  It only moves a shard from a primary to an in-sync follower
-// when the primary holds at least two more primaries than that follower, so
+// fully in sync.  It only moves a shard that has at least 3 in-sync replicas
+// (so the deposed primary shrinking out of InSync to rebuild still leaves at
+// least 2 in-sync copies, preserving CommitLevelTwo durability) and only when
+// the primary holds at least two more primaries than the target follower, so
 // balanced clusters (max - min <= 1) emit no commands.  If any seated node is
 // not live or any shard lacks a live primary or is under-replicated, it
 // returns nil so rebalancing never interferes with failover or rolling drains.
@@ -100,7 +102,7 @@ func PlanBalance(t *Table, live func(node string) bool, maxMoves int) []Command 
 				continue
 			}
 			row := &t.Shards[i]
-			if len(row.InSync) < 2 {
+			if len(row.InSync) < 3 {
 				continue
 			}
 			from := row.Primary

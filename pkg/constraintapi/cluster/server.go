@@ -21,6 +21,11 @@ const (
 	// piggyback (halving server writes/TLS records), while a stalled shard
 	// still releases client flow control within 1ms.
 	ackDeferDelay = time.Millisecond
+	// maxWriterQueuedResps caps unsent responses buffered for a single client
+	// stream.  Healthy clients bound in-flight requests well below this limit,
+	// so hitting it means the peer is sending requests without reading replies;
+	// the stream is closed to prevent unbounded server memory growth.
+	maxWriterQueuedResps = 16_384
 )
 
 // streamWriter serializes ResponseFrame sends on one client stream so the
@@ -54,6 +59,18 @@ func (w *streamWriter) enqueue(resps []Response, ack bool) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
+		return
+	}
+	if len(w.resps)+len(resps) > maxWriterQueuedResps {
+		w.closed = true
+		w.resps = nil
+		w.pendingAcks = 0
+		w.mu.Unlock()
+		w.cancel()
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
 		return
 	}
 	if len(resps) > 0 {

@@ -104,7 +104,7 @@ func (m *Manager) apply(r *Record) error {
 		}
 		m.keepAcquire(r, set)
 		reqID, rs := m.reqs.alloc()
-		rs.set = set
+		rs.set.Store(set)
 		rs.requestedAmount = r.Requested
 		rs.grantedAmount = r.Granted
 		rs.maximumLifetime = r.MaximumLifetime
@@ -141,8 +141,11 @@ func (m *Manager) apply(r *Record) error {
 		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
-		rs.set.activeLeases.Add(-1)
-		m.takeBack(rs.set, r.Force)
+		set := rs.set.Load()
+		if set != nil {
+			set.activeLeases.Add(-1)
+			m.takeBack(set, r.Force)
+		}
 		if rs.active.Add(-1) == 0 {
 			m.reqs.release(reqID)
 		}
@@ -158,16 +161,21 @@ func (m *Manager) apply(r *Record) error {
 		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
+		set := rs.set.Load()
 		newReqID, _ := m.reqs.clone(rs)
 		if !m.slab.allocAt(r.NewSeq, r.ExpiresAtMS, newReqID) {
 			m.reqs.release(newReqID)
-			rs.set.activeLeases.Add(-1)
+			if set != nil {
+				set.activeLeases.Add(-1)
+			}
 		}
 		if rs.active.Add(-1) == 0 {
 			m.reqs.release(reqID)
 		}
 		sl.req.Store(0)
-		m.keepExtend(r, rs.set)
+		if set != nil {
+			m.keepExtend(r, set)
+		}
 
 	case RecTAT:
 		key := cellKey{a: r.KeyA, b: r.KeyB}
@@ -359,7 +367,9 @@ func (m *Manager) Export(emit func(Record)) {
 	}
 	m.slab.each(func(_ uint64, sl *slot) {
 		if rs := m.reqs.get(sl.req.Load()); rs != nil {
-			emitSet(rs.set)
+			if set := rs.set.Load(); set != nil {
+				emitSet(set)
+			}
 		}
 	})
 	for _, d := range m.setDrops {
@@ -375,9 +385,13 @@ func (m *Manager) Export(emit func(Record)) {
 		if rs == nil {
 			return
 		}
+		set := rs.set.Load()
+		if set == nil {
+			return
+		}
 		emit(Record{
 			Kind:            RecGrant,
-			SetID:           rs.set.id,
+			SetID:           set.id,
 			Seqs:            []uint64{seq},
 			ExpiresAtMS:     sl.expiresAtMS,
 			Requested:       rs.requestedAmount,
@@ -385,8 +399,8 @@ func (m *Manager) Export(emit func(Record)) {
 			MaximumLifetime: rs.maximumLifetime,
 			Source:          rs.source,
 		})
-		for i := range rs.set.constraints {
-			rc := &rs.set.constraints[i]
+		for i := range set.constraints {
+			rc := &set.constraints[i]
 			switch rc.item.Kind {
 			case constraintapi.ConstraintKindConcurrency, constraintapi.ConstraintKindSemaphore:
 				usage[rc.usageKey] = struct{}{}
@@ -533,13 +547,17 @@ func (m *Manager) recount() {
 		if rs == nil {
 			return
 		}
-		if _, ok := seenSets[rs.set]; !ok {
-			seenSets[rs.set] = struct{}{}
-			rs.set.activeLeases.Store(0)
+		set := rs.set.Load()
+		if set == nil {
+			return
 		}
-		rs.set.activeLeases.Add(1)
-		for i := range rs.set.constraints {
-			rc := &rs.set.constraints[i]
+		if _, ok := seenSets[set]; !ok {
+			seenSets[set] = struct{}{}
+			set.activeLeases.Store(0)
+		}
+		set.activeLeases.Add(1)
+		for i := range set.constraints {
+			rc := &set.constraints[i]
 			switch rc.item.Kind {
 			case constraintapi.ConstraintKindConcurrency:
 				sum[rc.usageKey]++

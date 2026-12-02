@@ -62,7 +62,7 @@ type constraintSet struct {
 // it, so there is no request ID lookup.  it is garbage collected when the
 // last slot that references it is taken.
 type requestState struct {
-	set *constraintSet
+	set atomic.Pointer[constraintSet]
 
 	requestedAmount int32
 	grantedAmount   int32
@@ -510,7 +510,7 @@ func (m *Manager) Acquire(ctx context.Context, req *constraintapi.CapacityAcquir
 	if hit {
 		batch = m.replayBatch()
 	}
-	if ierr := m.awaitCommit(ctx, batch, req.CommitLevel, constraintapi.CommitLevelAll); ierr != nil {
+	if ierr := m.awaitCommit(ctx, batch, req.CommitLevel, constraintapi.CommitLevelTwo); ierr != nil {
 		return nil, ierr
 	}
 
@@ -760,7 +760,7 @@ func (m *Manager) acquire(pc passCtx, leaseExpiryMS int64, req *constraintapi.Ca
 	}
 
 	reqID, rs := m.reqs.alloc()
-	rs.set = set
+	rs.set.Store(set)
 	rs.requestedAmount = int32(req.Amount)
 	rs.grantedAmount = int32(granted)
 	rs.maximumLifetime = req.MaximumLifetime
