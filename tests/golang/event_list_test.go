@@ -615,9 +615,8 @@ func TestEventList(t *testing.T) {
 
 			// Theoretically we want exactly equals to 2 but don't always get it due to poor test isolation
 			assert.GreaterOrEqual(ct, res.TotalCount, 2)
-			// Also due to poor test isolation, if there are more events in the last minute than a single page size
-			// this might fail. Possibly remove this
-			assert.Equal(ct, len(res.Edges), res.TotalCount)
+			// PageSize caps len(res.Edges) at 50 when more than 50 events exist in the last minute.
+			assert.Equal(ct, min(res.TotalCount, 50), len(res.Edges))
 
 			// Guarantee that at least one of the events we saw was from eventName and another from inngest/function.finished
 			assert.True(ct, slices.ContainsFunc(res.Edges, func(e *models.EventsEdge) bool {

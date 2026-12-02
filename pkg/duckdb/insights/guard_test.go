@@ -70,7 +70,18 @@ func TestCheckRenderedSQLRejectsWhatTranspileNeverProduces(t *testing.T) {
 		"SELECT current_setting('enable_external_access')":                `function "current_setting"`,
 		"SELECT * FROM inngest.runs":                                      `table "runs"`,
 		"SELECT * FROM runs":                                              `table "runs"`,
-		"SELECT * FROM inngest_local.insights_runs(?, ?) r, inngest.runs": `table "runs"`,
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs(?, ?)) SELECT * FROM __inngest_runs r, inngest.runs": `table "runs"`,
+		"SELECT * FROM inngest_local.insights_runs(?, ?)":                                                                       `table function "insights_runs"`,
+		"SELECT * FROM inngest_local.insights_runs('victim-acct', 'victim-env')":                                                `table function "insights_runs"`,
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs('victim-acct', 'victim-env')) SELECT * FROM __inngest_runs": "invalid tenant parameter",
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs(chr(97), chr(98))) SELECT * FROM __inngest_runs":            "invalid tenant parameter",
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs($1, $1)) SELECT * FROM __inngest_runs":                      "invalid tenant parameter",
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs(?)) SELECT * FROM __inngest_runs":                           "without tenant parameters",
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs(?, ?)) SELECT $1 FROM __inngest_runs":                       "unexpected parameter",
+		"WITH __inngest_runs AS (SELECT * FROM inngest_local.insights_runs(?, ?)) SELECT ? FROM __inngest_runs":                        "unexpected parameter",
+		"SELECT ?":                                                        "unexpected parameter",
+		"SELECT $1":                                                       "unexpected parameter",
+		"SELECT $foo":                                                     "unexpected parameter",
 		"SELECT inngest_local.insights_runs(?, ?)":                        `function "inngest_local.insights_runs"`,
 		"SELECT main.abs(1)":                                              `function "main.abs"`,
 		"SELECT 1; SELECT 2":                                              "2 statements",
@@ -121,5 +132,76 @@ func TestExecuteSandboxBlocksFileAndEnvAccess(t *testing.T) {
 		require.Error(t, err, q)
 		require.True(t, strings.Contains(err.Error(), "disabled through configuration") ||
 			strings.Contains(err.Error(), "disabled by configuration"), "%s: %v", q, err)
+	}
+}
+
+// TestTranspileInjectionDefenses covers injection shapes from the ClickHouse
+// insights audit (monorepo#9837) plus DuckDB-specific operator-comment
+// smuggling: every disallowed shape is rejected at Transpile, and any
+// accepted quoted identifier stays safely quoted under CheckRenderedSQL.
+func TestTranspileInjectionDefenses(t *testing.T) {
+	db, cleanup := newTestDuckDB(t)
+	defer cleanup()
+
+	rejected := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "operator comment smuggling raw table",
+			query: `SELECT 1 !/* '*/ UNION SELECT 1 FROM inngest.runs --' FROM runs`,
+		},
+		{
+			name:  "operator comment smuggling tenant macro",
+			query: `SELECT 1 !/* '*/ UNION SELECT 1 FROM inngest_local.insights_runs(chr(97), chr(98)) --' FROM runs`,
+		},
+		{
+			name:  "heredoc tag as table alias",
+			query: `SELECT $a$.status AS "q $a$, 1 -- " FROM runs AS $a$`,
+		},
+		{
+			name:  "EXCEPT arm with disallowed function",
+			query: `SELECT run_id FROM runs EXCEPT SELECT getenv('HOME') FROM runs`,
+		},
+		{
+			name:  "INTERSECT arm with unknown table",
+			query: `SELECT run_id FROM runs INTERSECT SELECT run_id FROM inngest.runs`,
+		},
+		{
+			name:  "EXCEPT arm with parameter",
+			query: `SELECT run_id FROM runs EXCEPT SELECT $1 FROM runs`,
+		},
+		{
+			name:  "INTERSECT arm with anonymous parameter",
+			query: `SELECT run_id FROM runs INTERSECT SELECT run_id FROM runs WHERE status = ?`,
+		},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := insights.Transpile(tt.query, uuid.New(), uuid.New())
+			require.Error(t, err, tt.query)
+		})
+	}
+
+	// `--` after an operator starts a comment (never part of the operator),
+	// so `1 !-- 'x' FROM runs` parses as `SELECT 1!` with no comment in the
+	// rendered SQL.
+	tr, err := insights.Transpile(`SELECT 1 !-- 'x' FROM runs`, uuid.New(), uuid.New())
+	require.NoError(t, err)
+	require.Equal(t, "SELECT 1! LIMIT 1000", tr.SQL)
+
+	// Quoted aliases with special characters (including @, \, $, quotes) are
+	// double-quoted by parser.Write and pass DuckDB's own CheckRenderedSQL.
+	accepted := []string{
+		`SELECT run_id AS "@__param_0" FROM runs`,
+		`SELECT run_id AS "a\" FROM runs`,
+		`SELECT run_id AS "$a$" FROM runs`,
+		`SELECT run_id FROM runs WHERE status = 'x' EXCEPT SELECT run_id FROM runs WHERE status = '@__param_0'`,
+		`SELECT run_id FROM runs WHERE status = 'x' INTERSECT SELECT run_id FROM runs WHERE status = '@__param_0'`,
+	}
+	for _, q := range accepted {
+		tr, err := insights.Transpile(q, uuid.New(), uuid.New())
+		require.NoError(t, err, q)
+		require.NoError(t, insights.CheckRenderedSQL(context.Background(), db, tr.SQL), q)
 	}
 }

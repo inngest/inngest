@@ -195,7 +195,7 @@ func TestFunctionRunList(t *testing.T) {
 			ts := start
 			for _, e := range edges {
 				endedAt := e.Node.EndedAt
-				assert.True(ct, endedAt.UnixMilli() >= ts.UnixMilli())
+				assert.GreaterOrEqual(ct, endedAt.UnixMilli(), ts.UnixMilli())
 				ts = endedAt
 			}
 		}, 10*time.Second, 2*time.Second)

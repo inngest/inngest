@@ -2314,6 +2314,95 @@ func TestCQRSGetTraceRunsPreviewEndedAtUsesTraceRuns(t *testing.T) {
 	assert.Equal(t, runIDs[0], secondPage[0].RunID)
 }
 
+func TestCQRSGetTraceRunsPreviewEndedAtPreservesSortOrder(t *testing.T) {
+	ctx := context.Background()
+	appID := uuid.New()
+
+	cm, cleanup := initCQRS(t, withInitCQRSOptApp(appID))
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	functionID := uuid.New()
+	baseTime := time.Now().UTC().Truncate(time.Second)
+
+	runA := ulid.MustNew(ulid.Now(), rand.Reader).String()
+	runB := ulid.MustNew(ulid.Now(), rand.Reader).String()
+
+	// trace_runs.ended_at orders runA (100ms) < runB (101ms), while spans.end_time
+	// is slightly skewed in the opposite order (runA 105ms > runB 102ms).
+	require.NoError(t, cm.InsertTraceRun(ctx, &cqrs.TraceRun{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		AppID:       appID,
+		FunctionID:  functionID,
+		TraceID:     "trace-skew-a",
+		RunID:       runA,
+		QueuedAt:    baseTime,
+		StartedAt:   baseTime,
+		EndedAt:     baseTime.Add(100 * time.Millisecond),
+		Status:      enums.RunStatusFailed,
+	}))
+	require.NoError(t, cm.InsertTraceRun(ctx, &cqrs.TraceRun{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		AppID:       appID,
+		FunctionID:  functionID,
+		TraceID:     "trace-skew-b",
+		RunID:       runB,
+		QueuedAt:    baseTime,
+		StartedAt:   baseTime,
+		EndedAt:     baseTime.Add(101 * time.Millisecond),
+		Status:      enums.RunStatusFailed,
+	}))
+
+	// insertTestSpan sets EndTime = StartTime + 100ms, so runA gets span end_time
+	// at baseTime+105ms and runB gets baseTime+102ms (inverted relative to trace_runs).
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runA,
+		DynamicSpanID: "skew-root-a",
+		Name:          meta.SpanNameRun,
+		Status:        enums.RunStatusFailed.String(),
+		StartTime:     baseTime.Add(5 * time.Millisecond),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runB,
+		DynamicSpanID: "skew-root-b",
+		Name:          meta.SpanNameRun,
+		Status:        enums.RunStatusFailed.String(),
+		StartTime:     baseTime.Add(2 * time.Millisecond),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+
+	runs, err := cm.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID:   accountID,
+			WorkspaceID: workspaceID,
+			FunctionID:  []uuid.UUID{functionID},
+			TimeField:   enums.TraceRunTimeEndedAt,
+			Status:      []enums.RunStatus{enums.RunStatusFailed},
+			From:        baseTime.Add(-time.Second),
+			Until:       baseTime.Add(time.Second),
+		},
+		Order: []cqrs.GetTraceRunOrder{
+			{Field: enums.TraceRunTimeEndedAt, Direction: enums.TraceRunOrderAsc},
+		},
+		Preview: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	assert.Equal(t, runA, runs[0].RunID)
+	assert.Equal(t, runB, runs[1].RunID)
+	assert.LessOrEqual(t, runs[0].EndedAt.UnixMilli(), runs[1].EndedAt.UnixMilli())
+}
+
 func TestCQRSGetSpanRunsCELJoinQualifiesTenantFilters(t *testing.T) {
 	ctx := context.Background()
 	appID := uuid.New()

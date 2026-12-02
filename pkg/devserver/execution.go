@@ -231,7 +231,7 @@ type executorParams struct {
 	Publisher      pubsub.Publisher
 	TracerProvider tracing.TracerProvider
 	DualWrite      *dualWrite
-	Capacity       capacityManager
+	Capacity       constraintapi.CapacityManager
 	Semaphores     constraintapi.SemaphoreManager
 	Limits         *limitOverrides
 }
