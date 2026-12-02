@@ -186,9 +186,9 @@ type Message struct {
 	// Hold keeps the message under this key, so a subscriber that asks for a
 	// replay is given it however late it joins.
 	Hold string `json:"-"`
-	// Release drops every message held under these keys on the message's
-	// topics, after the message is published.
-	Release []string `json:"-"`
+	// HoldFor is how long everything held under the key is kept from now.
+	// zero keeps it for the longest a message is held.
+	HoldFor time.Duration `json:"-"`
 }
 
 func (m Message) Validate() error {

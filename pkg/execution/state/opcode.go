@@ -626,18 +626,6 @@ type LoopReturn struct {
 	// the ones the run was given in its inbox step.  the commit removes those
 	// events from the inbox, and an id that is not in the inbox is ignored.
 	Read map[string][]ulid.ULID `json:"read,omitempty"`
-	// Publish has realtime messages to publish once State is committed, so a
-	// subscriber never hears of state it cannot read yet.
-	Publish []LoopPublish `json:"publish,omitempty"`
-}
-
-// LoopPublish is one realtime message a loop publishes with a commit.
-type LoopPublish struct {
-	Channel string          `json:"channel"`
-	Topic   string          `json:"topic"`
-	Data    json.RawMessage `json:"data"`
-	// Release drops the messages held under these keys on the topic.
-	Release []string `json:"release,omitempty"`
 }
 
 // LoopWake starts a new run of the loop after the given duration.
