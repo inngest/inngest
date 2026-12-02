@@ -388,9 +388,9 @@ func TestFixColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) 
 // TestFixColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse covers
 // the case where gen-1 (R1, "K1") is still live on cold disk while gen-2
 // Delete(R1) and gen-3 Create(R1, "K2") exist only in the WAL. On recovery,
-// recoverFromDisk must ignore gen-1's stale cold idempotency key both for
-// regular deletes (keeping "K1" tombstoned) and migration deletes (keeping "K1"
-// cleared) while preserving "K2" as live.
+// recoverFromDisk must skip gen-1's stale cold idempotency key via the WAL
+// delete set without probing auxSpill, keeping "K1" tombstoned while
+// preserving "K2" as live.
 func TestFixColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing.T) {
 	for _, isMigration := range []bool{false, true} {
 		name := "regular_delete"
@@ -441,18 +441,18 @@ func TestFixColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *test
 			h.crashAndReopen()
 			defer func() { _ = h.eng.Close() }()
 
+			// Because gen-1 was deleted in WAL, recoverFromDisk must skip its
+			// stale cold key without probing auxSpill (watermark is 0 here).
+			if got := h.eng.AuxSpillStats().DiskReads; got != 0 {
+				t.Fatalf("recovery DiskReads = %d, want 0 (stale gen-1 cold key skipped via WAL delete set)", got)
+			}
+
 			ie1, err := h.eng.LookupIdempotency(h.ctx, r1, "K1")
 			if err != nil {
 				t.Fatalf("LookupIdempotency(K1): %v", err)
 			}
-			if isMigration {
-				if ie1 != nil {
-					t.Fatalf("LookupIdempotency(K1) after migration delete + reuse crash = %+v, want nil", ie1)
-				}
-			} else {
-				if ie1 == nil || !ie1.IsTombstone || ie1.RunID != r1.RunID {
-					t.Fatalf("LookupIdempotency(K1) after delete + reuse crash = %+v, want tombstone for %s", ie1, r1.RunID)
-				}
+			if ie1 == nil || !ie1.IsTombstone || ie1.RunID != r1.RunID {
+				t.Fatalf("LookupIdempotency(K1) after delete + reuse crash = %+v, want tombstone for %s", ie1, r1.RunID)
 			}
 
 			ie2, err := h.eng.LookupIdempotency(h.ctx, r1, "K2")
@@ -463,6 +463,16 @@ func TestFixColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *test
 				t.Fatalf("LookupIdempotency(K2) after crash = %+v, want live for %s", ie2, r1.RunID)
 			}
 			h.mustStep(r1, []byte(`"v2"`))
+
+			_, err = h.eng.Create(h.ctx, statev2.CreateState{
+				Metadata: statev2.Metadata{
+					ID:     h.newID(),
+					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1"}),
+				},
+			})
+			if !errors.Is(err, state.ErrIdentifierTombstone) {
+				t.Fatalf("Create(R3, K1) after crash = %v, want ErrIdentifierTombstone", err)
+			}
 		})
 	}
 }
