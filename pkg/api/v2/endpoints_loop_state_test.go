@@ -113,6 +113,12 @@ func TestGetLoopStateReturnsCommittedState(t *testing.T) {
 			want:  `{"version":"3","unchanged":true}`,
 		},
 		{
+			name:  "state strings that look like API enum names",
+			snap:  loops.Snapshot{State: []byte(`{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]}`), Counter: 1},
+			query: url.Values{"key": {"k"}},
+			want:  `{"state":{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]},"version":"1"}`,
+		},
+		{
 			name:  "opened and never committed",
 			snap:  loops.Snapshot{},
 			query: url.Values{"key": {"k"}},
