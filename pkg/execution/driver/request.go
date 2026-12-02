@@ -99,8 +99,11 @@ type SDKDeferEntry struct {
 // the run.  it is resent on every re-entry of the run, like the step memo.
 type SDKLoopRequest struct {
 	// State is null until the first commit.
-	State   json.RawMessage         `json:"state"`
+	State json.RawMessage `json:"state"`
+	// Card is the committed status card, omitted when unset.
+	Card    json.RawMessage         `json:"card,omitempty"`
 	Version int64                   `json:"version"`
+	Scope   string                  `json:"scope,omitempty"`
 	Key     string                  `json:"key"`
 	Input   SDKLoopInput            `json:"input"`
 	Inboxes map[string]SDKLoopInbox `json:"inboxes,omitempty"`

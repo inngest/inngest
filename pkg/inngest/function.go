@@ -220,6 +220,10 @@ type Loop struct {
 	// Kind names the SDK's type of loop, for the dashboard, docs, and
 	// validation.  the executor runs every kind the same way.
 	Kind string `json:"kind"`
+	// Scope is an optional expression over the event that partitions loop
+	// instances by sub-tenant (e.g. "event.data.user_id").  when set, loop
+	// identity is (fn, scope, key) and instances are indexed under scope.
+	Scope string `json:"scope,omitempty"`
 	// Key is an expression over the event that picks the loop state.
 	Key     string        `json:"key"`
 	Tick    time.Duration `json:"tick,omitempty"`
@@ -237,6 +241,7 @@ var loopKinds = map[string]struct{}{
 // strings such as "30s", the same as throttle.period.
 type loopJSON struct {
 	Kind    string `json:"kind"`
+	Scope   string `json:"scope,omitempty"`
 	Key     string `json:"key"`
 	Tick    string `json:"tick,omitempty"`
 	IdleTTL string `json:"idle_ttl,omitempty"`
@@ -249,6 +254,7 @@ func (l *Loop) UnmarshalJSON(in []byte) error {
 	}
 
 	l.Kind = input.Kind
+	l.Scope = input.Scope
 	l.Key = input.Key
 	l.Tick = 0
 	// a loop synced without idle_ttl gets the default here, so the stored
@@ -271,8 +277,9 @@ func (l *Loop) UnmarshalJSON(in []byte) error {
 
 func (l Loop) MarshalJSON() ([]byte, error) {
 	out := loopJSON{
-		Kind: l.Kind,
-		Key:  l.Key,
+		Kind:  l.Kind,
+		Scope: l.Scope,
+		Key:   l.Key,
 	}
 	if l.Tick != 0 {
 		out.Tick = str2duration.String(l.Tick)
@@ -667,6 +674,12 @@ func (f Function) validateLoop(ctx context.Context) error {
 		err = multierror.Append(err, fmt.Errorf("A loop key is required"))
 	} else if exprErr := expressions.Validate(ctx, nil, f.Loop.Key); exprErr != nil {
 		err = multierror.Append(err, fmt.Errorf("Loop key expression is invalid: %s", exprErr))
+	}
+
+	if f.Loop.Scope != "" {
+		if exprErr := expressions.Validate(ctx, nil, f.Loop.Scope); exprErr != nil {
+			err = multierror.Append(err, fmt.Errorf("Loop scope expression is invalid: %s", exprErr))
+		}
 	}
 
 	if _, ok := loopKinds[f.Loop.Kind]; !ok {

@@ -267,6 +267,7 @@ func newExecutor(p executorParams) (execution.Executor, error) {
 		executor.WithStateManager(p.RunService),
 		executor.WithLoopStore(loops.NewStore(loopKV)),
 		executor.WithLoopInboxStore(loops.NewInboxStore(loopKV)),
+		executor.WithLoopIndex(loops.NewIndex(loopKV)),
 		executor.WithPauseManager(p.Pauses),
 		executor.WithDriverV1(drivers...),
 		executor.WithDriverV2(httpv2.NewDriver(p.HTTPClient)),

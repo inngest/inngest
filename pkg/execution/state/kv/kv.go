@@ -80,6 +80,9 @@ type Options struct {
 	// MaxBytes is the most bytes of item values a list can contain.  zero
 	// means no limit.  only Push reads it.
 	MaxBytes int64
+	// Overwrite lets Push replace an item with the same ID instead of
+	// treating it as a duplicate.  only Push reads it.
+	Overwrite bool
 }
 
 // Option changes one setting on a write to a Store or a ListStore.
@@ -114,6 +117,16 @@ func WithMaxItems(n int) Option {
 func WithMaxBytes(n int64) Option {
 	return func(o *Options) {
 		o.MaxBytes = n
+	}
+}
+
+// WithOverwrite makes a Push replace an existing item with the same ID
+// instead of ignoring it as a duplicate.  MaxItems is not checked on a
+// replacement since the item count does not grow; MaxBytes is checked
+// against the new total byte size.
+func WithOverwrite() Option {
+	return func(o *Options) {
+		o.Overwrite = true
 	}
 }
 

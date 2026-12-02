@@ -23,10 +23,12 @@ var (
 type ListStore interface {
 	// Push adds the item to the end of the list and returns true.  an item
 	// with an ID that is already in the list writes nothing and returns
-	// false and no error.  ErrFull means the item would take the list past
-	// WithMaxItems or WithMaxBytes, and nothing is written.  a push that
-	// adds the item sets the expiry of the list from WithTTL.  without
-	// WithTTL the list does not expire, and an earlier TTL is removed.
+	// false and no error, unless WithOverwrite is set, in which case its
+	// value is replaced in place and Push returns true.  ErrFull means the
+	// item would take the list past WithMaxItems or WithMaxBytes, and nothing
+	// is written.  a push that adds or replaces an item sets the expiry of
+	// the list from WithTTL.  without WithTTL the list does not expire, and
+	// an earlier TTL is removed.
 	Push(ctx context.Context, k Key, it Item, opts ...Option) (bool, error)
 	// Peek returns the first limit items in the order they were pushed, or
 	// all of them when limit is 0 or less.  it does not write.  a missing

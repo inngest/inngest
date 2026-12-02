@@ -800,6 +800,26 @@ func TestValidateLoop(t *testing.T) {
 		require.Contains(t, err.Error(), "Loop key expression is invalid")
 	})
 
+	t.Run("valid scope expression", func(t *testing.T) {
+		f := base()
+		f.Loop.Scope = "event.data.user_id"
+		require.NoError(t, f.Validate(ctx))
+
+		raw, err := json.Marshal(f.Loop)
+		require.NoError(t, err)
+		var out Loop
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Equal(t, "event.data.user_id", out.Scope)
+	})
+
+	t.Run("invalid scope expression", func(t *testing.T) {
+		f := base()
+		f.Loop.Scope = "event.data.user_id ==="
+		err := f.Validate(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Loop scope expression is invalid")
+	})
+
 	t.Run("bad kind", func(t *testing.T) {
 		f := base()
 		f.Loop.Kind = "workflow"

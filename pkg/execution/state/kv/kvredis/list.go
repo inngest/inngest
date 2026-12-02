@@ -29,21 +29,43 @@ const (
 
 var _ kv.ListStore = (*Store)(nil)
 
-// pushScript adds one item.  ARGV[1] is the item id, ARGV[2] is the item
-// bytes, ARGV[3] is the most items or 0 for no limit, ARGV[4] is the most
-// value bytes or 0 for no limit, and ARGV[5] is the ttl in milliseconds or
-// 0 for none.  it returns 1 when the item was added, 0 when the id is
-// already in the list, and -1 when the list is full.
+// pushScript adds or replaces one item.  ARGV[1] is the item id, ARGV[2] is
+// the item bytes, ARGV[3] is the most items or 0 for no limit, ARGV[4] is the
+// most value bytes or 0 for no limit, ARGV[5] is the ttl in milliseconds or
+// 0 for none, and ARGV[6] is '1' to overwrite an existing item or '0' to
+// ignore duplicates.  it returns 1 when the item was added or replaced, 0 when
+// the id is already in the list and overwrite is 0, and -1 when the list is
+// full.
 var pushScript = rueidis.NewLuaScript(`
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
-	return 0
+local existing = redis.call('HGET', KEYS[1], ARGV[1])
+local size = tonumber(redis.call('HGET', KEYS[1], '` + fieldSize + `') or '0')
+local maxBytes = tonumber(ARGV[4])
+if existing then
+	if ARGV[6] ~= '1' then
+		return 0
+	end
+	local sep = string.find(existing, ':', 1, true)
+	local oldSeq = string.sub(existing, 1, sep - 1)
+	local oldSize = #existing - sep
+	local delta = #ARGV[2] - oldSize
+	if maxBytes > 0 and size + delta > maxBytes then
+		return -1
+	end
+	redis.call('HSET', KEYS[1], ARGV[1], oldSeq .. ':' .. ARGV[2])
+	if delta ~= 0 then
+		redis.call('HINCRBY', KEYS[1], '` + fieldSize + `', delta)
+	end
+	if tonumber(ARGV[5]) > 0 then
+		redis.call('PEXPIRE', KEYS[1], ARGV[5])
+	else
+		redis.call('PERSIST', KEYS[1])
+	end
+	return 1
 end
 local n = redis.call('HLEN', KEYS[1])
 	- redis.call('HEXISTS', KEYS[1], '` + fieldSeq + `')
 	- redis.call('HEXISTS', KEYS[1], '` + fieldSize + `')
-local size = tonumber(redis.call('HGET', KEYS[1], '` + fieldSize + `') or '0')
 local maxItems = tonumber(ARGV[3])
-local maxBytes = tonumber(ARGV[4])
 if maxItems > 0 and n >= maxItems then
 	return -1
 end
@@ -96,12 +118,17 @@ func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Optio
 		return false, err
 	}
 	o := kv.ApplyOptions(opts...)
+	overwrite := "0"
+	if o.Overwrite {
+		overwrite = "1"
+	}
 	args := []string{
 		it.ID,
 		rueidis.BinaryString(it.Value),
 		strconv.Itoa(o.MaxItems),
 		strconv.FormatInt(o.MaxBytes, 10),
 		strconv.FormatInt(o.TTL.Milliseconds(), 10),
+		overwrite,
 	}
 	v, err := pushScript.Exec(ctx, s.rc, []string{s.listKey(k)}, args).AsInt64()
 	if err != nil {

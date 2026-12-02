@@ -727,7 +727,8 @@ type inboxArrival struct {
 	src []string
 	// loopKey is set when the inbox belongs to a loop instance.  id.RunID is
 	// then the LoopID of that instance.
-	loopKey string
+	loopKey   string
+	loopScope string
 }
 
 type inboxArrivalsKey struct{}
@@ -760,9 +761,10 @@ func (a *inboxArrivals) add(pause *state.Pause) {
 					AccountID: pause.Identifier.AccountID,
 				},
 			},
-			inbox:    pause.Subscribe.Inbox,
-			incoming: pause.Incoming,
-			loopKey:  pause.Subscribe.LoopKey,
+			inbox:     pause.Subscribe.Inbox,
+			incoming:  pause.Incoming,
+			loopKey:   pause.Subscribe.LoopKey,
+			loopScope: pause.Subscribe.LoopScope,
 		}
 		a.arrivals[key] = arrival
 	}
