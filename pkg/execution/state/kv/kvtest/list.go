@@ -25,6 +25,7 @@ func RunListStore(t *testing.T, newStore func(t *testing.T) kv.ListStore) {
 		"Order":                listOrder,
 		"ValueBytes":           listValueBytes,
 		"Duplicate":            listDuplicate,
+		"Overwrite":            listOverwrite,
 		"MaxItems":             listMaxItems,
 		"MaxBytes":             listMaxBytes,
 		"Missing":              listMissing,
@@ -176,6 +177,43 @@ func listDuplicate(t *testing.T, s kv.ListStore) {
 	require.NoError(t, s.Remove(ctx, k, []string{a.ID}))
 	require.True(t, push(t, s, k, a))
 	require.Equal(t, []string{b.ID, a.ID}, ids(t, s, k))
+}
+
+func listOverwrite(t *testing.T, s kv.ListStore) {
+	ctx := context.Background()
+	k := newKey()
+	a, b := item(1), item(2)
+
+	require.True(t, push(t, s, k, a, kv.WithOverwrite(), kv.WithMaxItems(2)))
+	require.True(t, push(t, s, k, b, kv.WithOverwrite(), kv.WithMaxItems(2)))
+
+	// overwriting an existing item replaces its value in place even at MaxItems.
+	updated := kv.Item{
+		ID:    a.ID,
+		Value: []byte(`{"n":1,"updated":true}`),
+	}
+	require.True(t, push(t, s, k, updated, kv.WithOverwrite(), kv.WithMaxItems(2)))
+	got, err := s.Peek(ctx, k, 0)
+	require.NoError(t, err)
+	requireItems(t, []kv.Item{updated, b}, got)
+
+	// overwriting checks MaxBytes against the new total size.
+	maxBytes := int64(len(updated.Value) + len(b.Value))
+	tooBig := kv.Item{
+		ID:    a.ID,
+		Value: append([]byte(`{"pad":"xx","n":1}`), updated.Value...),
+	}
+	_, err = s.Push(ctx, k, tooBig, kv.WithOverwrite(), kv.WithMaxBytes(maxBytes))
+	require.ErrorIs(t, err, kv.ErrFull)
+
+	// shrinking an item frees bytes for a subsequent write.
+	smaller := kv.Item{ID: a.ID, Value: []byte(`{}`)}
+	require.True(t, push(t, s, k, smaller, kv.WithOverwrite(), kv.WithMaxBytes(maxBytes)))
+	biggerB := kv.Item{ID: b.ID, Value: []byte(`{"n":2,"extra":"fits"}`)}
+	require.True(t, push(t, s, k, biggerB, kv.WithOverwrite(), kv.WithMaxBytes(maxBytes)))
+	got, err = s.Peek(ctx, k, 0)
+	require.NoError(t, err)
+	requireItems(t, []kv.Item{smaller, biggerB}, got)
 }
 
 func listMaxItems(t *testing.T, s kv.ListStore) {

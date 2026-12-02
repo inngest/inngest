@@ -186,6 +186,7 @@ type executor struct {
 	smv2      sv2.RunService
 	loops     loops.Store
 	loopInbox loops.InboxStore
+	loopIndex loops.Index
 	// loopSubscriptionMaxTTL returns the longest ttl of a tenant's loop
 	// subscriptions.
 	loopSubscriptionMaxTTL func(context.Context, domain.Tenant) time.Duration
@@ -1196,7 +1197,7 @@ func (e *executor) schedule(
 		if err != nil {
 			return nil, nil, err
 		}
-		if err = setLoopSemaphoreKey(metadata.Config.Semaphores, req.Function, loopInput.Key); err != nil {
+		if err = setLoopSemaphoreKey(metadata.Config.Semaphores, req.Function, loopInput.Scope, loopInput.Key); err != nil {
 			return nil, nil, err
 		}
 		// this runs before the skip checks.  a skipped tick is run again one

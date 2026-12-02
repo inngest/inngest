@@ -753,11 +753,15 @@ func Initialize(ctx context.Context, opts InitOpts) (*sv2.Metadata, error) {
 		errors.Is(err, executor.ErrLoopEnded),
 		errors.Is(err, state.ErrIdentifierExists):
 		return nil, nil
-	case errors.Is(err, loops.ErrNoKey):
-		// the event matched other functions too.  one missing key field
-		// must not fail handling for them.
+	case errors.Is(err, loops.ErrNoKey), errors.Is(err, loops.ErrNoScope):
+		// the event matched other functions too.  one missing key or scope
+		// field must not fail handling for them.
+		field := "key"
+		if errors.Is(err, loops.ErrNoScope) {
+			field = "scope"
+		}
 		l.Warn(
-			"loop key missing from event",
+			"loop "+field+" missing from event",
 			"function_id", fn.ID,
 			"event", tracked.GetEvent().Name,
 		)
@@ -766,10 +770,10 @@ func Initialize(ctx context.Context, opts InitOpts) (*sv2.Metadata, error) {
 				OriginalEvent: tracked,
 				Err: map[string]any{
 					"name":    "Error",
-					"message": "invoked loop function received no key",
+					"message": "invoked loop function received no " + field,
 				},
 			}); err != nil {
-				l.Error("error handling invoke loop key", "error", err)
+				l.Error("error handling invoke loop "+field, "error", err)
 			}
 		}
 		return nil, nil

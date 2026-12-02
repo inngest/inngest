@@ -51,6 +51,16 @@ const (
 	// a larger state fails the run without retry and commits nothing.
 	MaxLoopStateSize = 512 * 1024
 
+	// MaxLoopCardSize is the largest public status card a LoopReturn can commit.
+	// a larger card fails the run without retry and commits nothing.
+	MaxLoopCardSize = 4 * 1024
+
+	// MaxLoopsPerScope is the most active loop instances one scope index can hold.
+	MaxLoopsPerScope = 1000
+
+	// MaxLoopScopeIndexBytes is the most bytes of index entries one scope index can hold.
+	MaxLoopScopeIndexBytes = 4 * 1024 * 1024
+
 	// MaxLoopInboxEvents is the most unread events one loop inbox can
 	// contain.  an event that arrives for a full inbox is dropped.
 	MaxLoopInboxEvents = 50

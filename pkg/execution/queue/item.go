@@ -671,6 +671,8 @@ type PayloadPauseTimeout struct {
 // PayloadLoop names the loop instance and the input a timer item delivers.
 // the item has no run id.  the run is created when the item is handled.
 type PayloadLoop struct {
+	// Scope is the optional sub-tenant scope the instance was opened with.
+	Scope string `json:"scope,omitempty"`
 	// Key is the loop key the instance was opened with.
 	Key string `json:"key"`
 	// Kind is one of the loops package input kinds.  it is empty for a

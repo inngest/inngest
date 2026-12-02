@@ -33,11 +33,15 @@ import (
 // that the loop key expression owns.  without it a tick or a wake would land
 // in the bucket of whatever the event evaluated to.  a function synced
 // without that semaphore has no exclusivity per key, so it is an error.
-func setLoopSemaphoreKey(sems []constraintapi.Semaphore, fn inngest.Function, key string) error {
+func setLoopSemaphoreKey(sems []constraintapi.Semaphore, fn inngest.Function, scope string, key string) error {
 	id := constraintapi.SemaphoreIDFnKey(fn.ID, fn.Loop.Key)
+	semKey := key
+	if scope != "" {
+		semKey = fmt.Sprintf("%d:%s:%s", len(scope), scope, key)
+	}
 	for i := range sems {
 		if sems[i].ID == id {
-			sems[i].EvaluatedKeyHash = util.XXHash(key)
+			sems[i].EvaluatedKeyHash = util.XXHash(semKey)
 			return nil
 		}
 	}
@@ -58,7 +62,7 @@ func (e *executor) checkLoopInstance(ctx context.Context, req execution.Schedule
 	if in.Kind == loops.InputEvent {
 		return nil
 	}
-	id := loops.NewID(domain.NewTenant(req.AccountID, req.WorkspaceID), req.Function.ID, in.Key)
+	id := loops.NewScopedID(domain.NewTenant(req.AccountID, req.WorkspaceID), req.Function.ID, in.Scope, in.Key)
 	snap, err := e.loops.Load(ctx, id)
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
@@ -160,7 +164,7 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 	if err != nil {
 		return nil, nil, queue.NeverRetryError(fmt.Errorf("loop run %s: %w", md.ID.RunID, err))
 	}
-	id := loops.NewID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Key)
+	id := loops.NewScopedID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Scope, in.Key)
 	snap, err := e.loops.Load(ctx, id)
 	found := err == nil
 	if err != nil && !errors.Is(err, loops.ErrNotFound) {
@@ -223,6 +227,22 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		if err != nil {
 			return nil, nil, fmt.Errorf("error opening loop instance: %w", err)
 		}
+		if err := e.upsertLoopIndex(ctx, id, snap); err != nil {
+			// Roll back the newly opened record so it is neither orphaned
+			// without an expiry job nor able to bypass ErrScopeIndexFull on a
+			// subsequent trigger.
+			if endErr := e.loops.End(ctx, snap); endErr != nil && !errors.Is(endErr, loops.ErrNotFound) {
+				e.log.Warn("error rolling back loop instance after index failure",
+					"error", endErr,
+					"loop_id", snap.LoopID,
+					"scope", id.Scope,
+				)
+			}
+			if errors.Is(err, loops.ErrScopeIndexFull) {
+				return nil, nil, queue.NeverRetryError(fmt.Errorf("loop scope %q reached the active instance limit: %w", id.Scope, err))
+			}
+			return nil, nil, fmt.Errorf("error indexing loop instance: %w", err)
+		}
 	}
 	if in.Kind == loops.InputExpired && len(md.Stack) == 0 {
 		renewed, err := e.loopSubscriptionExists(ctx, id.Tenant, snap.LoopID, in.ID)
@@ -255,7 +275,9 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 	}
 	return &driver.SDKLoopRequest{
 		State:   snap.State,
+		Card:    snap.Card,
 		Version: snap.Counter,
+		Scope:   in.Scope,
 		Key:     in.Key,
 		Input: driver.SDKLoopInput{
 			Kind: in.Kind,
@@ -495,6 +517,9 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 	if len(ret.State) > consts.MaxLoopStateSize {
 		return loopInvalid(fmt.Sprintf("loop state is %d bytes, the limit is %d bytes", len(ret.State), consts.MaxLoopStateSize))
 	}
+	if len(ret.Card) > consts.MaxLoopCardSize {
+		return loopInvalid(fmt.Sprintf("loop card is %d bytes, the limit is %d bytes", len(ret.Card), consts.MaxLoopCardSize))
+	}
 	ttl := loopIdleTTL(fn)
 	var after time.Duration
 	if ret.Wake != nil && !ret.End {
@@ -516,7 +541,7 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 		}
 	}
 
-	id := loops.NewID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Key)
+	id := loops.NewScopedID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Scope, in.Key)
 	output := ret.State
 	if !replay {
 		loopID, err = e.resolveLoopID(ctx, id, loopID)
@@ -577,6 +602,7 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			LoopID:  loopID,
 			Counter: ret.Version,
 			State:   ret.State,
+			Card:    ret.Card,
 		}
 		// a wake gets one hour past its time, so a wake at the full TTL that
 		// the queue runs late still finds the instance.
@@ -605,6 +631,14 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 		}
 		output = snap.State
 		if !replay && loopID != (ulid.ULID{}) {
+			if err := e.upsertLoopIndex(ctx, id, snap); err != nil {
+				e.log.Warn("error updating loop scope index",
+					"error", err,
+					"run_id", md.ID.RunID,
+					"loop_id", loopID,
+					"scope", id.Scope,
+				)
+			}
 			if err := e.removeLoopInboxReads(ctx, id.Tenant, loopID, ret.Read); err != nil {
 				e.log.Warn("error removing read events from loop inbox",
 					"error", err,
@@ -784,11 +818,29 @@ func (e *executor) cleanupEndedLoop(ctx context.Context, id loops.ID, loopID uli
 	return nil
 }
 
+// upsertLoopIndex writes or updates the scope index entry for a scoped loop
+// instance.  it is a no-op when no index is configured or the loop is unscoped.
+func (e *executor) upsertLoopIndex(ctx context.Context, id loops.ID, snap loops.Snapshot) error {
+	if e.loopIndex == nil || id.Scope == "" || snap.LoopID == (ulid.ULID{}) {
+		return nil
+	}
+	return e.loopIndex.Upsert(ctx, id.Tenant, loops.IndexEntry{
+		LoopID:     snap.LoopID,
+		FunctionID: id.FunctionID,
+		Scope:      id.Scope,
+		Key:        id.Key,
+		Card:       snap.Card,
+		UpdatedAt:  snap.UpdatedAt,
+		ExpiresAt:  snap.ExpiresAt,
+	})
+}
+
 // cleanupLoopInstance removes what the instance with loopID leaves behind.
 // it deletes every pause of loopID first, so events that arrive later match
-// nothing, then removes each inbox the subscription index names, then the
-// index.  each step deletes only data keyed by loopID, so a later instance of
-// the same key keeps its data and a second cleanup finds nothing to delete.
+// nothing, then removes the scope index entry, then removes each inbox the
+// subscription index names, then the subscription index.  each step deletes
+// only data keyed by loopID, so a later instance of the same key keeps its
+// data and a second cleanup finds nothing to delete.
 func (e *executor) cleanupLoopInstance(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
 	if loopID == (ulid.ULID{}) {
 		return nil
@@ -796,6 +848,11 @@ func (e *executor) cleanupLoopInstance(ctx context.Context, id loops.ID, loopID 
 	if e.pm != nil {
 		if err := e.pm.DeletePausesForRun(ctx, loopID, id.Tenant.EnvID()); err != nil {
 			return fmt.Errorf("error deleting loop inbox pauses: %w", err)
+		}
+	}
+	if e.loopIndex != nil && id.Scope != "" {
+		if err := e.loopIndex.Delete(ctx, id.Tenant, id.Scope, loopID); err != nil {
+			return fmt.Errorf("error deleting loop scope index entry: %w", err)
 		}
 	}
 	if e.loopInbox == nil {
@@ -942,7 +999,7 @@ func (e *executor) handleLoopExpire(ctx context.Context, item queue.Item) error 
 	if e.loops == nil {
 		return queue.NeverRetryError(ErrNoLoopStore)
 	}
-	id := loops.NewID(domain.NewTenant(item.Identifier.AccountID, item.Identifier.WorkspaceID), item.Identifier.WorkflowID, payload.Key)
+	id := loops.NewScopedID(domain.NewTenant(item.Identifier.AccountID, item.Identifier.WorkspaceID), item.Identifier.WorkflowID, payload.Scope, payload.Key)
 	at, err := e.checkLoopExpire(ctx, id, payload.LoopID)
 	if err != nil {
 		e.log.Warn("error checking loop expiry, checking again later",
@@ -1154,7 +1211,7 @@ func (e *executor) finalizeFailedLoopRun(ctx context.Context, md sv2.Metadata, s
 		)
 		return
 	}
-	id := loops.NewID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Key)
+	id := loops.NewScopedID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Scope, in.Key)
 	snap, err := e.loops.Load(ctx, id)
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
@@ -1241,6 +1298,7 @@ func loopTimerItem(md sv2.Metadata, id loops.ID, loopID ulid.ULID, jobID string,
 		Attempt:     0,
 		MaxAttempts: &maxAttempts,
 		Payload: queue.PayloadLoop{
+			Scope:  id.Scope,
 			Key:    id.Key,
 			Kind:   input,
 			ID:     inputID,
@@ -1464,8 +1522,9 @@ func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id
 			Expires: state.Time(now.Add(consts.MaxWaitForEventTimeout)),
 			Event:   &sub.Event,
 			Subscribe: &state.PauseSubscribe{
-				Inbox:   sub.ID,
-				LoopKey: id.Key,
+				Inbox:     sub.ID,
+				LoopKey:   id.Key,
+				LoopScope: id.Scope,
 			},
 			CreatedAt: now,
 		}
@@ -1621,7 +1680,7 @@ func (e *executor) pushLoopInbox(ctx context.Context, evt event.TrackedEvent, ar
 	if err != nil {
 		return fmt.Errorf("error pushing to loop inbox %q: %w", arrival.inbox, err)
 	}
-	id := loops.NewID(tenant, arrival.id.FunctionID, arrival.loopKey)
+	id := loops.NewScopedID(tenant, arrival.id.FunctionID, arrival.loopScope, arrival.loopKey)
 	return e.enqueueLoopInbox(ctx, id, arrival.id.RunID, arrival.inbox)
 }
 

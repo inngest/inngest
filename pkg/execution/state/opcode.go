@@ -612,6 +612,10 @@ func (d *DeferAddOpts) UnmarshalAny(a any) error {
 type LoopReturn struct {
 	// State is the loop state to commit.  it is always present.
 	State json.RawMessage `json:"state"`
+	// Card is an optional small, externally readable status card for this
+	// loop instance, committed alongside State and stored in the scope index.
+	// nil leaves the stored card unchanged; "null" clears it.
+	Card json.RawMessage `json:"card,omitempty"`
 	// Version is copied unchanged from the request's loop block.
 	Version     int64           `json:"version"`
 	Wake        *LoopWake       `json:"wake,omitempty"`

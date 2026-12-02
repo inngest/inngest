@@ -1221,6 +1221,7 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 	default:
 		return queue.NeverRetryError(fmt.Errorf("unexpected loop input kind %q", payload.Kind))
 	}
+	evt = loops.WithEventScope(evt, payload.Scope)
 	tracked := event.NewBaseTrackedEvent(evt, nil)
 
 	// the app id comes from the function, since an inbox item is enqueued from
