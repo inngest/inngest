@@ -59,6 +59,7 @@ type walConfig struct {
 	maxBatchBytes int
 	lz4Enabled    bool
 	walDelay      time.Duration
+	perShardLSN   bool
 }
 
 func defaultConfig() walConfig {
@@ -135,13 +136,25 @@ func WithStripes(int) Option {
 	return func(*walConfig) {}
 }
 
+// WithPerShardLSN enables independent per-shard monotonic LSN streams within a
+// shared WAL. When false (default), a single global monotonic LSN sequence is
+// enforced across all shards.
+func WithPerShardLSN(enabled bool) Option {
+	return func(cfg *walConfig) {
+		cfg.perShardLSN = enabled
+	}
+}
+
 // StagedAppend is returned by AppendStaged after atomically assigning an LSN
 // and staging the record in memory (without blocking on disk Fdatasync).
 // Call WaitDurable(sa) AFTER releasing caller shard/sprig locks.
 type StagedAppend struct {
-	LSN      uint64
-	done     <-chan struct{}
-	needWait bool
+	LSN        uint64
+	Term       uint64
+	PrefixHash uint64
+	seq        uint64
+	done       <-chan struct{}
+	needWait   bool
 }
 
 // Stats reports WAL operational and conservation metrics.
@@ -165,23 +178,45 @@ type Stats struct {
 }
 
 type segmentMeta struct {
-	id          uint64
-	name        string
-	file        sys.File // non-nil only for the active unsealed segment
-	sealed      bool
-	sealNonce   uint64 // per-segment random nonce, salted with SegmentID into FooterCRC32C
-	dataOff     int64  // offset of the first batch frame, after the shard states
-	writeOff    int64  // active segment next write offset
-	dataEndOff  int64  // sealed segment end of batch frames (== footer offset)
-	fileSize    int64  // total file size in bytes
-	minLSN      uint64
-	maxLSN      uint64
-	recordCount uint32
+	id            uint64
+	name          string
+	file          sys.File // non-nil only for the active unsealed segment
+	sealed        bool
+	hasShardReset bool   // true if any batch in this segment contains a RecShardReset
+	sealNonce     uint64 // per-segment random nonce, salted with SegmentID into FooterCRC32C
+	dataOff       int64  // offset of the first batch frame, after the shard states
+	writeOff      int64  // active segment next write offset
+	dataEndOff    int64  // sealed segment end of batch frames (== footer offset)
+	fileSize      int64  // total file size in bytes
+	minLSN        uint64
+	maxLSN        uint64
+	recordCount   uint32
 
 	// shardSpans is populated for active unsealed segments; sortedSpans is
 	// sorted ascending by ShardID for sealed segments.
 	shardSpans  map[uint32]*ShardSpan
 	sortedSpans []ShardSpan
+}
+
+// shardResetLoc records the physical position and baseline LSN of a shard's
+// most recent durable RecShardReset so replay ignores stale records written
+// physically before it, recovery clamps stale pre-reset checkpoints, and
+// reclamation can drop segments strictly older than segID.
+type shardResetLoc struct {
+	segID    uint64
+	batchOff int64
+	recIdx   int
+	baseLSN  uint64
+}
+
+func resetTargetCkpt(newLSN uint64) uint64 {
+	if newLSN == 0 {
+		return 0
+	}
+	if newLSN < math.MaxUint64 {
+		return newLSN + 1
+	}
+	return math.MaxUint64
 }
 
 func (s *segmentMeta) findSpan(shardID uint32) (ShardSpan, bool) {
@@ -215,7 +250,7 @@ type WAL struct {
 	mu             sync.RWMutex
 	leaderCond     *sync.Cond
 	flushing       bool
-	inFlightMaxLSN uint64
+	inFlightMaxSeq uint64
 	closing        bool
 
 	fs            sys.FileStore
@@ -224,6 +259,7 @@ type WAL struct {
 	segmentBytes  int64
 	maxBatchBytes int
 	lz4Enabled    bool
+	perShardLSN   bool
 	walDelayNS    atomic.Int64
 
 	segments  []*segmentMeta
@@ -233,9 +269,13 @@ type WAL struct {
 	durableLSN        uint64
 	durableLSNAtomic  atomic.Uint64
 	stagedLSN         uint64
+	durableSeq        uint64
+	durableSeqAtomic  atomic.Uint64
+	stagedSeq         uint64
 	oldestRetainedLSN uint64
 	durableShards     map[uint32]ShardState
 	stagedShards      map[uint32]ShardState
+	shardResetPos     map[uint32]shardResetLoc
 
 	pending             []Record
 	pendingArena        []byte
@@ -340,9 +380,11 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 		segmentBytes:  cfg.segmentBytes,
 		maxBatchBytes: cfg.maxBatchBytes,
 		lz4Enabled:    cfg.lz4Enabled,
+		perShardLSN:   cfg.perShardLSN,
 		nextSegID:     1,
 		durableShards: make(map[uint32]ShardState),
 		stagedShards:  make(map[uint32]ShardState),
+		shardResetPos: make(map[uint32]shardResetLoc),
 		ckpts:         make(map[uint32]uint64),
 	}
 	w.leaderCond = sync.NewCond(&w.mu)
@@ -372,6 +414,10 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 
 	return w, nil
 }
+
+// PerShardLSN reports whether this WAL enforces independent monotonic LSN
+// streams per shard instead of a single global LSN sequence.
+func (w *WAL) PerShardLSN() bool { return w.perShardLSN }
 
 // Stripes returns 1; the WAL always writes to a single unified segment stream.
 func (w *WAL) Stripes() int { return 1 }
@@ -410,7 +456,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		// (e.g. ENOSPC during header write). Any larger sole segment with a
 		// corrupt header holds BaseLSN and per-shard LastTerm floors and must
 		// fail closed.
-		orphan := (hasPriorSegment && isLast && (size <= SegmentHeaderSize || !hasValidBatchAfter(f, sf.id, SegmentHeaderSize, size, w.durableLSN))) ||
+		orphan := (hasPriorSegment && isLast && (size <= SegmentHeaderSize || !hasValidBatchAfter(f, sf.id, SegmentHeaderSize, size, w.durableLSN, w.perShardLSN))) ||
 			(!hasPriorSegment && isLast && size <= SegmentHeaderSize)
 		_ = f.Close()
 		if orphan {
@@ -429,6 +475,8 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		w.nextSegID = sf.id + 1
 	}
 
+	isPerShard := w.perShardLSN || (hdr.Flags&segmentFlagPerShardLSN != 0)
+
 	// Preserve monotonic LSN floor across restarts even if all prior segments
 	// were reclaimed and the remaining active segment is empty.
 	w.durableLSN = max(w.durableLSN, hdr.BaseLSN)
@@ -442,15 +490,46 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 	}
 
 	// Fast path: check for a valid trailing SegmentTrailer + SegmentFooter.
-	footer, footerOff, sealedOK := readSealedFooter(f, sf.id, hdr.SealNonce, dataOff, size)
+	footer, footerOff, sealedOK := readSealedFooter(f, sf.id, hdr.SealNonce, dataOff, size, isPerShard)
 	if sealedOK {
+		if footer.HasShardReset {
+			// Segment contains at least one RecShardReset; scan its batch frames
+			// to reconstruct exact post-reset per-shard baselines, reset
+			// positions, and post-reset shard spans so pre-reset records are
+			// never replayed and pre-reset LSNs never pin reclamation.
+			rebuiltSpans, err := w.recoverSealedSegmentWithReset(f, sf, dataOff, footerOff, isPerShard, hasOriginSegment)
+			_ = f.Close()
+			if err != nil {
+				return err
+			}
+			w.segments = append(w.segments, &segmentMeta{
+				id:            sf.id,
+				name:          sf.name,
+				sealed:        true,
+				hasShardReset: true,
+				sealNonce:     hdr.SealNonce,
+				dataOff:       dataOff,
+				dataEndOff:    footerOff,
+				fileSize:      size,
+				minLSN:        footer.MinLSN,
+				maxLSN:        footer.MaxLSN,
+				recordCount:   footer.TotalRecords,
+				sortedSpans:   rebuiltSpans,
+			})
+			return nil
+		}
 		_ = f.Close()
-		if footer.MinLSN <= w.durableLSN {
+		if !isPerShard && footer.MinLSN <= w.durableLSN {
 			return fmt.Errorf("%w: %s non-monotonic LSN %d <= %d", ErrCorruptSegment, sf.name, footer.MinLSN, w.durableLSN)
 		}
 		for _, sp := range footer.Spans {
-			if prev, ok := w.durableShards[sp.ShardID]; ok && sp.LastTerm < prev.LastTerm {
-				return fmt.Errorf("%w: %s shard %d term %d after term %d", ErrCorruptSegment, sf.name, sp.ShardID, sp.LastTerm, prev.LastTerm)
+			if prev, ok := w.durableShards[sp.ShardID]; ok {
+				if sp.LastTerm < prev.LastTerm {
+					return fmt.Errorf("%w: %s shard %d term %d after term %d", ErrCorruptSegment, sf.name, sp.ShardID, sp.LastTerm, prev.LastTerm)
+				}
+				if isPerShard && sp.MinLSN <= prev.DurableLSN {
+					return fmt.Errorf("%w: %s shard %d non-monotonic LSN %d <= %d", ErrCorruptSegment, sf.name, sp.ShardID, sp.MinLSN, prev.DurableLSN)
+				}
 			}
 			w.durableShards[sp.ShardID] = ShardState{
 				ShardID:    sp.ShardID,
@@ -484,6 +563,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 	shardSpans := make(map[uint32]*ShardSpan)
 	var segMinLSN, segMaxLSN uint64
 	var segRecCount uint32
+	var segHasReset bool
 
 	var hdrRaw [BatchHeaderSize]byte
 	for off < size {
@@ -498,7 +578,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		if hErr != nil {
 			break
 		}
-		if bhdr.FirstLSN <= w.durableLSN {
+		if !isPerShard && bhdr.Flags&batchFlagPerShardLSN == 0 && bhdr.FirstLSN <= w.durableLSN {
 			break
 		}
 		frameEnd := off + BatchHeaderSize + int64(bhdr.CompressedLen)
@@ -515,6 +595,10 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 			break
 		}
 
+		if (isPerShard || bhdr.Flags&batchFlagPerShardLSN != 0) && !w.verifyBatchPerShardLSNs(recs) {
+			break
+		}
+
 		// Verify per-shard PrefixHash continuity for all records in this batch
 		// before committing the batch to recovered state.
 		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
@@ -524,22 +608,51 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		// Batch is valid; update recovered state.
 		for i := range recs {
 			rec := &recs[i]
-			prev := w.durableShards[rec.ShardID]
-			if err := checkTerm(prev, rec); err != nil {
-				_ = f.Close()
-				if errors.Is(err, ErrStaleTerm) {
-					return fmt.Errorf("%w: %s shard %d lsn %d term %d after term %d", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, rec.Term, prev.LastTerm)
+			if rec.Type == RecShardReset {
+				segHasReset = true
+				w.shardResetPos[rec.ShardID] = shardResetLoc{
+					segID:    sf.id,
+					batchOff: off,
+					recIdx:   i,
+					baseLSN:  rec.LSN,
 				}
-				return fmt.Errorf("%w: %s shard %d lsn %d: %v", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, err)
+			} else {
+				prev := w.durableShards[rec.ShardID]
+				if err := checkTerm(prev, rec); err != nil {
+					_ = f.Close()
+					if errors.Is(err, ErrStaleTerm) {
+						return fmt.Errorf("%w: %s shard %d lsn %d term %d after term %d", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, rec.Term, prev.LastTerm)
+					}
+					return fmt.Errorf("%w: %s shard %d lsn %d: %v", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, err)
+				}
 			}
-			if segMinLSN == 0 {
+			if segRecCount == 0 {
 				segMinLSN = rec.LSN
+				segMaxLSN = rec.LSN
+			} else {
+				if rec.LSN < segMinLSN {
+					segMinLSN = rec.LSN
+				}
+				if rec.LSN > segMaxLSN {
+					segMaxLSN = rec.LSN
+				}
 			}
-			segMaxLSN = rec.LSN
 			segRecCount++
 
-			sp, exists := shardSpans[rec.ShardID]
-			if !exists {
+			if rec.Type == RecShardReset {
+				// Reset the shard's span in this segment so pre-reset LSNs
+				// never inflate MaxLSN or pin reclamation.
+				shardSpans[rec.ShardID] = &ShardSpan{
+					ShardID:        rec.ShardID,
+					FirstOff:       uint32(off),
+					LastOff:        uint32(off),
+					MinLSN:         rec.LSN,
+					MaxLSN:         rec.LSN,
+					RecordCount:    1,
+					LastTerm:       rec.Term,
+					LastPrefixHash: rec.PrefixHash,
+				}
+			} else if sp, exists := shardSpans[rec.ShardID]; !exists {
 				shardSpans[rec.ShardID] = &ShardSpan{
 					ShardID:        rec.ShardID,
 					FirstOff:       uint32(off),
@@ -552,7 +665,12 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 				}
 			} else {
 				sp.LastOff = uint32(off)
-				sp.MaxLSN = rec.LSN
+				if rec.LSN < sp.MinLSN {
+					sp.MinLSN = rec.LSN
+				}
+				if rec.LSN > sp.MaxLSN {
+					sp.MaxLSN = rec.LSN
+				}
 				sp.RecordCount++
 				sp.LastTerm = rec.Term
 				sp.LastPrefixHash = rec.PrefixHash
@@ -564,7 +682,11 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 				PrefixHash: rec.PrefixHash,
 			}
 		}
-		w.durableLSN = bhdr.LastLSN
+		if isPerShard || bhdr.Flags&batchFlagPerShardLSN != 0 {
+			w.durableLSN = max(w.durableLSN, bhdr.LastLSN)
+		} else {
+			w.durableLSN = bhdr.LastLSN
+		}
 		off = frameEnd
 		lastValidOff = off
 	}
@@ -575,8 +697,8 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 			// a torn crash write can only appear at the tail. If any valid
 			// CRC32C-verified batch follows lastValidOff, fail closed instead
 			// of silently truncating durable history.
-			if (failedFrameEnd > lastValidOff && failedFrameEnd < size && isValidBatchAt(f, sf.id, failedFrameEnd, size, w.durableLSN)) ||
-				hasValidBatchAfter(f, sf.id, lastValidOff+1, size, w.durableLSN) {
+			if (failedFrameEnd > lastValidOff && failedFrameEnd < size && isValidBatchAt(f, sf.id, failedFrameEnd, size, w.durableLSN, isPerShard)) ||
+				hasValidBatchAfter(f, sf.id, lastValidOff+1, size, w.durableLSN, isPerShard) {
 				_ = f.Close()
 				return fmt.Errorf("%w: %s mid-segment corruption at offset %d", ErrCorruptSegment, sf.name, lastValidOff)
 			}
@@ -605,18 +727,19 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 			return fmt.Errorf("statestore/wal: sync dir %s on recovery: %w", sf.name, dErr)
 		}
 		seg := &segmentMeta{
-			id:          sf.id,
-			name:        sf.name,
-			file:        f,
-			sealed:      false,
-			sealNonce:   hdr.SealNonce,
-			dataOff:     dataOff,
-			writeOff:    lastValidOff,
-			fileSize:    lastValidOff,
-			minLSN:      segMinLSN,
-			maxLSN:      segMaxLSN,
-			recordCount: segRecCount,
-			shardSpans:  shardSpans,
+			id:            sf.id,
+			name:          sf.name,
+			file:          f,
+			sealed:        false,
+			hasShardReset: segHasReset,
+			sealNonce:     hdr.SealNonce,
+			dataOff:       dataOff,
+			writeOff:      lastValidOff,
+			fileSize:      lastValidOff,
+			minLSN:        segMinLSN,
+			maxLSN:        segMaxLSN,
+			recordCount:   segRecCount,
+			shardSpans:    shardSpans,
 		}
 		w.segments = append(w.segments, seg)
 		w.active = seg
@@ -652,20 +775,123 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 	}
 
 	seg := &segmentMeta{
-		id:          sf.id,
-		name:        sf.name,
-		sealed:      true,
-		sealNonce:   hdr.SealNonce,
-		dataOff:     dataOff,
-		dataEndOff:  lastValidOff,
-		fileSize:    size,
-		minLSN:      segMinLSN,
-		maxLSN:      segMaxLSN,
-		recordCount: segRecCount,
-		sortedSpans: sortedSpansFromMap(shardSpans),
+		id:            sf.id,
+		name:          sf.name,
+		sealed:        true,
+		hasShardReset: segHasReset,
+		sealNonce:     hdr.SealNonce,
+		dataOff:       dataOff,
+		dataEndOff:    lastValidOff,
+		fileSize:      size,
+		minLSN:        segMinLSN,
+		maxLSN:        segMaxLSN,
+		recordCount:   segRecCount,
+		sortedSpans:   sortedSpansFromMap(shardSpans),
 	}
 	w.segments = append(w.segments, seg)
 	return nil
+}
+
+// recoverSealedSegmentWithReset scans a sealed segment that contains at least
+// one RecShardReset to reconstruct exact per-shard ShardState, reset offsets,
+// and post-reset ShardSpans (excluding pre-reset LSNs in the same segment).
+func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff, footerOff int64, isPerShard, hasOriginSegment bool) ([]ShardSpan, error) {
+	var hdrRaw [BatchHeaderSize]byte
+	off := dataOff
+	shardSpans := make(map[uint32]*ShardSpan)
+	for off < footerOff {
+		if footerOff-off < BatchHeaderSize {
+			return nil, fmt.Errorf("%w: %s truncated batch header at offset %d", ErrCorruptBatch, sf.name, off)
+		}
+		if _, err := readFullAt(f, hdrRaw[:], off); err != nil {
+			return nil, fmt.Errorf("statestore/wal: read %s@%d: %w", sf.name, off, err)
+		}
+		bhdr, err := decodeBatchHeader(hdrRaw[:])
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s@%d: %v", ErrCorruptBatch, sf.name, off, err)
+		}
+		nextOff := off + BatchHeaderSize + int64(bhdr.CompressedLen)
+		if nextOff > footerOff || nextOff < off {
+			return nil, fmt.Errorf("%w: %s@%d batch extends past footer %d", ErrCorruptBatch, sf.name, off, footerOff)
+		}
+		payload := make([]byte, bhdr.CompressedLen)
+		if _, err := readFullAt(f, payload, off+BatchHeaderSize); err != nil {
+			return nil, fmt.Errorf("statestore/wal: read %s@%d payload: %w", sf.name, off, err)
+		}
+		recs, err := decodeBatchPayload(sf.id, hdrRaw[:], bhdr, payload)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s@%d: %v", ErrCorruptBatch, sf.name, off, err)
+		}
+		if !w.verifyBatchPerShardLSNs(recs) {
+			return nil, fmt.Errorf("%w: %s@%d non-monotonic per-shard LSN", ErrCorruptBatch, sf.name, off)
+		}
+		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
+			return nil, fmt.Errorf("%w: %s@%d prefix hash mismatch", ErrCorruptBatch, sf.name, off)
+		}
+		for i := range recs {
+			rec := &recs[i]
+			if rec.Type == RecShardReset {
+				w.shardResetPos[rec.ShardID] = shardResetLoc{
+					segID:    sf.id,
+					batchOff: off,
+					recIdx:   i,
+					baseLSN:  rec.LSN,
+				}
+				shardSpans[rec.ShardID] = &ShardSpan{
+					ShardID:        rec.ShardID,
+					FirstOff:       uint32(off),
+					LastOff:        uint32(off),
+					MinLSN:         rec.LSN,
+					MaxLSN:         rec.LSN,
+					RecordCount:    1,
+					LastTerm:       rec.Term,
+					LastPrefixHash: rec.PrefixHash,
+				}
+			} else {
+				prev := w.durableShards[rec.ShardID]
+				if err := checkTerm(prev, rec); err != nil {
+					return nil, fmt.Errorf("%w: %s shard %d lsn %d: %v", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, err)
+				}
+				sp, exists := shardSpans[rec.ShardID]
+				if !exists {
+					shardSpans[rec.ShardID] = &ShardSpan{
+						ShardID:        rec.ShardID,
+						FirstOff:       uint32(off),
+						LastOff:        uint32(off),
+						MinLSN:         rec.LSN,
+						MaxLSN:         rec.LSN,
+						RecordCount:    1,
+						LastTerm:       rec.Term,
+						LastPrefixHash: rec.PrefixHash,
+					}
+				} else {
+					sp.LastOff = uint32(off)
+					if rec.LSN < sp.MinLSN {
+						sp.MinLSN = rec.LSN
+					}
+					if rec.LSN > sp.MaxLSN {
+						sp.MaxLSN = rec.LSN
+					}
+					sp.RecordCount++
+					sp.LastTerm = rec.Term
+					sp.LastPrefixHash = rec.PrefixHash
+				}
+			}
+			w.durableShards[rec.ShardID] = ShardState{
+				ShardID:    rec.ShardID,
+				LastTerm:   rec.Term,
+				DurableLSN: rec.LSN,
+				PrefixHash: rec.PrefixHash,
+			}
+		}
+		if isPerShard || bhdr.Flags&batchFlagPerShardLSN != 0 {
+			w.durableLSN = max(w.durableLSN, bhdr.LastLSN)
+		} else {
+			w.durableLSN = bhdr.LastLSN
+		}
+		off = nextOff
+	}
+	return sortedSpansFromMap(shardSpans), nil
 }
 
 // readSegmentHeader reads the segment header and the shard states after it.
@@ -708,7 +934,7 @@ func readSegmentHeader(f sys.File, segID uint64, size int64) (segmentHeader, boo
 // a reused LSN, and obsolete sealed segments below the checkpoint can be
 // reclaimed cleanly even if bit-rot occurs, while Replay and ReplayShard still
 // verify every batch CRC32C and fail closed with ErrCorruptBatch.
-func readSealedFooter(f sys.File, segID, sealNonce uint64, dataOff, size int64) (segmentFooter, int64, bool) {
+func readSealedFooter(f sys.File, segID, sealNonce uint64, dataOff, size int64, isPerShard bool) (segmentFooter, int64, bool) {
 	if size < dataOff+BatchHeaderSize+footerHeaderSize+SegmentTrailerSize {
 		return segmentFooter{}, 0, false
 	}
@@ -729,7 +955,17 @@ func readSealedFooter(f sys.File, segID, sealNonce uint64, dataOff, size int64) 
 		return segmentFooter{}, 0, false
 	}
 	footer, err := decodeSegmentFooter(segID, sealNonce, dataOff, footerBuf, trBuf[:], tr)
-	if err != nil || footer.FirstBatchOff != dataOff || footer.LastBatchOff < dataOff {
+	if err != nil || footer.LastBatchOff < dataOff {
+		return segmentFooter{}, 0, false
+	}
+	if footer.HasShardReset {
+		// A shard reset advances that shard's FirstOff to the reset batch, so
+		// the minimum span FirstOff can be after dataOff when all shards in the
+		// segment were reset.
+		if footer.FirstBatchOff < dataOff || footer.FirstBatchOff > footer.LastBatchOff {
+			return segmentFooter{}, 0, false
+		}
+	} else if footer.FirstBatchOff != dataOff {
 		return segmentFooter{}, 0, false
 	}
 	var firstHdrRaw [BatchHeaderSize]byte
@@ -749,9 +985,14 @@ func readSealedFooter(f sys.File, segID, sealNonce uint64, dataOff, size int64) 
 		return segmentFooter{}, 0, false
 	}
 	bhdr, err := decodeBatchHeader(bhdrRaw[:])
-	if err != nil ||
-		bhdr.LastLSN != footer.MaxLSN ||
-		footer.LastBatchOff+BatchHeaderSize+int64(bhdr.CompressedLen) != footerOff {
+	if err != nil || footer.LastBatchOff+BatchHeaderSize+int64(bhdr.CompressedLen) != footerOff {
+		return segmentFooter{}, 0, false
+	}
+	if isPerShard || footer.PerShardLSN || footer.HasShardReset {
+		if bhdr.LastLSN > footer.MaxLSN {
+			return segmentFooter{}, 0, false
+		}
+	} else if bhdr.LastLSN != footer.MaxLSN {
 		return segmentFooter{}, 0, false
 	}
 	return footer, footerOff, true
@@ -791,10 +1032,34 @@ func redirtyFileRange(f sys.File, endOff int64) error {
 	return nil
 }
 
+func (w *WAL) verifyBatchPerShardLSNs(recs []Record) bool {
+	local := make(map[uint32]uint64, len(recs))
+	for i := range recs {
+		rec := &recs[i]
+		if rec.Type == RecShardReset {
+			local[rec.ShardID] = rec.LSN
+			continue
+		}
+		prevLSN, ok := local[rec.ShardID]
+		if !ok {
+			prevLSN = w.durableShards[rec.ShardID].DurableLSN
+		}
+		if rec.LSN == 0 || rec.LSN <= prevLSN {
+			return false
+		}
+		local[rec.ShardID] = rec.LSN
+	}
+	return true
+}
+
 func (w *WAL) verifyBatchPrefixHashes(recs []Record, isFirstEverSegment bool) bool {
 	local := make(map[uint32]uint64, len(recs))
 	for i := range recs {
 		rec := &recs[i]
+		if rec.Type == RecShardReset {
+			local[rec.ShardID] = rec.PrefixHash
+			continue
+		}
 		prevHash, known := local[rec.ShardID]
 		if !known {
 			if st, ok := w.durableShards[rec.ShardID]; ok {
@@ -845,7 +1110,7 @@ func readFullAt(f sys.File, buf []byte, off int64) (int, error) {
 	return total, nil
 }
 
-func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64) bool {
+func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64, isPerShard bool) bool {
 	if off < SegmentHeaderSize || fileSize-off < BatchHeaderSize {
 		return false
 	}
@@ -854,7 +1119,10 @@ func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64
 		return false
 	}
 	bhdr, err := decodeBatchHeader(hdrRaw[:])
-	if err != nil || bhdr.FirstLSN <= minLSN {
+	if err != nil {
+		return false
+	}
+	if !isPerShard && bhdr.Flags&batchFlagPerShardLSN == 0 && bhdr.FirstLSN <= minLSN {
 		return false
 	}
 	frameEnd := off + BatchHeaderSize + int64(bhdr.CompressedLen)
@@ -870,8 +1138,9 @@ func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64
 }
 
 // hasValidBatchAfter scans [startOff, fileSize) in f for any complete,
-// SegmentID-salted CRC32C-verified batch frame with FirstLSN > minLSN.
-func hasValidBatchAfter(f sys.File, segID uint64, startOff, fileSize int64, minLSN uint64) bool {
+// SegmentID-salted CRC32C-verified batch frame with FirstLSN > minLSN (or any
+// valid per-shard batch when isPerShard is true).
+func hasValidBatchAfter(f sys.File, segID uint64, startOff, fileSize int64, minLSN uint64, isPerShard bool) bool {
 	if startOff < SegmentHeaderSize {
 		startOff = SegmentHeaderSize
 	}
@@ -898,7 +1167,7 @@ func hasValidBatchAfter(f sys.File, segID uint64, startOff, fileSize int64, minL
 				continue
 			}
 			candOff := pos + int64(i)
-			if isValidBatchAt(f, segID, candOff, fileSize, minLSN) {
+			if isValidBatchAt(f, segID, candOff, fileSize, minLSN, isPerShard) {
 				return true
 			}
 		}
@@ -952,7 +1221,7 @@ func (w *WAL) onFlushTimer(gen uint64) {
 			return
 		}
 	}
-	_ = w.waitOrLeadFlushLocked(w.stagedLSN)
+	_ = w.waitOrLeadFlushLocked(w.stagedSeq)
 }
 
 // SetWALDelay live-updates T_wal atomically. Negative durations are clamped to 0.
@@ -971,8 +1240,8 @@ func (w *WAL) SetWALDelay(d time.Duration) {
 		return
 	}
 	if d == 0 {
-		if len(w.pending) > 0 || w.durableLSN < w.stagedLSN {
-			_ = w.waitOrLeadFlushLocked(w.stagedLSN)
+		if len(w.pending) > 0 || w.durableSeq < w.stagedSeq {
+			_ = w.waitOrLeadFlushLocked(w.stagedSeq)
 		}
 		return
 	}
@@ -981,7 +1250,7 @@ func (w *WAL) SetWALDelay(d time.Duration) {
 	}
 	elapsed := w.clock.MonoNow() - w.firstPendingMono
 	if elapsed >= d {
-		_ = w.waitOrLeadFlushLocked(w.stagedLSN)
+		_ = w.waitOrLeadFlushLocked(w.stagedSeq)
 		return
 	}
 	w.scheduleFlushTimerLocked(d - elapsed)
@@ -990,6 +1259,13 @@ func (w *WAL) SetWALDelay(d time.Duration) {
 // WALDelay returns the currently configured T_wal duration.
 func (w *WAL) WALDelay() time.Duration {
 	return time.Duration(w.walDelayNS.Load())
+}
+
+// AppendStagedSync is an explicit alias for AppendStaged that lets per-shard
+// callers request immediate group-commit durability (forceSync = true) without
+// changing the node-wide T_wal delay for other shards.
+func (w *WAL) AppendStagedSync(rec Record, forceSync bool) (StagedAppend, error) {
+	return w.AppendStaged(rec, forceSync)
 }
 
 // AppendStaged atomically validates rec, assigns its monotonic LSN and
@@ -1016,7 +1292,7 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 	}
 
 	for len(w.pending) > 0 && w.pendingBytes+sz > maxDecodableBatchRawBytes {
-		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+		if err := w.waitOrLeadFlushLocked(w.stagedSeq); err != nil {
 			return StagedAppend{}, err
 		}
 		if w.closed || w.closing {
@@ -1028,21 +1304,33 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 	}
 
 	r := rec
-	if r.LSN == 0 {
-		r.LSN = w.stagedLSN + 1
-	} else if r.LSN <= w.stagedLSN {
-		return StagedAppend{}, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, w.stagedLSN)
-	}
-
 	prevSt := w.stagedShards[r.ShardID]
-	if err := checkTerm(prevSt, &r); err != nil {
-		return StagedAppend{}, err
-	}
-	expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
-	if r.PrefixHash == 0 {
-		r.PrefixHash = expectedHash
-	} else if r.PrefixHash != expectedHash {
-		return StagedAppend{}, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+	if r.Type == RecShardReset {
+		// Explicit baseline reset: caller supplies the exact (Term, LSN, PrefixHash)
+		// to establish for this shard.
+	} else {
+		if w.perShardLSN {
+			if r.LSN == 0 {
+				r.LSN = prevSt.DurableLSN + 1
+			} else if r.LSN <= prevSt.DurableLSN {
+				return StagedAppend{}, fmt.Errorf("%w: shard %d got %d, last %d", ErrNonMonotonicLSN, r.ShardID, r.LSN, prevSt.DurableLSN)
+			}
+		} else {
+			if r.LSN == 0 {
+				r.LSN = w.stagedLSN + 1
+			} else if r.LSN <= w.stagedLSN {
+				return StagedAppend{}, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, w.stagedLSN)
+			}
+		}
+		if err := checkTerm(prevSt, &r); err != nil {
+			return StagedAppend{}, err
+		}
+		expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+		if r.PrefixHash == 0 {
+			r.PrefixHash = expectedHash
+		} else if r.PrefixHash != expectedHash {
+			return StagedAppend{}, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+		}
 	}
 
 	if len(r.Payload) > 0 {
@@ -1063,7 +1351,15 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 
 	w.pending = append(w.pending, r)
 	w.pendingBytes += sz
-	w.stagedLSN = r.LSN
+	w.stagedSeq++
+	mySeq := w.stagedSeq
+	if w.perShardLSN || r.Type == RecShardReset {
+		if r.LSN > w.stagedLSN {
+			w.stagedLSN = r.LSN
+		}
+	} else {
+		w.stagedLSN = r.LSN
+	}
 	w.stagedShards[r.ShardID] = ShardState{
 		ShardID:    r.ShardID,
 		LastTerm:   r.Term,
@@ -1071,26 +1367,26 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 		PrefixHash: r.PrefixHash,
 	}
 
-	return w.planFlushLocked(r.LSN, doneCh, forceSync), nil
+	return w.planFlushLocked(r.LSN, r.Term, r.PrefixHash, mySeq, doneCh, forceSync), nil
 }
 
 // WaitDurable waits for a StagedAppend returned by AppendStaged to become
 // durable on disk (dynamically electing a flush leader if none is active).
 // Followers block solely on the per-batch completion channel and check
-// durableLSNAtomic lock-free on wakeup, eliminating thundering-herd contention
+// durableSeqAtomic lock-free on wakeup, eliminating thundering-herd contention
 // on w.mu. When sa.needWait is false (staged under T_wal > 0 before deadline),
 // WaitDurable returns nil immediately.
 func (w *WAL) WaitDurable(sa StagedAppend) error {
 	if !sa.needWait {
 		return nil
 	}
-	if w.durableLSNAtomic.Load() >= sa.LSN {
+	if w.durableSeqAtomic.Load() >= sa.seq {
 		return nil
 	}
 
 	w.mu.Lock()
 	for {
-		if w.durableLSN >= sa.LSN {
+		if w.durableSeq >= sa.seq {
 			w.mu.Unlock()
 			return nil
 		}
@@ -1123,7 +1419,7 @@ func (w *WAL) WaitDurable(sa StagedAppend) error {
 		// (not covered by the in-flight batch) and no live WaitDurable caller
 		// is parked to lead this pending batch yet, park on leaderCond so we
 		// immediately take over leadership once w.flushing becomes false.
-		if sa.LSN > w.inFlightMaxLSN && sa.done != nil && sa.done == w.pendingDone && !w.pendingLeaderWaiter {
+		if sa.seq > w.inFlightMaxSeq && sa.done != nil && sa.done == w.pendingDone && !w.pendingLeaderWaiter {
 			w.pendingLeaderWaiter = true
 			myBatch := w.pendingDone
 			for w.flushing && w.pendingDone == myBatch && !w.halted && !w.closed && !w.closing {
@@ -1139,7 +1435,7 @@ func (w *WAL) WaitDurable(sa StagedAppend) error {
 			done := sa.done
 			w.mu.Unlock()
 			<-done
-			if w.durableLSNAtomic.Load() >= sa.LSN {
+			if w.durableSeqAtomic.Load() >= sa.seq {
 				return nil
 			}
 			w.mu.Lock()
@@ -1150,7 +1446,7 @@ func (w *WAL) WaitDurable(sa StagedAppend) error {
 	}
 }
 
-func (w *WAL) planFlushLocked(myLSN uint64, doneCh <-chan struct{}, forceSync bool) StagedAppend {
+func (w *WAL) planFlushLocked(myLSN, myTerm, myPrefixHash, mySeq uint64, doneCh <-chan struct{}, forceSync bool) StagedAppend {
 	delay := w.WALDelay()
 	if forceSync || delay == 0 || w.pendingBytes >= w.maxBatchBytes {
 		if delay > 0 && w.flushTimer == nil {
@@ -1161,9 +1457,12 @@ func (w *WAL) planFlushLocked(myLSN uint64, doneCh <-chan struct{}, forceSync bo
 			w.scheduleFlushTimerLocked(rem)
 		}
 		return StagedAppend{
-			LSN:      myLSN,
-			done:     doneCh,
-			needWait: true,
+			LSN:        myLSN,
+			Term:       myTerm,
+			PrefixHash: myPrefixHash,
+			seq:        mySeq,
+			done:       doneCh,
+			needWait:   true,
 		}
 	}
 	elapsed := w.clock.MonoNow() - w.firstPendingMono
@@ -1171,21 +1470,24 @@ func (w *WAL) planFlushLocked(myLSN uint64, doneCh <-chan struct{}, forceSync bo
 		if w.flushing {
 			// A flush leader is already in flight and pendingBytes < maxBatchBytes:
 			// keep coalescing without stalling T_wal > 0 callers behind disk I/O.
-			return StagedAppend{LSN: myLSN, done: doneCh}
+			return StagedAppend{LSN: myLSN, Term: myTerm, PrefixHash: myPrefixHash, seq: mySeq, done: doneCh}
 		}
 		if w.flushTimer == nil {
 			w.scheduleFlushTimerLocked(time.Nanosecond)
 		}
 		return StagedAppend{
-			LSN:      myLSN,
-			done:     doneCh,
-			needWait: true,
+			LSN:        myLSN,
+			Term:       myTerm,
+			PrefixHash: myPrefixHash,
+			seq:        mySeq,
+			done:       doneCh,
+			needWait:   true,
 		}
 	}
 	if w.flushTimer == nil {
 		w.scheduleFlushTimerLocked(delay - elapsed)
 	}
-	return StagedAppend{LSN: myLSN, done: doneCh}
+	return StagedAppend{LSN: myLSN, Term: myTerm, PrefixHash: myPrefixHash, seq: mySeq, done: doneCh}
 }
 
 // Append appends a single record to the WAL.
@@ -1255,7 +1557,7 @@ func (w *WAL) AppendBatch(recs []Record) (uint64, error) {
 		return 0, err
 	}
 	for len(w.pending) > 0 && w.pendingBytes+rawBytes > maxDecodableBatchRawBytes {
-		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+		if err := w.waitOrLeadFlushLocked(w.stagedSeq); err != nil {
 			w.mu.Unlock()
 			return 0, err
 		}
@@ -1276,8 +1578,9 @@ func (w *WAL) AppendBatch(recs []Record) (uint64, error) {
 		return 0, err
 	}
 
-	doneCh := w.commitStagedLocked(prepared, addedBytes, lastLSN)
-	sa := w.planFlushLocked(lastLSN, doneCh, false)
+	lastRec := prepared[len(prepared)-1]
+	doneCh, mySeq := w.commitStagedLocked(prepared, addedBytes, lastLSN)
+	sa := w.planFlushLocked(lastRec.LSN, lastRec.Term, lastRec.PrefixHash, mySeq, doneCh, false)
 	w.mu.Unlock()
 
 	if err := w.WaitDurable(sa); err != nil {
@@ -1297,6 +1600,60 @@ func (w *WAL) AppendSync(rec Record) (uint64, error) {
 		return 0, err
 	}
 	return sa.LSN, nil
+}
+
+// AppendShardReset durably resets shardID's (LastTerm, DurableLSN, PrefixHash)
+// baseline in the WAL (for example when installing a cold snapshot at newLSN or
+// wiping state back to 0). Replay, ReplayShard, and ReplayShardRange ignore all
+// records for shardID written physically before the latest durable RecShardReset.
+func (w *WAL) AppendShardReset(shardID uint32, term, newLSN, prefixHash uint64) error {
+	targetCkpt := resetTargetCkpt(newLSN)
+
+	// Hold ckptMu across lowering wal.ckpt and writing RecShardReset so no
+	// concurrent WriteCheckpoints can race a stale pre-reset checkpoint onto
+	// disk and so wal.ckpt is already lowered before RecShardReset syncs.
+	w.ckptMu.Lock()
+	defer w.ckptMu.Unlock()
+
+	w.mu.RLock()
+	var stateErr error
+	switch {
+	case w.closed || w.closing:
+		stateErr = ErrWALClosed
+	case w.halted:
+		stateErr = w.haltedErrLocked()
+	}
+	w.mu.RUnlock()
+	if stateErr != nil {
+		return stateErr
+	}
+
+	if cur, ok := w.ckpts[shardID]; ok && cur > targetCkpt {
+		if targetCkpt == 0 {
+			delete(w.ckpts, shardID)
+		} else {
+			w.ckpts[shardID] = targetCkpt
+		}
+		if err := w.persistCheckpointsLocked(); err != nil {
+			w.ckpts[shardID] = cur
+			return err
+		}
+	}
+
+	sa, err := w.AppendStaged(Record{
+		Type:       RecShardReset,
+		ShardID:    shardID,
+		Term:       term,
+		LSN:        newLSN,
+		PrefixHash: prefixHash,
+	}, true)
+	if err != nil {
+		return err
+	}
+	if err := w.WaitDurable(sa); err != nil {
+		return err
+	}
+	return nil
 }
 
 // AppendTermBarrier flushes all pending buffered records together with a
@@ -1338,7 +1695,7 @@ func (w *WAL) Flush() error {
 	if len(w.pending) == 0 && !w.flushing {
 		return nil
 	}
-	return w.waitOrLeadFlushLocked(w.stagedLSN)
+	return w.waitOrLeadFlushLocked(w.stagedSeq)
 }
 
 // FlushSync is an alias for Flush that forces an immediate durable Fdatasync
@@ -1364,7 +1721,7 @@ func (w *WAL) MaybeFlush() (bool, error) {
 	}
 	delay := w.WALDelay()
 	if delay == 0 || w.pendingBytes >= w.maxBatchBytes || w.clock.MonoNow()-w.firstPendingMono >= delay {
-		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+		if err := w.waitOrLeadFlushLocked(w.stagedSeq); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -1412,28 +1769,44 @@ func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error)
 		}
 
 		r := recs[i]
-		if r.LSN == 0 {
-			nextLSN++
-			r.LSN = nextLSN
-		} else {
-			if r.LSN <= nextLSN {
-				return nil, 0, 0, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, nextLSN)
-			}
-			nextLSN = r.LSN
-		}
-
 		prevSt, ok := localShards[r.ShardID]
 		if !ok {
 			prevSt = w.stagedShards[r.ShardID]
 		}
-		if err := checkTerm(prevSt, &r); err != nil {
-			return nil, 0, 0, err
-		}
-		expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
-		if r.PrefixHash == 0 {
-			r.PrefixHash = expectedHash
-		} else if r.PrefixHash != expectedHash {
-			return nil, 0, 0, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+		if r.Type == RecShardReset {
+			if r.LSN > nextLSN {
+				nextLSN = r.LSN
+			}
+		} else {
+			if w.perShardLSN {
+				if r.LSN == 0 {
+					r.LSN = prevSt.DurableLSN + 1
+				} else if r.LSN <= prevSt.DurableLSN {
+					return nil, 0, 0, fmt.Errorf("%w: shard %d got %d, last %d", ErrNonMonotonicLSN, r.ShardID, r.LSN, prevSt.DurableLSN)
+				}
+				if r.LSN > nextLSN {
+					nextLSN = r.LSN
+				}
+			} else {
+				if r.LSN == 0 {
+					nextLSN++
+					r.LSN = nextLSN
+				} else {
+					if r.LSN <= nextLSN {
+						return nil, 0, 0, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, nextLSN)
+					}
+					nextLSN = r.LSN
+				}
+			}
+			if err := checkTerm(prevSt, &r); err != nil {
+				return nil, 0, 0, err
+			}
+			expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+			if r.PrefixHash == 0 {
+				r.PrefixHash = expectedHash
+			} else if r.PrefixHash != expectedHash {
+				return nil, 0, 0, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+			}
 		}
 
 		// Payload is copied into w.pendingArena during commitStagedLocked (after
@@ -1450,7 +1823,7 @@ func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error)
 	return prepared, totalBytes, nextLSN, nil
 }
 
-func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint64) <-chan struct{} {
+func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint64) (<-chan struct{}, uint64) {
 	if len(w.pending) == 0 {
 		w.firstPendingMono = w.clock.MonoNow()
 	}
@@ -1470,7 +1843,15 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 	}
 	w.pending = append(w.pending, prepared...)
 	w.pendingBytes += addedBytes
-	w.stagedLSN = lastLSN
+	w.stagedSeq += uint64(len(prepared))
+	mySeq := w.stagedSeq
+	if w.perShardLSN {
+		if lastLSN > w.stagedLSN {
+			w.stagedLSN = lastLSN
+		}
+	} else {
+		w.stagedLSN = lastLSN
+	}
 	for i := range prepared {
 		r := &prepared[i]
 		w.stagedShards[r.ShardID] = ShardState{
@@ -1480,7 +1861,7 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 			PrefixHash: r.PrefixHash,
 		}
 	}
-	return doneCh
+	return doneCh, mySeq
 }
 
 func (w *WAL) haltedErrLocked() error {
@@ -1544,9 +1925,13 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, 
 		_ = p.Preallocate(w.segmentBytes)
 	}
 	sealNonce := w.nextSealNonce(segID, createdSec, baseLSN, len(states))
+	var segFlags uint16
+	if w.perShardLSN {
+		segFlags |= segmentFlagPerShardLSN
+	}
 	hdr := encodeSegmentHeader(segmentHeader{
 		Version:    segmentVersion,
-		Flags:      0,
+		Flags:      segFlags,
 		SegmentID:  segID,
 		CreatedSec: createdSec,
 		BaseLSN:    baseLSN,
@@ -1581,11 +1966,11 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, 
 	}, nil
 }
 
-// waitOrLeadFlushLocked ensures all records with LSN <= targetLSN are durable
+// waitOrLeadFlushLocked ensures all records with seq <= targetSeq are durable
 // on disk via leader/follower group commit. Caller must hold w.mu.Lock(); on
 // return w.mu.Lock() is still held.
-func (w *WAL) waitOrLeadFlushLocked(targetLSN uint64) error {
-	for w.durableLSN < targetLSN {
+func (w *WAL) waitOrLeadFlushLocked(targetSeq uint64) error {
+	for w.durableSeq < targetSeq {
 		if w.halted {
 			return w.haltedErrLocked()
 		}
@@ -1620,7 +2005,7 @@ func (w *WAL) leadFlushLocked() error {
 	}
 
 	w.flushing = true
-	w.inFlightMaxLSN = 0
+	w.inFlightMaxSeq = 0
 
 	// Ensure an active segment exists off-lock.
 	if w.active == nil {
@@ -1636,7 +2021,7 @@ func (w *WAL) leadFlushLocked() error {
 		if err != nil {
 			hErr := w.haltLocked(err)
 			w.flushing = false
-			w.inFlightMaxLSN = 0
+			w.inFlightMaxSeq = 0
 			w.leaderCond.Broadcast()
 			return hErr
 		}
@@ -1645,13 +2030,13 @@ func (w *WAL) leadFlushLocked() error {
 		w.nextSegID = segID + 1
 		if w.halted {
 			w.flushing = false
-			w.inFlightMaxLSN = 0
+			w.inFlightMaxSeq = 0
 			w.leaderCond.Broadcast()
 			return w.haltedErrLocked()
 		}
 		if len(w.pending) == 0 {
 			w.flushing = false
-			w.inFlightMaxLSN = 0
+			w.inFlightMaxSeq = 0
 			w.leaderCond.Broadcast()
 			return nil
 		}
@@ -1661,13 +2046,13 @@ func (w *WAL) leadFlushLocked() error {
 	if w.active.writeOff > math.MaxUint32 && w.active.recordCount > 0 {
 		if err := w.sealAndRotateOffLockLocked(); err != nil {
 			w.flushing = false
-			w.inFlightMaxLSN = 0
+			w.inFlightMaxSeq = 0
 			w.leaderCond.Broadcast()
 			return err
 		}
 		if len(w.pending) == 0 {
 			w.flushing = false
-			w.inFlightMaxLSN = 0
+			w.inFlightMaxSeq = 0
 			w.leaderCond.Broadcast()
 			return nil
 		}
@@ -1680,11 +2065,12 @@ func (w *WAL) leadFlushLocked() error {
 	batch := w.pending
 	batchArena := w.pendingArena
 	batchDone := w.pendingDone
+	batchMaxSeq := w.stagedSeq
 	w.pending = w.recyclePending[:0]
 	w.pendingArena = w.recycleArena[:0]
 	w.pendingDone = nil
 	w.pendingLeaderWaiter = false
-	w.inFlightMaxLSN = batch[len(batch)-1].LSN
+	w.inFlightMaxSeq = batchMaxSeq
 	w.recyclePending = nil
 	w.recycleArena = nil
 	w.pendingBytes = 0
@@ -1694,11 +2080,12 @@ func (w *WAL) leadFlushLocked() error {
 	activeSegID := w.active.id
 	batchOff := w.active.writeOff
 	lz4Enabled := w.lz4Enabled
+	perShardLSN := w.perShardLSN
 
 	w.mu.Unlock()
 
 	var ioErr error
-	frame, rawLen, compressed, encErr := encodeBatchFrameWithScratch(activeSegID, batch, lz4Enabled, &w.encScratch)
+	frame, rawLen, compressed, encErr := encodeBatchFrameModeWithScratch(activeSegID, batch, lz4Enabled, perShardLSN, &w.encScratch)
 	if encErr != nil {
 		ioErr = encErr
 	} else {
@@ -1724,7 +2111,7 @@ func (w *WAL) leadFlushLocked() error {
 			close(batchDone)
 		}
 		w.flushing = false
-		w.inFlightMaxLSN = 0
+		w.inFlightMaxSeq = 0
 		w.leaderCond.Broadcast()
 		return err
 	}
@@ -1733,18 +2120,44 @@ func (w *WAL) leadFlushLocked() error {
 	w.active.writeOff = batchOff + int64(len(frame))
 	w.active.fileSize = w.active.writeOff
 
-	firstLSN := batch[0].LSN
-	lastLSN := batch[len(batch)-1].LSN
-	if w.active.minLSN == 0 {
-		w.active.minLSN = firstLSN
-	}
-	w.active.maxLSN = lastLSN
-	w.active.recordCount += uint32(len(batch))
-
+	var batchMaxLSN uint64
 	for i := range batch {
 		r := &batch[i]
-		sp, exists := w.active.shardSpans[r.ShardID]
-		if !exists {
+		if w.active.recordCount == 0 && i == 0 {
+			w.active.minLSN = r.LSN
+			w.active.maxLSN = r.LSN
+		} else {
+			if r.LSN < w.active.minLSN {
+				w.active.minLSN = r.LSN
+			}
+			if r.LSN > w.active.maxLSN {
+				w.active.maxLSN = r.LSN
+			}
+		}
+		if r.LSN > batchMaxLSN {
+			batchMaxLSN = r.LSN
+		}
+		if r.Type == RecShardReset {
+			w.active.hasShardReset = true
+			w.shardResetPos[r.ShardID] = shardResetLoc{
+				segID:    w.active.id,
+				batchOff: batchOff,
+				recIdx:   i,
+				baseLSN:  r.LSN,
+			}
+			// Reset the shard's span in this segment so pre-reset LSNs do not
+			// inflate MaxLSN, ShardSealedMaxLSN, or pin reclamation.
+			w.active.shardSpans[r.ShardID] = &ShardSpan{
+				ShardID:        r.ShardID,
+				FirstOff:       uint32(batchOff),
+				LastOff:        uint32(batchOff),
+				MinLSN:         r.LSN,
+				MaxLSN:         r.LSN,
+				RecordCount:    1,
+				LastTerm:       r.Term,
+				LastPrefixHash: r.PrefixHash,
+			}
+		} else if sp, exists := w.active.shardSpans[r.ShardID]; !exists {
 			w.active.shardSpans[r.ShardID] = &ShardSpan{
 				ShardID:        r.ShardID,
 				FirstOff:       uint32(batchOff),
@@ -1757,7 +2170,12 @@ func (w *WAL) leadFlushLocked() error {
 			}
 		} else {
 			sp.LastOff = uint32(batchOff)
-			sp.MaxLSN = r.LSN
+			if r.LSN < sp.MinLSN {
+				sp.MinLSN = r.LSN
+			}
+			if r.LSN > sp.MaxLSN {
+				sp.MaxLSN = r.LSN
+			}
 			sp.RecordCount++
 			sp.LastTerm = r.Term
 			sp.LastPrefixHash = r.PrefixHash
@@ -1769,9 +2187,16 @@ func (w *WAL) leadFlushLocked() error {
 			PrefixHash: r.PrefixHash,
 		}
 	}
+	w.active.recordCount += uint32(len(batch))
 
-	w.durableLSN = lastLSN
-	w.durableLSNAtomic.Store(lastLSN)
+	if w.perShardLSN || w.active.hasShardReset {
+		w.durableLSN = max(w.durableLSN, batchMaxLSN)
+	} else {
+		w.durableLSN = batch[len(batch)-1].LSN
+	}
+	w.durableLSNAtomic.Store(w.durableLSN)
+	w.durableSeq = batchMaxSeq
+	w.durableSeqAtomic.Store(batchMaxSeq)
 	w.recomputeOldestRetainedLSNLocked()
 
 	w.batchesWritten++
@@ -1796,7 +2221,7 @@ func (w *WAL) leadFlushLocked() error {
 	w.encScratch.resetOrShrink(walScratchMaxCap)
 
 	// Wake all followers from this durable batch IMMEDIATELY — before any
-	// off-lock segment rotation runs! Because durableLSNAtomic >= lastLSN is
+	// off-lock segment rotation runs! Because durableSeqAtomic >= batchMaxSeq is
 	// already visible, followers return nil lock-free with zero rotation stall.
 	if batchDone != nil {
 		close(batchDone)
@@ -1811,7 +2236,7 @@ func (w *WAL) leadFlushLocked() error {
 	}
 
 	w.flushing = false
-	w.inFlightMaxLSN = 0
+	w.inFlightMaxSeq = 0
 	if len(w.pending) > 0 && w.flushTimer == nil && !w.halted && !w.closing {
 		if delay := w.WALDelay(); delay > 0 {
 			rem := delay - (w.clock.MonoNow() - w.firstPendingMono)
@@ -1832,7 +2257,14 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	seg := w.active
 	spans := sortedSpansFromMap(seg.shardSpans)
 	footerOff := seg.writeOff
-	footerAndTrailer, err := encodeFooterAndTrailer(seg.id, seg.sealNonce, uint64(footerOff), seg.minLSN, seg.maxLSN, spans)
+	var trailerFlags uint16
+	if w.perShardLSN || seg.hasShardReset {
+		trailerFlags |= trailerFlagPerShardLSN
+	}
+	if seg.hasShardReset {
+		trailerFlags |= trailerFlagHasShardReset
+	}
+	footerAndTrailer, err := encodeFooterAndTrailer(seg.id, seg.sealNonce, uint64(footerOff), seg.minLSN, seg.maxLSN, spans, trailerFlags)
 	if err != nil {
 		return w.haltLocked(err)
 	}
@@ -1893,7 +2325,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 }
 
 // Replay replays all durable records with LSN >= fromLSN across all retained
-// segments in strict LSN order.
+// segments in segment order.
 func (w *WAL) Replay(fromLSN uint64, fn func(Record) error) error {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -1906,18 +2338,26 @@ func (w *WAL) Replay(fromLSN uint64, fn func(Record) error) error {
 		if seg.recordCount == 0 || seg.maxLSN < fromLSN {
 			continue
 		}
-		if err := w.replaySegmentRangeLocked(seg, seg.dataOff, seg.endOfBatches(), false, 0, fromLSN, fn); err != nil {
+		if err := w.replaySegmentRangeLocked(seg, seg.dataOff, seg.endOfBatches(), false, 0, fromLSN, 0, -1, -1, fn); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ReplayShard replays all durable records for shardID with LSN >= fromLSN.
-// Sealed segments (and the active segment) are filtered via their per-shard
-// index so unrelated segments perform zero disk reads, and matching segments
-// seek directly to ShardSpan.FirstOff and stop after ShardSpan.LastOff.
+// ReplayShard replays all durable records for shardID with LSN >= fromLSN that
+// occurred after shardID's most recent durable RecShardReset. Sealed segments
+// (and the active segment) are filtered via their per-shard index so unrelated
+// segments perform zero disk reads, and matching segments seek directly to
+// ShardSpan.FirstOff and stop after ShardSpan.LastOff.
 func (w *WAL) ReplayShard(shardID uint32, fromLSN uint64, fn func(Record) error) error {
+	return w.ReplayShardRange(shardID, fromLSN, 0, fn)
+}
+
+// ReplayShardRange replays durable records for shardID with LSN >= fromLSN and
+// (when maxLSN > 0) LSN <= maxLSN, ignoring any records written physically
+// before shardID's latest durable RecShardReset.
+func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(Record) error) error {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
@@ -1925,15 +2365,33 @@ func (w *WAL) ReplayShard(shardID uint32, fromLSN uint64, fn func(Record) error)
 		return ErrWALClosed
 	}
 
+	resetLoc, hasReset := w.shardResetPos[shardID]
+
 	for _, seg := range w.segments {
-		if seg.recordCount == 0 || seg.maxLSN < fromLSN {
+		if seg.recordCount == 0 {
+			continue
+		}
+		if hasReset && seg.id < resetLoc.segID {
 			continue
 		}
 		span, ok := seg.findSpan(shardID)
 		if !ok || span.MaxLSN < fromLSN {
 			continue
 		}
-		if err := w.replaySegmentRangeLocked(seg, int64(span.FirstOff), int64(span.LastOff), true, shardID, fromLSN, fn); err != nil {
+		if maxLSN > 0 && span.MinLSN > maxLSN {
+			continue
+		}
+		startOff := int64(span.FirstOff)
+		var skipBatchOff int64 = -1
+		skipUpToIdx := -1
+		if hasReset && seg.id == resetLoc.segID {
+			if resetLoc.batchOff > startOff {
+				startOff = resetLoc.batchOff
+			}
+			skipBatchOff = resetLoc.batchOff
+			skipUpToIdx = resetLoc.recIdx
+		}
+		if err := w.replaySegmentRangeLocked(seg, startOff, int64(span.LastOff), true, shardID, fromLSN, maxLSN, skipBatchOff, skipUpToIdx, fn); err != nil {
 			return err
 		}
 	}
@@ -1950,6 +2408,9 @@ func (s *segmentMeta) endOfBatches() int64 {
 // replaySegmentRangeLocked reads batch frames starting at startOff. When
 // filterShard is true, endLimit is inclusive of the batch starting at endLimit
 // (ShardSpan.LastOff); otherwise endLimit is the exclusive end of batch data.
+// When skipBatchOff >= 0, records at batch offset skipBatchOff with index <=
+// skipUpToIdx are skipped (used to skip records physically before/at a shard's
+// latest RecShardReset).
 func (w *WAL) replaySegmentRangeLocked(
 	seg *segmentMeta,
 	startOff int64,
@@ -1957,6 +2418,9 @@ func (w *WAL) replaySegmentRangeLocked(
 	filterShard bool,
 	shardID uint32,
 	fromLSN uint64,
+	maxLSN uint64,
+	skipBatchOff int64,
+	skipUpToIdx int,
 	fn func(Record) error,
 ) error {
 	var f sys.File
@@ -2012,8 +2476,8 @@ func (w *WAL) replaySegmentRangeLocked(
 			return fmt.Errorf("%w: %s@%d batch extends past segment end %d", ErrCorruptBatch, seg.name, off, dataEnd)
 		}
 
-		// Skip payload reads for batches entirely below fromLSN.
-		if bhdr.LastLSN < fromLSN {
+		// Skip payload reads for batches entirely outside [fromLSN, maxLSN].
+		if bhdr.LastLSN < fromLSN || (maxLSN > 0 && bhdr.FirstLSN > maxLSN) {
 			off = nextOff
 			continue
 		}
@@ -2028,9 +2492,17 @@ func (w *WAL) replaySegmentRangeLocked(
 		}
 
 		for i := range recs {
+			if skipBatchOff >= 0 && off == skipBatchOff && i <= skipUpToIdx {
+				continue
+			}
 			rec := recs[i]
 			if filterShard {
 				if rec.ShardID != shardID {
+					continue
+				}
+				if rec.Type == RecShardReset {
+					shardPrevTerm = rec.Term
+					hasShardPrevTerm = true
 					continue
 				}
 				if hasShardPrevTerm && rec.Term < shardPrevTerm {
@@ -2039,12 +2511,24 @@ func (w *WAL) replaySegmentRangeLocked(
 				shardPrevTerm = rec.Term
 				hasShardPrevTerm = true
 			} else {
+				if rp, hasReset := w.shardResetPos[rec.ShardID]; hasReset {
+					if seg.id < rp.segID || (seg.id == rp.segID && (off < rp.batchOff || (off == rp.batchOff && i <= rp.recIdx))) {
+						continue
+					}
+				}
+				if rec.Type == RecShardReset {
+					lastTerms[rec.ShardID] = rec.Term
+					continue
+				}
 				if prevTerm, ok := lastTerms[rec.ShardID]; ok && rec.Term < prevTerm {
 					return fmt.Errorf("%w: %s shard %d lsn %d term %d after term %d", ErrCorruptBatch, seg.name, rec.ShardID, rec.LSN, rec.Term, prevTerm)
 				}
 				lastTerms[rec.ShardID] = rec.Term
 			}
 			if rec.LSN < fromLSN {
+				continue
+			}
+			if maxLSN > 0 && rec.LSN > maxLSN {
 				continue
 			}
 			if err := fn(rec); err != nil {
@@ -2071,7 +2555,7 @@ func (w *WAL) SealActiveSegment() error {
 		return w.haltedErrLocked()
 	}
 	if len(w.pending) > 0 {
-		if err := w.waitOrLeadFlushLocked(w.stagedLSN); err != nil {
+		if err := w.waitOrLeadFlushLocked(w.stagedSeq); err != nil {
 			return err
 		}
 	}
@@ -2089,10 +2573,10 @@ func (w *WAL) SealActiveSegment() error {
 	}
 
 	w.flushing = true
-	w.inFlightMaxLSN = 0
+	w.inFlightMaxSeq = 0
 	err := w.sealAndRotateOffLockLocked()
 	w.flushing = false
-	w.inFlightMaxLSN = 0
+	w.inFlightMaxSeq = 0
 	if len(w.pending) > 0 && w.flushTimer == nil && !w.halted && !w.closing {
 		if delay := w.WALDelay(); delay > 0 {
 			rem := delay - (w.clock.MonoNow() - w.firstPendingMono)
@@ -2159,16 +2643,18 @@ func (w *WAL) Reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 	}
 
 	reclaimed := 0
+	var lastReclaimedSegID uint64
 	var removeErr error
 	for i := 0; i < keepFromIdx; i++ {
 		seg := w.segments[i]
-		if !segCanReclaim(seg, minCheckpointLSN) {
+		if !segCanReclaim(seg, minCheckpointLSN, w.shardResetPos) {
 			break
 		}
 		if err := w.fs.Remove(seg.name); err != nil {
 			removeErr = err
 			break
 		}
+		lastReclaimedSegID = seg.id
 		reclaimed++
 	}
 
@@ -2177,6 +2663,11 @@ func (w *WAL) Reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 		clear(w.segments[rem:])
 		w.segments = w.segments[:rem]
 		w.reclaimedSegments += int64(reclaimed)
+		for sid, rp := range w.shardResetPos {
+			if rp.segID <= lastReclaimedSegID {
+				delete(w.shardResetPos, sid)
+			}
+		}
 		w.recomputeOldestRetainedLSNLocked()
 	}
 	w.pinnedSegments = int64(keepFromIdx - reclaimed)
@@ -2193,8 +2684,9 @@ func (w *WAL) Reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 }
 
 // loadCheckpoint reads the multi-shard checkpoint file during Open. For each
-// entry with LSN > 0 it raises durableLSN to at least LSN-1 so the WAL never
-// assigns an LSN that the next recovery skips.
+// entry with LSN > 0 it raises durableLSN (and the shard's DurableLSN in
+// per-shard mode) to at least LSN-1 so the WAL never assigns an LSN that the
+// next recovery skips.
 func (w *WAL) loadCheckpoint() error {
 	f, err := w.fs.Open(checkpointFilename)
 	if err != nil {
@@ -2217,9 +2709,36 @@ func (w *WAL) loadCheckpoint() error {
 		return fmt.Errorf("%w: %s fails its checksum", ErrCorruptSegment, checkpointFilename)
 	}
 	for _, e := range entries {
+		if resetLoc, hasReset := w.shardResetPos[e.ShardID]; hasReset {
+			// A durable RecShardReset was recovered for this shard, so its
+			// post-reset DurableLSN is authoritative from segment recovery.
+			// Never let a stale pre-reset wal.ckpt raise DurableLSN or skip
+			// post-reset records.
+			st := w.durableShards[e.ShardID]
+			maxValidCkpt := uint64(math.MaxUint64)
+			if st.DurableLSN < math.MaxUint64 {
+				maxValidCkpt = st.DurableLSN + 1
+			}
+			ckptLSN := e.LSN
+			if ckptLSN > maxValidCkpt {
+				ckptLSN = resetTargetCkpt(resetLoc.baseLSN)
+			}
+			if ckptLSN > 0 {
+				w.ckpts[e.ShardID] = ckptLSN
+			}
+			continue
+		}
 		w.ckpts[e.ShardID] = e.LSN
 		if e.LSN > 0 {
 			w.durableLSN = max(w.durableLSN, e.LSN-1)
+			if w.perShardLSN {
+				st := w.durableShards[e.ShardID]
+				st.ShardID = e.ShardID
+				if e.LSN-1 > st.DurableLSN {
+					st.DurableLSN = e.LSN - 1
+					w.durableShards[e.ShardID] = st
+				}
+			}
 		}
 	}
 	return nil
@@ -2234,51 +2753,14 @@ func (w *WAL) Checkpoint(shardID uint32) uint64 {
 	return w.ckpts[shardID]
 }
 
-// SetCheckpoint durably records lsn as the LSN where recovery of shardID
-// starts to replay. The caller must first make the effect of every record of
-// shardID below lsn durable outside the WAL, because recovery skips those
-// records. An lsn above DurableLSN()+1 is lowered to DurableLSN()+1. An lsn of
-// 0 or at or below the recorded checkpoint for shardID writes nothing.
-//
-// Checkpoints are stored independently per shard in a sorted table inside
-// wal.ckpt. A failed directory sync halts the WAL, because the segment files
-// share that directory.
-func (w *WAL) SetCheckpoint(shardID uint32, lsn uint64) error {
-	w.ckptMu.Lock()
-	defer w.ckptMu.Unlock()
-
-	w.mu.RLock()
-	var stateErr error
-	switch {
-	case w.closed || w.closing:
-		stateErr = ErrWALClosed
-	case w.halted:
-		stateErr = w.haltedErrLocked()
-	}
-	durable := w.durableLSN
-	w.mu.RUnlock()
-	if stateErr != nil {
-		return stateErr
-	}
-	if durable < math.MaxUint64 {
-		lsn = min(lsn, durable+1)
-	}
-	if lsn == 0 || lsn <= w.ckpts[shardID] {
-		return nil
-	}
-
-	entries := make([]checkpointEntry, 0, len(w.ckpts)+1)
-	updated := false
+// persistCheckpointsLocked atomically writes w.ckpts to wal.ckpt and syncs the
+// directory. Caller must hold w.ckptMu.Lock() and must NOT hold w.mu.
+func (w *WAL) persistCheckpointsLocked() error {
+	entries := make([]checkpointEntry, 0, len(w.ckpts))
 	for sid, clsn := range w.ckpts {
-		if sid == shardID {
-			entries = append(entries, checkpointEntry{ShardID: sid, LSN: lsn})
-			updated = true
-		} else {
+		if clsn > 0 {
 			entries = append(entries, checkpointEntry{ShardID: sid, LSN: clsn})
 		}
-	}
-	if !updated {
-		entries = append(entries, checkpointEntry{ShardID: shardID, LSN: lsn})
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].ShardID < entries[j].ShardID
@@ -2313,16 +2795,102 @@ func (w *WAL) SetCheckpoint(shardID uint32, lsn uint64) error {
 		defer w.mu.Unlock()
 		return w.haltLocked(err)
 	}
-	w.ckpts[shardID] = lsn
 	return nil
 }
 
-func segCanReclaim(seg *segmentMeta, minCheckpointLSN func(shardID uint32) uint64) bool {
+// WriteCheckpoints atomically persists checkpoint LSNs for multiple shards in a
+// single wal.ckpt write. Each entry is clamped to the shard's durable LSN + 1
+// (or global DurableLSN + 1 in global-LSN mode) and only advances existing
+// checkpoints.
+func (w *WAL) WriteCheckpoints(ckpts map[uint32]uint64) error {
+	if len(ckpts) == 0 {
+		return nil
+	}
+	w.ckptMu.Lock()
+	defer w.ckptMu.Unlock()
+
+	w.mu.RLock()
+	var stateErr error
+	switch {
+	case w.closed || w.closing:
+		stateErr = ErrWALClosed
+	case w.halted:
+		stateErr = w.haltedErrLocked()
+	}
+	perShard := w.perShardLSN
+	globalDurable := w.durableLSN
+	var shardDurable map[uint32]uint64
+	if stateErr == nil && perShard {
+		shardDurable = make(map[uint32]uint64, len(ckpts))
+		for sid := range ckpts {
+			shardDurable[sid] = w.durableShards[sid].DurableLSN
+		}
+	}
+	w.mu.RUnlock()
+	if stateErr != nil {
+		return stateErr
+	}
+
+	changed := false
+	prevVals := make(map[uint32]uint64)
+	existed := make(map[uint32]bool)
+	for sid, lsn := range ckpts {
+		durable := globalDurable
+		if perShard {
+			durable = shardDurable[sid]
+		}
+		if durable < math.MaxUint64 {
+			lsn = min(lsn, durable+1)
+		}
+		if lsn == 0 || lsn <= w.ckpts[sid] {
+			continue
+		}
+		oldVal, had := w.ckpts[sid]
+		prevVals[sid] = oldVal
+		existed[sid] = had
+		w.ckpts[sid] = lsn
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if err := w.persistCheckpointsLocked(); err != nil {
+		for sid, had := range existed {
+			if had {
+				w.ckpts[sid] = prevVals[sid]
+			} else {
+				delete(w.ckpts, sid)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// SetCheckpoint durably records lsn as the LSN where recovery of shardID
+// starts to replay. The caller must first make the effect of every record of
+// shardID below lsn durable outside the WAL, because recovery skips those
+// records. An lsn above DurableLSN()+1 is lowered to DurableLSN()+1. An lsn of
+// 0 or at or below the recorded checkpoint for shardID writes nothing.
+//
+// Checkpoints are stored independently per shard in a sorted table inside
+// wal.ckpt. A failed directory sync halts the WAL, because the segment files
+// share that directory.
+func (w *WAL) SetCheckpoint(shardID uint32, lsn uint64) error {
+	return w.WriteCheckpoints(map[uint32]uint64{shardID: lsn})
+}
+
+func segCanReclaim(seg *segmentMeta, minCheckpointLSN func(shardID uint32) uint64, resetPos map[uint32]shardResetLoc) bool {
 	if minCheckpointLSN == nil {
 		return false
 	}
 	for i := range seg.sortedSpans {
 		sp := &seg.sortedSpans[i]
+		if rp, ok := resetPos[sp.ShardID]; ok && seg.id < rp.segID {
+			// Every record for sp.ShardID in this segment precedes a newer
+			// durable RecShardReset and is never replayed.
+			continue
+		}
 		if sp.MaxLSN >= minCheckpointLSN(sp.ShardID) {
 			return false
 		}
@@ -2372,7 +2940,7 @@ func (w *WAL) Close() error {
 		flushErr = w.leadFlushLocked()
 	}
 	var haltedErr error
-	if w.halted && (len(w.pending) > 0 || w.durableLSN < w.stagedLSN) {
+	if w.halted && (len(w.pending) > 0 || w.durableSeq < w.stagedSeq) {
 		haltedErr = w.haltedErrLocked()
 	}
 	if w.pendingDone != nil {
@@ -2447,6 +3015,46 @@ func (w *WAL) ShardState(shardID uint32) (ShardState, bool) {
 	defer w.mu.RUnlock()
 	st, ok := w.durableShards[shardID]
 	return st, ok
+}
+
+// ShardStateByID returns the latest durable state for shardID.
+func (w *WAL) ShardStateByID(shardID uint32) (ShardState, bool) {
+	return w.ShardState(shardID)
+}
+
+// ShardDurableLSN returns the latest Fdatasync-durable LSN for shardID.
+func (w *WAL) ShardDurableLSN(shardID uint32) uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.durableShards[shardID].DurableLSN
+}
+
+// ShardStagedLSN returns the latest staged (possibly buffered) LSN for shardID.
+func (w *WAL) ShardStagedLSN(shardID uint32) uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.stagedShards[shardID].DurableLSN
+}
+
+// ShardSealedMaxLSN returns the highest LSN of shardID present in any sealed
+// segment, or 0 if no sealed segment contains records for shardID.
+func (w *WAL) ShardSealedMaxLSN(shardID uint32) uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	var maxL uint64
+	resetLoc, hasReset := w.shardResetPos[shardID]
+	for _, seg := range w.segments {
+		if !seg.sealed {
+			continue
+		}
+		if hasReset && seg.id < resetLoc.segID {
+			continue
+		}
+		if sp, ok := seg.findSpan(shardID); ok && sp.MaxLSN > maxL {
+			maxL = sp.MaxLSN
+		}
+	}
+	return maxL
 }
 
 // AllShardStates returns a copy of all known durable per-shard states.

@@ -1,0 +1,355 @@
+// Package tcp implements a dual-lane, framed binary TCP transport for cluster
+// communication. Small latency-sensitive RPCs use dedicated control streams
+// while large payloads use isolated bulk streams with automatic chunking so
+// bulk transfers never head-of-line block control traffic.
+package tcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	// MaxSmallFrameBytes is the maximum payload size on the control lane (256 KiB).
+	MaxSmallFrameBytes = 256 << 10
+
+	// MaxBulkFrameBytes is the maximum logical payload size on the bulk lane (40 MiB).
+	MaxBulkFrameBytes = 40 << 20
+
+	// BulkChunkThreshold is the payload size above which bulk messages are
+	// automatically streamed in chunks to bound per-connection buffer memory (4 MiB).
+	BulkChunkThreshold = 4 << 20
+
+	// BulkChunkSize is the maximum payload slice per chunk frame (1 MiB).
+	BulkChunkSize = 1 << 20
+
+	// DefaultControlStreamsPerNode is the default number of pooled control
+	// streams dialed per remote node.
+	DefaultControlStreamsPerNode = 4
+
+	// DefaultBulkStreamsPerNode is the default number of pooled bulk streams
+	// dialed per remote node.
+	DefaultBulkStreamsPerNode = 4
+)
+
+const (
+	defaultDialTimeout               = 3 * time.Second
+	defaultReadTimeout               = 30 * time.Second
+	defaultWriteTimeout              = 10 * time.Second
+	defaultKeepAlivePeriod           = 15 * time.Second
+	defaultAuthTimeout               = 5 * time.Second
+	defaultMaxConcurrentHandlers     = 2048
+	defaultMaxConcurrentBulkHandlers = 64
+	dialFailureCooldown              = 15 * time.Millisecond
+	chunkCancelTimeout               = 10 * time.Millisecond
+	maxActiveReassemblies            = 64
+
+	// Wire frame layout:
+	//   [0:4]   uint32 BE frameLen = 10 + len(chunkBody)
+	//   [4]     uint8     msgID
+	//   [5:13]  uint64 BE reqID
+	//   [13]    uint8     flags
+	//   [14:]   []byte    chunkBody
+	frameLenSize    = 4
+	frameMetaSize   = 1 + 8 + 1
+	frameHeaderSize = frameLenSize + frameMetaSize
+	chunkHintSize   = 4
+
+	flagResponse   uint8 = 1 << 0
+	flagError      uint8 = 1 << 1
+	flagChunk      uint8 = 1 << 2
+	flagFinalChunk uint8 = 1 << 3
+	flagCancel     uint8 = 1 << 4
+
+	// Stream handshake header: 6-byte magic + 1-byte version + 1-byte lane = 8 bytes,
+	// followed by 2-byte big-endian auth token length and the token bytes.
+	handshakeMagic       = "SSCTCP"
+	protocolVersion      = uint8(1)
+	handshakePreambleLen = 8
+	handshakeHeaderLen   = handshakePreambleLen + 2
+	maxAuthTokenLen      = 4096
+
+	laneControl uint8 = 1
+	laneBulk    uint8 = 2
+
+	handshakeAckBadProto uint8 = 0x00
+	handshakeAckOK       uint8 = 0x01
+	handshakeAckAuthFail uint8 = 0x02
+
+	controlBufSize = 64 << 10
+	bulkBufSize    = 128 << 10
+
+	controlWriteQueueCap = 256
+	bulkWriteQueueCap    = 8
+
+	maxErrorPayloadBytes = 64 << 10
+)
+
+var (
+	// ErrFrameTooLarge is returned when a payload or incoming frame exceeds the
+	// configured limit for its lane.
+	ErrFrameTooLarge = errors.New("tcp: frame exceeds maximum allowed size")
+
+	// ErrAuthFailed is returned when the peer rejects or fails the handshake
+	// authentication token check.
+	ErrAuthFailed = errors.New("tcp: authentication failed")
+
+	// ErrClosed is returned when an operation is attempted on a closed transport.
+	ErrClosed = errors.New("tcp: transport closed")
+
+	// ErrStreamBroken is returned when an underlying TCP stream fails while
+	// requests are in flight.
+	ErrStreamBroken = errors.New("tcp: stream broken")
+
+	// ErrBadHandshake is returned when the peer sends an invalid stream handshake.
+	ErrBadHandshake = errors.New("tcp: invalid stream handshake")
+)
+
+// RemoteError represents an error returned by the remote Handler.
+type RemoteError struct {
+	Message string
+	cause   error
+}
+
+// Error implements error.
+func (e *RemoteError) Error() string {
+	return e.Message
+}
+
+// Unwrap returns any sentinel error associated with the remote error.
+func (e *RemoteError) Unwrap() error {
+	return e.cause
+}
+
+func decodeRemoteError(body []byte) error {
+	msg := string(body)
+	if msg == ErrFrameTooLarge.Error() {
+		return &RemoteError{Message: msg, cause: ErrFrameTooLarge}
+	}
+	return &RemoteError{Message: msg}
+}
+
+func broken(err error) error {
+	if errors.Is(err, ErrFrameTooLarge) || errors.Is(err, ErrClosed) || errors.Is(err, ErrStreamBroken) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrStreamBroken, err)
+}
+
+// clientHandshake sends the 8-byte preamble (magic, version, lane) plus the
+// length-prefixed optional auth token, then reads the 1-byte server ack.
+func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token string, timeout time.Duration) error {
+	if len(token) > maxAuthTokenLen {
+		return fmt.Errorf("%w: auth token exceeds %d bytes", ErrAuthFailed, maxAuthTokenLen)
+	}
+	if timeout <= 0 || timeout > defaultAuthTimeout {
+		timeout = defaultAuthTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var (
+		deadlineMu   sync.Mutex
+		handshakeEnd bool
+	)
+	_ = conn.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		deadlineMu.Lock()
+		if !handshakeEnd {
+			_ = conn.SetDeadline(time.Now())
+		}
+		deadlineMu.Unlock()
+	})
+	defer func() {
+		stopCancel()
+		deadlineMu.Lock()
+		handshakeEnd = true
+		deadlineMu.Unlock()
+	}()
+
+	var stackBuf [handshakeHeaderLen + 64]byte
+	var buf []byte
+	totalLen := handshakeHeaderLen + len(token)
+	if totalLen <= len(stackBuf) {
+		buf = stackBuf[:totalLen]
+	} else {
+		buf = make([]byte, totalLen)
+	}
+	copy(buf[:6], handshakeMagic)
+	buf[6] = protocolVersion
+	buf[7] = lane
+	binary.BigEndian.PutUint16(buf[8:10], uint16(len(token)))
+	copy(buf[10:], token)
+
+	if _, err := conn.Write(buf); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
+	}
+
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
+	}
+
+	// Synchronize with AfterFunc before clearing the deadline so a late context
+	// cancellation cannot arm an expired deadline on the live socket.
+	stopCancel()
+	deadlineMu.Lock()
+	handshakeEnd = true
+	_ = conn.SetDeadline(time.Time{})
+	deadlineMu.Unlock()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	switch ack[0] {
+	case handshakeAckOK:
+		return nil
+	case handshakeAckAuthFail:
+		return ErrAuthFailed
+	default:
+		return ErrBadHandshake
+	}
+}
+
+// serverHandshake reads the client's stream preamble and verifies the protocol
+// version, lane identifier, and optional shared-secret auth token in constant time.
+func serverHandshake(conn net.Conn, hasAuth bool, authDigest [sha256.Size]byte) (uint8, error) {
+	var hdr [handshakeHeaderLen]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrBadHandshake, err)
+	}
+	if string(hdr[:6]) != handshakeMagic || hdr[6] != protocolVersion {
+		_, _ = conn.Write([]byte{handshakeAckBadProto})
+		return 0, ErrBadHandshake
+	}
+	lane := hdr[7]
+	if lane != laneControl && lane != laneBulk {
+		_, _ = conn.Write([]byte{handshakeAckBadProto})
+		return 0, fmt.Errorf("%w: unknown lane %d", ErrBadHandshake, lane)
+	}
+
+	tokenLen := int(binary.BigEndian.Uint16(hdr[8:10]))
+	if tokenLen > maxAuthTokenLen {
+		_, _ = conn.Write([]byte{handshakeAckAuthFail})
+		return 0, ErrAuthFailed
+	}
+
+	var tokenBytes []byte
+	if tokenLen > 0 {
+		tokenBytes = make([]byte, tokenLen)
+		if _, err := io.ReadFull(conn, tokenBytes); err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		}
+	}
+
+	if hasAuth {
+		if tokenLen == 0 {
+			_, _ = conn.Write([]byte{handshakeAckAuthFail})
+			return 0, ErrAuthFailed
+		}
+		sum := sha256.Sum256(tokenBytes)
+		if subtle.ConstantTimeCompare(sum[:], authDigest[:]) != 1 {
+			_, _ = conn.Write([]byte{handshakeAckAuthFail})
+			return 0, ErrAuthFailed
+		}
+	} else if tokenLen > 0 {
+		// Reject a client sending an auth token when the server has none configured
+		// so auth misconfigurations fail fast rather than silently bypassing auth.
+		_, _ = conn.Write([]byte{handshakeAckAuthFail})
+		return 0, ErrAuthFailed
+	}
+
+	if _, err := conn.Write([]byte{handshakeAckOK}); err != nil {
+		return 0, fmt.Errorf("%w: write ack: %v", ErrBadHandshake, err)
+	}
+	return lane, nil
+}
+
+func encodeFrameHeader(dst []byte, bodyLen int, msgID uint8, reqID uint64, flags uint8) {
+	binary.BigEndian.PutUint32(dst[0:4], uint32(frameMetaSize+bodyLen))
+	dst[4] = msgID
+	binary.BigEndian.PutUint64(dst[5:13], reqID)
+	dst[13] = flags
+}
+
+func tuneTCPConn(conn net.Conn, keepAlivePeriod time.Duration) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		if keepAlivePeriod > 0 {
+			_ = tc.SetKeepAlivePeriod(keepAlivePeriod)
+		}
+	}
+}
+
+// Frame buffer size classes for sync.Pool reuse. Buffers larger than
+// poolClassChunk are not returned to a pool so occasional large non-chunked
+// bulk frames do not pin heap memory.
+const (
+	poolClassSmall  = 4 << 10
+	poolClassMedium = 64 << 10
+	poolClassLarge  = MaxSmallFrameBytes + frameHeaderSize + chunkHintSize
+	poolClassChunk  = BulkChunkSize + frameHeaderSize + chunkHintSize
+)
+
+var framePools = [4]sync.Pool{
+	{New: func() any { b := make([]byte, poolClassSmall); return &b }},
+	{New: func() any { b := make([]byte, poolClassMedium); return &b }},
+	{New: func() any { b := make([]byte, poolClassLarge); return &b }},
+	{New: func() any { b := make([]byte, poolClassChunk); return &b }},
+}
+
+func getFrameBuf(size int) (*[]byte, int) {
+	switch {
+	case size <= poolClassSmall:
+		return framePools[0].Get().(*[]byte), 0
+	case size <= poolClassMedium:
+		return framePools[1].Get().(*[]byte), 1
+	case size <= poolClassLarge:
+		return framePools[2].Get().(*[]byte), 2
+	case size <= poolClassChunk:
+		return framePools[3].Get().(*[]byte), 3
+	default:
+		b := make([]byte, size)
+		return &b, -1
+	}
+}
+
+func putFrameBuf(bp *[]byte, class int) {
+	if bp == nil || class < 0 || class >= len(framePools) {
+		return
+	}
+	framePools[class].Put(bp)
+}
+
+var timerPool = sync.Pool{}
+
+func acquireTimer(d time.Duration) *time.Timer {
+	if v := timerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func releaseTimer(t *time.Timer) {
+	t.Stop()
+	timerPool.Put(t)
+}

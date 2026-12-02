@@ -1,0 +1,448 @@
+package cluster
+
+import (
+	"sync"
+
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+const (
+	defaultTailMaxBytes   = 64 << 20 // 64 MiB
+	defaultTailMaxRecords = 65536
+	defaultSubBufSize     = 1024
+	tailRecordOverhead    = 64
+	maxPendingReorder     = 4096
+)
+
+// TailStats summarizes current occupancy and lifetime eviction counters for a
+// shard replication Tail.
+type TailStats struct {
+	Records               int
+	Bytes                 int
+	MinLSN                uint64
+	MaxLSN                uint64
+	Subscribers           int
+	EvictedRecords        uint64
+	EvictedBytes          uint64
+	OverflowedSubscribers uint64
+}
+
+type tailSubscriber struct {
+	id         uint64
+	snapLSN    uint64
+	ch         chan wal.Record
+	overflowed bool
+	closed     bool
+}
+
+// Tail is a per-shard bounded DRAM ring buffer of WAL records indexed by
+// monotonic shard LSN. Primaries serve normal follower replication and live
+// catchup streams from Tail without reading back from disk WAL or pinning the
+// shared node WAL.
+type Tail struct {
+	mu         sync.Mutex
+	maxBytes   int
+	maxRecords int
+
+	// Circular buffer storage.
+	ring  []wal.Record
+	head  int
+	count int
+	bytes int
+
+	// Out-of-order reorder buffer for concurrent writers arriving slightly
+	// ahead of maxLSN+1.
+	pending map[uint64]wal.Record
+
+	// Contiguous LSN / PrefixHash watermark metadata.
+	baseTerm       uint64
+	baseLSN        uint64
+	basePrefixHash uint64
+	minLSN         uint64
+	maxLSN         uint64
+	headTerm       uint64
+	headPrefixHash uint64
+
+	// Live catchup subscribers keyed by subscriber ID.
+	nextSubID   uint64
+	subscribers map[uint64]*tailSubscriber
+	overflowed  map[uint64]bool
+
+	// Telemetry counters.
+	evictedRecords        uint64
+	evictedBytes          uint64
+	overflowedSubscribers uint64
+}
+
+// NewTail creates a bounded replication tail ring capped by maxBytes and
+// maxRecords. Non-positive limits fall back to safe defaults.
+func NewTail(maxBytes int, maxRecords int) *Tail {
+	if maxBytes <= 0 {
+		maxBytes = defaultTailMaxBytes
+	}
+	if maxRecords <= 0 {
+		maxRecords = defaultTailMaxRecords
+	}
+	return &Tail{
+		maxBytes:    maxBytes,
+		maxRecords:  maxRecords,
+		subscribers: make(map[uint64]*tailSubscriber),
+		overflowed:  make(map[uint64]bool),
+	}
+}
+
+func tailRecordSize(rec wal.Record) int {
+	return tailRecordOverhead + len(rec.Payload)
+}
+
+func cloneWALRecord(rec wal.Record) wal.Record {
+	if len(rec.Payload) == 0 {
+		rec.Payload = nil
+		return rec
+	}
+	cp := make([]byte, len(rec.Payload))
+	copy(cp, rec.Payload)
+	rec.Payload = cp
+	return rec
+}
+
+// Append adds rec to the bounded ring, evicting oldest entries when either the
+// byte or record cap is exceeded, and fans out rec non-blockingly to live
+// catchup subscribers whose snapshot LSN is below rec.LSN. Records arriving
+// slightly out of LSN order from concurrent writers are buffered and drained in
+// strict ascending order without wiping the ring.
+func (t *Tail) Append(rec wal.Record) {
+	if rec.LSN == 0 {
+		return
+	}
+	stored := cloneWALRecord(rec)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if stored.LSN <= t.maxLSN {
+		// Ignore duplicate or older records.
+		return
+	}
+
+	if stored.LSN == t.maxLSN+1 {
+		t.commitRecordLocked(stored)
+		for len(t.pending) > 0 {
+			next, ok := t.pending[t.maxLSN+1]
+			if !ok {
+				break
+			}
+			delete(t.pending, next.LSN)
+			t.commitRecordLocked(next)
+		}
+		return
+	}
+
+	// Out-of-order arrival within the reorder window: buffer until the missing
+	// predecessor LSNs arrive so concurrent writers never wipe the ring or drop
+	// records.
+	if stored.LSN-t.maxLSN <= maxPendingReorder {
+		if t.pending == nil {
+			t.pending = make(map[uint64]wal.Record)
+		}
+		t.pending[stored.LSN] = stored
+		return
+	}
+
+	// Discontinuity beyond the reorder window: clear older entries so the tail
+	// always holds a strictly contiguous suffix starting at stored.LSN.
+	t.clearRingLocked()
+	clear(t.pending)
+	t.baseLSN = stored.LSN - 1
+	t.baseTerm = 0
+	t.basePrefixHash = 0
+	t.commitRecordLocked(stored)
+}
+
+func (t *Tail) commitRecordLocked(stored wal.Record) {
+	t.pushLocked(stored)
+	t.maxLSN = stored.LSN
+	t.headTerm = stored.Term
+	t.headPrefixHash = stored.PrefixHash
+	if t.count == 1 {
+		t.minLSN = stored.LSN
+	}
+	t.evictLocked()
+
+	// Non-blocking delivery to live catchup subscribers. If a slow subscriber
+	// fills its buffer, mark it overflowed and close its channel immediately so
+	// primary writes are never blocked.
+	for id, sub := range t.subscribers {
+		if stored.LSN <= sub.snapLSN {
+			continue
+		}
+		select {
+		case sub.ch <- stored:
+		default:
+			sub.overflowed = true
+			sub.closed = true
+			close(sub.ch)
+			delete(t.subscribers, id)
+			t.overflowed[id] = true
+			t.overflowedSubscribers++
+		}
+	}
+}
+
+func (t *Tail) pushLocked(rec wal.Record) {
+	if t.count == len(t.ring) {
+		newCap := len(t.ring) * 2
+		if newCap == 0 {
+			newCap = min(64, t.maxRecords)
+			if newCap < 1 {
+				newCap = 1
+			}
+		}
+		if newCap > t.maxRecords {
+			newCap = t.maxRecords
+		}
+		if newCap <= len(t.ring) {
+			// Ring is already at maxRecords capacity; evict oldest slot first.
+			t.popOldestLocked()
+		} else {
+			grown := make([]wal.Record, newCap)
+			for i := range t.count {
+				grown[i] = t.ring[(t.head+i)%len(t.ring)]
+			}
+			t.ring = grown
+			t.head = 0
+		}
+	}
+	idx := (t.head + t.count) % len(t.ring)
+	t.ring[idx] = rec
+	t.count++
+	t.bytes += tailRecordSize(rec)
+}
+
+func (t *Tail) popOldestLocked() {
+	if t.count == 0 {
+		return
+	}
+	evicted := t.ring[t.head]
+	sz := tailRecordSize(evicted)
+	t.ring[t.head] = wal.Record{}
+	t.head = (t.head + 1) % len(t.ring)
+	t.count--
+	t.bytes -= sz
+	t.evictedRecords++
+	t.evictedBytes += uint64(sz)
+	t.baseLSN = evicted.LSN
+	t.baseTerm = evicted.Term
+	t.basePrefixHash = evicted.PrefixHash
+	if t.count > 0 {
+		t.minLSN = t.ring[t.head].LSN
+	} else {
+		t.minLSN = 0
+	}
+}
+
+func (t *Tail) evictLocked() {
+	for t.count > 1 && (t.bytes > t.maxBytes || t.count > t.maxRecords) {
+		t.popOldestLocked()
+	}
+}
+
+func (t *Tail) clearRingLocked() {
+	for i := range t.count {
+		t.ring[(t.head+i)%len(t.ring)] = wal.Record{}
+	}
+	t.head = 0
+	t.count = 0
+	t.bytes = 0
+	t.minLSN = 0
+}
+
+// Range returns a contiguous slice of records starting at fromLSN whose total
+// encoded size fits within maxBytes (always returning at least one record when
+// available so large single records still make progress).
+//
+// It returns ok=false if fromLSN has been evicted (fromLSN < minLSN) or lies
+// beyond maxLSN+1. When fromLSN == maxLSN+1 (caller is caught up to head), it
+// returns (nil, true).
+func (t *Tail) Range(fromLSN uint64, maxBytes int) ([]wal.Record, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if fromLSN == 0 {
+		fromLSN = 1
+	}
+
+	if t.count == 0 {
+		if fromLSN == t.maxLSN+1 {
+			return nil, true
+		}
+		return nil, false
+	}
+
+	if fromLSN == t.maxLSN+1 {
+		return nil, true
+	}
+	if fromLSN < t.minLSN || fromLSN > t.maxLSN+1 {
+		return nil, false
+	}
+
+	startOffset := int(fromLSN - t.minLSN)
+	var out []wal.Record
+	totalBytes := 0
+	for i := startOffset; i < t.count; i++ {
+		rec := t.ring[(t.head+i)%len(t.ring)]
+		sz := len(rec.Payload) + 33
+		if len(out) > 0 && maxBytes > 0 && totalBytes+sz > maxBytes {
+			break
+		}
+		out = append(out, rec)
+		totalBytes += sz
+	}
+	return out, true
+}
+
+// PrevStateFor returns the (prevLSN, prevPrefixHash) immediately preceding lsn
+// when available in the tail.
+func (t *Tail) PrevStateFor(lsn uint64) (prevLSN uint64, prevPrefixHash uint64, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if lsn <= 1 {
+		return 0, 0, true
+	}
+	wantPrev := lsn - 1
+	if wantPrev == t.baseLSN {
+		return t.baseLSN, t.basePrefixHash, true
+	}
+	if t.count > 0 && wantPrev >= t.minLSN && wantPrev <= t.maxLSN {
+		idx := (t.head + int(wantPrev-t.minLSN)) % len(t.ring)
+		rec := t.ring[idx]
+		return rec.LSN, rec.PrefixHash, true
+	}
+	return 0, 0, false
+}
+
+// Subscribe atomically captures the current head LSN as snapLSN and registers a
+// non-blocking live subscriber channel that receives every subsequent Append
+// with LSN > snapLSN.
+func (t *Tail) Subscribe(fromLSN uint64, bufSize int) (subID uint64, ch <-chan wal.Record, snapLSN uint64, unsubscribe func()) {
+	subID, ch, snapLSN, _, _, unsubscribe = t.SubscribeWithState(fromLSN, bufSize)
+	return subID, ch, snapLSN, unsubscribe
+}
+
+// SubscribeWithState atomically captures the current head (snapLSN, snapTerm,
+// snapPrefixHash) under lock and registers a non-blocking live subscriber
+// channel receiving every subsequent Append with LSN > snapLSN.
+func (t *Tail) SubscribeWithState(
+	_ uint64,
+	bufSize int,
+) (subID uint64, ch <-chan wal.Record, snapLSN uint64, snapTerm uint64, snapPrefixHash uint64, unsubscribe func()) {
+	if bufSize <= 0 {
+		bufSize = defaultSubBufSize
+	}
+
+	t.mu.Lock()
+	t.nextSubID++
+	subID = t.nextSubID
+	snapLSN = t.maxLSN
+	snapTerm = t.headTerm
+	snapPrefixHash = t.headPrefixHash
+
+	sub := &tailSubscriber{
+		id:      subID,
+		snapLSN: snapLSN,
+		ch:      make(chan wal.Record, bufSize),
+	}
+	t.subscribers[subID] = sub
+	t.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe = func() {
+		once.Do(func() {
+			t.mu.Lock()
+			if s, ok := t.subscribers[subID]; ok {
+				delete(t.subscribers, subID)
+				if !s.closed {
+					s.closed = true
+					close(s.ch)
+				}
+			}
+			delete(t.overflowed, subID)
+			t.mu.Unlock()
+		})
+	}
+	return subID, sub.ch, snapLSN, snapTerm, snapPrefixHash, unsubscribe
+}
+
+// IsOverflowed reports whether subscriber subID was evicted and closed due to
+// channel overflow before unsubscribing.
+func (t *Tail) IsOverflowed(subID uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.overflowed[subID]
+}
+
+// Reset clears the ring and anchors the tail at baseLSN.
+func (t *Tail) Reset(baseLSN uint64) {
+	t.ResetWithState(0, baseLSN, 0)
+}
+
+// ResetWithState clears the ring and anchors the tail at (baseTerm, baseLSN,
+// basePrefixHash). Active subscribers are closed so any concurrent catchup
+// restarts cleanly against the new baseline.
+func (t *Tail) ResetWithState(baseTerm, baseLSN, basePrefixHash uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.clearRingLocked()
+	clear(t.pending)
+	t.baseTerm = baseTerm
+	t.baseLSN = baseLSN
+	t.basePrefixHash = basePrefixHash
+	t.maxLSN = baseLSN
+	t.headTerm = baseTerm
+	t.headPrefixHash = basePrefixHash
+	for id, sub := range t.subscribers {
+		if !sub.closed {
+			sub.closed = true
+			close(sub.ch)
+		}
+		delete(t.subscribers, id)
+	}
+}
+
+// MinLSN returns the lowest LSN currently retained in the ring, or 0 if empty.
+func (t *Tail) MinLSN() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.minLSN
+}
+
+// MaxLSN returns the highest LSN seen by the tail (or baseLSN when empty).
+func (t *Tail) MaxLSN() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.maxLSN
+}
+
+// HeadState returns the current (term, maxLSN, prefixHash) of the tail.
+func (t *Tail) HeadState() (term, maxLSN, prefixHash uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.headTerm, t.maxLSN, t.headPrefixHash
+}
+
+// Stats returns a point-in-time snapshot of tail occupancy and eviction counts.
+func (t *Tail) Stats() TailStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return TailStats{
+		Records:               t.count,
+		Bytes:                 t.bytes,
+		MinLSN:                t.minLSN,
+		MaxLSN:                t.maxLSN,
+		Subscribers:           len(t.subscribers),
+		EvictedRecords:        t.evictedRecords,
+		EvictedBytes:          t.evictedBytes,
+		OverflowedSubscribers: t.overflowedSubscribers,
+	}
+}

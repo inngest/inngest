@@ -1,0 +1,267 @@
+package cluster_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
+)
+
+func TestIdemStoreClaimTombstoneExpiryAndWALRecovery(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	fs := sim.NewSimFS(sim.NewRand(101))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open wal: %v", err)
+	}
+	walCoord := wal.NewNodeWALCoordinator(w, clk)
+
+	store, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  10,
+		Clock:    clk,
+		WALCoord: walCoord,
+	})
+	if err != nil {
+		t.Fatalf("NewIdemStore: %v", err)
+	}
+	if _, err := store.AppendTermBarrier(1); err != nil {
+		t.Fatalf("AppendTermBarrier: %v", err)
+	}
+
+	run1 := ulid.MustNew(1_700_000_000_001, nil)
+	run2 := ulid.MustNew(1_700_000_000_002, nil)
+	run3 := ulid.MustNew(1_700_000_000_003, nil)
+
+	// New claim succeeds.
+	gotRun, status, err := store.Claim(ctx, "acct-1", "key-a", run1, time.Hour)
+	if err != nil || status != cluster.IdemClaimCreated || gotRun != run1 {
+		t.Fatalf("Claim new = (%v, %v, %v), want (%v, Created, nil)", gotRun, status, err, run1)
+	}
+
+	// Duplicate claim returns existing runID for phantom-key recovery.
+	gotRun, status, err = store.Claim(ctx, "acct-1", "key-a", run2, time.Hour)
+	if err != nil || status != cluster.IdemClaimExists || gotRun != run1 {
+		t.Fatalf("Claim dup = (%v, %v, %v), want (%v, Exists, nil)", gotRun, status, err, run1)
+	}
+
+	// Tombstone must NEVER extend an existing claim's expiry.
+	origExp := clk.NowMS() + time.Hour.Milliseconds()
+	farFutureExp := origExp + (24 * time.Hour).Milliseconds()
+	if err := store.Tombstone(ctx, "acct-1", "key-a", farFutureExp); err != nil {
+		t.Fatalf("Tombstone: %v", err)
+	}
+
+	// Claim against active tombstone returns IdemClaimTombstone.
+	_, status, err = store.Claim(ctx, "acct-1", "key-a", run2, time.Hour)
+	if err != nil || status != cluster.IdemClaimTombstone {
+		t.Fatalf("Claim tombstoned = (%v, %v), want (Tombstone, nil)", status, err)
+	}
+	if _, st := store.Lookup("acct-1", "key-a"); st != cluster.IdemClaimTombstone {
+		t.Fatalf("Lookup tombstoned = %v, want Tombstone", st)
+	}
+
+	// Create another live claim to test crash recovery.
+	if _, st, err := store.Claim(ctx, "acct-1", "key-b", run2, 2*time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim key-b = (%v, %v)", st, err)
+	}
+
+	// Tombstoning an already-expired timestamp is a no-op.
+	if err := store.Tombstone(ctx, "acct-1", "key-expired", clk.NowMS()-1000); err != nil {
+		t.Fatalf("Tombstone expired: %v", err)
+	}
+	if _, st := store.Lookup("acct-1", "key-expired"); st != cluster.IdemClaimNotFound {
+		t.Fatalf("expired tombstone should be absent, got %v", st)
+	}
+
+	// Close and reopen WAL + IdemStore to verify durable WAL recovery.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	if err := walCoord.Close(); err != nil {
+		t.Fatalf("walCoord.Close: %v", err)
+	}
+
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen wal: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	walCoord2 := wal.NewNodeWALCoordinator(w2, clk)
+	store2, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  10,
+		Clock:    clk,
+		WALCoord: walCoord2,
+	})
+	if err != nil {
+		t.Fatalf("reopen IdemStore: %v", err)
+	}
+	defer func() { _ = store2.Close() }()
+
+	if _, st := store2.Lookup("acct-1", "key-a"); st != cluster.IdemClaimTombstone {
+		t.Fatalf("recovered key-a status = %v, want Tombstone", st)
+	}
+	if id, st := store2.Lookup("acct-1", "key-b"); st != cluster.IdemClaimExists || id != run2 {
+		t.Fatalf("recovered key-b = (%v, %v), want (%v, Exists)", id, st, run2)
+	}
+
+	// Advance clock past key-a's ORIGINAL 1-hour expiry (proving farFutureExp did NOT extend it).
+	clk.Advance(time.Hour + time.Second)
+	if _, st := store2.Lookup("acct-1", "key-a"); st != cluster.IdemClaimNotFound {
+		t.Fatalf("key-a after 1h = %v, want NotFound (tombstone must not extend expiry)", st)
+	}
+	// key-a can now be reclaimed cleanly.
+	gotRun, status, err = store2.Claim(ctx, "acct-1", "key-a", run3, time.Hour)
+	if err != nil || status != cluster.IdemClaimCreated || gotRun != run3 {
+		t.Fatalf("reclaim key-a = (%v, %v, %v), want (%v, Created, nil)", gotRun, status, err, run3)
+	}
+	// key-b (2h TTL) is still live.
+	if id, st := store2.Lookup("acct-1", "key-b"); st != cluster.IdemClaimExists || id != run2 {
+		t.Fatalf("key-b after 1h = (%v, %v), want (%v, Exists)", id, st, run2)
+	}
+}
+
+func TestIdemStoreReplicationSnapshotRestoreAndFence(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	fs1 := sim.NewSimFS(sim.NewRand(201))
+	w1, err := wal.Open(fs1, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open w1: %v", err)
+	}
+	defer func() { _ = w1.Close() }()
+	primary, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  20,
+		Clock:    clk,
+		WALCoord: wal.NewNodeWALCoordinator(w1, clk),
+	})
+	if err != nil {
+		t.Fatalf("primary NewIdemStore: %v", err)
+	}
+	defer func() { _ = primary.Close() }()
+
+	fs2 := sim.NewSimFS(sim.NewRand(202))
+	w2, err := wal.Open(fs2, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open w2: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	follower, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  20,
+		Clock:    clk,
+		WALCoord: wal.NewNodeWALCoordinator(w2, clk),
+	})
+	if err != nil {
+		t.Fatalf("follower NewIdemStore: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	// Capture staged primary records and replicate them to follower.
+	var replicated []wal.Record
+	primary.SetReplicationHook(replicationHookFunc(func(_ context.Context, rec wal.Record) error {
+		replicated = append(replicated, rec)
+		return follower.ApplyReplicated([]wal.Record{rec})
+	}))
+
+	// Write matching TermBarrier on primary and replicate it.
+	if _, err := primary.AppendTermBarrier(1); err != nil {
+		t.Fatalf("primary barrier: %v", err)
+	}
+	_, bLSN, _, bHash := primary.WALState()
+	if err := follower.ApplyReplicated([]wal.Record{{
+		Type:       wal.RecTermBarrier,
+		ShardID:    20,
+		Term:       1,
+		LSN:        bLSN,
+		PrefixHash: bHash,
+		Payload:    wal.EncodeTermBarrier(wal.TermBarrierPayload{Term: 1, PrevTerm: 0, PrevLSN: 0}),
+	}}); err != nil {
+		t.Fatalf("follower apply barrier: %v", err)
+	}
+
+	run1 := ulid.MustNew(1_700_000_000_010, nil)
+	run2 := ulid.MustNew(1_700_000_000_020, nil)
+	if _, st, err := primary.Claim(ctx, "acct-x", "k1", run1, time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim k1: st=%v err=%v", st, err)
+	}
+	if _, st, err := primary.Claim(ctx, "acct-x", "k2", run2, time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim k2: st=%v err=%v", st, err)
+	}
+	if err := primary.Tombstone(ctx, "acct-x", "k1", clk.NowMS()+time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("Tombstone k1: %v", err)
+	}
+	if len(replicated) != 3 {
+		t.Fatalf("replicated count = %d, want 3", len(replicated))
+	}
+
+	// Verify exact parity on follower.
+	if _, st := follower.Lookup("acct-x", "k1"); st != cluster.IdemClaimTombstone {
+		t.Fatalf("follower k1 = %v, want Tombstone", st)
+	}
+	if id, st := follower.Lookup("acct-x", "k2"); st != cluster.IdemClaimExists || id != run2 {
+		t.Fatalf("follower k2 = (%v, %v), want (%v, Exists)", id, st, run2)
+	}
+
+	// Snapshot primary and restore into a brand new third store.
+	snapBytes, err := primary.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	pTerm, pLSN, _, pHash := primary.WALState()
+
+	fs3 := sim.NewSimFS(sim.NewRand(203))
+	w3, err := wal.Open(fs3, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open w3: %v", err)
+	}
+	defer func() { _ = w3.Close() }()
+	restored, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  20,
+		Clock:    clk,
+		WALCoord: wal.NewNodeWALCoordinator(w3, clk),
+	})
+	if err != nil {
+		t.Fatalf("restored NewIdemStore: %v", err)
+	}
+	defer func() { _ = restored.Close() }()
+
+	if err := restored.Restore(snapBytes, pTerm, pLSN, pHash); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if _, st := restored.Lookup("acct-x", "k1"); st != cluster.IdemClaimTombstone {
+		t.Fatalf("restored k1 = %v, want Tombstone", st)
+	}
+	if id, st := restored.Lookup("acct-x", "k2"); st != cluster.IdemClaimExists || id != run2 {
+		t.Fatalf("restored k2 = (%v, %v), want (%v, Exists)", id, st, run2)
+	}
+	rTerm, rLSN, _, rHash := restored.WALState()
+	if rTerm != pTerm || rLSN != pLSN || rHash != pHash {
+		t.Fatalf("restored WALState = (%d,%d,0x%x), want (%d,%d,0x%x)", rTerm, rLSN, rHash, pTerm, pLSN, pHash)
+	}
+
+	// Fence rejects subsequent primary mutations until Unfence.
+	if _, _, _, err := primary.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	if _, _, err := primary.Claim(ctx, "acct-x", "k3", run1, time.Hour); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("Claim while fenced err = %v, want ErrFenced", err)
+	}
+	primary.Unfence(pTerm)
+	if _, st, err := primary.Claim(ctx, "acct-x", "k3", run1, time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim after Unfence: st=%v err=%v", st, err)
+	}
+}
+
+type replicationHookFunc func(ctx context.Context, rec wal.Record) error
+
+func (f replicationHookFunc) OnMutation(ctx context.Context, rec wal.Record) error {
+	return f(ctx, rec)
+}

@@ -1,0 +1,853 @@
+package wal_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+func TestPerShardLSN_ConcurrentShardsAndReplayRange(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7001))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithSegmentBytes(4096),
+		wal.WithLZ4(true),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if !w.PerShardLSN() {
+		t.Fatalf("expected PerShardLSN() == true")
+	}
+
+	const (
+		numShards = 8
+		perShard  = 40
+	)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, numShards)
+	for s := 0; s < numShards; s++ {
+		shardID := uint32(s + 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= perShard; i++ {
+				rec := wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: shardID,
+					Term:    1,
+					Payload: []byte(fmt.Sprintf("shard-%d-rec-%03d-%s", shardID, i, bytes.Repeat([]byte("x"), 64))),
+				}
+				// Half the shards use caller-assigned independent LSNs starting at 100;
+				// the other half rely on WAL auto-assignment (1..perShard).
+				if shardID%2 == 0 {
+					rec.LSN = uint64(100 + i)
+				}
+				lsn, err := w.Append(rec)
+				if err != nil {
+					errs <- fmt.Errorf("shard %d rec %d: %w", shardID, i, err)
+					return
+				}
+				wantLSN := uint64(i)
+				if shardID%2 == 0 {
+					wantLSN = uint64(100 + i)
+				}
+				if lsn != wantLSN {
+					errs <- fmt.Errorf("shard %d rec %d: got lsn %d, want %d", shardID, i, lsn, wantLSN)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// Verify non-monotonic LSN per shard is rejected while another shard with lower LSN succeeds.
+	_, err = w.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 2,
+		Term:    1,
+		LSN:     100 + perShard,
+		Payload: []byte("dup"),
+	})
+	if !errors.Is(err, wal.ErrNonMonotonicLSN) {
+		t.Fatalf("expected ErrNonMonotonicLSN for duplicate shard LSN, got %v", err)
+	}
+
+	// Shard 99 with LSN 1 must still succeed even though other shards are at LSN 140.
+	if lsn, err := w.Append(wal.Record{
+		Type:    wal.RecCreateRun,
+		ShardID: 99,
+		Term:    1,
+		LSN:     1,
+		Payload: []byte("new-shard"),
+	}); err != nil || lsn != 1 {
+		t.Fatalf("append shard 99 LSN 1: lsn=%d err=%v", lsn, err)
+	}
+
+	// Check getters and ReplayShardRange before and after reopen.
+	verify := func(cur *wal.WAL) {
+		t.Helper()
+		for s := 0; s < numShards; s++ {
+			shardID := uint32(s + 1)
+			wantLast := uint64(perShard)
+			fromLSN := uint64(10)
+			maxLSN := uint64(25)
+			if shardID%2 == 0 {
+				wantLast = uint64(100 + perShard)
+				fromLSN = 110
+				maxLSN = 125
+			}
+			if got := cur.ShardDurableLSN(shardID); got != wantLast {
+				t.Fatalf("shard %d ShardDurableLSN=%d, want %d", shardID, got, wantLast)
+			}
+			if got := cur.ShardStagedLSN(shardID); got != wantLast {
+				t.Fatalf("shard %d ShardStagedLSN=%d, want %d", shardID, got, wantLast)
+			}
+			st, ok := cur.ShardStateByID(shardID)
+			if !ok || st.DurableLSN != wantLast || st.LastTerm != 1 || st.PrefixHash == 0 {
+				t.Fatalf("shard %d ShardStateByID=%+v ok=%v", shardID, st, ok)
+			}
+
+			var replayed []uint64
+			if err := cur.ReplayShardRange(shardID, fromLSN, maxLSN, func(r wal.Record) error {
+				if r.ShardID != shardID {
+					t.Fatalf("wrong shard %d in ReplayShardRange(%d)", r.ShardID, shardID)
+				}
+				replayed = append(replayed, r.LSN)
+				return nil
+			}); err != nil {
+				t.Fatalf("ReplayShardRange shard %d: %v", shardID, err)
+			}
+			if len(replayed) != int(maxLSN-fromLSN+1) {
+				t.Fatalf("shard %d replayed %d records, want %d", shardID, len(replayed), maxLSN-fromLSN+1)
+			}
+			for i, gotLSN := range replayed {
+				if gotLSN != fromLSN+uint64(i) {
+					t.Fatalf("shard %d idx %d: got lsn %d, want %d", shardID, i, gotLSN, fromLSN+uint64(i))
+				}
+			}
+		}
+	}
+
+	verify(w)
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	verify(w2)
+}
+
+func TestPerShardLSN_ShardResetIgnoresPreResetRecordsAndReclaims(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7002))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithSegmentBytes(2048),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Write stale pre-deposition records for shard 1 (LSN 1..30) and unrelated shard 2 (LSN 1..15)
+	// spanning multiple sealed segments.
+	for i := 1; i <= 30; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    3,
+			Payload: []byte(fmt.Sprintf("stale-shard1-%03d-%s", i, bytes.Repeat([]byte("a"), 128))),
+		}); err != nil {
+			t.Fatalf("append shard 1 %d: %v", i, err)
+		}
+		if i <= 15 {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("live-shard2-%03d-%s", i, bytes.Repeat([]byte("b"), 128))),
+			}); err != nil {
+				t.Fatalf("append shard 2 %d: %v", i, err)
+			}
+		}
+	}
+
+	// Deposed shard 1 resets to a cold snapshot at term 4, LSN 10, with custom prefix hash.
+	const resetHash uint64 = 0xCAFEBABE12345678
+	if err := w.AppendShardReset(1, 4, 10, resetHash); err != nil {
+		t.Fatalf("AppendShardReset: %v", err)
+	}
+	st, ok := w.ShardStateByID(1)
+	if !ok || st.LastTerm != 4 || st.DurableLSN != 10 || st.PrefixHash != resetHash {
+		t.Fatalf("unexpected shard 1 state after reset: %+v ok=%v", st, ok)
+	}
+
+	// Append post-reset records for shard 1 (LSN 11..15) and seal segment so
+	// reset itself lands in a sealed segment too.
+	for i := 11; i <= 15; i++ {
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    4,
+			Payload: []byte(fmt.Sprintf("post-reset-%d", i)),
+		})
+		if err != nil {
+			t.Fatalf("append post-reset %d: %v", i, err)
+		}
+		if lsn != uint64(i) {
+			t.Fatalf("got post-reset lsn %d, want %d", lsn, i)
+		}
+	}
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+
+	// Verify ReplayShard for shard 1 from LSN 1 returns ONLY post-reset records 11..15
+	// and never resurrects stale pre-reset records 1..30!
+	checkReplay := func(cur *wal.WAL, label string) {
+		t.Helper()
+		var got []string
+		if err := cur.ReplayShard(1, 1, func(r wal.Record) error {
+			got = append(got, fmt.Sprintf("%d:%s", r.LSN, string(r.Payload)))
+			return nil
+		}); err != nil {
+			t.Fatalf("%s ReplayShard(1): %v", label, err)
+		}
+		if len(got) != 5 {
+			t.Fatalf("%s shard 1 replayed %d records (%v), want 5 post-reset records", label, len(got), got)
+		}
+		for i := 0; i < 5; i++ {
+			want := fmt.Sprintf("%d:post-reset-%d", 11+i, 11+i)
+			if got[i] != want {
+				t.Fatalf("%s idx %d: got %q, want %q", label, i, got[i], want)
+			}
+		}
+		// Shard 2 must remain completely intact (LSN 1..15).
+		var s2Count int
+		if err := cur.ReplayShard(2, 1, func(r wal.Record) error {
+			s2Count++
+			return nil
+		}); err != nil {
+			t.Fatalf("%s ReplayShard(2): %v", label, err)
+		}
+		if s2Count != 15 {
+			t.Fatalf("%s shard 2 replayed %d records, want 15", label, s2Count)
+		}
+	}
+
+	checkReplay(w, "before-reopen")
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen and verify sealed segment with RecShardReset recovers exact post-reset state.
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	if st2, ok := w2.ShardStateByID(1); !ok || st2.DurableLSN != 15 || st2.LastTerm != 4 {
+		t.Fatalf("reopened shard 1 state=%+v ok=%v, want DurableLSN=15 LastTerm=4", st2, ok)
+	}
+	checkReplay(w2, "after-reopen")
+
+	// Pre-reset segments had shard 1 LSN up to 30, while shard 1's checkpoint is now 16 (< 30).
+	// Reclaim MUST still be able to reclaim segments strictly older than the reset segment!
+	reclaimed, err := w2.Reclaim(func(shardID uint32) uint64 {
+		if shardID == 1 {
+			return 16
+		}
+		return 100
+	}, 0)
+	if err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	if reclaimed == 0 {
+		t.Fatalf("expected pre-reset segments to be reclaimed even though pre-reset MaxLSN(30) >= ckpt(16)")
+	}
+
+	// Test clean wipe reset to (term=0, newLSN=0, prefixHash=0).
+	if err := w2.AppendShardReset(1, 0, 0, 0); err != nil {
+		t.Fatalf("AppendShardReset(0,0,0): %v", err)
+	}
+	if st3, ok := w2.ShardStateByID(1); !ok || st3.LastTerm != 0 || st3.DurableLSN != 0 || st3.PrefixHash != 0 {
+		t.Fatalf("after clean wipe state=%+v ok=%v", st3, ok)
+	}
+	if lsn, err := w2.Append(wal.Record{Type: wal.RecCreateRun, ShardID: 1, Term: 1, Payload: []byte("fresh")}); err != nil || lsn != 1 {
+		t.Fatalf("append after clean wipe: lsn=%d err=%v", lsn, err)
+	}
+}
+
+func TestPerShardLSN_CrashRecoverySimFS(t *testing.T) {
+	rng := sim.NewRand(7003)
+	fs := sim.NewSimFS(rng)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	durable := make(map[uint32]uint64)
+	terms := map[uint32]uint64{1: 1, 2: 1, 3: 1, 4: 1}
+	for round := 0; round < 30; round++ {
+		shardID := uint32((round % 4) + 1)
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: shardID,
+			Term:    terms[shardID],
+			Payload: bytes.Repeat([]byte{byte(round)}, 256),
+		})
+		if err != nil {
+			t.Fatalf("round %d append: %v", round, err)
+		}
+		durable[shardID] = lsn
+		if round == 14 {
+			if err := w.AppendShardReset(1, 2, 2, 0xABCD); err != nil {
+				t.Fatalf("reset: %v", err)
+			}
+			durable[1] = 2
+			terms[1] = 2
+		}
+	}
+
+	// Simulate sudden power loss before Close() by crashing SimFS in-place.
+	fs.Crash(sim.PowerLossDropAll)
+	_ = w.Close()
+
+	rec, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048))
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	defer func() { _ = rec.Close() }()
+
+	for sid, wantLSN := range durable {
+		if got := rec.ShardDurableLSN(sid); got != wantLSN {
+			t.Fatalf("shard %d recovered DurableLSN=%d, want %d", sid, got, wantLSN)
+		}
+	}
+}
+
+func TestNodeWALCoordinator_ReclaimSafetyAndAutoSync(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7004))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithSegmentBytes(1024),
+		wal.WithWALDelay(50*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	coord.RegisterShard(1)
+	coord.RegisterShard(2)
+	// Shard 3 is intentionally NOT registered to test unmounted-shard protection.
+
+	// Verify AutoSync behavior under T_wal > 0.
+	coord.SetShardAutoSync(1, true)
+	if !coord.IsAutoSync(1) || coord.IsAutoSync(2) || coord.AutoSyncCount() != 1 {
+		t.Fatalf("unexpected auto-sync state: s1=%v s2=%v cnt=%d", coord.IsAutoSync(1), coord.IsAutoSync(2), coord.AutoSyncCount())
+	}
+	if coord.EffectiveWALDelay(1) != 0 || coord.EffectiveWALDelay(2) != 50*time.Millisecond {
+		t.Fatalf("unexpected EffectiveWALDelay: s1=%v s2=%v", coord.EffectiveWALDelay(1), coord.EffectiveWALDelay(2))
+	}
+
+	// Write a buffered record on RF>=2 shard 2 (should remain staged, not yet durable).
+	sa2, err := w.AppendStagedSync(wal.Record{
+		Type:    wal.RecCreateRun,
+		ShardID: 2,
+		Term:    1,
+		Payload: bytes.Repeat([]byte("2"), 400),
+	}, coord.IsAutoSync(2))
+	if err != nil {
+		t.Fatalf("AppendStagedSync shard 2: %v", err)
+	}
+	if err := w.WaitDurable(sa2); err != nil {
+		t.Fatalf("WaitDurable shard 2: %v", err)
+	}
+	if w.ShardDurableLSN(2) != 0 || w.ShardStagedLSN(2) != 1 {
+		t.Fatalf("expected shard 2 to remain buffered under T_wal>0: durable=%d staged=%d", w.ShardDurableLSN(2), w.ShardStagedLSN(2))
+	}
+
+	// Write an auto-sync record on RF=1 shard 1 (forceSync=true flushes immediately!).
+	sa1, err := w.AppendStagedSync(wal.Record{
+		Type:    wal.RecCreateRun,
+		ShardID: 1,
+		Term:    1,
+		Payload: bytes.Repeat([]byte("1"), 400),
+	}, coord.IsAutoSync(1))
+	if err != nil {
+		t.Fatalf("AppendStagedSync shard 1: %v", err)
+	}
+	if err := w.WaitDurable(sa1); err != nil {
+		t.Fatalf("WaitDurable shard 1: %v", err)
+	}
+	if w.ShardDurableLSN(1) != 1 {
+		t.Fatalf("expected shard 1 to be immediately durable in auto-sync mode, got %d", w.ShardDurableLSN(1))
+	}
+
+	// Write records on unregistered shard 3 and seal segment 1.
+	if _, err := w.AppendSync(wal.Record{
+		Type:    wal.RecCreateRun,
+		ShardID: 3,
+		Term:    1,
+		Payload: bytes.Repeat([]byte("3"), 400),
+	}); err != nil {
+		t.Fatalf("AppendSync shard 3: %v", err)
+	}
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+	if w.Stats().SealedSegments == 0 {
+		t.Fatalf("expected at least 1 sealed segment")
+	}
+
+	// 1. Neither shard 1 nor shard 2 is checkpointed -> 0 segments reclaimed.
+	if n, err := coord.Reclaim(0); err != nil || n != 0 {
+		t.Fatalf("uncheckpointed reclaim: n=%d err=%v", n, err)
+	}
+
+	// 2. Checkpoint shards 1 and 2, but shard 3 is unmounted -> STILL 0 segments reclaimed!
+	coord.UpdateCheckpoint(1, 100)
+	coord.UpdateCheckpoint(2, 100)
+	if n, err := coord.Reclaim(0); err != nil || n != 0 {
+		t.Fatalf("unmounted shard 3 should pin segment: n=%d err=%v", n, err)
+	}
+
+	// 3. Pin shard 1 at LSN 1 (and add a second pin at LSN 5 -> min is 1), and forget shard 3.
+	unpin1 := coord.PinShard(1, 1)
+	unpin2 := coord.PinShard(1, 5)
+	coord.ForgetShard(3)
+	if safe, ok := coord.EffectiveSafeLSN(1); !ok || safe != 1 {
+		t.Fatalf("EffectiveSafeLSN(1)=%d ok=%v, want 1", safe, ok)
+	}
+	if n, err := coord.Reclaim(0); err != nil || n != 0 {
+		t.Fatalf("pinned shard 1 should prevent reclaim: n=%d err=%v", n, err)
+	}
+
+	// Release first pin (LSN 1); second pin (LSN 5) allows reclaiming LSN 1!
+	unpin1()
+	unpin1() // idempotent
+	if safe, ok := coord.EffectiveSafeLSN(1); !ok || safe != 5 {
+		t.Fatalf("EffectiveSafeLSN(1)=%d ok=%v, want 5", safe, ok)
+	}
+	unpin2()
+
+	n, err := coord.Reclaim(0)
+	if err != nil {
+		t.Fatalf("Reclaim after unpin + forget: %v", err)
+	}
+	if n == 0 {
+		t.Fatalf("expected sealed segment(s) to be reclaimed after unpinning and forgetting shard 3")
+	}
+	if w.Checkpoint(1) == 0 || w.Checkpoint(2) == 0 {
+		t.Fatalf("expected wal.ckpt to be persisted for shards 1 and 2: s1=%d s2=%d", w.Checkpoint(1), w.Checkpoint(2))
+	}
+}
+
+func TestDrainLimiter_DeterministicPacingWithSimClock(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	// 100 MiB/s -> burst is 10 MiB.
+	const rate int64 = 100 << 20
+	limiter := wal.NewDrainLimiter(rate, clk)
+
+	start := clk.MonoNow()
+	// First 10 MiB consumes burst immediately (0 wait).
+	if err := limiter.Wait(context.Background(), 10<<20); err != nil {
+		t.Fatalf("initial burst Wait: %v", err)
+	}
+	if elapsed := clk.MonoNow() - start; elapsed != 0 {
+		t.Fatalf("expected 0 elapsed for initial burst, got %v", elapsed)
+	}
+
+	// Next 50 MiB must sleep exactly 500ms on SimClock.
+	done := make(chan error, 1)
+	go func() {
+		done <- limiter.Wait(context.Background(), 50<<20)
+	}()
+
+	// Wait briefly until goroutine registers its timer on SimClock, then advance in steps.
+	for i := 0; i < 10; i++ {
+		select {
+		case err := <-done:
+			if i < 4 {
+				t.Fatalf("Wait returned too early at step %d: %v", i, err)
+			}
+			goto finished
+		default:
+			time.Sleep(2 * time.Millisecond)
+			clk.Advance(100 * time.Millisecond)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+finished:
+	if elapsed := clk.MonoNow() - start; elapsed < 500*time.Millisecond {
+		t.Fatalf("expected at least 500ms simulated elapsed, got %v", elapsed)
+	}
+
+	// Context cancellation unblocks immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := limiter.Wait(ctx, 50<<20); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestSameSegmentShardReset_ReclaimAndSealedMaxLSN(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7010))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	// Use a large segment size so pre-reset records 1..200, RecShardReset(10),
+	// and post-reset records 11..12 all land in the exact same segment.
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1<<20))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for i := 1; i <= 200; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("pre-%d", i)),
+		}); err != nil {
+			t.Fatalf("append pre %d: %v", i, err)
+		}
+	}
+
+	if err := w.AppendShardReset(1, 2, 10, 0x12345678); err != nil {
+		t.Fatalf("AppendShardReset: %v", err)
+	}
+	for i := 11; i <= 12; i++ {
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    2,
+			Payload: []byte(fmt.Sprintf("post-%d", i)),
+		})
+		if err != nil || lsn != uint64(i) {
+			t.Fatalf("append post %d: lsn=%d err=%v", i, lsn, err)
+		}
+	}
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+
+	// Live ShardSealedMaxLSN must reflect post-reset max (12), not pre-reset 200.
+	if got := w.ShardSealedMaxLSN(1); got != 12 {
+		t.Fatalf("live ShardSealedMaxLSN(1)=%d, want 12", got)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen and verify sealed segment recovery also rebuilds post-reset spans.
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1<<20))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	if got := w2.ShardSealedMaxLSN(1); got != 12 {
+		t.Fatalf("reopened ShardSealedMaxLSN(1)=%d, want 12", got)
+	}
+
+	// Reclaim with checkpoint 13 (post-reset durable+1) must reclaim the segment
+	// instead of staying pinned by pre-reset LSN 200.
+	reclaimed, err := w2.Reclaim(func(shardID uint32) uint64 {
+		if shardID == 1 {
+			return 13
+		}
+		return 0
+	}, 0)
+	if err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	if reclaimed != 1 {
+		t.Fatalf("reclaimed=%d, want 1", reclaimed)
+	}
+}
+
+func TestAppendShardReset_StaleCheckpointCrashRecovery(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7011))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1<<20))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for i := 1; i <= 100; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("old-%d", i)),
+		}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	if err := w.SetCheckpoint(1, 100); err != nil {
+		t.Fatalf("SetCheckpoint(100): %v", err)
+	}
+
+	// Snapshot the stale wal.ckpt (checkpoint=100) before AppendShardReset so we
+	// can inject a crash where RecShardReset + post-reset records synced to the
+	// segment while wal.ckpt remained stale on disk.
+	ckptFile, err := fs.Open("wal.ckpt")
+	if err != nil {
+		t.Fatalf("open wal.ckpt: %v", err)
+	}
+	ckptSize, err := ckptFile.Size()
+	if err != nil {
+		t.Fatalf("stat wal.ckpt: %v", err)
+	}
+	staleCkpt := make([]byte, ckptSize)
+	if _, err := ckptFile.Pread(staleCkpt, 0); err != nil {
+		t.Fatalf("read wal.ckpt: %v", err)
+	}
+	_ = ckptFile.Close()
+
+	if err := w.AppendShardReset(1, 2, 10, 0xCAFE); err != nil {
+		t.Fatalf("AppendShardReset: %v", err)
+	}
+	for i := 11; i <= 12; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    2,
+			Payload: []byte(fmt.Sprintf("new-%d", i)),
+		}); err != nil {
+			t.Fatalf("append post-reset %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Restore the stale wal.ckpt=100 on disk to simulate a crash before the
+	// lowered wal.ckpt rename became durable.
+	f, err := fs.Open("wal.ckpt")
+	if err != nil {
+		t.Fatalf("reopen wal.ckpt: %v", err)
+	}
+	if _, err := f.Pwrite(staleCkpt, 0); err != nil {
+		t.Fatalf("pwrite stale wal.ckpt: %v", err)
+	}
+	if err := f.Truncate(int64(len(staleCkpt))); err != nil {
+		t.Fatalf("truncate stale wal.ckpt: %v", err)
+	}
+	if err := f.Fdatasync(); err != nil {
+		t.Fatalf("fdatasync stale wal.ckpt: %v", err)
+	}
+	_ = f.Close()
+
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1<<20))
+	if err != nil {
+		t.Fatalf("reopen with stale wal.ckpt: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	if got := w2.ShardDurableLSN(1); got != 12 {
+		t.Fatalf("recovered ShardDurableLSN(1)=%d, want 12", got)
+	}
+	if got := w2.Checkpoint(1); got != 11 {
+		t.Fatalf("recovered Checkpoint(1)=%d, want 11 (clamped to reset base+1)", got)
+	}
+
+	var replayed []uint64
+	if err := w2.ReplayShard(1, w2.Checkpoint(1), func(r wal.Record) error {
+		replayed = append(replayed, r.LSN)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShard: %v", err)
+	}
+	if len(replayed) != 2 || replayed[0] != 11 || replayed[1] != 12 {
+		t.Fatalf("replayed LSNs=%v, want [11 12]", replayed)
+	}
+}
+
+func TestWALReplay_FiltersPreResetRecords(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7012))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1<<20))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Write pre-reset records on shard 1 and normal records on shard 2 across two segments.
+	for i := 1; i <= 5; i++ {
+		if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 2, Payload: []byte(fmt.Sprintf("s1-old-seg1-%d", i))}); err != nil {
+			t.Fatalf("append s1 seg1: %v", err)
+		}
+		if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 2, Term: 1, Payload: []byte(fmt.Sprintf("s2-seg1-%d", i))}); err != nil {
+			t.Fatalf("append s2 seg1: %v", err)
+		}
+	}
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+	// More pre-reset records on shard 1 in segment 2, then reset in segment 2, then post-reset.
+	for i := 6; i <= 8; i++ {
+		if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 2, Payload: []byte(fmt.Sprintf("s1-old-seg2-%d", i))}); err != nil {
+			t.Fatalf("append s1 seg2: %v", err)
+		}
+	}
+	if err := w.AppendShardReset(1, 3, 2, 0xBEEF); err != nil {
+		t.Fatalf("AppendShardReset: %v", err)
+	}
+	for i := 3; i <= 4; i++ {
+		if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 3, Payload: []byte(fmt.Sprintf("s1-new-%d", i))}); err != nil {
+			t.Fatalf("append s1 post-reset: %v", err)
+		}
+	}
+
+	verifyReplay := func(cur *wal.WAL, label string) {
+		t.Helper()
+		var s1Payloads []string
+		var s2Count int
+		if err := cur.Replay(1, func(r wal.Record) error {
+			switch r.ShardID {
+			case 1:
+				s1Payloads = append(s1Payloads, fmt.Sprintf("%d:%s", r.LSN, string(r.Payload)))
+			case 2:
+				s2Count++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s Replay: %v", label, err)
+		}
+		if len(s1Payloads) != 2 || s1Payloads[0] != "3:s1-new-3" || s1Payloads[1] != "4:s1-new-4" {
+			t.Fatalf("%s shard 1 Replay=%v, want [3:s1-new-3 4:s1-new-4]", label, s1Payloads)
+		}
+		if s2Count != 5 {
+			t.Fatalf("%s shard 2 Replay count=%d, want 5", label, s2Count)
+		}
+	}
+
+	verifyReplay(w, "live")
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1<<20))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	verifyReplay(w2, "reopened")
+}
+
+func TestNodeWALCoordinator_ConcurrentReclaimAndLifecycleRace(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7013))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(512))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	// Create sealed segments for shards 1..4.
+	for sid := uint32(1); sid <= 4; sid++ {
+		coord.RegisterShard(sid)
+		for i := 0; i < 6; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: sid,
+				Term:    1,
+				Payload: bytes.Repeat([]byte{byte(sid)}, 200),
+			}); err != nil {
+				t.Fatalf("append shard %d: %v", sid, err)
+			}
+		}
+	}
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+
+	// Shard 1 is always pinned at LSN 1 via PinShard and must NEVER lose records.
+	unpin1 := coord.PinShard(1, 1)
+	defer unpin1()
+
+	var wg sync.WaitGroup
+	// Concurrent Reclaim callers.
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_, _ = coord.Reclaim(0)
+			}
+		}()
+	}
+
+	// Concurrent lifecycle mutations on shards 1..4.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			coord.UpdateCheckpoint(1, 100)
+			coord.ResetShardCheckpoint(1, 1)
+
+			coord.UpdateCheckpoint(2, 100)
+			coord.ForgetShard(2)
+			coord.RegisterShard(2)
+			coord.ResetShardCheckpoint(2, 1)
+
+			coord.UnregisterShard(3)
+			coord.RegisterShard(3)
+			coord.UpdateCheckpoint(3, 100)
+
+			u := coord.PinShard(4, 1)
+			coord.UpdateCheckpoint(4, 100)
+			u()
+		}
+	}()
+	wg.Wait()
+
+	// Verify shard 1's records were never prematurely deleted.
+	var s1Count int
+	if err := w.ReplayShard(1, 1, func(r wal.Record) error {
+		s1Count++
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShard(1): %v", err)
+	}
+	if s1Count != 6 {
+		t.Fatalf("shard 1 lost pinned records: got %d, want 6", s1Count)
+	}
+}

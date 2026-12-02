@@ -1134,12 +1134,19 @@ func dedupeAndSortClaims(entries []spilledClaimEntry) []spilledClaimEntry {
 	})
 	out := cp[:0]
 	for i := 0; i < len(cp); {
+		best := cp[i]
 		j := i + 1
-		for j < len(cp) && cp[j].Key == cp[i].Key {
+		for j < len(cp) && cp[j].Key == best.Key {
+			cand := cp[j]
+			// Higher fencing token always supersedes lower tokens; for the same
+			// token, the later entry (e.g. renewal or release override) wins so
+			// a stale release for an older token never shadows a newer claim.
+			if cand.Token >= best.Token {
+				best = cand
+			}
 			j++
 		}
-		// SliceStable preserved input order for equal keys; keep the latest entry.
-		out = append(out, cp[j-1])
+		out = append(out, best)
 		i = j
 	}
 	return out
@@ -1644,9 +1651,10 @@ func (s *auxSpillStore) BatchHasIdem(keys []idemKey, nowMS int64) ([]bool, error
 }
 
 // LookupClaim searches spilled finalization-claim segments newest-to-oldest
-// using per-segment Bloom filters and sparse 4 KiB fence indexes. If the newest
-// matching entry has IsReleased == true (or is expired), the claim is treated
-// as inactive and LookupClaim returns (zero, false, nil).
+// using per-segment Bloom filters and sparse 4 KiB fence indexes. An entry
+// marked IsReleased only cancels an older live entry with the exact matching
+// Token, so a stale release override for an older token can never invalidate a
+// newer claim carrying a different token.
 func (s *auxSpillStore) LookupClaim(key [16]byte, nowMS int64) (spilledClaimEntry, bool, error) {
 	var stackPinned [8]*auxSpillSegment
 	pinned, err := s.snapshotCandidateSegments(auxSpillKindClaim, key, nowMS, stackPinned[:0])
@@ -1660,6 +1668,17 @@ func (s *auxSpillStore) LookupClaim(key [16]byte, nowMS int64) (spilledClaimEntr
 		s.opWG.Done()
 	}()
 
+	var releasedBuf [4]uint64
+	released := releasedBuf[:0]
+	isReleasedToken := func(tok uint64) bool {
+		for _, rt := range released {
+			if rt == tok {
+				return true
+			}
+		}
+		return false
+	}
+
 	for _, seg := range pinned {
 		raw, buf, found, err := s.readAndSearchPage(seg, key)
 		if err != nil {
@@ -1670,7 +1689,14 @@ func (s *auxSpillStore) LookupClaim(key [16]byte, nowMS int64) (spilledClaimEntr
 		}
 		entry := decodeClaimEntry(raw)
 		auxSpillPagePool.Put(buf)
-		if entry.IsReleased || entry.ExpiresAtMS <= nowMS {
+		if entry.IsReleased {
+			released = append(released, entry.Token)
+			continue
+		}
+		if isReleasedToken(entry.Token) {
+			continue
+		}
+		if entry.ExpiresAtMS <= nowMS {
 			return spilledClaimEntry{}, false, nil
 		}
 		return entry, true, nil
@@ -1820,4 +1846,366 @@ func (s *auxSpillStore) Close() error {
 		s.lock = nil
 	}
 	return firstErr
+}
+
+// AuxSegmentFileInfo describes a live immutable aux spill segment pinned for
+// raw snapshot transfer.
+type AuxSegmentFileInfo struct {
+	Filename string
+	Size     int64
+	Kind     string // "idem" or "claim"
+	SegID    uint64
+}
+
+// PinSegments pins all currently live aux-idem and aux-claim spill segments so
+// expiration pruning and compaction cannot close or delete them while they are
+// streamed, returning their file metadata and an idempotent unpin function.
+func (s *auxSpillStore) PinSegments() ([]AuxSegmentFileInfo, func(), error) {
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, nil, ErrAuxSpillClosed
+	}
+	pinned := make([]*auxSpillSegment, 0, len(s.idemSegs)+len(s.claimSegs))
+	infos := make([]AuxSegmentFileInfo, 0, len(s.idemSegs)+len(s.claimSegs))
+	for _, seg := range s.idemSegs {
+		seg.readers.Add(1)
+		pinned = append(pinned, seg)
+		infos = append(infos, AuxSegmentFileInfo{
+			Filename: seg.name,
+			Size:     seg.diskBytes,
+			Kind:     "idem",
+			SegID:    seg.segID,
+		})
+	}
+	for _, seg := range s.claimSegs {
+		seg.readers.Add(1)
+		pinned = append(pinned, seg)
+		infos = append(infos, AuxSegmentFileInfo{
+			Filename: seg.name,
+			Size:     seg.diskBytes,
+			Kind:     "claim",
+			SegID:    seg.segID,
+		})
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(infos, func(i, j int) bool {
+		return infos[i].Filename < infos[j].Filename
+	})
+
+	var once sync.Once
+	unpin := func() {
+		once.Do(func() {
+			for _, seg := range pinned {
+				seg.unpin()
+			}
+		})
+	}
+	return infos, unpin, nil
+}
+
+// ReadSegmentChunk reads up to len(buf) bytes from aux spill segment filename
+// at byte offset off through the store's sys.FileStore.
+func (s *auxSpillStore) ReadSegmentChunk(filename string, off int64, buf []byte) (int, error) {
+	if _, _, ok := parseAuxSpillSegName(filename); !ok {
+		return 0, fmt.Errorf("%w: invalid aux segment filename %q", ErrCorruptAuxSpill, filename)
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("%w: negative offset %d", ErrCorruptAuxSpill, off)
+	}
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return 0, ErrAuxSpillClosed
+	}
+	var match *auxSpillSegment
+	for _, seg := range s.idemSegs {
+		if seg.name == filename {
+			match = seg
+			break
+		}
+	}
+	if match == nil {
+		for _, seg := range s.claimSegs {
+			if seg.name == filename {
+				match = seg
+				break
+			}
+		}
+	}
+	if match != nil {
+		match.readers.Add(1)
+		s.opWG.Add(1)
+	}
+	s.mu.RUnlock()
+
+	if match != nil {
+		defer s.opWG.Done()
+		defer match.unpin()
+		return match.file.Pread(buf, off)
+	}
+
+	// Fallback if the segment was rotated out of active lists while still pinned.
+	f, err := s.fs.Open(filename)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Pread(buf, off)
+}
+
+// Wipe retires and closes all open aux spill segment handles, deletes all
+// aux-*.seg and aux-*.tmp files in the FileStore (preserving non-aux files such
+// as cold blocks), syncs the directory, and resets in-memory segment state.
+func (s *auxSpillStore) Wipe() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrAuxSpillClosed
+	}
+	retired := make([]*auxSpillSegment, 0, len(s.idemSegs)+len(s.claimSegs))
+	for _, seg := range s.idemSegs {
+		seg.retired.Store(true)
+		retired = append(retired, seg)
+	}
+	for _, seg := range s.claimSegs {
+		seg.retired.Store(true)
+		retired = append(retired, seg)
+	}
+	s.idemSegs = nil
+	s.claimSegs = nil
+	s.nextSegID = 1
+	s.idemWatermarkExpMS = 0
+	s.maxClaimToken = 0
+	s.idemGen.Add(1)
+	s.claimGen.Add(1)
+	s.mu.Unlock()
+
+	for _, seg := range retired {
+		if seg.readers.Load() > 0 {
+			<-seg.drained
+		}
+		if seg.file != nil {
+			_ = seg.file.Close()
+			seg.file = nil
+		}
+	}
+
+	names, err := s.fs.List()
+	if err != nil {
+		return fmt.Errorf("statestore/engine: list aux spill dir for wipe: %w", err)
+	}
+	for _, name := range names {
+		_, _, isSeg := parseAuxSpillSegName(name)
+		if !isSeg && !isAuxSpillTmpName(name) {
+			continue
+		}
+		if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("statestore/engine: remove aux spill file %s: %w", name, rmErr)
+		}
+	}
+	return s.fs.SyncDir()
+}
+
+// WriteSegmentFile writes a raw chunk into aux spill segment file filename at
+// byte offset off through the store's sys.FileStore. Call FinalizeSegmentFile
+// after all chunks for filename have been written.
+func (s *auxSpillStore) WriteSegmentFile(filename string, off int64, data []byte) error {
+	if _, _, ok := parseAuxSpillSegName(filename); !ok {
+		return fmt.Errorf("%w: invalid aux segment filename %q", ErrCorruptAuxSpill, filename)
+	}
+	if off < 0 {
+		return fmt.Errorf("%w: negative offset %d", ErrCorruptAuxSpill, off)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrAuxSpillClosed
+	}
+
+	f, err := s.fs.Open(filename)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if len(data) == 0 {
+		return nil
+	}
+	n, err := f.Pwrite(data, off)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return err
+}
+
+// FinalizeSegmentFile durably Fdatasyncs aux spill segment file filename and
+// syncs the directory after chunked transfer completes.
+func (s *auxSpillStore) FinalizeSegmentFile(filename string) error {
+	if _, _, ok := parseAuxSpillSegName(filename); !ok {
+		return fmt.Errorf("%w: invalid aux segment filename %q", ErrCorruptAuxSpill, filename)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrAuxSpillClosed
+	}
+
+	f, err := s.fs.Open(filename)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Fdatasync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return s.fs.SyncDir()
+}
+
+// Reload closes currently loaded aux spill segment handles and reloads all
+// unexpired aux-*.seg files from disk, rebuilding Bloom filters, fence indexes,
+// watermarks, and max claim tokens.
+func (s *auxSpillStore) Reload() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrAuxSpillClosed
+	}
+	oldSegs := make([]*auxSpillSegment, 0, len(s.idemSegs)+len(s.claimSegs))
+	for _, seg := range s.idemSegs {
+		seg.retired.Store(true)
+		oldSegs = append(oldSegs, seg)
+	}
+	for _, seg := range s.claimSegs {
+		seg.retired.Store(true)
+		oldSegs = append(oldSegs, seg)
+	}
+	s.idemSegs = nil
+	s.claimSegs = nil
+	s.mu.Unlock()
+
+	for _, seg := range oldSegs {
+		if seg.readers.Load() > 0 {
+			<-seg.drained
+		}
+		if seg.file != nil {
+			_ = seg.file.Close()
+			seg.file = nil
+		}
+	}
+
+	names, err := s.fs.List()
+	if err != nil {
+		return fmt.Errorf("statestore/engine: list aux spill dir for reload: %w", err)
+	}
+
+	nowMS := s.clock.NowMS()
+	var (
+		newIdemSegs  []*auxSpillSegment
+		newClaimSegs []*auxSpillSegment
+		maxSegID     uint64
+		watermarkMS  int64
+		maxToken     uint64
+		dirDirty     bool
+	)
+	closeNew := func() {
+		for _, seg := range newIdemSegs {
+			if seg.file != nil {
+				_ = seg.file.Close()
+			}
+		}
+		for _, seg := range newClaimSegs {
+			if seg.file != nil {
+				_ = seg.file.Close()
+			}
+		}
+	}
+
+	for _, name := range names {
+		if isAuxSpillTmpName(name) {
+			if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				closeNew()
+				return fmt.Errorf("statestore/engine: remove orphan aux spill tmp %s: %w", name, rmErr)
+			}
+			dirDirty = true
+			continue
+		}
+		kind, segID, ok := parseAuxSpillSegName(name)
+		if !ok {
+			continue
+		}
+		if segID > maxSegID {
+			maxSegID = segID
+		}
+		seg, expired, loadErr := loadAuxSpillSegment(s.fs, name, kind, segID, nowMS)
+		if loadErr != nil {
+			closeNew()
+			return loadErr
+		}
+		if expired {
+			if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				closeNew()
+				return fmt.Errorf("statestore/engine: remove expired aux spill segment %s: %w", name, rmErr)
+			}
+			s.expiredFilesRemoved.Add(1)
+			dirDirty = true
+			continue
+		}
+		if kind == auxSpillKindIdem {
+			newIdemSegs = append(newIdemSegs, seg)
+			if seg.spillWatermarkExpMS > watermarkMS {
+				watermarkMS = seg.spillWatermarkExpMS
+			}
+		} else {
+			newClaimSegs = append(newClaimSegs, seg)
+			if seg.maxToken > maxToken {
+				maxToken = seg.maxToken
+			}
+		}
+	}
+
+	sort.Slice(newIdemSegs, func(i, j int) bool {
+		return newIdemSegs[i].segID > newIdemSegs[j].segID
+	})
+	sort.Slice(newClaimSegs, func(i, j int) bool {
+		return newClaimSegs[i].segID > newClaimSegs[j].segID
+	})
+	if dirDirty {
+		if syncErr := s.fs.SyncDir(); syncErr != nil {
+			closeNew()
+			return fmt.Errorf("statestore/engine: sync aux spill dir on reload: %w", syncErr)
+		}
+	}
+
+	s.mu.Lock()
+	s.idemSegs = newIdemSegs
+	s.claimSegs = newClaimSegs
+	s.nextSegID = maxSegID + 1
+	if s.nextSegID == 0 {
+		s.nextSegID = 1
+	}
+	s.idemWatermarkExpMS = watermarkMS
+	s.maxClaimToken = maxToken
+	s.idemGen.Add(1)
+	s.claimGen.Add(1)
+	s.mu.Unlock()
+	return nil
 }

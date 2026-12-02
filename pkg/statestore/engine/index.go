@@ -86,18 +86,19 @@ type RunIndexEntry struct {
 // Compile-time assertion: RunIndexEntry MUST be exactly 64 bytes (1 cache line).
 var _ [64]byte = [unsafe.Sizeof(RunIndexEntry{})]byte{}
 
-// SlotSyncMeta is a 32-byte, pointer-free off-heap metadata record stored in a
-// parallel anonymous mmap array alongside RunIndexEntry for M2 cold flushing
-// and M3 replication LSN tracking.
+// SlotSyncMeta is a 40-byte, pointer-free off-heap metadata record stored in a
+// parallel anonymous mmap array alongside RunIndexEntry for cold flushing
+// and replication LSN tracking.
 type SlotSyncMeta struct {
 	InFlightLSN       uint64
 	FirstUnflushedLSN uint64
+	LastMutLSN        uint64
 	DeleteLSN         uint64
 	ColdTargetBlock   uint64
 }
 
-// Compile-time assertion: SlotSyncMeta MUST be exactly 32 bytes.
-var _ [32]byte = [unsafe.Sizeof(SlotSyncMeta{})]byte{}
+// Compile-time assertion: SlotSyncMeta MUST be exactly 40 bytes.
+var _ [40]byte = [unsafe.Sizeof(SlotSyncMeta{})]byte{}
 
 // IsLive reports whether e represents an active (non-empty, non-tombstone) run.
 func (e *RunIndexEntry) IsLive() bool {
@@ -108,8 +109,8 @@ func (e *RunIndexEntry) IsLive() bool {
 }
 
 // ReclaimFunc is called when a run's off-heap hot slab chunks are detached and
-// ready to be freed (on Delete or Migrate overwrite). Standalone M1 frees
-// immediately when nil; M3 replication can defer invoking release() until
+// ready to be freed (on Delete or Migrate overwrite). Standalone mode frees
+// immediately when nil; replication can defer invoking release() until
 // Delete.LSN <= committedLSN.
 type ReclaimFunc func(runID ulid.ULID, generation uint32, release func())
 
@@ -120,7 +121,7 @@ type indexSprig struct {
 	buckets          []uint32        // stores slotIdx+1 (0 = empty), backed by mmapRegion
 	tombPrev         []uint32        // intrusive FIFO tombstone prev (slotIdx+1, 0 = nil), backed by mmapRegion
 	tombNext         []uint32        // intrusive FIFO tombstone next (slotIdx+1, 0 = nil), backed by mmapRegion
-	syncMeta         []SlotSyncMeta  // parallel M2/M3 LSN metadata, backed by syncMetaMmap
+	syncMeta         []SlotSyncMeta  // parallel LSN metadata, backed by syncMetaMmap
 	bucketMask       uint32
 	sprigBits        uint
 	bumpSlot         uint32
@@ -141,7 +142,7 @@ var _ [0]byte = [unsafe.Sizeof(indexSprig{}) % 64]byte{}
 // RunIndex is an off-heap mmap-backed primary index partitioned across
 // cache-line-padded lock-striped sprigs. Zero Go heap pointers are held per run.
 type RunIndex struct {
-	// CanReclaimTombstone is an optional M2/M3 hook consulted before recycling
+	// CanReclaimTombstone is an optional hook consulted before recycling
 	// a tombstoned slot (nil = always reclaimable once TTL has elapsed). Must
 	// be configured before concurrent index operations begin.
 	CanReclaimTombstone func(slotIdx uint32, ent *RunIndexEntry) bool
@@ -418,7 +419,7 @@ func (idx *RunIndex) SprigFor(runID ulid.ULID) int {
 	return int(xxhash.Sum64(runID[:]) & idx.sprigMask)
 }
 
-// LoadSyncMeta returns a copy of the off-heap M2/M3 SlotSyncMeta for (sprig,
+// LoadSyncMeta returns a copy of the off-heap SlotSyncMeta for (sprig,
 // slotIdx) while holding the sprig read lock, or (SlotSyncMeta{}, false) if the
 // index is closed or the coordinates are out of bounds. Callers that already
 // hold the sprig lock should use sp.syncMetaAt(slotIdx) instead.
@@ -443,7 +444,7 @@ func (idx *RunIndex) LoadSyncMeta(sprig int, slotIdx uint32) (SlotSyncMeta, bool
 	return sp.syncMeta[slotIdx], true
 }
 
-// WithSyncMeta invokes fn with a pointer to the off-heap M2/M3 SlotSyncMeta for
+// WithSyncMeta invokes fn with a pointer to the off-heap SlotSyncMeta for
 // (sprig, slotIdx) while holding the sprig write lock. The pointer passed to fn
 // MUST NOT be retained after fn returns. Returns false if fn is nil, the index
 // is closed, or the coordinates are out of bounds.

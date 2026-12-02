@@ -1,0 +1,461 @@
+package wal
+
+import (
+	"context"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/sys"
+)
+
+// DefaultDrainBytesPerSec is the default node-wide drain bandwidth cap
+// (200 MiB/s) applied when multiple shards transition to RF=1 auto-sync mode
+// under T_wal > 0 so concurrent drains do not saturate the local NVMe device.
+const DefaultDrainBytesPerSec int64 = 200 << 20
+
+// DrainLimiter is a deterministic token-bucket rate limiter driven by sys.Clock
+// so production nodes and discrete-event simulations pace bulk flushes
+// identically without calling time.Now or time.Sleep directly.
+type DrainLimiter struct {
+	clock sys.Clock
+
+	mu          sync.Mutex
+	bytesPerSec int64
+	burst       float64
+	tokens      float64
+	lastMono    time.Duration
+}
+
+// NewDrainLimiter constructs a DrainLimiter capped at bytesPerSec using clock.
+// If bytesPerSec <= 0, DefaultDrainBytesPerSec is used. If clock is nil,
+// sys.NewRealClock() is used.
+func NewDrainLimiter(bytesPerSec int64, clock sys.Clock) *DrainLimiter {
+	if bytesPerSec <= 0 {
+		bytesPerSec = DefaultDrainBytesPerSec
+	}
+	if clock == nil {
+		clock = sys.NewRealClock()
+	}
+	burst := computeDrainBurst(bytesPerSec)
+	return &DrainLimiter{
+		clock:       clock,
+		bytesPerSec: bytesPerSec,
+		burst:       burst,
+		tokens:      burst,
+		lastMono:    clock.MonoNow(),
+	}
+}
+
+func computeDrainBurst(bytesPerSec int64) float64 {
+	// Allow a short burst (100ms worth of bandwidth, at least 4 MiB) so a
+	// single cold block flush can proceed smoothly while sustained multi-shard
+	// drains converge tightly to bytesPerSec.
+	burst := float64(bytesPerSec) / 10.0
+	const minBurst = float64(4 << 20)
+	if burst < minBurst {
+		burst = minBurst
+	}
+	return burst
+}
+
+// Rate returns the currently configured byte-per-second limit.
+func (l *DrainLimiter) Rate() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.bytesPerSec
+}
+
+// SetRate updates the limiter rate in bytes per second. Non-positive values
+// disable throttling (Wait returns immediately).
+func (l *DrainLimiter) SetRate(bytesPerSec int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock.MonoNow()
+	l.refillLocked(now)
+	l.bytesPerSec = bytesPerSec
+	if bytesPerSec > 0 {
+		l.burst = computeDrainBurst(bytesPerSec)
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+	}
+}
+
+func (l *DrainLimiter) refillLocked(now time.Duration) {
+	if l.bytesPerSec <= 0 {
+		l.lastMono = now
+		return
+	}
+	if now > l.lastMono {
+		elapsedSec := float64(now-l.lastMono) / float64(time.Second)
+		l.tokens += elapsedSec * float64(l.bytesPerSec)
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.lastMono = now
+	}
+}
+
+// Wait reserves bytes from the token bucket, sleeping on the injected sys.Clock
+// when necessary until the reservation is satisfied or ctx is cancelled.
+func (l *DrainLimiter) Wait(ctx context.Context, bytes int64) error {
+	if l == nil || bytes <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	if l.bytesPerSec <= 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	now := l.clock.MonoNow()
+	l.refillLocked(now)
+	l.tokens -= float64(bytes)
+	var waitDur time.Duration
+	if l.tokens < 0 {
+		deficit := -l.tokens
+		waitSec := deficit / float64(l.bytesPerSec)
+		waitDur = time.Duration(waitSec * float64(time.Second))
+		if waitDur <= 0 {
+			waitDur = time.Nanosecond
+		}
+	}
+	l.mu.Unlock()
+
+	if waitDur <= 0 {
+		return nil
+	}
+
+	ch := make(chan struct{})
+	timer := l.clock.AfterFunc(waitDur, func() {
+		close(ch)
+	})
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	}
+}
+
+type shardCoordState struct {
+	registered    bool
+	checkpointLSN uint64
+	pins          map[uint64]uint64 // pinID -> fromLSN
+}
+
+// NodeWALCoordinator coordinates one shared per-node WAL (opened with
+// WithPerShardLSN(true)) across many shard engines on a single host.
+//
+// It aggregates per-shard checkpoint LSNs and catchup/rejoin pins so sealed
+// segments are reclaimed only when every shard present in a segment has made
+// its records durable elsewhere and no active pin requires them. Any shard
+// present in a segment span that is neither registered nor explicitly forgotten
+// keeps that segment pinned so unmounted shards are never truncated.
+type NodeWALCoordinator struct {
+	wal   *WAL
+	clock sys.Clock
+	drain *DrainLimiter
+
+	reclaimMu sync.Mutex // serializes Reclaim passes
+
+	mu             sync.RWMutex
+	nextPinID      uint64
+	shards         map[uint32]*shardCoordState
+	resetGen       map[uint32]uint64
+	forgotten      map[uint32]struct{}
+	autoSyncShards map[uint32]struct{}
+}
+
+// NewNodeWALCoordinator creates a coordinator around shared WAL w.
+func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
+	if clock == nil {
+		if w != nil && w.clock != nil {
+			clock = w.clock
+		} else {
+			clock = sys.NewRealClock()
+		}
+	}
+	return &NodeWALCoordinator{
+		wal:            w,
+		clock:          clock,
+		drain:          NewDrainLimiter(DefaultDrainBytesPerSec, clock),
+		shards:         make(map[uint32]*shardCoordState),
+		resetGen:       make(map[uint32]uint64),
+		forgotten:      make(map[uint32]struct{}),
+		autoSyncShards: make(map[uint32]struct{}),
+	}
+}
+
+// WAL returns the underlying shared *WAL.
+func (c *NodeWALCoordinator) WAL() *WAL {
+	return c.wal
+}
+
+// DrainLimiter returns the node-wide drain bandwidth limiter.
+func (c *NodeWALCoordinator) DrainLimiter() *DrainLimiter {
+	return c.drain
+}
+
+// SetDrainRate updates the node-wide drain limiter rate in bytes per second.
+func (c *NodeWALCoordinator) SetDrainRate(bytesPerSec int64) {
+	c.drain.SetRate(bytesPerSec)
+}
+
+func (c *NodeWALCoordinator) getOrCreateShardLocked(shardID uint32) *shardCoordState {
+	st, ok := c.shards[shardID]
+	if !ok {
+		st = &shardCoordState{}
+		c.shards[shardID] = st
+	}
+	return st
+}
+
+// RegisterShard registers shardID as actively mounted on this node.
+func (c *NodeWALCoordinator) RegisterShard(shardID uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetGen[shardID]++
+	delete(c.forgotten, shardID)
+	st := c.getOrCreateShardLocked(shardID)
+	st.registered = true
+}
+
+// UnregisterShard marks shardID as no longer mounted on this node. Unless
+// ForgetShard is also called, any retained WAL segments containing spans for
+// shardID remain pinned so unmounted shard history is never truncated.
+func (c *NodeWALCoordinator) UnregisterShard(shardID uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetGen[shardID]++
+	delete(c.autoSyncShards, shardID)
+	if st, ok := c.shards[shardID]; ok {
+		st.registered = false
+		if len(st.pins) == 0 {
+			delete(c.shards, shardID)
+		}
+	}
+}
+
+// ForgetShard explicitly marks shardID as decommissioned so its spans in older
+// sealed WAL segments no longer block segment reclamation. Calling
+// RegisterShard later clears the forgotten marker.
+func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetGen[shardID]++
+	delete(c.autoSyncShards, shardID)
+	delete(c.shards, shardID)
+	c.forgotten[shardID] = struct{}{}
+}
+
+// UpdateCheckpoint records shardID's lowest unflushed WAL LSN (or durableLSN+1
+// when fully flushed). Only advances the checkpoint; use ResetShardCheckpoint
+// when a shard resets its baseline.
+func (c *NodeWALCoordinator) UpdateCheckpoint(shardID uint32, checkpointLSN uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.getOrCreateShardLocked(shardID)
+	if checkpointLSN > st.checkpointLSN {
+		st.checkpointLSN = checkpointLSN
+	}
+}
+
+// ResetShardCheckpoint sets shardID's checkpoint LSN directly (allowing it to
+// decrease after a cold snapshot install or deposition reset).
+func (c *NodeWALCoordinator) ResetShardCheckpoint(shardID uint32, checkpointLSN uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetGen[shardID]++
+	st := c.getOrCreateShardLocked(shardID)
+	st.checkpointLSN = checkpointLSN
+}
+
+// PinShard pins WAL retention for shardID starting at fromLSN until the
+// returned idempotent unpin function is called. Multiple concurrent pins on the
+// same shard retain the minimum fromLSN across all active pins.
+func (c *NodeWALCoordinator) PinShard(shardID uint32, fromLSN uint64) (unpin func()) {
+	c.mu.Lock()
+	c.nextPinID++
+	pinID := c.nextPinID
+	st := c.getOrCreateShardLocked(shardID)
+	if st.pins == nil {
+		st.pins = make(map[uint64]uint64)
+	}
+	st.pins[pinID] = fromLSN
+	c.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if s, ok := c.shards[shardID]; ok {
+				delete(s.pins, pinID)
+				if !s.registered && len(s.pins) == 0 {
+					delete(c.shards, shardID)
+				}
+			}
+			c.mu.Unlock()
+		})
+	}
+}
+
+// EffectiveSafeLSN returns the effective reclaimable LSN floor for shardID
+// (min(checkpointLSN, minPinLSN)) and whether shardID is registered.
+func (c *NodeWALCoordinator) EffectiveSafeLSN(shardID uint32) (uint64, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	st, ok := c.shards[shardID]
+	if !ok || !st.registered {
+		return 0, false
+	}
+	return effectiveSafeLSNLocked(st), true
+}
+
+func effectiveSafeLSNLocked(st *shardCoordState) uint64 {
+	safe := st.checkpointLSN
+	for _, pinLSN := range st.pins {
+		if pinLSN < safe {
+			safe = pinLSN
+		}
+	}
+	return safe
+}
+
+// Reclaim computes each registered shard's effective safe LSN
+// (min(checkpointLSN, minPinLSN)), persists wal.ckpt via WAL.WriteCheckpoints,
+// and reclaims eligible sealed segments while retaining keepReplayBytes.
+//
+// Any shard present in a sealed segment's ShardSpan that is neither registered
+// nor forgotten via ForgetShard keeps that segment pinned. Concurrent shard
+// lifecycle changes (RegisterShard, UnregisterShard, ForgetShard,
+// ResetShardCheckpoint) or newly acquired pins are re-checked live so a stale
+// snapshot never deletes segments for a concurrently re-mounted or reset shard.
+func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
+	c.reclaimMu.Lock()
+	defer c.reclaimMu.Unlock()
+
+	type shardSnap struct {
+		safe uint64
+		gen  uint64
+	}
+
+	c.mu.RLock()
+	snaps := make(map[uint32]shardSnap, len(c.shards))
+	for sid, st := range c.shards {
+		if !st.registered {
+			continue
+		}
+		snaps[sid] = shardSnap{
+			safe: effectiveSafeLSNLocked(st),
+			gen:  c.resetGen[sid],
+		}
+	}
+	forgottenGens := make(map[uint32]uint64, len(c.forgotten))
+	for sid := range c.forgotten {
+		forgottenGens[sid] = c.resetGen[sid]
+	}
+	c.mu.RUnlock()
+
+	c.mu.RLock()
+	ckptsToWrite := make(map[uint32]uint64, len(snaps))
+	for sid, sn := range snaps {
+		if c.resetGen[sid] != sn.gen {
+			continue
+		}
+		st, ok := c.shards[sid]
+		if !ok || !st.registered {
+			continue
+		}
+		safe := min(sn.safe, effectiveSafeLSNLocked(st))
+		if safe > 0 {
+			ckptsToWrite[sid] = safe
+		}
+	}
+	c.mu.RUnlock()
+
+	if len(ckptsToWrite) > 0 {
+		if err := c.wal.WriteCheckpoints(ckptsToWrite); err != nil {
+			return 0, err
+		}
+	}
+
+	return c.wal.Reclaim(func(shardID uint32) uint64 {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+
+		if _, isForgotten := c.forgotten[shardID]; isForgotten {
+			if snapGen, wasForgotten := forgottenGens[shardID]; wasForgotten && c.resetGen[shardID] == snapGen {
+				return math.MaxUint64
+			}
+			// Lifecycle changed after snapshot; keep pinned for this pass.
+			return 0
+		}
+
+		st, ok := c.shards[shardID]
+		if !ok || !st.registered {
+			// Unregistered (unmounted) shard: never truncate its WAL segments.
+			return 0
+		}
+
+		sn, hadSnap := snaps[shardID]
+		if !hadSnap || c.resetGen[shardID] != sn.gen {
+			// Shard was concurrently registered, re-registered, or reset; keep
+			// pinned rather than trusting a stale pre-change snapshot.
+			return 0
+		}
+		return min(sn.safe, effectiveSafeLSNLocked(st))
+	}, keepReplayBytes)
+}
+
+// SetShardAutoSync marks or clears shardID as operating in RF=1 degraded
+// auto-sync mode where writes force immediate group-commit Fdatasync.
+func (c *NodeWALCoordinator) SetShardAutoSync(shardID uint32, enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if enabled {
+		c.autoSyncShards[shardID] = struct{}{}
+	} else {
+		delete(c.autoSyncShards, shardID)
+	}
+}
+
+// IsAutoSync reports whether shardID is currently in RF=1 auto-sync mode.
+func (c *NodeWALCoordinator) IsAutoSync(shardID uint32) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.autoSyncShards[shardID]
+	return ok
+}
+
+// AutoSyncCount returns the number of shards currently in RF=1 auto-sync mode.
+func (c *NodeWALCoordinator) AutoSyncCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.autoSyncShards)
+}
+
+// EffectiveWALDelay returns 0 when shardID is in auto-sync mode, or the
+// underlying WAL's configured T_wal delay otherwise.
+func (c *NodeWALCoordinator) EffectiveWALDelay(shardID uint32) time.Duration {
+	if c.IsAutoSync(shardID) {
+		return 0
+	}
+	if c.wal == nil {
+		return 0
+	}
+	return c.wal.WALDelay()
+}
+
+// Close closes the underlying shared *WAL.
+func (c *NodeWALCoordinator) Close() error {
+	if c.wal == nil {
+		return nil
+	}
+	return c.wal.Close()
+}

@@ -1534,6 +1534,52 @@ func TestAuxSpillIdemWatermarkPreservedAcrossCompactionAndReopen(t *testing.T) {
 	}
 }
 
+func TestAuxSpillLookupClaimIgnoresStaleReleaseToken(t *testing.T) {
+	rng := sim.NewRand(9601)
+	baseMS := int64(1_700_000_000_000)
+	expMS := baseMS + 3_600_000
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	store, err := openAuxSpillStore(sim.NewSimFS(rng), clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	k1 := makeRandomDigest(rng)
+	k2 := makeRandomDigest(rng)
+
+	// Seg 1: older live claims with token 10.
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: k1, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+		{Key: k2, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims seg 1: %v", err)
+	}
+	// Seg 2: newer live claim on k1 with higher token 20.
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: k1, Token: 20, ExpiresAtMS: expMS + 1000, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims seg 2: %v", err)
+	}
+	// Seg 3: stale release override for older token 10 on both k1 and k2.
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: k1, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+		{Key: k2, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+	}); err != nil {
+		t.Fatalf("SpillClaims seg 3: %v", err)
+	}
+
+	// k1's newer token 20 MUST remain active despite the newer stale release for token 10.
+	got1, found1, err := store.LookupClaim(k1, baseMS)
+	if err != nil || !found1 || got1.Token != 20 {
+		t.Fatalf("LookupClaim(k1) = (%+v, %v, %v), want active Token=20", got1, found1, err)
+	}
+	// k2 only had token 10, so the release for token 10 MUST cancel it.
+	if got2, found2, err := store.LookupClaim(k2, baseMS); err != nil || found2 {
+		t.Fatalf("LookupClaim(k2) = (%+v, %v, %v), want not found", got2, found2, err)
+	}
+}
+
 // BenchmarkAuxSpillMayContainParallel probes 28 live idem segments from
 // GOMAXPROCS goroutines with keys that are not in the store.  this is the
 // check Create runs under an idempotency stripe lock.

@@ -58,7 +58,7 @@ const (
 	// Bytes [8:] are poison-filled when PoisonOnFree is enabled.
 	freeChunkMagic uint32 = 0xF2EEB10C
 
-	// Two-level sharded per-class local cache geometry (Plan §3.2).
+	// Two-level sharded per-class local cache geometry.
 	// Classes 0..3 (4 KB, 16 KB, 64 KB, 256 KB) use 16 cache-line-padded local
 	// caches refilling/spilling in batches of up to 32 chunks to the central
 	// classPool.

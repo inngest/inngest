@@ -217,8 +217,8 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 }
 
 func TestRunIndexSlotSyncMetaSizeAndLifecycle(t *testing.T) {
-	if sz := unsafe.Sizeof(SlotSyncMeta{}); sz != 32 {
-		t.Fatalf("unsafe.Sizeof(SlotSyncMeta{}) = %d, want 32", sz)
+	if sz := unsafe.Sizeof(SlotSyncMeta{}); sz != 40 {
+		t.Fatalf("unsafe.Sizeof(SlotSyncMeta{}) = %d, want 40", sz)
 	}
 
 	idx, err := NewRunIndex(16, 2, 60)
@@ -251,12 +251,13 @@ func TestRunIndexSlotSyncMetaSizeAndLifecycle(t *testing.T) {
 	sm := sp.syncMetaAt(slot)
 	sm.InFlightLSN = 101
 	sm.FirstUnflushedLSN = 42
+	sm.LastMutLSN = 99
 	sm.DeleteLSN = 0
 	sm.ColdTargetBlock = 7
 	sp.mu.Unlock()
 
 	got, ok := idx.LoadSyncMeta(sprigIdx, slot)
-	if !ok || got.InFlightLSN != 101 || got.FirstUnflushedLSN != 42 || got.ColdTargetBlock != 7 {
+	if !ok || got.InFlightLSN != 101 || got.FirstUnflushedLSN != 42 || got.LastMutLSN != 99 || got.ColdTargetBlock != 7 {
 		t.Fatalf("LoadSyncMeta(%d, %d) = (%+v, %v)", sprigIdx, slot, got, ok)
 	}
 	if !idx.WithSyncMeta(sprigIdx, slot, func(m *SlotSyncMeta) {

@@ -1,0 +1,678 @@
+package tcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Handler processes an inbound RPC request and returns the response message ID
+// and payload (or an error that is sent back to the caller as a RemoteError).
+type Handler func(ctx context.Context, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, err error)
+
+// Config configures a Transport instance. Zero values use safe defaults.
+type Config struct {
+	ControlStreamsPerNode     int
+	BulkStreamsPerNode        int
+	DialTimeout               time.Duration
+	ReadTimeout               time.Duration
+	WriteTimeout              time.Duration
+	MaxSmallFrameBytes        int
+	MaxBulkFrameBytes         int
+	BulkChunkThreshold        int
+	BulkChunkSize             int
+	TLSConfig                 *tls.Config
+	ServerTLSConfig           *tls.Config
+	ClientTLSConfig           *tls.Config
+	AuthToken                 string
+	MaxConcurrentHandlers     int
+	MaxConcurrentBulkHandlers int
+}
+
+func (c Config) withDefaults() Config {
+	if c.ControlStreamsPerNode <= 0 {
+		c.ControlStreamsPerNode = DefaultControlStreamsPerNode
+	}
+	if c.BulkStreamsPerNode <= 0 {
+		c.BulkStreamsPerNode = DefaultBulkStreamsPerNode
+	}
+	if c.DialTimeout <= 0 {
+		c.DialTimeout = defaultDialTimeout
+	}
+	if c.ReadTimeout <= 0 {
+		c.ReadTimeout = defaultReadTimeout
+	}
+	if c.WriteTimeout <= 0 {
+		c.WriteTimeout = defaultWriteTimeout
+	}
+	if c.MaxSmallFrameBytes <= 0 {
+		c.MaxSmallFrameBytes = MaxSmallFrameBytes
+	}
+	if c.MaxBulkFrameBytes <= 0 {
+		c.MaxBulkFrameBytes = MaxBulkFrameBytes
+	}
+	if c.BulkChunkThreshold <= 0 {
+		c.BulkChunkThreshold = BulkChunkThreshold
+	}
+	if c.BulkChunkSize <= 0 {
+		c.BulkChunkSize = BulkChunkSize
+	}
+	if c.MaxConcurrentHandlers <= 0 {
+		c.MaxConcurrentHandlers = defaultMaxConcurrentHandlers
+	}
+	if c.MaxConcurrentBulkHandlers <= 0 {
+		c.MaxConcurrentBulkHandlers = min(c.MaxConcurrentHandlers, defaultMaxConcurrentBulkHandlers)
+	}
+	return c
+}
+
+// Stats reports cumulative counters and live stream counts for a Transport.
+type Stats struct {
+	ControlRequests uint64
+	BulkRequests    uint64
+	ChunksSent      uint64
+	ChunksRecv      uint64
+	BytesSent       uint64
+	BytesRecv       uint64
+	ActiveStreams   int64
+	Errors          uint64
+}
+
+type dialAttempt struct {
+	done   chan struct{}
+	cs     *clientStream
+	err    error
+	ctxErr bool
+}
+
+type streamSlot struct {
+	mu      sync.Mutex
+	stream  atomic.Pointer[clientStream]
+	dialing *dialAttempt
+}
+
+type peerPool struct {
+	control []streamSlot
+	bulk    []streamSlot
+	ctrlIdx atomic.Uint64
+	bulkIdx atomic.Uint64
+
+	failMu        sync.Mutex
+	cooldownUntil time.Time
+	lastDialErr   error
+}
+
+func newPeerPool(controlStreams, bulkStreams int) *peerPool {
+	return &peerPool{
+		control: make([]streamSlot, controlStreams),
+		bulk:    make([]streamSlot, bulkStreams),
+	}
+}
+
+func (p *peerPool) recordDialFailure(err error) {
+	p.failMu.Lock()
+	p.cooldownUntil = time.Now().Add(dialFailureCooldown)
+	p.lastDialErr = err
+	p.failMu.Unlock()
+}
+
+func (p *peerPool) clearDialFailure() {
+	p.failMu.Lock()
+	p.cooldownUntil = time.Time{}
+	p.lastDialErr = nil
+	p.failMu.Unlock()
+}
+
+func (p *peerPool) checkDialCooldown() error {
+	p.failMu.Lock()
+	var err error
+	if !p.cooldownUntil.IsZero() && time.Now().Before(p.cooldownUntil) {
+		err = p.lastDialErr
+	}
+	p.failMu.Unlock()
+	return err
+}
+
+// Transport manages a dual-lane TCP server listener and per-peer client stream
+// pools for control and bulk traffic.
+type Transport struct {
+	cfg               Config
+	serverTLSCfg      *tls.Config
+	clientTLSCfg      *tls.Config
+	hasAuth           bool
+	authDigest        [sha256.Size]byte
+	controlHandlerSem chan struct{}
+	bulkHandlerSem    chan struct{}
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	closed     atomic.Bool
+	closeOnce  sync.Once
+
+	stats transportStats
+
+	peersMu sync.RWMutex
+	peers   map[string]*peerPool
+
+	srvMu             sync.Mutex
+	ln                net.Listener
+	lnDone            chan struct{}
+	preHandshakeConns map[net.Conn]struct{}
+	srvStreams        map[*serverStream]struct{}
+
+	wg sync.WaitGroup
+}
+
+// New creates a new dual-lane TCP Transport with defaults applied to zero
+// fields of cfg.
+func New(cfg Config) *Transport {
+	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithCancel(context.Background())
+	serverTLS := cfg.ServerTLSConfig
+	if serverTLS == nil {
+		serverTLS = cfg.TLSConfig
+	}
+	clientTLS := cfg.ClientTLSConfig
+	if clientTLS == nil {
+		clientTLS = cfg.TLSConfig
+	}
+	t := &Transport{
+		cfg:               cfg,
+		serverTLSCfg:      CloneTLSConfig(serverTLS),
+		clientTLSCfg:      CloneTLSConfig(clientTLS),
+		controlHandlerSem: make(chan struct{}, cfg.MaxConcurrentHandlers),
+		bulkHandlerSem:    make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
+		baseCtx:           ctx,
+		baseCancel:        cancel,
+		peers:             make(map[string]*peerPool),
+		preHandshakeConns: make(map[net.Conn]struct{}),
+		srvStreams:        make(map[*serverStream]struct{}),
+	}
+	if cfg.AuthToken != "" {
+		t.hasAuth = true
+		t.authDigest = sha256.Sum256([]byte(cfg.AuthToken))
+	}
+	return t
+}
+
+// Listen binds a TCP listener on addr, accepts incoming control and bulk
+// streams, performs optional TLS and auth handshakes, and dispatches requests
+// concurrently to handler.
+func (t *Transport) Listen(addr string, handler Handler) (string, error) {
+	if handler == nil {
+		return "", errors.New("tcp: handler must not be nil")
+	}
+	if t.closed.Load() {
+		return "", ErrClosed
+	}
+
+	t.srvMu.Lock()
+	defer t.srvMu.Unlock()
+	if t.closed.Load() {
+		return "", ErrClosed
+	}
+	if t.ln != nil {
+		return "", errors.New("tcp: transport is already listening")
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return "", err
+	}
+	t.ln = ln
+	t.lnDone = make(chan struct{})
+
+	go t.acceptLoop(ln, handler)
+	return ln.Addr().String(), nil
+}
+
+func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
+	defer close(t.lnDone)
+	for {
+		conn, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			if t.closed.Load() {
+				return
+			}
+			t.stats.errors.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		t.wg.Add(1)
+		go func(c net.Conn) {
+			defer t.wg.Done()
+			t.handleAcceptedConn(c, handler)
+		}(conn)
+	}
+}
+
+func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
+	tuneTCPConn(conn, defaultKeepAlivePeriod)
+
+	t.srvMu.Lock()
+	if t.closed.Load() {
+		t.srvMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	t.preHandshakeConns[conn] = struct{}{}
+	t.srvMu.Unlock()
+
+	promoted := false
+	defer func() {
+		if !promoted {
+			t.srvMu.Lock()
+			delete(t.preHandshakeConns, conn)
+			t.srvMu.Unlock()
+		}
+	}()
+
+	handshakeTimeout := defaultAuthTimeout
+	if t.cfg.DialTimeout > 0 && t.cfg.DialTimeout < handshakeTimeout {
+		handshakeTimeout = t.cfg.DialTimeout
+	}
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+
+	out := conn
+	if t.serverTLSCfg != nil {
+		tc := tls.Server(conn, t.serverTLSCfg)
+		if err := tc.HandshakeContext(t.baseCtx); err != nil {
+			if !t.closed.Load() {
+				t.stats.errors.Add(1)
+			}
+			_ = conn.Close()
+			return
+		}
+		out = tc
+	}
+
+	lane, err := serverHandshake(out, t.hasAuth, t.authDigest)
+	if err != nil {
+		if !t.closed.Load() {
+			t.stats.errors.Add(1)
+		}
+		_ = out.Close()
+		return
+	}
+	_ = out.SetDeadline(time.Time{})
+
+	t.srvMu.Lock()
+	delete(t.preHandshakeConns, conn)
+	promoted = true
+	if t.closed.Load() {
+		t.srvMu.Unlock()
+		_ = out.Close()
+		return
+	}
+	handlerSem := t.controlHandlerSem
+	if lane == laneBulk {
+		handlerSem = t.bulkHandlerSem
+	}
+	ss := newServerStream(
+		out,
+		lane,
+		t.cfg,
+		&t.stats,
+		handler,
+		handlerSem,
+		t.removeServerStream,
+		&t.wg,
+	)
+	t.srvStreams[ss] = struct{}{}
+	t.srvMu.Unlock()
+}
+
+func (t *Transport) removeServerStream(ss *serverStream) {
+	t.srvMu.Lock()
+	delete(t.srvStreams, ss)
+	t.srvMu.Unlock()
+}
+
+// Call sends an RPC request to addr, automatically selecting the control lane
+// when len(payload) <= MaxSmallFrameBytes and the bulk lane otherwise.
+func (t *Transport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if t.closed.Load() {
+		return 0, nil, ErrClosed
+	}
+	if len(payload) > t.cfg.MaxBulkFrameBytes {
+		return 0, nil, ErrFrameTooLarge
+	}
+	lane := laneControl
+	if len(payload) > t.cfg.MaxSmallFrameBytes {
+		lane = laneBulk
+		t.stats.bulkRequests.Add(1)
+	} else {
+		t.stats.controlRequests.Add(1)
+	}
+	return t.callLane(ctx, addr, lane, msgID, payload)
+}
+
+// CallBulk sends an RPC request explicitly over the bulk lane so large
+// requests and large responses never share or head-of-line block control streams.
+func (t *Transport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if t.closed.Load() {
+		return 0, nil, ErrClosed
+	}
+	if len(payload) > t.cfg.MaxBulkFrameBytes {
+		return 0, nil, ErrFrameTooLarge
+	}
+	t.stats.bulkRequests.Add(1)
+	return t.callLane(ctx, addr, laneBulk, msgID, payload)
+}
+
+func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID uint8, payload []byte) (uint8, []byte, error) {
+	pool, err := t.getOrCreatePool(addr)
+	if err != nil {
+		return 0, nil, err
+	}
+	var slot *streamSlot
+	if lane == laneControl {
+		idx := (pool.ctrlIdx.Add(1) - 1) % uint64(len(pool.control))
+		slot = &pool.control[idx]
+	} else {
+		idx := (pool.bulkIdx.Add(1) - 1) % uint64(len(pool.bulk))
+		slot = &pool.bulk[idx]
+	}
+
+	// Retry once only if the pooled stream was already closed before any bytes
+	// of this request were queued on it.
+	for attempt := 0; attempt < 2; attempt++ {
+		cs, err := t.acquireStream(ctx, addr, lane, slot, pool)
+		if err != nil {
+			return 0, nil, err
+		}
+		respMsgID, respPayload, sentAny, err := cs.call(ctx, msgID, payload)
+		if err == nil {
+			return respMsgID, respPayload, nil
+		}
+		if sentAny || attempt == 1 || ctx.Err() != nil || t.closed.Load() {
+			return 0, nil, err
+		}
+	}
+	return 0, nil, ErrStreamBroken
+}
+
+func (t *Transport) getOrCreatePool(addr string) (*peerPool, error) {
+	t.peersMu.RLock()
+	pool := t.peers[addr]
+	t.peersMu.RUnlock()
+	if pool != nil {
+		return pool, nil
+	}
+
+	t.peersMu.Lock()
+	defer t.peersMu.Unlock()
+	if t.closed.Load() {
+		return nil, ErrClosed
+	}
+	if pool = t.peers[addr]; pool != nil {
+		return pool, nil
+	}
+	pool = newPeerPool(t.cfg.ControlStreamsPerNode, t.cfg.BulkStreamsPerNode)
+	t.peers[addr] = pool
+	return pool, nil
+}
+
+func (t *Transport) acquireStream(ctx context.Context, addr string, lane uint8, slot *streamSlot, pool *peerPool) (*clientStream, error) {
+	if cs := slot.stream.Load(); cs != nil && !cs.isFailed() {
+		return cs, nil
+	}
+
+	for {
+		if t.closed.Load() {
+			return nil, ErrClosed
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cs := slot.stream.Load(); cs != nil && !cs.isFailed() {
+			return cs, nil
+		}
+
+		slot.mu.Lock()
+		if t.closed.Load() {
+			slot.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if cs := slot.stream.Load(); cs != nil && !cs.isFailed() {
+			slot.mu.Unlock()
+			return cs, nil
+		}
+		if attempt := slot.dialing; attempt != nil {
+			slot.mu.Unlock()
+			select {
+			case <-attempt.done:
+				if attempt.err == nil && attempt.cs != nil && !attempt.cs.isFailed() {
+					return attempt.cs, nil
+				}
+				if t.closed.Load() {
+					return nil, ErrClosed
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if attempt.err != nil {
+					if attempt.ctxErr {
+						continue
+					}
+					return nil, attempt.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-t.baseCtx.Done():
+				return nil, ErrClosed
+			}
+		}
+
+		if err := pool.checkDialCooldown(); err != nil {
+			slot.mu.Unlock()
+			return nil, err
+		}
+
+		attempt := &dialAttempt{done: make(chan struct{})}
+		slot.dialing = attempt
+		slot.mu.Unlock()
+
+		conn, err := t.dialStream(ctx, addr, lane)
+		leaderCtxErr := ctx.Err() != nil
+
+		if err != nil {
+			if !leaderCtxErr && !t.closed.Load() {
+				pool.recordDialFailure(err)
+			}
+			slot.mu.Lock()
+			attempt.err = err
+			attempt.ctxErr = leaderCtxErr
+			slot.dialing = nil
+			close(attempt.done)
+			slot.mu.Unlock()
+			return nil, err
+		}
+
+		slot.mu.Lock()
+		if t.closed.Load() {
+			attempt.err = ErrClosed
+			slot.dialing = nil
+			close(attempt.done)
+			slot.mu.Unlock()
+			_ = conn.Close()
+			return nil, ErrClosed
+		}
+
+		cs := newClientStream(conn, lane, t.cfg, &t.stats, &t.wg)
+		slot.stream.Store(cs)
+		attempt.cs = cs
+		slot.dialing = nil
+		close(attempt.done)
+		slot.mu.Unlock()
+
+		pool.clearDialFailure()
+		return cs, nil
+	}
+}
+
+func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (net.Conn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	stopBase := context.AfterFunc(t.baseCtx, cancel)
+	defer func() {
+		stopBase()
+		cancel()
+	}()
+
+	d := net.Dialer{
+		Timeout:   t.cfg.DialTimeout,
+		KeepAlive: defaultKeepAlivePeriod,
+	}
+
+	var (
+		conn net.Conn
+		err  error
+	)
+	if t.clientTLSCfg != nil {
+		td := tls.Dialer{
+			NetDialer: &d,
+			Config:    t.clientTLSCfg,
+		}
+		conn, err = td.DialContext(dialCtx, "tcp", addr)
+	} else {
+		conn, err = d.DialContext(dialCtx, "tcp", addr)
+	}
+	if err != nil {
+		if t.closed.Load() {
+			return nil, ErrClosed
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		t.stats.errors.Add(1)
+		return nil, err
+	}
+
+	if tc, ok := conn.(*tls.Conn); ok {
+		tuneTCPConn(tc.NetConn(), defaultKeepAlivePeriod)
+	} else {
+		tuneTCPConn(conn, defaultKeepAlivePeriod)
+	}
+
+	if err := clientHandshake(dialCtx, conn, lane, t.cfg.AuthToken, t.cfg.DialTimeout); err != nil {
+		_ = conn.Close()
+		if t.closed.Load() {
+			return nil, ErrClosed
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		t.stats.errors.Add(1)
+		return nil, err
+	}
+	if t.closed.Load() {
+		_ = conn.Close()
+		return nil, ErrClosed
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
+	return conn, nil
+}
+
+// Stats returns a snapshot of transport counters.
+func (t *Transport) Stats() Stats {
+	return Stats{
+		ControlRequests: t.stats.controlRequests.Load(),
+		BulkRequests:    t.stats.bulkRequests.Load(),
+		ChunksSent:      t.stats.chunksSent.Load(),
+		ChunksRecv:      t.stats.chunksRecv.Load(),
+		BytesSent:       t.stats.bytesSent.Load(),
+		BytesRecv:       t.stats.bytesRecv.Load(),
+		ActiveStreams:   t.stats.activeStreams.Load(),
+		Errors:          t.stats.errors.Load(),
+	}
+}
+
+// Close shuts down the listener, closes all pooled client streams and active
+// server connections, and waits for all background goroutines to exit.
+func (t *Transport) Close() error {
+	var closeErr error
+	t.closeOnce.Do(func() {
+		t.closed.Store(true)
+		t.baseCancel()
+
+		// Close listener first and wait for acceptLoop so no new connections
+		// can add to t.wg after this point.
+		t.srvMu.Lock()
+		ln := t.ln
+		lnDone := t.lnDone
+		t.srvMu.Unlock()
+
+		if ln != nil {
+			closeErr = ln.Close()
+			<-lnDone
+		}
+
+		// Close all pooled client streams.
+		t.peersMu.Lock()
+		pools := make([]*peerPool, 0, len(t.peers))
+		for _, p := range t.peers {
+			pools = append(pools, p)
+		}
+		t.peers = make(map[string]*peerPool)
+		t.peersMu.Unlock()
+
+		for _, p := range pools {
+			for i := range p.control {
+				p.control[i].mu.Lock()
+				cs := p.control[i].stream.Swap(nil)
+				p.control[i].mu.Unlock()
+				if cs != nil {
+					cs.fail(ErrClosed)
+				}
+			}
+			for i := range p.bulk {
+				p.bulk[i].mu.Lock()
+				cs := p.bulk[i].stream.Swap(nil)
+				p.bulk[i].mu.Unlock()
+				if cs != nil {
+					cs.fail(ErrClosed)
+				}
+			}
+		}
+
+		// Close all pre-handshake accepted sockets and active server streams.
+		t.srvMu.Lock()
+		preConns := make([]net.Conn, 0, len(t.preHandshakeConns))
+		for c := range t.preHandshakeConns {
+			preConns = append(preConns, c)
+		}
+		t.preHandshakeConns = make(map[net.Conn]struct{})
+
+		streams := make([]*serverStream, 0, len(t.srvStreams))
+		for ss := range t.srvStreams {
+			streams = append(streams, ss)
+		}
+		t.srvMu.Unlock()
+
+		for _, c := range preConns {
+			_ = c.Close()
+		}
+		for _, ss := range streams {
+			ss.closeStream()
+		}
+
+		t.wg.Wait()
+	})
+	return closeErr
+}

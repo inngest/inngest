@@ -1030,23 +1030,28 @@ func (s *idemStore) isRunDeleted(runID ulid.ULID, nowMS int64) bool {
 }
 
 func (s *idemStore) lookup(accountID uuid.UUID, key string, nowMS int64) *statev2.IdempotencyEntry {
+	ent, _ := s.lookupWithLSN(accountID, key, nowMS)
+	return ent
+}
+
+func (s *idemStore) lookupWithLSN(accountID uuid.UUID, key string, nowMS int64) (*statev2.IdempotencyEntry, uint64) {
 	if key == "" || s.closed.Load() {
-		return nil
+		return nil, 0
 	}
 	st, ik := s.lockStripe(accountID, key)
 	defer st.mu.Unlock()
 	if s.closed.Load() || len(st.slots) == 0 {
-		return nil
+		return nil, 0
 	}
 	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
 	ent := st.getActiveLocked(ik, nowMS)
 	if ent == nil {
-		return nil
+		return nil, 0
 	}
 	return &statev2.IdempotencyEntry{
 		RunID:       ent.runID,
 		IsTombstone: ent.isTombstone,
-	}
+	}, ent.walLSN
 }
 
 // seedClaim inserts a live explicit idempotency entry pointing to runID without
@@ -1165,6 +1170,44 @@ func (s *idemStore) collectTombstonesBeforeLSN(cutoffLSN uint64, nowMS int64) []
 	return out
 }
 
+// collectSnapshotIdemEntries snapshots all unexpired hot idempotency entries
+// (live and tombstoned) whose walLSN is 0 or <= maxLSN (or all unexpired
+// entries when maxLSN == 0) for catchup snapshot persistence to auxSpill.
+func (s *idemStore) collectSnapshotIdemEntries(maxLSN uint64, nowMS int64) []spilledIdemEntry {
+	if s.closed.Load() {
+		return nil
+	}
+	var out []spilledIdemEntry
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		if st.liveCount.Load() == 0 {
+			continue
+		}
+		st.mu.Lock()
+		if len(st.slots) > 0 {
+			st.sweepAllExpiredLocked(nowMS)
+			cur := st.fifoHead
+			for cur != NilSlot {
+				e := &st.slots[cur]
+				if e.occupied && nowMS < e.expiresAtMS && (maxLSN == 0 || e.walLSN == 0 || e.walLSN <= maxLSN) {
+					out = append(out, spilledIdemEntry{
+						Key:         e.keyDigest,
+						RunID:       e.runID,
+						ExpiresAtMS: e.expiresAtMS,
+						IsTombstone: e.isTombstone,
+					})
+				}
+				if e.fifoNext == 0 {
+					break
+				}
+				cur = e.fifoNext - 1
+			}
+		}
+		st.mu.Unlock()
+	}
+	return out
+}
+
 // advanceCheckpointedLSN advances walLSN to newLSN for each tombstoned entry
 // still present in idemStore with an older walLSN.
 func (s *idemStore) advanceCheckpointedLSN(entries []walCheckpointIdem, newLSN uint64) {
@@ -1223,8 +1266,9 @@ type claimEntry struct {
 	occupied        bool     // 52
 	spilling        bool     // 53 (in-flight spill to auxSpillStore; Release defers slot free)
 	released        bool     // 54 (released while spilling/overridePending; spiller must emit IsReleased:true)
-	overridePending bool     // 55 (IsReleased override write in flight; Release defers slot free)
-	_               [8]byte  // 56..64
+	overridePending uint8    // 55 (in-flight IsReleased override writes; Release defers slot free while > 0)
+	everSpilled     bool     // 56 (claim was mirrored to auxSpillStore while remaining hot)
+	_               [7]byte  // 57..64
 }
 
 // Compile-time assertion: claimEntry MUST be exactly 64 bytes (1 cache line).
@@ -1660,11 +1704,14 @@ func (st *claimStripe) tryPutLocked(k claimKey, token uint64, expiresAtMS int64,
 	if existingSlot := st.findSlotLocked(k); existingSlot != NilSlot {
 		st.fifoUnlinkLocked(existingSlot)
 		ent := &st.slots[existingSlot]
+		if ent.spilling {
+			ent.overridePending++
+			ent.spilling = false
+		}
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
-		ent.overridePending = ent.overridePending || ent.spilling
-		ent.spilling = false
 		ent.released = false
+		ent.everSpilled = false
 		st.fifoLinkTailLocked(existingSlot)
 		return ent, nil
 	}
@@ -1746,12 +1793,15 @@ func (s *claimStore) tryClaimWithHooks(
 		}
 		st.fifoUnlinkLocked(existingSlot)
 		ent := &st.slots[existingSlot]
+		if ent.spilling {
+			ent.overridePending++
+			ent.spilling = false
+		}
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
 		ent.walLSN = walLSN
-		ent.overridePending = ent.overridePending || ent.spilling
-		ent.spilling = false
 		ent.released = false
+		ent.everSpilled = false
 		st.fifoLinkTailLocked(existingSlot)
 		st.mu.Unlock()
 		return s.newClaimHandleWithHook(st, ck, token, beforeRelease), nil
@@ -1821,7 +1871,8 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 		ent.expiresAtMS = expiresAtMS
 		ent.spilling = false
 		ent.released = false
-		ent.overridePending = false
+		ent.overridePending = 0
+		ent.everSpilled = false
 		if walLSN > ent.walLSN {
 			ent.walLSN = walLSN
 		}
@@ -1867,6 +1918,44 @@ func (s *claimStore) collectExpiringBeforeLSN(cutoffLSN uint64, nowMS int64) []w
 						KeyDigest:   claimKey(e.keyDigest),
 						Token:       e.token,
 						ExpiresAtMS: e.expiresAtMS,
+					})
+				}
+				if e.fifoNext == 0 {
+					break
+				}
+				cur = e.fifoNext - 1
+			}
+		}
+		st.mu.Unlock()
+	}
+	return out
+}
+
+// collectSnapshotClaimEntries snapshots all unexpired hot finalization claims
+// whose walLSN is 0 or <= maxLSN (or all unexpired claims when maxLSN == 0)
+// for catchup snapshot persistence to auxSpill.
+func (s *claimStore) collectSnapshotClaimEntries(maxLSN uint64, nowMS int64) []spilledClaimEntry {
+	if s.closed.Load() {
+		return nil
+	}
+	var out []spilledClaimEntry
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		if st.liveCount.Load() == 0 {
+			continue
+		}
+		st.mu.Lock()
+		if len(st.slots) > 0 {
+			st.sweepAllExpiredLocked(nowMS)
+			cur := st.fifoHead
+			for cur != NilSlot {
+				e := &st.slots[cur]
+				if e.occupied && !e.released && nowMS < e.expiresAtMS && (maxLSN == 0 || e.walLSN == 0 || e.walLSN <= maxLSN) {
+					out = append(out, spilledClaimEntry{
+						Key:         e.keyDigest,
+						Token:       e.token,
+						ExpiresAtMS: e.expiresAtMS,
+						IsReleased:  false,
 					})
 				}
 				if e.fifoNext == 0 {

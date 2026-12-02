@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -983,6 +984,37 @@ func (e *Engine) waitFlushEpoch(epoch uint64) {
 	e.flushMu.Unlock()
 }
 
+func (e *Engine) waitFlushEpochCtx(ctx context.Context, epoch uint64) error {
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stop := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				e.flushMu.Lock()
+				e.flushCond.Broadcast()
+				e.flushMu.Unlock()
+			case <-stop:
+			}
+		}()
+		defer close(stop)
+	}
+	e.flushMu.Lock()
+	for e.flushEpoch.Load() == epoch && !e.closed.Load() && (ctx == nil || ctx.Err() == nil) {
+		e.flushCond.Wait()
+	}
+	e.flushMu.Unlock()
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
 func (e *Engine) notifyFlushDone() {
 	e.flushMu.Lock()
 	e.flushEpoch.Add(1)
@@ -1017,9 +1049,16 @@ func (e *Engine) flushRunWithOpts(
 	minAgeSec uint32,
 ) (bool, error) {
 	for {
+		if e.applyingBatch.Load() > 0 {
+			return false, nil
+		}
 		sp, bi, ok := e.index.tryLockSprig(runID)
 		if !ok {
 			return false, ErrEngineClosed
+		}
+		if e.applyingBatch.Load() > 0 {
+			sp.mu.Unlock()
+			return false, nil
 		}
 		slot, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() {
@@ -1039,6 +1078,15 @@ func (e *Engine) flushRunWithOpts(
 		if checkAge && (nowSec < ent.LastTouchSec || nowSec-ent.LastTouchSec < minAgeSec) {
 			sp.mu.Unlock()
 			return false, nil
+		}
+
+		lastMutLSN := sp.syncMeta[slot].LastMutLSN
+		if e.commitTrackingEnabled.Load() {
+			committed := e.committedLSN.Load()
+			if lastMutLSN > committed || sp.syncMeta[slot].InFlightLSN > committed {
+				sp.mu.Unlock()
+				return false, nil
+			}
 		}
 
 		prevTier := ent.TierState
@@ -1073,7 +1121,7 @@ func (e *Engine) flushRunWithOpts(
 		lastTouchSec := ent.LastTouchSec
 		var flushedLSN uint64
 		if e.wal != nil {
-			flushedLSN = e.wal.LastLSN()
+			flushedLSN = lastMutLSN
 		}
 
 		_, headChunk, err := e.hotHeadLocked(ent, hint)
@@ -1109,11 +1157,10 @@ func (e *Engine) flushRunWithOpts(
 		_ = slot
 		sp.mu.Unlock()
 
-		// Unconditionally flush any buffered WAL records (O(1) zero-I/O no-op
-		// when nothing is pending) so FlushedLSN in cold never overtakes
-		// DurableLSN, even right after SetWALDelay(0).
+		// Ensure this run's flushedLSN is durable in the WAL before writing to
+		// cold so cold FlushedLSN never overtakes WAL DurableLSN.
 		var writeErr error
-		if e.wal != nil {
+		if e.wal != nil && flushedLSN > e.shardDurableLSN() {
 			writeErr = e.wal.Flush()
 		}
 
@@ -1250,6 +1297,9 @@ func (e *Engine) flushRunsBatch(
 	minAgeSec uint32,
 	stopUnderBytes int64,
 ) (int, error) {
+	if e.applyingBatch.Load() > 0 {
+		return 0, nil
+	}
 	type stagedItem struct {
 		runID ulid.ULID
 		hint  uint32
@@ -1262,7 +1312,7 @@ func (e *Engine) flushRunsBatch(
 	flushed := 0
 	var walDurable uint64
 	if e.wal != nil {
-		walDurable = e.wal.DurableLSN()
+		walDurable = e.shardDurableLSN()
 	}
 	chunkNeedsWALFlush := false
 	// runs with a cold base flush one at a time through AppendDelta, which
@@ -1324,7 +1374,7 @@ func (e *Engine) flushRunsBatch(
 				}
 				return err
 			}
-			walDurable = e.wal.DurableLSN()
+			walDurable = e.shardDurableLSN()
 		}
 
 		locs, writeErr := e.cold.WriteRunsBatch(datas)
@@ -1346,7 +1396,11 @@ func (e *Engine) flushRunsBatch(
 			_ = flushChunk()
 			return flushed, ErrEngineClosed
 		}
-		_, ent, found := sp.findLocked(bi, runID)
+		if e.applyingBatch.Load() > 0 {
+			sp.mu.Unlock()
+			break
+		}
+		slot, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() || ent.TierState == TierCold || ent.TierState == TierFlushing {
 			sp.mu.Unlock()
 			continue
@@ -1355,6 +1409,15 @@ func (e *Engine) flushRunsBatch(
 		if checkAge && (nowSec < ent.LastTouchSec || nowSec-ent.LastTouchSec < minAgeSec) {
 			sp.mu.Unlock()
 			continue
+		}
+
+		lastMutLSN := sp.syncMeta[slot].LastMutLSN
+		if e.commitTrackingEnabled.Load() {
+			committed := e.committedLSN.Load()
+			if lastMutLSN > committed || sp.syncMeta[slot].InFlightLSN > committed {
+				sp.mu.Unlock()
+				continue
+			}
 		}
 
 		if ent.TierState == TierColdWithHotDelta {
@@ -1369,7 +1432,7 @@ func (e *Engine) flushRunsBatch(
 		lastTouchSec := ent.LastTouchSec
 		var flushedLSN uint64
 		if e.wal != nil {
-			flushedLSN = e.wal.LastLSN()
+			flushedLSN = lastMutLSN
 		}
 		_, headChunk, err := e.hotHeadLocked(ent, hint)
 		if err != nil {
@@ -1402,7 +1465,7 @@ func (e *Engine) flushRunsBatch(
 			continue
 		}
 		if e.wal != nil && flushedLSN > walDurable {
-			walDurable = e.wal.DurableLSN()
+			walDurable = e.shardDurableLSN()
 			if flushedLSN > walDurable {
 				chunkNeedsWALFlush = true
 			}
@@ -1432,6 +1495,9 @@ func (e *Engine) flushRunsBatch(
 		return flushed, err
 	}
 	for _, runID := range deltaRuns {
+		if e.applyingBatch.Load() > 0 {
+			break
+		}
 		if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
 			break
 		}
@@ -1457,7 +1523,7 @@ func (e *Engine) FlushAgedRuns() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.cold == nil {
+	if e.cold == nil || e.snapshotInstalling.Load() {
 		return 0, nil
 	}
 	nowSec := e.nowSec()
@@ -1498,7 +1564,7 @@ func (e *Engine) FlushForPressure() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.cold == nil {
+	if e.cold == nil || e.snapshotInstalling.Load() {
 		return 0, nil
 	}
 	threshold := int64(float64(e.alloc.ArenaBytes()) * e.highWaterMark)
@@ -1557,7 +1623,7 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil || e.cold == nil || e.walCheckpointBudget <= 0 {
+	if e.wal == nil || e.cold == nil || e.walCheckpointBudget <= 0 || e.snapshotInstalling.Load() {
 		return 0, nil
 	}
 	wst := e.wal.Stats()
@@ -1639,7 +1705,7 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 	if e.closed.Load() {
 		return 0, 0, ErrEngineClosed
 	}
-	if e.auxSpill == nil {
+	if e.auxSpill == nil || e.snapshotInstalling.Load() {
 		return 0, 0, nil
 	}
 
@@ -2070,11 +2136,12 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 				if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
 					cur := &cst.slots[slot]
 					if cur.occupied && cur.keyDigest == cand.Key {
-						cur.overridePending = false
-						if cur.token == cand.Token && cur.expiresAtMS == cand.ExpiresAtMS {
+						if cur.token == cand.Token {
 							cur.spilling = false
+						} else if cur.overridePending > 0 {
+							cur.overridePending--
 						}
-						if cur.released && !cur.spilling {
+						if cur.released && !cur.spilling && cur.overridePending == 0 {
 							cst.freeSlotLocked(slot)
 						}
 					}
@@ -2105,18 +2172,21 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 					cst.mu.Unlock()
 					continue
 				}
-				if cur.occupied && cur.keyDigest == cand.Key && (cur.released || cur.token != cand.Token) {
-					cur.overridePending = true
+				if cur.occupied && cur.keyDigest == cand.Key {
 					if cur.token == cand.Token {
 						cur.spilling = false
+						cur.overridePending++
 					}
+					// If cur.token != cand.Token, ClaimFinalization already
+					// transferred spilling into overridePending++ when it
+					// replaced cand.Token.
 				}
 			}
 		}
 		cst.mu.Unlock()
-		// Slot was released while spilling, replaced by a newer claim token,
-		// or already freed: emit an IsReleased:true override for cand.Token
-		// before freeing any pinned released=true slot.
+		// Slot was released while spilling, renewed, replaced by a newer claim
+		// token, or already freed: emit an IsReleased:true override for
+		// cand.Token before freeing any pinned released=true slot.
 		releasedOverrides = append(releasedOverrides, spilledClaimEntry{
 			Key:         cand.Key,
 			Token:       cand.Token,
@@ -2134,8 +2204,12 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 					if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
 						cur := &cst.slots[slot]
 						if cur.occupied && cur.keyDigest == ov.Key {
-							cur.overridePending = false
-							cur.spilling = false
+							if cur.overridePending > 0 {
+								cur.overridePending--
+							}
+							if cur.token == ov.Token {
+								cur.spilling = false
+							}
 						}
 					}
 				}
@@ -2150,8 +2224,10 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 				if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
 					cur := &cst.slots[slot]
 					if cur.occupied && cur.keyDigest == ov.Key {
-						cur.overridePending = false
-						if cur.released && !cur.spilling {
+						if cur.overridePending > 0 {
+							cur.overridePending--
+						}
+						if cur.released && !cur.spilling && cur.overridePending == 0 {
 							cst.freeSlotLocked(slot)
 							removed++
 							if cst == trackStripe {
@@ -2223,7 +2299,7 @@ func (e *Engine) replayClaimWithSpill(ck claimKey, token uint64, expiresAtMS int
 // open for at least flushAgeSec so sparse/idle blocks become eligible for
 // defragmentation and reclamation.
 func (e *Engine) maybeSealIdleColdBlock() error {
-	if e.cold == nil {
+	if e.cold == nil || e.snapshotInstalling.Load() {
 		return nil
 	}
 	cst := e.cold.Stats()
@@ -2267,6 +2343,9 @@ func (e *Engine) FlushTombstones() error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if e.snapshotInstalling.Load() {
+		return nil
+	}
 	return e.flushColdTombstonesUnlocked(true)
 }
 
@@ -2287,7 +2366,7 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 				return err
 			}
 		}
-		durableLSN = e.wal.DurableLSN()
+		durableLSN = e.coldTombstoneDurableLSN()
 		hasWAL = true
 	}
 	// Snapshot cold-delete pins whose tombstones have ALREADY been queued into
@@ -2340,7 +2419,7 @@ func (e *Engine) SealActiveColdBlock() error {
 		return err
 	}
 	if e.wal != nil {
-		return e.cold.SealActiveBlockUpTo(e.wal.DurableLSN())
+		return e.cold.SealActiveBlockUpTo(e.coldTombstoneDurableLSN())
 	}
 	return e.cold.SealActiveBlock()
 }
@@ -2376,7 +2455,7 @@ func (e *Engine) tombFlushPass() {
 
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() || e.cold == nil || e.cold.Halted() {
+	if e.closed.Load() || e.snapshotInstalling.Load() || e.cold == nil || e.cold.Halted() {
 		return
 	}
 	err := e.flushColdTombstonesUnlocked(e.cold.PendingTombstones() >= coldTombHardCap)
@@ -2396,12 +2475,12 @@ func (e *Engine) kickTombFlusher() {
 // queuedColdTombstone runs after Delete or Migrate queues a cold tombstone.  it
 // wakes the flusher when the tombstone fills a page.  it reports whether the
 // caller must call waitTombFlushPass after it unlocks lifecycleMu.
-func (e *Engine) queuedColdTombstone() (bool, error) {
+func (e *Engine) queuedColdTombstone(rc *replayCtx) (bool, error) {
 	n := e.cold.PendingTombstones()
 	if n < cold.MaxTombstonesPerPage {
 		return false, nil
 	}
-	if e.replaying {
+	if rc != nil && rc.skipTombFlush {
 		// the flusher starts after WAL replay.  replay locks the WAL, and the
 		// records it replays are durable, so the WAL is not flushed here.
 		return false, e.flushColdTombstonesUnlocked(false)
@@ -2439,6 +2518,9 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 	if e.cold == nil {
 		return cold.DefragResult{}, ErrColdNotConfigured
 	}
+	if e.snapshotInstalling.Load() {
+		return cold.DefragResult{}, nil
+	}
 	cb := cold.DefragCallbacks{
 		IsLive: func(runID ulid.ULID, gen uint32, oldLoc cold.ColdLoc) bool {
 			sp, bi, ok := e.index.tryRLockSprig(runID)
@@ -2466,7 +2548,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			// a crash rolls back a Delete or Migrate whose WAL record is not
 			// durable, and the run then needs its cold records again.
 			delLSN = max(delLSN, e.unpersistedColdDeleteLSN(runID))
-			return e.wal != nil && delLSN > e.wal.DurableLSN()
+			return e.wal != nil && delLSN > e.coldTombstoneDurableLSN()
 		},
 		LookupCurrentLoc: func(runID ulid.ULID) (cold.ColdLoc, uint32, bool) {
 			sp, bi, ok := e.index.tryRLockSprig(runID)
@@ -2533,7 +2615,7 @@ func (e *Engine) ColdStats() cold.StoreStats {
 	return e.cold.Stats()
 }
 
-// --- Per-Block Safe Tombstone GC (Plan §3.3) ---
+// --- Per-Block Safe Tombstone GC ---
 
 type unpersistedColdDelete struct {
 	lsn       uint64
@@ -2846,7 +2928,7 @@ func (e *Engine) lockForMutation(runID ulid.ULID, hint uint32) (
 			if e.cold == nil {
 				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, ErrColdNotConfigured
 			}
-			rawMeta, rErr := e.cold.ReadMetadata(loc)
+			rawMeta, rErr := e.coldReadMetadata(loc)
 			if rErr != nil {
 				if errors.Is(rErr, cold.ErrInvalidColdLoc) {
 					continue
@@ -2859,7 +2941,7 @@ func (e *Engine) lockForMutation(runID ulid.ULID, hint uint32) (
 			}
 			var deferBytes []byte
 			if hasDefers || cm.DeferCount > 0 {
-				deferBytes, rErr = e.cold.ReadDefers(loc)
+				deferBytes, rErr = e.coldReadDefers(loc)
 				if rErr != nil {
 					if errors.Is(rErr, cold.ErrInvalidColdLoc) {
 						continue
@@ -2904,7 +2986,7 @@ func (e *Engine) loadColdMetadata(loc cold.ColdLoc, omitStackAndMetrics bool) (s
 	if e.cold == nil {
 		return statev2.Metadata{}, ErrColdNotConfigured
 	}
-	rawMeta, err := e.cold.ReadMetadata(loc)
+	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
 		return statev2.Metadata{}, err
 	}
@@ -2918,7 +3000,7 @@ func (e *Engine) loadColdMetadata(loc cold.ColdLoc, omitStackAndMetrics bool) (s
 	if cm.ColdFlags&coldMetaFlagInlineStack != 0 {
 		return coldMetaToStateV2Metadata(cm, cm.InlineStack, false)
 	}
-	stack, err := e.cold.ReadStack(loc)
+	stack, err := e.coldReadStack(loc)
 	if err != nil {
 		return statev2.Metadata{}, err
 	}
@@ -2929,7 +3011,7 @@ func (e *Engine) loadColdBaseStack(loc cold.ColdLoc) ([]string, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	rawMeta, err := e.cold.ReadMetadata(loc)
+	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -2943,7 +3025,7 @@ func (e *Engine) loadColdBaseStack(loc cold.ColdLoc) ([]string, error) {
 		}
 		return cm.InlineStack, nil
 	}
-	stack, err := e.cold.ReadStack(loc)
+	stack, err := e.coldReadStack(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -2957,7 +3039,7 @@ func (e *Engine) loadColdEvents(loc cold.ColdLoc) ([]json.RawMessage, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	run, err := e.cold.ReadRun(loc)
+	run, err := e.coldReadRun(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -2968,7 +3050,7 @@ func (e *Engine) loadColdStepInputs(loc cold.ColdLoc) (map[string]json.RawMessag
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	rawMeta, err := e.cold.ReadMetadata(loc)
+	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -2979,7 +3061,7 @@ func (e *Engine) loadColdStepInputs(loc cold.ColdLoc) (map[string]json.RawMessag
 	if cm.ColdFlags&coldMetaFlagHasStepInputs == 0 {
 		return map[string]json.RawMessage{}, nil
 	}
-	rawStepIn, err := e.cold.ReadStepInputs(loc)
+	rawStepIn, err := e.coldReadStepInputs(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -3031,7 +3113,7 @@ func (e *Engine) loadColdSteps(loc cold.ColdLoc) (map[string]json.RawMessage, er
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	run, err := e.cold.ReadRun(loc)
+	run, err := e.coldReadRun(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -3050,7 +3132,7 @@ func (e *Engine) loadColdStepsWithIDs(loc cold.ColdLoc, stepIDs []string) (map[s
 	if len(stepIDs) == 0 {
 		return out, nil
 	}
-	steps, err := e.cold.ReadStepsWithIDs(loc, stepIDs)
+	steps, err := e.coldReadStepsWithIDs(loc, stepIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -3066,7 +3148,7 @@ func (e *Engine) loadColdPending(loc cold.ColdLoc) ([]string, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	rawMeta, err := e.cold.ReadMetadata(loc)
+	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -3084,7 +3166,7 @@ func (e *Engine) loadColdDefers(loc cold.ColdLoc) (map[string]statev2.Defer, err
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	buf, err := e.cold.ReadDefers(loc)
+	buf, err := e.coldReadDefers(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -3120,7 +3202,7 @@ func (e *Engine) loadColdDefersMeta(loc cold.ColdLoc) (map[string]statev2.DeferM
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	buf, err := e.cold.ReadDefers(loc)
+	buf, err := e.coldReadDefers(loc)
 	if err != nil {
 		return nil, err
 	}
@@ -3191,7 +3273,7 @@ func (e *Engine) loadColdInboxWaits(loc cold.ColdLoc) (statev2.InboxWaitSet, err
 	if e.cold == nil {
 		return statev2.InboxWaitSet{}, ErrColdNotConfigured
 	}
-	rawMeta, err := e.cold.ReadMetadata(loc)
+	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
 		return statev2.InboxWaitSet{}, err
 	}
@@ -3213,7 +3295,7 @@ func (e *Engine) loadColdState(loc cold.ColdLoc) (statev2.State, error) {
 	if e.cold == nil {
 		return statev2.State{}, ErrColdNotConfigured
 	}
-	run, err := e.cold.ReadRun(loc)
+	run, err := e.coldReadRun(loc)
 	if err != nil {
 		return statev2.State{}, err
 	}
@@ -3244,7 +3326,7 @@ func (e *Engine) extractIdemInfoFromCold(loc cold.ColdLoc) (runIdemInfo, error) 
 	if e.cold == nil {
 		return runIdemInfo{}, ErrColdNotConfigured
 	}
-	rawMeta, err := e.cold.ReadMetadata(loc)
+	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
 		return runIdemInfo{}, err
 	}

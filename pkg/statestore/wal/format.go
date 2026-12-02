@@ -31,7 +31,11 @@ const (
 	batchVersion   uint8  = 1
 	trailerVersion uint16 = 1
 
-	batchFlagLZ4 uint8 = 1 << 0
+	segmentFlagPerShardLSN   uint16 = 1 << 0
+	batchFlagLZ4             uint8  = 1 << 0
+	batchFlagPerShardLSN     uint8  = 1 << 1
+	trailerFlagPerShardLSN   uint16 = 1 << 0
+	trailerFlagHasShardReset uint16 = 1 << 1
 
 	shardStateSize   = 28
 	footerHeaderSize = 24
@@ -346,11 +350,19 @@ func computeBatchCRC32C(segID uint64, hdrFields []byte, payload []byte) uint32 {
 }
 
 func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
+	return encodeBatchFrameModeWithScratch(segID, recs, useLZ4, false, sc)
+}
+
+func encodeBatchFrameModeWithScratch(segID uint64, recs []Record, useLZ4 bool, perShardMode bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
 	if len(recs) == 0 {
 		return nil, 0, false, errors.New("empty batch")
 	}
 	totalRaw := 0
+	hasReset := false
 	for i := range recs {
+		if recs[i].Type == RecShardReset {
+			hasReset = true
+		}
 		sz, err := encodedRecordSize(&recs[i])
 		if err != nil {
 			return nil, 0, false, err
@@ -386,6 +398,9 @@ func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *b
 
 	var payloadLen int
 	var flags uint8
+	if perShardMode || hasReset {
+		flags |= batchFlagPerShardLSN
+	}
 	if useLZ4 && bound > 0 {
 		n, compErr := sc.lz4Comp.CompressBlock(raw, frameBuf[BatchHeaderSize:BatchHeaderSize+bound])
 		if compErr == nil && n > 0 && n < len(raw) {
@@ -399,6 +414,22 @@ func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *b
 		payloadLen = len(raw)
 	}
 
+	firstLSN := recs[0].LSN
+	lastLSN := recs[len(recs)-1].LSN
+	if flags&batchFlagPerShardLSN != 0 {
+		minL, maxL := recs[0].LSN, recs[0].LSN
+		for i := 1; i < len(recs); i++ {
+			if recs[i].LSN < minL {
+				minL = recs[i].LSN
+			}
+			if recs[i].LSN > maxL {
+				maxL = recs[i].LSN
+			}
+		}
+		firstLSN = minL
+		lastLSN = maxL
+	}
+
 	frame = frameBuf[:BatchHeaderSize+payloadLen]
 	copy(frame[0:4], batchMagic[:])
 	frame[4] = batchVersion
@@ -408,8 +439,8 @@ func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *b
 	binary.LittleEndian.PutUint32(frame[8:12], uint32(payloadLen))
 	binary.LittleEndian.PutUint32(frame[12:16], uint32(len(raw)))
 	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(recs)))
-	binary.LittleEndian.PutUint64(frame[20:28], recs[0].LSN)
-	binary.LittleEndian.PutUint64(frame[28:36], recs[len(recs)-1].LSN)
+	binary.LittleEndian.PutUint64(frame[20:28], firstLSN)
+	binary.LittleEndian.PutUint64(frame[28:36], lastLSN)
 
 	crc := computeBatchCRC32C(segID, frame[4:36], frame[BatchHeaderSize:])
 	binary.LittleEndian.PutUint32(frame[36:40], crc)
@@ -437,7 +468,7 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	if h.Version != batchVersion {
 		return batchHeader{}, fmt.Errorf("unsupported batch version %d", h.Version)
 	}
-	if h.Flags & ^batchFlagLZ4 != 0 {
+	if h.Flags & ^(batchFlagLZ4|batchFlagPerShardLSN) != 0 {
 		return batchHeader{}, fmt.Errorf("unknown batch flags 0x%x", h.Flags)
 	}
 	if h.Reserved != 0 {
@@ -456,7 +487,11 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	} else if h.CompressedLen > maxDecodableBatchRawBytes {
 		return batchHeader{}, fmt.Errorf("batch compressed size %d exceeds limit", h.CompressedLen)
 	}
-	if h.FirstLSN == 0 || h.FirstLSN > h.LastLSN {
+	if h.Flags&batchFlagPerShardLSN != 0 {
+		if h.FirstLSN > h.LastLSN {
+			return batchHeader{}, errors.New("invalid batch LSN range")
+		}
+	} else if h.FirstLSN == 0 || h.FirstLSN > h.LastLSN {
 		return batchHeader{}, errors.New("invalid batch LSN range")
 	}
 	return h, nil
@@ -487,23 +522,53 @@ func decodeBatchPayload(segID uint64, hdrBytes []byte, hdr batchHeader, payload 
 
 	recs := make([]Record, 0, hdr.RecordCount)
 	off := 0
+	perShard := hdr.Flags&batchFlagPerShardLSN != 0
 	var prevLSN uint64
+	var prevByShard map[uint32]uint64
+	var minLSN, maxLSN uint64
+	if perShard {
+		prevByShard = make(map[uint32]uint64)
+	}
 	for i := uint32(0); i < hdr.RecordCount; i++ {
 		rec, nextOff, err := decodeRecordAt(raw, off)
 		if err != nil {
 			return nil, fmt.Errorf("record %d: %w", i, err)
 		}
-		if rec.LSN == 0 || (i > 0 && rec.LSN <= prevLSN) {
-			return nil, fmt.Errorf("record %d non-monotonic LSN %d after %d", i, rec.LSN, prevLSN)
+		if perShard {
+			if rec.Type == RecShardReset {
+				prevByShard[rec.ShardID] = rec.LSN
+			} else {
+				if rec.LSN == 0 {
+					return nil, fmt.Errorf("record %d zero LSN", i)
+				}
+				if prev, ok := prevByShard[rec.ShardID]; ok && rec.LSN <= prev {
+					return nil, fmt.Errorf("record %d shard %d non-monotonic LSN %d after %d", i, rec.ShardID, rec.LSN, prev)
+				}
+				prevByShard[rec.ShardID] = rec.LSN
+			}
+			if i == 0 || rec.LSN < minLSN {
+				minLSN = rec.LSN
+			}
+			if i == 0 || rec.LSN > maxLSN {
+				maxLSN = rec.LSN
+			}
+		} else {
+			if rec.LSN == 0 || (i > 0 && rec.LSN <= prevLSN) {
+				return nil, fmt.Errorf("record %d non-monotonic LSN %d after %d", i, rec.LSN, prevLSN)
+			}
+			prevLSN = rec.LSN
 		}
-		prevLSN = rec.LSN
 		off = nextOff
 		recs = append(recs, rec)
 	}
 	if off != len(raw) {
 		return nil, fmt.Errorf("trailing %d bytes after %d records", len(raw)-off, hdr.RecordCount)
 	}
-	if recs[0].LSN != hdr.FirstLSN || recs[len(recs)-1].LSN != hdr.LastLSN {
+	if perShard {
+		if minLSN != hdr.FirstLSN || maxLSN != hdr.LastLSN {
+			return nil, errors.New("batch header LSN bounds mismatch")
+		}
+	} else if recs[0].LSN != hdr.FirstLSN || recs[len(recs)-1].LSN != hdr.LastLSN {
 		return nil, errors.New("batch header LSN bounds mismatch")
 	}
 	return recs, nil
@@ -557,7 +622,9 @@ type segmentFooter struct {
 	FirstBatchOff int64
 	// LastBatchOff is the largest span LastOff, which is the offset of the
 	// last batch frame before the footer.
-	LastBatchOff int64
+	LastBatchOff  int64
+	PerShardLSN   bool
+	HasShardReset bool
 }
 
 func computeFooterCRC32C(segID, sealNonce uint64, footerBytes []byte, trBytes []byte) uint32 {
@@ -572,7 +639,7 @@ func computeFooterCRC32C(segID, sealNonce uint64, footerBytes []byte, trBytes []
 
 // encodeFooterAndTrailer encodes the footer and trailer of a segment salted
 // with its (SegmentID, SealNonce).
-func encodeFooterAndTrailer(segID, sealNonce uint64, footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan) ([]byte, error) {
+func encodeFooterAndTrailer(segID, sealNonce uint64, footerOff uint64, minLSN, maxLSN uint64, spans []ShardSpan, trailerFlags uint16) ([]byte, error) {
 	footerLen64 := uint64(footerHeaderSize) + uint64(len(spans))*uint64(shardSpanSize)
 	if uint64(len(spans)) > math.MaxUint32 || footerLen64 > math.MaxUint32 {
 		return nil, fmt.Errorf("footer length %d exceeds uint32", footerLen64)
@@ -604,7 +671,7 @@ func encodeFooterAndTrailer(segID, sealNonce uint64, footerOff uint64, minLSN, m
 	binary.LittleEndian.PutUint32(tr[8:12], uint32(footerLen))
 	copy(tr[16:20], trailerMagic[:])
 	binary.LittleEndian.PutUint16(tr[20:22], trailerVersion)
-	binary.LittleEndian.PutUint16(tr[22:24], 0)
+	binary.LittleEndian.PutUint16(tr[22:24], trailerFlags)
 	binary.LittleEndian.PutUint32(tr[12:16], computeFooterCRC32C(segID, sealNonce, buf[:footerLen], tr))
 
 	return buf, nil
@@ -622,7 +689,7 @@ func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
 		return segmentTrailer{}, fmt.Errorf("unsupported trailer version %d", ver)
 	}
 	flags := binary.LittleEndian.Uint16(tr[22:24])
-	if flags != 0 {
+	if flags & ^(trailerFlagPerShardLSN|trailerFlagHasShardReset) != 0 {
 		return segmentTrailer{}, fmt.Errorf("unsupported trailer flags 0x%x", flags)
 	}
 	return segmentTrailer{
@@ -655,9 +722,10 @@ func decodeSegmentFooter(segID, sealNonce uint64, dataOff int64, footerBytes []b
 	if expectedLen != uint64(len(footerBytes)) {
 		return segmentFooter{}, errors.New("footer length mismatch")
 	}
+	allowZeroLSN := tr.Flags&(trailerFlagPerShardLSN|trailerFlagHasShardReset) != 0
 	minLSN := binary.LittleEndian.Uint64(footerBytes[8:16])
 	maxLSN := binary.LittleEndian.Uint64(footerBytes[16:24])
-	if minLSN == 0 || minLSN > maxLSN {
+	if (!allowZeroLSN && minLSN == 0) || minLSN > maxLSN {
 		return segmentFooter{}, errors.New("invalid footer LSN range")
 	}
 
@@ -686,7 +754,7 @@ func decodeSegmentFooter(segID, sealNonce uint64, dataOff int64, footerBytes []b
 		if uint64(sp.FirstOff) < uint64(dataOff) || sp.LastOff < sp.FirstOff || uint64(sp.LastOff) >= tr.FooterOff {
 			return segmentFooter{}, errors.New("shard span offset out of bounds")
 		}
-		if sp.MinLSN == 0 || sp.MinLSN > sp.MaxLSN || sp.MinLSN < minLSN || sp.MaxLSN > maxLSN {
+		if (!allowZeroLSN && sp.MinLSN == 0) || sp.MinLSN > sp.MaxLSN || sp.MinLSN < minLSN || sp.MaxLSN > maxLSN {
 			return segmentFooter{}, errors.New("invalid shard span LSN range")
 		}
 		totalRecords += sp.RecordCount
@@ -705,5 +773,7 @@ func decodeSegmentFooter(segID, sealNonce uint64, dataOff int64, footerBytes []b
 		Spans:         spans,
 		FirstBatchOff: firstBatchOff,
 		LastBatchOff:  lastBatchOff,
+		PerShardLSN:   tr.Flags&trailerFlagPerShardLSN != 0,
+		HasShardReset: tr.Flags&trailerFlagHasShardReset != 0,
 	}, nil
 }

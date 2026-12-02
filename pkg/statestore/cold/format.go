@@ -196,7 +196,7 @@ func parseBlockFileName(name string) (uint32, bool) {
 	return uint32(v), true
 }
 
-// ColdLoc packs a cold record address into 64 bits matching Plan §3.1:
+// ColdLoc packs a cold record address into 64 bits:
 //
 //	[blockID:20][pageOff:10][pageCnt:10][isManifest:1][blockGen:23]
 type ColdLoc uint64

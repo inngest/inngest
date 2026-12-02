@@ -34,7 +34,7 @@ type ioReq struct {
 
 // IOPool dispatches page-aligned block I/O either synchronously (for 100%
 // deterministic simulation with zero extra goroutines) or across a fixed pool
-// of runtime.LockOSThread()-pinned worker goroutines (matching Plan §3.3).
+// of runtime.LockOSThread()-pinned worker goroutines.
 type IOPool struct {
 	syncMode bool
 	mu       sync.RWMutex

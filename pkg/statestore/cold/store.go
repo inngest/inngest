@@ -1042,6 +1042,10 @@ func (s *Store) sealActiveBlockWithFence(maxWALlsn uint64, hasLimit bool) error 
 	if err := s.checkWritable(); err != nil {
 		return err
 	}
+	return s.sealActiveBlockUpToWriteLocked(maxWALlsn, hasLimit)
+}
+
+func (s *Store) sealActiveBlockUpToWriteLocked(maxWALlsn uint64, hasLimit bool) error {
 	if _, err := s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit); err != nil {
 		return err
 	}
@@ -1540,7 +1544,7 @@ func (s *Store) freeJumboBlockWriteLocked(ref BlockRef) error {
 		return nil
 	}
 	meta.recycling = true
-	if meta.readPins.Load() > 0 {
+	if meta.readPins.Load() > 0 || meta.PinnedCount > 0 {
 		s.recycleQueue = append(s.recycleQueue, meta)
 		s.mu.Unlock()
 		return nil
@@ -1599,7 +1603,7 @@ func (s *Store) recycleQueuedBlocks() (int, error) {
 	var ready []*blockSlot
 	kept := s.recycleQueue[:0]
 	for _, meta := range s.recycleQueue {
-		if meta.readPins.Load() == 0 {
+		if meta.readPins.Load() == 0 && meta.PinnedCount == 0 {
 			ready = append(ready, meta)
 		} else {
 			kept = append(kept, meta)
