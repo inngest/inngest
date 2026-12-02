@@ -16,6 +16,18 @@ const (
 	MaxHeld = 4000
 )
 
+// ReleaseHeader is the response header an SDK names held messages in, as a
+// JSON list of Released.  the executor drops them once it has saved what the
+// response carried.
+const ReleaseHeader = "X-Inngest-Realtime-Release"
+
+// Released names held messages by the keys they were held under.
+type Released struct {
+	Channel string   `json:"channel"`
+	Topic   string   `json:"topic"`
+	Keys    []string `json:"keys"`
+}
+
 // Releaser drops held messages.  whoever keeps what they stood in for calls
 // it once that is durable.
 type Releaser interface {
