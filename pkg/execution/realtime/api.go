@@ -219,6 +219,10 @@ func (a *api) GetSSE(w http.ResponseWriter, r *http.Request) {
 	// still be reported with a proper HTTP error status.
 	sub.WriteHeaders()
 
+	if r.URL.Query().Get("replay") != "" {
+		replay(ctx, a.opts.Broadcaster, sub, auth.Topics)
+	}
+
 	logger.StdlibLogger(ctx).Info(
 		"new SSE connection",
 		"acct_id", auth.AccountID(),
@@ -316,6 +320,10 @@ func (a *api) GetWebsocketUpgrade(w http.ResponseWriter, r *http.Request) {
 		logger.StdlibLogger(ctx).Error("error creating websocket subscription", "error", err)
 		ws.Close(websocket.StatusAbnormalClosure, "error subscribing to topics")
 		return
+	}
+
+	if r.URL.Query().Get("replay") != "" {
+		replay(ctx, a.opts.Broadcaster, sub, auth.Topics)
 	}
 
 	// Handle reading of additional messages such as subscription requests from the WS
@@ -576,6 +584,8 @@ func (a *api) getStreamMessage(r *http.Request) (Message, error) {
 		EnvID:     auth.Env,
 		CreatedAt: time.Now(),
 	}
+	msg.Hold = r.URL.Query().Get("hold")
+	msg.Release = r.URL.Query().Get("release")
 	if runID := r.URL.Query().Get("run_id"); runID != "" {
 		msg.RunID, _ = ulid.Parse(runID)
 	}

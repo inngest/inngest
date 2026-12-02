@@ -20,6 +20,8 @@ import (
 	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/realtime"
+	"github.com/inngest/inngest/pkg/execution/realtime/streamingtypes"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/expressions"
@@ -645,6 +647,19 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 					"run_id", md.ID.RunID,
 					"loop_id", loopID,
 				)
+			}
+			if e.rtpub != nil {
+				for _, p := range ret.Publish {
+					e.rtpub.Publish(ctx, realtime.Message{
+						Kind:      streamingtypes.MessageKindData,
+						Data:      p.Data,
+						CreatedAt: time.Now(),
+						Channel:   p.Channel,
+						Topic:     p.Topic,
+						EnvID:     uuid.UUID(id.Tenant.EnvID()),
+						Release:   p.Release,
+					})
+				}
 			}
 		}
 	}
