@@ -803,8 +803,9 @@ func (c *Client) fastSwitch(ctx context.Context, account uuid.UUID, addr string,
 				return alt.resp, alt.err
 			}
 			// Alternate failed while original is still pending: if refresh
-			// already found a new primary, return so do() routes to it now.
-			if refreshWait == nil && hasNewPrimary(altAddr) {
+			// already found a new primary (even altAddr, which may just need a
+			// fresh stream), return so do() retries it immediately.
+			if refreshWait == nil && hasNewPrimary("") {
 				cl.canceled.Store(true)
 				return Response{}, errStreamDown
 			}
