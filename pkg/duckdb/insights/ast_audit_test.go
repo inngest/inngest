@@ -188,6 +188,49 @@ func collectSelectorsInFuncs(t *testing.T, filename string, funcNames ...string)
 	return sels
 }
 
+// collectTypeSwitchCaseSelectors parses filename and returns, for each
+// `*parser.<Type>` case in funcName's type switch, the field names selected
+// in that case's body.
+func collectTypeSwitchCaseSelectors(t *testing.T, filename, funcName string) map[string]map[string]bool {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := goparser.ParseFile(fset, filename, nil, 0)
+	require.NoError(t, err)
+
+	visited := map[string]map[string]bool{}
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != funcName {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			cc, ok := n.(*ast.CaseClause)
+			if !ok {
+				return true
+			}
+			sels := map[string]bool{}
+			for _, stmt := range cc.Body {
+				ast.Inspect(stmt, func(n ast.Node) bool {
+					if sel, ok := n.(*ast.SelectorExpr); ok {
+						sels[sel.Sel.Name] = true
+					}
+					return true
+				})
+			}
+			for _, e := range cc.List {
+				if star, ok := e.(*ast.StarExpr); ok {
+					if sel, ok := star.X.(*ast.SelectorExpr); ok {
+						visited[sel.Sel.Name] = sels
+					}
+				}
+			}
+			return false
+		})
+	}
+	require.NotEmpty(t, visited)
+	return visited
+}
+
 // TestValidateAndRemapVisitEverySelectStatementChild fails when a new child
 // field is added to parser.SelectStatement or a new GroupByItem is added
 // without updating validate.go and remap.go. Both passes walk SelectStatement
@@ -225,60 +268,31 @@ func TestValidateAndRemapVisitEverySelectStatementChild(t *testing.T) {
 	slices.Sort(missingRemap)
 	require.Empty(t, missingRemap, "remap.go (remap + collectExprs) does not visit these SelectStatement fields")
 
-	// Every GroupByItem with child expressions must be handled by groupByItemExprs.
-	gbSels := collectSelectorsInFuncs(t, "validate.go", "groupByItemExprs")
-	var missingGB []string
-	for name := range info.groupByItems {
-		for _, f := range info.childFields(name, map[string]bool{}) {
-			if !gbSels[f] {
-				missingGB = append(missingGB, name+"."+f)
+	// Every GroupByItem with child expressions must be handled in its own
+	// switch case by both groupByItemExprs (validate.go) and rewriteGroupByItem (rewrite.go).
+	for _, target := range []struct{ file, fn string }{
+		{"validate.go", "groupByItemExprs"},
+		{"rewrite.go", "rewriteGroupByItem"},
+	} {
+		visited := collectTypeSwitchCaseSelectors(t, target.file, target.fn)
+		var missingGB []string
+		for name := range info.groupByItems {
+			for _, f := range info.childFields(name, map[string]bool{}) {
+				if !visited[name][f] {
+					missingGB = append(missingGB, name+"."+f)
+				}
 			}
 		}
+		slices.Sort(missingGB)
+		require.Empty(t, missingGB, "%s in %s does not visit these GroupByItem fields", target.fn, target.file)
 	}
-	slices.Sort(missingGB)
-	require.Empty(t, missingGB, "groupByItemExprs in validate.go does not visit these GroupByItem fields")
 }
 
 // TestExprRewriterVisitsEveryExprChild fails when a parser.Expr node has a
 // child-expression field that exprRewriter.rewrite (rewrite.go) does not visit.
 func TestExprRewriterVisitsEveryExprChild(t *testing.T) {
 	info := loadParserASTInfo(t)
-
-	fset := token.NewFileSet()
-	rf, err := goparser.ParseFile(fset, "rewrite.go", nil, 0)
-	require.NoError(t, err)
-
-	visited := map[string]map[string]bool{}
-	for _, decl := range rf.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "rewrite" {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			cc, ok := n.(*ast.CaseClause)
-			if !ok {
-				return true
-			}
-			sels := map[string]bool{}
-			for _, stmt := range cc.Body {
-				ast.Inspect(stmt, func(n ast.Node) bool {
-					if sel, ok := n.(*ast.SelectorExpr); ok {
-						sels[sel.Sel.Name] = true
-					}
-					return true
-				})
-			}
-			for _, e := range cc.List {
-				if star, ok := e.(*ast.StarExpr); ok {
-					if sel, ok := star.X.(*ast.SelectorExpr); ok {
-						visited[sel.Sel.Name] = sels
-					}
-				}
-			}
-			return false
-		})
-	}
-	require.NotEmpty(t, visited)
+	visited := collectTypeSwitchCaseSelectors(t, "rewrite.go", "rewrite")
 
 	// Non-expression structural nodes that embed baseExpr for Pos()/End()
 	// (clauses, helpers, and type nodes whose only children are literals)
