@@ -11790,7 +11790,7 @@ type GetLoopStateRequest struct {
 	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
 	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
 	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
-	Version       *int64                 `protobuf:"varint,4,opt,name=version,proto3,oneof" json:"version,omitempty"`
+	Version       *string                `protobuf:"bytes,4,opt,name=version,proto3,oneof" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11846,17 +11846,17 @@ func (x *GetLoopStateRequest) GetKey() string {
 	return ""
 }
 
-func (x *GetLoopStateRequest) GetVersion() int64 {
+func (x *GetLoopStateRequest) GetVersion() string {
 	if x != nil && x.Version != nil {
 		return *x.Version
 	}
-	return 0
+	return ""
 }
 
 type LoopState struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	State         *structpb.Value        `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
-	Version       int64                  `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
 	Unchanged     bool                   `protobuf:"varint,3,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -11899,11 +11899,11 @@ func (x *LoopState) GetState() *structpb.Value {
 	return nil
 }
 
-func (x *LoopState) GetVersion() int64 {
+func (x *LoopState) GetVersion() string {
 	if x != nil {
 		return x.Version
 	}
-	return 0
+	return ""
 }
 
 func (x *LoopState) GetUnchanged() bool {
@@ -12999,18 +12999,18 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x05event\x18\x02 \x01(\v2\x17.google.protobuf.StructB*\x92A'2%Event payload as delivered to the SDKR\x05event\"x\n" +
 	"\x14GetLoopInboxResponse\x12*\n" +
 	"\x04data\x18\x01 \x03(\v2\x16.api.v2.LoopInboxEventR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xf2\x02\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x95\x03\n" +
 	"\x13GetLoopStateRequest\x12:\n" +
 	"\x06app_id\x18\x01 \x01(\tB#\x92A\x1d2\x1bApp ID defined in user code\xe0A\x02R\x05appId\x12M\n" +
 	"\vfunction_id\x18\x02 \x01(\tB,\x92A&2$User-defined ID of the loop function\xe0A\x02R\n" +
 	"functionId\x122\n" +
-	"\x03key\x18\x03 \x01(\tB \x92A\x1a2\x18Key of the loop instance\xe0A\x02R\x03key\x12\x8f\x01\n" +
-	"\aversion\x18\x04 \x01(\x03Bp\x92Am2kVersion the caller already has. When it is the current version, the state is left out and unchanged is trueH\x00R\aversion\x88\x01\x01B\n" +
+	"\x03key\x18\x03 \x01(\tB \x92A\x1a2\x18Key of the loop instance\xe0A\x02R\x03key\x12\xb2\x01\n" +
+	"\aversion\x18\x04 \x01(\tB\x92\x01\x92A\x8e\x012\x8b\x01Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is trueH\x00R\aversion\x88\x01\x01B\n" +
 	"\n" +
-	"\b_version\"\xd0\x02\n" +
+	"\b_version\"\xb6\x03\n" +
 	"\tLoopState\x12\x90\x01\n" +
-	"\x05state\x18\x01 \x01(\v2\x16.google.protobuf.ValueBb\x92A_2]Committed state of the instance. Null when there is none, and left out when unchanged is trueR\x05state\x12Z\n" +
-	"\aversion\x18\x02 \x01(\x03B@\x92A=2;Number of commits the instance has made. 0 when it has noneR\aversion\x12T\n" +
+	"\x05state\x18\x01 \x01(\v2\x16.google.protobuf.ValueBb\x92A_2]Committed state of the instance. Null when there is none, and left out when unchanged is trueR\x05state\x12\xbf\x01\n" +
+	"\aversion\x18\x02 \x01(\tB\xa4\x01\x92A\xa0\x012\x9d\x01Opaque version of the committed state. It changes on every commit and is never repeated by a later instance of the key. Empty when nothing has been committedR\aversion\x12T\n" +
 	"\tunchanged\x18\x03 \x01(\bB6\x92A321True when the caller's version is the current oneR\tunchanged\"s\n" +
 	"\x14GetLoopStateResponse\x12%\n" +
 	"\x04data\x18\x01 \x01(\v2\x11.api.v2.LoopStateR\x04data\x124\n" +
@@ -13091,7 +13091,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032ϳ\x02\n" +
+	"\x04INFO\x10\x032г\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -13974,10 +13974,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04Beta\x12\x15Get loop inbox events\x1a\x83\x01Fetches the unread events from a loop inbox for a run.  Only events that were in the inbox at the run's first request are returned.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x02/\x12-/execution/runs/{run_id}/loop/inboxes/{inbox}\x12\xb6\x04\n" +
-	"\fGetLoopState\x12\x1b.api.v2.GetLoopStateRequest\x1a\x1c.api.v2.GetLoopStateResponse\"\xea\x03\x92A\x99\x03\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x02/\x12-/execution/runs/{run_id}/loop/inboxes/{inbox}\x12\xb7\x04\n" +
+	"\fGetLoopState\x12\x1b.api.v2.GetLoopStateRequest\x1a\x1c.api.v2.GetLoopStateResponse\"\xeb\x03\x92A\x9a\x03\n" +
 	"\tExecution\n" +
-	"\x04Beta\x12\x0eGet loop state\x1a\xe3\x02Fetches the committed state of the instance of a loop function for a key. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and version 0. Send the version you already have to get unchanged: true and no state when nothing has committed since.b\x10\n" +
+	"\x04Beta\x12\x0eGet loop state\x1a\xe4\x02Fetches the committed state of the instance of a loop function for a key. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
 	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02-\x12+/apps/{app_id}/functions/{function_id}/loopB\xfd\a\x92A\xc6\a\x12\x9b\x01\n" +

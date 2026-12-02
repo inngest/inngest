@@ -16,6 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/inngest"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -72,6 +73,12 @@ func getLoopState(t *testing.T, store *loopStateStore, fn *inngest.DeployedFunct
 	return rec.Code, body
 }
 
+// two instances of one key: each Open of a key makes a new one.
+var (
+	loopA = ulid.MustParse("01J0000000000000000000000A")
+	loopB = ulid.MustParse("01J0000000000000000000000B")
+)
+
 func TestGetLoopStateReturnsCommittedState(t *testing.T) {
 	fn := inngest.DeployedFunction{ID: uuid.New(), AccountID: uuid.New(), EnvironmentID: uuid.New()}
 
@@ -84,39 +91,51 @@ func TestGetLoopStateReturnsCommittedState(t *testing.T) {
 	}{
 		{
 			name:  "committed state",
-			snap:  loops.Snapshot{State: []byte(`{"n":1}`), Counter: 3},
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":{"n":1},"version":"3"}`,
+			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
 		},
 		{
 			name:  "state that is not an object",
-			snap:  loops.Snapshot{State: []byte(`[1,"two"]`), Counter: 1},
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`[1,"two"]`), Counter: 1},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":[1,"two"],"version":"1"}`,
+			want:  `{"state":[1,"two"],"version":"` + loopA.String() + `:1"}`,
 		},
 		{
 			name:  "not expired yet",
-			snap:  loops.Snapshot{State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(time.Hour)},
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(time.Hour)},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":{"n":1},"version":"3"}`,
+			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
 		},
 		{
 			name:  "caller has an older version",
-			snap:  loops.Snapshot{State: []byte(`{"n":1}`), Counter: 3},
-			query: url.Values{"key": {"k"}, "version": {"2"}},
-			want:  `{"state":{"n":1},"version":"3"}`,
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {loopA.String() + ":2"}},
+			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
 		},
 		{
 			name:  "caller has this version",
-			snap:  loops.Snapshot{State: []byte(`{"n":1}`), Counter: 3},
-			query: url.Values{"key": {"k"}, "version": {"3"}},
-			want:  `{"version":"3","unchanged":true}`,
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {loopA.String() + ":3"}},
+			want:  `{"version":"` + loopA.String() + `:3","unchanged":true}`,
 		},
 		{
 			name:  "state strings that look like API enum names",
-			snap:  loops.Snapshot{State: []byte(`{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]}`), Counter: 1},
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]}`), Counter: 1},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]},"version":"1"}`,
+			want:  `{"state":{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]},"version":"` + loopA.String() + `:1"}`,
+		},
+		{
+			name:  "caller has the same commit count of an earlier instance",
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":2}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {loopB.String() + ":3"}},
+			want:  `{"state":{"n":2},"version":"` + loopA.String() + `:3"}`,
+		},
+		{
+			name:  "caller sends a bare commit count",
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {"3"}},
+			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
 		},
 		{
 			name:  "opened and never committed",
@@ -138,14 +157,14 @@ func TestGetLoopStateReturnsCommittedState(t *testing.T) {
 		},
 		{
 			name:  "expired",
-			snap:  loops.Snapshot{State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
 			query: url.Values{"key": {"k"}},
 			want:  `{"state":null}`,
 		},
 		{
 			name:  "expired and caller has its version",
-			snap:  loops.Snapshot{State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
-			query: url.Values{"key": {"k"}, "version": {"3"}},
+			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
+			query: url.Values{"key": {"k"}, "version": {loopA.String() + ":3"}},
 			want:  `{"state":null}`,
 		},
 	} {

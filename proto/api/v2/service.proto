@@ -3123,7 +3123,7 @@ service V2 {
       summary: "Get loop state"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches the committed state of the instance of a loop function for a key. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and version 0. Send the version you already have to get unchanged: true and no state when nothing has committed since."
+      description: "Fetches the committed state of the instance of a loop function for a key. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
@@ -5442,9 +5442,9 @@ message GetLoopStateRequest {
       description: "Key of the loop instance"
     }
   ];
-  optional int64 version = 4 [
+  optional string version = 4 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Version the caller already has. When it is the current version, the state is left out and unchanged is true"
+      description: "Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is true"
     }
   ];
 }
@@ -5455,9 +5455,9 @@ message LoopState {
       description: "Committed state of the instance. Null when there is none, and left out when unchanged is true"
     }
   ];
-  int64 version = 2 [
+  string version = 2 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Number of commits the instance has made. 0 when it has none"
+      description: "Opaque version of the committed state. It changes on every commit and is never repeated by a later instance of the key. Empty when nothing has been committed"
     }
   ];
   bool unchanged = 3 [

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -120,11 +121,13 @@ func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateReque
 
 	metadata := &apiv2.ResponseMetadata{FetchedAt: timestamppb.New(time.Now())}
 
+	version := loopStateVersion(snap)
+
 	// a caller that says which version it has gets the state only when a
 	// later commit moved it.
-	if req.Version != nil && *req.Version > 0 && *req.Version == snap.Counter {
+	if version != "" && req.Version != nil && *req.Version == version {
 		return &apiv2.GetLoopStateResponse{
-			Data:     &apiv2.LoopState{Version: snap.Counter, Unchanged: true},
+			Data:     &apiv2.LoopState{Version: version, Unchanged: true},
 			Metadata: metadata,
 		}, nil
 	}
@@ -138,7 +141,17 @@ func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateReque
 	}
 
 	return &apiv2.GetLoopStateResponse{
-		Data:     &apiv2.LoopState{State: state, Version: snap.Counter},
+		Data:     &apiv2.LoopState{State: state, Version: version},
 		Metadata: metadata,
 	}, nil
+}
+
+// loopStateVersion names one commit of one instance.  the commit counter
+// starts again at 0 each time a key is opened, so the counter alone repeats
+// across instances of a key.  it is empty until the first commit.
+func loopStateVersion(snap loops.Snapshot) string {
+	if snap.Counter == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", snap.LoopID, snap.Counter)
 }
