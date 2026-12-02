@@ -369,6 +369,7 @@ func (c *Controller) Step(ctx context.Context) error {
 					Type:          CmdShrinkInSync,
 					ShardID:       shard.ShardID,
 					ExpectedEpoch: shard.Epoch,
+					ExpectedTerm:  shard.Term,
 					NodeID:        nodeID,
 				})
 				if err == nil {
@@ -470,11 +471,14 @@ func (c *Controller) Step(ctx context.Context) error {
 			continue
 		}
 		next, err := c.coord.Propose(ctx, Command{
-			Type:          CmdTransferPrimary,
-			ShardID:       shard.ShardID,
-			ExpectedEpoch: shard.Epoch,
-			FromNode:      shard.Primary,
-			ToNode:        target,
+			Type:              CmdTransferPrimary,
+			ShardID:           shard.ShardID,
+			ExpectedEpoch:     shard.Epoch,
+			ExpectedTerm:      shard.Term,
+			FromNode:          shard.Primary,
+			ToNode:            target,
+			CandidateBootID:   t.Nodes[target].BootID,
+			CommittedLSNFloor: primarySR.CommittedLSN,
 		})
 		if err == nil {
 			c.mu.Lock()
@@ -573,6 +577,8 @@ type electPlan struct {
 
 func isDefinitiveProposeRejection(err error) bool {
 	return errors.Is(err, ErrEpochMismatch) ||
+		errors.Is(err, ErrTermStale) ||
+		errors.Is(err, ErrNotPrimary) ||
 		errors.Is(err, ErrNotLeader) ||
 		errors.Is(err, ErrInvalidCommand) ||
 		errors.Is(err, ErrStaleCandidateTerm) ||
@@ -727,7 +733,7 @@ func (c *Controller) planElectInternal(
 		shrinkToPrimary := false
 		var fenceFollowers []string
 		for _, n := range shard.InSync {
-			if n == shard.Primary || n == cand.nodeID {
+			if n == shard.Primary || n == cand.NodeID {
 				continue
 			}
 			if !c.isNodeLive(t, reports, n, nowMono) || !c.nodeInSyncBootMatches(t, shard, n) {
@@ -740,19 +746,35 @@ func (c *Controller) planElectInternal(
 			}
 			fenceFollowers = append(fenceFollowers, n)
 		}
-		if len(fenceFollowers) == 0 && ((shard.Primary != "" && (!primaryLive || primaryRebooted || primaryUnhealthy) && cand.nodeID != shard.Primary) || (cand.nodeID == shard.Primary && primaryRebooted)) {
+		if len(fenceFollowers) == 0 && ((shard.Primary != "" && (!primaryLive || primaryRebooted || primaryUnhealthy) && cand.NodeID != shard.Primary) || (cand.NodeID == shard.Primary && primaryRebooted)) {
 			shrinkToPrimary = true
 		}
 
+		candBootID := t.Nodes[cand.NodeID].BootID
+		if rep, ok := reports[cand.NodeID]; ok && rep.Report.BootID != "" {
+			candBootID = rep.Report.BootID
+		}
+		var commitFloor uint64
+		if pRep, ok := reports[shard.Primary]; ok {
+			if psr, has := pRep.Report.Shards[shard.ShardID]; has {
+				commitFloor = psr.CommittedLSN
+			}
+		}
+		allReported := c.allInSyncReported(t, shard, reports, nowMono)
 		plans = append(plans, electPlan{
 			cmd: Command{
 				Type:                  CmdElectPrimary,
 				ShardID:               shard.ShardID,
 				ExpectedEpoch:         shard.Epoch,
-				NodeID:                cand.nodeID,
-				CandidateTerm:         cand.lastTerm,
-				CandidateLSN:          max(cand.appliedLSN, cand.durableLSN),
-				AuthoritativeRestart:  cand.authoritativeRestart,
+				ExpectedTerm:          shard.Term,
+				NodeID:                cand.NodeID,
+				CandidateBootID:       candBootID,
+				CandidateTerm:         cand.LastTerm,
+				CandidateLSN:          max(cand.AppliedLSN, cand.DurableLSN),
+				CandidateDurableLSN:   cand.DurableLSN,
+				CommittedLSNFloor:     commitFloor,
+				AllInSyncReported:     allReported,
+				AuthoritativeRestart:  cand.AuthoritativeRestart,
 				ShrinkInSyncToPrimary: shrinkToPrimary,
 			},
 			oldPrimary:     shard.Primary,
@@ -764,29 +786,71 @@ func (c *Controller) planElectInternal(
 	return plans
 }
 
-type electCandidate struct {
-	nodeID               string
-	bootMatches          bool
-	lastTerm             uint64
-	appliedLSN           uint64
-	durableLSN           uint64
-	inSync               bool
-	authoritativeRestart bool
+// ElectCandidate captures the fields used to deterministically rank failover
+// candidates. Exported so model checkers and tests share the exact production
+// ranking function without duplicating logic.
+type ElectCandidate struct {
+	NodeID               string
+	BootMatches          bool
+	LastTerm             uint64
+	AppliedLSN           uint64
+	DurableLSN           uint64
+	InSync               bool
+	AuthoritativeRestart bool
 }
 
 func (c *Controller) nodeInSyncBootMatches(t *Table, shard ShardRow, nodeID string) bool {
-	expected := shard.InSyncBootIDs[nodeID]
-	if expected == "" && nodeID == shard.Primary {
-		expected = shard.PrimaryBootID
-	}
-	if expected == "" {
+	return t.IsInSyncBootCurrent(shard.ShardID, nodeID)
+}
+
+// allInSyncReported reports whether every member currently in shard.InSync
+// (plus shard.PreBarrierInSync when the current term barrier is still pending)
+// is live and has sent a fresh shard report matching its current BootID.
+func (c *Controller) allInSyncReported(t *Table, shard ShardRow, reports map[string]NodeReportState, nowMono time.Duration) bool {
+	check := func(nodeID string) bool {
+		if !c.isNodeLive(t, reports, nodeID, nowMono) || !c.reportBootMatches(t, reports, nodeID) {
+			return false
+		}
+		if _, hasSR := reports[nodeID].Report.Shards[shard.ShardID]; !hasSR {
+			return false
+		}
 		return true
 	}
-	node, ok := t.Nodes[nodeID]
-	if !ok || node.BootID == "" {
-		return true
+	for _, n := range shard.InSync {
+		if !check(n) {
+			return false
+		}
 	}
-	return node.BootID == expected
+	if shard.MinCommittedTerm < shard.Term {
+		for _, n := range shard.PreBarrierInSync {
+			if !check(n) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// SelectElectCandidate runs the exact production failover candidate selection
+// and ranking logic for shard against the provided node reports. Exported so
+// protocol model checkers exercise the real controller selection rules.
+func (c *Controller) SelectElectCandidate(
+	t *Table,
+	shard ShardRow,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) (ElectCandidate, bool) {
+	return c.selectElectCandidate(t, shard, reports, nowMono)
+}
+
+// AllInSyncReported exports the dual-crash full-report check for model checkers.
+func (c *Controller) AllInSyncReported(
+	t *Table,
+	shard ShardRow,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) bool {
+	return c.allInSyncReported(t, shard, reports, nowMono)
 }
 
 func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportState, nodeID string) bool {
@@ -812,8 +876,8 @@ func (c *Controller) selectElectCandidate(
 	shard ShardRow,
 	reports map[string]NodeReportState,
 	nowMono time.Duration,
-) (electCandidate, bool) {
-	var best electCandidate
+) (ElectCandidate, bool) {
+	var best ElectCandidate
 	found := false
 
 	// When InSync is non-empty, never fall through to arbitrary non-ISR
@@ -839,15 +903,15 @@ func (c *Controller) selectElectCandidate(
 			if sr.LastTerm < shard.MinCommittedTerm {
 				continue
 			}
-			cand := electCandidate{
-				nodeID:      n,
-				bootMatches: true,
-				lastTerm:    sr.LastTerm,
-				appliedLSN:  sr.AppliedLSN,
-				durableLSN:  sr.DurableLSN,
-				inSync:      true,
+			cand := ElectCandidate{
+				NodeID:      n,
+				BootMatches: true,
+				LastTerm:    sr.LastTerm,
+				AppliedLSN:  sr.AppliedLSN,
+				DurableLSN:  sr.DurableLSN,
+				InSync:      true,
 			}
-			if !found || betterElectCandidate(cand, best) {
+			if !found || BetterElectCandidate(cand, best) {
 				best = cand
 				found = true
 			}
@@ -871,6 +935,14 @@ func (c *Controller) selectElectCandidate(
 				}
 			}
 		}
+		allRebooted := true
+		for _, m := range shard.InSync {
+			if c.nodeInSyncBootMatches(t, shard, m) {
+				allRebooted = false
+				break
+			}
+		}
+		dualCrashSafe := !t.WALDelayEnabled || c.allInSyncReported(t, shard, reports, nowMono)
 		for _, n := range eligible {
 			if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
@@ -883,16 +955,24 @@ func (c *Controller) selectElectCandidate(
 				continue
 			}
 			inSync := slices.Contains(shard.InSync, n)
-			cand := electCandidate{
-				nodeID:               n,
-				bootMatches:          inSync && c.nodeInSyncBootMatches(t, shard, n),
-				lastTerm:             sr.LastTerm,
-				appliedLSN:           sr.AppliedLSN,
-				durableLSN:           sr.DurableLSN,
-				inSync:               inSync,
-				authoritativeRestart: !inSync,
+			bootMatches := inSync && c.nodeInSyncBootMatches(t, shard, n)
+			if inSync {
+				if !bootMatches && (!allRebooted || !dualCrashSafe) {
+					continue
+				}
+			} else if t.WALDelayEnabled && (!allRebooted || !dualCrashSafe) {
+				continue
 			}
-			if !found || betterElectCandidate(cand, best) {
+			cand := ElectCandidate{
+				NodeID:               n,
+				BootMatches:          bootMatches,
+				LastTerm:             sr.LastTerm,
+				AppliedLSN:           sr.AppliedLSN,
+				DurableLSN:           sr.DurableLSN,
+				InSync:               inSync,
+				AuthoritativeRestart: !inSync,
+			}
+			if !found || BetterElectCandidate(cand, best) {
 				best = cand
 				found = true
 			}
@@ -914,15 +994,15 @@ func (c *Controller) selectElectCandidate(
 		if sr.LastTerm < shard.MinCommittedTerm {
 			continue
 		}
-		cand := electCandidate{
-			nodeID:               n,
-			lastTerm:             sr.LastTerm,
-			appliedLSN:           sr.AppliedLSN,
-			durableLSN:           sr.DurableLSN,
-			inSync:               false,
-			authoritativeRestart: true,
+		cand := ElectCandidate{
+			NodeID:               n,
+			LastTerm:             sr.LastTerm,
+			AppliedLSN:           sr.AppliedLSN,
+			DurableLSN:           sr.DurableLSN,
+			InSync:               false,
+			AuthoritativeRestart: true,
 		}
-		if !found || betterElectCandidate(cand, best) {
+		if !found || BetterElectCandidate(cand, best) {
 			best = cand
 			found = true
 		}
@@ -930,28 +1010,28 @@ func (c *Controller) selectElectCandidate(
 	return best, found
 }
 
-// betterElectCandidate orders failover candidates lexicographically by
+// BetterElectCandidate orders failover candidates lexicographically by
 // (un-rebooted ISR status, LastTerm, max(AppliedLSN, DurableLSN), DurableLSN,
 // InSync membership, ascending NodeID).
-func betterElectCandidate(a, b electCandidate) bool {
-	if a.bootMatches != b.bootMatches {
-		return a.bootMatches
+func BetterElectCandidate(a, b ElectCandidate) bool {
+	if a.BootMatches != b.BootMatches {
+		return a.BootMatches
 	}
-	if a.lastTerm != b.lastTerm {
-		return a.lastTerm > b.lastTerm
+	if a.LastTerm != b.LastTerm {
+		return a.LastTerm > b.LastTerm
 	}
-	aEff := max(a.appliedLSN, a.durableLSN)
-	bEff := max(b.appliedLSN, b.durableLSN)
+	aEff := max(a.AppliedLSN, a.DurableLSN)
+	bEff := max(b.AppliedLSN, b.DurableLSN)
 	if aEff != bEff {
 		return aEff > bEff
 	}
-	if a.durableLSN != b.durableLSN {
-		return a.durableLSN > b.durableLSN
+	if a.DurableLSN != b.DurableLSN {
+		return a.DurableLSN > b.DurableLSN
 	}
-	if a.inSync != b.inSync {
-		return a.inSync
+	if a.InSync != b.InSync {
+		return a.InSync
 	}
-	return a.nodeID < b.nodeID
+	return a.NodeID < b.NodeID
 }
 
 func (c *Controller) canPromoteOverOldPrimary(
@@ -1153,10 +1233,13 @@ func (c *Controller) ProposeLatencyShrink(ctx context.Context, shardID uint32, f
 		return ErrShardNotFound
 	}
 	if _, err := c.coord.Propose(ctx, Command{
-		Type:          CmdShrinkInSync,
-		ShardID:       shardID,
-		ExpectedEpoch: shard.Epoch,
-		NodeID:        followerID,
+		Type:           CmdShrinkInSync,
+		ShardID:        shardID,
+		ExpectedEpoch:  shard.Epoch,
+		ExpectedTerm:   shard.Term,
+		ProposerNodeID: shard.Primary,
+		ProposerBootID: shard.PrimaryBootID,
+		NodeID:         followerID,
 	}); err != nil {
 		return err
 	}
@@ -1211,10 +1294,13 @@ func (c *Controller) ProposeTimeoutShrink(ctx context.Context, shardID uint32, f
 		}
 	}
 	_, err := c.coord.Propose(ctx, Command{
-		Type:          CmdShrinkInSync,
-		ShardID:       shardID,
-		ExpectedEpoch: shard.Epoch,
-		NodeID:        followerID,
+		Type:           CmdShrinkInSync,
+		ShardID:        shardID,
+		ExpectedEpoch:  shard.Epoch,
+		ExpectedTerm:   shard.Term,
+		ProposerNodeID: shard.Primary,
+		ProposerBootID: shard.PrimaryBootID,
+		NodeID:         followerID,
 	})
 	return err
 }
@@ -1314,11 +1400,13 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 	// Step 3: Transfer leadership off fromNode while preserving full ISR.
 	if shard.Primary == fromNode {
 		return Command{
-			Type:          CmdTransferPrimary,
-			ShardID:       shardID,
-			ExpectedEpoch: shard.Epoch,
-			FromNode:      fromNode,
-			ToNode:        toNode,
+			Type:            CmdTransferPrimary,
+			ShardID:         shardID,
+			ExpectedEpoch:   shard.Epoch,
+			ExpectedTerm:    shard.Term,
+			FromNode:        fromNode,
+			ToNode:          toNode,
+			CandidateBootID: t.Nodes[toNode].BootID,
 		}, true
 	}
 
@@ -1328,6 +1416,7 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 			Type:          CmdShrinkInSync,
 			ShardID:       shardID,
 			ExpectedEpoch: shard.Epoch,
+			ExpectedTerm:  shard.Term,
 			NodeID:        fromNode,
 		}, true
 	}

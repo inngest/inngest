@@ -1128,7 +1128,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 				clientErrs = append(clientErrs, fmt.Errorf("LoadMetadata #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
 			}
-			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`)); err != nil {
+			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`)); err != nil && !errors.Is(err, statev2.ErrIdempotentResponse) {
 				clientErrMu.Lock()
 				clientErrs = append(clientErrs, fmt.Errorf("SaveStep #%d: %w", stepNum, err))
 				clientErrMu.Unlock()

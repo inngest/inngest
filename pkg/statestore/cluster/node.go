@@ -2310,11 +2310,13 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 		}
 
 		nextTbl, err := n.coord.Propose(ctx, Command{
-			Type:          CmdTransferPrimary,
-			ShardID:       shardID,
-			ExpectedEpoch: shard.Epoch,
-			FromNode:      shard.Primary,
-			ToNode:        toNodeID,
+			Type:            CmdTransferPrimary,
+			ShardID:         shardID,
+			ExpectedEpoch:   shard.Epoch,
+			ExpectedTerm:    shard.Term,
+			FromNode:        shard.Primary,
+			ToNode:          toNodeID,
+			CandidateBootID: tbl.Nodes[toNodeID].BootID,
 		})
 		if errors.Is(err, ErrEpochMismatch) {
 			continue
@@ -2326,6 +2328,8 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 			// loss), leave the self-fenced primary closed until Watch/Report
 			// delivers the authoritative routing table.
 			deterministicRejection := errors.Is(err, ErrInvalidCommand) ||
+				errors.Is(err, ErrTermStale) ||
+				errors.Is(err, ErrNotPrimary) ||
 				errors.Is(err, ErrShardNotFound) ||
 				errors.Is(err, ErrNodeNotFound)
 			if deterministicRejection && shard.Primary == n.cfg.NodeID {
@@ -2443,6 +2447,7 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 				Type:          CmdShrinkInSync,
 				ShardID:       shardID,
 				ExpectedEpoch: shard.Epoch,
+				ExpectedTerm:  shard.Term,
 				NodeID:        fromNodeID,
 			})
 			if errors.Is(err, ErrEpochMismatch) {

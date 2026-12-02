@@ -88,6 +88,9 @@ type ShardRow struct {
 	// elected primary has not yet durably confirmed its term barrier. It is
 	// cleared by CmdConfirmTermBarrier.
 	PreBarrierInSync []string `json:"pre_barrier_in_sync,omitempty"`
+	// CommittedLSNFloor records the highest committed LSN evidenced to the
+	// routing table on barrier confirmation, election, or leadership transfer.
+	CommittedLSNFloor uint64 `json:"committed_lsn_floor,omitempty"`
 }
 
 // WeightedShard pairs a run shard with its relative routing weight in an epoch.
@@ -112,16 +115,17 @@ type PlacementEpoch struct {
 // Table is the immutable, deterministic routing and ownership state machine.
 // Every Apply call returns a new Table and leaves the receiver unmodified.
 type Table struct {
-	Version        uint64              `json:"version"`
-	RF             int                 `json:"rf"`
-	NextNonce      uint64              `json:"next_nonce"`
-	NextShardID    uint32              `json:"next_shard_id"`
-	MaxLeaderNowMS int64               `json:"max_leader_now_ms,omitempty"`
-	Nodes          map[string]NodeRow  `json:"nodes"`
-	Shards         map[uint32]ShardRow `json:"shards"`
-	RunShardIDs    []uint32            `json:"run_shard_ids"`
-	IdemShardIDs   []uint32            `json:"idem_shard_ids"`
-	Epochs         []PlacementEpoch    `json:"epochs"`
+	Version         uint64              `json:"version"`
+	RF              int                 `json:"rf"`
+	WALDelayEnabled bool                `json:"wal_delay_enabled,omitempty"`
+	NextNonce       uint64              `json:"next_nonce"`
+	NextShardID     uint32              `json:"next_shard_id"`
+	MaxLeaderNowMS  int64               `json:"max_leader_now_ms,omitempty"`
+	Nodes           map[string]NodeRow  `json:"nodes"`
+	Shards          map[uint32]ShardRow `json:"shards"`
+	RunShardIDs     []uint32            `json:"run_shard_ids"`
+	IdemShardIDs    []uint32            `json:"idem_shard_ids"`
+	Epochs          []PlacementEpoch    `json:"epochs"`
 }
 
 // NewTable returns an initialized empty routing table.
@@ -159,6 +163,7 @@ type Command struct {
 	// CmdInit fields.
 	Nodes               []NodeRow `json:"nodes,omitempty"`
 	RF                  int       `json:"rf,omitempty"`
+	WALDelayEnabled     bool      `json:"wal_delay_enabled,omitempty"`
 	NumRunShards        int       `json:"num_run_shards,omitempty"`
 	NumIdemShards       int       `json:"num_idem_shards,omitempty"`
 	InitialEpochStartMS int64     `json:"initial_epoch_start_ms,omitempty"`
@@ -179,11 +184,21 @@ type Command struct {
 	// Shard-scoped command fields.
 	ShardID       uint32 `json:"shard_id,omitempty"`
 	ExpectedEpoch uint64 `json:"expected_epoch,omitempty"`
+	ExpectedTerm  uint64 `json:"expected_term,omitempty"`
 	NodeID        string `json:"node_id,omitempty"`
+
+	// Command evidence verified centrally by Table.Apply so every caller
+	// (controller passes, replicas, admin transfers) passes identical checks.
+	ProposerNodeID      string `json:"proposer_node_id,omitempty"`
+	ProposerBootID      string `json:"proposer_boot_id,omitempty"`
+	CandidateBootID     string `json:"candidate_boot_id,omitempty"`
+	CandidateDurableLSN uint64 `json:"candidate_durable_lsn,omitempty"`
+	CommittedLSNFloor   uint64 `json:"committed_lsn_floor,omitempty"`
 
 	// CmdElectPrimary fields.
 	CandidateTerm         uint64 `json:"candidate_term,omitempty"`
 	CandidateLSN          uint64 `json:"candidate_lsn,omitempty"`
+	AllInSyncReported     bool   `json:"all_in_sync_reported,omitempty"`
 	AuthoritativeRestart  bool   `json:"authoritative_restart,omitempty"`
 	ShrinkInSyncToPrimary bool   `json:"shrink_in_sync_to_primary,omitempty"`
 
@@ -274,16 +289,17 @@ func (t *Table) Clone() *Table {
 		return NewTable()
 	}
 	c := &Table{
-		Version:        t.Version,
-		RF:             t.RF,
-		NextNonce:      t.NextNonce,
-		NextShardID:    t.NextShardID,
-		MaxLeaderNowMS: t.MaxLeaderNowMS,
-		Nodes:          make(map[string]NodeRow, len(t.Nodes)),
-		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
-		RunShardIDs:    slices.Clone(t.RunShardIDs),
-		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
-		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
+		Version:         t.Version,
+		RF:              t.RF,
+		WALDelayEnabled: t.WALDelayEnabled,
+		NextNonce:       t.NextNonce,
+		NextShardID:     t.NextShardID,
+		MaxLeaderNowMS:  t.MaxLeaderNowMS,
+		Nodes:           make(map[string]NodeRow, len(t.Nodes)),
+		Shards:          make(map[uint32]ShardRow, len(t.Shards)),
+		RunShardIDs:     slices.Clone(t.RunShardIDs),
+		IdemShardIDs:    slices.Clone(t.IdemShardIDs),
+		Epochs:          make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
 		n.Protocols = maps.Clone(n.Protocols)
@@ -455,6 +471,7 @@ func (t *Table) Shard(id uint32) (ShardRow, bool) {
 	}
 	s.Replicas = slices.Clone(s.Replicas)
 	s.InSync = slices.Clone(s.InSync)
+	s.InSyncBootIDs = maps.Clone(s.InSyncBootIDs)
 	s.PreBarrierInSync = slices.Clone(s.PreBarrierInSync)
 	return s, true
 }
@@ -470,6 +487,7 @@ func (t *Table) ShardsForNode(nodeID string) []ShardRow {
 		if slices.Contains(s.Replicas, nodeID) {
 			s.Replicas = slices.Clone(s.Replicas)
 			s.InSync = slices.Clone(s.InSync)
+			s.InSyncBootIDs = maps.Clone(s.InSyncBootIDs)
 			s.PreBarrierInSync = slices.Clone(s.PreBarrierInSync)
 			out = append(out, s)
 		}
@@ -634,6 +652,7 @@ func (t *Table) applyInit(cmd Command) error {
 	}
 
 	t.RF = rf
+	t.WALDelayEnabled = cmd.WALDelayEnabled
 	primaryCounts := map[string]int{}
 	replicaCounts := map[string]int{}
 	azCounts := map[string]int{}
@@ -803,6 +822,9 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		return fmt.Errorf("%w: boot ID is required", ErrInvalidCommand)
 	}
 	old, exists := t.Nodes[cmd.Node.ID]
+	if exists && old.Removed && !cmd.Force {
+		return fmt.Errorf("%w: removed node %q cannot re-register without Force", ErrInvalidCommand, cmd.Node.ID)
+	}
 
 	weight := cmd.Node.Weight
 	if weight == 0 {
@@ -1050,10 +1072,166 @@ func (t *Table) applyAddShards(cmd Command) error {
 	return nil
 }
 
+// IsInSyncBootCurrent reports whether nodeID is an InSync member of shardID
+// whose current NodeRow.BootID matches the BootID recorded when it joined or
+// confirmed InSync on this shard. Under WALDelay > 0, a member whose BootID
+// changed after a crash has lost its live in-sync membership unless its durable
+// LSN covers the shard's commit point (or every InSync member rebooted).
+func (t *Table) IsInSyncBootCurrent(shardID uint32, nodeID string) bool {
+	if t == nil {
+		return false
+	}
+	shard, ok := t.Shards[shardID]
+	if !ok {
+		return false
+	}
+	return t.isInSyncBootCurrentRow(shard, nodeID)
+}
+
+func (t *Table) isInSyncBootCurrentRow(shard ShardRow, nodeID string) bool {
+	if !slices.Contains(shard.InSync, nodeID) {
+		return false
+	}
+	expected := shard.InSyncBootIDs[nodeID]
+	if expected == "" && nodeID == shard.Primary {
+		expected = shard.PrimaryBootID
+	}
+	if expected == "" {
+		return true
+	}
+	node, ok := t.Nodes[nodeID]
+	if !ok || node.BootID == "" {
+		return true
+	}
+	return node.BootID == expected
+}
+
+func (t *Table) allInSyncRebooted(shard ShardRow) bool {
+	if len(shard.InSync) == 0 {
+		return true
+	}
+	for _, id := range shard.InSync {
+		if t.isInSyncBootCurrentRow(shard, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateInvariants checks every structural routing-table invariant and
+// returns a descriptive error if any invariant is violated.
+func (t *Table) ValidateInvariants() error {
+	if t == nil {
+		return errors.New("table is nil")
+	}
+	for id, n := range t.Nodes {
+		if n.ID != id {
+			return fmt.Errorf("node map key %q != NodeRow.ID %q", id, n.ID)
+		}
+	}
+	seenRun := make(map[uint32]bool, len(t.RunShardIDs))
+	for _, id := range t.RunShardIDs {
+		if seenRun[id] {
+			return fmt.Errorf("duplicate run shard ID %d", id)
+		}
+		seenRun[id] = true
+		s, ok := t.Shards[id]
+		if !ok || s.Kind != ShardKindRun {
+			return fmt.Errorf("run shard ID %d missing or wrong kind", id)
+		}
+	}
+	seenIdem := make(map[uint32]bool, len(t.IdemShardIDs))
+	for _, id := range t.IdemShardIDs {
+		if seenIdem[id] {
+			return fmt.Errorf("duplicate idem shard ID %d", id)
+		}
+		seenIdem[id] = true
+		s, ok := t.Shards[id]
+		if !ok || s.Kind != ShardKindIdem {
+			return fmt.Errorf("idem shard ID %d missing or wrong kind", id)
+		}
+	}
+	if len(seenRun)+len(seenIdem) != len(t.Shards) {
+		return fmt.Errorf("shard index mismatch: run=%d idem=%d total=%d", len(seenRun), len(seenIdem), len(t.Shards))
+	}
+	for id, s := range t.Shards {
+		if s.ShardID != id {
+			return fmt.Errorf("shard map key %d != ShardRow.ShardID %d", id, s.ShardID)
+		}
+		if s.Epoch < 1 || s.Term < 1 {
+			return fmt.Errorf("shard %d invalid epoch=%d term=%d", id, s.Epoch, s.Term)
+		}
+		if s.MinCommittedTerm > s.Term {
+			return fmt.Errorf("shard %d MinCommittedTerm %d > Term %d", id, s.MinCommittedTerm, s.Term)
+		}
+		if len(s.Replicas) == 0 {
+			return fmt.Errorf("shard %d has empty Replicas", id)
+		}
+		seenRep := make(map[string]bool, len(s.Replicas))
+		for _, r := range s.Replicas {
+			if seenRep[r] {
+				return fmt.Errorf("shard %d duplicate replica %q", id, r)
+			}
+			seenRep[r] = true
+			if _, ok := t.Nodes[r]; !ok {
+				return fmt.Errorf("shard %d replica %q missing from Nodes", id, r)
+			}
+		}
+		if len(s.InSync) == 0 {
+			return fmt.Errorf("shard %d has empty InSync", id)
+		}
+		seenISR := make(map[string]bool, len(s.InSync))
+		for _, r := range s.InSync {
+			if seenISR[r] {
+				return fmt.Errorf("shard %d duplicate InSync member %q", id, r)
+			}
+			seenISR[r] = true
+			if !seenRep[r] {
+				return fmt.Errorf("shard %d InSync member %q not in Replicas", id, r)
+			}
+		}
+		if s.Primary != "" {
+			if !seenISR[s.Primary] {
+				return fmt.Errorf("shard %d primary %q not in InSync", id, s.Primary)
+			}
+			if b, ok := s.InSyncBootIDs[s.Primary]; ok && s.PrimaryBootID != "" && b != "" && b != s.PrimaryBootID {
+				return fmt.Errorf("shard %d PrimaryBootID %q != InSyncBootIDs[%q] %q", id, s.PrimaryBootID, s.Primary, b)
+			}
+		}
+		for nid := range s.InSyncBootIDs {
+			if !seenISR[nid] {
+				return fmt.Errorf("shard %d InSyncBootIDs contains non-InSync node %q", id, nid)
+			}
+		}
+		if s.MinCommittedTerm == s.Term && len(s.PreBarrierInSync) > 0 {
+			return fmt.Errorf("shard %d has non-empty PreBarrierInSync after term barrier confirmed", id)
+		}
+	}
+	for i, ep := range t.Epochs {
+		if i > 0 {
+			prev := t.Epochs[i-1]
+			if ep.EpochID <= prev.EpochID || ep.StartMS <= prev.StartMS {
+				return fmt.Errorf("non-monotonic epoch %d after %d", ep.EpochID, prev.EpochID)
+			}
+		}
+		seenEp := make(map[uint32]bool, len(ep.Shards))
+		for _, ws := range ep.Shards {
+			if ws.Weight == 0 || seenEp[ws.ShardID] || !seenRun[ws.ShardID] {
+				return fmt.Errorf("epoch %d invalid weighted shard %+v", ep.EpochID, ws)
+			}
+			seenEp[ws.ShardID] = true
+		}
+	}
+	return nil
+}
+
 func (t *Table) applyElectPrimary(cmd Command) error {
 	shard, err := t.shardAtEpoch(cmd.ShardID, cmd.ExpectedEpoch)
 	if err != nil {
 		return err
+	}
+	if cmd.ExpectedTerm != 0 && shard.Term != cmd.ExpectedTerm {
+		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
 	}
 	if cmd.NodeID == "" {
 		return fmt.Errorf("%w: candidate node ID is required", ErrInvalidCommand)
@@ -1065,24 +1243,58 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 	if node.Removed {
 		return fmt.Errorf("%w: node %q is removed", ErrInvalidCommand, cmd.NodeID)
 	}
+	if cmd.CandidateBootID != "" && node.BootID != "" && cmd.CandidateBootID != node.BootID {
+		return fmt.Errorf("%w: candidate %q stale boot ID %q != current %q", ErrInvalidCommand, cmd.NodeID, cmd.CandidateBootID, node.BootID)
+	}
 	if !slices.Contains(shard.Replicas, cmd.NodeID) {
 		return fmt.Errorf("%w: node %q is not a replica of shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
-	}
-	if !cmd.AuthoritativeRestart && !slices.Contains(shard.InSync, cmd.NodeID) {
-		return fmt.Errorf("%w: node %q is not in sync on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 	}
 	if cmd.CandidateTerm < shard.MinCommittedTerm {
 		return fmt.Errorf("%w: candidate %q term %d < shard %d min committed term %d",
 			ErrStaleCandidateTerm, cmd.NodeID, cmd.CandidateTerm, cmd.ShardID, shard.MinCommittedTerm)
 	}
 
+	dualCrashSafe := !t.WALDelayEnabled || cmd.AllInSyncReported
+	preBarrierEligible := shard.MinCommittedTerm < shard.Term && slices.Contains(shard.PreBarrierInSync, cmd.NodeID)
+	if slices.Contains(shard.InSync, cmd.NodeID) {
+		// Single reboot rule: a member that rebooted has lost its live in-sync
+		// membership while any un-rebooted InSync peer remains; under WALDelay > 0,
+		// total-crash recovery additionally requires every InSync peer to have
+		// reported on its current BootID before electing.
+		if !t.isInSyncBootCurrentRow(shard, cmd.NodeID) && (!t.allInSyncRebooted(shard) || !dualCrashSafe) {
+			return fmt.Errorf("%w: rebooted node %q cannot be elected on shard %d without all in-sync peers rebooted and reporting",
+				ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+		}
+	} else {
+		if !cmd.AuthoritativeRestart || (len(shard.InSync) > 0 && !preBarrierEligible) {
+			return fmt.Errorf("%w: node %q is not in sync on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+		}
+		if len(shard.InSync) > 0 && t.WALDelayEnabled && (!t.allInSyncRebooted(shard) || !dualCrashSafe) {
+			return fmt.Errorf("%w: pre-barrier recovery of %q on shard %d requires all in-sync peers rebooted and reporting under WALDelay",
+				ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+		}
+	}
+
 	if shard.MinCommittedTerm == shard.Term || len(shard.PreBarrierInSync) == 0 {
-		shard.PreBarrierInSync = slices.Clone(shard.InSync)
+		if t.allInSyncRebooted(shard) {
+			shard.PreBarrierInSync = slices.Clone(shard.InSync)
+		} else {
+			pre := make([]string, 0, len(shard.InSync))
+			for _, id := range shard.InSync {
+				if t.isInSyncBootCurrentRow(shard, id) {
+					pre = append(pre, id)
+				}
+			}
+			shard.PreBarrierInSync = pre
+		}
 	}
 	shard.Primary = cmd.NodeID
 	shard.PrimaryBootID = node.BootID
 	shard.Term++
 	shard.Epoch++
+	if floor := max(cmd.CandidateDurableLSN, cmd.CommittedLSNFloor); floor > shard.CommittedLSNFloor {
+		shard.CommittedLSNFloor = floor
+	}
 	if cmd.ShrinkInSyncToPrimary {
 		shard.InSync = []string{cmd.NodeID}
 		if node.BootID != "" {
@@ -1122,8 +1334,17 @@ func (t *Table) applyConfirmTermBarrier(cmd Command) error {
 	if shard.Term != cmd.Term {
 		return fmt.Errorf("%w: shard %d term is %d, not %d", ErrInvalidCommand, cmd.ShardID, shard.Term, cmd.Term)
 	}
+	if cmd.ProposerBootID != "" && shard.PrimaryBootID != "" && cmd.ProposerBootID != shard.PrimaryBootID {
+		return fmt.Errorf("%w: primary %q boot ID %q != current primary boot %q", ErrInvalidCommand, cmd.NodeID, cmd.ProposerBootID, shard.PrimaryBootID)
+	}
+	if !t.isInSyncBootCurrentRow(shard, shard.Primary) {
+		return fmt.Errorf("%w: primary %q rebooted on shard %d and cannot confirm term %d barrier", ErrInvalidCommand, shard.Primary, cmd.ShardID, cmd.Term)
+	}
 	if shard.MinCommittedTerm < cmd.Term {
 		shard.MinCommittedTerm = cmd.Term
+	}
+	if floor := max(cmd.CandidateDurableLSN, cmd.CommittedLSNFloor); floor > shard.CommittedLSNFloor {
+		shard.CommittedLSNFloor = floor
 	}
 	shard.PreBarrierInSync = nil
 	shard.Epoch++
@@ -1136,22 +1357,66 @@ func (t *Table) applyTransferPrimary(cmd Command) error {
 	if err != nil {
 		return err
 	}
+	if cmd.ExpectedTerm != 0 && shard.Term != cmd.ExpectedTerm {
+		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
+	}
 	if cmd.FromNode == "" || cmd.ToNode == "" || cmd.FromNode == cmd.ToNode {
 		return fmt.Errorf("%w: invalid transfer %q -> %q", ErrInvalidCommand, cmd.FromNode, cmd.ToNode)
 	}
 	if shard.Primary != cmd.FromNode {
 		return fmt.Errorf("%w: shard %d primary is %q, not %q", ErrInvalidCommand, cmd.ShardID, shard.Primary, cmd.FromNode)
 	}
+	if cmd.ProposerNodeID != "" && cmd.ProposerNodeID != shard.Primary {
+		return fmt.Errorf("%w: transfer proposer %q is not primary %q", ErrInvalidCommand, cmd.ProposerNodeID, shard.Primary)
+	}
+	if cmd.ProposerBootID != "" && shard.PrimaryBootID != "" && cmd.ProposerBootID != shard.PrimaryBootID {
+		return fmt.Errorf("%w: transfer proposer boot %q != primary boot %q", ErrInvalidCommand, cmd.ProposerBootID, shard.PrimaryBootID)
+	}
+	toNode, ok := t.Nodes[cmd.ToNode]
+	if !ok {
+		return fmt.Errorf("%w: node %q", ErrNodeNotFound, cmd.ToNode)
+	}
+	if toNode.Removed {
+		return fmt.Errorf("%w: target %q is removed", ErrInvalidCommand, cmd.ToNode)
+	}
 	if !slices.Contains(shard.InSync, cmd.ToNode) {
 		return fmt.Errorf("%w: target %q is not in sync on shard %d", ErrInvalidCommand, cmd.ToNode, cmd.ShardID)
+	}
+	if !t.isInSyncBootCurrentRow(shard, cmd.FromNode) {
+		return fmt.Errorf("%w: primary %q rebooted on shard %d", ErrInvalidCommand, cmd.FromNode, cmd.ShardID)
+	}
+	if !t.isInSyncBootCurrentRow(shard, cmd.ToNode) {
+		return fmt.Errorf("%w: transfer target %q rebooted and lost in-sync membership on shard %d", ErrInvalidCommand, cmd.ToNode, cmd.ShardID)
+	}
+	if cmd.CandidateBootID != "" && toNode.BootID != "" && cmd.CandidateBootID != toNode.BootID {
+		return fmt.Errorf("%w: target %q boot ID %q != current %q", ErrInvalidCommand, cmd.ToNode, cmd.CandidateBootID, toNode.BootID)
 	}
 	// Transferring leadership keeps FromNode in InSync so replication factor
 	// does not dip during planned handoffs.
 	if shard.MinCommittedTerm == shard.Term || len(shard.PreBarrierInSync) == 0 {
-		shard.PreBarrierInSync = slices.Clone(shard.InSync)
+		if t.allInSyncRebooted(shard) {
+			shard.PreBarrierInSync = slices.Clone(shard.InSync)
+		} else {
+			pre := make([]string, 0, len(shard.InSync))
+			for _, id := range shard.InSync {
+				if t.isInSyncBootCurrentRow(shard, id) {
+					pre = append(pre, id)
+				}
+			}
+			shard.PreBarrierInSync = pre
+		}
 	}
 	shard.Primary = cmd.ToNode
-	shard.PrimaryBootID = t.Nodes[cmd.ToNode].BootID
+	shard.PrimaryBootID = toNode.BootID
+	if toNode.BootID != "" {
+		if shard.InSyncBootIDs == nil {
+			shard.InSyncBootIDs = make(map[string]string, len(shard.InSync))
+		}
+		shard.InSyncBootIDs[cmd.ToNode] = toNode.BootID
+	}
+	if cmd.CommittedLSNFloor > shard.CommittedLSNFloor {
+		shard.CommittedLSNFloor = cmd.CommittedLSNFloor
+	}
 	shard.Term++
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
@@ -1162,6 +1427,20 @@ func (t *Table) applyShrinkInSync(cmd Command) error {
 	shard, err := t.shardAtEpoch(cmd.ShardID, cmd.ExpectedEpoch)
 	if err != nil {
 		return err
+	}
+	if cmd.ExpectedTerm != 0 && shard.Term != cmd.ExpectedTerm {
+		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
+	}
+	if cmd.ProposerNodeID != "" {
+		if cmd.ProposerNodeID != shard.Primary {
+			return fmt.Errorf("%w: shrink proposer %q is not primary %q on shard %d", ErrNotPrimary, cmd.ProposerNodeID, shard.Primary, cmd.ShardID)
+		}
+		if !t.isInSyncBootCurrentRow(shard, cmd.ProposerNodeID) {
+			return fmt.Errorf("%w: shrink proposer %q rebooted on shard %d", ErrNotPrimary, cmd.ProposerNodeID, cmd.ShardID)
+		}
+		if cmd.ProposerBootID != "" && shard.PrimaryBootID != "" && cmd.ProposerBootID != shard.PrimaryBootID {
+			return fmt.Errorf("%w: shrink proposer boot %q != primary boot %q", ErrNotPrimary, cmd.ProposerBootID, shard.PrimaryBootID)
+		}
 	}
 	if cmd.NodeID == shard.Primary {
 		return fmt.Errorf("%w: cannot shrink primary %q from shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
@@ -1184,12 +1463,29 @@ func (t *Table) applyExpandInSync(cmd Command) error {
 	if err != nil {
 		return err
 	}
+	if cmd.ExpectedTerm != 0 && shard.Term != cmd.ExpectedTerm {
+		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
+	}
+	if cmd.ProposerNodeID != "" {
+		if cmd.ProposerNodeID != shard.Primary {
+			return fmt.Errorf("%w: expand proposer %q is not primary %q on shard %d", ErrNotPrimary, cmd.ProposerNodeID, shard.Primary, cmd.ShardID)
+		}
+		if !t.isInSyncBootCurrentRow(shard, cmd.ProposerNodeID) {
+			return fmt.Errorf("%w: expand proposer %q rebooted on shard %d", ErrNotPrimary, cmd.ProposerNodeID, cmd.ShardID)
+		}
+		if cmd.ProposerBootID != "" && shard.PrimaryBootID != "" && cmd.ProposerBootID != shard.PrimaryBootID {
+			return fmt.Errorf("%w: expand proposer boot %q != primary boot %q", ErrNotPrimary, cmd.ProposerBootID, shard.PrimaryBootID)
+		}
+	}
 	node, ok := t.Nodes[cmd.NodeID]
 	if !ok {
 		return fmt.Errorf("%w: node %q", ErrNodeNotFound, cmd.NodeID)
 	}
 	if node.Removed {
 		return fmt.Errorf("%w: node %q is removed", ErrInvalidCommand, cmd.NodeID)
+	}
+	if cmd.CandidateBootID != "" && node.BootID != "" && cmd.CandidateBootID != node.BootID {
+		return fmt.Errorf("%w: expand target %q boot ID %q != current %q", ErrInvalidCommand, cmd.NodeID, cmd.CandidateBootID, node.BootID)
 	}
 	if !slices.Contains(shard.Replicas, cmd.NodeID) {
 		return fmt.Errorf("%w: node %q is not a replica of shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)

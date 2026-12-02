@@ -876,10 +876,14 @@ func (r *Replica) completePromotion(
 	// only older-term replicas that fail MinCommittedTerm.
 	if (r.cfg.ProposeFunc != nil || r.cfg.Coordinator != nil) && shard.MinCommittedTerm < shard.Term {
 		updatedTbl, err := r.propose(ctx, Command{
-			Type:    CmdConfirmTermBarrier,
-			ShardID: r.shardID,
-			NodeID:  r.nodeID,
-			Term:    shard.Term,
+			Type:                CmdConfirmTermBarrier,
+			ShardID:             r.shardID,
+			NodeID:              r.nodeID,
+			ProposerNodeID:      r.nodeID,
+			ProposerBootID:      r.cfg.BootID,
+			Term:                shard.Term,
+			CandidateDurableLSN: curLSN,
+			CommittedLSNFloor:   curLSN,
 		})
 		if err != nil {
 			r.stopActiveReplicator()
@@ -1689,10 +1693,13 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 			return
 		}
 		_, _ = r.propose(ctx, Command{
-			Type:          CmdShrinkInSync,
-			ShardID:       r.shardID,
-			ExpectedEpoch: shard.Epoch,
-			NodeID:        peerID,
+			Type:           CmdShrinkInSync,
+			ShardID:        r.shardID,
+			ExpectedEpoch:  shard.Epoch,
+			ExpectedTerm:   shard.Term,
+			ProposerNodeID: r.nodeID,
+			ProposerBootID: r.cfg.BootID,
+			NodeID:         peerID,
 		})
 	}()
 }
@@ -1746,6 +1753,8 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, _ uin
 
 		isDefinitiveReject := func(err error) bool {
 			return errors.Is(err, ErrEpochMismatch) ||
+				errors.Is(err, ErrTermStale) ||
+				errors.Is(err, ErrNotPrimary) ||
 				errors.Is(err, ErrNotLeader) ||
 				errors.Is(err, ErrInvalidCommand) ||
 				errors.Is(err, ErrShardNotFound) ||
@@ -1754,11 +1763,21 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, _ uin
 
 		for {
 			ctx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
+			var peerBootID string
+			if curTbl := currentTable(); curTbl != nil {
+				if peerRow, hasPeer := curTbl.Node(peerID); hasPeer {
+					peerBootID = peerRow.BootID
+				}
+			}
 			updatedTbl, err := r.propose(ctx, Command{
-				Type:          CmdExpandInSync,
-				ShardID:       r.shardID,
-				ExpectedEpoch: attemptEpoch,
-				NodeID:        peerID,
+				Type:            CmdExpandInSync,
+				ShardID:         r.shardID,
+				ExpectedEpoch:   attemptEpoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  r.nodeID,
+				ProposerBootID:  r.cfg.BootID,
+				CandidateBootID: peerBootID,
+				NodeID:          peerID,
 			})
 			cancel()
 
@@ -2027,6 +2046,7 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		catchupStarting := r.catchupStarting
 		curTerm := r.term
 		curEpoch := r.epoch
+		curTbl := r.table
 		r.mu.Unlock()
 		if promoting {
 			return MsgReplAck, EncodeReplAck(ReplAckMsg{
@@ -2046,6 +2066,24 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				OK:      false,
 				ErrMsg:  "replica catchup in progress",
 			}), nil
+		}
+		if curTbl != nil {
+			if row, ok := curTbl.Shard(r.shardID); ok && slices.Contains(row.InSync, r.nodeID) {
+				staleLocalBoot := r.cfg.BootID != "" && row.InSyncBootIDs[r.nodeID] != "" && r.cfg.BootID != row.InSyncBootIDs[r.nodeID]
+				if staleLocalBoot || !curTbl.IsInSyncBootCurrent(r.shardID, r.nodeID) {
+					// A member that rebooted has lost its live in-sync membership
+					// until shrunk and re-expanded with its current BootID, so it
+					// must not acknowledge live commits under a stale InSyncBootID.
+					return MsgReplAck, EncodeReplAck(ReplAckMsg{
+						ShardID:     r.shardID,
+						Epoch:       curEpoch,
+						Term:        curTerm,
+						OK:          false,
+						NeedCatchup: true,
+						ErrMsg:      "replica rebooted since joining InSync",
+					}), nil
+				}
+			}
 		}
 		switch mode {
 		case ModeCatchup, ModeStopped:

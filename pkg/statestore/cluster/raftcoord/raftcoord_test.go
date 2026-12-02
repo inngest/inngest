@@ -300,9 +300,10 @@ func TestRaftLeaderKillAndGraceWindowEnforcement(t *testing.T) {
 
 	// Report only the non-primary follower to the new leader while inside grace window.
 	follower := shard.Replicas[1]
+	fNode, _ := newLeader.coord.Table().Node(follower)
 	_, err = newLeader.coord.Report(ctx, cluster.NodeReport{
 		NodeID: follower,
-		BootID: "boot-f",
+		BootID: fNode.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			shard.ShardID: {ShardID: shard.ShardID, LastTerm: 1, DurableLSN: 50, Open: true},
 		},
@@ -322,7 +323,7 @@ func TestRaftLeaderKillAndGraceWindowEnforcement(t *testing.T) {
 	tc.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 100*time.Millisecond)
 	_, err = newLeader.coord.Report(ctx, cluster.NodeReport{
 		NodeID: follower,
-		BootID: "boot-f",
+		BootID: fNode.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			shard.ShardID: {ShardID: shard.ShardID, LastTerm: 1, DurableLSN: 50, Open: true},
 		},
@@ -337,7 +338,7 @@ func TestRaftLeaderKillAndGraceWindowEnforcement(t *testing.T) {
 	tc.clk.Advance(600 * time.Millisecond)
 	_, err = newLeader.coord.Report(ctx, cluster.NodeReport{
 		NodeID: follower,
-		BootID: "boot-f",
+		BootID: fNode.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			shard.ShardID: {ShardID: shard.ShardID, LastTerm: 1, DurableLSN: 50, Open: true},
 		},

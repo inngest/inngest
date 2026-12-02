@@ -189,24 +189,27 @@ type gateClusterOpts struct {
 	controllerCfg   *cluster.ControllerConfig
 	engineOpts      []engine.Option
 	partitionable   bool
+	prodTopology    bool
 }
 
 type gateCluster struct {
-	t           *testing.T
-	opts        gateClusterOpts
-	clk         *sim.SimClock
-	mt          *cluster.MemTransport
-	coord       *cluster.MemCoordinator
-	ctrl        *cluster.Controller
-	disks       map[string]*gateNodeDisk
-	nodes       map[string]*cluster.Node
-	nodeOrder   []string
-	nodeSpecs   map[string]gateNodeSpec
-	nodePart    map[string]*atomic.Bool
-	nodeCancels map[string]context.CancelFunc
-	client      *cluster.Client
-	ctx         context.Context
-	cancel      context.CancelFunc
+	t               *testing.T
+	opts            gateClusterOpts
+	clk             *sim.SimClock
+	mt              *cluster.MemTransport
+	coord           *cluster.MemCoordinator
+	ctrl            *cluster.Controller
+	coordLeaderNode *cluster.Node
+	disks           map[string]*gateNodeDisk
+	nodes           map[string]*cluster.Node
+	remoteCoords    map[string]*cluster.RemoteCoordinator
+	nodeOrder    []string
+	nodeSpecs    map[string]gateNodeSpec
+	nodePart     map[string]*atomic.Bool
+	nodeCancels  map[string]context.CancelFunc
+	client       *cluster.Client
+	ctx          context.Context
+	cancel       context.CancelFunc
 	// replClockMu prevents discrete SimClock jumps from straddling synchronous
 	// MsgReplBatch ApplyReplicated calls when walDelay == 0, avoiding synthetic
 	// multi-hundred-millisecond apply latency samples in tests.
@@ -244,18 +247,19 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	gc := &gateCluster{
-		t:           t,
-		opts:        opts,
-		clk:         clk,
-		mt:          mt,
-		coord:       coord,
-		disks:       make(map[string]*gateNodeDisk, len(opts.nodes)),
-		nodes:       make(map[string]*cluster.Node, len(opts.nodes)),
-		nodeSpecs:   make(map[string]gateNodeSpec, len(opts.nodes)),
-		nodePart:    make(map[string]*atomic.Bool, len(opts.nodes)),
-		nodeCancels: make(map[string]context.CancelFunc, len(opts.nodes)),
-		ctx:         ctx,
-		cancel:      cancel,
+		t:            t,
+		opts:         opts,
+		clk:          clk,
+		mt:           mt,
+		coord:        coord,
+		disks:        make(map[string]*gateNodeDisk, len(opts.nodes)),
+		nodes:        make(map[string]*cluster.Node, len(opts.nodes)),
+		remoteCoords: make(map[string]*cluster.RemoteCoordinator, len(opts.nodes)),
+		nodeSpecs:    make(map[string]gateNodeSpec, len(opts.nodes)),
+		nodePart:     make(map[string]*atomic.Bool, len(opts.nodes)),
+		nodeCancels:  make(map[string]context.CancelFunc, len(opts.nodes)),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 
 	var cc cluster.ControllerConfig
@@ -270,6 +274,10 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 		cc.TransferPrepareFunc = gc.sendTransferPrepare
 	}
 	gc.ctrl = cluster.NewController(coord, cc)
+
+	if opts.prodTopology {
+		gc.startCoordinatorLeaderNode("coord-leader:9000")
+	}
 
 	initRows := make([]cluster.NodeRow, len(opts.nodes))
 	for i, spec := range opts.nodes {
@@ -299,11 +307,12 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 	}
 
 	if _, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdInit,
-		Nodes:         initRows,
-		RF:            opts.rf,
-		NumRunShards:  opts.numRunShards,
-		NumIdemShards: opts.numIdemShards,
+		Type:            cluster.CmdInit,
+		Nodes:           initRows,
+		RF:              opts.rf,
+		WALDelayEnabled: opts.walDelay > 0,
+		NumRunShards:    opts.numRunShards,
+		NumIdemShards:   opts.numIdemShards,
 	}); err != nil {
 		gc.close()
 		t.Fatalf("CmdInit: %v", err)
@@ -376,7 +385,48 @@ func (gc *gateCluster) sendTransferPrepare(ctx context.Context, nodeID string, s
 	return cluster.ErrPeerUnavailable
 }
 
+func (gc *gateCluster) startCoordinatorLeaderNode(addr string) {
+	gc.t.Helper()
+	leaderDisk := newGateNodeDisk(999_001)
+	leaderNode, err := cluster.NewNode(cluster.NodeConfig{
+		NodeID:         "coord-leader",
+		Addr:           addr,
+		AZ:             "az-coord",
+		BootID:         "coord-leader-boot-1",
+		WALFS:          leaderDisk.walFS,
+		ShardFSFactory: leaderDisk.shardFactory(),
+		Clock:          gc.clk,
+		Coordinator:    gc.coord,
+		Controller:     gc.ctrl,
+		Transport:      gc.mt.Client(addr),
+		CommitLevel:    gc.opts.commitLevel,
+		ReportInterval: gc.opts.reportInterval,
+	})
+	if err != nil {
+		gc.t.Fatalf("NewNode(coord-leader): %v", err)
+	}
+	gc.coordLeaderNode = leaderNode
+	gc.mt.Register(addr, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		return leaderNode.HandleRPC(ctx, msgID, payload)
+	})
+}
+
 func (gc *gateCluster) coordForNode(nodeID string) cluster.Coordinator {
+	if gc.opts.prodTopology {
+		spec := gc.nodeSpecs[nodeID]
+		rc, err := cluster.NewRemoteCoordinator(cluster.RemoteCoordinatorConfig{
+			Transport:    gc.mt.Client(spec.Addr),
+			Seeds:        []string{"coord-leader:9000"},
+			Clock:        gc.clk,
+			WatchTimeout: 500 * time.Millisecond,
+			RetryBackoff: 10 * time.Millisecond,
+		})
+		if err != nil {
+			gc.t.Fatalf("NewRemoteCoordinator(%s): %v", nodeID, err)
+		}
+		gc.remoteCoords[nodeID] = rc
+		return rc
+	}
 	if !gc.opts.partitionable {
 		return gc.coord
 	}
@@ -388,6 +438,11 @@ func (gc *gateCluster) coordForNode(nodeID string) cluster.Coordinator {
 }
 
 func (gc *gateCluster) ctrlForNode(nodeID string) *cluster.Controller {
+	if gc.opts.prodTopology {
+		// Production topology: Controller runs exclusively on the coordinator
+		// leader, never directly on non-leader storage nodes.
+		return nil
+	}
 	if !gc.opts.partitionable {
 		return gc.ctrl
 	}
@@ -486,6 +541,10 @@ func (gc *gateCluster) crashNode(nodeID string, mode sim.PowerLossMode) {
 		_ = node.Close()
 		delete(gc.nodes, nodeID)
 	}
+	if rc := gc.remoteCoords[nodeID]; rc != nil {
+		_ = rc.Close()
+		delete(gc.remoteCoords, nodeID)
+	}
 }
 
 // restartNode boots a previously crashed node against its surviving SimFS disk
@@ -559,6 +618,12 @@ func (gc *gateCluster) close() {
 		if node := gc.nodes[id]; node != nil {
 			_ = node.Close()
 		}
+		if rc := gc.remoteCoords[id]; rc != nil {
+			_ = rc.Close()
+		}
+	}
+	if gc.coordLeaderNode != nil {
+		_ = gc.coordLeaderNode.Close()
 	}
 	_ = gc.coord.Close()
 }
@@ -2722,15 +2787,20 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 	}
 
 	type chaosProfile struct {
-		name     string
-		rf       int
-		walDelay time.Duration
+		name         string
+		rf           int
+		walDelay     time.Duration
+		prodTopology bool
 	}
 	profiles := []chaosProfile{
 		{name: "RF2_TWAL0", rf: 2, walDelay: 0},
 		{name: "RF2_TWAL5s", rf: 2, walDelay: 5 * time.Second},
 		{name: "RF3_TWAL0", rf: 3, walDelay: 0},
 		{name: "RF3_TWAL5s", rf: 3, walDelay: 5 * time.Second},
+		{name: "RF2_TWAL0_PROD", rf: 2, walDelay: 0, prodTopology: true},
+		{name: "RF2_TWAL5s_PROD", rf: 2, walDelay: 5 * time.Second, prodTopology: true},
+		{name: "RF3_TWAL0_PROD", rf: 3, walDelay: 0, prodTopology: true},
+		{name: "RF3_TWAL5s_PROD", rf: 3, walDelay: 5 * time.Second, prodTopology: true},
 	}
 
 	for seedIdx := range numSeeds {
@@ -2758,6 +2828,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				walDelay:       prof.walDelay,
 				commitLevel:    cluster.CommitLevelAll,
 				reportInterval: 300 * time.Millisecond,
+				prodTopology:   prof.prodTopology,
 				engineOpts: []engine.Option{
 					engine.WithArenaBytes(4 << 20),
 					engine.WithMaxOverflowBytes(4 << 20),
@@ -2787,6 +2858,9 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 			checkInvariants := func(stage string, quiesced bool) {
 				t.Helper()
 				tbl := gc.coord.Table()
+				if err := tbl.ValidateInvariants(); err != nil {
+					t.Fatalf("%s: routing table invariant violated: %v", stage, err)
+				}
 				for _, sid := range allShardIDs {
 					sr, ok := tbl.Shard(sid)
 					if !ok {
@@ -2867,6 +2941,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					if ticks%5 == 0 {
 						gc.sendAllReports(ctx)
 						_ = gc.ctrl.Step(ctx)
+						checkInvariants(desc, false)
 					}
 					tbl := gc.coord.Table()
 					for _, sid := range allShardIDs {
@@ -2897,6 +2972,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					if ticks%5 == 0 {
 						gc.sendAllReports(ctx)
 						_ = gc.ctrl.Step(ctx)
+						checkInvariants(desc, false)
 					}
 					tbl := gc.coord.Table()
 					allReady := true

@@ -191,9 +191,10 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	// Advance 700ms and refresh only follower: oldPrimary is past NodeDeadAfter
 	// (700ms > 500ms) but its grantedUntil is still 1520ms away!
 	clk.Advance(700 * time.Millisecond)
+	fNode, _ := coord.Table().Node(follower)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: follower,
-		BootID: "boot-f",
+		BootID: fNode.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 100, Open: true},
 		},
@@ -226,9 +227,10 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	require.NoError(t, err)
 
 	clk.Advance(1000 * time.Millisecond)
+	pNode, _ := coord.Table().Node(oldPrimary)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: oldPrimary,
-		BootID: "boot-p",
+		BootID: pNode.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 2, DurableLSN: 100, Open: true},
 		},
@@ -244,7 +246,7 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	clk.Advance(600 * time.Millisecond)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: oldPrimary,
-		BootID: "boot-p",
+		BootID: pNode.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 2, DurableLSN: 100, Open: true},
 		},
@@ -309,9 +311,11 @@ func TestAuthoritativeRestartSelectsHighestTermLSN(t *testing.T) {
 
 	// Advance past dead threshold so primary is dead.
 	clk.Advance(3 * time.Second)
+	nodeA, _ := coord.Table().Node(replicaA)
+	nodeB, _ := coord.Table().Node(replicaB)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: replicaA,
-		BootID: "boot-a",
+		BootID: nodeA.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 9999, Open: true},
 		},
@@ -319,7 +323,7 @@ func TestAuthoritativeRestartSelectsHighestTermLSN(t *testing.T) {
 	require.NoError(t, err)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: replicaB,
-		BootID: "boot-b",
+		BootID: nodeB.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 2, DurableLSN: 400, Open: true},
 		},

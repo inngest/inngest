@@ -480,9 +480,11 @@ func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	// fA has AppliedLSN=200 (buffered in DRAM under WALDelay>0) with DurableLSN=50.
 	// fB has AppliedLSN=100, DurableLSN=100.
 	// Election MUST choose fA!
+	nodeFA, _ := coord.Table().Node(fA)
+	nodeFB, _ := coord.Table().Node(fB)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: fA,
-		BootID: "b-a",
+		BootID: nodeFA.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 50, AppliedLSN: 200},
 		},
@@ -490,7 +492,7 @@ func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	require.NoError(t, err)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: fB,
-		BootID: "b-b",
+		BootID: nodeFB.BootID,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 100, AppliedLSN: 100},
 		},

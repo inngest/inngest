@@ -773,46 +773,97 @@ func (cc *chaosCluster) buildCommand(t *cluster.Table, cmdType cluster.CommandTy
 		if len(candidates) == 0 {
 			return cluster.Command{}, false
 		}
-		s := candidates[cc.rng.IntN(len(candidates))]
-		target := pickOther(s.InSync, s.Primary)
-		return cluster.Command{
-			Type:                  cluster.CmdElectPrimary,
-			ShardID:               s.ShardID,
-			ExpectedEpoch:         s.Epoch,
-			NodeID:                target,
-			CandidateTerm:         s.Term,
-			CandidateLSN:          100 + uint64(cc.bootSeq),
-			ShrinkInSyncToPrimary: false,
-		}, true
+		for _, idx := range cc.rng.Perm(len(candidates)) {
+			s := candidates[idx]
+			var target string
+			for _, id := range s.InSync {
+				if id != s.Primary && t.IsInSyncBootCurrent(s.ShardID, id) {
+					target = id
+					break
+				}
+			}
+			if target == "" {
+				// If all InSync members rebooted, any InSync member is eligible.
+				allRebooted := true
+				for _, id := range s.InSync {
+					if t.IsInSyncBootCurrent(s.ShardID, id) {
+						allRebooted = false
+						break
+					}
+				}
+				if !allRebooted {
+					continue
+				}
+				target = pickOther(s.InSync, s.Primary)
+			}
+			return cluster.Command{
+				Type:                  cluster.CmdElectPrimary,
+				ShardID:               s.ShardID,
+				ExpectedEpoch:         s.Epoch,
+				ExpectedTerm:          s.Term,
+				NodeID:                target,
+				CandidateBootID:       t.Nodes[target].BootID,
+				CandidateTerm:         s.Term,
+				CandidateLSN:          100 + uint64(cc.bootSeq),
+				CandidateDurableLSN:   100 + uint64(cc.bootSeq),
+				ShrinkInSyncToPrimary: false,
+			}, true
+		}
+		return cluster.Command{}, false
 
 	case cluster.CmdConfirmTermBarrier:
 		if len(t.RunShardIDs) == 0 {
 			return cluster.Command{}, false
 		}
-		id := t.RunShardIDs[cc.rng.IntN(len(t.RunShardIDs))]
-		s := t.Shards[id]
-		return cluster.Command{
-			Type:          cluster.CmdConfirmTermBarrier,
-			ShardID:       s.ShardID,
-			ExpectedEpoch: s.Epoch,
-			NodeID:        s.Primary,
-			Term:          s.Term,
-		}, true
+		for _, idx := range cc.rng.Perm(len(t.RunShardIDs)) {
+			id := t.RunShardIDs[idx]
+			s := t.Shards[id]
+			if !t.IsInSyncBootCurrent(s.ShardID, s.Primary) {
+				continue
+			}
+			return cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        s.ShardID,
+				ExpectedEpoch:  s.Epoch,
+				NodeID:         s.Primary,
+				ProposerNodeID: s.Primary,
+				ProposerBootID: s.PrimaryBootID,
+				Term:           s.Term,
+			}, true
+		}
+		return cluster.Command{}, false
 
 	case cluster.CmdTransferPrimary:
 		candidates := cc.multiInSyncShards(t)
 		if len(candidates) == 0 {
 			return cluster.Command{}, false
 		}
-		s := candidates[cc.rng.IntN(len(candidates))]
-		target := pickOther(s.InSync, s.Primary)
-		return cluster.Command{
-			Type:          cluster.CmdTransferPrimary,
-			ShardID:       s.ShardID,
-			ExpectedEpoch: s.Epoch,
-			FromNode:      s.Primary,
-			ToNode:        target,
-		}, true
+		for _, idx := range cc.rng.Perm(len(candidates)) {
+			s := candidates[idx]
+			if !t.IsInSyncBootCurrent(s.ShardID, s.Primary) {
+				continue
+			}
+			var target string
+			for _, id := range s.InSync {
+				if id != s.Primary && t.IsInSyncBootCurrent(s.ShardID, id) {
+					target = id
+					break
+				}
+			}
+			if target == "" {
+				continue
+			}
+			return cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         s.ShardID,
+				ExpectedEpoch:   s.Epoch,
+				ExpectedTerm:    s.Term,
+				FromNode:        s.Primary,
+				ToNode:          target,
+				CandidateBootID: t.Nodes[target].BootID,
+			}, true
+		}
+		return cluster.Command{}, false
 
 	default:
 		return cluster.Command{}, false
