@@ -104,7 +104,7 @@ func (f *Follower) resetHistoryLocked() {
 	}
 }
 
-func (f *Follower) verifyOverlapRecordLocked(rec wal.Record) (bool, string) {
+func (f *Follower) verifyOverlapRecordLocked(rec wal.Record, anchorVerified bool) (bool, string) {
 	if rec.ShardID != f.shardID {
 		return false, fmt.Sprintf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
 	}
@@ -148,6 +148,9 @@ func (f *Follower) verifyOverlapRecordLocked(rec wal.Record) (bool, string) {
 			}
 			return true, ""
 		}
+	}
+	if anchorVerified {
+		return true, ""
 	}
 	return false, fmt.Sprintf("unable to verify overlapping record at lsn %d against local history", rec.LSN)
 }
@@ -195,6 +198,14 @@ func (f *Follower) State() (lastTerm, durableLSN, appliedLSN, prefixHash uint64)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lastTerm, f.durableLSN, f.appliedLSN, f.prefixHash
+}
+
+// NeedsCatchup reports whether the follower latched a local apply divergence
+// requiring catchup before accepting further replication batches.
+func (f *Follower) NeedsCatchup() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.needsCatchup
 }
 
 // ApplyP99US returns the follower's recent P99 local apply latency in
@@ -282,19 +293,11 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 			ErrMsg:     ErrTermStale.Error(),
 		}
 	}
-	if batch.Epoch > 0 && f.epoch > 0 && batch.Epoch < f.epoch && batch.Term == f.term {
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         false,
-			LastTerm:   f.lastTerm,
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-			ErrMsg:     ErrEpochMismatch.Error(),
-		}
-	}
+
+	// Membership-only table updates (such as AddReplica or ExpandInSync) advance
+	// ShardRow.Epoch without changing the shard primary or Term, so same-term
+	// batches with a slightly older Epoch remain valid and must not stall
+	// replication or planned primary handoffs.
 
 	if len(batch.Records) == 0 {
 		if batch.Term > f.term {
@@ -353,22 +356,53 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	// never silently skips conflicting records.
 	applyStart := 0
 	for applyStart < len(batch.Records) && batch.Records[applyStart].LSN <= f.appliedLSN {
-		rec := batch.Records[applyStart]
-		if ok, reason := f.verifyOverlapRecordLocked(rec); !ok {
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      reason,
+		applyStart++
+	}
+	if applyStart > 0 {
+		// Check whether the overlapping prefix is anchored by an exact match on
+		// (f.appliedLSN, f.lastTerm, f.prefixHash), which cryptographically
+		// binds the contiguous prefix chain even when older records were
+		// compacted away by a snapshot or WAL reset.
+		anchorVerified := false
+		lastOverlap := batch.Records[applyStart-1]
+		if lastOverlap.LSN == f.appliedLSN &&
+			lastOverlap.ShardID == f.shardID &&
+			lastOverlap.PrefixHash != 0 &&
+			f.prefixHash != 0 &&
+			lastOverlap.PrefixHash == f.prefixHash &&
+			(f.lastTerm == 0 || lastOverlap.Term == f.lastTerm) {
+			contiguous := true
+			for i := 0; i < applyStart; i++ {
+				r := batch.Records[i]
+				if r.ShardID != f.shardID || r.Term > lastOverlap.Term {
+					contiguous = false
+					break
+				}
+				if i > 0 && r.LSN != batch.Records[i-1].LSN+1 {
+					contiguous = false
+					break
+				}
+			}
+			anchorVerified = contiguous
+		}
+
+		for i := 0; i < applyStart; i++ {
+			rec := batch.Records[i]
+			if ok, reason := f.verifyOverlapRecordLocked(rec, anchorVerified); !ok {
+				return ReplAckMsg{
+					ShardID:     f.shardID,
+					Epoch:       f.epoch,
+					Term:        f.term,
+					OK:          false,
+					NeedCatchup: true,
+					LastTerm:    f.lastTerm,
+					DurableLSN:  f.durableLSN,
+					AppliedLSN:  f.appliedLSN,
+					PrefixHash:  f.prefixHash,
+					ErrMsg:      reason,
+				}
 			}
 		}
-		applyStart++
 	}
 	if applyStart >= len(batch.Records) {
 		if batch.Term > f.term {

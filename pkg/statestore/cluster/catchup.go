@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -19,6 +20,7 @@ const (
 	defaultCatchupStallTimeout = 30 * time.Second
 	defaultCatchupLiveBatchMax = 64
 	maxCatchupChunkBytes       = 4 << 20
+	maxCatchupDeltaBytes       = 32 << 20
 	catchupClosingReason       = "catchup receiver closing"
 )
 
@@ -37,11 +39,13 @@ type primaryCatchupSession struct {
 	snap             *engine.CatchupSnapshot
 	allowedBlocks    map[string]int64
 	allowedAux       map[string]int64
+	servedFiles      map[string]bool
 	lastActivityMono time.Duration
 	aborted          bool
 	abortErr         error
 	closed           bool
 	watchdog         sys.Timer
+	watchdogDisarmed bool
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -52,6 +56,17 @@ func (s *primaryCatchupSession) touch(nowMono time.Duration) {
 	s.mu.Lock()
 	s.lastActivityMono = nowMono
 	s.mu.Unlock()
+}
+
+func (s *primaryCatchupSession) disarmWatchdog() {
+	s.mu.Lock()
+	s.watchdogDisarmed = true
+	w := s.watchdog
+	s.watchdog = nil
+	s.mu.Unlock()
+	if w != nil {
+		w.Stop()
+	}
 }
 
 func (s *primaryCatchupSession) isAborted() (bool, error) {
@@ -100,6 +115,18 @@ type followerCatchupReceiver struct {
 	err         error
 }
 
+func (r *Replica) nextUniqueCatchupSessionID(followerID string) uint64 {
+	seq := r.nextCatchupSessionID.Add(1) & 0xffffffff
+	if seq == 0 {
+		seq = r.nextCatchupSessionID.Add(1) & 0xffffffff
+	}
+	sid := (xxhash.Sum64String(followerID) << 32) | seq
+	if sid == 0 {
+		sid = 1
+	}
+	return sid
+}
+
 // HandleCatchupStart handles a follower's 3-phase catchup initiation request on
 // the primary replica. It first attaches Stream 0 directly to the shard's live
 // DRAM tail before flushing dirty runs and pinning cold blocks + aux segments,
@@ -130,7 +157,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 
 	sessionID := req.SessionID
 	if sessionID == 0 {
-		sessionID = r.nextCatchupSessionID.Add(1)
+		sessionID = r.nextUniqueCatchupSessionID(req.FollowerID)
 	}
 
 	// Atomically capture (snapLSN, snapTerm, snapPrefixHash) and attach
@@ -174,6 +201,17 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	if r.catchupSessions == nil {
 		r.catchupSessions = make(map[uint64]*primaryCatchupSession)
 	}
+	if existing, dup := r.catchupSessions[sessionID]; dup {
+		r.catchupMu.Unlock()
+		cancel()
+		unsubscribe()
+		return CatchupStartRespMsg{
+			ShardID:   r.shardID,
+			SessionID: sessionID,
+			OK:        false,
+			ErrMsg:    fmt.Sprintf("duplicate active catchup session %d (owner=%s)", sessionID, existing.followerID),
+		}
+	}
 	r.catchupSessions[sessionID] = sess
 	r.catchupMu.Unlock()
 
@@ -191,14 +229,53 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		PrefixHash: snapPrefixHash,
 	}
 
+	// Fast path: when the follower has a non-diverged WAL prefix and does not
+	// require a full cold snapshot, verify its anchor against Tail or the shared
+	// WAL index and ship only the missing WAL delta records without flushing or
+	// pinning cold blocks.
+	if !req.NeedsFullSnapshot && req.LocalLSN > 0 && req.LocalPrefixHash != 0 && snapLSN >= req.LocalLSN {
+		if snapLSN > 0 {
+			waitCtx, cancelWait := context.WithCancel(ctx)
+			stopLink := context.AfterFunc(sess.ctx, cancelWait)
+			waitErr := r.WaitCommitted(waitCtx, snapLSN)
+			stopLink()
+			cancelWait()
+			if waitErr != nil {
+				r.abortCatchupSession(sessionID, waitErr)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    fmt.Sprintf("wait committed for delta catchup: %v", waitErr),
+				}
+			}
+		}
+		if deltas, ok := r.tryCollectDeltaRecords(
+			req.LocalTerm, req.LocalLSN, req.LocalPrefixHash,
+			snapTerm, snapLSN, snapPrefixHash,
+		); ok {
+			sess.touch(r.cfg.Clock.MonoNow())
+			sess.disarmWatchdog()
+			resp.DeltaMode = true
+			resp.DeltaRecords = deltas
+			return resp
+		}
+	}
+
 	if r.eng != nil {
-		// Flush dirty hot runs up to snapLSN and pin immutable cold blocks and
-		// aux spill segments for raw chunk transfer. Cancel the flush if either
-		// the RPC context or the catchup session (e.g. primary demotion or
-		// stall abort) cancels.
+		// Wait for all mutations and deletes up to snapLSN to commit before
+		// flushing dirty hot runs and pinning immutable cold blocks and aux
+		// spill segments. Cancel if either the RPC context or the catchup
+		// session cancels.
 		flushCtx, cancelFlush := context.WithCancel(ctx)
 		stopLink := context.AfterFunc(sess.ctx, cancelFlush)
-		flushErr := r.eng.FlushDirtyForSnapshot(flushCtx, snapLSN, r.cfg.CatchupFlushBytesPerSec)
+		var flushErr error
+		if snapLSN > 0 {
+			flushErr = r.WaitCommitted(flushCtx, snapLSN)
+		}
+		if flushErr == nil {
+			flushErr = r.eng.FlushDirtyForSnapshot(flushCtx, snapLSN, r.cfg.CatchupFlushBytesPerSec)
+		}
 		stopLink()
 		cancelFlush()
 		if flushErr != nil {
@@ -263,12 +340,33 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		sess.snap = snap
 		sess.allowedBlocks = allowedBlocks
 		sess.allowedAux = allowedAux
+		sess.servedFiles = make(map[string]bool, len(allowedBlocks)+len(allowedAux))
 		sess.lastActivityMono = r.cfg.Clock.MonoNow()
+		noFiles := len(allowedBlocks) == 0 && len(allowedAux) == 0
 		sess.mu.Unlock()
+		if noFiles {
+			sess.disarmWatchdog()
+		}
 
 		resp.ColdBlocks = blocks
 		resp.AuxSegments = auxSegs
 	} else if r.idem != nil {
+		if snapLSN > 0 {
+			waitCtx, cancelWait := context.WithCancel(ctx)
+			stopLink := context.AfterFunc(sess.ctx, cancelWait)
+			waitErr := r.WaitCommitted(waitCtx, snapLSN)
+			stopLink()
+			cancelWait()
+			if waitErr != nil {
+				r.abortCatchupSession(sessionID, waitErr)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    fmt.Sprintf("wait committed for idem snapshot: %v", waitErr),
+				}
+			}
+		}
 		idemData, err := r.idem.Snapshot()
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
@@ -281,9 +379,131 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 		resp.IdemSnapshot = idemData
 		sess.touch(r.cfg.Clock.MonoNow())
+		sess.disarmWatchdog()
 	}
 
 	return resp
+}
+
+func (r *Replica) tryCollectDeltaRecords(
+	localTerm uint64,
+	localLSN uint64,
+	localPrefixHash uint64,
+	snapTerm uint64,
+	snapLSN uint64,
+	snapPrefixHash uint64,
+) ([]wal.Record, bool) {
+	if localLSN == 0 || localPrefixHash == 0 || snapLSN < localLSN {
+		return nil, false
+	}
+	if localLSN == snapLSN {
+		if snapPrefixHash != 0 && snapPrefixHash == localPrefixHash && (localTerm == 0 || snapTerm == 0 || localTerm == snapTerm) {
+			return nil, true
+		}
+		return nil, false
+	}
+
+	appendFromTail := func(dst []wal.Record, curLSN, curHash uint64, totalBytes int) ([]wal.Record, int, bool) {
+		prevLSN, prevHash, ok := r.tail.PrevStateFor(curLSN + 1)
+		if !ok || prevLSN != curLSN || curHash == 0 || prevHash == 0 || prevHash != curHash {
+			return nil, 0, false
+		}
+		want := curLSN + 1
+		for want <= snapLSN {
+			budget := maxCatchupDeltaBytes - totalBytes
+			if budget <= 0 {
+				return nil, 0, false
+			}
+			recs, inTail := r.tail.Range(want, budget)
+			if !inTail || len(recs) == 0 {
+				return nil, 0, false
+			}
+			for _, rec := range recs {
+				if rec.LSN > snapLSN {
+					break
+				}
+				if rec.LSN != want || rec.Type == wal.RecShardReset {
+					return nil, 0, false
+				}
+				recSize := replRecordHeaderBytes + len(rec.Payload)
+				if totalBytes+recSize > maxCatchupDeltaBytes {
+					return nil, 0, false
+				}
+				totalBytes += recSize
+				dst = append(dst, rec)
+				want++
+			}
+		}
+		if len(dst) == 0 {
+			return nil, 0, false
+		}
+		last := dst[len(dst)-1]
+		if last.LSN != snapLSN || (snapPrefixHash != 0 && last.PrefixHash != 0 && last.PrefixHash != snapPrefixHash) {
+			return nil, 0, false
+		}
+		return dst, totalBytes, true
+	}
+
+	if recs, _, ok := appendFromTail(nil, localLSN, localPrefixHash, 0); ok {
+		return recs, true
+	}
+
+	if r.cfg.WALCoord == nil || r.cfg.WALCoord.WAL() == nil {
+		return nil, false
+	}
+	w := r.cfg.WALCoord.WAL()
+	var (
+		anchorMatched bool
+		deltas        []wal.Record
+		totalBytes    int
+		lastLSN       uint64
+		lastHash      uint64
+		aborted       bool
+	)
+	err := w.ReplayShardRange(r.shardID, localLSN, snapLSN, func(rec wal.Record) error {
+		if aborted {
+			return nil
+		}
+		if !anchorMatched {
+			if rec.LSN != localLSN || rec.PrefixHash != localPrefixHash || (localTerm != 0 && rec.Term != localTerm) {
+				aborted = true
+				return nil
+			}
+			anchorMatched = true
+			lastLSN = rec.LSN
+			lastHash = rec.PrefixHash
+			return nil
+		}
+		if rec.Type == wal.RecShardReset || rec.LSN != lastLSN+1 {
+			aborted = true
+			return nil
+		}
+		recSize := replRecordHeaderBytes + len(rec.Payload)
+		if totalBytes+recSize > maxCatchupDeltaBytes {
+			aborted = true
+			return nil
+		}
+		totalBytes += recSize
+		deltas = append(deltas, cloneWALRecord(rec))
+		lastLSN = rec.LSN
+		lastHash = rec.PrefixHash
+		return nil
+	})
+	if err != nil || !anchorMatched || aborted {
+		return nil, false
+	}
+	if lastLSN == snapLSN {
+		if snapPrefixHash != 0 && lastHash != 0 && lastHash != snapPrefixHash {
+			return nil, false
+		}
+		return deltas, true
+	}
+	if lastLSN < snapLSN {
+		if combined, _, ok := appendFromTail(deltas, lastLSN, lastHash, totalBytes); ok {
+			return combined, true
+		}
+	}
+	return nil, false
 }
 
 func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
@@ -294,14 +514,14 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 	var schedule func()
 	schedule = func() {
 		sess.mu.Lock()
-		if sess.closed || sess.aborted {
+		if sess.closed || sess.aborted || sess.watchdogDisarmed {
 			sess.mu.Unlock()
 			return
 		}
 		sess.watchdog = r.cfg.Clock.AfterFunc(timeout, func() {
 			nowMono := r.cfg.Clock.MonoNow()
 			sess.mu.Lock()
-			if sess.closed || sess.aborted {
+			if sess.closed || sess.aborted || sess.watchdogDisarmed {
 				sess.mu.Unlock()
 				return
 			}
@@ -554,6 +774,33 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, isAux bool) Catchup
 	if req.Offset+int64(n) >= fileSize {
 		eof = true
 	}
+	if eof {
+		fileKey := "b:" + req.Filename
+		if isAux {
+			fileKey = "a:" + req.Filename
+		}
+		sess.mu.Lock()
+		if sess.servedFiles != nil {
+			sess.servedFiles[fileKey] = true
+			if len(sess.servedFiles) >= len(sess.allowedBlocks)+len(sess.allowedAux) {
+				sess.watchdogDisarmed = true
+				w := sess.watchdog
+				sess.watchdog = nil
+				sess.mu.Unlock()
+				if w != nil {
+					w.Stop()
+				}
+				return CatchupChunkRespMsg{
+					ShardID:   r.shardID,
+					SessionID: req.SessionID,
+					OK:        true,
+					Data:      buf[:n],
+					EOF:       eof,
+				}
+			}
+		}
+		sess.mu.Unlock()
+	}
 
 	return CatchupChunkRespMsg{
 		ShardID:   r.shardID,
@@ -579,6 +826,15 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 
 	r.catchupMu.Lock()
 	sess, ok := r.catchupSessions[req.SessionID]
+	if ok && req.FollowerID != "" && sess.followerID != "" && req.FollowerID != sess.followerID {
+		r.catchupMu.Unlock()
+		return CatchupDoneRespMsg{
+			ShardID:   r.shardID,
+			SessionID: req.SessionID,
+			OK:        false,
+			ErrMsg:    fmt.Sprintf("catchup session %d belongs to %s, not %s", req.SessionID, sess.followerID, req.FollowerID),
+		}
+	}
 	if ok {
 		delete(r.catchupSessions, req.SessionID)
 	}
@@ -725,16 +981,20 @@ func (r *Replica) HandleCatchupLiveBatch(msg CatchupLiveBatchMsg) CatchupLiveAck
 	}
 }
 
-// RunCatchup executes the 3-phase non-blocking catchup protocol on a follower:
-//  1. Opens an isolated catchup WAL on catchupFS, registers Stream 0, and calls
-//     CatchupStart on primaryAddr to capture the snapshot manifest.
-//  2. Copies all pinned cold blocks and aux spill segments in parallel over
-//     CallBulk (or installs the serialized IdemStore snapshot) and calls
-//     ResetFromColdSnapshot / Restore.
-//  3. Replays catchup.wal from snapLSN+1 to head via ApplyReplicated, wipes
-//     catchup.wal, enters live Follower mode, and notifies the primary to
-//     unpin and begin expanding-follower replication.
+// RunCatchup executes catchup on a follower, preferring fast WAL-index delta
+// rejoin when the follower's local WAL prefix matches the primary and falling
+// back to the 3-phase non-blocking cold snapshot transfer otherwise.
 func (r *Replica) RunCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore) error {
+	return r.runCatchup(ctx, primaryAddr, catchupFS, false)
+}
+
+// RunFullCatchup executes a full 3-phase cold snapshot transfer on a follower,
+// bypassing fast WAL delta rejoin.
+func (r *Replica) RunFullCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore) error {
+	return r.runCatchup(ctx, primaryAddr, catchupFS, true)
+}
+
+func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore, forceFull bool) error {
 	if r.cfg.Transport == nil {
 		return errors.New("cluster: catchup requires transport")
 	}
@@ -764,7 +1024,7 @@ func (r *Replica) RunCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		return fmt.Errorf("cluster: open catchup wal: %w", err)
 	}
 
-	sessionID := r.nextCatchupSessionID.Add(1)
+	sessionID := r.nextUniqueCatchupSessionID(r.nodeID)
 	recv := &followerCatchupReceiver{
 		sessionID:  sessionID,
 		shardID:    r.shardID,
@@ -775,10 +1035,16 @@ func (r *Replica) RunCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	r.catchupRecvMu.Unlock()
 
 	startedOnPrimary := false
+	installStarted := false
+	installDone := false
 	completed := false
 	walClosed := false
 
 	defer func() {
+		if installStarted && !installDone && r.eng != nil {
+			r.eng.AbortSnapshotInstall()
+		}
+
 		r.catchupRecvMu.Lock()
 		if r.catchupRecv == recv {
 			r.catchupRecv = nil
@@ -809,17 +1075,33 @@ func (r *Replica) RunCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 	}()
 
-	// Start the catchup session and obtain the pinned snapshot manifest while
-	// the live stream captures mutations with LSN > snapLSN into catchup.wal.
+	// Start the catchup session and obtain either a fast WAL delta or the
+	// pinned snapshot manifest while the live stream captures mutations with
+	// LSN > snapLSN into catchup.wal.
+	needsFull := forceFull || r.NeedsCatchup()
+	var localTerm, localLSN, localHash uint64
+	if !needsFull {
+		stTerm, stDur, stStaged, stHash := r.store.WALState()
+		stComm := r.store.CommittedLSN()
+		if stDur > 0 && stDur == stStaged && stDur <= stComm && stHash != 0 {
+			localTerm = stTerm
+			localLSN = stDur
+			localHash = stHash
+		}
+	}
 	startPayload := EncodeCatchupStartReq(CatchupStartReqMsg{
-		ShardID:      r.shardID,
-		Epoch:        epoch,
-		Term:         term,
-		SessionID:    sessionID,
-		FollowerID:   r.nodeID,
-		FollowerAddr: r.cfg.SelfAddr,
+		ShardID:           r.shardID,
+		Epoch:             epoch,
+		Term:              term,
+		SessionID:         sessionID,
+		FollowerID:        r.nodeID,
+		FollowerAddr:      r.cfg.SelfAddr,
+		LocalTerm:         localTerm,
+		LocalLSN:          localLSN,
+		LocalPrefixHash:   localHash,
+		NeedsFullSnapshot: needsFull,
 	})
-	respID, respPayload, err := r.cfg.Transport.Call(ctx, primaryAddr, MsgCatchupStartReq, startPayload)
+	respID, respPayload, err := r.cfg.Transport.CallBulk(ctx, primaryAddr, MsgCatchupStartReq, startPayload)
 	if err != nil {
 		return fmt.Errorf("cluster: catchup start rpc: %w", err)
 	}
@@ -835,18 +1117,28 @@ func (r *Replica) RunCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	}
 	startedOnPrimary = true
 
-	// Copy raw cold blocks and aux spill segments in parallel, or restore the
-	// lightweight idempotency snapshot.
-	if r.eng != nil {
+	// Apply fast WAL delta records directly when matched, or copy raw cold
+	// blocks and aux spill segments in parallel / restore the idempotency snapshot.
+	if startResp.DeltaMode {
+		const deltaBatchSize = 64
+		for off := 0; off < len(startResp.DeltaRecords); off += deltaBatchSize {
+			end := min(off+deltaBatchSize, len(startResp.DeltaRecords))
+			if err := r.store.ApplyReplicated(startResp.DeltaRecords[off:end]); err != nil {
+				return fmt.Errorf("cluster: apply catchup delta records: %w", err)
+			}
+		}
+	} else if r.eng != nil {
 		if err := r.eng.WipeColdAndAuxForInstall(); err != nil {
 			return fmt.Errorf("cluster: wipe cold/aux for install: %w", err)
 		}
+		installStarted = true
 		if err := r.copySnapshotFiles(ctx, primaryAddr, startResp); err != nil {
 			return err
 		}
 		if err := r.eng.ResetFromColdSnapshot(startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
 			return fmt.Errorf("cluster: reset from cold snapshot: %w", err)
 		}
+		installDone = true
 	} else if r.idem != nil {
 		if err := r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
 			return fmt.Errorf("cluster: restore idem snapshot: %w", err)

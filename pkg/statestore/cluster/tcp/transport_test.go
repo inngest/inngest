@@ -1444,3 +1444,280 @@ func TestSeparateServerAndClientMTLS(t *testing.T) {
 		t.Fatal("expected mTLS server to reject client certificate signed by untrusted CA")
 	}
 }
+
+func TestSaturatedClientHandlersDoNotStarveReplication(t *testing.T) {
+	t.Run("control lane", func(t *testing.T) {
+		const clientLimit = 4
+		releaseClients := make(chan struct{})
+		clientEntered := make(chan struct{}, 8)
+		var clientActive atomic.Int32
+		var maxClientActive atomic.Int32
+
+		_, addr := startEchoServer(t, Config{
+			MaxConcurrentHandlers: clientLimit,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == 33 {
+				cur := clientActive.Add(1)
+				for {
+					prev := maxClientActive.Load()
+					if cur <= prev || maxClientActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				clientEntered <- struct{}{}
+				defer clientActive.Add(-1)
+				select {
+				case <-releaseClients:
+					return msgID, payload, nil
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				}
+			}
+			return msgID, payload, nil
+		})
+
+		// Force a single control stream so client RPCs and replication/coordinator
+		// RPCs share the exact same control TCP connection.
+		cli := New(Config{ControlStreamsPerNode: 1})
+		defer func() { _ = cli.Close() }()
+
+		// Warm up the control stream so dial/handshake time is excluded from latency checks.
+		if _, resp, err := cli.Call(context.Background(), addr, 1, []byte("warm")); err != nil || string(resp) != "warm" {
+			t.Fatalf("control warmup failed: err=%v resp=%q", err, resp)
+		}
+
+		// Saturate all 4 controlHandlerSem slots with blocked client RPCs (msgID=33).
+		var clientWG sync.WaitGroup
+		clientErrs := make(chan error, clientLimit+2)
+		for i := 0; i < clientLimit; i++ {
+			clientWG.Add(1)
+			go func(n int) {
+				defer clientWG.Done()
+				_, _, err := cli.Call(context.Background(), addr, 33, fmt.Appendf(nil, "client-%d", n))
+				if err != nil {
+					clientErrs <- err
+				}
+			}(i)
+		}
+
+		for i := 0; i < clientLimit; i++ {
+			select {
+			case <-clientEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("client handlers did not saturate controlHandlerSem")
+			}
+		}
+
+		// Add extra client waiters from a second transport so controlHandlerSem
+		// is both 100% full and actively contended.
+		overflowCli := New(Config{ControlStreamsPerNode: 1})
+		defer func() { _ = overflowCli.Close() }()
+		for i := 0; i < 2; i++ {
+			clientWG.Add(1)
+			go func(n int) {
+				defer clientWG.Done()
+				_, _, err := overflowCli.Call(context.Background(), addr, 33, fmt.Appendf(nil, "overflow-%d", n))
+				if err != nil {
+					clientErrs <- err
+				}
+			}(i)
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// Issue concurrent replication (msgID=1, msgID=3) and coordinator (msgID=64)
+		// RPCs on the same control lane while client handlers are 100% saturated.
+		priorityMsgIDs := []uint8{1, 3, 64}
+		const callsPerMsgID = 10
+		var replWG sync.WaitGroup
+		replErrs := make(chan error, len(priorityMsgIDs)*callsPerMsgID)
+
+		for _, msgID := range priorityMsgIDs {
+			for i := 0; i < callsPerMsgID; i++ {
+				replWG.Add(1)
+				go func(id uint8, seq int) {
+					defer replWG.Done()
+					req := fmt.Appendf(nil, "priority-%d-%d", id, seq)
+					cctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					defer cancel()
+					start := time.Now()
+					respID, resp, err := cli.Call(cctx, addr, id, req)
+					elapsed := time.Since(start)
+					if err != nil {
+						replErrs <- fmt.Errorf("msgID=%d seq=%d starved while client handlers saturated: %w", id, seq, err)
+						return
+					}
+					if respID != id || !bytes.Equal(resp, req) {
+						replErrs <- fmt.Errorf("msgID=%d seq=%d response mismatch: got id=%d resp=%q", id, seq, respID, resp)
+						return
+					}
+					if elapsed >= 50*time.Millisecond {
+						replErrs <- fmt.Errorf("msgID=%d seq=%d took %v (want <50ms)", id, seq, elapsed)
+					}
+				}(msgID, i)
+			}
+		}
+
+		replWG.Wait()
+		close(replErrs)
+		for err := range replErrs {
+			t.Fatal(err)
+		}
+
+		if got := maxClientActive.Load(); got != clientLimit {
+			t.Fatalf("client handler concurrency mismatch: got %d want %d", got, clientLimit)
+		}
+
+		close(releaseClients)
+		clientWG.Wait()
+		close(clientErrs)
+		for err := range clientErrs {
+			t.Fatalf("client RPC failed after release: %v", err)
+		}
+	})
+
+	t.Run("bulk lane", func(t *testing.T) {
+		const bulkClientLimit = 2
+		releaseBulkClients := make(chan struct{})
+		bulkClientEntered := make(chan struct{}, 8)
+		var bulkClientActive atomic.Int32
+		var maxBulkClientActive atomic.Int32
+
+		_, addr := startEchoServer(t, Config{
+			MaxConcurrentHandlers:     4,
+			MaxConcurrentBulkHandlers: bulkClientLimit,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == 40 || msgID == 48 {
+				cur := bulkClientActive.Add(1)
+				for {
+					prev := maxBulkClientActive.Load()
+					if cur <= prev || maxBulkClientActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				bulkClientEntered <- struct{}{}
+				defer bulkClientActive.Add(-1)
+				select {
+				case <-releaseBulkClients:
+					return msgID, payload, nil
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				}
+			}
+			return msgID, payload, nil
+		})
+
+		cli := New(Config{BulkStreamsPerNode: 1})
+		defer func() { _ = cli.Close() }()
+
+		// Warm up the bulk stream before timing priority bulk replication RPCs.
+		if _, resp, err := cli.CallBulk(context.Background(), addr, 1, []byte("warm-bulk")); err != nil || string(resp) != "warm-bulk" {
+			t.Fatalf("bulk warmup failed: err=%v resp=%q", err, resp)
+		}
+
+		var bulkWG sync.WaitGroup
+		bulkErrs := make(chan error, bulkClientLimit+2)
+		for i := 0; i < bulkClientLimit; i++ {
+			bulkWG.Add(1)
+			go func(n int) {
+				defer bulkWG.Done()
+				_, _, err := cli.CallBulk(context.Background(), addr, 40, fmt.Appendf(nil, "load-state-%d", n))
+				if err != nil {
+					bulkErrs <- err
+				}
+			}(i)
+		}
+
+		for i := 0; i < bulkClientLimit; i++ {
+			select {
+			case <-bulkClientEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("client bulk handlers did not saturate bulkHandlerSem")
+			}
+		}
+
+		overflowCli := New(Config{BulkStreamsPerNode: 1})
+		defer func() { _ = overflowCli.Close() }()
+		for i := 0; i < 2; i++ {
+			bulkWG.Add(1)
+			go func(n int) {
+				defer bulkWG.Done()
+				_, _, err := overflowCli.CallBulk(context.Background(), addr, 48, fmt.Appendf(nil, "migrate-%d", n))
+				if err != nil {
+					bulkErrs <- err
+				}
+			}(i)
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// Replication/catchup bulk RPCs (msgID=1, 7, 9) must complete immediately
+		// without being blocked by saturated client bulk handlers.
+		replBulkMsgIDs := []uint8{1, 7, 9}
+		var replWG sync.WaitGroup
+		replErrs := make(chan error, len(replBulkMsgIDs)*4)
+		for _, msgID := range replBulkMsgIDs {
+			for i := 0; i < 4; i++ {
+				replWG.Add(1)
+				go func(id uint8, seq int) {
+					defer replWG.Done()
+					req := fmt.Appendf(nil, "repl-bulk-%d-%d", id, seq)
+					cctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					defer cancel()
+					start := time.Now()
+					respID, resp, err := cli.CallBulk(cctx, addr, id, req)
+					elapsed := time.Since(start)
+					if err != nil {
+						replErrs <- fmt.Errorf("bulk msgID=%d seq=%d starved while client bulk handlers saturated: %w", id, seq, err)
+						return
+					}
+					if respID != id || !bytes.Equal(resp, req) {
+						replErrs <- fmt.Errorf("bulk msgID=%d seq=%d mismatch: got id=%d resp=%q", id, seq, respID, resp)
+						return
+					}
+					if elapsed >= 50*time.Millisecond {
+						replErrs <- fmt.Errorf("bulk msgID=%d seq=%d took %v (want <50ms)", id, seq, elapsed)
+					}
+				}(msgID, i)
+			}
+		}
+
+		replWG.Wait()
+		close(replErrs)
+		for err := range replErrs {
+			t.Fatal(err)
+		}
+
+		if got := maxBulkClientActive.Load(); got != bulkClientLimit {
+			t.Fatalf("client bulk handler concurrency mismatch: got %d want %d", got, bulkClientLimit)
+		}
+
+		close(releaseBulkClients)
+		bulkWG.Wait()
+		close(bulkErrs)
+		for err := range bulkErrs {
+			t.Fatalf("client bulk RPC failed after release: %v", err)
+		}
+	})
+
+	t.Run("priority ranges and defaults", func(t *testing.T) {
+		for id := 0; id <= 255; id++ {
+			msgID := uint8(id)
+			wantCtrl := (msgID >= 1 && msgID <= 31) || (msgID >= 64 && msgID <= 95)
+			if got := isPriorityControlMsg(msgID); got != wantCtrl {
+				t.Fatalf("isPriorityControlMsg(%d) = %v, want %v", msgID, got, wantCtrl)
+			}
+			wantBulk := msgID >= 1 && msgID <= 31
+			if got := isPriorityBulkMsg(msgID); got != wantBulk {
+				t.Fatalf("isPriorityBulkMsg(%d) = %v, want %v", msgID, got, wantBulk)
+			}
+		}
+
+		def := (Config{}).withDefaults()
+		if def.MaxConcurrentReplHandlers != 512 {
+			t.Fatalf("default MaxConcurrentReplHandlers = %d, want 512", def.MaxConcurrentReplHandlers)
+		}
+		small := (Config{MaxConcurrentHandlers: 4}).withDefaults()
+		if small.MaxConcurrentReplHandlers != 256 {
+			t.Fatalf("small MaxConcurrentReplHandlers = %d, want 256", small.MaxConcurrentReplHandlers)
+		}
+	})
+}

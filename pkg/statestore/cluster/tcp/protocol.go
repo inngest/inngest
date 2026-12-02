@@ -47,6 +47,7 @@ const (
 	defaultKeepAlivePeriod           = 15 * time.Second
 	defaultAuthTimeout               = 5 * time.Second
 	defaultMaxConcurrentHandlers     = 2048
+	defaultMaxConcurrentReplHandlers = 256
 	defaultMaxConcurrentBulkHandlers = 64
 	dialFailureCooldown              = 15 * time.Millisecond
 	chunkCancelTimeout               = 10 * time.Millisecond
@@ -286,6 +287,20 @@ func encodeFrameHeader(dst []byte, bodyLen int, msgID uint8, reqID uint64, flags
 	dst[4] = msgID
 	binary.BigEndian.PutUint64(dst[5:13], reqID)
 	dst[13] = flags
+}
+
+// isPriorityControlMsg reports whether msgID belongs to the replication/catchup
+// (1..31) or coordinator/routing (64..95) ranges so saturated client/admin RPC
+// handlers cannot starve latency-sensitive control traffic.
+func isPriorityControlMsg(msgID uint8) bool {
+	return (msgID >= 1 && msgID <= 31) || (msgID >= 64 && msgID <= 95)
+}
+
+// isPriorityBulkMsg reports whether msgID belongs to the replication/catchup
+// (1..31) range so bulk client traffic cannot starve large replication batches
+// or catchup chunks.
+func isPriorityBulkMsg(msgID uint8) bool {
+	return msgID >= 1 && msgID <= 31
 }
 
 func tuneTCPConn(conn net.Conn, keepAlivePeriod time.Duration) {

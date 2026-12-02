@@ -7,12 +7,16 @@ package engine
 // true post-crash disk state.
 func (e *Engine) AbandonAfterCrash() {
 	e.stopMaintenance()
+	e.broadcastCommitWaiters()
+	e.notifySnapshotPauseChanged()
 	e.lifecycleMu.LockAll()
 	defer e.lifecycleMu.UnlockAll()
 
 	if e.closed.Swap(true) {
 		return
 	}
+	e.broadcastCommitWaiters()
+	e.notifySnapshotPauseChanged()
 	// Intentionally detach e.wal, e.cold, and e.auxSpill WITHOUT calling Close()
 	// because Close() flushes and Fdatasyncs pending WAL/tombstone buffers to disk.
 	e.wal = nil

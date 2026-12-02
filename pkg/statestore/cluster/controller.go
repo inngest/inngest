@@ -282,21 +282,69 @@ func (c *Controller) Step(ctx context.Context) error {
 			continue
 		}
 		if next != nil {
+			c.mu.Lock()
+			delete(c.unhealthyPrimarySince, plan.cmd.ShardID)
+			delete(c.slowPrimarySince, plan.cmd.ShardID)
+			c.mu.Unlock()
 			t = next
 		}
 	}
 
 	// Pass 2: Hard dead-node ShrinkInSync (never gated by latency circuit breaker).
+	// Only shrink dead followers when the shard has a live, non-rebooted primary;
+	// shrinking followers while the primary is dead or unreported (for example
+	// after an AZ failure combined with a Raft leader change) could evict the
+	// last surviving follower before its first report arrives.
+	graceUntil := c.coord.LeaderGraceUntil()
+	var minUnreportedDeadAt time.Duration
+	if graceUntil > 0 {
+		becameLeaderAt := graceUntil - c.cfg.LeaseTTL - c.cfg.MaxDrift
+		minUnreportedDeadAt = becameLeaderAt + c.cfg.NodeDeadAfter
+	}
 	for _, shardID := range sortedShardIDs(t) {
 		shard := t.Shards[shardID]
-		if len(shard.InSync) <= 1 {
+		if len(shard.InSync) <= 1 || shard.Primary == "" {
 			continue
+		}
+		primaryLive := c.isNodeLive(t, reports, shard.Primary, nowMono)
+		primaryRebooted := false
+		if shard.PrimaryBootID != "" {
+			if node, hasNode := t.Nodes[shard.Primary]; hasNode && node.BootID != "" && node.BootID != shard.PrimaryBootID {
+				primaryRebooted = true
+			}
+		}
+		if !primaryLive || primaryRebooted || !c.reportBootMatches(t, reports, shard.Primary) {
+			continue
+		}
+		var primarySR ShardReport
+		hasPrimarySR := false
+		if pRep, ok := reports[shard.Primary]; ok {
+			primarySR, hasPrimarySR = pRep.Report.Shards[shard.ShardID]
 		}
 		for _, nodeID := range slices.Clone(shard.InSync) {
 			if nodeID == shard.Primary || len(shard.InSync) <= 1 {
 				continue
 			}
 			if !c.isNodeLive(t, reports, nodeID, nowMono) {
+				if _, hasRep := reports[nodeID]; !hasRep && minUnreportedDeadAt > 0 && nowMono < minUnreportedDeadAt {
+					continue
+				}
+				// If another live follower remains in InSync, ensure at least
+				// one remaining in-sync follower has reported coverage up to
+				// CommittedLSN before shrinking this dead member so committed
+				// records are never stranded on the dead node.
+				if len(shard.InSync) > 2 && hasPrimarySR {
+					hasOtherLiveFollower := false
+					for _, otherID := range shard.InSync {
+						if otherID != shard.Primary && otherID != nodeID && c.isNodeLive(t, reports, otherID, nowMono) {
+							hasOtherLiveFollower = true
+							break
+						}
+					}
+					if hasOtherLiveFollower && !c.canControllerLatencyShrink(shard, nodeID, primarySR, reports) {
+						continue
+					}
+				}
 				next, err := c.coord.Propose(ctx, Command{
 					Type:          CmdShrinkInSync,
 					ShardID:       shard.ShardID,
@@ -411,6 +459,7 @@ func (c *Controller) Step(ctx context.Context) error {
 		if err == nil {
 			c.mu.Lock()
 			delete(c.slowPrimarySince, shardID)
+			delete(c.unhealthyPrimarySince, shardID)
 			c.mu.Unlock()
 			t = next
 		}
@@ -481,6 +530,12 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 		next, err := c.coord.Propose(ctx, cmd)
 		if err == nil {
+			if cmd.Type == CmdTransferPrimary {
+				c.mu.Lock()
+				delete(c.unhealthyPrimarySince, cmd.ShardID)
+				delete(c.slowPrimarySince, cmd.ShardID)
+				c.mu.Unlock()
+			}
 			t = next
 		}
 	}
@@ -489,9 +544,11 @@ func (c *Controller) Step(ctx context.Context) error {
 }
 
 type electPlan struct {
-	cmd        Command
-	oldPrimary string
-	fenced     bool
+	cmd            Command
+	oldPrimary     string
+	fenced         bool
+	nextTerm       uint64
+	fenceFollowers []string
 }
 
 func (c *Controller) proposeElectPlan(ctx context.Context, lb *CoordinatorLeaseBook, plan electPlan) (*Table, error) {
@@ -500,6 +557,13 @@ func (c *Controller) proposeElectPlan(ctx context.Context, lb *CoordinatorLeaseB
 			return nil, nil
 		}
 		defer lb.EndPromotion(plan.oldPrimary)
+	}
+	if c.cfg.FenceFunc != nil && plan.nextTerm > 0 {
+		for _, followerID := range plan.fenceFollowers {
+			// Best-effort advance other live followers' terms so they immediately
+			// reject any lingering batches from the old primary.
+			_ = c.cfg.FenceFunc(ctx, followerID, plan.cmd.ShardID, plan.nextTerm)
+		}
 	}
 	return c.coord.Propose(ctx, plan.cmd)
 }
@@ -548,7 +612,10 @@ func (c *Controller) planElectInternal(
 		}
 		primaryUnhealthy := false
 		if primaryLive {
-			if sr, hasSR := reports[shard.Primary].Report.Shards[shardID]; hasSR && sr.Role != "" && (!sr.Open || sr.Role == "deposed") {
+			pRep := reports[shard.Primary]
+			nodeRow := t.Nodes[shard.Primary]
+			bootMatches := pRep.Report.BootID == "" || nodeRow.BootID == "" || pRep.Report.BootID == nodeRow.BootID
+			if sr, hasSR := pRep.Report.Shards[shardID]; hasSR && bootMatches && sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "deposed") {
 				c.mu.Lock()
 				since, exists := c.unhealthyPrimarySince[shardID]
 				if !exists {
@@ -592,16 +659,14 @@ func (c *Controller) planElectInternal(
 		// ShrinkInSyncToPrimary atomically removes a dead or rebooted primary on
 		// RF=2 failover while preserving other healthy ISR members on RF=3.
 		shrinkToPrimary := false
-		if shard.Primary != "" && (!primaryLive || primaryRebooted) && cand.nodeID != shard.Primary {
-			otherLiveInSync := 0
-			for _, n := range shard.InSync {
-				if n != shard.Primary && n != cand.nodeID && c.isNodeLive(t, reports, n, nowMono) {
-					otherLiveInSync++
-				}
+		var fenceFollowers []string
+		for _, n := range shard.InSync {
+			if n != shard.Primary && n != cand.nodeID && c.isNodeLive(t, reports, n, nowMono) {
+				fenceFollowers = append(fenceFollowers, n)
 			}
-			if otherLiveInSync == 0 {
-				shrinkToPrimary = true
-			}
+		}
+		if shard.Primary != "" && (!primaryLive || primaryRebooted) && cand.nodeID != shard.Primary && len(fenceFollowers) == 0 {
+			shrinkToPrimary = true
 		}
 
 		plans = append(plans, electPlan{
@@ -615,8 +680,10 @@ func (c *Controller) planElectInternal(
 				AuthoritativeRestart:  cand.authoritativeRestart,
 				ShrinkInSyncToPrimary: shrinkToPrimary,
 			},
-			oldPrimary: shard.Primary,
-			fenced:     fenced,
+			oldPrimary:     shard.Primary,
+			fenced:         fenced,
+			nextTerm:       shard.Term + 1,
+			fenceFollowers: fenceFollowers,
 		})
 	}
 	return plans
@@ -629,6 +696,24 @@ type electCandidate struct {
 	durableLSN           uint64
 	inSync               bool
 	authoritativeRestart bool
+}
+
+func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportState, nodeID string) bool {
+	nodeRow, ok := t.Nodes[nodeID]
+	if !ok {
+		return false
+	}
+	rep, hasRep := reports[nodeID]
+	if !hasRep {
+		return false
+	}
+	// Once a node has restarted with a new BootID (PrevBootID != ""), reject any
+	// stale report carrying an older BootID so pre-crash progress cannot rank a
+	// rebooted node before its new process reports durable state.
+	if nodeRow.PrevBootID != "" && rep.Report.BootID != "" && nodeRow.BootID != "" && rep.Report.BootID != nodeRow.BootID {
+		return false
+	}
+	return true
 }
 
 func (c *Controller) selectElectCandidate(
@@ -647,11 +732,14 @@ func (c *Controller) selectElectCandidate(
 		// First attempt normal failover among live InSync replicas other than
 		// the current primary.
 		for _, n := range shard.InSync {
-			if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) {
+			if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
 			}
 			sr, hasSR := reports[n].Report.Shards[shard.ShardID]
 			if !hasSR && shard.MinCommittedTerm > 0 {
+				continue
+			}
+			if sr.NeedsCatchup {
 				continue
 			}
 			if sr.LastTerm < shard.MinCommittedTerm {
@@ -689,11 +777,11 @@ func (c *Controller) selectElectCandidate(
 			}
 		}
 		for _, n := range eligible {
-			if !c.isNodeLive(t, reports, n, nowMono) {
+			if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
 			}
 			sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-			if !hasSR {
+			if !hasSR || sr.NeedsCatchup {
 				continue
 			}
 			if sr.LastTerm < shard.MinCommittedTerm {
@@ -720,11 +808,11 @@ func (c *Controller) selectElectCandidate(
 	// every live replica that reported durable WAL state satisfying
 	// MinCommittedTerm.
 	for _, n := range shard.Replicas {
-		if !c.isNodeLive(t, reports, n, nowMono) {
+		if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 			continue
 		}
 		sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-		if !hasSR {
+		if !hasSR || sr.NeedsCatchup {
 			continue
 		}
 		if sr.LastTerm < shard.MinCommittedTerm {
@@ -1015,10 +1103,12 @@ func (c *Controller) CanExpandInSync(nodeID string, shardID uint32, nowMono time
 	if !c.isNodeLive(t, reports, nodeID, nowMono) {
 		return false
 	}
-	if rep, ok := reports[nodeID]; ok {
-		if sr, hasSR := rep.Report.Shards[shardID]; hasSR {
-			if sr.LocalApplyP99US >= c.cfg.AntiFlapHealthyLatencyUS {
-				return false
+	if hasShrink {
+		if rep, ok := reports[nodeID]; ok {
+			if sr, hasSR := rep.Report.Shards[shardID]; hasSR {
+				if sr.LocalApplyP99US >= c.cfg.AntiFlapHealthyLatencyUS {
+					return false
+				}
 			}
 		}
 	}

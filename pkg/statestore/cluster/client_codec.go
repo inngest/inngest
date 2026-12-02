@@ -117,6 +117,7 @@ const (
 	// Storage engine sentinels.
 	WireErrEngineClosed
 	WireErrFenced
+	WireErrMutationOutcomeUnknown
 	WireErrIdemFull
 	WireErrClaimFull
 	WireErrIndexFull
@@ -178,6 +179,12 @@ func (e *wireWrappedError) Unwrap() error { return e.sentinel }
 func EncodeWireError(err error) WireError {
 	if err == nil {
 		return WireError{Code: WireErrNone}
+	}
+
+	// Post-stage ambiguous errors take precedence over retryable routing/fencing
+	// errors so clients never auto-retry non-idempotent mutations after staging.
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+		return WireError{Code: WireErrMutationOutcomeUnknown, Msg: err.Error()}
 	}
 
 	var npe *NotPrimaryError
@@ -454,6 +461,8 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(engine.ErrEngineClosed, we.Msg)
 	case WireErrFenced:
 		return wrapSentinel(engine.ErrFenced, we.Msg)
+	case WireErrMutationOutcomeUnknown:
+		return wrapSentinel(engine.ErrMutationOutcomeUnknown, we.Msg)
 	case WireErrIdemFull:
 		return wrapSentinel(engine.ErrIdemFull, we.Msg)
 	case WireErrClaimFull:
@@ -761,6 +770,19 @@ func (r *binReader) getRawMessageMap() (map[string]json.RawMessage, error) {
 	return out, nil
 }
 
+// TODO(statestore): Replace json.Marshal/json.Unmarshal of statev2.Metadata with
+// protobuf wire encoding once field parity with pkg/execution/state/v2/state_proto.go
+// (MetadataToProto/MetadataFromProto) is audited across every statev2.Config field.
+//
+// Why JSON is kept here for now:
+//   - Hand-rolling a positional binary layout for statev2.Metadata/Config creates
+//     a rolling-upgrade compatibility hazard whenever fields are added to Config.
+//   - Encoding via JSON adds ~15-20 allocs/op and ~4 KB/op on LoadMetadata and
+//     LoadExecutionState (dominating per-RPC Go heap churn).
+//   - Long-term path: negotiate a format byte via NodeRow.Protocols and encode
+//     exact pb.Metadata wire bytes (either via statev2.MetadataToProto or
+//     zero-alloc protowire.Append* directly from hotRunHeader/statev2.Metadata
+//     into a pooled buffer) to get both protobuf schema evolution and low GC.
 func (w *binWriter) putMetadata(md statev2.Metadata) error {
 	raw, err := json.Marshal(md)
 	if err != nil {
@@ -771,7 +793,7 @@ func (w *binWriter) putMetadata(md statev2.Metadata) error {
 }
 
 func (r *binReader) getMetadata() (statev2.Metadata, error) {
-	raw, err := r.getBytes()
+	raw, err := r.getBytesView()
 	if err != nil {
 		return statev2.Metadata{}, err
 	}
@@ -1004,15 +1026,23 @@ type CreateRunResp struct {
 
 // EncodeCreateRunReq encodes CreateRunReq to compact binary form.
 func EncodeCreateRunReq(req CreateRunReq) ([]byte, error) {
-	w := newBinWriter(256)
+	return appendCreateRunReq(nil, req)
+}
+
+func appendCreateRunReq(dst []byte, req CreateRunReq) ([]byte, error) {
+	evts := req.State.Events
+	if len(evts) == 0 && req.State.SerializedEvents.Len() > 0 {
+		evts = req.State.SerializedEvents.RawMessages()
+	}
+	hint := 1024
+	for _, ev := range evts {
+		hint += 4 + len(ev)
+	}
+	w := newBinWriterInto(dst, hint)
 	w.putClientHeader(req.Header)
 	w.putBool(req.IfNotExists)
 	if err := w.putMetadata(req.State.Metadata); err != nil {
 		return nil, err
-	}
-	evts := req.State.Events
-	if len(evts) == 0 && req.State.SerializedEvents.Len() > 0 {
-		evts = req.State.SerializedEvents.RawMessages()
 	}
 	w.putRawMessages(evts)
 
@@ -1108,7 +1138,17 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 
 // EncodeCreateRunResp encodes CreateRunResp.
 func EncodeCreateRunResp(resp CreateRunResp) ([]byte, error) {
-	w := newBinWriter(128)
+	hint := 64
+	if resp.HasState {
+		hint = 1024
+		for _, ev := range resp.State.Events {
+			hint += 4 + len(ev)
+		}
+		for k, v := range resp.State.Steps {
+			hint += 8 + len(k) + len(v)
+		}
+	}
+	w := newBinWriter(hint)
 	w.putWireError(resp.Err)
 	w.putBool(resp.HasState)
 	if resp.HasState {
@@ -1149,7 +1189,11 @@ type RunIDReq struct {
 
 // EncodeRunIDReq encodes RunIDReq.
 func EncodeRunIDReq(req RunIDReq) []byte {
-	w := newBinWriter(100)
+	return appendRunIDReq(nil, req)
+}
+
+func appendRunIDReq(dst []byte, req RunIDReq) []byte {
+	w := newBinWriterInto(dst, 100)
 	w.putClientHeader(req.Header)
 	w.putStateID(req.ID)
 	return w.buf
@@ -1237,7 +1281,11 @@ type LoadMetadataReq struct {
 
 // EncodeLoadMetadataReq encodes LoadMetadataReq.
 func EncodeLoadMetadataReq(req LoadMetadataReq) []byte {
-	w := newBinWriter(104)
+	return appendLoadMetadataReq(nil, req)
+}
+
+func appendLoadMetadataReq(dst []byte, req LoadMetadataReq) []byte {
+	w := newBinWriterInto(dst, 104)
 	w.putClientHeader(req.Header)
 	w.putStateID(req.ID)
 	w.putBool(req.OmitStackAndStepMetrics)
@@ -1266,8 +1314,12 @@ func DecodeLoadMetadataReq(b []byte) (LoadMetadataReq, error) {
 
 // EncodeMetadataResp encodes a LoadMetadata response.
 func EncodeMetadataResp(md statev2.Metadata, err error) ([]byte, error) {
-	w := newBinWriter(128)
 	we := EncodeWireError(err)
+	hint := 64
+	if we.Code == WireErrNone {
+		hint = 1024
+	}
+	w := newBinWriter(hint)
 	w.putWireError(we)
 	if we.Code == WireErrNone {
 		if err := w.putMetadata(md); err != nil {
@@ -1440,8 +1492,18 @@ func DecodeLoadStepsWithIDsReq(b []byte) (LoadStepsWithIDsReq, error) {
 
 // EncodeLoadStateResp encodes a LoadState response.
 func EncodeLoadStateResp(st statev2.State, err error) ([]byte, error) {
-	w := newBinWriter(256)
 	we := EncodeWireError(err)
+	hint := 64
+	if we.Code == WireErrNone {
+		hint = 1024
+		for _, ev := range st.Events {
+			hint += 4 + len(ev)
+		}
+		for k, v := range st.Steps {
+			hint += 8 + len(k) + len(v)
+		}
+	}
+	w := newBinWriter(hint)
 	w.putWireError(we)
 	if we.Code == WireErrNone {
 		if err := w.putState(st); err != nil {
@@ -1483,7 +1545,11 @@ type LoadExecutionStateReq struct {
 
 // EncodeLoadExecutionStateReq encodes LoadExecutionStateReq.
 func EncodeLoadExecutionStateReq(req LoadExecutionStateReq) []byte {
-	w := newBinWriter(108)
+	return appendLoadExecutionStateReq(nil, req)
+}
+
+func appendLoadExecutionStateReq(dst []byte, req LoadExecutionStateReq) []byte {
+	w := newBinWriterInto(dst, 108)
 	w.putClientHeader(req.Header)
 	w.putStateID(req.ID)
 	w.putUint32(uint32(req.Mask))
@@ -1514,8 +1580,30 @@ func DecodeLoadExecutionStateReq(b []byte) (LoadExecutionStateReq, error) {
 
 // EncodeLoadExecutionStateResp encodes a LoadExecutionState response.
 func EncodeLoadExecutionStateResp(mask ExecutionStateMask, es ExecutionState, err error) ([]byte, error) {
-	w := newBinWriter(256)
 	we := EncodeWireError(err)
+	hint := 64
+	if we.Code == WireErrNone {
+		hint = 128
+		if mask&MaskMetadata != 0 {
+			hint += 1024
+		}
+		if mask&MaskEvents != 0 {
+			for _, ev := range es.Events {
+				hint += 4 + len(ev)
+			}
+		}
+		if mask&MaskSteps != 0 {
+			for k, v := range es.Steps {
+				hint += 8 + len(k) + len(v)
+			}
+		}
+		if mask&MaskStepInputs != 0 {
+			for k, v := range es.StepInputs {
+				hint += 8 + len(k) + len(v)
+			}
+		}
+	}
+	w := newBinWriter(hint)
 	w.putWireError(we)
 	if we.Code != WireErrNone {
 		return w.buf, nil
@@ -1613,7 +1701,7 @@ func DecodeLoadExecutionStateResp(b []byte) (ExecutionState, error) {
 		}
 	}
 	if mask&MaskInboxWaits != 0 {
-		raw, err := r.getBytes()
+		raw, err := r.getBytesView()
 		if err != nil {
 			return es, err
 		}
@@ -1641,7 +1729,11 @@ type SaveStepReq struct {
 // EncodeSaveStepReq encodes SaveStepReq using pure binary framing so large
 // (>256 KiB) step payloads incur zero base64 or JSON re-encoding overhead.
 func EncodeSaveStepReq(req SaveStepReq) []byte {
-	w := newBinWriter(120 + len(req.StepID) + len(req.Data))
+	return appendSaveStepReq(nil, req)
+}
+
+func appendSaveStepReq(dst []byte, req SaveStepReq) []byte {
+	w := newBinWriterInto(dst, 120+len(req.StepID)+len(req.Data))
 	w.putClientHeader(req.Header)
 	w.putStateID(req.ID)
 	w.putString(req.StepID)
@@ -1858,7 +1950,11 @@ type DeleteRunReq struct {
 
 // EncodeDeleteRunReq encodes DeleteRunReq.
 func EncodeDeleteRunReq(req DeleteRunReq) []byte {
-	w := newBinWriter(104)
+	return appendDeleteRunReq(nil, req)
+}
+
+func appendDeleteRunReq(dst []byte, req DeleteRunReq) []byte {
+	w := newBinWriterInto(dst, 104)
 	w.putClientHeader(req.Header)
 	w.putStateID(req.ID)
 	w.putBool(req.IsMigration)
@@ -2845,6 +2941,48 @@ func DecodeGetTableResp(b []byte) (*Table, string, error) {
 		return nil, leaderAddr, err
 	}
 	return tbl, leaderAddr, nil
+}
+
+// WatchTableReq requests a long-poll wait until the routing table version
+// exceeds AfterVersion or TimeoutMS elapses.
+type WatchTableReq struct {
+	AfterVersion uint64
+	TimeoutMS    int64
+}
+
+// EncodeWatchTableReq encodes WatchTableReq.
+func EncodeWatchTableReq(req WatchTableReq) []byte {
+	w := newBinWriter(16)
+	w.putUint64(req.AfterVersion)
+	w.putInt64(req.TimeoutMS)
+	return w.buf
+}
+
+// DecodeWatchTableReq decodes WatchTableReq.
+func DecodeWatchTableReq(b []byte) (WatchTableReq, error) {
+	r := newBinReader(b)
+	var req WatchTableReq
+	var err error
+	if req.AfterVersion, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.TimeoutMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeWatchTableResp encodes a table watch response.
+func EncodeWatchTableResp(tbl *Table, leaderAddr string, err error) ([]byte, error) {
+	return EncodeGetTableResp(tbl, leaderAddr, err)
+}
+
+// DecodeWatchTableResp decodes a table watch response.
+func DecodeWatchTableResp(b []byte) (*Table, string, error) {
+	return DecodeGetTableResp(b)
 }
 
 // --- Admin RPC Wire Codecs (96..127) ---

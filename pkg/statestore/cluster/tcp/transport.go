@@ -31,6 +31,7 @@ type Config struct {
 	ClientTLSConfig           *tls.Config
 	AuthToken                 string
 	MaxConcurrentHandlers     int
+	MaxConcurrentReplHandlers int
 	MaxConcurrentBulkHandlers int
 }
 
@@ -64,6 +65,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxConcurrentHandlers <= 0 {
 		c.MaxConcurrentHandlers = defaultMaxConcurrentHandlers
+	}
+	if c.MaxConcurrentReplHandlers <= 0 {
+		c.MaxConcurrentReplHandlers = max(defaultMaxConcurrentReplHandlers, c.MaxConcurrentHandlers/4)
 	}
 	if c.MaxConcurrentBulkHandlers <= 0 {
 		c.MaxConcurrentBulkHandlers = min(c.MaxConcurrentHandlers, defaultMaxConcurrentBulkHandlers)
@@ -141,13 +145,15 @@ func (p *peerPool) checkDialCooldown() error {
 // Transport manages a dual-lane TCP server listener and per-peer client stream
 // pools for control and bulk traffic.
 type Transport struct {
-	cfg               Config
-	serverTLSCfg      *tls.Config
-	clientTLSCfg      *tls.Config
-	hasAuth           bool
-	authDigest        [sha256.Size]byte
-	controlHandlerSem chan struct{}
-	bulkHandlerSem    chan struct{}
+	cfg                Config
+	serverTLSCfg       *tls.Config
+	clientTLSCfg       *tls.Config
+	hasAuth            bool
+	authDigest         [sha256.Size]byte
+	controlHandlerSem  chan struct{}
+	replHandlerSem     chan struct{}
+	bulkHandlerSem     chan struct{}
+	replBulkHandlerSem chan struct{}
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -181,17 +187,20 @@ func New(cfg Config) *Transport {
 	if clientTLS == nil {
 		clientTLS = cfg.TLSConfig
 	}
+	replBulkCap := min(cfg.MaxConcurrentReplHandlers, cfg.MaxConcurrentBulkHandlers)
 	t := &Transport{
-		cfg:               cfg,
-		serverTLSCfg:      CloneTLSConfig(serverTLS),
-		clientTLSCfg:      CloneTLSConfig(clientTLS),
-		controlHandlerSem: make(chan struct{}, cfg.MaxConcurrentHandlers),
-		bulkHandlerSem:    make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
-		baseCtx:           ctx,
-		baseCancel:        cancel,
-		peers:             make(map[string]*peerPool),
-		preHandshakeConns: make(map[net.Conn]struct{}),
-		srvStreams:        make(map[*serverStream]struct{}),
+		cfg:                cfg,
+		serverTLSCfg:       CloneTLSConfig(serverTLS),
+		clientTLSCfg:       CloneTLSConfig(clientTLS),
+		controlHandlerSem:  make(chan struct{}, cfg.MaxConcurrentHandlers),
+		replHandlerSem:     make(chan struct{}, cfg.MaxConcurrentReplHandlers),
+		bulkHandlerSem:     make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
+		replBulkHandlerSem: make(chan struct{}, replBulkCap),
+		baseCtx:            ctx,
+		baseCancel:         cancel,
+		peers:              make(map[string]*peerPool),
+		preHandshakeConns:  make(map[net.Conn]struct{}),
+		srvStreams:         make(map[*serverStream]struct{}),
 	}
 	if cfg.AuthToken != "" {
 		t.hasAuth = true
@@ -313,8 +322,10 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		return
 	}
 	handlerSem := t.controlHandlerSem
+	replHandlerSem := t.replHandlerSem
 	if lane == laneBulk {
 		handlerSem = t.bulkHandlerSem
+		replHandlerSem = t.replBulkHandlerSem
 	}
 	ss := newServerStream(
 		out,
@@ -323,6 +334,7 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		&t.stats,
 		handler,
 		handlerSem,
+		replHandlerSem,
 		t.removeServerStream,
 		&t.wg,
 	)

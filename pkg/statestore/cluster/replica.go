@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -52,6 +53,8 @@ type shardStore interface {
 	followerStore
 	Fence() (term, lastLSN, prefixHash uint64, err error)
 	Unfence(newTerm uint64)
+	IsFenced() bool
+	FlushWAL() error
 	AppendTermBarrier(term uint64) (uint64, error)
 	SetTerm(term uint64)
 	Term() uint64
@@ -108,6 +111,7 @@ type ReplicaConfig struct {
 	ShardID     uint32
 	Kind        ShardKind
 	NodeID      string
+	BootID      string
 	SelfAddr    string
 	Clock       sys.Clock
 	WALCoord    *wal.NodeWALCoordinator
@@ -165,7 +169,7 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 		}
 	}
 	if c.CommitLevel == 0 {
-		c.CommitLevel = CommitLevelTwo
+		c.CommitLevel = CommitLevelAll
 	}
 	if c.CatchupConcurrency <= 0 {
 		c.CatchupConcurrency = defaultCatchupConcurrency
@@ -203,15 +207,20 @@ type Replica struct {
 	follower *Follower
 	lease    *LeaseTracker
 
-	open               atomic.Bool
-	raftLeaderNowMS    atomic.Int64
+	open                 atomic.Bool
+	everLeased           atomic.Bool
+	raftLeaderNowMS      atomic.Int64
 	nextCatchupSessionID atomic.Uint64
 
 	mu                 sync.Mutex
 	mode               ReplicaMode
+	promoting          bool
+	promoteCancel      context.CancelFunc
+	promoteDoneCh      chan struct{}
 	table              *Table
 	epoch              uint64
 	term               uint64
+	fencedTerm         uint64
 	primaryNode        string
 	replicas           []string
 	inSync             []string
@@ -267,6 +276,9 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		mode:            ModeInit,
 		catchupSessions: make(map[uint64]*primaryCatchupSession),
 	}
+	if cfg.WALCoord != nil && cfg.WALCoord.WAL() != nil {
+		r.follower.SetWAL(cfg.WALCoord.WAL())
+	}
 	return r, nil
 }
 
@@ -318,6 +330,15 @@ func (r *Replica) IsOpen() bool {
 	return r.open.Load()
 }
 
+// NeedsCatchup reports whether either the backing engine or the follower
+// receiver requires catchup before participating in elections or replication.
+func (r *Replica) NeedsCatchup() bool {
+	if r.eng != nil && r.eng.NeedsCatchup() {
+		return true
+	}
+	return r.follower.NeedsCatchup()
+}
+
 // RaftLeaderNowMS returns the most recent coordinator leader wall-clock
 // timestamp received via OnReportAck.
 func (r *Replica) RaftLeaderNowMS() int64 {
@@ -333,6 +354,9 @@ func (r *Replica) OnReportSent() time.Duration {
 // OnReportAck renews the monotonic lease anchored at reqStartMono and updates
 // the latest coordinator leader wall-clock timestamp.
 func (r *Replica) OnReportAck(reqStartMono time.Duration, leaseTTL time.Duration, raftLeaderNowMS int64) {
+	if leaseTTL > 0 {
+		r.everLeased.Store(true)
+	}
 	r.lease.RecordRenewal(reqStartMono, leaseTTL)
 	if raftLeaderNowMS > 0 {
 		for {
@@ -345,12 +369,12 @@ func (r *Replica) OnReportAck(reqStartMono time.Duration, leaseTTL time.Duration
 			}
 		}
 	}
+	nowMono := r.cfg.Clock.MonoNow()
 	r.mu.Lock()
-	canReopen := r.mode == ModePrimary && r.termBarrierDurable && !r.plannedTransfer
-	r.mu.Unlock()
-	if canReopen && r.lease.Valid(r.cfg.Clock.MonoNow()) {
+	if r.mode == ModePrimary && r.termBarrierDurable && !r.plannedTransfer && r.lease.Valid(nowMono) && !r.store.IsFenced() {
 		r.open.Store(true)
 	}
+	r.mu.Unlock()
 }
 
 // CheckPrimaryRead verifies that this replica is currently an open primary with
@@ -432,18 +456,52 @@ func (r *Replica) ApplyTable(ctx context.Context, tbl *Table) error {
 	}
 
 	shard, ok := tbl.Shard(r.shardID)
-	if !ok || !slices.Contains(shard.Replicas, r.nodeID) {
-		r.Stop()
-		return nil
-	}
 
 	r.mu.Lock()
 	if r.mode == ModeStopped {
 		r.mu.Unlock()
 		return ErrReplicaClosed
 	}
+	if tbl.Version > 0 && r.table != nil && tbl.Version < r.table.Version {
+		r.mu.Unlock()
+		return nil
+	}
+	if !ok || !slices.Contains(shard.Replicas, r.nodeID) {
+		r.mu.Unlock()
+		r.Stop()
+		return nil
+	}
+	if shard.Term < r.term || (shard.Term == r.term && shard.Epoch < r.epoch) {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.promoting {
+		if shard.Primary == r.nodeID && shard.Term == r.term {
+			r.table = tbl
+			r.epoch = shard.Epoch
+			r.primaryNode = shard.Primary
+			r.replicas = slices.Clone(shard.Replicas)
+			r.inSync = slices.Clone(shard.InSync)
+			rep := r.replicator
+			r.mu.Unlock()
+			if rep != nil {
+				rep.UpdateMembers(shard.Epoch, shard.Term, shard.Replicas, shard.InSync)
+			}
+			return nil
+		}
+		if r.promoteCancel != nil {
+			r.promoteCancel()
+		}
+		doneCh := r.promoteDoneCh
+		r.mu.Unlock()
+		if doneCh != nil {
+			<-doneCh
+		}
+		return r.ApplyTable(ctx, tbl)
+	}
 	prevMode := r.mode
 	prevTerm := r.term
+	fencedTerm := r.fencedTerm
 	wasPlannedTransfer := r.plannedTransfer
 	r.table = tbl
 	r.epoch = shard.Epoch
@@ -454,15 +512,38 @@ func (r *Replica) ApplyTable(ctx context.Context, tbl *Table) error {
 
 	// Case 1: This node is the shard Primary in tbl.
 	if shard.Primary == r.nodeID {
+		if shard.Term <= fencedTerm {
+			r.open.Store(false)
+			return nil
+		}
+		if prevMode != ModePrimary && shard.PrimaryBootID != "" && r.cfg.BootID != "" && shard.PrimaryBootID != r.cfg.BootID {
+			// This node rebooted with a new BootID while still listed as
+			// primary from a previous boot; refuse to open at the stale term
+			// until the controller elects a new term.
+			r.open.Store(false)
+			r.follower.UpdateMembership(shard.Epoch, shard.Term)
+			return nil
+		}
 		if prevMode == ModePrimary && prevTerm == shard.Term && !wasPlannedTransfer {
-			// Same primary term: update membership and RF=1 auto-sync state.
+			// When dropping to RF=1 on a multi-RF shard, enable synchronous
+			// WAL commits and flush buffered records to disk before
+			// UpdateMembers advances committedLSN for waiting RF=1 writes.
+			enteringRF1 := len(shard.InSync) == 1 && tbl.RF > 1
+			if enteringRF1 {
+				r.reconcileAutoSync(tbl, shard)
+				if err := r.flushStoreWAL(); err != nil {
+					return fmt.Errorf("cluster: flush wal entering single-replica mode: %w", err)
+				}
+			}
 			r.mu.Lock()
 			rep := r.replicator
 			r.mu.Unlock()
 			if rep != nil {
 				rep.UpdateMembers(shard.Epoch, shard.Term, shard.Replicas, shard.InSync)
 			}
-			r.reconcileAutoSync(tbl, shard)
+			if !enteringRF1 {
+				r.reconcileAutoSync(tbl, shard)
+			}
 			return nil
 		}
 		return r.promoteToPrimary(ctx, tbl, shard)
@@ -501,12 +582,59 @@ func (r *Replica) propose(ctx context.Context, cmd Command) (*Table, error) {
 }
 
 func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardRow) error {
+	promoteCtx, promoteCancel := context.WithCancel(context.Background())
+	promoteDoneCh := make(chan struct{})
+	handedOff := false
+
+	r.mu.Lock()
+	if shard.Term <= r.fencedTerm || r.mode == ModeStopped {
+		r.mu.Unlock()
+		promoteCancel()
+		close(promoteDoneCh)
+		return ErrTermStale
+	}
+	// Fence inbound replication batches before reading durableWALState and
+	// appending the term barrier so stale-primary batches cannot race in.
+	r.mode = ModeInit
+	r.promoting = true
+	r.promoteCancel = promoteCancel
+	r.promoteDoneCh = promoteDoneCh
+	if shard.Term > r.term {
+		r.term = shard.Term
+	}
+	r.mu.Unlock()
+	finishPromotion := func() {
+		promoteCancel()
+		r.mu.Lock()
+		r.promoting = false
+		if r.promoteDoneCh == promoteDoneCh {
+			r.promoteCancel = nil
+			r.promoteDoneCh = nil
+		}
+		r.mu.Unlock()
+		close(promoteDoneCh)
+	}
+	defer func() {
+		if !handedOff {
+			finishPromotion()
+		}
+	}()
+	r.follower.UpdateMembership(shard.Epoch, shard.Term)
+
+	// Link caller ctx cancellation for the synchronous portion of promotion.
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	stopSyncLink := context.AfterFunc(promoteCtx, cancelSync)
+	defer func() {
+		stopSyncLink()
+		cancelSync()
+	}()
+
 	// Wait out coordinator leadership grace window if needed before promoting.
 	if r.cfg.Coordinator != nil {
 		graceUntil := r.cfg.Coordinator.LeaderGraceUntil()
 		nowMono := r.cfg.Clock.MonoNow()
 		if graceUntil > nowMono {
-			if err := sleepClock(ctx, r.cfg.Clock, graceUntil-nowMono); err != nil {
+			if err := sleepClock(syncCtx, r.cfg.Clock, graceUntil-nowMono); err != nil {
 				return err
 			}
 		}
@@ -526,6 +654,8 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 	// the identical RecTermBarrier record for the DRAM replication tail.
 	walPrevTerm, walPrevLSN, walPrevHash := r.durableWALState()
 
+	baseLSN := walPrevLSN
+	var barrierTargetLSN uint64
 	if walPrevTerm < shard.Term {
 		barrierLSN, err := r.store.AppendTermBarrier(shard.Term)
 		if err != nil {
@@ -535,6 +665,7 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 		if afterLSN == 0 {
 			afterLSN = barrierLSN
 		}
+		barrierTargetLSN = afterLSN
 		if afterLSN > 0 {
 			barrierRec := wal.Record{
 				Type:       wal.RecTermBarrier,
@@ -557,27 +688,12 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 		if r.tail.MaxLSN() != walPrevLSN {
 			r.seedTailFromWAL(walPrevTerm, walPrevLSN, walPrevHash)
 		}
-	}
-
-	// Propose CmdConfirmTermBarrier ONLY after the RecTermBarrier is durable on
-	// local NVMe disk, advancing ShardRow.MinCommittedTerm in the routing table.
-	effectiveEpoch := shard.Epoch
-	if (r.cfg.ProposeFunc != nil || r.cfg.Coordinator != nil) && shard.MinCommittedTerm < shard.Term {
-		updatedTbl, err := r.propose(ctx, Command{
-			Type:    CmdConfirmTermBarrier,
-			ShardID: r.shardID,
-			NodeID:  r.nodeID,
-			Term:    shard.Term,
-		})
-		if err != nil {
-			return fmt.Errorf("cluster: confirm term barrier term=%d: %w", shard.Term, err)
-		}
-		if updatedTbl != nil {
-			if row, ok := updatedTbl.Shard(r.shardID); ok {
-				shard = row
-				effectiveEpoch = row.Epoch
-			}
-			tbl = updatedTbl
+		if walPrevLSN > 0 && shard.MinCommittedTerm < shard.Term {
+			// A prior promotion attempt already persisted RecTermBarrier(term)
+			// locally before failing confirm; ensure all InSync peers receive
+			// and fsync up to walPrevLSN before confirming MinCommittedTerm.
+			baseLSN = walPrevLSN - 1
+			barrierTargetLSN = walPrevLSN
 		}
 	}
 
@@ -588,15 +704,25 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 	if r.idem != nil {
 		r.idem.EnableCommitTracking(true)
 	}
-	r.store.Unfence(shard.Term)
-	r.store.SetCommittedLSN(curLSN)
+	needBarrierReplication := barrierTargetLSN > 0 && shard.MinCommittedTerm < shard.Term && r.cfg.Transport != nil
+	if needBarrierReplication {
+		r.store.SetCommittedLSN(baseLSN)
+	} else {
+		r.store.SetCommittedLSN(curLSN)
+	}
 
+	effectiveEpoch := shard.Epoch
+	promotedTerm := shard.Term
+	repBaseLSN := curLSN
+	if needBarrierReplication {
+		repBaseLSN = baseLSN
+	}
 	rep := NewReplicator(ReplicatorConfig{
 		ShardID:                 r.shardID,
 		NodeID:                  r.nodeID,
 		Epoch:                   effectiveEpoch,
-		Term:                    shard.Term,
-		BaseLSN:                 curLSN,
+		Term:                    promotedTerm,
+		BaseLSN:                 repBaseLSN,
 		Replicas:                shard.Replicas,
 		InSync:                  shard.InSync,
 		Clock:                   r.cfg.Clock,
@@ -613,10 +739,113 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 		ResolveAddr:             r.resolveNodeAddr,
 		OnCommitted:             r.store.SetCommittedLSN,
 		OnSlowFollower:          r.handleSlowFollower,
-		OnExpandingReady:        r.handleExpandingReady,
-		OnPeerNeedCatchup:       r.handlePeerNeedCatchup,
+		OnExpandingReady: func(peerID string, ackedLSN uint64) bool {
+			return r.handleExpandingReady(promotedTerm, peerID, ackedLSN)
+		},
+		OnPeerNeedCatchup: r.handlePeerNeedCatchup,
+		FlushPrimaryWAL: func() (uint64, error) {
+			if err := r.flushStoreWAL(); err != nil {
+				return 0, err
+			}
+			_, dur, _ := r.durableWALState()
+			return dur, nil
+		},
+		VerifyPrimaryLease: func() error {
+			if r.everLeased.Load() {
+				return r.CheckPrimaryWrite()
+			}
+			r.mu.Lock()
+			mode := r.mode
+			r.mu.Unlock()
+			if mode != ModePrimary || !r.open.Load() || r.store.IsFenced() {
+				return ErrNotPrimary
+			}
+			return nil
+		},
 	})
 
+	r.mu.Lock()
+	if r.mode == ModeStopped || promotedTerm <= r.fencedTerm {
+		r.mu.Unlock()
+		rep.Stop()
+		return ErrTermStale
+	}
+	r.replicator = rep
+	r.mu.Unlock()
+
+	if needBarrierReplication {
+		rep.SetHeadLSN(barrierTargetLSN)
+		committed, err := rep.WaitCommittedOrPeerFailure(syncCtx, barrierTargetLSN)
+		if err != nil {
+			r.stopActiveReplicator()
+			return err
+		}
+		if !committed {
+			// At least one InSync peer is not yet ready (e.g., still booting
+			// during cluster startup or dead awaiting controller shrink). Hand
+			// off barrier completion to a background goroutine so ApplyTable
+			// and Node.ReconcileTable never deadlock waiting on peers.
+			handedOff = true
+			r.bgWG.Add(1)
+			go func() {
+				defer r.bgWG.Done()
+				defer finishPromotion()
+				latestTbl, latestShard, waitErr := r.waitBarrierCommitted(promoteCtx, rep, barrierTargetLSN, tbl, shard, promotedTerm)
+				if waitErr != nil {
+					r.stopActiveReplicator()
+					return
+				}
+				if latestTbl != nil {
+					tbl = latestTbl
+					shard = latestShard
+				}
+				_ = r.completePromotion(promoteCtx, rep, tbl, shard, promotedTerm, curLSN)
+			}()
+			return nil
+		}
+	}
+
+	return r.completePromotion(syncCtx, rep, tbl, shard, promotedTerm, curLSN)
+}
+
+func (r *Replica) completePromotion(
+	ctx context.Context,
+	rep *Replicator,
+	tbl *Table,
+	shard ShardRow,
+	promotedTerm uint64,
+	curLSN uint64,
+) error {
+	effectiveEpoch := shard.Epoch
+
+	// Propose CmdConfirmTermBarrier ONLY after RecTermBarrier(term) is durable
+	// on local NVMe disk AND durably replicated to every member of InSync so a
+	// post-barrier crash/reboot of this primary never leaves InSync containing
+	// only older-term replicas that fail MinCommittedTerm.
+	if (r.cfg.ProposeFunc != nil || r.cfg.Coordinator != nil) && shard.MinCommittedTerm < shard.Term {
+		updatedTbl, err := r.propose(ctx, Command{
+			Type:    CmdConfirmTermBarrier,
+			ShardID: r.shardID,
+			NodeID:  r.nodeID,
+			Term:    shard.Term,
+		})
+		if err != nil {
+			r.stopActiveReplicator()
+			return fmt.Errorf("cluster: confirm term barrier term=%d: %w", shard.Term, err)
+		}
+		if updatedTbl != nil {
+			if row, ok := updatedTbl.Shard(r.shardID); ok {
+				shard = row
+				effectiveEpoch = row.Epoch
+				rep.UpdateMembers(row.Epoch, row.Term, row.Replicas, row.InSync)
+			}
+			tbl = updatedTbl
+		}
+	}
+	r.store.SetCommittedLSN(curLSN)
+
+	// Install the replication hook and read commit waiter strictly BEFORE
+	// unfencing the store so no write can ever stage and bypass Tail.
 	r.store.SetReplicationHook(rep)
 	if r.eng != nil {
 		r.eng.SetReadCommitWaiter(rep.WaitCommitted)
@@ -627,21 +856,33 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 	if r.cfg.DeferredReclaimer != nil {
 		r.cfg.DeferredReclaimer.SetReplicator(rep)
 	}
+	if len(shard.InSync) == 1 && tbl.RF > 1 {
+		r.reconcileAutoSync(tbl, shard)
+	}
 
 	r.mu.Lock()
+	if r.mode == ModeStopped || promotedTerm <= r.fencedTerm {
+		r.mu.Unlock()
+		r.open.Store(false)
+		r.stopActiveReplicator()
+		return ErrTermStale
+	}
+	r.store.Unfence(promotedTerm)
 	r.table = tbl
 	r.epoch = effectiveEpoch
-	r.term = shard.Term
+	r.term = promotedTerm
 	r.replicas = slices.Clone(shard.Replicas)
 	r.inSync = slices.Clone(shard.InSync)
 	r.mode = ModePrimary
 	r.termBarrierDurable = true
 	r.plannedTransfer = false
 	r.replicator = rep
+	r.open.Store(true)
 	r.mu.Unlock()
 
-	r.open.Store(true)
-	r.reconcileAutoSync(tbl, shard)
+	if len(shard.InSync) != 1 || tbl.RF <= 1 {
+		r.reconcileAutoSync(tbl, shard)
+	}
 
 	// Re-emit recently deleted run idempotency tombstones asynchronously so
 	// idempotency shards never miss tombstones lost during a primary failover.
@@ -650,6 +891,103 @@ func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardR
 	}
 
 	return nil
+}
+
+// waitBarrierCommitted waits until rep commits barrierLSN across all current
+// InSync peers while watching the coordinator for membership shrinks or
+// leadership changes so a dead follower shrunk out of InSync unblocks
+// promotion without waiting for Node.watchLoop to re-enter ReconcileTable.
+func (r *Replica) waitBarrierCommitted(
+	ctx context.Context,
+	rep *Replicator,
+	barrierLSN uint64,
+	tbl *Table,
+	shard ShardRow,
+	promotedTerm uint64,
+) (*Table, ShardRow, error) {
+	if rep.CommittedLSN() >= barrierLSN {
+		return tbl, shard, nil
+	}
+
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+
+	var (
+		latestMu    sync.Mutex
+		latestTbl   = tbl
+		latestShard = shard
+		superseded  bool
+		watchDone   chan struct{}
+	)
+
+	if r.cfg.Coordinator != nil {
+		watchDone = make(chan struct{})
+		startVer := uint64(0)
+		if tbl != nil {
+			startVer = tbl.Version
+		}
+		go func() {
+			defer close(watchDone)
+			applyUpdate := func(nextTbl *Table) bool {
+				if nextTbl == nil {
+					return false
+				}
+				row, ok := nextTbl.Shard(r.shardID)
+				if !ok || row.Primary != r.nodeID || row.Term != promotedTerm {
+					latestMu.Lock()
+					superseded = true
+					latestMu.Unlock()
+					cancelWait()
+					return true
+				}
+				latestMu.Lock()
+				latestTbl = nextTbl
+				latestShard = row
+				latestMu.Unlock()
+				rep.UpdateMembers(row.Epoch, row.Term, row.Replicas, row.InSync)
+				return false
+			}
+			curVer := startVer
+			if cur := r.cfg.Coordinator.Table(); cur != nil && cur.Version > curVer {
+				curVer = cur.Version
+				if applyUpdate(cur) {
+					return
+				}
+			}
+			for {
+				nextTbl, err := r.cfg.Coordinator.Watch(waitCtx, curVer)
+				if err != nil {
+					return
+				}
+				if nextTbl == nil {
+					continue
+				}
+				if nextTbl.Version > curVer {
+					curVer = nextTbl.Version
+				}
+				if applyUpdate(nextTbl) {
+					return
+				}
+			}
+		}()
+	}
+
+	err := rep.WaitCommitted(waitCtx, barrierLSN)
+	cancelWait()
+	if watchDone != nil {
+		<-watchDone
+	}
+
+	latestMu.Lock()
+	outTbl := latestTbl
+	outShard := latestShard
+	wasSuperseded := superseded
+	latestMu.Unlock()
+
+	if wasSuperseded {
+		return outTbl, outShard, ErrTermStale
+	}
+	return outTbl, outShard, err
 }
 
 func (r *Replica) durableWALState() (term, durableLSN, prefixHash uint64) {
@@ -722,8 +1060,34 @@ func (r *Replica) seedTailFromWAL(walPrevTerm, walPrevLSN, walPrevHash uint64) {
 	}
 }
 
+func (r *Replica) flushStoreWAL() error {
+	if r.store != nil {
+		return r.store.FlushWAL()
+	}
+	if r.cfg.WALCoord != nil && r.cfg.WALCoord.WAL() != nil {
+		return r.cfg.WALCoord.WAL().Flush()
+	}
+	return nil
+}
+
+// WaitCommitted blocks until this replica's committed LSN reaches at least lsn,
+// ctx is cancelled, or the active replicator stops.
+func (r *Replica) WaitCommitted(ctx context.Context, lsn uint64) error {
+	if lsn == 0 || r.store.CommittedLSN() >= lsn {
+		return nil
+	}
+	r.mu.Lock()
+	rep := r.replicator
+	r.mu.Unlock()
+	if rep == nil {
+		return nil
+	}
+	return rep.WaitCommitted(ctx, lsn)
+}
+
 func (r *Replica) demoteFromPrimary(shard ShardRow, planned bool) {
 	r.open.Store(false)
+	r.lease.Revoke()
 	_, _, _, _ = r.store.Fence()
 	r.stopActiveReplicator()
 	r.abortAllCatchupSessions(ErrCatchupAborted)
@@ -789,8 +1153,10 @@ func (r *Replica) PrepareTransfer(ctx context.Context, expectedTerm uint64) (uin
 	r.plannedTransfer = true
 	r.mu.Unlock()
 
-	// Stop admitting new client operations and fence the local store.
+	// Stop admitting new client operations, revoke the monotonic lease, and
+	// fence the local store.
 	r.open.Store(false)
+	r.lease.Revoke()
 	_, fencedLSN, _, err := r.store.Fence()
 	if err != nil {
 		return 0, err
@@ -831,7 +1197,9 @@ func (r *Replica) PrepareTransfer(ctx context.Context, expectedTerm uint64) (uin
 }
 
 // HandleFence immediately closes and fences this replica, stopping replication
-// and returning the shard's durable (Term, LastLSN, PrefixHash).
+// and returning the shard's durable (Term, LastLSN, PrefixHash). When invoked
+// on a follower replica, it advances the follower's minimum accepted term
+// without deposing it so stale-primary replication batches are rejected.
 func (r *Replica) HandleFence(req FenceReqMsg) FenceRespMsg {
 	if req.ShardID != r.shardID {
 		return FenceRespMsg{
@@ -840,6 +1208,42 @@ func (r *Replica) HandleFence(req FenceReqMsg) FenceRespMsg {
 			ErrMsg:  fmt.Sprintf("wrong shard %d, expected %d", req.ShardID, r.shardID),
 		}
 	}
+
+	r.mu.Lock()
+	isFollower := r.mode == ModeFollower
+	if isFollower {
+		if req.Term > r.term {
+			r.term = req.Term
+		}
+		if req.Term > 1 && req.Term-1 > r.fencedTerm {
+			r.fencedTerm = req.Term - 1
+		}
+		r.mu.Unlock()
+		r.follower.UpdateMembership(req.Epoch, req.Term)
+		err := r.flushStoreWAL()
+		term, lastLSN, prefixHash := r.durableWALState()
+		if err != nil {
+			return FenceRespMsg{
+				ShardID:    r.shardID,
+				OK:         false,
+				Term:       term,
+				LastLSN:    lastLSN,
+				PrefixHash: prefixHash,
+				ErrMsg:     err.Error(),
+			}
+		}
+		return FenceRespMsg{
+			ShardID:    r.shardID,
+			OK:         true,
+			Term:       term,
+			LastLSN:    lastLSN,
+			PrefixHash: prefixHash,
+		}
+	}
+	if r.promoteCancel != nil && req.Term >= r.term {
+		r.promoteCancel()
+	}
+	r.mu.Unlock()
 
 	r.open.Store(false)
 	r.lease.Revoke()
@@ -853,10 +1257,14 @@ func (r *Replica) HandleFence(req FenceReqMsg) FenceRespMsg {
 	if r.mode == ModePrimary {
 		r.mode = ModeDeposed
 	}
+	if req.Term > r.fencedTerm {
+		r.fencedTerm = req.Term
+	}
 	if req.Term > r.term {
 		r.term = req.Term
 	}
 	r.mu.Unlock()
+	r.follower.UpdateMembership(req.Epoch, req.Term)
 
 	if err != nil {
 		return FenceRespMsg{
@@ -924,6 +1332,11 @@ func (r *Replica) RecoverFromDeposition(
 				return nil
 			})
 		}
+		var ckpt uint64
+		if targetLSN > 0 {
+			ckpt = targetLSN + 1
+		}
+		r.cfg.WALCoord.ResetShardCheckpoint(r.shardID, ckpt)
 		if err := w.AppendShardReset(r.shardID, targetTerm, targetLSN, targetHash); err != nil {
 			return fmt.Errorf("cluster: reset wal to lsn %d: %w", targetLSN, err)
 		}
@@ -1064,12 +1477,17 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 		defer r.bgWG.Done()
 		ctx, cancel := withClockTimeout(context.Background(), r.cfg.Clock, 2*time.Second)
 		defer cancel()
-		if !isHardTimeout && r.cfg.Controller != nil {
-			// Latency-triggered shrinks are gated by the RF=1 circuit breaker.
-			_ = r.cfg.Controller.ProposeLatencyShrink(ctx, r.shardID, peerID)
+		r.mu.Lock()
+		rep := r.replicator
+		r.mu.Unlock()
+		if rep != nil && !rep.CanShrinkPeer(peerID) {
 			return
 		}
 		if !isHardTimeout {
+			if r.cfg.Controller != nil {
+				// Latency-triggered shrinks are gated by the RF=1 circuit breaker.
+				_ = r.cfg.Controller.ProposeLatencyShrink(ctx, r.shardID, peerID)
+			}
 			return
 		}
 		var t *Table
@@ -1097,8 +1515,15 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 	}()
 }
 
-func (r *Replica) handleExpandingReady(peerID string, _ uint64) bool {
+func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, _ uint64) bool {
 	if r.cfg.ProposeFunc == nil && r.cfg.Coordinator == nil {
+		return false
+	}
+	r.mu.Lock()
+	mode := r.mode
+	curTerm := r.term
+	r.mu.Unlock()
+	if mode != ModePrimary || curTerm != expectedTerm {
 		return false
 	}
 	if r.cfg.Controller != nil && !r.cfg.Controller.CanExpandInSync(peerID, r.shardID, r.cfg.Clock.MonoNow()) {
@@ -1122,15 +1547,67 @@ func (r *Replica) handleExpandingReady(peerID string, _ uint64) bool {
 			return
 		}
 		shard, ok := t.Shard(r.shardID)
-		if !ok || slices.Contains(shard.InSync, peerID) || !slices.Contains(shard.Replicas, peerID) {
+		if !ok || shard.Term != expectedTerm || shard.Primary != r.nodeID || !slices.Contains(shard.Replicas, peerID) {
+			r.mu.Lock()
+			rep := r.replicator
+			r.mu.Unlock()
+			if rep != nil {
+				rep.ClearExpandProposed(peerID)
+			}
 			return
 		}
-		_, _ = r.propose(ctx, Command{
+		if slices.Contains(shard.InSync, peerID) {
+			// Peer is already in InSync in the committed table; update the
+			// replicator immediately instead of clearing expandProposed so no
+			// write can commit without this peer before ApplyTable arrives.
+			r.mu.Lock()
+			rep := r.replicator
+			r.mu.Unlock()
+			if rep != nil {
+				rep.UpdateMembers(shard.Epoch, shard.Term, shard.Replicas, shard.InSync)
+			}
+			return
+		}
+		updatedTbl, err := r.propose(ctx, Command{
 			Type:          CmdExpandInSync,
 			ShardID:       r.shardID,
 			ExpectedEpoch: shard.Epoch,
 			NodeID:        peerID,
 		})
+		if err == nil && updatedTbl != nil {
+			if updatedShard, has := updatedTbl.Shard(r.shardID); has && updatedShard.Term == expectedTerm && updatedShard.Primary == r.nodeID {
+				r.mu.Lock()
+				rep := r.replicator
+				r.mu.Unlock()
+				if rep != nil {
+					rep.UpdateMembers(updatedShard.Epoch, updatedShard.Term, updatedShard.Replicas, updatedShard.InSync)
+				}
+			}
+			return
+		}
+		if err != nil && !errors.Is(err, ErrAlreadyExists) {
+			// Re-check the latest table before clearing expandProposed so an
+			// ambiguous propose failure after Raft commit never drops the gate.
+			if r.cfg.Coordinator != nil {
+				if curTbl := r.cfg.Coordinator.Table(); curTbl != nil {
+					if curShard, has := curTbl.Shard(r.shardID); has && slices.Contains(curShard.InSync, peerID) {
+						r.mu.Lock()
+						rep := r.replicator
+						r.mu.Unlock()
+						if rep != nil {
+							rep.UpdateMembers(curShard.Epoch, curShard.Term, curShard.Replicas, curShard.InSync)
+						}
+						return
+					}
+				}
+			}
+			r.mu.Lock()
+			rep := r.replicator
+			r.mu.Unlock()
+			if rep != nil {
+				rep.ClearExpandProposed(peerID)
+			}
+		}
 	}()
 	return true
 }
@@ -1231,8 +1708,20 @@ func (r *Replica) BuildReport() ShardReport {
 	rep := r.replicator
 	r.mu.Unlock()
 
-	walTerm, durableLSN, _, prefixHash := r.store.WALState()
+	walTerm, durableLSN, stagedLSN, prefixHash := r.store.WALState()
 	committedLSN := r.store.CommittedLSN()
+
+	lastTerm := walTerm
+	var appliedLSN uint64
+	if mode == ModePrimary {
+		appliedLSN = max(durableLSN, stagedLSN)
+	} else {
+		fLastTerm, _, fApplied, _ := r.follower.State()
+		if fLastTerm > lastTerm {
+			lastTerm = fLastTerm
+		}
+		appliedLSN = max(fApplied, durableLSN)
+	}
 
 	var followerP99 map[string]uint64
 	if rep != nil {
@@ -1242,18 +1731,36 @@ func (r *Replica) BuildReport() ShardReport {
 		}
 	}
 
+	var localApplyP99US, diskReadP99US uint64
+	var queueDepth uint32
+	if r.eng != nil {
+		tel := r.eng.Telemetry()
+		localApplyP99US = tel.LocalApplyP99US
+		diskReadP99US = tel.DiskReadP99US
+		queueDepth = tel.QueueDepth
+	}
+	if mode != ModePrimary {
+		if fApply := r.follower.ApplyP99US(); fApply > localApplyP99US {
+			localApplyP99US = fApply
+		}
+	}
+
 	return ShardReport{
 		ShardID:            r.shardID,
 		Epoch:              epoch,
 		Term:               term,
-		LastTerm:           walTerm,
+		LastTerm:           lastTerm,
 		DurableLSN:         durableLSN,
+		AppliedLSN:         appliedLSN,
 		CommittedLSN:       committedLSN,
 		PrefixHash:         prefixHash,
 		Role:               mode.String(),
 		Open:               r.open.Load(),
 		TermBarrierDurable: barrierDurable,
-		LocalApplyP99US:    r.follower.ApplyP99US(),
+		NeedsCatchup:       r.NeedsCatchup(),
+		LocalApplyP99US:    localApplyP99US,
+		DiskReadP99US:      diskReadP99US,
+		QueueDepth:         queueDepth,
 		FollowerAckP99US:   followerP99,
 	}
 }
@@ -1269,9 +1776,20 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		}
 		r.mu.Lock()
 		mode := r.mode
+		promoting := r.promoting
 		curTerm := r.term
 		curEpoch := r.epoch
 		r.mu.Unlock()
+		if promoting {
+			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+				ShardID:  r.shardID,
+				Epoch:    curEpoch,
+				Term:     curTerm,
+				OK:       false,
+				LastTerm: curTerm,
+				ErrMsg:   "replica promotion in progress",
+			}), nil
+		}
 		switch mode {
 		case ModeCatchup, ModeStopped:
 			return MsgReplAck, EncodeReplAck(ReplAckMsg{
@@ -1301,6 +1819,33 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 					ErrMsg:   "replica is active primary",
 				}), nil
 			}
+			// A higher-term primary is actively replicating; immediately fence
+			// and depose this stale primary instead of applying into a live store.
+			r.open.Store(false)
+			r.lease.Revoke()
+			r.clearAutoSync()
+			_, _, _, _ = r.store.Fence()
+			r.stopActiveReplicator()
+			r.abortAllCatchupSessions(ErrCatchupAborted)
+			r.mu.Lock()
+			if r.mode == ModePrimary {
+				r.mode = ModeDeposed
+			}
+			if req.Term > r.term {
+				r.term = req.Term
+			}
+			curTerm = r.term
+			curEpoch = r.epoch
+			r.mu.Unlock()
+			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+				ShardID:     r.shardID,
+				Epoch:       curEpoch,
+				Term:        curTerm,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    curTerm,
+				ErrMsg:      "stale primary deposed by higher term batch",
+			}), nil
 		}
 		ack := r.follower.HandleBatch(req)
 		return MsgReplAck, EncodeReplAck(ack), nil
@@ -1414,7 +1959,15 @@ func (r *Replica) Stop() {
 
 	r.mu.Lock()
 	r.mode = ModeStopped
+	if r.promoteCancel != nil {
+		r.promoteCancel()
+	}
+	promoteDone := r.promoteDoneCh
 	r.mu.Unlock()
+
+	if promoteDone != nil {
+		<-promoteDone
+	}
 
 	r.clearAutoSync()
 	_, _, _, _ = r.store.Fence()

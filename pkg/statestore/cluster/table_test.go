@@ -130,6 +130,9 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	require.Equal(t, uint64(1), before.MinCommittedTerm)
 
 	// Re-register the primary node with a brand-new BootID (simulating restart).
+	// On a multi-member InSync shard, the restarted node is ejected from InSync
+	// and Primary is cleared so a surviving replica is elected, while Replicas
+	// and MinCommittedTerm are strictly preserved.
 	tbl, err = tbl.Apply(cluster.Command{
 		Type: cluster.CmdRegisterNode,
 		Node: cluster.NodeRow{
@@ -148,9 +151,33 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	require.Equal(t, "10.0.1.99:7000", node.Addr)
 	require.False(t, node.Removed)
 
-	// Shard ownership, Term, MinCommittedTerm, Replicas, and InSync MUST be untouched.
 	after, _ := tbl.Shard(s1.ShardID)
-	require.Equal(t, before, after)
+	require.Equal(t, before.Replicas, after.Replicas)
+	require.Equal(t, before.MinCommittedTerm, after.MinCommittedTerm)
+	require.Equal(t, "", after.Primary)
+	require.Equal(t, "", after.PrimaryBootID)
+	require.Equal(t, before.Term+1, after.Term)
+	require.Equal(t, before.Epoch+1, after.Epoch)
+	require.NotContains(t, after.InSync, s1.Primary)
+	require.Len(t, after.InSync, 1)
+
+	// When the sole remaining InSync member restarts with a new BootID, the
+	// shard must never be wiped to empty: Term, MinCommittedTerm, Replicas, and
+	// the single-member InSync slice are strictly preserved.
+	soleNode := after.InSync[0]
+	tbl, err = tbl.Apply(cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     soleNode,
+			BootID: "boot-sole-restarted",
+		},
+	})
+	require.NoError(t, err)
+	afterSole, _ := tbl.Shard(s1.ShardID)
+	require.Equal(t, after.Replicas, afterSole.Replicas)
+	require.Equal(t, after.InSync, afterSole.InSync)
+	require.Equal(t, after.Term, afterSole.Term)
+	require.Equal(t, after.MinCommittedTerm, afterSole.MinCommittedTerm)
 }
 
 func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
@@ -460,4 +487,52 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.True(t, ok1 && ok2)
 	require.Equal(t, r1, r2)
 	require.Equal(t, e1.EpochID, e2.EpochID)
+}
+
+func TestAddEpochMaxLeaderNowMSAndDegradedExclusion(t *testing.T) {
+	tbl, err := cluster.NewTable().Apply(cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        threeAZNodes()[:3],
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	baseMS := int64(1_750_000_000_000)
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:        cluster.CmdAddEpoch,
+		StartMS:     baseMS + cluster.MinEpochLeadMS,
+		LeaderNowMS: baseMS,
+		EpochShards: []cluster.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, baseMS, tbl.MaxLeaderNowMS)
+
+	// Even if a new Raft leader reports a rolled-back wall clock, StartMS must
+	// still satisfy MaxLeaderNowMS + MinEpochLeadMS.
+	_, err = tbl.Apply(cluster.Command{
+		Type:        cluster.CmdAddEpoch,
+		StartMS:     baseMS + cluster.MinEpochLeadMS - 10_000,
+		LeaderNowMS: baseMS - 30_000,
+		EpochShards: []cluster.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
+	})
+	require.ErrorIs(t, err, cluster.ErrClockSkewTooHigh)
+
+	// Mark a replica of shard 0 as Degraded: CmdAddEpoch must reject placing
+	// new traffic on shards backed by degraded nodes.
+	s0, _ := tbl.Shard(tbl.RunShardIDs[0])
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   s0.Primary,
+		Degraded: new(true),
+	})
+	require.NoError(t, err)
+
+	_, err = tbl.Apply(cluster.Command{
+		Type:        cluster.CmdAddEpoch,
+		StartMS:     baseMS + 2*cluster.MinEpochLeadMS,
+		LeaderNowMS: baseMS + 10_000,
+		EpochShards: []cluster.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
+	})
+	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 }

@@ -326,7 +326,12 @@ func TestAuthoritativeRestartSelectsHighestTermLSN(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock: clk,
+		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
+			return nil
+		},
+	})
 	require.NoError(t, ctrl.Step(ctx))
 
 	elected, _ := coord.Table().Shard(s.ShardID)
@@ -545,6 +550,9 @@ func TestSlowPrimaryZeroRFDipTransfer(t *testing.T) {
 		Clock:                  clk,
 		SlowPrimaryThresholdUS: 8000,
 		SlowPrimaryDuration:    5 * time.Second,
+		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
+			return nil
+		},
 	})
 
 	reportBoth := func(primaryUS, followerUS uint64) {
@@ -633,7 +641,12 @@ func TestPlannedRFPlusOneDrainNeverDipsBelowRF(t *testing.T) {
 	}
 	reportAllLive()
 
-	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock: clk,
+		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
+			return nil
+		},
+	})
 
 	// Step 1: Controller adds replacement -> RF+1 replicas (3), InSync still 2.
 	require.NoError(t, ctrl.Step(ctx))
@@ -745,7 +758,12 @@ func TestNonISRReplicaBlockedFromElectionWhenSoleInSyncPrimaryCrashes(t *testing
 	})
 	require.NoError(t, err)
 
-	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock: clk,
+		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
+			return nil
+		},
+	})
 	require.NoError(t, ctrl.Step(ctx))
 
 	after, _ := coord.Table().Shard(s.ShardID)

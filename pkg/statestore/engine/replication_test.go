@@ -3003,3 +3003,1032 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		t.Fatalf("EffectiveSafeLSN after RebuildFromWAL(0) = (%d, %v), want (0, true)", safeAfter, ok)
 	}
 }
+
+func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9401))
+
+	var (
+		eng     *engine.Engine
+		hookErr atomic.Pointer[error]
+	)
+	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+		if ep := hookErr.Load(); ep != nil {
+			return *ep
+		}
+		eng.SetCommittedLSN(rec.LSN)
+		return nil
+	})
+
+	var err error
+	eng, err = engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+		engine.WithReplicationHook(hook),
+	)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	id := makeRepRunID(9401)
+	if _, err := eng.Create(ctx, makeRepCreateState(id, "ambig-k1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// 1. Hook error after WAL staging must wrap both ErrMutationOutcomeUnknown
+	// and the underlying hook error.
+	depErr := fmt.Errorf("deposed: %w", engine.ErrFenced)
+	hookErr.Store(&depErr)
+	_, err = eng.SaveStep(ctx, id, "s-hook", []byte(`"v"`))
+	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("post-stage hook error = %v, want ErrMutationOutcomeUnknown + ErrFenced", err)
+	}
+	hookErr.Store(nil)
+
+	// 2. Commit tracking active with nil hook must also fail closed with
+	// ErrMutationOutcomeUnknown + ErrFenced after staging.
+	eng.SetReplicationHook(nil)
+	err = eng.IncrementMetadataSize(ctx, id, 10)
+	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("commit-tracking nil hook error = %v, want ErrMutationOutcomeUnknown + ErrFenced", err)
+	}
+
+	// 3. Pre-stage rejection on a fenced engine must return plain ErrFenced
+	// WITHOUT ErrMutationOutcomeUnknown so callers know nothing was staged.
+	if _, _, _, err := eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	err = eng.IncrementMetadataSize(ctx, id, 10)
+	if !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("pre-stage fenced error = %v, want ErrFenced", err)
+	}
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+		t.Fatalf("pre-stage fenced error %v must NOT wrap ErrMutationOutcomeUnknown", err)
+	}
+
+	// 4. Observer error after staging must wrap ErrMutationOutcomeUnknown.
+	eng.Unfence(2)
+	obsErr := errors.New("observer failure")
+	eng.SetMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+		if err := waitWAL(); err != nil {
+			return err
+		}
+		return obsErr
+	})
+	_, err = eng.SaveStep(ctx, id, "s-obs", []byte(`"v2"`))
+	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, obsErr) {
+		t.Fatalf("post-stage observer error = %v, want ErrMutationOutcomeUnknown + obsErr", err)
+	}
+}
+
+func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	var (
+		prim  *engine.Engine
+		capMu sync.Mutex
+		recs  = make(map[uint64]wal.Record)
+	)
+	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+		cp := rec
+		cp.Payload = append([]byte(nil), rec.Payload...)
+		capMu.Lock()
+		recs[rec.LSN] = cp
+		capMu.Unlock()
+		time.Sleep(25 * time.Microsecond)
+		prim.SetCommittedLSN(rec.LSN)
+		return nil
+	})
+
+	var err error
+	prim, err = engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(8<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9410)), wal.WithPerShardLSN(true)),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9411)), cold.WithSyncIO(true)),
+		engine.WithReplicationHook(hook),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+
+	id := makeRepRunID(9410)
+	if _, err := prim.Create(ctx, makeRepCreateState(id, "snap-race-k1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := prim.SaveStep(ctx, id, fmt.Sprintf("s%d", i), []byte(`"v"`)); err != nil {
+				return
+			}
+		}
+	}()
+
+	var (
+		snapTerm, snapLSN uint64
+		snap              *engine.CatchupSnapshot
+	)
+	for i := 0; i < 40; i++ {
+		snapTerm, snapLSN, _, _ = prim.WALState()
+		if err := prim.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("FlushDirtyForSnapshot iter %d: %v", i, err)
+		}
+		if i == 39 {
+			snap, err = prim.PinCatchupSnapshotUpTo(snapLSN)
+			if err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("PinCatchupSnapshotUpTo: %v", err)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	defer snap.Unpin()
+
+	foll, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(8<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9412)), wal.WithPerShardLSN(true)),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9413)), cold.WithSyncIO(true)),
+	)
+	if err != nil {
+		t.Fatalf("new follower: %v", err)
+	}
+	defer func() { _ = foll.Close() }()
+
+	if err := foll.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+	}
+	buf := make([]byte, 64<<10)
+	for _, blk := range snap.ColdBlocks {
+		var off int64
+		for off < blk.Size {
+			want := min(int64(len(buf)), blk.Size-off)
+			n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, buf[:want])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+			}
+			if n == 0 {
+				break
+			}
+			if err := foll.WriteColdBlockChunk(blk.Filename, off, buf[:n]); err != nil {
+				t.Fatalf("WriteColdBlockChunk: %v", err)
+			}
+			off += int64(n)
+		}
+		if err := foll.FinalizeColdBlock(blk.Filename); err != nil {
+			t.Fatalf("FinalizeColdBlock: %v", err)
+		}
+	}
+
+	capMu.Lock()
+	snapHash := recs[snapLSN].PrefixHash
+	var maxLSN uint64
+	for l := range recs {
+		if l > maxLSN {
+			maxLSN = l
+		}
+	}
+	var tail []wal.Record
+	for l := snapLSN + 1; l <= maxLSN; l++ {
+		tail = append(tail, recs[l])
+	}
+	capMu.Unlock()
+
+	if err := foll.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash); err != nil {
+		t.Fatalf("ResetFromColdSnapshot: %v", err)
+	}
+	if err := foll.ApplyReplicated(tail); err != nil {
+		t.Fatalf("ApplyReplicated tail: %v", err)
+	}
+
+	primSteps, err := prim.LoadSteps(ctx, id)
+	if err != nil {
+		t.Fatalf("prim LoadSteps: %v", err)
+	}
+	follSteps, err := foll.LoadSteps(ctx, id)
+	if err != nil {
+		t.Fatalf("foll LoadSteps: %v", err)
+	}
+	if len(follSteps) != len(primSteps) {
+		t.Fatalf("follower steps=%d != primary steps=%d", len(follSteps), len(primSteps))
+	}
+	for k, v := range primSteps {
+		if !bytes.Equal(follSteps[k], v) {
+			t.Fatalf("step %s mismatch: foll=%q prim=%q", k, follSteps[k], v)
+		}
+	}
+}
+
+func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	// Part A: Follower ReclaimWAL must not advance wal.ckpt past durable WAL
+	// records that have not yet been applied to in-memory state.
+	var (
+		capMu    sync.Mutex
+		captured []wal.Record
+	)
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9420)), wal.WithPerShardLSN(true)),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9421)), cold.WithSyncIO(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			cp := rec
+			cp.Payload = append([]byte(nil), rec.Payload...)
+			capMu.Lock()
+			captured = append(captured, cp)
+			capMu.Unlock()
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+
+	id := makeRepRunID(9420)
+	if _, err := prim.Create(ctx, makeRepCreateState(id, "foll-ckpt-k1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("SaveStep: %v", err)
+	}
+
+	follWALFS := sim.NewSimFS(sim.NewRand(9422))
+	follColdFS := sim.NewSimFS(sim.NewRand(9423))
+	fw, err := wal.Open(follWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open follower wal: %v", err)
+	}
+	fcoord := wal.NewNodeWALCoordinator(fw, clk)
+	fcoord.RegisterShard(1)
+	foll, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+		engine.WithSharedWAL(fcoord),
+	)
+	if err != nil {
+		t.Fatalf("new follower: %v", err)
+	}
+	if err := foll.ApplyReplicated(captured[:1]); err != nil {
+		t.Fatalf("ApplyReplicated create: %v", err)
+	}
+	if err := foll.FlushRun(id.RunID); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+	// Persist record 2 to WAL without applying it to DRAM yet.
+	sa, err := fw.AppendStagedSync(captured[1], false)
+	if err != nil {
+		t.Fatalf("AppendStagedSync: %v", err)
+	}
+	if err := fw.WaitDurable(sa); err != nil {
+		t.Fatalf("WaitDurable: %v", err)
+	}
+	if _, err := foll.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
+	}
+	if _, err := fcoord.Reclaim(0); err != nil {
+		t.Fatalf("coord.Reclaim: %v", err)
+	}
+	if ckpt := fw.Checkpoint(1); ckpt > captured[1].LSN {
+		t.Fatalf("wal.ckpt=%d advanced past unapplied record LSN %d", ckpt, captured[1].LSN)
+	}
+	_ = foll.Close()
+	_ = fcoord.Close()
+
+	fw2, err := wal.Open(follWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen follower wal: %v", err)
+	}
+	fcoord2 := wal.NewNodeWALCoordinator(fw2, clk)
+	defer func() { _ = fcoord2.Close() }()
+	foll2, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+		engine.WithSharedWAL(fcoord2),
+	)
+	if err != nil {
+		t.Fatalf("reopen follower: %v", err)
+	}
+	defer func() { _ = foll2.Close() }()
+	steps, err := foll2.LoadSteps(ctx, id)
+	if err != nil {
+		t.Fatalf("LoadSteps after restart: %v", err)
+	}
+	if string(steps["s1"]) != `{"v":1}` {
+		t.Fatalf("step s1 lost after restart: got %v", steps)
+	}
+
+	// Part B: ReclaimWAL during snapshot install is a no-op and must never
+	// spill stale claims into the wiped auxSpill directory.
+	auxFS := sim.NewSimFS(sim.NewRand(9424))
+	instW, err := wal.Open(sim.NewSimFS(sim.NewRand(9425)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open install wal: %v", err)
+	}
+	instCoord := wal.NewNodeWALCoordinator(instW, clk)
+	defer func() { _ = instCoord.Close() }()
+	instEng, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithSharedWAL(instCoord),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9426)), cold.WithSyncIO(true)),
+		engine.WithAuxSpillStore(auxFS),
+	)
+	if err != nil {
+		t.Fatalf("new install engine: %v", err)
+	}
+	defer func() { _ = instEng.Close() }()
+	md := statev2.Metadata{ID: makeRepRunID(9425)}
+	if _, err := instEng.Create(ctx, makeRepCreateState(md.ID, "")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if c, err := instEng.ClaimFinalization(ctx, md); err != nil || !c.Claimed() {
+		t.Fatalf("ClaimFinalization: claimed=%v err=%v", c.Claimed(), err)
+	}
+	if err := instEng.FlushRun(md.ID.RunID); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+	if err := instEng.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+	}
+	beforeFiles, _ := auxFS.List()
+	if n, err := instEng.ReclaimWAL(0); err != nil || n != 0 {
+		t.Fatalf("ReclaimWAL during install = (%d, %v), want (0, nil)", n, err)
+	}
+	afterFiles, _ := auxFS.List()
+	if !reflect.DeepEqual(beforeFiles, afterFiles) {
+		t.Fatalf("ReclaimWAL during install modified aux files: before=%v after=%v", beforeFiles, afterFiles)
+	}
+	if err := instEng.ResetFromColdSnapshot(0, 0, 0); err != nil {
+		t.Fatalf("ResetFromColdSnapshot: %v", err)
+	}
+	cAfter, err := instEng.ClaimFinalization(ctx, md)
+	if err != nil || !cAfter.Claimed() {
+		t.Fatalf("stale claim survived snapshot install: claimed=%v err=%v", cAfter.Claimed(), err)
+	}
+
+	// Part C: Primary with commitTrackingEnabled and no auxSpill must NOT
+	// append un-replicated RecCheckpoint records during ReclaimWAL.
+	var noAuxEng *engine.Engine
+	noAuxHook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+		noAuxEng.SetCommittedLSN(rec.LSN)
+		return nil
+	})
+	noAuxWALFS := sim.NewSimFS(sim.NewRand(9427))
+	noAuxEng, err = engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(noAuxWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048)),
+		engine.WithReplicationHook(noAuxHook),
+	)
+	if err != nil {
+		t.Fatalf("new wal-only engine: %v", err)
+	}
+	defer func() { _ = noAuxEng.Close() }()
+	claimMD := statev2.Metadata{ID: makeRepRunID(9428)}
+	if c, err := noAuxEng.ClaimFinalization(ctx, claimMD); err != nil || !c.Claimed() {
+		t.Fatalf("ClaimFinalization: claimed=%v err=%v", c.Claimed(), err)
+	}
+	// Write enough records to rotate a WAL segment, then call ReclaimWAL.
+	for i := 0; i < 16; i++ {
+		rid := makeRepRunID(uint64(9430 + i))
+		if _, err := noAuxEng.Create(ctx, makeRepCreateState(rid, fmt.Sprintf("k-%d", i))); err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+		if err := noAuxEng.Delete(ctx, rid); err != nil {
+			t.Fatalf("Delete %d: %v", i, err)
+		}
+	}
+	_, durBefore, _, hashBefore := noAuxEng.WALState()
+	if _, err := noAuxEng.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL without auxSpill: %v", err)
+	}
+	_, durAfter, _, hashAfter := noAuxEng.WALState()
+	if durAfter != durBefore || hashAfter != hashBefore {
+		t.Fatalf("ReclaimWAL wrote un-replicated RecCheckpoint: before=(%d,%x) after=(%d,%x)", durBefore, hashBefore, durAfter, hashAfter)
+	}
+}
+
+func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	primWAL, err := wal.Open(sim.NewSimFS(sim.NewRand(9440)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open prim wal: %v", err)
+	}
+	primCoord := wal.NewNodeWALCoordinator(primWAL, clk)
+	defer func() { _ = primCoord.Close() }()
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithSharedWAL(primCoord),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9441)), cold.WithSyncIO(true)),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+
+	id1 := makeRepRunID(9440)
+	if _, err := prim.Create(ctx, makeRepCreateState(id1, "dedup-k1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_, snapLSN, _, snapHash := prim.WALState()
+	if err := prim.IncrementMetadataSize(ctx, id1, 50); err != nil {
+		t.Fatalf("IncrementMetadataSize: %v", err)
+	}
+	if err := prim.FlushRun(id1.RunID); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+	snap, err := prim.PinCatchupSnapshotUpTo(snapLSN)
+	if err != nil {
+		t.Fatalf("PinCatchupSnapshotUpTo: %v", err)
+	}
+	defer snap.Unpin()
+
+	follWALFS := sim.NewSimFS(sim.NewRand(9442))
+	follColdFS := sim.NewSimFS(sim.NewRand(9443))
+	openFoll := func() *engine.Engine {
+		f, err := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(256),
+			engine.WithAuxMaxEntries(512),
+			engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
+			engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+		)
+		if err != nil {
+			t.Fatalf("open follower: %v", err)
+		}
+		return f
+	}
+
+	foll := openFoll()
+	if err := foll.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+	}
+	buf := make([]byte, 64<<10)
+	for _, b := range snap.ColdBlocks {
+		var off int64
+		for off < b.Size {
+			want := min(int64(len(buf)), b.Size-off)
+			n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+			}
+			if n == 0 {
+				break
+			}
+			if err := foll.WriteColdBlockChunk(b.Filename, off, buf[:n]); err != nil {
+				t.Fatalf("WriteColdBlockChunk: %v", err)
+			}
+			off += int64(n)
+		}
+		if err := foll.FinalizeColdBlock(b.Filename); err != nil {
+			t.Fatalf("FinalizeColdBlock: %v", err)
+		}
+	}
+	if err := foll.ResetFromColdSnapshot(0, snapLSN, snapHash); err != nil {
+		t.Fatalf("ResetFromColdSnapshot: %v", err)
+	}
+	// Restart follower BEFORE replaying post-snapshot WAL records.
+	_ = foll.Close()
+	foll = openFoll()
+	defer func() { _ = foll.Close() }()
+
+	var postRecs []wal.Record
+	if err := primWAL.ReplayShard(1, snapLSN+1, func(r wal.Record) error {
+		cp := r
+		cp.Payload = append([]byte(nil), r.Payload...)
+		postRecs = append(postRecs, cp)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShard: %v", err)
+	}
+	if err := foll.ApplyReplicated(postRecs); err != nil {
+		t.Fatalf("ApplyReplicated: %v", err)
+	}
+
+	primMD, err := prim.LoadMetadata(ctx, id1)
+	if err != nil {
+		t.Fatalf("prim LoadMetadata: %v", err)
+	}
+	follMD, err := foll.LoadMetadata(ctx, id1)
+	if err != nil {
+		t.Fatalf("foll LoadMetadata: %v", err)
+	}
+	if follMD.Metrics.MetadataSize != primMD.Metrics.MetadataSize {
+		t.Fatalf("MetadataSize double-applied after restart: foll=%d prim=%d", follMD.Metrics.MetadataSize, primMD.Metrics.MetadataSize)
+	}
+}
+
+func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9450))
+	coldFS := sim.NewSimFS(sim.NewRand(9451))
+
+	openEng := func() *engine.Engine {
+		e, err := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(8<<20),
+			engine.WithMaxRuns(256),
+			engine.WithAuxMaxEntries(512),
+			engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
+			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+		)
+		if err != nil {
+			t.Fatalf("open engine: %v", err)
+		}
+		return e
+	}
+
+	foll := openEng()
+	ids := make([]statev2.ID, 20)
+	for i := range ids {
+		ids[i] = makeRepRunID(uint64(9450 + i))
+		if _, err := foll.Create(ctx, makeRepCreateState(ids[i], fmt.Sprintf("cm-k%d", i))); err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+		if _, err := foll.SaveStep(ctx, ids[i], "s", []byte(`"x"`)); err != nil {
+			t.Fatalf("SaveStep %d: %v", i, err)
+		}
+	}
+	for _, id := range ids {
+		if err := foll.FlushRun(id.RunID); err != nil {
+			t.Fatalf("FlushRun: %v", err)
+		}
+	}
+	if _, err := foll.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
+	}
+	_, durBefore, _, _ := foll.WALState()
+	if durBefore == 0 {
+		t.Fatalf("expected non-zero durable LSN before wipe")
+	}
+
+	// Start snapshot install, write a partial block, then crash before ResetFromColdSnapshot.
+	if err := foll.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+	}
+	if !foll.NeedsCatchup() {
+		t.Fatalf("expected NeedsCatchup() == true immediately after WipeColdAndAuxForInstall")
+	}
+	_ = foll.WriteColdBlockChunk("blk-000001.dat", 0, make([]byte, 4096))
+	foll.AbandonAfterCrash()
+	walFS.Crash(sim.PowerLossDropAll)
+	coldFS.Crash(sim.PowerLossDropAll)
+
+	// Reopen: install.inprogress marker must trigger clean wipe and WAL reset to LSN 0.
+	re := openEng()
+	defer func() { _ = re.Close() }()
+	_, durAfter, _, _ := re.WALState()
+	if durAfter != 0 {
+		t.Fatalf("durable LSN after crash mid-install = %d, want 0", durAfter)
+	}
+	if !re.NeedsCatchup() {
+		t.Fatalf("expected NeedsCatchup() == true after recovering from crash mid-install")
+	}
+	re.ClearNeedsCatchup()
+	if re.NeedsCatchup() {
+		t.Fatalf("expected ClearNeedsCatchup() to clear flag")
+	}
+
+	// Completing a full install clears NeedsCatchup and removes install.inprogress.
+	if err := re.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("second WipeColdAndAuxForInstall: %v", err)
+	}
+	if err := re.ResetFromColdSnapshot(1, 0, 0); err != nil {
+		t.Fatalf("ResetFromColdSnapshot: %v", err)
+	}
+	if re.NeedsCatchup() {
+		t.Fatalf("expected NeedsCatchup() == false after ResetFromColdSnapshot")
+	}
+}
+
+func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	var (
+		eng       *engine.Engine
+		blockNext atomic.Bool
+	)
+	entered := make(chan uint64, 4)
+	unblock := make(chan struct{})
+	hook := repHookFunc(func(callCtx context.Context, rec wal.Record) error {
+		if blockNext.Load() {
+			entered <- rec.LSN
+			select {
+			case <-unblock:
+				eng.SetCommittedLSN(rec.LSN)
+				return nil
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+		}
+		eng.SetCommittedLSN(rec.LSN)
+		return nil
+	})
+
+	var err error
+	eng, err = engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9460)), wal.WithPerShardLSN(true)),
+		engine.WithReplicationHook(hook),
+	)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	id := makeRepRunID(9460)
+	if _, err := eng.Create(ctx, makeRepCreateState(id, "uncomm-idem-k1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Stage SaveStep s1 into DRAM without committing, then cancel the first caller.
+	blockNext.Store(true)
+	ctxA, cancelA := context.WithCancel(ctx)
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := eng.SaveStep(ctxA, id, "s1", []byte(`"step-data"`))
+		firstErrCh <- err
+	}()
+	s1LSN := <-entered
+	cancelA()
+	if err := <-firstErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first SaveStep err = %v, want context.Canceled", err)
+	}
+
+	// Retry SaveStep, ConsumePause, and SaveInboxMessage against uncommitted DRAM.
+	// None of them may ack as idempotent until s1LSN commits!
+	retryStepCh := make(chan error, 1)
+	go func() {
+		_, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`))
+		retryStepCh <- err
+	}()
+
+	retryPauseCh := make(chan error, 1)
+	go func() {
+		p := state.Pause{
+			Identifier: state.PauseIdentifier{
+				RunID:      id.RunID,
+				FunctionID: id.FunctionID,
+				AccountID:  id.Tenant.AccountID,
+			},
+			WorkspaceID: id.Tenant.EnvID,
+			DataKey:     "s1",
+		}
+		_, err := eng.ConsumePause(ctx, p, state.ConsumePauseOpts{Data: []byte(`"step-data"`)})
+		retryPauseCh <- err
+	}()
+
+	retryInboxCh := make(chan error, 1)
+	go func() {
+		_, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
+			Inbox:  "in1",
+			StepID: "s1",
+			Value:  []byte(`"step-data"`),
+		})
+		retryInboxCh <- err
+	}()
+
+	select {
+	case err := <-retryStepCh:
+		t.Fatalf("retry SaveStep returned early while uncommitted: %v", err)
+	case err := <-retryPauseCh:
+		t.Fatalf("retry ConsumePause returned early while uncommitted: %v", err)
+	case err := <-retryInboxCh:
+		t.Fatalf("retry SaveInboxMessage returned early while uncommitted: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Fence the primary before s1LSN commits: all three retries must return
+	// plain ErrFenced (not ErrIdempotentResponse and not ErrMutationOutcomeUnknown).
+	if _, _, _, err := eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	for name, ch := range map[string]chan error{
+		"SaveStep":         retryStepCh,
+		"ConsumePause":     retryPauseCh,
+		"SaveInboxMessage": retryInboxCh,
+	} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, engine.ErrFenced) {
+				t.Fatalf("retry %s after Fence = %v, want ErrFenced", name, err)
+			}
+			if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+				t.Fatalf("retry %s after Fence = %v must NOT wrap ErrMutationOutcomeUnknown", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("retry %s did not unblock on Fence", name)
+		}
+	}
+
+	// Now unfence and commit s1LSN: idempotent retry must succeed cleanly.
+	eng.Unfence(2)
+	eng.SetCommittedLSN(s1LSN)
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`)); !errors.Is(err, statev2.ErrIdempotentResponse) {
+		t.Fatalf("SaveStep after commit = %v, want ErrIdempotentResponse", err)
+	}
+	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
+		Inbox:  "in1",
+		StepID: "s1",
+		Value:  []byte(`"step-data"`),
+	}); err != nil {
+		t.Fatalf("SaveInboxMessage after commit = %v, want nil", err)
+	}
+	close(unblock)
+}
+
+type blockingWALFS struct {
+	sys.FileStore
+	arm   atomic.Bool
+	hit   chan struct{}
+	allow chan struct{}
+}
+
+func (b *blockingWALFS) Open(name string) (sys.File, error) {
+	f, err := b.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingWALFile{File: f, parent: b}, nil
+}
+
+type blockingWALFile struct {
+	sys.File
+	parent *blockingWALFS
+}
+
+func (f *blockingWALFile) Fdatasync() error {
+	if f.parent.arm.CompareAndSwap(true, false) {
+		close(f.parent.hit)
+		<-f.parent.allow
+	}
+	return f.File.Fdatasync()
+}
+
+func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	var (
+		capMu    sync.Mutex
+		captured []wal.Record
+	)
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9470)), wal.WithPerShardLSN(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			cp := rec
+			cp.Payload = append([]byte(nil), rec.Payload...)
+			capMu.Lock()
+			captured = append(captured, cp)
+			capMu.Unlock()
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+
+	idA := makeRepRunID(9471)
+	idB := makeRepRunID(9472)
+	if _, err := prim.Create(ctx, makeRepCreateState(idA, "per-run-a")); err != nil {
+		t.Fatalf("Create A: %v", err)
+	}
+	if _, err := prim.Create(ctx, makeRepCreateState(idB, "per-run-b")); err != nil {
+		t.Fatalf("Create B: %v", err)
+	}
+	if _, err := prim.SaveStep(ctx, idA, "s1", []byte(`"a1"`)); err != nil {
+		t.Fatalf("SaveStep A: %v", err)
+	}
+
+	bWALFS := &blockingWALFS{
+		FileStore: sim.NewSimFS(sim.NewRand(9473)),
+		hit:       make(chan struct{}),
+		allow:     make(chan struct{}),
+	}
+	foll, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(bWALFS, wal.WithPerShardLSN(true)),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9474)), cold.WithSyncIO(true)),
+		engine.WithFlushAge(time.Second),
+	)
+	if err != nil {
+		t.Fatalf("new follower: %v", err)
+	}
+	defer func() { _ = foll.Close() }()
+
+	// Apply Create(A) and Create(B).
+	if err := foll.ApplyReplicated(captured[:2]); err != nil {
+		t.Fatalf("ApplyReplicated creates: %v", err)
+	}
+	clk.Advance(5 * time.Second)
+
+	// Start ApplyReplicated for SaveStep(A), blocking it inside Step 1 Fdatasync.
+	bWALFS.arm.Store(true)
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- foll.ApplyReplicated(captured[2:3])
+	}()
+	<-bWALFS.hit
+
+	// While run A is in an active ApplyReplicated batch, FlushAgedRuns must
+	// still flush unrelated run B to cold while skipping run A!
+	flushed, err := foll.FlushAgedRuns()
+	if err != nil {
+		close(bWALFS.allow)
+		t.Fatalf("FlushAgedRuns during ApplyReplicated: %v", err)
+	}
+	if flushed != 1 {
+		close(bWALFS.allow)
+		t.Fatalf("FlushAgedRuns flushed %d runs, want 1 (run B flushed, run A skipped)", flushed)
+	}
+
+	// Unblock ApplyReplicated for run A and verify both runs have full state.
+	close(bWALFS.allow)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("ApplyReplicated SaveStep A: %v", err)
+	}
+	stepsA, err := foll.LoadSteps(ctx, idA)
+	if err != nil || string(stepsA["s1"]) != `"a1"` {
+		t.Fatalf("LoadSteps A = (%v, %v), want s1=\"a1\"", stepsA, err)
+	}
+	if ok, err := foll.Exists(ctx, idB); err != nil || !ok {
+		t.Fatalf("Exists B = (%v, %v), want true", ok, err)
+	}
+}
+
+func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9480)), wal.WithPerShardLSN(true)),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9481)), cold.WithSyncIO(true)),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+
+	// Primary has idLive still alive; idDeleted is absent from primary snapshot.
+	idDeleted := makeRepRunID(9481)
+	idLive := makeRepRunID(9482)
+	if _, err := prim.Create(ctx, makeRepCreateState(idLive, "live-key")); err != nil {
+		t.Fatalf("Create idLive: %v", err)
+	}
+	term, snapLSN, _, snapHash := prim.WALState()
+	if err := prim.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
+		t.Fatalf("FlushDirtyForSnapshot: %v", err)
+	}
+	snap, err := prim.PinCatchupSnapshotUpTo(snapLSN)
+	if err != nil {
+		t.Fatalf("PinCatchupSnapshotUpTo: %v", err)
+	}
+	defer snap.Unpin()
+
+	foll, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9482)), wal.WithPerShardLSN(true)),
+		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9483)), cold.WithSyncIO(true)),
+	)
+	if err != nil {
+		t.Fatalf("new follower: %v", err)
+	}
+	defer func() { _ = foll.Close() }()
+
+	since := clk.Now().Add(-time.Minute)
+	// Follower locally deleted both idDeleted and idLive before catchup.
+	if _, err := foll.Create(ctx, makeRepCreateState(idDeleted, "del-key")); err != nil {
+		t.Fatalf("foll Create idDeleted: %v", err)
+	}
+	if err := foll.Delete(ctx, idDeleted); err != nil {
+		t.Fatalf("foll Delete idDeleted: %v", err)
+	}
+	if _, err := foll.Create(ctx, makeRepCreateState(idLive, "live-key")); err != nil {
+		t.Fatalf("foll Create idLive: %v", err)
+	}
+	if err := foll.Delete(ctx, idLive); err != nil {
+		t.Fatalf("foll Delete idLive: %v", err)
+	}
+
+	if err := foll.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+	}
+	buf := make([]byte, 64<<10)
+	for _, b := range snap.ColdBlocks {
+		var off int64
+		for off < b.Size {
+			want := min(int64(len(buf)), b.Size-off)
+			n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+			}
+			if n == 0 {
+				break
+			}
+			if err := foll.WriteColdBlockChunk(b.Filename, off, buf[:n]); err != nil {
+				t.Fatalf("WriteColdBlockChunk: %v", err)
+			}
+			off += int64(n)
+		}
+		if err := foll.FinalizeColdBlock(b.Filename); err != nil {
+			t.Fatalf("FinalizeColdBlock: %v", err)
+		}
+	}
+	if err := foll.ResetFromColdSnapshot(term, snapLSN, snapHash); err != nil {
+		t.Fatalf("ResetFromColdSnapshot: %v", err)
+	}
+
+	recent := foll.ScanRecentDeletedTombstones(since)
+	if len(recent) != 1 || recent[0].RunID != idDeleted.RunID || recent[0].IdemKey != "del-key" {
+		t.Fatalf("ScanRecentDeletedTombstones = %+v, want only idDeleted (%s)", recent, idDeleted.RunID)
+	}
+}

@@ -3,11 +3,13 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -68,6 +70,8 @@ type ReplicatorConfig struct {
 	OnSlowFollower          func(peerID string, isHardTimeout bool, p99US uint64)
 	OnExpandingReady        func(peerID string, ackedLSN uint64) bool
 	OnPeerNeedCatchup       func(peerID string, ack ReplAckMsg)
+	FlushPrimaryWAL         func() (durableLSN uint64, err error)
+	VerifyPrimaryLease      func() error
 }
 
 func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
@@ -75,7 +79,7 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 		c.Clock = sys.NewRealClock()
 	}
 	if c.CommitLevel == 0 {
-		c.CommitLevel = CommitLevelTwo
+		c.CommitLevel = CommitLevelAll
 	}
 	if c.MaxBatchBytes <= 0 {
 		c.MaxBatchBytes = MaxSmallFrameBytes
@@ -117,6 +121,7 @@ type latencySample struct {
 type latencyWindow struct {
 	windowDur time.Duration
 	samples   []latencySample
+	scratch   []uint64
 	nextIdx   int
 	full      bool
 }
@@ -128,6 +133,7 @@ func newLatencyWindow(windowDur time.Duration) *latencyWindow {
 	return &latencyWindow{
 		windowDur: windowDur,
 		samples:   make([]latencySample, defaultLatencyWindowMaxSample),
+		scratch:   make([]uint64, 0, defaultLatencyWindowMaxSample),
 	}
 }
 
@@ -149,13 +155,14 @@ func (w *latencyWindow) p99(nowMono time.Duration) (uint64, int) {
 		return 0, 0
 	}
 	cutoff := nowMono - w.windowDur
-	vals := make([]uint64, 0, n)
+	vals := w.scratch[:0]
 	for i := range n {
 		s := w.samples[i]
 		if s.atMono >= cutoff {
 			vals = append(vals, s.us)
 		}
 	}
+	w.scratch = vals
 	if len(vals) == 0 {
 		return 0, 0
 	}
@@ -176,6 +183,8 @@ type peerState struct {
 	mu                sync.Mutex
 	inSync            bool
 	expanding         bool
+	expandBarrier     bool
+	expandProposed    bool
 	hasExpandAttempt  bool
 	lastExpandAttempt time.Duration
 	nextLSN           uint64
@@ -204,16 +213,18 @@ type Replicator struct {
 	committedLSN atomic.Uint64
 	stopped      atomic.Bool
 
-	mu           sync.Mutex
-	epoch        uint64
-	term         uint64
-	headLSN      uint64
-	replicas     []string
-	inSync       []string
-	peers        map[string]*peerState
-	commitWaitCh chan struct{}
-	stopCh       chan struct{}
-	reclaims     []deferredReclaim
+	mu              sync.Mutex
+	epoch           uint64
+	term            uint64
+	headLSN         uint64
+	replicas        []string
+	inSync          []string
+	peers           map[string]*peerState
+	commitWaitCh    chan struct{}
+	peerFailCh      chan struct{}
+	peerFailOnce    sync.Once
+	stopCh          chan struct{}
+	reclaims        []deferredReclaim
 }
 
 // NewReplicator constructs and starts a Replicator for a primary shard.
@@ -229,6 +240,7 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 		headLSN:      cfg.BaseLSN,
 		peers:        make(map[string]*peerState),
 		commitWaitCh: make(chan struct{}),
+		peerFailCh:   make(chan struct{}),
 		stopCh:       make(chan struct{}),
 	}
 	r.committedLSN.Store(cfg.BaseLSN)
@@ -245,6 +257,29 @@ func (r *Replicator) OnMutation(ctx context.Context, rec wal.Record) error {
 // CommittedLSN returns the highest WAL LSN committed by this replicator.
 func (r *Replicator) CommittedLSN() uint64 {
 	return r.committedLSN.Load()
+}
+
+// SetHeadLSN advances the replicator's target head LSN for records already
+// present in Tail (such as a newly appended RecTermBarrier), wakes peer sender
+// loops, and recomputes committedLSN.
+func (r *Replicator) SetHeadLSN(lsn uint64) {
+	if lsn == 0 || r.stopped.Load() {
+		return
+	}
+	r.mu.Lock()
+	if r.stopped.Load() {
+		r.mu.Unlock()
+		return
+	}
+	if lsn > r.headLSN {
+		r.headLSN = lsn
+	}
+	for _, p := range r.peers {
+		signalWake(p.wakeCh)
+	}
+	advLSN, advanced, ready := r.recomputeCommittedLocked()
+	r.mu.Unlock()
+	r.fireCommitCallbacks(advLSN, advanced, ready)
 }
 
 // Replicate appends rec into the shard's DRAM tail, wakes peer sender loops,
@@ -276,11 +311,20 @@ func (r *Replicator) Replicate(ctx context.Context, rec wal.Record) error {
 	alreadyCommitted := r.committedLSN.Load() >= rec.LSN
 	r.mu.Unlock()
 	r.fireCommitCallbacks(advLSN, advanced, ready)
-	if alreadyCommitted {
-		return nil
+	if !alreadyCommitted {
+		if err := r.WaitCommitted(ctx, rec.LSN); err != nil {
+			return err
+		}
 	}
-
-	return r.WaitCommitted(ctx, rec.LSN)
+	// Re-verify primary lease and openness before acknowledging a write so a
+	// primary that lost its lease or was fenced while awaiting acks never
+	// returns success to the caller.
+	if r.cfg.VerifyPrimaryLease != nil {
+		if err := r.cfg.VerifyPrimaryLease(); err != nil {
+			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, ErrNotPrimary)
+		}
+	}
+	return nil
 }
 
 // WaitCommitted blocks until committedLSN >= lsn, ctx is cancelled, or the
@@ -326,6 +370,57 @@ func (r *Replicator) WaitCommitted(ctx context.Context, lsn uint64) error {
 			}
 		}
 	}
+}
+
+// WaitCommittedOrPeerFailure waits until committedLSN >= lsn, returning
+// (true, nil) if committed, (false, nil) if an in-sync peer failed a batch
+// attempt (allowing callers to hand off to an asynchronous wait without
+// blocking table reconciliation), or (false, err) on stop/cancellation.
+func (r *Replicator) WaitCommittedOrPeerFailure(ctx context.Context, lsn uint64) (bool, error) {
+	if lsn == 0 || r.committedLSN.Load() >= lsn {
+		return true, nil
+	}
+	for {
+		if r.committedLSN.Load() >= lsn {
+			return true, nil
+		}
+		if r.stopped.Load() {
+			return false, ErrNotPrimary
+		}
+
+		r.mu.Lock()
+		if r.committedLSN.Load() >= lsn {
+			r.mu.Unlock()
+			return true, nil
+		}
+		if r.stopped.Load() {
+			r.mu.Unlock()
+			return false, ErrNotPrimary
+		}
+		ch := r.commitWaitCh
+		failCh := r.peerFailCh
+		stopCh := r.stopCh
+		r.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-failCh:
+			if r.committedLSN.Load() >= lsn {
+				return true, nil
+			}
+			return false, nil
+		case <-stopCh:
+			return false, ErrNotPrimary
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
+
+func (r *Replicator) signalPeerFailure() {
+	r.peerFailOnce.Do(func() {
+		close(r.peerFailCh)
+	})
 }
 
 // DeferReclaim invokes release immediately if committedLSN >= walLSN, or
@@ -403,6 +498,8 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync []string
 			p.inSync = isInSync
 			if isInSync {
 				p.expanding = false
+				p.expandBarrier = false
+				p.expandProposed = false
 				p.hasExpandAttempt = false
 				p.lastExpandAttempt = 0
 				if !wasInSync {
@@ -456,6 +553,8 @@ func (r *Replicator) RegisterExpanding(peerID string, fromLSN uint64) {
 	if p, exists := r.peers[peerID]; exists {
 		p.mu.Lock()
 		p.expanding = true
+		p.expandBarrier = false
+		p.expandProposed = false
 		p.hasExpandAttempt = false
 		p.lastExpandAttempt = 0
 		p.consecutiveErrs = 0
@@ -468,7 +567,7 @@ func (r *Replicator) RegisterExpanding(peerID string, fromLSN uint64) {
 		p.mu.Unlock()
 		signalWake(p.wakeCh)
 		r.mu.Unlock()
-		// Immediately check if already within CatchupReadyLag (e.g. idle shard).
+		// Immediately check if already caught up with zero lag (e.g. idle shard).
 		r.maybeNotifyExpandingReady(p)
 		return
 	}
@@ -485,13 +584,46 @@ func (r *Replicator) RegisterExpanding(peerID string, fromLSN uint64) {
 	r.maybeNotifyExpandingReady(p)
 }
 
+// ClearExpandProposed clears the pending in-sync expansion flags for peerID
+// (for example when proposing CmdExpandInSync failed) and recomputes
+// committedLSN so writers are not stalled waiting on a failed expansion.
+func (r *Replicator) ClearExpandProposed(peerID string) {
+	r.mu.Lock()
+	if r.stopped.Load() {
+		r.mu.Unlock()
+		return
+	}
+	p, ok := r.peers[peerID]
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	p.mu.Lock()
+	changed := p.expandProposed || p.expandBarrier
+	p.expandProposed = false
+	p.expandBarrier = false
+	p.mu.Unlock()
+	if !changed {
+		r.mu.Unlock()
+		return
+	}
+	advLSN, advanced, ready := r.recomputeCommittedLocked()
+	r.mu.Unlock()
+	r.fireCommitCallbacks(advLSN, advanced, ready)
+}
+
 func (r *Replicator) newPeerLocked(peerID string, inSync, expanding bool, startLSN uint64) *peerState {
 	ctx, cancel := context.WithCancel(context.Background())
+	var initialAcked uint64
+	if inSync && startLSN > 1 {
+		initialAcked = min(startLSN-1, r.committedLSN.Load())
+	}
 	return &peerState{
 		peerID:    peerID,
 		inSync:    inSync,
 		expanding: expanding,
 		nextLSN:   startLSN,
+		ackedLSN:  initialAcked,
 		lat:       newLatencyWindow(defaultLatencyWindowDuration),
 		wakeCh:    make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
@@ -601,6 +733,53 @@ func (r *Replicator) PeerAckedLSN(peerID string) uint64 {
 	return p.ackedLSN
 }
 
+// CanShrinkPeer reports whether shrinking peerID out of InSync preserves at
+// least one durable or in-sync replica holding every record up to committedLSN.
+// If another in-sync follower remains, at least one remaining in-sync follower
+// must have acknowledged committedLSN. If shrinking drops the shard to RF=1,
+// the primary's own WAL is flushed and verified durable up to committedLSN.
+func (r *Replicator) CanShrinkPeer(peerID string) bool {
+	committed := r.committedLSN.Load()
+
+	r.mu.Lock()
+	inSyncPeers := 0
+	otherInSyncCovers := false
+	targetIsInSync := false
+	for id, p := range r.peers {
+		p.mu.Lock()
+		isInSync := p.inSync
+		acked := p.ackedLSN
+		p.mu.Unlock()
+		if !isInSync {
+			continue
+		}
+		inSyncPeers++
+		if id == peerID {
+			targetIsInSync = true
+			continue
+		}
+		if acked >= committed {
+			otherInSyncCovers = true
+		}
+	}
+	r.mu.Unlock()
+
+	if !targetIsInSync {
+		return true
+	}
+	if inSyncPeers > 1 {
+		return otherInSyncCovers
+	}
+	if committed == 0 || r.cfg.FlushPrimaryWAL == nil {
+		return true
+	}
+	dur, err := r.cfg.FlushPrimaryWAL()
+	if err != nil {
+		return false
+	}
+	return dur >= committed
+}
+
 // Stop terminates all peer sender goroutines, wakes all waiting callers with
 // ErrNotPrimary, and releases any pending deferred slab reclamation callbacks.
 func (r *Replicator) Stop() {
@@ -633,11 +812,22 @@ func (r *Replicator) Stop() {
 // ack watermarks and CommitLevel, returning any commit notification and
 // deferred slab reclamation callbacks to invoke after releasing r.mu.
 func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func()) {
-	var inSyncAcks []uint64
+	if r.stopped.Load() {
+		return r.committedLSN.Load(), false, nil
+	}
+	var ackBuf [8]uint64
+	inSyncAcks := ackBuf[:0]
+	var expandProposedMin uint64
+	hasExpandProposed := false
 	for _, p := range r.peers {
 		p.mu.Lock()
 		if p.inSync {
 			inSyncAcks = append(inSyncAcks, p.ackedLSN)
+		} else if p.expandProposed || p.expandBarrier {
+			if !hasExpandProposed || p.ackedLSN < expandProposedMin {
+				expandProposedMin = p.ackedLSN
+			}
+			hasExpandProposed = true
 		}
 		p.mu.Unlock()
 	}
@@ -668,6 +858,13 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func()) {
 		quorumLSN := inSyncAcks[required-1]
 		if quorumLSN < target {
 			target = quorumLSN
+		}
+	}
+	// Hold commits at the watermark of any follower whose CmdExpandInSync is in
+	// flight so no write can commit ahead of it before it enters InSync.
+	if hasExpandProposed && (r.cfg.CommitLevel == CommitLevelAll || (r.cfg.CommitLevel == CommitLevelTwo && len(inSyncAcks) == 0)) {
+		if expandProposedMin < target {
+			target = expandProposedMin
 		}
 	}
 
@@ -828,7 +1025,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 		PrevPrefixHash: prevHash,
 		Records:        recs,
 	}
-	payload := EncodeReplBatch(batch)
+	bp := acquireBinBuf(replBatchHeaderBytes + len(recs)*replRecordHeaderBytes)
+	payload := encodeReplBatchInto((*bp)[:0], batch)
 	if !isBulk && len(payload) > MaxSmallFrameBytes {
 		isBulk = true
 	}
@@ -851,6 +1049,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 	} else {
 		respID, respPayload, err = r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
 	}
+	*bp = payload[:0]
+	releaseBinBuf(bp)
 	cancel()
 	endMono := r.cfg.Clock.MonoNow()
 	rttUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
@@ -866,12 +1066,19 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 		isTimeout := errors.Is(context.Cause(callCtx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 		p.mu.Lock()
 		inSync := p.inSync
-		if inSync {
+		barrierOnly := p.expandBarrier && !p.expandProposed
+		if inSync || barrierOnly {
 			p.consecutiveErrs++
 		}
 		errs := p.consecutiveErrs
 		p.mu.Unlock()
 
+		if inSync {
+			r.signalPeerFailure()
+		}
+		if !inSync && barrierOnly && (isTimeout || errs >= 3) {
+			r.ClearExpandProposed(p.peerID)
+		}
 		if inSync && (isTimeout || errs >= 3) && r.cfg.OnSlowFollower != nil {
 			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
 		}
@@ -887,10 +1094,17 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 	}
 
 	if !ack.OK {
+		p.mu.Lock()
+		inSync := p.inSync
+		p.mu.Unlock()
+		if inSync {
+			r.signalPeerFailure()
+		}
 		if ack.NeedCatchup {
 			nowMono := r.cfg.Clock.MonoNow()
 			p.mu.Lock()
 			inSync := p.inSync
+			barrierOnly := p.expandBarrier && !p.expandProposed
 			if inSync {
 				p.consecutiveErrs++
 			}
@@ -908,6 +1122,9 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 				p.lastNeedCatchupAt = nowMono
 			}
 			p.mu.Unlock()
+			if !inSync && barrierOnly {
+				r.ClearExpandProposed(p.peerID)
+			}
 			if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
 				r.cfg.OnPeerNeedCatchup(p.peerID, ack)
 			}
@@ -918,11 +1135,64 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 		return false, true
 	}
 
-	lastSentLSN := recs[len(recs)-1].LSN
-	ackedLSN := max(ack.AppliedLSN, ack.DurableLSN)
-	if ackedLSN < lastSentLSN {
-		ackedLSN = lastSentLSN
+	if ack.Term != 0 && ack.Term != term {
+		// Follower replied for a different term; never credit replication progress.
+		return false, true
 	}
+
+	firstSentLSN := recs[0].LSN
+	lastSentLSN := recs[len(recs)-1].LSN
+	credited := min(lastSentLSN, ack.AppliedLSN)
+	if ack.AppliedLSN < lastSentLSN {
+		// Follower did not apply through the end of the batch; never clamp
+		// credited progress up to lastSentLSN. Rewind nextLSN to retry or
+		// trigger catchup if the follower fell behind firstSentLSN.
+		nowMono := r.cfg.Clock.MonoNow()
+		p.mu.Lock()
+		if credited > p.ackedLSN {
+			p.ackedLSN = credited
+		}
+		p.nextLSN = ack.AppliedLSN + 1
+		inSync := p.inSync
+		var errs int
+		var shouldNotify bool
+		if ack.AppliedLSN < firstSentLSN {
+			if inSync {
+				p.consecutiveErrs++
+			}
+			errs = p.consecutiveErrs
+			if nowMono-p.lastNeedCatchupAt >= 100*time.Millisecond {
+				p.lastNeedCatchupAt = nowMono
+				shouldNotify = true
+			}
+		}
+		p.mu.Unlock()
+
+		if credited > 0 {
+			r.mu.Lock()
+			if r.stopped.Load() {
+				r.mu.Unlock()
+				return false, false
+			}
+			advLSN, advanced, ready := r.recomputeCommittedLocked()
+			close(r.commitWaitCh)
+			r.commitWaitCh = make(chan struct{})
+			r.mu.Unlock()
+			r.fireCommitCallbacks(advLSN, advanced, ready)
+		}
+		if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
+			r.cfg.OnPeerNeedCatchup(p.peerID, ReplAckMsg{
+				ShardID:     r.cfg.ShardID,
+				NeedCatchup: true,
+				AppliedLSN:  ack.AppliedLSN,
+			})
+		}
+		if ack.AppliedLSN < firstSentLSN && inSync && errs >= 3 && r.cfg.OnSlowFollower != nil {
+			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		}
+		return false, true
+	}
+	ackedLSN := credited
 
 	var triggerSlowSLA bool
 	var slowP99 uint64
@@ -962,7 +1232,14 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 	p.mu.Unlock()
 
 	r.mu.Lock()
+	if r.stopped.Load() {
+		r.mu.Unlock()
+		return false, false
+	}
 	advLSN, advanced, ready := r.recomputeCommittedLocked()
+	// Check zero-lag expansion under r.mu BEFORE releasing so concurrent
+	// writers cannot advance headLSN ahead of p.ackedLSN in the handoff window.
+	shouldNotifyExpand, expandAckedLSN := r.checkExpandingReadyLocked(p, endMono)
 	// Also wake FlushPeers waiters even when CommitLevelPrimary or CommitLevelTwo
 	// already advanced committedLSN earlier.
 	close(r.commitWaitCh)
@@ -973,36 +1250,61 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 	if triggerSlowSLA && r.cfg.OnSlowFollower != nil {
 		r.cfg.OnSlowFollower(p.peerID, false, slowP99)
 	}
-
-	r.maybeNotifyExpandingReady(p)
+	if shouldNotifyExpand {
+		if r.cfg.OnExpandingReady == nil || !r.cfg.OnExpandingReady(p.peerID, expandAckedLSN) {
+			r.ClearExpandProposed(p.peerID)
+		}
+	}
 	return true, false
 }
 
-func (r *Replicator) maybeNotifyExpandingReady(p *peerState) {
-	headLSN := r.cfg.Tail.MaxLSN()
+func (r *Replicator) checkExpandingReadyLocked(p *peerState, nowMono time.Duration) (bool, uint64) {
+	headLSN := max(r.headLSN, r.cfg.Tail.MaxLSN())
+	committed := r.committedLSN.Load()
 	minTail := r.cfg.Tail.MinLSN()
-	nowMono := r.cfg.Clock.MonoNow()
-	var (
-		shouldNotify bool
-		ackedLSN     uint64
-	)
-	p.mu.Lock()
-	if p.expanding && !p.inSync {
-		// Never expand a peer whose cursor still lies behind the tail's
-		// retained window; it must catch up before joining InSync.
-		if (minTail == 0 || p.nextLSN >= minTail) && headLSN <= p.ackedLSN+r.cfg.CatchupReadyLag {
-			if !p.hasExpandAttempt || nowMono-p.lastExpandAttempt >= defaultExpandRetryInterval {
-				p.hasExpandAttempt = true
-				p.lastExpandAttempt = nowMono
-				shouldNotify = true
-				ackedLSN = p.ackedLSN
-			}
-		}
-	}
-	p.mu.Unlock()
 
-	if shouldNotify && r.cfg.OnExpandingReady != nil {
-		_ = r.cfg.OnExpandingReady(p.peerID, ackedLSN)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.expanding || p.inSync || p.expandProposed {
+		return false, 0
+	}
+	if minTail != 0 && p.nextLSN < minTail {
+		return false, 0
+	}
+	if p.hasExpandAttempt && nowMono-p.lastExpandAttempt < defaultExpandRetryInterval {
+		return false, 0
+	}
+	// Require exact zero lag relative to both headLSN and committedLSN before
+	// proposing CmdExpandInSync. If the peer is already close to headLSN under
+	// sustained write traffic, latch expandBarrier so commits wait one RTT for
+	// the peer to close the remaining gap to zero rather than chasing forever.
+	if p.ackedLSN >= headLSN && p.ackedLSN >= committed {
+		p.expandBarrier = false
+		p.expandProposed = true
+		p.hasExpandAttempt = true
+		p.lastExpandAttempt = nowMono
+		return true, p.ackedLSN
+	}
+	if headLSN <= p.ackedLSN+r.cfg.CatchupReadyLag {
+		p.expandBarrier = true
+	}
+	return false, 0
+}
+
+func (r *Replicator) maybeNotifyExpandingReady(p *peerState) {
+	nowMono := r.cfg.Clock.MonoNow()
+	r.mu.Lock()
+	if r.stopped.Load() {
+		r.mu.Unlock()
+		return
+	}
+	shouldNotify, ackedLSN := r.checkExpandingReadyLocked(p, nowMono)
+	r.mu.Unlock()
+
+	if shouldNotify {
+		if r.cfg.OnExpandingReady == nil || !r.cfg.OnExpandingReady(p.peerID, ackedLSN) {
+			r.ClearExpandProposed(p.peerID)
+		}
 	}
 }
 

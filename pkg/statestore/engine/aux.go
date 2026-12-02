@@ -1170,6 +1170,39 @@ func (s *idemStore) collectTombstonesBeforeLSN(cutoffLSN uint64, nowMS int64) []
 	return out
 }
 
+// minTombstoneLSN returns the smallest non-zero backing WAL LSN among
+// unexpired idempotency tombstones strictly below cutoffLSN, or cutoffLSN if
+// none exist.
+func (s *idemStore) minTombstoneLSN(cutoffLSN uint64, nowMS int64) uint64 {
+	if s.closed.Load() || cutoffLSN == 0 {
+		return cutoffLSN
+	}
+	minLSN := cutoffLSN
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		if st.liveCount.Load() == 0 {
+			continue
+		}
+		st.mu.Lock()
+		if len(st.slots) > 0 {
+			st.sweepAllExpiredLocked(nowMS)
+			cur := st.fifoHead
+			for cur != NilSlot {
+				e := &st.slots[cur]
+				if e.occupied && e.isTombstone && nowMS < e.expiresAtMS && e.walLSN > 0 && e.walLSN < minLSN {
+					minLSN = e.walLSN
+				}
+				if e.fifoNext == 0 {
+					break
+				}
+				cur = e.fifoNext - 1
+			}
+		}
+		st.mu.Unlock()
+	}
+	return minLSN
+}
+
 // collectSnapshotIdemEntries snapshots all unexpired hot idempotency entries
 // (live and tombstoned) whose walLSN is 0 or <= maxLSN (or all unexpired
 // entries when maxLSN == 0) for catchup snapshot persistence to auxSpill.
@@ -1929,6 +1962,38 @@ func (s *claimStore) collectExpiringBeforeLSN(cutoffLSN uint64, nowMS int64) []w
 		st.mu.Unlock()
 	}
 	return out
+}
+
+// minActiveClaimLSN returns the smallest non-zero backing WAL LSN among
+// unexpired active claims strictly below cutoffLSN, or cutoffLSN if none exist.
+func (s *claimStore) minActiveClaimLSN(cutoffLSN uint64, nowMS int64) uint64 {
+	if s.closed.Load() || cutoffLSN == 0 {
+		return cutoffLSN
+	}
+	minLSN := cutoffLSN
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		if st.liveCount.Load() == 0 {
+			continue
+		}
+		st.mu.Lock()
+		if len(st.slots) > 0 {
+			st.sweepAllExpiredLocked(nowMS)
+			cur := st.fifoHead
+			for cur != NilSlot {
+				e := &st.slots[cur]
+				if e.occupied && !e.released && nowMS < e.expiresAtMS && e.walLSN > 0 && e.walLSN < minLSN {
+					minLSN = e.walLSN
+				}
+				if e.fifoNext == 0 {
+					break
+				}
+				cur = e.fifoNext - 1
+			}
+		}
+		st.mu.Unlock()
+	}
+	return minLSN
 }
 
 // collectSnapshotClaimEntries snapshots all unexpired hot finalization claims

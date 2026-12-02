@@ -1034,6 +1034,9 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if e.snapshotInstalling.Load() {
+		return nil
+	}
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
@@ -1049,14 +1052,14 @@ func (e *Engine) flushRunWithOpts(
 	minAgeSec uint32,
 ) (bool, error) {
 	for {
-		if e.applyingBatch.Load() > 0 {
+		if e.snapshotInstalling.Load() || e.isRunInApplyingBatch(runID) {
 			return false, nil
 		}
 		sp, bi, ok := e.index.tryLockSprig(runID)
 		if !ok {
 			return false, ErrEngineClosed
 		}
-		if e.applyingBatch.Load() > 0 {
+		if e.isRunInApplyingBatch(runID) {
 			sp.mu.Unlock()
 			return false, nil
 		}
@@ -1297,7 +1300,7 @@ func (e *Engine) flushRunsBatch(
 	minAgeSec uint32,
 	stopUnderBytes int64,
 ) (int, error) {
-	if e.applyingBatch.Load() > 0 {
+	if e.snapshotInstalling.Load() {
 		return 0, nil
 	}
 	type stagedItem struct {
@@ -1396,9 +1399,9 @@ func (e *Engine) flushRunsBatch(
 			_ = flushChunk()
 			return flushed, ErrEngineClosed
 		}
-		if e.applyingBatch.Load() > 0 {
+		if e.isRunInApplyingBatch(runID) {
 			sp.mu.Unlock()
-			break
+			continue
 		}
 		slot, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() || ent.TierState == TierCold || ent.TierState == TierFlushing {
@@ -1495,8 +1498,8 @@ func (e *Engine) flushRunsBatch(
 		return flushed, err
 	}
 	for _, runID := range deltaRuns {
-		if e.applyingBatch.Load() > 0 {
-			break
+		if e.isRunInApplyingBatch(runID) {
+			continue
 		}
 		if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
 			break
@@ -2872,7 +2875,7 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 //     attaches a compact DRAM delta HeadChunk (TierCold -> TierColdWithHotDelta).
 //
 // If the run is missing or tombstoned, returns foundLive=false with sp.mu UNLOCKED.
-func (e *Engine) lockForMutation(runID ulid.ULID, hint uint32) (
+func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.ULID, hint uint32) (
 	sp *indexSprig,
 	slot uint32,
 	ent *RunIndexEntry,
@@ -2883,6 +2886,9 @@ func (e *Engine) lockForMutation(runID ulid.ULID, hint uint32) (
 	err error,
 ) {
 	for {
+		if err = e.waitSnapshotWritePause(ctx, rc, hint); err != nil {
+			return nil, NilSlot, nil, InvalidHandle, nil, 0, false, err
+		}
 		var bi uint32
 		var ok bool
 		sp, bi, ok = e.index.tryLockSprig(runID)

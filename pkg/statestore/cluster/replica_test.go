@@ -1064,8 +1064,11 @@ func TestReplicaPromotionReemitsRecentDeletedTombstones(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	// Promote node-2 -> must re-emit the recently deleted run's idempotency tombstone.
+	// Promote node-2 via planned transfer -> must re-emit the recently deleted run's idempotency tombstone.
 	curRow, _ := coord.Table().Shard(1)
+	if _, err := n1.replica.PrepareTransfer(ctx, curRow.Term); err != nil {
+		t.Fatalf("PrepareTransfer: %v", err)
+	}
 	tbl2, err := coord.Propose(ctx, cluster.Command{
 		Type:          cluster.CmdTransferPrimary,
 		ShardID:       1,

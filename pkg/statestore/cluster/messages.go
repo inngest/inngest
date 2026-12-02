@@ -57,12 +57,14 @@ const (
 	MsgIdemLookup         uint8 = 53
 
 	// Coordinator & Routing RPCs (64..95).
-	MsgReportReq    uint8 = 64
-	MsgReportResp   uint8 = 65
-	MsgProposeReq   uint8 = 66
-	MsgProposeResp  uint8 = 67
-	MsgGetTableReq  uint8 = 68
-	MsgGetTableResp uint8 = 69
+	MsgReportReq      uint8 = 64
+	MsgReportResp     uint8 = 65
+	MsgProposeReq     uint8 = 66
+	MsgProposeResp    uint8 = 67
+	MsgGetTableReq    uint8 = 68
+	MsgGetTableResp   uint8 = 69
+	MsgWatchTableReq  uint8 = 70
+	MsgWatchTableResp uint8 = 71
 
 	// Admin RPCs (96..127).
 	MsgAdminSetWALDelay     uint8 = 96
@@ -219,20 +221,26 @@ type CatchupAuxInfo struct {
 	SegID    uint64
 }
 
-// CatchupStartReqMsg initiates a 3-phase non-blocking catchup session from a
-// follower to a primary.
+// CatchupStartReqMsg initiates a catchup session from a follower to a primary.
+// When NeedsFullSnapshot is false and LocalLSN > 0 with a non-zero
+// LocalPrefixHash, the primary may satisfy catchup via a fast WAL delta if the
+// follower's prefix matches the primary's WAL history.
 type CatchupStartReqMsg struct {
-	ShardID      uint32
-	Epoch        uint64
-	Term         uint64
-	SessionID    uint64
-	FollowerID   string
-	FollowerAddr string
+	ShardID           uint32
+	Epoch             uint64
+	Term              uint64
+	SessionID         uint64
+	FollowerID        string
+	FollowerAddr      string
+	LocalTerm         uint64
+	LocalLSN          uint64
+	LocalPrefixHash   uint64
+	NeedsFullSnapshot bool
 }
 
 // CatchupStartRespMsg returns the pinned snapshot manifest for a catchup
-// session. For idempotency shards, IdemSnapshot holds the serialized key table
-// directly.
+// session, or a fast WAL delta when DeltaMode is true. For idempotency shards
+// needing a full snapshot, IdemSnapshot holds the serialized key table.
 type CatchupStartRespMsg struct {
 	ShardID      uint32
 	OK           bool
@@ -244,6 +252,8 @@ type CatchupStartRespMsg struct {
 	AuxSegments  []CatchupAuxInfo
 	IdemSnapshot []byte
 	ErrMsg       string
+	DeltaMode    bool
+	DeltaRecords []wal.Record
 }
 
 // CatchupLiveBatchMsg streams live mutations with LSN > SnapLSN from the

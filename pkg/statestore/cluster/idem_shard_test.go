@@ -265,3 +265,139 @@ type replicationHookFunc func(ctx context.Context, rec wal.Record) error
 func (f replicationHookFunc) OnMutation(ctx context.Context, rec wal.Record) error {
 	return f(ctx, rec)
 }
+
+func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	// 1. Primary creates claims & tombstones and takes a snapshot.
+	pWALFS := sim.NewSimFS(sim.NewRand(301))
+	pSnapFS := sim.NewSimFS(sim.NewRand(302))
+	pWAL, err := wal.Open(pWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096))
+	if err != nil {
+		t.Fatalf("open primary wal: %v", err)
+	}
+	pCoord := wal.NewNodeWALCoordinator(pWAL, clk)
+	prim, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  10,
+		Clock:    clk,
+		WALCoord: pCoord,
+		SnapFS:   pSnapFS,
+	})
+	if err != nil {
+		t.Fatalf("NewIdemStore primary: %v", err)
+	}
+	if _, err := prim.AppendTermBarrier(1); err != nil {
+		t.Fatalf("AppendTermBarrier: %v", err)
+	}
+	run1 := ulid.MustNew(1_700_000_000_001, nil)
+	run2 := ulid.MustNew(1_700_000_000_002, nil)
+	if _, st, err := prim.Claim(ctx, "acct", "key-a", run1, 24*time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("claim key-a: st=%v err=%v", st, err)
+	}
+	if _, st, err := prim.Claim(ctx, "acct", "key-b", run2, 24*time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("claim key-b: st=%v err=%v", st, err)
+	}
+	if err := prim.Tombstone(ctx, "acct", "key-b", clk.NowMS()+(24*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("tombstone key-b: %v", err)
+	}
+
+	// Write enough extra claims to roll sealed WAL segments, then ReclaimWAL
+	// must snapshot live entries to idem.snap and reclaim sealed WAL segments!
+	for i := range 80 {
+		rid := ulid.MustNew(uint64(1_700_000_000_100+i), nil)
+		if _, _, err := prim.Claim(ctx, "acct", "bulk-key-"+string(rune('A'+i%26))+rid.String(), rid, 24*time.Hour); err != nil {
+			t.Fatalf("bulk claim %d: %v", i, err)
+		}
+	}
+	if err := prim.ReclaimWAL(); err != nil {
+		t.Fatalf("primary ReclaimWAL: %v", err)
+	}
+	reclaimed, err := pCoord.Reclaim(0)
+	if err != nil {
+		t.Fatalf("pCoord.Reclaim: %v", err)
+	}
+	if reclaimed == 0 {
+		t.Fatalf("expected ReclaimWAL with SnapFS to allow reclaiming >= 1 sealed WAL segment, got 0")
+	}
+
+	term, snapLSN, _, hash := prim.WALState()
+	blob, err := prim.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	_ = prim.Close()
+	_ = pCoord.Close()
+
+	// Reopen primary after WAL reclamation: all live keys & tombstones survive via idem.snap!
+	pWAL2, err := wal.Open(pWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096))
+	if err != nil {
+		t.Fatalf("reopen primary wal: %v", err)
+	}
+	defer func() { _ = pWAL2.Close() }()
+	prim2, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  10,
+		Clock:    clk,
+		WALCoord: wal.NewNodeWALCoordinator(pWAL2, clk),
+		SnapFS:   pSnapFS,
+	})
+	if err != nil {
+		t.Fatalf("reopen primary IdemStore: %v", err)
+	}
+	defer func() { _ = prim2.Close() }()
+	if got, st := prim2.Lookup("acct", "key-a"); st != cluster.IdemClaimExists || got != run1 {
+		t.Fatalf("reopened primary key-a = (%v, %v), want (%v, Exists)", got, st, run1)
+	}
+	if got, st := prim2.Lookup("acct", "key-b"); st != cluster.IdemClaimTombstone || got != run2 {
+		t.Fatalf("reopened primary key-b = (%v, %v), want (%v, Tombstone)", got, st, run2)
+	}
+
+	// 2. Follower Restore persists idem.snap durably so keys survive crash/restart.
+	fWALFS := sim.NewSimFS(sim.NewRand(303))
+	fSnapFS := sim.NewSimFS(sim.NewRand(304))
+	fWAL, err := wal.Open(fWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open follower wal: %v", err)
+	}
+	fCoord := wal.NewNodeWALCoordinator(fWAL, clk)
+	foll, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  10,
+		Clock:    clk,
+		WALCoord: fCoord,
+		SnapFS:   fSnapFS,
+	})
+	if err != nil {
+		t.Fatalf("NewIdemStore follower: %v", err)
+	}
+	if err := foll.Restore(blob, term, snapLSN, hash); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	_ = foll.Close()
+	_ = fCoord.Close()
+
+	// Simulate power loss after durable Restore and reopen follower.
+	fWALFS.Crash(sim.PowerLossDropAll)
+	fSnapFS.Crash(sim.PowerLossDropAll)
+	fWAL2, err := wal.Open(fWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen follower wal: %v", err)
+	}
+	defer func() { _ = fWAL2.Close() }()
+	foll2, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  10,
+		Clock:    clk,
+		WALCoord: wal.NewNodeWALCoordinator(fWAL2, clk),
+		SnapFS:   fSnapFS,
+	})
+	if err != nil {
+		t.Fatalf("reopen follower IdemStore: %v", err)
+	}
+	defer func() { _ = foll2.Close() }()
+
+	if got, st := foll2.Lookup("acct", "key-a"); st != cluster.IdemClaimExists || got != run1 {
+		t.Fatalf("restarted follower key-a = (%v, %v), want (%v, Exists)", got, st, run1)
+	}
+	if got, st := foll2.Lookup("acct", "key-b"); st != cluster.IdemClaimTombstone || got != run2 {
+		t.Fatalf("restarted follower key-b = (%v, %v), want (%v, Tombstone)", got, st, run2)
+	}
+}

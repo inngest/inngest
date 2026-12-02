@@ -1668,9 +1668,19 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 	}
 	// Capture snapshotLSN BEFORE scanning any sprig or tombMu so concurrent
 	// writes landing after a sprig is scanned can never have their LSN reclaimed.
-	// Cap at committedLSN when commit tracking is active so checkpoints never
-	// advance past committed state.
+	// Always cap at appliedLSN (and the pre-batch baseline while ApplyReplicated
+	// is in progress) so checkpoints never advance past WAL records that are
+	// durable on disk but not yet applied to in-memory state. Also cap at
+	// committedLSN when commit tracking is active.
 	snapshotLSN := e.shardDurableLSN()
+	if applied := e.appliedLSN.Load(); applied < snapshotLSN {
+		snapshotLSN = applied
+	}
+	if e.applyingBatch.Load() > 0 {
+		if base := e.applyBatchBaseLSN.Load(); base < snapshotLSN {
+			snapshotLSN = base
+		}
+	}
 	if e.commitTrackingEnabled.Load() {
 		if committed := e.committedLSN.Load(); committed < snapshotLSN {
 			snapshotLSN = committed
@@ -1904,16 +1914,22 @@ func (e *Engine) FlushWAL() error {
 // recovery replays from that LSN, so the segments that keepReplayBytes keeps
 // for followers add no replay work and no hot memory at startup.
 func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
+	if e.snapshotInstalling.Load() {
+		return 0, nil
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil {
+	if e.wal == nil || e.snapshotInstalling.Load() {
 		return 0, nil
 	}
 	e.reclaimMu.Lock()
 	defer e.reclaimMu.Unlock()
+	if e.snapshotInstalling.Load() {
+		return 0, nil
+	}
 
 	if e.cold != nil && !e.cold.Halted() && e.hasUnpersistedColdDeletes() {
 		if err := e.flushColdTombstonesUnlocked(true); err != nil {
@@ -1922,6 +1938,10 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	}
 	reclaimPass := func(keepBytes int64, minRequiredCP uint64) (reclaimed int, wroteCkpt bool, ckptLSN uint64, err error) {
 		e.walCkptMu.Lock()
+		if e.snapshotInstalling.Load() {
+			e.walCkptMu.Unlock()
+			return 0, false, 0, nil
+		}
 
 		st := e.wal.Stats()
 		if st.SealedSegments == 0 && e.walCoord == nil {
@@ -1989,6 +2009,34 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			return reclaimed, false, 0, err
 		}
 
+		// When commit tracking is enabled without an aux spill store, do not
+		// stage un-replicated RecCheckpoint records that would bypass
+		// replication hooks and diverge WAL prefix hashes. Instead keep active
+		// claims and idempotency tombstones pinned in the WAL.
+		if e.commitTrackingEnabled.Load() {
+			nowMS := e.nowMS()
+			reclaimCutoff = e.claims.minActiveClaimLSN(reclaimCutoff, nowMS)
+			reclaimCutoff = e.idem.minTombstoneLSN(reclaimCutoff, nowMS)
+			e.walCkptMu.Unlock()
+			if reclaimCutoff == 0 {
+				return 0, false, 0, nil
+			}
+			if e.walCoord != nil {
+				e.walCoord.UpdateCheckpoint(e.shardID, reclaimCutoff)
+				return 0, false, 0, nil
+			}
+			if err := e.wal.SetCheckpoint(e.shardID, reclaimCutoff); err != nil {
+				return 0, false, 0, err
+			}
+			reclaimed, err = e.wal.Reclaim(func(shardID uint32) uint64 {
+				if shardID == e.shardID {
+					return reclaimCutoff
+				}
+				return math.MaxUint64
+			}, keepBytes)
+			return reclaimed, false, 0, err
+		}
+
 		chunks, stageErr := e.stageAuxCheckpointLocked(reclaimCutoff)
 		// Release walCkptMu BEFORE waiting for WAL Fdatasync so concurrent
 		// Delete, Migrate, and ClaimFinalization never stall behind disk I/O.
@@ -2009,6 +2057,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 		for _, ch := range chunks {
 			wroteCkpt = true
 			ckptLSN = ch.sa.LSN
+			e.advanceAppliedLSN(ch.sa.LSN)
 			e.claims.advanceCheckpointedLSN(ch.claims, ch.sa.LSN)
 			e.idem.advanceCheckpointedLSN(ch.idems, ch.sa.LSN)
 		}
@@ -2073,6 +2122,7 @@ func (e *Engine) AppendTermBarrier(term uint64) (uint64, error) {
 		return 0, err
 	}
 	e.term.Store(term)
+	e.advanceAppliedLSN(lsn)
 	return lsn, nil
 }
 
@@ -2123,6 +2173,43 @@ type coldRecoveredIdem struct {
 }
 
 func (e *Engine) recoverFromDisk() error {
+	// If a previous catchup snapshot install crashed between wiping cold/aux
+	// and completing ResetFromColdSnapshot, discard any partial snapshot files
+	// and reset the shard WAL baseline to LSN 0 so the replica does not report
+	// a stale durable LSN over deleted blocks.
+	inProgress, err := e.hasInstallMarker()
+	if err != nil {
+		return fmt.Errorf("engine: check install marker: %w", err)
+	}
+	if inProgress {
+		if e.cold != nil {
+			if err := e.cold.Wipe(); err != nil {
+				return fmt.Errorf("engine: wipe partial cold snapshot: %w", err)
+			}
+		}
+		if e.auxSpill != nil {
+			if err := e.auxSpill.Wipe(); err != nil {
+				return fmt.Errorf("engine: wipe partial aux spill: %w", err)
+			}
+		}
+		if e.walCoord != nil {
+			e.walCoord.ResetShardCheckpoint(e.shardID, 0)
+		}
+		if e.wal != nil {
+			if err := e.wal.AppendShardReset(e.shardID, 0, 0, 0); err != nil {
+				return fmt.Errorf("engine: reset shard wal after interrupted install: %w", err)
+			}
+		}
+		e.term.Store(0)
+		e.committedLSN.Store(0)
+		e.appliedLSN.Store(0)
+		e.needsCatchup.Store(true)
+		if err := e.removeInstallMarker(); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	var coldFlushedLSN map[ulid.ULID]uint64
 	var coldRecoveredTombGen map[ulid.ULID]uint32
 	var coldIdems []coldRecoveredIdem
@@ -2145,7 +2232,16 @@ func (e *Engine) recoverFromDisk() error {
 	// Restore cold-recovered idempotency keys AFTER replayFromWAL so a key
 	// tombstoned or reused by a newer WAL record is never shadowed or blocked
 	// during WAL replay.
-	return e.restoreColdRecoveredIdems(coldIdems, deletedInWAL)
+	if err := e.restoreColdRecoveredIdems(coldIdems, deletedInWAL); err != nil {
+		return err
+	}
+
+	// Retain cold-flushed LSNs above the shard's current durable WAL LSN (and
+	// recovered cold tombstone generations) so a follower that restarts after
+	// ResetFromColdSnapshot before replaying post-snapshot WAL records never
+	// double-applies non-idempotent mutations already captured in cold blocks.
+	e.retainCatchupColdDedup(e.shardDurableLSN(), coldFlushedLSN, coldRecoveredTombGen)
+	return nil
 }
 
 func (e *Engine) restoreColdRecoveredIdems(coldIdems []coldRecoveredIdem, deletedInWAL map[ulid.ULID]struct{}) error {

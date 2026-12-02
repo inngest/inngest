@@ -4,18 +4,58 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
 // Binary encoding helpers for compact, allocation-light wire codecs.
 
+const maxPooledBinBufCap = 64 << 10
+
+var binBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 512)
+		return &b
+	},
+}
+
+func acquireBinBuf(capHint int) *[]byte {
+	bp := binBufPool.Get().(*[]byte)
+	if cap(*bp) < capHint {
+		*bp = make([]byte, 0, capHint)
+	} else {
+		*bp = (*bp)[:0]
+	}
+	return bp
+}
+
+func releaseBinBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	if cap(*bp) > maxPooledBinBufCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	binBufPool.Put(bp)
+}
+
 type binWriter struct {
 	buf []byte
 }
 
-func newBinWriter(capHint int) *binWriter {
-	return &binWriter{buf: make([]byte, 0, capHint)}
+func newBinWriter(capHint int) binWriter {
+	return binWriter{buf: make([]byte, 0, capHint)}
+}
+
+func newBinWriterInto(dst []byte, capHint int) binWriter {
+	if cap(dst) < capHint {
+		dst = make([]byte, 0, capHint)
+	} else {
+		dst = dst[:0]
+	}
+	return binWriter{buf: dst}
 }
 
 func (w *binWriter) putBool(v bool) {
@@ -70,8 +110,8 @@ type binReader struct {
 	off int
 }
 
-func newBinReader(b []byte) *binReader {
-	return &binReader{b: b}
+func newBinReader(b []byte) binReader {
+	return binReader{b: b}
 }
 
 func (r *binReader) remaining() int {
@@ -147,6 +187,25 @@ func (r *binReader) getBytes() ([]byte, error) {
 	return out, nil
 }
 
+// getBytesView returns a zero-copy subslice referencing the reader's backing
+// buffer. Callers must only use the returned slice transiently (e.g., passing
+// it directly to json.Unmarshal) and must never retain or mutate it.
+func (r *binReader) getBytesView() ([]byte, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(r.remaining()) {
+		return nil, fmt.Errorf("%w: truncated byte slice len=%d rem=%d", ErrInvalidMessage, n, r.remaining())
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := r.b[r.off : r.off+int(n)]
+	r.off += int(n)
+	return out, nil
+}
+
 func (r *binReader) getString() (string, error) {
 	n, err := r.getUint32()
 	if err != nil {
@@ -200,11 +259,15 @@ func (r *binReader) getWALRecord() (wal.Record, error) {
 
 // EncodeReplBatch encodes a ReplBatchMsg to compact binary form.
 func EncodeReplBatch(m ReplBatchMsg) []byte {
+	return encodeReplBatchInto(nil, m)
+}
+
+func encodeReplBatchInto(dst []byte, m ReplBatchMsg) []byte {
 	hint := 40
 	for i := range m.Records {
 		hint += 33 + len(m.Records[i].Payload)
 	}
-	w := newBinWriter(hint)
+	w := newBinWriterInto(dst, hint)
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
 	w.putUint64(m.Term)
@@ -397,13 +460,17 @@ func DecodeFenceResp(b []byte) (FenceRespMsg, error) {
 
 // EncodeCatchupStartReq encodes a CatchupStartReqMsg.
 func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
-	w := newBinWriter(40 + len(m.FollowerID) + len(m.FollowerAddr))
+	w := newBinWriter(65 + len(m.FollowerID) + len(m.FollowerAddr))
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
 	w.putUint64(m.Term)
 	w.putUint64(m.SessionID)
 	w.putString(m.FollowerID)
 	w.putString(m.FollowerAddr)
+	w.putUint64(m.LocalTerm)
+	w.putUint64(m.LocalLSN)
+	w.putUint64(m.LocalPrefixHash)
+	w.putBool(m.NeedsFullSnapshot)
 	return w.buf
 }
 
@@ -430,6 +497,20 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 	if m.FollowerAddr, err = r.getString(); err != nil {
 		return m, err
 	}
+	if r.remaining() > 0 {
+		if m.LocalTerm, err = r.getUint64(); err != nil {
+			return m, err
+		}
+		if m.LocalLSN, err = r.getUint64(); err != nil {
+			return m, err
+		}
+		if m.LocalPrefixHash, err = r.getUint64(); err != nil {
+			return m, err
+		}
+		if m.NeedsFullSnapshot, err = r.getBool(); err != nil {
+			return m, err
+		}
+	}
 	if err := r.checkDone(); err != nil {
 		return m, err
 	}
@@ -438,7 +519,11 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 
 // EncodeCatchupStartResp encodes a CatchupStartRespMsg.
 func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
-	w := newBinWriter(64 + len(m.IdemSnapshot) + len(m.ErrMsg))
+	hint := 72 + len(m.IdemSnapshot) + len(m.ErrMsg)
+	for i := range m.DeltaRecords {
+		hint += 33 + len(m.DeltaRecords[i].Payload)
+	}
+	w := newBinWriter(hint)
 	w.putUint32(m.ShardID)
 	w.putBool(m.OK)
 	w.putUint64(m.SessionID)
@@ -462,6 +547,11 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 	}
 	w.putBytes(m.IdemSnapshot)
 	w.putString(m.ErrMsg)
+	w.putBool(m.DeltaMode)
+	w.putUint32(uint32(len(m.DeltaRecords)))
+	for i := range m.DeltaRecords {
+		w.putWALRecord(m.DeltaRecords[i])
+	}
 	return w.buf
 }
 
@@ -548,6 +638,28 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 	}
 	if m.ErrMsg, err = r.getString(); err != nil {
 		return m, err
+	}
+	if r.remaining() > 0 {
+		if m.DeltaMode, err = r.getBool(); err != nil {
+			return m, err
+		}
+		numDelta, err := r.getUint32()
+		if err != nil {
+			return m, err
+		}
+		if uint64(numDelta) > uint64(r.remaining()/33+1) || numDelta > math.MaxInt32 {
+			return m, fmt.Errorf("%w: implausible delta record count %d", ErrInvalidMessage, numDelta)
+		}
+		if numDelta > 0 {
+			m.DeltaRecords = make([]wal.Record, numDelta)
+			for i := range numDelta {
+				rec, err := r.getWALRecord()
+				if err != nil {
+					return m, err
+				}
+				m.DeltaRecords[i] = rec
+			}
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err

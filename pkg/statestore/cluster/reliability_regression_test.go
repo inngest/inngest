@@ -1,0 +1,1360 @@
+package cluster_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
+)
+
+// TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites verifies that a
+// primary restarting quickly with WALDelay > 0 refuses to open at its stale
+// term, triggers controller re-election onto the healthy in-sync follower (or
+// bumps term when sole replica), and loses zero acknowledged writes.
+func TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites(t *testing.T) {
+	ctx := context.Background()
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+		},
+		rf:           2,
+		numRunShards: 1,
+		walDelay:     5 * time.Second,
+		commitLevel:  cluster.CommitLevelTwo,
+	})
+
+	shardID := gc.coord.Table().RunShardIDs[0]
+	before, _ := gc.coord.Table().Shard(shardID)
+	oldPrimary := before.Primary
+	follower := before.Replicas[1]
+	if follower == oldPrimary {
+		follower = before.Replicas[0]
+	}
+	require.NotEmpty(t, before.PrimaryBootID)
+
+	// Commit writes under WALDelay=5s: replicated to follower's DRAM/WAL buffer
+	// while still un-fsynced on oldPrimary's disk.
+	runIDs := make([]statev2.ID, 0, 5)
+	for i := range 5 {
+		id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
+		_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("quick-restart-%d", i), 128))
+		require.NoError(t, err)
+		runIDs = append(runIDs, id)
+	}
+
+	// Verify writes are staged ahead of durable disk on oldPrimary.
+	_, durLSN, stagedLSN, _ := gc.nodes[oldPrimary].Engine(shardID).WALState()
+	require.Greater(t, stagedLSN, durLSN, "expected buffered writes ahead of DurableLSN under WALDelay=5s")
+
+	// Crash oldPrimary (losing unsynced tail on its disk) and restart it
+	// immediately (within 10ms, well below LeaseTTL and NodeDeadAfter) with a
+	// new BootID.
+	gc.crashNode(oldPrimary, sim.PowerLossDropAll)
+	gc.clk.Advance(10 * time.Millisecond)
+	restarted := gc.restartNode(oldPrimary, oldPrimary+"-boot-2")
+
+	// The restarted node MUST NOT open as primary at the stale term.
+	require.False(t, restarted.Replica(shardID).IsOpen(), "rebooted primary must refuse to open at stale PrimaryBootID/Term")
+
+	// Send reports so controller sees both nodes live and detects PrimaryBootID mismatch.
+	gc.sendAllReports(ctx)
+	require.NoError(t, gc.ctrl.Step(ctx))
+
+	after, _ := gc.coord.Table().Shard(shardID)
+	require.Equal(t, follower, after.Primary, "controller must elect live in-sync follower holding buffered writes")
+	require.Greater(t, after.Term, before.Term)
+	require.Equal(t, gc.coord.Table().Nodes[follower].BootID, after.PrimaryBootID)
+
+	// Wait for new primary to confirm term barrier and open, and verify ALL
+	// previously acknowledged writes are intact.
+	gc.waitAllShardsOpen(5 * time.Second)
+	for _, id := range runIDs {
+		exists, err := gc.client.Exists(ctx, id)
+		require.NoError(t, err)
+		require.True(t, exists, "acknowledged run %s lost after quick primary restart", id.RunID)
+	}
+
+	// Also verify sole-replica reboot bumps term and opens cleanly.
+	tbl := gc.coord.Table()
+	for _, id := range gc.nodeOrder {
+		if id != follower {
+			gc.crashNode(id, sim.PowerLossDropAll)
+		}
+	}
+	// Ensure shard is RF=1 on follower with durable writes, then restart follower alone.
+	cur, _ := gc.coord.Table().Shard(shardID)
+	require.Equal(t, []string{follower}, cur.InSync)
+	require.NoError(t, gc.nodes[follower].Engine(shardID).FlushWAL())
+	termBeforeSoleReboot := cur.Term
+
+	gc.crashNode(follower, sim.PowerLossDropAll)
+	gc.clk.Advance(10 * time.Millisecond)
+	soleRestarted := gc.restartNode(follower, follower+"-boot-sole-2")
+	require.False(t, soleRestarted.Replica(shardID).IsOpen())
+
+	_, _ = soleRestarted.SendReport(ctx)
+	require.NoError(t, gc.ctrl.Step(ctx))
+
+	afterSole, _ := gc.coord.Table().Shard(shardID)
+	require.Equal(t, follower, afterSole.Primary)
+	require.Greater(t, afterSole.Term, termBeforeSoleReboot, "sole rebooted primary must be re-elected in strictly incremented Term")
+	require.Equal(t, follower+"-boot-sole-2", afterSole.PrimaryBootID)
+	_ = tbl
+}
+
+// TestFollowerOverlapVerificationAndPrimaryAckClamping verifies that a follower
+// rejects diverged overlapping batches with NeedCatchup=true, and that a
+// primary Replicator never credits above min(lastSentLSN, ack.AppliedLSN) or
+// accepts mismatched ack terms.
+func TestFollowerOverlapVerificationAndPrimaryAckClamping(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	// 1. Follower rejects diverged overlapping batch records instead of silently skipping.
+	f := cluster.NewFollower(1, nil, clk)
+	rec1 := wal.Record{ShardID: 1, Term: 1, LSN: 1, PrefixHash: 0x1111, Type: wal.RecUpdateMeta}
+	rec2 := wal.Record{ShardID: 1, Term: 1, LSN: 2, PrefixHash: 0x2222, Type: wal.RecUpdateMeta}
+	ack := f.HandleBatch(cluster.ReplBatchMsg{
+		ShardID: 1, Epoch: 1, Term: 1,
+		Records: []wal.Record{rec1, rec2},
+	})
+	require.True(t, ack.OK)
+	require.Equal(t, uint64(2), ack.AppliedLSN)
+
+	// Identical overlapping retry succeeds.
+	ackDup := f.HandleBatch(cluster.ReplBatchMsg{
+		ShardID: 1, Epoch: 1, Term: 1,
+		Records: []wal.Record{rec1, rec2},
+	})
+	require.True(t, ackDup.OK)
+
+	// Diverged overlapping record at LSN 1 (different PrefixHash) must fail with NeedCatchup.
+	diverged1 := wal.Record{ShardID: 1, Term: 1, LSN: 1, PrefixHash: 0xDEAD, Type: wal.RecUpdateMeta}
+	ackDiv1 := f.HandleBatch(cluster.ReplBatchMsg{
+		ShardID: 1, Epoch: 1, Term: 2,
+		Records: []wal.Record{diverged1},
+	})
+	require.False(t, ackDiv1.OK)
+	require.True(t, ackDiv1.NeedCatchup)
+
+	// Diverged overlapping record at appliedLSN (LSN 2, different Term) must fail with NeedCatchup.
+	diverged2 := wal.Record{ShardID: 1, Term: 2, LSN: 2, PrefixHash: 0x2222, Type: wal.RecUpdateMeta}
+	ackDiv2 := f.HandleBatch(cluster.ReplBatchMsg{
+		ShardID: 1, Epoch: 1, Term: 2,
+		Records: []wal.Record{diverged2},
+	})
+	require.False(t, ackDiv2.OK)
+	require.True(t, ackDiv2.NeedCatchup)
+
+	// 2. Primary Replicator clamps credited progress strictly to min(lastSentLSN, ack.AppliedLSN)
+	// and rejects mismatched ack.Term.
+	mt := cluster.NewMemTransport(clk)
+	var mode atomic.Int32 // 0=wrong term, 1=partial apply (lsn 1), 2=inflated ack (lsn 999)
+	mt.Register("peer-1", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		batch, err := cluster.DecodeReplBatch(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		switch mode.Load() {
+		case 0:
+			// Wrong term ack must not credit anything.
+			return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
+				ShardID:    batch.ShardID,
+				Term:       batch.Term + 99,
+				OK:         true,
+				AppliedLSN: batch.Records[len(batch.Records)-1].LSN,
+				DurableLSN: batch.Records[len(batch.Records)-1].LSN,
+			}), nil
+		case 1:
+			// Partial apply: follower only applied LSN 1 even when sent LSN 1..2.
+			return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
+				ShardID:    batch.ShardID,
+				Term:       batch.Term,
+				OK:         true,
+				AppliedLSN: 1,
+				DurableLSN: 1,
+			}), nil
+		default:
+			// Inflated ack: follower claims LSN 999, primary must clamp to lastSentLSN.
+			return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
+				ShardID:    batch.ShardID,
+				Term:       batch.Term,
+				OK:         true,
+				AppliedLSN: 999,
+				DurableLSN: 999,
+			}), nil
+		}
+	})
+
+	tail := cluster.NewTail(0, 0)
+	rep := cluster.NewReplicator(cluster.ReplicatorConfig{
+		ShardID:      1,
+		NodeID:       "primary",
+		Epoch:        1,
+		Term:         2,
+		Replicas:     []string{"primary", "peer-1"},
+		InSync:       []string{"primary", "peer-1"},
+		Clock:        clk,
+		Transport:    mt,
+		Tail:         tail,
+		CommitLevel:  cluster.CommitLevelTwo,
+		RetryBackoff: 5 * time.Millisecond,
+	})
+	defer rep.Stop()
+
+	// Append two records to tail and attempt Replicate under wrong term (mode 0).
+	tail.Append(wal.Record{ShardID: 1, Term: 2, LSN: 1, PrefixHash: 0xA1})
+	repDone := make(chan error, 1)
+	go func() {
+		repDone <- rep.Replicate(ctx, wal.Record{ShardID: 1, Term: 2, LSN: 2, PrefixHash: 0xA2})
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	require.Equal(t, uint64(0), rep.PeerAckedLSN("peer-1"), "wrong-term ack must not credit peer")
+	require.Equal(t, uint64(0), rep.CommittedLSN())
+
+	// Switch to partial apply (mode 1): peer only acks LSN 1, must NOT clamp up to LSN 2!
+	mode.Store(1)
+	clk.Advance(20 * time.Millisecond)
+	waitUntil(t, 2*time.Second, "partial ack credits LSN 1 only", func() bool {
+		return rep.PeerAckedLSN("peer-1") == 1
+	})
+	require.Equal(t, uint64(1), rep.CommittedLSN(), "must not clamp credited LSN up to lastSentLSN=2")
+	select {
+	case err := <-repDone:
+		t.Fatalf("Replicate(LSN=2) returned early with %v despite follower only applying LSN=1", err)
+	default:
+	}
+
+	// Switch to inflated ack (mode 2): must clamp to lastSentLSN (2), not 999!
+	mode.Store(2)
+	clk.Advance(20 * time.Millisecond)
+	require.NoError(t, <-repDone)
+	require.Equal(t, uint64(2), rep.PeerAckedLSN("peer-1"), "credited LSN must clamp to lastSentLSN, not inflated 999")
+	require.Equal(t, uint64(2), rep.CommittedLSN())
+}
+
+// TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch verifies that:
+// 1. SendReport never reopens a deposed primary even when reply.Table == nil.
+// 2. A higher-term ReplBatch arriving at a live primary immediately fences and
+//    deposes it instead of applying into the live primary store.
+// 3. HandleFence latches fencedTerm so ApplyTable never re-promotes at a stale term.
+func TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1 := newTestReplicaNode(t, "node-1", 6101, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n1.close()
+	n2 := newTestReplicaNode(t, "node-2", 6102, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n2.close()
+
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	primary := n1
+	if row.Primary == "node-2" {
+		primary = n2
+	}
+	require.NoError(t, n1.replica.ApplyTable(ctx, tbl))
+	require.NoError(t, n2.replica.ApplyTable(ctx, tbl))
+	grantLease(primary.replica, clk, cluster.DefaultLeaseTTL)
+	require.True(t, primary.replica.IsOpen())
+
+	// 1. Higher-term ReplBatch arriving at a live primary immediately fences & deposes it.
+	respID, respBytes, err := primary.replica.HandleRPC(ctx, cluster.MsgReplBatch, cluster.EncodeReplBatch(cluster.ReplBatchMsg{
+		ShardID: 1,
+		Epoch:   row.Epoch + 1,
+		Term:    row.Term + 1,
+		Records: []wal.Record{{ShardID: 1, Term: row.Term + 1, LSN: 2, Type: wal.RecTermBarrier}},
+	}))
+	require.NoError(t, err)
+	require.Equal(t, cluster.MsgReplAck, respID)
+	ack, err := cluster.DecodeReplAck(respBytes)
+	require.NoError(t, err)
+	require.False(t, ack.OK)
+	require.True(t, ack.NeedCatchup)
+	require.False(t, primary.replica.IsOpen())
+	require.Equal(t, cluster.ModeDeposed, primary.replica.Mode())
+	require.True(t, primary.eng.IsFenced())
+
+	// OnReportAck must NOT reopen a deposed primary.
+	primary.replica.OnReportAck(clk.MonoNow(), cluster.DefaultLeaseTTL, clk.NowMS())
+	require.False(t, primary.replica.IsOpen())
+
+	// 2. HandleFence latches fencedTerm so re-applying the stale table never re-promotes.
+	fenceResp := primary.replica.HandleFence(cluster.FenceReqMsg{
+		ShardID: 1,
+		Term:    row.Term + 2,
+	})
+	require.True(t, fenceResp.OK)
+	require.NoError(t, primary.replica.ApplyTable(ctx, tbl))
+	require.False(t, primary.replica.IsOpen(), "fencedTerm must block re-promotion at stale term")
+
+	// 3. Node.SendReport checks n.currentTable() even when reply.Table == nil.
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+		},
+		rf:           2,
+		numRunShards: 1,
+	})
+	sid := gc.coord.Table().RunShardIDs[0]
+	s0, _ := gc.coord.Table().Shard(sid)
+	oldP := s0.Primary
+	other := s0.Replicas[1]
+	if other == oldP {
+		other = s0.Replicas[0]
+	}
+
+	// Elect other as new primary directly on coordinator; oldP's SendReport sees
+	// the newer table via n.currentTable() even if reply.Table is nil on a
+	// second report.
+	_, err = gc.coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdElectPrimary,
+		ShardID:       sid,
+		ExpectedEpoch: s0.Epoch,
+		NodeID:        other,
+		CandidateTerm: s0.Term,
+	})
+	require.NoError(t, err)
+
+	// SendReport on oldP immediately closes its local primary replica.
+	_, err = gc.nodes[oldP].SendReport(ctx)
+	require.NoError(t, err)
+	require.False(t, gc.nodes[oldP].Replica(sid).IsOpen())
+
+	// Second SendReport where KnownTableVersion == TableVersion (reply.Table == nil)
+	// must keep it closed.
+	reply2, err := gc.nodes[oldP].SendReport(ctx)
+	require.NoError(t, err)
+	require.Nil(t, reply2.Table)
+	require.False(t, gc.nodes[oldP].Replica(sid).IsOpen())
+}
+
+// TestControllerDefaultWiringAndFailClosedWithoutFence verifies Node.ControllerConfig
+// wires FenceFunc + TransferPrepareFunc, and that Controller fails closed when
+// FenceFunc or TransferPrepareFunc is unset.
+func TestControllerDefaultWiringAndFailClosedWithoutFence(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1, err := cluster.NewNode(cluster.NodeConfig{
+		NodeID:         "n1",
+		Addr:           "n1:9000",
+		AZ:             "az-a",
+		BootID:         "b1",
+		WALFS:          sim.NewSimFS(sim.NewRand(7001)),
+		ShardFSFactory: makeSimShardFSFactory(7100),
+		Clock:          clk,
+		Coordinator:    coord,
+		Transport:      mt.Client("n1:9000"),
+	})
+	require.NoError(t, err)
+	defer func() { _ = n1.Close() }()
+
+	// Node.ControllerConfig must automatically populate FenceFunc and TransferPrepareFunc.
+	wired := n1.ControllerConfig(cluster.ControllerConfig{})
+	require.NotNil(t, wired.Clock)
+	require.NotNil(t, wired.FenceFunc)
+	require.NotNil(t, wired.TransferPrepareFunc)
+
+	// Without FenceFunc, controller must fail closed even when primaryUnhealthy is true
+	// until oldPrimary's lease (GrantedUntilMono) actually expires.
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	s, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
+	oldP := s.Primary
+	follower := s.Replicas[1]
+	if follower == oldP {
+		follower = s.Replicas[0]
+	}
+
+	ctrlNoFence := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		SlowPrimaryThresholdUS: 8000,
+		SlowPrimaryDuration:    time.Second,
+	})
+
+	// Report oldP as unhealthy (Open=false) across > 2*LeaseTTL while still renewing lease.
+	for range 4 {
+		_, err = coord.Report(ctx, cluster.NodeReport{
+			NodeID: oldP,
+			BootID: "b1",
+			Shards: map[uint32]cluster.ShardReport{
+				s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 10, Role: "primary", Open: false, LocalApplyP99US: 20_000},
+			},
+		})
+		require.NoError(t, err)
+		_, err = coord.Report(ctx, cluster.NodeReport{
+			NodeID: follower,
+			BootID: "b2",
+			Shards: map[uint32]cluster.ShardReport{
+				s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 10, Role: "follower", Open: false, LocalApplyP99US: 500},
+			},
+		})
+		require.NoError(t, err)
+		clk.Advance(1000 * time.Millisecond)
+		require.NoError(t, ctrlNoFence.Step(ctx))
+	}
+
+	// Because FenceFunc == nil AND oldP's lease was just renewed, fail closed (no election)
+	// and because TransferPrepareFunc == nil, Pass 4 also skips TransferPrimary.
+	cur, _ := coord.Table().Shard(s.ShardID)
+	require.Equal(t, oldP, cur.Primary, "must fail closed without FenceFunc or TransferPrepareFunc while lease is active")
+}
+
+// TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN verifies:
+// 1. Under RF=3 + CommitLevelTwo + WALDelay > 0, election picks the follower
+//    with the highest AppliedLSN even when another follower has higher DurableLSN.
+// 2. Replicator.CanShrinkPeer refuses to eject the sole follower holding
+//    committedLSN while another in-sync follower lags, and flushes primary WAL
+//    when dropping to RF=1.
+func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2"},
+			{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3"},
+		},
+		RF:           3,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	s, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
+	oldP := s.Primary
+	var fA, fB string
+	for _, id := range s.InSync {
+		if id == oldP {
+			continue
+		}
+		if fA == "" {
+			fA = id
+		} else {
+			fB = id
+		}
+	}
+
+	// fA has AppliedLSN=200 (buffered in DRAM under WALDelay>0) with DurableLSN=50.
+	// fB has AppliedLSN=100, DurableLSN=100.
+	// Election MUST choose fA!
+	_, err = coord.Report(ctx, cluster.NodeReport{
+		NodeID: fA,
+		BootID: "b-a",
+		Shards: map[uint32]cluster.ShardReport{
+			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 50, AppliedLSN: 200},
+		},
+	})
+	require.NoError(t, err)
+	_, err = coord.Report(ctx, cluster.NodeReport{
+		NodeID: fB,
+		BootID: "b-b",
+		Shards: map[uint32]cluster.ShardReport{
+			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 100, AppliedLSN: 100},
+		},
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+	require.NoError(t, ctrl.Step(ctx))
+
+	elected, _ := coord.Table().Shard(s.ShardID)
+	require.Equal(t, fA, elected.Primary, "must elect follower with highest AppliedLSN even if another has higher DurableLSN")
+
+	// 2. Replicator.CanShrinkPeer protects the sole follower holding committedLSN.
+	mt := cluster.NewMemTransport(clk)
+	var blockF2 atomic.Bool
+	blockF2.Store(true)
+	mt.Register("f1", func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
+		b, _ := cluster.DecodeReplBatch(payload)
+		last := b.Records[len(b.Records)-1].LSN
+		return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
+			ShardID: b.ShardID, Term: b.Term, OK: true, AppliedLSN: last, DurableLSN: last,
+		}), nil
+	})
+	mt.Register("f2", func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
+		if blockF2.Load() {
+			return 0, nil, cluster.ErrPeerUnavailable
+		}
+		b, _ := cluster.DecodeReplBatch(payload)
+		last := b.Records[len(b.Records)-1].LSN
+		return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
+			ShardID: b.ShardID, Term: b.Term, OK: true, AppliedLSN: last, DurableLSN: last,
+		}), nil
+	})
+
+	var flushedWAL atomic.Bool
+	var primaryDur atomic.Uint64
+	tail := cluster.NewTail(0, 0)
+	rep := cluster.NewReplicator(cluster.ReplicatorConfig{
+		ShardID:     1,
+		NodeID:      "p",
+		Epoch:       1,
+		Term:        1,
+		Replicas:    []string{"p", "f1", "f2"},
+		InSync:      []string{"p", "f1", "f2"},
+		Clock:       clk,
+		Transport:   mt,
+		Tail:        tail,
+		CommitLevel: cluster.CommitLevelTwo,
+		FlushPrimaryWAL: func() (uint64, error) {
+			flushedWAL.Store(true)
+			return primaryDur.Load(), nil
+		},
+	})
+	defer rep.Stop()
+
+	// Write commits via f1 while f2 lags at LSN 0.
+	require.NoError(t, rep.Replicate(ctx, wal.Record{ShardID: 1, Term: 1, LSN: 1, PrefixHash: 0x1}))
+	require.Equal(t, uint64(1), rep.CommittedLSN())
+	require.Equal(t, uint64(1), rep.PeerAckedLSN("f1"))
+	require.Equal(t, uint64(0), rep.PeerAckedLSN("f2"))
+
+	// Shrinking f1 MUST be forbidden (f2 lags behind committedLSN=1), whereas
+	// shrinking lagging f2 is allowed because f1 covers committedLSN=1.
+	require.False(t, rep.CanShrinkPeer("f1"), "must not shrink sole follower holding committedLSN while f2 lags")
+	require.True(t, rep.CanShrinkPeer("f2"), "shrinking lagging f2 is safe because f1 covers committedLSN")
+
+	// Shrink f2 out of InSync (leaving only f1). Dropping to RF=1 by shrinking
+	// f1 requires primary WAL flush durable >= committedLSN.
+	rep.UpdateMembers(2, 1, []string{"p", "f1", "f2"}, []string{"p", "f1"})
+	primaryDur.Store(0)
+	require.False(t, rep.CanShrinkPeer("f1"), "dropping to RF=1 must fail if primary WAL is not durable up to committedLSN")
+	require.True(t, flushedWAL.Load())
+
+	primaryDur.Store(1)
+	require.True(t, rep.CanShrinkPeer("f1"), "dropping to RF=1 succeeds once primary WAL is flushed durable up to committedLSN")
+}
+
+// TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup verifies that two
+// RF=3 followers catching up concurrently from the same primary obtain distinct
+// session IDs, both complete with exact state parity and zero leaked pins, and
+// a mid-install catchup error invokes AbortSnapshotInstall cleanly.
+func TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1 := newTestReplicaNode(t, "node-1", 8101, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n1.close()
+	n2 := newTestReplicaNode(t, "node-2", 8102, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n2.close()
+	n3 := newTestReplicaNode(t, "node-3", 8103, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n3.close()
+
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+			{ID: "node-3", Addr: n3.addr, AZ: "az-c", BootID: "b3"},
+		},
+		RF:           3,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	nodes := map[string]*testReplicaNode{"node-1": n1, "node-2": n2, "node-3": n3}
+	primary := nodes[row.Primary]
+	var f1, f2 *testReplicaNode
+	for _, n := range []*testReplicaNode{n1, n2, n3} {
+		if n.id == row.Primary {
+			continue
+		}
+		if f1 == nil {
+			f1 = n
+		} else {
+			f2 = n
+		}
+	}
+
+	// Shrink to RF=1 on primary so both f1 and f2 are out-of-sync and must catch up.
+	tbl1, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: row.Epoch, NodeID: f1.id,
+	})
+	require.NoError(t, err)
+	row1, _ := tbl1.Shard(1)
+	tbl2, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: row1.Epoch, NodeID: f2.id,
+	})
+	require.NoError(t, err)
+	require.NoError(t, primary.replica.ApplyTable(ctx, tbl2))
+	require.NoError(t, f1.replica.ApplyTable(ctx, tbl2))
+	require.NoError(t, f2.replica.ApplyTable(ctx, tbl2))
+
+	// Populate runs and flush some to cold blocks on primary.
+	ids := make([]statev2.ID, 0, 10)
+	for i := range 10 {
+		id := makeClusterRunID(3000 + uint64(i))
+		_, err := primary.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("conc-%d", i)))
+		require.NoError(t, err)
+		_, err = primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	for i := range 5 {
+		require.NoError(t, primary.eng.FlushRun(ids[i].RunID))
+	}
+
+	// Run BOTH followers' catchups concurrently from the same primary!
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errs[0] = f1.replica.RunCatchup(ctx, primary.addr, sim.NewSimFS(sim.NewRand(8201)))
+	}()
+	go func() {
+		defer wg.Done()
+		errs[1] = f2.replica.RunCatchup(ctx, primary.addr, sim.NewSimFS(sim.NewRand(8202)))
+	}()
+	wg.Wait()
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	require.Equal(t, 0, primary.replica.ActiveCatchupSessions(), "no pinned catchup sessions may leak")
+
+	// Both followers must hold every run.
+	for _, id := range ids {
+		ok1, err := f1.eng.Exists(ctx, id)
+		require.NoError(t, err)
+		require.True(t, ok1)
+		ok2, err := f2.eng.Exists(ctx, id)
+		require.NoError(t, err)
+		require.True(t, ok2)
+	}
+
+	// Verify mid-install chunk failure aborts cleanly (resuming engine maintenance via AbortSnapshotInstall).
+	mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
+		if msgID == cluster.MsgCatchupBlockChunkReq {
+			return errors.New("injected chunk failure")
+		}
+		return nil
+	})
+	errFail := f1.replica.RunFullCatchup(ctx, primary.addr, sim.NewSimFS(sim.NewRand(8203)))
+	require.Error(t, errFail)
+	mt.SetDropHook(nil)
+	require.Equal(t, 0, primary.replica.ActiveCatchupSessions())
+
+	// Subsequent catchup on f1 succeeds cleanly (engine was NOT wedged in snapshotInstalling).
+	require.NoError(t, f1.replica.RunFullCatchup(ctx, primary.addr, sim.NewSimFS(sim.NewRand(8204))))
+}
+
+// TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints verifies that
+// Node.ReclaimSharedWAL advances WAL checkpoints across both RunShard engines
+// and IdemStore shards and actually reclaims sealed WAL segments.
+func TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+		},
+		rf:              2,
+		numRunShards:    1,
+		numIdemShards:   1,
+		walSegmentBytes: 4 << 10, // Small 4 KiB segments so writes quickly seal multiple segments.
+		walDelay:        0,
+		disableLZ4WAL:   true,
+	})
+
+	// Create and flush runs + claim idempotency keys across multiple WAL segments.
+	runIDs := make([]statev2.ID, 0, 12)
+	for i := range 12 {
+		id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
+		_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("reclaim-key-%d", i), 2048))
+		require.NoError(t, err)
+		runIDs = append(runIDs, id)
+	}
+
+	runShardID := gc.coord.Table().RunShardIDs[0]
+	for _, node := range gc.nodes {
+		eng := node.Engine(runShardID)
+		if eng != nil {
+			for _, id := range runIDs {
+				_ = eng.FlushRun(id.RunID)
+			}
+		}
+	}
+
+	// Advance clock past idempotency TTL (24h) so IdemStore entries expire and
+	// release their WAL checkpoints too.
+	gc.clk.Advance(25 * time.Hour)
+	gc.sendAllReports(ctx)
+
+	// Confirm sealed segments exist before reclamation, then call ReclaimSharedWAL.
+	totalReclaimed := 0
+	for _, node := range gc.nodes {
+		beforeSealed := node.WALCoordinator().WAL().Stats().SealedSegments
+		require.Greater(t, beforeSealed, 0, "expected sealed WAL segments before reclaim on %s", node.ID())
+		reclaimed, err := node.ReclaimSharedWAL()
+		require.NoError(t, err)
+		totalReclaimed += reclaimed
+	}
+	require.Greater(t, totalReclaimed, 0, "ReclaimSharedWAL must reclaim obsolete sealed WAL segments across run and idem shards")
+}
+
+// TestAutoSyncWALEnabledBeforeRF1Commit verifies that when a multi-RF shard
+// with WALDelay > 0 shrinks to RF=1, synchronous WAL mode and a WAL flush occur
+// BEFORE waiting RF=1 writes commit in memory.
+func TestAutoSyncWALEnabledBeforeRF1Commit(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1 := newTestReplicaNode(t, "node-1", 8301, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 5 * time.Second})
+	defer n1.close()
+	n2 := newTestReplicaNode(t, "node-2", 8302, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 5 * time.Second})
+	defer n2.close()
+
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	primary := n1
+	follower := n2
+	if row.Primary == "node-2" {
+		primary = n2
+		follower = n1
+	}
+	require.NoError(t, follower.replica.ApplyTable(ctx, tbl))
+	require.NoError(t, primary.replica.ApplyTable(ctx, tbl))
+
+	// Partition follower so a write stages in primary's buffered WAL (not yet
+	// fsynced under WALDelay=5s) and blocks waiting for commit.
+	mt.Partition(primary.addr, follower.addr)
+	id := makeClusterRunID(4444)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := primary.eng.Create(ctx, makeClusterCreateState(id, "rf1-order"))
+		writeDone <- err
+	}()
+
+	waitUntil(t, 2*time.Second, "write staged ahead of durableLSN", func() bool {
+		_, dur, staged, _ := primary.eng.WALState()
+		return staged > dur
+	})
+
+	// Shrink follower out of InSync -> RF=1.
+	curRow, _ := coord.Table().Shard(1)
+	tblRF1, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: curRow.Epoch, NodeID: follower.id,
+	})
+	require.NoError(t, err)
+	require.NoError(t, primary.replica.ApplyTable(ctx, tblRF1))
+
+	// The waiting write must now commit ONLY AFTER Auto-Sync-WAL is active and
+	// the WAL is durable on disk without advancing SimClock by WALDelay=5s!
+	require.NoError(t, <-writeDone)
+	require.True(t, primary.walCoord.IsAutoSync(1), "Auto-Sync-WAL must be active on RF=1")
+	_, dur, staged, _ := primary.eng.WALState()
+	require.GreaterOrEqual(t, dur, staged, "RF=1 committed write must already be durable on disk")
+}
+
+// TestNodeOptionsAndRemoteCoordinatorNonVoter verifies NewNodeWithOptions
+// validation and functional options, and that a non-voter storage node wired
+// with RemoteCoordinator watches table updates and joins a 3-voter cluster
+// without embedding a local Raft member.
+func TestNodeOptionsAndRemoteCoordinatorNonVoter(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Validate invalid RF is rejected by NewNodeWithOptions.
+	_, err := cluster.NewNodeWithOptions("bad", "bad:9000",
+		cluster.WithRF(4),
+		cluster.WithDataDir(t.TempDir()),
+	)
+	require.Error(t, err)
+
+	// Start a 3-node cluster backed by a shared coordinator.
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	mt := cluster.NewMemTransport(clk)
+	coord := cluster.NewMemCoordinatorWithConfig(cluster.MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "v1",
+		LeaderAddr: "v1:9000",
+	})
+	defer func() { _ = coord.Close() }()
+
+	voters := []string{"v1", "v2", "v3"}
+	voterNodes := make([]*cluster.Node, 0, 3)
+	initRows := make([]cluster.NodeRow, 0, 3)
+	seeds := make([]string, 0, 3)
+	for i, id := range voters {
+		addr := id + ":9000"
+		seeds = append(seeds, addr)
+		initRows = append(initRows, cluster.NodeRow{
+			ID:     id,
+			Addr:   addr,
+			AZ:     fmt.Sprintf("az-%d", i+1),
+			BootID: id + "-boot-1",
+			Voter:  true,
+		})
+		node, err := cluster.NewNodeWithOptions(id, addr,
+			cluster.WithRF(2),
+			cluster.WithDataDir(t.TempDir()),
+			cluster.WithWALDelay(0),
+			cluster.WithLZ4WAL(true),
+			cluster.WithWireLZ4Threshold(4096),
+			cluster.WithAZ(fmt.Sprintf("az-%d", i+1)),
+			cluster.WithBootID(id+"-boot-1"),
+			cluster.WithVoter(true),
+			cluster.WithClock(clk),
+			cluster.WithCoordinator(coord),
+			cluster.WithTransport(mt.Client(addr)),
+			cluster.WithCommitLevel(cluster.CommitLevelTwo),
+			cluster.WithEngineOptions(engine.WithMaxRuns(128)),
+		)
+		require.NoError(t, err)
+		mt.Register(addr, node.HandleRPC)
+		voterNodes = append(voterNodes, node)
+	}
+	defer func() {
+		for _, n := range voterNodes {
+			_ = n.Close()
+		}
+	}()
+
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        initRows,
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	for _, n := range voterNodes {
+		require.NoError(t, n.Start(ctx))
+	}
+
+	// Create a 4th non-voter storage node using RemoteCoordinator (no local Raft/MemCoordinator!).
+	rc, err := cluster.NewRemoteCoordinator(cluster.RemoteCoordinatorConfig{
+		Transport:    mt.Client("nv4:9000"),
+		Seeds:        seeds,
+		Clock:        clk,
+		WatchTimeout: 500 * time.Millisecond,
+		RetryBackoff: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+	require.False(t, rc.IsLeader())
+
+	nv4, err := cluster.NewNodeWithOptions("nv4", "nv4:9000",
+		cluster.WithRF(2),
+		cluster.WithDataDir(t.TempDir()),
+		cluster.WithAZ("az-1"),
+		cluster.WithBootID("nv4-boot-1"),
+		cluster.WithVoter(false),
+		cluster.WithClock(clk),
+		cluster.WithCoordinator(rc),
+		cluster.WithTransport(mt.Client("nv4:9000")),
+	)
+	require.NoError(t, err)
+	defer func() { _ = nv4.Close() }()
+	mt.Register("nv4:9000", nv4.HandleRPC)
+	require.NoError(t, nv4.Start(ctx))
+
+	// Non-voter should register itself via RemoteCoordinator.Propose.
+	waitUntil(t, 3*time.Second, "nv4 registered in routing table", func() bool {
+		row, ok := coord.Table().Node("nv4")
+		return ok && !row.Voter && row.BootID == "nv4-boot-1"
+	})
+
+	// Add nv4 as a replica for shard 1; nv4 must observe the table update via
+	// RemoteCoordinator.Watch (MsgWatchTableReq) and mount the shard!
+	s1, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdAddReplica,
+		ShardID:       s1.ShardID,
+		ExpectedEpoch: s1.Epoch,
+		NodeID:        "nv4",
+	})
+	require.NoError(t, err)
+
+	waitUntil(t, 3*time.Second, "nv4 mounts shard via RemoteCoordinator.Watch", func() bool {
+		return nv4.Replica(s1.ShardID) != nil
+	})
+}
+
+// TestRealTelemetryAndDiskSpaceInReports verifies that Node.SendReport and
+// Replica.BuildReport populate real non-zero DiskFreeBytes, DiskTotalBytes,
+// LocalApplyP99US, and DiskReadP99US.
+func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+	mt := cluster.NewMemTransport(clk)
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	dir := t.TempDir()
+	n1, err := cluster.NewNodeWithOptions("n1", "n1:9000",
+		cluster.WithDataDir(dir),
+		cluster.WithAZ("az-a"),
+		cluster.WithBootID("b1"),
+		cluster.WithClock(clk),
+		cluster.WithCoordinator(coord),
+		cluster.WithTransport(mt.Client("n1:9000")),
+		cluster.WithCommitLevel(cluster.CommitLevelPrimary),
+	)
+	require.NoError(t, err)
+	defer func() { _ = n1.Close() }()
+	mt.Register("n1:9000", n1.HandleRPC)
+
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        []cluster.NodeRow{{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"}},
+		RF:           1,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n1.Start(ctx))
+
+	sid := coord.Table().RunShardIDs[0]
+	eng := n1.Engine(sid)
+	require.NotNil(t, eng)
+
+	// Perform mutations + cold flush + cold read so both LocalApplyP99US and
+	// DiskReadP99US record real non-zero durations.
+	id := makeClusterRunID(9001)
+	_, err = eng.Create(ctx, makeClusterCreateState(id, "tel-1"))
+	require.NoError(t, err)
+	for i := range 20 {
+		_, err = eng.SaveStep(ctx, id, fmt.Sprintf("step-%d", i), make([]byte, 4096))
+		require.NoError(t, err)
+	}
+	require.NoError(t, eng.FlushRun(id.RunID))
+	for range 10 {
+		_, err = eng.LoadSteps(ctx, id)
+		require.NoError(t, err)
+	}
+
+	_, err = n1.SendReport(ctx)
+	require.NoError(t, err)
+
+	reps := coord.LatestReports()
+	st, ok := reps["n1"]
+	require.True(t, ok)
+	require.Greater(t, st.Report.DiskTotalBytes, uint64(0), "DiskTotalBytes must be populated on unix")
+	require.Greater(t, st.Report.DiskFreeBytes, uint64(0), "DiskFreeBytes must be populated on unix")
+	sr, hasSR := st.Report.Shards[sid]
+	require.True(t, hasSR)
+	require.Greater(t, sr.AppliedLSN, uint64(0))
+	require.Greater(t, sr.LocalApplyP99US, uint64(0), "LocalApplyP99US must reflect engine telemetry")
+	require.Greater(t, sr.DiskReadP99US, uint64(0), "DiskReadP99US must reflect cold disk read telemetry")
+}
+
+// TestIdemStoreFailClosedAndClientNonIdempotentNoRetry verifies:
+// 1. IdemStore.finishWAL fails closed when fenced or commitTracking is enabled
+//    without a replication hook.
+// 2. Client.Create Step 2 (MsgCreateRun) and Client.MoveShard do NOT retry on
+//    post-send transport errors (including ErrPeerUnavailable).
+func TestIdemStoreFailClosedAndClientNonIdempotentNoRetry(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	// 1. IdemStore fail-closed finishWAL when commitTracking is enabled without hook.
+	wfs := sim.NewSimFS(sim.NewRand(9101))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	idem, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  1,
+		Clock:    clk,
+		WALCoord: wc,
+	})
+	require.NoError(t, err)
+	defer func() { _ = idem.Close() }()
+
+	idem.EnableCommitTracking(true)
+	idem.Unfence(1)
+	_, _, claimErr := idem.Claim(ctx, "acct-1", "key-1", ulid.Make(), time.Hour)
+	require.ErrorIs(t, claimErr, engine.ErrFenced, "IdemStore.finishWAL must fail closed when commitTracking is enabled without hook")
+
+	// 2. Client.Create Step 2 and Client.MoveShard must NOT retry after send on
+	//    post-send transport error / ErrPeerUnavailable.
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+			{ID: "n3", AZ: "az-c"},
+		},
+		rf:            2,
+		numRunShards:  1,
+		numIdemShards: 1,
+	})
+
+	var createCalls atomic.Int32
+	gc.mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
+		if msgID == cluster.MsgCreateRun {
+			createCalls.Add(1)
+			return cluster.ErrPeerUnavailable
+		}
+		return nil
+	})
+	id := gateRunID(uint64(gc.clk.NowMS()), 777)
+	_, createErr := gc.client.Create(ctx, gateCreateState(id, "no-retry-create", 64))
+	require.ErrorIs(t, createErr, cluster.ErrPeerUnavailable)
+	require.Equal(t, int32(1), createCalls.Load(), "Client.Create Step 2 must not retry on ErrPeerUnavailable after send")
+
+	moveClient, err := cluster.NewClient(cluster.ClientConfig{
+		Transport:    gc.mt.Client("move-client"),
+		Seeds:        []string{gc.nodeSpecs["n1"].Addr, gc.nodeSpecs["n2"].Addr, gc.nodeSpecs["n3"].Addr},
+		Clock:        gc.clk,
+		MaxRetries:   5,
+		RetryBackoff: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	var moveCalls atomic.Int32
+	gc.mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
+		if msgID == cluster.MsgAdminMoveShard {
+			moveCalls.Add(1)
+			return errors.New("connection reset after send")
+		}
+		return nil
+	})
+	sid := gc.coord.Table().RunShardIDs[0]
+	row, _ := gc.coord.Table().Shard(sid)
+	var target string
+	for _, n := range gc.nodeOrder {
+		if !slices.Contains(row.Replicas, n) {
+			target = n
+			break
+		}
+	}
+	moveErr := moveClient.MoveShard(ctx, sid, row.Replicas[0], target)
+	require.Error(t, moveErr)
+	require.Equal(t, int32(1), moveCalls.Load(), "Client.MoveShard must not retry on ambiguous transport error after send")
+	gc.mt.SetDropHook(nil)
+}
+
+func TestStaleReconcileAndApplyTableNeverRegressReplica(t *testing.T) {
+	ctx := context.Background()
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+			{ID: "n3", AZ: "az-c"},
+		},
+		rf:            2,
+		numRunShards:  1,
+		numIdemShards: 0,
+	})
+
+	staleTbl := gc.coord.Table()
+	sid := staleTbl.RunShardIDs[0]
+	staleRow, ok := staleTbl.Shard(sid)
+	require.True(t, ok)
+	require.Len(t, staleRow.InSync, 2)
+
+	var followerID, spareID string
+	for _, id := range staleRow.InSync {
+		if id != staleRow.Primary {
+			followerID = id
+			break
+		}
+	}
+	for _, id := range gc.nodeOrder {
+		if !slices.Contains(staleRow.Replicas, id) {
+			spareID = id
+			break
+		}
+	}
+	require.NotEmpty(t, followerID)
+	require.NotEmpty(t, spareID)
+
+	// Partition both non-primary nodes from the primary so neither catches up
+	// and re-expands InSync while we assert RF=1 Auto-Sync-WAL stability.
+	gc.mt.Partition(gc.nodeSpecs[staleRow.Primary].Addr, gc.nodeSpecs[followerID].Addr)
+	gc.mt.Partition(gc.nodeSpecs[staleRow.Primary].Addr, gc.nodeSpecs[spareID].Addr)
+
+	// Advance Table.Version and ShardRow.Epoch by shrinking the follower out of
+	// InSync (entering RF=1 Auto-Sync-WAL) and adding a spare replica.
+	afterShrink, err := gc.coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdShrinkInSync,
+		ShardID:       sid,
+		ExpectedEpoch: staleRow.Epoch,
+		NodeID:        followerID,
+	})
+	require.NoError(t, err)
+	shrunkRow, _ := afterShrink.Shard(sid)
+	afterAdd, err := gc.coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdAddReplica,
+		ShardID:       sid,
+		ExpectedEpoch: shrunkRow.Epoch,
+		NodeID:        spareID,
+	})
+	require.NoError(t, err)
+	latestRow, _ := afterAdd.Shard(sid)
+	require.Greater(t, latestRow.Epoch, staleRow.Epoch)
+
+	primaryNode := gc.nodes[latestRow.Primary]
+	spareNode := gc.nodes[spareID]
+	waitUntil(t, 3*time.Second, "primary and spare reconcile latest table", func() bool {
+		pRep := primaryNode.Replica(sid)
+		sRep := spareNode.Replica(sid)
+		return pRep != nil && pRep.BuildReport().Epoch >= latestRow.Epoch &&
+			sRep != nil && sRep.BuildReport().Epoch >= latestRow.Epoch
+	})
+
+	primaryRep := primaryNode.Replica(sid)
+	spareRep := spareNode.Replica(sid)
+	require.True(t, primaryNode.WALCoordinator().IsAutoSync(sid), "primary should be in RF=1 auto-sync mode")
+
+	// Deliver the older pre-shrink/pre-add table out of order to both Replica.ApplyTable
+	// and Node.ReconcileTable; neither may regress Epoch, RF=1 Auto-Sync-WAL, or stop the spare.
+	require.NoError(t, primaryRep.ApplyTable(ctx, staleTbl))
+	require.NoError(t, primaryNode.ReconcileTable(ctx, staleTbl))
+	require.NoError(t, spareRep.ApplyTable(ctx, staleTbl))
+	require.NoError(t, spareNode.ReconcileTable(ctx, staleTbl))
+
+	require.Equal(t, latestRow.Epoch, primaryRep.BuildReport().Epoch, "stale table must not regress primary Epoch")
+	require.True(t, primaryRep.IsOpen(), "stale table must not close healthy primary")
+	require.True(t, primaryNode.WALCoordinator().IsAutoSync(sid), "stale table must not disable RF=1 auto-sync")
+	require.NotEqual(t, cluster.ModeStopped, spareRep.Mode(), "stale pre-AddReplica table must not stop newly mounted replica")
+	require.Equal(t, latestRow.Epoch, spareRep.BuildReport().Epoch, "stale table must not regress spare Epoch")
+}
+
+// TestPostTermBarrierPrimaryCrashAndRebootRecoversShard verifies that
+// CmdConfirmTermBarrier never advances MinCommittedTerm until RecTermBarrier is
+// durably replicated across InSync, so crashing and rebooting the newly
+// promoted primary immediately after barrier confirmation (even under delayed
+// WAL flushing) never strands the shard with only older-term InSync members.
+func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
+	runCase := func(t *testing.T, dualCrash bool) {
+		ctx := context.Background()
+		gc := newGateCluster(t, gateClusterOpts{
+			nodes: []gateNodeSpec{
+				{ID: "node-A", AZ: "az-a"},
+				{ID: "node-B", AZ: "az-b"},
+			},
+			rf:            2,
+			numRunShards:  1,
+			numIdemShards: 0,
+			walDelay:      2 * time.Millisecond,
+		})
+		sid := gc.coord.Table().RunShardIDs[0]
+		sr0, ok := gc.coord.Table().Shard(sid)
+		require.True(t, ok)
+		oldP := sr0.Primary
+		newP := "node-B"
+		if oldP == newP {
+			newP = "node-A"
+		}
+
+		// Write committed runs in Term 1.
+		ids := make([]statev2.ID, 4)
+		for i := range ids {
+			id := gateRunID(uint64(gc.clk.NowMS()), uint64(500+i))
+			_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("barrier-run-%d", i), 0))
+			require.NoError(t, err)
+			_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
+			require.NoError(t, err)
+			ids[i] = id
+		}
+
+		// Planned leadership transfer oldP -> newP keeping both in InSync.
+		_, err := gc.nodes[oldP].Replica(sid).PrepareTransfer(ctx, sr0.Term)
+		require.NoError(t, err)
+		_, err = gc.coord.Propose(ctx, cluster.Command{
+			Type:          cluster.CmdTransferPrimary,
+			ShardID:       sid,
+			ExpectedEpoch: sr0.Epoch,
+			FromNode:      oldP,
+			ToNode:        newP,
+		})
+		require.NoError(t, err)
+
+		// Wait until newP confirms Term 2 barrier (MinCommittedTerm == 2).
+		waitUntil(t, 5*time.Second, "newP confirms term 2 barrier", func() bool {
+			gc.clk.Advance(5 * time.Millisecond)
+			sr, _ := gc.coord.Table().Shard(sid)
+			rep := gc.nodes[newP].Replica(sid)
+			return sr.Primary == newP && sr.Term == 2 && sr.MinCommittedTerm == 2 && rep != nil && rep.IsOpen()
+		})
+
+		// Verify oldP already holds Term 2 durably on disk right after confirm.
+		oldTerm, _, _, _ := gc.nodes[oldP].Engine(sid).WALState()
+		require.GreaterOrEqual(t, oldTerm, uint64(2), "surviving in-sync follower must hold durable RecTermBarrier(2) before confirm")
+
+		// Crash newP immediately after barrier confirmation (and optionally oldP too).
+		gc.crashNode(newP, sim.PowerLossDropAll)
+		if dualCrash {
+			gc.crashNode(oldP, sim.PowerLossDropAll)
+		}
+
+		// Reboot newP FIRST with a new BootID: applyRegisterNode ejects newP
+		// from the 2-member InSync set, leaving InSync = [oldP].
+		newP2 := gc.restartNode(newP, "boot-newP-2")
+		_, err = newP2.SendReport(ctx)
+		require.NoError(t, err)
+
+		srAfterReg, ok := gc.coord.Table().Shard(sid)
+		require.True(t, ok)
+		require.Equal(t, []string{oldP}, srAfterReg.InSync)
+		require.Equal(t, uint64(2), srAfterReg.MinCommittedTerm)
+
+		if dualCrash {
+			oldP2 := gc.restartNode(oldP, "boot-oldP-2")
+			_, err = oldP2.SendReport(ctx)
+			require.NoError(t, err)
+		} else {
+			_, err = gc.nodes[oldP].SendReport(ctx)
+			require.NoError(t, err)
+		}
+
+		// Expire leases and step controller -> oldP MUST be electable at Term >= 3!
+		gc.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 50*time.Millisecond)
+		gc.sendAllReports(ctx)
+		require.NoError(t, gc.ctrl.Step(ctx))
+
+		waitUntil(t, 5*time.Second, "oldP elected and open after post-barrier primary crash", func() bool {
+			gc.clk.Advance(5 * time.Millisecond)
+			sr, _ := gc.coord.Table().Shard(sid)
+			rep := gc.nodes[oldP].Replica(sid)
+			return sr.Primary == oldP && sr.Term >= 3 && sr.MinCommittedTerm >= 3 && rep != nil && rep.IsOpen()
+		})
+		gc.sendAllReports(ctx)
+		_, err = gc.client.RefreshTable(ctx)
+		require.NoError(t, err)
+
+		// Every acknowledged write must remain readable after recovery.
+		for i, id := range ids {
+			steps, err := gc.client.LoadSteps(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf(`{"v":%d}`, i), string(steps["s1"]))
+		}
+	}
+
+	t.Run("SinglePrimaryCrashAfterBarrier", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("DualCrashAfterBarrierWithTWAL", func(t *testing.T) {
+		runCase(t, true)
+	})
+}
+
+// TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync verifies
+// that when an AZ failure kills the shard primary and triggers a Raft leader
+// change whose grace window expires before the surviving follower's first
+// report arrives, Controller.Step never shrinks that surviving follower out of
+// InSync while the primary itself is dead/unreported.
+func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testing.T) {
+	ctx := context.Background()
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "node-A", AZ: "az-a"},
+			{ID: "node-B", AZ: "az-b"},
+		},
+		rf:            2,
+		numRunShards:  1,
+		numIdemShards: 0,
+		walDelay:      0,
+	})
+	sid := gc.coord.Table().RunShardIDs[0]
+	sr0, ok := gc.coord.Table().Shard(sid)
+	require.True(t, ok)
+	deadPrimary := sr0.Primary
+	survivingFollower := "node-B"
+	if deadPrimary == survivingFollower {
+		survivingFollower = "node-A"
+	}
+
+	// Write acknowledged runs before the AZ failure.
+	id := gateRunID(uint64(gc.clk.NowMS()), 777)
+	_, err := gc.client.Create(ctx, gateCreateState(id, "az-fail-run", 0))
+	require.NoError(t, err)
+	_, err = gc.client.SaveStep(ctx, id, "s1", []byte(`"survived-az"`))
+	require.NoError(t, err)
+
+	// AZ failure kills deadPrimary; simultaneously Raft leadership turns over,
+	// clearing volatile reports and starting a fresh leadership grace window.
+	gc.crashNode(deadPrimary, sim.PowerLossDropAll)
+	gc.coord.SetLeader(false)
+	gc.coord.SetLeader(true)
+
+	// Advance clock well past the grace window AND NodeDeadAfter BEFORE
+	// survivingFollower sends its first report to the new Raft leader, stepping
+	// Controller repeatedly.
+	for range 12 {
+		gc.clk.Advance(300 * time.Millisecond)
+		require.NoError(t, gc.ctrl.Step(ctx))
+	}
+
+	// survivingFollower MUST still be in InSync (not shrunk out while primary is dead).
+	srMid, ok := gc.coord.Table().Shard(sid)
+	require.True(t, ok)
+	require.Contains(t, srMid.InSync, survivingFollower, "controller must never shrink surviving follower while primary is dead/unreported")
+
+	// Now survivingFollower's first report arrives at the new Raft leader ->
+	// Controller must immediately elect survivingFollower and serve all writes.
+	_, err = gc.nodes[survivingFollower].SendReport(ctx)
+	require.NoError(t, err)
+	require.NoError(t, gc.ctrl.Step(ctx))
+
+	waitUntil(t, 5*time.Second, "survivingFollower elected after delayed first report", func() bool {
+		gc.clk.Advance(5 * time.Millisecond)
+		sr, _ := gc.coord.Table().Shard(sid)
+		rep := gc.nodes[survivingFollower].Replica(sid)
+		return sr.Primary == survivingFollower && sr.Term >= 2 && rep != nil && rep.IsOpen()
+	})
+	_, err = gc.nodes[survivingFollower].SendReport(ctx)
+	require.NoError(t, err)
+	_, err = gc.client.RefreshTable(ctx)
+	require.NoError(t, err)
+
+	steps, err := gc.client.LoadSteps(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, `"survived-az"`, string(steps["s1"]))
+}

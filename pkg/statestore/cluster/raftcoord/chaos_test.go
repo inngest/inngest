@@ -625,6 +625,60 @@ func (cc *chaosCluster) waitStableLeader() *chaosNode {
 	return leader
 }
 
+func (cc *chaosCluster) proposeInit(ctx context.Context, cmd cluster.Command) *cluster.Table {
+	cc.t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		leader := cc.waitLeader(nil)
+		cc.recordVoterCount(leader)
+		if tbl := leader.coord.Table(); tbl != nil && tbl.Version >= 1 {
+			return tbl
+		}
+		propCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		tbl, err := leader.coord.Propose(propCtx, cmd)
+		cancel()
+		if err == nil {
+			return tbl
+		}
+		if errors.Is(err, cluster.ErrAlreadyExists) {
+			if tbl := leader.coord.Table(); tbl != nil && tbl.Version >= 1 {
+				return tbl
+			}
+		}
+		retryable := errors.Is(err, cluster.ErrNotLeader) ||
+			errors.Is(err, context.DeadlineExceeded)
+		require.True(cc.t, retryable, "seed %d: unexpected error proposing CmdInit: %v", cc.seed, err)
+		require.True(cc.t, time.Now().Before(deadline), "seed %d: timed out committing CmdInit (last err: %v)", cc.seed, err)
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func (cc *chaosCluster) reportOnLeader(ctx context.Context, exclude *chaosNode, rep cluster.NodeReport) (*chaosNode, cluster.ReportReply) {
+	cc.t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		var leader *chaosNode
+		if exclude == nil {
+			leader = cc.waitStableLeader()
+		} else {
+			leader = cc.waitLeader(exclude)
+		}
+		if rep.NodeID == "" {
+			rep.NodeID = leader.id
+		}
+		repCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		reply, err := leader.coord.Report(repCtx, rep)
+		cancel()
+		if err == nil {
+			return leader, reply
+		}
+		retryable := errors.Is(err, cluster.ErrNotLeader) || errors.Is(err, context.DeadlineExceeded)
+		require.True(cc.t, retryable, "seed %d: unexpected Report error on %s: %v", cc.seed, leader.id, err)
+		require.True(cc.t, time.Now().Before(deadline), "seed %d: timed out reporting to leader (last err: %v)", cc.seed, err)
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
 func (cc *chaosCluster) proposeStrict(ctx context.Context, cmdType cluster.CommandType) *cluster.Table {
 	cc.t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
@@ -831,14 +885,13 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 					Voter:  true,
 				})
 			}
-			initTbl, err := leader.coord.Propose(ctx, cluster.Command{
+			initTbl := cc.proposeInit(ctx, cluster.Command{
 				Type:          cluster.CmdInit,
 				Nodes:         initNodes,
 				RF:            2,
 				NumRunShards:  4,
 				NumIdemShards: 2,
 			})
-			require.NoError(t, err)
 			require.Equal(t, uint64(1), initTbl.Version)
 			cc.maxCommittedVer = initTbl.Version
 			cc.waitLiveCaughtUp(ctx, 1)
@@ -876,15 +929,16 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 
 			// Phase 4: Isolate active leader and assert zero split-brain Report()
 			// lease grants (VerifyLeader rejects stale leader with ErrNotLeader).
-			oldLeader := cc.waitStableLeader()
-			okReply, err := oldLeader.coord.Report(ctx, cluster.NodeReport{
-				NodeID: oldLeader.id,
+			oldLeader, okReply := cc.reportOnLeader(ctx, nil, cluster.NodeReport{
 				BootID: "boot-healthy",
 			})
-			require.NoError(t, err)
 			require.Greater(t, okReply.LeaseTTL, time.Duration(0))
 
 			cc.net.Isolate(oldLeader.raddr)
+			// Let any in-flight pre-partition heartbeat from the preceding
+			// Report/VerifyLeader complete (well under LeaderLeaseTimeout=80ms)
+			// so the next Report exercises VerifyLeader strictly post-isolation.
+			time.Sleep(15 * time.Millisecond)
 			staleCtx, staleCancel := context.WithTimeout(ctx, 2*time.Second)
 			staleReply, staleErr := oldLeader.coord.Report(staleCtx, cluster.NodeReport{
 				NodeID: "stale-split-brain",
@@ -897,13 +951,10 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			require.NotContains(t, oldLeader.coord.LatestReports(), "stale-split-brain")
 
 			// Remaining majority elects a new leader, grants leases, and commits new versions.
-			newLeader := cc.waitLeader(oldLeader)
-			require.NotEqual(t, oldLeader.id, newLeader.id)
-			newReply, err := newLeader.coord.Report(ctx, cluster.NodeReport{
-				NodeID: newLeader.id,
+			newLeader, newReply := cc.reportOnLeader(ctx, oldLeader, cluster.NodeReport{
 				BootID: "boot-majority",
 			})
-			require.NoError(t, err)
+			require.NotEqual(t, oldLeader.id, newLeader.id)
 			require.Greater(t, newReply.LeaseTTL, time.Duration(0))
 			cc.proposeStrict(ctx, cluster.CmdConfirmTermBarrier)
 

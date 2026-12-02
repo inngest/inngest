@@ -52,16 +52,17 @@ const (
 
 // NodeRow describes one storage node registered in the routing table.
 type NodeRow struct {
-	ID        string            `json:"id"`
-	Addr      string            `json:"addr"`
-	AZ        string            `json:"az"`
-	BootID    string            `json:"boot_id"`
-	Voter     bool              `json:"voter,omitempty"`
-	Degraded  bool              `json:"degraded,omitempty"`
-	Removed   bool              `json:"removed,omitempty"`
-	Drain     bool              `json:"drain,omitempty"`
-	Weight    uint32            `json:"weight,omitempty"`
-	Protocols map[string]uint32 `json:"protocols,omitempty"`
+	ID         string            `json:"id"`
+	Addr       string            `json:"addr"`
+	AZ         string            `json:"az"`
+	BootID     string            `json:"boot_id"`
+	PrevBootID string            `json:"prev_boot_id,omitempty"`
+	Voter      bool              `json:"voter,omitempty"`
+	Degraded   bool              `json:"degraded,omitempty"`
+	Removed    bool              `json:"removed,omitempty"`
+	Drain      bool              `json:"drain,omitempty"`
+	Weight     uint32            `json:"weight,omitempty"`
+	Protocols  map[string]uint32 `json:"protocols,omitempty"`
 }
 
 // ShardRow records the authoritative ownership and replication membership of
@@ -105,15 +106,16 @@ type PlacementEpoch struct {
 // Table is the immutable, deterministic routing and ownership state machine.
 // Every Apply call returns a new Table and leaves the receiver unmodified.
 type Table struct {
-	Version      uint64              `json:"version"`
-	RF           int                 `json:"rf"`
-	NextNonce    uint64              `json:"next_nonce"`
-	NextShardID  uint32              `json:"next_shard_id"`
-	Nodes        map[string]NodeRow  `json:"nodes"`
-	Shards       map[uint32]ShardRow `json:"shards"`
-	RunShardIDs  []uint32            `json:"run_shard_ids"`
-	IdemShardIDs []uint32            `json:"idem_shard_ids"`
-	Epochs       []PlacementEpoch    `json:"epochs"`
+	Version        uint64              `json:"version"`
+	RF             int                 `json:"rf"`
+	NextNonce      uint64              `json:"next_nonce"`
+	NextShardID    uint32              `json:"next_shard_id"`
+	MaxLeaderNowMS int64               `json:"max_leader_now_ms,omitempty"`
+	Nodes          map[string]NodeRow  `json:"nodes"`
+	Shards         map[uint32]ShardRow `json:"shards"`
+	RunShardIDs    []uint32            `json:"run_shard_ids"`
+	IdemShardIDs   []uint32            `json:"idem_shard_ids"`
+	Epochs         []PlacementEpoch    `json:"epochs"`
 }
 
 // NewTable returns an initialized empty routing table.
@@ -266,15 +268,16 @@ func (t *Table) Clone() *Table {
 		return NewTable()
 	}
 	c := &Table{
-		Version:      t.Version,
-		RF:           t.RF,
-		NextNonce:    t.NextNonce,
-		NextShardID:  t.NextShardID,
-		Nodes:        make(map[string]NodeRow, len(t.Nodes)),
-		Shards:       make(map[uint32]ShardRow, len(t.Shards)),
-		RunShardIDs:  slices.Clone(t.RunShardIDs),
-		IdemShardIDs: slices.Clone(t.IdemShardIDs),
-		Epochs:       make([]PlacementEpoch, len(t.Epochs)),
+		Version:        t.Version,
+		RF:             t.RF,
+		NextNonce:      t.NextNonce,
+		NextShardID:    t.NextShardID,
+		MaxLeaderNowMS: t.MaxLeaderNowMS,
+		Nodes:          make(map[string]NodeRow, len(t.Nodes)),
+		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
+		RunShardIDs:    slices.Clone(t.RunShardIDs),
+		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
+		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
 		n.Protocols = maps.Clone(n.Protocols)
@@ -819,21 +822,75 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		voter = true
 	}
 
-	// Re-registering a node with a new BootID updates only node metadata and
-	// clears Removed. Persistent WAL and cold blocks survive restarts, so shard
-	// Term, MinCommittedTerm, Replicas, and InSync are strictly preserved.
-	t.Nodes[cmd.Node.ID] = NodeRow{
-		ID:        cmd.Node.ID,
-		Addr:      addr,
-		AZ:        az,
-		BootID:    cmd.Node.BootID,
-		Voter:     voter,
-		Degraded:  old.Degraded,
-		Drain:     old.Drain,
-		Removed:   false,
-		Weight:    weight,
-		Protocols: protocols,
+	rebooted := exists && old.BootID != "" && cmd.Node.BootID != "" && old.BootID != cmd.Node.BootID
+
+	// Re-registering a node updates its metadata and clears Removed. Persistent
+	// shard membership (Replicas), Term, and MinCommittedTerm are never wiped.
+	// However, when a node restarts with a new BootID, any volatile buffered WAL
+	// state in DRAM may have been lost, so eject it from multi-member InSync sets
+	// to force catchup from a surviving replica before it can be elected or count
+	// toward commit quorum. When the restarted node is the sole InSync replica,
+	// keep it in InSync and preserve Term/MinCommittedTerm while clearing Primary
+	// so the controller cleanly elects it in a new term.
+	prevBootID := old.PrevBootID
+	if rebooted {
+		prevBootID = old.BootID
 	}
+	t.Nodes[cmd.Node.ID] = NodeRow{
+		ID:         cmd.Node.ID,
+		Addr:       addr,
+		AZ:         az,
+		BootID:     cmd.Node.BootID,
+		PrevBootID: prevBootID,
+		Voter:      voter,
+		Degraded:   old.Degraded,
+		Drain:      old.Drain,
+		Removed:    false,
+		Weight:     weight,
+		Protocols:  protocols,
+	}
+
+	if rebooted {
+		for _, shardID := range sortedShardIDs(t) {
+			shard := t.Shards[shardID]
+			inSync := slices.Contains(shard.InSync, cmd.Node.ID)
+			if inSync {
+				if len(shard.InSync) > 1 {
+					shard.InSync = withoutString(shard.InSync, cmd.Node.ID)
+					shard.Epoch++
+					if shard.Primary == cmd.Node.ID {
+						shard.Primary = ""
+						shard.PrimaryBootID = ""
+						shard.Term++
+					}
+					t.Shards[shardID] = shard
+				} else {
+					// Sole in-sync member restarted: preserve Term,
+					// MinCommittedTerm, and InSync so the shard is never wiped.
+					changed := false
+					if shard.Primary == cmd.Node.ID {
+						shard.Primary = ""
+						changed = true
+					}
+					if shard.PrimaryBootID != "" {
+						shard.PrimaryBootID = ""
+						changed = true
+					}
+					if changed {
+						shard.Epoch++
+						t.Shards[shardID] = shard
+					}
+				}
+			} else if shard.Primary == cmd.Node.ID {
+				shard.Primary = ""
+				shard.PrimaryBootID = ""
+				shard.Epoch++
+				t.Shards[shardID] = shard
+			}
+		}
+		return nil
+	}
+
 	// Backfill PrimaryBootID only when previously empty (for example when nodes
 	// register after an init command that omitted BootID). Never overwrite a
 	// non-empty PrimaryBootID so primary restarts are detected by the controller.
@@ -853,8 +910,9 @@ func (t *Table) applyAddEpoch(cmd Command) error {
 	if cmd.LeaderNowMS <= 0 {
 		return fmt.Errorf("%w: leader clock timestamp LeaderNowMS must be > 0", ErrInvalidCommand)
 	}
-	if cmd.StartMS < cmd.LeaderNowMS+MinEpochLeadMS {
-		return fmt.Errorf("%w: epoch StartMS %d must be >= leader clock %d + %dms", ErrClockSkewTooHigh, cmd.StartMS, cmd.LeaderNowMS, MinEpochLeadMS)
+	refNowMS := max(cmd.LeaderNowMS, t.MaxLeaderNowMS)
+	if cmd.StartMS < refNowMS+MinEpochLeadMS {
+		return fmt.Errorf("%w: epoch StartMS %d must be >= leader clock %d + %dms", ErrClockSkewTooHigh, cmd.StartMS, refNowMS, MinEpochLeadMS)
 	}
 	if len(t.Epochs) > 0 {
 		last := t.Epochs[len(t.Epochs)-1]
@@ -881,10 +939,14 @@ func (t *Table) applyAddEpoch(cmd Command) error {
 			return fmt.Errorf("%w: shard %d is %s, expected run shard", ErrInvalidCommand, ws.ShardID, shard.Kind)
 		}
 		for _, r := range shard.Replicas {
-			if node, exists := t.Nodes[r]; exists && node.Removed {
-				return fmt.Errorf("%w: shard %d replica %q is removed", ErrInvalidCommand, ws.ShardID, r)
+			if node, exists := t.Nodes[r]; exists && (node.Removed || node.Degraded) {
+				return fmt.Errorf("%w: shard %d replica %q is removed or degraded", ErrInvalidCommand, ws.ShardID, r)
 			}
 		}
+	}
+
+	if cmd.LeaderNowMS > t.MaxLeaderNowMS {
+		t.MaxLeaderNowMS = cmd.LeaderNowMS
 	}
 
 	var nextID uint64 = 1
@@ -1075,6 +1137,9 @@ func (t *Table) applyTransferPrimary(cmd Command) error {
 	}
 	// Transferring leadership keeps FromNode in InSync so replication factor
 	// does not dip during planned handoffs.
+	if shard.MinCommittedTerm == shard.Term || len(shard.PreBarrierInSync) == 0 {
+		shard.PreBarrierInSync = slices.Clone(shard.InSync)
+	}
 	shard.Primary = cmd.ToNode
 	shard.PrimaryBootID = t.Nodes[cmd.ToNode].BootID
 	shard.Term++

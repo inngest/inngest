@@ -670,11 +670,12 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte) (
 type serverStream struct {
 	streamBase
 
-	handler    Handler
-	handlerSem chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	onClose    func(*serverStream)
+	handler        Handler
+	handlerSem     chan struct{}
+	replHandlerSem chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	onClose        func(*serverStream)
 
 	closeOnce  sync.Once
 	handlersWG sync.WaitGroup
@@ -687,6 +688,7 @@ func newServerStream(
 	stats *transportStats,
 	handler Handler,
 	handlerSem chan struct{},
+	replHandlerSem chan struct{},
 	onClose func(*serverStream),
 	wg *sync.WaitGroup,
 ) *serverStream {
@@ -694,12 +696,13 @@ func newServerStream(
 	// Transport.Close() can close the socket before canceling in-flight handlers.
 	ctx, cancel := context.WithCancel(context.Background())
 	ss := &serverStream{
-		streamBase: newStreamBase(conn, lane, cfg, stats),
-		handler:    handler,
-		handlerSem: handlerSem,
-		ctx:        ctx,
-		cancel:     cancel,
-		onClose:    onClose,
+		streamBase:     newStreamBase(conn, lane, cfg, stats),
+		handler:        handler,
+		handlerSem:     handlerSem,
+		replHandlerSem: replHandlerSem,
+		ctx:            ctx,
+		cancel:         cancel,
+		onClose:        onClose,
 	}
 	stats.activeStreams.Add(1)
 	wg.Add(2)
@@ -740,6 +743,19 @@ func (ss *serverStream) err() error {
 	return ErrStreamBroken
 }
 
+func (ss *serverStream) selectHandlerSem(msgID uint8) chan struct{} {
+	if ss.replHandlerSem != nil {
+		if ss.lane == laneControl {
+			if isPriorityControlMsg(msgID) {
+				return ss.replHandlerSem
+			}
+		} else if isPriorityBulkMsg(msgID) {
+			return ss.replHandlerSem
+		}
+	}
+	return ss.handlerSem
+}
+
 func (ss *serverStream) readLoop() {
 	defer ss.handlersWG.Wait()
 
@@ -752,20 +768,21 @@ func (ss *serverStream) readLoop() {
 			return
 		}
 
+		sem := ss.selectHandlerSem(msgID)
 		select {
-		case ss.handlerSem <- struct{}{}:
+		case sem <- struct{}{}:
 		case <-ss.closed:
 			return
 		}
 
 		ss.handlersWG.Add(1)
-		go ss.handleRequest(msgID, reqID, payload)
+		go ss.handleRequest(sem, msgID, reqID, payload)
 	}
 }
 
-func (ss *serverStream) handleRequest(msgID uint8, reqID uint64, payload []byte) {
+func (ss *serverStream) handleRequest(sem chan struct{}, msgID uint8, reqID uint64, payload []byte) {
 	defer func() {
-		<-ss.handlerSem
+		<-sem
 		ss.handlersWG.Done()
 	}()
 

@@ -405,7 +405,9 @@ type Engine struct {
 	sharedWAL           bool
 	walFS               sys.FileStore
 	walInitialBytes     int64
+	coldFS              sys.FileStore
 	cold                *cold.Store
+	auxSpillFS          sys.FileStore
 	auxSpill            *auxSpillStore
 	auxSpillAge         time.Duration
 	auxSpillMu          sync.Mutex
@@ -420,6 +422,7 @@ type Engine struct {
 	// Replication, fencing, committed-read visibility, and recent deletes.
 	fenced                atomic.Bool
 	committedLSN          atomic.Uint64
+	appliedLSN            atomic.Uint64
 	commitWaitEnabled     atomic.Bool
 	commitTrackingEnabled atomic.Bool
 	commitWaitMu          sync.Mutex
@@ -468,15 +471,29 @@ type Engine struct {
 	flushEpoch atomic.Uint64
 
 	// Follower ApplyReplicated batch-in-progress coordination so cold flushes
-	// never flush a run mid-batch between Step 1 WAL append and Step 2 apply.
-	applyingBatch  atomic.Int32
-	applyBatchMu   sync.Mutex
-	applyBatchCond *sync.Cond
+	// skip only runs touched by an in-flight batch and checkpoints never advance
+	// past unapplied WAL records.
+	applyingBatch     atomic.Int32
+	applyBatchBaseLSN atomic.Uint64
+	applyBatchMu      sync.Mutex
+	applyBatchCond    *sync.Cond
+	applyingRunsMu    sync.RWMutex
+	applyingRuns      map[ulid.ULID]struct{}
+	applyingAllRuns   bool
 
-	// Snapshot install pause flag so background flushes and maintenance do not
-	// overwrite incoming snapshot blocks between WipeColdAndAuxForInstall and
-	// ResetFromColdSnapshot.
+	// Snapshot install pause flag so background flushes, maintenance, and
+	// ReclaimWAL do not touch cold/aux state between WipeColdAndAuxForInstall
+	// and ResetFromColdSnapshot. needsCatchup latches true across an incomplete
+	// install (including crash recovery of install.inprogress) until catchup
+	// completes.
 	snapshotInstalling atomic.Bool
+	needsCatchup       atomic.Bool
+
+	// Brief write-pause coordination used only when FlushDirtyForSnapshot sees
+	// repeated concurrent uncommitted mutations on a run it must flush.
+	snapshotPauseWrites atomic.Int32
+	snapshotPauseMu     sync.Mutex
+	snapshotPauseCond   *sync.Cond
 
 	// In-flight cold-delete registration coordination so FlushDirtyForSnapshot
 	// waits for all committed cold deletes <= snapLSN to register with cold
@@ -753,14 +770,15 @@ func New(opts ...Option) (*Engine, error) {
 		repHook:                cfg.repHook,
 		mutObserver:            cfg.mutObserver,
 		readCommitWaiter:       cfg.readCommitWaiter,
-		commitWaitCh:           make(chan struct{}),
 		shardID:                cfg.shardID,
 		wal:                    walStore,
 		walCoord:               cfg.walCoord,
 		sharedWAL:              sharedWAL,
 		walFS:                  walFS,
 		walInitialBytes:        sumWALSegmentBytes(walFS),
+		coldFS:                 coldFS,
 		cold:                   coldStore,
+		auxSpillFS:             auxSpillFS,
 		auxSpill:               auxSpill,
 		auxSpillAge:            cfg.auxSpillAge,
 		claimTTL:               cfg.claimTTL,
@@ -777,6 +795,7 @@ func New(opts ...Option) (*Engine, error) {
 	e.flushCond = sync.NewCond(&e.flushMu)
 	e.applyBatchCond = sync.NewCond(&e.applyBatchMu)
 	e.coldDelCond = sync.NewCond(&e.coldDelMu)
+	e.snapshotPauseCond = sync.NewCond(&e.snapshotPauseMu)
 	e.walDelayNS.Store(int64(cfg.walDelay))
 	e.refreshCommitTrackingLocked()
 	engRef.Store(e)
@@ -807,6 +826,9 @@ func New(opts ...Option) (*Engine, error) {
 			_ = e.Close()
 			return nil, err
 		}
+	}
+	if !e.needsCatchup.Load() {
+		e.appliedLSN.Store(e.shardDurableLSN())
 	}
 	e.seedClaimNextToken()
 
@@ -961,6 +983,7 @@ func (e *Engine) runMaintenanceOnce() {
 func (e *Engine) Close() error {
 	e.stopMaintenance()
 	e.broadcastCommitWaiters()
+	e.notifySnapshotPauseChanged()
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	e.lifecycleMu.LockAll()
@@ -970,6 +993,7 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.broadcastCommitWaiters()
+	e.notifySnapshotPauseChanged()
 	e.notifyFlushDone()
 	e.notifyColdDeleteDone()
 	e.notifyApplyBatchDone()
@@ -2724,7 +2748,7 @@ func (e *Engine) UpdateMetadata(ctx context.Context, id statev2.ID, config state
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}
@@ -2805,7 +2829,7 @@ func (e *Engine) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}
@@ -2889,7 +2913,7 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 	)
 
 	for {
-		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(id.RunID, hint)
+		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 		if err != nil {
 			return false, err
 		}
@@ -2910,6 +2934,11 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 			sp.mu.Unlock()
 			return false, err
 		} else if exists {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return false, wErr
+			} else if waited {
+				continue
+			}
 			hasPending := hdr.PendingCount > 0
 			equal := bytes.Equal(existingData, data)
 			sp.mu.Unlock()
@@ -2966,6 +2995,11 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 		}
 
 		if !coldLoc.IsZero() && coldStepFound {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return false, wErr
+			} else if waited {
+				continue
+			}
 			hasPending := hdr.PendingCount > 0
 			sp.mu.Unlock()
 			if bytes.Equal(coldStepData, data) {
@@ -3099,7 +3133,7 @@ func (e *Engine) SavePending(ctx context.Context, id statev2.ID, pending []strin
 
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}
@@ -4669,7 +4703,7 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer) 
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}
@@ -4873,7 +4907,7 @@ func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}
@@ -5001,7 +5035,7 @@ func (e *Engine) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug st
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}
@@ -5304,7 +5338,7 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 	)
 
 	for {
-		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(id.RunID, hint)
+		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 		if err != nil {
 			return nil, err
 		}
@@ -5339,6 +5373,11 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 			return nil, err
 		}
 		if _, isClosed := ist.Closed[msg.Inbox]; isClosed {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return nil, wErr
+			} else if waited {
+				continue
+			}
 			sp.mu.Unlock()
 			return nil, statev2.ErrInboxClosed
 		}
@@ -5360,6 +5399,11 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 			existingData, exists = coldBaseLookupStep(coldBase, msg.StepID)
 		}
 		if exists {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return nil, wErr
+			} else if waited {
+				continue
+			}
 			if !bytes.Equal(existingData, msg.Value) {
 				sp.mu.Unlock()
 				return nil, statev2.ErrDuplicateResponse
@@ -5605,7 +5649,7 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 	)
 
 	for {
-		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(id.RunID, hint)
+		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 		if err != nil {
 			return nil, err
 		}
@@ -5938,7 +5982,7 @@ func (e *Engine) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox stri
 	)
 
 	for {
-		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(id.RunID, hint)
+		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 		if err != nil {
 			return nil, err
 		}
@@ -6087,7 +6131,7 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 	)
 
 	for {
-		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(id.RunID, hint)
+		sp, slot, ent, _, headChunk, coldLoc, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 		if err != nil {
 			return nil, false, err
 		}
@@ -6288,7 +6332,7 @@ func (e *Engine) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(id.RunID, hint)
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
 	if err != nil {
 		return err
 	}

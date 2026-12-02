@@ -362,8 +362,8 @@ func TestCatchupStalledAbortUnpinsCleanlyWithoutPinningPrimaryWAL(t *testing.T) 
 		return nil
 	})
 	catchupFS := sim.NewSimFS(sim.NewRand(9599))
-	if err := n2.replica.RunCatchup(ctx, n1.addr, catchupFS); err == nil {
-		t.Fatal("expected RunCatchup to fail on injected chunk error")
+	if err := n2.replica.RunFullCatchup(ctx, n1.addr, catchupFS); err == nil {
+		t.Fatal("expected RunFullCatchup to fail on injected chunk error")
 	}
 	waitUntil(t, 2*time.Second, "aborted catchup unpinned on primary", func() bool {
 		return n1.replica.ActiveCatchupSessions() == 0
@@ -493,5 +493,119 @@ func TestCatchupIdemShardSnapshotAndLiveStream(t *testing.T) {
 	}
 	if _, st := fStore.Lookup("acct-1", "k2"); st != cluster.IdemClaimTombstone {
 		t.Fatalf("follower idem k2 = %v, want Tombstone", st)
+	}
+}
+
+func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1 := newTestReplicaNode(t, "node-1", 9801, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n1.close()
+	n2 := newTestReplicaNode(t, "node-2", 9802, clk, coord, mt, testNodeOpts{shardID: 1})
+	defer n2.close()
+
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	if err != nil {
+		t.Fatalf("CmdInit: %v", err)
+	}
+	if err := n2.replica.ApplyTable(ctx, tbl); err != nil {
+		t.Fatalf("n2 ApplyTable: %v", err)
+	}
+	if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
+		t.Fatalf("n1 ApplyTable: %v", err)
+	}
+
+	// Write initial runs replicated to both n1 and n2 so they share a matching WAL prefix.
+	var initialIDs []statev2.ID
+	for i := uint64(1); i <= 5; i++ {
+		id := makeClusterRunID(7000 + i)
+		if _, err := n1.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("delta-init-%d", i))); err != nil {
+			t.Fatalf("Create init %d: %v", i, err)
+		}
+		if _, err := n1.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i))); err != nil {
+			t.Fatalf("SaveStep init %d: %v", i, err)
+		}
+		initialIDs = append(initialIDs, id)
+	}
+	// Flush some runs to cold on primary so a full snapshot would have cold blocks.
+	for i := range 3 {
+		if err := n1.eng.FlushRun(initialIDs[i].RunID); err != nil {
+			t.Fatalf("FlushRun %d: %v", i, err)
+		}
+	}
+
+	// Shrink n2 out and partition it while n1 writes 10 more delta runs.
+	row, _ := coord.Table().Shard(1)
+	tblRF1, err := coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdShrinkInSync,
+		ShardID:       1,
+		ExpectedEpoch: row.Epoch,
+		NodeID:        "node-2",
+	})
+	if err != nil {
+		t.Fatalf("CmdShrinkInSync: %v", err)
+	}
+	mt.Partition(n1.addr, n2.addr)
+	if err := n1.replica.ApplyTable(ctx, tblRF1); err != nil {
+		t.Fatalf("n1 ApplyTable RF1: %v", err)
+	}
+
+	var deltaIDs []statev2.ID
+	for i := uint64(1); i <= 10; i++ {
+		id := makeClusterRunID(8000 + i)
+		if _, err := n1.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("delta-new-%d", i))); err != nil {
+			t.Fatalf("Create delta %d: %v", i, err)
+		}
+		if _, err := n1.eng.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i))); err != nil {
+			t.Fatalf("SaveStep delta %d: %v", i, err)
+		}
+		deltaIDs = append(deltaIDs, id)
+	}
+
+	// Heal partition and count any MsgCatchupBlockChunkReq / MsgCatchupAuxChunkReq RPCs.
+	mt.Heal(n1.addr, n2.addr)
+	var chunkRPCs atomic.Int32
+	mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
+		if msgID == cluster.MsgCatchupBlockChunkReq || msgID == cluster.MsgCatchupAuxChunkReq {
+			chunkRPCs.Add(1)
+		}
+		return nil
+	})
+	defer mt.SetDropHook(nil)
+
+	catchupFS := sim.NewSimFS(sim.NewRand(9899))
+	if err := n2.replica.RunCatchup(ctx, n1.addr, catchupFS); err != nil {
+		t.Fatalf("delta RunCatchup: %v", err)
+	}
+	if got := chunkRPCs.Load(); got != 0 {
+		t.Fatalf("expected fast WAL delta rejoin to transfer 0 cold/aux chunks, got %d", got)
+	}
+
+	waitUntil(t, 3*time.Second, "n2 expanded into InSync via fast delta rejoin", func() bool {
+		r, _ := coord.Table().Shard(1)
+		return slices.Contains(r.InSync, "node-2")
+	})
+
+	for i, id := range deltaIDs {
+		steps, err := n2.eng.LoadSteps(ctx, id)
+		if err != nil {
+			t.Fatalf("LoadSteps delta[%d]: %v", i, err)
+		}
+		want := fmt.Sprintf(`{"delta":%d}`, i+1)
+		if string(steps["s2"]) != want {
+			t.Fatalf("delta[%d] step s2 = %q, want %q", i, string(steps["s2"]), want)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -256,14 +257,15 @@ func (c *Client) callNode(
 	msgID uint8,
 	payload []byte,
 	forceBulk bool,
+	idempotent bool,
 ) (uint8, []byte, error) {
 	if forceBulk || len(payload) > MaxSmallFrameBytes {
 		return c.transport.CallBulk(ctx, addr, msgID, payload)
 	}
 	respID, respBytes, err := c.transport.Call(ctx, addr, msgID, payload)
-	if err != nil && errors.Is(err, tcp.ErrFrameTooLarge) {
-		// Retry once on the bulk lane when a control-lane response exceeds
-		// MaxSmallFrameBytes (for example an oversized metadata payload).
+	if err != nil && errors.Is(err, tcp.ErrFrameTooLarge) && idempotent {
+		// Retry once on the bulk lane for idempotent calls when a control-lane
+		// response exceeds MaxSmallFrameBytes (for example oversized metadata).
 		return c.transport.CallBulk(ctx, addr, msgID, payload)
 	}
 	return respID, respBytes, err
@@ -280,12 +282,29 @@ func isFatalTransportError(err error) bool {
 	return errors.As(err, &rem)
 }
 
+// isPreSendDialError reports whether err is a local address/dial failure that
+// occurred before establishing a connection or transmitting any request bytes.
+func isPreSendDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
 func isRetryableClientError(err error) (retryable bool, hintAddr string, immediate bool) {
 	if err == nil {
 		return false, "", false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false, "", false
+	}
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+		return true, "", false
 	}
 	var npe *NotPrimaryError
 	if errors.As(err, &npe) {
@@ -316,7 +335,7 @@ func (c *Client) routeAndCall(
 	ctx context.Context,
 	route func(tbl *Table) (ShardRow, bool),
 	msgID uint8,
-	buildPayload func(hdr ClientHeader) ([]byte, error),
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
 	forceBulk bool,
 	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
 ) ([]byte, error) {
@@ -327,7 +346,7 @@ func (c *Client) routeAndCallWithPolicy(
 	ctx context.Context,
 	route func(tbl *Table) (ShardRow, bool),
 	msgID uint8,
-	buildPayload func(hdr ClientHeader) ([]byte, error),
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
 	forceBulk bool,
 	idempotent bool,
 	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
@@ -400,13 +419,17 @@ func (c *Client) routeAndCallWithPolicy(
 			Epoch:        shard.Epoch,
 			TableVersion: tbl.Version,
 		}
-		payload, err := buildPayload(hdr)
+		bp := acquireBinBuf(256)
+		payload, err := buildPayload((*bp)[:0], hdr)
 		if err != nil {
+			releaseBinBuf(bp)
 			return nil, err
 		}
 
 		lastAddr = targetAddr
-		respID, respBytes, rpcErr := c.callNode(ctx, targetAddr, msgID, payload, forceBulk)
+		respID, respBytes, rpcErr := c.callNode(ctx, targetAddr, msgID, payload, forceBulk, idempotent)
+		*bp = payload[:0]
+		releaseBinBuf(bp)
 		if rpcErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -414,10 +437,12 @@ func (c *Client) routeAndCallWithPolicy(
 			if isFatalTransportError(rpcErr) {
 				return nil, rpcErr
 			}
-			// Non-idempotent mutations (e.g. IncrementMetadataSize,
-			// ClaimFinalization) must not retry on ambiguous post-send
-			// connection drops where the server may have already committed.
-			if !idempotent && !errors.Is(rpcErr, ErrPeerUnavailable) {
+			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
+			// ClaimFinalization, Inbox writes) may only retry on pre-send dial
+			// failures where no request bytes were transmitted; never retry on
+			// ambiguous post-send transport errors where the server may have
+			// already committed the mutation.
+			if !idempotent && !isPreSendDialError(rpcErr) {
 				return nil, rpcErr
 			}
 			lastErr = rpcErr
@@ -443,6 +468,9 @@ func (c *Client) routeAndCallWithPolicy(
 		}
 
 		retryable, hint, immediate := isRetryableClientError(wireErr)
+		if !idempotent && (errors.Is(wireErr, engine.ErrMutationOutcomeUnknown) || errors.Is(wireErr, ErrPeerUnavailable)) {
+			retryable = false
+		}
 		if !retryable {
 			return respBytes, nil
 		}
@@ -503,11 +531,12 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 	idemKey := cs.Metadata.Config.Idempotency
 	if idemKey != "" && len(tbl.IdemShardIDs) > 0 {
 		acctStr := cs.Metadata.ID.Tenant.AccountID.String()
-		claimBytes, err := c.routeAndCall(
+		var claimResp IdemClaimResp
+		_, err := c.routeAndCall(
 			ctx,
 			c.routeIdemFunc(acctStr, idemKey),
 			MsgIdemClaim,
-			func(hdr ClientHeader) ([]byte, error) {
+			func(_ []byte, hdr ClientHeader) ([]byte, error) {
 				return EncodeIdemClaimReq(IdemClaimReq{
 					Header:    hdr,
 					AccountID: acctStr,
@@ -518,17 +547,14 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 			},
 			false,
 			func(b []byte) (error, error) {
-				resp, decErr := DecodeIdemClaimResp(b)
+				var decErr error
+				claimResp, decErr = DecodeIdemClaimResp(b)
 				if decErr != nil {
 					return nil, decErr
 				}
-				return DecodeWireError(resp.Err), nil
+				return DecodeWireError(claimResp.Err), nil
 			},
 		)
-		if err != nil {
-			return statev2.State{}, err
-		}
-		claimResp, err := DecodeIdemClaimResp(claimBytes)
 		if err != nil {
 			return statev2.State{}, err
 		}
@@ -550,30 +576,29 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 		}
 	}
 
-	respBytes, err := c.routeAndCall(
+	var resp CreateRunResp
+	_, err = c.routeAndCallWithPolicy(
 		ctx,
 		c.routeRunFunc(cs.Metadata.ID.RunID),
 		MsgCreateRun,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeCreateRunReq(CreateRunReq{
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendCreateRunReq(dst, CreateRunReq{
 				Header:      hdr,
 				IfNotExists: true,
 				State:       cs,
 			})
 		},
+		true,
 		false,
 		func(b []byte) (error, error) {
-			resp, decErr := DecodeCreateRunResp(b)
+			var decErr error
+			resp, decErr = DecodeCreateRunResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
 			return DecodeWireError(resp.Err), nil
 		},
 	)
-	if err != nil {
-		return statev2.State{}, err
-	}
-	resp, err := DecodeCreateRunResp(respBytes)
 	if err != nil {
 		return statev2.State{}, err
 	}
@@ -591,34 +616,42 @@ func clientTombstoneState(md statev2.Metadata, origRunID ulid.ULID) statev2.Stat
 
 // Exists checks whether a live run exists for id.
 func (c *Client) Exists(ctx context.Context, id statev2.ID) (bool, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    bool
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgExists,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		false,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeBoolResp(b)
-			return wErr, nil
+			out, outErr = DecodeBoolResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return false, err
 	}
-	return DecodeBoolResp(respBytes)
+	return out, outErr
 }
 
 // LoadMetadata loads run metadata for id.
 func (c *Client) LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev2.LoadMetadataOption) (statev2.Metadata, error) {
 	lopts := statev2.ApplyLoadMetadataOpts(opts)
-	respBytes, err := c.routeAndCall(
+	var (
+		out    statev2.Metadata
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadMetadata,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeLoadMetadataReq(LoadMetadataReq{
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendLoadMetadataReq(dst, LoadMetadataReq{
 				Header:                  hdr,
 				ID:                      id,
 				OmitStackAndStepMetrics: lopts.OmitStackAndStepMetrics,
@@ -626,86 +659,102 @@ func (c *Client) LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev
 		},
 		false,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeMetadataResp(b)
-			return wErr, nil
+			out, outErr = DecodeMetadataResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return statev2.Metadata{}, err
 	}
-	return DecodeMetadataResp(respBytes)
+	return out, outErr
 }
 
 // LoadEvents loads the triggering events for id.
 func (c *Client) LoadEvents(ctx context.Context, id statev2.ID) ([]json.RawMessage, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    []json.RawMessage
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadEvents,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		true,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeRawMessagesResp(b)
-			return wErr, nil
+			out, outErr = DecodeRawMessagesResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeRawMessagesResp(respBytes)
+	return out, outErr
 }
 
 // LoadSteps loads all step inputs and outputs for id.
 func (c *Client) LoadSteps(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    map[string]json.RawMessage
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadSteps,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		true,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeRawMessageMapResp(b)
-			return wErr, nil
+			out, outErr = DecodeRawMessageMapResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeRawMessageMapResp(respBytes)
+	return out, outErr
 }
 
 // LoadStepInputs loads only step inputs for id.
 func (c *Client) LoadStepInputs(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    map[string]json.RawMessage
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadStepInputs,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		true,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeRawMessageMapResp(b)
-			return wErr, nil
+			out, outErr = DecodeRawMessageMapResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeRawMessageMapResp(respBytes)
+	return out, outErr
 }
 
 // LoadStepsWithIDs loads the requested subset of steps for id.
 func (c *Client) LoadStepsWithIDs(ctx context.Context, id statev2.ID, stepIDs []string) (map[string]json.RawMessage, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    map[string]json.RawMessage
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadStepsWithIDs,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeLoadStepsWithIDsReq(LoadStepsWithIDsReq{
 				Header:  hdr,
 				ID:      id,
@@ -714,89 +763,105 @@ func (c *Client) LoadStepsWithIDs(ctx context.Context, id statev2.ID, stepIDs []
 		},
 		true,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeRawMessageMapResp(b)
-			return wErr, nil
+			out, outErr = DecodeRawMessageMapResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeRawMessageMapResp(respBytes)
+	return out, outErr
 }
 
 // LoadStack loads the ordered step execution stack for id.
 func (c *Client) LoadStack(ctx context.Context, id statev2.ID) ([]string, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    []string
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadStack,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		false,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeStringSliceResp(b)
-			return wErr, nil
+			out, outErr = DecodeStringSliceResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeStringSliceResp(respBytes)
+	return out, outErr
 }
 
 // LoadPending loads the set of pending step IDs for id.
 func (c *Client) LoadPending(ctx context.Context, id statev2.ID) ([]string, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    []string
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadPending,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		false,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeStringSliceResp(b)
-			return wErr, nil
+			out, outErr = DecodeStringSliceResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeStringSliceResp(respBytes)
+	return out, outErr
 }
 
 // LoadState loads metadata, events, and all steps for id over the bulk lane.
 func (c *Client) LoadState(ctx context.Context, id statev2.ID) (statev2.State, error) {
-	respBytes, err := c.routeAndCall(
+	var (
+		out    statev2.State
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadState,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeRunIDReq(RunIDReq{Header: hdr, ID: id}), nil
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
 		},
 		true,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeLoadStateResp(b)
-			return wErr, nil
+			out, outErr = DecodeLoadStateResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return statev2.State{}, err
 	}
-	return DecodeLoadStateResp(respBytes)
+	return out, outErr
 }
 
 // LoadExecutionState fetches the components selected by mask alongside the
 // shard's observed RunLSN in a single round trip.
 func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask ExecutionStateMask) (ExecutionState, error) {
 	forceBulk := mask&(MaskEvents|MaskSteps|MaskStepInputs|MaskDefersMeta) != 0
-	respBytes, err := c.routeAndCall(
+	var (
+		out    ExecutionState
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgLoadExecutionState,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeLoadExecutionStateReq(LoadExecutionStateReq{
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendLoadExecutionStateReq(dst, LoadExecutionStateReq{
 				Header: hdr,
 				ID:     id,
 				Mask:   mask,
@@ -804,14 +869,14 @@ func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask Exe
 		},
 		forceBulk,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeLoadExecutionStateResp(b)
-			return wErr, nil
+			out, outErr = DecodeLoadExecutionStateResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return ExecutionState{}, err
 	}
-	return DecodeLoadExecutionStateResp(respBytes)
+	return out, outErr
 }
 
 // SaveStep persists step output for id. Payloads exceeding MaxSmallFrameBytes
@@ -819,12 +884,16 @@ func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask Exe
 func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte) (bool, error) {
 	forceBulk := len(data) > MaxSmallFrameBytes
 	metaDelta := int64(state.MetadataSizeDeltaFromContext(ctx))
-	respBytes, err := c.routeAndCall(
+	var (
+		out    bool
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgSaveStep,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeSaveStepReq(SaveStepReq{
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendSaveStepReq(dst, SaveStepReq{
 				Header:            hdr,
 				ID:                id,
 				StepID:            stepID,
@@ -834,23 +903,24 @@ func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, dat
 		},
 		forceBulk,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeBoolResp(b)
-			return wErr, nil
+			out, outErr = DecodeBoolResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return false, err
 	}
-	return DecodeBoolResp(respBytes)
+	return out, outErr
 }
 
 // SavePending records pending step IDs for id.
 func (c *Client) SavePending(ctx context.Context, id statev2.ID, pending []string) error {
-	respBytes, err := c.routeAndCall(
+	var outErr error
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgSavePending,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeSavePendingReq(SavePendingReq{
 				Header:  hdr,
 				ID:      id,
@@ -859,22 +929,24 @@ func (c *Client) SavePending(ctx context.Context, id statev2.ID, pending []strin
 		},
 		false,
 		func(b []byte) (error, error) {
-			return DecodeErrorResp(b), nil
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return err
 	}
-	return DecodeErrorResp(respBytes)
+	return outErr
 }
 
 // UpdateMetadata updates mutable configuration fields for id.
 func (c *Client) UpdateMetadata(ctx context.Context, id statev2.ID, config statev2.MutableConfig) error {
-	respBytes, err := c.routeAndCall(
+	var outErr error
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgUpdateMetadata,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeUpdateMetadataReq(UpdateMetadataReq{
 				Header: hdr,
 				ID:     id,
@@ -883,23 +955,25 @@ func (c *Client) UpdateMetadata(ctx context.Context, id statev2.ID, config state
 		},
 		false,
 		func(b []byte) (error, error) {
-			return DecodeErrorResp(b), nil
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return err
 	}
-	return DecodeErrorResp(respBytes)
+	return outErr
 }
 
 // IncrementMetadataSize atomically increments the cumulative metadata size
 // counter for id.
 func (c *Client) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta int) error {
-	respBytes, err := c.routeAndCallWithPolicy(
+	var outErr error
+	_, err := c.routeAndCallWithPolicy(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgIncrementMetadataSize,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeIncrementMetadataSizeReq(IncrementMetadataSizeReq{
 				Header: hdr,
 				ID:     id,
@@ -909,25 +983,27 @@ func (c *Client) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta
 		false,
 		false,
 		func(b []byte) (error, error) {
-			return DecodeErrorResp(b), nil
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return err
 	}
-	return DecodeErrorResp(respBytes)
+	return outErr
 }
 
 // Delete removes run state for id and triggers asynchronous idempotency
 // tombstone propagation when not called with WithIsMigration.
 func (c *Client) Delete(ctx context.Context, id statev2.ID, opts ...statev2.DeleteOption) error {
 	dopts := statev2.ApplyDeleteOpts(opts)
-	respBytes, err := c.routeAndCall(
+	var outErr error
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgDeleteRun,
-		func(hdr ClientHeader) ([]byte, error) {
-			return EncodeDeleteRunReq(DeleteRunReq{
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendDeleteRunReq(dst, DeleteRunReq{
 				Header:      hdr,
 				ID:          id,
 				IsMigration: dopts.IsMigration,
@@ -935,23 +1011,25 @@ func (c *Client) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 		},
 		false,
 		func(b []byte) (error, error) {
-			return DecodeErrorResp(b), nil
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return err
 	}
-	return DecodeErrorResp(respBytes)
+	return outErr
 }
 
 // Migrate atomically installs a full run-state snapshot on the target run shard
 // over the bulk lane.
 func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState) error {
-	respBytes, err := c.routeAndCall(
+	var outErr error
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(s.Metadata.ID.RunID),
 		MsgMigrateRun,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeMigrateRunReq(MigrateRunReq{
 				Header: hdr,
 				State:  s,
@@ -959,13 +1037,14 @@ func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState) error {
 		},
 		true,
 		func(b []byte) (error, error) {
-			return DecodeErrorResp(b), nil
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return err
 	}
-	return DecodeErrorResp(respBytes)
+	return outErr
 }
 
 // LookupIdempotency queries the authoritative IdemShard (when configured) or
@@ -979,11 +1058,12 @@ func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key strin
 
 	acctStr := id.Tenant.AccountID.String()
 	if key != "" && len(tbl.IdemShardIDs) > 0 {
-		respBytes, err := c.routeAndCall(
+		var resp IdemClaimResp
+		_, err := c.routeAndCall(
 			ctx,
 			c.routeIdemFunc(acctStr, key),
 			MsgIdemLookup,
-			func(hdr ClientHeader) ([]byte, error) {
+			func(_ []byte, hdr ClientHeader) ([]byte, error) {
 				return EncodeIdemLookupReq(IdemLookupReq{
 					Header:    hdr,
 					ID:        id,
@@ -993,17 +1073,14 @@ func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key strin
 			},
 			false,
 			func(b []byte) (error, error) {
-				resp, decErr := DecodeIdemClaimResp(b)
+				var decErr error
+				resp, decErr = DecodeIdemClaimResp(b)
 				if decErr != nil {
 					return nil, decErr
 				}
 				return DecodeWireError(resp.Err), nil
 			},
 		)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := DecodeIdemClaimResp(respBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -1026,11 +1103,12 @@ func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key strin
 		return nil, nil
 	}
 
-	respBytes, err := c.routeAndCall(
+	var resp IdemClaimResp
+	_, err = c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgIdemLookup,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeIdemLookupReq(IdemLookupReq{
 				Header:    hdr,
 				ID:        id,
@@ -1040,17 +1118,14 @@ func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key strin
 		},
 		false,
 		func(b []byte) (error, error) {
-			resp, decErr := DecodeIdemClaimResp(b)
+			var decErr error
+			resp, decErr = DecodeIdemClaimResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
 			return DecodeWireError(resp.Err), nil
 		},
 	)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := DecodeIdemClaimResp(respBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1084,11 +1159,15 @@ func (c *Client) ConsumePause(ctx context.Context, p state.Pause, opts state.Con
 		}
 	}
 
-	respBytes, err := c.routeAndCall(
+	var (
+		out    state.ConsumePauseResult
+		outErr error
+	)
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(id.RunID),
 		MsgConsumePause,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeConsumePauseReq(ConsumePauseReq{
 				Header:  hdr,
 				ID:      id,
@@ -1098,31 +1177,33 @@ func (c *Client) ConsumePause(ctx context.Context, p state.Pause, opts state.Con
 		},
 		len(raw) > MaxSmallFrameBytes,
 		func(b []byte) (error, error) {
-			_, wErr := DecodeConsumePauseResp(b)
-			return wErr, nil
+			out, outErr = DecodeConsumePauseResp(b)
+			return outErr, nil
 		},
 	)
 	if err != nil {
 		return state.ConsumePauseResult{}, err
 	}
-	return DecodeConsumePauseResp(respBytes)
+	return out, outErr
 }
 
 // --- Defer operations ---
 
 func (c *Client) callDeferOp(ctx context.Context, req DeferOpReq, forceBulk bool) (DeferOpResp, error) {
-	respBytes, err := c.routeAndCall(
+	var resp DeferOpResp
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(req.ID.RunID),
 		MsgDeferOp,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			r := req
 			r.Header = hdr
 			return EncodeDeferOpReq(r), nil
 		},
 		forceBulk,
 		func(b []byte) (error, error) {
-			resp, decErr := DecodeDeferOpResp(b)
+			var decErr error
+			resp, decErr = DecodeDeferOpResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
@@ -1132,7 +1213,7 @@ func (c *Client) callDeferOp(ctx context.Context, req DeferOpReq, forceBulk bool
 	if err != nil {
 		return DeferOpResp{}, err
 	}
-	return DecodeDeferOpResp(respBytes)
+	return resp, nil
 }
 
 // SaveDefer persists or updates a deferred run entry on the owning run shard.
@@ -1202,19 +1283,22 @@ func (c *Client) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]
 
 // --- Inbox operations ---
 
-func (c *Client) callInboxOp(ctx context.Context, req InboxOpReq, forceBulk bool) (InboxOpResp, error) {
-	respBytes, err := c.routeAndCall(
+func (c *Client) callInboxOp(ctx context.Context, req InboxOpReq, forceBulk bool, idempotent bool) (InboxOpResp, error) {
+	var resp InboxOpResp
+	_, err := c.routeAndCallWithPolicy(
 		ctx,
 		c.routeRunFunc(req.ID.RunID),
 		MsgInboxOp,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			r := req
 			r.Header = hdr
 			return EncodeInboxOpReq(r)
 		},
 		forceBulk,
+		idempotent,
 		func(b []byte) (error, error) {
-			resp, decErr := DecodeInboxOpResp(b)
+			var decErr error
+			resp, decErr = DecodeInboxOpResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
@@ -1224,7 +1308,7 @@ func (c *Client) callInboxOp(ctx context.Context, req InboxOpReq, forceBulk bool
 	if err != nil {
 		return InboxOpResp{}, err
 	}
-	return DecodeInboxOpResp(respBytes)
+	return resp, nil
 }
 
 // SaveInboxMessage saves an inbox message step and returns any satisfied wait.
@@ -1233,7 +1317,7 @@ func (c *Client) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 		SubOp:   InboxOpSaveMessage,
 		ID:      id,
 		Message: msg,
-	}, len(msg.Value) > MaxSmallFrameBytes)
+	}, len(msg.Value) > MaxSmallFrameBytes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1246,7 +1330,7 @@ func (c *Client) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 		SubOp: InboxOpRecordWait,
 		ID:    id,
 		Wait:  wait,
-	}, false)
+	}, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1261,7 +1345,7 @@ func (c *Client) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox stri
 		Inbox:  inbox,
 		WaitID: waitID,
 		Data:   data,
-	}, len(data) > MaxSmallFrameBytes)
+	}, len(data) > MaxSmallFrameBytes, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1274,7 +1358,7 @@ func (c *Client) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 		SubOp:   InboxOpClose,
 		ID:      id,
 		Closing: closing,
-	}, false)
+	}, false, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1288,7 +1372,7 @@ func (c *Client) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 		ID:     id,
 		Inbox:  inbox,
 		WaitID: waitID,
-	}, false)
+	}, false, true)
 	if err != nil {
 		return err
 	}
@@ -1300,7 +1384,7 @@ func (c *Client) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.Inb
 	resp, err := c.callInboxOp(ctx, InboxOpReq{
 		SubOp: InboxOpLoadWaits,
 		ID:    id,
-	}, true)
+	}, true, true)
 	if err != nil {
 		return statev2.InboxWaitSet{}, err
 	}
@@ -1312,11 +1396,12 @@ func (c *Client) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.Inb
 // ClaimFinalization acquires a first-writer-wins finalization claim on the
 // owning run shard. The claim survives run Delete until released or expired.
 func (c *Client) ClaimFinalization(ctx context.Context, md statev2.Metadata) (statev2.FinalizationClaim, error) {
-	respBytes, err := c.routeAndCallWithPolicy(
+	var resp FinalizationClaimResp
+	_, err := c.routeAndCallWithPolicy(
 		ctx,
 		c.routeRunFunc(md.ID.RunID),
 		MsgFinalizationClaim,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeFinalizationClaimReq(FinalizationClaimReq{
 				Header:   hdr,
 				SubOp:    FinalizationClaimAcquire,
@@ -1326,17 +1411,14 @@ func (c *Client) ClaimFinalization(ctx context.Context, md statev2.Metadata) (st
 		false,
 		false,
 		func(b []byte) (error, error) {
-			resp, decErr := DecodeFinalizationClaimResp(b)
+			var decErr error
+			resp, decErr = DecodeFinalizationClaimResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
 			return DecodeWireError(resp.Err), nil
 		},
 	)
-	if err != nil {
-		return statev2.FinalizationClaim{}, err
-	}
-	resp, err := DecodeFinalizationClaimResp(respBytes)
 	if err != nil {
 		return statev2.FinalizationClaim{}, err
 	}
@@ -1354,11 +1436,12 @@ func (c *Client) ClaimFinalization(ctx context.Context, md statev2.Metadata) (st
 }
 
 func (c *Client) releaseFinalizationClaim(ctx context.Context, md statev2.Metadata, handleID uint64) error {
-	respBytes, err := c.routeAndCall(
+	var resp FinalizationClaimResp
+	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(md.ID.RunID),
 		MsgFinalizationClaim,
-		func(hdr ClientHeader) ([]byte, error) {
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeFinalizationClaimReq(FinalizationClaimReq{
 				Header:   hdr,
 				SubOp:    FinalizationClaimRelease,
@@ -1368,17 +1451,14 @@ func (c *Client) releaseFinalizationClaim(ctx context.Context, md statev2.Metada
 		},
 		false,
 		func(b []byte) (error, error) {
-			resp, decErr := DecodeFinalizationClaimResp(b)
+			var decErr error
+			resp, decErr = DecodeFinalizationClaimResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
 			return DecodeWireError(resp.Err), nil
 		},
 	)
-	if err != nil {
-		return err
-	}
-	resp, err := DecodeFinalizationClaimResp(respBytes)
 	if err != nil {
 		return err
 	}
@@ -1391,6 +1471,16 @@ func (c *Client) callCoordinatorAdmin(
 	ctx context.Context,
 	msgID uint8,
 	payload []byte,
+	decodeErr func(respBytes []byte) (error, error),
+) ([]byte, error) {
+	return c.callCoordinatorAdminWithPolicy(ctx, msgID, payload, true, decodeErr)
+}
+
+func (c *Client) callCoordinatorAdminWithPolicy(
+	ctx context.Context,
+	msgID uint8,
+	payload []byte,
+	idempotent bool,
 	decodeErr func(respBytes []byte) (error, error),
 ) ([]byte, error) {
 	backoff := c.retryBackoff
@@ -1422,6 +1512,9 @@ func (c *Client) callCoordinatorAdmin(
 					return nil, ctx.Err()
 				}
 				if isFatalTransportError(rpcErr) {
+					return nil, rpcErr
+				}
+				if !idempotent && !isPreSendDialError(rpcErr) {
 					return nil, rpcErr
 				}
 				lastErr = rpcErr
@@ -1537,7 +1630,7 @@ func (c *Client) MoveShard(ctx context.Context, shardID uint32, fromNodeID, toNo
 		FromNodeID: fromNodeID,
 		ToNodeID:   toNodeID,
 	})
-	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminMoveShard, payload, func(b []byte) (error, error) {
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminMoveShard, payload, false, func(b []byte) (error, error) {
 		return DecodeErrorResp(b), nil
 	})
 	if err != nil {
