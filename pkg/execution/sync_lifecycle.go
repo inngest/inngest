@@ -217,8 +217,14 @@ type SyncLifecycleListener interface {
 	)
 
 	// OnStepGatewayRequestFinished is called synchronously when a step's
-	// offloaded request finishes, successfully or not. now is the caller's
-	// own "this just happened" timestamp — see OnFunctionFinished.
+	// offloaded request finishes, successfully or not. status is Completed on
+	// success, Errored when the error will be retried, and Failed once no
+	// attempts remain, matching executor.emitStepSpan's status switch.
+	// attempt is the zero-indexed attempt number (runCtx.AttemptCount()),
+	// used for step.attempt and (when status is Errored) to compute a
+	// per-attempt span identity (see tracing.RetryStepDynamicSeed). now is
+	// the caller's own "this just happened" timestamp — see
+	// OnFunctionFinished.
 	OnStepGatewayRequestFinished(
 		ctx context.Context,
 		md statev2.Metadata,
@@ -227,6 +233,8 @@ type SyncLifecycleListener interface {
 		gen statev1.GeneratorOpcode,
 		resp *http.Response,
 		userErr *statev1.UserError,
+		status enums.StepStatus,
+		attempt int,
 		now time.Time,
 	)
 
@@ -465,7 +473,7 @@ func (NoopSyncLifecycleListener) OnStepRunFinished(context.Context, statev2.Meta
 func (NoopSyncLifecycleListener) OnStepRunFailed(context.Context, statev2.Metadata, queue.Item, inngest.Edge, statev1.GeneratorOpcode, enums.StepStatus, int, time.Time) {
 }
 
-func (NoopSyncLifecycleListener) OnStepGatewayRequestFinished(context.Context, statev2.Metadata, queue.Item, inngest.Edge, statev1.GeneratorOpcode, *http.Response, *statev1.UserError, time.Time) {
+func (NoopSyncLifecycleListener) OnStepGatewayRequestFinished(context.Context, statev2.Metadata, queue.Item, inngest.Edge, statev1.GeneratorOpcode, *http.Response, *statev1.UserError, enums.StepStatus, int, time.Time) {
 }
 
 func (NoopSyncLifecycleListener) OnSleep(context.Context, statev2.Metadata, queue.Item, statev1.GeneratorOpcode, time.Time, time.Time) {

@@ -852,21 +852,22 @@ func resumeAttrs(pause statev1.Pause, r execution.ResumeRequest) *meta.Serializa
 	return attrs
 }
 
-func (l *listener) OnStepGatewayRequestFinished(ctx context.Context, md sv2.Metadata, item queue.Item, _ inngest.Edge, gen statev1.GeneratorOpcode, _ *http.Response, userErr *statev1.UserError, now time.Time) {
+func (l *listener) OnStepGatewayRequestFinished(ctx context.Context, md sv2.Metadata, item queue.Item, _ inngest.Edge, gen statev1.GeneratorOpcode, _ *http.Response, userErr *statev1.UserError, status enums.StepStatus, attempt int, now time.Time) {
 	attrs, startedAt, endedAt := stepAttrs(&gen, item, md, now)
-	// Approximates emitStepSpan's real switch (Errored if retryable, else
-	// Failed) as Failed only: retryability isn't derivable here (no
-	// runCtx/attempt count).
-	status := enums.StepStatusCompleted
 	if userErr != nil {
-		status = enums.StepStatusFailed
 		attrs.AddErr(errors.New(userErr.Message))
 	}
 	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, &status)
+	meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
+
+	seed := tracing.FinalizedStepDynamicSeed(gen.ID)
+	if status == enums.StepStatusErrored {
+		seed = tracing.RetryStepDynamicSeed(gen.ID, attempt)
+	}
 
 	mdPtr := safeMetadata(md)
 	_, _ = l.createSpan(ctx, tracingv3.SpanNameStep, &tracing.CreateSpanOptions{
-		Seed:       tracing.FinalizedStepDynamicSeed(gen.ID),
+		Seed:       seed,
 		Metadata:   mdPtr,
 		QueueItem:  &item,
 		Parent:     tracing.RunSpanRefFromMetadata(mdPtr),
