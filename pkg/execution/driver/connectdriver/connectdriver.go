@@ -258,6 +258,11 @@ func do(ctx, traceCtx context.Context, forwarder grpc.RequestForwarder, opts grp
 		attribute.Int("status_code", statusCode),
 	)
 
+	header := http.Header{}
+	for k, v := range resp.Headers {
+		header.Set(k, v)
+	}
+
 	return &httpdriver.Response{
 		Body:           resp.Body,
 		StatusCode:     statusCode,
@@ -267,7 +272,7 @@ func do(ctx, traceCtx context.Context, forwarder grpc.RequestForwarder, opts grp
 		RequestVersion: int(resp.RequestVersion),
 		IsSDK:          isSDK,
 		Sdk:            resp.SdkVersion,
-		Header:         http.Header{}, // not supported by connect
+		Header:         header,
 		SysErr:         sysErr,
 	}, err
 }

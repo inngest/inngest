@@ -1173,8 +1173,10 @@ type SDKResponse struct {
 	SystemTraceCtx []byte                 `protobuf:"bytes,11,opt,name=system_trace_ctx,json=systemTraceCtx,proto3" json:"system_trace_ctx,omitempty"`
 	UserTraceCtx   []byte                 `protobuf:"bytes,12,opt,name=user_trace_ctx,json=userTraceCtx,proto3" json:"user_trace_ctx,omitempty"`
 	RunId          string                 `protobuf:"bytes,13,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// response headers the executor reads, as an HTTP response would carry them
+	Headers       map[string]string `protobuf:"bytes,14,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SDKResponse) Reset() {
@@ -1296,6 +1298,13 @@ func (x *SDKResponse) GetRunId() string {
 		return x.RunId
 	}
 	return ""
+}
+
+func (x *SDKResponse) GetHeaders() map[string]string {
+	if x != nil {
+		return x.Headers
+	}
+	return nil
 }
 
 type WorkerReplyAckData struct {
@@ -2005,7 +2014,7 @@ const file_connect_v1_connect_proto_rawDesc = "" +
 	"\rfunction_slug\x18\x05 \x01(\tR\ffunctionSlug\x12%\n" +
 	"\fnew_lease_id\x18\x06 \x01(\tH\x00R\n" +
 	"newLeaseId\x88\x01\x01B\x0f\n" +
-	"\r_new_lease_id\"\xc6\x03\n" +
+	"\r_new_lease_id\"\xc2\x04\n" +
 	"\vSDKResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1d\n" +
@@ -2024,7 +2033,11 @@ const file_connect_v1_connect_proto_rawDesc = "" +
 	" \x01(\rR\x0erequestVersion\x12(\n" +
 	"\x10system_trace_ctx\x18\v \x01(\fR\x0esystemTraceCtx\x12$\n" +
 	"\x0euser_trace_ctx\x18\f \x01(\fR\fuserTraceCtx\x12\x15\n" +
-	"\x06run_id\x18\r \x01(\tR\x05runIdB\x0e\n" +
+	"\x06run_id\x18\r \x01(\tR\x05runId\x12>\n" +
+	"\aheaders\x18\x0e \x03(\v2$.connect.v1.SDKResponse.HeadersEntryR\aheaders\x1a:\n" +
+	"\fHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x0e\n" +
 	"\f_retry_after\"3\n" +
 	"\x12WorkerReplyAckData\x12\x1d\n" +
 	"\n" +
@@ -2141,7 +2154,7 @@ func file_connect_v1_connect_proto_rawDescGZIP() []byte {
 }
 
 var file_connect_v1_connect_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_connect_v1_connect_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_connect_v1_connect_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_connect_v1_connect_proto_goTypes = []any{
 	(GatewayMessageType)(0),                 // 0: connect.v1.GatewayMessageType
 	(SDKResponseStatus)(0),                  // 1: connect.v1.SDKResponseStatus
@@ -2167,32 +2180,34 @@ var file_connect_v1_connect_proto_goTypes = []any{
 	(*FlushResponse)(nil),                   // 21: connect.v1.FlushResponse
 	(*PubSubAckMessage)(nil),                // 22: connect.v1.PubSubAckMessage
 	(*SystemError)(nil),                     // 23: connect.v1.SystemError
-	nil,                                     // 24: connect.v1.ConnMetadata.AllWorkerGroupsEntry
-	nil,                                     // 25: connect.v1.ConnMetadata.SyncedWorkerGroupsEntry
-	(*v1.FeatureObservations)(nil),          // 26: sdk_feature_observations.v1.FeatureObservations
-	(*timestamppb.Timestamp)(nil),           // 27: google.protobuf.Timestamp
+	nil,                                     // 24: connect.v1.SDKResponse.HeadersEntry
+	nil,                                     // 25: connect.v1.ConnMetadata.AllWorkerGroupsEntry
+	nil,                                     // 26: connect.v1.ConnMetadata.SyncedWorkerGroupsEntry
+	(*v1.FeatureObservations)(nil),          // 27: sdk_feature_observations.v1.FeatureObservations
+	(*timestamppb.Timestamp)(nil),           // 28: google.protobuf.Timestamp
 }
 var file_connect_v1_connect_proto_depIdxs = []int32{
 	0,  // 0: connect.v1.ConnectMessage.kind:type_name -> connect.v1.GatewayMessageType
-	26, // 1: connect.v1.AppConfiguration.feature_observations:type_name -> sdk_feature_observations.v1.FeatureObservations
+	27, // 1: connect.v1.AppConfiguration.feature_observations:type_name -> sdk_feature_observations.v1.FeatureObservations
 	6,  // 2: connect.v1.WorkerConnectRequestData.auth_data:type_name -> connect.v1.AuthData
 	5,  // 3: connect.v1.WorkerConnectRequestData.apps:type_name -> connect.v1.AppConfiguration
 	17, // 4: connect.v1.WorkerConnectRequestData.system_attributes:type_name -> connect.v1.SystemAttributes
-	27, // 5: connect.v1.WorkerConnectRequestData.started_at:type_name -> google.protobuf.Timestamp
+	28, // 5: connect.v1.WorkerConnectRequestData.started_at:type_name -> google.protobuf.Timestamp
 	1,  // 6: connect.v1.SDKResponse.status:type_name -> connect.v1.SDKResponseStatus
-	24, // 7: connect.v1.ConnMetadata.all_worker_groups:type_name -> connect.v1.ConnMetadata.AllWorkerGroupsEntry
-	25, // 8: connect.v1.ConnMetadata.synced_worker_groups:type_name -> connect.v1.ConnMetadata.SyncedWorkerGroupsEntry
-	2,  // 9: connect.v1.ConnMetadata.status:type_name -> connect.v1.ConnectionStatus
-	27, // 10: connect.v1.ConnMetadata.last_heartbeat_at:type_name -> google.protobuf.Timestamp
-	17, // 11: connect.v1.ConnMetadata.attributes:type_name -> connect.v1.SystemAttributes
-	16, // 12: connect.v1.ConnGroup.conns:type_name -> connect.v1.ConnMetadata
-	27, // 13: connect.v1.PubSubAckMessage.ts:type_name -> google.protobuf.Timestamp
-	23, // 14: connect.v1.PubSubAckMessage.nack_reason:type_name -> connect.v1.SystemError
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	24, // 7: connect.v1.SDKResponse.headers:type_name -> connect.v1.SDKResponse.HeadersEntry
+	25, // 8: connect.v1.ConnMetadata.all_worker_groups:type_name -> connect.v1.ConnMetadata.AllWorkerGroupsEntry
+	26, // 9: connect.v1.ConnMetadata.synced_worker_groups:type_name -> connect.v1.ConnMetadata.SyncedWorkerGroupsEntry
+	2,  // 10: connect.v1.ConnMetadata.status:type_name -> connect.v1.ConnectionStatus
+	28, // 11: connect.v1.ConnMetadata.last_heartbeat_at:type_name -> google.protobuf.Timestamp
+	17, // 12: connect.v1.ConnMetadata.attributes:type_name -> connect.v1.SystemAttributes
+	16, // 13: connect.v1.ConnGroup.conns:type_name -> connect.v1.ConnMetadata
+	28, // 14: connect.v1.PubSubAckMessage.ts:type_name -> google.protobuf.Timestamp
+	23, // 15: connect.v1.PubSubAckMessage.nack_reason:type_name -> connect.v1.SystemError
+	16, // [16:16] is the sub-list for method output_type
+	16, // [16:16] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_connect_v1_connect_proto_init() }
@@ -2216,7 +2231,7 @@ func file_connect_v1_connect_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_connect_v1_connect_proto_rawDesc), len(file_connect_v1_connect_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -157,6 +157,8 @@ message SDKResponse {
 	bytes system_trace_ctx = 11;
 	bytes user_trace_ctx = 12;
 	string run_id = 13;
+	// response headers the executor reads, as an HTTP response would carry them
+	map<string, string> headers = 14;
 }
 
 message WorkerReplyAckData {
