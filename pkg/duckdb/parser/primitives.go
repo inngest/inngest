@@ -312,6 +312,12 @@ func operatorLiteralPrimitive() peg.Primitive {
 	return func(newNode func(peg.Node) *peg.Node, input string, pos int) (*peg.Node, int, bool) {
 		i := pos
 		for i < len(input) && strings.IndexByte(operatorChars, input[i]) >= 0 {
+			// Postgres/DuckDB's lexer stops an operator before `--` or `/*`
+			// (comment openers); consuming them would let a query smuggle
+			// comments out of a rendered operator token.
+			if strings.HasPrefix(input[i:], "--") || strings.HasPrefix(input[i:], "/*") {
+				break
+			}
 			i++
 		}
 		if i-pos > 1 && !strings.ContainsAny(input[pos:i], operatorTrailingSignExempt) {

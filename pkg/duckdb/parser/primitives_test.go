@@ -116,10 +116,19 @@ func TestOperatorLiteralPrimitive(t *testing.T) {
 		{"@-1", "@-"},
 		{"=~-1", "=~-"},
 		{"<->b", "<->"},
+		// Comment openers (`--`, `/*`) end an operator token instead of
+		// being consumed into it.
+		{"!-- comment", "!"},
+		{"!/* comment */", "!"},
+		{"+/* comment */", "+"},
 	} {
 		n, _, ok := op(testAlloc, tc.in, 0)
 		require.Truef(t, ok, "expected %q to match", tc.in)
 		require.Equal(t, tc.want, n.Text)
+	}
+	for _, in := range []string{"-- comment", "/* comment */"} {
+		_, _, ok := op(testAlloc, in, 0)
+		require.Falsef(t, ok, "OperatorLiteral must not claim %q", in)
 	}
 }
 
