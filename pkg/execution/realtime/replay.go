@@ -9,12 +9,18 @@ import (
 )
 
 const (
-	// MaxHold is the longest a key's messages are held after the last one,
-	// and how long they are held when the publisher does not say.
+	// MaxHold is how long a key's messages are held after the last one, when
+	// nothing releases the key first.
 	MaxHold = time.Hour
 	// MaxHeld is how many messages one key holds.  the oldest go first.
 	MaxHeld = 4000
 )
+
+// Releaser drops held messages.  whoever keeps what they stood in for calls
+// it once that is durable.
+type Releaser interface {
+	Release(ctx context.Context, t Topic, keys []string)
+}
 
 // Replayer returns the messages publishers asked a topic to hold.
 type Replayer interface {
@@ -31,24 +37,36 @@ func heldList(t Topic, key string) string {
 	return heldKeys(t) + ":" + key
 }
 
-// hold keeps content under the key and sets how long the key's messages
-// live from now, so a publisher's last message can shorten what it held.
-func (b *broadcaster) hold(ctx context.Context, t Topic, key, content string, d time.Duration) {
-	if d <= 0 || d > MaxHold {
-		d = MaxHold
-	}
+func (b *broadcaster) hold(ctx context.Context, t Topic, key, content string) {
 	list := heldList(t, key)
+	ttl := int64(MaxHold.Seconds())
 	for _, res := range b.pubc.DoMulti(
 		ctx,
 		b.pubc.B().Rpush().Key(list).Element(content).Build(),
 		b.pubc.B().Ltrim().Key(list).Start(-MaxHeld).Stop(-1).Build(),
-		b.pubc.B().Expire().Key(list).Seconds(int64(d.Seconds())).Build(),
+		b.pubc.B().Expire().Key(list).Seconds(ttl).Build(),
 		b.pubc.B().Sadd().Key(heldKeys(t)).Member(key).Build(),
-		b.pubc.B().Expire().Key(heldKeys(t)).Seconds(int64(MaxHold.Seconds())).Build(),
+		b.pubc.B().Expire().Key(heldKeys(t)).Seconds(ttl).Build(),
 	) {
 		if err := res.Error(); err != nil {
 			logger.StdlibLogger(ctx).Warn("error holding realtime message", "error", err)
 			return
+		}
+	}
+}
+
+// Release implements Releaser.
+func (b *broadcaster) Release(ctx context.Context, t Topic, keys []string) {
+	for _, key := range keys {
+		for _, res := range b.pubc.DoMulti(
+			ctx,
+			b.pubc.B().Del().Key(heldList(t, key)).Build(),
+			b.pubc.B().Srem().Key(heldKeys(t)).Member(key).Build(),
+		) {
+			if err := res.Error(); err != nil {
+				logger.StdlibLogger(ctx).Warn("error releasing realtime messages", "error", err)
+				return
+			}
 		}
 	}
 }

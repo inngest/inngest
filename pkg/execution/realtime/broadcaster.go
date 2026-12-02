@@ -489,7 +489,7 @@ func (b *broadcaster) Publish(ctx context.Context, m Message) {
 		// held before it is published, so a subscriber that listens and
 		// then replays misses nothing.
 		if m.Hold != "" {
-			b.hold(pubCtx, t, m.Hold, string(content), m.HoldFor)
+			b.hold(pubCtx, t, m.Hold, string(content))
 		}
 		b.redisPublish(pubCtx, t.String(), string(content))
 	}

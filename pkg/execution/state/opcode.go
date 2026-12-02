@@ -626,6 +626,16 @@ type LoopReturn struct {
 	// the ones the run was given in its inbox step.  the commit removes those
 	// events from the inbox, and an id that is not in the inbox is ignored.
 	Read map[string][]ulid.ULID `json:"read,omitempty"`
+	// Release names realtime messages that were held until State had what
+	// they stood in for.  they are dropped once State is committed.
+	Release []LoopRelease `json:"release,omitempty"`
+}
+
+// LoopRelease names held realtime messages by the keys they were held under.
+type LoopRelease struct {
+	Channel string   `json:"channel"`
+	Topic   string   `json:"topic"`
+	Keys    []string `json:"keys"`
 }
 
 // LoopWake starts a new run of the loop after the given duration.
