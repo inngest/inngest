@@ -90,6 +90,10 @@ func PlanBalance(t *Table, live func(node string) bool, maxMoves int) []Command 
 
 	used := make([]bool, len(t.Shards))
 	var cmds []Command
+	// Depose at most one source primary per wave so only one pod at a time
+	// temporarily leaves InSync while rebuilding (preserving single-pod /ready
+	// disruption budget).
+	var waveFrom string
 	for len(cmds) < maxMoves {
 		bestShard := -1
 		bestTo := ""
@@ -106,6 +110,9 @@ func PlanBalance(t *Table, live func(node string) bool, maxMoves int) []Command 
 				continue
 			}
 			from := row.Primary
+			if waveFrom != "" && from != waveFrom {
+				continue
+			}
 			fromCount := primaries[from]
 			for _, to := range row.InSync {
 				if to == from {
@@ -133,6 +140,9 @@ func PlanBalance(t *Table, live func(node string) bool, maxMoves int) []Command 
 		}
 		used[bestShard] = true
 		row := &t.Shards[bestShard]
+		if waveFrom == "" {
+			waveFrom = row.Primary
+		}
 		primaries[row.Primary]--
 		primaries[bestTo]++
 		cmds = append(cmds, ElectPrimary{

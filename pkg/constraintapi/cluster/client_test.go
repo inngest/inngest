@@ -2448,3 +2448,175 @@ func TestClientLosingHedgeDoesNotReadCallerMutatedRequest(t *testing.T) {
 		t.Fatal("follower did not report observed account ID")
 	}
 }
+
+func TestServerStreamWriterCloseDiscardsQueuedOnClosedStream(t *testing.T) {
+	st := &blockingSendStream{block: make(chan struct{})}
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newStreamWriter(st, cancel)
+
+	// Block writer in Send, queue more responses behind it, then unblock Send
+	// (simulating s.Close() before writer.close()) and ensure close returns
+	// immediately without attempting another Send for queued replies.
+	w.enqueue([]Response{{ID: 1}}, true)
+	eventually(t, time.Second, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.resps) == 0
+	}, "writer did not start initial Send")
+
+	w.enqueue([]Response{{ID: 2}}, true)
+	close(st.block)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("writer.close() hung")
+	}
+}
+
+func TestClientFastSwitchWakesWhenTableAdvancesAfterRefresh(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{}
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tblV1.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	oldPrimary := tblV1.Shards[0].Primary
+	newPrimary := "n1"
+	if oldPrimary == "n1" {
+		newPrimary = "n0"
+	}
+	tblV2 := tblV1.Clone()
+	require.NoError(t, tblV2.Apply(ElectPrimary{
+		Shard: 0,
+		Epoch: tblV1.Shards[0].Epoch,
+		Node:  newPrimary,
+	}))
+
+	var tablePtr atomic.Pointer[Table]
+	tablePtr.Store(tblV1)
+
+	var newPrimaryReqs atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tablePtr.Load()})
+					return
+				case RequestFrame:
+					if name == newPrimary {
+						newPrimaryReqs.Add(int32(len(f.Reqs)))
+					}
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Acquire: &constraintapi.CapacityAcquireResponse{}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:          net.Transport("client"),
+		Seeds:              []string{oldPrimary, newPrimary},
+		StreamsPerNode:     1,
+		RetryBackoff:       5 * time.Millisecond,
+		StreamStaleTimeout: 5 * time.Second,
+		FastSwitchTimeout:  20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Warm established stream to oldPrimary.
+	_, ierr := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+
+	// Blackhole oldPrimary while table is STILL v1 so the initial fastSwitch
+	// refresh completes with v1 (pre-failover).
+	net.Stall("client", oldPrimary)
+
+	// After 60ms (past fastSwitch + pre-failover refresh, well before 5s
+	// StreamStaleTimeout), advance the table to v2 via storeTable.
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		tablePtr.Store(tblV2)
+		cl.storeTable(tblV2)
+	}()
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, ierr = cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+	require.Less(t, time.Since(start), 300*time.Millisecond, "stalled fastSwitch caller must wake immediately when table advances")
+	require.Equal(t, int32(1), newPrimaryReqs.Load())
+}
+
+func TestClientDoRefreshSkipsDeadSeedsWhenLiveAnswered(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{
+		Version: 1,
+		RF:      2,
+		Nodes: map[string]NodeInfo{
+			"n0": {Addr: "n0", BootID: "b0"},
+			"n1": {Addr: "n1", BootID: "b1"},
+		},
+		Shards: []ShardRow{{Nonce: 1, Epoch: 1, Term: 1, Primary: "n0", Replicas: []string{"n0", "n1"}, InSync: []string{"n0", "n1"}}},
+	}
+
+	serve := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				if _, ok := m.(TableRequest); ok {
+					_ = s.Send(TableReply{Table: tblV1})
+					return
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serve("n0")
+	serve("n1")
+	serve("dead-seed")
+	net.Stall("client", "n0")
+	net.Stall("client", "dead-seed")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:    net.Transport("client"),
+		Seeds:        []string{"dead-seed", "n0"},
+		RetryBackoff: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// n1 answers v1 (same version); doRefresh must NOT probe dead-seed for 1s.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cl.doRefresh(ctx, "", "n0", tblV1)
+	require.Less(t, time.Since(start), 150*time.Millisecond, "doRefresh must skip dead static seeds once a live peer answered")
+}

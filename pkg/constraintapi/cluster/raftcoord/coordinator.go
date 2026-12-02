@@ -41,7 +41,9 @@ const defaultReplaceAfter = 10 * time.Second
 const defaultBalanceCooldown = 15 * time.Second
 
 // defaultBalanceMaxMoves caps how many shards one PlanBalance wave moves.
-const defaultBalanceMaxMoves = 16
+// Keeping waves small (4 shards from a single source node) bounds concurrent
+// Freeze/Export state transfers while converging a skewed cluster smoothly.
+const defaultBalanceMaxMoves = 4
 
 // Peer is one member of the Raft membership a cluster starts with.
 type Peer struct {

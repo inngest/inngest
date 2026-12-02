@@ -400,7 +400,8 @@ func TestPlanBalanceConvergesSkewedFiveNodeCluster(t *testing.T) {
 	require.Empty(t, PlanBalance(degraded, liveSet(nodes...), 16))
 	require.Empty(t, PlanBalance(tbl, liveSet("n1", "n2", "n3", "n4"), 16))
 
-	// Apply waves of at most 16 moves until balanced.
+	// Apply waves of at most 16 moves until balanced, verifying each wave
+	// deposes shards from at most one source node.
 	waves := 0
 	for {
 		cmds := PlanBalance(tbl, liveSet(nodes...), 16)
@@ -408,9 +409,13 @@ func TestPlanBalanceConvergesSkewedFiveNodeCluster(t *testing.T) {
 			break
 		}
 		require.LessOrEqual(t, len(cmds), 16)
+		sources := map[string]struct{}{}
 		for _, cmd := range cmds {
+			ep := cmd.(ElectPrimary)
+			sources[tbl.Shards[ep.Shard].Primary] = struct{}{}
 			require.NoError(t, tbl.Apply(cmd))
 		}
+		require.Len(t, sources, 1, "each balance wave must depose at most one source node")
 		waves++
 		require.Less(t, waves, 30, "rebalancing must converge quickly")
 	}

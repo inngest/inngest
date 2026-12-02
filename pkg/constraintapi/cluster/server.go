@@ -97,6 +97,15 @@ func (w *streamWriter) close() {
 	<-w.done
 }
 
+func (w *streamWriter) abort() {
+	w.mu.Lock()
+	w.closed = true
+	w.resps = nil
+	w.pendingAcks = 0
+	w.mu.Unlock()
+	w.cancel()
+}
+
 func (w *streamWriter) run() {
 	defer close(w.done)
 	var (
@@ -113,6 +122,12 @@ func (w *streamWriter) run() {
 
 	for {
 		w.mu.Lock()
+		if w.closed {
+			w.resps = nil
+			w.pendingAcks = 0
+			w.mu.Unlock()
+			return
+		}
 		if len(w.resps) > 0 {
 			// Detach the slice without reusing its backing array so zero-copy
 			// in-memory transports cannot observe mutations after Send.
@@ -130,14 +145,10 @@ func (w *streamWriter) run() {
 				stopTimer()
 			}
 			if err := w.s.Send(ResponseFrame{Ack: ack, Resps: batch}); err != nil {
-				w.cancel()
+				w.abort()
 				return
 			}
 			continue
-		}
-		if w.closed {
-			w.mu.Unlock()
-			return
 		}
 		pending := w.pendingAcks
 		w.mu.Unlock()
@@ -161,6 +172,12 @@ func (w *streamWriter) run() {
 		case <-ackC:
 			ackC = nil
 			w.mu.Lock()
+			if w.closed {
+				w.resps = nil
+				w.pendingAcks = 0
+				w.mu.Unlock()
+				return
+			}
 			if len(w.resps) > 0 {
 				w.mu.Unlock()
 				continue
@@ -170,7 +187,7 @@ func (w *streamWriter) run() {
 			w.mu.Unlock()
 			for range n {
 				if err := w.s.Send(ResponseFrame{Ack: true}); err != nil {
-					w.cancel()
+					w.abort()
 					return
 				}
 			}
@@ -254,6 +271,11 @@ func (n *Node) onRequests(first Message, s Stream) {
 	writer := newStreamWriter(s, cancel)
 
 	defer func() {
+		// Cancel ctx and close s first so blocked shard waiters
+		// (sw.pend.Wait) and a blocked streamWriter.Send unblock immediately
+		// rather than hanging wg.Wait() / writer.close().
+		cancel()
+		_ = s.Close()
 		for _, ch := range shardChs {
 			if ch != nil {
 				close(ch)
@@ -261,7 +283,6 @@ func (n *Node) onRequests(first Message, s Stream) {
 		}
 		wg.Wait()
 		writer.close()
-		_ = s.Close()
 	}()
 	// the stop runs before the deferred wait above.  that wait can block on
 	// a shard waiter, and the node would then never stop.
