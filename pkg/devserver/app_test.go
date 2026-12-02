@@ -28,6 +28,19 @@ func TestOptionsGraph(t *testing.T) {
 				debugAPI: true,
 			},
 		},
+		{
+			name: "in-memory constraint store",
+			exp: experiments{
+				inMemoryConstraintStore: true,
+			},
+		},
+		{
+			name: "in-memory constraint store with debug API",
+			exp: experiments{
+				inMemoryConstraintStore: true,
+				debugAPI:                true,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

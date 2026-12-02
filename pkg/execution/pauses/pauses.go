@@ -100,6 +100,12 @@ type Manager interface {
 	// or from block storage, depending on the pause
 	PauseByID(ctx context.Context, index Index, pauseID uuid.UUID) (*state.Pause, error)
 
+	// BufferedPauseByID fetches a pause only from the buffer, never from block storage.
+	// It can return any buffered pause. state.ErrPauseNotFound means the pause is
+	// absent from the buffer, not necessarily from block storage. Use PauseByID
+	// when flushed pauses must also be found. Signal pauses always remain buffered.
+	BufferedPauseByID(ctx context.Context, index Index, pauseID uuid.UUID) (*state.Pause, error)
+
 	// Write writes one or more pauses to the backing store.  Note that the index
 	// for each pause must be the same.
 	//
