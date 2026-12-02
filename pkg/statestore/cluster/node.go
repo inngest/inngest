@@ -145,8 +145,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.RF != 0 && cfg.RF != 2 && cfg.RF != 3 {
 		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
 	}
-	if cfg.CommitLevel == CommitLevelTwo {
+	switch cfg.CommitLevel {
+	case 0, CommitLevelPrimary, CommitLevelAll:
+	case CommitLevelTwo:
 		return nil, fmt.Errorf("%w: CommitLevelTwo is unsupported; use CommitLevelAll", ErrInvalidCommand)
+	default:
+		return nil, fmt.Errorf("%w: unsupported CommitLevel %d; use CommitLevelPrimary or CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
 	}
 	cfg = cfg.withDefaults()
 
@@ -202,8 +206,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	n.walDelay.Store(int64(cfg.WALDelay))
 	for range defaultIdemTombstoneWorkers {
-		n.bgWG.Add(1)
-		go n.tombstoneWorkerLoop()
+		n.startBGGoroutine(n.tombstoneWorkerLoop)
 	}
 
 	if n.coord != nil {
@@ -270,6 +273,23 @@ func (n *Node) IdemStore(shardID uint32) *IdemStore {
 	return ms.idem
 }
 
+// startBGGoroutine registers and launches a tracked background goroutine while
+// holding n.mu so Close cannot race n.bgWG.Wait with concurrent n.bgWG.Add calls.
+func (n *Node) startBGGoroutine(fn func()) bool {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return false
+	}
+	n.bgWG.Add(1)
+	n.mu.Unlock()
+	go func() {
+		defer n.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
 // Start registers the node (when connected to a leader coordinator), performs
 // an initial table reconciliation and heartbeat report, and starts background
 // table-watch and periodic report loops driven by the injected sys.Clock.
@@ -287,6 +307,11 @@ func (n *Node) Start(ctx context.Context) error {
 	n.mu.Unlock()
 
 	if n.coord != nil {
+		if refresher, ok := n.coord.(interface {
+			RefreshTable(context.Context) (*Table, error)
+		}); ok {
+			_, _ = refresher.RefreshTable(ctx)
+		}
 		n.maybeRegisterNode(ctx)
 		var reconciledVersion uint64
 		if tbl := n.currentTable(); tbl != nil && tbl.Version > 0 {
@@ -304,10 +329,15 @@ func (n *Node) Start(ctx context.Context) error {
 			}
 		}
 
-		n.bgWG.Add(3)
-		go n.watchLoop(n.nodeCtx, reconciledVersion)
-		go n.reportLoop(n.nodeCtx)
-		go n.walReclaimLoop(n.nodeCtx)
+		if !n.startBGGoroutine(func() { n.watchLoop(n.nodeCtx, reconciledVersion) }) {
+			return ErrReplicaClosed
+		}
+		if !n.startBGGoroutine(func() { n.reportLoop(n.nodeCtx) }) {
+			return ErrReplicaClosed
+		}
+		if !n.startBGGoroutine(func() { n.walReclaimLoop(n.nodeCtx) }) {
+			return ErrReplicaClosed
+		}
 	}
 	return nil
 }
@@ -349,6 +379,17 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 		return false
 	}
 	tbl := n.coord.Table()
+	if tbl == nil || tbl.Version == 0 {
+		if refresher, ok := n.coord.(interface {
+			RefreshTable(context.Context) (*Table, error)
+		}); ok {
+			refreshed, err := refresher.RefreshTable(ctx)
+			if err != nil {
+				return false
+			}
+			tbl = refreshed
+		}
+	}
 	if tbl != nil {
 		if existing, ok := tbl.Node(n.cfg.NodeID); ok {
 			if existing.Removed {
@@ -383,8 +424,6 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 }
 
 func (n *Node) watchLoop(ctx context.Context, initialSeenVersion uint64) {
-	defer n.bgWG.Done()
-
 	seenVersion := initialSeenVersion
 	for {
 		tbl, err := n.coord.Watch(ctx, seenVersion)
@@ -402,8 +441,6 @@ func (n *Node) watchLoop(ctx context.Context, initialSeenVersion uint64) {
 }
 
 func (n *Node) reportLoop(ctx context.Context) {
-	defer n.bgWG.Done()
-
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
 	stopped := false
@@ -449,8 +486,6 @@ func (n *Node) reportLoop(ctx context.Context) {
 // reclaims obsolete shared WAL segments on a dedicated goroutine so disk I/O
 // never stalls lease renewals in reportLoop.
 func (n *Node) walReclaimLoop(ctx context.Context) {
-	defer n.bgWG.Done()
-
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
 	stopped := false
@@ -610,9 +645,9 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		n.lastLeaderNowMS = reply.RaftLeaderNowMS
 	}
 	effectiveLeaderNowMS := n.lastLeaderNowMS
-	current := make([]*Replica, 0, len(n.replicas))
+	current := make([]*mountedShard, 0, len(n.replicas))
 	for _, ms := range n.replicas {
-		current = append(current, ms.replica)
+		current = append(current, ms)
 	}
 	closed := n.closed
 	n.mu.Unlock()
@@ -623,7 +658,8 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 			n.registered.Store(false)
 		}
 	}
-	for _, r := range current {
+	for _, ms := range current {
+		r := ms.replica
 		if tbl != nil && r.Mode() == ModePrimary {
 			sr, ok := tbl.Shard(r.ShardID())
 			if !ok || sr.Primary != n.cfg.NodeID || sr.Term > r.CurrentTerm() {
@@ -636,7 +672,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		r.OnReportAck(reqStartMono, reply.LeaseTTL, effectiveLeaderNowMS)
 	}
 	if tbl != nil && !closed {
-		for _, ms := range replicas {
+		for _, ms := range current {
 			if ms.replica.NeedsCatchup() {
 				if sr, ok := tbl.Shard(ms.shardID); ok && sr.Primary != "" && sr.Primary != n.cfg.NodeID {
 					n.maybeStartCatchup(ms, sr.Epoch)
@@ -645,12 +681,11 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		}
 	}
 
-	if adoptedTable != nil && !closed {
-		n.bgWG.Add(1)
-		go func(tbl *Table) {
-			defer n.bgWG.Done()
-			_ = n.ReconcileTable(n.nodeCtx, tbl)
-		}(adoptedTable)
+	if adoptedTable != nil {
+		tblToReconcile := adoptedTable
+		n.startBGGoroutine(func() {
+			_ = n.ReconcileTable(n.nodeCtx, tblToReconcile)
+		})
 	}
 	return reply, nil
 }
@@ -926,18 +961,25 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, epoch uint64) {
 	if ms.catchupFS == nil || n.transport == nil {
 		return
 	}
+	n.mu.Lock()
+	if n.closed || n.replicas[ms.shardID] != ms {
+		n.mu.Unlock()
+		return
+	}
 	ms.catchupMu.Lock()
 	if ms.catchingUp || (ms.catchupDoneEpoch == epoch && ms.replica.Mode() != ModeDeposed && !ms.replica.NeedsCatchup()) {
 		ms.catchupMu.Unlock()
+		n.mu.Unlock()
 		return
 	}
 	catchupCtx, cancel := context.WithCancel(n.nodeCtx)
 	ms.catchingUp = true
 	ms.catchupCancel = cancel
 	ms.catchupWG.Add(1)
-	ms.catchupMu.Unlock()
-
 	n.bgWG.Add(1)
+	ms.catchupMu.Unlock()
+	n.mu.Unlock()
+
 	go func() {
 		defer n.bgWG.Done()
 		defer ms.catchupWG.Done()
@@ -1828,7 +1870,6 @@ func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookup
 // --- Async IdemShard Tombstone Propagation ---
 
 func (n *Node) tombstoneWorkerLoop() {
-	defer n.bgWG.Done()
 	for {
 		select {
 		case <-n.nodeCtx.Done():
@@ -2288,11 +2329,9 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 				errors.Is(err, ErrShardNotFound) ||
 				errors.Is(err, ErrNodeNotFound)
 			if deterministicRejection && shard.Primary == n.cfg.NodeID {
-				n.bgWG.Add(1)
-				go func() {
-					defer n.bgWG.Done()
+				n.startBGGoroutine(func() {
 					_ = n.ReconcileTable(n.nodeCtx, n.currentTable())
-				}()
+				})
 			}
 			if errors.Is(err, ErrNotLeader) {
 				return &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}

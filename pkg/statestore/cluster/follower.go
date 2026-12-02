@@ -42,6 +42,7 @@ type Follower struct {
 	appliedLSN    uint64
 	prefixHash    uint64
 	needsCatchup  bool
+	applyDiverged bool
 	applyLat      *latencyWindow
 	recentHistory map[uint64]appliedMeta
 	historyRing   []uint64
@@ -176,6 +177,7 @@ func (f *Follower) SyncFromStore() {
 		f.prefixHash = 0
 	}
 	f.needsCatchup = false
+	f.applyDiverged = false
 	f.resetHistoryLocked()
 	f.mu.Unlock()
 }
@@ -200,12 +202,22 @@ func (f *Follower) State() (lastTerm, durableLSN, appliedLSN, prefixHash uint64)
 	return f.lastTerm, f.durableLSN, f.appliedLSN, f.prefixHash
 }
 
-// NeedsCatchup reports whether the follower latched a local apply divergence
-// requiring catchup before accepting further replication batches.
+// NeedsCatchup reports whether the follower latched a gap or divergence
+// requiring catchup.
 func (f *Follower) NeedsCatchup() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.needsCatchup
+	return f.needsCatchup || f.applyDiverged
+}
+
+// SetNeedsCatchup explicitly sets or clears the follower's catchup-required
+// latch. When set to true, inbound replication batches are also rejected until
+// state is rebuilt or caught up.
+func (f *Follower) SetNeedsCatchup(v bool) {
+	f.mu.Lock()
+	f.needsCatchup = v
+	f.applyDiverged = v
+	f.mu.Unlock()
 }
 
 // ApplyP99US returns the follower's recent P99 local apply latency in
@@ -238,7 +250,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		}
 	}
 
-	if f.needsCatchup {
+	if f.applyDiverged {
 		return ReplAckMsg{
 			ShardID:     f.shardID,
 			Epoch:       f.epoch,
@@ -321,6 +333,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	firstLSN := batch.Records[0].LSN
 	// Check for LSN gap above local applied state.
 	if firstLSN > f.appliedLSN+1 {
+		f.needsCatchup = true
 		return ReplAckMsg{
 			ShardID:     f.shardID,
 			Epoch:       f.epoch,
@@ -337,6 +350,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 
 	// Check exact prefix hash match when the batch starts right at appliedLSN+1.
 	if firstLSN == f.appliedLSN+1 && batch.PrevLSN == f.appliedLSN && batch.PrevPrefixHash != 0 && f.prefixHash != 0 && batch.PrevPrefixHash != f.prefixHash {
+		f.needsCatchup = true
 		return ReplAckMsg{
 			ShardID:     f.shardID,
 			Epoch:       f.epoch,
@@ -389,6 +403,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		for i := 0; i < applyStart; i++ {
 			rec := batch.Records[i]
 			if ok, reason := f.verifyOverlapRecordLocked(rec, anchorVerified); !ok {
+				f.needsCatchup = true
 				return ReplAckMsg{
 					ShardID:     f.shardID,
 					Epoch:       f.epoch,
@@ -405,6 +420,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		}
 	}
 	if applyStart >= len(batch.Records) {
+		f.needsCatchup = false
 		if batch.Term > f.term {
 			f.term = batch.Term
 		}
@@ -441,6 +457,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 			}
 		}
 		if rec.LSN != expectedLSN {
+			f.needsCatchup = true
 			return ReplAckMsg{
 				ShardID:     f.shardID,
 				Epoch:       f.epoch,
@@ -468,8 +485,11 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				// Step 1 appended records to the local WAL before Step 2 failed
 				// in-memory apply; refuse subsequent batches until state is
 				// rebuilt or caught up so retries can never silently skip records.
-				f.needsCatchup = true
+				f.applyDiverged = true
 				needCatchup = true
+			}
+			if needCatchup {
+				f.needsCatchup = true
 			}
 			return ReplAckMsg{
 				ShardID:     f.shardID,
@@ -488,6 +508,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	endMono := f.clock.MonoNow()
 	applyUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
 	f.applyLat.add(endMono, applyUS)
+	f.needsCatchup = false
 
 	if batch.Term > f.term {
 		f.term = batch.Term

@@ -316,8 +316,25 @@ func TestRaftLeaderKillAndGraceWindowEnforcement(t *testing.T) {
 	cur, _ := newLeader.coord.Table().Shard(shard.ShardID)
 	require.Equal(t, shard.Primary, cur.Primary, "must not promote during new Raft leader grace window")
 
-	// Advance clock past grace window and refresh follower report -> failover proceeds!
+	// Advance past the lease grace window (but still below NodeDeadAfter since
+	// the Raft leader turnover): the unreported old primary must remain
+	// protected until NodeDeadAfter elapses.
 	tc.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 100*time.Millisecond)
+	_, err = newLeader.coord.Report(ctx, cluster.NodeReport{
+		NodeID: follower,
+		BootID: "boot-f",
+		Shards: map[uint32]cluster.ShardReport{
+			shard.ShardID: {ShardID: shard.ShardID, LastTerm: 1, DurableLSN: 50, Open: true},
+		},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, ctrl.Step(ctx))
+	mid, _ := newLeader.coord.Table().Shard(shard.ShardID)
+	require.Equal(t, shard.Primary, mid.Primary, "must wait NodeDeadAfter after leader turnover before deposing an unreported primary")
+
+	// Advance past NodeDeadAfter and refresh follower report -> failover proceeds!
+	tc.clk.Advance(600 * time.Millisecond)
 	_, err = newLeader.coord.Report(ctx, cluster.NodeReport{
 		NodeID: follower,
 		BootID: "boot-f",

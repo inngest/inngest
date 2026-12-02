@@ -4032,3 +4032,45 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 		t.Fatalf("ScanRecentDeletedTombstones = %+v, want only idDeleted (%s)", recent, idDeleted.RunID)
 	}
 }
+
+func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	eng, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(1<<20),
+	)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	eng.SetCommittedLSN(100)
+	if got := eng.CommittedLSN(); got != 100 {
+		t.Fatalf("CommittedLSN = %d, want 100", got)
+	}
+	// Out-of-order lower value must never regress CommittedLSN.
+	eng.SetCommittedLSN(42)
+	if got := eng.CommittedLSN(); got != 100 {
+		t.Fatalf("CommittedLSN regressed to %d after SetCommittedLSN(42)", got)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				v := uint64(50 + ((id*37 + i*13) % 300))
+				eng.SetCommittedLSN(v)
+				if cur := eng.CommittedLSN(); cur < 100 {
+					t.Errorf("CommittedLSN regressed below baseline: %d", cur)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if got := eng.CommittedLSN(); got < 349 {
+		t.Fatalf("CommittedLSN = %d, want >= 349", got)
+	}
+}

@@ -188,11 +188,11 @@ func (e *Engine) CommittedLSN() uint64 {
 	return e.committedLSN.Load()
 }
 
-// SetCommittedLSN sets the engine's committed LSN watermark and wakes any
-// readers waiting for in-flight mutations at or below lsn to commit.
+// SetCommittedLSN monotonically advances the engine's committed LSN watermark
+// and wakes any readers waiting for in-flight mutations at or below lsn to
+// commit.
 func (e *Engine) SetCommittedLSN(lsn uint64) {
-	e.committedLSN.Store(lsn)
-	e.broadcastCommitWaiters()
+	e.advanceCommittedLSN(lsn)
 }
 
 func (e *Engine) advanceCommittedLSN(lsn uint64) {
@@ -696,7 +696,8 @@ func (e *Engine) ApplyReplicated(recs []wal.Record) error {
 			e.catchupColdRecoveredTombGen = nil
 			e.term.Store(rec.Term)
 			e.appliedLSN.Store(rec.LSN)
-			e.SetCommittedLSN(rec.LSN)
+			e.committedLSN.Store(rec.LSN)
+			e.broadcastCommitWaiters()
 		} else {
 			if e.catchupColdFlushedLSN != nil && rec.LSN > e.catchupColdMaxFlushedLSN {
 				e.catchupColdFlushedLSN = nil

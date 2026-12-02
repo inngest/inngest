@@ -1831,3 +1831,564 @@ func TestRejectCommitLevelTwoAndRemovedNodeDoesNotResurrect(t *testing.T) {
 	stillRemoved, ok := gc.coord.Table().Node(spare)
 	require.True(t, ok && stillRemoved.Removed, "removed node must never self-resurrect via SendReport")
 }
+
+// TestHandleFenceSerializesWithPromoteToPrimary verifies that a concurrent
+// HandleFence(higherTerm) cancels and awaits an in-flight promoteToPrimary
+// before fencing and returning, so the deposed replica never finishes opening
+// or writes a stale term barrier after HandleFence returns.
+func TestHandleFenceSerializesWithPromoteToPrimary(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	mt := cluster.NewMemTransport(clk)
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	wfs := sim.NewSimFS(sim.NewRand(8801))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
+	eng, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(2<<20),
+		engine.WithSharedWAL(wc),
+	)
+	require.NoError(t, err)
+	defer func() { _ = eng.Close() }()
+
+	proposeEntered := make(chan struct{})
+	proposeCtxDone := make(chan struct{})
+	rep, err := cluster.NewReplica(cluster.ReplicaConfig{
+		ShardID:     1,
+		Kind:        cluster.ShardKindRun,
+		NodeID:      "n1",
+		SelfAddr:    "n1:9000",
+		Engine:      eng,
+		WALCoord:    wc,
+		Transport:   mt,
+		Coordinator: coord,
+		Clock:       clk,
+		ProposeFunc: func(pctx context.Context, cmd cluster.Command) (*cluster.Table, error) {
+			if cmd.Type == cluster.CmdConfirmTermBarrier {
+				close(proposeEntered)
+				<-pctx.Done()
+				close(proposeCtxDone)
+				return nil, pctx.Err()
+			}
+			return coord.Propose(pctx, cmd)
+		},
+	})
+	require.NoError(t, err)
+	defer rep.Stop()
+
+	tbl := &cluster.Table{
+		Version: 1,
+		RF:      1,
+		Nodes: map[string]cluster.NodeRow{
+			"n1": {ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"},
+		},
+		RunShardIDs: []uint32{1},
+		Shards: map[uint32]cluster.ShardRow{
+			1: {
+				ShardID:          1,
+				Kind:             cluster.ShardKindRun,
+				Epoch:            1,
+				Term:             1,
+				MinCommittedTerm: 0,
+				Primary:          "n1",
+				Replicas:         []string{"n1"},
+				InSync:           []string{"n1"},
+			},
+		},
+	}
+
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- rep.ApplyTable(ctx, tbl)
+	}()
+
+	<-proposeEntered
+
+	// Fence at higher term while promoteToPrimary is blocked in CmdConfirmTermBarrier.
+	fenceResp := rep.HandleFence(cluster.FenceReqMsg{
+		ShardID: 1,
+		Term:    2,
+	})
+	require.True(t, fenceResp.OK)
+
+	// Promotion context MUST have been cancelled before HandleFence returned.
+	select {
+	case <-proposeCtxDone:
+	default:
+		t.Fatal("HandleFence returned before in-flight promotion was cancelled")
+	}
+
+	require.Error(t, <-applyDone)
+	require.False(t, rep.IsOpen(), "fenced replica must never open after HandleFence")
+	require.True(t, eng.IsFenced(), "backing engine must remain fenced after HandleFence")
+	require.Equal(t, cluster.ModeDeposed, rep.Mode())
+}
+
+// TestWaitCommittedFailsClosedWithoutReplicator verifies that WaitCommitted
+// returns ErrNotPrimary when a replica has no active replicator and the target
+// LSN is above the store's CommittedLSN, while immediately returning nil for
+// already-committed LSNs.
+func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	eng, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(1<<20),
+	)
+	require.NoError(t, err)
+	defer func() { _ = eng.Close() }()
+
+	rep, err := cluster.NewReplica(cluster.ReplicaConfig{
+		ShardID: 1,
+		Kind:    cluster.ShardKindRun,
+		NodeID:  "n1",
+		Engine:  eng,
+		Clock:   clk,
+	})
+	require.NoError(t, err)
+	defer rep.Stop()
+
+	eng.SetCommittedLSN(5)
+	require.NoError(t, rep.WaitCommitted(ctx, 5))
+	require.ErrorIs(t, rep.WaitCommitted(ctx, 6), cluster.ErrNotPrimary)
+}
+
+// TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData verifies that
+// on an RF=3 cluster with WALDelay > 0, when both followers crash and reboot
+// while the primary's WAL is still buffered, Controller Pass 2 shrinks both
+// rebooted followers, transitions the primary to RF=1 AutoSync (flushing its
+// buffered WAL immediately), allows both followers to catch up and rejoin, and
+// preserves 100% of acknowledged writes across a subsequent primary crash.
+func TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData(t *testing.T) {
+	ctx := context.Background()
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+			{ID: "n3", AZ: "az-c"},
+		},
+		rf:            3,
+		numRunShards:  1,
+		numIdemShards: 1,
+		walDelay:      5 * time.Second,
+		commitLevel:   cluster.CommitLevelAll,
+	})
+	sid := gc.coord.Table().RunShardIDs[0]
+
+	var ids []statev2.ID
+	for i := range 5 {
+		id := gateRunID(uint64(gc.clk.NowMS()), uint64(9000+i))
+		_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("rf3-dbl-%d", i), 64))
+		require.NoError(t, err)
+		_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+
+	sr0, _ := gc.coord.Table().Shard(sid)
+	prim := sr0.Primary
+	var followers []string
+	for _, nid := range sr0.InSync {
+		if nid != prim {
+			followers = append(followers, nid)
+		}
+	}
+	require.Len(t, followers, 2)
+
+	// Crash and immediately reboot BOTH followers while primary WAL is still buffered.
+	for _, f := range followers {
+		gc.crashNode(f, sim.PowerLossDropAll)
+	}
+	gc.clk.Advance(10 * time.Millisecond)
+	for i, f := range followers {
+		gc.restartNode(f, fmt.Sprintf("boot-dbl-%d", i+2))
+	}
+	gc.sendAllReports(ctx)
+	require.NoError(t, gc.ctrl.Step(ctx))
+
+	// Pass 2 must immediately shrink BOTH rebooted followers down to RF=1.
+	srShrunk, ok := gc.coord.Table().Shard(sid)
+	require.True(t, ok)
+	require.Equal(t, []string{prim}, srShrunk.InSync, "Pass 2 must shrink both rebooted followers on RF=3 under WALDelay")
+
+	// Primary must flush its buffered WAL durably upon entering RF=1 AutoSync
+	// (before or as the rebooted followers catch up and rejoin).
+	waitUntil(t, 5*time.Second, "primary flushes buffered WAL durably", func() bool {
+		gc.advanceClock(20 * time.Millisecond)
+		gc.sendAllReports(ctx)
+		_ = gc.ctrl.Step(ctx)
+		_, dur, _, _ := gc.nodes[prim].Engine(sid).WALState()
+		return dur >= gc.nodes[prim].Engine(sid).CommittedLSN() && dur > 0
+	})
+
+	// Wait for both rebooted followers to catch up and rejoin full RF=3 ISR.
+	waitUntil(t, 5*time.Second, "RF=3 full ISR restored after double follower reboot", func() bool {
+		gc.advanceClock(20 * time.Millisecond)
+		gc.sendAllReports(ctx)
+		_ = gc.ctrl.Step(ctx)
+		sr, _ := gc.coord.Table().Shard(sid)
+		return len(sr.InSync) == 3 && gc.nodes[sr.Primary].Replica(sid).IsOpen()
+	})
+
+	// Now crash the original primary and verify every acknowledged write survives!
+	gc.crashNode(prim, sim.PowerLossDropAll)
+	for range 10 {
+		gc.advanceClock(300 * time.Millisecond)
+		gc.sendAllReports(ctx)
+	}
+	require.NoError(t, gc.ctrl.Step(ctx))
+	waitUntil(t, 5*time.Second, "failover after double follower reboot", func() bool {
+		gc.advanceClock(20 * time.Millisecond)
+		gc.sendAllReports(ctx)
+		_ = gc.ctrl.Step(ctx)
+		sr, _ := gc.coord.Table().Shard(sid)
+		return sr.Primary != prim && sr.Primary != "" && gc.nodes[sr.Primary].Replica(sid).IsOpen()
+	})
+	_, err := gc.client.RefreshTable(ctx)
+	require.NoError(t, err)
+
+	for i, id := range ids {
+		steps, err := gc.client.LoadSteps(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf(`{"v":%d}`, i), string(steps["s1"]))
+	}
+}
+
+// TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone verifies:
+//   - SetCommittedLSN is strictly monotonic (lower values never regress it),
+//   - ReclaimWAL (both with and without snapFS) and SweepExpired preserve prior
+//     committed claims when a newer uncommitted overwrite exists,
+//   - applying an already-expired RecIdemTombstone deletes any older live entry.
+func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	wfs := sim.NewSimFS(sim.NewRand(9901))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
+	store, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  1,
+		Clock:    clk,
+		WALCoord: wc,
+	})
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	store.EnableCommitTracking(true)
+	store.Unfence(1)
+
+	// Commit LSN 1 immediately; hold LSN 2 uncommitted so we can verify
+	// ReclaimWAL (snapFS == nil) and Snapshot preserve the prior committed entry.
+	blockCh := make(chan struct{})
+	stagedLSN2 := make(chan struct{})
+	var blockOnce sync.Once
+	store.SetReplicationHook(&funcReplHook{fn: func(rctx context.Context, rec wal.Record) error {
+		if rec.LSN <= 1 {
+			store.SetCommittedLSN(rec.LSN)
+			return nil
+		}
+		blockOnce.Do(func() { close(stagedLSN2) })
+		select {
+		case <-blockCh:
+			return cluster.ErrNotPrimary
+		case <-rctx.Done():
+			return rctx.Err()
+		}
+	}})
+
+	run1 := ulid.Make()
+	gotID1, status1, err := store.Claim(ctx, "acct-1", "key-1", run1, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, cluster.IdemClaimCreated, status1)
+	require.Equal(t, run1, gotID1)
+
+	_, dur1, _, _ := store.WALState()
+	require.Equal(t, dur1, store.CommittedLSN())
+
+	// Out-of-order lower SetCommittedLSN must not regress CommittedLSN.
+	store.SetCommittedLSN(dur1 - 1)
+	require.Equal(t, dur1, store.CommittedLSN())
+
+	// Stage a tombstone overwrite WITHOUT advancing CommittedLSN.
+	tombErrCh := make(chan error, 1)
+	go func() {
+		tombErrCh <- store.TombstoneWithRunID(ctx, "acct-1", "key-1", run1, clk.NowMS()+int64(time.Hour/time.Millisecond))
+	}()
+	<-stagedLSN2
+	require.Equal(t, dur1, store.CommittedLSN())
+
+	// ReclaimWAL (snapFS == nil) and Snapshot() must preserve the prior committed claim!
+	require.NoError(t, store.ReclaimWAL())
+	snapBytes, err := store.Snapshot()
+	require.NoError(t, err)
+	close(blockCh)
+	require.Error(t, <-tombErrCh)
+
+	// Restore snapshot into a fresh IdemStore and verify key-1 is STILL claimed as run1 (not dropped).
+	wfs2 := sim.NewSimFS(sim.NewRand(9902))
+	w2, err := wal.Open(wfs2, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc2 := wal.NewNodeWALCoordinator(w2, clk)
+	defer func() { _ = wc2.Close() }()
+	store2, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  1,
+		Clock:    clk,
+		WALCoord: wc2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = store2.Close() }()
+	require.NoError(t, store2.Restore(snapBytes, 1, dur1, 0))
+	store2.Unfence(1)
+
+	gotID2, status2, err := store2.Claim(ctx, "acct-1", "key-1", ulid.Make(), time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, cluster.IdemClaimExists, status2)
+	require.Equal(t, run1, gotID2)
+
+	// Verify crash-replay of an expired tombstone deletes an earlier longer-lived
+	// claim instead of resurrecting it.
+	wfs3 := sim.NewSimFS(sim.NewRand(9903))
+	w3, err := wal.Open(wfs3, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc3 := wal.NewNodeWALCoordinator(w3, clk)
+	store3, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  1,
+		Clock:    clk,
+		WALCoord: wc3,
+	})
+	require.NoError(t, err)
+	store3.Unfence(1)
+
+	longRun := ulid.Make()
+	_, stLong, err := store3.Claim(ctx, "acct-1", "key-exp", longRun, 2*time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, cluster.IdemClaimCreated, stLong)
+	// Tombstone with a shorter expiry (10s) and flush to WAL.
+	shortExpMS := clk.NowMS() + int64(10*time.Second/time.Millisecond)
+	require.NoError(t, store3.TombstoneWithRunID(ctx, "acct-1", "key-exp", longRun, shortExpMS))
+	require.NoError(t, w3.Flush())
+	require.NoError(t, store3.Close())
+	require.NoError(t, wc3.Close())
+
+	// Advance clock by 30s so the 10s tombstone is expired while the 2h claim is still unexpired.
+	clk.Advance(30 * time.Second)
+
+	w3Reopen, err := wal.Open(wfs3, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc3Reopen := wal.NewNodeWALCoordinator(w3Reopen, clk)
+	defer func() { _ = wc3Reopen.Close() }()
+	store3Reopen, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  1,
+		Clock:    clk,
+		WALCoord: wc3Reopen,
+	})
+	require.NoError(t, err)
+	defer func() { _ = store3Reopen.Close() }()
+	store3Reopen.Unfence(1)
+
+	// Replay of the expired tombstone must have removed the older 2h claim.
+	run3 := ulid.Make()
+	gotID3, status3, err := store3Reopen.Claim(ctx, "acct-1", "key-exp", run3, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, cluster.IdemClaimCreated, status3)
+	require.Equal(t, run3, gotID3)
+}
+
+// TestNodeCloseConcurrentWithSendReport verifies that calling Node.Close
+// concurrently with SendReport and ReclaimSharedWAL never panics or triggers
+// WaitGroup races under -race.
+func TestNodeCloseConcurrentWithSendReport(t *testing.T) {
+	ctx := context.Background()
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+		},
+		rf:            2,
+		numRunShards:  1,
+		numIdemShards: 1,
+	})
+
+	target := gc.nodes["n2"]
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = target.SendReport(ctx)
+				_, _ = target.ReclaimSharedWAL()
+			}
+		}()
+	}
+	time.Sleep(2 * time.Millisecond)
+	_ = target.Close()
+	gc.nodes["n2"] = nil
+	wg.Wait()
+}
+
+// TestProposeTimeoutShrinkRefusesQuietPrimaryWhileFollowerLive verifies that
+// ProposeTimeoutShrink refuses to shrink a live follower when the requesting
+// primary has gone quiet relative to that follower (or lost its lease), while
+// still allowing a freshly reporting primary to shrink a peer.
+func TestProposeTimeoutShrinkRefusesQuietPrimaryWhileFollowerLive(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	sid := tbl.RunShardIDs[0]
+	sr, _ := coord.Table().Shard(sid)
+	prim := sr.Primary
+	foll := sr.InSync[1]
+	if foll == prim {
+		foll = sr.InSync[0]
+	}
+
+	// Both nodes report initially.
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: prim, BootID: "b" + prim[1:]})
+	require.NoError(t, err)
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: foll, BootID: "b" + foll[1:]})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		RF1CircuitBreakerRatio: 1.0, // Ensure refusal comes from quiet-primary check, not breaker.
+	})
+
+	// Primary goes quiet for 600ms (> LeaseTTL/3 = 500ms) while follower keeps reporting.
+	clk.Advance(600 * time.Millisecond)
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: foll, BootID: "b" + foll[1:]})
+	require.NoError(t, err)
+
+	err = ctrl.ProposeTimeoutShrink(ctx, sid, foll)
+	require.ErrorIs(t, err, cluster.ErrNotPrimary, "quiet primary must not shrink a live reporting follower")
+	afterQuiet, _ := coord.Table().Shard(sid)
+	require.Len(t, afterQuiet.InSync, 2)
+
+	// Once the primary's lease expires completely, shrink must still be refused.
+	clk.Advance(1000 * time.Millisecond)
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: foll, BootID: "b" + foll[1:]})
+	require.NoError(t, err)
+	err = ctrl.ProposeTimeoutShrink(ctx, sid, foll)
+	require.ErrorIs(t, err, cluster.ErrNotPrimary)
+
+	// Once the primary reports freshly again and the follower goes silent, shrink succeeds.
+	clk.Advance(2500 * time.Millisecond)
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: prim, BootID: "b" + prim[1:]})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid, foll))
+	afterShrink, _ := coord.Table().Shard(sid)
+	require.Equal(t, []string{prim}, afterShrink.InSync)
+}
+
+// TestReplicaStopCancelsInFlightTombstoneReemit verifies that Replica.Stop
+// cancels any in-flight recent-tombstone re-emit goroutine via r.stopCtx
+// instead of hanging until a 2-second SimClock timeout.
+func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	mt := cluster.NewMemTransport(clk)
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	wfs := sim.NewSimFS(sim.NewRand(9944))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
+	eng, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(2<<20),
+		engine.WithSharedWAL(wc),
+	)
+	require.NoError(t, err)
+	defer func() { _ = eng.Close() }()
+
+	// Seed a recently deleted run with an idempotency key so primary promotion
+	// spawns spawnRecentTombstoneReemit.
+	eng.Unfence(1)
+	id := gateRunID(uint64(clk.NowMS()), 42)
+	_, err = eng.Create(ctx, gateCreateState(id, "reemit-stop-key", 0))
+	require.NoError(t, err)
+	require.NoError(t, eng.Delete(ctx, id))
+	_, _, _, _ = eng.Fence()
+
+	reemitStarted := make(chan struct{})
+	reemitCtxErr := make(chan error, 1)
+	rep, err := cluster.NewReplica(cluster.ReplicaConfig{
+		ShardID:     1,
+		Kind:        cluster.ShardKindRun,
+		NodeID:      "n1",
+		SelfAddr:    "n1:9000",
+		Engine:      eng,
+		WALCoord:    wc,
+		Transport:   mt,
+		Coordinator: coord,
+		Clock:       clk,
+		OnReemitIdemTombstone: func(itemCtx context.Context, _ engine.DeletedTombstoneInfo) {
+			close(reemitStarted)
+			<-itemCtx.Done()
+			reemitCtxErr <- itemCtx.Err()
+		},
+	})
+	require.NoError(t, err)
+
+	tbl := &cluster.Table{
+		Version: 1,
+		RF:      1,
+		Nodes: map[string]cluster.NodeRow{
+			"n1": {ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"},
+		},
+		RunShardIDs: []uint32{1},
+		Shards: map[uint32]cluster.ShardRow{
+			1: {
+				ShardID:          1,
+				Kind:             cluster.ShardKindRun,
+				Epoch:            1,
+				Term:             2,
+				MinCommittedTerm: 2,
+				Primary:          "n1",
+				Replicas:         []string{"n1"},
+				InSync:           []string{"n1"},
+			},
+		},
+	}
+	require.NoError(t, rep.ApplyTable(ctx, tbl))
+	<-reemitStarted
+
+	// Stop without advancing SimClock: must cancel itemCtx and return promptly.
+	stopDone := make(chan struct{})
+	go func() {
+		rep.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Replica.Stop hung waiting on recent-tombstone re-emit goroutine")
+	}
+	require.ErrorIs(t, <-reemitCtxErr, context.Canceled)
+}

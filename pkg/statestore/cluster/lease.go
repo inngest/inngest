@@ -81,13 +81,14 @@ func (l *LeaseTracker) Revoke() {
 // CoordinatorLeaseBook tracks per-node lease bounds and leadership grace
 // windows on the coordinator leader using monotonic time.
 type CoordinatorLeaseBook struct {
-	mu               sync.Mutex
-	leaseTTL         time.Duration
-	maxDrift         time.Duration
-	leaderGraceUntil time.Duration
-	grantedUntil     map[string]time.Duration
-	reports          map[string]NodeReportState
-	promoting        map[string]int
+	mu                sync.Mutex
+	leaseTTL          time.Duration
+	maxDrift          time.Duration
+	leaderGraceUntil  time.Duration
+	grantedUntil      map[string]time.Duration
+	reports           map[string]NodeReportState
+	promoting         map[string]int
+	renewalBlockedTil map[string]time.Duration
 }
 
 // NewCoordinatorLeaseBook creates a lease book with the given lease TTL and
@@ -100,11 +101,12 @@ func NewCoordinatorLeaseBook(leaseTTL, maxDrift time.Duration) *CoordinatorLease
 		maxDrift = DefaultMaxLeaseDrift
 	}
 	return &CoordinatorLeaseBook{
-		leaseTTL:     leaseTTL,
-		maxDrift:     maxDrift,
-		grantedUntil: map[string]time.Duration{},
-		reports:      map[string]NodeReportState{},
-		promoting:    map[string]int{},
+		leaseTTL:          leaseTTL,
+		maxDrift:          maxDrift,
+		grantedUntil:      map[string]time.Duration{},
+		reports:           map[string]NodeReportState{},
+		promoting:         map[string]int{},
+		renewalBlockedTil: map[string]time.Duration{},
 	}
 }
 
@@ -128,6 +130,7 @@ func (b *CoordinatorLeaseBook) OnBecomeLeader(nowMono time.Duration) {
 	b.reports = map[string]NodeReportState{}
 	b.grantedUntil = map[string]time.Duration{}
 	b.promoting = map[string]int{}
+	b.renewalBlockedTil = map[string]time.Duration{}
 	b.leaderGraceUntil = nowMono + b.leaseTTL + b.maxDrift
 }
 
@@ -139,6 +142,7 @@ func (b *CoordinatorLeaseBook) OnLoseLeadership() {
 	b.reports = map[string]NodeReportState{}
 	b.grantedUntil = map[string]time.Duration{}
 	b.promoting = map[string]int{}
+	b.renewalBlockedTil = map[string]time.Duration{}
 }
 
 // RecordReport records a node heartbeat acknowledged at leader monotonic time
@@ -161,7 +165,7 @@ func (b *CoordinatorLeaseBook) RecordReport(rep NodeReport, nowMono time.Duratio
 		nowMono = prev.ReceivedMono
 	}
 
-	if b.promoting[rep.NodeID] > 0 {
+	if b.promoting[rep.NodeID] > 0 || nowMono < b.renewalBlockedTil[rep.NodeID] {
 		granted := b.grantedUntil[rep.NodeID]
 		b.reports[rep.NodeID] = NodeReportState{
 			Report:           cloned,
@@ -170,6 +174,7 @@ func (b *CoordinatorLeaseBook) RecordReport(rep NodeReport, nowMono time.Duratio
 		}
 		return granted, false
 	}
+	delete(b.renewalBlockedTil, rep.NodeID)
 
 	granted := nowMono + b.leaseTTL + b.maxDrift
 	if prevGranted, ok := b.grantedUntil[rep.NodeID]; ok && granted < prevGranted {
@@ -210,6 +215,19 @@ func (b *CoordinatorLeaseBook) EndPromotion(oldPrimary string) {
 		b.promoting[oldPrimary] = n - 1
 	} else {
 		delete(b.promoting, oldPrimary)
+	}
+}
+
+// BlockRenewalUntil suppresses fresh lease renewals for nodeID until leader
+// monotonic time reaches untilMono.
+func (b *CoordinatorLeaseBook) BlockRenewalUntil(nodeID string, untilMono time.Duration) {
+	if nodeID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if prev, ok := b.renewalBlockedTil[nodeID]; !ok || untilMono > prev {
+		b.renewalBlockedTil[nodeID] = untilMono
 	}
 }
 

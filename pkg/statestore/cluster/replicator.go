@@ -568,25 +568,25 @@ func (r *Replicator) RegisterExpanding(peerID string, fromLSN uint64) {
 		p.hasSlowSince = false
 		p.slowSince = 0
 		p.nextLSN = fromLSN
-		if fromLSN > 1 {
-			p.ackedLSN = fromLSN - 1
-		}
+		p.ackedLSN = fromLSN - 1
 		p.mu.Unlock()
 		signalWake(p.wakeCh)
+		advLSN, advanced, ready := r.recomputeCommittedLocked()
 		r.mu.Unlock()
+		r.fireCommitCallbacks(advLSN, advanced, ready)
 		// Immediately check if already caught up with zero lag (e.g. idle shard).
 		r.maybeNotifyExpandingReady(p)
 		return
 	}
 
 	p := r.newPeerLocked(peerID, false, true, fromLSN)
-	if fromLSN > 1 {
-		p.ackedLSN = fromLSN - 1
-	}
+	p.ackedLSN = fromLSN - 1
 	r.peers[peerID] = p
 	go r.peerLoop(p)
 	signalWake(p.wakeCh)
+	advLSN, advanced, ready := r.recomputeCommittedLocked()
 	r.mu.Unlock()
+	r.fireCommitCallbacks(advLSN, advanced, ready)
 
 	r.maybeNotifyExpandingReady(p)
 }
@@ -1104,7 +1104,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 		p.mu.Lock()
 		inSync := p.inSync
 		barrierOnly := p.expandBarrier && !p.expandProposed
-		if !ack.NeedCatchup && !inSync && barrierOnly {
+		if !ack.NeedCatchup && (inSync || barrierOnly) {
 			p.consecutiveErrs++
 		}
 		nonCatchupErrs := p.consecutiveErrs
@@ -1115,21 +1115,43 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 		if !ack.NeedCatchup && !inSync && barrierOnly && nonCatchupErrs >= 3 {
 			r.ClearExpandProposed(p.peerID)
 		}
+		if !ack.NeedCatchup && inSync && nonCatchupErrs >= 3 && r.cfg.OnSlowFollower != nil {
+			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		}
 		if ack.NeedCatchup {
 			nowMono := r.cfg.Clock.MonoNow()
 			p.mu.Lock()
 			inSync := p.inSync
 			barrierOnly := p.expandBarrier && !p.expandProposed
+			if ack.AppliedLSN < p.ackedLSN {
+				p.ackedLSN = ack.AppliedLSN
+			}
 			if inSync {
 				p.consecutiveErrs++
 			}
 			errs := p.consecutiveErrs
 			// If our cursor overshot the follower's applied LSN and the missing
 			// suffix is still retained in Tail, rewind once to stream directly
-			// from Tail before escalating.
+			// from Tail before escalating. If the follower is ahead of our
+			// cursor with a matching prefix hash in Tail, advance once so
+			// peers with truncated history skip directly to their LSN.
 			if errs <= 1 && ack.AppliedLSN+1 < p.nextLSN {
 				if _, inTail := r.cfg.Tail.Range(ack.AppliedLSN+1, 1); inTail {
 					p.nextLSN = ack.AppliedLSN + 1
+				}
+			} else if errs <= 1 && ack.AppliedLSN+1 > p.nextLSN {
+				targetNext := ack.AppliedLSN + 1
+				tailMax := r.cfg.Tail.MaxLSN()
+				if targetNext <= tailMax+1 {
+					if prevLSN, prevHash, ok := r.cfg.Tail.PrevStateFor(targetNext); ok &&
+						prevLSN == ack.AppliedLSN &&
+						(ack.PrefixHash == 0 || prevHash == 0 || ack.PrefixHash == prevHash) {
+						if targetNext == tailMax+1 && ack.AppliedLSN >= r.cfg.Tail.MinLSN() && r.cfg.Tail.MinLSN() > 0 {
+							p.nextLSN = ack.AppliedLSN
+						} else {
+							p.nextLSN = targetNext
+						}
+					}
 				}
 			}
 			shouldNotify := nowMono-p.lastNeedCatchupAt >= 100*time.Millisecond

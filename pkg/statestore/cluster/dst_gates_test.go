@@ -144,6 +144,9 @@ func (p *gatePartitionableCoord) Report(ctx context.Context, rep cluster.NodeRep
 }
 
 func (p *gatePartitionableCoord) LatestReports() map[string]cluster.NodeReportState {
+	if p.partitioned.Load() {
+		return nil
+	}
 	return p.inner.LatestReports()
 }
 
@@ -384,6 +387,24 @@ func (gc *gateCluster) coordForNode(nodeID string) cluster.Coordinator {
 	}
 }
 
+func (gc *gateCluster) ctrlForNode(nodeID string) *cluster.Controller {
+	if !gc.opts.partitionable {
+		return gc.ctrl
+	}
+	var cc cluster.ControllerConfig
+	if gc.opts.controllerCfg != nil {
+		cc = *gc.opts.controllerCfg
+	}
+	cc.Clock = gc.clk
+	if cc.FenceFunc == nil {
+		cc.FenceFunc = gc.sendFence
+	}
+	if cc.TransferPrepareFunc == nil {
+		cc.TransferPrepareFunc = gc.sendTransferPrepare
+	}
+	return cluster.NewController(gc.coordForNode(nodeID), cc)
+}
+
 func (gc *gateCluster) createNode(nodeID, bootID string) error {
 	spec := gc.nodeSpecs[nodeID]
 	disk := gc.disks[nodeID]
@@ -396,7 +417,7 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		ShardFSFactory:  disk.shardFactory(),
 		Clock:           gc.clk,
 		Coordinator:     gc.coordForNode(nodeID),
-		Controller:      gc.ctrl,
+		Controller:      gc.ctrlForNode(nodeID),
 		Transport:       gc.mt.Client(spec.Addr),
 		WALDelay:        gc.opts.walDelay,
 		WALSegmentBytes: gc.opts.walSegmentBytes,
@@ -2370,9 +2391,9 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				// Wait until healed victim rejoins all InSync sets.
 				var healTicks int
 				waitUntil(t, 8*time.Second, fmt.Sprintf("healed %s rejoins all InSync sets", victim), func() bool {
-					gc.advanceClock(1 * time.Millisecond)
+					gc.advanceClock(10 * time.Millisecond)
 					healTicks++
-					if healTicks%100 == 0 {
+					if healTicks%10 == 0 {
 						gc.sendAllReports(ctx)
 					}
 					curTbl := gc.coord.Table()
@@ -2676,6 +2697,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 
 type chaosRunLedger struct {
 	id              statev2.ID
+	idemKey         string
 	baseMetaSize    int
 	createdAcked    bool
 	deleteAttempted bool
@@ -2728,13 +2750,13 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 			}
 
 			gc := newGateCluster(t, gateClusterOpts{
-				baseMS:        1_760_000_000_000 + int64(seed)*100_000,
-				nodes:         specs,
-				rf:            prof.rf,
-				numRunShards:  1,
-				numIdemShards: 0,
-				walDelay:      prof.walDelay,
-				commitLevel:   cluster.CommitLevelAll,
+				baseMS:         1_760_000_000_000 + int64(seed)*100_000,
+				nodes:          specs,
+				rf:             prof.rf,
+				numRunShards:   1,
+				numIdemShards:  1,
+				walDelay:       prof.walDelay,
+				commitLevel:    cluster.CommitLevelAll,
 				reportInterval: 300 * time.Millisecond,
 				engineOpts: []engine.Option{
 					engine.WithArenaBytes(4 << 20),
@@ -2744,7 +2766,11 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				},
 			})
 
-			shardID := gc.coord.Table().RunShardIDs[0]
+			initTbl := gc.coord.Table()
+			shardID := initTbl.RunShardIDs[0]
+			idemShardID := initTbl.IdemShardIDs[0]
+			allShardIDs := []uint32{shardID, idemShardID}
+
 			bootGen := make(map[string]int, prof.rf)
 			for _, id := range gc.nodeOrder {
 				bootGen[id] = 1
@@ -2754,8 +2780,84 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				return fmt.Sprintf("%s-boot-%d", nodeID, bootGen[nodeID])
 			}
 
-			// Refresh table and drive reports + controller until the shard has
-			// an open primary.
+			// Track per-(shard, node, bootGen) maximum observed CommittedLSN so
+			// any regression on a live replica fails immediately.
+			maxCommittedByBoot := make(map[string]uint64)
+
+			checkInvariants := func(stage string, quiesced bool) {
+				t.Helper()
+				tbl := gc.coord.Table()
+				for _, sid := range allShardIDs {
+					sr, ok := tbl.Shard(sid)
+					if !ok {
+						t.Fatalf("%s: shard %d missing from routing table", stage, sid)
+					}
+					openCount := 0
+					for _, nid := range gc.nodeOrder {
+						n := gc.nodes[nid]
+						if n == nil {
+							continue
+						}
+						rep := n.Replica(sid)
+						if rep == nil {
+							continue
+						}
+						isOpen := rep.IsOpen()
+						mode := rep.Mode()
+						var isFenced bool
+						var commLSN uint64
+						if eng := n.Engine(sid); eng != nil {
+							isFenced = eng.IsFenced()
+							commLSN = eng.CommittedLSN()
+						} else if idem := n.IdemStore(sid); idem != nil {
+							isFenced = idem.IsFenced()
+							commLSN = idem.CommittedLSN()
+						}
+						if isOpen {
+							openCount++
+							if mode != cluster.ModePrimary {
+								t.Fatalf("%s: shard %d node %s is open while mode=%s", stage, sid, nid, mode)
+							}
+							if isFenced {
+								t.Fatalf("%s: shard %d node %s is open while backing store is fenced", stage, sid, nid)
+							}
+						}
+						bootKey := fmt.Sprintf("%d:%s:%d", sid, nid, bootGen[nid])
+						if prev, seen := maxCommittedByBoot[bootKey]; seen && commLSN < prev {
+							t.Fatalf("%s: shard %d node %s (boot %d) CommittedLSN regressed from %d to %d",
+								stage, sid, nid, bootGen[nid], prev, commLSN)
+						}
+						maxCommittedByBoot[bootKey] = commLSN
+
+						if quiesced {
+							if active := rep.ActiveCatchupSessions(); active != 0 {
+								t.Fatalf("%s: shard %d node %s leaked %d active catchup sessions at quiescence", stage, sid, nid, active)
+							}
+							if isOpen && rep.CurrentTerm() == sr.Term {
+								wantAutoSync := len(sr.InSync) == 1 && tbl.RF > 1
+								if got := n.WALCoordinator().IsAutoSync(sid); got != wantAutoSync {
+									t.Fatalf("%s: shard %d primary %s AutoSync=%v want %v (InSync=%v RF=%d)",
+										stage, sid, nid, got, wantAutoSync, sr.InSync, tbl.RF)
+								}
+							}
+						}
+					}
+					if openCount > 1 {
+						t.Fatalf("%s: shard %d has %d simultaneously open primaries (split-brain)", stage, sid, openCount)
+					}
+				}
+			}
+
+			reclaimAllLiveWALs := func() {
+				for _, nid := range gc.nodeOrder {
+					if n := gc.nodes[nid]; n != nil {
+						_, _ = n.ReclaimSharedWAL()
+					}
+				}
+			}
+
+			// Refresh table and drive reports + controller until all shards
+			// have an open primary.
 			waitPrimaryOpen := func(desc string) {
 				t.Helper()
 				ticks := 0
@@ -2766,18 +2868,25 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						gc.sendAllReports(ctx)
 						_ = gc.ctrl.Step(ctx)
 					}
-					sr, ok := gc.coord.Table().Shard(shardID)
-					if !ok || sr.Primary == "" {
-						return false
+					tbl := gc.coord.Table()
+					for _, sid := range allShardIDs {
+						sr, ok := tbl.Shard(sid)
+						if !ok || sr.Primary == "" {
+							return false
+						}
+						n := gc.nodes[sr.Primary]
+						if n == nil || n.Replica(sid) == nil || !n.Replica(sid).IsOpen() || sr.MinCommittedTerm < sr.Term {
+							return false
+						}
 					}
-					n := gc.nodes[sr.Primary]
-					return n != nil && n.Replica(shardID) != nil && n.Replica(shardID).IsOpen() && sr.MinCommittedTerm >= sr.Term
+					return true
 				})
 				gc.sendAllReports(ctx)
 				_, _ = gc.client.RefreshTable(ctx)
 			}
 
-			// Wait until all RF nodes are back in InSync and the primary is open.
+			// Wait until all RF nodes are back in InSync and primaries are open
+			// for every shard (both run shard and idempotency shard).
 			waitFullISR := func(desc string) {
 				t.Helper()
 				ticks := 0
@@ -2789,32 +2898,45 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						gc.sendAllReports(ctx)
 						_ = gc.ctrl.Step(ctx)
 					}
-					sr, ok := gc.coord.Table().Shard(shardID)
-					if ok && sr.Primary != "" && len(sr.InSync) == prof.rf {
-						n := gc.nodes[sr.Primary]
-						if n != nil && n.Replica(shardID) != nil && n.Replica(shardID).IsOpen() && sr.MinCommittedTerm >= sr.Term {
-							gc.sendAllReports(ctx)
-							_, _ = gc.client.RefreshTable(ctx)
-							return
+					tbl := gc.coord.Table()
+					allReady := true
+					for _, sid := range allShardIDs {
+						sr, ok := tbl.Shard(sid)
+						if !ok || sr.Primary == "" || len(sr.InSync) != prof.rf || sr.MinCommittedTerm < sr.Term {
+							allReady = false
+							break
 						}
+						n := gc.nodes[sr.Primary]
+						if n == nil || n.Replica(sid) == nil || !n.Replica(sid).IsOpen() {
+							allReady = false
+							break
+						}
+					}
+					if allReady {
+						gc.sendAllReports(ctx)
+						_, _ = gc.client.RefreshTable(ctx)
+						return
 					}
 					time.Sleep(2 * time.Millisecond)
 				}
-				sr, _ := gc.coord.Table().Shard(shardID)
 				var diag string
-				for _, nid := range gc.nodeOrder {
-					n := gc.nodes[nid]
-					if n == nil || n.Replica(shardID) == nil {
-						diag += fmt.Sprintf(" %s=nil", nid)
-						continue
+				for _, sid := range allShardIDs {
+					sr, _ := gc.coord.Table().Shard(sid)
+					diag += fmt.Sprintf("\n  shard %d=%+v", sid, sr)
+					for _, nid := range gc.nodeOrder {
+						n := gc.nodes[nid]
+						if n == nil || n.Replica(sid) == nil {
+							diag += fmt.Sprintf(" %s=nil", nid)
+							continue
+						}
+						rep := n.Replica(sid).BuildReport()
+						nd, _ := gc.coord.Table().Node(nid)
+						diag += fmt.Sprintf(" %s(mode=%s open=%v term=%d dur=%d app=%d comm=%d p99=%d deg=%v needC=%v canExp=%v)",
+							nid, rep.Role, rep.Open, rep.Term, rep.DurableLSN, rep.AppliedLSN, rep.CommittedLSN,
+							rep.LocalApplyP99US, nd.Degraded, rep.NeedsCatchup, gc.ctrl.CanExpandInSync(nid, sid, gc.clk.MonoNow()))
 					}
-					rep := n.Replica(shardID).BuildReport()
-					nd, _ := gc.coord.Table().Node(nid)
-					diag += fmt.Sprintf(" %s(mode=%s open=%v term=%d dur=%d app=%d comm=%d p99=%d deg=%v needC=%v canExp=%v)",
-						nid, rep.Role, rep.Open, rep.Term, rep.DurableLSN, rep.AppliedLSN, rep.CommittedLSN,
-						rep.LocalApplyP99US, nd.Degraded, rep.NeedsCatchup, gc.ctrl.CanExpandInSync(nid, shardID, gc.clk.MonoNow()))
 				}
-				t.Fatalf("timed out waiting for %s: shard=%+v%s", desc, sr, diag)
+				t.Fatalf("timed out waiting for %s:%s", desc, diag)
 			}
 
 			// Run a client call while pumping SimClock in a helper goroutine so
@@ -2870,6 +2992,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 					ent := &chaosRunLedger{
 						id:           id,
+						idemKey:      idemKey,
 						baseMetaSize: md.Metrics.MetadataSize,
 						createdAcked: true,
 						stepsAcked:   make(map[string][]byte),
@@ -2972,6 +3095,19 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						if exists {
 							t.Fatalf("%s: acknowledged deleted run %s resurrected", stage, rid)
 						}
+						if ent.idemKey != "" {
+							seq++
+							dupID := gateRunID(uint64(gc.clk.NowMS()), seq)
+							var dupErr error
+							runWithClock(func() {
+								opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+								defer cancel()
+								_, dupErr = gc.client.Create(opCtx, gateCreateState(dupID, ent.idemKey, 32))
+							})
+							if !errors.Is(dupErr, state.ErrIdentifierTombstone) {
+								t.Fatalf("%s: deleted run %s idemKey=%q allowed duplicate or wrong error: %v", stage, rid, ent.idemKey, dupErr)
+							}
+						}
 						continue
 					}
 					if ent.createdAcked && !ent.deleteAttempted && !exists {
@@ -2979,6 +3115,19 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 					if !exists {
 						continue
+					}
+					if ent.idemKey != "" && !ent.deleteAttempted {
+						seq++
+						dupID := gateRunID(uint64(gc.clk.NowMS()), seq)
+						var dupErr error
+						runWithClock(func() {
+							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+							defer cancel()
+							_, dupErr = gc.client.Create(opCtx, gateCreateState(dupID, ent.idemKey, 32))
+						})
+						if !errors.Is(dupErr, state.ErrIdentifierExists) {
+							t.Fatalf("%s: live run %s idemKey=%q allowed duplicate or wrong error: %v", stage, rid, ent.idemKey, dupErr)
+						}
 					}
 
 					var md statev2.Metadata
@@ -3059,7 +3208,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 				}
 				foll := followers[rng.IntN(len(followers))]
-				faultKind := rng.IntN(8)
+				faultKind := rng.IntN(10)
 
 				switch faultKind {
 				case 0:
@@ -3183,11 +3332,12 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					waitFullISR(fmt.Sprintf("round %d pre-inflight-transfer full ISR", round))
 					seq++
 					id := gateRunID(uint64(gc.clk.NowMS()), seq)
+					idemKey := fmt.Sprintf("chaos-%d-%d", seed, seq)
 					var createErr error
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						_, createErr = gc.client.Create(opCtx, gateCreateState(id, fmt.Sprintf("chaos-%d-%d", seed, seq), 64))
+						_, createErr = gc.client.Create(opCtx, gateCreateState(id, idemKey, 64))
 					})
 					if createErr != nil {
 						break
@@ -3204,6 +3354,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 					ent := &chaosRunLedger{
 						id:           id,
+						idemKey:      idemKey,
 						baseMetaSize: md.Metrics.MetadataSize,
 						createdAcked: true,
 						stepsAcked:   make(map[string][]byte),
@@ -3303,27 +3454,108 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					_ = gc.ctrl.Step(ctx)
 					waitPrimaryOpen(fmt.Sprintf("round %d dual-crash open", round))
 					waitFullISR(fmt.Sprintf("round %d dual-crash full ISR", round))
+
+				case 8:
+					// Double-follower quick reboot (on RF=3) or follower reboot
+					// + WAL reclaim (on RF=2) followed by writes and primary
+					// crash to exercise Pass-2 multi-follower shrink under WALDelay.
+					waitFullISR(fmt.Sprintf("round %d pre-multi-follower-reboot full ISR", round))
+					reclaimAllLiveWALs()
+					curSR, _ := gc.coord.Table().Shard(shardID)
+					curPrim := curSR.Primary
+					var rebootTargets []string
+					for _, nid := range curSR.InSync {
+						if nid != curPrim {
+							rebootTargets = append(rebootTargets, nid)
+						}
+					}
+					for _, nid := range rebootTargets {
+						gc.crashNode(nid, sim.PowerLossDropAll)
+					}
+					gc.clk.Advance(10 * time.Millisecond)
+					for _, nid := range rebootTargets {
+						gc.restartNode(nid, nextBootID(nid))
+					}
+					gc.sendAllReports(ctx)
+					_ = gc.ctrl.Step(ctx)
+					waitPrimaryOpen(fmt.Sprintf("round %d post-multi-follower-reboot open", round))
+					runWriteBurst(2)
+					waitFullISR(fmt.Sprintf("round %d post-multi-follower-reboot full ISR", round))
+					curSR, _ = gc.coord.Table().Shard(shardID)
+					curPrim = curSR.Primary
+					if curPrim != "" && gc.nodes[curPrim] != nil {
+						gc.crashNode(curPrim, sim.PowerLossDropAll)
+						gc.clk.Advance(10 * time.Millisecond)
+						gc.restartNode(curPrim, nextBootID(curPrim))
+					}
+					gc.sendAllReports(ctx)
+					_ = gc.ctrl.Step(ctx)
+					waitPrimaryOpen(fmt.Sprintf("round %d post-multi-follower-primary-crash open", round))
+					waitFullISR(fmt.Sprintf("round %d post-multi-follower-primary-crash full ISR", round))
+
+				case 9:
+					// Coordinator leader turnover with delayed primary report
+					// plus periodic WAL/idem.snap reclaim on all live nodes.
+					waitFullISR(fmt.Sprintf("round %d pre-leader-turnover full ISR", round))
+					reclaimAllLiveWALs()
+					curSR, _ := gc.coord.Table().Shard(shardID)
+					prevPrim := curSR.Primary
+					gc.coord.SetLeader(false)
+					gc.coord.SetLeader(true)
+					// Advance past lease grace window (but < NodeDeadAfter) while
+					// only reporting non-primary followers: primary must NOT be
+					// deposed prematurely after leader turnover.
+					gc.advanceClock(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 100*time.Millisecond)
+					for _, nid := range gc.nodeOrder {
+						if nid == prevPrim || gc.nodes[nid] == nil {
+							continue
+						}
+						_, _ = gc.nodes[nid].SendReport(ctx)
+					}
+					_ = gc.ctrl.Step(ctx)
+					afterGraceSR, _ := gc.coord.Table().Shard(shardID)
+					if afterGraceSR.Primary != prevPrim {
+						t.Fatalf("round %d: leader turnover deposed unreported primary %s before NodeDeadAfter (got %s)",
+							round, prevPrim, afterGraceSR.Primary)
+					}
+					gc.sendAllReports(ctx)
+					_ = gc.ctrl.Step(ctx)
+					reclaimAllLiveWALs()
+					waitFullISR(fmt.Sprintf("round %d post-leader-turnover full ISR", round))
 				}
 
+				if round%2 == 1 {
+					reclaimAllLiveWALs()
+				}
+				checkInvariants(fmt.Sprintf("round_%d_fault_%d_pre_burst", round, faultKind), false)
 				runWriteBurst(2)
 				verifyLedgerViaClient(fmt.Sprintf("round_%d_fault_%d", round, faultKind))
+				checkInvariants(fmt.Sprintf("round_%d_fault_%d_post_burst", round, faultKind), false)
 			}
 
-			// Quiescence: wait for full ISR, flush all peers, and verify
-			// bit-for-bit primary == follower parity across ALL InSync replicas.
+			// Quiescence: wait for full ISR, flush all peers on both run and
+			// idem shards, check structural invariants, and verify bit-for-bit
+			// primary == follower parity across ALL InSync replicas.
 			waitFullISR("final quiescence full ISR")
+			reclaimAllLiveWALs()
+			for _, sid := range allShardIDs {
+				sr, _ := gc.coord.Table().Shard(sid)
+				primNode := gc.nodes[sr.Primary]
+				if rep := primNode.Replica(sid).Replicator(); rep != nil {
+					runWithClock(func() {
+						fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+						defer cancel()
+						if _, err := rep.FlushPeers(fCtx); err != nil {
+							t.Errorf("final FlushPeers shard %d: %v", sid, err)
+						}
+					})
+				}
+			}
+			checkInvariants("final_quiescence", true)
+			verifyLedgerViaClient("final_quiescence")
+
 			finalSR, _ := gc.coord.Table().Shard(shardID)
 			finalPrim := gc.nodes[finalSR.Primary]
-			if rep := finalPrim.Replica(shardID).Replicator(); rep != nil {
-				runWithClock(func() {
-					fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					defer cancel()
-					if _, err := rep.FlushPeers(fCtx); err != nil {
-						t.Errorf("final FlushPeers: %v", err)
-					}
-				})
-			}
-			verifyLedgerViaClient("final_quiescence")
 
 			for _, rid := range runOrder {
 				ent := ledger[rid]

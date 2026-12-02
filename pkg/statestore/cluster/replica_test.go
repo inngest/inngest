@@ -904,6 +904,7 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 	if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
 		t.Fatalf("n1 ApplyTable: %v", err)
 	}
+	grantLease(n1.replica, clk, 30*time.Second)
 
 	// Inject slow latency ONLY on bulk frames (> 256 KiB): 25ms per bulk call.
 	var bulkCalls atomic.Int32

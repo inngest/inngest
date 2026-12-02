@@ -424,20 +424,33 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (c
 		return cluster.ReportReply{}, err
 	}
 
+	t0 := c.Table()
+	nodeRemoved := false
+	if node, ok := t0.Node(rep.NodeID); ok && node.Removed {
+		nodeRemoved = true
+	}
+
 	c.leaderMu.Lock()
 	if !c.isLeaderForTermLocked(term) {
 		c.leaderMu.Unlock()
 		return cluster.ReportReply{}, cluster.ErrNotLeader
 	}
-	_, leaseGranted := c.leases.RecordReport(rep, c.clock.MonoNow())
+	var leaseGranted bool
+	if !nodeRemoved {
+		_, leaseGranted = c.leases.RecordReport(rep, c.clock.MonoNow())
+	}
 	c.leaderMu.Unlock()
+
+	t := c.Table()
+	if node, ok := t.Node(rep.NodeID); ok && node.Removed {
+		leaseGranted = false
+	}
 
 	leaseTTL := c.leases.LeaseTTL()
 	if !leaseGranted {
 		leaseTTL = 0
 	}
 
-	t := c.Table()
 	reply := cluster.ReportReply{
 		TableVersion:    t.Version,
 		RaftLeaderNowMS: c.clock.NowMS(),
