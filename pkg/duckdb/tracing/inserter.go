@@ -9,101 +9,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/duckdb/driver"
-	"github.com/oklog/ulid/v2"
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
 
-// Span is one run trace span, as the listener's hooks produce it (via this
-// listener's own TracerProvider and spanExportRow). It is the source for
-// both inngest.run_trace_spans and, for run-level span names, inngest.runs.
-type Span struct {
-	AccountID    string
-	EnvID        string
-	AppID        string
-	AppName      string
-	FunctionID   string
-	FunctionSlug string
-	RunID        string
-	RunQueuedAt  time.Time
-
-	TraceID      string
-	SpanID       string
-	ParentSpanID string
-	Name         string
-	StartTime    time.Time
-	EndTime      time.Time
-
-	// Attributes is always set (a JSON object).
-	Attributes json.RawMessage
-	// Output and Error are the span's output envelope split
-	// (cqrs.SplitSpanOutputEnvelope): Output is its data value and Error its
-	// error value, nil unless the span failed. Output, Error and Input are
-	// nil when the span carries none (stored as NULL).
-	Output json.RawMessage
-	Error  json.RawMessage
-	Input  json.RawMessage
-}
-
-// Event is one received event, as OnEventReceived produces it.
-type Event struct {
-	AccountID  uuid.UUID
-	EnvID      uuid.UUID
-	InternalID ulid.ULID
-	ReceivedAt time.Time
-	Source     string
-	// SourceID is nil when the event has no ingest source ID (stored as NULL).
-	SourceID  *string
-	EventID   string
-	EventName string
-	EventTS   time.Time
-	// EventData and EventMeta are always set (EventData defaults to {}).
-	EventData json.RawMessage
-	EventMeta json.RawMessage
-	EventV    string
-}
-
-// RunMetadata is one metadata emission, as OnMetadataEntry produces it.
-type RunMetadata struct {
-	AccountID    string
-	EnvID        string
-	AppID        string
-	AppName      string
-	FunctionID   string
-	FunctionSlug string
-	RunID        string
-	RunQueuedAt time.Time
-	SpanID      string
-	Scope       string
-	Kind        string
-	IsUser      bool
-	Values      json.RawMessage
-	CreatedAt   time.Time
-	// Step fields are nil for run-scoped metadata.
-	StepID      *string
-	StepIndex   *int
-	StepAttempt *int
-	StepType    *string
-}
-
-// Inserter persists the entities the listener produces. The listener buffers
-// each entity type in its own batcher (batch.go) and calls the matching
-// method once per flushed batch, so an Inserter only does the write. Runs are
-// not an entity of their own here: they're derived from run-level spans, and
-// it's up to the Inserter how (DuckDBInserter builds inngest.runs rows from
-// each span batch; a ClickHouse-backed one would rely on a materialized view).
-//
-// Each entity's batcher runs on its own goroutine, so implementations must
-// be safe for concurrent calls across methods. A returned error drops that
-// batch after logging, except driver.ErrDisabled, which stops every batcher
-// sharing the listener's disabled state. If an Inserter also implements
-// interface{ Close() error }, the listener's Close calls it after every
-// batcher has drained.
-type Inserter interface {
-	InsertSpans(ctx context.Context, spans []Span) error
-	InsertEvents(ctx context.Context, events []Event) error
-	InsertRunMetadata(ctx context.Context, entries []RunMetadata) error
-}
+// Span, Event, RunMetadata, and Inserter alias the storage-agnostic trace v3
+// types in pkg/tracing/v3 so existing pkg/duckdb/tracing callers stay compatible.
+type (
+	Span        = tracingv3.Span
+	Event       = tracingv3.Event
+	RunMetadata = tracingv3.RunMetadata
+	Inserter    = tracingv3.Inserter
+)
 
 // DuckDBInserter is the Inserter for the DuckDB dual-write: one literal
 // multi-row INSERT per batch into inngest.<table> (span batches also
