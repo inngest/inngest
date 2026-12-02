@@ -11,13 +11,13 @@ import (
 
 // Span is one flat trace v3 span produced by the lifecycle listener.
 type Span struct {
-	AccountID    string
-	EnvID        string
-	AppID        string
+	AccountID    uuid.UUID
+	EnvID        uuid.UUID
+	AppID        uuid.UUID
 	AppName      string
-	FunctionID   string
+	FunctionID   uuid.UUID
 	FunctionSlug string
-	RunID        string
+	RunID        ulid.ULID
 	RunQueuedAt  time.Time
 
 	TraceID      string
@@ -58,13 +58,13 @@ type Event struct {
 
 // RunMetadata is one metadata emission produced by OnMetadataEntry.
 type RunMetadata struct {
-	AccountID    string
-	EnvID        string
-	AppID        string
+	AccountID    uuid.UUID
+	EnvID        uuid.UUID
+	AppID        uuid.UUID
 	AppName      string
-	FunctionID   string
+	FunctionID   uuid.UUID
 	FunctionSlug string
-	RunID        string
+	RunID        ulid.ULID
 	RunQueuedAt  time.Time
 	SpanID       string
 	Scope        string

@@ -13,15 +13,6 @@ import (
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
 
-// Span, Event, RunMetadata, and Inserter alias the storage-agnostic trace v3
-// types in pkg/tracing/v3 so existing pkg/duckdb/tracing callers stay compatible.
-type (
-	Span        = tracingv3.Span
-	Event       = tracingv3.Event
-	RunMetadata = tracingv3.RunMetadata
-	Inserter    = tracingv3.Inserter
-)
-
 // DuckDBInserter is the Inserter for the DuckDB dual-write: one literal
 // multi-row INSERT per batch into inngest.<table> (span batches also
 // write their runs rows, see InsertSpans).
@@ -63,7 +54,7 @@ const rollbackTimeout = 5 * time.Second
 // outright, so there spans and runs are 2 commits. If the runs commit fails
 // after the spans landed, the error is a partialFlushError so a retry only
 // redoes the runs insert.
-func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []Span) error {
+func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []tracingv3.Span) error {
 	if len(spans) == 0 {
 		return nil
 	}
@@ -89,7 +80,7 @@ func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []Span) error {
 	}
 	insertSpans := []string{fmt.Sprintf("INSERT INTO inngest.run_trace_spans (%s) SELECT %s FROM %s;", cols, cols, spanBatchTable)}
 	var insertRuns []string
-	if slices.ContainsFunc(spans, func(s Span) bool { return slices.Contains(runsMaterializingSpanNames, s.Name) }) {
+	if slices.ContainsFunc(spans, func(s tracingv3.Span) bool { return slices.Contains(runsMaterializingSpanNames, s.Name) }) {
 		insertRuns = []string{runsInsertSQL(spanBatchTable)}
 	}
 	drop := []string{"DROP TABLE " + spanBatchTable + ";"}
@@ -138,7 +129,7 @@ var eventColumns = []string{
 	"event_name", "event_ts", "event_data", "event_v", "event_meta", "bucket_at",
 }
 
-func (d *DuckDBInserter) InsertEvents(ctx context.Context, events []Event) error {
+func (d *DuckDBInserter) InsertEvents(ctx context.Context, events []tracingv3.Event) error {
 	bucketAt := bucketAtNow()
 	rows := make([][]any, len(events))
 	for i, e := range events {
@@ -155,7 +146,7 @@ var runMetadataColumns = []string{
 	"is_user", "values", "created_at", "step_id", "step_index", "step_attempt", "step_type", "bucket_at",
 }
 
-func (d *DuckDBInserter) InsertRunMetadata(ctx context.Context, entries []RunMetadata) error {
+func (d *DuckDBInserter) InsertRunMetadata(ctx context.Context, entries []tracingv3.RunMetadata) error {
 	bucketAt := bucketAtNow()
 	rows := make([][]any, len(entries))
 	for i, m := range entries {

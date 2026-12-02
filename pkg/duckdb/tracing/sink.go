@@ -8,29 +8,26 @@ import (
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
 
-// Sink aliases tracingv3.Sink so existing pkg/duckdb/tracing callers stay compatible.
-type Sink = tracingv3.Sink
-
 // BatchingSink buffers each entity type on its own bounded channel, drained
 // by a background batcher (batch.go) that flushes through an Inserter. Sends
 // never block: a full channel drops the entity and counts it.
 type BatchingSink struct {
-	spans    chan Span
-	events   chan Event
-	metadata chan RunMetadata
+	spans    chan tracingv3.Span
+	events   chan tracingv3.Event
+	metadata chan tracingv3.RunMetadata
 
 	droppedSpans    atomic.Int64
 	droppedEvents   atomic.Int64
 	droppedMetadata atomic.Int64
 
-	ins      Inserter
+	ins      tracingv3.Inserter
 	batchers []interface{ stop() }
 	wg       sync.WaitGroup
 }
 
 // NewBatchingSink returns a BatchingSink flushing through ins, with its
 // batcher goroutines already running. They run until Close.
-func NewBatchingSink(ins Inserter, opts ...Option) *BatchingSink {
+func NewBatchingSink(ins tracingv3.Inserter, opts ...Option) *BatchingSink {
 	o := defaultSetupOpts()
 	for _, apply := range opts {
 		apply(&o)
@@ -53,9 +50,9 @@ func NewBatchingSink(ins Inserter, opts ...Option) *BatchingSink {
 // batchers, so tests can observe buffering and drops directly.
 func newBatchingSinkChannels(spansCap, eventsCap, metadataCap int) *BatchingSink {
 	return &BatchingSink{
-		spans:    make(chan Span, spansCap),
-		events:   make(chan Event, eventsCap),
-		metadata: make(chan RunMetadata, metadataCap),
+		spans:    make(chan tracingv3.Span, spansCap),
+		events:   make(chan tracingv3.Event, eventsCap),
+		metadata: make(chan tracingv3.RunMetadata, metadataCap),
 	}
 }
 
@@ -70,7 +67,7 @@ func startBatcher[T any](s *BatchingSink, b *batcher[T]) {
 	}()
 }
 
-func (s *BatchingSink) SendSpan(_ context.Context, sp Span) {
+func (s *BatchingSink) SendSpan(_ context.Context, sp tracingv3.Span) {
 	select {
 	case s.spans <- sp:
 	default:
@@ -78,7 +75,7 @@ func (s *BatchingSink) SendSpan(_ context.Context, sp Span) {
 	}
 }
 
-func (s *BatchingSink) SendEvent(_ context.Context, e Event) {
+func (s *BatchingSink) SendEvent(_ context.Context, e tracingv3.Event) {
 	select {
 	case s.events <- e:
 	default:
@@ -86,7 +83,7 @@ func (s *BatchingSink) SendEvent(_ context.Context, e Event) {
 	}
 }
 
-func (s *BatchingSink) SendRunMetadata(_ context.Context, m RunMetadata) {
+func (s *BatchingSink) SendRunMetadata(_ context.Context, m tracingv3.RunMetadata) {
 	select {
 	case s.metadata <- m:
 	default:

@@ -14,6 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/tracing"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,23 +23,23 @@ import (
 // duckdb subprocess.
 type memInserter struct {
 	mu       sync.Mutex
-	spans    []Span
-	events   []Event
-	metadata []RunMetadata
+	spans    []tracingv3.Span
+	events   []tracingv3.Event
+	metadata []tracingv3.RunMetadata
 	batches  int
 	err      error
 	closed   bool
 }
 
-func (m *memInserter) InsertSpans(_ context.Context, spans []Span) error {
+func (m *memInserter) InsertSpans(_ context.Context, spans []tracingv3.Span) error {
 	return m.record(func() { m.spans = append(m.spans, spans...) })
 }
 
-func (m *memInserter) InsertEvents(_ context.Context, events []Event) error {
+func (m *memInserter) InsertEvents(_ context.Context, events []tracingv3.Event) error {
 	return m.record(func() { m.events = append(m.events, events...) })
 }
 
-func (m *memInserter) InsertRunMetadata(_ context.Context, entries []RunMetadata) error {
+func (m *memInserter) InsertRunMetadata(_ context.Context, entries []tracingv3.RunMetadata) error {
 	return m.record(func() { m.metadata = append(m.metadata, entries...) })
 }
 
@@ -60,10 +61,10 @@ func (m *memInserter) Close() error {
 	return nil
 }
 
-func (m *memInserter) snapshot() (spans []Span, events []Event, metadata []RunMetadata) {
+func (m *memInserter) snapshot() (spans []tracingv3.Span, events []tracingv3.Event, metadata []tracingv3.RunMetadata) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]Span(nil), m.spans...), append([]Event(nil), m.events...), append([]RunMetadata(nil), m.metadata...)
+	return append([]tracingv3.Span(nil), m.spans...), append([]tracingv3.Event(nil), m.events...), append([]tracingv3.RunMetadata(nil), m.metadata...)
 }
 
 // TestListenerWithInserterRoutesEntities proves NewListenerWithInserter
@@ -87,15 +88,15 @@ func TestListenerWithInserterRoutesEntities(t *testing.T) {
 	require.Equal(t, "app/test", events[0].EventName)
 	require.JSONEq(t, `{}`, string(events[0].EventData), "nil event data is normalized to {}")
 
-	var queued *Span
+	var queued *tracingv3.Span
 	for i := range spans {
 		if spans[i].Name == "executor.run.queued" {
 			queued = &spans[i]
 		}
 	}
 	require.NotNil(t, queued, "the run.queued span should reach InsertSpans")
-	require.Equal(t, md.ID.RunID.String(), queued.RunID)
-	require.Equal(t, md.ID.FunctionID.String(), queued.FunctionID)
+	require.Equal(t, md.ID.RunID, queued.RunID)
+	require.Equal(t, md.ID.FunctionID, queued.FunctionID)
 
 	require.NoError(t, l.(Closer).Close(context.Background()))
 	require.True(t, ins.closed, "Close should close an Inserter that implements Close")
@@ -130,25 +131,25 @@ func TestListenerWithInserterDropsFailedBatches(t *testing.T) {
 // it records each entity the moment the listener hands it over.
 type memSink struct {
 	mu       sync.Mutex
-	spans    []Span
-	events   []Event
-	metadata []RunMetadata
+	spans    []tracingv3.Span
+	events   []tracingv3.Event
+	metadata []tracingv3.RunMetadata
 	closed   bool
 }
 
-func (m *memSink) SendSpan(_ context.Context, s Span) {
+func (m *memSink) SendSpan(_ context.Context, s tracingv3.Span) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.spans = append(m.spans, s)
 }
 
-func (m *memSink) SendEvent(_ context.Context, e Event) {
+func (m *memSink) SendEvent(_ context.Context, e tracingv3.Event) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = append(m.events, e)
 }
 
-func (m *memSink) SendRunMetadata(_ context.Context, r RunMetadata) {
+func (m *memSink) SendRunMetadata(_ context.Context, r tracingv3.RunMetadata) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.metadata = append(m.metadata, r)
@@ -197,16 +198,16 @@ func TestListenerWithSinkSendsEntitiesSynchronously(t *testing.T) {
 	var names []string
 	for _, s := range sink.spans {
 		names = append(names, s.Name)
-		require.Equal(t, md.ID.RunID.String(), s.RunID)
+		require.Equal(t, md.ID.RunID, s.RunID)
 	}
 	require.Contains(t, names, "executor.run.queued")
 
 	require.Len(t, sink.metadata, 1)
-	require.Equal(t, md.ID.Tenant.AppID.String(), sink.metadata[0].AppID)
+	require.Equal(t, md.ID.Tenant.AppID, sink.metadata[0].AppID)
 	require.Equal(t, "test-app", sink.metadata[0].AppName)
-	require.Equal(t, md.ID.FunctionID.String(), sink.metadata[0].FunctionID)
+	require.Equal(t, md.ID.FunctionID, sink.metadata[0].FunctionID)
 	require.Equal(t, "test-app-fn", sink.metadata[0].FunctionSlug)
-	require.Equal(t, md.ID.RunID.String(), sink.metadata[0].RunID)
+	require.Equal(t, md.ID.RunID, sink.metadata[0].RunID)
 	require.Equal(t, metadata.Kind("test.kind").Suffix(), sink.metadata[0].Kind)
 	require.Nil(t, sink.metadata[0].StepID, "run-scoped metadata has no step")
 	require.Nil(t, sink.metadata[0].StepType, "run-scoped metadata has no step type")
@@ -219,9 +220,9 @@ func TestListenerWithSinkSendsEntitiesSynchronously(t *testing.T) {
 
 // Compile-time checks.
 var (
-	_ Inserter                        = (*DuckDBInserter)(nil)
-	_ Inserter                        = (*memInserter)(nil)
-	_ Sink                            = (*BatchingSink)(nil)
-	_ Sink                            = (*memSink)(nil)
+	_ tracingv3.Inserter              = (*DuckDBInserter)(nil)
+	_ tracingv3.Inserter              = (*memInserter)(nil)
+	_ tracingv3.Sink                  = (*BatchingSink)(nil)
+	_ tracingv3.Sink                  = (*memSink)(nil)
 	_ execution.SyncLifecycleListener = (*listener)(nil)
 )
