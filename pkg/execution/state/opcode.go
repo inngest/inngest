@@ -636,8 +636,8 @@ type LoopPublish struct {
 	Channel string          `json:"channel"`
 	Topic   string          `json:"topic"`
 	Data    json.RawMessage `json:"data"`
-	// Release drops the messages held under this key on the topic.
-	Release string `json:"release,omitempty"`
+	// Release drops the messages held under these keys on the topic.
+	Release []string `json:"release,omitempty"`
 }
 
 // LoopWake starts a new run of the loop after the given duration.

@@ -585,7 +585,7 @@ func (a *api) getStreamMessage(r *http.Request) (Message, error) {
 		CreatedAt: time.Now(),
 	}
 	msg.Hold = r.URL.Query().Get("hold")
-	msg.Release = r.URL.Query().Get("release")
+	msg.Release = r.URL.Query()["release"]
 	if runID := r.URL.Query().Get("run_id"); runID != "" {
 		msg.RunID, _ = ulid.Parse(runID)
 	}

@@ -492,8 +492,8 @@ func (b *broadcaster) Publish(ctx context.Context, m Message) {
 			b.hold(pubCtx, t, m.Hold, string(content))
 		}
 		b.redisPublish(pubCtx, t.String(), string(content))
-		if m.Release != "" {
-			b.release(pubCtx, t, m.Release)
+		for _, key := range m.Release {
+			b.release(pubCtx, t, key)
 		}
 	}
 }
