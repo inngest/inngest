@@ -130,9 +130,11 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	require.Equal(t, uint64(1), before.MinCommittedTerm)
 
 	// Re-register the primary node with a brand-new BootID (simulating restart).
-	// On a multi-member InSync shard, the restarted node is ejected from InSync
-	// and Primary is cleared so a surviving replica is elected, while Replicas
-	// and MinCommittedTerm are strictly preserved.
+	// CmdRegisterNode must never wipe shards or blindly eject nodes from InSync
+	// (which would make dual-crash recovery depend on registration order);
+	// instead it preserves Replicas, InSync, Term, MinCommittedTerm,
+	// PrimaryBootID, and InSyncBootIDs so the controller can distinguish
+	// un-rebooted live ISR peers from rebooted peers.
 	tbl, err = tbl.Apply(cluster.Command{
 		Type: cluster.CmdRegisterNode,
 		Node: cluster.NodeRow{
@@ -148,36 +150,39 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	node, ok := tbl.Node(s1.Primary)
 	require.True(t, ok)
 	require.Equal(t, "boot-restarted-99", node.BootID)
+	require.Equal(t, before.PrimaryBootID, node.PrevBootID)
 	require.Equal(t, "10.0.1.99:7000", node.Addr)
 	require.False(t, node.Removed)
 
 	after, _ := tbl.Shard(s1.ShardID)
 	require.Equal(t, before.Replicas, after.Replicas)
+	require.Equal(t, before.InSync, after.InSync)
 	require.Equal(t, before.MinCommittedTerm, after.MinCommittedTerm)
-	require.Equal(t, "", after.Primary)
-	require.Equal(t, "", after.PrimaryBootID)
-	require.Equal(t, before.Term+1, after.Term)
-	require.Equal(t, before.Epoch+1, after.Epoch)
-	require.NotContains(t, after.InSync, s1.Primary)
-	require.Len(t, after.InSync, 1)
+	require.Equal(t, before.Primary, after.Primary)
+	require.Equal(t, before.PrimaryBootID, after.PrimaryBootID)
+	require.Equal(t, before.InSyncBootIDs, after.InSyncBootIDs)
+	require.Equal(t, before.Term, after.Term)
+	require.Equal(t, before.Epoch, after.Epoch)
 
-	// When the sole remaining InSync member restarts with a new BootID, the
-	// shard must never be wiped to empty: Term, MinCommittedTerm, Replicas, and
-	// the single-member InSync slice are strictly preserved.
-	soleNode := after.InSync[0]
+	// Re-registering the second InSync member as well (simulating dual crash)
+	// also preserves both nodes in InSync with their pre-crash InSyncBootIDs.
+	otherNode := after.InSync[1]
+	if otherNode == s1.Primary {
+		otherNode = after.InSync[0]
+	}
 	tbl, err = tbl.Apply(cluster.Command{
 		Type: cluster.CmdRegisterNode,
 		Node: cluster.NodeRow{
-			ID:     soleNode,
-			BootID: "boot-sole-restarted",
+			ID:     otherNode,
+			BootID: "boot-other-restarted",
 		},
 	})
 	require.NoError(t, err)
-	afterSole, _ := tbl.Shard(s1.ShardID)
-	require.Equal(t, after.Replicas, afterSole.Replicas)
-	require.Equal(t, after.InSync, afterSole.InSync)
-	require.Equal(t, after.Term, afterSole.Term)
-	require.Equal(t, after.MinCommittedTerm, afterSole.MinCommittedTerm)
+	afterBoth, _ := tbl.Shard(s1.ShardID)
+	require.Equal(t, after.Replicas, afterBoth.Replicas)
+	require.Equal(t, after.InSync, afterBoth.InSync)
+	require.Equal(t, after.Term, afterBoth.Term)
+	require.Equal(t, after.MinCommittedTerm, afterBoth.MinCommittedTerm)
 }
 
 func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {

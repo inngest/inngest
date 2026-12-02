@@ -62,11 +62,15 @@ type idemMapKey struct {
 }
 
 type idemEntry struct {
-	runID       ulid.ULID
-	expiresAtMS int64
-	tombstoned  bool
-	walLSN      uint64
-	prevLSN     uint64
+	runID           ulid.ULID
+	expiresAtMS     int64
+	tombstoned      bool
+	walLSN          uint64
+	hasPrev         bool
+	prevRunID       ulid.ULID
+	prevExpiresAtMS int64
+	prevTombstoned  bool
+	prevLSN         uint64
 }
 
 type idemSnapItem struct {
@@ -386,17 +390,20 @@ func (s *IdemStore) TombstoneWithRunID(
 			return err
 		}
 
-		var prevLSN uint64
-		if exists {
-			prevLSN = cur.walLSN
-		}
-		st.entries[mk] = idemEntry{
+		nextEnt := idemEntry{
 			runID:       targetRunID,
 			expiresAtMS: targetExp,
 			tombstoned:  true,
 			walLSN:      sa.LSN,
-			prevLSN:     prevLSN,
 		}
+		if exists {
+			nextEnt.hasPrev = true
+			nextEnt.prevRunID = cur.runID
+			nextEnt.prevExpiresAtMS = cur.expiresAtMS
+			nextEnt.prevTombstoned = cur.tombstoned
+			nextEnt.prevLSN = cur.walLSN
+		}
+		st.entries[mk] = nextEnt
 		st.mu.Unlock()
 
 		return s.finishWAL(ctx, sa, rec)
@@ -569,14 +576,28 @@ func (s *IdemStore) ReclaimWAL() error {
 			st := &s.stripes[i]
 			st.mu.Lock()
 			for k, ent := range st.entries {
-				if nowMS >= ent.expiresAtMS {
-					delete(st.entries, k)
-					continue
-				}
 				if ent.walLSN <= safeLSN {
+					if nowMS >= ent.expiresAtMS {
+						delete(st.entries, k)
+						continue
+					}
 					items = append(items, idemSnapItem{mk: k, ent: ent})
-				} else if ent.prevLSN > 0 && ent.prevLSN <= safeLSN {
-					if minPrevLSN == 0 || ent.prevLSN < minPrevLSN {
+				} else if ent.hasPrev && ent.prevLSN <= safeLSN {
+					// An uncommitted overwrite is in flight for an already-committed
+					// entry: emit the prior committed entry into idem.snap so a crash
+					// or deposition rebuild never loses the committed idempotency key.
+					if nowMS < ent.prevExpiresAtMS {
+						items = append(items, idemSnapItem{
+							mk: k,
+							ent: idemEntry{
+								runID:       ent.prevRunID,
+								expiresAtMS: ent.prevExpiresAtMS,
+								tombstoned:  ent.prevTombstoned,
+								walLSN:      ent.prevLSN,
+							},
+						})
+					}
+					if ent.prevLSN > 0 && (minPrevLSN == 0 || ent.prevLSN < minPrevLSN) {
 						minPrevLSN = ent.prevLSN
 					}
 				}
@@ -814,15 +835,30 @@ func (s *IdemStore) Snapshot() ([]byte, error) {
 		entry     idemEntry
 	}
 	var items []snapItem
+	trackCommit := s.commitTracking.Load()
+	safeLSN := s.committedLSN.Load()
 	for i := range s.stripes {
 		st := &s.stripes[i]
 		st.mu.RLock()
 		for k, ent := range st.entries {
-			if nowMS < ent.expiresAtMS {
+			if !trackCommit || ent.walLSN <= safeLSN {
+				if nowMS < ent.expiresAtMS {
+					items = append(items, snapItem{
+						accountID: k.accountID,
+						key:       k.key,
+						entry:     ent,
+					})
+				}
+			} else if ent.hasPrev && ent.prevLSN <= safeLSN && nowMS < ent.prevExpiresAtMS {
 				items = append(items, snapItem{
 					accountID: k.accountID,
 					key:       k.key,
-					entry:     ent,
+					entry: idemEntry{
+						runID:       ent.prevRunID,
+						expiresAtMS: ent.prevExpiresAtMS,
+						tombstoned:  ent.prevTombstoned,
+						walLSN:      ent.prevLSN,
+					},
 				})
 			}
 		}

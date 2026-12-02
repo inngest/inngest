@@ -458,6 +458,11 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync []string
 		r.mu.Unlock()
 		return
 	}
+	if term < r.term || (term == r.term && epoch < r.epoch) {
+		r.mu.Unlock()
+		return
+	}
+	epochAdvanced := term > r.term || epoch > r.epoch
 	if epoch > r.epoch {
 		r.epoch = epoch
 	}
@@ -497,11 +502,13 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync []string
 			wasInSync := p.inSync
 			p.inSync = isInSync
 			if isInSync {
-				p.expanding = false
-				p.expandBarrier = false
-				p.expandProposed = false
-				p.hasExpandAttempt = false
-				p.lastExpandAttempt = 0
+				if !wasInSync || epochAdvanced {
+					p.expanding = false
+					p.expandBarrier = false
+					p.expandProposed = false
+					p.hasExpandAttempt = false
+					p.lastExpandAttempt = 0
+				}
 				if !wasInSync {
 					p.consecutiveErrs = 0
 					p.hasSlowSince = false
@@ -1096,9 +1103,17 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool) {
 	if !ack.OK {
 		p.mu.Lock()
 		inSync := p.inSync
+		barrierOnly := p.expandBarrier && !p.expandProposed
+		if !ack.NeedCatchup && !inSync && barrierOnly {
+			p.consecutiveErrs++
+		}
+		nonCatchupErrs := p.consecutiveErrs
 		p.mu.Unlock()
 		if inSync {
 			r.signalPeerFailure()
+		}
+		if !ack.NeedCatchup && !inSync && barrierOnly && nonCatchupErrs >= 3 {
+			r.ClearExpandProposed(p.peerID)
 		}
 		if ack.NeedCatchup {
 			nowMono := r.cfg.Clock.MonoNow()

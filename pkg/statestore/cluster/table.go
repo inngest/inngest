@@ -78,6 +78,12 @@ type ShardRow struct {
 	PrimaryBootID    string    `json:"primary_boot_id,omitempty"`
 	Replicas         []string  `json:"replicas"`
 	InSync           []string  `json:"in_sync"`
+	// InSyncBootIDs records the BootID each InSync member held when it last
+	// joined or was confirmed in InSync. Comparing NodeRow.BootID against
+	// InSyncBootIDs lets the controller distinguish an un-rebooted live ISR
+	// member from a rebooted node without blindly ejecting nodes from InSync on
+	// CmdRegisterNode during a dual crash.
+	InSyncBootIDs map[string]string `json:"in_sync_boot_ids,omitempty"`
 	// PreBarrierInSync records the last confirmed term's ISR while the newly
 	// elected primary has not yet durably confirmed its term barrier. It is
 	// cleared by CmdConfirmTermBarrier.
@@ -286,6 +292,7 @@ func (t *Table) Clone() *Table {
 	for id, s := range t.Shards {
 		s.Replicas = slices.Clone(s.Replicas)
 		s.InSync = slices.Clone(s.InSync)
+		s.InSyncBootIDs = maps.Clone(s.InSyncBootIDs)
 		s.PreBarrierInSync = slices.Clone(s.PreBarrierInSync)
 		c.Shards[id] = s
 	}
@@ -646,6 +653,7 @@ func (t *Table) applyInit(cmd Command) error {
 			PrimaryBootID:    t.Nodes[replicas[0]].BootID,
 			Replicas:         replicas,
 			InSync:           slices.Clone(replicas),
+			InSyncBootIDs:    buildInSyncBootIDs(t.Nodes, replicas),
 		}
 		t.RunShardIDs = append(t.RunShardIDs, id)
 		epochShards = append(epochShards, WeightedShard{
@@ -671,6 +679,7 @@ func (t *Table) applyInit(cmd Command) error {
 			PrimaryBootID:    t.Nodes[replicas[0]].BootID,
 			Replicas:         replicas,
 			InSync:           slices.Clone(replicas),
+			InSyncBootIDs:    buildInSyncBootIDs(t.Nodes, replicas),
 		}
 		t.IdemShardIDs = append(t.IdemShardIDs, id)
 	}
@@ -825,13 +834,13 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 	rebooted := exists && old.BootID != "" && cmd.Node.BootID != "" && old.BootID != cmd.Node.BootID
 
 	// Re-registering a node updates its metadata and clears Removed. Persistent
-	// shard membership (Replicas), Term, and MinCommittedTerm are never wiped.
-	// However, when a node restarts with a new BootID, any volatile buffered WAL
-	// state in DRAM may have been lost, so eject it from multi-member InSync sets
-	// to force catchup from a surviving replica before it can be elected or count
-	// toward commit quorum. When the restarted node is the sole InSync replica,
-	// keep it in InSync and preserve Term/MinCommittedTerm while clearing Primary
-	// so the controller cleanly elects it in a new term.
+	// shard membership (Replicas, InSync), PrimaryBootID, InSyncBootIDs, Term,
+	// and MinCommittedTerm are never wiped or blindly shrunk here: during a dual
+	// crash the state machine cannot know whether other InSync replicas also
+	// crashed, so ejecting whichever node registers first would depend on
+	// registration order and could strand or lose acknowledged writes. Instead,
+	// preserving InSyncBootIDs/PrimaryBootID lets the controller compare live
+	// un-rebooted peers against rebooted peers safely.
 	prevBootID := old.PrevBootID
 	if rebooted {
 		prevBootID = old.BootID
@@ -851,56 +860,43 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 	}
 
 	if rebooted {
-		for _, shardID := range sortedShardIDs(t) {
-			shard := t.Shards[shardID]
-			inSync := slices.Contains(shard.InSync, cmd.Node.ID)
-			if inSync {
-				if len(shard.InSync) > 1 {
-					shard.InSync = withoutString(shard.InSync, cmd.Node.ID)
-					shard.Epoch++
-					if shard.Primary == cmd.Node.ID {
-						shard.Primary = ""
-						shard.PrimaryBootID = ""
-						shard.Term++
-					}
-					t.Shards[shardID] = shard
-				} else {
-					// Sole in-sync member restarted: preserve Term,
-					// MinCommittedTerm, and InSync so the shard is never wiped.
-					changed := false
-					if shard.Primary == cmd.Node.ID {
-						shard.Primary = ""
-						changed = true
-					}
-					if shard.PrimaryBootID != "" {
-						shard.PrimaryBootID = ""
-						changed = true
-					}
-					if changed {
-						shard.Epoch++
-						t.Shards[shardID] = shard
-					}
-				}
-			} else if shard.Primary == cmd.Node.ID {
-				shard.Primary = ""
-				shard.PrimaryBootID = ""
-				shard.Epoch++
-				t.Shards[shardID] = shard
-			}
-		}
 		return nil
 	}
 
-	// Backfill PrimaryBootID only when previously empty (for example when nodes
-	// register after an init command that omitted BootID). Never overwrite a
-	// non-empty PrimaryBootID so primary restarts are detected by the controller.
+	// Backfill PrimaryBootID and InSyncBootIDs only when previously empty (for
+	// example when nodes register after an init command that omitted BootID).
+	// Never overwrite a non-empty BootID so restarts are detected cleanly.
 	for shardID, shard := range t.Shards {
+		changed := false
 		if shard.Primary == cmd.Node.ID && shard.PrimaryBootID == "" {
 			shard.PrimaryBootID = cmd.Node.BootID
+			changed = true
+		}
+		if slices.Contains(shard.InSync, cmd.Node.ID) && shard.InSyncBootIDs[cmd.Node.ID] == "" {
+			if shard.InSyncBootIDs == nil {
+				shard.InSyncBootIDs = make(map[string]string, len(shard.InSync))
+			}
+			shard.InSyncBootIDs[cmd.Node.ID] = cmd.Node.BootID
+			changed = true
+		}
+		if changed {
 			t.Shards[shardID] = shard
 		}
 	}
 	return nil
+}
+
+func buildInSyncBootIDs(nodes map[string]NodeRow, inSync []string) map[string]string {
+	out := make(map[string]string, len(inSync))
+	for _, id := range inSync {
+		if b := nodes[id].BootID; b != "" {
+			out[id] = b
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (t *Table) applyAddEpoch(cmd Command) error {
@@ -1043,6 +1039,7 @@ func (t *Table) applyAddShards(cmd Command) error {
 			PrimaryBootID:    t.Nodes[replicas[0]].BootID,
 			Replicas:         replicas,
 			InSync:           slices.Clone(replicas),
+			InSyncBootIDs:    buildInSyncBootIDs(t.Nodes, replicas),
 		}
 		if kind == ShardKindRun {
 			t.RunShardIDs = append(t.RunShardIDs, id)
@@ -1088,8 +1085,21 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 	shard.Epoch++
 	if cmd.ShrinkInSyncToPrimary {
 		shard.InSync = []string{cmd.NodeID}
-	} else if !slices.Contains(shard.InSync, cmd.NodeID) {
-		shard.InSync = append(shard.InSync, cmd.NodeID)
+		if node.BootID != "" {
+			shard.InSyncBootIDs = map[string]string{cmd.NodeID: node.BootID}
+		} else {
+			shard.InSyncBootIDs = nil
+		}
+	} else {
+		if !slices.Contains(shard.InSync, cmd.NodeID) {
+			shard.InSync = append(shard.InSync, cmd.NodeID)
+		}
+		if node.BootID != "" {
+			if shard.InSyncBootIDs == nil {
+				shard.InSyncBootIDs = make(map[string]string, len(shard.InSync))
+			}
+			shard.InSyncBootIDs[cmd.NodeID] = node.BootID
+		}
 	}
 	t.Shards[cmd.ShardID] = shard
 	return nil
@@ -1163,6 +1173,7 @@ func (t *Table) applyShrinkInSync(cmd Command) error {
 		return fmt.Errorf("%w: cannot remove last in-sync replica %q from shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 	}
 	shard.InSync = withoutString(shard.InSync, cmd.NodeID)
+	delete(shard.InSyncBootIDs, cmd.NodeID)
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
 	return nil
@@ -1187,6 +1198,12 @@ func (t *Table) applyExpandInSync(cmd Command) error {
 		return fmt.Errorf("%w: node %q is already in sync on shard %d", ErrAlreadyExists, cmd.NodeID, cmd.ShardID)
 	}
 	shard.InSync = append(shard.InSync, cmd.NodeID)
+	if node.BootID != "" {
+		if shard.InSyncBootIDs == nil {
+			shard.InSyncBootIDs = make(map[string]string, len(shard.InSync))
+		}
+		shard.InSyncBootIDs[cmd.NodeID] = node.BootID
+	}
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
 	return nil

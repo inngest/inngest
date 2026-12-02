@@ -244,6 +244,9 @@ type Replica struct {
 // NewReplica constructs a Replica around either cfg.Engine (ShardKindRun) or
 // cfg.IdemStore (ShardKindIdem).
 func NewReplica(cfg ReplicaConfig) (*Replica, error) {
+	if cfg.CommitLevel == CommitLevelTwo {
+		return nil, fmt.Errorf("%w: CommitLevelTwo is unsupported; use CommitLevelAll", ErrInvalidCommand)
+	}
 	cfg = cfg.withDefaults()
 	var store shardStore
 	if cfg.Engine != nil {
@@ -582,6 +585,9 @@ func (r *Replica) propose(ctx context.Context, cmd Command) (*Table, error) {
 }
 
 func (r *Replica) promoteToPrimary(ctx context.Context, tbl *Table, shard ShardRow) error {
+	if r.NeedsCatchup() {
+		return ErrCatchupAborted
+	}
 	promoteCtx, promoteCancel := context.WithCancel(context.Background())
 	promoteDoneCh := make(chan struct{})
 	handedOff := false
@@ -1210,6 +1216,16 @@ func (r *Replica) HandleFence(req FenceReqMsg) FenceRespMsg {
 	}
 
 	r.mu.Lock()
+	if req.Term > 0 && req.Term < r.term {
+		curTerm := r.term
+		r.mu.Unlock()
+		return FenceRespMsg{
+			ShardID: r.shardID,
+			OK:      false,
+			Term:    curTerm,
+			ErrMsg:  ErrTermStale.Error(),
+		}
+	}
 	isFollower := r.mode == ModeFollower
 	if isFollower {
 		if req.Term > r.term {
@@ -1490,6 +1506,13 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 			}
 			return
 		}
+		if r.cfg.Controller != nil {
+			// Route hard AckTimeout shrinks through the controller so live peers
+			// experiencing a cross-AZ brownout remain gated by the RF=1 circuit
+			// breaker while genuinely dead peers still shrink immediately.
+			_ = r.cfg.Controller.ProposeTimeoutShrink(ctx, r.shardID, peerID)
+			return
+		}
 		var t *Table
 		if r.cfg.Coordinator != nil {
 			t = r.cfg.Coordinator.Table()
@@ -1568,10 +1591,11 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, _ uin
 			}
 			return
 		}
+		attemptEpoch := shard.Epoch
 		updatedTbl, err := r.propose(ctx, Command{
 			Type:          CmdExpandInSync,
 			ShardID:       r.shardID,
-			ExpectedEpoch: shard.Epoch,
+			ExpectedEpoch: attemptEpoch,
 			NodeID:        peerID,
 		})
 		if err == nil && updatedTbl != nil {
@@ -1586,26 +1610,42 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, _ uin
 			return
 		}
 		if err != nil && !errors.Is(err, ErrAlreadyExists) {
-			// Re-check the latest table before clearing expandProposed so an
-			// ambiguous propose failure after Raft commit never drops the gate.
+			// Only release the expand commit hold when we know definitively that
+			// this CmdExpandInSync did not (and cannot) commit: either Raft
+			// rejected it with a deterministic error, or the shard's Epoch has
+			// already moved past attemptEpoch without adding peerID. On an
+			// ambiguous timeout/transport error, keep the commit hold active so
+			// commits cannot advance ahead of a late-committing expansion.
+			definitiveReject := errors.Is(err, ErrEpochMismatch) ||
+				errors.Is(err, ErrNotLeader) ||
+				errors.Is(err, ErrInvalidCommand) ||
+				errors.Is(err, ErrShardNotFound) ||
+				errors.Is(err, ErrNodeNotFound)
 			if r.cfg.Coordinator != nil {
 				if curTbl := r.cfg.Coordinator.Table(); curTbl != nil {
-					if curShard, has := curTbl.Shard(r.shardID); has && slices.Contains(curShard.InSync, peerID) {
-						r.mu.Lock()
-						rep := r.replicator
-						r.mu.Unlock()
-						if rep != nil {
-							rep.UpdateMembers(curShard.Epoch, curShard.Term, curShard.Replicas, curShard.InSync)
+					if curShard, has := curTbl.Shard(r.shardID); has {
+						if slices.Contains(curShard.InSync, peerID) {
+							r.mu.Lock()
+							rep := r.replicator
+							r.mu.Unlock()
+							if rep != nil {
+								rep.UpdateMembers(curShard.Epoch, curShard.Term, curShard.Replicas, curShard.InSync)
+							}
+							return
 						}
-						return
+						if curShard.Epoch > attemptEpoch || curShard.Term != expectedTerm || curShard.Primary != r.nodeID {
+							definitiveReject = true
+						}
 					}
 				}
 			}
-			r.mu.Lock()
-			rep := r.replicator
-			r.mu.Unlock()
-			if rep != nil {
-				rep.ClearExpandProposed(peerID)
+			if definitiveReject {
+				r.mu.Lock()
+				rep := r.replicator
+				r.mu.Unlock()
+				if rep != nil {
+					rep.ClearExpandProposed(peerID)
+				}
 			}
 		}
 	}()
@@ -1720,7 +1760,11 @@ func (r *Replica) BuildReport() ShardReport {
 		if fLastTerm > lastTerm {
 			lastTerm = fLastTerm
 		}
-		appliedLSN = max(fApplied, durableLSN)
+		if r.NeedsCatchup() {
+			appliedLSN = fApplied
+		} else {
+			appliedLSN = max(fApplied, durableLSN)
+		}
 	}
 
 	var followerP99 map[string]uint64

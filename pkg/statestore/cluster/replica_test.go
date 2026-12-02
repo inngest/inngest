@@ -211,7 +211,7 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 		rf          int
 		commitLevel cluster.CommitLevel
 	}{
-		{name: "RF2_CommitLevelTwo", rf: 2, commitLevel: cluster.CommitLevelTwo},
+		{name: "RF2_CommitLevelAll", rf: 2, commitLevel: cluster.CommitLevelAll},
 		{name: "RF3_CommitLevelAll", rf: 3, commitLevel: cluster.CommitLevelAll},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

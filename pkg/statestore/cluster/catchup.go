@@ -45,7 +45,7 @@ type primaryCatchupSession struct {
 	abortErr         error
 	closed           bool
 	watchdog         sys.Timer
-	watchdogDisarmed bool
+	allFilesServed   bool
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -58,15 +58,11 @@ func (s *primaryCatchupSession) touch(nowMono time.Duration) {
 	s.mu.Unlock()
 }
 
-func (s *primaryCatchupSession) disarmWatchdog() {
+func (s *primaryCatchupSession) markAllFilesServed(nowMono time.Duration) {
 	s.mu.Lock()
-	s.watchdogDisarmed = true
-	w := s.watchdog
-	s.watchdog = nil
+	s.allFilesServed = true
+	s.lastActivityMono = nowMono
 	s.mu.Unlock()
-	if w != nil {
-		w.Stop()
-	}
 }
 
 func (s *primaryCatchupSession) isAborted() (bool, error) {
@@ -254,8 +250,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			req.LocalTerm, req.LocalLSN, req.LocalPrefixHash,
 			snapTerm, snapLSN, snapPrefixHash,
 		); ok {
-			sess.touch(r.cfg.Clock.MonoNow())
-			sess.disarmWatchdog()
+			sess.markAllFilesServed(r.cfg.Clock.MonoNow())
 			resp.DeltaMode = true
 			resp.DeltaRecords = deltas
 			return resp
@@ -342,11 +337,10 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		sess.allowedAux = allowedAux
 		sess.servedFiles = make(map[string]bool, len(allowedBlocks)+len(allowedAux))
 		sess.lastActivityMono = r.cfg.Clock.MonoNow()
-		noFiles := len(allowedBlocks) == 0 && len(allowedAux) == 0
-		sess.mu.Unlock()
-		if noFiles {
-			sess.disarmWatchdog()
+		if len(allowedBlocks) == 0 && len(allowedAux) == 0 {
+			sess.allFilesServed = true
 		}
+		sess.mu.Unlock()
 
 		resp.ColdBlocks = blocks
 		resp.AuxSegments = auxSegs
@@ -378,8 +372,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			}
 		}
 		resp.IdemSnapshot = idemData
-		sess.touch(r.cfg.Clock.MonoNow())
-		sess.disarmWatchdog()
+		sess.markAllFilesServed(r.cfg.Clock.MonoNow())
 	}
 
 	return resp
@@ -511,23 +504,32 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 	if timeout <= 0 {
 		timeout = defaultCatchupStallTimeout
 	}
+	// Once all cold/aux files have been downloaded, allow a wider bounded
+	// inactivity window for Phase 3 local replay and CatchupDone rather than
+	// permanently disarming the watchdog (which would leak pinned blocks if the
+	// follower crashed after receiving the last chunk).
+	phase3Timeout := 4 * timeout
 	var schedule func()
 	schedule = func() {
 		sess.mu.Lock()
-		if sess.closed || sess.aborted || sess.watchdogDisarmed {
+		if sess.closed || sess.aborted {
 			sess.mu.Unlock()
 			return
 		}
 		sess.watchdog = r.cfg.Clock.AfterFunc(timeout, func() {
 			nowMono := r.cfg.Clock.MonoNow()
 			sess.mu.Lock()
-			if sess.closed || sess.aborted || sess.watchdogDisarmed {
+			if sess.closed || sess.aborted {
 				sess.mu.Unlock()
 				return
 			}
 			idle := nowMono - sess.lastActivityMono
+			limit := timeout
+			if sess.allFilesServed {
+				limit = phase3Timeout
+			}
 			sess.mu.Unlock()
-			if idle >= timeout {
+			if idle >= limit {
 				go r.abortCatchupSession(sess.sessionID, ErrCatchupStalled)
 				return
 			}
@@ -783,20 +785,8 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, isAux bool) Catchup
 		if sess.servedFiles != nil {
 			sess.servedFiles[fileKey] = true
 			if len(sess.servedFiles) >= len(sess.allowedBlocks)+len(sess.allowedAux) {
-				sess.watchdogDisarmed = true
-				w := sess.watchdog
-				sess.watchdog = nil
-				sess.mu.Unlock()
-				if w != nil {
-					w.Stop()
-				}
-				return CatchupChunkRespMsg{
-					ShardID:   r.shardID,
-					SessionID: req.SessionID,
-					OK:        true,
-					Data:      buf[:n],
-					EOF:       eof,
-				}
+				sess.allFilesServed = true
+				sess.lastActivityMono = r.cfg.Clock.MonoNow()
 			}
 		}
 		sess.mu.Unlock()
@@ -874,8 +864,16 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 
 	r.mu.Lock()
 	rep := r.replicator
+	curTerm := r.term
 	r.mu.Unlock()
 	if rep != nil && req.FollowerID != "" {
+		if r.cfg.Coordinator != nil {
+			if curTbl := r.cfg.Coordinator.Table(); curTbl != nil {
+				if row, has := curTbl.Shard(r.shardID); has && row.Term == curTerm && row.Primary == r.nodeID {
+					rep.UpdateMembers(row.Epoch, row.Term, row.Replicas, row.InSync)
+				}
+			}
+		}
 		rep.RegisterExpanding(req.FollowerID, req.AppliedLSN+1)
 	}
 
@@ -1199,9 +1197,11 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		return fmt.Errorf("cluster: wipe catchup wal: %w", err)
 	}
 
-	// Sync follower state and transition to live ModeFollower BEFORE sending
-	// CatchupDone so the primary's expanding sender can immediately replicate
-	// records starting at appliedLSN+1.
+	// Sync follower state, clear any prior deposition fence now that state is
+	// caught up to startResp.Term, and transition to live ModeFollower BEFORE
+	// sending CatchupDone so the primary's expanding sender can immediately
+	// replicate records starting at appliedLSN+1.
+	r.store.Unfence(startResp.Term)
 	r.follower.SyncFromStore()
 	r.follower.UpdateMembership(epoch, startResp.Term)
 

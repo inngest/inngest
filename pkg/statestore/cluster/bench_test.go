@@ -103,7 +103,7 @@ func newBench2NodeTCPCluster(b *testing.B, walDelay time.Duration) *benchTCPClus
 			Coordinator:    coord,
 			Transport:      transports[id],
 			WALDelay:       walDelay,
-			CommitLevel:    cluster.CommitLevelTwo,
+			CommitLevel:    cluster.CommitLevelAll,
 			ReportInterval: 200 * time.Millisecond,
 			EngineOpts: []engine.Option{
 				engine.WithArenaBytes(32 << 20),

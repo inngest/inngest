@@ -26,7 +26,7 @@ const (
 	defaultIdemTombstoneAttempts = 10
 	defaultIdemTombstoneWorkers  = 4
 	defaultIdemTombstoneQueue    = 1024
-	defaultWALReclaimEveryTicks  = 10
+	defaultWALReclaimInterval    = 30 * time.Second
 )
 
 // ShardFSFactory constructs isolated FileStore instances for one shard mounted
@@ -144,6 +144,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.RF != 0 && cfg.RF != 2 && cfg.RF != 3 {
 		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
+	}
+	if cfg.CommitLevel == CommitLevelTwo {
+		return nil, fmt.Errorf("%w: CommitLevelTwo is unsupported; use CommitLevelAll", ErrInvalidCommand)
 	}
 	cfg = cfg.withDefaults()
 
@@ -301,9 +304,10 @@ func (n *Node) Start(ctx context.Context) error {
 			}
 		}
 
-		n.bgWG.Add(2)
+		n.bgWG.Add(3)
 		go n.watchLoop(n.nodeCtx, reconciledVersion)
 		go n.reportLoop(n.nodeCtx)
+		go n.walReclaimLoop(n.nodeCtx)
 	}
 	return nil
 }
@@ -346,14 +350,19 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	}
 	tbl := n.coord.Table()
 	if tbl != nil {
-		if existing, ok := tbl.Node(n.cfg.NodeID); ok &&
-			existing.Addr == n.cfg.Addr &&
-			existing.BootID == n.cfg.BootID &&
-			existing.AZ == n.cfg.AZ &&
-			(!n.cfg.Voter || existing.Voter) &&
-			!existing.Removed {
-			n.registered.Store(true)
-			return true
+		if existing, ok := tbl.Node(n.cfg.NodeID); ok {
+			if existing.Removed {
+				// Never resurrect a node that was explicitly removed via CmdRemoveNode.
+				n.registered.Store(true)
+				return true
+			}
+			if existing.Addr == n.cfg.Addr &&
+				existing.BootID == n.cfg.BootID &&
+				existing.AZ == n.cfg.AZ &&
+				(!n.cfg.Voter || existing.Voter) {
+				n.registered.Store(true)
+				return true
+			}
 		}
 	}
 	cmd := Command{
@@ -423,7 +432,6 @@ func (n *Node) reportLoop(ctx context.Context) {
 		timerMu.Unlock()
 	}()
 
-	ticks := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -432,11 +440,51 @@ func (n *Node) reportLoop(ctx context.Context) {
 			_, _ = n.SendReport(ctx)
 		case <-tickCh:
 			_, _ = n.SendReport(ctx)
-			ticks++
-			if ticks >= defaultWALReclaimEveryTicks {
-				ticks = 0
-				_, _ = n.ReclaimSharedWAL()
+			scheduleNext()
+		}
+	}
+}
+
+// walReclaimLoop periodically persists shard checkpoints/idem snapshots and
+// reclaims obsolete shared WAL segments on a dedicated goroutine so disk I/O
+// never stalls lease renewals in reportLoop.
+func (n *Node) walReclaimLoop(ctx context.Context) {
+	defer n.bgWG.Done()
+
+	tickCh := make(chan struct{}, 1)
+	var timerMu sync.Mutex
+	stopped := false
+	var timer sys.Timer
+
+	scheduleNext := func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if stopped {
+			return
+		}
+		timer = n.clock.AfterFunc(defaultWALReclaimInterval, func() {
+			select {
+			case tickCh <- struct{}{}:
+			default:
 			}
+		})
+	}
+	scheduleNext()
+	defer func() {
+		timerMu.Lock()
+		stopped = true
+		if timer != nil {
+			timer.Stop()
+		}
+		timerMu.Unlock()
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tickCh:
+			_, _ = n.ReclaimSharedWAL()
 			scheduleNext()
 		}
 	}
@@ -571,7 +619,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 
 	tbl := n.currentTable()
 	if tbl != nil {
-		if existing, ok := tbl.Node(n.cfg.NodeID); !ok || existing.BootID != n.cfg.BootID || existing.Removed {
+		if existing, ok := tbl.Node(n.cfg.NodeID); !ok || (!existing.Removed && existing.BootID != n.cfg.BootID) {
 			n.registered.Store(false)
 		}
 	}

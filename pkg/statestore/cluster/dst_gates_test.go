@@ -27,6 +27,7 @@ import (
 )
 
 var flagChaosSeeds = flag.Int("statestore.chaos.seeds", 20, "number of randomized seeds to run in TestGateAcknowledgedWriteDurabilityChaos")
+var flagLinSeeds = flag.Int("statestore.lin.seeds", 5, "number of randomized seeds to run in TestGateClusterLinearizabilityMultiSeed")
 
 // gateShardFS holds persistent SimFS directories for a single shard on a node
 // so simulated crashes and restarts preserve durable disk contents across reboots.
@@ -2240,8 +2241,8 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 // LoadExecutionState, and Delete alongside injected TransferPrimary, temporary
 // network partitions/heals, and primary failovers.
 func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
+	numSeeds := *flagLinSeeds
 	const (
-		numSeeds  = 5
 		opsPerRun = 150
 		baseMS    = int64(1_750_000_000_000)
 	)
@@ -2683,6 +2684,7 @@ type chaosRunLedger struct {
 	metaDeltaAcked  int
 	metaDeltaMax    int
 	claimWinners    int
+	claimAmbiguous  bool
 }
 
 // TestGateAcknowledgedWriteDurabilityChaos runs a multi-seed fault-injection
@@ -2905,7 +2907,9 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						ent.metaDeltaMax += delta
 					}
 
-					// Exercise ClaimFinalization twice: at most 1 caller may ever win.
+					// Exercise ClaimFinalization twice: at most 1 caller may ever win,
+					// and a first claim on a fresh run must never return Claimed=false
+					// with a nil error when no prior winner or ambiguous attempt occurred.
 					for range 2 {
 						var claim statev2.FinalizationClaim
 						var claimErr error
@@ -2914,6 +2918,12 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 							defer cancel()
 							claim, claimErr = gc.client.ClaimFinalization(opCtx, md)
 						})
+						if ent.claimWinners == 0 && !ent.claimAmbiguous && claimErr == nil && !claim.Claimed() {
+							t.Fatalf("run %s: first ClaimFinalization returned Claimed=false with nil error and no prior winner", id.RunID)
+						}
+						if claimErr != nil {
+							ent.claimAmbiguous = true
+						}
 						if claimErr == nil && claim.Claimed() {
 							ent.claimWinners++
 							if ent.claimWinners > 1 {
@@ -3049,7 +3059,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 				}
 				foll := followers[rng.IntN(len(followers))]
-				faultKind := rng.IntN(5)
+				faultKind := rng.IntN(8)
 
 				switch faultKind {
 				case 0:
@@ -3141,6 +3151,158 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 					waitPrimaryOpen(fmt.Sprintf("round %d post-transfer open", round))
 					waitFullISR(fmt.Sprintf("round %d post-transfer full ISR", round))
+
+				case 5:
+					// Follower crash + quick restart, then > WALDelay idle (reports
+					// and controller steps only, no writes), then primary quick reboot.
+					waitFullISR(fmt.Sprintf("round %d pre-idle-reboot full ISR", round))
+					gc.crashNode(foll, sim.PowerLossDropAll)
+					gc.clk.Advance(10 * time.Millisecond)
+					gc.restartNode(foll, nextBootID(foll))
+					for range 25 {
+						gc.advanceClock(300 * time.Millisecond)
+						gc.sendAllReports(ctx)
+						_ = gc.ctrl.Step(ctx)
+						time.Sleep(time.Millisecond)
+					}
+					curSR, _ := gc.coord.Table().Shard(shardID)
+					curPrim := curSR.Primary
+					if curPrim != "" && gc.nodes[curPrim] != nil {
+						gc.crashNode(curPrim, sim.PowerLossDropAll)
+						gc.clk.Advance(10 * time.Millisecond)
+						gc.restartNode(curPrim, nextBootID(curPrim))
+					}
+					gc.sendAllReports(ctx)
+					_ = gc.ctrl.Step(ctx)
+					waitPrimaryOpen(fmt.Sprintf("round %d idle-reboot open", round))
+					waitFullISR(fmt.Sprintf("round %d idle-reboot full ISR", round))
+
+				case 6:
+					// Planned TransferPrimary while non-idempotent IncrementMetadataSize
+					// and ClaimFinalization calls are in flight over a 20ms link.
+					waitFullISR(fmt.Sprintf("round %d pre-inflight-transfer full ISR", round))
+					seq++
+					id := gateRunID(uint64(gc.clk.NowMS()), seq)
+					var createErr error
+					runWithClock(func() {
+						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+						defer cancel()
+						_, createErr = gc.client.Create(opCtx, gateCreateState(id, fmt.Sprintf("chaos-%d-%d", seed, seq), 64))
+					})
+					if createErr != nil {
+						break
+					}
+					var md statev2.Metadata
+					var mdErr error
+					runWithClock(func() {
+						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+						defer cancel()
+						md, mdErr = gc.client.LoadMetadata(opCtx, id)
+					})
+					if mdErr != nil {
+						t.Fatalf("round %d LoadMetadata after Create: %v", round, mdErr)
+					}
+					ent := &chaosRunLedger{
+						id:           id,
+						baseMetaSize: md.Metrics.MetadataSize,
+						createdAcked: true,
+						stepsAcked:   make(map[string][]byte),
+					}
+					ledger[id.RunID] = ent
+					runOrder = append(runOrder, id.RunID)
+
+					curSR, _ := gc.coord.Table().Shard(shardID)
+					var target string
+					for _, nid := range curSR.InSync {
+						if nid != curSR.Primary {
+							target = nid
+							break
+						}
+					}
+					pAddr := gc.nodeSpecs[curSR.Primary].Addr
+					for _, nid := range curSR.InSync {
+						if nid != curSR.Primary {
+							gc.mt.SetLatency(pAddr, gc.nodeSpecs[nid].Addr, 20*time.Millisecond)
+						}
+					}
+					delta := 10 + rng.IntN(90)
+					var (
+						opWG     sync.WaitGroup
+						incErr   error
+						claim    statev2.FinalizationClaim
+						claimErr error
+					)
+					opWG.Add(2)
+					go func() {
+						defer opWG.Done()
+						opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+						defer cancel()
+						incErr = gc.client.IncrementMetadataSize(opCtx, id, delta)
+					}()
+					go func() {
+						defer opWG.Done()
+						opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+						defer cancel()
+						claim, claimErr = gc.client.ClaimFinalization(opCtx, md)
+					}()
+					for range 5 {
+						gc.advanceClock(2 * time.Millisecond)
+						time.Sleep(200 * time.Microsecond)
+					}
+					runWithClock(func() {
+						opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+						defer cancel()
+						_ = gc.client.TransferPrimary(opCtx, shardID, target)
+					})
+					for _, nid := range curSR.InSync {
+						if nid != curSR.Primary {
+							gc.mt.SetLatency(pAddr, gc.nodeSpecs[nid].Addr, 0)
+						}
+					}
+					runWithClock(func() { opWG.Wait() })
+					if incErr == nil {
+						ent.metaDeltaAcked += delta
+						ent.metaDeltaMax += delta
+					} else if errors.Is(incErr, engine.ErrMutationOutcomeUnknown) {
+						ent.metaDeltaMax += delta
+					}
+					if claimErr == nil && !claim.Claimed() {
+						t.Fatalf("round %d run %s: first ClaimFinalization returned Claimed=false with nil error (lost claim, inc err=%v)", round, id.RunID, incErr)
+					}
+					if claimErr != nil {
+						ent.claimAmbiguous = true
+					}
+					if claimErr == nil && claim.Claimed() {
+						ent.claimWinners++
+					}
+					waitPrimaryOpen(fmt.Sprintf("round %d inflight-transfer open", round))
+					waitFullISR(fmt.Sprintf("round %d inflight-transfer full ISR", round))
+
+				case 7:
+					// Simultaneous dual crash (primary flushed, followers un-flushed
+					// under WALDelay) with randomized registration order so fresher
+					// replica wins regardless of who registers first.
+					waitFullISR(fmt.Sprintf("round %d pre-dual-crash full ISR", round))
+					curSR, _ := gc.coord.Table().Shard(shardID)
+					curPrim := curSR.Primary
+					if curPrim != "" && gc.nodes[curPrim] != nil {
+						_ = gc.nodes[curPrim].WALCoordinator().WAL().Flush()
+					}
+					toCrash := slices.Clone(curSR.InSync)
+					for _, nid := range toCrash {
+						gc.crashNode(nid, sim.PowerLossDropAll)
+					}
+					gc.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 100*time.Millisecond)
+					if rng.IntN(2) == 0 {
+						slices.Reverse(toCrash)
+					}
+					for _, nid := range toCrash {
+						gc.restartNode(nid, nextBootID(nid))
+					}
+					gc.sendAllReports(ctx)
+					_ = gc.ctrl.Step(ctx)
+					waitPrimaryOpen(fmt.Sprintf("round %d dual-crash open", round))
+					waitFullISR(fmt.Sprintf("round %d dual-crash full ISR", round))
 				}
 
 				runWriteBurst(2)

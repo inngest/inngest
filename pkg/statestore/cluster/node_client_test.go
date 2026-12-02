@@ -109,7 +109,7 @@ func newTCPTestCluster(t *testing.T, numRunShards, numIdemShards int) *tcpTestCl
 			Clock:          clk,
 			Coordinator:    coord,
 			Transport:      transports[id],
-			CommitLevel:    cluster.CommitLevelTwo,
+			CommitLevel:    cluster.CommitLevelAll,
 			ReportInterval: 100 * time.Millisecond,
 			EngineOpts: []engine.Option{
 				engine.WithArenaBytes(16 << 20),
@@ -242,7 +242,7 @@ func newSimTestCluster(t *testing.T, baseMS int64, numRunShards, numIdemShards i
 			Clock:          clk,
 			Coordinator:    coord,
 			Transport:      mt.Client(addr),
-			CommitLevel:    cluster.CommitLevelTwo,
+			CommitLevel:    cluster.CommitLevelAll,
 			ReportInterval: 300 * time.Millisecond,
 			EngineOpts: []engine.Option{
 				engine.WithArenaBytes(16 << 20),
