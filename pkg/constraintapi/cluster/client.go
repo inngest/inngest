@@ -40,6 +40,11 @@ type ClientConfig struct {
 	// StreamStaleTimeout is how long a stream with in-flight requests may go
 	// without any read progress before it is failed and replaced.  default 5s.
 	StreamStaleTimeout time.Duration
+	// FastSwitchTimeout is how long a call's first attempt waits before
+	// refreshing the table from other peers and switching once to another node
+	// if the primary moved (or hedging to an in-sync follower for read-only
+	// operations).  zero uses the 25ms default; negative disables fast-switch.
+	FastSwitchTimeout time.Duration
 	// MaxQueue caps how many requests may wait in a single stream's unsent
 	// queue before new callers are rejected with ErrQueueFull.  default is
 	// max(MaxInFlight*MaxFrame*4, 4096).
@@ -53,8 +58,21 @@ const (
 	defaultClientDialTimeout = 5 * time.Second
 	defaultRefreshTimeout    = 3 * time.Second
 	defaultStreamStale       = 5 * time.Second
+	defaultFastSwitchTimeout = 25 * time.Millisecond
+	handoffRetryBackoff      = 2 * time.Millisecond
+	minRefreshInterval       = 2 * time.Millisecond
 	maxRetryBackoff          = 500 * time.Millisecond
+	refreshFanout            = 3
+	refreshWaveTimeout       = 250 * time.Millisecond
 	staleConsecutiveTimeouts = 3
+
+	// Token-bucket budget capping speculative read hedges to <= 10% of
+	// completed traffic (1 credit per success, 10 credits per read hedge) so
+	// a cluster-wide slowdown cannot trigger a hedge storm.  Actual primary
+	// failovers (where the table moved the shard to a new node) are not gated.
+	hedgeBudgetMax  = 100
+	hedgeBudgetInit = 50
+	hedgeBudgetCost = 10
 )
 
 var (
@@ -76,18 +94,20 @@ var (
 type Client struct {
 	cfg ClientConfig
 
-	table       atomic.Pointer[Table]
-	refreshMu   sync.Mutex
-	refreshCh   chan struct{}
-	lastRefresh time.Time
+	table              atomic.Pointer[Table]
+	refreshMu          sync.Mutex
+	refreshCh          chan struct{}
+	lastRefresh        time.Time
+	lastRefreshUpdated bool
 
 	// conns is replaced, never changed, so a request reads it with no lock.
 	conns  atomic.Pointer[map[string]*clientConn]
 	connMu sync.Mutex
 	closed atomic.Bool
 
-	next  atomic.Uint64
-	calls sync.Pool
+	next        atomic.Uint64
+	hedgeTokens atomic.Int64
+	calls       sync.Pool
 
 	metrics  clientMetrics
 	bgCtx    context.Context
@@ -119,6 +139,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.StreamStaleTimeout <= 0 {
 		cfg.StreamStaleTimeout = defaultStreamStale
 	}
+	if cfg.FastSwitchTimeout == 0 {
+		cfg.FastSwitchTimeout = defaultFastSwitchTimeout
+	}
 	cfg.Protocols = cfg.Protocols.orBinary()
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &Client{
@@ -128,6 +151,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		stop:     make(chan struct{}),
 	}
 	c.conns.Store(&map[string]*clientConn{})
+	c.hedgeTokens.Store(hedgeBudgetInit)
 	c.calls.New = func() any {
 		return &call{done: make(chan struct{}, 1)}
 	}
@@ -502,6 +526,10 @@ func (st *clientStream) read() {
 // or its stream broke.  peer is the protocol range the table has for the
 // node at addr.  only a dial checks it.
 func (c *Client) stream(ctx context.Context, addr string, peer ProtocolRange) (*clientStream, error) {
+	return c.streamWithTimeout(ctx, addr, peer, 0)
+}
+
+func (c *Client) streamWithTimeout(ctx context.Context, addr string, peer ProtocolRange, dialTimeout time.Duration) (*clientStream, error) {
 	cn := (*c.conns.Load())[addr]
 	if cn == nil {
 		c.connMu.Lock()
@@ -532,7 +560,11 @@ func (c *Client) stream(ctx context.Context, addr string, peer ProtocolRange) (*
 	if err := checkSend(RequestFrame{}, c.cfg.Protocols, peer); err != nil {
 		return nil, err
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
+	timeout := c.cfg.DialTimeout
+	if dialTimeout > 0 && dialTimeout < timeout {
+		timeout = dialTimeout
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	s, err := c.cfg.Transport.Dial(dialCtx, addr)
 	cancel()
 	if err != nil {
@@ -599,6 +631,156 @@ func (c *Client) send(ctx context.Context, addr string, peer ProtocolRange, req 
 			return Response{}, ctx.Err()
 		}
 	}
+	return c.finishCall(cl)
+}
+
+// sendFastSwitch behaves like send on the fast path (< FastSwitchTimeout) with
+// no extra goroutines.  When the first attempt takes longer than
+// FastSwitchTimeout on a multi-node cluster, it refreshes the table from other
+// peers and switches once if the primary moved (or hedges read-only ops to a
+// follower replica), racing the alternate node against the original call.
+func (c *Client) sendFastSwitch(ctx context.Context, account uuid.UUID, tbl *Table, addr string, peer ProtocolRange, req *Request) (Response, bool, error) {
+	fastSwitch := c.cfg.FastSwitchTimeout
+	if fastSwitch <= 0 || tbl == nil || len(tbl.Nodes) <= 1 {
+		resp, err := c.send(ctx, addr, peer, req)
+		return resp, false, err
+	}
+	done := ctx.Done()
+	if done != nil {
+		select {
+		case <-done:
+			return Response{}, false, ctx.Err()
+		default:
+		}
+	}
+	// Bound the first attempt's dial when opening a new stream so a blackholed
+	// pod triggers fast-switch instead of holding the caller for DialTimeout.
+	st, err := c.streamWithTimeout(ctx, addr, peer, fastSwitch)
+	if err != nil {
+		return Response{}, true, err
+	}
+	cl := c.calls.Get().(*call)
+	cl.canceled.Store(false)
+	cl.req = *req
+	if err := st.enqueue(cl); err != nil {
+		c.put(cl)
+		return Response{}, false, err
+	}
+	timer := time.NewTimer(fastSwitch)
+	select {
+	case <-cl.done:
+		timer.Stop()
+		resp, err := c.finishCall(cl)
+		return resp, false, err
+	case <-done:
+		timer.Stop()
+		cl.canceled.Store(true)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			st.recordTimeout(time.Now())
+		}
+		return Response{}, false, ctx.Err()
+	case <-timer.C:
+		resp, err := c.fastSwitch(ctx, account, addr, req, tbl, st, cl)
+		return resp, true, err
+	}
+}
+
+func (c *Client) fastSwitch(ctx context.Context, account uuid.UUID, addr string, req *Request, tbl *Table, st *clientStream, cl *call) (Response, error) {
+	done := ctx.Done()
+	if refreshCh := c.startRefresh("", addr, tbl.Version); refreshCh != nil {
+		select {
+		case <-cl.done:
+			return c.finishCall(cl)
+		case <-done:
+			cl.canceled.Store(true)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				st.recordTimeout(time.Now())
+			}
+			return Response{}, ctx.Err()
+		case <-refreshCh:
+		}
+	}
+
+	altAddr, altPeer, isFailover, ok := c.fastSwitchTarget(c.table.Load(), account, req.Op, addr)
+	if ok && !isFailover && !c.takeHedgeToken() {
+		ok = false
+	}
+	if !ok {
+		if done == nil {
+			<-cl.done
+			return c.finishCall(cl)
+		}
+		select {
+		case <-cl.done:
+			return c.finishCall(cl)
+		case <-done:
+			cl.canceled.Store(true)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				st.recordTimeout(time.Now())
+			}
+			return Response{}, ctx.Err()
+		}
+	}
+
+	c.metrics.retries[retryFastSwitch].Add(1)
+
+	type sendResult struct {
+		resp Response
+		err  error
+	}
+	altCtx, altCancel := context.WithCancel(ctx)
+	defer altCancel()
+	altCh := make(chan sendResult, 1)
+	go func() {
+		resp, err := c.send(altCtx, altAddr, altPeer, req)
+		altCh <- sendResult{resp: resp, err: err}
+	}()
+
+	clDone := cl.done
+	var altWait <-chan sendResult = altCh
+	for {
+		select {
+		case <-clDone:
+			clDone = nil
+			resp, err := c.finishCall(cl)
+			if isUsableResponse(resp, err) || altWait == nil {
+				altCancel()
+				return resp, err
+			}
+		case alt := <-altWait:
+			altWait = nil
+			if isUsableResponse(alt.resp, alt.err) {
+				if clDone != nil {
+					cl.canceled.Store(true)
+				}
+				return alt.resp, nil
+			}
+			// If the alternate peer explicitly redirects us to a different
+			// primary, return that hint immediately so do() follows it.
+			if alt.err == nil && alt.resp.Err != nil && alt.resp.Err.NotPrimary != nil &&
+				alt.resp.Err.NotPrimary.Addr != "" && alt.resp.Err.NotPrimary.Addr != addr {
+				if clDone != nil {
+					cl.canceled.Store(true)
+				}
+				return alt.resp, nil
+			}
+			if clDone == nil {
+				return alt.resp, alt.err
+			}
+		case <-done:
+			altCancel()
+			if clDone != nil {
+				cl.canceled.Store(true)
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					st.recordTimeout(time.Now())
+				}
+			}
+			return Response{}, ctx.Err()
+		}
+	}
+}
+
+func (c *Client) finishCall(cl *call) (Response, error) {
 	if cl.down {
 		c.put(cl)
 		return Response{}, errStreamDown
@@ -606,6 +788,73 @@ func (c *Client) send(ctx context.Context, addr string, peer ProtocolRange, req 
 	resp := cl.resp
 	c.put(cl)
 	return resp, nil
+}
+
+func isUsableResponse(resp Response, err error) bool {
+	return err == nil && (resp.Err == nil || resp.Err.NotPrimary == nil)
+}
+
+func isReadOnlyOp(op Op) bool {
+	return op == OpCheck || op == OpGetCapacity
+}
+
+// fastSwitchTarget picks an alternate node for a stalled call: the new primary
+// if the table moved the shard off primaryAddr (isFailover=true), or a
+// follower replica for read-only operations (isFailover=false).  Mutations
+// never hedge to a non-primary or back to the same primary so overload cannot
+// amplify traffic.
+func (c *Client) fastSwitchTarget(tbl *Table, account uuid.UUID, op Op, primaryAddr string) (addr string, peer ProtocolRange, isFailover bool, ok bool) {
+	if tbl == nil {
+		return "", ProtocolRange{}, false, false
+	}
+	shard := tbl.ShardOf(account)
+	if shard < 0 {
+		return "", ProtocolRange{}, false, false
+	}
+	row := tbl.Shards[shard]
+	if info := tbl.Nodes[row.Primary]; info.Addr != "" && info.Addr != primaryAddr {
+		return info.Addr, info.Protocols, true, true
+	}
+	if !isReadOnlyOp(op) {
+		return "", ProtocolRange{}, false, false
+	}
+	for _, list := range [][]string{row.InSync, row.Replicas} {
+		if len(list) == 0 {
+			continue
+		}
+		start := int(c.next.Add(1) % uint64(len(list)))
+		for i := range list {
+			name := list[(start+i)%len(list)]
+			if info := tbl.Nodes[name]; info.Addr != "" && info.Addr != primaryAddr {
+				return info.Addr, info.Protocols, false, true
+			}
+		}
+	}
+	return "", ProtocolRange{}, false, false
+}
+
+func (c *Client) creditHedgeBudget() {
+	for {
+		cur := c.hedgeTokens.Load()
+		if cur >= hedgeBudgetMax {
+			return
+		}
+		if c.hedgeTokens.CompareAndSwap(cur, cur+1) {
+			return
+		}
+	}
+}
+
+func (c *Client) takeHedgeToken() bool {
+	for {
+		cur := c.hedgeTokens.Load()
+		if cur < hedgeBudgetCost {
+			return false
+		}
+		if c.hedgeTokens.CompareAndSwap(cur, cur-hedgeBudgetCost) {
+			return true
+		}
+	}
 }
 
 func (c *Client) put(cl *call) {
@@ -656,17 +905,31 @@ func (c *Client) startRefresh(hint, failedAddr string, have uint64) <-chan struc
 		return nil
 	}
 	if c.refreshCh == nil {
-		if time.Since(c.lastRefresh) < c.cfg.RetryBackoff {
+		// After a refresh that found no newer table, enforce the full
+		// RetryBackoff cooldown so repeated NotPrimary/stale misses cannot
+		// storm peers with TableRequests.  When the table IS actively
+		// advancing during a rolling deploy, still keep a small 2ms floor.
+		cooldown := c.cfg.RetryBackoff
+		if c.lastRefreshUpdated {
+			cooldown = min(cooldown, minRefreshInterval)
+		}
+		if time.Since(c.lastRefresh) < cooldown {
 			c.refreshMu.Unlock()
 			return nil
 		}
 		ch := make(chan struct{})
 		c.refreshCh = ch
+		prevVersion := uint64(0)
+		if cur != nil {
+			prevVersion = cur.Version
+		}
 		go func() {
 			defer func() {
 				c.refreshMu.Lock()
 				if c.bgCtx.Err() == nil {
 					c.lastRefresh = time.Now()
+					after := c.table.Load()
+					c.lastRefreshUpdated = after != nil && after.Version > prevVersion
 				}
 				c.refreshCh = nil
 				c.refreshMu.Unlock()
@@ -699,46 +962,88 @@ func (c *Client) refresh(ctx context.Context, hint, failedAddr string, have uint
 }
 
 func (c *Client) doRefresh(ctx context.Context, hint, failedAddr string, cur *Table) {
-	addrs := make([]string, 0, len(c.cfg.Seeds)+4)
+	raw := make([]string, 0, len(c.cfg.Seeds)+4)
 	if hint != "" && hint != failedAddr {
-		addrs = append(addrs, hint)
+		raw = append(raw, hint)
 	}
 	// Prefer live addresses from the current table before static seeds so
 	// rotated/dead seed IPs cannot starve refreshes on long-lived clients.
 	if cur != nil {
 		for _, n := range cur.Nodes {
 			if n.Addr != failedAddr {
-				addrs = append(addrs, n.Addr)
+				raw = append(raw, n.Addr)
 			}
 		}
 	}
 	for _, s := range c.cfg.Seeds {
 		if s != failedAddr {
-			addrs = append(addrs, s)
+			raw = append(raw, s)
 		}
 	}
 	if failedAddr != "" {
-		addrs = append(addrs, failedAddr)
+		raw = append(raw, failedAddr)
 	}
-	asked := make(map[string]bool, len(addrs))
-	for _, addr := range addrs {
+	addrs := make([]string, 0, len(raw))
+	asked := make(map[string]bool, len(raw))
+	for _, addr := range raw {
 		if addr == "" || asked[addr] {
 			continue
 		}
 		asked[addr] = true
+		addrs = append(addrs, addr)
+	}
+
+	// Probe peers in small parallel waves so one blackholed/dying peer cannot
+	// stall table discovery behind a sequential 1s timeout.
+	for start := 0; start < len(addrs); start += refreshFanout {
 		if ctx.Err() != nil {
 			return
 		}
-		tbl, err := c.fetchTable(ctx, addr)
-		if err != nil || len(tbl.Shards) == 0 {
+		end := min(start+refreshFanout, len(addrs))
+		wave := addrs[start:end]
+		if len(wave) == 1 {
+			tbl, err := c.fetchTable(ctx, wave[0])
+			if err == nil && len(tbl.Shards) > 0 && (cur == nil || tbl.Version > cur.Version) {
+				c.table.Store(tbl)
+				c.pruneConns(tbl)
+				c.metrics.refreshes[refreshUpdated].Add(1)
+				return
+			}
 			continue
 		}
-		if cur == nil || tbl.Version > cur.Version {
-			c.table.Store(tbl)
-			c.pruneConns(tbl)
-			c.metrics.refreshes[refreshUpdated].Add(1)
-			return
+
+		waveTimeout := time.Second
+		if end < len(addrs) {
+			waveTimeout = refreshWaveTimeout
 		}
+		waveCtx, cancel := context.WithTimeout(ctx, waveTimeout)
+		resCh := make(chan *Table, len(wave))
+		for _, addr := range wave {
+			go func(addr string) {
+				tbl, err := c.fetchTable(waveCtx, addr)
+				if err != nil || len(tbl.Shards) == 0 {
+					resCh <- nil
+					return
+				}
+				resCh <- tbl
+			}(addr)
+		}
+		for range len(wave) {
+			select {
+			case tbl := <-resCh:
+				if tbl != nil && (cur == nil || tbl.Version > cur.Version) {
+					cancel()
+					c.table.Store(tbl)
+					c.pruneConns(tbl)
+					c.metrics.refreshes[refreshUpdated].Add(1)
+					return
+				}
+			case <-waveCtx.Done():
+				goto nextWave
+			}
+		}
+	nextWave:
+		cancel()
 	}
 	c.metrics.refreshes[refreshNotFound].Add(1)
 }
@@ -793,7 +1098,12 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 	}
 	op := min(int(req.Op), len(opNames)-1)
 	backoff := c.cfg.RetryBackoff
+	notPrimaryBackoff := min(c.cfg.RetryBackoff, handoffRetryBackoff)
 	maxBackoff := max(c.cfg.RetryBackoff, maxRetryBackoff)
+	switched := false
+	var hintAddr string
+	var hintPeer ProtocolRange
+	var triedHint string
 	for {
 		if c.closed.Load() {
 			c.metrics.unavailable[op].Add(1)
@@ -803,36 +1113,70 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 		hint := ""
 		failedAddr := ""
 		retry := retryNoTable
-		if tbl := c.table.Load(); tbl != nil {
+		tbl := c.table.Load()
+		var targetAddr string
+		var targetPeer ProtocolRange
+		if tbl != nil {
 			have = tbl.Version
+		}
+		if hintAddr != "" {
+			targetAddr, targetPeer = hintAddr, hintPeer
+			hintAddr = ""
+		} else if tbl != nil {
 			if shard := tbl.ShardOf(account); shard >= 0 {
 				row := tbl.Shards[shard]
 				if info := tbl.Nodes[row.Primary]; info.Addr != "" {
-					addr := info.Addr
-					resp, err := c.send(ctx, addr, info.Protocols, req)
-					switch {
-					case errors.Is(err, ErrQueueFull):
-						last = err
-						retry = retryQueueFull
-					case err != nil:
-						last = err
-						failedAddr = addr
-						retry = retrySendFailed
-					case resp.Err == nil || resp.Err.NotPrimary == nil:
-						if !start.IsZero() {
-							c.metrics.duration[op].Observe(metrics.ConstraintStoreLatencyBoundaries, time.Since(start).Microseconds())
-						}
-						return resp, nil
-					default:
-						last = resp.Err.NotPrimary
-						retry = retryNotPrimary
-						if resp.Err.NotPrimary.Addr != addr {
-							hint = resp.Err.NotPrimary.Addr
-						}
-					}
+					targetAddr, targetPeer = info.Addr, info.Protocols
 				} else {
 					last = fmt.Errorf("shard %d has no primary", shard)
 					retry = retryNoPrimary
+				}
+			}
+		}
+		if targetAddr != "" {
+			var resp Response
+			var err error
+			if !switched {
+				var didSwitch bool
+				resp, didSwitch, err = c.sendFastSwitch(ctx, account, tbl, targetAddr, targetPeer, req)
+				if didSwitch {
+					switched = true
+				}
+			} else {
+				resp, err = c.send(ctx, targetAddr, targetPeer, req)
+			}
+			switch {
+			case errors.Is(err, ErrQueueFull):
+				last = err
+				retry = retryQueueFull
+			case err != nil:
+				last = err
+				failedAddr = targetAddr
+				retry = retrySendFailed
+			case resp.Err == nil || resp.Err.NotPrimary == nil:
+				c.creditHedgeBudget()
+				if !start.IsZero() {
+					c.metrics.duration[op].Observe(metrics.ConstraintStoreLatencyBoundaries, time.Since(start).Microseconds())
+				}
+				return resp, nil
+			default:
+				last = resp.Err.NotPrimary
+				retry = retryNotPrimary
+				if npAddr := resp.Err.NotPrimary.Addr; npAddr != "" && npAddr != targetAddr {
+					hint = npAddr
+					// Follow an explicit primary redirect once immediately
+					// without waiting for a synchronous table fetch or
+					// backoff, while updating the shared table in the
+					// background.
+					if ctx.Err() == nil && npAddr != triedHint {
+						if npPeer, ok := nodeProtocolsByAddr(tbl, npAddr); ok {
+							c.metrics.retries[retryNotPrimary].Add(1)
+							c.startRefresh(npAddr, "", have)
+							hintAddr, hintPeer = npAddr, npPeer
+							triedHint = npAddr
+							continue
+						}
+					}
 				}
 			}
 		}
@@ -850,12 +1194,20 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 		if ctx.Err() == nil {
 			if tbl := c.table.Load(); tbl != nil && tbl.Version > have {
 				backoff = c.cfg.RetryBackoff
+				notPrimaryBackoff = min(c.cfg.RetryBackoff, handoffRetryBackoff)
+				triedHint = ""
 				continue
 			}
 		}
-		half := backoff / 2
-		wait := half + time.Duration(rand.Int64N(int64(backoff-half)+1))
-		backoff = min(backoff*2, maxBackoff)
+		curBackoff := backoff
+		if retry == retryNotPrimary {
+			curBackoff = notPrimaryBackoff
+			notPrimaryBackoff = min(notPrimaryBackoff*2, maxBackoff)
+		} else {
+			backoff = min(backoff*2, maxBackoff)
+		}
+		half := curBackoff / 2
+		wait := half + time.Duration(rand.Int64N(int64(curBackoff-half)+1))
 		timer := time.NewTimer(wait)
 		select {
 		case <-timer.C:
@@ -868,6 +1220,18 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 			return Response{}, errs.Wrap(0, true, "cluster: no answer from a primary: %w: last error: %v", ctx.Err(), last)
 		}
 	}
+}
+
+func nodeProtocolsByAddr(tbl *Table, addr string) (ProtocolRange, bool) {
+	if tbl == nil {
+		return ProtocolRange{}, false
+	}
+	for _, n := range tbl.Nodes {
+		if n.Addr == addr {
+			return n.Protocols, true
+		}
+	}
+	return ProtocolRange{}, false
 }
 
 // internalError is the error of an answered request.

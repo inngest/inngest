@@ -34,6 +34,15 @@ const applyTimeout = 10 * time.Second
 // defaultReplaceAfter is Config.ReplaceAfter when it is zero.
 const defaultReplaceAfter = 10 * time.Second
 
+// defaultBalanceCooldown is Config.BalanceCooldown when it is zero.  Waiting
+// 15 s at 100% in-sync between waves keeps rolling deploys uninterrupted
+// (exceeding K8s minReadySeconds) and prevents deposed primaries from failing
+// consecutive readiness probes while rejoining InSync.
+const defaultBalanceCooldown = 15 * time.Second
+
+// defaultBalanceMaxMoves caps how many shards one PlanBalance wave moves.
+const defaultBalanceMaxMoves = 16
+
 // Peer is one member of the Raft membership a cluster starts with.
 type Peer struct {
 	// ID is the node's name in the shard table.
@@ -85,6 +94,10 @@ type Config struct {
 	// the node must also be out of every in-sync set.  zero means 10 s.  a
 	// new leader counts the time from when it became the leader.
 	ReplaceAfter time.Duration
+	// BalanceCooldown is how long the cluster must remain fully healthy and
+	// in sync before the leader moves a batch of skewed primaries.  zero
+	// means 15 s; negative disables automatic primary rebalancing.
+	BalanceCooldown time.Duration
 	// Protocols is the protocol versions this node speaks.  zero is
 	// cluster.Protocols().  tests set it to run two releases in one process.
 	Protocols cluster.ProtocolRange
@@ -200,6 +213,9 @@ type Coordinator struct {
 	// leaderSince is when this node became the Raft leader.  a node that
 	// sent this leader no report is dead from this time.
 	leaderSince time.Time
+	// allInSyncSince is when the table last entered a fully live, fully
+	// in-sync state on this leader (or zero if not currently healthy).
+	allInSyncSince time.Time
 	// fresh is the sorted IDs of the nodes with no cluster that the last
 	// discovery round saw, this node included.  a DiscoverReply carries it.
 	fresh []string
@@ -624,6 +640,7 @@ func (c *Coordinator) setLeader(leader bool) {
 	c.reports = map[string]report{}
 	c.leaderSince = time.Now()
 	c.graceUntil = c.leaderSince.Add(c.cfg.HeartbeatTimeout)
+	c.allInSyncSince = time.Time{}
 	c.mu.Unlock()
 }
 
@@ -653,6 +670,24 @@ func (c *Coordinator) plan(now time.Time) {
 		for _, cmd := range c.planReplace(table, live, now, servers) {
 			cmds = append(cmds, cmd)
 		}
+		if len(cmds) == 0 && c.cfg.BalanceCooldown >= 0 {
+			if allHealthyInSync(table, live) {
+				if c.allInSyncSince.IsZero() {
+					c.allInSyncSince = now
+				}
+				cooldown := cmp.Or(c.cfg.BalanceCooldown, defaultBalanceCooldown)
+				if now.Sub(c.allInSyncSince) >= cooldown {
+					if bal := cluster.PlanBalance(table, live, defaultBalanceMaxMoves); len(bal) > 0 {
+						cmds = append(cmds, bal...)
+						c.allInSyncSince = time.Time{}
+					}
+				}
+			} else {
+				c.allInSyncSince = time.Time{}
+			}
+		} else {
+			c.allInSyncSince = time.Time{}
+		}
 	}
 	if cmd, ok := cluster.PlanProtocol(table, c.protocolLimit()); ok {
 		cmds = append(cmds, cmd)
@@ -665,6 +700,26 @@ func (c *Coordinator) plan(now time.Time) {
 		err := c.apply(ctx, cmd)
 		c.metrics.events.Inc(evControllerCommands, cluster.CommandKind(cmd), statusOf(err))
 	}
+}
+
+// allHealthyInSync reports whether every shard has a live primary, every
+// seated replica is live, and every shard is fully in sync.
+func allHealthyInSync(table *cluster.Table, live func(string) bool) bool {
+	if len(table.Shards) == 0 {
+		return false
+	}
+	for i := range table.Shards {
+		row := &table.Shards[i]
+		if row.Primary == "" || !live(row.Primary) || len(row.InSync) < len(row.Replicas) {
+			return false
+		}
+		for _, n := range row.Replicas {
+			if !live(n) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // protocolLimit is the highest protocol version this node activates as the

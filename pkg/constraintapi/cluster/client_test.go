@@ -1318,6 +1318,9 @@ func TestClientBlackholedStreamFailsOverAndRefreshes(t *testing.T) {
 		StreamsPerNode:     1,
 		RetryBackoff:       5 * time.Millisecond,
 		StreamStaleTimeout: 120 * time.Millisecond,
+		// Disable fast-switch so this test specifically exercises
+		// watchStreams / StreamStaleTimeout recovery.
+		FastSwitchTimeout: -1,
 	})
 	require.NoError(t, err)
 	defer cl.Close()
@@ -1530,4 +1533,520 @@ func TestClientRefreshPrefersLiveTableAndPrunesRemovedConns(t *testing.T) {
 	got := cl.table.Load()
 	require.Equal(t, uint64(2), got.Version, "refresh should query live cur.Nodes before dead static seeds")
 	require.NotContains(t, *cl.conns.Load(), "n0", "removed node address should be pruned from conns")
+}
+
+func TestClientFastSwitchFailsOverOnBlackholedPrimary(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{}
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tblV1.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	oldPrimary := tblV1.Shards[0].Primary
+	newPrimary := "n1"
+	if oldPrimary == "n1" {
+		newPrimary = "n0"
+	}
+	tblV2 := tblV1.Clone()
+	require.NoError(t, tblV2.Apply(ElectPrimary{
+		Shard: 0,
+		Epoch: tblV1.Shards[0].Epoch,
+		Node:  newPrimary,
+	}))
+
+	var tablePtr atomic.Pointer[Table]
+	tablePtr.Store(tblV1)
+
+	var newPrimaryReqs atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tablePtr.Load()})
+					return
+				case RequestFrame:
+					if name == newPrimary {
+						newPrimaryReqs.Add(int32(len(f.Reqs)))
+					}
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Acquire: &constraintapi.CapacityAcquireResponse{}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:          net.Transport("client"),
+		Seeds:              []string{oldPrimary, newPrimary},
+		StreamsPerNode:     1,
+		RetryBackoff:       5 * time.Millisecond,
+		StreamStaleTimeout: 5 * time.Second,
+		FastSwitchTimeout:  25 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Warm table and stream to oldPrimary.
+	_, ierr := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+
+	// Blackhole oldPrimary and elect newPrimary in the table.
+	tablePtr.Store(tblV2)
+	net.Stall("client", oldPrimary)
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, ierr = cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+	require.Less(t, time.Since(start), 200*time.Millisecond, "fast-switch must fail over well before StreamStaleTimeout")
+	require.Equal(t, int32(1), newPrimaryReqs.Load())
+	require.Equal(t, int64(1), cl.metrics.retries[retryFastSwitch].Load())
+}
+
+func TestClientFastSwitchHedgesReadsToFollower(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	primary := tbl.Shards[0].Primary
+	follower := "n1"
+	if primary == "n1" {
+		follower = "n0"
+	}
+
+	var primaryDelay atomic.Int64
+	var followerChecks, followerAcquires atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tbl})
+					return
+				case RequestFrame:
+					if name == primary {
+						if d := time.Duration(primaryDelay.Load()); d > 0 {
+							time.Sleep(d)
+						}
+					}
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						switch q.Op {
+						case OpCheck:
+							if name == follower {
+								followerChecks.Add(1)
+							}
+							resps[i] = Response{ID: q.ID, Check: &constraintapi.CapacityCheckResponse{AvailableCapacity: 7}}
+						case OpAcquire:
+							if name == follower {
+								followerAcquires.Add(1)
+							}
+							resps[i] = Response{ID: q.ID, Acquire: &constraintapi.CapacityAcquireResponse{}}
+						}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:         net.Transport("client"),
+		Seeds:             []string{primary, follower},
+		StreamsPerNode:    1,
+		RetryBackoff:      5 * time.Millisecond,
+		FastSwitchTimeout: 25 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	// Warm table + primary stream.
+	_, uerr, ierr := cl.Check(context.Background(), &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+
+	// Make primary slow (150ms); primary does NOT change in the table.
+	primaryDelay.Store(int64(150 * time.Millisecond))
+
+	// Read-only Check hedges to the follower after 25ms.
+	start := time.Now()
+	resp, uerr, ierr := cl.Check(context.Background(), &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+	require.Equal(t, 7, resp.AvailableCapacity)
+	require.Less(t, time.Since(start), 120*time.Millisecond, "slow Check should hedge to follower")
+	require.Equal(t, int32(1), followerChecks.Load())
+
+	// Mutation (Acquire) must NOT hedge to a follower when primary did not move.
+	_, ierr = cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+	require.Zero(t, followerAcquires.Load(), "mutations must not hedge to a non-primary")
+}
+
+func TestClientFastSwitchOnlyFiresOnce(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{}
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tblV1.Apply(RegisterNode{ID: "n2", Addr: "n2", BootID: "b2"}))
+	require.NoError(t, tblV1.Apply(Init{Shards: 1, RF: 3, Nodes: []string{"n0", "n1", "n2"}}))
+
+	oldPrimary := tblV1.Shards[0].Primary
+	other := make([]string, 0, 2)
+	for _, n := range []string{"n0", "n1", "n2"} {
+		if n != oldPrimary {
+			other = append(other, n)
+		}
+	}
+	newPrimary, helper := other[0], other[1]
+
+	tblV2 := tblV1.Clone()
+	require.NoError(t, tblV2.Apply(ElectPrimary{
+		Shard: 0,
+		Epoch: tblV1.Shards[0].Epoch,
+		Node:  newPrimary,
+	}))
+
+	var tablePtr atomic.Pointer[Table]
+	tablePtr.Store(tblV1)
+
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tablePtr.Load()})
+					return
+				case RequestFrame:
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Acquire: &constraintapi.CapacityAcquireResponse{}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode(oldPrimary)
+	serveNode(newPrimary)
+	serveNode(helper)
+
+	cl, err := NewClient(ClientConfig{
+		Transport:          net.Transport("client"),
+		Seeds:              []string{oldPrimary, newPrimary, helper},
+		StreamsPerNode:     1,
+		RetryBackoff:       5 * time.Millisecond,
+		StreamStaleTimeout: 5 * time.Second,
+		FastSwitchTimeout:  20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	_, ierr := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+
+	// Stall both oldPrimary and newPrimary while helper serves tblV2.
+	tablePtr.Store(tblV2)
+	net.Stall("client", oldPrimary)
+	net.Stall("client", newPrimary)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, ierr = cl.Acquire(ctx, &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.ErrorIs(t, ierr, context.DeadlineExceeded)
+	require.Equal(t, int64(1), cl.metrics.retries[retryFastSwitch].Load(), "fast-switch must fire at most once per call")
+}
+
+func TestClientFollowsNotPrimaryHintWithoutBackoff(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	oldPrimary := tbl.Shards[0].Primary
+	newPrimary := "n1"
+	if oldPrimary == "n1" {
+		newPrimary = "n0"
+	}
+
+	var oldHits, newHits atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					// Intentionally keep serving stale v1 so the caller must
+					// rely on the NotPrimary hint rather than a newer table.
+					_ = s.Send(TableReply{Table: tbl})
+					return
+				case RequestFrame:
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						if name == oldPrimary {
+							oldHits.Add(1)
+							resps[i] = Response{
+								ID: q.ID,
+								Err: &ResponseError{
+									Retryable:  true,
+									NotPrimary: &NotPrimaryError{Primary: newPrimary, Addr: newPrimary},
+								},
+							}
+						} else {
+							newHits.Add(1)
+							resps[i] = Response{ID: q.ID, Acquire: &constraintapi.CapacityAcquireResponse{}}
+						}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:    net.Transport("client"),
+		Seeds:        []string{oldPrimary, newPrimary},
+		RetryBackoff: 200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	cl.table.Store(tbl)
+	start := time.Now()
+	_, ierr := cl.Acquire(context.Background(), &constraintapi.CapacityAcquireRequest{AccountID: uuid.New()})
+	require.NoError(t, ierr)
+	require.Less(t, time.Since(start), 100*time.Millisecond, "explicit NotPrimary hint should bypass 200ms RetryBackoff")
+	require.Equal(t, int32(1), oldHits.Load())
+	require.Equal(t, int32(1), newHits.Load())
+}
+
+func TestClientParallelRefreshBypassesDeadPeers(t *testing.T) {
+	net := NewMemNetwork()
+	tblV1 := &Table{
+		Version: 1,
+		RF:      3,
+		Nodes: map[string]NodeInfo{
+			"dead-1": {Addr: "dead-1", BootID: "b1"},
+			"dead-2": {Addr: "dead-2", BootID: "b2"},
+			"alive":  {Addr: "alive", BootID: "b3"},
+		},
+		Shards: []ShardRow{{Nonce: 1, Epoch: 1, Term: 1, Primary: "dead-1", Replicas: []string{"dead-1", "dead-2", "alive"}, InSync: []string{"dead-1", "dead-2", "alive"}}},
+	}
+	tblV2 := &Table{
+		Version: 2,
+		RF:      3,
+		Nodes:   tblV1.Nodes,
+		Shards:  []ShardRow{{Nonce: 1, Epoch: 2, Term: 2, Primary: "alive", Replicas: []string{"dead-1", "dead-2", "alive"}, InSync: []string{"alive"}}},
+	}
+
+	serve := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				if _, ok := m.(TableRequest); ok {
+					_ = s.Send(TableReply{Table: tblV2})
+					return
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serve("dead-1")
+	serve("dead-2")
+	serve("alive")
+	net.Stall("client", "dead-1")
+	net.Stall("client", "dead-2")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:    net.Transport("client"),
+		Seeds:        []string{"dead-1", "dead-2", "alive"},
+		RetryBackoff: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cl.doRefresh(ctx, "", "", tblV1)
+
+	require.Equal(t, uint64(2), cl.table.Load().Version)
+	require.Less(t, time.Since(start), 200*time.Millisecond, "parallel wave refresh must not block 1s per dead peer")
+}
+
+func TestClientHedgeBudgetPreventsReadStorm(t *testing.T) {
+	net := NewMemNetwork()
+	tbl := &Table{}
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n0", Addr: "n0", BootID: "b0"}))
+	require.NoError(t, tbl.Apply(RegisterNode{ID: "n1", Addr: "n1", BootID: "b1"}))
+	require.NoError(t, tbl.Apply(Init{Shards: 1, RF: 2, Nodes: []string{"n0", "n1"}}))
+
+	primary := tbl.Shards[0].Primary
+	follower := "n1"
+	if primary == "n1" {
+		follower = "n0"
+	}
+
+	var followerReqs atomic.Int32
+	serveNode := func(name string) {
+		ln, err := net.Transport(name).Listen(name, func(s Stream) {
+			defer s.Close()
+			for {
+				m, err := s.Recv()
+				if err != nil {
+					return
+				}
+				switch f := m.(type) {
+				case TableRequest:
+					_ = s.Send(TableReply{Table: tbl})
+					return
+				case RequestFrame:
+					if name == follower {
+						followerReqs.Add(int32(len(f.Reqs)))
+					}
+					// Simulate cluster-wide slowdown (> FastSwitchTimeout).
+					time.Sleep(45 * time.Millisecond)
+					resps := make([]Response, len(f.Reqs))
+					for i, q := range f.Reqs {
+						resps[i] = Response{ID: q.ID, Check: &constraintapi.CapacityCheckResponse{AvailableCapacity: 3}}
+					}
+					if err := s.Send(ResponseFrame{Ack: true, Resps: resps}); err != nil {
+						return
+					}
+				}
+			}
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	serveNode("n0")
+	serveNode("n1")
+
+	cl, err := NewClient(ClientConfig{
+		Transport:         net.Transport("client"),
+		Seeds:             []string{primary, follower},
+		StreamsPerNode:    2,
+		RetryBackoff:      5 * time.Millisecond,
+		FastSwitchTimeout: 15 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	cl.table.Store(tbl)
+
+	// Fire 40 concurrent slow reads across the whole cluster.  With initial
+	// budget 50 and cost 10, at most 5 burst hedges + ~4 refilled hedges may
+	// fire rather than all 40 doubling cluster traffic.
+	const total = 40
+	var wg sync.WaitGroup
+	wg.Add(total)
+	for range total {
+		go func() {
+			defer wg.Done()
+			_, uerr, ierr := cl.Check(context.Background(), &constraintapi.CapacityCheckRequest{AccountID: uuid.New()})
+			require.NoError(t, uerr)
+			require.NoError(t, ierr)
+		}()
+	}
+	wg.Wait()
+
+	hedges := followerReqs.Load()
+	require.Positive(t, hedges, "budget should allow initial tail hedges")
+	require.LessOrEqual(t, hedges, int32(10), "hedge budget must cap speculative read amplification under slowdown")
+}
+
+func TestServerStreamWriterPiggybacksAckAndFlushesStalled(t *testing.T) {
+	net := NewMemNetwork()
+	accepted := make(chan Stream, 1)
+	ln, err := net.Transport("srv").Listen("srv", func(s Stream) {
+		accepted <- s
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	cli, err := net.Transport("cli").Dial(context.Background(), "srv")
+	require.NoError(t, err)
+	defer cli.Close()
+	srv := <-accepted
+	defer srv.Close()
+
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newStreamWriter(srv, cancel)
+	defer w.close()
+
+	// Fast shard completion: Ack and response piggyback into a single frame.
+	w.enqueue(nil, true)
+	w.enqueue([]Response{{ID: 42, Acquire: &constraintapi.CapacityAcquireResponse{}}}, false)
+
+	m, err := cli.Recv()
+	require.NoError(t, err)
+	f, ok := m.(ResponseFrame)
+	require.True(t, ok)
+	require.True(t, f.Ack, "Ack must piggyback onto fast shard response")
+	require.Len(t, f.Resps, 1)
+	require.Equal(t, uint64(42), f.Resps[0].ID)
+
+	// Stalled shard: no response arrives, so Ack-only frame flushes after ackDeferDelay.
+	w.enqueue(nil, true)
+	m, err = cli.Recv()
+	require.NoError(t, err)
+	f, ok = m.(ResponseFrame)
+	require.True(t, ok)
+	require.True(t, f.Ack, "stalled frame must still receive Ack")
+	require.Empty(t, f.Resps)
 }

@@ -14,10 +14,16 @@ type Report struct {
 }
 
 // Plan returns an ElectPrimary for every shard whose primary is empty or not
-// live.  it picks the live in-sync member with the highest reported LSN, and
-// the earliest in InSync on a tie.  a shard with no live in-sync member gets
-// no command.
+// live.  it picks the live in-sync member with the highest reported LSN,
+// breaking ties by fewest live primaries and then earliest in InSync.  a shard
+// with no live in-sync member gets no command.
 func Plan(t *Table, live func(node string) bool, lastLSN func(node string, shard int) uint64) []Command {
+	primaries := map[string]int{}
+	for i := range t.Shards {
+		if p := t.Shards[i].Primary; p != "" && live(p) {
+			primaries[p]++
+		}
+	}
 	var cmds []Command
 	for i := range t.Shards {
 		row := &t.Shards[i]
@@ -30,7 +36,8 @@ func Plan(t *Table, live func(node string) bool, lastLSN func(node string, shard
 			if n == row.Primary || !live(n) {
 				continue
 			}
-			if lsn := lastLSN(n, i); best == "" || lsn > bestLSN {
+			lsn := lastLSN(n, i)
+			if best == "" || lsn > bestLSN || (lsn == bestLSN && primaries[n] < primaries[best]) {
 				best = n
 				bestLSN = lsn
 			}
@@ -38,10 +45,98 @@ func Plan(t *Table, live func(node string) bool, lastLSN func(node string, shard
 		if best == "" {
 			continue
 		}
+		primaries[best]++
 		cmds = append(cmds, ElectPrimary{
 			Shard: i,
 			Epoch: row.Epoch,
 			Node:  best,
+		})
+	}
+	return cmds
+}
+
+// PlanBalance returns up to maxMoves ElectPrimary commands to spread primary
+// ownership evenly across live seated nodes when every shard is healthy and
+// fully in sync.  It only moves a shard from a primary to an in-sync follower
+// when the primary holds at least two more primaries than that follower, so
+// balanced clusters (max - min <= 1) emit no commands.  If any seated node is
+// not live or any shard lacks a live primary or is under-replicated, it
+// returns nil so rebalancing never interferes with failover or rolling drains.
+func PlanBalance(t *Table, live func(node string) bool, maxMoves int) []Command {
+	if maxMoves <= 0 || len(t.Shards) == 0 {
+		return nil
+	}
+	primaries := map[string]int{}
+	for i := range t.Shards {
+		row := &t.Shards[i]
+		if row.Primary == "" || !live(row.Primary) {
+			return nil
+		}
+		if len(row.InSync) < len(row.Replicas) {
+			return nil
+		}
+		for _, n := range row.Replicas {
+			if !live(n) {
+				return nil
+			}
+			if _, ok := primaries[n]; !ok {
+				primaries[n] = 0
+			}
+		}
+		primaries[row.Primary]++
+	}
+
+	used := make([]bool, len(t.Shards))
+	var cmds []Command
+	for len(cmds) < maxMoves {
+		bestShard := -1
+		bestTo := ""
+		bestGap := 1 // require primaries[from] - primaries[to] >= 2
+		bestFromCount := 0
+		bestToCount := 0
+
+		for i := range t.Shards {
+			if used[i] {
+				continue
+			}
+			row := &t.Shards[i]
+			if len(row.InSync) < 2 {
+				continue
+			}
+			from := row.Primary
+			fromCount := primaries[from]
+			for _, to := range row.InSync {
+				if to == from {
+					continue
+				}
+				toCount := primaries[to]
+				gap := fromCount - toCount
+				if gap < 2 {
+					continue
+				}
+				if bestShard == -1 ||
+					gap > bestGap ||
+					(gap == bestGap && (fromCount > bestFromCount ||
+						(fromCount == bestFromCount && toCount < bestToCount))) {
+					bestShard = i
+					bestTo = to
+					bestGap = gap
+					bestFromCount = fromCount
+					bestToCount = toCount
+				}
+			}
+		}
+		if bestShard == -1 {
+			break
+		}
+		used[bestShard] = true
+		row := &t.Shards[bestShard]
+		primaries[row.Primary]--
+		primaries[bestTo]++
+		cmds = append(cmds, ElectPrimary{
+			Shard: bestShard,
+			Epoch: row.Epoch,
+			Node:  bestTo,
 		})
 	}
 	return cmds

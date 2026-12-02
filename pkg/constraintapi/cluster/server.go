@@ -13,7 +13,153 @@ import (
 
 // serverPipeline is how many answered batches of one shard on one client stream
 // may wait for their commit before the reader applies backpressure.
-const serverPipeline = 64
+const (
+	serverPipeline = 64
+	// ackDeferDelay is how long the server waits to piggyback an empty
+	// RequestFrame Ack onto a shard waiter's ResponseFrame before flushing an
+	// Ack-only frame.  Normal writes finish in ~30-50us so nearly all Acks
+	// piggyback (halving server writes/TLS records), while a stalled shard
+	// still releases client flow control within 1ms.
+	ackDeferDelay = time.Millisecond
+)
+
+// streamWriter serializes ResponseFrame sends on one client stream so the
+// request reader (onRequests) never blocks on TCP/TLS writes or write-lock
+// contention, coalesces concurrent shard responses, and piggybacks frame Acks
+// onto response frames whenever possible.
+type streamWriter struct {
+	s      Stream
+	cancel context.CancelFunc
+
+	mu          sync.Mutex
+	resps       []Response
+	pendingAcks int
+	closed      bool
+	wake        chan struct{}
+	done        chan struct{}
+}
+
+func newStreamWriter(s Stream, cancel context.CancelFunc) *streamWriter {
+	w := &streamWriter{
+		s:      s,
+		cancel: cancel,
+		wake:   make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+	go w.run()
+	return w
+}
+
+func (w *streamWriter) enqueue(resps []Response, ack bool) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	if len(resps) > 0 {
+		w.resps = append(w.resps, resps...)
+	}
+	if ack {
+		w.pendingAcks++
+	}
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *streamWriter) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+	<-w.done
+}
+
+func (w *streamWriter) run() {
+	defer close(w.done)
+	var (
+		ackTimer *time.Timer
+		ackC     <-chan time.Time
+	)
+	stopTimer := func() {
+		if ackTimer != nil {
+			ackTimer.Stop()
+		}
+		ackC = nil
+	}
+	defer stopTimer()
+
+	for {
+		w.mu.Lock()
+		if len(w.resps) > 0 {
+			// Detach the slice without reusing its backing array so zero-copy
+			// in-memory transports cannot observe mutations after Send.
+			batch := w.resps
+			w.resps = nil
+			ack := false
+			if w.pendingAcks > 0 {
+				w.pendingAcks--
+				ack = true
+			}
+			moreAcks := w.pendingAcks > 0
+			w.mu.Unlock()
+
+			if !moreAcks {
+				stopTimer()
+			}
+			if err := w.s.Send(ResponseFrame{Ack: ack, Resps: batch}); err != nil {
+				w.cancel()
+				return
+			}
+			continue
+		}
+		if w.closed {
+			w.mu.Unlock()
+			return
+		}
+		pending := w.pendingAcks
+		w.mu.Unlock()
+
+		if pending == 0 {
+			stopTimer()
+			<-w.wake
+			continue
+		}
+
+		if ackC == nil {
+			if ackTimer == nil {
+				ackTimer = time.NewTimer(ackDeferDelay)
+			} else {
+				ackTimer.Reset(ackDeferDelay)
+			}
+			ackC = ackTimer.C
+		}
+		select {
+		case <-w.wake:
+		case <-ackC:
+			ackC = nil
+			w.mu.Lock()
+			if len(w.resps) > 0 {
+				w.mu.Unlock()
+				continue
+			}
+			n := w.pendingAcks
+			w.pendingAcks = 0
+			w.mu.Unlock()
+			for range n {
+				if err := w.s.Send(ResponseFrame{Ack: true}); err != nil {
+					w.cancel()
+					return
+				}
+			}
+		}
+	}
+}
 
 // shardWork is the waiting requests of one shard from a single RequestFrame.
 // classes is the set of request classes in resps and start is when the
@@ -88,6 +234,7 @@ func (n *Node) onRequests(first Message, s Stream) {
 	var batches []shardBatch
 	var touchedShards []int
 	var tally requestTally
+	writer := newStreamWriter(s, cancel)
 
 	defer func() {
 		for _, ch := range shardChs {
@@ -96,6 +243,7 @@ func (n *Node) onRequests(first Message, s Stream) {
 			}
 		}
 		wg.Wait()
+		writer.close()
 		_ = s.Close()
 	}()
 	// the stop runs before the deferred wait above.  that wait can block on
@@ -103,9 +251,7 @@ func (n *Node) onRequests(first Message, s Stream) {
 	defer crashOnPanic(n.logr, "the request handler")
 
 	sendResp := func(ack bool, resps []Response) {
-		if err := s.Send(ResponseFrame{Ack: ack, Resps: resps}); err != nil {
-			cancel()
-		}
+		writer.enqueue(resps, ack)
 	}
 
 	getShardCh := func(shard int) chan *shardWork {

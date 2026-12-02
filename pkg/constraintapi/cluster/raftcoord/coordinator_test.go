@@ -588,6 +588,56 @@ func TestControlReconcilesStaleLeaderFlag(t *testing.T) {
 	})
 }
 
+func TestCoordinatorRebalancesSkewedPrimaries(t *testing.T) {
+	tc := newTestCluster(t, 3, 20*time.Millisecond, 150*time.Millisecond)
+	for _, n := range tc.nodes {
+		n.coord.cfg.BalanceCooldown = 50 * time.Millisecond
+	}
+	lead := tc.leader()
+	for _, n := range tc.nodes {
+		tc.propose(n, cluster.RegisterNode{
+			ID:     n.id,
+			Addr:   n.id,
+			BootID: "boot-" + n.id,
+		})
+	}
+	tc.propose(lead, cluster.Init{
+		Shards: 9,
+		RF:     3,
+		Nodes:  []string{"n0", "n1", "n2"},
+	})
+	waitTable(t, lead.coord, func(table *cluster.Table) bool {
+		return len(table.Shards) == 9
+	})
+	// Skew all 9 primaries onto n0.
+	tbl, _ := lead.coord.Table()
+	for i := range tbl.Shards {
+		if tbl.Shards[i].Primary != "n0" {
+			tc.propose(lead, cluster.ElectPrimary{
+				Shard: i,
+				Epoch: tbl.Shards[i].Epoch,
+				Node:  "n0",
+			})
+		}
+	}
+	tc.startReports(20*time.Millisecond, map[string]uint64{
+		"n0": 1,
+		"n1": 1,
+		"n2": 1,
+	})
+	tc.reported()
+
+	// After BalanceCooldown passes with all 3 nodes live and in sync, the
+	// leader should rebalance all 9 shards to 3/3/3.
+	waitTable(t, lead.coord, func(table *cluster.Table) bool {
+		counts := map[string]int{}
+		for _, s := range table.Shards {
+			counts[s.Primary]++
+		}
+		return counts["n0"] == 3 && counts["n1"] == 3 && counts["n2"] == 3
+	})
+}
+
 func generateTestRaftPKI(t testing.TB, dnsName string) (caPEM, certPEM, keyPEM []byte) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

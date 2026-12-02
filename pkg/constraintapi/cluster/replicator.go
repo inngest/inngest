@@ -863,6 +863,17 @@ func (rp *replicator) recv(fc *followerConn) {
 // best returns the connected in-sync follower with the highest
 // acknowledgement, whether it has every record, and the last LSN.
 func (rp *replicator) best() (node string, caughtUp bool, lastLSN uint64) {
+	// Count current primaries per node so ties on highest ack spread seats
+	// evenly across followers during rolling drains.
+	var primaries map[string]int
+	if tbl := rp.r.n.table.Load(); tbl != nil {
+		primaries = make(map[string]int, len(tbl.Nodes))
+		for i := range tbl.Shards {
+			if p := tbl.Shards[i].Primary; p != "" {
+				primaries[p]++
+			}
+		}
+	}
 	rp.mu.Lock()
 	defer rp.mu.Unlock()
 	me := rp.r.n.cfg.Name
@@ -871,7 +882,8 @@ func (rp *replicator) best() (node string, caughtUp bool, lastLSN uint64) {
 		if n == me || rp.conns[n] == nil {
 			continue
 		}
-		if a := rp.acks[n]; node == "" || a > bestAck {
+		a := rp.acks[n]
+		if node == "" || a > bestAck || (a == bestAck && primaries[n] < primaries[node]) {
 			node, bestAck = n, a
 		}
 	}
