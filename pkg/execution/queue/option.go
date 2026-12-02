@@ -381,6 +381,21 @@ func WithPeekSizeForFunction(mapping map[string]int64) QueueOpt {
 	}
 }
 
+// WithScavengePeekSizeForQueue overrides the number of expired jobs recovered
+// per pass for named system queues. Other partitions retain the default limit.
+func WithScavengePeekSizeForQueue(mapping map[string]int64) QueueOpt {
+	return func(q *QueueOptions) {
+		q.scavengePeekSizes = mapping
+	}
+}
+
+func (o QueueOptions) ScavengePeekSizeForQueue(queueName string) int64 {
+	if limit := o.scavengePeekSizes[queueName]; limit > 0 {
+		return limit
+	}
+	return ScavengeConcurrencyQueuePeekSize
+}
+
 func WithDisableFifoForAccounts(mapping map[string]struct{}) QueueOpt {
 	return func(q *QueueOptions) {
 		q.disableFifoForAccounts = mapping
@@ -490,9 +505,11 @@ type QueueOptions struct {
 
 	lifecycles QueueLifecycleListeners
 
-	AllowKeyQueues                  AllowKeyQueues
-	AllowKeyQueueRefill             AllowKeyQueueRefill
-	PartitionConstraintConfigGetter PartitionConstraintConfigGetter
+	AllowKeyQueues                    AllowKeyQueues
+	AllowKeyQueueRefill               AllowKeyQueueRefill
+	AllowKeyQueueCapacityLeaseRepair  AllowKeyQueueCapacityLeaseRepair
+	keyQueueCapacityLeaseRepairBudget *KeyQueueCapacityLeaseRepairBudget
+	PartitionConstraintConfigGetter   PartitionConstraintConfigGetter
 
 	shadowPartitionProcessCount QueueShadowPartitionProcessCount
 
@@ -542,6 +559,7 @@ type QueueOptions struct {
 	disableFifoForFunctions map[string]struct{}
 	disableFifoForAccounts  map[string]struct{}
 	peekSizeForFunctions    map[string]int64
+	scavengePeekSizes       map[string]int64
 	log                     logger.Logger
 
 	// DenyQueues provides a denylist ensuring that the queue will never claim
@@ -666,6 +684,19 @@ func WithAllowKeyQueueRefill(allow AllowKeyQueueRefill) QueueOpt {
 	return func(q *QueueOptions) {
 		q.AllowKeyQueueRefill = allow
 	}
+}
+
+// AllowKeyQueueCapacityLeaseRepair gates automatic repair independently of key
+// queue routing and refill. It defaults off so item-leasing processes can deploy
+// generation fencing before any scanner starts repairing legacy items.
+type AllowKeyQueueCapacityLeaseRepair func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool
+
+func WithAllowKeyQueueCapacityLeaseRepair(allow AllowKeyQueueCapacityLeaseRepair) QueueOpt {
+	return func(q *QueueOptions) { q.AllowKeyQueueCapacityLeaseRepair = allow }
+}
+
+func WithKeyQueueCapacityLeaseRepairBudget(budget *KeyQueueCapacityLeaseRepairBudget) QueueOpt {
+	return func(q *QueueOptions) { q.keyQueueCapacityLeaseRepairBudget = budget }
 }
 
 // QueueShadowPartitionProcessCount determines how many times the shadow scanner
