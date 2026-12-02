@@ -231,7 +231,7 @@ func (m manager) PauseByID(ctx context.Context, index Index, pauseID uuid.UUID) 
 	// This means there's no way of knowing which block/blob a pause belongs to without an index
 	// lookup of [pause ID] -> "created at".
 
-	pause, err := m.buf.PauseByID(ctx, index, pauseID)
+	pause, err := m.BufferedPauseByID(ctx, index, pauseID)
 	if err != nil && !errors.Is(err, state.ErrPauseNotFound) {
 		return nil, err
 	}
@@ -246,6 +246,10 @@ func (m manager) PauseByID(ctx context.Context, index Index, pauseID uuid.UUID) 
 
 	// without a block store we should fall back to returning the error from the buffer.
 	return nil, err
+}
+
+func (m manager) BufferedPauseByID(ctx context.Context, index Index, pauseID uuid.UUID) (*state.Pause, error) {
+	return m.buf.PauseByID(ctx, index, pauseID)
 }
 
 // PausesSince loads pauses in the bfufer for a given index, since a given time.
