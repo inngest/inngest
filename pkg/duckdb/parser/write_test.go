@@ -727,3 +727,17 @@ func TestWriteTableRefAt(t *testing.T) {
 	require.Equal(t, "SELECT * FROM inngest.runs AS r AT (VERSION => 3)", String(stmt))
 	require.Equal(t, "inngest.runs AS r AT (VERSION => 3)", String(ref), "a table ref writes on its own")
 }
+
+func TestWriteRejectsCommentInOperatorAndSeparatesUnaryNegativeLiteral(t *testing.T) {
+	for _, op := range []string{"!--", "!/*", "--", "/*"} {
+		err := Write(&strings.Builder{}, &BinaryExpr{
+			Op:    op,
+			Left:  &Literal{Kind: LitNumber, Text: "1"},
+			Right: &Literal{Kind: LitNumber, Text: "2"},
+		})
+		require.ErrorContains(t, err, "comment syntax", op)
+	}
+
+	got := String(&UnaryExpr{Op: "-", X: &Literal{Kind: LitNumber, Text: "-1"}})
+	require.Equal(t, "- -1", got)
+}

@@ -311,8 +311,8 @@ func newConnectGateway(
 }
 
 // newLeaseScavenger releases the Constraint API leases that expire.
-func newLeaseScavenger(capacity capacityManager) service.Service {
-	return constraintapi.NewLeaseScavengerService(capacity, consts.ConstraintAPIScavengerTick)
+func newLeaseScavenger(scavenger constraintapi.CapacityLeaseScavenger) service.Service {
+	return constraintapi.NewLeaseScavengerService(scavenger, consts.ConstraintAPIScavengerTick)
 }
 
 type debugAPIParams struct {
@@ -326,7 +326,7 @@ type debugAPIParams struct {
 	Croner     cron.CronManager
 	Registry   queue.ShardRegistryController
 	Pauses     pauses.Manager
-	Capacity   capacityManager
+	Capacity   constraintapi.CapacityManager
 	Semaphores constraintapi.SemaphoreManager
 	Batcher    batch.BatchManager
 	Debouncer  debounce.Debouncer

@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/inngest/inngest/pkg/consts"
@@ -75,12 +77,16 @@ func options(ctx context.Context, opts StartOpts, exp experiments) fx.Option {
 			newDevserverTask,
 			newAPITask,
 		),
-		// the cloud runs these two with service.StartAll too, so they keep the
+		// the cloud runs these with service.StartAll too, so they keep the
 		// lifecycle of service.Service.
 		servicefx.Provide(
-			newLeaseScavenger,
 			newConnectGateway,
 		),
+	}
+	if !exp.inMemoryConstraintStore {
+		// The in-memory constraint store runs its own per-shard lease sweeper
+		// internally, so the Redis lease scavenger is only needed for Redis.
+		options = append(options, servicefx.Provide(newLeaseScavenger))
 	}
 	if exp.debugAPI {
 		options = append(options, servicefx.ProvideTasks(newDebugAPITask))
@@ -124,6 +130,9 @@ type experiments struct {
 	duckDBPersistence bool
 	// debugAPI serves the debug API on StartOpts.DebugAPIPort.
 	debugAPI bool
+	// inMemoryConstraintStore runs the in-process loopback-only cluster
+	// constraint store instead of the Redis-backed constraint API.
+	inMemoryConstraintStore bool
 }
 
 func readExperiments() experiments {
@@ -134,5 +143,11 @@ func readExperiments() experiments {
 		splitBatchPartitionByFunction: os.Getenv("EXPERIMENTAL_SPLIT_BATCH_PARTITION_BY_FUNCTION") == "true",
 		duckDBPersistence:             os.Getenv("EXPERIMENTAL_DUCKDB_PERSISTENT_DUALWRITE") == "true",
 		debugAPI:                      os.Getenv("DEBUG") != "",
+		inMemoryConstraintStore:       parseBoolEnv(EnvInMemoryConstraintStore),
 	}
+}
+
+func parseBoolEnv(name string) bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
+	return err == nil && v
 }

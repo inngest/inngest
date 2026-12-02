@@ -99,6 +99,11 @@ func TestPauseKeyLayouts(t *testing.T) {
 					}
 					_, err := mgr.Write(ctx, idx, ps...)
 					require.NoError(t, err)
+					for _, p := range ps {
+						found, err := mgr.BufferedPauseByID(ctx, Index{WorkspaceID: ws}, p.ID)
+						require.NoError(t, err)
+						require.Equal(t, p.ID, found.ID)
+					}
 					for _, since := range []time.Time{{}, ps[1].CreatedAt} {
 						iter, err := mgr.PausesSince(ctx, idx, since)
 						require.NoError(t, err)
@@ -127,6 +132,9 @@ func TestPauseKeyLayouts(t *testing.T) {
 						}
 						_, err := mgr.Write(ctx, PauseIndex(p), &p)
 						require.NoError(t, err)
+						buffered, err := mgr.BufferedPauseByID(ctx, Index{WorkspaceID: ws}, p.ID)
+						require.NoError(t, err)
+						require.Equal(t, p.ID, buffered.ID)
 						var found *state.Pause
 						if signal {
 							found, err = mgr.PauseBySignalID(ctx, ws, correlation)
@@ -155,7 +163,15 @@ func TestPauseKeyLayouts(t *testing.T) {
 					}
 					require.ErrorIs(t, iter.Error(), context.Canceled)
 					require.ElementsMatch(t, []uuid.UUID{ps[0].ID, ps[1].ID, ps[2].ID}, loaded)
-					for _, p := range ps {
+					for i, p := range ps {
+						buffered, err := mgr.BufferedPauseByID(ctx, Index{WorkspaceID: ws}, p.ID)
+						if i < 2 {
+							require.ErrorIs(t, err, state.ErrPauseNotFound, "flushed pauses are not buffered")
+							require.Nil(t, buffered)
+						} else {
+							require.NoError(t, err)
+							require.Equal(t, p.ID, buffered.ID)
+						}
 						found, err := mgr.PauseByID(ctx, Index{WorkspaceID: ws}, p.ID)
 						require.NoError(t, err)
 						require.Equal(t, p.ID, found.ID)
@@ -253,6 +269,8 @@ func TestPauseKeyLayouts(t *testing.T) {
 		}
 		// A missing workspace must not accidentally locate another workspace's pause.
 		_, err = scoped.PauseByID(ctx, Index{}, p.ID)
+		require.ErrorIs(t, err, state.ErrPauseNotFound)
+		_, err = scoped.BufferedPauseByID(ctx, Index{}, p.ID)
 		require.ErrorIs(t, err, state.ErrPauseNotFound)
 		for i, ws := range workspaces {
 			require.NoError(t, scoped.DeletePausesForRun(ctx, p.Identifier.RunID, ws))
@@ -758,6 +776,11 @@ func TestPauseByIDBufferErrors(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Same(t, p, got)
+			}
+			buffered, err := mgr.BufferedPauseByID(ctx, Index{WorkspaceID: p.WorkspaceID}, p.ID)
+			require.ErrorIs(t, err, tt.err)
+			if tt.err == nil {
+				require.Equal(t, tt.pause, buffered)
 			}
 			require.Equal(t, tt.wantBlocks, blocks.calls == 1)
 		})
