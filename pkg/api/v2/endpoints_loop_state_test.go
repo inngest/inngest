@@ -185,6 +185,19 @@ func TestGetLoopStateReturnsCommittedState(t *testing.T) {
 	}
 }
 
+func TestGetLoopStateScope(t *testing.T) {
+	fn := inngest.DeployedFunction{ID: uuid.New(), AccountID: uuid.New(), EnvironmentID: uuid.New()}
+	store := &loopStateStore{snap: loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 1}}
+
+	status, body := getLoopState(t, store, &fn, url.Values{"key": {"k"}, "scope": {"user_1"}})
+
+	require.Equal(t, http.StatusOK, status)
+	require.JSONEq(t, `{"state":{"n":1},"version":"`+loopA.String()+`:1"}`, string(body.Data))
+	want := loops.NewScopedID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, "user_1", "k")
+	require.Equal(t, want, store.got)
+	require.NotEqual(t, loops.NewID(want.Tenant, fn.ID, "k").InstanceID(), store.got.InstanceID())
+}
+
 func TestGetLoopStateErrors(t *testing.T) {
 	fn := inngest.DeployedFunction{ID: uuid.New(), AccountID: uuid.New(), EnvironmentID: uuid.New()}
 

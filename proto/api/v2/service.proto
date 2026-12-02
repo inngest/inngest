@@ -3359,7 +3359,7 @@ service V2 {
       summary: "Get loop state"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches the committed state of the instance of a loop function for a key. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
+      description: "Fetches the committed state of the instance of a loop function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
@@ -5701,6 +5701,11 @@ message GetLoopStateRequest {
   optional string version = 4 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is true"
+    }
+  ];
+  optional string scope = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Scope of the loop instance, for a loop function that sets a scope expression. Leave it out for an unscoped loop"
     }
   ];
 }

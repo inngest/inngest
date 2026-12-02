@@ -106,7 +106,9 @@ func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateReque
 		return nil, s.getFunctionError(err)
 	}
 
-	id := loops.NewID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, req.Key)
+	// a scoped loop has one instance per (scope, key), so the same key
+	// without its scope names another instance.
+	id := loops.NewScopedID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, req.GetScope(), req.Key)
 
 	snap, err := s.loopStates.Load(ctx, id)
 	if err != nil && !errors.Is(err, loops.ErrNotFound) {
