@@ -3,6 +3,7 @@ package redis_state
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -14,6 +15,63 @@ import (
 	"github.com/redis/rueidis"
 	"github.com/stretchr/testify/require"
 )
+
+func TestQueueScavengePartitionBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		queueName string
+		limit     int
+	}{
+		{name: "larger cron budget", queueName: osqueue.KindCron, limit: 1000},
+		{name: "other system queues keep default", queueName: osqueue.KindDebounce, limit: 100},
+		{name: "customer partition keeps default", limit: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := miniredis.RunT(t)
+			rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r.Addr()}, DisableCache: true})
+			require.NoError(t, err)
+			defer rc.Close()
+			clock := clockwork.NewFakeClock()
+			_, shard := newQueue(t, rc, osqueue.WithClock(clock),
+				osqueue.WithScavengePeekSizeForQueue(map[string]int64{osqueue.KindCron: 1000}),
+			)
+			ctx := context.Background()
+			fnID := uuid.New()
+			partitionID := fnID.String()
+			var queueName *string
+			if tc.queueName != "" {
+				queueName = &tc.queueName
+				partitionID = tc.queueName
+			}
+			for i := 0; i <= tc.limit; i++ {
+				item, err := shard.EnqueueItem(ctx, osqueue.QueueItem{
+					ID: fmt.Sprintf("job-%d", i), FunctionID: fnID, QueueName: queueName,
+					Data: osqueue.Item{Kind: tc.queueName, QueueName: queueName, Payload: json.RawMessage(`{}`),
+						Identifier: state.Identifier{AccountID: uuid.New(), WorkflowID: fnID}},
+				}, clock.Now(), osqueue.EnqueueOpts{})
+				require.NoError(t, err)
+				_, err = shard.Lease(ctx, item, time.Second, clock.Now())
+				require.NoError(t, err)
+			}
+			clock.Advance(2 * time.Second)
+			kg := shard.Client().kg
+			count, err := shard.Scavenge(ctx, 100)
+			require.NoError(t, err)
+			require.Equal(t, tc.limit, count)
+			remaining, err := r.ZMembers(kg.PartitionScavengerIndex(partitionID))
+			require.NoError(t, err)
+			require.Len(t, remaining, 1, "one pass must stay bounded")
+			count, err = shard.Scavenge(ctx, 100)
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+			require.False(t, r.Exists(kg.PartitionScavengerIndex(partitionID)))
+			require.False(t, r.Exists(kg.ConcurrencyIndex()))
+			count, err = shard.Scavenge(ctx, 100)
+			require.NoError(t, err)
+			require.Zero(t, count, "recovered jobs must not be recovered twice")
+		})
+	}
+}
 
 func TestQueueScavenge(t *testing.T) {
 	r := miniredis.RunT(t)
