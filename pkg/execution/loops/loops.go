@@ -200,10 +200,9 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 	if key == "" {
 		return Input{}, fmt.Errorf("loop: event %s has no key", name)
 	}
+	// the scope the instance was created with wins, even when empty: the
+	// function may have gained a scope expression since.
 	scope, _ := data["scope"].(string)
-	if loop.Scope != "" && scope == "" {
-		return Input{}, fmt.Errorf("loop: event %s has no scope", name)
-	}
 	in := Input{
 		Kind:  InputTick,
 		Scope: scope,

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/domain"
+	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/oklog/ulid/v2"
@@ -98,12 +99,38 @@ func TestInputFromEventScope(t *testing.T) {
 		}, in)
 	})
 
-	t.Run("internal event missing required scope fails", func(t *testing.T) {
-		evt := NewTickEvent("pr-42", ulid.Make())
-		_, err := InputFromEvent(ctx, loopCfg, evt.Map())
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "has no scope")
+	t.Run("trigger with empty scope returns ErrNoScope", func(t *testing.T) {
+		_, err := InputFromEvent(ctx, loopCfg, map[string]any{
+			"name": "pr/opened",
+			"data": map[string]any{"user_id": "", "pr_id": "pr-42"},
+		})
+		require.ErrorIs(t, err, ErrNoScope)
 	})
+
+	// an instance created before the function had a scope keeps ticking with
+	// the empty scope it was created with.
+	loopID := ulid.Make()
+	for name, tc := range map[string]struct {
+		evt  event.Event
+		kind string
+		id   string
+	}{
+		"tick":    {NewTickEvent("pr-42", loopID), InputTick, ""},
+		"wake":    {NewWakeEvent("pr-42", "w1", loopID), InputWake, "w1"},
+		"inbox":   {NewInboxEvent("pr-42", "i1", loopID), InputSubscription, "i1"},
+		"expired": {NewExpiredEvent("pr-42", "i1", loopID), InputExpired, "i1"},
+	} {
+		t.Run("internal "+name+" without scope keeps empty scope", func(t *testing.T) {
+			in, err := InputFromEvent(ctx, loopCfg, tc.evt.Map())
+			require.NoError(t, err)
+			require.Equal(t, Input{
+				Kind:   tc.kind,
+				Key:    "pr-42",
+				ID:     tc.id,
+				LoopID: loopID,
+			}, in)
+		})
+	}
 }
 
 func TestStoreCardCommitPreserveAndClear(t *testing.T) {
