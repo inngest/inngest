@@ -149,7 +149,7 @@ func newIdemDetHarness(t *testing.T, seed uint64) *idemDetHarness {
 		walFS: sim.NewSimFS(rng.Derive("p-wal")),
 	}
 	h.open(h.P, true)
-	h.P.s.SetReplicationHook(fixIdemHook(func(_ context.Context, rec wal.Record) error {
+	h.P.s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 		cp := rec
 		cp.Payload = append([]byte(nil), rec.Payload...)
 		h.recs[rec.LSN] = cp

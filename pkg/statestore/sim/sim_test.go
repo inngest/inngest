@@ -467,7 +467,8 @@ func TestNodeClockOverflowFreeLongDurations(t *testing.T) {
 	n0.AfterFunc(24*time.Hour, func() { fired0At = clk.MonoNow() })
 	nFast.AfterFunc(24*time.Hour, func() { firedFastAt = clk.MonoNow() })
 
-	// Neither 24h timer should fire at t=0 or at 23h (regression for int64 overflow).
+	// neither 24h timer fires at t=0 or at 23h.  if the drift scaling overflows
+	// int64, they fire early.
 	clk.Advance(23 * time.Hour)
 	if fired0At != 0 || firedFastAt != 0 {
 		t.Fatalf("24h timer fired prematurely: n0=%v nFast=%v", fired0At, firedFastAt)

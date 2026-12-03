@@ -28,8 +28,10 @@
 EXTENDS Naturals, Sequences, ActorSchedule
 
 CONSTANTS MaxTerm, MaxVer, MaxOp, MaxQ,
-  BugV7, BugM3, BugDetach, BugA2, BugC1, BugM2, BugRevokeOld, BugOrder,
-  BugG11, BugL, BugUnfence, BugStop, BugBatchPlanned, BugBatchSnap
+  BugDeposeBeforeTaskEnds, BugTruncateIgnoresCatchup, BugPromotionDetachesCatchup,
+  BugTruncateIgnoresTask, BugAcceptStalePromoteComplete, BugSameTermRevokeDropsQueued,
+  BugOlderRevokeDropsQueued, BugOrder, BugAbandonedCallerDropsWork, BugAckOpensOffLoop,
+  BugUnfence, BugStop, BugBatchPlanned, BugBatchSnap
 
 VARIABLES s, open, lease, fence, rep, q, drain, tasks, cg, rpc, ackc, stops,
           tbl, stopDue, badDrop, batch,

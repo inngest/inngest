@@ -10,7 +10,7 @@
  * task can fail at any step.  the store is the variable fence.  "F" is
  * fenced, "R" is UnfenceFollower and "U" is Unfence.
  *
- * each Bug constant puts back one old behaviour.  with every Bug constant
+ * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended code, and TLC must find no error.
  *   ReplicaActor.cfg            every Bug constant FALSE.
  *   ReplicaActor_Bug<Name>.cfg  one Bug constant TRUE.  TLC must fail.
@@ -26,20 +26,20 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxTerm, MaxVer, MaxOp, MaxQ, Trace,
-  BugV7,        \* a deposition does not keep the follower path shut for the task
-  BugM3,        \* catchup runs outside the task slot and truncate ignores it
-  BugDetach,    \* catchup is outside the slot and a promotion detaches it
-  BugA2,        \* a truncate does not wait for the running task
-  BugC1,        \* a stale evPromoteComplete is accepted
-  BugM2,        \* RevokeIfDeposedBy drops a queued table of the same term
-  BugRevokeOld, \* RevokeIfDeposedBy drops a queued table for an older table
-  BugOrder,     \* applyTableLocked ignores the version of the queued table
-  BugG11,       \* a caller that stops waiting drops the work in its reply
-  BugL,         \* OnReportAckTagged sets open off the loop
-  BugUnfence,   \* HandleRPC calls UnfenceFollower off the loop
-  BugStop,      \* a second Replica.Stop caller returns before catchup ends
-  BugBatchPlanned, \* HandleRPC applies a later-term batch during a planned transfer
-  BugBatchSnap    \* HandleRPC applies a batch on an older snapshot than its gate
+  BugDeposeBeforeTaskEnds,       \* a deposition does not keep the follower path shut for the task
+  BugTruncateIgnoresCatchup,     \* catchup runs outside the task slot and truncate ignores it
+  BugPromotionDetachesCatchup,   \* catchup is outside the slot and a promotion detaches it
+  BugTruncateIgnoresTask,        \* a truncate does not wait for the running task
+  BugAcceptStalePromoteComplete, \* a stale evPromoteComplete is accepted
+  BugSameTermRevokeDropsQueued,  \* RevokeIfDeposedBy drops a queued table of the same term
+  BugOlderRevokeDropsQueued,     \* RevokeIfDeposedBy drops a queued table for an older table
+  BugOrder,                      \* applyTableLocked ignores the version of the queued table
+  BugAbandonedCallerDropsWork,   \* a caller that stops waiting drops the work in its reply
+  BugAckOpensOffLoop,            \* OnReportAckTagged sets open off the loop
+  BugUnfence,                    \* HandleRPC calls UnfenceFollower off the loop
+  BugStop,                       \* a second Replica.Stop caller returns before catchup ends
+  BugBatchPlanned,               \* HandleRPC applies a later-term batch during a planned transfer
+  BugBatchSnap                   \* HandleRPC applies a batch on an older snapshot than its gate
 
 VARIABLES
   s,        \* the fields of Replica that only eventLoop writes
@@ -133,7 +133,7 @@ Grow(r) == IF Trace THEN tbl ELSE Append(tbl, r)
 SetPC(ts, op, pc) == {IF x.op = op THEN [x EXCEPT !.pc = pc] ELSE x : x \in ts}
 \* the loop gives its Replicator to a goroutine that calls Stop on it.
 Give(w, ab) == [w EXCEPT !.rep = IF @ # "loop" THEN @
-                                 ELSE IF BugG11 /\ ab THEN "orphan" ELSE "none"]
+                                 ELSE IF BugAbandonedCallerDropsWork /\ ab THEN "orphan" ELSE "none"]
 
 \* finishTaskLocked.  it closes deposeWaitCh, so follower batches apply again.
 Finish(w, op) ==
@@ -148,7 +148,7 @@ Depose(w, t, toFollower, ab) ==
      !.s.act = @ + 1, !.s.prom = FALSE, !.s.planned = FALSE, !.s.retry = FALSE,
      !.s.term = IF toFollower THEN Max(@, t) ELSE @,
      !.s.mode = IF toFollower THEN "follower" ELSE "init",
-     !.s.deposing = @ \/ (~BugV7 /\ w.s.slot # 0)]
+     !.s.deposing = @ \/ (~BugDeposeBeforeTaskEnds /\ w.s.slot # 0)]
 
 \* startPromotionLocked.  it detaches a catchup and starts runPromotionTask.
 StartPromotion(w, t) ==
@@ -167,7 +167,7 @@ ApplyNext(w, v, ab) ==
        [] r.p = "gone" ->
             [drop EXCEPT !.s.ptrunc = FALSE, !.s.removed = TRUE, !.s.act = @ + 1,
                          !.open = FALSE, !.lease = FALSE, !.fence = "F",
-                         !.stopDue = @ \/ ~(BugG11 /\ ab)]
+                         !.stopDue = @ \/ ~(BugAbandonedCallerDropsWork /\ ab)]
        [] r.t < st.term -> w
        [] IsMe(r) /\ st.prom /\ r.t = st.term /\ ~st.retry -> [w EXCEPT !.s.tver = v]
        [] r.p = "stale" /\ st.mode # "primary" -> [w EXCEPT !.s.tver = v, !.open = FALSE]
@@ -183,7 +183,7 @@ ApplyNext(w, v, ab) ==
        [] Busy(st) -> Depose([drop EXCEPT !.s.tver = v, !.s.fl = @ + 1], r.t, TRUE, ab)
        [] OTHER ->
             LET m == IF st.mode = "init" THEN "follower" ELSE st.mode
-                unfence == m = "follower" /\ w.fence = "F" /\ (BugV7 \/ st.slot = 0)
+                unfence == m = "follower" /\ w.fence = "F" /\ (BugDeposeBeforeTaskEnds \/ st.slot = 0)
             IN [drop EXCEPT !.s.tver = v, !.s.term = Max(@, r.t), !.s.planned = FALSE,
                   !.s.mode = m, !.fence = IF unfence THEN "R" ELSE @]
 
@@ -191,10 +191,10 @@ ApplyNext(w, v, ab) ==
 \* queued table changes nothing.  only a newer table drops the queued table.
 RevokeNext(w, v) ==
   LET r == tbl[v]  st == w.s
-      old == BugM2 \/ BugRevokeOld
+      old == BugSameTermRevokeDropsQueued \/ BugOlderRevokeDropsQueued
       pt == tbl[Max(st.pend, 1)].t
       dropP == /\ st.pend # 0
-               /\ IF old THEN r.p # "me" \/ r.t > pt \/ (BugM2 /\ r.t = pt) ELSE v > st.pend
+               /\ IF old THEN r.p # "me" \/ r.t > pt \/ (BugSameTermRevokeDropsQueued /\ r.t = pt) ELSE v > st.pend
       \* a newer table that still elects this node takes the place of the queued table.
       repl == ~old /\ dropP /\ r.p = "me"
       w1 == [w EXCEPT !.open = FALSE, !.lease = FALSE,
@@ -233,8 +233,8 @@ TransferNext(w) ==
 TruncNext(w) ==
   LET st == w.s  op == st.act + 1 IN
   CASE st.mode = "primary" \/ st.prom \/ st.pend # 0 -> w
-    [] st.cat /\ ~BugM3 -> w
-    [] st.slot # 0 /\ ~BugA2 -> [w EXCEPT !.s.act = op, !.s.ptrunc = TRUE]
+    [] st.cat /\ ~BugTruncateIgnoresCatchup -> w
+    [] st.slot # 0 /\ ~BugTruncateIgnoresTask -> [w EXCEPT !.s.act = op, !.s.ptrunc = TRUE]
     [] OTHER -> [w EXCEPT !.s.act = op, !.s.slot = op, !.s.mode = "recovering",
                    !.open = FALSE,
                    !.tasks = @ \cup {[k |-> "truncate", op |-> op, t |-> 0, pc |-> "fence"]}]
@@ -242,7 +242,7 @@ TruncNext(w) ==
 \* Replica.handleDeposeStepDown, which unfenceFollowerOnLoop posts after a
 \* follower batch applied.
 UnfenceNext(w) ==
-  IF w.s.mode = "follower" /\ ~w.s.planned /\ w.fence = "F" /\ (BugV7 \/ w.s.slot = 0)
+  IF w.s.mode = "follower" /\ ~w.s.planned /\ w.fence = "F" /\ (BugDeposeBeforeTaskEnds \/ w.s.slot = 0)
   THEN [w EXCEPT !.fence = "R"] ELSE w
 
 \* Replica.handleStop.  the loop returns after this event.
@@ -252,12 +252,12 @@ StopNext(w, i) ==
      !.s.pend = 0, !.s.ptrunc = FALSE, !.s.cat = FALSE, !.s.deposing = FALSE,
      !.stops[i] = "waitres"]
 
-\* Replica.handleCatchupBegin.  catchup takes the task slot unless BugM3 or
-\* BugDetach is TRUE.
+\* Replica.handleCatchupBegin.  catchup takes the task slot unless
+\* BugTruncateIgnoresCatchup or BugPromotionDetachesCatchup is TRUE.
 BeginNext(w) ==
-  LET st == w.s  op == st.act + 1  inSlot == ~BugM3 /\ ~BugDetach
+  LET st == w.s  op == st.act + 1  inSlot == ~BugTruncateIgnoresCatchup /\ ~BugPromotionDetachesCatchup
       ok == /\ st.mode \notin {"primary", "recovering"} /\ ~st.prom /\ ~st.cat
-            /\ (BugM3 \/ (st.slot = 0 /\ ~st.ptrunc))
+            /\ (BugTruncateIgnoresCatchup \/ (st.slot = 0 /\ ~st.ptrunc))
       w1 == IF ~ok THEN w
             ELSE [w EXCEPT !.s.cat = TRUE, !.s.act = IF inSlot THEN op ELSE @,
                     !.s.slot = IF inSlot THEN op ELSE @, !.cg.op = IF inSlot THEN op ELSE 0]
@@ -302,7 +302,7 @@ AdoptNext(w, v) ==
 \* unfences the store.
 PCNext(w, op, t) ==
   LET st == w.s IN
-  IF (op = st.act \/ BugC1) /\ st.mode = "init" /\ st.prom /\ st.term = t
+  IF (op = st.act \/ BugAcceptStalePromoteComplete) /\ st.mode = "init" /\ st.prom /\ st.term = t
   THEN Finish([w EXCEPT !.s.mode = "primary", !.s.prom = FALSE, !.s.retry = FALSE, !.fence = "U",
                  !.rep = "loop", !.open = w.lease,
                  !.tasks = {x \in @ : x.op # op}], op)
@@ -456,8 +456,8 @@ Catchup ==
   \/ /\ cg.pc = "idle" /\ s.mode # "stopped" /\ Room
      /\ Do(CG("begin"), Post(Ev("evCatchupBegin", 0, 0, FALSE)), tbl)
   \* the caller context ends before runCatchup reads the evCatchupBegin reply.
-  \/ cg.pc = "begin" /\ BugG11 /\ Do(CG("idle"), q, tbl)
-  \/ /\ cg.pc = "begin" /\ ~BugG11 /\ Room
+  \/ cg.pc = "begin" /\ BugAbandonedCallerDropsWork /\ Do(CG("idle"), q, tbl)
+  \/ /\ cg.pc = "begin" /\ ~BugAbandonedCallerDropsWork /\ Room
      /\ Do(CG("fin"), Post(Ev("evCatchupFinish", 0, 0, FALSE)), tbl)
   \/ cg.pc = "run" /\ rpc # "apply" /\ Room /\ Do(CG("enter"), Post(Ev("evCatchupEnterMode", 0, 0, FALSE)), tbl)
   \/ cg.pc \in {"run", "enter"} /\ Do(CG("abort"), q, tbl)
@@ -471,7 +471,7 @@ Catchup ==
 \* caller whose context ends before it reads the reply.
 Send(e) == s.mode # "stopped" /\ Len(q) < MaxQ /\ Do(W, Append(q, e), tbl)
 \* the intended code does the work in a reply also for a caller that left.
-Gives == IF BugG11 THEN BOOLEAN ELSE {FALSE}
+Gives == IF BugAbandonedCallerDropsWork THEN BOOLEAN ELSE {FALSE}
 
 \* HandleRPC for a MsgReplBatch of term u from the primary of row v, after
 \* waitDeposedTask.  a replica in a primary role posts evHigherTermDepose for
@@ -487,7 +487,8 @@ Rpc ==
           ELSE /\ Gate
                /\ Do([W EXCEPT !.rpc = IF BugBatchSnap THEN "checked" ELSE "apply",
                                !.batch = Max(@, tbl[v].t)], q, tbl)
-  \* the old code applied the batch on the snapshot that it read before the gate.
+  \* with BugBatchSnap, HandleRPC applies the batch on the snapshot that it read
+  \* before the gate.
   \/ rpc = "checked" /\ Do([W EXCEPT !.rpc = "apply"], q, tbl)
   \/ /\ rpc = "apply"
      /\ Do([W EXCEPT !.rpc = IF s.mode = "follower" /\ ~s.planned /\ fence = "F"
@@ -498,15 +499,15 @@ Rpc ==
      /\ Do([W EXCEPT !.rpc = "idle"], Post(Ev("evDeposeStepDown", 0, 0, FALSE)), tbl)
 
 \* OnReportAckTagged.  the coordinator grants a lease only for a term that
-\* elected this node.  only BugL does work after the reply.
+\* elected this node.  only BugAckOpensOffLoop does work after the reply.
 Ack ==
   \/ /\ ackc = "idle" /\ s.mode # "stopped" /\ Len(q) < MaxQ
      /\ \E v \in 1..Len(tbl) :
           /\ tbl[v].p = "me"
-          /\ Do([W EXCEPT !.ackc = IF BugL THEN "queued" ELSE "idle"],
+          /\ Do([W EXCEPT !.ackc = IF BugAckOpensOffLoop THEN "queued" ELSE "idle"],
                 Append(q, Ev("evReportAck", tbl[v].t, s.fl, FALSE)), tbl)
   \/ /\ ackc = "done"
-     /\ Do([W EXCEPT !.ackc = "idle", !.open = IF BugL /\ s.mode = "primary" THEN TRUE ELSE @], q, tbl)
+     /\ Do([W EXCEPT !.ackc = "idle", !.open = IF BugAckOpensOffLoop /\ s.mode = "primary" THEN TRUE ELSE @], q, tbl)
   \/ ackc = "queued" /\ s.mode = "stopped" /\ Do([W EXCEPT !.ackc = "idle"], q, tbl)
 
 \* Replica.Stop.  caller 1 is unmountShard.  caller 2 is the ApplyTable

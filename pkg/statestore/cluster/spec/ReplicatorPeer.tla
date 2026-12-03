@@ -30,7 +30,7 @@
  *   Follower.HandleBatch verifies PrevPrefixHash -> markVerifiedLocked ->
  *   commitLimitLocked = min(leaderCommit, verifiedLSN), and raises
  *   store.CommittedLSN() even when applied >= commitLimit > commit (a
- *   restarted follower on an idle shard).  BugDIdleHeartbeat disables this
+ *   restarted follower on an idle shard).  BugNoIdleCommitHeartbeat disables this
  *   path and breaks liveness property IdleRestartedFollowerLearnsCommit.
  *
  * Future `everystate conform` trace mapping:
@@ -55,39 +55,39 @@
  *   FollowerRestart              -> Follower.SyncFromStore after crash/restart
  *   AbortTransferConfirm         -> Replica.confirmTransferAbort -> applyConfirmTermBarrier
  *
- * Each Bug* constant re-introduces one real mutation or pre-fix behaviour.
+ * each Bug* constant TRUE adds one wrong behaviour.
  * With every Bug* constant FALSE, everystate must exit 0.
  *   ReplicatorPeer.cfg            every Bug* constant FALSE (must pass, exit 0).
  *   ReplicatorPeer_Bug<Name>.cfg  one Bug* constant TRUE (must fail, exit 12 or 13).
  *
  * Run with everystate:
  *   everystate -workers auto -deadlock -config ReplicatorPeer.cfg ReplicatorPeer.tla
- *   everystate -workers auto -deadlock -config ReplicatorPeer_BugR6c.cfg ReplicatorPeer.tla
+ *   everystate -workers auto -deadlock -config ReplicatorPeer_BugBoundarySkipsPrefixHash.cfg ReplicatorPeer.tla
  *   everystate conform -config ReplicatorPeer.cfg -trace <run.jsonl> ReplicatorPeer.tla
  *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-  MaxLSN,                \* 3: LSN 1 (term 1), LSN 2 (term 2 barrier), LSN 3 (term 2 write)
-  MaxTerm,               \* 3: term 1 (old), term 2 (current primary), term 3 (newer WAL)
-  MaxEpoch,              \* 2: epoch 1 -> 2 on same-term CmdConfirmTermBarrier
-  MaxResetGen,           \* 2: peer resetGen generations across RegisterExpanding
-  MaxFaults,             \* 2: bound on injected faults/restarts/drops (CONSTRAINT Bounds)
-  BugR6c,                \* follower.go:939  boundary PrevPrefixHash check off (mut R6c_boundary_no_hash)
-  BugR7b,                \* replicator.go:1283 tryScheduleTruncate keeps ackedLSN > anchor (mut R7b_trunc_keep_credit)
-  BugA1CommitLimit,      \* follower.go:569  heartbeat commits without verifiedTerm/verifiedLSN (before A1)
-  BugA1Barrier,          \* replicator.go:1074 recomputeCommittedLocked ignores BarrierLSN (before A1)
-  BugA1TruncCommits,     \* follower.go:837  TruncateToLSN raises follower commit to anchor (before A1)
-  BugA1TruncBelowCommit, \* follower.go:757  truncation permitted below persisted fol.commit (before A1)
-  BugCConfirmEpoch,      \* replica.go:2949  transfer abort restores without same-term confirm epoch bump
-  BugWrongTermAck,       \* replicator.go:1859 Replicator credits wrong-term ReplAck
-  BugStaleTermBatch,     \* follower.go:739  Follower omits batch.Term < f.lastTerm check
-  BugStaleResetGen,      \* replicator.go:1941 Replicator credits pre-resetGen ReplAck
-  BugExpandingQuorum,    \* replicator.go:1036 tableExpanding peer excluded from commit quorum (mut i_expanding_not_in_quorum)
-  BugIdleExpandDeadPeer, \* replicator.go:1619 idle shard fires OnExpandingReady without live probe ack
-  BugOverlapMissesCommit,\* follower.go:996  full-overlap non-empty batch omits SetCommittedLSN on restarted follower
-  BugDIdleHeartbeat,     \* replicator.go:1627 / follower.go:905 idle-follower commit heartbeat / SetCommittedLSN off
-  BugStaleSameTermTrunc  \* follower.go:787  delayed same-term TruncateToLSN truncates records already written in batch.Term
+  MaxLSN,                      \* 3: LSN 1 (term 1), LSN 2 (term 2 barrier), LSN 3 (term 2 write)
+  MaxTerm,                     \* 3: term 1 (old), term 2 (current primary), term 3 (newer WAL)
+  MaxEpoch,                    \* 2: epoch 1 -> 2 on same-term CmdConfirmTermBarrier
+  MaxResetGen,                 \* 2: peer resetGen generations across RegisterExpanding
+  MaxFaults,                   \* 2: bound on injected faults/restarts/drops (CONSTRAINT Bounds)
+  BugBoundarySkipsPrefixHash,  \* follower.go:939  boundary PrevPrefixHash check off
+  BugTruncateKeepsAckCredit,   \* replicator.go:1283 tryScheduleTruncate keeps ackedLSN > anchor
+  BugCommitPastVerifiedPrefix, \* follower.go:569  heartbeat commits without verifiedTerm/verifiedLSN
+  BugCommitBelowBarrier,       \* replicator.go:1074 recomputeCommittedLocked ignores BarrierLSN
+  BugTruncateRaisesCommit,     \* follower.go:837  TruncateToLSN raises follower commit to anchor
+  BugTruncateBelowCommit,      \* follower.go:757  truncation permitted below persisted fol.commit
+  BugAbortSkipsEpochBump,      \* replica.go:2949  transfer abort restores without same-term confirm epoch bump
+  BugWrongTermAck,             \* replicator.go:1859 Replicator credits wrong-term ReplAck
+  BugStaleTermBatch,           \* follower.go:739  Follower omits batch.Term < f.lastTerm check
+  BugStaleResetGen,            \* replicator.go:1941 Replicator credits pre-resetGen ReplAck
+  BugExpandingQuorum,          \* replicator.go:1036 tableExpanding peer excluded from commit quorum
+  BugIdleExpandDeadPeer,       \* replicator.go:1619 idle shard fires OnExpandingReady without live probe ack
+  BugOverlapMissesCommit,      \* follower.go:996  full-overlap non-empty batch omits SetCommittedLSN on restarted follower
+  BugNoIdleCommitHeartbeat,    \* replicator.go:1627 / follower.go:905 idle-follower commit heartbeat / SetCommittedLSN off
+  BugStaleSameTermTrunc        \* follower.go:787  delayed same-term TruncateToLSN truncates records already written in batch.Term
 
 VARIABLES
   primLog,             \* primary WAL/Tail sequence of terms (index = LSN)
@@ -137,7 +137,7 @@ RecomputeCommit(pMap, logLen, curCommit) ==
                    ELSE LET acks == {pMap[p].ackedLSN : p \in qPeers}
                         IN CHOOSE a \in acks : \A b \in acks : a <= b
       target == Min(logLen, quorumMin)
-  IN IF target <= curCommit \/ (~BugA1Barrier /\ target < BarrierLSN)
+  IN IF target <= curCommit \/ (~BugCommitBelowBarrier /\ target < BarrierLSN)
      THEN curCommit
      ELSE target
 
@@ -233,7 +233,7 @@ SendCommitHeartbeat(p) ==
   /\ LET ps == peer[p]
          needCommitHB == primCommit > ps.sentCommit
          needExpandProbe == (ps.expanding \/ ps.tableExpanding) /\ ~ps.inSync /\ ~ps.liveAcked
-         needIdleHB == ~BugDIdleHeartbeat /\ primCommit > 0 /\ ps.nextLSN > Len(primLog)
+         needIdleHB == ~BugNoIdleCommitHeartbeat /\ primCommit > 0 /\ ps.nextLSN > Len(primLog)
      IN /\ (needCommitHB \/ ps.hasTrunc \/ needExpandProbe \/ needIdleHB)
         /\ LET anchorLSN == Min(primCommit, ps.ackedLSN)
                msg == [term         |-> PrimTerm,
@@ -269,9 +269,9 @@ MarkVerified(f, t, lsn) ==
   LET base == IF t # f.verifiedTerm THEN 0 ELSE f.verifiedLSN
   IN [f EXCEPT !.verifiedTerm = t, !.verifiedLSN = Max(base, Min(lsn, Len(f.log)))]
 
-\* Commit limit (follower.go:569-574, Worker A1).
+\* commit limit (follower.go:569-574).
 CommitLimit(f, bTerm, leaderCommit) ==
-  IF BugA1CommitLimit THEN Min(leaderCommit, Len(f.log))
+  IF BugCommitPastVerifiedPrefix THEN Min(leaderCommit, Len(f.log))
   ELSE IF f.verifiedTerm # bTerm THEN 0
        ELSE Min(leaderCommit, f.verifiedLSN)
 
@@ -312,7 +312,7 @@ EvalHandleBatch(f0, msg) ==
                              /\ ~BugStaleSameTermTrunc
                              /\ (fLastTerm = msg.term \/ (f0.verifiedTerm = msg.term /\ f0.verifiedLSN > msg.truncLSN))
         didTrunc          == explicitTrunc /\ msg.truncLSN < Len(f0.log) /\ ~skipSameTermTrunc
-        truncFailCommit   == didTrunc /\ ~BugA1TruncBelowCommit /\ msg.truncLSN < f0.commit
+        truncFailCommit   == didTrunc /\ ~BugTruncateBelowCommit /\ msg.truncLSN < f0.commit
     IN
     IF truncFailLeader \/ truncFailExceed \/ truncFailAnchor \/ truncFailCommit THEN
       [f |-> f0, ack |-> MkAck(FALSE, FALSE, 0, f0),
@@ -322,7 +322,7 @@ EvalHandleBatch(f0, msg) ==
           f1 == IF ~explicitTrunc THEN f0
                 ELSE LET newLog == IF didTrunc THEN SubSeq(f0.log, 1, msg.truncLSN) ELSE f0.log
                          newApp == IF didTrunc THEN Min(f0.applied, msg.truncLSN) ELSE f0.applied
-                         newCom == IF BugA1TruncCommits THEN Max(f0.commit, msg.truncLSN) ELSE f0.commit
+                         newCom == IF BugTruncateRaisesCommit THEN Max(f0.commit, msg.truncLSN) ELSE f0.commit
                      IN [f0 EXCEPT !.log = newLog, !.applied = newApp, !.commit = newCom,
                                    !.verifiedTerm = msg.term, !.verifiedLSN = msg.truncLSN]
       IN
@@ -333,7 +333,7 @@ EvalHandleBatch(f0, msg) ==
             f3 == IF prevMatch THEN MarkVerified(f2, msg.term, msg.prevLSN) ELSE f2
             cLim == CommitLimit(f3, msg.term, msg.leaderCommit)
             newApp == Max(f3.applied, cLim)
-            newCom == IF BugDIdleHeartbeat
+            newCom == IF BugNoIdleCommitHeartbeat
                       THEN (IF cLim > f3.applied THEN Max(f3.commit, cLim) ELSE f3.commit)
                       ELSE Max(f3.commit, Min(cLim, newApp))
             f4 == [f3 EXCEPT !.applied = newApp, !.commit = newCom]
@@ -346,8 +346,8 @@ EvalHandleBatch(f0, msg) ==
           [f |-> f1, ack |-> MkAck(FALSE, FALSE, 0, f1),
            bStale |-> actuallyStale, bTrunc |-> truncViolatedCommit, bOverlap |-> FALSE]
         ELSE
-          \* Boundary prefix-hash check at firstLSN == durableLSN + 1 (follower.go:939, mut R6c).
-          IF ~BugR6c /\ msg.firstLSN = dur + 1 /\ msg.prevLSN = dur /\ dur > 0
+          \* Boundary prefix-hash check at firstLSN == durableLSN + 1 (follower.go:939).
+          IF ~BugBoundarySkipsPrefixHash /\ msg.firstLSN = dur + 1 /\ msg.prevLSN = dur /\ dur > 0
              /\ ~PrefixMatches(f1.log, prevPrefix, dur) THEN
             [f |-> f1, ack |-> MkAck(FALSE, TRUE, CommonAnchor(f1.log, primLog), f1),
              bStale |-> actuallyStale, bTrunc |-> truncViolatedCommit, bOverlap |-> FALSE]
@@ -421,9 +421,9 @@ DeliverDupTrunc ==
               /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                              peer, batchCh, ackCh, staleAck>>
 
-\* Defense-in-depth WAL truncate-below-committed check (Worker A1 rule 4,
-\* wal.ErrTruncateBelowCommitted): a higher-term (MaxTerm) truncate instruction
-\* targeting anchor < fol.commit with LeaderCommittedLSN = 0 must be refused.
+\* the WAL refuses a truncate below the committed LSN with
+\* wal.ErrTruncateBelowCommitted.  so a higher-term (MaxTerm) truncate
+\* instruction with anchor < fol.commit and LeaderCommittedLSN = 0 must fail.
 DeliverHigherTermTruncBelowCommit ==
   /\ fol["f1"].alive
   /\ fol["f1"].commit > 1
@@ -450,11 +450,11 @@ ApplyAckToPeer(ps, ack) ==
   IF ~BugStaleResetGen /\ ack.gen # ps.resetGen THEN ps
   ELSE IF ~ack.ok THEN
     IF ack.needTrunc /\ ack.anchorLSN >= primCommit THEN
-      \* Replicator.tryScheduleTruncate (replicator.go:1262-1294, mut R7b).
+      \* Replicator.tryScheduleTruncate (replicator.go:1262-1294).
       [ps EXCEPT !.hasTrunc   = TRUE,
                  !.truncLSN   = ack.anchorLSN,
                  !.nextLSN    = ack.anchorLSN + 1,
-                 !.ackedLSN   = IF BugR7b THEN @ ELSE Min(@, ack.anchorLSN),
+                 !.ackedLSN   = IF BugTruncateKeepsAckCredit THEN @ ELSE Min(@, ack.anchorLSN),
                  !.sentCommit = Min(@, ack.anchorLSN)]
     ELSE ps
   ELSE IF ~BugWrongTermAck /\ ack.term # 0 /\ ack.term # PrimTerm THEN ps
@@ -560,8 +560,8 @@ BeginExpand ==
                  fol, batchCh, ackCh, dupTrunc, staleAck, faults,
                  badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
-\* Pre-fix idle-shard expand check (BugIdleExpandDeadPeer): fires OnExpandingReady
-\* on an idle shard without waiting for a live probe ack.
+\* with BugIdleExpandDeadPeer, an idle shard fires OnExpandingReady without
+\* waiting for a live probe ack.
 IdleCheckExpandReady ==
   /\ BugIdleExpandDeadPeer
   /\ peer["f2"].tableExpanding /\ ~peer["f2"].inSync /\ ~peer["f2"].expandReady
@@ -599,7 +599,7 @@ PeerFail ==
                  badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Uncommitted suffix truncation request from an in-sync follower that already
-\* acked above primCommit (TestGapReplicatorDropsAckCreditAboveTruncateAnchor, R7b).
+\* acked above primCommit (TestReplicatorDropsAckCreditAboveTruncateAnchor).
 PeerRequestTruncate ==
   /\ batchCh["f1"] = <<>> /\ ackCh["f1"] = <<>>
   /\ NoOtherInFlight("f1")
@@ -671,7 +671,7 @@ StartPlannedTransfer ==
 AbortTransferConfirm ==
   /\ xferState = "pending"
   /\ xferState' = "aborted"
-  /\ primEpoch' = IF BugCConfirmEpoch THEN primEpoch ELSE primEpoch + 1
+  /\ primEpoch' = IF BugAbortSkipsEpochBump THEN primEpoch ELSE primEpoch + 1
   /\ UNCHANGED <<primLog, primCommit, peer, fol, batchCh, ackCh, dupTrunc, staleAck, faults,
                  badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 

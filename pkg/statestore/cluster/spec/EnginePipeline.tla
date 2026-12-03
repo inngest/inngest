@@ -55,10 +55,9 @@
  *   WALExternalLoss/QuarantineStep1/2        quarantineSnapLocked / wal_codec.go WAL-lost path
  *   CompleteCatchupRestore                   ResetFromColdSnapshot / IdemStore.Restore
  *
- * each Bug constant puts back one "before" bug (from commit-rule, markers,
- * claim-release, idem-store, and quarantine fixes, plus current gaps).  with
- * every Bug constant FALSE the spec is the intended design, and everystate
- * must find no error.
+ * each Bug constant TRUE adds one wrong behaviour of the engine.  with every
+ * Bug constant FALSE the spec is the intended design, and everystate must
+ * find no error.
  *   EnginePipeline.cfg            every Bug constant FALSE.
  *   EnginePipeline_Bug<Name>.cfg  one Bug constant TRUE.  everystate must fail (exit 12).
  *
@@ -360,7 +359,7 @@ AdvanceCommit ==
   /\ quorumCommit < Len(wal)
   /\ quorumCommit' = quorumCommit + 1
   /\ commitLSN' = Max(commitLSN, quorumCommit + 1)
-  \* once Migrate commits, FirstUnflushedLSN moves to Migrate's own LSN (A2).
+  \* once Migrate commits, FirstUnflushedLSN moves to Migrate's own LSN.
   /\ run' = IF run.tier = "hot" /\ run.lastLSN = quorumCommit + 1
             THEN [run EXCEPT !.firstUnflushed = run.lastLSN]
             ELSE run

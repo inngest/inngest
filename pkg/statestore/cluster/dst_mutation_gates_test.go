@@ -2049,11 +2049,11 @@ func TestTruncateRefusesBelowLeaderCommittedLSN(t *testing.T) {
 	require.True(t, ack.NeedCatchup)
 }
 
-// TestSurvivedMutationGuards explicitly kills surviving protocol mutations:
-//  1. Follower rejects MsgReplBatch from a lower term (batch.Term < f.term).
-//  2. Replicator ignores a wrong-term MsgReplAck (never credits progress).
-//  3. Table.Apply(CmdShrinkInSync) rejects a stale ExpectedEpoch.
-func TestSurvivedMutationGuards(t *testing.T) {
+// TestStaleTermAndEpochMessagesAreRejected checks three guards against stale
+// messages.  a follower refuses a MsgReplBatch of a lower term.  a replicator
+// gives no commit credit for a MsgReplAck of a wrong term.  Table.Apply
+// refuses a CmdShrinkInSync with a stale ExpectedEpoch.
+func TestStaleTermAndEpochMessagesAreRejected(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_762_400_000, 0))
 
 	// 1a. Follower rejects lower-term MsgReplBatch (batch.Term < f.term).

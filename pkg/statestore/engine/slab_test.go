@@ -584,11 +584,11 @@ func TestSlabConcurrentCloseLifecycleSafety(t *testing.T) {
 }
 
 func TestSlabWAFRollbackPreservesHealthyChunks(t *testing.T) {
-	// Regression test for Critical #1: when a Class 0 chunk is freed, the slab
-	// empties with sd.poisonedBytes = 4096, and a subsequent Class 4 (1 MB) alloc
-	// detects a write-after-free and rolls back, returnBatchToCentral must poison
-	// the unpoisoned tail [max(8, poisonEnd):1MB] before updating sd.poisonedBytes
-	// so healthy future chunks never hit spurious ErrCorruptFreeChunk.
+	// a freed Class 0 chunk empties the slab with sd.poisonedBytes = 4096.  a
+	// later Class 4 (1 MB) alloc finds a write-after-free and rolls back, and
+	// returnBatchToCentral poisons the tail [max(8, poisonEnd):1MB] before it
+	// updates sd.poisonedBytes.  without that, healthy chunks later fail with a
+	// false ErrCorruptFreeChunk.
 	t.Run("header-waf-empty-slab-then-clean-reuse", func(t *testing.T) {
 		sa, err := NewSlabAllocator(SlabSize, true)
 		if err != nil {

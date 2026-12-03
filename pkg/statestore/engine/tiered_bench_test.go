@@ -43,10 +43,11 @@ func reportOpsPerSec(b *testing.B, totalOps int) {
 }
 
 // BenchmarkTieredCreateParallelWAL2ms measures parallel Create throughput with
-// the segmented WAL (2 ms group-commit delay) and Cold store initialized on
-// real local disk. Each worker maintains a small 64-run ring (matching M1
-// BenchmarkEngineCreateParallel) and advances virtual wall time while keeping
-// RealClock monotonic timers so idemStore/tombstones stay bounded at any -benchtime.
+// a segmented WAL with a 2 ms group-commit delay and a cold store on local
+// disk.  each worker keeps a ring of 64 runs, the same as
+// BenchmarkEngineCreateParallel, and moves virtual wall time forward.
+// RealClock timers stay monotonic, so idemStore and tombstones stay bounded at
+// any -benchtime.
 func BenchmarkTieredCreateParallelWAL2ms(b *testing.B) {
 	benchmarkTieredCreateParallelWAL2ms(b, 1)
 }

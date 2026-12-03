@@ -3483,12 +3483,11 @@ func TestColdReadMetadataBatchMatchesReadMetadataAndCoalescesIO(t *testing.T) {
 	}
 }
 
-// TestColdWriteRunsBatchTornCrashRecovers verifies Bug #1:
-//   - A torn uncommitted WriteRunsBatch (record 0 torn while later records in the
-//     same coalesced Pwrite survive under PowerLossReorderSubset or PowerLossTornPage)
-//     MUST recover cleanly across 50 deterministic seeds and truncate the torn tail.
-//   - Genuine mid-block bit-rot between TWO committed batches MUST still return
-//     ErrCorruptData.
+// TestColdWriteRunsBatchTornCrashRecovers checks that a torn uncommitted
+// WriteRunsBatch recovers cleanly and truncates the torn tail across 50 seeds.
+// record 0 is torn while later records of the same Pwrite survive, under
+// PowerLossReorderSubset or PowerLossTornPage.  bit-rot between two committed
+// batches still returns ErrCorruptData.
 func TestColdWriteRunsBatchTornCrashRecovers(t *testing.T) {
 	t.Run("ReorderSubsetExplicitlyTornRecord0_50Seeds", func(t *testing.T) {
 		for seed := uint64(1); seed <= 50; seed++ {
@@ -3656,10 +3655,10 @@ func TestColdWriteRunsBatchTornCrashRecovers(t *testing.T) {
 	})
 }
 
-// TestColdRecycleBlockCrashSafety verifies Bug #2 across 40 deterministic seeds:
-// PowerLossReorderSubset during block recycling (both before the first Fdatasync
-// and between the first Fdatasync and post-Truncate Fdatasync) MUST NEVER leave
-// a 4 KiB file with FlagBlockSealed/FlagBlockJumbo and MUST recover cleanly 40/40.
+// TestColdRecycleBlockCrashSafety checks block recycling under
+// PowerLossReorderSubset across 40 seeds.  a crash before the first Fdatasync,
+// or between it and the Fdatasync after Truncate, never leaves a 4 KiB file
+// with FlagBlockSealed or FlagBlockJumbo, and every seed recovers cleanly.
 func TestColdRecycleBlockCrashSafety(t *testing.T) {
 	for seed := uint64(1); seed <= 40; seed++ {
 		rng := sim.NewRand(80_000 + seed)
@@ -4100,13 +4099,11 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 	}
 }
 
-// TestColdDefragCoalescedBatchAndOffLockReads verifies Fix #5:
-//   - DefragOneBlock coalesces live RecNormalRun reads and writes into bounded
-//     1 MiB chunks (drastically fewer Pread/Pwrite/Fdatasync calls than 1/record).
-//   - Concurrent readers (ReadMetadata, ReadRun, Stats, HasOnDiskBlocks) run
-//     cleanly off s.mu while DefragOneBlock executes (verified under -race).
-//   - WithDefragMaxBytesPerSec paces defragmentation using Store's Clock and
-//     unblocks immediately on Close().
+// TestColdDefragCoalescedBatchAndOffLockReads checks that DefragOneBlock
+// coalesces live RecNormalRun reads and writes into chunks of at most 1 MiB,
+// and that ReadMetadata, ReadRun, Stats and HasOnDiskBlocks run off s.mu while
+// it runs.  WithDefragMaxBytesPerSec paces defrag with the store's clock, and
+// Close unblocks it at once.
 func TestColdDefragCoalescedBatchAndOffLockReads(t *testing.T) {
 	t.Run("CoalescedIOAndConcurrentReaders", func(t *testing.T) {
 		st, fs, clk, rng := newTestEnv(t, 86_001)
@@ -4301,10 +4298,10 @@ func TestColdDefragCoalescedBatchAndOffLockReads(t *testing.T) {
 	})
 }
 
-// TestColdENOSPCTruncatesPartialWritePastActiveCursor verifies Fix #6:
-// If Pwrite partially writes bytes past activeCursor and then returns ENOSPC,
-// both WriteRun and WriteRunsBatch best-effort truncate back to activeCursor*PageSize
-// so no stale torn bytes sit past activeCursor.
+// TestColdENOSPCTruncatesPartialWritePastActiveCursor checks that WriteRun and
+// WriteRunsBatch truncate back to activeCursor*PageSize when Pwrite writes
+// part of its bytes past activeCursor and then returns ENOSPC.  no torn bytes
+// stay past activeCursor.
 func TestColdENOSPCTruncatesPartialWritePastActiveCursor(t *testing.T) {
 	rng := sim.NewRand(87_001)
 	clk := sim.NewSimClock(time.Date(2026, 8, 8, 0, 0, 0, 0, time.UTC))
@@ -4380,10 +4377,10 @@ func TestColdENOSPCTruncatesPartialWritePastActiveCursor(t *testing.T) {
 	_ = st.Close()
 }
 
-// TestColdCompactRunBlockSetAndTombSetSemantics verifies Fix #4:
-// Compact runBlockSet and runTombSet preserve exact multi-block ownership,
-// duplicate deduplication, pruning (first and extra entries), HasOnDiskBlocks,
-// RunBlockRefs, and MaxTombstoneGen semantics.
+// TestColdCompactRunBlockSetAndTombSetSemantics checks that the compact
+// runBlockSet and runTombSet keep multi-block ownership, remove duplicates,
+// prune first and extra entries, and give correct HasOnDiskBlocks,
+// RunBlockRefs and MaxTombstoneGen results.
 func TestColdCompactRunBlockSetAndTombSetSemantics(t *testing.T) {
 	st, _, clk, rng := newTestEnv(t, 88_001)
 
@@ -4513,10 +4510,10 @@ func (f *noSyncAfterWriteFile) Truncate(size int64) error { return f.inner.Trunc
 func (f *noSyncAfterWriteFile) Size() (int64, error)      { return f.inner.Size() }
 func (f *noSyncAfterWriteFile) Close() error              { return f.inner.Close() }
 
-// TestColdRecoverAdoptedUnsealedBlockSurvivesSecondPowerLoss verifies Finding #1a:
-// On kill followed by reopen, Recover() MUST re-dirty [0..validBytes) via Pwrite
-// + Fdatasync + SyncDir for EVERY adopted unsealed standard block even when zero
-// bytes were truncated, so a subsequent power loss never wipes adopted runs.
+// TestColdRecoverAdoptedUnsealedBlockSurvivesSecondPowerLoss checks that
+// Recover writes [0, validBytes) again with Pwrite, Fdatasync and SyncDir for
+// every adopted unsealed standard block after a kill, also when it truncates
+// nothing.  without this, a second power loss wipes the adopted runs.
 func TestColdRecoverAdoptedUnsealedBlockSurvivesSecondPowerLoss(t *testing.T) {
 	t.Run("UnsyncedPageCacheKillThenPowerLoss", func(t *testing.T) {
 		rng := sim.NewRand(91_001)
@@ -4731,11 +4728,10 @@ func (f *tornJumboInjectFile) Truncate(size int64) error { return f.inner.Trunca
 func (f *tornJumboInjectFile) Size() (int64, error)      { return f.inner.Size() }
 func (f *tornJumboInjectFile) Close() error              { return f.inner.Close() }
 
-// TestColdRecoverTornUncommittedJumboStartsCleanly verifies Finding #7:
-// Torn/0-byte/partial/corrupt-CRC uncommitted Jumbo writes MUST recover cleanly
-// across 30 seeds (recycling the uncommitted Jumbo to BlockFree), while genuine
-// bit-rot on a committed standard or Jumbo block STILL fails closed with
-// ErrCorruptData.
+// TestColdRecoverTornUncommittedJumboStartsCleanly checks that torn, empty,
+// partial or bad-CRC uncommitted Jumbo writes recover cleanly across 30 seeds,
+// and that Recover sets each such block to BlockFree.  bit-rot on a committed
+// standard or Jumbo block still fails closed with ErrCorruptData.
 func TestColdRecoverTornUncommittedJumboStartsCleanly(t *testing.T) {
 	// Part 1: 30 seeds of power loss mid-WriteRun of a >256 KiB Jumbo run onto a
 	// brand-new 0-byte block file (PowerLossReorderSubset + PowerLossTornPage).
@@ -4963,10 +4959,10 @@ func TestColdRecoverTornUncommittedJumboStartsCleanly(t *testing.T) {
 	})
 }
 
-// TestColdDeleteRunNeverAutoFlushesTombstonesWithoutCallerFlush verifies
-// Finding #2: 200 DeleteRun calls (> MaxTombstonesPerPage = 126) MUST perform
-// ZERO disk writes until FlushTombstones() is explicitly called, and
-// FlushTombstones() flushes all 200 in 1 coalesced Pwrite + 1 Fdatasync.
+// TestColdDeleteRunNeverAutoFlushesTombstonesWithoutCallerFlush checks that
+// 200 DeleteRun calls, more than MaxTombstonesPerPage (126), write nothing to
+// disk until FlushTombstones is called.  FlushTombstones then writes all 200
+// in one Pwrite and one Fdatasync.
 func TestColdDeleteRunNeverAutoFlushesTombstonesWithoutCallerFlush(t *testing.T) {
 	st, fs, clk, rng := newTestEnv(t, 93_001)
 
@@ -5046,11 +5042,11 @@ func TestColdDeleteRunNeverAutoFlushesTombstonesWithoutCallerFlush(t *testing.T)
 	}
 }
 
-// TestColdDefragDoesNotDropInFlightAppendDeltaSegment verifies Finding #4:
-// When AppendDelta has written a RecDeltaSegment + new RecManifest into
-// s.largeRuns BEFORE RunIndex updates oldLoc -> newLoc (e.g. FlushRun in
-// TierFlushing), DefragOneBlock on the delta's sealed block MUST return
-// ErrDefragAborted instead of dropping the delta and recycling the block.
+// TestColdDefragDoesNotDropInFlightAppendDeltaSegment checks the window after
+// AppendDelta writes a RecDeltaSegment and a new RecManifest into s.largeRuns
+// and before RunIndex moves oldLoc to newLoc, for example a FlushRun in
+// TierFlushing.  DefragOneBlock on the sealed block of the delta returns
+// ErrDefragAborted and does not drop the delta or recycle the block.
 func TestColdDefragDoesNotDropInFlightAppendDeltaSegment(t *testing.T) {
 	st, _, clk, rng := newTestEnv(t, 94_001)
 

@@ -359,10 +359,9 @@ func BenchmarkCluster2NodeTCPHotRead(b *testing.B) {
 	})
 }
 
-// BenchmarkCluster2NodeTCPHotWriteCommitLevelTwo measures parallel
-// Create + SaveStep + Delete lifecycles under RF=2 CommitLevelAll over loopback
-// TCP.
-func BenchmarkCluster2NodeTCPHotWriteCommitLevelTwo(b *testing.B) {
+// BenchmarkCluster2NodeTCPHotWrite measures parallel Create + SaveStep + Delete
+// lifecycles under RF=2 (all in-sync members ack) over loopback TCP.
+func BenchmarkCluster2NodeTCPHotWrite(b *testing.B) {
 	bc := newBench2NodeTCPCluster(b)
 	defer func() {
 		b.StopTimer()
@@ -416,8 +415,8 @@ func BenchmarkCluster2NodeTCPHotWriteCommitLevelTwo(b *testing.B) {
 }
 
 // BenchmarkCluster2NodeTCPMixedWorkload measures an 80% read (LoadMetadata /
-// LoadExecutionState) and 20% write (SaveStep) workload under RF=2
-// CommitLevelTwo with T_wal=2ms over loopback TCP.
+// LoadExecutionState) and 20% write (SaveStep) workload under RF=2 (all in-sync
+// members ack) with T_wal=2ms over loopback TCP.
 func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
 	bc := newBench2NodeTCPCluster(b)
 	defer func() {

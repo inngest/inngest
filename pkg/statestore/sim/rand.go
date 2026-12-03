@@ -1,5 +1,5 @@
 // Package sim provides a single-threaded, seed-reproducible deterministic
-// simulation framework (Milestone 0) for pkg/statestore.
+// simulation framework for pkg/statestore.
 //
 // Design rule: engine and cluster code under test must never call time.Now,
 // os.OpenFile, net.Dial, or crypto/rand directly. Injecting Clock, Rand,

@@ -2345,9 +2345,9 @@ func (hf *hookFile) Fdatasync() error {
 	return hf.File.Fdatasync()
 }
 
-// TestWALIdleShardFlushTimer verifies Fix 1: staged records under T_wal > 0
-// are flushed automatically by the Clock timer on an idle shard without any
-// subsequent Append, Flush, or Close.
+// TestWALIdleShardFlushTimer checks that the clock timer flushes records
+// staged under T_wal > 0 on an idle shard.  no later Append, Flush or Close is
+// needed.
 func TestWALIdleShardFlushTimer(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(5101))
 	clk := sim.NewSimClock(time.Time{})
@@ -2412,8 +2412,8 @@ func TestWALIdleShardFlushTimer(t *testing.T) {
 	}
 }
 
-// TestWALSetWALDelayDropFlushesIdleShard verifies Fix 1: live SetWALDelay
-// wakes up and flushes or reschedules staged records on an idle shard.
+// TestWALSetWALDelayDropFlushesIdleShard checks that a live SetWALDelay call
+// flushes or reschedules the records staged on an idle shard.
 func TestWALSetWALDelayDropFlushesIdleShard(t *testing.T) {
 	t.Run("drop_to_zero_flushes_immediately", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(5102))
@@ -2537,9 +2537,9 @@ func TestWALSetWALDelayDropFlushesIdleShard(t *testing.T) {
 	})
 }
 
-// TestWALReclaimNeverDeletesLastSegmentWhenActiveNil verifies Fix 2: when a
-// prior segment roll failed (leaving w.active == nil and all segments sealed),
-// Reclaim retains at least the newest segment so Open preserves DurableLSN.
+// TestWALReclaimNeverDeletesLastSegmentWhenActiveNil checks that Reclaim keeps
+// the newest segment after a failed segment roll leaves w.active nil and every
+// segment sealed.  without that segment, Open loses DurableLSN.
 func TestWALReclaimNeverDeletesLastSegmentWhenActiveNil(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(5201))
 	clk := sim.NewSimClock(time.Time{})
@@ -2669,9 +2669,9 @@ func TestWALReclaimNeverDeletesLastSegmentWhenActiveNil(t *testing.T) {
 	}
 }
 
-// TestWALOpenFdatasyncsUnsealedActiveSegment verifies Fix 3: Open ALWAYS calls
-// Fdatasync on a recovered unsealed active segment even when no truncation was
-// needed, failing closed if Fdatasync returns an error.
+// TestWALOpenFdatasyncsUnsealedActiveSegment checks that Open calls Fdatasync
+// on a recovered unsealed active segment, also when it truncates nothing.  Open
+// fails closed if Fdatasync returns an error.
 func TestWALOpenFdatasyncsUnsealedActiveSegment(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(5301))
 	clk := sim.NewSimClock(time.Time{})
@@ -2720,10 +2720,10 @@ func TestWALOpenFdatasyncsUnsealedActiveSegment(t *testing.T) {
 	}
 }
 
-// TestWALMidSegmentBitRotFailsClosed verifies Fix 4: bit-rot in the middle of
-// an unsealed active segment (header OR payload) fails closed with
-// ErrCorruptSegment instead of silently truncating subsequent valid batches,
-// while genuine tail corruption on the last batch still truncates cleanly.
+// TestWALMidSegmentBitRotFailsClosed checks that bit-rot in a batch header or
+// payload in the middle of an unsealed active segment fails with
+// ErrCorruptSegment.  a silent truncate there drops the valid batches after
+// it.  corruption in the last batch still truncates cleanly.
 func TestWALMidSegmentBitRotFailsClosed(t *testing.T) {
 	findBatchOffsets := func(t *testing.T, data []byte, want int) []int64 {
 		t.Helper()
@@ -2824,11 +2824,10 @@ func TestWALMidSegmentBitRotFailsClosed(t *testing.T) {
 	}
 }
 
-// TestWALPostSyncRotationFailureCommitsTriggeringBatchAndHaltsFuture verifies
-// Fix 5: when a batch is Fdatasync-durable and post-sync sealAndRotateLocked
-// fails, the triggering Append returns nil (so callers do not roll back a
-// committed record), w.Halted() is latched true for future appends, and reopen
-// recovers the triggering record cleanly.
+// TestWALPostSyncRotationFailureCommitsTriggeringBatchAndHaltsFuture checks
+// that a sealAndRotateLocked failure after a durable Fdatasync returns nil to
+// the triggering Append, so callers do not roll back a committed record.  the
+// WAL halts for later appends, and reopen recovers the record.
 func TestWALPostSyncRotationFailureCommitsTriggeringBatchAndHaltsFuture(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(5501))
 	clk := sim.NewSimClock(time.Time{})
@@ -2927,9 +2926,9 @@ func TestWALPostSyncRotationFailureCommitsTriggeringBatchAndHaltsFuture(t *testi
 	}
 }
 
-// TestWALConcurrentGroupCommitTwalZero verifies Fix 6: concurrent writers with
-// T_wal == 0 coalesce into shared group-commit batches by releasing w.mu across
-// Pwrite+Fdatasync, with zero data races under -race.
+// TestWALConcurrentGroupCommitTwalZero checks that concurrent writers with
+// T_wal == 0 share group-commit batches, because w.mu is released across
+// Pwrite and Fdatasync.  it runs with no data races under -race.
 func TestWALConcurrentGroupCommitTwalZero(t *testing.T) {
 	t.Run("simulated_fdatasync_latency_coalesces", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(5601))
@@ -3373,10 +3372,10 @@ func TestWALUnifiedStreamWithStripesNoOpAndOrderedReplay(t *testing.T) {
 	}
 }
 
-// TestWALRecoveryRedirtiesPagesBeforeFdatasync verifies Bug #4: reopening an
-// unsealed active segment issues Pwrite over [0 .. lastValidOff) (in bounded
-// 256 KiB chunks) BEFORE Truncate and Fdatasync, including empty segments that
-// contain only the 40-byte header.
+// TestWALRecoveryRedirtiesPagesBeforeFdatasync checks that reopening an
+// unsealed active segment writes [0, lastValidOff) again in 256 KiB chunks
+// before Truncate and Fdatasync.  this includes an empty segment that has only
+// its header.
 func TestWALRecoveryRedirtiesPagesBeforeFdatasync(t *testing.T) {
 	t.Run("non_empty_with_torn_tail_and_chunked_redirty", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(6101))
@@ -4099,11 +4098,10 @@ func TestWAL256WorkersTwalZeroAndTwoMs(t *testing.T) {
 	}
 }
 
-// TestWALOpenAdoptedSegmentSyncsDir verifies Finding #1b: when Open adopts an
-// unsealed active WAL segment (e.g. created before a kill where SyncDir had not
-// yet persisted its directory entry), Open MUST call SyncDir() before exposing
-// the segment as durable so a subsequent power loss cannot drop the segment and
-// reset LSNs backwards.
+// TestWALOpenAdoptedSegmentSyncsDir checks that Open calls SyncDir before it
+// exposes an adopted unsealed active segment as durable.  without SyncDir, a
+// power loss can drop a segment whose directory entry was never synced, and
+// LSNs go backwards.
 func TestWALOpenAdoptedSegmentSyncsDir(t *testing.T) {
 	t.Run("unsynced_initial_segment_survives_reopen_and_power_loss", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(7101))
@@ -4316,10 +4314,10 @@ func TestWALOpenAdoptedSegmentSyncsDir(t *testing.T) {
 	})
 }
 
-// TestWALAbandonedStagedAppendDoesNotHangWritersOrClose verifies Finding #6:
-// if a caller stages a record via AppendStaged at T_wal=0 (or while another
-// batch is in flight) and returns early without calling WaitDurable, subsequent
-// concurrent writers, Flush, and Close MUST NOT hang.
+// TestWALAbandonedStagedAppendDoesNotHangWritersOrClose checks that a caller
+// that stages a record with AppendStaged and returns without WaitDurable does
+// not hang later writers, Flush or Close.  it covers T_wal=0 and a batch that
+// is already in flight.
 func TestWALAbandonedStagedAppendDoesNotHangWritersOrClose(t *testing.T) {
 	t.Run("idle_abandoned_staged_then_concurrent_writers_flush_close", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(7201))
@@ -4553,10 +4551,9 @@ func TestWALAbandonedStagedAppendDoesNotHangWritersOrClose(t *testing.T) {
 	})
 }
 
-// TestWALOpenRejectsLegacyStripedFiles verifies Finding #8: Open fails closed
-// with ErrCorruptSegment whenever any leftover legacy striped WAL file
-// ("wal-s*") exists in the directory instead of silently ignoring it and
-// restarting LSNs at 1.
+// TestWALOpenRejectsLegacyStripedFiles checks that Open fails closed with
+// ErrCorruptSegment when a legacy striped WAL file ("wal-s*") is in the
+// directory.  if Open ignores the file, LSNs restart at 1.
 func TestWALOpenRejectsLegacyStripedFiles(t *testing.T) {
 	t.Run("standalone_legacy_striped_file", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(7301))
@@ -4748,10 +4745,9 @@ func TestWALCloseReturnsErrorWhenHaltedWithDroppedRecords(t *testing.T) {
 	})
 }
 
-// TestWALSealActiveSegmentEnablesReclaim verifies Finding #9 helper:
-// SealActiveSegment flushes pending records and seals/rotates an aging active
-// segment off-lock so Reclaim can delete it on quiet shards while preserving
-// monotonic LSNs across crash & reopen.
+// TestWALSealActiveSegmentEnablesReclaim checks that SealActiveSegment flushes
+// pending records and seals an aging active segment off-lock, so Reclaim can
+// delete it on quiet shards.  LSNs stay monotonic across a crash and reopen.
 func TestWALSealActiveSegmentEnablesReclaim(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(7501))
 	clk := sim.NewSimClock(time.Time{})

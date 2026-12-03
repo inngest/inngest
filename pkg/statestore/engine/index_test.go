@@ -436,8 +436,9 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 		t.Fatalf("within-TTL tombstone ids[2] should still be present: %+v ok=%v", ent, ok)
 	}
 
-	// Now block ALL reclamation (e.g. uncommitted M3 DeleteLSN): sprig is full (6 live + 2 pinned tombstones).
-	// Even when completely out of slots, allocSlotLocked must return ErrIndexFull rather than evicting pinned tombstones!
+	// block all reclamation, as an uncommitted DeleteLSN does, so the sprig is
+	// full with 6 live runs and 2 pinned tombstones.  allocSlotLocked must
+	// return ErrIndexFull and keep the pinned tombstones.
 	allowReclaim.Store(false)
 	nidBlocked := rng.NewULID(1_700_002_000_000)
 	if _, err := insert(nidBlocked, 500); err != ErrIndexFull {

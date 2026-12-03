@@ -529,7 +529,7 @@ func actorTwoNodes(
 
 func actorOpen(t *testing.T, clk *sim.SimClock, n *actorNode) {
 	t.Helper()
-	hygieneWait(t, "the primary opens", func() bool {
+	waitWallClock(t, "the primary opens", func() bool {
 		clk.Advance(5 * time.Millisecond)
 		grantLease(n.replica, clk, 30*time.Second)
 		return n.replica.Mode() == cluster.ModePrimary && n.replica.IsOpen()
@@ -605,7 +605,7 @@ func TestActorConformDepositionDuringPromotion(t *testing.T) {
 		defer close(deposeDone)
 		_, _, _ = n1.replica.HandleRPC(ctx, cluster.MsgReplBatch, batch)
 	}()
-	hygieneWait(t, "the higher-term batch deposes the replica", func() bool {
+	waitWallClock(t, "the higher-term batch deposes the replica", func() bool {
 		return n1.replica.Mode() == cluster.ModeFollower
 	})
 	releaseTask()
@@ -634,7 +634,7 @@ func TestActorConformCatchupAndTruncate(t *testing.T) {
 		require.NoError(t, err)
 	}
 	committed := n1.eng.CommittedLSN()
-	hygieneWait(t, "n2 applies the writes", func() bool { return n2.eng.AppliedLSN() >= committed })
+	waitWallClock(t, "n2 applies the writes", func() bool { return n2.eng.AppliedLSN() >= committed })
 
 	var dropRepl, blockStart atomic.Bool
 	dropRepl.Store(true)
@@ -701,7 +701,7 @@ func TestActorConformCatchupAndTruncate(t *testing.T) {
 	releaseStart()
 	blockStart.Store(false)
 	dropRepl.Store(false)
-	hygieneWait(t, "the catchup ends", func() bool {
+	waitWallClock(t, "the catchup ends", func() bool {
 		clk.Advance(time.Millisecond)
 		select {
 		case err := <-catchErr:
@@ -847,7 +847,7 @@ func TestActorConformAbandonedCaller(t *testing.T) {
 			defer close(applied)
 			_ = n.replica.ApplyTable(ctx, tbl2)
 		}()
-		hygieneWait(t, "ApplyTable returns", func() bool {
+		waitWallClock(t, "ApplyTable returns", func() bool {
 			clk.Advance(20 * time.Millisecond)
 			select {
 			case <-applied:
@@ -857,7 +857,7 @@ func TestActorConformAbandonedCaller(t *testing.T) {
 			}
 		})
 	}
-	hygieneWait(t, "n2 is a follower and n1 promotes", func() bool {
+	waitWallClock(t, "n2 is a follower and n1 promotes", func() bool {
 		clk.Advance(20 * time.Millisecond)
 		grantLease(n1.replica, clk, 30*time.Second)
 		return n2.replica.Mode() == cluster.ModeFollower && n2.replica.Replicator() == nil &&
@@ -909,7 +909,7 @@ func TestActorConformDoubleStop(t *testing.T) {
 			stops <- struct{}{}
 		}()
 	}
-	hygieneWait(t, "the event loop stops", func() bool { return n1.replica.Mode() == cluster.ModeStopped })
+	waitWallClock(t, "the event loop stops", func() bool { return n1.replica.Mode() == cluster.ModeStopped })
 	releaseBatch()
 	<-stops
 	<-stops
@@ -936,7 +936,7 @@ func TestActorConformTransfer(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- n1.replica.ExecuteTransferPrimary(ctx, "n2", n1.replica.CurrentTerm()) }()
 	var xferErr error
-	hygieneWait(t, "the transfer ends", func() bool {
+	waitWallClock(t, "the transfer ends", func() bool {
 		clk.Advance(2 * time.Millisecond)
 		select {
 		case xferErr = <-done:

@@ -196,7 +196,7 @@ func (h *oracleIdemHarness) installHooks() {
 		return
 	}
 	s := h.f.s
-	s.SetReplicationHook(fixIdemHook(func(_ context.Context, rec wal.Record) error {
+	s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 		h.capture(rec)
 		if h.rng.IntN(100) < h.pCommit {
 			s.SetCommittedLSN(rec.LSN)
@@ -431,7 +431,7 @@ func (h *oracleIdemHarness) setup() {
 			walFS: sim.NewSimFS(h.rng.Derive("p-wal")),
 		}
 		h.openNode(&h.p, false, false)
-		h.p.s.SetReplicationHook(fixIdemHook(func(_ context.Context, rec wal.Record) error {
+		h.p.s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 			h.capture(rec)
 			return nil
 		}))

@@ -2312,7 +2312,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	if _, err := eng1.Create(ctx, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     victimID,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "c7-victim"}),
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "defrag-victim"}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"victim"}`)},
 	}); err != nil {
@@ -2431,7 +2431,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
 		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"c5-1"}`)},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"reflush-1"}`)},
 	}); err != nil {
 		t.Fatalf("Create(r1, K1): %v", err)
 	}
@@ -2443,7 +2443,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K2"}),
 		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"c5-1-mig"}`)},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"reflush-1-mig"}`)},
 		Steps:  map[string]json.RawMessage{"s1": json.RawMessage(`{"v":2}`)},
 		Stack:  []string{"s1"},
 	}); err != nil {
@@ -2478,7 +2478,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K3"}),
 		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"h4-2"}`)},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"replay-2"}`)},
 	}); err != nil {
 		t.Fatalf("Create(r2, K3): %v", err)
 	}
@@ -2490,7 +2490,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K4"}),
 		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"h4-2-mig"}`)},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"replay-2-mig"}`)},
 		Steps:  map[string]json.RawMessage{"s1": json.RawMessage(`{"v":4}`)},
 		Stack:  []string{"s1"},
 	}); err != nil {
@@ -2701,12 +2701,12 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 	}
 }
 
-// TestTieredRound2_DefragPartialRelocateAbortPreservesTombstone verifies
+// TestTieredDefragPartialRelocateAbortPreservesTombstone verifies
 // Critical #1: when DefragStep relocates r1 from block A to block B and then
 // aborts (ErrDefragAborted) on a later record in block A, block A is recorded
 // in supersededColdBlocks[r1] so deleting r1 + defragging block B and the
 // tombstone block does NOT drop r1's tombstone while block A remains on disk.
-func TestTieredRound2_DefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
+func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9101)
@@ -2880,12 +2880,12 @@ func TestTieredRound2_DefragPartialRelocateAbortPreservesTombstone(t *testing.T)
 	}
 }
 
-// TestTieredRound2_GenerationMonotonicAboveColdTombstone verifies Critical #2:
+// TestTieredGenerationMonotonicAboveColdTombstone verifies Critical #2:
 // when a run's RunIndex tombstone slot is reclaimed after 5m while its cold
 // tombstone remains on disk in an unrecycled >50%-live block, both Migrate and
 // post-24h Create install a Generation strictly greater than the on-disk cold
 // tombstone so reflushing + crash recovery never silently discards the live run.
-func TestTieredRound2_GenerationMonotonicAboveColdTombstone(t *testing.T) {
+func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 	ctx := context.Background()
 
 	runCase := func(t *testing.T, useCreateAfter24h bool) {
@@ -3072,11 +3072,11 @@ func TestTieredRound2_GenerationMonotonicAboveColdTombstone(t *testing.T) {
 	t.Run("CreateAfter24h", func(t *testing.T) { runCase(t, true) })
 }
 
-// TestTieredRound2_CreateReuseTombstoneAfter24hCrashRecovery verifies Critical #3
+// TestTieredCreateReuseTombstoneAfter24hCrashRecovery verifies Critical #3
 // and Medium #9: reusing a >24h cold-tombstoned RunID via Create + SaveStep
 // survives a crash before FlushRun, AND a subsequent Delete + FlushTombstones +
 // crash does NOT resurrect the run.
-func TestTieredRound2_CreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
+func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9104)
@@ -3181,10 +3181,10 @@ func TestTieredRound2_CreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 	}
 }
 
-// TestTieredRound2_ConcurrentClaimFinalizationAndReclaimWAL verifies High #4:
+// TestTieredConcurrentClaimFinalizationAndReclaimWAL verifies High #4:
 // concurrent ClaimFinalization + ReclaimWAL under -race never loses an active
 // finalization claim across crash recovery.
-func TestTieredRound2_ConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
+func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 4, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9105)
@@ -3303,10 +3303,10 @@ func TestTieredRound2_ConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 	}
 }
 
-// TestTieredRound2_ConcurrentDeletePrevIdemKeysAndReclaimWAL verifies High #5:
+// TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL verifies High #5:
 // concurrent Delete (with prevIdemKeys and deletedRunIdemKey) + ReclaimWAL under
 // -race never loses prevIdemKeys tombstones or deletedRunIdemKey across crash recovery.
-func TestTieredRound2_ConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
+func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9106)
@@ -3436,12 +3436,12 @@ func TestTieredRound2_ConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 	}
 }
 
-// TestTieredRound2_ReclaimWALSealedMaxLSNTOCTOU verifies High #6:
+// TestTieredReclaimWALSealedMaxLSNTOCTOU verifies High #6:
 // (a) when SealedSegments == 0, ReclaimWAL returns (0, nil) without writing
 // spurious checkpoints; and (b) under T_wal > 0 with concurrent writers sealing
 // new WAL segments, clamping reclaimCutoff to SealedMaxLSN+1 guarantees no newly
 // sealed segment is reclaimed before its 24h claims/tombstones are checkpointed.
-func TestTieredRound2_ReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
+func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9107)
@@ -3598,12 +3598,12 @@ func TestTieredRound2_ReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 	}
 }
 
-// TestTieredRound2_ReplayAfterDeleteMigrateFlush verifies High #7a & #7b:
+// TestTieredReplayAfterDeleteMigrateFlush verifies High #7a & #7b:
 // (7a) Delete -> ReclaimWAL (RecCheckpoint) -> Migrate -> FlushRun -> Crash/Reopen
 // does NOT leave a stale deletedRunIdemKey(r1) in idemStore;
 // (7b) Create(r1, K1) -> Migrate(r1, K1b) -> Delete(r1) -> Migrate(r1, K2) ->
 // FlushRun -> Crash/Reopen preserves tombstones on K1 and K1b while keeping r1 live.
-func TestTieredRound2_ReplayAfterDeleteMigrateFlush(t *testing.T) {
+func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("7a_CheckpointDoesNotStaleDeleteRevivedRun", func(t *testing.T) {
@@ -3770,11 +3770,11 @@ func TestTieredRound2_ReplayAfterDeleteMigrateFlush(t *testing.T) {
 	})
 }
 
-// TestTieredRound2_CanReclaimTombstoneChecksSupersededColdBlocks verifies Medium #8:
+// TestTieredCanReclaimTombstoneChecksSupersededColdBlocks verifies Medium #8:
 // after FlushRun -> Migrate(hot) -> Delete(hot), canReclaimTombstone MUST return
 // false while the superseded cold block is unrecycled, and MUST return true and
 // clean up supersededColdBlocks[runID] once the block is recycled.
-func TestTieredRound2_CanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
+func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9110)
@@ -3874,11 +3874,11 @@ func TestTieredRound2_CanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T
 	}
 }
 
-// TestTieredRound2_RestartDoesNotExtendDeletedRunTTL verifies Medium #9:
+// TestTieredRestartDoesNotExtendDeletedRunTTL verifies Medium #9:
 // restarting with a cold tombstone still on disk does NOT reset deletedRunIdemKey
 // to a fresh 24h TTL; within 24h the original expiry is enforced, and past 24h
 // deletedRunIdemKey is expired and Create(r1) is allowed.
-func TestTieredRound2_RestartDoesNotExtendDeletedRunTTL(t *testing.T) {
+func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9111)
@@ -4288,7 +4288,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	if _, err := eng1.Create(ctx, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "path2-r1"}),
+			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "superseded-r1"}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"path2"}`)},
 	}); err != nil {
@@ -4413,7 +4413,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_Path3HotDeleteReclaimRestartCreateNewKey verifies hot
+// TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey verifies hot
 // delete -> WAL reclaim -> hardCrash -> reopen idempotency and Redis/Oracle
 // recreate parity:
 //   - Create(r1, "K1") -> Delete(r1) -> ReclaimWAL -> crash -> reopen ->
@@ -4422,7 +4422,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 //     Create(rEmpty, "") MUST return state.ErrIdentifierTombstone;
 //   - Create(r1, "K2") (brand-new key on same r1) cleanly creates a fresh run
 //     with higher Generation (matching Redis & sim.Oracle).
-func TestTieredHardCrash_Path3HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
+func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 	ctx := context.Background()
 
 	runCase := func(t *testing.T, fillSprig bool) {
@@ -4476,7 +4476,7 @@ func TestTieredHardCrash_Path3HotDeleteReclaimRestartCreateNewKey(t *testing.T) 
 				ID:     rEmpty,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"path3-empty"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"hot-delete-empty"}`)},
 		}); err != nil {
 			t.Fatalf("Create(rEmpty, ''): %v", err)
 		}

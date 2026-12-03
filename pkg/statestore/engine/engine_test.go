@@ -2884,11 +2884,11 @@ func TestEngineEventsNormalizationAndNilCases(t *testing.T) {
 	}
 }
 
-// TestEngineMigrateKeyChangeDeleteNoResurrection reproduces Bug 2:
-//   - Create(r1,"K") -> Migrate(r1,"K2") -> Delete(r1) -> +6m -> Create(r2,"K")
-//     must return ErrIdentifierTombstone and never resurrect r1.
-//   - Chained Migrate key changes (A -> B -> C) tombstone all prior keys on Delete.
-//   - Migrated-only runs (explicit & empty keys) deleted -> +6m -> Create returns ErrIdentifierTombstone.
+// TestEngineMigrateKeyChangeDeleteNoResurrection checks that Delete tombstones
+// every key that a run had.  after a Migrate or a chain of Migrates to new
+// keys, a Create with an earlier key returns ErrIdentifierTombstone and does
+// not bring the deleted run back.  runs that got their key only from Migrate,
+// explicit or empty, behave the same.
 func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
@@ -2919,11 +2919,11 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 					Idempotency:     idem,
 				}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"bug2/evt"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"mkey/evt"}`)},
 		}
 	}
 
-	// 1. Exact Bug 2 repro: Create(r1, "K") -> Migrate(r1, "K2") -> Delete(r1) -> +6m -> Create(r2, "K").
+	// 1. Create(r1, "K") -> Migrate(r1, "K2") -> Delete(r1) -> +6m -> Create(r2, "K").
 	r1 := makeID()
 	st1, err := eng.Create(ctx, makeCS(r1, "K"))
 	if err != nil {
@@ -3050,11 +3050,11 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 	}
 }
 
-// TestEngineAuxCapacityRefusesWithoutEvictingLive verifies Bug 1:
-// when idemStore or claimStore reaches stripe capacity of unexpired entries,
-// extra Create / ClaimFinalization calls fail closed with ErrIdemFull /
-// ErrClaimFull, increment RejectedFull, NEVER evict any live entry, leak zero
-// chunks/index slots, and recover once entries expire after 24h + 1s.
+// TestEngineAuxCapacityRefusesWithoutEvictingLive fills idemStore and
+// claimStore stripes with unexpired entries.  extra Create and
+// ClaimFinalization calls fail with ErrIdemFull or ErrClaimFull and count in
+// RejectedFull, no live entry is evicted, and no chunk or index slot leaks.
+// the stores accept new entries again once the old entries expire after 24h.
 func TestEngineAuxCapacityRefusesWithoutEvictingLive(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC))
@@ -4386,11 +4386,11 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 	})
 }
 
-// TestEngineSaveStepAndConsumePauseNoUAFUnderPoison verifies Bug #6:
-// concurrent identical SaveStep / ConsumePause retries racing with Delete
-// (which immediately frees & 0xDEADBEEF-poisons off-heap slab chunks) NEVER
-// read freed slab memory after sp.mu.Unlock() and NEVER return a false
-// ErrDuplicateResponse or DidConsume==false on identical payload retries.
+// TestEngineSaveStepAndConsumePauseNoUAFUnderPoison races identical SaveStep
+// and ConsumePause retries with a Delete that frees and poisons the slab
+// chunks of the run.  the retries must not read freed slab memory after
+// sp.mu.Unlock, and must not return a false ErrDuplicateResponse or
+// DidConsume == false.
 func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
 	ctx := context.Background()
 	rng := sim.NewRand(6006)
@@ -4593,10 +4593,10 @@ func TestEngineEmptyKeyDeleteUsesSingleIdemSlot(t *testing.T) {
 	}
 }
 
-// TestEngineWithAuxMaxEntriesAndDeleteFailClosed verifies Bug #8b/c:
-// WithAuxMaxEntries configures idemStore and claimStore capacity independently
-// of WithMaxRuns, and Delete fails closed with ErrIdemFull BEFORE mutating
-// RunIndex when a target tombstone stripe is full of unexpired entries.
+// TestEngineWithAuxMaxEntriesAndDeleteFailClosed checks that WithAuxMaxEntries
+// sizes idemStore and claimStore apart from WithMaxRuns.  Delete returns
+// ErrIdemFull before it changes RunIndex when the tombstone stripe is full of
+// unexpired entries.
 func TestEngineWithAuxMaxEntriesAndDeleteFailClosed(t *testing.T) {
 	ctx := context.Background()
 	rng := sim.NewRand(8002)
