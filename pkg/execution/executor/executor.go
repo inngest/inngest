@@ -40,6 +40,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/ratelimit"
 	"github.com/inngest/inngest/pkg/execution/realtime"
+	"github.com/inngest/inngest/pkg/execution/realtime/streamingtypes"
 	"github.com/inngest/inngest/pkg/execution/singleton"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -2308,6 +2309,29 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 	)
 }
 
+// releaseHeld drops the held realtime messages a response named in its
+// release header.
+func (e *executor) releaseHeld(ctx context.Context, i *runInstance) {
+	raw := i.resp.Header.Get(realtime.ReleaseHeader)
+	r, ok := e.rtpub.(realtime.Releaser)
+	if raw == "" || !ok {
+		return
+	}
+	var held []realtime.Released
+	if err := json.Unmarshal([]byte(raw), &held); err != nil {
+		e.log.Warn("error reading realtime release header", "error", err, "run_id", i.md.ID.RunID)
+		return
+	}
+	for _, h := range held {
+		r.Release(ctx, realtime.Topic{
+			Kind:    streamingtypes.TopicKindRun,
+			EnvID:   i.md.ID.Tenant.EnvID,
+			Channel: h.Channel,
+			Name:    h.Topic,
+		}, h.Keys)
+	}
+}
+
 func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 	l := logger.StdlibLogger(ctx).With(
 		"run_id", i.md.ID.RunID.String(),
@@ -2394,6 +2418,8 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 
 			return fmt.Errorf("error handling generator response: %w", serr)
 		}
+		// what the response carried is saved, so what stood in for it can go.
+		e.releaseHeld(ctx, i)
 	}
 
 	// Check for temporary failures.  The outputs of transient errors are not

@@ -486,6 +486,11 @@ func (b *broadcaster) Publish(ctx context.Context, m Message) {
 	pubCtx, cancel := publishCtx(ctx)
 	defer cancel()
 	for _, t := range m.Topics() {
+		// held before it is published, so a subscriber that listens and
+		// then replays misses nothing.
+		if m.Hold != "" {
+			b.hold(pubCtx, t, m.Hold, string(content))
+		}
 		b.redisPublish(pubCtx, t.String(), string(content))
 	}
 }

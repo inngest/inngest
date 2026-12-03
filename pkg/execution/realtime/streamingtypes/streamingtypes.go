@@ -178,6 +178,18 @@ type Message struct {
 	FnSlug string `json:"fn_slug,omitempty,omitzero"`
 	// RunID is used for debugging purposes only, and does not constrain topics.
 	RunID ulid.ULID `json:"run_id,omitempty,omitzero"`
+
+	//
+	// Replay, set by the publisher.  it is not sent to subscribers.
+	//
+
+	// Hold keeps the message under this key, so a subscriber that asks for a
+	// replay is given it however late it joins.
+	Hold string `json:"-"`
+
+	// Replayed is set on a held message written to a subscriber that asked
+	// for a replay.  it is never stored or broadcast.
+	Replayed bool `json:"replayed,omitempty"`
 }
 
 func (m Message) Validate() error {
