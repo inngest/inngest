@@ -279,6 +279,12 @@ type PauseSubscribe struct {
 	// only so the run always holds a queue item while it waits, and does nothing
 	// when it fires.
 	Untimed bool `json:"untimed,omitempty"`
+
+	// LoopKey is set on the pause of a loop inbox.  the pause belongs to a loop
+	// instance and not to a run, and Identifier.RunID is the LoopID of that
+	// instance.  a matching event goes into the loop inbox store and not into
+	// run state.
+	LoopKey string `json:"loopKey,omitempty"`
 }
 
 // CreatedAfter reports whether this pause was created after the given

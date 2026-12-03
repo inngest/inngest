@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/config"
 	"github.com/inngest/inngest/pkg/cqrs"
-	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/loops"
@@ -105,16 +104,15 @@ func (h *loopHarness) loopService(t *testing.T, fn inngest.Function) (*Service, 
 // has now and loads it back the way the queue hands it to the service.
 func (h *loopHarness) timerItem(t *testing.T, kind string, input string, inputID string) queue.Item {
 	t.Helper()
-	return h.timerItemOf(t, h.opener(t), kind, input, inputID)
+	return h.timerItemOf(t, h.instanceLoopID(t), kind, input, inputID)
 }
 
-// timerItemOf enqueues one tick or wake item that names the record
-// openedBy opened, and loads it back the way the queue hands it to the
-// service.
-func (h *loopHarness) timerItemOf(t *testing.T, openedBy domain.RunID, kind string, input string, inputID string) queue.Item {
+// timerItemOf enqueues one tick or wake item that names the record with
+// loopID, and loads it back the way the queue hands it to the service.
+func (h *loopHarness) timerItemOf(t *testing.T, loopID ulid.ULID, kind string, input string, inputID string) queue.Item {
 	t.Helper()
 	id := h.loopID("user-1")
-	jobID := loopTimerJobID(id, openedBy, input, inputID)
+	jobID := loopTimerJobID(loopID, input, inputID)
 	md := sv2.Metadata{
 		ID: sv2.ID{
 			RunID:      ulid.Make(),
@@ -126,7 +124,7 @@ func (h *loopHarness) timerItemOf(t *testing.T, openedBy domain.RunID, kind stri
 			},
 		},
 	}
-	item := loopTimerItem(md, id, openedBy, jobID, kind, input, inputID)
+	item := loopTimerItem(md, id, loopID, jobID, kind, input, inputID)
 	require.NoError(t, h.q.Enqueue(h.ctx, item, time.Now(), queue.EnqueueOpts{}))
 	loaded, err := h.shard.LoadQueueItem(h.ctx, queue.HashID(h.ctx, jobID))
 	require.NoError(t, err)
@@ -178,14 +176,14 @@ func TestHandleLoopInput(t *testing.T) {
 	t.Run("tick starts a run with the tick event", func(t *testing.T) {
 		h := newLoopHarness(t)
 		h.openAndCommit(t)
-		opener := h.opener(t)
+		loopID := h.instanceLoopID(t)
 		s, exec, pub := h.loopService(t, h.req.Function)
 
 		item := h.timerItem(t, queue.KindLoopTick, loops.InputTick, "")
 		payload := item.Payload.(queue.PayloadLoop)
 		require.Equal(t, "user-1", payload.Key)
 		require.Equal(t, loops.InputTick, payload.Kind)
-		require.Equal(t, opener, payload.OpenedBy)
+		require.Equal(t, loopID, payload.LoopID)
 		require.NoError(t, s.handleLoopInput(h.ctx, item))
 
 		require.Len(t, exec.reqs, 1)
@@ -198,8 +196,8 @@ func TestHandleLoopInput(t *testing.T) {
 		evt := req.Events[0].GetEvent()
 		require.Equal(t, loops.EventTick, evt.Name)
 		require.Equal(t, map[string]any{
-			"key":       "user-1",
-			"opened_by": opener.String(),
+			"key":     "user-1",
+			"loop_id": loopID.String(),
 		}, evt.Data)
 		require.NotEmpty(t, evt.ID)
 
@@ -231,9 +229,31 @@ func TestHandleLoopInput(t *testing.T) {
 		evt := exec.reqs[0].Events[0].GetEvent()
 		require.Equal(t, loops.EventWake, evt.Name)
 		require.Equal(t, map[string]any{
-			"key":       "user-1",
-			"id":        "w1",
-			"opened_by": h.opener(t).String(),
+			"key":     "user-1",
+			"id":      "w1",
+			"loop_id": h.instanceLoopID(t).String(),
+		}, evt.Data)
+		require.NotNil(t, exec.mds[0])
+		_, err := h.e.smv2.LoadMetadata(h.ctx, exec.mds[0].ID)
+		require.NoError(t, err)
+	})
+
+	t.Run("inbox item starts a run with the inbox event", func(t *testing.T) {
+		h := newLoopHarness(t)
+		h.openAndCommit(t)
+		s, exec, _ := h.loopService(t, h.req.Function)
+
+		item := h.timerItem(t, queue.KindLoopInbox, loops.InputSubscription, "orders")
+		require.NoError(t, s.handleLoopInput(h.ctx, item))
+
+		require.Len(t, exec.reqs, 1)
+		require.Equal(t, h.req.AppID, exec.reqs[0].AppID)
+		evt := exec.reqs[0].Events[0].GetEvent()
+		require.Equal(t, loops.EventInbox, evt.Name)
+		require.Equal(t, map[string]any{
+			"key":     "user-1",
+			"id":      "orders",
+			"loop_id": h.instanceLoopID(t).String(),
 		}, evt.Data)
 		require.NotNil(t, exec.mds[0])
 		_, err := h.e.smv2.LoadMetadata(h.ctx, exec.mds[0].ID)
@@ -285,8 +305,7 @@ func TestHandleLoopInput(t *testing.T) {
 			snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 			require.NoError(t, err)
 			require.NoError(t, h.store.End(h.ctx, snap))
-			reopener := ulid.Make()
-			_, err = h.store.Open(h.ctx, h.loopID("user-1"), reopener)
+			reopened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 			require.NoError(t, err)
 
 			require.NoError(t, s.handleLoopInput(h.ctx, old))
@@ -295,7 +314,7 @@ func TestHandleLoopInput(t *testing.T) {
 			require.Equal(t, 0, pub.count())
 			fresh, err := h.store.Load(h.ctx, h.loopID("user-1"))
 			require.NoError(t, err)
-			require.Equal(t, reopener, fresh.OpenedBy)
+			require.Equal(t, reopened.LoopID, fresh.LoopID)
 			require.Equal(t, int64(0), fresh.Counter)
 
 			// the queue rejects a second item with the job id of a pending
@@ -310,22 +329,21 @@ func TestHandleLoopInput(t *testing.T) {
 			in, err := loopInput(h.ctx, h.req.Function, evts)
 			require.NoError(t, err)
 			require.Equal(t, loops.Input{
-				Kind:     tt.input,
-				Key:      "user-1",
-				ID:       tt.inputID,
-				OpenedBy: reopener,
+				Kind:   tt.input,
+				Key:    "user-1",
+				ID:     tt.inputID,
+				LoopID: reopened.LoopID,
 			}, in)
 			require.Eventually(t, func() bool { return pub.count() == 1 }, 2*time.Second, 10*time.Millisecond)
 		})
 	}
 
-	t.Run("an item without an opener schedules nothing", func(t *testing.T) {
+	t.Run("an item without a loop id schedules nothing", func(t *testing.T) {
 		h := newLoopHarness(t)
 		h.openAndCommit(t)
 		s, exec, pub := h.loopService(t, h.req.Function)
 
-		// the item is decoded from JSON whose payload has no opened_by
-		// field.
+		// the item is decoded from JSON whose payload has no loop_id field.
 		item := queue.Item{}
 		require.NoError(t, json.Unmarshal([]byte(`{"kind":"loop-wake","payload":{"key":"user-1","kind":"wake","id":"w1"}}`), &item))
 		require.Equal(t, queue.PayloadLoop{

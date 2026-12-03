@@ -37,10 +37,18 @@ type LoopRequest struct {
 	Version int64           `json:"version"`
 	Key     string          `json:"key"`
 	Input   LoopInput       `json:"input"`
+	// Inboxes has one entry per subscription with events for this run.
+	Inboxes map[string]LoopInbox `json:"inboxes,omitempty"`
+}
+
+// LoopInbox says how many events one inbox gives the run.  the SDK
+// fetches the events from the API only when Count is above zero.
+type LoopInbox struct {
+	Count int `json:"count"`
 }
 
 // LoopInput says why the run was invoked.  Kind is one of "event",
-// "subscription", "wake", and "tick".  ID is the wake id or the
+// "subscription", "wake", "tick", and "expired".  ID is the wake id or the
 // subscription id for those kinds and empty otherwise.
 type LoopInput struct {
 	Kind string `json:"kind"`

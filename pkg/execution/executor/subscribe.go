@@ -725,6 +725,9 @@ type inboxArrival struct {
 	// src are the pauses of the sources the event matched. They are drawn on
 	// the message's tick, and not saved with the message.
 	src []string
+	// loopKey is set when the inbox belongs to a loop instance.  id.RunID is
+	// then the LoopID of that instance.
+	loopKey string
 }
 
 type inboxArrivalsKey struct{}
@@ -759,6 +762,7 @@ func (a *inboxArrivals) add(pause *state.Pause) {
 			},
 			inbox:    pause.Subscribe.Inbox,
 			incoming: pause.Incoming,
+			loopKey:  pause.Subscribe.LoopKey,
 		}
 		a.arrivals[key] = arrival
 	}
@@ -810,6 +814,10 @@ func (e *executor) saveInboxMessages(ctx context.Context, evt event.TrackedEvent
 // saveInboxMessage saves the event as a message of one inbox and wakes the read
 // that waits for it, if one does.
 func (e *executor) saveInboxMessage(ctx context.Context, evt event.TrackedEvent, arrival *inboxArrival) error {
+	if arrival.loopKey != "" {
+		return e.pushLoopInbox(ctx, evt, arrival)
+	}
+
 	value, err := json.Marshal(inboxMessageValue{
 		Data:  evt.GetEvent().Map(),
 		Inbox: arrival.inbox,

@@ -235,6 +235,345 @@ func TestLoop(t *testing.T) {
 	})
 }
 
+func TestLoopSubscribe(t *testing.T) {
+	ctx := context.Background()
+	c := client.New(t)
+
+	appID := "loop-sub-" + ulid.MustNew(ulid.Now(), nil).String()
+	inngestClient, server, registerFuncs := NewSDKHandler(t, appID)
+	defer server.Close()
+
+	const (
+		trigger = "test/loop.sub"
+		order   = "test/loop.order"
+	)
+	// key keeps this test's subscription away from orders that other runs
+	// of the test send to the same dev server.
+	key := ulid.Make().String()
+
+	type orderData struct {
+		Order int  `json:"order"`
+		End   bool `json:"end"`
+	}
+
+	// the loop has no tick, so every run after the first one comes from an
+	// event that matched the subscription.
+	rec := &recorder{}
+	var (
+		mu    sync.Mutex
+		reads []int
+	)
+	readOrders := func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]int{}, reads...)
+	}
+
+	_, err := inngestgo.CreateLoop[subState, loopEvent](
+		inngestClient,
+		inngestgo.LoopOpts[subState]{
+			FunctionOpts: inngestgo.FunctionOpts{
+				ID:      "loop-sub",
+				Retries: new(0),
+			},
+			Key:     "event.data.key",
+			Initial: subState{},
+		},
+		inngestgo.EventTrigger(trigger, nil),
+		func(ctx context.Context, in inngestgo.LoopInput[loopEvent], state *subState) error {
+			rec.add(seen{
+				Kind:  string(in.Loop.Kind),
+				ID:    in.Loop.ID,
+				Key:   in.Loop.Key,
+				RunID: in.InputCtx.RunID,
+				Event: in.Event.Name,
+				At:    time.Now(),
+			})
+			if in.Event.Data.Action == "stop" {
+				return loop.End(ctx)
+			}
+			if state.Ended {
+				return nil
+			}
+
+			// every run subscribes with the same options.  the server keeps
+			// the subscription and its inbox.
+			inbox, err := loop.Subscribe[orderData](ctx, "orders", loop.SubscribeOpts{
+				Event: order,
+				If:    fmt.Sprintf("async.data.key == '%s' && async.data.ok == true", key),
+			})
+			if err != nil {
+				return err
+			}
+			events, err := inbox.Batch(ctx)
+			if err != nil {
+				return err
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ev := range events {
+				reads = append(reads, ev.Data.Order)
+				if ev.Data.End {
+					state.Ended = true
+				}
+			}
+			if state.Ended {
+				return inbox.End(ctx)
+			}
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	registerFuncs()
+
+	sendTrigger := func(t *testing.T, action string) {
+		t.Helper()
+		_, err := inngestClient.Send(ctx, inngestgo.Event{
+			Name: trigger,
+			Data: map[string]any{
+				"key":    key,
+				"action": action,
+			},
+		})
+		require.NoError(t, err)
+	}
+	sendOrder := func(t *testing.T, n int, ok, end bool) {
+		t.Helper()
+		_, err := inngestClient.Send(ctx, inngestgo.Event{
+			Name: order,
+			Data: map[string]any{
+				"key":   key,
+				"order": n,
+				"ok":    ok,
+				"end":   end,
+			},
+		})
+		require.NoError(t, err)
+	}
+	isSubscription := func(s seen) bool {
+		return s.Kind == string(inngestgo.LoopInputSubscription) && s.ID == "orders"
+	}
+	// waitRuns waits for n runs in total and for the last one to complete.
+	waitRuns := func(t *testing.T, n int) seen {
+		t.Helper()
+		waitFor(t, 20*time.Second, func() bool {
+			return len(rec.all()) >= n
+		})
+		last := rec.all()[n-1]
+		c.WaitForRunStatus(ctx, t, "COMPLETED", last.RunID)
+		return last
+	}
+
+	// the sections run in order and share the instance for key.
+
+	t.Run("the first run subscribes", func(t *testing.T) {
+		sendTrigger(t, "")
+		first := waitRuns(t, 1)
+		require.Equal(t, string(inngestgo.LoopInputEvent), first.Kind)
+		require.Empty(t, readOrders())
+	})
+
+	t.Run("a matching event starts a subscription run that reads it", func(t *testing.T) {
+		sendOrder(t, 1, true, false)
+		run := waitRuns(t, 2)
+		require.True(t, isSubscription(run), run)
+		require.Equal(t, []int{1}, readOrders())
+	})
+
+	t.Run("read events are removed and non-matching events are skipped", func(t *testing.T) {
+		// order 2 does not match the if expression.  order 3 does.  the run
+		// that reads order 3 reads order 1 again if the server did not
+		// remove it after the previous commit.
+		sendOrder(t, 2, false, false)
+		sendOrder(t, 3, true, false)
+		run := waitRuns(t, 3)
+		require.True(t, isSubscription(run), run)
+		require.Equal(t, []int{1, 3}, readOrders())
+
+		<-time.After(2 * time.Second)
+		require.Len(t, rec.all(), 3)
+	})
+
+	t.Run("end stops delivery", func(t *testing.T) {
+		sendOrder(t, 4, true, true)
+		run := waitRuns(t, 4)
+		require.True(t, isSubscription(run), run)
+		require.Equal(t, []int{1, 3, 4}, readOrders())
+
+		// the subscription is gone, so a matching event starts no run.
+		sendOrder(t, 5, true, false)
+		<-time.After(3 * time.Second)
+		require.Len(t, rec.all(), 4)
+		require.Equal(t, []int{1, 3, 4}, readOrders())
+	})
+
+	sendTrigger(t, "stop")
+}
+
+func TestLoopSubscriptionTTL(t *testing.T) {
+	ctx := context.Background()
+	c := client.New(t)
+
+	appID := "loop-ttl-" + ulid.MustNew(ulid.Now(), nil).String()
+	inngestClient, server, registerFuncs := NewSDKHandler(t, appID)
+	defer server.Close()
+
+	const (
+		trigger = "test/loop.ttl"
+		order   = "test/loop.ttl.order"
+		inboxID = "orders"
+		ttl     = time.Minute
+	)
+	// key keeps this test's subscription away from orders that other runs
+	// of the test send to the same dev server.
+	key := ulid.Make().String()
+
+	type orderData struct {
+		Order int `json:"order"`
+	}
+
+	// the loop has no tick, so every run after the first one comes from an
+	// event that matched the subscription or from the expiry.
+	rec := &recorder{}
+	var (
+		mu    sync.Mutex
+		reads []int
+	)
+	readOrders := func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]int{}, reads...)
+	}
+
+	_, err := inngestgo.CreateLoop[subState, loopEvent](
+		inngestClient,
+		inngestgo.LoopOpts[subState]{
+			FunctionOpts: inngestgo.FunctionOpts{
+				ID:      "loop-ttl",
+				Retries: new(0),
+			},
+			Key:     "event.data.key",
+			Initial: subState{},
+		},
+		inngestgo.EventTrigger(trigger, nil),
+		func(ctx context.Context, in inngestgo.LoopInput[loopEvent], state *subState) error {
+			rec.add(seen{
+				Kind:  string(in.Loop.Kind),
+				ID:    in.Loop.ID,
+				Key:   in.Loop.Key,
+				RunID: in.InputCtx.RunID,
+				Event: in.Event.Name,
+				At:    time.Now(),
+			})
+			if in.Event.Data.Action == "stop" {
+				return loop.End(ctx)
+			}
+			// the expired run does not subscribe again, so the subscription
+			// stays removed.
+			if in.Loop.Kind == inngestgo.LoopInputExpired {
+				state.Ended = true
+				return nil
+			}
+			if state.Ended {
+				return nil
+			}
+
+			inbox, err := loop.Subscribe[orderData](ctx, inboxID, loop.SubscribeOpts{
+				Event: order,
+				If:    fmt.Sprintf("async.data.key == '%s'", key),
+				TTL:   ttl,
+			})
+			if err != nil {
+				return err
+			}
+			events, err := inbox.Batch(ctx)
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ev := range events {
+				reads = append(reads, ev.Data.Order)
+			}
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	registerFuncs()
+
+	sendTrigger := func(t *testing.T, action string) {
+		t.Helper()
+		_, err := inngestClient.Send(ctx, inngestgo.Event{
+			Name: trigger,
+			Data: map[string]any{
+				"key":    key,
+				"action": action,
+			},
+		})
+		require.NoError(t, err)
+	}
+	sendOrder := func(t *testing.T, n int) {
+		t.Helper()
+		_, err := inngestClient.Send(ctx, inngestgo.Event{
+			Name: order,
+			Data: map[string]any{
+				"key":   key,
+				"order": n,
+			},
+		})
+		require.NoError(t, err)
+	}
+	// waitRuns waits for n runs in total and for the last one to complete.
+	waitRuns := func(t *testing.T, n int, timeout time.Duration) seen {
+		t.Helper()
+		waitFor(t, timeout, func() bool {
+			return len(rec.all()) >= n
+		})
+		last := rec.all()[n-1]
+		c.WaitForRunStatus(ctx, t, "COMPLETED", last.RunID)
+		return last
+	}
+
+	// the sections run in order and share the instance for key.
+
+	var first seen
+	t.Run("the first run subscribes with a ttl", func(t *testing.T) {
+		sendTrigger(t, "")
+		first = waitRuns(t, 1, 20*time.Second)
+		require.Equal(t, string(inngestgo.LoopInputEvent), first.Kind)
+	})
+
+	t.Run("a matching event is read before the ttl", func(t *testing.T) {
+		sendOrder(t, 1)
+		run := waitRuns(t, 2, 20*time.Second)
+		require.Equal(t, string(inngestgo.LoopInputSubscription), run.Kind)
+		require.Equal(t, []int{1}, readOrders())
+	})
+
+	t.Run("the ttl starts one expired run", func(t *testing.T) {
+		run := waitRuns(t, 3, ttl+20*time.Second)
+		require.Equal(t, string(inngestgo.LoopInputExpired), run.Kind)
+		require.Equal(t, inboxID, run.ID)
+		require.GreaterOrEqual(t, run.At.Sub(first.At), ttl)
+	})
+
+	t.Run("a matching event after the ttl starts no run", func(t *testing.T) {
+		sendOrder(t, 2)
+		<-time.After(3 * time.Second)
+		require.Len(t, rec.all(), 3)
+		require.Equal(t, []int{1}, readOrders())
+	})
+
+	sendTrigger(t, "stop")
+}
+
+// subState is the per-key state of the subscribe loops.  Ended is true after
+// the subscription ended, so later runs do not subscribe again.
+type subState struct {
+	Ended bool `json:"ended"`
+}
+
 // loopState is the per-key state of the loop under test.  the committed
 // state is the output of the run that committed it.
 type loopState struct {

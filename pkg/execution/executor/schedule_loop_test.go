@@ -46,7 +46,7 @@ type loopHarness struct {
 	mr *miniredis.Miniredis
 }
 
-func newLoopHarness(t *testing.T) *loopHarness {
+func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
 	t.Helper()
 	ctx := logger.WithStdlib(context.Background(), logger.VoidLogger())
 	mr := miniredis.RunT(t)
@@ -64,10 +64,10 @@ func newLoopHarness(t *testing.T) *loopHarness {
 	})
 	mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sc), redis_state.WithPauseDeleter(redis_state.NewPauseStore(uc)))
 	require.NoError(t, err)
-	shard := redis_state.NewQueueShard("local", redis_state.NewQueueClient(rc, redis_state.QueueDefaultKey))
+	shard := redis_state.NewQueueShard("local", redis_state.NewQueueClient(rc, redis_state.QueueDefaultKey), queueOpts...)
 	registry, err := queue.NewSingleShardRegistry(shard)
 	require.NoError(t, err)
-	q, err := queue.New(ctx, "loop-schedule", registry)
+	q, err := queue.New(ctx, "loop-schedule", registry, queueOpts...)
 	require.NoError(t, err)
 	store := loops.NewStore(kvredis.New(rc, ""))
 
@@ -151,15 +151,14 @@ func (h *loopHarness) request(input *event.Event) (execution.ScheduleRequest, sv
 	return req, id
 }
 
-// open schedules the trigger and opens the instance with its run id, the
-// way the first request of that run does.  Schedule writes no record for a
-// trigger.
+// open schedules the trigger and opens the instance.  Schedule writes no
+// record for a trigger.
 func (h *loopHarness) open(t *testing.T) (execution.ScheduleRequest, sv2.ID) {
 	t.Helper()
 	req, id := h.request(nil)
 	_, _, err := h.e.Schedule(h.ctx, req)
 	require.NoError(t, err)
-	_, err = h.store.Open(h.ctx, h.loopID("user-1"), id.RunID)
+	_, err = h.store.Open(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
 	return req, id
 }
@@ -168,25 +167,25 @@ func (h *loopHarness) loopID(key string) loops.ID {
 	return loops.NewID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, key)
 }
 
-// opener returns the OpenedBy of the record the harness key has now.  the
-// test fails when the record is gone.
-func (h *loopHarness) opener(t *testing.T) domain.RunID {
+// instanceLoopID returns the LoopID of the record the harness key has now.
+// the test fails when the record is gone.
+func (h *loopHarness) instanceLoopID(t *testing.T) ulid.ULID {
 	t.Helper()
 	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
-	return snap.OpenedBy
+	return snap.LoopID
 }
 
 // tick returns a tick event for the record the harness key has now.
 func (h *loopHarness) tick(t *testing.T) *event.Event {
 	t.Helper()
-	return new(loops.NewTickEvent("user-1", h.opener(t)))
+	return new(loops.NewTickEvent("user-1", h.instanceLoopID(t)))
 }
 
 // wake returns a wake event for the record the harness key has now.
 func (h *loopHarness) wake(t *testing.T, wakeID string) *event.Event {
 	t.Helper()
-	return new(loops.NewWakeEvent("user-1", wakeID, h.opener(t)))
+	return new(loops.NewWakeEvent("user-1", wakeID, h.instanceLoopID(t)))
 }
 
 // requireStartSemaphore asserts the run's one start item carries the keyed
@@ -261,19 +260,19 @@ func TestScheduleLoopInputs(t *testing.T) {
 			wake: "wake-1",
 		},
 		{
-			name:    "tick of another opener on an open instance",
+			name:    "tick of another loop id on an open instance",
 			open:    true,
 			input:   new(loops.NewTickEvent("user-1", ulid.Make())),
 			wantErr: ErrLoopEnded,
 		},
 		{
-			name:    "wake of another opener on an open instance",
+			name:    "wake of another loop id on an open instance",
 			open:    true,
 			input:   new(loops.NewWakeEvent("user-1", "wake-1", ulid.Make())),
 			wantErr: ErrLoopEnded,
 		},
 		{
-			name: "tick without an opener on an open instance",
+			name: "tick without a loop id on an open instance",
 			open: true,
 			input: &event.Event{
 				Name: loops.EventTick,
@@ -504,7 +503,7 @@ func TestLoopRequest(t *testing.T) {
 		require.JSONEq(t, `{"done":true}`, string(ret.State))
 
 		// a fresh instance opened by a later trigger does not change that.
-		_, err = h.store.Open(h.ctx, h.loopID("user-1"), ulid.Make())
+		_, err = h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		loop, replay, err = h.e.loopRequest(h.ctx, &runInstance{
 			md:     md,
@@ -549,7 +548,8 @@ func TestLoopRequest(t *testing.T) {
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, int64(0), snap.Counter)
-		require.Equal(t, id.RunID, snap.OpenedBy)
+		require.NotEqual(t, ulid.ULID{}, snap.LoopID)
+		require.NotEqual(t, id.RunID, snap.LoopID)
 	})
 
 	t.Run("a tick on a missing instance returns ErrLoopEnded", func(t *testing.T) {

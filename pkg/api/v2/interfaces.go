@@ -10,6 +10,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
+	"github.com/inngest/inngest/pkg/execution/loops"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
@@ -303,4 +304,10 @@ type CreateCancellationOpts struct {
 
 type CancellationCreator interface {
 	CreateCancellation(context.Context, inngest.DeployedFunction, CreateCancellationOpts) (*cqrs.Cancellation, error)
+}
+
+// LoopInboxProvider reads the unread events from a loop inbox for a run.  it
+// returns only events that were in the inbox at the run's first request.
+type LoopInboxProvider interface {
+	GetLoopInbox(ctx context.Context, runID ulid.ULID, inbox string, limit int) ([]loops.InboxEvent, error)
 }

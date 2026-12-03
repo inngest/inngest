@@ -93,6 +93,9 @@ type LoopReturn struct {
 	End         bool            `json:"end"`
 	Subscribe   []LoopSubscribe `json:"subscribe,omitempty"`
 	Unsubscribe []string        `json:"unsubscribe,omitempty"`
+	// Read lists the inbox event ids this run read, per inbox.  the
+	// server removes them from the inbox after it commits the state.
+	Read map[string][]string `json:"read,omitempty"`
 }
 
 // LoopWake schedules a wake of the run after the given duration.

@@ -6,20 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/enums"
+	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/expressions"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/util"
+	"github.com/oklog/ulid/v2"
 	"github.com/xhit/go-str2duration/v2"
 )
 
@@ -40,7 +46,7 @@ func setLoopSemaphoreKey(sems []constraintapi.Semaphore, fn inngest.Function, ke
 
 // checkLoopInstance drops a tick or a wake whose instance is gone, before
 // the run is created.  it returns ErrLoopEnded for one.  a tick or a wake
-// names its record by OpenedBy.  a record with a different OpenedBy is a new
+// names its record by LoopID.  a record with a different LoopID is a new
 // instance of the same key, and the input is dropped the same way.  without
 // that check a timer of an ended instance starts a run on the new one.  a
 // trigger is not checked and writes nothing here.  the first request of its
@@ -60,8 +66,27 @@ func (e *executor) checkLoopInstance(ctx context.Context, req execution.Schedule
 	case err != nil:
 		return fmt.Errorf("error loading loop instance: %w", err)
 	}
-	if snap.OpenedBy != in.OpenedBy {
+	if snap.LoopID != in.LoopID {
 		return ErrLoopEnded
+	}
+	if snap.IsExpired(e.now()) {
+		expired, err := e.expireLoopInstance(ctx, snap)
+		if err != nil {
+			return err
+		}
+		if expired {
+			return ErrLoopEnded
+		}
+		snap, err = e.loops.Load(ctx, id)
+		switch {
+		case errors.Is(err, loops.ErrNotFound):
+			return ErrLoopEnded
+		case err != nil:
+			return fmt.Errorf("error reloading loop instance: %w", err)
+		}
+		if snap.LoopID != in.LoopID {
+			return ErrLoopEnded
+		}
 	}
 	return nil
 }
@@ -97,7 +122,7 @@ func loopInput(ctx context.Context, fn inngest.Function, events []json.RawMessag
 // both apply only to a run with no saved steps.  a run with saved steps
 // whose instance is gone fails without retry, since its steps ran against
 // state that no longer exists.  a tick or a wake names its record by
-// OpenedBy.  a record with a different OpenedBy is a new instance of the
+// LoopID.  a record with a different LoopID is a new instance of the
 // same key, and the instance of the input counts as gone.
 //
 // every request moves the expiry to now plus the idle TTL plus
@@ -108,6 +133,19 @@ func loopInput(ctx context.Context, fn inngest.Function, events []json.RawMessag
 // gap between two requests of one run that is shorter than the idle TTL
 // then does not expire the record.  a commit sets the expiry again, so the
 // extra time only stays on a record whose run did not commit.
+//
+// a trigger opens the record with a new LoopID, so a record that a retry
+// of the same run opens after the first one expired shares no data with it.
+// a request on a record at counter 0 enqueues the expiry item of the
+// instance when it is missing.  that includes a record whose opening run
+// stopped before it enqueued the item.  an item that is already queued is
+// left at its time, since the item reads the record again when it runs.
+// the item cleans up the expired instance without waiting for another run.
+//
+// the first request of a run saves a per-run inbox snapshot (LoopID and
+// unread event ids per inbox) in InboxStore, and sends the counts in the loop
+// request block.  the SDK fetches inbox events on demand from the API, which
+// returns only the saved ids.
 //
 // what the handler of the response needs is set on i.loop.
 func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDKLoopRequest, *state.DriverResponse, error) {
@@ -134,8 +172,8 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 			st = json.RawMessage("null")
 		}
 		i.loop = loopRequestInfo{
-			replay:   true,
-			openedBy: snap.OpenedBy,
+			replay: true,
+			loopID: snap.LoopID,
 		}
 		return nil, loopReplay(fn, state.LoopReturn{
 			State:   st,
@@ -156,7 +194,22 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		}
 		return nil, loopReplay(fn, saved.Return), nil
 	}
-	if found && in.Kind != loops.InputEvent && snap.OpenedBy != in.OpenedBy {
+	if found && snap.IsExpired(e.now()) {
+		expired, err := e.expireLoopInstance(ctx, snap)
+		if err != nil {
+			return nil, nil, err
+		}
+		if expired {
+			found = false
+		} else {
+			snap, err = e.loops.Load(ctx, id)
+			found = err == nil
+			if err != nil && !errors.Is(err, loops.ErrNotFound) {
+				return nil, nil, fmt.Errorf("error reloading loop instance: %w", err)
+			}
+		}
+	}
+	if found && in.Kind != loops.InputEvent && snap.LoopID != in.LoopID {
 		found = false
 	}
 	if !found {
@@ -166,16 +219,39 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		if in.Kind != loops.InputEvent {
 			return nil, nil, fmt.Errorf("%w: run %s", ErrLoopEnded, md.ID.RunID)
 		}
-		snap, err = e.loops.Open(ctx, id, md.ID.RunID)
+		snap, err = e.loops.Open(ctx, id)
 		if err != nil {
 			return nil, nil, fmt.Errorf("error opening loop instance: %w", err)
 		}
 	}
-	if err := e.loops.Touch(ctx, id, e.now().Add(loopIdleTTL(fn)+consts.MaxFunctionTimeout)); err != nil {
+	if in.Kind == loops.InputExpired && len(md.Stack) == 0 {
+		renewed, err := e.loopSubscriptionExists(ctx, id.Tenant, snap.LoopID, in.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if renewed {
+			return nil, nil, fmt.Errorf("%w: run %s", errLoopSubscriptionRenewed, md.ID.RunID)
+		}
+	}
+	touchAt := e.now().Add(loopIdleTTL(fn) + consts.MaxFunctionTimeout)
+	if err := e.loops.Touch(ctx, id, touchAt); err != nil {
 		return nil, nil, fmt.Errorf("error moving loop instance expiry: %w", err)
 	}
+	if snap.Counter == 0 {
+		expiresAt := snap.ExpiresAt
+		if !expiresAt.IsZero() && touchAt.After(expiresAt) {
+			expiresAt = touchAt
+		}
+		if err := e.enqueueLoopExpire(ctx, md, id, snap.LoopID, expiresAt); err != nil {
+			return nil, nil, fmt.Errorf("error enqueueing loop expiry: %w", err)
+		}
+	}
+	inboxes, err := e.loopInboxMeta(ctx, i, id.Tenant, snap.LoopID)
+	if err != nil {
+		return nil, nil, err
+	}
 	i.loop = loopRequestInfo{
-		openedBy: snap.OpenedBy,
+		loopID: snap.LoopID,
 	}
 	return &driver.SDKLoopRequest{
 		State:   snap.State,
@@ -185,6 +261,7 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 			Kind: in.Kind,
 			ID:   in.ID,
 		},
+		Inboxes: inboxes,
 	}, nil, nil
 }
 
@@ -196,21 +273,21 @@ type loopRequestInfo struct {
 	// from the saved loop return in place of an SDK request.  the handler
 	// then enqueues no timer and saves nothing.
 	replay bool
-	// openedBy is the OpenedBy of the loop record the request was built
-	// from.  the handler writes it back on commit and saves it with an
-	// end.  it is zero for a replay of a saved return.
-	openedBy domain.RunID
+	// loopID is the LoopID of the loop record the request was built from.
+	// the handler guards commits and ends with it and saves it with an end.
+	// it is zero for a replay of a saved return.
+	loopID ulid.ULID
 	// saved is the saved return a replayed end was built from.
 	saved *savedLoopReturn
 }
 
 // savedLoopReturn is the value a run saves under loops.ReturnStepID before
-// it ends the loop.  OpenedBy and Counter name the record the end is for,
+// it ends the loop.  LoopID and Counter name the record the end is for,
 // so a replayed end deletes that record and no other.
 type savedLoopReturn struct {
-	Return   state.LoopReturn `json:"return"`
-	OpenedBy domain.RunID     `json:"opened_by"`
-	Counter  int64            `json:"counter"`
+	Return  state.LoopReturn `json:"return"`
+	LoopID  ulid.ULID        `json:"loop_id"`
+	Counter int64            `json:"counter"`
 }
 
 // loadLoopReturn reads the return a run saved before it ended the loop.
@@ -232,11 +309,12 @@ func (e *executor) loadLoopReturn(ctx context.Context, id sv2.ID) (savedLoopRetu
 	return saved, nil
 }
 
-// cancelLoopRun finishes a tick or wake run whose instance ended after the
-// item was enqueued.  the SDK is not called, the run has no output, and
-// the run finishes as cancelled.  the error returned is
-// state.ErrFunctionCancelled, which the queue drops without a retry.
-func (e *executor) cancelLoopRun(ctx context.Context, i *runInstance) error {
+// cancelLoopRun finishes a loop run that must not call the SDK, for example
+// a tick or wake run whose instance ended after the item was enqueued.  the
+// run has no output and finishes as cancelled with reason.  the error
+// returned is state.ErrFunctionCancelled, which the queue drops without a
+// retry.
+func (e *executor) cancelLoopRun(ctx context.Context, i *runInstance, reason string) error {
 	if err := e.Finalize(ctx, execution.FinalizeOpts{
 		Metadata: i.md,
 		Response: execution.FinalizeResponse{
@@ -247,7 +325,7 @@ func (e *executor) cancelLoopRun(ctx context.Context, i *runInstance) error {
 			FnSlug:      i.f.GetSlug(),
 			InputEvents: i.events,
 			Cancel:      true,
-			Reason:      "loop-ended",
+			Reason:      reason,
 		},
 	}); err != nil {
 		return fmt.Errorf("error finalizing run of an ended loop: %w", err)
@@ -357,16 +435,21 @@ func (e *executor) runFunction(ctx context.Context, runCtx execution.RunContext)
 // a return with end saves the return under loops.ReturnStepID in run state,
 // then deletes the instance in one compare and swap on the echoed version
 // and skips the commit.  an instance that is already gone counts as ended.
-// any other return enqueues the wake and the tick first and commits second.
-// both timers name the record by its OpenedBy.  an end does not delete the
-// timers of the instance, and the timer handler drops them when they run.
-// a timer that lands without its commit is harmless, since the timer
-// handler drops an input for an instance that is gone, and the SDK handler
-// receives a wake id its state does not know and ignores it.  an error
-// after the save or the commit retries the attempt, and loopRequest replays
-// the saved or committed return on the retry, so the SDK never sees the
-// same input twice.  a replay enqueues no timer.  a replayed end deletes
-// the record only when it is the one the run saved, by OpenedBy, since a
+// after the delete the instance is cleaned up and its expiry item is
+// dequeued.  any other return enqueues the wake and the tick, moves the
+// expiry item to the expiry of the commit, applies the unsubscribes and
+// subscriptions, and commits.  after the commit it removes the inbox events the run read.  a
+// crash before that remove gives the same events to the next run again.  a commit can
+// make the instance expire earlier than the time of the item.  both timers
+// name the record by its LoopID.  after an end the timer handler drops any
+// tick or wake still in the queue.  a timer that lands without its commit
+// is harmless.  the timer handler drops an input for an instance that is
+// gone, and the SDK handler ignores an unknown wake id.
+//
+// an error after the save or the commit retries the attempt, and loopRequest
+// replays the saved or committed return on the retry, so the SDK never sees
+// the same input twice.  a replay enqueues no timer.  a replayed end deletes
+// the record only when it is the one the run saved, by LoopID, since a
 // new trigger may have opened a fresh instance since.  a replayed commit
 // is answered by the store with the state the run already committed.
 func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
@@ -387,19 +470,27 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 	}
 	// a RunContext that is not the executor's own run instance has no
 	// request info.  the return is then handled as a first return, and the
-	// opener is read from the record below.
+	// loop id is read from the record below.
 	var info loopRequestInfo
 	if i, ok := runCtx.(*runInstance); ok {
 		info = i.loop
 	}
-	replay, openedBy, saved := info.replay, info.openedBy, info.saved
+	replay, loopID, saved := info.replay, info.loopID, info.saved
 
 	ret, err := gen.LoopReturn()
 	if err != nil {
 		return loopInvalid(fmt.Sprintf("invalid LoopReturn: %s", err))
 	}
-	if len(ret.Subscribe) > 0 || len(ret.Unsubscribe) > 0 {
-		return loopInvalid("subscriptions are not supported yet")
+	for _, name := range ret.Unsubscribe {
+		if name == "" {
+			return loopInvalid("loop unsubscribe has no id")
+		}
+	}
+	maxTTL := e.loopMaxSubscriptionTTL(ctx, domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID))
+	for _, sub := range ret.Subscribe {
+		if err := validateLoopSubscribe(ctx, sub, maxTTL); err != nil {
+			return err
+		}
 	}
 	if len(ret.State) > consts.MaxLoopStateSize {
 		return loopInvalid(fmt.Sprintf("loop state is %d bytes, the limit is %d bytes", len(ret.State), consts.MaxLoopStateSize))
@@ -428,8 +519,13 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 	id := loops.NewID(domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID), md.ID.FunctionID, in.Key)
 	output := ret.State
 	if !replay {
-		openedBy, err = e.loopOpenedBy(ctx, id, openedBy)
+		loopID, err = e.resolveLoopID(ctx, id, loopID)
 		if err != nil {
+			return err
+		}
+	}
+	if !replay && !ret.End {
+		if err := e.checkLoopSubscriptionCount(ctx, id.Tenant, loopID, ret.Subscribe, ret.Unsubscribe); err != nil {
 			return err
 		}
 	}
@@ -442,14 +538,15 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			}
 		} else {
 			if err := e.saveLoopReturn(ctx, md.ID, savedLoopReturn{
-				Return:   *ret,
-				OpenedBy: openedBy,
-				Counter:  ret.Version,
+				Return:  *ret,
+				LoopID:  loopID,
+				Counter: ret.Version,
 			}); err != nil {
 				return err
 			}
 			err := e.loops.End(ctx, loops.Snapshot{
 				ID:      id,
+				LoopID:  loopID,
 				Counter: ret.Version,
 			})
 			switch {
@@ -459,24 +556,27 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			case err != nil:
 				return fmt.Errorf("error ending loop instance: %w", err)
 			}
+			if err := e.cleanupEndedLoop(ctx, id, loopID); err != nil {
+				return err
+			}
 		}
 	} else {
 		if ret.Wake != nil && !replay {
-			if err := e.enqueueLoopWake(ctx, *md, id, openedBy, ret.Wake.ID, after); err != nil {
+			if err := e.enqueueLoopWake(ctx, *md, id, loopID, ret.Wake.ID, after); err != nil {
 				return fmt.Errorf("error enqueueing loop wake: %w", err)
 			}
 		}
 		if !replay {
-			if err := e.enqueueLoopTick(ctx, *md, fn, id, openedBy); err != nil {
+			if err := e.enqueueLoopTick(ctx, *md, fn, id, loopID); err != nil {
 				return fmt.Errorf("error enqueueing loop tick: %w", err)
 			}
 		}
 		commit := loops.Commit{
-			ID:       id,
-			RunID:    md.ID.RunID,
-			Counter:  ret.Version,
-			State:    ret.State,
-			OpenedBy: openedBy,
+			ID:      id,
+			RunID:   md.ID.RunID,
+			LoopID:  loopID,
+			Counter: ret.Version,
+			State:   ret.State,
 		}
 		// a wake gets one hour past its time, so a wake at the full TTL that
 		// the queue runs late still finds the instance.
@@ -485,6 +585,17 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			expiry = max(ttl, after+time.Hour)
 		}
 		commit.ExpiresAt = e.now().Add(expiry)
+		if !replay && loopID != (ulid.ULID{}) {
+			if err := e.moveLoopExpire(ctx, *md, id, loopID, commit.ExpiresAt); err != nil {
+				return fmt.Errorf("error moving loop expiry: %w", err)
+			}
+			if err := e.unsubscribeLoopInboxes(ctx, id.Tenant, loopID, ret.Unsubscribe); err != nil {
+				return err
+			}
+			if err := e.subscribeLoopInboxes(ctx, *md, id, loopID, ret.Subscribe); err != nil {
+				return err
+			}
+		}
 		snap, err := e.loops.Commit(ctx, commit)
 		switch {
 		case errors.Is(err, loops.ErrConflict):
@@ -493,6 +604,15 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			return fmt.Errorf("error committing loop state: %w", err)
 		}
 		output = snap.State
+		if !replay && loopID != (ulid.ULID{}) {
+			if err := e.removeLoopInboxReads(ctx, id.Tenant, loopID, ret.Read); err != nil {
+				e.log.Warn("error removing read events from loop inbox",
+					"error", err,
+					"run_id", md.ID.RunID,
+					"loop_id", loopID,
+				)
+			}
+		}
 	}
 
 	done := gen
@@ -511,7 +631,25 @@ func (e *executor) handleGeneratorLoopReturn(ctx context.Context, runCtx executi
 			}
 		}
 	}
+	e.deleteLoopInboxSnapshot(ctx, md.ID)
 	return e.handleGeneratorFunctionFinished(ctx, runCtx, done, edge)
+}
+
+// deleteLoopInboxSnapshot deletes the inbox snapshot of a loop run that is
+// finished.  no request of the run reads it again.  a retry after the delete
+// replays the return and does not call the SDK.  an error is logged, and the
+// snapshot expires after loops.InboxTTL.
+func (e *executor) deleteLoopInboxSnapshot(ctx context.Context, id sv2.ID) {
+	if e.loopInbox == nil {
+		return
+	}
+	tenant := domain.NewTenant(id.Tenant.AccountID, id.Tenant.EnvID)
+	if err := e.loopInbox.DeleteSnapshot(ctx, tenant, id.RunID); err != nil {
+		e.log.Error("error deleting loop inbox snapshot",
+			"error", err,
+			"run_id", id.RunID,
+		)
+	}
 }
 
 // loopIdleTTL returns the function's idle TTL, or the default when it has
@@ -525,24 +663,24 @@ func loopIdleTTL(fn inngest.Function) time.Duration {
 	return fn.Loop.IdleTTL
 }
 
-// loopOpenedBy returns the opener of the record a return is for.  a known
-// opener is returned as is.  a zero one, from a RunContext that is not the
+// resolveLoopID returns the loop id of the record a return is for.  a known
+// loop id is returned as is.  a zero one, from a RunContext that is not the
 // executor's own run instance, is read from the record.  the saved return
 // then names the record, so a replayed end can delete it, and the timers
 // name the record, so they are not dropped when they run.  a record that
 // is gone gives zero.
-func (e *executor) loopOpenedBy(ctx context.Context, id loops.ID, openedBy domain.RunID) (domain.RunID, error) {
-	if openedBy != (domain.RunID{}) {
-		return openedBy, nil
+func (e *executor) resolveLoopID(ctx context.Context, id loops.ID, loopID ulid.ULID) (ulid.ULID, error) {
+	if loopID != (ulid.ULID{}) {
+		return loopID, nil
 	}
 	snap, err := e.loops.Load(ctx, id)
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
-		return domain.RunID{}, nil
+		return ulid.ULID{}, nil
 	case err != nil:
-		return domain.RunID{}, fmt.Errorf("error loading loop instance for its opener: %w", err)
+		return ulid.ULID{}, fmt.Errorf("error loading loop instance for its loop id: %w", err)
 	}
-	return snap.OpenedBy, nil
+	return snap.LoopID, nil
 }
 
 // saveLoopReturn writes the return under loops.ReturnStepID in run state.
@@ -567,40 +705,303 @@ func (e *executor) saveLoopReturn(ctx context.Context, id sv2.ID, saved savedLoo
 // end never landed.  the record is read first.  a record that is gone, or
 // that a later trigger created, is left alone.  the saved counter is the
 // compare and swap, so a record that moved since fails the run without
-// retry like a first end.
+// retry like a first end.  a replayed end that does not conflict also cleans
+// up the instance of the saved loop id, since the first attempt can fail after
+// the delete and before the cleanup.
 func (e *executor) endLoopAgain(ctx context.Context, id loops.ID, saved savedLoopReturn) error {
-	if saved.OpenedBy == (domain.RunID{}) {
+	if saved.LoopID == (ulid.ULID{}) {
 		return nil
 	}
 	snap, err := e.loops.Load(ctx, id)
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
-		return nil
+		return e.cleanupEndedLoop(ctx, id, saved.LoopID)
 	case err != nil:
 		return fmt.Errorf("error loading loop instance to end it again: %w", err)
 	}
-	if snap.OpenedBy != saved.OpenedBy {
-		return nil
+	if snap.LoopID != saved.LoopID {
+		return e.cleanupEndedLoop(ctx, id, saved.LoopID)
 	}
 	err = e.loops.End(ctx, loops.Snapshot{
 		ID:      id,
+		LoopID:  saved.LoopID,
 		Counter: saved.Counter,
 	})
 	switch {
 	case errors.Is(err, loops.ErrNotFound):
-		return nil
 	case errors.Is(err, loops.ErrConflict):
 		return loopInvalid(fmt.Sprintf("loop state moved under the run, version %d is stale", saved.Counter))
 	case err != nil:
 		return fmt.Errorf("error ending loop instance again: %w", err)
 	}
+	return e.cleanupEndedLoop(ctx, id, saved.LoopID)
+}
+
+// noLoopIdempotency disables queue idempotency for loop timer and expiry
+// items so completed items do not block a later enqueue with the same job id.
+var noLoopIdempotency = time.Duration(0)
+
+// resolveLoopShard uses the system queue shard when kind is set.  a wake
+// uses the function's shard.
+func (e *executor) resolveLoopShard(ctx context.Context, id loops.ID, kind *string) (queue.Scope, queue.QueueShard, error) {
+	scope := queue.Scope{
+		IsSystem:   kind != nil,
+		AccountID:  id.Tenant.AccountID(),
+		EnvID:      id.Tenant.EnvID(),
+		FunctionID: id.FunctionID,
+	}
+	shard, err := e.shards.Resolve(ctx, scope, kind)
+	if err != nil {
+		return queue.Scope{}, nil, err
+	}
+	return scope, shard, nil
+}
+
+// cleanupEndedLoop cleans up the instance with loopID after a run ended it,
+// and then dequeues the expiry item of the instance.  a missing item is not
+// an error.  a leased item is dequeued too, and the queue then drops the
+// check again that the item returns.  a cleanup error leaves the item in the
+// queue, so the item cleans up the instance when no retry of the run does.
+func (e *executor) cleanupEndedLoop(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
+	if loopID == (ulid.ULID{}) {
+		return nil
+	}
+	if err := e.cleanupLoopInstance(ctx, id, loopID); err != nil {
+		return err
+	}
+	if e.shards == nil {
+		return nil
+	}
+	kind := queue.KindLoopExpire
+	_, shard, err := e.resolveLoopShard(ctx, id, &kind)
+	if err != nil {
+		return fmt.Errorf("error resolving shard for loop expiry: %w", err)
+	}
+	err = shard.DequeueByJobID(ctx, queue.HashID(ctx, loopExpireJobID(loopID)))
+	if err != nil && !errors.Is(err, queue.ErrQueueItemNotFound) {
+		return fmt.Errorf("error dequeueing loop expiry: %w", err)
+	}
 	return nil
 }
 
+// cleanupLoopInstance removes what the instance with loopID leaves behind.
+// it deletes every pause of loopID first, so events that arrive later match
+// nothing, then removes each inbox the subscription index names, then the
+// index.  each step deletes only data keyed by loopID, so a later instance of
+// the same key keeps its data and a second cleanup finds nothing to delete.
+func (e *executor) cleanupLoopInstance(ctx context.Context, id loops.ID, loopID ulid.ULID) error {
+	if loopID == (ulid.ULID{}) {
+		return nil
+	}
+	if e.pm != nil {
+		if err := e.pm.DeletePausesForRun(ctx, loopID, id.Tenant.EnvID()); err != nil {
+			return fmt.Errorf("error deleting loop inbox pauses: %w", err)
+		}
+	}
+	if e.loopInbox == nil {
+		return nil
+	}
+	subs, err := e.loopInbox.Subscriptions(ctx, id.Tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if err := e.removeLoopInbox(ctx, id.Tenant, loopID, sub); err != nil {
+			return err
+		}
+	}
+	if err := e.loopInbox.ClearSubscriptions(ctx, id.Tenant, loopID); err != nil {
+		return fmt.Errorf("error deleting loop subscriptions: %w", err)
+	}
+	return nil
+}
+
+// unsubscribeLoopInboxes removes the inboxes with the given names from the
+// instance with loopID.  a name that the subscription index does not have is
+// ignored, so a retry after a crash removes nothing twice.
+func (e *executor) unsubscribeLoopInboxes(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	if e.loopInbox == nil {
+		return queue.NeverRetryError(fmt.Errorf("executor has no loop inbox store"))
+	}
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if !slices.Contains(names, sub.Name) {
+			continue
+		}
+		if err := e.removeLoopInbox(ctx, tenant, loopID, sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeLoopInbox removes one inbox of the instance with loopID.  it deletes
+// the pause first, so events that arrive later match nothing, then the inbox
+// and its events, then the entry in the subscription index.  an unsubscribe
+// and the cleanup of the instance both use it.  a step that finds nothing to
+// delete is not an error, so a retry after a crash finishes the removal.  an
+// event that matched the pause before the delete can still create the inbox
+// again.  InboxTTL removes it, and a later subscribe to the same name reads
+// that event.
+func (e *executor) removeLoopInbox(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, sub loops.Subscription) error {
+	_, err := util.WithRetry(ctx, "loop.removeLoopInbox", func(ctx context.Context) (struct{}, error) {
+		if e.pm != nil && sub.Event != "" && sub.PauseID != uuid.Nil {
+			idx := pauses.Index{
+				WorkspaceID: tenant.EnvID(),
+				EventName:   sub.Event,
+			}
+			pause, err := e.pm.PauseByID(ctx, idx, sub.PauseID)
+			switch {
+			case errors.Is(err, state.ErrPauseNotFound), err == nil && pause == nil:
+			case err != nil:
+				return struct{}{}, fmt.Errorf("error loading loop inbox pause %q: %w", sub.Name, err)
+			default:
+				if err := e.pm.Delete(ctx, idx, *pause); err != nil {
+					return struct{}{}, fmt.Errorf("error deleting loop inbox pause %q: %w", sub.Name, err)
+				}
+				if e.exprAggregator != nil {
+					if err := e.exprAggregator.RemovePause(ctx, pause); err != nil {
+						e.log.Warn("error removing loop inbox pause from the aggregator", "error", err)
+					}
+				}
+			}
+		}
+		in := loops.Inbox{
+			Tenant: tenant,
+			LoopID: loopID,
+			Name:   sub.Name,
+		}
+		if err := e.loopInbox.Delete(ctx, in); err != nil {
+			return struct{}{}, fmt.Errorf("error deleting loop inbox %q: %w", sub.Name, err)
+		}
+		if err := e.loopInbox.RemoveSubscription(ctx, in); err != nil {
+			return struct{}{}, fmt.Errorf("error removing loop subscription %q: %w", sub.Name, err)
+		}
+		return struct{}{}, nil
+	}, util.NewRetryConf())
+	return err
+}
+
+// loopInboxPauseID returns the id of the pause that the run with runID writes
+// to fill the inbox of sub in the instance with loopID.  a retry of the run
+// gets the same id.  a subscribe in a later run gets a new id.  the pause store
+// keeps a deleted pause id for 15 minutes, and a pause that is written again
+// with that id in that time cannot be deleted later.
+func loopInboxPauseID(loopID ulid.ULID, runID ulid.ULID, sub loops.Subscription) uuid.UUID {
+	return inngest.DeterministicSha1UUID(loopID.String() + "\x00" + runID.String() + "\x00" + sub.Name + "\x00" + sub.Event + "\x00" + sub.If)
+}
+
+// expireLoopInstance deletes an expired record when its loop id, counter,
+// and expiry are still the ones in snap, then cleans up the instance and
+// dequeues its expiry item.  it returns false when a touch, a commit, or a
+// new open changed the record first, and that record is left alone.
+func (e *executor) expireLoopInstance(ctx context.Context, snap loops.Snapshot) (bool, error) {
+	err := e.loops.Expire(ctx, snap, e.now())
+	switch {
+	case errors.Is(err, loops.ErrNotFound):
+	case errors.Is(err, loops.ErrConflict):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("error expiring loop instance: %w", err)
+	}
+	if err := e.cleanupEndedLoop(ctx, snap.ID, snap.LoopID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// loopExpireMargin is how long after the expiry of a loop record its expiry
+// item runs.  the hosts that write the expiry and the host that runs the
+// item can have clocks that differ a little.
+const loopExpireMargin = time.Minute
+
+// loopExpireErrorDelay is how long an expiry item waits after an error
+// before it checks again.  the error does not use an attempt, because one
+// item checks for the whole life of its instance and the queue drops an item
+// with no attempts left.
+const loopExpireErrorDelay = 5 * time.Minute
+
+// errLoopNotExpired makes the queue run an expiry item again later.
+var errLoopNotExpired = errors.New("loop instance has not expired")
+
+// handleLoopExpire deletes a matching expired record and cleans up its
+// subscription data.  if the record is gone or has another LoopID, it cleans
+// up only the subscription data for the item's LoopID.  a matching record
+// with a future deadline requeues the item without using an attempt.
+func (e *executor) handleLoopExpire(ctx context.Context, item queue.Item) error {
+	payload, ok := item.Payload.(queue.PayloadLoop)
+	if !ok {
+		return queue.NeverRetryError(fmt.Errorf("unexpected loop expiry payload: %T", item.Payload))
+	}
+	if e.loops == nil {
+		return queue.NeverRetryError(ErrNoLoopStore)
+	}
+	id := loops.NewID(domain.NewTenant(item.Identifier.AccountID, item.Identifier.WorkspaceID), item.Identifier.WorkflowID, payload.Key)
+	at, err := e.checkLoopExpire(ctx, id, payload.LoopID)
+	if err != nil {
+		e.log.Warn("error checking loop expiry, checking again later",
+			"error", err,
+			"fn_id", item.Identifier.WorkflowID,
+			"loop_id", payload.LoopID,
+		)
+		retry := e.now().Add(loopExpireErrorDelay)
+		return queue.RetryAtError(queue.AlwaysRetryError(err), &retry)
+	}
+	if at == nil {
+		return nil
+	}
+	return queue.RetryAtError(queue.AlwaysRetryError(errLoopNotExpired), at)
+}
+
+// checkLoopExpire uses the stored deadline because a touch or commit can
+// move it after enqueue.  it returns the time to check again when the
+// matching record has a future deadline.
+func (e *executor) checkLoopExpire(ctx context.Context, id loops.ID, loopID ulid.ULID) (*time.Time, error) {
+	for range 2 {
+		snap, err := e.loops.Load(ctx, id)
+		switch {
+		case errors.Is(err, loops.ErrNotFound):
+			return nil, e.cleanupLoopInstance(ctx, id, loopID)
+		case err != nil:
+			return nil, fmt.Errorf("error loading loop instance to check its expiry: %w", err)
+		}
+		if snap.LoopID != loopID {
+			return nil, e.cleanupLoopInstance(ctx, id, loopID)
+		}
+		if snap.ExpiresAt.IsZero() {
+			return nil, nil
+		}
+		now := e.now()
+		if !snap.IsExpired(now) {
+			at := snap.ExpiresAt.Add(loopExpireMargin)
+			return &at, nil
+		}
+		// the record is deleted before the cleanup.  a cleanup that fails
+		// then runs again on the next check, which finds no record.
+		err = e.loops.Expire(ctx, snap, now)
+		switch {
+		case err == nil, errors.Is(err, loops.ErrNotFound):
+			return nil, e.cleanupLoopInstance(ctx, id, loopID)
+		case !errors.Is(err, loops.ErrConflict):
+			return nil, fmt.Errorf("error expiring loop instance: %w", err)
+		}
+		// a touch or a commit changed the record after the load.  the next
+		// pass reads it again.
+	}
+	at := e.now().Add(loopExpireMargin)
+	return &at, nil
+}
+
 // enqueueLoopWake puts one KindLoopWake item on the function's partition at
-// now plus after.  the job id is wake:<instance>:<opener>:<wake id>, so a
-// later return with the same wake id moves that item instead of adding one.
-// a new instance of the same key has another opener, so its wake does not
+// now plus after.  the job id is wake:<loop_id>:<wake id>, so a later
+// return with the same wake id moves that item instead of adding one.
+// a new instance of the same key has another loop id, so its wake does not
 // move the item of an ended instance.  the item has no run id, no
 // semaphore, no concurrency key, and no idempotency period, so a wake id
 // can be used again once its item ran.  an item that is leased right now is
@@ -608,28 +1009,22 @@ func (e *executor) endLoopAgain(ctx context.Context, id loops.ID, saved savedLoo
 // requeue happens before the commit, so a commit conflict after it leaves
 // the moved item at its new time.  the wake then runs at the time the
 // losing run asked for, and the SDK sees a wake id its state may not know.
-func (e *executor) enqueueLoopWake(ctx context.Context, md sv2.Metadata, id loops.ID, openedBy domain.RunID, wakeID string, after time.Duration) error {
+func (e *executor) enqueueLoopWake(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, wakeID string, after time.Duration) error {
 	if e.shards == nil {
 		return fmt.Errorf("executor has no shard registry")
 	}
-	jobID := loopTimerJobID(id, openedBy, loops.InputWake, wakeID)
+	jobID := loopTimerJobID(loopID, loops.InputWake, wakeID)
 	at := e.now().Add(after)
-	item := loopTimerItem(md, id, openedBy, jobID, queue.KindLoopWake, loops.InputWake, wakeID)
-	noIdempotency := time.Duration(0)
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopWake, loops.InputWake, wakeID)
 	opts := queue.EnqueueOpts{
-		IdempotencyPeriod: &noIdempotency,
+		IdempotencyPeriod: &noLoopIdempotency,
 	}
 	err := e.queue.Enqueue(ctx, item, at, opts)
 	if !errors.Is(err, queue.ErrQueueItemExists) {
 		return err
 	}
 
-	scope := queue.Scope{
-		AccountID:  md.ID.Tenant.AccountID,
-		EnvID:      md.ID.Tenant.EnvID,
-		FunctionID: md.ID.FunctionID,
-	}
-	shard, err := e.shards.Resolve(ctx, scope, nil)
+	scope, shard, err := e.resolveLoopShard(ctx, id, nil)
 	if err != nil {
 		return fmt.Errorf("error resolving shard for loop wake: %w", err)
 	}
@@ -648,20 +1043,19 @@ func (e *executor) enqueueLoopWake(ctx context.Context, md sv2.Metadata, id loop
 }
 
 // enqueueLoopTick puts one KindLoopTick item on the function's partition at
-// now plus the function's tick.  the job id is tick:<instance>:<opener>, so
-// a pending tick is kept and a second one is not added.  a pending tick of
-// an ended instance has another opener and does not stop the tick of a new
-// instance of the same key.  a function without a tick enqueues nothing.
-func (e *executor) enqueueLoopTick(ctx context.Context, md sv2.Metadata, fn inngest.Function, id loops.ID, openedBy domain.RunID) error {
+// now plus the function's tick.  the job id is tick:<loop_id>, so a pending
+// tick is kept and a second one is not added.  a pending tick of an ended
+// instance has another loop id and does not stop the tick of a new instance
+// of the same key.  a function without a tick enqueues nothing.
+func (e *executor) enqueueLoopTick(ctx context.Context, md sv2.Metadata, fn inngest.Function, id loops.ID, loopID ulid.ULID) error {
 	if fn.Loop == nil || fn.Loop.Tick <= 0 {
 		return nil
 	}
-	jobID := loopTimerJobID(id, openedBy, loops.InputTick, "")
+	jobID := loopTimerJobID(loopID, loops.InputTick, "")
 	at := e.now().Add(fn.Loop.Tick)
-	item := loopTimerItem(md, id, openedBy, jobID, queue.KindLoopTick, loops.InputTick, "")
-	noIdempotency := time.Duration(0)
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopTick, loops.InputTick, "")
 	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{
-		IdempotencyPeriod: &noIdempotency,
+		IdempotencyPeriod: &noLoopIdempotency,
 	})
 	if errors.Is(err, queue.ErrQueueItemExists) {
 		return nil
@@ -669,15 +1063,62 @@ func (e *executor) enqueueLoopTick(ctx context.Context, md sv2.Metadata, fn inng
 	return err
 }
 
-// loopTickOnFinalize enqueues the tick for a loop run that finishes as
-// failed or cancelled, so the instance keeps going.  a completed run
-// enqueued its tick in the LoopReturn handler.  the function and the loop
-// record are loaded here, since the run stores nothing about the loop beyond
-// its semaphore.  the tick names the record by its OpenedBy.  a record that
-// is gone gets no tick, and a tick or a wake run of an ended instance
+// enqueueLoopExpire puts the expiry item on a system queue so cleanup runs
+// when the function is paused.  an item that is already queued keeps its
+// time, and a finished item does not block a later enqueue.
+func (e *executor) enqueueLoopExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, expiresAt time.Time) error {
+	if loopID == (ulid.ULID{}) || expiresAt.IsZero() {
+		return nil
+	}
+	jobID := loopExpireJobID(loopID)
+	kind := queue.KindLoopExpire
+	item := loopTimerItem(md, id, loopID, jobID, kind, "", "")
+	item.QueueName = &kind
+	err := e.queue.Enqueue(ctx, item, expiresAt.Add(loopExpireMargin), queue.EnqueueOpts{
+		IdempotencyPeriod: &noLoopIdempotency,
+	})
+	if errors.Is(err, queue.ErrQueueItemExists) {
+		return nil
+	}
+	return err
+}
+
+// moveLoopExpire moves the expiry item of the instance with loopID to one
+// margin past expiresAt, and enqueues it when it is missing.  a leased item
+// is left as it is and queues itself again for the expiry it read.  when
+// that read came before a commit, the cleanup of an instance that then goes
+// idle runs up to consts.MaxFunctionTimeout late.
+func (e *executor) moveLoopExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, expiresAt time.Time) error {
+	if loopID == (ulid.ULID{}) || expiresAt.IsZero() {
+		return nil
+	}
+	if e.shards == nil {
+		return e.enqueueLoopExpire(ctx, md, id, loopID, expiresAt)
+	}
+	kind := queue.KindLoopExpire
+	_, shard, err := e.resolveLoopShard(ctx, id, &kind)
+	if err != nil {
+		return fmt.Errorf("error resolving shard for loop expiry: %w", err)
+	}
+	err = shard.RequeueByJobID(ctx, loopExpireJobID(loopID), expiresAt.Add(loopExpireMargin))
+	switch {
+	case errors.Is(err, queue.ErrQueueItemNotFound):
+		return e.enqueueLoopExpire(ctx, md, id, loopID, expiresAt)
+	case errors.Is(err, queue.ErrQueueItemAlreadyLeased):
+		return nil
+	}
+	return err
+}
+
+// finalizeFailedLoopRun deletes the inbox snapshot of a loop run that
+// finishes as failed or cancelled, and enqueues the tick so the instance
+// keeps going.  a completed run did both in the LoopReturn handler.  the
+// function and the loop record are loaded here, since the run stores
+// nothing about the loop beyond its semaphore.  the tick names the record
+// by its LoopID.  a record that is gone gets no tick, and a tick or a wake run of an ended instance
 // enqueues no tick for a new instance of the same key.  the run is already
 // final, so an error is logged and not returned.
-func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, status enums.StepStatus, events []json.RawMessage) {
+func (e *executor) finalizeFailedLoopRun(ctx context.Context, md sv2.Metadata, status enums.StepStatus, events []json.RawMessage) {
 	if status != enums.StepStatusFailed && status != enums.StepStatusCancelled {
 		return
 	}
@@ -697,7 +1138,11 @@ func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, stat
 		)
 		return
 	}
-	if ef == nil || ef.Function == nil || ef.Function.Loop == nil || ef.Function.Loop.Tick <= 0 {
+	if ef == nil || ef.Function == nil || ef.Function.Loop == nil {
+		return
+	}
+	e.deleteLoopInboxSnapshot(ctx, md.ID)
+	if ef.Function.Loop.Tick <= 0 {
 		return
 	}
 	fn := *ef.Function
@@ -721,10 +1166,13 @@ func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, stat
 		)
 		return
 	}
-	if in.Kind != loops.InputEvent && snap.OpenedBy != in.OpenedBy {
+	if snap.IsExpired(e.now()) {
 		return
 	}
-	if err := e.enqueueLoopTick(ctx, md, fn, id, snap.OpenedBy); err != nil {
+	if in.Kind != loops.InputEvent && snap.LoopID != in.LoopID {
+		return
+	}
+	if err := e.enqueueLoopTick(ctx, md, fn, id, snap.LoopID); err != nil {
 		e.log.Error("error enqueueing loop tick after a finished run",
 			"error", err,
 			"run_id", md.ID.RunID,
@@ -732,24 +1180,53 @@ func (e *executor) loopTickOnFinalize(ctx context.Context, md sv2.Metadata, stat
 	}
 }
 
-// loopTimerJobID returns the queue job id of the tick item or the wake
-// item of an instance.  the instance id is the same for every record of
-// one key, so the id also has the OpenedBy of the record.  without it the
-// timers of an ended instance and of a new instance of the same key are
-// one queue item.
-func loopTimerJobID(id loops.ID, openedBy domain.RunID, kind string, wakeID string) string {
-	if kind == loops.InputWake {
-		return fmt.Sprintf("wake:%s:%s:%s", id.InstanceID(), openedBy, wakeID)
+// loopTimerJobID returns the queue job id of the tick, wake, or inbox item
+// of an instance.  each lifecycle of a key has its own LoopID, so the items
+// of an ended instance and of a new instance of the same key are distinct
+// queue items.
+func loopTimerJobID(loopID ulid.ULID, kind string, inputID string) string {
+	switch kind {
+	case loops.InputWake:
+		return loopJobID("wake", loopID, inputID)
+	case loops.InputSubscription:
+		return loopJobID("inbox", loopID, inputID)
+	default:
+		return loopJobID("tick", loopID, "")
 	}
-	return fmt.Sprintf("tick:%s:%s", id.InstanceID(), openedBy)
 }
 
-// loopTimerItem builds the queue item for a tick or a wake.  the item has
-// the function, account, env, and app ids and no run id, no semaphore, and
-// no concurrency key.  the run is created when the item is handled.  the
-// payload has the OpenedBy of the record, which the handler compares with
-// the record in the store.
-func loopTimerItem(md sv2.Metadata, id loops.ID, openedBy domain.RunID, jobID string, kind string, input string, inputID string) queue.Item {
+// loopExpireJobID returns the queue job id of the expiry item of the
+// instance with loopID.  each record of a key has its own item.
+func loopExpireJobID(loopID ulid.ULID) string {
+	return loopJobID("expire", loopID, "")
+}
+
+func loopJobID(prefix string, loopID ulid.ULID, suffix string) string {
+	var id [ulid.EncodedSize]byte
+	_ = loopID.MarshalTextTo(id[:])
+
+	var b strings.Builder
+	n := len(prefix) + 1 + len(id)
+	if suffix != "" {
+		n += 1 + len(suffix)
+	}
+	b.Grow(n)
+	b.WriteString(prefix)
+	b.WriteByte(':')
+	b.Write(id[:])
+	if suffix != "" {
+		b.WriteByte(':')
+		b.WriteString(suffix)
+	}
+	return b.String()
+}
+
+// loopTimerItem builds the queue item for a tick, a wake, or an expiry.  the
+// item has the function, account, env, and app ids and no run id, no
+// semaphore, and no concurrency key.  a tick or a wake creates its run when
+// the item is handled.  the payload has the LoopID of the record, which
+// the handler compares with the record in the store.
+func loopTimerItem(md sv2.Metadata, id loops.ID, loopID ulid.ULID, jobID string, kind string, input string, inputID string) queue.Item {
 	maxAttempts := consts.MaxRetries + 1
 	return queue.Item{
 		JobID:       &jobID,
@@ -764,10 +1241,411 @@ func loopTimerItem(md sv2.Metadata, id loops.ID, openedBy domain.RunID, jobID st
 		Attempt:     0,
 		MaxAttempts: &maxAttempts,
 		Payload: queue.PayloadLoop{
-			Key:      id.Key,
-			Kind:     input,
-			ID:       inputID,
-			OpenedBy: openedBy,
+			Key:    id.Key,
+			Kind:   input,
+			ID:     inputID,
+			LoopID: loopID,
 		},
 	}
+}
+
+// loopInboxMeta returns how many events each inbox gives this run.  the first
+// request saves the ids of the unread events of each inbox in InboxStore, and
+// later requests and retries read them back.  the SDK fetches the events from
+// the inbox API, which returns only the saved ids.  an instance with no
+// subscriptions saves nothing and returns nil.
+func (e *executor) loopInboxMeta(ctx context.Context, i *runInstance, tenant domain.Tenant, loopID ulid.ULID) (map[string]driver.SDKLoopInbox, error) {
+	if e.loopInbox == nil {
+		return nil, nil
+	}
+	snap, err := e.loopInbox.LoadSnapshot(ctx, tenant, i.md.ID.RunID)
+	if err == nil {
+		return sdkLoopInboxes(snap.Inboxes), nil
+	}
+	if !errors.Is(err, loops.ErrSnapshotNotFound) {
+		return nil, fmt.Errorf("error loading loop inbox snapshot: %w", err)
+	}
+	// a run that already has completed steps and no snapshot had no
+	// subscriptions on its first request.  subscriptions only change on
+	// LoopReturn when the run ends, so later requests have none either.
+	if len(i.md.Stack) > 0 {
+		return nil, nil
+	}
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return nil, fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	if len(subs) == 0 {
+		return nil, nil
+	}
+	snap = loops.InboxSnapshot{
+		LoopID:  loopID,
+		Inboxes: make(map[string][]ulid.ULID, len(subs)),
+	}
+	for _, sub := range subs {
+		events, err := e.loopInbox.Peek(ctx, loops.Inbox{
+			Tenant: tenant,
+			LoopID: loopID,
+			Name:   sub.Name,
+		}, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error reading loop inbox %q: %w", sub.Name, err)
+		}
+		ids := make([]ulid.ULID, len(events))
+		for n, ev := range events {
+			ids[n] = ev.ID
+		}
+		snap.Inboxes[sub.Name] = ids
+	}
+	saved, err := e.loopInbox.SaveSnapshot(ctx, tenant, i.md.ID.RunID, snap)
+	if err != nil {
+		return nil, fmt.Errorf("error saving loop inbox snapshot: %w", err)
+	}
+	return sdkLoopInboxes(saved.Inboxes), nil
+}
+
+// sdkLoopInboxes returns the number of events each inbox gives the run, for
+// the loop block of the SDK request.
+func sdkLoopInboxes(inboxes map[string][]ulid.ULID) map[string]driver.SDKLoopInbox {
+	if len(inboxes) == 0 {
+		return nil
+	}
+	out := make(map[string]driver.SDKLoopInbox, len(inboxes))
+	for name, ids := range inboxes {
+		out[name] = driver.SDKLoopInbox{
+			Count: len(ids),
+		}
+	}
+	return out
+}
+
+// loopMaxSubscriptionTTL returns the longest ttl of the tenant's loop
+// subscriptions.
+func (e *executor) loopMaxSubscriptionTTL(ctx context.Context, tenant domain.Tenant) time.Duration {
+	var ttl time.Duration
+	if e.loopSubscriptionMaxTTL != nil {
+		ttl = e.loopSubscriptionMaxTTL(ctx, tenant)
+	}
+	if ttl <= 0 {
+		return loops.MaxSubscriptionTTL
+	}
+	return ttl
+}
+
+// validateLoopSubscribe checks one subscription of a LoopReturn.  a ttl must
+// be at least loops.MinSubscriptionTTL and no longer than maxTTL.
+func validateLoopSubscribe(ctx context.Context, sub state.LoopSubscribe, maxTTL time.Duration) error {
+	if sub.ID == "" {
+		return loopInvalid("loop subscription has no id")
+	}
+	if sub.Event == "" {
+		return loopInvalid(fmt.Sprintf("loop subscription %q has no event", sub.ID))
+	}
+	if sub.TTL != "" {
+		ttl, err := str2duration.ParseDuration(sub.TTL)
+		if err != nil || ttl <= 0 {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has an invalid ttl %q", sub.ID, sub.TTL))
+		}
+		if ttl < loops.MinSubscriptionTTL {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has a ttl of %s, the minimum is %s", sub.ID, ttl, loops.MinSubscriptionTTL))
+		}
+		if ttl > maxTTL {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has a ttl of %s, the limit is %s", sub.ID, ttl, maxTTL))
+		}
+	}
+	if sub.If != "" {
+		err := expressions.Validate(ctx, expressions.DefaultRestrictiveValidationPolicy(), sub.If)
+		if errors.Is(err, expressions.ErrCompileFailed) {
+			return loopInvalid(fmt.Sprintf("loop subscription %q has an invalid if expression: %s", sub.ID, err))
+		}
+	}
+	return nil
+}
+
+// checkLoopSubscriptionCount fails the run without retry when the new
+// subscriptions take the instance with loopID past consts.MaxLoopSubscriptions
+// inboxes.  the unsubscribes of the same return are applied before the
+// subscribes, so they are removed before the new ones are counted.  it reads
+// the subscription index and writes nothing.
+func (e *executor) checkLoopSubscriptionCount(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, subs []state.LoopSubscribe, unsubs []string) error {
+	if len(subs) == 0 || e.loopInbox == nil || loopID == (ulid.ULID{}) {
+		return nil
+	}
+	existing, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	inboxes := make(map[string]struct{}, len(existing)+len(subs))
+	for _, sub := range existing {
+		inboxes[sub.Name] = struct{}{}
+	}
+	for _, name := range unsubs {
+		delete(inboxes, name)
+	}
+	for _, sub := range subs {
+		inboxes[sub.ID] = struct{}{}
+	}
+	if len(inboxes) > consts.MaxLoopSubscriptions {
+		return loopInvalid(fmt.Sprintf("loop subscribes to %d inboxes, the limit is %d", len(inboxes), consts.MaxLoopSubscriptions))
+	}
+	return nil
+}
+
+// subscribeLoopInboxes adds each inbox to the subscription index of the
+// instance with loopID, then writes the pause that fills the inbox.  the
+// index comes first, so the cleanup of the instance finds every inbox a pause
+// can push to.  the pause belongs to the instance and not to the run, so the
+// cleanup deletes it with the other pauses of loopID.  a subscription that an
+// earlier run made with the same event and expression is left as it is.  one
+// with a different event or expression removes the old pause, inbox, and index
+// entry first so the new subscription replaces it.  a retry of the same run
+// writes the same entry and pause again, which changes nothing.  a
+// subscription with a ttl gets a pause that expires at the ttl and a
+// KindLoopSubscriptionExpire item that removes it then.  a subscription that
+// is left as it is keeps the expiry it was created with.
+func (e *executor) subscribeLoopInboxes(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, subs []state.LoopSubscribe) error {
+	if len(subs) == 0 {
+		return nil
+	}
+	if e.pm == nil || e.loopInbox == nil {
+		return queue.NeverRetryError(fmt.Errorf("executor has no pause manager or loop inbox store"))
+	}
+	existing, err := e.loopInbox.Subscriptions(ctx, id.Tenant, loopID)
+	if err != nil {
+		return fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	byName := make(map[string]loops.Subscription, len(existing)+len(subs))
+	for _, sub := range existing {
+		byName[sub.Name] = sub
+	}
+	now := e.now()
+	for _, sub := range subs {
+		next := loops.Subscription{
+			Name:  sub.ID,
+			Event: sub.Event,
+			If:    sub.If,
+		}
+		next.PauseID = loopInboxPauseID(loopID, md.ID.RunID, next)
+		// validateLoopSubscribe already checked the ttl.
+		var ttl time.Duration
+		if sub.TTL != "" {
+			ttl, _ = str2duration.ParseDuration(sub.TTL)
+		}
+		if prev, ok := byName[sub.ID]; ok {
+			same := prev.Event == next.Event && prev.If == next.If
+			if same && prev.PauseID != next.PauseID {
+				continue
+			}
+			if !same {
+				if err := e.removeLoopInbox(ctx, id.Tenant, loopID, prev); err != nil {
+					return err
+				}
+			}
+		}
+		in := loops.Inbox{
+			Tenant: id.Tenant,
+			LoopID: loopID,
+			Name:   sub.ID,
+		}
+		if err := e.loopInbox.AddSubscription(ctx, in, sub.Event, sub.If, next.PauseID); err != nil {
+			return fmt.Errorf("error adding loop subscription %q: %w", sub.ID, err)
+		}
+		byName[sub.ID] = next
+		pause := state.Pause{
+			ID:          next.PauseID,
+			WorkspaceID: md.ID.Tenant.EnvID,
+			Identifier: state.PauseIdentifier{
+				RunID:      loopID,
+				FunctionID: md.ID.FunctionID,
+				AccountID:  md.ID.Tenant.AccountID,
+			},
+			// the pause store needs an expiry.  the cleanup of the instance
+			// deletes the pause before then.
+			Expires: state.Time(now.Add(consts.MaxWaitForEventTimeout)),
+			Event:   &sub.Event,
+			Subscribe: &state.PauseSubscribe{
+				Inbox:   sub.ID,
+				LoopKey: id.Key,
+			},
+			CreatedAt: now,
+		}
+		if sub.If != "" {
+			pause.Expression = &sub.If
+		}
+		if ttl > 0 {
+			pause.Expires = state.Time(now.Add(ttl))
+		}
+		idx := pauses.Index{
+			WorkspaceID: md.ID.Tenant.EnvID,
+			EventName:   sub.Event,
+		}
+		_, err := util.WithRetry(ctx, "pause.subscribeLoopInboxes", func(ctx context.Context) (int, error) {
+			return e.pm.Write(ctx, idx, &pause)
+		}, util.NewRetryConf(util.WithRetryConfRetryableErrors(pauses.WritePauseRetryableError)))
+		if err != nil && !errors.Is(err, state.ErrPauseAlreadyExists) {
+			return fmt.Errorf("error writing loop inbox pause %q: %w", sub.ID, err)
+		}
+		if ttl > 0 {
+			if err := e.enqueueLoopSubscriptionExpire(ctx, md, id, loopID, sub.ID, next.PauseID, now.Add(ttl)); err != nil {
+				return fmt.Errorf("error enqueueing loop subscription expiry %q: %w", sub.ID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// enqueueLoopSubscriptionExpire puts the KindLoopSubscriptionExpire item of
+// one subscription on a system queue, to run at the subscription's ttl.  the
+// system queue runs the removal even when the account has no free
+// concurrency.  the job id contains the pause id, so each subscription of a
+// name has its own item and a retry of the same run keeps the item that is
+// queued.
+func (e *executor) enqueueLoopSubscriptionExpire(ctx context.Context, md sv2.Metadata, id loops.ID, loopID ulid.ULID, inboxID string, pauseID uuid.UUID, at time.Time) error {
+	jobID := loopJobID("expired", loopID, inboxID+":"+pauseID.String())
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopSubscriptionExpire, loops.InputExpired, inboxID)
+	payload := item.Payload.(queue.PayloadLoop)
+	payload.PauseID = pauseID
+	item.Payload = payload
+	kind := queue.KindLoopSubscriptionExpire
+	item.QueueName = &kind
+	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{
+		IdempotencyPeriod: &noLoopIdempotency,
+	})
+	if errors.Is(err, queue.ErrQueueItemExists) {
+		return nil
+	}
+	return err
+}
+
+// loopSubscriptionExists reports whether the instance with loopID has a
+// subscription named name.  an expired run checks it on its first request,
+// which runs after every earlier run of the key finished.
+func (e *executor) loopSubscriptionExists(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, name string) (bool, error) {
+	if e.loopInbox == nil {
+		return false, nil
+	}
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, loopID)
+	if err != nil {
+		return false, fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if sub.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// expireLoopSubscription removes the subscription of a
+// KindLoopSubscriptionExpire item the way inbox.End does, and reports whether
+// it removed one.  it removes nothing when the index has no subscription with
+// the item's name and pause id, which is the case after an unsubscribe, a
+// replace, or the cleanup of the instance.
+func (e *executor) expireLoopSubscription(ctx context.Context, item queue.Item) (bool, error) {
+	payload, ok := item.Payload.(queue.PayloadLoop)
+	if !ok {
+		return false, queue.NeverRetryError(fmt.Errorf("unexpected loop subscription expiry payload: %T", item.Payload))
+	}
+	if e.loopInbox == nil {
+		return false, queue.NeverRetryError(fmt.Errorf("executor has no loop inbox store"))
+	}
+	tenant := domain.NewTenant(item.Identifier.AccountID, item.Identifier.WorkspaceID)
+	subs, err := e.loopInbox.Subscriptions(ctx, tenant, payload.LoopID)
+	if err != nil {
+		return false, fmt.Errorf("error reading loop subscriptions: %w", err)
+	}
+	for _, sub := range subs {
+		if sub.Name != payload.ID || sub.PauseID != payload.PauseID {
+			continue
+		}
+		if err := e.removeLoopInbox(ctx, tenant, payload.LoopID, sub); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// removeLoopInboxReads removes the events with the ids the run read.  a
+// remove by id that runs twice removes nothing the second time, so a second
+// commit of the same run cannot remove events that arrived later.  a crash
+// before the remove leaves the events in the inbox, and the next run reads
+// them again.
+func (e *executor) removeLoopInboxReads(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID, read map[string][]ulid.ULID) error {
+	if e.loopInbox == nil {
+		return nil
+	}
+	for name, ids := range read {
+		in := loops.Inbox{
+			Tenant: tenant,
+			LoopID: loopID,
+			Name:   name,
+		}
+		if err := e.loopInbox.Remove(ctx, in, ids); err != nil {
+			return fmt.Errorf("error removing read events from loop inbox %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// pushLoopInbox adds an event that matched a loop inbox pause to the inbox,
+// then enqueues the item that starts a run to read it.  the loop record is
+// not read.  an event that arrives after the instance ended goes into an inbox
+// that nothing reads, and InboxTTL removes it.  a full inbox drops the event.
+func (e *executor) pushLoopInbox(ctx context.Context, evt event.TrackedEvent, arrival *inboxArrival) error {
+	if e.loopInbox == nil {
+		return nil
+	}
+	data, err := json.Marshal(evt.GetEvent().Map())
+	if err != nil {
+		return fmt.Errorf("error encoding loop inbox event: %w", err)
+	}
+	tenant := domain.NewTenant(arrival.id.Tenant.AccountID, arrival.id.Tenant.EnvID)
+	in := loops.Inbox{
+		Tenant: tenant,
+		LoopID: arrival.id.RunID,
+		Name:   arrival.inbox,
+	}
+	err = e.loopInbox.Push(ctx, in, loops.InboxEvent{
+		ID:    evt.GetInternalID(),
+		Event: data,
+	})
+	if errors.Is(err, loops.ErrInboxFull) {
+		e.log.Warn("loop inbox is full, dropping event",
+			"event_id", evt.GetInternalID(),
+			"loop_id", arrival.id.RunID,
+			"inbox", arrival.inbox,
+		)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("error pushing to loop inbox %q: %w", arrival.inbox, err)
+	}
+	id := loops.NewID(tenant, arrival.id.FunctionID, arrival.loopKey)
+	return e.enqueueLoopInbox(ctx, id, arrival.id.RunID, arrival.inbox)
+}
+
+// enqueueLoopInbox puts one KindLoopInbox item on the function's partition,
+// to run now.  the job id is inbox:<loop_id>:<inbox id>, so events that arrive
+// while the item waits share one run.  an event that arrives while the item is
+// leased adds no item, and the next tick or the next event reads it.
+func (e *executor) enqueueLoopInbox(ctx context.Context, id loops.ID, loopID ulid.ULID, inboxID string) error {
+	md := sv2.Metadata{
+		ID: sv2.ID{
+			FunctionID: id.FunctionID,
+			Tenant: sv2.Tenant{
+				AccountID: id.Tenant.AccountID(),
+				EnvID:     id.Tenant.EnvID(),
+			},
+		},
+	}
+	jobID := loopTimerJobID(loopID, loops.InputSubscription, inboxID)
+	item := loopTimerItem(md, id, loopID, jobID, queue.KindLoopInbox, loops.InputSubscription, inboxID)
+	err := e.queue.Enqueue(ctx, item, e.now(), queue.EnqueueOpts{
+		IdempotencyPeriod: &noLoopIdempotency,
+	})
+	if errors.Is(err, queue.ErrQueueItemExists) {
+		return nil
+	}
+	return err
 }

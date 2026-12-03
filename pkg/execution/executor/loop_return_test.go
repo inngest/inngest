@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/consts"
-	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
@@ -207,8 +206,9 @@ func (h *loopHarness) finishedResult(t *testing.T) string {
 	}
 }
 
-// loopTTL returns the time left on the kv entry of the loop record.  the
-// expiry is not in the snapshot, so a test reads it from the harness redis.
+// loopTTL returns the time left until the expiry of the loop record.  it
+// also checks that the kv entry of the record in the harness redis stays
+// loops.ExpiredTTL past that expiry.
 func (h *loopHarness) loopTTL(t *testing.T) time.Duration {
 	t.Helper()
 	id := h.loopID("user-1")
@@ -219,28 +219,31 @@ func (h *loopHarness) loopTTL(t *testing.T) time.Duration {
 		Key:       hex.EncodeToString(iid[:]),
 	}.String()
 	require.True(t, h.mr.Exists(key))
-	return h.mr.TTL(key)
+	snap, err := h.store.Load(h.ctx, id)
+	require.NoError(t, err)
+	left := time.Until(snap.ExpiresAt)
+	require.InDelta(t, left+loops.ExpiredTTL, h.mr.TTL(key), float64(10*time.Second))
+	return left
 }
 
 // loadTimer loads the tick item or the wake item of the harness key that
-// names the record openedBy opened.  kind is loops.InputTick or
-// loops.InputWake.
-func (h *loopHarness) loadTimer(t *testing.T, kind string, openedBy domain.RunID, wakeID string) (*queue.QueueItem, error) {
+// names the record with loopID.  kind is loops.InputTick or loops.InputWake.
+func (h *loopHarness) loadTimer(t *testing.T, kind string, loopID ulid.ULID, wakeID string) (*queue.QueueItem, error) {
 	t.Helper()
-	jobID := loopTimerJobID(h.loopID("user-1"), openedBy, kind, wakeID)
+	jobID := loopTimerJobID(loopID, kind, wakeID)
 	return h.shard.LoadQueueItem(h.ctx, queue.HashID(h.ctx, jobID))
 }
 
 // loadWake loads the wake item of the record the harness key has now.
 func (h *loopHarness) loadWake(t *testing.T, wakeID string) (*queue.QueueItem, error) {
 	t.Helper()
-	return h.loadTimer(t, loops.InputWake, h.opener(t), wakeID)
+	return h.loadTimer(t, loops.InputWake, h.instanceLoopID(t), wakeID)
 }
 
 // loadTick loads the tick item of the record the harness key has now.
 func (h *loopHarness) loadTick(t *testing.T) (*queue.QueueItem, error) {
 	t.Helper()
-	return h.loadTimer(t, loops.InputTick, h.opener(t), "")
+	return h.loadTimer(t, loops.InputTick, h.instanceLoopID(t), "")
 }
 
 // setTick gives the harness function a tick and reloads it.
@@ -420,7 +423,7 @@ func TestLoopReturnVersionMismatch(t *testing.T) {
 func TestLoopReturnEnd(t *testing.T) {
 	h := newLoopHarness(t)
 	h.openAndCommit(t)
-	opener := h.opener(t)
+	loopID := h.instanceLoopID(t)
 
 	d := &loopReturnDriver{
 		ops: []*state.GeneratorOpcode{
@@ -449,7 +452,7 @@ func TestLoopReturnEnd(t *testing.T) {
 	h.requireRunGone(t, id)
 	require.JSONEq(t, `{"done":true}`, h.finishedResult(t))
 
-	_, err = h.loadTimer(t, loops.InputWake, opener, "w1")
+	_, err = h.loadTimer(t, loops.InputWake, loopID, "w1")
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 }
 
@@ -478,10 +481,10 @@ func TestLoopReturnWake(t *testing.T) {
 	requireWithin(t, time.Now().Add(30*time.Second), item.AtMS, 5*time.Second)
 	require.Equal(t, queue.KindLoopWake, item.Data.Kind)
 	require.Equal(t, queue.PayloadLoop{
-		Key:      "user-1",
-		Kind:     loops.InputWake,
-		ID:       "w1",
-		OpenedBy: id.RunID,
+		Key:    "user-1",
+		Kind:   loops.InputWake,
+		ID:     "w1",
+		LoopID: h.instanceLoopID(t),
 	}, item.Data.Payload)
 	require.Equal(t, id.FunctionID, item.Data.Identifier.WorkflowID)
 	require.Equal(t, id.Tenant.AccountID, item.Data.Identifier.AccountID)
@@ -602,7 +605,7 @@ func TestLoopReturnRetryAfterEnd(t *testing.T) {
 	h := newLoopHarness(t)
 	h.setTick(t, time.Minute)
 	h.openAndCommit(t)
-	opener := h.opener(t)
+	loopID := h.instanceLoopID(t)
 	cs := &crashingStore{
 		Store:    h.store,
 		endFails: 1,
@@ -630,7 +633,7 @@ func TestLoopReturnRetryAfterEnd(t *testing.T) {
 	require.Contains(t, steps, loops.ReturnStepID)
 
 	// a new trigger opens a fresh instance before the retry.
-	_, err = h.store.Open(h.ctx, h.loopID("user-1"), ulid.Make())
+	_, err = h.store.Open(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
 
 	// the retry replays the saved return and never reaches the driver.
@@ -646,7 +649,7 @@ func TestLoopReturnRetryAfterEnd(t *testing.T) {
 	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(0), snap.Counter)
-	_, err = h.loadTimer(t, loops.InputTick, opener, "")
+	_, err = h.loadTimer(t, loops.InputTick, loopID, "")
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 	_, err = h.loadTick(t)
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
@@ -702,8 +705,7 @@ func TestLoopReturnRetryBeforeEnd(t *testing.T) {
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.store.End(h.ctx, snap))
-		reopener := ulid.Make()
-		_, err = h.store.Open(h.ctx, h.loopID("user-1"), reopener)
+		reopened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 
 		resp, err := h.retry(t, id, 0)
@@ -713,33 +715,32 @@ func TestLoopReturnRetryBeforeEnd(t *testing.T) {
 		require.JSONEq(t, `{"done":true}`, h.finishedResult(t))
 		fresh, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
-		require.Equal(t, reopener, fresh.OpenedBy)
+		require.Equal(t, reopened.LoopID, fresh.LoopID)
 		require.Equal(t, int64(0), fresh.Counter)
 	})
 }
 
-// TestLoopOpenedBy covers the opener an end saves when the handler has
+// TestResolveLoopID covers the loop id an end saves when the handler has
 // none from its run instance.
-func TestLoopOpenedBy(t *testing.T) {
+func TestResolveLoopID(t *testing.T) {
 	h := newLoopHarness(t)
 	id := h.loopID("user-1")
 
 	// a missing record gives zero.
-	got, err := h.e.loopOpenedBy(h.ctx, id, domain.RunID{})
+	got, err := h.e.resolveLoopID(h.ctx, id, ulid.ULID{})
 	require.NoError(t, err)
-	require.Equal(t, domain.RunID{}, got)
+	require.Equal(t, ulid.ULID{}, got)
 
-	// a zero opener is read from the record.
-	opener := ulid.Make()
-	_, err = h.store.Open(h.ctx, id, opener)
+	// a zero loop id is read from the record.
+	opened, err := h.store.Open(h.ctx, id)
 	require.NoError(t, err)
-	got, err = h.e.loopOpenedBy(h.ctx, id, domain.RunID{})
+	got, err = h.e.resolveLoopID(h.ctx, id, ulid.ULID{})
 	require.NoError(t, err)
-	require.Equal(t, opener, got)
+	require.Equal(t, opened.LoopID, got)
 
-	// a known opener is kept.
+	// a known loop id is kept.
 	known := ulid.Make()
-	got, err = h.e.loopOpenedBy(h.ctx, id, known)
+	got, err = h.e.resolveLoopID(h.ctx, id, known)
 	require.NoError(t, err)
 	require.Equal(t, known, got)
 }
@@ -896,7 +897,7 @@ func TestLoopReturnReopened(t *testing.T) {
 	first, resp, err := h.runLoop(t, wakeIn("30s", false), nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
-	require.Equal(t, first.RunID, h.opener(t))
+	firstLoopID := h.instanceLoopID(t)
 	oldTick, err := h.loadTick(t)
 	require.NoError(t, err)
 	oldWake, err := h.loadWake(t, "w1")
@@ -912,9 +913,9 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.Nil(t, resp.Err)
 	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
 	require.ErrorIs(t, err, loops.ErrNotFound)
-	_, err = h.loadTimer(t, loops.InputTick, first.RunID, "")
+	_, err = h.loadTimer(t, loops.InputTick, firstLoopID, "")
 	require.NoError(t, err)
-	_, err = h.loadTimer(t, loops.InputWake, first.RunID, "w1")
+	_, err = h.loadTimer(t, loops.InputWake, firstLoopID, "w1")
 	require.NoError(t, err)
 
 	// a new trigger opens the key again and asks for the same wake id.
@@ -922,16 +923,17 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.NotEqual(t, first.RunID, second.RunID)
-	require.Equal(t, second.RunID, h.opener(t))
+	secondLoopID := h.instanceLoopID(t)
+	require.NotEqual(t, firstLoopID, secondLoopID)
 
 	// the new instance has its own tick.  the old tick did not stop it.
 	newTick, err := h.loadTick(t)
 	require.NoError(t, err)
 	require.NotEqual(t, oldTick.ID, newTick.ID)
 	require.Equal(t, queue.PayloadLoop{
-		Key:      "user-1",
-		Kind:     loops.InputTick,
-		OpenedBy: second.RunID,
+		Key:    "user-1",
+		Kind:   loops.InputTick,
+		LoopID: secondLoopID,
 	}, newTick.Data.Payload)
 
 	// the new wake is a second item.  the old item is not moved and still
@@ -941,25 +943,25 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.NotEqual(t, oldWake.ID, newWake.ID)
 	requireWithin(t, time.Now().Add(5*time.Minute), newWake.AtMS, 5*time.Second)
 	require.Equal(t, queue.PayloadLoop{
-		Key:      "user-1",
-		Kind:     loops.InputWake,
-		ID:       "w1",
-		OpenedBy: second.RunID,
+		Key:    "user-1",
+		Kind:   loops.InputWake,
+		ID:     "w1",
+		LoopID: secondLoopID,
 	}, newWake.Data.Payload)
-	same, err := h.loadTimer(t, loops.InputWake, first.RunID, "w1")
+	same, err := h.loadTimer(t, loops.InputWake, firstLoopID, "w1")
 	require.NoError(t, err)
 	require.Equal(t, oldWake.AtMS, same.AtMS)
 	require.Equal(t, queue.PayloadLoop{
-		Key:      "user-1",
-		Kind:     loops.InputWake,
-		ID:       "w1",
-		OpenedBy: first.RunID,
+		Key:    "user-1",
+		Kind:   loops.InputWake,
+		ID:     "w1",
+		LoopID: firstLoopID,
 	}, same.Data.Payload)
 
 	// the old wake and the old tick start no run on the new instance.
 	for _, evt := range []event.Event{
-		loops.NewWakeEvent("user-1", "w1", first.RunID),
-		loops.NewTickEvent("user-1", first.RunID),
+		loops.NewWakeEvent("user-1", "w1", firstLoopID),
+		loops.NewTickEvent("user-1", firstLoopID),
 	} {
 		req, id := h.request(&evt)
 		_, _, err = h.e.Schedule(h.ctx, req)
@@ -985,7 +987,7 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.Equal(t, newTick.AtMS, kept.AtMS)
 	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
-	require.Equal(t, second.RunID, snap.OpenedBy)
+	require.Equal(t, secondLoopID, snap.LoopID)
 	require.Equal(t, int64(1), snap.Counter)
 	require.Equal(t, second.RunID, *snap.LastRunID)
 
@@ -1002,7 +1004,7 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.Equal(t, int64(1), d.seen.Version)
 	snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
 	require.NoError(t, err)
-	require.Equal(t, second.RunID, snap.OpenedBy)
+	require.Equal(t, secondLoopID, snap.LoopID)
 	require.Equal(t, int64(2), snap.Counter)
 }
 
@@ -1052,7 +1054,7 @@ func TestLoopReturnTick(t *testing.T) {
 	t.Run("a return without end enqueues the tick", func(t *testing.T) {
 		h := newLoopHarness(t)
 		h.setTick(t, time.Minute)
-		id, resp, err := h.runLoop(t, ret(), nil)
+		_, resp, err := h.runLoop(t, ret(), nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 
@@ -1061,9 +1063,9 @@ func TestLoopReturnTick(t *testing.T) {
 		requireWithin(t, time.Now().Add(time.Minute), item.AtMS, 5*time.Second)
 		require.Equal(t, queue.KindLoopTick, item.Data.Kind)
 		require.Equal(t, queue.PayloadLoop{
-			Key:      "user-1",
-			Kind:     loops.InputTick,
-			OpenedBy: id.RunID,
+			Key:    "user-1",
+			Kind:   loops.InputTick,
+			LoopID: h.instanceLoopID(t),
 		}, item.Data.Payload)
 		require.Equal(t, h.req.Function.ID, item.Data.Identifier.WorkflowID)
 		require.Equal(t, ulid.ULID{}, item.Data.Identifier.RunID)
@@ -1099,10 +1101,14 @@ func TestLoopReturnTick(t *testing.T) {
 				}),
 			},
 		}
-		id, resp, err := h.runLoop(t, d, nil)
+		h.open(t)
+		firstLoopID := h.instanceLoopID(t)
+		_, resp, err := h.runLoop(t, d, nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
-		_, err = h.loadTimer(t, loops.InputTick, id.RunID, "")
+		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
+		require.ErrorIs(t, err, loops.ErrNotFound)
+		_, err = h.loadTimer(t, loops.InputTick, firstLoopID, "")
 		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 	})
 
@@ -1123,6 +1129,7 @@ func TestLoopReturnTick(t *testing.T) {
 		h := newLoopHarness(t)
 		h.setTick(t, time.Minute)
 		_, id := h.open(t)
+		loopID := h.instanceLoopID(t)
 
 		require.NoError(t, h.e.Cancel(h.ctx, id, execution.CancelRequest{}))
 		h.requireRunGone(t, id)
@@ -1131,9 +1138,9 @@ func TestLoopReturnTick(t *testing.T) {
 		require.NoError(t, err)
 		requireWithin(t, time.Now().Add(time.Minute), item.AtMS, 5*time.Second)
 		require.Equal(t, queue.PayloadLoop{
-			Key:      "user-1",
-			Kind:     loops.InputTick,
-			OpenedBy: id.RunID,
+			Key:    "user-1",
+			Kind:   loops.InputTick,
+			LoopID: loopID,
 		}, item.Data.Payload)
 	})
 
@@ -1146,11 +1153,11 @@ func TestLoopReturnTick(t *testing.T) {
 
 		require.NoError(t, h.e.Cancel(h.ctx, id, execution.CancelRequest{}))
 		h.requireRunGone(t, id)
-		for _, opener := range []domain.RunID{
+		for _, loopID := range []ulid.ULID{
 			id.RunID,
 			{},
 		} {
-			_, err = h.loadTimer(t, loops.InputTick, opener, "")
+			_, err = h.loadTimer(t, loops.InputTick, loopID, "")
 			require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 		}
 	})
@@ -1159,7 +1166,7 @@ func TestLoopReturnTick(t *testing.T) {
 		h := newLoopHarness(t)
 		h.setTick(t, time.Minute)
 		h.openAndCommit(t)
-		opener := h.opener(t)
+		loopID := h.instanceLoopID(t)
 		d := ret()
 		h.e.driverv1 = map[string]driver.DriverV1{
 			d.Name(): d,
@@ -1173,19 +1180,18 @@ func TestLoopReturnTick(t *testing.T) {
 		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.store.End(h.ctx, snap))
-		reopener := ulid.Make()
-		_, err = h.store.Open(h.ctx, h.loopID("user-1"), reopener)
+		reopened, err := h.store.Open(h.ctx, h.loopID("user-1"))
 		require.NoError(t, err)
 
 		_, err = h.execute(t, id)
 		require.ErrorIs(t, err, state.ErrFunctionCancelled)
 		require.Equal(t, 0, d.calls)
 		h.requireRunGone(t, id)
-		for _, openedBy := range []domain.RunID{
-			opener,
-			reopener,
+		for _, lid := range []ulid.ULID{
+			loopID,
+			reopened.LoopID,
 		} {
-			_, err = h.loadTimer(t, loops.InputTick, openedBy, "")
+			_, err = h.loadTimer(t, loops.InputTick, lid, "")
 			require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 		}
 	})
@@ -1352,7 +1358,41 @@ func TestLoopReturnValidation(t *testing.T) {
 			want: "is not a loop",
 		},
 		{
-			name: "subscribe present",
+			name: "subscribe without an id",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								Event: "app/event",
+							},
+						},
+					}),
+				},
+			},
+			want: "loop subscription has no id",
+		},
+		{
+			name: "subscribe without an event",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID: "s1",
+							},
+						},
+					}),
+				},
+			},
+			want: "has no event",
+		},
+		{
+			name: "subscribe with an invalid ttl",
 			driver: &loopReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					loopReturnOp(t, state.LoopReturn{
@@ -1362,25 +1402,83 @@ func TestLoopReturnValidation(t *testing.T) {
 							{
 								ID:    "s1",
 								Event: "app/event",
+								TTL:   "-1h",
 							},
 						},
 					}),
 				},
 			},
-			want: "subscriptions are not supported yet",
+			want: "has an invalid ttl",
 		},
 		{
-			name: "unsubscribe present",
+			name: "subscribe with a ttl above the limit",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID:    "s1",
+								Event: "app/event",
+								TTL:   "31d",
+							},
+						},
+					}),
+				},
+			},
+			want: "has a ttl of 744h0m0s, the limit is 720h0m0s",
+		},
+		{
+			name: "subscribe with a ttl below the minimum",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID:    "s1",
+								Event: "app/event",
+								TTL:   "30s",
+							},
+						},
+					}),
+				},
+			},
+			want: "has a ttl of 30s, the minimum is 1m0s",
+		},
+		{
+			name: "subscribe with an invalid if",
+			driver: &loopReturnDriver{
+				ops: []*state.GeneratorOpcode{
+					loopReturnOp(t, state.LoopReturn{
+						State:   json.RawMessage(`{}`),
+						Version: 0,
+						Subscribe: []state.LoopSubscribe{
+							{
+								ID:    "s1",
+								Event: "app/event",
+								If:    "async.data.n >",
+							},
+						},
+					}),
+				},
+			},
+			want: "has an invalid if expression",
+		},
+		{
+			name: "unsubscribe without an id",
 			driver: &loopReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					loopReturnOp(t, state.LoopReturn{
 						State:       json.RawMessage(`{}`),
 						Version:     0,
-						Unsubscribe: []string{"s1"},
+						Unsubscribe: []string{""},
 					}),
 				},
 			},
-			want: "subscriptions are not supported yet",
+			want: "loop unsubscribe has no id",
 		},
 		{
 			name: "state over the cap",
