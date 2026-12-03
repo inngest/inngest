@@ -45,6 +45,11 @@ var (
 	// ErrInvalidTermBarrier is returned when a RecTermBarrier does not start
 	// a new term directly after the shard's last record.  See AppendTermBarrier.
 	ErrInvalidTermBarrier = errors.New("statestore/wal: invalid term barrier")
+	// ErrTruncateBelowCommitted is returned when AppendShardTruncate targets
+	// an LSN below the commit point persisted in wal.ckpt.  cold blocks and
+	// aux segments can hold state up to that point, so the truncate is not
+	// written and the shard needs a full catchup.
+	ErrTruncateBelowCommitted = errors.New("statestore/wal: truncate below persisted commit point")
 )
 
 // lockName is the sys.Locker lock that Open takes on its FileStore.
@@ -1789,6 +1794,9 @@ func (w *WAL) AppendShardReset(shardID uint32, term, newLSN, prefixHash uint64) 
 // any earlier WAL records for shardID with LSN > targetLSN while preserving
 // all earlier committed records <= targetLSN, resetting the shard's WAL tip to
 // (targetTerm, targetLSN, targetHash).
+//
+// it returns ErrTruncateBelowCommitted and writes nothing when targetLSN is
+// below the commit point persisted in wal.ckpt.
 func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetHash uint64) error {
 	targetCkpt := resetTargetCkpt(targetLSN)
 
@@ -1806,6 +1814,15 @@ func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetH
 	w.mu.RUnlock()
 	if stateErr != nil {
 		return stateErr
+	}
+
+	// persistedCommitted changes only under ckptMu, so the value cannot rise
+	// between this check and the append.
+	w.commitMu.RLock()
+	persisted := w.persistedCommitted[shardID]
+	w.commitMu.RUnlock()
+	if targetLSN < persisted {
+		return fmt.Errorf("%w: shard %d truncate lsn %d, persisted commit %d", ErrTruncateBelowCommitted, shardID, targetLSN, persisted)
 	}
 
 	// Durably persist RecShardTruncate FIRST so a crash or I/O failure before

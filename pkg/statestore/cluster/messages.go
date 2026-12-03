@@ -26,12 +26,19 @@ const (
 	MsgCatchupAuxChunkResp   uint8 = 12
 	MsgCatchupDoneReq        uint8 = 13
 	MsgCatchupDoneResp       uint8 = 14
-	MsgTransferPrimaryReq    uint8 = 15
-	MsgTransferPrimaryResp   uint8 = 16
-	MsgIdemTombstoneReq      uint8 = 17
-	MsgIdemTombstoneResp     uint8 = 18
-	MsgPrimaryShrinkReq      uint8 = 19
-	MsgPrimaryShrinkResp     uint8 = 20
+	// a node on a binary older than table protocol 2 sends
+	// MsgTransferPrepareReq.  this binary refuses it in the old layout.
+	MsgTransferPrepareReq  uint8 = 15
+	MsgTransferPrepareResp uint8 = 16
+	MsgIdemTombstoneReq    uint8 = 17
+	MsgIdemTombstoneResp   uint8 = 18
+	MsgPrimaryShrinkReq    uint8 = 19
+	MsgPrimaryShrinkResp   uint8 = 20
+	// a node on a binary older than table protocol 2 answers
+	// MsgTransferPrimaryReq with an unsupported message error.  the transfer
+	// then fails and changes nothing.
+	MsgTransferPrimaryReq  uint8 = 21
+	MsgTransferPrimaryResp uint8 = 22
 
 	// State Store Client RPCs (32..63).
 	MsgCreateRun          uint8 = 32
@@ -337,6 +344,41 @@ type TransferPrimaryRespMsg struct {
 	ShardID uint32
 	OK      bool
 	Err     WireError
+}
+
+// TransferPrepareReqMsg is the transfer request that a node on a binary
+// older than table protocol 2 sends to a primary.  this binary refuses it,
+// and the primary keeps serving.
+type TransferPrepareReqMsg struct {
+	ShardID      uint32
+	Epoch        uint64
+	ExpectedTerm uint64
+	TargetNodeID string
+	Abort        bool
+}
+
+// TransferPrepareRespMsg is the answer to TransferPrepareReqMsg, in the
+// layout that the older node decodes.
+type TransferPrepareRespMsg struct {
+	ShardID      uint32
+	OK           bool
+	Term         uint64
+	Epoch        uint64
+	BootID       string
+	CommittedLSN uint64
+	PrefixHash   uint64
+	ErrMsg       string
+}
+
+// peerDecodesLiveCommit reports whether the row of nodeID in tbl advertises
+// table protocol 2 or higher.  a binary older than that refuses a
+// CatchupLiveBatchMsg that carries LeaderCommittedLSN, and its catchup stops.
+func peerDecodesLiveCommit(tbl *Table, nodeID string) bool {
+	if tbl == nil {
+		return false
+	}
+	row, ok := tbl.Nodes[nodeID]
+	return ok && row.Protocols[protocolKeyTable] >= 2
 }
 
 // PrimaryShrinkReqMsg asks the live shard primary to propose CmdShrinkInSync

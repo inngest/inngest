@@ -31,6 +31,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 		seeds = seeds[:2]
 	}
 	nodeNames := []string{"n1", "n2", "n3"}
+	faultHits := &faultCounter{}
 
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
@@ -53,24 +54,24 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				partitionable: true,
 			})
 
+			// runOp drives the sim clock until fn returns.  it fails after 60s of
+			// sim time, not after a wall-clock deadline.
 			runOp := func(fn func() error) error {
 				errCh := make(chan error, 1)
 				go func() {
 					errCh <- fn()
 				}()
-				deadline := time.Now().Add(10 * time.Second)
-				for {
+				var opErr error
+				waitUntilSim(t, gc.clk, 60*time.Second, fmt.Sprintf("seed %d: client op returns", seed), func() bool {
 					select {
-					case err := <-errCh:
-						return err
+					case opErr = <-errCh:
+						return true
 					default:
-						if time.Now().After(deadline) {
-							t.Fatalf("seed %d: client op timed out", seed)
-						}
 						gc.advanceClock(2 * time.Millisecond)
-						time.Sleep(100 * time.Microsecond)
+						return false
 					}
-				}
+				})
+				return opErr
 			}
 
 			isolate := func(nodeID string) {
@@ -96,7 +97,8 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 
 			waitShardHealthy := func(sid uint32, minISR int, desc string) cluster.ShardRow {
 				var out cluster.ShardRow
-				deadline := time.Now().Add(12 * time.Second)
+				simStart := gc.clk.MonoNow()
+				wallLimit := time.Now().Add(simWaitWallLimit)
 				for {
 					gc.advanceClock(5 * time.Millisecond)
 					gc.sendAllReports(ctx)
@@ -110,7 +112,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 							}
 						}
 					}
-					if time.Now().After(deadline) {
+					if gc.clk.MonoNow()-simStart >= 60*time.Second || time.Now().After(wallLimit) {
 						var diag string
 						diag += fmt.Sprintf("shard %d=%+v", sid, sr)
 						for _, nid := range nodeNames {
@@ -293,7 +295,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 					if err == nil {
 						bgAckedTotal.Add(1)
 					}
-					time.Sleep(time.Millisecond)
+					sleepSim(gc.clk, time.Millisecond, stopBG)
 				}
 			}()
 			go func() {
@@ -305,7 +307,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 					default:
 					}
 					readRegLinearizable()
-					time.Sleep(time.Millisecond)
+					sleepSim(gc.clk, time.Millisecond, stopBG)
 				}
 			}()
 
@@ -388,9 +390,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			require.NoError(t, runOp(writeRegVersion))
 
 			// Verify deposed partitioned primary rejects stale reads.
-			_, staleErr := gc.nodes[oldPrim].Replica(runSID).CheckPrimaryRead(), error(nil)
-			_ = staleErr
-			require.Error(t, gc.nodes[oldPrim].Replica(runSID).CheckPrimaryRead(), "partitioned deposed primary must reject reads")
+			require.ErrorIs(t, gc.nodes[oldPrim].Replica(runSID).CheckPrimaryRead(), cluster.ErrNotPrimary, "partitioned deposed primary must reject reads")
 
 			reconnect(oldPrim)
 			sr = waitShardHealthy(runSID, 3, "post-heal RF=3 healthy")
@@ -414,6 +414,197 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			sr = waitShardHealthy(runSID, 3, "post-restart RF=3 healthy")
 			waitShardHealthy(idemSID, 3, "post-restart idem RF=3 healthy")
 
+			// stageWrite writes one run straight to node's engine.  the caller
+			// waits for the result with runOp, and an acknowledged run joins
+			// the ledger.
+			stageWrite := func(node, prefix string) (chan error, func()) {
+				s := seq.Add(1)
+				id := gateRunID(uint64(gc.clk.NowMS()), s)
+				key := fmt.Sprintf("buggify-%d-%s-%d", seed, prefix, s)
+				done := make(chan error, 1)
+				go func() {
+					wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					defer cancel()
+					_, err := gc.nodes[node].Engine(runSID).Create(wCtx, gateCreateState(id, key, 64))
+					done <- err
+				}()
+				record := func() {
+					if runOp(func() error { return <-done }) == nil {
+						stateMu.Lock()
+						ackedRuns = append(ackedRuns, ackedRun{
+							id:      id,
+							idemKey: key,
+							steps:   map[string]string{},
+						})
+						stateMu.Unlock()
+					}
+				}
+				return done, record
+			}
+			// waitStaged waits until node stages a WAL record above before and
+			// returns the staged LSN.
+			waitStaged := func(node string, before uint64) uint64 {
+				eng := gc.nodes[node].Engine(runSID)
+				var staged uint64
+				waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: a write is staged on %s", seed, node), func() bool {
+					_, _, staged, _ = eng.WALState()
+					return staged > before
+				})
+				return staged
+			}
+			stagedLSN := func(node string) uint64 {
+				_, _, staged, _ := gc.nodes[node].Engine(runSID).WALState()
+				return staged
+			}
+			moveIdemPrimaryOff := func(node, to string) {
+				if idemNow, _ := gc.coord.Table().Shard(idemSID); idemNow.Primary == node {
+					require.NoError(t, runOp(func() error {
+						return gc.client.TransferPrimary(ctx, idemSID, to)
+					}))
+					waitShardHealthy(idemSID, 3, "idem shard moved off the faulted primary")
+				}
+			}
+
+			// phase 6 is a transfer that the table rejects.  a staged write keeps
+			// the transfer in FlushPeers, and the target leaves the in-sync set
+			// before the transfer proposes.
+			xferPrim := sr.Primary
+			var xferFollowers []string
+			for _, nid := range sr.InSync {
+				if nid != xferPrim {
+					xferFollowers = append(xferFollowers, nid)
+				}
+			}
+			slices.Sort(xferFollowers)
+			rejIdx := rng.IntN(len(xferFollowers))
+			rejTarget, rejOther := xferFollowers[rejIdx], xferFollowers[1-rejIdx]
+			gc.mt.Partition(gc.nodeSpecs[xferPrim].Addr, gc.nodeSpecs[rejTarget].Addr)
+			rejBefore := stagedLSN(xferPrim)
+			_, recordRejStaged := stageWrite(xferPrim, "rej-staged")
+			rejLSN := waitStaged(xferPrim, rejBefore)
+			// the other follower holds the staged record, so the replicator
+			// has it and FlushPeers waits for the target.
+			waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: the other follower holds the staged record", seed), func() bool {
+				return gc.nodes[rejOther].Engine(runSID).DurableLSN() >= rejLSN
+			})
+			xferDone := make(chan error, 1)
+			go func() {
+				xferDone <- gc.nodes[xferPrim].Replica(runSID).ExecuteTransferPrimary(ctx, rejTarget, sr.Term)
+			}()
+			waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: the transfer prepares", seed), func() bool {
+				return gc.nodes[xferPrim].Replica(runSID).HasPlannedTransfer(sr.Term) || len(xferDone) > 0
+			})
+			if curRow, _ := gc.coord.Table().Shard(runSID); len(xferDone) == 0 && slices.Contains(curRow.InSync, rejTarget) {
+				_, err := gc.coord.Propose(ctx, cluster.Command{
+					Type:          cluster.CmdShrinkInSync,
+					ShardID:       runSID,
+					ExpectedEpoch: curRow.Epoch,
+					ExpectedTerm:  curRow.Term,
+					NodeID:        rejTarget,
+					Force:         true,
+				})
+				require.NoError(t, err)
+			}
+			gc.mt.Heal(gc.nodeSpecs[xferPrim].Addr, gc.nodeSpecs[rejTarget].Addr)
+			if xferErr := runOp(func() error { return <-xferDone }); errors.Is(xferErr, cluster.ErrInvalidCommand) {
+				faultHits.Add("transfer rejected by the table")
+			} else {
+				t.Logf("seed %d: transfer was not rejected by the table: %v", seed, xferErr)
+			}
+			recordRejStaged()
+			sr = waitShardHealthy(runSID, 3, "post-rejected-transfer RF=3 healthy")
+
+			// divergentFollower leaves follower f with a staged record that g
+			// does not have, cuts the primary, and force-elects g.  with
+			// restart, f power-loses and restarts with that uncommitted
+			// suffix before g truncates it.  without restart, f is elected
+			// again while g's barrier makes f truncate.  a step whose
+			// precondition does not hold skips the rest of the fault.
+			divergentFollower := func(restart bool) {
+				row := waitShardHealthy(runSID, 3, "pre-divergence healthy")
+				p := row.Primary
+				var fols []string
+				for _, nid := range row.InSync {
+					if nid != p {
+						fols = append(fols, nid)
+					}
+				}
+				slices.Sort(fols)
+				fi := rng.IntN(2)
+				f, g := fols[fi], fols[1-fi]
+				moveIdemPrimaryOff(p, g)
+				row = waitShardHealthy(runSID, 3, "pre-divergence healthy after idem move")
+				if row.Primary != p {
+					t.Logf("seed %d: primary moved before the divergence fault", seed)
+					return
+				}
+				gc.mt.Partition(gc.nodeSpecs[p].Addr, gc.nodeSpecs[g].Addr)
+				divBefore := stagedLSN(p)
+				_, recordStaged := stageWrite(p, "diverge-staged")
+				divLSN := waitStaged(p, divBefore)
+				fEng := gc.nodes[f].Engine(runSID)
+				waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: f holds the staged record", seed), func() bool {
+					return fEng.DurableLSN() >= divLSN
+				})
+				isolate(p)
+				if restart {
+					gc.crashNode(f, sim.PowerLossDropAll)
+				}
+				electWith := func(cand, other string) (cluster.ShardRow, bool) {
+					cur, _ := gc.coord.Table().Shard(runSID)
+					if !slices.Contains(cur.InSync, cand) || !slices.Contains(cur.InSync, other) {
+						t.Logf("seed %d: %s or %s left the in-sync set %v", seed, cand, other, cur.InSync)
+						return cur, false
+					}
+					_, err := gc.coord.Propose(ctx, cluster.Command{
+						Type:            cluster.CmdElectPrimary,
+						ShardID:         runSID,
+						ExpectedEpoch:   cur.Epoch,
+						ExpectedTerm:    cur.Term,
+						NodeID:          cand,
+						CandidateBootID: gc.coord.Table().Nodes[cand].BootID,
+						CandidateTerm:   cur.Term,
+						NewInSync:       []string{cand, other},
+						Force:           true,
+					})
+					if err != nil {
+						t.Logf("seed %d: force elect %s: %v", seed, cand, err)
+						return cur, false
+					}
+					return cur, true
+				}
+				cur, electedG := electWith(g, f)
+				switch {
+				case restart:
+					bootSeq[f]++
+					gc.clk.Advance(10 * time.Millisecond)
+					gc.restartNode(f, fmt.Sprintf("%s-boot-%d", f, bootSeq[f]))
+					if electedG {
+						faultHits.Add("restart with an uncommitted suffix")
+					}
+				case electedG:
+					// elect f again once g has started its promotion, so g's
+					// barrier and f's promotion meet on f.
+					gRep := gc.nodes[g].Replica(runSID)
+					deadline := time.Now().Add(20 * time.Second)
+					for gRep.CurrentTerm() <= cur.Term && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+					if _, electedF := electWith(f, g); electedF {
+						faultHits.Add("truncation overlapping a promotion")
+					}
+				}
+				reconnect(p)
+				recordStaged()
+				waitShardHealthy(runSID, 3, "post-divergence RF=3 healthy")
+				waitShardHealthy(idemSID, 3, "post-divergence idem RF=3 healthy")
+			}
+
+			// in phase 7 a truncation on f overlaps the promotion of f.
+			divergentFollower(false)
+			// in phase 8 f restarts with an uncommitted suffix and then truncates it.
+			divergentFollower(true)
+
 			// Stop background traffic cleanly and drain.
 			close(stopBG)
 			bgDone := make(chan struct{})
@@ -421,7 +612,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				bgWG.Wait()
 				close(bgDone)
 			}()
-			waitUntil(t, 10*time.Second, "background writers/readers stop cleanly", func() bool {
+			waitUntilSim(t, gc.clk, 60*time.Second, "background writers/readers stop cleanly", func() bool {
 				select {
 				case <-bgDone:
 					return true
@@ -436,6 +627,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				t.Fatalf("seed %d linearizability violation: %v", seed, v)
 			}
 			require.Greater(t, bgAckedTotal.Load(), int32(0), "expected concurrent background ops to succeed under buggify")
+			require.Greater(t, regLastSeenVer.Load(), uint64(0), "seed %d: no register read succeeded, so the stale-read check never ran", seed)
 
 			stateMu.Lock()
 			require.True(t, sawTransfer, "seed %d must exercise CmdTransferPrimary", seed)
@@ -447,7 +639,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 
 			// Wait for all 3 replicas to leave ModeCatchup, reconcile the final
 			// RF=3 table so every follower unfences cleanly, and flush all peers.
-			waitUntil(t, 5*time.Second, fmt.Sprintf("seed %d: all replicas converged and unfenced", seed), func() bool {
+			waitUntilSim(t, gc.clk, 50*time.Second, fmt.Sprintf("seed %d: all replicas converged and unfenced", seed), func() bool {
 				gc.advanceClock(20 * time.Millisecond)
 				finalTbl := gc.coord.Table()
 				for _, nid := range nodeNames {
@@ -503,6 +695,24 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				_, err := gc.client.RefreshTable(ctx)
 				return err
 			}))
+
+			// a client read after quiescence returns every acknowledged register
+			// version.
+			require.NoError(t, runOp(func() error {
+				opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				steps, err := gc.client.LoadSteps(opCtx, regID)
+				if err != nil {
+					return err
+				}
+				for key, want := range allRuns[0].steps {
+					got, ok := steps[key]
+					if !ok || string(got) != want {
+						return fmt.Errorf("seed %d: register step %s = %q, want %q", seed, key, got, want)
+					}
+				}
+				return nil
+			}))
 			for _, ar := range allRuns {
 				dupID := gateRunID(uint64(gc.clk.NowMS()), seq.Add(1))
 				var gotSt statev2.State
@@ -520,4 +730,35 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			}
 		})
 	}
+	// each fault kind must happen in at least one seed, or the gate does not
+	// test it.
+	t.Logf("fault kinds hit: %v", faultHits.hits)
+	for _, kind := range []string{
+		"transfer rejected by the table",
+		"truncation overlapping a promotion",
+		"restart with an uncommitted suffix",
+	} {
+		require.Positive(t, faultHits.Get(kind), "no seed produced the fault %q", kind)
+	}
+}
+
+// faultCounter counts how often each fault kind of a chaos gate happened.
+type faultCounter struct {
+	mu   sync.Mutex
+	hits map[string]int
+}
+
+func (c *faultCounter) Add(kind string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hits == nil {
+		c.hits = make(map[string]int)
+	}
+	c.hits[kind]++
+}
+
+func (c *faultCounter) Get(kind string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits[kind]
 }

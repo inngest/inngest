@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"time"
@@ -1626,8 +1627,11 @@ func (e *Engine) recordFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, lsn 
 	}
 }
 
-func (e *Engine) recordInFlightLSNLocked(rc *replayCtx, sp *indexSprig, slot uint32, lsn uint64) {
-	if rc != nil || lsn == 0 {
+// recordInFlightLSNLocked raises the slot's InFlightLSN to lsn.  WAL replay
+// and follower apply set it too.  after a restart, a read of a run with a
+// replayed record above the commit point then waits until that record commits.
+func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, lsn uint64) {
+	if lsn == 0 {
 		return
 	}
 	sm := &sp.syncMeta[slot]
@@ -1716,9 +1720,16 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 					if lsn := sp.syncMeta[slot].FirstUnflushedLSN; lsn > 0 && lsn < minLSN {
 						minLSN = lsn
 					}
-				} else if ent.TierState == TierTombstone && sp.syncMeta[slot].ColdTargetBlock == coldTombPending {
-					if lsn := sp.syncMeta[slot].DeleteLSN; lsn > 0 && lsn < minLSN {
-						minLSN = lsn
+				} else if ent.TierState == TierTombstone {
+					sm := &sp.syncMeta[slot]
+					if sm.ColdTargetBlock == coldTombPending && sm.DeleteLSN > 0 && sm.DeleteLSN < minLSN {
+						minLSN = sm.DeleteLSN
+					}
+					// a truncate can still remove a Delete record above
+					// snapshotLSN.  the WAL from FirstUnflushedLSN then
+					// rebuilds the run's committed hot state.
+					if sm.DeleteLSN > snapshotLSN && sm.FirstUnflushedLSN > 0 && sm.FirstUnflushedLSN < minLSN {
+						minLSN = sm.FirstUnflushedLSN
 					}
 				}
 			}
@@ -1965,6 +1976,10 @@ func (e *Engine) FlushWAL() error {
 func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if e.snapshotInstalling.Load() || e.fenced.Load() {
 		return 0, nil
+	}
+	// a replayed release keeps its record pinned until it is applied.
+	if err := e.applyCommittedClaimReleases(); err != nil {
+		return 0, err
 	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
@@ -2284,6 +2299,24 @@ func (e *Engine) recoverFromDisk() error {
 		coldFlushedLSN, coldRecoveredTombGen, coldIdems, err = e.recoverFromCold()
 		if err != nil {
 			return fmt.Errorf("engine: cold recovery: %w", err)
+		}
+	}
+	// with commit tracking a cold block contains only records that were in
+	// the WAL, so cold blocks with no WAL state for the shard mean the WAL was
+	// lost.  a FileStore cannot move the cold and aux directories, so the
+	// install marker path deletes them and the replica needs a full catchup.
+	if flsn := e.coldMaxFlushedLSN.Load(); flsn > 0 && e.wal != nil && e.commitTrackingEnabled.Load() {
+		if _, ok := e.wal.ShardState(e.shardID); !ok {
+			slog.Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
+				"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", 0, "cold_blocks", e.cold.Stats().AllocatedColdBlocks)
+			if err := e.writeInstallMarker(); err != nil {
+				return err
+			}
+			if err := e.resetInMemoryStateAllLocked(); err != nil {
+				return err
+			}
+			e.coldMaxFlushedLSN.Store(0)
+			return e.recoverFromDisk()
 		}
 	}
 	var deletedInWAL map[ulid.ULID]struct{}

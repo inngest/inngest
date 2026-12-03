@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -103,6 +103,7 @@ type mountedShard struct {
 	catchupMu        sync.Mutex
 	catchingUp       bool
 	catchupDoneEpoch uint64
+	catchupDoneTerm  uint64
 	catchupCancel    context.CancelFunc
 	catchupWG        sync.WaitGroup
 }
@@ -432,6 +433,21 @@ func (n *Node) forwardLeaderTimeoutShrink(
 	for i := 0; i < len(candidates); i++ {
 		addr := candidates[i]
 		respID, respBytes, err := n.transport.Call(ctx, addr, MsgLeaderTimeoutShrinkReq, reqBytes)
+		if err != nil && strings.Contains(err.Error(), ErrInvalidMessage.Error()) {
+			// a node on a binary older than table protocol 2 does not know
+			// MsgLeaderTimeoutShrinkReq.  that binary takes a timeout shrink
+			// as a CmdShrinkInSync proposal from the primary.
+			_, err = n.proposeForward(ctx, Command{
+				Type:           CmdShrinkInSync,
+				ShardID:        shardID,
+				ExpectedEpoch:  expectedEpoch,
+				ExpectedTerm:   expectedTerm,
+				ProposerNodeID: proposerNodeID,
+				ProposerBootID: proposerBootID,
+				NodeID:         followerID,
+			})
+			return err
+		}
 		if err != nil {
 			lastErr = err
 			continue
@@ -495,12 +511,16 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 			if existing.Addr == n.cfg.Addr &&
 				existing.BootID == n.cfg.BootID &&
 				existing.AZ == n.cfg.AZ &&
-				(!n.cfg.Voter || existing.Voter) {
+				(!n.cfg.Voter || existing.Voter) &&
+				existing.Protocols[protocolKeyTable] == CurrentTableProtocolVersion {
 				n.registered.Store(true)
 				return true
 			}
 		}
 	}
+	// the "table" entry is the highest table protocol that this binary
+	// applies.  CmdSetProtocol reads it on every voter row, and a primary
+	// reads it before it puts LeaderCommittedLSN in a catchup batch.
 	cmd := Command{
 		Type: CmdRegisterNode,
 		Node: NodeRow{
@@ -509,6 +529,9 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 			AZ:     n.cfg.AZ,
 			BootID: n.cfg.BootID,
 			Voter:  n.cfg.Voter,
+			Protocols: map[string]uint32{
+				protocolKeyTable: CurrentTableProtocolVersion,
+			},
 		},
 	}
 	if _, err := n.proposeForward(ctx, cmd); err != nil {
@@ -877,7 +900,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		for _, ms := range current {
 			if ms.replica.NeedsCatchup() {
 				if sr, ok := tbl.Shard(ms.shardID); ok && sr.Primary != "" && sr.Primary != n.cfg.NodeID {
-					n.maybeStartCatchup(ms, sr.Epoch)
+					n.maybeStartCatchup(ms, sr)
 				}
 			}
 		}
@@ -918,10 +941,6 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		tbl = n.table
 	} else if n.table == nil || tbl.Version >= n.table.Version {
 		n.table = tbl
-	}
-	shardLeases := make(map[uint32]cachedShardLease, len(n.lastShardLeases))
-	for sid, cl := range n.lastShardLeases {
-		shardLeases[sid] = cl
 	}
 	leaderNowMS := n.lastLeaderNowMS
 	existing := make(map[uint32]*mountedShard, len(n.replicas))
@@ -971,7 +990,12 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		}
 
 		if sr.Primary == n.cfg.NodeID && (sr.PrimaryBootID == "" || sr.PrimaryBootID == n.cfg.BootID) && !ms.replica.HasPlannedTransfer(sr.Term) {
-			if cl, ok := shardLeases[sr.ShardID]; ok && cl.term == sr.Term && cl.leaseTTL > 0 {
+			// read the lease after ApplyTable.  SendReport deletes a lease that
+			// a deposition or a transfer ended while ApplyTable ran.
+			n.mu.RLock()
+			cl, ok := n.lastShardLeases[sr.ShardID]
+			n.mu.RUnlock()
+			if ok && cl.term == sr.Term && cl.leaseTTL > 0 {
 				ms.replica.OnReportAckTagged(cl.term, sr.Epoch, cl.reqStart, cl.leaseTTL, leaderNowMS)
 			}
 			if applyErr == nil && !ms.replica.IsOpen() {
@@ -983,7 +1007,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		// not yet in InSync, trigger background deposition recovery / catchup
 		// from the current primary so it converges and rejoins the ISR.
 		if sr.Primary != "" && sr.Primary != n.cfg.NodeID && (ms.replica.Mode() == ModeDeposed || ms.replica.NeedsCatchup() || !slices.Contains(sr.InSync, n.cfg.NodeID)) {
-			n.maybeStartCatchup(ms, sr.Epoch)
+			n.maybeStartCatchup(ms, sr)
 		}
 	}
 
@@ -1157,24 +1181,42 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	ms.catchupWG.Wait()
 
 	ms.replica.Stop()
-	if forgetWAL {
-		if ms.eng != nil {
-			_ = ms.eng.WipeColdAndAuxForInstall()
-		}
-		if ms.idem != nil {
-			_ = ms.idem.WipeDiskSnapshot()
+	if forgetWAL && ms.eng != nil {
+		// on an error the files stay as they are and the shard is not
+		// forgotten.  if the wipe wrote its install marker, the next start of
+		// the shard discards cold and aux and catches up.
+		if err := ms.eng.WipeColdAndAuxForInstall(); err != nil {
+			_ = ms.eng.Close()
+			if ms.idem != nil {
+				_ = ms.idem.Close()
+			}
+			return
 		}
 	}
 	if ms.eng != nil {
 		_ = ms.eng.Close()
 	}
+	if forgetWAL && n.walCoord != nil {
+		if w := n.walCoord.WAL(); w != nil {
+			// the RecShardReset must be durable before idem.snap is removed.
+			// if idem.snap goes first, a restart replays only the WAL tail and
+			// loses the keys in idem.snap.  on an error the files stay as they
+			// are and the shard is not forgotten.
+			if err := w.AppendShardReset(ms.shardID, 0, 0, 0); err != nil {
+				if ms.idem != nil {
+					_ = ms.idem.Close()
+				}
+				return
+			}
+		}
+	}
 	if ms.idem != nil {
+		if forgetWAL {
+			_ = ms.idem.WipeDiskSnapshot()
+		}
 		_ = ms.idem.Close()
 	}
 	if forgetWAL && n.walCoord != nil {
-		if w := n.walCoord.WAL(); w != nil {
-			_ = w.AppendShardReset(ms.shardID, 0, 0, 0)
-		}
 		n.walCoord.ForgetShard(ms.shardID)
 	}
 }
@@ -1209,7 +1251,7 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 	return coldFS, auxFS, catchupFS, nil
 }
 
-func (n *Node) maybeStartCatchup(ms *mountedShard, epoch uint64) {
+func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 	if ms.catchupFS == nil || n.transport == nil {
 		return
 	}
@@ -1219,7 +1261,16 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, epoch uint64) {
 		return
 	}
 	ms.catchupMu.Lock()
-	if ms.catchingUp || (ms.catchupDoneEpoch == epoch && ms.replica.Mode() != ModeDeposed && !ms.replica.NeedsCatchup()) {
+	// a catchup that completed at this term leaves the follower streaming
+	// from the primary of this term.  a later epoch alone, from BeginExpand
+	// or from the confirm of an aborted transfer, does not stop that stream,
+	// and a new catchup refuses batches while a quorum waits for this node.
+	// a follower outside InSync and Expanding still restarts on a new epoch,
+	// because a primary that replaces its replicator forgets a follower that
+	// waits for BeginExpand.
+	inQuorum := slices.Contains(row.InSync, n.cfg.NodeID) || slices.Contains(row.Expanding, n.cfg.NodeID)
+	caughtUp := ms.catchupDoneTerm == row.Term && (inQuorum || ms.catchupDoneEpoch == row.Epoch)
+	if ms.catchingUp || (caughtUp && ms.replica.Mode() != ModeDeposed && !ms.replica.NeedsCatchup()) {
 		ms.catchupMu.Unlock()
 		n.mu.Unlock()
 		return
@@ -1285,6 +1336,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, epoch uint64) {
 			if err == nil {
 				ms.catchupMu.Lock()
 				ms.catchupDoneEpoch = sr.Epoch
+				ms.catchupDoneTerm = sr.Term
 				ms.catchupMu.Unlock()
 				// Immediately wake the heartbeat reporter so the coordinator
 				// observes the post-catchup follower role instead of a stale
@@ -1410,6 +1462,20 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 		return 0, nil, fmt.Errorf("%w: replication payload too short (%d bytes)", ErrInvalidMessage, len(payload))
 	}
 	shardID := binary.LittleEndian.Uint32(payload[0:4])
+	if msgID == MsgTransferPrepareReq {
+		// a controller on a binary older than table protocol 2 sends this
+		// request.  the refusal makes that controller give up the transfer
+		// and propose nothing, and the primary keeps serving.
+		req, err := DecodeTransferPrepareReq(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		return MsgTransferPrepareResp, EncodeTransferPrepareResp(TransferPrepareRespMsg{
+			ShardID: req.ShardID,
+			OK:      false,
+			ErrMsg:  "cluster: transfer prepare is not supported by this node",
+		}), nil
+	}
 	rep := n.Replica(shardID)
 	if rep != nil {
 		if msgID == MsgTransferPrimaryReq {
@@ -1596,6 +1662,20 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 	return ms, tbl, nil
 }
 
+// recheckRead checks the primary lease and the store fence again after a
+// read returns.  a read can wait for a commit or a cold block read, and a new
+// primary can commit writes after this lease expires.  a read that ends
+// without a valid lease returns that error and not its data.
+func recheckRead(ms *mountedShard, err error) error {
+	if leaseErr := ms.replica.CheckPrimaryRead(); leaseErr != nil {
+		return leaseErr
+	}
+	if ms.replica.store.IsFenced() {
+		return engine.ErrFenced
+	}
+	return err
+}
+
 // mapFencedError converts pre-stage engine.ErrFenced into a NotPrimaryError
 // carrying the latest primary hint so clients retry immediately against the new
 // primary. Post-stage ErrMutationOutcomeUnknown errors are preserved untouched
@@ -1688,7 +1768,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeBoolResp(false, err), nil
 		}
 		ok, err := ms.eng.Exists(ctx, req.ID)
-		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadMetadata:
 		req, err := DecodeLoadMetadataReq(payload)
@@ -1706,7 +1786,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			opts = append(opts, statev2.OmitStackAndStepMetrics())
 		}
 		md, err := ms.eng.LoadMetadata(ctx, req.ID, opts...)
-		b, encErr := EncodeMetadataResp(md, n.mapFencedError(req.Header.ShardID, err))
+		b, encErr := EncodeMetadataResp(md, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err)))
 		return msgID, b, encErr
 
 	case MsgLoadEvents:
@@ -1719,7 +1799,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeRawMessagesResp(nil, err), nil
 		}
 		evts, err := ms.eng.LoadEvents(ctx, req.ID)
-		return msgID, EncodeRawMessagesResp(evts, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeRawMessagesResp(evts, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadSteps:
 		req, err := DecodeRunIDReq(payload)
@@ -1731,7 +1811,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeRawMessageMapResp(nil, err), nil
 		}
 		steps, err := ms.eng.LoadSteps(ctx, req.ID)
-		return msgID, EncodeRawMessageMapResp(steps, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeRawMessageMapResp(steps, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadStepInputs:
 		req, err := DecodeRunIDReq(payload)
@@ -1743,7 +1823,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeRawMessageMapResp(nil, err), nil
 		}
 		inputs, err := ms.eng.LoadStepInputs(ctx, req.ID)
-		return msgID, EncodeRawMessageMapResp(inputs, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeRawMessageMapResp(inputs, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadStepsWithIDs:
 		req, err := DecodeLoadStepsWithIDsReq(payload)
@@ -1755,7 +1835,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeRawMessageMapResp(nil, err), nil
 		}
 		steps, err := ms.eng.LoadStepsWithIDs(ctx, req.ID, req.StepIDs)
-		return msgID, EncodeRawMessageMapResp(steps, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeRawMessageMapResp(steps, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadStack:
 		req, err := DecodeRunIDReq(payload)
@@ -1767,7 +1847,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeStringSliceResp(nil, err), nil
 		}
 		stack, err := ms.eng.LoadStack(ctx, req.ID)
-		return msgID, EncodeStringSliceResp(stack, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeStringSliceResp(stack, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadPending:
 		req, err := DecodeRunIDReq(payload)
@@ -1779,7 +1859,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeStringSliceResp(nil, err), nil
 		}
 		pending, err := ms.eng.LoadPending(ctx, req.ID)
-		return msgID, EncodeStringSliceResp(pending, n.mapFencedError(req.Header.ShardID, err)), nil
+		return msgID, EncodeStringSliceResp(pending, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadState:
 		req, err := DecodeRunIDReq(payload)
@@ -1793,7 +1873,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, b, encErr
 		}
 		st, err := ms.eng.LoadState(ctx, req.ID)
-		b, encErr := EncodeLoadStateResp(st, n.mapFencedError(req.Header.ShardID, err))
+		b, encErr := EncodeLoadStateResp(st, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err)))
 		return msgID, b, encErr
 
 	case MsgLoadExecutionState:
@@ -1808,7 +1888,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, b, encErr
 		}
 		es, err := n.loadExecutionState(ctx, ms, req.ID, req.Mask)
-		b, encErr := EncodeLoadExecutionStateResp(req.Mask, es, n.mapFencedError(req.Header.ShardID, err))
+		b, encErr := EncodeLoadExecutionStateResp(req.Mask, es, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err)))
 		return msgID, b, encErr
 
 	case MsgSaveStep:
@@ -2017,6 +2097,9 @@ func (n *Node) handleDeferOp(ctx context.Context, msgID uint8, payload []byte) (
 	default:
 		err = fmt.Errorf("%w: unknown defer sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
+	if !isWrite {
+		err = recheckRead(ms, err)
+	}
 	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
 	return msgID, EncodeDeferOpResp(resp), nil
 }
@@ -2051,6 +2134,9 @@ func (n *Node) handleInboxOp(ctx context.Context, msgID uint8, payload []byte) (
 	default:
 		err = fmt.Errorf("%w: unknown inbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
+	if !isWrite {
+		err = recheckRead(ms, err)
+	}
 	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
 	b, encErr := EncodeInboxOpResp(resp)
 	return msgID, b, encErr
@@ -2060,6 +2146,13 @@ func (n *Node) handleFinalizationClaim(ctx context.Context, msgID uint8, payload
 	req, err := DecodeFinalizationClaimReq(payload)
 	if err != nil {
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
+	}
+	// every node answers the reserved renew sub-op with an error, so the
+	// request never changes a claim and is not sent to another node.
+	if req.SubOp == FinalizationClaimRenew {
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
+			Err: EncodeWireError(fmt.Errorf("%w: finalization claim renew is not supported", ErrInvalidMessage)),
+		}), nil
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.Metadata.ID.RunID, true)
 	if err != nil {
@@ -2082,19 +2175,6 @@ func (n *Node) handleFinalizationClaim(ctx context.Context, msgID uint8, payload
 		relErr := n.mapFencedError(req.Header.ShardID, ms.eng.ReleaseFinalizationByID(ctx, req.Metadata, req.HandleID))
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(relErr)}), nil
 
-	case FinalizationClaimRenew:
-		ttl := time.Duration(req.TTLMS) * time.Millisecond
-		if ttl <= 0 {
-			ttl = consts.FunctionIdempotencyPeriod
-		}
-		renewed, renewErr := ms.eng.RenewFinalizationByID(ctx, req.Metadata, req.HandleID, ttl)
-		renewErr = n.mapFencedError(req.Header.ShardID, renewErr)
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Err:      EncodeWireError(renewErr),
-			Claimed:  renewed,
-			HandleID: req.HandleID,
-		}), nil
-
 	default:
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
 			Err: EncodeWireError(fmt.Errorf("%w: unknown finalization claim sub-op %d", ErrInvalidMessage, req.SubOp)),
@@ -2114,7 +2194,7 @@ func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookup
 		}
 		runID, status, err := ms.idem.LookupContext(ctx, req.AccountID, req.IdemKey)
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{
-			Err:    EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
+			Err:    EncodeWireError(n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))),
 			RunID:  runID,
 			Status: status,
 		}), nil
@@ -2127,7 +2207,7 @@ func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookup
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
 	}
 	ent, err := ms.eng.LookupIdempotency(ctx, req.ID, req.IdemKey)
-	if err != nil {
+	if err = recheckRead(ms, err); err != nil {
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
 	}
 	if ent == nil {

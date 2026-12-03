@@ -722,6 +722,9 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 				leaderCommitted = rc
 			}
 		}
+		if !peerDecodesLiveCommit(r.currentTableForPropose(), sess.followerID) {
+			leaderCommitted = 0
+		}
 		msg := CatchupLiveBatchMsg{
 			ShardID:            r.shardID,
 			SessionID:          sess.sessionID,
@@ -1201,26 +1204,9 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 		return ErrReplicaClosed
 	}
-	var beginRes catchupBeginReply
-	select {
-	case beginRes = <-beginCh:
-	case <-r.evStopCh:
-		catchupCancel()
-		close(catchupDone)
-		return ErrReplicaClosed
-	case <-catchupCtx.Done():
-		catchupCancel()
-		close(catchupDone)
-		return catchupCtx.Err()
-	}
-	if beginRes.err != nil {
-		catchupCancel()
-		close(catchupDone)
-		return beginRes.err
-	}
-	epoch := beginRes.epoch
-	term := beginRes.term
-
+	// the event loop can accept the begin event after ctx ends.  every exit
+	// from here on posts evCatchupFinish, or the loop keeps catchupStarting
+	// set and refuses every batch and every later catchup.
 	var doneWaitCh chan struct{}
 	defer func() {
 		catchupCancel()
@@ -1239,6 +1225,23 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 		close(catchupDone)
 	}()
+	var beginRes catchupBeginReply
+	select {
+	case beginRes = <-beginCh:
+	case <-r.evStopCh:
+		return ErrReplicaClosed
+	case <-catchupCtx.Done():
+		return catchupCtx.Err()
+	}
+	if beginRes.err != nil {
+		return beginRes.err
+	}
+	// Actor.TaskEnd runs after the last store write of the catchup and before
+	// the deferred evCatchupFinish frees the task slot.
+	r.emitActorTask("Actor.TaskStart", "catchup", 0)
+	defer r.emitActorTask("Actor.TaskEnd", "catchup", 0)
+	epoch := beginRes.epoch
+	term := beginRes.term
 
 	// Start from a clean isolated catchup directory.
 	_ = wipeFileStore(catchupFS)

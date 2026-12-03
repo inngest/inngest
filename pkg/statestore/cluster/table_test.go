@@ -396,10 +396,11 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 
 func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
-		Nodes:        threeAZNodes()[:3],
-		RF:           2,
-		NumRunShards: 1,
+		Type:            cluster.CmdInit,
+		Nodes:           threeAZNodes()[:3],
+		RF:              2,
+		NumRunShards:    1,
+		ProtocolVersion: cluster.CurrentTableProtocolVersion,
 	})
 	require.NoError(t, err)
 

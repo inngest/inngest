@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1640,7 +1641,7 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	verify("cold+delta", 2)
 }
 
-func TestFinalizationClaim_FailoverReleaseAndRenewByID(t *testing.T) {
+func TestFinalizationClaim_FailoverReleaseByID(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	primWALFS := sim.NewSimFS(sim.NewRand(9112))
@@ -1700,21 +1701,12 @@ func TestFinalizationClaim_FailoverReleaseAndRenewByID(t *testing.T) {
 		t.Fatalf("ApplyReplicated: %v", err)
 	}
 
-	// Failover: follower becomes new primary. Wrong token must NOT renew or release.
-	if ok, err := foll.RenewFinalizationByID(ctx, md, token+999, 30*time.Minute); err != nil || ok {
-		t.Fatalf("RenewFinalizationByID with wrong token: ok=%v err=%v, want (false, nil)", ok, err)
-	}
+	// Failover: follower becomes new primary. Wrong token must NOT release.
 	if err := foll.ReleaseFinalizationByID(ctx, md, token+999); err != nil {
 		t.Fatalf("ReleaseFinalizationByID wrong token: %v", err)
 	}
-
-	// Renew on new primary with matching token extends lease past original 10m TTL.
-	if ok, err := foll.RenewFinalizationByID(ctx, md, token, 30*time.Minute); err != nil || !ok {
-		t.Fatalf("RenewFinalizationByID valid token: ok=%v err=%v, want (true, nil)", ok, err)
-	}
-	clk.Advance(15 * time.Minute)
 	if dup, err := foll.ClaimFinalization(ctx, md); err != nil || dup.Claimed() {
-		t.Fatalf("claim should still be held after renewal at +15m: claimed=%v err=%v", dup.Claimed(), err)
+		t.Fatalf("claim should still be held after a release with the wrong token: claimed=%v err=%v", dup.Claimed(), err)
 	}
 
 	// Release on new primary by (md, token) without any local handle map!
@@ -4787,8 +4779,12 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 	if err := fol.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash); err != nil {
 		t.Fatalf("TruncateUnappliedSuffix(5): %v", err)
 	}
-	if got := fol.AppliedLSN(); got != 5 {
-		t.Fatalf("AppliedLSN after truncate = %d, want 5", got)
+	// the follower knows commit 3 only, so LSN 4..5 stay pending.
+	if got := fol.AppliedLSN(); got != 3 {
+		t.Fatalf("AppliedLSN after truncate = %d, want 3", got)
+	}
+	if got := fol.CommittedLSN(); got != 3 {
+		t.Fatalf("CommittedLSN after truncate = %d, want 3", got)
 	}
 
 	// Simulate an immediate power-loss crash right after TruncateUnappliedSuffix
@@ -5031,12 +5027,9 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					retryDone <- tc.callRetry(ctx, eng, id)
 				}()
 
-				// Retry MUST block rather than returning nil for an uncommitted defer/sentinel.
-				select {
-				case err := <-retryDone:
-					t.Fatalf("retry returned prematurely while first mutation uncommitted: err=%v", err)
-				case <-time.After(40 * time.Millisecond):
-				}
+				// the retry must block and not return nil for an uncommitted
+				// defer or sentinel.  it must park in the engine's commit wait.
+				waitParkedInCommitWait(t, retryDone)
 
 				if fenceBeforeCommit {
 					if _, _, _, err := eng.Fence(); err != nil {
@@ -5076,6 +5069,32 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 			})
 		}
 	}
+}
+
+// waitParkedInCommitWait waits until a goroutine is blocked in the engine's
+// commit wait.  it fails at once if done delivers first, because then the
+// call returned before the record it depends on committed.
+func waitParkedInCommitWait(t *testing.T, done <-chan error) {
+	t.Helper()
+	buf := make([]byte, 4<<20)
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("call returned before the record it depends on committed: err=%v", err)
+		default:
+		}
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			parked := strings.Contains(header, "[select") || strings.Contains(header, "[chan receive")
+			if parked && strings.Contains(g, "(*Engine).waitCommittedLSN(") {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("no goroutine parked in the engine commit wait")
 }
 
 func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t *testing.T) {

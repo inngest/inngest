@@ -502,7 +502,11 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	blockF2.Store(true)
 	mt.Register("f1", func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
 		b, _ := cluster.DecodeReplBatch(payload)
-		last := b.Records[len(b.Records)-1].LSN
+		// a commit heartbeat on an idle shard has no records.
+		last := b.PrevLSN
+		if len(b.Records) > 0 {
+			last = b.Records[len(b.Records)-1].LSN
+		}
 		return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
 			ShardID: b.ShardID, Term: b.Term, OK: true, AppliedLSN: last, DurableLSN: last,
 		}), nil
@@ -512,7 +516,11 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 			return 0, nil, cluster.ErrPeerUnavailable
 		}
 		b, _ := cluster.DecodeReplBatch(payload)
-		last := b.Records[len(b.Records)-1].LSN
+		// a commit heartbeat on an idle shard has no records.
+		last := b.PrevLSN
+		if len(b.Records) > 0 {
+			last = b.Records[len(b.Records)-1].LSN
+		}
 		return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
 			ShardID: b.ShardID, Term: b.Term, OK: true, AppliedLSN: last, DurableLSN: last,
 		}), nil
@@ -1908,11 +1916,12 @@ func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 	require.NoError(t, decErr)
 	require.False(t, ack.OK)
 
-	// Promotion context MUST have been cancelled before HandleRPC returned.
+	// the deposition returns only after the cancelled promotion task posts
+	// its completion, and the task posts it after its propose returns.
 	select {
 	case <-proposeCtxDone:
 	default:
-		t.Fatal("higher-term MsgReplBatch returned before in-flight promotion was cancelled")
+		t.Fatal("higher-term MsgReplBatch returned before the in-flight promotion ended")
 	}
 
 	require.Error(t, <-applyDone)

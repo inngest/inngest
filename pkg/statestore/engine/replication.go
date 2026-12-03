@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"sync"
@@ -511,6 +512,25 @@ func (e *Engine) Fence() (term, lastLSN, prefixHash uint64, err error) {
 // Unfence sets the shard's replication term to newTerm and clears the fenced
 // flag so primary mutations may resume.
 func (e *Engine) Unfence(newTerm uint64) {
+	e.unfenceMu.Lock()
+	defer e.unfenceMu.Unlock()
+	e.replicaOnly.Store(false)
+	e.term.Store(newTerm)
+	e.fenced.Store(false)
+	e.broadcastCommitWaiters()
+}
+
+// UnfenceFollower clears the fenced flag for a follower.  background work
+// starts again, but stageWAL refuses client writes until the next Unfence.
+// it does nothing when the engine is not fenced, so a late call can not stop
+// client writes on a primary that Unfence opened first.
+func (e *Engine) UnfenceFollower(newTerm uint64) {
+	e.unfenceMu.Lock()
+	defer e.unfenceMu.Unlock()
+	if !e.fenced.Load() {
+		return
+	}
+	e.replicaOnly.Store(true)
 	e.term.Store(newTerm)
 	e.fenced.Store(false)
 	e.broadcastCommitWaiters()
@@ -566,7 +586,9 @@ func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, recType wal.RecordType
 	}
 	hint := uint32(e.index.SprigFor(runID))
 	e.stageMu.RLock(hint)
-	if e.fenced.Load() {
+	// read fenced before replicaOnly.  UnfenceFollower sets replicaOnly before
+	// it clears fenced, so a client write can not stage on a follower.
+	if e.fenced.Load() || e.replicaOnly.Load() {
 		e.stageMu.RUnlock(hint)
 		return stagedWAL{}, ErrFenced
 	}
@@ -856,13 +878,13 @@ func (e *Engine) FlushPendingReplicated() error {
 	return nil
 }
 
-// TruncateUnappliedSuffix drains any committed pendingReplicated prefix up to
-// anchorLSN, appends a durable RecShardTruncate(shardID, anchorTerm,
-// anchorLSN, anchorHash) to the local WAL (preserving all earlier WAL records
-// <= anchorLSN while discarding uncommitted records > anchorLSN), and drops
-// any uncommitted pendingReplicated suffix beyond anchorLSN. If
-// anchorLSN < AppliedLSN(), returns ErrSuffixAlreadyApplied so callers can
-// fall back to TruncateWAL + RebuildFromWAL.
+// TruncateUnappliedSuffix appends a durable RecShardTruncate(shardID,
+// anchorTerm, anchorLSN, anchorHash) to the local WAL and drops the
+// pendingReplicated records above anchorLSN.  pending records at or below
+// anchorLSN stay queued until the primary's committed LSN covers them, because
+// the anchor is a common record and not a commit point.  it returns
+// ErrSuffixAlreadyApplied when anchorLSN < AppliedLSN(), so the caller can use
+// TruncateWAL and RebuildFromWAL.
 func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
@@ -871,28 +893,6 @@ func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint6
 	}
 	if anchorLSN < e.appliedLSN.Load() {
 		return ErrSuffixAlreadyApplied
-	}
-
-	// Drain any committed pendingReplicated records <= anchorLSN into memory.
-	if anchorLSN > e.appliedLSN.Load() && len(e.pendingReplicated) > 0 {
-		var toApplyPreview []wal.Record
-		for _, rec := range e.pendingReplicated {
-			if rec.Type != wal.RecShardReset && rec.LSN > anchorLSN {
-				break
-			}
-			toApplyPreview = append(toApplyPreview, rec)
-		}
-		if len(toApplyPreview) > 0 {
-			e.beginApplyingBatch(toApplyPreview)
-			err := e.drainPendingReplicatedLocked(anchorLSN)
-			e.finishApplyingBatch()
-			if err != nil {
-				return err
-			}
-		}
-	}
-	if anchorLSN > 0 {
-		e.advanceCommittedLSN(anchorLSN)
 	}
 
 	e.lifecycleMu.RLock(0)
@@ -1248,9 +1248,16 @@ func (e *Engine) applyWALRecord(
 		if releasedClaims != nil {
 			releasedClaims[claimReleaseKey{ck: ck, token: token}] = struct{}{}
 		}
-		e.claims.replayRelease(ck, token)
-		skipUncommittedAuxWrite := e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() && rec.LSN > e.committedLSN.Load()
-		if !skipUncommittedAuxWrite && e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, realNowMS) {
+		// a restart or a bounded rebuild can replay a release above the commit
+		// point.  the claim then stays taken, the same as during a live release,
+		// until the record commits or a truncate removes it.
+		if e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() && rec.LSN > e.committedLSN.Load() {
+			e.claims.replayRelease(ck, token, true)
+			e.awaitClaimReleaseCommit(ck, token, rec.LSN)
+			return nil
+		}
+		e.claims.replayRelease(ck, token, false)
+		if e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, realNowMS) {
 			spilled, found, lErr := e.auxSpill.LookupClaim(ck, realNowMS)
 			if lErr != nil {
 				return lErr
@@ -1690,6 +1697,11 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 			return err
 		}
 	}
+	// a replayed release at or below snapLSN must reach the claim table and
+	// the aux spill store before the snapshot copies them.
+	if err := e.applyCommittedClaimReleases(); err != nil {
+		return err
+	}
 
 	lcLocked := false
 	lockLC := func() error {
@@ -1859,6 +1871,13 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 							}
 						}
 						retryIDs = append(retryIDs, ulid.ULID(ent.RunID))
+					case TierTombstone:
+						// the run's committed hot state is not in cold.  a
+						// truncate of the Delete brings it back, so the
+						// snapshot waits until the Delete commits.
+						if delLSN := sp.syncMeta[slot].DeleteLSN; trackCommit && delLSN > committed && delLSN > waitForCommitLSN {
+							waitForCommitLSN = delLSN
+						}
 					}
 				}
 				sp.mu.RUnlock()
@@ -1925,6 +1944,9 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 	}
 	releaseWritePause()
 
+	if err := e.queueCommittedColdDeletesLocked(); err != nil {
+		return err
+	}
 	// Wait for all in-flight cold deletes with LSN <= snapLSN to finish
 	// registering with e.cold.DeleteRunWithLSN so no deleted run <= snapLSN
 	// can be missed by FlushTombstonesUpTo(snapLSN) and resurrect on catchup.
@@ -2229,8 +2251,11 @@ func (e *Engine) installMarkerFS() sys.FileStore {
 	return e.auxSpillFS
 }
 
-func (e *Engine) writeInstallMarker() error {
-	fs := e.installMarkerFS()
+func (e *Engine) writeInstallMarker() error { return WriteInstallMarker(e.installMarkerFS()) }
+
+// WriteInstallMarker durably writes the install.inprogress marker into fs.  a
+// store with the marker reports NeedsCatchup until a catchup install removes it.
+func WriteInstallMarker(fs sys.FileStore) error {
 	if fs == nil {
 		return nil
 	}
@@ -2255,8 +2280,10 @@ func (e *Engine) writeInstallMarker() error {
 	return nil
 }
 
-func (e *Engine) hasInstallMarker() (bool, error) {
-	fs := e.installMarkerFS()
+func (e *Engine) hasInstallMarker() (bool, error) { return HasInstallMarker(e.installMarkerFS()) }
+
+// HasInstallMarker reports whether fs has the install.inprogress marker.
+func HasInstallMarker(fs sys.FileStore) (bool, error) {
 	if fs == nil {
 		return false, nil
 	}
@@ -2272,8 +2299,29 @@ func (e *Engine) hasInstallMarker() (bool, error) {
 	return false, nil
 }
 
-func (e *Engine) removeInstallMarker() error {
-	fs := e.installMarkerFS()
+// refuseRollbackLocked returns err for a bounded rebuild to maxLSN that it
+// refuses.  runTruncateTask truncates the WAL to maxLSN before it calls
+// RebuildFromWAL.  when the WAL ends at or below maxLSN, memory holds records
+// that the WAL no longer has, so needs-catchup is latched in memory and in the
+// install marker file.  without the marker, a restart loads cold blocks and aux
+// segments above maxLSN and keeps records that the cluster discarded.
+func (e *Engine) refuseRollbackLocked(maxLSN uint64, err error) error {
+	if e.shardDurableLSN() > maxLSN {
+		return err
+	}
+	e.needsCatchup.Store(true)
+	slog.Error("statestore: local data ahead of the WAL is deleted at the next restart or catchup", "cause", "truncate", "fork", true,
+		"shard_id", e.shardID, "snapshot_lsn", max(e.coldMaxFlushedLSN.Load(), e.auxSpillMaxLSN.Load()), "wal_durable_lsn", e.shardDurableLSN())
+	if mErr := e.writeInstallMarker(); mErr != nil {
+		return errors.Join(err, mErr)
+	}
+	return err
+}
+
+func (e *Engine) removeInstallMarker() error { return RemoveInstallMarker(e.installMarkerFS()) }
+
+// RemoveInstallMarker durably removes the install.inprogress marker from fs.
+func RemoveInstallMarker(fs sys.FileStore) error {
 	if fs == nil {
 		return nil
 	}
@@ -2450,10 +2498,12 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 
 	e.tombMu.Lock()
 	e.unpersistedColdDeletes = make(map[ulid.ULID]unpersistedColdDelete)
+	e.coldDeletesAwaitingCommit = nil
 	e.tombMu.Unlock()
 
 	e.pendingClaimReleaseMu.Lock()
 	e.pendingClaimReleases = make(map[uint64]int)
+	e.claimReleasesAwaitingCommit = nil
 	e.pendingClaimReleaseMu.Unlock()
 
 	e.recentDelMu.Lock()
@@ -2624,10 +2674,15 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	// auxSpill has already persisted records past maxLSN.
 	if bounded {
 		if flsn := e.coldMaxFlushedLSN.Load(); flsn > maxLSN {
-			return fmt.Errorf("%w: cold flushed lsn %d exceeds rollback lsn %d", ErrNeedCatchup, flsn, maxLSN)
+			return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: cold flushed lsn %d exceeds rollback lsn %d", ErrNeedCatchup, flsn, maxLSN))
 		}
 		if auxLSN := e.auxSpillMaxLSN.Load(); auxLSN > maxLSN {
-			return fmt.Errorf("%w: aux spill lsn %d exceeds rollback lsn %d", ErrNeedCatchup, auxLSN, maxLSN)
+			return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: aux spill lsn %d exceeds rollback lsn %d", ErrNeedCatchup, auxLSN, maxLSN))
+		}
+		if e.wal != nil {
+			if cp := e.wal.PersistedCommittedLSN(e.shardID); cp > maxLSN {
+				return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: persisted commit lsn %d exceeds rollback lsn %d", ErrNeedCatchup, cp, maxLSN))
+			}
 		}
 	}
 
@@ -2668,7 +2723,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 				}
 			}
 			if coldRecoveredMaxLSN > maxLSN {
-				return fmt.Errorf("%w: recovered cold lsn %d exceeds rollback lsn %d", ErrNeedCatchup, coldRecoveredMaxLSN, maxLSN)
+				return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: recovered cold lsn %d exceeds rollback lsn %d", ErrNeedCatchup, coldRecoveredMaxLSN, maxLSN))
 			}
 		}
 	}
@@ -2690,6 +2745,9 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			replayCap := uint64(0)
 			if bounded {
 				replayCap = maxLSN
+				// a bounded rebuild keeps the old commit point, so it replays
+				// the records above it as uncommitted, the same as a restart.
+				e.inWALRecovery.Store(true)
 			}
 			err := e.wal.ReplayShardRange(e.shardID, fromLSN, replayCap, func(rec wal.Record) error {
 				if rec.LSN > lastReplayedLSN {
@@ -2697,6 +2755,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 				}
 				return e.applyWALRecord(ctx, rec, realNowMS, coldFlushedLSN, coldRecoveredTombGen, releasedClaims, deletedInWAL, true, true)
 			})
+			e.inWALRecovery.Store(false)
 			if err != nil {
 				return fmt.Errorf("engine: replay wal during rebuild: %w", err)
 			}
@@ -2710,11 +2769,11 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 
 	var endLSN uint64
 	if bounded {
+		// maxLSN is a truncation anchor and not a commit point.  replayed
+		// records above the old commit point stay uncommitted until a later
+		// batch from the primary commits past them.
 		endLSN = maxLSN
-		e.committedLSN.Store(maxLSN)
-		if e.wal != nil && maxLSN > 0 {
-			e.wal.RecordCommittedLSN(e.shardID, maxLSN)
-		}
+		e.committedLSN.Store(min(e.committedLSN.Load(), maxLSN))
 	} else {
 		endLSN = max(lastReplayedLSN, e.shardDurableLSN())
 		if lastReplayedLSN > 0 {

@@ -992,7 +992,7 @@ func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
 			t.Fatalf("Open: %v", err)
 		}
 
-		var hashAt20 uint64
+		var hashAt20, hashAt47 uint64
 		for i := 1; i <= 50; i++ {
 			if _, err := w.Append(wal.Record{
 				Type:    wal.RecSaveStep,
@@ -1006,43 +1006,36 @@ func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
 				st, _ := w.ShardState(1)
 				hashAt20 = st.PrefixHash
 			}
+			if i == 47 {
+				st, _ := w.ShardState(1)
+				hashAt47 = st.PrefixHash
+			}
 		}
 		if err := w.PersistCommittedLSN(1, 45); err != nil {
 			t.Fatalf("PersistCommittedLSN(45): %v", err)
 		}
 
-		if err := w.AppendShardTruncate(1, 1, 20, hashAt20); err != nil {
-			t.Fatalf("AppendShardTruncate(20): %v", err)
+		// a truncate below the persisted commit point is refused and writes
+		// nothing.
+		if err := w.AppendShardTruncate(1, 1, 20, hashAt20); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("AppendShardTruncate(20) err = %v, want ErrTruncateBelowCommitted", err)
 		}
-		if got := w.CommittedLSN(1); got != 20 {
-			t.Fatalf("CommittedLSN(1) after truncate(20) = %d, want 20", got)
+		if got := w.CommittedLSN(1); got != 45 {
+			t.Fatalf("CommittedLSN(1) after refused truncate(20) = %d, want 45", got)
 		}
-		if got := w.PersistedCommittedLSN(1); got != 20 {
-			t.Fatalf("PersistedCommittedLSN(1) after truncate(20) = %d, want 20", got)
+		if got := w.PersistedCommittedLSN(1); got != 45 {
+			t.Fatalf("PersistedCommittedLSN(1) after refused truncate(20) = %d, want 45", got)
+		}
+		if st, _ := w.ShardState(1); st.DurableLSN != 50 {
+			t.Fatalf("DurableLSN after refused truncate(20) = %d, want 50", st.DurableLSN)
 		}
 
-		// Append 21..30 without raising committedLSN, then truncate to 25:
-		// committedLSN (20) <= targetLSN (25) must remain 20.
-		var hashAt25 uint64
-		for i := 21; i <= 30; i++ {
-			if _, err := w.Append(wal.Record{
-				Type:    wal.RecSaveStep,
-				ShardID: 1,
-				Term:    1,
-				Payload: []byte(fmt.Sprintf("t2-%d", i)),
-			}); err != nil {
-				t.Fatalf("Append %d: %v", i, err)
-			}
-			if i == 25 {
-				st, _ := w.ShardState(1)
-				hashAt25 = st.PrefixHash
-			}
+		// a truncate above the commit point keeps committedLSN.
+		if err := w.AppendShardTruncate(1, 1, 47, hashAt47); err != nil {
+			t.Fatalf("AppendShardTruncate(47): %v", err)
 		}
-		if err := w.AppendShardTruncate(1, 1, 25, hashAt25); err != nil {
-			t.Fatalf("AppendShardTruncate(25): %v", err)
-		}
-		if got := w.CommittedLSN(1); got != 20 {
-			t.Fatalf("CommittedLSN(1) after truncate(25) = %d, want 20", got)
+		if got := w.CommittedLSN(1); got != 45 {
+			t.Fatalf("CommittedLSN(1) after truncate(47) = %d, want 45", got)
 		}
 		if err := w.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -1053,12 +1046,15 @@ func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
 			t.Fatalf("reopen: %v", err)
 		}
 		defer func() { _ = w2.Close() }()
-		if got := w2.CommittedLSN(1); got != 20 {
-			t.Fatalf("reopened CommittedLSN(1) = %d, want 20", got)
+		if got := w2.CommittedLSN(1); got != 45 {
+			t.Fatalf("reopened CommittedLSN(1) = %d, want 45", got)
+		}
+		if st, _ := w2.ShardState(1); st.DurableLSN != 47 {
+			t.Fatalf("reopened DurableLSN = %d, want 47", st.DurableLSN)
 		}
 	})
 
-	t.Run("CrashBeforeCkptRewriteClampsCommittedOnOpen", func(t *testing.T) {
+	t.Run("RefusedTruncateWritesNothing", func(t *testing.T) {
 		fs := newCkptFaultFS(8613)
 		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -1086,12 +1082,16 @@ func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
 		}
 		staleBytes := readWALCkptBytes(t, fs.SimFS)
 
-		// Fail wal.ckpt rewrite after RecShardTruncate becomes durable on disk.
+		// a write of wal.ckpt halts the WAL, so a refused truncate must not
+		// write wal.ckpt or the WAL.
 		fs.mu.Lock()
 		fs.failOpen = "wal.ckpt.tmp"
 		fs.mu.Unlock()
-		if err := w.AppendShardTruncate(1, 1, 15, hashAt15); !errors.Is(err, wal.ErrWALHalted) {
-			t.Fatalf("AppendShardTruncate err = %v, want ErrWALHalted", err)
+		if err := w.AppendShardTruncate(1, 1, 15, hashAt15); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("AppendShardTruncate err = %v, want ErrTruncateBelowCommitted", err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("Flush after refused truncate: %v", err)
 		}
 		_ = w.Close()
 
@@ -1101,17 +1101,17 @@ func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
 
 		w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		if err != nil {
-			t.Fatalf("reopen after crash: %v", err)
+			t.Fatalf("reopen: %v", err)
 		}
 		defer func() { _ = w2.Close() }()
-		if got := w2.CommittedLSN(1); got != 15 {
-			t.Fatalf("reopened CommittedLSN(1) = %d, want clamped 15", got)
+		if got := w2.PersistedCommittedLSN(1); got != 38 {
+			t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want 38", got)
 		}
-		if got := w2.PersistedCommittedLSN(1); got != 15 {
-			t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want clamped 15", got)
+		if st, _ := w2.ShardState(1); st.DurableLSN != 40 {
+			t.Fatalf("reopened DurableLSN = %d, want 40", st.DurableLSN)
 		}
-		if bytes.Equal(readWALCkptBytes(t, fs.SimFS), staleBytes) {
-			t.Fatalf("expected loadCheckpoint to rewrite wal.ckpt after clamping stale committedLSN")
+		if !bytes.Equal(readWALCkptBytes(t, fs.SimFS), staleBytes) {
+			t.Fatalf("refused truncate rewrote wal.ckpt")
 		}
 	})
 }

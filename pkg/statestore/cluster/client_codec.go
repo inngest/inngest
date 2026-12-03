@@ -2518,18 +2518,21 @@ type FinalizationClaimSubOp uint8
 const (
 	FinalizationClaimAcquire FinalizationClaimSubOp = 1
 	FinalizationClaimRelease FinalizationClaimSubOp = 2
-	FinalizationClaimRenew   FinalizationClaimSubOp = 3
+	// FinalizationClaimRenew is reserved.  nodes answer it with an error, and
+	// no other sub-op can use the value 3.
+	FinalizationClaimRenew FinalizationClaimSubOp = 3
 )
 
-// FinalizationClaimReq requests acquiring, renewing, or releasing a run's
-// finalization claim. HandleID carries the durable WAL-replicated fencing token
-// returned by FinalizationClaimAcquire.
+// FinalizationClaimReq requests acquiring or releasing a run's finalization
+// claim. HandleID carries the durable WAL-replicated fencing token returned by
+// FinalizationClaimAcquire.
 type FinalizationClaimReq struct {
 	Header   ClientHeader
 	SubOp    FinalizationClaimSubOp
 	Metadata statev2.Metadata
 	HandleID uint64
-	TTLMS    int64
+	// TTLMS stays in the encoding so that requests from older clients decode.
+	TTLMS int64
 }
 
 // FinalizationClaimResp returns whether the claim was acquired (with the

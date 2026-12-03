@@ -18,12 +18,13 @@ import (
 )
 
 func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
-	// Legacy JSON snapshot without protocol_version decodes as v1.
+	// a snapshot with no protocol_version keeps version 0, which applies v1 rules.
 	legacyTbl, err := cluster.DecodeTable([]byte(`{"version":1,"rf":2,"nodes":{},"shards":{}}`))
 	require.NoError(t, err)
-	require.Equal(t, uint32(1), legacyTbl.ProtocolVersion)
+	require.Equal(t, uint32(0), legacyTbl.ProtocolVersion)
 
-	// Fresh CmdInit defaults to CurrentTableProtocolVersion (v2).
+	// a CmdInit with no version gives a v1 table, as the binary before table
+	// protocol 2 does.
 	defaultTbl, err := cluster.NewTable().Apply(cluster.Command{
 		Type: cluster.CmdInit,
 		Nodes: []cluster.NodeRow{
@@ -34,7 +35,7 @@ func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
 		NumRunShards: 1,
 	})
 	require.NoError(t, err)
-	require.Equal(t, cluster.CurrentTableProtocolVersion, defaultTbl.ProtocolVersion)
+	require.Equal(t, uint32(0), defaultTbl.ProtocolVersion)
 
 	// Unsupported future protocol version in CmdInit is rejected.
 	_, err = cluster.NewTable().Apply(cluster.Command{
@@ -95,8 +96,8 @@ func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
 	require.NoError(t, err)
 	sr, _ = tbl.Shard(1)
 
-	// Under v1, legacy ForceElect without AllowDataLoss on a non-ISR replica is allowed.
-	v1Force, err := tbl.Apply(cluster.Command{
+	// v1 also refuses a ForceElect of a non-ISR replica without AllowDataLoss.
+	_, err = tbl.Apply(cluster.Command{
 		Type:          cluster.CmdElectPrimary,
 		ShardID:       1,
 		ExpectedEpoch: sr.Epoch,
@@ -104,9 +105,7 @@ func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
 		Force:         true,
 		AllowDataLoss: false,
 	})
-	require.NoError(t, err)
-	v1ForceSR, _ := v1Force.Shard(1)
-	require.Equal(t, nonReplica, v1ForceSR.Primary)
+	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 
 	// Under v1, legacy CmdExpandInSync without CmdBeginExpand is allowed.
 	v1Expanded, err := tbl.Apply(cluster.Command{

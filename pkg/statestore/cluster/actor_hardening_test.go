@@ -78,7 +78,7 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	}
 	require.NoError(t, folNode.ReconcileTable(ctx, tbl))
 	require.NoError(t, primNode.ReconcileTable(ctx, tbl))
-	waitUntil(t, 2*time.Second, "initial primary opens", func() bool {
+	waitUntilSim(t, clk, 20*time.Second, "initial primary opens", func() bool {
 		clk.Advance(20 * time.Millisecond)
 		_, _ = primNode.SendReport(ctx)
 		_, _ = folNode.SendReport(ctx)
@@ -122,7 +122,7 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	// Heal partition so the first transfer completes FlushPeers and commits CmdTransferPrimary.
 	mt.Heal(primNode.Addr(), folNode.Addr())
 	var err1 error
-	waitUntil(t, 5*time.Second, "first transfer completes after heal", func() bool {
+	waitUntilSim(t, clk, 30*time.Second, "first transfer completes after heal", func() bool {
 		clk.Advance(15 * time.Millisecond)
 		select {
 		case err1 = <-errCh1:
@@ -132,8 +132,13 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 		}
 	})
 	require.NoError(t, err1)
-	wErr := <-writeDone
-	_ = wErr
+	// the transfer flushes every staged record to the target before it fences
+	// the old primary.  the write staged during the partition is on the new
+	// primary, and its caller sees success or an unknown outcome, never a
+	// definite failure.
+	if wErr := <-writeDone; wErr != nil {
+		require.ErrorIs(t, wErr, engine.ErrMutationOutcomeUnknown)
+	}
 
 	// Reconcile Term 2 onto both nodes and verify zero dual serving primaries.
 	tbl2 := coord.Table()
@@ -156,6 +161,9 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	exists, err := folNode.Engine(sid).Exists(ctx, id1)
 	require.NoError(t, err)
 	require.True(t, exists)
+	exists, err = folNode.Engine(sid).Exists(ctx, id2)
+	require.NoError(t, err)
+	require.True(t, exists, "a write acknowledged before the transfer must exist on the new primary")
 }
 
 // TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite
@@ -205,16 +213,25 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 	require.NoError(t, prim.replica.ApplyTable(ctx, tbl1))
 	grantLease(prim.replica, clk, 30*time.Second)
 
-	// Commit write W1 on primary so folB holds W1 durably in its WAL, then
-	// partition folB immediately after W1 commits so folB's local committedLSN
-	// still lags W1's LSN (W1 was acked by folB before LeaderCommittedLSN=W1
-	// was piggybacked back).
+	// commit write W on the primary.  the transport drops every batch to folB
+	// that carries the commit of W, so folB acks W durably but its own
+	// committed LSN stays one record below W.
+	lsnW := prim.eng.CommittedLSN() + 1
+	mt.SetDropHook(func(_, to string, msgID uint8, payload []byte, _ bool) error {
+		if to != folB.addr || msgID != cluster.MsgReplBatch {
+			return nil
+		}
+		if b, decErr := cluster.DecodeReplBatch(payload); decErr == nil && b.LeaderCommittedLSN >= lsnW {
+			return cluster.ErrPeerUnavailable
+		}
+		return nil
+	})
 	idW := makeClusterRunID(9210)
 	_, err = prim.eng.Create(ctx, makeClusterCreateState(idW, "lagging-commit-acked-W"))
 	require.NoError(t, err)
-	lsnW := prim.eng.CommittedLSN()
-	require.Greater(t, lsnW, uint64(0))
-	require.GreaterOrEqual(t, folB.eng.DurableLSN(), lsnW, "folB must hold W durably on disk")
+	require.Equal(t, lsnW, prim.eng.CommittedLSN())
+	require.Equal(t, lsnW, folB.eng.DurableLSN(), "folB must hold W durably on disk")
+	require.Equal(t, lsnW-1, folB.eng.CommittedLSN(), "folB must not know that W committed")
 
 	// Partition prim and folC from folB while folB's local CommittedLSN may lag lsnW.
 	mt.Partition(prim.addr, folB.addr)
@@ -274,7 +291,8 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 	require.NoError(t, err)
 	require.NoError(t, folB.replica.ApplyTable(ctx, tbl4))
 	clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 50*time.Millisecond)
-	waitUntil(t, 5*time.Second, "folB opens at Term 4", func() bool {
+	waitUntilSim(t, clk, 30*time.Second, "folB opens at Term 4", func() bool {
+		clk.Advance(20 * time.Millisecond)
 		grantLease(folB.replica, clk, 30*time.Second)
 		return folB.replica.Mode() == cluster.ModePrimary && folB.replica.CurrentTerm() == 4 && folB.replica.IsOpen()
 	})
@@ -389,6 +407,8 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 		fencedYetOpen  atomic.Bool
 		transferWon    atomic.Int32
 		transferInProg atomic.Int32
+		transferLate   atomic.Int32
+		transferOther  atomic.Value
 	)
 
 	// Goroutine 1: rapid same-term Table.Version bumps + ApplyTable.
@@ -415,10 +435,17 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			tErr := prim.replica.ExecuteTransferPrimary(ctx, fol.id, sr.Term)
-			if tErr == nil {
+			switch {
+			case tErr == nil:
 				transferWon.Add(1)
-			} else if errors.Is(tErr, cluster.ErrTransferInProgress) {
+			case errors.Is(tErr, cluster.ErrTransferInProgress):
 				transferInProg.Add(1)
+			case errors.Is(tErr, cluster.ErrNotPrimary), errors.Is(tErr, cluster.ErrTermStale):
+				// the second caller reached the event loop after the first
+				// transfer finished.
+				transferLate.Add(1)
+			default:
+				transferOther.Store(tErr)
 			}
 		}()
 	}
@@ -448,6 +475,8 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 	wg.Wait()
 	require.False(t, fencedYetOpen.Load(), "replica must never be open while backing store is fenced")
 	require.Equal(t, int32(1), transferWon.Load(), "exactly one concurrent transfer must succeed")
+	require.Nil(t, transferOther.Load(), "the losing transfer caller got an unexpected error")
+	require.Equal(t, int32(1), transferInProg.Load()+transferLate.Load(), "the losing transfer caller must be rejected")
 
 	// Settle final table on both replicas and confirm clean primary serving.
 	finalTbl := coord.Table()
@@ -475,10 +504,11 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 	}
 	traceMu.Unlock()
 	require.Greater(t, actions["DeliverTable"], 0)
-	require.Greater(t, actions["PromoteAppendBarrier"], 0)
-	require.Greater(t, actions["ConfirmTermBarrier"], 0)
-	require.Greater(t, actions["PrepareTransfer"], 0)
-	require.Greater(t, actions["CommitTransferPrimary"], 0)
+	// one promotion at term 1 and one at term 2, and exactly one transfer.
+	require.Equal(t, 2, actions["PromoteAppendBarrier"])
+	require.Equal(t, 2, actions["ConfirmTermBarrier"])
+	require.Equal(t, 1, actions["PrepareTransfer"])
+	require.Equal(t, 1, actions["CommitTransferPrimary"])
 }
 
 // gatingFileStore wraps a sys.FileStore to pause WAL writes when armed so tests
@@ -683,8 +713,10 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 		t.Fatal("timed out waiting for follower truncation to enter ModeRecovering")
 	}
 
-	// BuildReport MUST return immediately without blocking while ModeRecovering
-	// holds the truncation path, and MUST report Role == "recovering"!
+	// BuildReport must return without blocking while ModeRecovering runs the
+	// truncation, and must report Role "recovering".  the truncation stays
+	// parked in the WAL fsync until the gate opens, so a BuildReport that waits
+	// on it never returns.
 	reportCh := make(chan cluster.ShardReport, 1)
 	go func() {
 		reportCh <- fNode.replica.BuildReport()
@@ -692,7 +724,7 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 	var rep cluster.ShardReport
 	select {
 	case rep = <-reportCh:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		t.Fatal("BuildReport blocked while follower suffix truncation was running")
 	}
 	require.Equal(t, "recovering", rep.Role, fmt.Sprintf("expected recovering role, got %+v", rep))

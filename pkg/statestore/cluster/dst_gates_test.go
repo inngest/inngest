@@ -214,6 +214,10 @@ type gateCluster struct {
 	// MsgReplBatch ApplyReplicated calls when walDelay == 0, avoiding synthetic
 	// multi-hundred-millisecond apply latency samples in tests.
 	replClockMu sync.RWMutex
+	// onCrash and onRestart run in the test goroutine after crashNode and
+	// restartNode.  the trace recorder uses them to record the faults.
+	onCrash   func(nodeID string)
+	onRestart func(nodeID, bootID string)
 }
 
 func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
@@ -508,6 +512,75 @@ func (gc *gateCluster) advanceClock(d time.Duration) {
 	gc.replClockMu.Unlock()
 }
 
+// simWaitWallLimit stops a sim-time wait whose condition never advances the
+// sim clock.  it is not a test budget.
+const simWaitWallLimit = 90 * time.Second
+
+// waitUntilSim polls cond, which must advance clk, until it returns true.  it
+// fails after simBudget of sim time, so a loaded machine gets as many polls as
+// an idle one.  diag adds cluster state to the failure message.
+func waitUntilSim(t *testing.T, clk *sim.SimClock, simBudget time.Duration, desc string, cond func() bool, diag ...func() string) {
+	t.Helper()
+	start := clk.MonoNow()
+	wallLimit := time.Now().Add(simWaitWallLimit)
+	detail := func() string {
+		var out string
+		for _, d := range diag {
+			out += "\n" + d()
+		}
+		return out
+	}
+	for {
+		if cond() {
+			return
+		}
+		if elapsed := clk.MonoNow() - start; elapsed >= simBudget {
+			t.Fatalf("waited %s of sim time for %s%s", elapsed, desc, detail())
+		}
+		if time.Now().After(wallLimit) {
+			t.Fatalf("sim clock moved %s in %s of wall time while waiting for %s%s", clk.MonoNow()-start, simWaitWallLimit, desc, detail())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// shardDiag returns each shard row and the report of each of its replicas as
+// text.
+func (gc *gateCluster) shardDiag() string {
+	tbl := gc.coord.Table()
+	var out string
+	for _, row := range tbl.Shards {
+		out += fmt.Sprintf("shard %d primary=%s term=%d minCommittedTerm=%d epoch=%d inSync=%v expanding=%v waitLease=%v\n",
+			row.ShardID, row.Primary, row.Term, row.MinCommittedTerm, row.Epoch, row.InSync, row.Expanding, row.WaitLeaseBeforeOpen)
+		for _, nid := range row.Replicas {
+			n := gc.nodes[nid]
+			if n == nil || n.Replica(row.ShardID) == nil {
+				out += fmt.Sprintf("  %s: no replica\n", nid)
+				continue
+			}
+			rep := n.Replica(row.ShardID).BuildReport()
+			out += fmt.Sprintf("  %s: role=%s open=%v term=%d epoch=%d durable=%d applied=%d committed=%d needsCatchup=%v applyP99us=%d canExpand=%v\n",
+				nid, rep.Role, rep.Open, rep.Term, rep.Epoch, rep.DurableLSN, rep.AppliedLSN, rep.CommittedLSN, rep.NeedsCatchup,
+				rep.LocalApplyP99US, gc.ctrl.CanExpandInSync(nid, row.ShardID, gc.clk.MonoNow()))
+		}
+	}
+	return out
+}
+
+// sleepSim blocks until clk moves forward by d or stop closes.  another
+// goroutine must advance clk.
+func sleepSim(clk *sim.SimClock, d time.Duration, stop <-chan struct{}) {
+	ch := make(chan struct{})
+	timer := clk.AfterFunc(d, func() {
+		close(ch)
+	})
+	select {
+	case <-ch:
+	case <-stop:
+		timer.Stop()
+	}
+}
+
 // addAndStartNode adds a brand-new storage node to an existing cluster,
 // registers it in the routing table, and starts its background loops.
 func (gc *gateCluster) addAndStartNode(spec gateNodeSpec, bootID string) *cluster.Node {
@@ -552,6 +625,9 @@ func (gc *gateCluster) crashNode(nodeID string, mode sim.PowerLossMode) {
 		_ = rc.Close()
 		delete(gc.remoteCoords, nodeID)
 	}
+	if gc.onCrash != nil {
+		gc.onCrash(nodeID)
+	}
 }
 
 // restartNode boots a previously crashed node against its surviving SimFS disk
@@ -565,6 +641,9 @@ func (gc *gateCluster) restartNode(nodeID, newBootID string) *cluster.Node {
 	gc.nodeCancels[nodeID] = nodeCancel
 	if err := gc.nodes[nodeID].Start(nodeCtx); err != nil {
 		gc.t.Fatalf("restart Start %s: %v", nodeID, err)
+	}
+	if gc.onRestart != nil {
+		gc.onRestart(nodeID, newBootID)
 	}
 	return gc.nodes[nodeID]
 }
@@ -2293,6 +2372,25 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 			// Helper: partition a node (network + coordinator), step failover or
 			// shrink, then heal and wait until every shard returns to RF=2.
 			injectPartitionAndHeal := func(failover bool) {
+				// a primary can shrink a slow follower out of the in-sync set
+				// between faults.  if the victim is then the only in-sync member
+				// of a shard, no failover is possible and the shard stays down
+				// until the victim heals.  so wait for RF=2 on every shard first.
+				var rfTicks int
+				waitUntilSim(t, gc.clk, 40*time.Second, "every shard back at RF=2 before the fault", func() bool {
+					gc.advanceClock(10 * time.Millisecond)
+					rfTicks++
+					if rfTicks%10 == 0 {
+						gc.sendAllReports(ctx)
+					}
+					for _, row := range gc.coord.Table().Shards {
+						if len(row.InSync) != 2 || row.MinCommittedTerm != row.Term {
+							return false
+						}
+					}
+					return true
+				}, gc.shardDiag)
+
 				tbl := gc.coord.Table()
 				targetShard := tbl.RunShardIDs[rng.IntN(len(tbl.RunShardIDs))]
 				sr, _ := tbl.Shard(targetShard)
@@ -2329,8 +2427,12 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						}
 					}
 				}
-				gc.mt.Isolate(victimAddr)
+				// cut the victim from the coordinator before its peers.  in the other
+				// order a victim primary can shrink a peer out of the in-sync set
+				// first, and a shard whose in-sync set is only the victim has no
+				// candidate for failover.
 				gc.nodePart[victim].Store(true)
+				gc.mt.Isolate(victimAddr)
 
 				// Advance clock past LeaseTTL + MaxDrift + NodeDeadAfter while healthy
 				// peers continue reporting so Controller performs failover / shrink.
@@ -2345,7 +2447,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				// Wait until every shard's active primary is open, barrier-confirmed,
 				// and has reconciled the post-shrink epoch.
 				var openTicks int
-				waitUntil(t, 5*time.Second, "healthy primaries open during partition", func() bool {
+				waitUntilSim(t, gc.clk, 60*time.Second, "healthy primaries open during partition", func() bool {
 					gc.advanceClock(25 * time.Millisecond)
 					openTicks++
 					if openTicks%10 == 0 {
@@ -2362,7 +2464,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						}
 					}
 					return true
-				})
+				}, gc.shardDiag)
 				gc.sendAllReports(ctx)
 				if _, err := gc.client.RefreshTable(ctx); err != nil {
 					t.Fatalf("RefreshTable during partition: %v", err)
@@ -2389,7 +2491,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 
 				// Wait until healed victim rejoins all InSync sets.
 				var healTicks int
-				waitUntil(t, 8*time.Second, fmt.Sprintf("healed %s rejoins all InSync sets", victim), func() bool {
+				waitUntilSim(t, gc.clk, 40*time.Second, fmt.Sprintf("healed %s rejoins all InSync sets", victim), func() bool {
 					gc.advanceClock(10 * time.Millisecond)
 					healTicks++
 					if healTicks%10 == 0 {
@@ -2402,7 +2504,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						}
 					}
 					return true
-				})
+				}, gc.shardDiag)
 				// Advance SimClock past Replicator's max peer retry backoff (100ms)
 				// in 1ms steps so any pre-heal retry timer on peers finishes cleanly.
 				for range 150 {
@@ -2764,6 +2866,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				}
 			}
 
+			var conformRec atomic.Pointer[protocolTraceRecorder]
 			gc := newGateCluster(t, gateClusterOpts{
 				baseMS:         1_760_000_000_000 + int64(seed)*100_000,
 				nodes:          specs,
@@ -2773,6 +2876,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				commitLevel:    cluster.CommitLevelAll,
 				reportInterval: 300 * time.Millisecond,
 				prodTopology:   prof.prodTopology,
+				traceSink:      chaosConformSink(&conformRec),
 				engineOpts: []engine.Option{
 					engine.WithArenaBytes(4 << 20),
 					engine.WithMaxOverflowBytes(4 << 20),
@@ -3195,6 +3299,8 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 				}
 			}
+
+			rec := startChaosConform(t, gc, shardID, &conformRec)
 
 			// Initial write burst.
 			runWriteBurst(3)
@@ -3625,6 +3731,8 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 				}
 			}
+
+			checkChaosConform(t, gc, rec)
 		})
 	}
 }

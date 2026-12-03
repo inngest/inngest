@@ -221,6 +221,10 @@ func (c *MemCoordinator) Propose(ctx context.Context, cmd Command) (*Table, erro
 			cmd.LeaderNowMS = nowMS
 		}
 	}
+	if cmd.Type == CmdInit && cmd.ProtocolVersion == 0 {
+		// a new table starts at the newest table protocol of this binary.
+		cmd.ProtocolVersion = CurrentTableProtocolVersion
+	}
 	prev := c.table
 	next, err := prev.Apply(cmd)
 	if err != nil {

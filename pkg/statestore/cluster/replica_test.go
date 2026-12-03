@@ -92,6 +92,7 @@ type testNodeOpts struct {
 	catchupStallTimeout     time.Duration
 	onReemitIdemTombstone   cluster.IdemTombstoneEmitter
 	onSlowFollower          func(peerID string, isHardTimeout bool, p99US uint64)
+	proposeFunc             func(ctx context.Context, cmd cluster.Command) (*cluster.Table, error)
 }
 
 func newTestReplicaNode(
@@ -137,6 +138,10 @@ func newTestReplicaNode(
 		engine.WithAuxSpillStore(auxFS),
 		engine.WithSharedWAL(walCoord),
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
+		// the same commit tracking and start fence as Node.mountShard, so a
+		// restart test replays the WAL the way production does.
+		engine.WithCommitTracking(true),
+		engine.WithStartFenced(true),
 	)
 	if err != nil {
 		_ = walCoord.Close()
@@ -169,6 +174,7 @@ func newTestReplicaNode(
 		CatchupStallTimeout:     opts.catchupStallTimeout,
 		OnReemitIdemTombstone:   opts.onReemitIdemTombstone,
 		OnSlowFollower:          opts.onSlowFollower,
+		ProposeFunc:             opts.proposeFunc,
 	})
 	if err != nil {
 		_ = eng.Close()

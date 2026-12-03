@@ -1235,6 +1235,9 @@ func TestPrepareTransferNotRePromotedByUnrelatedTableVersionBump(t *testing.T) {
 	require.False(t, prim2.Replica(sid2).IsOpen(), "definitive rejection must keep lease revoked until fresh SendReport")
 	require.False(t, prim2.Replica(sid2).HasPlannedTransfer(sr2.Term))
 
+	// a report sent at the clock reading of the revoke can be older than the
+	// revoke, so the fresh report goes out after the clock moves.
+	clk.Advance(time.Millisecond)
 	_, err = prim2.SendReport(ctx)
 	require.NoError(t, err)
 	require.Equal(t, cluster.ModePrimary, prim2.Replica(sid2).Mode())

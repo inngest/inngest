@@ -592,11 +592,11 @@ func TestCommitSpilledClaimsRenewDoesNotEmitSpuriousReleaseOverride(t *testing.T
 	st.slots[slot].spilling = true
 	st.mu.Unlock()
 
-	// Concurrent renewal extends expiry while spilling == true.
+	// a replayed renew record of the same token extends the expiry while the
+	// spill is in flight.
 	clk.Advance(time.Minute)
-	ok, err := eng.RenewFinalizationByID(ctx, md, origToken, 30*time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("RenewFinalizationByID while spilling: ok=%v err=%v", ok, err)
+	if err := eng.claims.replayClaim(ck, origToken, clk.NowMS()+(30*time.Minute).Milliseconds(), 0, 0, clk.NowMS()); err != nil {
+		t.Fatalf("replayClaim renew while spilling: %v", err)
 	}
 
 	// Complete the in-flight spill for the pre-renewal snapshot.

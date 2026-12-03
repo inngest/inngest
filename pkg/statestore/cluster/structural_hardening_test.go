@@ -102,7 +102,7 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 
 	sid := coord.Table().RunShardIDs[0]
 	otherSID := coord.Table().RunShardIDs[1]
-	waitUntil(t, 5*time.Second, "all shards open", func() bool {
+	waitUntilSim(t, clk, 50*time.Second, "all shards open", func() bool {
 		clk.Advance(20 * time.Millisecond)
 		for _, sp := range specs {
 			_, _ = nodes[sp.ID].SendReport(ctx)
@@ -154,7 +154,7 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 		NodeID:        spareID,
 	})
 	require.NoError(t, err)
-	waitUntil(t, 5*time.Second, "spareID joins InSync", func() bool {
+	waitUntilSim(t, clk, 60*time.Second, "spareID joins InSync", func() bool {
 		clk.Advance(25 * time.Millisecond)
 		for _, sp := range specs {
 			_, _ = nodes[sp.ID].SendReport(ctx)
@@ -214,7 +214,7 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	waitUntil(t, 5*time.Second, "removedID rejoins InSync via full catchup", func() bool {
+	waitUntilSim(t, clk, 60*time.Second, "removedID rejoins InSync via full catchup", func() bool {
 		clk.Advance(25 * time.Millisecond)
 		for _, sp := range specs {
 			_, _ = nodes[sp.ID].SendReport(ctx)
@@ -234,7 +234,7 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 	// after removal) exists intact.
 	curSR, _ = coord.Table().Shard(sid)
 	require.NoError(t, nodes[primID].SendTransferPrimary(ctx, primID, sid, removedID, curSR.Term))
-	waitUntil(t, 5*time.Second, "removedID opens as new primary", func() bool {
+	waitUntilSim(t, clk, 50*time.Second, "removedID opens as new primary", func() bool {
 		clk.Advance(20 * time.Millisecond)
 		for _, sp := range specs {
 			_, _ = nodes[sp.ID].SendReport(ctx)
@@ -557,12 +557,15 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, n1.ReconcileTable(ctx, coord.Table()))
 	require.NoError(t, n2.ReconcileTable(ctx, coord.Table()))
-	waitUntil(t, 5*time.Second, "sid1 primary n2 opens", func() bool {
+	// both shards confirm their barriers first.  a later barrier on sid0 bumps
+	// its epoch and makes the shrink below fail on a stale epoch.
+	waitUntilSim(t, clk, 50*time.Second, "sid1 primary n2 opens and sid0 confirms its barrier", func() bool {
 		clk.Advance(20 * time.Millisecond)
 		_, _ = n1.SendReport(ctx)
 		_, _ = n2.SendReport(ctx)
+		sr0, _ := coord.Table().Shard(sid0)
 		sr1, _ := coord.Table().Shard(sid1)
-		return sr1.MinCommittedTerm == sr1.Term && n2.Replica(sid1).IsOpen()
+		return sr0.MinCommittedTerm == sr0.Term && sr1.MinCommittedTerm == sr1.Term && n2.Replica(sid1).IsOpen()
 	})
 
 	// Drop sid0 to RF=1 (and stop its shrunk follower so sid0 stays stably at
@@ -603,13 +606,13 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 	writeCtx, cancelWrite := context.WithCancel(ctx)
 	defer cancelWrite()
 	writeDone := make(chan error, 1)
+	writeID := gateRunID(uint64(clk.NowMS()), 777)
 	go func() {
-		id := gateRunID(uint64(clk.NowMS()), 777)
-		_, wErr := n2.Engine(sid1).Create(writeCtx, gateCreateState(id, "forwarded-timeout-shrink", 32))
+		_, wErr := n2.Engine(sid1).Create(writeCtx, gateCreateState(writeID, "forwarded-timeout-shrink", 32))
 		writeDone <- wErr
 	}()
 
-	waitUntil(t, 5*time.Second, "n2 forwards MsgLeaderTimeoutShrinkReq to leader controller", func() bool {
+	waitUntilSim(t, clk, 100*time.Second, "n2 forwards MsgLeaderTimeoutShrinkReq to leader controller", func() bool {
 		clk.Advance(40 * time.Millisecond)
 		_, _ = n1.SendReport(ctx)
 		_, _ = n2.SendReport(ctx)
@@ -629,15 +632,23 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 			break
 		}
 	}
-	waitUntil(t, 5*time.Second, "forwarded timeout shrink succeeds once follower is dead", func() bool {
+	waitUntilSim(t, clk, 120*time.Second, "forwarded timeout shrink succeeds once follower is dead", func() bool {
 		clk.Advance(50 * time.Millisecond)
 		_, _ = n2.SendReport(ctx)
 		sr1, _ := coord.Table().Shard(sid1)
 		return slices.Equal(sr1.InSync, []string{"n2"})
 	})
-	cancelWrite()
-	wErr := <-writeDone
-	_ = wErr
+	// with n1 out of the in-sync set, the write that waited on n1 commits on
+	// n2 alone.
+	select {
+	case wErr := <-writeDone:
+		require.NoError(t, wErr)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the write blocked on dead follower n1 did not commit after the shrink")
+	}
+	exists, err := n2.Engine(sid1).Exists(ctx, writeID)
+	require.NoError(t, err)
+	require.True(t, exists)
 }
 
 type countingCoord struct {
@@ -730,18 +741,51 @@ func TestRefusedPromotionDoesNotCauseSendReportStorm(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Wait briefly for watchLoop to observe the new table and hit refused promotion,
-	// then reset counter and advance 900ms (3 normal report intervals).
-	time.Sleep(40 * time.Millisecond)
+	// the forced election does not wait for a lease, so the refusal is
+	// synchronous.  the watch loop sees the same refusal for this table.
+	require.ErrorIs(t, n1.ReconcileTable(ctx, memCoord.Table()), cluster.ErrCatchupAborted)
+	const maxReports = 8
+	waitReportsQuiet(t, cc, clk, -1, maxReports)
+	timers := clk.Pending()
 	cc.reportCount.Store(0)
 
+	// advance 900ms of sim time, 3 report intervals.  after each step the
+	// report loop sends its report and arms its next timer before the next
+	// step, so the count is exact.
 	for range 18 {
 		clk.Advance(50 * time.Millisecond)
-		time.Sleep(5 * time.Millisecond)
+		waitReportsQuiet(t, cc, clk, timers, maxReports)
 	}
 
 	reports := cc.reportCount.Load()
-	require.LessOrEqual(t, reports, int64(8), "refused promotion must not trigger a SendReport storm (got %d reports in 900ms)", reports)
+	require.Equal(t, int64(3), reports, "a refused promotion must add no reports to the 3 periodic reports in 900ms")
+}
+
+// waitReportsQuiet waits until the report count of cc stays the same for 20
+// polls in a row and clk has timers armed again (timers < 0 skips that check).
+// a fired report timer is armed again only after its report is sent.  it fails
+// as soon as the count passes limit, because a report storm never goes quiet.
+func waitReportsQuiet(t *testing.T, cc *countingCoord, clk *sim.SimClock, timers int, limit int64) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	last := cc.reportCount.Load()
+	quiet := 0
+	for quiet < 20 || (timers >= 0 && clk.Pending() < timers) {
+		if time.Now().After(deadline) {
+			t.Fatalf("reports did not go quiet, count %d, timers %d of %d", cc.reportCount.Load(), clk.Pending(), timers)
+		}
+		time.Sleep(time.Millisecond)
+		cur := cc.reportCount.Load()
+		if cur > limit {
+			t.Fatalf("refused promotion triggered a SendReport storm: %d reports", cur)
+		}
+		if cur == last {
+			quiet++
+			continue
+		}
+		last = cur
+		quiet = 0
+	}
 }
 
 // TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError verifies that an idle
@@ -784,6 +828,7 @@ func TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError(t *testing.T) {
 		err       error
 	}
 	resCh := make(chan rpcResult, 1)
+	timersBefore := clk.Pending()
 	go func() {
 		id, b, rErr := n1.HandleRPC(ctx, cluster.MsgWatchTableReq, cluster.EncodeWatchTableReq(cluster.WatchTableReq{
 			AfterVersion: curVer,
@@ -792,8 +837,16 @@ func TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError(t *testing.T) {
 		resCh <- rpcResult{respID: id, respBytes: b, err: rErr}
 	}()
 
-	// Wait until Watch is parked, then advance SimClock past TimeoutMS.
-	time.Sleep(15 * time.Millisecond)
+	// the long poll arms one sim timer for TimeoutMS.  wait for it, then
+	// advance the sim clock past it.
+	waitUntil(t, 10*time.Second, "MsgWatchTableReq arms its idle timeout", func() bool {
+		return clk.Pending() > timersBefore
+	})
+	select {
+	case res := <-resCh:
+		t.Fatalf("MsgWatchTableReq returned before its idle timeout: %+v", res)
+	default:
+	}
 	clk.Advance(250 * time.Millisecond)
 
 	select {

@@ -934,10 +934,14 @@ func (s *idemStore) ensureTombstoneKeyWithExpAndLSNLocked(st *idemStripe, ik ide
 		existing := &st.slots[existingSlot]
 		if nowMS < existing.expiresAtMS {
 			if existing.runID == runID {
-				existing.isTombstone = true
-				if walLSN > 0 {
+				// a key that is already a tombstone keeps the walLSN of its older
+				// record.  a truncate can still remove the new record, so a WAL
+				// reclaim keeps the older record or spills the tombstone to the
+				// aux spill store.
+				if walLSN > 0 && (!existing.isTombstone || existing.walLSN == 0) {
 					existing.walLSN = walLSN
 				}
+				existing.isTombstone = true
 				if expiresAtMS > 0 && expiresAtMS < existing.expiresAtMS {
 					existing.expiresAtMS = expiresAtMS
 					st.fifoUnlinkLocked(existingSlot)
@@ -1087,6 +1091,10 @@ func (s *idemStore) restoreKeyWithLSN(ik idemKey, runID ulid.ULID, isTombstone b
 		ent := &st.slots[existingSlot]
 		if currentNowMS < ent.expiresAtMS {
 			if ent.runID == runID {
+				// a key that is already a tombstone keeps the walLSN of its older
+				// record.  a restart replays records above the commit point, and
+				// a truncate can still remove them.
+				keepLSN := ent.isTombstone && ent.walLSN > 0
 				upgraded := isTombstone && !ent.isTombstone
 				if upgraded {
 					ent.isTombstone = true
@@ -1101,7 +1109,7 @@ func (s *idemStore) restoreKeyWithLSN(ik idemKey, runID ulid.ULID, isTombstone b
 						updateExpiry = expiresAtMS != ent.expiresAtMS
 					}
 				}
-				if walLSN > ent.walLSN {
+				if walLSN > ent.walLSN && !keepLSN {
 					ent.walLSN = walLSN
 				}
 				if updateExpiry {
@@ -1302,7 +1310,8 @@ type claimEntry struct {
 	released        bool     // 54 (released while spilling/overridePending; spiller must emit IsReleased:true)
 	overridePending uint8    // 55 (in-flight IsReleased override writes; Release defers slot free while > 0)
 	everSpilled     bool     // 56 (claim was mirrored to auxSpillStore while remaining hot)
-	_               [7]byte  // 57..64
+	releasePending  bool     // 57 (Release waits for its WAL record; the claim stays active)
+	_               [6]byte  // 58..64
 }
 
 // Compile-time assertion: claimEntry MUST be exactly 64 bytes (1 cache line).
@@ -1745,6 +1754,7 @@ func (st *claimStripe) tryPutLocked(k claimKey, token uint64, expiresAtMS int64,
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
 		ent.released = false
+		ent.releasePending = false
 		ent.everSpilled = false
 		st.fifoLinkTailLocked(existingSlot)
 		return ent, nil
@@ -1835,6 +1845,7 @@ func (s *claimStore) tryClaimWithHooks(
 		ent.expiresAtMS = expiresAtMS
 		ent.walLSN = walLSN
 		ent.released = false
+		ent.releasePending = false
 		ent.everSpilled = false
 		st.fifoLinkTailLocked(existingSlot)
 		st.mu.Unlock()
@@ -1873,8 +1884,11 @@ func (s *claimStore) tryClaimWithHooks(
 }
 
 // replayClaim installs a persisted finalization claim during WAL replay,
-// maintaining ascending expiresAtMS FIFO order.
-func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64, currentNowMS int64) error {
+// maintaining ascending expiresAtMS FIFO order.  existing WAL files can have a
+// second record for the same token, which renews the claim.  while that record
+// is above commitLSN the claim keeps its older walLSN, which a truncate of the
+// record needs.
+func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64, commitLSN uint64, currentNowMS int64) error {
 	if s.closed.Load() {
 		return ErrArenaClosed
 	}
@@ -1901,13 +1915,15 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 	if existingSlot := st.findSlotLocked(ck); existingSlot != NilSlot {
 		st.fifoUnlinkLocked(existingSlot)
 		ent := &st.slots[existingSlot]
+		renew := ent.token == token && !ent.released
 		ent.token = token
 		ent.expiresAtMS = expiresAtMS
 		ent.spilling = false
 		ent.released = false
+		ent.releasePending = false
 		ent.overridePending = 0
 		ent.everSpilled = false
-		if walLSN > ent.walLSN {
+		if walLSN > ent.walLSN && (!renew || walLSN <= commitLSN) {
 			ent.walLSN = walLSN
 		}
 		st.fifoInsertByExpiryLocked(existingSlot)
@@ -2057,7 +2073,9 @@ func (s *claimStore) advanceCheckpointedLSN(entries []walCheckpointClaim, newLSN
 }
 
 // replayRelease applies a persisted token-fenced claim release during WAL replay.
-func (s *claimStore) replayRelease(ck claimKey, token uint64) {
+// with pending set the release record is not committed, and the claim stays
+// active with releasePending the same as during a live release.
+func (s *claimStore) replayRelease(ck claimKey, token uint64, pending bool) {
 	if s.closed.Load() {
 		return
 	}
@@ -2068,6 +2086,10 @@ func (s *claimStore) replayRelease(ck claimKey, token uint64) {
 		return
 	}
 	if slot := st.findSlotLocked(ck); slot != NilSlot && st.slots[slot].token == token {
+		if pending {
+			st.slots[slot].releasePending = true
+			return
+		}
 		st.freeSlotLocked(slot)
 	}
 }

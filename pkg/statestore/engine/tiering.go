@@ -2417,8 +2417,14 @@ func (e *Engine) restoreDeleteTombstoneWithSpill(ik idemKey, runID ulid.ULID, ex
 // replayClaimWithSpill restores a finalization claim into e.claims during WAL
 // recovery, spilling the target stripe to e.auxSpill on demand if full.
 func (e *Engine) replayClaimWithSpill(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64, currentNowMS int64) error {
+	// follower apply and an unbounded rebuild apply only committed records.  a
+	// restart and a bounded rebuild also replay records above the commit point.
+	commitLSN := uint64(math.MaxUint64)
+	if e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() {
+		commitLSN = e.committedLSN.Load()
+	}
 	for {
-		err := e.claims.replayClaim(ck, token, expiresAtMS, walLSN, currentNowMS)
+		err := e.claims.replayClaim(ck, token, expiresAtMS, walLSN, commitLSN, currentNowMS)
 		if !errors.Is(err, ErrClaimFull) || e.auxSpill == nil {
 			return err
 		}
@@ -2492,6 +2498,9 @@ func (e *Engine) FlushTombstones() error {
 func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 	if e.cold == nil {
 		return nil
+	}
+	if err := e.queueCommittedColdDeletesLocked(); err != nil {
+		return err
 	}
 	var (
 		durableLSN uint64
@@ -2774,6 +2783,100 @@ type unpersistedColdDelete struct {
 	queuedGen uint32
 }
 
+// coldDeleteAwaitingCommit is the cold delete of the cold record at loc.  the
+// cold store stays unchanged until the WAL record at lsn commits.
+type coldDeleteAwaitingCommit struct {
+	gen uint32
+	loc cold.ColdLoc
+	lsn uint64
+}
+
+// deferColdDeleteUntilCommit records a cold delete for
+// queueCommittedColdDeletesLocked.  it returns false when runID already has a
+// cold delete that waits, and the caller then deletes loc at once.
+func (e *Engine) deferColdDeleteUntilCommit(runID ulid.ULID, gen uint32, loc cold.ColdLoc, lsn uint64) bool {
+	e.tombMu.Lock()
+	defer e.tombMu.Unlock()
+	if _, ok := e.coldDeletesAwaitingCommit[runID]; ok {
+		return false
+	}
+	if e.coldDeletesAwaitingCommit == nil {
+		e.coldDeletesAwaitingCommit = make(map[ulid.ULID]coldDeleteAwaitingCommit)
+	}
+	e.coldDeletesAwaitingCommit[runID] = coldDeleteAwaitingCommit{
+		gen: gen,
+		loc: loc,
+		lsn: lsn,
+	}
+	return true
+}
+
+// queueCommittedColdDeletesLocked queues in the cold store each waiting cold
+// delete whose WAL record committed.  the caller holds lifecycleMu.  while it
+// runs, inFlightColdDeletes keeps FlushDirtyForSnapshot from sealing a
+// snapshot without these tombstones.
+func (e *Engine) queueCommittedColdDeletesLocked() error {
+	committed := e.committedLSN.Load()
+	type readyDelete struct {
+		runID ulid.ULID
+		del   coldDeleteAwaitingCommit
+	}
+	var ready []readyDelete
+	e.tombMu.Lock()
+	for runID, del := range e.coldDeletesAwaitingCommit {
+		if del.lsn <= committed {
+			ready = append(ready, readyDelete{
+				runID: runID,
+				del:   del,
+			})
+			delete(e.coldDeletesAwaitingCommit, runID)
+		}
+	}
+	if len(ready) > 0 {
+		e.inFlightColdDeletes.Add(1)
+	}
+	e.tombMu.Unlock()
+	if len(ready) == 0 {
+		return nil
+	}
+	defer func() {
+		e.inFlightColdDeletes.Add(-1)
+		e.notifyColdDeleteDone()
+	}()
+
+	for i, r := range ready {
+		_, flushed, err := e.cold.DeleteRunWithLSN(r.runID, r.del.gen, r.del.loc, r.del.lsn)
+		if len(flushed) > 0 {
+			if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
+				advanceAtomicMax(&e.coldMaxFlushedLSN, maxTombLSN)
+			}
+		}
+		if err != nil {
+			// the next pass tries the remaining deletes again.  their WAL pins
+			// in unpersistedColdDeletes stay until then.
+			e.tombMu.Lock()
+			if e.coldDeletesAwaitingCommit == nil {
+				e.coldDeletesAwaitingCommit = make(map[ulid.ULID]coldDeleteAwaitingCommit)
+			}
+			for _, rest := range ready[i:] {
+				if _, ok := e.coldDeletesAwaitingCommit[rest.runID]; !ok {
+					e.coldDeletesAwaitingCommit[rest.runID] = rest.del
+				}
+			}
+			e.tombMu.Unlock()
+			return err
+		}
+		e.markQueuedColdDelete(r.runID, r.del.gen)
+		if sp, bi, ok := e.index.tryLockSprig(r.runID); ok {
+			if slot, ent, found := sp.findLocked(bi, r.runID); found && ent.TierState == TierTombstone && ent.Generation == r.del.gen {
+				sp.syncMeta[slot].ColdTargetBlock = coldTombRecorded
+			}
+			sp.mu.Unlock()
+		}
+	}
+	return nil
+}
+
 type runIdemInfo struct {
 	acct            uuid.UUID
 	fnID            uuid.UUID
@@ -2891,6 +2994,11 @@ func (e *Engine) canReclaimTombstone(slotIdx uint32, ent *RunIndexEntry) bool {
 	}
 
 	if sm.ColdTargetBlock == coldTombPending {
+		return false
+	}
+	// until the Delete commits, this tombstone keeps the WAL from the run's
+	// FirstUnflushedLSN in checkpointLSNUnlocked.
+	if sm.FirstUnflushedLSN > 0 && sm.DeleteLSN > e.committedLSN.Load() {
 		return false
 	}
 

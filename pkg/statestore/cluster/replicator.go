@@ -38,6 +38,10 @@ const (
 	defaultPeerRetryBackoff       = 5 * time.Millisecond
 	defaultPeerMaxRetryBackoff    = 100 * time.Millisecond
 	defaultExpandRetryInterval    = 500 * time.Millisecond
+	// defaultIdleHeartbeatInterval is the time between commit heartbeats to
+	// a peer on an idle shard.  a follower that restarts starts at its
+	// persisted commit point and learns the commit point only from them.
+	defaultIdleHeartbeatInterval = time.Second
 	defaultLatencyWindowDuration  = 10 * time.Second
 	defaultLatencyWindowMaxSample = 128
 
@@ -76,6 +80,11 @@ type ReplicatorConfig struct {
 	OnPeerNeedCatchup       func(peerID string, ack ReplAckMsg)
 	FlushPrimaryWAL         func() (durableLSN uint64, err error)
 	VerifyPrimaryLease      func() error
+
+	// BarrierLSN is the LSN of this term's RecTermBarrier, or 0 when the
+	// barrier already committed.  committedLSN does not advance below it, so
+	// records of earlier terms commit only together with the barrier.
+	BarrierLSN uint64
 }
 
 func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
@@ -195,6 +204,10 @@ type peerState struct {
 	lastBeginExpandAttempt time.Duration
 	hasExpandAttempt       bool
 	lastExpandAttempt      time.Duration
+	hasExpandProbe         bool
+	lastExpandProbe        time.Duration
+	hasIdleHeartbeat       bool
+	lastIdleHeartbeat      time.Duration
 	nextLSN                uint64
 	ackedLSN               uint64
 	appliedLSN             uint64
@@ -595,6 +608,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 				if !wasTableExpanding {
 					p.hasExpandAttempt = false
 					p.lastExpandAttempt = 0
+					p.hasExpandProbe = false
 					p.consecutiveErrs = 0
 				}
 			} else if wasTableExpanding {
@@ -1057,7 +1071,7 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 	}
 
 	cur := r.committedLSN.Load()
-	if target <= cur {
+	if target <= cur || target < r.cfg.BarrierLSN {
 		return cur, false, nil, nil
 	}
 	// Verify primary lease/openness before advancing committedLSN or firing
@@ -1069,6 +1083,13 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 			r.commitWaitCh = make(chan struct{})
 			return cur, false, nil, err
 		}
+	}
+	// OnCommitted raises the store's committed LSN before WaitCommitted
+	// callers can see target.  a caller that returns first reads the old
+	// engine commit point, and a spilled claim renew or release then skips
+	// its aux write.
+	if r.cfg.OnCommitted != nil {
+		r.cfg.OnCommitted(target)
 	}
 	r.committedLSN.Store(target)
 
@@ -1102,10 +1123,7 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 	return target, true, ready, nil
 }
 
-func (r *Replicator) fireCommitCallbacks(lsn uint64, advanced bool, ready []func()) {
-	if advanced && r.cfg.OnCommitted != nil {
-		r.cfg.OnCommitted(lsn)
-	}
+func (r *Replicator) fireCommitCallbacks(_ uint64, _ bool, ready []func()) {
 	for _, fn := range ready {
 		fn()
 	}
@@ -1171,12 +1189,22 @@ func (r *Replicator) peerLoop(p *peerState) {
 			continue
 		}
 
+		// an idle peer wakes at the idle heartbeat interval even without a
+		// write, so sendOneBatch can repeat the commit point.
+		idleCh := make(chan struct{})
+		idleTimer := r.cfg.Clock.AfterFunc(defaultIdleHeartbeatInterval, func() {
+			close(idleCh)
+		})
 		select {
 		case <-p.stopCh:
+			idleTimer.Stop()
 			return
 		case <-p.backoffWakeCh:
+			idleTimer.Stop()
 			backoff = r.cfg.RetryBackoff
 		case <-p.wakeCh:
+			idleTimer.Stop()
+		case <-idleCh:
 		}
 	}
 }
@@ -1287,6 +1315,19 @@ func (r *Replicator) sendCommitHeartbeat(
 		batch.TruncateToLSN = truncLSN
 		batch.TruncateToTerm = truncTerm
 		batch.TruncateToHash = truncHash
+	}
+	// PrevLSN and PrevPrefixHash name the primary's record at the LSN that
+	// the follower can mark committed.  the follower commits only records it
+	// verified against this term, so without them a record that came from a
+	// catchup stays uncommitted until the next record arrives.
+	p.mu.Lock()
+	anchorLSN := min(leaderCommitted, p.ackedLSN)
+	p.mu.Unlock()
+	if anchorLSN > 0 {
+		if lsn, hash, ok := r.cfg.Tail.PrevStateFor(anchorLSN + 1); ok && lsn == anchorLSN && hash != 0 {
+			batch.PrevLSN = lsn
+			batch.PrevPrefixHash = hash
+		}
 	}
 
 	bp := acquireBinBuf(replBatchHeaderBytes)
@@ -1570,18 +1611,31 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 			p.mu.Unlock()
 			return true, false, false
 		}
-		needExpandProbe := (p.expanding || p.tableExpanding) && !p.inSync && !p.seenPostCatchupAck
+		// an expanding peer on an idle shard gets a heartbeat at each expand
+		// retry interval.  only the ack of that heartbeat can start or finish
+		// its expand, so a dead peer never joins the commit quorum.
+		expanding := (p.expanding || p.tableExpanding) && !p.inSync
+		nowMono := r.cfg.Clock.MonoNow()
+		needExpandProbe := expanding && (!p.seenPostCatchupAck || !p.hasExpandProbe || nowMono-p.lastExpandProbe >= defaultExpandRetryInterval)
+		if needExpandProbe {
+			p.hasExpandProbe = true
+			p.lastExpandProbe = nowMono
+		}
+		// the primary does not know the commit point of the follower.  a
+		// follower that restarted applies records above its commit point, so
+		// an idle shard repeats the commit point at a slow interval.
+		needIdleHeartbeat := leaderCommitted > 0 && p.hasIdleHeartbeat && nowMono-p.lastIdleHeartbeat >= defaultIdleHeartbeatInterval
+		if needIdleHeartbeat || !p.hasIdleHeartbeat {
+			p.hasIdleHeartbeat = true
+			p.lastIdleHeartbeat = nowMono
+		}
 		p.mu.Unlock()
 		needCommitHeartbeat := leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN)
-		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe {
+		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needIdleHeartbeat {
 			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash)
 			return s, nb, true
 		}
-		r.maybeNotifyExpand(p)
-		p.mu.Lock()
-		retryExpand := (p.expanding || p.tableExpanding) && !p.inSync
-		p.mu.Unlock()
-		return false, retryExpand, true
+		return false, expanding, true
 	}
 	if len(recs) > r.cfg.MaxBatchRecords {
 		recs = recs[:r.cfg.MaxBatchRecords]
@@ -2025,19 +2079,6 @@ func (r *Replicator) checkExpandLocked(p *peerState, nowMono time.Duration) (exp
 		return expandActionBegin, p.bootID
 	}
 	return expandActionNone, ""
-}
-
-func (r *Replicator) maybeNotifyExpand(p *peerState) {
-	nowMono := r.cfg.Clock.MonoNow()
-	r.mu.Lock()
-	if r.stopped.Load() {
-		r.mu.Unlock()
-		return
-	}
-	action, peerBootID := r.checkExpandLocked(p, nowMono)
-	r.mu.Unlock()
-
-	r.fireExpandCallback(action, p.peerID, peerBootID)
 }
 
 func (r *Replicator) fireExpandCallback(action expandAction, peerID, peerBootID string) {

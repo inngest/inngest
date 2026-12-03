@@ -50,6 +50,10 @@ const (
 	// CurrentTableProtocolVersion is the highest routing-table rule version
 	// supported by this binary.
 	CurrentTableProtocolVersion uint32 = 2
+
+	// protocolKeyTable is the NodeRow.Protocols key for the highest table
+	// protocol version that the node's binary applies.
+	protocolKeyTable = "table"
 )
 
 // NodeRow describes one storage node registered in the routing table.
@@ -292,9 +296,9 @@ func (t *Table) UnmarshalBinary(b []byte) error {
 	if decoded.Shards == nil {
 		decoded.Shards = map[uint32]ShardRow{}
 	}
-	if decoded.ProtocolVersion == 0 {
-		decoded.ProtocolVersion = 1
-	}
+	// a table with no protocol_version keeps version 0, which applies v1
+	// rules.  a Raft snapshot then encodes to the same bytes as the table
+	// that a replay of the log gives.
 	decoded.normalize()
 	*t = decoded
 	return nil
@@ -598,10 +602,18 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applyTransferPrimary(cmd)
 	case CmdShrinkInSync:
 		err = next.applyShrinkInSync(cmd)
-	case CmdBeginExpand:
-		err = next.applyBeginExpand(cmd)
-	case CmdAbortExpand:
-		err = next.applyAbortExpand(cmd)
+	case CmdBeginExpand, CmdAbortExpand:
+		// a voter that runs a binary older than table protocol 2 refuses these
+		// commands as unknown.  a v1 table refuses them too, so all voters
+		// keep the same table.
+		if next.effectiveProtocolVersion() < 2 {
+			return nil, fmt.Errorf("%w: unknown command type %q at table protocol version %d", ErrInvalidCommand, cmd.Type, next.effectiveProtocolVersion())
+		}
+		if cmd.Type == CmdBeginExpand {
+			err = next.applyBeginExpand(cmd)
+		} else {
+			err = next.applyAbortExpand(cmd)
+		}
 	case CmdExpandInSync:
 		err = next.applyExpandInSync(cmd)
 	case CmdAddReplica:
@@ -666,10 +678,10 @@ func (t *Table) applyInit(cmd Command) error {
 	if cmd.MaxDriftMS < 0 {
 		return fmt.Errorf("%w: MaxDriftMS must be >= 0, got %d", ErrInvalidCommand, cmd.MaxDriftMS)
 	}
+	// version 0 means v1 rules.  a binary older than table protocol 2 writes
+	// CmdInit with no version, and a replay of its Raft log must give the
+	// table that the binary has.
 	protoVer := cmd.ProtocolVersion
-	if protoVer == 0 {
-		protoVer = CurrentTableProtocolVersion
-	}
 	if protoVer > CurrentTableProtocolVersion {
 		return fmt.Errorf("%w: unsupported table protocol version %d (max %d)", ErrInvalidCommand, protoVer, CurrentTableProtocolVersion)
 	}
@@ -1289,7 +1301,7 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 				return fmt.Errorf("%w: node %q is not in sync on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 			}
 		}
-	} else if t.effectiveProtocolVersion() >= 2 && !cmd.AllowDataLoss {
+	} else if !cmd.AllowDataLoss {
 		if !slices.Contains(shard.InSync, cmd.NodeID) && !slices.Contains(shard.PreBarrierInSync, cmd.NodeID) {
 			return fmt.Errorf("%w: force elect candidate %q is not in InSync or PreBarrierInSync on shard %d (set AllowDataLoss to override)",
 				ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
@@ -1323,7 +1335,7 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 				if !inPriorISR && !authSelf {
 					return fmt.Errorf("%w: new_in_sync member %q is not in current in_sync on shard %d", ErrInvalidCommand, member, cmd.ShardID)
 				}
-			} else if t.effectiveProtocolVersion() >= 2 && !cmd.AllowDataLoss {
+			} else if !cmd.AllowDataLoss {
 				if !slices.Contains(shard.InSync, member) && !slices.Contains(shard.PreBarrierInSync, member) {
 					return fmt.Errorf("%w: force elect new_in_sync member %q is not in InSync or PreBarrierInSync on shard %d", ErrInvalidCommand, member, cmd.ShardID)
 				}
@@ -1389,9 +1401,13 @@ func (t *Table) applyConfirmTermBarrier(cmd Command) error {
 }
 
 func (t *Table) applyTransferPrimary(cmd Command) error {
-	shard, err := t.shardAtEpoch(cmd.ShardID, cmd.ExpectedEpoch)
-	if err != nil {
-		return err
+	// the term and primary checks come before the epoch check.  a copy of this
+	// command that arrives after this transfer or after an election then
+	// returns ErrTermStale, which tells the old primary that the shard row
+	// already has a new term.
+	shard, ok := t.Shards[cmd.ShardID]
+	if !ok {
+		return fmt.Errorf("%w: shard %d", ErrShardNotFound, cmd.ShardID)
 	}
 	if cmd.ExpectedTerm != shard.Term {
 		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
@@ -1401,6 +1417,9 @@ func (t *Table) applyTransferPrimary(cmd Command) error {
 	}
 	if shard.Primary != cmd.FromNode {
 		return fmt.Errorf("%w: shard %d primary is %q, not %q", ErrInvalidCommand, cmd.ShardID, shard.Primary, cmd.FromNode)
+	}
+	if _, err := t.shardAtEpoch(cmd.ShardID, cmd.ExpectedEpoch); err != nil {
+		return err
 	}
 	if cmd.ProposerNodeID == "" || cmd.ProposerNodeID != shard.Primary {
 		return fmt.Errorf("%w: transfer proposer %q is not primary %q", ErrNotPrimary, cmd.ProposerNodeID, shard.Primary)
@@ -1699,7 +1718,7 @@ func (t *Table) applyRemoveNode(cmd Command) error {
 
 func (t *Table) applySetProtocol(cmd Command) error {
 	if cmd.NodeID == "" {
-		if cmd.ProtocolKey != "" && cmd.ProtocolKey != "table" {
+		if cmd.ProtocolKey != "" && cmd.ProtocolKey != protocolKeyTable {
 			return fmt.Errorf("%w: cluster-wide protocol update requires empty or \"table\" protocol key, got %q", ErrInvalidCommand, cmd.ProtocolKey)
 		}
 		if cmd.ProtocolVersion == 0 || cmd.ProtocolVersion > CurrentTableProtocolVersion {
@@ -1709,11 +1728,14 @@ func (t *Table) applySetProtocol(cmd Command) error {
 		if cmd.ProtocolVersion < cur {
 			return fmt.Errorf("%w: cannot downgrade table protocol version from %d to %d", ErrInvalidCommand, cur, cmd.ProtocolVersion)
 		}
+		// a voter row with no "table" entry is a binary older than table
+		// protocol 2.  that binary refuses every cluster-wide CmdSetProtocol,
+		// so its table would stay at the old version.
 		for _, n := range t.Nodes {
 			if n.Removed || !n.Voter {
 				continue
 			}
-			if v := n.Protocols["table"]; v > 0 && v < cmd.ProtocolVersion {
+			if v := n.Protocols[protocolKeyTable]; v == 0 || v < cmd.ProtocolVersion {
 				return fmt.Errorf("%w: voter %q advertises table protocol %d < %d", ErrInvalidCommand, n.ID, v, cmd.ProtocolVersion)
 			}
 		}

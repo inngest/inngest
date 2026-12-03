@@ -1,6 +1,7 @@
 package cluster_test
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,23 +27,39 @@ type modelLogRec struct {
 // partition status, and the last report visible to the controller (which may
 // lag behind local crashes until RegisterNode / SendReport fires).
 type modelReplicaState struct {
-	durable          []modelLogRec
-	reportedTerm     uint64
-	reportedLSN      uint64
-	reportedBoot     string
-	nodeTableEpoch   uint64
-	nodeTerm         uint64
-	nodePrimary      string
-	appliedInSync    []string
-	appliedExpanding []string
-	serving          bool
-	promoting        bool
-	recovering       bool
-	plannedTransfer  bool
-	transferTarget   string
-	localLeaseExpiry int
-	openNotBefore    int
-	partitioned      bool
+	durable      []modelLogRec
+	reportedTerm uint64
+	reportedLSN  uint64
+	reportedBoot string
+	// reportedOpenTerm is the term of the last report that said open
+	// primary, or 0.  reportedRecovering is the last report that said
+	// ModeRecovering.  Controller.PlanElect reads no other part of the role,
+	// because the unhealthy-primary timers in this model have expired.
+	reportedOpenTerm   uint64
+	reportedRecovering bool
+	nodeTableEpoch     uint64
+	nodeTerm           uint64
+	nodePrimary        string
+	appliedInSync      []string
+	appliedExpanding   []string
+	serving            bool
+	promoting          bool
+	recovering         bool
+	plannedTransfer    bool
+	transferTarget     string
+	localLeaseExpiry   int
+	openNotBefore      int
+	partitioned        bool
+	// acked is the log length that each peer acknowledged to this node while
+	// it is primary.  it resets when the node leaves the primary role, because
+	// production stops the Replicator that keeps the acks.
+	acked [3]uint8
+	// beginReady and finishReady are bit masks of peers whose ack reached the
+	// CmdBeginExpand or CmdExpandInSync threshold.  the Replicator fires the
+	// expand callback at ack time, so a later write does not cancel the
+	// proposal.
+	beginReady  uint8
+	finishReady uint8
 }
 
 func (r modelReplicaState) clone() modelReplicaState {
@@ -50,6 +67,39 @@ func (r modelReplicaState) clone() modelReplicaState {
 	r.appliedInSync = slices.Clone(r.appliedInSync)
 	r.appliedExpanding = slices.Clone(r.appliedExpanding)
 	return r
+}
+
+// resetPrimarySession clears the acks and expand masks.  production keeps
+// them in the Replicator, which stops when the node stops being primary.
+func (r *modelReplicaState) resetPrimarySession() {
+	r.acked = [3]uint8{}
+	r.beginReady = 0
+	r.finishReady = 0
+}
+
+// isModePrimary reports whether the replica is in ModePrimary.  the lease can
+// be expired, which closes the replica but keeps its mode.
+func (r modelReplicaState) isModePrimary(nid string) bool {
+	return r.nodePrimary == nid && !r.promoting && !r.recovering && !r.plannedTransfer
+}
+
+// isStreaming reports whether the Replicator of this replica sends batches.
+// a promoting primary starts its Replicator only after its term barrier is in
+// its WAL, so a peer that accepts the batch also learns the new term.
+func (r modelReplicaState) isStreaming(now int) bool {
+	if r.serving {
+		return now < r.localLeaseExpiry
+	}
+	return r.promoting && logLastTerm(r.durable) >= r.nodeTerm
+}
+
+// reportOpenTerm returns the reportedOpenTerm value that the next report of
+// this replica carries.  the report reflects the state before the reply.
+func (r modelReplicaState) reportOpenTerm() uint64 {
+	if r.serving {
+		return r.nodeTerm
+	}
+	return 0
 }
 
 func logLastTerm(log []modelLogRec) uint64 {
@@ -68,10 +118,6 @@ func logLastLSN(log []modelLogRec) uint64 {
 
 func logHasRec(log []modelLogRec, target modelLogRec) bool {
 	return slices.Contains(log, target)
-}
-
-func logsEqual(a, b []modelLogRec) bool {
-	return slices.Equal(a, b)
 }
 
 func dataRecordCount(log []modelLogRec) uint64 {
@@ -93,13 +139,24 @@ func matchingPrefixLen(a, b []modelLogRec) int {
 	return k
 }
 
-func termBarrierRec(log []modelLogRec, term uint64) (modelLogRec, bool) {
-	for _, rec := range log {
+// committedPrefixLen returns how many leading records of log are committed.
+// for a primary in ModePrimary this equals the Replicator commit point,
+// because ConfirmTermBarrier commits the whole log of the new primary.
+func committedPrefixLen(log, committed []modelLogRec) int {
+	k := 0
+	for k < len(log) && logHasRec(committed, log[k]) {
+		k++
+	}
+	return k
+}
+
+func termBarrierIdx(log []modelLogRec, term uint64) int {
+	for i, rec := range log {
 		if rec.term == term && rec.isBarrier {
-			return rec, true
+			return i
 		}
 	}
-	return modelLogRec{}, false
+	return -1
 }
 
 func isLogPrefix(prefix, full []modelLogRec) bool {
@@ -116,7 +173,7 @@ func isLogPrefix(prefix, full []modelLogRec) bool {
 
 // protocolModelState is one concrete node in the BFS state graph driven
 // directly through the production cluster.Table.Apply and
-// cluster.Controller.SelectElectCandidate state machines.
+// cluster.Controller.PlanElect state machines.
 type protocolModelState struct {
 	tbl           *cluster.Table
 	now           int
@@ -124,9 +181,27 @@ type protocolModelState struct {
 	boots         [3]int    // local process boot generation (may exceed Table.Nodes[n].BootID between Crash and RegisterNode)
 	expandingBoot [3]string // CandidateBootID bound at CmdBeginExpand (matches Replicator peer boot tracking)
 	committed     []modelLogRec
-	parent        *protocolModelState
+	trace         *modelTraceStore
+	id            int32
+	parentID      int32
 	step          string
 	depth         int
+	// tags names coverage cases of the step that created this state.  the
+	// checker counts them and then clears the field.
+	tags []string
+}
+
+// modelTraceStore keeps the step and parent of every visited state.  the
+// queue then keeps only the states it still has to expand.
+type modelTraceStore struct {
+	parents []int32
+	steps   []string
+}
+
+func (st *modelTraceStore) add(parentID int32, step string) int32 {
+	st.parents = append(st.parents, parentID)
+	st.steps = append(st.steps, step)
+	return int32(len(st.steps) - 1)
 }
 
 var modelNodeIDs = [3]string{"n1", "n2", "n3"}
@@ -168,7 +243,9 @@ func (s *protocolModelState) clone(step string) *protocolModelState {
 		boots:         s.boots,
 		expandingBoot: s.expandingBoot,
 		committed:     slices.Clone(s.committed),
-		parent:        s,
+		trace:         s.trace,
+		id:            -1,
+		parentID:      s.id,
 		step:          step,
 		depth:         s.depth + 1,
 	}
@@ -180,8 +257,9 @@ func (s *protocolModelState) clone(step string) *protocolModelState {
 
 func (s *protocolModelState) traceString() string {
 	steps := make([]string, 0, s.depth+1)
-	for cur := s; cur != nil; cur = cur.parent {
-		steps = append(steps, cur.step)
+	steps = append(steps, s.step)
+	for id := s.parentID; id >= 0; id = s.trace.parents[id] {
+		steps = append(steps, s.trace.steps[id])
 	}
 	slices.Reverse(steps)
 	return strings.Join(steps, "\n  ")
@@ -207,12 +285,172 @@ func (s *protocolModelState) countRebooted(numNodes int) int {
 	return n
 }
 
+// noteAck records that peer j acknowledged its whole log to primary i.  the
+// follower acks only a log that is a prefix of the primary log.
+func (s *protocolModelState) noteAck(i, j int) {
+	p := &s.replicas[i]
+	if ack := uint8(len(s.replicas[j].durable)); ack > p.acked[j] {
+		p.acked[j] = ack
+	}
+	s.refreshExpandReady(i, j)
+}
+
+// refreshExpandReady applies the Replicator.checkExpandLocked thresholds to
+// the recorded ack of peer j.  a peer outside the quorum view is ready to
+// begin at the commit point, and a peer in appliedExpanding is ready to
+// finish at the head.
+func (s *protocolModelState) refreshExpandReady(i, j int) {
+	p := &s.replicas[i]
+	fid := modelNodeIDs[j]
+	bit := uint8(1) << uint(j)
+	inISR := slices.Contains(p.appliedInSync, fid)
+	inExp := slices.Contains(p.appliedExpanding, fid)
+	if !inExp {
+		p.finishReady &^= bit
+	}
+	if inISR || inExp {
+		p.beginReady &^= bit
+	}
+	ack := int(p.acked[j])
+	if ack == 0 || inISR {
+		return
+	}
+	commit := committedPrefixLen(p.durable, s.committed)
+	if inExp {
+		if ack >= len(p.durable) && ack >= commit {
+			p.finishReady |= bit
+		}
+		return
+	}
+	if ack >= commit {
+		p.beginReady |= bit
+	}
+}
+
+func (s *protocolModelState) refreshAllExpandReady(i, numNodes int) {
+	for j := range numNodes {
+		if j != i {
+			s.refreshExpandReady(i, j)
+		}
+	}
+}
+
+// quorumAcked reports whether every member of the quorum view of primary i
+// acknowledged at least n records.  this is the CommitLevelAll rule of
+// Replicator.recomputeCommittedLocked over InSync and Expanding.
+func (s *protocolModelState) quorumAcked(i, n int) bool {
+	p := s.replicas[i]
+	if len(p.appliedInSync) == 0 {
+		return false
+	}
+	for _, view := range [][]string{p.appliedInSync, p.appliedExpanding} {
+		for _, mid := range view {
+			m := modelNodeIdx(mid)
+			if m == i {
+				continue
+			}
+			if int(p.acked[m]) < n {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// modelElectCoord gives Controller.PlanElect a coordinator with no leader
+// grace window.  PlanElect reads no other Coordinator method.
+type modelElectCoord struct {
+	cluster.Coordinator
+}
+
+func (modelElectCoord) LeaderGraceUntil() time.Duration {
+	return 0
+}
+
+const (
+	modelElectStartMono = 10 * time.Second
+	modelElectTimerSpan = time.Hour
+)
+
+func sameElectCommand(a, b cluster.Command) bool {
+	return a.NodeID == b.NodeID &&
+		a.CandidateBootID == b.CandidateBootID &&
+		a.CandidateTerm == b.CandidateTerm &&
+		a.AuthoritativeRestart == b.AuthoritativeRestart &&
+		slices.Equal(a.NewInSync, b.NewInSync)
+}
+
+// planElections runs the production Controller.PlanElect against every set
+// of nodes that the controller can see as live.  liveness comes from report
+// age, so a node that is not partitioned can look dead and a partitioned
+// node can still have a fresh report.  each report is the last one that the
+// node sent.  the second PlanElect call runs one hour later, so the
+// unhealthy-primary and init-primary timers have expired.
+func (s *protocolModelState) planElections(numNodes int) []cluster.Command {
+	recv := modelElectStartMono + modelElectTimerSpan
+	all := make([]cluster.NodeReportState, numNodes)
+	for i := range numNodes {
+		r := s.replicas[i]
+		role := "follower"
+		open := false
+		term := r.reportedTerm
+		if r.reportedRecovering {
+			role = "recovering"
+		} else if r.reportedOpenTerm > 0 {
+			role = "primary"
+			open = true
+			term = r.reportedOpenTerm
+		}
+		all[i] = cluster.NodeReportState{
+			ReceivedMono: recv,
+			Report: cluster.NodeReport{
+				NodeID: modelNodeIDs[i],
+				BootID: r.reportedBoot,
+				Shards: map[uint32]cluster.ShardReport{
+					1: {
+						ShardID:    1,
+						Term:       term,
+						LastTerm:   r.reportedTerm,
+						DurableLSN: r.reportedLSN,
+						AppliedLSN: r.reportedLSN,
+						Role:       role,
+						Open:       open,
+					},
+				},
+			},
+		}
+	}
+	ctx := context.Background()
+	var out []cluster.Command
+	for mask := range 1 << numNodes {
+		reports := make(map[string]cluster.NodeReportState, numNodes)
+		for i := range numNodes {
+			if mask&(1<<i) != 0 {
+				reports[modelNodeIDs[i]] = all[i]
+			}
+		}
+		ctrl := cluster.NewController(modelElectCoord{}, cluster.ControllerConfig{})
+		_ = ctrl.PlanElect(ctx, s.tbl, reports, modelElectStartMono)
+		for _, cmd := range ctrl.PlanElect(ctx, s.tbl, reports, recv) {
+			dup := slices.ContainsFunc(out, func(c cluster.Command) bool {
+				return sameElectCommand(c, cmd)
+			})
+			if !dup {
+				out = append(out, cmd)
+			}
+		}
+	}
+	return out
+}
+
 type replicaStateKey struct {
 	localBoot        uint8
 	tableBoot        uint8
 	reportedBoot     uint8
 	reportedTerm     uint8
 	reportedLSN      uint8
+	reportedOpenTerm uint8
+	reportedRecover  bool
 	nodeTableEpoch   uint8
 	nodeTerm         uint8
 	nodePrimary      int8
@@ -222,6 +460,9 @@ type replicaStateKey struct {
 	flags            uint8
 	localLeaseExpiry uint8
 	openNotBefore    uint8
+	acked            [3]uint8
+	beginReady       uint8
+	finishReady      uint8
 	durableLen       uint8
 	durable          [8]uint16
 }
@@ -261,166 +502,12 @@ func packLogRec(rec modelLogRec) uint16 {
 	return uint16(rec.term<<8) | uint16(rec.lsn<<1) | b
 }
 
-// canonicalKey computes a zero-allocation collision-free comparable key for BFS
-// including shard Epoch/Term/WaitLeaseBeforeOpen, discrete time, per-node
-// asynchronous table views, lease expiries, openNotBefore deadlines, boot IDs,
-// and controller-visible reported state.
-func remapNodeMask(mask uint8, perm [3]int, numNodes int) uint8 {
-	var out uint8
-	for oldIdx := range numNodes {
-		if mask&(1<<uint(oldIdx)) != 0 {
-			out |= 1 << uint(perm[oldIdx])
-		}
-	}
-	return out
-}
-
-func remapNodeIdx(idx int8, perm [3]int) int8 {
-	if idx < 0 {
-		return -1
-	}
-	return int8(perm[idx])
-}
-
-func lessReplicaKey(a, b replicaStateKey) int {
-	if a.localBoot != b.localBoot {
-		if a.localBoot < b.localBoot {
-			return -1
-		}
-		return 1
-	}
-	if a.tableBoot != b.tableBoot {
-		if a.tableBoot < b.tableBoot {
-			return -1
-		}
-		return 1
-	}
-	if a.reportedBoot != b.reportedBoot {
-		if a.reportedBoot < b.reportedBoot {
-			return -1
-		}
-		return 1
-	}
-	if a.reportedTerm != b.reportedTerm {
-		if a.reportedTerm < b.reportedTerm {
-			return -1
-		}
-		return 1
-	}
-	if a.reportedLSN != b.reportedLSN {
-		if a.reportedLSN < b.reportedLSN {
-			return -1
-		}
-		return 1
-	}
-	if a.nodeTableEpoch != b.nodeTableEpoch {
-		if a.nodeTableEpoch < b.nodeTableEpoch {
-			return -1
-		}
-		return 1
-	}
-	if a.nodeTerm != b.nodeTerm {
-		if a.nodeTerm < b.nodeTerm {
-			return -1
-		}
-		return 1
-	}
-	if a.nodePrimary != b.nodePrimary {
-		if a.nodePrimary < b.nodePrimary {
-			return -1
-		}
-		return 1
-	}
-	if a.appliedInSync != b.appliedInSync {
-		if a.appliedInSync < b.appliedInSync {
-			return -1
-		}
-		return 1
-	}
-	if a.appliedExpanding != b.appliedExpanding {
-		if a.appliedExpanding < b.appliedExpanding {
-			return -1
-		}
-		return 1
-	}
-	if a.transferTarget != b.transferTarget {
-		if a.transferTarget < b.transferTarget {
-			return -1
-		}
-		return 1
-	}
-	if a.flags != b.flags {
-		if a.flags < b.flags {
-			return -1
-		}
-		return 1
-	}
-	if a.localLeaseExpiry != b.localLeaseExpiry {
-		if a.localLeaseExpiry < b.localLeaseExpiry {
-			return -1
-		}
-		return 1
-	}
-	if a.openNotBefore != b.openNotBefore {
-		if a.openNotBefore < b.openNotBefore {
-			return -1
-		}
-		return 1
-	}
-	if a.durableLen != b.durableLen {
-		if a.durableLen < b.durableLen {
-			return -1
-		}
-		return 1
-	}
-	for i := range int(a.durableLen) {
-		if a.durable[i] != b.durable[i] {
-			if a.durable[i] < b.durable[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
-}
-
-func lessModelStateKey(a, b modelStateKey, numNodes int) bool {
-	if a.primary != b.primary {
-		return a.primary < b.primary
-	}
-	if a.inSyncMask != b.inSyncMask {
-		return a.inSyncMask < b.inSyncMask
-	}
-	if a.expandingMask != b.expandingMask {
-		return a.expandingMask < b.expandingMask
-	}
-	if a.preBarrierMask != b.preBarrierMask {
-		return a.preBarrierMask < b.preBarrierMask
-	}
-	for i := range numNodes {
-		if a.expandingBoot[i] != b.expandingBoot[i] {
-			return a.expandingBoot[i] < b.expandingBoot[i]
-		}
-	}
-	for i := range numNodes {
-		if c := lessReplicaKey(a.replicas[i], b.replicas[i]); c != 0 {
-			return c < 0
-		}
-	}
-	return false
-}
-
-var (
-	perms2 = [][3]int{{0, 1, 2}, {1, 0, 2}}
-	perms3 = [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
-)
-
-// canonicalKey computes a zero-allocation collision-free symmetry-reduced key
-// for BFS (modulo node-ID permutations, matching SYMMETRY NodeSymmetry in
-// StateStoreProtocol.tla).
-func (s *protocolModelState) canonicalKey(numNodes int) modelStateKey {
+// stateKey packs the state into a comparable key.  it applies no node
+// permutation, because Controller.PlanElect breaks ties on the lower NodeID.
+// two states that differ only in node names can elect different primaries.
+func (s *protocolModelState) stateKey(numNodes int) modelStateKey {
 	sr, _ := s.tbl.Shard(1)
-	base := modelStateKey{
+	key := modelStateKey{
 		now:              uint8(s.now),
 		epoch:            uint8(sr.Epoch),
 		term:             uint8(sr.Term),
@@ -434,10 +521,10 @@ func (s *protocolModelState) canonicalKey(numNodes int) modelStateKey {
 		committedLen:     uint8(len(s.committed)),
 	}
 	for i := range numNodes {
-		base.expandingBoot[i] = parseModelBootGen(s.expandingBoot[i])
+		key.expandingBoot[i] = parseModelBootGen(s.expandingBoot[i])
 	}
 	for i, rec := range s.committed {
-		base.committed[i] = packLogRec(rec)
+		key.committed[i] = packLogRec(rec)
 	}
 	for i := range numNodes {
 		r := s.replicas[i]
@@ -463,6 +550,8 @@ func (s *protocolModelState) canonicalKey(numNodes int) modelStateKey {
 			reportedBoot:     parseModelBootGen(r.reportedBoot),
 			reportedTerm:     uint8(r.reportedTerm),
 			reportedLSN:      uint8(r.reportedLSN),
+			reportedOpenTerm: uint8(r.reportedOpenTerm),
+			reportedRecover:  r.reportedRecovering,
 			nodeTableEpoch:   uint8(r.nodeTableEpoch),
 			nodeTerm:         uint8(r.nodeTerm),
 			nodePrimary:      int8(modelNodeIdx(r.nodePrimary)),
@@ -472,76 +561,17 @@ func (s *protocolModelState) canonicalKey(numNodes int) modelStateKey {
 			flags:            flags,
 			localLeaseExpiry: uint8(r.localLeaseExpiry),
 			openNotBefore:    uint8(r.openNotBefore),
+			acked:            r.acked,
+			beginReady:       r.beginReady,
+			finishReady:      r.finishReady,
 			durableLen:       uint8(len(r.durable)),
 		}
 		for j, rec := range r.durable {
 			rk.durable[j] = packLogRec(rec)
 		}
-		base.replicas[i] = rk
+		key.replicas[i] = rk
 	}
-
-	perms := perms2
-	if numNodes == 3 {
-		perms = perms3
-	}
-	best := base
-	for _, perm := range perms[1:] {
-		cand := base
-		cand.primary = remapNodeIdx(base.primary, perm)
-		cand.inSyncMask = remapNodeMask(base.inSyncMask, perm, numNodes)
-		cand.expandingMask = remapNodeMask(base.expandingMask, perm, numNodes)
-		cand.preBarrierMask = remapNodeMask(base.preBarrierMask, perm, numNodes)
-		cand.expandingBoot = [3]uint8{}
-		cand.replicas = [3]replicaStateKey{}
-		for oldIdx := range numNodes {
-			newIdx := perm[oldIdx]
-			cand.expandingBoot[newIdx] = base.expandingBoot[oldIdx]
-			rk := base.replicas[oldIdx]
-			rk.nodePrimary = remapNodeIdx(rk.nodePrimary, perm)
-			rk.appliedInSync = remapNodeMask(rk.appliedInSync, perm, numNodes)
-			rk.appliedExpanding = remapNodeMask(rk.appliedExpanding, perm, numNodes)
-			rk.transferTarget = remapNodeIdx(rk.transferTarget, perm)
-			cand.replicas[newIdx] = rk
-		}
-		if lessModelStateKey(cand, best, numNodes) {
-			best = cand
-		}
-	}
-	return best
-}
-
-func (s *protocolModelState) buildReports(numNodes int, nowMono time.Duration) map[string]cluster.NodeReportState {
-	reports := make(map[string]cluster.NodeReportState, numNodes)
-	for i := range numNodes {
-		r := s.replicas[i]
-		if r.partitioned {
-			continue
-		}
-		nid := modelNodeIDs[i]
-		role := "follower"
-		if r.recovering {
-			role = "recovering"
-		} else if r.serving {
-			role = "primary"
-		}
-		reports[nid] = cluster.NodeReportState{
-			ReceivedMono: nowMono,
-			Report: cluster.NodeReport{
-				NodeID: nid,
-				BootID: r.reportedBoot,
-				Shards: map[uint32]cluster.ShardReport{
-					1: {
-						ShardID:    1,
-						LastTerm:   r.reportedTerm,
-						AppliedLSN: r.reportedLSN,
-						DurableLSN: r.reportedLSN,
-						Role:       role,
-					},
-				},
-			},
-		}
-	}
-	return reports
+	return key
 }
 
 func (s *protocolModelState) distinctDataRecordCount(numNodes int) int {
@@ -676,7 +706,7 @@ func (s *protocolModelState) checkInvariants(numNodes int) error {
 
 // TestProtocolBoundedModelChecker runs an exhaustive breadth-first PacificA
 // state-space explorer directly against the production cluster.Table.Apply and
-// cluster.Controller.SelectElectCandidate state machines. It models per-node
+// cluster.Controller.PlanElect state machines. It models per-node
 // asynchronous table views (including appliedExpanding), discrete monotonic
 // lease expiry and WaitLeaseBeforeOpen deadlines (with NO omniscient !leaseHeld
 // guard on ElectPrimary), explicit RecTermBarrier append + replication,
@@ -685,12 +715,14 @@ func (s *protocolModelState) checkInvariants(numNodes int) error {
 // CmdAbortExpand), split primary-owned planned TransferPrimary
 // (PrepareTransfer -> CommitTransferPrimary / AbortTransfer), ModeRecovering
 // single-task-slot suffix truncation (StartRecoverTruncate -> FinishRecover),
-// and split Crash/RegisterNode. Every exhaustive case asserts truncated ==
-// false so silent state-cap truncation can never hide an unexplored path.
+// and split Crash/RegisterNode.
+//
+// the controller sees only the last report of each node.  a primary sees
+// only its table views and the acks it recorded from its peers.  commit,
+// term barrier, expand and transfer guards read those acks, not the logs of
+// other nodes.  every exhaustive case asserts that the state cap is not hit
+// and that every action fires at least once.
 func TestProtocolBoundedModelChecker(t *testing.T) {
-	ctrl := cluster.NewController(nil, cluster.ControllerConfig{})
-	const modelNowMono = 10 * time.Second
-
 	cases := []struct {
 		name              string
 		numNodes          int
@@ -703,9 +735,9 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 		maxTime           int
 		maxPartitioned    int
 		maxRebooted       int
-		maxControlBudget  int // mirrors StateStoreProtocol.tla StateConstraint when > 0
-		maxCombinedBudget int // mirrors StateStoreProtocol.tla StateConstraint when > 0
-		maxStates         int
+		maxControlBudget  int // bound on table epoch bumps + clock ticks + rebooted nodes
+		maxCombinedBudget int // maxControlBudget plus distinct data records
+		maxStates         int // cap on distinct states.  a run that reaches it fails
 		skipInShort       bool
 	}{
 		{
@@ -729,7 +761,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 			name:              "RF3_PacificA_WritesAndCrashes_Exhaustive",
 			numNodes:          3,
 			rf:                3,
-			maxTerm:           3,
+			maxTerm:           2,
 			maxEpoch:          5,
 			maxLSN:            1,
 			maxBoot:           2,
@@ -739,7 +771,24 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 			maxRebooted:       1,
 			maxControlBudget:  3,
 			maxCombinedBudget: 3,
-			maxStates:         1_000_000,
+			maxStates:         2_000_000,
+			skipInShort:       true,
+		},
+		{
+			name:              "RF3_PacificA_DoubleFailover_Exhaustive",
+			numNodes:          3,
+			rf:                3,
+			maxTerm:           3,
+			maxEpoch:          5,
+			maxLSN:            0,
+			maxBoot:           1,
+			leaseTTL:          1,
+			maxTime:           1,
+			maxPartitioned:    1,
+			maxRebooted:       0,
+			maxControlBudget:  3,
+			maxCombinedBudget: 3,
+			maxStates:         1_500_000,
 			skipInShort:       true,
 		},
 	}
@@ -761,10 +810,11 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				}
 			}
 			initTbl, err := cluster.NewTable().Apply(cluster.Command{
-				Type:         cluster.CmdInit,
-				Nodes:        initNodes,
-				RF:           tc.rf,
-				NumRunShards: 1,
+				Type:            cluster.CmdInit,
+				Nodes:           initNodes,
+				RF:              tc.rf,
+				NumRunShards:    1,
+				ProtocolVersion: cluster.CurrentTableProtocolVersion,
 			})
 			require.NoError(t, err)
 			sr0, _ := initTbl.Shard(1)
@@ -784,11 +834,15 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 			initEpoch := sr0.Epoch
 
 			initBarrier := modelLogRec{term: 1, lsn: 1, isBarrier: true}
+			traces := &modelTraceStore{}
 			start := &protocolModelState{
 				tbl:       initTbl,
 				now:       0,
 				boots:     [3]int{1, 1, 1},
 				committed: []modelLogRec{initBarrier},
+				trace:     traces,
+				id:        -1,
+				parentID:  -1,
 				step:      "Init",
 			}
 			for i := range tc.numNodes {
@@ -800,42 +854,44 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					nodeTerm:     1,
 				}
 				if i == p0 {
+					r.reportedOpenTerm = 1
 					r.nodeTableEpoch = sr0.Epoch
 					r.nodePrimary = sr0.Primary
 					r.appliedInSync = slices.Clone(sr0.InSync)
 					r.serving = true
 					r.localLeaseExpiry = tc.leaseTTL
+					for j := range tc.numNodes {
+						if j != i {
+							r.acked[j] = 1
+						}
+					}
 				}
 				start.replicas[i] = r
 			}
 			require.NoError(t, start.checkInvariants(tc.numNodes))
 
 			visited := make(map[modelStateKey]struct{}, min(tc.maxStates, 65_536))
-			visited[start.canonicalKey(tc.numNodes)] = struct{}{}
+			visited[start.stateKey(tc.numNodes)] = struct{}{}
+			start.id = traces.add(-1, start.step)
 			queue := []*protocolModelState{start}
 			explored := 0
 			maxDepth := 0
 			truncated := false
 			var foundViolation error
+			// fired counts the steps of each action, and of each tagged
+			// coverage case, that stay inside the bounds.  steps into a
+			// state that was already seen count too.
+			fired := map[string]int{}
 
-			var (
-				sawPartitionedWrite  bool
-				sawRecoverTruncate   bool
-				sawFinishRecover     bool
-				sawNonShrinkingElect bool
-				sawPrepareTransfer   bool
-				sawCommitTransfer    bool
-				sawAbortTransfer     bool
-				sawBeginExpand       bool
-				sawCommitExpand      bool
-				sawAbortExpand       bool
-				sawLeaseWaitOpen     bool
-				sawCrashRegister     bool
-			)
-
+			// the epoch bump of ConfirmTermBarrier in the current term is free.
+			// without the refund, a failover with a data write cannot also
+			// tick past WaitLeaseBeforeOpen and confirm its barrier.
 			withinBudget := func(st *protocolModelState) bool {
 				srCheck, _ := st.tbl.Shard(1)
 				ctrlBudget := int(srCheck.Epoch-initEpoch) + st.now + st.countRebooted(tc.numNodes)
+				if srCheck.Term > 1 && srCheck.MinCommittedTerm == srCheck.Term {
+					ctrlBudget--
+				}
 				if tc.maxControlBudget > 0 && ctrlBudget > tc.maxControlBudget {
 					return false
 				}
@@ -852,7 +908,16 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				if !withinBudget(next) {
 					return
 				}
-				key := next.canonicalKey(tc.numNodes)
+				action := next.step
+				if k := strings.IndexByte(action, '('); k >= 0 {
+					action = action[:k]
+				}
+				fired[action]++
+				for _, tag := range next.tags {
+					fired[tag]++
+				}
+				next.tags = nil
+				key := next.stateKey(tc.numNodes)
 				if _, seen := visited[key]; seen {
 					return
 				}
@@ -865,11 +930,13 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					return
 				}
 				visited[key] = struct{}{}
+				next.id = traces.add(next.parentID, next.step)
 				queue = append(queue, next)
 			}
 
 			for len(queue) > 0 && foundViolation == nil {
 				cur := queue[0]
+				queue[0] = nil
 				queue = queue[1:]
 				explored++
 				if cur.depth > maxDepth {
@@ -877,7 +944,6 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				}
 
 				sr, _ := cur.tbl.Shard(1)
-				pIdx := modelNodeIdx(sr.Primary)
 
 				// 0. Tick: advance discrete monotonic clock, expiring elapsed leases
 				// and satisfying WaitLeaseBeforeOpen deadlines.
@@ -954,16 +1020,21 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						} else {
 							nr.openNotBefore = 0
 						}
+						nr.resetPrimarySession()
 					} else if !effectivePrimary {
 						nr.serving = false
 						nr.promoting = false
 						nr.localLeaseExpiry = 0
 						nr.openNotBefore = 0
+						nr.resetPrimarySession()
+					} else {
+						ns.refreshAllExpandReady(i, tc.numNodes)
 					}
 					enqueue(ns)
 				}
 
 				// 2. SendReport(n): table-gated heartbeat renewal + report delivery.
+				// the report carries the role and term from before the reply.
 				for i := range tc.numNodes {
 					r := cur.replicas[i]
 					nid := modelNodeIDs[i]
@@ -992,7 +1063,12 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					}
 					curTerm := logLastTerm(r.durable)
 					curLSN := logLastLSN(r.durable)
-					reportChanged := r.reportedTerm != curTerm || r.reportedLSN != curLSN || r.reportedBoot != curBoot
+					curOpenTerm := r.reportOpenTerm()
+					reportChanged := r.reportedTerm != curTerm ||
+						r.reportedLSN != curLSN ||
+						r.reportedBoot != curBoot ||
+						r.reportedOpenTerm != curOpenTerm ||
+						r.reportedRecovering != r.recovering
 					var leaseNeedsUpdate bool
 					if effectivePrimary {
 						leaseNeedsUpdate = r.localLeaseExpiry < cur.now+tc.leaseTTL ||
@@ -1022,6 +1098,8 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					nr.reportedTerm = curTerm
 					nr.reportedLSN = curLSN
 					nr.reportedBoot = curBoot
+					nr.reportedOpenTerm = curOpenTerm
+					nr.reportedRecovering = r.recovering
 					nr.nodeTerm = sr.Term
 					nr.nodeTableEpoch = targetEpoch
 					nr.nodePrimary = targetPrimary
@@ -1039,14 +1117,19 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 							} else {
 								nr.openNotBefore = 0
 							}
-						} else if canReopen {
-							nr.serving = true
+							nr.resetPrimarySession()
+						} else {
+							if canReopen {
+								nr.serving = true
+							}
+							ns.refreshAllExpandReady(i, tc.numNodes)
 						}
 					} else {
 						nr.localLeaseExpiry = 0
 						nr.serving = false
 						nr.promoting = false
 						nr.openNotBefore = 0
+						nr.resetPrimarySession()
 					}
 					enqueue(ns)
 				}
@@ -1059,12 +1142,12 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					if !p.serving || p.recovering || cur.now >= p.localLeaseExpiry || p.nodePrimary != pid || dataRecordCount(p.durable) >= tc.maxLSN {
 						continue
 					}
-					if p.partitioned {
-						sawPartitionedWrite = true
-					}
 					nextRec := modelLogRec{term: p.nodeTerm, lsn: logLastLSN(p.durable) + 1, isBarrier: false}
 					ns := cur.clone(fmt.Sprintf("ClientWrite(%s, t=%d, lsn=%d, part=%v)", pid, nextRec.term, nextRec.lsn, p.partitioned))
 					ns.replicas[i].durable = append(ns.replicas[i].durable, nextRec)
+					if p.partitioned {
+						ns.tags = append(ns.tags, "ClientWrite+partitioned")
+					}
 					enqueue(ns)
 				}
 
@@ -1087,7 +1170,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				for i := range tc.numNodes {
 					p := cur.replicas[i]
 					pid := modelNodeIDs[i]
-					activePrimary := (p.serving && cur.now < p.localLeaseExpiry) || p.promoting
+					activePrimary := p.isStreaming(cur.now)
 					if !activePrimary || p.recovering || p.nodePrimary != pid || p.partitioned {
 						continue
 					}
@@ -1106,7 +1189,6 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if anchor >= len(f.durable) {
 							continue
 						}
-						sawRecoverTruncate = true
 						ns := cur.clone(fmt.Sprintf("StartRecoverTruncate(%s->%s, anchor=%d, oldLen=%d)", pid, modelNodeIDs[j], anchor, len(f.durable)))
 						nf := &ns.replicas[j]
 						nf.durable = slices.Clone(f.durable[:anchor])
@@ -1124,6 +1206,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						}
 						nf.localLeaseExpiry = 0
 						nf.openNotBefore = 0
+						nf.resetPrimarySession()
 						enqueue(ns)
 					}
 				}
@@ -1133,18 +1216,18 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					if !cur.replicas[i].recovering {
 						continue
 					}
-					sawFinishRecover = true
 					ns := cur.clone(fmt.Sprintf("FinishRecover(%s)", modelNodeIDs[i]))
 					ns.replicas[i].recovering = false
 					enqueue(ns)
 				}
 
-				// 6. ReplicateRecord(p, f): durable follower replication of next
-				// contiguous record (also deposes stale lower-term primary).
+				// 6. ReplicateRecord(p, f) and AckPeer(p, f).  f appends the next
+				// record of p, or f already holds the whole log of p.  f then acks
+				// its log length to p.  a higher-term batch also deposes f.
 				for i := range tc.numNodes {
 					p := cur.replicas[i]
 					pid := modelNodeIDs[i]
-					activePrimary := (p.serving && cur.now < p.localLeaseExpiry) || p.promoting
+					activePrimary := p.isStreaming(cur.now)
 					if !activePrimary || p.recovering || p.nodePrimary != pid || p.partitioned {
 						continue
 					}
@@ -1159,13 +1242,21 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if p.nodeTerm == f.nodeTerm && (f.serving || f.promoting) {
 							continue
 						}
-						if len(f.durable) >= len(p.durable) || matchingPrefixLen(p.durable, f.durable) != len(f.durable) {
+						if matchingPrefixLen(p.durable, f.durable) != len(f.durable) {
 							continue
 						}
-						nextRec := p.durable[len(f.durable)]
-						ns := cur.clone(fmt.Sprintf("Replicate(%s->%s, t=%d, lsn=%d, b=%v)", pid, modelNodeIDs[j], nextRec.term, nextRec.lsn, nextRec.isBarrier))
+						var ns *protocolModelState
+						switch {
+						case len(f.durable) < len(p.durable):
+							nextRec := p.durable[len(f.durable)]
+							ns = cur.clone(fmt.Sprintf("Replicate(%s->%s, t=%d, lsn=%d, b=%v)", pid, modelNodeIDs[j], nextRec.term, nextRec.lsn, nextRec.isBarrier))
+							ns.replicas[j].durable = append(ns.replicas[j].durable, nextRec)
+						case int(p.acked[j]) < len(f.durable):
+							ns = cur.clone(fmt.Sprintf("AckPeer(%s<-%s, len=%d)", pid, modelNodeIDs[j], len(f.durable)))
+						default:
+							continue
+						}
 						nf := &ns.replicas[j]
-						nf.durable = append(nf.durable, nextRec)
 						if p.nodeTerm > f.nodeTerm {
 							nf.nodeTableEpoch = 0
 							nf.appliedInSync = nil
@@ -1179,12 +1270,15 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						}
 						nf.nodeTerm = p.nodeTerm
 						nf.nodePrimary = ""
+						nf.resetPrimarySession()
+						ns.noteAck(i, j)
 						enqueue(ns)
 					}
 				}
 
-				// 7. CommitRecord(p): contiguous prefix CommitLevelAll across
-				// p.appliedInSync ∪ p.appliedExpanding (even if p's view is stale!).
+				// 7. CommitRecord(p) commits the next record when every member of
+				// appliedInSync and appliedExpanding acked it.  the views of p can
+				// be stale.
 				for i := range tc.numNodes {
 					p := cur.replicas[i]
 					pid := modelNodeIDs[i]
@@ -1195,23 +1289,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if logHasRec(cur.committed, rec) {
 							continue
 						}
-						// Enforce contiguous prefix commit order across appliedInSync ∪ appliedExpanding.
-						allDurable := len(p.appliedInSync) > 0
-						for _, mid := range p.appliedInSync {
-							if !logHasRec(cur.replicas[modelNodeIdx(mid)].durable, rec) {
-								allDurable = false
-								break
-							}
-						}
-						if allDurable {
-							for _, mid := range p.appliedExpanding {
-								if !logHasRec(cur.replicas[modelNodeIdx(mid)].durable, rec) {
-									allDurable = false
-									break
-								}
-							}
-						}
-						if allDurable {
+						if cur.quorumAcked(i, idx+1) {
 							ns := cur.clone(fmt.Sprintf("Commit(%s, idx=%d, t=%d, lsn=%d)", pid, idx, rec.term, rec.lsn))
 							ns.committed = append(ns.committed, rec)
 							enqueue(ns)
@@ -1247,6 +1325,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					nr.transferTarget = ""
 					nr.localLeaseExpiry = 0
 					nr.openNotBefore = 0
+					nr.resetPrimarySession()
 					enqueue(ns)
 				}
 
@@ -1268,12 +1347,14 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					if err != nil {
 						t.Fatalf("CmdRegisterNode failed unexpectedly: %v", err)
 					}
-					sawCrashRegister = true
 					ns := cur.clone(fmt.Sprintf("RegisterNode(%s, %s)", nid, localBoot))
 					ns.tbl = nextTbl
-					ns.replicas[i].reportedTerm = logLastTerm(ns.replicas[i].durable)
-					ns.replicas[i].reportedLSN = logLastLSN(ns.replicas[i].durable)
-					ns.replicas[i].reportedBoot = localBoot
+					nr := &ns.replicas[i]
+					nr.reportedTerm = logLastTerm(nr.durable)
+					nr.reportedLSN = logLastLSN(nr.durable)
+					nr.reportedBoot = localBoot
+					nr.reportedOpenTerm = nr.reportOpenTerm()
+					nr.reportedRecovering = nr.recovering
 					enqueue(ns)
 				}
 
@@ -1322,33 +1403,28 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					}
 				}
 
-				// 10a. BeginExpand(p, f): Step 1 of 2-phase ISR expansion via real
-				// Table.Apply(CmdBeginExpand). Delivered asynchronously to p via
-				// DeliverTable / SendReport.
-				if sr.Epoch < tc.maxEpoch && sr.MinCommittedTerm == sr.Term {
+				// 10a. BeginExpand(p, f) follows Replica.handleBeginExpand.  p is in
+				// ModePrimary, the cached table names p as primary of its term and
+				// does not list f, and f acked p up to the commit point.
+				// Table.Apply(CmdBeginExpand) checks the rest.  the candidate boot
+				// comes from the table, not from the ack.
+				if sr.Epoch < tc.maxEpoch {
 					for i := range tc.numNodes {
 						p := cur.replicas[i]
 						pid := modelNodeIDs[i]
-						if !cur.isPrimaryLocalBootCurrent(sr, i) || p.nodePrimary != pid || p.nodeTerm != sr.Term || p.nodeTableEpoch != sr.Epoch || !p.serving || p.recovering || cur.now >= p.localLeaseExpiry || p.partitioned {
-							continue
-						}
-						if !slices.Equal(p.appliedInSync, sr.InSync) || !slices.Equal(p.appliedExpanding, sr.Expanding) {
+						if !p.isModePrimary(pid) || p.nodeTerm != sr.Term || sr.Primary != pid || p.partitioned || p.beginReady == 0 {
 							continue
 						}
 						for j := range tc.numNodes {
 							fid := modelNodeIDs[j]
-							f := cur.replicas[j]
-							if fid == pid || slices.Contains(sr.InSync, fid) || slices.Contains(sr.Expanding, fid) {
-								continue
-							}
-							if !logsEqual(f.durable, p.durable) {
+							if p.beginReady&(1<<uint(j)) == 0 || slices.Contains(sr.InSync, fid) || slices.Contains(sr.Expanding, fid) {
 								continue
 							}
 							candBoot := cur.tbl.Nodes[fid].BootID
 							nextTbl, err := cur.tbl.Apply(cluster.Command{
 								Type:            cluster.CmdBeginExpand,
 								ShardID:         1,
-								ExpectedEpoch:   p.nodeTableEpoch,
+								ExpectedEpoch:   sr.Epoch,
 								ExpectedTerm:    p.nodeTerm,
 								ProposerNodeID:  pid,
 								ProposerBootID:  cur.localBootID(i),
@@ -1358,31 +1434,30 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 							if err != nil {
 								continue
 							}
-							sawBeginExpand = true
-							ns := cur.clone(fmt.Sprintf("BeginExpand(%s starts %s, boot=%s)", pid, fid, candBoot))
+							ns := cur.clone(fmt.Sprintf("BeginExpand(%s starts %s, boot=%s, acked=%d, head=%d)", pid, fid, candBoot, p.acked[j], len(p.durable)))
 							ns.tbl = nextTbl
 							ns.expandingBoot[j] = candBoot
+							if int(p.acked[j]) < len(p.durable) {
+								ns.tags = append(ns.tags, "BeginExpand+lagging")
+							}
 							enqueue(ns)
 						}
 					}
 				}
 
-				// 10b. CommitExpandInSync(p, f): Step 2 of 2-phase ISR expansion
-				// via real Table.Apply(CmdExpandInSync). Requires f ∈ sr.Expanding
-				// AND f ∈ p.appliedExpanding AND CandidateBootID matches table boot.
-				if sr.Epoch < tc.maxEpoch && sr.MinCommittedTerm == sr.Term && len(sr.Expanding) > 0 {
+				// 10b. CommitExpandInSync(p, f) follows Replica.handleExpandingReady.
+				// p is in ModePrimary, the cached table lists f in Expanding, and f
+				// acked the head of p while p saw f in appliedExpanding.
+				if sr.Epoch < tc.maxEpoch && len(sr.Expanding) > 0 {
 					for i := range tc.numNodes {
 						p := cur.replicas[i]
 						pid := modelNodeIDs[i]
-						if !cur.isPrimaryLocalBootCurrent(sr, i) || p.nodePrimary != pid || p.nodeTerm != sr.Term || p.recovering || p.partitioned {
+						if !p.isModePrimary(pid) || p.nodeTerm != sr.Term || sr.Primary != pid || p.partitioned || p.finishReady == 0 {
 							continue
 						}
 						for _, fid := range sr.Expanding {
-							if !slices.Contains(p.appliedExpanding, fid) {
-								continue
-							}
 							j := modelNodeIdx(fid)
-							if !logsEqual(cur.replicas[j].durable, p.durable) {
+							if p.finishReady&(1<<uint(j)) == 0 {
 								continue
 							}
 							nextTbl, err := cur.tbl.Apply(cluster.Command{
@@ -1398,10 +1473,12 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 							if err != nil {
 								continue
 							}
-							sawCommitExpand = true
-							ns := cur.clone(fmt.Sprintf("CommitExpandInSync(%s adds %s)", pid, fid))
+							ns := cur.clone(fmt.Sprintf("CommitExpandInSync(%s adds %s, acked=%d, head=%d)", pid, fid, p.acked[j], len(p.durable)))
 							ns.tbl = nextTbl
 							ns.expandingBoot[j] = ""
+							if int(p.acked[j]) < len(p.durable) {
+								ns.tags = append(ns.tags, "CommitExpandInSync+lagging")
+							}
 							enqueue(ns)
 						}
 					}
@@ -1430,7 +1507,6 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 							if err != nil {
 								continue
 							}
-							sawAbortExpand = true
 							ns := cur.clone(fmt.Sprintf("AbortExpand(%s aborts %s)", pid, fid))
 							ns.tbl = nextTbl
 							ns.expandingBoot[j] = ""
@@ -1439,64 +1515,32 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					}
 				}
 
-				// 11. ElectPrimary via real Controller.SelectElectCandidate +
-				// Table.Apply(CmdElectPrimary) — NO omniscient !leaseHeld guard!
-				// Excludes ModeRecovering replicas via ShardReport.Role="recovering"
-				// and clears expandingBoot.
-				if sr.Term < tc.maxTerm && sr.Epoch < tc.maxEpoch &&
-					(pIdx < 0 || cur.replicas[pIdx].partitioned || !cur.tbl.IsPrimaryBootCurrent(1) || (!cur.replicas[pIdx].serving && !cur.replicas[pIdx].promoting)) {
-					reports := cur.buildReports(tc.numNodes, modelNowMono)
-					if best, ok := ctrl.SelectElectCandidate(cur.tbl, sr, reports, modelNowMono); ok {
-						candBootID := cur.tbl.Nodes[best.NodeID].BootID
-						if rep, hasRep := reports[best.NodeID]; hasRep && rep.Report.BootID != "" {
-							candBootID = rep.Report.BootID
+				// 11. ElectPrimary.  the production Controller.PlanElect decides the
+				// trigger, the candidate and NewInSync from the table and the last
+				// report of each node.  it reads no partition, lease or log state.
+				if sr.Term < tc.maxTerm && sr.Epoch < tc.maxEpoch {
+					for _, cmd := range cur.planElections(tc.numNodes) {
+						nextTbl, err := cur.tbl.Apply(cmd)
+						if err != nil {
+							continue
 						}
-						survivingInSync := []string{best.NodeID}
-						if !best.AuthoritativeRestart {
-							for _, mid := range sr.InSync {
-								if mid == sr.Primary || mid == best.NodeID {
-									continue
-								}
-								mIdx := modelNodeIdx(mid)
-								if !cur.replicas[mIdx].partitioned && !cur.replicas[mIdx].recovering && cur.replicas[mIdx].reportedBoot == cur.tbl.Nodes[mid].BootID {
-									survivingInSync = append(survivingInSync, mid)
-								}
-							}
+						ns := cur.clone(fmt.Sprintf("ElectPrimary(%s, term=%d->%d, auth=%v, isr=%v)",
+							cmd.NodeID, sr.Term, sr.Term+1, cmd.AuthoritativeRestart, cmd.NewInSync))
+						ns.tbl = nextTbl
+						ns.expandingBoot = [3]string{}
+						if len(cmd.NewInSync) > 1 {
+							ns.tags = append(ns.tags, "ElectPrimary+nonShrinking")
 						}
-						inSyncChoices := [][]string{{best.NodeID}}
-						if len(survivingInSync) > 1 {
-							inSyncChoices = [][]string{survivingInSync, {best.NodeID}}
+						if cmd.AuthoritativeRestart {
+							ns.tags = append(ns.tags, "ElectPrimary+authoritativeRestart")
 						}
-						for _, newISR := range inSyncChoices {
-							nextTbl, err := cur.tbl.Apply(cluster.Command{
-								Type:                 cluster.CmdElectPrimary,
-								ShardID:              1,
-								ExpectedEpoch:        sr.Epoch,
-								ExpectedTerm:         sr.Term,
-								NodeID:               best.NodeID,
-								CandidateBootID:      candBootID,
-								CandidateTerm:        best.LastTerm,
-								AuthoritativeRestart: best.AuthoritativeRestart,
-								NewInSync:            newISR,
-							})
-							if err != nil {
-								continue
-							}
-							if len(newISR) > 1 {
-								sawNonShrinkingElect = true
-							}
-							ns := cur.clone(fmt.Sprintf("ElectPrimary(%s, term=%d->%d, auth=%v, isr=%v)",
-								best.NodeID, sr.Term, sr.Term+1, best.AuthoritativeRestart, newISR))
-							ns.tbl = nextTbl
-							ns.expandingBoot = [3]string{}
-							enqueue(ns)
-						}
+						enqueue(ns)
 					}
 				}
 
-				// 12. ConfirmTermBarrier(p): requires local WaitLeaseBeforeOpen
-				// wait (now >= openNotBefore), valid lease, ~recovering, and
-				// RecTermBarrier(term) durable on every member of appliedInSync.
+				// 12. ConfirmTermBarrier(p) needs the WaitLeaseBeforeOpen wait to
+				// end, a valid lease, no recovery, and an ack of the term barrier
+				// from every member of the quorum view of p.
 				if sr.Epoch < tc.maxEpoch && sr.MinCommittedTerm < sr.Term {
 					for i := range tc.numNodes {
 						p := cur.replicas[i]
@@ -1507,18 +1551,8 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if cur.now < p.openNotBefore || cur.now >= p.localLeaseExpiry {
 							continue
 						}
-						barrierRec, hasBarrier := termBarrierRec(p.durable, p.nodeTerm)
-						if !hasBarrier || len(p.appliedInSync) == 0 {
-							continue
-						}
-						allHaveBarrier := true
-						for _, mid := range p.appliedInSync {
-							if !logHasRec(cur.replicas[modelNodeIdx(mid)].durable, barrierRec) {
-								allHaveBarrier = false
-								break
-							}
-						}
-						if !allHaveBarrier {
+						barrierIdx := termBarrierIdx(p.durable, p.nodeTerm)
+						if barrierIdx < 0 || !cur.quorumAcked(i, barrierIdx+1) {
 							continue
 						}
 						nextTbl, err := cur.tbl.Apply(cluster.Command{
@@ -1534,9 +1568,6 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if err != nil {
 							continue
 						}
-						if sr.WaitLeaseBeforeOpen {
-							sawLeaseWaitOpen = true
-						}
 						nextSR, _ := nextTbl.Shard(1)
 						ns := cur.clone(fmt.Sprintf("ConfirmTermBarrier(%s, term=%d)", pid, p.nodeTerm))
 						ns.tbl = nextTbl
@@ -1549,33 +1580,44 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 								ns.committed = append(ns.committed, rec)
 							}
 						}
+						if sr.WaitLeaseBeforeOpen {
+							ns.tags = append(ns.tags, "ConfirmTermBarrier+waitLease")
+						}
+						if dataRecordCount(p.durable) > 0 {
+							ns.tags = append(ns.tags, "ConfirmTermBarrier+data")
+							if sr.WaitLeaseBeforeOpen {
+								ns.tags = append(ns.tags, "ConfirmTermBarrier+waitLease+data")
+							}
+						}
 						enqueue(ns)
 					}
 				}
 
-				// 13a. PrepareTransfer(from, to): primary-owned self-fence before
-				// proposing CmdTransferPrimary (single in-flight plannedTransfer).
-				if sr.Term < tc.maxTerm && sr.Epoch < tc.maxEpoch && sr.MinCommittedTerm == sr.Term {
+				// 13a. PrepareTransfer(from, to) follows Replica.handleTransferPrimary
+				// and runTransferTask up to the fence.  from is in ModePrimary with a
+				// valid lease, to is in its InSync view, and FlushPeers saw every
+				// quorum member ack the head.  FlushPeers commits the head, then
+				// from fences and stops its Replicator.
+				if sr.Term < tc.maxTerm && sr.Epoch < tc.maxEpoch {
 					for i := range tc.numNodes {
 						from := cur.replicas[i]
 						fromID := modelNodeIDs[i]
-						if !cur.isPrimaryLocalBootCurrent(sr, i) || !from.serving || from.recovering || cur.now >= from.localLeaseExpiry || from.nodePrimary != fromID || from.partitioned || from.plannedTransfer || from.transferTarget != "" {
+						if !from.isModePrimary(fromID) || !from.serving || cur.now >= from.localLeaseExpiry || from.partitioned || from.transferTarget != "" {
 							continue
 						}
-						if !slices.Equal(from.appliedInSync, sr.InSync) || !slices.Equal(from.appliedExpanding, sr.Expanding) {
+						if !cur.quorumAcked(i, len(from.durable)) {
 							continue
 						}
-						for _, tid := range sr.InSync {
+						for _, tid := range from.appliedInSync {
 							if tid == fromID {
 								continue
 							}
-							tIdx := modelNodeIdx(tid)
-							to := cur.replicas[tIdx]
-							if to.recovering || !logsEqual(to.durable, from.durable) {
-								continue
+							ns := cur.clone(fmt.Sprintf("PrepareTransfer(%s->%s, term=%d)", fromID, tid, from.nodeTerm))
+							for _, rec := range from.durable {
+								if !logHasRec(ns.committed, rec) {
+									ns.committed = append(ns.committed, rec)
+								}
 							}
-							sawPrepareTransfer = true
-							ns := cur.clone(fmt.Sprintf("PrepareTransfer(%s->%s, term=%d)", fromID, tid, sr.Term))
 							nf := &ns.replicas[i]
 							nf.plannedTransfer = true
 							nf.transferTarget = tid
@@ -1586,6 +1628,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 							nf.promoting = false
 							nf.localLeaseExpiry = 0
 							nf.openNotBefore = 0
+							nf.resetPrimarySession()
 							enqueue(ns)
 						}
 					}
@@ -1615,7 +1658,6 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if err != nil {
 							continue
 						}
-						sawCommitTransfer = true
 						ns := cur.clone(fmt.Sprintf("CommitTransferPrimary(%s->%s, term=%d->%d)", fromID, tid, sr.Term, sr.Term+1))
 						ns.tbl = nextTbl
 						ns.expandingBoot = [3]string{}
@@ -1626,13 +1668,15 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				// 13c. AbortTransfer(from): clears plannedTransfer on rejection
 				// while keeping serving=false and localLeaseExpiry=0 so from can
 				// only reopen via a fresh SendReport(from).
+				// KNOWN LIMITATION: this guard reads the committed table.
+				// production reads a table cache that can lag, which this model
+				// does not cover.
 				for i := range tc.numNodes {
 					from := cur.replicas[i]
 					fromID := modelNodeIDs[i]
 					if !from.plannedTransfer || !cur.isPrimaryLocalBootCurrent(sr, i) || from.nodeTerm != sr.Term || from.partitioned {
 						continue
 					}
-					sawAbortTransfer = true
 					ns := cur.clone(fmt.Sprintf("AbortTransfer(%s, term=%d)", fromID, sr.Term))
 					ns.replicas[i].plannedTransfer = false
 					ns.replicas[i].transferTarget = ""
@@ -1644,26 +1688,58 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 			require.False(t, truncated, "%s must exhaustively explore its entire bounded state space without silent truncation (cap=%d, explored=%d)", tc.name, tc.maxStates, explored)
 			require.Empty(t, queue)
 			require.Greater(t, explored, 500, "model checker should explore a rich state space")
+
+			wantFired := []string{
+				"Tick",
+				"DeliverTable",
+				"SendReport",
+				"PromoteAppendBarrier",
+				"StartRecoverTruncate",
+				"FinishRecover",
+				"Replicate",
+				"AckPeer",
+				"TogglePartition",
+				"ShrinkInSync",
+				"BeginExpand",
+				"CommitExpandInSync",
+				"AbortExpand",
+				"ElectPrimary",
+				"ConfirmTermBarrier",
+				"ConfirmTermBarrier+waitLease",
+				"PrepareTransfer",
+				"CommitTransferPrimary",
+				"AbortTransfer",
+			}
 			if tc.maxLSN > 0 {
-				require.True(t, sawPartitionedWrite, "%s must explore partitioned-primary uncommitted ClientWrite", tc.name)
-				require.True(t, sawRecoverTruncate, "%s must explore ModeRecovering StartRecoverTruncate", tc.name)
-				require.True(t, sawFinishRecover, "%s must explore ModeRecovering FinishRecover", tc.name)
+				wantFired = append(wantFired,
+					"ClientWrite",
+					"ClientWrite+partitioned",
+					"Commit",
+					"BeginExpand+lagging",
+					"ConfirmTermBarrier+data",
+					"ConfirmTermBarrier+waitLease+data",
+				)
 			}
 			if tc.maxBoot > 1 {
-				require.True(t, sawCrashRegister, "%s must explore split Crash/RegisterNode", tc.name)
+				wantFired = append(wantFired, "Crash", "RegisterNode")
 			}
-			require.True(t, sawBeginExpand, "%s must explore 2-step CmdBeginExpand", tc.name)
-			require.True(t, sawCommitExpand, "%s must explore 2-step CmdExpandInSync", tc.name)
-			require.True(t, sawAbortExpand, "%s must explore 2-step CmdAbortExpand", tc.name)
-			require.True(t, sawPrepareTransfer, "%s must explore split PrepareTransfer", tc.name)
-			require.True(t, sawCommitTransfer, "%s must explore split CommitTransferPrimary", tc.name)
-			require.True(t, sawAbortTransfer, "%s must explore split AbortTransfer", tc.name)
-			require.True(t, sawLeaseWaitOpen, "%s must explore WaitLeaseBeforeOpen election promotion", tc.name)
 			if tc.rf >= 3 {
-				require.True(t, sawNonShrinkingElect, "%s must explore non-shrinking RF=3 ElectPrimary", tc.name)
+				wantFired = append(wantFired, "ElectPrimary+nonShrinking")
 			}
-			t.Logf("%s: exhaustively verified all %d reachable states (maxDepth=%d) with zero invariant violations",
-				tc.name, explored, maxDepth)
+			names := make([]string, 0, len(fired))
+			for name := range fired {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			var report strings.Builder
+			for _, name := range names {
+				fmt.Fprintf(&report, "\n  %-34s %d", name, fired[name])
+			}
+			t.Logf("%s: %d distinct states (cap %d), maxDepth=%d, actions fired:%s",
+				tc.name, explored, tc.maxStates, maxDepth, report.String())
+			for _, name := range wantFired {
+				require.Greater(t, fired[name], 0, "%s never fired %s inside the bounds", tc.name, name)
+			}
 		})
 	}
 }
@@ -1707,6 +1783,7 @@ func TestTableApplyRandomCommandInvariants(t *testing.T) {
 			NumRunShards:        2,
 			NumIdemShards:       1,
 			InitialEpochStartMS: 1_000_000,
+			ProtocolVersion:     cluster.CurrentTableProtocolVersion,
 		})
 		require.NoError(t, err)
 		require.NoError(t, tbl.ValidateInvariants())

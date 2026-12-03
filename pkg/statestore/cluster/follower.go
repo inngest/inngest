@@ -22,6 +22,7 @@ type followerStore interface {
 	WALState() (term, durableLSN, stagedLSN, prefixHash uint64)
 	AppliedLSN() uint64
 	CommittedLSN() uint64
+	SetCommittedLSN(lsn uint64)
 }
 
 const (
@@ -60,6 +61,13 @@ type Follower struct {
 	historyNext             int
 	recentAnchors           []LogAnchor
 	truncateAppliedFallback func(anchorLSN, anchorTerm, anchorHash uint64) error
+
+	// verifiedLSN is the last local WAL LSN that matched a record or a
+	// truncation anchor sent by the primary of verifiedTerm.  the store commit
+	// point never passes it, so a newer primary's committed LSN never commits
+	// diverged records that an older primary left in the local WAL.
+	verifiedTerm uint64
+	verifiedLSN  uint64
 
 	// Lock-free mirrors published while holding mu so BuildReport and hot-path
 	// queries never contend with HandleBatch or suffix truncation.
@@ -512,9 +520,57 @@ func (f *Follower) SyncFromStore() {
 	}
 	f.needsCatchup = false
 	f.applyDiverged = false
+	f.verifiedTerm = 0
+	f.verifiedLSN = 0
 	f.seedAnchorsFromWALLocked()
 	f.syncAtomicsLocked()
 	f.mu.Unlock()
+}
+
+// markVerifiedLocked records that the local WAL up to lsn matches the log of
+// the primary of term.
+func (f *Follower) markVerifiedLocked(term, lsn uint64) {
+	if term != f.verifiedTerm {
+		f.verifiedTerm = term
+		f.verifiedLSN = 0
+	}
+	f.verifiedLSN = max(f.verifiedLSN, min(lsn, f.durableLSN))
+}
+
+// prefixHashMatchesLocked reports whether the local WAL record at lsn has
+// prefixHash.  the prefix hash covers every record up to lsn, so a match
+// verifies the whole local prefix.
+func (f *Follower) prefixHashMatchesLocked(lsn, prefixHash uint64) bool {
+	if lsn == 0 || prefixHash == 0 || lsn > f.durableLSN {
+		return false
+	}
+	if lsn == f.durableLSN && f.prefixHash != 0 {
+		return f.prefixHash == prefixHash
+	}
+	if hist, ok := f.recentHistory[lsn]; ok && hist.prefixHash != 0 {
+		return hist.prefixHash == prefixHash
+	}
+	if f.wal == nil {
+		return false
+	}
+	var local uint64
+	_ = f.wal.ReplayShardRange(f.shardID, lsn, lsn, func(r wal.Record) error {
+		if r.LSN == lsn {
+			local = r.PrefixHash
+		}
+		return nil
+	})
+	return local != 0 && local == prefixHash
+}
+
+// commitLimitLocked returns the highest LSN that batch lets the store mark
+// committed.  it is the primary's committed LSN, capped at the last LSN this
+// follower verified against the primary of batch.Term.
+func (f *Follower) commitLimitLocked(batch ReplBatchMsg) uint64 {
+	if f.verifiedTerm != batch.Term {
+		return 0
+	}
+	return min(batch.LeaderCommittedLSN, f.verifiedLSN)
 }
 
 // UpdateMembership updates the follower's expected routing table epoch and term.
@@ -652,6 +708,8 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		if stDur != f.durableLSN {
 			f.durableLSN = stDur
 			f.appliedLSN = stApplied
+			f.verifiedTerm = 0
+			f.verifiedLSN = 0
 			if stDur == 0 {
 				f.lastTerm = 0
 				f.prefixHash = 0
@@ -775,6 +833,9 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				ErrMsg:      fmt.Sprintf("truncate tip mismatch at lsn %d", batch.TruncateToLSN),
 			}
 		}
+		// the local WAL now ends at the primary's anchor.
+		f.verifiedTerm = batch.Term
+		f.verifiedLSN = batch.TruncateToLSN
 	} else if batch.TruncateToLSN == 0 && batch.TruncateToTerm == 0 && batch.TruncateToHash == 0 &&
 		batch.LeaderCommittedLSN == 0 &&
 		len(batch.Records) > 0 && batch.Records[0].LSN == 1 && f.durableLSN > 0 && f.store != nil {
@@ -816,8 +877,12 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		if batch.Epoch > f.epoch {
 			f.epoch = batch.Epoch
 		}
-		if f.store != nil && batch.LeaderCommittedLSN > f.appliedLSN {
-			if err := f.store.ApplyReplicatedWithCommit(nil, batch.LeaderCommittedLSN); err != nil {
+		if f.prefixHashMatchesLocked(batch.PrevLSN, batch.PrevPrefixHash) {
+			f.markVerifiedLocked(batch.Term, batch.PrevLSN)
+		}
+		commitLSN := f.commitLimitLocked(batch)
+		if f.store != nil && commitLSN > f.appliedLSN {
+			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
 				f.applyDiverged = true
 				f.needsCatchup = true
 				return ReplAckMsg{
@@ -834,6 +899,11 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				}
 			}
 			f.appliedLSN = f.store.AppliedLSN()
+		}
+		// a follower that restarted has applied records above its persisted
+		// commit point.  a heartbeat then raises only the commit point.
+		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
+			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 		}
 		return ReplAckMsg{
 			ShardID:    f.shardID,
@@ -921,6 +991,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				}
 			}
 		}
+		f.markVerifiedLocked(batch.Term, batch.Records[applyStart-1].LSN)
 	}
 	if applyStart >= len(batch.Records) {
 		f.needsCatchup = false
@@ -930,8 +1001,8 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		if batch.Epoch > f.epoch {
 			f.epoch = batch.Epoch
 		}
-		if f.store != nil && batch.LeaderCommittedLSN > f.appliedLSN {
-			if err := f.store.ApplyReplicatedWithCommit(nil, batch.LeaderCommittedLSN); err != nil {
+		if commitLSN := f.commitLimitLocked(batch); f.store != nil && commitLSN > f.appliedLSN {
+			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
 				f.applyDiverged = true
 				f.needsCatchup = true
 				return ReplAckMsg{
@@ -998,7 +1069,11 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 
 	startMono := f.clock.MonoNow()
 	if f.store != nil {
-		if err := f.store.ApplyReplicatedWithCommit(toApply, batch.LeaderCommittedLSN); err != nil {
+		// the WAL append checks the prefix hash chain from the local tip.  when
+		// it succeeds, the local WAL up to the last record of the batch matches
+		// the primary, so the commit limit is that record.
+		commitLSN := min(batch.LeaderCommittedLSN, toApply[len(toApply)-1].LSN)
+		if err := f.store.ApplyReplicatedWithCommit(toApply, commitLSN); err != nil {
 			isWALConflict := errors.Is(err, wal.ErrPrefixHashMismatch) ||
 				errors.Is(err, wal.ErrNonMonotonicLSN) ||
 				errors.Is(err, wal.ErrInvalidTermBarrier)
@@ -1068,6 +1143,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	} else {
 		f.appliedLSN = last.LSN
 	}
+	f.markVerifiedLocked(batch.Term, last.LSN)
 
 	return ReplAckMsg{
 		ShardID:        f.shardID,

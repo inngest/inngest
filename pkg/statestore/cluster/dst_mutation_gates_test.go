@@ -829,7 +829,7 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 
 	anchor := recs[2] // LSN 3 (tombstone k2)
 	require.NoError(t, fStore.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash))
-	require.Equal(t, anchor.LSN, fStore.CommittedLSN())
+	require.Equal(t, uint64(1), fStore.CommittedLSN(), "the anchor is not a commit point, so the leader's commit 1 stays")
 
 	// Immediate power-loss crash & reopen right after TruncateUnappliedSuffix!
 	_ = fStore.Close()
@@ -873,7 +873,7 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 	require.NoError(t, err)
 	require.NoError(t, noSnapStore.ApplyReplicatedWithCommit(recs, 1))
 	require.NoError(t, noSnapStore.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash))
-	require.Equal(t, anchor.LSN, noSnapStore.CommittedLSN())
+	require.Equal(t, uint64(1), noSnapStore.CommittedLSN(), "the anchor is not a commit point, so the leader's commit 1 stays")
 
 	_ = noSnapStore.Close()
 	_ = noSnapCoord.Close()
@@ -1853,10 +1853,11 @@ func TestFlushPeersWaitsForPrimaryLocalDurableLSN(t *testing.T) {
 	require.Equal(t, uint64(1), lsn)
 }
 
-// TestRecoverFromDepositionSerializedAgainstPromotion verifies that if
-// ApplyTable promotes a deposed replica concurrently with RecoverFromDeposition,
-// RecoverFromDeposition aborts cleanly without touching the WAL or overwriting
-// ModePrimary.
+// TestRecoverFromDepositionSerializedAgainstPromotion deposes n1 out of the
+// in-sync set, so RecoverFromDeposition starts a full catchup from n2.  the
+// catchup start RPC is blocked while the table elects n1 again.  the promotion
+// must wait for the catchup to leave the task slot before it fences the store
+// or appends the term barrier, and then opens n1 at term 3.
 func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_762_380_000, 0))
@@ -1879,14 +1880,16 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 		NumRunShards: 1,
 	})
 	require.NoError(t, err)
+	sr, _ := tbl.Shard(1)
+	require.Equal(t, "n1", sr.Primary)
 	for _, n := range []*testReplicaNode{n2, n1} {
 		grantLease(n.replica, clk, 30*time.Second)
 		require.NoError(t, n.replica.ApplyTable(ctx, tbl))
 	}
 	grantLease(n1.replica, clk, 30*time.Second)
 
-	// Depose n1 by electing n2 at Term 2.
-	sr, _ := coord.Table().Shard(1)
+	// depose n1 by electing n2 at term 2 with n1 out of the in-sync set.
+	sr, _ = coord.Table().Shard(1)
 	tbl2, err := coord.Propose(ctx, cluster.Command{
 		Type:            cluster.CmdElectPrimary,
 		ShardID:         1,
@@ -1895,41 +1898,91 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 		NodeID:          "n2",
 		CandidateBootID: "b2",
 		CandidateTerm:   sr.Term,
-		NewInSync:       []string{"n2", "n1"},
+		NewInSync:       []string{"n2"},
 	})
 	require.NoError(t, err)
 	require.NoError(t, n1.replica.ApplyTable(ctx, tbl2))
 	require.Equal(t, cluster.ModeFollower, n1.replica.Mode())
+	durableBefore := n1.eng.DurableLSN()
 
-	// Re-elect n1 at Term 3 and call ApplyTable concurrently with RecoverFromDeposition.
-	sr2, _ := coord.Table().Shard(1)
-	tbl3, err := coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdElectPrimary,
-		ShardID:         1,
-		ExpectedEpoch:   sr2.Epoch,
-		ExpectedTerm:    sr2.Term,
-		NodeID:          "n1",
-		CandidateBootID: "b1",
-		CandidateTerm:   1,
-		NewInSync:       []string{"n1"},
+	// block the catchup start RPC from n1 to n2 until the test releases it.
+	startEntered := make(chan struct{})
+	releaseStart := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseStart) })
+	}
+	defer release()
+	mt.SetDropHook(func(from, to string, msgID uint8, _ []byte, _ bool) error {
+		if from != n1.addr || to != n2.addr || msgID != cluster.MsgCatchupStartReq {
+			return nil
+		}
+		enterOnce.Do(func() { close(startEntered) })
+		<-releaseStart
+		return cluster.ErrPeerUnavailable
 	})
-	require.NoError(t, err)
 
 	depErrCh := make(chan error, 1)
 	go func() {
 		depErrCh <- n1.replica.RecoverFromDeposition(ctx, n2.addr, sim.NewSimFS(sim.NewRand(8163)))
 	}()
-	require.NoError(t, n1.replica.ApplyTable(ctx, tbl3))
-	depErr := <-depErrCh
-	if depErr != nil {
-		require.ErrorIs(t, depErr, cluster.ErrTermStale)
+	select {
+	case <-startEntered:
+	case err := <-depErrCh:
+		t.Fatalf("RecoverFromDeposition returned %v before it started a catchup", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("RecoverFromDeposition did not start a catchup for a replica outside the in-sync set")
 	}
 
-	waitUntil(t, 5*time.Second, "n1 promotes cleanly to ModePrimary at Term 3", func() bool {
+	// n2 has not confirmed its barrier, so n1 is still in PreBarrierInSync and
+	// the table can elect it again at term 3.
+	sr2, _ := coord.Table().Shard(1)
+	require.Equal(t, []string{"n1", "n2"}, sr2.PreBarrierInSync)
+	tbl3, err := coord.Propose(ctx, cluster.Command{
+		Type:                 cluster.CmdElectPrimary,
+		ShardID:              1,
+		ExpectedEpoch:        sr2.Epoch,
+		ExpectedTerm:         sr2.Term,
+		NodeID:               "n1",
+		CandidateBootID:      "b1",
+		CandidateTerm:        1,
+		NewInSync:            []string{"n1"},
+		AuthoritativeRestart: true,
+	})
+	require.NoError(t, err)
+	applyErrCh := make(chan error, 1)
+	go func() { applyErrCh <- n1.replica.ApplyTable(ctx, tbl3) }()
+
+	// the catchup owns the task slot.  the promotion table waits in the slot,
+	// and nothing has fenced the store or written to the WAL.
+	waitGoroutineParked(t, "select", "awaitLoopReply[")
+	require.Equal(t, cluster.ModeFollower, n1.replica.Mode())
+	require.False(t, n1.replica.IsOpen())
+	require.False(t, n1.eng.IsFenced())
+	require.Equal(t, durableBefore, n1.eng.DurableLSN())
+	select {
+	case err := <-depErrCh:
+		t.Fatalf("RecoverFromDeposition returned %v while its catchup start RPC was blocked", err)
+	default:
+	}
+
+	release()
+	select {
+	case depErr := <-depErrCh:
+		require.ErrorIs(t, depErr, cluster.ErrPeerUnavailable)
+	case <-time.After(20 * time.Second):
+		t.Fatal("RecoverFromDeposition did not return after its catchup start RPC failed")
+	}
+
+	waitUntilSim(t, clk, 30*time.Second, "n1 promotes to ModePrimary at term 3 after the catchup ends", func() bool {
 		clk.Advance(100 * time.Millisecond)
 		grantLease(n1.replica, clk, 30*time.Second)
 		return n1.replica.Mode() == cluster.ModePrimary && n1.replica.CurrentTerm() == 3 && n1.replica.IsOpen()
 	})
+	require.NoError(t, <-applyErrCh)
+	walTerm, walDurable, _, _ := n1.eng.WALState()
+	require.Equal(t, uint64(3), walTerm)
+	require.Equal(t, durableBefore+1, walDurable, "the only new WAL record is the term-3 barrier")
 }
 
 // TestDuplicateCreateOver300KiBReturnsErrIdentifierExistsOverTCP verifies over
