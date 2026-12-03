@@ -119,6 +119,36 @@ func TestFollowerLagGauges(t *testing.T) {
 	}, "the follower still lags after the link healed, gauges %+v", p.shardGauges(time.Now()))
 }
 
+// TestReplicationDelay stalls the link to the follower of a shard for a known
+// time.  the write made meanwhile is observed only after the link heals,
+// with at least that delay.
+func TestReplicationDelay(t *testing.T) {
+	metricstest.Reader()
+	const (
+		name  = "inngest_constraintstore_replication_delay"
+		stall = 50 * time.Millisecond
+	)
+	c := newNodeClusterAck(t, 2, 1, 2, 30*time.Second)
+	primary := c.Table().Shards[0].Primary
+	follower := followersOf(c.Table().Shards[0])[0]
+	acct := newTestAccount(t, c, 0, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c.net.Stall(primary, follower)
+	count, sum := metricstest.Sum(t, name, nil), metricstest.HistogramSum(t, name)
+	_, err := acct.acquire(ctx, &testRouter{c: c}, constraintapi.CommitLevelPrimary)
+	require.NoError(t, err)
+	time.Sleep(stall)
+	require.Equal(t, count, metricstest.Sum(t, name, nil), "a delay was recorded before the follower had the record")
+
+	c.net.Unstall(primary, follower)
+	eventually(t, 10*time.Second, func() bool {
+		return metricstest.Sum(t, name, nil) > count
+	}, "the stalled write was not observed")
+	require.GreaterOrEqual(t, metricstest.HistogramSum(t, name)-sum, stall.Microseconds())
+}
+
 // TestClusterMetrics sends requests through a client, restarts a node so it
 // takes the state of every shard again, and reads what the nodes sent to the
 // meter provider.  every tag is one of a short list of keys and carries no

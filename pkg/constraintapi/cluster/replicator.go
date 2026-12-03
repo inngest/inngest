@@ -331,7 +331,20 @@ func (rp *replicator) marksLocked() (two, all uint64) {
 func (rp *replicator) resolveLocked() {
 	two, all := rp.marksLocked()
 	i := 0
+	// a primary with nobody to wait on resolves at once, and that is no
+	// replication delay.
+	hist := rp.r.n.metrics.replicationDelay
+	if len(rp.row.InSync) < 2 {
+		hist = nil
+	}
+	var now time.Time
 	for i < len(rp.pending) && rp.pending[i].lsn <= all {
+		if hist != nil {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			hist.Record(context.Background(), now.Sub(rp.pending[i].at).Microseconds())
+		}
 		rp.pending[i].b.AckAll()
 		rp.pending[i].b = nil
 		i++
