@@ -3,25 +3,18 @@ package engine_test
 import (
 	"context"
 
-	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/execution/state"
 	execstatestore "github.com/inngest/inngest/pkg/execution/state/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
-	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 )
 
-var extDeferLimits = statestore.SubRecordLimits{
-	MaxCount:    consts.MaxDefersPerRun,
-	MaxAggBytes: consts.MaxDeferInputAggregateSize,
-}
-
 func extCreate(ctx context.Context, eng *engine.Engine, cs statev2.CreateState) (statev2.State, error) {
-	return eng.Create(ctx, cs, execstatestore.RecordKeysForCreate(cs.Metadata.ID, cs.Metadata.Config.Idempotency))
+	return eng.Create(ctx, cs, execstatestore.RecordKeysForCreate(cs.Metadata.ID, cs.Metadata.Config.Idempotency), nil)
 }
 
 func extMigrate(ctx context.Context, eng *engine.Engine, ms statev2.MigrateState) error {
-	return eng.Migrate(ctx, ms, execstatestore.RecordKeysForCreate(ms.Metadata.ID, ms.Metadata.Config.Idempotency))
+	return execstatestore.NewEngineService(eng).Migrate(ctx, ms)
 }
 
 func extLookupIdem(ctx context.Context, eng *engine.Engine, id statev2.ID, key string) (*statev2.IdempotencyEntry, error) {

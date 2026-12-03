@@ -269,36 +269,36 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", s2Data, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", s2Data, 0, ""); err != nil {
 		t.Fatalf("SaveStep s2: %v", err)
 	}
 	if err := eng.SavePending(ctx, id, []string{"p1", "p2"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{
+	if err := testSaveDefer(ctx, eng, id, statev2.Defer{
 		FnSlug:         "app-fn-defer",
 		HashedID:       "d1",
 		ScheduleStatus: enums.DeferStatusAfterRun,
 		Input:          json.RawMessage(`{"x":1}`),
 		Meta:           json.RawMessage(`{"k":"v"}`),
-	}, testDeferLimits); err != nil {
+	}); err != nil {
 		t.Fatalf("SaveDefer d1: %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{
+	if err := testSaveDefer(ctx, eng, id, statev2.Defer{
 		FnSlug:         "app-fn-defer2",
 		HashedID:       "d2",
 		ScheduleStatus: enums.DeferStatusScheduled,
 		Input:          json.RawMessage(`{"x":2}`),
-	}, testDeferLimits); err != nil {
+	}); err != nil {
 		t.Fatalf("SaveDefer d2: %v", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{
+	if _, err := testRecordInboxWait(ctx, eng, id, statev2.InboxWait{
 		ID:    "w1",
 		Inbox: "orders",
 	}); err != nil {
 		t.Fatalf("RecordInboxWait: %v", err)
 	}
-	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
+	if _, err := testSaveInboxMessage(ctx, eng, id, statev2.InboxMessage{
 		Inbox:  "orders",
 		StepID: "m1",
 		Value:  []byte(`{"inngest/inbox":"orders","msg":"hi"}`),
@@ -314,11 +314,11 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPending pre-flush: %v", err)
 	}
-	preFlushDefers, err := eng.LoadDefers(ctx, id)
+	preFlushDefers, err := testLoadDefers(ctx, eng, id)
 	if err != nil {
 		t.Fatalf("LoadDefers pre-flush: %v", err)
 	}
-	preFlushInbox, err := eng.LoadInboxWaits(ctx, id)
+	preFlushInbox, err := testLoadInboxWaits(ctx, eng, id)
 	if err != nil {
 		t.Fatalf("LoadInboxWaits pre-flush: %v", err)
 	}
@@ -365,16 +365,16 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	if gotP, err := eng.LoadPending(ctx, id); err != nil || !reflect.DeepEqual(gotP, preFlushPending) {
 		t.Fatalf("cold LoadPending = (%v, %v), want %v", gotP, err, preFlushPending)
 	}
-	if gotD, err := eng.LoadDefers(ctx, id); err != nil || !reflect.DeepEqual(gotD, preFlushDefers) {
+	if gotD, err := testLoadDefers(ctx, eng, id); err != nil || !reflect.DeepEqual(gotD, preFlushDefers) {
 		t.Fatalf("cold LoadDefers = (%v, %v), want %v", gotD, err, preFlushDefers)
 	}
-	if gotI, err := eng.LoadInboxWaits(ctx, id); err != nil || !reflect.DeepEqual(gotI, preFlushInbox) {
+	if gotI, err := testLoadInboxWaits(ctx, eng, id); err != nil || !reflect.DeepEqual(gotI, preFlushInbox) {
 		t.Fatalf("cold LoadInboxWaits = (%+v, %v), want %+v", gotI, err, preFlushInbox)
 	}
 
 	// Wakeup via SaveStep -> TierColdWithHotDelta.
 	s3Data := []byte(`{"result":"step-three-wakeup"}`)
-	hasPend, err := eng.SaveStep(ctx, id, "p1", s3Data, 0)
+	hasPend, err := eng.SaveStep(ctx, id, "p1", s3Data, 0, "")
 	if err != nil || !hasPend {
 		t.Fatalf("wakeup SaveStep(p1) = (%v, %v), want (true, nil)", hasPend, err)
 	}
@@ -384,11 +384,11 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	}
 
 	// Verify idempotent & duplicate SaveStep against step "s1" stored ONLY in cold base!
-	hasPend, err = eng.SaveStep(ctx, id, "s1", s1Data, 0)
+	hasPend, err = eng.SaveStep(ctx, id, "s1", s1Data, 0, "")
 	if !errors.Is(err, statestore.ErrIdempotentItem) || !hasPend {
 		t.Fatalf("idempotent SaveStep(s1 in cold base) = (%v, %v), want (true, ErrIdempotentResponse)", hasPend, err)
 	}
-	hasPend, err = eng.SaveStep(ctx, id, "s1", []byte(`{"result":"CONFLICT"}`), 0)
+	hasPend, err = eng.SaveStep(ctx, id, "s1", []byte(`{"result":"CONFLICT"}`), 0, "")
 	if !errors.Is(err, statestore.ErrDuplicateItem) || hasPend {
 		t.Fatalf("duplicate SaveStep(s1 in cold base) = (%v, %v), want (false, ErrDuplicateResponse)", hasPend, err)
 	}
@@ -399,7 +399,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("LoadMetadata before in1 output: %v", err)
 	}
 	in1Out := []byte(`{"output":"replaced-step-input-output"}`)
-	if _, err := eng.SaveStep(ctx, id, "in1", in1Out, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "in1", in1Out, 0, ""); err != nil {
 		t.Fatalf("SaveStep(in1): %v", err)
 	}
 	mdAfterIn1, err := eng.LoadMetadata(ctx, id)
@@ -412,7 +412,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	}
 
 	// SetDeferStatus(Aborted) on cold-materialized defer.
-	if err := eng.SetDeferStatus(ctx, id, "d1", enums.DeferStatusAborted); err != nil {
+	if err := testSetDeferStatus(ctx, eng, id, "d1", enums.DeferStatusAborted); err != nil {
 		t.Fatalf("SetDeferStatus: %v", err)
 	}
 
@@ -451,7 +451,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		string(afterDefragSt.Steps["in1"]) != string(in1Out) {
 		t.Fatalf("steps mismatch after defrag: %+v", afterDefragSt.Steps)
 	}
-	afterDefragDefers, err := eng.LoadDefers(ctx, id)
+	afterDefragDefers, err := testLoadDefers(ctx, eng, id)
 	if err != nil {
 		t.Fatalf("LoadDefers after defrag: %v", err)
 	}
@@ -518,7 +518,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create large run: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "big-5m", bigStep, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "big-5m", bigStep, 0, ""); err != nil {
 		t.Fatalf("SaveStep big-5m: %v", err)
 	}
 
@@ -556,7 +556,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	}
 
 	// Wakeup & append 32 KiB step -> FlushRun delta -> verify Jumbo blocks NOT rewritten!
-	if _, err := eng.SaveStep(ctx, id, "delta-32k", deltaStep, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "delta-32k", deltaStep, 0, ""); err != nil {
 		t.Fatalf("wakeup SaveStep delta-32k: %v", err)
 	}
 	fsWriteBefore := coldFS.Stats().BytesWritten
@@ -586,7 +586,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create filler %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, fid, "f", fillerPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, fid, "f", fillerPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep filler %d: %v", i, err)
 		}
 		if err := eng.FlushRun(fid.RunID); err != nil {
@@ -706,7 +706,7 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"ok":%d}`, i)), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"ok":%d}`, i)), 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
@@ -722,7 +722,7 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 	walFS.InjectSyncError(sim.ErrInjectedIO, 1)
 
 	// Next mutator MUST fail with wal.ErrWALHalted and leave DRAM rolled back.
-	if _, err := eng.SaveStep(ctx, ackedIDs[2], "unacked-step", []byte(`{"should":"not-commit"}`), 0); !errors.Is(err, wal.ErrWALHalted) {
+	if _, err := eng.SaveStep(ctx, ackedIDs[2], "unacked-step", []byte(`{"should":"not-commit"}`), 0, ""); !errors.Is(err, wal.ErrWALHalted) {
 		t.Fatalf("SaveStep under sync error = %v, want wal.ErrWALHalted", err)
 	}
 
@@ -830,7 +830,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create rolled %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, rid, "w1", noise, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, rid, "w1", noise, 0, ""); err != nil {
 			t.Fatalf("SaveStep rolled %d: %v", i, err)
 		}
 		if err := eng.FlushRun(rid.RunID); err != nil {
@@ -902,7 +902,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, sid, "big", sleeperPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, sid, "big", sleeperPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng.FlushRun(sid.RunID); err != nil {
@@ -921,7 +921,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create victim: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, victimID, "big", sleeperPayload, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, victimID, "big", sleeperPayload, 0, ""); err != nil {
 		t.Fatalf("SaveStep victim: %v", err)
 	}
 	if err := eng.FlushRun(victimID.RunID); err != nil {
@@ -961,7 +961,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		t.Fatalf("Create pad: %v", err)
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := eng.SaveStep(ctx, rollPadID, fmt.Sprintf("p%d", i), noise, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, rollPadID, fmt.Sprintf("p%d", i), noise, 0, ""); err != nil {
 			t.Fatalf("SaveStep pad: %v", err)
 		}
 	}
@@ -1065,7 +1065,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %s: %v", tag, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"tag":%q}`, tag)), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"tag":%q}`, tag)), 0, ""); err != nil {
 			t.Fatalf("SaveStep %s: %v", tag, err)
 		}
 	}
@@ -1081,15 +1081,15 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 			t.Fatalf("FlushRun: %v", err)
 		}
 	}
-	if _, err := eng1.SaveStep(ctx, rDelta, "s2", []byte(`{"delta":true}`), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, rDelta, "s2", []byte(`{"delta":true}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep rDelta wakeup: %v", err)
 	}
-	if err := eng1.SaveDefer(ctx, rDelta, statev2.Defer{
+	if err := testSaveDefer(ctx, eng1, rDelta, statev2.Defer{
 		FnSlug:         "os-defer",
 		HashedID:       "d-os",
 		ScheduleStatus: enums.DeferStatusAfterRun,
 		Input:          json.RawMessage(`{"ok":true}`),
-	}, testDeferLimits); err != nil {
+	}); err != nil {
 		t.Fatalf("SaveDefer rDelta: %v", err)
 	}
 	if err := eng1.Delete(ctx, rDel); err != nil {
@@ -1172,7 +1172,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		}
 	}
 
-	defs, err := eng2.LoadDefers(ctx, rDelta)
+	defs, err := testLoadDefers(ctx, eng2, rDelta)
 	if err != nil || len(defs) != 1 || defs["d-os"].FnSlug != "os-defer" {
 		t.Fatalf("reopen LoadDefers(rDelta) = (%+v, %v), want d-os", defs, err)
 	}
@@ -1244,7 +1244,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 			// Exceed NormalRunMaxBytes (256 KiB) to exercise Manifest + Jumbo + DeltaSegment!
 			stepSize = 300 << 10
 		}
-		if _, err := eng.SaveStep(ctx, id, "seed", makeJSONString(stepSize, 'A'+byte(i%26)), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "seed", makeJSONString(stepSize, 'A'+byte(i%26)), 0, ""); err != nil {
 			t.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		if i%2 == 0 {
@@ -1288,7 +1288,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 					switch {
 					case roll < 6:
 						n := stepSeq.Add(1)
-						_, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d-%d", w, n), makeJSONString(2<<10, 's'), 0)
+						_, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d-%d", w, n), makeJSONString(2<<10, 's'), 0, "")
 						if err != nil && !errors.Is(err, statestore.ErrNotFound) &&
 							!errors.Is(err, statestore.ErrDuplicateItem) &&
 							!errors.Is(err, statestore.ErrIdempotentItem) {
@@ -1477,7 +1477,7 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 	hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
 
 	eng2 := openEng(0)
-	if _, err := eng2.SaveStep(ctx, id, "s_new", []byte(`{"survived":true}`), 0); err != nil {
+	if _, err := eng2.SaveStep(ctx, id, "s_new", []byte(`{"survived":true}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep(s_new) after crash #1: %v", err)
 	}
 
@@ -1558,7 +1558,7 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create pad %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, rid, "n", noise, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, rid, "n", noise, 0, ""); err != nil {
 			t.Fatalf("SaveStep pad %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(rid.RunID); err != nil {
@@ -1646,7 +1646,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, sid, "big", payload, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, sid, "big", payload, 0, ""); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(sid.RunID); err != nil {
@@ -1664,7 +1664,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create victim: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, victimID, "big", payload, 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, victimID, "big", payload, 0, ""); err != nil {
 		t.Fatalf("SaveStep victim: %v", err)
 	}
 	if err := eng1.FlushRun(victimID.RunID); err != nil {
@@ -1693,7 +1693,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"roll"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -1810,7 +1810,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -1944,7 +1944,7 @@ func TestTieredFlushForPressure(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", stepPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 		ids = append(ids, id)
@@ -2099,7 +2099,7 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", makeIncompressibleJSONString(rng, stepBytes), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", makeIncompressibleJSONString(rng, stepBytes), 0, ""); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 		if err := eng1.FlushRun(id.RunID); err != nil {
@@ -2216,7 +2216,7 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -2284,10 +2284,10 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create(r1): %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"v":1}`), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"v":1}`), 0, ""); err != nil {
 			t.Fatalf("SaveStep s1: %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"v":2}`), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"v":2}`), 0, ""); err != nil {
 			t.Fatalf("SaveStep s2: %v", err)
 		}
 		if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -2316,7 +2316,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create(anchor): %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, anchor, "big", makeIncompressibleJSONString(rng, 80<<10), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, anchor, "big", makeIncompressibleJSONString(rng, 80<<10), 0, ""); err != nil {
 			t.Fatalf("SaveStep(anchor): %v", err)
 		}
 		if err := eng1.FlushRun(anchor.RunID); err != nil {
@@ -2336,7 +2336,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 			})
-			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 			_ = eng1.Delete(ctx, pid)
 		}
 		if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -2406,7 +2406,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad2"}`)},
 			})
-			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 			_ = eng1.Delete(ctx, pid)
 		}
 		if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -2500,7 +2500,7 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 		t.Fatalf("post-24h Create(r1): %v", err)
 	}
 	stepPayload := []byte(`{"recreated":true}`)
-	if _, err := eng1.SaveStep(ctx, r1, "s-new", stepPayload, 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s-new", stepPayload, 0, ""); err != nil {
 		t.Fatalf("SaveStep(r1, s-new): %v", err)
 	}
 
@@ -2633,7 +2633,7 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 					Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 					Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 				})
-				_, _ = eng1.SaveStep(ctx, pid, "p", pad, 0)
+				_, _ = eng1.SaveStep(ctx, pid, "p", pad, 0, "")
 				_ = eng1.Delete(ctx, pid)
 			}
 		}(w, wRng)
@@ -2763,7 +2763,7 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 					Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 					Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 				})
-				_, _ = eng1.SaveStep(ctx, pid, "p", pad, 0)
+				_, _ = eng1.SaveStep(ctx, pid, "p", pad, 0, "")
 				_ = eng1.Delete(ctx, pid)
 			}
 		}(w, wRng)
@@ -2925,7 +2925,7 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 					t.Errorf("Create: %v", err)
 					return
 				}
-				_, _ = eng1.SaveStep(ctx, did, "p", pad, 0)
+				_, _ = eng1.SaveStep(ctx, did, "p", pad, 0, "")
 				if err := eng1.Delete(ctx, did); err != nil {
 					t.Errorf("Delete: %v", err)
 					return
@@ -3023,7 +3023,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 			})
-			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 			_ = eng1.Delete(ctx, pid)
 		}
 		if reclaimed, err := eng1.ReclaimWAL(0); err != nil || reclaimed == 0 {
@@ -3212,7 +3212,7 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng.Delete(ctx, pid)
 	}
 	if _, err := eng.ReclaimWAL(0); err != nil {
@@ -3308,7 +3308,7 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -3444,7 +3444,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(r1): %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, r1, "s1", makeIncompressibleJSONString(rng, 16<<10), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s1", makeIncompressibleJSONString(rng, 16<<10), 0, ""); err != nil {
 		t.Fatalf("SaveStep(r1): %v", err)
 	}
 	if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -3461,7 +3461,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create filler %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, fid, "f", makeIncompressibleJSONString(rng, 24<<10), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, fid, "f", makeIncompressibleJSONString(rng, 24<<10), 0, ""); err != nil {
 			t.Fatalf("SaveStep filler %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(fid.RunID); err != nil {
@@ -3540,7 +3540,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(sid.RunID); err != nil {
@@ -3577,7 +3577,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -3657,7 +3657,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(sid.RunID); err != nil {
@@ -3675,7 +3675,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(r1): %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"gen":1}`), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"gen":1}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep(r1, s1): %v", err)
 	}
 	if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -3691,7 +3691,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}
 
 	// Update r1 (wakeup to TierColdWithHotDelta) and flush gen=2 into Block 2, then seal Block 2.
-	if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"gen":2}`), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"gen":2}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep(r1, s2): %v", err)
 	}
 	if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -3741,7 +3741,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng2.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng2.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng2.Delete(ctx, pid)
 	}
 	if _, err := eng2.ReclaimWAL(0); err != nil {
@@ -3874,7 +3874,7 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Create pad %d: %v", i, err)
 			}
-			if _, err := eng1.SaveStep(ctx, pid, "n", noise, 0); err != nil {
+			if _, err := eng1.SaveStep(ctx, pid, "n", noise, 0, ""); err != nil {
 				t.Fatalf("SaveStep pad %d: %v", i, err)
 			}
 			if err := eng1.Delete(ctx, pid); err != nil {
@@ -3994,7 +3994,7 @@ func TestTieredHardCrash_IdleShardWALTimer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, r1, "s1", stepData, 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s1", stepData, 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	if st := eng1.WALStats(); st.DurableLSN >= st.StagedLSN {
@@ -4356,7 +4356,7 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 					if rng.Chance(0.2) {
 						val = makeIncompressibleJSONString(rng, 4<<10)
 					}
-					if _, err := eng.SaveStep(ctx, target, sid, val, 0); err != nil {
+					if _, err := eng.SaveStep(ctx, target, sid, val, 0, ""); err != nil {
 						t.Fatalf("seed=%d op=%d SaveStep: %v", seed, op, err)
 					}
 					lsn := eng.WALStats().StagedLSN
@@ -4518,7 +4518,7 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 		_ = eng1.Delete(ctx, pid)
 	}
 	if reclaimed, err := eng1.ReclaimWAL(0); err != nil || reclaimed == 0 {
@@ -4549,7 +4549,7 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 	}
 
 	// Also verify IdemExpiresAtMS survives wakeup (TierColdWithHotDelta) + delta re-flush + crash!
-	if _, err := eng2.SaveStep(ctx, r1, "s-delta", []byte(`{"delta":1}`), 0); err != nil {
+	if _, err := eng2.SaveStep(ctx, r1, "s-delta", []byte(`{"delta":1}`), 0, ""); err != nil {
 		_ = eng2.Close()
 		t.Fatalf("SaveStep(r1, s-delta): %v", err)
 	}
@@ -4708,7 +4708,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 					errCh <- fmt.Errorf("Create w=%d i=%d: %w", w, i, err)
 					return
 				}
-				if _, err := eng1.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
+				if _, err := eng1.SaveStep(ctx, id, "s1", stepPayload, 0, ""); err != nil {
 					errCh <- fmt.Errorf("SaveStep w=%d i=%d: %w", w, i, err)
 					return
 				}
@@ -4740,7 +4740,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 				case 2:
 					// Keep live with 2 steps
 					step2 := []byte(fmt.Sprintf(`{"worker":%d,"iter":%d,"step":2}`, w, i))
-					if _, err := eng1.SaveStep(ctx, id, "s2", step2, 0); err != nil {
+					if _, err := eng1.SaveStep(ctx, id, "s2", step2, 0, ""); err != nil {
 						errCh <- fmt.Errorf("SaveStep2 w=%d i=%d: %w", w, i, err)
 						return
 					}
@@ -4822,7 +4822,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("wave 2 Create %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "w2-s1", stepPayload, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "w2-s1", stepPayload, 0, ""); err != nil {
 			t.Fatalf("wave 2 SaveStep %d: %v", i, err)
 		}
 		if i%3 == 0 {
@@ -4848,7 +4848,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 			continue
 		}
 		deltaData := []byte(fmt.Sprintf(`{"delta":"wakeup-%s"}`, runID.String()))
-		if _, err := eng1.SaveStep(ctx, exp.id, "delta-s", deltaData, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, exp.id, "delta-s", deltaData, 0, ""); err != nil {
 			t.Fatalf("cold delta SaveStep %s: %v", runID, err)
 		}
 		exp.steps["delta-s"] = deltaData
@@ -5020,7 +5020,7 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 		}); err != nil {
 			t.Fatalf("Create 2 (>24h): %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	})
@@ -5049,7 +5049,7 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 		}); err != nil {
 			t.Fatalf("Create 2 (>24h): %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	})
@@ -5081,7 +5081,7 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 		}); err != nil {
 			t.Fatalf("Create 2 (>24h): %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0, ""); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	})
@@ -5197,7 +5197,7 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 		}); err != nil {
 			t.Fatalf("live Create %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"i":%d}`, i)), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"i":%d}`, i)), 0, ""); err != nil {
 			t.Fatalf("live SaveStep %d: %v", i, err)
 		}
 		if i%2 == 0 {
@@ -5320,7 +5320,7 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 						Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 						Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 					})
-					_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
+					_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0, "")
 					_ = eng1.Delete(ctx, pid)
 				}
 				if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -5438,7 +5438,7 @@ func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "big", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "big", payload, 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 		liveIDs = append(liveIDs, id)
@@ -5593,7 +5593,7 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 
 	saveDone := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveStep(ctx, r1, "slow-step", []byte(`{"slow":true}`), 0)
+		_, err := eng.SaveStep(ctx, r1, "slow-step", []byte(`{"slow":true}`), 0, "")
 		saveDone <- err
 	}()
 
@@ -5703,7 +5703,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 					sz = 300 << 10
 				}
 				payload := makeJSONString(sz, 'a'+byte((seedIdx+i)%26))
-				if _, err := eng1.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+				if _, err := eng1.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 					t.Fatalf("SaveStep p1 %d: %v", i, err)
 				}
 				durableLive[id.RunID] = &trackedRun{
@@ -5745,7 +5745,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 			// one more batch and leave unsynced WAL + cold writes in flight right before crash!
 			for _, tr := range durableLive {
 				delta := makeJSONString(4<<10, 'd')
-				if _, err := eng1.SaveStep(ctx, tr.id, "s-delta", delta, 0); err != nil {
+				if _, err := eng1.SaveStep(ctx, tr.id, "s-delta", delta, 0, ""); err != nil {
 					t.Fatalf("SaveStep delta: %v", err)
 				}
 				tr.steps["s-delta"] = delta
@@ -5773,7 +5773,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 				}
 				unsyncedCreated[uid.RunID] = uid
 				if i%2 == 0 {
-					if _, err := eng1.SaveStep(ctx, uid, "u1", makeJSONString(16<<10, 'u'), 0); err != nil {
+					if _, err := eng1.SaveStep(ctx, uid, "u1", makeJSONString(16<<10, 'u'), 0, ""); err != nil {
 						t.Fatalf("unsynced SaveStep %d: %v", i, err)
 					}
 				}
@@ -6425,7 +6425,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		}); err != nil {
 			t.Fatalf("Create live %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", step32K, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", step32K, 0, ""); err != nil {
 			t.Fatalf("SaveStep live %d: %v", i, err)
 		}
 	}
@@ -6446,7 +6446,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		}); err != nil {
 			t.Fatalf("Create churn %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "big", step32K, 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "big", step32K, 0, ""); err != nil {
 			t.Fatalf("SaveStep churn %d: %v", i, err)
 		}
 		if err := eng1.Delete(ctx, id); err != nil {
@@ -6474,7 +6474,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	}); err != nil {
 		t.Fatalf("Create rRec v2: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, rRec, "s2", []byte(`"recreated-ok"`), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, rRec, "s2", []byte(`"recreated-ok"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep rRec v2: %v", err)
 	}
 
@@ -6561,7 +6561,7 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 12; i++ {
 		clock.Advance(time.Second)
-		if _, err := eng.SaveStep(ctx, rPinned, fmt.Sprintf("touch-%d", i), []byte(`{"ok":true}`), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, rPinned, fmt.Sprintf("touch-%d", i), []byte(`{"ok":true}`), 0, ""); err != nil {
 			t.Fatalf("SaveStep rPinned %d: %v", i, err)
 		}
 		tmpID := makeTieredID(rng, clock, acct, env, app, fn)
@@ -6571,7 +6571,7 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create noise %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, tmpID, "n", noise, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, tmpID, "n", noise, 0, ""); err != nil {
 			t.Fatalf("SaveStep noise %d: %v", i, err)
 		}
 		if err := eng.Delete(ctx, tmpID); err != nil {
@@ -6671,7 +6671,7 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("wave %d Create %d failed: %v", wave, i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", stepPayload, 0, ""); err != nil {
 				t.Fatalf("wave %d SaveStep %d failed: %v", wave, i, err)
 			}
 		}
@@ -7027,7 +7027,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 				t.Fatalf("Create(C, K) live: %v", err)
 			}
 			stepPayload := []byte(`{"ok":"c-step-1"}`)
-			if _, err := eng1.SaveStep(ctx, idC, "s1", stepPayload, 0); err != nil {
+			if _, err := eng1.SaveStep(ctx, idC, "s1", stepPayload, 0, ""); err != nil {
 				t.Fatalf("SaveStep(C, s1): %v", err)
 			}
 
@@ -7071,7 +7071,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Create(C2, K2) live: %v", err)
 			}
-			if _, err := eng1.SaveStep(ctx, idC2, "s2", []byte(`{"ok":"c2-step"}`), 0); err != nil {
+			if _, err := eng1.SaveStep(ctx, idC2, "s2", []byte(`{"ok":"c2-step"}`), 0, ""); err != nil {
 				t.Fatalf("SaveStep(C2, s2): %v", err)
 			}
 
@@ -7244,7 +7244,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						// SaveStep
 						stepSeq++
 						sID := fmt.Sprintf("s%d", stepSeq)
-						_, err := eng.SaveStep(ctx, id, sID, []byte(fmt.Sprintf(`{"v":%d}`, stepSeq)), 0)
+						_, err := eng.SaveStep(ctx, id, sID, []byte(fmt.Sprintf(`{"v":%d}`, stepSeq)), 0, "")
 						history = append(history, fmt.Sprintf("op=%d SaveStep(r%d,%s)=%v", op, rIdx, sID, err))
 					case roll < 82:
 						// Delete
@@ -7449,7 +7449,7 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 		}); err != nil {
 			t.Fatalf("Create %s: %v", pair.key, err)
 		}
-		if _, err := eng1.SaveStep(ctx, pair.id, "s1", []byte(`{"durable":true}`), 0); err != nil {
+		if _, err := eng1.SaveStep(ctx, pair.id, "s1", []byte(`{"durable":true}`), 0, ""); err != nil {
 			t.Fatalf("SaveStep %s: %v", pair.key, err)
 		}
 		if err := eng1.FlushRun(pair.id.RunID); err != nil {

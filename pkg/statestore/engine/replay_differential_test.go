@@ -186,7 +186,7 @@ func (h *replayDiffHarness) step() error {
 		h.stepSeq++
 		sid := fmt.Sprintf("s%d", h.stepSeq)
 		pad := makeIncompressibleJSONString(h.rng, 2+h.rng.IntN(900))
-		_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)), 0)
+		_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)), 0, "")
 		h.history = append(h.history, fmt.Sprintf("op=%d SaveStep(%s,%s)=%v", op, h.runName(id), sid, err))
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err

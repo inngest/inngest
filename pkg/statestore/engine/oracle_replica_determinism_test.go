@@ -500,16 +500,16 @@ func (h *detHarness) clientOp() {
 		var err error
 		switch h.rng.IntN(3) {
 		case 0:
-			err = e.SaveDefer(ctx, id, statev2.Defer{
+			err = testSaveDefer(ctx, e, id, statev2.Defer{
 				FnSlug:         "app-fn",
 				HashedID:       hid,
 				ScheduleStatus: st,
 				Input:          json.RawMessage(fmt.Sprintf(`{"op":%d}`, h.opN)),
-			}, testDeferLimits)
+			})
 		case 1:
-			err = e.SetDeferStatus(ctx, id, hid, st)
+			err = testSetDeferStatus(ctx, e, id, hid, st)
 		default:
-			err = e.SaveRejectedDefer(ctx, id, "app-fn", hid, testDeferLimits)
+			err = testSaveRejectedDefer(ctx, e, id, "app-fn", hid)
 		}
 		h.clientDone(fmt.Sprintf("Defer(%s,%s,%v)", h.runName(id.RunID), hid, st), err, []error{statestore.ErrNotFound}, nil)
 	case r < 610:
@@ -531,7 +531,7 @@ func (h *detHarness) clientOp() {
 			if h.rng.IntN(5) == 0 {
 				msg.MaxSteps = 3 + h.rng.IntN(5)
 			}
-			_, err = e.SaveInboxMessage(ctx, id, msg)
+			_, err = testSaveInboxMessage(ctx, e, id, msg)
 		case 1:
 			w := statev2.InboxWait{
 				ID:    wid,
@@ -541,17 +541,17 @@ func (h *detHarness) clientOp() {
 			if h.rng.IntN(3) == 0 {
 				w.Seen = fmt.Sprintf("im%d", max(1, h.stepSeq-h.rng.IntN(3)))
 			}
-			_, err = e.RecordInboxWait(ctx, id, w)
+			_, err = testRecordInboxWait(ctx, e, id, w)
 		case 2:
-			_, err = e.TimeoutInboxWait(ctx, id, ib, wid, []byte(`null`))
+			_, err = testTimeoutInboxWait(ctx, e, id, ib, wid, []byte(`null`))
 		case 3:
 			h.stepSeq++
-			_, _, err = e.CloseInbox(ctx, id, statev2.InboxClose{
+			_, _, err = testCloseInbox(ctx, e, id, statev2.InboxClose{
 				StepID: fmt.Sprintf("ic%d", h.stepSeq),
 				Inbox:  ib,
 			})
 		default:
-			err = e.DeleteInboxWait(ctx, id, ib, wid)
+			err = e.DeleteMailboxWait(ctx, id, ib, wid)
 		}
 		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id.RunID), ib, wid), err, []error{statestore.ErrNotFound}, nil)
 	case r < 740:
@@ -659,7 +659,7 @@ func (h *detHarness) opSaveStep(id statev2.ID) {
 	sid := fmt.Sprintf("s%d", h.stepSeq)
 	data := h.stepData()
 	h.opLSNs = h.opLSNs[:0]
-	_, err := h.P.eng.SaveStep(h.ctx, id, sid, []byte(data), 0)
+	_, err := h.P.eng.SaveStep(h.ctx, id, sid, []byte(data), 0, "")
 	h.clientDone(fmt.Sprintf("SaveStep(%s,%s,%dB)", h.runName(id.RunID), sid, len(data)), err, []error{statestore.ErrNotFound}, func(s *oracleState) {
 		if r := s.runs[id.RunID]; r != nil && r.live {
 			r.steps[sid] = data
@@ -1232,7 +1232,7 @@ func (h *detHarness) dump(n *detNode, refMS int64) ([]string, map[string]string)
 			pend, err := e.LoadPending(ctx, id)
 			sort.Strings(pend)
 			fmt.Fprintf(&b, "; pending=%v err=%v", pend, err)
-			defs, err := e.LoadDefers(ctx, id)
+			defs, err := testLoadDefers(ctx, e, id)
 			for _, k := range sortedKeys(defs) {
 				d := defs[k]
 				fmt.Fprintf(&b, "; defer %s slug=%s st=%v in=%s", k, d.FnSlug, d.ScheduleStatus, d.Input)
@@ -1240,7 +1240,7 @@ func (h *detHarness) dump(n *detNode, refMS int64) ([]string, map[string]string)
 			if err != nil {
 				fmt.Fprintf(&b, "; defers err=%v", err)
 			}
-			ws, err := e.LoadInboxWaits(ctx, id)
+			ws, err := testLoadInboxWaits(ctx, e, id)
 			wj, _ := json.Marshal(normalizeInboxWaitSet(ws))
 			fmt.Fprintf(&b, "; inbox=%s err=%v", wj, err)
 			evs, err := e.LoadEvents(ctx, id)

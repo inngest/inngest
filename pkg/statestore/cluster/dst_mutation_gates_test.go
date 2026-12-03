@@ -101,7 +101,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 			defer cancel()
 			_, err = extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 			if err == nil {
-				_, err = gc.client.SaveStep(opCtx, id, "s0", body, 0)
+				_, err = gc.client.SaveStep(opCtx, id, "s0", body, 0, "")
 			}
 		})
 		require.NoError(t, err)
@@ -139,7 +139,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 				id := baseline[idx].id
 				stepKey := fmt.Sprintf("inflight-step-%d", idx)
 				body := []byte(fmt.Sprintf(`{"phase":"inflight-step","i":%d}`, idx))
-				_, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0)
+				_, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0, "")
 				mu.Lock()
 				inflight[idx] = trackedWrite{id: id, stepKey: stepKey, stepBody: body, acked: err == nil}
 				mu.Unlock()
@@ -151,7 +151,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 			_, err := extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 			acked := err == nil
 			if acked {
-				_, err = gc.client.SaveStep(opCtx, id, "s1", body, 0)
+				_, err = gc.client.SaveStep(opCtx, id, "s1", body, 0, "")
 				acked = err == nil
 			}
 			mu.Lock()
@@ -355,7 +355,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	runWithClock(func() {
 		_, err = extCreate(ctx, gc.client, gateCreateState(id1, "stale-read-1", 64))
 		if err == nil {
-			_, err = gc.client.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0)
+			_, err = gc.client.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0, "")
 		}
 	})
 	require.NoError(t, err)
@@ -392,7 +392,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 		_, _ = gc.client.RefreshTable(ctx)
 		_, err = extCreate(ctx, gc.client, gateCreateState(id2, "stale-read-2", 64))
 		if err == nil {
-			_, err = gc.client.SaveStep(ctx, id2, "s2", []byte(`"v2"`), 0)
+			_, err = gc.client.SaveStep(ctx, id2, "s2", []byte(`"v2"`), 0, "")
 		}
 	})
 	require.NoError(t, err)

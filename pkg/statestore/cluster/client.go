@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
@@ -547,7 +546,7 @@ func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow
 // Create executes a 2-step idempotent record creation across IdemShards[]
 // (when keys.GlobalKey is non-nil) and RunShards[] with phantom-key recovery
 // and tombstone defense-in-depth.
-func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys) (statev2.State, error) {
+func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys, itemTags map[string]string) (statev2.State, error) {
 	if len(s.Events) > 0 && s.SerializedEvents.Len() > 0 {
 		return statev2.State{}, errors.New("cluster: CreateState must not specify both Events and SerializedEvents")
 	}
@@ -621,6 +620,7 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statest
 				IfNotExists: true,
 				State:       cs,
 				Keys:        keys,
+				ItemTags:    itemTags,
 			})
 		},
 		forceBulk,
@@ -886,7 +886,7 @@ func (c *Client) LoadState(ctx context.Context, id statev2.ID) (statev2.State, e
 // LoadExecutionState fetches the components selected by mask alongside the
 // shard's observed RunLSN in a single round trip.
 func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask ExecutionStateMask) (ExecutionState, error) {
-	forceBulk := mask&(MaskEvents|MaskSteps|MaskStepInputs|MaskDefersMeta) != 0
+	forceBulk := mask&(MaskEvents|MaskSteps|MaskStepInputs|MaskSubRecordsMeta) != 0
 	var (
 		out    ExecutionState
 		outErr error
@@ -916,7 +916,7 @@ func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask Exe
 
 // SaveStep persists step output for id. Payloads exceeding MaxSmallFrameBytes
 // automatically travel over CallBulk.
-func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64) (bool, error) {
+func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, itemTag string) (bool, error) {
 	forceBulk := len(data) > MaxSmallFrameBytes
 	var (
 		out    bool
@@ -933,6 +933,7 @@ func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, dat
 				StepID:            stepID,
 				Data:              data,
 				MetadataSizeDelta: metaSizeDelta,
+				ItemTag:           itemTag,
 			}), nil
 		},
 		forceBulk,
@@ -1057,7 +1058,14 @@ func (c *Client) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 
 // Migrate atomically installs a full record snapshot on the target run shard
 // over the bulk lane without claiming on IdemShard.
-func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys) error {
+func (c *Client) Migrate(
+	ctx context.Context,
+	s statev2.MigrateState,
+	keys statestore.RecordKeys,
+	subRecords []statestore.SubRecord,
+	mailboxWaits statestore.MailboxWaitSet,
+	itemTags map[string]string,
+) error {
 	var outErr error
 	_, err := c.routeAndCall(
 		ctx,
@@ -1065,9 +1073,12 @@ func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState, keys state
 		MsgMigrateRun,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeMigrateRunReq(MigrateRunReq{
-				Header: hdr,
-				State:  s,
-				Keys:   keys,
+				Header:       hdr,
+				State:        s,
+				Keys:         keys,
+				SubRecords:   subRecords,
+				MailboxWaits: mailboxWaits,
+				ItemTags:     itemTags,
 			})
 		},
 		true,
@@ -1172,10 +1183,10 @@ func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, fal
 	}, nil
 }
 
-// --- Defer operations ---
+// --- SubRecord operations ---
 
-func (c *Client) callDeferOp(ctx context.Context, req DeferOpReq, forceBulk bool) (DeferOpResp, error) {
-	var resp DeferOpResp
+func (c *Client) callSubRecordOp(ctx context.Context, req SubRecordOpReq, forceBulk bool) (SubRecordOpResp, error) {
+	var resp SubRecordOpResp
 	_, err := c.routeAndCall(
 		ctx,
 		c.routeRunFunc(req.ID.RunID),
@@ -1183,12 +1194,12 @@ func (c *Client) callDeferOp(ctx context.Context, req DeferOpReq, forceBulk bool
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			r := req
 			r.Header = hdr
-			return EncodeDeferOpReq(r), nil
+			return EncodeSubRecordOpReq(r), nil
 		},
 		forceBulk,
 		func(b []byte) (error, error) {
 			var decErr error
-			resp, decErr = DecodeDeferOpResp(b)
+			resp, decErr = DecodeSubRecordOpResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
@@ -1196,32 +1207,33 @@ func (c *Client) callDeferOp(ctx context.Context, req DeferOpReq, forceBulk bool
 		},
 	)
 	if err != nil {
-		return DeferOpResp{}, err
+		return SubRecordOpResp{}, err
 	}
 	return resp, nil
 }
 
-// SaveDefer persists or updates a deferred run entry on the owning run shard.
-func (c *Client) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, limits statestore.SubRecordLimits) error {
-	resp, err := c.callDeferOp(ctx, DeferOpReq{
-		SubOp:  DeferOpSave,
-		ID:     id,
-		Defer:  d,
-		Limits: limits,
-	}, len(d.Input)+len(d.Meta) > MaxSmallFrameBytes)
+// PutSubRecord persists a sub-record on the owning run shard under explicit caps.
+func (c *Client) PutSubRecord(ctx context.Context, id statev2.ID, req statestore.PutSubRecordReq) error {
+	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
+		SubOp: SubRecordOpPut,
+		ID:    id,
+		Put:   req,
+	}, len(req.Record.Payload)+len(req.Record.Meta) > MaxSmallFrameBytes)
 	if err != nil {
 		return err
 	}
 	return DecodeWireError(resp.Err)
 }
 
-// SetDeferStatus updates a defer entry's ScheduleStatus atomically.
-func (c *Client) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID string, status enums.DeferStatus) error {
-	resp, err := c.callDeferOp(ctx, DeferOpReq{
-		SubOp:    DeferOpSetStatus,
-		ID:       id,
-		HashedID: hashedID,
-		Status:   status,
+// SetSubRecordStatus updates a sub-record's status byte atomically, optionally
+// freeing its payload blob chain when dropPayload is true.
+func (c *Client) SetSubRecordStatus(ctx context.Context, id statev2.ID, key string, status uint8, dropPayload bool) error {
+	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
+		SubOp:       SubRecordOpSetStatus,
+		ID:          id,
+		Key:         key,
+		Status:      status,
+		DropPayload: dropPayload,
 	}, false)
 	if err != nil {
 		return err
@@ -1229,49 +1241,34 @@ func (c *Client) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 	return DecodeWireError(resp.Err)
 }
 
-// SaveRejectedDefer idempotently records a rejected defer sentinel.
-func (c *Client) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string, limits statestore.SubRecordLimits) error {
-	resp, err := c.callDeferOp(ctx, DeferOpReq{
-		SubOp:    DeferOpSaveRejected,
-		ID:       id,
-		FnSlug:   fnSlug,
-		HashedID: hashedID,
-		Limits:   limits,
-	}, false)
-	if err != nil {
-		return err
-	}
-	return DecodeWireError(resp.Err)
-}
-
-// LoadDefers loads all defer entries (including payloads) for id.
-func (c *Client) LoadDefers(ctx context.Context, id statev2.ID) (map[string]statev2.Defer, error) {
-	resp, err := c.callDeferOp(ctx, DeferOpReq{
-		SubOp: DeferOpLoad,
+// LoadSubRecords loads all sub-records (including payloads) for id.
+func (c *Client) LoadSubRecords(ctx context.Context, id statev2.ID) (map[string]statestore.SubRecord, error) {
+	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
+		SubOp: SubRecordOpLoad,
 		ID:    id,
 	}, true)
 	if err != nil {
 		return nil, err
 	}
-	return resp.Defers, DecodeWireError(resp.Err)
+	return resp.SubRecords, DecodeWireError(resp.Err)
 }
 
-// LoadDefersMeta loads defer metadata without Input payloads for id.
-func (c *Client) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]statev2.DeferMeta, error) {
-	resp, err := c.callDeferOp(ctx, DeferOpReq{
-		SubOp: DeferOpLoadMeta,
+// LoadSubRecordsMeta loads sub-record metadata without payloads for id.
+func (c *Client) LoadSubRecordsMeta(ctx context.Context, id statev2.ID) (map[string]statestore.SubRecordMeta, error) {
+	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
+		SubOp: SubRecordOpLoadMeta,
 		ID:    id,
 	}, true)
 	if err != nil {
 		return nil, err
 	}
-	return resp.DefersMeta, DecodeWireError(resp.Err)
+	return resp.SubRecordsMeta, DecodeWireError(resp.Err)
 }
 
-// --- Inbox operations ---
+// --- Mailbox operations ---
 
-func (c *Client) callInboxOp(ctx context.Context, req InboxOpReq, forceBulk bool, idempotent bool) (InboxOpResp, error) {
-	var resp InboxOpResp
+func (c *Client) callMailboxOp(ctx context.Context, req MailboxOpReq, forceBulk bool, idempotent bool) (MailboxOpResp, error) {
+	var resp MailboxOpResp
 	_, err := c.routeAndCallWithPolicy(
 		ctx,
 		c.routeRunFunc(req.ID.RunID),
@@ -1279,13 +1276,13 @@ func (c *Client) callInboxOp(ctx context.Context, req InboxOpReq, forceBulk bool
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			r := req
 			r.Header = hdr
-			return EncodeInboxOpReq(r)
+			return EncodeMailboxOpReq(r)
 		},
 		forceBulk,
 		idempotent,
 		func(b []byte) (error, error) {
 			var decErr error
-			resp, decErr = DecodeInboxOpResp(b)
+			resp, decErr = DecodeMailboxOpResp(b)
 			if decErr != nil {
 				return nil, decErr
 			}
@@ -1293,45 +1290,45 @@ func (c *Client) callInboxOp(ctx context.Context, req InboxOpReq, forceBulk bool
 		},
 	)
 	if err != nil {
-		return InboxOpResp{}, err
+		return MailboxOpResp{}, err
 	}
 	return resp, nil
 }
 
-// SaveInboxMessage saves an inbox message step and returns any satisfied wait.
-func (c *Client) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev2.InboxMessage) (*statev2.InboxWake, error) {
-	resp, err := c.callInboxOp(ctx, InboxOpReq{
-		SubOp:   InboxOpSaveMessage,
-		ID:      id,
-		Message: msg,
-	}, len(msg.Value) > MaxSmallFrameBytes, false)
+// SaveMailboxItem appends an item to a mailbox and returns any satisfied wait.
+func (c *Client) SaveMailboxItem(ctx context.Context, id statev2.ID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:  MailboxOpSaveItem,
+		ID:     id,
+		Append: req,
+	}, len(req.Value) > MaxSmallFrameBytes, false)
 	if err != nil {
 		return nil, err
 	}
 	return resp.Wake, DecodeWireError(resp.Err)
 }
 
-// RecordInboxWait records a waiting inbox read and returns any immediate wake.
-func (c *Client) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev2.InboxWait) (*statev2.InboxWake, error) {
-	resp, err := c.callInboxOp(ctx, InboxOpReq{
-		SubOp: InboxOpRecordWait,
+// RecordMailboxWait records a single-reader mailbox wait and returns any immediate wake.
+func (c *Client) RecordMailboxWait(ctx context.Context, id statev2.ID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp: MailboxOpRecordWait,
 		ID:    id,
 		Wait:  wait,
-	}, false, false)
+	}, len(wait.Meta) > MaxSmallFrameBytes, false)
 	if err != nil {
 		return nil, err
 	}
 	return resp.Wake, DecodeWireError(resp.Err)
 }
 
-// TimeoutInboxWait times out an inbox wait and saves its timeout result.
-func (c *Client) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string, data []byte) (*statev2.InboxWake, error) {
-	resp, err := c.callInboxOp(ctx, InboxOpReq{
-		SubOp:  InboxOpTimeoutWait,
-		ID:     id,
-		Inbox:  inbox,
-		WaitID: waitID,
-		Data:   data,
+// TimeoutMailboxWait times out a mailbox wait and saves its timeout payload.
+func (c *Client) TimeoutMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:   MailboxOpTimeoutWait,
+		ID:      id,
+		Mailbox: mailbox,
+		WaitID:  waitID,
+		Data:    data,
 	}, len(data) > MaxSmallFrameBytes, true)
 	if err != nil {
 		return nil, err
@@ -1339,10 +1336,10 @@ func (c *Client) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox stri
 	return resp.Wake, DecodeWireError(resp.Err)
 }
 
-// CloseInbox closes an inbox and returns any satisfied wait and remaining pending flag.
-func (c *Client) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.InboxClose) (*statev2.InboxWake, bool, error) {
-	resp, err := c.callInboxOp(ctx, InboxOpReq{
-		SubOp:   InboxOpClose,
+// CloseMailbox closes a mailbox and returns any satisfied wait and remaining pending flag.
+func (c *Client) CloseMailbox(ctx context.Context, id statev2.ID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:   MailboxOpClose,
 		ID:      id,
 		Closing: closing,
 	}, false, false)
@@ -1352,13 +1349,13 @@ func (c *Client) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 	return resp.Wake, resp.HasPending, DecodeWireError(resp.Err)
 }
 
-// DeleteInboxWait removes a recorded inbox wait.
-func (c *Client) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string) error {
-	resp, err := c.callInboxOp(ctx, InboxOpReq{
-		SubOp:  InboxOpDeleteWait,
-		ID:     id,
-		Inbox:  inbox,
-		WaitID: waitID,
+// DeleteMailboxWait removes a recorded mailbox wait and any pending answer.
+func (c *Client) DeleteMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string) error {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:   MailboxOpDeleteWait,
+		ID:      id,
+		Mailbox: mailbox,
+		WaitID:  waitID,
 	}, false, true)
 	if err != nil {
 		return err
@@ -1366,14 +1363,14 @@ func (c *Client) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 	return DecodeWireError(resp.Err)
 }
 
-// LoadInboxWaits loads all recorded inbox waits, closed inboxes, and answers.
-func (c *Client) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.InboxWaitSet, error) {
-	resp, err := c.callInboxOp(ctx, InboxOpReq{
-		SubOp: InboxOpLoadWaits,
+// LoadMailboxWaits loads all recorded mailbox waits, closed mailboxes, and answers.
+func (c *Client) LoadMailboxWaits(ctx context.Context, id statev2.ID) (statestore.MailboxWaitSet, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp: MailboxOpLoadWaits,
 		ID:    id,
 	}, true, true)
 	if err != nil {
-		return statev2.InboxWaitSet{}, err
+		return statestore.MailboxWaitSet{}, err
 	}
 	return resp.WaitSet, DecodeWireError(resp.Err)
 }

@@ -451,7 +451,7 @@ func TestBeginExpandDoesNotRestartCatchup(t *testing.T) {
 	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "hygiene-expand", 0))
 	require.NoError(t, err)
 	for i := 0; i < 10; i++ {
-		_, err := gc.client.SaveStep(ctx, runID, fmt.Sprintf("s%d", i), []byte(`"v"`), 0)
+		_, err := gc.client.SaveStep(ctx, runID, fmt.Sprintf("s%d", i), []byte(`"v"`), 0, "")
 		require.NoError(t, err)
 	}
 
@@ -752,7 +752,7 @@ func TestRestartedIdleFollowerCatchesUpCommit(t *testing.T) {
 	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "hygiene-idle-commit", 0))
 	require.NoError(t, err)
 	for i := 0; i < 8; i++ {
-		_, err := gc.client.SaveStep(ctx, runID, fmt.Sprintf("s%d", i), []byte(`"v"`), 0)
+		_, err := gc.client.SaveStep(ctx, runID, fmt.Sprintf("s%d", i), []byte(`"v"`), 0, "")
 		require.NoError(t, err)
 	}
 	prim := gc.nodes[sr.Primary].Engine(sid)

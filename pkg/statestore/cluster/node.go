@@ -1703,7 +1703,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		st, createErr := ms.eng.Create(ctx, req.State, req.Keys)
+		st, createErr := ms.eng.Create(ctx, req.State, req.Keys, req.ItemTags)
 		createErr = n.mapFencedError(req.Header.ShardID, createErr)
 		hasState := createErr == nil ||
 			errors.Is(createErr, statestore.ErrAlreadyExists) ||
@@ -1866,7 +1866,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), nil
 		}
-		hasPending, err := ms.eng.SaveStep(ctx, req.ID, req.StepID, req.Data, req.MetadataSizeDelta)
+		hasPending, err := ms.eng.SaveStep(ctx, req.ID, req.StepID, req.Data, req.MetadataSizeDelta, req.ItemTag)
 		return msgID, EncodeBoolResp(hasPending, n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgSavePending:
@@ -1944,14 +1944,14 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		err = ms.eng.Migrate(ctx, req.State, req.Keys)
+		err = ms.eng.Migrate(ctx, req.State, req.Keys, req.SubRecords, req.MailboxWaits, req.ItemTags)
 		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgDeferOp:
-		return n.handleDeferOp(ctx, msgID, payload)
+		return n.handleSubRecordOp(ctx, msgID, payload)
 
 	case MsgInboxOp:
-		return n.handleInboxOp(ctx, msgID, payload)
+		return n.handleMailboxOp(ctx, msgID, payload)
 
 	case MsgFinalizationClaim:
 		return n.handleFinalizationClaim(ctx, msgID, payload)
@@ -1999,86 +1999,84 @@ func (n *Node) loadExecutionState(
 		return ExecutionState{}, err
 	}
 	return ExecutionState{
-		RunLSN:     snap.RunLSN,
-		Metadata:   snap.Metadata,
-		Events:     snap.Events,
-		Steps:      snap.Steps,
-		StepInputs: snap.StepInputs,
-		Stack:      snap.Stack,
-		Pending:    snap.Pending,
-		DefersMeta: snap.DefersMeta,
-		InboxWaits: snap.InboxWaits,
+		RunLSN:         snap.RunLSN,
+		Metadata:       snap.Metadata,
+		Events:         snap.Events,
+		Steps:          snap.Steps,
+		StepInputs:     snap.StepInputs,
+		Stack:          snap.Stack,
+		Pending:        snap.Pending,
+		SubRecordsMeta: snap.SubRecordsMeta,
+		MailboxWaits:   snap.MailboxWaits,
 	}, nil
 }
 
-func (n *Node) handleDeferOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
-	req, err := DecodeDeferOpReq(payload)
+func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	req, err := DecodeSubRecordOpReq(payload)
 	if err != nil {
-		return msgID, EncodeDeferOpResp(DeferOpResp{Err: EncodeWireError(err)}), nil
+		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), nil
 	}
-	isWrite := req.SubOp == DeferOpSave || req.SubOp == DeferOpSetStatus || req.SubOp == DeferOpSaveRejected
+	isWrite := req.SubOp == SubRecordOpPut || req.SubOp == SubRecordOpSetStatus
 	ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, isWrite)
 	if err != nil {
-		return msgID, EncodeDeferOpResp(DeferOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), nil
+		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), nil
 	}
 
-	resp := DeferOpResp{SubOp: req.SubOp}
+	resp := SubRecordOpResp{SubOp: req.SubOp}
 	switch req.SubOp {
-	case DeferOpSave:
-		err = ms.eng.SaveDefer(ctx, req.ID, req.Defer, req.Limits)
-	case DeferOpSetStatus:
-		err = ms.eng.SetDeferStatus(ctx, req.ID, req.HashedID, req.Status)
-	case DeferOpSaveRejected:
-		err = ms.eng.SaveRejectedDefer(ctx, req.ID, req.FnSlug, req.HashedID, req.Limits)
-	case DeferOpLoad:
-		resp.Defers, err = ms.eng.LoadDefers(ctx, req.ID)
-	case DeferOpLoadMeta:
-		resp.DefersMeta, err = ms.eng.LoadDefersMeta(ctx, req.ID)
+	case SubRecordOpPut:
+		err = ms.eng.PutSubRecord(ctx, req.ID, req.Put)
+	case SubRecordOpSetStatus:
+		err = ms.eng.SetSubRecordStatus(ctx, req.ID, req.Key, req.Status, req.DropPayload)
+	case SubRecordOpLoad:
+		resp.SubRecords, err = ms.eng.LoadSubRecords(ctx, req.ID)
+	case SubRecordOpLoadMeta:
+		resp.SubRecordsMeta, err = ms.eng.LoadSubRecordsMeta(ctx, req.ID)
 	default:
-		err = fmt.Errorf("%w: unknown defer sub-op %d", ErrInvalidMessage, req.SubOp)
+		err = fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
 	if !isWrite {
 		err = recheckRead(ms, err)
 	}
 	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
-	return msgID, EncodeDeferOpResp(resp), nil
+	return msgID, EncodeSubRecordOpResp(resp), nil
 }
 
-func (n *Node) handleInboxOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
-	req, err := DecodeInboxOpReq(payload)
+func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	req, err := DecodeMailboxOpReq(payload)
 	if err != nil {
-		b, encErr := EncodeInboxOpResp(InboxOpResp{Err: EncodeWireError(err)})
+		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err)})
 		return msgID, b, encErr
 	}
-	isWrite := req.SubOp != InboxOpLoadWaits
+	isWrite := req.SubOp != MailboxOpLoadWaits
 	ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, isWrite)
 	if err != nil {
-		b, encErr := EncodeInboxOpResp(InboxOpResp{Err: EncodeWireError(err), SubOp: req.SubOp})
+		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err), SubOp: req.SubOp})
 		return msgID, b, encErr
 	}
 
-	resp := InboxOpResp{SubOp: req.SubOp}
+	resp := MailboxOpResp{SubOp: req.SubOp}
 	switch req.SubOp {
-	case InboxOpSaveMessage:
-		resp.Wake, err = ms.eng.SaveInboxMessage(ctx, req.ID, req.Message)
-	case InboxOpRecordWait:
-		resp.Wake, err = ms.eng.RecordInboxWait(ctx, req.ID, req.Wait)
-	case InboxOpTimeoutWait:
-		resp.Wake, err = ms.eng.TimeoutInboxWait(ctx, req.ID, req.Inbox, req.WaitID, req.Data)
-	case InboxOpClose:
-		resp.Wake, resp.HasPending, err = ms.eng.CloseInbox(ctx, req.ID, req.Closing)
-	case InboxOpDeleteWait:
-		err = ms.eng.DeleteInboxWait(ctx, req.ID, req.Inbox, req.WaitID)
-	case InboxOpLoadWaits:
-		resp.WaitSet, err = ms.eng.LoadInboxWaits(ctx, req.ID)
+	case MailboxOpSaveItem:
+		resp.Wake, err = ms.eng.SaveMailboxItem(ctx, req.ID, req.Append)
+	case MailboxOpRecordWait:
+		resp.Wake, err = ms.eng.RecordMailboxWait(ctx, req.ID, req.Wait)
+	case MailboxOpTimeoutWait:
+		resp.Wake, err = ms.eng.TimeoutMailboxWait(ctx, req.ID, req.Mailbox, req.WaitID, req.Data)
+	case MailboxOpClose:
+		resp.Wake, resp.HasPending, err = ms.eng.CloseMailbox(ctx, req.ID, req.Closing)
+	case MailboxOpDeleteWait:
+		err = ms.eng.DeleteMailboxWait(ctx, req.ID, req.Mailbox, req.WaitID)
+	case MailboxOpLoadWaits:
+		resp.WaitSet, err = ms.eng.LoadMailboxWaits(ctx, req.ID)
 	default:
-		err = fmt.Errorf("%w: unknown inbox sub-op %d", ErrInvalidMessage, req.SubOp)
+		err = fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
 	if !isWrite {
 		err = recheckRead(ms, err)
 	}
 	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
-	b, encErr := EncodeInboxOpResp(resp)
+	b, encErr := EncodeMailboxOpResp(resp)
 	return msgID, b, encErr
 }
 

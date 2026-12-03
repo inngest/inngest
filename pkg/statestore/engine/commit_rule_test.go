@@ -46,11 +46,11 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 		t.Fatalf("Create: %v", err)
 	}
 	prim.SetCommittedLSN(1)
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep s1: %v", err)
 	}
 	prim.SetCommittedLSN(2)
-	if _, err := prim.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep s2: %v", err)
 	}
 	prim.SetCommittedLSN(3)

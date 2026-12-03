@@ -84,7 +84,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		if _, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, fmt.Sprintf("init-%d", i))); err != nil {
 			t.Fatalf("Create init-%d: %v", i, err)
 		}
-		if _, err := primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"init":%d}`, i)), 0); err != nil {
+		if _, err := primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"init":%d}`, i)), 0, ""); err != nil {
 			t.Fatalf("SaveStep init-%d: %v", i, err)
 		}
 		initialIDs = append(initialIDs, id)
@@ -140,13 +140,13 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 				writeErr.Store(err)
 				return
 			}
-			if _, err := primary.eng.SaveStep(ctx, id, "live-step", []byte(fmt.Sprintf(`{"live":%d}`, i)), 0); err != nil {
+			if _, err := primary.eng.SaveStep(ctx, id, "live-step", []byte(fmt.Sprintf(`{"live":%d}`, i)), 0, ""); err != nil {
 				writeErr.Store(err)
 				return
 			}
 			// Mutate an existing cold run concurrently during catchup.
 			if i == 5 {
-				if _, err := primary.eng.SaveStep(ctx, initialIDs[0], "s2-concurrent", []byte(`"updated-during-catchup"`), 0); err != nil {
+				if _, err := primary.eng.SaveStep(ctx, initialIDs[0], "s2-concurrent", []byte(`"updated-during-catchup"`), 0, ""); err != nil {
 					writeErr.Store(err)
 					return
 				}
@@ -558,7 +558,7 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id, fmt.Sprintf("delta-init-%d", i))); err != nil {
 			t.Fatalf("Create init %d: %v", i, err)
 		}
-		if _, err := n1.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0); err != nil {
+		if _, err := n1.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0, ""); err != nil {
 			t.Fatalf("SaveStep init %d: %v", i, err)
 		}
 		initialIDs = append(initialIDs, id)
@@ -595,7 +595,7 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id, fmt.Sprintf("delta-new-%d", i))); err != nil {
 			t.Fatalf("Create delta %d: %v", i, err)
 		}
-		if _, err := n1.eng.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i)), 0); err != nil {
+		if _, err := n1.eng.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i)), 0, ""); err != nil {
 			t.Fatalf("SaveStep delta %d: %v", i, err)
 		}
 		deltaIDs = append(deltaIDs, id)

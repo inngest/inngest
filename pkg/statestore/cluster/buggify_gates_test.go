@@ -218,7 +218,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				payload := fmt.Sprintf(`{"v":%d}`, ver)
 				opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
-				_, err := gc.client.SaveStep(opCtx, regID, stepKey, []byte(payload), 0)
+				_, err := gc.client.SaveStep(opCtx, regID, stepKey, []byte(payload), 0, "")
 				if err != nil {
 					return err
 				}

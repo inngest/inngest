@@ -478,22 +478,22 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// SaveStep small + idempotent retry + duplicate conflict + bulk (>256 KiB).
-	hasPending, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0)
+	hasPending, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0, "")
 	if err != nil || !hasPending {
 		t.Fatalf("SaveStep small: got (%v, %v), want (true, nil)", hasPending, err)
 	}
-	hasPendingDup, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0)
+	hasPendingDup, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0, "")
 	if !errors.Is(err, statestore.ErrIdempotentItem) || !hasPendingDup {
 		t.Fatalf("SaveStep idempotent retry: got (%v, %v), want (true, ErrIdempotentItem)", hasPendingDup, err)
 	}
-	if _, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"conflict"}`), 0); !errors.Is(err, statestore.ErrDuplicateItem) {
+	if _, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"conflict"}`), 0, ""); !errors.Is(err, statestore.ErrDuplicateItem) {
 		t.Fatalf("SaveStep duplicate conflict: got %v, want ErrDuplicateItem", err)
 	}
 
 	// Bulk step (>256 KiB) exercises CallBulk over TCP.
 	bigText := bytes.Repeat([]byte("A"), 300<<10)
 	bulkJSON := append(append([]byte(`{"blob":"`), bigText...), []byte(`"}`)...)
-	hasPendingBulk, err := c.SaveStep(ctx, id, "step-bulk", bulkJSON, 0)
+	hasPendingBulk, err := c.SaveStep(ctx, id, "step-bulk", bulkJSON, 0, "")
 	if err != nil || hasPendingBulk {
 		t.Fatalf("SaveStep bulk: got (%v, %v), want (false, nil)", hasPendingBulk, err)
 	}
@@ -553,103 +553,113 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("ConsumePause: got (%+v, %v)", pauseRes, err)
 	}
 
-	// Defer lifecycle.
-	d1 := statev2.Defer{
-		FnSlug:         "app-on-defer",
-		HashedID:       "defer-hash-1",
-		ScheduleStatus: enums.DeferStatusAfterRun,
-		Input:          json.RawMessage(`{"x":1}`),
-		Meta:           json.RawMessage(`{"layer":"a"}`),
+	// SubRecord lifecycle.
+	if err := c.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+		Record: statestore.SubRecord{
+			Label:   "app-on-defer",
+			Key:     "defer-hash-1",
+			Status:  uint8(enums.DeferStatusAfterRun),
+			Payload: []byte(`{"x":1}`),
+			Meta:    []byte(`{"layer":"a"}`),
+		},
+		MaxCount:         20,
+		MaxAggPayload:    4 << 20,
+		OverflowStatus:   uint8(enums.DeferStatusRejected),
+		RejectOnOverflow: true,
+	}); err != nil {
+		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if err := c.SaveDefer(ctx, id, d1, extDeferLimits); err != nil {
-		t.Fatalf("SaveDefer: %v", err)
+	subs, err := c.LoadSubRecords(ctx, id)
+	if err != nil || len(subs) != 1 || string(subs["defer-hash-1"].Payload) != `{"x":1}` {
+		t.Fatalf("LoadSubRecords: got %+v err=%v", subs, err)
 	}
-	defers, err := c.LoadDefers(ctx, id)
-	if err != nil || len(defers) != 1 || string(defers["defer-hash-1"].Input) != `{"x":1}` {
-		t.Fatalf("LoadDefers: got %+v err=%v", defers, err)
+	if err := c.SetSubRecordStatus(ctx, id, "defer-hash-1", uint8(enums.DeferStatusAborted), true); err != nil {
+		t.Fatalf("SetSubRecordStatus: %v", err)
 	}
-	if err := c.SetDeferStatus(ctx, id, "defer-hash-1", enums.DeferStatusAborted); err != nil {
-		t.Fatalf("SetDeferStatus: %v", err)
+	if err := c.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+		Record: statestore.SubRecord{
+			Label:  "app-on-defer",
+			Key:    "defer-hash-rej",
+			Status: uint8(enums.DeferStatusRejected),
+		},
+		MaxCount: 20,
+	}); err != nil {
+		t.Fatalf("PutSubRecord rejected: %v", err)
 	}
-	if err := c.SaveRejectedDefer(ctx, id, "app-on-defer", "defer-hash-rej", extDeferLimits); err != nil {
-		t.Fatalf("SaveRejectedDefer: %v", err)
-	}
-	defersMeta, err := c.LoadDefersMeta(ctx, id)
-	if err != nil || len(defersMeta) != 2 ||
-		defersMeta["defer-hash-1"].ScheduleStatus != enums.DeferStatusAborted ||
-		defersMeta["defer-hash-rej"].ScheduleStatus != enums.DeferStatusRejected {
-		t.Fatalf("LoadDefersMeta: got %+v err=%v", defersMeta, err)
+	subsMeta, err := c.LoadSubRecordsMeta(ctx, id)
+	if err != nil || len(subsMeta) != 2 ||
+		subsMeta["defer-hash-1"].Status != uint8(enums.DeferStatusAborted) ||
+		subsMeta["defer-hash-rej"].Status != uint8(enums.DeferStatusRejected) {
+		t.Fatalf("LoadSubRecordsMeta: got %+v err=%v", subsMeta, err)
 	}
 
-	// Inbox lifecycle.
-	wake, err := c.RecordInboxWait(ctx, id, statev2.InboxWait{
-		ID:       "wait-1",
-		Inbox:    "inbox-1",
-		Seen:     "pause-step-1",
-		Incoming: "in-1",
-		GroupID:  "grp-1",
+	// Mailbox lifecycle.
+	wake, err := c.RecordMailboxWait(ctx, id, statestore.MailboxWait{
+		WaitID:     "wait-1",
+		Mailbox:    "inbox-1",
+		SeenItemID: "pause-step-1",
+		Meta:       []byte(`{"inc":"in-1","gid":"grp-1"}`),
 	})
 	if err != nil || wake != nil {
-		t.Fatalf("RecordInboxWait: got (%+v, %v), want (nil, nil)", wake, err)
+		t.Fatalf("RecordMailboxWait: got (%+v, %v), want (nil, nil)", wake, err)
 	}
-	waitSet, err := c.LoadInboxWaits(ctx, id)
+	waitSet, err := c.LoadMailboxWaits(ctx, id)
 	if err != nil || len(waitSet.Waits) != 1 {
-		t.Fatalf("LoadInboxWaits: got %+v err=%v", waitSet, err)
+		t.Fatalf("LoadMailboxWaits: got %+v err=%v", waitSet, err)
 	}
-	msgWake, err := c.SaveInboxMessage(ctx, id, statev2.InboxMessage{
-		StepID: "inbox-msg-1",
-		Inbox:  "inbox-1",
-		Value:  []byte(`{"inngest/inbox":"inbox-1","event":{"name":"ping"}}`),
+	msgWake, err := c.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+		ItemID:  "inbox-msg-1",
+		Mailbox: "inbox-1",
+		Value:   []byte(`{"inngest/inbox":"inbox-1","event":{"name":"ping"}}`),
+		ItemTag: "inbox-1",
 	})
-	if err != nil || msgWake == nil || msgWake.MessageStep != "inbox-msg-1" {
-		t.Fatalf("SaveInboxMessage: got (%+v, %v)", msgWake, err)
+	if err != nil || msgWake == nil || msgWake.ItemID != "inbox-msg-1" {
+		t.Fatalf("SaveMailboxItem: got (%+v, %v)", msgWake, err)
 	}
-	if err := c.DeleteInboxWait(ctx, id, "inbox-1", "wait-1"); err != nil {
-		t.Fatalf("DeleteInboxWait: %v", err)
+	if err := c.DeleteMailboxWait(ctx, id, "inbox-1", "wait-1"); err != nil {
+		t.Fatalf("DeleteMailboxWait: %v", err)
 	}
-	// TimeoutInboxWait on a fresh wait.
-	if _, err := c.RecordInboxWait(ctx, id, statev2.InboxWait{
-		ID:       "wait-2",
-		Inbox:    "inbox-2",
-		Seen:     "inbox-msg-1",
-		Timer:    true,
-		Incoming: "in-2",
-		GroupID:  "grp-2",
+	// TimeoutMailboxWait on a fresh wait.
+	if _, err := c.RecordMailboxWait(ctx, id, statestore.MailboxWait{
+		WaitID:     "wait-2",
+		Mailbox:    "inbox-2",
+		SeenItemID: "inbox-msg-1",
+		Meta:       []byte(`{"t":true,"inc":"in-2","gid":"grp-2"}`),
 	}); err != nil {
-		t.Fatalf("RecordInboxWait wait-2: %v", err)
+		t.Fatalf("RecordMailboxWait wait-2: %v", err)
 	}
-	toWake, err := c.TimeoutInboxWait(ctx, id, "inbox-2", "wait-2", []byte(`{"timedOut":true}`))
+	toWake, err := c.TimeoutMailboxWait(ctx, id, "inbox-2", "wait-2", []byte(`{"timedOut":true}`))
 	if err != nil || toWake == nil || !toWake.TimedOut {
-		t.Fatalf("TimeoutInboxWait: got (%+v, %v)", toWake, err)
+		t.Fatalf("TimeoutMailboxWait: got (%+v, %v)", toWake, err)
 	}
-	// CloseInbox + ErrInboxClosed parity.
-	if _, _, err := c.CloseInbox(ctx, id, statev2.InboxClose{StepID: "close-inbox-1", Inbox: "inbox-1"}); err != nil {
-		t.Fatalf("CloseInbox: %v", err)
+	// CloseMailbox + ErrMailboxClosed parity.
+	if _, _, err := c.CloseMailbox(ctx, id, statestore.MailboxClose{ItemID: "close-inbox-1", Mailbox: "inbox-1"}); err != nil {
+		t.Fatalf("CloseMailbox: %v", err)
 	}
-	if _, err := c.SaveInboxMessage(ctx, id, statev2.InboxMessage{
-		StepID: "inbox-msg-after-close",
-		Inbox:  "inbox-1",
-		Value:  []byte(`{"late":true}`),
+	if _, err := c.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+		ItemID:  "inbox-msg-after-close",
+		Mailbox: "inbox-1",
+		Value:   []byte(`{"late":true}`),
 	}); !errors.Is(err, statestore.ErrMailboxClosed) {
-		t.Fatalf("SaveInboxMessage on closed inbox: got %v, want ErrMailboxClosed", err)
+		t.Fatalf("SaveMailboxItem on closed mailbox: got %v, want ErrMailboxClosed", err)
 	}
 
 	// Composite LoadExecutionState with subset masks + RunLSN monotonicity.
-	esPartial, err := c.LoadExecutionState(ctx, id, cluster.MaskMetadata|cluster.MaskDefersMeta|cluster.MaskInboxWaits)
+	esPartial, err := c.LoadExecutionState(ctx, id, cluster.MaskMetadata|cluster.MaskSubRecordsMeta|cluster.MaskMailboxWaits)
 	if err != nil {
 		t.Fatalf("LoadExecutionState partial: %v", err)
 	}
 	if esPartial.RunLSN == 0 {
 		t.Fatalf("expected RunLSN > 0")
 	}
-	if esPartial.Metadata.ID.RunID != id.RunID || len(esPartial.DefersMeta) != 2 || len(esPartial.InboxWaits.Closed) != 1 {
+	if esPartial.Metadata.ID.RunID != id.RunID || len(esPartial.SubRecordsMeta) != 2 || len(esPartial.MailboxWaits.Closed) != 1 {
 		t.Fatalf("partial ExecutionState mismatch: %+v", esPartial)
 	}
 	if esPartial.Events != nil || esPartial.Steps != nil {
 		t.Fatalf("unrequested fields should be nil in partial ExecutionState")
 	}
 
-	if _, err := c.SaveStep(ctx, id, "step-after-lsn", []byte(`{"v":2}`), 0); err != nil {
+	if _, err := c.SaveStep(ctx, id, "step-after-lsn", []byte(`{"v":2}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep after lsn: %v", err)
 	}
 	esFull, err := c.LoadExecutionState(ctx, id, cluster.MaskAll)
@@ -1021,7 +1031,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 		if _, err := extCreate(ctx, c, makeClusterCreateState(id, fmt.Sprintf("admin-seed-%d", i))); err != nil {
 			t.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := c.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"idx":%d}`, i)), 0); err != nil {
+		if _, err := c.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"idx":%d}`, i)), 0, ""); err != nil {
 			t.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		sr, _, _ := tbl.RouteRun(id.RunID)
@@ -1119,7 +1129,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 				clientErrs = append(clientErrs, fmt.Errorf("LoadMetadata #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
 			}
-			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`), 0); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
+			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`), 0, ""); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
 				clientErrMu.Lock()
 				clientErrs = append(clientErrs, fmt.Errorf("SaveStep #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
@@ -1452,7 +1462,7 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	}
 
 	const delta = 1234
-	if _, err := c.SaveStep(ctx, id, "step-delta", []byte(`{"ok":true}`), delta); err != nil {
+	if _, err := c.SaveStep(ctx, id, "step-delta", []byte(`{"ok":true}`), delta, ""); err != nil {
 		t.Fatalf("SaveStep with MetadataSizeDelta: %v", err)
 	}
 

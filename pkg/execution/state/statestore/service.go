@@ -22,30 +22,24 @@ var (
 	_ statev2.FinalizationClaimAdapter = (*Service)(nil)
 	_ statev2.MetadataSizeIncrementer  = (*Service)(nil)
 	_ sys.ConservationReporter         = (*Service)(nil)
-
-	defaultDeferLimits = rootstatestore.SubRecordLimits{
-		MaxCount:    consts.MaxDefersPerRun,
-		MaxAggBytes: consts.MaxDeferInputAggregateSize,
-	}
 )
 
 type backend interface {
-	Create(ctx context.Context, s statev2.CreateState, keys rootstatestore.RecordKeys) (statev2.State, error)
+	Create(ctx context.Context, s statev2.CreateState, keys rootstatestore.RecordKeys, itemTags map[string]string) (statev2.State, error)
 	Delete(ctx context.Context, id statev2.ID, opts ...statev2.DeleteOption) error
 	Exists(ctx context.Context, id statev2.ID) (bool, error)
 	UpdateMetadata(ctx context.Context, id statev2.ID, config statev2.MutableConfig) error
-	SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64) (bool, error)
+	SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, itemTag string) (bool, error)
 	SavePending(ctx context.Context, id statev2.ID, pending []string) error
-	Migrate(ctx context.Context, s statev2.MigrateState, keys rootstatestore.RecordKeys) error
-	SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev2.InboxMessage) (*statev2.InboxWake, error)
-	RecordInboxWait(ctx context.Context, id statev2.ID, wait statev2.InboxWait) (*statev2.InboxWake, error)
-	TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string, data []byte) (*statev2.InboxWake, error)
-	CloseInbox(ctx context.Context, id statev2.ID, closing statev2.InboxClose) (*statev2.InboxWake, bool, error)
-	DeleteInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string) error
-	LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.InboxWaitSet, error)
-	SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, limits rootstatestore.SubRecordLimits) error
-	SetDeferStatus(ctx context.Context, id statev2.ID, hashedID string, status enums.DeferStatus) error
-	SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string, limits rootstatestore.SubRecordLimits) error
+	Migrate(ctx context.Context, s statev2.MigrateState, keys rootstatestore.RecordKeys, subRecords []rootstatestore.SubRecord, mailboxWaits rootstatestore.MailboxWaitSet, itemTags map[string]string) error
+	SaveMailboxItem(ctx context.Context, id statev2.ID, req rootstatestore.MailboxAppendReq) (*rootstatestore.MailboxWake, error)
+	RecordMailboxWait(ctx context.Context, id statev2.ID, wait rootstatestore.MailboxWait) (*rootstatestore.MailboxWake, error)
+	TimeoutMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string, data []byte) (*rootstatestore.MailboxWake, error)
+	CloseMailbox(ctx context.Context, id statev2.ID, closing rootstatestore.MailboxClose) (*rootstatestore.MailboxWake, bool, error)
+	DeleteMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string) error
+	LoadMailboxWaits(ctx context.Context, id statev2.ID) (rootstatestore.MailboxWaitSet, error)
+	PutSubRecord(ctx context.Context, id statev2.ID, req rootstatestore.PutSubRecordReq) error
+	SetSubRecordStatus(ctx context.Context, id statev2.ID, key string, status uint8, dropPayload bool) error
 	LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev2.LoadMetadataOption) (statev2.Metadata, error)
 	LoadEvents(ctx context.Context, id statev2.ID) ([]json.RawMessage, error)
 	LoadSteps(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error)
@@ -54,8 +48,8 @@ type backend interface {
 	LoadStack(ctx context.Context, id statev2.ID) ([]string, error)
 	LoadPending(ctx context.Context, id statev2.ID) ([]string, error)
 	LoadState(ctx context.Context, id statev2.ID) (statev2.State, error)
-	LoadDefers(ctx context.Context, id statev2.ID) (map[string]statev2.Defer, error)
-	LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]statev2.DeferMeta, error)
+	LoadSubRecords(ctx context.Context, id statev2.ID) (map[string]rootstatestore.SubRecord, error)
+	LoadSubRecordsMeta(ctx context.Context, id statev2.ID) (map[string]rootstatestore.SubRecordMeta, error)
 	IncrementMetadataSize(ctx context.Context, id statev2.ID, delta int) error
 }
 
@@ -142,15 +136,15 @@ func (s *Service) LoadExecutionState(ctx context.Context, id statev2.ID, mask cl
 			return cluster.ExecutionState{}, mapRunNotFoundError(err)
 		}
 		return cluster.ExecutionState{
-			RunLSN:     snap.RunLSN,
-			Metadata:   snap.Metadata,
-			Events:     snap.Events,
-			Steps:      snap.Steps,
-			StepInputs: snap.StepInputs,
-			Stack:      snap.Stack,
-			Pending:    snap.Pending,
-			DefersMeta: snap.DefersMeta,
-			InboxWaits: snap.InboxWaits,
+			RunLSN:         snap.RunLSN,
+			Metadata:       snap.Metadata,
+			Events:         snap.Events,
+			Steps:          snap.Steps,
+			StepInputs:     snap.StepInputs,
+			Stack:          snap.Stack,
+			Pending:        snap.Pending,
+			SubRecordsMeta: snap.SubRecordsMeta,
+			MailboxWaits:   snap.MailboxWaits,
 		}, nil
 	}
 	return cluster.ExecutionState{}, errors.New("statestore: backend does not support LoadExecutionState")
@@ -158,7 +152,8 @@ func (s *Service) LoadExecutionState(ctx context.Context, id statev2.ID, mask cl
 
 func (s *Service) Create(ctx context.Context, st statev2.CreateState) (statev2.State, error) {
 	keys := RecordKeysForCreate(st.Metadata.ID, st.Metadata.Config.Idempotency)
-	res, err := s.b.Create(ctx, st, keys)
+	itemTags := extractCreateItemTags(st.Steps)
+	res, err := s.b.Create(ctx, st, keys, itemTags)
 	return res, mapCreateError(err)
 }
 
@@ -184,7 +179,8 @@ func (s *Service) UpdateMetadata(ctx context.Context, id statev2.ID, config stat
 
 func (s *Service) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte) (bool, error) {
 	metaDelta := int64(state.MetadataSizeDeltaFromContext(ctx))
-	hasPending, err := s.b.SaveStep(ctx, id, stepID, data, metaDelta)
+	itemTag := extractInboxTag(data)
+	hasPending, err := s.b.SaveStep(ctx, id, stepID, data, metaDelta, itemTag)
 	return hasPending, mapSaveStepError(err)
 }
 
@@ -194,7 +190,16 @@ func (s *Service) SavePending(ctx context.Context, id statev2.ID, pending []stri
 
 func (s *Service) Migrate(ctx context.Context, st statev2.MigrateState) error {
 	keys := RecordKeysForCreate(st.Metadata.ID, st.Metadata.Config.Idempotency)
-	return mapCreateError(s.b.Migrate(ctx, st, keys))
+	subRecords := defersMapToSubRecords(st.Defers)
+	mailboxWaits, err := inboxWaitSetToMailboxWaitSet(st.InboxWaits)
+	if err != nil {
+		return err
+	}
+	itemTags := extractStepMapItemTags(st.Steps)
+	clean := st
+	clean.Defers = nil
+	clean.InboxWaits = statev2.InboxWaitSet{}
+	return mapCreateError(s.b.Migrate(ctx, clean, keys, subRecords, mailboxWaits, itemTags))
 }
 
 func (s *Service) LookupIdempotency(ctx context.Context, id statev2.ID, key string) (*statev2.IdempotencyEntry, error) {
@@ -249,7 +254,7 @@ func (s *Service) ConsumePause(ctx context.Context, p state.Pause, opts state.Co
 			return state.ConsumePauseResult{}, fmt.Errorf("statestore: marshal pause data: %w", err)
 		}
 	}
-	hasPending, err := s.b.SaveStep(ctx, id, p.DataKey, raw, 0)
+	hasPending, err := s.b.SaveStep(ctx, id, p.DataKey, raw, 0, extractInboxTag(raw))
 	switch {
 	case err == nil:
 		return state.ConsumePauseResult{DidConsume: true, HasPendingSteps: hasPending}, nil
@@ -263,44 +268,91 @@ func (s *Service) ConsumePause(ctx context.Context, p state.Pause, opts state.Co
 }
 
 func (s *Service) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev2.InboxMessage) (*statev2.InboxWake, error) {
-	w, err := s.b.SaveInboxMessage(ctx, id, msg)
-	return w, mapSaveInboxMessageError(err)
+	w, err := s.b.SaveMailboxItem(ctx, id, rootstatestore.MailboxAppendReq{
+		Mailbox:      msg.Inbox,
+		ItemID:       msg.StepID,
+		Value:        msg.Value,
+		ItemTag:      extractInboxTag(msg.Value),
+		MaxItems:     msg.MaxSteps,
+		MaxStateSize: msg.MaxStateSize,
+	})
+	if err != nil {
+		return nil, mapSaveInboxMessageError(err)
+	}
+	return mailboxWakeToInboxWake(w)
 }
 
 func (s *Service) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev2.InboxWait) (*statev2.InboxWake, error) {
-	w, err := s.b.RecordInboxWait(ctx, id, wait)
-	return w, mapRunNotFoundError(err)
+	mw, err := inboxWaitToMailboxWait(wait)
+	if err != nil {
+		return nil, err
+	}
+	w, err := s.b.RecordMailboxWait(ctx, id, mw)
+	if err != nil {
+		return nil, mapRunNotFoundError(err)
+	}
+	return mailboxWakeToInboxWake(w)
 }
 
 func (s *Service) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string, data []byte) (*statev2.InboxWake, error) {
-	w, err := s.b.TimeoutInboxWait(ctx, id, inbox, waitID, data)
-	return w, mapRunNotFoundError(err)
+	w, err := s.b.TimeoutMailboxWait(ctx, id, inbox, waitID, data)
+	if err != nil {
+		return nil, mapRunNotFoundError(err)
+	}
+	return mailboxWakeToInboxWake(w)
 }
 
 func (s *Service) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.InboxClose) (*statev2.InboxWake, bool, error) {
-	w, hasPending, err := s.b.CloseInbox(ctx, id, closing)
-	return w, hasPending, mapRunNotFoundError(err)
+	w, hasPending, err := s.b.CloseMailbox(ctx, id, rootstatestore.MailboxClose{
+		Mailbox: closing.Inbox,
+		ItemID:  closing.StepID,
+	})
+	if err != nil {
+		return nil, false, mapRunNotFoundError(err)
+	}
+	iw, err := mailboxWakeToInboxWake(w)
+	if err != nil {
+		return nil, false, err
+	}
+	return iw, hasPending, nil
 }
 
 func (s *Service) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string) error {
-	return mapRunNotFoundError(s.b.DeleteInboxWait(ctx, id, inbox, waitID))
+	return mapRunNotFoundError(s.b.DeleteMailboxWait(ctx, id, inbox, waitID))
 }
 
 func (s *Service) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.InboxWaitSet, error) {
-	ws, err := s.b.LoadInboxWaits(ctx, id)
-	return ws, mapRunNotFoundError(err)
+	ws, err := s.b.LoadMailboxWaits(ctx, id)
+	if err != nil {
+		return statev2.InboxWaitSet{}, mapRunNotFoundError(err)
+	}
+	return mailboxWaitSetToInboxWaitSet(ws)
 }
 
 func (s *Service) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer) error {
-	return mapSaveDeferError(s.b.SaveDefer(ctx, id, d, defaultDeferLimits))
+	return mapSaveDeferError(s.b.PutSubRecord(ctx, id, rootstatestore.PutSubRecordReq{
+		Record:           deferToSubRecord(d),
+		MaxCount:         consts.MaxDefersPerRun,
+		MaxAggPayload:    consts.MaxDeferInputAggregateSize,
+		OverflowStatus:   uint8(enums.DeferStatusRejected),
+		RejectOnOverflow: true,
+	}))
 }
 
 func (s *Service) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID string, status enums.DeferStatus) error {
-	return mapSetDeferStatusError(s.b.SetDeferStatus(ctx, id, hashedID, status), hashedID)
+	dropPayload := status == enums.DeferStatusAborted
+	return mapSetDeferStatusError(s.b.SetSubRecordStatus(ctx, id, hashedID, uint8(status), dropPayload), hashedID)
 }
 
 func (s *Service) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string) error {
-	return mapSaveDeferError(s.b.SaveRejectedDefer(ctx, id, fnSlug, hashedID, defaultDeferLimits))
+	return mapSaveDeferError(s.b.PutSubRecord(ctx, id, rootstatestore.PutSubRecordReq{
+		Record: rootstatestore.SubRecord{
+			Key:    hashedID,
+			Label:  fnSlug,
+			Status: uint8(enums.DeferStatusRejected),
+		},
+		MaxCount: consts.MaxDefersPerRun,
+	}))
 }
 
 func (s *Service) LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev2.LoadMetadataOption) (statev2.Metadata, error) {
@@ -344,13 +396,27 @@ func (s *Service) LoadState(ctx context.Context, id statev2.ID) (statev2.State, 
 }
 
 func (s *Service) LoadDefers(ctx context.Context, id statev2.ID) (map[string]statev2.Defer, error) {
-	defers, err := s.b.LoadDefers(ctx, id)
-	return defers, mapRunNotFoundError(err)
+	subs, err := s.b.LoadSubRecords(ctx, id)
+	if err != nil {
+		return nil, mapRunNotFoundError(err)
+	}
+	out := make(map[string]statev2.Defer, len(subs))
+	for k, sr := range subs {
+		out[k] = subRecordToDefer(sr)
+	}
+	return out, nil
 }
 
 func (s *Service) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]statev2.DeferMeta, error) {
-	metas, err := s.b.LoadDefersMeta(ctx, id)
-	return metas, mapRunNotFoundError(err)
+	metas, err := s.b.LoadSubRecordsMeta(ctx, id)
+	if err != nil {
+		return nil, mapRunNotFoundError(err)
+	}
+	out := make(map[string]statev2.DeferMeta, len(metas))
+	for k, sm := range metas {
+		out[k] = subRecordMetaToDeferMeta(sm)
+	}
+	return out, nil
 }
 
 func (s *Service) ClaimFinalization(ctx context.Context, md statev2.Metadata) (statev2.FinalizationClaim, error) {

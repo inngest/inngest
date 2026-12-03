@@ -1330,7 +1330,7 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		_, err = e.Create(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys)
+		_, err = e.Create(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys, dec.ItemTags)
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
@@ -1362,7 +1362,7 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		sctx := withReplayCtx(baseCtx, &rc)
-		_, err = e.SaveStep(sctx, dec.ID, dec.StepID, dec.Data, dec.MetadataSizeDelta)
+		_, err = e.SaveStep(sctx, dec.ID, dec.StepID, dec.Data, dec.MetadataSizeDelta, dec.ItemTag)
 		if err != nil &&
 			!errors.Is(err, statestore.ErrNotFound) &&
 			!errors.Is(err, statestore.ErrIdempotentItem) &&
@@ -1495,7 +1495,7 @@ func (e *Engine) applyWALRecord(
 		return restoreDeleteTombstones(dec, rec.LSN)
 
 	case wal.RecDeferOp:
-		dec, err := decodeWALDeferOp(rec.Payload)
+		dec, err := decodeWALSubRecordOp(rec.Payload)
 		if err != nil {
 			return err
 		}
@@ -1507,29 +1507,24 @@ func (e *Engine) applyWALRecord(
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		dctx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
-		case deferSubSave:
-			err = e.SaveDefer(dctx, dec.ID, dec.Defer, dec.Limits)
+		case subRecSubPut:
+			err = e.PutSubRecord(dctx, dec.ID, dec.PutReq)
 			if err != nil &&
 				!errors.Is(err, statestore.ErrNotFound) &&
 				!errors.Is(err, statestore.ErrLimitExceeded) &&
 				!errors.Is(err, statestore.ErrAggregateExceeded) {
 				return err
 			}
-		case deferSubSetStatus:
-			err = e.SetDeferStatus(dctx, dec.ID, dec.HashedID, dec.Status)
+		case subRecSubSetStatus:
+			err = e.SetSubRecordStatus(dctx, dec.ID, dec.Key, dec.Status, dec.DropPayload)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) && !errors.Is(err, statestore.ErrSubRecordNotFound) {
-				return err
-			}
-		case deferSubSaveRejected:
-			err = e.SaveRejectedDefer(dctx, dec.ID, dec.FnSlug, dec.HashedID, dec.Limits)
-			if err != nil && !errors.Is(err, statestore.ErrNotFound) && !errors.Is(err, statestore.ErrLimitExceeded) {
 				return err
 			}
 		}
 		return nil
 
 	case wal.RecInboxOp:
-		dec, err := decodeWALInboxOp(rec.Payload)
+		dec, err := decodeWALMailboxOp(rec.Payload)
 		if err != nil {
 			return err
 		}
@@ -1541,8 +1536,8 @@ func (e *Engine) applyWALRecord(
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		ictx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
-		case inboxSubSaveMessage:
-			_, err = e.SaveInboxMessage(ictx, dec.ID, dec.Msg)
+		case mailboxSubSaveItem:
+			_, err = e.SaveMailboxItem(ictx, dec.ID, dec.Append)
 			if err != nil &&
 				!errors.Is(err, statestore.ErrNotFound) &&
 				!errors.Is(err, statestore.ErrMailboxClosed) &&
@@ -1551,23 +1546,23 @@ func (e *Engine) applyWALRecord(
 				!errors.Is(err, statestore.ErrAggregateExceeded) {
 				return err
 			}
-		case inboxSubRecordWait:
-			_, err = e.RecordInboxWait(ictx, dec.ID, dec.Wait)
+		case mailboxSubRecordWait:
+			_, err = e.RecordMailboxWait(ictx, dec.ID, dec.Wait)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
-		case inboxSubTimeoutWait:
-			_, err = e.TimeoutInboxWait(ictx, dec.ID, dec.Inbox, dec.WaitID, dec.Data)
+		case mailboxSubTimeoutWait:
+			_, err = e.TimeoutMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID, dec.Data)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
-		case inboxSubClose:
-			_, _, err = e.CloseInbox(ictx, dec.ID, dec.Closing)
+		case mailboxSubClose:
+			_, _, err = e.CloseMailbox(ictx, dec.ID, dec.Closing)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
-		case inboxSubDeleteWait:
-			err = e.DeleteInboxWait(ictx, dec.ID, dec.Inbox, dec.WaitID)
+		case mailboxSubDeleteWait:
+			err = e.DeleteMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
@@ -1592,7 +1587,7 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys, dec.Idem); err != nil {
+		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys, dec.SubRecords, dec.MailboxWaits, dec.ItemTags, dec.Idem); err != nil {
 			return err
 		}
 		expiresAtMS := dec.Idem.expiresAtMS
@@ -2983,25 +2978,25 @@ const (
 	ExecMaskStepInputs
 	ExecMaskStack
 	ExecMaskPending
-	ExecMaskDefersMeta
-	ExecMaskInboxWaits
+	ExecMaskSubRecordsMeta
+	ExecMaskMailboxWaits
 
-	ExecMaskAll uint32 = ExecMaskMetadata | ExecMaskEvents | ExecMaskSteps | ExecMaskStepInputs | ExecMaskStack | ExecMaskPending | ExecMaskDefersMeta | ExecMaskInboxWaits
+	ExecMaskAll uint32 = ExecMaskMetadata | ExecMaskEvents | ExecMaskSteps | ExecMaskStepInputs | ExecMaskStack | ExecMaskPending | ExecMaskSubRecordsMeta | ExecMaskMailboxWaits
 )
 
 // ExecutionStateSnapshot holds a tear-free composite snapshot of requested run
 // state components alongside the shard's CommittedLSN observed under the same
 // sprig lock.
 type ExecutionStateSnapshot struct {
-	RunLSN     uint64
-	Metadata   statev2.Metadata
-	Events     []json.RawMessage
-	Steps      map[string]json.RawMessage
-	StepInputs map[string]json.RawMessage
-	Stack      []string
-	Pending    []string
-	DefersMeta map[string]statev2.DeferMeta
-	InboxWaits statev2.InboxWaitSet
+	RunLSN         uint64
+	Metadata       statev2.Metadata
+	Events         []json.RawMessage
+	Steps          map[string]json.RawMessage
+	StepInputs     map[string]json.RawMessage
+	Stack          []string
+	Pending        []string
+	SubRecordsMeta map[string]statestore.SubRecordMeta
+	MailboxWaits   statestore.MailboxWaitSet
 }
 
 // LoadExecutionStateRaw acquires the run's sprig lock once, enforces committed
@@ -3155,20 +3150,20 @@ func (e *Engine) loadHotExecutionStateLocked(ent *RunIndexEntry, mask uint32, ru
 		}
 		snap.Pending = pend
 	}
-	if mask&ExecMaskDefersMeta != 0 {
-		dm, err := e.loadDefersMetaFromHeaderLocked(&hdr, hint)
+	if mask&ExecMaskSubRecordsMeta != 0 {
+		sm, err := e.loadSubRecordsMetaFromHeaderLocked(&hdr, hint)
 		if err != nil {
 			return ExecutionStateSnapshot{}, err
 		}
-		snap.DefersMeta = dm
+		snap.SubRecordsMeta = sm
 	}
-	if mask&ExecMaskInboxWaits != 0 {
+	if mask&ExecMaskMailboxWaits != 0 {
 		if hdr.InboxHandle != InvalidHandle {
-			ist, err := e.loadInboxLocked(&hdr, hint)
+			ist, err := e.loadMailboxLocked(&hdr, hint)
 			if err != nil {
 				return ExecutionStateSnapshot{}, err
 			}
-			snap.InboxWaits = storedInboxToWaitSet(ist)
+			snap.MailboxWaits = storedMailboxToWaitSet(ist)
 		}
 	}
 	return snap, nil
@@ -3226,27 +3221,27 @@ func (e *Engine) loadHotDeltaExecutionStateLocked(ent *RunIndexEntry, mask uint3
 		}
 		snap.Pending = pend
 	}
-	if mask&ExecMaskDefersMeta != 0 {
-		dm, err := e.loadDefersMetaFromHeaderLocked(&hdr, hint)
+	if mask&ExecMaskSubRecordsMeta != 0 {
+		sm, err := e.loadSubRecordsMetaFromHeaderLocked(&hdr, hint)
 		if err != nil {
 			return ExecutionStateSnapshot{}, false, err
 		}
-		snap.DefersMeta = dm
+		snap.SubRecordsMeta = sm
 	}
-	if mask&ExecMaskInboxWaits != 0 {
+	if mask&ExecMaskMailboxWaits != 0 {
 		if hdr.InboxHandle != InvalidHandle {
-			ist, err := e.loadInboxLocked(&hdr, hint)
+			ist, err := e.loadMailboxLocked(&hdr, hint)
 			if err != nil {
 				return ExecutionStateSnapshot{}, false, err
 			}
-			snap.InboxWaits = storedInboxToWaitSet(ist)
+			snap.MailboxWaits = storedMailboxToWaitSet(ist)
 		}
 	}
 	return snap, hasColdStepInputs, nil
 }
 
-func (e *Engine) loadDefersMetaFromHeaderLocked(hdr *hotRunHeader, hint uint32) (map[string]statev2.DeferMeta, error) {
-	out := make(map[string]statev2.DeferMeta)
+func (e *Engine) loadSubRecordsMetaFromHeaderLocked(hdr *hotRunHeader, hint uint32) (map[string]statestore.SubRecordMeta, error) {
+	out := make(map[string]statestore.SubRecordMeta)
 	if hdr.DefersHandle == InvalidHandle {
 		return out, nil
 	}
@@ -3254,20 +3249,21 @@ func (e *Engine) loadDefersMetaFromHeaderLocked(hdr *hotRunHeader, hint uint32) 
 	if err != nil {
 		return nil, err
 	}
-	defers, err := decodeStoredDefers(buf)
+	subs, err := decodeStoredSubRecords(buf)
 	if err != nil {
 		return nil, err
 	}
-	for _, sd := range defers {
-		var meta json.RawMessage
-		if sd.HasMeta && len(sd.Meta) > 0 {
-			meta = append([]byte(nil), sd.Meta...)
+	for _, sr := range subs {
+		var meta []byte
+		if sr.HasMeta && len(sr.Meta) > 0 {
+			meta = append([]byte(nil), sr.Meta...)
 		}
-		out[sd.HashedID] = statev2.DeferMeta{
-			FnSlug:         sd.FnSlug,
-			HashedID:       sd.HashedID,
-			ScheduleStatus: sd.ScheduleStatus,
-			Meta:           meta,
+		out[sr.Key] = statestore.SubRecordMeta{
+			Key:     sr.Key,
+			Label:   sr.Label,
+			Status:  sr.Status,
+			HasMeta: sr.HasMeta && len(meta) > 0,
+			Meta:    meta,
 		}
 	}
 	return out, nil
@@ -3351,38 +3347,39 @@ func (e *Engine) loadColdExecutionState(loc cold.ColdLoc, mask uint32, runLSN ui
 			snap.Pending = pend
 		}
 	}
-	if mask&ExecMaskDefersMeta != 0 {
-		out := make(map[string]statev2.DeferMeta)
+	if mask&ExecMaskSubRecordsMeta != 0 {
+		out := make(map[string]statestore.SubRecordMeta)
 		if len(run.DeferBytes) > 0 {
-			entries, err := decodeColdDefers(run.DeferBytes)
+			entries, err := decodeColdSubRecords(run.DeferBytes)
 			if err != nil {
 				return ExecutionStateSnapshot{}, err
 			}
-			for _, cd := range entries {
-				var meta json.RawMessage
-				if cd.HasMeta && len(cd.Meta) > 0 {
-					meta = append([]byte(nil), cd.Meta...)
+			for _, cs := range entries {
+				var meta []byte
+				if cs.HasMeta && len(cs.Meta) > 0 {
+					meta = append([]byte(nil), cs.Meta...)
 				}
-				out[cd.HashedID] = statev2.DeferMeta{
-					FnSlug:         cd.FnSlug,
-					HashedID:       cd.HashedID,
-					ScheduleStatus: cd.ScheduleStatus,
-					Meta:           meta,
+				out[cs.Key] = statestore.SubRecordMeta{
+					Key:     cs.Key,
+					Label:   cs.Label,
+					Status:  cs.Status,
+					HasMeta: cs.HasMeta && len(meta) > 0,
+					Meta:    meta,
 				}
 			}
 		}
-		snap.DefersMeta = out
+		snap.SubRecordsMeta = out
 	}
-	if mask&ExecMaskInboxWaits != 0 {
+	if mask&ExecMaskMailboxWaits != 0 {
 		if err := decodeCM(); err != nil {
 			return ExecutionStateSnapshot{}, err
 		}
 		if len(cm.Inbox) > 0 {
-			ist, err := decodeInboxState(cm.Inbox)
+			ist, err := decodeMailboxState(cm.Inbox)
 			if err != nil {
 				return ExecutionStateSnapshot{}, err
 			}
-			snap.InboxWaits = storedInboxToWaitSet(ist)
+			snap.MailboxWaits = storedMailboxToWaitSet(ist)
 		}
 	}
 	return snap, nil

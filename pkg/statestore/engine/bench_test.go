@@ -100,7 +100,7 @@ func TestOffHeapGCProof(t *testing.T) {
 				t.Fatalf("Create %d: %v", i, err)
 			}
 			for s := 0; s < stepsPerRun; s++ {
-				if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", s), payload, 0); err != nil {
+				if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", s), payload, 0, ""); err != nil {
 					t.Fatalf("SaveStep %d/%d: %v", i, s, err)
 				}
 			}
@@ -361,7 +361,7 @@ func BenchmarkEngineSaveStep(b *testing.B) {
 			}
 			b.StartTimer()
 		}
-		if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0, ""); err != nil {
 			b.Fatalf("SaveStep: %v", err)
 		}
 	}
@@ -379,7 +379,7 @@ func BenchmarkEngineLoadMetadata(b *testing.B) {
 		Events: []json.RawMessage{json.RawMessage(`{"name":"bench/md"}`)},
 	})
 	for i := 0; i < 10; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", i), []byte(`{"data":"ok"}`), 0)
+		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", i), []byte(`{"data":"ok"}`), 0, "")
 	}
 
 	b.ResetTimer()
@@ -404,7 +404,7 @@ func BenchmarkEngineLoadSteps(b *testing.B) {
 	payload := bytes.Repeat([]byte("b"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 20; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%02d", i), payload, 0)
+		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%02d", i), payload, 0, "")
 	}
 
 	b.ResetTimer()
@@ -429,7 +429,7 @@ func BenchmarkEngineLoadStepsWithIDs(b *testing.B) {
 	payload := bytes.Repeat([]byte("c"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 100; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%03d", i), payload, 0)
+		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%03d", i), payload, 0, "")
 	}
 	want := []string{"s-005", "s-050", "s-099"}
 
@@ -464,7 +464,7 @@ func BenchmarkEngineDelete(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create: %v", err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"data":"ok"}`), 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"data":"ok"}`), 0, ""); err != nil {
 				b.Fatalf("refill SaveStep: %v", err)
 			}
 		}
@@ -511,10 +511,10 @@ func BenchmarkEngineMixedLifecycle(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("Create: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 			b.Fatalf("SaveStep 1: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
 			b.Fatalf("SaveStep 2: %v", err)
 		}
 		if _, err := eng.LoadMetadata(ctx, id); err != nil {
@@ -665,7 +665,7 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 					return
 				}
 			}
-			if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0, ""); err != nil {
 				b.Errorf("SaveStep: %v", err)
 				return
 			}
@@ -714,11 +714,11 @@ func BenchmarkEngineMixedLifecycleParallel(b *testing.B) {
 				b.Errorf("Create: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 				b.Errorf("SaveStep 1: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
 				b.Errorf("SaveStep 2: %v", err)
 				return
 			}

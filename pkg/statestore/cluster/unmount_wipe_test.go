@@ -79,7 +79,7 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 			Config: cfg,
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"test/event","data":{}}`)},
-	}, statestore.RecordKeys{})
+	}, statestore.RecordKeys{}, nil)
 	require.NoError(t, err)
 	_, durable, _, _ := eng.WALState()
 	require.NotZero(t, durable)

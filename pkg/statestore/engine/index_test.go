@@ -173,7 +173,7 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	chunksBeforeDelete := eng.ResourceStats().AllocatedHotChunks
@@ -193,7 +193,7 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	}
 
 	// Late mutations against Tombstone MUST return ErrRunNotFound with ZERO allocations.
-	if _, err := eng.SaveStep(ctx, id, "late", []byte(`{"x":1}`), 0); !errors.Is(err, statestore.ErrNotFound) {
+	if _, err := eng.SaveStep(ctx, id, "late", []byte(`{"x":1}`), 0, ""); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late SaveStep err = %v, want ErrRunNotFound", err)
 	}
 	if err := eng.UpdateMetadata(ctx, id, statev2.MutableConfig{HasAI: true}); !errors.Is(err, statestore.ErrNotFound) {
@@ -202,11 +202,11 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	if err := eng.IncrementMetadataSize(ctx, id, 10); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late IncrementMetadataSize err = %v, want ErrRunNotFound", err)
 	}
-	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{StepID: "m1", Inbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late SaveInboxMessage err = %v, want ErrRunNotFound", err)
+	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{ItemID: "m1", Mailbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late SaveMailboxItem err = %v, want ErrRunNotFound", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{ID: "w1", Inbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late RecordInboxWait err = %v, want ErrRunNotFound", err)
+	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{WaitID: "w1", Mailbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late RecordMailboxWait err = %v, want ErrRunNotFound", err)
 	}
 	if eng.ResourceStats().AllocatedHotChunks != chunksBeforeDelete {
 		t.Fatalf("late mutations allocated chunks: got %d, want %d", eng.ResourceStats().AllocatedHotChunks, chunksBeforeDelete)

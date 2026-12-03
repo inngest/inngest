@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -1542,7 +1541,7 @@ func dedupLocalKeys(dst []statestore.Key128, src []statestore.Key128) []statesto
 //
 // Fail-closed: if an off-heap key stripe is full of unexpired entries, Create
 // rolls back all allocations and returns ErrIdemFull.
-func (e *Engine) Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys) (statev2.State, error) {
+func (e *Engine) Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys, itemTags map[string]string) (statev2.State, error) {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
 		e.inFlightMutations.Add(1)
@@ -2110,11 +2109,28 @@ func (e *Engine) Create(ctx context.Context, s statev2.CreateState, keys statest
 
 	// Store initial steps inline inside HeadChunk when they fit, promoting
 	// seamlessly to external StepHead/StepDir/Stack chunks if they exceed inline bounds.
+	var createItemTags map[string]string
 	for _, st := range steps {
 		if err := e.appendStepAndStackLocked(headChunk, &hdr, st.id, st.raw, hint); err != nil {
 			cleanupOnErr()
 			return statev2.State{}, err
 		}
+		if tag := itemTags[st.id]; tag != "" {
+			if createItemTags == nil {
+				createItemTags = make(map[string]string)
+			}
+			createItemTags[st.id] = tag
+		}
+	}
+	if len(createItemTags) > 0 {
+		ist := newStoredMailboxState()
+		ist.ItemTags = createItemTags
+		ih, err := e.stageMailboxLocked(ist, hint)
+		if err != nil {
+			cleanupOnErr()
+			return statev2.State{}, err
+		}
+		hdr.InboxHandle = ih
 	}
 
 	hdr.encode(headChunk)
@@ -2171,7 +2187,7 @@ func (e *Engine) Create(ctx context.Context, s statev2.CreateState, keys statest
 			if len(steps) > 0 {
 				walSteps = make([]walCreateStep, len(steps))
 				for i, st := range steps {
-					walSteps[i] = walCreateStep{ID: st.id, Raw: st.raw}
+					walSteps[i] = walCreateStep{ID: st.id, Raw: st.raw, Tag: itemTags[st.id]}
 				}
 			}
 			payload, encErr := encodeWALCreateRun(nowMS, id, &hdr, metaAux, walEvents, encodedStepInputs, walSteps, newGen)
@@ -3128,7 +3144,7 @@ func (e *Engine) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta
 
 // --- Steps & Pending ---
 
-func (e *Engine) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64) (bool, error) {
+func (e *Engine) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, itemTag string) (bool, error) {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
 		e.inFlightMutations.Add(1)
@@ -3145,10 +3161,10 @@ func (e *Engine) SaveStep(ctx context.Context, id statev2.ID, stepID string, dat
 	if rc == nil && e.fenced.Load() {
 		return false, ErrFenced
 	}
-	return e.saveStepLocked(ctx, id, stepID, data, metaSizeDelta, hint)
+	return e.saveStepLocked(ctx, id, stepID, data, metaSizeDelta, itemTag, hint)
 }
 
-func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, hint uint32) (bool, error) {
+func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, itemTag string, hint uint32) (bool, error) {
 	rc := e.getReplayCtx(ctx)
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
@@ -3289,6 +3305,27 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 			return false, err
 		}
 
+		// If this item carries an opaque mailbox tag, stage the updated mailbox
+		// state blob BEFORE WAL/step mutation so OOM or WAL failure rolls back cleanly.
+		var (
+			newInboxH  SlabHandle
+			updateTags bool
+		)
+		if itemTag != "" {
+			ist, tagErr := e.loadMailboxLocked(&hdr, hint)
+			if tagErr != nil {
+				sp.mu.Unlock()
+				return false, tagErr
+			}
+			ist.ItemTags[stepID] = itemTag
+			newInboxH, tagErr = e.stageMailboxLocked(ist, hint)
+			if tagErr != nil {
+				sp.mu.Unlock()
+				return false, tagErr
+			}
+			updateTags = true
+		}
+
 		var (
 			walLSN uint64
 			walSA  stagedWAL
@@ -3298,18 +3335,27 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 			// phantom WAL record, and WAL failure rolls back DRAM cleanly.
 			staged, err := e.stageStepAndStackLocked(headChunk, &hdr, stepID, data, hint)
 			if err != nil {
+				if updateTags {
+					freeChunkChain(e.alloc, newInboxH, hint)
+				}
 				sp.mu.Unlock()
 				return false, err
 			}
-			payload, encErr := encodeWALSaveStep(nowMS, id, stepID, data, metaSizeDelta)
+			payload, encErr := encodeWALSaveStep(nowMS, id, stepID, data, metaSizeDelta, itemTag)
 			if encErr != nil {
 				staged.rollback(e.alloc, &hdr, hint)
+				if updateTags {
+					freeChunkChain(e.alloc, newInboxH, hint)
+				}
 				sp.mu.Unlock()
 				return false, encErr
 			}
 			walSA, err = e.stageWAL(rc, id.RunID, wal.RecSaveStep, payload)
 			if err != nil {
 				staged.rollback(e.alloc, &hdr, hint)
+				if updateTags {
+					freeChunkChain(e.alloc, newInboxH, hint)
+				}
 				sp.mu.Unlock()
 				return false, err
 			}
@@ -3317,10 +3363,16 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 			staged.commit(e.alloc, hint)
 		} else {
 			if rc == nil && e.fenced.Load() {
+				if updateTags {
+					freeChunkChain(e.alloc, newInboxH, hint)
+				}
 				sp.mu.Unlock()
 				return false, ErrFenced
 			}
 			if err := e.appendStepAndStackLocked(headChunk, &hdr, stepID, data, hint); err != nil {
+				if updateTags {
+					freeChunkChain(e.alloc, newInboxH, hint)
+				}
 				sp.mu.Unlock()
 				return false, err
 			}
@@ -3329,6 +3381,10 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 			}
 		}
 
+		if updateTags {
+			freeChunkChain(e.alloc, hdr.InboxHandle, hint)
+			hdr.InboxHandle = newInboxH
+		}
 		prepPend.commit(e.alloc, headChunk, &hdr, hint)
 
 		hdr.StateSize = uint32(nextStateSize)
@@ -3342,6 +3398,9 @@ func (e *Engine) saveStepLocked(ctx context.Context, id statev2.ID, stepID strin
 		ent.StepCount = satUint16(hdr.StepCount)
 		ent.MetadataSize = clampUint32Cache(hdr.MetadataSize)
 		ent.PendingCount = satUint8(uint32(hdr.PendingCount))
+		if updateTags {
+			ent.Flags = indexFlagsFromHeader(&hdr)
+		}
 		bumpGeneration(ent)
 		ent.LastTouchSec = nowSec
 		if walLSN > 0 {
@@ -3471,8 +3530,15 @@ func (e *Engine) SavePending(ctx context.Context, id statev2.ID, pending []strin
 // When overwriting a live record whose local TTL keys changed, prior owned keys
 // are preserved in MetaAux.PrevLocalKeys / PrevGlobalKeys so both live dedup
 // and subsequent Delete tombstoning work.
-func (e *Engine) Migrate(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys) error {
-	return e.migrateInternal(ctx, s, keys, migrateIdem{})
+func (e *Engine) Migrate(
+	ctx context.Context,
+	s statev2.MigrateState,
+	keys statestore.RecordKeys,
+	subRecords []statestore.SubRecord,
+	mailboxWaits statestore.MailboxWaitSet,
+	itemTags map[string]string,
+) error {
+	return e.migrateInternal(ctx, s, keys, subRecords, mailboxWaits, itemTags, migrateIdem{})
 }
 
 // migrateIdem lists the opaque keys that the local TTL key table maps to a
@@ -3627,7 +3693,15 @@ func (e *Engine) migrateIdemLocked(runID ulid.ULID, info runIdemInfo, newLocalKe
 
 // migrateInternal replaces a record's state. During WAL replay, idem comes from
 // RecMigrateRun; otherwise Migrate reads it from the local key table.
-func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys, idem migrateIdem) error {
+func (e *Engine) migrateInternal(
+	ctx context.Context,
+	s statev2.MigrateState,
+	keys statestore.RecordKeys,
+	subRecords []statestore.SubRecord,
+	mailboxWaits statestore.MailboxWaitSet,
+	itemTags map[string]string,
+	idem migrateIdem,
+) error {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
 		e.inFlightMutations.Add(1)
@@ -3967,17 +4041,12 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, ke
 					if err != nil {
 						return abortBuild(err)
 					}
-					var sFlags uint32
-					if maybeInboxPayload(raw) {
-						sFlags |= stepDirFlagMaybeInbox
-					}
 					if _, err := stepDirInsertInto(e.alloc, hdr.StepDirHandle, hdr.StepDirCap, stepDirEntry{
 						Hash:       stepIDHash(sid),
 						Handle:     sh,
 						Offset:     off,
 						FrameLen:   fLen,
 						StackIndex: uint32(stackIdx),
-						Flags:      sFlags,
 					}, hint); err != nil {
 						return abortBuild(err)
 					}
@@ -3998,17 +4067,12 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, ke
 						if err != nil {
 							return abortBuild(err)
 						}
-						var sFlags uint32
-						if maybeInboxPayload(raw) {
-							sFlags |= stepDirFlagMaybeInbox
-						}
 						if _, err := stepDirInsertInto(e.alloc, hdr.StepDirHandle, hdr.StepDirCap, stepDirEntry{
 							Hash:       stepIDHash(sid),
 							Handle:     sh,
 							Offset:     off,
 							FrameLen:   fLen,
 							StackIndex: math.MaxUint32,
-							Flags:      sFlags,
 						}, hint); err != nil {
 							return abortBuild(err)
 						}
@@ -4038,65 +4102,58 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, ke
 			}
 		}
 
-		if len(s.Defers) > 0 {
-			keys := make([]string, 0, len(s.Defers))
-			for k := range s.Defers {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			stored := make([]storedDefer, 0, len(keys))
+		if len(subRecords) > 0 {
+			sortedSubs := make([]statestore.SubRecord, len(subRecords))
+			copy(sortedSubs, subRecords)
+			sort.Slice(sortedSubs, func(i, j int) bool { return sortedSubs[i].Key < sortedSubs[j].Key })
+			stored := make([]storedSubRecord, 0, len(sortedSubs))
 			var agg uint64
-			for _, k := range keys {
-				d := s.Defers[k]
-				var inH SlabHandle
-				if len(d.Input) > 0 {
+			for _, sr := range sortedSubs {
+				var pH SlabHandle
+				if len(sr.Payload) > 0 {
 					var err error
-					inH, err = writeBlobChain(e.alloc, d.Input, hint)
+					pH, err = writeBlobChain(e.alloc, sr.Payload, hint)
 					if err != nil {
 						for _, prev := range stored {
-							freeChunkChain(e.alloc, prev.InputHandle, hint)
+							freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 						}
 						return abortBuild(err)
 					}
 				}
-				agg += uint64(len(d.Input))
+				agg += uint64(len(sr.Payload))
 				if agg > math.MaxUint32 {
-					freeChunkChain(e.alloc, inH, hint)
+					freeChunkChain(e.alloc, pH, hint)
 					for _, prev := range stored {
-						freeChunkChain(e.alloc, prev.InputHandle, hint)
+						freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 					}
 					return abortBuild(ErrChunkTooLarge)
 				}
-				var metaCopy json.RawMessage
-				hasMeta := len(d.Meta) > 0
+				var metaCopy []byte
+				hasMeta := len(sr.Meta) > 0
 				if hasMeta {
-					metaCopy = append([]byte(nil), d.Meta...)
+					metaCopy = append([]byte(nil), sr.Meta...)
 				}
-				hashedID := d.HashedID
-				if hashedID == "" {
-					hashedID = k
-				}
-				stored = append(stored, storedDefer{
-					FnSlug:         d.FnSlug,
-					HashedID:       hashedID,
-					ScheduleStatus: d.ScheduleStatus,
-					InputLen:       uint32(len(d.Input)),
-					InputHandle:    inH,
-					HasMeta:        hasMeta,
-					Meta:           metaCopy,
+				stored = append(stored, storedSubRecord{
+					Label:         sr.Label,
+					Key:           sr.Key,
+					Status:        sr.Status,
+					PayloadLen:    uint32(len(sr.Payload)),
+					PayloadHandle: pH,
+					HasMeta:       hasMeta,
+					Meta:          metaCopy,
 				})
 			}
-			encDefers, err := encodeStoredDefers(stored)
+			encSubs, err := encodeStoredSubRecords(stored)
 			if err != nil {
 				for _, prev := range stored {
-					freeChunkChain(e.alloc, prev.InputHandle, hint)
+					freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 				}
 				return abortBuild(err)
 			}
-			dh, err := writeBlobChain(e.alloc, encDefers, hint)
+			dh, err := writeBlobChain(e.alloc, encSubs, hint)
 			if err != nil {
 				for _, prev := range stored {
-					freeChunkChain(e.alloc, prev.InputHandle, hint)
+					freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 				}
 				return abortBuild(err)
 			}
@@ -4105,22 +4162,27 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, ke
 			hdr.DeferAggBytes = uint32(agg)
 		}
 
-		if len(s.InboxWaits.Waits) > 0 || len(s.InboxWaits.Closed) > 0 || len(s.InboxWaits.Answered) > 0 {
-			ist := newStoredInboxState()
-			for _, w := range s.InboxWaits.Waits {
-				ist.Waits[w.Inbox] = cloneInboxWait(w)
+		if len(mailboxWaits.Waits) > 0 || len(mailboxWaits.Closed) > 0 || len(mailboxWaits.Answered) > 0 || len(itemTags) > 0 {
+			ist := newStoredMailboxState()
+			for _, w := range mailboxWaits.Waits {
+				ist.Waits[w.Mailbox] = cloneMailboxWait(w)
 			}
-			for _, inbox := range s.InboxWaits.Closed {
-				ist.Closed[inbox] = "1"
+			for _, mb := range mailboxWaits.Closed {
+				ist.Closed[mb] = "1"
 			}
-			for _, a := range s.InboxWaits.Answered {
-				ist.Answered[inboxAnswerKey(a.Inbox, a.WaitID)] = a
+			for _, a := range mailboxWaits.Answered {
+				ist.Answered[mailboxAnswerKey(a.Mailbox, a.WaitID)] = a
 			}
-			encInbox, err := encodeInboxState(ist)
+			for k, v := range itemTags {
+				if v != "" {
+					ist.ItemTags[k] = v
+				}
+			}
+			encMailbox, err := encodeMailboxState(ist)
 			if err != nil {
 				return abortBuild(err)
 			}
-			ih, err := writeBlobChain(e.alloc, encInbox, hint)
+			ih, err := writeBlobChain(e.alloc, encMailbox, hint)
 			if err != nil {
 				return abortBuild(err)
 			}
@@ -4175,7 +4237,7 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, ke
 				if rc != nil {
 					walLSN = rc.lsn
 				} else {
-					payload, encErr := encodeWALMigrateRun(nowMS, s, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
+					payload, encErr := encodeWALMigrateRun(nowMS, s, subRecords, mailboxWaits, itemTags, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
 					if encErr != nil {
 						sp.mu.Unlock()
 						return abortBuild(encErr)
@@ -4252,7 +4314,7 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, ke
 				if rc != nil {
 					walLSN = rc.lsn
 				} else {
-					payload, encErr := encodeWALMigrateRun(nowMS, s, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
+					payload, encErr := encodeWALMigrateRun(nowMS, s, subRecords, mailboxWaits, itemTags, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
 					if encErr != nil {
 						sp.entries[newSlot] = RunIndexEntry{NextSlot: sp.freeHead}
 						sp.freeHead = newSlot
@@ -4965,12 +5027,12 @@ func (e *Engine) loadStateWithCommitWaitUnlocked(ctx context.Context, runID ulid
 	}
 }
 
-// --- Defers ---
-// SaveDefer, SetDeferStatus, and SaveRejectedDefer intentionally return
+// --- Sub-records ---
+// PutSubRecord and SetSubRecordStatus intentionally return
 // statestore.ErrNotFound on missing/deleted runs rather than materializing
-// orphan keys as legacy multi-key Redis does.
+// orphan keys.
 
-func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, limits statestore.SubRecordLimits) error {
+func (e *Engine) PutSubRecord(ctx context.Context, id statev2.ID, req statestore.PutSubRecordReq) error {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -4985,13 +5047,14 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
+	rec := req.Record
 	var (
 		sp        *indexSprig
 		slot      uint32
 		ent       *RunIndexEntry
 		headChunk []byte
 		hdr       hotRunHeader
-		defers    []storedDefer
+		subs      []storedSubRecord
 	)
 	for {
 		var (
@@ -5012,14 +5075,14 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 			return err
 		}
 
-		defers = nil
+		subs = nil
 		if hdr.DefersHandle != InvalidHandle {
 			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
 			if err != nil {
 				sp.mu.Unlock()
 				return err
 			}
-			defers, err = decodeStoredDefers(buf)
+			subs, err = decodeStoredSubRecords(buf)
 			if err != nil {
 				sp.mu.Unlock()
 				return err
@@ -5028,10 +5091,10 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 
 		// Dup check FIRST (before count or aggregate caps). Wait for any
 		// uncommitted mutation on this slot so retries cannot observe or
-		// return success for an uncommitted or fenced defer/sentinel.
+		// return success for an uncommitted or fenced sub-record/sentinel.
 		dupFound := false
-		for i := range defers {
-			if defers[i].HashedID == d.HashedID {
+		for i := range subs {
+			if subs[i].Key == rec.Key {
 				dupFound = true
 				break
 			}
@@ -5045,7 +5108,7 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 			sp.mu.Unlock()
 			return nil
 		}
-		if limits.MaxCount > 0 && len(defers) >= limits.MaxCount {
+		if req.MaxCount > 0 && len(subs) >= req.MaxCount {
 			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
 				return wErr
 			} else if waited {
@@ -5058,14 +5121,18 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 	}
 	var err error
 
-	if len(d.Input) > 0 && limits.MaxAggBytes > 0 && int64(hdr.DeferAggBytes)+int64(len(d.Input)) > limits.MaxAggBytes {
-		// Persist a Rejected sentinel consuming 1 count slot, 0 input bytes, nil Meta.
-		defers = append(defers, storedDefer{
-			FnSlug:         d.FnSlug,
-			HashedID:       d.HashedID,
-			ScheduleStatus: enums.DeferStatusRejected,
+	if len(rec.Payload) > 0 && req.MaxAggPayload > 0 && int64(hdr.DeferAggBytes)+int64(len(rec.Payload)) > req.MaxAggPayload {
+		if !req.RejectOnOverflow {
+			sp.mu.Unlock()
+			return statestore.ErrAggregateExceeded
+		}
+		// Persist an overflow sentinel consuming 1 count slot, 0 payload bytes, nil Meta.
+		subs = append(subs, storedSubRecord{
+			Label:  rec.Label,
+			Key:    rec.Key,
+			Status: req.OverflowStatus,
 		})
-		enc, err := encodeStoredDefers(defers)
+		enc, err := encodeStoredSubRecords(subs)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
@@ -5083,7 +5150,7 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 			if rc != nil {
 				walLSN = rc.lsn
 			} else {
-				payload, encErr := encodeWALSaveDefer(nowMS, id, d, limits)
+				payload, encErr := encodeWALPutSubRecord(nowMS, id, req)
 				if encErr != nil {
 					freeChunkChain(e.alloc, newH, hint)
 					sp.mu.Unlock()
@@ -5104,7 +5171,7 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 		}
 		freeChunkChain(e.alloc, hdr.DefersHandle, hint)
 		hdr.DefersHandle = newH
-		hdr.DeferCount = uint16(len(defers))
+		hdr.DeferCount = uint16(len(subs))
 		hdr.encode(headChunk)
 		ent.DeferCount = satUint8(uint32(hdr.DeferCount))
 		ent.Flags = indexFlagsFromHeader(&hdr)
@@ -5121,37 +5188,37 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 		return statestore.ErrAggregateExceeded
 	}
 
-	var inH SlabHandle
-	if len(d.Input) > 0 {
-		inH, err = writeBlobChain(e.alloc, d.Input, hint)
+	var pH SlabHandle
+	if len(rec.Payload) > 0 {
+		pH, err = writeBlobChain(e.alloc, rec.Payload, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
 	}
-	var metaCopy json.RawMessage
-	hasMeta := len(d.Meta) > 0
+	var metaCopy []byte
+	hasMeta := len(rec.Meta) > 0
 	if hasMeta {
-		metaCopy = append([]byte(nil), d.Meta...)
+		metaCopy = append([]byte(nil), rec.Meta...)
 	}
-	defers = append(defers, storedDefer{
-		FnSlug:         d.FnSlug,
-		HashedID:       d.HashedID,
-		ScheduleStatus: d.ScheduleStatus,
-		InputLen:       uint32(len(d.Input)),
-		InputHandle:    inH,
-		HasMeta:        hasMeta,
-		Meta:           metaCopy,
+	subs = append(subs, storedSubRecord{
+		Label:         rec.Label,
+		Key:           rec.Key,
+		Status:        rec.Status,
+		PayloadLen:    uint32(len(rec.Payload)),
+		PayloadHandle: pH,
+		HasMeta:       hasMeta,
+		Meta:          metaCopy,
 	})
-	enc, err := encodeStoredDefers(defers)
+	enc, err := encodeStoredSubRecords(subs)
 	if err != nil {
-		freeChunkChain(e.alloc, inH, hint)
+		freeChunkChain(e.alloc, pH, hint)
 		sp.mu.Unlock()
 		return err
 	}
 	newH, err := writeBlobChain(e.alloc, enc, hint)
 	if err != nil {
-		freeChunkChain(e.alloc, inH, hint)
+		freeChunkChain(e.alloc, pH, hint)
 		sp.mu.Unlock()
 		return err
 	}
@@ -5164,17 +5231,17 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 		if rc != nil {
 			walLSN = rc.lsn
 		} else {
-			payload, encErr := encodeWALSaveDefer(nowMS, id, d, limits)
+			payload, encErr := encodeWALPutSubRecord(nowMS, id, req)
 			if encErr != nil {
 				freeChunkChain(e.alloc, newH, hint)
-				freeChunkChain(e.alloc, inH, hint)
+				freeChunkChain(e.alloc, pH, hint)
 				sp.mu.Unlock()
 				return encErr
 			}
 			walSA, err = e.stageWAL(rc, id.RunID, wal.RecDeferOp, payload)
 			if err != nil {
 				freeChunkChain(e.alloc, newH, hint)
-				freeChunkChain(e.alloc, inH, hint)
+				freeChunkChain(e.alloc, pH, hint)
 				sp.mu.Unlock()
 				return err
 			}
@@ -5182,16 +5249,16 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 		}
 	} else if rc == nil && e.fenced.Load() {
 		freeChunkChain(e.alloc, newH, hint)
-		freeChunkChain(e.alloc, inH, hint)
+		freeChunkChain(e.alloc, pH, hint)
 		sp.mu.Unlock()
 		return ErrFenced
 	}
 
 	freeChunkChain(e.alloc, hdr.DefersHandle, hint)
 	hdr.DefersHandle = newH
-	hdr.DeferCount = uint16(len(defers))
-	if len(d.Input) > 0 {
-		hdr.DeferAggBytes += uint32(len(d.Input))
+	hdr.DeferCount = uint16(len(subs))
+	if len(rec.Payload) > 0 {
+		hdr.DeferAggBytes += uint32(len(rec.Payload))
 	}
 	hdr.encode(headChunk)
 
@@ -5207,7 +5274,7 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, 
 	return e.finishWAL(ctx, rc, walSA)
 }
 
-func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID string, status enums.DeferStatus) error {
+func (e *Engine) SetSubRecordStatus(ctx context.Context, id statev2.ID, key string, status uint8, dropPayload bool) error {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -5236,14 +5303,14 @@ func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 		return err
 	}
 
-	var defers []storedDefer
+	var subs []storedSubRecord
 	if hdr.DefersHandle != InvalidHandle {
 		buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
-		defers, err = decodeStoredDefers(buf)
+		subs, err = decodeStoredSubRecords(buf)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
@@ -5251,30 +5318,30 @@ func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 	}
 
 	foundIdx := -1
-	for i := range defers {
-		if defers[i].HashedID == hashedID {
+	for i := range subs {
+		if subs[i].Key == key {
 			foundIdx = i
 			break
 		}
 	}
 	if foundIdx < 0 {
 		sp.mu.Unlock()
-		return fmt.Errorf("%w for hashedID %q", statestore.ErrSubRecordNotFound, hashedID)
+		return fmt.Errorf("%w for key %q", statestore.ErrSubRecordNotFound, key)
 	}
 
-	d := &defers[foundIdx]
-	d.ScheduleStatus = status
+	sr := &subs[foundIdx]
+	sr.Status = status
 
-	var freedInput SlabHandle
-	var freedInputLen uint32
-	if status == enums.DeferStatusAborted {
-		freedInputLen = d.InputLen
-		freedInput = d.InputHandle
-		d.InputHandle = InvalidHandle
-		d.InputLen = 0
+	var freedPayload SlabHandle
+	var freedPayloadLen uint32
+	if dropPayload {
+		freedPayloadLen = sr.PayloadLen
+		freedPayload = sr.PayloadHandle
+		sr.PayloadHandle = InvalidHandle
+		sr.PayloadLen = 0
 	}
 
-	enc, err := encodeStoredDefers(defers)
+	enc, err := encodeStoredSubRecords(subs)
 	if err != nil {
 		sp.mu.Unlock()
 		return err
@@ -5293,7 +5360,7 @@ func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 		if rc != nil {
 			walLSN = rc.lsn
 		} else {
-			payload, encErr := encodeWALSetDeferStatus(nowMS, id, hashedID, status)
+			payload, encErr := encodeWALSetSubRecordStatus(nowMS, id, key, status, dropPayload)
 			if encErr != nil {
 				freeChunkChain(e.alloc, newH, hint)
 				sp.mu.Unlock()
@@ -5314,10 +5381,10 @@ func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 	}
 
 	freeChunkChain(e.alloc, hdr.DefersHandle, hint)
-	freeChunkChain(e.alloc, freedInput, hint)
-	if freedInputLen > 0 {
-		if hdr.DeferAggBytes >= freedInputLen {
-			hdr.DeferAggBytes -= freedInputLen
+	freeChunkChain(e.alloc, freedPayload, hint)
+	if freedPayloadLen > 0 {
+		if hdr.DeferAggBytes >= freedPayloadLen {
+			hdr.DeferAggBytes -= freedPayloadLen
 		} else {
 			hdr.DeferAggBytes = 0
 		}
@@ -5335,151 +5402,7 @@ func (e *Engine) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 	return e.finishWAL(ctx, rc, walSA)
 }
 
-func (e *Engine) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string, limits statestore.SubRecordLimits) error {
-	rc := e.getReplayCtx(ctx)
-	hint := uint32(e.index.SprigFor(id.RunID))
-	if rc == nil || !rc.holdLifecycle {
-		e.lifecycleMu.RLock(hint)
-		defer e.lifecycleMu.RUnlock(hint)
-	}
-	if e.closed.Load() {
-		return ErrEngineClosed
-	}
-	if rc == nil && e.fenced.Load() {
-		return ErrFenced
-	}
-	nowMS := e.nowMSFor(rc)
-	nowSec := uint32(max(nowMS/1000, 0))
-	var (
-		sp        *indexSprig
-		slot      uint32
-		ent       *RunIndexEntry
-		headChunk []byte
-		hdr       hotRunHeader
-		defers    []storedDefer
-	)
-	for {
-		var (
-			foundLive bool
-			err       error
-		)
-		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id.RunID, hint)
-		if err != nil {
-			return err
-		}
-		if !foundLive {
-			return statestore.ErrNotFound
-		}
-
-		hdr, err = decodeHotRunHeader(headChunk)
-		if err != nil {
-			sp.mu.Unlock()
-			return err
-		}
-
-		defers = nil
-		if hdr.DefersHandle != InvalidHandle {
-			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
-			defers, err = decodeStoredDefers(buf)
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
-		}
-		dupFound := false
-		for i := range defers {
-			if defers[i].HashedID == hashedID {
-				dupFound = true
-				break
-			}
-		}
-		if dupFound {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
-			sp.mu.Unlock()
-			return nil
-		}
-		if limits.MaxCount > 0 && len(defers) >= limits.MaxCount {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
-			sp.mu.Unlock()
-			return statestore.ErrLimitExceeded
-		}
-		break
-	}
-	var err error
-	defers = append(defers, storedDefer{
-		FnSlug:         fnSlug,
-		HashedID:       hashedID,
-		ScheduleStatus: enums.DeferStatusRejected,
-	})
-	enc, err := encodeStoredDefers(defers)
-	if err != nil {
-		sp.mu.Unlock()
-		return err
-	}
-	newH, err := writeBlobChain(e.alloc, enc, hint)
-	if err != nil {
-		sp.mu.Unlock()
-		return err
-	}
-
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.wal != nil || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			payload, encErr := encodeWALSaveRejectedDefer(nowMS, id, fnSlug, hashedID, limits)
-			if encErr != nil {
-				freeChunkChain(e.alloc, newH, hint)
-				sp.mu.Unlock()
-				return encErr
-			}
-			walSA, err = e.stageWAL(rc, id.RunID, wal.RecDeferOp, payload)
-			if err != nil {
-				freeChunkChain(e.alloc, newH, hint)
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
-	} else if rc == nil && e.fenced.Load() {
-		freeChunkChain(e.alloc, newH, hint)
-		sp.mu.Unlock()
-		return ErrFenced
-	}
-
-	freeChunkChain(e.alloc, hdr.DefersHandle, hint)
-	hdr.DefersHandle = newH
-	hdr.DeferCount = uint16(len(defers))
-	hdr.encode(headChunk)
-
-	ent.DeferCount = satUint8(uint32(hdr.DeferCount))
-	ent.Flags = indexFlagsFromHeader(&hdr)
-	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
-	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
-	}
-	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
-}
-
-func (e *Engine) LoadDefers(ctx context.Context, id statev2.ID) (map[string]statev2.Defer, error) {
+func (e *Engine) LoadSubRecords(ctx context.Context, id statev2.ID) (map[string]statestore.SubRecord, error) {
 	hint := uint32(e.index.SprigFor(id.RunID))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
@@ -5499,16 +5422,16 @@ func (e *Engine) LoadDefers(ctx context.Context, id statev2.ID) (map[string]stat
 		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
-			return make(map[string]statev2.Defer), nil
+			return make(map[string]statestore.SubRecord), nil
 		}
 		if ent.TierState == TierCold {
 			if ent.DeferCount == 0 {
 				sp.mu.RUnlock()
-				return make(map[string]statev2.Defer), nil
+				return make(map[string]statestore.SubRecord), nil
 			}
 			coldLoc := cold.ColdLoc(ent.ColdLoc)
 			sp.mu.RUnlock()
-			res, err := e.loadColdDefers(coldLoc)
+			res, err := e.loadColdSubRecords(coldLoc)
 			if errors.Is(err, cold.ErrInvalidColdLoc) {
 				continue
 			}
@@ -5524,7 +5447,7 @@ func (e *Engine) LoadDefers(ctx context.Context, id statev2.ID) (map[string]stat
 			sp.mu.RUnlock()
 			return nil, err
 		}
-		out := make(map[string]statev2.Defer)
+		out := make(map[string]statestore.SubRecord)
 		if hdr.DefersHandle == InvalidHandle {
 			sp.mu.RUnlock()
 			return out, nil
@@ -5534,33 +5457,33 @@ func (e *Engine) LoadDefers(ctx context.Context, id statev2.ID) (map[string]stat
 			sp.mu.RUnlock()
 			return nil, err
 		}
-		defers, err := decodeStoredDefers(buf)
+		subs, err := decodeStoredSubRecords(buf)
 		if err != nil {
 			sp.mu.RUnlock()
 			return nil, err
 		}
-		for _, sd := range defers {
-			var input json.RawMessage
-			if sd.InputHandle != InvalidHandle {
-				inBytes, err := readBlobChain(e.alloc, sd.InputHandle, hint)
+		for _, sr := range subs {
+			var payload []byte
+			if sr.PayloadHandle != InvalidHandle {
+				inBytes, err := readBlobChain(e.alloc, sr.PayloadHandle, hint)
 				if err != nil {
 					sp.mu.RUnlock()
 					return nil, err
 				}
 				if len(inBytes) > 0 {
-					input = inBytes
+					payload = inBytes
 				}
 			}
-			var meta json.RawMessage
-			if sd.HasMeta && len(sd.Meta) > 0 {
-				meta = append([]byte(nil), sd.Meta...)
+			var meta []byte
+			if sr.HasMeta && len(sr.Meta) > 0 {
+				meta = append([]byte(nil), sr.Meta...)
 			}
-			out[sd.HashedID] = statev2.Defer{
-				FnSlug:         sd.FnSlug,
-				HashedID:       sd.HashedID,
-				ScheduleStatus: sd.ScheduleStatus,
-				Input:          input,
-				Meta:           meta,
+			out[sr.Key] = statestore.SubRecord{
+				Key:     sr.Key,
+				Label:   sr.Label,
+				Status:  sr.Status,
+				Meta:    meta,
+				Payload: payload,
 			}
 		}
 		sp.mu.RUnlock()
@@ -5568,7 +5491,7 @@ func (e *Engine) LoadDefers(ctx context.Context, id statev2.ID) (map[string]stat
 	}
 }
 
-func (e *Engine) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]statev2.DeferMeta, error) {
+func (e *Engine) LoadSubRecordsMeta(ctx context.Context, id statev2.ID) (map[string]statestore.SubRecordMeta, error) {
 	hint := uint32(e.index.SprigFor(id.RunID))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
@@ -5588,16 +5511,16 @@ func (e *Engine) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]
 		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
-			return make(map[string]statev2.DeferMeta), nil
+			return make(map[string]statestore.SubRecordMeta), nil
 		}
 		if ent.TierState == TierCold {
 			if ent.DeferCount == 0 {
 				sp.mu.RUnlock()
-				return make(map[string]statev2.DeferMeta), nil
+				return make(map[string]statestore.SubRecordMeta), nil
 			}
 			coldLoc := cold.ColdLoc(ent.ColdLoc)
 			sp.mu.RUnlock()
-			res, err := e.loadColdDefersMeta(coldLoc)
+			res, err := e.loadColdSubRecordsMeta(coldLoc)
 			if errors.Is(err, cold.ErrInvalidColdLoc) {
 				continue
 			}
@@ -5613,7 +5536,7 @@ func (e *Engine) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]
 			sp.mu.RUnlock()
 			return nil, err
 		}
-		out := make(map[string]statev2.DeferMeta)
+		out := make(map[string]statestore.SubRecordMeta)
 		if hdr.DefersHandle == InvalidHandle {
 			sp.mu.RUnlock()
 			return out, nil
@@ -5623,21 +5546,22 @@ func (e *Engine) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]
 			sp.mu.RUnlock()
 			return nil, err
 		}
-		defers, err := decodeStoredDefers(buf)
+		subs, err := decodeStoredSubRecords(buf)
 		if err != nil {
 			sp.mu.RUnlock()
 			return nil, err
 		}
-		for _, sd := range defers {
-			var meta json.RawMessage
-			if sd.HasMeta && len(sd.Meta) > 0 {
-				meta = append([]byte(nil), sd.Meta...)
+		for _, sr := range subs {
+			var meta []byte
+			if sr.HasMeta && len(sr.Meta) > 0 {
+				meta = append([]byte(nil), sr.Meta...)
 			}
-			out[sd.HashedID] = statev2.DeferMeta{
-				FnSlug:         sd.FnSlug,
-				HashedID:       sd.HashedID,
-				ScheduleStatus: sd.ScheduleStatus,
-				Meta:           meta,
+			out[sr.Key] = statestore.SubRecordMeta{
+				Key:     sr.Key,
+				Label:   sr.Label,
+				Status:  sr.Status,
+				HasMeta: sr.HasMeta && len(meta) > 0,
+				Meta:    meta,
 			}
 		}
 		sp.mu.RUnlock()
@@ -5645,10 +5569,10 @@ func (e *Engine) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]
 	}
 }
 
-// --- Inbox ---
-// SaveInboxMessage, RecordInboxWait, and CloseInbox intentionally return
-// statestore.ErrNotFound on missing/deleted runs rather than materializing
-// orphan inbox keys as legacy multi-key Redis does.
+// --- Mailbox ---
+// SaveMailboxItem, RecordMailboxWait, and CloseMailbox intentionally return
+// statestore.ErrNotFound on missing/deleted records rather than materializing
+// orphan keys.
 
 func coldBaseLookupStep(coldBase *cold.ColdRunData, stepID string) ([]byte, bool) {
 	if coldBase == nil {
@@ -5662,7 +5586,7 @@ func coldBaseLookupStep(coldBase *cold.ColdRunData, stepID string) ([]byte, bool
 	return nil, false
 }
 
-func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev2.InboxMessage) (*statev2.InboxWake, error) {
+func (e *Engine) SaveMailboxItem(ctx context.Context, id statev2.ID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -5713,12 +5637,12 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 			return nil, err
 		}
 
-		ist, err := e.loadInboxLocked(&hdr, hint)
+		ist, err := e.loadMailboxLocked(&hdr, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, err
 		}
-		if _, isClosed := ist.Closed[msg.Inbox]; isClosed {
+		if _, isClosed := ist.Closed[req.Mailbox]; isClosed {
 			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
 				return nil, wErr
 			} else if waited {
@@ -5729,20 +5653,22 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 		}
 
 		var (
-			stagedMsg *stagedStepAppend
-			stagedCut *stagedStepAppend
-			addedMsg  bool
-			msgLen    uint32
-			cutLen    uint32
-			addedCut  bool
+			stagedMsg   *stagedStepAppend
+			stagedCut   *stagedStepAppend
+			newInboxH   SlabHandle
+			updateInbox bool
+			addedMsg    bool
+			msgLen      uint32
+			cutLen      uint32
+			addedCut    bool
 		)
-		existingData, exists, err := e.lookupStepDataLocked(headChunk, &hdr, msg.StepID, hint)
+		existingData, exists, err := e.lookupStepDataLocked(headChunk, &hdr, req.ItemID, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, err
 		}
 		if !exists && coldBase != nil {
-			existingData, exists = coldBaseLookupStep(coldBase, msg.StepID)
+			existingData, exists = coldBaseLookupStep(coldBase, req.ItemID)
 		}
 		if exists {
 			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
@@ -5750,31 +5676,43 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 			} else if waited {
 				continue
 			}
-			if !bytes.Equal(existingData, msg.Value) {
+			if !bytes.Equal(existingData, req.Value) {
 				sp.mu.Unlock()
 				return nil, statestore.ErrDuplicateItem
 			}
 			// Idempotent: write nothing, still evaluate wait below.
 		} else {
-			if msg.MaxSteps > 0 && int(hdr.StepCount) >= msg.MaxSteps {
+			if req.MaxItems > 0 && int(hdr.StepCount) >= req.MaxItems {
 				sp.mu.Unlock()
 				return nil, statestore.ErrLimitExceeded
 			}
-			if msg.MaxStateSize > 0 && int(hdr.StateSize)+len(msg.Value) > msg.MaxStateSize {
+			if req.MaxStateSize > 0 && int(hdr.StateSize)+len(req.Value) > req.MaxStateSize {
 				sp.mu.Unlock()
 				return nil, statestore.ErrAggregateExceeded
 			}
-			if uint64(hdr.StateSize)+uint64(len(msg.Value)) > math.MaxUint32 {
+			if uint64(hdr.StateSize)+uint64(len(req.Value)) > math.MaxUint32 {
 				sp.mu.Unlock()
 				return nil, ErrChunkTooLarge
 			}
-			stagedMsg, err = e.stageStepAndStackLocked(headChunk, &hdr, msg.StepID, msg.Value, hint)
+			if req.ItemTag != "" {
+				ist.ItemTags[req.ItemID] = req.ItemTag
+				newInboxH, err = e.stageMailboxLocked(ist, hint)
+				if err != nil {
+					sp.mu.Unlock()
+					return nil, err
+				}
+				updateInbox = true
+			}
+			stagedMsg, err = e.stageStepAndStackLocked(headChunk, &hdr, req.ItemID, req.Value, hint)
 			if err != nil {
+				if updateInbox {
+					freeChunkChain(e.alloc, newInboxH, hint)
+				}
 				sp.mu.Unlock()
 				return nil, err
 			}
 			addedMsg = true
-			msgLen = uint32(len(msg.Value))
+			msgLen = uint32(len(req.Value))
 			hdr.StepCount++
 			hdr.StateSize += msgLen
 		}
@@ -5794,6 +5732,11 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 				hdr.StepCount--
 				hdr.StateSize -= msgLen
 			}
+			if updateInbox {
+				freeChunkChain(e.alloc, newInboxH, hint)
+				newInboxH = InvalidHandle
+				updateInbox = false
+			}
 		}
 		commitAll := func() {
 			if stagedMsg != nil {
@@ -5804,8 +5747,14 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 				stagedCut.commit(e.alloc, hint)
 				stagedCut = nil
 			}
+			if updateInbox {
+				freeChunkChain(e.alloc, hdr.InboxHandle, hint)
+				hdr.InboxHandle = newInboxH
+				newInboxH = InvalidHandle
+				updateInbox = false
+			}
 		}
-		logInboxWAL := func() (stagedWAL, error) {
+		logMailboxWAL := func() (stagedWAL, error) {
 			if rc != nil {
 				return stagedWAL{sa: wal.StagedAppend{LSN: rc.lsn}}, nil
 			}
@@ -5815,19 +5764,19 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 				}
 				return stagedWAL{}, nil
 			}
-			payload, encErr := encodeWALSaveInboxMessage(nowMS, id, msg)
+			payload, encErr := encodeWALSaveMailboxItem(nowMS, id, req)
 			if encErr != nil {
 				return stagedWAL{}, encErr
 			}
 			return e.stageWAL(rc, id.RunID, wal.RecInboxOp, payload)
 		}
 
-		wait, hasWait := ist.Waits[msg.Inbox]
+		wait, hasWait := ist.Waits[req.Mailbox]
 		if !hasWait {
 			var walSA stagedWAL
 			if addedMsg {
 				var wErr error
-				walSA, wErr = logInboxWAL()
+				walSA, wErr = logMailboxWAL()
 				if wErr != nil {
 					rollbackAll()
 					sp.mu.Unlock()
@@ -5849,7 +5798,7 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 		}
 
 		if wait.Batch != nil {
-			cut, err := e.inboxCutWithColdBase(headChunk, &hdr, coldBase, msg.Inbox, wait.Seen, wait.Batch.Max, hint)
+			cut, err := e.mailboxCutWithColdBase(headChunk, &hdr, coldBase, ist, req.Mailbox, wait.SeenItemID, wait.Batch.Max, hint)
 			if err != nil {
 				rollbackAll()
 				sp.mu.Unlock()
@@ -5859,7 +5808,7 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 				var walSA stagedWAL
 				if addedMsg {
 					var wErr error
-					walSA, wErr = logInboxWAL()
+					walSA, wErr = logMailboxWAL()
 					if wErr != nil {
 						rollbackAll()
 						sp.mu.Unlock()
@@ -5879,23 +5828,23 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 				}
 				return nil, nil
 			}
-			cutExists, err := e.stepExistsLocked(headChunk, &hdr, wait.ID, hint)
+			cutExists, err := e.stepExistsLocked(headChunk, &hdr, wait.WaitID, hint)
 			if err != nil {
 				rollbackAll()
 				sp.mu.Unlock()
 				return nil, err
 			}
 			if !cutExists && coldBase != nil {
-				_, cutExists = coldBaseLookupStep(coldBase, wait.ID)
+				_, cutExists = coldBaseLookupStep(coldBase, wait.WaitID)
 			}
 			if !cutExists {
-				val := encodeInboxCutValue(cut)
+				val := encodeMailboxCutValue(cut)
 				if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 					rollbackAll()
 					sp.mu.Unlock()
 					return nil, ErrChunkTooLarge
 				}
-				stagedCut, err = e.stageStepAndStackLocked(headChunk, &hdr, wait.ID, val, hint)
+				stagedCut, err = e.stageStepAndStackLocked(headChunk, &hdr, wait.WaitID, val, hint)
 				if err != nil {
 					rollbackAll()
 					sp.mu.Unlock()
@@ -5908,7 +5857,7 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 			}
 		} else {
 			one := 1
-			cut, err := e.inboxCutWithColdBase(headChunk, &hdr, coldBase, msg.Inbox, wait.Seen, &one, hint)
+			cut, err := e.mailboxCutWithColdBase(headChunk, &hdr, coldBase, ist, req.Mailbox, wait.SeenItemID, &one, hint)
 			if err != nil {
 				rollbackAll()
 				sp.mu.Unlock()
@@ -5918,7 +5867,7 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 				var walSA stagedWAL
 				if addedMsg {
 					var wErr error
-					walSA, wErr = logInboxWAL()
+					walSA, wErr = logMailboxWAL()
 					if wErr != nil {
 						rollbackAll()
 						sp.mu.Unlock()
@@ -5940,13 +5889,13 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 			}
 		}
 
-		prepPend, err := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.ID)
+		prepPend, err := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.WaitID)
 		if err != nil {
 			rollbackAll()
 			sp.mu.Unlock()
 			return nil, err
 		}
-		walSA, wErr := logInboxWAL()
+		walSA, wErr := logMailboxWAL()
 		if wErr != nil {
 			rollbackAll()
 			sp.mu.Unlock()
@@ -5965,15 +5914,15 @@ func (e *Engine) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev
 		if err := e.finishWAL(ctx, rc, walSA); err != nil {
 			return nil, err
 		}
-		return &statev2.InboxWake{
-			Wait:        cloneInboxWait(wait),
-			MessageStep: msg.StepID,
-			HasPending:  hasPend,
+		return &statestore.MailboxWake{
+			Wait:       cloneMailboxWait(wait),
+			ItemID:     req.ItemID,
+			HasPending: hasPend,
 		}, nil
 	}
 }
 
-func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev2.InboxWait) (*statev2.InboxWake, error) {
+func (e *Engine) RecordMailboxWait(ctx context.Context, id statev2.ID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -6024,7 +5973,7 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 			return nil, err
 		}
 
-		ist, err := e.loadInboxLocked(&hdr, hint)
+		ist, err := e.loadMailboxLocked(&hdr, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, err
@@ -6040,15 +5989,15 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 				}
 				return stagedWAL{}, nil
 			}
-			payload, encErr := encodeWALRecordInboxWait(nowMS, id, wait)
+			payload, encErr := encodeWALRecordMailboxWait(nowMS, id, wait)
 			if encErr != nil {
 				return stagedWAL{}, encErr
 			}
 			return e.stageWAL(rc, id.RunID, wal.RecInboxOp, payload)
 		}
 
-		if _, isClosed := ist.Closed[wait.Inbox]; isClosed {
-			prepPend, pErr := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.ID)
+		if _, isClosed := ist.Closed[wait.Mailbox]; isClosed {
+			prepPend, pErr := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.WaitID)
 			if pErr != nil {
 				sp.mu.Unlock()
 				return nil, pErr
@@ -6070,71 +6019,71 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 			if err := e.finishWAL(ctx, rc, walSA); err != nil {
 				return nil, err
 			}
-			return &statev2.InboxWake{
-				Wait:       cloneInboxWait(wait),
+			return &statestore.MailboxWake{
+				Wait:       cloneMailboxWait(wait),
 				Closed:     true,
 				HasPending: hasPend,
 			}, nil
 		}
 
-		if wait.ParallelCoalesceKey != "" {
-			inPend, err := e.isPendingLocked(headChunk, &hdr, wait.ID, hint)
+		if wait.RequirePending {
+			inPend, err := e.isPendingLocked(headChunk, &hdr, wait.WaitID, hint)
 			if err != nil {
 				sp.mu.Unlock()
 				return nil, err
 			}
 			if !inPend {
 				if wait.Batch != nil {
-					saved, err := e.stepExistsLocked(headChunk, &hdr, wait.ID, hint)
+					saved, err := e.stepExistsLocked(headChunk, &hdr, wait.WaitID, hint)
 					if err != nil {
 						sp.mu.Unlock()
 						return nil, err
 					}
 					if !saved && coldBase != nil {
-						_, saved = coldBaseLookupStep(coldBase, wait.ID)
+						_, saved = coldBaseLookupStep(coldBase, wait.WaitID)
 					}
 					if saved {
 						hasPend := hdr.PendingCount > 0
 						sp.mu.Unlock()
-						return &statev2.InboxWake{
-							Wait:       cloneInboxWait(wait),
+						return &statestore.MailboxWake{
+							Wait:       cloneMailboxWait(wait),
 							HasPending: hasPend,
 						}, nil
 					}
-				} else if ans, ok := ist.Answered[inboxAnswerKey(wait.Inbox, wait.ID)]; ok {
+				} else if ans, ok := ist.Answered[mailboxAnswerKey(wait.Mailbox, wait.WaitID)]; ok {
 					hasPend := hdr.PendingCount > 0
 					sp.mu.Unlock()
-					return &statev2.InboxWake{
-						Wait:        cloneInboxWait(wait),
-						MessageStep: ans.MessageStep,
-						HasPending:  hasPend,
+					return &statestore.MailboxWake{
+						Wait:       cloneMailboxWait(wait),
+						ItemID:     ans.ItemID,
+						HasPending: hasPend,
 					}, nil
 				}
 				sp.mu.Unlock()
-				return &statev2.InboxWake{
-					Wait:  cloneInboxWait(wait),
+				return &statestore.MailboxWake{
+					Wait:  cloneMailboxWait(wait),
 					Ended: true,
 				}, nil
 			}
 		}
 
-		ist.Waits[wait.Inbox] = cloneInboxWait(wait)
+		ist.Waits[wait.Mailbox] = cloneMailboxWait(wait)
 		if wait.Batch != nil {
-			cut, err := e.inboxCutWithColdBase(headChunk, &hdr, coldBase, wait.Inbox, wait.Seen, wait.Batch.Max, hint)
+			cut, err := e.mailboxCutWithColdBase(headChunk, &hdr, coldBase, ist, wait.Mailbox, wait.SeenItemID, wait.Batch.Max, hint)
 			if err != nil {
 				sp.mu.Unlock()
 				return nil, err
 			}
 			if cut == "" && wait.Batch.Unread {
-				cut, err = e.inboxCutWithColdBase(headChunk, &hdr, coldBase, wait.Inbox, "", nil, hint)
+				cut, err = e.mailboxCutWithColdBase(headChunk, &hdr, coldBase, ist, wait.Mailbox, "", nil, hint)
 				if err != nil {
 					sp.mu.Unlock()
 					return nil, err
 				}
 			}
-			// Stage updated inbox blob BEFORE appending the batch cut step so OOM on
+			// Stage updated mailbox blob BEFORE appending the batch cut item so OOM on
 			// either allocation leaves hdr, headChunk, and existing slabs untouched.
-			newInboxH, err := e.stageInboxLocked(ist, hint)
+			newInboxH, err := e.stageMailboxLocked(ist, hint)
 			if err != nil {
 				sp.mu.Unlock()
 				return nil, err
@@ -6142,23 +6091,23 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 			if wait.Batch.Drain || wait.Batch.Unread || cut != "" {
 				var stagedCut *stagedStepAppend
 				var cutLen uint32
-				cutExists, err := e.stepExistsLocked(headChunk, &hdr, wait.ID, hint)
+				cutExists, err := e.stepExistsLocked(headChunk, &hdr, wait.WaitID, hint)
 				if err != nil {
 					freeChunkChain(e.alloc, newInboxH, hint)
 					sp.mu.Unlock()
 					return nil, err
 				}
 				if !cutExists && coldBase != nil {
-					_, cutExists = coldBaseLookupStep(coldBase, wait.ID)
+					_, cutExists = coldBaseLookupStep(coldBase, wait.WaitID)
 				}
 				if !cutExists {
-					val := encodeInboxCutValue(cut)
+					val := encodeMailboxCutValue(cut)
 					if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 						freeChunkChain(e.alloc, newInboxH, hint)
 						sp.mu.Unlock()
 						return nil, ErrChunkTooLarge
 					}
-					stagedCut, err = e.stageStepAndStackLocked(headChunk, &hdr, wait.ID, val, hint)
+					stagedCut, err = e.stageStepAndStackLocked(headChunk, &hdr, wait.WaitID, val, hint)
 					if err != nil {
 						freeChunkChain(e.alloc, newInboxH, hint)
 						sp.mu.Unlock()
@@ -6166,7 +6115,7 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 					}
 					cutLen = uint32(len(val))
 				}
-				prepPend, pErr := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.ID)
+				prepPend, pErr := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.WaitID)
 				if pErr != nil {
 					if stagedCut != nil {
 						stagedCut.rollback(e.alloc, &hdr, hint)
@@ -6203,8 +6152,8 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 				if err := e.finishWAL(ctx, rc, walSA); err != nil {
 					return nil, err
 				}
-				return &statev2.InboxWake{
-					Wait:       cloneInboxWait(wait),
+				return &statestore.MailboxWake{
+					Wait:       cloneMailboxWait(wait),
 					HasPending: hasPend,
 				}, nil
 			}
@@ -6230,23 +6179,23 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 		}
 
 		one := 1
-		first, err := e.inboxCutWithColdBase(headChunk, &hdr, coldBase, wait.Inbox, wait.Seen, &one, hint)
+		first, err := e.mailboxCutWithColdBase(headChunk, &hdr, coldBase, ist, wait.Mailbox, wait.SeenItemID, &one, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, err
 		}
 		if first != "" {
-			ist.Answered[inboxAnswerKey(wait.Inbox, wait.ID)] = statev2.InboxAnswer{
-				Inbox:       wait.Inbox,
-				WaitID:      wait.ID,
-				MessageStep: first,
+			ist.Answered[mailboxAnswerKey(wait.Mailbox, wait.WaitID)] = statestore.MailboxAnswer{
+				Mailbox: wait.Mailbox,
+				WaitID:  wait.WaitID,
+				ItemID:  first,
 			}
-			newInboxH, err := e.stageInboxLocked(ist, hint)
+			newInboxH, err := e.stageMailboxLocked(ist, hint)
 			if err != nil {
 				sp.mu.Unlock()
 				return nil, err
 			}
-			prepPend, pErr := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.ID)
+			prepPend, pErr := e.preparePendingRemovalLocked(headChunk, &hdr, hint, wait.WaitID)
 			if pErr != nil {
 				freeChunkChain(e.alloc, newInboxH, hint)
 				sp.mu.Unlock()
@@ -6272,14 +6221,14 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 			if err := e.finishWAL(ctx, rc, walSA); err != nil {
 				return nil, err
 			}
-			return &statev2.InboxWake{
-				Wait:        cloneInboxWait(wait),
-				MessageStep: first,
-				HasPending:  hasPend,
+			return &statestore.MailboxWake{
+				Wait:       cloneMailboxWait(wait),
+				ItemID:     first,
+				HasPending: hasPend,
 			}, nil
 		}
 
-		newInboxH, err := e.stageInboxLocked(ist, hint)
+		newInboxH, err := e.stageMailboxLocked(ist, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, err
@@ -6306,7 +6255,7 @@ func (e *Engine) RecordInboxWait(ctx context.Context, id statev2.ID, wait statev
 	}
 }
 
-func (e *Engine) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string, data []byte) (*statev2.InboxWake, error) {
+func (e *Engine) TimeoutMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -6341,13 +6290,13 @@ func (e *Engine) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox stri
 			sp.mu.Unlock()
 			return nil, err
 		}
-		ist, err := e.loadInboxLocked(&hdr, hint)
+		ist, err := e.loadMailboxLocked(&hdr, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, err
 		}
-		wait, exists := ist.Waits[inbox]
-		if !exists || wait.ID != waitID {
+		wait, exists := ist.Waits[mailbox]
+		if !exists || wait.WaitID != waitID {
 			sp.mu.Unlock()
 			return nil, nil
 		}
@@ -6404,7 +6353,7 @@ func (e *Engine) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox stri
 			if rc != nil {
 				walLSN = rc.lsn
 			} else {
-				payload, encErr := encodeWALTimeoutInboxWait(nowMS, id, inbox, waitID, data)
+				payload, encErr := encodeWALTimeoutMailboxWait(nowMS, id, mailbox, waitID, data)
 				if encErr != nil {
 					if staged != nil {
 						staged.rollback(e.alloc, &hdr, hint)
@@ -6447,15 +6396,15 @@ func (e *Engine) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox stri
 		if err := e.finishWAL(ctx, rc, walSA); err != nil {
 			return nil, err
 		}
-		return &statev2.InboxWake{
-			Wait:       cloneInboxWait(wait),
+		return &statestore.MailboxWake{
+			Wait:       cloneMailboxWait(wait),
 			TimedOut:   true,
 			HasPending: hasPend,
 		}, nil
 	}
 }
 
-func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.InboxClose) (*statev2.InboxWake, bool, error) {
+func (e *Engine) CloseMailbox(ctx context.Context, id statev2.ID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -6505,33 +6454,33 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 			sp.mu.Unlock()
 			return nil, false, err
 		}
-		ist, err := e.loadInboxLocked(&hdr, hint)
+		ist, err := e.loadMailboxLocked(&hdr, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, false, err
 		}
 
-		saved, err := e.stepExistsLocked(headChunk, &hdr, closing.StepID, hint)
+		saved, err := e.stepExistsLocked(headChunk, &hdr, closing.ItemID, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, false, err
 		}
 		if !saved && coldBase != nil {
-			_, saved = coldBaseLookupStep(coldBase, closing.StepID)
+			_, saved = coldBaseLookupStep(coldBase, closing.ItemID)
 		}
 		var cut string
 		if !saved {
-			cut, err = e.inboxCutWithColdBase(headChunk, &hdr, coldBase, closing.Inbox, "", nil, hint)
+			cut, err = e.mailboxCutWithColdBase(headChunk, &hdr, coldBase, ist, closing.Mailbox, "", nil, hint)
 			if err != nil {
 				sp.mu.Unlock()
 				return nil, false, err
 			}
 		}
 
-		// Stage updated inbox blob BEFORE appending the close step so OOM on either
+		// Stage updated mailbox blob BEFORE appending the close item so OOM on either
 		// allocation leaves hdr, headChunk, and RunIndexEntry untouched.
-		ist.Closed[closing.Inbox] = closing.StepID
-		newInboxH, err := e.stageInboxLocked(ist, hint)
+		ist.Closed[closing.Mailbox] = closing.ItemID
+		newInboxH, err := e.stageMailboxLocked(ist, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return nil, false, err
@@ -6539,13 +6488,13 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 		var stagedCut *stagedStepAppend
 		var cutLen uint32
 		if !saved {
-			val := encodeInboxCutValue(cut)
+			val := encodeMailboxCutValue(cut)
 			if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 				freeChunkChain(e.alloc, newInboxH, hint)
 				sp.mu.Unlock()
 				return nil, false, ErrChunkTooLarge
 			}
-			stagedCut, err = e.stageStepAndStackLocked(headChunk, &hdr, closing.StepID, val, hint)
+			stagedCut, err = e.stageStepAndStackLocked(headChunk, &hdr, closing.ItemID, val, hint)
 			if err != nil {
 				freeChunkChain(e.alloc, newInboxH, hint)
 				sp.mu.Unlock()
@@ -6554,12 +6503,12 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 			cutLen = uint32(len(val))
 		}
 
-		wait, hasWait := ist.Waits[closing.Inbox]
+		wait, hasWait := ist.Waits[closing.Mailbox]
 		var prepPend preparedPendingRemoval
 		if hasWait {
-			prepPend, err = e.preparePendingRemovalLocked(headChunk, &hdr, hint, closing.StepID, wait.ID)
+			prepPend, err = e.preparePendingRemovalLocked(headChunk, &hdr, hint, closing.ItemID, wait.WaitID)
 		} else {
-			prepPend, err = e.preparePendingRemovalLocked(headChunk, &hdr, hint, closing.StepID)
+			prepPend, err = e.preparePendingRemovalLocked(headChunk, &hdr, hint, closing.ItemID)
 		}
 		if err != nil {
 			if stagedCut != nil {
@@ -6578,7 +6527,7 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 			if rc != nil {
 				walLSN = rc.lsn
 			} else {
-				payload, encErr := encodeWALCloseInbox(nowMS, id, closing)
+				payload, encErr := encodeWALCloseMailbox(nowMS, id, closing)
 				if encErr != nil {
 					if stagedCut != nil {
 						stagedCut.rollback(e.alloc, &hdr, hint)
@@ -6628,8 +6577,8 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 			if err := e.finishWAL(ctx, rc, walSA); err != nil {
 				return nil, false, err
 			}
-			return &statev2.InboxWake{
-				Wait:       cloneInboxWait(wait),
+			return &statestore.MailboxWake{
+				Wait:       cloneMailboxWait(wait),
 				Closed:     true,
 				HasPending: hp,
 			}, hp, nil
@@ -6650,7 +6599,7 @@ func (e *Engine) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.
 	}
 }
 
-func (e *Engine) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox string, waitID string) error {
+func (e *Engine) DeleteMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string) error {
 	rc := e.getReplayCtx(ctx)
 	hint := uint32(e.index.SprigFor(id.RunID))
 	if rc == nil || !rc.holdLifecycle {
@@ -6663,8 +6612,8 @@ func (e *Engine) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 	if rc == nil && e.fenced.Load() {
 		return ErrFenced
 	}
-	// Fast-path under RLock so no-op DeleteInboxWait on a missing run or a
-	// TierCold run with no inbox never wakes the run into DRAM delta chunks.
+	// Fast-path under RLock so no-op DeleteMailboxWait on a missing record or a
+	// TierCold record with no mailbox state never wakes it into DRAM delta chunks.
 	spCheck, biCheck, okCheck := e.index.tryRLockSprig(id.RunID)
 	if !okCheck {
 		return ErrEngineClosed
@@ -6695,16 +6644,16 @@ func (e *Engine) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 		sp.mu.Unlock()
 		return nil
 	}
-	ist, err := e.loadInboxLocked(&hdr, hint)
+	ist, err := e.loadMailboxLocked(&hdr, hint)
 	if err != nil {
 		sp.mu.Unlock()
 		return err
 	}
-	delete(ist.Answered, inboxAnswerKey(inbox, waitID))
-	if wait, exists := ist.Waits[inbox]; exists && wait.ID == waitID {
-		delete(ist.Waits, inbox)
+	delete(ist.Answered, mailboxAnswerKey(mailbox, waitID))
+	if wait, exists := ist.Waits[mailbox]; exists && wait.WaitID == waitID {
+		delete(ist.Waits, mailbox)
 	}
-	newInboxH, err := e.stageInboxLocked(ist, hint)
+	newInboxH, err := e.stageMailboxLocked(ist, hint)
 	if err != nil {
 		sp.mu.Unlock()
 		return err
@@ -6717,7 +6666,7 @@ func (e *Engine) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 		if rc != nil {
 			walLSN = rc.lsn
 		} else {
-			payload, encErr := encodeWALDeleteInboxWait(nowMS, id, inbox, waitID)
+			payload, encErr := encodeWALDeleteMailboxWait(nowMS, id, mailbox, waitID)
 			if encErr != nil {
 				freeChunkChain(e.alloc, newInboxH, hint)
 				sp.mu.Unlock()
@@ -6748,36 +6697,36 @@ func (e *Engine) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox strin
 	return e.finishWAL(ctx, rc, walSA)
 }
 
-func (e *Engine) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.InboxWaitSet, error) {
+func (e *Engine) LoadMailboxWaits(ctx context.Context, id statev2.ID) (statestore.MailboxWaitSet, error) {
 	hint := uint32(e.index.SprigFor(id.RunID))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
 	if e.closed.Load() {
-		return statev2.InboxWaitSet{}, ErrEngineClosed
+		return statestore.MailboxWaitSet{}, ErrEngineClosed
 	}
 	for {
 		sp, bi, ok := e.index.tryRLockSprig(id.RunID)
 		if !ok {
-			return statev2.InboxWaitSet{}, ErrEngineClosed
+			return statestore.MailboxWaitSet{}, ErrEngineClosed
 		}
 		slot, ent, found := sp.findLocked(bi, id.RunID)
 		if waited, err := e.waitSlotCommitted(ctx, hint, sp, slot, found); err != nil {
-			return statev2.InboxWaitSet{}, err
+			return statestore.MailboxWaitSet{}, err
 		} else if waited {
 			continue
 		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
-			return statev2.InboxWaitSet{}, nil
+			return statestore.MailboxWaitSet{}, nil
 		}
 		if ent.TierState == TierCold {
 			if ent.Flags&FlagHasInbox == 0 {
 				sp.mu.RUnlock()
-				return statev2.InboxWaitSet{}, nil
+				return statestore.MailboxWaitSet{}, nil
 			}
 			coldLoc := cold.ColdLoc(ent.ColdLoc)
 			sp.mu.RUnlock()
-			ws, err := e.loadColdInboxWaits(coldLoc)
+			ws, err := e.loadColdMailboxWaits(coldLoc)
 			if errors.Is(err, cold.ErrInvalidColdLoc) {
 				continue
 			}
@@ -6786,23 +6735,23 @@ func (e *Engine) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.Inb
 		_, headChunk, err := e.hotHeadLocked(ent, hint)
 		if err != nil {
 			sp.mu.RUnlock()
-			return statev2.InboxWaitSet{}, err
+			return statestore.MailboxWaitSet{}, err
 		}
 		hdr, err := decodeHotRunHeader(headChunk)
 		if err != nil {
 			sp.mu.RUnlock()
-			return statev2.InboxWaitSet{}, err
+			return statestore.MailboxWaitSet{}, err
 		}
 		if hdr.InboxHandle == InvalidHandle {
 			sp.mu.RUnlock()
-			return statev2.InboxWaitSet{}, nil
+			return statestore.MailboxWaitSet{}, nil
 		}
-		ist, err := e.loadInboxLocked(&hdr, hint)
+		ist, err := e.loadMailboxLocked(&hdr, hint)
 		sp.mu.RUnlock()
 		if err != nil {
-			return statev2.InboxWaitSet{}, err
+			return statestore.MailboxWaitSet{}, err
 		}
-		return storedInboxToWaitSet(ist), nil
+		return storedMailboxToWaitSet(ist), nil
 	}
 }
 
@@ -8016,17 +7965,12 @@ func (e *Engine) stageStepAndStackLocked(headChunk []byte, hdr *hotRunHeader, st
 			cleanupTmp()
 			return nil, err
 		}
-		var sFlags uint32
-		if maybeInboxPayload(data) {
-			sFlags |= stepDirFlagMaybeInbox
-		}
 		if _, err := stepDirInsertInto(e.alloc, tmp.StepDirHandle, tmp.StepDirCap, stepDirEntry{
 			Hash:       stepIDHash(stepID),
 			Handle:     sh,
 			Offset:     off,
 			FrameLen:   fLen,
 			StackIndex: tmp.StackCount - 1,
-			Flags:      sFlags,
 		}, hint); err != nil {
 			cleanupTmp()
 			return nil, err
@@ -8086,17 +8030,12 @@ func (e *Engine) stageStepAndStackLocked(headChunk []byte, hdr *hotRunHeader, st
 	}
 	s.stackAppended = true
 
-	var sFlags uint32
-	if maybeInboxPayload(data) {
-		sFlags |= stepDirFlagMaybeInbox
-	}
 	pos, err := stepDirInsertInto(e.alloc, dirH, dirCap, stepDirEntry{
 		Hash:       stepIDHash(stepID),
 		Handle:     sh,
 		Offset:     off,
 		FrameLen:   fLen,
 		StackIndex: hdr.StackCount - 1,
-		Flags:      sFlags,
 	}, hint)
 	if err != nil {
 		s.rollback(e.alloc, hdr, hint)
@@ -8574,177 +8513,26 @@ func (e *Engine) isPendingLocked(headChunk []byte, hdr *hotRunHeader, stepID str
 	return false, nil
 }
 
-func (e *Engine) loadInboxLocked(hdr *hotRunHeader, hint uint32) (*storedInboxState, error) {
+func (e *Engine) loadMailboxLocked(hdr *hotRunHeader, hint uint32) (*storedMailboxState, error) {
 	if hdr.InboxHandle == InvalidHandle {
-		return newStoredInboxState(), nil
+		return newStoredMailboxState(), nil
 	}
 	buf, err := readBlobChain(e.alloc, hdr.InboxHandle, hint)
 	if err != nil {
 		return nil, err
 	}
-	return decodeInboxState(buf)
+	return decodeMailboxState(buf)
 }
 
-func (e *Engine) stageInboxLocked(ist *storedInboxState, hint uint32) (SlabHandle, error) {
-	encoded, err := encodeInboxState(ist)
+func (e *Engine) stageMailboxLocked(ist *storedMailboxState, hint uint32) (SlabHandle, error) {
+	encoded, err := encodeMailboxState(ist)
 	if err != nil {
 		return InvalidHandle, err
 	}
 	return writeBlobChain(e.alloc, encoded, hint)
 }
 
-func (e *Engine) inboxCutLocked(headChunk []byte, hdr *hotRunHeader, inbox, seen string, maxCount *int, hint uint32) (string, error) {
-	if hdr.StackCount == 0 {
-		return "", nil
-	}
-
-	// Fast L1-cache path when steps are stored inline inside HeadChunk.
-	if hdr.isStepsInline() && hdr.InlineStepsLen > 0 {
-		type inlineFrame struct {
-			id    string
-			frame []byte
-			data  []byte
-		}
-		var frames [inlineMaxSteps]inlineFrame
-		n := 0
-		buf := inlineStepsSlice(headChunk, hdr)
-		off := 0
-		for off < len(buf) {
-			if n >= inlineMaxSteps || off+stepFrameOverhead > len(buf) {
-				return "", ErrCorruptFrame
-			}
-			idLen := int(binary.LittleEndian.Uint16(buf[off : off+2]))
-			if off+stepFrameOverhead+idLen > len(buf) {
-				return "", ErrCorruptFrame
-			}
-			dataLen := uint64(binary.LittleEndian.Uint32(buf[off+2+idLen : off+6+idLen]))
-			fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
-			if uint64(off)+fLen > uint64(len(buf)) {
-				return "", ErrCorruptFrame
-			}
-			frames[n] = inlineFrame{
-				id:    string(buf[off+2 : off+2+idLen]),
-				frame: buf[off : off+int(fLen)],
-				data:  buf[off+6+idLen : off+6+idLen+int(dataLen)],
-			}
-			n++
-			off += int(fLen)
-		}
-		startIdx := 0
-		if seen != "" {
-			for i := n - 1; i >= 0; i-- {
-				if frames[i].id == seen {
-					startIdx = i + 1
-					break
-				}
-			}
-		}
-		checkInline := func(idx int) (bool, error) {
-			if !maybeInboxPayload(frames[idx].data) {
-				return false, nil
-			}
-			_, verifiedData, err := decodeAndVerifyFrame(frames[idx].frame)
-			if err != nil {
-				return false, err
-			}
-			return isInboxMessageStep(verifiedData, inbox), nil
-		}
-		if maxCount == nil {
-			for i := n - 1; i >= startIdx; i-- {
-				ok, err := checkInline(i)
-				if err != nil {
-					return "", err
-				}
-				if ok {
-					return frames[i].id, nil
-				}
-			}
-			return "", nil
-		}
-		if *maxCount <= 0 {
-			return "", nil
-		}
-		last := ""
-		count := 0
-		for i := startIdx; i < n; i++ {
-			ok, err := checkInline(i)
-			if err != nil {
-				return "", err
-			}
-			if ok {
-				last = frames[i].id
-				count++
-				if count >= *maxCount {
-					return last, nil
-				}
-			}
-		}
-		return last, nil
-	}
-
-	stack, err := e.readStackFromHeadLocked(headChunk, hdr, hint)
-	if err != nil {
-		return "", err
-	}
-	startIdx := 0
-	if seen != "" {
-		for i := len(stack) - 1; i >= 0; i-- {
-			if stack[i] == seen {
-				startIdx = i + 1
-				break
-			}
-		}
-	}
-
-	checkInbox := func(sid string) (bool, error) {
-		slot, found, err := stepDirLookup(e.alloc, hdr, sid, hint)
-		if err != nil || !found {
-			return false, err
-		}
-		if slot.Flags&stepDirFlagMaybeInbox == 0 {
-			return false, nil
-		}
-		_, data, err := readStepFrame(e.alloc, slot.Handle, slot.Offset, slot.FrameLen, hint)
-		if err != nil {
-			return false, err
-		}
-		return isInboxMessageStep(data, inbox), nil
-	}
-
-	if maxCount == nil {
-		for i := len(stack) - 1; i >= startIdx; i-- {
-			ok, err := checkInbox(stack[i])
-			if err != nil {
-				return "", err
-			}
-			if ok {
-				return stack[i], nil
-			}
-		}
-		return "", nil
-	}
-	if *maxCount <= 0 {
-		return "", nil
-	}
-	last := ""
-	count := 0
-	for i := startIdx; i < len(stack); i++ {
-		ok, err := checkInbox(stack[i])
-		if err != nil {
-			return "", err
-		}
-		if ok {
-			last = stack[i]
-			count++
-			if count >= *maxCount {
-				return last, nil
-			}
-		}
-	}
-	return last, nil
-}
-
-func encodeInboxCutValue(cut string) []byte {
+func encodeMailboxCutValue(cut string) []byte {
 	if cut == "" {
 		return []byte(`{"cut":null}`)
 	}
@@ -8869,7 +8657,7 @@ func satUint8(v uint32) uint8 {
 	return uint8(v)
 }
 
-func cloneInboxWait(w statev2.InboxWait) statev2.InboxWait {
+func cloneMailboxWait(w statestore.MailboxWait) statestore.MailboxWait {
 	out := w
 	if w.Batch != nil {
 		b := *w.Batch
@@ -8879,9 +8667,8 @@ func cloneInboxWait(w statev2.InboxWait) statev2.InboxWait {
 		}
 		out.Batch = &b
 	}
-	if w.MaxAttempts != nil {
-		ma := *w.MaxAttempts
-		out.MaxAttempts = &ma
+	if len(w.Meta) > 0 {
+		out.Meta = append([]byte(nil), w.Meta...)
 	}
 	return out
 }

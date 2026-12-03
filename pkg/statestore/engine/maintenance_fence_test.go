@@ -90,7 +90,7 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 		if _, err := testCreate(ctx, eng, makeFenceTestCreateState(id, fmt.Sprintf("cold-k-%d", i))); err != nil {
 			t.Fatalf("Create cold %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", bytes.Repeat([]byte(`"payload"`), 40), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", bytes.Repeat([]byte(`"payload"`), 40), 0, ""); err != nil {
 			t.Fatalf("SaveStep cold %d: %v", i, err)
 		}
 		if err := eng.FlushRun(id.RunID); err != nil {
@@ -384,7 +384,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 	}
 	for i := 0; i < 12; i++ {
 		rid := makeFenceTestRunID(uint64(30 + i))
-		payload, err := encodeWALSaveStep(clk.NowMS(), rid, "s1", bytes.Repeat([]byte(`"z"`), 40), 0)
+		payload, err := encodeWALSaveStep(clk.NowMS(), rid, "s1", bytes.Repeat([]byte(`"z"`), 40), 0, "")
 		if err != nil {
 			t.Fatalf("encodeWALSaveStep: %v", err)
 		}
@@ -465,10 +465,10 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 		t.Fatalf("Create id1: %v", err)
 	}
 	_, lsn1, _, _ := eng.WALState()
-	if _, err := eng.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep 1: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id1, "s2", []byte(`"v2"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id1, "s2", []byte(`"v2"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep 2: %v", err)
 	}
 	_, lsn3, _, _ := eng.WALState()
@@ -904,7 +904,7 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if _, err := testCreate(ctx, eng1, makeFenceTestCreateState(runB, "cold-run-b")); err != nil {
 		t.Fatalf("Create runB: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, runB, "s-1", []byte(`{"ok":true}`), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, runB, "s-1", []byte(`{"ok":true}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep runB: %v", err)
 	}
 	for ver := 5; ver <= 500; ver++ {
@@ -950,7 +950,7 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		t.Fatalf("Create runC (LSN 501): %v", err)
 	}
 	// LSN 502: uncommitted SaveStep on Run C.
-	if _, err := eng1.SaveStep(ctx, runC, "s-uncommitted", []byte(`"draft"`), 0); err != nil {
+	if _, err := eng1.SaveStep(ctx, runC, "s-uncommitted", []byte(`"draft"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep runC (LSN 502): %v", err)
 	}
 	// LSN 503: uncommitted ClaimFinalization on Run C.

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -36,9 +35,6 @@ const (
 	// Maximum encoded StackIDs byte length embedded inside MetaBytes so >99% of
 	// runs stay within Page 0 (MetaPages == 1, 1 x 4 KiB Pread for LoadMetadata).
 	coldMetaInlineStackMaxBytes = 2048
-
-	// ColdStep.Flags bits.
-	coldStepFlagMaybeInbox uint16 = 1 << 0
 
 	// SlotSyncMeta.ColdTargetBlock sentinels for cold-run tombstones.
 	coldTombPending  uint64 = 1
@@ -487,48 +483,48 @@ func coldMetaToStateV2Metadata(cm *decodedColdMeta, stack []string, omitStackAnd
 	return md, nil
 }
 
-// --- Cold DeferBytes Codec (isolated from Page 0) ---
+// --- Cold SubRecords Codec (isolated from Page 0) ---
 
-type coldDeferEntry struct {
-	FnSlug         string
-	HashedID       string
-	ScheduleStatus enums.DeferStatus
-	HasMeta        bool
-	Meta           json.RawMessage
-	Input          json.RawMessage
+type coldSubRecordEntry struct {
+	Label   string
+	Key     string
+	Status  uint8
+	HasMeta bool
+	Meta    []byte
+	Payload []byte
 }
 
-func encodeColdDefers(entries []coldDeferEntry) ([]byte, error) {
+func encodeColdSubRecords(entries []coldSubRecordEntry) ([]byte, error) {
 	if len(entries) == 0 {
-		return []byte{}, nil // non-nil empty slice so AppendDelta clears defers
+		return []byte{}, nil // non-nil empty slice so AppendDelta clears sub-records
 	}
 	buf := make([]byte, 0, len(entries)*128)
 	buf = appendUint16(buf, uint16(len(entries)))
 	var err error
-	for _, d := range entries {
-		if buf, err = appendString16(buf, d.FnSlug); err != nil {
+	for _, r := range entries {
+		if buf, err = appendString16(buf, r.Label); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, d.HashedID); err != nil {
+		if buf, err = appendString16(buf, r.Key); err != nil {
 			return nil, err
 		}
-		buf = appendUint64(buf, uint64(int64(d.ScheduleStatus)))
-		if d.HasMeta && len(d.Meta) > 0 {
+		buf = append(buf, r.Status)
+		if r.HasMeta && len(r.Meta) > 0 {
 			buf = append(buf, 1)
-			if buf, err = appendBytes32(buf, d.Meta); err != nil {
+			if buf, err = appendBytes32(buf, r.Meta); err != nil {
 				return nil, err
 			}
 		} else {
 			buf = append(buf, 0)
 		}
-		if buf, err = appendBytes32(buf, d.Input); err != nil {
+		if buf, err = appendBytes32(buf, r.Payload); err != nil {
 			return nil, err
 		}
 	}
 	return buf, nil
 }
 
-func decodeColdDefers(src []byte) ([]coldDeferEntry, error) {
+func decodeColdSubRecords(src []byte) ([]coldSubRecordEntry, error) {
 	if len(src) == 0 {
 		return nil, nil
 	}
@@ -536,26 +532,24 @@ func decodeColdDefers(src []byte) ([]coldDeferEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]coldDeferEntry, 0, n)
+	out := make([]coldSubRecordEntry, 0, n)
 	for i := uint16(0); i < n; i++ {
-		fnSlug, nextOff, err := readStr16(src, off)
+		label, nextOff, err := readStr16(src, off)
 		if err != nil {
 			return nil, err
 		}
-		hashedID, nextOff, err := readStr16(src, nextOff)
+		key, nextOff, err := readStr16(src, nextOff)
 		if err != nil {
 			return nil, err
 		}
-		statusU, nextOff, err := readUint64(src, nextOff)
-		if err != nil {
-			return nil, err
-		}
-		if len(src)-nextOff < 1 {
+		if len(src)-nextOff < 2 {
 			return nil, ErrCorruptFrame
 		}
+		status := src[nextOff]
+		nextOff++
 		hasMeta := src[nextOff] != 0
 		nextOff++
-		var meta json.RawMessage
+		var meta []byte
 		if hasMeta {
 			m, n2, err := readBytes32(src, nextOff)
 			if err != nil {
@@ -564,24 +558,24 @@ func decodeColdDefers(src []byte) ([]coldDeferEntry, error) {
 			meta = m
 			nextOff = n2
 		}
-		input, nextOff, err := readBytes32(src, nextOff)
+		payload, nextOff, err := readBytes32(src, nextOff)
 		if err != nil {
 			return nil, err
 		}
 		off = nextOff
-		out = append(out, coldDeferEntry{
-			FnSlug:         fnSlug,
-			HashedID:       hashedID,
-			ScheduleStatus: enums.DeferStatus(int64(statusU)),
-			HasMeta:        hasMeta,
-			Meta:           meta,
-			Input:          input,
+		out = append(out, coldSubRecordEntry{
+			Label:   label,
+			Key:     key,
+			Status:  status,
+			HasMeta: hasMeta,
+			Meta:    meta,
+			Payload: payload,
 		})
 	}
 	return out, nil
 }
 
-func (e *Engine) extractColdDefersFromHotLocked(hdr *hotRunHeader, hint uint32) ([]byte, error) {
+func (e *Engine) extractColdSubRecordsFromHotLocked(hdr *hotRunHeader, hint uint32) ([]byte, error) {
 	if hdr.DefersHandle == InvalidHandle {
 		return []byte{}, nil
 	}
@@ -589,32 +583,32 @@ func (e *Engine) extractColdDefersFromHotLocked(hdr *hotRunHeader, hint uint32) 
 	if err != nil {
 		return nil, err
 	}
-	stored, err := decodeStoredDefers(buf)
+	stored, err := decodeStoredSubRecords(buf)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]coldDeferEntry, 0, len(stored))
-	for _, sd := range stored {
-		var input json.RawMessage
-		if sd.InputHandle != InvalidHandle {
-			inBytes, err := readBlobChain(e.alloc, sd.InputHandle, hint)
+	entries := make([]coldSubRecordEntry, 0, len(stored))
+	for _, sr := range stored {
+		var payload []byte
+		if sr.PayloadHandle != InvalidHandle {
+			inBytes, err := readBlobChain(e.alloc, sr.PayloadHandle, hint)
 			if err != nil {
 				return nil, err
 			}
 			if len(inBytes) > 0 {
-				input = inBytes
+				payload = inBytes
 			}
 		}
-		entries = append(entries, coldDeferEntry{
-			FnSlug:         sd.FnSlug,
-			HashedID:       sd.HashedID,
-			ScheduleStatus: sd.ScheduleStatus,
-			HasMeta:        sd.HasMeta,
-			Meta:           sd.Meta,
-			Input:          input,
+		entries = append(entries, coldSubRecordEntry{
+			Label:   sr.Label,
+			Key:     sr.Key,
+			Status:  sr.Status,
+			HasMeta: sr.HasMeta,
+			Meta:    sr.Meta,
+			Payload: payload,
 		})
 	}
-	return encodeColdDefers(entries)
+	return encodeColdSubRecords(entries)
 }
 
 // extractHotStepsLocked extracts all framed steps from headChunk / StepHeadHandle
@@ -637,17 +631,12 @@ func (e *Engine) extractHotStepsLocked(headChunk []byte, hdr *hotRunHeader, stac
 		if !ok {
 			idx = math.MaxUint16
 		}
-		var flags uint16
-		if maybeInboxPayload(data) {
-			flags |= coldStepFlagMaybeInbox
-		}
 		cp := make([]byte, len(data))
 		copy(cp, data)
 		out = append(out, cold.ColdStep{
 			ID:         sid,
 			Data:       cp,
 			StackIndex: idx,
-			Flags:      flags,
 		})
 	}
 
@@ -811,7 +800,7 @@ func (e *Engine) buildColdRunDataLocked(
 	if err != nil {
 		return nil, err
 	}
-	deferBytes, err := e.extractColdDefersFromHotLocked(hdr, hint)
+	deferBytes, err := e.extractColdSubRecordsFromHotLocked(hdr, hint)
 	if err != nil {
 		return nil, err
 	}
@@ -915,7 +904,7 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 	if err != nil {
 		return nil, err
 	}
-	deferBytes, err := e.extractColdDefersFromHotLocked(hdr, hint)
+	deferBytes, err := e.extractColdSubRecordsFromHotLocked(hdr, hint)
 	if err != nil {
 		return nil, err
 	}
@@ -3300,46 +3289,46 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 	}
 
 	if len(deferBytes) > 0 {
-		coldDefs, err := decodeColdDefers(deferBytes)
+		coldSubs, err := decodeColdSubRecords(deferBytes)
 		if err != nil {
 			return abort(err)
 		}
-		if len(coldDefs) > 0 {
-			stored := make([]storedDefer, 0, len(coldDefs))
+		if len(coldSubs) > 0 {
+			stored := make([]storedSubRecord, 0, len(coldSubs))
 			var agg uint64
-			for _, cd := range coldDefs {
-				var inH SlabHandle
-				if len(cd.Input) > 0 {
-					inH, err = writeBlobChain(e.alloc, cd.Input, hint)
+			for _, cs := range coldSubs {
+				var pH SlabHandle
+				if len(cs.Payload) > 0 {
+					pH, err = writeBlobChain(e.alloc, cs.Payload, hint)
 					if err != nil {
 						for _, prev := range stored {
-							freeChunkChain(e.alloc, prev.InputHandle, hint)
+							freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 						}
 						return abort(err)
 					}
-					agg += uint64(len(cd.Input))
+					agg += uint64(len(cs.Payload))
 				}
-				stored = append(stored, storedDefer{
-					FnSlug:         cd.FnSlug,
-					HashedID:       cd.HashedID,
-					ScheduleStatus: cd.ScheduleStatus,
-					InputLen:       uint32(len(cd.Input)),
-					InputHandle:    inH,
-					HasMeta:        cd.HasMeta,
-					Meta:           cd.Meta,
+				stored = append(stored, storedSubRecord{
+					Label:         cs.Label,
+					Key:           cs.Key,
+					Status:        cs.Status,
+					PayloadLen:    uint32(len(cs.Payload)),
+					PayloadHandle: pH,
+					HasMeta:       cs.HasMeta,
+					Meta:          cs.Meta,
 				})
 			}
-			encDef, err := encodeStoredDefers(stored)
+			encSubs, err := encodeStoredSubRecords(stored)
 			if err != nil {
 				for _, prev := range stored {
-					freeChunkChain(e.alloc, prev.InputHandle, hint)
+					freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 				}
 				return abort(err)
 			}
-			dh, err := writeBlobChain(e.alloc, encDef, hint)
+			dh, err := writeBlobChain(e.alloc, encSubs, hint)
 			if err != nil {
 				for _, prev := range stored {
-					freeChunkChain(e.alloc, prev.InputHandle, hint)
+					freeChunkChain(e.alloc, prev.PayloadHandle, hint)
 				}
 				return abort(err)
 			}
@@ -3655,7 +3644,7 @@ func (e *Engine) loadColdPending(loc cold.ColdLoc) ([]string, error) {
 	return decodePendingSet(cm.Pending)
 }
 
-func (e *Engine) loadColdDefers(loc cold.ColdLoc) (map[string]statev2.Defer, error) {
+func (e *Engine) loadColdSubRecords(loc cold.ColdLoc) (map[string]statestore.SubRecord, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
@@ -3663,35 +3652,35 @@ func (e *Engine) loadColdDefers(loc cold.ColdLoc) (map[string]statev2.Defer, err
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]statev2.Defer)
+	out := make(map[string]statestore.SubRecord)
 	if len(buf) == 0 {
 		return out, nil
 	}
-	entries, err := decodeColdDefers(buf)
+	entries, err := decodeColdSubRecords(buf)
 	if err != nil {
 		return nil, err
 	}
-	for _, cd := range entries {
-		var input json.RawMessage
-		if len(cd.Input) > 0 {
-			input = append([]byte(nil), cd.Input...)
+	for _, cs := range entries {
+		var payload []byte
+		if len(cs.Payload) > 0 {
+			payload = append([]byte(nil), cs.Payload...)
 		}
-		var meta json.RawMessage
-		if cd.HasMeta && len(cd.Meta) > 0 {
-			meta = append([]byte(nil), cd.Meta...)
+		var meta []byte
+		if cs.HasMeta && len(cs.Meta) > 0 {
+			meta = append([]byte(nil), cs.Meta...)
 		}
-		out[cd.HashedID] = statev2.Defer{
-			FnSlug:         cd.FnSlug,
-			HashedID:       cd.HashedID,
-			ScheduleStatus: cd.ScheduleStatus,
-			Input:          input,
-			Meta:           meta,
+		out[cs.Key] = statestore.SubRecord{
+			Key:     cs.Key,
+			Label:   cs.Label,
+			Status:  cs.Status,
+			Meta:    meta,
+			Payload: payload,
 		}
 	}
 	return out, nil
 }
 
-func (e *Engine) loadColdDefersMeta(loc cold.ColdLoc) (map[string]statev2.DeferMeta, error) {
+func (e *Engine) loadColdSubRecordsMeta(loc cold.ColdLoc) (map[string]statestore.SubRecordMeta, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
@@ -3699,89 +3688,90 @@ func (e *Engine) loadColdDefersMeta(loc cold.ColdLoc) (map[string]statev2.DeferM
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]statev2.DeferMeta)
+	out := make(map[string]statestore.SubRecordMeta)
 	if len(buf) == 0 {
 		return out, nil
 	}
-	entries, err := decodeColdDefers(buf)
+	entries, err := decodeColdSubRecords(buf)
 	if err != nil {
 		return nil, err
 	}
-	for _, cd := range entries {
-		var meta json.RawMessage
-		if cd.HasMeta && len(cd.Meta) > 0 {
-			meta = append([]byte(nil), cd.Meta...)
+	for _, cs := range entries {
+		var meta []byte
+		if cs.HasMeta && len(cs.Meta) > 0 {
+			meta = append([]byte(nil), cs.Meta...)
 		}
-		out[cd.HashedID] = statev2.DeferMeta{
-			FnSlug:         cd.FnSlug,
-			HashedID:       cd.HashedID,
-			ScheduleStatus: cd.ScheduleStatus,
-			Meta:           meta,
+		out[cs.Key] = statestore.SubRecordMeta{
+			Key:     cs.Key,
+			Label:   cs.Label,
+			Status:  cs.Status,
+			HasMeta: cs.HasMeta && len(meta) > 0,
+			Meta:    meta,
 		}
 	}
 	return out, nil
 }
 
-func storedInboxToWaitSet(ist *storedInboxState) statev2.InboxWaitSet {
-	var waits []statev2.InboxWait
+func storedMailboxToWaitSet(ist *storedMailboxState) statestore.MailboxWaitSet {
+	var waits []statestore.MailboxWait
 	if len(ist.Waits) > 0 {
-		waits = make([]statev2.InboxWait, 0, len(ist.Waits))
+		waits = make([]statestore.MailboxWait, 0, len(ist.Waits))
 		for _, w := range ist.Waits {
-			waits = append(waits, cloneInboxWait(w))
+			waits = append(waits, cloneMailboxWait(w))
 		}
-		sort.Slice(waits, func(i, j int) bool { return waits[i].Inbox < waits[j].Inbox })
+		sort.Slice(waits, func(i, j int) bool { return waits[i].Mailbox < waits[j].Mailbox })
 	}
 
 	var closed []string
 	if len(ist.Closed) > 0 {
 		closed = make([]string, 0, len(ist.Closed))
-		for inbox := range ist.Closed {
-			closed = append(closed, inbox)
+		for mb := range ist.Closed {
+			closed = append(closed, mb)
 		}
 		sort.Strings(closed)
 	}
 
-	var answered []statev2.InboxAnswer
+	var answered []statestore.MailboxAnswer
 	if len(ist.Answered) > 0 {
-		answered = make([]statev2.InboxAnswer, 0, len(ist.Answered))
+		answered = make([]statestore.MailboxAnswer, 0, len(ist.Answered))
 		for _, a := range ist.Answered {
 			answered = append(answered, a)
 		}
 		sort.Slice(answered, func(i, j int) bool {
-			if answered[i].Inbox != answered[j].Inbox {
-				return answered[i].Inbox < answered[j].Inbox
+			if answered[i].Mailbox != answered[j].Mailbox {
+				return answered[i].Mailbox < answered[j].Mailbox
 			}
 			return answered[i].WaitID < answered[j].WaitID
 		})
 	}
 
-	return statev2.InboxWaitSet{
+	return statestore.MailboxWaitSet{
 		Waits:    waits,
 		Closed:   closed,
 		Answered: answered,
 	}
 }
 
-func (e *Engine) loadColdInboxWaits(loc cold.ColdLoc) (statev2.InboxWaitSet, error) {
+func (e *Engine) loadColdMailboxWaits(loc cold.ColdLoc) (statestore.MailboxWaitSet, error) {
 	if e.cold == nil {
-		return statev2.InboxWaitSet{}, ErrColdNotConfigured
+		return statestore.MailboxWaitSet{}, ErrColdNotConfigured
 	}
 	rawMeta, err := e.coldReadMetadata(loc)
 	if err != nil {
-		return statev2.InboxWaitSet{}, err
+		return statestore.MailboxWaitSet{}, err
 	}
 	cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
 	if err != nil {
-		return statev2.InboxWaitSet{}, err
+		return statestore.MailboxWaitSet{}, err
 	}
 	if len(cm.Inbox) == 0 {
-		return statev2.InboxWaitSet{}, nil
+		return statestore.MailboxWaitSet{}, nil
 	}
-	ist, err := decodeInboxState(cm.Inbox)
+	ist, err := decodeMailboxState(cm.Inbox)
 	if err != nil {
-		return statev2.InboxWaitSet{}, err
+		return statestore.MailboxWaitSet{}, err
 	}
-	return storedInboxToWaitSet(ist), nil
+	return storedMailboxToWaitSet(ist), nil
 }
 
 func (e *Engine) loadColdState(loc cold.ColdLoc) (statev2.State, error) {
@@ -3845,34 +3835,35 @@ func (e *Engine) extractIdemInfoFromCold(loc cold.ColdLoc) (runIdemInfo, error) 
 	}, nil
 }
 
-// inboxCutWithColdBase evaluates inboxCut across both the immutable cold base
-// steps (when coldBase != nil) and the DRAM hot delta steps in exact stack order.
-func (e *Engine) inboxCutWithColdBase(
+// mailboxCutWithColdBase evaluates the mailbox cutoff across both the immutable
+// cold base stack (when coldBase != nil) and the DRAM hot delta stack in exact
+// stack order using the O(1) ItemTags map persisted in storedMailboxState.
+func (e *Engine) mailboxCutWithColdBase(
 	headChunk []byte,
 	hdr *hotRunHeader,
 	coldBase *cold.ColdRunData,
-	inbox, seen string,
+	ist *storedMailboxState,
+	mailbox, seen string,
 	maxCount *int,
 	hint uint32,
 ) (string, error) {
-	if coldBase == nil {
-		return e.inboxCutLocked(headChunk, hdr, inbox, seen, maxCount, hint)
+	if len(ist.ItemTags) == 0 {
+		return "", nil
 	}
-
 	hotStack, err := e.readStackFromHeadLocked(headChunk, hdr, hint)
 	if err != nil {
 		return "", err
 	}
-	fullStack := make([]string, 0, len(coldBase.StackIDs)+len(hotStack))
-	fullStack = append(fullStack, coldBase.StackIDs...)
-	fullStack = append(fullStack, hotStack...)
+	var fullStack []string
+	if coldBase != nil && len(coldBase.StackIDs) > 0 {
+		fullStack = make([]string, 0, len(coldBase.StackIDs)+len(hotStack))
+		fullStack = append(fullStack, coldBase.StackIDs...)
+		fullStack = append(fullStack, hotStack...)
+	} else {
+		fullStack = hotStack
+	}
 	if len(fullStack) == 0 {
 		return "", nil
-	}
-
-	coldStepsByID := make(map[string]cold.ColdStep, len(coldBase.Steps))
-	for _, cs := range coldBase.Steps {
-		coldStepsByID[cs.ID] = cs
 	}
 
 	startIdx := 0
@@ -3885,28 +3876,9 @@ func (e *Engine) inboxCutWithColdBase(
 		}
 	}
 
-	checkInbox := func(sid string) (bool, error) {
-		if data, exists, err := e.lookupStepDataLocked(headChunk, hdr, sid, hint); err != nil {
-			return false, err
-		} else if exists {
-			return isInboxMessageStep(data, inbox), nil
-		}
-		if cs, ok := coldStepsByID[sid]; ok {
-			if cs.Flags&coldStepFlagMaybeInbox == 0 && !maybeInboxPayload(cs.Data) {
-				return false, nil
-			}
-			return isInboxMessageStep(cs.Data, inbox), nil
-		}
-		return false, nil
-	}
-
 	if maxCount == nil {
 		for i := len(fullStack) - 1; i >= startIdx; i-- {
-			ok, err := checkInbox(fullStack[i])
-			if err != nil {
-				return "", err
-			}
-			if ok {
+			if ist.ItemTags[fullStack[i]] == mailbox {
 				return fullStack[i], nil
 			}
 		}
@@ -3918,11 +3890,7 @@ func (e *Engine) inboxCutWithColdBase(
 	last := ""
 	count := 0
 	for i := startIdx; i < len(fullStack); i++ {
-		ok, err := checkInbox(fullStack[i])
-		if err != nil {
-			return "", err
-		}
-		if ok {
+		if ist.ItemTags[fullStack[i]] == mailbox {
 			last = fullStack[i]
 			count++
 			if count >= *maxCount {

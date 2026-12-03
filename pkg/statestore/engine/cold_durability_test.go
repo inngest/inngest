@@ -101,7 +101,7 @@ func (h *crashEnv) create(id statev2.ID, key string, step []byte) {
 		h.t.Fatalf("Create: %v", err)
 	}
 	if step != nil {
-		if _, err := h.eng.SaveStep(h.ctx, id, "s1", step, 0); err != nil {
+		if _, err := h.eng.SaveStep(h.ctx, id, "s1", step, 0, ""); err != nil {
 			h.t.Fatalf("SaveStep: %v", err)
 		}
 	}
@@ -314,7 +314,7 @@ func TestDefragKeepsRunWithPendingTombstone(t *testing.T) {
 				if err := h.eng.FlushRun(r1.RunID); err != nil {
 					t.Fatalf("FlushRun: %v", err)
 				}
-				if _, err := h.eng.SaveStep(h.ctx, r1, "s2", []byte(`"delta"`), 0); err != nil {
+				if _, err := h.eng.SaveStep(h.ctx, r1, "s2", []byte(`"delta"`), 0, ""); err != nil {
 					t.Fatalf("SaveStep: %v", err)
 				}
 			}
@@ -604,7 +604,7 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		if err := h.eng.FlushRun(deltas[i].RunID); err != nil {
 			t.Fatalf("FlushRun: %v", err)
 		}
-		if _, err := h.eng.SaveStep(h.ctx, deltas[i], "s2", []byte(`"delta"`), 0); err != nil {
+		if _, err := h.eng.SaveStep(h.ctx, deltas[i], "s2", []byte(`"delta"`), 0, ""); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 		if ent, _ := h.eng.IndexLookup(deltas[i].RunID); ent.TierState != TierColdWithHotDelta {

@@ -108,13 +108,13 @@ func TestReplayCreateIgnoresLaterSpilledKey(t *testing.T) {
 	h.mustOpen()
 	first := h.newRunID()
 	h.mustCreate(first, "K", 1)
-	if _, err := h.eng.SaveStep(h.ctx, first, "a", []byte(`"first"`), 0); err != nil {
+	if _, err := h.eng.SaveStep(h.ctx, first, "a", []byte(`"first"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep(first): %v", err)
 	}
 	h.clock.Advance(25 * time.Hour)
 	second := h.newRunID()
 	h.mustCreate(second, "K", 2)
-	if _, err := h.eng.SaveStep(h.ctx, second, "b", []byte(`"second"`), 0); err != nil {
+	if _, err := h.eng.SaveStep(h.ctx, second, "b", []byte(`"second"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep(second): %v", err)
 	}
 	h.clock.Advance(2 * time.Millisecond)

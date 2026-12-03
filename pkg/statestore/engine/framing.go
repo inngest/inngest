@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
-	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
@@ -57,8 +55,7 @@ const (
 
 	// StepDir entry size (32 bytes per slot):
 	//   [hash:8][handle:8][offset:4][frameLen:4][stackIndex:4][flags:4]
-	stepDirSlotSize           = 32
-	stepDirFlagMaybeInbox uint32 = 1 << 0
+	stepDirSlotSize = 32
 
 	// Step binary frame overhead: [stepIDLen:2][dataLen:4][crc32c:4] = 10 bytes.
 	stepFrameOverhead = 2 + 4 + 4
@@ -756,15 +753,10 @@ func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeade
 				return hotRunHeader{}, ErrCorruptFrame
 			}
 			sid := string(inlineBytes[off+2 : off+2+idLen])
-			dataBytes := inlineBytes[off+6+idLen : off+6+idLen+int(dataLen)]
 
 			if err := appendStackID(alloc, &tmp, sid, hint); err != nil {
 				cleanup()
 				return hotRunHeader{}, err
-			}
-			var sFlags uint32
-			if maybeInboxPayload(dataBytes) {
-				sFlags |= stepDirFlagMaybeInbox
 			}
 			if _, err := stepDirInsertInto(alloc, tmp.StepDirHandle, tmp.StepDirCap, stepDirEntry{
 				Hash:       stepIDHash(sid),
@@ -772,7 +764,6 @@ func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeade
 				Offset:     uint32(chunkHeaderSize + off),
 				FrameLen:   uint32(fLen),
 				StackIndex: tmp.StackCount - 1,
-				Flags:      sFlags,
 			}, hint); err != nil {
 				cleanup()
 				return hotRunHeader{}, err
@@ -2187,43 +2178,43 @@ func decodePendingSet(buf []byte) ([]string, error) {
 }
 
 // --- Defers off-heap directory encoding ---
-// Each defer stores its Input in an independent blob chain (InputHandle) so
-// LoadDefersMeta never reads large inputs and Aborting frees the Input chunk
-// immediately while preserving Meta.
+// Each sub-record stores its Payload in an independent blob chain
+// (PayloadHandle) so LoadSubRecordsMeta never reads large payloads and
+// dropping a payload frees its slab chain immediately while preserving Meta.
 
-type storedDefer struct {
-	FnSlug         string
-	HashedID       string
-	ScheduleStatus enums.DeferStatus
-	InputLen       uint32
-	InputHandle    SlabHandle
-	HasMeta        bool
-	Meta           json.RawMessage
+type storedSubRecord struct {
+	Label         string
+	Key           string
+	Status        uint8
+	PayloadLen    uint32
+	PayloadHandle SlabHandle
+	HasMeta       bool
+	Meta          []byte
 }
 
-func encodeStoredDefers(defers []storedDefer) ([]byte, error) {
-	if len(defers) == 0 {
+func encodeStoredSubRecords(records []storedSubRecord) ([]byte, error) {
+	if len(records) == 0 {
 		return nil, nil
 	}
-	if len(defers) > math.MaxUint16 {
-		return nil, fmt.Errorf("engine: defer count %d exceeds uint16", len(defers))
+	if len(records) > math.MaxUint16 {
+		return nil, fmt.Errorf("engine: sub-record count %d exceeds uint16", len(records))
 	}
-	buf := make([]byte, 0, 128*len(defers))
-	buf = appendUint16(buf, uint16(len(defers)))
+	buf := make([]byte, 0, 128*len(records))
+	buf = appendUint16(buf, uint16(len(records)))
 	var err error
-	for _, d := range defers {
-		if buf, err = appendString16(buf, d.FnSlug); err != nil {
+	for _, r := range records {
+		if buf, err = appendString16(buf, r.Label); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, d.HashedID); err != nil {
+		if buf, err = appendString16(buf, r.Key); err != nil {
 			return nil, err
 		}
-		buf = appendUint64(buf, uint64(int64(d.ScheduleStatus)))
-		buf = appendUint32(buf, d.InputLen)
-		buf = appendUint64(buf, uint64(d.InputHandle))
-		if d.HasMeta && len(d.Meta) > 0 {
+		buf = append(buf, r.Status)
+		buf = appendUint32(buf, r.PayloadLen)
+		buf = appendUint64(buf, uint64(r.PayloadHandle))
+		if r.HasMeta && len(r.Meta) > 0 {
 			buf = append(buf, 1)
-			if buf, err = appendBytes32(buf, d.Meta); err != nil {
+			if buf, err = appendBytes32(buf, r.Meta); err != nil {
 				return nil, err
 			}
 		} else {
@@ -2233,7 +2224,7 @@ func encodeStoredDefers(defers []storedDefer) ([]byte, error) {
 	return buf, nil
 }
 
-func decodeStoredDefers(buf []byte) ([]storedDefer, error) {
+func decodeStoredSubRecords(buf []byte) ([]storedSubRecord, error) {
 	if len(buf) == 0 {
 		return nil, nil
 	}
@@ -2243,46 +2234,46 @@ func decodeStoredDefers(buf []byte) ([]storedDefer, error) {
 	le := binary.LittleEndian
 	n := uint64(le.Uint16(buf[0:2]))
 	off := 2
-	// Minimum encoded size per defer: 2 (fnSlugLen) + 2 (hashedIDLen) + 8 (status) + 4 (inLen) + 8 (inHandle) + 1 (hasMeta) = 25.
-	if n*25 > uint64(len(buf)-off) {
+	// Minimum encoded size per sub-record: 2 (labelLen) + 2 (keyLen) + 1 (status) + 4 (payloadLen) + 8 (payloadHandle) + 1 (hasMeta) = 18.
+	if n*18 > uint64(len(buf)-off) {
 		return nil, ErrCorruptFrame
 	}
-	out := make([]storedDefer, int(n))
+	out := make([]storedSubRecord, int(n))
 	for i := range out {
 		if len(buf)-off < 2 {
 			return nil, ErrCorruptFrame
 		}
-		fl := int(le.Uint16(buf[off : off+2]))
+		ll := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if fl > len(buf)-off {
+		if ll > len(buf)-off {
 			return nil, ErrCorruptFrame
 		}
-		fnSlug := string(buf[off : off+fl])
-		off += fl
+		label := string(buf[off : off+ll])
+		off += ll
 
 		if len(buf)-off < 2 {
 			return nil, ErrCorruptFrame
 		}
-		hl := int(le.Uint16(buf[off : off+2]))
+		kl := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if hl > len(buf)-off {
+		if kl > len(buf)-off {
 			return nil, ErrCorruptFrame
 		}
-		hashedID := string(buf[off : off+hl])
-		off += hl
+		key := string(buf[off : off+kl])
+		off += kl
 
-		if len(buf)-off < 21 { // 8 + 4 + 8 + 1
+		if len(buf)-off < 14 { // 1 + 4 + 8 + 1
 			return nil, ErrCorruptFrame
 		}
-		status := enums.DeferStatus(int64(le.Uint64(buf[off : off+8])))
-		off += 8
-		inLen := le.Uint32(buf[off : off+4])
+		status := buf[off]
+		off++
+		payloadLen := le.Uint32(buf[off : off+4])
 		off += 4
-		inHandle := SlabHandle(le.Uint64(buf[off : off+8]))
+		payloadHandle := SlabHandle(le.Uint64(buf[off : off+8]))
 		off += 8
 		hasMeta := buf[off] != 0
 		off++
-		var meta json.RawMessage
+		var meta []byte
 		if hasMeta {
 			if len(buf)-off < 4 {
 				return nil, ErrCorruptFrame
@@ -2300,47 +2291,49 @@ func decodeStoredDefers(buf []byte) ([]storedDefer, error) {
 			}
 			off += int(ml)
 		}
-		out[i] = storedDefer{
-			FnSlug:         fnSlug,
-			HashedID:       hashedID,
-			ScheduleStatus: status,
-			InputLen:       inLen,
-			InputHandle:    inHandle,
-			HasMeta:        hasMeta,
-			Meta:           meta,
+		out[i] = storedSubRecord{
+			Label:         label,
+			Key:           key,
+			Status:        status,
+			PayloadLen:    payloadLen,
+			PayloadHandle: payloadHandle,
+			HasMeta:       hasMeta,
+			Meta:          meta,
 		}
 	}
 	return out, nil
 }
 
-// --- Inbox state off-heap encoding ---
+// --- Mailbox state off-heap encoding ---
 
-type storedInboxState struct {
-	Waits    map[string]statev2.InboxWait
+type storedMailboxState struct {
+	Waits    map[string]statestore.MailboxWait
 	Closed   map[string]string
-	Answered map[string]statev2.InboxAnswer // key = inbox + "\x00" + waitID
+	Answered map[string]statestore.MailboxAnswer // key = mailbox + "\x00" + waitID
+	ItemTags map[string]string                   // itemID -> opaque mailbox tag (non-empty only)
 }
 
-func newStoredInboxState() *storedInboxState {
-	return &storedInboxState{
-		Waits:    make(map[string]statev2.InboxWait),
+func newStoredMailboxState() *storedMailboxState {
+	return &storedMailboxState{
+		Waits:    make(map[string]statestore.MailboxWait),
 		Closed:   make(map[string]string),
-		Answered: make(map[string]statev2.InboxAnswer),
+		Answered: make(map[string]statestore.MailboxAnswer),
+		ItemTags: make(map[string]string),
 	}
 }
 
-func inboxAnswerKey(inbox, waitID string) string {
-	return inbox + "\x00" + waitID
+func mailboxAnswerKey(mailbox, waitID string) string {
+	return mailbox + "\x00" + waitID
 }
 
-func encodeInboxState(st *storedInboxState) ([]byte, error) {
-	if st == nil || (len(st.Waits) == 0 && len(st.Closed) == 0 && len(st.Answered) == 0) {
+func encodeMailboxState(st *storedMailboxState) ([]byte, error) {
+	if st == nil || (len(st.Waits) == 0 && len(st.Closed) == 0 && len(st.Answered) == 0 && len(st.ItemTags) == 0) {
 		return nil, nil
 	}
 	var err error
 	buf := make([]byte, 0, 256)
 
-	// Waits sorted by Inbox
+	// Waits sorted by Mailbox
 	wKeys := make([]string, 0, len(st.Waits))
 	for k := range st.Waits {
 		wKeys = append(wKeys, k)
@@ -2349,27 +2342,17 @@ func encodeInboxState(st *storedInboxState) ([]byte, error) {
 	buf = appendUint32(buf, uint32(len(wKeys)))
 	for _, k := range wKeys {
 		w := st.Waits[k]
-		if buf, err = appendString16(buf, w.ID); err != nil {
+		if buf, err = appendString16(buf, w.WaitID); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, w.Inbox); err != nil {
+		if buf, err = appendString16(buf, w.Mailbox); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, w.Seen); err != nil {
+		if buf, err = appendString16(buf, w.SeenItemID); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, w.Incoming); err != nil {
-			return nil, err
-		}
-		if buf, err = appendString16(buf, w.GroupID); err != nil {
-			return nil, err
-		}
-		if buf, err = appendString16(buf, w.ParallelCoalesceKey); err != nil {
-			return nil, err
-		}
-		buf = appendUint64(buf, uint64(int64(w.ParallelMode)))
 		var flags byte
-		if w.Timer {
+		if w.RequirePending {
 			flags |= 1 << 0
 		}
 		if w.Batch != nil {
@@ -2384,19 +2367,16 @@ func encodeInboxState(st *storedInboxState) ([]byte, error) {
 				flags |= 1 << 4
 			}
 		}
-		if w.MaxAttempts != nil {
-			flags |= 1 << 5
-		}
 		buf = append(buf, flags)
 		if w.Batch != nil && w.Batch.Max != nil {
 			buf = appendUint64(buf, uint64(int64(*w.Batch.Max)))
 		}
-		if w.MaxAttempts != nil {
-			buf = appendUint64(buf, uint64(int64(*w.MaxAttempts)))
+		if buf, err = appendBytes32(buf, w.Meta); err != nil {
+			return nil, err
 		}
 	}
 
-	// Closed sorted by Inbox
+	// Closed sorted by Mailbox
 	cKeys := make([]string, 0, len(st.Closed))
 	for k := range st.Closed {
 		cKeys = append(cKeys, k)
@@ -2412,34 +2392,52 @@ func encodeInboxState(st *storedInboxState) ([]byte, error) {
 		}
 	}
 
-	// Answered sorted by (Inbox, WaitID)
-	ans := make([]statev2.InboxAnswer, 0, len(st.Answered))
+	// Answered sorted by (Mailbox, WaitID)
+	ans := make([]statestore.MailboxAnswer, 0, len(st.Answered))
 	for _, a := range st.Answered {
 		ans = append(ans, a)
 	}
 	sort.Slice(ans, func(i, j int) bool {
-		if ans[i].Inbox != ans[j].Inbox {
-			return ans[i].Inbox < ans[j].Inbox
+		if ans[i].Mailbox != ans[j].Mailbox {
+			return ans[i].Mailbox < ans[j].Mailbox
 		}
 		return ans[i].WaitID < ans[j].WaitID
 	})
 	buf = appendUint32(buf, uint32(len(ans)))
 	for _, a := range ans {
-		if buf, err = appendString16(buf, a.Inbox); err != nil {
+		if buf, err = appendString16(buf, a.Mailbox); err != nil {
 			return nil, err
 		}
 		if buf, err = appendString16(buf, a.WaitID); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, a.MessageStep); err != nil {
+		if buf, err = appendString16(buf, a.ItemID); err != nil {
+			return nil, err
+		}
+	}
+
+	// ItemTags sorted by ItemID (non-empty tags only)
+	tKeys := make([]string, 0, len(st.ItemTags))
+	for k, v := range st.ItemTags {
+		if v != "" {
+			tKeys = append(tKeys, k)
+		}
+	}
+	sort.Strings(tKeys)
+	buf = appendUint32(buf, uint32(len(tKeys)))
+	for _, k := range tKeys {
+		if buf, err = appendString16(buf, k); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, st.ItemTags[k]); err != nil {
 			return nil, err
 		}
 	}
 	return buf, nil
 }
 
-func decodeInboxState(buf []byte) (*storedInboxState, error) {
-	st := newStoredInboxState()
+func decodeMailboxState(buf []byte) (*storedMailboxState, error) {
+	st := newStoredMailboxState()
 	if len(buf) == 0 {
 		return st, nil
 	}
@@ -2464,43 +2462,32 @@ func decodeInboxState(buf []byte) (*storedInboxState, error) {
 	}
 	nWaits := uint64(le.Uint32(buf[off : off+4]))
 	off += 4
-	// Minimum wait size: 6*2 + 8 (ParallelMode) + 1 (flags) = 21 bytes.
-	if nWaits*21 > uint64(len(buf)-off) {
+	// Minimum wait size: 3*2 (strings) + 1 (flags) + 4 (metaLen) = 11 bytes.
+	if nWaits*11 > uint64(len(buf)-off) {
 		return nil, ErrCorruptFrame
 	}
 	for i := uint64(0); i < nWaits; i++ {
 		var (
-			w   statev2.InboxWait
+			w   statestore.MailboxWait
 			err error
 		)
-		if w.ID, err = readStr(); err != nil {
+		if w.WaitID, err = readStr(); err != nil {
 			return nil, err
 		}
-		if w.Inbox, err = readStr(); err != nil {
+		if w.Mailbox, err = readStr(); err != nil {
 			return nil, err
 		}
-		if w.Seen, err = readStr(); err != nil {
+		if w.SeenItemID, err = readStr(); err != nil {
 			return nil, err
 		}
-		if w.Incoming, err = readStr(); err != nil {
-			return nil, err
-		}
-		if w.GroupID, err = readStr(); err != nil {
-			return nil, err
-		}
-		if w.ParallelCoalesceKey, err = readStr(); err != nil {
-			return nil, err
-		}
-		if len(buf)-off < 9 { // 8 (ParallelMode) + 1 (flags)
+		if len(buf)-off < 1 {
 			return nil, ErrCorruptFrame
 		}
-		w.ParallelMode = enums.ParallelMode(int64(le.Uint64(buf[off : off+8])))
-		off += 8
 		flags := buf[off]
 		off++
-		w.Timer = flags&(1<<0) != 0
+		w.RequirePending = flags&(1<<0) != 0
 		if flags&(1<<1) != 0 {
-			b := &statev2.InboxBatch{
+			b := &statestore.MailboxBatch{
 				Drain:  flags&(1<<2) != 0,
 				Unread: flags&(1<<3) != 0,
 			}
@@ -2514,15 +2501,20 @@ func decodeInboxState(buf []byte) (*storedInboxState, error) {
 			}
 			w.Batch = b
 		}
-		if flags&(1<<5) != 0 {
-			if len(buf)-off < 8 {
-				return nil, ErrCorruptFrame
-			}
-			v := int(int64(le.Uint64(buf[off : off+8])))
-			off += 8
-			w.MaxAttempts = &v
+		if len(buf)-off < 4 {
+			return nil, ErrCorruptFrame
 		}
-		st.Waits[w.Inbox] = w
+		ml := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if ml > uint64(len(buf)-off) {
+			return nil, ErrCorruptFrame
+		}
+		if ml > 0 {
+			w.Meta = make([]byte, int(ml))
+			copy(w.Meta, buf[off:off+int(ml)])
+			off += int(ml)
+		}
+		st.Waits[w.Mailbox] = w
 	}
 
 	if len(buf)-off < 4 {
@@ -2534,15 +2526,15 @@ func decodeInboxState(buf []byte) (*storedInboxState, error) {
 		return nil, ErrCorruptFrame
 	}
 	for i := uint64(0); i < nClosed; i++ {
-		inbox, err := readStr()
+		mailbox, err := readStr()
 		if err != nil {
 			return nil, err
 		}
-		stepID, err := readStr()
+		itemID, err := readStr()
 		if err != nil {
 			return nil, err
 		}
-		st.Closed[inbox] = stepID
+		st.Closed[mailbox] = itemID
 	}
 
 	if len(buf)-off < 4 {
@@ -2555,52 +2547,42 @@ func decodeInboxState(buf []byte) (*storedInboxState, error) {
 	}
 	for i := uint64(0); i < nAns; i++ {
 		var (
-			a   statev2.InboxAnswer
+			a   statestore.MailboxAnswer
 			err error
 		)
-		if a.Inbox, err = readStr(); err != nil {
+		if a.Mailbox, err = readStr(); err != nil {
 			return nil, err
 		}
 		if a.WaitID, err = readStr(); err != nil {
 			return nil, err
 		}
-		if a.MessageStep, err = readStr(); err != nil {
+		if a.ItemID, err = readStr(); err != nil {
 			return nil, err
 		}
-		st.Answered[inboxAnswerKey(a.Inbox, a.WaitID)] = a
+		st.Answered[mailboxAnswerKey(a.Mailbox, a.WaitID)] = a
+	}
+
+	if len(buf)-off >= 4 {
+		nTags := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if nTags*4 > uint64(len(buf)-off) {
+			return nil, ErrCorruptFrame
+		}
+		for i := uint64(0); i < nTags; i++ {
+			itemID, err := readStr()
+			if err != nil {
+				return nil, err
+			}
+			tag, err := readStr()
+			if err != nil {
+				return nil, err
+			}
+			if tag != "" {
+				st.ItemTags[itemID] = tag
+			}
+		}
 	}
 	return st, nil
-}
-
-// maybeInboxPayload performs a fast byte scan to avoid JSON parsing for
-// non-inbox steps during inboxCut scans while never skipping JSON-escaped keys
-// such as "inngest\/inbox" or "\u002f".
-var (
-	inboxWordMarker     = []byte("inbox")
-	unicodeEscapeMarker = []byte(`\u`)
-)
-
-func maybeInboxPayload(raw []byte) bool {
-	return bytes.Contains(raw, inboxWordMarker) || bytes.Contains(raw, unicodeEscapeMarker)
-}
-
-func isInboxMessageStep(raw []byte, inbox string) bool {
-	if len(raw) == 0 || !maybeInboxPayload(raw) {
-		return false
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return false
-	}
-	v, ok := obj["inngest/inbox"]
-	if !ok {
-		return false
-	}
-	var s string
-	if err := json.Unmarshal(v, &s); err != nil {
-		return false
-	}
-	return s == inbox
 }
 
 // normalizeEvents validates raw event JSON payloads on the zero-copy hot path:
@@ -2653,9 +2635,9 @@ func freeRunChunks(alloc *SlabAllocator, headHandle SlabHandle, hint uint32) {
 
 	if hdr.DefersHandle != InvalidHandle {
 		if defBuf, err := readBlobChain(alloc, hdr.DefersHandle, hint); err == nil {
-			if defs, err := decodeStoredDefers(defBuf); err == nil {
-				for _, d := range defs {
-					freeChunkChain(alloc, d.InputHandle, hint)
+			if recs, err := decodeStoredSubRecords(defBuf); err == nil {
+				for _, r := range recs {
+					freeChunkChain(alloc, r.PayloadHandle, hint)
 				}
 			}
 		}

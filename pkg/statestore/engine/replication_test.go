@@ -121,7 +121,7 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 					errs <- fmt.Errorf("shard %d create %d: %w", shardID, r, err)
 					return
 				}
-				if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, r)), 0); err != nil {
+				if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, r)), 0, ""); err != nil {
 					errs <- fmt.Errorf("shard %d step %d: %w", shardID, r, err)
 					return
 				}
@@ -283,7 +283,7 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"ok"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"ok"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	claim, err := extClaim(ctx, eng, statev2.Metadata{ID: id})
@@ -316,7 +316,7 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "k2")); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Create expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`1`), 0); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`1`), 0, ""); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveStep expected ErrFenced, got %v", err)
 	}
 	if err := eng.UpdateMetadata(ctx, id, statev2.MutableConfig{HasAI: true}); !errors.Is(err, engine.ErrFenced) {
@@ -334,29 +334,29 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if err := extMigrate(ctx, eng, statev2.MigrateState{Metadata: statev2.Metadata{ID: id2}}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Migrate expected ErrFenced, got %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "h1"}, extDeferLimits); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("SaveDefer expected ErrFenced, got %v", err)
+	if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "h1"}, MaxCount: 20}); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("PutSubRecord expected ErrFenced, got %v", err)
 	}
-	if err := eng.SetDeferStatus(ctx, id, "h1", enums.DeferStatusScheduled); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("SetDeferStatus expected ErrFenced, got %v", err)
+	if err := eng.SetSubRecordStatus(ctx, id, "h1", uint8(enums.DeferStatusScheduled), false); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("SetSubRecordStatus expected ErrFenced, got %v", err)
 	}
-	if err := eng.SaveRejectedDefer(ctx, id, "fn", "h2", extDeferLimits); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("SaveRejectedDefer expected ErrFenced, got %v", err)
+	if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "h2", Status: uint8(enums.DeferStatusRejected)}, MaxCount: 20}); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("PutSubRecord rejected expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{Inbox: "i", StepID: "m1", Value: []byte(`1`)}); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("SaveInboxMessage expected ErrFenced, got %v", err)
+	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{Mailbox: "i", ItemID: "m1", Value: []byte(`1`)}); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("SaveMailboxItem expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{Inbox: "i", ID: "w1"}); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("RecordInboxWait expected ErrFenced, got %v", err)
+	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{Mailbox: "i", WaitID: "w1"}); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("RecordMailboxWait expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.TimeoutInboxWait(ctx, id, "i", "w1", []byte(`null`)); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("TimeoutInboxWait expected ErrFenced, got %v", err)
+	if _, err := eng.TimeoutMailboxWait(ctx, id, "i", "w1", []byte(`null`)); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("TimeoutMailboxWait expected ErrFenced, got %v", err)
 	}
-	if _, _, err := eng.CloseInbox(ctx, id, statev2.InboxClose{Inbox: "i", StepID: "c1"}); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("CloseInbox expected ErrFenced, got %v", err)
+	if _, _, err := eng.CloseMailbox(ctx, id, statestore.MailboxClose{Mailbox: "i", ItemID: "c1"}); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("CloseMailbox expected ErrFenced, got %v", err)
 	}
-	if err := eng.DeleteInboxWait(ctx, id, "i", "w1"); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("DeleteInboxWait expected ErrFenced, got %v", err)
+	if err := eng.DeleteMailboxWait(ctx, id, "i", "w1"); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("DeleteMailboxWait expected ErrFenced, got %v", err)
 	}
 	if _, err := extClaim(ctx, eng, statev2.Metadata{ID: id2}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("ClaimFinalization expected ErrFenced, got %v", err)
@@ -370,7 +370,7 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if eng.IsFenced() || eng.Term() != 4 {
 		t.Fatalf("after Unfence(4): fenced=%v term=%d", eng.IsFenced(), eng.Term())
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"resumed"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"resumed"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep after Unfence: %v", err)
 	}
 	wTerm, wDur, _, _ = eng.WALState()
@@ -449,7 +449,7 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	if _, err := extCreate(ctx, prim, makeRepCreateState(id1, "idem-1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id1, "step-a", []byte(`{"a":1}`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, id1, "step-a", []byte(`{"a":1}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	if err := prim.UpdateMetadata(ctx, id1, statev2.MutableConfig{RequestVersion: 5, HasAI: true, ForceStepPlan: true}); err != nil {
@@ -461,32 +461,32 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	if err := prim.SavePending(ctx, id1, []string{"p1", "p2"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := prim.SaveDefer(ctx, id1, statev2.Defer{FnSlug: "fn-d", HashedID: "dh1", ScheduleStatus: enums.DeferStatusScheduled, Input: json.RawMessage(`{"x":1}`), Meta: json.RawMessage(`{"m":1}`)}, extDeferLimits); err != nil {
-		t.Fatalf("SaveDefer: %v", err)
+	if err := prim.PutSubRecord(ctx, id1, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn-d", Key: "dh1", Status: uint8(enums.DeferStatusScheduled), Payload: []byte(`{"x":1}`), Meta: []byte(`{"m":1}`)}, MaxCount: 20, MaxAggPayload: 4 << 20, OverflowStatus: uint8(enums.DeferStatusRejected), RejectOnOverflow: true}); err != nil {
+		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if err := prim.SetDeferStatus(ctx, id1, "dh1", enums.DeferStatusAborted); err != nil {
-		t.Fatalf("SetDeferStatus: %v", err)
+	if err := prim.SetSubRecordStatus(ctx, id1, "dh1", uint8(enums.DeferStatusAborted), true); err != nil {
+		t.Fatalf("SetSubRecordStatus: %v", err)
 	}
-	if err := prim.SaveRejectedDefer(ctx, id1, "fn-r", "dh2", extDeferLimits); err != nil {
-		t.Fatalf("SaveRejectedDefer: %v", err)
+	if err := prim.PutSubRecord(ctx, id1, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn-r", Key: "dh2", Status: uint8(enums.DeferStatusRejected)}, MaxCount: 20}); err != nil {
+		t.Fatalf("PutSubRecord rejected: %v", err)
 	}
-	if _, err := prim.RecordInboxWait(ctx, id1, statev2.InboxWait{Inbox: "in1", ID: "w1"}); err != nil {
-		t.Fatalf("RecordInboxWait: %v", err)
+	if _, err := prim.RecordMailboxWait(ctx, id1, statestore.MailboxWait{Mailbox: "in1", WaitID: "w1"}); err != nil {
+		t.Fatalf("RecordMailboxWait: %v", err)
 	}
-	if _, err := prim.SaveInboxMessage(ctx, id1, statev2.InboxMessage{Inbox: "in1", StepID: "m1", Value: []byte(`"hi"`)}); err != nil {
-		t.Fatalf("SaveInboxMessage: %v", err)
+	if _, err := prim.SaveMailboxItem(ctx, id1, statestore.MailboxAppendReq{Mailbox: "in1", ItemID: "m1", Value: []byte(`"hi"`)}); err != nil {
+		t.Fatalf("SaveMailboxItem: %v", err)
 	}
-	if _, err := prim.RecordInboxWait(ctx, id1, statev2.InboxWait{Inbox: "in2", ID: "w2"}); err != nil {
-		t.Fatalf("RecordInboxWait 2: %v", err)
+	if _, err := prim.RecordMailboxWait(ctx, id1, statestore.MailboxWait{Mailbox: "in2", WaitID: "w2"}); err != nil {
+		t.Fatalf("RecordMailboxWait 2: %v", err)
 	}
-	if _, err := prim.TimeoutInboxWait(ctx, id1, "in2", "w2", []byte(`"to"`)); err != nil {
-		t.Fatalf("TimeoutInboxWait: %v", err)
+	if _, err := prim.TimeoutMailboxWait(ctx, id1, "in2", "w2", []byte(`"to"`)); err != nil {
+		t.Fatalf("TimeoutMailboxWait: %v", err)
 	}
-	if err := prim.DeleteInboxWait(ctx, id1, "in2", "w2"); err != nil {
-		t.Fatalf("DeleteInboxWait: %v", err)
+	if err := prim.DeleteMailboxWait(ctx, id1, "in2", "w2"); err != nil {
+		t.Fatalf("DeleteMailboxWait: %v", err)
 	}
-	if _, _, err := prim.CloseInbox(ctx, id1, statev2.InboxClose{Inbox: "in1", StepID: "close-1"}); err != nil {
-		t.Fatalf("CloseInbox: %v", err)
+	if _, _, err := prim.CloseMailbox(ctx, id1, statestore.MailboxClose{Mailbox: "in1", ItemID: "close-1"}); err != nil {
+		t.Fatalf("CloseMailbox: %v", err)
 	}
 
 	// Create + Delete id2 (populates recent deleted tombstones).
@@ -540,8 +540,8 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 					return
 				default:
 					_, _ = foll.LoadState(ctx, id1)
-					_, _ = foll.LoadDefers(ctx, id1)
-					_, _ = foll.LoadInboxWaits(ctx, id1)
+					_, _ = foll.LoadSubRecords(ctx, id1)
+					_, _ = foll.LoadMailboxWaits(ctx, id1)
 					_, _ = foll.Exists(ctx, id2)
 					_, _ = foll.LoadState(ctx, id3)
 				}
@@ -576,15 +576,15 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 		if !reflect.DeepEqual(ps, fs) {
 			t.Fatalf("state mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, ps, fs)
 		}
-		pd, _ := prim.LoadDefers(ctx, id)
-		fd, _ := foll.LoadDefers(ctx, id)
+		pd, _ := prim.LoadSubRecords(ctx, id)
+		fd, _ := foll.LoadSubRecords(ctx, id)
 		if !reflect.DeepEqual(pd, fd) {
-			t.Fatalf("defers mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pd, fd)
+			t.Fatalf("sub-records mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pd, fd)
 		}
-		pi, _ := prim.LoadInboxWaits(ctx, id)
-		fi, _ := foll.LoadInboxWaits(ctx, id)
+		pi, _ := prim.LoadMailboxWaits(ctx, id)
+		fi, _ := foll.LoadMailboxWaits(ctx, id)
 		if !reflect.DeepEqual(pi, fi) {
-			t.Fatalf("inbox mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pi, fi)
+			t.Fatalf("mailbox waits mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pi, fi)
 		}
 		pp, _ := prim.LoadPending(ctx, id)
 		fp, _ := foll.LoadPending(ctx, id)
@@ -718,7 +718,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		<-wctx.Done()
 		return wctx.Err()
 	})
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"uncommitted"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"uncommitted"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	stepLSN := <-lastStagedCh
@@ -739,7 +739,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	if err := eng.FlushRun(id.RunID); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"delta"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"delta"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep delta: %v", err)
 	}
 	deltaLSN := <-lastStagedCh
@@ -833,15 +833,15 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 			stepSize = 300 << 10 // triggers Jumbo block when flushed to cold
 		}
 		stepVal := fmt.Sprintf(`{"s":%q}`, bytes.Repeat([]byte("A"), stepSize))
-		if _, err := prim.SaveStep(ctx, ids[i], "s1", []byte(stepVal), 0); err != nil {
+		if _, err := prim.SaveStep(ctx, ids[i], "s1", []byte(stepVal), 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
-	if err := prim.SaveDefer(ctx, ids[1], statev2.Defer{FnSlug: "fn", HashedID: "d1", ScheduleStatus: enums.DeferStatusScheduled}, extDeferLimits); err != nil {
-		t.Fatalf("SaveDefer: %v", err)
+	if err := prim.PutSubRecord(ctx, ids[1], statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "d1", Status: uint8(enums.DeferStatusScheduled)}, MaxCount: 20}); err != nil {
+		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if _, err := prim.RecordInboxWait(ctx, ids[2], statev2.InboxWait{Inbox: "in", ID: "w1"}); err != nil {
-		t.Fatalf("RecordInboxWait: %v", err)
+	if _, err := prim.RecordMailboxWait(ctx, ids[2], statestore.MailboxWait{Mailbox: "in", WaitID: "w1"}); err != nil {
+		t.Fatalf("RecordMailboxWait: %v", err)
 	}
 	if _, err := extClaim(ctx, prim, statev2.Metadata{ID: ids[3]}); err != nil {
 		t.Fatalf("ClaimFinalization: %v", err)
@@ -871,7 +871,7 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 	if _, err := extCreate(ctx, prim, makeRepCreateState(postID, "post-snap-key")); err != nil {
 		t.Fatalf("post-snap Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, ids[1], "s-post", []byte(`"after-snap"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, ids[1], "s-post", []byte(`"after-snap"`), 0, ""); err != nil {
 		t.Fatalf("post-snap SaveStep: %v", err)
 	}
 	_, finalLSN, _, _ := prim.WALState()
@@ -1038,13 +1038,13 @@ func TestRebuildFromWAL_DropsUncommittedWrites(t *testing.T) {
 	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "c2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id2, "committed-step", []byte(`"yes"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id2, "committed-step", []byte(`"yes"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep committed: %v", err)
 	}
 	_, committedLSN, _, _ := eng.WALState()
 
 	// Uncommitted writes (written before primary was deposed).
-	if _, err := eng.SaveStep(ctx, id2, "uncommitted-step", []byte(`"no"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id2, "uncommitted-step", []byte(`"no"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep uncommitted: %v", err)
 	}
 	if _, err := extCreate(ctx, eng, makeRepCreateState(idUncommitted, "u3")); err != nil {
@@ -1312,7 +1312,7 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 		t.Fatalf("Create id2: %v", err)
 	}
 	for i := 0; i < 6; i++ {
-		if _, err := eng.SaveStep(ctx, id2, fmt.Sprintf("s%d", i), bytes.Repeat([]byte(`"x"`), 60), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id2, fmt.Sprintf("s%d", i), bytes.Repeat([]byte(`"x"`), 60), 0, ""); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	}
@@ -1629,17 +1629,17 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	if _, err := extCreate(ctx, eng, cs); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "step-1", []byte(`{"r":1}`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "step-1", []byte(`{"r":1}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep 1: %v", err)
 	}
 	if err := eng.SavePending(ctx, id, []string{"pend-1"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "dh1", ScheduleStatus: enums.DeferStatusScheduled, Meta: json.RawMessage(`{"m":1}`)}, extDeferLimits); err != nil {
-		t.Fatalf("SaveDefer: %v", err)
+	if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "dh1", Status: uint8(enums.DeferStatusScheduled), Meta: []byte(`{"m":1}`)}, MaxCount: 20}); err != nil {
+		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{Inbox: "ib1", ID: "w1"}); err != nil {
-		t.Fatalf("RecordInboxWait: %v", err)
+	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{Mailbox: "ib1", WaitID: "w1"}); err != nil {
+		t.Fatalf("RecordMailboxWait: %v", err)
 	}
 
 	verify := func(label string, wantSteps int) {
@@ -1669,11 +1669,11 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 		if len(snap.Pending) != 1 || snap.Pending[0] != "pend-1" {
 			t.Fatalf("%s pending=%v, want [pend-1]", label, snap.Pending)
 		}
-		if _, ok := snap.DefersMeta["dh1"]; !ok {
-			t.Fatalf("%s missing dh1 in DefersMeta", label)
+		if _, ok := snap.SubRecordsMeta["dh1"]; !ok {
+			t.Fatalf("%s missing dh1 in SubRecordsMeta", label)
 		}
-		if len(snap.InboxWaits.Waits) != 1 || snap.InboxWaits.Waits[0].Inbox != "ib1" {
-			t.Fatalf("%s inbox waits mismatch: %+v", label, snap.InboxWaits)
+		if len(snap.MailboxWaits.Waits) != 1 || snap.MailboxWaits.Waits[0].Mailbox != "ib1" {
+			t.Fatalf("%s mailbox waits mismatch: %+v", label, snap.MailboxWaits)
 		}
 	}
 
@@ -1687,7 +1687,7 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	verify("cold", 1)
 
 	// 3. TierColdWithHotDelta
-	if _, err := eng.SaveStep(ctx, id, "step-2", []byte(`{"r":2}`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "step-2", []byte(`{"r":2}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep 2: %v", err)
 	}
 	verify("cold+delta", 2)
@@ -1974,7 +1974,7 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 	// demotion or leadership transfer). Subsequent mutations must fail closed
 	// with ErrFenced and must never locally advance CommittedLSN.
 	eng.SetReplicationHook(nil)
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"unreplicated"`), 0); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"unreplicated"`), 0, ""); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveStep without hook err=%v, want ErrFenced", err)
 	}
 	if got := eng.CommittedLSN(); got != committedBefore {
@@ -1983,7 +1983,7 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 
 	// Explicitly disabling commit tracking restores standalone single-node commits.
 	eng.EnableCommitTracking(false)
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"standalone"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"standalone"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep in standalone mode: %v", err)
 	}
 	if got := eng.CommittedLSN(); got <= committedBefore {
@@ -2122,7 +2122,7 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 			t.Fatalf("prim Create %d: %v", r, err)
 		}
 		for s := 0; s < stepsPerRun; s++ {
-			if _, err := prim.SaveStep(ctx, rid, fmt.Sprintf("step-%d", s), []byte(fmt.Sprintf(`{"v":%d}`, s)), 0); err != nil {
+			if _, err := prim.SaveStep(ctx, rid, fmt.Sprintf("step-%d", s), []byte(fmt.Sprintf(`{"v":%d}`, s)), 0, ""); err != nil {
 				t.Fatalf("prim SaveStep %d/%d: %v", r, s, err)
 			}
 		}
@@ -2420,7 +2420,7 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 	if _, err := extCreate(ctx, prim, makeRepCreateState(snapID, "snap-install-k1")); err != nil {
 		t.Fatalf("prim Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, snapID, "s1", []byte(`"from-primary"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, snapID, "s1", []byte(`"from-primary"`), 0, ""); err != nil {
 		t.Fatalf("prim SaveStep: %v", err)
 	}
 	term, snapLSN, _, ph := prim.WALState()
@@ -2813,7 +2813,7 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "tel-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 
@@ -3017,7 +3017,7 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "reclaim-k2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id2, "step-1", []byte(`"ok"`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id2, "step-1", []byte(`"ok"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep id2: %v", err)
 	}
 
@@ -3201,7 +3201,7 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 	// and the underlying hook error.
 	depErr := fmt.Errorf("deposed: %w", engine.ErrFenced)
 	hookErr.Store(&depErr)
-	_, err = eng.SaveStep(ctx, id, "s-hook", []byte(`"v"`), 0)
+	_, err = eng.SaveStep(ctx, id, "s-hook", []byte(`"v"`), 0, "")
 	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("post-stage hook error = %v, want ErrMutationOutcomeUnknown + ErrFenced", err)
 	}
@@ -3237,7 +3237,7 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 		}
 		return obsErr
 	})
-	_, err = eng.SaveStep(ctx, id, "s-obs", []byte(`"v2"`), 0)
+	_, err = eng.SaveStep(ctx, id, "s-obs", []byte(`"v2"`), 0, "")
 	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, obsErr) {
 		t.Fatalf("post-stage observer error = %v, want ErrMutationOutcomeUnknown + obsErr", err)
 	}
@@ -3298,7 +3298,7 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 				return
 			default:
 			}
-			if _, err := prim.SaveStep(ctx, id, fmt.Sprintf("s%d", i), []byte(`"v"`), 0); err != nil {
+			if _, err := prim.SaveStep(ctx, id, fmt.Sprintf("s%d", i), []byte(`"v"`), 0, ""); err != nil {
 				return
 			}
 		}
@@ -3451,7 +3451,7 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "foll-ckpt-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`{"v":1}`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`{"v":1}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 
@@ -3793,7 +3793,7 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 		if _, err := extCreate(ctx, foll, makeRepCreateState(ids[i], fmt.Sprintf("cm-k%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := foll.SaveStep(ctx, ids[i], "s", []byte(`"x"`), 0); err != nil {
+		if _, err := foll.SaveStep(ctx, ids[i], "s", []byte(`"x"`), 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
@@ -3902,7 +3902,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	ctxA, cancelA := context.WithCancel(ctx)
 	firstErrCh := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveStep(ctxA, id, "s1", []byte(`"step-data"`), 0)
+		_, err := eng.SaveStep(ctxA, id, "s1", []byte(`"step-data"`), 0, "")
 		firstErrCh <- err
 	}()
 	s1LSN := <-entered
@@ -3915,7 +3915,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	// None of them may ack as idempotent until s1LSN commits!
 	retryStepCh := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0)
+		_, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0, "")
 		retryStepCh <- err
 	}()
 
@@ -3936,10 +3936,10 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 
 	retryInboxCh := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
-			Inbox:  "in1",
-			StepID: "s1",
-			Value:  []byte(`"step-data"`),
+		_, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+			Mailbox: "in1",
+			ItemID:  "s1",
+			Value:   []byte(`"step-data"`),
 		})
 		retryInboxCh <- err
 	}()
@@ -3980,15 +3980,15 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	// Now unfence and commit s1LSN: idempotent retry must succeed cleanly.
 	eng.Unfence(2)
 	eng.SetCommittedLSN(s1LSN)
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0); !errors.Is(err, statestore.ErrIdempotentItem) {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0, ""); !errors.Is(err, statestore.ErrIdempotentItem) {
 		t.Fatalf("SaveStep after commit = %v, want ErrIdempotentResponse", err)
 	}
-	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
-		Inbox:  "in1",
-		StepID: "s1",
-		Value:  []byte(`"step-data"`),
+	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+		Mailbox: "in1",
+		ItemID:  "s1",
+		Value:   []byte(`"step-data"`),
 	}); err != nil {
-		t.Fatalf("SaveInboxMessage after commit = %v, want nil", err)
+		t.Fatalf("SaveMailboxItem after commit = %v, want nil", err)
 	}
 	close(unblock)
 }
@@ -4064,7 +4064,7 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 	if _, err := extCreate(ctx, prim, makeRepCreateState(idB, "per-run-b")); err != nil {
 		t.Fatalf("Create B: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, idA, "s1", []byte(`"a1"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, idA, "s1", []byte(`"a1"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep A: %v", err)
 	}
 
@@ -4372,7 +4372,7 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "foll-sync-k1")); err != nil {
 		t.Fatalf("primary Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"ok"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"ok"`), 0, ""); err != nil {
 		t.Fatalf("primary SaveStep: %v", err)
 	}
 
@@ -4528,7 +4528,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 		// Hook errors must wrap ErrMutationOutcomeUnknown.
 		repErr := errors.New("quorum lost")
 		injectHookErr.Store(&repErr)
-		if _, err := eng.SaveStep(ctx, id, "s-err", []byte(`"v"`), 0); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, repErr) {
+		if _, err := eng.SaveStep(ctx, id, "s-err", []byte(`"v"`), 0, ""); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, repErr) {
 			t.Fatalf("SaveStep hook error = %v, want ErrMutationOutcomeUnknown + quorum lost", err)
 		}
 		injectHookErr.Store(nil)
@@ -4537,7 +4537,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 		fs.mu.Lock()
 		fs.failSegSync = errors.New("nvme write error")
 		fs.mu.Unlock()
-		if _, err := eng.SaveStep(ctx, id, "s-disk-err", []byte(`"v2"`), 0); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
+		if _, err := eng.SaveStep(ctx, id, "s-disk-err", []byte(`"v2"`), 0, ""); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
 			t.Fatalf("SaveStep local sync error = %v, want ErrMutationOutcomeUnknown + ErrWALHalted", err)
 		}
 	})
@@ -4598,7 +4598,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 		fs.failSegSync = errors.New("nvme failure")
 		fs.mu.Unlock()
 
-		_, err = eng.SaveStep(ctx, id, "s-fail", []byte(`"v"`), 0)
+		_, err = eng.SaveStep(ctx, id, "s-fail", []byte(`"v"`), 0, "")
 		if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
 			t.Fatalf("SaveStep with failed WaitDurable = %v, want ErrMutationOutcomeUnknown + ErrWALHalted", err)
 		}
@@ -4912,7 +4912,7 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		t.Fatalf("prim ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
 	prim.SetCommittedLSN(4)
-	if _, err := prim.SaveStep(ctx, run1, "step-1", []byte(`{"ok":true}`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, run1, "step-1", []byte(`{"ok":true}`), 0, ""); err != nil {
 		t.Fatalf("prim SaveStep run1: %v", err)
 	}
 	prim.SetCommittedLSN(5)
@@ -5114,49 +5114,87 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 		{
 			name: "size_cap_rejected_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveDefer(ctx, id, statev2.Defer{
-					FnSlug:         "app-fn",
-					HashedID:       "d-over",
-					ScheduleStatus: enums.DeferStatusAfterRun,
-					Input:          over2M,
-				}, extDeferLimits)
+				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:   "app-fn",
+						Key:     "d-over",
+						Status:  uint8(enums.DeferStatusAfterRun),
+						Payload: over2M,
+					},
+					MaxCount:         20,
+					MaxAggPayload:    4 << 20,
+					OverflowStatus:   uint8(enums.DeferStatusRejected),
+					RejectOnOverflow: true,
+				})
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveDefer(ctx, id, statev2.Defer{
-					FnSlug:         "app-fn",
-					HashedID:       "d-over",
-					ScheduleStatus: enums.DeferStatusAfterRun,
-					Input:          over2M,
-				}, extDeferLimits)
+				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:   "app-fn",
+						Key:     "d-over",
+						Status:  uint8(enums.DeferStatusAfterRun),
+						Payload: over2M,
+					},
+					MaxCount:         20,
+					MaxAggPayload:    4 << 20,
+					OverflowStatus:   uint8(enums.DeferStatusRejected),
+					RejectOnOverflow: true,
+				})
 			},
 			wantFirst: statestore.ErrAggregateExceeded,
 		},
 		{
 			name: "normal_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveDefer(ctx, id, statev2.Defer{
-					FnSlug:         "app-fn",
-					HashedID:       "d-norm",
-					ScheduleStatus: enums.DeferStatusAfterRun,
-					Input:          json.RawMessage(`"ok"`),
-				}, extDeferLimits)
+				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:   "app-fn",
+						Key:     "d-norm",
+						Status:  uint8(enums.DeferStatusAfterRun),
+						Payload: []byte(`"ok"`),
+					},
+					MaxCount:         20,
+					MaxAggPayload:    4 << 20,
+					OverflowStatus:   uint8(enums.DeferStatusRejected),
+					RejectOnOverflow: true,
+				})
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveDefer(ctx, id, statev2.Defer{
-					FnSlug:         "app-fn",
-					HashedID:       "d-norm",
-					ScheduleStatus: enums.DeferStatusAfterRun,
-					Input:          json.RawMessage(`"ok"`),
-				}, extDeferLimits)
+				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:   "app-fn",
+						Key:     "d-norm",
+						Status:  uint8(enums.DeferStatusAfterRun),
+						Payload: []byte(`"ok"`),
+					},
+					MaxCount:         20,
+					MaxAggPayload:    4 << 20,
+					OverflowStatus:   uint8(enums.DeferStatusRejected),
+					RejectOnOverflow: true,
+				})
 			},
 		},
 		{
 			name: "save_rejected_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej", extDeferLimits)
+				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:  "app-fn",
+						Key:    "d-rej",
+						Status: uint8(enums.DeferStatusRejected),
+					},
+					MaxCount: 20,
+				})
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej", extDeferLimits)
+				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:  "app-fn",
+						Key:    "d-rej",
+						Status: uint8(enums.DeferStatusRejected),
+					},
+					MaxCount: 20,
+				})
 			},
 		},
 	}
@@ -5211,13 +5249,19 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 				if _, err := extCreate(ctx, eng, makeRepCreateState(id, fmt.Sprintf("idem-def-%d-%s", idx, mode))); err != nil {
 					t.Fatalf("Create: %v", err)
 				}
-				if err := eng.SaveDefer(ctx, id, statev2.Defer{
-					FnSlug:         "app-fn",
-					HashedID:       "d-base-3m",
-					ScheduleStatus: enums.DeferStatusAfterRun,
-					Input:          big3M,
-				}, extDeferLimits); err != nil {
-					t.Fatalf("SaveDefer base 3MiB: %v", err)
+				if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+					Record: statestore.SubRecord{
+						Label:   "app-fn",
+						Key:     "d-base-3m",
+						Status:  uint8(enums.DeferStatusAfterRun),
+						Payload: big3M,
+					},
+					MaxCount:         20,
+					MaxAggPayload:    4 << 20,
+					OverflowStatus:   uint8(enums.DeferStatusRejected),
+					RejectOnOverflow: true,
+				}); err != nil {
+					t.Fatalf("PutSubRecord base 3MiB: %v", err)
 				}
 
 				blockNext.Store(true)
@@ -5564,7 +5608,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	launchStep := func(name string) stepOp {
 		ch := make(chan error, 1)
 		go func() {
-			_, sErr := prim.SaveStep(ctx, id1, name, []byte(`"val-`+name+`"`), 0)
+			_, sErr := prim.SaveStep(ctx, id1, name, []byte(`"val-`+name+`"`), 0, "")
 			ch <- sErr
 		}()
 		return stepOp{errCh: ch}
@@ -5744,7 +5788,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	if _, err := extCreate(ctx, prim, makeRepCreateState(id2, "det-snap-k2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id2, "flushing-step", []byte(`"ok"`), 0); err != nil {
+	if _, err := prim.SaveStep(ctx, id2, "flushing-step", []byte(`"ok"`), 0, ""); err != nil {
 		t.Fatalf("SaveStep id2: %v", err)
 	}
 	snapTerm2, snapLSN2, _, snapHash2 := prim.WALState()

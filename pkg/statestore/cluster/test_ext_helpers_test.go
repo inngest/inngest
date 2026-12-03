@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/execution/state"
 	execstatestore "github.com/inngest/inngest/pkg/execution/state/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -13,20 +12,15 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/engine"
 )
 
-var extDeferLimits = statestore.SubRecordLimits{
-	MaxCount:    consts.MaxDefersPerRun,
-	MaxAggBytes: consts.MaxDeferInputAggregateSize,
-}
-
 type extKeyedBackend interface {
-	Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys) (statev2.State, error)
-	Migrate(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys) error
+	Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys, itemTags map[string]string) (statev2.State, error)
+	Migrate(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys, subRecords []statestore.SubRecord, mailboxWaits statestore.MailboxWaitSet, itemTags map[string]string) error
 }
 
 func extCreate(ctx context.Context, target any, cs statev2.CreateState) (statev2.State, error) {
 	switch t := target.(type) {
 	case extKeyedBackend:
-		return t.Create(ctx, cs, execstatestore.RecordKeysForCreate(cs.Metadata.ID, cs.Metadata.Config.Idempotency))
+		return t.Create(ctx, cs, execstatestore.RecordKeysForCreate(cs.Metadata.ID, cs.Metadata.Config.Idempotency), nil)
 	case statev2.RunService:
 		return t.Create(ctx, cs)
 	default:
@@ -36,8 +30,10 @@ func extCreate(ctx context.Context, target any, cs statev2.CreateState) (statev2
 
 func extMigrate(ctx context.Context, target any, ms statev2.MigrateState) error {
 	switch t := target.(type) {
-	case extKeyedBackend:
-		return t.Migrate(ctx, ms, execstatestore.RecordKeysForCreate(ms.Metadata.ID, ms.Metadata.Config.Idempotency))
+	case *cluster.Client:
+		return execstatestore.New(t).Migrate(ctx, ms)
+	case *engine.Engine:
+		return execstatestore.NewEngineService(t).Migrate(ctx, ms)
 	case statev2.RunService:
 		return t.Migrate(ctx, ms)
 	default:

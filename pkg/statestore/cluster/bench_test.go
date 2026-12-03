@@ -298,7 +298,7 @@ func BenchmarkCluster2NodeTCPHotRead(b *testing.B) {
 		if _, err := extCreate(ctx, bc.client, benchCreateState(id)); err != nil {
 			b.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
+		if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload, 0, ""); err != nil {
 			b.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		ids[i] = id
@@ -395,7 +395,7 @@ func BenchmarkCluster2NodeTCPHotWrite(b *testing.B) {
 			local = append(local, time.Since(t0).Nanoseconds())
 
 			t1 := time.Now()
-			if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
+			if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload, 0, ""); err != nil {
 				b.Errorf("SaveStep: %v", err)
 				return
 			}
@@ -436,7 +436,7 @@ func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
 		if _, err := extCreate(ctx, bc.client, benchCreateState(id)); err != nil {
 			b.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := bc.client.SaveStep(ctx, id, "seed", []byte(`{"seed":true}`), 0); err != nil {
+		if _, err := bc.client.SaveStep(ctx, id, "seed", []byte(`{"seed":true}`), 0, ""); err != nil {
 			b.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		ids[i] = id
@@ -461,7 +461,7 @@ func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
 			t0 := time.Now()
 			switch n % 10 {
 			case 0, 5: // 20% SaveStep writes
-				if _, err := bc.client.SaveStep(ctx, id, fmt.Sprintf("m-%d", n), stepData, 0); err != nil {
+				if _, err := bc.client.SaveStep(ctx, id, fmt.Sprintf("m-%d", n), stepData, 0, ""); err != nil {
 					b.Errorf("SaveStep: %v", err)
 					return
 				}

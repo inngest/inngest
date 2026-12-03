@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
@@ -26,30 +25,30 @@ const (
 type ExecutionStateMask uint32
 
 const (
-	MaskMetadata   ExecutionStateMask = 1 << iota
+	MaskMetadata ExecutionStateMask = 1 << iota
 	MaskEvents
 	MaskSteps
 	MaskStepInputs
 	MaskStack
 	MaskPending
-	MaskDefersMeta
-	MaskInboxWaits
+	MaskSubRecordsMeta
+	MaskMailboxWaits
 
-	MaskAll ExecutionStateMask = MaskMetadata | MaskEvents | MaskSteps | MaskStepInputs | MaskStack | MaskPending | MaskDefersMeta | MaskInboxWaits
+	MaskAll ExecutionStateMask = MaskMetadata | MaskEvents | MaskSteps | MaskStepInputs | MaskStack | MaskPending | MaskSubRecordsMeta | MaskMailboxWaits
 )
 
 // ExecutionState holds the composite subset of run state requested by
 // LoadExecutionState alongside the shard WAL LSN observed at read time.
 type ExecutionState struct {
-	RunLSN     uint64
-	Metadata   statev2.Metadata
-	Events     []json.RawMessage
-	Steps      map[string]json.RawMessage
-	StepInputs map[string]json.RawMessage
-	Stack      []string
-	Pending    []string
-	DefersMeta map[string]statev2.DeferMeta
-	InboxWaits statev2.InboxWaitSet
+	RunLSN         uint64
+	Metadata       statev2.Metadata
+	Events         []json.RawMessage
+	Steps          map[string]json.RawMessage
+	StepInputs     map[string]json.RawMessage
+	Stack          []string
+	Pending        []string
+	SubRecordsMeta map[string]statestore.SubRecordMeta
+	MailboxWaits   statestore.MailboxWaitSet
 }
 
 // NotLeaderError provides the current coordinator leader address hint when a
@@ -721,46 +720,99 @@ func (r *binReader) getState() (statev2.State, error) {
 	}, nil
 }
 
-func (w *binWriter) putDefer(d statev2.Defer) {
-	w.putString(d.FnSlug)
-	w.putString(d.HashedID)
-	w.putInt32(int32(d.ScheduleStatus))
-	w.putBytes(d.Input)
-	w.putBytes(d.Meta)
+func (w *binWriter) putStringMap(m map[string]string) {
+	w.putUint32(uint32(len(m)))
+	for k, v := range m {
+		w.putString(k)
+		w.putString(v)
+	}
 }
 
-func (r *binReader) getDefer() (statev2.Defer, error) {
-	var d statev2.Defer
+func (r *binReader) getStringMap() (map[string]string, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if uint64(n) > uint64(r.remaining()/8+1) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible string map len %d", ErrInvalidMessage, n)
+	}
+	out := make(map[string]string, n)
+	for range n {
+		k, err := r.getString()
+		if err != nil {
+			return nil, err
+		}
+		v, err := r.getString()
+		if err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (w *binWriter) putSubRecord(sr statestore.SubRecord) {
+	w.putString(sr.Key)
+	w.putString(sr.Label)
+	w.putUint8(sr.Status)
+	w.putBytes(sr.Meta)
+	w.putBytes(sr.Payload)
+}
+
+func (r *binReader) getSubRecord() (statestore.SubRecord, error) {
+	var sr statestore.SubRecord
 	var err error
-	if d.FnSlug, err = r.getString(); err != nil {
-		return d, err
+	if sr.Key, err = r.getString(); err != nil {
+		return sr, err
 	}
-	if d.HashedID, err = r.getString(); err != nil {
-		return d, err
+	if sr.Label, err = r.getString(); err != nil {
+		return sr, err
 	}
-	status, err := r.getInt32()
-	if err != nil {
-		return d, err
+	if sr.Status, err = r.getUint8(); err != nil {
+		return sr, err
 	}
-	d.ScheduleStatus = enums.DeferStatus(status)
-	input, err := r.getBytes()
-	if err != nil {
-		return d, err
+	if sr.Meta, err = r.getBytes(); err != nil {
+		return sr, err
 	}
-	if input != nil {
-		d.Input = json.RawMessage(input)
+	if sr.Payload, err = r.getBytes(); err != nil {
+		return sr, err
 	}
-	meta, err := r.getBytes()
-	if err != nil {
-		return d, err
-	}
-	if meta != nil {
-		d.Meta = json.RawMessage(meta)
-	}
-	return d, nil
+	return sr, nil
 }
 
-func (w *binWriter) putDeferMetaMap(m map[string]statev2.DeferMeta) {
+func (w *binWriter) putSubRecordSlice(recs []statestore.SubRecord) {
+	w.putUint32(uint32(len(recs)))
+	for _, sr := range recs {
+		w.putSubRecord(sr)
+	}
+}
+
+func (r *binReader) getSubRecordSlice() ([]statestore.SubRecord, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if uint64(n) > uint64(r.remaining()/17+1) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible sub-record slice len %d", ErrInvalidMessage, n)
+	}
+	out := make([]statestore.SubRecord, n)
+	for i := range n {
+		sr, err := r.getSubRecord()
+		if err != nil {
+			return nil, err
+		}
+		out[i] = sr
+	}
+	return out, nil
+}
+
+func (w *binWriter) putSubRecordMetaMap(m map[string]statestore.SubRecordMeta) {
 	if m == nil {
 		w.putBool(false)
 		return
@@ -769,14 +821,15 @@ func (w *binWriter) putDeferMetaMap(m map[string]statev2.DeferMeta) {
 	w.putUint32(uint32(len(m)))
 	for k, v := range m {
 		w.putString(k)
-		w.putString(v.FnSlug)
-		w.putString(v.HashedID)
-		w.putInt32(int32(v.ScheduleStatus))
+		w.putString(v.Key)
+		w.putString(v.Label)
+		w.putUint8(v.Status)
+		w.putBool(v.HasMeta)
 		w.putBytes(v.Meta)
 	}
 }
 
-func (r *binReader) getDeferMetaMap() (map[string]statev2.DeferMeta, error) {
+func (r *binReader) getSubRecordMetaMap() (map[string]statestore.SubRecordMeta, error) {
 	present, err := r.getBool()
 	if err != nil {
 		return nil, err
@@ -789,39 +842,36 @@ func (r *binReader) getDeferMetaMap() (map[string]statev2.DeferMeta, error) {
 		return nil, err
 	}
 	if uint64(n) > uint64(r.remaining()/16+1) || n > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible defer meta map len %d", ErrInvalidMessage, n)
+		return nil, fmt.Errorf("%w: implausible sub-record meta map len %d", ErrInvalidMessage, n)
 	}
-	out := make(map[string]statev2.DeferMeta, n)
+	out := make(map[string]statestore.SubRecordMeta, n)
 	for range n {
 		k, err := r.getString()
 		if err != nil {
 			return nil, err
 		}
-		var dm statev2.DeferMeta
-		if dm.FnSlug, err = r.getString(); err != nil {
+		var sm statestore.SubRecordMeta
+		if sm.Key, err = r.getString(); err != nil {
 			return nil, err
 		}
-		if dm.HashedID, err = r.getString(); err != nil {
+		if sm.Label, err = r.getString(); err != nil {
 			return nil, err
 		}
-		st, err := r.getInt32()
-		if err != nil {
+		if sm.Status, err = r.getUint8(); err != nil {
 			return nil, err
 		}
-		dm.ScheduleStatus = enums.DeferStatus(st)
-		meta, err := r.getBytes()
-		if err != nil {
+		if sm.HasMeta, err = r.getBool(); err != nil {
 			return nil, err
 		}
-		if meta != nil {
-			dm.Meta = json.RawMessage(meta)
+		if sm.Meta, err = r.getBytes(); err != nil {
+			return nil, err
 		}
-		out[k] = dm
+		out[k] = sm
 	}
 	return out, nil
 }
 
-func (w *binWriter) putDeferMap(m map[string]statev2.Defer) {
+func (w *binWriter) putSubRecordMap(m map[string]statestore.SubRecord) {
 	if m == nil {
 		w.putBool(false)
 		return
@@ -830,11 +880,11 @@ func (w *binWriter) putDeferMap(m map[string]statev2.Defer) {
 	w.putUint32(uint32(len(m)))
 	for k, v := range m {
 		w.putString(k)
-		w.putDefer(v)
+		w.putSubRecord(v)
 	}
 }
 
-func (r *binReader) getDeferMap() (map[string]statev2.Defer, error) {
+func (r *binReader) getSubRecordMap() (map[string]statestore.SubRecord, error) {
 	present, err := r.getBool()
 	if err != nil {
 		return nil, err
@@ -847,21 +897,195 @@ func (r *binReader) getDeferMap() (map[string]statev2.Defer, error) {
 		return nil, err
 	}
 	if uint64(n) > uint64(r.remaining()/20+1) || n > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible defer map len %d", ErrInvalidMessage, n)
+		return nil, fmt.Errorf("%w: implausible sub-record map len %d", ErrInvalidMessage, n)
 	}
-	out := make(map[string]statev2.Defer, n)
+	out := make(map[string]statestore.SubRecord, n)
 	for range n {
 		k, err := r.getString()
 		if err != nil {
 			return nil, err
 		}
-		d, err := r.getDefer()
+		sr, err := r.getSubRecord()
 		if err != nil {
 			return nil, err
 		}
-		out[k] = d
+		out[k] = sr
 	}
 	return out, nil
+}
+
+func (w *binWriter) putMailboxWait(mw statestore.MailboxWait) {
+	w.putString(mw.Mailbox)
+	w.putString(mw.WaitID)
+	w.putString(mw.SeenItemID)
+	var flags uint8
+	if mw.RequirePending {
+		flags |= 1 << 0
+	}
+	if mw.Batch != nil {
+		flags |= 1 << 1
+		if mw.Batch.Drain {
+			flags |= 1 << 2
+		}
+		if mw.Batch.Unread {
+			flags |= 1 << 3
+		}
+		if mw.Batch.Max != nil {
+			flags |= 1 << 4
+		}
+	}
+	w.putUint8(flags)
+	if mw.Batch != nil && mw.Batch.Max != nil {
+		w.putInt64(int64(*mw.Batch.Max))
+	}
+	w.putBytes(mw.Meta)
+}
+
+func (r *binReader) getMailboxWait() (statestore.MailboxWait, error) {
+	var mw statestore.MailboxWait
+	var err error
+	if mw.Mailbox, err = r.getString(); err != nil {
+		return mw, err
+	}
+	if mw.WaitID, err = r.getString(); err != nil {
+		return mw, err
+	}
+	if mw.SeenItemID, err = r.getString(); err != nil {
+		return mw, err
+	}
+	flags, err := r.getUint8()
+	if err != nil {
+		return mw, err
+	}
+	mw.RequirePending = flags&(1<<0) != 0
+	if flags&(1<<1) != 0 {
+		b := &statestore.MailboxBatch{
+			Drain:  flags&(1<<2) != 0,
+			Unread: flags&(1<<3) != 0,
+		}
+		if flags&(1<<4) != 0 {
+			v, err := r.getInt64()
+			if err != nil {
+				return mw, err
+			}
+			mv := int(v)
+			b.Max = &mv
+		}
+		mw.Batch = b
+	}
+	if mw.Meta, err = r.getBytes(); err != nil {
+		return mw, err
+	}
+	return mw, nil
+}
+
+func (w *binWriter) putMailboxWake(wake *statestore.MailboxWake) {
+	if wake == nil {
+		w.putBool(false)
+		return
+	}
+	w.putBool(true)
+	w.putMailboxWait(wake.Wait)
+	w.putString(wake.ItemID)
+	var flags uint8
+	if wake.TimedOut {
+		flags |= 1 << 0
+	}
+	if wake.Closed {
+		flags |= 1 << 1
+	}
+	if wake.HasPending {
+		flags |= 1 << 2
+	}
+	if wake.Ended {
+		flags |= 1 << 3
+	}
+	w.putUint8(flags)
+}
+
+func (r *binReader) getMailboxWake() (*statestore.MailboxWake, error) {
+	has, err := r.getBool()
+	if err != nil || !has {
+		return nil, err
+	}
+	var wake statestore.MailboxWake
+	if wake.Wait, err = r.getMailboxWait(); err != nil {
+		return nil, err
+	}
+	if wake.ItemID, err = r.getString(); err != nil {
+		return nil, err
+	}
+	flags, err := r.getUint8()
+	if err != nil {
+		return nil, err
+	}
+	wake.TimedOut = flags&(1<<0) != 0
+	wake.Closed = flags&(1<<1) != 0
+	wake.HasPending = flags&(1<<2) != 0
+	wake.Ended = flags&(1<<3) != 0
+	return &wake, nil
+}
+
+func (w *binWriter) putMailboxWaitSet(ws statestore.MailboxWaitSet) {
+	w.putUint32(uint32(len(ws.Waits)))
+	for _, mw := range ws.Waits {
+		w.putMailboxWait(mw)
+	}
+	w.putStringSlice(ws.Closed)
+	w.putUint32(uint32(len(ws.Answered)))
+	for _, a := range ws.Answered {
+		w.putString(a.Mailbox)
+		w.putString(a.WaitID)
+		w.putString(a.ItemID)
+	}
+}
+
+func (r *binReader) getMailboxWaitSet() (statestore.MailboxWaitSet, error) {
+	var ws statestore.MailboxWaitSet
+	nWaits, err := r.getUint32()
+	if err != nil {
+		return ws, err
+	}
+	if uint64(nWaits) > uint64(r.remaining()/16+1) || nWaits > math.MaxInt32 {
+		return ws, fmt.Errorf("%w: implausible mailbox waits len %d", ErrInvalidMessage, nWaits)
+	}
+	if nWaits > 0 {
+		ws.Waits = make([]statestore.MailboxWait, nWaits)
+		for i := range nWaits {
+			mw, err := r.getMailboxWait()
+			if err != nil {
+				return ws, err
+			}
+			ws.Waits[i] = mw
+		}
+	}
+	if ws.Closed, err = r.getStringSlice(); err != nil {
+		return ws, err
+	}
+	nAns, err := r.getUint32()
+	if err != nil {
+		return ws, err
+	}
+	if uint64(nAns) > uint64(r.remaining()/12+1) || nAns > math.MaxInt32 {
+		return ws, fmt.Errorf("%w: implausible mailbox answers len %d", ErrInvalidMessage, nAns)
+	}
+	if nAns > 0 {
+		ws.Answered = make([]statestore.MailboxAnswer, nAns)
+		for i := range nAns {
+			var a statestore.MailboxAnswer
+			if a.Mailbox, err = r.getString(); err != nil {
+				return ws, err
+			}
+			if a.WaitID, err = r.getString(); err != nil {
+				return ws, err
+			}
+			if a.ItemID, err = r.getString(); err != nil {
+				return ws, err
+			}
+			ws.Answered[i] = a
+		}
+	}
+	return ws, nil
 }
 
 // --- Client Request & Response Wire Types ---
@@ -963,6 +1187,7 @@ type CreateRunReq struct {
 	IfNotExists bool
 	State       statev2.CreateState
 	Keys        statestore.RecordKeys
+	ItemTags    map[string]string
 }
 
 // CreateRunResp carries the resulting State and structured error for CreateRun.
@@ -1015,6 +1240,7 @@ func appendCreateRunReq(dst []byte, req CreateRunReq) ([]byte, error) {
 		w.putBytes(raw)
 	}
 	w.putRecordKeys(req.Keys)
+	w.putStringMap(req.ItemTags)
 	return w.buf, nil
 }
 
@@ -1082,6 +1308,11 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 
 	if req.Keys, err = r.getRecordKeys(); err != nil {
 		return req, err
+	}
+	if r.remaining() > 0 {
+		if req.ItemTags, err = r.getStringMap(); err != nil {
+			return req, err
+		}
 	}
 
 	if err := r.checkDone(); err != nil {
@@ -1584,15 +1815,11 @@ func EncodeLoadExecutionStateResp(mask ExecutionStateMask, es ExecutionState, er
 	if mask&MaskPending != 0 {
 		w.putStringSlice(es.Pending)
 	}
-	if mask&MaskDefersMeta != 0 {
-		w.putDeferMetaMap(es.DefersMeta)
+	if mask&MaskSubRecordsMeta != 0 {
+		w.putSubRecordMetaMap(es.SubRecordsMeta)
 	}
-	if mask&MaskInboxWaits != 0 {
-		raw, err := json.Marshal(es.InboxWaits)
-		if err != nil {
-			return nil, err
-		}
-		w.putBytes(raw)
+	if mask&MaskMailboxWaits != 0 {
+		w.putMailboxWaitSet(es.MailboxWaits)
 	}
 	return w.buf, nil
 }
@@ -1649,20 +1876,14 @@ func DecodeLoadExecutionStateResp(b []byte) (ExecutionState, error) {
 			return es, err
 		}
 	}
-	if mask&MaskDefersMeta != 0 {
-		if es.DefersMeta, err = r.getDeferMetaMap(); err != nil {
+	if mask&MaskSubRecordsMeta != 0 {
+		if es.SubRecordsMeta, err = r.getSubRecordMetaMap(); err != nil {
 			return es, err
 		}
 	}
-	if mask&MaskInboxWaits != 0 {
-		raw, err := r.getBytesView()
-		if err != nil {
+	if mask&MaskMailboxWaits != 0 {
+		if es.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
 			return es, err
-		}
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &es.InboxWaits); err != nil {
-				return es, fmt.Errorf("%w: unmarshal inbox waits: %v", ErrInvalidMessage, err)
-			}
 		}
 	}
 	if err := r.checkDone(); err != nil {
@@ -1678,6 +1899,7 @@ type SaveStepReq struct {
 	StepID            string
 	Data              []byte
 	MetadataSizeDelta int64
+	ItemTag           string
 }
 
 // EncodeSaveStepReq encodes SaveStepReq using pure binary framing so large
@@ -1687,12 +1909,13 @@ func EncodeSaveStepReq(req SaveStepReq) []byte {
 }
 
 func appendSaveStepReq(dst []byte, req SaveStepReq) []byte {
-	w := newBinWriterInto(dst, 120+len(req.StepID)+len(req.Data))
+	w := newBinWriterInto(dst, 124+len(req.StepID)+len(req.Data)+len(req.ItemTag))
 	w.putClientHeader(req.Header)
 	w.putStateID(req.ID)
 	w.putString(req.StepID)
 	w.putBytes(req.Data)
 	w.putInt64(req.MetadataSizeDelta)
+	w.putString(req.ItemTag)
 	return w.buf
 }
 
@@ -1715,6 +1938,11 @@ func DecodeSaveStepReq(b []byte) (SaveStepReq, error) {
 	}
 	if r.remaining() > 0 {
 		if req.MetadataSizeDelta, err = r.getInt64(); err != nil {
+			return req, err
+		}
+	}
+	if r.remaining() > 0 {
+		if req.ItemTag, err = r.getString(); err != nil {
 			return req, err
 		}
 	}
@@ -1937,9 +2165,12 @@ func DecodeDeleteRunReq(b []byte) (DeleteRunReq, error) {
 
 // MigrateRunReq transfers a complete MigrateState snapshot onto a run shard.
 type MigrateRunReq struct {
-	Header ClientHeader
-	State  statev2.MigrateState
-	Keys   statestore.RecordKeys
+	Header       ClientHeader
+	State        statev2.MigrateState
+	Keys         statestore.RecordKeys
+	SubRecords   []statestore.SubRecord
+	MailboxWaits statestore.MailboxWaitSet
+	ItemTags     map[string]string
 }
 
 // EncodeMigrateRunReq encodes MigrateRunReq.
@@ -1954,12 +2185,9 @@ func EncodeMigrateRunReq(req MigrateRunReq) ([]byte, error) {
 	w.putRawMessageMap(req.State.StepInputs)
 	w.putStringSlice(req.State.Stack)
 	w.putStringSlice(req.State.PendingSteps)
-	w.putDeferMap(req.State.Defers)
-	inboxRaw, err := json.Marshal(req.State.InboxWaits)
-	if err != nil {
-		return nil, err
-	}
-	w.putBytes(inboxRaw)
+	w.putSubRecordSlice(req.SubRecords)
+	w.putMailboxWaitSet(req.MailboxWaits)
+	w.putStringMap(req.ItemTags)
 	w.putRecordKeys(req.Keys)
 	return w.buf, nil
 }
@@ -1990,17 +2218,14 @@ func DecodeMigrateRunReq(b []byte) (MigrateRunReq, error) {
 	if req.State.PendingSteps, err = r.getStringSlice(); err != nil {
 		return req, err
 	}
-	if req.State.Defers, err = r.getDeferMap(); err != nil {
+	if req.SubRecords, err = r.getSubRecordSlice(); err != nil {
 		return req, err
 	}
-	inboxRaw, err := r.getBytes()
-	if err != nil {
+	if req.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
 		return req, err
 	}
-	if len(inboxRaw) > 0 {
-		if err := json.Unmarshal(inboxRaw, &req.State.InboxWaits); err != nil {
-			return req, fmt.Errorf("%w: unmarshal migrate inbox waits: %v", ErrInvalidMessage, err)
-		}
+	if req.ItemTags, err = r.getStringMap(); err != nil {
+		return req, err
 	}
 	if req.Keys, err = r.getRecordKeys(); err != nil {
 		return req, err
@@ -2011,64 +2236,60 @@ func DecodeMigrateRunReq(b []byte) (MigrateRunReq, error) {
 	return req, nil
 }
 
-// DeferSubOp identifies the specific defer operation multiplexed on MsgDeferOp.
-type DeferSubOp uint8
+// SubRecordSubOp identifies the specific sub-record operation multiplexed on MsgDeferOp.
+type SubRecordSubOp uint8
 
 const (
-	DeferOpSave         DeferSubOp = 1
-	DeferOpSetStatus    DeferSubOp = 2
-	DeferOpSaveRejected DeferSubOp = 3
-	DeferOpLoad         DeferSubOp = 4
-	DeferOpLoadMeta     DeferSubOp = 5
+	SubRecordOpPut       SubRecordSubOp = 1
+	SubRecordOpSetStatus SubRecordSubOp = 2
+	SubRecordOpLoad      SubRecordSubOp = 4
+	SubRecordOpLoadMeta  SubRecordSubOp = 5
 )
 
-// DeferOpReq carries any defer operation.
-type DeferOpReq struct {
-	Header   ClientHeader
-	SubOp    DeferSubOp
-	ID       statev2.ID
-	Defer    statev2.Defer
-	FnSlug   string
-	HashedID string
-	Status   enums.DeferStatus
-	Limits   statestore.SubRecordLimits
+// SubRecordOpReq carries any sub-record operation.
+type SubRecordOpReq struct {
+	Header      ClientHeader
+	SubOp       SubRecordSubOp
+	ID          statev2.ID
+	Put         statestore.PutSubRecordReq
+	Key         string
+	Status      uint8
+	DropPayload bool
 }
 
-// DeferOpResp carries the response for any DeferSubOp.
-type DeferOpResp struct {
-	Err        WireError
-	SubOp      DeferSubOp
-	Defers     map[string]statev2.Defer
-	DefersMeta map[string]statev2.DeferMeta
+// SubRecordOpResp carries the response for any SubRecordSubOp.
+type SubRecordOpResp struct {
+	Err            WireError
+	SubOp          SubRecordSubOp
+	SubRecords     map[string]statestore.SubRecord
+	SubRecordsMeta map[string]statestore.SubRecordMeta
 }
 
-// EncodeDeferOpReq encodes DeferOpReq.
-func EncodeDeferOpReq(req DeferOpReq) []byte {
+// EncodeSubRecordOpReq encodes SubRecordOpReq.
+func EncodeSubRecordOpReq(req SubRecordOpReq) []byte {
 	w := newBinWriter(128)
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
 	w.putStateID(req.ID)
 	switch req.SubOp {
-	case DeferOpSave:
-		w.putDefer(req.Defer)
-		w.putInt32(int32(req.Limits.MaxCount))
-		w.putInt64(req.Limits.MaxAggBytes)
-	case DeferOpSetStatus:
-		w.putString(req.HashedID)
-		w.putInt32(int32(req.Status))
-	case DeferOpSaveRejected:
-		w.putString(req.FnSlug)
-		w.putString(req.HashedID)
-		w.putInt32(int32(req.Limits.MaxCount))
-		w.putInt64(req.Limits.MaxAggBytes)
+	case SubRecordOpPut:
+		w.putSubRecord(req.Put.Record)
+		w.putInt32(int32(req.Put.MaxCount))
+		w.putInt64(req.Put.MaxAggPayload)
+		w.putUint8(req.Put.OverflowStatus)
+		w.putBool(req.Put.RejectOnOverflow)
+	case SubRecordOpSetStatus:
+		w.putString(req.Key)
+		w.putUint8(req.Status)
+		w.putBool(req.DropPayload)
 	}
 	return w.buf
 }
 
-// DecodeDeferOpReq decodes DeferOpReq.
-func DecodeDeferOpReq(b []byte) (DeferOpReq, error) {
+// DecodeSubRecordOpReq decodes SubRecordOpReq.
+func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 	r := newBinReader(b)
-	var req DeferOpReq
+	var req SubRecordOpReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
@@ -2077,58 +2298,42 @@ func DecodeDeferOpReq(b []byte) (DeferOpReq, error) {
 	if err != nil {
 		return req, err
 	}
-	req.SubOp = DeferSubOp(op)
+	req.SubOp = SubRecordSubOp(op)
 	if req.ID, err = r.getStateID(); err != nil {
 		return req, err
 	}
 	switch req.SubOp {
-	case DeferOpSave:
-		if req.Defer, err = r.getDefer(); err != nil {
+	case SubRecordOpPut:
+		if req.Put.Record, err = r.getSubRecord(); err != nil {
 			return req, err
 		}
 		maxCount, err := r.getInt32()
 		if err != nil {
 			return req, err
 		}
-		maxAgg, err := r.getInt64()
-		if err != nil {
+		req.Put.MaxCount = int(maxCount)
+		if req.Put.MaxAggPayload, err = r.getInt64(); err != nil {
 			return req, err
 		}
-		req.Limits = statestore.SubRecordLimits{
-			MaxCount:    int(maxCount),
-			MaxAggBytes: maxAgg,
-		}
-	case DeferOpSetStatus:
-		if req.HashedID, err = r.getString(); err != nil {
+		if req.Put.OverflowStatus, err = r.getUint8(); err != nil {
 			return req, err
 		}
-		st, err := r.getInt32()
-		if err != nil {
+		if req.Put.RejectOnOverflow, err = r.getBool(); err != nil {
 			return req, err
 		}
-		req.Status = enums.DeferStatus(st)
-	case DeferOpSaveRejected:
-		if req.FnSlug, err = r.getString(); err != nil {
+	case SubRecordOpSetStatus:
+		if req.Key, err = r.getString(); err != nil {
 			return req, err
 		}
-		if req.HashedID, err = r.getString(); err != nil {
+		if req.Status, err = r.getUint8(); err != nil {
 			return req, err
 		}
-		maxCount, err := r.getInt32()
-		if err != nil {
+		if req.DropPayload, err = r.getBool(); err != nil {
 			return req, err
 		}
-		maxAgg, err := r.getInt64()
-		if err != nil {
-			return req, err
-		}
-		req.Limits = statestore.SubRecordLimits{
-			MaxCount:    int(maxCount),
-			MaxAggBytes: maxAgg,
-		}
-	case DeferOpLoad, DeferOpLoadMeta:
+	case SubRecordOpLoad, SubRecordOpLoadMeta:
 	default:
-		return req, fmt.Errorf("%w: unknown defer sub-op %d", ErrInvalidMessage, op)
+		return req, fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, op)
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err
@@ -2136,26 +2341,26 @@ func DecodeDeferOpReq(b []byte) (DeferOpReq, error) {
 	return req, nil
 }
 
-// EncodeDeferOpResp encodes DeferOpResp.
-func EncodeDeferOpResp(resp DeferOpResp) []byte {
+// EncodeSubRecordOpResp encodes SubRecordOpResp.
+func EncodeSubRecordOpResp(resp SubRecordOpResp) []byte {
 	w := newBinWriter(128)
 	w.putWireError(resp.Err)
 	w.putUint8(uint8(resp.SubOp))
 	if resp.Err.Code == WireErrNone {
 		switch resp.SubOp {
-		case DeferOpLoad:
-			w.putDeferMap(resp.Defers)
-		case DeferOpLoadMeta:
-			w.putDeferMetaMap(resp.DefersMeta)
+		case SubRecordOpLoad:
+			w.putSubRecordMap(resp.SubRecords)
+		case SubRecordOpLoadMeta:
+			w.putSubRecordMetaMap(resp.SubRecordsMeta)
 		}
 	}
 	return w.buf
 }
 
-// DecodeDeferOpResp decodes DeferOpResp.
-func DecodeDeferOpResp(b []byte) (DeferOpResp, error) {
+// DecodeSubRecordOpResp decodes SubRecordOpResp.
+func DecodeSubRecordOpResp(b []byte) (SubRecordOpResp, error) {
 	r := newBinReader(b)
-	var resp DeferOpResp
+	var resp SubRecordOpResp
 	var err error
 	if resp.Err, err = r.getWireError(); err != nil {
 		return resp, err
@@ -2164,15 +2369,15 @@ func DecodeDeferOpResp(b []byte) (DeferOpResp, error) {
 	if err != nil {
 		return resp, err
 	}
-	resp.SubOp = DeferSubOp(op)
+	resp.SubOp = SubRecordSubOp(op)
 	if resp.Err.Code == WireErrNone {
 		switch resp.SubOp {
-		case DeferOpLoad:
-			if resp.Defers, err = r.getDeferMap(); err != nil {
+		case SubRecordOpLoad:
+			if resp.SubRecords, err = r.getSubRecordMap(); err != nil {
 				return resp, err
 			}
-		case DeferOpLoadMeta:
-			if resp.DefersMeta, err = r.getDeferMetaMap(); err != nil {
+		case SubRecordOpLoadMeta:
+			if resp.SubRecordsMeta, err = r.getSubRecordMetaMap(); err != nil {
 				return resp, err
 			}
 		}
@@ -2183,80 +2388,77 @@ func DecodeDeferOpResp(b []byte) (DeferOpResp, error) {
 	return resp, nil
 }
 
-// InboxSubOp identifies the specific inbox operation multiplexed on MsgInboxOp.
-type InboxSubOp uint8
+// MailboxSubOp identifies the specific mailbox operation multiplexed on MsgInboxOp.
+type MailboxSubOp uint8
 
 const (
-	InboxOpSaveMessage InboxSubOp = 1
-	InboxOpRecordWait  InboxSubOp = 2
-	InboxOpTimeoutWait InboxSubOp = 3
-	InboxOpClose       InboxSubOp = 4
-	InboxOpDeleteWait  InboxSubOp = 5
-	InboxOpLoadWaits   InboxSubOp = 6
+	MailboxOpSaveItem    MailboxSubOp = 1
+	MailboxOpRecordWait  MailboxSubOp = 2
+	MailboxOpTimeoutWait MailboxSubOp = 3
+	MailboxOpClose       MailboxSubOp = 4
+	MailboxOpDeleteWait  MailboxSubOp = 5
+	MailboxOpLoadWaits   MailboxSubOp = 6
 )
 
-// InboxOpReq carries any statev2.RunService inbox operation.
-type InboxOpReq struct {
+// MailboxOpReq carries any mailbox operation.
+type MailboxOpReq struct {
 	Header  ClientHeader
-	SubOp   InboxSubOp
+	SubOp   MailboxSubOp
 	ID      statev2.ID
-	Message statev2.InboxMessage
-	Wait    statev2.InboxWait
-	Closing statev2.InboxClose
-	Inbox   string
+	Append  statestore.MailboxAppendReq
+	Wait    statestore.MailboxWait
+	Closing statestore.MailboxClose
+	Mailbox string
 	WaitID  string
 	Data    []byte
 }
 
-// InboxOpResp carries the response for any InboxSubOp.
-type InboxOpResp struct {
+// MailboxOpResp carries the response for any MailboxSubOp.
+type MailboxOpResp struct {
 	Err        WireError
-	SubOp      InboxSubOp
-	Wake       *statev2.InboxWake
+	SubOp      MailboxSubOp
+	Wake       *statestore.MailboxWake
 	HasPending bool
-	WaitSet    statev2.InboxWaitSet
+	WaitSet    statestore.MailboxWaitSet
 }
 
-// EncodeInboxOpReq encodes InboxOpReq.
-func EncodeInboxOpReq(req InboxOpReq) ([]byte, error) {
+// EncodeMailboxOpReq encodes MailboxOpReq using compact binary framing.
+func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
 	w := newBinWriter(128)
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
 	w.putStateID(req.ID)
 	switch req.SubOp {
-	case InboxOpSaveMessage:
-		w.putString(req.Message.StepID)
-		w.putString(req.Message.Inbox)
-		w.putBytes(req.Message.Value)
-		w.putInt64(int64(req.Message.MaxSteps))
-		w.putInt64(int64(req.Message.MaxStateSize))
-	case InboxOpRecordWait:
-		raw, err := json.Marshal(req.Wait)
-		if err != nil {
-			return nil, err
-		}
-		w.putBytes(raw)
-	case InboxOpTimeoutWait:
-		w.putString(req.Inbox)
+	case MailboxOpSaveItem:
+		w.putString(req.Append.ItemID)
+		w.putString(req.Append.Mailbox)
+		w.putBytes(req.Append.Value)
+		w.putString(req.Append.ItemTag)
+		w.putInt64(int64(req.Append.MaxItems))
+		w.putInt64(int64(req.Append.MaxStateSize))
+	case MailboxOpRecordWait:
+		w.putMailboxWait(req.Wait)
+	case MailboxOpTimeoutWait:
+		w.putString(req.Mailbox)
 		w.putString(req.WaitID)
 		w.putBytes(req.Data)
-	case InboxOpClose:
-		w.putString(req.Closing.StepID)
-		w.putString(req.Closing.Inbox)
-	case InboxOpDeleteWait:
-		w.putString(req.Inbox)
+	case MailboxOpClose:
+		w.putString(req.Closing.ItemID)
+		w.putString(req.Closing.Mailbox)
+	case MailboxOpDeleteWait:
+		w.putString(req.Mailbox)
 		w.putString(req.WaitID)
-	case InboxOpLoadWaits:
+	case MailboxOpLoadWaits:
 	default:
-		return nil, fmt.Errorf("%w: unknown inbox sub-op %d", ErrInvalidMessage, req.SubOp)
+		return nil, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
 	return w.buf, nil
 }
 
-// DecodeInboxOpReq decodes InboxOpReq.
-func DecodeInboxOpReq(b []byte) (InboxOpReq, error) {
+// DecodeMailboxOpReq decodes MailboxOpReq.
+func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 	r := newBinReader(b)
-	var req InboxOpReq
+	var req MailboxOpReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
@@ -2265,43 +2467,40 @@ func DecodeInboxOpReq(b []byte) (InboxOpReq, error) {
 	if err != nil {
 		return req, err
 	}
-	req.SubOp = InboxSubOp(op)
+	req.SubOp = MailboxSubOp(op)
 	if req.ID, err = r.getStateID(); err != nil {
 		return req, err
 	}
 	switch req.SubOp {
-	case InboxOpSaveMessage:
-		if req.Message.StepID, err = r.getString(); err != nil {
+	case MailboxOpSaveItem:
+		if req.Append.ItemID, err = r.getString(); err != nil {
 			return req, err
 		}
-		if req.Message.Inbox, err = r.getString(); err != nil {
+		if req.Append.Mailbox, err = r.getString(); err != nil {
 			return req, err
 		}
-		if req.Message.Value, err = r.getBytes(); err != nil {
+		if req.Append.Value, err = r.getBytes(); err != nil {
 			return req, err
 		}
-		ms, err := r.getInt64()
+		if req.Append.ItemTag, err = r.getString(); err != nil {
+			return req, err
+		}
+		mi, err := r.getInt64()
 		if err != nil {
 			return req, err
 		}
-		req.Message.MaxSteps = int(ms)
+		req.Append.MaxItems = int(mi)
 		mss, err := r.getInt64()
 		if err != nil {
 			return req, err
 		}
-		req.Message.MaxStateSize = int(mss)
-	case InboxOpRecordWait:
-		raw, err := r.getBytes()
-		if err != nil {
+		req.Append.MaxStateSize = int(mss)
+	case MailboxOpRecordWait:
+		if req.Wait, err = r.getMailboxWait(); err != nil {
 			return req, err
 		}
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &req.Wait); err != nil {
-				return req, fmt.Errorf("%w: unmarshal inbox wait: %v", ErrInvalidMessage, err)
-			}
-		}
-	case InboxOpTimeoutWait:
-		if req.Inbox, err = r.getString(); err != nil {
+	case MailboxOpTimeoutWait:
+		if req.Mailbox, err = r.getString(); err != nil {
 			return req, err
 		}
 		if req.WaitID, err = r.getString(); err != nil {
@@ -2310,23 +2509,23 @@ func DecodeInboxOpReq(b []byte) (InboxOpReq, error) {
 		if req.Data, err = r.getBytes(); err != nil {
 			return req, err
 		}
-	case InboxOpClose:
-		if req.Closing.StepID, err = r.getString(); err != nil {
+	case MailboxOpClose:
+		if req.Closing.ItemID, err = r.getString(); err != nil {
 			return req, err
 		}
-		if req.Closing.Inbox, err = r.getString(); err != nil {
+		if req.Closing.Mailbox, err = r.getString(); err != nil {
 			return req, err
 		}
-	case InboxOpDeleteWait:
-		if req.Inbox, err = r.getString(); err != nil {
+	case MailboxOpDeleteWait:
+		if req.Mailbox, err = r.getString(); err != nil {
 			return req, err
 		}
 		if req.WaitID, err = r.getString(); err != nil {
 			return req, err
 		}
-	case InboxOpLoadWaits:
+	case MailboxOpLoadWaits:
 	default:
-		return req, fmt.Errorf("%w: unknown inbox sub-op %d", ErrInvalidMessage, op)
+		return req, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, op)
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err
@@ -2334,47 +2533,29 @@ func DecodeInboxOpReq(b []byte) (InboxOpReq, error) {
 	return req, nil
 }
 
-// EncodeInboxOpResp encodes InboxOpResp.
-func EncodeInboxOpResp(resp InboxOpResp) ([]byte, error) {
+// EncodeMailboxOpResp encodes MailboxOpResp using compact binary framing.
+func EncodeMailboxOpResp(resp MailboxOpResp) ([]byte, error) {
 	w := newBinWriter(128)
 	w.putWireError(resp.Err)
 	w.putUint8(uint8(resp.SubOp))
 	if resp.Err.Code == WireErrNone {
 		switch resp.SubOp {
-		case InboxOpSaveMessage, InboxOpRecordWait, InboxOpTimeoutWait:
-			w.putBool(resp.Wake != nil)
-			if resp.Wake != nil {
-				raw, err := json.Marshal(resp.Wake)
-				if err != nil {
-					return nil, err
-				}
-				w.putBytes(raw)
-			}
-		case InboxOpClose:
-			w.putBool(resp.Wake != nil)
-			if resp.Wake != nil {
-				raw, err := json.Marshal(resp.Wake)
-				if err != nil {
-					return nil, err
-				}
-				w.putBytes(raw)
-			}
+		case MailboxOpSaveItem, MailboxOpRecordWait, MailboxOpTimeoutWait:
+			w.putMailboxWake(resp.Wake)
+		case MailboxOpClose:
+			w.putMailboxWake(resp.Wake)
 			w.putBool(resp.HasPending)
-		case InboxOpLoadWaits:
-			raw, err := json.Marshal(resp.WaitSet)
-			if err != nil {
-				return nil, err
-			}
-			w.putBytes(raw)
+		case MailboxOpLoadWaits:
+			w.putMailboxWaitSet(resp.WaitSet)
 		}
 	}
 	return w.buf, nil
 }
 
-// DecodeInboxOpResp decodes InboxOpResp.
-func DecodeInboxOpResp(b []byte) (InboxOpResp, error) {
+// DecodeMailboxOpResp decodes MailboxOpResp.
+func DecodeMailboxOpResp(b []byte) (MailboxOpResp, error) {
 	r := newBinReader(b)
-	var resp InboxOpResp
+	var resp MailboxOpResp
 	var err error
 	if resp.Err, err = r.getWireError(); err != nil {
 		return resp, err
@@ -2383,39 +2564,21 @@ func DecodeInboxOpResp(b []byte) (InboxOpResp, error) {
 	if err != nil {
 		return resp, err
 	}
-	resp.SubOp = InboxSubOp(op)
+	resp.SubOp = MailboxSubOp(op)
 	if resp.Err.Code == WireErrNone {
 		switch resp.SubOp {
-		case InboxOpSaveMessage, InboxOpRecordWait, InboxOpTimeoutWait, InboxOpClose:
-			hasWake, err := r.getBool()
-			if err != nil {
+		case MailboxOpSaveItem, MailboxOpRecordWait, MailboxOpTimeoutWait, MailboxOpClose:
+			if resp.Wake, err = r.getMailboxWake(); err != nil {
 				return resp, err
 			}
-			if hasWake {
-				raw, err := r.getBytes()
-				if err != nil {
-					return resp, err
-				}
-				var wake statev2.InboxWake
-				if err := json.Unmarshal(raw, &wake); err != nil {
-					return resp, fmt.Errorf("%w: unmarshal inbox wake: %v", ErrInvalidMessage, err)
-				}
-				resp.Wake = &wake
-			}
-			if resp.SubOp == InboxOpClose {
+			if resp.SubOp == MailboxOpClose {
 				if resp.HasPending, err = r.getBool(); err != nil {
 					return resp, err
 				}
 			}
-		case InboxOpLoadWaits:
-			raw, err := r.getBytes()
-			if err != nil {
+		case MailboxOpLoadWaits:
+			if resp.WaitSet, err = r.getMailboxWaitSet(); err != nil {
 				return resp, err
-			}
-			if len(raw) > 0 {
-				if err := json.Unmarshal(raw, &resp.WaitSet); err != nil {
-					return resp, fmt.Errorf("%w: unmarshal inbox wait set: %v", ErrInvalidMessage, err)
-				}
 			}
 		}
 	}

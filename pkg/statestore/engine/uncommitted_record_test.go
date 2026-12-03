@@ -327,7 +327,7 @@ func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 				t.Fatalf("Create: %v", err)
 			}
 			big, _ := json.Marshal(strings.Repeat("x", 300<<10))
-			if _, err := m.eng.SaveStep(ctx, id, "big", big, 0); err != nil {
+			if _, err := m.eng.SaveStep(ctx, id, "big", big, 0, ""); err != nil {
 				t.Fatalf("SaveStep: %v", err)
 			}
 			if err := m.eng.FlushRun(id.RunID); err != nil {

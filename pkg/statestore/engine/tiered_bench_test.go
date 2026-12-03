@@ -223,11 +223,11 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 				b.Errorf("Create: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 				b.Errorf("SaveStep 1: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
 				b.Errorf("SaveStep 2: %v", err)
 				return
 			}
@@ -366,7 +366,7 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 			}
 			stepID := stepIDs[slot.steps]
 			slot.steps++
-			_, err := eng.SaveStep(ctx, slot.id, stepID, payload, 0)
+			_, err := eng.SaveStep(ctx, slot.id, stepID, payload, 0, "")
 			slot.mu.Unlock()
 			if err != nil {
 				b.Errorf("SaveStep: %v", err)
@@ -470,7 +470,7 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 				b.Fatalf("refill SaveStep %d: %v", i, err)
 			}
 			ids[i] = id
@@ -569,7 +569,7 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 				b.Fatalf("refill SaveStep %d: %v", i, err)
 			}
 			ids[i] = id
@@ -656,7 +656,7 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 			b.Fatalf("SaveStep %d: %v", i, err)
 		}
 		ids[i] = id
@@ -743,7 +743,7 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 			b.Fatalf("Create %d: %v", i, err)
 		}
 		for s := 0; s < stepsPerRun; s++ {
-			if _, err := eng.SaveStep(ctx, id, stepIDs[s], payload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, stepIDs[s], payload, 0, ""); err != nil {
 				b.Fatalf("SaveStep %d/%d: %v", i, s, err)
 			}
 		}
@@ -842,7 +842,7 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s-base", basePayload, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s-base", basePayload, 0, ""); err != nil {
 				b.Fatalf("refill SaveStep %d: %v", i, err)
 			}
 			ids[i] = id
@@ -867,7 +867,7 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 			refill()
 			b.StartTimer()
 		}
-		if _, err := eng.SaveStep(ctx, ids[idx], "s-delta", deltaPayload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, ids[idx], "s-delta", deltaPayload, 0, ""); err != nil {
 			b.Fatalf("SaveStep cold delta: %v", err)
 		}
 	}
@@ -932,10 +932,10 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("setup Create: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 			b.Fatalf("setup SaveStep 1: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
 			b.Fatalf("setup SaveStep 2: %v", err)
 		}
 		return id
@@ -1056,7 +1056,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						}); err != nil {
 							b.Fatalf("seed cold Create: %v", err)
 						}
-						if _, err := eng.SaveStep(ctx, id, "cold-s", coldPayload, 0); err != nil {
+						if _, err := eng.SaveStep(ctx, id, "cold-s", coldPayload, 0, ""); err != nil {
 							b.Fatalf("seed cold SaveStep: %v", err)
 						}
 						blkIDs = append(blkIDs, id)
@@ -1193,7 +1193,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						slot.steps++
 						id := slot.id
 						slot.mu.Unlock()
-						if _, err := eng.SaveStep(ctx, id, sid, stepPayload, 0); err != nil && !errors.Is(err, statestore.ErrNotFound) {
+						if _, err := eng.SaveStep(ctx, id, sid, stepPayload, 0, ""); err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							b.Errorf("SaveStep: %v", err)
 							return
 						}

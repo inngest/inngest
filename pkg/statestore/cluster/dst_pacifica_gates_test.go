@@ -124,7 +124,7 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 			defer cancel()
 			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 128))
 			if createErr == nil {
-				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0)
+				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0, "")
 			}
 		})
 		require.NoError(t, createErr)
@@ -277,7 +277,7 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 			defer cancel()
 			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 128))
 			if createErr == nil {
-				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0)
+				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0, "")
 			}
 		})
 		require.NoError(t, createErr)
@@ -534,7 +534,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 				for stepIdx := range 2 {
 					stepKey := fmt.Sprintf("s%d-%d", s, stepIdx)
 					body := []byte(fmt.Sprintf(`{"prof":%q,"seq":%d,"step":%d,"pad":"%0512d"}`, prof.name, s, stepIdx, s))
-					if _, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0); err == nil {
+					if _, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0, ""); err == nil {
 						ledgerMu.Lock()
 						ent.stepsAcked[stepKey] = body
 						ledgerMu.Unlock()
@@ -965,7 +965,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 			if createErr != nil {
 				return
 			}
-			_, stepErr = gc.client.SaveStep(opCtx, id, "big", stepPayload, 0)
+			_, stepErr = gc.client.SaveStep(opCtx, id, "big", stepPayload, 0, "")
 			if stepErr != nil {
 				return
 			}
@@ -1604,7 +1604,7 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 			opCtx, opCancel := context.WithTimeout(writerCtx, 2*time.Second)
 			_, createErr := extCreate(opCtx, client, gateCreateState(id, idemKey, 96))
 			if createErr == nil {
-				_, stepErr := client.SaveStep(opCtx, id, stepKey, stepBody, 0)
+				_, stepErr := client.SaveStep(opCtx, id, stepKey, stepBody, 0, "")
 				isPost := postFailFlag.Load()
 				ledgerMu.Lock()
 				rec := ackedRecord{id: id, idemKey: idemKey, postFail: isPost}

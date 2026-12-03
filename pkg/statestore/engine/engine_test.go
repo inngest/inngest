@@ -100,7 +100,7 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 		sid := fmt.Sprintf("step-%03d", i)
 		p := append([]byte(nil), stepPayload...)
 		p[1] = '0' + byte(i%10)
-		if _, err := eng.SaveStep(ctx, id, sid, p, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, sid, p, 0, ""); err != nil {
 			t.Fatalf("SaveStep %s: %v", sid, err)
 		}
 	}
@@ -108,20 +108,20 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 	// Append a single 5 MiB step (> 4 MB SlabSize -> spans 2 x 4 MB chunks).
 	jumboStep := bytes.Repeat([]byte("J"), 5*1024*1024)
 	jumboStep[0], jumboStep[len(jumboStep)-1] = '"', '"'
-	if _, err := eng.SaveStep(ctx, id, "jumbo-5m", jumboStep, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "jumbo-5m", jumboStep, 0, ""); err != nil {
 		t.Fatalf("SaveStep jumbo-5m: %v", err)
 	}
 
 	// Save a 3 MiB defer with Meta.
 	bigDefer := bytes.Repeat([]byte("D"), 3*1024*1024)
 	bigDefer[0], bigDefer[len(bigDefer)-1] = '"', '"'
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{
+	if err := testSaveDefer(ctx, eng, id, statev2.Defer{
 		FnSlug:         "app-fn",
 		HashedID:       "def-3m",
 		ScheduleStatus: enums.DeferStatusAfterRun,
 		Input:          bigDefer,
 		Meta:           json.RawMessage(`{"layer":"s1"}`),
-	}, testDeferLimits); err != nil {
+	}); err != nil {
 		t.Fatalf("SaveDefer 3MiB: %v", err)
 	}
 
@@ -158,12 +158,12 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 	}
 
 	// Verify Defer read & Abort frees the 3 MiB chunk immediately.
-	defs, err := eng.LoadDefers(ctx, id)
+	defs, err := testLoadDefers(ctx, eng, id)
 	if err != nil || !bytes.Equal(defs["def-3m"].Input, bigDefer) {
 		t.Fatalf("LoadDefers 3MiB mismatch: err=%v len=%d", err, len(defs["def-3m"].Input))
 	}
 	chunksBeforeAbort := eng.ResourceStats().AllocatedHotChunks
-	if err := eng.SetDeferStatus(ctx, id, "def-3m", enums.DeferStatusAborted); err != nil {
+	if err := testSetDeferStatus(ctx, eng, id, "def-3m", enums.DeferStatusAborted); err != nil {
 		t.Fatalf("SetDeferStatus Aborted: %v", err)
 	}
 	if eng.ResourceStats().AllocatedHotChunks >= chunksBeforeAbort {
@@ -224,7 +224,7 @@ func TestEnginePhantomIdempotencyRecoveryAndCRCDetection(t *testing.T) {
 	// Verify CRC32C detects bit-rot in BOTH an inline step frame (HeadChunk)
 	// and an external promoted step chunk.
 	recoveredID := st.Metadata.ID
-	if _, err := eng.SaveStep(ctx, recoveredID, "crc-step", []byte(`{"v":123}`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, recoveredID, "crc-step", []byte(`{"v":123}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	ent, ok := eng.IndexLookup(phantomRunID)
@@ -246,7 +246,7 @@ func TestEnginePhantomIdempotencyRecoveryAndCRCDetection(t *testing.T) {
 	headChunk[inlinePayloadByte] ^= 0x01
 	bigStep := bytes.Repeat([]byte("e"), 5000)
 	bigStep[0], bigStep[len(bigStep)-1] = '"', '"'
-	if _, err := eng.SaveStep(ctx, recoveredID, "crc-ext", bigStep, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, recoveredID, "crc-ext", bigStep, 0, ""); err != nil {
 		t.Fatalf("SaveStep external: %v", err)
 	}
 	hdr, _ = decodeHotRunHeader(headChunk)
@@ -352,7 +352,7 @@ func TestEngineConcurrentStressRace(t *testing.T) {
 				_ = eng.SavePending(ctx, id, []string{"s0", "s1", "s2"})
 				for s := 0; s < 5; s++ {
 					sid := fmt.Sprintf("s%d", s)
-					if _, err := eng.SaveStep(ctx, id, sid, []byte(fmt.Sprintf(`{"w":%d,"s":%d}`, w, s)), 0); err != nil {
+					if _, err := eng.SaveStep(ctx, id, sid, []byte(fmt.Sprintf(`{"w":%d,"s":%d}`, w, s)), 0, ""); err != nil {
 						errCh <- fmt.Errorf("SaveStep: %w", err)
 						return
 					}
@@ -376,7 +376,7 @@ func TestEngineConcurrentStressRace(t *testing.T) {
 				}
 				// Also hit a shared run concurrently (may race with other writers/readers).
 				sh := sharedIDs[(w+r)%len(sharedIDs)]
-				_, _ = eng.SaveStep(ctx, sh, fmt.Sprintf("sh-%d-%d", w, r), []byte(`{"ok":1}`), 0)
+				_, _ = eng.SaveStep(ctx, sh, fmt.Sprintf("sh-%d-%d", w, r), []byte(`{"ok":1}`), 0, "")
 				_, _ = eng.LoadState(ctx, sh)
 				_ = eng.UpdateMetadata(ctx, sh, statev2.MutableConfig{RequestVersion: 2, HasAI: true})
 
@@ -486,7 +486,7 @@ func TestEngineConcurrentCloseLifecycleSafety(t *testing.T) {
 						},
 						Events: []json.RawMessage{json.RawMessage(`{"name":"close/evt"}`)},
 					})
-					_, _ = eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0)
+					_, _ = eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0, "")
 					_, _ = eng.LoadState(ctx, id)
 					_, _ = eng.LoadState(ctx, sharedID)
 					_, _ = testConsumePause(ctx, eng, state.Pause{
@@ -553,7 +553,7 @@ func TestEngineConcurrentCloseLifecycleSafety(t *testing.T) {
 		if _, err := eng.LoadState(ctx, sharedID); !errors.Is(err, ErrEngineClosed) {
 			t.Fatalf("LoadState after Close err = %v, want ErrEngineClosed", err)
 		}
-		if _, err := eng.SaveStep(ctx, sharedID, "after-close", []byte(`{}`), 0); !errors.Is(err, ErrEngineClosed) {
+		if _, err := eng.SaveStep(ctx, sharedID, "after-close", []byte(`{}`), 0, ""); !errors.Is(err, ErrEngineClosed) {
 			t.Fatalf("SaveStep after Close err = %v, want ErrEngineClosed", err)
 		}
 		if err := eng.VisitStepChunks(sharedID, func([]byte, int) error { return nil }); !errors.Is(err, ErrEngineClosed) {
@@ -628,7 +628,7 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 		// Save 89 steps (at 128-slot StepDir, 89*10=890 <= 896 fits; 90th triggers resize to 16KB!).
 		for i := 0; i < 89; i++ {
 			sid := fmt.Sprintf("s-%03d", i)
-			if _, err := eng.SaveStep(ctx, id, sid, []byte(fmt.Sprintf(`{"i":%d}`, i)), 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, sid, []byte(fmt.Sprintf(`{"i":%d}`, i)), 0, ""); err != nil {
 				t.Fatalf("SaveStep %s: %v", sid, err)
 			}
 		}
@@ -641,7 +641,7 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 
 		// Case A: 100% OOM so prepareStepDirCapacity itself fails.
 		held := exhaustAllocator(eng.alloc)
-		if _, err := eng.SaveStep(ctx, id, "s-089", []byte(`{"i":89}`), 0); !errors.Is(err, ErrOutOfMemory) {
+		if _, err := eng.SaveStep(ctx, id, "s-089", []byte(`{"i":89}`), 0, ""); !errors.Is(err, ErrOutOfMemory) {
 			freeAllHandles(eng.alloc, held)
 			t.Fatalf("SaveStep during StepDir OOM err = %v, want ErrOutOfMemory", err)
 		}
@@ -665,7 +665,7 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 		}
 		bigPayload := bytes.Repeat([]byte("z"), 20*1024)
 		bigPayload[0], bigPayload[len(bigPayload)-1] = '"', '"'
-		if _, err := eng.SaveStep(ctx, id, "s-089", bigPayload, 0); !errors.Is(err, ErrOutOfMemory) {
+		if _, err := eng.SaveStep(ctx, id, "s-089", bigPayload, 0, ""); !errors.Is(err, ErrOutOfMemory) {
 			freeAllHandles(eng.alloc, held)
 			t.Fatalf("SaveStep during appendFramedStep OOM after StepDir alloc err = %v, want ErrOutOfMemory", err)
 		}
@@ -693,7 +693,7 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 		}
 
 		// Now that arena has space again, step 89 must succeed cleanly.
-		hasPend, err := eng.SaveStep(ctx, id, "s-089", bigPayload, 0)
+		hasPend, err := eng.SaveStep(ctx, id, "s-089", bigPayload, 0, "")
 		if err != nil || !hasPend {
 			t.Fatalf("SaveStep retry after OOM = (%v, %v), want (true, nil)", hasPend, err)
 		}
@@ -742,7 +742,7 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		// Save 1 warm-up step so StepDir, StepHead, and StackHead chunks already exist with spare room.
-		if _, err := eng.SaveStep(ctx, id, "warmup", []byte(`{"ok":1}`), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "warmup", []byte(`{"ok":1}`), 0, ""); err != nil {
 			t.Fatalf("SaveStep warmup: %v", err)
 		}
 		if err := eng.SavePending(ctx, id, []string{"p1", "p2", "p3"}); err != nil {
@@ -760,7 +760,7 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 		// SaveStep on p1, p2, p3 MUST succeed via in-place pending compaction without allocating!
 		for i, sid := range []string{"p1", "p2", "p3"} {
 			wantHasPend := i < 2
-			hasPend, err := eng.SaveStep(ctx, id, sid, []byte(`{"ok":true}`), 0)
+			hasPend, err := eng.SaveStep(ctx, id, sid, []byte(`{"ok":true}`), 0, "")
 			if err != nil || hasPend != wantHasPend {
 				t.Fatalf("SaveStep(%s) under 100%% OOM = (%v, %v), want (%v, nil)", sid, hasPend, err, wantHasPend)
 			}
@@ -820,13 +820,13 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 
 		beforeChunks := eng.ResourceStats().AllocatedHotChunks
 		held := exhaustAllocator(eng.alloc)
-		if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{
+		if _, err := testRecordInboxWait(ctx, eng, id, statev2.InboxWait{
 			ID: "w1", Inbox: "ibx-1", Batch: &statev2.InboxBatch{Drain: true},
 		}); !errors.Is(err, ErrOutOfMemory) {
 			freeAllHandles(eng.alloc, held)
 			t.Fatalf("RecordInboxWait OOM err = %v, want ErrOutOfMemory", err)
 		}
-		if _, _, err := eng.CloseInbox(ctx, id, statev2.InboxClose{
+		if _, _, err := testCloseInbox(ctx, eng, id, statev2.InboxClose{
 			StepID: "c1", Inbox: "ibx-1",
 		}); !errors.Is(err, ErrOutOfMemory) {
 			freeAllHandles(eng.alloc, held)
@@ -1012,18 +1012,18 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"v":1}`), 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"v":1}`), 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	if err := eng.SavePending(ctx, id, []string{"p1"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{
+	if err := testSaveDefer(ctx, eng, id, statev2.Defer{
 		FnSlug: "fn", HashedID: "d1", ScheduleStatus: enums.DeferStatusAfterRun, Input: json.RawMessage(`"in"`),
-	}, testDeferLimits); err != nil {
+	}); err != nil {
 		t.Fatalf("SaveDefer: %v", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{ID: "w1", Inbox: "ibx"}); err != nil {
+	if _, err := testRecordInboxWait(ctx, eng, id, statev2.InboxWait{ID: "w1", Inbox: "ibx"}); err != nil {
 		t.Fatalf("RecordInboxWait: %v", err)
 	}
 
@@ -1066,7 +1066,7 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 	// Promote steps/stack externally via a >4 KB step and spill pending externally via >4 KB pending list.
 	bigStep := bytes.Repeat([]byte("p"), 5000)
 	bigStep[0], bigStep[len(bigStep)-1] = '"', '"'
-	if _, err := eng.SaveStep(ctx, id, "s2-ext", bigStep, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2-ext", bigStep, 0, ""); err != nil {
 		t.Fatalf("SaveStep promote: %v", err)
 	}
 	bigPending := make([]string, 300)
@@ -1160,11 +1160,11 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 		return err
 	})
 	corruptBlobTotalLen("LoadDefers", hdr.DefersHandle, func() error {
-		_, err := eng.LoadDefers(ctx, id)
+		_, err := eng.LoadSubRecords(ctx, id)
 		return err
 	})
 	corruptBlobTotalLen("LoadInboxWaits", hdr.InboxHandle, func() error {
-		_, err := eng.LoadInboxWaits(ctx, id)
+		_, err := eng.LoadMailboxWaits(ctx, id)
 		return err
 	})
 
@@ -1226,7 +1226,7 @@ func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 	payload := bytes.Repeat([]byte("v"), 5000)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 6; i++ {
-		if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("vs-%d", i), payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("vs-%d", i), payload, 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
@@ -1299,7 +1299,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 		t.Fatalf("after SavePending: AllocatedHotChunks = %d, want 1", got)
 	}
 
-	hasPend, err := eng.SaveStep(ctx, id, "s1", []byte(`{"result":"one"}`), 0)
+	hasPend, err := eng.SaveStep(ctx, id, "s1", []byte(`{"result":"one"}`), 0, "")
 	if err != nil || !hasPend {
 		t.Fatalf("SaveStep(s1) = (%v, %v), want (true, nil)", hasPend, err)
 	}
@@ -1307,7 +1307,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 		t.Fatalf("after SaveStep(s1): AllocatedHotChunks = %d, want 1", got)
 	}
 
-	hasPend, err = eng.SaveStep(ctx, id, "s2", []byte(`{"result":"two"}`), 0)
+	hasPend, err = eng.SaveStep(ctx, id, "s2", []byte(`{"result":"two"}`), 0, "")
 	if err != nil || hasPend {
 		t.Fatalf("SaveStep(s2) = (%v, %v), want (false, nil)", hasPend, err)
 	}
@@ -1354,7 +1354,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 	bigStep := bytes.Repeat([]byte("P"), 5000)
 	bigStep[0], bigStep[len(bigStep)-1] = '"', '"'
 	held := exhaustAllocator(eng.alloc)
-	if _, err := eng.SaveStep(ctx, id, "s3-promote", bigStep, 0); !errors.Is(err, ErrOutOfMemory) {
+	if _, err := eng.SaveStep(ctx, id, "s3-promote", bigStep, 0, ""); !errors.Is(err, ErrOutOfMemory) {
 		freeAllHandles(eng.alloc, held)
 		t.Fatalf("SaveStep promote under OOM err = %v, want ErrOutOfMemory", err)
 	}
@@ -1367,7 +1367,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 	}
 
 	// Now allow promotion to succeed and verify all 3 steps + stack match.
-	if _, err := eng.SaveStep(ctx, id, "s3-promote", bigStep, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s3-promote", bigStep, 0, ""); err != nil {
 		t.Fatalf("SaveStep promote: %v", err)
 	}
 	stack, err = eng.LoadStack(ctx, id)
@@ -1422,7 +1422,7 @@ func TestEngineMediumRunStepMemoryEfficiency(t *testing.T) {
 	payload := bytes.Repeat([]byte("m"), 10*1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 140; i++ {
-		if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("step-%03d", i), payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("step-%03d", i), payload, 0, ""); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
@@ -1440,7 +1440,7 @@ func TestEngineMediumRunStepMemoryEfficiency(t *testing.T) {
 	}
 
 	// Appending one more 10 KB step must also never allocate a 4 MB chunk.
-	if _, err := eng.SaveStep(ctx, id, "step-140", payload, 0); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "step-140", payload, 0, ""); err != nil {
 		t.Fatalf("SaveStep 140: %v", err)
 	}
 	st2 := eng.SlabStats()
@@ -1500,7 +1500,7 @@ func TestEngineFullCapacity(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d/%d failed: %v", i, maxRuns, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0, ""); err != nil {
 			t.Fatalf("SaveStep %d/%d failed: %v", i, maxRuns, err)
 		}
 		ids[i] = id
@@ -1679,7 +1679,7 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 		}
 
 		rDef, _ := redisSvc.LoadDefers(ctx, id)
-		eDef, _ := eng.LoadDefers(ctx, id)
+		eDef, _ := testLoadDefers(ctx, eng, id)
 		if len(rDef) != len(eDef) {
 			t.Fatalf("%s LoadDefers len mismatch: redis=%d engine=%d", label, len(rDef), len(eDef))
 		}
@@ -1692,13 +1692,13 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 		}
 
 		rDM, _ := redisSvc.LoadDefersMeta(ctx, id)
-		eDM, _ := eng.LoadDefersMeta(ctx, id)
+		eDM, _ := testLoadDefersMeta(ctx, eng, id)
 		if !reflect.DeepEqual(rDM, eDM) {
 			t.Fatalf("%s LoadDefersMeta mismatch: redis=%+v engine=%+v", label, rDM, eDM)
 		}
 
 		rIW, _ := redisSvc.LoadInboxWaits(ctx, id)
-		eIW, _ := eng.LoadInboxWaits(ctx, id)
+		eIW, _ := testLoadInboxWaits(ctx, eng, id)
 		sort.Slice(rIW.Waits, func(i, j int) bool { return rIW.Waits[i].Inbox < rIW.Waits[j].Inbox })
 		sort.Slice(eIW.Waits, func(i, j int) bool { return eIW.Waits[i].Inbox < eIW.Waits[j].Inbox })
 		sort.Strings(rIW.Closed)
@@ -1763,19 +1763,19 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	}
 	s1Data := []byte(`{"data":"step-one"}`)
 	rHP, rErr := redisSvc.SaveStep(ctx, id1, "s1", s1Data)
-	eHP, eErr := eng.SaveStep(ctx, id1, "s1", s1Data, 0)
+	eHP, eErr := eng.SaveStep(ctx, id1, "s1", s1Data, 0, "")
 	if rHP != eHP || rErr != nil || eErr != nil {
 		t.Fatalf("SaveStep(s1): redis=(%v,%v) engine=(%v,%v)", rHP, rErr, eHP, eErr)
 	}
 	// Idempotent retry
 	rHP, rErr = redisSvc.SaveStep(ctx, id1, "s1", s1Data)
-	eHP, eErr = eng.SaveStep(ctx, id1, "s1", s1Data, 0)
+	eHP, eErr = eng.SaveStep(ctx, id1, "s1", s1Data, 0, "")
 	if rHP != eHP || !errors.Is(rErr, statev2.ErrIdempotentResponse) || !errors.Is(eErr, statestore.ErrIdempotentItem) {
 		t.Fatalf("SaveStep(idempotent): redis=(%v,%v) engine=(%v,%v)", rHP, rErr, eHP, eErr)
 	}
 	// Duplicate with different payload
 	rHP, rErr = redisSvc.SaveStep(ctx, id1, "s1", []byte(`{"data":"other"}`))
-	eHP, eErr = eng.SaveStep(ctx, id1, "s1", []byte(`{"data":"other"}`), 0)
+	eHP, eErr = eng.SaveStep(ctx, id1, "s1", []byte(`{"data":"other"}`), 0, "")
 	if rHP != eHP || !errors.Is(rErr, statev2.ErrDuplicateResponse) || !errors.Is(eErr, statestore.ErrDuplicateItem) {
 		t.Fatalf("SaveStep(dup): redis=(%v,%v) engine=(%v,%v)", rHP, rErr, eHP, eErr)
 	}
@@ -1818,23 +1818,23 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	over2M[0], over2M[len(over2M)-1] = '"', '"'
 
 	d1 := statev2.Defer{FnSlug: "app-fn", HashedID: "d1", ScheduleStatus: enums.DeferStatusAfterRun, Input: big3M, Meta: json.RawMessage(`{"m":1}`)}
-	if rErr, eErr := redisSvc.SaveDefer(ctx, id1, d1), eng.SaveDefer(ctx, id1, d1, testDeferLimits); rErr != nil || eErr != nil {
+	if rErr, eErr := redisSvc.SaveDefer(ctx, id1, d1), testSaveDefer(ctx, eng, id1, d1); rErr != nil || eErr != nil {
 		t.Fatalf("SaveDefer d1: redis=%v engine=%v", rErr, eErr)
 	}
 	dEmpty := statev2.Defer{FnSlug: "", HashedID: "d-empty-slug", ScheduleStatus: enums.DeferStatusRejected}
-	if rErr, eErr := redisSvc.SaveDefer(ctx, id1, dEmpty), eng.SaveDefer(ctx, id1, dEmpty, testDeferLimits); rErr != nil || eErr != nil {
+	if rErr, eErr := redisSvc.SaveDefer(ctx, id1, dEmpty), testSaveDefer(ctx, eng, id1, dEmpty); rErr != nil || eErr != nil {
 		t.Fatalf("SaveDefer empty slug: redis=%v engine=%v", rErr, eErr)
 	}
 	dOver := statev2.Defer{FnSlug: "app-fn", HashedID: "d-over", ScheduleStatus: enums.DeferStatusAfterRun, Input: over2M}
 	rErr = redisSvc.SaveDefer(ctx, id1, dOver)
-	eErr = eng.SaveDefer(ctx, id1, dOver, testDeferLimits)
+	eErr = testSaveDefer(ctx, eng, id1, dOver)
 	if !errors.Is(rErr, statev2.ErrDeferInputAggregateExceeded) || !errors.Is(eErr, statestore.ErrAggregateExceeded) {
 		t.Fatalf("SaveDefer over 4MiB: redis=%v engine=%v", rErr, eErr)
 	}
-	if rErr, eErr := redisSvc.SetDeferStatus(ctx, id1, "d1", enums.DeferStatusAborted), eng.SetDeferStatus(ctx, id1, "d1", enums.DeferStatusAborted); rErr != nil || eErr != nil {
+	if rErr, eErr := redisSvc.SetDeferStatus(ctx, id1, "d1", enums.DeferStatusAborted), testSetDeferStatus(ctx, eng, id1, "d1", enums.DeferStatusAborted); rErr != nil || eErr != nil {
 		t.Fatalf("SetDeferStatus Aborted: redis=%v engine=%v", rErr, eErr)
 	}
-	if rErr, eErr := redisSvc.SaveRejectedDefer(ctx, id1, "app-fn", "d-rej"), eng.SaveRejectedDefer(ctx, id1, "app-fn", "d-rej", testDeferLimits); rErr != nil || eErr != nil {
+	if rErr, eErr := redisSvc.SaveRejectedDefer(ctx, id1, "app-fn", "d-rej"), testSaveRejectedDefer(ctx, eng, id1, "app-fn", "d-rej"); rErr != nil || eErr != nil {
 		t.Fatalf("SaveRejectedDefer: redis=%v engine=%v", rErr, eErr)
 	}
 	assertFullRunParity(t, "after-Defers", id1)
@@ -1842,7 +1842,7 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	// 5. Inbox: escaped "inngest\/inbox", Batch(Max/Drain/Unread), ParallelCoalesceKey, TimeoutInboxWait, CloseInbox, DeleteInboxWait.
 	escMsg := statev2.InboxMessage{StepID: "im-esc", Inbox: "ibx-a", Value: []byte(`{"inngest\/inbox":"ibx-a","v":1}`)}
 	rW, rErr := redisSvc.SaveInboxMessage(ctx, id1, escMsg)
-	eW, eErr := eng.SaveInboxMessage(ctx, id1, escMsg)
+	eW, eErr := testSaveInboxMessage(ctx, eng, id1, escMsg)
 	if rErr != nil || eErr != nil || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("SaveInboxMessage escaped: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
@@ -1850,21 +1850,21 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	_ = eng.SavePending(ctx, id1, []string{"w1", "w-batch", "w-close"})
 	w1 := statev2.InboxWait{ID: "w1", Inbox: "ibx-a", ParallelCoalesceKey: "pck-a"}
 	rW, rErr = redisSvc.RecordInboxWait(ctx, id1, w1)
-	eW, eErr = eng.RecordInboxWait(ctx, id1, w1)
+	eW, eErr = testRecordInboxWait(ctx, eng, id1, w1)
 	if rErr != nil || eErr != nil || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("RecordInboxWait w1: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
 	// Lost-response retry with ParallelCoalesceKey returns Answered, not Ended.
 	rW, rErr = redisSvc.RecordInboxWait(ctx, id1, w1)
-	eW, eErr = eng.RecordInboxWait(ctx, id1, w1)
+	eW, eErr = testRecordInboxWait(ctx, eng, id1, w1)
 	if rErr != nil || eErr != nil || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("RecordInboxWait w1 retry: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
 	_ = redisSvc.DeleteInboxWait(ctx, id1, "ibx-a", "w1")
-	_ = eng.DeleteInboxWait(ctx, id1, "ibx-a", "w1")
+	_ = eng.DeleteMailboxWait(ctx, id1, "ibx-a", "w1")
 	// Retry after DeleteInboxWait returns Ended: true.
 	rW, rErr = redisSvc.RecordInboxWait(ctx, id1, w1)
-	eW, eErr = eng.RecordInboxWait(ctx, id1, w1)
+	eW, eErr = testRecordInboxWait(ctx, eng, id1, w1)
 	if rErr != nil || eErr != nil || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("RecordInboxWait w1 ended: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
@@ -1872,21 +1872,21 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	maxOne := 1
 	wBatch := statev2.InboxWait{ID: "w-batch", Inbox: "ibx-a", Batch: &statev2.InboxBatch{Max: &maxOne, Drain: true, Unread: true}}
 	rW, rErr = redisSvc.RecordInboxWait(ctx, id1, wBatch)
-	eW, eErr = eng.RecordInboxWait(ctx, id1, wBatch)
+	eW, eErr = testRecordInboxWait(ctx, eng, id1, wBatch)
 	if rErr != nil || eErr != nil || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("RecordInboxWait batch: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
 	// TimeoutInboxWait + CloseInbox
 	wT := statev2.InboxWait{ID: "w-timeout", Inbox: "ibx-t"}
 	_, _ = redisSvc.RecordInboxWait(ctx, id1, wT)
-	_, _ = eng.RecordInboxWait(ctx, id1, wT)
+	_, _ = testRecordInboxWait(ctx, eng, id1, wT)
 	rW, rErr = redisSvc.TimeoutInboxWait(ctx, id1, "ibx-t", "w-timeout", []byte(`null`))
-	eW, eErr = eng.TimeoutInboxWait(ctx, id1, "ibx-t", "w-timeout", []byte(`null`))
+	eW, eErr = testTimeoutInboxWait(ctx, eng, id1, "ibx-t", "w-timeout", []byte(`null`))
 	if rErr != nil || eErr != nil || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("TimeoutInboxWait: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
 	rW, rHP, rErr = redisSvc.CloseInbox(ctx, id1, statev2.InboxClose{StepID: "w-close", Inbox: "ibx-a"})
-	eW, eHP, eErr = eng.CloseInbox(ctx, id1, statev2.InboxClose{StepID: "w-close", Inbox: "ibx-a"})
+	eW, eHP, eErr = testCloseInbox(ctx, eng, id1, statev2.InboxClose{StepID: "w-close", Inbox: "ibx-a"})
 	if rErr != nil || eErr != nil || rHP != eHP || !reflect.DeepEqual(rW, eW) {
 		t.Fatalf("CloseInbox: redis=(%+v,%v,%v) engine=(%+v,%v,%v)", rW, rHP, rErr, eW, eHP, eErr)
 	}
@@ -1898,8 +1898,8 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	srcSteps, _ := eng.LoadSteps(ctx, id1)
 	srcStack, _ := eng.LoadStack(ctx, id1)
 	srcPend, _ := eng.LoadPending(ctx, id1)
-	srcDef, _ := eng.LoadDefers(ctx, id1)
-	srcIW, _ := eng.LoadInboxWaits(ctx, id1)
+	srcDef, _ := testLoadDefers(ctx, eng, id1)
+	srcIW, _ := testLoadInboxWaits(ctx, eng, id1)
 
 	migMD := srcMD
 	migMD.Config.Idempotency = "direct-parity-k2"
@@ -2103,31 +2103,31 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 		}
 
 		// Inbox 64-bit wait fields + ParallelCoalesceKey lost-response retry vs Ended: true.
-		if wake, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{
+		if wake, err := testRecordInboxWait(ctx, eng, id, statev2.InboxWait{
 			ID: "w-64", Inbox: "ibx-64", MaxAttempts: &wantMaxAttempts, Batch: &statev2.InboxBatch{Max: &wantBatchMax},
 		}); err != nil || wake != nil {
 			t.Fatalf("RecordInboxWait 64-bit: (%+v, %v)", wake, err)
 		}
-		iw, _ := eng.LoadInboxWaits(ctx, id)
+		iw, _ := testLoadInboxWaits(ctx, eng, id)
 		if len(iw.Waits) != 1 || *iw.Waits[0].MaxAttempts != wantMaxAttempts || *iw.Waits[0].Batch.Max != wantBatchMax {
 			t.Fatalf("64-bit InboxWait mismatch: %+v", iw.Waits)
 		}
 
-		_, _ = eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
+		_, _ = testSaveInboxMessage(ctx, eng, id, statev2.InboxMessage{
 			StepID: "m1", Inbox: "ibx-pck", Value: []byte(`{"inngest/inbox":"ibx-pck","ok":1}`),
 		})
 		_ = eng.SavePending(ctx, id, []string{"w-pck"})
 		wPCK := statev2.InboxWait{ID: "w-pck", Inbox: "ibx-pck", ParallelCoalesceKey: "k-pck"}
-		wake, err := eng.RecordInboxWait(ctx, id, wPCK)
+		wake, err := testRecordInboxWait(ctx, eng, id, wPCK)
 		if err != nil || wake == nil || wake.MessageStep != "m1" || wake.Ended {
 			t.Fatalf("RecordInboxWait pck 1 = (%+v, %v)", wake, err)
 		}
-		wake, err = eng.RecordInboxWait(ctx, id, wPCK)
+		wake, err = testRecordInboxWait(ctx, eng, id, wPCK)
 		if err != nil || wake == nil || wake.MessageStep != "m1" || wake.Ended {
 			t.Fatalf("RecordInboxWait pck lost-response retry = (%+v, %v)", wake, err)
 		}
-		_ = eng.DeleteInboxWait(ctx, id, "ibx-pck", "w-pck")
-		wake, err = eng.RecordInboxWait(ctx, id, wPCK)
+		_ = eng.DeleteMailboxWait(ctx, id, "ibx-pck", "w-pck")
+		wake, err = testRecordInboxWait(ctx, eng, id, wPCK)
 		if err != nil || wake == nil || !wake.Ended {
 			t.Fatalf("RecordInboxWait pck after delete = (%+v, %v), want Ended=true", wake, err)
 		}
@@ -2137,25 +2137,25 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 		big3M[0], big3M[len(big3M)-1] = '"', '"'
 		over2M := bytes.Repeat([]byte("b"), 2*1024*1024)
 		over2M[0], over2M[len(over2M)-1] = '"', '"'
-		if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "d-0", ScheduleStatus: enums.DeferStatusAfterRun, Input: big3M}, testDeferLimits); err != nil {
+		if err := testSaveDefer(ctx, eng, id, statev2.Defer{FnSlug: "fn", HashedID: "d-0", ScheduleStatus: enums.DeferStatusAfterRun, Input: big3M}); err != nil {
 			t.Fatalf("SaveDefer d-0: %v", err)
 		}
-		if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "d-1-agg", ScheduleStatus: enums.DeferStatusAfterRun, Input: over2M}, testDeferLimits); !errors.Is(err, statestore.ErrAggregateExceeded) {
+		if err := testSaveDefer(ctx, eng, id, statev2.Defer{FnSlug: "fn", HashedID: "d-1-agg", ScheduleStatus: enums.DeferStatusAfterRun, Input: over2M}); !errors.Is(err, statestore.ErrAggregateExceeded) {
 			t.Fatalf("SaveDefer 4MiB cap err = %v, want ErrDeferInputAggregateExceeded", err)
 		}
-		defs, _ := eng.LoadDefers(ctx, id)
+		defs, _ := testLoadDefers(ctx, eng, id)
 		if defs["d-1-agg"].ScheduleStatus != enums.DeferStatusRejected {
 			t.Fatalf("4MiB cap must persist Rejected sentinel: %+v", defs["d-1-agg"])
 		}
 		for i := 2; i < consts.MaxDefersPerRun; i++ {
-			if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: fmt.Sprintf("d-%d", i), ScheduleStatus: enums.DeferStatusAfterRun, Input: json.RawMessage(`"x"`)}, testDeferLimits); err != nil {
+			if err := testSaveDefer(ctx, eng, id, statev2.Defer{FnSlug: "fn", HashedID: fmt.Sprintf("d-%d", i), ScheduleStatus: enums.DeferStatusAfterRun, Input: json.RawMessage(`"x"`)}); err != nil {
 				t.Fatalf("SaveDefer d-%d: %v", i, err)
 			}
 		}
-		if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "d-21", ScheduleStatus: enums.DeferStatusAfterRun, Input: json.RawMessage(`"x"`)}, testDeferLimits); !errors.Is(err, statestore.ErrLimitExceeded) {
+		if err := testSaveDefer(ctx, eng, id, statev2.Defer{FnSlug: "fn", HashedID: "d-21", ScheduleStatus: enums.DeferStatusAfterRun, Input: json.RawMessage(`"x"`)}); !errors.Is(err, statestore.ErrLimitExceeded) {
 			t.Fatalf("SaveDefer 21st err = %v, want ErrDeferLimitExceeded", err)
 		}
-		defs, _ = eng.LoadDefers(ctx, id)
+		defs, _ = testLoadDefers(ctx, eng, id)
 		if _, exists := defs["d-21"]; exists {
 			t.Fatalf("20-count cap must NOT write sentinel")
 		}
@@ -2227,7 +2227,7 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 		// 5 MiB jumbo step needs 2 x 4 MB overflow slabs, exceeding WithMaxOverflowBytes(4 MiB) -> ErrOutOfMemory!
 		jumbo5M := bytes.Repeat([]byte("O"), 5*1024*1024)
 		jumbo5M[0], jumbo5M[len(jumbo5M)-1] = '"', '"'
-		if _, err := eng.SaveStep(ctx, id, "over-cap", jumbo5M, 0); !errors.Is(err, ErrOutOfMemory) {
+		if _, err := eng.SaveStep(ctx, id, "over-cap", jumbo5M, 0, ""); !errors.Is(err, ErrOutOfMemory) {
 			t.Fatalf("SaveStep exceeding MaxOverflowBytes err = %v, want ErrOutOfMemory", err)
 		}
 		if err := eng.Delete(ctx, id); err != nil {
@@ -2373,18 +2373,18 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 	if err := eng.SavePending(ctx, id, []string{"wait-full", "other-pend"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, wantWait); err != nil {
+	if _, err := testRecordInboxWait(ctx, eng, id, wantWait); err != nil {
 		t.Fatalf("RecordInboxWait: %v", err)
 	}
 
 	wantDefer := statev2.Defer{
 		FnSlug:         "app-full-fn",
-		HashedID:       "def-full-257",
-		ScheduleStatus: enums.DeferStatus(257),
-		Input:          json.RawMessage(`{"payload":"defer-input","n":257}`),
+		HashedID:       "def-full-255",
+		ScheduleStatus: enums.DeferStatus(255),
+		Input:          json.RawMessage(`{"payload":"defer-input","n":255}`),
 		Meta:           json.RawMessage(`{"trace":"abc","depth":3}`),
 	}
-	if err := eng.SaveDefer(ctx, id, wantDefer, testDeferLimits); err != nil {
+	if err := testSaveDefer(ctx, eng, id, wantDefer); err != nil {
 		t.Fatalf("SaveDefer: %v", err)
 	}
 
@@ -2417,7 +2417,7 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 			t.Fatalf("%s Config mismatch:\ngot  = %+v\nwant = %+v", label, got, wantCfg)
 		}
 
-		iw, err := eng.LoadInboxWaits(ctx, targetID)
+		iw, err := testLoadInboxWaits(ctx, eng, targetID)
 		if err != nil {
 			t.Fatalf("%s LoadInboxWaits: %v", label, err)
 		}
@@ -2425,7 +2425,7 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 			t.Fatalf("%s InboxWait mismatch:\ngot  = %+v\nwant = %+v", label, iw.Waits, wantWait)
 		}
 
-		defs, err := eng.LoadDefers(ctx, targetID)
+		defs, err := testLoadDefers(ctx, eng, targetID)
 		if err != nil {
 			t.Fatalf("%s LoadDefers: %v", label, err)
 		}
@@ -2433,11 +2433,11 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 		if !ok || !reflect.DeepEqual(gotDef, wantDefer) {
 			t.Fatalf("%s Defer mismatch:\ngot  = %+v\nwant = %+v", label, gotDef, wantDefer)
 		}
-		dm, err := eng.LoadDefersMeta(ctx, targetID)
+		dm, err := testLoadDefersMeta(ctx, eng, targetID)
 		if err != nil {
 			t.Fatalf("%s LoadDefersMeta: %v", label, err)
 		}
-		if dm[wantDefer.HashedID].ScheduleStatus != enums.DeferStatus(257) ||
+		if dm[wantDefer.HashedID].ScheduleStatus != enums.DeferStatus(255) ||
 			!bytes.Equal(dm[wantDefer.HashedID].Meta, wantDefer.Meta) {
 			t.Fatalf("%s DeferMeta mismatch: %+v", label, dm[wantDefer.HashedID])
 		}
@@ -2455,8 +2455,8 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 	}
 	srcStack, _ := eng.LoadStack(ctx, id)
 	srcPend, _ := eng.LoadPending(ctx, id)
-	srcDefs, _ := eng.LoadDefers(ctx, id)
-	srcIW, _ := eng.LoadInboxWaits(ctx, id)
+	srcDefs, _ := testLoadDefers(ctx, eng, id)
+	srcIW, _ := testLoadInboxWaits(ctx, eng, id)
 
 	migID := statev2.ID{
 		RunID:      rng.NewULID(uint64(clock.NowMS()) + 50),
@@ -2537,7 +2537,7 @@ func TestEngineStepsAfterOver4MiBSpannedStep(t *testing.T) {
 	var wantStack []string
 	save := func(sid string, data []byte) {
 		t.Helper()
-		if _, err := eng.SaveStep(ctx, id, sid, data, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, sid, data, 0, ""); err != nil {
 			t.Fatalf("SaveStep(%s, %d bytes): %v", sid, len(data), err)
 		}
 		wantSteps[sid] = data
@@ -2672,7 +2672,7 @@ func TestEngineLargePendingSetRemoval(t *testing.T) {
 		"pending-step-id-0499", // end
 	}
 	for _, sid := range removeTargets {
-		hasPend, err := eng.SaveStep(ctx, id, sid, []byte(`{"done":true}`), 0)
+		hasPend, err := eng.SaveStep(ctx, id, sid, []byte(`{"done":true}`), 0, "")
 		if err != nil || !hasPend {
 			t.Fatalf("SaveStep(%s) = (%v, %v), want (true, nil)", sid, hasPend, err)
 		}
@@ -3389,7 +3389,7 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 			}
 			payload := bytes.Repeat([]byte("s"), sz)
 			payload[0], payload[len(payload)-1] = '"', '"'
-			_, err := eng.SaveStep(ctx, rs.id, fmt.Sprintf("sq-s-%d", op), payload, 0)
+			_, err := eng.SaveStep(ctx, rs.id, fmt.Sprintf("sq-s-%d", op), payload, 0, "")
 			if err != nil && !isCapacityErr(err) && !errors.Is(err, statestore.ErrNotFound) {
 				t.Fatalf("op %d: SaveStep unexpected err: %v", op, err)
 			}
@@ -3409,12 +3409,12 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 					big[0], big[len(big)-1] = '"', '"'
 					in = big
 				}
-				err := eng.SaveDefer(ctx, rs.id, statev2.Defer{
+				err := testSaveDefer(ctx, eng, rs.id, statev2.Defer{
 					FnSlug:         "sq-fn",
 					HashedID:       fmt.Sprintf("d-%d", op%25),
 					ScheduleStatus: enums.DeferStatusAfterRun,
 					Input:          in,
-				}, testDeferLimits)
+				})
 				if err != nil && !isCapacityErr(err) && !errors.Is(err, statestore.ErrNotFound) &&
 					!errors.Is(err, statestore.ErrLimitExceeded) && !errors.Is(err, statestore.ErrAggregateExceeded) {
 					t.Fatalf("op %d: SaveDefer unexpected err: %v", op, err)
@@ -3742,7 +3742,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 				}
 
 				rDef, _ := redisSvc.LoadDefers(ctx, id)
-				eDef, _ := eng.LoadDefers(ctx, id)
+				eDef, _ := testLoadDefers(ctx, eng, id)
 				if len(rDef) != len(eDef) {
 					t.Fatalf("seed=%d op=%d %s LoadDefers len: redis=%d engine=%d", seed, op, label, len(rDef), len(eDef))
 				}
@@ -3755,7 +3755,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 				}
 
 				rIW, _ := redisSvc.LoadInboxWaits(ctx, id)
-				eIW, _ := eng.LoadInboxWaits(ctx, id)
+				eIW, _ := testLoadInboxWaits(ctx, eng, id)
 				sort.Slice(rIW.Waits, func(i, j int) bool { return rIW.Waits[i].Inbox < rIW.Waits[j].Inbox })
 				sort.Slice(eIW.Waits, func(i, j int) bool { return eIW.Waits[i].Inbox < eIW.Waits[j].Inbox })
 				sort.Strings(rIW.Closed)
@@ -3860,7 +3860,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 						metaDelta = int64(d)
 					}
 					rHP, rErr := redisSvc.SaveStep(sCtx, r.id, sid, payload)
-					eHP, eErr := eng.SaveStep(ctx, r.id, sid, payload, metaDelta)
+					eHP, eErr := eng.SaveStep(ctx, r.id, sid, payload, metaDelta, testExtractInboxTag(payload))
 					if !sameErr(rErr, eErr) || rHP != eHP {
 						t.Fatalf("seed=%d op=%d SaveStep(%s): redis=(%v,%v) engine=(%v,%v)", seed, op, sid, rHP, rErr, eHP, eErr)
 					}
@@ -3955,7 +3955,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 						if rng.Chance(0.5) {
 							st = enums.DeferStatusAborted
 						}
-						if rErr, eErr := redisSvc.SetDeferStatus(ctx, r.id, hid, st), eng.SetDeferStatus(ctx, r.id, hid, st); !sameErr(rErr, eErr) {
+						if rErr, eErr := redisSvc.SetDeferStatus(ctx, r.id, hid, st), testSetDeferStatus(ctx, eng, r.id, hid, st); !sameErr(rErr, eErr) {
 							t.Fatalf("seed=%d op=%d SetDeferStatus: redis=%v engine=%v", seed, op, rErr, eErr)
 						}
 					} else {
@@ -3967,7 +3967,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 							Meta:           json.RawMessage(`{"m":1}`),
 						}
 						rErr := redisSvc.SaveDefer(ctx, r.id, d)
-						eErr := eng.SaveDefer(ctx, r.id, d, testDeferLimits)
+						eErr := testSaveDefer(ctx, eng, r.id, d)
 						if !sameErr(rErr, eErr) {
 							t.Fatalf("seed=%d op=%d SaveDefer: redis=%v engine=%v", seed, op, rErr, eErr)
 						}
@@ -3994,7 +3994,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 						}
 						msg := statev2.InboxMessage{StepID: sid, Inbox: inbox, Value: val}
 						rW, rErr := redisSvc.SaveInboxMessage(ctx, r.id, msg)
-						eW, eErr := eng.SaveInboxMessage(ctx, r.id, msg)
+						eW, eErr := testSaveInboxMessage(ctx, eng, r.id, msg)
 						if !sameErr(rErr, eErr) || !reflect.DeepEqual(rW, eW) {
 							t.Fatalf("seed=%d op=%d SaveInboxMessage: redis=(%+v,%v) engine=(%+v,%v)", seed, op, rW, rErr, eW, eErr)
 						}
@@ -4016,7 +4016,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 							w.Batch = &statev2.InboxBatch{Max: &m, Drain: rng.Chance(0.3), Unread: rng.Chance(0.3)}
 						}
 						rW, rErr := redisSvc.RecordInboxWait(ctx, r.id, w)
-						eW, eErr := eng.RecordInboxWait(ctx, r.id, w)
+						eW, eErr := testRecordInboxWait(ctx, eng, r.id, w)
 						if !sameErr(rErr, eErr) || !reflect.DeepEqual(rW, eW) {
 							t.Fatalf("seed=%d op=%d RecordInboxWait: redis=(%+v,%v) engine=(%+v,%v)", seed, op, rW, rErr, eW, eErr)
 						}
@@ -4027,7 +4027,7 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 						stepSeq++
 						csid := fmt.Sprintf("ic-%d", stepSeq)
 						rW, rHP, rErr := redisSvc.CloseInbox(ctx, r.id, statev2.InboxClose{StepID: csid, Inbox: inbox})
-						eW, eHP, eErr := eng.CloseInbox(ctx, r.id, statev2.InboxClose{StepID: csid, Inbox: inbox})
+						eW, eHP, eErr := testCloseInbox(ctx, eng, r.id, statev2.InboxClose{StepID: csid, Inbox: inbox})
 						if !sameErr(rErr, eErr) || rHP != eHP || !reflect.DeepEqual(rW, eW) {
 							t.Fatalf("seed=%d op=%d CloseInbox: redis=(%+v,%v,%v) engine=(%+v,%v,%v)", seed, op, rW, rHP, rErr, eW, eHP, eErr)
 						}
@@ -4070,8 +4070,8 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 					}
 					srcStack, _ := eng.LoadStack(ctx, r.id)
 					srcPend, _ := eng.LoadPending(ctx, r.id)
-					srcDefs, _ := eng.LoadDefers(ctx, r.id)
-					srcIW, _ := eng.LoadInboxWaits(ctx, r.id)
+					srcDefs, _ := testLoadDefers(ctx, eng, r.id)
+					srcIW, _ := testLoadInboxWaits(ctx, eng, r.id)
 					srcIW.Answered = nil
 
 					dstID := statev2.ID{
@@ -4192,7 +4192,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "big", bigStep, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "big", bigStep, 0, ""); err != nil {
 				t.Fatalf("SaveStep %d: %v", i, err)
 			}
 			ids = append(ids, id)
@@ -4226,7 +4226,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Create reuse %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "big", bigStep, 0); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "big", bigStep, 0, ""); err != nil {
 				t.Fatalf("SaveStep reuse %d: %v", i, err)
 			}
 			got, err := eng.LoadStepsWithIDs(ctx, id, []string{"big"})
@@ -4271,7 +4271,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 				}); err != nil {
 					t.Fatalf("Create: %v", err)
 				}
-				if _, err := eng.SaveStep(ctx, id, "s0", []byte(`{"ok":0}`), 0); err != nil {
+				if _, err := eng.SaveStep(ctx, id, "s0", []byte(`{"ok":0}`), 0, ""); err != nil {
 					t.Fatalf("SaveStep s0: %v", err)
 				}
 
@@ -4340,7 +4340,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 				}
 
 				// SaveStep MUST return ErrCorruptFrame without partially writing the step!
-				if _, err := eng.SaveStep(ctx, id, "p1", []byte(`{"should":"not-persist"}`), 0); !errors.Is(err, ErrCorruptFrame) {
+				if _, err := eng.SaveStep(ctx, id, "p1", []byte(`{"should":"not-persist"}`), 0, ""); !errors.Is(err, ErrCorruptFrame) {
 					restore()
 					t.Fatalf("SaveStep with corrupt pending err = %v, want ErrCorruptFrame", err)
 				}
@@ -4427,7 +4427,7 @@ func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("round %d Create: %v", r, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
 			t.Fatalf("round %d seed SaveStep: %v", r, err)
 		}
 		pause := state.Pause{
@@ -4463,7 +4463,7 @@ func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
 				<-startCh
 				for i := 0; i < 40; i++ {
 					if (w+i)%2 == 0 {
-						_, err := eng.SaveStep(ctx, id, "s1", payload, 0)
+						_, err := eng.SaveStep(ctx, id, "s1", payload, 0, "")
 						if errors.Is(err, statestore.ErrDuplicateItem) {
 							setErr(fmt.Errorf("round %d: false ErrDuplicateResponse on identical SaveStep (UAF poison read!)", r))
 							return

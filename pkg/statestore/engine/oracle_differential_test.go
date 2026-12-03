@@ -481,7 +481,7 @@ func (h *oracleEngineHarness) opSaveStep() {
 	sid := fmt.Sprintf("s%d", h.stepSeq)
 	data := h.stepData()
 	h.beginOp()
-	_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(data), 0)
+	_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(data), 0, "")
 	desc := fmt.Sprintf("SaveStep(%s,%s,%dB)", h.runName(id.RunID), sid, len(data))
 	h.note("%s = %v", desc, err)
 	if !allowedErr(err, statestore.ErrNotFound) {

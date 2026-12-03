@@ -10,7 +10,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
@@ -22,15 +21,14 @@ import (
 const (
 	walPayloadVersion uint8 = 1
 
-	deferSubSave         uint8 = 1
-	deferSubSetStatus    uint8 = 2
-	deferSubSaveRejected uint8 = 3
+	subRecSubPut       uint8 = 1
+	subRecSubSetStatus uint8 = 2
 
-	inboxSubSaveMessage uint8 = 1
-	inboxSubRecordWait  uint8 = 2
-	inboxSubTimeoutWait uint8 = 3
-	inboxSubClose       uint8 = 4
-	inboxSubDeleteWait  uint8 = 5
+	mailboxSubSaveItem    uint8 = 1
+	mailboxSubRecordWait  uint8 = 2
+	mailboxSubTimeoutWait uint8 = 3
+	mailboxSubClose       uint8 = 4
+	mailboxSubDeleteWait  uint8 = 5
 )
 
 // --- Compact binary WAL helpers ---
@@ -112,6 +110,7 @@ func readUint16(src []byte, off int) (uint16, int, error) {
 type walCreateStep struct {
 	ID  string
 	Raw []byte
+	Tag string
 }
 
 func encodeWALCreateRun(
@@ -153,6 +152,9 @@ func encodeWALCreateRun(
 		if buf, err = appendBytes32(buf, st.Raw); err != nil {
 			return nil, err
 		}
+		if buf, err = appendString16(buf, st.Tag); err != nil {
+			return nil, err
+		}
 	}
 	buf = appendUint32(buf, gen)
 	return buf, nil
@@ -164,6 +166,7 @@ type decodedWALCreateRun struct {
 	IdemExpiresAtMS int64
 	Keys            statestore.RecordKeys
 	State           statev2.CreateState
+	ItemTags        map[string]string
 }
 
 func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
@@ -275,8 +278,9 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	}
 
 	var steps []state.MemoizedStep
+	var itemTags map[string]string
 	if nSteps > 0 {
-		if uint64(nSteps)*6 > uint64(len(src)-off) {
+		if uint64(nSteps)*8 > uint64(len(src)-off) {
 			return decodedWALCreateRun{}, ErrCorruptFrame
 		}
 		steps = make([]state.MemoizedStep, 0, nSteps)
@@ -289,6 +293,10 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 			if err != nil {
 				return decodedWALCreateRun{}, err
 			}
+			tag, nextOff, err := readStr16(src, nextOff)
+			if err != nil {
+				return decodedWALCreateRun{}, err
+			}
 			off = nextOff
 			if len(raw) == 0 {
 				raw = []byte("null")
@@ -297,6 +305,12 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 				ID:   sid,
 				Data: json.RawMessage(raw),
 			})
+			if tag != "" {
+				if itemTags == nil {
+					itemTags = make(map[string]string)
+				}
+				itemTags[sid] = tag
+			}
 		}
 	}
 
@@ -316,6 +330,7 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 			LocalKeys: auxKeys.LocalKeys,
 			GlobalKey: auxKeys.GlobalKey,
 		},
+		ItemTags: itemTags,
 		State: statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
@@ -333,8 +348,8 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 
 // --- RecSaveStep ---
 
-func encodeWALSaveStep(nowMS int64, id statev2.ID, stepID string, data []byte, metadataSizeDelta int64) ([]byte, error) {
-	buf := make([]byte, 0, 108+len(stepID)+len(data))
+func encodeWALSaveStep(nowMS int64, id statev2.ID, stepID string, data []byte, metadataSizeDelta int64, itemTag string) ([]byte, error) {
+	buf := make([]byte, 0, 110+len(stepID)+len(data)+len(itemTag))
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
@@ -346,6 +361,9 @@ func encodeWALSaveStep(nowMS int64, id statev2.ID, stepID string, data []byte, m
 		return nil, err
 	}
 	buf = appendUint64(buf, uint64(metadataSizeDelta))
+	if buf, err = appendString16(buf, itemTag); err != nil {
+		return nil, err
+	}
 	return buf, nil
 }
 
@@ -355,6 +373,7 @@ type decodedWALSaveStep struct {
 	StepID            string
 	Data              []byte
 	MetadataSizeDelta int64
+	ItemTag           string
 }
 
 func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
@@ -378,9 +397,16 @@ func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
-	mdDelta, _, err := readUint64(src, off)
+	mdDelta, off, err := readUint64(src, off)
 	if err != nil {
 		return decodedWALSaveStep{}, err
+	}
+	var itemTag string
+	if len(src)-off >= 2 {
+		itemTag, _, err = readStr16(src, off)
+		if err != nil {
+			return decodedWALSaveStep{}, err
+		}
 	}
 	return decodedWALSaveStep{
 		NowMS:             int64(nowU),
@@ -388,6 +414,7 @@ func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
 		StepID:            stepID,
 		Data:              data,
 		MetadataSizeDelta: int64(mdDelta),
+		ItemTag:           itemTag,
 	}, nil
 }
 
@@ -730,221 +757,199 @@ func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
 	}, nil
 }
 
-// --- RecDeferOp ---
+// --- RecDeferOp (SubRecord operations) ---
 
-func encodeWALSaveDefer(nowMS int64, id statev2.ID, d statev2.Defer, limits statestore.SubRecordLimits) ([]byte, error) {
-	buf := make([]byte, 0, 144+len(d.FnSlug)+len(d.HashedID)+len(d.Input)+len(d.Meta))
-	buf = append(buf, walPayloadVersion, deferSubSave)
+func encodeWALPutSubRecord(nowMS int64, id statev2.ID, req statestore.PutSubRecordReq) ([]byte, error) {
+	r := req.Record
+	buf := make([]byte, 0, 148+len(r.Label)+len(r.Key)+len(r.Payload)+len(r.Meta))
+	buf = append(buf, walPayloadVersion, subRecSubPut)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	var err error
-	if buf, err = appendString16(buf, d.FnSlug); err != nil {
+	if buf, err = appendString16(buf, r.Label); err != nil {
 		return nil, err
 	}
-	if buf, err = appendString16(buf, d.HashedID); err != nil {
+	if buf, err = appendString16(buf, r.Key); err != nil {
 		return nil, err
 	}
-	buf = appendUint64(buf, uint64(int64(d.ScheduleStatus)))
-	if len(d.Meta) > 0 {
+	buf = append(buf, r.Status)
+	if len(r.Meta) > 0 {
 		buf = append(buf, 1)
-		if buf, err = appendBytes32(buf, d.Meta); err != nil {
+		if buf, err = appendBytes32(buf, r.Meta); err != nil {
 			return nil, err
 		}
 	} else {
 		buf = append(buf, 0)
 	}
-	if buf, err = appendBytes32(buf, d.Input); err != nil {
+	if buf, err = appendBytes32(buf, r.Payload); err != nil {
 		return nil, err
 	}
-	buf = appendUint64(buf, uint64(int64(limits.MaxCount)))
-	buf = appendUint64(buf, uint64(limits.MaxAggBytes))
+	buf = appendUint64(buf, uint64(int64(req.MaxCount)))
+	buf = appendUint64(buf, uint64(req.MaxAggPayload))
+	buf = append(buf, req.OverflowStatus)
+	if req.RejectOnOverflow {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
 	return buf, nil
 }
 
-func encodeWALSetDeferStatus(nowMS int64, id statev2.ID, hashedID string, status enums.DeferStatus) ([]byte, error) {
-	buf := make([]byte, 0, 108+len(hashedID))
-	buf = append(buf, walPayloadVersion, deferSubSetStatus)
+func encodeWALSetSubRecordStatus(nowMS int64, id statev2.ID, key string, status uint8, dropPayload bool) ([]byte, error) {
+	buf := make([]byte, 0, 102+len(key))
+	buf = append(buf, walPayloadVersion, subRecSubSetStatus)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	var err error
-	if buf, err = appendString16(buf, hashedID); err != nil {
+	if buf, err = appendString16(buf, key); err != nil {
 		return nil, err
 	}
-	buf = appendUint64(buf, uint64(int64(status)))
+	buf = append(buf, status)
+	if dropPayload {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
 	return buf, nil
 }
 
-func encodeWALSaveRejectedDefer(nowMS int64, id statev2.ID, fnSlug, hashedID string, limits statestore.SubRecordLimits) ([]byte, error) {
-	buf := make([]byte, 0, 116+len(fnSlug)+len(hashedID))
-	buf = append(buf, walPayloadVersion, deferSubSaveRejected)
-	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
-	var err error
-	if buf, err = appendString16(buf, fnSlug); err != nil {
-		return nil, err
-	}
-	if buf, err = appendString16(buf, hashedID); err != nil {
-		return nil, err
-	}
-	buf = appendUint64(buf, uint64(int64(limits.MaxCount)))
-	buf = appendUint64(buf, uint64(limits.MaxAggBytes))
-	return buf, nil
+type decodedWALSubRecordOp struct {
+	SubOp       uint8
+	NowMS       int64
+	ID          statev2.ID
+	PutReq      statestore.PutSubRecordReq
+	Key         string
+	Status      uint8
+	DropPayload bool
 }
 
-type decodedWALDeferOp struct {
-	SubOp    uint8
-	NowMS    int64
-	ID       statev2.ID
-	Defer    statev2.Defer
-	FnSlug   string
-	HashedID string
-	Status   enums.DeferStatus
-	Limits   statestore.SubRecordLimits
-}
-
-func decodeWALDeferOp(src []byte) (decodedWALDeferOp, error) {
+func decodeWALSubRecordOp(src []byte) (decodedWALSubRecordOp, error) {
 	if len(src) < 2 || src[0] != walPayloadVersion {
-		return decodedWALDeferOp{}, ErrCorruptFrame
+		return decodedWALSubRecordOp{}, ErrCorruptFrame
 	}
 	subOp := src[1]
 	off := 2
 	nowU, off, err := readUint64(src, off)
 	if err != nil {
-		return decodedWALDeferOp{}, err
+		return decodedWALSubRecordOp{}, err
 	}
 	id, off, err := readStateID(src, off)
 	if err != nil {
-		return decodedWALDeferOp{}, err
+		return decodedWALSubRecordOp{}, err
 	}
-	res := decodedWALDeferOp{
+	res := decodedWALSubRecordOp{
 		SubOp: subOp,
 		NowMS: int64(nowU),
 		ID:    id,
 	}
 	switch subOp {
-	case deferSubSave:
-		fnSlug, nextOff, err := readStr16(src, off)
+	case subRecSubPut:
+		label, nextOff, err := readStr16(src, off)
 		if err != nil {
-			return decodedWALDeferOp{}, err
+			return decodedWALSubRecordOp{}, err
 		}
-		hashedID, nextOff, err := readStr16(src, nextOff)
+		key, nextOff, err := readStr16(src, nextOff)
 		if err != nil {
-			return decodedWALDeferOp{}, err
+			return decodedWALSubRecordOp{}, err
 		}
-		statusU, nextOff, err := readUint64(src, nextOff)
-		if err != nil {
-			return decodedWALDeferOp{}, err
+		if len(src)-nextOff < 2 {
+			return decodedWALSubRecordOp{}, ErrCorruptFrame
 		}
-		if len(src)-nextOff < 1 {
-			return decodedWALDeferOp{}, ErrCorruptFrame
-		}
+		status := src[nextOff]
+		nextOff++
 		hasMeta := src[nextOff] != 0
 		nextOff++
-		var meta json.RawMessage
+		var meta []byte
 		if hasMeta {
 			m, n2, err := readBytes32(src, nextOff)
 			if err != nil {
-				return decodedWALDeferOp{}, err
+				return decodedWALSubRecordOp{}, err
 			}
 			meta = m
 			nextOff = n2
 		}
-		input, nextOff, err := readBytes32(src, nextOff)
+		payload, nextOff, err := readBytes32(src, nextOff)
 		if err != nil {
-			return decodedWALDeferOp{}, err
+			return decodedWALSubRecordOp{}, err
 		}
 		maxCountU, nextOff, err := readUint64(src, nextOff)
 		if err != nil {
-			return decodedWALDeferOp{}, err
+			return decodedWALSubRecordOp{}, err
 		}
-		maxAggU, _, err := readUint64(src, nextOff)
+		maxAggU, nextOff, err := readUint64(src, nextOff)
 		if err != nil {
-			return decodedWALDeferOp{}, err
+			return decodedWALSubRecordOp{}, err
 		}
-		res.Defer = statev2.Defer{
-			FnSlug:         fnSlug,
-			HashedID:       hashedID,
-			ScheduleStatus: enums.DeferStatus(int64(statusU)),
-			Input:          input,
-			Meta:           meta,
+		if len(src)-nextOff < 2 {
+			return decodedWALSubRecordOp{}, ErrCorruptFrame
 		}
-		res.Limits = statestore.SubRecordLimits{
-			MaxCount:    int(int64(maxCountU)),
-			MaxAggBytes: int64(maxAggU),
+		overflowStatus := src[nextOff]
+		rejectOnOverflow := src[nextOff+1] != 0
+		res.PutReq = statestore.PutSubRecordReq{
+			Record: statestore.SubRecord{
+				Key:     key,
+				Label:   label,
+				Status:  status,
+				Meta:    meta,
+				Payload: payload,
+			},
+			MaxCount:         int(int64(maxCountU)),
+			MaxAggPayload:    int64(maxAggU),
+			OverflowStatus:   overflowStatus,
+			RejectOnOverflow: rejectOnOverflow,
 		}
 		return res, nil
-	case deferSubSetStatus:
-		hashedID, nextOff, err := readStr16(src, off)
+	case subRecSubSetStatus:
+		key, nextOff, err := readStr16(src, off)
 		if err != nil {
-			return decodedWALDeferOp{}, err
+			return decodedWALSubRecordOp{}, err
 		}
-		statusU, _, err := readUint64(src, nextOff)
-		if err != nil {
-			return decodedWALDeferOp{}, err
+		if len(src)-nextOff < 2 {
+			return decodedWALSubRecordOp{}, ErrCorruptFrame
 		}
-		res.HashedID = hashedID
-		res.Status = enums.DeferStatus(int64(statusU))
-		return res, nil
-	case deferSubSaveRejected:
-		fnSlug, nextOff, err := readStr16(src, off)
-		if err != nil {
-			return decodedWALDeferOp{}, err
-		}
-		hashedID, nextOff, err := readStr16(src, nextOff)
-		if err != nil {
-			return decodedWALDeferOp{}, err
-		}
-		maxCountU, nextOff, err := readUint64(src, nextOff)
-		if err != nil {
-			return decodedWALDeferOp{}, err
-		}
-		maxAggU, _, err := readUint64(src, nextOff)
-		if err != nil {
-			return decodedWALDeferOp{}, err
-		}
-		res.FnSlug = fnSlug
-		res.HashedID = hashedID
-		res.Limits = statestore.SubRecordLimits{
-			MaxCount:    int(int64(maxCountU)),
-			MaxAggBytes: int64(maxAggU),
-		}
+		res.Key = key
+		res.Status = src[nextOff]
+		res.DropPayload = src[nextOff+1] != 0
 		return res, nil
 	default:
-		return decodedWALDeferOp{}, ErrCorruptFrame
+		return decodedWALSubRecordOp{}, ErrCorruptFrame
 	}
 }
 
-// --- RecInboxOp ---
+// --- RecInboxOp (Mailbox operations) ---
 
-func encodeWALSaveInboxMessage(nowMS int64, id statev2.ID, msg statev2.InboxMessage) ([]byte, error) {
-	buf := make([]byte, 0, 128+len(msg.Inbox)+len(msg.StepID)+len(msg.Value))
-	buf = append(buf, walPayloadVersion, inboxSubSaveMessage)
+func encodeWALSaveMailboxItem(nowMS int64, id statev2.ID, req statestore.MailboxAppendReq) ([]byte, error) {
+	buf := make([]byte, 0, 130+len(req.Mailbox)+len(req.ItemID)+len(req.Value)+len(req.ItemTag))
+	buf = append(buf, walPayloadVersion, mailboxSubSaveItem)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	var err error
-	if buf, err = appendString16(buf, msg.Inbox); err != nil {
+	if buf, err = appendString16(buf, req.Mailbox); err != nil {
 		return nil, err
 	}
-	if buf, err = appendString16(buf, msg.StepID); err != nil {
+	if buf, err = appendString16(buf, req.ItemID); err != nil {
 		return nil, err
 	}
-	if buf, err = appendBytes32(buf, msg.Value); err != nil {
+	if buf, err = appendBytes32(buf, req.Value); err != nil {
 		return nil, err
 	}
-	buf = appendUint64(buf, uint64(int64(msg.MaxSteps)))
-	buf = appendUint64(buf, uint64(int64(msg.MaxStateSize)))
+	if buf, err = appendString16(buf, req.ItemTag); err != nil {
+		return nil, err
+	}
+	buf = appendUint64(buf, uint64(int64(req.MaxItems)))
+	buf = appendUint64(buf, uint64(int64(req.MaxStateSize)))
 	return buf, nil
 }
 
-func encodeWALRecordInboxWait(nowMS int64, id statev2.ID, wait statev2.InboxWait) ([]byte, error) {
-	ist := newStoredInboxState()
-	ist.Waits[wait.Inbox] = wait
-	enc, err := encodeInboxState(ist)
+func encodeWALRecordMailboxWait(nowMS int64, id statev2.ID, wait statestore.MailboxWait) ([]byte, error) {
+	ist := newStoredMailboxState()
+	ist.Waits[wait.Mailbox] = wait
+	enc, err := encodeMailboxState(ist)
 	if err != nil {
 		return nil, err
 	}
 	buf := make([]byte, 0, 96+len(enc))
-	buf = append(buf, walPayloadVersion, inboxSubRecordWait)
+	buf = append(buf, walPayloadVersion, mailboxSubRecordWait)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	if buf, err = appendBytes32(buf, enc); err != nil {
@@ -953,13 +958,13 @@ func encodeWALRecordInboxWait(nowMS int64, id statev2.ID, wait statev2.InboxWait
 	return buf, nil
 }
 
-func encodeWALTimeoutInboxWait(nowMS int64, id statev2.ID, inbox, waitID string, data []byte) ([]byte, error) {
-	buf := make([]byte, 0, 108+len(inbox)+len(waitID)+len(data))
-	buf = append(buf, walPayloadVersion, inboxSubTimeoutWait)
+func encodeWALTimeoutMailboxWait(nowMS int64, id statev2.ID, mailbox, waitID string, data []byte) ([]byte, error) {
+	buf := make([]byte, 0, 108+len(mailbox)+len(waitID)+len(data))
+	buf = append(buf, walPayloadVersion, mailboxSubTimeoutWait)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	var err error
-	if buf, err = appendString16(buf, inbox); err != nil {
+	if buf, err = appendString16(buf, mailbox); err != nil {
 		return nil, err
 	}
 	if buf, err = appendString16(buf, waitID); err != nil {
@@ -971,28 +976,28 @@ func encodeWALTimeoutInboxWait(nowMS int64, id statev2.ID, inbox, waitID string,
 	return buf, nil
 }
 
-func encodeWALCloseInbox(nowMS int64, id statev2.ID, closing statev2.InboxClose) ([]byte, error) {
-	buf := make([]byte, 0, 100+len(closing.Inbox)+len(closing.StepID))
-	buf = append(buf, walPayloadVersion, inboxSubClose)
+func encodeWALCloseMailbox(nowMS int64, id statev2.ID, closing statestore.MailboxClose) ([]byte, error) {
+	buf := make([]byte, 0, 100+len(closing.Mailbox)+len(closing.ItemID))
+	buf = append(buf, walPayloadVersion, mailboxSubClose)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	var err error
-	if buf, err = appendString16(buf, closing.Inbox); err != nil {
+	if buf, err = appendString16(buf, closing.Mailbox); err != nil {
 		return nil, err
 	}
-	if buf, err = appendString16(buf, closing.StepID); err != nil {
+	if buf, err = appendString16(buf, closing.ItemID); err != nil {
 		return nil, err
 	}
 	return buf, nil
 }
 
-func encodeWALDeleteInboxWait(nowMS int64, id statev2.ID, inbox, waitID string) ([]byte, error) {
-	buf := make([]byte, 0, 100+len(inbox)+len(waitID))
-	buf = append(buf, walPayloadVersion, inboxSubDeleteWait)
+func encodeWALDeleteMailboxWait(nowMS int64, id statev2.ID, mailbox, waitID string) ([]byte, error) {
+	buf := make([]byte, 0, 100+len(mailbox)+len(waitID))
+	buf = append(buf, walPayloadVersion, mailboxSubDeleteWait)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
 	var err error
-	if buf, err = appendString16(buf, inbox); err != nil {
+	if buf, err = appendString16(buf, mailbox); err != nil {
 		return nil, err
 	}
 	if buf, err = appendString16(buf, waitID); err != nil {
@@ -1001,122 +1006,127 @@ func encodeWALDeleteInboxWait(nowMS int64, id statev2.ID, inbox, waitID string) 
 	return buf, nil
 }
 
-type decodedWALInboxOp struct {
+type decodedWALMailboxOp struct {
 	SubOp   uint8
 	NowMS   int64
 	ID      statev2.ID
-	Msg     statev2.InboxMessage
-	Wait    statev2.InboxWait
-	Closing statev2.InboxClose
-	Inbox   string
+	Append  statestore.MailboxAppendReq
+	Wait    statestore.MailboxWait
+	Closing statestore.MailboxClose
+	Mailbox string
 	WaitID  string
 	Data    []byte
 }
 
-func decodeWALInboxOp(src []byte) (decodedWALInboxOp, error) {
+func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 	if len(src) < 2 || src[0] != walPayloadVersion {
-		return decodedWALInboxOp{}, ErrCorruptFrame
+		return decodedWALMailboxOp{}, ErrCorruptFrame
 	}
 	subOp := src[1]
 	off := 2
 	nowU, off, err := readUint64(src, off)
 	if err != nil {
-		return decodedWALInboxOp{}, err
+		return decodedWALMailboxOp{}, err
 	}
 	id, off, err := readStateID(src, off)
 	if err != nil {
-		return decodedWALInboxOp{}, err
+		return decodedWALMailboxOp{}, err
 	}
-	res := decodedWALInboxOp{
+	res := decodedWALMailboxOp{
 		SubOp: subOp,
 		NowMS: int64(nowU),
 		ID:    id,
 	}
 	switch subOp {
-	case inboxSubSaveMessage:
-		inbox, nextOff, err := readStr16(src, off)
+	case mailboxSubSaveItem:
+		mailbox, nextOff, err := readStr16(src, off)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		stepID, nextOff, err := readStr16(src, nextOff)
+		itemID, nextOff, err := readStr16(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
 		val, nextOff, err := readBytes32(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		maxSteps, nextOff, err := readUint64(src, nextOff)
+		itemTag, nextOff, err := readStr16(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
+		}
+		maxItems, nextOff, err := readUint64(src, nextOff)
+		if err != nil {
+			return decodedWALMailboxOp{}, err
 		}
 		maxStateSize, _, err := readUint64(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		res.Msg = statev2.InboxMessage{
-			Inbox:        inbox,
-			StepID:       stepID,
+		res.Append = statestore.MailboxAppendReq{
+			Mailbox:      mailbox,
+			ItemID:       itemID,
 			Value:        val,
-			MaxSteps:     int(int64(maxSteps)),
+			ItemTag:      itemTag,
+			MaxItems:     int(int64(maxItems)),
 			MaxStateSize: int(int64(maxStateSize)),
 		}
 		return res, nil
-	case inboxSubRecordWait:
+	case mailboxSubRecordWait:
 		enc, _, err := readBytes32(src, off)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		ist, err := decodeInboxState(enc)
+		ist, err := decodeMailboxState(enc)
 		if err != nil || len(ist.Waits) != 1 {
-			return decodedWALInboxOp{}, ErrCorruptFrame
+			return decodedWALMailboxOp{}, ErrCorruptFrame
 		}
 		for _, w := range ist.Waits {
 			res.Wait = w
 		}
 		return res, nil
-	case inboxSubTimeoutWait:
-		inbox, nextOff, err := readStr16(src, off)
+	case mailboxSubTimeoutWait:
+		mailbox, nextOff, err := readStr16(src, off)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
 		waitID, nextOff, err := readStr16(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
 		data, _, err := readBytes32(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		res.Inbox = inbox
+		res.Mailbox = mailbox
 		res.WaitID = waitID
 		res.Data = data
 		return res, nil
-	case inboxSubClose:
-		inbox, nextOff, err := readStr16(src, off)
+	case mailboxSubClose:
+		mailbox, nextOff, err := readStr16(src, off)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		stepID, _, err := readStr16(src, nextOff)
+		itemID, _, err := readStr16(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		res.Closing = statev2.InboxClose{Inbox: inbox, StepID: stepID}
+		res.Closing = statestore.MailboxClose{Mailbox: mailbox, ItemID: itemID}
 		return res, nil
-	case inboxSubDeleteWait:
-		inbox, nextOff, err := readStr16(src, off)
+	case mailboxSubDeleteWait:
+		mailbox, nextOff, err := readStr16(src, off)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
 		waitID, _, err := readStr16(src, nextOff)
 		if err != nil {
-			return decodedWALInboxOp{}, err
+			return decodedWALMailboxOp{}, err
 		}
-		res.Inbox = inbox
+		res.Mailbox = mailbox
 		res.WaitID = waitID
 		return res, nil
 	default:
-		return decodedWALInboxOp{}, ErrCorruptFrame
+		return decodedWALMailboxOp{}, ErrCorruptFrame
 	}
 }
 
@@ -1125,6 +1135,9 @@ func decodeWALInboxOp(src []byte) (decodedWALInboxOp, error) {
 func encodeWALMigrateRun(
 	nowMS int64,
 	s statev2.MigrateState,
+	subRecords []statestore.SubRecord,
+	mailboxWaits statestore.MailboxWaitSet,
+	itemTags map[string]string,
 	metaAux []byte,
 	encodedEvents []byte,
 	encodedStepInputs []byte,
@@ -1205,57 +1218,56 @@ func encodeWALMigrateRun(
 		}
 	}
 
-	// Defers sorted by key
-	defKeys := make([]string, 0, len(s.Defers))
-	for k := range s.Defers {
-		defKeys = append(defKeys, k)
-	}
-	sort.Strings(defKeys)
-	buf = appendUint32(buf, uint32(len(defKeys)))
-	for _, k := range defKeys {
-		d := s.Defers[k]
-		if buf, err = appendString16(buf, k); err != nil {
+	// SubRecords sorted by key
+	sortedSubs := make([]statestore.SubRecord, len(subRecords))
+	copy(sortedSubs, subRecords)
+	sort.Slice(sortedSubs, func(i, j int) bool { return sortedSubs[i].Key < sortedSubs[j].Key })
+	buf = appendUint32(buf, uint32(len(sortedSubs)))
+	for _, sr := range sortedSubs {
+		if buf, err = appendString16(buf, sr.Label); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, d.FnSlug); err != nil {
+		if buf, err = appendString16(buf, sr.Key); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, d.HashedID); err != nil {
-			return nil, err
-		}
-		buf = appendUint64(buf, uint64(int64(d.ScheduleStatus)))
-		if len(d.Meta) > 0 {
+		buf = append(buf, sr.Status)
+		if len(sr.Meta) > 0 {
 			buf = append(buf, 1)
-			if buf, err = appendBytes32(buf, d.Meta); err != nil {
+			if buf, err = appendBytes32(buf, sr.Meta); err != nil {
 				return nil, err
 			}
 		} else {
 			buf = append(buf, 0)
 		}
-		if buf, err = appendBytes32(buf, d.Input); err != nil {
+		if buf, err = appendBytes32(buf, sr.Payload); err != nil {
 			return nil, err
 		}
 	}
 
-	// InboxWaits
-	var encInbox []byte
-	if len(s.InboxWaits.Waits) > 0 || len(s.InboxWaits.Closed) > 0 || len(s.InboxWaits.Answered) > 0 {
-		ist := newStoredInboxState()
-		for _, w := range s.InboxWaits.Waits {
-			ist.Waits[w.Inbox] = cloneInboxWait(w)
+	// MailboxWaits + ItemTags
+	var encMailbox []byte
+	if len(mailboxWaits.Waits) > 0 || len(mailboxWaits.Closed) > 0 || len(mailboxWaits.Answered) > 0 || len(itemTags) > 0 {
+		ist := newStoredMailboxState()
+		for _, w := range mailboxWaits.Waits {
+			ist.Waits[w.Mailbox] = cloneMailboxWait(w)
 		}
-		for _, inbox := range s.InboxWaits.Closed {
-			ist.Closed[inbox] = "1"
+		for _, mb := range mailboxWaits.Closed {
+			ist.Closed[mb] = "1"
 		}
-		for _, a := range s.InboxWaits.Answered {
-			ist.Answered[inboxAnswerKey(a.Inbox, a.WaitID)] = a
+		for _, a := range mailboxWaits.Answered {
+			ist.Answered[mailboxAnswerKey(a.Mailbox, a.WaitID)] = a
 		}
-		encInbox, err = encodeInboxState(ist)
+		for k, v := range itemTags {
+			if v != "" {
+				ist.ItemTags[k] = v
+			}
+		}
+		encMailbox, err = encodeMailboxState(ist)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if buf, err = appendBytes32(buf, encInbox); err != nil {
+	if buf, err = appendBytes32(buf, encMailbox); err != nil {
 		return nil, err
 	}
 	buf = appendUint32(buf, gen)
@@ -1263,11 +1275,14 @@ func encodeWALMigrateRun(
 }
 
 type decodedWALMigrateRun struct {
-	NowMS      int64
-	Generation uint32
-	Keys       statestore.RecordKeys
-	State      statev2.MigrateState
-	Idem       migrateIdem
+	NowMS        int64
+	Generation   uint32
+	Keys         statestore.RecordKeys
+	State        statev2.MigrateState
+	SubRecords   []statestore.SubRecord
+	MailboxWaits statestore.MailboxWaitSet
+	ItemTags     map[string]string
+	Idem         migrateIdem
 }
 
 func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
@@ -1432,41 +1447,35 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		}
 	}
 
-	nDefers, off, err := readUint32(src, off)
+	nSubs, off, err := readUint32(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	var defers map[string]statev2.Defer
-	if nDefers > 0 {
-		// each defer has three string lengths, a status, a meta flag and an
-		// input length.
-		if uint64(nDefers)*19 > uint64(len(src)-off) {
+	var subRecords []statestore.SubRecord
+	if nSubs > 0 {
+		// each sub-record has two string lengths (4), a status (1), a meta flag (1),
+		// and a payload length (4) = 10 bytes minimum.
+		if uint64(nSubs)*10 > uint64(len(src)-off) {
 			return decodedWALMigrateRun{}, ErrCorruptFrame
 		}
-		defers = make(map[string]statev2.Defer, nDefers)
-		for i := uint32(0); i < nDefers; i++ {
-			k, nextOff, err := readStr16(src, off)
+		subRecords = make([]statestore.SubRecord, 0, nSubs)
+		for i := uint32(0); i < nSubs; i++ {
+			label, nextOff, err := readStr16(src, off)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
-			fnSlug, nextOff, err := readStr16(src, nextOff)
+			key, nextOff, err := readStr16(src, nextOff)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
-			hashedID, nextOff, err := readStr16(src, nextOff)
-			if err != nil {
-				return decodedWALMigrateRun{}, err
-			}
-			statusU, nextOff, err := readUint64(src, nextOff)
-			if err != nil {
-				return decodedWALMigrateRun{}, err
-			}
-			if len(src)-nextOff < 1 {
+			if len(src)-nextOff < 2 {
 				return decodedWALMigrateRun{}, ErrCorruptFrame
 			}
+			status := src[nextOff]
+			nextOff++
 			hasMeta := src[nextOff] != 0
 			nextOff++
-			var meta json.RawMessage
+			var meta []byte
 			if hasMeta {
 				m, n2, err := readBytes32(src, nextOff)
 				if err != nil {
@@ -1475,32 +1484,36 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 				meta = m
 				nextOff = n2
 			}
-			input, nextOff, err := readBytes32(src, nextOff)
+			payload, nextOff, err := readBytes32(src, nextOff)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
 			off = nextOff
-			defers[k] = statev2.Defer{
-				FnSlug:         fnSlug,
-				HashedID:       hashedID,
-				ScheduleStatus: enums.DeferStatus(int64(statusU)),
-				Input:          input,
-				Meta:           meta,
-			}
+			subRecords = append(subRecords, statestore.SubRecord{
+				Key:     key,
+				Label:   label,
+				Status:  status,
+				Meta:    meta,
+				Payload: payload,
+			})
 		}
 	}
 
-	encInbox, off, err := readBytes32(src, off)
+	encMailbox, off, err := readBytes32(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	var inboxWaits statev2.InboxWaitSet
-	if len(encInbox) > 0 {
-		ist, err := decodeInboxState(encInbox)
+	var mailboxWaits statestore.MailboxWaitSet
+	var itemTags map[string]string
+	if len(encMailbox) > 0 {
+		ist, err := decodeMailboxState(encMailbox)
 		if err != nil {
 			return decodedWALMigrateRun{}, err
 		}
-		inboxWaits = storedInboxToWaitSet(ist)
+		mailboxWaits = storedMailboxToWaitSet(ist)
+		if len(ist.ItemTags) > 0 {
+			itemTags = ist.ItemTags
+		}
 	}
 	var gen uint32
 	if len(src)-off >= 4 {
@@ -1517,6 +1530,9 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			LocalKeys: auxKeys.LocalKeys,
 			GlobalKey: auxKeys.GlobalKey,
 		},
+		SubRecords:   subRecords,
+		MailboxWaits: mailboxWaits,
+		ItemTags:     itemTags,
 		Idem: migrateIdem{
 			prevLocalKeys:  auxKeys.PrevLocalKeys,
 			prevGlobalKeys: auxKeys.PrevGlobalKeys,
@@ -1539,8 +1555,6 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			StepInputs:   stepInputs,
 			Stack:        stack,
 			PendingSteps: pending,
-			Defers:       defers,
-			InboxWaits:   inboxWaits,
 		},
 	}, nil
 }

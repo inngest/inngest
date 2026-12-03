@@ -355,7 +355,7 @@ func TestExistsReturnsZeroOnLeaseRecheckError(t *testing.T) {
 
 	b := readAfterLeaseExpiry(t, sc, sid,
 		eng.SetReadCommitWaiter,
-		func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0) },
+		func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0, "") },
 		func() bool {
 			_, _, staged, _ := eng.WALState()
 			return staged > eng.CommittedLSN()

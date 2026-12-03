@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -29,18 +30,18 @@ func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
 		},
 		Stack:        []string{"a"},
 		PendingSteps: []string{"p"},
-		Defers: map[string]statev2.Defer{
-			"d": {
-				FnSlug:   "fn",
-				HashedID: "d",
-			},
+	}
+	subs := []statestore.SubRecord{
+		{
+			Label: "fn",
+			Key:   "d",
 		},
 	}
 	metaAux, err := encodeMetaAux(&s.Metadata.Config, metaAuxKeys{})
 	if err != nil {
 		t.Fatalf("encodeMetaAux: %v", err)
 	}
-	payload, err := encodeWALMigrateRun(1, s, metaAux, nil, nil, 0, 1)
+	payload, err := encodeWALMigrateRun(1, s, subs, statestore.MailboxWaitSet{}, nil, metaAux, nil, nil, 0, 1)
 	if err != nil {
 		t.Fatalf("encodeWALMigrateRun: %v", err)
 	}

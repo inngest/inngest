@@ -132,7 +132,7 @@ func setupSecondColdDelete(t *testing.T, seed uint64) (*markerTestEngine, statev
 		t.Fatalf("Create: %v", err)
 	}
 	big, _ := json.Marshal(strings.Repeat("x", 300<<10))
-	if _, err := m.eng.SaveStep(ctx, id, "big", big, 0); err != nil {
+	if _, err := m.eng.SaveStep(ctx, id, "big", big, 0, ""); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	if err := m.eng.FlushRun(id.RunID); err != nil {
@@ -287,7 +287,7 @@ func TestRebuildAllKeepsCommitPoint(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 	m.commit.Store(false)
-	_, err := m.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0)
+	_, err := m.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0, "")
 	requireOutcomeUnknown(t, "SaveStep", err)
 	committed := m.eng.CommittedLSN()
 	if _, dur, _, _ := m.eng.WALState(); dur <= committed {
@@ -760,7 +760,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 		if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(fid, fmt.Sprintf("del-pin-fill-%d", i))); err != nil {
 			t.Fatalf("Create(fill %d): %v", i, err)
 		}
-		if _, err := m.eng.SaveStep(ctx, fid, "pad", []byte(`"`+strings.Repeat("a", 8192)+`"`), 0); err != nil {
+		if _, err := m.eng.SaveStep(ctx, fid, "pad", []byte(`"`+strings.Repeat("a", 8192)+`"`), 0, ""); err != nil {
 			t.Fatalf("SaveStep(fill %d): %v", i, err)
 		}
 		if err := m.eng.FlushRun(fid.RunID); err != nil {

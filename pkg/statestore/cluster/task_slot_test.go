@@ -151,7 +151,7 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 					},
 				},
 			},
-		}, statestore.RecordKeys{})
+		}, statestore.RecordKeys{}, nil)
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
@@ -411,7 +411,7 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 					},
 				},
 			},
-		}, statestore.RecordKeys{})
+		}, statestore.RecordKeys{}, nil)
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
