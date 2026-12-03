@@ -66,6 +66,11 @@ type Config struct {
 	OnVoterReplaceStep func(stage string, voterCount int)
 }
 
+type barrierFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // RaftCoordinator is a HashiCorp Raft backed implementation of
 // cluster.Coordinator.
 type RaftCoordinator struct {
@@ -84,6 +89,10 @@ type RaftCoordinator struct {
 	observer   *raft.Observer
 	stopCh     chan struct{}
 	doneCh     chan struct{}
+
+	barrierMu      sync.Mutex
+	barrierRunning *barrierFlight
+	barrierNext    *barrierFlight
 
 	mu      sync.Mutex
 	table   *cluster.Table
@@ -322,6 +331,16 @@ func (c *RaftCoordinator) watchLeadership() {
 
 func (c *RaftCoordinator) publishLocked(next *cluster.Table) {
 	c.table = next
+	var leaseTTL, maxDrift time.Duration
+	if next.LeaseTTLMS > 0 {
+		leaseTTL = next.LeaseTTL()
+	}
+	if next.MaxDriftMS > 0 {
+		maxDrift = next.MaxDrift()
+	}
+	if leaseTTL > 0 || maxDrift > 0 {
+		c.leases.SetBounds(leaseTTL, maxDrift)
+	}
 	for id, n := range next.Nodes {
 		if n.Addr != "" {
 			c.addrs[raft.ServerID(id)] = n.Addr
@@ -409,25 +428,23 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (*cl
 	return res.table, res.err
 }
 
-// Report accepts a node heartbeat on the Raft leader, verifies quorum
-// leadership before granting a lease, records its monotonic lease bound, and
-// returns the leader wall-clock timestamp and table update.
+// Report accepts a node heartbeat on the Raft leader, executes a coalesced
+// Raft barrier so quorum leadership and FSM table state are linearizable,
+// records its monotonic lease bound against the committed routing table, and
+// returns per-shard lease grants, leader wall-clock timestamp, and table update.
 func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (cluster.ReportReply, error) {
 	if err := ctx.Err(); err != nil {
 		return cluster.ReportReply{}, err
 	}
+	// Sample leader monotonic clock BEFORE waiting on Raft so any barrier
+	// latency strictly shortens remaining lease time rather than extending it.
+	nowMono := c.clock.MonoNow()
 	term, ok := c.activeLeaderTerm()
 	if !ok {
 		return cluster.ReportReply{}, cluster.ErrNotLeader
 	}
-	if err := c.verifyLeader(ctx); err != nil {
+	if err := c.barrierLeader(ctx); err != nil {
 		return cluster.ReportReply{}, err
-	}
-
-	t0 := c.Table()
-	nodeRemoved := false
-	if node, ok := t0.Node(rep.NodeID); ok && node.Removed {
-		nodeRemoved = true
 	}
 
 	c.leaderMu.Lock()
@@ -435,20 +452,17 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (c
 		c.leaderMu.Unlock()
 		return cluster.ReportReply{}, cluster.ErrNotLeader
 	}
-	var leaseGranted bool
-	if !nodeRemoved {
-		_, leaseGranted = c.leases.RecordReport(rep, c.clock.MonoNow())
-	}
+	t := c.Table()
+	_, leaseGranted, grantedShards := c.leases.RecordReport(t, rep, nowMono)
 	c.leaderMu.Unlock()
 
-	t := c.Table()
-	if node, ok := t.Node(rep.NodeID); ok && node.Removed {
-		leaseGranted = false
-	}
-
-	leaseTTL := c.leases.LeaseTTL()
-	if !leaseGranted {
-		leaseTTL = 0
+	leaseTTL := time.Duration(0)
+	if leaseGranted {
+		if t != nil && t.LeaseTTLMS > 0 {
+			leaseTTL = t.LeaseTTL()
+		} else {
+			leaseTTL = c.leases.LeaseTTL()
+		}
 	}
 
 	reply := cluster.ReportReply{
@@ -456,6 +470,7 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (c
 		RaftLeaderNowMS: c.clock.NowMS(),
 		LeaseTTL:        leaseTTL,
 		LeaderID:        c.cfg.ID,
+		GrantedShards:   grantedShards,
 	}
 	if rep.KnownTableVersion == 0 || rep.KnownTableVersion < t.Version {
 		reply.Table = t
@@ -784,6 +799,57 @@ func mapRaftErr(err error) error {
 		return cluster.ErrNotLeader
 	}
 	return err
+}
+
+func (c *RaftCoordinator) barrierLeader(ctx context.Context) error {
+	c.barrierMu.Lock()
+	var f *barrierFlight
+	if c.barrierRunning == nil {
+		f = &barrierFlight{done: make(chan struct{})}
+		c.barrierRunning = f
+		go c.runBarrierFlight(f)
+	} else {
+		if c.barrierNext == nil {
+			c.barrierNext = &barrierFlight{done: make(chan struct{})}
+		}
+		f = c.barrierNext
+	}
+	c.barrierMu.Unlock()
+
+	select {
+	case <-f.done:
+		return f.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.stopCh:
+		return cluster.ErrNotLeader
+	}
+}
+
+func (c *RaftCoordinator) runBarrierFlight(f *barrierFlight) {
+	for {
+		var err error
+		select {
+		case <-c.stopCh:
+			err = cluster.ErrNotLeader
+		default:
+			err = mapRaftErr(c.raft.Barrier(c.applyTimeout).Error())
+		}
+		f.err = err
+		close(f.done)
+
+		c.barrierMu.Lock()
+		next := c.barrierNext
+		c.barrierNext = nil
+		if next == nil {
+			c.barrierRunning = nil
+			c.barrierMu.Unlock()
+			return
+		}
+		c.barrierRunning = next
+		c.barrierMu.Unlock()
+		f = next
+	}
 }
 
 func (c *RaftCoordinator) verifyLeader(ctx context.Context) error {

@@ -1539,6 +1539,7 @@ type walCheckpointIdem struct {
 	RunID       ulid.ULID
 	ExpiresAtMS int64
 	IsTombstone bool
+	WALLSN      uint64 // in-memory only; not serialized into RecCheckpoint
 }
 
 func encodeWALCheckpoint(claims []walCheckpointClaim, idems []walCheckpointIdem) []byte {
@@ -1817,7 +1818,11 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 
 	if len(idems) > 0 {
 		spilled := make([]spilledIdemEntry, len(idems))
+		var maxIdemLSN uint64
 		for i, id := range idems {
+			if id.WALLSN > maxIdemLSN {
+				maxIdemLSN = id.WALLSN
+			}
 			spilled[i] = spilledIdemEntry{
 				Key:         id.KeyDigest,
 				RunID:       id.RunID,
@@ -1827,6 +1832,9 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 		}
 		if err := e.auxSpill.SpillIdem(spilled); err != nil {
 			return err
+		}
+		if maxIdemLSN > 0 {
+			advanceAtomicMax(&e.auxSpillMaxLSN, maxIdemLSN)
 		}
 		for _, cand := range spilled {
 			st := e.idem.stripeForKey(cand.Key)
@@ -1853,6 +1861,7 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 		// is skipped, and any concurrent Release during SpillClaims triggers
 		// an IsReleased:true override via commitSpilledClaimsLocked.
 		spilled := make([]spilledClaimEntry, 0, len(claims))
+		var maxClaimLSN uint64
 		for _, cl := range claims {
 			st := e.claims.stripeFor(cl.KeyDigest)
 			st.mu.Lock()
@@ -1865,6 +1874,9 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 						cur.token == cl.Token &&
 						cur.expiresAtMS == cl.ExpiresAtMS {
 						cur.spilling = true
+						if cur.walLSN > maxClaimLSN {
+							maxClaimLSN = cur.walLSN
+						}
 						spilled = append(spilled, spilledClaimEntry{
 							Key:         cl.KeyDigest,
 							Token:       cl.Token,
@@ -1879,6 +1891,9 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 		if len(spilled) > 0 {
 			if _, _, err := e.commitSpilledClaimsLocked(spilled, nil); err != nil {
 				return err
+			}
+			if maxClaimLSN > 0 {
+				advanceAtomicMax(&e.auxSpillMaxLSN, maxClaimLSN)
 			}
 		}
 	}
@@ -2430,6 +2445,7 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, map[ulid.ULID]uint32, 
 		sp.mu.Unlock()
 		if sum.flushedLSN > 0 {
 			coldFlushedLSN[rr.RunID] = sum.flushedLSN
+			advanceAtomicMax(&e.coldMaxFlushedLSN, sum.flushedLSN)
 		}
 
 		// Defer 24h idempotency key restoration until AFTER replayFromWAL.

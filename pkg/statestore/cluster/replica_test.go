@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,8 +81,8 @@ func (n *testReplicaNode) close() {
 
 type testNodeOpts struct {
 	shardID                 uint32
+	bootID                  string
 	arenaBytes              int
-	walDelay                time.Duration
 	commitLevel             cluster.CommitLevel
 	controller              *cluster.Controller
 	slowFollowerThresholdUS uint64
@@ -89,7 +90,6 @@ type testNodeOpts struct {
 	ackTimeout              time.Duration
 	catchupLiveBufSize      int
 	catchupStallTimeout     time.Duration
-	onAutoSyncDrainDone     func(flushed int, err error)
 	onReemitIdemTombstone   cluster.IdemTombstoneEmitter
 	onSlowFollower          func(peerID string, isHardTimeout bool, p99US uint64)
 }
@@ -114,7 +114,6 @@ func newTestReplicaNode(
 	w, err := wal.Open(walFS,
 		wal.WithClock(clk),
 		wal.WithPerShardLSN(true),
-		wal.WithWALDelay(opts.walDelay),
 		wal.WithSegmentBytes(64<<10),
 	)
 	if err != nil {
@@ -145,10 +144,15 @@ func newTestReplicaNode(
 	}
 
 	addr := nodeID + ":9000"
+	bootID := opts.bootID
+	if bootID == "" {
+		bootID = "b" + strings.TrimPrefix(nodeID, "node-")
+	}
 	rep, err := cluster.NewReplica(cluster.ReplicaConfig{
 		ShardID:                 opts.shardID,
 		Kind:                    cluster.ShardKindRun,
 		NodeID:                  nodeID,
+		BootID:                  bootID,
 		SelfAddr:                addr,
 		Clock:                   clk,
 		WALCoord:                walCoord,
@@ -163,7 +167,6 @@ func newTestReplicaNode(
 		SlowFollowerDuration:    opts.slowFollowerDuration,
 		CatchupLiveBufSize:      opts.catchupLiveBufSize,
 		CatchupStallTimeout:     opts.catchupStallTimeout,
-		OnAutoSyncDrainDone:     opts.onAutoSyncDrainDone,
 		OnReemitIdemTombstone:   opts.onReemitIdemTombstone,
 		OnSlowFollower:          opts.onSlowFollower,
 	})
@@ -233,6 +236,7 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 				}
 				nodes[i] = newTestReplicaNode(t, id, uint64(1000+i*500), clk, coord, mt, testNodeOpts{
 					shardID:     1,
+					bootID:      fmt.Sprintf("boot-%d", i+1),
 					commitLevel: tc.commitLevel,
 				})
 				defer nodes[i].close()
@@ -326,8 +330,7 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 			_, pLSN, _, pHash := primary.eng.WALState()
 			for _, f := range followers {
 				waitUntil(t, 2*time.Second, "follower "+f.id+" parity", func() bool {
-					_, fLSN, _, _ := f.eng.WALState()
-					return fLSN >= pLSN
+					return f.eng.AppliedLSN() >= pLSN
 				})
 				_, fLSN, _, fHash := f.eng.WALState()
 				if fLSN != pLSN || fHash != pHash {
@@ -429,17 +432,17 @@ func TestReplicaMonotonicLeaseExpirationAndTermBarrierOrdering(t *testing.T) {
 		t.Fatalf("MinCommittedTerm after barrier confirm = %d, want 1", rowAfter.MinCommittedTerm)
 	}
 	rep := n1.replica.BuildReport()
-	if !rep.TermBarrierDurable || !rep.Open || rep.Role != "primary" {
-		t.Fatalf("unexpected primary report: %+v", rep)
+	if !rep.TermBarrierDurable || rep.Open || rep.Role != "primary" {
+		t.Fatalf("unexpected primary report before lease grant: %+v", rep)
 	}
 
-	// Without a lease renewal, CheckPrimaryRead/Write must reject and flip open=false.
+	// Without a lease renewal, CheckPrimaryRead/Write must reject and keep open=false.
 	var npErr *cluster.NotPrimaryError
 	if err := n1.replica.CheckPrimaryWrite(); !errors.As(err, &npErr) {
 		t.Fatalf("CheckPrimaryWrite without lease err = %v, want NotPrimaryError", err)
 	}
 	if n1.replica.IsOpen() {
-		t.Fatal("expected open=false after lease check failure")
+		t.Fatal("expected open=false before lease grant")
 	}
 
 	// Renew lease -> reads and writes succeed.
@@ -503,25 +506,29 @@ func TestReplicaPlannedTransferPrimaryZeroRFDip(t *testing.T) {
 	}
 
 	// Step 1 of planned TransferPrimary: self-fence node-1 and flush all peers.
-	committedLSN, err := n1.replica.PrepareTransfer(ctx, 1)
+	prepRes, err := n1.replica.PrepareTransfer(ctx, 1)
 	if err != nil {
 		t.Fatalf("PrepareTransfer: %v", err)
 	}
 	if n1.replica.IsOpen() || n1.replica.Mode() != cluster.ModeFollower {
 		t.Fatalf("after PrepareTransfer: open=%v mode=%v, want false/follower", n1.replica.IsOpen(), n1.replica.Mode())
 	}
-	if _, n2LSN, _, _ := n2.eng.WALState(); n2LSN != committedLSN {
-		t.Fatalf("n2 LSN after PrepareTransfer = %d, want %d", n2LSN, committedLSN)
+	if _, n2LSN, _, _ := n2.eng.WALState(); n2LSN != prepRes.CommittedLSN {
+		t.Fatalf("n2 LSN after PrepareTransfer = %d, want %d", n2LSN, prepRes.CommittedLSN)
 	}
 
 	// Step 2: Propose CmdTransferPrimary -> zero RF dip (len(InSync) remains 2).
 	curShard, _ := coord.Table().Shard(1)
 	tbl2, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdTransferPrimary,
-		ShardID:       1,
-		ExpectedEpoch: curShard.Epoch,
-		FromNode:      "node-1",
-		ToNode:        "node-2",
+		Type:            cluster.CmdTransferPrimary,
+		ShardID:         1,
+		ExpectedEpoch:   curShard.Epoch,
+		ExpectedTerm:    prepRes.Term,
+		ProposerNodeID:  "node-1",
+		ProposerBootID:  prepRes.BootID,
+		FromNode:        "node-1",
+		ToNode:          "node-2",
+		CandidateBootID: coord.Table().Nodes["node-2"].BootID,
 	})
 	if err != nil {
 		t.Fatalf("CmdTransferPrimary: %v", err)
@@ -544,6 +551,9 @@ func TestReplicaPlannedTransferPrimaryZeroRFDip(t *testing.T) {
 	if _, err := n2.eng.SaveStep(ctx, id1, "s2", []byte(`"v2-from-n2"`)); err != nil {
 		t.Fatalf("SaveStep s2 on n2: %v", err)
 	}
+	waitUntil(t, 2*time.Second, "n1 applies s2", func() bool {
+		return n1.eng.AppliedLSN() >= n2.eng.CommittedLSN()
+	})
 	steps, err := n1.eng.LoadSteps(ctx, id1)
 	if err != nil {
 		t.Fatalf("n1 LoadSteps: %v", err)
@@ -553,17 +563,17 @@ func TestReplicaPlannedTransferPrimaryZeroRFDip(t *testing.T) {
 	}
 }
 
-func TestReplicaDepositionRecoveryTwalZeroAndNonZero(t *testing.T) {
-	t.Run("TwalZero_RebuildFromWAL", func(t *testing.T) {
+func TestReplicaDepositionRecovery(t *testing.T) {
+	t.Run("RebuildFromWAL", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 		coord := cluster.NewMemCoordinator(clk)
 		defer func() { _ = coord.Close() }()
 		mt := cluster.NewMemTransport(clk)
 
-		n1 := newTestReplicaNode(t, "node-1", 5001, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 0})
+		n1 := newTestReplicaNode(t, "node-1", 5001, clk, coord, mt, testNodeOpts{shardID: 1})
 		defer n1.close()
-		n2 := newTestReplicaNode(t, "node-2", 5002, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 0})
+		n2 := newTestReplicaNode(t, "node-2", 5002, clk, coord, mt, testNodeOpts{shardID: 1})
 		defer n2.close()
 
 		tbl, err := coord.Propose(ctx, cluster.Command{
@@ -584,6 +594,7 @@ func TestReplicaDepositionRecoveryTwalZeroAndNonZero(t *testing.T) {
 		if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
 			t.Fatalf("n1 ApplyTable: %v", err)
 		}
+		grantLease(n1.replica, clk, cluster.DefaultLeaseTTL)
 
 		// Write one committed run.
 		committedID := makeClusterRunID(100)
@@ -607,35 +618,19 @@ func TestReplicaDepositionRecoveryTwalZeroAndNonZero(t *testing.T) {
 			return staged > n1.eng.CommittedLSN()
 		})
 
-		// Fence and depose node-1 -> in-flight Create unblocks with ErrNotPrimary.
-		fenceResp := n1.replica.HandleFence(cluster.FenceReqMsg{ShardID: 1, Term: 2, SenderNodeID: "coord"})
-		if !fenceResp.OK {
-			t.Fatalf("HandleFence failed: %+v", fenceResp)
-		}
-		if err := <-writeDone; !errors.Is(err, cluster.ErrNotPrimary) {
-			t.Fatalf("in-flight uncommitted Create err = %v, want ErrNotPrimary", err)
-		}
-
-		// Recover node-1 under T_wal == 0: RebuildFromWAL drops uncommittedID cleanly!
-		if err := n1.replica.RecoverFromDeposition(ctx, 0, "", nil); err != nil {
-			t.Fatalf("RecoverFromDeposition(T_wal=0): %v", err)
-		}
-		if exists, _ := n1.eng.Exists(ctx, uncommittedID); exists {
-			t.Fatal("uncommitted run must be discarded after T_wal=0 RebuildFromWAL")
-		}
-		if exists, _ := n1.eng.Exists(ctx, committedID); !exists {
-			t.Fatal("committed run must remain present after T_wal=0 RebuildFromWAL")
-		}
-
-		// Heal partition, elect node-2 as term 2 primary, and verify node-1 seamlessly follows!
-		mt.Heal(n1.addr, n2.addr)
+		// Elect node-2 as term 2 primary (keeping node-1 in NewInSync for
+		// RebuildFromWAL recovery) and apply tbl2 to node-1 -> node-1
+		// immediately deposes and unblocks the in-flight Create with ErrNotPrimary.
 		curRow, _ := coord.Table().Shard(1)
 		tbl2, err := coord.Propose(ctx, cluster.Command{
-			Type:          cluster.CmdElectPrimary,
-			ShardID:       1,
-			ExpectedEpoch: curRow.Epoch,
-			NodeID:        "node-2",
-			CandidateTerm: 1,
+			Type:            cluster.CmdElectPrimary,
+			ShardID:         1,
+			ExpectedEpoch:   curRow.Epoch,
+			ExpectedTerm:    curRow.Term,
+			NodeID:          "node-2",
+			CandidateBootID: coord.Table().Nodes["node-2"].BootID,
+			CandidateTerm:   1,
+			NewInSync:       []string{"node-2", "node-1"},
 		})
 		if err != nil {
 			t.Fatalf("CmdElectPrimary: %v", err)
@@ -643,28 +638,54 @@ func TestReplicaDepositionRecoveryTwalZeroAndNonZero(t *testing.T) {
 		if err := n1.replica.ApplyTable(ctx, tbl2); err != nil {
 			t.Fatalf("n1 ApplyTable tbl2: %v", err)
 		}
+		if err := <-writeDone; !errors.Is(err, cluster.ErrNotPrimary) {
+			t.Fatalf("in-flight uncommitted Create err = %v, want ErrNotPrimary", err)
+		}
+
+		// Recover node-1: RebuildFromWAL drops uncommittedID cleanly!
+		if err := n1.replica.RecoverFromDeposition(ctx, "", nil); err != nil {
+			t.Fatalf("RecoverFromDeposition: %v", err)
+		}
+		if exists, _ := n1.eng.Exists(ctx, uncommittedID); exists {
+			t.Fatal("uncommitted run must be discarded after RebuildFromWAL")
+		}
+		if exists, _ := n1.eng.Exists(ctx, committedID); !exists {
+			t.Fatal("committed run must remain present after RebuildFromWAL")
+		}
+
+		// Heal partition, promote node-2 as term 2 primary (waiting out its local
+		// LeaseTTL + MaxDrift window), and verify node-1 seamlessly follows!
+		mt.Heal(n1.addr, n2.addr)
 		if err := n2.replica.ApplyTable(ctx, tbl2); err != nil {
 			t.Fatalf("n2 ApplyTable tbl2: %v", err)
 		}
+		clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 10*time.Millisecond)
+		waitUntil(t, 3*time.Second, "n2 opens after local lease wait", func() bool {
+			grantLease(n2.replica, clk, cluster.DefaultLeaseTTL)
+			return n2.replica.IsOpen()
+		})
 		postID := makeClusterRunID(102)
 		if _, err := n2.eng.Create(ctx, makeClusterCreateState(postID, "dep-post")); err != nil {
 			t.Fatalf("Create postID on n2: %v", err)
 		}
+		waitUntil(t, 2*time.Second, "n1 applies postID", func() bool {
+			return n1.eng.AppliedLSN() >= n2.eng.CommittedLSN()
+		})
 		if exists, _ := n1.eng.Exists(ctx, postID); !exists {
 			t.Fatal("recovered node-1 must replicate post-deposition writes from node-2")
 		}
 	})
 
-	t.Run("TwalNonZero_DiscardAndCatchup", func(t *testing.T) {
+	t.Run("ShrunkDepositionCatchup", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 		coord := cluster.NewMemCoordinator(clk)
 		defer func() { _ = coord.Close() }()
 		mt := cluster.NewMemTransport(clk)
 
-		n1 := newTestReplicaNode(t, "node-1", 5101, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 5 * time.Second})
+		n1 := newTestReplicaNode(t, "node-1", 5101, clk, coord, mt, testNodeOpts{shardID: 1})
 		defer n1.close()
-		n2 := newTestReplicaNode(t, "node-2", 5102, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 5 * time.Second})
+		n2 := newTestReplicaNode(t, "node-2", 5102, clk, coord, mt, testNodeOpts{shardID: 1})
 		defer n2.close()
 
 		tbl, err := coord.Propose(ctx, cluster.Command{
@@ -685,42 +706,52 @@ func TestReplicaDepositionRecoveryTwalZeroAndNonZero(t *testing.T) {
 		if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
 			t.Fatalf("n1 ApplyTable: %v", err)
 		}
+		grantLease(n1.replica, clk, cluster.DefaultLeaseTTL)
 
 		// Commit a run on both nodes.
 		id1 := makeClusterRunID(200)
-		if _, err := n1.eng.Create(ctx, makeClusterCreateState(id1, "twal-1")); err != nil {
+		if _, err := n1.eng.Create(ctx, makeClusterCreateState(id1, "dep-1")); err != nil {
 			t.Fatalf("Create id1: %v", err)
 		}
 
-		// Depose node-1, promote node-2 as RF=1 primary, write new runs on node-2.
-		n1.replica.HandleFence(cluster.FenceReqMsg{ShardID: 1, Term: 2, SenderNodeID: "coord"})
+		// Elect node-2 as RF=1 primary, apply tbl2 on node-1 (deposes it) and node-2.
 		curRow, _ := coord.Table().Shard(1)
 		tbl2, err := coord.Propose(ctx, cluster.Command{
-			Type:                  cluster.CmdElectPrimary,
-			ShardID:               1,
-			ExpectedEpoch:         curRow.Epoch,
-			NodeID:                "node-2",
-			CandidateTerm:         1,
-			ShrinkInSyncToPrimary: true,
+			Type:            cluster.CmdElectPrimary,
+			ShardID:         1,
+			ExpectedEpoch:   curRow.Epoch,
+			ExpectedTerm:    curRow.Term,
+			NodeID:          "node-2",
+			CandidateBootID: coord.Table().Nodes["node-2"].BootID,
+			CandidateTerm:   1,
+			NewInSync:       []string{"node-2"},
 		})
 		if err != nil {
 			t.Fatalf("CmdElectPrimary: %v", err)
 		}
+		if err := n1.replica.ApplyTable(ctx, tbl2); err != nil {
+			t.Fatalf("n1 ApplyTable tbl2: %v", err)
+		}
 		if err := n2.replica.ApplyTable(ctx, tbl2); err != nil {
 			t.Fatalf("n2 ApplyTable tbl2: %v", err)
 		}
+		clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 10*time.Millisecond)
+		waitUntil(t, 3*time.Second, "n2 opens after local lease wait", func() bool {
+			grantLease(n2.replica, clk, cluster.DefaultLeaseTTL)
+			return n2.replica.IsOpen()
+		})
 		id2 := makeClusterRunID(201)
-		if _, err := n2.eng.Create(ctx, makeClusterCreateState(id2, "twal-2")); err != nil {
+		if _, err := n2.eng.Create(ctx, makeClusterCreateState(id2, "dep-2")); err != nil {
 			t.Fatalf("Create id2 on n2: %v", err)
 		}
 
-		// Recover deposed node-1 under T_wal > 0 via 3-phase catchup from node-2.
+		// Recover deposed node-1 (shrunk out of InSync) via catchup from node-2.
 		catchupFS := sim.NewSimFS(sim.NewRand(5199))
-		if err := n1.replica.RecoverFromDeposition(ctx, 5*time.Second, n2.addr, catchupFS); err != nil {
-			t.Fatalf("RecoverFromDeposition(T_wal>0): %v", err)
+		if err := n1.replica.RecoverFromDeposition(ctx, n2.addr, catchupFS); err != nil {
+			t.Fatalf("RecoverFromDeposition: %v", err)
 		}
 		if exists, _ := n1.eng.Exists(ctx, id2); !exists {
-			t.Fatal("deposed node-1 must contain id2 after T_wal>0 catchup recovery")
+			t.Fatal("deposed node-1 must contain id2 after catchup recovery")
 		}
 		waitUntil(t, 2*time.Second, "node-1 expanded back into InSync", func() bool {
 			row, _ := coord.Table().Shard(1)
@@ -729,29 +760,16 @@ func TestReplicaDepositionRecoveryTwalZeroAndNonZero(t *testing.T) {
 	})
 }
 
-func TestReplicaRF1AutoSyncWALAndDrain(t *testing.T) {
+func TestReplicaRF1DurableShrinkAndExpand(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 
-	drainDone := make(chan int, 1)
-	n1 := newTestReplicaNode(t, "node-1", 6001, clk, coord, mt, testNodeOpts{
-		shardID:  1,
-		walDelay: 30 * time.Second, // Large T_wal to prove RF=1 auto-sync bypasses it.
-		onAutoSyncDrainDone: func(flushed int, _ error) {
-			select {
-			case drainDone <- flushed:
-			default:
-			}
-		},
-	})
+	n1 := newTestReplicaNode(t, "node-1", 6001, clk, coord, mt, testNodeOpts{shardID: 1})
 	defer n1.close()
-	n2 := newTestReplicaNode(t, "node-2", 6002, clk, coord, mt, testNodeOpts{
-		shardID:  1,
-		walDelay: 30 * time.Second,
-	})
+	n2 := newTestReplicaNode(t, "node-2", 6002, clk, coord, mt, testNodeOpts{shardID: 1})
 	defer n2.close()
 
 	tbl, err := coord.Propose(ctx, cluster.Command{
@@ -772,24 +790,30 @@ func TestReplicaRF1AutoSyncWALAndDrain(t *testing.T) {
 	if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
 		t.Fatalf("n1 ApplyTable: %v", err)
 	}
-	if n1.walCoord.IsAutoSync(1) {
-		t.Fatal("RF=2 primary must not be in auto-sync mode")
-	}
+	grantLease(n1.replica, clk, 30*time.Second)
 
-	// Create 3 hot runs while in RF=2 (buffered under T_wal=30s).
+	// Create 3 hot runs while in RF=2 and verify immediate WAL durability on both nodes.
 	for i := uint64(1); i <= 3; i++ {
-		if _, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(300+i), fmt.Sprintf("as-%d", i))); err != nil {
+		if _, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(300+i), fmt.Sprintf("dur-%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
+	_, pDur, pStaged, _ := n1.eng.WALState()
+	_, fDur, fStaged, _ := n2.eng.WALState()
+	if pDur != pStaged || fDur != fStaged || fDur < pDur {
+		t.Fatalf("expected immediate WAL durability on RF=2: primary=(%d,%d) follower=(%d,%d)", pDur, pStaged, fDur, fStaged)
+	}
 
-	// Shrink node-2 out of InSync -> shard drops to RF=1!
+	// Shrink node-2 out of InSync -> shard drops to RF=1.
 	curRow, _ := coord.Table().Shard(1)
 	tblRF1, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       1,
-		ExpectedEpoch: curRow.Epoch,
-		NodeID:        "node-2",
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        1,
+		ExpectedEpoch:  curRow.Epoch,
+		ExpectedTerm:   curRow.Term,
+		ProposerNodeID: curRow.Primary,
+		ProposerBootID: curRow.PrimaryBootID,
+		NodeID:         "node-2",
 	})
 	if err != nil {
 		t.Fatalf("CmdShrinkInSync: %v", err)
@@ -798,45 +822,33 @@ func TestReplicaRF1AutoSyncWALAndDrain(t *testing.T) {
 		t.Fatalf("n1 ApplyTable RF=1: %v", err)
 	}
 
-	// Auto-Sync-WAL MUST be active immediately and buffered hot runs drained!
-	if !n1.walCoord.IsAutoSync(1) {
-		t.Fatal("expected walCoord.IsAutoSync(1) == true on RF=1")
-	}
-	select {
-	case flushed := <-drainDone:
-		if flushed < 3 {
-			t.Fatalf("expected >= 3 buffered hot runs drained, got %d", flushed)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for RF=1 transition drain")
-	}
-
-	// New writes under RF=1 auto-sync must immediately be durable on disk despite T_wal=30s.
+	// New writes under RF=1 must be immediately durable on disk.
 	idAfter := makeClusterRunID(399)
-	if _, err := n1.eng.Create(ctx, makeClusterCreateState(idAfter, "as-after")); err != nil {
-		t.Fatalf("Create under RF=1 auto-sync: %v", err)
+	if _, err := n1.eng.Create(ctx, makeClusterCreateState(idAfter, "dur-after")); err != nil {
+		t.Fatalf("Create under RF=1: %v", err)
 	}
 	_, durLSN, stagedLSN, _ := n1.eng.WALState()
 	if durLSN != stagedLSN {
-		t.Fatalf("RF=1 auto-sync write not immediately durable: durable=%d staged=%d", durLSN, stagedLSN)
+		t.Fatalf("RF=1 write not immediately durable: durable=%d staged=%d", durLSN, stagedLSN)
 	}
 
-	// Expand node-2 back into InSync -> auto-sync clears!
+	// Expand node-2 back into InSync.
 	curRow2, _ := coord.Table().Shard(1)
 	tblRF2, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdExpandInSync,
-		ShardID:       1,
-		ExpectedEpoch: curRow2.Epoch,
-		NodeID:        "node-2",
+		Type:            cluster.CmdExpandInSync,
+		ShardID:         1,
+		ExpectedEpoch:   curRow2.Epoch,
+		ExpectedTerm:    curRow2.Term,
+		ProposerNodeID:  curRow2.Primary,
+		ProposerBootID:  curRow2.PrimaryBootID,
+		CandidateBootID: coord.Table().Nodes["node-2"].BootID,
+		NodeID:          "node-2",
 	})
 	if err != nil {
 		t.Fatalf("CmdExpandInSync: %v", err)
 	}
 	if err := n1.replica.ApplyTable(ctx, tblRF2); err != nil {
 		t.Fatalf("n1 ApplyTable RF=2: %v", err)
-	}
-	if n1.walCoord.IsAutoSync(1) {
-		t.Fatal("expected walCoord.IsAutoSync(1) == false after returning to RF=2")
 	}
 }
 
@@ -948,20 +960,49 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 			continue
 		}
 		row, _ := coord.Table().Shard(sid)
+		// Confirm Term 1 barrier so we can later expand this shard back to RF=2.
+		if _, err := coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  row.Epoch,
+			ExpectedTerm:   row.Term,
+			NodeID:         row.Primary,
+			ProposerNodeID: row.Primary,
+			ProposerBootID: row.PrimaryBootID,
+			Term:           row.Term,
+		}); err != nil {
+			t.Fatalf("confirm barrier shard %d: %v", sid, err)
+		}
+		row, _ = coord.Table().Shard(sid)
 		otherFollower := row.InSync[1]
 		if otherFollower == row.Primary {
 			otherFollower = row.InSync[0]
 		}
 		if _, err := coord.Propose(ctx, cluster.Command{
-			Type:          cluster.CmdShrinkInSync,
-			ShardID:       sid,
-			ExpectedEpoch: row.Epoch,
-			NodeID:        otherFollower,
+			Type:           cluster.CmdShrinkInSync,
+			ShardID:        sid,
+			ExpectedEpoch:  row.Epoch,
+			ExpectedTerm:   row.Term,
+			ProposerNodeID: row.Primary,
+			ProposerBootID: row.PrimaryBootID,
+			NodeID:         otherFollower,
 		}); err != nil {
 			t.Fatalf("seed RF=1 shard %d: %v", sid, err)
 		}
 		break
 	}
+
+	// Report node-1 live with its current primary shard report so ProposeLatencyShrink accepts its primary liveness.
+	reportN1 := func() {
+		_, _ = coord.Report(ctx, cluster.NodeReport{
+			NodeID: "node-1",
+			BootID: "b1",
+			Shards: map[uint32]cluster.ShardReport{
+				targetShardID: n1.replica.BuildReport(),
+			},
+		})
+	}
+	reportN1()
 
 	// Now inject 15ms latency on SMALL frames for > 3 seconds: slow follower callback fires,
 	// BUT the RF=1 circuit breaker blocks shrinking targetShardID to RF=1!
@@ -973,6 +1014,7 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 	})
 	for i := range 6 {
 		clk.Advance(time.Second)
+		reportN1()
 		if _, err := n1.eng.SaveStep(ctx, id, fmt.Sprintf("small-%d", i), []byte(`"tiny"`)); err != nil {
 			t.Fatalf("SaveStep small-%d: %v", i, err)
 		}
@@ -997,16 +1039,21 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 				missing = row.Replicas[1]
 			}
 			if _, err := coord.Propose(ctx, cluster.Command{
-				Type:          cluster.CmdExpandInSync,
-				ShardID:       sid,
-				ExpectedEpoch: row.Epoch,
-				NodeID:        missing,
+				Type:            cluster.CmdExpandInSync,
+				ShardID:         sid,
+				ExpectedEpoch:   row.Epoch,
+				ExpectedTerm:    row.Term,
+				ProposerNodeID:  row.Primary,
+				ProposerBootID:  row.PrimaryBootID,
+				CandidateBootID: coord.Table().Nodes[missing].BootID,
+				NodeID:          missing,
 			}); err != nil {
 				t.Fatalf("restore RF=2 shard %d: %v", sid, err)
 			}
 		}
 	}
 	clk.Advance(time.Second)
+	reportN1()
 	if _, err := n1.eng.SaveStep(ctx, id, "small-trigger", []byte(`"trigger"`)); err != nil {
 		t.Fatalf("SaveStep small-trigger: %v", err)
 	}
@@ -1056,6 +1103,7 @@ func TestReplicaPromotionReemitsRecentDeletedTombstones(t *testing.T) {
 	if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
 		t.Fatalf("n1 ApplyTable: %v", err)
 	}
+	grantLease(n1.replica, clk, 30*time.Second)
 
 	delID := makeClusterRunID(900)
 	if _, err := n1.eng.Create(ctx, makeClusterCreateState(delID, "recent-del-idem")); err != nil {
@@ -1067,15 +1115,20 @@ func TestReplicaPromotionReemitsRecentDeletedTombstones(t *testing.T) {
 
 	// Promote node-2 via planned transfer -> must re-emit the recently deleted run's idempotency tombstone.
 	curRow, _ := coord.Table().Shard(1)
-	if _, err := n1.replica.PrepareTransfer(ctx, curRow.Term); err != nil {
+	prepRes, err := n1.replica.PrepareTransfer(ctx, curRow.Term)
+	if err != nil {
 		t.Fatalf("PrepareTransfer: %v", err)
 	}
 	tbl2, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdTransferPrimary,
-		ShardID:       1,
-		ExpectedEpoch: curRow.Epoch,
-		FromNode:      "node-1",
-		ToNode:        "node-2",
+		Type:            cluster.CmdTransferPrimary,
+		ShardID:         1,
+		ExpectedEpoch:   curRow.Epoch,
+		ExpectedTerm:    prepRes.Term,
+		ProposerNodeID:  "node-1",
+		ProposerBootID:  prepRes.BootID,
+		FromNode:        "node-1",
+		ToNode:          "node-2",
+		CandidateBootID: coord.Table().Nodes["node-2"].BootID,
 	})
 	if err != nil {
 		t.Fatalf("CmdTransferPrimary: %v", err)

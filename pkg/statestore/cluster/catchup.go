@@ -16,13 +16,14 @@ import (
 )
 
 const (
-	defaultCatchupConcurrency  = 4
-	defaultCatchupLiveBufSize  = 1024
-	defaultCatchupStallTimeout = 30 * time.Second
-	defaultCatchupLiveBatchMax = 64
-	maxCatchupChunkBytes       = 4 << 20
-	maxCatchupDeltaBytes       = 32 << 20
-	catchupClosingReason       = "catchup receiver closing"
+	defaultCatchupConcurrency     = 4
+	defaultCatchupLiveBufSize     = 1024
+	defaultCatchupStallTimeout    = 30 * time.Second
+	maxCatchupWaitCommittedWindow = 5 * time.Second
+	defaultCatchupLiveBatchMax    = 64
+	maxCatchupChunkBytes          = 4 << 20
+	maxCatchupDeltaBytes          = 32 << 20
+	catchupClosingReason          = "catchup receiver closing"
 )
 
 type primaryCatchupSession struct {
@@ -70,6 +71,15 @@ func (s *primaryCatchupSession) isAborted() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.aborted || s.closed, s.abortErr
+}
+
+func (s *primaryCatchupSession) markAborted(cause error) {
+	s.mu.Lock()
+	if !s.aborted {
+		s.aborted = true
+		s.abortErr = cause
+	}
+	s.mu.Unlock()
 }
 
 func (s *primaryCatchupSession) closeAndUnpin(abort bool, cause error) {
@@ -138,10 +148,21 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 	}
 
+	if r.cfg.Coordinator != nil {
+		if err := r.CheckPrimaryRead(); err != nil {
+			return CatchupStartRespMsg{
+				ShardID:   r.shardID,
+				SessionID: req.SessionID,
+				OK:        false,
+				ErrMsg:    err.Error(),
+			}
+		}
+	}
+
 	r.mu.Lock()
 	mode := r.mode
 	curTerm := r.term
-	if mode != ModePrimary {
+	if mode != ModePrimary || !r.open.Load() {
 		r.mu.Unlock()
 		return CatchupStartRespMsg{
 			ShardID:   r.shardID,
@@ -231,12 +252,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	// pinning cold blocks.
 	if !req.NeedsFullSnapshot && req.LocalLSN > 0 && req.LocalPrefixHash != 0 && snapLSN >= req.LocalLSN {
 		if snapLSN > 0 {
-			waitCtx, cancelWait := context.WithCancel(ctx)
-			stopLink := context.AfterFunc(sess.ctx, cancelWait)
-			waitErr := r.WaitCommitted(waitCtx, snapLSN)
-			stopLink()
-			cancelWait()
-			if waitErr != nil {
+			if waitErr := r.waitCommittedForCatchup(ctx, sess, snapLSN); waitErr != nil {
 				r.abortCatchupSession(sessionID, waitErr)
 				return CatchupStartRespMsg{
 					ShardID:   r.shardID,
@@ -282,17 +298,17 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		// flushing dirty hot runs and pinning immutable cold blocks and aux
 		// spill segments. Cancel if either the RPC context or the catchup
 		// session cancels.
-		flushCtx, cancelFlush := context.WithCancel(ctx)
-		stopLink := context.AfterFunc(sess.ctx, cancelFlush)
 		var flushErr error
 		if snapLSN > 0 {
-			flushErr = r.WaitCommitted(flushCtx, snapLSN)
+			flushErr = r.waitCommittedForCatchup(ctx, sess, snapLSN)
 		}
 		if flushErr == nil {
+			flushCtx, cancelFlush := context.WithCancel(ctx)
+			stopLink := context.AfterFunc(sess.ctx, cancelFlush)
 			flushErr = r.eng.FlushDirtyForSnapshot(flushCtx, snapLSN, r.cfg.CatchupFlushBytesPerSec)
+			stopLink()
+			cancelFlush()
 		}
-		stopLink()
-		cancelFlush()
 		if flushErr != nil {
 			r.abortCatchupSession(sessionID, flushErr)
 			return CatchupStartRespMsg{
@@ -378,12 +394,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		resp.AuxSegments = auxSegs
 	} else if r.idem != nil {
 		if snapLSN > 0 {
-			waitCtx, cancelWait := context.WithCancel(ctx)
-			stopLink := context.AfterFunc(sess.ctx, cancelWait)
-			waitErr := r.WaitCommitted(waitCtx, snapLSN)
-			stopLink()
-			cancelWait()
-			if waitErr != nil {
+			if waitErr := r.waitCommittedForCatchup(ctx, sess, snapLSN); waitErr != nil {
 				r.abortCatchupSession(sessionID, waitErr)
 				return CatchupStartRespMsg{
 					ShardID:   r.shardID,
@@ -392,8 +403,12 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 					ErrMsg:    fmt.Sprintf("wait committed for idem snapshot: %v", waitErr),
 				}
 			}
+			// WaitCommitted confirmed replicator.CommittedLSN() >= snapLSN; sync
+			// the store watermark before snapshotting so an asynchronous
+			// OnCommitted callback cannot lag behind SnapshotUpTo.
+			r.idem.SetCommittedLSN(snapLSN)
 		}
-		idemData, err := r.idem.Snapshot()
+		idemData, err := r.idem.SnapshotUpTo(snapLSN)
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
 			return CatchupStartRespMsg{
@@ -431,6 +446,28 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 
 	r.armCatchupWatchdog(sess)
 	return resp
+}
+
+func (r *Replica) waitCommittedForCatchup(ctx context.Context, sess *primaryCatchupSession, snapLSN uint64) error {
+	if snapLSN == 0 {
+		return nil
+	}
+	timeout := maxCatchupWaitCommittedWindow
+	if r.cfg.CatchupStallTimeout > 0 && r.cfg.CatchupStallTimeout < timeout {
+		timeout = r.cfg.CatchupStallTimeout
+	}
+	waitCtx, cancelWait := withClockTimeout(ctx, r.cfg.Clock, timeout)
+	stopLink := context.AfterFunc(sess.ctx, cancelWait)
+	err := r.WaitCommitted(waitCtx, snapLSN)
+	stopLink()
+	cancelWait()
+	if err != nil {
+		if errors.Is(context.Cause(waitCtx), context.DeadlineExceeded) && ctx.Err() == nil && sess.ctx.Err() == nil {
+			return fmt.Errorf("%w: wait committed lsn %d timed out", ErrCatchupStalled, snapLSN)
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *Replica) tryCollectDeltaRecords(
@@ -508,7 +545,17 @@ func (r *Replica) tryCollectDeltaRecords(
 		lastHash      uint64
 		aborted       bool
 	)
-	err := w.ReplayShardRange(r.shardID, localLSN, snapLSN, func(rec wal.Record) error {
+	replayFrom := localLSN
+	if anchor, ok := walShardResetAnchor(w, r.shardID); ok &&
+		anchor.LSN == localLSN &&
+		anchor.PrefixHash == localPrefixHash &&
+		(localTerm == 0 || anchor.Term == localTerm) {
+		anchorMatched = true
+		lastLSN = anchor.LSN
+		lastHash = anchor.PrefixHash
+		replayFrom = localLSN + 1
+	}
+	err := w.ReplayShardRange(r.shardID, replayFrom, snapLSN, func(rec wal.Record) error {
 		if aborted {
 			return nil
 		}
@@ -585,7 +632,19 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 			}
 			sess.mu.Unlock()
 			if idle >= limit {
-				go r.abortCatchupSession(sess.sessionID, ErrCatchupStalled)
+				sess.markAborted(ErrCatchupStalled)
+				r.mu.Lock()
+				stopped := r.mode == ModeStopped
+				if !stopped {
+					r.bgWG.Add(1)
+				}
+				r.mu.Unlock()
+				if !stopped {
+					go func() {
+						defer r.bgWG.Done()
+						r.abortCatchupSession(sess.sessionID, ErrCatchupStalled)
+					}()
+				}
 				return
 			}
 			schedule()
@@ -598,16 +657,28 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-chan wal.Record) {
 	defer close(sess.streamDone)
 
+	abortLiveStream := func(cause error) {
+		sess.markAborted(cause)
+		r.bgWG.Add(1)
+		go func() {
+			defer r.bgWG.Done()
+			r.abortCatchupSession(sess.sessionID, cause)
+		}()
+	}
+
 	batch := make([]wal.Record, 0, defaultCatchupLiveBatchMax)
 	for {
 		batch = batch[:0]
 		select {
 		case <-sess.ctx.Done():
+			if r.tail.IsOverflowed(sess.subID) {
+				sess.markAborted(ErrCatchupStalled)
+			}
 			return
 		case rec, ok := <-liveCh:
 			if !ok {
 				if r.tail.IsOverflowed(sess.subID) {
-					go r.abortCatchupSession(sess.sessionID, ErrCatchupStalled)
+					abortLiveStream(ErrCatchupStalled)
 				}
 				return
 			}
@@ -621,7 +692,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 			case rec, ok := <-liveCh:
 				if !ok {
 					if r.tail.IsOverflowed(sess.subID) {
-						go r.abortCatchupSession(sess.sessionID, ErrCatchupStalled)
+						abortLiveStream(ErrCatchupStalled)
 						return
 					}
 					break drainLoop
@@ -661,18 +732,21 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 
 		if err != nil {
 			if sess.ctx.Err() != nil {
+				if r.tail.IsOverflowed(sess.subID) {
+					sess.markAborted(ErrCatchupStalled)
+				}
 				return
 			}
-			go r.abortCatchupSession(sess.sessionID, fmt.Errorf("%w: live stream send: %v", ErrCatchupAborted, err))
+			abortLiveStream(fmt.Errorf("%w: live stream send: %v", ErrCatchupAborted, err))
 			return
 		}
 		if respID != MsgCatchupLiveAck {
-			go r.abortCatchupSession(sess.sessionID, ErrCatchupAborted)
+			abortLiveStream(ErrCatchupAborted)
 			return
 		}
 		ack, err := DecodeCatchupLiveAck(respPayload)
 		if err != nil {
-			go r.abortCatchupSession(sess.sessionID, err)
+			abortLiveStream(err)
 			return
 		}
 		if !ack.OK {
@@ -682,7 +756,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 				// aborting the session.
 				return
 			}
-			go r.abortCatchupSession(sess.sessionID, fmt.Errorf("%w: %s", ErrCatchupAborted, ack.ErrMsg))
+			abortLiveStream(fmt.Errorf("%w: %s", ErrCatchupAborted, ack.ErrMsg))
 			return
 		}
 		sess.touch(r.cfg.Clock.MonoNow())
@@ -894,7 +968,9 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 		}
 	}
 
-	abortedBefore, cause := sess.isAborted()
+	if !req.Abort && r.tail.IsOverflowed(sess.subID) {
+		sess.markAborted(ErrCatchupStalled)
+	}
 	sess.closeAndUnpin(req.Abort, nil)
 
 	if req.Abort {
@@ -904,6 +980,13 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 			OK:        true,
 		}
 	}
+	// Check abort state AFTER closeAndUnpin has waited for runCatchupLiveStream
+	// to exit so synchronous abort marks from live-stream overflow or send
+	// errors are always visible before returning OK: true.
+	sess.mu.Lock()
+	abortedBefore := sess.aborted
+	cause := sess.abortErr
+	sess.mu.Unlock()
 	if abortedBefore {
 		msg := ErrCatchupAborted.Error()
 		if cause != nil {
@@ -918,24 +1001,50 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 	}
 
 	r.mu.Lock()
+	mode := r.mode
 	rep := r.replicator
 	curTerm := r.term
 	localReplicas := slices.Clone(r.replicas)
 	r.mu.Unlock()
-	if rep != nil && req.FollowerID != "" {
-		isMember := len(localReplicas) == 0 || slices.Contains(localReplicas, req.FollowerID)
+	if mode != ModePrimary || rep == nil {
+		return CatchupDoneRespMsg{
+			ShardID:   r.shardID,
+			SessionID: req.SessionID,
+			OK:        false,
+			ErrMsg:    ErrNotPrimary.Error(),
+		}
+	}
+	followerID := req.FollowerID
+	if followerID == "" {
+		followerID = sess.followerID
+	}
+	if followerID != "" {
+		isMember := len(localReplicas) == 0 || slices.Contains(localReplicas, followerID)
 		if r.cfg.Coordinator != nil {
 			if curTbl := r.cfg.Coordinator.Table(); curTbl != nil {
 				if row, has := curTbl.Shard(r.shardID); has && row.Term == curTerm && row.Primary == r.nodeID {
 					rep.UpdateMembers(row.Epoch, row.Term, row.Replicas, row.InSync)
-					isMember = slices.Contains(row.Replicas, req.FollowerID)
+					isMember = slices.Contains(row.Replicas, followerID)
 				} else {
 					isMember = false
 				}
 			}
 		}
-		if isMember {
-			rep.RegisterExpanding(req.FollowerID, req.AppliedLSN+1)
+		if !isMember {
+			return CatchupDoneRespMsg{
+				ShardID:   r.shardID,
+				SessionID: req.SessionID,
+				OK:        false,
+				ErrMsg:    ErrCatchupAborted.Error(),
+			}
+		}
+		if !rep.RegisterExpanding(followerID, req.FollowerBootID, req.AppliedLSN+1) {
+			return CatchupDoneRespMsg{
+				ShardID:   r.shardID,
+				SessionID: req.SessionID,
+				OK:        false,
+				ErrMsg:    ErrNotPrimary.Error(),
+			}
 		}
 	}
 
@@ -1149,27 +1258,39 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		_ = wipeFileStore(catchupFS)
 
 		if !completed {
-			if startedOnPrimary {
+			if startedOnPrimary && r.stopCtx.Err() == nil {
 				sendAbort := func() {
-					abortCtx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
+					abortTimeout := min(r.cfg.CatchupStallTimeout, 2*time.Second)
+					if abortTimeout <= 0 {
+						abortTimeout = 2 * time.Second
+					}
+					abortCtx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, abortTimeout)
 					_, _, _ = r.cfg.Transport.Call(abortCtx, primaryAddr, MsgCatchupDoneReq, EncodeCatchupDoneReq(CatchupDoneReqMsg{
-						ShardID:    r.shardID,
-						SessionID:  sessionID,
-						FollowerID: r.nodeID,
-						Abort:      true,
+						ShardID:        r.shardID,
+						SessionID:      sessionID,
+						FollowerID:     r.nodeID,
+						FollowerBootID: r.cfg.BootID,
+						Abort:          true,
 					}))
 					cancel()
 				}
-				// If cancelled by local promotion or Stop(), notify the old
-				// primary asynchronously so waiters on followerCatchupDone
-				// cannot stall on a dead or partitioned primary.
+				// If cancelled by local promotion, notify the old primary on a
+				// bgWG-tracked goroutine so waiters on followerCatchupDone do
+				// not stall on a dead primary while Replica.Stop() still waits
+				// for the abort RPC to terminate cleanly.
 				if ctx.Err() == nil && catchupCtx.Err() != nil {
-					go sendAbort()
+					r.bgWG.Add(1)
+					go func() {
+						defer r.bgWG.Done()
+						sendAbort()
+					}()
 				} else {
 					sendAbort()
 				}
 			}
-			r.restoreFollowerModeIfCatchup()
+			if !r.NeedsCatchup() {
+				r.restoreFollowerModeIfCatchup()
+			}
 		}
 	}()
 
@@ -1180,8 +1301,9 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	var localTerm, localLSN, localHash uint64
 	if !needsFull {
 		stTerm, stDur, stStaged, stHash := r.store.WALState()
+		stApplied := r.store.AppliedLSN()
 		stComm := r.store.CommittedLSN()
-		if stDur > 0 && stDur == stStaged && stDur <= stComm && stHash != 0 {
+		if stDur > 0 && stDur == stStaged && stDur <= stApplied && stDur <= stComm && stHash != 0 {
 			localTerm = stTerm
 			localLSN = stDur
 			localHash = stHash
@@ -1235,16 +1357,21 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			if err := catchupCtx.Err(); err != nil {
 				return err
 			}
+			if off == 0 {
+				_, _, _, _ = r.store.Fence()
+			}
 			end := min(off+deltaBatchSize, len(startResp.DeltaRecords))
 			if err := r.store.ApplyReplicated(startResp.DeltaRecords[off:end]); err != nil {
+				r.follower.SetNeedsCatchup(true)
 				return fmt.Errorf("cluster: apply catchup delta records: %w", err)
 			}
 		}
 	} else if r.eng != nil {
-		// Latch NeedsCatchup before wiping local cold/aux files so an aborted
-		// snapshot install can never appear electable until a full catchup
-		// completes and calls SyncFromStore.
+		// Latch NeedsCatchup and fence the store before wiping local cold/aux
+		// files so an aborted snapshot install can never appear electable or
+		// unfenced until a full catchup completes CatchupDone.
 		r.follower.SetNeedsCatchup(true)
+		_, _, _, _ = r.store.Fence()
 		if err := r.eng.WipeColdAndAuxForInstall(); err != nil {
 			return fmt.Errorf("cluster: wipe cold/aux for install: %w", err)
 		}
@@ -1261,6 +1388,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		installDone = true
 	} else if r.idem != nil {
 		r.follower.SetNeedsCatchup(true)
+		_, _, _, _ = r.store.Fence()
 		if err := r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
 			return fmt.Errorf("cluster: restore idem snapshot: %w", err)
 		}
@@ -1328,8 +1456,10 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	}
 
 	// Verify catchup was not cancelled and replica is still in ModeCatchup
-	// under r.mu before unfencing and transitioning to ModeFollower so a
-	// cancelled catchup cannot mutate a stopped or newly promoted replica.
+	// before notifying the primary. Do NOT unfence, clear NeedsCatchup via
+	// SyncFromStore, or transition to ModeFollower until MsgCatchupDoneReq
+	// succeeds with OK: true.
+	doneWaitCh := make(chan struct{})
 	r.mu.Lock()
 	if catchupCtx.Err() != nil || r.mode != ModeCatchup {
 		r.mu.Unlock()
@@ -1338,36 +1468,79 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 		return ErrCatchupAborted
 	}
+	r.catchupDoneWaitCh = doneWaitCh
+	r.mu.Unlock()
+	releaseDoneWait := func() {
+		r.mu.Lock()
+		if r.catchupDoneWaitCh == doneWaitCh {
+			r.catchupDoneWaitCh = nil
+			close(doneWaitCh)
+		}
+		r.mu.Unlock()
+	}
+	defer releaseDoneWait()
+
+	donePayload := EncodeCatchupDoneReq(CatchupDoneReqMsg{
+		ShardID:        r.shardID,
+		SessionID:      startResp.SessionID,
+		FollowerID:     r.nodeID,
+		FollowerBootID: r.cfg.BootID,
+		AppliedLSN:     appliedLSN,
+		Abort:          false,
+	})
+	doneRespID, doneRespPayload, err := r.cfg.Transport.Call(catchupCtx, primaryAddr, MsgCatchupDoneReq, donePayload)
+	if err != nil {
+		_, _, _, _ = r.store.Fence()
+		r.follower.SetNeedsCatchup(true)
+		return fmt.Errorf("cluster: catchup done rpc: %w", err)
+	}
+	startedOnPrimary = false
+	if doneRespID != MsgCatchupDoneResp {
+		_, _, _, _ = r.store.Fence()
+		r.follower.SetNeedsCatchup(true)
+		return fmt.Errorf("%w: unexpected catchup done response id %d", ErrInvalidMessage, doneRespID)
+	}
+	doneResp, err := DecodeCatchupDoneResp(doneRespPayload)
+	if err != nil {
+		_, _, _, _ = r.store.Fence()
+		r.follower.SetNeedsCatchup(true)
+		return err
+	}
+	if !doneResp.OK {
+		_, _, _, _ = r.store.Fence()
+		r.follower.SetNeedsCatchup(true)
+		return fmt.Errorf("%w: %s", ErrCatchupAborted, doneResp.ErrMsg)
+	}
+
+	r.mu.Lock()
+	if catchupCtx.Err() != nil || r.mode != ModeCatchup {
+		r.mu.Unlock()
+		r.follower.SetNeedsCatchup(true)
+		if err := catchupCtx.Err(); err != nil {
+			return err
+		}
+		return ErrCatchupAborted
+	}
 	r.store.Unfence(startResp.Term)
+	// Preserve commit tracking on Replica-managed followers so Engine.ReclaimWAL
+	// never appends unreplicated RecCheckpoint records into a follower WAL.
+	if r.eng != nil {
+		r.eng.EnableCommitTracking(true)
+	}
+	if r.idem != nil {
+		r.idem.EnableCommitTracking(true)
+	}
 	r.follower.SyncFromStore()
 	r.follower.UpdateMembership(epoch, startResp.Term)
 	r.mode = ModeFollower
 	if startResp.Term > r.term {
 		r.term = startResp.Term
 	}
+	if r.catchupDoneWaitCh == doneWaitCh {
+		r.catchupDoneWaitCh = nil
+		close(doneWaitCh)
+	}
 	r.mu.Unlock()
-
-	donePayload := EncodeCatchupDoneReq(CatchupDoneReqMsg{
-		ShardID:    r.shardID,
-		SessionID:  startResp.SessionID,
-		FollowerID: r.nodeID,
-		AppliedLSN: appliedLSN,
-		Abort:      false,
-	})
-	doneRespID, doneRespPayload, err := r.cfg.Transport.Call(catchupCtx, primaryAddr, MsgCatchupDoneReq, donePayload)
-	if err != nil {
-		return fmt.Errorf("cluster: catchup done rpc: %w", err)
-	}
-	if doneRespID != MsgCatchupDoneResp {
-		return fmt.Errorf("%w: unexpected catchup done response id %d", ErrInvalidMessage, doneRespID)
-	}
-	doneResp, err := DecodeCatchupDoneResp(doneRespPayload)
-	if err != nil {
-		return err
-	}
-	if !doneResp.OK {
-		return fmt.Errorf("%w: %s", ErrCatchupAborted, doneResp.ErrMsg)
-	}
 
 	completed = true
 	return nil

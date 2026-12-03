@@ -81,14 +81,13 @@ func (l *LeaseTracker) Revoke() {
 // CoordinatorLeaseBook tracks per-node lease bounds and leadership grace
 // windows on the coordinator leader using monotonic time.
 type CoordinatorLeaseBook struct {
-	mu                sync.Mutex
-	leaseTTL          time.Duration
-	maxDrift          time.Duration
-	leaderGraceUntil  time.Duration
-	grantedUntil      map[string]time.Duration
-	reports           map[string]NodeReportState
-	promoting         map[string]int
-	renewalBlockedTil map[string]time.Duration
+	mu               sync.Mutex
+	leaseTTL         time.Duration
+	maxDrift         time.Duration
+	becomeLeaderAt   time.Duration
+	leaderGraceUntil time.Duration
+	grantedUntil     map[string]time.Duration
+	reports          map[string]NodeReportState
 }
 
 // NewCoordinatorLeaseBook creates a lease book with the given lease TTL and
@@ -101,22 +100,41 @@ func NewCoordinatorLeaseBook(leaseTTL, maxDrift time.Duration) *CoordinatorLease
 		maxDrift = DefaultMaxLeaseDrift
 	}
 	return &CoordinatorLeaseBook{
-		leaseTTL:          leaseTTL,
-		maxDrift:          maxDrift,
-		grantedUntil:      map[string]time.Duration{},
-		reports:           map[string]NodeReportState{},
-		promoting:         map[string]int{},
-		renewalBlockedTil: map[string]time.Duration{},
+		leaseTTL:     leaseTTL,
+		maxDrift:     maxDrift,
+		grantedUntil: map[string]time.Duration{},
+		reports:      map[string]NodeReportState{},
 	}
+}
+
+// SetBounds updates the lease TTL and drift bounds from an authoritative Table.
+// If a leadership grace window is active, it extends leaderGraceUntil so a
+// table with larger bounds than startup defaults never truncates the window.
+func (b *CoordinatorLeaseBook) SetBounds(leaseTTL, maxDrift time.Duration) {
+	b.mu.Lock()
+	if leaseTTL > 0 {
+		b.leaseTTL = leaseTTL
+	}
+	if maxDrift > 0 {
+		b.maxDrift = maxDrift
+	}
+	if b.leaderGraceUntil > 0 {
+		b.leaderGraceUntil = max(b.leaderGraceUntil, b.becomeLeaderAt+b.leaseTTL+b.maxDrift)
+	}
+	b.mu.Unlock()
 }
 
 // LeaseTTL returns the configured lease duration.
 func (b *CoordinatorLeaseBook) LeaseTTL() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.leaseTTL
 }
 
 // MaxDrift returns the configured clock-drift margin.
 func (b *CoordinatorLeaseBook) MaxDrift() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.maxDrift
 }
 
@@ -129,54 +147,64 @@ func (b *CoordinatorLeaseBook) OnBecomeLeader(nowMono time.Duration) {
 	defer b.mu.Unlock()
 	b.reports = map[string]NodeReportState{}
 	b.grantedUntil = map[string]time.Duration{}
-	b.promoting = map[string]int{}
-	b.renewalBlockedTil = map[string]time.Duration{}
+	b.becomeLeaderAt = nowMono
 	b.leaderGraceUntil = nowMono + b.leaseTTL + b.maxDrift
 }
 
-// OnLoseLeadership drops volatile report and lease state when this node is no
-// longer the coordinator leader.
+// OnLoseLeadership drops volatile report, lease, and grace-window state when
+// this node is no longer the coordinator leader.
 func (b *CoordinatorLeaseBook) OnLoseLeadership() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.reports = map[string]NodeReportState{}
 	b.grantedUntil = map[string]time.Duration{}
-	b.promoting = map[string]int{}
-	b.renewalBlockedTil = map[string]time.Duration{}
+	b.becomeLeaderAt = 0
+	b.leaderGraceUntil = 0
 }
 
-// RecordReport records a node heartbeat acknowledged at leader monotonic time
-// nowMono and returns the conservative upper bound until which the node may
-// still consider its lease valid, along with whether a fresh lease renewal was
-// granted. Stale out-of-order reports (older SentMono for the same BootID) are
-// ignored, and nodes with an in-flight promotion over them do not have their
-// lease extended.
-func (b *CoordinatorLeaseBook) RecordReport(rep NodeReport, nowMono time.Duration) (time.Duration, bool) {
+// RecordReport validates rep against the committed routing table t, records
+// the heartbeat at leader monotonic time nowMono, and returns the conservative
+// upper bound until which the node may hold a lease, whether the report was
+// accepted, and the exact per-shard (shardID -> term) lease grants authorized
+// by t. Reports from unknown, removed, or superseded-BootID processes and
+// stale out-of-order reports are rejected without overwriting latest telemetry.
+func (b *CoordinatorLeaseBook) RecordReport(t *Table, rep NodeReport, nowMono time.Duration) (time.Duration, bool, map[uint32]uint64) {
 	cloned := cloneNodeReport(rep)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if t != nil && t.Version > 0 {
+		node, ok := t.Nodes[rep.NodeID]
+		if !ok || node.Removed {
+			return b.grantedUntil[rep.NodeID], false, nil
+		}
+		if node.BootID != "" && rep.BootID != node.BootID {
+			return b.grantedUntil[rep.NodeID], false, nil
+		}
+	}
+
 	prev, hasPrev := b.reports[rep.NodeID]
+	if hasPrev && prev.Report.BootID != "" && rep.BootID == "" {
+		return b.grantedUntil[rep.NodeID], false, nil
+	}
 	if hasPrev && prev.Report.BootID == rep.BootID && rep.SentMono < prev.Report.SentMono {
-		return b.grantedUntil[rep.NodeID], false
+		return b.grantedUntil[rep.NodeID], false, nil
 	}
 
 	if hasPrev && nowMono < prev.ReceivedMono {
 		nowMono = prev.ReceivedMono
 	}
 
-	if b.promoting[rep.NodeID] > 0 || nowMono < b.renewalBlockedTil[rep.NodeID] {
-		granted := b.grantedUntil[rep.NodeID]
-		b.reports[rep.NodeID] = NodeReportState{
-			Report:           cloned,
-			ReceivedMono:     nowMono,
-			GrantedUntilMono: granted,
-		}
-		return granted, false
+	ttl := b.leaseTTL
+	drift := b.maxDrift
+	if t != nil && t.LeaseTTLMS > 0 {
+		ttl = t.LeaseTTL()
 	}
-	delete(b.renewalBlockedTil, rep.NodeID)
+	if t != nil && t.MaxDriftMS > 0 {
+		drift = t.MaxDrift()
+	}
 
-	granted := nowMono + b.leaseTTL + b.maxDrift
+	granted := nowMono + ttl + drift
 	if prevGranted, ok := b.grantedUntil[rep.NodeID]; ok && granted < prevGranted {
 		granted = prevGranted
 	}
@@ -186,49 +214,23 @@ func (b *CoordinatorLeaseBook) RecordReport(rep NodeReport, nowMono time.Duratio
 		ReceivedMono:     nowMono,
 		GrantedUntilMono: granted,
 	}
-	return granted, true
-}
 
-// BeginPromotion atomically checks whether promoting over oldPrimary is safe at
-// nowMono and, if so, blocks concurrent lease renewals for oldPrimary until
-// EndPromotion is called.
-func (b *CoordinatorLeaseBook) BeginPromotion(oldPrimary string, nowMono time.Duration, fenced bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.canPromoteOverLocked(oldPrimary, nowMono, fenced) {
-		return false
+	var grantedShards map[uint32]uint64
+	if t != nil && len(t.Shards) > 0 {
+		for sid, sr := range t.Shards {
+			if sr.Primary != rep.NodeID {
+				continue
+			}
+			if sr.PrimaryBootID != "" && sr.PrimaryBootID != rep.BootID {
+				continue
+			}
+			if grantedShards == nil {
+				grantedShards = make(map[uint32]uint64)
+			}
+			grantedShards[sid] = sr.Term
+		}
 	}
-	if oldPrimary != "" {
-		b.promoting[oldPrimary]++
-	}
-	return true
-}
-
-// EndPromotion releases a promotion guard acquired by BeginPromotion.
-func (b *CoordinatorLeaseBook) EndPromotion(oldPrimary string) {
-	if oldPrimary == "" {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if n := b.promoting[oldPrimary]; n > 1 {
-		b.promoting[oldPrimary] = n - 1
-	} else {
-		delete(b.promoting, oldPrimary)
-	}
-}
-
-// BlockRenewalUntil suppresses fresh lease renewals for nodeID until leader
-// monotonic time reaches untilMono.
-func (b *CoordinatorLeaseBook) BlockRenewalUntil(nodeID string, untilMono time.Duration) {
-	if nodeID == "" {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if prev, ok := b.renewalBlockedTil[nodeID]; !ok || untilMono > prev {
-		b.renewalBlockedTil[nodeID] = untilMono
-	}
+	return granted, true, grantedShards
 }
 
 // LeaderGraceUntil returns the monotonic instant after which this leader may
@@ -245,30 +247,6 @@ func (b *CoordinatorLeaseBook) GrantedUntil(nodeID string) (time.Duration, bool)
 	defer b.mu.Unlock()
 	t, ok := b.grantedUntil[nodeID]
 	return t, ok
-}
-
-// CanPromoteOver reports whether it is safe at nowMono to promote a new primary
-// over oldPrimary. Promotion requires the leader grace window to have elapsed
-// and either explicit fencing confirmation or expiration of oldPrimary's
-// granted lease window.
-func (b *CoordinatorLeaseBook) CanPromoteOver(oldPrimary string, nowMono time.Duration, fenced bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.canPromoteOverLocked(oldPrimary, nowMono, fenced)
-}
-
-func (b *CoordinatorLeaseBook) canPromoteOverLocked(oldPrimary string, nowMono time.Duration, fenced bool) bool {
-	if nowMono < b.leaderGraceUntil {
-		return false
-	}
-	if oldPrimary == "" || fenced {
-		return true
-	}
-	granted, ok := b.grantedUntil[oldPrimary]
-	if !ok {
-		return true
-	}
-	return nowMono >= granted
 }
 
 // LatestReports returns a defensive snapshot of the latest heartbeat state for

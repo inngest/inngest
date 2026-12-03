@@ -663,11 +663,19 @@ func (cc *chaosCluster) reportOnLeader(ctx context.Context, exclude *chaosNode, 
 		} else {
 			leader = cc.waitLeader(exclude)
 		}
-		if rep.NodeID == "" {
-			rep.NodeID = leader.id
+		req := rep
+		if req.NodeID == "" {
+			req.NodeID = leader.id
+		}
+		if req.BootID == "" {
+			if tbl := leader.coord.Table(); tbl != nil {
+				if row, ok := tbl.Node(req.NodeID); ok {
+					req.BootID = row.BootID
+				}
+			}
 		}
 		repCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		reply, err := leader.coord.Report(repCtx, rep)
+		reply, err := leader.coord.Report(repCtx, req)
 		cancel()
 		if err == nil {
 			return leader, reply
@@ -775,38 +783,19 @@ func (cc *chaosCluster) buildCommand(t *cluster.Table, cmdType cluster.CommandTy
 		}
 		for _, idx := range cc.rng.Perm(len(candidates)) {
 			s := candidates[idx]
-			var target string
-			for _, id := range s.InSync {
-				if id != s.Primary && t.IsInSyncBootCurrent(s.ShardID, id) {
-					target = id
-					break
-				}
-			}
+			target := pickOther(s.InSync, s.Primary)
 			if target == "" {
-				// If all InSync members rebooted, any InSync member is eligible.
-				allRebooted := true
-				for _, id := range s.InSync {
-					if t.IsInSyncBootCurrent(s.ShardID, id) {
-						allRebooted = false
-						break
-					}
-				}
-				if !allRebooted {
-					continue
-				}
-				target = pickOther(s.InSync, s.Primary)
+				continue
 			}
 			return cluster.Command{
-				Type:                  cluster.CmdElectPrimary,
-				ShardID:               s.ShardID,
-				ExpectedEpoch:         s.Epoch,
-				ExpectedTerm:          s.Term,
-				NodeID:                target,
-				CandidateBootID:       t.Nodes[target].BootID,
-				CandidateTerm:         s.Term,
-				CandidateLSN:          100 + uint64(cc.bootSeq),
-				CandidateDurableLSN:   100 + uint64(cc.bootSeq),
-				ShrinkInSyncToPrimary: false,
+				Type:            cluster.CmdElectPrimary,
+				ShardID:         s.ShardID,
+				ExpectedEpoch:   s.Epoch,
+				ExpectedTerm:    s.Term,
+				NodeID:          target,
+				CandidateBootID: t.Nodes[target].BootID,
+				CandidateTerm:   s.Term,
+				NewInSync:       slices.Clone(s.InSync),
 			}, true
 		}
 		return cluster.Command{}, false
@@ -818,13 +807,14 @@ func (cc *chaosCluster) buildCommand(t *cluster.Table, cmdType cluster.CommandTy
 		for _, idx := range cc.rng.Perm(len(t.RunShardIDs)) {
 			id := t.RunShardIDs[idx]
 			s := t.Shards[id]
-			if !t.IsInSyncBootCurrent(s.ShardID, s.Primary) {
+			if !t.IsPrimaryBootCurrent(s.ShardID) {
 				continue
 			}
 			return cluster.Command{
 				Type:           cluster.CmdConfirmTermBarrier,
 				ShardID:        s.ShardID,
 				ExpectedEpoch:  s.Epoch,
+				ExpectedTerm:   s.Term,
 				NodeID:         s.Primary,
 				ProposerNodeID: s.Primary,
 				ProposerBootID: s.PrimaryBootID,
@@ -840,16 +830,10 @@ func (cc *chaosCluster) buildCommand(t *cluster.Table, cmdType cluster.CommandTy
 		}
 		for _, idx := range cc.rng.Perm(len(candidates)) {
 			s := candidates[idx]
-			if !t.IsInSyncBootCurrent(s.ShardID, s.Primary) {
+			if !t.IsPrimaryBootCurrent(s.ShardID) || s.MinCommittedTerm < s.Term {
 				continue
 			}
-			var target string
-			for _, id := range s.InSync {
-				if id != s.Primary && t.IsInSyncBootCurrent(s.ShardID, id) {
-					target = id
-					break
-				}
-			}
+			target := pickOther(s.InSync, s.Primary)
 			if target == "" {
 				continue
 			}
@@ -858,6 +842,8 @@ func (cc *chaosCluster) buildCommand(t *cluster.Table, cmdType cluster.CommandTy
 				ShardID:         s.ShardID,
 				ExpectedEpoch:   s.Epoch,
 				ExpectedTerm:    s.Term,
+				ProposerNodeID:  s.Primary,
+				ProposerBootID:  s.PrimaryBootID,
 				FromNode:        s.Primary,
 				ToNode:          target,
 				CandidateBootID: t.Nodes[target].BootID,
@@ -980,9 +966,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 
 			// Phase 4: Isolate active leader and assert zero split-brain Report()
 			// lease grants (VerifyLeader rejects stale leader with ErrNotLeader).
-			oldLeader, okReply := cc.reportOnLeader(ctx, nil, cluster.NodeReport{
-				BootID: "boot-healthy",
-			})
+			oldLeader, okReply := cc.reportOnLeader(ctx, nil, cluster.NodeReport{})
 			require.Greater(t, okReply.LeaseTTL, time.Duration(0))
 
 			cc.net.Isolate(oldLeader.raddr)
@@ -1002,9 +986,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			require.NotContains(t, oldLeader.coord.LatestReports(), "stale-split-brain")
 
 			// Remaining majority elects a new leader, grants leases, and commits new versions.
-			newLeader, newReply := cc.reportOnLeader(ctx, oldLeader, cluster.NodeReport{
-				BootID: "boot-majority",
-			})
+			newLeader, newReply := cc.reportOnLeader(ctx, oldLeader, cluster.NodeReport{})
 			require.NotEqual(t, oldLeader.id, newLeader.id)
 			require.Greater(t, newReply.LeaseTTL, time.Duration(0))
 			cc.proposeStrict(ctx, cluster.CmdConfirmTermBarrier)

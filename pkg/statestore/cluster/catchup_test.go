@@ -74,6 +74,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 	if err := primary.replica.ApplyTable(ctx, tbl); err != nil {
 		t.Fatalf("primary ApplyTable: %v", err)
 	}
+	grantLease(primary.replica, clk, 30*time.Second)
 
 	// Populate initial runs (some flushed to cold, some hot, plus aux claim & deleted tombstone).
 	const initialRuns = 20
@@ -298,10 +299,13 @@ func TestCatchupStalledAbortUnpinsCleanlyWithoutPinningPrimaryWAL(t *testing.T) 
 	// Shrink to RF=1 on node-1 so primary writes commit even while node-2 is stalled in catchup.
 	row, _ := tbl.Shard(1)
 	tblRF1, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       1,
-		ExpectedEpoch: row.Epoch,
-		NodeID:        "node-2",
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        1,
+		ExpectedEpoch:  row.Epoch,
+		ExpectedTerm:   row.Term,
+		ProposerNodeID: row.Primary,
+		ProposerBootID: row.PrimaryBootID,
+		NodeID:         "node-2",
 	})
 	if err != nil {
 		t.Fatalf("CmdShrinkInSync: %v", err)
@@ -312,6 +316,7 @@ func TestCatchupStalledAbortUnpinsCleanlyWithoutPinningPrimaryWAL(t *testing.T) 
 	if err := n1.replica.ApplyTable(ctx, tblRF1); err != nil {
 		t.Fatalf("n1 ApplyTable: %v", err)
 	}
+	grantLease(n1.replica, clk, 30*time.Second)
 
 	// Seed data on primary so cold blocks exist.
 	for i := uint64(1); i <= 5; i++ {
@@ -371,8 +376,14 @@ func TestCatchupStalledAbortUnpinsCleanlyWithoutPinningPrimaryWAL(t *testing.T) 
 	if files, err := catchupFS.List(); err != nil || len(files) != 0 {
 		t.Fatalf("catchupFS not wiped after abort: files=%v err=%v", files, err)
 	}
-	if n2.replica.Mode() != cluster.ModeFollower {
-		t.Fatalf("follower mode after aborted catchup = %v, want follower", n2.replica.Mode())
+	if n2.replica.Mode() != cluster.ModeCatchup {
+		t.Fatalf("follower mode after aborted catchup = %v, want catchup", n2.replica.Mode())
+	}
+	if !n2.replica.NeedsCatchup() {
+		t.Fatal("expected NeedsCatchup() == true after aborted catchup")
+	}
+	if !n2.eng.IsFenced() {
+		t.Fatal("expected follower engine to remain fenced after aborted catchup")
 	}
 
 	// Verify primary writes remain completely unblocked and WAL is not pinned.
@@ -411,10 +422,13 @@ func TestCatchupIdemShardSnapshotAndLiveStream(t *testing.T) {
 
 	// Shrink follower out of InSync so we can catch it up from scratch.
 	tblRF1, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       idemShardID,
-		ExpectedEpoch: row.Epoch,
-		NodeID:        followerID,
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        idemShardID,
+		ExpectedEpoch:  row.Epoch,
+		ExpectedTerm:   row.Term,
+		ProposerNodeID: row.Primary,
+		ProposerBootID: row.PrimaryBootID,
+		NodeID:         followerID,
 	})
 	if err != nil {
 		t.Fatalf("CmdShrinkInSync: %v", err)
@@ -431,15 +445,21 @@ func TestCatchupIdemShardSnapshotAndLiveStream(t *testing.T) {
 			ShardID:  idemShardID,
 			Clock:    clk,
 			WALCoord: wc,
+			SnapFS:   sim.NewSimFS(sim.NewRand(seed + 1000)),
 		})
 		if err != nil {
 			t.Fatalf("NewIdemStore: %v", err)
 		}
 		addr := nodeID + ":9000"
+		bootID := "b1"
+		if nodeID == "node-2" {
+			bootID = "b2"
+		}
 		rep, err := cluster.NewReplica(cluster.ReplicaConfig{
 			ShardID:     idemShardID,
 			Kind:        cluster.ShardKindIdem,
 			NodeID:      nodeID,
+			BootID:      bootID,
 			SelfAddr:    addr,
 			Clock:       clk,
 			WALCoord:    wc,
@@ -465,6 +485,7 @@ func TestCatchupIdemShardSnapshotAndLiveStream(t *testing.T) {
 	if err := pRep.ApplyTable(ctx, tblRF1); err != nil {
 		t.Fatalf("pRep ApplyTable: %v", err)
 	}
+	grantLease(pRep, clk, 30*time.Second)
 
 	run1 := ulid.MustNew(1_700_000_000_101, nil)
 	run2 := ulid.MustNew(1_700_000_000_102, nil)
@@ -526,6 +547,7 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 	if err := n1.replica.ApplyTable(ctx, tbl); err != nil {
 		t.Fatalf("n1 ApplyTable: %v", err)
 	}
+	grantLease(n1.replica, clk, 30*time.Second)
 
 	// Write initial runs replicated to both n1 and n2 so they share a matching WAL prefix.
 	var initialIDs []statev2.ID
@@ -549,10 +571,13 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 	// Shrink n2 out and partition it while n1 writes 10 more delta runs.
 	row, _ := coord.Table().Shard(1)
 	tblRF1, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       1,
-		ExpectedEpoch: row.Epoch,
-		NodeID:        "node-2",
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        1,
+		ExpectedEpoch:  row.Epoch,
+		ExpectedTerm:   row.Term,
+		ProposerNodeID: row.Primary,
+		ProposerBootID: row.PrimaryBootID,
+		NodeID:         "node-2",
 	})
 	if err != nil {
 		t.Fatalf("CmdShrinkInSync: %v", err)

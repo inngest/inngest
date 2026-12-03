@@ -851,3 +851,209 @@ func TestNodeWALCoordinator_ConcurrentReclaimAndLifecycleRace(t *testing.T) {
 		t.Fatalf("shard 1 lost pinned records: got %d, want 6", s1Count)
 	}
 }
+
+func TestWALReplayShardRangeOffLockAndDeferredReclaim(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7701))
+	clk := sim.NewSimClock(time.Unix(1_760_400_000, 0))
+
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithSegmentBytes(2048),
+		wal.WithLZ4(false),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Write enough shard-1 records to span at least one sealed segment plus the
+	// active segment so ReplayShardRange pins both a sealed segment and the
+	// currently active segment.
+	payload := bytes.Repeat([]byte("a"), 512)
+	const shard1Total = 8
+	for i := 0; i < shard1Total; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: payload,
+		}); err != nil {
+			t.Fatalf("Append shard 1 #%d: %v", i, err)
+		}
+	}
+	stBefore := w.Stats()
+	if stBefore.SealedSegments < 1 {
+		t.Fatalf("expected at least 1 sealed segment before replay, got %+v", stBefore)
+	}
+
+	// Capture the oldest sealed segment filename to verify Reclaim defers
+	// unlinking it while pinned and removes it once replay finishes.
+	filesBefore, err := fs.List()
+	if err != nil {
+		t.Fatalf("fs.List: %v", err)
+	}
+	var seg1Name string
+	for _, name := range filesBefore {
+		if name == "wal-00000001.seg" {
+			seg1Name = name
+			break
+		}
+	}
+	if seg1Name == "" {
+		t.Fatalf("expected wal-00000001.seg in %v", filesBefore)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	replayErrCh := make(chan error, 1)
+	var replayedLSNs []uint64
+	go func() {
+		first := true
+		replayErrCh <- w.ReplayShardRange(1, 1, 0, func(rec wal.Record) error {
+			if first {
+				first = false
+				close(entered)
+				<-release
+			}
+			replayedLSNs = append(replayedLSNs, rec.LSN)
+			return nil
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ReplayShardRange to enter callback")
+	}
+
+	// While ReplayShardRange on shard 1 is paused inside fn(rec), AppendStaged
+	// and WaitDurable on shard 2 MUST complete promptly without blocking on
+	// ReplayShardRange, even across active-segment seal/rotation.
+	appendDone := make(chan error, 1)
+	go func() {
+		for i := 0; i < 6; i++ {
+			sa, err := w.AppendStaged(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: payload,
+			}, true)
+			if err != nil {
+				appendDone <- err
+				return
+			}
+			if err := w.WaitDurable(sa); err != nil {
+				appendDone <- err
+				return
+			}
+		}
+		appendDone <- nil
+	}()
+	select {
+	case err := <-appendDone:
+		if err != nil {
+			t.Fatalf("concurrent shard-2 AppendStaged during ReplayShardRange: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatalf("shard-2 AppendStaged blocked while ReplayShardRange on shard 1 was paused")
+	}
+
+	// Concurrent Reclaim must succeed immediately and defer physical unlink of
+	// pinned wal-000001.seg until ReplayShardRange unpins it.
+	reclaimed, err := w.Reclaim(func(uint32) uint64 { return 1 << 60 }, 0)
+	if err != nil {
+		close(release)
+		t.Fatalf("Reclaim during ReplayShardRange: %v", err)
+	}
+	if reclaimed < 1 {
+		close(release)
+		t.Fatalf("expected Reclaim to reclaim >= 1 sealed segment, got %d", reclaimed)
+	}
+	filesWhilePinned, err := fs.List()
+	if err != nil {
+		close(release)
+		t.Fatalf("fs.List while pinned: %v", err)
+	}
+	foundWhilePinned := false
+	for _, name := range filesWhilePinned {
+		if name == seg1Name {
+			foundWhilePinned = true
+			break
+		}
+	}
+	if !foundWhilePinned {
+		close(release)
+		t.Fatalf("%s was unlinked while still pinned by ReplayShardRange (files=%v)", seg1Name, filesWhilePinned)
+	}
+
+	// Resume ReplayShardRange and verify it reads all shard-1 records cleanly
+	// (including from the rotated active segment handle) and then unlinks seg1.
+	close(release)
+	select {
+	case err := <-replayErrCh:
+		if err != nil {
+			t.Fatalf("ReplayShardRange failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ReplayShardRange to finish")
+	}
+	if len(replayedLSNs) != shard1Total {
+		t.Fatalf("replayed %d shard-1 records (%v), want %d", len(replayedLSNs), replayedLSNs, shard1Total)
+	}
+	for i, lsn := range replayedLSNs {
+		if lsn != uint64(i+1) {
+			t.Fatalf("replayedLSNs[%d] = %d, want %d", i, lsn, i+1)
+		}
+	}
+
+	filesAfter, err := fs.List()
+	if err != nil {
+		t.Fatalf("fs.List after replay: %v", err)
+	}
+	for _, name := range filesAfter {
+		if name == seg1Name {
+			t.Fatalf("%s was not physically removed after ReplayShardRange unpinned it (files=%v)", seg1Name, filesAfter)
+		}
+	}
+
+	// Also verify full Replay does not block AppendStaged on another shard.
+	enteredFull := make(chan struct{})
+	releaseFull := make(chan struct{})
+	fullErrCh := make(chan error, 1)
+	go func() {
+		first := true
+		fullErrCh <- w.Replay(1, func(wal.Record) error {
+			if first {
+				first = false
+				close(enteredFull)
+				<-releaseFull
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-enteredFull:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Replay to enter callback")
+	}
+	sa, err := w.AppendStaged(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 3,
+		Term:    1,
+		Payload: []byte("shard3"),
+	}, true)
+	if err != nil {
+		close(releaseFull)
+		t.Fatalf("AppendStaged during Replay: %v", err)
+	}
+	if err := w.WaitDurable(sa); err != nil {
+		close(releaseFull)
+		t.Fatalf("WaitDurable during Replay: %v", err)
+	}
+	close(releaseFull)
+	if err := <-fullErrCh; err != nil {
+		t.Fatalf("Replay failed: %v", err)
+	}
+}

@@ -2,7 +2,6 @@ package cluster_test
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -176,20 +175,19 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Configure short NodeDeadAfter (500ms) < LeaseTTL (1500ms) with a failing
-	// FenceFunc so we verify the controller refuses to promote while oldPrimary's
-	// lease is still valid.
-	fenceErr := errors.New("unreachable")
+	// Configure short NodeDeadAfter (500ms) < LeaseTTL (1500ms): under pure
+	// PacificA lease-expiry failover, once oldPrimary is past NodeDeadAfter,
+	// Controller immediately proposes CmdElectPrimary with WaitLeaseBeforeOpen=true
+	// (avoiding double-waiting on top of the new primary's local LeaseTTL+MaxDrift
+	// wait while the coordinator immediately stops renewing oldPrimary's shard lease).
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock:         clk,
 		NodeDeadAfter: 500 * time.Millisecond,
-		FenceFunc: func(context.Context, string, uint32, uint64) error {
-			return fenceErr
-		},
 	})
 
 	// Advance 700ms and refresh only follower: oldPrimary is past NodeDeadAfter
-	// (700ms > 500ms) but its grantedUntil is still 1520ms away!
+	// (700ms > 500ms), so Controller elects follower immediately with
+	// WaitLeaseBeforeOpen=true.
 	clk.Advance(700 * time.Millisecond)
 	fNode, _ := coord.Table().Node(follower)
 	_, err = coord.Report(ctx, cluster.NodeReport{
@@ -203,13 +201,8 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 
 	require.NoError(t, ctrl.Step(ctx))
 	after, _ := coord.Table().Shard(s.ShardID)
-	require.Equal(t, oldPrimary, after.Primary, "must not promote while old primary lease is active and fence fails")
-
-	// When FenceFunc succeeds, promotion happens immediately without waiting for grantedUntil.
-	fenceErr = nil
-	require.NoError(t, ctrl.Step(ctx))
-	after, _ = coord.Table().Shard(s.ShardID)
-	require.Equal(t, follower, after.Primary, "active fencing must allow immediate promotion")
+	require.Equal(t, follower, after.Primary, "controller must elect live follower once primary exceeds NodeDeadAfter")
+	require.True(t, after.WaitLeaseBeforeOpen, "unplanned CmdElectPrimary over prior primary must require local lease-expiry wait")
 	require.Equal(t, []string{follower}, after.InSync)
 
 	// Now verify coordinator leader turnover enforces the full leadership grace window.
@@ -217,17 +210,34 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	graceUntil := coord.LeaderGraceUntil()
 	require.Equal(t, clk.MonoNow()+cluster.DefaultLeaseTTL+cluster.DefaultMaxLeaseDrift, graceUntil)
 
-	// Expand oldPrimary back and report only oldPrimary while follower goes silent.
+	// Confirm term 2 barrier on follower, then expand oldPrimary back and report
+	// only oldPrimary while follower goes silent.
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdExpandInSync,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: after.Epoch,
-		NodeID:        oldPrimary,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  after.Epoch,
+		ExpectedTerm:   after.Term,
+		NodeID:         after.Primary,
+		ProposerNodeID: after.Primary,
+		ProposerBootID: after.PrimaryBootID,
+		Term:           after.Term,
+	})
+	require.NoError(t, err)
+	after, _ = coord.Table().Shard(s.ShardID)
+	pNode, _ := coord.Table().Node(oldPrimary)
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:            cluster.CmdExpandInSync,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   after.Epoch,
+		ExpectedTerm:    after.Term,
+		ProposerNodeID:  after.Primary,
+		ProposerBootID:  after.PrimaryBootID,
+		CandidateBootID: pNode.BootID,
+		NodeID:          oldPrimary,
 	})
 	require.NoError(t, err)
 
 	clk.Advance(1000 * time.Millisecond)
-	pNode, _ := coord.Table().Node(oldPrimary)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: oldPrimary,
 		BootID: pNode.BootID,
@@ -237,7 +247,7 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Still inside grace window (1000ms < 1520ms): must NOT elect even with FenceFunc returning nil.
+	// Still inside grace window (1000ms < 1520ms): must NOT elect.
 	require.NoError(t, ctrl.Step(ctx))
 	duringGrace, _ := coord.Table().Shard(s.ShardID)
 	require.Equal(t, follower, duringGrace.Primary, "must not promote during leader turnover grace window")
@@ -273,21 +283,42 @@ func TestAuthoritativeRestartSelectsHighestTermLSN(t *testing.T) {
 	require.NoError(t, err)
 
 	s, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
+	// Confirm Term 1 barrier before voluntary TransferPrimary to Term 2.
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         s.Primary,
+		ProposerNodeID: s.Primary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           s.Term,
+	})
+	require.NoError(t, err)
+	s, _ = coord.Table().Shard(s.ShardID)
 	// Advance shard to Term 2 and confirm MinCommittedTerm = 2.
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdTransferPrimary,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: s.Epoch,
-		FromNode:      s.Primary,
-		ToNode:        s.Replicas[1],
+		Type:            cluster.CmdTransferPrimary,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		ProposerNodeID:  s.Primary,
+		ProposerBootID:  s.PrimaryBootID,
+		FromNode:        s.Primary,
+		ToNode:          s.Replicas[1],
+		CandidateBootID: coord.Table().Nodes[s.Replicas[1]].BootID,
 	})
 	require.NoError(t, err)
 	s, _ = coord.Table().Shard(s.ShardID)
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:    cluster.CmdConfirmTermBarrier,
-		ShardID: s.ShardID,
-		NodeID:  s.Primary,
-		Term:    s.Term,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         s.Primary,
+		ProposerNodeID: s.Primary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           s.Term,
 	})
 	require.NoError(t, err)
 	s, _ = coord.Table().Shard(s.ShardID)
@@ -332,8 +363,9 @@ func TestAuthoritativeRestartSelectsHighestTermLSN(t *testing.T) {
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock: clk,
-		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
-			return nil
+		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+			sr, _ := coord.Table().Shard(shardID)
+			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
 		},
 	})
 	require.NoError(t, ctrl.Step(ctx))
@@ -365,27 +397,64 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 		CorrelatedAZBrownoutThreshold: 2,
 	})
 
-	// Report all 3 nodes healthy initially.
-	for _, n := range threeAZNodes()[:3] {
-		_, err = coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID})
+	// Confirm Term 1 barrier on all shards and report all 3 nodes healthy with open primary reports.
+	for _, sid := range coord.Table().RunShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
 		require.NoError(t, err)
 	}
+	reportHealthyPrimaries := func(c *cluster.MemCoordinator, extra map[string]map[uint32]cluster.ShardReport) {
+		tbl := c.Table()
+		for _, n := range threeAZNodes()[:3] {
+			shards := map[uint32]cluster.ShardReport{}
+			for _, sid := range tbl.RunShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary == n.ID {
+					sr := cluster.ShardReport{
+						ShardID: sid,
+						Term:    sh.Term,
+						Role:    "primary",
+						Open:    true,
+					}
+					if extra != nil {
+						if ov, ok := extra[n.ID][sid]; ok {
+							sr.FollowerAckP99US = ov.FollowerAckP99US
+						}
+					}
+					shards[sid] = sr
+				}
+			}
+			_, rErr := c.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
+			require.NoError(t, rErr)
+		}
+	}
+	reportHealthyPrimaries(coord, nil)
 
 	// 1st latency shrink succeeds (0/10 < 10%).
 	s1, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
-	require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s1.ShardID, s1.Replicas[1]))
+	require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s1.ShardID, s1.Replicas[1], s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch))
 	s1, _ = coord.Table().Shard(s1.ShardID)
 	require.Len(t, s1.InSync, 1)
 
 	// 2nd latency shrink is blocked by the 10% RF=1 circuit breaker (1/10 >= 0.10).
 	s2, _ := coord.Table().Shard(coord.Table().RunShardIDs[1])
-	err = ctrl.ProposeLatencyShrink(ctx, s2.ShardID, s2.Replicas[1])
+	err = ctrl.ProposeLatencyShrink(ctx, s2.ShardID, s2.Replicas[1], s2.Primary, s2.PrimaryBootID, s2.Term, s2.Epoch)
 	require.ErrorIs(t, err, cluster.ErrCircuitBreakerOpen)
 	s2, _ = coord.Table().Shard(s2.ShardID)
 	require.Len(t, s2.InSync, 2)
 
-	// Hard dead-node shrink is NOT blocked by the circuit breaker!
-	// Let s2's follower go silent past NodeDeadAfter while keeping others live.
+	// Controller.Step no longer initiates dead-follower shrinks autonomously;
+	// the live primary initiates hard timeout shrinks via ProposeTimeoutShrink,
+	// which bypasses the latency circuit breaker when the follower is dead.
 	deadFollower := s2.Replicas[1]
 	clk.Advance(2500 * time.Millisecond)
 	for _, n := range threeAZNodes()[:3] {
@@ -397,7 +466,10 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 	}
 	require.NoError(t, ctrl.Step(ctx))
 	s2, _ = coord.Table().Shard(s2.ShardID)
-	require.Len(t, s2.InSync, 1, "hard dead-node shrink must bypass latency circuit breaker")
+	require.Len(t, s2.InSync, 2, "controller Step must not autonomously shrink dead followers")
+	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, s2.ShardID, deadFollower, s2.Primary, s2.PrimaryBootID, s2.Term, s2.Epoch))
+	s2, _ = coord.Table().Shard(s2.ShardID)
+	require.Len(t, s2.InSync, 1, "primary-initiated hard dead-node shrink must bypass latency circuit breaker")
 
 	// Correlated cross-AZ brownout guard test on a fresh cluster (0% RF=1 initially).
 	coord2 := cluster.NewMemCoordinator(clk)
@@ -435,6 +507,20 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 	require.GreaterOrEqual(t, len(pairShards), 2)
 
 	// Submit primary reports showing both shards spiking over the AZ link.
+	for _, sid := range coord2.Table().RunShardIDs {
+		sh, _ := coord2.Table().Shard(sid)
+		_, err = coord2.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
 	byPrimary := map[string]map[uint32]cluster.ShardReport{}
 	for _, sh := range pairShards[:2] {
 		if byPrimary[sh.Primary] == nil {
@@ -442,20 +528,17 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 		}
 		byPrimary[sh.Primary][sh.ShardID] = cluster.ShardReport{
 			ShardID:          sh.ShardID,
+			Term:             sh.Term,
+			Role:             "primary",
+			Open:             true,
 			FollowerAckP99US: map[string]uint64{sh.Replicas[1]: 15_000},
 		}
 	}
-	for _, n := range threeAZNodes()[:3] {
-		_, err = coord2.Report(ctx, cluster.NodeReport{
-			NodeID: n.ID,
-			BootID: n.BootID,
-			Shards: byPrimary[n.ID],
-		})
-		require.NoError(t, err)
-	}
+	reportHealthyPrimaries(coord2, byPrimary)
 
-	require.False(t, ctrl2.AllowLatencyShrink(coord2.Table(), pairShards[0].ShardID, pairShards[0].Replicas[1], clk.MonoNow()))
-	require.ErrorIs(t, ctrl2.ProposeLatencyShrink(ctx, pairShards[0].ShardID, pairShards[0].Replicas[1]), cluster.ErrCircuitBreakerOpen)
+	sh0, _ := coord2.Table().Shard(pairShards[0].ShardID)
+	require.False(t, ctrl2.AllowLatencyShrink(coord2.Table(), sh0.ShardID, sh0.Replicas[1], clk.MonoNow()))
+	require.ErrorIs(t, ctrl2.ProposeLatencyShrink(ctx, sh0.ShardID, sh0.Replicas[1], sh0.Primary, sh0.PrimaryBootID, sh0.Term, sh0.Epoch), cluster.ErrCircuitBreakerOpen)
 }
 
 func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
@@ -479,20 +562,46 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 		AntiFlapMaxShrinks:     3,
 	})
 
-	// Pick one shard and repeatedly latency-shrink and re-expand its follower.
+	// Pick one shard, confirm Term 1 barrier, and repeatedly latency-shrink and re-expand its follower.
 	s, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         s.Primary,
+		ProposerNodeID: s.Primary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           s.Term,
+	})
+	require.NoError(t, err)
+	s, _ = coord.Table().Shard(s.ShardID)
 	flappyNode := s.Replicas[1]
+	flappyBoot := coord.Table().Nodes[flappyNode].BootID
+	reportPrimary := func() {
+		curShard, _ := coord.Table().Shard(s.ShardID)
+		_, rErr := coord.Report(ctx, cluster.NodeReport{
+			NodeID: curShard.Primary,
+			BootID: curShard.PrimaryBootID,
+			Shards: map[uint32]cluster.ShardReport{
+				curShard.ShardID: {ShardID: curShard.ShardID, Term: curShard.Term, Role: "primary", Open: true},
+			},
+		})
+		require.NoError(t, rErr)
+	}
+	reportPrimary()
 
 	// 1st shrink.
-	require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s.ShardID, flappyNode))
+	require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s.ShardID, flappyNode, s.Primary, s.PrimaryBootID, s.Term, s.Epoch))
 	// Immediately after shrink, cooldown blocks expansion.
 	require.False(t, ctrl.CanExpandInSync(flappyNode, s.ShardID, clk.MonoNow()))
 
 	// Advance past cooldown (35s), but report unhealthy apply latency (4ms >= 3ms): still blocked!
 	clk.Advance(35 * time.Second)
+	reportPrimary()
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: flappyNode,
-		BootID: "boot-flappy",
+		BootID: flappyBoot,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: 4000},
 		},
@@ -503,7 +612,7 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 	// Report healthy apply latency (1ms < 3ms): expansion allowed!
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: flappyNode,
-		BootID: "boot-flappy",
+		BootID: flappyBoot,
 		Shards: map[uint32]cluster.ShardReport{
 			s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: 1000},
 		},
@@ -515,14 +624,20 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 	for attempt := 2; attempt <= 3; attempt++ {
 		s, _ = coord.Table().Shard(s.ShardID)
 		_, err = coord.Propose(ctx, cluster.Command{
-			Type:          cluster.CmdExpandInSync,
-			ShardID:       s.ShardID,
-			ExpectedEpoch: s.Epoch,
-			NodeID:        flappyNode,
+			Type:            cluster.CmdExpandInSync,
+			ShardID:         s.ShardID,
+			ExpectedEpoch:   s.Epoch,
+			ExpectedTerm:    s.Term,
+			ProposerNodeID:  s.Primary,
+			ProposerBootID:  s.PrimaryBootID,
+			CandidateBootID: flappyBoot,
+			NodeID:          flappyNode,
 		})
 		require.NoError(t, err)
 		clk.Advance(35 * time.Second)
-		require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s.ShardID, flappyNode))
+		reportPrimary()
+		s, _ = coord.Table().Shard(s.ShardID)
+		require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s.ShardID, flappyNode, s.Primary, s.PrimaryBootID, s.Term, s.Epoch))
 	}
 
 	// After 3 slow shrinks within 10 minutes, node must be quarantined as Degraded.
@@ -549,20 +664,35 @@ func TestSlowPrimaryZeroRFDipTransfer(t *testing.T) {
 	s, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
 	slowPrimary := s.Primary
 	fastFollower := s.Replicas[1]
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         slowPrimary,
+		ProposerNodeID: slowPrimary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           s.Term,
+	})
+	require.NoError(t, err)
+	s, _ = coord.Table().Shard(s.ShardID)
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock:                  clk,
 		SlowPrimaryThresholdUS: 8000,
 		SlowPrimaryDuration:    5 * time.Second,
-		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
-			return nil
+		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+			sr, _ := coord.Table().Shard(shardID)
+			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
 		},
 	})
 
+	pBoot := coord.Table().Nodes[slowPrimary].BootID
+	fBoot := coord.Table().Nodes[fastFollower].BootID
 	reportBoth := func(primaryUS, followerUS uint64) {
 		_, err := coord.Report(ctx, cluster.NodeReport{
 			NodeID: slowPrimary,
-			BootID: "boot-p",
+			BootID: pBoot,
 			Shards: map[uint32]cluster.ShardReport{
 				s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: primaryUS, DiskReadP99US: 500},
 			},
@@ -570,7 +700,7 @@ func TestSlowPrimaryZeroRFDipTransfer(t *testing.T) {
 		require.NoError(t, err)
 		_, err = coord.Report(ctx, cluster.NodeReport{
 			NodeID: fastFollower,
-			BootID: "boot-f",
+			BootID: fBoot,
 			Shards: map[uint32]cluster.ShardReport{
 				s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: followerUS, DiskReadP99US: 500},
 			},
@@ -620,6 +750,18 @@ func TestPlannedRFPlusOneDrainNeverDipsBelowRF(t *testing.T) {
 	s, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
 	drainingPrimary := s.Primary
 	keptFollower := s.Replicas[1]
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         drainingPrimary,
+		ProposerNodeID: drainingPrimary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           s.Term,
+	})
+	require.NoError(t, err)
+	s, _ = coord.Table().Shard(s.ShardID)
 	var replacement string
 	for _, n := range coord.Table().LiveNodes() {
 		if n.ID != drainingPrimary && n.ID != keptFollower {
@@ -647,8 +789,21 @@ func TestPlannedRFPlusOneDrainNeverDipsBelowRF(t *testing.T) {
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock: clk,
-		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
-			return nil
+		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+			sr, _ := coord.Table().Shard(shardID)
+			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
+		},
+		PrimaryShrinkFunc: func(pctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:           cluster.CmdShrinkInSync,
+				ShardID:        shardID,
+				ExpectedEpoch:  expectedEpoch,
+				ExpectedTerm:   expectedTerm,
+				ProposerNodeID: primaryNodeID,
+				ProposerBootID: coord.Table().Nodes[primaryNodeID].BootID,
+				NodeID:         targetNodeID,
+			})
+			return pErr
 		},
 	})
 
@@ -668,10 +823,14 @@ func TestPlannedRFPlusOneDrainNeverDipsBelowRF(t *testing.T) {
 
 	// Replacement finishes catch-up and joins InSync -> len(InSync) == 3.
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdExpandInSync,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: s.Epoch,
-		NodeID:        replacement,
+		Type:            cluster.CmdExpandInSync,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		ProposerNodeID:  s.Primary,
+		ProposerBootID:  s.PrimaryBootID,
+		CandidateBootID: coord.Table().Nodes[replacement].BootID,
+		NodeID:          replacement,
 	})
 	require.NoError(t, err)
 	s, _ = coord.Table().Shard(s.ShardID)
@@ -732,20 +891,27 @@ func TestNonISRReplicaBlockedFromElectionWhenSoleInSyncPrimaryCrashes(t *testing
 
 	// Confirm Term 1 barrier so MinCommittedTerm == Term == 1.
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:    cluster.CmdConfirmTermBarrier,
-		ShardID: s.ShardID,
-		NodeID:  primary,
-		Term:    1,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         primary,
+		ProposerNodeID: primary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           1,
 	})
 	require.NoError(t, err)
 	s, _ = coord.Table().Shard(s.ShardID)
 
 	// Shrink follower out of InSync during Term 1; primary now operates at RF=1.
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: s.Epoch,
-		NodeID:        shrunkFollower,
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		ProposerNodeID: s.Primary,
+		ProposerBootID: s.PrimaryBootID,
+		NodeID:         shrunkFollower,
 	})
 	require.NoError(t, err)
 
@@ -764,8 +930,9 @@ func TestNonISRReplicaBlockedFromElectionWhenSoleInSyncPrimaryCrashes(t *testing
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock: clk,
-		TransferPrepareFunc: func(context.Context, string, uint32, uint64) error {
-			return nil
+		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+			sr, _ := coord.Table().Shard(shardID)
+			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
 		},
 	})
 	require.NoError(t, ctrl.Step(ctx))
@@ -775,22 +942,46 @@ func TestNonISRReplicaBlockedFromElectionWhenSoleInSyncPrimaryCrashes(t *testing
 	require.Equal(t, uint64(1), after.Term)
 }
 
-func TestBeginPromotionLeaseTOCTOUAndReportMonotonicity(t *testing.T) {
+func TestTableGatedLeaseRenewalAndReportMonotonicity(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock()
 	coord := cluster.NewMemCoordinator(clk)
 	defer func() { _ = coord.Close() }()
 
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "boot-1"},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "boot-2"},
+		},
+		RF:           2,
+		NumRunShards: 4,
+	})
+	require.NoError(t, err)
+
+	// Pick two shards owned by n1.
+	var owned []uint32
+	for _, sid := range tbl.RunShardIDs {
+		if sr, _ := tbl.Shard(sid); sr.Primary == "n1" {
+			owned = append(owned, sid)
+		}
+	}
+	require.GreaterOrEqual(t, len(owned), 2)
+	s1, s2 := owned[0], owned[1]
+
 	lb := coord.LeaseBook()
 
 	// Out-of-order report monotonicity: older SentMono with same BootID is ignored.
-	_, err := coord.Report(ctx, cluster.NodeReport{
+	r1, err := coord.Report(ctx, cluster.NodeReport{
 		NodeID:   "n1",
 		BootID:   "boot-1",
 		SentMono: 20 * time.Second,
-		Shards:   map[uint32]cluster.ShardReport{1: {ShardID: 1, DurableLSN: 200}},
+		Shards:   map[uint32]cluster.ShardReport{s1: {ShardID: s1, DurableLSN: 200}},
 	})
 	require.NoError(t, err)
+	require.Equal(t, cluster.DefaultLeaseTTL, r1.LeaseTTL)
+	require.Equal(t, uint64(1), r1.GrantedShards[s1])
+	require.Equal(t, uint64(1), r1.GrantedShards[s2])
 	granted1, ok := lb.GrantedUntil("n1")
 	require.True(t, ok)
 
@@ -799,37 +990,35 @@ func TestBeginPromotionLeaseTOCTOUAndReportMonotonicity(t *testing.T) {
 		NodeID:   "n1",
 		BootID:   "boot-1",
 		SentMono: 10 * time.Second, // older than 20s!
-		Shards:   map[uint32]cluster.ShardReport{1: {ShardID: 1, DurableLSN: 100}},
+		Shards:   map[uint32]cluster.ShardReport{s1: {ShardID: s1, DurableLSN: 100}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, time.Duration(0), staleReply.LeaseTTL, "stale out-of-order report must not grant a lease renewal")
+	require.Empty(t, staleReply.GrantedShards)
 	grantedAfterStale, _ := lb.GrantedUntil("n1")
 	require.Equal(t, granted1, grantedAfterStale, "stale report must not extend or shrink grantedUntil")
-	require.Equal(t, uint64(200), lb.LatestReports()["n1"].Report.Shards[1].DurableLSN, "stale report must not overwrite newer telemetry")
+	require.Equal(t, uint64(200), lb.LatestReports()["n1"].Report.Shards[s1].DurableLSN, "stale report must not overwrite newer telemetry")
 
-	// Advance past n1's lease expiry and acquire BeginPromotion.
-	clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + time.Millisecond)
-	require.True(t, lb.BeginPromotion("n1", clk.MonoNow(), false))
+	// Elect n2 as primary for s1 only; s2 remains owned by n1.
+	sr1, _ := coord.Table().Shard(s1)
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdElectPrimary,
+		ShardID:       s1,
+		ExpectedEpoch: sr1.Epoch,
+		NodeID:        "n2",
+		CandidateTerm: 1,
+	})
+	require.NoError(t, err)
 
-	// A concurrent heartbeat from n1 while promotion is in-flight must NOT
-	// extend n1's grantedUntil and must receive LeaseTTL == 0.
-	duringReply, err := coord.Report(ctx, cluster.NodeReport{
+	// Immediately on next Report from n1, s1 MUST NOT be granted, while healthy s2 IS still granted!
+	afterElect, err := coord.Report(ctx, cluster.NodeReport{
 		NodeID:   "n1",
 		BootID:   "boot-1",
 		SentMono: 25 * time.Second,
 	})
 	require.NoError(t, err)
-	require.Equal(t, time.Duration(0), duringReply.LeaseTTL, "report during active promotion must not grant lease renewal")
-	grantedDuring, _ := lb.GrantedUntil("n1")
-	require.Equal(t, granted1, grantedDuring, "grantedUntil must not extend while promotion is active")
-
-	// After EndPromotion, subsequent heartbeats resume normal lease renewals.
-	lb.EndPromotion("n1")
-	afterReply, err := coord.Report(ctx, cluster.NodeReport{
-		NodeID:   "n1",
-		BootID:   "boot-1",
-		SentMono: 26 * time.Second,
-	})
-	require.NoError(t, err)
-	require.Equal(t, cluster.DefaultLeaseTTL, afterReply.LeaseTTL)
+	require.Equal(t, cluster.DefaultLeaseTTL, afterElect.LeaseTTL)
+	_, hasS1 := afterElect.GrantedShards[s1]
+	require.False(t, hasS1, "deposed shard s1 must immediately stop receiving lease renewals")
+	require.Equal(t, uint64(1), afterElect.GrantedShards[s2], "other healthy shard s2 on n1 must continue receiving lease renewals")
 }

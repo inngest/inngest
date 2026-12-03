@@ -2,6 +2,7 @@ package cluster_test
 
 import (
 	"bytes"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -191,34 +192,53 @@ func TestCodecRoundTrips(t *testing.T) {
 	rec := makeTestWALRec(7, 2, 42, 12345, []byte("payload-bytes"))
 
 	batchIn := cluster.ReplBatchMsg{
-		ShardID:        7,
-		Epoch:          3,
-		Term:           2,
-		PrevLSN:        41,
-		PrevPrefixHash: 12345,
-		Records:        []wal.Record{rec},
+		ShardID:            7,
+		Epoch:              3,
+		Term:               2,
+		PrevLSN:            41,
+		PrevPrefixHash:     12345,
+		LeaderCommittedLSN: 40,
+		TruncateToLSN:      38,
+		TruncateToTerm:     1,
+		TruncateToHash:     98765,
+		Records:            []wal.Record{rec},
 	}
 	batchOut, err := cluster.DecodeReplBatch(cluster.EncodeReplBatch(batchIn))
 	if err != nil {
 		t.Fatalf("DecodeReplBatch: %v", err)
 	}
-	if batchOut.ShardID != 7 || len(batchOut.Records) != 1 || batchOut.Records[0].LSN != 42 || !bytes.Equal(batchOut.Records[0].Payload, rec.Payload) {
-		t.Fatalf("ReplBatch mismatch: %+v", batchOut)
+	if !reflect.DeepEqual(batchOut, batchIn) {
+		t.Fatalf("ReplBatch mismatch: got %+v, want %+v", batchOut, batchIn)
 	}
 
 	ackIn := cluster.ReplAckMsg{
-		ShardID: 7, Epoch: 3, Term: 2, OK: true, NeedCatchup: false,
-		LastTerm: 2, DurableLSN: 42, AppliedLSN: 42, PrefixHash: rec.PrefixHash, ApplyLatencyUS: 150,
+		ShardID: 7, Epoch: 3, Term: 2, OK: false, NeedCatchup: false, NeedTruncate: true,
+		LastTerm: 2, DurableLSN: 42, AppliedLSN: 40, PrefixHash: rec.PrefixHash, ApplyLatencyUS: 150,
+		BootID: "boot-7",
+		Anchors: []cluster.LogAnchor{
+			{LSN: 42, Term: 2, PrefixHash: rec.PrefixHash},
+			{LSN: 41, Term: 1, PrefixHash: 12345},
+		},
 	}
 	ackOut, err := cluster.DecodeReplAck(cluster.EncodeReplAck(ackIn))
-	if err != nil || ackOut != ackIn {
+	if err != nil || !reflect.DeepEqual(ackOut, ackIn) {
 		t.Fatalf("ReplAck mismatch: out=%+v err=%v", ackOut, err)
 	}
 
-	fenceIn := cluster.FenceReqMsg{ShardID: 7, Epoch: 3, Term: 2, SenderNodeID: "coord-1"}
-	fenceOut, err := cluster.DecodeFenceReq(cluster.EncodeFenceReq(fenceIn))
-	if err != nil || fenceOut != fenceIn {
-		t.Fatalf("FenceReq mismatch: out=%+v err=%v", fenceOut, err)
+	repReplyIn := cluster.ReportReply{
+		TableVersion:    12,
+		RaftLeaderNowMS: 1_700_000_000_000,
+		LeaseTTL:        cluster.DefaultLeaseTTL,
+		LeaderID:        "coord-1",
+		GrantedShards:   map[uint32]uint64{1: 3, 7: 2},
+	}
+	repBytes, err := cluster.EncodeReportResp(repReplyIn, nil)
+	if err != nil {
+		t.Fatalf("EncodeReportResp: %v", err)
+	}
+	repReplyOut, err := cluster.DecodeReportResp(repBytes)
+	if err != nil || repReplyOut.TableVersion != 12 || repReplyOut.LeaseTTL != cluster.DefaultLeaseTTL || repReplyOut.GrantedShards[1] != 3 || repReplyOut.GrantedShards[7] != 2 {
+		t.Fatalf("ReportResp mismatch: out=%+v err=%v", repReplyOut, err)
 	}
 
 	startIn := cluster.CatchupStartRespMsg{

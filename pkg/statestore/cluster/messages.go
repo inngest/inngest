@@ -13,11 +13,10 @@ import (
 // control RPCs.
 const (
 	// Replication & Catchup (1..31).
-	MsgReplBatch             uint8 = 1
-	MsgReplAck               uint8 = 2
-	MsgFenceReq              uint8 = 3
-	MsgFenceResp             uint8 = 4
-	MsgCatchupStartReq       uint8 = 5
+	MsgReplBatch uint8 = 1
+	MsgReplAck   uint8 = 2
+	// Wire IDs 3 and 4 are reserved.
+	MsgCatchupStartReq uint8 = 5
 	MsgCatchupStartResp      uint8 = 6
 	MsgCatchupLiveBatch      uint8 = 7
 	MsgCatchupLiveAck        uint8 = 8
@@ -31,6 +30,8 @@ const (
 	MsgTransferPrepareResp   uint8 = 16
 	MsgIdemTombstoneReq      uint8 = 17
 	MsgIdemTombstoneResp     uint8 = 18
+	MsgPrimaryShrinkReq      uint8 = 19
+	MsgPrimaryShrinkResp     uint8 = 20
 
 	// State Store Client RPCs (32..63).
 	MsgCreateRun          uint8 = 32
@@ -67,11 +68,12 @@ const (
 	MsgWatchTableResp uint8 = 71
 
 	// Admin RPCs (96..127).
-	MsgAdminSetWALDelay     uint8 = 96
-	MsgAdminAddEpoch        uint8 = 97
-	MsgAdminTransferPrimary uint8 = 98
-	MsgAdminMoveShard       uint8 = 99
-	MsgAdminDrainNode       uint8 = 100
+	MsgAdminAddEpoch          uint8 = 97
+	MsgAdminTransferPrimary   uint8 = 98
+	MsgAdminMoveShard         uint8 = 99
+	MsgAdminDrainNode         uint8 = 100
+	MsgAdminForceRemoveMember uint8 = 101
+	MsgAdminForceElect        uint8 = 102
 )
 
 const (
@@ -158,49 +160,48 @@ func (e *WrongShardError) Unwrap() error {
 	return ErrWrongShard
 }
 
-// ReplBatchMsg carries a contiguous batch of WAL records replicated from a
-// primary to a follower.
-type ReplBatchMsg struct {
-	ShardID        uint32
-	Epoch          uint64
-	Term           uint64
-	PrevLSN        uint64
-	PrevPrefixHash uint64
-	Records        []wal.Record
+// LogAnchor identifies one durable WAL position (LSN, Term, PrefixHash) used
+// during in-band follower suffix truncation to locate the highest common
+// ancestor with a new primary.
+type LogAnchor struct {
+	LSN        uint64
+	Term       uint64
+	PrefixHash uint64
 }
 
-// ReplAckMsg acknowledges a ReplBatchMsg or reports a term/LSN/hash mismatch.
+// ReplBatchMsg carries a contiguous batch of WAL records replicated from a
+// primary to a follower, piggybacking the leader's committed LSN watermark and
+// optional in-band suffix truncation target.
+type ReplBatchMsg struct {
+	ShardID            uint32
+	Epoch              uint64
+	Term               uint64
+	PrevLSN            uint64
+	PrevPrefixHash     uint64
+	LeaderCommittedLSN uint64
+	TruncateToLSN      uint64
+	TruncateToTerm     uint64
+	TruncateToHash     uint64
+	Records            []wal.Record
+}
+
+// ReplAckMsg acknowledges a ReplBatchMsg or reports a term/LSN/hash mismatch
+// (including recent durable anchors for in-band suffix truncation).
 type ReplAckMsg struct {
 	ShardID        uint32
 	Epoch          uint64
 	Term           uint64
 	OK             bool
 	NeedCatchup    bool
+	NeedTruncate   bool
 	LastTerm       uint64
 	DurableLSN     uint64
 	AppliedLSN     uint64
 	PrefixHash     uint64
 	ApplyLatencyUS uint64
 	ErrMsg         string
-}
-
-// FenceReqMsg instructs a replica to immediately stop serving writes/reads for
-// ShardID and flush its local WAL.
-type FenceReqMsg struct {
-	ShardID      uint32
-	Epoch        uint64
-	Term         uint64
-	SenderNodeID string
-}
-
-// FenceRespMsg reports the durable WAL boundary captured after fencing.
-type FenceRespMsg struct {
-	ShardID    uint32
-	OK         bool
-	Term       uint64
-	LastLSN    uint64
-	PrefixHash uint64
-	ErrMsg     string
+	BootID         string
+	Anchors        []LogAnchor
 }
 
 // CatchupBlockInfo describes one pinned cold block file in a catchup snapshot.
@@ -301,11 +302,12 @@ type CatchupChunkRespMsg struct {
 // primary unpins its snapshot and (on success) starts expanding-follower
 // replication from AppliedLSN+1.
 type CatchupDoneReqMsg struct {
-	ShardID    uint32
-	SessionID  uint64
-	FollowerID string
-	AppliedLSN uint64
-	Abort      bool
+	ShardID        uint32
+	SessionID      uint64
+	FollowerID     string
+	FollowerBootID string
+	AppliedLSN     uint64
+	Abort          bool
 }
 
 // CatchupDoneRespMsg acknowledges CatchupDoneReqMsg.
@@ -317,23 +319,44 @@ type CatchupDoneRespMsg struct {
 }
 
 // TransferPrepareReqMsg instructs a primary to self-fence and flush all
-// in-flight writes to in-sync followers prior to a planned leadership transfer.
+// in-flight writes to in-sync followers prior to a planned leadership transfer,
+// or (when Abort is true) to unwind a prepared transfer after a deterministic
+// pre-commit rejection of CmdTransferPrimary.
 type TransferPrepareReqMsg struct {
 	ShardID      uint32
 	Epoch        uint64
 	ExpectedTerm uint64
 	TargetNodeID string
+	Abort        bool
 }
 
-// TransferPrepareRespMsg reports the exact committed LSN reached by the old
-// primary after self-fencing.
+// TransferPrepareRespMsg reports the exact committed LSN and primary process
+// identity reached by the old primary after self-fencing.
 type TransferPrepareRespMsg struct {
 	ShardID      uint32
 	OK           bool
 	Term         uint64
+	Epoch        uint64
+	BootID       string
 	CommittedLSN uint64
 	PrefixHash   uint64
 	ErrMsg       string
+}
+
+// PrimaryShrinkReqMsg asks the live shard primary to propose CmdShrinkInSync
+// for TargetNodeID during a planned RF+1 replica move.
+type PrimaryShrinkReqMsg struct {
+	ShardID       uint32
+	ExpectedTerm  uint64
+	ExpectedEpoch uint64
+	TargetNodeID  string
+}
+
+// PrimaryShrinkRespMsg acknowledges a PrimaryShrinkReqMsg.
+type PrimaryShrinkRespMsg struct {
+	ShardID uint32
+	OK      bool
+	Err     WireError
 }
 
 // IdemTombstoneReqMsg propagates an idempotency tombstone from a run shard to
@@ -361,11 +384,6 @@ type ClientRPCEnvelope struct {
 	Payload      []byte
 }
 
-// AdminSetWALDelayReq carries a live WAL group-commit delay update.
-type AdminSetWALDelayReq struct {
-	DelayNS int64
-}
-
 // AdminTransferPrimaryReq requests a planned primary transfer for a shard.
 type AdminTransferPrimaryReq struct {
 	ShardID  uint32
@@ -383,4 +401,21 @@ type AdminMoveShardReq struct {
 type AdminDrainNodeReq struct {
 	NodeID string
 	Drain  bool
+}
+
+// AdminForceRemoveMemberReq requests an operator-forced removal of NodeID from
+// ShardID's InSync set without live primary participation.
+type AdminForceRemoveMemberReq struct {
+	ShardID uint32
+	NodeID  string
+}
+
+// AdminForceElectReq requests an operator-forced primary election of a
+// non-removed replica with InSync reset to [CandidateNodeID]. Unless
+// AllowDataLoss is true, CandidateNodeID must belong to InSync or
+// PreBarrierInSync.
+type AdminForceElectReq struct {
+	ShardID         uint32
+	CandidateNodeID string
+	AllowDataLoss   bool
 }

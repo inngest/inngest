@@ -181,7 +181,6 @@ type gateClusterOpts struct {
 	rf              int
 	numRunShards    int
 	numIdemShards   int
-	walDelay        time.Duration
 	walSegmentBytes int64
 	disableLZ4WAL   bool
 	commitLevel     cluster.CommitLevel
@@ -242,7 +241,15 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 
 	clk := sim.NewSimClock(time.UnixMilli(opts.baseMS).UTC())
 	mt := cluster.NewMemTransport(clk)
-	coord := cluster.NewMemCoordinator(clk)
+	var coord *cluster.MemCoordinator
+	if opts.prodTopology {
+		coord = cluster.NewMemCoordinatorWithConfig(cluster.MemCoordinatorConfig{
+			Clock:      clk,
+			LeaderAddr: "coord-leader:9000",
+		})
+	} else {
+		coord = cluster.NewMemCoordinator(clk)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -267,11 +274,11 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 		cc = *opts.controllerCfg
 	}
 	cc.Clock = clk
-	if cc.FenceFunc == nil {
-		cc.FenceFunc = gc.sendFence
-	}
 	if cc.TransferPrepareFunc == nil {
 		cc.TransferPrepareFunc = gc.sendTransferPrepare
+	}
+	if cc.PrimaryShrinkFunc == nil {
+		cc.PrimaryShrinkFunc = gc.sendPrimaryShrink
 	}
 	gc.ctrl = cluster.NewController(coord, cc)
 
@@ -307,12 +314,11 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 	}
 
 	if _, err := coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdInit,
-		Nodes:           initRows,
-		RF:              opts.rf,
-		WALDelayEnabled: opts.walDelay > 0,
-		NumRunShards:    opts.numRunShards,
-		NumIdemShards:   opts.numIdemShards,
+		Type:          cluster.CmdInit,
+		Nodes:         initRows,
+		RF:            opts.rf,
+		NumRunShards:  opts.numRunShards,
+		NumIdemShards: opts.numIdemShards,
 	}); err != nil {
 		gc.close()
 		t.Fatalf("CmdInit: %v", err)
@@ -371,16 +377,16 @@ func (gc *gateCluster) pickLiveControlNode(excludeID string) *cluster.Node {
 	return nil
 }
 
-func (gc *gateCluster) sendFence(ctx context.Context, nodeID string, shardID uint32, term uint64) error {
-	if sender := gc.pickLiveControlNode(nodeID); sender != nil {
-		return sender.SendFence(ctx, nodeID, shardID, term)
-	}
-	return cluster.ErrPeerUnavailable
-}
-
-func (gc *gateCluster) sendTransferPrepare(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) error {
+func (gc *gateCluster) sendTransferPrepare(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
 	if sender := gc.pickLiveControlNode(nodeID); sender != nil {
 		return sender.SendTransferPrepare(ctx, nodeID, shardID, expectedTerm)
+	}
+	return cluster.TransferPrepareResult{}, cluster.ErrPeerUnavailable
+}
+
+func (gc *gateCluster) sendPrimaryShrink(ctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
+	if sender := gc.pickLiveControlNode(""); sender != nil {
+		return sender.SendPrimaryShrink(ctx, primaryNodeID, shardID, targetNodeID, expectedTerm, expectedEpoch)
 	}
 	return cluster.ErrPeerUnavailable
 }
@@ -451,11 +457,11 @@ func (gc *gateCluster) ctrlForNode(nodeID string) *cluster.Controller {
 		cc = *gc.opts.controllerCfg
 	}
 	cc.Clock = gc.clk
-	if cc.FenceFunc == nil {
-		cc.FenceFunc = gc.sendFence
-	}
 	if cc.TransferPrepareFunc == nil {
 		cc.TransferPrepareFunc = gc.sendTransferPrepare
+	}
+	if cc.PrimaryShrinkFunc == nil {
+		cc.PrimaryShrinkFunc = gc.sendPrimaryShrink
 	}
 	return cluster.NewController(gc.coordForNode(nodeID), cc)
 }
@@ -474,7 +480,6 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		Coordinator:     gc.coordForNode(nodeID),
 		Controller:      gc.ctrlForNode(nodeID),
 		Transport:       gc.mt.Client(spec.Addr),
-		WALDelay:        gc.opts.walDelay,
 		WALSegmentBytes: gc.opts.walSegmentBytes,
 		DisableLZ4WAL:   gc.opts.disableLZ4WAL,
 		CommitLevel:     gc.opts.commitLevel,
@@ -899,7 +904,6 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 			rf:            2,
 			numRunShards:  1,
 			numIdemShards: 0,
-			walDelay:      0,
 		})
 		ctx := context.Background()
 
@@ -1000,7 +1004,8 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 
 		// Node A must be elected at Term 3 and confirm its term barrier.
 		waitUntil(t, 5*time.Second, "node-A elected at Term 3 and open", func() bool {
-			gc.clk.Advance(5 * time.Millisecond)
+			gc.clk.Advance(25 * time.Millisecond)
+			_, _ = nodeA2.SendReport(ctx)
 			sr, _ := gc.coord.Table().Shard(1)
 			rep := nodeA2.Replica(1)
 			return sr.Primary == "node-A" && sr.Term >= 3 && sr.MinCommittedTerm >= 3 && rep != nil && rep.IsOpen()
@@ -1059,7 +1064,8 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 
 		// Wait until Node B flushes RecTermBarrier(Term=2) and advances MinCommittedTerm = 2.
 		waitUntil(t, 5*time.Second, "node-B confirms Term 2 barrier", func() bool {
-			gc.clk.Advance(5 * time.Millisecond)
+			gc.clk.Advance(25 * time.Millisecond)
+			_, _ = gc.nodes["node-B"].SendReport(ctx)
 			sr, _ := gc.coord.Table().Shard(1)
 			rep := gc.nodes["node-B"].Replica(1)
 			return sr.Primary == "node-B" && sr.Term == 2 && sr.MinCommittedTerm == 2 && rep != nil && rep.IsOpen()
@@ -1137,7 +1143,8 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 		}
 
 		waitUntil(t, 5*time.Second, "node-B elected authoritatively and open", func() bool {
-			gc.clk.Advance(5 * time.Millisecond)
+			gc.clk.Advance(25 * time.Millisecond)
+			_, _ = nodeB2.SendReport(ctx)
 			sr, _ := gc.coord.Table().Shard(1)
 			repB := nodeB2.Replica(1)
 			return sr.Primary == "node-B" && sr.Term >= 2 && sr.MinCommittedTerm >= 2 && repB != nil && repB.IsOpen()
@@ -1175,15 +1182,11 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 	})
 }
 
-// TestGateRF2AutoSyncWALDrainAndLiveWALDelay verifies that when a 2-node RF=2
-// cluster with T_wal=5s loses a node across 20 run shards:
-//  1. Live SetWALDelay(5s -> 0s) on healthy shards makes subsequent writes durable
-//     immediately without waiting 5s.
-//  2. Shrinking the dead node out of InSync flips every degraded shard on the
-//     surviving node to AutoSync immediately, makes new writes immediately durable
-//     on WAL without waiting 5s, and drains previously buffered hot runs cleanly
-//     under the node-wide DrainLimiter rate cap (2 MiB/s).
-func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
+// TestGateRF2DegradedRF1ImmediateDurability verifies that when a 2-node RF=2
+// cluster loses a node across 20 run shards, all shards fail over cleanly to
+// RF=1 on the surviving node, all pre- and post-failover writes are immediately
+// durable on disk, and zero acknowledged runs are lost.
+func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 	const (
 		baseMS    = int64(1_750_000_000_000)
 		numShards = 20
@@ -1197,7 +1200,6 @@ func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
 		rf:            2,
 		numRunShards:  numShards,
 		numIdemShards: 0,
-		walDelay:      5 * time.Second,
 		engineOpts: []engine.Option{
 			engine.WithArenaBytes(32 << 20),
 			engine.WithMaxOverflowBytes(32 << 20),
@@ -1206,33 +1208,7 @@ func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
 		},
 	})
 	ctx := context.Background()
-
-	// Cap Node A's shared DrainLimiter at 2 MiB/s so multi-shard drain pacing is
-	// observable via SimClock.
 	nodeA := gc.nodes["node-A"]
-	nodeA.WALCoordinator().SetDrainRate(2 << 20)
-
-	// Confirm all 20 shards start healthy at RF=2 with AutoSync disabled.
-	if got := nodeA.WALCoordinator().AutoSyncCount(); got != 0 {
-		t.Fatalf("expected AutoSyncCount=0 on healthy RF=2 cluster, got %d", got)
-	}
-	for sid := uint32(1); sid <= numShards; sid++ {
-		if nodeA.WALCoordinator().IsAutoSync(sid) {
-			t.Fatalf("shard %d unexpectedly in AutoSync while RF=2", sid)
-		}
-	}
-
-	// Pick a shard owned by node-A for verifying live SetWALDelay(5s -> 0s).
-	var nodeAPrimaryShard uint32
-	for sid := uint32(1); sid <= numShards; sid++ {
-		if sr, ok := gc.coord.Table().Shard(sid); ok && sr.Primary == "node-A" {
-			nodeAPrimaryShard = sid
-			break
-		}
-	}
-	if nodeAPrimaryShard == 0 {
-		t.Fatalf("expected node-A to own at least one primary shard")
-	}
 
 	// Helper to generate a RunID that deterministically hashes to targetShard.
 	var idSeq uint64 = 1
@@ -1248,75 +1224,25 @@ func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
 		}
 	}
 
-	// 1. Live SetWALDelay(5s -> 0s) on healthy RF=2 shards:
-	// First verify that with T_wal=5s, a write stages ahead of DurableLSN.
-	probeDelayed := runIDForShard(nodeAPrimaryShard)
-	if _, err := gc.client.Create(ctx, gateCreateState(probeDelayed, "", 1024)); err != nil {
-		t.Fatalf("Create delayed probe: %v", err)
-	}
-	_, durDelayed, stagedDelayed, _ := nodeA.Engine(nodeAPrimaryShard).WALState()
-	if stagedDelayed <= durDelayed {
-		t.Fatalf("expected StagedLSN (%d) > DurableLSN (%d) under T_wal=5s RF=2", stagedDelayed, durDelayed)
-	}
-
-	// Flip WALDelay live from 5s -> 0s on node-A via admin RPC.
-	if err := gc.client.SetWALDelay(ctx, "node-A", 0); err != nil {
-		t.Fatalf("SetWALDelay(5s -> 0s): %v", err)
-	}
-	if got := nodeA.WALCoordinator().WAL().WALDelay(); got != 0 {
-		t.Fatalf("node-A WALDelay = %v, want 0", got)
-	}
-	probeImmediate := runIDForShard(nodeAPrimaryShard)
-	if _, err := gc.client.Create(ctx, gateCreateState(probeImmediate, "", 1024)); err != nil {
-		t.Fatalf("Create immediate probe after SetWALDelay(0): %v", err)
-	}
-	_, durImm, stagedImm, _ := nodeA.Engine(nodeAPrimaryShard).WALState()
-	if durImm < stagedImm || stagedImm <= stagedDelayed {
-		t.Fatalf("expected immediate WAL durability after SetWALDelay(0): durable=%d staged=%d prevStaged=%d", durImm, stagedImm, stagedDelayed)
-	}
-
-	// Restore T_wal=5s on node-A before seeding buffered hot runs across all 20 shards.
-	if err := gc.client.SetWALDelay(ctx, "node-A", 5*time.Second); err != nil {
-		t.Fatalf("SetWALDelay(5s): %v", err)
-	}
-
-	// 2. Seed buffered hot runs across ALL 20 shards while RF=2.
-	// Place >64 runs (~72 KiB each, >4.8 MiB total) on nodeAPrimaryShard so the
-	// DrainLimiter (4 MiB burst + 2 MiB/s refill) must pace the second flush batch
-	// on SimClock, plus 2 hot runs on each of the other 19 shards.
-	seededRuns := make([]statev2.ID, 0, 120)
-	for range 68 {
-		id := runIDForShard(nodeAPrimaryShard)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, "", 72<<10)); err != nil {
-			t.Fatalf("seed Create on shard %d: %v", nodeAPrimaryShard, err)
-		}
-		seededRuns = append(seededRuns, id)
-	}
+	// 1. Seed durable runs across ALL 20 shards while RF=2.
+	seededRuns := make([]statev2.ID, 0, numShards*2)
 	for sid := uint32(1); sid <= numShards; sid++ {
-		if sid == nodeAPrimaryShard {
-			continue
-		}
 		for range 2 {
 			id := runIDForShard(sid)
-			if _, err := gc.client.Create(ctx, gateCreateState(id, "", 16<<10)); err != nil {
+			if _, err := gc.client.Create(ctx, gateCreateState(id, "", 4<<10)); err != nil {
 				t.Fatalf("seed Create on shard %d: %v", sid, err)
 			}
 			seededRuns = append(seededRuns, id)
 		}
-	}
-
-	// Verify all 20 shards still have AutoSync == false and hot runs buffered in DRAM.
-	for sid := uint32(1); sid <= numShards; sid++ {
-		if nodeA.WALCoordinator().IsAutoSync(sid) {
-			t.Fatalf("shard %d flipped AutoSync prematurely while RF=2", sid)
-		}
-		if rs := nodeA.Engine(sid).ResourceStats(); rs.AllocatedHotChunks == 0 {
-			t.Fatalf("expected hot runs buffered in DRAM on shard %d before failure", sid)
+		_, durLSN, stagedLSN, _ := nodeA.Engine(sid).WALState()
+		if durLSN < stagedLSN || durLSN == 0 {
+			t.Fatalf("shard %d under RF=2 not immediately durable: durable=%d staged=%d", sid, durLSN, stagedLSN)
 		}
 	}
 
-	// 3. Kill Node B -> Controller shrinks Node B out of InSync on all 20 shards
-	// and promotes Node A on Node B's 10 shards (all 20 shards become len(InSync)==1).
+	// 2. Kill Node B -> Controller promotes Node A on Node B's shards (atomically
+	// pruning dead Node B via NewInSync=[node-A]). Shards already owned by Node A
+	// shrink dead Node B on their first primary write via primary AckTimeout.
 	gc.crashNode("node-B", sim.PowerLossDropAll)
 
 	for range 8 {
@@ -1329,30 +1255,23 @@ func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
 		t.Fatalf("Controller.Step after node-B crash: %v", err)
 	}
 
-	// Wait until all 20 shards have Primary == node-A, len(InSync) == 1, and
-	// AutoSync == true immediately on Node A's NodeWALCoordinator.
-	waitUntil(t, 5*time.Second, "all 20 shards degraded to RF=1 AutoSync on node-A", func() bool {
-		gc.clk.Advance(5 * time.Millisecond)
+	waitUntil(t, 5*time.Second, "all 20 shards primary and open on node-A", func() bool {
+		gc.clk.Advance(25 * time.Millisecond)
+		_, _ = nodeA.SendReport(ctx)
 		tbl := gc.coord.Table()
 		for sid := uint32(1); sid <= numShards; sid++ {
 			sr, ok := tbl.Shard(sid)
-			if !ok || sr.Primary != "node-A" || len(sr.InSync) != 1 || sr.MinCommittedTerm < sr.Term {
+			if !ok || sr.Primary != "node-A" || sr.MinCommittedTerm < sr.Term {
 				return false
 			}
 			rep := nodeA.Replica(sid)
 			if rep == nil || !rep.IsOpen() {
 				return false
 			}
-			if !nodeA.WALCoordinator().IsAutoSync(sid) {
-				return false
-			}
 		}
 		return true
 	})
 
-	if got := nodeA.WALCoordinator().AutoSyncCount(); got != numShards {
-		t.Fatalf("AutoSyncCount = %d, want %d", got, numShards)
-	}
 	if _, err := nodeA.SendReport(ctx); err != nil {
 		t.Fatalf("node-A SendReport post-failover: %v", err)
 	}
@@ -1360,51 +1279,44 @@ func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
 		t.Fatalf("RefreshTable: %v", err)
 	}
 
-	// Verify that on degraded shards, new writes become durable IMMEDIATELY on WAL
-	// (DurableLSN >= writeLSN) WITHOUT advancing SimClock by T_wal=5s!
-	monoBeforeWrites := gc.clk.MonoNow()
+	// 3. Verify post-failover writes on all 20 shards shrink dead Node B via the
+	// live primary and commit with immediate WAL durability at RF=1.
 	postFailoverRuns := make([]statev2.ID, 0, numShards)
 	for sid := uint32(1); sid <= numShards; sid++ {
 		id := runIDForShard(sid)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, "", 512)); err != nil {
-			t.Fatalf("RF=1 Create on shard %d: %v", sid, err)
+		doneCh := make(chan error, 1)
+		go func() {
+			_, err := gc.client.Create(ctx, gateCreateState(id, "", 512))
+			doneCh <- err
+		}()
+		waitUntil(t, 5*time.Second, fmt.Sprintf("RF=1 Create on shard %d", sid), func() bool {
+			select {
+			case err := <-doneCh:
+				if err != nil {
+					t.Fatalf("RF=1 Create on shard %d: %v", sid, err)
+				}
+				return true
+			default:
+				gc.clk.Advance(25 * time.Millisecond)
+				_, _ = nodeA.SendReport(ctx)
+				return false
+			}
+		})
+		sr, _ := gc.coord.Table().Shard(sid)
+		if len(sr.InSync) != 1 || sr.InSync[0] != "node-A" {
+			t.Fatalf("shard %d InSync after RF=1 write = %v, want [node-A]", sid, sr.InSync)
 		}
 		_, durLSN, stagedLSN, _ := nodeA.Engine(sid).WALState()
 		if durLSN < stagedLSN || durLSN == 0 {
-			t.Fatalf("shard %d under RF=1 AutoSync did not flush immediately: durable=%d staged=%d", sid, durLSN, stagedLSN)
+			t.Fatalf("shard %d under RF=1 not immediately durable: durable=%d staged=%d", sid, durLSN, stagedLSN)
 		}
 		postFailoverRuns = append(postFailoverRuns, id)
 	}
-	if elapsed := gc.clk.MonoNow() - monoBeforeWrites; elapsed >= time.Second {
-		t.Fatalf("RF=1 AutoSync writes unexpectedly waited %v", elapsed)
-	}
 
-	// Advance SimClock so DrainLimiter (2 MiB/s) refills tokens and completes
-	// draining all buffered hot runs across all 20 shards into cold blocks.
-	drainStartMono := gc.clk.MonoNow()
-	waitUntil(t, 5*time.Second, "all 20 shards drain buffered hot runs via DrainLimiter", func() bool {
-		gc.clk.Advance(100 * time.Millisecond)
-		for sid := uint32(1); sid <= numShards; sid++ {
-			rs := nodeA.Engine(sid).ResourceStats()
-			if rs.AllocatedColdBlocks == 0 {
-				return false
-			}
-		}
-		// Ensure the multi-batch shard finished draining all 68 seeded hot runs
-		// (only the 1 post-failover run may remain hot).
-		rsLarge := nodeA.Engine(nodeAPrimaryShard).ResourceStats()
-		return rsLarge.AllocatedHotChunks <= 2
-	})
-	t.Logf("20-shard DrainLimiter (2 MiB/s) drain completed in virtual time %v", gc.clk.MonoNow()-drainStartMono)
-
-	// Renew lease after advancing clock during drain and verify every seeded and
-	// post-failover run remains readable.
-	if _, err := nodeA.SendReport(ctx); err != nil {
-		t.Fatalf("node-A final SendReport: %v", err)
-	}
+	// Verify every seeded and post-failover run remains readable.
 	for i, id := range append(seededRuns, postFailoverRuns...) {
 		if ok, err := gc.client.Exists(ctx, id); err != nil || !ok {
-			t.Fatalf("run #%d missing after AutoSync drain: (%v, %v)", i, ok, err)
+			t.Fatalf("run #%d missing after RF=1 failover: (%v, %v)", i, ok, err)
 		}
 	}
 }
@@ -1412,10 +1324,10 @@ func TestGateRF2AutoSyncWALDrainAndLiveWALDelay(t *testing.T) {
 // TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree hammers a replicated
 // shard with concurrent SaveStep, LoadSteps, LoadMetadata, and Delete goroutines
 // under engine.WithPoisonOnFree(true) while repeatedly triggering primary
-// deposition (HandleFence + RecoverFromDeposition + failover) under both
-// T_wal=0 (RebuildFromWAL) and T_wal=2s (discard + 3-phase catchup).
+// deposition (HandleFence + RecoverFromDeposition + failover) via both WAL
+// rebuild and full 3-phase catchup.
 func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
-	runCase := func(t *testing.T, walDelay time.Duration) {
+	runCase := func(t *testing.T, forceCatchup bool) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_750_000_000, 0).UTC())
 		coord := cluster.NewMemCoordinator(clk)
@@ -1429,7 +1341,6 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			w, err := wal.Open(walFS,
 				wal.WithClock(clk),
 				wal.WithPerShardLSN(true),
-				wal.WithWALDelay(walDelay),
 				wal.WithSegmentBytes(128<<10),
 			)
 			if err != nil {
@@ -1455,9 +1366,14 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				t.Fatalf("engine.New %s: %v", nodeID, err)
 			}
 			addr := nodeID + ":9000"
+			bootID := "b1"
+			if nodeID == "node-2" {
+				bootID = "b2"
+			}
 			rep, err := cluster.NewReplica(cluster.ReplicaConfig{
 				ShardID:           1,
 				NodeID:            nodeID,
+				BootID:            bootID,
 				SelfAddr:          addr,
 				Clock:             clk,
 				WALCoord:          walCoord,
@@ -1674,60 +1590,60 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			}
 			newP := nodes[newPID]
 
-			// Fence the active primary while worker goroutines are hammering it
-			// with concurrent SaveStep, LoadSteps, LoadMetadata, and Delete calls.
+			// Elect new primary with NewInSync=[newP] so it operates while
+			// oldP executes deposition recovery. Apply tblNext to oldP first to
+			// depose it atomically while worker goroutines hammer it.
 			sr, _ := coord.Table().Shard(1)
-			fenceResp := oldP.replica.HandleFence(cluster.FenceReqMsg{
-				ShardID: 1,
-				Term:    sr.Term + 1,
-			})
-			if !fenceResp.OK {
-				t.Fatalf("round %d HandleFence(%s): %s", round, oldP.id, fenceResp.ErrMsg)
-			}
-
-			// Elect new primary with ShrinkInSyncToPrimary so it immediately operates
-			// and accepts writes during oldP's deposition recovery.
-			sr, _ = coord.Table().Shard(1)
 			newTerm, _, _, _ := newP.eng.WALState()
 			tblNext, err := coord.Propose(ctx, cluster.Command{
-				Type:                  cluster.CmdElectPrimary,
-				ShardID:               1,
-				ExpectedEpoch:         sr.Epoch,
-				NodeID:                newP.id,
-				CandidateTerm:         newTerm,
-				ShrinkInSyncToPrimary: true,
+				Type:            cluster.CmdElectPrimary,
+				ShardID:         1,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    sr.Term,
+				NodeID:          newP.id,
+				CandidateBootID: coord.Table().Nodes[newP.id].BootID,
+				CandidateTerm:   newTerm,
+				NewInSync:       []string{newP.id},
 			})
 			if err != nil {
 				t.Fatalf("round %d CmdElectPrimary(%s): %v", round, newP.id, err)
 			}
+			if err := oldP.replica.ApplyTable(ctx, tblNext); err != nil {
+				t.Fatalf("round %d oldP ApplyTable: %v", round, err)
+			}
 			if err := newP.replica.ApplyTable(ctx, tblNext); err != nil {
 				t.Fatalf("round %d newP ApplyTable: %v", round, err)
 			}
-			grantLease(newP.replica, clk, 60*time.Second)
+			// Advance past the local LeaseTTL + MaxDrift wait and grant a lease so newP opens.
+			clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 10*time.Millisecond)
+			waitUntil(t, 5*time.Second, fmt.Sprintf("round %d newP %s open", round, newP.id), func() bool {
+				grantLease(newP.replica, clk, 60*time.Second)
+				return newP.replica.IsOpen()
+			})
 			curPrim.Store(newP)
 
 			// Let workers hammer the new primary concurrently while oldP executes
 			// RecoverFromDeposition!
 			time.Sleep(15 * time.Millisecond)
 
-			if walDelay == 0 {
-				if err := oldP.replica.RecoverFromDeposition(ctx, 0, "", nil); err != nil {
-					t.Fatalf("round %d RecoverFromDeposition(T_wal=0): %v", round, err)
+			if !forceCatchup {
+				if err := oldP.replica.RecoverFromDeposition(ctx, "", nil); err != nil {
+					t.Fatalf("round %d RecoverFromDeposition(RebuildFromWAL): %v", round, err)
 				}
 				if err := oldP.replica.ApplyTable(ctx, coord.Table()); err != nil {
 					t.Fatalf("round %d oldP ApplyTable: %v", round, err)
 				}
 				_, rebuiltLSN, _, _ := oldP.eng.WALState()
 				if rep := newP.replica.Replicator(); rep != nil {
-					rep.RegisterExpanding(oldP.id, rebuiltLSN+1)
+					rep.RegisterExpanding(oldP.id, coord.Table().Nodes[oldP.id].BootID, rebuiltLSN+1)
 				}
 			} else {
 				catchupFS := sim.NewSimFS(sim.NewRand(uint64(50_000 + round)))
-				if err := oldP.replica.RecoverFromDeposition(ctx, walDelay, newP.addr, catchupFS); err != nil {
-					t.Fatalf("round %d RecoverFromDeposition(T_wal=%v): %v", round, walDelay, err)
-				}
 				if err := oldP.replica.ApplyTable(ctx, coord.Table()); err != nil {
 					t.Fatalf("round %d oldP ApplyTable: %v", round, err)
+				}
+				if err := oldP.replica.RecoverFromDeposition(ctx, newP.addr, catchupFS); err != nil {
+					t.Fatalf("round %d RecoverFromDeposition(FullCatchup): %v", round, err)
 				}
 			}
 
@@ -1852,11 +1768,11 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 		}
 	}
 
-	t.Run("TWAL_0_RebuildFromWAL", func(t *testing.T) {
-		runCase(t, 0)
+	t.Run("RebuildFromWAL", func(t *testing.T) {
+		runCase(t, false)
 	})
-	t.Run("TWAL_2s_DiscardAndCatchup", func(t *testing.T) {
-		runCase(t, 2*time.Second)
+	t.Run("CatchupRejoin", func(t *testing.T) {
+		runCase(t, true)
 	})
 }
 
@@ -1882,7 +1798,6 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 		rf:              2,
 		numRunShards:    numShards,
 		numIdemShards:   0,
-		walDelay:        0,
 		walSegmentBytes: 64 << 10,
 		disableLZ4WAL:   true,
 		engineOpts: []engine.Option{
@@ -2096,7 +2011,6 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 		rf:            2,
 		numRunShards:  numShards,
 		numIdemShards: 0,
-		walDelay:      0,
 		controllerCfg: &cluster.ControllerConfig{
 			SlowFollowerThresholdUS:       8000, // 8 ms
 			SlowFollowerDuration:          3 * time.Second,
@@ -2346,7 +2260,6 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				rf:            2,
 				numRunShards:  4,
 				numIdemShards: 2,
-				walDelay:      0,
 				partitionable: true,
 			})
 			ctx := context.Background()
@@ -2415,8 +2328,13 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 
 				// Wait until every shard's active primary is open, barrier-confirmed,
 				// and has reconciled the post-shrink epoch.
+				var openTicks int
 				waitUntil(t, 5*time.Second, "healthy primaries open during partition", func() bool {
-					gc.advanceClock(1 * time.Millisecond)
+					gc.advanceClock(25 * time.Millisecond)
+					openTicks++
+					if openTicks%10 == 0 {
+						gc.sendAllReports(ctx)
+					}
 					curTbl := gc.coord.Table()
 					for _, row := range curTbl.Shards {
 						if row.Primary == "" || row.Primary == victim || row.MinCommittedTerm < row.Term {
@@ -2541,6 +2459,13 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 					gc.sendAllReports(ctx)
 				}
 
+				opCtx, opCancel := context.WithTimeout(ctx, 5*time.Second)
+				checkOpTimeout := func(opName string, err error) {
+					if errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("op %d %s timed out after 5s: %v", op, opName, err)
+					}
+				}
+
 				roll := rng.IntN(100)
 				switch {
 				case len(knownIDs) == 0 || roll < 22:
@@ -2552,7 +2477,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						idemKey = knownKeys[rng.IntN(len(knownKeys))]
 					}
 					cs := gateCreateState(id, idemKey, 0)
-					gotSt, gotErr := gc.client.Create(ctx, cs)
+					gotSt, gotErr := gc.client.Create(opCtx, cs)
+					checkOpTimeout("Create", gotErr)
 					wantSt, wantErr := oracle.Create(ctx, cs)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d Create(key=%q): got err=%v, want err=%v", op, idemKey, gotErr, wantErr)
@@ -2575,7 +2501,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 					stepSeq++
 					stepID := fmt.Sprintf("step-%d", rng.IntN(6))
 					data := []byte(fmt.Sprintf(`{"op":%d,"seq":%d}`, op, stepSeq%3))
-					gotPend, gotErr := gc.client.SaveStep(ctx, id, stepID, data)
+					gotPend, gotErr := gc.client.SaveStep(opCtx, id, stepID, data)
+					checkOpTimeout("SaveStep", gotErr)
 					wantPend, wantErr := oracle.SaveStep(ctx, id, stepID, data)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d SaveStep(%s, %s): got err=%v, want err=%v", op, id.RunID, stepID, gotErr, wantErr)
@@ -2592,7 +2519,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						ForceStepPlan:  rng.IntN(2) == 1,
 						HasAI:          rng.IntN(2) == 1,
 					}
-					gotErr := gc.client.UpdateMetadata(ctx, id, mc)
+					gotErr := gc.client.UpdateMetadata(opCtx, id, mc)
+					checkOpTimeout("UpdateMetadata", gotErr)
 					wantErr := oracle.UpdateMetadata(ctx, id, mc)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d UpdateMetadata(%s): got err=%v, want err=%v", op, id.RunID, gotErr, wantErr)
@@ -2602,7 +2530,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 					// SavePending.
 					id := knownIDs[rng.IntN(len(knownIDs))]
 					pending := []string{fmt.Sprintf("step-%d", rng.IntN(6)), fmt.Sprintf("step-%d", rng.IntN(6))}
-					gotErr := gc.client.SavePending(ctx, id, pending)
+					gotErr := gc.client.SavePending(opCtx, id, pending)
+					checkOpTimeout("SavePending", gotErr)
 					wantErr := oracle.SavePending(ctx, id, pending)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d SavePending(%s): got err=%v, want err=%v", op, id.RunID, gotErr, wantErr)
@@ -2611,7 +2540,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				case roll < 74:
 					// LoadMetadata.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotMD, gotErr := gc.client.LoadMetadata(ctx, id)
+					gotMD, gotErr := gc.client.LoadMetadata(opCtx, id)
+					checkOpTimeout("LoadMetadata", gotErr)
 					wantMD, wantErr := oracle.LoadMetadata(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d LoadMetadata(%s): got err=%v, want err=%v", op, id.RunID, gotErr, wantErr)
@@ -2629,7 +2559,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				case roll < 84:
 					// LoadSteps.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotSteps, gotErr := gc.client.LoadSteps(ctx, id)
+					gotSteps, gotErr := gc.client.LoadSteps(opCtx, id)
+					checkOpTimeout("LoadSteps", gotErr)
 					wantSteps, wantErr := oracle.LoadSteps(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d LoadSteps(%s): got err=%v, want err=%v", op, id.RunID, gotErr, wantErr)
@@ -2646,7 +2577,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				case roll < 92:
 					// LoadExecutionState.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotES, gotErr := gc.client.LoadExecutionState(ctx, id, cluster.MaskMetadata|cluster.MaskSteps|cluster.MaskStack|cluster.MaskPending)
+					gotES, gotErr := gc.client.LoadExecutionState(opCtx, id, cluster.MaskMetadata|cluster.MaskSteps|cluster.MaskStack|cluster.MaskPending)
+					checkOpTimeout("LoadExecutionState", gotErr)
 					wantMD, wantErr := oracle.LoadMetadata(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d LoadExecutionState(%s): got err=%v, want err=%v", op, id.RunID, gotErr, wantErr)
@@ -2668,12 +2600,14 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				default:
 					// Delete.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotErr := gc.client.Delete(ctx, id)
+					gotErr := gc.client.Delete(opCtx, id)
+					checkOpTimeout("Delete", gotErr)
 					wantErr := oracle.Delete(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
 						t.Fatalf("op %d Delete(%s): got err=%v, want err=%v", op, id.RunID, gotErr, wantErr)
 					}
 				}
+				opCancel()
 			}
 
 			if faultCount < 3 {
@@ -2789,18 +2723,13 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 	type chaosProfile struct {
 		name         string
 		rf           int
-		walDelay     time.Duration
 		prodTopology bool
 	}
 	profiles := []chaosProfile{
-		{name: "RF2_TWAL0", rf: 2, walDelay: 0},
-		{name: "RF2_TWAL5s", rf: 2, walDelay: 5 * time.Second},
-		{name: "RF3_TWAL0", rf: 3, walDelay: 0},
-		{name: "RF3_TWAL5s", rf: 3, walDelay: 5 * time.Second},
-		{name: "RF2_TWAL0_PROD", rf: 2, walDelay: 0, prodTopology: true},
-		{name: "RF2_TWAL5s_PROD", rf: 2, walDelay: 5 * time.Second, prodTopology: true},
-		{name: "RF3_TWAL0_PROD", rf: 3, walDelay: 0, prodTopology: true},
-		{name: "RF3_TWAL5s_PROD", rf: 3, walDelay: 5 * time.Second, prodTopology: true},
+		{name: "RF2", rf: 2},
+		{name: "RF3", rf: 3},
+		{name: "RF2_PROD", rf: 2, prodTopology: true},
+		{name: "RF3_PROD", rf: 3, prodTopology: true},
 	}
 
 	for seedIdx := range numSeeds {
@@ -2825,7 +2754,6 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				rf:             prof.rf,
 				numRunShards:   1,
 				numIdemShards:  1,
-				walDelay:       prof.walDelay,
 				commitLevel:    cluster.CommitLevelAll,
 				reportInterval: 300 * time.Millisecond,
 				prodTopology:   prof.prodTopology,
@@ -2862,8 +2790,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					t.Fatalf("%s: routing table invariant violated: %v", stage, err)
 				}
 				for _, sid := range allShardIDs {
-					sr, ok := tbl.Shard(sid)
-					if !ok {
+					if _, ok := tbl.Shard(sid); !ok {
 						t.Fatalf("%s: shard %d missing from routing table", stage, sid)
 					}
 					openCount := 0
@@ -2906,13 +2833,6 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						if quiesced {
 							if active := rep.ActiveCatchupSessions(); active != 0 {
 								t.Fatalf("%s: shard %d node %s leaked %d active catchup sessions at quiescence", stage, sid, nid, active)
-							}
-							if isOpen && rep.CurrentTerm() == sr.Term {
-								wantAutoSync := len(sr.InSync) == 1 && tbl.RF > 1
-								if got := n.WALCoordinator().IsAutoSync(sid); got != wantAutoSync {
-									t.Fatalf("%s: shard %d primary %s AutoSync=%v want %v (InSync=%v RF=%d)",
-										stage, sid, nid, got, wantAutoSync, sr.InSync, tbl.RF)
-								}
 							}
 						}
 					}
@@ -3656,10 +3576,12 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					if peerID == finalSR.Primary {
 						continue
 					}
+					follRep := gc.nodes[peerID].Replica(shardID)
 					follEng := gc.nodes[peerID].Engine(shardID)
 					follEx, err := follEng.Exists(ctx, ent.id)
 					if err != nil || follEx != primEx {
-						t.Fatalf("parity Exists(%s): primary=%v follower(%s)=(%v,%v)", rid, primEx, peerID, follEx, err)
+						t.Fatalf("parity Exists(%s): primary=%v follower(%s)=(%v,%v) mode=%s needsCatchup=%v fenced=%v sr=%+v",
+							rid, primEx, peerID, follEx, err, follRep.Mode(), follRep.NeedsCatchup(), follEng.IsFenced(), finalSR)
 					}
 					if !primEx {
 						continue

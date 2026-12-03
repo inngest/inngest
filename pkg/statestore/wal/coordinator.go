@@ -328,14 +328,17 @@ func effectiveSafeLSNLocked(st *shardCoordState) uint64 {
 }
 
 // Reclaim computes each registered shard's effective safe LSN
-// (min(checkpointLSN, minPinLSN)), persists wal.ckpt via WAL.WriteCheckpoints,
-// and reclaims eligible sealed segments while retaining keepReplayBytes.
+// (min(checkpointLSN, minPinLSN)), persists wal.ckpt via
+// WAL.WriteCheckpointsGuarded, and reclaims eligible sealed segments while
+// retaining keepReplayBytes.
 //
 // Any shard present in a sealed segment's ShardSpan that is neither registered
 // nor forgotten via ForgetShard keeps that segment pinned. Concurrent shard
 // lifecycle changes (RegisterShard, UnregisterShard, ForgetShard,
-// ResetShardCheckpoint) or newly acquired pins are re-checked live so a stale
-// snapshot never deletes segments for a concurrently re-mounted or reset shard.
+// ResetShardCheckpoint, AppendShardReset) or newly acquired pins are re-checked
+// live under the WAL checkpoint lock and during segment reclamation so a stale
+// snapshot never persists a pre-reset checkpoint or deletes segments for a
+// concurrently re-mounted or reset shard.
 func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 	c.reclaimMu.Lock()
 	defer c.reclaimMu.Unlock()
@@ -345,15 +348,25 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 		gen  uint64
 	}
 
+	// Snapshot per-shard WAL reset generations before reading coordinator
+	// checkpoints so any concurrent AppendShardReset invalidates this pass's
+	// checkpoint write even if it races after c.mu.RUnlock.
+	walResetGens := c.wal.ShardResetGens()
+
 	c.mu.RLock()
 	snaps := make(map[uint32]shardSnap, len(c.shards))
+	ckptsToWrite := make(map[uint32]uint64, len(c.shards))
 	for sid, st := range c.shards {
 		if !st.registered {
 			continue
 		}
+		safe := effectiveSafeLSNLocked(st)
 		snaps[sid] = shardSnap{
-			safe: effectiveSafeLSNLocked(st),
+			safe: safe,
 			gen:  c.resetGen[sid],
+		}
+		if safe > 0 {
+			ckptsToWrite[sid] = safe
 		}
 	}
 	forgottenGens := make(map[uint32]uint64, len(c.forgotten))
@@ -362,25 +375,25 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 	}
 	c.mu.RUnlock()
 
-	c.mu.RLock()
-	ckptsToWrite := make(map[uint32]uint64, len(snaps))
-	for sid, sn := range snaps {
-		if c.resetGen[sid] != sn.gen {
-			continue
-		}
-		st, ok := c.shards[sid]
-		if !ok || !st.registered {
-			continue
-		}
-		safe := min(sn.safe, effectiveSafeLSNLocked(st))
-		if safe > 0 {
-			ckptsToWrite[sid] = safe
-		}
-	}
-	c.mu.RUnlock()
-
 	if len(ckptsToWrite) > 0 {
-		if err := c.wal.WriteCheckpoints(ckptsToWrite); err != nil {
+		if err := c.wal.WriteCheckpointsGuarded(ckptsToWrite, walResetGens, func(shardID uint32, lsn uint64) (uint64, bool) {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+
+			sn, ok := snaps[shardID]
+			if !ok || c.resetGen[shardID] != sn.gen {
+				return 0, false
+			}
+			st, ok := c.shards[shardID]
+			if !ok || !st.registered {
+				return 0, false
+			}
+			safe := min(lsn, effectiveSafeLSNLocked(st))
+			if safe == 0 {
+				return 0, false
+			}
+			return safe, true
+		}); err != nil {
 			return 0, err
 		}
 	}

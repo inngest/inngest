@@ -227,6 +227,7 @@ func TestIdemStoreReplicationSnapshotRestoreAndFence(t *testing.T) {
 		ShardID:  20,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(w3, clk),
+		SnapFS:   sim.NewSimFS(sim.NewRand(204)),
 	})
 	if err != nil {
 		t.Fatalf("restored NewIdemStore: %v", err)

@@ -1321,11 +1321,15 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	}
 
 	// 4. RebuildFromWAL(curDur) drops the uncommitted Delete of id1, recovers
-	// id1 intact from cold, and clears transient fenced-read rejection for
-	// demoted follower reads!
+	// id1 intact from cold, and preserves commitTrackingEnabled so fenced reads
+	// remain blocked until unfenced or commit tracking is explicitly disabled.
 	if err := eng.RebuildFromWAL(curDur); err != nil {
 		t.Fatalf("RebuildFromWAL: %v", err)
 	}
+	if _, err := eng.Exists(ctx, id1); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("Exists while still fenced after RebuildFromWAL err=%v, want ErrFenced", err)
+	}
+	eng.Unfence(1)
 	if exists, err := eng.Exists(ctx, id1); err != nil || !exists {
 		t.Fatalf("id1 cold run must survive uncommitted Delete after RebuildFromWAL: exists=%v err=%v", exists, err)
 	}
@@ -2993,14 +2997,47 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		t.Fatalf("CheckpointLSN = %d, want %d (must not advance past committedLSN)", cp, committedLSN+1)
 	}
 
-	// RebuildFromWAL(0) rewinds the shard and must lower NodeWALCoordinator's
-	// shard checkpoint back to 0.
-	if err := eng.RebuildFromWAL(0); err != nil {
-		t.Fatalf("RebuildFromWAL(0): %v", err)
+	// Because id1 was already flushed to cold at committedLSN (> 0), bounded
+	// RebuildFromWAL(0) must reject with ErrNeedCatchup instead of silently
+	// retaining flushed cold data past the rollback point.
+	if err := eng.RebuildFromWAL(0); !errors.Is(err, engine.ErrNeedCatchup) {
+		t.Fatalf("RebuildFromWAL(0) with cold flushed at %d = %v, want ErrNeedCatchup", committedLSN, err)
 	}
-	safeAfter, ok := coord.EffectiveSafeLSN(1)
+
+	// On a shard without cold data past 0, RebuildFromWAL(0) rewinds cleanly
+	// and lowers NodeWALCoordinator's shard checkpoint back to 0.
+	eng2, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(2),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithSharedWAL(coord),
+	)
+	if err != nil {
+		t.Fatalf("new engine shard 2: %v", err)
+	}
+	defer func() { _ = eng2.Close() }()
+	md2 := statev2.Metadata{ID: makeRepRunID(832)}
+	claim2, err := eng2.ClaimFinalization(ctx, md2)
+	if err != nil {
+		t.Fatalf("ClaimFinalization shard 2: %v", err)
+	}
+	if err := claim2.Release(ctx); err != nil {
+		t.Fatalf("Release shard 2: %v", err)
+	}
+	if _, err := eng2.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL shard 2: %v", err)
+	}
+	if safe2Before, ok := coord.EffectiveSafeLSN(2); !ok || safe2Before == 0 {
+		t.Fatalf("EffectiveSafeLSN(2) before rewind = (%d, %v), want (>0, true)", safe2Before, ok)
+	}
+	if err := eng2.RebuildFromWAL(0); err != nil {
+		t.Fatalf("shard 2 RebuildFromWAL(0): %v", err)
+	}
+	safeAfter, ok := coord.EffectiveSafeLSN(2)
 	if !ok || safeAfter != 0 {
-		t.Fatalf("EffectiveSafeLSN after RebuildFromWAL(0) = (%d, %v), want (0, true)", safeAfter, ok)
+		t.Fatalf("EffectiveSafeLSN(2) after RebuildFromWAL(0) = (%d, %v), want (0, true)", safeAfter, ok)
 	}
 }
 
@@ -4072,5 +4109,955 @@ func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
 	wg.Wait()
 	if got := eng.CommittedLSN(); got < 349 {
 		t.Fatalf("CommittedLSN = %d, want >= 349", got)
+	}
+}
+
+type walSyncObserveFS struct {
+	*sim.SimFS
+
+	mu            sync.Mutex
+	segFdatasyncs atomic.Int64
+	failSegSync   error
+}
+
+func (f *walSyncObserveFS) Open(name string) (sys.File, error) {
+	inner, err := f.SimFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &walSyncObserveFile{File: inner, fs: f, name: name}, nil
+}
+
+func (f *walSyncObserveFS) Lock(name string) (io.Closer, error) {
+	return f.SimFS.Lock(name)
+}
+
+type walSyncObserveFile struct {
+	sys.File
+	fs   *walSyncObserveFS
+	name string
+}
+
+func (wf *walSyncObserveFile) Fdatasync() error {
+	isSeg := strings.HasPrefix(wf.name, "wal-") && strings.HasSuffix(wf.name, ".seg")
+	if isSeg {
+		wf.fs.mu.Lock()
+		failErr := wf.fs.failSegSync
+		wf.fs.mu.Unlock()
+		if failErr != nil {
+			return failErr
+		}
+	}
+	if err := wf.File.Fdatasync(); err != nil {
+		return err
+	}
+	if isSeg {
+		wf.fs.segFdatasyncs.Add(1)
+	}
+	return nil
+}
+
+type localSyncHookStub struct {
+	onMutation              func(ctx context.Context, rec wal.Record) error
+	onMutationWithLocalSync func(ctx context.Context, rec wal.Record, waitLocal func() error) error
+}
+
+func (h *localSyncHookStub) OnMutation(ctx context.Context, rec wal.Record) error {
+	if h.onMutation != nil {
+		return h.onMutation(ctx, rec)
+	}
+	return nil
+}
+
+func (h *localSyncHookStub) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	return h.onMutationWithLocalSync(ctx, rec, waitLocal)
+}
+
+func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+
+	primFS := sim.NewSimFS(sim.NewRand(9501))
+	primWAL, err := wal.Open(primFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open primary WAL: %v", err)
+	}
+	primCoord := wal.NewNodeWALCoordinator(primWAL, clk)
+	defer func() { _ = primCoord.Close() }()
+
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithSharedWAL(primCoord),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+
+	id := makeRepRunID(9501)
+	if _, err := prim.Create(ctx, makeRepCreateState(id, "foll-sync-k1")); err != nil {
+		t.Fatalf("primary Create: %v", err)
+	}
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"ok"`)); err != nil {
+		t.Fatalf("primary SaveStep: %v", err)
+	}
+
+	var recs []wal.Record
+	if err := primWAL.ReplayShard(1, 1, func(r wal.Record) error {
+		recs = append(recs, r)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShard: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("replayed primary records = %d, want 2", len(recs))
+	}
+
+	// Open follower with a large WALDelay (30s) and NOT in auto-sync mode.
+	follFS := sim.NewSimFS(sim.NewRand(9502))
+	follWAL, err := wal.Open(follFS,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithWALDelay(30*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("open follower WAL: %v", err)
+	}
+	follCoord := wal.NewNodeWALCoordinator(follWAL, clk)
+	foll, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithSharedWAL(follCoord),
+	)
+	if err != nil {
+		t.Fatalf("new follower: %v", err)
+	}
+
+	beforeSyncs := follFS.Stats().FdatasyncCount
+	if err := foll.ApplyReplicated(recs); err != nil {
+		t.Fatalf("ApplyReplicated: %v", err)
+	}
+	afterSyncs := follFS.Stats().FdatasyncCount
+	if afterSyncs <= beforeSyncs {
+		t.Fatalf("ApplyReplicated under 30s WALDelay did not Fdatasync: before=%d after=%d", beforeSyncs, afterSyncs)
+	}
+	if got := follWAL.ShardDurableLSN(1); got != recs[len(recs)-1].LSN {
+		t.Fatalf("follower WAL ShardDurableLSN(1) = %d, want %d immediately after ApplyReplicated", got, recs[len(recs)-1].LSN)
+	}
+
+	// Abrupt power loss without advancing the clock or closing must retain the
+	// replicated records on disk.
+	follFS.Crash(sim.PowerLossDropAll)
+
+	recovered, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(128),
+		engine.WithAuxMaxEntries(256),
+		engine.WithWALStore(follFS, wal.WithPerShardLSN(true)),
+	)
+	if err != nil {
+		t.Fatalf("recover follower after crash: %v", err)
+	}
+	defer func() { _ = recovered.Close() }()
+
+	steps, err := recovered.LoadSteps(ctx, id)
+	if err != nil {
+		t.Fatalf("LoadSteps after crash: %v", err)
+	}
+	if string(steps["s1"]) != `"ok"` {
+		t.Fatalf("recovered step s1 = %q, want %q", string(steps["s1"]), `"ok"`)
+	}
+}
+
+func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
+	t.Run("LocalSyncReplicationHook_OverlapsAndWrapsErrors", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+		fs := &walSyncObserveFS{SimFS: sim.NewSimFS(sim.NewRand(9510))}
+
+		var (
+			eng               *engine.Engine
+			plainCalled       atomic.Int32
+			localSyncCalled   atomic.Int32
+			preWaitSyncCount  atomic.Int64
+			postWaitSyncCount atomic.Int64
+			injectHookErr     atomic.Pointer[error]
+		)
+
+		hook := &localSyncHookStub{
+			onMutation: func(_ context.Context, _ wal.Record) error {
+				plainCalled.Add(1)
+				return nil
+			},
+			onMutationWithLocalSync: func(_ context.Context, rec wal.Record, waitLocal func() error) error {
+				localSyncCalled.Add(1)
+				preWaitSyncCount.Store(fs.segFdatasyncs.Load())
+				if ep := injectHookErr.Load(); ep != nil {
+					return *ep
+				}
+				if err := waitLocal(); err != nil {
+					return err
+				}
+				postWaitSyncCount.Store(fs.segFdatasyncs.Load())
+				eng.SetCommittedLSN(rec.LSN)
+				return nil
+			},
+		}
+
+		var err error
+		eng, err = engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(128),
+			engine.WithAuxMaxEntries(256),
+			engine.WithWALStore(fs, wal.WithPerShardLSN(true)),
+			engine.WithReplicationHook(hook),
+		)
+		if err != nil {
+			t.Fatalf("new engine: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		id := makeRepRunID(9510)
+		before := fs.segFdatasyncs.Load()
+		if _, err := eng.Create(ctx, makeRepCreateState(id, "lsh-k1")); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if plainCalled.Load() != 0 {
+			t.Fatalf("plain OnMutation was called %d times, want 0 when LocalSyncReplicationHook is implemented", plainCalled.Load())
+		}
+		if localSyncCalled.Load() != 1 {
+			t.Fatalf("OnMutationWithLocalSync called %d times, want 1", localSyncCalled.Load())
+		}
+		if preWaitSyncCount.Load() != before {
+			t.Fatalf("local Fdatasync ran before OnMutationWithLocalSync entered: before=%d preWait=%d", before, preWaitSyncCount.Load())
+		}
+		if postWaitSyncCount.Load() <= preWaitSyncCount.Load() {
+			t.Fatalf("waitLocal did not execute local Fdatasync: preWait=%d postWait=%d", preWaitSyncCount.Load(), postWaitSyncCount.Load())
+		}
+
+		// Hook errors must wrap ErrMutationOutcomeUnknown.
+		repErr := errors.New("quorum lost")
+		injectHookErr.Store(&repErr)
+		if _, err := eng.SaveStep(ctx, id, "s-err", []byte(`"v"`)); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, repErr) {
+			t.Fatalf("SaveStep hook error = %v, want ErrMutationOutcomeUnknown + quorum lost", err)
+		}
+		injectHookErr.Store(nil)
+
+		// Local WaitDurable error inside waitLocal must also wrap ErrMutationOutcomeUnknown + ErrWALHalted.
+		fs.mu.Lock()
+		fs.failSegSync = errors.New("nvme write error")
+		fs.mu.Unlock()
+		if _, err := eng.SaveStep(ctx, id, "s-disk-err", []byte(`"v2"`)); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
+			t.Fatalf("SaveStep local sync error = %v, want ErrMutationOutcomeUnknown + ErrWALHalted", err)
+		}
+	})
+
+	t.Run("PlainReplicationHook_WaitsDurableBeforeOnMutation", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+		fs := &walSyncObserveFS{SimFS: sim.NewSimFS(sim.NewRand(9511))}
+
+		var (
+			eng           *engine.Engine
+			beforeOpSyncs atomic.Int64
+			entrySyncs    atomic.Int64
+			hookCalled    atomic.Bool
+		)
+
+		hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+			hookCalled.Store(true)
+			entrySyncs.Store(fs.segFdatasyncs.Load())
+			eng.SetCommittedLSN(rec.LSN)
+			return nil
+		})
+
+		var err error
+		eng, err = engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(128),
+			engine.WithAuxMaxEntries(256),
+			engine.WithWALStore(fs, wal.WithPerShardLSN(true)),
+			engine.WithReplicationHook(hook),
+		)
+		if err != nil {
+			t.Fatalf("new engine: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		id := makeRepRunID(9511)
+		beforeOpSyncs.Store(fs.segFdatasyncs.Load())
+		if _, err := eng.Create(ctx, makeRepCreateState(id, "plain-k1")); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if !hookCalled.Load() {
+			t.Fatalf("expected plain OnMutation to be called")
+		}
+		if entrySyncs.Load() <= beforeOpSyncs.Load() {
+			t.Fatalf("plain OnMutation entered before WaitDurable Fdatasync completed: before=%d entry=%d", beforeOpSyncs.Load(), entrySyncs.Load())
+		}
+
+		// If local WaitDurable fails, plain OnMutation must NOT be invoked so
+		// committedLSN can never advance for an undurable primary write.
+		hookCalled.Store(false)
+		fs.mu.Lock()
+		fs.failSegSync = errors.New("nvme failure")
+		fs.mu.Unlock()
+
+		_, err = eng.SaveStep(ctx, id, "s-fail", []byte(`"v"`))
+		if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
+			t.Fatalf("SaveStep with failed WaitDurable = %v, want ErrMutationOutcomeUnknown + ErrWALHalted", err)
+		}
+		if hookCalled.Load() {
+			t.Fatalf("plain OnMutation was called despite local WaitDurable failure")
+		}
+	})
+}
+
+func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_760_000_000, 0))
+
+	// Primary 1 (Term 1) writes LSN 1 (run1), LSN 2 (run2), LSN 3 (run3).
+	var term1Recs []wal.Record
+	p1, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9601)), wal.WithPerShardLSN(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			term1Recs = append(term1Recs, rec)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("new p1: %v", err)
+	}
+	defer func() { _ = p1.Close() }()
+	p1.SetTerm(1)
+
+	run1 := makeRepRunID(9601)
+	run2 := makeRepRunID(9602)
+	run3 := makeRepRunID(9603)
+	for i, tc := range []struct {
+		id  statev2.ID
+		key string
+	}{
+		{run1, "idem-r1"},
+		{run2, "idem-r2"},
+		{run3, "idem-r3"},
+	} {
+		if _, err := p1.Create(ctx, makeRepCreateState(tc.id, tc.key)); err != nil {
+			t.Fatalf("p1 Create %d: %v", i, err)
+		}
+		p1.SetCommittedLSN(uint64(i + 1))
+	}
+	if len(term1Recs) != 3 {
+		t.Fatalf("term1Recs = %d, want 3", len(term1Recs))
+	}
+
+	// Follower with cold store + auxSpill + WAL.
+	folWALFS := sim.NewSimFS(sim.NewRand(9602))
+	folColdFS := sim.NewSimFS(sim.NewRand(9603))
+	fol, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(folWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
+		engine.WithColdStore(folColdFS, cold.WithSyncIO(true)),
+		engine.WithAuxSpillAge(time.Second),
+	)
+	if err != nil {
+		t.Fatalf("new fol: %v", err)
+	}
+	defer func() { _ = fol.Close() }()
+
+	// Replicate LSN 1..3 with leaderCommittedLSN=1: LSN 2..3 must be durable in
+	// WAL yet completely invisible in memory, cold blocks, and auxSpill.
+	if err := fol.ApplyReplicatedWithCommit(term1Recs, 1); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(1..3, commit=1): %v", err)
+	}
+	if got := fol.DurableLSN(); got != 3 {
+		t.Fatalf("fol.DurableLSN() = %d, want 3", got)
+	}
+	if got := fol.AppliedLSN(); got != 1 {
+		t.Fatalf("fol.AppliedLSN() = %d, want 1", got)
+	}
+	if got := fol.CommittedLSN(); got != 1 {
+		t.Fatalf("fol.CommittedLSN() = %d, want 1", got)
+	}
+	if ex, err := fol.Exists(ctx, run1); err != nil || !ex {
+		t.Fatalf("Exists(run1) = (%v, %v), want (true, nil)", ex, err)
+	}
+	if ex, err := fol.Exists(ctx, run2); err != nil || ex {
+		t.Fatalf("Exists(run2) = (%v, %v), want (false, nil)", ex, err)
+	}
+	if ex, err := fol.Exists(ctx, run3); err != nil || ex {
+		t.Fatalf("Exists(run3) = (%v, %v), want (false, nil)", ex, err)
+	}
+
+	// CheckpointLSN and ReclaimWAL must never advance past AppliedLSN (1), and
+	// SpillAux must never touch uncommitted run2/run3.
+	if cp := fol.CheckpointLSN(); cp > 2 {
+		t.Fatalf("fol.CheckpointLSN() = %d, must be <= 2 while AppliedLSN==1", cp)
+	}
+	clk.Advance(5 * time.Second)
+	if _, _, err := fol.SpillAux(); err != nil {
+		t.Fatalf("fol.SpillAux: %v", err)
+	}
+	if _, err := fol.ReclaimWAL(0); err != nil {
+		t.Fatalf("fol.ReclaimWAL: %v", err)
+	}
+	if got := fol.AppliedLSN(); got != 1 {
+		t.Fatalf("fol.AppliedLSN() after maintenance = %d, want 1", got)
+	}
+
+	// Truncating below AppliedLSN (0 < 1) must fail with ErrSuffixAlreadyApplied.
+	if err := fol.TruncateUnappliedSuffix(0, 0, 0); !errors.Is(err, engine.ErrSuffixAlreadyApplied) {
+		t.Fatalf("TruncateUnappliedSuffix(0) = %v, want ErrSuffixAlreadyApplied", err)
+	}
+
+	// Truncate unapplied suffix 2..3 back to anchor LSN 1 via WAL-only path.
+	anchor := term1Recs[0]
+	if err := fol.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash); err != nil {
+		t.Fatalf("TruncateUnappliedSuffix(1): %v", err)
+	}
+	gotTerm, gotDur, gotStaged, gotHash := fol.WALState()
+	if gotTerm != anchor.Term || gotDur != anchor.LSN || gotStaged != anchor.LSN || gotHash != anchor.PrefixHash {
+		t.Fatalf("WALState after truncate = (%d,%d,%d,0x%x), want (%d,%d,%d,0x%x)",
+			gotTerm, gotDur, gotStaged, gotHash, anchor.Term, anchor.LSN, anchor.LSN, anchor.PrefixHash)
+	}
+
+	// Primary 2 (Term 2) forks cleanly from anchor LSN 1, writes Term 2 barrier
+	// at LSN 2, run2Prime at LSN 3, run3Prime at LSN 4, and run4Prime at LSN 5.
+	var term2Recs []wal.Record
+	p2WALFS := sim.NewSimFS(sim.NewRand(9604))
+	p2, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(p2WALFS, wal.WithPerShardLSN(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			term2Recs = append(term2Recs, rec)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("new p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+	if err := p2.ApplyReplicated(term1Recs[:1]); err != nil {
+		t.Fatalf("p2 seed anchor: %v", err)
+	}
+	bLSN, err := p2.AppendTermBarrier(2)
+	if err != nil {
+		t.Fatalf("p2 AppendTermBarrier(2): %v", err)
+	}
+	_, _, _, bHash := p2.WALState()
+	barrierRec := wal.Record{
+		Type:       wal.RecTermBarrier,
+		ShardID:    1,
+		Term:       2,
+		LSN:        bLSN,
+		PrefixHash: bHash,
+		Payload:    wal.EncodeTermBarrier(wal.TermBarrierPayload{Term: 2, PrevTerm: 1, PrevLSN: 1}),
+	}
+	p2.SetCommittedLSN(bLSN)
+
+	run2Prime := makeRepRunID(9612)
+	run3Prime := makeRepRunID(9613)
+	run4Prime := makeRepRunID(9614)
+	for i, tc := range []struct {
+		id  statev2.ID
+		key string
+	}{
+		{run2Prime, "idem-r2-prime"},
+		{run3Prime, "idem-r3-prime"},
+		{run4Prime, "idem-r4-prime"},
+	} {
+		if _, err := p2.Create(ctx, makeRepCreateState(tc.id, tc.key)); err != nil {
+			t.Fatalf("p2 Create %d: %v", i, err)
+		}
+		p2.SetCommittedLSN(bLSN + uint64(i+1))
+	}
+
+	// Replicate Term 2 barrier + run2Prime + run3Prime initially with commit=1
+	// (buffered), then advance commit via empty commit-advance call to LSN 4.
+	batchTerm2 := append([]wal.Record{barrierRec}, term2Recs[:2]...)
+	if err := fol.ApplyReplicatedWithCommit(batchTerm2, 1); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(term2, commit=1): %v", err)
+	}
+	if fol.DurableLSN() != 4 || fol.AppliedLSN() != 1 {
+		t.Fatalf("after buffered term2: durable=%d applied=%d, want (4,1)", fol.DurableLSN(), fol.AppliedLSN())
+	}
+	if err := fol.ApplyReplicatedWithCommit(nil, 4); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(nil, 4): %v", err)
+	}
+	if fol.AppliedLSN() != 4 || fol.CommittedLSN() != 4 {
+		t.Fatalf("after commit advance: applied=%d committed=%d, want (4,4)", fol.AppliedLSN(), fol.CommittedLSN())
+	}
+
+	// Verify run1, run2Prime, run3Prime exist and truncated run2/run3 never existed!
+	for name, tc := range map[string]struct {
+		id   statev2.ID
+		want bool
+	}{
+		"run1":      {run1, true},
+		"run2":      {run2, false},
+		"run3":      {run3, false},
+		"run2Prime": {run2Prime, true},
+		"run3Prime": {run3Prime, true},
+	} {
+		ex, err := fol.Exists(ctx, tc.id)
+		if err != nil || ex != tc.want {
+			t.Fatalf("Exists(%s) = (%v, %v), want (%v, nil)", name, ex, err, tc.want)
+		}
+	}
+
+	// Buffer LSN 5 (run4Prime) uncommitted, then verify FlushPendingReplicated()
+	// drains it cleanly into memory (promotion path).
+	if err := fol.ApplyReplicatedWithCommit(term2Recs[2:3], 4); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(LSN 5, commit=4): %v", err)
+	}
+	if fol.DurableLSN() != 5 || fol.AppliedLSN() != 4 {
+		t.Fatalf("before flush: durable=%d applied=%d, want (5,4)", fol.DurableLSN(), fol.AppliedLSN())
+	}
+	if ex, _ := fol.Exists(ctx, run4Prime); ex {
+		t.Fatalf("run4Prime should not be visible before FlushPendingReplicated")
+	}
+	if err := fol.FlushPendingReplicated(); err != nil {
+		t.Fatalf("FlushPendingReplicated: %v", err)
+	}
+	if fol.AppliedLSN() != 5 || fol.CommittedLSN() != 5 {
+		t.Fatalf("after flush: applied=%d committed=%d, want (5,5)", fol.AppliedLSN(), fol.CommittedLSN())
+	}
+	if ex, err := fol.Exists(ctx, run4Prime); err != nil || !ex {
+		t.Fatalf("Exists(run4Prime) after flush = (%v, %v), want (true, nil)", ex, err)
+	}
+}
+
+func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_760_200_000, 0))
+
+	// Primary produces committed records at LSN 1..5 covering:
+	//   LSN 1: Create(run1, idem="idem-k1")
+	//   LSN 2: Create(run2, idem="idem-k2")
+	//   LSN 3: Delete(run2) -> hot idempotency tombstone for "idem-k2"
+	//   LSN 4: ClaimFinalization(claimMD) -> active finalization claim
+	//   LSN 5: SaveStep(run1, "step-1") -> hot run mutation
+	// followed by uncommitted diverged runs at LSN 6..8.
+	var recs []wal.Record
+	pWALFS := sim.NewSimFS(sim.NewRand(9701))
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(pWALFS, wal.WithPerShardLSN(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			recs = append(recs, rec)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+	prim.SetTerm(1)
+
+	run1 := makeRepRunID(9701)
+	run2 := makeRepRunID(9702)
+	run6 := makeRepRunID(9706)
+	run7 := makeRepRunID(9707)
+	run8 := makeRepRunID(9708)
+	claimMD := statev2.Metadata{ID: run1}
+
+	if _, err := prim.Create(ctx, makeRepCreateState(run1, "idem-k1")); err != nil {
+		t.Fatalf("prim Create run1: %v", err)
+	}
+	prim.SetCommittedLSN(1)
+	if _, err := prim.Create(ctx, makeRepCreateState(run2, "idem-k2")); err != nil {
+		t.Fatalf("prim Create run2: %v", err)
+	}
+	prim.SetCommittedLSN(2)
+	if err := prim.Delete(ctx, run2); err != nil {
+		t.Fatalf("prim Delete run2: %v", err)
+	}
+	prim.SetCommittedLSN(3)
+	claim, err := prim.ClaimFinalization(ctx, claimMD)
+	if err != nil || !claim.Claimed() {
+		t.Fatalf("prim ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+	}
+	prim.SetCommittedLSN(4)
+	if _, err := prim.SaveStep(ctx, run1, "step-1", []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("prim SaveStep run1: %v", err)
+	}
+	prim.SetCommittedLSN(5)
+
+	for i, tc := range []struct {
+		id  statev2.ID
+		key string
+	}{
+		{run6, "idem-k6"},
+		{run7, "idem-k7"},
+		{run8, "idem-k8"},
+	} {
+		if _, err := prim.Create(ctx, makeRepCreateState(tc.id, tc.key)); err != nil {
+			t.Fatalf("prim Create uncommitted %d: %v", i, err)
+		}
+		prim.SetCommittedLSN(uint64(6 + i))
+	}
+	if len(recs) != 8 {
+		t.Fatalf("primary records = %d, want 8", len(recs))
+	}
+
+	// Follower with cold store + auxSpill + WAL.
+	folWALFS := sim.NewSimFS(sim.NewRand(9702))
+	folColdFS := sim.NewSimFS(sim.NewRand(9703))
+	openFollower := func() *engine.Engine {
+		eng, err := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(256),
+			engine.WithAuxMaxEntries(512),
+			engine.WithWALStore(folWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
+			engine.WithColdStore(folColdFS, cold.WithSyncIO(true)),
+			engine.WithAuxSpillAge(time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("open follower: %v", err)
+		}
+		return eng
+	}
+
+	fol := openFollower()
+	// Apply LSN 1..2 first and flush run2 to cold so LSN 3 (Delete run2) creates
+	// a pending cold tombstone that must also be flushed before RecShardReset.
+	if err := fol.ApplyReplicatedWithCommit(recs[:2], 2); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(1..2, commit=2): %v", err)
+	}
+	if err := fol.FlushRun(run2.RunID); err != nil {
+		t.Fatalf("FlushRun(run2): %v", err)
+	}
+	// Apply LSN 3 (Delete run2 -> pending cold tombstone + hot idem tombstone)
+	// while keeping LSN 4..5 committed-but-buffered and LSN 6..8 uncommitted in
+	// pendingReplicated.
+	if err := fol.ApplyReplicatedWithCommit(recs[2:], 3); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(3..8, commit=3): %v", err)
+	}
+	if got := fol.AppliedLSN(); got != 3 {
+		t.Fatalf("AppliedLSN before truncate = %d, want 3", got)
+	}
+	if got := fol.DurableLSN(); got != 8 {
+		t.Fatalf("DurableLSN before truncate = %d, want 8", got)
+	}
+
+	// Truncate uncommitted suffix 6..8 back to anchor LSN 5.
+	anchor := recs[4]
+	if err := fol.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash); err != nil {
+		t.Fatalf("TruncateUnappliedSuffix(5): %v", err)
+	}
+	if got := fol.AppliedLSN(); got != 5 {
+		t.Fatalf("AppliedLSN after truncate = %d, want 5", got)
+	}
+
+	// Simulate an immediate power-loss crash right after TruncateUnappliedSuffix
+	// (without clean Close) and reopen from disk.
+	folWALFS.Crash(sim.PowerLossDropAll)
+	folColdFS.Crash(sim.PowerLossDropAll)
+	_ = fol.Close()
+
+	reopened := openFollower()
+	defer func() { _ = reopened.Close() }()
+
+	gotTerm, gotDur, _, gotHash := reopened.WALState()
+	if gotTerm != anchor.Term || gotDur != anchor.LSN || gotHash != anchor.PrefixHash {
+		t.Fatalf("reopened WALState = (%d,%d,0x%x), want (%d,%d,0x%x)",
+			gotTerm, gotDur, gotHash, anchor.Term, anchor.LSN, anchor.PrefixHash)
+	}
+
+	// Verify run1 and its step survived intact.
+	if ex, err := reopened.Exists(ctx, run1); err != nil || !ex {
+		t.Fatalf("reopened Exists(run1) = (%v, %v), want (true, nil)", ex, err)
+	}
+	steps, err := reopened.LoadSteps(ctx, run1)
+	if err != nil {
+		t.Fatalf("reopened LoadSteps(run1): %v", err)
+	}
+	if string(steps["step-1"]) != `{"ok":true}` {
+		t.Fatalf("reopened step-1 = %q, want {\"ok\":true}", string(steps["step-1"]))
+	}
+
+	// Verify run2 remains deleted and uncommitted runs 6..8 are gone.
+	for name, rid := range map[string]statev2.ID{
+		"run2": run2,
+		"run6": run6,
+		"run7": run7,
+		"run8": run8,
+	} {
+		if ex, err := reopened.Exists(ctx, rid); err != nil || ex {
+			t.Fatalf("reopened Exists(%s) = (%v, %v), want (false, nil)", name, ex, err)
+		}
+	}
+
+	// Verify live idempotency key "idem-k1" survived.
+	dup1 := makeRepRunID(9791)
+	if _, err := reopened.Create(ctx, makeRepCreateState(dup1, "idem-k1")); !errors.Is(err, state.ErrIdentifierExists) {
+		t.Fatalf("reopened Create dup idem-k1 = %v, want ErrIdentifierExists", err)
+	}
+
+	// Verify idempotency tombstone "idem-k2" survived.
+	dup2 := makeRepRunID(9792)
+	if _, err := reopened.Create(ctx, makeRepCreateState(dup2, "idem-k2")); !errors.Is(err, state.ErrIdentifierTombstone) {
+		t.Fatalf("reopened Create tombstoned idem-k2 = %v, want ErrIdentifierTombstone", err)
+	}
+
+	// Verify active finalization claim survived.
+	claim2, err := reopened.ClaimFinalization(ctx, claimMD)
+	if err != nil {
+		t.Fatalf("reopened ClaimFinalization: %v", err)
+	}
+	if claim2.Claimed() {
+		t.Fatalf("reopened ClaimFinalization unexpectedly succeeded; committed claim at LSN 4 was lost")
+	}
+
+	// Verify that without a cold store, TruncateUnappliedSuffix fails closed
+	// with ErrNeedCatchup when live runs exist at anchorLSN > 0.
+	walOnlyFS := sim.NewSimFS(sim.NewRand(9709))
+	walOnlyFol, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(64),
+		engine.WithAuxMaxEntries(128),
+		engine.WithWALStore(walOnlyFS, wal.WithPerShardLSN(true)),
+	)
+	if err != nil {
+		t.Fatalf("new walOnlyFol: %v", err)
+	}
+	defer func() { _ = walOnlyFol.Close() }()
+	if err := walOnlyFol.ApplyReplicatedWithCommit(recs[:2], 1); err != nil {
+		t.Fatalf("walOnlyFol ApplyReplicatedWithCommit: %v", err)
+	}
+	if err := walOnlyFol.TruncateUnappliedSuffix(recs[0].LSN, recs[0].Term, recs[0].PrefixHash); !errors.Is(err, engine.ErrNeedCatchup) {
+		t.Fatalf("walOnlyFol TruncateUnappliedSuffix without cold store = %v, want ErrNeedCatchup", err)
+	}
+}
+
+func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_760_300_000, 0))
+
+	type caseSpec struct {
+		name      string
+		callFirst func(ctx context.Context, eng *engine.Engine, id statev2.ID) error
+		callRetry func(ctx context.Context, eng *engine.Engine, id statev2.ID) error
+		wantFirst error
+	}
+
+	big3M := bytes.Repeat([]byte("a"), 3*1024*1024)
+	big3M[0], big3M[len(big3M)-1] = '"', '"'
+	over2M := bytes.Repeat([]byte("b"), 2*1024*1024)
+	over2M[0], over2M[len(over2M)-1] = '"', '"'
+
+	cases := []caseSpec{
+		{
+			name: "size_cap_rejected_defer",
+			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
+				return eng.SaveDefer(ctx, id, statev2.Defer{
+					FnSlug:         "app-fn",
+					HashedID:       "d-over",
+					ScheduleStatus: enums.DeferStatusAfterRun,
+					Input:          over2M,
+				})
+			},
+			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
+				return eng.SaveDefer(ctx, id, statev2.Defer{
+					FnSlug:         "app-fn",
+					HashedID:       "d-over",
+					ScheduleStatus: enums.DeferStatusAfterRun,
+					Input:          over2M,
+				})
+			},
+			wantFirst: statev2.ErrDeferInputAggregateExceeded,
+		},
+		{
+			name: "normal_defer",
+			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
+				return eng.SaveDefer(ctx, id, statev2.Defer{
+					FnSlug:         "app-fn",
+					HashedID:       "d-norm",
+					ScheduleStatus: enums.DeferStatusAfterRun,
+					Input:          json.RawMessage(`"ok"`),
+				})
+			},
+			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
+				return eng.SaveDefer(ctx, id, statev2.Defer{
+					FnSlug:         "app-fn",
+					HashedID:       "d-norm",
+					ScheduleStatus: enums.DeferStatusAfterRun,
+					Input:          json.RawMessage(`"ok"`),
+				})
+			},
+		},
+		{
+			name: "save_rejected_defer",
+			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
+				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej")
+			},
+			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
+				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej")
+			},
+		},
+	}
+
+	for idx, tc := range cases {
+		for _, fenceBeforeCommit := range []bool{true, false} {
+			mode := "commit"
+			if fenceBeforeCommit {
+				mode = "fenced"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				walFS := sim.NewSimFS(sim.NewRand(uint64(9800 + idx*2)))
+				var blockNext atomic.Bool
+				hookEntered := make(chan uint64, 1)
+				releaseHook := make(chan error, 1)
+
+				var eng *engine.Engine
+				var err error
+				eng, err = engine.New(
+					engine.WithClock(clk),
+					engine.WithShardID(1),
+					engine.WithArenaBytes(16<<20),
+					engine.WithMaxRuns(64),
+					engine.WithAuxMaxEntries(128),
+					engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+					engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+						if err := waitWAL(); err != nil {
+							return err
+						}
+						if blockNext.CompareAndSwap(true, false) {
+							hookEntered <- rec.LSN
+							err := <-releaseHook
+							if err == nil {
+								eng.SetCommittedLSN(rec.LSN)
+							}
+							return err
+						}
+						eng.SetCommittedLSN(rec.LSN)
+						return nil
+					}),
+				)
+				if err != nil {
+					t.Fatalf("new eng: %v", err)
+				}
+				defer func() { _ = eng.Close() }()
+				eng.SetTerm(1)
+
+				id := makeRepRunID(uint64(9800 + idx*10))
+				if _, err := eng.Create(ctx, makeRepCreateState(id, fmt.Sprintf("idem-def-%d-%s", idx, mode))); err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				if err := eng.SaveDefer(ctx, id, statev2.Defer{
+					FnSlug:         "app-fn",
+					HashedID:       "d-base-3m",
+					ScheduleStatus: enums.DeferStatusAfterRun,
+					Input:          big3M,
+				}); err != nil {
+					t.Fatalf("SaveDefer base 3MiB: %v", err)
+				}
+
+				blockNext.Store(true)
+				firstDone := make(chan error, 1)
+				go func() {
+					firstDone <- tc.callFirst(ctx, eng, id)
+				}()
+
+				select {
+				case <-hookEntered:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for first mutation to reach hook")
+				}
+
+				// Launch identical retry while the first mutation is still uncommitted.
+				retryDone := make(chan error, 1)
+				go func() {
+					retryDone <- tc.callRetry(ctx, eng, id)
+				}()
+
+				// Retry MUST block rather than returning nil for an uncommitted defer/sentinel.
+				select {
+				case err := <-retryDone:
+					t.Fatalf("retry returned prematurely while first mutation uncommitted: err=%v", err)
+				case <-time.After(40 * time.Millisecond):
+				}
+
+				if fenceBeforeCommit {
+					if _, _, _, err := eng.Fence(); err != nil {
+						t.Fatalf("Fence: %v", err)
+					}
+					select {
+					case err := <-retryDone:
+						if !errors.Is(err, engine.ErrFenced) {
+							t.Fatalf("retry after Fence = %v, want ErrFenced", err)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatalf("timed out waiting for retry to wake on Fence")
+					}
+					releaseHook <- engine.ErrFenced
+					if err := <-firstDone; !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+						t.Fatalf("first call after fenced hook = %v, want ErrMutationOutcomeUnknown", err)
+					}
+				} else {
+					releaseHook <- nil
+					firstErr := <-firstDone
+					if tc.wantFirst != nil {
+						if !errors.Is(firstErr, tc.wantFirst) {
+							t.Fatalf("first call = %v, want %v", firstErr, tc.wantFirst)
+						}
+					} else if firstErr != nil {
+						t.Fatalf("first call = %v, want nil", firstErr)
+					}
+					select {
+					case err := <-retryDone:
+						if err != nil {
+							t.Fatalf("retry after commit = %v, want nil", err)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatalf("timed out waiting for retry after commit")
+					}
+				}
+			})
+		}
 	}
 }

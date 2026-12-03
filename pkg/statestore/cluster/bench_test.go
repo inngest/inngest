@@ -31,7 +31,7 @@ type benchTCPCluster struct {
 	cancel     context.CancelFunc
 }
 
-func newBench2NodeTCPCluster(b *testing.B, walDelay time.Duration) *benchTCPCluster {
+func newBench2NodeTCPCluster(b *testing.B) *benchTCPCluster {
 	b.Helper()
 
 	clk := sys.NewRealClock()
@@ -102,7 +102,6 @@ func newBench2NodeTCPCluster(b *testing.B, walDelay time.Duration) *benchTCPClus
 			Clock:          clk,
 			Coordinator:    coord,
 			Transport:      transports[id],
-			WALDelay:       walDelay,
 			CommitLevel:    cluster.CommitLevelAll,
 			ReportInterval: 200 * time.Millisecond,
 			EngineOpts: []engine.Option{
@@ -284,7 +283,7 @@ func reportBenchMetrics(b *testing.B, samplesNS []int64, totalOps int64, elapsed
 // LoadExecutionState throughput and latency over a real 2-node loopback TCP
 // cluster (RF=2, 16 run shards, 4 idem shards).
 func BenchmarkCluster2NodeTCPHotRead(b *testing.B) {
-	bc := newBench2NodeTCPCluster(b, 2*time.Millisecond)
+	bc := newBench2NodeTCPCluster(b)
 	defer bc.close()
 	ctx := context.Background()
 
@@ -362,75 +361,66 @@ func BenchmarkCluster2NodeTCPHotRead(b *testing.B) {
 }
 
 // BenchmarkCluster2NodeTCPHotWriteCommitLevelTwo measures parallel
-// Create + SaveStep + Delete lifecycles under RF=2 CommitLevelTwo over loopback
-// TCP with both T_wal=2ms and T_wal=0.
+// Create + SaveStep + Delete lifecycles under RF=2 CommitLevelAll over loopback
+// TCP.
 func BenchmarkCluster2NodeTCPHotWriteCommitLevelTwo(b *testing.B) {
-	runWriteBench := func(b *testing.B, walDelay time.Duration) {
-		bc := newBench2NodeTCPCluster(b, walDelay)
-		defer func() {
-			b.StopTimer()
-			bc.close()
-		}()
-		ctx := context.Background()
-		stepPayload := []byte(`{"result":"ok","payload":"hot-write-step"}`)
-
-		var (
-			mu      sync.Mutex
-			samples = make([]int64, 0, b.N*3)
-			seq     atomic.Uint64
-		)
-
-		b.ResetTimer()
-		startAll := time.Now()
-		b.RunParallel(func(pb *testing.PB) {
-			local := make([]int64, 0, 1024)
-			for pb.Next() {
-				s := seq.Add(1)
-				id := benchRunID(uint64(time.Now().UnixMilli()), s)
-
-				t0 := time.Now()
-				if _, err := bc.client.Create(ctx, benchCreateState(id)); err != nil {
-					b.Errorf("Create: %v", err)
-					return
-				}
-				local = append(local, time.Since(t0).Nanoseconds())
-
-				t1 := time.Now()
-				if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload); err != nil {
-					b.Errorf("SaveStep: %v", err)
-					return
-				}
-				local = append(local, time.Since(t1).Nanoseconds())
-
-				t2 := time.Now()
-				if err := bc.client.Delete(ctx, id); err != nil {
-					b.Errorf("Delete: %v", err)
-					return
-				}
-				local = append(local, time.Since(t2).Nanoseconds())
-			}
-			mu.Lock()
-			samples = append(samples, local...)
-			mu.Unlock()
-		})
-		elapsed := time.Since(startAll)
+	bc := newBench2NodeTCPCluster(b)
+	defer func() {
 		b.StopTimer()
-		reportBenchMetrics(b, samples, int64(len(samples)), elapsed)
-	}
+		bc.close()
+	}()
+	ctx := context.Background()
+	stepPayload := []byte(`{"result":"ok","payload":"hot-write-step"}`)
 
-	b.Run("TWAL_2ms", func(b *testing.B) {
-		runWriteBench(b, 2*time.Millisecond)
+	var (
+		mu      sync.Mutex
+		samples = make([]int64, 0, b.N*3)
+		seq     atomic.Uint64
+	)
+
+	b.ResetTimer()
+	startAll := time.Now()
+	b.RunParallel(func(pb *testing.PB) {
+		local := make([]int64, 0, 1024)
+		for pb.Next() {
+			s := seq.Add(1)
+			id := benchRunID(uint64(time.Now().UnixMilli()), s)
+
+			t0 := time.Now()
+			if _, err := bc.client.Create(ctx, benchCreateState(id)); err != nil {
+				b.Errorf("Create: %v", err)
+				return
+			}
+			local = append(local, time.Since(t0).Nanoseconds())
+
+			t1 := time.Now()
+			if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload); err != nil {
+				b.Errorf("SaveStep: %v", err)
+				return
+			}
+			local = append(local, time.Since(t1).Nanoseconds())
+
+			t2 := time.Now()
+			if err := bc.client.Delete(ctx, id); err != nil {
+				b.Errorf("Delete: %v", err)
+				return
+			}
+			local = append(local, time.Since(t2).Nanoseconds())
+		}
+		mu.Lock()
+		samples = append(samples, local...)
+		mu.Unlock()
 	})
-	b.Run("TWAL_0", func(b *testing.B) {
-		runWriteBench(b, 0)
-	})
+	elapsed := time.Since(startAll)
+	b.StopTimer()
+	reportBenchMetrics(b, samples, int64(len(samples)), elapsed)
 }
 
 // BenchmarkCluster2NodeTCPMixedWorkload measures an 80% read (LoadMetadata /
 // LoadExecutionState) and 20% write (SaveStep) workload under RF=2
 // CommitLevelTwo with T_wal=2ms over loopback TCP.
 func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
-	bc := newBench2NodeTCPCluster(b, 2*time.Millisecond)
+	bc := newBench2NodeTCPCluster(b)
 	defer func() {
 		b.StopTimer()
 		bc.close()

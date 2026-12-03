@@ -1557,27 +1557,6 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 	return nil, ErrNotLeader
 }
 
-// SetWALDelay updates a specific storage node's WAL group-commit delay live.
-// nodeAddrOrID may be either a node ID present in the routing table or a direct
-// network address.
-func (c *Client) SetWALDelay(ctx context.Context, nodeAddrOrID string, delay time.Duration) error {
-	addr := nodeAddrOrID
-	if tbl, err := c.ensureTable(ctx); err == nil && tbl != nil {
-		if row, ok := tbl.Node(nodeAddrOrID); ok && row.Addr != "" {
-			addr = row.Addr
-		}
-	}
-	payload := EncodeAdminSetWALDelayReq(AdminSetWALDelayReq{DelayNS: delay.Nanoseconds()})
-	respID, respBytes, err := c.transport.Call(ctx, addr, MsgAdminSetWALDelay, payload)
-	if err != nil {
-		return err
-	}
-	if respID != MsgAdminSetWALDelay {
-		return fmt.Errorf("%w: unexpected SetWALDelay response id %d", ErrInvalidMessage, respID)
-	}
-	return DecodeErrorResp(respBytes)
-}
-
 // AddEpoch schedules a new future placement epoch starting at startMS (enforcing
 // startMS >= leader clock + MinEpochLeadMS) and updates the client's cached table.
 func (c *Client) AddEpoch(ctx context.Context, startMS int64, shards []WeightedShard) (*Table, error) {
@@ -1650,6 +1629,62 @@ func (c *Client) DrainNode(ctx context.Context, nodeID string, drain bool) error
 		Drain:  drain,
 	})
 	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminDrainNode, payload, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// ForceRemoveMember forcibly removes a dead non-primary member from shardID's
+// InSync set without primary participation (operator escape hatch) and
+// refreshes the client's routing table.
+func (c *Client) ForceRemoveMember(ctx context.Context, shardID uint32, nodeID string) error {
+	payload := EncodeAdminForceRemoveMemberReq(AdminForceRemoveMemberReq{
+		ShardID: shardID,
+		NodeID:  nodeID,
+	})
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminForceRemoveMember, payload, false, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// ForceElect forcibly elects candidateNodeID (which must be in InSync or
+// PreBarrierInSync) as primary for shardID with InSync reset to
+// [candidateNodeID] and WaitLeaseBeforeOpen enabled, then refreshes the
+// client's routing table.
+func (c *Client) ForceElect(ctx context.Context, shardID uint32, candidateNodeID string) error {
+	return c.forceElect(ctx, shardID, candidateNodeID, false)
+}
+
+// ForceElectAllowDataLoss forcibly elects any non-removed replica
+// candidateNodeID (including out-of-sync replicas, explicitly permitting data
+// loss) as primary for shardID with InSync reset to [candidateNodeID] and
+// WaitLeaseBeforeOpen enabled, then refreshes the client's routing table.
+func (c *Client) ForceElectAllowDataLoss(ctx context.Context, shardID uint32, candidateNodeID string) error {
+	return c.forceElect(ctx, shardID, candidateNodeID, true)
+}
+
+func (c *Client) forceElect(ctx context.Context, shardID uint32, candidateNodeID string, allowDataLoss bool) error {
+	payload := EncodeAdminForceElectReq(AdminForceElectReq{
+		ShardID:         shardID,
+		CandidateNodeID: candidateNodeID,
+		AllowDataLoss:   allowDataLoss,
+	})
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminForceElect, payload, false, func(b []byte) (error, error) {
 		return DecodeErrorResp(b), nil
 	})
 	if err != nil {

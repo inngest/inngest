@@ -322,6 +322,26 @@ func (t *Tail) PrevStateFor(lsn uint64) (prevLSN uint64, prevPrefixHash uint64, 
 	return 0, 0, false
 }
 
+// MatchesAnchor reports whether the tail's retained history matches the exact
+// (lsn, term, prefixHash) anchor at either its base watermark or a ring entry.
+func (t *Tail) MatchesAnchor(lsn, term, prefixHash uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if lsn == 0 {
+		return term == 0 && prefixHash == 0 && t.baseLSN == 0
+	}
+	if lsn == t.baseLSN {
+		return t.basePrefixHash != 0 && t.basePrefixHash == prefixHash && (t.baseTerm == 0 || t.baseTerm == term)
+	}
+	if t.count > 0 && lsn >= t.minLSN && lsn <= t.maxLSN {
+		idx := (t.head + int(lsn-t.minLSN)) % len(t.ring)
+		rec := t.ring[idx]
+		return rec.LSN == lsn && rec.Term == term && rec.PrefixHash != 0 && rec.PrefixHash == prefixHash
+	}
+	return false
+}
+
 // Subscribe atomically captures the current head LSN as snapLSN and registers a
 // non-blocking live subscriber channel that receives every subsequent Append
 // with LSN > snapLSN.

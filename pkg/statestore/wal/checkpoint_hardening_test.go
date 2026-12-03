@@ -1,0 +1,807 @@
+package wal_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+type ckptFaultFS struct {
+	*sim.SimFS
+
+	mu              sync.Mutex
+	failOpen        string
+	failPwrite      string
+	failTruncate    string
+	failFdatasync   string
+	failClose       string
+	failRename      bool
+	failSyncDir     bool
+	errInjected     error
+	blockFdatasync  string
+	inFdatasync     chan struct{}
+	releaseFdatasync chan struct{}
+	blockedOnce     bool
+}
+
+func newCkptFaultFS(seed uint64) *ckptFaultFS {
+	return &ckptFaultFS{
+		SimFS:       sim.NewSimFS(sim.NewRand(seed)),
+		errInjected: errors.New("injected disk I/O error"),
+	}
+}
+
+func (f *ckptFaultFS) matchName(pattern, name string) bool {
+	if pattern == "" {
+		return false
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(name, strings.TrimSuffix(pattern, "*"))
+	}
+	return name == pattern
+}
+
+func (f *ckptFaultFS) Open(name string) (sys.File, error) {
+	f.mu.Lock()
+	shouldFail := f.matchName(f.failOpen, name)
+	err := f.errInjected
+	f.mu.Unlock()
+	if shouldFail {
+		return nil, err
+	}
+	inner, err := f.SimFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &ckptFaultFile{File: inner, fs: f, name: name}, nil
+}
+
+func (f *ckptFaultFS) Rename(oldName, newName string) error {
+	f.mu.Lock()
+	shouldFail := f.failRename
+	err := f.errInjected
+	f.mu.Unlock()
+	if shouldFail {
+		return err
+	}
+	return f.SimFS.Rename(oldName, newName)
+}
+
+func (f *ckptFaultFS) SyncDir() error {
+	f.mu.Lock()
+	shouldFail := f.failSyncDir
+	err := f.errInjected
+	f.mu.Unlock()
+	if shouldFail {
+		return err
+	}
+	return f.SimFS.SyncDir()
+}
+
+func (f *ckptFaultFS) Lock(name string) (io.Closer, error) {
+	return f.SimFS.Lock(name)
+}
+
+type ckptFaultFile struct {
+	sys.File
+	fs   *ckptFaultFS
+	name string
+}
+
+func (cf *ckptFaultFile) Pwrite(p []byte, off int64) (int, error) {
+	cf.fs.mu.Lock()
+	shouldFail := cf.fs.matchName(cf.fs.failPwrite, cf.name)
+	err := cf.fs.errInjected
+	cf.fs.mu.Unlock()
+	if shouldFail {
+		return 0, err
+	}
+	return cf.File.Pwrite(p, off)
+}
+
+func (cf *ckptFaultFile) Truncate(size int64) error {
+	cf.fs.mu.Lock()
+	shouldFail := cf.fs.matchName(cf.fs.failTruncate, cf.name)
+	err := cf.fs.errInjected
+	cf.fs.mu.Unlock()
+	if shouldFail {
+		return err
+	}
+	return cf.File.Truncate(size)
+}
+
+func (cf *ckptFaultFile) Fdatasync() error {
+	cf.fs.mu.Lock()
+	shouldFail := cf.fs.matchName(cf.fs.failFdatasync, cf.name)
+	err := cf.fs.errInjected
+	shouldBlock := !cf.fs.blockedOnce && cf.fs.matchName(cf.fs.blockFdatasync, cf.name)
+	inCh := cf.fs.inFdatasync
+	relCh := cf.fs.releaseFdatasync
+	if shouldBlock {
+		cf.fs.blockedOnce = true
+	}
+	cf.fs.mu.Unlock()
+
+	if shouldBlock {
+		close(inCh)
+		<-relCh
+	}
+	if shouldFail {
+		return err
+	}
+	return cf.File.Fdatasync()
+}
+
+func (cf *ckptFaultFile) Close() error {
+	cf.fs.mu.Lock()
+	shouldFail := cf.fs.matchName(cf.fs.failClose, cf.name)
+	err := cf.fs.errInjected
+	cf.fs.mu.Unlock()
+	if shouldFail {
+		_ = cf.File.Close()
+		return err
+	}
+	return cf.File.Close()
+}
+
+func TestNodeWALCoordinator_ReclaimConcurrentResetNeverWritesStaleCheckpoint(t *testing.T) {
+	t.Run("WriteCheckpointsGuarded_RejectsStaleResetGen", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8101))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		for i := 1; i <= 50; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("pre-%d", i)),
+			}); err != nil {
+				t.Fatalf("append pre %d: %v", i, err)
+			}
+		}
+		if err := w.SetCheckpoint(1, 45); err != nil {
+			t.Fatalf("SetCheckpoint(45): %v", err)
+		}
+
+		// Snapshot WAL reset generations before reset.
+		staleGens := w.ShardResetGens()
+		if staleGens != nil {
+			t.Fatalf("expected nil ShardResetGens before any reset, got %v", staleGens)
+		}
+
+		// Reset shard 1 to LSN 10 (lowers checkpoint to 11), then advance post-reset
+		// DurableLSN past the old pre-reset checkpoint (to 60).
+		if err := w.AppendShardReset(1, 2, 10, 0xCAFE); err != nil {
+			t.Fatalf("AppendShardReset: %v", err)
+		}
+		if got := w.Checkpoint(1); got != 11 {
+			t.Fatalf("Checkpoint(1) after reset = %d, want 11", got)
+		}
+		if got := w.ShardResetGen(1); got != 1 {
+			t.Fatalf("ShardResetGen(1) after reset = %d, want 1", got)
+		}
+		for i := 11; i <= 60; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    2,
+				Payload: []byte(fmt.Sprintf("post-%d", i)),
+			}); err != nil {
+				t.Fatalf("append post %d: %v", i, err)
+			}
+		}
+
+		// Stale pre-reset checkpoint write with pre-reset generation must be ignored.
+		if err := w.WriteCheckpointsGuarded(map[uint32]uint64{1: 51}, staleGens, nil); err != nil {
+			t.Fatalf("WriteCheckpointsGuarded stale: %v", err)
+		}
+		if got := w.Checkpoint(1); got != 11 {
+			t.Fatalf("stale WriteCheckpointsGuarded overwrote post-reset Checkpoint(1): got %d, want 11", got)
+		}
+
+		// A fresh generation snapshot allows advancing the post-reset checkpoint.
+		freshGens := w.ShardResetGens()
+		if err := w.WriteCheckpointsGuarded(map[uint32]uint64{1: 25}, freshGens, nil); err != nil {
+			t.Fatalf("WriteCheckpointsGuarded fresh: %v", err)
+		}
+		if got := w.Checkpoint(1); got != 25 {
+			t.Fatalf("fresh WriteCheckpointsGuarded Checkpoint(1) = %d, want 25", got)
+		}
+	})
+
+	t.Run("CoordinatorReclaim_PausedBeforeCkptLockAndReset", func(t *testing.T) {
+		fs := newCkptFaultFS(8102)
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		defer func() { _ = coord.Close() }()
+
+		for i := 1; i <= 50; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("s1-pre-%d", i)),
+			}); err != nil {
+				t.Fatalf("append s1 pre %d: %v", i, err)
+			}
+		}
+		for i := 1; i <= 5; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("s2-%d", i)),
+			}); err != nil {
+				t.Fatalf("append s2 %d: %v", i, err)
+			}
+		}
+
+		coord.RegisterShard(1)
+		coord.UpdateCheckpoint(1, 51)
+		if err := w.SetCheckpoint(1, 20); err != nil {
+			t.Fatalf("SetCheckpoint(1, 20): %v", err)
+		}
+
+		// Hold w.ckptMu via a blocked SetCheckpoint(2, 5) so coord.Reclaim snapshots
+		// shard 1's pre-reset checkpoint (51), releases c.mu.RLock(), and blocks on w.ckptMu.
+		inCkpt := make(chan struct{})
+		releaseCkpt := make(chan struct{})
+		fs.mu.Lock()
+		fs.blockFdatasync = "wal.ckpt.tmp"
+		fs.inFdatasync = inCkpt
+		fs.releaseFdatasync = releaseCkpt
+		fs.mu.Unlock()
+
+		holderDone := make(chan error, 1)
+		go func() {
+			holderDone <- w.SetCheckpoint(2, 5)
+		}()
+		<-inCkpt
+
+		reclaimDone := make(chan error, 1)
+		go func() {
+			_, rErr := coord.Reclaim(0)
+			reclaimDone <- rErr
+		}()
+
+		// Give Reclaim a moment to snapshot shard 1 = 51 and block on w.ckptMu,
+		// then reset shard 1's coordinator checkpoint before releasing w.ckptMu.
+		time.Sleep(15 * time.Millisecond)
+		coord.ResetShardCheckpoint(1, 11)
+		close(releaseCkpt)
+
+		if err := <-holderDone; err != nil {
+			t.Fatalf("SetCheckpoint holder: %v", err)
+		}
+		if err := <-reclaimDone; err != nil {
+			t.Fatalf("Reclaim: %v", err)
+		}
+
+		// Reclaim must NOT have written the stale pre-reset checkpoint 51.
+		if got := w.Checkpoint(1); got != 20 {
+			t.Fatalf("Checkpoint(1) after ResetShardCheckpoint race = %d, want unchanged 20", got)
+		}
+	})
+
+	t.Run("ConcurrentHammer_ReclaimVsResetAndAdvance", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8103))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		defer func() { _ = coord.Close() }()
+
+		coord.RegisterShard(1)
+		coord.RegisterShard(2)
+		for i := 1; i <= 30; i++ {
+			if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("init")}); err != nil {
+				t.Fatalf("init s1: %v", err)
+			}
+			if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 2, Term: 1, Payload: []byte("init")}); err != nil {
+				t.Fatalf("init s2: %v", err)
+			}
+		}
+		coord.UpdateCheckpoint(2, 31)
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					_, _ = coord.Reclaim(0)
+				}
+			}()
+		}
+
+		// Repeatedly raise shard 1's checkpoint to 31, then reset shard 1 down to
+		// baseline 5 (ckpt 6) and advance post-reset DurableLSN to 35 WITHOUT
+		// advancing shard 1's coordinator checkpoint above 6.
+		for round := range 25 {
+			term := uint64(round + 2)
+			coord.UpdateCheckpoint(1, 31)
+			time.Sleep(time.Millisecond)
+
+			coord.ResetShardCheckpoint(1, 6)
+			if err := w.AppendShardReset(1, term, 5, uint64(0x1000+round)); err != nil {
+				t.Fatalf("round %d AppendShardReset: %v", round, err)
+			}
+			for lsn := uint64(6); lsn <= 35; lsn++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    term,
+					LSN:     lsn,
+					Payload: []byte("post-reset"),
+				}); err != nil {
+					t.Fatalf("round %d append %d: %v", round, lsn, err)
+				}
+			}
+			// Give concurrent Reclaim passes time to settle and verify none wrote a
+			// stale pre-reset checkpoint (> 6) onto wal.ckpt.
+			if got := w.Checkpoint(1); got > 6 {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("round %d: stale pre-reset checkpoint leaked to wal.ckpt: got %d, want <= 6", round, got)
+			}
+		}
+
+		stop.Store(true)
+		wg.Wait()
+		if got := w.Checkpoint(1); got > 6 {
+			t.Fatalf("final Checkpoint(1) = %d, want <= 6", got)
+		}
+	})
+}
+
+func TestAppendShardReset_FailureBeforeDurabilityLeavesPriorCheckpointIntact(t *testing.T) {
+	cases := []struct {
+		name string
+		arm  func(fs *ckptFaultFS)
+	}{
+		{
+			name: "fdatasync_failure",
+			arm:  func(fs *ckptFaultFS) { fs.failFdatasync = "wal-*" },
+		},
+		{
+			name: "pwrite_failure",
+			arm:  func(fs *ckptFaultFS) { fs.failPwrite = "wal-*" },
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newCkptFaultFS(uint64(8200 + idx))
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			for i := 1; i <= 20; i++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte(fmt.Sprintf("rec-%d", i)),
+				}); err != nil {
+					t.Fatalf("Append %d: %v", i, err)
+				}
+			}
+			if err := w.SetCheckpoint(1, 20); err != nil {
+				t.Fatalf("SetCheckpoint(20): %v", err)
+			}
+			if got := w.Checkpoint(1); got != 20 {
+				t.Fatalf("Checkpoint(1) before reset = %d, want 20", got)
+			}
+
+			fs.mu.Lock()
+			tc.arm(fs)
+			fs.mu.Unlock()
+
+			beforeSyncDir := fs.Stats().SyncDirCount
+			err = w.AppendShardReset(1, 2, 5, 0xBEEF)
+			if !errors.Is(err, wal.ErrWALHalted) {
+				t.Fatalf("AppendShardReset error = %v, want ErrWALHalted", err)
+			}
+			if got := w.Checkpoint(1); got != 20 {
+				t.Fatalf("in-memory Checkpoint(1) after failed reset = %d, want 20", got)
+			}
+			if got := fs.Stats().SyncDirCount; got != beforeSyncDir {
+				t.Fatalf("SyncDirCount changed from %d to %d despite failed AppendShardReset (wal.ckpt must not be rewritten before RecShardReset is durable)", beforeSyncDir, got)
+			}
+			_ = w.Close()
+
+			// Simulate power loss dropping any unsynced page-cache writes from the
+			// failed segment Fdatasync, then reopen and verify prior wal.ckpt=20 is intact.
+			fs.SimFS.Crash(sim.PowerLossDropAll)
+
+			w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("reopen after failed reset: %v", err)
+			}
+			defer func() { _ = w2.Close() }()
+
+			if got := w2.Checkpoint(1); got != 20 {
+				t.Fatalf("reopened Checkpoint(1) = %d, want intact 20", got)
+			}
+			if got := w2.ShardDurableLSN(1); got != 20 {
+				t.Fatalf("reopened ShardDurableLSN(1) = %d, want 20", got)
+			}
+		})
+	}
+}
+
+func TestPersistCheckpoints_HaltsWALOnEveryIOError(t *testing.T) {
+	cases := []struct {
+		name string
+		arm  func(fs *ckptFaultFS)
+	}{
+		{name: "open_tmp", arm: func(fs *ckptFaultFS) { fs.failOpen = "wal.ckpt.tmp" }},
+		{name: "pwrite_tmp", arm: func(fs *ckptFaultFS) { fs.failPwrite = "wal.ckpt.tmp" }},
+		{name: "truncate_tmp", arm: func(fs *ckptFaultFS) { fs.failTruncate = "wal.ckpt.tmp" }},
+		{name: "fdatasync_tmp", arm: func(fs *ckptFaultFS) { fs.failFdatasync = "wal.ckpt.tmp" }},
+		{name: "close_tmp", arm: func(fs *ckptFaultFS) { fs.failClose = "wal.ckpt.tmp" }},
+		{name: "rename", arm: func(fs *ckptFaultFS) { fs.failRename = true }},
+		{name: "syncdir", arm: func(fs *ckptFaultFS) { fs.failSyncDir = true }},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newCkptFaultFS(uint64(8300 + idx))
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = w.Close() }()
+
+			for i := 1; i <= 5; i++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte(fmt.Sprintf("p%d", i)),
+				}); err != nil {
+					t.Fatalf("Append %d: %v", i, err)
+				}
+			}
+			if err := w.SetCheckpoint(1, 2); err != nil {
+				t.Fatalf("initial SetCheckpoint(2): %v", err)
+			}
+
+			fs.mu.Lock()
+			tc.arm(fs)
+			fs.mu.Unlock()
+
+			err = w.SetCheckpoint(1, 5)
+			if !errors.Is(err, wal.ErrWALHalted) {
+				t.Fatalf("SetCheckpoint on %s error = %v, want ErrWALHalted", tc.name, err)
+			}
+			if got := w.Checkpoint(1); got != 2 {
+				t.Fatalf("in-memory Checkpoint(1) = %d, want rolled-back 2", got)
+			}
+
+			// Clear fault injection and confirm halt is latched permanently.
+			fs.mu.Lock()
+			fs.failOpen = ""
+			fs.failPwrite = ""
+			fs.failTruncate = ""
+			fs.failFdatasync = ""
+			fs.failClose = ""
+			fs.failRename = false
+			fs.failSyncDir = false
+			fs.mu.Unlock()
+
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte("after-halt"),
+			}); !errors.Is(err, wal.ErrWALHalted) {
+				t.Fatalf("subsequent Append after %s error = %v, want ErrWALHalted", tc.name, err)
+			}
+			if err := w.SetCheckpoint(1, 5); !errors.Is(err, wal.ErrWALHalted) {
+				t.Fatalf("subsequent SetCheckpoint after %s error = %v, want ErrWALHalted", tc.name, err)
+			}
+		})
+	}
+}
+
+func readWALCkptBytes(t *testing.T, fs sys.FileStore) []byte {
+	t.Helper()
+	f, err := fs.Open("wal.ckpt")
+	if err != nil {
+		t.Fatalf("open wal.ckpt: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	sz, err := f.Size()
+	if err != nil {
+		t.Fatalf("stat wal.ckpt: %v", err)
+	}
+	buf := make([]byte, sz)
+	n, err := f.Pread(buf, 0)
+	if err != nil || int64(n) != sz {
+		t.Fatalf("read wal.ckpt: n=%d sz=%d err=%v", n, sz, err)
+	}
+	return buf
+}
+
+func TestLoadCheckpoint_PersistsClampedStaleCheckpointOnOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		resetBaseLSN   uint64
+		wantClampedCkp uint64
+	}{
+		{name: "non_zero_reset_base", resetBaseLSN: 10, wantClampedCkp: 11},
+		{name: "zero_reset_base", resetBaseLSN: 0, wantClampedCkp: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newCkptFaultFS(8400 + tc.resetBaseLSN)
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			for i := 1; i <= 50; i++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte(fmt.Sprintf("pre-%d", i)),
+				}); err != nil {
+					t.Fatalf("Append %d: %v", i, err)
+				}
+			}
+			if err := w.SetCheckpoint(1, 50); err != nil {
+				t.Fatalf("SetCheckpoint(50): %v", err)
+			}
+			staleCkptBytes := readWALCkptBytes(t, fs.SimFS)
+
+			// Simulate a crash right after RecShardReset becomes durable on
+			// disk but before persistCheckpointsLocked rewrites wal.ckpt.
+			fs.mu.Lock()
+			fs.failOpen = "wal.ckpt.tmp"
+			fs.mu.Unlock()
+
+			err = w.AppendShardReset(1, 2, tc.resetBaseLSN, 0xCAFE)
+			if !errors.Is(err, wal.ErrWALHalted) {
+				t.Fatalf("AppendShardReset err = %v, want ErrWALHalted", err)
+			}
+			_ = w.Close()
+
+			// Confirm wal.ckpt on disk still holds the stale pre-reset value (50).
+			if got := readWALCkptBytes(t, fs.SimFS); !bytes.Equal(got, staleCkptBytes) {
+				t.Fatalf("expected stale wal.ckpt bytes to remain untouched after injected crash")
+			}
+
+			// First Open after crash must clamp the stale checkpoint AND rewrite
+			// wal.ckpt on disk before returning.
+			fs.mu.Lock()
+			fs.failOpen = ""
+			fs.mu.Unlock()
+
+			w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("first reopen: %v", err)
+			}
+			if got := w2.Checkpoint(1); got != tc.wantClampedCkp {
+				t.Fatalf("Checkpoint(1) after first Open = %d, want %d", got, tc.wantClampedCkp)
+			}
+			if got := w2.ShardDurableLSN(1); got != tc.resetBaseLSN {
+				t.Fatalf("ShardDurableLSN(1) after first Open = %d, want %d", got, tc.resetBaseLSN)
+			}
+			rewrittenCkptBytes := readWALCkptBytes(t, fs.SimFS)
+			if bytes.Equal(rewrittenCkptBytes, staleCkptBytes) {
+				t.Fatalf("wal.ckpt on disk was NOT rewritten after loadCheckpoint clamped stale entry")
+			}
+
+			// Append post-reset records, seal the segment containing RecShardReset,
+			// append one more record into the new segment, and reclaim the old
+			// segment WITHOUT calling SetCheckpoint so wal.ckpt relies on what
+			// loadCheckpoint persisted.
+			for lsn := tc.resetBaseLSN + 1; lsn <= tc.resetBaseLSN+4; lsn++ {
+				if _, err := w2.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    2,
+					LSN:     lsn,
+					Payload: []byte(fmt.Sprintf("post-%d", lsn)),
+				}); err != nil {
+					t.Fatalf("post-reset Append %d: %v", lsn, err)
+				}
+			}
+			if err := w2.SealActiveSegment(); err != nil {
+				t.Fatalf("SealActiveSegment: %v", err)
+			}
+			finalLSN := tc.resetBaseLSN + 5
+			if _, err := w2.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    2,
+				LSN:     finalLSN,
+				Payload: []byte("new-seg"),
+			}); err != nil {
+				t.Fatalf("Append in new segment: %v", err)
+			}
+			reclaimed, err := w2.Reclaim(func(uint32) uint64 { return finalLSN }, 0)
+			if err != nil {
+				t.Fatalf("Reclaim: %v", err)
+			}
+			if reclaimed == 0 {
+				t.Fatalf("expected segment containing RecShardReset to be reclaimed")
+			}
+			if err := w2.Close(); err != nil {
+				t.Fatalf("close w2: %v", err)
+			}
+
+			// Second Open after reclaiming the RecShardReset segment must NOT
+			// resurrect the stale checkpoint (50) or jump DurableLSN to 49.
+			w3, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("second reopen: %v", err)
+			}
+			defer func() { _ = w3.Close() }()
+
+			if got := w3.ShardDurableLSN(1); got != finalLSN {
+				t.Fatalf("ShardDurableLSN(1) after second Open = %d, want %d (stale checkpoint resurrected!)", got, finalLSN)
+			}
+			if got := w3.Checkpoint(1); got != tc.wantClampedCkp {
+				t.Fatalf("Checkpoint(1) after second Open = %d, want %d", got, tc.wantClampedCkp)
+			}
+		})
+	}
+}
+
+func TestShardResetAnchor_LiveAndAfterCrashRecovery(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(8501))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if _, ok := w.ShardResetAnchor(1); ok {
+		t.Fatalf("expected no ShardResetAnchor before any reset")
+	}
+
+	for i := 1; i <= 5; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("r-%d", i)),
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	const (
+		anchorTerm1 uint64 = 3
+		anchorLSN1  uint64 = 10
+		anchorHash1 uint64 = 0x1122334455667788
+	)
+	if err := w.AppendShardReset(1, anchorTerm1, anchorLSN1, anchorHash1); err != nil {
+		t.Fatalf("AppendShardReset 1: %v", err)
+	}
+
+	checkAnchor := func(label string, target *wal.WAL, wantTerm, wantLSN, wantHash uint64) {
+		t.Helper()
+		rec, ok := target.ShardResetAnchor(1)
+		if !ok {
+			t.Fatalf("%s: ShardResetAnchor(1) ok=false, want true", label)
+		}
+		if rec.Type != wal.RecShardReset || rec.ShardID != 1 || rec.Term != wantTerm || rec.LSN != wantLSN || rec.PrefixHash != wantHash {
+			t.Fatalf("%s: ShardResetAnchor(1) = %+v, want {Type:RecShardReset ShardID:1 Term:%d LSN:%d PrefixHash:0x%x}",
+				label, rec, wantTerm, wantLSN, wantHash)
+		}
+		if _, ok := target.ShardResetAnchor(2); ok {
+			t.Fatalf("%s: unexpected ShardResetAnchor for unrelated shard 2", label)
+		}
+	}
+
+	checkAnchor("live after first reset", w, anchorTerm1, anchorLSN1, anchorHash1)
+	if err := w.Close(); err != nil {
+		t.Fatalf("close w: %v", err)
+	}
+
+	// Reopen with RecShardReset in an unsealed active segment.
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen unsealed: %v", err)
+	}
+	checkAnchor("after unsealed recovery", w2, anchorTerm1, anchorLSN1, anchorHash1)
+
+	// Seal the segment containing the first reset, append a post-reset record,
+	// and reopen to verify sealed-segment recovery reconstructs the anchor too.
+	if _, err := w2.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    anchorTerm1,
+		LSN:     anchorLSN1 + 1,
+		Payload: []byte("after-reset-1"),
+	}); err != nil {
+		t.Fatalf("Append after reset 1: %v", err)
+	}
+	if err := w2.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("close w2: %v", err)
+	}
+
+	w3, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen sealed: %v", err)
+	}
+	checkAnchor("after sealed recovery", w3, anchorTerm1, anchorLSN1, anchorHash1)
+
+	// A newer RecShardReset updates the anchor both live and across recovery.
+	const (
+		anchorTerm2 uint64 = 4
+		anchorLSN2  uint64 = 25
+		anchorHash2 uint64 = 0x8877665544332211
+	)
+	if err := w3.AppendShardReset(1, anchorTerm2, anchorLSN2, anchorHash2); err != nil {
+		t.Fatalf("AppendShardReset 2: %v", err)
+	}
+	checkAnchor("live after second reset", w3, anchorTerm2, anchorLSN2, anchorHash2)
+	if err := w3.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment 2: %v", err)
+	}
+	if _, err := w3.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    anchorTerm2,
+		LSN:     anchorLSN2 + 1,
+		Payload: []byte("seg-3"),
+	}); err != nil {
+		t.Fatalf("Append seg-3: %v", err)
+	}
+	if err := w3.Close(); err != nil {
+		t.Fatalf("close w3: %v", err)
+	}
+
+	w4, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen after second reset: %v", err)
+	}
+	defer func() { _ = w4.Close() }()
+	checkAnchor("after second reset recovery", w4, anchorTerm2, anchorLSN2, anchorHash2)
+
+	// Reclaiming the segment containing RecShardReset clears the anchor cleanly.
+	reclaimed, err := w4.Reclaim(func(uint32) uint64 { return anchorLSN2 + 1 }, 0)
+	if err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	if reclaimed == 0 {
+		t.Fatalf("expected sealed segments with RecShardReset to be reclaimed")
+	}
+	if _, ok := w4.ShardResetAnchor(1); ok {
+		t.Fatalf("expected ShardResetAnchor(1) to be cleared after reclaiming reset segment")
+	}
+}

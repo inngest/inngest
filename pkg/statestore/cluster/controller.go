@@ -10,18 +10,28 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
-// FenceFunc actively fences an old primary for (nodeID, shardID, term).
-// Returning nil confirms the old primary has stopped serving and allows the
-// controller to promote a new primary without waiting for the old lease bound.
-type FenceFunc func(ctx context.Context, nodeID string, shardID uint32, term uint64) error
+// TransferPrepareResult captures the primary's attested process identity,
+// ownership term/epoch, and flushed committed LSN after self-fencing for a
+// planned leadership transfer.
+type TransferPrepareResult struct {
+	BootID       string
+	Term         uint64
+	Epoch        uint64
+	CommittedLSN uint64
+}
 
 // TransferPrepareFunc asks the current primary on nodeID to quiesce writes and
 // flush its WAL before proposing CmdTransferPrimary for shardID at expectedTerm.
-type TransferPrepareFunc func(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) error
+type TransferPrepareFunc func(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) (TransferPrepareResult, error)
 
-type leaseBookProvider interface {
-	LeaseBook() *CoordinatorLeaseBook
-}
+// TransferAbortFunc asks the primary replica on nodeID to unwind a prepared
+// planned transfer at term when CmdTransferPrimary is deterministically
+// rejected prior to commit.
+type TransferAbortFunc func(ctx context.Context, nodeID string, shardID uint32, term uint64) error
+
+// PrimaryShrinkFunc asks the live shard primary on primaryNodeID to propose
+// CmdShrinkInSync for targetNodeID at (expectedTerm, expectedEpoch).
+type PrimaryShrinkFunc func(ctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error
 
 // ControllerConfig configures thresholds and timings for Controller.
 // Any zero-valued field defaults to the package production baseline.
@@ -43,8 +53,9 @@ type ControllerConfig struct {
 	AntiFlapMaxShrinks            int
 	RF1CircuitBreakerRatio        float64
 	CorrelatedAZBrownoutThreshold int
-	FenceFunc                     FenceFunc
 	TransferPrepareFunc           TransferPrepareFunc
+	TransferAbortFunc             TransferAbortFunc
+	PrimaryShrinkFunc             PrimaryShrinkFunc
 	AllowUnfencedTransferForTest  bool
 }
 
@@ -129,6 +140,7 @@ type Controller struct {
 
 	mu                    sync.Mutex
 	slowPrimarySince      map[uint32]time.Duration
+	initPrimarySince      map[uint32]time.Duration
 	unhealthyPrimarySince map[uint32]time.Duration
 	slowFollowerSince     map[shardNodeKey]time.Duration
 	shrinkHistory         map[string][]time.Duration
@@ -136,6 +148,7 @@ type Controller struct {
 	nodeDeadSince         map[string]time.Duration
 
 	running bool
+	cancel  context.CancelFunc
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 }
@@ -146,6 +159,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		coord:                 coord,
 		cfg:                   cfg.withDefaults(),
 		slowPrimarySince:      map[uint32]time.Duration{},
+		initPrimarySince:      map[uint32]time.Duration{},
 		unhealthyPrimarySince: map[uint32]time.Duration{},
 		slowFollowerSince:     map[shardNodeKey]time.Duration{},
 		shrinkHistory:         map[string][]time.Duration{},
@@ -162,39 +176,49 @@ func (c *Controller) Start(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
+	runCtx, cancel := context.WithCancel(ctx)
 	c.running = true
+	c.cancel = cancel
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	c.stopCh = stopCh
 	c.doneCh = doneCh
 	c.mu.Unlock()
 
-	go c.loop(ctx, stopCh, doneCh)
+	go c.loop(runCtx, cancel, stopCh, doneCh)
 }
 
-// Stop halts the background reconciliation loop started by Start.
+// Stop halts the background reconciliation loop started by Start and cancels
+// any in-flight reconciliation step so Stop does not hang on slow RPCs.
 func (c *Controller) Stop() {
 	c.mu.Lock()
 	if !c.running {
 		c.mu.Unlock()
 		return
 	}
+	cancel := c.cancel
 	stopCh := c.stopCh
 	doneCh := c.doneCh
 	c.running = false
+	c.cancel = nil
 	c.stopCh = nil
 	c.doneCh = nil
 	c.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	close(stopCh)
 	<-doneCh
 }
 
-func (c *Controller) loop(ctx context.Context, stopCh, doneCh chan struct{}) {
+func (c *Controller) loop(ctx context.Context, cancel context.CancelFunc, stopCh, doneCh chan struct{}) {
 	defer func() {
+		cancel()
 		c.mu.Lock()
 		if c.stopCh == stopCh {
 			c.running = false
+			c.cancel = nil
 			c.stopCh = nil
 			c.doneCh = nil
 		}
@@ -268,14 +292,12 @@ func (c *Controller) Step(ctx context.Context) error {
 		return nil
 	}
 
-	// Pass 1: Failover dead/missing primaries and handle authoritative restarts.
-	var lb *CoordinatorLeaseBook
-	if lbp, ok := c.coord.(leaseBookProvider); ok {
-		lb = lbp.LeaseBook()
-	}
-	electPlans := c.planElectInternal(ctx, t, reports, nowMono)
-	for _, plan := range electPlans {
-		next, err := c.proposeElectPlan(ctx, lb, plan)
+	// Failover dead/missing primaries and handle authoritative restarts. Dead
+	// or diverged peers are atomically pruned in CmdElectPrimary.NewInSync,
+	// while live primaries own all ongoing follower shrinks.
+	electCmds := c.PlanElect(ctx, t, reports, nowMono)
+	for _, cmd := range electCmds {
+		next, err := c.coord.Propose(ctx, cmd)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -284,115 +306,31 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 		if next != nil {
 			c.mu.Lock()
-			delete(c.unhealthyPrimarySince, plan.cmd.ShardID)
-			delete(c.slowPrimarySince, plan.cmd.ShardID)
+			delete(c.initPrimarySince, cmd.ShardID)
+			delete(c.unhealthyPrimarySince, cmd.ShardID)
+			delete(c.slowPrimarySince, cmd.ShardID)
 			c.mu.Unlock()
 			t = next
 		}
 	}
 
-	// Pass 2: Hard dead-node ShrinkInSync (never gated by latency circuit breaker).
-	// Only shrink dead followers when the shard has a live, non-rebooted primary;
-	// shrinking followers while the primary is dead or unreported (for example
-	// after an AZ failure combined with a Raft leader change) could evict the
-	// last surviving follower before its first report arrives.
-	graceUntil := c.coord.LeaderGraceUntil()
-	var minUnreportedDeadAt time.Duration
-	if graceUntil > 0 {
-		becameLeaderAt := graceUntil - c.cfg.LeaseTTL - c.cfg.MaxDrift
-		minUnreportedDeadAt = becameLeaderAt + c.cfg.NodeDeadAfter
-	}
+	// Latency-triggered slow follower ShrinkInSync (gated by circuit breaker).
 	for _, shardID := range sortedShardIDs(t) {
 		shard := t.Shards[shardID]
-		if len(shard.InSync) <= 1 || shard.Primary == "" {
-			continue
-		}
-		primaryLive := c.isNodeLive(t, reports, shard.Primary, nowMono)
-		primaryRebooted := false
-		if shard.PrimaryBootID != "" {
-			if node, hasNode := t.Nodes[shard.Primary]; hasNode && node.BootID != "" && node.BootID != shard.PrimaryBootID {
-				primaryRebooted = true
-			}
-		}
-		if !primaryLive || primaryRebooted || !c.reportBootMatches(t, reports, shard.Primary) || !c.nodeInSyncBootMatches(t, shard, shard.Primary) {
-			continue
-		}
-		var primarySR ShardReport
-		hasPrimarySR := false
-		if pRep, ok := reports[shard.Primary]; ok {
-			primarySR, hasPrimarySR = pRep.Report.Shards[shard.ShardID]
-		}
-		initialEpoch := shard.Epoch
-		for _, nodeID := range slices.Clone(shard.InSync) {
-			if nodeID == shard.Primary || len(shard.InSync) <= 1 {
-				continue
-			}
-			followerRebooted := !c.nodeInSyncBootMatches(t, shard, nodeID)
-			followerDead := !c.isNodeLive(t, reports, nodeID, nowMono)
-			followerDivergedOrDeposed := false
-			if !followerDead && c.reportBootMatches(t, reports, nodeID) {
-				if sr, hasSR := reports[nodeID].Report.Shards[shard.ShardID]; hasSR && (sr.Epoch == 0 || sr.Epoch >= initialEpoch) && (sr.NeedsCatchup || sr.Role == "deposed") {
-					followerDivergedOrDeposed = true
-				}
-			}
-			if followerDead || followerRebooted || followerDivergedOrDeposed {
-				if followerDead && !followerRebooted {
-					if _, hasRep := reports[nodeID]; !hasRep && minUnreportedDeadAt > 0 && nowMono < minUnreportedDeadAt {
-						continue
-					}
-				}
-				// If another live, un-rebooted healthy follower remains in InSync,
-				// ensure remaining in-sync state covers CommittedLSN before
-				// shrinking this member so committed records are never stranded.
-				if len(shard.InSync) > 2 && hasPrimarySR {
-					hasOtherLiveFollower := false
-					for _, otherID := range shard.InSync {
-						if otherID == shard.Primary || otherID == nodeID {
-							continue
-						}
-						if !c.isNodeLive(t, reports, otherID, nowMono) || !c.nodeInSyncBootMatches(t, shard, otherID) {
-							continue
-						}
-						if c.reportBootMatches(t, reports, otherID) {
-							if osr, hasOSR := reports[otherID].Report.Shards[shard.ShardID]; hasOSR && (osr.NeedsCatchup || osr.Role == "deposed") {
-								continue
-							}
-						}
-						hasOtherLiveFollower = true
-						break
-					}
-					if hasOtherLiveFollower && !c.canControllerLatencyShrink(t, shard, nodeID, primarySR, reports) {
-						continue
-					}
-				}
-				next, err := c.coord.Propose(ctx, Command{
-					Type:          CmdShrinkInSync,
-					ShardID:       shard.ShardID,
-					ExpectedEpoch: shard.Epoch,
-					ExpectedTerm:  shard.Term,
-					NodeID:        nodeID,
-				})
-				if err == nil {
-					t = next
-					shard = t.Shards[shardID]
-				}
-			}
-		}
-	}
-
-	// Pass 3: Latency-triggered slow follower ShrinkInSync (gated by circuit breaker).
-	for _, shardID := range sortedShardIDs(t) {
-		shard := t.Shards[shardID]
-		if shard.Primary == "" || len(shard.InSync) <= 1 || !c.isNodeLive(t, reports, shard.Primary, nowMono) {
+		if shard.Primary == "" || shard.MinCommittedTerm != shard.Term || len(shard.InSync) <= 1 || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !t.IsPrimaryBootCurrent(shardID) || !c.reportBootMatches(t, reports, shard.Primary) {
 			continue
 		}
 		primaryRep, ok := reports[shard.Primary]
-		if !ok {
+		if !ok || nowMono >= primaryRep.GrantedUntilMono {
 			continue
 		}
 		primarySR, ok := primaryRep.Report.Shards[shard.ShardID]
-		if !ok {
+		if !ok || !primarySR.Open || primarySR.Role != "primary" || (primarySR.Term != 0 && primarySR.Term != shard.Term) {
 			continue
+		}
+		primaryBootID := shard.PrimaryBootID
+		if primaryRep.Report.BootID != "" {
+			primaryBootID = primaryRep.Report.BootID
 		}
 		for _, followerID := range slices.Clone(shard.InSync) {
 			if followerID == shard.Primary {
@@ -410,12 +348,39 @@ func (c *Controller) Step(ctx context.Context) error {
 				c.mu.Unlock()
 
 				if nowMono-since >= c.cfg.SlowFollowerDuration {
-					if c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) {
-						if err := c.ProposeLatencyShrink(ctx, shard.ShardID, followerID); err == nil {
+					if c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) && c.AllowLatencyShrink(t, shard.ShardID, followerID, nowMono) {
+						var shrinkErr error
+						if c.cfg.PrimaryShrinkFunc != nil {
+							shrinkErr = c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, shard.ShardID, followerID, shard.Term, shard.Epoch)
+							if shrinkErr == nil && c.RecordSlowShrink(followerID, shard.ShardID, nowMono) {
+								if curTbl := c.coord.Table(); curTbl != nil {
+									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded {
+										_, _ = c.coord.Propose(ctx, Command{
+											Type:     CmdSetNodeDegraded,
+											NodeID:   followerID,
+											Degraded: new(true),
+										})
+									}
+								}
+							}
+						} else {
+							shrinkErr = c.ProposeLatencyShrink(ctx, shard.ShardID, followerID, shard.Primary, primaryBootID, shard.Term, shard.Epoch)
+						}
+						if shrinkErr == nil {
 							c.mu.Lock()
 							delete(c.slowFollowerSince, key)
 							c.mu.Unlock()
 							t = c.coord.Table()
+							if t == nil {
+								return nil
+							}
+							updatedShard, stillExists := t.Shards[shardID]
+							if !stillExists || len(updatedShard.InSync) <= 1 || updatedShard.Primary != shard.Primary {
+								break
+							}
+							shard = updatedShard
+						} else if ctx.Err() != nil {
+							return ctx.Err()
 						}
 					}
 				}
@@ -427,10 +392,10 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 	}
 
-	// Pass 4: Slow primary detection -> zero-RF-dip TransferPrimary.
+	// Slow primary detection -> zero-RF-dip TransferPrimary.
 	for _, shardID := range sortedShardIDs(t) {
 		shard := t.Shards[shardID]
-		if shard.Primary == "" || !c.isNodeLive(t, reports, shard.Primary, nowMono) {
+		if shard.Primary == "" || shard.MinCommittedTerm < shard.Term || !c.isNodeLive(t, reports, shard.Primary, nowMono) {
 			c.mu.Lock()
 			delete(c.slowPrimarySince, shardID)
 			c.mu.Unlock()
@@ -460,37 +425,61 @@ func (c *Controller) Step(ctx context.Context) error {
 		if target == "" {
 			continue
 		}
+		proposerBootID := shard.PrimaryBootID
+		expTerm := shard.Term
+		expEpoch := shard.Epoch
+		prepared := false
 		if c.cfg.TransferPrepareFunc == nil {
 			if !c.cfg.AllowUnfencedTransferForTest {
 				continue
 			}
-		} else if err := c.cfg.TransferPrepareFunc(ctx, shard.Primary, shard.ShardID, shard.Term); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		} else {
+			att, err := c.cfg.TransferPrepareFunc(ctx, shard.Primary, shard.ShardID, shard.Term)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
 			}
-			continue
+			prepared = true
+			proposerBootID = att.BootID
+			if att.Term != 0 {
+				expTerm = att.Term
+			}
+			if att.Epoch != 0 {
+				expEpoch = att.Epoch
+			}
 		}
 		next, err := c.coord.Propose(ctx, Command{
-			Type:              CmdTransferPrimary,
-			ShardID:           shard.ShardID,
-			ExpectedEpoch:     shard.Epoch,
-			ExpectedTerm:      shard.Term,
-			FromNode:          shard.Primary,
-			ToNode:            target,
-			CandidateBootID:   t.Nodes[target].BootID,
-			CommittedLSNFloor: primarySR.CommittedLSN,
+			Type:            CmdTransferPrimary,
+			ShardID:         shard.ShardID,
+			ExpectedEpoch:   expEpoch,
+			ExpectedTerm:    expTerm,
+			ProposerNodeID:  shard.Primary,
+			ProposerBootID:  proposerBootID,
+			FromNode:        shard.Primary,
+			ToNode:          target,
+			CandidateBootID: t.Nodes[target].BootID,
 		})
 		if err == nil {
 			c.mu.Lock()
 			delete(c.slowPrimarySince, shardID)
+			delete(c.initPrimarySince, shardID)
 			delete(c.unhealthyPrimarySince, shardID)
 			c.mu.Unlock()
 			t = next
+		} else {
+			if prepared && isDeterministicTransferRejection(err) && c.cfg.TransferAbortFunc != nil {
+				_ = c.cfg.TransferAbortFunc(ctx, shard.Primary, shard.ShardID, expTerm)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 	}
 
-	// Pass 5: Planned RF+1 replica moves for degraded, draining, removed, or
-	// long-dead nodes (past ReplaceAfter).
+	// Planned RF+1 replica moves for degraded, draining, removed, or long-dead
+	// nodes (past ReplaceAfter).
 	for _, shardID := range sortedShardIDs(t) {
 		shard := t.Shards[shardID]
 		unhealthy := c.replicasNeedingReplacement(t, shard, nowMono)
@@ -540,161 +529,163 @@ func (c *Controller) Step(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		if cmd.Type == CmdTransferPrimary {
-			if c.cfg.TransferPrepareFunc == nil {
-				if !c.cfg.AllowUnfencedTransferForTest {
-					continue
-				}
-			} else if err := c.cfg.TransferPrepareFunc(ctx, cmd.FromNode, cmd.ShardID, shard.Term); err != nil {
+		if cmd.Type == CmdShrinkInSync {
+			if c.cfg.PrimaryShrinkFunc == nil {
+				continue
+			}
+			if err := c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, cmd.ShardID, cmd.NodeID, shard.Term, shard.Epoch); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				continue
+			}
+			t = c.coord.Table()
+			continue
+		}
+		prepared := false
+		if cmd.Type == CmdTransferPrimary {
+			if rep, hasRep := reports[cmd.ToNode]; hasRep {
+				if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+					continue
+				}
+			}
+			if c.cfg.TransferPrepareFunc == nil {
+				if !c.cfg.AllowUnfencedTransferForTest {
+					continue
+				}
+				cmd.ProposerNodeID = cmd.FromNode
+				cmd.ProposerBootID = shard.PrimaryBootID
+			} else {
+				att, err := c.cfg.TransferPrepareFunc(ctx, cmd.FromNode, cmd.ShardID, shard.Term)
+				if err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					continue
+				}
+				prepared = true
+				cmd.ProposerNodeID = cmd.FromNode
+				cmd.ProposerBootID = att.BootID
+				if att.Term != 0 {
+					cmd.ExpectedTerm = att.Term
+				}
+				if att.Epoch != 0 {
+					cmd.ExpectedEpoch = att.Epoch
+				}
 			}
 		}
 		next, err := c.coord.Propose(ctx, cmd)
 		if err == nil {
 			if cmd.Type == CmdTransferPrimary {
 				c.mu.Lock()
+				delete(c.initPrimarySince, cmd.ShardID)
 				delete(c.unhealthyPrimarySince, cmd.ShardID)
 				delete(c.slowPrimarySince, cmd.ShardID)
 				c.mu.Unlock()
 			}
 			t = next
+		} else {
+			if cmd.Type == CmdTransferPrimary && prepared && isDeterministicTransferRejection(err) && c.cfg.TransferAbortFunc != nil {
+				_ = c.cfg.TransferAbortFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ExpectedTerm)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 	}
 
 	return nil
 }
 
-type electPlan struct {
-	cmd            Command
-	oldPrimary     string
-	fenced         bool
-	nextTerm       uint64
-	fenceFollowers []string
-}
-
-func isDefinitiveProposeRejection(err error) bool {
-	return errors.Is(err, ErrEpochMismatch) ||
+func isDeterministicTransferRejection(err error) bool {
+	return errors.Is(err, ErrInvalidCommand) ||
+		errors.Is(err, ErrEpochMismatch) ||
 		errors.Is(err, ErrTermStale) ||
 		errors.Is(err, ErrNotPrimary) ||
-		errors.Is(err, ErrNotLeader) ||
-		errors.Is(err, ErrInvalidCommand) ||
-		errors.Is(err, ErrStaleCandidateTerm) ||
 		errors.Is(err, ErrShardNotFound) ||
-		errors.Is(err, ErrNodeNotFound) ||
-		errors.Is(err, ErrAlreadyExists) ||
-		errors.Is(err, ErrClockSkewTooHigh)
-}
-
-func (c *Controller) proposeElectPlan(ctx context.Context, lb *CoordinatorLeaseBook, plan electPlan) (*Table, error) {
-	if lb != nil && plan.oldPrimary != "" {
-		if !lb.BeginPromotion(plan.oldPrimary, c.cfg.Clock.MonoNow(), plan.fenced) {
-			return nil, nil
-		}
-		defer lb.EndPromotion(plan.oldPrimary)
-	}
-	nextTbl, err := c.coord.Propose(ctx, plan.cmd)
-	if err != nil {
-		if !isDefinitiveProposeRejection(err) && plan.oldPrimary != "" {
-			// When the election proposal's commit outcome is uncertain (e.g.,
-			// timeout or cancellation), block immediate lease renewals for one
-			// lease window and attempt a best-effort fence so the old primary
-			// cannot serve stale reads if Raft committed the new term.
-			if lb != nil {
-				lb.BlockRenewalUntil(plan.oldPrimary, c.cfg.Clock.MonoNow()+c.cfg.LeaseTTL+c.cfg.MaxDrift)
-			}
-			if c.cfg.FenceFunc != nil && plan.nextTerm > 0 {
-				fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(c.cfg.LeaseTTL, 500*time.Millisecond))
-				_ = c.cfg.FenceFunc(fenceCtx, plan.oldPrimary, plan.cmd.ShardID, plan.nextTerm)
-				cancel()
-			}
-		}
-		return nextTbl, err
-	}
-	if c.cfg.FenceFunc != nil && plan.nextTerm > 0 {
-		for _, followerID := range plan.fenceFollowers {
-			// Best-effort advance other live followers' terms strictly AFTER
-			// CmdElectPrimary commits so a failed election proposal can never
-			// strand a follower at an uncommitted higher term.
-			_ = c.cfg.FenceFunc(ctx, followerID, plan.cmd.ShardID, plan.nextTerm)
-		}
-	}
-	return nextTbl, nil
+		errors.Is(err, ErrNodeNotFound)
 }
 
 // PlanElect computes CmdElectPrimary commands for shards whose primary is
 // missing, dead, unhealthy, or requires authoritative restart recovery. It
-// enforces both the leadership grace window and per-primary monotonic lease
-// expiration (unless active fencing via FenceFunc succeeds).
+// enforces the coordinator leadership grace window after Raft leader turnover;
+// per-shard lease expiry is enforced locally by the newly elected primary via
+// ShardRow.WaitLeaseBeforeOpen and table-gated coordinator lease renewals.
 func (c *Controller) PlanElect(
-	ctx context.Context,
+	_ context.Context,
 	t *Table,
 	reports map[string]NodeReportState,
 	nowMono time.Duration,
 ) []Command {
-	plans := c.planElectInternal(ctx, t, reports, nowMono)
-	if len(plans) == 0 {
-		return nil
-	}
-	cmds := make([]Command, len(plans))
-	for i, p := range plans {
-		cmds[i] = p.cmd
-	}
-	return cmds
-}
-
-func (c *Controller) planElectInternal(
-	ctx context.Context,
-	t *Table,
-	reports map[string]NodeReportState,
-	nowMono time.Duration,
-) []electPlan {
 	graceUntil := c.coord.LeaderGraceUntil()
 	if t == nil || nowMono < graceUntil {
 		return nil
 	}
+	leaseTTL := c.cfg.LeaseTTL
+	maxDrift := c.cfg.MaxDrift
+	if t.LeaseTTLMS > 0 {
+		leaseTTL = t.LeaseTTL()
+	}
+	if t.MaxDriftMS > 0 {
+		maxDrift = t.MaxDrift()
+	}
 	var minUnreportedDeadAt time.Duration
 	if graceUntil > 0 {
-		becameLeaderAt := graceUntil - c.cfg.LeaseTTL - c.cfg.MaxDrift
+		becameLeaderAt := graceUntil - leaseTTL - maxDrift
 		minUnreportedDeadAt = becameLeaderAt + c.cfg.NodeDeadAfter
 	}
 
-	var plans []electPlan
+	var cmds []Command
 	for _, shardID := range sortedShardIDs(t) {
 		shard := t.Shards[shardID]
 
 		primaryLive := shard.Primary != "" && c.isNodeLive(t, reports, shard.Primary, nowMono)
-		primaryRebooted := false
-		if shard.Primary != "" && shard.PrimaryBootID != "" {
-			if node, hasNode := t.Nodes[shard.Primary]; hasNode && node.BootID != "" && node.BootID != shard.PrimaryBootID {
-				primaryRebooted = true
-			}
-		}
+		primaryRebooted := shard.Primary != "" && !t.IsPrimaryBootCurrent(shardID)
 		primaryUnhealthy := false
 		if primaryLive {
 			pRep := reports[shard.Primary]
-			nodeRow := t.Nodes[shard.Primary]
-			bootMatches := pRep.Report.BootID == "" || nodeRow.BootID == "" || pRep.Report.BootID == nodeRow.BootID
-			if sr, hasSR := pRep.Report.Shards[shardID]; hasSR && bootMatches && sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "deposed") {
-				c.mu.Lock()
-				since, exists := c.unhealthyPrimarySince[shardID]
-				if !exists {
-					since = nowMono
-					c.unhealthyPrimarySince[shardID] = since
-				}
-				c.mu.Unlock()
-				if nowMono-since >= 2*c.cfg.LeaseTTL {
-					primaryUnhealthy = true
+			bootMatches := c.reportBootMatches(t, reports, shard.Primary)
+			sr, hasSR := pRep.Report.Shards[shardID]
+			unhealthyReport := hasSR && bootMatches && (sr.NeedsCatchup || sr.Term < shard.Term || (sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "deposed")))
+			if unhealthyReport {
+				// Track legitimate ModeInit lease-drain promotion separately from
+				// post-open or refused-promotion unhealthy tracking so
+				// WaitLeaseBeforeOpen wait time never bleeds into the 2*leaseTTL
+				// unhealthy timer.
+				if sr.Term == shard.Term && sr.Role == "init" && !sr.NeedsCatchup && shard.MinCommittedTerm < shard.Term {
+					c.mu.Lock()
+					delete(c.unhealthyPrimarySince, shardID)
+					since, exists := c.initPrimarySince[shardID]
+					if !exists {
+						since = nowMono
+						c.initPrimarySince[shardID] = since
+					}
+					c.mu.Unlock()
+					if nowMono-since >= leaseTTL+maxDrift+2*time.Second {
+						primaryUnhealthy = true
+					}
+				} else {
+					c.mu.Lock()
+					delete(c.initPrimarySince, shardID)
+					since, exists := c.unhealthyPrimarySince[shardID]
+					if !exists {
+						since = nowMono
+						c.unhealthyPrimarySince[shardID] = since
+					}
+					c.mu.Unlock()
+					if nowMono-since >= 2*leaseTTL {
+						primaryUnhealthy = true
+					}
 				}
 			} else {
 				c.mu.Lock()
+				delete(c.initPrimarySince, shardID)
 				delete(c.unhealthyPrimarySince, shardID)
 				c.mu.Unlock()
 			}
 		} else {
 			c.mu.Lock()
+			delete(c.initPrimarySince, shardID)
 			delete(c.unhealthyPrimarySince, shardID)
 			c.mu.Unlock()
 		}
@@ -716,74 +707,42 @@ func (c *Controller) planElectInternal(
 			continue
 		}
 
-		// Ensure the old primary's lease has expired or active fencing succeeds
-		// only after confirming an electable replacement candidate exists.
-		fenced := false
-		if shard.Primary != "" {
-			var canPromote bool
-			canPromote, fenced = c.canPromoteOverOldPrimary(ctx, shard, reports, nowMono, primaryRebooted)
-			if !canPromote {
-				continue
-			}
-		}
-
-		// ShrinkInSyncToPrimary atomically removes dead, rebooted, or unhealthy
-		// peers on failover while preserving other healthy un-rebooted ISR
-		// members on RF=3.
-		shrinkToPrimary := false
-		var fenceFollowers []string
-		for _, n := range shard.InSync {
-			if n == shard.Primary || n == cand.NodeID {
-				continue
-			}
-			if !c.isNodeLive(t, reports, n, nowMono) || !c.nodeInSyncBootMatches(t, shard, n) {
-				continue
-			}
-			if c.reportBootMatches(t, reports, n) {
+		// Build the explicit post-election InSync set, pruning the dead/failed
+		// prior primary and any dead, rebooted, or diverged peers while
+		// preserving healthy surviving followers on RF=3.
+		newInSync := []string{cand.NodeID}
+		if !cand.AuthoritativeRestart {
+			for _, n := range shard.InSync {
+				if n == shard.Primary || n == cand.NodeID {
+					continue
+				}
+				if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
+					continue
+				}
 				if sr, hasSR := reports[n].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "deposed" || sr.Role == "catchup") {
 					continue
 				}
+				newInSync = append(newInSync, n)
 			}
-			fenceFollowers = append(fenceFollowers, n)
-		}
-		if len(fenceFollowers) == 0 && ((shard.Primary != "" && (!primaryLive || primaryRebooted || primaryUnhealthy) && cand.NodeID != shard.Primary) || (cand.NodeID == shard.Primary && primaryRebooted)) {
-			shrinkToPrimary = true
 		}
 
 		candBootID := t.Nodes[cand.NodeID].BootID
 		if rep, ok := reports[cand.NodeID]; ok && rep.Report.BootID != "" {
 			candBootID = rep.Report.BootID
 		}
-		var commitFloor uint64
-		if pRep, ok := reports[shard.Primary]; ok {
-			if psr, has := pRep.Report.Shards[shard.ShardID]; has {
-				commitFloor = psr.CommittedLSN
-			}
-		}
-		allReported := c.allInSyncReported(t, shard, reports, nowMono)
-		plans = append(plans, electPlan{
-			cmd: Command{
-				Type:                  CmdElectPrimary,
-				ShardID:               shard.ShardID,
-				ExpectedEpoch:         shard.Epoch,
-				ExpectedTerm:          shard.Term,
-				NodeID:                cand.NodeID,
-				CandidateBootID:       candBootID,
-				CandidateTerm:         cand.LastTerm,
-				CandidateLSN:          max(cand.AppliedLSN, cand.DurableLSN),
-				CandidateDurableLSN:   cand.DurableLSN,
-				CommittedLSNFloor:     commitFloor,
-				AllInSyncReported:     allReported,
-				AuthoritativeRestart:  cand.AuthoritativeRestart,
-				ShrinkInSyncToPrimary: shrinkToPrimary,
-			},
-			oldPrimary:     shard.Primary,
-			fenced:         fenced,
-			nextTerm:       shard.Term + 1,
-			fenceFollowers: fenceFollowers,
+		cmds = append(cmds, Command{
+			Type:                 CmdElectPrimary,
+			ShardID:              shard.ShardID,
+			ExpectedEpoch:        shard.Epoch,
+			ExpectedTerm:         shard.Term,
+			NodeID:               cand.NodeID,
+			CandidateBootID:      candBootID,
+			CandidateTerm:        cand.LastTerm,
+			AuthoritativeRestart: cand.AuthoritativeRestart,
+			NewInSync:            newInSync,
 		})
 	}
-	return plans
+	return cmds
 }
 
 // ElectCandidate captures the fields used to deterministically rank failover
@@ -791,44 +750,11 @@ func (c *Controller) planElectInternal(
 // ranking function without duplicating logic.
 type ElectCandidate struct {
 	NodeID               string
-	BootMatches          bool
 	LastTerm             uint64
 	AppliedLSN           uint64
 	DurableLSN           uint64
 	InSync               bool
 	AuthoritativeRestart bool
-}
-
-func (c *Controller) nodeInSyncBootMatches(t *Table, shard ShardRow, nodeID string) bool {
-	return t.IsInSyncBootCurrent(shard.ShardID, nodeID)
-}
-
-// allInSyncReported reports whether every member currently in shard.InSync
-// (plus shard.PreBarrierInSync when the current term barrier is still pending)
-// is live and has sent a fresh shard report matching its current BootID.
-func (c *Controller) allInSyncReported(t *Table, shard ShardRow, reports map[string]NodeReportState, nowMono time.Duration) bool {
-	check := func(nodeID string) bool {
-		if !c.isNodeLive(t, reports, nodeID, nowMono) || !c.reportBootMatches(t, reports, nodeID) {
-			return false
-		}
-		if _, hasSR := reports[nodeID].Report.Shards[shard.ShardID]; !hasSR {
-			return false
-		}
-		return true
-	}
-	for _, n := range shard.InSync {
-		if !check(n) {
-			return false
-		}
-	}
-	if shard.MinCommittedTerm < shard.Term {
-		for _, n := range shard.PreBarrierInSync {
-			if !check(n) {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // SelectElectCandidate runs the exact production failover candidate selection
@@ -843,16 +769,6 @@ func (c *Controller) SelectElectCandidate(
 	return c.selectElectCandidate(t, shard, reports, nowMono)
 }
 
-// AllInSyncReported exports the dual-crash full-report check for model checkers.
-func (c *Controller) AllInSyncReported(
-	t *Table,
-	shard ShardRow,
-	reports map[string]NodeReportState,
-	nowMono time.Duration,
-) bool {
-	return c.allInSyncReported(t, shard, reports, nowMono)
-}
-
 func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportState, nodeID string) bool {
 	nodeRow, ok := t.Nodes[nodeID]
 	if !ok {
@@ -862,10 +778,10 @@ func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportSt
 	if !hasRep {
 		return false
 	}
-	// Once a node has restarted with a new BootID (PrevBootID != ""), reject any
-	// stale report carrying an older BootID so pre-crash progress cannot rank a
-	// rebooted node before its new process reports durable state.
-	if nodeRow.PrevBootID != "" && rep.Report.BootID != "" && nodeRow.BootID != "" && rep.Report.BootID != nodeRow.BootID {
+	// Reject any report whose BootID does not match the node's current
+	// registered BootID (including an empty BootID when the node has one) so
+	// stale or unauthenticated reports cannot influence ranking.
+	if nodeRow.BootID != "" && rep.Report.BootID != nodeRow.BootID {
 		return false
 	}
 	return true
@@ -884,32 +800,28 @@ func (c *Controller) selectElectCandidate(
 	// replicas: a replica shrunk out during Term T still has LastTerm == T ==
 	// MinCommittedTerm and would lose committed RF=1 writes if elected.
 	if len(shard.InSync) > 0 {
-		// First attempt normal failover among live, un-rebooted InSync replicas
-		// other than the current primary. Restricting this pass to un-rebooted
-		// peers ensures that on a dual crash (where all replicas rebooted), the
-		// primary and followers are compared equally by (LastTerm, DurableLSN)
-		// in the second pass below rather than blindly picking a stale follower.
+		// Pass 1: prefer live InSync peers other than the current primary when
+		// failing over away from a dead, unhealthy, or rebooted primary.
 		for _, n := range shard.InSync {
-			if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) || !c.nodeInSyncBootMatches(t, shard, n) {
+			if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
 			}
 			sr, hasSR := reports[n].Report.Shards[shard.ShardID]
 			if !hasSR && shard.MinCommittedTerm > 0 {
 				continue
 			}
-			if sr.NeedsCatchup || sr.Role == "catchup" {
+			if sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" {
 				continue
 			}
 			if sr.LastTerm < shard.MinCommittedTerm {
 				continue
 			}
 			cand := ElectCandidate{
-				NodeID:      n,
-				BootMatches: true,
-				LastTerm:    sr.LastTerm,
-				AppliedLSN:  sr.AppliedLSN,
-				DurableLSN:  sr.DurableLSN,
-				InSync:      true,
+				NodeID:     n,
+				LastTerm:   sr.LastTerm,
+				AppliedLSN: sr.AppliedLSN,
+				DurableLSN: sr.DurableLSN,
+				InSync:     true,
 			}
 			if !found || BetterElectCandidate(cand, best) {
 				best = cand
@@ -920,11 +832,11 @@ func (c *Controller) selectElectCandidate(
 			return best, true
 		}
 
-		// Second, evaluate all live InSync replicas (including the previous
-		// primary after a dual crash or sole-replica restart). If the current
-		// term's barrier was never confirmed (MinCommittedTerm < Term), no
-		// writes were committed in Term, so members of PreBarrierInSync from
-		// the last confirmed term remain safe authoritative-restart candidates.
+		// Pass 2: evaluate all live InSync replicas (including a rebooted
+		// primary or sole survivor after power loss). If the current term's
+		// barrier was never confirmed (MinCommittedTerm < Term), members of
+		// PreBarrierInSync from the last confirmed term remain eligible
+		// authoritative-restart candidates.
 		eligible := shard.InSync
 		if shard.MinCommittedTerm < shard.Term && len(shard.PreBarrierInSync) > 0 {
 			eligible = make([]string, 0, len(shard.InSync)+len(shard.PreBarrierInSync))
@@ -935,14 +847,6 @@ func (c *Controller) selectElectCandidate(
 				}
 			}
 		}
-		allRebooted := true
-		for _, m := range shard.InSync {
-			if c.nodeInSyncBootMatches(t, shard, m) {
-				allRebooted = false
-				break
-			}
-		}
-		dualCrashSafe := !t.WALDelayEnabled || c.allInSyncReported(t, shard, reports, nowMono)
 		for _, n := range eligible {
 			if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
@@ -955,17 +859,8 @@ func (c *Controller) selectElectCandidate(
 				continue
 			}
 			inSync := slices.Contains(shard.InSync, n)
-			bootMatches := inSync && c.nodeInSyncBootMatches(t, shard, n)
-			if inSync {
-				if !bootMatches && (!allRebooted || !dualCrashSafe) {
-					continue
-				}
-			} else if t.WALDelayEnabled && (!allRebooted || !dualCrashSafe) {
-				continue
-			}
 			cand := ElectCandidate{
 				NodeID:               n,
-				BootMatches:          bootMatches,
 				LastTerm:             sr.LastTerm,
 				AppliedLSN:           sr.AppliedLSN,
 				DurableLSN:           sr.DurableLSN,
@@ -1011,57 +906,21 @@ func (c *Controller) selectElectCandidate(
 }
 
 // BetterElectCandidate orders failover candidates lexicographically by
-// (un-rebooted ISR status, LastTerm, max(AppliedLSN, DurableLSN), DurableLSN,
-// InSync membership, ascending NodeID).
+// (LastTerm, DurableLSN, AppliedLSN, InSync membership, ascending NodeID).
 func BetterElectCandidate(a, b ElectCandidate) bool {
-	if a.BootMatches != b.BootMatches {
-		return a.BootMatches
-	}
 	if a.LastTerm != b.LastTerm {
 		return a.LastTerm > b.LastTerm
 	}
-	aEff := max(a.AppliedLSN, a.DurableLSN)
-	bEff := max(b.AppliedLSN, b.DurableLSN)
-	if aEff != bEff {
-		return aEff > bEff
-	}
 	if a.DurableLSN != b.DurableLSN {
 		return a.DurableLSN > b.DurableLSN
+	}
+	if a.AppliedLSN != b.AppliedLSN {
+		return a.AppliedLSN > b.AppliedLSN
 	}
 	if a.InSync != b.InSync {
 		return a.InSync
 	}
 	return a.NodeID < b.NodeID
-}
-
-func (c *Controller) canPromoteOverOldPrimary(
-	ctx context.Context,
-	shard ShardRow,
-	reports map[string]NodeReportState,
-	nowMono time.Duration,
-	primaryRebooted bool,
-) (bool, bool) {
-	if nowMono < c.coord.LeaderGraceUntil() {
-		return false, false
-	}
-	rep, hasRep := reports[shard.Primary]
-	if !hasRep || nowMono >= rep.GrantedUntilMono {
-		return true, false
-	}
-	if c.cfg.FenceFunc != nil {
-		if err := c.cfg.FenceFunc(ctx, shard.Primary, shard.ShardID, shard.Term); err == nil {
-			return true, true
-		}
-		return false, false
-	}
-	// If the old primary rebooted and we already observed a heartbeat from its
-	// new BootID, the old process and its in-memory lease are gone.
-	if primaryRebooted && rep.Report.BootID != "" && rep.Report.BootID != shard.PrimaryBootID {
-		return true, true
-	}
-	// Fail closed without active fencing: wait until the old primary's lease
-	// expires before promoting a replacement.
-	return false, false
 }
 
 // AllowLatencyShrink reports whether a latency-triggered ShrinkInSync of
@@ -1204,7 +1063,7 @@ func (c *Controller) canControllerLatencyShrink(
 			continue
 		}
 		otherInSync++
-		if !c.nodeInSyncBootMatches(t, shard, id) || !c.reportBootMatches(t, reports, id) {
+		if !c.reportBootMatches(t, reports, id) {
 			continue
 		}
 		if rep, ok := reports[id]; ok {
@@ -1219,26 +1078,66 @@ func (c *Controller) canControllerLatencyShrink(
 	return primarySR.DurableLSN >= primarySR.CommittedLSN
 }
 
-// ProposeLatencyShrink validates followerID against the RF=1 circuit breaker,
-// proposes CmdShrinkInSync, updates anti-flap quarantine history, and marks
+// ProposeLatencyShrink validates caller-supplied primary ownership and term/epoch
+// against the current table, verifies primary liveness and commit coverage,
+// checks the RF=1 circuit breaker, proposes CmdShrinkInSync using the caller's
+// exact proposer identity, updates anti-flap quarantine history, and marks
 // followerID Degraded when its slow-shrink count reaches AntiFlapMaxShrinks.
-func (c *Controller) ProposeLatencyShrink(ctx context.Context, shardID uint32, followerID string) error {
+func (c *Controller) ProposeLatencyShrink(
+	ctx context.Context,
+	shardID uint32,
+	followerID string,
+	proposerNodeID string,
+	proposerBootID string,
+	expectedTerm uint64,
+	expectedEpoch uint64,
+) error {
 	nowMono := c.cfg.Clock.MonoNow()
 	t := c.coord.Table()
-	if !c.AllowLatencyShrink(t, shardID, followerID, nowMono) {
-		return ErrCircuitBreakerOpen
+	if t == nil {
+		return ErrShardNotFound
 	}
 	shard, ok := t.Shards[shardID]
 	if !ok {
 		return ErrShardNotFound
 	}
+	if proposerNodeID == "" || proposerNodeID != shard.Primary {
+		return ErrNotPrimary
+	}
+	if proposerBootID == "" || shard.PrimaryBootID == "" || proposerBootID != shard.PrimaryBootID || !t.IsPrimaryBootCurrent(shardID) {
+		return ErrNotPrimary
+	}
+	if expectedTerm != shard.Term {
+		return ErrTermStale
+	}
+	if expectedEpoch != shard.Epoch {
+		return ErrEpochMismatch
+	}
+	if shard.MinCommittedTerm != shard.Term {
+		return ErrInvalidCommand
+	}
+	reports := c.coord.LatestReports()
+	pRep, hasRep := reports[proposerNodeID]
+	if !hasRep || !c.isNodeLive(t, reports, proposerNodeID, nowMono) || nowMono >= pRep.GrantedUntilMono || !t.IsPrimaryBootCurrent(shardID) || !c.reportBootMatches(t, reports, proposerNodeID) {
+		return ErrNotPrimary
+	}
+	primarySR, hasPrimarySR := pRep.Report.Shards[shardID]
+	if !hasPrimarySR || !primarySR.Open || primarySR.Role != "primary" || (primarySR.Term != 0 && primarySR.Term != shard.Term) {
+		return ErrNotPrimary
+	}
+	if !c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) {
+		return ErrInvalidCommand
+	}
+	if !c.AllowLatencyShrink(t, shardID, followerID, nowMono) {
+		return ErrCircuitBreakerOpen
+	}
 	if _, err := c.coord.Propose(ctx, Command{
 		Type:           CmdShrinkInSync,
 		ShardID:        shardID,
-		ExpectedEpoch:  shard.Epoch,
-		ExpectedTerm:   shard.Term,
-		ProposerNodeID: shard.Primary,
-		ProposerBootID: shard.PrimaryBootID,
+		ExpectedEpoch:  expectedEpoch,
+		ExpectedTerm:   expectedTerm,
+		ProposerNodeID: proposerNodeID,
+		ProposerBootID: proposerBootID,
 		NodeID:         followerID,
 	}); err != nil {
 		return err
@@ -1257,24 +1156,47 @@ func (c *Controller) ProposeLatencyShrink(ctx context.Context, shardID uint32, f
 }
 
 // ProposeTimeoutShrink handles primary-initiated hard AckTimeout shrinks. It
-// refuses when the requesting primary is itself dead, lease-expired, or quiet
-// relative to a follower that is still reporting fine (indicating the primary
-// is the partitioned side). For a live follower reported by a healthy primary,
-// the shrink is gated by the RF=1 circuit breaker without placing the peer into
-// slow-disk anti-flap quarantine; genuinely dead followers bypass the breaker.
-func (c *Controller) ProposeTimeoutShrink(ctx context.Context, shardID uint32, followerID string) error {
+// validates the caller's exact (proposerNodeID, proposerBootID, expectedTerm,
+// expectedEpoch) so a deposed primary can never shrink across a term boundary,
+// refuses when the requesting primary is dead, lease-expired, or quiet relative
+// to a live follower, gates live followers behind the RF=1 circuit breaker, and
+// lets genuinely dead followers bypass the breaker.
+func (c *Controller) ProposeTimeoutShrink(
+	ctx context.Context,
+	shardID uint32,
+	followerID string,
+	proposerNodeID string,
+	proposerBootID string,
+	expectedTerm uint64,
+	expectedEpoch uint64,
+) error {
 	nowMono := c.cfg.Clock.MonoNow()
 	t := c.coord.Table()
 	if t == nil {
 		return ErrShardNotFound
 	}
 	shard, ok := t.Shards[shardID]
-	if !ok || len(shard.InSync) <= 1 || followerID == shard.Primary || !slices.Contains(shard.InSync, followerID) {
+	if !ok {
+		return ErrShardNotFound
+	}
+	if proposerNodeID == "" || proposerNodeID != shard.Primary {
+		return ErrNotPrimary
+	}
+	if proposerBootID == "" || shard.PrimaryBootID == "" || proposerBootID != shard.PrimaryBootID || !t.IsPrimaryBootCurrent(shardID) {
+		return ErrNotPrimary
+	}
+	if expectedTerm != shard.Term {
+		return ErrTermStale
+	}
+	if expectedEpoch != shard.Epoch {
+		return ErrEpochMismatch
+	}
+	if len(shard.InSync) <= 1 || followerID == shard.Primary || !slices.Contains(shard.InSync, followerID) {
 		return nil
 	}
 	reports := c.coord.LatestReports()
-	pRep, hasPrimaryRep := reports[shard.Primary]
-	primaryLive := c.isNodeLive(t, reports, shard.Primary, nowMono) && c.nodeInSyncBootMatches(t, shard, shard.Primary)
+	pRep, hasPrimaryRep := reports[proposerNodeID]
+	primaryLive := c.isNodeLive(t, reports, proposerNodeID, nowMono) && t.IsPrimaryBootCurrent(shard.ShardID)
 	if !hasPrimaryRep || !primaryLive || nowMono >= pRep.GrantedUntilMono {
 		return ErrNotPrimary
 	}
@@ -1296,10 +1218,10 @@ func (c *Controller) ProposeTimeoutShrink(ctx context.Context, shardID uint32, f
 	_, err := c.coord.Propose(ctx, Command{
 		Type:           CmdShrinkInSync,
 		ShardID:        shardID,
-		ExpectedEpoch:  shard.Epoch,
-		ExpectedTerm:   shard.Term,
-		ProposerNodeID: shard.Primary,
-		ProposerBootID: shard.PrimaryBootID,
+		ExpectedEpoch:  expectedEpoch,
+		ExpectedTerm:   expectedTerm,
+		ProposerNodeID: proposerNodeID,
+		ProposerBootID: proposerBootID,
 		NodeID:         followerID,
 	})
 	return err
@@ -1399,11 +1321,24 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 
 	// Step 3: Transfer leadership off fromNode while preserving full ISR.
 	if shard.Primary == fromNode {
+		if shard.MinCommittedTerm < shard.Term {
+			return Command{}, false
+		}
+		if c.coord != nil {
+			reports := c.coord.LatestReports()
+			if rep, ok := reports[toNode]; ok {
+				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+					return Command{}, false
+				}
+			}
+		}
 		return Command{
 			Type:            CmdTransferPrimary,
 			ShardID:         shardID,
 			ExpectedEpoch:   shard.Epoch,
 			ExpectedTerm:    shard.Term,
+			ProposerNodeID:  fromNode,
+			ProposerBootID:  shard.PrimaryBootID,
 			FromNode:        fromNode,
 			ToNode:          toNode,
 			CandidateBootID: t.Nodes[toNode].BootID,
@@ -1412,12 +1347,17 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 
 	// Step 4: Remove fromNode from InSync once >= RF peers remain in sync.
 	if slices.Contains(shard.InSync, fromNode) {
+		if shard.Primary == "" {
+			return Command{}, false
+		}
 		return Command{
-			Type:          CmdShrinkInSync,
-			ShardID:       shardID,
-			ExpectedEpoch: shard.Epoch,
-			ExpectedTerm:  shard.Term,
-			NodeID:        fromNode,
+			Type:           CmdShrinkInSync,
+			ShardID:        shardID,
+			ExpectedEpoch:  shard.Epoch,
+			ExpectedTerm:   shard.Term,
+			ProposerNodeID: shard.Primary,
+			ProposerBootID: shard.PrimaryBootID,
+			NodeID:         fromNode,
 		}, true
 	}
 
@@ -1447,7 +1387,7 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 			continue
 		}
 		sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-		if !hasSR {
+		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" {
 			continue
 		}
 		if sr.LocalApplyP99US >= c.cfg.SlowPrimaryHealthyFollowerUS || sr.DiskReadP99US >= c.cfg.SlowPrimaryHealthyFollowerUS {
@@ -1483,6 +1423,11 @@ func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 	for sid := range c.slowPrimarySince {
 		if _, ok := t.Shards[sid]; !ok {
 			delete(c.slowPrimarySince, sid)
+		}
+	}
+	for sid := range c.initPrimarySince {
+		if _, ok := t.Shards[sid]; !ok {
+			delete(c.initPrimarySince, sid)
 		}
 	}
 	for sid := range c.unhealthyPrimarySince {
@@ -1578,7 +1523,10 @@ func (c *Controller) activeReplacementTarget(
 		if !ok || node.Removed || node.Degraded || node.Drain {
 			continue
 		}
-		if !c.isNodeLive(t, reports, id, nowMono) {
+		if !c.isNodeLive(t, reports, id, nowMono) || !c.reportBootMatches(t, reports, id) {
+			continue
+		}
+		if sr, hasSR := reports[id].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
 			continue
 		}
 		healthyInSync = append(healthyInSync, id)

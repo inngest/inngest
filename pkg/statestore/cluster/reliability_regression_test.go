@@ -20,11 +20,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites verifies that a
-// primary restarting quickly with WALDelay > 0 refuses to open at its stale
-// term, triggers controller re-election onto the healthy in-sync follower (or
-// bumps term when sole replica), and loses zero acknowledged writes.
-func TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites(t *testing.T) {
+// TestQuickPrimaryRestartPreservesCommittedWrites verifies that a primary
+// restarting quickly refuses to open at its stale PrimaryBootID/Term, triggers
+// controller re-election onto the healthy in-sync follower (or bumps term when
+// sole replica), and loses zero acknowledged writes.
+func TestQuickPrimaryRestartPreservesCommittedWrites(t *testing.T) {
 	ctx := context.Background()
 	gc := newGateCluster(t, gateClusterOpts{
 		nodes: []gateNodeSpec{
@@ -33,7 +33,6 @@ func TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites(t *testing.T) {
 		},
 		rf:           2,
 		numRunShards: 1,
-		walDelay:     5 * time.Second,
 		commitLevel:  cluster.CommitLevelAll,
 	})
 
@@ -46,8 +45,7 @@ func TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites(t *testing.T) {
 	}
 	require.NotEmpty(t, before.PrimaryBootID)
 
-	// Commit writes under WALDelay=5s: replicated to follower's DRAM/WAL buffer
-	// while still un-fsynced on oldPrimary's disk.
+	// Commit writes durably on both primary and follower.
 	runIDs := make([]statev2.ID, 0, 5)
 	for i := range 5 {
 		id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
@@ -56,13 +54,12 @@ func TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites(t *testing.T) {
 		runIDs = append(runIDs, id)
 	}
 
-	// Verify writes are staged ahead of durable disk on oldPrimary.
+	// Verify writes are immediately durable on disk on both replicas.
 	_, durLSN, stagedLSN, _ := gc.nodes[oldPrimary].Engine(shardID).WALState()
-	require.Greater(t, stagedLSN, durLSN, "expected buffered writes ahead of DurableLSN under WALDelay=5s")
+	require.Equal(t, stagedLSN, durLSN, "expected committed writes to be durable on primary")
 
-	// Crash oldPrimary (losing unsynced tail on its disk) and restart it
-	// immediately (within 10ms, well below LeaseTTL and NodeDeadAfter) with a
-	// new BootID.
+	// Crash oldPrimary and restart it immediately (within 10ms, well below
+	// LeaseTTL and NodeDeadAfter) with a new BootID.
 	gc.crashNode(oldPrimary, sim.PowerLossDropAll)
 	gc.clk.Advance(10 * time.Millisecond)
 	restarted := gc.restartNode(oldPrimary, oldPrimary+"-boot-2")
@@ -75,7 +72,7 @@ func TestQuickPrimaryRestartWithWALDelayPreservesCommittedWrites(t *testing.T) {
 	require.NoError(t, gc.ctrl.Step(ctx))
 
 	after, _ := gc.coord.Table().Shard(shardID)
-	require.Equal(t, follower, after.Primary, "controller must elect live in-sync follower holding buffered writes")
+	require.Equal(t, follower, after.Primary, "controller must elect live in-sync follower")
 	require.Greater(t, after.Term, before.Term)
 	require.Equal(t, gc.coord.Table().Nodes[follower].BootID, after.PrimaryBootID)
 
@@ -306,14 +303,10 @@ func TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch(t *testing.T) {
 	primary.replica.OnReportAck(clk.MonoNow(), cluster.DefaultLeaseTTL, clk.NowMS())
 	require.False(t, primary.replica.IsOpen())
 
-	// 2. HandleFence latches fencedTerm so re-applying the stale table never re-promotes.
-	fenceResp := primary.replica.HandleFence(cluster.FenceReqMsg{
-		ShardID: 1,
-		Term:    row.Term + 2,
-	})
-	require.True(t, fenceResp.OK)
+	// 2. Stale lower-term ApplyTable never re-promotes a replica whose term
+	// already advanced via a higher-term replication batch.
 	require.NoError(t, primary.replica.ApplyTable(ctx, tbl))
-	require.False(t, primary.replica.IsOpen(), "fencedTerm must block re-promotion at stale term")
+	require.False(t, primary.replica.IsOpen(), "stale table must never re-promote a deposed primary")
 
 	// 3. Node.SendReport checks n.currentTable() even when reply.Table == nil.
 	gc := newGateCluster(t, gateClusterOpts{
@@ -357,10 +350,12 @@ func TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch(t *testing.T) {
 	require.False(t, gc.nodes[oldP].Replica(sid).IsOpen())
 }
 
-// TestControllerDefaultWiringAndFailClosedWithoutFence verifies Node.ControllerConfig
-// wires FenceFunc + TransferPrepareFunc, and that Controller fails closed when
-// FenceFunc or TransferPrepareFunc is unset.
-func TestControllerDefaultWiringAndFailClosedWithoutFence(t *testing.T) {
+// TestControllerDefaultWiringAndLeaseDrainProtection verifies Node.ControllerConfig
+// wires Clock + TransferPrepareFunc, that Controller skips TransferPrimary when
+// TransferPrepareFunc is unset, and that Controller does not prematurely depose
+// a newly elected primary while it waits out its LeaseTTL + MaxDrift drain window
+// in ModeInit.
+func TestControllerDefaultWiringAndLeaseDrainProtection(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
@@ -381,14 +376,12 @@ func TestControllerDefaultWiringAndFailClosedWithoutFence(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
 
-	// Node.ControllerConfig must automatically populate FenceFunc and TransferPrepareFunc.
+	// Node.ControllerConfig must automatically populate Clock, TransferPrepareFunc, and PrimaryShrinkFunc.
 	wired := n1.ControllerConfig(cluster.ControllerConfig{})
 	require.NotNil(t, wired.Clock)
-	require.NotNil(t, wired.FenceFunc)
 	require.NotNil(t, wired.TransferPrepareFunc)
+	require.NotNil(t, wired.PrimaryShrinkFunc)
 
-	// Without FenceFunc, controller must fail closed even when primaryUnhealthy is true
-	// until oldPrimary's lease (GrantedUntilMono) actually expires.
 	_, err = coord.Propose(ctx, cluster.Command{
 		Type: cluster.CmdInit,
 		Nodes: []cluster.NodeRow{
@@ -405,48 +398,49 @@ func TestControllerDefaultWiringAndFailClosedWithoutFence(t *testing.T) {
 	if follower == oldP {
 		follower = s.Replicas[0]
 	}
+	oldBoot := coord.Table().Nodes[oldP].BootID
+	folBoot := coord.Table().Nodes[follower].BootID
 
-	ctrlNoFence := cluster.NewController(coord, cluster.ControllerConfig{
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock:                  clk,
 		SlowPrimaryThresholdUS: 8000,
 		SlowPrimaryDuration:    time.Second,
 	})
 
-	// Report oldP as unhealthy (Open=false) across > 2*LeaseTTL while still renewing lease.
-	for range 4 {
+	// Report oldP in ModeInit (legitimate lease-drain while MinCommittedTerm < Term)
+	// for 3s (< LeaseTTL + MaxDrift + 2s = 3.52s): controller must NOT depose it.
+	for range 3 {
 		_, err = coord.Report(ctx, cluster.NodeReport{
 			NodeID: oldP,
-			BootID: "b1",
+			BootID: oldBoot,
 			Shards: map[uint32]cluster.ShardReport{
-				s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 10, Role: "primary", Open: false, LocalApplyP99US: 20_000},
+				s.ShardID: {ShardID: s.ShardID, Term: s.Term, LastTerm: 1, DurableLSN: 10, Role: "init", Open: false, LocalApplyP99US: 20_000},
 			},
 		})
 		require.NoError(t, err)
 		_, err = coord.Report(ctx, cluster.NodeReport{
 			NodeID: follower,
-			BootID: "b2",
+			BootID: folBoot,
 			Shards: map[uint32]cluster.ShardReport{
-				s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 10, Role: "follower", Open: false, LocalApplyP99US: 500},
+				s.ShardID: {ShardID: s.ShardID, Term: s.Term, LastTerm: 1, DurableLSN: 10, Role: "follower", Open: false, LocalApplyP99US: 500},
 			},
 		})
 		require.NoError(t, err)
+		require.NoError(t, ctrl.Step(ctx))
 		clk.Advance(1000 * time.Millisecond)
-		require.NoError(t, ctrlNoFence.Step(ctx))
 	}
 
-	// Because FenceFunc == nil AND oldP's lease was just renewed, fail closed (no election)
-	// and because TransferPrepareFunc == nil, Pass 4 also skips TransferPrimary.
 	cur, _ := coord.Table().Shard(s.ShardID)
-	require.Equal(t, oldP, cur.Primary, "must fail closed without FenceFunc or TransferPrepareFunc while lease is active")
+	require.Equal(t, oldP, cur.Primary, "must not prematurely depose primary during legitimate ModeInit lease-drain window")
 }
 
-// TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN verifies:
-// 1. Under RF=3 + CommitLevelTwo + WALDelay > 0, election picks the follower
-//    with the highest AppliedLSN even when another follower has higher DurableLSN.
+// TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN verifies:
+// 1. Under durable-only acks, election ranks DurableLSN ahead of AppliedLSN so
+//    the follower with the highest durable log wins.
 // 2. Replicator.CanShrinkPeer refuses to eject the sole follower holding
 //    committedLSN while another in-sync follower lags, and flushes primary WAL
 //    when dropping to RF=1.
-func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testing.T) {
+func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
@@ -477,16 +471,15 @@ func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 		}
 	}
 
-	// fA has AppliedLSN=200 (buffered in DRAM under WALDelay>0) with DurableLSN=50.
-	// fB has AppliedLSN=100, DurableLSN=100.
-	// Election MUST choose fA!
+	// fA has DurableLSN=150, AppliedLSN=150; fB has DurableLSN=100, AppliedLSN=200.
+	// Election MUST choose fA (higher DurableLSN outranks higher AppliedLSN).
 	nodeFA, _ := coord.Table().Node(fA)
 	nodeFB, _ := coord.Table().Node(fB)
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: fA,
 		BootID: nodeFA.BootID,
 		Shards: map[uint32]cluster.ShardReport{
-			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 50, AppliedLSN: 200},
+			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 150, AppliedLSN: 150},
 		},
 	})
 	require.NoError(t, err)
@@ -494,7 +487,7 @@ func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 		NodeID: fB,
 		BootID: nodeFB.BootID,
 		Shards: map[uint32]cluster.ShardReport{
-			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 100, AppliedLSN: 100},
+			s.ShardID: {ShardID: s.ShardID, LastTerm: 1, DurableLSN: 100, AppliedLSN: 200},
 		},
 	})
 	require.NoError(t, err)
@@ -503,7 +496,7 @@ func TestRF3ElectsHighestAppliedLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	require.NoError(t, ctrl.Step(ctx))
 
 	elected, _ := coord.Table().Shard(s.ShardID)
-	require.Equal(t, fA, elected.Primary, "must elect follower with highest AppliedLSN even if another has higher DurableLSN")
+	require.Equal(t, fA, elected.Primary, "must elect follower with highest DurableLSN ahead of AppliedLSN")
 
 	// 2. Replicator.CanShrinkPeer protects the sole follower holding committedLSN.
 	mt := cluster.NewMemTransport(clk)
@@ -616,15 +609,16 @@ func TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup(t *testing.T) {
 
 	// Shrink to RF=1 on primary so both f1 and f2 are out-of-sync and must catch up.
 	tbl1, err := coord.Propose(ctx, cluster.Command{
-		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: row.Epoch, NodeID: f1.id,
+		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: row.Epoch, ExpectedTerm: row.Term, ProposerNodeID: row.Primary, ProposerBootID: row.PrimaryBootID, NodeID: f1.id,
 	})
 	require.NoError(t, err)
 	row1, _ := tbl1.Shard(1)
 	tbl2, err := coord.Propose(ctx, cluster.Command{
-		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: row1.Epoch, NodeID: f2.id,
+		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: row1.Epoch, ExpectedTerm: row1.Term, ProposerNodeID: row1.Primary, ProposerBootID: row1.PrimaryBootID, NodeID: f2.id,
 	})
 	require.NoError(t, err)
 	require.NoError(t, primary.replica.ApplyTable(ctx, tbl2))
+	grantLease(primary.replica, clk, 30*time.Second)
 	require.NoError(t, f1.replica.ApplyTable(ctx, tbl2))
 	require.NoError(t, f2.replica.ApplyTable(ctx, tbl2))
 
@@ -699,7 +693,6 @@ func TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints(t *testing.T) {
 		numRunShards:    1,
 		numIdemShards:   1,
 		walSegmentBytes: 4 << 10, // Small 4 KiB segments so writes quickly seal multiple segments.
-		walDelay:        0,
 		disableLZ4WAL:   true,
 	})
 
@@ -751,19 +744,18 @@ func TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints(t *testing.T) {
 		beforeSealedTotal, afterSealedTotal, totalReclaimed)
 }
 
-// TestAutoSyncWALEnabledBeforeRF1Commit verifies that when a multi-RF shard
-// with WALDelay > 0 shrinks to RF=1, synchronous WAL mode and a WAL flush occur
-// BEFORE waiting RF=1 writes commit in memory.
-func TestAutoSyncWALEnabledBeforeRF1Commit(t *testing.T) {
+// TestDurableWALBeforeRF1Commit verifies that when a multi-RF shard shrinks to
+// RF=1, waiting writes commit only once durable on the primary WAL.
+func TestDurableWALBeforeRF1Commit(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 
-	n1 := newTestReplicaNode(t, "node-1", 8301, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 5 * time.Second})
+	n1 := newTestReplicaNode(t, "node-1", 8301, clk, coord, mt, testNodeOpts{shardID: 1})
 	defer n1.close()
-	n2 := newTestReplicaNode(t, "node-2", 8302, clk, coord, mt, testNodeOpts{shardID: 1, walDelay: 5 * time.Second})
+	n2 := newTestReplicaNode(t, "node-2", 8302, clk, coord, mt, testNodeOpts{shardID: 1})
 	defer n2.close()
 
 	tbl, err := coord.Propose(ctx, cluster.Command{
@@ -785,9 +777,10 @@ func TestAutoSyncWALEnabledBeforeRF1Commit(t *testing.T) {
 	}
 	require.NoError(t, follower.replica.ApplyTable(ctx, tbl))
 	require.NoError(t, primary.replica.ApplyTable(ctx, tbl))
+	grantLease(primary.replica, clk, 30*time.Second)
 
-	// Partition follower so a write stages in primary's buffered WAL (not yet
-	// fsynced under WALDelay=5s) and blocks waiting for commit.
+	// Partition follower so a write fsyncs locally on primary but blocks waiting
+	// for follower ack before committing.
 	mt.Partition(primary.addr, follower.addr)
 	id := makeClusterRunID(4444)
 	writeDone := make(chan error, 1)
@@ -796,23 +789,21 @@ func TestAutoSyncWALEnabledBeforeRF1Commit(t *testing.T) {
 		writeDone <- err
 	}()
 
-	waitUntil(t, 2*time.Second, "write staged ahead of durableLSN", func() bool {
-		_, dur, staged, _ := primary.eng.WALState()
-		return staged > dur
+	waitUntil(t, 2*time.Second, "write durable locally ahead of committedLSN", func() bool {
+		_, dur, _, _ := primary.eng.WALState()
+		return dur > primary.eng.CommittedLSN()
 	})
 
 	// Shrink follower out of InSync -> RF=1.
 	curRow, _ := coord.Table().Shard(1)
 	tblRF1, err := coord.Propose(ctx, cluster.Command{
-		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: curRow.Epoch, NodeID: follower.id,
+		Type: cluster.CmdShrinkInSync, ShardID: 1, ExpectedEpoch: curRow.Epoch, ExpectedTerm: curRow.Term, ProposerNodeID: curRow.Primary, ProposerBootID: curRow.PrimaryBootID, NodeID: follower.id,
 	})
 	require.NoError(t, err)
 	require.NoError(t, primary.replica.ApplyTable(ctx, tblRF1))
 
-	// The waiting write must now commit ONLY AFTER Auto-Sync-WAL is active and
-	// the WAL is durable on disk without advancing SimClock by WALDelay=5s!
+	// The waiting write commits immediately and is durable on disk.
 	require.NoError(t, <-writeDone)
-	require.True(t, primary.walCoord.IsAutoSync(1), "Auto-Sync-WAL must be active on RF=1")
 	_, dur, staged, _ := primary.eng.WALState()
 	require.GreaterOrEqual(t, dur, staged, "RF=1 committed write must already be durable on disk")
 }
@@ -859,7 +850,6 @@ func TestNodeOptionsAndRemoteCoordinatorNonVoter(t *testing.T) {
 		node, err := cluster.NewNodeWithOptions(id, addr,
 			cluster.WithRF(2),
 			cluster.WithDataDir(t.TempDir()),
-			cluster.WithWALDelay(0),
 			cluster.WithLZ4WAL(true),
 			cluster.WithWireLZ4Threshold(4096),
 			cluster.WithAZ(fmt.Sprintf("az-%d", i+1)),
@@ -959,7 +949,7 @@ func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
 		cluster.WithClock(clk),
 		cluster.WithCoordinator(coord),
 		cluster.WithTransport(mt.Client("n1:9000")),
-		cluster.WithCommitLevel(cluster.CommitLevelPrimary),
+		cluster.WithCommitLevel(cluster.CommitLevelAll),
 	)
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -1136,10 +1126,13 @@ func TestStaleReconcileAndApplyTableNeverRegressReplica(t *testing.T) {
 	// Advance Table.Version and ShardRow.Epoch by shrinking the follower out of
 	// InSync (entering RF=1 Auto-Sync-WAL) and adding a spare replica.
 	afterShrink, err := gc.coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       sid,
-		ExpectedEpoch: staleRow.Epoch,
-		NodeID:        followerID,
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        sid,
+		ExpectedEpoch:  staleRow.Epoch,
+		ExpectedTerm:   staleRow.Term,
+		ProposerNodeID: staleRow.Primary,
+		ProposerBootID: staleRow.PrimaryBootID,
+		NodeID:         followerID,
 	})
 	require.NoError(t, err)
 	shrunkRow, _ := afterShrink.Shard(sid)
@@ -1164,10 +1157,9 @@ func TestStaleReconcileAndApplyTableNeverRegressReplica(t *testing.T) {
 
 	primaryRep := primaryNode.Replica(sid)
 	spareRep := spareNode.Replica(sid)
-	require.True(t, primaryNode.WALCoordinator().IsAutoSync(sid), "primary should be in RF=1 auto-sync mode")
 
 	// Deliver the older pre-shrink/pre-add table out of order to both Replica.ApplyTable
-	// and Node.ReconcileTable; neither may regress Epoch, RF=1 Auto-Sync-WAL, or stop the spare.
+	// and Node.ReconcileTable; neither may regress Epoch or stop the spare.
 	require.NoError(t, primaryRep.ApplyTable(ctx, staleTbl))
 	require.NoError(t, primaryNode.ReconcileTable(ctx, staleTbl))
 	require.NoError(t, spareRep.ApplyTable(ctx, staleTbl))
@@ -1175,7 +1167,6 @@ func TestStaleReconcileAndApplyTableNeverRegressReplica(t *testing.T) {
 
 	require.Equal(t, latestRow.Epoch, primaryRep.BuildReport().Epoch, "stale table must not regress primary Epoch")
 	require.True(t, primaryRep.IsOpen(), "stale table must not close healthy primary")
-	require.True(t, primaryNode.WALCoordinator().IsAutoSync(sid), "stale table must not disable RF=1 auto-sync")
 	require.NotEqual(t, cluster.ModeStopped, spareRep.Mode(), "stale pre-AddReplica table must not stop newly mounted replica")
 	require.Equal(t, latestRow.Epoch, spareRep.BuildReport().Epoch, "stale table must not regress spare Epoch")
 }
@@ -1196,7 +1187,6 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 			rf:            2,
 			numRunShards:  1,
 			numIdemShards: 0,
-			walDelay:      2 * time.Millisecond,
 		})
 		sid := gc.coord.Table().RunShardIDs[0]
 		sr0, ok := gc.coord.Table().Shard(sid)
@@ -1219,14 +1209,18 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 		}
 
 		// Planned leadership transfer oldP -> newP keeping both in InSync.
-		_, err := gc.nodes[oldP].Replica(sid).PrepareTransfer(ctx, sr0.Term)
+		prepRes, err := gc.nodes[oldP].Replica(sid).PrepareTransfer(ctx, sr0.Term)
 		require.NoError(t, err)
 		_, err = gc.coord.Propose(ctx, cluster.Command{
-			Type:          cluster.CmdTransferPrimary,
-			ShardID:       sid,
-			ExpectedEpoch: sr0.Epoch,
-			FromNode:      oldP,
-			ToNode:        newP,
+			Type:            cluster.CmdTransferPrimary,
+			ShardID:         sid,
+			ExpectedEpoch:   sr0.Epoch,
+			ExpectedTerm:    prepRes.Term,
+			ProposerNodeID:  oldP,
+			ProposerBootID:  prepRes.BootID,
+			FromNode:        oldP,
+			ToNode:          newP,
+			CandidateBootID: gc.coord.Table().Nodes[newP].BootID,
 		})
 		require.NoError(t, err)
 
@@ -1315,7 +1309,6 @@ func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testin
 		rf:            2,
 		numRunShards:  1,
 		numIdemShards: 0,
-		walDelay:      0,
 	})
 	sid := gc.coord.Table().RunShardIDs[0]
 	sr0, ok := gc.coord.Table().Shard(sid)
@@ -1359,7 +1352,8 @@ func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testin
 	require.NoError(t, gc.ctrl.Step(ctx))
 
 	waitUntil(t, 5*time.Second, "survivingFollower elected after delayed first report", func() bool {
-		gc.clk.Advance(5 * time.Millisecond)
+		gc.clk.Advance(25 * time.Millisecond)
+		_, _ = gc.nodes[survivingFollower].SendReport(ctx)
 		sr, _ := gc.coord.Table().Shard(sid)
 		rep := gc.nodes[survivingFollower].Replica(sid)
 		return sr.Primary == survivingFollower && sr.Term >= 2 && rep != nil && rep.IsOpen()
@@ -1394,7 +1388,6 @@ func TestDualCrashPreservesAllAckedWritesRegardlessOfRegistrationOrder(t *testin
 				rf:            2,
 				numRunShards:  1,
 				numIdemShards: 0,
-				walDelay:      2 * time.Millisecond,
 			})
 			sid := gc.coord.Table().RunShardIDs[0]
 			sr0, ok := gc.coord.Table().Shard(sid)
@@ -1435,11 +1428,15 @@ func TestDualCrashPreservesAllAckedWritesRegardlessOfRegistrationOrder(t *testin
 			}
 
 			require.NoError(t, gc.ctrl.Step(ctx))
-			waitUntil(t, 5*time.Second, "fresher primary elected and open", func() bool {
-				gc.clk.Advance(5 * time.Millisecond)
+			waitUntil(t, 5*time.Second, "post-dual-crash primary elected and open", func() bool {
+				gc.clk.Advance(25 * time.Millisecond)
 				sr, _ := gc.coord.Table().Shard(sid)
-				rep := gc.nodes[primaryID].Replica(sid)
-				return sr.Primary == primaryID && sr.Term >= 2 && rep != nil && rep.IsOpen()
+				if sr.Primary == "" || sr.Term < 2 {
+					return false
+				}
+				_, _ = gc.nodes[sr.Primary].SendReport(ctx)
+				rep := gc.nodes[sr.Primary].Replica(sid)
+				return rep != nil && rep.IsOpen()
 			})
 			gc.sendAllReports(ctx)
 			_, err := gc.client.RefreshTable(ctx)
@@ -1591,19 +1588,16 @@ func TestFailedElectPrimaryDoesNotFenceFollowers(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	var fencedNodes []string
 	// Wrap coordinator so Propose fails with ErrEpochMismatch on CmdElectPrimary.
 	failCoord := &failElectCoord{Coordinator: coord}
 	ctrl := cluster.NewController(failCoord, cluster.ControllerConfig{
 		Clock: clk,
-		FenceFunc: func(_ context.Context, nodeID string, _ uint32, _ uint64) error {
-			fencedNodes = append(fencedNodes, nodeID)
-			return nil
-		},
 	})
 
 	require.NoError(t, ctrl.Step(ctx))
-	require.Empty(t, fencedNodes, "followers must never be fenced before CmdElectPrimary commits")
+	after, _ := coord.Table().Shard(sid)
+	require.Equal(t, prim, after.Primary, "failed CmdElectPrimary must leave shard ownership unchanged")
+	require.Equal(t, sr.Term, after.Term)
 }
 
 type failElectCoord struct {
@@ -1752,7 +1746,7 @@ func TestHardTimeoutShrinkRespectsRF1CircuitBreakerForLivePeers(t *testing.T) {
 	if f0 == s0.Primary {
 		f0 = s0.InSync[0]
 	}
-	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid0, f0))
+	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid0, f0, s0.Primary, s0.PrimaryBootID, s0.Term, s0.Epoch))
 
 	// Second live-peer timeout shrink MUST be blocked by the RF=1 circuit breaker (1/10 >= 10%).
 	sid1 := tbl.RunShardIDs[1]
@@ -1761,14 +1755,14 @@ func TestHardTimeoutShrinkRespectsRF1CircuitBreakerForLivePeers(t *testing.T) {
 	if f1 == s1.Primary {
 		f1 = s1.InSync[0]
 	}
-	err = ctrl.ProposeTimeoutShrink(ctx, sid1, f1)
+	err = ctrl.ProposeTimeoutShrink(ctx, sid1, f1, s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch)
 	require.ErrorIs(t, err, cluster.ErrCircuitBreakerOpen)
 
 	// Once f1 actually stops heartbeating (genuinely dead), ProposeTimeoutShrink succeeds!
 	clk.Advance(3 * time.Second)
 	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: s1.Primary, BootID: "b" + s1.Primary[1:]})
 	require.NoError(t, err)
-	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid1, f1))
+	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid1, f1, s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch))
 }
 
 // TestRejectCommitLevelTwoAndRemovedNodeDoesNotResurrect verifies that
@@ -1834,11 +1828,11 @@ func TestRejectCommitLevelTwoAndRemovedNodeDoesNotResurrect(t *testing.T) {
 	require.True(t, ok && stillRemoved.Removed, "removed node must never self-resurrect via SendReport")
 }
 
-// TestHandleFenceSerializesWithPromoteToPrimary verifies that a concurrent
-// HandleFence(higherTerm) cancels and awaits an in-flight promoteToPrimary
-// before fencing and returning, so the deposed replica never finishes opening
-// or writes a stale term barrier after HandleFence returns.
-func TestHandleFenceSerializesWithPromoteToPrimary(t *testing.T) {
+// TestHigherTermBatchCancelsInFlightPromotion verifies that a higher-term
+// MsgReplBatch arriving during an in-flight promoteToPrimary cancels and awaits
+// the promotion before fencing and deposing the replica, so the deposed replica
+// never finishes opening or writes a stale term barrier.
+func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
 	mt := cluster.NewMemTransport(clk)
@@ -1866,6 +1860,7 @@ func TestHandleFenceSerializesWithPromoteToPrimary(t *testing.T) {
 		ShardID:     1,
 		Kind:        cluster.ShardKindRun,
 		NodeID:      "n1",
+		BootID:      "b1",
 		SelfAddr:    "n1:9000",
 		Engine:      eng,
 		WALCoord:    wc,
@@ -1913,23 +1908,31 @@ func TestHandleFenceSerializesWithPromoteToPrimary(t *testing.T) {
 
 	<-proposeEntered
 
-	// Fence at higher term while promoteToPrimary is blocked in CmdConfirmTermBarrier.
-	fenceResp := rep.HandleFence(cluster.FenceReqMsg{
+	// Higher-term MsgReplBatch arriving while promoteToPrimary is blocked in
+	// CmdConfirmTermBarrier must cancel and await promotion before deposing.
+	respID, respBytes, rpcErr := rep.HandleRPC(ctx, cluster.MsgReplBatch, cluster.EncodeReplBatch(cluster.ReplBatchMsg{
 		ShardID: 1,
+		Epoch:   2,
 		Term:    2,
-	})
-	require.True(t, fenceResp.OK)
+		Records: []wal.Record{{ShardID: 1, Term: 2, LSN: 2, Type: wal.RecTermBarrier}},
+	}))
+	require.NoError(t, rpcErr)
+	require.Equal(t, cluster.MsgReplAck, respID)
+	ack, decErr := cluster.DecodeReplAck(respBytes)
+	require.NoError(t, decErr)
+	require.False(t, ack.OK)
+	require.True(t, ack.NeedCatchup)
 
-	// Promotion context MUST have been cancelled before HandleFence returned.
+	// Promotion context MUST have been cancelled before HandleRPC returned.
 	select {
 	case <-proposeCtxDone:
 	default:
-		t.Fatal("HandleFence returned before in-flight promotion was cancelled")
+		t.Fatal("higher-term MsgReplBatch returned before in-flight promotion was cancelled")
 	}
 
 	require.Error(t, <-applyDone)
-	require.False(t, rep.IsOpen(), "fenced replica must never open after HandleFence")
-	require.True(t, eng.IsFenced(), "backing engine must remain fenced after HandleFence")
+	require.False(t, rep.IsOpen(), "deposed replica must never open after higher-term batch")
+	require.True(t, eng.IsFenced(), "backing engine must remain fenced after higher-term batch")
 	require.Equal(t, cluster.ModeDeposed, rep.Mode())
 }
 
@@ -1963,13 +1966,11 @@ func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
 	require.ErrorIs(t, rep.WaitCommitted(ctx, 6), cluster.ErrNotPrimary)
 }
 
-// TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData verifies that
-// on an RF=3 cluster with WALDelay > 0, when both followers crash and reboot
-// while the primary's WAL is still buffered, Controller Pass 2 shrinks both
-// rebooted followers, transitions the primary to RF=1 AutoSync (flushing its
-// buffered WAL immediately), allows both followers to catch up and rejoin, and
-// preserves 100% of acknowledged writes across a subsequent primary crash.
-func TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData(t *testing.T) {
+// TestRF3DoubleFollowerRebootPreservesData verifies that on a durable RF=3
+// cluster, when both followers crash and reboot quickly, they retain their
+// durable WAL, stay healthy in InSync (accepting subsequent writes seamlessly),
+// and preserve 100% of acknowledged writes across a subsequent primary crash.
+func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 	ctx := context.Background()
 	gc := newGateCluster(t, gateClusterOpts{
 		nodes: []gateNodeSpec{
@@ -1980,7 +1981,6 @@ func TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData(t *testing.
 		rf:            3,
 		numRunShards:  1,
 		numIdemShards: 1,
-		walDelay:      5 * time.Second,
 		commitLevel:   cluster.CommitLevelAll,
 	})
 	sid := gc.coord.Table().RunShardIDs[0]
@@ -2005,7 +2005,8 @@ func TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData(t *testing.
 	}
 	require.Len(t, followers, 2)
 
-	// Crash and immediately reboot BOTH followers while primary WAL is still buffered.
+	// Crash and immediately reboot BOTH followers; under durable follower acks
+	// both retain every committed record on disk.
 	for _, f := range followers {
 		gc.crashNode(f, sim.PowerLossDropAll)
 	}
@@ -2016,29 +2017,19 @@ func TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData(t *testing.
 	gc.sendAllReports(ctx)
 	require.NoError(t, gc.ctrl.Step(ctx))
 
-	// Pass 2 must immediately shrink BOTH rebooted followers down to RF=1.
-	srShrunk, ok := gc.coord.Table().Shard(sid)
+	// Both rebooted followers stay in InSync with their durable WAL intact and
+	// continue replicating new writes without unnecessary shrinks.
+	srAfter, ok := gc.coord.Table().Shard(sid)
 	require.True(t, ok)
-	require.Equal(t, []string{prim}, srShrunk.InSync, "Pass 2 must shrink both rebooted followers on RF=3 under WALDelay")
+	require.Len(t, srAfter.InSync, 3)
 
-	// Primary must flush its buffered WAL durably upon entering RF=1 AutoSync
-	// (before or as the rebooted followers catch up and rejoin).
-	waitUntil(t, 5*time.Second, "primary flushes buffered WAL durably", func() bool {
-		gc.advanceClock(20 * time.Millisecond)
-		gc.sendAllReports(ctx)
-		_ = gc.ctrl.Step(ctx)
-		_, dur, _, _ := gc.nodes[prim].Engine(sid).WALState()
-		return dur >= gc.nodes[prim].Engine(sid).CommittedLSN() && dur > 0
-	})
-
-	// Wait for both rebooted followers to catch up and rejoin full RF=3 ISR.
-	waitUntil(t, 5*time.Second, "RF=3 full ISR restored after double follower reboot", func() bool {
-		gc.advanceClock(20 * time.Millisecond)
-		gc.sendAllReports(ctx)
-		_ = gc.ctrl.Step(ctx)
-		sr, _ := gc.coord.Table().Shard(sid)
-		return len(sr.InSync) == 3 && gc.nodes[sr.Primary].Replica(sid).IsOpen()
-	})
+	// Commit an additional write across all 3 replicas after the followers rebooted.
+	postID := gateRunID(uint64(gc.clk.NowMS()), 9999)
+	_, err := gc.client.Create(ctx, gateCreateState(postID, "rf3-dbl-post", 64))
+	require.NoError(t, err)
+	_, err = gc.client.SaveStep(ctx, postID, "s1", []byte(`{"v":5}`))
+	require.NoError(t, err)
+	ids = append(ids, postID)
 
 	// Now crash the original primary and verify every acknowledged write survives!
 	gc.crashNode(prim, sim.PowerLossDropAll)
@@ -2054,7 +2045,7 @@ func TestRF3DoubleFollowerRebootUnderWALDelayShrinksAndPreservesData(t *testing.
 		sr, _ := gc.coord.Table().Shard(sid)
 		return sr.Primary != prim && sr.Primary != "" && gc.nodes[sr.Primary].Replica(sid).IsOpen()
 	})
-	_, err := gc.client.RefreshTable(ctx)
+	_, err = gc.client.RefreshTable(ctx)
 	require.NoError(t, err)
 
 	for i, id := range ids {
@@ -2145,6 +2136,7 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc2,
+		SnapFS:   sim.NewSimFS(sim.NewRand(9904)),
 	})
 	require.NoError(t, err)
 	defer func() { _ = store2.Close() }()
@@ -2282,7 +2274,7 @@ func TestProposeTimeoutShrinkRefusesQuietPrimaryWhileFollowerLive(t *testing.T) 
 	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: foll, BootID: "b" + foll[1:]})
 	require.NoError(t, err)
 
-	err = ctrl.ProposeTimeoutShrink(ctx, sid, foll)
+	err = ctrl.ProposeTimeoutShrink(ctx, sid, foll, prim, sr.PrimaryBootID, sr.Term, sr.Epoch)
 	require.ErrorIs(t, err, cluster.ErrNotPrimary, "quiet primary must not shrink a live reporting follower")
 	afterQuiet, _ := coord.Table().Shard(sid)
 	require.Len(t, afterQuiet.InSync, 2)
@@ -2291,14 +2283,14 @@ func TestProposeTimeoutShrinkRefusesQuietPrimaryWhileFollowerLive(t *testing.T) 
 	clk.Advance(1000 * time.Millisecond)
 	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: foll, BootID: "b" + foll[1:]})
 	require.NoError(t, err)
-	err = ctrl.ProposeTimeoutShrink(ctx, sid, foll)
+	err = ctrl.ProposeTimeoutShrink(ctx, sid, foll, prim, sr.PrimaryBootID, sr.Term, sr.Epoch)
 	require.ErrorIs(t, err, cluster.ErrNotPrimary)
 
 	// Once the primary reports freshly again and the follower goes silent, shrink succeeds.
 	clk.Advance(2500 * time.Millisecond)
 	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: prim, BootID: "b" + prim[1:]})
 	require.NoError(t, err)
-	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid, foll))
+	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid, foll, prim, sr.PrimaryBootID, sr.Term, sr.Epoch))
 	afterShrink, _ := coord.Table().Shard(sid)
 	require.Equal(t, []string{prim}, afterShrink.InSync)
 }
@@ -2343,6 +2335,7 @@ func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
 		ShardID:     1,
 		Kind:        cluster.ShardKindRun,
 		NodeID:      "n1",
+		BootID:      "b1",
 		SelfAddr:    "n1:9000",
 		Engine:      eng,
 		WALCoord:    wc,

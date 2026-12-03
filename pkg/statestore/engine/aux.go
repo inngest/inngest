@@ -1157,6 +1157,7 @@ func (s *idemStore) collectTombstonesBeforeLSN(cutoffLSN uint64, nowMS int64) []
 						RunID:       e.runID,
 						ExpiresAtMS: e.expiresAtMS,
 						IsTombstone: e.isTombstone,
+						WALLSN:      e.walLSN,
 					})
 				}
 				if e.fifoNext == 0 {

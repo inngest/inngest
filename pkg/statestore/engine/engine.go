@@ -423,6 +423,8 @@ type Engine struct {
 	fenced                atomic.Bool
 	committedLSN          atomic.Uint64
 	appliedLSN            atomic.Uint64
+	coldMaxFlushedLSN     atomic.Uint64
+	auxSpillMaxLSN        atomic.Uint64
 	commitWaitEnabled     atomic.Bool
 	commitTrackingEnabled atomic.Bool
 	commitWaitMu          sync.Mutex
@@ -441,6 +443,10 @@ type Engine struct {
 	catchupColdFlushedLSN       map[ulid.ULID]uint64
 	catchupColdMaxFlushedLSN    uint64
 	catchupColdRecoveredTombGen map[ulid.ULID]uint32
+
+	// Unapplied durable replicated records buffered on followers until
+	// LeaderCommittedLSN advances or promotion flushes them (protected by applyMu).
+	pendingReplicated []wal.Record
 
 	// Run age at Delete histogram buckets for canary FlushAge tuning:
 	// [0]<=1s, [1]<=10s, [2]<=60s, [3]<=5m, [4]<=15m, [5]<=1h, [6]<=24h, [7]>24h.
@@ -898,7 +904,7 @@ func (e *Engine) maintenanceLoop() {
 
 func (e *Engine) runMaintenanceOnce() {
 	stopped := func() bool {
-		if e.closed.Load() || e.snapshotInstalling.Load() {
+		if e.closed.Load() || e.snapshotInstalling.Load() || e.fenced.Load() {
 			return true
 		}
 		if e.maintStop == nil {
@@ -992,6 +998,7 @@ func (e *Engine) Close() error {
 	if e.closed.Swap(true) {
 		return nil
 	}
+	e.pendingReplicated = nil
 	e.broadcastCommitWaiters()
 	e.notifySnapshotPauseChanged()
 	e.notifyFlushDone()
@@ -4703,45 +4710,78 @@ func (e *Engine) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer) 
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
-	if err != nil {
-		return err
-	}
-	if !foundLive {
-		return statev2.ErrRunNotFound
-	}
+	var (
+		sp        *indexSprig
+		slot      uint32
+		ent       *RunIndexEntry
+		headChunk []byte
+		hdr       hotRunHeader
+		defers    []storedDefer
+	)
+	for {
+		var (
+			foundLive bool
+			err       error
+		)
+		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id.RunID, hint)
+		if err != nil {
+			return err
+		}
+		if !foundLive {
+			return statev2.ErrRunNotFound
+		}
 
-	hdr, err := decodeHotRunHeader(headChunk)
-	if err != nil {
-		sp.mu.Unlock()
-		return err
-	}
-
-	var defers []storedDefer
-	if hdr.DefersHandle != InvalidHandle {
-		buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+		hdr, err = decodeHotRunHeader(headChunk)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
-		defers, err = decodeStoredDefers(buf)
-		if err != nil {
-			sp.mu.Unlock()
-			return err
-		}
-	}
 
-	// Dup check FIRST (before count or aggregate caps).
-	for i := range defers {
-		if defers[i].HashedID == d.HashedID {
+		defers = nil
+		if hdr.DefersHandle != InvalidHandle {
+			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+			if err != nil {
+				sp.mu.Unlock()
+				return err
+			}
+			defers, err = decodeStoredDefers(buf)
+			if err != nil {
+				sp.mu.Unlock()
+				return err
+			}
+		}
+
+		// Dup check FIRST (before count or aggregate caps). Wait for any
+		// uncommitted mutation on this slot so retries cannot observe or
+		// return success for an uncommitted or fenced defer/sentinel.
+		dupFound := false
+		for i := range defers {
+			if defers[i].HashedID == d.HashedID {
+				dupFound = true
+				break
+			}
+		}
+		if dupFound {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
 			sp.mu.Unlock()
 			return nil
 		}
+		if len(defers) >= consts.MaxDefersPerRun {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
+			sp.mu.Unlock()
+			return statev2.ErrDeferLimitExceeded
+		}
+		break
 	}
-	if len(defers) >= consts.MaxDefersPerRun {
-		sp.mu.Unlock()
-		return statev2.ErrDeferLimitExceeded
-	}
+	var err error
 
 	if len(d.Input) > 0 && int(hdr.DeferAggBytes)+len(d.Input) > consts.MaxDeferInputAggregateSize {
 		// Persist a Rejected sentinel consuming 1 count slot, 0 input bytes, nil Meta.
@@ -5035,43 +5075,74 @@ func (e *Engine) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug st
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id.RunID, hint)
-	if err != nil {
-		return err
-	}
-	if !foundLive {
-		return statev2.ErrRunNotFound
-	}
+	var (
+		sp        *indexSprig
+		slot      uint32
+		ent       *RunIndexEntry
+		headChunk []byte
+		hdr       hotRunHeader
+		defers    []storedDefer
+	)
+	for {
+		var (
+			foundLive bool
+			err       error
+		)
+		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id.RunID, hint)
+		if err != nil {
+			return err
+		}
+		if !foundLive {
+			return statev2.ErrRunNotFound
+		}
 
-	hdr, err := decodeHotRunHeader(headChunk)
-	if err != nil {
-		sp.mu.Unlock()
-		return err
-	}
-
-	var defers []storedDefer
-	if hdr.DefersHandle != InvalidHandle {
-		buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+		hdr, err = decodeHotRunHeader(headChunk)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
-		defers, err = decodeStoredDefers(buf)
-		if err != nil {
-			sp.mu.Unlock()
-			return err
+
+		defers = nil
+		if hdr.DefersHandle != InvalidHandle {
+			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+			if err != nil {
+				sp.mu.Unlock()
+				return err
+			}
+			defers, err = decodeStoredDefers(buf)
+			if err != nil {
+				sp.mu.Unlock()
+				return err
+			}
 		}
-	}
-	for i := range defers {
-		if defers[i].HashedID == hashedID {
+		dupFound := false
+		for i := range defers {
+			if defers[i].HashedID == hashedID {
+				dupFound = true
+				break
+			}
+		}
+		if dupFound {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
 			sp.mu.Unlock()
 			return nil
 		}
+		if len(defers) >= consts.MaxDefersPerRun {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
+			sp.mu.Unlock()
+			return statev2.ErrDeferLimitExceeded
+		}
+		break
 	}
-	if len(defers) >= consts.MaxDefersPerRun {
-		sp.mu.Unlock()
-		return statev2.ErrDeferLimitExceeded
-	}
+	var err error
 	defers = append(defers, storedDefer{
 		FnSlug:         fnSlug,
 		HashedID:       hashedID,
@@ -6742,6 +6813,9 @@ func (e *Engine) releaseFinalizationByKey(relCtx context.Context, runID ulid.ULI
 					ExpiresAtMS: curSpilled.ExpiresAtMS,
 					IsReleased:  true,
 				}})
+				if sErr == nil && releaseLSN > 0 {
+					advanceAtomicMax(&e.auxSpillMaxLSN, releaseLSN)
+				}
 			}
 		}
 		e.auxSpillMu.Unlock()
@@ -6830,6 +6904,9 @@ func (e *Engine) releaseFinalizationByKey(relCtx context.Context, runID ulid.ULI
 						ExpiresAtMS: curSpilled.ExpiresAtMS,
 						IsReleased:  true,
 					}})
+					if sErr == nil && releaseLSN > 0 {
+						advanceAtomicMax(&e.auxSpillMaxLSN, releaseLSN)
+					}
 				}
 			}
 			e.auxSpillMu.Unlock()
@@ -6937,6 +7014,7 @@ func (e *Engine) RenewFinalizationByID(ctx context.Context, md statev2.Metadata,
 			return false, lErr
 		}
 		if foundSpill && spilled.Token == token {
+			var renewLSN uint64
 			if useWAL {
 				e.walCkptMu.RLock()
 				sa, sErr := e.stageWAL(nil, md.ID.RunID, wal.RecClaimFinalization, encodeWALClaimFinalization(ck, token, newExpiresAtMS))
@@ -6944,6 +7022,7 @@ func (e *Engine) RenewFinalizationByID(ctx context.Context, md statev2.Metadata,
 				if sErr != nil {
 					return false, sErr
 				}
+				renewLSN = sa.LSN()
 				if wErr := e.finishWAL(ctx, nil, sa); wErr != nil {
 					return false, wErr
 				}
@@ -6958,6 +7037,9 @@ func (e *Engine) RenewFinalizationByID(ctx context.Context, md statev2.Metadata,
 			e.auxSpillMu.Unlock()
 			if sErr != nil {
 				return false, sErr
+			}
+			if renewLSN > 0 {
+				advanceAtomicMax(&e.auxSpillMaxLSN, renewLSN)
 			}
 			return true, nil
 		}

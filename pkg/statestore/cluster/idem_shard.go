@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -97,9 +98,10 @@ type IdemStore struct {
 
 	stripes [idemStripeCount]idemStripe
 
-	stageMu     sync.RWMutex
-	applyMu     sync.Mutex
-	lastSnapLSN uint64
+	stageMu           sync.RWMutex
+	applyMu           sync.Mutex
+	lastSnapLSN       uint64
+	pendingReplicated []wal.Record // protected by applyMu
 
 	hookMu     sync.RWMutex
 	repHook    engine.ReplicationHook
@@ -108,6 +110,7 @@ type IdemStore struct {
 
 	term           atomic.Uint64
 	fenced         atomic.Bool
+	appliedLSN     atomic.Uint64
 	committedLSN   atomic.Uint64
 	commitTracking atomic.Bool
 	closed         atomic.Bool
@@ -492,6 +495,10 @@ func effectiveCommittedIdemEntry(ent idemEntry, safeLSN uint64, trackCommit bool
 	return idemEntry{}, false
 }
 
+type localSyncReplicationHook interface {
+	OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error
+}
+
 func (s *IdemStore) stageWAL(payload []byte) (wal.StagedAppend, wal.Record, error) {
 	s.stageMu.RLock()
 	if s.fenced.Load() {
@@ -502,14 +509,13 @@ func (s *IdemStore) stageWAL(payload []byte) (wal.StagedAppend, wal.Record, erro
 		s.stageMu.RUnlock()
 		return wal.StagedAppend{}, wal.Record{}, nil
 	}
-	forceSync := s.walCoord != nil && s.walCoord.IsAutoSync(s.shardID)
 	rec := wal.Record{
 		Type:    wal.RecUpdateMeta,
 		ShardID: s.shardID,
 		Term:    s.term.Load(),
 		Payload: payload,
 	}
-	sa, err := s.wal.AppendStagedSync(rec, forceSync)
+	sa, err := s.wal.AppendStagedSync(rec, true)
 	s.stageMu.RUnlock()
 	if err != nil {
 		return wal.StagedAppend{}, wal.Record{}, err
@@ -524,6 +530,7 @@ func (s *IdemStore) finishWAL(ctx context.Context, sa wal.StagedAppend, rec wal.
 	if s.wal == nil || sa.LSN == 0 {
 		return nil
 	}
+	s.advanceAppliedLSN(sa.LSN)
 	wrapUnknown := func(err error) error {
 		if err == nil {
 			return nil
@@ -537,10 +544,18 @@ func (s *IdemStore) finishWAL(ctx context.Context, sa wal.StagedAppend, rec wal.
 		return wrapUnknown(engine.ErrFenced)
 	}
 	if hook := s.getReplicationHook(); hook != nil {
-		if err := hook.OnMutation(ctx, rec); err != nil {
-			return wrapUnknown(err)
+		if lsh, ok := hook.(localSyncReplicationHook); ok {
+			if err := lsh.OnMutationWithLocalSync(ctx, rec, func() error {
+				return s.wal.WaitDurable(sa)
+			}); err != nil {
+				return wrapUnknown(err)
+			}
+			return nil
 		}
 		if err := s.wal.WaitDurable(sa); err != nil {
+			return wrapUnknown(err)
+		}
+		if err := hook.OnMutation(ctx, rec); err != nil {
 			return wrapUnknown(err)
 		}
 		return nil
@@ -587,11 +602,11 @@ func (s *IdemStore) ReclaimWAL() error {
 		return engine.ErrEngineClosed
 	}
 
-	// Capture the safe committed durable boundary before scanning stripes so a
-	// concurrent write inserted into an already-scanned stripe cannot have its
-	// LSN skipped by the checkpoint calculation.
+	// Capture the safe committed durable applied boundary before scanning
+	// stripes so concurrent writes or unapplied pending follower records cannot
+	// be skipped by the checkpoint or written to idem.snap.
 	term, durableLSN, _, prefixHash := s.WALState()
-	safeLSN := min(durableLSN, s.committedLSN.Load())
+	safeLSN := min(durableLSN, s.appliedLSN.Load(), s.committedLSN.Load())
 	nowMS := s.clock.NowMS()
 
 	if s.snapFS != nil {
@@ -681,6 +696,18 @@ func (s *IdemStore) ReclaimWAL() error {
 	return nil
 }
 
+func (s *IdemStore) advanceAppliedLSN(lsn uint64) {
+	for {
+		cur := s.appliedLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if s.appliedLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 func (s *IdemStore) advanceCommittedLSN(lsn uint64) {
 	for {
 		cur := s.committedLSN.Load()
@@ -699,73 +726,235 @@ func (s *IdemStore) ApplyReplicated(recs []wal.Record) error {
 	if len(recs) == 0 {
 		return nil
 	}
+	return s.ApplyReplicatedWithCommit(recs, math.MaxUint64)
+}
+
+// ApplyReplicatedWithCommit durably appends and Fdatasyncs recs into the local
+// WAL, queues them into pendingReplicated, and drains only committed records
+// (rec.LSN <= leaderCommittedLSN or RecShardReset) into in-memory stripes.
+func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
 	}
 
-	if s.wal != nil {
-		forceSync := s.walCoord != nil && s.walCoord.IsAutoSync(s.shardID)
-		if !forceSync {
+	hasEligiblePending := len(s.pendingReplicated) > 0 &&
+		(s.pendingReplicated[0].Type == wal.RecShardReset || s.pendingReplicated[0].LSN <= leaderCommittedLSN)
+	if len(recs) == 0 && !hasEligiblePending {
+		return nil
+	}
+
+	if len(recs) > 0 {
+		if s.wal != nil {
+			const forceSync = true
+			var lastSA wal.StagedAppend
+			hasStaged := false
 			for _, rec := range recs {
-				if rec.ShardID == s.shardID && rec.Type == wal.RecTermBarrier {
-					// Term barriers must be durable on every acking follower before
-					// the primary confirms CmdConfirmTermBarrier and advances
-					// MinCommittedTerm.
-					forceSync = true
-					break
+				if rec.ShardID != s.shardID {
+					continue
+				}
+				if rec.Type == wal.RecShardReset {
+					if hasStaged {
+						if err := s.wal.WaitDurable(lastSA); err != nil {
+							return err
+						}
+						hasStaged = false
+					}
+					if err := s.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash); err != nil {
+						return err
+					}
+					if s.walCoord != nil {
+						var resetCkpt uint64
+						if rec.LSN > 0 {
+							resetCkpt = rec.LSN + 1
+						}
+						s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
+					}
+					continue
+				}
+				sa, err := s.wal.AppendStagedSync(rec, forceSync)
+				if err != nil {
+					return err
+				}
+				lastSA = sa
+				hasStaged = true
+			}
+			if hasStaged {
+				if err := s.wal.WaitDurable(lastSA); err != nil {
+					return err
 				}
 			}
 		}
-		var lastSA wal.StagedAppend
-		hasStaged := false
+
 		for _, rec := range recs {
 			if rec.ShardID != s.shardID {
 				continue
 			}
 			if rec.Type == wal.RecShardReset {
-				if hasStaged {
-					if err := s.wal.WaitDurable(lastSA); err != nil {
-						return err
-					}
-					hasStaged = false
-				}
-				if err := s.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash); err != nil {
-					return err
-				}
-				continue
+				s.trimPendingAfterLocked(rec.LSN)
 			}
-			sa, err := s.wal.AppendStagedSync(rec, forceSync)
-			if err != nil {
-				return err
-			}
-			lastSA = sa
-			hasStaged = true
-		}
-		if hasStaged {
-			if err := s.wal.WaitDurable(lastSA); err != nil {
-				return err
-			}
+			s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
 		}
 	}
 
-	nowMS := s.clock.NowMS()
-	for _, rec := range recs {
-		if rec.ShardID != s.shardID {
-			continue
+	return s.drainPendingReplicatedLocked(leaderCommittedLSN)
+}
+
+// FlushPendingReplicated drains all remaining durably replicated records into
+// in-memory idempotency state, advancing appliedLSN and committedLSN.
+func (s *IdemStore) FlushPendingReplicated() error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return engine.ErrEngineClosed
+	}
+	if len(s.pendingReplicated) == 0 {
+		return nil
+	}
+	return s.drainPendingReplicatedLocked(math.MaxUint64)
+}
+
+// TruncateUnappliedSuffix drains any committed pendingReplicated records up to
+// anchorLSN, persists a durable idem.snap at anchorLSN when anchorLSN > 0,
+// drops uncommitted pendingReplicated records beyond anchorLSN, and appends a
+// durable RecShardReset(shardID, anchorTerm, anchorLSN, anchorHash) to the
+// local WAL. Returns engine.ErrSuffixAlreadyApplied if anchorLSN < AppliedLSN(),
+// or ErrNeedCatchup if anchorLSN > 0 with live entries and SnapFS is nil.
+func (s *IdemStore) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return engine.ErrEngineClosed
+	}
+	if anchorLSN < s.appliedLSN.Load() {
+		return engine.ErrSuffixAlreadyApplied
+	}
+
+	if anchorLSN > 0 {
+		// Drain all committed pending records up to anchorLSN before persisting
+		// idem.snap so RecShardReset (which advances WAL replay past anchorLSN)
+		// can never strand committed keys or tombstones on crash recovery.
+		if err := s.drainPendingReplicatedLocked(anchorLSN); err != nil {
+			return err
 		}
+		s.advanceAppliedLSN(anchorLSN)
+		s.advanceCommittedLSN(anchorLSN)
+
+		nowMS := s.clock.NowMS()
+		var items []idemSnapItem
+		for i := range s.stripes {
+			st := &s.stripes[i]
+			st.mu.RLock()
+			for k, ent := range st.entries {
+				eff, ok := effectiveCommittedIdemEntry(ent, anchorLSN, true)
+				if !ok || nowMS >= eff.expiresAtMS {
+					continue
+				}
+				items = append(items, idemSnapItem{mk: k, ent: eff})
+			}
+			st.mu.RUnlock()
+		}
+
+		if s.snapFS == nil {
+			if len(items) > 0 {
+				return fmt.Errorf("%w: cannot truncate idem shard %d to lsn %d with live entries without SnapFS", ErrNeedCatchup, s.shardID, anchorLSN)
+			}
+		} else {
+			if err := s.writeDiskSnapshotLocked(anchorTerm, anchorLSN, anchorHash, items); err != nil {
+				return err
+			}
+			s.lastSnapLSN = anchorLSN
+		}
+	}
+
+	if s.wal != nil {
+		if err := s.wal.AppendShardReset(s.shardID, anchorTerm, anchorLSN, anchorHash); err != nil {
+			return err
+		}
+		if s.walCoord != nil {
+			var resetCkpt uint64
+			if anchorLSN > 0 {
+				resetCkpt = anchorLSN + 1
+			}
+			s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
+		}
+	}
+	s.term.Store(anchorTerm)
+	s.trimPendingAfterLocked(anchorLSN)
+	return nil
+}
+
+func (s *IdemStore) trimPendingAfterLocked(anchorLSN uint64) {
+	if len(s.pendingReplicated) == 0 {
+		return
+	}
+	kept := s.pendingReplicated[:0]
+	for _, rec := range s.pendingReplicated {
+		if rec.LSN <= anchorLSN {
+			kept = append(kept, rec)
+		}
+	}
+	for i := len(kept); i < len(s.pendingReplicated); i++ {
+		s.pendingReplicated[i] = wal.Record{}
+	}
+	if len(kept) == 0 {
+		s.pendingReplicated = nil
+	} else {
+		s.pendingReplicated = kept
+	}
+}
+
+func (s *IdemStore) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
+	drainCount := 0
+	for drainCount < len(s.pendingReplicated) {
+		rec := s.pendingReplicated[drainCount]
+		if rec.Type != wal.RecShardReset && rec.LSN > leaderCommittedLSN {
+			break
+		}
+		drainCount++
+	}
+	if drainCount == 0 {
+		return nil
+	}
+
+	nowMS := s.clock.NowMS()
+	applied := 0
+	for applied < drainCount {
+		rec := s.pendingReplicated[applied]
 		if err := s.applyRecordMemory(rec, nowMS); err != nil {
+			s.consumePendingLocked(applied)
 			return err
 		}
 		if rec.Type == wal.RecShardReset {
 			s.term.Store(rec.Term)
+			s.appliedLSN.Store(rec.LSN)
 			s.committedLSN.Store(rec.LSN)
 		} else {
+			s.advanceAppliedLSN(rec.LSN)
 			s.advanceCommittedLSN(rec.LSN)
 		}
+		applied++
 	}
+	s.consumePendingLocked(applied)
 	return nil
+}
+
+func (s *IdemStore) consumePendingLocked(n int) {
+	if n <= 0 {
+		return
+	}
+	rem := len(s.pendingReplicated) - n
+	if rem <= 0 {
+		clear(s.pendingReplicated)
+		s.pendingReplicated = nil
+		return
+	}
+	copy(s.pendingReplicated, s.pendingReplicated[n:])
+	for i := rem; i < len(s.pendingReplicated); i++ {
+		s.pendingReplicated[i] = wal.Record{}
+	}
+	s.pendingReplicated = s.pendingReplicated[:rem]
 }
 
 func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
@@ -843,11 +1032,24 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
 	return nil
 }
 
-// Snapshot serializes all unexpired idempotency claims and tombstones into a
-// compact binary slice for instant catchup transfer.
+// Snapshot serializes all unexpired committed idempotency claims and tombstones
+// into a compact binary slice for instant catchup transfer.
 func (s *IdemStore) Snapshot() ([]byte, error) {
+	return s.SnapshotUpTo(0)
+}
+
+// SnapshotUpTo verifies that committedLSN has reached at least minCommittedLSN
+// (when commit tracking is active and minCommittedLSN > 0) and serializes all
+// unexpired committed idempotency claims and tombstones into a compact binary
+// slice for catchup transfer.
+func (s *IdemStore) SnapshotUpTo(minCommittedLSN uint64) ([]byte, error) {
 	if s.closed.Load() {
 		return nil, engine.ErrEngineClosed
+	}
+	trackCommit := s.commitTracking.Load()
+	safeLSN := s.committedLSN.Load()
+	if minCommittedLSN > 0 && trackCommit && safeLSN < minCommittedLSN {
+		return nil, fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, safeLSN, minCommittedLSN)
 	}
 	nowMS := s.clock.NowMS()
 	w := newBinWriter(256)
@@ -855,8 +1057,6 @@ func (s *IdemStore) Snapshot() ([]byte, error) {
 	w.putUint8(idemSnapVersion)
 
 	var items []idemSnapItem
-	trackCommit := s.commitTracking.Load()
-	safeLSN := s.committedLSN.Load()
 	for i := range s.stripes {
 		st := &s.stripes[i]
 		st.mu.RLock()
@@ -954,24 +1154,22 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 		}
 	}
 
-	// Stage and fsync idem.snap.tmp BEFORE AppendShardReset, then promote it to
-	// idem.snap AFTER AppendShardReset commits so RecShardReset is the single
-	// atomic commit point: a crash before AppendShardReset rolls back cleanly
-	// to the old snapshot/WAL, while a crash between AppendShardReset and Rename
-	// rolls forward by matching idem.snap.tmp against the durable WAL baseline.
+	if s.snapFS == nil && (len(items) > 0 || snapLSN > 0) {
+		return fmt.Errorf("cluster: cannot restore idem shard %d snapshot (lsn=%d entries=%d) without SnapFS", s.shardID, snapLSN, len(items))
+	}
+
+	// Stage and fsync idem.snap.tmp BEFORE AppendShardReset, then append the
+	// durable RecShardReset, promote idem.snap.tmp to idem.snap, and only
+	// afterwards update the WAL coordinator checkpoint. A crash before
+	// AppendShardReset rolls back cleanly to the old snapshot/WAL, while a
+	// crash between AppendShardReset and Rename rolls forward by matching
+	// idem.snap.tmp against the durable WAL baseline.
 	if s.snapFS != nil {
 		if err := s.stageDiskSnapshotLocked(term, snapLSN, prefixHash, items); err != nil {
 			return err
 		}
 	}
 
-	if s.walCoord != nil {
-		if snapLSN > 0 {
-			s.walCoord.ResetShardCheckpoint(s.shardID, snapLSN+1)
-		} else {
-			s.walCoord.ResetShardCheckpoint(s.shardID, 0)
-		}
-	}
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
 			if s.snapFS != nil {
@@ -981,7 +1179,24 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 		}
 	}
 
+	if s.snapFS != nil {
+		if err := s.commitDiskSnapshotLocked(); err != nil {
+			return err
+		}
+		s.lastSnapLSN = snapLSN
+	}
+
+	if s.walCoord != nil {
+		if snapLSN > 0 {
+			s.walCoord.ResetShardCheckpoint(s.shardID, snapLSN+1)
+		} else {
+			s.walCoord.ResetShardCheckpoint(s.shardID, 0)
+		}
+	}
+
 	s.clearAllStripes()
+	clear(s.pendingReplicated)
+	s.pendingReplicated = nil
 	for _, it := range items {
 		st := &s.stripes[idemStripeIndex(it.mk.accountID, it.mk.key)]
 		st.mu.Lock()
@@ -989,14 +1204,8 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 		st.mu.Unlock()
 	}
 	s.term.Store(term)
+	s.appliedLSN.Store(snapLSN)
 	s.committedLSN.Store(snapLSN)
-
-	if s.snapFS != nil {
-		if err := s.commitDiskSnapshotLocked(); err != nil {
-			return err
-		}
-		s.lastSnapLSN = snapLSN
-	}
 	return nil
 }
 
@@ -1217,31 +1426,47 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		return engine.ErrEngineClosed
 	}
 
+	var (
+		snapTerm  uint64
+		snapLSN   uint64
+		snapItems []idemSnapItem
+		snapFound bool
+	)
+	if s.snapFS != nil {
+		var err error
+		snapTerm, snapLSN, _, snapItems, snapFound, err = s.loadDiskSnapshotLocked()
+		if err != nil {
+			return err
+		}
+		if snapFound && bounded && snapLSN > maxLSN {
+			// The persisted snapshot already advanced past the requested
+			// rollback point, so earlier WAL segments may have been reclaimed.
+			// Refuse to skip the snapshot and silently wipe live keys.
+			return fmt.Errorf("%w: idempotency snapshot lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, snapLSN, maxLSN)
+		}
+	}
+
 	s.clearAllStripes()
+	clear(s.pendingReplicated)
+	s.pendingReplicated = nil
 	var (
 		lastLSN    uint64
 		replayFrom uint64
 	)
-	if s.snapFS != nil {
-		snapTerm, snapLSN, _, items, found, err := s.loadDiskSnapshotLocked()
-		if err != nil {
-			return err
+	if snapFound {
+		for _, it := range snapItems {
+			st := &s.stripes[idemStripeIndex(it.mk.accountID, it.mk.key)]
+			st.mu.Lock()
+			st.entries[it.mk] = it.ent
+			st.mu.Unlock()
 		}
-		if found && (!bounded || snapLSN <= maxLSN) {
-			for _, it := range items {
-				st := &s.stripes[idemStripeIndex(it.mk.accountID, it.mk.key)]
-				st.mu.Lock()
-				st.entries[it.mk] = it.ent
-				st.mu.Unlock()
-			}
-			if snapTerm > s.term.Load() {
-				s.term.Store(snapTerm)
-			}
-			lastLSN = snapLSN
-			s.lastSnapLSN = snapLSN
-			if snapLSN > 0 {
-				replayFrom = snapLSN + 1
-			}
+		if snapTerm > s.term.Load() {
+			s.term.Store(snapTerm)
+		}
+		lastLSN = snapLSN
+		s.lastSnapLSN = snapLSN
+		if snapLSN > 0 {
+			replayFrom = snapLSN + 1
 		}
 	}
 	if s.wal != nil {
@@ -1265,8 +1490,11 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		}
 	}
 	if bounded {
+		s.appliedLSN.Store(maxLSN)
 		s.committedLSN.Store(maxLSN)
 	} else {
+		endLSN := max(lastLSN, s.DurableLSN())
+		s.appliedLSN.Store(endLSN)
 		s.committedLSN.Store(lastLSN)
 	}
 	s.commitTracking.Store(s.getReadCommitWaiter() != nil || s.getReplicationHook() != nil)
@@ -1334,6 +1562,7 @@ func (s *IdemStore) AppendTermBarrier(term uint64) (uint64, error) {
 		return 0, err
 	}
 	s.term.Store(term)
+	s.advanceAppliedLSN(lsn)
 	return lsn, nil
 }
 
@@ -1345,6 +1574,22 @@ func (s *IdemStore) SetTerm(term uint64) {
 // Term returns the shard's current replication term.
 func (s *IdemStore) Term() uint64 {
 	return s.term.Load()
+}
+
+// AppliedLSN returns the highest WAL LSN applied to in-memory idempotency state.
+func (s *IdemStore) AppliedLSN() uint64 {
+	return s.appliedLSN.Load()
+}
+
+// DurableLSN returns the highest WAL LSN durably persisted for this shard.
+func (s *IdemStore) DurableLSN() uint64 {
+	if s.wal == nil {
+		return 0
+	}
+	if s.wal.PerShardLSN() {
+		return s.wal.ShardDurableLSN(s.shardID)
+	}
+	return s.wal.DurableLSN()
 }
 
 // CommittedLSN returns the highest WAL LSN confirmed committed on this shard.
@@ -1382,6 +1627,8 @@ func (s *IdemStore) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	clear(s.pendingReplicated)
+	s.pendingReplicated = nil
 	if s.walCoord != nil {
 		s.walCoord.UnregisterShard(s.shardID)
 	}

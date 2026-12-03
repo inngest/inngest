@@ -79,11 +79,12 @@ type NodeReportState struct {
 
 // ReportReply is returned by Coordinator.Report when a heartbeat is accepted.
 type ReportReply struct {
-	TableVersion    uint64        `json:"table_version"`
-	RaftLeaderNowMS int64         `json:"raft_leader_now_ms"`
-	LeaseTTL        time.Duration `json:"lease_ttl"`
-	LeaderID        string        `json:"leader_id"`
-	Table           *Table        `json:"table,omitempty"`
+	TableVersion    uint64            `json:"table_version"`
+	RaftLeaderNowMS int64             `json:"raft_leader_now_ms"`
+	LeaseTTL        time.Duration     `json:"lease_ttl"`
+	LeaderID        string            `json:"leader_id"`
+	Table           *Table            `json:"table,omitempty"`
+	GrantedShards   map[uint32]uint64 `json:"granted_shards,omitempty"`
 }
 
 // Coordinator is the control-plane handle used by storage nodes and the
@@ -215,46 +216,46 @@ func (c *MemCoordinator) Propose(ctx context.Context, cmd Command) (*Table, erro
 		return nil, err
 	}
 	c.table = next
+	if next.LeaseTTLMS > 0 || next.MaxDriftMS > 0 {
+		c.leases.SetBounds(next.LeaseTTL(), next.MaxDrift())
+	}
 	close(c.changed)
 	c.changed = make(chan struct{})
 	return next, nil
 }
 
-// Report records a node heartbeat in the monotonic lease book and returns the
-// leader wall-clock timestamp and updated table metadata.
+// Report records a node heartbeat in the monotonic lease book against the
+// committed routing table and returns the leader wall-clock timestamp,
+// table-gated per-shard lease grants, and updated table metadata.
 func (c *MemCoordinator) Report(ctx context.Context, rep NodeReport) (ReportReply, error) {
 	if err := ctx.Err(); err != nil {
 		return ReportReply{}, err
 	}
-	c.mu.Lock()
-	if c.closed || !c.isLeader {
-		c.mu.Unlock()
-		return ReportReply{}, ErrNotLeader
-	}
-	c.mu.Unlock()
-
-	// Record the heartbeat and lease grant before snapshotting the table so a
-	// concurrent promotion cannot observe an outdated lease grant while the
-	// reporter misses the promotion's table update.
-	_, leaseGranted := c.leases.RecordReport(rep, c.clock.MonoNow())
-	leaseTTL := c.leases.LeaseTTL()
-	if !leaseGranted {
-		leaseTTL = 0
-	}
-
+	nowMono := c.clock.MonoNow()
 	c.mu.Lock()
 	if c.closed || !c.isLeader {
 		c.mu.Unlock()
 		return ReportReply{}, ErrNotLeader
 	}
 	t := c.table
+	_, leaseGranted, grantedShards := c.leases.RecordReport(t, rep, nowMono)
 	c.mu.Unlock()
+
+	leaseTTL := time.Duration(0)
+	if leaseGranted {
+		if t != nil && t.LeaseTTLMS > 0 {
+			leaseTTL = t.LeaseTTL()
+		} else {
+			leaseTTL = c.leases.LeaseTTL()
+		}
+	}
 
 	reply := ReportReply{
 		TableVersion:    t.Version,
 		RaftLeaderNowMS: c.clock.NowMS(),
 		LeaseTTL:        leaseTTL,
 		LeaderID:        c.leaderID,
+		GrantedShards:   grantedShards,
 	}
 	if rep.KnownTableVersion == 0 || rep.KnownTableVersion < t.Version {
 		reply.Table = t

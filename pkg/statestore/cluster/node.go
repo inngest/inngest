@@ -52,7 +52,6 @@ type NodeConfig struct {
 	Controller  *Controller
 	Transport   RPCTransport
 
-	WALDelay           time.Duration
 	WALSegmentBytes    int64
 	WALKeepReplayBytes int64
 	LZ4WAL             bool
@@ -70,12 +69,14 @@ type NodeConfig struct {
 	SlowFollowerDuration        time.Duration
 }
 
+var bootIDSeq atomic.Uint64
+
 func (c NodeConfig) withDefaults() NodeConfig {
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
 	}
 	if c.BootID == "" && c.NodeID != "" {
-		c.BootID = fmt.Sprintf("%s-boot-%d", c.NodeID, c.Clock.NowMS())
+		c.BootID = fmt.Sprintf("%s-boot-%d-%d", c.NodeID, c.Clock.NowMS(), bootIDSeq.Add(1))
 	}
 	if c.CommitLevel == 0 {
 		c.CommitLevel = CommitLevelAll
@@ -102,6 +103,12 @@ type mountedShard struct {
 	catchupWG        sync.WaitGroup
 }
 
+type cachedShardLease struct {
+	term     uint64
+	reqStart time.Duration
+	leaseTTL time.Duration
+}
+
 // Node is a storage node server that manages a shared per-node WAL, mounts
 // local run and idempotency shard replicas according to the routing Table,
 // renews monotonic leases with the Coordinator, and serves replication, client,
@@ -113,18 +120,16 @@ type Node struct {
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
 	catchupLimiter *wal.DrainLimiter
-	walDelay       atomic.Int64
 	registered     atomic.Bool
 
-	reconcileMu sync.Mutex
+	reconcileMu      sync.Mutex
+	reconcileRunning atomic.Bool
 
 	mu              sync.RWMutex
 	replicas        map[uint32]*mountedShard
 	table           *Table
 	reconciledVer   uint64
-	hasLastLease    bool
-	lastLeaseStart  time.Duration
-	lastLeaseTTL    time.Duration
+	lastShardLeases map[uint32]cachedShardLease
 	lastLeaderNowMS int64
 	started         bool
 	closed          bool
@@ -146,11 +151,11 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
 	}
 	switch cfg.CommitLevel {
-	case 0, CommitLevelPrimary, CommitLevelAll:
-	case CommitLevelTwo:
-		return nil, fmt.Errorf("%w: CommitLevelTwo is unsupported; use CommitLevelAll", ErrInvalidCommand)
+	case 0, CommitLevelAll:
+	case CommitLevelPrimary, CommitLevelTwo:
+		return nil, fmt.Errorf("%w: CommitLevel %d is unsupported; use CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
 	default:
-		return nil, fmt.Errorf("%w: unsupported CommitLevel %d; use CommitLevelPrimary or CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
+		return nil, fmt.Errorf("%w: unsupported CommitLevel %d; use CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
 	}
 	cfg = cfg.withDefaults()
 
@@ -173,7 +178,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	walOpts := []wal.Option{
 		wal.WithPerShardLSN(true),
 		wal.WithClock(cfg.Clock),
-		wal.WithWALDelay(cfg.WALDelay),
 		wal.WithLZ4(!cfg.DisableLZ4WAL),
 	}
 	if cfg.WALSegmentBytes > 0 {
@@ -192,19 +196,19 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:            cfg,
-		clock:          cfg.Clock,
-		coord:          cfg.Coordinator,
-		transport:      cfg.Transport,
-		walCoord:       walCoord,
-		catchupLimiter: catchupLimiter,
-		replicas:       make(map[uint32]*mountedShard),
-		nodeCtx:        nodeCtx,
-		nodeCancel:     nodeCancel,
-		reportWakeCh:   make(chan struct{}, 1),
-		tombstoneCh:    make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneQueue),
+		cfg:             cfg,
+		clock:           cfg.Clock,
+		coord:           cfg.Coordinator,
+		transport:       cfg.Transport,
+		walCoord:        walCoord,
+		catchupLimiter:  catchupLimiter,
+		replicas:        make(map[uint32]*mountedShard),
+		lastShardLeases: make(map[uint32]cachedShardLease),
+		nodeCtx:         nodeCtx,
+		nodeCancel:      nodeCancel,
+		reportWakeCh:    make(chan struct{}, 1),
+		tombstoneCh:     make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneQueue),
 	}
-	n.walDelay.Store(int64(cfg.WALDelay))
 	for range defaultIdemTombstoneWorkers {
 		n.startBGGoroutine(n.tombstoneWorkerLoop)
 	}
@@ -229,14 +233,6 @@ func (n *Node) Addr() string { return n.cfg.Addr }
 
 // WALCoordinator returns the node's shared WAL coordinator.
 func (n *Node) WALCoordinator() *wal.NodeWALCoordinator { return n.walCoord }
-
-// SetWALDelay updates the shared WAL group-commit delay live without restarting.
-func (n *Node) SetWALDelay(d time.Duration) {
-	n.walDelay.Store(int64(d))
-	if n.walCoord != nil && n.walCoord.WAL() != nil {
-		n.walCoord.WAL().SetWALDelay(d)
-	}
-}
 
 // Replica returns the mounted *Replica for shardID, or nil if not hosted here.
 func (n *Node) Replica(shardID uint32) *Replica {
@@ -423,6 +419,49 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	return true
 }
 
+func (n *Node) triggerAsyncReconcile(tbl *Table) {
+	if tbl == nil {
+		return
+	}
+	if !n.reconcileRunning.CompareAndSwap(false, true) {
+		return
+	}
+	started := n.startBGGoroutine(func() {
+		defer n.reconcileRunning.Store(false)
+		cur := tbl
+		for {
+			if err := n.ReconcileTable(n.nodeCtx, cur); err != nil {
+				return
+			}
+			n.mu.RLock()
+			var next *Table
+			if !n.closed && n.table != nil && n.table.Version > n.reconciledVer {
+				next = n.table
+			}
+			n.mu.RUnlock()
+			if next == nil || next.Version <= cur.Version {
+				return
+			}
+			cur = next
+		}
+	})
+	if !started {
+		n.reconcileRunning.Store(false)
+	}
+}
+
+func (n *Node) maybeRetryReconcile() {
+	n.mu.RLock()
+	var pending *Table
+	if !n.closed && n.table != nil && n.table.Version > n.reconciledVer {
+		pending = n.table
+	}
+	n.mu.RUnlock()
+	if pending != nil {
+		n.triggerAsyncReconcile(pending)
+	}
+}
+
 func (n *Node) watchLoop(ctx context.Context, initialSeenVersion uint64) {
 	seenVersion := initialSeenVersion
 	for {
@@ -475,8 +514,10 @@ func (n *Node) reportLoop(ctx context.Context) {
 			return
 		case <-n.reportWakeCh:
 			_, _ = n.SendReport(ctx)
+			n.maybeRetryReconcile()
 		case <-tickCh:
 			_, _ = n.SendReport(ctx)
+			n.maybeRetryReconcile()
 			scheduleNext()
 		}
 	}
@@ -636,11 +677,6 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		n.table = reply.Table
 		adoptedTable = reply.Table
 	}
-	if reply.LeaseTTL > 0 && (!n.hasLastLease || reqStartMono+reply.LeaseTTL > n.lastLeaseStart+n.lastLeaseTTL) {
-		n.hasLastLease = true
-		n.lastLeaseStart = reqStartMono
-		n.lastLeaseTTL = reply.LeaseTTL
-	}
 	if reply.RaftLeaderNowMS > n.lastLeaderNowMS {
 		n.lastLeaderNowMS = reply.RaftLeaderNowMS
 	}
@@ -653,23 +689,78 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	n.mu.Unlock()
 
 	tbl := n.currentTable()
-	if tbl != nil {
-		if existing, ok := tbl.Node(n.cfg.NodeID); !ok || (!existing.Removed && existing.BootID != n.cfg.BootID) {
+	nodeAllowed := true
+	if tbl != nil && tbl.Version > 0 {
+		existing, ok := tbl.Node(n.cfg.NodeID)
+		if !ok {
 			n.registered.Store(false)
+			nodeAllowed = false
+		} else if existing.Removed {
+			nodeAllowed = false
+		} else if existing.BootID != "" && existing.BootID != n.cfg.BootID {
+			n.registered.Store(false)
+			nodeAllowed = false
 		}
 	}
-	for _, ms := range current {
-		r := ms.replica
-		if tbl != nil && r.Mode() == ModePrimary {
-			sr, ok := tbl.Shard(r.ShardID())
-			if !ok || sr.Primary != n.cfg.NodeID || sr.Term > r.CurrentTerm() {
-				// Immediately close any primary deposed by the latest routing
-				// table and never renew/reopen it via OnReportAck.
-				r.open.Store(false)
-				continue
+
+	n.mu.Lock()
+	if !nodeAllowed {
+		clear(n.lastShardLeases)
+	} else {
+		if tbl != nil {
+			for sid, cl := range n.lastShardLeases {
+				sr, ok := tbl.Shard(sid)
+				ms := n.replicas[sid]
+				relinquished := ms != nil && ms.replica.HasPlannedTransfer(cl.term)
+				if !ok || relinquished || sr.Primary != n.cfg.NodeID || sr.Term != cl.term || (sr.PrimaryBootID != "" && sr.PrimaryBootID != n.cfg.BootID) {
+					delete(n.lastShardLeases, sid)
+				}
 			}
 		}
-		r.OnReportAck(reqStartMono, reply.LeaseTTL, effectiveLeaderNowMS)
+		if reply.LeaseTTL > 0 && len(reply.GrantedShards) > 0 {
+			for sid, grantedTerm := range reply.GrantedShards {
+				if grantedTerm == 0 {
+					continue
+				}
+				if ms := n.replicas[sid]; ms != nil && ms.replica.HasPlannedTransfer(grantedTerm) {
+					delete(n.lastShardLeases, sid)
+					continue
+				}
+				if tbl != nil {
+					sr, ok := tbl.Shard(sid)
+					if !ok || sr.Primary != n.cfg.NodeID || sr.Term != grantedTerm || (sr.PrimaryBootID != "" && sr.PrimaryBootID != n.cfg.BootID) {
+						continue
+					}
+				}
+				prev, hasPrev := n.lastShardLeases[sid]
+				if !hasPrev || grantedTerm > prev.term || (grantedTerm == prev.term && reqStartMono+reply.LeaseTTL > prev.reqStart+prev.leaseTTL) {
+					n.lastShardLeases[sid] = cachedShardLease{
+						term:     grantedTerm,
+						reqStart: reqStartMono,
+						leaseTTL: reply.LeaseTTL,
+					}
+				}
+			}
+		}
+	}
+	n.mu.Unlock()
+
+	for _, ms := range current {
+		r := ms.replica
+		if tbl != nil && r.RevokeIfDeposedBy(tbl) {
+			// Immediately close, revoke lease, and fence any primary or
+			// promoting replica deposed by the latest routing table.
+			r.OnReportAck(reqStartMono, 0, effectiveLeaderNowMS)
+			continue
+		}
+		curTerm := r.CurrentTerm()
+		var shardTTL time.Duration
+		if nodeAllowed && reply.LeaseTTL > 0 && !r.HasPlannedTransfer(curTerm) {
+			if grantedTerm, ok := reply.GrantedShards[r.ShardID()]; ok && grantedTerm == curTerm && curTerm > 0 {
+				shardTTL = reply.LeaseTTL
+			}
+		}
+		r.OnReportAck(reqStartMono, shardTTL, effectiveLeaderNowMS)
 	}
 	if tbl != nil && !closed {
 		for _, ms := range current {
@@ -682,10 +773,9 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	}
 
 	if adoptedTable != nil {
-		tblToReconcile := adoptedTable
-		n.startBGGoroutine(func() {
-			_ = n.ReconcileTable(n.nodeCtx, tblToReconcile)
-		})
+		n.triggerAsyncReconcile(adoptedTable)
+	} else if !closed {
+		n.maybeRetryReconcile()
 	}
 	return reply, nil
 }
@@ -718,9 +808,10 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	} else if n.table == nil || tbl.Version >= n.table.Version {
 		n.table = tbl
 	}
-	leaseValid := n.hasLastLease
-	leaseStart := n.lastLeaseStart
-	leaseTTL := n.lastLeaseTTL
+	shardLeases := make(map[uint32]cachedShardLease, len(n.lastShardLeases))
+	for sid, cl := range n.lastShardLeases {
+		shardLeases[sid] = cl
+	}
 	leaderNowMS := n.lastLeaderNowMS
 	existing := make(map[uint32]*mountedShard, len(n.replicas))
 	for id, ms := range n.replicas {
@@ -745,6 +836,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	// Mount newly assigned shards and reconcile all assigned shards.
 	var firstErr error
 	mountedAny := false
+	wakeReport := false
 	for _, sr := range assigned {
 		ms := existing[sr.ShardID]
 		if ms == nil {
@@ -757,13 +849,22 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 				continue
 			}
 			mountedAny = true
-			if leaseValid {
-				ms.replica.OnReportAck(leaseStart, leaseTTL, leaderNowMS)
+			if leaderNowMS > 0 {
+				ms.replica.OnReportAck(0, 0, leaderNowMS)
 			}
 		}
 
 		if err := ms.replica.ApplyTable(ctx, tbl); err != nil && firstErr == nil {
 			firstErr = err
+		}
+
+		if sr.Primary == n.cfg.NodeID && (sr.PrimaryBootID == "" || sr.PrimaryBootID == n.cfg.BootID) && !ms.replica.HasPlannedTransfer(sr.Term) {
+			if cl, ok := shardLeases[sr.ShardID]; ok && cl.term == sr.Term && cl.leaseTTL > 0 {
+				ms.replica.OnReportAck(cl.reqStart, cl.leaseTTL, leaderNowMS)
+			}
+			if !ms.replica.IsOpen() {
+				wakeReport = true
+			}
 		}
 
 		// When this node is deposed, flagged as needing catchup, or a follower
@@ -782,7 +883,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.mu.Unlock()
 	}
 
-	if mountedAny {
+	if mountedAny || wakeReport {
 		select {
 		case n.reportWakeCh <- struct{}{}:
 		default:
@@ -1016,10 +1117,16 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, epoch uint64) {
 			primaryAddr := n.resolveNodeAddr(tbl, sr.Primary)
 			var err error
 			if deposed {
-				delay := time.Duration(n.walDelay.Load())
-				err = ms.replica.RecoverFromDeposition(catchupCtx, delay, primaryAddr, ms.catchupFS)
-				if err == nil && delay == 0 && !slices.Contains(sr.InSync, n.cfg.NodeID) {
-					err = ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
+				err = ms.replica.RecoverFromDeposition(catchupCtx, primaryAddr, ms.catchupFS)
+				if err == nil {
+					if curTbl := n.currentTable(); curTbl != nil {
+						if curSR, ok := curTbl.Shard(ms.shardID); ok {
+							sr = curSR
+						}
+					}
+					if !slices.Contains(sr.InSync, n.cfg.NodeID) {
+						err = ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
+					}
 				}
 			} else {
 				err = ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
@@ -1028,6 +1135,13 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, epoch uint64) {
 				ms.catchupMu.Lock()
 				ms.catchupDoneEpoch = sr.Epoch
 				ms.catchupMu.Unlock()
+				// Immediately wake the heartbeat reporter so the coordinator
+				// observes the post-catchup follower role instead of a stale
+				// catchup report.
+				select {
+				case n.reportWakeCh <- struct{}{}:
+				default:
+				}
 				return
 			}
 			if err := sleepClock(catchupCtx, n.clock, backoff); err != nil {
@@ -1147,7 +1261,17 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 	shardID := binary.LittleEndian.Uint32(payload[0:4])
 	rep := n.Replica(shardID)
 	if rep != nil {
-		return rep.HandleRPC(ctx, msgID, payload)
+		respID, respBytes, err := rep.HandleRPC(ctx, msgID, payload)
+		if err == nil && msgID == MsgTransferPrepareReq && respID == MsgTransferPrepareResp {
+			if req, decReqErr := DecodeTransferPrepareReq(payload); decReqErr == nil && !req.Abort {
+				if resp, decRespErr := DecodeTransferPrepareResp(respBytes); decRespErr == nil && resp.OK {
+					n.mu.Lock()
+					delete(n.lastShardLeases, shardID)
+					n.mu.Unlock()
+				}
+			}
+		}
+		return respID, respBytes, err
 	}
 
 	// Shard is not mounted on this node: return a clean protocol-level response.
@@ -1158,12 +1282,6 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			OK:          false,
 			NeedCatchup: true,
 			ErrMsg:      "shard not mounted",
-		}), nil
-	case MsgFenceReq:
-		// A node that does not host the shard is trivially fenced.
-		return MsgFenceResp, EncodeFenceResp(FenceRespMsg{
-			ShardID: shardID,
-			OK:      true,
 		}), nil
 	case MsgCatchupStartReq:
 		return MsgCatchupStartResp, EncodeCatchupStartResp(CatchupStartRespMsg{
@@ -1226,6 +1344,12 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			ShardID: shardID,
 			OK:      false,
 			ErrMsg:  ErrWrongShard.Error(),
+		}), nil
+	case MsgPrimaryShrinkReq:
+		return MsgPrimaryShrinkResp, EncodePrimaryShrinkResp(PrimaryShrinkRespMsg{
+			ShardID: shardID,
+			OK:      false,
+			Err:     EncodeWireError(ErrNotPrimary),
 		}), nil
 	default:
 		return 0, nil, fmt.Errorf("%w: unsupported replication msgID %d", ErrInvalidMessage, msgID)
@@ -1395,6 +1519,12 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		hasState := createErr == nil ||
 			errors.Is(createErr, state.ErrIdentifierExists) ||
 			errors.Is(createErr, state.ErrIdentifierTombstone)
+		if errors.Is(createErr, state.ErrIdentifierExists) || errors.Is(createErr, state.ErrIdentifierTombstone) {
+			// Return only RunID + Metadata on duplicate/tombstone collisions so
+			// small control-lane retries against large runs (>256 KiB of events
+			// or steps) never overflow MaxSmallFrameBytes.
+			st = statev2.State{Metadata: st.Metadata}
+		}
 		b, encErr := EncodeCreateRunResp(CreateRunResp{
 			Err:      EncodeWireError(createErr),
 			HasState: hasState,
@@ -2067,17 +2197,6 @@ func (n *Node) handleCoordinatorRPC(ctx context.Context, msgID uint8, payload []
 
 func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	switch msgID {
-	case MsgAdminSetWALDelay:
-		req, err := DecodeAdminSetWALDelayReq(payload)
-		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
-		}
-		if req.DelayNS < 0 {
-			return msgID, EncodeErrorResp(fmt.Errorf("%w: negative WAL delay", ErrInvalidCommand)), nil
-		}
-		n.SetWALDelay(time.Duration(req.DelayNS))
-		return msgID, EncodeErrorResp(nil), nil
-
 	case MsgAdminAddEpoch:
 		req, err := DecodeAdminAddEpochReq(payload)
 		if err != nil {
@@ -2141,6 +2260,28 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 		}
 		return msgID, EncodeErrorResp(err), nil
 
+	case MsgAdminForceRemoveMember:
+		req, err := DecodeAdminForceRemoveMemberReq(payload)
+		if err != nil {
+			return msgID, EncodeErrorResp(err), nil
+		}
+		if err := n.requireCoordinatorLeader(); err != nil {
+			return msgID, EncodeErrorResp(err), nil
+		}
+		err = n.executeForceRemoveMember(ctx, req.ShardID, req.NodeID)
+		return msgID, EncodeErrorResp(err), nil
+
+	case MsgAdminForceElect:
+		req, err := DecodeAdminForceElectReq(payload)
+		if err != nil {
+			return msgID, EncodeErrorResp(err), nil
+		}
+		if err := n.requireCoordinatorLeader(); err != nil {
+			return msgID, EncodeErrorResp(err), nil
+		}
+		err = n.executeForceElect(ctx, req.ShardID, req.CandidateNodeID, req.AllowDataLoss)
+		return msgID, EncodeErrorResp(err), nil
+
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported admin msgID %d", ErrInvalidMessage, msgID)), nil
 	}
@@ -2156,79 +2297,31 @@ func (n *Node) requireCoordinatorLeader() error {
 	return nil
 }
 
-// ControllerConfig returns base with Clock, FenceFunc, and TransferPrepareFunc
-// wired to this node when unset so controllers perform active fencing and
-// pre-transfer quiescing by default.
+// ControllerConfig returns base with Clock, TransferPrepareFunc,
+// TransferAbortFunc, and PrimaryShrinkFunc wired to this node when unset so
+// controllers perform pre-transfer quiescing, unwind rejected transfers, and
+// route planned shrinks through the live primary.
 func (n *Node) ControllerConfig(base ControllerConfig) ControllerConfig {
 	if base.Clock == nil {
 		base.Clock = n.clock
 	}
-	if base.FenceFunc == nil {
-		base.FenceFunc = n.SendFence
-	}
 	if base.TransferPrepareFunc == nil {
 		base.TransferPrepareFunc = n.SendTransferPrepare
+	}
+	if base.TransferAbortFunc == nil {
+		base.TransferAbortFunc = n.SendTransferAbort
+	}
+	if base.PrimaryShrinkFunc == nil {
+		base.PrimaryShrinkFunc = n.SendPrimaryShrink
 	}
 	return base
 }
 
-// SendFence actively fences shardID at term on nodeID (either locally when
-// nodeID matches this node, or via MsgFenceReq over the node's RPCTransport).
-// It matches the ControllerConfig.FenceFunc signature.
-func (n *Node) SendFence(ctx context.Context, nodeID string, shardID uint32, term uint64) error {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = withClockTimeout(ctx, n.clock, 2*time.Second)
-		defer cancel()
-	}
-	tbl := n.currentTable()
-	var epoch uint64
-	if tbl != nil {
-		if sr, ok := tbl.Shard(shardID); ok {
-			epoch = sr.Epoch
-		}
-	}
-	req := FenceReqMsg{
-		ShardID:      shardID,
-		Epoch:        epoch,
-		Term:         term,
-		SenderNodeID: n.cfg.NodeID,
-	}
-	if nodeID == n.cfg.NodeID {
-		if rep := n.Replica(shardID); rep != nil {
-			resp := rep.HandleFence(req)
-			if !resp.OK {
-				return fmt.Errorf("cluster: local fence failed on %s shard %d: %s", nodeID, shardID, resp.ErrMsg)
-			}
-		}
-		return nil
-	}
-	if n.transport == nil {
-		return errors.New("cluster: node transport required for remote fence")
-	}
-	addr := n.resolveNodeAddr(tbl, nodeID)
-	respID, respBytes, err := n.transport.Call(ctx, addr, MsgFenceReq, EncodeFenceReq(req))
-	if err != nil {
-		return fmt.Errorf("cluster: fence rpc to %s: %w", addr, err)
-	}
-	if respID != MsgFenceResp {
-		return fmt.Errorf("%w: unexpected fence response id %d", ErrInvalidMessage, respID)
-	}
-	resp, err := DecodeFenceResp(respBytes)
-	if err != nil {
-		return err
-	}
-	if !resp.OK {
-		return fmt.Errorf("cluster: fence rejected by %s shard %d: %s", nodeID, shardID, resp.ErrMsg)
-	}
-	return nil
-}
-
 // SendTransferPrepare instructs the primary replica on nodeID to self-fence and
 // flush committed writes to in-sync followers prior to proposing
-// CmdTransferPrimary. It matches the ControllerConfig.TransferPrepareFunc
-// signature.
-func (n *Node) SendTransferPrepare(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) error {
+// CmdTransferPrimary, returning the primary's attested identity and term/epoch.
+// It matches the ControllerConfig.TransferPrepareFunc signature.
+func (n *Node) SendTransferPrepare(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) (TransferPrepareResult, error) {
 	tbl := n.currentTable()
 	var epoch uint64
 	if tbl != nil {
@@ -2244,7 +2337,83 @@ func (n *Node) SendTransferPrepare(ctx context.Context, nodeID string, shardID u
 	}, "")
 }
 
-func (n *Node) sendTransferPrepare(ctx context.Context, tbl *Table, shard ShardRow, toNodeID string) error {
+// SendTransferAbort instructs the primary replica on nodeID to unwind a
+// prepared planned transfer at expectedTerm after a deterministic rejection.
+// It matches the ControllerConfig.TransferAbortFunc signature.
+func (n *Node) SendTransferAbort(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) error {
+	tbl := n.currentTable()
+	var epoch uint64
+	if tbl != nil {
+		if sr, ok := tbl.Shard(shardID); ok {
+			epoch = sr.Epoch
+		}
+	}
+	return n.sendTransferAbort(ctx, tbl, ShardRow{
+		ShardID: shardID,
+		Epoch:   epoch,
+		Term:    expectedTerm,
+		Primary: nodeID,
+	})
+}
+
+// SendPrimaryShrink asks the live shard primary on primaryNodeID to verify its
+// ownership and lease and propose CmdShrinkInSync for targetNodeID using its
+// own (ProposerNodeID, ProposerBootID, ExpectedTerm, ExpectedEpoch). It matches
+// the ControllerConfig.PrimaryShrinkFunc signature.
+func (n *Node) SendPrimaryShrink(
+	ctx context.Context,
+	primaryNodeID string,
+	shardID uint32,
+	targetNodeID string,
+	expectedTerm uint64,
+	expectedEpoch uint64,
+) error {
+	if primaryNodeID == "" {
+		return ErrNotPrimary
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = withClockTimeout(ctx, n.clock, 2*time.Second)
+		defer cancel()
+	}
+	if primaryNodeID == n.cfg.NodeID {
+		rep := n.Replica(shardID)
+		if rep == nil {
+			return ErrNotPrimary
+		}
+		return rep.ProposeShrinkMember(ctx, targetNodeID, expectedTerm, expectedEpoch)
+	}
+	if n.transport == nil {
+		return errors.New("cluster: node transport required for remote primary shrink")
+	}
+	addr := n.resolveNodeAddr(n.currentTable(), primaryNodeID)
+	req := PrimaryShrinkReqMsg{
+		ShardID:       shardID,
+		ExpectedTerm:  expectedTerm,
+		ExpectedEpoch: expectedEpoch,
+		TargetNodeID:  targetNodeID,
+	}
+	respID, respBytes, err := n.transport.Call(ctx, addr, MsgPrimaryShrinkReq, EncodePrimaryShrinkReq(req))
+	if err != nil {
+		return fmt.Errorf("cluster: primary shrink rpc to %s: %w", addr, err)
+	}
+	if respID != MsgPrimaryShrinkResp {
+		return fmt.Errorf("%w: unexpected primary shrink response id %d", ErrInvalidMessage, respID)
+	}
+	resp, err := DecodePrimaryShrinkResp(respBytes)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return wErr
+		}
+		return fmt.Errorf("cluster: primary shrink failed on %s", primaryNodeID)
+	}
+	return nil
+}
+
+func (n *Node) sendTransferPrepare(ctx context.Context, tbl *Table, shard ShardRow, toNodeID string) (TransferPrepareResult, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = withClockTimeout(ctx, n.clock, 2*time.Second)
@@ -2258,28 +2427,80 @@ func (n *Node) sendTransferPrepare(ctx context.Context, tbl *Table, shard ShardR
 	}
 	if shard.Primary == n.cfg.NodeID {
 		if rep := n.Replica(shard.ShardID); rep != nil {
-			_, err := rep.PrepareTransfer(ctx, shard.Term)
-			return err
+			res, err := rep.PrepareTransfer(ctx, shard.Term)
+			if err == nil {
+				n.mu.Lock()
+				delete(n.lastShardLeases, shard.ShardID)
+				n.mu.Unlock()
+			}
+			return res, err
 		}
-		return ErrNotPrimary
+		return TransferPrepareResult{}, ErrNotPrimary
 	}
 	if n.transport == nil {
-		return errors.New("cluster: node transport required for remote transfer prepare")
+		return TransferPrepareResult{}, errors.New("cluster: node transport required for remote transfer prepare")
 	}
 	fromAddr := n.resolveNodeAddr(tbl, shard.Primary)
 	respID, respBytes, err := n.transport.Call(ctx, fromAddr, MsgTransferPrepareReq, EncodeTransferPrepareReq(req))
 	if err != nil {
-		return fmt.Errorf("cluster: transfer prepare rpc to %s: %w", fromAddr, err)
+		return TransferPrepareResult{}, fmt.Errorf("cluster: transfer prepare rpc to %s: %w", fromAddr, err)
 	}
 	if respID != MsgTransferPrepareResp {
-		return fmt.Errorf("%w: unexpected transfer prepare response id %d", ErrInvalidMessage, respID)
+		return TransferPrepareResult{}, fmt.Errorf("%w: unexpected transfer prepare response id %d", ErrInvalidMessage, respID)
+	}
+	resp, err := DecodeTransferPrepareResp(respBytes)
+	if err != nil {
+		return TransferPrepareResult{}, err
+	}
+	if !resp.OK {
+		return TransferPrepareResult{}, fmt.Errorf("cluster: transfer prepare failed on %s: %s", shard.Primary, resp.ErrMsg)
+	}
+	return TransferPrepareResult{
+		BootID:       resp.BootID,
+		Term:         resp.Term,
+		Epoch:        resp.Epoch,
+		CommittedLSN: resp.CommittedLSN,
+	}, nil
+}
+
+func (n *Node) sendTransferAbort(ctx context.Context, tbl *Table, shard ShardRow) error {
+	if shard.Primary == "" {
+		return nil
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = withClockTimeout(ctx, n.clock, 2*time.Second)
+		defer cancel()
+	}
+	if shard.Primary == n.cfg.NodeID {
+		if rep := n.Replica(shard.ShardID); rep != nil {
+			return rep.AbortTransfer(ctx, shard.Term)
+		}
+		return nil
+	}
+	if n.transport == nil {
+		return errors.New("cluster: node transport required for remote transfer abort")
+	}
+	fromAddr := n.resolveNodeAddr(tbl, shard.Primary)
+	req := TransferPrepareReqMsg{
+		ShardID:      shard.ShardID,
+		Epoch:        shard.Epoch,
+		ExpectedTerm: shard.Term,
+		Abort:        true,
+	}
+	respID, respBytes, err := n.transport.Call(ctx, fromAddr, MsgTransferPrepareReq, EncodeTransferPrepareReq(req))
+	if err != nil {
+		return err
+	}
+	if respID != MsgTransferPrepareResp {
+		return fmt.Errorf("%w: unexpected transfer abort response id %d", ErrInvalidMessage, respID)
 	}
 	resp, err := DecodeTransferPrepareResp(respBytes)
 	if err != nil {
 		return err
 	}
 	if !resp.OK {
-		return fmt.Errorf("cluster: transfer prepare failed on %s: %s", shard.Primary, resp.ErrMsg)
+		return fmt.Errorf("cluster: transfer abort failed on %s: %s", shard.Primary, resp.ErrMsg)
 	}
 	return nil
 }
@@ -2303,22 +2524,44 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 		if !slices.Contains(shard.InSync, toNodeID) {
 			return fmt.Errorf("%w: target %q is not in sync on shard %d", ErrInvalidCommand, toNodeID, shardID)
 		}
-		if shard.Primary != "" {
-			if err := n.sendTransferPrepare(ctx, tbl, shard, toNodeID); err != nil {
-				return err
+		if reports := n.coord.LatestReports(); reports != nil {
+			if rep, hasRep := reports[toNodeID]; hasRep {
+				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+					return fmt.Errorf("%w: target %q is not eligible for transfer (role=%q needs_catchup=%v)", ErrInvalidCommand, toNodeID, sr.Role, sr.NeedsCatchup)
+				}
 			}
+		}
+		if shard.Primary == "" {
+			return fmt.Errorf("%w: shard %d has no primary", ErrNotPrimary, shardID)
+		}
+		att, err := n.sendTransferPrepare(ctx, tbl, shard, toNodeID)
+		if err != nil {
+			return err
+		}
+		expTerm := shard.Term
+		if att.Term != 0 {
+			expTerm = att.Term
+		}
+		expEpoch := shard.Epoch
+		if att.Epoch != 0 {
+			expEpoch = att.Epoch
 		}
 
 		nextTbl, err := n.coord.Propose(ctx, Command{
 			Type:            CmdTransferPrimary,
 			ShardID:         shardID,
-			ExpectedEpoch:   shard.Epoch,
-			ExpectedTerm:    shard.Term,
+			ExpectedEpoch:   expEpoch,
+			ExpectedTerm:    expTerm,
+			ProposerNodeID:  shard.Primary,
+			ProposerBootID:  att.BootID,
 			FromNode:        shard.Primary,
 			ToNode:          toNodeID,
 			CandidateBootID: tbl.Nodes[toNodeID].BootID,
 		})
 		if errors.Is(err, ErrEpochMismatch) {
+			if sleepErr := sleepClock(ctx, n.clock, 10*time.Millisecond); sleepErr != nil {
+				return sleepErr
+			}
 			continue
 		}
 		if err != nil {
@@ -2332,9 +2575,16 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 				errors.Is(err, ErrNotPrimary) ||
 				errors.Is(err, ErrShardNotFound) ||
 				errors.Is(err, ErrNodeNotFound)
-			if deterministicRejection && shard.Primary == n.cfg.NodeID {
+			if deterministicRejection && shard.Primary != "" {
+				shardCopy := shard
 				n.startBGGoroutine(func() {
-					_ = n.ReconcileTable(n.nodeCtx, n.currentTable())
+					_ = n.sendTransferAbort(n.nodeCtx, n.currentTable(), shardCopy)
+					if shardCopy.Primary == n.cfg.NodeID {
+						select {
+						case n.reportWakeCh <- struct{}{}:
+						default:
+						}
+					}
 				})
 			}
 			if errors.Is(err, ErrNotLeader) {
@@ -2381,9 +2631,34 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 		return fmt.Errorf("%w: invalid move %q -> %q", ErrInvalidCommand, fromNodeID, toNodeID)
 	}
 
+	watchWhileLeader := func(afterVer uint64) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !n.coord.IsLeader() {
+				return &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+			}
+			watchCtx, cancel := withClockTimeout(ctx, n.clock, 250*time.Millisecond)
+			_, err := n.coord.Watch(watchCtx, afterVer)
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(watchCtx), context.DeadlineExceeded)
+			cancel()
+			if err == nil {
+				return nil
+			}
+			if timedOut && ctx.Err() == nil {
+				continue
+			}
+			return err
+		}
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !n.coord.IsLeader() {
+			return &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
 		}
 		tbl := n.coord.Table()
 		if tbl == nil {
@@ -2397,6 +2672,9 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 		// Already moved.
 		if !slices.Contains(shard.Replicas, fromNodeID) && slices.Contains(shard.InSync, toNodeID) {
 			return nil
+		}
+		if !slices.Contains(shard.Replicas, fromNodeID) {
+			return fmt.Errorf("%w: source node %q is not a replica of shard %d", ErrInvalidCommand, fromNodeID, shardID)
 		}
 
 		// Add replacement replica first to create a temporary RF+1 replica set.
@@ -2421,7 +2699,7 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 
 		// Wait until toNodeID completes catchup and joins InSync so RF never dips.
 		if !slices.Contains(shard.InSync, toNodeID) {
-			if _, err := n.coord.Watch(ctx, tbl.Version); err != nil {
+			if err := watchWhileLeader(tbl.Version); err != nil {
 				return err
 			}
 			continue
@@ -2429,28 +2707,37 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 
 		// If fromNodeID is currently primary, perform a zero-RF-dip planned transfer.
 		if shard.Primary == fromNodeID {
+			if reports := n.coord.LatestReports(); reports != nil {
+				if rep, hasRep := reports[toNodeID]; hasRep {
+					if sr, hasSR := rep.Report.Shards[shardID]; hasSR && sr.Epoch < shard.Epoch && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+						if sleepErr := sleepClock(ctx, n.clock, 15*time.Millisecond); sleepErr != nil {
+							return sleepErr
+						}
+						continue
+					}
+				}
+			}
 			if err := n.executeTransferPrimary(ctx, shardID, toNodeID); err != nil {
 				return err
 			}
 			continue
 		}
 
-		// Remove fromNodeID from InSync only when remaining ISR satisfies RF.
+		// Remove fromNodeID from InSync only when remaining ISR satisfies RF,
+		// routing the shrink through the live shard primary so mandatory
+		// proposer identity checks are always enforced.
 		if slices.Contains(shard.InSync, fromNodeID) {
 			if len(shard.InSync)-1 < tbl.RF {
-				if _, err := n.coord.Watch(ctx, tbl.Version); err != nil {
+				if err := watchWhileLeader(tbl.Version); err != nil {
 					return err
 				}
 				continue
 			}
-			_, err := n.coord.Propose(ctx, Command{
-				Type:          CmdShrinkInSync,
-				ShardID:       shardID,
-				ExpectedEpoch: shard.Epoch,
-				ExpectedTerm:  shard.Term,
-				NodeID:        fromNodeID,
-			})
-			if errors.Is(err, ErrEpochMismatch) {
+			err := n.SendPrimaryShrink(ctx, shard.Primary, shardID, fromNodeID, shard.Term, shard.Epoch)
+			if errors.Is(err, ErrEpochMismatch) || errors.Is(err, ErrTermStale) || errors.Is(err, ErrNotPrimary) {
+				if sleepErr := sleepClock(ctx, n.clock, 25*time.Millisecond); sleepErr != nil {
+					return sleepErr
+				}
 				continue
 			}
 			if errors.Is(err, ErrNotLeader) {
@@ -2481,5 +2768,77 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 			}
 		}
 		return nil
+	}
+}
+
+func (n *Node) executeForceRemoveMember(ctx context.Context, shardID uint32, nodeID string) error {
+	if nodeID == "" {
+		return fmt.Errorf("%w: target node ID is required", ErrInvalidCommand)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tbl := n.coord.Table()
+		if tbl == nil {
+			return ErrShardNotFound
+		}
+		shard, ok := tbl.Shard(shardID)
+		if !ok {
+			return fmt.Errorf("%w: shard %d", ErrShardNotFound, shardID)
+		}
+		_, err := n.coord.Propose(ctx, Command{
+			Type:          CmdShrinkInSync,
+			ShardID:       shardID,
+			ExpectedEpoch: shard.Epoch,
+			ExpectedTerm:  shard.Term,
+			NodeID:        nodeID,
+			Force:         true,
+		})
+		if errors.Is(err, ErrEpochMismatch) {
+			continue
+		}
+		if errors.Is(err, ErrNotLeader) {
+			return &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+		}
+		return err
+	}
+}
+
+func (n *Node) executeForceElect(ctx context.Context, shardID uint32, candidateNodeID string, allowDataLoss bool) error {
+	if candidateNodeID == "" {
+		return fmt.Errorf("%w: candidate node ID is required", ErrInvalidCommand)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tbl := n.coord.Table()
+		if tbl == nil {
+			return ErrShardNotFound
+		}
+		shard, ok := tbl.Shard(shardID)
+		if !ok {
+			return fmt.Errorf("%w: shard %d", ErrShardNotFound, shardID)
+		}
+		candBoot := tbl.Nodes[candidateNodeID].BootID
+		_, err := n.coord.Propose(ctx, Command{
+			Type:            CmdElectPrimary,
+			ShardID:         shardID,
+			ExpectedEpoch:   shard.Epoch,
+			ExpectedTerm:    shard.Term,
+			NodeID:          candidateNodeID,
+			CandidateBootID: candBoot,
+			NewInSync:       []string{candidateNodeID},
+			Force:           true,
+			AllowDataLoss:   allowDataLoss,
+		})
+		if errors.Is(err, ErrEpochMismatch) {
+			continue
+		}
+		if errors.Is(err, ErrNotLeader) {
+			return &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+		}
+		return err
 	}
 }

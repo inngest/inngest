@@ -1,8 +1,6 @@
 package cluster
 
 import (
-	"time"
-
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
@@ -44,13 +42,6 @@ func WithDataDir(dir string) NodeOption {
 func WithWALDir(dir string) NodeOption {
 	return func(c *NodeConfig) {
 		c.WALDir = dir
-	}
-}
-
-// WithWALDelay sets the shared WAL group-commit delay.
-func WithWALDelay(d time.Duration) NodeOption {
-	return func(c *NodeConfig) {
-		c.WALDelay = d
 	}
 }
 

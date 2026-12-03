@@ -390,11 +390,16 @@ func TestRaftSnapshotRestoreAndSafeVoterReplacement(t *testing.T) {
 	require.NoError(t, err)
 
 	// Apply a second command and force a Raft snapshot on the leader.
+	s0 := tbl.Shards[tbl.RunShardIDs[0]]
 	tbl, err = leader.coord.Propose(ctx, cluster.Command{
-		Type:    cluster.CmdConfirmTermBarrier,
-		ShardID: tbl.RunShardIDs[0],
-		NodeID:  tbl.Shards[tbl.RunShardIDs[0]].Primary,
-		Term:    1,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s0.ShardID,
+		ExpectedEpoch:  s0.Epoch,
+		ExpectedTerm:   s0.Term,
+		NodeID:         s0.Primary,
+		ProposerNodeID: s0.Primary,
+		ProposerBootID: s0.PrimaryBootID,
+		Term:           1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, leader.coord.Snapshot())

@@ -881,29 +881,15 @@ func TestCreateClockSkewGuard(t *testing.T) {
 	}
 }
 
-// TestAdminSetWALDelayAndAddEpoch verifies live SetWALDelay updates, AddEpoch
-// future lead-time enforcement, and epoch-based routing across SimClock jumps.
-func TestAdminSetWALDelayAndAddEpoch(t *testing.T) {
+// TestAdminDrainAndAddEpoch verifies DrainNode toggles, AddEpoch future
+// lead-time enforcement, and epoch-based routing across SimClock jumps.
+func TestAdminDrainAndAddEpoch(t *testing.T) {
 	const baseMS int64 = 1_750_000_000_000
 	sc := newSimTestCluster(t, baseMS, 4, 2)
 	ctx := context.Background()
 	c := sc.client
 
-	// 1. Live SetWALDelay update on node n1.
-	if err := c.SetWALDelay(ctx, "n1", 7*time.Millisecond); err != nil {
-		t.Fatalf("SetWALDelay(7ms): %v", err)
-	}
-	if got := sc.nodes["n1"].WALCoordinator().WAL().WALDelay(); got != 7*time.Millisecond {
-		t.Fatalf("WALDelay on n1 = %v, want 7ms", got)
-	}
-	if err := c.SetWALDelay(ctx, "n1", 0); err != nil {
-		t.Fatalf("SetWALDelay(0): %v", err)
-	}
-	if got := sc.nodes["n1"].WALCoordinator().WAL().WALDelay(); got != 0 {
-		t.Fatalf("WALDelay on n1 after reset = %v, want 0", got)
-	}
-
-	// 2. DrainNode toggle.
+	// 1. DrainNode toggle.
 	if err := c.DrainNode(ctx, "n3", true); err != nil {
 		t.Fatalf("DrainNode(true): %v", err)
 	}

@@ -119,10 +119,14 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	s1, ok := tbl.Shard(tbl.RunShardIDs[0])
 	require.True(t, ok)
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:    cluster.CmdConfirmTermBarrier,
-		ShardID: s1.ShardID,
-		NodeID:  s1.Primary,
-		Term:    s1.Term,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s1.ShardID,
+		ExpectedEpoch:  s1.Epoch,
+		ExpectedTerm:   s1.Term,
+		NodeID:         s1.Primary,
+		ProposerNodeID: s1.Primary,
+		ProposerBootID: s1.PrimaryBootID,
+		Term:           s1.Term,
 	})
 	require.NoError(t, err)
 
@@ -130,11 +134,8 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	require.Equal(t, uint64(1), before.MinCommittedTerm)
 
 	// Re-register the primary node with a brand-new BootID (simulating restart).
-	// CmdRegisterNode must never wipe shards or blindly eject nodes from InSync
-	// (which would make dual-crash recovery depend on registration order);
-	// instead it preserves Replicas, InSync, Term, MinCommittedTerm,
-	// PrimaryBootID, and InSyncBootIDs so the controller can distinguish
-	// un-rebooted live ISR peers from rebooted peers.
+	// CmdRegisterNode preserves Replicas, InSync, Term, MinCommittedTerm, and
+	// PrimaryBootID so a rebooted primary cannot reopen at a stale term.
 	tbl, err = tbl.Apply(cluster.Command{
 		Type: cluster.CmdRegisterNode,
 		Node: cluster.NodeRow{
@@ -160,12 +161,11 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	require.Equal(t, before.MinCommittedTerm, after.MinCommittedTerm)
 	require.Equal(t, before.Primary, after.Primary)
 	require.Equal(t, before.PrimaryBootID, after.PrimaryBootID)
-	require.Equal(t, before.InSyncBootIDs, after.InSyncBootIDs)
 	require.Equal(t, before.Term, after.Term)
 	require.Equal(t, before.Epoch, after.Epoch)
 
 	// Re-registering the second InSync member as well (simulating dual crash)
-	// also preserves both nodes in InSync with their pre-crash InSyncBootIDs.
+	// preserves both nodes in InSync with their durable WAL state.
 	otherNode := after.InSync[1]
 	if otherNode == s1.Primary {
 		otherNode = after.InSync[0]
@@ -308,10 +308,14 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 
 	// Confirm term 1 barrier on primary -> MinCommittedTerm advances to 1.
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:    cluster.CmdConfirmTermBarrier,
-		ShardID: s.ShardID,
-		NodeID:  primary,
-		Term:    1,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         primary,
+		ProposerNodeID: primary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           1,
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)
@@ -322,6 +326,7 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 		Type:          cluster.CmdElectPrimary,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch,
+		ExpectedTerm:  s.Term,
 		NodeID:        follower,
 		CandidateTerm: 0,
 	})
@@ -332,6 +337,7 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 		Type:          cluster.CmdElectPrimary,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch + 99,
+		ExpectedTerm:  s.Term,
 		NodeID:        follower,
 		CandidateTerm: 1,
 	})
@@ -339,13 +345,14 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 
 	// Valid election bumps Term and Epoch, does NOT advance MinCommittedTerm yet.
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:                  cluster.CmdElectPrimary,
-		ShardID:               s.ShardID,
-		ExpectedEpoch:         s.Epoch,
-		NodeID:                follower,
-		CandidateTerm:         1,
-		CandidateLSN:          500,
-		ShrinkInSyncToPrimary: false,
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		NodeID:          follower,
+		CandidateBootID: tbl.Nodes[follower].BootID,
+		CandidateTerm:   1,
+		NewInSync:       []string{follower, primary},
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)
@@ -355,10 +362,14 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 
 	// Confirm term 2 barrier advances MinCommittedTerm to 2.
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:    cluster.CmdConfirmTermBarrier,
-		ShardID: s.ShardID,
-		NodeID:  follower,
-		Term:    2,
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         follower,
+		ProposerNodeID: follower,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           2,
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)
@@ -366,11 +377,15 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 
 	// Planned TransferPrimary keeps the old primary in InSync (zero RF dip).
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdTransferPrimary,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: s.Epoch,
-		FromNode:      follower,
-		ToNode:        primary,
+		Type:            cluster.CmdTransferPrimary,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		ProposerNodeID:  follower,
+		ProposerBootID:  s.PrimaryBootID,
+		FromNode:        follower,
+		ToNode:          primary,
+		CandidateBootID: tbl.Nodes[primary].BootID,
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)
@@ -400,6 +415,20 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.NotEmpty(t, third)
 	oldFollower := s.Replicas[1]
 
+	// Confirm Term 1 barrier before expanding ISR.
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		NodeID:         s.Primary,
+		ProposerNodeID: s.Primary,
+		ProposerBootID: s.PrimaryBootID,
+		Term:           s.Term,
+	})
+	require.NoError(t, err)
+	s, _ = tbl.Shard(s.ShardID)
+
 	// Add third node -> temporary RF+1 replicas.
 	tbl, err = tbl.Apply(cluster.Command{
 		Type:          cluster.CmdAddReplica,
@@ -414,10 +443,14 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 
 	// ExpandInSync once caught up.
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdExpandInSync,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: s.Epoch,
-		NodeID:        third,
+		Type:            cluster.CmdExpandInSync,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		ProposerNodeID:  s.Primary,
+		ProposerBootID:  s.PrimaryBootID,
+		CandidateBootID: tbl.Nodes[third].BootID,
+		NodeID:          third,
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)
@@ -434,10 +467,13 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 
 	// ShrinkInSync -> RemoveReplica returns cleanly to RF=2 without dipping below RF.
 	tbl, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdShrinkInSync,
-		ShardID:       s.ShardID,
-		ExpectedEpoch: s.Epoch,
-		NodeID:        oldFollower,
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        s.ShardID,
+		ExpectedEpoch:  s.Epoch,
+		ExpectedTerm:   s.Term,
+		ProposerNodeID: s.Primary,
+		ProposerBootID: s.PrimaryBootID,
+		NodeID:         oldFollower,
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)

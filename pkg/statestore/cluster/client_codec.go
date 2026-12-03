@@ -2993,27 +2993,6 @@ type AdminAddEpochReq struct {
 	Shards  []WeightedShard
 }
 
-// EncodeAdminSetWALDelayReq encodes AdminSetWALDelayReq.
-func EncodeAdminSetWALDelayReq(req AdminSetWALDelayReq) []byte {
-	w := newBinWriter(8)
-	w.putInt64(req.DelayNS)
-	return w.buf
-}
-
-// DecodeAdminSetWALDelayReq decodes AdminSetWALDelayReq.
-func DecodeAdminSetWALDelayReq(b []byte) (AdminSetWALDelayReq, error) {
-	r := newBinReader(b)
-	var req AdminSetWALDelayReq
-	var err error
-	if req.DelayNS, err = r.getInt64(); err != nil {
-		return req, err
-	}
-	if err := r.checkDone(); err != nil {
-		return req, err
-	}
-	return req, nil
-}
-
 // EncodeAdminAddEpochReq encodes AdminAddEpochReq.
 func EncodeAdminAddEpochReq(req AdminAddEpochReq) []byte {
 	w := newBinWriter(16 + len(req.Shards)*8)
@@ -3133,6 +3112,62 @@ func DecodeAdminDrainNodeReq(b []byte) (AdminDrainNodeReq, error) {
 	}
 	if req.Drain, err = r.getBool(); err != nil {
 		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeAdminForceRemoveMemberReq encodes AdminForceRemoveMemberReq.
+func EncodeAdminForceRemoveMemberReq(req AdminForceRemoveMemberReq) []byte {
+	w := newBinWriter(12 + len(req.NodeID))
+	w.putUint32(req.ShardID)
+	w.putString(req.NodeID)
+	return w.buf
+}
+
+// DecodeAdminForceRemoveMemberReq decodes AdminForceRemoveMemberReq.
+func DecodeAdminForceRemoveMemberReq(b []byte) (AdminForceRemoveMemberReq, error) {
+	r := newBinReader(b)
+	var req AdminForceRemoveMemberReq
+	var err error
+	if req.ShardID, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if req.NodeID, err = r.getString(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeAdminForceElectReq encodes AdminForceElectReq.
+func EncodeAdminForceElectReq(req AdminForceElectReq) []byte {
+	w := newBinWriter(13 + len(req.CandidateNodeID))
+	w.putUint32(req.ShardID)
+	w.putString(req.CandidateNodeID)
+	w.putBool(req.AllowDataLoss)
+	return w.buf
+}
+
+// DecodeAdminForceElectReq decodes AdminForceElectReq.
+func DecodeAdminForceElectReq(b []byte) (AdminForceElectReq, error) {
+	r := newBinReader(b)
+	var req AdminForceElectReq
+	var err error
+	if req.ShardID, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if req.CandidateNodeID, err = r.getString(); err != nil {
+		return req, err
+	}
+	if r.remaining() > 0 {
+		if req.AllowDataLoss, err = r.getBool(); err != nil {
+			return req, err
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err
