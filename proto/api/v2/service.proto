@@ -3346,6 +3346,23 @@ service V2 {
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
+
+  rpc GetLoopState(GetLoopStateRequest) returns (GetLoopStateResponse) {
+    option (google.api.http) = {
+      get: "/apps/{app_id}/functions/{function_id}/loop"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:read:get"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get loop state"
+      tags: "Execution"
+      tags: "Beta"
+      description: "Fetches the committed state of the instance of a loop function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
 }
 
 message HealthRequest {
@@ -5659,5 +5676,59 @@ message LoopInboxEvent {
 
 message GetLoopInboxResponse {
   repeated LoopInboxEvent data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message GetLoopStateRequest {
+  string app_id = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "App ID defined in user code"
+    }
+  ];
+  string function_id = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "User-defined ID of the loop function"
+    }
+  ];
+  string key = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Key of the loop instance"
+    }
+  ];
+  optional string version = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is true"
+    }
+  ];
+  optional string scope = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Scope of the loop instance, for a loop function that sets a scope expression. Leave it out for an unscoped loop"
+    }
+  ];
+}
+
+message LoopState {
+  google.protobuf.Value state = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Committed state of the instance. Null when there is none, and left out when unchanged is true"
+    }
+  ];
+  string version = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Opaque version of the committed state. It changes on every commit and is never repeated by a later instance of the key. Empty when nothing has been committed"
+    }
+  ];
+  bool unchanged = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "True when the caller's version is the current one"
+    }
+  ];
+}
+
+message GetLoopStateResponse {
+  LoopState data = 1;
   ResponseMetadata metadata = 2;
 }

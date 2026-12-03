@@ -60,6 +60,9 @@ func (m responseEnumMarshaler) Marshal(v any) ([]byte, error) {
 		marshaler := *m.JSONPb
 		marshaler.EmitDefaultValues = true
 		return marshaler.Marshal(v)
+	case *apiv2.GetLoopStateResponse:
+		// loop state is user data, so its strings are left as written
+		return m.JSONPb.Marshal(v)
 	}
 	data, err := m.JSONPb.Marshal(v)
 	if err != nil {

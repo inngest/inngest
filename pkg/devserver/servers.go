@@ -277,6 +277,7 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 			},
 			MissingStateLoader: scoreMetadataLoader(p.CQRS),
 		}),
+		LoopStates: loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 		LoopInbox: apiv2.NewStateLoopInboxProvider(apiv2.StateLoopInboxProviderOptions{
 			State:     p.Devserver.State,
 			LoopInbox: loops.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),

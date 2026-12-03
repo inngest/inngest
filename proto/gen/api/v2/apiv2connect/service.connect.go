@@ -207,6 +207,8 @@ const (
 	V2SubmitFeedbackProcedure = "/api.v2.V2/SubmitFeedback"
 	// V2GetLoopInboxProcedure is the fully-qualified name of the V2's GetLoopInbox RPC.
 	V2GetLoopInboxProcedure = "/api.v2.V2/GetLoopInbox"
+	// V2GetLoopStateProcedure is the fully-qualified name of the V2's GetLoopState RPC.
+	V2GetLoopStateProcedure = "/api.v2.V2/GetLoopState"
 )
 
 // V2Client is a client for the api.v2.V2 service.
@@ -297,6 +299,7 @@ type V2Client interface {
 	ListSessionRuns(context.Context, *connect.Request[v2.ListSessionRunsRequest]) (*connect.Response[v2.ListSessionRunsResponse], error)
 	SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error)
 	GetLoopInbox(context.Context, *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error)
+	GetLoopState(context.Context, *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error)
 }
 
 // NewV2Client constructs a client for the api.v2.V2 service. By default, it uses the Connect
@@ -808,6 +811,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("GetLoopInbox")),
 			connect.WithClientOptions(opts...),
 		),
+		getLoopState: connect.NewClient[v2.GetLoopStateRequest, v2.GetLoopStateResponse](
+			httpClient,
+			baseURL+V2GetLoopStateProcedure,
+			connect.WithSchema(v2Methods.ByName("GetLoopState")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -896,6 +905,7 @@ type v2Client struct {
 	listSessionRuns            *connect.Client[v2.ListSessionRunsRequest, v2.ListSessionRunsResponse]
 	submitFeedback             *connect.Client[v2.SubmitFeedbackRequest, v2.SubmitFeedbackResponse]
 	getLoopInbox               *connect.Client[v2.GetLoopInboxRequest, v2.GetLoopInboxResponse]
+	getLoopState               *connect.Client[v2.GetLoopStateRequest, v2.GetLoopStateResponse]
 }
 
 // Health calls api.v2.V2.Health.
@@ -1313,6 +1323,11 @@ func (c *v2Client) GetLoopInbox(ctx context.Context, req *connect.Request[v2.Get
 	return c.getLoopInbox.CallUnary(ctx, req)
 }
 
+// GetLoopState calls api.v2.V2.GetLoopState.
+func (c *v2Client) GetLoopState(ctx context.Context, req *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error) {
+	return c.getLoopState.CallUnary(ctx, req)
+}
+
 // V2Handler is an implementation of the api.v2.V2 service.
 type V2Handler interface {
 	Health(context.Context, *connect.Request[v2.HealthRequest]) (*connect.Response[v2.HealthResponse], error)
@@ -1401,6 +1416,7 @@ type V2Handler interface {
 	ListSessionRuns(context.Context, *connect.Request[v2.ListSessionRunsRequest]) (*connect.Response[v2.ListSessionRunsResponse], error)
 	SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error)
 	GetLoopInbox(context.Context, *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error)
+	GetLoopState(context.Context, *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error)
 }
 
 // NewV2Handler builds an HTTP handler from the service implementation. It returns the path on which
@@ -1908,6 +1924,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("GetLoopInbox")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2GetLoopStateHandler := connect.NewUnaryHandler(
+		V2GetLoopStateProcedure,
+		svc.GetLoopState,
+		connect.WithSchema(v2Methods.ByName("GetLoopState")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/api.v2.V2/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case V2HealthProcedure:
@@ -2076,6 +2098,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2SubmitFeedbackHandler.ServeHTTP(w, r)
 		case V2GetLoopInboxProcedure:
 			v2GetLoopInboxHandler.ServeHTTP(w, r)
+		case V2GetLoopStateProcedure:
+			v2GetLoopStateHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2415,4 +2439,8 @@ func (UnimplementedV2Handler) SubmitFeedback(context.Context, *connect.Request[v
 
 func (UnimplementedV2Handler) GetLoopInbox(context.Context, *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetLoopInbox is not implemented"))
+}
+
+func (UnimplementedV2Handler) GetLoopState(context.Context, *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetLoopState is not implemented"))
 }
