@@ -828,6 +828,13 @@ func (e *executor) upsertLoopIndex(ctx context.Context, id loops.ID, snap loops.
 	if e.loopIndex == nil || id.Scope == "" || snap.LoopID == (ulid.ULID{}) {
 		return nil
 	}
+	// Touch extends the stored expiry by up to consts.MaxFunctionTimeout while
+	// a run is in flight and the index is not rewritten then, so the entry
+	// carries the same grace to stay listed.  the expiry job still removes it.
+	expiresAt := snap.ExpiresAt
+	if !expiresAt.IsZero() {
+		expiresAt = expiresAt.Add(consts.MaxFunctionTimeout)
+	}
 	return e.loopIndex.Upsert(ctx, id.Tenant, loops.IndexEntry{
 		LoopID:     snap.LoopID,
 		FunctionID: id.FunctionID,
@@ -835,7 +842,7 @@ func (e *executor) upsertLoopIndex(ctx context.Context, id loops.ID, snap loops.
 		Key:        id.Key,
 		Card:       snap.Card,
 		UpdatedAt:  snap.UpdatedAt,
-		ExpiresAt:  snap.ExpiresAt,
+		ExpiresAt:  expiresAt,
 	})
 }
 

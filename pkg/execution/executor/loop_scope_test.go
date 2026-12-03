@@ -334,3 +334,35 @@ func TestLoopScopeAdmitsUncommittedRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 }
+
+func TestLoopScopeIndexOutlivesInFlightRun(t *testing.T) {
+	h, idx := newScopedLoopHarness(t)
+	tenant := domain.NewTenant(h.req.AccountID, h.req.WorkspaceID)
+	drv := &loopReturnDriver{
+		echo: true,
+		ops:  []*state.GeneratorOpcode{loopReturnOp(t, state.LoopReturn{State: json.RawMessage(`{"n":1}`)})},
+	}
+	h.e.driverv1 = map[string]driver.DriverV1{drv.Name(): drv}
+
+	req := h.req
+	req.Events = []event.TrackedEvent{scopedEvent(h, "user-a", "pr-1")}
+	_, md, err := h.e.Schedule(h.ctx, req)
+	require.NoError(t, err)
+	_, err = h.execute(t, md.ID)
+	require.NoError(t, err)
+
+	id := loops.NewScopedID(tenant, h.req.Function.ID, "user-a", "pr-1")
+	snap, err := h.store.Load(h.ctx, id)
+	require.NoError(t, err)
+
+	// Between the stored expiry and the grace the entry is still listed, so a
+	// run that Touch extended past the idle TTL stays visible.
+	list, err := idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a", Now: snap.ExpiresAt.Add(time.Minute)})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.WithinDuration(t, snap.ExpiresAt.Add(consts.MaxFunctionTimeout), list[0].ExpiresAt, time.Millisecond)
+
+	list, err = idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a", Now: snap.ExpiresAt.Add(consts.MaxFunctionTimeout)})
+	require.NoError(t, err)
+	require.Empty(t, list)
+}
