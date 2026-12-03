@@ -213,21 +213,18 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 	mt := cluster.NewMemTransport(clk)
 
 	pNode := newTestReplicaNode(t, "node-1", 9801, clk, coord, mt, testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	})
 	defer pNode.close()
 	f1Node := newTestReplicaNode(t, "node-2", 9802, clk, coord, mt, testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	})
 	defer f1Node.close()
 
 	var f2NeedCatchup atomic.Int32
 	var f2CatchupStarts atomic.Int32
 	f2Node := newTestReplicaNode(t, "node-3", 9803, clk, coord, mt, testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	})
 	defer f2Node.close()
 
@@ -253,7 +250,6 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 		Transport:         mt.Client(f2Node.addr),
 		Engine:            f2Node.eng,
 		DeferredReclaimer: f2Node.reclaimer,
-		CommitLevel:       cluster.CommitLevelAll,
 		AckTimeout:        150 * time.Millisecond,
 		OnPeerNeedCatchup: func(_ string, _ cluster.ReplAckMsg) {
 			f2NeedCatchup.Add(1)
@@ -421,17 +417,14 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 	mt := cluster.NewMemTransport(clk)
 
 	pNode := newTestReplicaNode(t, "node-1", 9901, clk, coord, mt, testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	})
 	defer pNode.close()
 	f1Node := newTestReplicaNode(t, "node-2", 9902, clk, coord, mt, testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	})
 	f2Node := newTestReplicaNode(t, "node-3", 9903, clk, coord, mt, testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	})
 	defer f2Node.close()
 
@@ -457,7 +450,6 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		Transport:         mt.Client(f2Node.addr),
 		Engine:            f2Node.eng,
 		DeferredReclaimer: f2Node.reclaimer,
-		CommitLevel:       cluster.CommitLevelAll,
 		AckTimeout:        150 * time.Millisecond,
 		OnPeerNeedCatchup: func(_ string, _ cluster.ReplAckMsg) {
 			f2NeedCatchup.Add(1)
@@ -558,7 +550,6 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		Transport:         mt.Client(f1Node.addr),
 		Engine:            engRestart,
 		DeferredReclaimer: recRestart,
-		CommitLevel:       cluster.CommitLevelAll,
 		AckTimeout:        150 * time.Millisecond,
 	})
 	require.NoError(t, err)

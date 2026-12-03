@@ -396,11 +396,10 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 
 func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:            cluster.CmdInit,
-		Nodes:           threeAZNodes()[:3],
-		RF:              2,
-		NumRunShards:    1,
-		ProtocolVersion: cluster.CurrentTableProtocolVersion,
+		Type:         cluster.CmdInit,
+		Nodes:        threeAZNodes()[:3],
+		RF:           2,
+		NumRunShards: 1,
 	})
 	require.NoError(t, err)
 
@@ -507,19 +506,12 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.ElementsMatch(t, []string{s.Primary, third}, s.Replicas)
 	require.ElementsMatch(t, []string{s.Primary, third}, s.InSync)
 
-	// SetNodeDegraded, SetProtocol, and RemoveNode on the drained node.
+	// SetNodeDegraded and RemoveNode on the drained node.
 	tbl, err = tbl.Apply(cluster.Command{
 		Type:     cluster.CmdSetNodeDegraded,
 		NodeID:   oldFollower,
 		Degraded: new(true),
 		Drain:    new(true),
-	})
-	require.NoError(t, err)
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		NodeID:          third,
-		ProtocolKey:     "wal",
-		ProtocolVersion: 2,
 	})
 	require.NoError(t, err)
 	tbl, err = tbl.Apply(cluster.Command{

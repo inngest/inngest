@@ -1697,10 +1697,37 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 			return err
 		}
 	}
-	// a replayed release at or below snapLSN must reach the claim table and
-	// the aux spill store before the snapshot copies them.
-	if err := e.applyCommittedClaimReleases(); err != nil {
-		return err
+	// every release at or below snapLSN must reach the claim table and the aux
+	// spill store before the snapshot copies them.  until then the release
+	// keeps its pin in pendingClaimReleases, and the snapshot waits.
+	for {
+		if err := e.applyCommittedClaimReleases(); err != nil {
+			return err
+		}
+		var wait chan struct{}
+		// a release stages its record and adds its pin under walCkptMu, so the
+		// scan does not run between those two steps.
+		e.walCkptMu.Lock()
+		e.pendingClaimReleaseMu.Lock()
+		for lsn := range e.pendingClaimReleases {
+			if lsn <= snapLSN {
+				if e.claimReleaseWaitCh == nil {
+					e.claimReleaseWaitCh = make(chan struct{})
+				}
+				wait = e.claimReleaseWaitCh
+				break
+			}
+		}
+		e.pendingClaimReleaseMu.Unlock()
+		e.walCkptMu.Unlock()
+		if wait == nil {
+			break
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	lcLocked := false
@@ -2504,6 +2531,10 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	e.pendingClaimReleaseMu.Lock()
 	e.pendingClaimReleases = make(map[uint64]int)
 	e.claimReleasesAwaitingCommit = nil
+	if e.claimReleaseWaitCh != nil {
+		close(e.claimReleaseWaitCh)
+		e.claimReleaseWaitCh = nil
+	}
 	e.pendingClaimReleaseMu.Unlock()
 
 	e.recentDelMu.Lock()
@@ -2745,10 +2776,10 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			replayCap := uint64(0)
 			if bounded {
 				replayCap = maxLSN
-				// a bounded rebuild keeps the old commit point, so it replays
-				// the records above it as uncommitted, the same as a restart.
-				e.inWALRecovery.Store(true)
 			}
+			// with commit tracking a rebuild keeps the old commit point, so it
+			// replays the records above it as uncommitted, the same as a restart.
+			e.inWALRecovery.Store(true)
 			err := e.wal.ReplayShardRange(e.shardID, fromLSN, replayCap, func(rec wal.Record) error {
 				if rec.LSN > lastReplayedLSN {
 					lastReplayedLSN = rec.LSN
@@ -2776,10 +2807,14 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		e.committedLSN.Store(min(e.committedLSN.Load(), maxLSN))
 	} else {
 		endLSN = max(lastReplayedLSN, e.shardDurableLSN())
-		if lastReplayedLSN > 0 {
-			e.committedLSN.Store(lastReplayedLSN)
+		commitLSN := lastReplayedLSN
+		if e.commitTrackingEnabled.Load() {
+			commitLSN = min(e.committedLSN.Load(), lastReplayedLSN)
+		}
+		if commitLSN > 0 {
+			e.committedLSN.Store(commitLSN)
 			if e.wal != nil {
-				e.wal.RecordCommittedLSN(e.shardID, lastReplayedLSN)
+				e.wal.RecordCommittedLSN(e.shardID, commitLSN)
 			}
 		} else {
 			e.committedLSN.Store(0)

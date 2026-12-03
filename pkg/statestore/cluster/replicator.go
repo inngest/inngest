@@ -14,21 +14,6 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
-// CommitLevel controls how many in-sync followers must acknowledge a primary
-// mutation before Replicate returns and committedLSN advances.
-type CommitLevel uint8
-
-const (
-	// CommitLevelPrimary commits locally on the primary without waiting for
-	// follower acknowledgements.
-	CommitLevelPrimary CommitLevel = 1
-	// CommitLevelTwo waits for at least one in-sync follower (or commits
-	// immediately when the primary is the sole in-sync replica).
-	CommitLevelTwo CommitLevel = 2
-	// CommitLevelAll waits for all in-sync followers to acknowledge.
-	CommitLevelAll CommitLevel = 3
-)
-
 const (
 	defaultMaxBatchRecords        = 64
 	defaultAckTimeout             = 100 * time.Millisecond
@@ -64,7 +49,6 @@ type ReplicatorConfig struct {
 	Transport               RPCTransport
 	Tail                    *Tail
 	WAL                     *wal.WAL
-	CommitLevel             CommitLevel
 	MaxBatchBytes           int
 	MaxBatchRecords         int
 	AckTimeout              time.Duration
@@ -85,14 +69,17 @@ type ReplicatorConfig struct {
 	// barrier already committed.  committedLSN does not advance below it, so
 	// records of earlier terms commit only together with the barrier.
 	BarrierLSN uint64
+
+	// TermConfirmed reports whether CmdConfirmTermBarrier for this term
+	// committed in the table.  until then followers get no commit point above
+	// BaseLSN, because an election can still pick a PreBarrierInSync member
+	// that does not have those records.  nil counts as confirmed.
+	TermConfirmed func() bool
 }
 
 func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
-	}
-	if c.CommitLevel == 0 {
-		c.CommitLevel = CommitLevelAll
 	}
 	if c.MaxBatchBytes <= 0 {
 		c.MaxBatchBytes = MaxSmallFrameBytes
@@ -233,8 +220,8 @@ type peerState struct {
 }
 
 // Replicator manages asynchronous ISR replication from one primary shard to
-// all peer replicas (both in-sync and expanding catchup followers), enforces
-// CommitLevel quorum, tracks follower P99 latency (excluding bulk writes over
+// all peer replicas (both in-sync and expanding catchup followers), waits for
+// every InSync and Expanding ack before commit, tracks follower P99 latency (excluding bulk writes over
 // 256 KiB), and releases deferred delete slab reclamations once committed.
 type Replicator struct {
 	cfg ReplicatorConfig
@@ -280,8 +267,8 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 	return r
 }
 
-// OnMutation implements engine.ReplicationHook by replicating rec according to
-// the configured CommitLevel.
+// OnMutation implements engine.ReplicationHook by replicating rec to every
+// InSync and Expanding peer.
 func (r *Replicator) OnMutation(ctx context.Context, rec wal.Record) error {
 	return r.Replicate(ctx, rec)
 }
@@ -1022,8 +1009,8 @@ func (r *Replicator) Stop() {
 }
 
 // recomputeCommittedLocked updates committedLSN based on local primary
-// durability, current InSync ∪ Expanding peer durable ack watermarks, and
-// CommitLevel, returning any commit notification, lease verification error,
+// durability and the lowest durable ack of the InSync ∪ Expanding peers,
+// returning any commit notification, lease verification error,
 // and deferred slab reclamation callbacks to invoke after releasing r.mu.
 func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) {
 	if r.stopped.Load() {
@@ -1039,17 +1026,7 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 		p.mu.Unlock()
 	}
 
-	var required int
-	switch r.cfg.CommitLevel {
-	case CommitLevelPrimary:
-		required = 0
-	case CommitLevelAll:
-		required = len(quorumAcks)
-	default: // CommitLevelTwo
-		if len(quorumAcks) > 0 {
-			required = 1
-		}
-	}
+	required := len(quorumAcks)
 
 	// Cap committedLSN at the primary's own durable WAL watermark so commits
 	// never outrun primary Fdatasync even when followers ack first or at RF=1.
@@ -1299,6 +1276,7 @@ func (r *Replicator) sendCommitHeartbeat(
 	leaderCommitted uint64,
 	hasPendingTrunc bool,
 	truncLSN, truncTerm, truncHash uint64,
+	idleOnly bool,
 ) (sent bool, needBackoff bool) {
 	r.mu.Lock()
 	epoch := r.epoch
@@ -1375,7 +1353,10 @@ func (r *Replicator) sendCommitHeartbeat(
 		}
 		inSync := p.inSync
 		tableExpanding := p.tableExpanding
-		inQuorum := inSync || tableExpanding
+		// a failed idle heartbeat does not count toward a shrink.  a follower
+		// that is busy, for example with a WAL rebuild, answers it late, and a
+		// shrink then forces a full catchup on a shard that has no writes.
+		inQuorum := (inSync || tableExpanding) && !idleOnly
 		if inQuorum {
 			p.consecutiveErrs++
 		}
@@ -1385,7 +1366,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if ((tableExpanding && isTimeout) || (inQuorum && errs >= 3)) && r.cfg.OnSlowFollower != nil {
+		if ((tableExpanding && isTimeout && !idleOnly) || (inQuorum && errs >= 3)) && r.cfg.OnSlowFollower != nil {
 			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
 		}
 		return false, true
@@ -1411,7 +1392,7 @@ func (r *Replicator) sendCommitHeartbeat(
 			return true, false
 		}
 		inSync := p.inSync
-		inQuorum := p.inSync || p.tableExpanding
+		inQuorum := (p.inSync || p.tableExpanding) && !idleOnly
 		if !ack.NeedCatchup && inQuorum {
 			p.consecutiveErrs++
 		}
@@ -1446,7 +1427,7 @@ func (r *Replicator) sendCommitHeartbeat(
 				p.mu.Unlock()
 				return true, false
 			}
-			inQuorum := p.inSync || p.tableExpanding
+			inQuorum := (p.inSync || p.tableExpanding) && !idleOnly
 			if ack.DurableLSN < p.ackedLSN {
 				p.ackedLSN = ack.DurableLSN
 			}
@@ -1478,7 +1459,7 @@ func (r *Replicator) sendCommitHeartbeat(
 			return true, false
 		}
 		inSync := p.inSync
-		inQuorum := p.inSync || p.tableExpanding
+		inQuorum := (p.inSync || p.tableExpanding) && !idleOnly
 		if inQuorum {
 			p.consecutiveErrs++
 		}
@@ -1517,6 +1498,13 @@ func (r *Replicator) sendCommitHeartbeat(
 		} else if p.bootID == "" {
 			p.bootID = ack.BootID
 		}
+	}
+	// an InSync peer that acks below its earlier durable ack lost records.
+	// its old ack must not count toward commit.  the next batch resends from
+	// its tip, and a gap there goes to a truncate or a catchup.
+	if p.inSync && ack.DurableLSN < p.ackedLSN {
+		p.ackedLSN = ack.DurableLSN
+		p.nextLSN = ack.DurableLSN + 1
 	}
 	if p.expanding || p.tableExpanding {
 		if ack.DurableLSN < p.ackedLSN {
@@ -1605,6 +1593,9 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		return false, true, false
 	}
 	leaderCommitted := r.committedLSN.Load()
+	if r.cfg.TermConfirmed != nil && !r.cfg.TermConfirmed() {
+		leaderCommitted = min(leaderCommitted, r.cfg.BaseLSN)
+	}
 	if len(recs) == 0 {
 		p.mu.Lock()
 		if p.resetGen != sentGen {
@@ -1632,7 +1623,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		p.mu.Unlock()
 		needCommitHeartbeat := leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN)
 		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needIdleHeartbeat {
-			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash)
+			idleOnly := !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe
+			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, idleOnly)
 			return s, nb, true
 		}
 		return false, expanding, true
@@ -2018,8 +2010,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	// Check expansion readiness under r.mu BEFORE releasing so concurrent
 	// writers cannot advance headLSN ahead of p.ackedLSN in the handoff window.
 	action, expandBootID := r.checkExpandLocked(p, endMono)
-	// Also wake FlushPeers waiters even when CommitLevelPrimary or CommitLevelTwo
-	// already advanced committedLSN earlier.
+	// FlushPeers waits for the acked LSN of each peer, which can move when
+	// committedLSN does not.  wake its waiters on every ack.
 	close(r.commitWaitCh)
 	r.commitWaitCh = make(chan struct{})
 	r.mu.Unlock()

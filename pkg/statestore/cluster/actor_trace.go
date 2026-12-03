@@ -1,9 +1,6 @@
 package cluster
 
-import (
-	"fmt"
-	"slices"
-)
+import "slices"
 
 // actorTraceEvent is the part of one replicaEvent that the Actor.Dispatch
 // trace event reports.  eventLoop reads it before the handler runs, because
@@ -33,7 +30,7 @@ func (r *Replica) actorTracePre(ev replicaEvent) *actorTraceEvent {
 		a.name, a.term, hasOp = "evReportAck", e.term, false
 		// spec/ReplicaActor.tla has no lease floor.  renews tells the trace
 		// test if handleReportAck can record this renewal.
-		floored := r.minLeaseReqStartMono > 0 && e.reqStartMono > 0 && e.reqStartMono <= r.minLeaseReqStartMono
+		floored := r.leaseFloorSet && e.reqStartMono <= r.minLeaseReqStartMono
 		a.renews = e.leaseTTL > 0 && !floored
 	case evRevokeIfDeposed:
 		a.name, a.table, hasOp = "evRevokeIfDeposed", r.actorTableRow(e.tbl), false
@@ -58,7 +55,7 @@ func (r *Replica) actorTracePre(ev replicaEvent) *actorTraceEvent {
 	case evPromoteReplicatorReady:
 		a.name, a.opID, a.term = "evPromoteReplicatorReady", e.opID, e.term
 	case evPromoteHandoff:
-		a.name, a.opID, a.term = "evPromoteHandoff", e.opID, e.term
+		a.name, a.opID, a.term, a.ok = "evPromoteHandoff", e.opID, e.term, e.confirmRetry
 	case evPromoteComplete:
 		a.name, a.opID, a.term, a.table = "evPromoteComplete", e.opID, e.term, r.actorTableRow(e.tbl)
 	case evPromoteFailed:
@@ -97,12 +94,13 @@ func (r *Replica) emitActorDispatch(a *actorTraceEvent) {
 		Action: "Actor.Dispatch",
 		Params: []any{a.name, a.opID, a.stale, a.term, a.ok, a.renews},
 		State: map[string]any{
-			"replica":          r.actorTraceKey(),
+			"replica":          r,
 			"node_id":          r.nodeID,
 			"shard_id":         r.shardID,
 			"boot_id":          r.cfg.BootID,
 			"mode":             r.mode.String(),
 			"promoting":        r.promoting,
+			"confirm_retry":    r.promoteConfirmRetry,
 			"planned_transfer": r.plannedTransfer,
 			"term":             r.term,
 			"table":            r.actorTableRow(r.table),
@@ -129,6 +127,7 @@ func (r *Replica) actorTableRow(tbl *Table) map[string]any {
 		"version": tbl.Version,
 		"term":    sr.Term,
 		"primary": sr.Primary,
+		"boot":    sr.PrimaryBootID,
 		"member":  ok && slices.Contains(sr.Replicas, r.nodeID),
 	}
 }
@@ -143,16 +142,10 @@ func (r *Replica) emitActorTask(action, kind string, opID uint64) {
 		Action: action,
 		Params: []any{kind, opID},
 		State: map[string]any{
-			"replica":  r.actorTraceKey(),
+			"replica":  r,
 			"node_id":  r.nodeID,
 			"shard_id": r.shardID,
 			"boot_id":  r.cfg.BootID,
 		},
 	})
-}
-
-// actorTraceKey names this Replica value.  a restart or a new mount of the
-// same shard makes a new Replica, whose opIDs start again at 0.
-func (r *Replica) actorTraceKey() string {
-	return fmt.Sprintf("%p", r)
 }

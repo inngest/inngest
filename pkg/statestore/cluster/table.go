@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -47,29 +46,21 @@ const (
 	// new placement epoch so in-flight run creations cannot route to a shard
 	// before all clients observe the epoch (+60s).
 	MinEpochLeadMS int64 = 60_000
-	// CurrentTableProtocolVersion is the highest routing-table rule version
-	// supported by this binary.
-	CurrentTableProtocolVersion uint32 = 2
-
-	// protocolKeyTable is the NodeRow.Protocols key for the highest table
-	// protocol version that the node's binary applies.
-	protocolKeyTable = "table"
 )
 
 // NodeRow describes one storage node registered in the routing table.
 type NodeRow struct {
-	ID             string            `json:"id"`
-	Addr           string            `json:"addr"`
-	AZ             string            `json:"az"`
-	BootID         string            `json:"boot_id"`
-	PrevBootID     string            `json:"prev_boot_id,omitempty"`
-	RetiredBootIDs []string          `json:"retired_boot_ids,omitempty"`
-	Voter          bool              `json:"voter,omitempty"`
-	Degraded       bool              `json:"degraded,omitempty"`
-	Removed        bool              `json:"removed,omitempty"`
-	Drain          bool              `json:"drain,omitempty"`
-	Weight         uint32            `json:"weight,omitempty"`
-	Protocols      map[string]uint32 `json:"protocols,omitempty"`
+	ID             string   `json:"id"`
+	Addr           string   `json:"addr"`
+	AZ             string   `json:"az"`
+	BootID         string   `json:"boot_id"`
+	PrevBootID     string   `json:"prev_boot_id,omitempty"`
+	RetiredBootIDs []string `json:"retired_boot_ids,omitempty"`
+	Voter          bool     `json:"voter,omitempty"`
+	Degraded       bool     `json:"degraded,omitempty"`
+	Removed        bool     `json:"removed,omitempty"`
+	Drain          bool     `json:"drain,omitempty"`
+	Weight         uint32   `json:"weight,omitempty"`
 }
 
 // ShardRow records the authoritative ownership and replication membership of
@@ -123,9 +114,8 @@ type PlacementEpoch struct {
 // Table is the immutable, deterministic routing and ownership state machine.
 // Every Apply call returns a new Table and leaves the receiver unmodified.
 type Table struct {
-	Version         uint64              `json:"version"`
-	ProtocolVersion uint32              `json:"protocol_version,omitempty"`
-	RF              int                 `json:"rf"`
+	Version        uint64              `json:"version"`
+	RF             int                 `json:"rf"`
 	LeaseTTLMS     int64               `json:"lease_ttl_ms,omitempty"`
 	MaxDriftMS     int64               `json:"max_drift_ms,omitempty"`
 	NextNonce      uint64              `json:"next_nonce"`
@@ -183,7 +173,6 @@ const (
 	CmdRemoveReplica      CommandType = "remove_replica"
 	CmdSetNodeDegraded    CommandType = "set_node_degraded"
 	CmdRemoveNode         CommandType = "remove_node"
-	CmdSetProtocol        CommandType = "set_protocol"
 )
 
 // Command is a tagged, JSON-serializable state-machine command applied to Table.
@@ -243,10 +232,6 @@ type Command struct {
 	// Operator override fields (CmdRemoveNode, CmdShrinkInSync, CmdElectPrimary).
 	Force         bool `json:"force,omitempty"`
 	AllowDataLoss bool `json:"allow_data_loss,omitempty"`
-
-	// CmdSetProtocol fields.
-	ProtocolKey     string `json:"protocol_key,omitempty"`
-	ProtocolVersion uint32 `json:"protocol_version,omitempty"`
 }
 
 // EncodeCommand deterministically encodes cmd as JSON.
@@ -296,19 +281,9 @@ func (t *Table) UnmarshalBinary(b []byte) error {
 	if decoded.Shards == nil {
 		decoded.Shards = map[uint32]ShardRow{}
 	}
-	// a table with no protocol_version keeps version 0, which applies v1
-	// rules.  a Raft snapshot then encodes to the same bytes as the table
-	// that a replay of the log gives.
 	decoded.normalize()
 	*t = decoded
 	return nil
-}
-
-func (t *Table) effectiveProtocolVersion() uint32 {
-	if t == nil || t.ProtocolVersion == 0 {
-		return 1
-	}
-	return t.ProtocolVersion
 }
 
 // Clone returns a deep copy of t.
@@ -317,23 +292,21 @@ func (t *Table) Clone() *Table {
 		return NewTable()
 	}
 	c := &Table{
-		Version:         t.Version,
-		ProtocolVersion: t.ProtocolVersion,
-		RF:              t.RF,
-		LeaseTTLMS:      t.LeaseTTLMS,
-		MaxDriftMS:      t.MaxDriftMS,
-		NextNonce:       t.NextNonce,
-		NextShardID:     t.NextShardID,
-		MaxLeaderNowMS:  t.MaxLeaderNowMS,
-		Nodes:           make(map[string]NodeRow, len(t.Nodes)),
-		Shards:          make(map[uint32]ShardRow, len(t.Shards)),
-		RunShardIDs:     slices.Clone(t.RunShardIDs),
-		IdemShardIDs:    slices.Clone(t.IdemShardIDs),
-		Epochs:          make([]PlacementEpoch, len(t.Epochs)),
+		Version:        t.Version,
+		RF:             t.RF,
+		LeaseTTLMS:     t.LeaseTTLMS,
+		MaxDriftMS:     t.MaxDriftMS,
+		NextNonce:      t.NextNonce,
+		NextShardID:    t.NextShardID,
+		MaxLeaderNowMS: t.MaxLeaderNowMS,
+		Nodes:          make(map[string]NodeRow, len(t.Nodes)),
+		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
+		RunShardIDs:    slices.Clone(t.RunShardIDs),
+		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
+		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
 		n.RetiredBootIDs = slices.Clone(n.RetiredBootIDs)
-		n.Protocols = maps.Clone(n.Protocols)
 		c.Nodes[id] = n
 	}
 	for id, s := range t.Shards {
@@ -488,7 +461,6 @@ func (t *Table) Node(id string) (NodeRow, bool) {
 		return NodeRow{}, false
 	}
 	n.RetiredBootIDs = slices.Clone(n.RetiredBootIDs)
-	n.Protocols = maps.Clone(n.Protocols)
 	return n, true
 }
 
@@ -547,7 +519,6 @@ func (t *Table) LiveNodes() []NodeRow {
 			continue
 		}
 		n.RetiredBootIDs = slices.Clone(n.RetiredBootIDs)
-		n.Protocols = maps.Clone(n.Protocols)
 		out = append(out, n)
 	}
 	slices.SortFunc(out, func(a, b NodeRow) int {
@@ -602,18 +573,10 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applyTransferPrimary(cmd)
 	case CmdShrinkInSync:
 		err = next.applyShrinkInSync(cmd)
-	case CmdBeginExpand, CmdAbortExpand:
-		// a voter that runs a binary older than table protocol 2 refuses these
-		// commands as unknown.  a v1 table refuses them too, so all voters
-		// keep the same table.
-		if next.effectiveProtocolVersion() < 2 {
-			return nil, fmt.Errorf("%w: unknown command type %q at table protocol version %d", ErrInvalidCommand, cmd.Type, next.effectiveProtocolVersion())
-		}
-		if cmd.Type == CmdBeginExpand {
-			err = next.applyBeginExpand(cmd)
-		} else {
-			err = next.applyAbortExpand(cmd)
-		}
+	case CmdBeginExpand:
+		err = next.applyBeginExpand(cmd)
+	case CmdAbortExpand:
+		err = next.applyAbortExpand(cmd)
 	case CmdExpandInSync:
 		err = next.applyExpandInSync(cmd)
 	case CmdAddReplica:
@@ -624,8 +587,6 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applySetNodeDegraded(cmd)
 	case CmdRemoveNode:
 		err = next.applyRemoveNode(cmd)
-	case CmdSetProtocol:
-		err = next.applySetProtocol(cmd)
 	default:
 		return nil, fmt.Errorf("%w: unknown command type %q", ErrInvalidCommand, cmd.Type)
 	}
@@ -678,13 +639,6 @@ func (t *Table) applyInit(cmd Command) error {
 	if cmd.MaxDriftMS < 0 {
 		return fmt.Errorf("%w: MaxDriftMS must be >= 0, got %d", ErrInvalidCommand, cmd.MaxDriftMS)
 	}
-	// version 0 means v1 rules.  a binary older than table protocol 2 writes
-	// CmdInit with no version, and a replay of its Raft log must give the
-	// table that the binary has.
-	protoVer := cmd.ProtocolVersion
-	if protoVer > CurrentTableProtocolVersion {
-		return fmt.Errorf("%w: unsupported table protocol version %d (max %d)", ErrInvalidCommand, protoVer, CurrentTableProtocolVersion)
-	}
 
 	if len(cmd.Nodes) > 0 {
 		seen := make(map[string]bool, len(cmd.Nodes))
@@ -700,7 +654,6 @@ func (t *Table) applyInit(cmd Command) error {
 				n.Weight = DefaultNodeWeight
 			}
 			n.RetiredBootIDs = slices.Clone(n.RetiredBootIDs)
-			n.Protocols = maps.Clone(n.Protocols)
 			t.Nodes[n.ID] = n
 		}
 	}
@@ -710,7 +663,6 @@ func (t *Table) applyInit(cmd Command) error {
 		return fmt.Errorf("%w: need at least %d eligible nodes for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(eligible))
 	}
 
-	t.ProtocolVersion = protoVer
 	t.RF = rf
 	if cmd.LeaseTTLMS > 0 {
 		t.LeaseTTLMS = cmd.LeaseTTLMS
@@ -902,11 +854,6 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		}
 	}
 
-	protocols := maps.Clone(cmd.Node.Protocols)
-	if protocols == nil && exists {
-		protocols = maps.Clone(old.Protocols)
-	}
-
 	addr := cmd.Node.Addr
 	if addr == "" && exists {
 		addr = old.Addr
@@ -957,7 +904,6 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		Drain:          old.Drain,
 		Removed:        false,
 		Weight:         weight,
-		Protocols:      protocols,
 	}
 
 	if rebooted {
@@ -1294,6 +1240,18 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 			return fmt.Errorf("%w: candidate %q term %d < shard %d min committed term %d",
 				ErrStaleCandidateTerm, cmd.NodeID, cmd.CandidateTerm, cmd.ShardID, shard.MinCommittedTerm)
 		}
+		// CandidateTerm comes from the candidate's report.  no replica writes a
+		// WAL record above the term in this shard row.
+		if cmd.CandidateTerm > shard.Term {
+			return fmt.Errorf("%w: candidate %q term %d > shard %d term %d",
+				ErrInvalidCommand, cmd.NodeID, cmd.CandidateTerm, cmd.ShardID, shard.Term)
+		}
+		// the boot ID ties the election to the process that sent the report.
+		// without it, a node that restarted after its report is elected on the
+		// report of its old process.
+		if cmd.CandidateBootID == "" || cmd.CandidateBootID != node.BootID {
+			return fmt.Errorf("%w: candidate %q boot ID %q != current %q", ErrInvalidCommand, cmd.NodeID, cmd.CandidateBootID, node.BootID)
+		}
 
 		preBarrierEligible := shard.MinCommittedTerm < shard.Term && slices.Contains(shard.PreBarrierInSync, cmd.NodeID)
 		if !slices.Contains(shard.InSync, cmd.NodeID) {
@@ -1623,7 +1581,7 @@ func (t *Table) applyExpandInSync(cmd Command) error {
 	if slices.Contains(shard.InSync, cmd.NodeID) {
 		return fmt.Errorf("%w: node %q is already in sync on shard %d", ErrAlreadyExists, cmd.NodeID, cmd.ShardID)
 	}
-	if t.effectiveProtocolVersion() >= 2 && !slices.Contains(shard.Expanding, cmd.NodeID) {
+	if !slices.Contains(shard.Expanding, cmd.NodeID) {
 		return fmt.Errorf("%w: node %q is not in expanding set of shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 	}
 	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
@@ -1712,49 +1670,6 @@ func (t *Table) applyRemoveNode(cmd Command) error {
 		}
 	}
 	node.Removed = true
-	t.Nodes[cmd.NodeID] = node
-	return nil
-}
-
-func (t *Table) applySetProtocol(cmd Command) error {
-	if cmd.NodeID == "" {
-		if cmd.ProtocolKey != "" && cmd.ProtocolKey != protocolKeyTable {
-			return fmt.Errorf("%w: cluster-wide protocol update requires empty or \"table\" protocol key, got %q", ErrInvalidCommand, cmd.ProtocolKey)
-		}
-		if cmd.ProtocolVersion == 0 || cmd.ProtocolVersion > CurrentTableProtocolVersion {
-			return fmt.Errorf("%w: unsupported table protocol version %d (supported 1..%d)", ErrInvalidCommand, cmd.ProtocolVersion, CurrentTableProtocolVersion)
-		}
-		cur := t.effectiveProtocolVersion()
-		if cmd.ProtocolVersion < cur {
-			return fmt.Errorf("%w: cannot downgrade table protocol version from %d to %d", ErrInvalidCommand, cur, cmd.ProtocolVersion)
-		}
-		// a voter row with no "table" entry is a binary older than table
-		// protocol 2.  that binary refuses every cluster-wide CmdSetProtocol,
-		// so its table would stay at the old version.
-		for _, n := range t.Nodes {
-			if n.Removed || !n.Voter {
-				continue
-			}
-			if v := n.Protocols[protocolKeyTable]; v == 0 || v < cmd.ProtocolVersion {
-				return fmt.Errorf("%w: voter %q advertises table protocol %d < %d", ErrInvalidCommand, n.ID, v, cmd.ProtocolVersion)
-			}
-		}
-		t.ProtocolVersion = cmd.ProtocolVersion
-		return nil
-	}
-	node, ok := t.Nodes[cmd.NodeID]
-	if !ok {
-		return fmt.Errorf("%w: node %q", ErrNodeNotFound, cmd.NodeID)
-	}
-	if cmd.ProtocolKey == "" {
-		return fmt.Errorf("%w: protocol key is required", ErrInvalidCommand)
-	}
-	protocols := maps.Clone(node.Protocols)
-	if protocols == nil {
-		protocols = map[string]uint32{}
-	}
-	protocols[cmd.ProtocolKey] = cmd.ProtocolVersion
-	node.Protocols = protocols
 	t.Nodes[cmd.NodeID] = node
 	return nil
 }

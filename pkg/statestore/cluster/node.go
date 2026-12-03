@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,7 +58,6 @@ type NodeConfig struct {
 	LZ4WAL             bool
 	DisableLZ4WAL      bool
 	WireLZ4Threshold   int
-	CommitLevel        CommitLevel
 	ReportInterval     time.Duration
 
 	EngineOpts   []engine.Option
@@ -81,9 +79,6 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.BootID == "" && c.NodeID != "" {
 		c.BootID = fmt.Sprintf("%s-boot-%d-%d", c.NodeID, c.Clock.NowMS(), bootIDSeq.Add(1))
-	}
-	if c.CommitLevel == 0 {
-		c.CommitLevel = CommitLevelAll
 	}
 	if c.ReportInterval <= 0 {
 		c.ReportInterval = defaultNodeReportInterval
@@ -157,13 +152,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.RF != 0 && cfg.RF != 2 && cfg.RF != 3 {
 		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
-	}
-	switch cfg.CommitLevel {
-	case 0, CommitLevelAll:
-	case CommitLevelPrimary, CommitLevelTwo:
-		return nil, fmt.Errorf("%w: CommitLevel %d is unsupported; use CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
-	default:
-		return nil, fmt.Errorf("%w: unsupported CommitLevel %d; use CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
 	}
 	cfg = cfg.withDefaults()
 
@@ -433,21 +421,6 @@ func (n *Node) forwardLeaderTimeoutShrink(
 	for i := 0; i < len(candidates); i++ {
 		addr := candidates[i]
 		respID, respBytes, err := n.transport.Call(ctx, addr, MsgLeaderTimeoutShrinkReq, reqBytes)
-		if err != nil && strings.Contains(err.Error(), ErrInvalidMessage.Error()) {
-			// a node on a binary older than table protocol 2 does not know
-			// MsgLeaderTimeoutShrinkReq.  that binary takes a timeout shrink
-			// as a CmdShrinkInSync proposal from the primary.
-			_, err = n.proposeForward(ctx, Command{
-				Type:           CmdShrinkInSync,
-				ShardID:        shardID,
-				ExpectedEpoch:  expectedEpoch,
-				ExpectedTerm:   expectedTerm,
-				ProposerNodeID: proposerNodeID,
-				ProposerBootID: proposerBootID,
-				NodeID:         followerID,
-			})
-			return err
-		}
 		if err != nil {
 			lastErr = err
 			continue
@@ -511,16 +484,12 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 			if existing.Addr == n.cfg.Addr &&
 				existing.BootID == n.cfg.BootID &&
 				existing.AZ == n.cfg.AZ &&
-				(!n.cfg.Voter || existing.Voter) &&
-				existing.Protocols[protocolKeyTable] == CurrentTableProtocolVersion {
+				(!n.cfg.Voter || existing.Voter) {
 				n.registered.Store(true)
 				return true
 			}
 		}
 	}
-	// the "table" entry is the highest table protocol that this binary
-	// applies.  CmdSetProtocol reads it on every voter row, and a primary
-	// reads it before it puts LeaderCommittedLSN in a catchup batch.
 	cmd := Command{
 		Type: CmdRegisterNode,
 		Node: NodeRow{
@@ -529,9 +498,6 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 			AZ:     n.cfg.AZ,
 			BootID: n.cfg.BootID,
 			Voter:  n.cfg.Voter,
-			Protocols: map[string]uint32{
-				protocolKeyTable: CurrentTableProtocolVersion,
-			},
 		},
 	}
 	if _, err := n.proposeForward(ctx, cmd); err != nil {
@@ -1003,10 +969,10 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 			}
 		}
 
-		// When this node is deposed, flagged as needing catchup, or a follower
-		// not yet in InSync, trigger background deposition recovery / catchup
-		// from the current primary so it converges and rejoins the ISR.
-		if sr.Primary != "" && sr.Primary != n.cfg.NodeID && (ms.replica.Mode() == ModeDeposed || ms.replica.NeedsCatchup() || !slices.Contains(sr.InSync, n.cfg.NodeID)) {
+		// a follower that needs catchup or is not in InSync starts a background
+		// catchup from the current primary.  without it the follower never
+		// rejoins InSync.
+		if sr.Primary != "" && sr.Primary != n.cfg.NodeID && (ms.replica.NeedsCatchup() || !slices.Contains(sr.InSync, n.cfg.NodeID)) {
 			n.maybeStartCatchup(ms, sr)
 		}
 	}
@@ -1077,7 +1043,6 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			default:
 			}
 		},
-		CommitLevel:             n.cfg.CommitLevel,
 		AckTimeout:              n.cfg.AckTimeout,
 		SlowFollowerThresholdUS: n.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:    n.cfg.SlowFollowerDuration,
@@ -1270,7 +1235,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 	// waits for BeginExpand.
 	inQuorum := slices.Contains(row.InSync, n.cfg.NodeID) || slices.Contains(row.Expanding, n.cfg.NodeID)
 	caughtUp := ms.catchupDoneTerm == row.Term && (inQuorum || ms.catchupDoneEpoch == row.Epoch)
-	if ms.catchingUp || (caughtUp && ms.replica.Mode() != ModeDeposed && !ms.replica.NeedsCatchup()) {
+	if ms.catchingUp || (caughtUp && !ms.replica.NeedsCatchup()) {
 		ms.catchupMu.Unlock()
 		n.mu.Unlock()
 		return
@@ -1304,9 +1269,8 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				return
 			}
 			sr, ok := tbl.Shard(ms.shardID)
-			deposed := ms.replica.Mode() == ModeDeposed
 			needsCatchup := ms.replica.NeedsCatchup()
-			if !ok || !slices.Contains(sr.Replicas, n.cfg.NodeID) || sr.Primary == n.cfg.NodeID || (!deposed && !needsCatchup && slices.Contains(sr.InSync, n.cfg.NodeID)) {
+			if !ok || !slices.Contains(sr.Replicas, n.cfg.NodeID) || sr.Primary == n.cfg.NodeID || (!needsCatchup && slices.Contains(sr.InSync, n.cfg.NodeID)) {
 				return
 			}
 			if sr.Primary == "" {
@@ -1317,22 +1281,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			}
 
 			primaryAddr := n.resolveNodeAddr(tbl, sr.Primary)
-			var err error
-			if deposed {
-				err = ms.replica.RecoverFromDeposition(catchupCtx, primaryAddr, ms.catchupFS)
-				if err == nil {
-					if curTbl := n.currentTable(); curTbl != nil {
-						if curSR, ok := curTbl.Shard(ms.shardID); ok {
-							sr = curSR
-						}
-					}
-					if !slices.Contains(sr.InSync, n.cfg.NodeID) {
-						err = ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
-					}
-				}
-			} else {
-				err = ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
-			}
+			err := ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
 			if err == nil {
 				ms.catchupMu.Lock()
 				ms.catchupDoneEpoch = sr.Epoch
@@ -1381,6 +1330,12 @@ func (n *Node) Close() error {
 		ms.catchupMu.Unlock()
 	}
 	n.bgWG.Wait()
+
+	// a ReconcileTable call from outside the background goroutines can still
+	// mount or unmount a shard with the node WAL.  it must finish before the
+	// shards and the WAL close.
+	n.reconcileMu.Lock()
+	defer n.reconcileMu.Unlock()
 
 	var firstErr error
 	for _, ms := range replicas {
@@ -1462,20 +1417,6 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 		return 0, nil, fmt.Errorf("%w: replication payload too short (%d bytes)", ErrInvalidMessage, len(payload))
 	}
 	shardID := binary.LittleEndian.Uint32(payload[0:4])
-	if msgID == MsgTransferPrepareReq {
-		// a controller on a binary older than table protocol 2 sends this
-		// request.  the refusal makes that controller give up the transfer
-		// and propose nothing, and the primary keeps serving.
-		req, err := DecodeTransferPrepareReq(payload)
-		if err != nil {
-			return 0, nil, err
-		}
-		return MsgTransferPrepareResp, EncodeTransferPrepareResp(TransferPrepareRespMsg{
-			ShardID: req.ShardID,
-			OK:      false,
-			ErrMsg:  "cluster: transfer prepare is not supported by this node",
-		}), nil
-	}
 	rep := n.Replica(shardID)
 	if rep != nil {
 		if msgID == MsgTransferPrimaryReq {
@@ -1768,7 +1709,10 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeBoolResp(false, err), nil
 		}
 		ok, err := ms.eng.Exists(ctx, req.ID)
-		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		if err = recheckRead(ms, err); err != nil {
+			ok = false
+		}
+		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgLoadMetadata:
 		req, err := DecodeLoadMetadataReq(payload)
@@ -2193,8 +2137,10 @@ func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookup
 			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
 		}
 		runID, status, err := ms.idem.LookupContext(ctx, req.AccountID, req.IdemKey)
+		if err = recheckRead(ms, err); err != nil {
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
+		}
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{
-			Err:    EncodeWireError(n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))),
 			RunID:  runID,
 			Status: status,
 		}), nil
@@ -2725,7 +2671,7 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 	}
 	if reports := n.coord.LatestReports(); reports != nil {
 		if rep, hasRep := reports[toNodeID]; hasRep {
-			if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
+			if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
 				return fmt.Errorf("%w: target %q is not eligible for transfer (role=%q needs_catchup=%v)", ErrInvalidCommand, toNodeID, sr.Role, sr.NeedsCatchup)
 			}
 		}
@@ -2856,7 +2802,7 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 		if shard.Primary == fromNodeID {
 			if reports := n.coord.LatestReports(); reports != nil {
 				if rep, hasRep := reports[toNodeID]; hasRep {
-					if sr, hasSR := rep.Report.Shards[shardID]; hasSR && sr.Epoch < shard.Epoch && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
+					if sr, hasSR := rep.Report.Shards[shardID]; hasSR && sr.Epoch < shard.Epoch && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
 						if sleepErr := sleepClock(ctx, n.clock, 15*time.Millisecond); sleepErr != nil {
 							return sleepErr
 						}

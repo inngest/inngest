@@ -37,7 +37,9 @@ CONSTANTS MaxTerm, MaxVer, MaxOp, MaxQ, Trace,
   BugG11,       \* a caller that stops waiting drops the work in its reply
   BugL,         \* OnReportAckTagged sets open off the loop
   BugUnfence,   \* HandleRPC calls UnfenceFollower off the loop
-  BugStop       \* a second Replica.Stop caller returns before catchup ends
+  BugStop,      \* a second Replica.Stop caller returns before catchup ends
+  BugBatchPlanned, \* HandleRPC applies a later-term batch during a planned transfer
+  BugBatchSnap    \* HandleRPC applies a batch on an older snapshot than its gate
 
 VARIABLES
   s,        \* the fields of Replica that only eventLoop writes
@@ -49,28 +51,33 @@ VARIABLES
   drain,    \* finishTaskLocked runs drainPendingTasksLocked as the next loop step
   tasks,    \* the task goroutines that run
   cg,       \* the runCatchup goroutine
-  rpc,      \* a HandleRPC MsgReplBatch call that read mode follower
+  rpc,      \* a HandleRPC MsgReplBatch call.  "apply" holds batchGate in read mode
   ackc,     \* an OnReportAckTagged call
   stops,    \* the two Replica.Stop callers
   tbl,      \* the table log in Raft order.  tbl[v] is the shard row of version v
   stopDue,  \* an ApplyTable caller must call Replica.Stop
-  badDrop   \* a queued table was dropped by a table that is not newer
+  badDrop,  \* a queued table was dropped by a table that is not newer
+  batch     \* the latest term of a batch that the store took since the last transfer began
 
 vars == <<s, open, lease, fence, rep, q, drain, tasks, cg, rpc, ackc, stops,
-          tbl, stopDue, badDrop>>
+          tbl, stopDue, badDrop, batch>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 Row(t, p) == [t |-> t, p |-> p]
 Last == tbl[Len(tbl)]
 Ev(ty, x, v, ab) == [ty |-> ty, x |-> x, v |-> v, ab |-> ab]
 Busy(st) == st.mode = "primary" \/ st.prom \/ st.planned
+\* a row of kind "stale" names this node with the BootID of an older boot.
+IsMe(r) == r.p \in {"me", "stale"}
 
 \* the fields of s.  mode is r.mode, prom is r.promoting, planned is
 \* r.plannedTransfer, term is r.term and tver is r.table.Version.  act is
 \* r.activeOpID and slot is r.taskOpID (0 when taskRunning is false).  pend is
 \* the version of r.pendingApplyTable, ptrunc is r.pendingTruncate != nil, cat
 \* is r.followerCatchupDone != nil and deposing is r.deposeWaitCh != nil.
-\* removed records that a table removed the replica.
+\* retry is r.promoteConfirmRetry.  fl counts the times that the loop set
+\* minLeaseReqStartMono, so a report sent before the last of these renews
+\* nothing.  removed records that a table removed the replica.
 InitWith(log) ==
   /\ s = [mode |-> "init",
           prom |-> FALSE,
@@ -83,12 +90,15 @@ InitWith(log) ==
           ptrunc |-> FALSE,
           cat |-> FALSE,
           deposing |-> FALSE,
+          retry |-> FALSE,
+          fl |-> 0,
           removed |-> FALSE]
   /\ open = FALSE /\ lease = FALSE /\ fence = "F" /\ rep = "none"
   /\ q = <<>> /\ drain = FALSE /\ tasks = {} /\ cg = [pc |-> "idle", op |-> 0]
   /\ rpc = "idle" /\ ackc = "idle" /\ stops = <<"idle", "idle">>
-  /\ tbl = log /\ stopDue = FALSE /\ badDrop = FALSE
-Init == InitWith(<<Row(1, "me")>>)
+  /\ tbl = log /\ stopDue = FALSE /\ badDrop = FALSE /\ batch = 0
+\* the first table names this node, or names an older boot of it.
+Init == \E p \in {"me", "stale"} : InitWith(<<Row(1, p)>>)
 
 \* the state that one step reads and writes, without q and tbl.
 W == [s |-> s,
@@ -103,13 +113,15 @@ W == [s |-> s,
       ackc |-> ackc,
       stops |-> stops,
       stopDue |-> stopDue,
-      badDrop |-> badDrop]
+      badDrop |-> badDrop,
+      batch |-> batch]
 
 Do(w, q2, t2) ==
   /\ s' = w.s /\ open' = w.open /\ lease' = w.lease /\ fence' = w.fence
   /\ rep' = w.rep /\ drain' = w.drain /\ tasks' = w.tasks /\ cg' = w.cg
   /\ rpc' = w.rpc /\ ackc' = w.ackc /\ stops' = w.stops
-  /\ stopDue' = w.stopDue /\ badDrop' = w.badDrop /\ q' = q2 /\ tbl' = t2
+  /\ stopDue' = w.stopDue /\ badDrop' = w.badDrop /\ batch' = w.batch
+  /\ q' = q2 /\ tbl' = t2
 
 \* postEvent blocks while evCh is full and fails after the loop has stopped.
 Room == Trace \/ s.mode = "stopped" \/ Len(q) < MaxQ
@@ -133,7 +145,7 @@ Finish(w, op) ==
 \* task runs.
 Depose(w, t, toFollower, ab) ==
   [Give(w, ab) EXCEPT !.open = FALSE, !.lease = FALSE, !.fence = "F",
-     !.s.act = @ + 1, !.s.prom = FALSE, !.s.planned = FALSE,
+     !.s.act = @ + 1, !.s.prom = FALSE, !.s.planned = FALSE, !.s.retry = FALSE,
      !.s.term = IF toFollower THEN Max(@, t) ELSE @,
      !.s.mode = IF toFollower THEN "follower" ELSE "init",
      !.s.deposing = @ \/ (~BugV7 /\ w.s.slot # 0)]
@@ -142,7 +154,7 @@ Depose(w, t, toFollower, ab) ==
 StartPromotion(w, t) ==
   LET op == w.s.act + 1 IN
   [w EXCEPT !.s.act = op, !.s.slot = op, !.s.mode = "init", !.s.prom = TRUE,
-     !.s.planned = FALSE, !.s.term = Max(@, t), !.s.cat = FALSE, !.open = FALSE,
+     !.s.retry = FALSE, !.s.planned = FALSE, !.s.term = Max(@, t), !.s.cat = FALSE, !.open = FALSE,
      !.rep = IF @ = "loop" THEN "none" ELSE @,
      !.tasks = @ \cup {[k |-> "promote", op |-> op, t |-> t,
                         pc |-> IF w.s.cat THEN "wait" ELSE "fence"]}]
@@ -153,20 +165,22 @@ ApplyNext(w, v, ab) ==
       drop == [w EXCEPT !.s.pend = 0, !.badDrop = @ \/ st.pend > v]
   IN CASE v < st.tver \/ (~BugOrder /\ v < st.pend) -> w
        [] r.p = "gone" ->
-            [drop EXCEPT !.s.ptrunc = FALSE, !.s.removed = TRUE,
+            [drop EXCEPT !.s.ptrunc = FALSE, !.s.removed = TRUE, !.s.act = @ + 1,
+                         !.open = FALSE, !.lease = FALSE, !.fence = "F",
                          !.stopDue = @ \/ ~(BugG11 /\ ab)]
        [] r.t < st.term -> w
-       [] r.p = "me" /\ st.prom /\ r.t = st.term -> [w EXCEPT !.s.tver = v]
-       [] r.p = "me" /\ st.mode = "primary" /\ r.t = st.term /\ ~st.planned ->
+       [] IsMe(r) /\ st.prom /\ r.t = st.term /\ ~st.retry -> [w EXCEPT !.s.tver = v]
+       [] r.p = "stale" /\ st.mode # "primary" -> [w EXCEPT !.s.tver = v, !.open = FALSE]
+       [] IsMe(r) /\ st.mode = "primary" /\ r.t = st.term /\ ~st.planned ->
             [w EXCEPT !.s.tver = v]
-       [] r.p = "me" /\ st.planned /\ r.t = st.term ->
+       [] IsMe(r) /\ st.planned /\ r.t = st.term ->
             [w EXCEPT !.s.tver = v, !.open = FALSE]
-       [] r.p = "me" /\ st.slot # 0 ->
+       [] IsMe(r) /\ st.slot # 0 ->
             [w EXCEPT !.s.act = @ + 1, !.s.ptrunc = FALSE, !.s.pend = Max(@, v),
                       !.open = IF Busy(st) THEN FALSE ELSE @,
                       !.lease = IF Busy(st) THEN FALSE ELSE @]
-       [] r.p = "me" -> StartPromotion([w EXCEPT !.s.tver = v], r.t)
-       [] Busy(st) -> Depose([drop EXCEPT !.s.tver = v], r.t, TRUE, ab)
+       [] IsMe(r) -> StartPromotion([w EXCEPT !.s.tver = v], r.t)
+       [] Busy(st) -> Depose([drop EXCEPT !.s.tver = v, !.s.fl = @ + 1], r.t, TRUE, ab)
        [] OTHER ->
             LET m == IF st.mode = "init" THEN "follower" ELSE st.mode
                 unfence == m = "follower" /\ w.fence = "F" /\ (BugV7 \/ st.slot = 0)
@@ -181,9 +195,12 @@ RevokeNext(w, v) ==
       pt == tbl[Max(st.pend, 1)].t
       dropP == /\ st.pend # 0
                /\ IF old THEN r.p # "me" \/ r.t > pt \/ (BugM2 /\ r.t = pt) ELSE v > st.pend
+      \* a newer table that still elects this node takes the place of the queued table.
+      repl == ~old /\ dropP /\ r.p = "me"
       w1 == [w EXCEPT !.open = FALSE, !.lease = FALSE,
-                      !.s.pend = IF dropP THEN 0 ELSE @,
-                      !.badDrop = @ \/ (dropP /\ v <= st.pend)]
+                      !.s.fl = IF Busy(st) /\ r.p # "me" THEN @ + 1 ELSE @,
+                      !.s.pend = IF repl THEN v ELSE IF dropP THEN 0 ELSE @,
+                      !.badDrop = @ \/ (dropP /\ ~repl /\ v <= st.pend)]
   IN IF ~old /\ (v < st.tver \/ v < st.pend) THEN w
      ELSE IF r.p = "me" /\ r.t <= st.term THEN w
      ELSE IF Busy(st) THEN Depose(w1, r.t, r.p = "other", FALSE) ELSE w1
@@ -193,12 +210,12 @@ HigherNext(w, t, ab) ==
   LET st == w.s
       dropP == t > st.term /\ st.pend # 0 /\ t > tbl[Max(st.pend, 1)].t
       w1 == [w EXCEPT !.s.pend = IF dropP THEN 0 ELSE @]
-  IN IF t > st.term /\ Busy(st) THEN Depose(w1, t, TRUE, ab) ELSE w1
+  IN IF t > st.term /\ Busy(st) THEN Depose([w1 EXCEPT !.s.fl = @ + 1], t, TRUE, ab) ELSE w1
 
-\* Replica.handleReportAck.
-AckNext(w, t) ==
+\* Replica.handleReportAck.  fl0 is the value of fl when the report was sent.
+AckNext(w, t, fl0) ==
   LET st == w.s
-      w1 == CASE st.planned \/ t # st.term -> w
+      w1 == CASE st.planned \/ t # st.term \/ fl0 < st.fl -> w
               [] st.mode = "primary" ->
                    [w EXCEPT !.lease = TRUE, !.open = @ \/ w.fence # "F"]
               [] st.mode = "init" /\ st.prom -> [w EXCEPT !.lease = TRUE]
@@ -209,7 +226,7 @@ AckNext(w, t) ==
 TransferNext(w) ==
   LET st == w.s  op == st.act + 1 IN
   IF st.mode # "primary" \/ st.planned \/ st.slot # 0 THEN w
-  ELSE [w EXCEPT !.s.planned = TRUE, !.open = FALSE, !.s.act = op, !.s.slot = op,
+  ELSE [w EXCEPT !.s.planned = TRUE, !.open = FALSE, !.s.act = op, !.s.slot = op, !.batch = 0,
          !.tasks = @ \cup {[k |-> "transfer", op |-> op, t |-> st.term, pc |-> "flush"]}]
 
 \* Replica.handleTruncateApplied.  it starts runTruncateTask.
@@ -231,7 +248,7 @@ UnfenceNext(w) ==
 \* Replica.handleStop.  the loop returns after this event.
 StopNext(w, i) ==
   [Give(w, FALSE) EXCEPT !.open = FALSE, !.lease = FALSE, !.s.mode = "stopped",
-     !.s.prom = FALSE, !.s.planned = FALSE, !.s.slot = 0, !.s.act = @ + 1,
+     !.s.prom = FALSE, !.s.planned = FALSE, !.s.retry = FALSE, !.s.slot = 0, !.s.act = @ + 1,
      !.s.pend = 0, !.s.ptrunc = FALSE, !.s.cat = FALSE, !.s.deposing = FALSE,
      !.stops[i] = "waitres"]
 
@@ -271,10 +288,14 @@ PRNext(w, op, t) ==
   THEN [w EXCEPT !.rep = "loop", !.tasks = SetPC(@, op, "write")]
   ELSE [w EXCEPT !.tasks = SetPC(@, op, "fail")]
 
+\* Replica.handlePromoteHandoff.  v = 1 is a confirm that the task retries.
+HONext(w, op, v) ==
+  IF op = w.s.act /\ w.s.prom /\ v = 1 THEN [w EXCEPT !.s.retry = TRUE] ELSE w
+
 \* Replica.handleAdoptCommittedTable.  no step of this spec posts it, because
 \* evApplyTable of the same table does the same.  traces use it.
 AdoptNext(w, v) ==
-  IF w.s.mode = "primary" /\ tbl[v] = Row(w.s.term, "me") /\ v > w.s.tver
+  IF w.s.mode = "primary" /\ IsMe(tbl[v]) /\ tbl[v].t = w.s.term /\ v > w.s.tver
   THEN [w EXCEPT !.s.tver = v] ELSE w
 
 \* Replica.handlePromoteComplete.  the loop installs the replication hook and
@@ -282,7 +303,7 @@ AdoptNext(w, v) ==
 PCNext(w, op, t) ==
   LET st == w.s IN
   IF (op = st.act \/ BugC1) /\ st.mode = "init" /\ st.prom /\ st.term = t
-  THEN Finish([w EXCEPT !.s.mode = "primary", !.s.prom = FALSE, !.fence = "U",
+  THEN Finish([w EXCEPT !.s.mode = "primary", !.s.prom = FALSE, !.s.retry = FALSE, !.fence = "U",
                  !.rep = "loop", !.open = w.lease,
                  !.tasks = {x \in @ : x.op # op}], op)
   ELSE [w EXCEPT !.tasks = SetPC(@, op, "fail")]
@@ -290,7 +311,8 @@ PCNext(w, op, t) ==
 \* Replica.handlePromoteFailed.
 PFNext(w, op) ==
   IF op # w.s.act THEN Finish(w, op)
-  ELSE Finish([w EXCEPT !.s.prom = FALSE, !.rep = IF @ = "loop" THEN "none" ELSE @], op)
+  ELSE Finish([w EXCEPT !.s.prom = FALSE, !.s.retry = FALSE,
+                 !.rep = IF @ = "loop" THEN "none" ELSE @], op)
 
 \* Replica.handleTransferPreFenceAbort.
 PANext(w, op, t) ==
@@ -298,18 +320,18 @@ PANext(w, op, t) ==
   IF op # st.act \/ st.mode # "primary" \/ st.term # t \/ ~st.planned THEN Finish(w, op)
   ELSE Finish([w EXCEPT !.s.planned = FALSE, !.open = w.fence # "F" /\ w.lease], op)
 
-\* Replica.handleTransferEnterFollower.
+\* Replica.handleTransferEnterFollower.  the loop detaches the replication hook.
 EFNext(w, op, t) ==
   LET st == w.s IN
   IF op = st.act /\ st.mode = "primary" /\ st.term = t /\ st.planned
-  THEN [Give(w, FALSE) EXCEPT !.open = FALSE, !.lease = FALSE, !.s.mode = "follower",
-          !.tasks = SetPC(@, op, "detach")]
+  THEN [Give(w, FALSE) EXCEPT !.open = FALSE, !.lease = FALSE, !.s.fl = @ + 1, !.s.mode = "follower",
+          !.tasks = SetPC(@, op, "propose")]
   ELSE [w EXCEPT !.tasks = SetPC(@, op, "done")]
 
 \* Replica.handleTransferCommitted.
 TCNext(w, op, v) ==
   LET st == w.s  r == tbl[v] IN
-  Finish(IF op = st.act /\ v \in 1..Len(tbl) /\ r.t > st.term /\ r.p # "me"
+  Finish(IF op = st.act /\ v \in 1..Len(tbl) /\ r.t > st.term /\ ~IsMe(r)
          THEN [w EXCEPT !.s.tver = Max(@, v), !.s.term = r.t, !.s.planned = FALSE,
                  !.s.mode = "follower", !.fence = IF @ = "F" THEN "R" ELSE @]
          ELSE w, op)
@@ -319,8 +341,9 @@ TCNext(w, op, v) ==
 \* v of the log, or the last row when v = 0.
 TRNext(w, op, v) ==
   LET st == w.s  nop == st.act + 1  u == IF v = 0 THEN Len(tbl) ELSE v IN
-  IF op = st.act /\ st.planned /\ tbl[u] = Row(st.term, "me")
-  THEN [w EXCEPT !.s.planned = FALSE, !.open = FALSE, !.lease = FALSE,
+  IF op = st.act /\ st.planned /\ IsMe(tbl[u]) /\ tbl[u].t = st.term
+  THEN [w EXCEPT !.s.planned = FALSE, !.open = FALSE, !.lease = FALSE, !.s.fl = @ + 1,
+         !.s.retry = FALSE,
          !.s.act = nop, !.s.slot = nop, !.s.tver = Max(@, u), !.s.mode = "init",
          !.s.prom = TRUE,
          !.tasks = {IF x.op = op THEN [k |-> "promote", op |-> nop, t |-> st.term, pc |-> "fence"]
@@ -339,7 +362,7 @@ Handle(w, e) ==
   CASE e.ty = "evApplyTable" -> ApplyNext(w, e.x, e.ab)
     [] e.ty = "evRevokeIfDeposed" -> RevokeNext(w, e.x)
     [] e.ty = "evHigherTermDepose" -> HigherNext(w, e.x, e.ab)
-    [] e.ty = "evReportAck" -> AckNext(w, e.x)
+    [] e.ty = "evReportAck" -> AckNext(w, e.x, e.v)
     [] e.ty = "evTransferPrimary" -> TransferNext(w)
     [] e.ty = "evTruncateApplied" -> TruncNext(w)
     [] e.ty = "evDeposeStepDown" -> UnfenceNext(w)
@@ -349,9 +372,10 @@ Handle(w, e) ==
     [] e.ty = "evCatchupFinish" -> FinNext(w, e.x, e.v)
     [] e.ty = "evPromoteReplicatorReady" -> PRNext(w, e.x, e.v)
     [] e.ty = "evPromoteComplete" -> PCNext(w, e.x, e.v)
-    \* the fields that evPromoteHandoff and evCatchupSetDoneWait change are
-    \* not in this spec.  no step of this spec posts them.  traces use them.
-    [] e.ty \in {"evPromoteHandoff", "evCatchupSetDoneWait"} -> w
+    [] e.ty = "evPromoteHandoff" -> HONext(w, e.x, e.v)
+    \* the field that evCatchupSetDoneWait changes is not in this spec.  no
+    \* step of this spec posts it.  traces use it.
+    [] e.ty = "evCatchupSetDoneWait" -> w
     [] e.ty = "evAdoptCommittedTable" -> AdoptNext(w, e.x)
     [] e.ty = "evPromoteFailed" -> PFNext(w, e.x)
     [] e.ty = "evTransferPreFenceAbort" -> PANext(w, e.x, e.v)
@@ -386,12 +410,15 @@ PostTo(w, ty, t, v) == Room /\ Do(w, Post(Ev(ty, t.op, v, FALSE)), tbl)
 \* runPromotionTask, setupPromotionReplicator and completePromotion.
 Promote(t) ==
   \/ t.pc = "wait" /\ cg.pc \in {"idle", "begin"} /\ Do(Move(t, "fence"), q, tbl)
-  \/ t.pc = "fence" /\ Do([Move(t, "barrier") EXCEPT !.fence = "F", !.open = FALSE], q, tbl)
+  \* waitBatchesOutside returns before the first store write.
+  \/ t.pc = "fence" /\ rpc # "apply" /\ Do([Move(t, "barrier") EXCEPT !.fence = "F", !.open = FALSE], q, tbl)
   \* AppendTermBarrier, then the new Replicator goes to the loop.
   \/ t.pc = "barrier" /\ PostTo(Move(t, "ready"), "evPromoteReplicatorReady", t, t.t)
+  \* a confirm that failed for a reason that can pass, which the task retries.
+  \/ t.pc = "write" /\ PostTo(Move(t, "retry"), "evPromoteHandoff", t, 1)
   \* FlushPendingReplicated and SetCommittedLSN.
-  \/ t.pc = "write" /\ PostTo(Move(t, "reply"), "evPromoteComplete", t, t.t)
-  \/ t.pc \in {"wait", "fence", "barrier", "write", "fail"} /\ PostTo(Gone(t), "evPromoteFailed", t, t.t)
+  \/ t.pc \in {"write", "retry"} /\ PostTo(Move(t, "reply"), "evPromoteComplete", t, t.t)
+  \/ t.pc \in {"wait", "fence", "barrier", "write", "retry", "fail"} /\ PostTo(Gone(t), "evPromoteFailed", t, t.t)
   \/ t.pc \in {"ready", "reply"} /\ s.mode = "stopped" /\ Do(Gone(t), q, tbl)
 
 \* runTransferTask, restoreAfterTransferAbort and confirmTransferAbort.
@@ -400,7 +427,6 @@ Transfer(t) ==
   \/ t.pc = "flush" /\ PostTo(Gone(t), "evTransferPreFenceAbort", t, t.t)
   \/ t.pc = "fence" /\ Do([Move(t, "enter") EXCEPT !.fence = "F"], q, tbl)
   \/ t.pc = "enter" /\ PostTo(Move(t, "enterwait"), "evTransferEnterFollower", t, t.t)
-  \/ t.pc = "detach" /\ Do(Move(t, "propose"), q, tbl)
   \/ /\ t.pc = "propose" /\ (Trace \/ Last = Row(t.t, "me")) /\ CanGrow(Row(t.t + 1, "other")) /\ Room
      /\ Do(Gone(t), Post(Ev("evTransferCommitted", t.op, Len(tbl) + 1, FALSE)),
            Grow(Row(t.t + 1, "other")))
@@ -429,20 +455,39 @@ Catchup ==
   \/ cg.pc = "begin" /\ BugG11 /\ Do(CG("idle"), q, tbl)
   \/ /\ cg.pc = "begin" /\ ~BugG11 /\ Room
      /\ Do(CG("fin"), Post(Ev("evCatchupFinish", 0, 0, FALSE)), tbl)
-  \/ cg.pc = "run" /\ Room /\ Do(CG("enter"), Post(Ev("evCatchupEnterMode", 0, 0, FALSE)), tbl)
+  \/ cg.pc = "run" /\ rpc # "apply" /\ Room /\ Do(CG("enter"), Post(Ev("evCatchupEnterMode", 0, 0, FALSE)), tbl)
   \/ cg.pc \in {"run", "enter"} /\ Do(CG("abort"), q, tbl)
   \/ cg.pc = "install" /\ Room /\ \E ok \in 0..1 :
        Do(CG("fin"), Post(Ev("evCatchupFinish", 0, ok, FALSE)), tbl)
   \/ cg.pc = "abort" /\ Room /\ Do(CG("fin"), Post(Ev("evCatchupFinish", 0, 0, FALSE)), tbl)
   \/ cg.pc \in {"begin", "run", "enter", "fin", "abort"} /\ s.mode = "stopped" /\ Do(CG("idle"), q, tbl)
 
-\* HandleRPC for MsgReplBatch.  waitDeposedTask waits for deposeWaitCh.  then
-\* it reads the mode from primarySnap, applies the batch and unfences a
-\* follower store.  the truncate request of a batch is in Env, because the
-\* mode that HandleRPC read can be old.
+\* callers of ApplyTable, RevokeIfDeposedBy, ExecuteTransferPrimary,
+\* truncateAppliedSuffix and the higher term check in HandleRPC.  ab is a
+\* caller whose context ends before it reads the reply.
+Send(e) == s.mode # "stopped" /\ Len(q) < MaxQ /\ Do(W, Append(q, e), tbl)
+\* the intended code does the work in a reply also for a caller that left.
+Gives == IF BugG11 THEN BOOLEAN ELSE {FALSE}
+
+\* HandleRPC for a MsgReplBatch of term u from the primary of row v, after
+\* waitDeposedTask.  a replica in a primary role posts evHigherTermDepose for
+\* a later term.  else batchGate in read mode and one snapshot decide if
+\* Follower.HandleBatch applies the batch.  after it, a fenced follower asks
+\* the loop to unfence.  the truncate request of a batch is in Env.
+Gate == s.mode \in {"init", "follower"} /\ ~s.prom /\ ~s.deposing /\ ~s.cat
 Rpc ==
-  \/ /\ rpc = "idle" /\ s.mode = "follower" /\ ~s.planned /\ fence = "F" /\ ~s.deposing
-     /\ Do([W EXCEPT !.rpc = "unfence"], q, tbl)
+  \/ \E v \in 1..Len(tbl), ab \in Gives :
+       /\ rpc = "idle" /\ tbl[v].p = "other" /\ tbl[v].t >= s.term /\ ~s.deposing
+       /\ IF tbl[v].t > s.term /\ (s.mode = "primary" \/ s.prom \/ (s.planned /\ ~BugBatchPlanned))
+          THEN Send(Ev("evHigherTermDepose", tbl[v].t, 0, ab))
+          ELSE /\ Gate
+               /\ Do([W EXCEPT !.rpc = IF BugBatchSnap THEN "checked" ELSE "apply",
+                               !.batch = Max(@, tbl[v].t)], q, tbl)
+  \* the old code applied the batch on the snapshot that it read before the gate.
+  \/ rpc = "checked" /\ Do([W EXCEPT !.rpc = "apply"], q, tbl)
+  \/ /\ rpc = "apply"
+     /\ Do([W EXCEPT !.rpc = IF s.mode = "follower" /\ ~s.planned /\ fence = "F"
+                            THEN "unfence" ELSE "idle"], q, tbl)
   \/ /\ rpc = "unfence" /\ BugUnfence
      /\ Do([W EXCEPT !.rpc = "idle", !.fence = IF @ = "F" THEN "R" ELSE @], q, tbl)
   \/ /\ rpc = "unfence" /\ ~BugUnfence /\ Room
@@ -455,7 +500,7 @@ Ack ==
      /\ \E v \in 1..Len(tbl) :
           /\ tbl[v].p = "me"
           /\ Do([W EXCEPT !.ackc = IF BugL THEN "queued" ELSE "idle"],
-                Append(q, Ev("evReportAck", tbl[v].t, 0, FALSE)), tbl)
+                Append(q, Ev("evReportAck", tbl[v].t, s.fl, FALSE)), tbl)
   \/ /\ ackc = "done"
      /\ Do([W EXCEPT !.ackc = "idle", !.open = IF BugL /\ s.mode = "primary" THEN TRUE ELSE @], q, tbl)
   \/ ackc = "queued" /\ s.mode = "stopped" /\ Do([W EXCEPT !.ackc = "idle"], q, tbl)
@@ -476,19 +521,9 @@ Stop(i) ==
      /\ Do([W EXCEPT !.stops[i] = "done", !.fence = "F"], q, tbl)
   \/ stops[i] = "once" /\ stops[3 - i] = "done" /\ Do([W EXCEPT !.stops[i] = "done"], q, tbl)
 
-\* callers of ApplyTable, RevokeIfDeposedBy, ExecuteTransferPrimary,
-\* truncateAppliedSuffix and the higher term check in HandleRPC.  ab is a
-\* caller whose context ends before it reads the reply.
-Send(e) == s.mode # "stopped" /\ Len(q) < MaxQ /\ Do(W, Append(q, e), tbl)
-\* the intended code does the work in a reply also for a caller that left.
-Gives == IF BugG11 THEN BOOLEAN ELSE {FALSE}
 Env ==
   \/ \E v \in 1..Len(tbl), ab \in Gives : Send(Ev("evApplyTable", v, 0, ab))
   \/ \E v \in 1..Len(tbl) : Send(Ev("evRevokeIfDeposed", v, 0, FALSE))
-  \/ \E v \in 1..Len(tbl), ab \in Gives :
-       /\ s.mode = "primary" \/ s.prom
-       /\ tbl[v].p = "other" /\ tbl[v].t > s.term
-       /\ Send(Ev("evHigherTermDepose", tbl[v].t, 0, ab))
   \/ s.mode = "primary" /\ Send(Ev("evTransferPrimary", 0, 0, FALSE))
   \* Follower.executeTruncationLocked calls truncateAppliedSuffix.
   \/ Send(Ev("evTruncateApplied", 0, 0, FALSE))
@@ -509,14 +544,20 @@ Bounds == s.act <= MaxOp
 \* invariants.
 
 Writing(t) ==
-  \/ t.k = "promote" /\ t.pc \in {"fence", "barrier", "ready", "write"}
+  \/ t.k = "promote" /\ t.pc \in {"fence", "barrier", "ready", "write", "retry"}
   \/ t.k = "truncate" /\ t.pc \in {"fence", "write"}
-  \/ t.k = "transfer" /\ t.pc \in {"fence", "detach"}
+  \/ t.k = "transfer" /\ t.pc = "fence"
 CatchupWriting == cg.pc = "install"
 
-\* at most one goroutine writes the store at a time.
+\* at most one goroutine writes the store at a time.  a follower batch never
+\* writes together with a promotion, a transfer or a catchup.  a truncate task
+\* runs inside the batch that asked for it.  a promotion at its fence step
+\* still waits in waitBatchesOutside.
 SingleWriter ==
-  Cardinality({t \in tasks : Writing(t)}) + (IF CatchupWriting THEN 1 ELSE 0) <= 1
+  /\ Cardinality({t \in tasks : Writing(t)}) + (IF CatchupWriting THEN 1 ELSE 0) <= 1
+  /\ rpc = "apply" =>
+       /\ ~CatchupWriting
+       /\ \A t \in tasks : Writing(t) => t.k = "truncate" \/ (t.k = "promote" /\ t.pc = "fence")
 
 \* after a deposition, follower batches wait and the store stays fenced until
 \* the cancelled promotion task posts its result.  so no follower write comes
@@ -542,14 +583,18 @@ NoLeakOnAbandon ==
   /\ s.removed => stopDue \/ s.mode = "stopped"
   /\ s.cat => cg.pc # "idle"
 
+\* while a transfer of term t runs, the store takes no batch of a later term.
+\* a restore after that batch could append records of term t.
+NoLaterBatchDuringTransfer == \A t \in tasks : t.k = "transfer" => batch <= t.t
+
 \* after Replica.Stop returns, no task runs and catchup writes nothing.
 StopQuiesces ==
   \A i \in 1..2 : stops[i] = "done" => tasks = {} /\ ~CatchupWriting
 
 \* the store that a task fenced stays fenced until the task posts its result.
-FencedPC == [promote |-> {"barrier", "ready", "write"},
+FencedPC == [promote |-> {"barrier", "ready", "write", "retry"},
              truncate |-> {"write"},
-             transfer |-> {"enter", "enterwait", "detach", "propose"}]
+             transfer |-> {"enter", "enterwait", "propose"}]
 TaskFenceStable == \A t \in tasks : t.pc \in FencedPC[t.k] => fence = "F"
 
 \* a result whose opID is not activeOpID changes no mode, open, term or

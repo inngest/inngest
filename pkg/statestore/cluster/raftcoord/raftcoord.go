@@ -399,12 +399,6 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (*cl
 		// callers cannot bypass the minimum epoch lead-time guard.
 		cmd.LeaderNowMS = c.clock.NowMS()
 	}
-	if cmd.Type == cluster.CmdInit && cmd.ProtocolVersion == 0 {
-		// a new cluster starts at the newest table protocol of this binary.
-		// the version is written into the log entry, so every replay of the
-		// entry applies the same rules.
-		cmd.ProtocolVersion = cluster.CurrentTableProtocolVersion
-	}
 	data, err := cluster.EncodeCommand(cmd)
 	if err != nil {
 		return nil, err

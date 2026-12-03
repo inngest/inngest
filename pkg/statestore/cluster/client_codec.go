@@ -784,7 +784,7 @@ func (r *binReader) getRawMessageMap() (map[string]json.RawMessage, error) {
 //     a rolling-upgrade compatibility hazard whenever fields are added to Config.
 //   - Encoding via JSON adds ~15-20 allocs/op and ~4 KB/op on LoadMetadata and
 //     LoadExecutionState (dominating per-RPC Go heap churn).
-//   - Long-term path: negotiate a format byte via NodeRow.Protocols and encode
+//   - Long-term path: negotiate a format byte per node and encode
 //     exact pb.Metadata wire bytes (either via statev2.MetadataToProto or
 //     zero-alloc protowire.Append* directly from hotRunHeader/statev2.Metadata
 //     into a pooled buffer) to get both protobuf schema evolution and low GC.

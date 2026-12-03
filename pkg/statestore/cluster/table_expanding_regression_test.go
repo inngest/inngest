@@ -2,7 +2,6 @@ package cluster_test
 
 import (
 	"context"
-	"encoding/binary"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -17,52 +16,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
-	// a snapshot with no protocol_version keeps version 0, which applies v1 rules.
-	legacyTbl, err := cluster.DecodeTable([]byte(`{"version":1,"rf":2,"nodes":{},"shards":{}}`))
-	require.NoError(t, err)
-	require.Equal(t, uint32(0), legacyTbl.ProtocolVersion)
-
-	// a CmdInit with no version gives a v1 table, as the binary before table
-	// protocol 2 does.
-	defaultTbl, err := cluster.NewTable().Apply(cluster.Command{
+func TestTableExpandNeedsBeginExpand(t *testing.T) {
+	tbl, err := cluster.NewTable().Apply(cluster.Command{
 		Type: cluster.CmdInit,
 		Nodes: []cluster.NodeRow{
 			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
 			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
-		},
-		RF:           2,
-		NumRunShards: 1,
-	})
-	require.NoError(t, err)
-	require.Equal(t, uint32(0), defaultTbl.ProtocolVersion)
-
-	// Unsupported future protocol version in CmdInit is rejected.
-	_, err = cluster.NewTable().Apply(cluster.Command{
-		Type:            cluster.CmdInit,
-		ProtocolVersion: cluster.CurrentTableProtocolVersion + 1,
-		Nodes: []cluster.NodeRow{
-			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
-		},
-		RF:           1,
-		NumRunShards: 1,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-	// Start a v1 cluster with mixed voter capabilities to test rolling upgrade.
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:            cluster.CmdInit,
-		ProtocolVersion: 1,
-		Nodes: []cluster.NodeRow{
-			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true, Protocols: map[string]uint32{"table": 2}},
-			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true, Protocols: map[string]uint32{"table": 1}},
 			{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: false},
 		},
 		RF:           2,
 		NumRunShards: 1,
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint32(1), tbl.ProtocolVersion)
 
 	sr, _ := tbl.Shard(1)
 	tbl, err = tbl.Apply(cluster.Command{
@@ -96,7 +61,7 @@ func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
 	require.NoError(t, err)
 	sr, _ = tbl.Shard(1)
 
-	// v1 also refuses a ForceElect of a non-ISR replica without AllowDataLoss.
+	// ForceElect without AllowDataLoss on a non-ISR replica is REJECTED.
 	_, err = tbl.Apply(cluster.Command{
 		Type:          cluster.CmdElectPrimary,
 		ShardID:       1,
@@ -107,76 +72,7 @@ func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
 	})
 	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 
-	// Under v1, legacy CmdExpandInSync without CmdBeginExpand is allowed.
-	v1Expanded, err := tbl.Apply(cluster.Command{
-		Type:            cluster.CmdExpandInSync,
-		ShardID:         1,
-		ExpectedEpoch:   sr.Epoch,
-		ExpectedTerm:    sr.Term,
-		ProposerNodeID:  sr.Primary,
-		ProposerBootID:  sr.PrimaryBootID,
-		CandidateBootID: tbl.Nodes[nonReplica].BootID,
-		NodeID:          nonReplica,
-	})
-	require.NoError(t, err)
-	v1ExpSR, _ := v1Expanded.Shard(1)
-	require.Contains(t, v1ExpSR.InSync, nonReplica)
-
-	// Upgrading table protocol to v2 MUST be rejected while voter n2 still advertises v1.
-	_, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		ProtocolKey:     "table",
-		ProtocolVersion: 2,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-	// Voter n2 upgrades and advertises Protocols["table"]=2.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		NodeID:          "n2",
-		ProtocolKey:     "table",
-		ProtocolVersion: 2,
-	})
-	require.NoError(t, err)
-
-	// Upgrading beyond CurrentTableProtocolVersion is rejected.
-	_, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		ProtocolKey:     "table",
-		ProtocolVersion: cluster.CurrentTableProtocolVersion + 1,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-	// Now cluster-wide bump to v2 succeeds!
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		ProtocolKey:     "table",
-		ProtocolVersion: 2,
-	})
-	require.NoError(t, err)
-	require.Equal(t, uint32(2), tbl.ProtocolVersion)
-
-	// Downgrade from v2 to v1 is rejected.
-	_, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		ProtocolKey:     "table",
-		ProtocolVersion: 1,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-	sr, _ = tbl.Shard(1)
-	// Under v2, ForceElect without AllowDataLoss on non-ISR replica is REJECTED.
-	_, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdElectPrimary,
-		ShardID:       1,
-		ExpectedEpoch: sr.Epoch,
-		NodeID:        nonReplica,
-		Force:         true,
-		AllowDataLoss: false,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-	// Under v2, CmdExpandInSync without CmdBeginExpand is REJECTED.
+	// CmdExpandInSync without CmdBeginExpand is REJECTED.
 	_, err = tbl.Apply(cluster.Command{
 		Type:            cluster.CmdExpandInSync,
 		ShardID:         1,
@@ -224,11 +120,12 @@ func TestTableProtocolVersionRollingUpgradeGating(t *testing.T) {
 		}
 	}
 	tblElected, err := tblBegin.Apply(cluster.Command{
-		Type:          cluster.CmdElectPrimary,
-		ShardID:       1,
-		ExpectedEpoch: srBegin.Epoch,
-		NodeID:        otherISR,
-		CandidateTerm: srBegin.Term,
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         1,
+		ExpectedEpoch:   srBegin.Epoch,
+		NodeID:          otherISR,
+		CandidateBootID: tblBegin.Nodes[otherISR].BootID,
+		CandidateTerm:   srBegin.Term,
 	})
 	require.NoError(t, err)
 	srElected, _ := tblElected.Shard(1)
@@ -307,7 +204,6 @@ func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbor
 		Transport:         mt.Client("n1:9000"),
 		Engine:            n1Eng,
 		DeferredReclaimer: n1Rec,
-		CommitLevel:       cluster.CommitLevelAll,
 		AckTimeout:        100 * time.Millisecond,
 		ProposeFunc: func(pctx context.Context, cmd cluster.Command) (*cluster.Table, error) {
 			if cmd.Type == cluster.CmdExpandInSync && blockExpand.Load() {
@@ -328,9 +224,9 @@ func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbor
 	}()
 	mt.Register("n1:9000", n1Rep.HandleRPC)
 
-	n2 := newTestReplicaNode(t, "n2", 9402, clk, coord, mt, testNodeOpts{bootID: "b2", commitLevel: cluster.CommitLevelAll})
+	n2 := newTestReplicaNode(t, "n2", 9402, clk, coord, mt, testNodeOpts{bootID: "b2"})
 	defer n2.close()
-	n3 := newTestReplicaNode(t, "n3", 9403, clk, coord, mt, testNodeOpts{bootID: "b3", commitLevel: cluster.CommitLevelAll})
+	n3 := newTestReplicaNode(t, "n3", 9403, clk, coord, mt, testNodeOpts{bootID: "b3"})
 	defer n3.close()
 
 	tbl, err := coord.Propose(ctx, cluster.Command{
@@ -571,18 +467,17 @@ func TestReplicatorResetGenDiscardsStalePreCatchupAck(t *testing.T) {
 	}
 
 	rep := cluster.NewReplicator(cluster.ReplicatorConfig{
-		ShardID:     1,
-		NodeID:      "p",
-		Epoch:       1,
-		Term:        1,
-		BaseLSN:     3,
-		Replicas:    []string{"p", "f1"},
-		InSync:      []string{"p"},
-		Clock:       clk,
-		Transport:   tr,
-		Tail:        tail,
-		CommitLevel: cluster.CommitLevelAll,
-		AckTimeout:  5 * time.Second,
+		ShardID:    1,
+		NodeID:     "p",
+		Epoch:      1,
+		Term:       1,
+		BaseLSN:    3,
+		Replicas:   []string{"p", "f1"},
+		InSync:     []string{"p"},
+		Clock:      clk,
+		Transport:  tr,
+		Tail:       tail,
+		AckTimeout: 5 * time.Second,
 		OnBeginExpand: func(peerID, peerBootID string) {
 			beginMu.Lock()
 			beginEvents = append(beginEvents, peerID+":"+peerBootID)
@@ -617,8 +512,8 @@ func TestReplicatorResetGenDiscardsStalePreCatchupAck(t *testing.T) {
 	require.Equal(t, []string{"f1:fresh-post-catchup-boot"}, got, "stale pre-catchup ack must be discarded by resetGen")
 }
 
-func TestCatchupLiveBatchCodecBackwardCompatibleAndPromotionHoldsCommittedLSN(t *testing.T) {
-	// 1. CatchupLiveBatchMsg round-trips LeaderCommittedLSN and decodes legacy frames.
+func TestCatchupLiveBatchCodecRoundTripAndPromotionHoldsCommittedLSN(t *testing.T) {
+	// 1. CatchupLiveBatchMsg round-trips LeaderCommittedLSN.
 	orig := cluster.CatchupLiveBatchMsg{
 		ShardID:            7,
 		SessionID:          42,
@@ -635,15 +530,6 @@ func TestCatchupLiveBatchCodecBackwardCompatibleAndPromotionHoldsCommittedLSN(t 
 	decoded, err := cluster.DecodeCatchupLiveBatch(encoded)
 	require.NoError(t, err)
 	require.Equal(t, orig, decoded)
-
-	// Strip trailing 8-byte LeaderCommittedLSN to simulate a legacy v1 frame.
-	legacyEncoded := encoded[:len(encoded)-8]
-	// Sanity-check the trailing 8 bytes were indeed LeaderCommittedLSN.
-	require.Equal(t, uint64(12), binary.LittleEndian.Uint64(encoded[len(encoded)-8:]))
-	legacyDecoded, err := cluster.DecodeCatchupLiveBatch(legacyEncoded)
-	require.NoError(t, err)
-	require.Equal(t, uint64(0), legacyDecoded.LeaderCommittedLSN)
-	require.Equal(t, orig.Records, legacyDecoded.Records)
 
 	// 2. Promotion holds store.SetCommittedLSN during ModeInit until
 	// CmdConfirmTermBarrier succeeds and FlushPendingReplicated runs, and
@@ -694,7 +580,6 @@ func TestCatchupLiveBatchCodecBackwardCompatibleAndPromotionHoldsCommittedLSN(t 
 		Coordinator: coord,
 		Transport:   mt.Client("n1:9002"),
 		IdemStore:   idem2,
-		CommitLevel: cluster.CommitLevelAll,
 		ProposeFunc: func(pctx context.Context, cmd cluster.Command) (*cluster.Table, error) {
 			if cmd.Type == cluster.CmdConfirmTermBarrier {
 				confirmOnce2.Do(func() { close(confirmEntered2) })

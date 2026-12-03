@@ -24,7 +24,6 @@ const (
 	ModePrimary    ReplicaMode = 1
 	ModeFollower   ReplicaMode = 2
 	ModeCatchup    ReplicaMode = 3
-	ModeDeposed    ReplicaMode = 4
 	ModeStopped    ReplicaMode = 5
 	ModeRecovering ReplicaMode = 6
 )
@@ -40,8 +39,6 @@ func (m ReplicaMode) String() string {
 		return "follower"
 	case ModeCatchup:
 		return "catchup"
-	case ModeDeposed:
-		return "deposed"
 	case ModeStopped:
 		return "stopped"
 	case ModeRecovering:
@@ -143,7 +140,6 @@ type ReplicaConfig struct {
 	DeferredReclaimer *DeferredReclaimer
 
 	// Replication tuning.
-	CommitLevel             CommitLevel
 	TailMaxBytes            int
 	TailMaxRecords          int
 	MaxBatchBytes           int
@@ -183,9 +179,6 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 		} else {
 			c.Kind = ShardKindRun
 		}
-	}
-	if c.CommitLevel == 0 {
-		c.CommitLevel = CommitLevelAll
 	}
 	if c.CatchupConcurrency <= 0 {
 		c.CatchupConcurrency = defaultCatchupConcurrency
@@ -459,11 +452,7 @@ type evCatchupFinish struct {
 func (evCatchupFinish) isReplicaEvent() {}
 
 type deposeStepDownReply struct {
-	inSync       bool
-	needsCatchup bool
-	stopRep      *Replicator
-	abortCatchup bool
-	err          error
+	err error
 }
 
 type evDeposeStepDown struct {
@@ -542,6 +531,7 @@ type Replica struct {
 	plannedTransfer       bool
 	plannedTransferLSN    uint64
 	minLeaseReqStartMono  time.Duration
+	leaseFloorSet         bool
 	replicator            *Replicator
 
 	evCh     chan replicaEvent
@@ -551,6 +541,7 @@ type Replica struct {
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	stopOnce   sync.Once
+	batchGate  sync.RWMutex
 
 	catchupMu       sync.Mutex
 	catchupSessions map[uint64]*primaryCatchupSession
@@ -566,13 +557,6 @@ type Replica struct {
 // NewReplica constructs a Replica around either cfg.Engine (ShardKindRun) or
 // cfg.IdemStore (ShardKindIdem) and starts its dedicated control event loop.
 func NewReplica(cfg ReplicaConfig) (*Replica, error) {
-	switch cfg.CommitLevel {
-	case 0, CommitLevelAll:
-	case CommitLevelPrimary, CommitLevelTwo:
-		return nil, fmt.Errorf("%w: commit level %d is unsupported; use CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
-	default:
-		return nil, fmt.Errorf("%w: unsupported commit level %d; use CommitLevelAll", ErrInvalidCommand, cfg.CommitLevel)
-	}
 	cfg = cfg.withDefaults()
 	var store shardStore
 	if cfg.Engine != nil {
@@ -813,7 +797,10 @@ func sendApplyReplies(replies []chan applyTableReply, rep applyTableReply) {
 		if i == 0 {
 			ch <- rep
 		} else {
-			ch <- applyTableReply{err: rep.err}
+			ch <- applyTableReply{
+				err:      rep.err,
+				needStop: rep.needStop,
+			}
 		}
 	}
 }
@@ -826,8 +813,13 @@ func (r *Replica) finishTaskLocked(opID uint64) {
 	r.taskOpID = 0
 	if r.deposeWaitCh != nil {
 		// the cancelled task can have appended to the WAL or applied records
-		// before it stopped.  the follower takes batches from that state.
+		// before it stopped.  the follower takes batches from that state.  a
+		// failed truncate latched needs catchup, and the sync must not clear it.
+		latched := r.follower.NeedsCatchup()
 		r.follower.SyncFromStore()
+		if latched {
+			r.follower.SetNeedsCatchup(true)
+		}
 		r.pendingCloseWaitChs = append(r.pendingCloseWaitChs, r.deposeWaitCh)
 		r.deposeWaitCh = nil
 		r.publishSnapshots()
@@ -903,7 +895,6 @@ func (r *Replica) eventLoop() {
 
 	for ev := range r.evCh {
 		trace := r.actorTracePre(ev)
-		_, stop := ev.(evStop)
 		switch e := ev.(type) {
 		case evApplyTable:
 			r.handleApplyTable(e)
@@ -951,11 +942,10 @@ func (r *Replica) eventLoop() {
 			r.handleDeposeStepDown(e)
 		case evStop:
 			r.handleStop(e)
-		}
-		r.emitActorDispatch(trace)
-		if stop {
+			r.emitActorDispatch(trace)
 			return
 		}
+		r.emitActorDispatch(trace)
 	}
 }
 
@@ -1100,7 +1090,7 @@ func (r *Replica) handleReportAck(ev evReportAck) {
 	}
 	// a report sent at the same clock reading as the revoke can be older than
 	// the revoke, so it renews nothing.
-	if r.minLeaseReqStartMono > 0 && ev.reqStartMono > 0 && ev.reqStartMono <= r.minLeaseReqStartMono {
+	if r.leaseFloorSet && ev.reqStartMono <= r.minLeaseReqStartMono {
 		return
 	}
 	if r.mode == ModePrimary {
@@ -1131,7 +1121,7 @@ func (r *Replica) RevokeIfDeposedBy(tbl *Table) bool {
 	if !r.postEvent(evRevokeIfDeposed{tbl: tbl, doneCh: doneCh}) {
 		return false
 	}
-	rep, err := awaitLoopReply(context.Background(), r.evStopCh, doneCh, nil)
+	rep, err := awaitLoopReply(r, context.Background(), doneCh, nil)
 	if err != nil {
 		return false
 	}
@@ -1142,6 +1132,9 @@ func (r *Replica) RevokeIfDeposedBy(tbl *Table) bool {
 // stopAfterDeposition stops the replicator and the catchup sessions that a
 // deposition took from the event loop.
 func (r *Replica) stopAfterDeposition(stopRep *Replicator, abortCatchup bool) {
+	if r.addBG() {
+		defer r.bgWG.Done()
+	}
 	if stopRep != nil {
 		stopRep.Stop()
 	}
@@ -1153,7 +1146,8 @@ func (r *Replica) stopAfterDeposition(stopRep *Replicator, abortCatchup bool) {
 // awaitLoopReply waits for the event loop's reply on ch.  when ctx ends
 // first, a goroutine waits for the reply and gives it to finish.  without it
 // a replicator or a stop that the reply names never runs.
-func awaitLoopReply[T any](ctx context.Context, loopStopped <-chan struct{}, ch <-chan T, finish func(T)) (T, error) {
+func awaitLoopReply[T any](r *Replica, ctx context.Context, ch <-chan T, finish func(T)) (T, error) {
+	loopStopped := r.evStopCh
 	var zero T
 	select {
 	case v := <-ch:
@@ -1166,7 +1160,13 @@ func awaitLoopReply[T any](ctx context.Context, loopStopped <-chan struct{}, ch 
 			return zero, ErrReplicaClosed
 		}
 	case <-ctx.Done():
+		// Stop waits for this goroutine, so the replicator that a late reply
+		// names stops before Stop returns.
+		tracked := r.addBG()
 		go func() {
+			if tracked {
+				defer r.bgWG.Done()
+			}
 			var v T
 			select {
 			case v = <-ch:
@@ -1219,6 +1219,7 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 	heldPrimaryRole := r.mode == ModePrimary || r.promoting || r.plannedTransfer
 	if heldPrimaryRole && (!ok || sr.Primary != r.nodeID || bootMismatch) {
 		r.minLeaseReqStartMono = r.cfg.Clock.MonoNow()
+		r.leaseFloorSet = true
 	}
 	if r.pendingApplyTable != nil {
 		// only a newer table replaces the table that waits in the task slot.
@@ -1229,7 +1230,10 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 			psr, hasPending := r.pendingApplyTable.Shard(r.shardID)
 			drop = !hasPending || !ok || sr.Term > psr.Term || sr.Primary != r.nodeID || bootMismatch
 		}
-		if drop {
+		if drop && ev.tbl.Version > 0 && ok && sr.Primary == r.nodeID && !bootMismatch {
+			// a newer table that still elects this node replaces it.
+			r.queuePendingApplyTableLocked(r.pendingApplyCtx, ev.tbl, nil)
+		} else if drop {
 			r.resolvePendingApplyReplies(ErrTermStale)
 		}
 	}
@@ -1293,6 +1297,7 @@ func (r *Replica) handleHigherTermDepose(ev evHigherTermDepose) {
 		r.open.Store(false)
 		r.lease.Revoke()
 		r.minLeaseReqStartMono = r.cfg.Clock.MonoNow()
+		r.leaseFloorSet = true
 		r.cancelActiveOp(ErrTermStale)
 		r.promoting = false
 		r.promoteConfirmRetry = false
@@ -1416,8 +1421,12 @@ func (r *Replica) ApplyTable(ctx context.Context, tbl *Table) error {
 		return ErrReplicaClosed
 	}
 
-	rep, err := awaitLoopReply(ctx, r.evStopCh, replyCh, func(rep applyTableReply) {
-		_ = r.finishApplyTable(rep)
+	rep, err := awaitLoopReply(r, ctx, replyCh, func(rep applyTableReply) {
+		r.stopAfterDeposition(rep.stopRep, rep.abortCatchup)
+		if rep.needStop {
+			// Stop waits for this goroutine, so Stop runs in its own.
+			go r.Stop()
+		}
 	})
 	if err != nil {
 		return err
@@ -1452,6 +1461,12 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 	}
 	shard, ok := tbl.Shard(r.shardID)
 	if !ok || !slices.Contains(shard.Replicas, r.nodeID) {
+		// the table removed this node.  it stops serving now, not when the
+		// caller gets to Stop, and no running promotion can open it again.
+		r.open.Store(false)
+		r.lease.Revoke()
+		r.cancelActiveOp(ErrReplicaClosed)
+		_, _, _, _ = r.store.Fence()
 		r.resolvePendingApplyReplies(ErrReplicaClosed)
 		r.resolvePendingTruncate(ErrReplicaClosed)
 		sendApplyReplies(replies, applyTableReply{needStop: true})
@@ -1579,6 +1594,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 		r.open.Store(false)
 		r.lease.Revoke()
 		r.minLeaseReqStartMono = r.cfg.Clock.MonoNow()
+		r.leaseFloorSet = true
 		r.cancelActiveOp(ErrTermStale)
 		r.promoting = false
 		r.promoteConfirmRetry = false
@@ -1735,6 +1751,7 @@ func (r *Replica) runPromotionTask(
 	asyncMode bool,
 ) {
 	promotedTerm := shard.Term
+	r.waitBatchesOutside()
 	if oldRep != nil {
 		oldRep.Stop()
 	}
@@ -2166,7 +2183,8 @@ func (r *Replica) setupPromotionReplicator(
 	}
 	// lastCommitted is written before the forwarding check, so a commit that
 	// OnCommitted skips while forwarding is off still reaches the store when
-	// enableCommitForward runs.
+	// enableCommitForward runs.  the same switch lets followers learn commit
+	// points above commitBase.
 	var commitForwardEnabled atomic.Bool
 	var lastCommitted atomic.Uint64
 	enableCommitForward := func() {
@@ -2180,6 +2198,7 @@ func (r *Replica) setupPromotionReplicator(
 		Term:                    promotedTerm,
 		BaseLSN:                 commitBase,
 		BarrierLSN:              repBarrierLSN,
+		TermConfirmed:           commitForwardEnabled.Load,
 		Replicas:                shard.Replicas,
 		InSync:                  shard.InSync,
 		Expanding:               shard.Expanding,
@@ -2187,7 +2206,6 @@ func (r *Replica) setupPromotionReplicator(
 		Transport:               r.cfg.Transport,
 		Tail:                    r.tail,
 		WAL:                     repWAL,
-		CommitLevel:             r.cfg.CommitLevel,
 		MaxBatchBytes:           r.cfg.MaxBatchBytes,
 		MaxBatchRecords:         r.cfg.MaxBatchRecords,
 		AckTimeout:              r.cfg.AckTimeout,
@@ -2349,7 +2367,17 @@ func (r *Replica) completePromotion(
 				break
 			}
 			if errors.Is(err, ErrEpochMismatch) && r.cfg.Coordinator != nil {
-				if latestTbl := r.cfg.Coordinator.Table(); latestTbl != nil {
+				latestTbl := r.cfg.Coordinator.Table()
+				if row, ok := latestTbl.Shard(r.shardID); ok && row.Epoch <= effectiveEpoch && row.MinCommittedTerm < promotedTerm {
+					// the cache of a RemoteCoordinator can lag the table that
+					// rejected the confirm.  read a newer table version.
+					watchCtx, cancel := withClockTimeout(ctx, r.cfg.Clock, latestTbl.LeaseTTL())
+					if next, werr := r.cfg.Coordinator.Watch(watchCtx, latestTbl.Version); werr == nil && next != nil {
+						latestTbl = next
+					}
+					cancel()
+				}
+				if latestTbl != nil {
 					if row, ok := latestTbl.Shard(r.shardID); ok && row.Primary == r.nodeID && row.Term == promotedTerm {
 						if row.MinCommittedTerm >= promotedTerm {
 							shard = row
@@ -2942,6 +2970,8 @@ func (r *Replica) restoreAfterTransferAbort(opID uint64, opCtx context.Context, 
 	// handleTransferRejected gave the task slot to res.restoreOpID.
 	// runPromotionTask posts evPromoteComplete or evPromoteFailed for it.
 	defer res.restoreOpCancel()
+	r.emitActorTask("Actor.TaskStart", "promote", res.restoreOpID)
+	defer r.emitActorTask("Actor.TaskEnd", "promote", res.restoreOpID)
 	r.runPromotionTask(res.restoreOpID, res.restoreOpCtx, nil, nil, nil, res.tbl, res.shard, 0, false)
 	if r.cfg.WakeReport != nil {
 		r.cfg.WakeReport()
@@ -3009,13 +3039,10 @@ func (r *Replica) enterFencedTransferFollower(opID, curTerm, committedLSN uint64
 	if !res.ok {
 		return false
 	}
-	r.detachReplicatorHooks()
 	if res.oldRep != nil {
 		res.oldRep.Stop()
 	}
-	r.keepCommitTrackingEnabled()
 	r.abortAllCatchupSessions(ErrCatchupAborted)
-	r.follower.SyncFromStore()
 	return true
 }
 
@@ -3048,10 +3075,14 @@ func (r *Replica) handleTransferEnterFollower(ev evTransferEnterFollower) {
 	r.open.Store(false)
 	r.lease.Revoke()
 	r.minLeaseReqStartMono = r.cfg.Clock.MonoNow()
+	r.leaseFloorSet = true
 	r.plannedTransferLSN = ev.committedLSN
 	r.mode = ModeFollower
 	oldRep := r.replicator
 	r.replicator = nil
+	r.detachReplicatorHooks()
+	r.keepCommitTrackingEnabled()
+	r.follower.SyncFromStore()
 	r.publishSnapshots()
 	ev.ackCh <- transferEnterFollowerReply{ok: true, oldRep: oldRep}
 }
@@ -3122,6 +3153,7 @@ func (r *Replica) handleTransferRejected(ev evTransferRejected) {
 	r.open.Store(false)
 	r.lease.Revoke()
 	r.minLeaseReqStartMono = r.cfg.Clock.MonoNow()
+	r.leaseFloorSet = true
 
 	opID := r.nextOpID()
 	if r.opCancel != nil {
@@ -3320,50 +3352,6 @@ func (r *Replica) handleTruncateDone(ev evTruncateDone) {
 	r.finishTaskLocked(ev.opID)
 }
 
-// RecoverFromDeposition transitions a deposed replica directly to ModeFollower
-// without truncating local WAL or memory to a stale committedLSN (pure
-// PacificA). If the replica is no longer in InSync or NeedsCatchup is latched
-// and primaryAddr is provided, it runs full 3-phase catchup from primaryAddr.
-func (r *Replica) RecoverFromDeposition(
-	ctx context.Context,
-	primaryAddr string,
-	catchupFS sys.FileStore,
-) error {
-	replyCh := make(chan deposeStepDownReply, 1)
-	if !r.sendEvent(ctx, evDeposeStepDown{replyCh: replyCh}) {
-		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return ErrReplicaClosed
-	}
-
-	res, err := awaitLoopReply(ctx, r.evStopCh, replyCh, func(res deposeStepDownReply) {
-		r.stopAfterDeposition(res.stopRep, res.abortCatchup)
-	})
-	if err != nil {
-		return err
-	}
-	r.stopAfterDeposition(res.stopRep, res.abortCatchup)
-	if res.err != nil {
-		return res.err
-	}
-
-	if (!res.inSync || res.needsCatchup) && primaryAddr != "" {
-		fs := catchupFS
-		if fs == nil && r.cfg.CatchupFSFactory != nil {
-			var err error
-			fs, err = r.cfg.CatchupFSFactory()
-			if err != nil {
-				return fmt.Errorf("cluster: create catchup fs: %w", err)
-			}
-		}
-		if fs != nil {
-			return r.RunFullCatchup(ctx, primaryAddr, fs)
-		}
-	}
-	return nil
-}
-
 // waitDeposedTask waits until the task that a deposition cancelled posts its
 // completion.  it returns false when ctx ends first and the task still runs.
 func (r *Replica) waitDeposedTask(ctx context.Context) bool {
@@ -3380,6 +3368,13 @@ func (r *Replica) waitDeposedTask(ctx context.Context) bool {
 	return false
 }
 
+// waitBatchesOutside returns when every MsgReplBatch that passed its snapshot
+// check before the caller's task started has left Follower.HandleBatch.
+func (r *Replica) waitBatchesOutside() {
+	r.batchGate.Lock()
+	r.batchGate.Unlock()
+}
+
 // unfenceFollowerOnLoop asks the event loop to unfence a follower whose batch
 // applied.  the loop does not unfence while a task can still write to the
 // store.
@@ -3388,12 +3383,7 @@ func (r *Replica) unfenceFollowerOnLoop(ctx context.Context) {
 	if !r.sendEvent(ctx, evDeposeStepDown{replyCh: replyCh}) {
 		return
 	}
-	res, err := awaitLoopReply(ctx, r.evStopCh, replyCh, func(res deposeStepDownReply) {
-		r.stopAfterDeposition(res.stopRep, res.abortCatchup)
-	})
-	if err == nil {
-		r.stopAfterDeposition(res.stopRep, res.abortCatchup)
-	}
+	_, _ = awaitLoopReply(r, ctx, replyCh, func(deposeStepDownReply) {})
 }
 
 func (r *Replica) handleDeposeStepDown(ev evDeposeStepDown) {
@@ -3402,43 +3392,17 @@ func (r *Replica) handleDeposeStepDown(ev evDeposeStepDown) {
 		return
 	}
 	if r.mode == ModePrimary || r.promoting {
-		ev.replyCh <- deposeStepDownReply{inSync: true}
+		ev.replyCh <- deposeStepDownReply{}
 		return
 	}
 
-	var stopRep *Replicator
-	abortCatchup := false
-	if r.mode == ModeDeposed {
-		r.open.Store(false)
-		r.lease.Revoke()
-		r.cancelActiveOp(ErrTermStale)
-		r.detachReplicatorHooks()
-		stopRep = r.replicator
-		r.replicator = nil
-		abortCatchup = true
-		r.mode = ModeFollower
-		r.keepCommitTrackingEnabled()
-		r.follower.SyncFromStore()
-		r.waitTaskAfterDepositionLocked()
-		if !r.NeedsCatchup() && r.store.IsFenced() && !r.taskRunning {
-			walTerm, _, _ := r.durableWALState()
-			r.store.UnfenceFollower(walTerm)
-		}
-		r.publishSnapshots()
-	} else if r.mode == ModeFollower && !r.NeedsCatchup() && r.store.IsFenced() && !r.plannedTransfer && !r.taskRunning {
+	if r.mode == ModeFollower && !r.NeedsCatchup() && r.store.IsFenced() && !r.plannedTransfer && !r.taskRunning {
 		// a running task can still write to the store, so the store stays
 		// fenced until the task posts its completion.
 		walTerm, _, _ := r.durableWALState()
 		r.store.UnfenceFollower(walTerm)
 	}
-
-	inSync := slices.Contains(r.inSync, r.nodeID)
-	ev.replyCh <- deposeStepDownReply{
-		inSync:       inSync,
-		needsCatchup: r.NeedsCatchup(),
-		stopRep:      stopRep,
-		abortCatchup: abortCatchup,
-	}
+	ev.replyCh <- deposeStepDownReply{}
 }
 
 // ProposeShrinkMember verifies that this replica is currently the open primary
@@ -3652,13 +3616,6 @@ func (r *Replica) handleBeginExpand(expectedTerm uint64, peerID string, peerBoot
 		}
 		if slices.Contains(shard.InSync, peerID) || slices.Contains(shard.Expanding, peerID) {
 			r.adoptCommittedPrimaryTable(rep, expectedTerm, t)
-			return
-		}
-		if t.effectiveProtocolVersion() < 2 {
-			// a v1 table refuses CmdBeginExpand.  the replicator counts only
-			// InSync and Expanding acks, so a direct CmdExpandInSync can add
-			// a member that misses writes committed while the command is in
-			// flight.  the in-sync set does not grow until the table is at 2.
 			return
 		}
 		ctx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
@@ -4000,10 +3957,10 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 			curTerm = ps.term
 			curEpoch = ps.epoch
 		}
-		if req.Term > curTerm && (mode == ModePrimary || promoting) {
+		if req.Term > curTerm && (mode == ModePrimary || promoting || (ps != nil && ps.plannedTransfer)) {
 			doneCh := make(chan higherTermDeposeReply, 1)
 			if r.sendEvent(ctx, evHigherTermDepose{newTerm: req.Term, doneCh: doneCh}) {
-				dep, depErr := awaitLoopReply(ctx, r.evStopCh, doneCh, func(dep higherTermDeposeReply) {
+				dep, depErr := awaitLoopReply(r, ctx, doneCh, func(dep higherTermDeposeReply) {
 					r.stopAfterDeposition(dep.stopRep, dep.abortCatchup)
 				})
 				if depErr == nil {
@@ -4071,15 +4028,6 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				OK:      false,
 				ErrMsg:  fmt.Sprintf("replica in mode %s", mode),
 			}), nil
-		case ModeDeposed:
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
-				ShardID:     r.shardID,
-				Epoch:       curEpoch,
-				Term:        curTerm,
-				OK:          false,
-				NeedCatchup: true,
-				ErrMsg:      "replica deposed",
-			}), nil
 		case ModePrimary:
 			return MsgReplAck, EncodeReplAck(ReplAckMsg{
 				ShardID:  r.shardID,
@@ -4090,7 +4038,28 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				ErrMsg:   "replica is active primary",
 			}), nil
 		}
+		// the checks above read older snapshots.  a deposition, promotion or
+		// catchup that began since then refuses the batch here, and a task
+		// that begins later waits in waitBatchesOutside until it returns.
+		r.batchGate.RLock()
+		if ps2 := r.primarySnap.Load(); ps2 == nil || ps2.deposeWaitCh != nil || ps2.promoting || ps2.catchupStarting || ps2.mode != mode {
+			r.batchGate.RUnlock()
+			errMsg := "replica promotion in progress"
+			if ps2 != nil && ps2.deposeWaitCh != nil {
+				errMsg = "replica deposition waits for its cancelled task"
+			} else if ps2 != nil && !ps2.promoting {
+				errMsg = fmt.Sprintf("replica in mode %s", ps2.mode)
+			}
+			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+				ShardID: r.shardID,
+				Epoch:   curEpoch,
+				Term:    curTerm,
+				OK:      false,
+				ErrMsg:  errMsg,
+			}), nil
+		}
 		ack := r.follower.HandleBatch(req)
+		r.batchGate.RUnlock()
 		if ack.OK && r.store.IsFenced() && !r.NeedsCatchup() && !r.HasPlannedTransfer(0) && r.Mode() == ModeFollower {
 			r.unfenceFollowerOnLoop(ctx)
 		}

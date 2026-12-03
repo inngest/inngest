@@ -4,15 +4,9 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"time"
-
-	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
-const (
-	defaultBuggifyYieldProb = 0.25
-	defaultBuggifyDelayProb = 0.25
-)
+const defaultBuggifyYieldProb = 0.25
 
 var (
 	buggifyEnabled atomic.Bool
@@ -89,40 +83,4 @@ func BuggifyYield(point string) {
 	if BuggifyHit(point, defaultBuggifyYieldProb) {
 		runtime.Gosched()
 	}
-}
-
-// BuggifyDelay probabilistically injects a bounded delay up to maxDelay when
-// buggify is enabled. For real clocks it waits on clk.AfterFunc; for simulated
-// or nil clocks it yields the goroutine without blocking on virtual clock
-// advancement (preventing deadlocks in synchronous simulation steps).
-func BuggifyDelay(clk sys.Clock, point string, maxDelay time.Duration) {
-	if !buggifyEnabled.Load() || maxDelay <= 0 {
-		return
-	}
-	buggifyMu.Lock()
-	if !buggifyEnabled.Load() {
-		buggifyMu.Unlock()
-		return
-	}
-	r := buggifyPointRandLocked(point)
-	if r == nil || !r.Chance(defaultBuggifyDelayProb) {
-		buggifyMu.Unlock()
-		return
-	}
-	d := r.DurationRange(time.Nanosecond, maxDelay)
-	buggifyMu.Unlock()
-
-	if _, isReal := clk.(*sys.RealClock); isReal {
-		ch := make(chan struct{})
-		clk.AfterFunc(d, func() { close(ch) })
-		<-ch
-		return
-	}
-	runtime.Gosched()
-}
-
-// BuggifyShouldCancel deterministically decides with probability prob whether
-// to inject a cancellation fault at point when buggify is enabled.
-func BuggifyShouldCancel(point string, prob float64) bool {
-	return BuggifyHit(point, prob)
 }

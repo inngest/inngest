@@ -69,15 +69,14 @@ type idemMapKey struct {
 }
 
 type idemEntry struct {
-	runID           ulid.ULID
-	expiresAtMS     int64
-	tombstoned      bool
-	walLSN          uint64
-	hasPrev         bool
-	prevRunID       ulid.ULID
-	prevExpiresAtMS int64
-	prevTombstoned  bool
-	prevLSN         uint64
+	runID       ulid.ULID
+	expiresAtMS int64
+	tombstoned  bool
+	walLSN      uint64
+	// prevs lists the older versions of the key, newest first, down to the
+	// newest version at or below the commit point.  idem.snap and Snapshot
+	// read the committed version from it while walLSN is not committed.
+	prevs []idemEntry
 }
 
 type idemSnapItem struct {
@@ -110,8 +109,8 @@ type IdemStore struct {
 	pendingReplicated []wal.Record // protected by applyMu
 
 	// reclaimMu gives one caller at a time the use of idem.snap.tmp.
-	// ReclaimWAL writes that file without applyMu, so Restore, rebuild and
-	// WipeDiskSnapshot lock reclaimMu before applyMu.
+	// ReclaimWAL writes that file without applyMu, so Restore, rebuild,
+	// WipeDiskSnapshot and Close lock reclaimMu before applyMu.
 	reclaimMu sync.Mutex
 
 	hookMu     sync.RWMutex
@@ -423,11 +422,7 @@ func (s *IdemStore) TombstoneWithRunID(
 			walLSN:      sa.LSN,
 		}
 		if exists {
-			nextEnt.hasPrev = true
-			nextEnt.prevRunID = cur.runID
-			nextEnt.prevExpiresAtMS = cur.expiresAtMS
-			nextEnt.prevTombstoned = cur.tombstoned
-			nextEnt.prevLSN = cur.walLSN
+			nextEnt.prevs = idemPrevVersions(cur, s.committedLSN.Load())
 		}
 		st.entries[mk] = nextEnt
 		st.mu.Unlock()
@@ -513,15 +508,32 @@ func effectiveCommittedIdemEntry(ent idemEntry, safeLSN uint64, trackCommit bool
 	if !trackCommit || ent.walLSN <= safeLSN {
 		return ent, true
 	}
-	if ent.hasPrev && ent.prevLSN <= safeLSN {
-		return idemEntry{
-			runID:       ent.prevRunID,
-			expiresAtMS: ent.prevExpiresAtMS,
-			tombstoned:  ent.prevTombstoned,
-			walLSN:      ent.prevLSN,
-		}, true
+	for _, p := range ent.prevs {
+		if p.walLSN <= safeLSN {
+			return p, true
+		}
 	}
 	return idemEntry{}, false
+}
+
+// idemPrevVersions returns the prevs list for an entry that replaces cur.  it
+// keeps every version down to the newest one at or below committedLSN.  the
+// commit point can later stop between two of these versions, and idem.snap
+// then needs the version at that point.
+func idemPrevVersions(cur idemEntry, committedLSN uint64) []idemEntry {
+	flat := cur
+	flat.prevs = nil
+	out := []idemEntry{flat}
+	if cur.walLSN <= committedLSN {
+		return out
+	}
+	for _, p := range cur.prevs {
+		out = append(out, p)
+		if p.walLSN <= committedLSN {
+			break
+		}
+	}
+	return out
 }
 
 type localSyncReplicationHook interface {
@@ -686,6 +698,12 @@ func (s *IdemStore) ReclaimWAL() error {
 						delete(st.entries, k)
 						continue
 					}
+					// the entry is committed, so its older versions are not
+					// read again.
+					if ent.prevs != nil {
+						ent.prevs = nil
+						st.entries[k] = ent
+					}
 					items = append(items, idemSnapItem{mk: k, ent: eff})
 				} else {
 					// An uncommitted overwrite is in flight for an already-committed
@@ -707,6 +725,22 @@ func (s *IdemStore) ReclaimWAL() error {
 		writeSnap := safeLSN > s.lastSnapLSN
 		s.applyMu.Unlock()
 		applyLocked = false
+		if writeSnap && safeLSN != durableLSN {
+			// idem.snap carries the term and prefix hash of the record at
+			// safeLSN.  below the WAL tip, they are not the tip values.
+			found := false
+			if rst, ok := s.wal.ShardResetAnchor(s.shardID); ok && rst.LSN == safeLSN {
+				term, prefixHash, found = rst.Term, rst.PrefixHash, true
+			} else if err := s.wal.ReplayShardRange(s.shardID, safeLSN, safeLSN, func(rec wal.Record) error {
+				term, prefixHash, found = rec.Term, rec.PrefixHash, true
+				return nil
+			}); err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("cluster: idem shard %d has no wal record at lsn %d", s.shardID, safeLSN)
+			}
+		}
 		if writeSnap {
 			if err := s.stageDiskSnapshotLocked(term, safeLSN, prefixHash, items); err != nil {
 				return err
@@ -760,6 +794,10 @@ func (s *IdemStore) ReclaimWAL() error {
 				if nowMS >= eff.expiresAtMS {
 					delete(st.entries, k)
 					continue
+				}
+				if ent.prevs != nil {
+					ent.prevs = nil
+					st.entries[k] = ent
 				}
 			}
 			if eff.walLSN > 0 && (minLiveLSN == 0 || eff.walLSN < minLiveLSN) {
@@ -1127,12 +1165,13 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	// the new entry links to the live entry it replaces, as Claim and
-	// TombstoneWithRunID do.  a startup replay also applies records that are
-	// not committed.  without the link, idem.snap omits the committed entry,
-	// and a truncate of the record loses the key.
-	cur, hasCur := st.entries[mk]
-	hasCur = hasCur && nowMS < cur.expiresAtMS
+	// the new entry keeps the versions it replaces, as TombstoneWithRunID
+	// does.  a startup replay also applies records that are not committed.
+	// without the versions, idem.snap omits the committed entry, and a
+	// truncate of the record loses the key.  an expired cur that is not
+	// committed can have a live committed version under it, so it is kept too.
+	cur, exists := st.entries[mk]
+	hasCur := exists && nowMS < cur.expiresAtMS
 	var next idemEntry
 	switch op {
 	case idemWALOpClaim:
@@ -1170,12 +1209,8 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
 	default:
 		return fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
 	}
-	if hasCur {
-		next.hasPrev = true
-		next.prevRunID = cur.runID
-		next.prevExpiresAtMS = cur.expiresAtMS
-		next.prevTombstoned = cur.tombstoned
-		next.prevLSN = cur.walLSN
+	if exists {
+		next.prevs = idemPrevVersions(cur, s.committedLSN.Load())
 	}
 	st.entries[mk] = next
 	return nil
@@ -1699,6 +1734,11 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		if !bounded || maxLSN > 0 {
 			nowMS := s.clock.NowMS()
 			fromLSN := max(s.wal.Checkpoint(s.shardID), replayFrom)
+			if !bounded && s.commitTracking.Load() {
+				// applyRecordMemory compares with this commit point to link
+				// each replayed entry to the newest committed version of its key.
+				s.committedLSN.Store(s.wal.CommittedLSN(s.shardID))
+			}
 			if !bounded || fromLSN <= maxLSN {
 				err := s.wal.ReplayShardRange(s.shardID, fromLSN, maxLSN, func(rec wal.Record) error {
 					if rec.LSN > lastLSN {
@@ -1915,6 +1955,8 @@ func (s *IdemStore) WipeDiskSnapshot() error {
 // (without closing the shared WAL).
 func (s *IdemStore) Close() error {
 	s.fenced.Store(true)
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	if !s.closed.CompareAndSwap(false, true) {

@@ -275,7 +275,6 @@ func TestHygieneFollowerStaysFencedWhileCancelledTaskRuns(t *testing.T) {
 	require.True(t, eng.IsFenced())
 
 	rep.unfenceFollowerOnLoop(ctx)
-	require.NoError(t, rep.RecoverFromDeposition(ctx, "", nil))
 	require.True(t, eng.IsFenced(), "the follower was unfenced while the cancelled promotion task ran")
 
 	close(release)

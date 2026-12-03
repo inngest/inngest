@@ -50,7 +50,6 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				rf:            3,
 				numRunShards:  1,
 				numIdemShards: 1,
-				commitLevel:   cluster.CommitLevelAll,
 				partitionable: true,
 			})
 

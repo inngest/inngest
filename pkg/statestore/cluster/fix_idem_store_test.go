@@ -212,9 +212,9 @@ func TestFixIdemReclaimWALSkipsFencedStore(t *testing.T) {
 	require.Contains(t, names, idemSnapFilename)
 }
 
-// a truncate runs while ReclaimWAL syncs idem.snap.tmp.  the reclaim pass
-// must not install idem.snap past the truncated WAL tip.
-func TestFixIdemReclaimWALDropsPassThatOverlapsTruncate(t *testing.T) {
+// a RecShardReset is written while ReclaimWAL syncs idem.snap.tmp.  the
+// reclaim pass must not install idem.snap past the reset WAL tip.
+func TestFixIdemReclaimWALDropsPassThatOverlapsReset(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	recs := fixIdemPrimaryRecs(t, clk, []fixIdemClaim{
@@ -237,18 +237,18 @@ func TestFixIdemReclaimWALDropsPassThatOverlapsTruncate(t *testing.T) {
 	require.NoError(t, f.ApplyReplicatedWithCommit(recs[1:], 3))
 
 	applyMuHeld := false
-	var truncErr error
+	var resetErr error
 	hookFS.onTmpSync = func() {
 		if !f.applyMu.TryLock() {
 			applyMuHeld = true
 			return
 		}
 		f.applyMu.Unlock()
-		truncErr = f.TruncateWAL(1, 2, recs[0].PrefixHash)
+		resetErr = coord.WAL().AppendShardReset(fixIdemShard, 1, 2, recs[0].PrefixHash)
 	}
 	require.NoError(t, f.ReclaimWAL())
 	require.False(t, applyMuHeld, "ReclaimWAL locks applyMu while it syncs idem.snap.tmp")
-	require.NoError(t, truncErr)
+	require.NoError(t, resetErr)
 
 	require.NoError(t, f.RebuildFromWAL(2))
 	id, st, err := f.LookupContext(ctx, "acct", "K")

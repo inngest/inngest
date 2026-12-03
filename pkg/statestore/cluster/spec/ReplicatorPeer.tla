@@ -305,24 +305,23 @@ EvalHandleBatch(f0, msg) ==
     [f |-> f0, ack |-> MkAck(FALSE, FALSE, 0, f0),
      bStale |-> FALSE, bTrunc |-> FALSE, bOverlap |-> FALSE]
   ELSE
-    \* Step A: explicit in-band suffix truncation (follower.go:756-839).
+    \* Step A: explicit in-band suffix truncation (follower.go:756-843).
     LET explicitTrunc     == msg.hasTrunc /\ msg.truncLSN > 0
         truncFailLeader   == explicitTrunc /\ msg.truncLSN < msg.leaderCommit
         truncFailExceed   == explicitTrunc /\ msg.truncLSN > Len(f0.log)
         truncFailAnchor   == explicitTrunc /\ msg.truncLSN <= Len(f0.log)
                              /\ ~PrefixMatches(f0.log, truncPrefix, msg.truncLSN)
-        truncFailCommit   == explicitTrunc /\ msg.truncLSN < Len(f0.log)
-                             /\ ~BugA1TruncBelowCommit /\ msg.truncLSN < f0.commit
-        truncFailSameTerm == explicitTrunc /\ msg.truncLSN < Len(f0.log)
+        skipSameTermTrunc == explicitTrunc /\ msg.truncLSN < Len(f0.log)
                              /\ ~BugStaleSameTermTrunc
                              /\ (fLastTerm = msg.term \/ (f0.verifiedTerm = msg.term /\ f0.verifiedLSN > msg.truncLSN))
+        didTrunc          == explicitTrunc /\ msg.truncLSN < Len(f0.log) /\ ~skipSameTermTrunc
+        truncFailCommit   == didTrunc /\ ~BugA1TruncBelowCommit /\ msg.truncLSN < f0.commit
     IN
-    IF truncFailLeader \/ truncFailExceed \/ truncFailAnchor \/ truncFailCommit \/ truncFailSameTerm THEN
+    IF truncFailLeader \/ truncFailExceed \/ truncFailAnchor \/ truncFailCommit THEN
       [f |-> f0, ack |-> MkAck(FALSE, FALSE, 0, f0),
        bStale |-> actuallyStale, bTrunc |-> FALSE, bOverlap |-> FALSE]
     ELSE
-      LET didTrunc == explicitTrunc /\ msg.truncLSN < Len(f0.log)
-          truncViolatedCommit == didTrunc /\ msg.truncLSN < f0.commit
+      LET truncViolatedCommit == didTrunc /\ msg.truncLSN < f0.commit
           f1 == IF ~explicitTrunc THEN f0
                 ELSE LET newLog == IF didTrunc THEN SubSeq(f0.log, 1, msg.truncLSN) ELSE f0.log
                          newApp == IF didTrunc THEN Min(f0.applied, msg.truncLSN) ELSE f0.applied

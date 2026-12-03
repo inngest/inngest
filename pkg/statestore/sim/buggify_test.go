@@ -3,7 +3,6 @@ package sim
 import (
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestBuggifyDisabledIsAlwaysFalse(t *testing.T) {
@@ -15,14 +14,9 @@ func TestBuggifyDisabledIsAlwaysFalse(t *testing.T) {
 		if BuggifyHit("p.disabled", 1.0) {
 			t.Fatalf("BuggifyHit returned true while disabled")
 		}
-		if BuggifyShouldCancel("p.cancel", 1.0) {
-			t.Fatalf("BuggifyShouldCancel returned true while disabled")
-		}
 	}
-	// Yield and Delay must be safe no-ops when disabled.
+	// Yield must be a safe no-op when disabled.
 	BuggifyYield("p.yield")
-	BuggifyDelay(nil, "p.delay", time.Millisecond)
-	BuggifyDelay(NewSimClock(time.Unix(1_700_000_000, 0)), "p.delay", time.Millisecond)
 }
 
 func TestBuggifyDeterministicBySeed(t *testing.T) {
@@ -35,7 +29,7 @@ func TestBuggifyDeterministicBySeed(t *testing.T) {
 		out := make([]bool, 0, 128)
 		for i := 0; i < 64; i++ {
 			out = append(out, BuggifyHit("wal.flush", 0.5))
-			out = append(out, BuggifyShouldCancel("rep.append", 0.35))
+			out = append(out, BuggifyHit("rep.append", 0.35))
 		}
 		return out
 	}
@@ -79,25 +73,17 @@ func TestBuggifyConcurrentRaceSafety(t *testing.T) {
 	cleanup := EnableBuggify(4242)
 	defer cleanup()
 
-	simClk := NewSimClock(time.Unix(1_700_000_000, 0))
-	realClk := NewRealClock()
-
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
 			for i := 0; i < 50; i++ {
 				_ = BuggifyEnabled()
 				_ = BuggifyHit("concurrent.point", 0.5)
-				_ = BuggifyShouldCancel("concurrent.cancel", 0.25)
 				BuggifyYield("concurrent.yield")
-				BuggifyDelay(simClk, "concurrent.simdelay", time.Millisecond)
-				if id == 0 && i < 3 {
-					BuggifyDelay(realClk, "concurrent.realdelay", 50*time.Microsecond)
-				}
 			}
-		}(g)
+		}()
 	}
 	wg.Wait()
 }

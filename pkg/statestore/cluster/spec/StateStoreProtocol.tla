@@ -18,7 +18,8 @@
  *     rejected transfer starts at the commit point it recorded when it
  *     fenced.
  *   - a follower moves its commit point to the lower of the leader commit
- *     point and the last index it verified against the leader.
+ *     point and the last index it verified against the leader.  while the
+ *     leader promotes, it sends the commit point that it started at.
  *   - a truncate below the local commit point is refused.
  *
  * configs.  Areas names the parts of the protocol that Next explores.  each
@@ -27,17 +28,21 @@
  *   - StateStoreProtocol_Failover.cfg checks elections, crashes, partitions
  *     and truncates, with no transfer and no expand.
  *   - StateStoreProtocol_Transfer.cfg checks planned transfers with delayed
- *     and duplicated CmdTransferPrimary, the abort confirm and elections.
- *   - StateStoreProtocol_Expand.cfg checks shrink, catchup and expand after
- *     one failover.
+ *     and duplicated CmdTransferPrimary, the abort confirm, elections, crashes
+ *     and truncates.
+ *   - StateStoreProtocol_ExpandShrink.cfg checks shrink, catchup and expand
+ *     after one failover, with crashes.
  *   - StateStoreProtocol_Commit.cfg checks truncates and the commit rule
- *     with 3 terms and longer logs.
- *   - StateStoreProtocol_Full.cfg turns every part on.  it is too large to
- *     finish, so run it with -simulate -depth 60.
- *   - StateStoreProtocol_BugSkipAbortConfirm.cfg must fail.  it lets the old
- *     primary restore without the abort confirm.
- *   - StateStoreProtocol_Reach.cfg must fail.  each of its invariants names a
- *     scenario that the safety bounds must reach.
+ *     with 3 terms and 2 data records.
+ *   - StateStoreProtocol_DurableAcks.cfg and StateStoreProtocol_Expand.cfg
+ *     turn every part on.  they are too large to finish, so run them with
+ *     -simulate -depth 60.
+ *   - StateStoreProtocol_BugSkipAbortConfirm.cfg and
+ *     StateStoreProtocol_BugFollowerCommitBeforeConfirm.cfg must fail.  each
+ *     one puts a known bug back.
+ *   - StateStoreProtocol_Reach.cfg must fail on each of its invariants.  each
+ *     invariant names a scenario that the bounds must reach, so run it with
+ *     one invariant at a time.
  *   - StateStoreProtocol_Liveness.cfg checks liveness under finite faults.
  *   - StateStoreProtocol_Conformance.cfg is for everystate conform with
  *     StateStoreProtocolTrace.tla on traces of the real cluster.
@@ -75,9 +80,9 @@ VARIABLES
     nodeBoot,
 
     \* the CmdTransferPrimary commands in flight to the table.  the network
-    \* can delay and duplicate a command, so a command stays here after it
-    \* applies.  a command applies only at the epoch that it carries, so every
-    \* step that moves the epoch drops all of them.
+    \* can delay and duplicate a command, so a command stays here after its
+    \* proposer stops waiting for it.  a command applies only at the epoch
+    \* that it carries, so every step that moves the epoch drops all of them.
     transferCmds,
 
     \* the monotonic clock.
@@ -98,7 +103,7 @@ VARIABLES
     recoverAnchor,    \* anchor LSN of the truncate that ModeRecovering runs
     plannedTransfer,  \* Replica.plannedTransfer
     transferTarget,   \* target of the planned transfer
-    abortConfirmed,   \* the table applied the abort confirm of the fenced transfer and the node did not restore yet
+    abortConfirmed,   \* the table applied the abort confirm of the node, which did not restore yet
     localLeaseExpiry, \* 0 when the lease is revoked or expired
     openNotBefore,    \* 0 when no WaitLeaseBeforeOpen wait is pending
     acked,            \* acked[p][m] is the LSN that m acked to the replicator of p
@@ -224,6 +229,7 @@ CanCommitAsPrimary(p) ==
 
 \* the checks of Table.applyTransferPrimary.  the table cannot see the local
 \* state of the proposer, so a delayed copy of m applies whenever these hold.
+\* the spec has no degraded, draining or removed flags on the target.
 TransferCmdApplies(m) ==
     /\ m.term = term
     /\ m.from = primary
@@ -366,10 +372,16 @@ StartPromotionLocal(n, leaseExpiry) ==
     /\ expandBoot' = [expandBoot EXCEPT ![n] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![n] = commitLSN[n]]
 
+\* the term that n takes from a table that does not make it the primary.  a
+\* rebooted node that the table still lists as primary keeps its term until
+\* a new term is elected (Replica.applyTableLocked).
+DeposedTerm(n) ==
+    IF n = primary /\ localBoot[n] # primaryBoot THEN nodeTerm[n] ELSE term
+
 \* local state of n when the table says n is not the primary.  n closes,
 \* revokes its lease and stops its replicator.  its WAL stays as it is.
 DeposeLocal(n) ==
-    /\ nodeTerm' = [nodeTerm EXCEPT ![n] = term]
+    /\ nodeTerm' = [nodeTerm EXCEPT ![n] = DeposedTerm(n)]
     /\ nodePrimary' = [nodePrimary EXCEPT ![n] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![n] = {}]
     /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = {}]
@@ -385,7 +397,7 @@ DeposeLocal(n) ==
     /\ replCommit' = [replCommit EXCEPT ![n] = 0]
 
 DeposeNeeded(n) ==
-    \/ nodeTerm[n] # term
+    \/ nodeTerm[n] # DeposedTerm(n)
     \/ nodePrimary[n] # "none"
     \/ appliedInSync[n] # {}
     \/ appliedExpanding[n] # {}
@@ -542,6 +554,16 @@ ReplicateRecord(p, f) ==
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, commitLSN, recovering,
                    recoverAnchor, partitioned, reportVars, committed>>
 
+\* the commit point that the replicator of p sends to followers.  while p
+\* promotes, it sends the commit point that it started at, because the table
+\* can still elect a PreBarrierInSync member that does not have the records
+\* above it.  with the bug FollowerCommitBeforeConfirm, p sends the commit
+\* point of its replicator, which can cover its barrier before the confirm.
+SentCommit(p) ==
+    IF promoting[p] /\ "FollowerCommitBeforeConfirm" \notin Bugs
+    THEN Min2(commitLSN[p], replCommit[p])
+    ELSE replCommit[p]
+
 \* a batch or heartbeat at the same term carries a commit point of p to f,
 \* whose log is a prefix of the log of p.  f moves its commit point to the
 \* lower of that commit point and its last verified LSN.  the batch can carry
@@ -555,7 +577,7 @@ AdvanceFollowerCommit(p, f) ==
     /\ nodeTerm[p] = nodeTerm[f]
     /\ nodePrimary[f] # f
     /\ MatchingPrefixLen(durableLog[p], durableLog[f]) = Len(durableLog[f])
-    /\ \E c \in (commitLSN[f] + 1)..Min2(replCommit[p], Len(durableLog[f])) :
+    /\ \E c \in (commitLSN[f] + 1)..Min2(SentCommit(p), Len(durableLog[f])) :
            commitLSN' = [commitLSN EXCEPT ![f] = c]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars, durableLog,
                    recovering, recoverAnchor, partitioned, reportVars,
@@ -783,16 +805,18 @@ CatchupInstall(p, f) ==
                    committed>>
 
 \* f finished catchup from p and p starts to stream to f after the LSN that f
-\* reported (Replicator.RegisterExpanding).  p binds the boot of f.  the
-\* reported LSN is at most the last LSN where the logs of f and p agree.  a
-\* later batch truncates any suffix of f above it.
+\* reported (Replica.HandleCatchupDone and Replicator.RegisterExpanding).  p
+\* is in ModePrimary and the table names p at its term.  p binds the boot of
+\* f, also when f is in InSync.  the reported LSN is at most the last LSN
+\* where the logs of f and p agree.  a later batch truncates any suffix of f
+\* above it.
 RegisterExpanding(p, f) ==
     /\ nodePrimary[p] = p
     /\ ~promoting[p]
-    /\ ~plannedTransfer[p]
     /\ ~recovering[p]
+    /\ primary = p
+    /\ nodeTerm[p] = term
     /\ f \in Nodes \ {p}
-    /\ f \notin appliedInSync[p]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ ~recovering[f]
@@ -1122,8 +1146,8 @@ ConfirmTransferAbort(from) ==
 \* the table applied the abort confirm and still lists from as the primary of
 \* the term.  from restores as a closed, promoting primary at the same term
 \* (Replica.handleTransferRejected).  its commit point stays at the point it
-\* recorded when it fenced.  with the bug SkipAbortConfirm, from restores
-\* without the abort confirm.
+\* recorded when it fenced, and its engine takes that commit point.  with the
+\* bug SkipAbortConfirm, from restores without the abort confirm.
 AbortTransfer(from) ==
     /\ plannedTransfer[from]
     /\ nodePrimary[from] = "none"
@@ -1142,8 +1166,9 @@ AbortTransfer(from) ==
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![from] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![from] = 0]
     /\ acked' = [acked EXCEPT ![from] = FreshAcks(from, inSync, replCommit[from])]
+    /\ commitLSN' = [commitLSN EXCEPT ![from] = Max2(@, replCommit[from])]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, expandBoot,
-                   replCommit, durableLog, commitLSN, recovering, recoverAnchor,
+                   replCommit, durableLog, recovering, recoverAnchor,
                    partitioned, reportVars, committed>>
 
 -----------------------------------------------------------------------------
@@ -1244,11 +1269,12 @@ LivenessAbortDeadExpand(p, f) ==
     /\ partitioned[f] \/ expandBoot[p][f] # nodeBoot[f]
     /\ AbortExpand(p, f)
 
+\* Areas turns the faults and the planned operations on, as in Next.
 LivenessNext ==
-    \/ \E n \in Nodes : CausePartition(n)
-    \/ \E n \in Nodes : BudgetedCrash(n)
-    \/ \E from, to \in Nodes : BudgetedPrepareTransfer(from, to)
-    \/ \E p, f \in Nodes : BudgetedBeginExpand(p, f)
+    \/ On("partition") /\ \E n \in Nodes : CausePartition(n)
+    \/ On("crash") /\ \E n \in Nodes : BudgetedCrash(n)
+    \/ On("transfer") /\ \E from, to \in Nodes : BudgetedPrepareTransfer(from, to)
+    \/ On("expand") /\ \E p, f \in Nodes : BudgetedBeginExpand(p, f)
     \/ BudgetedTick
     \/ \E p \in Nodes : ClientWrite(p)
     \/ \E n \in Nodes : HealPartition(n)
@@ -1293,7 +1319,10 @@ LivenessFairness ==
     /\ \A p \in Nodes : WF_vars(PromoteAppendBarrier(p))
     /\ \A p, f \in Nodes : WF_vars(TruncateUnapplied(p, f))
     /\ \A p, f \in Nodes : WF_vars(EnterRecovering(p, f))
-    /\ \A f \in Nodes : WF_vars(ExecRecoverTruncate(f))
+    \* FinishRecover can end the task before the truncate, so the truncate is
+    \* enabled only now and then.  strong fairness says the task does not end
+    \* that way forever.
+    /\ \A f \in Nodes : SF_vars(ExecRecoverTruncate(f))
     /\ \A f \in Nodes : WF_vars(FinishRecover(f))
     /\ \A p, f \in Nodes : WF_vars(ReplicateRecord(p, f))
     /\ \A p, f \in Nodes : WF_vars(AdvanceFollowerCommit(p, f))
@@ -1351,13 +1380,27 @@ NoCommittedRecordLost ==
         serving[n] =>
             \A rec \in committed : LogContains(durableLog[n], rec)
 
-\* the engine commit point of a serving primary covers only final records.  a
-\* follower can take a commit point that is not final yet from a promoting
-\* primary, so this holds only for the serving primary.
+\* the engine commit point of a serving primary covers only final records.
 LocalCommitSound ==
     \A n \in Nodes :
         /\ commitLSN[n] <= Len(durableLog[n])
         /\ serving[n] => \A i \in 1..commitLSN[n] : durableLog[n][i] \in committed
+
+\* a node that the table can elect, now or after a fresh report.
+CouldElect(c) ==
+    /\ \/ c \in inSync
+       \/ minCommittedTerm < term /\ c \in preBarrierInSync
+    /\ \/ reportedTerm[c] >= minCommittedTerm
+       \/ LastTerm(durableLog[c]) >= minCommittedTerm
+
+\* every record at or below the commit point of any node is in the log of
+\* every node that the table can elect.  if a node commits a record that an
+\* electable node does not have, the election of that node drops the record,
+\* and the WAL of the first node refuses the truncate.
+CommitOnEveryElectable ==
+    \A n, c \in Nodes :
+        CouldElect(c) =>
+            \A i \in 1..commitLSN[n] : LogContains(durableLog[c], durableLog[n][i])
 
 \* the protocol never asks a node to truncate below its commit point.  if it
 \* did, the WAL would refuse and the node would need a full catchup.
@@ -1433,6 +1476,15 @@ NotTransferRace ==
 \* a restored primary that serves again at the term of its transfer.
 NotReopenAfterAbort ==
     ~(\E n \in Nodes : serving[n] /\ term = 1 /\ minCommittedTerm = 1 /\ epoch = 2 /\ inSync = Nodes)
+
+\* the table can elect a PreBarrierInSync member outside InSync, which is
+\* the second pass of Controller.PlanElect.  it needs 3 terms, so check it
+\* with the bounds of StateStoreProtocol_Commit.cfg.
+NotPreBarrierElection ==
+    ~(/\ term < MaxTerm
+      /\ epoch < MaxEpoch
+      /\ \E c \in preBarrierInSync \ inSync :
+             ElectEligible(c) /\ ValidNewISR(c, {c}))
 
 \* a rebooted follower outside InSync that has the log of the primary of
 \* term 2 up to the commit point of that primary.

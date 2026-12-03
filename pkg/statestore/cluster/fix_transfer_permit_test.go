@@ -62,8 +62,7 @@ func fixTransferPair(t *testing.T, seed uint64) (*sim.SimClock, *fixTransferCoor
 	coord := &fixTransferCoord{MemCoordinator: mem}
 	mt := cluster.NewMemTransport(clk)
 	opts := testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  30 * time.Second,
+		ackTimeout: 30 * time.Second,
 	}
 	n1 := newTestReplicaNode(t, "node-1", seed, clk, coord, mt, opts)
 	t.Cleanup(n1.close)
@@ -324,8 +323,7 @@ func TestFixTransferPermitShrinkDuringTransferReachesReplicator(t *testing.T) {
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 	opts := testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  10 * time.Second,
+		ackTimeout: 10 * time.Second,
 	}
 	p := newTestReplicaNode(t, "node-1", 9431, clk, coord, mt, opts)
 	defer p.close()
@@ -437,6 +435,14 @@ func TestFixTransferPermitStaleWriteDoesNotStageOnFollower(t *testing.T) {
 	require.NoError(t, f.replica.ApplyTable(ctx, tbl))
 	waitUntil(t, 3*time.Second, "F primary", func() bool { return f.replica.Mode() == cluster.ModePrimary })
 	require.Equal(t, cluster.ModeFollower, p.replica.Mode())
+	// F replicates its term barrier to P in the background.  the WAL of P
+	// must contain it before staged0 is read, or the barrier changes
+	// staged1 and the test fails without a stale write.
+	waitUntil(t, 3*time.Second, "P has the term barrier of F", func() bool {
+		_, _, fStaged, _ := f.eng.WALState()
+		_, _, pStaged, _ := p.eng.WALState()
+		return fStaged > 0 && pStaged == fStaged && p.eng.AppliedLSN() == pStaged
+	})
 
 	_, _, staged0, _ := p.eng.WALState()
 	applied0 := p.eng.AppliedLSN()

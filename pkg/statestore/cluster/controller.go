@@ -520,7 +520,7 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 		if cmd.Type == CmdTransferPrimary {
 			if rep, hasRep := reports[cmd.ToNode]; hasRep {
-				if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
+				if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
 					continue
 				}
 			}
@@ -603,7 +603,7 @@ func (c *Controller) PlanElect(
 			pRep := reports[shard.Primary]
 			bootMatches := c.reportBootMatches(t, reports, shard.Primary)
 			sr, hasSR := pRep.Report.Shards[shardID]
-			unhealthyReport := bootMatches && (!hasSR || sr.NeedsCatchup || sr.Term < shard.Term || (sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "deposed" || sr.Role == "recovering")))
+			unhealthyReport := bootMatches && (!hasSR || sr.NeedsCatchup || sr.Term < shard.Term || (sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "recovering")))
 			if unhealthyReport {
 				// Track legitimate ModeInit lease-drain promotion separately from
 				// post-open, missing-shard, or refused-promotion unhealthy tracking
@@ -676,7 +676,7 @@ func (c *Controller) PlanElect(
 				if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 					continue
 				}
-				if sr, hasSR := reports[n].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "deposed" || sr.Role == "catchup" || sr.Role == "recovering") {
+				if sr, hasSR := reports[n].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
 					continue
 				}
 				newInSync = append(newInSync, n)
@@ -764,7 +764,7 @@ func (c *Controller) selectElectCandidate(
 				continue
 			}
 			sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-			if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering" {
+			if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
 				continue
 			}
 			if sr.LastTerm < shard.MinCommittedTerm {
@@ -1021,7 +1021,7 @@ func (c *Controller) canControllerLatencyShrink(
 			continue
 		}
 		if rep, ok := reports[id]; ok {
-			if sr, hasSR := rep.Report.Shards[shard.ShardID]; hasSR && !sr.NeedsCatchup && sr.Role != "deposed" && sr.Role != "recovering" && max(sr.AppliedLSN, sr.DurableLSN) >= primarySR.CommittedLSN {
+			if sr, hasSR := rep.Report.Shards[shard.ShardID]; hasSR && !sr.NeedsCatchup && sr.Role != "recovering" && max(sr.AppliedLSN, sr.DurableLSN) >= primarySR.CommittedLSN {
 				otherCovers = true
 			}
 		}
@@ -1281,7 +1281,7 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 		if c.coord != nil {
 			reports := c.coord.LatestReports()
 			if rep, ok := reports[toNode]; ok {
-				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
+				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
 					return Command{}, false
 				}
 			}
@@ -1341,7 +1341,7 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 			continue
 		}
 		sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering" {
+		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
 			continue
 		}
 		if sr.LocalApplyP99US >= c.cfg.SlowPrimaryHealthyFollowerUS || sr.DiskReadP99US >= c.cfg.SlowPrimaryHealthyFollowerUS {
@@ -1481,7 +1481,7 @@ func (c *Controller) activeReplacementTarget(
 		if !c.isNodeLive(t, reports, id, nowMono) || !c.reportBootMatches(t, reports, id) {
 			continue
 		}
-		if sr, hasSR := reports[id].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
+		if sr, hasSR := reports[id].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
 			continue
 		}
 		liveOtherInSync++

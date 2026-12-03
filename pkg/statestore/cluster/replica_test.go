@@ -83,7 +83,6 @@ type testNodeOpts struct {
 	shardID                 uint32
 	bootID                  string
 	arenaBytes              int
-	commitLevel             cluster.CommitLevel
 	controller              *cluster.Controller
 	slowFollowerThresholdUS uint64
 	slowFollowerDuration    time.Duration
@@ -166,7 +165,6 @@ func newTestReplicaNode(
 		Transport:               mt.Client(addr),
 		Engine:                  eng,
 		DeferredReclaimer:       reclaimer,
-		CommitLevel:             opts.commitLevel,
 		AckTimeout:              opts.ackTimeout,
 		SlowFollowerThresholdUS: opts.slowFollowerThresholdUS,
 		SlowFollowerDuration:    opts.slowFollowerDuration,
@@ -216,12 +214,11 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 
 func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		rf          int
-		commitLevel cluster.CommitLevel
+		name string
+		rf   int
 	}{
-		{name: "RF2_CommitLevelAll", rf: 2, commitLevel: cluster.CommitLevelAll},
-		{name: "RF3_CommitLevelAll", rf: 3, commitLevel: cluster.CommitLevelAll},
+		{name: "RF2_CommitLevelAll", rf: 2},
+		{name: "RF3_CommitLevelAll", rf: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -241,9 +238,8 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 					BootID: fmt.Sprintf("boot-%d", i+1),
 				}
 				nodes[i] = newTestReplicaNode(t, id, uint64(1000+i*500), clk, coord, mt, testNodeOpts{
-					shardID:     1,
-					bootID:      fmt.Sprintf("boot-%d", i+1),
-					commitLevel: tc.commitLevel,
+					shardID: 1,
+					bootID:  fmt.Sprintf("boot-%d", i+1),
 				})
 				defer nodes[i].close()
 			}
@@ -632,11 +628,8 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 		// Pure PacificA deposition: node-1 steps down directly to ModeFollower
 		// without local rollback; committed run remains visible while the
 		// uncommitted run stays hidden until node-2 truncates it in-band.
-		if err := n1.replica.RecoverFromDeposition(ctx, "", nil); err != nil {
-			t.Fatalf("RecoverFromDeposition: %v", err)
-		}
-		if exists, _ := n1.eng.Exists(ctx, committedID); !exists {
-			t.Fatal("committed run must remain present after deposition")
+		if mode := n1.replica.Mode(); mode != cluster.ModeFollower {
+			t.Fatalf("deposed node-1 mode = %s, want follower", mode)
 		}
 
 		// Heal partition, promote node-2 as term 2 primary (waiting out its local
@@ -663,6 +656,9 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 		}
 		if exists, _ := n1.eng.Exists(ctx, postID); !exists {
 			t.Fatal("recovered node-1 must replicate post-deposition writes from node-2")
+		}
+		if exists, _ := n1.eng.Exists(ctx, committedID); !exists {
+			t.Fatal("committed run must remain present after deposition")
 		}
 	})
 
@@ -737,8 +733,8 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 
 		// Recover deposed node-1 (shrunk out of InSync) via catchup from node-2.
 		catchupFS := sim.NewSimFS(sim.NewRand(5199))
-		if err := n1.replica.RecoverFromDeposition(ctx, n2.addr, catchupFS); err != nil {
-			t.Fatalf("RecoverFromDeposition: %v", err)
+		if err := n1.replica.RunCatchup(ctx, n2.addr, catchupFS); err != nil {
+			t.Fatalf("RunCatchup: %v", err)
 		}
 		if exists, _ := n1.eng.Exists(ctx, id2); !exists {
 			t.Fatal("deposed node-1 must contain id2 after catchup recovery")

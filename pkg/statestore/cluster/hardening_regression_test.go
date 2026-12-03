@@ -36,7 +36,6 @@ func TestPowerLossSingleSurvivorElection(t *testing.T) {
 				},
 				rf:           2,
 				numRunShards: 1,
-				commitLevel:  cluster.CommitLevelAll,
 			})
 
 			sid := gc.coord.Table().RunShardIDs[0]
@@ -295,7 +294,6 @@ func TestReplicatorCommittedLSNDoesNotAdvanceBeforeWaitLocal(t *testing.T) {
 			Replicas:    []string{"p"},
 			InSync:      []string{"p"},
 			Clock:       clk,
-			CommitLevel: cluster.CommitLevelAll,
 			OnCommitted: func(lsn uint64) { onCommitted.Store(lsn) },
 		})
 		defer rep.Stop()
@@ -352,7 +350,6 @@ func TestReplicatorCommittedLSNDoesNotAdvanceBeforeWaitLocal(t *testing.T) {
 			InSync:      []string{"p", "f"},
 			Clock:       clk,
 			Transport:   mt.Client("p"),
-			CommitLevel: cluster.CommitLevelAll,
 			OnCommitted: func(lsn uint64) { onCommitted.Store(lsn) },
 		})
 		defer rep.Stop()
@@ -414,7 +411,6 @@ func TestReplicatorCommittedLSNDoesNotAdvanceBeforeWaitLocal(t *testing.T) {
 			InSync:       []string{"p", "f"},
 			Clock:        clk,
 			Transport:    mt.Client("p"),
-			CommitLevel:  cluster.CommitLevelAll,
 			RetryBackoff: time.Millisecond,
 		})
 		defer rep.Stop()
@@ -440,7 +436,6 @@ func TestReplicatorCommittedLSNDoesNotAdvanceBeforeWaitLocal(t *testing.T) {
 			Replicas:    []string{"p"},
 			InSync:      []string{"p"},
 			Clock:       clk,
-			CommitLevel: cluster.CommitLevelAll,
 			OnCommitted: func(lsn uint64) { onCommitted.Store(lsn) },
 			VerifyPrimaryLease: func() error {
 				return cluster.ErrNotPrimary
@@ -642,7 +637,6 @@ func TestTableGatedLeaseRenewalDeposesOnlyAffectedShard(t *testing.T) {
 		},
 		rf:           2,
 		numRunShards: 4,
-		commitLevel:  cluster.CommitLevelAll,
 	})
 
 	tbl := gc.coord.Table()
@@ -658,12 +652,13 @@ func TestTableGatedLeaseRenewalDeposesOnlyAffectedShard(t *testing.T) {
 	// Elect n2 as primary on deposedSID only; keptSID stays on n1.
 	srDep, _ := gc.coord.Table().Shard(deposedSID)
 	_, err := gc.coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdElectPrimary,
-		ShardID:       deposedSID,
-		ExpectedEpoch: srDep.Epoch,
-		ExpectedTerm:  srDep.Term,
-		NodeID:        "n2",
-		CandidateTerm: srDep.Term,
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         deposedSID,
+		ExpectedEpoch:   srDep.Epoch,
+		ExpectedTerm:    srDep.Term,
+		NodeID:          "n2",
+		CandidateBootID: gc.coord.Table().Nodes["n2"].BootID,
+		CandidateTerm:   srDep.Term,
 	})
 	require.NoError(t, err)
 
@@ -745,11 +740,12 @@ func TestPromotingModeInitReplicaDeposedByReportNeverOpens(t *testing.T) {
 	// Unplanned election moves shard to candNode at Term 2 (WaitLeaseBeforeOpen=true).
 	sr1, _ = coord.Table().Shard(sid)
 	tbl2, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdElectPrimary,
-		ShardID:       sid,
-		ExpectedEpoch: sr1.Epoch,
-		NodeID:        candNode.ID(),
-		CandidateTerm: sr1.Term,
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         sid,
+		ExpectedEpoch:   sr1.Epoch,
+		NodeID:          candNode.ID(),
+		CandidateBootID: coord.Table().Nodes[candNode.ID()].BootID,
+		CandidateTerm:   sr1.Term,
 	})
 	require.NoError(t, err)
 	require.True(t, tbl2.Shards[sid].WaitLeaseBeforeOpen)
@@ -1187,12 +1183,12 @@ func TestPrepareTransferNotRePromotedByUnrelatedTableVersionBump(t *testing.T) {
 	require.False(t, primNode.Replica(sid).IsOpen())
 	require.True(t, primNode.Replica(sid).HasPlannedTransfer(sr.Term))
 
-	// Bump Table.Version with an unrelated protocol update (same Term for sid).
+	// Bump Table.Version with an unrelated node registration (same Term for sid).
+	primRow, ok := coord.Table().Node(sr.Primary)
+	require.True(t, ok)
 	bumped, err := coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		NodeID:          sr.Primary,
-		ProtocolKey:     "test-proto",
-		ProtocolVersion: 2,
+		Type: cluster.CmdRegisterNode,
+		Node: primRow,
 	})
 	require.NoError(t, err)
 	require.Greater(t, bumped.Version, tbl.Version)
@@ -1734,9 +1730,9 @@ func TestExecuteMoveShardRejectsNonMemberFromNode(t *testing.T) {
 // DecodeTable ignore unknown forward-compatible JSON fields so mixed-version
 // rolling upgrades never diverge Raft FSMs.
 func TestRollingUpgradeUnknownJSONFieldsTolerated(t *testing.T) {
-	cmd, err := cluster.DecodeCommand([]byte(`{"type":"set_protocol","node_id":"n1","protocol_key":"p","protocol_version":2,"future_field":"v2"}`))
+	cmd, err := cluster.DecodeCommand([]byte(`{"type":"remove_node","node_id":"n1","future_field":"v2"}`))
 	require.NoError(t, err)
-	require.Equal(t, cluster.CmdSetProtocol, cmd.Type)
+	require.Equal(t, cluster.CmdRemoveNode, cmd.Type)
 	require.Equal(t, "n1", cmd.NodeID)
 
 	tbl, err := cluster.DecodeTable([]byte(`{"version":1,"rf":2,"nodes":{},"shards":{},"future_table_field":123}`))

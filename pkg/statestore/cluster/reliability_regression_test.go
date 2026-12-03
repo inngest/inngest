@@ -33,7 +33,6 @@ func TestQuickPrimaryRestartPreservesCommittedWrites(t *testing.T) {
 		},
 		rf:           2,
 		numRunShards: 1,
-		commitLevel:  cluster.CommitLevelAll,
 	})
 
 	shardID := gc.coord.Table().RunShardIDs[0]
@@ -208,7 +207,6 @@ func TestFollowerOverlapVerificationAndPrimaryAckClamping(t *testing.T) {
 		Clock:        clk,
 		Transport:    mt,
 		Tail:         tail,
-		CommitLevel:  cluster.CommitLevelTwo,
 		RetryBackoff: 5 * time.Millisecond,
 	})
 	defer rep.Stop()
@@ -327,11 +325,12 @@ func TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch(t *testing.T) {
 	// the newer table via n.currentTable() even if reply.Table is nil on a
 	// second report.
 	_, err = gc.coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdElectPrimary,
-		ShardID:       sid,
-		ExpectedEpoch: s0.Epoch,
-		NodeID:        other,
-		CandidateTerm: s0.Term,
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         sid,
+		ExpectedEpoch:   s0.Epoch,
+		NodeID:          other,
+		CandidateBootID: gc.coord.Table().Nodes[other].BootID,
+		CandidateTerm:   s0.Term,
 	})
 	require.NoError(t, err)
 
@@ -530,16 +529,15 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	var primaryDur atomic.Uint64
 	tail := cluster.NewTail(0, 0)
 	rep := cluster.NewReplicator(cluster.ReplicatorConfig{
-		ShardID:     1,
-		NodeID:      "p",
-		Epoch:       1,
-		Term:        1,
-		Replicas:    []string{"p", "f1", "f2"},
-		InSync:      []string{"p", "f1", "f2"},
-		Clock:       clk,
-		Transport:   mt,
-		Tail:        tail,
-		CommitLevel: cluster.CommitLevelTwo,
+		ShardID:   1,
+		NodeID:    "p",
+		Epoch:     1,
+		Term:      1,
+		Replicas:  []string{"p", "f1", "f2"},
+		InSync:    []string{"p", "f1"},
+		Clock:     clk,
+		Transport: mt,
+		Tail:      tail,
 		FlushPrimaryWAL: func() (uint64, error) {
 			flushedWAL.Store(true)
 			return primaryDur.Load(), nil
@@ -547,11 +545,13 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	})
 	defer rep.Stop()
 
-	// Write commits via f1 while f2 lags at LSN 0.
+	// Write commits via f1 while f2 is outside InSync, then f2 joins InSync
+	// before it acks LSN 1.
 	require.NoError(t, rep.Replicate(ctx, wal.Record{ShardID: 1, Term: 1, LSN: 1, PrefixHash: 0x1}))
 	require.Equal(t, uint64(1), rep.CommittedLSN())
 	require.Equal(t, uint64(1), rep.PeerAckedLSN("f1"))
 	require.Equal(t, uint64(0), rep.PeerAckedLSN("f2"))
+	rep.UpdateMembers(2, 1, []string{"p", "f1", "f2"}, []string{"p", "f1", "f2"}, nil)
 
 	// Shrinking f1 MUST be forbidden (f2 lags behind committedLSN=1), whereas
 	// shrinking lagging f2 is allowed because f1 covers committedLSN=1.
@@ -560,7 +560,7 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 
 	// Shrink f2 out of InSync (leaving only f1). Dropping to RF=1 by shrinking
 	// f1 requires primary WAL flush durable >= committedLSN.
-	rep.UpdateMembers(2, 1, []string{"p", "f1", "f2"}, []string{"p", "f1"}, nil)
+	rep.UpdateMembers(3, 1, []string{"p", "f1", "f2"}, []string{"p", "f1"}, nil)
 	primaryDur.Store(0)
 	require.False(t, rep.CanShrinkPeer("f1"), "dropping to RF=1 must fail if primary WAL is not durable up to committedLSN")
 	require.True(t, flushedWAL.Load())
@@ -864,7 +864,6 @@ func TestNodeOptionsAndRemoteCoordinatorNonVoter(t *testing.T) {
 			cluster.WithClock(clk),
 			cluster.WithCoordinator(coord),
 			cluster.WithTransport(mt.Client(addr)),
-			cluster.WithCommitLevel(cluster.CommitLevelAll),
 			cluster.WithEngineOptions(engine.WithMaxRuns(128)),
 		)
 		require.NoError(t, err)
@@ -955,7 +954,6 @@ func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
 		cluster.WithClock(clk),
 		cluster.WithCoordinator(coord),
 		cluster.WithTransport(mt.Client("n1:9000")),
-		cluster.WithCommitLevel(cluster.CommitLevelAll),
 	)
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -1759,31 +1757,10 @@ func TestHardTimeoutShrinkRespectsRF1CircuitBreakerForLivePeers(t *testing.T) {
 	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, sid1, f1, s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch))
 }
 
-// TestRejectCommitLevelTwoAndRemovedNodeDoesNotResurrect verifies that
-// NewNode and NewReplica reject unsupported CommitLevelTwo configurations, and
-// that a node explicitly removed via CmdRemoveNode does not re-register itself
-// on subsequent heartbeats.
-func TestRejectCommitLevelTwoAndRemovedNodeDoesNotResurrect(t *testing.T) {
+// TestRemovedNodeDoesNotResurrect verifies that a node explicitly removed via
+// CmdRemoveNode does not re-register itself on subsequent heartbeats.
+func TestRemovedNodeDoesNotResurrect(t *testing.T) {
 	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
-	wfs := sim.NewSimFS(sim.NewRand(7701))
-
-	_, err := cluster.NewNode(cluster.NodeConfig{
-		NodeID:      "bad-node",
-		Addr:        "bad:9000",
-		BootID:      "b1",
-		WALFS:       wfs,
-		Clock:       clk,
-		CommitLevel: cluster.CommitLevelTwo,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-	_, err = cluster.NewReplica(cluster.ReplicaConfig{
-		ShardID:     1,
-		NodeID:      "bad-node",
-		CommitLevel: cluster.CommitLevelTwo,
-	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 
 	// Verify removed node does not re-register itself on subsequent SendReport calls.
 	gc := newGateCluster(t, gateClusterOpts{
@@ -1806,7 +1783,7 @@ func TestRejectCommitLevelTwoAndRemovedNodeDoesNotResurrect(t *testing.T) {
 	}
 	require.NotEmpty(t, spare)
 
-	_, err = gc.coord.Propose(ctx, cluster.Command{
+	_, err := gc.coord.Propose(ctx, cluster.Command{
 		Type:   cluster.CmdRemoveNode,
 		NodeID: spare,
 	})
@@ -1974,7 +1951,6 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 		rf:            3,
 		numRunShards:  1,
 		numIdemShards: 1,
-		commitLevel:   cluster.CommitLevelAll,
 	})
 	sid := gc.coord.Table().RunShardIDs[0]
 

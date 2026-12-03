@@ -269,7 +269,6 @@ func TestFixCommitRuleEngineCommitRaisedBeforeWaitersWake(t *testing.T) {
 		Clock:       clk,
 		Transport:   mt.Client("n1:9000"),
 		Tail:        cluster.NewTail(0, 0),
-		CommitLevel: cluster.CommitLevelAll,
 		ResolveAddr: func(id string) string { return id + ":9000" },
 		OnCommitted: func(lsn uint64) {
 			// the peer goroutine is slow to raise the store's commit point.

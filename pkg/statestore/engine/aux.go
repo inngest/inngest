@@ -1883,6 +1883,27 @@ func (s *claimStore) tryClaimWithHooks(
 	return s.newClaimHandleWithHook(st, ck, token, beforeRelease), nil
 }
 
+// hasDifferentLiveToken reports whether ck currently holds an unexpired active
+// hot claim with a token different from token.
+func (s *claimStore) hasDifferentLiveToken(ck claimKey, token uint64, currentNowMS int64) bool {
+	if s.closed.Load() {
+		return false
+	}
+	st := s.stripeFor(ck)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if s.closed.Load() || len(st.slots) == 0 {
+		return false
+	}
+	st.sweepExpiredLocked(currentNowMS, auxMaxSweepPop)
+	slot := st.findSlotLocked(ck)
+	if slot == NilSlot {
+		return false
+	}
+	ent := &st.slots[slot]
+	return ent.occupied && !ent.released && currentNowMS < ent.expiresAtMS && ent.token != token
+}
+
 // replayClaim installs a persisted finalization claim during WAL replay,
 // maintaining ascending expiresAtMS FIFO order.  existing WAL files can have a
 // second record for the same token, which renews the claim.  while that record
@@ -1893,15 +1914,7 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 		return ErrArenaClosed
 	}
 	// Advance nextToken past replayed tokens so post-recovery claims never collide.
-	for {
-		cur := s.nextToken.Load()
-		if token <= cur {
-			break
-		}
-		if s.nextToken.CompareAndSwap(cur, token) {
-			break
-		}
-	}
+	s.advanceNextToken(token)
 	if currentNowMS >= expiresAtMS {
 		return nil
 	}

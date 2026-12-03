@@ -103,14 +103,6 @@ func WithTransport(tr RPCTransport) NodeOption {
 	}
 }
 
-// WithCommitLevel configures the replication commit quorum level for shards
-// mounted on this node.
-func WithCommitLevel(lvl CommitLevel) NodeOption {
-	return func(c *NodeConfig) {
-		c.CommitLevel = lvl
-	}
-}
-
 // WithEngineOptions appends engine options applied to every mounted run shard.
 func WithEngineOptions(opts ...engine.Option) NodeOption {
 	return func(c *NodeConfig) {

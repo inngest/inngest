@@ -29,10 +29,10 @@ EXTENDS Naturals, Sequences, ActorSchedule
 
 CONSTANTS MaxTerm, MaxVer, MaxOp, MaxQ,
   BugV7, BugM3, BugDetach, BugA2, BugC1, BugM2, BugRevokeOld, BugOrder,
-  BugG11, BugL, BugUnfence, BugStop
+  BugG11, BugL, BugUnfence, BugStop, BugBatchPlanned, BugBatchSnap
 
 VARIABLES s, open, lease, fence, rep, q, drain, tasks, cg, rpc, ackc, stops,
-          tbl, stopDue, badDrop,
+          tbl, stopDue, badDrop, batch,
           next   \* the number of entries of Events that the loop handled
 
 A == INSTANCE ReplicaActor WITH Trace <- TRUE
@@ -69,4 +69,5 @@ CatchupTruncateExclusive == A!CatchupTruncateExclusive
 TablesMonotonic == A!TablesMonotonic
 NoLeakOnAbandon == A!NoLeakOnAbandon
 TaskFenceStable == A!TaskFenceStable
+NoLaterBatchDuringTransfer == A!NoLaterBatchDuringTransfer
 =============================================================================

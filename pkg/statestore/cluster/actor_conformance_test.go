@@ -64,7 +64,9 @@ func (r *actorTraceRecorder) sink(ev cluster.TraceEvent) {
 	if !strings.HasPrefix(ev.Action, "Actor.") {
 		return
 	}
-	key, _ := ev.State["replica"].(string)
+	// the event keeps the Replica reachable, so no later Replica of the test
+	// gets the same address and the same key.
+	key := fmt.Sprintf("%p", ev.State["replica"])
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	tr := r.traces[key]
@@ -90,6 +92,18 @@ func (r *actorTraceRecorder) markStopped(rep *cluster.Replica) {
 	defer r.mu.Unlock()
 	if tr := r.traces[key]; tr != nil && tr.stopAt < 0 {
 		tr.stopAt = len(tr.events)
+	}
+}
+
+// markNodeStopped records that Replica.Stop returned for every replica of
+// nodeID.  Node.Close stops each replica of the node.
+func (r *actorTraceRecorder) markNodeStopped(nodeID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, tr := range r.traces {
+		if tr.nodeID == nodeID && tr.stopAt < 0 {
+			tr.stopAt = len(tr.events)
+		}
 	}
 }
 
@@ -180,11 +194,15 @@ func actorConformFiles(tr actorTrace) (string, []string, int) {
 		}
 		term, _ := m["term"].(uint64)
 		primary, _ := m["primary"].(string)
+		primaryBoot, _ := m["boot"].(string)
 		member, _ := m["member"].(bool)
+		boot, _ := st["boot_id"].(string)
 		p := "other"
 		switch {
 		case !member:
 			p = "gone"
+		case primary == tr.nodeID && primaryBoot != "" && boot != "" && primaryBoot != boot:
+			p = "stale"
 		case primary == tr.nodeID:
 			p = "me"
 		}
@@ -235,6 +253,7 @@ func actorConformFiles(tr actorTrace) (string, []string, int) {
 			"ptrunc":   st["pending_truncate"],
 			"cat":      st["catchup"],
 			"deposing": st["depose_wait"],
+			"retry":    st["confirm_retry"],
 			"...":      0,
 		}
 	}
@@ -260,6 +279,7 @@ func actorConformFiles(tr actorTrace) (string, []string, int) {
 				"ptrunc":   false,
 				"cat":      false,
 				"deposing": false,
+				"retry":    false,
 				"...":      0,
 			},
 			"rep": "none",
@@ -285,8 +305,10 @@ func actorConformFiles(tr actorTrace) (string, []string, int) {
 		case "evHigherTermDepose":
 			x = term
 		case "evReportAck":
+			// the handler renewed, so the report came after the last lease
+			// floor.  the trace does not know fl, so v is above any fl.
 			if renews {
-				x = term
+				x, v = term, 1_000_000_000
 			}
 		case "evStop":
 			x = 1
@@ -296,7 +318,9 @@ func actorConformFiles(tr actorTrace) (string, []string, int) {
 			x, v = op, okNum
 		case "evPromoteComplete":
 			x, v, tv = op, term, uint64(denseOf(ev.State, "event_table"))
-		case "evPromoteReplicatorReady", "evPromoteHandoff", "evPromoteFailed",
+		case "evPromoteHandoff":
+			x, v = op, okNum
+		case "evPromoteReplicatorReady", "evPromoteFailed",
 			"evTransferPreFenceAbort", "evTransferEnterFollower":
 			x, v = op, term
 		case "evTransferCommitted":
@@ -378,6 +402,9 @@ func checkActorConform(t *testing.T, everystateBin string, tr actorTrace) int {
 			tr.nodeID, tr.shardID, err, string(out), module)
 	}
 	t.Logf("replica %s/%d: %d events conform: %s", tr.nodeID, tr.shardID, n, strings.TrimSpace(string(out)))
+	if os.Getenv("STATESTORE_ACTOR_TRACE_DUMP") != "" {
+		t.Logf("replica %s/%d trace:\n%s\n%s", tr.nodeID, tr.shardID, module, strings.Join(obs, "\n"))
+	}
 	return n
 }
 
@@ -443,7 +470,6 @@ func newActorNode(
 		Transport:         mt.Client(addr),
 		Engine:            eng,
 		DeferredReclaimer: reclaimer,
-		CommitLevel:       cluster.CommitLevelAll,
 		AckTimeout:        150 * time.Millisecond,
 		ProposeFunc:       propose,
 		TraceSink:         rec.sink,
@@ -811,11 +837,22 @@ func TestActorConformAbandonedCaller(t *testing.T) {
 		cancel()
 		<-done
 	}
+	// a second caller of each node waits for the reply.
+	for _, n := range []*actorNode{n2, n1} {
+		applied := make(chan error, 1)
+		go func() { applied <- n.replica.ApplyTable(ctx, tbl2) }()
+		hygieneWait(t, "ApplyTable returns", func() bool {
+			clk.Advance(20 * time.Millisecond)
+			select {
+			case <-applied:
+				return true
+			default:
+				return false
+			}
+		})
+	}
 	hygieneWait(t, "n2 is a follower and n1 promotes", func() bool {
-		clk.Advance(5 * time.Millisecond)
-		for _, n := range []*actorNode{n2, n1} {
-			_ = n.replica.ApplyTable(ctx, tbl2)
-		}
+		clk.Advance(20 * time.Millisecond)
 		grantLease(n1.replica, clk, 30*time.Second)
 		return n2.replica.Mode() == cluster.ModeFollower && n2.replica.Replicator() == nil &&
 			n1.replica.Mode() == cluster.ModePrimary
@@ -942,7 +979,6 @@ func runActorChaosSeed(t *testing.T, seed uint64, rec *actorTraceRecorder) {
 		rf:             3,
 		numRunShards:   1,
 		numIdemShards:  1,
-		commitLevel:    cluster.CommitLevelAll,
 		reportInterval: 300 * time.Millisecond,
 		traceSink:      rec.sink,
 		engineOpts: []engine.Option{
@@ -1013,6 +1049,7 @@ func runActorChaosSeed(t *testing.T, seed uint64, rec *actorTraceRecorder) {
 			id := gc.nodeOrder[rng.IntN(len(gc.nodeOrder))]
 			if gc.nodes[id] != nil {
 				gc.crashNode(id, sim.PowerLossDropAll)
+				rec.markNodeStopped(id)
 				settle(time.Duration(200+rng.IntN(1500)) * time.Millisecond)
 				boots[id]++
 				gc.restartNode(id, fmt.Sprintf("%s-boot-%d", id, boots[id]+1))
@@ -1023,4 +1060,7 @@ func runActorChaosSeed(t *testing.T, seed uint64, rec *actorTraceRecorder) {
 		settle(400 * time.Millisecond)
 	}
 	gc.close()
+	for _, id := range gc.nodeOrder {
+		rec.markNodeStopped(id)
+	}
 }

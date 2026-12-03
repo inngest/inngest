@@ -453,7 +453,6 @@ func TestGapIdemFullCatchupKeysSurviveWithTwoRunShards(t *testing.T) {
 		rf:            2,
 		numRunShards:  2,
 		numIdemShards: 1,
-		commitLevel:   cluster.CommitLevelAll,
 	})
 
 	runWithClock := func(desc string, fn func()) {
@@ -642,9 +641,9 @@ func TestGapFollowerRefusesBoundaryBatchWithWrongPrefixHash(t *testing.T) {
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 
-	nA := newTestReplicaNode(t, "node-a", 47_201, clk, coord, mt, testNodeOpts{bootID: "boot-a", commitLevel: cluster.CommitLevelAll})
+	nA := newTestReplicaNode(t, "node-a", 47_201, clk, coord, mt, testNodeOpts{bootID: "boot-a"})
 	defer nA.close()
-	nB := newTestReplicaNode(t, "node-b", 47_202, clk, coord, mt, testNodeOpts{bootID: "boot-b", commitLevel: cluster.CommitLevelAll})
+	nB := newTestReplicaNode(t, "node-b", 47_202, clk, coord, mt, testNodeOpts{bootID: "boot-b"})
 	defer nB.close()
 	tbl, err := coord.Propose(ctx, cluster.Command{
 		Type: cluster.CmdInit,
@@ -821,7 +820,6 @@ func TestGapReplicatorDropsAckCreditAboveTruncateAnchor(t *testing.T) {
 		InSync:       []string{"p", "f", "g"},
 		Clock:        clk,
 		Transport:    mt.Client("p"),
-		CommitLevel:  cluster.CommitLevelAll,
 		RetryBackoff: time.Millisecond,
 	})
 	defer rep.Stop()
@@ -888,7 +886,6 @@ func TestGapForcedElectWaitsForOldLeaseBeforeOpen(t *testing.T) {
 		rf:             3,
 		numRunShards:   1,
 		numIdemShards:  0,
-		commitLevel:    cluster.CommitLevelAll,
 		partitionable:  true,
 		reportInterval: 200 * time.Millisecond,
 	})

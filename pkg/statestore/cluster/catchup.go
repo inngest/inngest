@@ -722,9 +722,6 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 				leaderCommitted = rc
 			}
 		}
-		if !peerDecodesLiveCommit(r.currentTableForPropose(), sess.followerID) {
-			leaderCommitted = 0
-		}
 		msg := CatchupLiveBatchMsg{
 			ShardID:            r.shardID,
 			SessionID:          sess.sessionID,
@@ -1242,6 +1239,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	defer r.emitActorTask("Actor.TaskEnd", "catchup", 0)
 	epoch := beginRes.epoch
 	term := beginRes.term
+	r.waitBatchesOutside()
 
 	// Start from a clean isolated catchup directory.
 	_ = wipeFileStore(catchupFS)

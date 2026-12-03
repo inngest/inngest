@@ -2291,7 +2291,9 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 				cur := &cst.slots[slot]
 				if cur.occupied && cur.keyDigest == cand.Key {
 					if cur.token == cand.Token && !cur.released {
-						if cur.expiresAtMS == cand.ExpiresAtMS {
+						// a claim with releasePending stays hot, so its release
+						// writes IsReleased to the aux spill store after commit.
+						if cur.expiresAtMS == cand.ExpiresAtMS && !cur.releasePending {
 							cst.freeSlotLocked(slot)
 							removed++
 							if cst == trackStripe {
@@ -2417,14 +2419,33 @@ func (e *Engine) restoreDeleteTombstoneWithSpill(ik idemKey, runID ulid.ULID, ex
 // replayClaimWithSpill restores a finalization claim into e.claims during WAL
 // recovery, spilling the target stripe to e.auxSpill on demand if full.
 func (e *Engine) replayClaimWithSpill(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64, currentNowMS int64) error {
-	// follower apply and an unbounded rebuild apply only committed records.  a
-	// restart and a bounded rebuild also replay records above the commit point.
+	// follower apply applies only committed records.  a restart and a rebuild
+	// also replay records above the commit point.
 	commitLSN := uint64(math.MaxUint64)
 	if e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() {
 		commitLSN = e.committedLSN.Load()
+		// An uncommitted re-claim with a new token (for example after an
+		// uncommitted release of an older committed claim) must not overwrite
+		// the committed hot claim or its walLSN before it commits. Defer it in
+		// WAL order behind the pending release so snapshots and WAL reclaim
+		// continue to see the committed claim until this record commits.
+		if walLSN > commitLSN && (e.claims.hasDifferentLiveToken(ck, token, currentNowMS) || e.hasAwaitingClaimRelease(ck)) {
+			e.awaitClaimReplayCommit(ck, token, expiresAtMS, walLSN)
+			return nil
+		}
 	}
 	for {
 		err := e.claims.replayClaim(ck, token, expiresAtMS, walLSN, commitLSN, currentNowMS)
+		if err == nil && e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, currentNowMS) {
+			// a snapshot flush can have written this claim to the aux spill
+			// store.  without everSpilled, a release frees only the hot claim.
+			st := e.claims.stripeFor(ck)
+			st.mu.Lock()
+			if slot := st.findSlotLocked(ck); slot != NilSlot && st.slots[slot].token == token {
+				st.slots[slot].everSpilled = true
+			}
+			st.mu.Unlock()
+		}
 		if !errors.Is(err, ErrClaimFull) || e.auxSpill == nil {
 			return err
 		}
@@ -2705,6 +2726,12 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			if live {
 				return true
 			}
+			// a Delete or Migrate above the commit point replaced this cold
+			// record.  the committed state reads the record until that WAL
+			// record commits, and a snapshot or a truncate then needs it.
+			if e.coldDeleteAwaitingCommitFor(runID, oldLoc) {
+				return true
+			}
 			// a crash rolls back a Delete or Migrate whose WAL record is not
 			// durable, and the run then needs its cold records again.
 			delLSN = max(delLSN, e.unpersistedColdDeleteLSN(runID))
@@ -2792,23 +2819,32 @@ type coldDeleteAwaitingCommit struct {
 }
 
 // deferColdDeleteUntilCommit records a cold delete for
-// queueCommittedColdDeletesLocked.  it returns false when runID already has a
-// cold delete that waits, and the caller then deletes loc at once.
-func (e *Engine) deferColdDeleteUntilCommit(runID ulid.ULID, gen uint32, loc cold.ColdLoc, lsn uint64) bool {
+// queueCommittedColdDeletesLocked.  a run can have more than one waiting cold
+// delete, one for each cold record that a Delete or Migrate replaced.
+func (e *Engine) deferColdDeleteUntilCommit(runID ulid.ULID, gen uint32, loc cold.ColdLoc, lsn uint64) {
 	e.tombMu.Lock()
 	defer e.tombMu.Unlock()
-	if _, ok := e.coldDeletesAwaitingCommit[runID]; ok {
-		return false
-	}
 	if e.coldDeletesAwaitingCommit == nil {
-		e.coldDeletesAwaitingCommit = make(map[ulid.ULID]coldDeleteAwaitingCommit)
+		e.coldDeletesAwaitingCommit = make(map[ulid.ULID][]coldDeleteAwaitingCommit)
 	}
-	e.coldDeletesAwaitingCommit[runID] = coldDeleteAwaitingCommit{
+	e.coldDeletesAwaitingCommit[runID] = append(e.coldDeletesAwaitingCommit[runID], coldDeleteAwaitingCommit{
 		gen: gen,
 		loc: loc,
 		lsn: lsn,
+	})
+}
+
+// coldDeleteAwaitingCommitFor reports whether a cold delete of the record at
+// loc waits for its WAL record to commit.
+func (e *Engine) coldDeleteAwaitingCommitFor(runID ulid.ULID, loc cold.ColdLoc) bool {
+	e.tombMu.Lock()
+	defer e.tombMu.Unlock()
+	for _, del := range e.coldDeletesAwaitingCommit[runID] {
+		if del.loc == loc {
+			return true
+		}
 	}
-	return true
+	return false
 }
 
 // queueCommittedColdDeletesLocked queues in the cold store each waiting cold
@@ -2823,13 +2859,22 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 	}
 	var ready []readyDelete
 	e.tombMu.Lock()
-	for runID, del := range e.coldDeletesAwaitingCommit {
-		if del.lsn <= committed {
+	for runID, dels := range e.coldDeletesAwaitingCommit {
+		waiting := dels[:0]
+		for _, del := range dels {
+			if del.lsn > committed {
+				waiting = append(waiting, del)
+				continue
+			}
 			ready = append(ready, readyDelete{
 				runID: runID,
 				del:   del,
 			})
+		}
+		if len(waiting) == 0 {
 			delete(e.coldDeletesAwaitingCommit, runID)
+		} else {
+			e.coldDeletesAwaitingCommit[runID] = waiting
 		}
 	}
 	if len(ready) > 0 {
@@ -2856,12 +2901,10 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 			// in unpersistedColdDeletes stay until then.
 			e.tombMu.Lock()
 			if e.coldDeletesAwaitingCommit == nil {
-				e.coldDeletesAwaitingCommit = make(map[ulid.ULID]coldDeleteAwaitingCommit)
+				e.coldDeletesAwaitingCommit = make(map[ulid.ULID][]coldDeleteAwaitingCommit)
 			}
 			for _, rest := range ready[i:] {
-				if _, ok := e.coldDeletesAwaitingCommit[rest.runID]; !ok {
-					e.coldDeletesAwaitingCommit[rest.runID] = rest.del
-				}
+				e.coldDeletesAwaitingCommit[rest.runID] = append(e.coldDeletesAwaitingCommit[rest.runID], rest.del)
 			}
 			e.tombMu.Unlock()
 			return err
@@ -2962,10 +3005,11 @@ func (e *Engine) clearFlushedColdDeletes(flushed []cold.TombstoneEntry) uint64 {
 
 // clearUnpersistedColdDelete removes an unpersisted cold-delete pin when
 // cold.DeleteRun fails without queueing a tombstone, preventing a leaked pin
-// from permanently blocking WAL reclamation.
-func (e *Engine) clearUnpersistedColdDelete(runID ulid.ULID, gen uint32) {
+// from permanently blocking WAL reclamation.  a pin below lsn belongs to an
+// earlier Delete or Migrate of the run, and it stays.
+func (e *Engine) clearUnpersistedColdDelete(runID ulid.ULID, gen uint32, lsn uint64) {
 	e.tombMu.Lock()
-	if cur, ok := e.unpersistedColdDeletes[runID]; ok && cur.gen <= gen && cur.queuedGen < gen {
+	if cur, ok := e.unpersistedColdDeletes[runID]; ok && cur.gen <= gen && cur.queuedGen < gen && cur.lsn >= lsn {
 		delete(e.unpersistedColdDeletes, runID)
 	}
 	e.tombMu.Unlock()

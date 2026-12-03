@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 	"time"
@@ -576,19 +577,6 @@ func TestFixClaimRelease_FailedWaitKeepsClaim(t *testing.T) {
 			},
 		},
 		{
-			name: "mirrored",
-			setup: func(t *testing.T, m *markerTestEngine, md statev2.Metadata, seed uint64) (uint64, func()) {
-				_, committed, _, _ := m.eng.WALState()
-				if err := m.eng.FlushDirtyForSnapshot(context.Background(), committed, 0); err != nil {
-					t.Fatalf("FlushDirtyForSnapshot: %v", err)
-				}
-				if ent, _ := hotClaimEntry(t, m.eng, md); !ent.everSpilled {
-					t.Fatalf("claim is not mirrored to the aux spill store")
-				}
-				return m.claimToken(t, md), func() {}
-			},
-		},
-		{
 			name: "aux only",
 			setup: func(t *testing.T, m *markerTestEngine, md statev2.Metadata, seed uint64) (uint64, func()) {
 				token := m.claimToken(t, md)
@@ -670,7 +658,7 @@ func TestFixClaimRelease_FailedWaitKeepsClaim(t *testing.T) {
 	// release record.  their commit must not apply the removed release.
 	t.Run("rebuild drops the parked release", func(t *testing.T) {
 		ctx := context.Background()
-		f := start(t, 9990, cases[4].setup)
+		f := start(t, 9990, cases[3].setup)
 		m := f.m
 		term, committed, _, hash := m.eng.WALState()
 
@@ -741,4 +729,344 @@ func TestFixClaimRelease_FailedWaitThenSnapshotKeepsClaim(t *testing.T) {
 		t.Fatalf("FlushDirtyForSnapshot: %v", err)
 	}
 	requireAuxClaimActive(t, m.eng, md, token, "in the snapshot at the commit point")
+}
+
+// TestFixClaimRelease_ReplayUncommittedReclaimPreservesCommittedClaim checks
+// that replaying [Claim(tok1)@1, Release(tok1)@2, Claim(tok2)@3] with persisted
+// commit = 1 keeps the committed claim (tok1, walLSN=1) intact for snapshots,
+// WAL reclaim, and truncation, and applies Release(tok1) then Claim(tok2) in
+// LSN order if the tail later commits.
+func TestFixClaimRelease_ReplayUncommittedReclaimPreservesCommittedClaim(t *testing.T) {
+	for _, outcome := range []string{"snapshot_and_truncate", "commit_advances_in_order"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := context.Background()
+			seed := uint64(13200)
+			if outcome == "commit_advances_in_order" {
+				seed = 13250
+			}
+			m := newLeftoverTestEngine(t, seed)
+			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+
+			claim1, err := m.eng.ClaimFinalization(ctx, md)
+			if err != nil || !claim1.Claimed() {
+				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim1.Claimed(), err)
+			}
+			tok1 := m.claimToken(t, md)
+			term, claimLSN, _, claimHash := m.eng.WALState()
+			if err := m.eng.wal.PersistCommittedLSN(m.eng.shardID, claimLSN); err != nil {
+				t.Fatalf("PersistCommittedLSN: %v", err)
+			}
+
+			// Stage an uncommitted Release(tok1) and a subsequent uncommitted
+			// Claim(tok2) on the same key above the persisted commit point.
+			m.commit.Store(false)
+			requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, tok1))
+			_, relLSN, _, _ := m.eng.WALState()
+
+			tok2 := tok1 + 10
+			exp2 := m.clk.NowMS() + (2 * time.Hour).Milliseconds()
+			requireOutcomeUnknown(t, "write uncommitted re-claim", writeClaimRenewRecord(ctx, m.eng, md, tok2, exp2))
+			_, reclaimLSN, _, _ := m.eng.WALState()
+			if claimLSN >= relLSN || relLSN >= reclaimLSN {
+				t.Fatalf("expected claimLSN(%d) < relLSN(%d) < reclaimLSN(%d)", claimLSN, relLSN, reclaimLSN)
+			}
+
+			m.restart(t)
+			if got := m.eng.CommittedLSN(); got != claimLSN {
+				t.Fatalf("CommittedLSN after restart = %d, want %d", got, claimLSN)
+			}
+			got, ok := hotClaimEntry(t, m.eng, md)
+			if !ok {
+				t.Fatalf("committed hot claim missing after restart")
+			}
+			if got.token != tok1 || got.walLSN != claimLSN || !got.releasePending || got.released {
+				t.Fatalf("hot claim after restart = token %d walLSN %d releasePending %v released %v, want token %d walLSN %d releasePending true",
+					got.token, got.walLSN, got.releasePending, got.released, tok1, claimLSN)
+			}
+			if parked, pins := parkedRelease(m.eng, relLSN); !parked || pins != 1 {
+				t.Fatalf("relLSN %d: parked=%v pins=%d, want parked with 1 pin", relLSN, parked, pins)
+			}
+			if parked, pins := parkedRelease(m.eng, reclaimLSN); !parked || pins != 1 {
+				t.Fatalf("reclaimLSN %d: parked=%v pins=%d, want parked with 1 pin", reclaimLSN, parked, pins)
+			}
+
+			m.eng.Unfence(term)
+			if outcome == "snapshot_and_truncate" {
+				if err := m.eng.FlushDirtyForSnapshot(ctx, claimLSN, 0); err != nil {
+					t.Fatalf("FlushDirtyForSnapshot: %v", err)
+				}
+				requireAuxClaimActive(t, m.eng, md, tok1, "in snapshot at persisted commit point")
+				if _, err := m.eng.ReclaimWAL(0); err != nil {
+					t.Fatalf("ReclaimWAL: %v", err)
+				}
+				if cp := m.eng.CheckpointLSN(); cp > relLSN {
+					t.Fatalf("CheckpointLSN = %d while relLSN %d uncommitted, want <= %d", cp, relLSN, relLSN)
+				}
+				m.rollBackTo(t, term, claimLSN, claimHash)
+				requireClaimHeld(t, m.eng, md, "after rollback to claimLSN")
+				requireAuxClaimActive(t, m.eng, md, tok1, "after rollback to claimLSN")
+				return
+			}
+
+			// Commit the uncommitted tail and verify Release(tok1) then
+			// Claim(tok2) apply in ascending LSN order.
+			m.eng.SetCommittedLSN(reclaimLSN)
+			m.commit.Store(true)
+			requireClaimHeld(t, m.eng, md, "after re-claim committed")
+			got2, ok := hotClaimEntry(t, m.eng, md)
+			if !ok || got2.token != tok2 || got2.walLSN != reclaimLSN || got2.releasePending || got2.released {
+				t.Fatalf("hot claim after commit = ok=%v token=%d walLSN=%d releasePending=%v released=%v, want token=%d walLSN=%d",
+					ok, got2.token, got2.walLSN, got2.releasePending, got2.released, tok2, reclaimLSN)
+			}
+			if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+				t.Fatalf("ReleaseFinalizationByID(tok2): %v", err)
+			}
+			claim3, err := m.eng.ClaimFinalization(ctx, md)
+			if err != nil || !claim3.Claimed() {
+				t.Fatalf("ClaimFinalization after releasing tok2: claimed=%v err=%v", claim3.Claimed(), err)
+			}
+		})
+	}
+}
+
+// requireNoActiveAuxClaim checks that the aux spill store does not have the
+// claim of md with token as active.
+func requireNoActiveAuxClaim(t *testing.T, eng *Engine, md statev2.Metadata, token uint64, when string) {
+	t.Helper()
+	ck := claimKeyForMetadata(md)
+	eng.auxSpillMu.Lock()
+	spilled, found, err := eng.auxSpill.LookupClaim(ck, eng.nowMS())
+	eng.auxSpillMu.Unlock()
+	if err != nil {
+		t.Fatalf("LookupClaim %s: %v", when, err)
+	}
+	if found && spilled.Token == token && !spilled.IsReleased {
+		t.Fatalf("aux spill store %s has the released claim %d as active", when, token)
+	}
+}
+
+// TestFixClaimRelease_SnapshotWaitsForCommittedRelease checks that a snapshot
+// at the LSN of a committed release waits until the release reaches the claim
+// table.  without that, the snapshot seals the released claim as active.
+func TestFixClaimRelease_SnapshotWaitsForCommittedRelease(t *testing.T) {
+	ctx := context.Background()
+	m := newLeftoverTestEngine(t, 9600)
+	md := statev2.Metadata{ID: makeFenceTestRunID(9601)}
+	claim, err := m.eng.ClaimFinalization(ctx, md)
+	if err != nil || !claim.Claimed() {
+		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+	}
+	token := m.claimToken(t, md)
+	m.fillCommittedWAL(t, ctx, 9602)
+
+	snapErr := make(chan error, 1)
+	sealedEarly := false
+	m.eng.SetReplicationHook(fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
+		m.eng.SetCommittedLSN(rec.LSN)
+		if rec.Type != wal.RecReleaseFinalization {
+			return nil
+		}
+		go func() {
+			snapErr <- m.eng.FlushDirtyForSnapshot(context.Background(), rec.LSN, 0)
+		}()
+		select {
+		case err := <-snapErr:
+			sealedEarly = true
+			if err != nil {
+				t.Errorf("FlushDirtyForSnapshot: %v", err)
+			}
+			requireNoActiveAuxClaim(t, m.eng, md, token, "in a snapshot at the committed release LSN")
+		case <-time.After(200 * time.Millisecond):
+		}
+		return nil
+	}))
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+		t.Fatalf("ReleaseFinalizationByID: %v", err)
+	}
+	if !sealedEarly {
+		if err := <-snapErr; err != nil {
+			t.Fatalf("FlushDirtyForSnapshot: %v", err)
+		}
+	}
+	requireNoActiveAuxClaim(t, m.eng, md, token, "after the release")
+}
+
+// TestFixClaimRelease_SpillKeepsReleasePendingClaimHot checks that a spill of a
+// claim whose release waits for its commit keeps the claim in the claim table,
+// so the release applies to the hot claim after the commit.
+func TestFixClaimRelease_SpillKeepsReleasePendingClaimHot(t *testing.T) {
+	ctx := context.Background()
+	m := newLeftoverTestEngine(t, 9620)
+	md := statev2.Metadata{ID: makeFenceTestRunID(9621)}
+	claim, err := m.eng.ClaimFinalization(ctx, md)
+	if err != nil || !claim.Claimed() {
+		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+	}
+	token := m.claimToken(t, md)
+	m.fillCommittedWAL(t, ctx, 9622)
+
+	finish := releaseWaiting(m, md, token)
+	if _, err := m.eng.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
+	}
+	requireAuxClaimActive(t, m.eng, md, token, "after ReclaimWAL while the release waits")
+	ent, hot := hotClaimEntry(t, m.eng, md)
+	if !hot || ent.token != token || !ent.releasePending || !ent.everSpilled {
+		t.Errorf("claim after the spill: hot=%v token=%d releasePending=%v everSpilled=%v, want the hot claim with releasePending and everSpilled",
+			hot, ent.token, ent.releasePending, ent.everSpilled)
+	}
+	requireOutcomeUnknown(t, "ReleaseFinalizationByID", finish())
+	_, relLSN, _, _ := m.eng.WALState()
+
+	m.commit.Store(true)
+	m.eng.SetCommittedLSN(relLSN)
+	other, err := m.eng.ClaimFinalization(ctx, md)
+	if err != nil || !other.Claimed() {
+		t.Fatalf("ClaimFinalization after the release committed: claimed=%v err=%v", other.Claimed(), err)
+	}
+	requireNoActiveAuxClaim(t, m.eng, md, token, "after the release applied")
+}
+
+// TestFixClaimRelease_AuxErrorAfterCommitParksRelease checks that a committed
+// release whose write to the aux spill store fails keeps its WAL pin and
+// stays parked, so a later call writes the release to the aux spill store.
+func TestFixClaimRelease_AuxErrorAfterCommitParksRelease(t *testing.T) {
+	errInjected := errors.New("injected aux write error")
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, m *markerTestEngine, md statev2.Metadata)
+	}{
+		{
+			name: "aux only",
+			setup: func(t *testing.T, m *markerTestEngine, md statev2.Metadata) {
+				if _, err := m.eng.ReclaimWAL(0); err != nil {
+					t.Fatalf("ReclaimWAL: %v", err)
+				}
+				if _, hot := hotClaimEntry(t, m.eng, md); hot {
+					t.Fatalf("claim is still hot after ReclaimWAL")
+				}
+			},
+		},
+		{
+			name: "mirrored",
+			setup: func(t *testing.T, m *markerTestEngine, md statev2.Metadata) {
+				_, committed, _, _ := m.eng.WALState()
+				if err := m.eng.FlushDirtyForSnapshot(context.Background(), committed, 0); err != nil {
+					t.Fatalf("FlushDirtyForSnapshot: %v", err)
+				}
+			},
+		},
+		{
+			name: "spilled while the release waits",
+			setup: func(t *testing.T, m *markerTestEngine, md statev2.Metadata) {
+				m.eng.SetReplicationHook(fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
+					if rec.Type == wal.RecReleaseFinalization {
+						if _, err := m.eng.ReclaimWAL(0); err != nil {
+							t.Errorf("ReclaimWAL: %v", err)
+						}
+					}
+					m.eng.SetCommittedLSN(rec.LSN)
+					if rec.Type == wal.RecReleaseFinalization {
+						m.auxFS.InjectWriteError(errInjected, 1)
+					}
+					return nil
+				}))
+			},
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			seed := uint64(9640 + 10*i)
+			m := newLeftoverTestEngine(t, seed)
+			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+			claim, err := m.eng.ClaimFinalization(ctx, md)
+			if err != nil || !claim.Claimed() {
+				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+			}
+			token := m.claimToken(t, md)
+			m.fillCommittedWAL(t, ctx, seed+2)
+			tc.setup(t, m, md)
+			if i < 2 {
+				m.auxFS.InjectWriteError(errInjected, 1)
+			}
+
+			if err := m.eng.ReleaseFinalizationByID(ctx, md, token); !errors.Is(err, errInjected) {
+				t.Fatalf("ReleaseFinalizationByID = %v, want the aux write error", err)
+			}
+			_, relLSN, _, _ := m.eng.WALState()
+			if m.eng.CommittedLSN() < relLSN {
+				t.Fatalf("release record %d did not commit", relLSN)
+			}
+			if parked, pins := parkedRelease(m.eng, relLSN); !parked || pins != 1 {
+				t.Fatalf("release record %d after the aux write error: parked=%v pins=%d, want parked with 1 pin", relLSN, parked, pins)
+			}
+
+			other, err := m.eng.ClaimFinalization(ctx, md)
+			if err != nil || !other.Claimed() {
+				t.Fatalf("ClaimFinalization after the aux write error: claimed=%v err=%v", other.Claimed(), err)
+			}
+			requireNoActiveAuxClaim(t, m.eng, md, token, "after the parked release applied")
+			if parked, pins := parkedRelease(m.eng, relLSN); parked || pins != 0 {
+				t.Fatalf("release record %d after it applied: parked=%v pins=%d, want none", relLSN, parked, pins)
+			}
+		})
+	}
+}
+
+// TestFixClaimRelease_SnapshotSeesReleaseCommittedBeforeItsPin checks that a
+// snapshot waits for a release record that commits after the release stages it
+// and before the release adds its pin.  the test holds the same locks as the
+// release between those two steps.
+func TestFixClaimRelease_SnapshotSeesReleaseCommittedBeforeItsPin(t *testing.T) {
+	ctx := context.Background()
+	m := newLeftoverTestEngine(t, 9680)
+	md := statev2.Metadata{ID: makeFenceTestRunID(9681)}
+	claim, err := m.eng.ClaimFinalization(ctx, md)
+	if err != nil || !claim.Claimed() {
+		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+	}
+	token := m.claimToken(t, md)
+	m.fillCommittedWAL(t, ctx, 9682)
+
+	ck := claimKeyForMetadata(md)
+	st := m.eng.claims.stripeFor(ck)
+	m.eng.walCkptMu.RLock()
+	st.mu.Lock()
+	sa, err := m.eng.stageWAL(nil, md.ID.RunID, wal.RecReleaseFinalization, encodeWALReleaseFinalization(ck, token))
+	if err != nil {
+		st.mu.Unlock()
+		m.eng.walCkptMu.RUnlock()
+		t.Fatalf("stageWAL: %v", err)
+	}
+	relLSN := sa.LSN()
+	m.eng.SetCommittedLSN(relLSN)
+	snapErr := make(chan error, 1)
+	go func() {
+		snapErr <- m.eng.FlushDirtyForSnapshot(context.Background(), relLSN, 0)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	st.slots[st.findSlotLocked(ck)].releasePending = true
+	m.eng.addPendingClaimRelease(relLSN)
+	st.mu.Unlock()
+	m.eng.walCkptMu.RUnlock()
+
+	select {
+	case err := <-snapErr:
+		if err != nil {
+			t.Fatalf("FlushDirtyForSnapshot: %v", err)
+		}
+		requireNoActiveAuxClaim(t, m.eng, md, token, "in a snapshot at the committed release LSN")
+		t.Fatalf("snapshot at %d finished before the committed release applied", relLSN)
+	case <-time.After(200 * time.Millisecond):
+	}
+	staged := stagedWAL{sa: wal.StagedAppend{LSN: relLSN}}
+	if err := m.eng.releaseFinalizationOnce(ctx, md.ID.RunID, ck, token, &staged); err != nil {
+		t.Fatalf("apply the release: %v", err)
+	}
+	m.eng.removePendingClaimRelease(relLSN)
+	if err := <-snapErr; err != nil {
+		t.Fatalf("FlushDirtyForSnapshot: %v", err)
+	}
+	requireNoActiveAuxClaim(t, m.eng, md, token, "after the release")
 }

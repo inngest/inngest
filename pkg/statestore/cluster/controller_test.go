@@ -1082,11 +1082,12 @@ func TestTableGatedLeaseRenewalAndReportMonotonicity(t *testing.T) {
 	// Elect n2 as primary for s1 only; s2 remains owned by n1.
 	sr1, _ := coord.Table().Shard(s1)
 	_, err = coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdElectPrimary,
-		ShardID:       s1,
-		ExpectedEpoch: sr1.Epoch,
-		NodeID:        "n2",
-		CandidateTerm: 1,
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         s1,
+		ExpectedEpoch:   sr1.Epoch,
+		NodeID:          "n2",
+		CandidateBootID: coord.Table().Nodes["n2"].BootID,
+		CandidateTerm:   1,
 	})
 	require.NoError(t, err)
 

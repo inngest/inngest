@@ -255,7 +255,7 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 	require.Equal(t, cluster.ModeInit, folB.replica.Mode())
 
 	// Depose folB mid-promotion by electing folC at Term 3 and delivering tbl3
-	// to folB (plus calling RecoverFromDeposition).
+	// to folB.
 	curSR2, _ := coord.Table().Shard(1)
 	tbl3, err := coord.Propose(ctx, cluster.Command{
 		Type:            cluster.CmdElectPrimary,
@@ -270,7 +270,6 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 	require.NoError(t, err)
 	require.NoError(t, folB.replica.ApplyTable(ctx, tbl3))
 	require.Equal(t, cluster.ModeFollower, folB.replica.Mode())
-	require.NoError(t, folB.replica.RecoverFromDeposition(ctx, "", nil))
 
 	// Critical invariant: folB MUST NOT have locally truncated W from its WAL!
 	require.GreaterOrEqual(t, folB.eng.DurableLSN(), lsnW, "deposition must never locally truncate durable WAL to lagging committedLSN")
@@ -360,7 +359,6 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 			Transport:         mt.Client(addr),
 			Engine:            eng,
 			DeferredReclaimer: reclaimer,
-			CommitLevel:       cluster.CommitLevelAll,
 			TraceSink:         recordTrace,
 		})
 		require.NoError(t, err)
@@ -412,15 +410,15 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 	)
 
 	// Goroutine 1: rapid same-term Table.Version bumps + ApplyTable.
+	primRow, ok := tbl.Node(prim.id)
+	require.True(t, ok)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := range 12 {
+		for range 12 {
 			tNext, pErr := coord.Propose(ctx, cluster.Command{
-				Type:            cluster.CmdSetProtocol,
-				NodeID:          prim.id,
-				ProtocolKey:     "stress",
-				ProtocolVersion: uint32(i + 2),
+				Type: cluster.CmdRegisterNode,
+				Node: primRow,
 			})
 			if pErr == nil && tNext != nil {
 				_ = prim.replica.ApplyTable(ctx, tNext)
@@ -600,7 +598,6 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 		Transport:         mt.Client("node-f:9000"),
 		Engine:            engF,
 		DeferredReclaimer: recF,
-		CommitLevel:       cluster.CommitLevelAll,
 	})
 	require.NoError(t, err)
 	fNode := &testReplicaNode{

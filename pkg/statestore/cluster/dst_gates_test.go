@@ -183,7 +183,6 @@ type gateClusterOpts struct {
 	numIdemShards   int
 	walSegmentBytes int64
 	disableLZ4WAL   bool
-	commitLevel     cluster.CommitLevel
 	reportInterval  time.Duration
 	controllerCfg   *cluster.ControllerConfig
 	engineOpts      []engine.Option
@@ -228,9 +227,6 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 	}
 	if opts.rf == 0 {
 		opts.rf = 2
-	}
-	if opts.commitLevel == 0 {
-		opts.commitLevel = cluster.CommitLevelAll
 	}
 	if opts.reportInterval <= 0 {
 		opts.reportInterval = 300 * time.Millisecond
@@ -410,7 +406,6 @@ func (gc *gateCluster) startCoordinatorLeaderNode(addr string) {
 		Coordinator:    gc.coord,
 		Controller:     gc.ctrl,
 		Transport:      gc.mt.Client(addr),
-		CommitLevel:    gc.opts.commitLevel,
 		ReportInterval: gc.opts.reportInterval,
 	})
 	if err != nil {
@@ -487,7 +482,6 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		Transport:       gc.mt.Client(spec.Addr),
 		WALSegmentBytes: gc.opts.walSegmentBytes,
 		DisableLZ4WAL:   gc.opts.disableLZ4WAL,
-		CommitLevel:     gc.opts.commitLevel,
 		ReportInterval:  gc.opts.reportInterval,
 		EngineOpts:      gc.opts.engineOpts,
 		TraceSink:       gc.opts.traceSink,
@@ -1405,7 +1399,7 @@ func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 // TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree hammers a replicated
 // shard with concurrent SaveStep, LoadSteps, LoadMetadata, and Delete goroutines
 // under engine.WithPoisonOnFree(true) while repeatedly triggering primary
-// deposition (HandleFence + RecoverFromDeposition + failover) via both WAL
+// deposition (HandleFence + catchup + failover) via both WAL
 // rebuild and full 3-phase catchup.
 func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 	runCase := func(t *testing.T, forceCatchup bool) {
@@ -1462,7 +1456,6 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				Transport:         mt.Client(addr),
 				Engine:            eng,
 				DeferredReclaimer: reclaimer,
-				CommitLevel:       cluster.CommitLevelAll,
 				AckTimeout:        5 * time.Second,
 			})
 			if err != nil {
@@ -1726,9 +1719,6 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			time.Sleep(15 * time.Millisecond)
 
 			if !forceCatchup {
-				if err := oldP.replica.RecoverFromDeposition(ctx, "", nil); err != nil {
-					t.Fatalf("round %d RecoverFromDeposition(RebuildFromWAL): %v", round, err)
-				}
 				if err := oldP.replica.ApplyTable(ctx, coord.Table()); err != nil {
 					t.Fatalf("round %d oldP ApplyTable: %v", round, err)
 				}
@@ -1737,8 +1727,8 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				if err := oldP.replica.ApplyTable(ctx, coord.Table()); err != nil {
 					t.Fatalf("round %d oldP ApplyTable: %v", round, err)
 				}
-				if err := oldP.replica.RecoverFromDeposition(ctx, newP.addr, catchupFS); err != nil {
-					t.Fatalf("round %d RecoverFromDeposition(FullCatchup): %v", round, err)
+				if err := oldP.replica.RunCatchup(ctx, newP.addr, catchupFS); err != nil {
+					t.Fatalf("round %d RunCatchup: %v", round, err)
 				}
 			}
 
@@ -2873,7 +2863,6 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 				rf:             prof.rf,
 				numRunShards:   1,
 				numIdemShards:  1,
-				commitLevel:    cluster.CommitLevelAll,
 				reportInterval: 300 * time.Millisecond,
 				prodTopology:   prof.prodTopology,
 				traceSink:      chaosConformSink(&conformRec),

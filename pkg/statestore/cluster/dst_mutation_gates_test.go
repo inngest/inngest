@@ -43,7 +43,6 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 		rf:            3,
 		numRunShards:  1,
 		numIdemShards: 1,
-		commitLevel:   cluster.CommitLevelAll,
 	})
 
 	runWithClock := func(fn func()) {
@@ -320,7 +319,6 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 		rf:             3,
 		numRunShards:   1,
 		numIdemShards:  0,
-		commitLevel:    cluster.CommitLevelAll,
 		partitionable:  true,
 		reportInterval: 200 * time.Millisecond,
 	})
@@ -463,13 +461,13 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	require.False(t, curPrimRep.IsOpen())
 	require.True(t, curPrimRep.HasPlannedTransfer(curSR.Term))
 
-	// Bump Table.Version with an unrelated CmdSetProtocol while keeping
+	// Bump Table.Version with an unrelated CmdRegisterNode while keeping
 	// curSR.Primary == curPrim and curSR.Term unchanged, then apply to curPrim.
+	curPrimRow, ok := gc.coord.Table().Node(curPrim)
+	require.True(t, ok)
 	bumpedTbl, err := gc.coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdSetProtocol,
-		NodeID:          curPrim,
-		ProtocolKey:     "unrelated-bump",
-		ProtocolVersion: 42,
+		Type: cluster.CmdRegisterNode,
+		Node: curPrimRow,
 	})
 	require.NoError(t, err)
 	require.NoError(t, curPrimRep.ApplyTable(ctx, bumpedTbl))
@@ -508,7 +506,6 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 		rf:            2,
 		numRunShards:  1,
 		numIdemShards: 1,
-		commitLevel:   cluster.CommitLevelAll,
 	})
 
 	runWithClock := func(fn func()) {
@@ -989,7 +986,7 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 
 // TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary verifies:
 //   - Slow-primary TransferPrimary, PlanMoveShard, and Node.executeTransferPrimary
-//     exclude peers reporting NeedsCatchup, Role=="catchup", or Role=="deposed".
+//     exclude peers reporting NeedsCatchup, Role=="catchup", or Role=="recovering".
 //   - PlanElect marks a live primary unhealthy past 2*leaseTTL when it reports
 //     NeedsCatchup==true OR sr.Term < shard.Term (refused to promote).
 func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testing.T) {
@@ -1029,7 +1026,7 @@ func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testin
 		AllowUnfencedTransferForTest: true,
 	})
 
-	// Report n2 with NeedsCatchup=true and n3 with Role="deposed"; PlanMoveShard
+	// Report n2 with NeedsCatchup=true and n3 with Role="recovering"; PlanMoveShard
 	// must refuse to transfer primary to either of them.
 	for _, nid := range []string{"n1", "n2", "n3"} {
 		role := "follower"
@@ -1039,7 +1036,7 @@ func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testin
 		} else if nid == "n2" {
 			needsCatchup = true
 		} else if nid == "n3" {
-			role = "deposed"
+			role = "recovering"
 		}
 		_, err := coord.Report(ctx, cluster.NodeReport{
 			NodeID: nid,
@@ -1064,15 +1061,15 @@ func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testin
 	_, ok := ctrl.PlanMoveShard(tbl, sid, sr.Primary, "n2")
 	require.False(t, ok, "PlanMoveShard must not transfer primary to NeedsCatchup target")
 	_, ok = ctrl.PlanMoveShard(tbl, sid, sr.Primary, "n3")
-	require.False(t, ok, "PlanMoveShard must not transfer primary to deposed target")
+	require.False(t, ok, "PlanMoveShard must not transfer primary to recovering target")
 
-	// Also verify selectElectCandidate Pass 1 excludes Role=="deposed".
+	// Also verify selectElectCandidate Pass 1 excludes Role=="recovering".
 	cand, found := ctrl.SelectElectCandidate(tbl, sr, coord.LatestReports(), clk.MonoNow())
 	require.True(t, found, "SelectElectCandidate must return a candidate")
-	require.NotEqual(t, "n3", cand.NodeID, "selectElectCandidate Pass 1 must exclude deposed peer")
+	require.NotEqual(t, "n3", cand.NodeID, "selectElectCandidate Pass 1 must exclude recovering peer")
 
 	// Even when n3 reports a higher DurableLSN than a healthy follower n2,
-	// Pass 1 must still exclude Role=="deposed" and choose n2.
+	// Pass 1 must still exclude Role=="recovering" and choose n2.
 	reportsWithHealthyN2 := coord.LatestReports()
 	n2Rep := reportsWithHealthyN2["n2"]
 	n2Shards := make(map[uint32]cluster.ShardReport, len(n2Rep.Report.Shards))
@@ -1088,7 +1085,7 @@ func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testin
 	n3Rep := reportsWithHealthyN2["n3"]
 	n3Shards := make(map[uint32]cluster.ShardReport, len(n3Rep.Report.Shards))
 	for k, v := range n3Rep.Report.Shards {
-		v.Role = "deposed"
+		v.Role = "recovering"
 		v.DurableLSN = 25
 		v.AppliedLSN = 25
 		n3Shards[k] = v
@@ -1098,7 +1095,7 @@ func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testin
 
 	cand, found = ctrl.SelectElectCandidate(tbl, sr, reportsWithHealthyN2, clk.MonoNow())
 	require.True(t, found, "SelectElectCandidate Pass 1 must find healthy follower n2")
-	require.Equal(t, "n2", cand.NodeID, "selectElectCandidate Pass 1 must exclude deposed n3 despite higher LSN")
+	require.Equal(t, "n2", cand.NodeID, "selectElectCandidate Pass 1 must exclude recovering n3 despite higher LSN")
 
 	// Now test PlanElect failing over a primary that refuses promotion:
 	// report primary at sr.Term-1 (and healthy follower n2 at sr.Term).
@@ -1177,9 +1174,9 @@ func TestPromotionDoesNotAdvanceStoreCommittedLSNBeforeBarrierCommits(t *testing
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 
-	n1 := newTestReplicaNode(t, "n1", 8121, clk, coord, mt, testNodeOpts{bootID: "b1", commitLevel: cluster.CommitLevelAll})
+	n1 := newTestReplicaNode(t, "n1", 8121, clk, coord, mt, testNodeOpts{bootID: "b1"})
 	defer n1.close()
-	n2 := newTestReplicaNode(t, "n2", 8122, clk, coord, mt, testNodeOpts{bootID: "b2", commitLevel: cluster.CommitLevelAll})
+	n2 := newTestReplicaNode(t, "n2", 8122, clk, coord, mt, testNodeOpts{bootID: "b2"})
 	defer n2.close()
 
 	tbl, err := coord.Propose(ctx, cluster.Command{
@@ -1308,7 +1305,6 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 				Transport:         localMT.Client("n1:9000"),
 				Engine:            n1Eng,
 				DeferredReclaimer: n1Rec,
-				CommitLevel:       cluster.CommitLevelAll,
 				ProposeFunc: func(pctx context.Context, cmd cluster.Command) (*cluster.Table, error) {
 					if cmd.Type == cluster.CmdExpandInSync && blockExpand.Load() {
 						expandCalls.Add(1)
@@ -1325,7 +1321,7 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 			}()
 			localMT.Register("n1:9000", n1Rep.HandleRPC)
 
-			n2 := newTestReplicaNode(t, "n2", 8132, clk, localCoord, localMT, testNodeOpts{bootID: "b2", commitLevel: cluster.CommitLevelAll})
+			n2 := newTestReplicaNode(t, "n2", 8132, clk, localCoord, localMT, testNodeOpts{bootID: "b2"})
 			defer n2.close()
 
 			tbl, err := localCoord.Propose(ctx, cluster.Command{
@@ -1502,13 +1498,11 @@ func TestCatchupDoneRejectsWithoutActiveReplicatorAndWatchdogBoundsWaitCommitted
 	mt := cluster.NewMemTransport(clk)
 
 	n1 := newTestReplicaNode(t, "n1", 8141, clk, coord, mt, testNodeOpts{
-		bootID:      "b1",
-		commitLevel: cluster.CommitLevelAll,
+		bootID: "b1",
 	})
 	defer n1.close()
 	n2 := newTestReplicaNode(t, "n2", 8142, clk, coord, mt, testNodeOpts{
-		bootID:      "b2",
-		commitLevel: cluster.CommitLevelAll,
+		bootID: "b2",
 	})
 	defer n2.close()
 
@@ -1736,43 +1730,6 @@ func TestForceElectRestrictsToSafeSetUnlessAllowDataLoss(t *testing.T) {
 	require.Equal(t, outPeer, tblLoss.Shards[sid].Primary)
 }
 
-// TestRejectCommitLevelPrimaryAndTwo verifies that NewReplica and NewNode
-// unconditionally reject CommitLevelPrimary and CommitLevelTwo.
-func TestRejectCommitLevelPrimaryAndTwo(t *testing.T) {
-	clk := sim.NewSimClock(time.Unix(1_762_360_000, 0))
-	wFS := sim.NewSimFS(sim.NewRand(8151))
-	w, err := wal.Open(wFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
-	require.NoError(t, err)
-	defer func() { _ = w.Close() }()
-	wc := wal.NewNodeWALCoordinator(w, clk)
-	eng, err := engine.New(engine.WithClock(clk), engine.WithShardID(1), engine.WithSharedWAL(wc))
-	require.NoError(t, err)
-	defer func() { _ = eng.Close() }()
-
-	for _, lvl := range []cluster.CommitLevel{cluster.CommitLevelPrimary, cluster.CommitLevelTwo} {
-		_, err = cluster.NewReplica(cluster.ReplicaConfig{
-			ShardID:     1,
-			NodeID:      "n1",
-			Engine:      eng,
-			Clock:       clk,
-			CommitLevel: lvl,
-		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-
-		_, err = cluster.NewNode(cluster.NodeConfig{
-			NodeID:      "n1",
-			Addr:        "n1:9000",
-			BootID:      "b1",
-			WALFS:       sim.NewSimFS(sim.NewRand(8152)),
-			Clock:       clk,
-			Coordinator: cluster.NewMemCoordinator(clk),
-			Transport:   cluster.NewMemTransport(clk).Client("n1:9000"),
-			CommitLevel: lvl,
-		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
-	}
-}
-
 // TestFlushPeersWaitsForPrimaryLocalDurableLSN verifies that FlushPeers never
 // returns before the primary's own localDurableLSN >= target even if every
 // in-sync follower has already acked target.
@@ -1813,7 +1770,6 @@ func TestFlushPeersWaitsForPrimaryLocalDurableLSN(t *testing.T) {
 		Clock:       clk,
 		Transport:   mt.Client("n1:9000"),
 		Tail:        tail,
-		CommitLevel: cluster.CommitLevelAll,
 		ResolveAddr: func(id string) string { return id + ":9000" },
 	})
 	defer rep.Stop()
@@ -1853,21 +1809,21 @@ func TestFlushPeersWaitsForPrimaryLocalDurableLSN(t *testing.T) {
 	require.Equal(t, uint64(1), lsn)
 }
 
-// TestRecoverFromDepositionSerializedAgainstPromotion deposes n1 out of the
-// in-sync set, so RecoverFromDeposition starts a full catchup from n2.  the
-// catchup start RPC is blocked while the table elects n1 again.  the promotion
-// must wait for the catchup to leave the task slot before it fences the store
-// or appends the term barrier, and then opens n1 at term 3.
-func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
+// TestDeposedCatchupSerializedAgainstPromotion deposes n1 out of the
+// in-sync set, so n1 runs a catchup from n2.  the catchup start RPC is
+// blocked while the table elects n1 again.  the promotion must wait for the
+// catchup to leave the task slot before it fences the store or appends the
+// term barrier, and then opens n1 at term 3.
+func TestDeposedCatchupSerializedAgainstPromotion(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_762_380_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 
-	n1 := newTestReplicaNode(t, "n1", 8161, clk, coord, mt, testNodeOpts{bootID: "b1", commitLevel: cluster.CommitLevelAll})
+	n1 := newTestReplicaNode(t, "n1", 8161, clk, coord, mt, testNodeOpts{bootID: "b1"})
 	defer n1.close()
-	n2 := newTestReplicaNode(t, "n2", 8162, clk, coord, mt, testNodeOpts{bootID: "b2", commitLevel: cluster.CommitLevelAll})
+	n2 := newTestReplicaNode(t, "n2", 8162, clk, coord, mt, testNodeOpts{bootID: "b2"})
 	defer n2.close()
 
 	tbl, err := coord.Propose(ctx, cluster.Command{
@@ -1904,6 +1860,7 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 	require.NoError(t, n1.replica.ApplyTable(ctx, tbl2))
 	require.Equal(t, cluster.ModeFollower, n1.replica.Mode())
 	durableBefore := n1.eng.DurableLSN()
+	fencedBefore := n1.eng.IsFenced()
 
 	// block the catchup start RPC from n1 to n2 until the test releases it.
 	startEntered := make(chan struct{})
@@ -1924,14 +1881,14 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 
 	depErrCh := make(chan error, 1)
 	go func() {
-		depErrCh <- n1.replica.RecoverFromDeposition(ctx, n2.addr, sim.NewSimFS(sim.NewRand(8163)))
+		depErrCh <- n1.replica.RunCatchup(ctx, n2.addr, sim.NewSimFS(sim.NewRand(8163)))
 	}()
 	select {
 	case <-startEntered:
 	case err := <-depErrCh:
-		t.Fatalf("RecoverFromDeposition returned %v before it started a catchup", err)
+		t.Fatalf("RunCatchup returned %v before it started a catchup", err)
 	case <-time.After(20 * time.Second):
-		t.Fatal("RecoverFromDeposition did not start a catchup for a replica outside the in-sync set")
+		t.Fatal("RunCatchup did not start a catchup for a replica outside the in-sync set")
 	}
 
 	// n2 has not confirmed its barrier, so n1 is still in PreBarrierInSync and
@@ -1954,15 +1911,15 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 	go func() { applyErrCh <- n1.replica.ApplyTable(ctx, tbl3) }()
 
 	// the catchup owns the task slot.  the promotion table waits in the slot,
-	// and nothing has fenced the store or written to the WAL.
+	// and nothing has changed the store fence or written to the WAL.
 	waitGoroutineParked(t, "select", "awaitLoopReply[")
 	require.Equal(t, cluster.ModeFollower, n1.replica.Mode())
 	require.False(t, n1.replica.IsOpen())
-	require.False(t, n1.eng.IsFenced())
+	require.Equal(t, fencedBefore, n1.eng.IsFenced())
 	require.Equal(t, durableBefore, n1.eng.DurableLSN())
 	select {
 	case err := <-depErrCh:
-		t.Fatalf("RecoverFromDeposition returned %v while its catchup start RPC was blocked", err)
+		t.Fatalf("RunCatchup returned %v while its catchup start RPC was blocked", err)
 	default:
 	}
 
@@ -1971,7 +1928,7 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 	case depErr := <-depErrCh:
 		require.ErrorIs(t, depErr, cluster.ErrPeerUnavailable)
 	case <-time.After(20 * time.Second):
-		t.Fatal("RecoverFromDeposition did not return after its catchup start RPC failed")
+		t.Fatal("RunCatchup did not return after its catchup start RPC failed")
 	}
 
 	waitUntilSim(t, clk, 30*time.Second, "n1 promotes to ModePrimary at term 3 after the catchup ends", func() bool {
@@ -2061,7 +2018,6 @@ func TestTruncateRefusesBelowLeaderCommittedLSN(t *testing.T) {
 		Clock:       clk,
 		Transport:   mt.Client("n1:9000"),
 		Tail:        tail,
-		CommitLevel: cluster.CommitLevelAll,
 		ResolveAddr: func(id string) string { return id + ":9000" },
 		OnPeerNeedCatchup: func(_ string, ack cluster.ReplAckMsg) {
 			if ack.NeedCatchup {
@@ -2181,7 +2137,6 @@ func TestSurvivedMutationGuards(t *testing.T) {
 		Clock:       clk,
 		Transport:   mt.Client("n1:9000"),
 		Tail:        tail,
-		CommitLevel: cluster.CommitLevelAll,
 		ResolveAddr: func(id string) string { return id + ":9000" },
 	})
 	defer rep.Stop()

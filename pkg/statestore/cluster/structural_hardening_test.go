@@ -1007,10 +1007,10 @@ func TestControllerFailureTimersResetOnTermChange(t *testing.T) {
 		}
 
 		// Accumulate 2.9s of unhealthy timer in Term 1 (threshold = 2*1.5s = 3.0s).
-		reportState(sr1.Primary, peer1, sr1.Term, "deposed", false)
+		reportState(sr1.Primary, peer1, sr1.Term, "recovering", false)
 		require.Empty(t, ctrl.PlanElect(ctx, coord.Table(), coord.LatestReports(), clk.MonoNow()))
 		clk.Advance(2900 * time.Millisecond)
-		reportState(sr1.Primary, peer1, sr1.Term, "deposed", false)
+		reportState(sr1.Primary, peer1, sr1.Term, "recovering", false)
 		require.Empty(t, ctrl.PlanElect(ctx, coord.Table(), coord.LatestReports(), clk.MonoNow()))
 
 		// Externally ForceElect peer1 at Term 2 (bypassing Controller.Step!).
@@ -1028,10 +1028,10 @@ func TestControllerFailureTimersResetOnTermChange(t *testing.T) {
 		sr2 := coord.Table().Shards[sid]
 		require.Equal(t, sr1.Term+1, sr2.Term)
 
-		// Advance only 200ms in Term 2 with peer1 still closed/deposed: if Term 1's
+		// Advance only 200ms in Term 2 with peer1 still closed/recovering: if Term 1's
 		// timer leaked into Term 2, 2.9s + 0.2s >= 3.0s would fire immediately!
 		clk.Advance(200 * time.Millisecond)
-		reportState(peer1, sr1.Primary, sr2.Term, "deposed", false)
+		reportState(peer1, sr1.Primary, sr2.Term, "recovering", false)
 		require.Empty(t, ctrl.PlanElect(ctx, coord.Table(), coord.LatestReports(), clk.MonoNow()), "Term 2 must not inherit Term 1 unhealthyPrimarySince timer")
 
 		// Also verify initPrimarySince resets across external ForceElect:

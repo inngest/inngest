@@ -677,11 +677,7 @@ func EncodeCatchupLiveBatch(m CatchupLiveBatchMsg) []byte {
 	for i := range m.Records {
 		w.putWALRecord(m.Records[i])
 	}
-	// a binary older than table protocol 2 refuses trailing bytes, so a zero
-	// LeaderCommittedLSN is left out.  the decoder reads a missing field as 0.
-	if m.LeaderCommittedLSN != 0 {
-		w.putUint64(m.LeaderCommittedLSN)
-	}
+	w.putUint64(m.LeaderCommittedLSN)
 	return w.buf
 }
 
@@ -725,10 +721,8 @@ func DecodeCatchupLiveBatch(b []byte) (CatchupLiveBatchMsg, error) {
 			m.Records[i] = rec
 		}
 	}
-	if r.remaining() > 0 {
-		if m.LeaderCommittedLSN, err = r.getUint64(); err != nil {
-			return m, err
-		}
+	if m.LeaderCommittedLSN, err = r.getUint64(); err != nil {
+		return m, err
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -980,100 +974,6 @@ func DecodeTransferPrimaryResp(b []byte) (TransferPrimaryRespMsg, error) {
 	}
 	if m.Err, err = r.getWireError(); err != nil {
 		return m, err
-	}
-	if err := r.checkDone(); err != nil {
-		return m, err
-	}
-	return m, nil
-}
-
-// EncodeTransferPrepareReq encodes a TransferPrepareReqMsg.
-func EncodeTransferPrepareReq(m TransferPrepareReqMsg) []byte {
-	w := newBinWriter(29 + len(m.TargetNodeID))
-	w.putUint32(m.ShardID)
-	w.putUint64(m.Epoch)
-	w.putUint64(m.ExpectedTerm)
-	w.putString(m.TargetNodeID)
-	if m.Abort {
-		w.putBool(true)
-	}
-	return w.buf
-}
-
-// DecodeTransferPrepareReq decodes a TransferPrepareReqMsg.
-func DecodeTransferPrepareReq(b []byte) (TransferPrepareReqMsg, error) {
-	r := newBinReader(b)
-	var m TransferPrepareReqMsg
-	var err error
-	if m.ShardID, err = r.getUint32(); err != nil {
-		return m, err
-	}
-	if m.Epoch, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.ExpectedTerm, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.TargetNodeID, err = r.getString(); err != nil {
-		return m, err
-	}
-	if r.remaining() > 0 {
-		if m.Abort, err = r.getBool(); err != nil {
-			return m, err
-		}
-	}
-	if err := r.checkDone(); err != nil {
-		return m, err
-	}
-	return m, nil
-}
-
-// EncodeTransferPrepareResp encodes a TransferPrepareRespMsg.
-func EncodeTransferPrepareResp(m TransferPrepareRespMsg) []byte {
-	w := newBinWriter(48 + len(m.ErrMsg) + len(m.BootID))
-	w.putUint32(m.ShardID)
-	w.putBool(m.OK)
-	w.putUint64(m.Term)
-	w.putUint64(m.CommittedLSN)
-	w.putUint64(m.PrefixHash)
-	w.putString(m.ErrMsg)
-	if m.BootID != "" || m.Epoch != 0 {
-		w.putString(m.BootID)
-		w.putUint64(m.Epoch)
-	}
-	return w.buf
-}
-
-// DecodeTransferPrepareResp decodes a TransferPrepareRespMsg.
-func DecodeTransferPrepareResp(b []byte) (TransferPrepareRespMsg, error) {
-	r := newBinReader(b)
-	var m TransferPrepareRespMsg
-	var err error
-	if m.ShardID, err = r.getUint32(); err != nil {
-		return m, err
-	}
-	if m.OK, err = r.getBool(); err != nil {
-		return m, err
-	}
-	if m.Term, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.CommittedLSN, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.PrefixHash, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.ErrMsg, err = r.getString(); err != nil {
-		return m, err
-	}
-	if r.remaining() > 0 {
-		if m.BootID, err = r.getString(); err != nil {
-			return m, err
-		}
-		if m.Epoch, err = r.getUint64(); err != nil {
-			return m, err
-		}
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err

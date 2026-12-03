@@ -46,9 +46,9 @@ var (
 	// a new term directly after the shard's last record.  See AppendTermBarrier.
 	ErrInvalidTermBarrier = errors.New("statestore/wal: invalid term barrier")
 	// ErrTruncateBelowCommitted is returned when AppendShardTruncate targets
-	// an LSN below the commit point persisted in wal.ckpt.  cold blocks and
-	// aux segments can hold state up to that point, so the truncate is not
-	// written and the shard needs a full catchup.
+	// an LSN below the commit point persisted in wal.ckpt or recorded in
+	// memory.  cold blocks and aux segments can hold state up to that point,
+	// so the truncate is not written and the shard needs a full catchup.
 	ErrTruncateBelowCommitted = errors.New("statestore/wal: truncate below persisted commit point")
 )
 
@@ -1796,7 +1796,7 @@ func (w *WAL) AppendShardReset(shardID uint32, term, newLSN, prefixHash uint64) 
 // (targetTerm, targetLSN, targetHash).
 //
 // it returns ErrTruncateBelowCommitted and writes nothing when targetLSN is
-// below the commit point persisted in wal.ckpt.
+// below the commit point persisted in wal.ckpt or recorded in memory.
 func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetHash uint64) error {
 	targetCkpt := resetTargetCkpt(targetLSN)
 
@@ -1817,12 +1817,15 @@ func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetH
 	}
 
 	// persistedCommitted changes only under ckptMu, so the value cannot rise
-	// between this check and the append.
+	// between this check and the append.  a truncate below the recorded
+	// commit point is refused too, so the commit point never goes down in
+	// memory or in wal.ckpt.
 	w.commitMu.RLock()
 	persisted := w.persistedCommitted[shardID]
+	recorded := w.committed[shardID]
 	w.commitMu.RUnlock()
-	if targetLSN < persisted {
-		return fmt.Errorf("%w: shard %d truncate lsn %d, persisted commit %d", ErrTruncateBelowCommitted, shardID, targetLSN, persisted)
+	if targetLSN < max(persisted, recorded) {
+		return fmt.Errorf("%w: shard %d truncate lsn %d, persisted commit %d, recorded commit %d", ErrTruncateBelowCommitted, shardID, targetLSN, persisted, recorded)
 	}
 
 	// Durably persist RecShardTruncate FIRST so a crash or I/O failure before

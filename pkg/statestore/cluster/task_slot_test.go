@@ -49,6 +49,15 @@ func (b *barrierShardStore) AppendTermBarrier(term uint64) (uint64, error) {
 	return b.shardStore.AppendTermBarrier(term)
 }
 
+// taskSlotNoCommitHook accepts each local write and never commits it.  the
+// records then stay above the commit point, like records that a follower
+// applied before the primary committed them.
+type taskSlotNoCommitHook struct{}
+
+func (taskSlotNoCommitHook) OnMutation(context.Context, wal.Record) error {
+	return nil
+}
+
 // TestSingleTaskSlotSerializesTruncateAndPromotion pauses inside
 // RebuildFromWAL during an applied suffix truncation, applies a ForceElect
 // promotion table while the truncate task is active, and verifies that
@@ -121,7 +130,7 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 
 	// Write two records locally into n1's engine/WAL while unfenced so LSN 1
 	// and LSN 2 are both applied in memory.
-	eng.EnableCommitTracking(false)
+	eng.SetReplicationHook(taskSlotNoCommitHook{})
 	eng.Unfence(sr1.Term)
 	for i := range 2 {
 		var ent [16]byte
@@ -142,6 +151,7 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
+	eng.SetReplicationHook(nil)
 	eng.EnableCommitTracking(true)
 	rep.Follower().SyncFromStore()
 
@@ -377,7 +387,7 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 	require.NoError(t, rep.ApplyTable(ctx, tbl1))
 
 	// two applied records, so a truncation to LSN 1 rebuilds from the WAL.
-	eng.EnableCommitTracking(false)
+	eng.SetReplicationHook(taskSlotNoCommitHook{})
 	eng.Unfence(sr1.Term)
 	for i := range 2 {
 		var ent [16]byte
@@ -398,6 +408,7 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
+	eng.SetReplicationHook(nil)
 	eng.EnableCommitTracking(true)
 	rep.Follower().SyncFromStore()
 	var anchorTerm, anchorHash uint64

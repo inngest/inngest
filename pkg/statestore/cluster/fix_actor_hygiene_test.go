@@ -145,8 +145,7 @@ func TestHygieneTruncateRefusedWhileCatchupRuns(t *testing.T) {
 	defer func() { _ = coord.Close() }()
 	mt := cluster.NewMemTransport(clk)
 	opts := testNodeOpts{
-		commitLevel: cluster.CommitLevelAll,
-		ackTimeout:  150 * time.Millisecond,
+		ackTimeout: 150 * time.Millisecond,
 	}
 	o1 := opts
 	o1.bootID = "b1"
@@ -960,4 +959,134 @@ func TestHygienePromotionWaitsForCatchupInSlot(t *testing.T) {
 		return n1.replica.Mode() == cluster.ModePrimary && n1.replica.IsOpen()
 	})
 	require.NoError(t, <-applyErr)
+}
+
+// a primary that fenced itself for a planned transfer is a follower with a
+// planned transfer.  a batch of a later term deposes it.  if the batch went
+// to the follower instead, the transfer task could still restore this node
+// as primary of the older term.
+func TestHygieneHigherTermBatchDeposesPlannedTransfer(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_769_200_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+	entered := make(chan struct{})
+	var enterOnce sync.Once
+	propose := func(pctx context.Context, cmd cluster.Command) (*cluster.Table, error) {
+		if cmd.Type == cluster.CmdTransferPrimary {
+			enterOnce.Do(func() { close(entered) })
+			<-pctx.Done()
+			return nil, pctx.Err()
+		}
+		return coord.Propose(pctx, cmd)
+	}
+	n1 := newTestReplicaNode(t, "node-1", 9661, clk, coord, mt, testNodeOpts{bootID: "b1", proposeFunc: propose})
+	defer n1.close()
+	n2 := newTestReplicaNode(t, "node-2", 9662, clk, coord, mt, testNodeOpts{bootID: "b2", proposeFunc: propose})
+	defer n2.close()
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	prim, fol := n1, n2
+	if row.Primary == "node-2" {
+		prim, fol = n2, n1
+	}
+	require.NoError(t, fol.replica.ApplyTable(ctx, tbl))
+	require.NoError(t, prim.replica.ApplyTable(ctx, tbl))
+	hygieneWait(t, "the primary opens", func() bool {
+		clk.Advance(5 * time.Millisecond)
+		grantLease(prim.replica, clk, 30*time.Second)
+		return prim.replica.Mode() == cluster.ModePrimary && prim.replica.IsOpen()
+	})
+	row, _ = coord.Table().Shard(1)
+
+	transferDone := make(chan error, 1)
+	go func() { transferDone <- prim.replica.ExecuteTransferPrimary(ctx, fol.id, row.Term) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transfer did not propose")
+	}
+	require.Equal(t, cluster.ModeFollower, prim.replica.Mode())
+	require.True(t, prim.replica.HasPlannedTransfer(row.Term))
+
+	_, payload, err := prim.replica.HandleRPC(ctx, cluster.MsgReplBatch, cluster.EncodeReplBatch(cluster.ReplBatchMsg{
+		ShardID: 1,
+		Epoch:   row.Epoch + 1,
+		Term:    row.Term + 1,
+	}))
+	require.NoError(t, err)
+	ack, err := cluster.DecodeReplAck(payload)
+	require.NoError(t, err)
+	require.False(t, ack.OK)
+	require.False(t, prim.replica.HasPlannedTransfer(0), "a later-term batch did not depose the planned transfer")
+	require.Equal(t, row.Term+1, prim.replica.CurrentTerm())
+	select {
+	case <-transferDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancelled transfer did not return")
+	}
+}
+
+// a lease floor set at monotonic time 0 is a floor.  a SimClock starts at 0,
+// and a real process can revoke right after it starts.  a report from that
+// instant must not renew the lease of a primary that a rejected transfer
+// restored.
+func TestHygieneLeaseFloorAtMonoZero(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_769_400_000, 0))
+	require.Equal(t, time.Duration(0), clk.MonoNow())
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+	n1 := newTestReplicaNode(t, "node-1", 9671, clk, coord, mt, testNodeOpts{bootID: "b1"})
+	defer n1.close()
+	n2 := newTestReplicaNode(t, "node-2", 9672, clk, coord, mt, testNodeOpts{bootID: "b2"})
+	defer n2.close()
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	prim, fol := n1, n2
+	if row.Primary == "node-2" {
+		prim, fol = n2, n1
+	}
+	require.NoError(t, fol.replica.ApplyTable(ctx, tbl))
+	require.NoError(t, prim.replica.ApplyTable(ctx, tbl))
+	hygieneWait(t, "the primary opens at mono 0", func() bool {
+		grantLease(prim.replica, clk, 30*time.Second)
+		return prim.replica.Mode() == cluster.ModePrimary && prim.replica.IsOpen()
+	})
+	require.Equal(t, time.Duration(0), clk.MonoNow())
+
+	drain := true
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdSetNodeDegraded,
+		NodeID: fol.id,
+		Drain:  &drain,
+	})
+	require.NoError(t, err)
+	row, _ = coord.Table().Shard(1)
+	require.ErrorIs(t, prim.replica.ExecuteTransferPrimary(ctx, fol.id, row.Term), cluster.ErrInvalidCommand)
+	require.False(t, prim.replica.IsOpen())
+
+	row, _ = coord.Table().Shard(1)
+	prim.replica.OnReportAckTagged(row.Term, row.Epoch, 0, 30*time.Second, clk.NowMS())
+	require.False(t, prim.replica.IsOpen(), "a report from mono 0 renewed the lease after a revoke at mono 0")
 }

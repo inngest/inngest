@@ -135,4 +135,5 @@ LocalCommitSound == P!LocalCommitSound
 NoTruncateBelowCommit == P!NoTruncateBelowCommit
 TableStructuralInvariants == P!TableStructuralInvariants
 TransferCmdProposerFenced == P!TransferCmdProposerFenced
+CommitOnEveryElectable == P!CommitOnEveryElectable
 =============================================================================

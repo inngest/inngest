@@ -2254,10 +2254,10 @@ type coldRecoveredIdem struct {
 }
 
 func (e *Engine) recoverFromDisk() error {
-	// If a previous catchup snapshot install crashed between wiping cold/aux
-	// and completing ResetFromColdSnapshot, discard any partial snapshot files
-	// and reset the shard WAL baseline to LSN 0 so the replica does not report
-	// a stale durable LSN over deleted blocks.
+	// with the install.inprogress marker, each open deletes the cold blocks and
+	// aux segments, resets the shard WAL to LSN 0 and reports NeedsCatchup.
+	// only ResetFromColdSnapshot removes the marker.  if an open removes it, a
+	// second restart before the catchup reports an empty replica as electable.
 	inProgress, err := e.hasInstallMarker()
 	if err != nil {
 		return fmt.Errorf("engine: check install marker: %w", err)
@@ -2285,9 +2285,6 @@ func (e *Engine) recoverFromDisk() error {
 		e.committedLSN.Store(0)
 		e.appliedLSN.Store(0)
 		e.needsCatchup.Store(true)
-		if err := e.removeInstallMarker(); err != nil {
-			return err
-		}
 		return nil
 	}
 
@@ -2301,14 +2298,25 @@ func (e *Engine) recoverFromDisk() error {
 			return fmt.Errorf("engine: cold recovery: %w", err)
 		}
 	}
-	// with commit tracking a cold block contains only records that were in
-	// the WAL, so cold blocks with no WAL state for the shard mean the WAL was
-	// lost.  a FileStore cannot move the cold and aux directories, so the
+	// with commit tracking a cold block or an aux segment contains only
+	// records that were in the WAL, so cold blocks or aux segments with no WAL
+	// state for the shard, or a WAL state at LSN 0, mean the WAL was lost or
+	// reset.  a FileStore cannot move the cold and aux directories, so the
 	// install marker path deletes them and the replica needs a full catchup.
-	if flsn := e.coldMaxFlushedLSN.Load(); flsn > 0 && e.wal != nil && e.commitTrackingEnabled.Load() {
-		if _, ok := e.wal.ShardState(e.shardID); !ok {
+	flsn := e.coldMaxFlushedLSN.Load()
+	var auxSegs int
+	if e.auxSpill != nil {
+		st := e.auxSpill.Stats()
+		auxSegs = st.IdemSegments + st.ClaimSegments
+	}
+	if (flsn > 0 || auxSegs > 0) && e.wal != nil && e.commitTrackingEnabled.Load() {
+		if st, ok := e.wal.ShardState(e.shardID); !ok || st.DurableLSN == 0 {
+			var coldBlocks int64
+			if e.cold != nil {
+				coldBlocks = e.cold.Stats().AllocatedColdBlocks
+			}
 			slog.Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
-				"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", 0, "cold_blocks", e.cold.Stats().AllocatedColdBlocks)
+				"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", 0, "cold_blocks", coldBlocks, "aux_segments", auxSegs)
 			if err := e.writeInstallMarker(); err != nil {
 				return err
 			}

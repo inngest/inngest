@@ -54,6 +54,10 @@ type modelReplicaState struct {
 	// it is primary.  it resets when the node leaves the primary role, because
 	// production stops the Replicator that keeps the acks.
 	acked [3]uint8
+	// commitLSN is the commit point of the engine of this node.  a follower
+	// takes the lower of the commit point that its primary sends and the
+	// length of its own log.
+	commitLSN uint8
 	// beginReady and finishReady are bit masks of peers whose ack reached the
 	// CmdBeginExpand or CmdExpandInSync threshold.  the Replicator fires the
 	// expand callback at ack time, so a later write does not cancel the
@@ -171,6 +175,19 @@ func isLogPrefix(prefix, full []modelLogRec) bool {
 	return true
 }
 
+// modelTransferCmd is a CmdTransferPrimary in flight to the table.  the
+// network can delay it, so it can apply after its proposer stopped waiting
+// for it and restored itself.
+type modelTransferCmd struct {
+	has      bool
+	from     int
+	to       string
+	epoch    uint64
+	term     uint64
+	fromBoot string
+	toBoot   string
+}
+
 // protocolModelState is one concrete node in the BFS state graph driven
 // directly through the production cluster.Table.Apply and
 // cluster.Controller.PlanElect state machines.
@@ -180,6 +197,7 @@ type protocolModelState struct {
 	replicas      [3]modelReplicaState
 	boots         [3]int    // local process boot generation (may exceed Table.Nodes[n].BootID between Crash and RegisterNode)
 	expandingBoot [3]string // CandidateBootID bound at CmdBeginExpand (matches Replicator peer boot tracking)
+	transferCmd   modelTransferCmd
 	committed     []modelLogRec
 	trace         *modelTraceStore
 	id            int32
@@ -242,6 +260,7 @@ func (s *protocolModelState) clone(step string) *protocolModelState {
 		now:           s.now,
 		boots:         s.boots,
 		expandingBoot: s.expandingBoot,
+		transferCmd:   s.transferCmd,
 		committed:     slices.Clone(s.committed),
 		trace:         s.trace,
 		id:            -1,
@@ -461,6 +480,7 @@ type replicaStateKey struct {
 	localLeaseExpiry uint8
 	openNotBefore    uint8
 	acked            [3]uint8
+	commitLSN        uint8
 	beginReady       uint8
 	finishReady      uint8
 	durableLen       uint8
@@ -479,6 +499,7 @@ type modelStateKey struct {
 	expandingMask    uint8
 	expandingBoot    [3]uint8
 	preBarrierMask   uint8
+	transferCmd      [6]uint8
 	replicas         [3]replicaStateKey
 	committedLen     uint8
 	committed        [8]uint16
@@ -523,6 +544,18 @@ func (s *protocolModelState) stateKey(numNodes int) modelStateKey {
 	for i := range numNodes {
 		key.expandingBoot[i] = parseModelBootGen(s.expandingBoot[i])
 	}
+	// a transfer command can apply only at its own epoch, so a command at an
+	// older epoch does not change what the state can do.
+	if c := s.transferCmd; c.has && c.epoch == sr.Epoch {
+		key.transferCmd = [6]uint8{
+			uint8(c.from + 1),
+			uint8(modelNodeIdx(c.to) + 1),
+			uint8(c.epoch),
+			uint8(c.term),
+			parseModelBootGen(c.fromBoot),
+			parseModelBootGen(c.toBoot),
+		}
+	}
 	for i, rec := range s.committed {
 		key.committed[i] = packLogRec(rec)
 	}
@@ -562,6 +595,7 @@ func (s *protocolModelState) stateKey(numNodes int) modelStateKey {
 			localLeaseExpiry: uint8(r.localLeaseExpiry),
 			openNotBefore:    uint8(r.openNotBefore),
 			acked:            r.acked,
+			commitLSN:        r.commitLSN,
 			beginReady:       r.beginReady,
 			finishReady:      r.finishReady,
 			durableLen:       uint8(len(r.durable)),
@@ -682,6 +716,33 @@ func (s *protocolModelState) checkInvariants(numNodes int) error {
 			sr.Primary, s.committed, s.replicas[pIdx].durable, s.traceString())
 	}
 
+	// 2b. CommitOnEveryElectable: every record at or below the commit point
+	// of any node is in the log of every node that the table can elect, now
+	// or after a fresh report.  the election of a node without the record
+	// drops it, and the WAL of the first node refuses the truncate.
+	for n := range numNodes {
+		rn := s.replicas[n]
+		if int(rn.commitLSN) > len(rn.durable) {
+			return fmt.Errorf("commit point %d of %s is above its log %+v\ntrace:\n  %s",
+				rn.commitLSN, modelNodeIDs[n], rn.durable, s.traceString())
+		}
+		for c := range numNodes {
+			rc := s.replicas[c]
+			cid := modelNodeIDs[c]
+			member := slices.Contains(sr.InSync, cid) ||
+				(sr.MinCommittedTerm < sr.Term && slices.Contains(sr.PreBarrierInSync, cid))
+			if !member || (rc.reportedTerm < sr.MinCommittedTerm && logLastTerm(rc.durable) < sr.MinCommittedTerm) {
+				continue
+			}
+			for _, rec := range rn.durable[:rn.commitLSN] {
+				if !logHasRec(rc.durable, rec) {
+					return fmt.Errorf("CommitOnEveryElectable violated: %s committed %+v, which electable %s does not have (durable=%+v)\ntrace:\n  %s",
+						modelNodeIDs[n], rec, cid, rc.durable, s.traceString())
+				}
+			}
+		}
+	}
+
 	// 3. LogMatching: equal (term, lsn) across any two replicas implies
 	// identical index and identical prefix.
 	for a := range numNodes {
@@ -713,7 +774,8 @@ func (s *protocolModelState) checkInvariants(numNodes int) error {
 // partitioned primary uncommitted writes, non-shrinking RF=3 elections,
 // two-phase ShardRow.Expanding (CmdBeginExpand -> CmdExpandInSync /
 // CmdAbortExpand), split primary-owned planned TransferPrimary
-// (PrepareTransfer -> CommitTransferPrimary / AbortTransfer), ModeRecovering
+// (PrepareTransfer -> ProposeTransfer -> CommitTransferPrimary, or the
+// same-term confirm and AbortTransfer), follower commit points, ModeRecovering
 // single-task-slot suffix truncation (StartRecoverTruncate -> FinishRecover),
 // and split Crash/RegisterNode.
 //
@@ -739,6 +801,11 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 		maxCombinedBudget int // maxControlBudget plus distinct data records
 		maxStates         int // cap on distinct states.  a run that reaches it fails
 		skipInShort       bool
+		// noPreConfirmCap lets a promoting primary send the commit point of
+		// its replicator before CmdConfirmTermBarrier.  the run must then
+		// report wantViolation.
+		noPreConfirmCap bool
+		wantViolation   string
 	}{
 		{
 			name:              "RF2_PacificA_Exhaustive",
@@ -771,7 +838,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 			maxRebooted:       1,
 			maxControlBudget:  3,
 			maxCombinedBudget: 3,
-			maxStates:         2_000_000,
+			maxStates:         3_000_000,
 			skipInShort:       true,
 		},
 		{
@@ -790,6 +857,25 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 			maxCombinedBudget: 3,
 			maxStates:         1_500_000,
 			skipInShort:       true,
+		},
+		{
+			name:              "RF3_FollowerCommitBeforeConfirm_MustFail",
+			numNodes:          3,
+			rf:                3,
+			maxTerm:           2,
+			maxEpoch:          4,
+			maxLSN:            0,
+			maxBoot:           1,
+			leaseTTL:          1,
+			maxTime:           1,
+			maxPartitioned:    1,
+			maxRebooted:       0,
+			maxControlBudget:  3,
+			maxCombinedBudget: 3,
+			maxStates:         1_000_000,
+			skipInShort:       false,
+			noPreConfirmCap:   true,
+			wantViolation:     "CommitOnEveryElectable",
 		},
 	}
 
@@ -810,11 +896,10 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				}
 			}
 			initTbl, err := cluster.NewTable().Apply(cluster.Command{
-				Type:            cluster.CmdInit,
-				Nodes:           initNodes,
-				RF:              tc.rf,
-				NumRunShards:    1,
-				ProtocolVersion: cluster.CurrentTableProtocolVersion,
+				Type:         cluster.CmdInit,
+				Nodes:        initNodes,
+				RF:           tc.rf,
+				NumRunShards: 1,
 			})
 			require.NoError(t, err)
 			sr0, _ := initTbl.Shard(1)
@@ -852,6 +937,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					reportedLSN:  1,
 					reportedBoot: modelBootID(i, 1),
 					nodeTerm:     1,
+					commitLSN:    1,
 				}
 				if i == p0 {
 					r.reportedOpenTerm = 1
@@ -1189,6 +1275,10 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if anchor >= len(f.durable) {
 							continue
 						}
+						// the WAL refuses a truncate below the commit point.
+						if anchor < int(f.commitLSN) {
+							continue
+						}
 						ns := cur.clone(fmt.Sprintf("StartRecoverTruncate(%s->%s, anchor=%d, oldLen=%d)", pid, modelNodeIDs[j], anchor, len(f.durable)))
 						nf := &ns.replicas[j]
 						nf.durable = slices.Clone(f.durable[:anchor])
@@ -1276,6 +1366,46 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					}
 				}
 
+				// 6b. FollowerCommit(p, f).  a batch or heartbeat of p carries a
+				// commit point, and f moves its own commit point to the lower of
+				// that point and its log length.  f has a prefix of the log of p.
+				// a promoting p sends the commit point that it started at, so a
+				// follower never commits the barrier before CmdConfirmTermBarrier.
+				for i := range tc.numNodes {
+					p := cur.replicas[i]
+					pid := modelNodeIDs[i]
+					if !p.isStreaming(cur.now) || p.recovering || p.nodePrimary != pid || p.partitioned {
+						continue
+					}
+					sent := int(p.commitLSN)
+					if p.promoting && tc.noPreConfirmCap {
+						if b := termBarrierIdx(p.durable, p.nodeTerm); b >= 0 {
+							for n := len(p.durable); n > b; n-- {
+								if cur.quorumAcked(i, n) {
+									sent = max(sent, n)
+									break
+								}
+							}
+						}
+					}
+					for j := range tc.numNodes {
+						f := cur.replicas[j]
+						if j == i || f.recovering || f.partitioned || f.nodeTerm != p.nodeTerm || f.nodePrimary == modelNodeIDs[j] {
+							continue
+						}
+						if !isLogPrefix(f.durable, p.durable) {
+							continue
+						}
+						next := min(sent, len(f.durable))
+						if next <= int(f.commitLSN) {
+							continue
+						}
+						ns := cur.clone(fmt.Sprintf("FollowerCommit(%s->%s, commit=%d)", pid, modelNodeIDs[j], next))
+						ns.replicas[j].commitLSN = uint8(next)
+						enqueue(ns)
+					}
+				}
+
 				// 7. CommitRecord(p) commits the next record when every member of
 				// appliedInSync and appliedExpanding acked it.  the views of p can
 				// be stale.
@@ -1292,6 +1422,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						if cur.quorumAcked(i, idx+1) {
 							ns := cur.clone(fmt.Sprintf("Commit(%s, idx=%d, t=%d, lsn=%d)", pid, idx, rec.term, rec.lsn))
 							ns.committed = append(ns.committed, rec)
+							ns.replicas[i].commitLSN = uint8(idx + 1)
 							enqueue(ns)
 						}
 						break
@@ -1575,6 +1706,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 						ns.replicas[i].promoting = false
 						ns.replicas[i].serving = true
 						ns.replicas[i].openNotBefore = 0
+						ns.replicas[i].commitLSN = uint8(len(p.durable))
 						for _, rec := range p.durable {
 							if !logHasRec(ns.committed, rec) {
 								ns.committed = append(ns.committed, rec)
@@ -1619,6 +1751,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 								}
 							}
 							nf := &ns.replicas[i]
+							nf.commitLSN = uint8(len(from.durable))
 							nf.plannedTransfer = true
 							nf.transferTarget = tid
 							nf.nodePrimary = ""
@@ -1634,8 +1767,9 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 					}
 				}
 
-				// 13b. CommitTransferPrimary(from, to): strict Table-only guards
-				// via real Table.Apply(CmdTransferPrimary) with WaitLeaseBeforeOpen=false.
+				// 13b. ProposeTransfer(from).  the fenced from proposes
+				// CmdTransferPrimary at the epoch of the table.  the command stays
+				// in the network, where it can be delayed or sent again.
 				if sr.Term < tc.maxTerm && sr.Epoch < tc.maxEpoch && sr.MinCommittedTerm == sr.Term {
 					for i := range tc.numNodes {
 						from := cur.replicas[i]
@@ -1644,46 +1778,89 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 							continue
 						}
 						tid := from.transferTarget
-						nextTbl, err := cur.tbl.Apply(cluster.Command{
-							Type:            cluster.CmdTransferPrimary,
-							ShardID:         1,
-							ExpectedEpoch:   sr.Epoch,
-							ExpectedTerm:    from.nodeTerm,
-							ProposerNodeID:  fromID,
-							ProposerBootID:  cur.localBootID(i),
-							FromNode:        fromID,
-							ToNode:          tid,
-							CandidateBootID: cur.tbl.Nodes[tid].BootID,
-						})
-						if err != nil {
+						cmd := modelTransferCmd{
+							has:      true,
+							from:     i,
+							to:       tid,
+							epoch:    sr.Epoch,
+							term:     from.nodeTerm,
+							fromBoot: cur.localBootID(i),
+							toBoot:   cur.tbl.Nodes[tid].BootID,
+						}
+						if cur.transferCmd == cmd {
 							continue
 						}
-						ns := cur.clone(fmt.Sprintf("CommitTransferPrimary(%s->%s, term=%d->%d)", fromID, tid, sr.Term, sr.Term+1))
-						ns.tbl = nextTbl
-						ns.expandingBoot = [3]string{}
+						ns := cur.clone(fmt.Sprintf("ProposeTransfer(%s->%s, epoch=%d)", fromID, tid, sr.Epoch))
+						ns.transferCmd = cmd
 						enqueue(ns)
 					}
 				}
 
-				// 13c. AbortTransfer(from): clears plannedTransfer on rejection
-				// while keeping serving=false and localLeaseExpiry=0 so from can
-				// only reopen via a fresh SendReport(from).
+				// 13c. CommitTransferPrimary(from, to): the real Table.Apply takes
+				// the command from the network.  it reads no local state of from,
+				// so a delayed copy applies whenever the table accepts it.
+				if c := cur.transferCmd; c.has && sr.Term < tc.maxTerm && sr.Epoch < tc.maxEpoch {
+					fromID := modelNodeIDs[c.from]
+					nextTbl, err := cur.tbl.Apply(cluster.Command{
+						Type:            cluster.CmdTransferPrimary,
+						ShardID:         1,
+						ExpectedEpoch:   c.epoch,
+						ExpectedTerm:    c.term,
+						ProposerNodeID:  fromID,
+						ProposerBootID:  c.fromBoot,
+						FromNode:        fromID,
+						ToNode:          c.to,
+						CandidateBootID: c.toBoot,
+					})
+					if err == nil {
+						ns := cur.clone(fmt.Sprintf("CommitTransferPrimary(%s->%s, term=%d->%d)", fromID, c.to, sr.Term, sr.Term+1))
+						ns.tbl = nextTbl
+						ns.expandingBoot = [3]string{}
+						ns.transferCmd = modelTransferCmd{}
+						enqueue(ns)
+					}
+				}
+
+				// 13d. AbortTransfer(from) follows Replica.restoreAfterTransferAbort.
+				// from proposes CmdConfirmTermBarrier at its own term, which moves
+				// the epoch, so no copy of its CmdTransferPrimary can apply.  only
+				// then it clears plannedTransfer, keeps serving=false and
+				// localLeaseExpiry=0, and reopens through a fresh SendReport(from).
 				// KNOWN LIMITATION: this guard reads the committed table.
 				// production reads a table cache that can lag, which this model
 				// does not cover.
 				for i := range tc.numNodes {
 					from := cur.replicas[i]
 					fromID := modelNodeIDs[i]
-					if !from.plannedTransfer || !cur.isPrimaryLocalBootCurrent(sr, i) || from.nodeTerm != sr.Term || from.partitioned {
+					if sr.Epoch >= tc.maxEpoch || !from.plannedTransfer || !cur.isPrimaryLocalBootCurrent(sr, i) || from.nodeTerm != sr.Term || from.partitioned {
+						continue
+					}
+					nextTbl, err := cur.tbl.Apply(cluster.Command{
+						Type:           cluster.CmdConfirmTermBarrier,
+						ShardID:        1,
+						ExpectedEpoch:  sr.Epoch,
+						ExpectedTerm:   sr.Term,
+						NodeID:         fromID,
+						ProposerNodeID: fromID,
+						ProposerBootID: cur.localBootID(i),
+						Term:           sr.Term,
+					})
+					if err != nil {
 						continue
 					}
 					ns := cur.clone(fmt.Sprintf("AbortTransfer(%s, term=%d)", fromID, sr.Term))
+					ns.tbl = nextTbl
 					ns.replicas[i].plannedTransfer = false
 					ns.replicas[i].transferTarget = ""
 					enqueue(ns)
 				}
 			}
 
+			if tc.wantViolation != "" {
+				require.ErrorContains(t, foundViolation, tc.wantViolation)
+				t.Logf("%s: expected violation found:\n%v", tc.name, foundViolation)
+				return
+			}
 			require.NoError(t, foundViolation)
 			require.False(t, truncated, "%s must exhaustively explore its entire bounded state space without silent truncation (cap=%d, explored=%d)", tc.name, tc.maxStates, explored)
 			require.Empty(t, queue)
@@ -1707,8 +1884,10 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				"ConfirmTermBarrier",
 				"ConfirmTermBarrier+waitLease",
 				"PrepareTransfer",
+				"ProposeTransfer",
 				"CommitTransferPrimary",
 				"AbortTransfer",
+				"FollowerCommit",
 			}
 			if tc.maxLSN > 0 {
 				wantFired = append(wantFired,
@@ -1783,7 +1962,6 @@ func TestTableApplyRandomCommandInvariants(t *testing.T) {
 			NumRunShards:        2,
 			NumIdemShards:       1,
 			InitialEpochStartMS: 1_000_000,
-			ProtocolVersion:     cluster.CurrentTableProtocolVersion,
 		})
 		require.NoError(t, err)
 		require.NoError(t, tbl.ValidateInvariants())

@@ -822,7 +822,7 @@ func checkChaosConform(t *testing.T, gc *gateCluster, rec *protocolTraceRecorder
 	}
 	tracePath := filepath.Join(dir, strings.ReplaceAll(t.Name(), "/", "_")+".jsonl")
 	_, schedule := rec.writeJSONL(t, tracePath)
-	runEverystateConform(t, everystateBin, tracePath, gc.nodeOrder, schedule)
+	runEverystateConform(t, everystateBin, tracePath, gc.nodeOrder, schedule, false)
 }
 
 func (r *protocolTraceRecorder) hasReplicaAction(action string) bool {
@@ -920,7 +920,9 @@ func conformSpecCopy(t *testing.T, nodes, schedule []string) (string, string) {
 	return filepath.Join(dir, "StateStoreProtocolTrace.tla"), cfgPath
 }
 
-func runEverystateConform(t *testing.T, everystateBin, tracePath string, nodes, schedule []string) {
+// runEverystateConform checks the trace at tracePath.  when needVerdict is
+// set, a run that stops at conformStateLimit without a verdict fails the test.
+func runEverystateConform(t *testing.T, everystateBin, tracePath string, nodes, schedule []string, needVerdict bool) {
 	t.Helper()
 	specPath, cfgPath := conformSpecCopy(t, nodes, schedule)
 	cmd := exec.Command(
@@ -937,7 +939,7 @@ func runEverystateConform(t *testing.T, everystateBin, tracePath string, nodes, 
 	// exit status 22 means that everystate stopped at conformStateLimit
 	// without a verdict.  that is no proof that the trace does not conform.
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 22 {
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 22 && !needVerdict {
 		t.Skipf("everystate conform gave no verdict within %d spec states (trace %s):\n%s",
 			conformStateLimit, tracePath, strings.TrimSpace(string(out)))
 	}
@@ -990,7 +992,6 @@ func TestEverystateTraceConformance(t *testing.T) {
 			rf:            3,
 			numRunShards:  1,
 			numIdemShards: 0,
-			commitLevel:   cluster.CommitLevelAll,
 			partitionable: true,
 			traceSink: func(ev cluster.TraceEvent) {
 				if r := rec.Load(); r != nil {
@@ -1127,7 +1128,8 @@ func TestEverystateTraceConformance(t *testing.T) {
 		gaps := rec.logGaps
 		rec.mu.Unlock()
 		t.Logf("%s: %d observations, %d without WAL contents", name, nObs, gaps)
-		runEverystateConform(t, everystateBin, tracePath, nodeNames, schedule)
+		require.Zero(t, gaps, "every observation must carry the WAL contents and commit points of the nodes")
+		runEverystateConform(t, everystateBin, tracePath, nodeNames, schedule, true)
 	}
 
 	var runSeq atomic.Uint64

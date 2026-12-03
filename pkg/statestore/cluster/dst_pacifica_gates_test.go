@@ -63,7 +63,6 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 		rf:             3,
 		numRunShards:   1,
 		numIdemShards:  1,
-		commitLevel:    cluster.CommitLevelAll,
 		reportInterval: 300 * time.Millisecond,
 		partitionable:  true,
 	})
@@ -401,7 +400,6 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 				numRunShards:    1,
 				numIdemShards:   1,
 				walSegmentBytes: 64 << 10,
-				commitLevel:     cluster.CommitLevelAll,
 				reportInterval:  300 * time.Millisecond,
 				engineOpts: []engine.Option{
 					engine.WithArenaBytes(4 << 20),
@@ -887,7 +885,6 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		numRunShards:    1,
 		numIdemShards:   1,
 		walSegmentBytes: 64 << 10,
-		commitLevel:     cluster.CommitLevelAll,
 		reportInterval:  300 * time.Millisecond,
 		partitionable:   true,
 		engineOpts: []engine.Option{
@@ -1439,7 +1436,6 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 			Coordinator:    v.coord,
 			Controller:     ctrl,
 			Transport:      mt.Client(v.addr),
-			CommitLevel:    cluster.CommitLevelAll,
 			ReportInterval: reportInterval,
 			EngineOpts: []engine.Option{
 				engine.WithArenaBytes(4 << 20),

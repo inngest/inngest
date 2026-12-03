@@ -784,7 +784,12 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				ErrMsg:      fmt.Sprintf("truncate anchor lsn %d exceeds local durable %d", batch.TruncateToLSN, f.durableLSN),
 			}
 		}
-		if batch.TruncateToLSN < f.durableLSN {
+		// the primary of batch.Term never changes its own records.  a truncate
+		// from it below a record that it sent or verified is a resent or delayed
+		// copy.  the follower keeps those records and checks the batch records
+		// against them, because the primary can count them as acked.
+		if batch.TruncateToLSN < f.durableLSN && f.lastTerm != batch.Term &&
+			(f.verifiedTerm != batch.Term || f.verifiedLSN <= batch.TruncateToLSN) {
 			if !f.verifyLocalAnchorLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash) {
 				f.needsCatchup = true
 				return ReplAckMsg{
@@ -871,6 +876,21 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	// replication or planned primary handoffs.
 
 	if len(batch.Records) == 0 {
+		if batch.PrevLSN > f.durableLSN {
+			f.needsCatchup = true
+			return ReplAckMsg{
+				ShardID:     f.shardID,
+				Epoch:       f.epoch,
+				Term:        f.term,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    f.lastTerm,
+				DurableLSN:  f.durableLSN,
+				AppliedLSN:  f.appliedLSN,
+				PrefixHash:  f.prefixHash,
+				ErrMsg:      fmt.Sprintf("lsn gap: heartbeat prev %d, local durable %d", batch.PrevLSN, f.durableLSN),
+			}
+		}
 		if batch.Term > f.term {
 			f.term = batch.Term
 		}
@@ -1001,7 +1021,8 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		if batch.Epoch > f.epoch {
 			f.epoch = batch.Epoch
 		}
-		if commitLSN := f.commitLimitLocked(batch); f.store != nil && commitLSN > f.appliedLSN {
+		commitLSN := f.commitLimitLocked(batch)
+		if f.store != nil && commitLSN > f.appliedLSN {
 			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
 				f.applyDiverged = true
 				f.needsCatchup = true
@@ -1019,6 +1040,9 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				}
 			}
 			f.appliedLSN = f.store.AppliedLSN()
+		}
+		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
+			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 		}
 		return ReplAckMsg{
 			ShardID:    f.shardID,
@@ -1144,6 +1168,11 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		f.appliedLSN = last.LSN
 	}
 	f.markVerifiedLocked(batch.Term, last.LSN)
+	// a restarted follower has applied records above its persisted commit
+	// point.  the append drains only new records, so it does not commit them.
+	if commitLSN := min(f.commitLimitLocked(batch), f.appliedLSN); f.store != nil && commitLSN > f.store.CommittedLSN() {
+		f.store.SetCommittedLSN(commitLSN)
+	}
 
 	return ReplAckMsg{
 		ShardID:        f.shardID,
