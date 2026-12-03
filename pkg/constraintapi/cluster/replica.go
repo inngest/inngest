@@ -753,6 +753,8 @@ func (r *replica) movePrimary(ctx context.Context) error {
 	}
 	r.open.Store(false)
 	r.mu.Unlock()
+	// turn away requests that got the manager before the seat closed.
+	rp.mgr.Fence()
 
 	moved := false
 	defer func() {
@@ -761,14 +763,13 @@ func (r *replica) movePrimary(ctx context.Context) error {
 		}
 		r.mu.Lock()
 		if r.mode == modePrimary && r.rep == rp {
+			rp.mgr.Unfence()
 			r.open.Store(true)
 		}
 		r.mu.Unlock()
 	}()
 
-	// a request that got the manager before the seat closed can still
-	// append.  the move goes on once the log is quiet and the target has
-	// all of it, twice in a row.
+	// the move goes on once the target has all of the log, twice in a row.
 pick:
 	for {
 		var target string
@@ -776,12 +777,7 @@ pick:
 		quiet := 0
 		noFollower := time.Now().Add(2 * cfg.AckTimeout)
 		for quiet < 2 {
-			// best only knows the records the drain loop has taken from the
-			// log.  a release is answered before its record leaves the log
-			// and does not wake the loop, so without the flush the target
-			// looks caught up while an answered release still waits there,
-			// and the move, which takes this node out of the in-sync set,
-			// loses it.
+			// releases don't wake the drain loop, so ship the log first.
 			if err := rp.flush(ctx); err != nil {
 				if errors.Is(err, ErrNotPrimary) {
 					moved = true

@@ -159,8 +159,7 @@ type replicator struct {
 	scratch  []byte
 
 	joins chan joinRequest
-	// flushes asks the drain loop for one cycle and is answered when the
-	// cycle is done.
+	// flushes asks the drain loop to run one cycle now.
 	flushes chan chan struct{}
 	stopCh  chan struct{}
 	done    chan struct{}
@@ -239,10 +238,7 @@ func (rp *replicator) run() {
 	}
 }
 
-// flush drains the log now and returns once the records are in the tail and
-// on their way to the followers.  a release does not wake the drain loop, so
-// without it a record can wait in the log for up to maxIdleDrain while
-// lastLSN, and with it best, does not know of it.
+// flush runs one drain cycle and waits for it.
 func (rp *replicator) flush(ctx context.Context) error {
 	done := make(chan struct{})
 	select {
