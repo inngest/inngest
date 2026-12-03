@@ -128,6 +128,7 @@ func replay(ctx context.Context, b Broadcaster, s Subscription, topics []Topic) 
 		return
 	}
 	for _, m := range held {
+		m.Replayed = true
 		if err := s.WriteMessage(m); err != nil {
 			return
 		}

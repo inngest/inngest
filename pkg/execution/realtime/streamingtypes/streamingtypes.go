@@ -186,6 +186,10 @@ type Message struct {
 	// Hold keeps the message under this key, so a subscriber that asks for a
 	// replay is given it however late it joins.
 	Hold string `json:"-"`
+
+	// Replayed is set on a held message written to a subscriber that asked
+	// for a replay.  it is never stored or broadcast.
+	Replayed bool `json:"replayed,omitempty"`
 }
 
 func (m Message) Validate() error {
