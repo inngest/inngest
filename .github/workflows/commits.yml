@@ -1,9 +1,7 @@
 name: PR Conventional Commit Validation
 
 on:
-  # Use pull_request_target so fork PRs can be labeled with the base repo token.
-  # This workflow must not checkout or run untrusted PR code.
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -18,6 +16,8 @@ jobs:
       - name: PR Conventional Commit Validation
         uses: ytanikin/pr-conventional-commits@639145d78959c53c43112365837e3abd21ed67c1 # 1.5.2
         with:
+          # Fork PRs get a read-only token, so they are validated but not labeled.
+          add_label: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           # Keep this list aligned with cliff.toml.
           task_types: '["feat","fix","doc","docs","test","ci","refactor","perf","chore","revert","style","security","cloud","internal","noop"]'
           custom_labels: '{"feat": "feature", "fix": "fix", "doc": "documentation", "docs": "documentation", "test": "test", "ci": "ci", "refactor": "refactor", "perf": "performance", "chore": "chore", "revert": "revert", "cloud": "Cloud"}'
