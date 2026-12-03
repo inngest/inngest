@@ -808,12 +808,10 @@ func (h *oracleEngineHarness) background() {
 		name = "FlushAgedRuns"
 		_, err = e.FlushAgedRuns()
 	case roll < 50:
-		name = "ReclaimWAL"
 		var n int
 		n, err = e.ReclaimWAL(0)
 		name = fmt.Sprintf("ReclaimWAL=%d ckpt=%d", n, e.CheckpointLSN())
 	case roll < 65:
-		name = "SpillAux"
 		var idems, claims int
 		idems, claims, err = e.SpillAux()
 		name = fmt.Sprintf("SpillAux=%d,%d", idems, claims)

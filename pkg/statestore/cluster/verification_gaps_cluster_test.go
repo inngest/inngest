@@ -232,10 +232,10 @@ func TestGapReportAckDoesNotOpenPrimaryDuringTransferPrepare(t *testing.T) {
 	mt.Partition(prim.addr, fol.addr)
 	writeCtx, cancelWrite := context.WithCancel(ctx)
 	defer cancelWrite()
-	writeDone := make(chan error, 1)
+	writeDone := make(chan struct{})
 	go func() {
-		_, wErr := prim.eng.Create(writeCtx, makeClusterCreateState(makeClusterRunID(8303), "gap-prepare-write"))
-		writeDone <- wErr
+		defer close(writeDone)
+		_, _ = prim.eng.Create(writeCtx, makeClusterCreateState(makeClusterRunID(8303), "gap-prepare-write"))
 	}()
 	gapWaitSim(t, clk, 5*time.Second, "the write is durable on the primary", func() bool {
 		clk.Advance(time.Millisecond)
@@ -244,9 +244,10 @@ func TestGapReportAckDoesNotOpenPrimaryDuringTransferPrepare(t *testing.T) {
 
 	transferCtx, cancelTransfer := context.WithCancel(ctx)
 	defer cancelTransfer()
-	transferDone := make(chan error, 1)
+	transferDone := make(chan struct{})
 	go func() {
-		transferDone <- prim.replica.ExecuteTransferPrimary(transferCtx, fol.id, sr.Term)
+		defer close(transferDone)
+		_ = prim.replica.ExecuteTransferPrimary(transferCtx, fol.id, sr.Term)
 	}()
 	gapWaitSim(t, clk, time.Second, "the primary prepares the transfer", func() bool {
 		return prim.replica.HasPlannedTransfer(sr.Term)

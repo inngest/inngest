@@ -1745,6 +1745,10 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 	e.auxSpillMu.Lock()
 	defer e.auxSpillMu.Unlock()
 
+	if err := e.drainPendingClaimReleaseOverridesLocked(); err != nil {
+		return 0, 0, err
+	}
+
 	nowMS := e.nowMS()
 	idemTTLMS := consts.FunctionIdempotencyPeriod.Milliseconds()
 	claimTTLMS := e.claimTTL.Milliseconds()
@@ -2123,6 +2127,10 @@ func (e *Engine) spillClaimStripeIfConfigured(stripeIdx int) (int, error) {
 	e.auxSpillMu.Lock()
 	defer e.auxSpillMu.Unlock()
 
+	if err := e.drainPendingClaimReleaseOverridesLocked(); err != nil {
+		return 0, err
+	}
+
 	nowMS := e.nowMS()
 	commitTracking := e.commitTrackingEnabled.Load()
 	var committedLSN uint64
@@ -2336,6 +2344,7 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 
 	if len(releasedOverrides) > 0 {
 		if err := e.auxSpill.SpillClaims(releasedOverrides); err != nil {
+			e.retainFailedClaimReleaseOverrides(releasedOverrides)
 			for _, ov := range releasedOverrides {
 				cst := e.claims.stripeFor(ov.Key)
 				cst.mu.Lock()
@@ -2348,6 +2357,7 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 							}
 							if cur.token == ov.Token {
 								cur.spilling = false
+								cur.everSpilled = true
 							}
 						}
 					}

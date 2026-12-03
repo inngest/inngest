@@ -6,16 +6,16 @@
  * Models one primary Replicator (pinned to PrimTerm = 2, with BarrierLSN = 2
  * separating inherited term-1 records from new-term records) and two peer
  * followers:
- *   - "f1": initially InSync (protocol v2), exercising pre-barrier writes,
+ *   - "f1": initially InSync, exercising pre-barrier writes,
  *           divergent uncommitted suffix detection (overlap + boundary hash),
  *           in-band truncation, restart, idle-follower commit heartbeat,
  *           full-overlap commit, delayed truncate, and wrong-term acks.
- *   - "f2": initially outside quorum (exercising both protocol v1 and v2
- *           catchup live streams for peerDecodesLiveCommit), RegisterExpanding
- *           resetGen invalidation, tableExpanding commit quorum inclusion,
- *           unverified commit-heartbeat rejection, higher-term WAL rejection,
- *           and idle-shard dead-peer expand-readiness gating.
- * Also models Worker C's same-term CmdConfirmTermBarrier epoch bump on planned
+ *   - "f2": initially outside quorum (exercising catchup live streams,
+ *           RegisterExpanding resetGen invalidation, tableExpanding commit
+ *           quorum inclusion, unverified commit-heartbeat rejection,
+ *           higher-term WAL rejection, and idle-shard dead-peer
+ *           expand-readiness gating).
+ * Also models the same-term CmdConfirmTermBarrier epoch bump on planned
  * transfer abort against a delayed CmdTransferPrimary.
  *
  * Log abstraction:
@@ -23,7 +23,7 @@
  *   collision-free rolling hash over log[1..LSN], SubSeq(log, 1, k) models
  *   PrefixHash(k) exactly without hash collisions.
  *
- * Worker D idle-follower commit heartbeat (replicator.go:1192-1209, 1323-1331,
+ * Idle-follower commit heartbeat (replicator.go:1192-1209, 1323-1331,
  * 1624-1638; follower.go:873-918):
  *   SendCommitHeartbeat sends periodic empty heartbeats when primCommit > 0,
  *   carrying PrevLSN/PrevPrefixHash for anchorLSN = min(primCommit, ackedLSN).
@@ -33,7 +33,7 @@
  *   restarted follower on an idle shard).  BugDIdleHeartbeat disables this
  *   path and breaks liveness property IdleRestartedFollowerLearnsCommit.
  *
- * Future `everystate conform` trace mapping (wire after workers D and F finish):
+ * Future `everystate conform` trace mapping:
  *   Spec variable / action       -> Go struct / function
  *   primLog                      -> Tail / primary WAL shard records
  *   primCommit                   -> Replicator.committedLSN
@@ -79,15 +79,14 @@ CONSTANTS
   BugA1Barrier,          \* replicator.go:1074 recomputeCommittedLocked ignores BarrierLSN (before A1)
   BugA1TruncCommits,     \* follower.go:837  TruncateToLSN raises follower commit to anchor (before A1)
   BugA1TruncBelowCommit, \* follower.go:757  truncation permitted below persisted fol.commit (before A1)
-  BugCConfirmEpoch,      \* replica.go:2949  transfer abort restores without same-term confirm epoch bump (before C)
-  BugELiveCommitCompat,  \* catchup.go:725   CatchupLiveBatch sends LeaderCommittedLSN > 0 to v1 peer (before E)
+  BugCConfirmEpoch,      \* replica.go:2949  transfer abort restores without same-term confirm epoch bump
   BugWrongTermAck,       \* replicator.go:1859 Replicator credits wrong-term ReplAck
   BugStaleTermBatch,     \* follower.go:739  Follower omits batch.Term < f.lastTerm check
   BugStaleResetGen,      \* replicator.go:1941 Replicator credits pre-resetGen ReplAck
   BugExpandingQuorum,    \* replicator.go:1036 tableExpanding peer excluded from commit quorum (mut i_expanding_not_in_quorum)
   BugIdleExpandDeadPeer, \* replicator.go:1619 idle shard fires OnExpandingReady without live probe ack
   BugOverlapMissesCommit,\* follower.go:996  full-overlap non-empty batch omits SetCommittedLSN on restarted follower
-  BugDIdleHeartbeat,     \* replicator.go:1627 / follower.go:905 idle-follower commit heartbeat / SetCommittedLSN off (before D)
+  BugDIdleHeartbeat,     \* replicator.go:1627 / follower.go:905 idle-follower commit heartbeat / SetCommittedLSN off
   BugStaleSameTermTrunc  \* follower.go:787  delayed same-term TruncateToLSN truncates records already written in batch.Term
 
 VARIABLES
@@ -104,12 +103,11 @@ VARIABLES
   faults,              \* count of fault/restart/drop/injection actions (bounded by MaxFaults)
   badStaleTerm,        \* ghost: follower accepted batch with term < fol.term \/ term < fol.lastTerm
   badTruncBelowCommit, \* ghost: follower truncated WAL below persisted fol.commit
-  badWireCompat,       \* ghost: v1 peer received CatchupLiveBatch with LeaderCommittedLSN > 0
   badOverlapCommit     \* ghost: restarted follower missed SetCommittedLSN on verified full-overlap batch
 
 vars == <<primLog, primCommit, primEpoch, xferState,
           peer, fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-          badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+          badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 Peers == {"f1", "f2"}
 PrimTerm == 2
@@ -180,7 +178,6 @@ Init ==
   /\ faults = 0
   /\ badStaleTerm = FALSE
   /\ badTruncBelowCommit = FALSE
-  /\ badWireCompat = FALSE
   /\ badOverlapCommit = FALSE
 
 \* Bound concurrent in-flight RPCs to 1 peer at a time to keep state space
@@ -197,7 +194,7 @@ PrimaryAppend ==
   /\ primLog' = Append(primLog, PrimTerm)
   /\ UNCHANGED <<primCommit, primEpoch, xferState,
                  peer, fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 -----------------------------------------------------------------------------
 \* 2. Replicator send actions (sendOneBatch & sendCommitHeartbeat)
@@ -224,12 +221,12 @@ SendBatch(p) ==
                                ELSE dupTrunc
                 /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                                peer, fol, ackCh, staleAck, faults,
-                               badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                               badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Replicator.sendCommitHeartbeat (replicator.go:1296-1355, 1608-1639):
 \* empty batch carrying LeaderCommittedLSN, optional TruncateToLSN, and
 \* PrevLSN/PrevPrefixHash for anchorLSN = min(leaderCommitted, p.ackedLSN).
-\* Models Worker D's periodic idle commit heartbeat (replicator.go:1624-1638).
+\* Models periodic idle commit heartbeats (replicator.go:1624-1638).
 SendCommitHeartbeat(p) ==
   /\ batchCh[p] = <<>> /\ ackCh[p] = <<>>
   /\ NoOtherInFlight(p)
@@ -253,7 +250,7 @@ SendCommitHeartbeat(p) ==
                              ELSE dupTrunc
               /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                              peer, fol, ackCh, staleAck, faults,
-                             badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                             badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Network RPC timeout / loss of an in-flight batch or ack.
 DropInFlight(p) ==
@@ -263,7 +260,7 @@ DropInFlight(p) ==
   /\ faults'  = faults + 1
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  peer, fol, dupTrunc, staleAck,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 -----------------------------------------------------------------------------
 \* 3. Follower batch handling (follower.go HandleBatch)
@@ -329,7 +326,7 @@ EvalHandleBatch(f0, msg) ==
                      IN [f0 EXCEPT !.log = newLog, !.applied = newApp, !.commit = newCom,
                                    !.verifiedTerm = msg.term, !.verifiedLSN = msg.truncLSN]
       IN
-      \* Step B: empty commit heartbeat (follower.go:873-918, Workers A1 + D).
+      \* Step B: empty commit heartbeat (follower.go:873-918).
       IF isEmpty THEN
         LET f2 == [f1 EXCEPT !.term = Max(@, msg.term)]
             prevMatch == msg.prevLSN > 0 /\ PrefixMatches(f2.log, prevPrefix, msg.prevLSN)
@@ -405,7 +402,7 @@ DeliverBatch(p) ==
         /\ badTruncBelowCommit' = (badTruncBelowCommit \/ res.bTrunc)
         /\ badOverlapCommit' = (badOverlapCommit \/ res.bOverlap)
         /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
-                       peer, dupTrunc, staleAck, faults, badWireCompat>>
+                       peer, dupTrunc, staleAck, faults>>
 
 \* Deliver a delayed duplicate of an earlier truncate batch (exercises
 \* BugStaleSameTermTrunc when delivered at PrimTerm after term-2 records landed).
@@ -422,7 +419,7 @@ DeliverDupTrunc ==
               /\ badTruncBelowCommit' = (badTruncBelowCommit \/ res.bTrunc)
               /\ badOverlapCommit' = (badOverlapCommit \/ res.bOverlap)
               /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
-                             peer, batchCh, ackCh, staleAck, badWireCompat>>
+                             peer, batchCh, ackCh, staleAck>>
 
 \* Defense-in-depth WAL truncate-below-committed check (Worker A1 rule 4,
 \* wal.ErrTruncateBelowCommitted): a higher-term (MaxTerm) truncate instruction
@@ -444,7 +441,7 @@ DeliverHigherTermTruncBelowCommit ==
         /\ badTruncBelowCommit' = (badTruncBelowCommit \/ res.bTrunc)
         /\ badOverlapCommit' = (badOverlapCommit \/ res.bOverlap)
         /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
-                       peer, batchCh, ackCh, dupTrunc, staleAck, faults, badWireCompat>>
+                       peer, batchCh, ackCh, dupTrunc, staleAck, faults>>
 
 -----------------------------------------------------------------------------
 \* 4. Replicator ack handling (replicator.go:1400-1553, 1770-2033)
@@ -493,7 +490,7 @@ DeliverAck(p) ==
         /\ ackCh' = [ackCh EXCEPT ![p] = <<>>]
         /\ UNCHANGED <<primLog, primEpoch, xferState,
                        fol, batchCh, dupTrunc, staleAck, faults,
-                       badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                       badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Deliver a delayed pre-resetGen or wrong-term ack from staleAck.
 DeliverStaleAck ==
@@ -508,14 +505,13 @@ DeliverStaleAck ==
         /\ staleAck' = <<>>
         /\ UNCHANGED <<primLog, primEpoch, xferState,
                        fol, batchCh, ackCh, dupTrunc, faults,
-                       badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                       badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 -----------------------------------------------------------------------------
 \* 5. Catchup, RegisterExpanding, BeginExpand, and Expand-Readiness
 
 \* Catchup live stream + RegisterExpanding("f2", fromLSN):
-\*   - Checks peerDecodesLiveCommit (catchup.go:725, Worker E) across both
-\*     peerV2 = FALSE (protocol v1) and peerV2 = TRUE (protocol v2).
+\*   - Unconditionally propagates primCommit on CatchupLiveBatch.
 \*   - Installs committed snapshot snapLSN <= primCommit + live suffix up to liveEnd.
 \*   - Bumps peer.resetGen (replicator.go:672), preserving any in-flight ack as
 \*     staleAck to verify resetGen filtering (BugStaleResetGen).
@@ -523,16 +519,13 @@ CatchupLiveAndReset ==
   /\ ~peer["f2"].inSync /\ ~peer["f2"].tableExpanding
   /\ fol["f2"].alive
   /\ peer["f2"].resetGen < MaxResetGen
-  /\ \E peerV2 \in BOOLEAN, snapLSN \in {0, primCommit} :
+  /\ \E snapLSN \in {0, primCommit} :
      \E liveEnd \in {snapLSN, Len(primLog)} :
-       LET sentLiveCommit == IF BugELiveCommitCompat THEN primCommit
-                             ELSE IF peerV2 THEN primCommit ELSE 0
-           compatErr == ~peerV2 /\ sentLiveCommit > 0
-           savedStale == IF ackCh["f2"] # <<>>
+       LET savedStale == IF ackCh["f2"] # <<>>
                          THEN <<[p |-> "f2", ack |-> Head(ackCh["f2"])]>>
                          ELSE staleAck
            newLog == IF liveEnd = 0 THEN <<>> ELSE SubSeq(primLog, 1, liveEnd)
-           newCom == Min(Max(snapLSN, sentLiveCommit), liveEnd)
+           newCom == Min(Max(snapLSN, primCommit), liveEnd)
            newApp == Max(snapLSN, newCom)
        IN /\ fol' = [fol EXCEPT !["f2"].log          = newLog,
                                 !["f2"].term         = PrimTerm,
@@ -552,7 +545,6 @@ CatchupLiveAndReset ==
           /\ batchCh' = [batchCh EXCEPT !["f2"] = <<>>]
           /\ ackCh'   = [ackCh   EXCEPT !["f2"] = <<>>]
           /\ staleAck' = savedStale
-          /\ badWireCompat' = (badWireCompat \/ compatErr)
           /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                          dupTrunc, faults, badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
@@ -566,7 +558,7 @@ BeginExpand ==
                           !["f2"].liveAcked      = FALSE]
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Pre-fix idle-shard expand check (BugIdleExpandDeadPeer): fires OnExpandingReady
 \* on an idle shard without waiting for a live probe ack.
@@ -577,10 +569,10 @@ IdleCheckExpandReady ==
   /\ peer' = [peer EXCEPT !["f2"].expandReady = TRUE]
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 -----------------------------------------------------------------------------
-\* 6. Faults, restarts, stale injections, and Worker C planned transfer abort
+\* 6. Faults, restarts, stale injections, and planned transfer abort
 
 \* Follower crashes and restarts (Follower.SyncFromStore): WAL replay applies all
 \* durable records in memory (applied = Len(log)), persisted commit stays at
@@ -594,7 +586,7 @@ FollowerRestart(p) ==
   /\ faults' = faults + 1
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  peer, batchCh, ackCh, dupTrunc, staleAck,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Peer "f2" becomes unreachable while tableExpanding (for BugIdleExpandDeadPeer).
 PeerFail ==
@@ -604,7 +596,7 @@ PeerFail ==
   /\ faults' = faults + 1
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  peer, batchCh, ackCh, dupTrunc, staleAck,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Uncommitted suffix truncation request from an in-sync follower that already
 \* acked above primCommit (TestGapReplicatorDropsAckCreditAboveTruncateAnchor, R7b).
@@ -627,7 +619,7 @@ PeerRequestTruncate ==
   /\ faults' = faults + 1
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  peer, fol, batchCh, dupTrunc, staleAck,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Inject one stale wrong-term ReplAck (term = 1 # PrimTerm) into staleAck.
 InjectWrongTermAck ==
@@ -646,7 +638,7 @@ InjectWrongTermAck ==
   /\ faults' = faults + 1
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  peer, fol, batchCh, ackCh, dupTrunc,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 \* Non-quorum follower "f2" persists a higher-term (MaxTerm = 3) record in its
 \* WAL before membership updates fol.term (fol.term < PrimTerm < fol.lastTerm,
@@ -663,9 +655,9 @@ FollowerWALHigherTerm ==
   /\ faults' = faults + 1
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  peer, batchCh, ackCh, dupTrunc, staleAck,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
-\* Worker C: planned primary transfer starts at epoch 1 (once barrier committed),
+\* Planned primary transfer starts at epoch 1 (once barrier committed),
 \* aborts via same-term CmdConfirmTermBarrier (bumping primEpoch), and a delayed
 \* copy of the aborted CmdTransferPrimary(ExpectedEpoch = 1) arrives at the table.
 StartPlannedTransfer ==
@@ -674,21 +666,21 @@ StartPlannedTransfer ==
   /\ primEpoch = 1 /\ primEpoch < MaxEpoch
   /\ xferState' = "pending"
   /\ UNCHANGED <<primLog, primCommit, primEpoch, peer, fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 AbortTransferConfirm ==
   /\ xferState = "pending"
   /\ xferState' = "aborted"
   /\ primEpoch' = IF BugCConfirmEpoch THEN primEpoch ELSE primEpoch + 1
   /\ UNCHANGED <<primLog, primCommit, peer, fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 DeliverDelayedTransfer ==
   /\ xferState = "aborted"
   /\ primEpoch = 1
   /\ xferState' = "stolen"
   /\ UNCHANGED <<primLog, primCommit, primEpoch, peer, fol, batchCh, ackCh, dupTrunc, staleAck, faults,
-                 badStaleTerm, badTruncBelowCommit, badWireCompat, badOverlapCommit>>
+                 badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
 
 -----------------------------------------------------------------------------
 Next ==
@@ -719,7 +711,7 @@ Spec == Init /\ [][Next]_vars
 Bounds == faults <= MaxFaults
 
 -----------------------------------------------------------------------------
-\* Liveness specification for Worker D's idle-follower commit heartbeat.
+\* Liveness specification for idle-follower commit heartbeats.
 \* Starts from an idle committed shard where "f1" restarted with applied = 2
 \* above its persisted commit = 0 (and verifiedTerm = 0, sentCommit = 2).
 \* Under weak fairness on heartbeat send/deliver/ack, "f1" must eventually
@@ -749,7 +741,6 @@ InitIdleRestart ==
   /\ faults = 0
   /\ badStaleTerm = FALSE
   /\ badTruncBelowCommit = FALSE
-  /\ badWireCompat = FALSE
   /\ badOverlapCommit = FALSE
 
 NextIdle ==
@@ -803,8 +794,6 @@ NoStaleTermAccept == ~badStaleTerm
 NoDeadPeerExpandReady == peer["f2"].expandReady => peer["f2"].liveAcked
 
 NoDelayedTransferAfterAbort == xferState # "stolen"
-
-WireCompatSafe == ~badWireCompat
 
 OverlapCommitUpdated == ~badOverlapCommit
 

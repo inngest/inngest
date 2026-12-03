@@ -39,10 +39,29 @@ A == INSTANCE ReplicaActor WITH Trace <- TRUE
 
 TraceInit == A!InitWith(Rows) /\ next = 0
 
+\* a task or catchup event is handled only after the goroutine has posted it.
+\* because Trace = TRUE makes Post(e) a no-op on q, this keeps Hidden in step
+\* with Dispatch so task fencing and task exit match the real causal order.
+EventPosted(e) ==
+  CASE e.ty = "evPromoteReplicatorReady" -> \E t \in tasks : t.op = e.x /\ t.pc = "ready"
+    [] e.ty = "evPromoteComplete"        -> \E t \in tasks : t.op = e.x /\ t.pc = "reply"
+    [] e.ty = "evPromoteFailed"          -> ~\E t \in tasks : t.op = e.x
+    [] e.ty = "evTransferEnterFollower"  -> \E t \in tasks : t.op = e.x /\ t.pc = "enterwait"
+    [] e.ty = "evTransferRejected"       -> \E t \in tasks : t.op = e.x /\ t.pc = "restorewait"
+    [] e.ty = "evTransferPreFenceAbort"  -> ~\E t \in tasks : t.op = e.x
+    [] e.ty = "evTransferCommitted"      -> ~\E t \in tasks : t.op = e.x
+    [] e.ty = "evTransferDone"           -> ~\E t \in tasks : t.op = e.x
+    [] e.ty = "evTruncateDone"           -> ~\E t \in tasks : t.op = e.x
+    [] e.ty = "evCatchupBegin"           -> cg.pc \in {"begin", "fin"}
+    [] e.ty = "evCatchupEnterMode"       -> cg.pc \in {"enter", "abort", "fin"}
+    [] e.ty = "evCatchupFinish"          -> cg.pc = "fin"
+    [] OTHER -> TRUE
+
 \* Replica.eventLoop takes the next event.  finishTaskLocked runs
 \* drainPendingTasksLocked in the same step.
 Dispatch ==
   /\ next < Len(Events) /\ s.mode # "stopped"
+  /\ EventPosted(Events[next + 1])
   /\ next' = next + 1
   /\ LET e == Events[next + 1]
          w == A!Handle(A!W, e)

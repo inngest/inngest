@@ -583,8 +583,11 @@ func TestActorConformDepositionDuringPromotion(t *testing.T) {
 		NumRunShards: 1,
 	})
 	require.NoError(t, err)
-	applyDone := make(chan error, 1)
-	go func() { applyDone <- n1.replica.ApplyTable(ctx, tbl) }()
+	applyDone := make(chan struct{})
+	go func() {
+		defer close(applyDone)
+		_ = n1.replica.ApplyTable(ctx, tbl)
+	}()
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
@@ -839,8 +842,11 @@ func TestActorConformAbandonedCaller(t *testing.T) {
 	}
 	// a second caller of each node waits for the reply.
 	for _, n := range []*actorNode{n2, n1} {
-		applied := make(chan error, 1)
-		go func() { applied <- n.replica.ApplyTable(ctx, tbl2) }()
+		applied := make(chan struct{})
+		go func() {
+			defer close(applied)
+			_ = n.replica.ApplyTable(ctx, tbl2)
+		}()
 		hygieneWait(t, "ApplyTable returns", func() bool {
 			clk.Advance(20 * time.Millisecond)
 			select {

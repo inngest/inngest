@@ -280,6 +280,13 @@ func (e *Engine) broadcastCommitWaiters() {
 		e.commitWaitCh = nil
 	}
 	e.commitWaitMu.Unlock()
+
+	e.pendingClaimReleaseMu.Lock()
+	if e.claimReleaseWaitCh != nil {
+		close(e.claimReleaseWaitCh)
+		e.claimReleaseWaitCh = nil
+	}
+	e.pendingClaimReleaseMu.Unlock()
 }
 
 func (e *Engine) waitCommittedLSN(ctx context.Context, lsn uint64) error {
@@ -965,12 +972,12 @@ func (e *Engine) flushSnapshotAuxLocked(snapLSN uint64) error {
 	nowMS := e.nowMS()
 	idems := e.idem.collectSnapshotIdemEntries(snapLSN, nowMS)
 	claims := e.claims.collectSnapshotClaimEntries(snapLSN, nowMS)
-	if len(idems) == 0 && len(claims) == 0 {
+	if len(idems) == 0 && len(claims) == 0 && !e.hasPendingClaimReleaseOverrides() {
 		return nil
 	}
 	e.auxSpillMu.Lock()
-	var err error
-	if len(idems) > 0 {
+	err := e.drainPendingClaimReleaseOverridesLocked()
+	if err == nil && len(idems) > 0 {
 		err = e.auxSpill.SpillIdem(idems)
 	}
 	if err == nil && len(claims) > 0 {
@@ -980,7 +987,7 @@ func (e *Engine) flushSnapshotAuxLocked(snapLSN uint64) error {
 	if err != nil {
 		return err
 	}
-	if snapLSN > 0 {
+	if snapLSN > 0 && (len(idems) > 0 || len(claims) > 0) {
 		advanceAtomicMax(&e.auxSpillMaxLSN, snapLSN)
 	}
 	return nil
@@ -1704,22 +1711,35 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 		if err := e.applyCommittedClaimReleases(); err != nil {
 			return err
 		}
-		var wait chan struct{}
+		var (
+			wait    chan struct{}
+			recheck bool
+		)
 		// a release stages its record and adds its pin under walCkptMu, so the
 		// scan does not run between those two steps.
 		e.walCkptMu.Lock()
 		e.pendingClaimReleaseMu.Lock()
+		committed := e.committedLSN.Load()
 		for lsn := range e.pendingClaimReleases {
 			if lsn <= snapLSN {
-				if e.claimReleaseWaitCh == nil {
-					e.claimReleaseWaitCh = make(chan struct{})
+				if _, parked := e.claimReleasesAwaitingCommit[lsn]; parked && lsn <= committed {
+					recheck = true
+					wait = nil
+					break
 				}
-				wait = e.claimReleaseWaitCh
-				break
+				if wait == nil {
+					if e.claimReleaseWaitCh == nil {
+						e.claimReleaseWaitCh = make(chan struct{})
+					}
+					wait = e.claimReleaseWaitCh
+				}
 			}
 		}
 		e.pendingClaimReleaseMu.Unlock()
 		e.walCkptMu.Unlock()
+		if recheck {
+			continue
+		}
 		if wait == nil {
 			break
 		}
@@ -2162,6 +2182,9 @@ func (e *Engine) mirrorSnapshotClaimsLocked(claims []spilledClaimEntry) error {
 
 	if len(releasedOverrides) > 0 {
 		err := e.auxSpill.SpillClaims(releasedOverrides)
+		if err != nil {
+			e.retainFailedClaimReleaseOverrides(releasedOverrides)
+		}
 		for _, ov := range releasedOverrides {
 			cst := e.claims.stripeFor(ov.Key)
 			cst.mu.Lock()
@@ -2171,6 +2194,9 @@ func (e *Engine) mirrorSnapshotClaimsLocked(claims []spilledClaimEntry) error {
 					if cur.occupied && cur.keyDigest == ov.Key {
 						if cur.overridePending > 0 {
 							cur.overridePending--
+						}
+						if err != nil && cur.token == ov.Token {
+							cur.everSpilled = true
 						}
 						if err == nil && cur.released && !cur.spilling && cur.overridePending == 0 {
 							cst.freeSlotLocked(slot)
@@ -2531,6 +2557,7 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	e.pendingClaimReleaseMu.Lock()
 	e.pendingClaimReleases = make(map[uint64]int)
 	e.claimReleasesAwaitingCommit = nil
+	e.pendingClaimReleaseOverrides = nil
 	if e.claimReleaseWaitCh != nil {
 		close(e.claimReleaseWaitCh)
 		e.claimReleaseWaitCh = nil
@@ -2807,9 +2834,9 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		e.committedLSN.Store(min(e.committedLSN.Load(), maxLSN))
 	} else {
 		endLSN = max(lastReplayedLSN, e.shardDurableLSN())
-		commitLSN := lastReplayedLSN
+		commitLSN := endLSN
 		if e.commitTrackingEnabled.Load() {
-			commitLSN = min(e.committedLSN.Load(), lastReplayedLSN)
+			commitLSN = min(e.committedLSN.Load(), endLSN)
 		}
 		if commitLSN > 0 {
 			e.committedLSN.Store(commitLSN)

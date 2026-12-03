@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
@@ -1069,4 +1071,184 @@ func TestFixClaimRelease_SnapshotSeesReleaseCommittedBeforeItsPin(t *testing.T) 
 		t.Fatalf("FlushDirtyForSnapshot: %v", err)
 	}
 	requireNoActiveAuxClaim(t, m.eng, md, token, "after the release")
+}
+
+// TestFixClaimRelease_SnapshotWakesOnParkedClaimCommit verifies that
+// FlushDirtyForSnapshot wakes up when a parked claim release commits rather
+// than blocking indefinitely on claimReleaseWaitCh.
+func TestFixClaimRelease_SnapshotWakesOnParkedClaimCommit(t *testing.T) {
+	ctx := context.Background()
+	m := newLeftoverTestEngine(t, 9720)
+	md := statev2.Metadata{ID: makeFenceTestRunID(9721)}
+	claim, err := m.eng.ClaimFinalization(ctx, md)
+	if err != nil || !claim.Claimed() {
+		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+	}
+	token := m.claimToken(t, md)
+	m.fillCommittedWAL(t, ctx, 9722)
+
+	m.commit.Store(false)
+	requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, token))
+	_, relLSN, _, _ := m.eng.WALState()
+	if parked, pins := parkedRelease(m.eng, relLSN); !parked || pins != 1 {
+		t.Fatalf("release record %d: parked=%v pins=%d, want parked with 1 pin", relLSN, parked, pins)
+	}
+
+	// Start FlushDirtyForSnapshot at relLSN while relLSN is not yet committed,
+	// then advance committedLSN and verify FlushDirtyForSnapshot wakes, applies
+	// the parked release, and finishes promptly.
+	snapCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	snapErr := make(chan error, 1)
+	go func() {
+		snapErr <- m.eng.FlushDirtyForSnapshot(snapCtx, relLSN, 0)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	m.commit.Store(true)
+	m.eng.SetCommittedLSN(relLSN)
+
+	select {
+	case err := <-snapErr:
+		if err != nil {
+			t.Fatalf("FlushDirtyForSnapshot: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("FlushDirtyForSnapshot deadlocked waiting for parked release %d", relLSN)
+	}
+	requireNoActiveAuxClaim(t, m.eng, md, token, "after snapshot woke on parked release commit")
+	if parked, pins := parkedRelease(m.eng, relLSN); parked || pins != 0 {
+		t.Fatalf("release record %d after snapshot: parked=%v pins=%d, want none", relLSN, parked, pins)
+	}
+}
+
+type failSecondSpillAuxFS struct {
+	sys.FileStore
+	renames int
+	onFirst func()
+	err     error
+}
+
+func (f *failSecondSpillAuxFS) Open(name string) (sys.File, error) {
+	if f.renames >= 1 && strings.HasSuffix(name, ".tmp") {
+		return nil, f.err
+	}
+	return f.FileStore.Open(name)
+}
+
+func (f *failSecondSpillAuxFS) Rename(oldName, newName string) error {
+	if err := f.FileStore.Rename(oldName, newName); err != nil {
+		return err
+	}
+	f.renames++
+	if f.renames == 1 && f.onFirst != nil {
+		f.onFirst()
+	}
+	return nil
+}
+
+// TestFixClaimRelease_FailedSpillOverrideRetried verifies that when the
+// IsReleased:true override write fails after an initial SpillClaims persisted
+// IsReleased:false, the override is retained and drained on retry.
+func TestFixClaimRelease_FailedSpillOverrideRetried(t *testing.T) {
+	errInjected := errors.New("injected aux spill override error")
+	cases := []struct {
+		name string
+		run  func(t *testing.T, m *markerTestEngine, cand spilledClaimEntry) error
+	}{
+		{
+			name: "commitSpilledClaimsLocked",
+			run: func(t *testing.T, m *markerTestEngine, cand spilledClaimEntry) error {
+				origFS := m.eng.auxSpill.fs
+				m.eng.auxSpill.fs = &failSecondSpillAuxFS{
+					FileStore: origFS,
+					err:       errInjected,
+				}
+				m.eng.auxSpillMu.Lock()
+				_, _, err := m.eng.commitSpilledClaimsLocked([]spilledClaimEntry{cand}, nil)
+				m.eng.auxSpillMu.Unlock()
+				m.eng.auxSpill.fs = origFS
+				return err
+			},
+		},
+		{
+			name: "mirrorSnapshotClaimsLocked",
+			run: func(t *testing.T, m *markerTestEngine, cand spilledClaimEntry) error {
+				ck := cand.Key
+				st := m.eng.claims.stripeFor(ck)
+				st.mu.Lock()
+				slot := st.findSlotLocked(ck)
+				st.slots[slot].spilling = false
+				st.slots[slot].released = false
+				st.mu.Unlock()
+
+				origFS := m.eng.auxSpill.fs
+				// Mark the hot slot released right after the first SpillClaims
+				// durably renames its segment so mirrorSnapshotClaimsLocked
+				// emits releasedOverrides and hits errInjected on the second
+				// SpillClaims.
+				m.eng.auxSpill.fs = &failSecondSpillAuxFS{
+					FileStore: origFS,
+					err:       errInjected,
+					onFirst: func() {
+						st.mu.Lock()
+						if s := st.findSlotLocked(ck); s != NilSlot && st.slots[s].token == cand.Token {
+							st.slots[s].released = true
+						}
+						st.mu.Unlock()
+					},
+				}
+				m.eng.auxSpillMu.Lock()
+				err := m.eng.mirrorSnapshotClaimsLocked([]spilledClaimEntry{cand})
+				m.eng.auxSpillMu.Unlock()
+				m.eng.auxSpill.fs = origFS
+				return err
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			seed := uint64(9740 + 10*i)
+			m := newLeftoverTestEngine(t, seed)
+			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+			claim, err := m.eng.ClaimFinalization(ctx, md)
+			if err != nil || !claim.Claimed() {
+				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+			}
+			cand := markSpilling(t, m.eng, md)
+
+			if tc.name == "commitSpilledClaimsLocked" {
+				if err := m.eng.ReleaseFinalizationByID(ctx, md, cand.Token); err != nil {
+					t.Fatalf("ReleaseFinalizationByID while spilling: %v", err)
+				}
+			}
+			err = tc.run(t, m, cand)
+
+			if !errors.Is(err, errInjected) {
+				t.Fatalf("%s = %v, want injected error", tc.name, err)
+			}
+			requireAuxClaimActive(t, m.eng, md, cand.Token, "immediately after failed override write")
+			if ent, hot := hotClaimEntry(t, m.eng, md); !hot || !ent.everSpilled {
+				t.Fatalf("hot slot after failed override: hot=%v everSpilled=%v, want hot with everSpilled=true", hot, ent.everSpilled)
+			}
+			if !m.eng.hasPendingClaimReleaseOverrides() {
+				t.Fatalf("expected failed release override to be retained")
+			}
+
+			// FlushDirtyForSnapshot must drain the retained override so auxSpill
+			// marks the claim released and frees the hot slot.
+			_, committed, _, _ := m.eng.WALState()
+			if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
+				t.Fatalf("FlushDirtyForSnapshot retry: %v", err)
+			}
+			requireNoActiveAuxClaim(t, m.eng, md, cand.Token, "after FlushDirtyForSnapshot drained failed override")
+			if m.eng.hasPendingClaimReleaseOverrides() {
+				t.Fatalf("pendingClaimReleaseOverrides not cleared after retry")
+			}
+			if _, hot := hotClaimEntry(t, m.eng, md); hot {
+				t.Fatalf("released hot slot was not freed after override retry")
+			}
+		})
+	}
 }

@@ -31,10 +31,10 @@ var flagChaosConform = flag.Bool("statestore.chaos.conform", false, "check each 
 
 // conformHiddenSteps is the number of spec steps that everystate may insert
 // before each observation.  the real system takes steps that no trace event
-// reports, such as report acks, lease expiry, replication and commits.  one
-// client write takes 6 steps (the append, 2 replications, the commit and 2
-// follower commits).  the observation after the write is the sixth step.
-const conformHiddenSteps = 5
+// reports, such as report acks, lease expiry, replication and commits.  the
+// transport observer records intermediate WAL and commit milestones so each
+// hop stays within 3 unlogged steps.
+const conformHiddenSteps = 3
 
 // conformStateLimit stops everystate when more spec states than this match a
 // prefix of the trace.  the unlogged steps and the unobserved variables
@@ -93,10 +93,17 @@ type protocolTraceRecorder struct {
 	stores      map[string]conformNodeStore
 	lastTable   *cluster.Table
 	// lastLog and lastCommit are the last reads of each node.  the durable
-	// WAL and the persisted commit point of a node that is down do not
-	// change, so the recorder uses these reads until the node restarts.
+	// WAL of a crashed node does not change across power loss, whereas its
+	// post-crash persisted commit point is unknown until it restarts and
+	// attachStores reads the new engine.
 	lastLog    map[string][]conformLogRec
 	lastCommit map[string]int
+	crashed    map[string]bool
+	// lastObsLog and lastObsCommit track the store state of the most recent
+	// recorded observation so transport-hook milestones skip duplicates.
+	lastObsLog    map[string][]conformLogRec
+	lastObsCommit map[string]int
+	hasObsCommit  map[string]bool
 	// unattached marks a restarted node that emits events before the test
 	// attaches its new engine and WAL.  its last reads are stale.
 	unattached map[string]bool
@@ -111,16 +118,20 @@ type protocolTraceRecorder struct {
 
 func newProtocolTraceRecorder(shardID uint32, nodes []string) *protocolTraceRecorder {
 	r := &protocolTraceRecorder{
-		shardID:     shardID,
-		nodes:       slices.Clone(nodes),
-		bootSeq:     make(map[string]int, len(nodes)),
-		bootGen:     make(map[string]map[string]int, len(nodes)),
-		runningBoot: make(map[string]string, len(nodes)),
-		partitioned: make(map[string]bool, len(nodes)),
-		stores:      make(map[string]conformNodeStore, len(nodes)),
-		lastLog:     make(map[string][]conformLogRec, len(nodes)),
-		lastCommit:  make(map[string]int, len(nodes)),
-		unattached:  make(map[string]bool, len(nodes)),
+		shardID:       shardID,
+		nodes:         slices.Clone(nodes),
+		bootSeq:       make(map[string]int, len(nodes)),
+		bootGen:       make(map[string]map[string]int, len(nodes)),
+		runningBoot:   make(map[string]string, len(nodes)),
+		partitioned:   make(map[string]bool, len(nodes)),
+		stores:        make(map[string]conformNodeStore, len(nodes)),
+		lastLog:       make(map[string][]conformLogRec, len(nodes)),
+		lastCommit:    make(map[string]int, len(nodes)),
+		crashed:       make(map[string]bool, len(nodes)),
+		lastObsLog:    make(map[string][]conformLogRec, len(nodes)),
+		lastObsCommit: make(map[string]int, len(nodes)),
+		hasObsCommit:  make(map[string]bool, len(nodes)),
+		unattached:    make(map[string]bool, len(nodes)),
 	}
 	for _, n := range nodes {
 		r.bootGen[n] = make(map[string]int)
@@ -171,6 +182,9 @@ func (r *protocolTraceRecorder) attachStores(gc *gateCluster) {
 	}
 	r.mu.Lock()
 	r.stores = stores
+	for nid := range stores {
+		delete(r.crashed, nid)
+	}
 	clear(r.unattached)
 	r.mu.Unlock()
 }
@@ -303,29 +317,27 @@ func (r *protocolTraceRecorder) tableStateLocked(tbl *cluster.Table) map[string]
 	}
 }
 
-// addStoresLocked adds the WAL of every node and every engine commit point.
-// it adds neither when one node cannot be read, or when a WAL after a
-// RecShardReset matches no other log.  the nodes run while the
-// recorder reads them, so it reads every commit point first, then the WAL of
-// each follower, then the WAL of the primary of the table.  a commit point
-// that it reads earlier never covers a record that a WAL that it reads later
-// does not have yet, and a follower WAL never runs ahead of the primary WAL.
-// a node that is down keeps its last read.  a restarted node that the test
-// did not attach yet is left free.
-func (r *protocolTraceRecorder) addStoresLocked(st map[string]any, primary string) {
+// readStoresLocked reads the WAL of every node and every engine commit point.
+// the nodes run while the recorder reads them, so it reads every commit point
+// first, then the WAL of each follower, then the WAL of the primary of the
+// table.  a commit point that it reads earlier never covers a record that a WAL
+// that it reads later does not have yet, and a follower WAL never runs ahead
+// of the primary WAL.  a crashed node keeps its last durable WAL read, while
+// its post-crash persisted commit point is left free until restart.  a
+// restarted node that the test did not attach yet is left free.
+func (r *protocolTraceRecorder) readStoresLocked(primary string) (map[string]any, map[string]any, bool) {
 	commits := make(map[string]any, len(r.nodes))
 	for _, nid := range r.nodes {
 		if s, ok := r.stores[nid]; ok {
 			commits[nid] = int(s.eng.CommittedLSN())
 			continue
 		}
-		if r.unattached[nid] {
+		if r.unattached[nid] || r.crashed[nid] {
 			continue
 		}
 		c, ok := r.lastCommit[nid]
 		if !ok {
-			r.logGaps++
-			return
+			return nil, nil, false
 		}
 		commits[nid] = c
 	}
@@ -346,23 +358,20 @@ func (r *protocolTraceRecorder) addStoresLocked(st map[string]any, primary strin
 		if _, up := r.stores[nid]; !up {
 			recs, ok := r.lastLog[nid]
 			if !ok {
-				r.logGaps++
-				return
+				return nil, nil, false
 			}
 			reads[nid] = conformLogRead{recs: recs}
 			continue
 		}
 		rd, ok := r.readLogLocked(nid)
 		if !ok {
-			r.logGaps++
-			return
+			return nil, nil, false
 		}
 		reads[nid] = rd
 	}
 	full, ok := fillResetPrefixes(reads, order)
 	if !ok {
-		r.logGaps++
-		return
+		return nil, nil, false
 	}
 	logs := make(map[string]any, len(r.nodes))
 	for nid, recs := range full {
@@ -370,16 +379,95 @@ func (r *protocolTraceRecorder) addStoresLocked(st map[string]any, primary strin
 	}
 	if len(logs) < len(r.nodes) {
 		logs["..."] = 0
+	}
+	if len(commits) < len(r.nodes) {
 		commits["..."] = 0
 	}
+	return logs, commits, true
+}
+
+func (r *protocolTraceRecorder) recordStoreSnapshotLocked(logs, commits map[string]any) {
 	for _, nid := range r.nodes {
 		if recs, ok := logs[nid].([]conformLogRec); ok {
 			r.lastLog[nid] = recs
-			r.lastCommit[nid] = commits[nid].(int)
+			r.lastObsLog[nid] = recs
+		}
+		if c, ok := commits[nid].(int); ok {
+			r.lastCommit[nid] = c
+			r.lastObsCommit[nid] = c
+			r.hasObsCommit[nid] = true
+		} else {
+			r.hasObsCommit[nid] = false
 		}
 	}
+}
+
+func (r *protocolTraceRecorder) storesChangedLocked(logs, commits map[string]any) bool {
+	for _, nid := range r.nodes {
+		if recs, ok := logs[nid].([]conformLogRec); ok {
+			if !slices.Equal(recs, r.lastObsLog[nid]) {
+				return true
+			}
+		}
+		if c, ok := commits[nid].(int); ok {
+			if !r.hasObsCommit[nid] || c != r.lastObsCommit[nid] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// addStoresLocked adds the WAL of every node and every engine commit point.
+// it adds neither when one node cannot be read, or when a WAL after a
+// RecShardReset matches no other log.
+func (r *protocolTraceRecorder) addStoresLocked(st map[string]any, primary string) {
+	logs, commits, ok := r.readStoresLocked(primary)
+	if !ok {
+		r.logGaps++
+		return
+	}
+	r.recordStoreSnapshotLocked(logs, commits)
 	st["durableLog"] = logs
 	st["commitLSN"] = commits
+}
+
+// onStoreMilestone records a real WAL/commit observation when a replication or
+// catchup RPC sees durableLog or commitLSN advance since the last observation.
+func (r *protocolTraceRecorder) onStoreMilestone() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active || r.lastTable == nil {
+		return
+	}
+	st := r.tableStateLocked(r.lastTable)
+	if st == nil {
+		return
+	}
+	logs, commits, ok := r.readStoresLocked(st["primary"].(string))
+	if !ok || !r.storesChangedLocked(logs, commits) {
+		return
+	}
+	r.recordStoreSnapshotLocked(logs, commits)
+	st["durableLog"] = logs
+	st["commitLSN"] = commits
+	r.appendLocked("", nil, st)
+}
+
+// installTransportObserver attaches a read-only drop hook on gc.mt that records
+// real WAL/commit milestones on replication and catchup RPCs without dropping
+// or mutating any message.
+func (r *protocolTraceRecorder) installTransportObserver(t *testing.T, gc *gateCluster) {
+	t.Helper()
+	gc.mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
+		if msgID == cluster.MsgReplBatch || msgID == cluster.MsgCatchupDoneReq {
+			r.onStoreMilestone()
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		gc.mt.SetDropHook(nil)
+	})
 }
 
 // onlyNode constrains the value of nodeID in a per-node spec function and
@@ -390,6 +478,20 @@ func onlyNode(nodeID string, v any) map[string]any {
 		nodeID: v,
 		"...":  0,
 	}
+}
+
+// lastWALLocked returns the term of the last record in nodeID's durableLog in
+// st, or 0 if unavailable or empty.
+func lastWALTermInState(st map[string]any, nodeID string) int {
+	logs, ok := st["durableLog"].(map[string]any)
+	if !ok {
+		return 0
+	}
+	recs, ok := logs[nodeID].([]conformLogRec)
+	if !ok || len(recs) == 0 {
+		return 0
+	}
+	return recs[len(recs)-1].Term
 }
 
 // addEventNodeLocked adds the local state that the replica emitted with ev.
@@ -409,7 +511,12 @@ func (r *protocolTraceRecorder) addEventNodeLocked(st map[string]any, nodeID str
 	st["promoting"] = onlyNode(nodeID, promoting)
 	st["recovering"] = onlyNode(nodeID, mode == cluster.ModeRecovering.String())
 	st["plannedTransfer"] = onlyNode(nodeID, planned)
-	st["nodeTerm"] = onlyNode(nodeID, int(term))
+	// Follower.HandleBatch appends higher-term records on the RPC goroutine
+	// before Replica.eventLoop updates r.term; omit stale r.term when the WAL
+	// already holds a higher term (except term 0 right after crash/restart).
+	if lastT := lastWALTermInState(st, nodeID); term == 0 || int(term) >= lastT {
+		st["nodeTerm"] = onlyNode(nodeID, int(term))
+	}
 	st["nodePrimary"] = onlyNode(nodeID, nodePrimary)
 	if rc, ok := ev.State["repl_committed_lsn"].(uint64); ok {
 		st["replCommit"] = onlyNode(nodeID, int(rc))
@@ -445,8 +552,6 @@ func replicaAction(ev cluster.TraceEvent, nodeID string) (string, any) {
 		}
 	case "EnterRecovering":
 		return "EnterRecovering", map[string]any{"f": nodeID}
-	case "FinishRecovering":
-		return "FinishRecover", []any{nodeID}
 	}
 	return "", nil
 }
@@ -643,27 +748,27 @@ func (r *protocolTraceRecorder) onTableApply(cmd cluster.Command, prev, next *cl
 	r.appendLocked(action, params, st)
 }
 
-// recordSnapshot writes an observation without an action at a point where the
-// test waited for the cluster to settle.  it reads the local state of every
-// node.  a node in ModeInit leaves its promoting and nodePrimary values free.
-func (r *protocolTraceRecorder) recordSnapshot(gc *gateCluster) {
+type conformNodeView struct {
+	mode       cluster.ReplicaMode
+	open       bool
+	lease      bool
+	planned    bool
+	term       uint64
+	replCommit int
+	hasRepl    bool
+	up         bool
+}
+
+func (r *protocolTraceRecorder) collectNodeViews(gc *gateCluster) map[string]conformNodeView {
 	nowMono := gc.clk.MonoNow()
-	type nodeView struct {
-		mode    cluster.ReplicaMode
-		open    bool
-		lease   bool
-		planned bool
-		term    uint64
-		up      bool
-	}
-	views := make(map[string]nodeView, len(r.nodes))
+	views := make(map[string]conformNodeView, len(r.nodes))
 	for _, nid := range r.nodes {
 		n := gc.nodes[nid]
 		if n == nil || n.Replica(r.shardID) == nil {
 			continue
 		}
 		rep := n.Replica(r.shardID)
-		views[nid] = nodeView{
+		v := conformNodeView{
 			mode:    rep.Mode(),
 			open:    rep.IsOpen(),
 			lease:   rep.Lease().Valid(nowMono),
@@ -671,57 +776,106 @@ func (r *protocolTraceRecorder) recordSnapshot(gc *gateCluster) {
 			term:    rep.CurrentTerm(),
 			up:      true,
 		}
+		if rp := rep.Replicator(); rp != nil {
+			v.replCommit = int(rp.CommittedLSN())
+			v.hasRepl = true
+		}
+		views[nid] = v
 	}
+	return views
+}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	st := r.tableStateLocked(r.lastTable)
-	r.addStoresLocked(st, st["primary"].(string))
+// applyNodeViews populates per-node spec fields from live Replica views.  any
+// node that is down or in ModeInit is left free via "..." unless crashedNode
+// names the node that just took CrashStep.
+func (r *protocolTraceRecorder) applyNodeViews(st map[string]any, views map[string]conformNodeView, crashedNode string) {
 	serving := make(map[string]any, len(r.nodes))
 	recovering := make(map[string]any, len(r.nodes))
 	planned := make(map[string]any, len(r.nodes))
 	nodeTerm := make(map[string]any, len(r.nodes))
 	promoting := make(map[string]any, len(r.nodes))
 	nodePrimary := make(map[string]any, len(r.nodes))
-	allKnown := true
+	replCommit := make(map[string]any, len(r.nodes))
+
 	for _, nid := range r.nodes {
+		if nid == crashedNode {
+			serving[nid] = false
+			recovering[nid] = false
+			planned[nid] = false
+			nodeTerm[nid] = 0
+			promoting[nid] = false
+			nodePrimary[nid] = "none"
+			replCommit[nid] = 0
+			continue
+		}
 		v := views[nid]
 		if !v.up {
-			allKnown = false
 			continue
 		}
 		serving[nid] = v.mode == cluster.ModePrimary && v.open && v.lease && !v.planned
 		recovering[nid] = v.mode == cluster.ModeRecovering
 		planned[nid] = v.planned
-		nodeTerm[nid] = int(v.term)
+		if lastT := lastWALTermInState(st, nid); v.term == 0 || int(v.term) >= lastT {
+			nodeTerm[nid] = int(v.term)
+		}
 		if v.mode == cluster.ModeInit {
-			allKnown = false
 			continue
 		}
 		promoting[nid] = false
 		if v.mode == cluster.ModePrimary {
 			nodePrimary[nid] = nid
+			if v.hasRepl {
+				replCommit[nid] = v.replCommit
+			}
 		} else {
 			nodePrimary[nid] = "none"
+			if !v.planned {
+				replCommit[nid] = 0
+			}
 		}
 	}
-	if allKnown {
-		st["serving"] = serving
-		st["recovering"] = recovering
-		st["plannedTransfer"] = planned
-		st["nodeTerm"] = nodeTerm
-		st["promoting"] = promoting
-		st["nodePrimary"] = nodePrimary
+
+	setPartial := func(key string, m map[string]any) {
+		if len(m) == 0 {
+			return
+		}
+		if len(m) < len(r.nodes) {
+			m["..."] = 0
+		}
+		st[key] = m
 	}
+	setPartial("serving", serving)
+	setPartial("recovering", recovering)
+	setPartial("plannedTransfer", planned)
+	setPartial("nodeTerm", nodeTerm)
+	setPartial("promoting", promoting)
+	setPartial("nodePrimary", nodePrimary)
+	setPartial("replCommit", replCommit)
+}
+
+// recordSnapshot writes an observation without an action at a point where the
+// test waited for the cluster to settle.  it reads the local state of every
+// running node; a down node or one in ModeInit leaves unknown fields free.
+func (r *protocolTraceRecorder) recordSnapshot(gc *gateCluster) {
+	views := r.collectNodeViews(gc)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.tableStateLocked(r.lastTable)
+	r.addStoresLocked(st, st["primary"].(string))
+	r.applyNodeViews(st, views, "")
 	r.appendLocked("", nil, st)
 }
 
-func (r *protocolTraceRecorder) recordTogglePartition(nodeID string, nowPartitioned bool) {
+func (r *protocolTraceRecorder) recordTogglePartition(gc *gateCluster, nodeID string, nowPartitioned bool) {
+	views := r.collectNodeViews(gc)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.partitioned[nodeID] = nowPartitioned
 	st := r.tableStateLocked(r.lastTable)
 	r.addStoresLocked(st, st["primary"].(string))
+	r.applyNodeViews(st, views, "")
 	r.appendLocked("TogglePartition", []any{nodeID}, st)
 }
 
@@ -729,10 +883,13 @@ func (r *protocolTraceRecorder) recordTogglePartition(nodeID string, nowPartitio
 // spec gives the next process its boot at the crash, so nextBootID is the
 // BootID that the test restarts the node with.  when nextBootID is empty,
 // noteRestart binds the BootID later.
-func (r *protocolTraceRecorder) recordCrash(nodeID, nextBootID string) {
+func (r *protocolTraceRecorder) recordCrash(gc *gateCluster, nodeID, nextBootID string) {
+	views := r.collectNodeViews(gc)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.stores, nodeID)
+	r.crashed[nodeID] = true
 	r.unattached[nodeID] = false
 	if nextBootID == "" {
 		r.pendingBoots++
@@ -740,6 +897,8 @@ func (r *protocolTraceRecorder) recordCrash(nodeID, nextBootID string) {
 	}
 	r.runningBoot[nodeID] = nextBootID
 	st := r.tableStateLocked(r.lastTable)
+	r.addStoresLocked(st, st["primary"].(string))
+	r.applyNodeViews(st, views, nodeID)
 	r.appendLocked("Crash", []any{nodeID}, st)
 }
 
@@ -798,9 +957,10 @@ func startChaosConform(t *testing.T, gc *gateCluster, shardID uint32, holder *at
 	rec := newProtocolTraceRecorder(shardID, gc.nodeOrder)
 	gc.coord.SetOnApply(rec.onTableApply)
 	rec.recordInit(t, gc, gc.coord.Table())
+	rec.installTransportObserver(t, gc)
 	holder.Store(rec)
 	gc.onCrash = func(nodeID string) {
-		rec.recordCrash(nodeID, "")
+		rec.recordCrash(gc, nodeID, "")
 	}
 	gc.onRestart = func(nodeID, bootID string) {
 		rec.noteRestart(nodeID, bootID)
@@ -822,6 +982,10 @@ func checkChaosConform(t *testing.T, gc *gateCluster, rec *protocolTraceRecorder
 	}
 	tracePath := filepath.Join(dir, strings.ReplaceAll(t.Name(), "/", "_")+".jsonl")
 	_, schedule := rec.writeJSONL(t, tracePath)
+	rec.mu.Lock()
+	gaps := rec.logGaps
+	rec.mu.Unlock()
+	require.Zero(t, gaps, "every observation must carry the WAL contents and commit points of the nodes")
 	runEverystateConform(t, everystateBin, tracePath, gc.nodeOrder, schedule, false)
 }
 
@@ -1025,6 +1189,11 @@ func TestEverystateTraceConformance(t *testing.T) {
 		r := newProtocolTraceRecorder(sid, nodeNames)
 		gc.coord.SetOnApply(r.onTableApply)
 		r.recordInit(t, gc, gc.coord.Table())
+		r.installTransportObserver(t, gc)
+		gc.onRestart = func(nodeID, bootID string) {
+			r.noteRestart(nodeID, bootID)
+			r.attachStores(gc)
+		}
 		rec.Store(r)
 
 		var followers []string
@@ -1102,7 +1271,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 				gc.mt.Partition(gc.nodeSpecs[nodeID].Addr, gc.nodeSpecs[other].Addr)
 			}
 		}
-		rec.recordTogglePartition(nodeID, true)
+		rec.recordTogglePartition(gc, nodeID, true)
 	}
 	reconnectNode := func(gc *gateCluster, rec *protocolTraceRecorder, nodeID string) {
 		gc.nodePart[nodeID].Store(false)
@@ -1111,7 +1280,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 				gc.mt.Heal(gc.nodeSpecs[nodeID].Addr, gc.nodeSpecs[other].Addr)
 			}
 		}
-		rec.recordTogglePartition(nodeID, false)
+		rec.recordTogglePartition(gc, nodeID, false)
 	}
 
 	checkTrace := func(t *testing.T, rec *protocolTraceRecorder, name string, minObs int) {
@@ -1202,7 +1371,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 		// sees a rebooted primary.  both followers report LSN 2, so the
 		// NodeID tie-break elects fLow and NewInSync keeps fHigh.
 		gc.crashNode(p0, sim.PowerLossDropAll)
-		rec.recordCrash(p0, p0+"-boot-2")
+		rec.recordCrash(gc, p0, p0+"-boot-2")
 		gc.mt.Heal(gc.nodeSpecs[p0].Addr, gc.nodeSpecs[fLow].Addr)
 		gc.restartNode(p0, p0+"-boot-2")
 		rec.attachStores(gc)
@@ -1387,7 +1556,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 		// elects a follower with a NewInSync set without p0, and the new
 		// primary waits out the lease of p0 before it confirms its barrier.
 		gc.crashNode(p0, sim.PowerLossDropAll)
-		rec.recordCrash(p0, p0+"-boot-2")
+		rec.recordCrash(gc, p0, p0+"-boot-2")
 		conformWait(t, gc, 30*time.Second, "a follower is elected and confirms its term 2 barrier", func() bool {
 			gc.advanceClock(100 * time.Millisecond)
 			gc.sendAllReports(ctx)

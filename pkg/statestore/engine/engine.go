@@ -554,6 +554,11 @@ type Engine struct {
 	// claimReleaseWaitCh is closed when a pin leaves pendingClaimReleases, so
 	// FlushDirtyForSnapshot wakes up.  pendingClaimReleaseMu guards it.
 	claimReleaseWaitCh chan struct{}
+	// pendingClaimReleaseOverrides retains IsReleased:true overrides whose
+	// SpillClaims write failed after an initial SpillClaims persisted
+	// IsReleased:false.  pendingClaimReleaseMu guards it, and a rebuild or
+	// snapshot reset clears it.
+	pendingClaimReleaseOverrides map[claimReleaseKey]spilledClaimEntry
 }
 
 type awaitingClaimOp struct {
@@ -6883,72 +6888,69 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 		}
 		return nil
 	}
-	if slot := curSt.findSlotLocked(ck); slot != NilSlot {
+	if slot := curSt.findSlotLocked(ck); slot != NilSlot && curSt.slots[slot].token == claimToken {
 		var (
 			needSpillOverride bool
 			releaseLSN        uint64
 			waitThenFree      bool
 		)
-		if curSt.slots[slot].token == claimToken {
-			if curSt.slots[slot].released {
+		if curSt.slots[slot].released {
+			curSt.mu.Unlock()
+			if useWAL {
+				e.walCkptMu.RUnlock()
+			}
+			return nil
+		}
+		if useWAL && !applyStaged {
+			sa, sErr := e.stageWAL(nil, runID, wal.RecReleaseFinalization, encodeWALReleaseFinalization(ck, claimToken))
+			if sErr != nil {
 				curSt.mu.Unlock()
-				if useWAL {
-					e.walCkptMu.RUnlock()
-				}
-				return nil
+				e.walCkptMu.RUnlock()
+				return sErr
 			}
-			if useWAL && !applyStaged {
-				sa, sErr := e.stageWAL(nil, runID, wal.RecReleaseFinalization, encodeWALReleaseFinalization(ck, claimToken))
-				if sErr != nil {
-					curSt.mu.Unlock()
-					e.walCkptMu.RUnlock()
-					return sErr
-				}
-				relSA = sa
+			relSA = sa
+		}
+		ent := &curSt.slots[slot]
+		waitForCommit := relSA.LSN() > 0 && !applyStaged && e.commitTrackingEnabled.Load()
+		switch {
+		case applyStaged && !ent.releasePending:
+			// a rebuild during the wait replaced the claim table, and the WAL
+			// it replayed has no release record for this claim.  without this
+			// check, the release frees a claim that a truncate gave back.
+		case waitForCommit:
+			// until the wait for the release record ends, a snapshot, a spill
+			// and a WAL reclaim read the claim as active.  without this, a
+			// reclaim can remove the claim record from the WAL while a
+			// truncate can still remove the release record.  the pin keeps
+			// the release record until the second call applies it.
+			ent.releasePending = true
+			waitThenFree = true
+			e.addPendingClaimRelease(relSA.LSN())
+		case ent.spilling:
+			// Spill is in flight for this exact token: keep slot pinned
+			// with released=true so concurrent ClaimFinalization
+			// immediately re-acquires in RAM while the in-flight spiller
+			// emits the IsReleased:true override before freeing the slot.
+			ent.released = true
+		case ent.everSpilled && e.auxSpill != nil:
+			// This claim was mirrored to auxSpill while remaining hot
+			// (e.g. during FlushDirtyForSnapshot). Pin the hot slot with
+			// released=true and overridePending++ until we emit an
+			// IsReleased:true override to auxSpill after finishWAL so
+			// subsequent ClaimFinalization never hits the stale spilled copy.
+			ent.released = true
+			ent.overridePending++
+			needSpillOverride = true
+			if useWAL {
+				releaseLSN = relSA.LSN()
+				e.addPendingClaimRelease(releaseLSN)
 			}
-			ent := &curSt.slots[slot]
-			waitForCommit := relSA.LSN() > 0 && !applyStaged && e.commitTrackingEnabled.Load()
-			mirrored := ent.everSpilled && e.auxSpill != nil && !ent.spilling
-			switch {
-			case applyStaged && !ent.releasePending:
-				// a rebuild during the wait replaced the claim table, and the WAL
-				// it replayed has no release record for this claim.  without this
-				// check, the release frees a claim that a truncate gave back.
-			case waitForCommit && !mirrored:
-				// until the wait for the release record ends, a snapshot, a spill
-				// and a WAL reclaim read the claim as active.  without this, a
-				// reclaim can remove the claim record from the WAL while a
-				// truncate can still remove the release record.  the pin keeps
-				// the release record until the second call applies it.
-				ent.releasePending = true
-				waitThenFree = true
-				e.addPendingClaimRelease(relSA.LSN())
-			case ent.spilling:
-				// Spill is in flight for this exact token: keep slot pinned
-				// with released=true so concurrent ClaimFinalization
-				// immediately re-acquires in RAM while the in-flight spiller
-				// emits the IsReleased:true override before freeing the slot.
-				ent.released = true
-			case ent.everSpilled && e.auxSpill != nil:
-				// This claim was mirrored to auxSpill while remaining hot
-				// (e.g. during FlushDirtyForSnapshot). Pin the hot slot with
-				// released=true and overridePending++ until we emit an
-				// IsReleased:true override to auxSpill after finishWAL so
-				// subsequent ClaimFinalization never hits the stale spilled copy.
-				ent.released = true
-				ent.overridePending++
-				needSpillOverride = true
-				if useWAL {
-					releaseLSN = relSA.LSN()
-					e.addPendingClaimRelease(releaseLSN)
-				}
-			case ent.overridePending > 0:
-				// An older token's IsReleased override is still in flight; keep
-				// the slot pinned until that override completes and frees it.
-				ent.released = true
-			default:
-				curSt.freeSlotLocked(slot)
-			}
+		case ent.overridePending > 0:
+			// An older token's IsReleased override is still in flight; keep
+			// the slot pinned until that override completes and frees it.
+			ent.released = true
+		default:
+			curSt.freeSlotLocked(slot)
 		}
 		curSt.mu.Unlock()
 		if useWAL {
@@ -6982,9 +6984,11 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 					if curSt.slots[s].overridePending > 0 {
 						curSt.slots[s].overridePending--
 					}
-					if parkRelease && curSt.slots[s].released && curSt.slots[s].token == claimToken {
+					if curSt.slots[s].released && curSt.slots[s].token == claimToken {
 						curSt.slots[s].released = false
-						curSt.slots[s].releasePending = true
+						if parkRelease {
+							curSt.slots[s].releasePending = true
+						}
 					}
 				}
 			}
@@ -7100,24 +7104,10 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 			}
 			e.auxSpillMu.Lock()
 			recheckNowMS := e.nowMS()
-			// Re-verify under auxSpillMu that no newer claim with a different
-			// token now owns ck in hot claimStore or auxSpillStore before
-			// writing an IsReleased override.
-			var newerHot bool
-			curSt.mu.Lock()
-			if !e.claims.closed.Load() && len(curSt.slots) > 0 {
-				if slot := curSt.findSlotLocked(ck); slot != NilSlot {
-					ent := &curSt.slots[slot]
-					if ent.occupied && !ent.released && recheckNowMS < ent.expiresAtMS && ent.token != claimToken {
-						newerHot = true
-					}
-				}
-			}
-			curSt.mu.Unlock()
 			var sErr error
 			commitTracking := e.commitTrackingEnabled.Load()
 			committedLSN := e.committedLSN.Load()
-			if !newerHot && (!commitTracking || releaseLSN <= committedLSN) {
+			if !commitTracking || releaseLSN <= committedLSN {
 				curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, recheckNowMS)
 				if rErr != nil {
 					sErr = rErr
@@ -7232,10 +7222,119 @@ func (e *Engine) hasAwaitingClaimRelease(ck claimKey) bool {
 	return false
 }
 
+func (e *Engine) retainFailedClaimReleaseOverrides(overrides []spilledClaimEntry) {
+	if len(overrides) == 0 {
+		return
+	}
+	e.pendingClaimReleaseMu.Lock()
+	if e.pendingClaimReleaseOverrides == nil {
+		e.pendingClaimReleaseOverrides = make(map[claimReleaseKey]spilledClaimEntry, len(overrides))
+	}
+	for _, ov := range overrides {
+		k := claimReleaseKey{ck: ov.Key, token: ov.Token}
+		e.pendingClaimReleaseOverrides[k] = spilledClaimEntry{
+			Key:         ov.Key,
+			Token:       ov.Token,
+			ExpiresAtMS: ov.ExpiresAtMS,
+			IsReleased:  true,
+		}
+	}
+	e.pendingClaimReleaseMu.Unlock()
+}
+
+func (e *Engine) hasPendingClaimReleaseOverrides() bool {
+	e.pendingClaimReleaseMu.Lock()
+	has := len(e.pendingClaimReleaseOverrides) > 0
+	e.pendingClaimReleaseMu.Unlock()
+	return has
+}
+
+func (e *Engine) drainPendingClaimReleaseOverrides() error {
+	if !e.hasPendingClaimReleaseOverrides() {
+		return nil
+	}
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	e.auxSpillMu.Lock()
+	defer e.auxSpillMu.Unlock()
+	return e.drainPendingClaimReleaseOverridesLocked()
+}
+
+// drainPendingClaimReleaseOverridesLocked retries any IsReleased:true overrides
+// whose previous SpillClaims write failed after IsReleased:false was persisted.
+// Caller must hold e.lifecycleMu.RLock and e.auxSpillMu.Lock().
+func (e *Engine) drainPendingClaimReleaseOverridesLocked() error {
+	if e.auxSpill == nil {
+		return nil
+	}
+	e.pendingClaimReleaseMu.Lock()
+	if len(e.pendingClaimReleaseOverrides) == 0 {
+		e.pendingClaimReleaseMu.Unlock()
+		return nil
+	}
+	batch := make([]spilledClaimEntry, 0, len(e.pendingClaimReleaseOverrides))
+	for _, ov := range e.pendingClaimReleaseOverrides {
+		batch = append(batch, ov)
+	}
+	e.pendingClaimReleaseMu.Unlock()
+
+	nowMS := e.nowMS()
+	var toWrite []spilledClaimEntry
+	for _, ov := range batch {
+		if !e.auxSpill.MayContainClaim(ov.Key, nowMS) {
+			continue
+		}
+		curSpilled, curFound, err := e.auxSpill.LookupClaim(ov.Key, nowMS)
+		if err != nil {
+			return err
+		}
+		if curFound && curSpilled.Token == ov.Token {
+			toWrite = append(toWrite, spilledClaimEntry{
+				Key:         ov.Key,
+				Token:       ov.Token,
+				ExpiresAtMS: curSpilled.ExpiresAtMS,
+				IsReleased:  true,
+			})
+		}
+	}
+	if len(toWrite) > 0 {
+		if err := e.auxSpill.SpillClaims(toWrite); err != nil {
+			return err
+		}
+	}
+
+	e.pendingClaimReleaseMu.Lock()
+	for _, ov := range batch {
+		delete(e.pendingClaimReleaseOverrides, claimReleaseKey{ck: ov.Key, token: ov.Token})
+	}
+	e.pendingClaimReleaseMu.Unlock()
+
+	for _, ov := range batch {
+		cst := e.claims.stripeFor(ov.Key)
+		cst.mu.Lock()
+		if !e.claims.closed.Load() && len(cst.slots) > 0 {
+			if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
+				cur := &cst.slots[slot]
+				if cur.occupied && cur.keyDigest == ov.Key && cur.token == ov.Token && cur.released && !cur.spilling && cur.overridePending == 0 {
+					cst.freeSlotLocked(slot)
+				}
+			}
+		}
+		cst.mu.Unlock()
+	}
+	return nil
+}
+
 // applyCommittedClaimReleases applies each pending release or re-claim in
 // claimReleasesAwaitingCommit whose record committed, in ascending WAL LSN
 // order.  the caller must not hold lifecycleMu.
 func (e *Engine) applyCommittedClaimReleases() error {
+	if err := e.drainPendingClaimReleaseOverrides(); err != nil {
+		return err
+	}
 	type readyOp struct {
 		lsn uint64
 		op  awaitingClaimOp

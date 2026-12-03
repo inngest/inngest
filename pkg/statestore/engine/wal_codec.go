@@ -2309,12 +2309,12 @@ func (e *Engine) recoverFromDisk() error {
 		st := e.auxSpill.Stats()
 		auxSegs = st.IdemSegments + st.ClaimSegments
 	}
-	if (flsn > 0 || auxSegs > 0) && e.wal != nil && e.commitTrackingEnabled.Load() {
+	var coldBlocks int64
+	if e.cold != nil {
+		coldBlocks = e.cold.Stats().AllocatedColdBlocks
+	}
+	if (flsn > 0 || auxSegs > 0 || coldBlocks > 0 || len(coldRecoveredTombGen) > 0) && e.wal != nil && e.commitTrackingEnabled.Load() {
 		if st, ok := e.wal.ShardState(e.shardID); !ok || st.DurableLSN == 0 {
-			var coldBlocks int64
-			if e.cold != nil {
-				coldBlocks = e.cold.Stats().AllocatedColdBlocks
-			}
 			slog.Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
 				"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", 0, "cold_blocks", coldBlocks, "aux_segments", auxSegs)
 			if err := e.writeInstallMarker(); err != nil {

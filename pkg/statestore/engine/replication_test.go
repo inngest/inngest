@@ -2806,13 +2806,17 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 		t.Fatalf("ClaimFinalization after snapshot+release failed (stale auxSpill claim): claimed=%v tok=%d err=%v", c2.Claimed(), tok2, err)
 	}
 
-	// Part B: while a release of a snapshot-mirrored hot claim is paused in
-	// finishWAL, a concurrent ClaimFinalization re-acquires immediately in RAM
-	// and the unblocked older release must not invalidate the newer claim.
+	// Part B: with commit tracking enabled, while a release of a
+	// snapshot-mirrored hot claim is paused in finishWAL before commit, a
+	// concurrent ClaimFinalization must not re-acquire until the release
+	// commits.
 	_, snapLSN2, _, _ := eng.WALState()
 	if err := eng.FlushDirtyForSnapshot(ctx, snapLSN2, 0); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot 2: %v", err)
 	}
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(relUnblock) }) }
+	defer unblock()
 	pauseRelease.Store(true)
 	relErrCh := make(chan error, 1)
 	go func() {
@@ -2821,15 +2825,22 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 	<-relEntered
 	pauseRelease.Store(false)
 
-	c3, tok3, err := eng.ClaimFinalizationWithToken(ctx, md)
-	if err != nil || !c3.Claimed() || tok3 <= tok2 {
-		t.Fatalf("concurrent re-claim during release: claimed=%v tok3=%d tok2=%d err=%v", c3.Claimed(), tok3, tok2, err)
+	early, _, err := eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil {
+		t.Fatalf("concurrent claim during uncommitted release: %v", err)
 	}
-	close(relUnblock)
+	if early.Claimed() {
+		t.Fatalf("concurrent ClaimFinalization succeeded before mirrored release (tok=%d) committed", tok2)
+	}
+	unblock()
 	if err := <-relErrCh; err != nil {
 		t.Fatalf("paused ReleaseFinalizationByID: %v", err)
 	}
 
+	c3, tok3, err := eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !c3.Claimed() || tok3 <= tok2 {
+		t.Fatalf("re-claim after committed release: claimed=%v tok3=%d tok2=%d err=%v", c3.Claimed(), tok3, tok2, err)
+	}
 	contender, err := eng.ClaimFinalization(ctx, md)
 	if err != nil {
 		t.Fatalf("contender ClaimFinalization: %v", err)

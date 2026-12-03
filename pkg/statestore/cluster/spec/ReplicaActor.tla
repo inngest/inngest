@@ -308,17 +308,21 @@ PCNext(w, op, t) ==
                  !.tasks = {x \in @ : x.op # op}], op)
   ELSE [w EXCEPT !.tasks = SetPC(@, op, "fail")]
 
-\* Replica.handlePromoteFailed.
+\* Replica.handlePromoteFailed.  removing x.op = op from tasks is a no-op when
+\* Trace is FALSE (Gone(t) already removed it when posting), and prevents an
+\* orphaned task in ReplicaActorTrace when Dispatch handles the event on a
+\* branch where Hidden did not run Gone(t).
 PFNext(w, op) ==
-  IF op # w.s.act THEN Finish(w, op)
-  ELSE Finish([w EXCEPT !.s.prom = FALSE, !.s.retry = FALSE,
-                 !.rep = IF @ = "loop" THEN "none" ELSE @], op)
+  LET w0 == [w EXCEPT !.tasks = {x \in @ : x.op # op}] IN
+  IF op # w0.s.act THEN Finish(w0, op)
+  ELSE Finish([w0 EXCEPT !.s.prom = FALSE, !.s.retry = FALSE,
+                  !.rep = IF @ = "loop" THEN "none" ELSE @], op)
 
 \* Replica.handleTransferPreFenceAbort.
 PANext(w, op, t) ==
-  LET st == w.s IN
-  IF op # st.act \/ st.mode # "primary" \/ st.term # t \/ ~st.planned THEN Finish(w, op)
-  ELSE Finish([w EXCEPT !.s.planned = FALSE, !.open = w.fence # "F" /\ w.lease], op)
+  LET st == w.s  w0 == [w EXCEPT !.tasks = {x \in @ : x.op # op}] IN
+  IF op # st.act \/ st.mode # "primary" \/ st.term # t \/ ~st.planned THEN Finish(w0, op)
+  ELSE Finish([w0 EXCEPT !.s.planned = FALSE, !.open = w.fence # "F" /\ w.lease], op)
 
 \* Replica.handleTransferEnterFollower.  the loop detaches the replication hook.
 EFNext(w, op, t) ==
@@ -330,11 +334,11 @@ EFNext(w, op, t) ==
 
 \* Replica.handleTransferCommitted.
 TCNext(w, op, v) ==
-  LET st == w.s  r == tbl[v] IN
+  LET st == w.s  r == tbl[v]  w0 == [w EXCEPT !.tasks = {x \in @ : x.op # op}] IN
   Finish(IF op = st.act /\ v \in 1..Len(tbl) /\ r.t > st.term /\ ~IsMe(r)
-         THEN [w EXCEPT !.s.tver = Max(@, v), !.s.term = r.t, !.s.planned = FALSE,
-                 !.s.mode = "follower", !.fence = IF @ = "F" THEN "R" ELSE @]
-         ELSE w, op)
+         THEN [w0 EXCEPT !.s.tver = Max(@, v), !.s.term = r.t, !.s.planned = FALSE,
+                  !.s.mode = "follower", !.fence = IF @ = "F" THEN "R" ELSE @]
+         ELSE w0, op)
 
 \* Replica.handleTransferRejected.  the transfer goroutine runs the restore
 \* promotion under a new opID.  the loop reads the newest table, which is row
@@ -352,11 +356,11 @@ TRNext(w, op, v) ==
 
 \* Replica.handleTruncateDone.  ok = 1 is a truncate that succeeded.
 TDNext(w, op, ok) ==
-  LET st == w.s IN
+  LET st == w.s  w0 == [w EXCEPT !.tasks = {x \in @ : x.op # op}] IN
   IF op # st.act
-  THEN Finish([w EXCEPT !.s.mode = IF @ = "recovering" THEN "follower" ELSE @], op)
-  ELSE Finish([w EXCEPT !.s.mode = IF @ = "recovering" THEN "follower" ELSE @,
-                 !.fence = IF ok = 1 /\ st.mode = "recovering" /\ @ = "F" THEN "R" ELSE @], op)
+  THEN Finish([w0 EXCEPT !.s.mode = IF @ = "recovering" THEN "follower" ELSE @], op)
+  ELSE Finish([w0 EXCEPT !.s.mode = IF @ = "recovering" THEN "follower" ELSE @,
+                  !.fence = IF ok = 1 /\ st.mode = "recovering" /\ @ = "F" THEN "R" ELSE @], op)
 
 Handle(w, e) ==
   CASE e.ty = "evApplyTable" -> ApplyNext(w, e.x, e.ab)
@@ -382,7 +386,7 @@ Handle(w, e) ==
     [] e.ty = "evTransferEnterFollower" -> EFNext(w, e.x, e.v)
     [] e.ty = "evTransferCommitted" -> TCNext(w, e.x, e.v)
     [] e.ty = "evTransferRejected" -> TRNext(w, e.x, e.v)
-    [] e.ty = "evTransferDone" -> Finish(w, e.x)
+    [] e.ty = "evTransferDone" -> Finish([w EXCEPT !.tasks = {x \in @ : x.op # e.x}], e.x)
     [] e.ty = "evTruncateDone" -> TDNext(w, e.x, e.v)
 
 \* Replica.eventLoop takes the next event.

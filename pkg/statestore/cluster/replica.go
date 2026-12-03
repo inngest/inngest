@@ -3372,7 +3372,7 @@ func (r *Replica) waitDeposedTask(ctx context.Context) bool {
 // check before the caller's task started has left Follower.HandleBatch.
 func (r *Replica) waitBatchesOutside() {
 	r.batchGate.Lock()
-	r.batchGate.Unlock()
+	r.batchGate.Unlock() //nolint:staticcheck // barrier draining in-flight HandleRPC batches
 }
 
 // unfenceFollowerOnLoop asks the event loop to unfence a follower whose batch

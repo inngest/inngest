@@ -123,7 +123,7 @@ func TestGapStalePromoteCompleteLeavesRunningPromotion(t *testing.T) {
 	// the running promotion still completes.
 	clk.Advance(DefaultLeaseTTL + DefaultMaxLeaseDrift + 50*time.Millisecond)
 	wallLimit = time.Now().Add(30 * time.Second)
-	for !(rep.Mode() == ModePrimary && rep.CurrentTerm() == sr2.Term) {
+	for rep.Mode() != ModePrimary || rep.CurrentTerm() != sr2.Term {
 		require.True(t, time.Now().Before(wallLimit), "the running promotion did not complete")
 		clk.Advance(5 * time.Millisecond)
 		rep.OnReportAckTagged(sr2.Term, 0, clk.MonoNow(), 30*time.Second, clk.NowMS())

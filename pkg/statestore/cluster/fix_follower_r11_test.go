@@ -455,8 +455,11 @@ func TestFixFollowerR11NodeCloseWaitsForReconcile(t *testing.T) {
 	require.NoError(t, err)
 	sid := tbl.RunShardIDs[0]
 
-	reconcileDone := make(chan error, 1)
-	go func() { reconcileDone <- n1.ReconcileTable(ctx, tbl) }()
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		_ = n1.ReconcileTable(ctx, tbl)
+	}()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):

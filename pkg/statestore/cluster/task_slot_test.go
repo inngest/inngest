@@ -431,9 +431,10 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 	}
 	defer release()
 
-	firstDone := make(chan error, 1)
+	firstDone := make(chan struct{})
 	go func() {
-		firstDone <- rep.truncateAppliedSuffix(1, anchorTerm, anchorHash)
+		defer close(firstDone)
+		_ = rep.truncateAppliedSuffix(1, anchorTerm, anchorHash)
 	}()
 	select {
 	case <-store.entered:
@@ -441,9 +442,10 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 		t.Fatal("the first truncation did not enter RebuildFromWAL")
 	}
 
-	secondDone := make(chan error, 1)
+	secondDone := make(chan struct{})
 	go func() {
-		secondDone <- rep.truncateAppliedSuffix(1, anchorTerm, anchorHash)
+		defer close(secondDone)
+		_ = rep.truncateAppliedSuffix(1, anchorTerm, anchorHash)
 	}()
 	// the second call has reached the event loop when two callers wait on
 	// their reply and the loop is idle again.
@@ -459,7 +461,7 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 	require.Equal(t, int32(1), store.calls.Load())
 
 	release()
-	for _, ch := range []chan error{firstDone, secondDone} {
+	for _, ch := range []chan struct{}{firstDone, secondDone} {
 		select {
 		case <-ch:
 		case <-time.After(20 * time.Second):

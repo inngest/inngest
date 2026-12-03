@@ -824,10 +824,11 @@ func TestGapReplicatorDropsAckCreditAboveTruncateAnchor(t *testing.T) {
 	})
 	defer rep.Stop()
 
-	write := func(lsn uint64) chan error {
-		done := make(chan error, 1)
+	write := func(lsn uint64) chan struct{} {
+		done := make(chan struct{})
 		go func() {
-			done <- rep.OnMutationWithLocalSync(context.Background(), wal.Record{
+			defer close(done)
+			_ = rep.OnMutationWithLocalSync(context.Background(), wal.Record{
 				Type:       wal.RecUpdateMeta,
 				ShardID:    1,
 				Term:       1,
@@ -838,7 +839,7 @@ func TestGapReplicatorDropsAckCreditAboveTruncateAnchor(t *testing.T) {
 		}()
 		return done
 	}
-	var writes []chan error
+	var writes []chan struct{}
 	for lsn := uint64(1); lsn <= 3; lsn++ {
 		writes = append(writes, write(lsn))
 	}

@@ -195,9 +195,13 @@ FreshAcks(p, isr, c) ==
 ReplMembers(p) ==
     (appliedInSync[p] \union appliedExpanding[p]) \ {p}
 
-\* the peers that the replicator of p streams to.
+\* the peers that the replicator of p streams to.  NewReplicator starts a peer
+\* loop for every replica in ShardRow.Replicas, not only InSync and Expanding
+\* members, so a promoted primary can replicate to or truncate a non-InSync
+\* replica even before RegisterExpanding.  only ReplMembers(p) count toward
+\* commit quorum and FlushLSN.
 ReplPeers(p) ==
-    ReplMembers(p) \union {m \in Nodes \ {p} : expandBoot[p][m] # 0}
+    Nodes \ {p}
 
 QuorumAcked(p, idx) ==
     \A m \in ReplMembers(p) : acked[p][m] >= idx

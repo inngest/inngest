@@ -323,3 +323,74 @@ func TestFixR11Data_FailedColdDeleteKeepsEarlierPin(t *testing.T) {
 		t.Fatalf("pin of a failed cold delete with no earlier pin = %d, want 0", got)
 	}
 }
+
+// RebuildFromWALAll keeps the commit point after a full WAL reclaim leaves no
+// records to replay.
+func TestFixR11Data_RebuildAllPreservesCommitAfterFullReclaim(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(11800)
+	m := newLeftoverTestEngine(t, seed)
+	id := makeFenceTestRunID(seed + 1)
+	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "r11-reclaim-rebuild")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.eng.FlushRun(id.RunID); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+	m.fillCommittedWAL(t, ctx, seed+2)
+	if _, err := m.eng.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
+	}
+	committed := m.eng.CommittedLSN()
+	if committed == 0 {
+		t.Fatalf("CommittedLSN before RebuildFromWALAll = 0, want > 0")
+	}
+	if got := m.eng.CheckpointLSN(); got <= committed {
+		t.Fatalf("CheckpointLSN = %d, want > committed %d so WAL replay yields 0 records", got, committed)
+	}
+
+	if _, _, _, err := m.eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	if err := m.eng.RebuildFromWALAll(); err != nil {
+		t.Fatalf("RebuildFromWALAll: %v", err)
+	}
+	if got := m.eng.CommittedLSN(); got != committed {
+		t.Fatalf("CommittedLSN after RebuildFromWALAll = %d, want %d", got, committed)
+	}
+}
+
+// A cold store containing only tombstones (coldMaxFlushedLSN == 0) still
+// triggers NeedsCatchup when the WAL is lost.
+func TestFixR11Data_WALLostWithColdTombstoneOnlyNeedsCatchup(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(11900)
+	m := newLeftoverTestEngine(t, seed)
+	id := makeFenceTestRunID(seed + 1)
+	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "r11-cold-tomb-only")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.eng.FlushRun(id.RunID); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+	if err := m.eng.Delete(ctx, id); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := m.eng.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+	if err := m.eng.SealActiveColdBlock(); err != nil {
+		t.Fatalf("SealActiveColdBlock: %v", err)
+	}
+	// Defrag drops the dead run record while retaining the sealed cold tombstone
+	// block (so coldMaxFlushedLSN on reopen is 0, while cold blocks / tombstones
+	// remain on disk).
+	_, _ = m.eng.DefragStep()
+	if err := m.eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	m.walFS = sim.NewSimFS(sim.NewRand(seed + 9))
+	m.eng = m.open(t, true)
+	requireNeedsCatchupMarker(t, m, true, "open after WAL loss with cold tombstones")
+}

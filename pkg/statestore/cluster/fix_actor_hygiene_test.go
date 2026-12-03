@@ -1009,8 +1009,11 @@ func TestHygieneHigherTermBatchDeposesPlannedTransfer(t *testing.T) {
 	})
 	row, _ = coord.Table().Shard(1)
 
-	transferDone := make(chan error, 1)
-	go func() { transferDone <- prim.replica.ExecuteTransferPrimary(ctx, fol.id, row.Term) }()
+	transferDone := make(chan struct{})
+	go func() {
+		defer close(transferDone)
+		_ = prim.replica.ExecuteTransferPrimary(ctx, fol.id, row.Term)
+	}()
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):

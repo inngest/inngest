@@ -40,19 +40,46 @@ Scheduled(name) ==
 
 Free == UNCHANGED envIdx
 
+HasLater(name) ==
+    \E i \in (envIdx + 1)..Len(EnvSchedule) : EnvSchedule[i] = name
+
 \* actions that no trace event reports.
 
-\* a tick when no node has a lease or an open deadline changes only now,
-\* which the trace does not observe.  the spec has the same behaviours with
-\* that tick taken later, so the trace spec takes a tick only when a lease or
-\* a deadline is pending.  without this, every observation adds up to
-\* -hidden values of now to the states that match the trace.
+\* exact time-translation quotient of P!Tick for LeaseTTL = 1: every lease and
+\* open deadline is either 0 or now + 1, and every guard and invariant compares
+\* only now < localLeaseExpiry[n] and now >= openNotBefore[n].  keeping now = 0
+\* collapses tick-count duplicates without dropping or adding any behaviour
+\* (each Tick lifts 1-to-1 to P!Tick by shifting now by +1).
 Tick ==
+    /\ LeaseTTL = 1
     /\ \E n \in Nodes : localLeaseExpiry[n] > 0 \/ openNotBefore[n] > 0
-    /\ P!Tick
-    /\ Free
+    /\ serving' = [n \in Nodes |-> FALSE]
+    /\ localLeaseExpiry' = [n \in Nodes |-> 0]
+    /\ openNotBefore' = [n \in Nodes |-> 0]
+    /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
+                   expanding, preBarrierInSync, waitLeaseBeforeOpen, nodeBoot,
+                   transferCmds, now, localBoot, nodeTerm, nodePrimary,
+                   appliedInSync, appliedExpanding, promoting, plannedTransfer,
+                   transferTarget, abortConfirmed, acked, expandBoot, replCommit,
+                   durableLog, commitLSN, recovering, recoverAnchor, partitioned,
+                   reportedTerm, reportedLSN, reportedBoot, committed, faultBudget,
+                   envIdx>>
 DeliverTable(n) == P!DeliverTable(n) /\ Free
-SendReport(n) == P!SendReport(n) /\ Free
+\* a report that only updates reportedLSN (never read) or updates reportedTerm/
+\* reportedBoot when no ElectPrimary remains changes no observable state.
+SendReport(n) ==
+    /\ P!SendReport(n)
+    /\ \/ <<nodeTerm', nodePrimary', appliedInSync', appliedExpanding',
+            serving', promoting', plannedTransfer', transferTarget',
+            abortConfirmed', localLeaseExpiry', openNotBefore',
+            acked', expandBoot', replCommit'>>
+          # <<nodeTerm, nodePrimary, appliedInSync, appliedExpanding,
+              serving, promoting, plannedTransfer, transferTarget,
+              abortConfirmed, localLeaseExpiry, openNotBefore,
+              acked, expandBoot, replCommit>>
+       \/ /\ HasLater("ElectPrimary")
+          /\ (reportedTerm'[n] # reportedTerm[n] \/ reportedBoot'[n] # reportedBoot[n])
+    /\ Free
 ClientWrite(p) == P!ClientWrite(p) /\ Free
 PromoteAppendBarrier(p) == P!PromoteAppendBarrier(p) /\ Free
 ReplicateRecord(p, f) == P!ReplicateRecord(p, f) /\ Free
@@ -62,7 +89,16 @@ TruncateUnapplied(p, f) == P!TruncateUnapplied(p, f) /\ Free
 ExecRecoverTruncate(f) == P!ExecRecoverTruncate(f) /\ Free
 \* only one of the two paths that end the truncate task emits a trace event.
 FinishRecover(f) == P!FinishRecover(f) /\ Free
-RegisterExpanding(p, f) == P!RegisterExpanding(p, f) /\ Free
+\* expandBoot is read only by BeginExpand and CommitExpandInSync, which require
+\* f \notin inSync and expandBoot[p][f] = nodeBoot[f].  when no expand remains
+\* in EnvSchedule or f is in inSync / unregistered, RegisterExpanding changes
+\* only unobserved state.
+RegisterExpanding(p, f) ==
+    /\ f \notin inSync
+    /\ localBoot[f] = nodeBoot[f]
+    /\ HasLater("BeginExpand") \/ HasLater("CommitExpandInSync")
+    /\ P!RegisterExpanding(p, f)
+    /\ Free
 \* the recorder reads the WAL after a RecShardReset as the prefix of the
 \* primary up to the reset LSN, followed by the records after it.
 CatchupInstall(p, f) == P!CatchupInstall(p, f) /\ Free

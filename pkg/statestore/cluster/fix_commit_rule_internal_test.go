@@ -47,6 +47,6 @@ func TestFixCommitRuleFailedTruncateLatchesCatchupForStaleOp(t *testing.T) {
 		err:     engine.ErrNeedCatchup,
 		replyCh: replyCh,
 	}))
-	<-replyCh
+	require.ErrorIs(t, <-replyCh, ErrTermStale)
 	require.True(t, rep.follower.HasFatalDivergence(), "a failed truncate of a replaced op did not latch catchup")
 }
