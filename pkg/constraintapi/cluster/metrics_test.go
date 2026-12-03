@@ -120,13 +120,14 @@ func TestFollowerLagGauges(t *testing.T) {
 }
 
 // TestReplicationDelay stalls the link to the follower of a shard for a known
-// time.  the write made meanwhile is observed only after the link heals,
-// with at least that delay.
+// time.  the write made meanwhile is observed only after the link heals.
+// its delay starts when the drain loop takes the record from the log, a few
+// milliseconds after the answer, so the test asks for half the stall.
 func TestReplicationDelay(t *testing.T) {
 	metricstest.Reader()
 	const (
 		name  = "inngest_constraintstore_replication_delay"
-		stall = 50 * time.Millisecond
+		stall = 200 * time.Millisecond
 	)
 	c := newNodeClusterAck(t, 2, 1, 2, 30*time.Second)
 	primary := c.Table().Shards[0].Primary
@@ -146,7 +147,7 @@ func TestReplicationDelay(t *testing.T) {
 	eventually(t, 10*time.Second, func() bool {
 		return metricstest.Sum(t, name, nil) > count
 	}, "the stalled write was not observed")
-	require.GreaterOrEqual(t, metricstest.HistogramSum(t, name)-sum, stall.Microseconds())
+	require.GreaterOrEqual(t, metricstest.HistogramSum(t, name)-sum, (stall / 2).Microseconds())
 }
 
 // TestClusterMetrics sends requests through a client, restarts a node so it
