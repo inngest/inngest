@@ -553,14 +553,12 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	quiesceAndVerifyConservation(t, eng)
 }
 
-// TestTieredLargeRunSpannedJumboWakeupDefragConservation verifies Plan §10 #2:
-//   - Large run with a 5 MiB spanned step -> FlushRun to cold (Jumbo blocks + Manifest)
-//   - Cold LoadMetadata = exact 1 x 4 KiB Pread
-//   - Wakeup & append 32 KB step -> FlushRun delta (Jumbo blocks NOT rewritten!)
-//   - Fill/seal delta block + delete filler runs -> DefragStep relocates
-//     DeltaSegment & updates Manifest
-//   - LoadState, LoadSteps, LoadStepsWithIDs 100% bit-identical
-//   - Delete -> defrag -> AllocatedJumboBlocks == 0, AllocatedHotChunks == 0
+// TestTieredLargeRunSpannedJumboWakeupDefragConservation flushes a run with a
+// 5 MiB spanned step to cold, wakes it with a 32 KB step, and flushes a delta
+// that does not rewrite the Jumbo blocks.  DefragStep then moves the delta
+// segment and updates the Manifest, and every read returns the same bytes.
+// cold LoadMetadata reads one 4 KiB page, and after Delete and defrag no Jumbo
+// block or hot chunk stays allocated.
 func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 5, 3, 0, 0, 0, 0, time.UTC))
@@ -2086,9 +2084,9 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 	quiesceAndVerifyConservation(t, eng)
 }
 
-// TestTieredWALDelayCrashAndLiveSwitch verifies C6:
-// WithWALDelay(100ms) -> Create(R1) -> SetWALDelay(0) -> FlushRun(R1) -> Crash
-// -> reopen -> SaveStep(R1, "s_new") -> Crash -> reopen -> assert "s_new" SURVIVED!
+// TestTieredWALDelayCrashAndLiveSwitch creates a run with a 100ms WAL delay,
+// sets the delay to 0 on the live engine, flushes the run and crashes.  a step
+// saved after the reopen must survive a second crash.
 func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC))
@@ -2156,10 +2154,10 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 	}
 }
 
-// TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash verifies C4:
-// Create(R1, "K1") + ClaimFinalization(R1) + Delete(R1) -> rotate WAL &
-// ReclaimWAL(0) -> Crash -> reopen -> assert "K1" STILL returns
-// ErrIdentifierTombstone AND ClaimFinalization(R1) STILL returns Claimed()==false!
+// TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash claims and deletes
+// a run, reclaims all of the WAL and crashes.  after the reopen the key of the
+// run still returns ErrIdentifierTombstone, and ClaimFinalization still
+// returns Claimed() == false.
 func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC))
@@ -2259,10 +2257,10 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 	}
 }
 
-// TestTieredColdTombstoneSurvivesDefragAndRestart verifies C7:
-// A deleted run sitting in a 70%-live sleeper Block 1 whose tombstone lives in a
-// sparse Block 2 MUST have its tombstone preserved when Block 2 is defragged,
-// even after ReclaimWAL(0), Crash, reopen, AND a second defrag + Crash + reopen.
+// TestTieredColdTombstoneSurvivesDefragAndRestart deletes a run in a sleeper
+// block that is 70% live, with its tombstone in a sparse second block.  defrag
+// of the second block keeps the tombstone, also after ReclaimWAL(0), a crash,
+// a second defrag and a second crash.
 func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 9, 4, 0, 0, 0, 0, time.UTC))
@@ -2394,13 +2392,10 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	}
 }
 
-// TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot verifies C5 & H4:
-//  1. Create(R, "K1") -> FlushRun -> Migrate(R, "K2") -> FlushTombstones ->
-//     FlushRun -> ReclaimWAL(0) -> Crash -> reopen -> assert Exists(R)==true,
-//     single live slot, and Delete(R) tombstones BOTH "K1" and "K2".
-//  2. Create(R2, "K3") -> FlushRun -> Migrate(R2, "K4") -> FlushTombstones ->
-//     Crash (without reflushing R2, via WAL replay) -> reopen -> assert
-//     Delete(R2) tombstones BOTH "K3" and "K4".
+// TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot migrates a cold run
+// to a new key and crashes, once after a reflush and a WAL reclaim, and once
+// before a reflush so that WAL replay rebuilds the run.  each recovery has one
+// live slot for the run, and Delete tombstones the old key and the new key.
 func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 9, 5, 0, 0, 0, 0, time.UTC))
@@ -2424,7 +2419,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 	eng1 := openEng()
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 
-	// Case 1 (C5): cold reflush + WAL reclaim + crash + reopen.
+	// case 1 reflushes the migrated run, reclaims the WAL, crashes and reopens.
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
 	if _, err := eng1.Create(ctx, statev2.CreateState{
 		Metadata: statev2.Metadata{
@@ -2471,7 +2466,8 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 		t.Fatalf("ReclaimWAL(0): %v", err)
 	}
 
-	// Case 2 (H4): cold -> Migrate(r2, "K4") -> FlushTombstones -> crash BEFORE reflushing r2!
+	// case 2 migrates cold r2 to "K4", flushes tombstones and crashes before a
+	// reflush of r2, so WAL replay rebuilds r2.
 	r2 := makeTieredID(rng, clock, acct, env, app, fn)
 	if _, err := eng1.Create(ctx, statev2.CreateState{
 		Metadata: statev2.Metadata{
@@ -2701,11 +2697,11 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 	}
 }
 
-// TestTieredDefragPartialRelocateAbortPreservesTombstone verifies
-// Critical #1: when DefragStep relocates r1 from block A to block B and then
-// aborts (ErrDefragAborted) on a later record in block A, block A is recorded
-// in supersededColdBlocks[r1] so deleting r1 + defragging block B and the
-// tombstone block does NOT drop r1's tombstone while block A remains on disk.
+// TestTieredDefragPartialRelocateAbortPreservesTombstone lets DefragStep move
+// r1 from block A to block B and then abort with ErrDefragAborted on a later
+// record in block A.  block A goes into supersededColdBlocks[r1], so a delete
+// of r1 and defrag of block B and of the tombstone block keep the tombstone of
+// r1 while block A is on disk.
 func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
@@ -2880,11 +2876,11 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	}
 }
 
-// TestTieredGenerationMonotonicAboveColdTombstone verifies Critical #2:
-// when a run's RunIndex tombstone slot is reclaimed after 5m while its cold
-// tombstone remains on disk in an unrecycled >50%-live block, both Migrate and
-// post-24h Create install a Generation strictly greater than the on-disk cold
-// tombstone so reflushing + crash recovery never silently discards the live run.
+// TestTieredGenerationMonotonicAboveColdTombstone reclaims the RunIndex
+// tombstone slot of a run after 5m while its cold tombstone stays on disk in a
+// block that is more than 50% live.  Migrate and a Create after 24h must give
+// the run a Generation above the cold tombstone, or a reflush and crash
+// recovery drop the live run.
 func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 	ctx := context.Background()
 
@@ -3072,10 +3068,10 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 	t.Run("CreateAfter24h", func(t *testing.T) { runCase(t, true) })
 }
 
-// TestTieredCreateReuseTombstoneAfter24hCrashRecovery verifies Critical #3
-// and Medium #9: reusing a >24h cold-tombstoned RunID via Create + SaveStep
-// survives a crash before FlushRun, AND a subsequent Delete + FlushTombstones +
-// crash does NOT resurrect the run.
+// TestTieredCreateReuseTombstoneAfter24hCrashRecovery reuses the RunID of a
+// run with a cold tombstone older than 24h through Create and SaveStep.  the
+// run survives a crash before FlushRun, and a later Delete, FlushTombstones
+// and crash do not bring it back.
 func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC))
@@ -3181,9 +3177,9 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 	}
 }
 
-// TestTieredConcurrentClaimFinalizationAndReclaimWAL verifies High #4:
-// concurrent ClaimFinalization + ReclaimWAL under -race never loses an active
-// finalization claim across crash recovery.
+// TestTieredConcurrentClaimFinalizationAndReclaimWAL runs ClaimFinalization
+// and ReclaimWAL at the same time under -race.  crash recovery keeps every
+// active finalization claim.
 func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 4, 0, 0, 0, 0, time.UTC))
@@ -3303,9 +3299,10 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 	}
 }
 
-// TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL verifies High #5:
-// concurrent Delete (with prevIdemKeys and deletedRunIdemKey) + ReclaimWAL under
-// -race never loses prevIdemKeys tombstones or deletedRunIdemKey across crash recovery.
+// TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL runs Delete of runs with
+// prevIdemKeys and deletedRunIdemKey at the same time as ReclaimWAL under
+// -race.  crash recovery keeps every prevIdemKeys tombstone and every
+// deletedRunIdemKey.
 func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
@@ -3436,11 +3433,11 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 	}
 }
 
-// TestTieredReclaimWALSealedMaxLSNTOCTOU verifies High #6:
-// (a) when SealedSegments == 0, ReclaimWAL returns (0, nil) without writing
-// spurious checkpoints; and (b) under T_wal > 0 with concurrent writers sealing
-// new WAL segments, clamping reclaimCutoff to SealedMaxLSN+1 guarantees no newly
-// sealed segment is reclaimed before its 24h claims/tombstones are checkpointed.
+// TestTieredReclaimWALSealedMaxLSNTOCTOU checks that ReclaimWAL returns (0,
+// nil) and writes no checkpoint when SealedSegments == 0.  under T_wal > 0
+// with writers that seal new segments, reclaimCutoff stops at SealedMaxLSN+1,
+// so the engine does not reclaim a newly sealed segment before a checkpoint
+// has its 24h claims and tombstones.
 func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC))
@@ -3598,15 +3595,15 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 	}
 }
 
-// TestTieredReplayAfterDeleteMigrateFlush verifies High #7a & #7b:
-// (7a) Delete -> ReclaimWAL (RecCheckpoint) -> Migrate -> FlushRun -> Crash/Reopen
-// does NOT leave a stale deletedRunIdemKey(r1) in idemStore;
-// (7b) Create(r1, K1) -> Migrate(r1, K1b) -> Delete(r1) -> Migrate(r1, K2) ->
-// FlushRun -> Crash/Reopen preserves tombstones on K1 and K1b while keeping r1 live.
+// TestTieredReplayAfterDeleteMigrateFlush crashes after Delete, ReclaimWAL,
+// Migrate and FlushRun, and checks that idemStore has no stale
+// deletedRunIdemKey(r1).  it also crashes after Create(r1, K1), Migrate(r1,
+// K1b), Delete(r1), Migrate(r1, K2) and FlushRun, and checks that K1 and K1b
+// stay tombstoned while r1 stays live.
 func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("7a_CheckpointDoesNotStaleDeleteRevivedRun", func(t *testing.T) {
+	t.Run("CheckpointDoesNotStaleDeleteRevivedRun", func(t *testing.T) {
 		clock := sim.NewSimClock(time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC))
 		rng := sim.NewRand(9108)
 		walFS, coldFS := newTieredSimFS(rng)
@@ -3632,9 +3629,9 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		if _, err := eng1.Create(ctx, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K7a-1"}),
+				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "Krev-1"}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"7a"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"revive"}`)},
 		}); err != nil {
 			t.Fatalf("Create(r1): %v", err)
 		}
@@ -3661,9 +3658,9 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		if err := eng1.Migrate(ctx, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K7a-2"}),
+				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "Krev-2"}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"7a-mig"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"revive-mig"}`)},
 		}); err != nil {
 			t.Fatalf("Migrate(r1): %v", err)
 		}
@@ -3684,7 +3681,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		}
 	})
 
-	t.Run("7b_RecDeleteRunPreservesKeyTombstonesWhenRunRevived", func(t *testing.T) {
+	t.Run("RecDeleteRunPreservesKeyTombstonesWhenRunRevived", func(t *testing.T) {
 		clock := sim.NewSimClock(time.Date(2026, 10, 7, 1, 0, 0, 0, time.UTC))
 		rng := sim.NewRand(9109)
 		walFS, coldFS := newTieredSimFS(rng)
@@ -3712,7 +3709,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"7b"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"prevkeys"}`)},
 		}); err != nil {
 			t.Fatalf("Create(r1, K1): %v", err)
 		}
@@ -3722,7 +3719,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1b"}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"7b-k1b"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"prevkeys-k1b"}`)},
 		}); err != nil {
 			t.Fatalf("Migrate(r1, K1b): %v", err)
 		}
@@ -3735,7 +3732,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3, Idempotency: "K2"}),
 			},
-			Events: []json.RawMessage{json.RawMessage(`{"name":"7b-k2"}`)},
+			Events: []json.RawMessage{json.RawMessage(`{"name":"prevkeys-k2"}`)},
 		}); err != nil {
 			t.Fatalf("Migrate(r1, K2): %v", err)
 		}
@@ -3770,10 +3767,10 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 	})
 }
 
-// TestTieredCanReclaimTombstoneChecksSupersededColdBlocks verifies Medium #8:
-// after FlushRun -> Migrate(hot) -> Delete(hot), canReclaimTombstone MUST return
-// false while the superseded cold block is unrecycled, and MUST return true and
-// clean up supersededColdBlocks[runID] once the block is recycled.
+// TestTieredCanReclaimTombstoneChecksSupersededColdBlocks flushes a run, then
+// migrates and deletes it while it is hot.  canReclaimTombstone returns false
+// while the superseded cold block is on disk, and returns true and clears
+// supersededColdBlocks[runID] once the block is recycled.
 func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC))
@@ -3874,10 +3871,9 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	}
 }
 
-// TestTieredRestartDoesNotExtendDeletedRunTTL verifies Medium #9:
-// restarting with a cold tombstone still on disk does NOT reset deletedRunIdemKey
-// to a fresh 24h TTL; within 24h the original expiry is enforced, and past 24h
-// deletedRunIdemKey is expired and Create(r1) is allowed.
+// TestTieredRestartDoesNotExtendDeletedRunTTL restarts with a cold tombstone
+// on disk.  deletedRunIdemKey keeps its first expiry and does not get a new
+// 24h TTL, so Create(r1) fails before 24h and succeeds after.
 func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC))
@@ -4020,12 +4016,12 @@ func (f *preadHookFile) Pread(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// TestTieredHardCrash_DefragDeleteRaceNoResurrection verifies Resurrection Path #1:
-// when DefragStep copies live r1 from Block 1 into Block 2 while racing with
-// Delete(r1) (so Relocate returns false and Block 1 is recycled while Block 2
-// still holds the orphaned copy of r1), IsTombstoneNeeded and canReclaimTombstone
-// MUST consult cold.HasOnDiskBlocks(r1) so defragging the tombstone block
-// preserves r1's tombstone and r1 NEVER resurrects across a hardCrash + reopen.
+// TestTieredHardCrash_DefragDeleteRaceNoResurrection lets DefragStep copy live
+// r1 from block 1 to block 2 while Delete(r1) runs, so Relocate returns false,
+// block 1 is recycled and block 2 keeps an orphan copy of r1.
+// IsTombstoneNeeded and canReclaimTombstone read cold.HasOnDiskBlocks(r1), so
+// defrag of the tombstone block keeps the tombstone and r1 does not come back
+// after a hard crash.
 func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
@@ -4229,18 +4225,18 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	defer func() { _ = eng2.Close() }()
 
 	if ex, err := eng2.Exists(ctx, r1); err != nil || ex {
-		t.Fatalf("Exists(r1) after hardCrash = (%v, %v), want (false, nil) (Path #1 resurrection!)", ex, err)
+		t.Fatalf("Exists(r1) after hardCrash = (%v, %v), want (false, nil) (deleted run came back)", ex, err)
 	}
 	if _, err := eng2.LoadMetadata(ctx, r1); !statev2.IsRunNotFound(err) {
 		t.Fatalf("LoadMetadata(r1) after hardCrash = %v, want ErrRunNotFound", err)
 	}
 }
 
-// TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete verifies Resurrection Path #2:
-// flush r1 gen=1 into >50%-live Block 1 (seal) -> update r1 -> flush gen=2 into
-// Block 2 (seal) -> hardCrash/restart -> Delete(r1) -> FlushTombstones (Block 3) ->
-// defrag Block 2 -> defrag Block 3 -> hardCrash/restart -> r1 (gen=1 in Block 1)
-// MUST NOT resurrect!
+// TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete flushes generation
+// 1 of r1 into block 1, which stays more than 50% live, and generation 2 into
+// block 2.  after a restart, Delete(r1), FlushTombstones into block 3, defrag
+// of blocks 2 and 3 and a second restart, generation 1 in block 1 must not
+// bring r1 back.
 func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC))
@@ -4406,22 +4402,18 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	defer func() { _ = eng3.Close() }()
 
 	if ex, err := eng3.Exists(ctx, r1); err != nil || ex {
-		t.Fatalf("Exists(r1) after restart #2 = (%v, %v), want (false, nil) (Path #2 resurrection!)", ex, err)
+		t.Fatalf("Exists(r1) after restart #2 = (%v, %v), want (false, nil) (deleted run came back)", ex, err)
 	}
 	if _, err := eng3.LoadMetadata(ctx, r1); !statev2.IsRunNotFound(err) {
 		t.Fatalf("LoadMetadata(r1) after restart #2 = %v, want ErrRunNotFound", err)
 	}
 }
 
-// TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey verifies hot
-// delete -> WAL reclaim -> hardCrash -> reopen idempotency and Redis/Oracle
-// recreate parity:
-//   - Create(r1, "K1") -> Delete(r1) -> ReclaimWAL -> crash -> reopen ->
-//     Create(r1, "K1") MUST return state.ErrIdentifierTombstone;
-//   - Create(rEmpty, "") -> Delete(rEmpty) -> ReclaimWAL -> crash -> reopen ->
-//     Create(rEmpty, "") MUST return state.ErrIdentifierTombstone;
-//   - Create(r1, "K2") (brand-new key on same r1) cleanly creates a fresh run
-//     with higher Generation (matching Redis & sim.Oracle).
+// TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey deletes hot runs
+// with key "K1" and with no key, reclaims the WAL and crashes.  after the
+// reopen, Create of each deleted run with its old key returns
+// state.ErrIdentifierTombstone.  Create(r1, "K2") with a new key makes a new
+// run with a higher Generation, the same as Redis and sim.Oracle.
 func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 	ctx := context.Background()
 
@@ -5525,9 +5517,10 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate verifies Bug #5:
-// live and replayed generations stay identical across Create, Delete, and Migrate,
-// and WAL replay never drops an acknowledged post-24h Create after Delete+Recreate.
+// TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate checks that
+// live and replayed generations are the same across Create, Delete and
+// Migrate.  WAL replay keeps an acknowledged Create that reuses a deleted run
+// after 24h.
 func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T) {
 	ctx := context.Background()
 
@@ -5690,11 +5683,11 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 	})
 }
 
-// TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones verifies Bug #3:
-// flushing and deleting 2x WithMaxRuns runs across cold blocks, then filling
-// RunIndex to 90% with live runs and hard-crashing MUST reopen cleanly with the
-// exact same WithMaxRuns (zero ErrIndexFull / sprig full errors), with all live
-// runs intact and deleted runs within 24h still rejected with ErrIdentifierTombstone.
+// TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones flushes and
+// deletes twice WithMaxRuns runs across cold blocks, fills RunIndex to 90%
+// with live runs and crashes.  the reopen with the same WithMaxRuns gets no
+// ErrIndexFull or sprig full error, keeps all live runs, and still refuses
+// deleted runs younger than 24h with ErrIdentifierTombstone.
 func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
@@ -5849,10 +5842,10 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 	}
 }
 
-// TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry verifies Bug #12:
-// Create(r1, K1) at T=0 -> advance 12h -> Migrate(r1, K2) -> Delete(r1) ->
-// hardCrash -> reopen -> advance 13h (T=25h, only 13h after Delete) ->
-// Create(r2, K1) MUST succeed (NOT return ErrIdentifierTombstone).
+// TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry creates r1 with
+// K1, migrates it to K2 after 12h, deletes it and crashes.  the tombstone of
+// K1 keeps the expiry of the first Create, so Create(r2, K1) succeeds 25h
+// after that Create and only 13h after the Delete.
 func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 	ctx := context.Background()
 
@@ -5971,10 +5964,10 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 	runCase(t, "SameKey_K1_ColdReclaimed", 9523, "K1", true)
 }
 
-// TestTieredBackgroundMaintenanceReclaimsRunsAndWAL verifies Bug #9:
-// with WithBackgroundMaintenance(10ms) enabled under sustained churn, runs
-// flush automatically to cold, tombstones flush, WAL segments reclaim, and
-// sparse sealed cold blocks defrag without manual Flush/Reclaim/Defrag calls.
+// TestTieredBackgroundMaintenanceReclaimsRunsAndWAL runs churn with
+// WithBackgroundMaintenance(10ms).  runs flush to cold, tombstones flush, WAL
+// segments are reclaimed and sparse sealed cold blocks are defragged without
+// manual calls.
 func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -6119,10 +6112,9 @@ func (f *slowFdatasyncFile) Fdatasync() error {
 	return f.File.Fdatasync()
 }
 
-// TestTieredReadsUnblockedDuringSlowWALFdatasync verifies PERF #7:
-// WAL WaitDurable runs completely off sp.mu so a 50ms WAL Fdatasync stall
-// during SaveStep on run R1 NEVER blocks LoadMetadata on another run R2 in the
-// EXACT SAME sprig S (LoadMetadata completes in < 5ms while SaveStep is blocked).
+// TestTieredReadsUnblockedDuringSlowWALFdatasync stalls WAL Fdatasync for 50ms
+// during SaveStep on run R1.  WaitDurable runs outside sp.mu, so LoadMetadata
+// on run R2 in the same sprig finishes in less than 5ms while SaveStep waits.
 func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 	ctx := context.Background()
 	rng := sim.NewRand(9540)
@@ -6223,11 +6215,11 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_TornBatchRecycleAndJumboFuzz verifies Gate #8:
-// across 20 deterministic seeds under PowerLossReorderSubset and PowerLossTornPage,
-// exercises FlushAgedRuns (WriteRunsBatch), DefragStep (block recycle), and
-// >256 KiB Manifest+Jumbo runs with unsynced WAL & cold writes in flight,
-// asserting 100% clean reopen, 0 lost durable writes, and 0 resurrected deletes.
+// TestTieredHardCrash_TornBatchRecycleAndJumboFuzz runs 20 seeds under
+// PowerLossReorderSubset and PowerLossTornPage with FlushAgedRuns, DefragStep
+// block recycle, and Manifest and Jumbo runs larger than 256 KiB while WAL and
+// cold writes are not synced.  every reopen succeeds with no lost durable
+// write and no deleted run that comes back.
 func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 	ctx := context.Background()
 	modes := []sim.PowerLossMode{sim.PowerLossReorderSubset, sim.PowerLossTornPage}
@@ -6449,16 +6441,13 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 	}
 }
 
-// TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash verifies Pillar C
-// wiring + Finding #11:
-//   - WithAuxSpillAge(15 * time.Minute) spills aged hot idempotency and claim
-//     entries to NVMe auxSpillStore on SpillAux(), dropping hot LiveCount() to 0.
-//   - Duplicates, tombstones, LookupIdempotency, active claims, and releasing a
-//     spilled >15m claim all work cleanly both before and after hardCrash.
-//   - Deleting a run whose live key was previously spilled shadows it with a
-//     tombstone that survives hardCrash.
-//   - Past 24h, SpillAux() O(1)-prunes expired spill segment files and allows
-//     recreation and re-claiming.
+// TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash sets
+// WithAuxSpillAge(15 * time.Minute), so SpillAux moves aged idempotency and
+// claim entries to auxSpillStore and hot LiveCount() drops to 0.  duplicates,
+// tombstones, LookupIdempotency, active claims and the release of a spilled
+// claim work before and after a hard crash, and a Delete of a run with a
+// spilled key writes a tombstone that survives the crash.  after 24h, SpillAux
+// prunes the expired segment files and the keys and claims can be used again.
 func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
@@ -6752,10 +6741,10 @@ func TestTieredAuxSpillPreventsErrIdemFullAndClaimFullUnderChurn(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns verifies
-// Finding #2: under T_wal = 10ms, flushing 135 runs to cold and migrating all
-// 135 (crossing MaxTombstonesPerPage = 126 so Engine flushes WAL FIRST before
-// cold tombstones) followed by hardCrash NEVER drops any of the 135 runs.
+// TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns flushes
+// 135 runs to cold under T_wal = 10ms and migrates all of them.  that is more
+// than MaxTombstonesPerPage = 126, so the engine flushes the WAL before the
+// cold tombstones, and a hard crash drops none of the 135 runs.
 func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
@@ -6847,12 +6836,11 @@ func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *tes
 	}
 }
 
-// TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay verifies Finding #3:
-// deferring cold IdemKey restoration until AFTER replayFromWAL ensures that:
-//   - a cold run whose key was deleted in WAL (before cold tombstone flush)
-//     keeps its WAL tombstone rather than being restored as live;
-//   - a new run in WAL reusing a key previously held by an older cold run is
-//     NEVER dropped with ErrIdentifierExists during WAL replay.
+// TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay checks that
+// recovery restores cold idempotency keys after replayFromWAL.  a cold run
+// whose key a WAL Delete removed keeps its WAL tombstone and does not come
+// back as live.  WAL replay does not drop a new run that reuses the key of an
+// older cold run with ErrIdentifierExists.
 func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC))
@@ -7091,10 +7079,10 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	}
 }
 
-// TestTieredWALCheckpointBudgetFlushesHotPinnedRun verifies Finding #9:
-// continuously touching 1 hot run while churning WAL past walCheckpointBudget
-// causes FlushForWALBudget() to flush the hot pinned run to cold so ReclaimWAL
-// can reclaim old sealed WAL segments.
+// TestTieredWALCheckpointBudgetFlushesHotPinnedRun writes to one hot run all
+// the time while the WAL grows past walCheckpointBudget.  FlushForWALBudget
+// flushes the pinned hot run to cold, so ReclaimWAL can reclaim old sealed WAL
+// segments.
 func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC))
@@ -7185,11 +7173,11 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 	}
 }
 
-// TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull verifies Findings
-// #9, #10, and #12: over 25 simulated hours of churn with maintenance enabled,
-// idle active cold blocks are sealed & defragged, RunIndex tombstones stay
-// unpinned (never hitting ErrIndexFull), maintenance reports zero unexpected
-// errors, and 20/20 fresh Creates succeed at +25h.
+// TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull runs 25
+// simulated hours of churn with maintenance on.  idle active cold blocks are
+// sealed and defragged, RunIndex tombstones stay unpinned so ErrIndexFull does
+// not occur, and maintenance reports no unexpected errors.  20 new Creates at
+// +25h all succeed.
 func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC))
@@ -7508,13 +7496,11 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey verifies the critical
-// pre-M3 replay bug:
-//  1. Migrate(D, K) -> Migrate(D, "") -> Create(C, K) -> SaveStep(C) -> hardCrash
-//     must NOT hand K back to D on replay or drop C and its steps (both WAL-only
-//     and Cold+WAL, T_wal=0).
-//  2. Create(D, K1) -> Migrate(D, K2) -> Migrate(D, "") -> Create(C, K2) ->
-//     SaveStep(C) -> hardCrash must keep K1 -> D and K2 -> C intact.
+// TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey migrates run D from
+// key K to no key, creates run C with K, saves a step on C and crashes.
+// replay must not give K back to D or drop C and its steps, with the WAL only
+// and with cold and WAL at T_wal = 0.  with a chain K1, K2, no key on D and C
+// on K2, replay keeps K1 on D and K2 on C.
 func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 	for _, withCold := range []bool{false, true} {
 		mode := "wal_only"
@@ -7956,10 +7942,10 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 	}
 }
 
-// TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL verifies Bug 2:
-// with T_wal > 0, concurrent FlushTombstones() and SealActiveColdBlock() must
-// NEVER persist a cold tombstone queued by Migrate or Delete before that op's
-// WAL record is durable on disk.
+// TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL runs
+// FlushTombstones and SealActiveColdBlock at the same time with T_wal > 0.
+// neither writes a cold tombstone from Migrate or Delete before the WAL record
+// of that call is durable.
 func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC))
@@ -8100,10 +8086,10 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 	}
 }
 
-// TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims verifies Bug 3 under
-// real concurrency: 400 concurrent ClaimFinalization + Release cycles racing
-// with SpillAux() and ReclaimWAL(0) must leave 0 of 400 claims stuck — every
-// released claim must be immediately re-claimable both live and after hardCrash.
+// TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims runs 400
+// ClaimFinalization and Release cycles at the same time as SpillAux and
+// ReclaimWAL(0).  no claim stays stuck, and every released claim can be
+// claimed again at once, live and after a hard crash.
 func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC))
