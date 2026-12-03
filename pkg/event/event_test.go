@@ -3,6 +3,7 @@ package event
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -179,5 +180,34 @@ func TestEventValidateSessions(t *testing.T) {
 		}
 
 		require.EqualError(t, evt.Validate(t.Context()), "event session keys cannot be empty")
+	})
+}
+
+func TestEventValidateTimestamp(t *testing.T) {
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	t.Run("rejects overflowing large timestamp after 2100", func(t *testing.T) {
+		evt, err := NewEvent([]byte(`{"name":"0","ts":3616724959280246832}`))
+		require.NoError(t, err)
+
+		_, err = NormalizeInbound(t.Context(), evt, now)
+		require.EqualError(t, err, "timestamp is after Jan 1, 2100")
+	})
+
+	t.Run("rejects large negative timestamp before 1980", func(t *testing.T) {
+		evt := Event{
+			Name:      "test/event",
+			Timestamp: -3616724959280246832,
+		}
+		err := evt.Validate(t.Context())
+		require.EqualError(t, err, "timestamp is before Jan 1, 1980")
+	})
+
+	t.Run("accepts timestamp within bounds", func(t *testing.T) {
+		evt := Event{
+			Name:      "test/event",
+			Timestamp: now.UnixMilli(),
+		}
+		require.NoError(t, evt.Validate(t.Context()))
 	})
 }
