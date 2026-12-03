@@ -3,11 +3,13 @@ package loops
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/inngest"
@@ -279,4 +281,97 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, newLoopA1, got[0].LoopID)
+}
+
+func fillScopeIndex(t *testing.T, idx Index, tenant domain.Tenant, scope string, n int, card json.RawMessage, expiresAt time.Time) []ulid.ULID {
+	t.Helper()
+	ids := make([]ulid.ULID, 0, n)
+	for i := 0; i < n; i++ {
+		id := ulid.Make()
+		ids = append(ids, id)
+		require.NoError(t, idx.Upsert(context.Background(), tenant, IndexEntry{
+			LoopID:     id,
+			FunctionID: uuid.New(),
+			Scope:      scope,
+			Key:        "k",
+			Card:       card,
+			UpdatedAt:  time.Now().UTC(),
+			ExpiresAt:  expiresAt,
+		}))
+	}
+	return ids
+}
+
+func listIDs(t *testing.T, idx Index, tenant domain.Tenant, scope string, now time.Time) map[ulid.ULID]bool {
+	t.Helper()
+	got, err := idx.List(context.Background(), ListFilter{Tenant: tenant, Scope: scope, Now: now})
+	require.NoError(t, err)
+	out := map[ulid.ULID]bool{}
+	for _, e := range got {
+		out[e.LoopID] = true
+	}
+	return out
+}
+
+func TestScopeIndexUpsertSweepsExpiredWhenFull(t *testing.T) {
+	ctx := context.Background()
+	tenant := domain.NewTenant(uuid.New(), uuid.New())
+	// Entries are expired relative to real time, as the sweep uses the wall clock.
+	past := time.Now().UTC().Add(-time.Hour)
+	future := time.Now().UTC().Add(time.Hour)
+
+	t.Run("item cap", func(t *testing.T) {
+		idx, _ := newTestIndex(t)
+		expired := fillScopeIndex(t, idx, tenant, "u_1", consts.MaxLoopsPerScope, nil, past)
+
+		fresh := ulid.Make()
+		require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
+			LoopID: fresh, FunctionID: uuid.New(), Scope: "u_1", Key: "new",
+			UpdatedAt: time.Now().UTC(), ExpiresAt: future,
+		}))
+
+		// Nothing expired remains: a live-only List would hide them anyway, so
+		// check with a Now before the expiry to expose any leftovers.
+		got := listIDs(t, idx, tenant, "u_1", past.Add(-time.Minute))
+		require.Equal(t, map[ulid.ULID]bool{fresh: true}, got)
+		for _, id := range expired {
+			require.False(t, got[id])
+		}
+	})
+
+	t.Run("byte cap", func(t *testing.T) {
+		idx, _ := newTestIndex(t)
+		card := json.RawMessage(`"` + strings.Repeat("x", 600*1024) + `"`)
+		// 6 entries fit under the 4MiB cap; a 7th does not.
+		expired := fillScopeIndex(t, idx, tenant, "u_1", 6, card, past)
+
+		fresh := ulid.Make()
+		require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
+			LoopID: fresh, FunctionID: uuid.New(), Scope: "u_1", Key: "new",
+			Card: card, UpdatedAt: time.Now().UTC(), ExpiresAt: future,
+		}))
+
+		got := listIDs(t, idx, tenant, "u_1", past.Add(-time.Minute))
+		require.Equal(t, map[ulid.ULID]bool{fresh: true}, got)
+		for _, id := range expired {
+			require.False(t, got[id])
+		}
+	})
+
+	t.Run("live entries are kept and index stays full", func(t *testing.T) {
+		idx, _ := newTestIndex(t)
+		live := fillScopeIndex(t, idx, tenant, "u_1", consts.MaxLoopsPerScope, nil, future)
+
+		err := idx.Upsert(ctx, tenant, IndexEntry{
+			LoopID: ulid.Make(), FunctionID: uuid.New(), Scope: "u_1", Key: "new",
+			UpdatedAt: time.Now().UTC(), ExpiresAt: future,
+		})
+		require.ErrorIs(t, err, ErrScopeIndexFull)
+
+		got := listIDs(t, idx, tenant, "u_1", time.Now().UTC())
+		require.Len(t, got, len(live))
+		for _, id := range live {
+			require.True(t, got[id])
+		}
+	})
 }
