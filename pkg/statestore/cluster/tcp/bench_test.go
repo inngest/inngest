@@ -126,3 +126,64 @@ func BenchmarkTCPBulk16MB(b *testing.B) {
 		b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99-ms")
 	}
 }
+
+func BenchmarkTCPBulk16MBDownloadPooled(b *testing.B) {
+	const bulkSize = 16 << 20
+
+	payload := make([]byte, bulkSize)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	srv := New(Config{})
+	addr, err := srv.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, _ []byte) (uint8, []byte, error) {
+		return msgID, payload, nil
+	})
+	if err != nil {
+		b.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	cli := New(Config{
+		BulkStreamsPerNode: DefaultBulkStreamsPerNode,
+	})
+	defer func() { _ = cli.Close() }()
+
+	ctx := context.Background()
+	_, _, rel, err := cli.CallBulkPooled(ctx, addr, 2, []byte("get"))
+	if err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	rel()
+
+	samples := make([]time.Duration, 0, 256)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(bulkSize))
+	b.ResetTimer()
+	start := time.Now()
+
+	for i := 0; i < b.N; i++ {
+		t0 := time.Now()
+		_, resp, release, err := cli.CallBulkPooled(ctx, addr, 2, []byte("get"))
+		if err != nil {
+			b.Fatalf("CallBulkPooled: %v", err)
+		}
+		if len(resp) != bulkSize {
+			release()
+			b.Fatalf("unexpected len %d", len(resp))
+		}
+		release()
+		samples = append(samples, time.Since(t0))
+	}
+
+	elapsed := time.Since(start)
+	b.StopTimer()
+
+	b.ReportMetric(float64(b.N)/elapsed.Seconds(), "ops/s")
+	if len(samples) > 0 {
+		slices.Sort(samples)
+		p99 := samples[(len(samples)*99)/100]
+		b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99-ms")
+	}
+}

@@ -1721,3 +1721,56 @@ func TestSaturatedClientHandlersDoNotStarveReplication(t *testing.T) {
 		}
 	})
 }
+
+func TestCallBulkPooledReuseAndIdempotentRelease(t *testing.T) {
+	srv := New(Config{})
+	addr, err := srv.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		// Echo payload directly to verify server-side bulk buffer pooling does
+		// not recycle payload before enqueueMessage finishes copying chunks.
+		return msgID, payload, nil
+	})
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	cli := New(Config{})
+	defer func() { _ = cli.Close() }()
+
+	ctx := context.Background()
+	sizes := []int{64, 512 << 10, (1 << 20) + 12345, 4 << 20}
+	for _, sz := range sizes {
+		want := make([]byte, sz)
+		for i := range want {
+			want[i] = byte((i*31 + sz) & 0xff)
+		}
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for iter := 0; iter < 4; iter++ {
+					id, resp, release, cErr := cli.CallBulkPooled(ctx, addr, 2, want)
+					if cErr != nil {
+						errCh <- fmt.Errorf("CallBulkPooled(%d): %w", sz, cErr)
+						return
+					}
+					if id != 2 || !bytes.Equal(resp, want) {
+						release()
+						errCh <- fmt.Errorf("CallBulkPooled(%d): mismatch len=%d", sz, len(resp))
+						return
+					}
+					// Idempotent double release must be safe under -race.
+					release()
+					release()
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			t.Fatal(e)
+		}
+	}
+}

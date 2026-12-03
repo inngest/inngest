@@ -364,7 +364,8 @@ func (t *Transport) Call(ctx context.Context, addr string, msgID uint8, payload 
 	} else {
 		t.stats.controlRequests.Add(1)
 	}
-	return t.callLane(ctx, addr, lane, msgID, payload)
+	respID, respPayload, _, err := t.callLane(ctx, addr, lane, msgID, payload, false)
+	return respID, respPayload, err
 }
 
 // CallBulk sends an RPC request explicitly over the bulk lane so large
@@ -377,13 +378,29 @@ func (t *Transport) CallBulk(ctx context.Context, addr string, msgID uint8, payl
 		return 0, nil, ErrFrameTooLarge
 	}
 	t.stats.bulkRequests.Add(1)
-	return t.callLane(ctx, addr, laneBulk, msgID, payload)
+	respID, respPayload, _, err := t.callLane(ctx, addr, laneBulk, msgID, payload, false)
+	return respID, respPayload, err
 }
 
-func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID uint8, payload []byte) (uint8, []byte, error) {
+// CallBulkPooled sends an RPC request over the bulk lane and returns a release
+// callback that recycles any pooled chunk-reassembly buffer backing respPayload.
+// Callers must invoke release (safe to call multiple times, always non-nil)
+// once they are done reading respPayload.
+func (t *Transport) CallBulkPooled(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, func(), error) {
+	if t.closed.Load() {
+		return 0, nil, noopRelease, ErrClosed
+	}
+	if len(payload) > t.cfg.MaxBulkFrameBytes {
+		return 0, nil, noopRelease, ErrFrameTooLarge
+	}
+	t.stats.bulkRequests.Add(1)
+	return t.callLane(ctx, addr, laneBulk, msgID, payload, true)
+}
+
+func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID uint8, payload []byte, wantPooled bool) (uint8, []byte, func(), error) {
 	pool, err := t.getOrCreatePool(addr)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, noopRelease, err
 	}
 	var slot *streamSlot
 	if lane == laneControl {
@@ -399,17 +416,18 @@ func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID
 	for attempt := 0; attempt < 2; attempt++ {
 		cs, err := t.acquireStream(ctx, addr, lane, slot, pool)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, noopRelease, err
 		}
-		respMsgID, respPayload, sentAny, err := cs.call(ctx, msgID, payload)
+		respMsgID, respPayload, release, sentAny, err := cs.call(ctx, msgID, payload, wantPooled)
 		if err == nil {
-			return respMsgID, respPayload, nil
+			return respMsgID, respPayload, release, nil
 		}
+		release()
 		if sentAny || attempt == 1 || ctx.Err() != nil || t.closed.Load() {
-			return 0, nil, err
+			return 0, nil, noopRelease, err
 		}
 	}
-	return 0, nil, ErrStreamBroken
+	return 0, nil, noopRelease, ErrStreamBroken
 }
 
 func (t *Transport) getOrCreatePool(addr string) (*peerPool, error) {

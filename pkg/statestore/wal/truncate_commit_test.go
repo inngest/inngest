@@ -15,7 +15,7 @@ import (
 // persisted in wal.ckpt is refused.  it writes nothing, so a failing wal.ckpt
 // write does not halt the WAL and the commit point stays.  a truncate to the
 // recorded commit point is accepted and keeps it.
-func TestFixR11TruncateBelowRecordedCommitRefused(t *testing.T) {
+func TestTruncateBelowRecordedCommitRefused(t *testing.T) {
 	fs := newCkptFaultFS(8711)
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -28,7 +28,7 @@ func TestFixR11TruncateBelowRecordedCommitRefused(t *testing.T) {
 			Type:    wal.RecSaveStep,
 			ShardID: 1,
 			Term:    1,
-			Payload: []byte(fmt.Sprintf("r11-%d", i)),
+			Payload: []byte(fmt.Sprintf("rec-%d", i)),
 		}); err != nil {
 			t.Fatalf("Append %d: %v", i, err)
 		}

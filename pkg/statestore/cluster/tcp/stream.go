@@ -24,6 +24,8 @@ type reassemblyEntry struct {
 	totalSize int
 	offset    int
 	buf       []byte
+	bp        *[]byte
+	poolClass int
 }
 
 type transportStats struct {
@@ -345,26 +347,28 @@ func (s *streamBase) readBody(dst []byte) error {
 }
 
 // readNextMessage reads frames until a complete logical message (single frame
-// or final chunk) is assembled.
+// or final chunk) is assembled. For chunked messages whose reassembly buffer
+// was allocated from bulkRecvPools, bufPtr and poolClass are returned so the
+// caller can recycle the buffer once done with payload.
 func (s *streamBase) readNextMessage(
 	reassembly map[uint64]*reassemblyEntry,
 	reassemblyBytes *int,
 	expectResponse bool,
-) (msgID uint8, reqID uint64, flags uint8, payload []byte, err error) {
+) (msgID uint8, reqID uint64, flags uint8, payload []byte, bufPtr *[]byte, poolClass int, err error) {
 	maxReassembly := max(4*s.maxPayload, 160<<20)
 
 	for {
 		if err = s.readHeader(len(reassembly) > 0); err != nil {
-			return 0, 0, 0, nil, err
+			return 0, 0, 0, nil, nil, -1, err
 		}
 
 		frameLen := binary.BigEndian.Uint32(s.readHdr[0:4])
 		if frameLen < frameMetaSize {
-			return 0, 0, 0, nil, broken(errors.New("tcp: frame shorter than header metadata"))
+			return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: frame shorter than header metadata"))
 		}
 		rawBodyLen := uint64(frameLen) - frameMetaSize
 		if rawBodyLen > uint64(s.maxPayload) {
-			return 0, 0, 0, nil, ErrFrameTooLarge
+			return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 		}
 		bodyLen := int(rawBodyLen)
 		msgID = s.readHdr[4]
@@ -373,7 +377,7 @@ func (s *streamBase) readNextMessage(
 
 		isResp := flags&flagResponse != 0
 		if isResp != expectResponse {
-			return 0, 0, 0, nil, broken(errors.New("tcp: unexpected frame direction flag"))
+			return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: unexpected frame direction flag"))
 		}
 
 		if flags&flagChunk == 0 {
@@ -381,28 +385,29 @@ func (s *streamBase) readNextMessage(
 			if bodyLen > 0 {
 				body = make([]byte, bodyLen)
 				if err = s.readBody(body); err != nil {
-					return 0, 0, 0, nil, err
+					return 0, 0, 0, nil, nil, -1, err
 				}
 			}
 			s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
-			return msgID, reqID, flags, body, nil
+			return msgID, reqID, flags, body, nil, -1, nil
 		}
 
 		// Multi-chunk transfers are only allowed on bulk streams so control
 		// streams cannot accumulate partial reassembly buffers.
 		if s.lane == laneControl {
-			return 0, 0, 0, nil, ErrFrameTooLarge
+			return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 		}
 
 		s.stats.chunksRecv.Add(1)
 
 		if flags&flagCancel != 0 {
 			if bodyLen > 0 {
-				return 0, 0, 0, nil, broken(errors.New("tcp: cancel frame must be empty"))
+				return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: cancel frame must be empty"))
 			}
 			s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
 			if entry, ok := reassembly[reqID]; ok {
-				*reassemblyBytes -= cap(entry.buf)
+				*reassemblyBytes -= entry.totalSize
+				putBulkRecvBuf(entry.bp, entry.poolClass)
 				delete(reassembly, reqID)
 			}
 			continue
@@ -411,21 +416,21 @@ func (s *streamBase) readNextMessage(
 		entry, exists := reassembly[reqID]
 		if !exists {
 			if bodyLen < chunkHintSize {
-				return 0, 0, 0, nil, broken(errors.New("tcp: first chunk missing total-size hint"))
+				return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: first chunk missing total-size hint"))
 			}
 			if err = s.readBody(s.readHint[:]); err != nil {
-				return 0, 0, 0, nil, err
+				return 0, 0, 0, nil, nil, -1, err
 			}
 			rawTotal := uint64(binary.BigEndian.Uint32(s.readHint[:]))
 			firstDataLen := bodyLen - chunkHintSize
 			if rawTotal == 0 {
-				return 0, 0, 0, nil, broken(errors.New("tcp: chunk total-size hint must be positive"))
+				return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: chunk total-size hint must be positive"))
 			}
 			if rawTotal > uint64(s.maxPayload) || rawTotal < uint64(firstDataLen) {
-				return 0, 0, 0, nil, ErrFrameTooLarge
+				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 			}
 			if firstDataLen == 0 && flags&flagFinalChunk == 0 {
-				return 0, 0, 0, nil, broken(errors.New("tcp: empty non-final chunk frame"))
+				return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: empty non-final chunk frame"))
 			}
 
 			if flags&flagFinalChunk != 0 {
@@ -433,25 +438,27 @@ func (s *streamBase) readNextMessage(
 				if firstDataLen > 0 {
 					buf = make([]byte, firstDataLen)
 					if err = s.readBody(buf); err != nil {
-						return 0, 0, 0, nil, err
+						return 0, 0, 0, nil, nil, -1, err
 					}
 				}
 				s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
-				return msgID, reqID, flags, buf, nil
+				return msgID, reqID, flags, buf, nil, -1, nil
 			}
 
 			if len(reassembly) >= maxActiveReassemblies {
-				return 0, 0, 0, nil, ErrFrameTooLarge
+				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 			}
 			totalSize := int(rawTotal)
 			if *reassemblyBytes+totalSize > maxReassembly {
-				return 0, 0, 0, nil, ErrFrameTooLarge
+				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 			}
 
-			buf := make([]byte, totalSize)
+			bp, cls := getBulkRecvBuf(totalSize)
+			buf := (*bp)[:totalSize]
 			if firstDataLen > 0 {
 				if err = s.readBody(buf[:firstDataLen]); err != nil {
-					return 0, 0, 0, nil, err
+					putBulkRecvBuf(bp, cls)
+					return 0, 0, 0, nil, nil, -1, err
 				}
 			}
 			s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
@@ -462,37 +469,41 @@ func (s *streamBase) readNextMessage(
 				totalSize: totalSize,
 				offset:    firstDataLen,
 				buf:       buf,
+				bp:        bp,
+				poolClass: cls,
 			}
-			*reassemblyBytes += cap(buf)
+			*reassemblyBytes += totalSize
 			continue
 		}
 
 		if bodyLen == 0 && flags&flagFinalChunk == 0 {
-			return 0, 0, 0, nil, broken(errors.New("tcp: empty non-final chunk frame"))
+			return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: empty non-final chunk frame"))
 		}
 		if entry.offset+bodyLen > entry.totalSize || entry.offset+bodyLen > s.maxPayload {
-			return 0, 0, 0, nil, ErrFrameTooLarge
+			return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 		}
 		if bodyLen > 0 {
 			if err = s.readBody(entry.buf[entry.offset : entry.offset+bodyLen]); err != nil {
-				return 0, 0, 0, nil, err
+				return 0, 0, 0, nil, nil, -1, err
 			}
 		}
 		entry.offset += bodyLen
 		s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
 
 		if flags&flagFinalChunk != 0 {
-			*reassemblyBytes -= cap(entry.buf)
+			*reassemblyBytes -= entry.totalSize
 			delete(reassembly, reqID)
-			return entry.msgID, reqID, entry.flags | (flags & flagError), entry.buf[:entry.offset], nil
+			return entry.msgID, reqID, entry.flags | (flags & flagError), entry.buf[:entry.offset], entry.bp, entry.poolClass, nil
 		}
 	}
 }
 
 type callResult struct {
-	msgID   uint8
-	payload []byte
-	err     error
+	msgID     uint8
+	payload   []byte
+	bp        *[]byte
+	poolClass int
+	err       error
 }
 
 type pendingCall struct {
@@ -577,9 +588,14 @@ func (cs *clientStream) fail(err error) {
 
 func (cs *clientStream) readLoop() {
 	reassembly := make(map[uint64]*reassemblyEntry)
+	defer func() {
+		for _, entry := range reassembly {
+			putBulkRecvBuf(entry.bp, entry.poolClass)
+		}
+	}()
 	reassemblyBytes := 0
 	for {
-		msgID, reqID, flags, payload, err := cs.readNextMessage(reassembly, &reassemblyBytes, true)
+		msgID, reqID, flags, payload, bp, poolClass, err := cs.readNextMessage(reassembly, &reassemblyBytes, true)
 		if err != nil {
 			if err == io.EOF {
 				cs.fail(broken(io.EOF))
@@ -589,10 +605,13 @@ func (cs *clientStream) readLoop() {
 			return
 		}
 
-		res := callResult{msgID: msgID, payload: payload}
+		res := callResult{msgID: msgID, payload: payload, bp: bp, poolClass: poolClass}
 		if flags&flagError != 0 {
 			res.payload = nil
 			res.err = decodeRemoteError(payload)
+			putBulkRecvBuf(bp, poolClass)
+			res.bp = nil
+			res.poolClass = -1
 		}
 
 		cs.pendingMu.Lock()
@@ -602,6 +621,9 @@ func (cs *clientStream) readLoop() {
 			w.ch <- res
 		}
 		cs.pendingMu.Unlock()
+		if !ok {
+			putBulkRecvBuf(res.bp, res.poolClass)
+		}
 	}
 }
 
@@ -614,9 +636,16 @@ func (cs *clientStream) cancelPending(reqID uint64, w *pendingCall) {
 		return
 	}
 	cs.pendingMu.Unlock()
+	// readLoop already delivered into w.ch while holding pendingMu; recycle
+	// any pooled bulk receive buffer since this caller is abandoning the call.
+	select {
+	case res := <-w.ch:
+		putBulkRecvBuf(res.bp, res.poolClass)
+	default:
+	}
 }
 
-func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, bool, error) {
+func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, wantPooled bool) (uint8, []byte, func(), bool, error) {
 	w := waiterPool.Get().(*pendingCall)
 
 	cs.pendingMu.Lock()
@@ -624,7 +653,7 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte) (
 		err := cs.failedErr
 		cs.pendingMu.Unlock()
 		waiterPool.Put(w)
-		return 0, nil, false, err
+		return 0, nil, noopRelease, false, err
 	}
 	reqID := cs.nextReqID.Add(1)
 	cs.pending[reqID] = w
@@ -633,7 +662,7 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte) (
 	sentAny, err := cs.enqueueMessage(ctx, msgID, reqID, 0, payload, cs.err, cs.fail)
 	if err != nil {
 		cs.cancelPending(reqID, w)
-		return 0, nil, sentAny, err
+		return 0, nil, noopRelease, sentAny, err
 	}
 
 	_, hasDeadline := ctx.Deadline()
@@ -643,25 +672,33 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte) (
 		case res := <-w.ch:
 			releaseTimer(timer)
 			waiterPool.Put(w)
-			return res.msgID, res.payload, true, res.err
+			release := noopRelease
+			if wantPooled {
+				release = makeBulkRelease(res.bp, res.poolClass)
+			}
+			return res.msgID, res.payload, release, true, res.err
 		case <-ctx.Done():
 			releaseTimer(timer)
 			cs.cancelPending(reqID, w)
-			return 0, nil, true, ctx.Err()
+			return 0, nil, noopRelease, true, ctx.Err()
 		case <-timer.C:
 			releaseTimer(timer)
 			cs.cancelPending(reqID, w)
-			return 0, nil, true, context.DeadlineExceeded
+			return 0, nil, noopRelease, true, context.DeadlineExceeded
 		}
 	}
 
 	select {
 	case res := <-w.ch:
 		waiterPool.Put(w)
-		return res.msgID, res.payload, true, res.err
+		release := noopRelease
+		if wantPooled {
+			release = makeBulkRelease(res.bp, res.poolClass)
+		}
+		return res.msgID, res.payload, release, true, res.err
 	case <-ctx.Done():
 		cs.cancelPending(reqID, w)
-		return 0, nil, true, ctx.Err()
+		return 0, nil, noopRelease, true, ctx.Err()
 	}
 }
 
@@ -760,9 +797,14 @@ func (ss *serverStream) readLoop() {
 	defer ss.handlersWG.Wait()
 
 	reassembly := make(map[uint64]*reassemblyEntry)
+	defer func() {
+		for _, entry := range reassembly {
+			putBulkRecvBuf(entry.bp, entry.poolClass)
+		}
+	}()
 	reassemblyBytes := 0
 	for {
-		msgID, reqID, _, payload, err := ss.readNextMessage(reassembly, &reassemblyBytes, false)
+		msgID, reqID, _, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, false)
 		if err != nil {
 			ss.fail(err)
 			return
@@ -772,16 +814,18 @@ func (ss *serverStream) readLoop() {
 		select {
 		case sem <- struct{}{}:
 		case <-ss.closed:
+			putBulkRecvBuf(bp, poolClass)
 			return
 		}
 
 		ss.handlersWG.Add(1)
-		go ss.handleRequest(sem, msgID, reqID, payload)
+		go ss.handleRequest(sem, msgID, reqID, payload, bp, poolClass)
 	}
 }
 
-func (ss *serverStream) handleRequest(sem chan struct{}, msgID uint8, reqID uint64, payload []byte) {
+func (ss *serverStream) handleRequest(sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) {
 	defer func() {
+		putBulkRecvBuf(bp, poolClass)
 		<-sem
 		ss.handlersWG.Done()
 	}()

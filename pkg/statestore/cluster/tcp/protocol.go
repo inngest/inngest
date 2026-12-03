@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -351,6 +352,62 @@ func putFrameBuf(bp *[]byte, class int) {
 		return
 	}
 	framePools[class].Put(bp)
+}
+
+// Bulk reassembly buffer size classes for sync.Pool reuse. Power-of-two
+// buckets up to 32 MiB plus MaxBulkFrameBytes (40 MiB) cover chunked
+// bulk transfers without allocating a fresh multi-MiB slice per RPC.
+var bulkRecvSizes = [8]int{
+	512 << 10,
+	1 << 20,
+	2 << 20,
+	4 << 20,
+	8 << 20,
+	16 << 20,
+	32 << 20,
+	MaxBulkFrameBytes,
+}
+
+var bulkRecvPools = [8]sync.Pool{
+	{New: func() any { b := make([]byte, 512<<10); return &b }},
+	{New: func() any { b := make([]byte, 1<<20); return &b }},
+	{New: func() any { b := make([]byte, 2<<20); return &b }},
+	{New: func() any { b := make([]byte, 4<<20); return &b }},
+	{New: func() any { b := make([]byte, 8<<20); return &b }},
+	{New: func() any { b := make([]byte, 16<<20); return &b }},
+	{New: func() any { b := make([]byte, 32<<20); return &b }},
+	{New: func() any { b := make([]byte, MaxBulkFrameBytes); return &b }},
+}
+
+func getBulkRecvBuf(size int) (*[]byte, int) {
+	for i, capSize := range bulkRecvSizes {
+		if size <= capSize {
+			return bulkRecvPools[i].Get().(*[]byte), i
+		}
+	}
+	b := make([]byte, size)
+	return &b, -1
+}
+
+func putBulkRecvBuf(bp *[]byte, class int) {
+	if bp == nil || class < 0 || class >= len(bulkRecvPools) {
+		return
+	}
+	bulkRecvPools[class].Put(bp)
+}
+
+func noopRelease() {}
+
+func makeBulkRelease(bp *[]byte, class int) func() {
+	if bp == nil || class < 0 {
+		return noopRelease
+	}
+	var released atomic.Bool
+	return func() {
+		if released.CompareAndSwap(false, true) {
+			putBulkRecvBuf(bp, class)
+		}
+	}
 }
 
 var timerPool = sync.Pool{}

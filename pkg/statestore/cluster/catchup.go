@@ -1344,14 +1344,16 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		LocalPrefixHash:   localHash,
 		NeedsFullSnapshot: needsFull,
 	})
-	respID, respPayload, err := r.cfg.Transport.CallBulk(catchupCtx, primaryAddr, MsgCatchupStartReq, startPayload)
+	respID, respPayload, releaseResp, err := callBulkPooled(catchupCtx, r.cfg.Transport, primaryAddr, MsgCatchupStartReq, startPayload)
 	if err != nil {
 		return fmt.Errorf("cluster: catchup start rpc: %w", err)
 	}
 	if respID != MsgCatchupStartResp {
+		releaseResp()
 		return fmt.Errorf("%w: unexpected catchup start response id %d", ErrInvalidMessage, respID)
 	}
 	startResp, err := DecodeCatchupStartResp(respPayload)
+	releaseResp()
 	if err != nil {
 		return err
 	}
@@ -1676,14 +1678,16 @@ func (r *Replica) copyOneSnapshotFile(
 			Offset:    offset,
 			Length:    int32(reqLen),
 		})
-		respID, respPayload, err := r.cfg.Transport.CallBulk(ctx, primaryAddr, reqMsgID, payload)
+		respID, respPayload, releaseResp, err := callBulkPooled(ctx, r.cfg.Transport, primaryAddr, reqMsgID, payload)
 		if err != nil {
 			return fmt.Errorf("cluster: catchup chunk %s@%d: %w", task.filename, offset, err)
 		}
 		if respID != wantRespID {
+			releaseResp()
 			return fmt.Errorf("%w: unexpected chunk response id %d", ErrInvalidMessage, respID)
 		}
 		chunkResp, err := DecodeCatchupChunkResp(respPayload)
+		releaseResp()
 		if err != nil {
 			return err
 		}

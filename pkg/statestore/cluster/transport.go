@@ -21,6 +21,20 @@ type RPCTransport interface {
 	CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, err error)
 }
 
+type pooledBulkRPCTransport interface {
+	CallBulkPooled(ctx context.Context, addr string, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, release func(), err error)
+}
+
+func noopBulkRelease() {}
+
+func callBulkPooled(ctx context.Context, tr RPCTransport, addr string, msgID uint8, payload []byte) (uint8, []byte, func(), error) {
+	if p, ok := tr.(pooledBulkRPCTransport); ok {
+		return p.CallBulkPooled(ctx, addr, msgID, payload)
+	}
+	respID, respPayload, err := tr.CallBulk(ctx, addr, msgID, payload)
+	return respID, respPayload, noopBulkRelease, err
+}
+
 // DropHook allows tests and simulations to inspect, reject, or inject errors on
 // individual in-flight RPCs in MemTransport.
 type DropHook func(from, to string, msgID uint8, payload []byte, bulk bool) error

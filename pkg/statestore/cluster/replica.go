@@ -1035,6 +1035,12 @@ func (r *Replica) NeedsCatchup() bool {
 	return r.follower.NeedsCatchup()
 }
 
+// walHalted reports whether the node WAL stopped after a durability error.
+// run shards and idempotency shards on this node write to that WAL.
+func (r *Replica) walHalted() bool {
+	return r.cfg.WALCoord != nil && r.cfg.WALCoord.WAL() != nil && r.cfg.WALCoord.WAL().Halted()
+}
+
 // RaftLeaderNowMS returns the most recent coordinator leader wall-clock
 // timestamp received via OnReportAck / OnReportAckTagged.
 func (r *Replica) RaftLeaderNowMS() int64 {
@@ -1094,6 +1100,14 @@ func (r *Replica) OnReportAckTagged(term, epoch uint64, reqStartMono time.Durati
 func (r *Replica) handleReportAck(ev evReportAck) {
 	defer close(ev.doneCh)
 	if r.mode == ModeStopped {
+		return
+	}
+	// a halted node WAL refuses every write until the process restarts.  the
+	// replica closes and takes no new lease, so its reports show open=false
+	// and the controller elects a primary on another node.
+	if r.walHalted() {
+		r.open.Store(false)
+		r.lease.Revoke()
 		return
 	}
 	if ev.leaseTTL <= 0 || r.plannedTransfer {
@@ -1493,7 +1507,11 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 
 	// If currently promoting at the same term and not retrying confirmation,
 	// apply same-term membership updates in place without restarting promotion.
-	if r.promoting && shard.Primary == r.nodeID && shard.Term == r.term && !r.promoteConfirmRetry {
+	// a promotion that retries its confirm also stays when a newer table keeps
+	// the shard epoch.  otherwise each table change of any shard restarts it
+	// and revokes its lease, and the shard does not open.  the same table
+	// applied again still restarts it, and the caller waits for that result.
+	if r.promoting && shard.Primary == r.nodeID && shard.Term == r.term && (!r.promoteConfirmRetry || (shard.Epoch == r.epoch && r.table != nil && tbl.Version > r.table.Version)) {
 		r.table = tbl
 		r.epoch = shard.Epoch
 		r.primaryNode = shard.Primary
@@ -2806,6 +2824,12 @@ func (r *Replica) runTransferTask(
 			cancelTask()
 		}()
 	}
+	// the primary is closed until the transfer commits or aborts.  a follower
+	// that never acks must not keep it closed, so the flushes stop after
+	// LeaseTTL and the transfer aborts.  a transfer RPC from another node has
+	// no deadline of its own.
+	flushCtx, cancelFlush := withClockTimeout(taskCtx, r.cfg.Clock, r.currentTableForPropose().LeaseTTL())
+	defer cancelFlush()
 
 	sim.BuggifyYield("replica.transfer.before_wait_tail")
 	// Wait briefly for staged in-flight writes to reach Tail before FlushPeers.
@@ -2814,7 +2838,7 @@ func (r *Replica) runTransferTask(
 		if stagedLSN <= r.tail.MaxLSN() {
 			break
 		}
-		if err := sleepClock(taskCtx, r.cfg.Clock, time.Millisecond); err != nil {
+		if err := sleepClock(flushCtx, r.cfg.Clock, time.Millisecond); err != nil {
 			taskReleased = true
 			r.postEvent(evTransferPreFenceAbort{opID: opID, term: curTerm, err: err, replyCh: replyCh})
 			return
@@ -2825,7 +2849,7 @@ func (r *Replica) runTransferTask(
 	var flushedLSN uint64
 	if rep != nil {
 		var err error
-		flushedLSN, err = rep.FlushPeers(taskCtx)
+		flushedLSN, err = rep.FlushPeers(flushCtx)
 		if err != nil {
 			taskReleased = true
 			r.postEvent(evTransferPreFenceAbort{opID: opID, term: curTerm, err: err, replyCh: replyCh})
@@ -2867,7 +2891,7 @@ func (r *Replica) runTransferTask(
 	if rep != nil {
 		committedLSN = rep.CommittedLSN()
 		if committedLSN > flushedLSN {
-			if flushErr := rep.FlushPeersUpTo(taskCtx, committedLSN); flushErr != nil {
+			if flushErr := rep.FlushPeersUpTo(flushCtx, committedLSN); flushErr != nil {
 				// the store is fenced.  revoke the lease and step down, then
 				// restore only if the table confirms this primary.
 				if r.enterFencedTransferFollower(opID, curTerm, committedLSN) &&
@@ -2995,15 +3019,9 @@ func (r *Replica) runTransferTask(
 // promotion, which then owns the task slot.  when confirmTransferAbort needs to
 // enter retry backoff after a transient error, onRetryWait unblocks the RPC
 // caller while this task keeps retrying in the background until confirmed,
-// deposed, stopped, or LeaseTTL elapses.
+// deposed, or stopped.
 func (r *Replica) restoreAfterTransferAbort(opID uint64, opCtx context.Context, curTerm, maxTransferEpoch uint64, cause error, onRetryWait func()) bool {
-	timeout := DefaultLeaseTTL
-	if curTbl := r.currentTableForPropose(); curTbl != nil && curTbl.LeaseTTL() > 0 {
-		timeout = curTbl.LeaseTTL()
-	}
-	confirmCtx, cancelConfirm := withClockTimeout(opCtx, r.cfg.Clock, timeout)
-	defer cancelConfirm()
-	tbl, confirmed := r.confirmTransferAbort(confirmCtx, curTerm, maxTransferEpoch, onRetryWait)
+	tbl, confirmed := r.confirmTransferAbort(opCtx, curTerm, maxTransferEpoch, onRetryWait)
 	if !confirmed {
 		return false
 	}
@@ -3135,7 +3153,10 @@ func (r *Replica) confirmTransferAbort(ctx context.Context, curTerm, maxTransfer
 			proposedConfirmEpoch = attemptEpoch
 		}
 
-		next, err := r.propose(ctx, Command{
+		// one attempt ends after LeaseTTL, and the loop then tries again.  a
+		// Raft leader that does not answer must not stop the retries.
+		attemptCtx, cancelAttempt := withClockTimeout(ctx, r.cfg.Clock, tbl.LeaseTTL())
+		next, err := r.propose(attemptCtx, Command{
 			Type:           CmdConfirmTermBarrier,
 			ShardID:        r.shardID,
 			ExpectedEpoch:  attemptEpoch,
@@ -3145,6 +3166,7 @@ func (r *Replica) confirmTransferAbort(ctx context.Context, curTerm, maxTransfer
 			ProposerBootID: r.cfg.BootID,
 			Term:           curTerm,
 		})
+		cancelAttempt()
 		if err == nil {
 			return next, true
 		}

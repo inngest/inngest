@@ -114,7 +114,7 @@ func (rc *RemoteCoordinator) RefreshTable(ctx context.Context) (*Table, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		respID, respBytes, err := rc.transport.Call(ctx, addr, MsgGetTableReq, reqBytes)
+		respID, respBytes, err := rc.call(ctx, addr, MsgGetTableReq, reqBytes, 0)
 		if err != nil {
 			lastErr = err
 			continue
@@ -199,7 +199,7 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				return nil, err
 			}
 
-			respID, respBytes, err := rc.transport.Call(watchCtx, addr, MsgWatchTableReq, reqBytes)
+			respID, respBytes, err := rc.call(watchCtx, addr, MsgWatchTableReq, reqBytes, rc.watchTimeout)
 			if err != nil {
 				if rc.isClosed() {
 					return nil, context.Canceled
@@ -269,7 +269,7 @@ func (rc *RemoteCoordinator) Propose(ctx context.Context, cmd Command) (*Table, 
 		hintLeader = ""
 
 		for _, addr := range targets {
-			respID, respBytes, rpcErr := rc.transport.Call(ctx, addr, MsgProposeReq, reqBytes)
+			respID, respBytes, rpcErr := rc.call(ctx, addr, MsgProposeReq, reqBytes, 0)
 			if rpcErr != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -340,7 +340,7 @@ func (rc *RemoteCoordinator) Report(ctx context.Context, rep NodeReport) (Report
 		hintLeader = ""
 
 		for _, addr := range targets {
-			respID, respBytes, rpcErr := rc.transport.Call(ctx, addr, MsgReportReq, reqBytes)
+			respID, respBytes, rpcErr := rc.call(ctx, addr, MsgReportReq, reqBytes, 0)
 			if rpcErr != nil {
 				if ctx.Err() != nil {
 					return ReportReply{}, ctx.Err()
@@ -451,6 +451,17 @@ func (rc *RemoteCoordinator) storeTableIfNewer(tbl *Table) {
 			return
 		}
 	}
+}
+
+// call sends one request to one coordinator address.  the call ends after
+// wait plus a third of LeaseTTL.  a frozen Raft leader keeps its TCP stream
+// open and does not answer.  without this limit the caller waits for the TCP
+// read timeout, and every lease on this node ends before the next address
+// gets the request.
+func (rc *RemoteCoordinator) call(ctx context.Context, addr string, msgID uint8, req []byte, wait time.Duration) (uint8, []byte, error) {
+	callCtx, cancel := withClockTimeout(ctx, rc.clock, wait+rc.table.Load().LeaseTTL()/3)
+	defer cancel()
+	return rc.transport.Call(callCtx, addr, msgID, req)
 }
 
 func (rc *RemoteCoordinator) candidateAddrs() []string {

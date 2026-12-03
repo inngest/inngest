@@ -346,7 +346,12 @@ func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) 
 			if encErr != nil {
 				return nil, encErr
 			}
-			respID, respBytes, rpcErr := n.transport.Call(ctx, leaderAddr, MsgProposeReq, reqBytes)
+			// a promotion proposes here while reconcileMu is locked.  a Raft
+			// leader that does not answer must not stop every table change on
+			// this node until the TCP read timeout.
+			callCtx, cancelCall := withClockTimeout(ctx, n.clock, n.currentTable().LeaseTTL()/3)
+			respID, respBytes, rpcErr := n.transport.Call(callCtx, leaderAddr, MsgProposeReq, reqBytes)
+			cancelCall()
 			if rpcErr != nil {
 				return nil, rpcErr
 			}
@@ -745,13 +750,22 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		Shards:            shards,
 	}
 
-	reply, err := n.coord.Report(ctx, rep)
+	// a reply after LeaseTTL renews no lease, so the report ends then.  the
+	// forward to the Raft leader ends after a third of LeaseTTL, and the next
+	// report reads the leader address again.  a frozen leader then cannot stop
+	// the renewals after Raft elects a new leader.
+	leaseTTL := n.currentTable().LeaseTTL()
+	reportCtx, cancelReport := withClockTimeout(ctx, n.clock, leaseTTL)
+	defer cancelReport()
+	reply, err := n.coord.Report(reportCtx, rep)
 	if err != nil && errors.Is(err, ErrNotLeader) {
 		leaderAddr := n.coord.LeaderAddr()
 		if leaderAddr != "" && leaderAddr != n.cfg.Addr && n.transport != nil {
 			reqBytes, encErr := EncodeReportReq(rep)
 			if encErr == nil {
-				respID, respBytes, rpcErr := n.transport.Call(ctx, leaderAddr, MsgReportReq, reqBytes)
+				callCtx, cancelCall := withClockTimeout(reportCtx, n.clock, leaseTTL/3)
+				respID, respBytes, rpcErr := n.transport.Call(callCtx, leaderAddr, MsgReportReq, reqBytes)
+				cancelCall()
 				if rpcErr == nil && respID == MsgReportResp {
 					reply, err = DecodeReportResp(respBytes)
 				}
