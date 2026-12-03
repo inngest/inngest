@@ -116,6 +116,8 @@ func (h *idemDetHarness) open(n *idemDetNode, primary bool) {
 		WALCoord:       n.coord,
 		CommitTracking: !primary,
 		StartFenced:    !primary,
+
+		DefaultTTL: 24 * time.Hour,
 	}
 	if !primary {
 		cfg.SnapFS = n.snapFS
@@ -204,9 +206,6 @@ func (h *idemDetHarness) client() {
 		desc = fmt.Sprintf("P Claim(%s,%s,%v)", key, run.String()[22:], ttl)
 		_, _, err = h.P.s.Claim(h.ctx, oracleIdemAcct, key, run, ttl)
 	} else {
-		if h.rng.IntN(3) == 0 {
-			run = ulid.ULID{}
-		}
 		exp := h.clk.NowMS() + int64(1+h.rng.IntN(180))*1000
 		desc = fmt.Sprintf("P Tombstone(%s,%s,+%ds)", key, run.String()[22:], (exp-h.clk.NowMS())/1000)
 		err = h.P.s.TombstoneWithRunID(h.ctx, oracleIdemAcct, key, run, exp)

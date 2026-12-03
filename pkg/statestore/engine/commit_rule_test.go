@@ -33,6 +33,9 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 			recs = append(recs, rec)
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -71,6 +74,9 @@ func openCommitRuleFollower(t *testing.T, clk *sim.SimClock, walFS, coldFS *sim.
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("open follower: %v", err)

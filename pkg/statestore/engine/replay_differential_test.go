@@ -70,6 +70,8 @@ func (h *replayDiffHarness) open() error {
 		WithClock(pclk),
 		WithArenaBytes(16 << 20),
 		WithMaxRuns(512),
+		WithKeyTTL(24 * time.Hour),
+		WithClaimTTL(24 * time.Hour),
 		WithWALStore(h.walFS, wal.WithSegmentBytes(4<<10)),
 		WithWALDelay(0),
 	}

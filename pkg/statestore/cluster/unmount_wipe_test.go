@@ -56,6 +56,9 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 			engine.WithStartFenced(true),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 			engine.WithAuxSpillStore(auxFS),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		require.NoError(t, err)
 		return eng

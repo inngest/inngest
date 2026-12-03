@@ -502,6 +502,8 @@ func TestIdemFollowerRefusesClaim(t *testing.T) {
 		WALCoord:       walCoord,
 		CommitTracking: true,
 		StartFenced:    true,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	rep, err := cluster.NewReplica(cluster.ReplicaConfig{

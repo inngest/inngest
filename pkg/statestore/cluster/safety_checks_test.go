@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -312,6 +312,9 @@ func TestTransferSkipsNeedsCatchupTargetWithFourInSync(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("admin:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = adminNode.Close() }()
@@ -343,6 +346,8 @@ func TestIdemFailClosedAndNoRetryReturnWithinTimeout(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = idem.Close() }()

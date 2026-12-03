@@ -32,6 +32,9 @@ func openRestartableFollower(t *testing.T, clk *sim.SimClock, walFS *sim.SimFS) 
 		engine.WithSharedWAL(wc),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	f := cluster.NewFollower(1, eng, clk)
@@ -439,6 +442,9 @@ func TestNodeCloseWaitsForReconcile(t *testing.T) {
 		Clock:       clk,
 		Coordinator: coord,
 		Transport:   mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	mt.Register("n1:9000", n1.HandleRPC)

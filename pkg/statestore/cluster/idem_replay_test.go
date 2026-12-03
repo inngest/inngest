@@ -24,6 +24,8 @@ func newIdemPrimary(t *testing.T, clk *sim.SimClock) (*IdemStore, *[]wal.Record)
 		ShardID:  idemTestShard,
 		Clock:    clk,
 		WALCoord: coord,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = p.Close() })
@@ -55,10 +57,10 @@ func TestIdemReplayLinksNewestCommittedVersion(t *testing.T) {
 		require.Equal(t, IdemClaimCreated, st)
 	}
 	now := clk.NowMS()
-	require.NoError(t, p.Tombstone(ctx, "acct", "J", now+(23*time.Hour).Milliseconds()))
-	require.NoError(t, p.Tombstone(ctx, "acct", "K", now+(23*time.Hour).Milliseconds()))
-	require.NoError(t, p.Tombstone(ctx, "acct", "K", now+(22*time.Hour).Milliseconds()))
-	require.NoError(t, p.Tombstone(ctx, "acct", "J", now+(22*time.Hour).Milliseconds()))
+	require.NoError(t, p.TombstoneWithRunID(ctx, "acct", "J", runJ, now+(23*time.Hour).Milliseconds()))
+	require.NoError(t, p.TombstoneWithRunID(ctx, "acct", "K", runK, now+(23*time.Hour).Milliseconds()))
+	require.NoError(t, p.TombstoneWithRunID(ctx, "acct", "K", runK, now+(22*time.Hour).Milliseconds()))
+	require.NoError(t, p.TombstoneWithRunID(ctx, "acct", "J", runJ, now+(22*time.Hour).Milliseconds()))
 	recs := *recsPtr
 	require.Len(t, recs, 7)
 	require.Equal(t, uint64(2), recs[0].LSN)
@@ -218,8 +220,8 @@ func TestIdemReplayKeepsVersionsAboveCommitPoint(t *testing.T) {
 		require.NoError(t, err)
 	}
 	now := clk.NowMS()
-	require.NoError(t, p.Tombstone(ctx, "acct", "K", now+(23*time.Hour).Milliseconds()))
-	require.NoError(t, p.Tombstone(ctx, "acct", "K", now+(22*time.Hour).Milliseconds()))
+	require.NoError(t, p.TombstoneWithRunID(ctx, "acct", "K", runK, now+(23*time.Hour).Milliseconds()))
+	require.NoError(t, p.TombstoneWithRunID(ctx, "acct", "K", runK, now+(22*time.Hour).Milliseconds()))
 	recs := *recsPtr
 	require.Len(t, recs, 5)
 	require.Equal(t, uint64(6), recs[4].LSN)

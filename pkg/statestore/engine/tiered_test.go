@@ -232,6 +232,9 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -489,6 +492,9 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(4<<20)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -674,6 +680,9 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -779,6 +788,9 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		WithTombstoneTTL(5*time.Minute),
 		WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1035,6 +1047,9 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		WithWALDir(walDir),
 		WithArenaBytes(16<<20),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New(1): %v", err)
@@ -1116,6 +1131,9 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		WithWALDir(walDir),
 		WithArenaBytes(16<<20),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New(2) reopen: %v", err)
@@ -1190,6 +1208,9 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 		WithColdStore(coldFS, cold.WithIOWorkers(4)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1421,6 +1442,9 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 			WithWALDelay(delay),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New(delay=%v): %v", delay, err)
@@ -1489,6 +1513,9 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1592,6 +1619,9 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1727,6 +1757,9 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1885,6 +1918,9 @@ func TestTieredFlushForPressure(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1957,6 +1993,9 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2033,6 +2072,9 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2218,6 +2260,9 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 				WithPoisonOnFree(true),
 				WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+				WithKeyTTL(24*time.Hour),
+				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -2403,6 +2448,9 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2511,6 +2559,9 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2618,9 +2669,8 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 }
 
 // TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL runs Delete of runs with
-// prevIdemKeys and deletedRunIdemKey at the same time as ReclaimWAL under
-// -race.  crash recovery keeps every prevIdemKeys tombstone and every
-// deletedRunIdemKey.
+// prevIdemKeys at the same time as ReclaimWAL under -race. Crash recovery keeps
+// every prevIdemKeys tombstone.
 func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
@@ -2634,6 +2684,9 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2771,6 +2824,9 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10), wal.WithWALDelay(delay)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2914,10 +2970,9 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 }
 
 // TestTieredReplayAfterDeleteMigrateFlush crashes after Delete, ReclaimWAL,
-// Migrate and FlushRun, and checks that idemStore has no stale
-// deletedRunIdemKey(r1).  it also crashes after Create(r1, K1), Migrate(r1,
-// K1b), Delete(r1), Migrate(r1, K2) and FlushRun, and checks that K1 and K1b
-// stay tombstoned while r1 stays live.
+// Migrate and FlushRun, and checks that r1 remains live. It also crashes after
+// Create(r1, K1), Migrate(r1, K1b), Delete(r1), Migrate(r1, K2) and FlushRun,
+// and checks that K1 and K1b stay tombstoned while r1 stays live.
 func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 	ctx := context.Background()
 
@@ -2933,6 +2988,9 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				WithPoisonOnFree(true),
 				WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+				WithKeyTTL(24*time.Hour),
+				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -2957,7 +3015,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 			t.Fatalf("Delete(r1): %v", err)
 		}
 
-		// Rotate WAL and ReclaimWAL so deletedRunIdemKey(r1) is written into RecCheckpoint.
+		// Rotate WAL and ReclaimWAL so r1's key tombstones are written into RecCheckpoint.
 		noise := makeIncompressibleJSONString(rng, 8<<10)
 		for i := 0; i < 4; i++ {
 			pid := makeTieredID(rng, clock, acct, env, app, fn)
@@ -2994,9 +3052,6 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		if ex, err := eng2.Exists(ctx, r1); err != nil || !ex {
 			t.Fatalf("Exists(r1) = (%v, %v), want (true, nil)", ex, err)
 		}
-		if eng2.idem.isRunDeleted(r1.RunID, clock.NowMS()) {
-			t.Fatalf("expected isRunDeleted(r1) == false after Delete -> ReclaimWAL -> Migrate -> FlushRun -> Crash")
-		}
 	})
 
 	t.Run("RecDeleteRunPreservesKeyTombstonesWhenRunRevived", func(t *testing.T) {
@@ -3011,6 +3066,9 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				WithPoisonOnFree(true),
 				WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+				WithKeyTTL(24*time.Hour),
+				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -3066,9 +3124,6 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		if ex, err := eng2.Exists(ctx, r1); err != nil || !ex {
 			t.Fatalf("Exists(r1) = (%v, %v), want (true, nil)", ex, err)
 		}
-		if eng2.idem.isRunDeleted(r1.RunID, clock.NowMS()) {
-			t.Fatalf("expected isRunDeleted(r1) == false")
-		}
 		for _, k := range []string{"K1", "K1b"} {
 			rOther := makeTieredID(rng, clock, acct, env, app, fn)
 			_, err := testCreate(ctx, eng2, statev2.CreateState{
@@ -3101,6 +3156,9 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -3190,8 +3248,8 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 }
 
 // TestTieredRestartDoesNotExtendDeletedRunTTL restarts with a cold tombstone
-// on disk.  deletedRunIdemKey keeps its first expiry and does not get a new
-// 24h TTL, so Create(r1) fails before 24h and succeeds after.
+// on disk. The deleted key tombstone keeps its first expiry and does not get a
+// new 24h TTL, so Create(r1) fails before 24h and succeeds after.
 func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC))
@@ -3205,6 +3263,9 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3233,7 +3294,7 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	}
 
 	// Delete r1 at T=0, flush cold tombstone, and roll+reclaim WAL so only
-	// RecCheckpoint retains deletedRunIdemKey(r1) with original expiry T=24h.
+	// RecCheckpoint retains r1's tombstone with original expiry T=24h.
 	if err := eng1.Delete(ctx, r1); err != nil {
 		t.Fatalf("Delete(r1): %v", err)
 	}
@@ -3360,6 +3421,9 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 			WithColdStore(cfs, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3570,6 +3634,9 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3750,6 +3817,8 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 				WithClock(curPClk),
 				WithArenaBytes(16 << 20),
 				WithPoisonOnFree(true),
+				WithKeyTTL(24 * time.Hour),
+				WithClaimTTL(24 * time.Hour),
 				WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
 			}
@@ -3901,6 +3970,9 @@ func TestTieredHardCrash_IdleShardWALTimer(t *testing.T) {
 			WithWALDelay(delay),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3968,6 +4040,9 @@ func TestTieredHardCrash_SetWALDelayDropIdleShard(t *testing.T) {
 			WithWALDelay(delay),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -4115,6 +4190,9 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 					WithWALDelay(2*time.Millisecond),
 					WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+					WithKeyTTL(24*time.Hour),
+					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("seed=%d New/Recover: %v", seed, err)
@@ -4398,6 +4476,9 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -4533,6 +4614,8 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithShardID(3),
 			WithWALDelay(delay),
+			WithKeyTTL(24 * time.Hour),
+			WithClaimTTL(24 * time.Hour),
 			WithWALStore(walFS, wal.WithSegmentBytes(1<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 		}
@@ -4859,6 +4942,9 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 					WithPoisonOnFree(true),
 					WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+					WithKeyTTL(24*time.Hour),
+					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("New: %v", err)
@@ -5030,6 +5116,9 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New(maxRuns=%d): %v", maxRuns, err)
@@ -5183,6 +5272,9 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 					WithPoisonOnFree(true),
 					WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+					WithKeyTTL(24*time.Hour),
+					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("New: %v", err)
@@ -5314,6 +5406,9 @@ func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 		WithWALDelay(1*time.Millisecond),
 		WithBackgroundMaintenance(10*time.Millisecond),
 		WithWALKeepReplayBytes(0),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -5449,6 +5544,9 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 		WithWALDelay(0), // T_wal = 0: every mutation leads Fdatasync immediately
 		WithWALStore(slowWALFS, wal.WithSegmentBytes(256<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -5563,6 +5661,9 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 					WithWALDelay(delay),
 					WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+					WithKeyTTL(24*time.Hour),
+					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("New: %v", err)
@@ -5783,6 +5884,9 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 			WithAuxSpillAge(15*time.Minute),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -5973,6 +6077,9 @@ func TestTieredAuxSpillPreventsErrIdemFullAndClaimFullUnderChurn(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(1<<20)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -6080,6 +6187,9 @@ func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *tes
 			WithWALDelay(delay),
 			WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -6175,6 +6285,9 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -6282,6 +6395,9 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 			// Large segment size so ZERO WAL segments are reclaimed before crash.
 			WithWALStore(walFS, wal.WithSegmentBytes(128<<20)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -6416,6 +6532,9 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -6523,6 +6642,9 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 		WithPoisonOnFree(true),
 		WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -6618,6 +6740,9 @@ func TestTieredReclaimWALSpillsAuxInsteadOfWALCheckpoint(t *testing.T) {
 		WithWALStore(walFS, wal.WithSegmentBytes(4<<10)),
 		WithColdStore(coldFS),
 		WithWALDelay(0),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -6681,6 +6806,9 @@ func TestTieredReclaimWALSpillsAuxInsteadOfWALCheckpoint(t *testing.T) {
 		WithWALStore(walFS, wal.WithSegmentBytes(4<<10)),
 		WithColdStore(coldFS),
 		WithWALDelay(0),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen New: %v", err)
@@ -6724,6 +6852,8 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 		WithClaimTTL(2*time.Hour),
 		WithAuxSpillAge(30*time.Minute),
 		WithWALDelay(0),
+
+		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -6794,6 +6924,8 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 		WithClaimTTL(2*time.Hour),
 		WithAuxSpillAge(30*time.Minute),
 		WithWALDelay(0),
+
+		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen New: %v", err)
@@ -6840,6 +6972,8 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 					WithClock(pClk),
 					WithArenaBytes(16 << 20),
 					WithMaxRuns(1024),
+					WithKeyTTL(24 * time.Hour),
+					WithClaimTTL(24 * time.Hour),
 					WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 					WithWALDelay(0),
 				}
@@ -7045,6 +7179,8 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						WithClock(pClk),
 						WithArenaBytes(16 << 20),
 						WithMaxRuns(512),
+						WithKeyTTL(24 * time.Hour),
+						WithClaimTTL(24 * time.Hour),
 						WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 						WithWALDelay(0),
 					}
@@ -7282,6 +7418,9 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 			WithWALDelay(walDelay),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -7429,6 +7568,9 @@ func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
 			WithAuxSpillStore(spillFS),
 			WithAuxSpillAge(0), // make every live claim immediately spill-eligible!
 			WithWALDelay(0),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)

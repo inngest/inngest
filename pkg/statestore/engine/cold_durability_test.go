@@ -67,6 +67,8 @@ func (h *crashEnv) open() {
 		WithClock(h.pclk),
 		WithArenaBytes(64 << 20),
 		WithMaxRuns(16 << 10),
+		WithKeyTTL(24 * time.Hour),
+		WithClaimTTL(24 * time.Hour),
 		WithWALStore(h.walFS, wal.WithSegmentBytes(256<<10)),
 		WithColdStore(h.coldStore, cold.WithSyncIO(true)),
 	}

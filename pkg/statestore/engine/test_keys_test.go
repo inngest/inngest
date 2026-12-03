@@ -28,6 +28,7 @@ const (
 	auxDomainClaimExplicit byte = 0x03
 	auxDomainClaimImplicit byte = 0x04
 
+	auxDigestTagMask      byte = 0xFC
 	testDigestTagExplicit byte = 0x00
 	testDigestTagImplicit byte = 0x01
 	testDigestStackBuf    = 1 + 16 + 256

@@ -76,6 +76,9 @@ func benchmarkTieredCreateParallelWAL2ms(b *testing.B, walStripes int) {
 		WithWALDelay(2*time.Millisecond),
 		WithWALStripes(walStripes),
 		WithBackgroundMaintenance(50*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -170,6 +173,9 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 		WithWALDelay(2*time.Millisecond),
 		WithWALStripes(walStripes),
 		WithBackgroundMaintenance(50*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -268,6 +274,9 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
 		WithWALStripes(walStripes),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -407,6 +416,9 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -503,6 +515,9 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -601,6 +616,9 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -676,6 +694,9 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -765,6 +786,9 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -871,6 +895,9 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("setup New: %v", err)
@@ -943,6 +970,9 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 			WithWALStore(walFS),
 			WithColdStore(coldFS),
 			WithWALDelay(2*time.Millisecond),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		b.StopTimer()
 		if err != nil {
@@ -987,6 +1017,9 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 				WithWALStore(walFS, wal.WithSegmentBytes(32<<20)),
 				WithColdStore(coldFS, cold.WithDefragMaxBytesPerSec(64<<20)),
 				WithWALDelay(2*time.Millisecond),
+
+				WithKeyTTL(24*time.Hour),
+				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				b.Fatalf("New: %v", err)

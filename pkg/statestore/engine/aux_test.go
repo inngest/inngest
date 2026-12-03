@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/google/uuid"
@@ -41,7 +42,7 @@ func TestAuxLayoutAndAlignment(t *testing.T) {
 }
 
 func TestIdemStoreFIFOExpiryAndBoundedO1Sweep(t *testing.T) {
-	store := newIdemStore()
+	store := newIdemStore(24 * time.Hour)
 	defer func() { _ = store.Close() }()
 
 	rng := sim.NewRand(700)
@@ -128,7 +129,7 @@ func TestIdemStoreFIFOExpiryAndBoundedO1Sweep(t *testing.T) {
 }
 
 func TestIdemStoreEmptyKeyNamespaceAndAtomicTombstone(t *testing.T) {
-	store := newIdemStore()
+	store := newIdemStore(24 * time.Hour)
 	defer func() { _ = store.Close() }()
 
 	rng := sim.NewRand(701)
@@ -206,7 +207,7 @@ func TestIdemStoreEmptyKeyNamespaceAndAtomicTombstone(t *testing.T) {
 }
 
 func TestClaimStoreKeyScopingParityAndFIFOExpiry(t *testing.T) {
-	cs := newClaimStore()
+	cs := newClaimStore(24 * time.Hour)
 	defer func() { _ = cs.Close() }()
 
 	rng := sim.NewRand(702)
@@ -322,7 +323,6 @@ func TestAuxDigestDomainSeparation(t *testing.T) {
 	dClaimExpRaw := digestExplicitKey(auxDomainClaimExplicit, acct, rawOverlap)
 	dClaimExpStr := digestExplicitKey(auxDomainClaimExplicit, acct, runID.String())
 	dClaimImp := digestImplicitKey(auxDomainClaimImplicit, acct, fn, runID)
-	dDeletedRun := digestDeletedRunKey(domainDeletedRun, runID)
 
 	digests := map[[16]byte]string{
 		dIdemExpRaw:  "idem-explicit-raw",
@@ -331,10 +331,9 @@ func TestAuxDigestDomainSeparation(t *testing.T) {
 		dClaimExpRaw: "claim-explicit-raw",
 		dClaimExpStr: "claim-explicit-runstr",
 		dClaimImp:    "claim-implicit",
-		dDeletedRun:  "deleted-run",
 	}
-	if len(digests) != 7 {
-		t.Fatalf("expected 7 distinct domain-separated digests, got %d", len(digests))
+	if len(digests) != 6 {
+		t.Fatalf("expected 6 distinct domain-separated digests, got %d", len(digests))
 	}
 
 	// Verify >256B key fallback path produces distinct, deterministic digests.
@@ -350,11 +349,10 @@ func TestAuxDigestDomainSeparation(t *testing.T) {
 		t.Fatalf("distinct long keys produced identical digests")
 	}
 
-	// Verify zero Go heap allocations for typical (<= 256B) explicit, implicit, & deleted-run digests.
+	// Verify zero Go heap allocations for typical (<= 256B) explicit & implicit digests.
 	if allocs := testing.AllocsPerRun(100, func() {
 		_ = explicitIdemKey(acct, "typical-idempotency-key-12345")
 		_ = implicitIdemKey(acct, fn, runID)
-		_ = deletedRunIdemKey(runID)
 		_ = explicitClaimKey(acct, "typical-claim-key-12345")
 		_ = implicitClaimKey(acct, fn, runID)
 	}); allocs != 0 {
@@ -372,7 +370,7 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	// 1. idemStore MUST fail closed (ErrIdemFull) and NEVER evict unexpired entries.
 	// Size > auxMaxSweepPop (8) per stripe so expiry reclamation also proves
 	// uncapped sweepAllExpiredLocked reclaims every expired slot cleanly.
-	idem, err := newIdemStoreWithCap(numAuxStripes * 12)
+	idem, err := newIdemStoreWithCap(numAuxStripes*12, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newIdemStoreWithCap: %v", err)
 	}
@@ -476,7 +474,7 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	st.mu.Unlock()
 
 	// 2. claimStore MUST fail closed (ErrClaimFull) and NEVER evict unexpired claims.
-	cs, err := newClaimStoreWithCap(numAuxStripes * 12)
+	cs, err := newClaimStoreWithCap(numAuxStripes*12, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newClaimStoreWithCap: %v", err)
 	}
@@ -579,61 +577,19 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	cst.mu.Unlock()
 }
 
-func TestIdemStoreDeletedRunMarkerAndEnsureTombstone(t *testing.T) {
+func TestIdemStoreEnsureTombstone(t *testing.T) {
 	rng := sim.NewRand(709)
 	acct := rng.NewUUID()
-	fn := rng.NewUUID()
 	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
 	const baseMS int64 = 1_700_000_000_000
 
-	store, err := newIdemStoreWithCap(64 * 4)
+	store, err := newIdemStoreWithCap(64*4, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newIdemStoreWithCap: %v", err)
 	}
 	defer func() { _ = store.Close() }()
 
-	// 1. recordDeletedRun & isRunDeleted lifecycle, domain separation, idempotency, and 24h expiry.
-	deletedRun := rng.NewULID(uint64(baseMS))
-	otherRun := rng.NewULID(uint64(baseMS + 1000))
-
-	if store.isRunDeleted(deletedRun, baseMS) {
-		t.Fatalf("isRunDeleted returned true before recordDeletedRun")
-	}
-	if err := store.recordDeletedRun(deletedRun, baseMS); err != nil {
-		t.Fatalf("recordDeletedRun failed: %v", err)
-	}
-	if !store.isRunDeleted(deletedRun, baseMS) {
-		t.Fatalf("isRunDeleted returned false immediately after recordDeletedRun")
-	}
-	if store.isRunDeleted(otherRun, baseMS) {
-		t.Fatalf("isRunDeleted returned true for unrelated runID")
-	}
-	// Domain 0x05 must not collide with explicit lookup(runID.String()) or implicit empty-key namespace.
-	if got := store.lookup(acct, deletedRun.String(), baseMS); got != nil {
-		t.Fatalf("deleted-run marker collided with explicit lookup: %+v", got)
-	}
-	stImp, impKey := store.lockEmptyStripe(acct, fn, deletedRun)
-	if got := stImp.getActiveLocked(impKey, baseMS); got != nil {
-		stImp.mu.Unlock()
-		t.Fatalf("deleted-run marker collided with implicit empty-key namespace: %+v", got)
-	}
-	stImp.mu.Unlock()
-
-	// Calling recordDeletedRun again while unexpired is idempotent and preserves original 24h expiry.
-	if err := store.recordDeletedRun(deletedRun, baseMS+60_000); err != nil {
-		t.Fatalf("second recordDeletedRun failed: %v", err)
-	}
-	if !store.isRunDeleted(deletedRun, baseMS+ttlMS-1) {
-		t.Fatalf("isRunDeleted returned false just before 24h boundary")
-	}
-	if store.isRunDeleted(deletedRun, baseMS+ttlMS) {
-		t.Fatalf("isRunDeleted returned true at original 24h expiry boundary")
-	}
-	if store.Stats().LiveEntries != 0 {
-		t.Fatalf("expired deleted-run marker was not freed: LiveEntries=%d", store.Stats().LiveEntries)
-	}
-
-	// 2. ensureTombstoneKeyLocked: existing live key matching runID vs different runID vs migrated (missing) run.
+	// 1. ensureTombstoneKeyLocked: existing live key matching runID vs different runID vs migrated (missing) run.
 	liveRun := rng.NewULID(uint64(baseMS + 2000))
 	migratedRun := rng.NewULID(uint64(baseMS + 3000))
 	foreignRun := rng.NewULID(uint64(baseMS + 4000))
@@ -686,22 +642,12 @@ func TestIdemStoreDeletedRunMarkerAndEnsureTombstone(t *testing.T) {
 	}
 	stOther.mu.Unlock()
 
-	// 3. Full stripe fail-closed behavior for ensureTombstoneKeyLocked & recordDeletedRun.
-	small, err := newIdemStoreWithCap(64 * 4)
+	// 2. Full stripe fail-closed behavior for ensureTombstoneKeyLocked.
+	small, err := newIdemStoreWithCap(64*4, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newIdemStoreWithCap small: %v", err)
 	}
 	defer func() { _ = small.Close() }()
-
-	// Find a runID whose deletedRunIdemKey maps to stripe 0.
-	var stripe0Run ulid.ULID
-	for i := 0; ; i++ {
-		cand := rng.NewULID(uint64(baseMS + 50_000 + int64(i)))
-		if auxStripeIndex(deletedRunIdemKey(cand)) == 0 {
-			stripe0Run = cand
-			break
-		}
-	}
 
 	st0 := &small.stripes[0]
 	st0.mu.Lock()
@@ -735,34 +681,21 @@ func TestIdemStoreDeletedRunMarkerAndEnsureTombstone(t *testing.T) {
 	}
 	st0.mu.Unlock()
 
-	// recordDeletedRun targeting full stripe 0 MUST fail closed with ErrIdemFull without evicting any entry!
-	if err := small.recordDeletedRun(stripe0Run, baseMS+500); !errors.Is(err, ErrIdemFull) {
-		t.Fatalf("recordDeletedRun on full stripe = %v, want ErrIdemFull", err)
-	}
-	if small.isRunDeleted(stripe0Run, baseMS+500) {
-		t.Fatalf("rejected deleted-run marker unexpectedly marked deleted")
-	}
-	if stats := small.Stats(); stats.RejectedFull != 2 || stats.LiveEntries != int64(cap0) {
-		t.Fatalf("small stats after 2 full rejections = %+v, want LiveEntries=%d RejectedFull=2", stats, cap0)
+	if stats := small.Stats(); stats.RejectedFull != 1 || stats.LiveEntries != int64(cap0) {
+		t.Fatalf("small stats after full rejection = %+v, want LiveEntries=%d RejectedFull=1", stats, cap0)
 	}
 	st0.mu.Lock()
 	for i := 0; i < cap0; i++ {
 		if got := st0.getActiveLocked(filledKeys[i], baseMS+600); got == nil || got.runID != filledRuns[i] {
 			st0.mu.Unlock()
-			t.Fatalf("unexpired slot %d evicted by failed tombstone/deleted-run insert: %+v", i, got)
+			t.Fatalf("unexpired slot %d evicted by failed tombstone insert: %+v", i, got)
 		}
 	}
 	st0.mu.Unlock()
 
-	// Post-close safety for recordDeletedRun, isRunDeleted, and ensureTombstoneKeyLocked.
+	// Post-close safety for ensureTombstoneKeyLocked.
 	if err := small.Close(); err != nil {
 		t.Fatalf("small.Close: %v", err)
-	}
-	if err := small.recordDeletedRun(stripe0Run, baseMS+700); !errors.Is(err, ErrArenaClosed) {
-		t.Fatalf("post-close recordDeletedRun = %v, want ErrArenaClosed", err)
-	}
-	if small.isRunDeleted(stripe0Run, baseMS+700) {
-		t.Fatalf("post-close isRunDeleted = true, want false")
 	}
 	st0.mu.Lock()
 	if err := small.ensureTombstoneKeyLocked(st0, missingMigKey, migratedRun, baseMS+700); !errors.Is(err, ErrArenaClosed) {
@@ -779,7 +712,7 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
 
 	// Use a small store so bucketMask is small and finding colliding bucket keys is instant.
-	idem, err := newIdemStoreWithCap(64 * 4)
+	idem, err := newIdemStoreWithCap(64*4, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newIdemStoreWithCap: %v", err)
 	}
@@ -859,7 +792,7 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 	st.mu.Unlock()
 
 	// Same collision-chain unlinking verification on claimStore.
-	cs, err := newClaimStoreWithCap(64 * 4)
+	cs, err := newClaimStoreWithCap(64*4, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newClaimStoreWithCap: %v", err)
 	}
@@ -899,9 +832,9 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 }
 
 func TestAuxConcurrentRaceStress(t *testing.T) {
-	idem := newIdemStore()
+	idem := newIdemStore(24 * time.Hour)
 	defer func() { _ = idem.Close() }()
-	claims := newClaimStore()
+	claims := newClaimStore(24 * time.Hour)
 	defer func() { _ = claims.Close() }()
 
 	ctx := context.Background()
@@ -927,8 +860,6 @@ func TestAuxConcurrentRaceStress(t *testing.T) {
 				_, _ = st.tryPutLocked(ik, runID, false, nowMS)
 				_ = idem.ensureTombstoneKeyLocked(st, ik, runID, nowMS+10)
 				st.mu.Unlock()
-				_ = idem.recordDeletedRun(runID, nowMS+15)
-				_ = idem.isRunDeleted(runID, nowMS+16)
 				_ = idem.lookup(acct, key, nowMS+20)
 				_ = idem.Stats()
 
@@ -955,11 +886,11 @@ func TestAuxConcurrentRaceStress(t *testing.T) {
 }
 
 func TestAuxConcurrentCloseSafety(t *testing.T) {
-	idem, err := newIdemStoreWithCap(4096)
+	idem, err := newIdemStoreWithCap(4096, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newIdemStoreWithCap: %v", err)
 	}
-	claims, err := newClaimStoreWithCap(4096)
+	claims, err := newClaimStoreWithCap(4096, 24*time.Hour)
 	if err != nil {
 		_ = idem.Close()
 		t.Fatalf("newClaimStoreWithCap: %v", err)
@@ -1058,13 +989,13 @@ func TestAuxConcurrentCloseSafety(t *testing.T) {
 func TestAuxOffHeapGCProof(t *testing.T) {
 	const numEntries = 50_000
 
-	idem, err := newIdemStoreWithCap(65_536)
+	idem, err := newIdemStoreWithCap(65_536, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newIdemStoreWithCap: %v", err)
 	}
 	defer func() { _ = idem.Close() }()
 
-	claims, err := newClaimStoreWithCap(65_536)
+	claims, err := newClaimStoreWithCap(65_536, 24*time.Hour)
 	if err != nil {
 		t.Fatalf("newClaimStoreWithCap: %v", err)
 	}
@@ -1161,14 +1092,14 @@ func TestAuxPreFaultAndSmallCapacity(t *testing.T) {
 		t.Fatalf("numAuxStripes = %d, want 1024", numAuxStripes)
 	}
 
-	idem, err := newIdemStoreWithCap(64)
+	idem, err := newIdemStoreWithCap(64, 24*time.Hour)
 	if err != nil {
-		t.Fatalf("newIdemStoreWithCap(64): %v", err)
+		t.Fatalf("newIdemStoreWithCap(64, 24*time.Hour): %v", err)
 	}
-	claims, err := newClaimStoreWithCap(64)
+	claims, err := newClaimStoreWithCap(64, 24*time.Hour)
 	if err != nil {
 		_ = idem.Close()
-		t.Fatalf("newClaimStoreWithCap(64): %v", err)
+		t.Fatalf("newClaimStoreWithCap(64, 24*time.Hour): %v", err)
 	}
 
 	if len(idem.stripes) != 1024 || len(idem.stripes[0].slots) < 1 {

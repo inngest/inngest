@@ -71,6 +71,9 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 		WithAuxSpillStore(auxFS),
 		WithFlushAge(10*time.Second),
 		WithAuxSpillAge(10*time.Second),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -219,6 +222,9 @@ func TestSpillAux_CommitTrackingSkipsUncommittedEntries(t *testing.T) {
 		WithAuxSpillStore(auxFS),
 		WithAuxSpillAge(10*time.Second),
 		WithReplicationHook(hook),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -337,6 +343,9 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -443,6 +452,9 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 		WithAuxSpillStore(auxFS),
 		WithAuxSpillAge(time.Second),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -491,6 +503,9 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 		WithAuxSpillStore(auxFS),
 		WithAuxSpillAge(time.Second),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
@@ -528,6 +543,9 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 		WithWALStore(walFS2, wal.WithPerShardLSN(true)),
 		WithAuxSpillStore(auxFS2),
 		WithAuxSpillAge(time.Second),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New eng3: %v", err)
@@ -567,6 +585,8 @@ func TestCommitSpilledClaimsRenewDoesNotEmitSpuriousReleaseOverride(t *testing.T
 		WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		WithAuxSpillStore(auxFS),
 		WithClaimTTL(10*time.Minute),
+
+		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -662,6 +682,9 @@ func TestFlushDirtyForSnapshotRecordsTombstoneLSNForRebuildGuard(t *testing.T) {
 		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -713,6 +736,8 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 		WithAuxSpillStore(auxFS),
 		WithAuxSpillAge(time.Second),
 		WithClaimTTL(time.Hour),
+
+		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New eng1: %v", err)
@@ -772,6 +797,9 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 			WithAuxSpillStore(auxFS),
 			WithCommitTracking(true),
 			WithStartFenced(true),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("boot %d New: %v", boot, err)
@@ -846,6 +874,8 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		WithClaimTTL(2*time.Hour),
 		WithCommitTracking(true),
 		WithReplicationHook(hook),
+
+		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New eng1: %v", err)
@@ -971,6 +1001,8 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 			WithAuxSpillAge(10*time.Second),
 			WithClaimTTL(2*time.Hour),
 			WithCommitTracking(true),
+
+			WithKeyTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("boot %d New: %v", boot, err)

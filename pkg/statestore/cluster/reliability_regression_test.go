@@ -369,6 +369,9 @@ func TestControllerDefaultWiringAndLeaseDrainProtection(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -864,6 +867,8 @@ func TestNodeOptionsAndRemoteCoordinatorNonVoter(t *testing.T) {
 			cluster.WithClock(clk),
 			cluster.WithCoordinator(coord),
 			cluster.WithTransport(mt.Client(addr)),
+			cluster.WithKeyTTL(24*time.Hour),
+			cluster.WithClaimTTL(24*time.Hour),
 			cluster.WithEngineOptions(engine.WithMaxRuns(128)),
 		)
 		require.NoError(t, err)
@@ -908,6 +913,8 @@ func TestNodeOptionsAndRemoteCoordinatorNonVoter(t *testing.T) {
 		cluster.WithClock(clk),
 		cluster.WithCoordinator(rc),
 		cluster.WithTransport(mt.Client("nv4:9000")),
+		cluster.WithKeyTTL(24*time.Hour),
+		cluster.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = nv4.Close() }()
@@ -954,6 +961,8 @@ func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
 		cluster.WithClock(clk),
 		cluster.WithCoordinator(coord),
 		cluster.WithTransport(mt.Client("n1:9000")),
+		cluster.WithKeyTTL(24*time.Hour),
+		cluster.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -1021,6 +1030,8 @@ func TestIdemStoreFailClosedAndClientNonIdempotentNoRetry(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = idem.Close() }()
@@ -1463,6 +1474,8 @@ func TestIdemSnapPreservesCommittedKeyDuringUncommittedOverwrite(t *testing.T) {
 		Clock:    clk,
 		WALCoord: walCoord,
 		SnapFS:   snapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	store.EnableCommitTracking(true)
@@ -1519,6 +1532,8 @@ func TestIdemSnapPreservesCommittedKeyDuringUncommittedOverwrite(t *testing.T) {
 		Clock:    clk,
 		WALCoord: walCoord2,
 		SnapFS:   snapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = store2.Close() }()
@@ -1821,6 +1836,9 @@ func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(2<<20),
 		engine.WithSharedWAL(wc),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()
@@ -1917,6 +1935,9 @@ func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
 		engine.WithClock(clk),
 		engine.WithShardID(1),
 		engine.WithArenaBytes(1<<20),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()
@@ -2042,6 +2063,8 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
@@ -2106,6 +2129,8 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 		Clock:    clk,
 		WALCoord: wc2,
 		SnapFS:   sim.NewSimFS(sim.NewRand(9904)),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = store2.Close() }()
@@ -2127,6 +2152,8 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc3,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	store3.Unfence(1)
@@ -2153,6 +2180,8 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc3Reopen,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = store3Reopen.Close() }()
@@ -2285,6 +2314,9 @@ func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(2<<20),
 		engine.WithSharedWAL(wc),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()

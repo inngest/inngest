@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"time"
+
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
@@ -100,6 +102,22 @@ func WithCoordinator(coord Coordinator) NodeOption {
 func WithTransport(tr RPCTransport) NodeOption {
 	return func(c *NodeConfig) {
 		c.Transport = tr
+	}
+}
+
+// WithKeyTTL configures the retention TTL for idempotency keys and tombstones
+// on every mounted run and idempotency shard.
+func WithKeyTTL(d time.Duration) NodeOption {
+	return func(c *NodeConfig) {
+		c.KeyTTL = d
+	}
+}
+
+// WithClaimTTL configures the retention TTL for fencing leases on every mounted
+// run shard.
+func WithClaimTTL(d time.Duration) NodeOption {
+	return func(c *NodeConfig) {
+		c.ClaimTTL = d
 	}
 }
 

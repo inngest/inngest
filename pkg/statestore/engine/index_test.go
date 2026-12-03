@@ -140,6 +140,9 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 			deferredGen = gen
 			deferredRelease = release
 		}),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)

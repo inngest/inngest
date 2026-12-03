@@ -183,6 +183,7 @@ func (h *oracleEngineHarness) open(t *testing.T, walFS, coldFS, auxFS *sim.SimFS
 		WithColdStore(newFaultFS(coldFS, "cold", plan), cold.WithSyncIO(true)),
 		WithAuxSpillStore(newFaultFS(auxFS, "aux", plan)),
 		WithAuxSpillAge(h.spillAge),
+		WithKeyTTL(24 * time.Hour),
 		WithClaimTTL(2 * time.Hour),
 		WithCommitTracking(true),
 		WithStartFenced(true),

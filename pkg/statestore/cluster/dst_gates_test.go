@@ -204,14 +204,14 @@ type gateCluster struct {
 	disks           map[string]*gateNodeDisk
 	nodes           map[string]*cluster.Node
 	remoteCoords    map[string]*cluster.RemoteCoordinator
-	nodeOrder    []string
-	nodeSpecs    map[string]gateNodeSpec
-	nodePart     map[string]*atomic.Bool
-	nodeCancels  map[string]context.CancelFunc
-	client       *cluster.Client
-	svc          *statestore.Service
-	ctx          context.Context
-	cancel       context.CancelFunc
+	nodeOrder       []string
+	nodeSpecs       map[string]gateNodeSpec
+	nodePart        map[string]*atomic.Bool
+	nodeCancels     map[string]context.CancelFunc
+	client          *cluster.Client
+	svc             *statestore.Service
+	ctx             context.Context
+	cancel          context.CancelFunc
 	// replClockMu prevents discrete SimClock jumps from straddling synchronous
 	// MsgReplBatch ApplyReplicated calls when walDelay == 0, avoiding synthetic
 	// multi-hundred-millisecond apply latency samples in tests.
@@ -411,6 +411,9 @@ func (gc *gateCluster) startCoordinatorLeaderNode(addr string) {
 		Controller:     gc.ctrl,
 		Transport:      gc.mt.Client(addr),
 		ReportInterval: gc.opts.reportInterval,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		gc.t.Fatalf("NewNode(coord-leader): %v", err)
@@ -489,6 +492,9 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		ReportInterval:  gc.opts.reportInterval,
 		EngineOpts:      gc.opts.engineOpts,
 		TraceSink:       gc.opts.traceSink,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		return err
@@ -1439,6 +1445,9 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				engine.WithColdStore(coldFS),
 				engine.WithAuxSpillStore(auxFS),
 				engine.WithReclaimHookWithLSN(reclaimer.Hook),
+
+				engine.WithKeyTTL(24*time.Hour),
+				engine.WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				_ = walCoord.Close()

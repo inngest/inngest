@@ -72,6 +72,8 @@ func idemPrimaryRecords(t *testing.T, clk *sim.SimClock, claims []idemTestClaim,
 		ShardID:  idemTestShard,
 		Clock:    clk,
 		WALCoord: coord,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = p.Close() }()
@@ -92,7 +94,7 @@ func idemPrimaryRecords(t *testing.T, clk *sim.SimClock, claims []idemTestClaim,
 		if !ok {
 			continue
 		}
-		require.NoError(t, p.Tombstone(ctx, "acct", c.key, clk.NowMS()+ttl.Milliseconds()))
+		require.NoError(t, p.TombstoneWithRunID(ctx, "acct", c.key, c.run, clk.NowMS()+ttl.Milliseconds()))
 	}
 	return recs
 }
@@ -110,6 +112,8 @@ func openIdemFollower(t *testing.T, clk *sim.SimClock, walFS *sim.SimFS, snapFS 
 		SnapFS:         snapFS,
 		CommitTracking: true,
 		StartFenced:    true,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	return s, coord
@@ -357,6 +361,8 @@ func TestIdemSnapshotBytesAreSorted(t *testing.T) {
 		Clock:    clk,
 		WALCoord: coord,
 		SnapFS:   snapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = s.Close() }()

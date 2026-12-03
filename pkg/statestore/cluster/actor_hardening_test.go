@@ -40,6 +40,9 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -55,6 +58,9 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n2:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n2.Close() }()
@@ -345,6 +351,9 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		require.NoError(t, err)
 		rep, err := cluster.NewReplica(cluster.ReplicaConfig{
@@ -586,6 +595,9 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 		engine.WithReclaimHookWithLSN(recF.Hook),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	repF, err := cluster.NewReplica(cluster.ReplicaConfig{

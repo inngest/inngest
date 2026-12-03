@@ -27,6 +27,9 @@ func TestFinishedPromotionReleasesOpCancel(t *testing.T) {
 		engine.WithSharedWAL(walCoord),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()

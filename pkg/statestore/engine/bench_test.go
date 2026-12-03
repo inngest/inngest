@@ -51,6 +51,9 @@ func TestOffHeapGCProof(t *testing.T) {
 			WithClock(clock),
 			WithArenaBytes(192<<20),
 			WithMaxRuns(16384),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -146,6 +149,9 @@ func TestOffHeapGCProof(t *testing.T) {
 			WithMaxIdemEntries(131072),
 			WithMaxClaimEntries(131072),
 			WithTombstoneTTL(time.Second),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -252,6 +258,9 @@ func makeBenchEngine(b *testing.B) (*Engine, *sim.SimClock, *sim.Rand) {
 		WithArenaBytes(128<<20),
 		WithMaxRuns(131072),
 		WithPreFault(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -529,6 +538,9 @@ func makeParallelBenchEngine(b *testing.B) (*Engine, *atomicBenchClock) {
 		WithMaxRuns(262144),
 		WithTombstoneTTL(time.Second),
 		WithPreFault(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)

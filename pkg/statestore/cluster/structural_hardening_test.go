@@ -63,6 +63,9 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 			Clock:           clk,
 			Coordinator:     coord,
 			Transport:       mt.Client(sp.Addr),
+
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 24 * time.Hour,
 		})
 		require.NoError(t, err)
 		defer func() { _ = n.Close() }()
@@ -486,6 +489,9 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 		Coordinator:    coord,
 		Controller:     ctrl,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -519,6 +525,9 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 		Coordinator:    rc2,
 		Transport:      mt.Client("n2:9000"),
 		AckTimeout:     100 * time.Millisecond,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n2.Close() }()
@@ -685,6 +694,9 @@ func TestRefusedPromotionDoesNotCauseSendReportStorm(t *testing.T) {
 		Coordinator:    cc,
 		Transport:      mt.Client("n1:9000"),
 		ReportInterval: 300 * time.Millisecond,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -817,6 +829,9 @@ func TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError(t *testing.T) {
 		ShardFSFactory: d1.shardFactory(),
 		Clock:          clk,
 		Coordinator:    coord,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -904,6 +919,9 @@ func TestClientCreateNearMaxSmallFrameRoutesToBulkLane(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()

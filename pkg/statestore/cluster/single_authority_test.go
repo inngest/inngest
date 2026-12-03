@@ -360,6 +360,9 @@ func TestMoveShardRoutesShrinkThroughLivePrimary(t *testing.T) {
 			Clock:          clk,
 			Coordinator:    coordLeader,
 			Transport:      mt.Client(sp.Addr),
+
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 24 * time.Hour,
 		})
 		require.NoError(t, err)
 		defer func() { _ = node.Close() }()

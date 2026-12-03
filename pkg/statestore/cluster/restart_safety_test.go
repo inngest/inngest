@@ -54,6 +54,9 @@ func primaryRunRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 			recs = append(recs, rec)
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = prim.Close() }()
@@ -85,6 +88,9 @@ func openFollowerEngine(t *testing.T, clk *sim.SimClock, walFS, coldFS *sim.SimF
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	return eng

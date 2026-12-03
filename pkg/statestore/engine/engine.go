@@ -46,21 +46,6 @@ const (
 	// finalization-claim entries become eligible for SpillAux to NVMe.
 	DefaultAuxSpillAge = 1 * time.Hour
 
-	// DefaultKeyTTL is the default retention TTL for local TTL keys (24 hours;
-	// configurable via WithKeyTTL).
-	DefaultKeyTTL = defaultKeyTTL
-
-	// DefaultDeletedRecordTTL is the default retention TTL for deleted-record
-	// markers (defaults to KeyTTL; configurable via WithDeletedRecordTTL).
-	DefaultDeletedRecordTTL = defaultKeyTTL
-
-	// DefaultLeaseTTL is the default retention TTL for fencing leases (24 hours;
-	// configurable via WithLeaseTTL or WithClaimTTL).
-	DefaultLeaseTTL = defaultKeyTTL
-
-	// DefaultClaimTTL is an alias for DefaultLeaseTTL.
-	DefaultClaimTTL = defaultKeyTTL
-
 	// DefaultWALCheckpointBudget is the default total WAL byte budget above
 	// which FlushForWALBudget flushes hot runs pinning old WAL segments.
 	DefaultWALCheckpointBudget int64 = 128 << 20
@@ -95,7 +80,6 @@ type engineConfig struct {
 	auxSpillFS          sys.FileStore
 	auxSpillAge         time.Duration
 	keyTTL              time.Duration
-	deletedRecordTTL    time.Duration
 	claimTTL            time.Duration
 	walDelay            time.Duration
 	walDelaySet         bool
@@ -349,37 +333,19 @@ func WithAuxSpillAge(d time.Duration) Option {
 	}
 }
 
-// WithKeyTTL configures the retention TTL for local TTL keys and tombstones
-// (default 24h when <= 0).
+// WithKeyTTL configures the retention TTL for local TTL keys and tombstones.
+// Required; must be > 0.
 func WithKeyTTL(d time.Duration) Option {
 	return func(c *engineConfig) {
-		if d > 0 {
-			c.keyTTL = d
-		}
+		c.keyTTL = d
 	}
 }
 
-// WithDeletedRecordTTL configures the retention TTL for deleted-record markers
-// (defaults to KeyTTL when <= 0).
-func WithDeletedRecordTTL(d time.Duration) Option {
-	return func(c *engineConfig) {
-		if d > 0 {
-			c.deletedRecordTTL = d
-		}
-	}
-}
-
-// WithLeaseTTL configures the retention TTL for fencing leases (default 24h).
-func WithLeaseTTL(d time.Duration) Option {
-	return WithClaimTTL(d)
-}
-
-// WithClaimTTL configures the retention TTL for fencing leases (default 24h).
+// WithClaimTTL configures the retention TTL for fencing leases.
+// Required; must be > 0.
 func WithClaimTTL(d time.Duration) Option {
 	return func(c *engineConfig) {
-		if d > 0 {
-			c.claimTTL = d
-		}
+		c.claimTTL = d
 	}
 }
 
@@ -440,7 +406,6 @@ type Engine struct {
 	auxSpillMu          sync.Mutex
 	lastMaintAuxSpillMS atomic.Int64
 	keyTTL              time.Duration
-	deletedRecordTTL    time.Duration
 	claimTTL            time.Duration
 	flushAgeSec         uint32
 	highWaterMark       float64
@@ -654,8 +619,6 @@ func New(opts ...Option) (*Engine, error) {
 		flushAgeSec:         uint32(DefaultFlushAge / time.Second),
 		highWaterMark:       DefaultHighWaterMark,
 		auxSpillAge:         DefaultAuxSpillAge,
-		keyTTL:              DefaultKeyTTL,
-		claimTTL:            DefaultLeaseTTL,
 		walCheckpointBudget: DefaultWALCheckpointBudget,
 	}
 	for _, opt := range opts {
@@ -663,14 +626,11 @@ func New(opts ...Option) (*Engine, error) {
 			opt(&cfg)
 		}
 	}
-	if cfg.keyTTL <= 0 {
-		cfg.keyTTL = DefaultKeyTTL
+	if cfg.keyTTL <= 0 || cfg.keyTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("engine: KeyTTL must be > 0 (got %v): %w", cfg.keyTTL, statestore.ErrInvalidArg)
 	}
-	if cfg.deletedRecordTTL <= 0 {
-		cfg.deletedRecordTTL = cfg.keyTTL
-	}
-	if cfg.claimTTL <= 0 {
-		cfg.claimTTL = DefaultLeaseTTL
+	if cfg.claimTTL <= 0 || cfg.claimTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("engine: ClaimTTL must be > 0 (got %v): %w", cfg.claimTTL, statestore.ErrInvalidArg)
 	}
 	if cfg.clock == nil {
 		cfg.clock = sys.NewRealClock()
@@ -822,7 +782,7 @@ func New(opts ...Option) (*Engine, error) {
 	if idemCap == 0 {
 		idemCap = defaultAuxCapForMaxRuns(cfg.maxRuns)
 	}
-	idem, err := newIdemStoreWithCap(idemCap)
+	idem, err := newIdemStoreWithCap(idemCap, cfg.keyTTL)
 	if err != nil {
 		_ = idx.Close()
 		_ = alloc.Close()
@@ -834,7 +794,7 @@ func New(opts ...Option) (*Engine, error) {
 	if claimCap == 0 {
 		claimCap = defaultAuxCapForMaxRuns(cfg.maxRuns)
 	}
-	claims, err := newClaimStoreWithCap(claimCap)
+	claims, err := newClaimStoreWithCap(claimCap, cfg.claimTTL)
 	if err != nil {
 		_ = idem.Close()
 		_ = idx.Close()
@@ -852,9 +812,6 @@ func New(opts ...Option) (*Engine, error) {
 	if auxSpill != nil {
 		claims.advanceNextToken(auxSpill.MaxClaimToken())
 	}
-	idem.keyTTLMS = cfg.keyTTL.Milliseconds()
-	idem.deletedRecordTTLMS = cfg.deletedRecordTTL.Milliseconds()
-	claims.claimTTLMS = cfg.claimTTL.Milliseconds()
 
 	e := &Engine{
 		clock:                  cfg.clock,
@@ -880,7 +837,6 @@ func New(opts ...Option) (*Engine, error) {
 		auxSpill:               auxSpill,
 		auxSpillAge:            cfg.auxSpillAge,
 		keyTTL:                 cfg.keyTTL,
-		deletedRecordTTL:       cfg.deletedRecordTTL,
 		claimTTL:               cfg.claimTTL,
 		flushAgeSec:            cfg.flushAgeSec,
 		highWaterMark:          cfg.highWaterMark,
@@ -2598,7 +2554,6 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		// with the same expiries instead of deciding again against another table.
 		var tombStack [8]walDeleteTomb
 		tombs := tombStack[:0]
-		localOwnedByOther := false
 		prevTombAdded := false
 		if rc == nil {
 			if e.auxSpill != nil && e.auxSpill.IdemGen() != spillGen {
@@ -2645,8 +2600,6 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 							Key:         ik,
 							ExpiresAtMS: hotIK.expiresAtMS,
 						})
-					} else {
-						localOwnedByOther = true
 					}
 				case isSpilledOwned:
 					tombs = append(tombs, walDeleteTomb{
@@ -2658,8 +2611,6 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 						Key:         ik,
 						ExpiresAtMS: nowMS + e.keyTTL.Milliseconds(),
 					})
-				case isSpilledOther:
-					localOwnedByOther = true
 				}
 			}
 
@@ -2755,7 +2706,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		}
 
 		deletedGlobalKey = statestore.GlobalKeyRef{}
-		if curInfo.globalKey != nil && !localOwnedByOther {
+		if curInfo.globalKey != nil {
 			deletedGlobalKey = *curInfo.globalKey
 		}
 		deletedPrevGlobalKeys = nil
@@ -6858,7 +6809,7 @@ func (e *Engine) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.Inb
 // --- Fencing Leases ---
 
 // AcquireLease acquires a token-fenced lease for key with the engine's
-// configured LeaseTTL. Fail-closed: returns ErrClaimFull rather than evicting
+// configured ClaimTTL. Fail-closed: returns ErrClaimFull rather than evicting
 // live unexpired leases (spilling oldest 50% of the target stripe to NVMe
 // auxSpillStore on-demand when auxSpill is configured).
 func (e *Engine) AcquireLease(ctx context.Context, key statestore.Key128) (statestore.Lease, error) {

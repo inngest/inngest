@@ -1314,6 +1314,9 @@ func (e *Engine) applyWALRecord(
 		}
 		runID := dec.State.Metadata.ID.RunID
 		expiresAtMS := dec.IdemExpiresAtMS
+		if expiresAtMS <= 0 {
+			expiresAtMS = dec.NowMS + e.keyTTL.Milliseconds()
+		}
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[runID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -2503,7 +2506,7 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	if idemCap == 0 {
 		idemCap = defaultAuxCapForMaxRuns(e.initCfg.maxRuns)
 	}
-	idem, err := newIdemStoreWithCap(idemCap)
+	idem, err := newIdemStoreWithCap(idemCap, e.keyTTL)
 	if err != nil {
 		_ = idx.Close()
 		_ = alloc.Close()
@@ -2513,7 +2516,7 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	if claimCap == 0 {
 		claimCap = defaultAuxCapForMaxRuns(e.initCfg.maxRuns)
 	}
-	claims, err := newClaimStoreWithCap(claimCap)
+	claims, err := newClaimStoreWithCap(claimCap, e.claimTTL)
 	if err != nil {
 		_ = idem.Close()
 		_ = idx.Close()
@@ -2525,9 +2528,6 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 		idem.PreFault()
 		claims.PreFault()
 	}
-	idem.keyTTLMS = e.keyTTL.Milliseconds()
-	idem.deletedRecordTTLMS = e.deletedRecordTTL.Milliseconds()
-	claims.claimTTLMS = e.claimTTL.Milliseconds()
 	if e.claims != nil {
 		claims.advanceNextToken(e.claims.nextToken.Load())
 	}

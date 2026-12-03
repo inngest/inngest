@@ -31,6 +31,8 @@ func TestIdemStoreDeferredApplyAndWALOnlyTruncation(t *testing.T) {
 		ShardID:  30,
 		Clock:    clk,
 		WALCoord: p1Coord,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = p1.Close() }()
@@ -72,6 +74,8 @@ func TestIdemStoreDeferredApplyAndWALOnlyTruncation(t *testing.T) {
 		Clock:    clk,
 		WALCoord: folCoord,
 		SnapFS:   folSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = fol.Close() }()
@@ -98,6 +102,8 @@ func TestIdemStoreDeferredApplyAndWALOnlyTruncation(t *testing.T) {
 		ShardID: 30,
 		Clock:   clk,
 		SnapFS:  folSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = snapCheckStore.Close() }()
@@ -131,6 +137,8 @@ func TestIdemStoreDeferredApplyAndWALOnlyTruncation(t *testing.T) {
 		ShardID:  30,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(p2WAL, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = p2.Close() }()
@@ -536,6 +544,9 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		engine.WithAuxSpillStore(savedAuxFS),
 		engine.WithSharedWAL(wcRestart),
 		engine.WithReclaimHookWithLSN(recRestart.Hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	repRestart, err := cluster.NewReplica(cluster.ReplicaConfig{

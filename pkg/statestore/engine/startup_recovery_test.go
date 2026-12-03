@@ -201,7 +201,7 @@ func TestSecondEngineOnDataDirFailsAtNew(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-			opts := append(tc.opts(t), WithClock(clock), WithArenaBytes(16<<20))
+			opts := append(tc.opts(t), WithClock(clock), WithArenaBytes(16<<20), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 			h := newCrashEnv(t, 7304)
 
 			first, err := New(opts...)
@@ -881,6 +881,8 @@ func TestColdRecoveryBackwardClockStepPreservesAllIdems(t *testing.T) {
 			WithArenaBytes(64 << 20),
 			WithMaxRuns(16 << 10),
 			WithAuxSpillAge(10 * time.Second),
+			WithKeyTTL(24 * time.Hour),
+			WithClaimTTL(24 * time.Hour),
 			WithWALStore(h.walFS, wal.WithSegmentBytes(256<<10)),
 			WithColdStore(h.coldStore, cold.WithSyncIO(true)),
 		}

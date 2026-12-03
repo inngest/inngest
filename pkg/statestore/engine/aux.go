@@ -10,7 +10,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
@@ -46,36 +45,7 @@ const (
 	// (~25 MiB virtual anonymous mmap, demand-paged so untouched pages use 0 RSS).
 	defaultAuxMaxEntries = 1 << 18 // 262,144
 	maxAuxEntries        = 1 << 28 // ~268M upper bound against int overflow
-
-	// defaultKeyTTL is the default retention TTL for local TTL keys, deleted
-	// record markers, and leases when not configured explicitly.
-	defaultKeyTTL = 24 * time.Hour
-
-	// Domain separation tag for storage-internal deleted-record markers.
-	// Output tag 0x02 in digest[0] (bits 0..1) is disjoint from caller-derived
-	// explicit (0x00) and implicit (0x01) key domains.
-	domainDeletedRun       byte = 0x05
-	auxDigestTagMask       byte = 0xFC
-	auxDigestTagDeletedRun byte = 0x02
 )
-
-// digestDeletedRunKey computes a deterministic, fast 128-bit digest for a
-// deleted-record tombstone marker using 2-pass xxhash.Sum64 over
-// (domain || runID[16]) with 2-bit domain tag 0x02 in digest[0].
-// Always zero heap allocations.
-func digestDeletedRunKey(domain byte, runID ulid.ULID) [16]byte {
-	var buf [1 + 16]byte
-	buf[0] = domain
-	copy(buf[1:17], runID[:])
-	h1 := xxhash.Sum64(buf[:])
-	buf[0] = domain ^ 0x80
-	h2 := xxhash.Sum64(buf[:])
-	var out [16]byte
-	binary.LittleEndian.PutUint64(out[0:8], h1)
-	binary.LittleEndian.PutUint64(out[8:16], h2)
-	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagDeletedRun
-	return out
-}
 
 func auxStripeIndex(digest [16]byte) int {
 	h := binary.LittleEndian.Uint64(digest[8:16])
@@ -148,12 +118,8 @@ func auxStripeLayout(maxEntries int) (slotsPerStripe int, bucketsPerStripe int, 
 // --- Off-heap Idempotency Store ---
 
 // idemKey is an opaque 128-bit digest uniquely identifying a caller-derived
-// local TTL key or an internal deleted-record marker (domain 0x05: runID).
+// local TTL key.
 type idemKey [16]byte
-
-func deletedRunIdemKey(runID ulid.ULID) idemKey {
-	return idemKey(digestDeletedRunKey(domainDeletedRun, runID))
-}
 
 // idemEntry is a 64-byte (single cache line), pointer-free off-heap slot stored
 // inside idemStore's contiguous anonymous mmap region.
@@ -194,19 +160,18 @@ var _ [0]byte = [unsafe.Sizeof(idemStripe{}) % 64]byte{}
 // idemStore is an off-heap mmap-backed fixed-slot hash table partitioned across
 // 1024 cache-line-padded lock stripes with zero Go heap pointers per entry.
 type idemStore struct {
-	closeMu            sync.Mutex
-	mmapRegion         []byte
-	stripes            [numAuxStripes]idemStripe
-	capacity           int
-	keyTTLMS           int64
-	deletedRecordTTLMS int64
-	rejectedFull       atomic.Uint64
-	closed             atomic.Bool
+	closeMu      sync.Mutex
+	mmapRegion   []byte
+	stripes      [numAuxStripes]idemStripe
+	capacity     int
+	keyTTLMS     int64
+	rejectedFull atomic.Uint64
+	closed       atomic.Bool
 }
 
 // newIdemStore allocates an off-heap idemStore with defaultAuxMaxEntries capacity.
-func newIdemStore() *idemStore {
-	s, err := newIdemStoreWithCap(defaultAuxMaxEntries)
+func newIdemStore(keyTTL time.Duration) *idemStore {
+	s, err := newIdemStoreWithCap(defaultAuxMaxEntries, keyTTL)
 	if err != nil {
 		panic(err)
 	}
@@ -216,7 +181,10 @@ func newIdemStore() *idemStore {
 // newIdemStoreWithCap allocates an off-heap idemStore sized for at least
 // maxEntries entries (with 5-sigma per-stripe headroom) backed by a single
 // contiguous anonymous mmap region.
-func newIdemStoreWithCap(maxEntries int) (*idemStore, error) {
+func newIdemStoreWithCap(maxEntries int, keyTTL time.Duration) (*idemStore, error) {
+	if keyTTL <= 0 || keyTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("engine: invalid idem store keyTTL %v: %w", keyTTL, statestore.ErrInvalidArg)
+	}
 	slotsPerStripe, bucketsPerStripe, slotsBytes, totalBytes, err := auxStripeLayout(maxEntries)
 	if err != nil {
 		return nil, err
@@ -233,10 +201,9 @@ func newIdemStoreWithCap(maxEntries int) (*idemStore, error) {
 	allBuckets := unsafe.Slice((*uint32)(unsafe.Pointer(&region[slotsBytes])), totalBuckets)
 
 	s := &idemStore{
-		mmapRegion:         region,
-		capacity:           totalSlots,
-		keyTTLMS:           defaultKeyTTL.Milliseconds(),
-		deletedRecordTTLMS: defaultKeyTTL.Milliseconds(),
+		mmapRegion: region,
+		capacity:   totalSlots,
+		keyTTLMS:   keyTTL.Milliseconds(),
 	}
 	for i := 0; i < numAuxStripes; i++ {
 		sStart := i * slotsPerStripe
@@ -698,21 +665,19 @@ func (st *idemStripe) getActiveLocked(k idemKey, nowMS int64) *idemEntry {
 }
 
 // tryPutLocked sweeps up to auxMaxSweepPop expired entries in O(1), replaces
-// any existing entry for k, or allocates a free/expired slot for a fresh 24h
-// entry. On the normal monotonic clock path the slot is appended to the FIFO
-// tail; if a backward wall-clock step yields an earlier expiry than the tail,
-// it inserts by ascending expiresAtMS so FIFO expiry scans remain sorted. If
-// the stripe is full of unexpired entries, it sweeps all expired head entries
-// and fails closed with ErrIdemFull without evicting any unexpired entry.
-func (st *idemStripe) tryPutWithTTLLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64, ttlMS int64) (*idemEntry, error) {
+// any existing entry for k, or allocates a free/expired slot for a fresh
+// entry using the store's configured keyTTL. On the normal monotonic clock path
+// the slot is appended to the FIFO tail; if a backward wall-clock step yields
+// an earlier expiry than the tail, it inserts by ascending expiresAtMS so FIFO
+// expiry scans remain sorted. If the stripe is full of unexpired entries, it
+// sweeps all expired head entries and fails closed with ErrIdemFull without
+// evicting any unexpired entry.
+func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64) (*idemEntry, error) {
 	if len(st.slots) == 0 {
 		return nil, ErrArenaClosed
 	}
 	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
-	if ttlMS <= 0 {
-		ttlMS = defaultKeyTTL.Milliseconds()
-	}
-	expiresAtMS := nowMS + ttlMS
+	expiresAtMS := nowMS + st.owner.keyTTLMS
 	if existingSlot := st.findSlotLocked(k); existingSlot != NilSlot {
 		st.fifoUnlinkLocked(existingSlot)
 		ent := &st.slots[existingSlot]
@@ -744,14 +709,6 @@ func (st *idemStripe) tryPutWithTTLLocked(k idemKey, runID ulid.ULID, isTombston
 	}
 	st.liveCount.Store(st.liveCount.Load() + 1)
 	return ent, nil
-}
-
-func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64) (*idemEntry, error) {
-	ttlMS := defaultKeyTTL.Milliseconds()
-	if st.owner != nil && st.owner.keyTTLMS > 0 {
-		ttlMS = st.owner.keyTTLMS
-	}
-	return st.tryPutWithTTLLocked(k, runID, isTombstone, nowMS, ttlMS)
 }
 
 // putLocked sweeps up to auxMaxSweepPop expired entries in O(1), replaces any
@@ -860,11 +817,7 @@ func (s *idemStore) ensureTombstoneKeyWithExpAndLSNLocked(st *idemStripe, ik ide
 		st.freeSlotLocked(existingSlot)
 	}
 	if expiresAtMS <= 0 {
-		ttlMS := s.keyTTLMS
-		if ttlMS <= 0 {
-			ttlMS = defaultKeyTTL.Milliseconds()
-		}
-		expiresAtMS = nowMS + ttlMS
+		expiresAtMS = nowMS + s.keyTTLMS
 	}
 	if nowMS >= expiresAtMS {
 		return 0, nil
@@ -884,67 +837,6 @@ func (s *idemStore) ensureTombstoneKeyWithExpAndLSNLocked(st *idemStripe, ik ide
 	st.fifoInsertByExpiryLocked(slot)
 	st.liveCount.Store(st.liveCount.Load() + 1)
 	return ent.expiresAtMS, nil
-}
-
-// recordDeletedRun records a 24h deleted-run tombstone marker under
-// domainDeletedRun so Create can detect and refuse resurrection of a deleted
-// run in O(1) off-heap even after RunIndex's 5-minute tombstone expires or if
-// Migrate changed the run's idempotency key. Callers must NOT hold any
-// idemStripe.mu when calling recordDeletedRun.
-func (s *idemStore) recordDeletedRun(runID ulid.ULID, nowMS int64) error {
-	return s.recordDeletedRunWithLSN(runID, nowMS, 0)
-}
-
-func (s *idemStore) recordDeletedRunWithLSN(runID ulid.ULID, nowMS int64, walLSN uint64) error {
-	if s.closed.Load() {
-		return ErrArenaClosed
-	}
-	dk := deletedRunIdemKey(runID)
-	st := s.stripeForKey(dk)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if s.closed.Load() || len(st.slots) == 0 {
-		return ErrArenaClosed
-	}
-	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
-	if existing := st.getActiveLocked(dk, nowMS); existing != nil && existing.runID == runID {
-		existing.isTombstone = true
-		if walLSN > 0 {
-			existing.walLSN = walLSN
-		}
-		return nil
-	}
-	ttlMS := s.deletedRecordTTLMS
-	if ttlMS <= 0 {
-		ttlMS = s.keyTTLMS
-	}
-	ent, err := st.tryPutWithTTLLocked(dk, runID, true, nowMS, ttlMS)
-	if err != nil {
-		return err
-	}
-	if walLSN > 0 {
-		ent.walLSN = walLSN
-	}
-	return nil
-}
-
-// isRunDeleted reports in O(1) off-heap whether runID has an unexpired
-// deleted-run tombstone marker. Callers must NOT hold any idemStripe.mu when
-// calling isRunDeleted.
-func (s *idemStore) isRunDeleted(runID ulid.ULID, nowMS int64) bool {
-	if s.closed.Load() {
-		return false
-	}
-	dk := deletedRunIdemKey(runID)
-	st := s.stripeForKey(dk)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if s.closed.Load() || len(st.slots) == 0 {
-		return false
-	}
-	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
-	ent := st.getActiveLocked(dk, nowMS)
-	return ent != nil && ent.isTombstone && ent.runID == runID
 }
 
 func (s *idemStore) lookupKey(ik idemKey, nowMS int64) (ulid.ULID, bool, bool) {
@@ -1247,8 +1139,8 @@ type claimStore struct {
 }
 
 // newClaimStore allocates an off-heap claimStore with defaultAuxMaxEntries capacity.
-func newClaimStore() *claimStore {
-	s, err := newClaimStoreWithCap(defaultAuxMaxEntries)
+func newClaimStore(claimTTL time.Duration) *claimStore {
+	s, err := newClaimStoreWithCap(defaultAuxMaxEntries, claimTTL)
 	if err != nil {
 		panic(err)
 	}
@@ -1258,7 +1150,10 @@ func newClaimStore() *claimStore {
 // newClaimStoreWithCap allocates an off-heap claimStore sized for at least
 // maxEntries claims (with 5-sigma per-stripe headroom) backed by a single
 // contiguous anonymous mmap region.
-func newClaimStoreWithCap(maxEntries int) (*claimStore, error) {
+func newClaimStoreWithCap(maxEntries int, claimTTL time.Duration) (*claimStore, error) {
+	if claimTTL <= 0 || claimTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("engine: invalid claim store claimTTL %v: %w", claimTTL, statestore.ErrInvalidArg)
+	}
 	slotsPerStripe, bucketsPerStripe, slotsBytes, totalBytes, err := auxStripeLayout(maxEntries)
 	if err != nil {
 		return nil, err
@@ -1277,7 +1172,7 @@ func newClaimStoreWithCap(maxEntries int) (*claimStore, error) {
 	s := &claimStore{
 		mmapRegion: region,
 		capacity:   totalSlots,
-		claimTTLMS: defaultKeyTTL.Milliseconds(),
+		claimTTLMS: claimTTL.Milliseconds(),
 	}
 	for i := 0; i < numAuxStripes; i++ {
 		sStart := i * slotsPerStripe
@@ -1711,11 +1606,7 @@ func (s *claimStore) tryClaimKeyWithHooks(
 		return statestore.Lease{}, ErrArenaClosed
 	}
 	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
-	ttlMS := s.claimTTLMS
-	if ttlMS <= 0 {
-		ttlMS = defaultKeyTTL.Milliseconds()
-	}
-	expiresAtMS := nowMS + ttlMS
+	expiresAtMS := nowMS + s.claimTTLMS
 	if existingSlot := st.findSlotLocked(ck); existingSlot != NilSlot {
 		if !st.slots[existingSlot].released && nowMS < st.slots[existingSlot].expiresAtMS {
 			st.mu.Unlock()

@@ -308,10 +308,6 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 		}
 	}
 
-	if idemExpiresAtMS <= 0 {
-		idemExpiresAtMS = int64(nowU) + defaultKeyTTL.Milliseconds()
-	}
-
 	return decodedWALCreateRun{
 		NowMS:           int64(nowU),
 		Generation:      gen,

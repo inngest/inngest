@@ -141,6 +141,9 @@ func newTestReplicaNode(
 		// restart test replays the WAL the way production does.
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		_ = walCoord.Close()

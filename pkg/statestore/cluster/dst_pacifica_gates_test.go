@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -1442,6 +1442,9 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 				engine.WithMaxRuns(512),
 				engine.WithAuxMaxEntries(1024),
 			},
+
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 24 * time.Hour,
 		})
 		require.NoError(t, err)
 		v.node = node

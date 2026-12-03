@@ -31,6 +31,8 @@ func newTestEngineServiceFactory(arenaBytes int, poison bool) statestoretest.Ser
 			engine.WithArenaBytes(arenaBytes),
 			engine.WithMaxRuns(4096),
 			engine.WithPoisonOnFree(poison),
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("engine.New: %v", err)
@@ -233,6 +235,8 @@ func TestTieredConformanceWithWALAndCold(t *testing.T) {
 			engine.WithArenaBytes(32<<20),
 			engine.WithMaxRuns(4096),
 			engine.WithPoisonOnFree(true),
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 			engine.WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		)
@@ -258,6 +262,8 @@ func TestTieredConformanceWithWALAndCold(t *testing.T) {
 				engine.WithArenaBytes(32<<20),
 				engine.WithMaxRuns(4096),
 				engine.WithPoisonOnFree(true),
+				engine.WithKeyTTL(24*time.Hour),
+				engine.WithClaimTTL(24*time.Hour),
 				engine.WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 				engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 				engine.WithAuxSpillStore(auxFS),
@@ -284,6 +290,8 @@ func TestTieredConformanceWithWALAndCold(t *testing.T) {
 			engine.WithClock(clock),
 			engine.WithArenaBytes(32<<20),
 			engine.WithPoisonOnFree(true),
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 			engine.WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		)
@@ -389,6 +397,8 @@ func TestTieredWALCrashRecoveryFuzz(t *testing.T) {
 					engine.WithArenaBytes(32<<20),
 					engine.WithMaxRuns(2048),
 					engine.WithPoisonOnFree(true),
+					engine.WithKeyTTL(24*time.Hour),
+					engine.WithClaimTTL(24*time.Hour),
 					engine.WithFlushAge(20*time.Second),
 					engine.WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 					engine.WithColdStore(coldFS, cold.WithSyncIO(true)),

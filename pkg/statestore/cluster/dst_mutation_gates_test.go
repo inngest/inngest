@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -782,6 +782,8 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		ShardID:  41,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(pWAL, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = pStore.Close() }()
@@ -818,6 +820,8 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		Clock:    clk,
 		WALCoord: fCoord,
 		SnapFS:   fSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	require.NoError(t, fStore.ApplyReplicatedWithCommit(recs, 1))
@@ -842,6 +846,8 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(fWAL2, clk),
 		SnapFS:   fSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = fStore2.Close() }()
@@ -866,6 +872,8 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		ShardID:  41,
 		Clock:    clk,
 		WALCoord: noSnapCoord,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	require.NoError(t, noSnapStore.ApplyReplicatedWithCommit(recs, 1))
@@ -883,6 +891,8 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		ShardID:  41,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(noSnapWAL2, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = noSnapStore2.Close() }()
@@ -912,6 +922,8 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 		ShardID:  42,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(pWAL, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = pStore.Close() }()
@@ -931,6 +943,8 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 		ShardID:  42,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(fWAL, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = noSnap.Close() }()
@@ -950,6 +964,8 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 		Clock:    clk,
 		WALCoord: failWC,
 		SnapFS:   failSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = withSnap.Close() }()
@@ -1291,6 +1307,9 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 				engine.WithMaxRuns(512),
 				engine.WithSharedWAL(n1WC),
 				engine.WithReclaimHookWithLSN(n1Rec.Hook),
+
+				engine.WithKeyTTL(24*time.Hour),
+				engine.WithClaimTTL(24*time.Hour),
 			)
 			require.NoError(t, err)
 			n1Rep, err := cluster.NewReplica(cluster.ReplicaConfig{
@@ -2083,6 +2102,8 @@ func TestStaleTermAndEpochMessagesAreRejected(t *testing.T) {
 		ShardID:  1,
 		Clock:    clk,
 		WALCoord: wc,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = idem.Close() }()

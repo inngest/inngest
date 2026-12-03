@@ -109,6 +109,9 @@ func newBench2NodeTCPCluster(b *testing.B) *benchTCPCluster {
 				engine.WithMaxRuns(16384),
 				engine.WithAuxMaxEntries(16384),
 			},
+
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 24 * time.Hour,
 		})
 		if err != nil {
 			cancel()

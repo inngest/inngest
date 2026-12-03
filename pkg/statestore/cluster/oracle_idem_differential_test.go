@@ -166,6 +166,8 @@ func (h *oracleIdemHarness) openNode(n *oracleIdemNode, commitTracking bool, sna
 		WALCoord:       n.coord,
 		CommitTracking: commitTracking,
 		StartFenced:    commitTracking,
+
+		DefaultTTL: 24 * time.Hour,
 	}
 	if snap {
 		cfg.SnapFS = n.snapFS
@@ -497,10 +499,7 @@ func (h *oracleIdemHarness) opClaim() {
 
 func (h *oracleIdemHarness) opTombstone() {
 	key := h.keys[h.rng.IntN(len(h.keys))]
-	var run ulid.ULID
-	if h.rng.IntN(3) > 0 {
-		run = h.runs[h.rng.IntN(len(h.runs))]
-	}
+	run := h.runs[h.rng.IntN(len(h.runs))]
 	exp := h.clk.NowMS() + (time.Duration(1+h.rng.IntN(23)) * time.Hour).Milliseconds()
 	h.stats["tombstone"]++
 	h.client(fmt.Sprintf("Tombstone(%s,%s,exp=%d)", key, run.String()[20:], exp), func(s *IdemStore) error {

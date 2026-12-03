@@ -60,9 +60,8 @@ type NodeConfig struct {
 	WireLZ4Threshold   int
 	ReportInterval     time.Duration
 
-	KeyTTL           time.Duration
-	LeaseTTL         time.Duration
-	DeletedRecordTTL time.Duration
+	KeyTTL   time.Duration
+	ClaimTTL time.Duration
 
 	EngineOpts []engine.Option
 
@@ -155,6 +154,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.RF != 0 && cfg.RF != 2 && cfg.RF != 3 {
 		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
+	}
+	if cfg.KeyTTL <= 0 || cfg.KeyTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.KeyTTL must be > 0 (got %v): %w", cfg.KeyTTL, statestore.ErrInvalidArg)
+	}
+	if cfg.ClaimTTL <= 0 || cfg.ClaimTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ClaimTTL must be > 0 (got %v): %w", cfg.ClaimTTL, statestore.ErrInvalidArg)
 	}
 	cfg = cfg.withDefaults()
 
@@ -1100,16 +1105,9 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
+			engine.WithKeyTTL(n.cfg.KeyTTL),
+			engine.WithClaimTTL(n.cfg.ClaimTTL),
 		)
-		if n.cfg.KeyTTL > 0 {
-			opts = append(opts, engine.WithKeyTTL(n.cfg.KeyTTL))
-		}
-		if n.cfg.LeaseTTL > 0 {
-			opts = append(opts, engine.WithLeaseTTL(n.cfg.LeaseTTL))
-		}
-		if n.cfg.DeletedRecordTTL > 0 {
-			opts = append(opts, engine.WithDeletedRecordTTL(n.cfg.DeletedRecordTTL))
-		}
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
 		}

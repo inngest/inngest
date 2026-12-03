@@ -222,6 +222,7 @@ func (h *detHarness) openNode(n *detNode) {
 		WithMaxRuns(512),
 		WithAuxMaxEntries(1024),
 		WithAuxSpillAge(spillAge),
+		WithKeyTTL(24 * time.Hour),
 		WithClaimTTL(2 * time.Hour),
 		WithFlushAge(time.Second),
 	}

@@ -64,6 +64,7 @@ func (m *markerTestEngine) open(t *testing.T, startFenced bool) *Engine {
 		WithWALStore(m.walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(m.coldFS, cold.WithSyncIO(true)),
 		WithAuxSpillStore(m.auxFS),
+		WithKeyTTL(24 * time.Hour),
 		WithClaimTTL(2 * time.Hour),
 		WithCommitTracking(true),
 		WithReplicationHook(hook),

@@ -203,6 +203,8 @@ func TestQuarantineIdemCrashBetweenMarkerAndRename(t *testing.T) {
 		SnapFS:         quarantineNoRenameFS{SimFS: snapFS},
 		CommitTracking: true,
 		StartFenced:    true,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.Error(t, err)
 	_ = coord.Close()

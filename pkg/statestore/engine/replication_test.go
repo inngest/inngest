@@ -93,6 +93,9 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 			engine.WithAuxMaxEntries(2048),
 			engine.WithColdStore(coldFSs[i], cold.WithSyncIO(true)),
 			engine.WithSharedWAL(coord),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("new engine shard %d: %v", shardID, err)
@@ -220,6 +223,9 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 			engine.WithAuxMaxEntries(2048),
 			engine.WithColdStore(crashedColdFSs[i], cold.WithSyncIO(true)),
 			engine.WithSharedWAL(recCoord),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("restart shard %d: %v", shardID, err)
@@ -259,6 +265,9 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 		engine.WithMaxRuns(256),
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -399,6 +408,9 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 			capMu.Unlock()
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -416,6 +428,9 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 		engine.WithAuxMaxEntries(1024),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -645,6 +660,9 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 			reclaimFns = append(reclaimFns, release)
 			reclaimMu.Unlock()
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -793,6 +811,9 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 			capMu.Unlock()
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -867,6 +888,9 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		engine.WithAuxMaxEntries(1024),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -991,6 +1015,9 @@ func TestRebuildFromWAL_DropsUncommittedWrites(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1066,6 +1093,9 @@ func TestDrainBufferedHotRuns_WithDrainLimiter(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithWALDelay(time.Second)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1121,6 +1151,9 @@ func TestRebuildFromWAL_DeleteAndMigrateWithReclaimHookNoDeadlock(t *testing.T) 
 			hookCalls.Add(1)
 			release()
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1187,6 +1220,9 @@ func TestRebuildFromWAL_ZeroDropsAllUncommittedWrites(t *testing.T) {
 		engine.WithMaxRuns(256),
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1247,6 +1283,9 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(noopHook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1358,6 +1397,9 @@ func TestLookupIdempotency_CommittedOnlyVisibility(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1423,6 +1465,9 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -1480,6 +1525,9 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -1558,6 +1606,9 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1662,6 +1713,8 @@ func TestFinalizationClaim_FailoverReleaseByID(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithClaimTTL(10*time.Minute),
 		engine.WithSharedWAL(primCoord),
+
+		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -1676,6 +1729,8 @@ func TestFinalizationClaim_FailoverReleaseByID(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithClaimTTL(10*time.Minute),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -1739,6 +1794,9 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 		engine.WithMaxRuns(256),
 		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -1752,6 +1810,9 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 		engine.WithMaxRuns(256),
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -1830,6 +1891,9 @@ func TestDelete_CallerCtxCancelStillQueuesFencedColdTombstone(t *testing.T) {
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1888,6 +1952,9 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1940,6 +2007,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2034,6 +2104,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithMaxRuns(256),
 		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new prim: %v", err)
@@ -2077,6 +2150,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2127,6 +2203,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen follower: %v", err)
@@ -2175,6 +2254,9 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -2245,6 +2327,9 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2322,6 +2407,9 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -2379,6 +2467,9 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
 		engine.WithBackgroundMaintenance(time.Millisecond),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2498,6 +2589,8 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithClaimTTL(time.Hour),
 		engine.WithAuxSpillAge(time.Minute),
+
+		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new eng1: %v", err)
@@ -2542,6 +2635,8 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithClaimTTL(time.Hour),
 		engine.WithAuxSpillAge(time.Minute),
+
+		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen eng2: %v", err)
@@ -2585,6 +2680,8 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 		engine.WithClaimTTL(time.Hour),
 		engine.WithAuxSpillAge(time.Minute),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new eng3: %v", err)
@@ -2699,6 +2796,9 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2780,6 +2880,8 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithClaimTTL(24*time.Hour),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2881,6 +2983,9 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 			deferredRelease = release
 			mu.Unlock()
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2962,6 +3067,9 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		engine.WithSharedWAL(coord),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3018,6 +3126,9 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		engine.WithMaxRuns(128),
 		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(coord),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine shard 2: %v", err)
@@ -3072,6 +3183,9 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3159,6 +3273,9 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9410)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9411)), cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3219,6 +3336,9 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9412)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9413)), cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -3318,6 +3438,9 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 			capMu.Unlock()
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3348,6 +3471,9 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithAuxMaxEntries(512),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(fcoord),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -3392,6 +3518,9 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithAuxMaxEntries(512),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(fcoord2),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen follower: %v", err)
@@ -3423,6 +3552,9 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithSharedWAL(instCoord),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9426)), cold.WithSyncIO(true)),
 		engine.WithAuxSpillStore(auxFS),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new install engine: %v", err)
@@ -3473,6 +3605,9 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(noAuxWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048)),
 		engine.WithReplicationHook(noAuxHook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new wal-only engine: %v", err)
@@ -3520,6 +3655,9 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9441)), cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3554,6 +3692,9 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 			engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open follower: %v", err)
@@ -3635,6 +3776,9 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open engine: %v", err)
@@ -3739,6 +3883,9 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9460)), wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3900,6 +4047,9 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 			capMu.Unlock()
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3932,6 +4082,9 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 		engine.WithWALStore(bWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9474)), cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -3990,6 +4143,9 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9480)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9481)), cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -4020,6 +4176,9 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9482)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9483)), cold.WithSyncIO(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -4081,6 +4240,9 @@ func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
 		engine.WithClock(clk),
 		engine.WithShardID(1),
 		engine.WithArenaBytes(1<<20),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -4197,6 +4359,9 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 		engine.WithMaxRuns(128),
 		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(primCoord),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -4240,6 +4405,9 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 		engine.WithMaxRuns(128),
 		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(follCoord),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -4268,6 +4436,9 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 		engine.WithMaxRuns(128),
 		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(follFS, wal.WithPerShardLSN(true)),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("recover follower after crash: %v", err)
@@ -4327,6 +4498,9 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 			engine.WithAuxMaxEntries(256),
 			engine.WithWALStore(fs, wal.WithPerShardLSN(true)),
 			engine.WithReplicationHook(hook),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("new engine: %v", err)
@@ -4396,6 +4570,9 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 			engine.WithAuxMaxEntries(256),
 			engine.WithWALStore(fs, wal.WithPerShardLSN(true)),
 			engine.WithReplicationHook(hook),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("new engine: %v", err)
@@ -4451,6 +4628,9 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 			term1Recs = append(term1Recs, rec)
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new p1: %v", err)
@@ -4490,6 +4670,9 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		engine.WithWALStore(folWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
 		engine.WithColdStore(folColdFS, cold.WithSyncIO(true)),
 		engine.WithAuxSpillAge(time.Second),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new fol: %v", err)
@@ -4570,6 +4753,9 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 			term2Recs = append(term2Recs, rec)
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new p2: %v", err)
@@ -4692,6 +4878,9 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 			recs = append(recs, rec)
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -4758,6 +4947,9 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 			engine.WithWALStore(folWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
 			engine.WithColdStore(folColdFS, cold.WithSyncIO(true)),
 			engine.WithAuxSpillAge(time.Hour),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open follower: %v", err)
@@ -4873,6 +5065,9 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 			engine.WithMaxRuns(64),
 			engine.WithAuxMaxEntries(128),
 			engine.WithWALStore(walOnlyFS, wal.WithPerShardLSN(true)),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open walOnlyFol: %v", err)
@@ -5002,6 +5197,9 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 						eng.SetCommittedLSN(rec.LSN)
 						return nil
 					}),
+
+					engine.WithKeyTTL(24*time.Hour),
+					engine.WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("new eng: %v", err)
@@ -5131,6 +5329,9 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 			recs = append(recs, rec)
 			return nil
 		}),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -5164,6 +5365,9 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 		engine.WithWALStore(fWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		engine.WithColdStore(fColdFS, cold.WithSyncIO(true)),
 		engine.WithCommitTracking(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -5328,6 +5532,9 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -5473,6 +5680,9 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 			engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+
+			engine.WithKeyTTL(24*time.Hour),
+			engine.WithClaimTTL(24*time.Hour),
 		)
 		if fErr != nil {
 			t.Fatalf("new follower: %v", fErr)

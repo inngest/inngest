@@ -190,6 +190,9 @@ func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbor
 		engine.WithMaxRuns(512),
 		engine.WithSharedWAL(n1WC),
 		engine.WithReclaimHookWithLSN(n1Rec.Hook),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	n1Rep, err := cluster.NewReplica(cluster.ReplicaConfig{
@@ -342,6 +345,8 @@ func TestIdemStorePendingMinLSNClampsBarrierReclaimAndPreservesCommitTracking(t 
 		ShardID:  51,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(pWAL, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = pStore.Close() }()
@@ -370,6 +375,8 @@ func TestIdemStorePendingMinLSNClampsBarrierReclaimAndPreservesCommitTracking(t 
 		Clock:    clk,
 		WALCoord: fCoord,
 		SnapFS:   fSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = fStore.Close() }()
@@ -560,6 +567,8 @@ func TestCatchupLiveBatchCodecRoundTripAndPromotionHoldsCommittedLSN(t *testing.
 		Clock:    clk,
 		WALCoord: wc2,
 		SnapFS:   sim.NewSimFS(sim.NewRand(9603)),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 

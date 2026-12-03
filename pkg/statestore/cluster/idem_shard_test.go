@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -30,6 +31,8 @@ func TestIdemStoreClaimTombstoneExpiryAndWALRecovery(t *testing.T) {
 		ShardID:  10,
 		Clock:    clk,
 		WALCoord: walCoord,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("NewIdemStore: %v", err)
@@ -57,8 +60,8 @@ func TestIdemStoreClaimTombstoneExpiryAndWALRecovery(t *testing.T) {
 	// Tombstone must NEVER extend an existing claim's expiry.
 	origExp := clk.NowMS() + time.Hour.Milliseconds()
 	farFutureExp := origExp + (24 * time.Hour).Milliseconds()
-	if err := store.Tombstone(ctx, "acct-1", "key-a", farFutureExp); err != nil {
-		t.Fatalf("Tombstone: %v", err)
+	if err := store.TombstoneWithRunID(ctx, "acct-1", "key-a", run1, farFutureExp); err != nil {
+		t.Fatalf("TombstoneWithRunID: %v", err)
 	}
 
 	// Claim against active tombstone returns IdemClaimTombstone.
@@ -76,8 +79,8 @@ func TestIdemStoreClaimTombstoneExpiryAndWALRecovery(t *testing.T) {
 	}
 
 	// Tombstoning an already-expired timestamp is a no-op.
-	if err := store.Tombstone(ctx, "acct-1", "key-expired", clk.NowMS()-1000); err != nil {
-		t.Fatalf("Tombstone expired: %v", err)
+	if err := store.TombstoneWithRunID(ctx, "acct-1", "key-expired", run3, clk.NowMS()-1000); err != nil {
+		t.Fatalf("TombstoneWithRunID expired: %v", err)
 	}
 	if _, st := store.Lookup("acct-1", "key-expired"); st != cluster.IdemClaimNotFound {
 		t.Fatalf("expired tombstone should be absent, got %v", st)
@@ -101,6 +104,8 @@ func TestIdemStoreClaimTombstoneExpiryAndWALRecovery(t *testing.T) {
 		ShardID:  10,
 		Clock:    clk,
 		WALCoord: walCoord2,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("reopen IdemStore: %v", err)
@@ -144,6 +149,8 @@ func TestIdemStoreReplicationSnapshotRestoreAndFence(t *testing.T) {
 		ShardID:  20,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(w1, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("primary NewIdemStore: %v", err)
@@ -160,6 +167,8 @@ func TestIdemStoreReplicationSnapshotRestoreAndFence(t *testing.T) {
 		ShardID:  20,
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(w2, clk),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("follower NewIdemStore: %v", err)
@@ -197,8 +206,8 @@ func TestIdemStoreReplicationSnapshotRestoreAndFence(t *testing.T) {
 	if _, st, err := primary.Claim(ctx, "acct-x", "k2", run2, time.Hour); err != nil || st != cluster.IdemClaimCreated {
 		t.Fatalf("Claim k2: st=%v err=%v", st, err)
 	}
-	if err := primary.Tombstone(ctx, "acct-x", "k1", clk.NowMS()+time.Hour.Milliseconds()); err != nil {
-		t.Fatalf("Tombstone k1: %v", err)
+	if err := primary.TombstoneWithRunID(ctx, "acct-x", "k1", run1, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID k1: %v", err)
 	}
 	if len(replicated) != 3 {
 		t.Fatalf("replicated count = %d, want 3", len(replicated))
@@ -230,6 +239,8 @@ func TestIdemStoreReplicationSnapshotRestoreAndFence(t *testing.T) {
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(w3, clk),
 		SnapFS:   sim.NewSimFS(sim.NewRand(204)),
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("restored NewIdemStore: %v", err)
@@ -286,6 +297,8 @@ func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
 		Clock:    clk,
 		WALCoord: pCoord,
 		SnapFS:   pSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("NewIdemStore primary: %v", err)
@@ -301,7 +314,7 @@ func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
 	if _, st, err := prim.Claim(ctx, "acct", "key-b", run2, 24*time.Hour); err != nil || st != cluster.IdemClaimCreated {
 		t.Fatalf("claim key-b: st=%v err=%v", st, err)
 	}
-	if err := prim.Tombstone(ctx, "acct", "key-b", clk.NowMS()+(24*time.Hour).Milliseconds()); err != nil {
+	if err := prim.TombstoneWithRunID(ctx, "acct", "key-b", run2, clk.NowMS()+(24*time.Hour).Milliseconds()); err != nil {
 		t.Fatalf("tombstone key-b: %v", err)
 	}
 
@@ -343,6 +356,8 @@ func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(pWAL2, clk),
 		SnapFS:   pSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("reopen primary IdemStore: %v", err)
@@ -368,6 +383,8 @@ func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
 		Clock:    clk,
 		WALCoord: fCoord,
 		SnapFS:   fSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("NewIdemStore follower: %v", err)
@@ -391,6 +408,8 @@ func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
 		Clock:    clk,
 		WALCoord: wal.NewNodeWALCoordinator(fWAL2, clk),
 		SnapFS:   fSnapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("reopen follower IdemStore: %v", err)
@@ -419,6 +438,8 @@ func TestIdemStoreFollowerClockSkewDeterminism(t *testing.T) {
 		ShardID:  30,
 		Clock:    clk,
 		WALCoord: pCoord,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("primary NewIdemStore: %v", err)
@@ -460,6 +481,8 @@ func TestIdemStoreFollowerClockSkewDeterminism(t *testing.T) {
 			SnapFS:         sfs,
 			CommitTracking: true,
 			StartFenced:    true,
+
+			DefaultTTL: 24 * time.Hour,
 		})
 		if err != nil {
 			t.Fatalf("follower NewIdemStore: %v", err)
@@ -551,12 +574,13 @@ func TestIdemStoreFollowerClockSkewDeterminism(t *testing.T) {
 	bwd.UnfenceFollower(1)
 
 	// Advance primary past the 30s expiry of k-claim and k-tomb, then re-claim
-	// k-tomb with run3 (1h TTL) and tombstone k-claim with a zero runID (1h TTL).
+	// k-tomb with run3 (1h TTL) and tombstone k-claim with a distinct non-zero run4 (1h TTL).
+	run4 := ulid.MustNew(1_700_000_000_004, nil)
 	clk.Advance(45 * time.Second)
 	if _, st, err := primary.Claim(ctx, "acct", "k-tomb", run3, time.Hour); err != nil || st != cluster.IdemClaimCreated {
 		t.Fatalf("primary reclaim k-tomb = (%v, %v)", st, err)
 	}
-	if err := primary.TombstoneWithRunID(ctx, "acct", "k-claim", ulid.ULID{}, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
+	if err := primary.TombstoneWithRunID(ctx, "acct", "k-claim", run4, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
 		t.Fatalf("primary tombstone k-claim: %v", err)
 	}
 	finalLSN := recs[len(recs)-1].LSN
@@ -568,8 +592,8 @@ func TestIdemStoreFollowerClockSkewDeterminism(t *testing.T) {
 	if got, st, err := bwd.LookupContext(ctx, "acct", "k-tomb"); err != nil || st != cluster.IdemClaimExists || got != run3 {
 		t.Fatalf("bwd k-tomb after reclaim = (%v, %v, %v), want (%v, Exists, nil)", got, st, err, run3)
 	}
-	if got, st, err := bwd.LookupContext(ctx, "acct", "k-claim"); err != nil || st != cluster.IdemClaimTombstone || got != (ulid.ULID{}) {
-		t.Fatalf("bwd k-claim after expired-claim tombstone = (%v, %v, %v), want (zero, Tombstone, nil)", got, st, err)
+	if got, st, err := bwd.LookupContext(ctx, "acct", "k-claim"); err != nil || st != cluster.IdemClaimTombstone || got != run4 {
+		t.Fatalf("bwd k-claim after expired-claim tombstone = (%v, %v, %v), want (%v, Tombstone, nil)", got, st, err, run4)
 	}
 
 	// 3. Past the follower skew grace, SweepExpired reclaims expired entries on
@@ -604,6 +628,8 @@ func TestIdemStoreSnapshotRejectsImplausibleCount(t *testing.T) {
 		ShardID: 21,
 		Clock:   clk,
 		SnapFS:  snapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("NewIdemStore: %v", err)
@@ -612,7 +638,7 @@ func TestIdemStoreSnapshotRejectsImplausibleCount(t *testing.T) {
 
 	var wireBuf []byte
 	wireBuf = binary.LittleEndian.AppendUint32(wireBuf, 0x4944454D) // "IDEM"
-	wireBuf = append(wireBuf, 1)                                   // version 1
+	wireBuf = append(wireBuf, 1)                                    // version 1
 	wireBuf = binary.LittleEndian.AppendUint32(wireBuf, 0xffffffff)
 	err = store.Restore(wireBuf, 1, 10, 0xabc)
 	if !errors.Is(err, cluster.ErrInvalidMessage) {
@@ -658,8 +684,204 @@ func TestIdemStoreSnapshotRejectsImplausibleCount(t *testing.T) {
 		ShardID: 22,
 		Clock:   clk,
 		SnapFS:  corruptFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	if !errors.Is(err, cluster.ErrInvalidMessage) {
 		t.Fatalf("NewIdemStore(corrupt idem.snap count=0xffffffff) err = %v, want ErrInvalidMessage", err)
+	}
+}
+
+func TestNewIdemStoreRejectsNonPositiveDefaultTTL(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	for _, ttl := range []time.Duration{0, -time.Second, 500 * time.Microsecond} {
+		store, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+			ShardID:    30,
+			Clock:      clk,
+			DefaultTTL: ttl,
+		})
+		if store != nil {
+			_ = store.Close()
+		}
+		if !errors.Is(err, statestore.ErrInvalidArg) {
+			t.Fatalf("NewIdemStore(DefaultTTL=%v) err = %v, want statestore.ErrInvalidArg", ttl, err)
+		}
+	}
+}
+
+func TestIdemStoreClaimRejectsZeroRunIDAndTombstoneOwnerCases(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	fs := sim.NewSimFS(sim.NewRand(601))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open wal: %v", err)
+	}
+	walCoord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = walCoord.Close() }()
+
+	store, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:    31,
+		Clock:      clk,
+		WALCoord:   walCoord,
+		DefaultTTL: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewIdemStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if _, err := store.AppendTermBarrier(1); err != nil {
+		t.Fatalf("AppendTermBarrier: %v", err)
+	}
+
+	runA := ulid.MustNew(1_700_000_000_101, nil)
+	runB := ulid.MustNew(1_700_000_000_102, nil)
+	runC := ulid.MustNew(1_700_000_000_103, nil)
+
+	// Claim rejects zero runID with statestore.ErrInvalidArg.
+	if _, _, err := store.Claim(ctx, "acct", "k-zero-claim", ulid.ULID{}, time.Hour); !errors.Is(err, statestore.ErrInvalidArg) {
+		t.Fatalf("Claim(zero runID) err = %v, want statestore.ErrInvalidArg", err)
+	}
+
+	// Case 1: TombstoneWithRunID rejects zero runID immediately with statestore.ErrInvalidArg.
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-zero-tomb", ulid.ULID{}, clk.NowMS()+time.Hour.Milliseconds()); !errors.Is(err, statestore.ErrInvalidArg) {
+		t.Fatalf("TombstoneWithRunID(zero runID) err = %v, want statestore.ErrInvalidArg", err)
+	}
+
+	// Case 2a: Live entry owned by runB -> TombstoneWithRunID(runA) is a no-op; runB stays live.
+	if _, st, err := store.Claim(ctx, "acct", "k-live-other", runB, time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim k-live-other = (%v, %v)", st, err)
+	}
+	lsnBefore := store.AppliedLSN()
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-live-other", runA, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID(different live owner): %v", err)
+	}
+	if store.AppliedLSN() != lsnBefore {
+		t.Fatalf("different-owner tombstone unexpectedly wrote WAL record")
+	}
+	if got, st := store.Lookup("acct", "k-live-other"); st != cluster.IdemClaimExists || got != runB {
+		t.Fatalf("Lookup k-live-other = (%v, %v), want (%v, Exists)", got, st, runB)
+	}
+
+	// Case 2b: Tombstoned entry owned by runB -> TombstoneWithRunID(runA) is a no-op; runB tombstone & expiry preserved.
+	origExpB := clk.NowMS() + (2 * time.Hour).Milliseconds()
+	if _, st, err := store.Claim(ctx, "acct", "k-tomb-other", runB, 2*time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim k-tomb-other = (%v, %v)", st, err)
+	}
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-tomb-other", runB, origExpB); err != nil {
+		t.Fatalf("TombstoneWithRunID(runB): %v", err)
+	}
+	lsnBefore = store.AppliedLSN()
+	// Attempt to shorten or replace runB's tombstone using runA must be a no-op.
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-tomb-other", runA, clk.NowMS()+time.Minute.Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID(different tombstoned owner): %v", err)
+	}
+	if store.AppliedLSN() != lsnBefore {
+		t.Fatalf("different-owner tombstone over tombstone unexpectedly wrote WAL record")
+	}
+	if got, st := store.Lookup("acct", "k-tomb-other"); st != cluster.IdemClaimTombstone || got != runB {
+		t.Fatalf("Lookup k-tomb-other = (%v, %v), want (%v, Tombstone)", got, st, runB)
+	}
+
+	// Case 3: Unexpired entry owned by same runID -> tombstoned preserving min(cur.expiresAtMS, origExpiresAtMS)
+	// (or cur.expiresAtMS when origExpiresAtMS <= 0), and idempotent early return once tombstoned.
+	claimExp := clk.NowMS() + time.Hour.Milliseconds()
+	if _, st, err := store.Claim(ctx, "acct", "k-same-owner-keep", runA, time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("Claim k-same-owner-keep = (%v, %v)", st, err)
+	}
+	// origExpiresAtMS <= 0 keeps cur.expiresAtMS.
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-same-owner-keep", runA, 0); err != nil {
+		t.Fatalf("TombstoneWithRunID(same owner, origExp=0): %v", err)
+	}
+	if got, st := store.Lookup("acct", "k-same-owner-keep"); st != cluster.IdemClaimTombstone || got != runA {
+		t.Fatalf("Lookup k-same-owner-keep = (%v, %v), want (%v, Tombstone)", got, st, runA)
+	}
+	// Repeat tombstone with longer expiry is an idempotent no-op (no new WAL record).
+	lsnBefore = store.AppliedLSN()
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-same-owner-keep", runA, claimExp+(10*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID(same owner repeat): %v", err)
+	}
+	if store.AppliedLSN() != lsnBefore {
+		t.Fatalf("redundant same-owner tombstone unexpectedly wrote WAL record")
+	}
+	// Shortening expiry with origExpiresAtMS < cur.expiresAtMS clamps to origExpiresAtMS.
+	shortExp := clk.NowMS() + (10 * time.Minute).Milliseconds()
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-same-owner-keep", runA, shortExp); err != nil {
+		t.Fatalf("TombstoneWithRunID(same owner shorter exp): %v", err)
+	}
+
+	// Case 4: No unexpired entry -> writes tombstone recording runID if origExpiresAtMS > nowMS, else no-op.
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-absent-expired", runC, clk.NowMS()); err != nil {
+		t.Fatalf("TombstoneWithRunID(absent expired): %v", err)
+	}
+	if _, st := store.Lookup("acct", "k-absent-expired"); st != cluster.IdemClaimNotFound {
+		t.Fatalf("Lookup k-absent-expired = %v, want NotFound", st)
+	}
+	if err := store.TombstoneWithRunID(ctx, "acct", "k-absent-future", runC, clk.NowMS()+(30*time.Minute).Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID(absent future): %v", err)
+	}
+	if got, st := store.Lookup("acct", "k-absent-future"); st != cluster.IdemClaimTombstone || got != runC {
+		t.Fatalf("Lookup k-absent-future = (%v, %v), want (%v, Tombstone)", got, st, runC)
+	}
+
+	// Verify shortened expiry on k-same-owner-keep took effect before the original 1h TTL.
+	clk.Advance(11 * time.Minute)
+	if _, st := store.Lookup("acct", "k-same-owner-keep"); st != cluster.IdemClaimNotFound {
+		t.Fatalf("k-same-owner-keep should have expired at 10m, got %v", st)
+	}
+	// k-tomb-other (runB) must still be tombstoned (not shortened by runA's rejected 1m tombstone).
+	if got, st := store.Lookup("acct", "k-tomb-other"); st != cluster.IdemClaimTombstone || got != runB {
+		t.Fatalf("k-tomb-other at +11m = (%v, %v), want (%v, Tombstone)", got, st, runB)
+	}
+
+	// Case 2c: Unexpired entry with zero cur.runID (e.g. legacy snapshot entry, both live and tombstoned)
+	// must be treated as cur.runID != runID and left untouched.
+	var snapBuf []byte
+	snapBuf = binary.LittleEndian.AppendUint32(snapBuf, 0x4944454D) // "IDEM"
+	snapBuf = append(snapBuf, 1)                                    // version 1
+	snapBuf = binary.LittleEndian.AppendUint32(snapBuf, 2)          // 2 items
+	appendSnapItem := func(acct, key string, rid ulid.ULID, expMS int64, tomb bool) {
+		snapBuf = binary.LittleEndian.AppendUint32(snapBuf, uint32(len(acct)))
+		snapBuf = append(snapBuf, acct...)
+		snapBuf = binary.LittleEndian.AppendUint32(snapBuf, uint32(len(key)))
+		snapBuf = append(snapBuf, key...)
+		snapBuf = append(snapBuf, rid[:]...)
+		snapBuf = binary.LittleEndian.AppendUint64(snapBuf, uint64(expMS))
+		if tomb {
+			snapBuf = append(snapBuf, 1)
+		} else {
+			snapBuf = append(snapBuf, 0)
+		}
+	}
+	zeroExp := clk.NowMS() + time.Hour.Milliseconds()
+	appendSnapItem("acct", "k-zero-owner-live", ulid.ULID{}, zeroExp, false)
+	appendSnapItem("acct", "k-zero-owner-tomb", ulid.ULID{}, zeroExp, true)
+
+	snapStore, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:    32,
+		Clock:      clk,
+		SnapFS:     sim.NewSimFS(sim.NewRand(602)),
+		DefaultTTL: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewIdemStore snapStore: %v", err)
+	}
+	defer func() { _ = snapStore.Close() }()
+	if err := snapStore.Restore(snapBuf, 1, 10, 0x1234); err != nil {
+		t.Fatalf("Restore zero-owner entries: %v", err)
+	}
+	if err := snapStore.TombstoneWithRunID(ctx, "acct", "k-zero-owner-live", runA, clk.NowMS()+time.Minute.Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID(zero-owner live): %v", err)
+	}
+	if got, st := snapStore.Lookup("acct", "k-zero-owner-live"); st != cluster.IdemClaimExists || got != (ulid.ULID{}) {
+		t.Fatalf("k-zero-owner-live after non-zero tombstone = (%v, %v), want (zero, Exists)", got, st)
+	}
+	if err := snapStore.TombstoneWithRunID(ctx, "acct", "k-zero-owner-tomb", runA, clk.NowMS()+time.Minute.Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID(zero-owner tomb): %v", err)
+	}
+	if got, st := snapStore.Lookup("acct", "k-zero-owner-tomb"); st != cluster.IdemClaimTombstone || got != (ulid.ULID{}) {
+		t.Fatalf("k-zero-owner-tomb after non-zero tombstone = (%v, %v), want (zero, Tombstone)", got, st)
 	}
 }

@@ -472,6 +472,8 @@ func TestIdemStoreRebuildFromWALRejectsSnapshotPastRollbackPoint(t *testing.T) {
 		Clock:    clk,
 		WALCoord: walCoord,
 		SnapFS:   snapFS,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
@@ -694,6 +696,9 @@ func TestPromotingModeInitReplicaDeposedByReportNeverOpens(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -709,6 +714,9 @@ func TestPromotingModeInitReplicaDeposedByReportNeverOpens(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n2:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n2.Close() }()
@@ -865,6 +873,9 @@ func TestUnplannedElectWaitsAsyncWhileVoluntaryTransferOpensImmediately(t *testi
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -880,6 +891,9 @@ func TestUnplannedElectWaitsAsyncWhileVoluntaryTransferOpensImmediately(t *testi
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n2:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n2.Close() }()
@@ -1126,6 +1140,9 @@ func TestPrepareTransferNotRePromotedByUnrelatedTableVersionBump(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
@@ -1141,6 +1158,9 @@ func TestPrepareTransferNotRePromotedByUnrelatedTableVersionBump(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n2:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n2.Close() }()
@@ -1282,6 +1302,9 @@ func TestEmptyBootIDRejectedAndSameMSDefaultBootIDsDistinct(t *testing.T) {
 		ShardFSFactory: makeSimShardFSFactory(7432),
 		Clock:          clk,
 		Coordinator:    coord,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = nA.Close() }()
@@ -1294,6 +1317,9 @@ func TestEmptyBootIDRejectedAndSameMSDefaultBootIDsDistinct(t *testing.T) {
 		ShardFSFactory: makeSimShardFSFactory(7434),
 		Clock:          clk,
 		Coordinator:    coord,
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = nB.Close() }()
@@ -1682,6 +1708,9 @@ func TestExecuteMoveShardRejectsNonMemberFromNode(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()

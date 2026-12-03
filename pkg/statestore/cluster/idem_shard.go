@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -36,7 +37,6 @@ const (
 )
 
 const (
-	defaultIdemTTL      = 24 * time.Hour
 	followerExpiryGrace = time.Hour
 	idemStripeCount     = 16
 
@@ -141,13 +141,12 @@ type IdemStore struct {
 // NewIdemStore creates an IdemStore, loads any durable on-disk snapshot, and
 // replays any existing durable WAL records for cfg.ShardID.
 func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
+	if cfg.DefaultTTL <= 0 || cfg.DefaultTTL.Milliseconds() <= 0 {
+		return nil, fmt.Errorf("cluster: IdemStoreConfig.DefaultTTL must be > 0 (got %v): %w", cfg.DefaultTTL, statestore.ErrInvalidArg)
+	}
 	clk := cfg.Clock
 	if clk == nil {
 		clk = sys.NewRealClock()
-	}
-	ttl := cfg.DefaultTTL
-	if ttl <= 0 {
-		ttl = defaultIdemTTL
 	}
 	w := cfg.WAL
 	if w == nil && cfg.WALCoord != nil {
@@ -160,7 +159,7 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		walCoord:   cfg.WALCoord,
 		wal:        w,
 		snapFS:     cfg.SnapFS,
-		defaultTTL: ttl,
+		defaultTTL: cfg.DefaultTTL,
 	}
 	s.commitTracking.Store(cfg.CommitTracking)
 	s.fenced.Store(cfg.StartFenced)
@@ -282,6 +281,9 @@ func (s *IdemStore) Claim(
 	runID ulid.ULID,
 	ttl time.Duration,
 ) (ulid.ULID, IdemClaimStatus, error) {
+	if runID == (ulid.ULID{}) {
+		return ulid.ULID{}, IdemClaimNotFound, fmt.Errorf("cluster: idem claim requires non-zero runID: %w", statestore.ErrInvalidArg)
+	}
 	if s.closed.Load() {
 		return ulid.ULID{}, IdemClaimNotFound, engine.ErrEngineClosed
 	}
@@ -341,21 +343,13 @@ func (s *IdemStore) Claim(
 	}
 }
 
-// Tombstone marks (accountID, key) as tombstoned while strictly preserving its
-// original expiration timestamp. It never extends an existing entry's expiry
-// and is a no-op if the entry is already expired.
-func (s *IdemStore) Tombstone(
-	ctx context.Context,
-	accountID string,
-	key string,
-	origExpiresAtMS int64,
-) error {
-	return s.TombstoneWithRunID(ctx, accountID, key, ulid.ULID{}, origExpiresAtMS)
-}
-
 // TombstoneWithRunID marks (accountID, key) as tombstoned while preserving its
-// original expiration timestamp and run ID (preferring an existing entry's
-// non-zero run ID, or recording runID otherwise).
+// original expiration timestamp and enforcing strict owner matching on runID:
+//   - Zero runID returns statestore.ErrInvalidArg.
+//   - An unexpired entry owned by a different runID is left untouched.
+//   - An unexpired entry owned by runID is tombstoned without extending expiry.
+//   - When no unexpired entry exists, a tombstone for runID is written if
+//     origExpiresAtMS is still in the future.
 func (s *IdemStore) TombstoneWithRunID(
 	ctx context.Context,
 	accountID string,
@@ -363,6 +357,9 @@ func (s *IdemStore) TombstoneWithRunID(
 	runID ulid.ULID,
 	origExpiresAtMS int64,
 ) error {
+	if runID == (ulid.ULID{}) {
+		return fmt.Errorf("cluster: idem tombstone requires non-zero runID: %w", statestore.ErrInvalidArg)
+	}
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
 	}
@@ -391,16 +388,16 @@ func (s *IdemStore) TombstoneWithRunID(
 		}
 
 		targetExp := origExpiresAtMS
-		targetRunID := runID
 		if exists {
-			if cur.runID != (ulid.ULID{}) {
-				targetRunID = cur.runID
+			if cur.runID != runID {
+				st.mu.Unlock()
+				return nil
 			}
 			// Never extend an existing entry's expiration timestamp.
 			if targetExp <= 0 || cur.expiresAtMS < targetExp {
 				targetExp = cur.expiresAtMS
 			}
-			if cur.tombstoned && cur.expiresAtMS <= targetExp && (cur.runID != (ulid.ULID{}) || targetRunID == (ulid.ULID{})) {
+			if cur.tombstoned && cur.expiresAtMS <= targetExp {
 				st.mu.Unlock()
 				return nil
 			}
@@ -410,7 +407,7 @@ func (s *IdemStore) TombstoneWithRunID(
 			return nil
 		}
 
-		payload := encodeIdemWALPayload(idemWALOpTombstone, accountID, key, targetRunID, targetExp)
+		payload := encodeIdemWALPayload(idemWALOpTombstone, accountID, key, runID, targetExp)
 		sa, rec, err := s.stageWAL(payload)
 		if err != nil {
 			st.mu.Unlock()
@@ -418,7 +415,7 @@ func (s *IdemStore) TombstoneWithRunID(
 		}
 
 		nextEnt := idemEntry{
-			runID:       targetRunID,
+			runID:       runID,
 			expiresAtMS: targetExp,
 			tombstoned:  true,
 			walLSN:      sa.LSN,

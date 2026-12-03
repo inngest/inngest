@@ -455,6 +455,9 @@ func newActorNode(
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
+
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	addr := nodeID + ":9000"

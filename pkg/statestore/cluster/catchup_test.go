@@ -446,6 +446,8 @@ func TestCatchupIdemShardSnapshotAndLiveStream(t *testing.T) {
 			Clock:    clk,
 			WALCoord: wc,
 			SnapFS:   sim.NewSimFS(sim.NewRand(seed + 1000)),
+
+			DefaultTTL: 24 * time.Hour,
 		})
 		if err != nil {
 			t.Fatalf("NewIdemStore: %v", err)
@@ -495,8 +497,8 @@ func TestCatchupIdemShardSnapshotAndLiveStream(t *testing.T) {
 	if _, _, err := pStore.Claim(ctx, "acct-1", "k2", run2, time.Hour); err != nil {
 		t.Fatalf("Claim k2: %v", err)
 	}
-	if err := pStore.Tombstone(ctx, "acct-1", "k2", clk.NowMS()+time.Hour.Milliseconds()); err != nil {
-		t.Fatalf("Tombstone k2: %v", err)
+	if err := pStore.TombstoneWithRunID(ctx, "acct-1", "k2", run2, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("TombstoneWithRunID k2: %v", err)
 	}
 
 	catchupFS := sim.NewSimFS(sim.NewRand(9799))

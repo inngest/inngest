@@ -358,11 +358,8 @@ const (
 // newColdSummary returns the summary of the run that cm describes.
 // keys are the opaque TTL keys decoded from cm.MetaAux.
 func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keys metaAuxKeys, keyTTLMS int64) coldSummary {
-	if keyTTLMS <= 0 {
-		keyTTLMS = defaultKeyTTL.Milliseconds()
-	}
 	expMS := cm.IdemExpiresAtMS
-	if expMS <= 0 && cm.CreatedAtMS > 0 {
+	if expMS <= 0 && cm.CreatedAtMS > 0 && keyTTLMS > 0 {
 		expMS = cm.CreatedAtMS + keyTTLMS
 	}
 	sum := coldSummary{

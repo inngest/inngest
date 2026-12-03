@@ -1743,6 +1743,9 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 			WithWALStore(walFS, wal.WithPerShardLSN(true)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 			WithAuxSpillStore(auxFS),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)

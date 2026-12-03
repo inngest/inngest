@@ -183,6 +183,8 @@ func TestHaltedWALClosesIdemPrimary(t *testing.T) {
 		WALCoord:       walCoord,
 		CommitTracking: true,
 		StartFenced:    true,
+
+		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	rep, err := cluster.NewReplica(cluster.ReplicaConfig{
@@ -401,6 +403,9 @@ func TestVoterForwardToFrozenLeaderEnds(t *testing.T) {
 		Clock:          clk,
 		Coordinator:    coord,
 		Transport:      mt.Client("n1:9000"),
+
+		KeyTTL:   24 * time.Hour,
+		ClaimTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {

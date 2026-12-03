@@ -36,6 +36,9 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 		WithClock(clock),
 		WithArenaBytes(64<<20),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -179,7 +182,7 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 func TestEnginePhantomIdempotencyRecoveryAndCRCDetection(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(555)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -272,6 +275,9 @@ func TestEngineConcurrentStressRace(t *testing.T) {
 		WithArenaBytes(64<<20),
 		WithMaxRuns(8192),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -420,6 +426,9 @@ func TestEngineConcurrentCloseLifecycleSafety(t *testing.T) {
 				releases = append(releases, release)
 				reclaimMu.Unlock()
 			}),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -584,6 +593,9 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			WithArenaBytes(12<<20),
 			WithMaxRuns(512),
 			WithPoisonOnFree(true),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -701,6 +713,9 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			WithArenaBytes(4<<20),
 			WithMaxRuns(256),
 			WithPoisonOnFree(true),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -774,6 +789,9 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			WithArenaBytes(4<<20),
 			WithMaxRuns(256),
 			WithPoisonOnFree(true),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -838,6 +856,9 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 		WithArenaBytes(32<<20),
 		WithMaxRuns(4096),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -962,7 +983,7 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9500)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(false))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(false), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1173,7 +1194,7 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9600)
-	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1237,7 +1258,7 @@ func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 func TestEngineSmallRunSingleChunk(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(7001)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1372,7 +1393,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 func TestEngineMediumRunStepMemoryEfficiency(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(7002)
-	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1447,6 +1468,9 @@ func TestEngineFullCapacity(t *testing.T) {
 		WithMaxRuns(maxRuns),
 		WithArenaBytes(128<<20),
 		WithPoisonOnFree(false),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1560,6 +1584,9 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 		WithArenaBytes(32<<20),
 		WithMaxRuns(4096),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -1945,6 +1972,9 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 			WithClock(clock),
 			WithArenaBytes(16<<20),
 			WithPoisonOnFree(true),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2021,7 +2051,7 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 	t.Run("DeferCapsInboxCoalesceTokenFencingAnd64BitInts", func(t *testing.T) {
 		clock := sim.NewSimClock(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC))
 		rng := sim.NewRand(9102)
-		eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true))
+		eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -2174,6 +2204,9 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 			WithCanReclaimTombstone(func(_ uint32, _ *RunIndexEntry) bool {
 				return allowReclaim.Load()
 			}),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2233,7 +2266,7 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 1, 8, 30, 15, 123_000_000, time.UTC))
 	rng := sim.NewRand(10001)
-	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2470,6 +2503,9 @@ func TestEngineStepsAfterOver4MiBSpannedStep(t *testing.T) {
 		WithArenaBytes(64<<20),
 		WithMaxOverflowBytes(32<<20),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2576,7 +2612,7 @@ func TestEngineLargePendingSetRemoval(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(10003)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2701,7 +2737,7 @@ func TestEngineEventsNormalizationAndNilCases(t *testing.T) {
 	}
 	redisSvc := redis_state.MustRunServiceV2(mgr)
 
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
@@ -2822,7 +2858,7 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(10005)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2995,6 +3031,9 @@ func TestEngineAuxCapacityRefusesWithoutEvictingLive(t *testing.T) {
 		WithMaxIdemEntries(64),
 		WithMaxClaimEntries(64),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -3199,6 +3238,9 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 		WithMaxClaimEntries(256),
 		WithMaxOverflowBytes(8<<20),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -3546,6 +3588,9 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 				WithArenaBytes(32<<20),
 				WithMaxRuns(1024),
 				WithPoisonOnFree(true),
+
+				WithKeyTTL(24*time.Hour),
+				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("engine.New: %v", err)
@@ -4118,6 +4163,9 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			WithArenaBytes(24<<20), // 6 x 4 MiB slabs
 			WithMaxOverflowBytes(-1),
 			WithPoisonOnFree(true),
+
+			WithKeyTTL(24*time.Hour),
+			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -4206,7 +4254,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				clock := sim.NewSimClock(time.Date(2026, 10, 9, 1, 0, 0, 0, time.UTC))
 				rng := sim.NewRand(10010)
-				eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+				eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 				if err != nil {
 					t.Fatalf("New: %v", err)
 				}
@@ -4343,6 +4391,9 @@ func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
 		WithMaxRuns(16384),
 		WithTombstoneTTL(time.Second),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -4469,7 +4520,7 @@ func TestEngineEmptyKeyDeleteUsesSingleIdemSlot(t *testing.T) {
 	rng := sim.NewRand(8001)
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -4549,6 +4600,9 @@ func TestEngineWithAuxMaxEntriesAndDeleteFailClosed(t *testing.T) {
 		WithMaxRuns(1024),
 		WithAuxMaxEntries(4096),
 		WithPoisonOnFree(true),
+
+		WithKeyTTL(24*time.Hour),
+		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -4614,7 +4668,7 @@ func TestEngineConcurrentMigrateDeleteMarkerConsistency(t *testing.T) {
 	rng := sim.NewRand(8003)
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -4669,5 +4723,34 @@ func TestEngineConcurrentMigrateDeleteMarkerConsistency(t *testing.T) {
 				t.Fatalf("round %d LoadMetadata on deleted run = %v, want ErrRunNotFound", round, err)
 			}
 		}
+	}
+}
+
+func TestEngineNewRejectsNonPositiveTTLs(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "both_omitted", opts: nil},
+		{name: "key_ttl_omitted", opts: []Option{WithClaimTTL(5 * time.Minute)}},
+		{name: "claim_ttl_omitted", opts: []Option{WithKeyTTL(24 * time.Hour)}},
+		{name: "key_ttl_zero", opts: []Option{WithKeyTTL(0), WithClaimTTL(5 * time.Minute)}},
+		{name: "key_ttl_negative", opts: []Option{WithKeyTTL(-time.Second), WithClaimTTL(5 * time.Minute)}},
+		{name: "claim_ttl_zero", opts: []Option{WithKeyTTL(24 * time.Hour), WithClaimTTL(0)}},
+		{name: "claim_ttl_negative", opts: []Option{WithKeyTTL(24 * time.Hour), WithClaimTTL(-time.Second)}},
+		{name: "key_ttl_overridden_to_zero", opts: []Option{WithKeyTTL(24 * time.Hour), WithKeyTTL(0), WithClaimTTL(5 * time.Minute)}},
+		{name: "claim_ttl_overridden_to_negative", opts: []Option{WithKeyTTL(24 * time.Hour), WithClaimTTL(5 * time.Minute), WithClaimTTL(-time.Minute)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := New(tc.opts...)
+			if eng != nil {
+				_ = eng.Close()
+			}
+			if !errors.Is(err, statestore.ErrInvalidArg) {
+				t.Fatalf("New(%s) err = %v, want statestore.ErrInvalidArg", tc.name, err)
+			}
+		})
 	}
 }

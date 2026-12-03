@@ -117,6 +117,9 @@ func newTCPTestCluster(t *testing.T, numRunShards, numIdemShards int) *tcpTestCl
 				engine.WithMaxRuns(1024),
 				engine.WithAuxMaxEntries(2048),
 			},
+
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 24 * time.Hour,
 		})
 		if err != nil {
 			cancel()
@@ -249,6 +252,9 @@ func newSimTestCluster(t *testing.T, baseMS int64, numRunShards, numIdemShards i
 				engine.WithMaxRuns(1024),
 				engine.WithAuxMaxEntries(2048),
 			},
+
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 24 * time.Hour,
 		})
 		if err != nil {
 			cancel()
