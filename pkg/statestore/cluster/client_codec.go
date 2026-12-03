@@ -154,6 +154,7 @@ const (
 	WireErrNeedCatchup
 	WireErrCatchupStalled
 	WireErrCatchupAborted
+	WireErrTransferInProgress
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -355,6 +356,8 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrCatchupStalled, Msg: err.Error()}
 	case errors.Is(err, ErrCatchupAborted):
 		return WireError{Code: WireErrCatchupAborted, Msg: err.Error()}
+	case errors.Is(err, ErrTransferInProgress):
+		return WireError{Code: WireErrTransferInProgress, Msg: err.Error()}
 	default:
 		return WireError{Code: WireErrGeneric, Msg: err.Error()}
 	}
@@ -526,6 +529,8 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(ErrCatchupStalled, we.Msg)
 	case WireErrCatchupAborted:
 		return wrapSentinel(ErrCatchupAborted, we.Msg)
+	case WireErrTransferInProgress:
+		return wrapSentinel(ErrTransferInProgress, we.Msg)
 	default:
 		if we.Msg == "" {
 			return errors.New("cluster: remote error")

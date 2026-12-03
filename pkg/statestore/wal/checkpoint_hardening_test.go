@@ -2,8 +2,10 @@ package wal_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"strings"
 	"sync"
@@ -803,5 +805,412 @@ func TestShardResetAnchor_LiveAndAfterCrashRecovery(t *testing.T) {
 	}
 	if _, ok := w4.ShardResetAnchor(1); ok {
 		t.Fatalf("expected ShardResetAnchor(1) to be cleared after reclaiming reset segment")
+	}
+}
+
+func TestPersistCommittedLSN_RoundTripPiggybackAndFastNoOp(t *testing.T) {
+	fs := newCkptFaultFS(8601)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for i := 1; i <= 50; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("s1-%d", i)),
+		}); err != nil {
+			t.Fatalf("append s1 %d: %v", i, err)
+		}
+	}
+	for i := 1; i <= 30; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 2,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("s2-%d", i)),
+		}); err != nil {
+			t.Fatalf("append s2 %d: %v", i, err)
+		}
+	}
+
+	// RecordCommittedLSN updates in-memory watermark with zero disk I/O.
+	syncsBefore := fs.Stats().SyncDirCount
+	w.RecordCommittedLSN(1, 25)
+	if got := w.CommittedLSN(1); got != 25 {
+		t.Fatalf("CommittedLSN(1) = %d, want 25", got)
+	}
+	if got := w.PersistedCommittedLSN(1); got != 0 {
+		t.Fatalf("PersistedCommittedLSN(1) = %d, want 0 before wal.ckpt write", got)
+	}
+	if got := fs.Stats().SyncDirCount; got != syncsBefore {
+		t.Fatalf("RecordCommittedLSN performed unexpected SyncDir: before=%d after=%d", syncsBefore, got)
+	}
+
+	// SetCheckpoint on another shard piggybacks shard 1's recorded committed LSN
+	// into the same wal.ckpt write with zero extra fsyncs.
+	if err := w.SetCheckpoint(2, 10); err != nil {
+		t.Fatalf("SetCheckpoint(2, 10): %v", err)
+	}
+	if got := w.PersistedCommittedLSN(1); got != 25 {
+		t.Fatalf("PersistedCommittedLSN(1) after piggyback = %d, want 25", got)
+	}
+
+	// PersistCommittedLSN <= already-persisted watermark must be a zero-I/O no-op.
+	syncsBefore = fs.Stats().SyncDirCount
+	if err := w.PersistCommittedLSN(1, 25); err != nil {
+		t.Fatalf("PersistCommittedLSN(1, 25): %v", err)
+	}
+	if err := w.PersistCommittedLSN(1, 20); err != nil {
+		t.Fatalf("PersistCommittedLSN(1, 20): %v", err)
+	}
+	if got := fs.Stats().SyncDirCount; got != syncsBefore {
+		t.Fatalf("PersistCommittedLSN no-op performed disk I/O: before=%d after=%d", syncsBefore, got)
+	}
+
+	// Persist higher committed watermarks for both shards.
+	if err := w.PersistCommittedLSN(1, 45); err != nil {
+		t.Fatalf("PersistCommittedLSN(1, 45): %v", err)
+	}
+	if err := w.PersistCommittedLSN(2, 28); err != nil {
+		t.Fatalf("PersistCommittedLSN(2, 28): %v", err)
+	}
+	if got := w.CommittedLSN(1); got != 45 {
+		t.Fatalf("CommittedLSN(1) = %d, want 45", got)
+	}
+	if got := w.PersistedCommittedLSN(1); got != 45 {
+		t.Fatalf("PersistedCommittedLSN(1) = %d, want 45", got)
+	}
+	if got := w.PersistedCommittedLSN(2); got != 28 {
+		t.Fatalf("PersistedCommittedLSN(2) = %d, want 28", got)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen and verify exact round-trip of both checkpoints and committed LSNs.
+	w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	if got := w2.Checkpoint(1); got != 0 {
+		t.Fatalf("reopened Checkpoint(1) = %d, want 0", got)
+	}
+	if got := w2.Checkpoint(2); got != 10 {
+		t.Fatalf("reopened Checkpoint(2) = %d, want 10", got)
+	}
+	if got := w2.CommittedLSN(1); got != 45 {
+		t.Fatalf("reopened CommittedLSN(1) = %d, want 45", got)
+	}
+	if got := w2.PersistedCommittedLSN(1); got != 45 {
+		t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want 45", got)
+	}
+	if got := w2.CommittedLSN(2); got != 28 {
+		t.Fatalf("reopened CommittedLSN(2) = %d, want 28", got)
+	}
+	if got := w2.PersistedCommittedLSN(2); got != 28 {
+		t.Fatalf("reopened PersistedCommittedLSN(2) = %d, want 28", got)
+	}
+}
+
+func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
+	t.Run("AppendShardReset", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8611))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		for i := 1; i <= 50; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("r-%d", i)),
+			}); err != nil {
+				t.Fatalf("Append %d: %v", i, err)
+			}
+		}
+		if err := w.PersistCommittedLSN(1, 45); err != nil {
+			t.Fatalf("PersistCommittedLSN(45): %v", err)
+		}
+
+		if err := w.AppendShardReset(1, 2, 10, 0xCAFE); err != nil {
+			t.Fatalf("AppendShardReset(10): %v", err)
+		}
+		if got := w.CommittedLSN(1); got != 10 {
+			t.Fatalf("CommittedLSN(1) after reset(10) = %d, want 10", got)
+		}
+		if got := w.PersistedCommittedLSN(1); got != 10 {
+			t.Fatalf("PersistedCommittedLSN(1) after reset(10) = %d, want 10", got)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen after reset(10): %v", err)
+		}
+		if got := w2.CommittedLSN(1); got != 10 {
+			t.Fatalf("reopened CommittedLSN(1) = %d, want 10", got)
+		}
+
+		if err := w2.AppendShardReset(1, 3, 0, 0); err != nil {
+			t.Fatalf("AppendShardReset(0): %v", err)
+		}
+		if got := w2.CommittedLSN(1); got != 0 {
+			t.Fatalf("CommittedLSN(1) after reset(0) = %d, want 0", got)
+		}
+		if err := w2.Close(); err != nil {
+			t.Fatalf("Close w2: %v", err)
+		}
+
+		w3, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen after reset(0): %v", err)
+		}
+		defer func() { _ = w3.Close() }()
+		if got := w3.CommittedLSN(1); got != 0 {
+			t.Fatalf("reopened CommittedLSN(1) after reset(0) = %d, want 0", got)
+		}
+	})
+
+	t.Run("AppendShardTruncate", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8612))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		var hashAt20 uint64
+		for i := 1; i <= 50; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("t-%d", i)),
+			}); err != nil {
+				t.Fatalf("Append %d: %v", i, err)
+			}
+			if i == 20 {
+				st, _ := w.ShardState(1)
+				hashAt20 = st.PrefixHash
+			}
+		}
+		if err := w.PersistCommittedLSN(1, 45); err != nil {
+			t.Fatalf("PersistCommittedLSN(45): %v", err)
+		}
+
+		if err := w.AppendShardTruncate(1, 1, 20, hashAt20); err != nil {
+			t.Fatalf("AppendShardTruncate(20): %v", err)
+		}
+		if got := w.CommittedLSN(1); got != 20 {
+			t.Fatalf("CommittedLSN(1) after truncate(20) = %d, want 20", got)
+		}
+		if got := w.PersistedCommittedLSN(1); got != 20 {
+			t.Fatalf("PersistedCommittedLSN(1) after truncate(20) = %d, want 20", got)
+		}
+
+		// Append 21..30 without raising committedLSN, then truncate to 25:
+		// committedLSN (20) <= targetLSN (25) must remain 20.
+		var hashAt25 uint64
+		for i := 21; i <= 30; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("t2-%d", i)),
+			}); err != nil {
+				t.Fatalf("Append %d: %v", i, err)
+			}
+			if i == 25 {
+				st, _ := w.ShardState(1)
+				hashAt25 = st.PrefixHash
+			}
+		}
+		if err := w.AppendShardTruncate(1, 1, 25, hashAt25); err != nil {
+			t.Fatalf("AppendShardTruncate(25): %v", err)
+		}
+		if got := w.CommittedLSN(1); got != 20 {
+			t.Fatalf("CommittedLSN(1) after truncate(25) = %d, want 20", got)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if got := w2.CommittedLSN(1); got != 20 {
+			t.Fatalf("reopened CommittedLSN(1) = %d, want 20", got)
+		}
+	})
+
+	t.Run("CrashBeforeCkptRewriteClampsCommittedOnOpen", func(t *testing.T) {
+		fs := newCkptFaultFS(8613)
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		var hashAt15 uint64
+		for i := 1; i <= 40; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("c-%d", i)),
+			}); err != nil {
+				t.Fatalf("Append %d: %v", i, err)
+			}
+			if i == 15 {
+				st, _ := w.ShardState(1)
+				hashAt15 = st.PrefixHash
+			}
+		}
+		if err := w.PersistCommittedLSN(1, 38); err != nil {
+			t.Fatalf("PersistCommittedLSN(38): %v", err)
+		}
+		staleBytes := readWALCkptBytes(t, fs.SimFS)
+
+		// Fail wal.ckpt rewrite after RecShardTruncate becomes durable on disk.
+		fs.mu.Lock()
+		fs.failOpen = "wal.ckpt.tmp"
+		fs.mu.Unlock()
+		if err := w.AppendShardTruncate(1, 1, 15, hashAt15); !errors.Is(err, wal.ErrWALHalted) {
+			t.Fatalf("AppendShardTruncate err = %v, want ErrWALHalted", err)
+		}
+		_ = w.Close()
+
+		fs.mu.Lock()
+		fs.failOpen = ""
+		fs.mu.Unlock()
+
+		w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen after crash: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if got := w2.CommittedLSN(1); got != 15 {
+			t.Fatalf("reopened CommittedLSN(1) = %d, want clamped 15", got)
+		}
+		if got := w2.PersistedCommittedLSN(1); got != 15 {
+			t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want clamped 15", got)
+		}
+		if bytes.Equal(readWALCkptBytes(t, fs.SimFS), staleBytes) {
+			t.Fatalf("expected loadCheckpoint to rewrite wal.ckpt after clamping stale committedLSN")
+		}
+	})
+}
+
+func TestLoadCheckpoint_BackwardCompatLegacyV1Format(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(8621))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for i := 1; i <= 30; i++ {
+		if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("s1")}); err != nil {
+			t.Fatalf("append s1: %v", err)
+		}
+	}
+	for i := 1; i <= 20; i++ {
+		if _, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 2, Term: 1, Payload: []byte("s2")}); err != nil {
+			t.Fatalf("append s2: %v", err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Write a raw legacy v1 wal.ckpt:
+	// [0..4) Magic "IWCK", [4..6) Version 1, [6..8) Reserved 0, [8..12) Count 2,
+	// [12..36) two 12-byte entries, [36..40) CRC32C.
+	v1 := make([]byte, 12+2*12+4)
+	copy(v1[0:4], "IWCK")
+	binary.LittleEndian.PutUint16(v1[4:6], 1)
+	binary.LittleEndian.PutUint16(v1[6:8], 0)
+	binary.LittleEndian.PutUint32(v1[8:12], 2)
+	binary.LittleEndian.PutUint32(v1[12:16], 1)
+	binary.LittleEndian.PutUint64(v1[16:24], 21)
+	binary.LittleEndian.PutUint32(v1[24:28], 2)
+	binary.LittleEndian.PutUint64(v1[28:36], 11)
+	crc := crc32.Checksum(v1[:36], crc32.MakeTable(crc32.Castagnoli))
+	binary.LittleEndian.PutUint32(v1[36:40], crc)
+
+	f, err := fs.Open("wal.ckpt")
+	if err != nil {
+		t.Fatalf("open wal.ckpt: %v", err)
+	}
+	if _, err := f.Pwrite(v1, 0); err != nil {
+		t.Fatalf("pwrite v1: %v", err)
+	}
+	if err := f.Truncate(int64(len(v1))); err != nil {
+		t.Fatalf("truncate v1: %v", err)
+	}
+	if err := f.Fdatasync(); err != nil {
+		t.Fatalf("fdatasync v1: %v", err)
+	}
+	_ = f.Close()
+	if err := fs.SyncDir(); err != nil {
+		t.Fatalf("SyncDir: %v", err)
+	}
+
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open with legacy v1 wal.ckpt: %v", err)
+	}
+	if got := w2.Checkpoint(1); got != 21 {
+		t.Fatalf("Checkpoint(1) from v1 = %d, want 21", got)
+	}
+	if got := w2.Checkpoint(2); got != 11 {
+		t.Fatalf("Checkpoint(2) from v1 = %d, want 11", got)
+	}
+	if got := w2.CommittedLSN(1); got != 0 {
+		t.Fatalf("CommittedLSN(1) from v1 = %d, want 0", got)
+	}
+	if got := w2.CommittedLSN(2); got != 0 {
+		t.Fatalf("CommittedLSN(2) from v1 = %d, want 0", got)
+	}
+
+	// Upgrading to v2 via PersistCommittedLSN must preserve existing checkpoints.
+	if err := w2.PersistCommittedLSN(1, 25); err != nil {
+		t.Fatalf("PersistCommittedLSN(1, 25): %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close w2: %v", err)
+	}
+
+	w3, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open after v2 upgrade: %v", err)
+	}
+	defer func() { _ = w3.Close() }()
+	if got := w3.Checkpoint(1); got != 21 {
+		t.Fatalf("Checkpoint(1) after v2 upgrade = %d, want 21", got)
+	}
+	if got := w3.Checkpoint(2); got != 11 {
+		t.Fatalf("Checkpoint(2) after v2 upgrade = %d, want 11", got)
+	}
+	if got := w3.CommittedLSN(1); got != 25 {
+		t.Fatalf("CommittedLSN(1) after v2 upgrade = %d, want 25", got)
+	}
+	if got := w3.CommittedLSN(2); got != 0 {
+		t.Fatalf("CommittedLSN(2) after v2 upgrade = %d, want 0", got)
 	}
 }

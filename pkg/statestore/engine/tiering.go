@@ -1084,9 +1084,10 @@ func (e *Engine) flushRunWithOpts(
 		}
 
 		lastMutLSN := sp.syncMeta[slot].LastMutLSN
+		var commitPoint uint64
 		if e.commitTrackingEnabled.Load() {
-			committed := e.committedLSN.Load()
-			if lastMutLSN > committed || sp.syncMeta[slot].InFlightLSN > committed {
+			commitPoint = e.committedLSN.Load()
+			if lastMutLSN > commitPoint || sp.syncMeta[slot].InFlightLSN > commitPoint {
 				sp.mu.Unlock()
 				return false, nil
 			}
@@ -1160,11 +1161,15 @@ func (e *Engine) flushRunWithOpts(
 		_ = slot
 		sp.mu.Unlock()
 
-		// Ensure this run's flushedLSN is durable in the WAL before writing to
-		// cold so cold FlushedLSN never overtakes WAL DurableLSN.
+		// Ensure this run's flushedLSN is durable in the WAL and the commit
+		// point is durably persisted in wal.ckpt before writing to cold so cold
+		// state never overtakes WAL durability or the persisted commit point.
 		var writeErr error
 		if e.wal != nil && flushedLSN > e.shardDurableLSN() {
 			writeErr = e.wal.Flush()
+		}
+		if writeErr == nil && e.wal != nil && commitPoint > 0 {
+			writeErr = e.persistCommitPointForExternalWrite(min(commitPoint, e.shardDurableLSN()))
 		}
 
 		var newLoc cold.ColdLoc
@@ -1322,6 +1327,7 @@ func (e *Engine) flushRunsBatch(
 		walDurable = e.shardDurableLSN()
 	}
 	chunkNeedsWALFlush := false
+	var chunkCommitPoint uint64
 	// runs with a cold base flush one at a time through AppendDelta, which
 	// has no batch form.  they flush after the hot runs, so they do not split
 	// the hot batches into more Fdatasyncs.
@@ -1375,6 +1381,7 @@ func (e *Engine) flushRunsBatch(
 			datas = datas[:0]
 			batchPages = 0
 			chunkNeedsWALFlush = false
+			chunkCommitPoint = 0
 		}()
 
 		if chunkNeedsWALFlush && e.wal != nil {
@@ -1385,6 +1392,17 @@ func (e *Engine) flushRunsBatch(
 				return err
 			}
 			walDurable = e.shardDurableLSN()
+		}
+		if e.wal != nil && chunkCommitPoint > 0 && e.commitTrackingEnabled.Load() {
+			if chunkCommitPoint > walDurable {
+				walDurable = e.shardDurableLSN()
+			}
+			if err := e.persistCommitPointForExternalWrite(min(chunkCommitPoint, walDurable)); err != nil {
+				if cErr := commitRange(batch, nil); cErr != nil {
+					return cErr
+				}
+				return err
+			}
 		}
 
 		locs, writeErr := e.cold.WriteRunsBatch(datas)
@@ -1422,9 +1440,10 @@ func (e *Engine) flushRunsBatch(
 		}
 
 		lastMutLSN := sp.syncMeta[slot].LastMutLSN
+		var commitPoint uint64
 		if e.commitTrackingEnabled.Load() {
-			committed := e.committedLSN.Load()
-			if lastMutLSN > committed || sp.syncMeta[slot].InFlightLSN > committed {
+			commitPoint = e.committedLSN.Load()
+			if lastMutLSN > commitPoint || sp.syncMeta[slot].InFlightLSN > commitPoint {
 				sp.mu.Unlock()
 				continue
 			}
@@ -1483,6 +1502,9 @@ func (e *Engine) flushRunsBatch(
 		ent.TierState = TierFlushing
 		sp.mu.Unlock()
 
+		if commitPoint > chunkCommitPoint {
+			chunkCommitPoint = commitPoint
+		}
 		batch = append(batch, stagedItem{
 			runID:      runID,
 			hint:       hint,
@@ -1823,6 +1845,11 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 				watermarkExpMS = max(minSkippedAgedExpMS-1, 0)
 			}
 		}
+		if commitTracking {
+			if err := e.persistCommittedBeforeAuxWrite(maxIdemLSN, committedLSN); err != nil {
+				return 0, 0, err
+			}
+		}
 		if err := e.auxSpill.SpillIdemWithWatermark(idemCands, watermarkExpMS); err != nil {
 			return 0, 0, err
 		}
@@ -1912,6 +1939,12 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 	// 4. Durably persist claim spill segment, emit IsReleased:true overrides for
 	// any claims concurrently released/replaced during the write, then free slots.
 	if len(claimCands) > 0 {
+		if commitTracking {
+			if err := e.persistCommittedBeforeAuxWrite(maxClaimLSN, committedLSN); err != nil {
+				e.rollbackSpillingClaims(claimCands)
+				return idemSpilled, claimsSpilled, err
+			}
+		}
 		removed, _, err := e.commitSpilledClaimsLocked(claimCands, nil)
 		claimsSpilled = removed
 		if err != nil {
@@ -1942,7 +1975,7 @@ func (e *Engine) spillIdemStripeIfConfigured(stripeIdx int) (int, error) {
 	defer e.auxSpillMu.Unlock()
 
 	nowMS := e.nowMS()
-	commitTracking := e.commitTrackingEnabled.Load() && e.replayActive.Load() == 0
+	commitTracking := e.commitTrackingEnabled.Load()
 	var committedLSN uint64
 	if commitTracking {
 		committedLSN = e.committedLSN.Load()
@@ -2036,6 +2069,11 @@ func (e *Engine) spillIdemStripeIfConfigured(stripeIdx int) (int, error) {
 	if len(cands) == 0 {
 		return 0, nil
 	}
+	if commitTracking {
+		if err := e.persistCommittedBeforeAuxWrite(maxLSN, committedLSN); err != nil {
+			return 0, err
+		}
+	}
 	if err := e.auxSpill.SpillIdem(cands); err != nil {
 		return 0, err
 	}
@@ -2086,7 +2124,7 @@ func (e *Engine) spillClaimStripeIfConfigured(stripeIdx int) (int, error) {
 	defer e.auxSpillMu.Unlock()
 
 	nowMS := e.nowMS()
-	commitTracking := e.commitTrackingEnabled.Load() && e.replayActive.Load() == 0
+	commitTracking := e.commitTrackingEnabled.Load()
 	var committedLSN uint64
 	if commitTracking {
 		committedLSN = e.committedLSN.Load()
@@ -2179,6 +2217,12 @@ func (e *Engine) spillClaimStripeIfConfigured(stripeIdx int) (int, error) {
 	if len(cands) == 0 {
 		return 0, nil
 	}
+	if commitTracking {
+		if err := e.persistCommittedBeforeAuxWrite(maxLSN, committedLSN); err != nil {
+			e.rollbackSpillingClaims(cands)
+			return 0, err
+		}
+	}
 	_, removedTarget, err := e.commitSpilledClaimsLocked(cands, st)
 	if err != nil {
 		return 0, err
@@ -2205,31 +2249,35 @@ func (e *Engine) spillClaimStripeIfConfigured(stripeIdx int) (int, error) {
 // without consulting auxSpill) until the IsReleased:true override segment is
 // durably persisted, eliminating the window where a released claim could be
 // observed as held on disk. Caller must hold e.auxSpillMu.Lock().
+func (e *Engine) rollbackSpillingClaims(cands []spilledClaimEntry) {
+	for _, cand := range cands {
+		cst := e.claims.stripeFor(cand.Key)
+		cst.mu.Lock()
+		if len(cst.slots) > 0 {
+			if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
+				cur := &cst.slots[slot]
+				if cur.occupied && cur.keyDigest == cand.Key {
+					if cur.token == cand.Token {
+						cur.spilling = false
+					} else if cur.overridePending > 0 {
+						cur.overridePending--
+					}
+					if cur.released && !cur.spilling && cur.overridePending == 0 {
+						cst.freeSlotLocked(slot)
+					}
+				}
+			}
+		}
+		cst.mu.Unlock()
+	}
+}
+
 func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStripe *claimStripe) (removed int, removedInTrack int, err error) {
 	if len(cands) == 0 {
 		return 0, 0, nil
 	}
 	if err := e.auxSpill.SpillClaims(cands); err != nil {
-		for _, cand := range cands {
-			cst := e.claims.stripeFor(cand.Key)
-			cst.mu.Lock()
-			if len(cst.slots) > 0 {
-				if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
-					cur := &cst.slots[slot]
-					if cur.occupied && cur.keyDigest == cand.Key {
-						if cur.token == cand.Token {
-							cur.spilling = false
-						} else if cur.overridePending > 0 {
-							cur.overridePending--
-						}
-						if cur.released && !cur.spilling && cur.overridePending == 0 {
-							cst.freeSlotLocked(slot)
-						}
-					}
-				}
-			}
-			cst.mu.Unlock()
-		}
+		e.rollbackSpillingClaims(cands)
 		return 0, 0, err
 	}
 
@@ -2237,24 +2285,29 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 	for _, cand := range cands {
 		cst := e.claims.stripeFor(cand.Key)
 		cst.mu.Lock()
+		needOverride := true
 		if len(cst.slots) > 0 {
 			if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
 				cur := &cst.slots[slot]
-				if cur.occupied &&
-					cur.keyDigest == cand.Key &&
-					cur.token == cand.Token &&
-					cur.expiresAtMS == cand.ExpiresAtMS &&
-					!cur.released {
-					cst.freeSlotLocked(slot)
-					removed++
-					if cst == trackStripe {
-						removedInTrack++
-					}
-					cst.mu.Unlock()
-					continue
-				}
 				if cur.occupied && cur.keyDigest == cand.Key {
-					if cur.token == cand.Token {
+					if cur.token == cand.Token && !cur.released {
+						if cur.expiresAtMS == cand.ExpiresAtMS {
+							cst.freeSlotLocked(slot)
+							removed++
+							if cst == trackStripe {
+								removedInTrack++
+							}
+						} else {
+							// Claim was renewed to a later expiry while spilling:
+							// keep the renewed entry hot in RAM and mark it
+							// everSpilled so a future Release emits an
+							// IsReleased override without invalidating the
+							// active claim token in auxSpill.
+							cur.spilling = false
+							cur.everSpilled = true
+						}
+						needOverride = false
+					} else if cur.token == cand.Token {
 						cur.spilling = false
 						cur.overridePending++
 					}
@@ -2265,9 +2318,12 @@ func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStrip
 			}
 		}
 		cst.mu.Unlock()
-		// Slot was released while spilling, renewed, replaced by a newer claim
-		// token, or already freed: emit an IsReleased:true override for
-		// cand.Token before freeing any pinned released=true slot.
+		if !needOverride {
+			continue
+		}
+		// Slot was released while spilling, replaced by a newer claim token,
+		// or already freed: emit an IsReleased:true override for cand.Token
+		// before freeing any pinned released=true slot.
 		releasedOverrides = append(releasedOverrides, spilledClaimEntry{
 			Key:         cand.Key,
 			Token:       cand.Token,
@@ -2447,7 +2503,7 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 				return err
 			}
 		}
-		durableLSN = e.coldTombstoneDurableLSN()
+		durableLSN = e.coldTombstoneEligibleLSN()
 		hasWAL = true
 	}
 	// Snapshot cold-delete pins whose tombstones have ALREADY been queued into
@@ -2467,6 +2523,12 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 		}
 	}
 	e.tombMu.Unlock()
+
+	if hasWAL && e.commitTrackingEnabled.Load() && durableLSN > 0 && (len(queuedSnap) > 0 || e.cold.PendingTombstones() > 0) {
+		if err := e.persistCommitPointForExternalWrite(durableLSN); err != nil {
+			return err
+		}
+	}
 
 	var (
 		flushed []cold.TombstoneEntry
@@ -2567,6 +2629,9 @@ func (e *Engine) queuedColdTombstone(rc *replayCtx) (bool, error) {
 		return false, nil
 	}
 	if rc != nil && rc.skipTombFlush {
+		if e.commitTrackingEnabled.Load() && rc.lsn > e.committedLSN.Load() {
+			return false, nil
+		}
 		// the flusher starts after WAL replay.  replay locks the WAL, and the
 		// records it replays are durable, so the WAL is not flushed here.
 		return false, e.flushColdTombstonesUnlocked(false)

@@ -140,7 +140,10 @@ func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
 	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: curVer})
 
 	candidates := c.candidateAddrs()
-	var lastErr error
+	var (
+		lastErr  error
+		emptyTbl *Table
+	)
 	for _, addr := range candidates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -163,9 +166,19 @@ func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
 			continue
 		}
 		if tbl != nil {
+			if tbl.Version == 0 && len(tbl.Shards) == 0 {
+				if emptyTbl == nil {
+					emptyTbl = tbl
+				}
+				continue
+			}
 			c.storeTableIfNewer(tbl)
 			return c.table.Load(), nil
 		}
+	}
+	if emptyTbl != nil {
+		c.storeTableIfNewer(emptyTbl)
+		return c.table.Load(), nil
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -427,7 +440,14 @@ func (c *Client) routeAndCallWithPolicy(
 		}
 
 		lastAddr = targetAddr
-		respID, respBytes, rpcErr := c.callNode(ctx, targetAddr, msgID, payload, forceBulk, idempotent)
+		callBulk := forceBulk
+		if !callBulk && msgID == MsgCreateRun && len(payload) > MaxSmallFrameBytes-32*1024 {
+			// CreateRunResp echoes the created state with initialized metadata;
+			// route requests near MaxSmallFrameBytes over the bulk lane so the
+			// response never overflows the control lane post-commit.
+			callBulk = true
+		}
+		respID, respBytes, rpcErr := c.callNode(ctx, targetAddr, msgID, payload, callBulk, idempotent)
 		*bp = payload[:0]
 		releaseBinBuf(bp)
 		if rpcErr != nil {

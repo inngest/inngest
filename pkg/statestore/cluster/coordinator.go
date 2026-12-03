@@ -123,6 +123,7 @@ type MemCoordinator struct {
 	changed  chan struct{}
 	isLeader bool
 	closed   bool
+	onApply  func(cmd Command, prev, next *Table)
 }
 
 // NewMemCoordinator creates an in-memory Coordinator acting as the active
@@ -193,6 +194,15 @@ func (c *MemCoordinator) Watch(ctx context.Context, afterVersion uint64) (*Table
 	}
 }
 
+// SetOnApply registers an optional observer invoked synchronously in commit
+// order whenever Propose commits a table transition. The callback must not
+// re-enter the MemCoordinator.
+func (c *MemCoordinator) SetOnApply(fn func(cmd Command, prev, next *Table)) {
+	c.mu.Lock()
+	c.onApply = fn
+	c.mu.Unlock()
+}
+
 // Propose applies cmd deterministically to the routing table if this instance
 // is the leader.
 func (c *MemCoordinator) Propose(ctx context.Context, cmd Command) (*Table, error) {
@@ -211,13 +221,17 @@ func (c *MemCoordinator) Propose(ctx context.Context, cmd Command) (*Table, erro
 			cmd.LeaderNowMS = nowMS
 		}
 	}
-	next, err := c.table.Apply(cmd)
+	prev := c.table
+	next, err := prev.Apply(cmd)
 	if err != nil {
 		return nil, err
 	}
 	c.table = next
 	if next.LeaseTTLMS > 0 || next.MaxDriftMS > 0 {
 		c.leases.SetBounds(next.LeaseTTL(), next.MaxDrift())
+	}
+	if c.onApply != nil {
+		c.onApply(cmd, prev, next)
 	}
 	close(c.changed)
 	c.changed = make(chan struct{})

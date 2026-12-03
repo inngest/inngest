@@ -189,6 +189,7 @@ type gateClusterOpts struct {
 	engineOpts      []engine.Option
 	partitionable   bool
 	prodTopology    bool
+	traceSink       func(cluster.TraceEvent)
 }
 
 type gateCluster struct {
@@ -274,8 +275,8 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 		cc = *opts.controllerCfg
 	}
 	cc.Clock = clk
-	if cc.TransferPrepareFunc == nil {
-		cc.TransferPrepareFunc = gc.sendTransferPrepare
+	if cc.TransferPrimaryFunc == nil {
+		cc.TransferPrimaryFunc = gc.sendTransferPrimary
 	}
 	if cc.PrimaryShrinkFunc == nil {
 		cc.PrimaryShrinkFunc = gc.sendPrimaryShrink
@@ -377,11 +378,11 @@ func (gc *gateCluster) pickLiveControlNode(excludeID string) *cluster.Node {
 	return nil
 }
 
-func (gc *gateCluster) sendTransferPrepare(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
-	if sender := gc.pickLiveControlNode(nodeID); sender != nil {
-		return sender.SendTransferPrepare(ctx, nodeID, shardID, expectedTerm)
+func (gc *gateCluster) sendTransferPrimary(ctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+	if sender := gc.pickLiveControlNode(fromNodeID); sender != nil {
+		return sender.SendTransferPrimary(ctx, fromNodeID, shardID, toNodeID, expectedTerm)
 	}
-	return cluster.TransferPrepareResult{}, cluster.ErrPeerUnavailable
+	return cluster.ErrPeerUnavailable
 }
 
 func (gc *gateCluster) sendPrimaryShrink(ctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
@@ -457,8 +458,8 @@ func (gc *gateCluster) ctrlForNode(nodeID string) *cluster.Controller {
 		cc = *gc.opts.controllerCfg
 	}
 	cc.Clock = gc.clk
-	if cc.TransferPrepareFunc == nil {
-		cc.TransferPrepareFunc = gc.sendTransferPrepare
+	if cc.TransferPrimaryFunc == nil {
+		cc.TransferPrimaryFunc = gc.sendTransferPrimary
 	}
 	if cc.PrimaryShrinkFunc == nil {
 		cc.PrimaryShrinkFunc = gc.sendPrimaryShrink
@@ -485,6 +486,7 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		CommitLevel:     gc.opts.commitLevel,
 		ReportInterval:  gc.opts.reportInterval,
 		EngineOpts:      gc.opts.engineOpts,
+		TraceSink:       gc.opts.traceSink,
 	})
 	if err != nil {
 		return err
@@ -1529,6 +1531,10 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 					}
 					switch workerID % 3 {
 					case 0: // SaveStep writer
+						if prim.replica.CheckPrimaryWrite() != nil {
+							runtime.Gosched()
+							continue
+						}
 						id, ok := pickRun(rng)
 						if !ok {
 							continue
@@ -1547,6 +1553,10 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 							poolMu.Unlock()
 						}
 					case 1: // LoadSteps + LoadMetadata reader
+						if prim.replica.CheckPrimaryRead() != nil {
+							runtime.Gosched()
+							continue
+						}
 						id, ok := pickRun(rng)
 						if !ok {
 							continue
@@ -1554,6 +1564,10 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 						_, _ = prim.eng.LoadSteps(ctx, id)
 						_, _ = prim.eng.LoadMetadata(ctx, id)
 					case 2: // Delete + Create overlapping run churner
+						if prim.replica.CheckPrimaryWrite() != nil {
+							runtime.Gosched()
+							continue
+						}
 						if rng.IntN(2) == 0 {
 							id, ok := pickRun(rng)
 							if ok {
@@ -1590,11 +1604,17 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			}
 			newP := nodes[newPID]
 
-			// Elect new primary with NewInSync=[newP] so it operates while
-			// oldP executes deposition recovery. Apply tblNext to oldP first to
-			// depose it atomically while worker goroutines hammer it.
+			// In CatchupRejoin mode, elect newP with NewInSync=[newP] so oldP
+			// rejoins via 3-phase catchup while workers hammer newP. In
+			// RebuildFromWAL mode, keep oldP in NewInSync=[newP, oldP] so newP
+			// reconciles any uncommitted suffix on oldP in-band via
+			// NeedTruncate -> ModeRecovering (TruncateWAL + RebuildFromWAL).
 			sr, _ := coord.Table().Shard(1)
 			newTerm, _, _, _ := newP.eng.WALState()
+			newInSync := []string{newP.id}
+			if !forceCatchup {
+				newInSync = []string{newP.id, oldP.id}
+			}
 			tblNext, err := coord.Propose(ctx, cluster.Command{
 				Type:            cluster.CmdElectPrimary,
 				ShardID:         1,
@@ -1603,7 +1623,7 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				NodeID:          newP.id,
 				CandidateBootID: coord.Table().Nodes[newP.id].BootID,
 				CandidateTerm:   newTerm,
-				NewInSync:       []string{newP.id},
+				NewInSync:       newInSync,
 			})
 			if err != nil {
 				t.Fatalf("round %d CmdElectPrimary(%s): %v", round, newP.id, err)
@@ -1622,8 +1642,8 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			})
 			curPrim.Store(newP)
 
-			// Let workers hammer the new primary concurrently while oldP executes
-			// RecoverFromDeposition!
+			// Let workers hammer the new primary concurrently while oldP finishes
+			// deposition recovery / catchup.
 			time.Sleep(15 * time.Millisecond)
 
 			if !forceCatchup {
@@ -1632,10 +1652,6 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				}
 				if err := oldP.replica.ApplyTable(ctx, coord.Table()); err != nil {
 					t.Fatalf("round %d oldP ApplyTable: %v", round, err)
-				}
-				_, rebuiltLSN, _, _ := oldP.eng.WALState()
-				if rep := newP.replica.Replicator(); rep != nil {
-					rep.RegisterExpanding(oldP.id, coord.Table().Nodes[oldP.id].BootID, rebuiltLSN+1)
 				}
 			} else {
 				catchupFS := sim.NewSimFS(sim.NewRand(uint64(50_000 + round)))

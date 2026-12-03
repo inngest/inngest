@@ -226,6 +226,18 @@ func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	after, _ = coord.Table().Shard(s.ShardID)
 	pNode, _ := coord.Table().Node(oldPrimary)
 	_, err = coord.Propose(ctx, cluster.Command{
+		Type:            cluster.CmdBeginExpand,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   after.Epoch,
+		ExpectedTerm:    after.Term,
+		ProposerNodeID:  after.Primary,
+		ProposerBootID:  after.PrimaryBootID,
+		CandidateBootID: pNode.BootID,
+		NodeID:          oldPrimary,
+	})
+	require.NoError(t, err)
+	after, _ = coord.Table().Shard(s.ShardID)
+	_, err = coord.Propose(ctx, cluster.Command{
 		Type:            cluster.CmdExpandInSync,
 		ShardID:         s.ShardID,
 		ExpectedEpoch:   after.Epoch,
@@ -363,9 +375,20 @@ func TestAuthoritativeRestartSelectsHighestTermLSN(t *testing.T) {
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock: clk,
-		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+		TransferPrimaryFunc: func(pctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 			sr, _ := coord.Table().Shard(shardID)
-			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  coord.Table().Nodes[fromNodeID].BootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: coord.Table().Nodes[toNodeID].BootID,
+			})
+			return pErr
 		},
 	})
 	require.NoError(t, ctrl.Step(ctx))
@@ -624,6 +647,18 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 	for attempt := 2; attempt <= 3; attempt++ {
 		s, _ = coord.Table().Shard(s.ShardID)
 		_, err = coord.Propose(ctx, cluster.Command{
+			Type:            cluster.CmdBeginExpand,
+			ShardID:         s.ShardID,
+			ExpectedEpoch:   s.Epoch,
+			ExpectedTerm:    s.Term,
+			ProposerNodeID:  s.Primary,
+			ProposerBootID:  s.PrimaryBootID,
+			CandidateBootID: flappyBoot,
+			NodeID:          flappyNode,
+		})
+		require.NoError(t, err)
+		s, _ = coord.Table().Shard(s.ShardID)
+		_, err = coord.Propose(ctx, cluster.Command{
 			Type:            cluster.CmdExpandInSync,
 			ShardID:         s.ShardID,
 			ExpectedEpoch:   s.Epoch,
@@ -681,9 +716,20 @@ func TestSlowPrimaryZeroRFDipTransfer(t *testing.T) {
 		Clock:                  clk,
 		SlowPrimaryThresholdUS: 8000,
 		SlowPrimaryDuration:    5 * time.Second,
-		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+		TransferPrimaryFunc: func(pctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 			sr, _ := coord.Table().Shard(shardID)
-			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  coord.Table().Nodes[fromNodeID].BootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: coord.Table().Nodes[toNodeID].BootID,
+			})
+			return pErr
 		},
 	})
 
@@ -789,9 +835,20 @@ func TestPlannedRFPlusOneDrainNeverDipsBelowRF(t *testing.T) {
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock: clk,
-		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+		TransferPrimaryFunc: func(pctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 			sr, _ := coord.Table().Shard(shardID)
-			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  coord.Table().Nodes[fromNodeID].BootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: coord.Table().Nodes[toNodeID].BootID,
+			})
+			return pErr
 		},
 		PrimaryShrinkFunc: func(pctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
 			_, pErr := coord.Propose(pctx, cluster.Command{
@@ -822,6 +879,18 @@ func TestPlannedRFPlusOneDrainNeverDipsBelowRF(t *testing.T) {
 	require.Equal(t, drainingPrimary, s.Primary)
 
 	// Replacement finishes catch-up and joins InSync -> len(InSync) == 3.
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:            cluster.CmdBeginExpand,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		ProposerNodeID:  s.Primary,
+		ProposerBootID:  s.PrimaryBootID,
+		CandidateBootID: coord.Table().Nodes[replacement].BootID,
+		NodeID:          replacement,
+	})
+	require.NoError(t, err)
+	s, _ = coord.Table().Shard(s.ShardID)
 	_, err = coord.Propose(ctx, cluster.Command{
 		Type:            cluster.CmdExpandInSync,
 		ShardID:         s.ShardID,
@@ -930,9 +999,20 @@ func TestNonISRReplicaBlockedFromElectionWhenSoleInSyncPrimaryCrashes(t *testing
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock: clk,
-		TransferPrepareFunc: func(_ context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+		TransferPrimaryFunc: func(pctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 			sr, _ := coord.Table().Shard(shardID)
-			return cluster.TransferPrepareResult{BootID: coord.Table().Nodes[nodeID].BootID, Term: expectedTerm, Epoch: sr.Epoch}, nil
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  coord.Table().Nodes[fromNodeID].BootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: coord.Table().Nodes[toNodeID].BootID,
+			})
+			return pErr
 		},
 	})
 	require.NoError(t, ctrl.Step(ctx))

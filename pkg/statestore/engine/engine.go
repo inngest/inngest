@@ -107,6 +107,8 @@ type engineConfig struct {
 	mutObserver        MutationObserver
 	readCommitWaiter   ReadCommitWaiter
 	reclaimHookWithLSN ReclaimWithLSNFunc
+	commitTracking     bool
+	startFenced        bool
 }
 
 // WithClock injects a deterministic or real Clock (defaults to sys.NewRealClock()).
@@ -435,6 +437,7 @@ type Engine struct {
 	readCommitWaiter      ReadCommitWaiter
 	reclaimHookWithLSN    ReclaimWithLSNFunc
 	replayActive          atomic.Int32
+	inWALRecovery         atomic.Bool
 	recentDelMu           sync.Mutex
 	recentDeletes         []DeletedTombstoneInfo
 
@@ -447,6 +450,10 @@ type Engine struct {
 	// Unapplied durable replicated records buffered on followers until
 	// LeaderCommittedLSN advances or promotion flushes them (protected by applyMu).
 	pendingReplicated []wal.Record
+	// pendingMinLSN mirrors pendingReplicated[0].LSN (or 1 when front LSN is 0;
+	// 0 when pendingReplicated is empty) so checkpoint/tombstone/barrier paths
+	// can atomically clamp strictly below the first unapplied record.
+	pendingMinLSN atomic.Uint64
 
 	// Run age at Delete histogram buckets for canary FlushAge tuning:
 	// [0]<=1s, [1]<=10s, [2]<=60s, [3]<=5m, [4]<=15m, [5]<=1h, [6]<=24h, [7]>24h.
@@ -803,6 +810,12 @@ func New(opts ...Option) (*Engine, error) {
 	e.coldDelCond = sync.NewCond(&e.coldDelMu)
 	e.snapshotPauseCond = sync.NewCond(&e.snapshotPauseMu)
 	e.walDelayNS.Store(int64(cfg.walDelay))
+	if cfg.startFenced {
+		e.fenced.Store(true)
+	}
+	if cfg.commitTracking {
+		e.commitTrackingEnabled.Store(true)
+	}
 	e.refreshCommitTrackingLocked()
 	engRef.Store(e)
 	if walStore != nil {
@@ -811,10 +824,29 @@ func New(opts ...Option) (*Engine, error) {
 		// WAL rejects a record below it.
 		st, _ := walStore.ShardState(e.shardID)
 		e.term.Store(st.LastTerm)
-		if walStore.PerShardLSN() {
-			e.committedLSN.Store(st.DurableLSN)
+		durableLSN := st.DurableLSN
+		if !walStore.PerShardLSN() {
+			durableLSN = walStore.DurableLSN()
+		}
+		if e.commitTrackingEnabled.Load() {
+			// Initialize committedLSN from the durably persisted commit point
+			// (or max(0, ckpt-1)), capped at durableLSN, so committed state
+			// already materialized outside the WAL is immediately known
+			// committed while anything strictly above stays uncommitted until
+			// confirmed by the primary.
+			initCommit := walStore.CommittedLSN(e.shardID)
+			if ckpt := walStore.Checkpoint(e.shardID); ckpt > 0 && ckpt-1 > initCommit {
+				initCommit = ckpt - 1
+			}
+			if initCommit > durableLSN {
+				initCommit = durableLSN
+			}
+			e.committedLSN.Store(initCommit)
+			if initCommit > 0 {
+				walStore.RecordCommittedLSN(e.shardID, initCommit)
+			}
 		} else {
-			e.committedLSN.Store(walStore.DurableLSN())
+			e.committedLSN.Store(durableLSN)
 		}
 	}
 	if cfg.walCoord != nil {
@@ -999,6 +1031,7 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.pendingReplicated = nil
+	e.pendingMinLSN.Store(0)
 	e.broadcastCommitWaiters()
 	e.notifySnapshotPauseChanged()
 	e.notifyFlushDone()
@@ -2619,7 +2652,9 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		var flushed []cold.TombstoneEntry
 		_, flushed, coldDelErr = e.cold.DeleteRunWithLSN(id.RunID, gen, oldColdLoc, delLSN)
 		if len(flushed) > 0 {
-			e.clearFlushedColdDeletes(flushed)
+			if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
+				advanceAtomicMax(&e.coldMaxFlushedLSN, maxTombLSN)
+			}
 		}
 		if coldDelErr != nil {
 			e.clearUnpersistedColdDelete(id.RunID, gen)
@@ -4081,7 +4116,9 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, id
 			// future cold flush of the migrated run strictly dominates oldColdGen.
 			_, flushed, cErr := e.cold.DeleteRunWithLSN(id.RunID, oldColdGen, oldColdLoc, walLSN)
 			if len(flushed) > 0 {
-				e.clearFlushedColdDeletes(flushed)
+				if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
+					advanceAtomicMax(&e.coldMaxFlushedLSN, maxTombLSN)
+				}
 			}
 			if cErr != nil {
 				e.clearUnpersistedColdDelete(id.RunID, oldColdGen)
@@ -6802,17 +6839,24 @@ func (e *Engine) releaseFinalizationByKey(relCtx context.Context, runID ulid.ULI
 		e.auxSpillMu.Lock()
 		recheckNowMS := e.nowMS()
 		var sErr error
-		if e.auxSpill.MayContainClaim(ck, recheckNowMS) {
+		commitTracking := e.commitTrackingEnabled.Load()
+		committedLSN := e.committedLSN.Load()
+		if (!commitTracking || releaseLSN <= committedLSN) && e.auxSpill.MayContainClaim(ck, recheckNowMS) {
 			curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, recheckNowMS)
 			if rErr != nil {
 				sErr = rErr
 			} else if curFound && curSpilled.Token == claimToken {
-				sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{{
-					Key:         ck,
-					Token:       claimToken,
-					ExpiresAtMS: curSpilled.ExpiresAtMS,
-					IsReleased:  true,
-				}})
+				if commitTracking {
+					sErr = e.persistCommittedBeforeAuxWrite(releaseLSN, committedLSN)
+				}
+				if sErr == nil {
+					sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{{
+						Key:         ck,
+						Token:       claimToken,
+						ExpiresAtMS: curSpilled.ExpiresAtMS,
+						IsReleased:  true,
+					}})
+				}
 				if sErr == nil && releaseLSN > 0 {
 					advanceAtomicMax(&e.auxSpillMaxLSN, releaseLSN)
 				}
@@ -6893,17 +6937,24 @@ func (e *Engine) releaseFinalizationByKey(relCtx context.Context, runID ulid.ULI
 			}
 			curSt.mu.Unlock()
 			var sErr error
-			if !newerHot {
+			commitTracking := e.commitTrackingEnabled.Load()
+			committedLSN := e.committedLSN.Load()
+			if !newerHot && (!commitTracking || releaseLSN <= committedLSN) {
 				curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, recheckNowMS)
 				if rErr != nil {
 					sErr = rErr
 				} else if curFound && curSpilled.Token == claimToken {
-					sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{{
-						Key:         ck,
-						Token:       claimToken,
-						ExpiresAtMS: curSpilled.ExpiresAtMS,
-						IsReleased:  true,
-					}})
+					if commitTracking {
+						sErr = e.persistCommittedBeforeAuxWrite(releaseLSN, committedLSN)
+					}
+					if sErr == nil {
+						sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{{
+							Key:         ck,
+							Token:       claimToken,
+							ExpiresAtMS: curSpilled.ExpiresAtMS,
+							IsReleased:  true,
+						}})
+					}
 					if sErr == nil && releaseLSN > 0 {
 						advanceAtomicMax(&e.auxSpillMaxLSN, releaseLSN)
 					}
@@ -7028,17 +7079,27 @@ func (e *Engine) RenewFinalizationByID(ctx context.Context, md statev2.Metadata,
 				}
 			}
 			e.auxSpillMu.Lock()
-			sErr := e.auxSpill.SpillClaims([]spilledClaimEntry{{
-				Key:         ck,
-				Token:       token,
-				ExpiresAtMS: newExpiresAtMS,
-				IsReleased:  false,
-			}})
+			var sErr error
+			commitTracking := e.commitTrackingEnabled.Load()
+			committedLSN := e.committedLSN.Load()
+			if !commitTracking || renewLSN <= committedLSN {
+				if commitTracking {
+					sErr = e.persistCommittedBeforeAuxWrite(renewLSN, committedLSN)
+				}
+				if sErr == nil {
+					sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{{
+						Key:         ck,
+						Token:       token,
+						ExpiresAtMS: newExpiresAtMS,
+						IsReleased:  false,
+					}})
+				}
+			}
 			e.auxSpillMu.Unlock()
 			if sErr != nil {
 				return false, sErr
 			}
-			if renewLSN > 0 {
+			if (!commitTracking || renewLSN <= committedLSN) && renewLSN > 0 {
 				advanceAtomicMax(&e.auxSpillMaxLSN, renewLSN)
 			}
 			return true, nil

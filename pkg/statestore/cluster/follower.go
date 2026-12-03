@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -52,12 +53,32 @@ type Follower struct {
 	prefixHash              uint64
 	needsCatchup            bool
 	applyDiverged           bool
+	truncating              bool
 	applyLat                *latencyWindow
 	recentHistory           map[uint64]appliedMeta
 	historyRing             []uint64
 	historyNext             int
 	recentAnchors           []LogAnchor
 	truncateAppliedFallback func(anchorLSN, anchorTerm, anchorHash uint64) error
+
+	// Lock-free mirrors published while holding mu so BuildReport and hot-path
+	// queries never contend with HandleBatch or suffix truncation.
+	atomicLastTerm      atomic.Uint64
+	atomicDurableLSN    atomic.Uint64
+	atomicAppliedLSN    atomic.Uint64
+	atomicPrefixHash    atomic.Uint64
+	atomicNeedsCatchup  atomic.Bool
+	atomicApplyDiverged atomic.Bool
+	atomicApplyP99US    atomic.Uint64
+}
+
+func (f *Follower) syncAtomicsLocked() {
+	f.atomicLastTerm.Store(f.lastTerm)
+	f.atomicDurableLSN.Store(f.durableLSN)
+	f.atomicAppliedLSN.Store(f.appliedLSN)
+	f.atomicPrefixHash.Store(f.prefixHash)
+	f.atomicNeedsCatchup.Store(f.needsCatchup)
+	f.atomicApplyDiverged.Store(f.applyDiverged)
 }
 
 // NewFollower creates a Follower receiver bound to store and clock.
@@ -349,7 +370,19 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	if f.store != nil {
 		err := f.store.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash)
 		if errors.Is(err, engine.ErrSuffixAlreadyApplied) && f.truncateAppliedFallback != nil {
-			err = f.truncateAppliedFallback(anchorLSN, anchorTerm, anchorHash)
+			// Release f.mu while the replica's control event loop runs WAL-first
+			// truncation + RebuildFromWAL so concurrent SyncFromStore or
+			// BuildReport calls never deadlock on f.mu.
+			fb := f.truncateAppliedFallback
+			f.truncating = true
+			func() {
+				f.mu.Unlock()
+				defer func() {
+					f.mu.Lock()
+					f.truncating = false
+				}()
+				err = fb(anchorLSN, anchorTerm, anchorHash)
+			}()
 		}
 		if err != nil {
 			return err
@@ -362,7 +395,9 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	f.lastTerm = anchorTerm
 	f.prefixHash = anchorHash
 	f.needsCatchup = false
+	f.applyDiverged = false
 	f.trimHistoryAfterLocked(anchorLSN)
+	f.syncAtomicsLocked()
 	return nil
 }
 
@@ -478,6 +513,7 @@ func (f *Follower) SyncFromStore() {
 	f.needsCatchup = false
 	f.applyDiverged = false
 	f.seedAnchorsFromWALLocked()
+	f.syncAtomicsLocked()
 	f.mu.Unlock()
 }
 
@@ -501,21 +537,28 @@ func (f *Follower) State() (lastTerm, durableLSN, appliedLSN, prefixHash uint64)
 	return f.lastTerm, f.durableLSN, f.appliedLSN, f.prefixHash
 }
 
+// ReportStats returns a lock-free atomic snapshot of follower watermarks,
+// apply P99 latency, and catchup flag for BuildReport.
+func (f *Follower) ReportStats() (lastTerm, durableLSN, appliedLSN, prefixHash, applyP99US uint64, needsCatchup bool) {
+	return f.atomicLastTerm.Load(),
+		f.atomicDurableLSN.Load(),
+		f.atomicAppliedLSN.Load(),
+		f.atomicPrefixHash.Load(),
+		f.atomicApplyP99US.Load(),
+		f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load()
+}
+
 // NeedsCatchup reports whether the follower latched a gap or divergence
-// requiring catchup.
+// requiring catchup. Lock-free so BuildReport and hot paths never block.
 func (f *Follower) NeedsCatchup() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.needsCatchup || f.applyDiverged
+	return f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load()
 }
 
 // HasFatalDivergence reports whether the follower latched an unrecoverable
 // local apply divergence or explicit catchup requirement rather than a benign
 // replication LSN gap.
 func (f *Follower) HasFatalDivergence() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.applyDiverged
+	return f.atomicApplyDiverged.Load()
 }
 
 // ClearGapNeedsCatchup clears a benign LSN-gap catchup latch when no fatal
@@ -524,6 +567,7 @@ func (f *Follower) ClearGapNeedsCatchup() {
 	f.mu.Lock()
 	if !f.applyDiverged {
 		f.needsCatchup = false
+		f.atomicNeedsCatchup.Store(false)
 	}
 	f.mu.Unlock()
 }
@@ -535,6 +579,8 @@ func (f *Follower) SetNeedsCatchup(v bool) {
 	f.mu.Lock()
 	f.needsCatchup = v
 	f.applyDiverged = v
+	f.atomicNeedsCatchup.Store(v)
+	f.atomicApplyDiverged.Store(v)
 	f.mu.Unlock()
 }
 
@@ -553,6 +599,21 @@ func (f *Follower) ApplyP99US() uint64 {
 func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.syncAtomicsLocked()
+
+	if f.truncating {
+		return ReplAckMsg{
+			ShardID:    f.shardID,
+			Epoch:      f.epoch,
+			Term:       f.term,
+			OK:         false,
+			LastTerm:   f.lastTerm,
+			DurableLSN: f.durableLSN,
+			AppliedLSN: f.appliedLSN,
+			PrefixHash: f.prefixHash,
+			ErrMsg:     "follower truncation in progress",
+		}
+	}
 
 	if batch.ShardID != f.shardID {
 		return ReplAckMsg{
@@ -973,6 +1034,8 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	endMono := f.clock.MonoNow()
 	applyUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
 	f.applyLat.add(endMono, applyUS)
+	p99, _ := f.applyLat.p99(endMono)
+	f.atomicApplyP99US.Store(p99)
 	f.needsCatchup = false
 
 	if batch.Term > f.term {

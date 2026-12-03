@@ -441,7 +441,21 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.Len(t, s.Replicas, 3)
 	require.Len(t, s.InSync, 2)
 
-	// ExpandInSync once caught up.
+	// BeginExpand -> ExpandInSync once caught up.
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:            cluster.CmdBeginExpand,
+		ShardID:         s.ShardID,
+		ExpectedEpoch:   s.Epoch,
+		ExpectedTerm:    s.Term,
+		ProposerNodeID:  s.Primary,
+		ProposerBootID:  s.PrimaryBootID,
+		CandidateBootID: tbl.Nodes[third].BootID,
+		NodeID:          third,
+	})
+	require.NoError(t, err)
+	s, _ = tbl.Shard(s.ShardID)
+	require.Equal(t, []string{third}, s.Expanding)
+
 	tbl, err = tbl.Apply(cluster.Command{
 		Type:            cluster.CmdExpandInSync,
 		ShardID:         s.ShardID,
@@ -454,6 +468,7 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	})
 	require.NoError(t, err)
 	s, _ = tbl.Shard(s.ShardID)
+	require.Empty(t, s.Expanding)
 	require.Len(t, s.InSync, 3)
 
 	// Removing a replica that is still in InSync must fail.

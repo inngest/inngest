@@ -32,6 +32,7 @@ const (
 	RecClaimFinalization   RecordType = 13
 	RecReleaseFinalization RecordType = 14
 	RecShardReset          RecordType = 15
+	RecShardTruncate       RecordType = 16
 )
 
 // String returns a human-readable name for the RecordType.
@@ -67,6 +68,8 @@ func (t RecordType) String() string {
 		return "ReleaseFinalization"
 	case RecShardReset:
 		return "ShardReset"
+	case RecShardTruncate:
+		return "ShardTruncate"
 	default:
 		return fmt.Sprintf("RecordType(%d)", uint8(t))
 	}

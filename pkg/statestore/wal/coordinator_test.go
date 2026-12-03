@@ -960,36 +960,88 @@ func TestWALReplayShardRangeOffLockAndDeferredReclaim(t *testing.T) {
 		t.Fatalf("shard-2 AppendStaged blocked while ReplayShardRange on shard 1 was paused")
 	}
 
-	// Concurrent Reclaim must succeed immediately and defer physical unlink of
-	// pinned wal-000001.seg until ReplayShardRange unpins it.
+	// Concurrent Reclaim must stop immediately at pinned wal-00000001.seg so
+	// disk always retains a contiguous suffix [seg1, seg2, ..., active] with
+	// zero holes across crashes.
 	reclaimed, err := w.Reclaim(func(uint32) uint64 { return 1 << 60 }, 0)
 	if err != nil {
 		close(release)
 		t.Fatalf("Reclaim during ReplayShardRange: %v", err)
 	}
-	if reclaimed < 1 {
+	if reclaimed != 0 {
 		close(release)
-		t.Fatalf("expected Reclaim to reclaim >= 1 sealed segment, got %d", reclaimed)
+		t.Fatalf("expected Reclaim to stop at pinned segment (reclaimed=0), got %d", reclaimed)
 	}
 	filesWhilePinned, err := fs.List()
 	if err != nil {
 		close(release)
 		t.Fatalf("fs.List while pinned: %v", err)
 	}
-	foundWhilePinned := false
-	for _, name := range filesWhilePinned {
-		if name == seg1Name {
-			foundWhilePinned = true
-			break
+	hasSeg := func(files []string, want string) bool {
+		for _, name := range files {
+			if name == want {
+				return true
+			}
 		}
+		return false
 	}
-	if !foundWhilePinned {
+	if !hasSeg(filesWhilePinned, seg1Name) {
 		close(release)
 		t.Fatalf("%s was unlinked while still pinned by ReplayShardRange (files=%v)", seg1Name, filesWhilePinned)
 	}
+	// Verify newer sealed segments were NOT unlinked ahead of pinned seg1.
+	if stNow := w.Stats(); stNow.SealedSegments < 2 {
+		close(release)
+		t.Fatalf("expected >= 2 sealed segments on disk while seg1 is pinned, got %+v", stNow)
+	}
+	if !hasSeg(filesWhilePinned, "wal-00000002.seg") {
+		close(release)
+		t.Fatalf("wal-00000002.seg was unlinked ahead of pinned %s (files=%v)", seg1Name, filesWhilePinned)
+	}
+
+	// Helper to materialize a fresh SimFS from the current durable on-disk
+	// snapshot (simulating a sudden power-loss crash) and verify WAL.Open
+	// succeeds cleanly without segment gaps or corruption.
+	verifySnapshotOpen := func(label string) {
+		t.Helper()
+		snapFS := sim.NewSimFS(sim.NewRand(7702))
+		for name, data := range fs.DurableSnapshot() {
+			f, err := snapFS.Open(name)
+			if err != nil {
+				t.Fatalf("%s: open %s in snapFS: %v", label, name, err)
+			}
+			if len(data) > 0 {
+				if _, err := f.Pwrite(data, 0); err != nil {
+					_ = f.Close()
+					t.Fatalf("%s: pwrite %s: %v", label, name, err)
+				}
+			}
+			if err := f.Fdatasync(); err != nil {
+				_ = f.Close()
+				t.Fatalf("%s: fdatasync %s: %v", label, name, err)
+			}
+			_ = f.Close()
+		}
+		if err := snapFS.SyncDir(); err != nil {
+			t.Fatalf("%s: syncDir: %v", label, err)
+		}
+		wSnap, err := wal.Open(snapFS,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(2048),
+			wal.WithLZ4(false),
+		)
+		if err != nil {
+			t.Fatalf("%s: WAL.Open on durable snapshot failed: %v", label, err)
+		}
+		_ = wSnap.Close()
+	}
+
+	// Verify WAL.Open on a crash snapshot while seg1 is pinned succeeds cleanly.
+	verifySnapshotOpen("while-pinned")
 
 	// Resume ReplayShardRange and verify it reads all shard-1 records cleanly
-	// (including from the rotated active segment handle) and then unlinks seg1.
+	// (including from the rotated active segment handle).
 	close(release)
 	select {
 	case err := <-replayErrCh:
@@ -1008,15 +1060,25 @@ func TestWALReplayShardRangeOffLockAndDeferredReclaim(t *testing.T) {
 		}
 	}
 
+	// Now that ReplayShardRange has unpinned seg1, the next Reclaim cleanly
+	// unlinks the eligible sealed segments in order.
+	reclaimedAfter, err := w.Reclaim(func(uint32) uint64 { return 1 << 60 }, 0)
+	if err != nil {
+		t.Fatalf("Reclaim after unpin: %v", err)
+	}
+	if reclaimedAfter < 2 {
+		t.Fatalf("expected Reclaim after unpin to remove >= 2 sealed segments, got %d", reclaimedAfter)
+	}
 	filesAfter, err := fs.List()
 	if err != nil {
-		t.Fatalf("fs.List after replay: %v", err)
+		t.Fatalf("fs.List after reclaim: %v", err)
 	}
-	for _, name := range filesAfter {
-		if name == seg1Name {
-			t.Fatalf("%s was not physically removed after ReplayShardRange unpinned it (files=%v)", seg1Name, filesAfter)
-		}
+	if hasSeg(filesAfter, seg1Name) || hasSeg(filesAfter, "wal-00000002.seg") {
+		t.Fatalf("expected reclaimed segments to be removed from disk (files=%v)", filesAfter)
 	}
+
+	// Verify WAL.Open succeeds cleanly on a crash snapshot after reclaim too.
+	verifySnapshotOpen("after-reclaim")
 
 	// Also verify full Replay does not block AppendStaged on another shard.
 	enteredFull := make(chan struct{})
@@ -1055,5 +1117,251 @@ func TestWALReplayShardRangeOffLockAndDeferredReclaim(t *testing.T) {
 	close(releaseFull)
 	if err := <-fullErrCh; err != nil {
 		t.Fatalf("Replay failed: %v", err)
+	}
+}
+
+func TestWALAppendShardTruncatePreservesPrefixAndDiscardsTailAcrossCrash(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(7710))
+	clk := sim.NewSimClock(time.Unix(1_760_500_000, 0))
+
+	openWAL := func() *wal.WAL {
+		t.Helper()
+		w, err := wal.Open(fs,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(1024),
+			wal.WithLZ4(true),
+		)
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		return w
+	}
+
+	w := openWAL()
+
+	// Write committed LSN 1..5 at Term 1 for shard 1 (plus unrelated shard 2)
+	// across multiple segments, recording H5.
+	pad := bytes.Repeat([]byte("p"), 200)
+	var h5 uint64
+	for i := 1; i <= 5; i++ {
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: append([]byte(fmt.Sprintf("t1-rec-%d:", i)), pad...),
+		})
+		if err != nil || lsn != uint64(i) {
+			t.Fatalf("append shard 1 LSN %d: lsn=%d err=%v", i, lsn, err)
+		}
+		if i == 5 {
+			st, ok := w.ShardStateByID(1)
+			if !ok {
+				t.Fatalf("missing shard 1 state at LSN 5")
+			}
+			h5 = st.PrefixHash
+		}
+		if i <= 3 {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("s2-rec-%d", i)),
+			}); err != nil {
+				t.Fatalf("append shard 2 #%d: %v", i, err)
+			}
+		}
+	}
+	// Rotate segment between committed prefix and uncommitted tail.
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+
+	// Write uncommitted diverged tail LSN 6..8 at Term 1.
+	for i := 6; i <= 8; i++ {
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: append([]byte(fmt.Sprintf("t1-stale-%d:", i)), pad...),
+		})
+		if err != nil || lsn != uint64(i) {
+			t.Fatalf("append uncommitted %d: lsn=%d err=%v", i, lsn, err)
+		}
+	}
+
+	// Truncate shard 1 back to (Term=1, LSN=5, Hash=h5), preserving 1..5 and discarding 6..8.
+	if err := w.AppendShardTruncate(1, 1, 5, h5); err != nil {
+		t.Fatalf("AppendShardTruncate(5): %v", err)
+	}
+	st, ok := w.ShardStateByID(1)
+	if !ok || st.LastTerm != 1 || st.DurableLSN != 5 || st.PrefixHash != h5 {
+		t.Fatalf("ShardState after truncate(5) = %+v ok=%v, want (1, 5, 0x%x)", st, ok, h5)
+	}
+
+	// Write new Term 2 records at LSN 6' and 7' (chaining from h5).
+	var h7Prime uint64
+	for i := 6; i <= 7; i++ {
+		lsn, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    2,
+			Payload: append([]byte(fmt.Sprintf("t2-new-%d:", i)), pad...),
+		})
+		if err != nil || lsn != uint64(i) {
+			t.Fatalf("append post-truncate %d: lsn=%d err=%v", i, lsn, err)
+		}
+		if i == 7 {
+			st, _ := w.ShardStateByID(1)
+			h7Prime = st.PrefixHash
+		}
+	}
+
+	checkShard1 := func(cur *wal.WAL, label string, want []string) {
+		t.Helper()
+		var gotRange []string
+		if err := cur.ReplayShardRange(1, 1, 0, func(r wal.Record) error {
+			prefix := string(bytes.SplitN(r.Payload, []byte(":"), 2)[0])
+			gotRange = append(gotRange, fmt.Sprintf("%d:%d:%s", r.Term, r.LSN, prefix))
+			return nil
+		}); err != nil {
+			t.Fatalf("%s ReplayShardRange(1): %v", label, err)
+		}
+		if len(gotRange) != len(want) {
+			t.Fatalf("%s ReplayShardRange got %v, want %v", label, gotRange, want)
+		}
+		for i := range want {
+			if gotRange[i] != want[i] {
+				t.Fatalf("%s ReplayShardRange[%d] = %q, want %q (all=%v)", label, i, gotRange[i], want[i], gotRange)
+			}
+		}
+
+		var gotFull []string
+		var s2Count int
+		if err := cur.Replay(1, func(r wal.Record) error {
+			if r.ShardID == 1 {
+				prefix := string(bytes.SplitN(r.Payload, []byte(":"), 2)[0])
+				gotFull = append(gotFull, fmt.Sprintf("%d:%d:%s", r.Term, r.LSN, prefix))
+			} else if r.ShardID == 2 {
+				s2Count++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s Replay: %v", label, err)
+		}
+		if len(gotFull) != len(want) {
+			t.Fatalf("%s Replay got %v, want %v", label, gotFull, want)
+		}
+		for i := range want {
+			if gotFull[i] != want[i] {
+				t.Fatalf("%s Replay[%d] = %q, want %q (all=%v)", label, i, gotFull[i], want[i], gotFull)
+			}
+		}
+		if s2Count != 3 {
+			t.Fatalf("%s shard 2 count = %d, want 3", label, s2Count)
+		}
+	}
+
+	wantFirst := []string{
+		"1:1:t1-rec-1",
+		"1:2:t1-rec-2",
+		"1:3:t1-rec-3",
+		"1:4:t1-rec-4",
+		"1:5:t1-rec-5",
+		"2:6:t2-new-6",
+		"2:7:t2-new-7",
+	}
+	checkShard1(w, "live-after-truncate-1", wantFirst)
+
+	// Close and reopen WAL and verify identical replay across sealed + active segments.
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+	w2 := openWAL()
+	checkShard1(w2, "reopened-after-truncate-1", wantFirst)
+
+	// Chained double truncation: write Term 2 LSN 8..9, seal segment, then
+	// truncate back to LSN 7 (h7Prime) and write Term 3 LSN 8''.
+	for i := 8; i <= 9; i++ {
+		if _, err := w2.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    2,
+			Payload: append([]byte(fmt.Sprintf("t2-stale-%d:", i)), pad...),
+		}); err != nil {
+			t.Fatalf("append t2-stale-%d: %v", i, err)
+		}
+	}
+	if err := w2.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment 2: %v", err)
+	}
+	if err := w2.AppendShardTruncate(1, 2, 7, h7Prime); err != nil {
+		t.Fatalf("AppendShardTruncate(7): %v", err)
+	}
+	if lsn, err := w2.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    3,
+		Payload: append([]byte("t3-final-8:"), pad...),
+	}); err != nil || lsn != 8 {
+		t.Fatalf("append t3-final-8: lsn=%d err=%v", lsn, err)
+	}
+
+	wantChained := append(append([]string(nil), wantFirst...), "3:8:t3-final-8")
+	checkShard1(w2, "live-after-chained-truncate", wantChained)
+
+	// Simulate sudden crash and reopen.
+	fs.Crash(sim.PowerLossDropAll)
+	_ = w2.Close()
+
+	w3 := openWAL()
+	defer func() { _ = w3.Close() }()
+	checkShard1(w3, "reopened-after-crash-chained-truncate", wantChained)
+
+	// Verify truncating further back (nested truncate to LSN 3) discards 4..5,
+	// 6'..7', and 8'' while keeping 1..3 intact.
+	var h3 uint64
+	if err := w3.ReplayShardRange(1, 3, 3, func(r wal.Record) error {
+		h3 = r.PrefixHash
+		return nil
+	}); err != nil || h3 == 0 {
+		t.Fatalf("ReplayShardRange(3,3): h3=0x%x err=%v", h3, err)
+	}
+	if err := w3.AppendShardTruncate(1, 1, 3, h3); err != nil {
+		t.Fatalf("AppendShardTruncate(3): %v", err)
+	}
+	if lsn, err := w3.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    4,
+		Payload: append([]byte("t4-nested-4:"), pad...),
+	}); err != nil || lsn != 4 {
+		t.Fatalf("append t4-nested-4: lsn=%d err=%v", lsn, err)
+	}
+	if err := w3.Close(); err != nil {
+		t.Fatalf("Close 3: %v", err)
+	}
+	w4 := openWAL()
+	defer func() { _ = w4.Close() }()
+
+	wantNested := []string{
+		"1:1:t1-rec-1",
+		"1:2:t1-rec-2",
+		"1:3:t1-rec-3",
+		"4:4:t4-nested-4",
+	}
+	checkShard1(w4, "reopened-after-nested-truncate", wantNested)
+
+	// Verify sealed segments whose pre-truncate LSNs were > 3 can still be
+	// reclaimed once checkpoint advances to 5 (past the post-truncate max LSN 4).
+	if err := w4.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment 3: %v", err)
+	}
+	reclaimed, err := w4.Reclaim(func(uint32) uint64 { return 5 }, 0)
+	if err != nil {
+		t.Fatalf("Reclaim after truncate: %v", err)
+	}
+	if reclaimed == 0 {
+		t.Fatalf("expected Reclaim to reclaim sealed segments whose only higher LSNs were truncated")
 	}
 }

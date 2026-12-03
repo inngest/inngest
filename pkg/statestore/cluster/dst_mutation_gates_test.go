@@ -440,16 +440,25 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	curPrimAddr := gc.nodeSpecs[curPrim].Addr
 	curPrimRep := gc.nodes[curPrim].Replica(sid)
 	require.True(t, curPrimRep.IsOpen())
+	targetFol := ""
+	for _, n := range curSR.InSync {
+		if n != curPrim {
+			targetFol = n
+			break
+		}
+	}
+	require.NotEmpty(t, targetFol)
 
-	// Voluntarily self-fence curPrim via PrepareTransfer.
-	var prepRes cluster.TransferPrepareResult
+	// Trigger an ambiguous ErrNotLeader during primary-owned ExecuteTransferPrimary
+	// so curPrim self-fences and stays in ModeFollower(plannedTransfer=true).
+	gc.coord.SetLeader(false)
 	runWithClock(func() {
 		prepCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		prepRes, err = curPrimRep.PrepareTransfer(prepCtx, curSR.Term)
+		err = curPrimRep.ExecuteTransferPrimary(prepCtx, targetFol, curSR.Term)
 	})
-	require.NoError(t, err)
-	require.Equal(t, curSR.Term, prepRes.Term)
+	gc.coord.SetLeader(true)
+	require.Error(t, err)
 	require.Equal(t, cluster.ModeFollower, curPrimRep.Mode())
 	require.False(t, curPrimRep.IsOpen())
 	require.True(t, curPrimRep.HasPlannedTransfer(curSR.Term))
@@ -573,7 +582,9 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		require.Equal(t, id.RunID, st.Metadata.ID.RunID)
+		if st.Metadata.ID.RunID != id.RunID {
+			return fmt.Errorf("create returned mismatched RunID: got %s want %s", st.Metadata.ID.RunID, id.RunID)
+		}
 		ackedMu.Lock()
 		acked = append(acked, ackedRun{id: id, idemKey: key})
 		ackedMu.Unlock()
@@ -622,11 +633,20 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 	// concurrent live Create writes stream through Stream 0 + expanding tail!
 	gc.mt.Heal(gc.nodeSpecs["n1"].Addr, gc.nodeSpecs["n2"].Addr)
 
+	const liveAttempts = 12
+	var (
+		liveAcked int
+		liveErrs  []error
+	)
 	liveDone := make(chan struct{})
 	go func() {
 		defer close(liveDone)
-		for range 12 {
-			_ = recordCreate("live-during-catchup")
+		for range liveAttempts {
+			if err := recordCreate("live-during-catchup"); err != nil {
+				liveErrs = append(liveErrs, err)
+			} else {
+				liveAcked++
+			}
 			time.Sleep(2 * time.Millisecond)
 		}
 	}()
@@ -650,6 +670,9 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 			return false
 		}
 	})
+	require.Greater(t, liveAcked, liveAttempts/2,
+		"strict majority of live writes during catchup must succeed (acked=%d/%d, errs=%v)",
+		liveAcked, liveAttempts, liveErrs)
 
 	// Commit 4 post-rejoin writes across both replicas and flush peers.
 	for range 4 {
@@ -722,7 +745,8 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 	ackedMu.Lock()
 	allAcked := slices.Clone(acked)
 	ackedMu.Unlock()
-	require.GreaterOrEqual(t, len(allAcked), 15, "expected baseline + snapshot + live + post-rejoin acked runs")
+	require.Greater(t, liveAcked, 0, "expected positive live writes acked during catchup")
+	require.GreaterOrEqual(t, len(allAcked), 15+liveAcked, "expected baseline (6) + snapshot (5) + post-rejoin (4) + live (%d) acked runs", liveAcked)
 
 	for i, orig := range allAcked {
 		dupID := gateRunID(uint64(gc.clk.NowMS()), seq.Add(1))
@@ -834,22 +858,46 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 	_, st3 := fStore2.Lookup("acct", "k3")
 	require.Equal(t, cluster.IdemClaimNotFound, st3, "truncated uncommitted k3 must not survive")
 
-	// Follower WITHOUT SnapFS must fail closed with ErrNeedCatchup when live
-	// entries exist <= anchorLSN.
+	// Follower WITHOUT SnapFS must succeed via RecShardTruncate and preserve
+	// committed entries <= anchorLSN across an immediate crash while discarding
+	// truncated uncommitted records > anchorLSN.
 	noSnapWALFS := sim.NewSimFS(sim.NewRand(8104))
 	noSnapWAL, err := wal.Open(noSnapWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 	require.NoError(t, err)
-	defer func() { _ = noSnapWAL.Close() }()
+	noSnapCoord := wal.NewNodeWALCoordinator(noSnapWAL, clk)
 	noSnapStore, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
 		ShardID:  41,
 		Clock:    clk,
-		WALCoord: wal.NewNodeWALCoordinator(noSnapWAL, clk),
+		WALCoord: noSnapCoord,
 	})
 	require.NoError(t, err)
-	defer func() { _ = noSnapStore.Close() }()
 	require.NoError(t, noSnapStore.ApplyReplicatedWithCommit(recs, 1))
-	err = noSnapStore.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash)
-	require.ErrorIs(t, err, cluster.ErrNeedCatchup)
+	require.NoError(t, noSnapStore.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash))
+	require.Equal(t, anchor.LSN, noSnapStore.CommittedLSN())
+
+	_ = noSnapStore.Close()
+	_ = noSnapCoord.Close()
+	noSnapWALFS.Crash(sim.PowerLossDropAll)
+
+	noSnapWAL2, err := wal.Open(noSnapWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = noSnapWAL2.Close() }()
+	noSnapStore2, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  41,
+		Clock:    clk,
+		WALCoord: wal.NewNodeWALCoordinator(noSnapWAL2, clk),
+	})
+	require.NoError(t, err)
+	defer func() { _ = noSnapStore2.Close() }()
+
+	got1, st1 = noSnapStore2.Lookup("acct", "k1")
+	require.Equal(t, cluster.IdemClaimExists, st1, "committed claim k1 must survive crash without SnapFS")
+	require.Equal(t, run1, got1)
+	got2, st2 = noSnapStore2.Lookup("acct", "k2")
+	require.Equal(t, cluster.IdemClaimTombstone, st2, "committed tombstone k2 must survive crash without SnapFS")
+	require.Equal(t, run2, got2)
+	_, st3 = noSnapStore2.Lookup("acct", "k3")
+	require.Equal(t, cluster.IdemClaimNotFound, st3, "truncated uncommitted k3 must not survive without SnapFS")
 }
 
 // TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset verifies
@@ -890,6 +938,48 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 	require.NoError(t, err)
 	defer func() { _ = noSnap.Close() }()
 	require.Error(t, noSnap.Restore(snap, term, lsn, hash))
+
+	// With SnapFS configured, an AppendShardReset I/O failure MUST NOT mutate
+	// the WALCoord checkpoint or prematurely promote idem.snap.
+	failWALFS := sim.NewSimFS(sim.NewRand(8113))
+	failSnapFS := sim.NewSimFS(sim.NewRand(8114))
+	failWAL, err := wal.Open(failWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = failWAL.Close() }()
+	failWC := wal.NewNodeWALCoordinator(failWAL, clk)
+	defer func() { _ = failWC.Close() }()
+	withSnap, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  42,
+		Clock:    clk,
+		WALCoord: failWC,
+		SnapFS:   failSnapFS,
+	})
+	require.NoError(t, err)
+	defer func() { _ = withSnap.Close() }()
+
+	// Establish a known prior checkpoint baseline before attempting Restore.
+	const baselineCkpt = uint64(7)
+	failWC.ResetShardCheckpoint(42, baselineCkpt)
+	beforeSafe, registered := failWC.EffectiveSafeLSN(42)
+	require.True(t, registered)
+	require.Equal(t, baselineCkpt, beforeSafe)
+	beforeGen := failWC.ShardResetGen(42)
+
+	// Inject a write error on failWALFS so AppendShardReset fails after
+	// idem.snap.tmp is staged.
+	failWALFS.InjectWriteError(sim.ErrInjectedIO, 1)
+	err = withSnap.Restore(snap, term, lsn, hash)
+	require.ErrorIs(t, err, sim.ErrInjectedIO, "Restore must propagate AppendShardReset failure")
+
+	afterSafe, registered := failWC.EffectiveSafeLSN(42)
+	require.True(t, registered)
+	require.Equal(t, baselineCkpt, afterSafe, "WALCoord checkpoint must not mutate when AppendShardReset fails")
+	require.Equal(t, beforeGen, failWC.ShardResetGen(42), "WALCoord resetGen must not advance when AppendShardReset fails")
+
+	snapFiles, err := failSnapFS.List()
+	require.NoError(t, err)
+	require.NotContains(t, snapFiles, "idem.snap", "idem.snap must not be prematurely promoted when AppendShardReset fails")
+	require.NotContains(t, snapFiles, "idem.snap.tmp", "idem.snap.tmp must be cleaned up when AppendShardReset fails")
 
 	// SnapshotUpTo must reject when committedLSN < requested minCommittedLSN.
 	pStore.EnableCommitTracking(true)
@@ -978,9 +1068,37 @@ func TestControllerRejectsNeedsCatchupTransferAndFailsOverStuckPrimary(t *testin
 
 	// Also verify selectElectCandidate Pass 1 excludes Role=="deposed".
 	cand, found := ctrl.SelectElectCandidate(tbl, sr, coord.LatestReports(), clk.MonoNow())
-	if found {
-		require.NotEqual(t, "n3", cand.NodeID, "selectElectCandidate Pass 1 must exclude deposed peer")
+	require.True(t, found, "SelectElectCandidate must return a candidate")
+	require.NotEqual(t, "n3", cand.NodeID, "selectElectCandidate Pass 1 must exclude deposed peer")
+
+	// Even when n3 reports a higher DurableLSN than a healthy follower n2,
+	// Pass 1 must still exclude Role=="deposed" and choose n2.
+	reportsWithHealthyN2 := coord.LatestReports()
+	n2Rep := reportsWithHealthyN2["n2"]
+	n2Shards := make(map[uint32]cluster.ShardReport, len(n2Rep.Report.Shards))
+	for k, v := range n2Rep.Report.Shards {
+		v.NeedsCatchup = false
+		v.DurableLSN = 10
+		v.AppliedLSN = 10
+		n2Shards[k] = v
 	}
+	n2Rep.Report.Shards = n2Shards
+	reportsWithHealthyN2["n2"] = n2Rep
+
+	n3Rep := reportsWithHealthyN2["n3"]
+	n3Shards := make(map[uint32]cluster.ShardReport, len(n3Rep.Report.Shards))
+	for k, v := range n3Rep.Report.Shards {
+		v.Role = "deposed"
+		v.DurableLSN = 25
+		v.AppliedLSN = 25
+		n3Shards[k] = v
+	}
+	n3Rep.Report.Shards = n3Shards
+	reportsWithHealthyN2["n3"] = n3Rep
+
+	cand, found = ctrl.SelectElectCandidate(tbl, sr, reportsWithHealthyN2, clk.MonoNow())
+	require.True(t, found, "SelectElectCandidate Pass 1 must find healthy follower n2")
+	require.Equal(t, "n2", cand.NodeID, "selectElectCandidate Pass 1 must exclude deposed n3 despite higher LSN")
 
 	// Now test PlanElect failing over a primary that refuses promotion:
 	// report primary at sr.Term-1 (and healthy follower n2 at sr.Term).
@@ -1215,74 +1333,159 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 				Nodes: []cluster.NodeRow{
 					{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"},
 					{ID: "n2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+					{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3"},
 				},
 				RF:           2,
 				NumRunShards: 1,
 			})
 			require.NoError(t, err)
+			// Ensure shard 1 is placed on n1 (primary) and n2 (follower), leaving
+			// n3 outside shard 1 so CmdAddReplica(n3) can perform an unrelated
+			// Epoch bump while n2 is in shard.Expanding.
+			sr0, _ := tbl.Shard(1)
+			if sr0.Primary != "n1" || !slices.Contains(sr0.Replicas, "n2") {
+				if !slices.Contains(sr0.Replicas, "n2") {
+					tbl, err = localCoord.Propose(ctx, cluster.Command{
+						Type:          cluster.CmdAddReplica,
+						ShardID:       1,
+						ExpectedEpoch: sr0.Epoch,
+						NodeID:        "n2",
+					})
+					require.NoError(t, err)
+					sr0, _ = tbl.Shard(1)
+				}
+				if slices.Contains(sr0.Replicas, "n3") {
+					if slices.Contains(sr0.InSync, "n3") {
+						tbl, err = localCoord.Propose(ctx, cluster.Command{
+							Type:          cluster.CmdShrinkInSync,
+							ShardID:       1,
+							ExpectedEpoch: sr0.Epoch,
+							ExpectedTerm:  sr0.Term,
+							NodeID:        "n3",
+							Force:         true,
+						})
+						require.NoError(t, err)
+						sr0, _ = tbl.Shard(1)
+					}
+					tbl, err = localCoord.Propose(ctx, cluster.Command{
+						Type:          cluster.CmdRemoveReplica,
+						ShardID:       1,
+						ExpectedEpoch: sr0.Epoch,
+						NodeID:        "n3",
+					})
+					require.NoError(t, err)
+					sr0, _ = tbl.Shard(1)
+				}
+				if !slices.Contains(sr0.InSync, "n2") {
+					tbl, err = localCoord.Propose(ctx, cluster.Command{
+						Type:                 cluster.CmdElectPrimary,
+						ShardID:              1,
+						ExpectedEpoch:        sr0.Epoch,
+						ExpectedTerm:         sr0.Term,
+						NodeID:               "n1",
+						CandidateBootID:      "b1",
+						CandidateTerm:        sr0.Term,
+						AuthoritativeRestart: true,
+						NewInSync:            []string{"n1"},
+						Force:                true,
+						AllowDataLoss:        true,
+					})
+					require.NoError(t, err)
+				}
+			}
 			grantLease(n2.replica, clk, 30*time.Second)
 			require.NoError(t, n2.replica.ApplyTable(ctx, tbl))
 			grantLease(n1Rep, clk, 30*time.Second)
 			require.NoError(t, n1Rep.ApplyTable(ctx, tbl))
 			grantLease(n1Rep, clk, 30*time.Second)
 
-			// Shrink n2 out of InSync so we can register it as expanding.
+			// Ensure n2 is out of InSync so we can register it as expanding.
 			sr, _ := localCoord.Table().Shard(1)
-			tbl, err = localCoord.Propose(ctx, cluster.Command{
-				Type:           cluster.CmdShrinkInSync,
+			if slices.Contains(sr.InSync, "n2") {
+				tbl, err = localCoord.Propose(ctx, cluster.Command{
+					Type:           cluster.CmdShrinkInSync,
+					ShardID:        1,
+					ExpectedEpoch:  sr.Epoch,
+					ExpectedTerm:   sr.Term,
+					ProposerNodeID: "n1",
+					ProposerBootID: "b1",
+					NodeID:         "n2",
+				})
+				require.NoError(t, err)
+				require.NoError(t, n1Rep.ApplyTable(ctx, tbl))
+			}
+
+			// Register n2 as expanding at current LSN -> Step 1 (CmdBeginExpand)
+			// adds n2 to shard.Expanding, then Step 2 (CmdExpandInSync) fails
+			// ambiguously with tc.injectErr.
+			_, curLSN, _, _ := n1Eng.WALState()
+			require.True(t, n1Rep.Replicator().RegisterExpanding("n2", "b2", curLSN+1))
+			waitUntil(t, 2*time.Second, "CmdBeginExpand committed and CmdExpandInSync failed ambiguously", func() bool {
+				clk.Advance(20 * time.Millisecond)
+				curSR, _ := localCoord.Table().Shard(1)
+				return slices.Contains(curSR.Expanding, "n2") && expandCalls.Load() >= 1
+			})
+
+			// (a) While CmdExpandInSync outcome is uncertain and n2 is partitioned,
+			// a new write on n1 MUST remain held (not commit without n2), AND
+			// an unrelated Epoch bump (CmdAddReplica of n3) MUST keep n2 in
+			// shard.Expanding and preserve the commit hold!
+			localMT.Partition("n1:9000", n2.addr)
+			assertWriteHeld := func(keySuffix string) {
+				writeDone := make(chan error, 1)
+				go func() {
+					wCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+					defer cancel()
+					_, wErr := n1Eng.Create(wCtx, makeClusterCreateState(makeClusterRunID(uint64(8139+expandCalls.Load())), keySuffix))
+					writeDone <- wErr
+				}()
+				require.Error(t, <-writeDone, "write %s must stay held on ambiguous %s instead of committing without expanding peer", keySuffix, tc.name)
+			}
+			assertWriteHeld("hold-before-epoch-bump-" + tc.name)
+
+			srBeforeBump, _ := localCoord.Table().Shard(1)
+			require.Contains(t, srBeforeBump.Expanding, "n2")
+			require.NotContains(t, srBeforeBump.InSync, "n2")
+			tblBumped, err := localCoord.Propose(ctx, cluster.Command{
+				Type:          cluster.CmdAddReplica,
+				ShardID:       1,
+				ExpectedEpoch: srBeforeBump.Epoch,
+				NodeID:        "n3",
+			})
+			require.NoError(t, err)
+			srAfterBump, _ := tblBumped.Shard(1)
+			require.Greater(t, srAfterBump.Epoch, srBeforeBump.Epoch, "unrelated CmdAddReplica must bump shard Epoch")
+			require.Contains(t, srAfterBump.Expanding, "n2", "unrelated Epoch bump must keep n2 in shard.Expanding")
+			require.NotContains(t, srAfterBump.InSync, "n2")
+			require.NoError(t, n1Rep.ApplyTable(ctx, tblBumped))
+			assertWriteHeld("hold-after-epoch-bump-" + tc.name)
+
+			// (b) CmdAbortExpand removes n2 from shard.Expanding WITHOUT adding n2
+			// to InSync, and releases the commit hold cleanly even while n2 is
+			// still partitioned!
+			tblAborted, err := localCoord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdAbortExpand,
 				ShardID:        1,
-				ExpectedEpoch:  sr.Epoch,
-				ExpectedTerm:   sr.Term,
+				ExpectedEpoch:  srAfterBump.Epoch,
+				ExpectedTerm:   srAfterBump.Term,
 				ProposerNodeID: "n1",
 				ProposerBootID: "b1",
 				NodeID:         "n2",
 			})
 			require.NoError(t, err)
-			require.NoError(t, n1Rep.ApplyTable(ctx, tbl))
+			srAborted, _ := tblAborted.Shard(1)
+			require.NotContains(t, srAborted.Expanding, "n2", "CmdAbortExpand must remove n2 from shard.Expanding")
+			require.NotContains(t, srAborted.InSync, "n2", "CmdAbortExpand must not add n2 to InSync")
+			require.NoError(t, n1Rep.ApplyTable(ctx, tblAborted))
 
-			// Register n2 as expanding at current LSN -> triggers CmdExpandInSync
-			// which fails with tc.injectErr.
-			_, curLSN, _, _ := n1Eng.WALState()
-			require.True(t, n1Rep.Replicator().RegisterExpanding("n2", "b2", curLSN+1))
-			waitUntil(t, 2*time.Second, "CmdExpandInSync proposed and failed ambiguously", func() bool {
-				clk.Advance(20 * time.Millisecond)
-				return expandCalls.Load() >= 1
-			})
-
-			// While outcome is uncertain (and n2 is partitioned so it cannot ack a
-			// new write), a new write on n1 MUST remain held (not commit without n2)!
-			localMT.Partition("n1:9000", n2.addr)
-			writeDone := make(chan error, 1)
-			go func() {
-				wCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
-				defer cancel()
-				_, wErr := n1Eng.Create(wCtx, makeClusterCreateState(makeClusterRunID(8139), "hold-test-"+tc.name))
-				writeDone <- wErr
-			}()
-			err = <-writeDone
-			require.Error(t, err, "write must stay held on ambiguous %s instead of committing without expanding peer", tc.name)
-
-			// Heal partition and advance epoch WITHOUT adding n2 (simulating another
-			// command winning at attemptEpoch via ApplyTable) -> hold releases cleanly!
-			localMT.Heal("n1:9000", n2.addr)
-			blockExpand.Store(false)
-			sr, _ = localCoord.Table().Shard(1)
-			tbl3, err := localCoord.Propose(ctx, cluster.Command{
-				Type:            cluster.CmdExpandInSync,
-				ShardID:         1,
-				ExpectedEpoch:   sr.Epoch,
-				ExpectedTerm:    sr.Term,
-				ProposerNodeID:  "n1",
-				ProposerBootID:  "b1",
-				CandidateBootID: "b2",
-				NodeID:          "n2",
-			})
-			require.NoError(t, err)
-			require.NoError(t, n1Rep.ApplyTable(ctx, tbl3))
-			waitUntil(t, 2*time.Second, "n2 catches up after expand commits", func() bool {
+			waitUntil(t, 2*time.Second, "commit hold releases after CmdAbortExpand while n2 remains partitioned", func() bool {
 				clk.Advance(20 * time.Millisecond)
 				return n1Rep.Replicator().CommittedLSN() >= n1Eng.DurableLSN()
 			})
+			wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			_, err = n1Eng.Create(wCtx, makeClusterCreateState(makeClusterRunID(8199), "post-abort-"+tc.name))
+			require.NoError(t, err, "new write on n1 must commit cleanly after CmdAbortExpand")
 		})
 	}
 	_ = mt
@@ -1696,7 +1899,7 @@ func TestRecoverFromDepositionSerializedAgainstPromotion(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, n1.replica.ApplyTable(ctx, tbl2))
-	require.Equal(t, cluster.ModeDeposed, n1.replica.Mode())
+	require.Equal(t, cluster.ModeFollower, n1.replica.Mode())
 
 	// Re-elect n1 at Term 3 and call ApplyTable concurrently with RecoverFromDeposition.
 	sr2, _ := coord.Table().Shard(1)
@@ -1844,7 +2047,7 @@ func TestTruncateRefusesBelowLeaderCommittedLSN(t *testing.T) {
 func TestSurvivedMutationGuards(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_762_400_000, 0))
 
-	// 1. Follower rejects lower-term MsgReplBatch.
+	// 1a. Follower rejects lower-term MsgReplBatch (batch.Term < f.term).
 	f := cluster.NewFollower(1, nil, clk)
 	f.UpdateMembership(1, 5)
 	ack := f.HandleBatch(cluster.ReplBatchMsg{
@@ -1857,6 +2060,42 @@ func TestSurvivedMutationGuards(t *testing.T) {
 	require.Equal(t, cluster.ErrTermStale.Error(), ack.ErrMsg)
 	_, dur, _, _ := f.State()
 	require.Zero(t, dur)
+
+	// 1b. Follower rejects MsgReplBatch when f.term < batch.Term < f.lastTerm
+	// (e.g. follower's WAL already durably holds term 6 while membership term
+	// is still 2, and a stale term-4 batch arrives).
+	walFS := sim.NewSimFS(sim.NewRand(8191))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+	idem, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  1,
+		Clock:    clk,
+		WALCoord: wc,
+	})
+	require.NoError(t, err)
+	defer func() { _ = idem.Close() }()
+	idem.Unfence(6)
+	_, err = idem.AppendTermBarrier(6)
+	require.NoError(t, err)
+	require.NoError(t, idem.FlushWAL())
+	_, _, _, _ = idem.Fence()
+
+	f2 := cluster.NewFollower(1, idem, clk)
+	f2.UpdateMembership(1, 2) // f.term = 2, while store WAL has lastTerm = 6
+	ack2 := f2.HandleBatch(cluster.ReplBatchMsg{
+		ShardID: 1,
+		Epoch:   1,
+		Term:    4, // f.term (2) < batch.Term (4) < f.lastTerm (6)
+		Records: []wal.Record{{Type: wal.RecTermBarrier, ShardID: 1, Term: 4, LSN: 2}},
+	})
+	require.False(t, ack2.OK, "batch with f.term < batch.Term < f.lastTerm must be rejected")
+	require.Equal(t, cluster.ErrTermStale.Error(), ack2.ErrMsg)
+	require.Equal(t, uint64(6), ack2.LastTerm)
+	_, dur2, _, _ := f2.State()
+	require.Equal(t, uint64(1), dur2, "rejected stale batch must not advance durableLSN")
 
 	// 2. Replicator ignores wrong-term MsgReplAck.
 	mt := cluster.NewMemTransport(clk)

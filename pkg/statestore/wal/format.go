@@ -103,19 +103,35 @@ func parseSegmentFilename(name string) (uint64, bool) {
 	return id, true
 }
 
-// The checkpoint file records where recovery starts to replay each shard.
-// SetCheckpoint writes checkpointTmpFilename, syncs it, and renames it over
+// The checkpoint file records where recovery starts to replay each shard and
+// each shard's durably persisted committed LSN watermark. SetCheckpoint and
+// PersistCommittedLSN write checkpointTmpFilename, sync it, and rename it over
 // checkpointFilename, so a crash leaves either the old or the new file and
 // never a torn one. Open ignores both names when scanning for segments.
+//
+// Version 1 layout (checkpoints only):
 //
 //	[0..4)           Magic    "IWCK"
 //	[4..6)           Version  uint16 LE (1)
 //	[6..8)           Reserved uint16 LE (0)
-//	[8..12)          Count    uint32 LE
-//	[12..12+12*N)    Entries sorted ascending by ShardID:
+//	[8..12)          Count    uint32 LE (N)
+//	[12..12+12*N)    Checkpoint entries sorted ascending by ShardID:
 //	                   [0..4)  ShardID uint32 LE
 //	                   [4..12) LSN     uint64 LE
 //	[12+12*N..+4)    CRC32C   uint32 LE (CRC32C over all preceding bytes)
+//
+// Version 2 layout (checkpoints + per-shard persisted committed LSNs):
+//
+//	[0..4)                  Magic       "IWCK"
+//	[4..6)                  Version     uint16 LE (2)
+//	[6..8)                  Reserved    uint16 LE (0)
+//	[8..12)                 CkptCount   uint32 LE (N)
+//	[12..12+12*N)           Checkpoint entries sorted ascending by ShardID
+//	[12+12*N..+4)           CommitCount uint32 LE (M)
+//	[16+12*N..16+12*(N+M))  Committed entries sorted ascending by ShardID:
+//	                          [0..4)  ShardID uint32 LE
+//	                          [4..12) LSN     uint64 LE
+//	[16+12*(N+M)..+4)       CRC32C      uint32 LE (CRC32C over all preceding bytes)
 const (
 	checkpointFilename    = "wal.ckpt"
 	checkpointTmpFilename = "wal.ckpt.tmp"
@@ -123,7 +139,8 @@ const (
 	checkpointEntrySize   = 12
 	checkpointCRCSize     = 4
 
-	checkpointVersion uint16 = 1
+	checkpointVersion   uint16 = 1
+	checkpointVersionV2 uint16 = 2
 )
 
 var checkpointMagic = [4]byte{'I', 'W', 'C', 'K'}
@@ -134,14 +151,42 @@ type checkpointEntry struct {
 }
 
 func encodeCheckpoint(entries []checkpointEntry) []byte {
-	crcOff := checkpointHeaderSize + len(entries)*checkpointEntrySize
+	return encodeCheckpointV2(entries, nil)
+}
+
+func encodeCheckpointV2(ckpts, committed []checkpointEntry) []byte {
+	if len(committed) == 0 {
+		crcOff := checkpointHeaderSize + len(ckpts)*checkpointEntrySize
+		buf := make([]byte, crcOff+checkpointCRCSize)
+		copy(buf[0:4], checkpointMagic[:])
+		binary.LittleEndian.PutUint16(buf[4:6], checkpointVersion)
+		binary.LittleEndian.PutUint16(buf[6:8], 0)
+		binary.LittleEndian.PutUint32(buf[8:12], uint32(len(ckpts)))
+		for i, e := range ckpts {
+			off := checkpointHeaderSize + i*checkpointEntrySize
+			binary.LittleEndian.PutUint32(buf[off:off+4], e.ShardID)
+			binary.LittleEndian.PutUint64(buf[off+4:off+12], e.LSN)
+		}
+		binary.LittleEndian.PutUint32(buf[crcOff:], crc32.Checksum(buf[:crcOff], crc32cTable))
+		return buf
+	}
+
+	commitCountOff := checkpointHeaderSize + len(ckpts)*checkpointEntrySize
+	commitEntriesOff := commitCountOff + 4
+	crcOff := commitEntriesOff + len(committed)*checkpointEntrySize
 	buf := make([]byte, crcOff+checkpointCRCSize)
 	copy(buf[0:4], checkpointMagic[:])
-	binary.LittleEndian.PutUint16(buf[4:6], checkpointVersion)
+	binary.LittleEndian.PutUint16(buf[4:6], checkpointVersionV2)
 	binary.LittleEndian.PutUint16(buf[6:8], 0)
-	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(entries)))
-	for i, e := range entries {
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(ckpts)))
+	for i, e := range ckpts {
 		off := checkpointHeaderSize + i*checkpointEntrySize
+		binary.LittleEndian.PutUint32(buf[off:off+4], e.ShardID)
+		binary.LittleEndian.PutUint64(buf[off+4:off+12], e.LSN)
+	}
+	binary.LittleEndian.PutUint32(buf[commitCountOff:commitEntriesOff], uint32(len(committed)))
+	for i, e := range committed {
+		off := commitEntriesOff + i*checkpointEntrySize
 		binary.LittleEndian.PutUint32(buf[off:off+4], e.ShardID)
 		binary.LittleEndian.PutUint64(buf[off+4:off+12], e.LSN)
 	}
@@ -150,24 +195,14 @@ func encodeCheckpoint(entries []checkpointEntry) []byte {
 }
 
 func decodeCheckpoint(buf []byte) ([]checkpointEntry, bool) {
-	if len(buf) < checkpointHeaderSize+checkpointCRCSize ||
-		[4]byte(buf[0:4]) != checkpointMagic ||
-		binary.LittleEndian.Uint16(buf[4:6]) != checkpointVersion ||
-		binary.LittleEndian.Uint16(buf[6:8]) != 0 {
-		return nil, false
-	}
-	count := binary.LittleEndian.Uint32(buf[8:12])
-	expectedLen := uint64(checkpointHeaderSize) + uint64(count)*uint64(checkpointEntrySize) + uint64(checkpointCRCSize)
-	if expectedLen != uint64(len(buf)) {
-		return nil, false
-	}
-	crcOff := len(buf) - checkpointCRCSize
-	if binary.LittleEndian.Uint32(buf[crcOff:]) != crc32.Checksum(buf[:crcOff], crc32cTable) {
-		return nil, false
-	}
+	entries, _, ok := decodeCheckpointV2(buf)
+	return entries, ok
+}
+
+func decodeCheckpointEntries(buf []byte, startOff int, count uint32) ([]checkpointEntry, bool) {
 	entries := make([]checkpointEntry, count)
 	for i := uint32(0); i < count; i++ {
-		off := checkpointHeaderSize + int(i)*checkpointEntrySize
+		off := startOff + int(i)*checkpointEntrySize
 		e := checkpointEntry{
 			ShardID: binary.LittleEndian.Uint32(buf[off : off+4]),
 			LSN:     binary.LittleEndian.Uint64(buf[off+4 : off+12]),
@@ -178,6 +213,53 @@ func decodeCheckpoint(buf []byte) ([]checkpointEntry, bool) {
 		entries[i] = e
 	}
 	return entries, true
+}
+
+func decodeCheckpointV2(buf []byte) (ckpts, committed []checkpointEntry, ok bool) {
+	if len(buf) < checkpointHeaderSize+checkpointCRCSize ||
+		[4]byte(buf[0:4]) != checkpointMagic ||
+		binary.LittleEndian.Uint16(buf[6:8]) != 0 {
+		return nil, nil, false
+	}
+	crcOff := len(buf) - checkpointCRCSize
+	if binary.LittleEndian.Uint32(buf[crcOff:]) != crc32.Checksum(buf[:crcOff], crc32cTable) {
+		return nil, nil, false
+	}
+	ver := binary.LittleEndian.Uint16(buf[4:6])
+	ckptCount := binary.LittleEndian.Uint32(buf[8:12])
+	switch ver {
+	case checkpointVersion:
+		expectedLen := uint64(checkpointHeaderSize) + uint64(ckptCount)*uint64(checkpointEntrySize) + uint64(checkpointCRCSize)
+		if expectedLen != uint64(len(buf)) {
+			return nil, nil, false
+		}
+		ckpts, ok = decodeCheckpointEntries(buf, checkpointHeaderSize, ckptCount)
+		if !ok {
+			return nil, nil, false
+		}
+		return ckpts, nil, true
+	case checkpointVersionV2:
+		commitCountOff := uint64(checkpointHeaderSize) + uint64(ckptCount)*uint64(checkpointEntrySize)
+		if commitCountOff+4+uint64(checkpointCRCSize) > uint64(len(buf)) {
+			return nil, nil, false
+		}
+		commitCount := binary.LittleEndian.Uint32(buf[commitCountOff : commitCountOff+4])
+		expectedLen := commitCountOff + 4 + uint64(commitCount)*uint64(checkpointEntrySize) + uint64(checkpointCRCSize)
+		if expectedLen != uint64(len(buf)) {
+			return nil, nil, false
+		}
+		ckpts, ok = decodeCheckpointEntries(buf, checkpointHeaderSize, ckptCount)
+		if !ok {
+			return nil, nil, false
+		}
+		committed, ok = decodeCheckpointEntries(buf, int(commitCountOff+4), commitCount)
+		if !ok {
+			return nil, nil, false
+		}
+		return ckpts, committed, true
+	default:
+		return nil, nil, false
+	}
 }
 
 // Segment header layout, 48 bytes followed by StateLen bytes of shard states.
@@ -360,7 +442,7 @@ func encodeBatchFrameModeWithScratch(segID uint64, recs []Record, useLZ4 bool, p
 	totalRaw := 0
 	hasReset := false
 	for i := range recs {
-		if recs[i].Type == RecShardReset {
+		if recs[i].Type == RecShardReset || recs[i].Type == RecShardTruncate {
 			hasReset = true
 		}
 		sz, err := encodedRecordSize(&recs[i])
@@ -535,7 +617,7 @@ func decodeBatchPayload(segID uint64, hdrBytes []byte, hdr batchHeader, payload 
 			return nil, fmt.Errorf("record %d: %w", i, err)
 		}
 		if perShard {
-			if rec.Type == RecShardReset {
+			if rec.Type == RecShardReset || rec.Type == RecShardTruncate {
 				prevByShard[rec.ShardID] = rec.LSN
 			} else {
 				if rec.LSN == 0 {

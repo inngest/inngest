@@ -662,7 +662,7 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 
 // EncodeCatchupLiveBatch encodes a CatchupLiveBatchMsg.
 func EncodeCatchupLiveBatch(m CatchupLiveBatchMsg) []byte {
-	hint := 52
+	hint := 60
 	for i := range m.Records {
 		hint += 33 + len(m.Records[i].Payload)
 	}
@@ -677,6 +677,7 @@ func EncodeCatchupLiveBatch(m CatchupLiveBatchMsg) []byte {
 	for i := range m.Records {
 		w.putWALRecord(m.Records[i])
 	}
+	w.putUint64(m.LeaderCommittedLSN)
 	return w.buf
 }
 
@@ -718,6 +719,11 @@ func DecodeCatchupLiveBatch(b []byte) (CatchupLiveBatchMsg, error) {
 				return m, err
 			}
 			m.Records[i] = rec
+		}
+	}
+	if r.remaining() > 0 {
+		if m.LeaderCommittedLSN, err = r.getUint64(); err != nil {
+			return m, err
 		}
 	}
 	if err := r.checkDone(); err != nil {
@@ -919,28 +925,21 @@ func DecodeCatchupDoneResp(b []byte) (CatchupDoneRespMsg, error) {
 	return m, nil
 }
 
-// EncodeTransferPrepareReq encodes a TransferPrepareReqMsg.
-func EncodeTransferPrepareReq(m TransferPrepareReqMsg) []byte {
-	w := newBinWriter(29 + len(m.TargetNodeID))
+// EncodeTransferPrimaryReq encodes a TransferPrimaryReqMsg.
+func EncodeTransferPrimaryReq(m TransferPrimaryReqMsg) []byte {
+	w := newBinWriter(16 + len(m.TargetNodeID))
 	w.putUint32(m.ShardID)
-	w.putUint64(m.Epoch)
 	w.putUint64(m.ExpectedTerm)
 	w.putString(m.TargetNodeID)
-	if m.Abort {
-		w.putBool(true)
-	}
 	return w.buf
 }
 
-// DecodeTransferPrepareReq decodes a TransferPrepareReqMsg.
-func DecodeTransferPrepareReq(b []byte) (TransferPrepareReqMsg, error) {
+// DecodeTransferPrimaryReq decodes a TransferPrimaryReqMsg.
+func DecodeTransferPrimaryReq(b []byte) (TransferPrimaryReqMsg, error) {
 	r := newBinReader(b)
-	var m TransferPrepareReqMsg
+	var m TransferPrimaryReqMsg
 	var err error
 	if m.ShardID, err = r.getUint32(); err != nil {
-		return m, err
-	}
-	if m.Epoch, err = r.getUint64(); err != nil {
 		return m, err
 	}
 	if m.ExpectedTerm, err = r.getUint64(); err != nil {
@@ -949,37 +948,25 @@ func DecodeTransferPrepareReq(b []byte) (TransferPrepareReqMsg, error) {
 	if m.TargetNodeID, err = r.getString(); err != nil {
 		return m, err
 	}
-	if r.remaining() > 0 {
-		if m.Abort, err = r.getBool(); err != nil {
-			return m, err
-		}
-	}
 	if err := r.checkDone(); err != nil {
 		return m, err
 	}
 	return m, nil
 }
 
-// EncodeTransferPrepareResp encodes a TransferPrepareRespMsg.
-func EncodeTransferPrepareResp(m TransferPrepareRespMsg) []byte {
-	w := newBinWriter(48 + len(m.ErrMsg) + len(m.BootID))
+// EncodeTransferPrimaryResp encodes a TransferPrimaryRespMsg.
+func EncodeTransferPrimaryResp(m TransferPrimaryRespMsg) []byte {
+	w := newBinWriter(16 + len(m.Err.Msg) + len(m.Err.Data))
 	w.putUint32(m.ShardID)
 	w.putBool(m.OK)
-	w.putUint64(m.Term)
-	w.putUint64(m.CommittedLSN)
-	w.putUint64(m.PrefixHash)
-	w.putString(m.ErrMsg)
-	if m.BootID != "" || m.Epoch != 0 {
-		w.putString(m.BootID)
-		w.putUint64(m.Epoch)
-	}
+	w.putWireError(m.Err)
 	return w.buf
 }
 
-// DecodeTransferPrepareResp decodes a TransferPrepareRespMsg.
-func DecodeTransferPrepareResp(b []byte) (TransferPrepareRespMsg, error) {
+// DecodeTransferPrimaryResp decodes a TransferPrimaryRespMsg.
+func DecodeTransferPrimaryResp(b []byte) (TransferPrimaryRespMsg, error) {
 	r := newBinReader(b)
-	var m TransferPrepareRespMsg
+	var m TransferPrimaryRespMsg
 	var err error
 	if m.ShardID, err = r.getUint32(); err != nil {
 		return m, err
@@ -987,25 +974,8 @@ func DecodeTransferPrepareResp(b []byte) (TransferPrepareRespMsg, error) {
 	if m.OK, err = r.getBool(); err != nil {
 		return m, err
 	}
-	if m.Term, err = r.getUint64(); err != nil {
+	if m.Err, err = r.getWireError(); err != nil {
 		return m, err
-	}
-	if m.CommittedLSN, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.PrefixHash, err = r.getUint64(); err != nil {
-		return m, err
-	}
-	if m.ErrMsg, err = r.getString(); err != nil {
-		return m, err
-	}
-	if r.remaining() > 0 {
-		if m.BootID, err = r.getString(); err != nil {
-			return m, err
-		}
-		if m.Epoch, err = r.getUint64(); err != nil {
-			return m, err
-		}
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -1059,6 +1029,76 @@ func EncodePrimaryShrinkResp(m PrimaryShrinkRespMsg) []byte {
 func DecodePrimaryShrinkResp(b []byte) (PrimaryShrinkRespMsg, error) {
 	r := newBinReader(b)
 	var m PrimaryShrinkRespMsg
+	var err error
+	if m.ShardID, err = r.getUint32(); err != nil {
+		return m, err
+	}
+	if m.OK, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.Err, err = r.getWireError(); err != nil {
+		return m, err
+	}
+	if err := r.checkDone(); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+// EncodeLeaderTimeoutShrinkReq encodes a LeaderTimeoutShrinkReqMsg.
+func EncodeLeaderTimeoutShrinkReq(m LeaderTimeoutShrinkReqMsg) []byte {
+	w := newBinWriter(32 + len(m.FollowerID) + len(m.ProposerNodeID) + len(m.ProposerBootID))
+	w.putUint32(m.ShardID)
+	w.putString(m.FollowerID)
+	w.putString(m.ProposerNodeID)
+	w.putString(m.ProposerBootID)
+	w.putUint64(m.ExpectedTerm)
+	w.putUint64(m.ExpectedEpoch)
+	return w.buf
+}
+
+// DecodeLeaderTimeoutShrinkReq decodes a LeaderTimeoutShrinkReqMsg.
+func DecodeLeaderTimeoutShrinkReq(b []byte) (LeaderTimeoutShrinkReqMsg, error) {
+	r := newBinReader(b)
+	var m LeaderTimeoutShrinkReqMsg
+	var err error
+	if m.ShardID, err = r.getUint32(); err != nil {
+		return m, err
+	}
+	if m.FollowerID, err = r.getString(); err != nil {
+		return m, err
+	}
+	if m.ProposerNodeID, err = r.getString(); err != nil {
+		return m, err
+	}
+	if m.ProposerBootID, err = r.getString(); err != nil {
+		return m, err
+	}
+	if m.ExpectedTerm, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.ExpectedEpoch, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if err := r.checkDone(); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+// EncodeLeaderTimeoutShrinkResp encodes a LeaderTimeoutShrinkRespMsg.
+func EncodeLeaderTimeoutShrinkResp(m LeaderTimeoutShrinkRespMsg) []byte {
+	w := newBinWriter(16 + len(m.Err.Msg) + len(m.Err.Data))
+	w.putUint32(m.ShardID)
+	w.putBool(m.OK)
+	w.putWireError(m.Err)
+	return w.buf
+}
+
+// DecodeLeaderTimeoutShrinkResp decodes a LeaderTimeoutShrinkRespMsg.
+func DecodeLeaderTimeoutShrinkResp(b []byte) (LeaderTimeoutShrinkRespMsg, error) {
+	r := newBinReader(b)
+	var m LeaderTimeoutShrinkRespMsg
 	var err error
 	if m.ShardID, err = r.getUint32(); err != nil {
 		return m, err

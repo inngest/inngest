@@ -26,8 +26,8 @@ const (
 	MsgCatchupAuxChunkResp   uint8 = 12
 	MsgCatchupDoneReq        uint8 = 13
 	MsgCatchupDoneResp       uint8 = 14
-	MsgTransferPrepareReq    uint8 = 15
-	MsgTransferPrepareResp   uint8 = 16
+	MsgTransferPrimaryReq    uint8 = 15
+	MsgTransferPrimaryResp   uint8 = 16
 	MsgIdemTombstoneReq      uint8 = 17
 	MsgIdemTombstoneResp     uint8 = 18
 	MsgPrimaryShrinkReq      uint8 = 19
@@ -58,14 +58,16 @@ const (
 	MsgIdemLookup         uint8 = 53
 
 	// Coordinator & Routing RPCs (64..95).
-	MsgReportReq      uint8 = 64
-	MsgReportResp     uint8 = 65
-	MsgProposeReq     uint8 = 66
-	MsgProposeResp    uint8 = 67
-	MsgGetTableReq    uint8 = 68
-	MsgGetTableResp   uint8 = 69
-	MsgWatchTableReq  uint8 = 70
-	MsgWatchTableResp uint8 = 71
+	MsgReportReq               uint8 = 64
+	MsgReportResp              uint8 = 65
+	MsgProposeReq              uint8 = 66
+	MsgProposeResp             uint8 = 67
+	MsgGetTableReq             uint8 = 68
+	MsgGetTableResp            uint8 = 69
+	MsgWatchTableReq           uint8 = 70
+	MsgWatchTableResp          uint8 = 71
+	MsgLeaderTimeoutShrinkReq  uint8 = 72
+	MsgLeaderTimeoutShrinkResp uint8 = 73
 
 	// Admin RPCs (96..127).
 	MsgAdminAddEpoch          uint8 = 97
@@ -115,6 +117,9 @@ var (
 	// ErrIdemTombstone is returned when an idempotency key has been tombstoned
 	// and its original expiration window has not elapsed.
 	ErrIdemTombstone = errors.New("cluster: idempotency key tombstoned")
+	// ErrTransferInProgress is returned when a primary transfer is requested
+	// for a shard that already has an active planned leadership transfer.
+	ErrTransferInProgress = errors.New("cluster: primary transfer already in progress")
 )
 
 // NotPrimaryError provides routing hints when a request reaches a replica that
@@ -260,13 +265,14 @@ type CatchupStartRespMsg struct {
 // CatchupLiveBatchMsg streams live mutations with LSN > SnapLSN from the
 // primary's DRAM tail into the follower's isolated catchup WAL during transfer.
 type CatchupLiveBatchMsg struct {
-	ShardID        uint32
-	SessionID      uint64
-	Term           uint64
-	BaseTerm       uint64
-	BaseLSN        uint64
-	BasePrefixHash uint64
-	Records        []wal.Record
+	ShardID            uint32
+	SessionID          uint64
+	Term               uint64
+	BaseTerm           uint64
+	BaseLSN            uint64
+	BasePrefixHash     uint64
+	LeaderCommittedLSN uint64
+	Records            []wal.Record
 }
 
 // CatchupLiveAckMsg acknowledges a streamed live catchup batch.
@@ -318,29 +324,19 @@ type CatchupDoneRespMsg struct {
 	ErrMsg    string
 }
 
-// TransferPrepareReqMsg instructs a primary to self-fence and flush all
-// in-flight writes to in-sync followers prior to a planned leadership transfer,
-// or (when Abort is true) to unwind a prepared transfer after a deterministic
-// pre-commit rejection of CmdTransferPrimary.
-type TransferPrepareReqMsg struct {
+// TransferPrimaryReqMsg instructs a shard primary to execute a primary-owned
+// planned leadership transfer to TargetNodeID at ExpectedTerm.
+type TransferPrimaryReqMsg struct {
 	ShardID      uint32
-	Epoch        uint64
 	ExpectedTerm uint64
 	TargetNodeID string
-	Abort        bool
 }
 
-// TransferPrepareRespMsg reports the exact committed LSN and primary process
-// identity reached by the old primary after self-fencing.
-type TransferPrepareRespMsg struct {
-	ShardID      uint32
-	OK           bool
-	Term         uint64
-	Epoch        uint64
-	BootID       string
-	CommittedLSN uint64
-	PrefixHash   uint64
-	ErrMsg       string
+// TransferPrimaryRespMsg reports the outcome of a TransferPrimaryReqMsg.
+type TransferPrimaryRespMsg struct {
+	ShardID uint32
+	OK      bool
+	Err     WireError
 }
 
 // PrimaryShrinkReqMsg asks the live shard primary to propose CmdShrinkInSync
@@ -354,6 +350,26 @@ type PrimaryShrinkReqMsg struct {
 
 // PrimaryShrinkRespMsg acknowledges a PrimaryShrinkReqMsg.
 type PrimaryShrinkRespMsg struct {
+	ShardID uint32
+	OK      bool
+	Err     WireError
+}
+
+// LeaderTimeoutShrinkReqMsg forwards a primary-initiated hard AckTimeout
+// shrink proposal to the active coordinator leader so Controller.ProposeTimeoutShrink
+// enforces quiet-primary and RF=1 circuit-breaker guards uniformly across all
+// storage nodes.
+type LeaderTimeoutShrinkReqMsg struct {
+	ShardID        uint32
+	FollowerID     string
+	ProposerNodeID string
+	ProposerBootID string
+	ExpectedTerm   uint64
+	ExpectedEpoch  uint64
+}
+
+// LeaderTimeoutShrinkRespMsg acknowledges a LeaderTimeoutShrinkReqMsg.
+type LeaderTimeoutShrinkRespMsg struct {
 	ShardID uint32
 	OK      bool
 	Err     WireError

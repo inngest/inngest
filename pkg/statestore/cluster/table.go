@@ -47,6 +47,9 @@ const (
 	// new placement epoch so in-flight run creations cannot route to a shard
 	// before all clients observe the epoch (+60s).
 	MinEpochLeadMS int64 = 60_000
+	// CurrentTableProtocolVersion is the highest routing-table rule version
+	// supported by this binary.
+	CurrentTableProtocolVersion uint32 = 2
 )
 
 // NodeRow describes one storage node registered in the routing table.
@@ -76,8 +79,12 @@ type ShardRow struct {
 	MinCommittedTerm uint64    `json:"min_committed_term"`
 	Primary          string    `json:"primary,omitempty"`
 	PrimaryBootID    string    `json:"primary_boot_id,omitempty"`
-	Replicas         []string  `json:"replicas"`
-	InSync           []string  `json:"in_sync"`
+	Replicas []string `json:"replicas"`
+	InSync   []string `json:"in_sync"`
+	// Expanding lists caught-up non-ISR replicas participating in commit quorum
+	// before atomically entering InSync via CmdExpandInSync. Members of Expanding
+	// are never electable as primary.
+	Expanding []string `json:"expanding,omitempty"`
 	// PreBarrierInSync records the last confirmed term's ISR while the newly
 	// elected primary has not yet durably confirmed its term barrier. It is
 	// cleared by CmdConfirmTermBarrier.
@@ -112,8 +119,9 @@ type PlacementEpoch struct {
 // Table is the immutable, deterministic routing and ownership state machine.
 // Every Apply call returns a new Table and leaves the receiver unmodified.
 type Table struct {
-	Version        uint64              `json:"version"`
-	RF             int                 `json:"rf"`
+	Version         uint64              `json:"version"`
+	ProtocolVersion uint32              `json:"protocol_version,omitempty"`
+	RF              int                 `json:"rf"`
 	LeaseTTLMS     int64               `json:"lease_ttl_ms,omitempty"`
 	MaxDriftMS     int64               `json:"max_drift_ms,omitempty"`
 	NextNonce      uint64              `json:"next_nonce"`
@@ -164,6 +172,8 @@ const (
 	CmdConfirmTermBarrier CommandType = "confirm_term_barrier"
 	CmdTransferPrimary    CommandType = "transfer_primary"
 	CmdShrinkInSync       CommandType = "shrink_in_sync"
+	CmdBeginExpand        CommandType = "begin_expand"
+	CmdAbortExpand        CommandType = "abort_expand"
 	CmdExpandInSync       CommandType = "expand_in_sync"
 	CmdAddReplica         CommandType = "add_replica"
 	CmdRemoveReplica      CommandType = "remove_replica"
@@ -282,9 +292,19 @@ func (t *Table) UnmarshalBinary(b []byte) error {
 	if decoded.Shards == nil {
 		decoded.Shards = map[uint32]ShardRow{}
 	}
+	if decoded.ProtocolVersion == 0 {
+		decoded.ProtocolVersion = 1
+	}
 	decoded.normalize()
 	*t = decoded
 	return nil
+}
+
+func (t *Table) effectiveProtocolVersion() uint32 {
+	if t == nil || t.ProtocolVersion == 0 {
+		return 1
+	}
+	return t.ProtocolVersion
 }
 
 // Clone returns a deep copy of t.
@@ -293,18 +313,19 @@ func (t *Table) Clone() *Table {
 		return NewTable()
 	}
 	c := &Table{
-		Version:        t.Version,
-		RF:             t.RF,
-		LeaseTTLMS:     t.LeaseTTLMS,
-		MaxDriftMS:     t.MaxDriftMS,
-		NextNonce:      t.NextNonce,
-		NextShardID:    t.NextShardID,
-		MaxLeaderNowMS: t.MaxLeaderNowMS,
-		Nodes:          make(map[string]NodeRow, len(t.Nodes)),
-		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
-		RunShardIDs:    slices.Clone(t.RunShardIDs),
-		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
-		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
+		Version:         t.Version,
+		ProtocolVersion: t.ProtocolVersion,
+		RF:              t.RF,
+		LeaseTTLMS:      t.LeaseTTLMS,
+		MaxDriftMS:      t.MaxDriftMS,
+		NextNonce:       t.NextNonce,
+		NextShardID:     t.NextShardID,
+		MaxLeaderNowMS:  t.MaxLeaderNowMS,
+		Nodes:           make(map[string]NodeRow, len(t.Nodes)),
+		Shards:          make(map[uint32]ShardRow, len(t.Shards)),
+		RunShardIDs:     slices.Clone(t.RunShardIDs),
+		IdemShardIDs:    slices.Clone(t.IdemShardIDs),
+		Epochs:          make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
 		n.RetiredBootIDs = slices.Clone(n.RetiredBootIDs)
@@ -314,6 +335,7 @@ func (t *Table) Clone() *Table {
 	for id, s := range t.Shards {
 		s.Replicas = slices.Clone(s.Replicas)
 		s.InSync = slices.Clone(s.InSync)
+		s.Expanding = slices.Clone(s.Expanding)
 		s.PreBarrierInSync = slices.Clone(s.PreBarrierInSync)
 		c.Shards[id] = s
 	}
@@ -477,6 +499,7 @@ func (t *Table) Shard(id uint32) (ShardRow, bool) {
 	}
 	s.Replicas = slices.Clone(s.Replicas)
 	s.InSync = slices.Clone(s.InSync)
+	s.Expanding = slices.Clone(s.Expanding)
 	s.PreBarrierInSync = slices.Clone(s.PreBarrierInSync)
 	return s, true
 }
@@ -492,6 +515,7 @@ func (t *Table) ShardsForNode(nodeID string) []ShardRow {
 		if slices.Contains(s.Replicas, nodeID) {
 			s.Replicas = slices.Clone(s.Replicas)
 			s.InSync = slices.Clone(s.InSync)
+			s.Expanding = slices.Clone(s.Expanding)
 			s.PreBarrierInSync = slices.Clone(s.PreBarrierInSync)
 			out = append(out, s)
 		}
@@ -574,6 +598,10 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applyTransferPrimary(cmd)
 	case CmdShrinkInSync:
 		err = next.applyShrinkInSync(cmd)
+	case CmdBeginExpand:
+		err = next.applyBeginExpand(cmd)
+	case CmdAbortExpand:
+		err = next.applyAbortExpand(cmd)
 	case CmdExpandInSync:
 		err = next.applyExpandInSync(cmd)
 	case CmdAddReplica:
@@ -638,6 +666,13 @@ func (t *Table) applyInit(cmd Command) error {
 	if cmd.MaxDriftMS < 0 {
 		return fmt.Errorf("%w: MaxDriftMS must be >= 0, got %d", ErrInvalidCommand, cmd.MaxDriftMS)
 	}
+	protoVer := cmd.ProtocolVersion
+	if protoVer == 0 {
+		protoVer = CurrentTableProtocolVersion
+	}
+	if protoVer > CurrentTableProtocolVersion {
+		return fmt.Errorf("%w: unsupported table protocol version %d (max %d)", ErrInvalidCommand, protoVer, CurrentTableProtocolVersion)
+	}
 
 	if len(cmd.Nodes) > 0 {
 		seen := make(map[string]bool, len(cmd.Nodes))
@@ -663,6 +698,7 @@ func (t *Table) applyInit(cmd Command) error {
 		return fmt.Errorf("%w: need at least %d eligible nodes for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(eligible))
 	}
 
+	t.ProtocolVersion = protoVer
 	t.RF = rf
 	if cmd.LeaseTTLMS > 0 {
 		t.LeaseTTLMS = cmd.LeaseTTLMS
@@ -1177,6 +1213,19 @@ func (t *Table) ValidateInvariants() error {
 				return fmt.Errorf("shard %d InSync member %q not in Replicas", id, r)
 			}
 		}
+		seenExp := make(map[string]bool, len(s.Expanding))
+		for _, r := range s.Expanding {
+			if seenExp[r] {
+				return fmt.Errorf("shard %d duplicate Expanding member %q", id, r)
+			}
+			seenExp[r] = true
+			if !seenRep[r] {
+				return fmt.Errorf("shard %d Expanding member %q not in Replicas", id, r)
+			}
+			if seenISR[r] {
+				return fmt.Errorf("shard %d Expanding member %q already in InSync", id, r)
+			}
+		}
 		if s.Primary != "" {
 			if !seenISR[s.Primary] {
 				return fmt.Errorf("shard %d primary %q not in InSync", id, s.Primary)
@@ -1240,7 +1289,7 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 				return fmt.Errorf("%w: node %q is not in sync on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 			}
 		}
-	} else if !cmd.AllowDataLoss {
+	} else if t.effectiveProtocolVersion() >= 2 && !cmd.AllowDataLoss {
 		if !slices.Contains(shard.InSync, cmd.NodeID) && !slices.Contains(shard.PreBarrierInSync, cmd.NodeID) {
 			return fmt.Errorf("%w: force elect candidate %q is not in InSync or PreBarrierInSync on shard %d (set AllowDataLoss to override)",
 				ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
@@ -1274,7 +1323,7 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 				if !inPriorISR && !authSelf {
 					return fmt.Errorf("%w: new_in_sync member %q is not in current in_sync on shard %d", ErrInvalidCommand, member, cmd.ShardID)
 				}
-			} else if !cmd.AllowDataLoss {
+			} else if t.effectiveProtocolVersion() >= 2 && !cmd.AllowDataLoss {
 				if !slices.Contains(shard.InSync, member) && !slices.Contains(shard.PreBarrierInSync, member) {
 					return fmt.Errorf("%w: force elect new_in_sync member %q is not in InSync or PreBarrierInSync on shard %d", ErrInvalidCommand, member, cmd.ShardID)
 				}
@@ -1294,6 +1343,7 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 	shard.Term++
 	shard.Epoch++
 	shard.InSync = nextInSync
+	shard.Expanding = nil
 	t.Shards[cmd.ShardID] = shard
 	return nil
 }
@@ -1389,6 +1439,7 @@ func (t *Table) applyTransferPrimary(cmd Command) error {
 	shard.Primary = cmd.ToNode
 	shard.PrimaryBootID = toNode.BootID
 	shard.WaitLeaseBeforeOpen = false
+	shard.Expanding = nil
 	shard.Term++
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
@@ -1429,6 +1480,85 @@ func (t *Table) applyShrinkInSync(cmd Command) error {
 		return fmt.Errorf("%w: cannot remove last in-sync replica %q from shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 	}
 	shard.InSync = withoutString(shard.InSync, cmd.NodeID)
+	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
+	shard.Epoch++
+	t.Shards[cmd.ShardID] = shard
+	return nil
+}
+
+func (t *Table) applyBeginExpand(cmd Command) error {
+	shard, err := t.shardAtEpoch(cmd.ShardID, cmd.ExpectedEpoch)
+	if err != nil {
+		return err
+	}
+	if cmd.ExpectedTerm != shard.Term {
+		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
+	}
+	if cmd.ProposerNodeID == "" || cmd.ProposerNodeID != shard.Primary {
+		return fmt.Errorf("%w: begin_expand proposer %q is not primary %q on shard %d", ErrNotPrimary, cmd.ProposerNodeID, shard.Primary, cmd.ShardID)
+	}
+	if !t.isPrimaryBootCurrentRow(shard) {
+		return fmt.Errorf("%w: begin_expand proposer %q rebooted on shard %d", ErrNotPrimary, cmd.ProposerNodeID, cmd.ShardID)
+	}
+	if cmd.ProposerBootID == "" || shard.PrimaryBootID == "" || cmd.ProposerBootID != shard.PrimaryBootID {
+		return fmt.Errorf("%w: begin_expand proposer boot %q != primary boot %q", ErrNotPrimary, cmd.ProposerBootID, shard.PrimaryBootID)
+	}
+	if pNode, exists := t.Nodes[shard.Primary]; !exists || pNode.Removed {
+		return fmt.Errorf("%w: begin_expand proposer %q is removed on shard %d", ErrNotPrimary, shard.Primary, cmd.ShardID)
+	}
+	if shard.MinCommittedTerm != shard.Term {
+		return fmt.Errorf("%w: shard %d term %d barrier not yet confirmed (min_committed_term=%d)",
+			ErrInvalidCommand, cmd.ShardID, shard.Term, shard.MinCommittedTerm)
+	}
+	node, ok := t.Nodes[cmd.NodeID]
+	if !ok {
+		return fmt.Errorf("%w: node %q", ErrNodeNotFound, cmd.NodeID)
+	}
+	if node.Removed || node.Degraded || node.Drain {
+		return fmt.Errorf("%w: node %q is removed, degraded, or draining", ErrInvalidCommand, cmd.NodeID)
+	}
+	if cmd.CandidateBootID == "" || node.BootID == "" || cmd.CandidateBootID != node.BootID {
+		return fmt.Errorf("%w: begin_expand target %q boot ID %q != current %q", ErrInvalidCommand, cmd.NodeID, cmd.CandidateBootID, node.BootID)
+	}
+	if !slices.Contains(shard.Replicas, cmd.NodeID) {
+		return fmt.Errorf("%w: node %q is not a replica of shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+	}
+	if slices.Contains(shard.InSync, cmd.NodeID) {
+		return fmt.Errorf("%w: node %q is already in sync on shard %d", ErrAlreadyExists, cmd.NodeID, cmd.ShardID)
+	}
+	if slices.Contains(shard.Expanding, cmd.NodeID) {
+		return fmt.Errorf("%w: node %q is already expanding on shard %d", ErrAlreadyExists, cmd.NodeID, cmd.ShardID)
+	}
+	shard.Expanding = append(shard.Expanding, cmd.NodeID)
+	shard.Epoch++
+	t.Shards[cmd.ShardID] = shard
+	return nil
+}
+
+func (t *Table) applyAbortExpand(cmd Command) error {
+	shard, err := t.shardAtEpoch(cmd.ShardID, cmd.ExpectedEpoch)
+	if err != nil {
+		return err
+	}
+	if cmd.ExpectedTerm != shard.Term {
+		return fmt.Errorf("%w: shard %d is at term %d, expected %d", ErrTermStale, cmd.ShardID, shard.Term, cmd.ExpectedTerm)
+	}
+	if cmd.ProposerNodeID == "" || cmd.ProposerNodeID != shard.Primary {
+		return fmt.Errorf("%w: abort_expand proposer %q is not primary %q on shard %d", ErrNotPrimary, cmd.ProposerNodeID, shard.Primary, cmd.ShardID)
+	}
+	if !t.isPrimaryBootCurrentRow(shard) {
+		return fmt.Errorf("%w: abort_expand proposer %q rebooted on shard %d", ErrNotPrimary, cmd.ProposerNodeID, cmd.ShardID)
+	}
+	if cmd.ProposerBootID == "" || shard.PrimaryBootID == "" || cmd.ProposerBootID != shard.PrimaryBootID {
+		return fmt.Errorf("%w: abort_expand proposer boot %q != primary boot %q", ErrNotPrimary, cmd.ProposerBootID, shard.PrimaryBootID)
+	}
+	if pNode, exists := t.Nodes[shard.Primary]; !exists || pNode.Removed {
+		return fmt.Errorf("%w: abort_expand proposer %q is removed on shard %d", ErrNotPrimary, shard.Primary, cmd.ShardID)
+	}
+	if !slices.Contains(shard.Expanding, cmd.NodeID) {
+		return fmt.Errorf("%w: node %q is not expanding on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+	}
+	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
 	return nil
@@ -1474,6 +1604,10 @@ func (t *Table) applyExpandInSync(cmd Command) error {
 	if slices.Contains(shard.InSync, cmd.NodeID) {
 		return fmt.Errorf("%w: node %q is already in sync on shard %d", ErrAlreadyExists, cmd.NodeID, cmd.ShardID)
 	}
+	if t.effectiveProtocolVersion() >= 2 && !slices.Contains(shard.Expanding, cmd.NodeID) {
+		return fmt.Errorf("%w: node %q is not in expanding set of shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+	}
+	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
 	shard.InSync = append(shard.InSync, cmd.NodeID)
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
@@ -1522,6 +1656,7 @@ func (t *Table) applyRemoveReplica(cmd Command) error {
 		return fmt.Errorf("%w: cannot remove last replica %q from shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 	}
 	shard.Replicas = withoutString(shard.Replicas, cmd.NodeID)
+	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
 	return nil
@@ -1563,6 +1698,28 @@ func (t *Table) applyRemoveNode(cmd Command) error {
 }
 
 func (t *Table) applySetProtocol(cmd Command) error {
+	if cmd.NodeID == "" {
+		if cmd.ProtocolKey != "" && cmd.ProtocolKey != "table" {
+			return fmt.Errorf("%w: cluster-wide protocol update requires empty or \"table\" protocol key, got %q", ErrInvalidCommand, cmd.ProtocolKey)
+		}
+		if cmd.ProtocolVersion == 0 || cmd.ProtocolVersion > CurrentTableProtocolVersion {
+			return fmt.Errorf("%w: unsupported table protocol version %d (supported 1..%d)", ErrInvalidCommand, cmd.ProtocolVersion, CurrentTableProtocolVersion)
+		}
+		cur := t.effectiveProtocolVersion()
+		if cmd.ProtocolVersion < cur {
+			return fmt.Errorf("%w: cannot downgrade table protocol version from %d to %d", ErrInvalidCommand, cur, cmd.ProtocolVersion)
+		}
+		for _, n := range t.Nodes {
+			if n.Removed || !n.Voter {
+				continue
+			}
+			if v := n.Protocols["table"]; v > 0 && v < cmd.ProtocolVersion {
+				return fmt.Errorf("%w: voter %q advertises table protocol %d < %d", ErrInvalidCommand, n.ID, v, cmd.ProtocolVersion)
+			}
+		}
+		t.ProtocolVersion = cmd.ProtocolVersion
+		return nil
+	}
 	node, ok := t.Nodes[cmd.NodeID]
 	if !ok {
 		return fmt.Errorf("%w: node %q", ErrNodeNotFound, cmd.NodeID)
@@ -1597,6 +1754,9 @@ func withoutString(in []string, target string) []string {
 		if s != target {
 			out = append(out, s)
 		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

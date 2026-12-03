@@ -254,6 +254,14 @@ func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
 	c.forgotten[shardID] = struct{}{}
 }
 
+// ShardResetGen returns the current coordinator reset generation for shardID,
+// incremented whenever the shard's registration or checkpoint baseline changes.
+func (c *NodeWALCoordinator) ShardResetGen(shardID uint32) uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.resetGen[shardID]
+}
+
 // UpdateCheckpoint records shardID's lowest unflushed WAL LSN (or durableLSN+1
 // when fully flushed). Only advances the checkpoint; use ResetShardCheckpoint
 // when a shard resets its baseline.
@@ -266,6 +274,22 @@ func (c *NodeWALCoordinator) UpdateCheckpoint(shardID uint32, checkpointLSN uint
 	}
 }
 
+// UpdateCheckpointGuarded advances shardID's checkpoint LSN only if its
+// coordinator reset generation still matches expectedResetGen. Returns true
+// when the generation matched.
+func (c *NodeWALCoordinator) UpdateCheckpointGuarded(shardID uint32, checkpointLSN, expectedResetGen uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.resetGen[shardID] != expectedResetGen {
+		return false
+	}
+	st := c.getOrCreateShardLocked(shardID)
+	if checkpointLSN > st.checkpointLSN {
+		st.checkpointLSN = checkpointLSN
+	}
+	return true
+}
+
 // ResetShardCheckpoint sets shardID's checkpoint LSN directly (allowing it to
 // decrease after a cold snapshot install or deposition reset).
 func (c *NodeWALCoordinator) ResetShardCheckpoint(shardID uint32, checkpointLSN uint64) {
@@ -274,6 +298,19 @@ func (c *NodeWALCoordinator) ResetShardCheckpoint(shardID uint32, checkpointLSN 
 	c.resetGen[shardID]++
 	st := c.getOrCreateShardLocked(shardID)
 	st.checkpointLSN = checkpointLSN
+}
+
+// ClampShardCheckpoint lowers shardID's checkpoint LSN to at most
+// maxCheckpointLSN and increments its reset generation so concurrent Reclaim
+// passes discard pre-truncation snapshots. Unlike ResetShardCheckpoint, it
+// never raises checkpointLSN past unflushed records.
+func (c *NodeWALCoordinator) ClampShardCheckpoint(shardID uint32, maxCheckpointLSN uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetGen[shardID]++
+	if st, ok := c.shards[shardID]; ok && st.checkpointLSN > maxCheckpointLSN {
+		st.checkpointLSN = maxCheckpointLSN
+	}
 }
 
 // PinShard pins WAL retention for shardID starting at fromLSN until the
@@ -398,7 +435,7 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 		}
 	}
 
-	return c.wal.Reclaim(func(shardID uint32) uint64 {
+	return c.wal.ReclaimGuarded(func(shardID uint32) uint64 {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 
@@ -423,7 +460,7 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 			return 0
 		}
 		return min(sn.safe, effectiveSafeLSNLocked(st))
-	}, keepReplayBytes)
+	}, keepReplayBytes, walResetGens)
 }
 
 // SetShardAutoSync marks or clears shardID as operating in RF=1 degraded

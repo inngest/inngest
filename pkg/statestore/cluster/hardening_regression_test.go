@@ -1002,20 +1002,8 @@ func TestUnplannedElectWaitsAsyncWhileVoluntaryTransferOpensImmediately(t *testi
 	require.NoError(t, oldP.ReconcileTable(ctx, coord.Table()))
 
 	curS1, _ = coord.Table().Shard(s1)
-	prepRes, err := newP.Replica(s1).PrepareTransfer(ctx, curS1.Term)
-	require.NoError(t, err)
-	tblTransfer, err := coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdTransferPrimary,
-		ShardID:         s1,
-		ExpectedEpoch:   prepRes.Epoch,
-		ExpectedTerm:    prepRes.Term,
-		ProposerNodeID:  newP.ID(),
-		ProposerBootID:  prepRes.BootID,
-		FromNode:        newP.ID(),
-		ToNode:          oldP.ID(),
-		CandidateBootID: coord.Table().Nodes[oldP.ID()].BootID,
-	})
-	require.NoError(t, err)
+	require.NoError(t, newP.Replica(s1).ExecuteTransferPrimary(ctx, oldP.ID(), curS1.Term))
+	tblTransfer := coord.Table()
 	require.False(t, tblTransfer.Shards[s1].WaitLeaseBeforeOpen, "voluntary CmdTransferPrimary must set WaitLeaseBeforeOpen=false")
 
 	// Without advancing SimClock at all, oldP promotes and opens immediately!
@@ -1080,9 +1068,9 @@ func TestPrepareTransferFlushFailureUnwindsWithoutBrickingPrimary(t *testing.T) 
 	})
 
 	prepCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
-	_, prepErr := prim.replica.PrepareTransfer(prepCtx, sr.Term)
+	prepErr := prim.replica.ExecuteTransferPrimary(prepCtx, fol.id, sr.Term)
 	cancel()
-	require.Error(t, prepErr, "PrepareTransfer must fail when FlushPeers cannot reach partitioned follower")
+	require.Error(t, prepErr, "ExecuteTransferPrimary must fail when FlushPeers cannot reach partitioned follower")
 
 	// Primary MUST have cleanly unwound: still ModePrimary, unfenced, lease still valid, open!
 	require.Equal(t, cluster.ModePrimary, prim.replica.Mode())
@@ -1188,10 +1176,13 @@ func TestPrepareTransferNotRePromotedByUnrelatedTableVersionBump(t *testing.T) {
 	})
 	sr, _ = coord.Table().Shard(sid)
 
-	// Prepare transfer on primNode via remote RPC from folNode so both
-	// Replica.PrepareTransfer and Node cached lease eviction are exercised.
-	_, err = folNode.SendTransferPrepare(ctx, sr.Primary, sid, sr.Term)
-	require.NoError(t, err)
+	// Trigger an ambiguous ErrNotLeader during primary-owned SendTransferPrimary
+	// so primNode self-fences, evicts cached leases, and stays in
+	// ModeFollower(plannedTransfer=true) across unrelated same-term Table bumps.
+	coord.SetLeader(false)
+	err = folNode.SendTransferPrimary(ctx, sr.Primary, sid, folNode.ID(), sr.Term)
+	coord.SetLeader(true)
+	require.Error(t, err)
 	require.Equal(t, cluster.ModeFollower, primNode.Replica(sid).Mode())
 	require.False(t, primNode.Replica(sid).IsOpen())
 	require.True(t, primNode.Replica(sid).HasPlannedTransfer(sr.Term))
@@ -1216,13 +1207,39 @@ func TestPrepareTransferNotRePromotedByUnrelatedTableVersionBump(t *testing.T) {
 	require.False(t, primNode.Replica(sid).IsOpen())
 	require.Error(t, primNode.Replica(sid).CheckPrimaryWrite())
 
-	// Explicit AbortTransfer clears plannedTransfer and restores serving primary.
-	require.NoError(t, folNode.SendTransferAbort(ctx, sr.Primary, sid, sr.Term))
-	_, err = primNode.SendReport(ctx)
+	// Also verify definitive rejection on the second shard restores closed
+	// ModePrimary with revoked lease and ONLY re-opens on fresh SendReport.
+	sid2 := tbl.RunShardIDs[1]
+	sr2, _ := coord.Table().Shard(sid2)
+	prim2, fol2 := n1, n2
+	if sr2.Primary == "n2" {
+		prim2, fol2 = n2, n1
+	}
+	waitUntil(t, 2*time.Second, "shard 2 primary opens", func() bool {
+		clk.Advance(25 * time.Millisecond)
+		_, _ = prim2.SendReport(ctx)
+		_, _ = fol2.SendReport(ctx)
+		return prim2.Replica(sid2).IsOpen()
+	})
+	// Mark fol2 draining so CmdTransferPrimary returns definitive ErrInvalidCommand.
+	drainTrue := true
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdSetNodeDegraded,
+		NodeID: fol2.ID(),
+		Drain:  &drainTrue,
+	})
 	require.NoError(t, err)
-	require.Equal(t, cluster.ModePrimary, primNode.Replica(sid).Mode())
-	require.True(t, primNode.Replica(sid).IsOpen())
-	require.NoError(t, primNode.Replica(sid).CheckPrimaryWrite())
+	err = fol2.SendTransferPrimary(ctx, sr2.Primary, sid2, fol2.ID(), sr2.Term)
+	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	require.Equal(t, cluster.ModePrimary, prim2.Replica(sid2).Mode())
+	require.False(t, prim2.Replica(sid2).IsOpen(), "definitive rejection must keep lease revoked until fresh SendReport")
+	require.False(t, prim2.Replica(sid2).HasPlannedTransfer(sr2.Term))
+
+	_, err = prim2.SendReport(ctx)
+	require.NoError(t, err)
+	require.Equal(t, cluster.ModePrimary, prim2.Replica(sid2).Mode())
+	require.True(t, prim2.Replica(sid2).IsOpen())
+	require.NoError(t, prim2.Replica(sid2).CheckPrimaryWrite())
 }
 
 // TestCoordinatorLeaseBookSetBoundsExtendsGraceWindow verifies that applying an
@@ -1585,14 +1602,14 @@ func TestControllerStopUnblocksSlowInFlightRPC(t *testing.T) {
 		StepInterval:           100 * time.Millisecond,
 		SlowPrimaryThresholdUS: 1000,
 		SlowPrimaryDuration:    200 * time.Millisecond,
-		TransferPrepareFunc: func(rpcCtx context.Context, _ string, _ uint32, _ uint64) (cluster.TransferPrepareResult, error) {
+		TransferPrimaryFunc: func(rpcCtx context.Context, _ string, _ uint32, _ string, _ uint64) error {
 			select {
 			case <-enteredRPC:
 			default:
 				close(enteredRPC)
 			}
 			<-rpcCtx.Done()
-			return cluster.TransferPrepareResult{}, rpcCtx.Err()
+			return rpcCtx.Err()
 		},
 	})
 

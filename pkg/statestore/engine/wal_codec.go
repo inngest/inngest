@@ -1687,7 +1687,18 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 			snapshotLSN = committed
 		}
 	}
+	pMin := e.pendingMinLSN.Load()
+	if pMin > 0 {
+		if capLSN := pMin - 1; capLSN < snapshotLSN {
+			snapshotLSN = capLSN
+		}
+	}
 	minLSN := snapshotLSN + 1
+	if pMin > 0 {
+		if capLSN := pMin - 1; capLSN < minLSN {
+			minLSN = capLSN
+		}
+	}
 
 	spPtr := e.index.sprigs.Load()
 	if spPtr != nil {
@@ -1816,42 +1827,58 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 		return nil
 	}
 
+	commitTracking := e.commitTrackingEnabled.Load()
+	var committedLSN uint64
+	if commitTracking {
+		committedLSN = e.committedLSN.Load()
+	}
+
 	if len(idems) > 0 {
-		spilled := make([]spilledIdemEntry, len(idems))
+		spilled := make([]spilledIdemEntry, 0, len(idems))
 		var maxIdemLSN uint64
-		for i, id := range idems {
+		for _, id := range idems {
+			if commitTracking && id.WALLSN > committedLSN {
+				continue
+			}
 			if id.WALLSN > maxIdemLSN {
 				maxIdemLSN = id.WALLSN
 			}
-			spilled[i] = spilledIdemEntry{
+			spilled = append(spilled, spilledIdemEntry{
 				Key:         id.KeyDigest,
 				RunID:       id.RunID,
 				ExpiresAtMS: id.ExpiresAtMS,
 				IsTombstone: id.IsTombstone,
-			}
+			})
 		}
-		if err := e.auxSpill.SpillIdem(spilled); err != nil {
-			return err
-		}
-		if maxIdemLSN > 0 {
-			advanceAtomicMax(&e.auxSpillMaxLSN, maxIdemLSN)
-		}
-		for _, cand := range spilled {
-			st := e.idem.stripeForKey(cand.Key)
-			st.mu.Lock()
-			if len(st.slots) > 0 {
-				if slot := st.findSlotLocked(cand.Key); slot != NilSlot {
-					cur := &st.slots[slot]
-					if cur.occupied &&
-						cur.keyDigest == cand.Key &&
-						cur.runID == cand.RunID &&
-						cur.expiresAtMS == cand.ExpiresAtMS &&
-						cur.isTombstone == cand.IsTombstone {
-						st.freeSlotLocked(slot)
-					}
+		if len(spilled) > 0 {
+			if commitTracking {
+				if err := e.persistCommittedBeforeAuxWrite(maxIdemLSN, committedLSN); err != nil {
+					return err
 				}
 			}
-			st.mu.Unlock()
+			if err := e.auxSpill.SpillIdem(spilled); err != nil {
+				return err
+			}
+			if maxIdemLSN > 0 {
+				advanceAtomicMax(&e.auxSpillMaxLSN, maxIdemLSN)
+			}
+			for _, cand := range spilled {
+				st := e.idem.stripeForKey(cand.Key)
+				st.mu.Lock()
+				if len(st.slots) > 0 {
+					if slot := st.findSlotLocked(cand.Key); slot != NilSlot {
+						cur := &st.slots[slot]
+						if cur.occupied &&
+							cur.keyDigest == cand.Key &&
+							cur.runID == cand.RunID &&
+							cur.expiresAtMS == cand.ExpiresAtMS &&
+							cur.isTombstone == cand.IsTombstone {
+							st.freeSlotLocked(slot)
+						}
+					}
+				}
+				st.mu.Unlock()
+			}
 		}
 	}
 
@@ -1872,7 +1899,8 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 						!cur.released &&
 						cur.keyDigest == cl.KeyDigest &&
 						cur.token == cl.Token &&
-						cur.expiresAtMS == cl.ExpiresAtMS {
+						cur.expiresAtMS == cl.ExpiresAtMS &&
+						(!commitTracking || cur.walLSN <= committedLSN) {
 						cur.spilling = true
 						if cur.walLSN > maxClaimLSN {
 							maxClaimLSN = cur.walLSN
@@ -1889,6 +1917,12 @@ func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []wal
 			st.mu.Unlock()
 		}
 		if len(spilled) > 0 {
+			if commitTracking {
+				if err := e.persistCommittedBeforeAuxWrite(maxClaimLSN, committedLSN); err != nil {
+					e.rollbackSpillingClaims(spilled)
+					return err
+				}
+			}
 			if _, _, err := e.commitSpilledClaimsLocked(spilled, nil); err != nil {
 				return err
 			}
@@ -1929,7 +1963,7 @@ func (e *Engine) FlushWAL() error {
 // recovery replays from that LSN, so the segments that keepReplayBytes keeps
 // for followers add no replay work and no hot memory at startup.
 func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
-	if e.snapshotInstalling.Load() {
+	if e.snapshotInstalling.Load() || e.fenced.Load() {
 		return 0, nil
 	}
 	e.lifecycleMu.RLock(0)
@@ -1937,12 +1971,12 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil || e.snapshotInstalling.Load() {
+	if e.wal == nil || e.snapshotInstalling.Load() || e.fenced.Load() {
 		return 0, nil
 	}
 	e.reclaimMu.Lock()
 	defer e.reclaimMu.Unlock()
-	if e.snapshotInstalling.Load() {
+	if e.snapshotInstalling.Load() || e.fenced.Load() {
 		return 0, nil
 	}
 
@@ -1953,9 +1987,56 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	}
 	reclaimPass := func(keepBytes int64, minRequiredCP uint64) (reclaimed int, wroteCkpt bool, ckptLSN uint64, err error) {
 		e.walCkptMu.Lock()
-		if e.snapshotInstalling.Load() {
+		if e.snapshotInstalling.Load() || e.fenced.Load() {
 			e.walCkptMu.Unlock()
 			return 0, false, 0, nil
+		}
+
+		// Snapshot per-shard reset generations BEFORE computing reclaimCutoff so
+		// any concurrent RecShardReset or RecShardTruncate invalidates this
+		// pass's checkpoint write and segment reclamation.
+		walResetGen := e.wal.ShardResetGen(e.shardID)
+		var coordResetGen uint64
+		if e.walCoord != nil {
+			coordResetGen = e.walCoord.ShardResetGen(e.shardID)
+		}
+
+		commitAndReclaim := func(cutoff uint64) (int, error) {
+			if e.fenced.Load() || e.snapshotInstalling.Load() {
+				return 0, nil
+			}
+			if e.wal.ShardResetGen(e.shardID) != walResetGen {
+				return 0, nil
+			}
+			if e.walCoord != nil {
+				e.walCoord.UpdateCheckpointGuarded(e.shardID, cutoff, coordResetGen)
+				return 0, nil
+			}
+			expectedGens := map[uint32]uint64{e.shardID: walResetGen}
+			if err := e.wal.WriteCheckpointsGuarded(
+				map[uint32]uint64{e.shardID: cutoff},
+				expectedGens,
+				func(_ uint32, lsn uint64) (uint64, bool) {
+					if e.fenced.Load() || e.snapshotInstalling.Load() {
+						return 0, false
+					}
+					return lsn, true
+				},
+			); err != nil {
+				return 0, err
+			}
+			if e.fenced.Load() || e.snapshotInstalling.Load() || e.wal.ShardResetGen(e.shardID) != walResetGen {
+				return 0, nil
+			}
+			return e.wal.ReclaimGuarded(func(shardID uint32) uint64 {
+				if shardID == e.shardID {
+					if e.fenced.Load() || e.snapshotInstalling.Load() {
+						return 0
+					}
+					return cutoff
+				}
+				return math.MaxUint64
+			}, keepBytes, expectedGens)
 		}
 
 		st := e.wal.Stats()
@@ -2008,19 +2089,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			if err := e.spillReclaimAuxUnlocked(idems, claims); err != nil {
 				return 0, false, 0, err
 			}
-			if e.walCoord != nil {
-				e.walCoord.UpdateCheckpoint(e.shardID, reclaimCutoff)
-				return 0, false, 0, nil
-			}
-			if err := e.wal.SetCheckpoint(e.shardID, reclaimCutoff); err != nil {
-				return 0, false, 0, err
-			}
-			reclaimed, err = e.wal.Reclaim(func(shardID uint32) uint64 {
-				if shardID == e.shardID {
-					return reclaimCutoff
-				}
-				return math.MaxUint64
-			}, keepBytes)
+			reclaimed, err = commitAndReclaim(reclaimCutoff)
 			return reclaimed, false, 0, err
 		}
 
@@ -2036,19 +2105,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			if reclaimCutoff == 0 {
 				return 0, false, 0, nil
 			}
-			if e.walCoord != nil {
-				e.walCoord.UpdateCheckpoint(e.shardID, reclaimCutoff)
-				return 0, false, 0, nil
-			}
-			if err := e.wal.SetCheckpoint(e.shardID, reclaimCutoff); err != nil {
-				return 0, false, 0, err
-			}
-			reclaimed, err = e.wal.Reclaim(func(shardID uint32) uint64 {
-				if shardID == e.shardID {
-					return reclaimCutoff
-				}
-				return math.MaxUint64
-			}, keepBytes)
+			reclaimed, err = commitAndReclaim(reclaimCutoff)
 			return reclaimed, false, 0, err
 		}
 
@@ -2076,19 +2133,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			e.claims.advanceCheckpointedLSN(ch.claims, ch.sa.LSN)
 			e.idem.advanceCheckpointedLSN(ch.idems, ch.sa.LSN)
 		}
-		if e.walCoord != nil {
-			e.walCoord.UpdateCheckpoint(e.shardID, reclaimCutoff)
-			return 0, wroteCkpt, ckptLSN, nil
-		}
-		if err := e.wal.SetCheckpoint(e.shardID, reclaimCutoff); err != nil {
-			return 0, false, 0, err
-		}
-		reclaimed, err = e.wal.Reclaim(func(shardID uint32) uint64 {
-			if shardID == e.shardID {
-				return reclaimCutoff
-			}
-			return math.MaxUint64
-		}, keepBytes)
+		reclaimed, err = commitAndReclaim(reclaimCutoff)
 		return reclaimed, wroteCkpt, ckptLSN, err
 	}
 
@@ -2137,7 +2182,13 @@ func (e *Engine) AppendTermBarrier(term uint64) (uint64, error) {
 		return 0, err
 	}
 	e.term.Store(term)
-	e.advanceAppliedLSN(lsn)
+	applyTarget := lsn
+	if pMin := e.pendingMinLSN.Load(); pMin > 0 {
+		if capLSN := pMin - 1; applyTarget > capLSN {
+			applyTarget = capLSN
+		}
+	}
+	e.advanceAppliedLSN(applyTarget)
 	return lsn, nil
 }
 
@@ -2524,6 +2575,8 @@ func (e *Engine) replayFromWAL(
 ) (map[ulid.ULID]struct{}, error) {
 	e.replayActive.Add(1)
 	defer e.replayActive.Add(-1)
+	e.inWALRecovery.Store(true)
+	defer e.inWALRecovery.Store(false)
 
 	ctx := context.Background()
 	realNowMS := e.clock.NowMS()

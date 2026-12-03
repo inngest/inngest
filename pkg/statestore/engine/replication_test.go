@@ -4851,26 +4851,42 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		t.Fatalf("reopened ClaimFinalization unexpectedly succeeded; committed claim at LSN 4 was lost")
 	}
 
-	// Verify that without a cold store, TruncateUnappliedSuffix fails closed
-	// with ErrNeedCatchup when live runs exist at anchorLSN > 0.
+	// Verify that even without a cold store or auxSpill, TruncateUnappliedSuffix
+	// succeeds using RecShardTruncate, preserves committed runs <= anchorLSN,
+	// and discards uncommitted runs > anchorLSN across crash & reopen.
 	walOnlyFS := sim.NewSimFS(sim.NewRand(9709))
-	walOnlyFol, err := engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(64),
-		engine.WithAuxMaxEntries(128),
-		engine.WithWALStore(walOnlyFS, wal.WithPerShardLSN(true)),
-	)
-	if err != nil {
-		t.Fatalf("new walOnlyFol: %v", err)
+	openWALOnly := func() *engine.Engine {
+		t.Helper()
+		eng, err := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(64),
+			engine.WithAuxMaxEntries(128),
+			engine.WithWALStore(walOnlyFS, wal.WithPerShardLSN(true)),
+		)
+		if err != nil {
+			t.Fatalf("open walOnlyFol: %v", err)
+		}
+		return eng
 	}
-	defer func() { _ = walOnlyFol.Close() }()
+	walOnlyFol := openWALOnly()
 	if err := walOnlyFol.ApplyReplicatedWithCommit(recs[:2], 1); err != nil {
 		t.Fatalf("walOnlyFol ApplyReplicatedWithCommit: %v", err)
 	}
-	if err := walOnlyFol.TruncateUnappliedSuffix(recs[0].LSN, recs[0].Term, recs[0].PrefixHash); !errors.Is(err, engine.ErrNeedCatchup) {
-		t.Fatalf("walOnlyFol TruncateUnappliedSuffix without cold store = %v, want ErrNeedCatchup", err)
+	if err := walOnlyFol.TruncateUnappliedSuffix(recs[0].LSN, recs[0].Term, recs[0].PrefixHash); err != nil {
+		t.Fatalf("walOnlyFol TruncateUnappliedSuffix without cold store = %v, want nil", err)
+	}
+	walOnlyFS.Crash(sim.PowerLossDropAll)
+	_ = walOnlyFol.Close()
+
+	walOnlyReopened := openWALOnly()
+	defer func() { _ = walOnlyReopened.Close() }()
+	if ex, err := walOnlyReopened.Exists(ctx, run1); err != nil || !ex {
+		t.Fatalf("walOnlyReopened Exists(run1) = (%v, %v), want (true, nil)", ex, err)
+	}
+	if ex, err := walOnlyReopened.Exists(ctx, run2); err != nil || ex {
+		t.Fatalf("walOnlyReopened Exists(run2) = (%v, %v), want (false, nil)", ex, err)
 	}
 }
 
@@ -5060,4 +5076,473 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_760_600_000, 0))
+
+	// Primary produces 5 records (LSN 1..5).
+	var recs []wal.Record
+	pWALFS := sim.NewSimFS(sim.NewRand(9801))
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(pWALFS, wal.WithPerShardLSN(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			recs = append(recs, rec)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() { _ = prim.Close() }()
+	prim.SetTerm(1)
+
+	runIDs := make([]statev2.ID, 5)
+	for i := 0; i < 5; i++ {
+		runIDs[i] = makeRepRunID(uint64(9810 + i))
+		if _, err := prim.Create(ctx, makeRepCreateState(runIDs[i], fmt.Sprintf("cap-k-%d", i))); err != nil {
+			t.Fatalf("prim Create %d: %v", i, err)
+		}
+		prim.SetCommittedLSN(uint64(i + 1))
+	}
+	if len(recs) != 5 {
+		t.Fatalf("primary records = %d, want 5", len(recs))
+	}
+
+	// Follower with small WAL segments + cold store so flushed runs 1..3 would
+	// otherwise allow ReclaimWAL to reclaim past LSN 3 if pendingReplicated were
+	// not capping appliedLSN / checkpointLSN.
+	fWALFS := sim.NewSimFS(sim.NewRand(9802))
+	fColdFS := sim.NewSimFS(sim.NewRand(9803))
+	fol, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(fWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
+		engine.WithColdStore(fColdFS, cold.WithSyncIO(true)),
+		engine.WithCommitTracking(true),
+	)
+	if err != nil {
+		t.Fatalf("new follower: %v", err)
+	}
+	defer func() { _ = fol.Close() }()
+
+	// Apply LSN 1..3 as committed and keep LSN 4..5 buffered in pendingReplicated.
+	if err := fol.ApplyReplicatedWithCommit(recs, 3); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(1..5, commit=3): %v", err)
+	}
+	// Flush committed runs 1..3 to cold so nothing in RunIndex pins LSN 1..3.
+	for i := 0; i < 3; i++ {
+		if err := fol.FlushRun(runIDs[i].RunID); err != nil {
+			t.Fatalf("FlushRun %d: %v", i, err)
+		}
+	}
+	if got := fol.AppliedLSN(); got != 3 {
+		t.Fatalf("AppliedLSN before AppendTermBarrier = %d, want 3", got)
+	}
+
+	// AppendTermBarrier(term=2) writes LSN 6 while LSN 4..5 remain in pendingReplicated.
+	barrierLSN, err := fol.AppendTermBarrier(2)
+	if err != nil {
+		t.Fatalf("AppendTermBarrier(2): %v", err)
+	}
+	if barrierLSN != 6 {
+		t.Fatalf("barrierLSN = %d, want 6", barrierLSN)
+	}
+	fol.SetCommittedLSN(6)
+
+	if got := fol.AppliedLSN(); got > 3 {
+		t.Fatalf("AppliedLSN advanced past pendingReplicated[0]-1: got %d, want <= 3", got)
+	}
+	if got := fol.CheckpointLSN(); got > 3 {
+		t.Fatalf("CheckpointLSN advanced past pendingReplicated[0]-1: got %d, want <= 3", got)
+	}
+
+	// ReclaimWAL must NEVER reclaim WAL segments holding LSN 4..5 or advance
+	// checkpoint past 3.
+	if _, err := fol.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
+	}
+	if got := fol.AppliedLSN(); got > 3 {
+		t.Fatalf("AppliedLSN after ReclaimWAL = %d, want <= 3", got)
+	}
+	if got := fol.CheckpointLSN(); got > 3 {
+		t.Fatalf("CheckpointLSN after ReclaimWAL = %d, want <= 3", got)
+	}
+
+	// Verify draining pendingReplicated still applies runs 4 and 5 cleanly.
+	if err := fol.FlushPendingReplicated(); err != nil {
+		t.Fatalf("FlushPendingReplicated: %v", err)
+	}
+	for i := 3; i < 5; i++ {
+		if ex, err := fol.Exists(ctx, runIDs[i]); err != nil || !ex {
+			t.Fatalf("Exists(run%d) after FlushPendingReplicated = (%v, %v), want (true, nil)", i+1, ex, err)
+		}
+	}
+}
+
+type blockingColdFS struct {
+	sys.FileStore
+	arm     atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingColdFS) Open(name string) (sys.File, error) {
+	f, err := b.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingColdFile{File: f, parent: b}, nil
+}
+
+type blockingColdFile struct {
+	sys.File
+	parent *blockingColdFS
+}
+
+func (f *blockingColdFile) Pwrite(p []byte, off int64) (int, error) {
+	if f.parent.arm.CompareAndSwap(true, false) {
+		close(f.parent.entered)
+		<-f.parent.release
+	}
+	return f.File.Pwrite(p, off)
+}
+
+func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	primWALFS := sim.NewSimFS(sim.NewRand(9510))
+	rawColdFS := sim.NewSimFS(sim.NewRand(9511))
+	coldFS := &blockingColdFS{
+		FileStore: rawColdFS,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+
+	var (
+		hookMu   sync.Mutex
+		gateStep bool
+		entered  = make(chan uint64, 128)
+		releases = make(map[uint64]chan struct{})
+		closed   = make(map[uint64]bool)
+	)
+	getReleaseCh := func(lsn uint64) chan struct{} {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		ch, ok := releases[lsn]
+		if !ok {
+			ch = make(chan struct{})
+			releases[lsn] = ch
+		}
+		return ch
+	}
+	releaseLSN := func(lsn uint64) {
+		hookMu.Lock()
+		ch, ok := releases[lsn]
+		if !ok {
+			ch = make(chan struct{})
+			releases[lsn] = ch
+		}
+		if !closed[lsn] {
+			closed[lsn] = true
+			close(ch)
+		}
+		hookMu.Unlock()
+	}
+	releaseAll := func() {
+		hookMu.Lock()
+		gateStep = false
+		for lsn, ch := range releases {
+			if !closed[lsn] {
+				closed[lsn] = true
+				close(ch)
+			}
+		}
+		hookMu.Unlock()
+	}
+
+	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+		hookMu.Lock()
+		shouldGate := gateStep && rec.Type == wal.RecSaveStep
+		hookMu.Unlock()
+		if !shouldGate {
+			return nil
+		}
+		rel := getReleaseCh(rec.LSN)
+		entered <- rec.LSN
+		<-rel
+		return nil
+	})
+
+	prim, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithShardID(1),
+		engine.WithArenaBytes(8<<20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
+		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+		engine.WithReplicationHook(hook),
+	)
+	if err != nil {
+		t.Fatalf("new primary: %v", err)
+	}
+	defer func() {
+		releaseAll()
+		_ = prim.Close()
+	}()
+
+	// Part A: Deterministically drive FlushDirtyForSnapshot through its
+	// uncommitted InFlightLSN retry loop (waitForCommitLSN > 0,
+	// uncommittedRetries >= 2, and snapshotPauseWrites activation).
+	id1 := makeRepRunID(9510)
+	if _, err := prim.Create(ctx, makeRepCreateState(id1, "det-snap-k1")); err != nil {
+		t.Fatalf("Create id1: %v", err)
+	}
+	snapTerm, snapLSN, _, snapHash := prim.WALState()
+	prim.SetCommittedLSN(snapLSN)
+
+	hookMu.Lock()
+	gateStep = true
+	hookMu.Unlock()
+
+	type stepOp struct {
+		errCh chan error
+	}
+	launchStep := func(name string) stepOp {
+		ch := make(chan error, 1)
+		go func() {
+			_, sErr := prim.SaveStep(ctx, id1, name, []byte(`"val-`+name+`"`))
+			ch <- sErr
+		}()
+		return stepOp{errCh: ch}
+	}
+
+	// Hold SaveStep #1 inside ReplicationHook so id1 has FirstUnflushedLSN <=
+	// snapLSN and InFlightLSN > committedLSN before FlushDirtyForSnapshot starts.
+	prevOp := launchStep("s1")
+	prevLSN := <-entered
+	if prevLSN <= snapLSN {
+		t.Fatalf("expected step1 LSN > snapLSN (%d), got %d", snapLSN, prevLSN)
+	}
+
+	snapDone := make(chan error, 1)
+	go func() {
+		snapDone <- prim.FlushDirtyForSnapshot(ctx, snapLSN, 0)
+	}()
+
+	// Feed subsequent SaveStep calls on id1 while always keeping the newest
+	// InFlightLSN uncommitted before committing the prior one. After at most
+	// two retries (uncommittedRetries >= 2), FlushDirtyForSnapshot activates
+	// snapshotPauseWrites, which deterministically blocks the probe write from
+	// reaching ReplicationHook until FlushDirtyForSnapshot finishes.
+	var (
+		pausedOp       *stepOp
+		pausedDetected bool
+		committedSteps = 0
+	)
+	for attempt := 2; attempt <= 64; attempt++ {
+		select {
+		case err := <-snapDone:
+			t.Fatalf("FlushDirtyForSnapshot returned early while LSN %d was uncommitted: %v", prevLSN, err)
+		default:
+		}
+
+		nextOp := launchStep(fmt.Sprintf("s%d", attempt))
+		select {
+		case nextLSN := <-entered:
+			// Not yet paused by snapshotPauseWrites: commit and release prevLSN
+			// while nextLSN is already staged as InFlightLSN > committedLSN so
+			// FlushDirtyForSnapshot wakes and hits another uncommitted retry.
+			prim.SetCommittedLSN(prevLSN)
+			releaseLSN(prevLSN)
+			if err := <-prevOp.errCh; err != nil {
+				t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
+			}
+			committedSteps++
+			prevOp = nextOp
+			prevLSN = nextLSN
+		case <-time.After(40 * time.Millisecond):
+			// Probe write blocked in waitSnapshotWritePause before reaching
+			// ReplicationHook, proving uncommittedRetries >= 2 activated
+			// snapshotPauseWrites!
+			pausedOp = &nextOp
+			pausedDetected = true
+		}
+		if pausedDetected {
+			break
+		}
+	}
+	if !pausedDetected {
+		t.Fatalf("expected FlushDirtyForSnapshot to activate snapshotPauseWrites after >= 2 uncommitted retries")
+	}
+
+	// FlushDirtyForSnapshot must STILL be waiting on prevLSN.
+	select {
+	case err := <-snapDone:
+		t.Fatalf("FlushDirtyForSnapshot returned early before prevLSN %d committed: %v", prevLSN, err)
+	default:
+	}
+
+	// Commit and release prevLSN -> FlushDirtyForSnapshot flushes id1, clears
+	// snapshotPauseWrites, and completes.
+	prim.SetCommittedLSN(prevLSN)
+	releaseLSN(prevLSN)
+	if err := <-prevOp.errCh; err != nil {
+		t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
+	}
+	committedSteps++
+
+	if err := <-snapDone; err != nil {
+		t.Fatalf("FlushDirtyForSnapshot Part A: %v", err)
+	}
+
+	// Once FlushDirtyForSnapshot released snapshotPauseWrites, the paused
+	// probe write must unblock, enter ReplicationHook, and succeed cleanly.
+	pausedLSN := <-entered
+	prim.SetCommittedLSN(pausedLSN)
+	releaseLSN(pausedLSN)
+	if err := <-pausedOp.errCh; err != nil {
+		t.Fatalf("SaveStep paused op (lsn=%d) failed: %v", pausedLSN, err)
+	}
+	if committedSteps < 2 {
+		t.Fatalf("expected >= 2 uncommitted retry cycles, got %d", committedSteps)
+	}
+
+	// Verify snapshot at snapLSN cleanly restores id1 on a fresh follower.
+	snapA, err := prim.PinCatchupSnapshotUpTo(snapLSN)
+	if err != nil {
+		t.Fatalf("PinCatchupSnapshotUpTo Part A: %v", err)
+	}
+	defer snapA.Unpin()
+
+	installAndCheck := func(snap *engine.CatchupSnapshot, term, lsn, hash uint64, wantRun statev2.ID, wantStep string) {
+		t.Helper()
+		follWALFS := sim.NewSimFS(sim.NewRand(9520 + lsn))
+		follColdFS := sim.NewSimFS(sim.NewRand(9530 + lsn))
+		foll, fErr := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(1),
+			engine.WithArenaBytes(8<<20),
+			engine.WithMaxRuns(256),
+			engine.WithAuxMaxEntries(512),
+			engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
+			engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
+		)
+		if fErr != nil {
+			t.Fatalf("new follower: %v", fErr)
+		}
+		defer func() { _ = foll.Close() }()
+
+		if err := foll.WipeColdAndAuxForInstall(); err != nil {
+			t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+		}
+		buf := make([]byte, 64<<10)
+		for _, blk := range snap.ColdBlocks {
+			var off int64
+			for off < blk.Size {
+				n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, buf)
+				if n > 0 {
+					if wErr := foll.WriteColdBlockChunk(blk.Filename, off, buf[:n]); wErr != nil {
+						t.Fatalf("WriteColdBlockChunk: %v", wErr)
+					}
+					off += int64(n)
+				}
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				if rErr != nil {
+					t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				}
+			}
+			if err := foll.FinalizeColdBlock(blk.Filename); err != nil {
+				t.Fatalf("FinalizeColdBlock: %v", err)
+			}
+		}
+		if err := foll.ResetFromColdSnapshot(term, lsn, hash); err != nil {
+			t.Fatalf("ResetFromColdSnapshot: %v", err)
+		}
+		ex, err := foll.Exists(ctx, wantRun)
+		if err != nil || !ex {
+			t.Fatalf("follower Exists(%s) = (%v, %v), want (true, nil)", wantRun.RunID, ex, err)
+		}
+		if wantStep != "" {
+			steps, err := foll.LoadSteps(ctx, wantRun)
+			if err != nil {
+				t.Fatalf("follower LoadSteps(%s): %v", wantRun.RunID, err)
+			}
+			if _, ok := steps[wantStep]; !ok {
+				t.Fatalf("follower missing committed step %q in snapshot", wantStep)
+			}
+		}
+	}
+	installAndCheck(snapA, snapTerm, snapLSN, snapHash, id1, "s1")
+
+	// Part B: Deterministically hold a run in TierFlushing during
+	// FlushDirtyForSnapshot and verify FlushDirtyForSnapshot waits on
+	// flushEpoch until TierFlushing transitions to TierCold.
+	hookMu.Lock()
+	gateStep = false
+	hookMu.Unlock()
+
+	id2 := makeRepRunID(9520)
+	if _, err := prim.Create(ctx, makeRepCreateState(id2, "det-snap-k2")); err != nil {
+		t.Fatalf("Create id2: %v", err)
+	}
+	if _, err := prim.SaveStep(ctx, id2, "flushing-step", []byte(`"ok"`)); err != nil {
+		t.Fatalf("SaveStep id2: %v", err)
+	}
+	snapTerm2, snapLSN2, _, snapHash2 := prim.WALState()
+	prim.SetCommittedLSN(snapLSN2)
+
+	// Arm coldFS barrier so FlushRun(id2) pauses deterministically while id2 is
+	// in TierFlushing with FirstUnflushedLSN <= snapLSN2.
+	coldFS.arm.Store(true)
+	flushRunDone := make(chan error, 1)
+	go func() {
+		flushRunDone <- prim.FlushRun(id2.RunID)
+	}()
+	<-coldFS.entered
+
+	snap2Done := make(chan error, 1)
+	go func() {
+		snap2Done <- prim.FlushDirtyForSnapshot(ctx, snapLSN2, 0)
+	}()
+
+	// FlushDirtyForSnapshot must NOT return early while id2 is TierFlushing.
+	select {
+	case err := <-snap2Done:
+		t.Fatalf("FlushDirtyForSnapshot returned early while id2 was TierFlushing: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Release coldFS write -> FlushRun transitions id2 to TierCold and notifies
+	// flushEpoch -> FlushDirtyForSnapshot completes cleanly.
+	close(coldFS.release)
+	if err := <-flushRunDone; err != nil {
+		t.Fatalf("FlushRun(id2): %v", err)
+	}
+	if err := <-snap2Done; err != nil {
+		t.Fatalf("FlushDirtyForSnapshot Part B: %v", err)
+	}
+
+	snapB, err := prim.PinCatchupSnapshotUpTo(snapLSN2)
+	if err != nil {
+		t.Fatalf("PinCatchupSnapshotUpTo Part B: %v", err)
+	}
+	defer snapB.Unpin()
+	installAndCheck(snapB, snapTerm2, snapLSN2, snapHash2, id2, "flushing-step")
 }

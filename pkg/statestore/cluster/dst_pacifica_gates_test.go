@@ -1412,11 +1412,11 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 			MaxDrift:      maxDrift,
 			StepInterval:  stepInterval,
 			NodeDeadAfter: nodeDeadAfter,
-			TransferPrepareFunc: func(c context.Context, nodeID string, shardID uint32, expectedTerm uint64) (cluster.TransferPrepareResult, error) {
+			TransferPrimaryFunc: func(c context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 				if v.node == nil {
-					return cluster.TransferPrepareResult{}, cluster.ErrPeerUnavailable
+					return cluster.ErrPeerUnavailable
 				}
-				return v.node.SendTransferPrepare(c, nodeID, shardID, expectedTerm)
+				return v.node.SendTransferPrimary(c, fromNodeID, shardID, toNodeID, expectedTerm)
 			},
 			PrimaryShrinkFunc: func(c context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
 				if v.node == nil {

@@ -96,6 +96,21 @@ func WithReclaimHookWithLSN(fn ReclaimWithLSNFunc) Option {
 	return func(c *engineConfig) { c.reclaimHookWithLSN = fn }
 }
 
+// WithCommitTracking enables persistent commit tracking before disk recovery
+// and background maintenance start. When enabled on Engine.New, committedLSN
+// initializes conservatively to max(0, ckpt-1) so un-checkpointed WAL tail is
+// never treated as committed or flushed to cold/aux until committed.
+func WithCommitTracking(enabled bool) Option {
+	return func(c *engineConfig) { c.commitTracking = enabled }
+}
+
+// WithStartFenced initializes the engine in the fenced state before disk
+// recovery and before starting maintenanceLoop/tombFlushLoop so background
+// persistence cannot touch disk until explicitly unfenced.
+func WithStartFenced(enabled bool) Option {
+	return func(c *engineConfig) { c.startFenced = enabled }
+}
+
 // SetReplicationHook replaces the engine's ReplicationHook at runtime (for
 // example when promoting a follower to primary or demoting a primary).
 func (e *Engine) SetReplicationHook(hook ReplicationHook) {
@@ -223,10 +238,38 @@ func (e *Engine) advanceCommittedLSN(lsn uint64) {
 			return
 		}
 		if e.committedLSN.CompareAndSwap(cur, lsn) {
+			if e.wal != nil {
+				e.wal.RecordCommittedLSN(e.shardID, lsn)
+			}
 			e.broadcastCommitWaiters()
 			return
 		}
 	}
+}
+
+// persistCommitPointForExternalWrite ensures commitPoint is durably persisted
+// in wal.ckpt before any state with LSN <= commitPoint is materialized outside
+// the WAL (cold blocks, cold tombstones, or auxSpill segments) when commit
+// tracking is enabled. When wal.ckpt already durably records >= commitPoint,
+// WAL.PersistCommittedLSN is a zero-I/O no-op.
+func (e *Engine) persistCommitPointForExternalWrite(commitPoint uint64) error {
+	if e.wal == nil || !e.commitTrackingEnabled.Load() || commitPoint == 0 {
+		return nil
+	}
+	return e.wal.PersistCommittedLSN(e.shardID, commitPoint)
+}
+
+func (e *Engine) persistCommittedBeforeAuxWrite(maxEntryLSN, commitPoint uint64) error {
+	if e.wal == nil || !e.commitTrackingEnabled.Load() {
+		return nil
+	}
+	if maxEntryLSN > e.shardDurableLSN() {
+		if err := e.wal.Flush(); err != nil {
+			return err
+		}
+	}
+	persistLSN := min(commitPoint, e.shardDurableLSN())
+	return e.persistCommitPointForExternalWrite(persistLSN)
 }
 
 func (e *Engine) broadcastCommitWaiters() {
@@ -365,11 +408,10 @@ func (e *Engine) shardDurableLSN() uint64 {
 	return e.wal.DurableLSN()
 }
 
-// coldTombstoneDurableLSN computes the maximum WAL LSN whose cold tombstones
-// may be flushed to cold blocks. Always clamped to appliedLSN (and committedLSN
-// when commit tracking is enabled or fenced) so uncommitted deletes never
-// persist cold tombstones.
-func (e *Engine) coldTombstoneDurableLSN() uint64 {
+// coldTombstoneEligibleLSN computes the maximum committed, WAL-durable, and
+// applied LSN eligible to be persisted to cold tombstones once its commit point
+// is durably recorded in wal.ckpt.
+func (e *Engine) coldTombstoneEligibleLSN() uint64 {
 	if e.wal == nil {
 		return 0
 	}
@@ -381,6 +423,25 @@ func (e *Engine) coldTombstoneDurableLSN() uint64 {
 		committed := e.committedLSN.Load()
 		if committed < dur {
 			dur = committed
+		}
+	}
+	if pMin := e.pendingMinLSN.Load(); pMin > 0 {
+		if capLSN := pMin - 1; capLSN < dur {
+			dur = capLSN
+		}
+	}
+	return dur
+}
+
+// coldTombstoneDurableLSN computes the maximum WAL LSN whose cold tombstones
+// may be flushed to cold blocks. When commit tracking is enabled it is also
+// clamped to the durably persisted WAL commit point so internal cold block
+// seals or Close never flush tombstones above wal.ckpt.
+func (e *Engine) coldTombstoneDurableLSN() uint64 {
+	dur := e.coldTombstoneEligibleLSN()
+	if e.wal != nil && e.commitTrackingEnabled.Load() {
+		if persisted := e.wal.PersistedCommittedLSN(e.shardID); persisted < dur {
+			dur = persisted
 		}
 	}
 	return dur
@@ -745,21 +806,25 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 		if e.wal != nil {
 			walErr = e.appendReplicatedToWALLocked(recs)
 		}
+		if walErr == nil {
+			// Step 2: Queue durably persisted records in strict order and
+			// publish pendingMinLSN BEFORE releasing lifecycleMu so a
+			// concurrent AppendTermBarrier under lifecycleMu.LockAll always
+			// observes the pending floor.
+			for _, rec := range recs {
+				if rec.ShardID != e.shardID {
+					continue
+				}
+				if rec.Type == wal.RecShardReset {
+					e.trimPendingAfterLocked(rec.LSN)
+				}
+				e.pendingReplicated = append(e.pendingReplicated, cloneEngineWALRecord(rec))
+			}
+			e.syncPendingMinLSNLocked()
+		}
 		e.lifecycleMu.RUnlock(0)
 		if walErr != nil {
 			return walErr
-		}
-
-		// Step 2: Queue durably persisted records in strict order without
-		// mutating in-memory slabs, index, cold, tombstones, or auxSpill yet.
-		for _, rec := range recs {
-			if rec.ShardID != e.shardID {
-				continue
-			}
-			if rec.Type == wal.RecShardReset {
-				e.trimPendingAfterLocked(rec.LSN)
-			}
-			e.pendingReplicated = append(e.pendingReplicated, cloneEngineWALRecord(rec))
 		}
 	}
 
@@ -777,23 +842,27 @@ func (e *Engine) FlushPendingReplicated() error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if len(e.pendingReplicated) == 0 {
-		return nil
+	if len(e.pendingReplicated) > 0 {
+		e.beginApplyingBatch(e.pendingReplicated)
+		err := e.drainPendingReplicatedLocked(math.MaxUint64)
+		e.finishApplyingBatch()
+		if err != nil {
+			return err
+		}
 	}
-	e.beginApplyingBatch(e.pendingReplicated)
-	defer e.finishApplyingBatch()
-	return e.drainPendingReplicatedLocked(math.MaxUint64)
+	if durLSN := e.shardDurableLSN(); durLSN > 0 {
+		e.advanceAppliedLSN(durLSN)
+	}
+	return nil
 }
 
 // TruncateUnappliedSuffix drains any committed pendingReplicated prefix up to
-// anchorLSN, flushes all committed in-memory runs, cold tombstones, idempotency
-// keys, and finalization claims <= anchorLSN durably to cold/aux storage,
-// appends a durable RecShardReset(shardID, anchorTerm, anchorLSN, anchorHash)
-// to the local WAL, and drops any uncommitted pendingReplicated suffix beyond
-// anchorLSN. If anchorLSN < AppliedLSN(), returns ErrSuffixAlreadyApplied so
-// callers can fall back to RebuildFromWAL + WAL reset. If committed state
-// exists without a durable cold/aux backing store, fails closed with
-// ErrNeedCatchup instead of advancing WAL reset past unpersisted state.
+// anchorLSN, appends a durable RecShardTruncate(shardID, anchorTerm,
+// anchorLSN, anchorHash) to the local WAL (preserving all earlier WAL records
+// <= anchorLSN while discarding uncommitted records > anchorLSN), and drops
+// any uncommitted pendingReplicated suffix beyond anchorLSN. If
+// anchorLSN < AppliedLSN(), returns ErrSuffixAlreadyApplied so callers can
+// fall back to TruncateWAL + RebuildFromWAL.
 func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
@@ -804,8 +873,7 @@ func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint6
 		return ErrSuffixAlreadyApplied
 	}
 
-	// Drain any committed pendingReplicated records <= anchorLSN into memory
-	// before flushing the committed prefix to cold/aux storage.
+	// Drain any committed pendingReplicated records <= anchorLSN into memory.
 	if anchorLSN > e.appliedLSN.Load() && len(e.pendingReplicated) > 0 {
 		var toApplyPreview []wal.Record
 		for _, rec := range e.pendingReplicated {
@@ -827,15 +895,6 @@ func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint6
 		e.advanceCommittedLSN(anchorLSN)
 	}
 
-	// Flush all committed state <= anchorLSN durably before AppendShardReset
-	// advances WAL.shardResetPos (which causes restart replay to skip every
-	// record written physically before the reset marker).
-	if e.wal != nil && anchorLSN > 0 {
-		if err := e.flushCommittedPrefixBeforeResetLocked(anchorLSN); err != nil {
-			return err
-		}
-	}
-
 	e.lifecycleMu.RLock(0)
 	if e.closed.Load() {
 		e.lifecycleMu.RUnlock(0)
@@ -843,13 +902,15 @@ func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint6
 	}
 	if e.wal != nil {
 		if e.walCoord != nil {
-			var resetCkpt uint64
-			if anchorLSN > 0 {
-				resetCkpt = anchorLSN + 1
+			var maxCkpt uint64
+			if anchorLSN > 0 && anchorLSN < math.MaxUint64 {
+				maxCkpt = anchorLSN + 1
+			} else if anchorLSN == math.MaxUint64 {
+				maxCkpt = math.MaxUint64
 			}
-			e.walCoord.ResetShardCheckpoint(e.shardID, resetCkpt)
+			e.walCoord.ClampShardCheckpoint(e.shardID, maxCkpt)
 		}
-		if err := e.wal.AppendShardReset(e.shardID, anchorTerm, anchorLSN, anchorHash); err != nil {
+		if err := e.wal.AppendShardTruncate(e.shardID, anchorTerm, anchorLSN, anchorHash); err != nil {
 			e.lifecycleMu.RUnlock(0)
 			return err
 		}
@@ -861,48 +922,36 @@ func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint6
 	return nil
 }
 
-// flushCommittedPrefixBeforeResetLocked durably persists all committed runs,
-// cold tombstones, idempotency entries, and finalization claims <= anchorLSN
-// before AppendShardReset hides earlier WAL records from restart replay.
-// Caller must hold e.applyMu.Lock() and must NOT hold e.lifecycleMu.
-func (e *Engine) flushCommittedPrefixBeforeResetLocked(anchorLSN uint64) error {
-	if e.cold != nil {
-		if err := e.FlushDirtyForSnapshot(context.Background(), anchorLSN, 0); err != nil {
+// TruncateWAL durably appends a RecShardTruncate record for this shard,
+// discarding any earlier WAL records with LSN > targetLSN while preserving all
+// earlier records <= targetLSN and resetting the shard's WAL tip to
+// (targetTerm, targetLSN, targetHash). Callers rolling back already-applied
+// in-memory state invoke TruncateWAL first and RebuildFromWAL(targetLSN)
+// second so any crash between the two recovers cleanly to targetLSN.
+func (e *Engine) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	if e.wal != nil {
+		if e.walCoord != nil {
+			var maxCkpt uint64
+			if targetLSN > 0 && targetLSN < math.MaxUint64 {
+				maxCkpt = targetLSN + 1
+			} else if targetLSN == math.MaxUint64 {
+				maxCkpt = math.MaxUint64
+			}
+			e.walCoord.ClampShardCheckpoint(e.shardID, maxCkpt)
+		}
+		if err := e.wal.AppendShardTruncate(e.shardID, targetTerm, targetLSN, targetHash); err != nil {
 			return err
 		}
-	} else {
-		e.lifecycleMu.RLock(0)
-		if e.closed.Load() {
-			e.lifecycleMu.RUnlock(0)
-			return ErrEngineClosed
-		}
-		hasRuns := e.index.LiveRuns() > 0
-		if !hasRuns && e.auxSpill != nil {
-			if err := e.flushSnapshotAuxLocked(anchorLSN); err != nil {
-				e.lifecycleMu.RUnlock(0)
-				return err
-			}
-		}
-		e.lifecycleMu.RUnlock(0)
-		if hasRuns {
-			return fmt.Errorf("%w: cold store not configured with live runs at anchor lsn %d", ErrNeedCatchup, anchorLSN)
-		}
 	}
-
-	if e.auxSpill == nil {
-		e.lifecycleMu.RLock(0)
-		if e.closed.Load() {
-			e.lifecycleMu.RUnlock(0)
-			return ErrEngineClosed
-		}
-		nowMS := e.nowMS()
-		hasAux := len(e.idem.collectSnapshotIdemEntries(anchorLSN, nowMS)) > 0 ||
-			len(e.claims.collectSnapshotClaimEntries(anchorLSN, nowMS)) > 0
-		e.lifecycleMu.RUnlock(0)
-		if hasAux {
-			return fmt.Errorf("%w: aux spill store not configured with live aux entries at anchor lsn %d", ErrNeedCatchup, anchorLSN)
-		}
-	}
+	e.term.Store(targetTerm)
+	e.trimPendingAfterLocked(targetLSN)
 	return nil
 }
 
@@ -937,8 +986,22 @@ func (e *Engine) flushSnapshotAuxLocked(snapLSN uint64) error {
 	return nil
 }
 
+func (e *Engine) syncPendingMinLSNLocked() {
+	if len(e.pendingReplicated) == 0 {
+		e.pendingMinLSN.Store(0)
+		return
+	}
+	minLSN := e.pendingReplicated[0].LSN
+	if minLSN == 0 {
+		// Sentinel 1 maps minLSN-1 == 0 when a zero-LSN record sits at front.
+		minLSN = 1
+	}
+	e.pendingMinLSN.Store(minLSN)
+}
+
 func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 	if len(e.pendingReplicated) == 0 {
+		e.pendingMinLSN.Store(0)
 		return
 	}
 	kept := e.pendingReplicated[:0]
@@ -955,6 +1018,7 @@ func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 	} else {
 		e.pendingReplicated = kept
 	}
+	e.syncPendingMinLSNLocked()
 }
 
 func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
@@ -1016,6 +1080,7 @@ func (e *Engine) consumePendingLocked(n int) {
 	if rem <= 0 {
 		clear(e.pendingReplicated)
 		e.pendingReplicated = nil
+		e.pendingMinLSN.Store(0)
 		return
 	}
 	copy(e.pendingReplicated, e.pendingReplicated[n:])
@@ -1023,6 +1088,7 @@ func (e *Engine) consumePendingLocked(n int) {
 		e.pendingReplicated[i] = wal.Record{}
 	}
 	e.pendingReplicated = e.pendingReplicated[:rem]
+	e.syncPendingMinLSNLocked()
 }
 
 func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
@@ -1183,12 +1249,18 @@ func (e *Engine) applyWALRecord(
 			releasedClaims[claimReleaseKey{ck: ck, token: token}] = struct{}{}
 		}
 		e.claims.replayRelease(ck, token)
-		if e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, realNowMS) {
+		skipUncommittedAuxWrite := e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() && rec.LSN > e.committedLSN.Load()
+		if !skipUncommittedAuxWrite && e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, realNowMS) {
 			spilled, found, lErr := e.auxSpill.LookupClaim(ck, realNowMS)
 			if lErr != nil {
 				return lErr
 			}
 			if found && spilled.Token == token {
+				if e.commitTrackingEnabled.Load() && rec.LSN > 0 {
+					if pErr := e.persistCommitPointForExternalWrite(rec.LSN); pErr != nil {
+						return pErr
+					}
+				}
 				if sErr := e.auxSpill.SpillClaims([]spilledClaimEntry{{
 					Key:         ck,
 					Token:       token,
@@ -1225,7 +1297,7 @@ func (e *Engine) applyWALRecord(
 		if coldRecoveredTombGen != nil {
 			if coldGen, isCold := coldRecoveredTombGen[runID]; isCold && dec.Generation <= coldGen {
 				if realNowMS < expiresAtMS {
-					if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, 0, realNowMS); err != nil {
+					if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, realNowMS); err != nil {
 						return err
 					}
 				}
@@ -1252,7 +1324,7 @@ func (e *Engine) applyWALRecord(
 					return ErrEngineClosed
 				}
 			}
-			return e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, 0, realNowMS)
+			return e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, realNowMS)
 		}
 		return nil
 
@@ -1533,13 +1605,13 @@ func (e *Engine) applyWALRecord(
 		md := dec.State.Metadata
 		if dec.Idem.hasLive {
 			ik := idemKeyForRun(md.ID.Tenant.AccountID, md.ID.FunctionID, runID, md.Config.Idempotency)
-			if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, 0, realNowMS); err != nil {
+			if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, realNowMS); err != nil {
 				return err
 			}
 		}
 		if dec.Idem.hasImplicit {
 			ik := implicitIdemKey(md.ID.Tenant.AccountID, md.ID.FunctionID, runID)
-			if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, 0, realNowMS); err != nil {
+			if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, realNowMS); err != nil {
 				return err
 			}
 		}
@@ -1547,7 +1619,7 @@ func (e *Engine) applyWALRecord(
 			if pk == "" {
 				continue
 			}
-			if err := e.restoreIdemWithSpill(explicitIdemKey(md.ID.Tenant.AccountID, pk), runID, false, expiresAtMS, 0, realNowMS); err != nil {
+			if err := e.restoreIdemWithSpill(explicitIdemKey(md.ID.Tenant.AccountID, pk), runID, false, expiresAtMS, rec.LSN, realNowMS); err != nil {
 				return err
 			}
 		}
@@ -1911,10 +1983,20 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 		}
 	}
 
-	// Ensure WAL durability covers snapLSN so coldTombstoneDurableLSN() >= snapLSN
-	// before flushing tombstones and sealing the active cold block.
+	// Ensure WAL durability covers snapLSN and the commit point is persisted in
+	// wal.ckpt before flushing tombstones, sealing the active cold block, or
+	// mirroring hot aux entries into auxSpill.
 	if e.wal != nil && e.shardDurableLSN() < snapLSN {
 		if err := e.wal.Flush(); err != nil {
+			return err
+		}
+	}
+	if e.wal != nil && e.commitTrackingEnabled.Load() {
+		commitPoint := min(e.committedLSN.Load(), e.shardDurableLSN())
+		if snapLSN > commitPoint {
+			return ErrFenced
+		}
+		if err := e.persistCommitPointForExternalWrite(commitPoint); err != nil {
 			return err
 		}
 	}
@@ -1924,7 +2006,9 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 	if err != nil {
 		return err
 	}
-	e.clearFlushedColdDeletes(flushed)
+	if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
+		advanceAtomicMax(&e.coldMaxFlushedLSN, maxTombLSN)
+	}
 	if err := e.cold.SealActiveBlockUpTo(snapLSN); err != nil {
 		return err
 	}
@@ -2381,6 +2465,7 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	e.catchupColdRecoveredTombGen = nil
 	clear(e.pendingReplicated)
 	e.pendingReplicated = nil
+	e.pendingMinLSN.Store(0)
 
 	if oldIdx != nil {
 		_ = oldIdx.Close()
@@ -2484,6 +2569,11 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	if e.wal != nil {
 		if err := e.wal.AppendShardReset(e.shardID, term, snapLSN, prefixHash); err != nil {
 			return fmt.Errorf("engine: append shard reset: %w", err)
+		}
+		if snapLSN > 0 {
+			if err := e.wal.PersistCommittedLSN(e.shardID, snapLSN); err != nil {
+				return fmt.Errorf("engine: persist reset commit point: %w", err)
+			}
 		}
 	}
 
@@ -2622,10 +2712,16 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	if bounded {
 		endLSN = maxLSN
 		e.committedLSN.Store(maxLSN)
+		if e.wal != nil && maxLSN > 0 {
+			e.wal.RecordCommittedLSN(e.shardID, maxLSN)
+		}
 	} else {
 		endLSN = max(lastReplayedLSN, e.shardDurableLSN())
 		if lastReplayedLSN > 0 {
 			e.committedLSN.Store(lastReplayedLSN)
+			if e.wal != nil {
+				e.wal.RecordCommittedLSN(e.shardID, lastReplayedLSN)
+			}
 		} else {
 			e.committedLSN.Store(0)
 		}

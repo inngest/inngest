@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -10,24 +9,9 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
-// TransferPrepareResult captures the primary's attested process identity,
-// ownership term/epoch, and flushed committed LSN after self-fencing for a
-// planned leadership transfer.
-type TransferPrepareResult struct {
-	BootID       string
-	Term         uint64
-	Epoch        uint64
-	CommittedLSN uint64
-}
-
-// TransferPrepareFunc asks the current primary on nodeID to quiesce writes and
-// flush its WAL before proposing CmdTransferPrimary for shardID at expectedTerm.
-type TransferPrepareFunc func(ctx context.Context, nodeID string, shardID uint32, expectedTerm uint64) (TransferPrepareResult, error)
-
-// TransferAbortFunc asks the primary replica on nodeID to unwind a prepared
-// planned transfer at term when CmdTransferPrimary is deterministically
-// rejected prior to commit.
-type TransferAbortFunc func(ctx context.Context, nodeID string, shardID uint32, term uint64) error
+// TransferPrimaryFunc asks the current primary on fromNodeID to execute a
+// primary-owned planned leadership transfer to toNodeID at expectedTerm.
+type TransferPrimaryFunc func(ctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error
 
 // PrimaryShrinkFunc asks the live shard primary on primaryNodeID to propose
 // CmdShrinkInSync for targetNodeID at (expectedTerm, expectedEpoch).
@@ -53,8 +37,7 @@ type ControllerConfig struct {
 	AntiFlapMaxShrinks            int
 	RF1CircuitBreakerRatio        float64
 	CorrelatedAZBrownoutThreshold int
-	TransferPrepareFunc           TransferPrepareFunc
-	TransferAbortFunc             TransferAbortFunc
+	TransferPrimaryFunc           TransferPrimaryFunc
 	PrimaryShrinkFunc             PrimaryShrinkFunc
 	AllowUnfencedTransferForTest  bool
 }
@@ -119,6 +102,11 @@ type shardNodeKey struct {
 	nodeID  string
 }
 
+type termTimer struct {
+	term  uint64
+	since time.Duration
+}
+
 type azPair struct {
 	a string
 	b string
@@ -139,9 +127,9 @@ type Controller struct {
 	cfg   ControllerConfig
 
 	mu                    sync.Mutex
-	slowPrimarySince      map[uint32]time.Duration
-	initPrimarySince      map[uint32]time.Duration
-	unhealthyPrimarySince map[uint32]time.Duration
+	slowPrimarySince      map[uint32]termTimer
+	initPrimarySince      map[uint32]termTimer
+	unhealthyPrimarySince map[uint32]termTimer
 	slowFollowerSince     map[shardNodeKey]time.Duration
 	shrinkHistory         map[string][]time.Duration
 	lastShrinkAt          map[shardNodeKey]time.Duration
@@ -158,9 +146,9 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 	return &Controller{
 		coord:                 coord,
 		cfg:                   cfg.withDefaults(),
-		slowPrimarySince:      map[uint32]time.Duration{},
-		initPrimarySince:      map[uint32]time.Duration{},
-		unhealthyPrimarySince: map[uint32]time.Duration{},
+		slowPrimarySince:      map[uint32]termTimer{},
+		initPrimarySince:      map[uint32]termTimer{},
+		unhealthyPrimarySince: map[uint32]termTimer{},
 		slowFollowerSince:     map[shardNodeKey]time.Duration{},
 		shrinkHistory:         map[string][]time.Duration{},
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
@@ -410,14 +398,14 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 
 		c.mu.Lock()
-		since, exists := c.slowPrimarySince[shardID]
-		if !exists {
-			since = nowMono
-			c.slowPrimarySince[shardID] = since
+		entry, exists := c.slowPrimarySince[shardID]
+		if !exists || entry.term != shard.Term {
+			entry = termTimer{term: shard.Term, since: nowMono}
+			c.slowPrimarySince[shardID] = entry
 		}
 		c.mu.Unlock()
 
-		if nowMono-since < c.cfg.SlowPrimaryDuration {
+		if nowMono-entry.since < c.cfg.SlowPrimaryDuration {
 			continue
 		}
 
@@ -425,38 +413,31 @@ func (c *Controller) Step(ctx context.Context) error {
 		if target == "" {
 			continue
 		}
-		proposerBootID := shard.PrimaryBootID
-		expTerm := shard.Term
-		expEpoch := shard.Epoch
-		prepared := false
-		if c.cfg.TransferPrepareFunc == nil {
-			if !c.cfg.AllowUnfencedTransferForTest {
-				continue
-			}
-		} else {
-			att, err := c.cfg.TransferPrepareFunc(ctx, shard.Primary, shard.ShardID, shard.Term)
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
+		if c.cfg.TransferPrimaryFunc != nil {
+			if err := c.cfg.TransferPrimaryFunc(ctx, shard.Primary, shard.ShardID, target, shard.Term); err == nil {
+				c.mu.Lock()
+				delete(c.slowPrimarySince, shardID)
+				delete(c.initPrimarySince, shardID)
+				delete(c.unhealthyPrimarySince, shardID)
+				c.mu.Unlock()
+				if cur := c.coord.Table(); cur != nil {
+					t = cur
 				}
-				continue
+			} else if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			prepared = true
-			proposerBootID = att.BootID
-			if att.Term != 0 {
-				expTerm = att.Term
-			}
-			if att.Epoch != 0 {
-				expEpoch = att.Epoch
-			}
+			continue
+		}
+		if !c.cfg.AllowUnfencedTransferForTest {
+			continue
 		}
 		next, err := c.coord.Propose(ctx, Command{
 			Type:            CmdTransferPrimary,
 			ShardID:         shard.ShardID,
-			ExpectedEpoch:   expEpoch,
-			ExpectedTerm:    expTerm,
+			ExpectedEpoch:   shard.Epoch,
+			ExpectedTerm:    shard.Term,
 			ProposerNodeID:  shard.Primary,
-			ProposerBootID:  proposerBootID,
+			ProposerBootID:  shard.PrimaryBootID,
 			FromNode:        shard.Primary,
 			ToNode:          target,
 			CandidateBootID: t.Nodes[target].BootID,
@@ -468,13 +449,8 @@ func (c *Controller) Step(ctx context.Context) error {
 			delete(c.unhealthyPrimarySince, shardID)
 			c.mu.Unlock()
 			t = next
-		} else {
-			if prepared && isDeterministicTransferRejection(err) && c.cfg.TransferAbortFunc != nil {
-				_ = c.cfg.TransferAbortFunc(ctx, shard.Primary, shard.ShardID, expTerm)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		} else if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 
@@ -542,37 +518,32 @@ func (c *Controller) Step(ctx context.Context) error {
 			t = c.coord.Table()
 			continue
 		}
-		prepared := false
 		if cmd.Type == CmdTransferPrimary {
 			if rep, hasRep := reports[cmd.ToNode]; hasRep {
-				if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+				if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
 					continue
 				}
 			}
-			if c.cfg.TransferPrepareFunc == nil {
-				if !c.cfg.AllowUnfencedTransferForTest {
-					continue
-				}
-				cmd.ProposerNodeID = cmd.FromNode
-				cmd.ProposerBootID = shard.PrimaryBootID
-			} else {
-				att, err := c.cfg.TransferPrepareFunc(ctx, cmd.FromNode, cmd.ShardID, shard.Term)
-				if err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
+			if c.cfg.TransferPrimaryFunc != nil {
+				if err := c.cfg.TransferPrimaryFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ToNode, shard.Term); err == nil {
+					c.mu.Lock()
+					delete(c.initPrimarySince, cmd.ShardID)
+					delete(c.unhealthyPrimarySince, cmd.ShardID)
+					delete(c.slowPrimarySince, cmd.ShardID)
+					c.mu.Unlock()
+					if cur := c.coord.Table(); cur != nil {
+						t = cur
 					}
-					continue
+				} else if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				prepared = true
-				cmd.ProposerNodeID = cmd.FromNode
-				cmd.ProposerBootID = att.BootID
-				if att.Term != 0 {
-					cmd.ExpectedTerm = att.Term
-				}
-				if att.Epoch != 0 {
-					cmd.ExpectedEpoch = att.Epoch
-				}
+				continue
 			}
+			if !c.cfg.AllowUnfencedTransferForTest {
+				continue
+			}
+			cmd.ProposerNodeID = cmd.FromNode
+			cmd.ProposerBootID = shard.PrimaryBootID
 		}
 		next, err := c.coord.Propose(ctx, cmd)
 		if err == nil {
@@ -584,26 +555,12 @@ func (c *Controller) Step(ctx context.Context) error {
 				c.mu.Unlock()
 			}
 			t = next
-		} else {
-			if cmd.Type == CmdTransferPrimary && prepared && isDeterministicTransferRejection(err) && c.cfg.TransferAbortFunc != nil {
-				_ = c.cfg.TransferAbortFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ExpectedTerm)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		} else if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 
 	return nil
-}
-
-func isDeterministicTransferRejection(err error) bool {
-	return errors.Is(err, ErrInvalidCommand) ||
-		errors.Is(err, ErrEpochMismatch) ||
-		errors.Is(err, ErrTermStale) ||
-		errors.Is(err, ErrNotPrimary) ||
-		errors.Is(err, ErrShardNotFound) ||
-		errors.Is(err, ErrNodeNotFound)
 }
 
 // PlanElect computes CmdElectPrimary commands for shards whose primary is
@@ -646,34 +603,34 @@ func (c *Controller) PlanElect(
 			pRep := reports[shard.Primary]
 			bootMatches := c.reportBootMatches(t, reports, shard.Primary)
 			sr, hasSR := pRep.Report.Shards[shardID]
-			unhealthyReport := hasSR && bootMatches && (sr.NeedsCatchup || sr.Term < shard.Term || (sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "deposed")))
+			unhealthyReport := bootMatches && (!hasSR || sr.NeedsCatchup || sr.Term < shard.Term || (sr.Term == shard.Term && sr.Role != "" && (!sr.Open || sr.Role == "deposed" || sr.Role == "recovering")))
 			if unhealthyReport {
 				// Track legitimate ModeInit lease-drain promotion separately from
-				// post-open or refused-promotion unhealthy tracking so
-				// WaitLeaseBeforeOpen wait time never bleeds into the 2*leaseTTL
+				// post-open, missing-shard, or refused-promotion unhealthy tracking
+				// so WaitLeaseBeforeOpen wait time never bleeds into the 2*leaseTTL
 				// unhealthy timer.
-				if sr.Term == shard.Term && sr.Role == "init" && !sr.NeedsCatchup && shard.MinCommittedTerm < shard.Term {
+				if hasSR && sr.Term == shard.Term && sr.Role == "init" && !sr.NeedsCatchup && shard.MinCommittedTerm < shard.Term {
 					c.mu.Lock()
 					delete(c.unhealthyPrimarySince, shardID)
-					since, exists := c.initPrimarySince[shardID]
-					if !exists {
-						since = nowMono
-						c.initPrimarySince[shardID] = since
+					entry, exists := c.initPrimarySince[shardID]
+					if !exists || entry.term != shard.Term {
+						entry = termTimer{term: shard.Term, since: nowMono}
+						c.initPrimarySince[shardID] = entry
 					}
 					c.mu.Unlock()
-					if nowMono-since >= leaseTTL+maxDrift+2*time.Second {
+					if nowMono-entry.since >= leaseTTL+maxDrift+2*time.Second {
 						primaryUnhealthy = true
 					}
 				} else {
 					c.mu.Lock()
 					delete(c.initPrimarySince, shardID)
-					since, exists := c.unhealthyPrimarySince[shardID]
-					if !exists {
-						since = nowMono
-						c.unhealthyPrimarySince[shardID] = since
+					entry, exists := c.unhealthyPrimarySince[shardID]
+					if !exists || entry.term != shard.Term {
+						entry = termTimer{term: shard.Term, since: nowMono}
+						c.unhealthyPrimarySince[shardID] = entry
 					}
 					c.mu.Unlock()
-					if nowMono-since >= 2*leaseTTL {
+					if nowMono-entry.since >= 2*leaseTTL {
 						primaryUnhealthy = true
 					}
 				}
@@ -719,7 +676,7 @@ func (c *Controller) PlanElect(
 				if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 					continue
 				}
-				if sr, hasSR := reports[n].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "deposed" || sr.Role == "catchup") {
+				if sr, hasSR := reports[n].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "deposed" || sr.Role == "catchup" || sr.Role == "recovering") {
 					continue
 				}
 				newInSync = append(newInSync, n)
@@ -807,10 +764,7 @@ func (c *Controller) selectElectCandidate(
 				continue
 			}
 			sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-			if !hasSR && shard.MinCommittedTerm > 0 {
-				continue
-			}
-			if sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" {
+			if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering" {
 				continue
 			}
 			if sr.LastTerm < shard.MinCommittedTerm {
@@ -852,7 +806,7 @@ func (c *Controller) selectElectCandidate(
 				continue
 			}
 			sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-			if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" {
+			if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
 				continue
 			}
 			if sr.LastTerm < shard.MinCommittedTerm {
@@ -883,7 +837,7 @@ func (c *Controller) selectElectCandidate(
 			continue
 		}
 		sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-		if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" {
+		if !hasSR || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
 			continue
 		}
 		if sr.LastTerm < shard.MinCommittedTerm {
@@ -1067,7 +1021,7 @@ func (c *Controller) canControllerLatencyShrink(
 			continue
 		}
 		if rep, ok := reports[id]; ok {
-			if sr, hasSR := rep.Report.Shards[shard.ShardID]; hasSR && !sr.NeedsCatchup && sr.Role != "deposed" && max(sr.AppliedLSN, sr.DurableLSN) >= primarySR.CommittedLSN {
+			if sr, hasSR := rep.Report.Shards[shard.ShardID]; hasSR && !sr.NeedsCatchup && sr.Role != "deposed" && sr.Role != "recovering" && max(sr.AppliedLSN, sr.DurableLSN) >= primarySR.CommittedLSN {
 				otherCovers = true
 			}
 		}
@@ -1327,7 +1281,7 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 		if c.coord != nil {
 			reports := c.coord.LatestReports()
 			if rep, ok := reports[toNode]; ok {
-				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
 					return Command{}, false
 				}
 			}
@@ -1387,7 +1341,7 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 			continue
 		}
 		sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" {
+		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering" {
 			continue
 		}
 		if sr.LocalApplyP99US >= c.cfg.SlowPrimaryHealthyFollowerUS || sr.DiskReadP99US >= c.cfg.SlowPrimaryHealthyFollowerUS {
@@ -1420,18 +1374,18 @@ func (c *Controller) updateDeadTracking(t *Table, reports map[string]NodeReportS
 func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for sid := range c.slowPrimarySince {
-		if _, ok := t.Shards[sid]; !ok {
+	for sid, entry := range c.slowPrimarySince {
+		if shard, ok := t.Shards[sid]; !ok || shard.Term != entry.term {
 			delete(c.slowPrimarySince, sid)
 		}
 	}
-	for sid := range c.initPrimarySince {
-		if _, ok := t.Shards[sid]; !ok {
+	for sid, entry := range c.initPrimarySince {
+		if shard, ok := t.Shards[sid]; !ok || shard.Term != entry.term {
 			delete(c.initPrimarySince, sid)
 		}
 	}
-	for sid := range c.unhealthyPrimarySince {
-		if _, ok := t.Shards[sid]; !ok {
+	for sid, entry := range c.unhealthyPrimarySince {
+		if shard, ok := t.Shards[sid]; !ok || shard.Term != entry.term {
 			delete(c.unhealthyPrimarySince, sid)
 		}
 	}
@@ -1515,24 +1469,39 @@ func (c *Controller) activeReplacementTarget(
 	nowMono time.Duration,
 ) string {
 	healthyInSync := make([]string, 0, len(shard.InSync))
+	liveOtherInSync := 0
 	for _, id := range shard.InSync {
 		if id == fromNode {
 			continue
 		}
 		node, ok := t.Nodes[id]
-		if !ok || node.Removed || node.Degraded || node.Drain {
+		if !ok || node.Removed {
 			continue
 		}
 		if !c.isNodeLive(t, reports, id, nowMono) || !c.reportBootMatches(t, reports, id) {
 			continue
 		}
-		if sr, hasSR := reports[id].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed") {
+		if sr, hasSR := reports[id].Report.Shards[shard.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "deposed" || sr.Role == "recovering") {
+			continue
+		}
+		liveOtherInSync++
+		if node.Degraded || node.Drain {
 			continue
 		}
 		healthyInSync = append(healthyInSync, id)
 	}
-	if len(healthyInSync) < t.RF {
+	// Require at least one healthy live InSync peer to serve as transfer/move
+	// target, and >= RF live InSync peers remaining after removing fromNode.
+	// Allowing live draining/degraded peers to count toward liveOtherInSync
+	// when len(Replicas) > RF and len(InSync) > RF frees the RF+1 slot so
+	// multi-node drains make progress sequentially instead of deadlocking.
+	if len(healthyInSync) == 0 {
 		return ""
+	}
+	if len(healthyInSync) < t.RF {
+		if len(shard.Replicas) <= t.RF || len(shard.InSync) <= t.RF || liveOtherInSync < t.RF {
+			return ""
+		}
 	}
 	slices.Sort(healthyInSync)
 	return healthyInSync[0]

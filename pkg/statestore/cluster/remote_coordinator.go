@@ -106,7 +106,10 @@ func (rc *RemoteCoordinator) RefreshTable(ctx context.Context) (*Table, error) {
 		knownVer = cur.Version
 	}
 	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: knownVer})
-	var lastErr error
+	var (
+		lastErr  error
+		emptyTbl *Table
+	)
 	for _, addr := range rc.candidateAddrs() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -129,9 +132,19 @@ func (rc *RemoteCoordinator) RefreshTable(ctx context.Context) (*Table, error) {
 			continue
 		}
 		if tbl != nil {
+			if tbl.Version == 0 && len(tbl.Shards) == 0 {
+				if emptyTbl == nil {
+					emptyTbl = tbl
+				}
+				continue
+			}
 			rc.storeTableIfNewer(tbl)
 			return rc.table.Load(), nil
 		}
+	}
+	if emptyTbl != nil {
+		rc.storeTableIfNewer(emptyTbl)
+		return rc.table.Load(), nil
 	}
 	if lastErr != nil {
 		return nil, lastErr

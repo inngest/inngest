@@ -3,41 +3,52 @@
  * Full PacificA TLA+ specification of the Inngest State Store durable-only
  * replication, lease, and membership protocol.
  *
- * Fidelity guarantees (1:1 with table.go, controller.go, replica.go, lease.go,
- * node.go, follower.go):
- *   1. Per-node asynchronous table views (nodeTerm, nodePrimary, appliedInSync)
- *      updated via DeliverTable(n) or SendReport(n) replies, so a stale
- *      primary may attempt ClientWrite, ReplicateRecord, or CommitRecord
- *      before observing a newer routing table.
+ * Fidelity guarantees (1:1 with table.go, controller.go, replica.go,
+ * replicator.go, lease.go, node.go, follower.go):
+ *   1. Per-node asynchronous table views (nodeTerm, nodePrimary, appliedInSync,
+ *      appliedExpanding) updated via DeliverTable(n) or SendReport(n) replies,
+ *      so a stale primary may attempt ClientWrite, ReplicateRecord, or
+ *      CommitRecord before observing a newer routing table.
  *   2. Explicit discrete monotonic clock (now \in 0..MaxTime, LeaseTTL, Tick)
  *      and table-gated coordinator lease renewal (SendReport). ElectPrimary
  *      has NO omniscient ~leaseHeld[primary] guard: AtMostOneServingPrimary
  *      is proven strictly from table-gated renewal + WaitLeaseBeforeOpen
- *      (openNotBefore[c] = now + LeaseTTL) + split planned transfer
+ *      (openNotBefore[c] = now + LeaseTTL) + primary-owned planned transfer
  *      (PrepareTransfer -> CommitTransferPrimary / AbortTransfer) with
- *      same-term plannedTransfer fencing across DeliverTable and SendReport.
- *   3. Explicit RecTermBarrier (PromoteAppendBarrier + ConfirmTermBarrier),
+ *      same-term plannedTransfer fencing across DeliverTable and SendReport
+ *      and strict Table-only Raft commit guards (no omniscient target checks).
+ *   3. Raft Table-backed two-phase ISR expansion (expanding, expandingBoot):
+ *      BeginExpand(p, f) adds f to Table expanding (binding CandidateBootID to
+ *      nodeBoot[f]), CommitRecord(p, idx) commits across
+ *      appliedInSync[p] \union appliedExpanding[p] (delivered asynchronously
+ *      matching Replicator.UpdateMembers), CommitExpandInSync(p, f) atomically
+ *      moves f from expanding to inSync with Table-only boot validation, and
+ *      AbortExpand(p, f) removes f from expanding. ElectPrimary and
+ *      CommitTransferPrimary clear expanding = {}.
+ *   4. Pure-PacificA deposition (no local self-rollback on higher-term
+ *      DeliverTable, SendReport, ReplicateRecord, or StartRecoverTruncate) +
+ *      explicit ModeRecovering single task slot (StartRecoverTruncate ->
+ *      FinishRecover, crash-safe at any point, excluded from election and
+ *      promotion start).
+ *   5. Explicit RecTermBarrier (PromoteAppendBarrier + ConfirmTermBarrier),
  *      non-shrinking RF=3 ElectPrimary(c, newISR) keeping live followers,
- *      uncommitted writes on partitioned primaries, in-band follower suffix
- *      truncation (TruncateFollowerSuffix), contiguous CommitLevelAll across
- *      appliedInSync[p] \union expandHold[p], strictly primary-proposed
- *      ShrinkInSync and split ProposeExpand/CommitExpandInSync/AbortExpandInSync
- *      with commit-hold tracking (expandHold), and split Crash(n)/RegisterNode(n)
- *      exposing the pre-registration stale-report window.
- *   4. Strong safety invariants hold UNCONDITIONALLY with zero exceptions:
+ *      uncommitted writes on partitioned primaries, strictly primary-proposed
+ *      ShrinkInSync, and split Crash(n)/RegisterNode(n) exposing the
+ *      pre-registration stale-report window.
+ *   6. Strong safety invariants hold UNCONDITIONALLY with zero exceptions:
  *      AtMostOneServingPrimary, ServingPrimaryMatchesTable, LogMatching,
  *      LeaderCompleteness, NoCommittedRecordLost, TableStructuralInvariants.
- *   5. Companion liveness specification (LivenessSpec) with weak fairness
+ *   7. Companion liveness specification (LivenessSpec) with weak fairness
  *      under finite faults verifying EventuallyServing and
  *      AlwaysRecoversToServing.
  *
- * Run Safety with TLC:
- *   java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto \
- *     -deadlock -config StateStoreProtocol_DurableAcks.cfg StateStoreProtocol.tla
+ * Run Safety with everystate / TLC:
+ *   everystate -workers auto -deadlock \
+ *     -config StateStoreProtocol_DurableAcks.cfg StateStoreProtocol.tla
  *
- * Run Liveness with TLC:
- *   java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto \
- *     -deadlock -config StateStoreProtocol_Liveness.cfg StateStoreProtocol.tla
+ * Run Liveness with everystate / TLC:
+ *   everystate -workers auto -deadlock \
+ *     -config StateStoreProtocol_Liveness.cfg StateStoreProtocol.tla
  *)
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -60,6 +71,8 @@ VARIABLES
     primary,
     primaryBoot,
     inSync,
+    expanding,        \* Raft Table ShardRow.Expanding (disjoint from inSync)
+    expandingBoot,    \* [Nodes -> 0..MaxBoot] (recorded CandidateBootID for expanding peers)
     preBarrierInSync,
     waitLeaseBeforeOpen,
     nodeBoot,         \* Table.Nodes[n].BootID
@@ -72,11 +85,13 @@ VARIABLES
     nodeTerm,         \* Last shard Term observed locally by node n
     nodePrimary,      \* Last shard Primary observed locally by node n
     appliedInSync,    \* Last shard InSync set observed locally by primary node n ({} on followers)
+    appliedExpanding, \* Last shard Expanding set observed locally by primary node n ({} on followers)
     durableLog,       \* [Nodes -> Seq([term: Nat, lsn: Nat, isBarrier: BOOLEAN])]
     serving,          \* [Nodes -> BOOLEAN] (ModePrimary && open && lease valid)
     promoting,        \* [Nodes -> BOOLEAN] (ModeInit && actively promoting for nodeTerm[n])
+    recovering,       \* [Nodes -> BOOLEAN] (ModeRecovering: WAL-first applied-suffix truncation slot)
     plannedTransfer,  \* [Nodes -> BOOLEAN] (Replica.plannedTransfer: self-fenced for same-term transfer)
-    expandHold,       \* [Nodes -> SUBSET Nodes] (Replicator expandProposed commit-hold peers)
+    transferTarget,   \* [Nodes -> Nodes \union {"none"}] (single in-flight planned transfer target)
     localLeaseExpiry, \* [Nodes -> Nat] (0 = expired/no lease; valid iff now < localLeaseExpiry[n])
     openNotBefore,    \* [Nodes -> Nat] (0 = ready; else local WaitLeaseBeforeOpen deadline)
     partitioned,      \* [Nodes -> BOOLEAN]
@@ -95,10 +110,11 @@ VARIABLES
 
 vars == <<
     epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now, localBoot,
-    nodeTerm, nodePrimary, appliedInSync, durableLog, serving, promoting,
-    plannedTransfer, expandHold, localLeaseExpiry, openNotBefore, partitioned,
-    reportedTerm, reportedLSN, reportedBoot, committed, faultBudget
+    expanding, expandingBoot, preBarrierInSync, waitLeaseBeforeOpen, nodeBoot,
+    now, localBoot, nodeTerm, nodePrimary, appliedInSync, appliedExpanding,
+    durableLog, serving, promoting, recovering, plannedTransfer, transferTarget,
+    localLeaseExpiry, openNotBefore, partitioned, reportedTerm, reportedLSN,
+    reportedBoot, committed, faultBudget
 >>
 
 NodeSymmetry == Permutations(Nodes)
@@ -124,7 +140,8 @@ MatchingPrefixLen(log1, log2) ==
         matching == {k \in 0..minLen : \A i \in 1..k : log1[i] = log2[i]}
     IN CHOOSE k \in matching : \A j \in matching : k >= j
 
-\* Primary boot currency against the authoritative Raft table.
+\* Primary boot currency against the authoritative Raft table (ProposerBootID ==
+\* shard.PrimaryBootID /\ Table.Nodes[primary].BootID == shard.PrimaryBootID).
 IsPrimaryBootCurrent(p) ==
     /\ p = primary
     /\ nodeBoot[p] = primaryBoot
@@ -146,16 +163,14 @@ LogRecSet(log) ==
     {log[i] : i \in 1..Len(log)}
 
 -----------------------------------------------------------------------------
-\* Initial state (symmetric across Nodes for Safety; matches CmdInit in
-\* table.go: Term=1, MinCommittedTerm=0, empty durable logs, initial primary
-\* entering promotion with WaitLeaseBeforeOpen=FALSE and an initial lease).
+\* Initial states
 
 InitBarrier == [term |-> 1, lsn |-> 1, isBarrier |-> TRUE]
 
 \* Post-bootstrap steady-state initial predicate (symmetric across Nodes for
 \* Safety with SYMMETRY NodeSymmetry): Term=1 barrier already confirmed across
 \* all RF=3 replicas so every safety epoch exercises writes, failovers,
-\* transfers, shrink/expand, crashes, partitions, and suffix truncations.
+\* transfers, shrink/expand, crashes, partitions, and ModeRecovering truncations.
 InitWithPrimary(p0) ==
     /\ epoch = 1
     /\ term = 1
@@ -163,6 +178,8 @@ InitWithPrimary(p0) ==
     /\ primary = p0
     /\ primaryBoot = 1
     /\ inSync = Nodes
+    /\ expanding = {}
+    /\ expandingBoot = [n \in Nodes |-> 0]
     /\ preBarrierInSync = {}
     /\ waitLeaseBeforeOpen = FALSE
     /\ nodeBoot = [n \in Nodes |-> 1]
@@ -171,11 +188,13 @@ InitWithPrimary(p0) ==
     /\ nodeTerm = [n \in Nodes |-> 1]
     /\ nodePrimary = [n \in Nodes |-> IF n = p0 THEN p0 ELSE "none"]
     /\ appliedInSync = [n \in Nodes |-> IF n = p0 THEN Nodes ELSE {}]
+    /\ appliedExpanding = [n \in Nodes |-> {}]
     /\ durableLog = [n \in Nodes |-> <<InitBarrier>>]
     /\ serving = [n \in Nodes |-> n = p0]
     /\ promoting = [n \in Nodes |-> FALSE]
+    /\ recovering = [n \in Nodes |-> FALSE]
     /\ plannedTransfer = [n \in Nodes |-> FALSE]
-    /\ expandHold = [n \in Nodes |-> {}]
+    /\ transferTarget = [n \in Nodes |-> "none"]
     /\ localLeaseExpiry = [n \in Nodes |-> IF n = p0 THEN LeaseTTL ELSE 0]
     /\ openNotBefore = [n \in Nodes |-> 0]
     /\ partitioned = [n \in Nodes |-> FALSE]
@@ -199,6 +218,8 @@ LivenessInit ==
     /\ primary = p0
     /\ primaryBoot = 1
     /\ inSync = Nodes
+    /\ expanding = {}
+    /\ expandingBoot = [n \in Nodes |-> 0]
     /\ preBarrierInSync = {}
     /\ waitLeaseBeforeOpen = FALSE
     /\ nodeBoot = [n \in Nodes |-> 1]
@@ -207,11 +228,13 @@ LivenessInit ==
     /\ nodeTerm = [n \in Nodes |-> 1]
     /\ nodePrimary = [n \in Nodes |-> IF n = p0 THEN p0 ELSE "none"]
     /\ appliedInSync = [n \in Nodes |-> IF n = p0 THEN Nodes ELSE {}]
+    /\ appliedExpanding = [n \in Nodes |-> {}]
     /\ durableLog = [n \in Nodes |-> <<>>]
     /\ serving = [n \in Nodes |-> FALSE]
     /\ promoting = [n \in Nodes |-> n = p0]
+    /\ recovering = [n \in Nodes |-> FALSE]
     /\ plannedTransfer = [n \in Nodes |-> FALSE]
-    /\ expandHold = [n \in Nodes |-> {}]
+    /\ transferTarget = [n \in Nodes |-> "none"]
     /\ localLeaseExpiry = [n \in Nodes |-> IF n = p0 THEN LeaseTTL ELSE 0]
     /\ openNotBefore = [n \in Nodes |-> 0]
     /\ partitioned = [n \in Nodes |-> FALSE]
@@ -236,43 +259,50 @@ Tick ==
         /\ localLeaseExpiry' = [n \in Nodes |-> IF nextNow >= localLeaseExpiry[n] THEN 0 ELSE localLeaseExpiry[n]]
         /\ openNotBefore' = [n \in Nodes |-> IF nextNow >= openNotBefore[n] THEN 0 ELSE openNotBefore[n]]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, localBoot,
-                   nodeTerm, nodePrimary, appliedInSync, durableLog, promoting,
-                   plannedTransfer, expandHold, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   promoting, recovering, plannedTransfer, transferTarget,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   committed, faultBudget>>
 
 -----------------------------------------------------------------------------
 \* Asynchronous table delivery & table-gated heartbeat renewal
 
 \* Node n asynchronously observes the current authoritative Raft table
-\* (Replica.ApplyTable). On term transition to primary, records openNotBefore
-\* if waitLeaseBeforeOpen is set and clears any old-term lease.
-\* Preserves same-term plannedTransfer fencing across unrelated epoch bumps
-\* (H1 fix), and drops expandHold[n] members only once they enter appliedInSync[n].
+\* (Replica.ApplyTable + Replicator.UpdateMembers).
+\*   - Pure-PacificA deposition: durableLog is NEVER rolled back locally on
+\*     deposition; a deposed primary transitions cleanly to follower state.
+\*   - Single task slot: promotion cannot start while recovering[n] = TRUE.
+\*   - Preserves same-term plannedTransfer fencing across unrelated epoch bumps.
+\*   - Delivers both appliedInSync[n] and appliedExpanding[n] on active primary.
 DeliverTable(n) ==
     /\ ~partitioned[n]
     /\ LET isAuthPrimary == (n = primary /\ localBoot[n] = primaryBoot)
            fencedTransfer == isAuthPrimary /\ plannedTransfer[n] /\ nodeTerm[n] = term
-           effectivePrimary == isAuthPrimary /\ ~fencedTransfer
+           effectivePrimary == isAuthPrimary /\ ~fencedTransfer /\ ~recovering[n]
            enteringNewPromotion == effectivePrimary /\ minCommittedTerm < term /\ (nodeTerm[n] < term \/ nodePrimary[n] # n)
            targetPrimaryView == IF effectivePrimary THEN n ELSE "none"
            targetAppliedISR == IF effectivePrimary THEN inSync ELSE {}
+           targetAppliedExp == IF effectivePrimary THEN expanding ELSE {}
            targetPlannedTransfer == fencedTransfer
-           targetExpandHold == IF effectivePrimary /\ ~enteringNewPromotion THEN expandHold[n] \ targetAppliedISR ELSE {}
+           targetTransferTarget == IF fencedTransfer THEN transferTarget[n] ELSE "none"
            needsUpdate ==
                \/ nodeTerm[n] # term
                \/ nodePrimary[n] # targetPrimaryView
                \/ appliedInSync[n] # targetAppliedISR
+               \/ appliedExpanding[n] # targetAppliedExp
                \/ plannedTransfer[n] # targetPlannedTransfer
-               \/ expandHold[n] # targetExpandHold
+               \/ transferTarget[n] # targetTransferTarget
                \/ (~effectivePrimary /\ (serving[n] \/ promoting[n] \/ localLeaseExpiry[n] > 0 \/ openNotBefore[n] > 0))
        IN
         /\ needsUpdate
         /\ nodeTerm' = [nodeTerm EXCEPT ![n] = term]
         /\ nodePrimary' = [nodePrimary EXCEPT ![n] = targetPrimaryView]
         /\ appliedInSync' = [appliedInSync EXCEPT ![n] = targetAppliedISR]
+        /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = targetAppliedExp]
         /\ plannedTransfer' = [plannedTransfer EXCEPT ![n] = targetPlannedTransfer]
-        /\ expandHold' = [expandHold EXCEPT ![n] = targetExpandHold]
+        /\ transferTarget' = [transferTarget EXCEPT ![n] = targetTransferTarget]
         /\ IF enteringNewPromotion THEN
                /\ serving' = [serving EXCEPT ![n] = FALSE]
                /\ promoting' = [promoting EXCEPT ![n] = TRUE]
@@ -281,24 +311,28 @@ DeliverTable(n) ==
            ELSE IF effectivePrimary THEN
                /\ UNCHANGED <<serving, promoting, localLeaseExpiry, openNotBefore>>
            ELSE
-               \* Follower, deposed/rebooted primary, or fenced planned transfer:
-               \* immediately close & revoke.
+               \* Follower, pure-PacificA deposed/rebooted primary, recovering
+               \* replica, or fenced planned transfer: immediately close & revoke
+               \* while keeping durableLog intact.
                /\ serving' = [serving EXCEPT ![n] = FALSE]
                /\ promoting' = [promoting EXCEPT ![n] = FALSE]
                /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = 0]
                /\ openNotBefore' = [openNotBefore EXCEPT ![n] = 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, durableLog, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, durableLog,
+                   recovering, partitioned, reportedTerm, reportedLSN,
+                   reportedBoot, committed, faultBudget>>
 
 \* Table-gated heartbeat report to coordinator (CoordinatorLeaseBook.RecordReport
 \* + Node.reportOnce):
 \*   - Records (LastTerm, DurableLSN, BootID) when localBoot[n] = nodeBoot[n].
 \*   - Grants localLeaseExpiry'[n] = now + LeaseTTL ONLY if n is authoritative
-\*     un-rebooted primary in Raft Table AND NOT fenced by same-term plannedTransfer.
+\*     un-rebooted primary in Raft Table, NOT fenced by same-term plannedTransfer,
+\*     and NOT in ModeRecovering.
 \*   - Otherwise immediately revokes localLeaseExpiry'[n] = 0, closes serving[n],
-\*     and delivers the latest table (RevokeIfDeposedBy).
+\*     and delivers the latest table (pure-PacificA RevokeIfDeposedBy, keeping
+\*     durableLog intact).
 \*   - Re-opens an already-confirmed primary whose lease temporarily expired
 \*     without failover (or after AbortTransfer cleared plannedTransfer).
 SendReport(n) ==
@@ -306,20 +340,21 @@ SendReport(n) ==
     /\ localBoot[n] = nodeBoot[n]
     /\ LET isAuthPrimary == IsPrimaryBootCurrent(n)
            fencedTransfer == isAuthPrimary /\ plannedTransfer[n] /\ nodeTerm[n] = term
-           effectivePrimary == isAuthPrimary /\ ~fencedTransfer
+           effectivePrimary == isAuthPrimary /\ ~fencedTransfer /\ ~recovering[n]
            enteringNewPromotion == effectivePrimary /\ minCommittedTerm < term /\ (nodeTerm[n] < term \/ nodePrimary[n] # n)
            canReopen == effectivePrimary /\ ~enteringNewPromotion /\ ~promoting[n] /\ minCommittedTerm = term
            targetPrimaryView == IF effectivePrimary THEN n ELSE "none"
            targetAppliedISR == IF effectivePrimary THEN inSync ELSE {}
+           targetAppliedExp == IF effectivePrimary THEN expanding ELSE {}
            targetPlannedTransfer == fencedTransfer
-           targetExpandHold == IF effectivePrimary /\ ~enteringNewPromotion THEN expandHold[n] \ targetAppliedISR ELSE {}
+           targetTransferTarget == IF fencedTransfer THEN transferTarget[n] ELSE "none"
            curTerm == LastTerm(durableLog[n])
            curLSN  == LastLSN(durableLog[n])
            reportChanged == (reportedTerm[n] # curTerm) \/ (reportedLSN[n] # curLSN) \/ (reportedBoot[n] # localBoot[n])
            leaseNeedsUpdate ==
                IF effectivePrimary
-               THEN (localLeaseExpiry[n] < now + LeaseTTL) \/ enteringNewPromotion \/ (nodeTerm[n] # term) \/ (nodePrimary[n] # targetPrimaryView) \/ (appliedInSync[n] # targetAppliedISR) \/ (plannedTransfer[n] # targetPlannedTransfer) \/ (expandHold[n] # targetExpandHold) \/ (canReopen /\ ~serving[n])
-               ELSE (localLeaseExpiry[n] > 0) \/ serving[n] \/ promoting[n] \/ (nodeTerm[n] # term) \/ (nodePrimary[n] # targetPrimaryView) \/ (appliedInSync[n] # targetAppliedISR) \/ (plannedTransfer[n] # targetPlannedTransfer) \/ (expandHold[n] # targetExpandHold)
+               THEN (localLeaseExpiry[n] < now + LeaseTTL) \/ enteringNewPromotion \/ (nodeTerm[n] # term) \/ (nodePrimary[n] # targetPrimaryView) \/ (appliedInSync[n] # targetAppliedISR) \/ (appliedExpanding[n] # targetAppliedExp) \/ (plannedTransfer[n] # targetPlannedTransfer) \/ (transferTarget[n] # targetTransferTarget) \/ (canReopen /\ ~serving[n])
+               ELSE (localLeaseExpiry[n] > 0) \/ serving[n] \/ promoting[n] \/ (nodeTerm[n] # term) \/ (nodePrimary[n] # targetPrimaryView) \/ (appliedInSync[n] # targetAppliedISR) \/ (appliedExpanding[n] # targetAppliedExp) \/ (plannedTransfer[n] # targetPlannedTransfer) \/ (transferTarget[n] # targetTransferTarget)
        IN
         /\ (reportChanged \/ leaseNeedsUpdate)
         /\ reportedTerm' = [reportedTerm EXCEPT ![n] = curTerm]
@@ -328,8 +363,9 @@ SendReport(n) ==
         /\ nodeTerm' = [nodeTerm EXCEPT ![n] = term]
         /\ nodePrimary' = [nodePrimary EXCEPT ![n] = targetPrimaryView]
         /\ appliedInSync' = [appliedInSync EXCEPT ![n] = targetAppliedISR]
+        /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = targetAppliedExp]
         /\ plannedTransfer' = [plannedTransfer EXCEPT ![n] = targetPlannedTransfer]
-        /\ expandHold' = [expandHold EXCEPT ![n] = targetExpandHold]
+        /\ transferTarget' = [transferTarget EXCEPT ![n] = targetTransferTarget]
         /\ IF effectivePrimary THEN
                /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = now + LeaseTTL]
                /\ IF enteringNewPromotion THEN
@@ -347,52 +383,60 @@ SendReport(n) ==
                /\ promoting' = [promoting EXCEPT ![n] = FALSE]
                /\ openNotBefore' = [openNotBefore EXCEPT ![n] = 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, durableLog, partitioned, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, durableLog,
+                   recovering, partitioned, committed, faultBudget>>
 
 -----------------------------------------------------------------------------
-\* Data-plane & promotion WAL actions
+\* Data-plane, promotion WAL, & ModeRecovering actions
 
 \* ClientWrite(p): allowed whenever p believes it is serving with an unexpired
 \* monotonic lease, EVEN IF p is partitioned or stale in Raft Table!
 ClientWrite(p) ==
     /\ serving[p]
+    /\ ~recovering[p]
     /\ now < localLeaseExpiry[p]
     /\ nodePrimary[p] = p
     /\ DataRecordCount(durableLog[p]) < MaxLSN
     /\ LET nextRec == [term |-> nodeTerm[p], lsn |-> LastLSN(durableLog[p]) + 1, isBarrier |-> FALSE]
        IN durableLog' = [durableLog EXCEPT ![p] = Append(@, nextRec)]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, serving,
-                   promoting, plannedTransfer, expandHold, localLeaseExpiry,
-                   openNotBefore, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, serving,
+                   promoting, recovering, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
+                   reportedLSN, reportedBoot, committed, faultBudget>>
 
 \* Newly promoted primary durably appends RecTermBarrier(nodeTerm[p]) once per term
 \* (Replica.setupPromotionReplicator: if walPrevTerm < shard.Term).
 PromoteAppendBarrier(p) ==
     /\ promoting[p]
     /\ ~serving[p]
+    /\ ~recovering[p]
     /\ nodePrimary[p] = p
     /\ LastTerm(durableLog[p]) < nodeTerm[p]
     /\ LET barrierRec == [term |-> nodeTerm[p], lsn |-> LastLSN(durableLog[p]) + 1, isBarrier |-> TRUE]
        IN durableLog' = [durableLog EXCEPT ![p] = Append(@, barrierRec)]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, serving,
-                   promoting, plannedTransfer, expandHold, localLeaseExpiry,
-                   openNotBefore, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, serving,
+                   promoting, recovering, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
+                   reportedLSN, reportedBoot, committed, faultBudget>>
 
-\* In-band follower suffix truncation: if follower f holds a conflicting
-\* uncommitted suffix relative to higher/current-term primary p, truncate
-\* durableLog[f] back to the highest matching prefix (anchorIdx) and depose f
-\* if it was a stale primary/promoting replica.
-TruncateFollowerSuffix(p, f) ==
+\* Explicit ModeRecovering applied-suffix truncation (Replica.truncateAppliedSuffix):
+\* When follower f holds a conflicting uncommitted suffix at an overlapping LSN
+\* against primary p, f enters ModeRecovering (recovering'[f] = TRUE, single task
+\* slot excluding election and promotion start) and executes WAL-first
+\* RecShardTruncate (durableLog'[f] = SubSeq(durableLog[f], 1, anchorIdx)).
+StartRecoverTruncate(p, f) ==
     /\ (serving[p] /\ now < localLeaseExpiry[p]) \/ promoting[p]
+    /\ ~recovering[p]
     /\ nodePrimary[p] = p
     /\ f \in Nodes \ {p}
+    /\ ~recovering[f]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ nodeTerm[p] >= nodeTerm[f]
@@ -402,28 +446,48 @@ TruncateFollowerSuffix(p, f) ==
        IN
         /\ anchorIdx < Len(durableLog[f])
         /\ durableLog' = [durableLog EXCEPT ![f] = SubSeq(@, 1, anchorIdx)]
+        /\ recovering' = [recovering EXCEPT ![f] = TRUE]
         /\ nodeTerm' = [nodeTerm EXCEPT ![f] = nodeTerm[p]]
         /\ nodePrimary' = [nodePrimary EXCEPT ![f] = "none"]
         /\ appliedInSync' = [appliedInSync EXCEPT ![f] = {}]
+        /\ appliedExpanding' = [appliedExpanding EXCEPT ![f] = {}]
         /\ serving' = [serving EXCEPT ![f] = FALSE]
         /\ promoting' = [promoting EXCEPT ![f] = FALSE]
         /\ plannedTransfer' = [plannedTransfer EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN FALSE ELSE @]
-        /\ expandHold' = [expandHold EXCEPT ![f] = {}]
+        /\ transferTarget' = [transferTarget EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN "none" ELSE @]
         /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![f] = 0]
         /\ openNotBefore' = [openNotBefore EXCEPT ![f] = 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, partitioned,
+                   reportedTerm, reportedLSN, reportedBoot, committed,
+                   faultBudget>>
+
+\* Complete ModeRecovering rebuild and return cleanly to ModeFollower
+\* (Replica.handleTruncateDone). Single task slot: promotion only starts after
+\* ~recovering[f].
+FinishRecover(f) ==
+    /\ recovering[f]
+    /\ recovering' = [recovering EXCEPT ![f] = FALSE]
+    /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
+                   reportedLSN, reportedBoot, committed, faultBudget>>
 
 \* Durable follower replication: appends the next contiguous record from p to f
-\* when durableLog[f] is a strict prefix of durableLog[p] and f's term allows it
-\* (Follower.HandleBatch: batch.Term >= f.term && batch.Term >= f.lastTerm).
-\* A higher-term batch also deposes f if f still believed it was primary.
+\* when durableLog[f] is a strict prefix of durableLog[p], f is not in
+\* ModeRecovering, and f's term allows it (Follower.HandleBatch:
+\* batch.Term >= f.term && batch.Term >= f.lastTerm). A higher-term batch also
+\* performs pure-PacificA deposition of f without local rollback.
 ReplicateRecord(p, f) ==
     /\ (serving[p] /\ now < localLeaseExpiry[p]) \/ promoting[p]
+    /\ ~recovering[p]
     /\ nodePrimary[p] = p
     /\ f \in Nodes \ {p}
+    /\ ~recovering[f]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ nodeTerm[p] >= nodeTerm[f]
@@ -438,25 +502,29 @@ ReplicateRecord(p, f) ==
         /\ nodePrimary' = [nodePrimary EXCEPT ![f] = "none"]
         /\ IF nodeTerm[p] > nodeTerm[f] THEN
                /\ appliedInSync' = [appliedInSync EXCEPT ![f] = {}]
+               /\ appliedExpanding' = [appliedExpanding EXCEPT ![f] = {}]
                /\ serving' = [serving EXCEPT ![f] = FALSE]
                /\ promoting' = [promoting EXCEPT ![f] = FALSE]
                /\ plannedTransfer' = [plannedTransfer EXCEPT ![f] = FALSE]
-               /\ expandHold' = [expandHold EXCEPT ![f] = {}]
+               /\ transferTarget' = [transferTarget EXCEPT ![f] = "none"]
                /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![f] = 0]
                /\ openNotBefore' = [openNotBefore EXCEPT ![f] = 0]
            ELSE
-               /\ UNCHANGED <<appliedInSync, serving, promoting, plannedTransfer, expandHold, localLeaseExpiry, openNotBefore>>
+               /\ UNCHANGED <<appliedInSync, appliedExpanding, serving,
+                              promoting, plannedTransfer, transferTarget,
+                              localLeaseExpiry, openNotBefore>>
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, recovering,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   committed, faultBudget>>
 
-\* Contiguous prefix CommitLevelAll across primary's local appliedInSync[p]
-\* union expandHold[p] (C4/R3-5 commit hold: never commit ahead of a follower
-\* whose CmdExpandInSync is in flight until it enters appliedInSync[p] or is
-\* confirmed absent on a definitive rejection).
+\* Contiguous prefix CommitLevelAll across primary's asynchronously delivered
+\* appliedInSync[p] \union appliedExpanding[p] (matching Replicator.UpdateMembers
+\* and Replicator.recomputeCommittedLocked).
 CommitRecord(p, idx) ==
     /\ serving[p]
+    /\ ~recovering[p]
     /\ now < localLeaseExpiry[p]
     /\ nodePrimary[p] = p
     /\ idx \in 1..Len(durableLog[p])
@@ -464,23 +532,27 @@ CommitRecord(p, idx) ==
        IN
         /\ rec \notin committed
         /\ \A j \in 1..(idx - 1) : durableLog[p][j] \in committed
-        /\ \A m \in (appliedInSync[p] \union expandHold[p]) : LogContains(durableLog[m], rec)
+        /\ \A m \in (appliedInSync[p] \union appliedExpanding[p]) : LogContains(durableLog[m], rec)
         /\ committed' = committed \union {rec}
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
-                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, recovering, plannedTransfer,
+                   transferTarget, localLeaseExpiry, openNotBefore,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   faultBudget>>
 
 -----------------------------------------------------------------------------
-\* Fault actions (Crash split from RegisterNode)
+\* Fault actions (Crash split from RegisterNode; allowed during ModeRecovering)
 
 \* Step 1 of crash: process dies and restarts locally with localBoot+1.
-\* Volatile state (serving, promoting, plannedTransfer, expandHold, lease,
-\* openNotBefore, volatile nodeTerm, appliedInSync) is lost, while durableLog
-\* survives on NVMe. Table.Nodes[n].BootID (nodeBoot) and controller's stale
-\* reportedTerm/LSN/Boot have NOT updated yet.
+\* Allowed at any point including during recovering[n] (WAL-first truncation
+\* guarantees crash safety!). Volatile state (serving, promoting, recovering,
+\* plannedTransfer, transferTarget, lease, openNotBefore, volatile nodeTerm,
+\* appliedInSync, appliedExpanding) is lost, while durableLog survives on NVMe.
+\* Table.Nodes[n].BootID (nodeBoot) and controller's stale reportedTerm/LSN/Boot
+\* have NOT updated yet.
 Crash(n) ==
     /\ localBoot[n] < MaxBoot
     /\ localBoot[n] = nodeBoot[n]
@@ -488,16 +560,19 @@ Crash(n) ==
     /\ nodeTerm' = [nodeTerm EXCEPT ![n] = LastTerm(durableLog[n])]
     /\ nodePrimary' = [nodePrimary EXCEPT ![n] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![n] = {}]
+    /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = {}]
     /\ serving' = [serving EXCEPT ![n] = FALSE]
     /\ promoting' = [promoting EXCEPT ![n] = FALSE]
+    /\ recovering' = [recovering EXCEPT ![n] = FALSE]
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![n] = FALSE]
-    /\ expandHold' = [expandHold EXCEPT ![n] = {}]
+    /\ transferTarget' = [transferTarget EXCEPT ![n] = "none"]
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![n] = 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   durableLog, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, durableLog, partitioned,
+                   reportedTerm, reportedLSN, reportedBoot, committed,
+                   faultBudget>>
 
 \* Step 2 of crash recovery: CmdRegisterNode commits in Raft, updating
 \* Table.Nodes[n].BootID to localBoot[n] and refreshing the node's report.
@@ -509,19 +584,23 @@ RegisterNode(n) ==
     /\ reportedLSN' = [reportedLSN EXCEPT ![n] = LastLSN(durableLog[n])]
     /\ reportedBoot' = [reportedBoot EXCEPT ![n] = localBoot[n]]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, now, localBoot,
-                   nodeTerm, nodePrimary, appliedInSync, durableLog, serving,
-                   promoting, plannedTransfer, expandHold, localLeaseExpiry,
-                   openNotBefore, partitioned, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, now, localBoot, nodeTerm, nodePrimary,
+                   appliedInSync, appliedExpanding, durableLog, serving,
+                   promoting, recovering, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, committed,
+                   faultBudget>>
 
 TogglePartition(n) ==
     /\ partitioned' = [partitioned EXCEPT ![n] = ~@]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
-                   localLeaseExpiry, openNotBefore, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, recovering, plannedTransfer,
+                   transferTarget, localLeaseExpiry, openNotBefore,
+                   reportedTerm, reportedLSN, reportedBoot, committed,
+                   faultBudget>>
 
 -----------------------------------------------------------------------------
 \* Control-plane Raft Table.Apply transitions
@@ -534,53 +613,60 @@ ShrinkInSync(p, f) ==
     /\ nodeTerm[p] = term
     /\ nodePrimary[p] = p
     /\ appliedInSync[p] = inSync
+    /\ appliedExpanding[p] = expanding
     /\ (serving[p] \/ promoting[p])
+    /\ ~recovering[p]
     /\ now < localLeaseExpiry[p]
     /\ ~partitioned[p]
     /\ f \in inSync \ {p}
     /\ Cardinality(inSync) > 1
     /\ inSync' = inSync \ {f}
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<term, minCommittedTerm, primary, primaryBoot,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
+    /\ UNCHANGED <<term, minCommittedTerm, primary, primaryBoot, expanding,
+                   expandingBoot, preBarrierInSync, waitLeaseBeforeOpen,
+                   nodeBoot, now, localBoot, nodeTerm, nodePrimary,
+                   appliedInSync, appliedExpanding, durableLog, serving,
+                   promoting, recovering, plannedTransfer, transferTarget,
                    localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
                    reportedLSN, reportedBoot, committed, faultBudget>>
 
-\* Split ExpandInSync modeling Replicator.expandProposed commit hold (C4/R3-5):
-\*   1. ProposeExpand(p, f): follower f catches up to primary p's log; p sets
-\*      expandHold'[p] = expandHold[p] \union {f} before sending CmdExpandInSync,
-\*      holding CommitRecord at f's durable log.
-\*   2. CommitExpandInSync(p, f): Raft Table.Apply adds f to inSync and bumps
-\*      epoch without immediately updating appliedInSync[p]; expandHold[p] keeps
-\*      holding commits until DeliverTable(p)/SendReport(p) delivers f in inSync.
-\*   3. AbortExpandInSync(p, f): clears expandHold[p] ONLY on definitive
-\*      rejection when f is confirmed NOT in inSync on Raft Table (never on an
-\*      ambiguous error while f might have committed or could still commit).
-ProposeExpand(p, f) ==
+\* Two-phase Raft Table ISR expansion (Table.applyBeginExpand /
+\* Table.applyExpandInSync / Table.applyAbortExpand):
+\*   1. BeginExpand(p, f): primary-proposed once f caught up to primary's log;
+\*      adds f to Table expanding, binds expandingBoot'[f] = nodeBoot[f]
+\*      (Table-only CandidateBootID, NO omniscient localBoot[f]!), and bumps
+\*      epoch. Delivered asynchronously to p via DeliverTable/SendReport.
+\*   2. CommitExpandInSync(p, f): requires f \in expanding (Table) AND
+\*      f \in appliedExpanding[p] (Replicator.tableExpanding) AND
+\*      expandingBoot[f] = nodeBoot[f] (Table-only CandidateBootID check) AND
+\*      durableLog[f] = durableLog[p] (ackedLSN >= headLSN). Atomically moves f
+\*      from expanding to inSync and bumps epoch.
+\*   3. AbortExpand(p, f): primary-proposed removal of f from expanding, bumping
+\*      epoch.
+BeginExpand(p, f) ==
     /\ epoch < MaxEpoch
     /\ IsPrimaryBootCurrent(p)
     /\ nodeTerm[p] = term
     /\ nodePrimary[p] = p
     /\ appliedInSync[p] = inSync
+    /\ appliedExpanding[p] = expanding
     /\ minCommittedTerm = term
     /\ serving[p]
+    /\ ~recovering[p]
     /\ now < localLeaseExpiry[p]
     /\ ~partitioned[p]
-    /\ ~partitioned[f]
-    /\ f \in Nodes \ appliedInSync[p]
-    /\ f \notin inSync
-    /\ f \notin expandHold[p]
-    /\ localBoot[f] = nodeBoot[f]
+    /\ f \in Nodes \ (inSync \union expanding)
     /\ durableLog[f] = durableLog[p]
-    /\ expandHold' = [expandHold EXCEPT ![p] = @ \union {f}]
-    /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
+    /\ expanding' = expanding \union {f}
+    /\ expandingBoot' = [expandingBoot EXCEPT ![f] = nodeBoot[f]]
+    /\ epoch' = epoch + 1
+    /\ UNCHANGED <<term, minCommittedTerm, primary, primaryBoot, inSync,
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, localLeaseExpiry,
-                   openNotBefore, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   localBoot, nodeTerm, nodePrimary, appliedInSync,
+                   appliedExpanding, durableLog, serving, promoting,
+                   recovering, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
+                   reportedLSN, reportedBoot, committed, faultBudget>>
 
 CommitExpandInSync(p, f) ==
     /\ epoch < MaxEpoch
@@ -588,43 +674,53 @@ CommitExpandInSync(p, f) ==
     /\ nodeTerm[p] = term
     /\ nodePrimary[p] = p
     /\ minCommittedTerm = term
-    /\ f \in expandHold[p]
+    /\ f \in expanding
+    /\ f \in appliedExpanding[p]
     /\ f \in Nodes \ inSync
-    /\ localBoot[f] = nodeBoot[f]
+    /\ expandingBoot[f] = nodeBoot[f]
+    /\ durableLog[f] = durableLog[p]
     /\ inSync' = inSync \union {f}
+    /\ expanding' = expanding \ {f}
+    /\ expandingBoot' = [expandingBoot EXCEPT ![f] = 0]
     /\ epoch' = epoch + 1
     /\ UNCHANGED <<term, minCommittedTerm, primary, primaryBoot,
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
+                   localBoot, nodeTerm, nodePrimary, appliedInSync,
+                   appliedExpanding, durableLog, serving, promoting,
+                   recovering, plannedTransfer, transferTarget,
                    localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
                    reportedLSN, reportedBoot, committed, faultBudget>>
 
-AbortExpandInSync(p, f) ==
-    /\ f \in expandHold[p]
-    /\ ~partitioned[p]
+AbortExpand(p, f) ==
+    /\ epoch < MaxEpoch
     /\ IsPrimaryBootCurrent(p)
     /\ nodeTerm[p] = term
     /\ nodePrimary[p] = p
-    /\ f \notin inSync
-    /\ expandHold' = [expandHold EXCEPT ![p] = @ \ {f}]
-    /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
+    /\ f \in expanding
+    /\ expanding' = expanding \ {f}
+    /\ expandingBoot' = [expandingBoot EXCEPT ![f] = 0]
+    /\ epoch' = epoch + 1
+    /\ UNCHANGED <<term, minCommittedTerm, primary, primaryBoot, inSync,
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, localLeaseExpiry,
-                   openNotBefore, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   localBoot, nodeTerm, nodePrimary, appliedInSync,
+                   appliedExpanding, durableLog, serving, promoting,
+                   recovering, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
+                   reportedLSN, reportedBoot, committed, faultBudget>>
 
 \* PacificA candidate eligibility and ranking matching Controller.selectElectCandidate
-\* and BetterElectCandidate (controller.go:693-827).
+\* and BetterElectCandidate (controller.go:674-865). Excludes ModeRecovering
+\* replicas from both election passes and post-election NewInSync!
 Pass1Eligible(n) ==
     /\ n \in inSync \ {primary}
     /\ ~partitioned[n]
+    /\ ~recovering[n]
     /\ ReportBootMatches(n)
     /\ reportedTerm[n] >= minCommittedTerm
 
 Pass2Eligible(n) ==
     /\ ~partitioned[n]
+    /\ ~recovering[n]
     /\ ReportBootMatches(n)
     /\ reportedTerm[n] >= minCommittedTerm
     /\ LET preBarrier == (minCommittedTerm < term) /\ (n \in preBarrierInSync)
@@ -641,7 +737,7 @@ BetterCandidate(a, b) ==
     \/ (reportedTerm[a] = reportedTerm[b] /\ reportedLSN[a] = reportedLSN[b] /\ (a \in inSync) /\ (b \notin inSync))
 
 \* Valid post-election NewInSync set: supports BOTH shrinking ({c}) and
-\* non-shrinking RF=3 elections keeping live un-rebooted prior InSync peers.
+\* non-shrinking RF=3 elections keeping live un-rebooted non-recovering prior ISR peers.
 ValidNewISR(c, newISR) ==
     /\ c \in newISR
     /\ IF c \notin inSync THEN
@@ -651,13 +747,12 @@ ValidNewISR(c, newISR) ==
            /\ \A m \in newISR \ {c} :
                   /\ m # primary
                   /\ ~partitioned[m]
+                  /\ ~recovering[m]
                   /\ ReportBootMatches(m)
 
 \* Unplanned CmdElectPrimary: NO omniscient ~leaseHeld[primary] or
-\* ~serving[primary] guard! May fire whenever primary is partitioned, rebooted,
-\* or neither serving nor actively promoting (matching controller.go:560-585
-\* excluding healthy in-progress lease-drain promotions). Sets
-\* WaitLeaseBeforeOpen = TRUE; does NOT touch any node's local state directly
+\* ~serving[primary] guard! Sets WaitLeaseBeforeOpen = TRUE, clears
+\* expanding' = {}, and does NOT touch any node's local state directly
 \* (asynchronous delivery via DeliverTable / SendReport).
 ElectPrimary(c, newISR) ==
     /\ term < MaxTerm
@@ -675,12 +770,15 @@ ElectPrimary(c, newISR) ==
     /\ term' = term + 1
     /\ epoch' = epoch + 1
     /\ inSync' = newISR
+    /\ expanding' = {}
+    /\ expandingBoot' = [n \in Nodes |-> 0]
     /\ waitLeaseBeforeOpen' = TRUE
-    /\ UNCHANGED <<minCommittedTerm, nodeBoot, now, localBoot,
-                   nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
-                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed, faultBudget>>
+    /\ UNCHANGED <<minCommittedTerm, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, recovering, plannedTransfer,
+                   transferTarget, localLeaseExpiry, openNotBefore,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   committed, faultBudget>>
 
 \* CmdConfirmTermBarrier + open primary (Replica.completePromotion):
 \* Requires local lease-drain wait (now >= openNotBefore[p]), valid lease for
@@ -692,6 +790,7 @@ ConfirmTermBarrier(p) ==
     /\ IsPrimaryBootCurrent(p)
     /\ promoting[p]
     /\ ~serving[p]
+    /\ ~recovering[p]
     /\ ~partitioned[p]
     /\ nodeTerm[p] = term
     /\ nodePrimary[p] = p
@@ -711,68 +810,69 @@ ConfirmTermBarrier(p) ==
     /\ promoting' = [promoting EXCEPT ![p] = FALSE]
     /\ serving' = [serving EXCEPT ![p] = TRUE]
     /\ openNotBefore' = [openNotBefore EXCEPT ![p] = 0]
-    /\ UNCHANGED <<term, primary, primaryBoot, inSync, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   plannedTransfer, expandHold, localLeaseExpiry, partitioned,
-                   reportedTerm, reportedLSN, reportedBoot, faultBudget>>
+    /\ UNCHANGED <<term, primary, primaryBoot, inSync, expanding, expandingBoot,
+                   nodeBoot, now, localBoot, nodeTerm, nodePrimary,
+                   appliedInSync, appliedExpanding, durableLog, recovering,
+                   plannedTransfer, transferTarget, localLeaseExpiry,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   faultBudget>>
 
-\* Split zero-RF-dip planned transfer (Replica.PrepareTransfer ->
-\* Table.applyTransferPrimary / Replica.AbortTransfer, closing H1):
-\*   1. PrepareTransfer(from, to): primary from atomically self-fences
-\*      (plannedTransfer'[from] = TRUE, serving'[from] = FALSE,
-\*      localLeaseExpiry'[from] = 0, ModeFollower) WITHOUT mutating Raft Table.
-\*      DeliverTable and SendReport MUST keep from fenced at the same term.
-\*   2. CommitTransferPrimary(from, to): Raft Table.Apply commits the transfer
-\*      (primary' = to, term' = term + 1, waitLeaseBeforeOpen' = FALSE) so to
-\*      can open without waiting LeaseTTL.
-\*   3. AbortTransfer(from): unwinds a deterministically rejected transfer
-\*      proposal ONLY when from is still primary at the same term (never after
-\*      CommitTransferPrimary committed), clearing plannedTransfer'[from] so
-\*      from can cleanly renew its lease and re-open.
+\* Primary-owned zero-RF-dip planned transfer (Replica.ExecuteTransferPrimary ->
+\* Table.applyTransferPrimary / Replica.handleTransferRejected):
+\*   1. PrepareTransfer(from, to): runs inside from's event loop, rejecting any
+\*      2nd concurrent transfer (~plannedTransfer[from] /\ transferTarget[from]="none").
+\*      Flushes target to current log, atomically self-fences (plannedTransfer'=TRUE,
+\*      transferTarget'=to, serving'=FALSE, localLeaseExpiry'=0, ModeFollower).
+\*   2. CommitTransferPrimary(from, to): strict Table-only guards matching
+\*      Table.applyTransferPrimary (NO omniscient ~partitioned[to] or
+\*      localBoot[to]=nodeBoot[to]!). Clears expanding' = {}.
+\*   3. AbortTransfer(from): unwinds a deterministically rejected transfer ONLY
+\*      when from = primary /\ nodeTerm[from] = term, keeping localLeaseExpiry=0
+\*      and serving=FALSE so from can ONLY reopen via a subsequent SendReport(from).
 PrepareTransfer(from, to) ==
     /\ term < MaxTerm
     /\ epoch < MaxEpoch
     /\ IsPrimaryBootCurrent(from)
     /\ serving[from]
+    /\ ~recovering[from]
     /\ now < localLeaseExpiry[from]
     /\ nodeTerm[from] = term
     /\ nodePrimary[from] = from
     /\ appliedInSync[from] = inSync
+    /\ appliedExpanding[from] = expanding
     /\ minCommittedTerm = term
     /\ to \in inSync \ {from}
-    /\ localBoot[to] = nodeBoot[to]
     /\ ~partitioned[from]
-    /\ ~partitioned[to]
-    /\ ~serving[to]
-    /\ ~promoting[to]
+    /\ ~recovering[to]
     /\ durableLog[to] = durableLog[from]
     /\ ~plannedTransfer[from]
+    /\ transferTarget[from] = "none"
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![from] = TRUE]
+    /\ transferTarget' = [transferTarget EXCEPT ![from] = to]
     /\ nodePrimary' = [nodePrimary EXCEPT ![from] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![from] = {}]
-    /\ expandHold' = [expandHold EXCEPT ![from] = {}]
+    /\ appliedExpanding' = [appliedExpanding EXCEPT ![from] = {}]
     /\ serving' = [serving EXCEPT ![from] = FALSE]
     /\ promoting' = [promoting EXCEPT ![from] = FALSE]
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![from] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![from] = 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, durableLog, partitioned, reportedTerm,
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   durableLog, recovering, partitioned, reportedTerm,
                    reportedLSN, reportedBoot, committed, faultBudget>>
 
 CommitTransferPrimary(from, to) ==
     /\ term < MaxTerm
     /\ epoch < MaxEpoch
     /\ plannedTransfer[from]
-    /\ IsPrimaryBootCurrent(from)
+    /\ transferTarget[from] = to
+    /\ from = primary
+    /\ nodeBoot[from] = primaryBoot
+    /\ localBoot[from] = primaryBoot
     /\ nodeTerm[from] = term
     /\ minCommittedTerm = term
     /\ to \in inSync \ {from}
-    /\ localBoot[to] = nodeBoot[to]
-    /\ ~partitioned[to]
-    /\ ~serving[to]
-    /\ ~promoting[to]
-    /\ durableLog[to] = durableLog[from]
     /\ preBarrierInSync' =
            IF (minCommittedTerm = term) \/ (preBarrierInSync = {})
            THEN inSync
@@ -780,24 +880,31 @@ CommitTransferPrimary(from, to) ==
     /\ primary' = to
     /\ primaryBoot' = nodeBoot[to]
     /\ waitLeaseBeforeOpen' = FALSE
+    /\ expanding' = {}
+    /\ expandingBoot' = [n \in Nodes |-> 0]
     /\ term' = term + 1
     /\ epoch' = epoch + 1
     /\ UNCHANGED <<minCommittedTerm, inSync, nodeBoot, now, localBoot,
-                   nodeTerm, nodePrimary, appliedInSync, durableLog, serving,
-                   promoting, plannedTransfer, expandHold, localLeaseExpiry,
-                   openNotBefore, partitioned, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   nodeTerm, nodePrimary, appliedInSync, appliedExpanding,
+                   durableLog, serving, promoting, recovering, plannedTransfer,
+                   transferTarget, localLeaseExpiry, openNotBefore, partitioned,
+                   reportedTerm, reportedLSN, reportedBoot, committed,
+                   faultBudget>>
 
 AbortTransfer(from) ==
     /\ plannedTransfer[from]
-    /\ IsPrimaryBootCurrent(from)
+    /\ from = primary
+    /\ nodeBoot[from] = primaryBoot
+    /\ localBoot[from] = primaryBoot
     /\ nodeTerm[from] = term
     /\ ~partitioned[from]
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![from] = FALSE]
+    /\ transferTarget' = [transferTarget EXCEPT ![from] = "none"]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, expandHold, localLeaseExpiry,
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, recovering, localLeaseExpiry,
                    openNotBefore, partitioned, reportedTerm, reportedLSN,
                    reportedBoot, committed, faultBudget>>
 
@@ -810,16 +917,17 @@ Next ==
     \/ \E n \in Nodes : SendReport(n)
     \/ \E p \in Nodes : ClientWrite(p)
     \/ \E p \in Nodes : PromoteAppendBarrier(p)
-    \/ \E p, f \in Nodes : TruncateFollowerSuffix(p, f)
+    \/ \E p, f \in Nodes : StartRecoverTruncate(p, f)
+    \/ \E f \in Nodes : FinishRecover(f)
     \/ \E p, f \in Nodes : ReplicateRecord(p, f)
     \/ \E p \in Nodes : \E idx \in 1..Len(durableLog[p]) : CommitRecord(p, idx)
     \/ \E n \in Nodes : Crash(n)
     \/ \E n \in Nodes : RegisterNode(n)
     \/ \E n \in Nodes : TogglePartition(n)
     \/ \E p, f \in Nodes : ShrinkInSync(p, f)
-    \/ \E p, f \in Nodes : ProposeExpand(p, f)
+    \/ \E p, f \in Nodes : BeginExpand(p, f)
     \/ \E p, f \in Nodes : CommitExpandInSync(p, f)
-    \/ \E p, f \in Nodes : AbortExpandInSync(p, f)
+    \/ \E p, f \in Nodes : AbortExpand(p, f)
     \/ \E c \in Nodes, newISR \in SUBSET Nodes : ElectPrimary(c, newISR)
     \/ \E p \in Nodes : ConfirmTermBarrier(p)
     \/ \E from, to \in Nodes : PrepareTransfer(from, to)
@@ -832,6 +940,9 @@ StateConstraint ==
     /\ epoch <= MaxEpoch
     /\ Cardinality({n \in Nodes : partitioned[n]}) <= 1
     /\ Cardinality({n \in Nodes : localBoot[n] > 1}) <= 1
+    /\ (epoch - 1) + now + Cardinality({n \in Nodes : localBoot[n] > 1}) <= 3
+    /\ (epoch - 1) + now + Cardinality({n \in Nodes : localBoot[n] > 1})
+       + Cardinality({r \in UNION {LogRecSet(durableLog[n]) : n \in Nodes} : ~r.isBarrier}) <= 4
 
 -----------------------------------------------------------------------------
 \* Liveness specification (finite faults + weak fairness on protocol recovery)
@@ -843,11 +954,12 @@ CausePartition(n) ==
     /\ partitioned' = [partitioned EXCEPT ![n] = TRUE]
     /\ faultBudget' = faultBudget - 1
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
-                   localLeaseExpiry, openNotBefore, reportedTerm, reportedLSN,
-                   reportedBoot, committed>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, recovering, plannedTransfer,
+                   transferTarget, localLeaseExpiry, openNotBefore,
+                   reportedTerm, reportedLSN, reportedBoot, committed>>
 
 BudgetedCrash(n) ==
     /\ faultBudget > 0
@@ -857,17 +969,19 @@ BudgetedCrash(n) ==
     /\ nodeTerm' = [nodeTerm EXCEPT ![n] = LastTerm(durableLog[n])]
     /\ nodePrimary' = [nodePrimary EXCEPT ![n] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![n] = {}]
+    /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = {}]
     /\ serving' = [serving EXCEPT ![n] = FALSE]
     /\ promoting' = [promoting EXCEPT ![n] = FALSE]
+    /\ recovering' = [recovering EXCEPT ![n] = FALSE]
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![n] = FALSE]
-    /\ expandHold' = [expandHold EXCEPT ![n] = {}]
+    /\ transferTarget' = [transferTarget EXCEPT ![n] = "none"]
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![n] = 0]
     /\ faultBudget' = faultBudget - 1
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   durableLog, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, durableLog, partitioned,
+                   reportedTerm, reportedLSN, reportedBoot, committed>>
 
 BudgetedPrepareTransfer(from, to) ==
     /\ faultBudget > 0
@@ -875,31 +989,62 @@ BudgetedPrepareTransfer(from, to) ==
     /\ epoch < MaxEpoch
     /\ IsPrimaryBootCurrent(from)
     /\ serving[from]
+    /\ ~recovering[from]
     /\ now < localLeaseExpiry[from]
     /\ nodeTerm[from] = term
     /\ nodePrimary[from] = from
     /\ appliedInSync[from] = inSync
+    /\ appliedExpanding[from] = expanding
     /\ minCommittedTerm = term
     /\ to \in inSync \ {from}
-    /\ localBoot[to] = nodeBoot[to]
     /\ ~partitioned[from]
-    /\ ~partitioned[to]
-    /\ ~serving[to]
-    /\ ~promoting[to]
+    /\ ~recovering[to]
     /\ durableLog[to] = durableLog[from]
     /\ ~plannedTransfer[from]
+    /\ transferTarget[from] = "none"
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![from] = TRUE]
+    /\ transferTarget' = [transferTarget EXCEPT ![from] = to]
     /\ nodePrimary' = [nodePrimary EXCEPT ![from] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![from] = {}]
-    /\ expandHold' = [expandHold EXCEPT ![from] = {}]
+    /\ appliedExpanding' = [appliedExpanding EXCEPT ![from] = {}]
     /\ serving' = [serving EXCEPT ![from] = FALSE]
     /\ promoting' = [promoting EXCEPT ![from] = FALSE]
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![from] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![from] = 0]
     /\ faultBudget' = faultBudget - 1
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   durableLog, recovering, partitioned, reportedTerm,
+                   reportedLSN, reportedBoot, committed>>
+
+\* Finite-budget BeginExpand so repeated expand/abort cycles cannot exhaust
+\* MaxEpoch before recovery completes.
+BudgetedBeginExpand(p, f) ==
+    /\ faultBudget > 0
+    /\ epoch < MaxEpoch
+    /\ IsPrimaryBootCurrent(p)
+    /\ nodeTerm[p] = term
+    /\ nodePrimary[p] = p
+    /\ appliedInSync[p] = inSync
+    /\ appliedExpanding[p] = expanding
+    /\ minCommittedTerm = term
+    /\ serving[p]
+    /\ ~recovering[p]
+    /\ now < localLeaseExpiry[p]
+    /\ ~partitioned[p]
+    /\ f \in Nodes \ (inSync \union expanding)
+    /\ durableLog[f] = durableLog[p]
+    /\ expanding' = expanding \union {f}
+    /\ expandingBoot' = [expandingBoot EXCEPT ![f] = nodeBoot[f]]
+    /\ epoch' = epoch + 1
+    /\ faultBudget' = faultBudget - 1
+    /\ UNCHANGED <<term, minCommittedTerm, primary, primaryBoot, inSync,
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, durableLog, partitioned, reportedTerm,
+                   localBoot, nodeTerm, nodePrimary, appliedInSync,
+                   appliedExpanding, durableLog, serving, promoting,
+                   recovering, plannedTransfer, transferTarget,
+                   localLeaseExpiry, openNotBefore, partitioned, reportedTerm,
                    reportedLSN, reportedBoot, committed>>
 
 \* Spontaneous clock tick that may expire leases while faults are still active.
@@ -914,21 +1059,25 @@ BudgetedTick ==
         /\ openNotBefore' = [n \in Nodes |-> IF nextNow >= openNotBefore[n] THEN 0 ELSE openNotBefore[n]]
     /\ faultBudget' = faultBudget - 1
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, localBoot,
-                   nodeTerm, nodePrimary, appliedInSync, durableLog, promoting,
-                   plannedTransfer, expandHold, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   promoting, recovering, plannedTransfer, transferTarget,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   committed>>
 
 \* Fair protocol recovery actions.
 HealPartition(n) ==
     /\ partitioned[n]
     /\ partitioned' = [partitioned EXCEPT ![n] = FALSE]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
-                   localBoot, nodeTerm, nodePrimary, appliedInSync, durableLog,
-                   serving, promoting, plannedTransfer, expandHold,
-                   localLeaseExpiry, openNotBefore, reportedTerm, reportedLSN,
-                   reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   serving, promoting, recovering, plannedTransfer,
+                   transferTarget, localLeaseExpiry, openNotBefore,
+                   reportedTerm, reportedLSN, reportedBoot, committed,
+                   faultBudget>>
 
 \* Clock advance strictly needed to satisfy an active WaitLeaseBeforeOpen wait.
 WaitLeaseTick ==
@@ -941,10 +1090,12 @@ WaitLeaseTick ==
         /\ localLeaseExpiry' = [m \in Nodes |-> IF nextNow >= localLeaseExpiry[m] THEN 0 ELSE localLeaseExpiry[m]]
         /\ openNotBefore' = [m \in Nodes |-> IF nextNow >= openNotBefore[m] THEN 0 ELSE openNotBefore[m]]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
-                   preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, localBoot,
-                   nodeTerm, nodePrimary, appliedInSync, durableLog, promoting,
-                   plannedTransfer, expandHold, partitioned, reportedTerm,
-                   reportedLSN, reportedBoot, committed, faultBudget>>
+                   expanding, expandingBoot, preBarrierInSync,
+                   waitLeaseBeforeOpen, nodeBoot, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, durableLog,
+                   promoting, recovering, plannedTransfer, transferTarget,
+                   partitioned, reportedTerm, reportedLSN, reportedBoot,
+                   committed, faultBudget>>
 
 \* Controller failover only when current primary is genuinely partitioned or
 \* registered a new boot ID (matching controller.go:560-579 without omniscience).
@@ -957,16 +1108,20 @@ LivenessShrinkDeadPeer(p, f) ==
     /\ partitioned[f]
     /\ ShrinkInSync(p, f)
 
+\* Primary aborts an expanding peer whose boot ID changed or is partitioned.
+LivenessAbortDeadExpand(p, f) ==
+    /\ (partitioned[f] \/ expandingBoot[f] # nodeBoot[f])
+    /\ AbortExpand(p, f)
+
 LivenessNext ==
     \* Finite disruptive/fault actions (no fairness)
     \/ \E n \in Nodes : CausePartition(n)
     \/ \E n \in Nodes : BudgetedCrash(n)
     \/ \E from, to \in Nodes : BudgetedPrepareTransfer(from, to)
+    \/ \E p, f \in Nodes : BudgetedBeginExpand(p, f)
     \/ BudgetedTick
     \/ \E p \in Nodes : ClientWrite(p)
     \/ \E p \in Nodes : \E idx \in 1..Len(durableLog[p]) : CommitRecord(p, idx)
-    \/ \E p, f \in Nodes : ProposeExpand(p, f)
-    \/ \E p, f \in Nodes : AbortExpandInSync(p, f)
     \* Fair protocol recovery actions
     \/ \E n \in Nodes : HealPartition(n)
     \/ \E n \in Nodes : RegisterNode(n)
@@ -976,8 +1131,10 @@ LivenessNext ==
     \/ \E from, to \in Nodes : CommitTransferPrimary(from, to)
     \/ \E from \in Nodes : AbortTransfer(from)
     \/ \E p, f \in Nodes : CommitExpandInSync(p, f)
+    \/ \E p, f \in Nodes : LivenessAbortDeadExpand(p, f)
     \/ \E p \in Nodes : PromoteAppendBarrier(p)
-    \/ \E p, f \in Nodes : TruncateFollowerSuffix(p, f)
+    \/ \E p, f \in Nodes : StartRecoverTruncate(p, f)
+    \/ \E f \in Nodes : FinishRecover(f)
     \/ \E p, f \in Nodes : ReplicateRecord(p, f)
     \/ \E p, f \in Nodes : LivenessShrinkDeadPeer(p, f)
     \/ \E p \in Nodes : ConfirmTermBarrier(p)
@@ -992,8 +1149,10 @@ LivenessFairness ==
     /\ WF_vars(\E from, to \in Nodes : CommitTransferPrimary(from, to))
     /\ \A from \in Nodes : WF_vars(AbortTransfer(from))
     /\ \A p, f \in Nodes : WF_vars(CommitExpandInSync(p, f))
+    /\ \A p, f \in Nodes : WF_vars(LivenessAbortDeadExpand(p, f))
     /\ \A p \in Nodes : WF_vars(PromoteAppendBarrier(p))
-    /\ \A p, f \in Nodes : WF_vars(TruncateFollowerSuffix(p, f))
+    /\ \A p, f \in Nodes : WF_vars(StartRecoverTruncate(p, f))
+    /\ \A f \in Nodes : WF_vars(FinishRecover(f))
     /\ \A p, f \in Nodes : WF_vars(ReplicateRecord(p, f))
     /\ \A p, f \in Nodes : WF_vars(LivenessShrinkDeadPeer(p, f))
     /\ \A p \in Nodes : WF_vars(ConfirmTermBarrier(p))
@@ -1013,6 +1172,7 @@ ServingPrimaryMatchesTable ==
             /\ now < localLeaseExpiry[n]
             /\ nodePrimary[n] = n
             /\ ~promoting[n]
+            /\ ~recovering[n]
             /\ ~plannedTransfer[n]
             /\ nodeTerm[n] <= term
             /\ (nodeTerm[n] = term =>
@@ -1052,11 +1212,18 @@ TableStructuralInvariants ==
     /\ inSync # {}
     /\ inSync \subseteq Nodes
     /\ primary \in inSync
+    /\ expanding \subseteq Nodes
+    /\ (expanding \cap inSync) = {}
+    /\ \A n \in Nodes : (n \in expanding) => (expandingBoot[n] \in 1..MaxBoot)
+    /\ \A n \in Nodes : (n \notin expanding) => (expandingBoot[n] = 0)
+    /\ (minCommittedTerm < term) => (expanding = {})
     /\ minCommittedTerm <= term
     /\ (minCommittedTerm = term) => (preBarrierInSync = {} /\ ~waitLeaseBeforeOpen)
     /\ \A n \in Nodes : nodeBoot[n] <= localBoot[n]
-    /\ \A n \in Nodes : plannedTransfer[n] => (~serving[n] /\ ~promoting[n] /\ localLeaseExpiry[n] = 0)
-    /\ \A n \in Nodes : expandHold[n] \subseteq Nodes
+    /\ \A n \in Nodes : plannedTransfer[n] => (~serving[n] /\ ~promoting[n] /\ localLeaseExpiry[n] = 0 /\ transferTarget[n] \in Nodes \ {n})
+    /\ \A n \in Nodes : (~plannedTransfer[n]) => (transferTarget[n] = "none")
+    /\ \A n \in Nodes : recovering[n] => (~serving[n] /\ ~promoting[n] /\ localLeaseExpiry[n] = 0)
+    /\ \A n \in Nodes : appliedExpanding[n] \subseteq Nodes
 
 -----------------------------------------------------------------------------
 \* Liveness properties

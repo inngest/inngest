@@ -294,10 +294,8 @@ func TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch(t *testing.T) {
 	ack, err := cluster.DecodeReplAck(respBytes)
 	require.NoError(t, err)
 	require.False(t, ack.OK)
-	require.True(t, ack.NeedCatchup)
 	require.False(t, primary.replica.IsOpen())
-	require.Equal(t, cluster.ModeDeposed, primary.replica.Mode())
-	require.True(t, primary.eng.IsFenced())
+	require.Equal(t, cluster.ModeFollower, primary.replica.Mode())
 
 	// OnReportAck must NOT reopen a deposed primary.
 	primary.replica.OnReportAck(clk.MonoNow(), cluster.DefaultLeaseTTL, clk.NowMS())
@@ -376,10 +374,10 @@ func TestControllerDefaultWiringAndLeaseDrainProtection(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = n1.Close() }()
 
-	// Node.ControllerConfig must automatically populate Clock, TransferPrepareFunc, and PrimaryShrinkFunc.
+	// Node.ControllerConfig must automatically populate Clock, TransferPrimaryFunc, and PrimaryShrinkFunc.
 	wired := n1.ControllerConfig(cluster.ControllerConfig{})
 	require.NotNil(t, wired.Clock)
-	require.NotNil(t, wired.TransferPrepareFunc)
+	require.NotNil(t, wired.TransferPrimaryFunc)
 	require.NotNil(t, wired.PrimaryShrinkFunc)
 
 	_, err = coord.Propose(ctx, cluster.Command{
@@ -554,7 +552,7 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 
 	// Shrink f2 out of InSync (leaving only f1). Dropping to RF=1 by shrinking
 	// f1 requires primary WAL flush durable >= committedLSN.
-	rep.UpdateMembers(2, 1, []string{"p", "f1", "f2"}, []string{"p", "f1"})
+	rep.UpdateMembers(2, 1, []string{"p", "f1", "f2"}, []string{"p", "f1"}, nil)
 	primaryDur.Store(0)
 	require.False(t, rep.CanShrinkPeer("f1"), "dropping to RF=1 must fail if primary WAL is not durable up to committedLSN")
 	require.True(t, flushedWAL.Load())
@@ -1209,19 +1207,7 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 		}
 
 		// Planned leadership transfer oldP -> newP keeping both in InSync.
-		prepRes, err := gc.nodes[oldP].Replica(sid).PrepareTransfer(ctx, sr0.Term)
-		require.NoError(t, err)
-		_, err = gc.coord.Propose(ctx, cluster.Command{
-			Type:            cluster.CmdTransferPrimary,
-			ShardID:         sid,
-			ExpectedEpoch:   sr0.Epoch,
-			ExpectedTerm:    prepRes.Term,
-			ProposerNodeID:  oldP,
-			ProposerBootID:  prepRes.BootID,
-			FromNode:        oldP,
-			ToNode:          newP,
-			CandidateBootID: gc.coord.Table().Nodes[newP].BootID,
-		})
+		err := gc.nodes[oldP].Replica(sid).ExecuteTransferPrimary(ctx, newP, sr0.Term)
 		require.NoError(t, err)
 
 		// Wait until newP confirms Term 2 barrier (MinCommittedTerm == 2).
@@ -1921,7 +1907,6 @@ func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 	ack, decErr := cluster.DecodeReplAck(respBytes)
 	require.NoError(t, decErr)
 	require.False(t, ack.OK)
-	require.True(t, ack.NeedCatchup)
 
 	// Promotion context MUST have been cancelled before HandleRPC returned.
 	select {
@@ -1932,8 +1917,7 @@ func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 
 	require.Error(t, <-applyDone)
 	require.False(t, rep.IsOpen(), "deposed replica must never open after higher-term batch")
-	require.True(t, eng.IsFenced(), "backing engine must remain fenced after higher-term batch")
-	require.Equal(t, cluster.ModeDeposed, rep.Mode())
+	require.Equal(t, cluster.ModeFollower, rep.Mode())
 }
 
 // TestWaitCommittedFailsClosedWithoutReplicator verifies that WaitCommitted

@@ -505,34 +505,15 @@ func TestReplicaPlannedTransferPrimaryZeroRFDip(t *testing.T) {
 		t.Fatalf("SaveStep id1: %v", err)
 	}
 
-	// Step 1 of planned TransferPrimary: self-fence node-1 and flush all peers.
-	prepRes, err := n1.replica.PrepareTransfer(ctx, 1)
-	if err != nil {
-		t.Fatalf("PrepareTransfer: %v", err)
+	// Primary-owned TransferPrimary: self-fence node-1, flush peers, and
+	// propose CmdTransferPrimary -> zero RF dip (len(InSync) remains 2).
+	if err := n1.replica.ExecuteTransferPrimary(ctx, "node-2", 1); err != nil {
+		t.Fatalf("ExecuteTransferPrimary: %v", err)
 	}
 	if n1.replica.IsOpen() || n1.replica.Mode() != cluster.ModeFollower {
-		t.Fatalf("after PrepareTransfer: open=%v mode=%v, want false/follower", n1.replica.IsOpen(), n1.replica.Mode())
+		t.Fatalf("after ExecuteTransferPrimary: open=%v mode=%v, want false/follower", n1.replica.IsOpen(), n1.replica.Mode())
 	}
-	if _, n2LSN, _, _ := n2.eng.WALState(); n2LSN != prepRes.CommittedLSN {
-		t.Fatalf("n2 LSN after PrepareTransfer = %d, want %d", n2LSN, prepRes.CommittedLSN)
-	}
-
-	// Step 2: Propose CmdTransferPrimary -> zero RF dip (len(InSync) remains 2).
-	curShard, _ := coord.Table().Shard(1)
-	tbl2, err := coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdTransferPrimary,
-		ShardID:         1,
-		ExpectedEpoch:   curShard.Epoch,
-		ExpectedTerm:    prepRes.Term,
-		ProposerNodeID:  "node-1",
-		ProposerBootID:  prepRes.BootID,
-		FromNode:        "node-1",
-		ToNode:          "node-2",
-		CandidateBootID: coord.Table().Nodes["node-2"].BootID,
-	})
-	if err != nil {
-		t.Fatalf("CmdTransferPrimary: %v", err)
-	}
+	tbl2 := coord.Table()
 	row2, _ := tbl2.Shard(1)
 	if len(row2.InSync) != 2 || row2.Primary != "node-2" || row2.Term != 2 {
 		t.Fatalf("unexpected shard after transfer: %+v", row2)
@@ -642,19 +623,19 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 			t.Fatalf("in-flight uncommitted Create err = %v, want ErrNotPrimary", err)
 		}
 
-		// Recover node-1: RebuildFromWAL drops uncommittedID cleanly!
+		// Pure PacificA deposition: node-1 steps down directly to ModeFollower
+		// without local rollback; committed run remains visible while the
+		// uncommitted run stays hidden until node-2 truncates it in-band.
 		if err := n1.replica.RecoverFromDeposition(ctx, "", nil); err != nil {
 			t.Fatalf("RecoverFromDeposition: %v", err)
 		}
-		if exists, _ := n1.eng.Exists(ctx, uncommittedID); exists {
-			t.Fatal("uncommitted run must be discarded after RebuildFromWAL")
-		}
 		if exists, _ := n1.eng.Exists(ctx, committedID); !exists {
-			t.Fatal("committed run must remain present after RebuildFromWAL")
+			t.Fatal("committed run must remain present after deposition")
 		}
 
 		// Heal partition, promote node-2 as term 2 primary (waiting out its local
-		// LeaseTTL + MaxDrift window), and verify node-1 seamlessly follows!
+		// LeaseTTL + MaxDrift window), and verify node-2 truncates uncommittedID
+		// in-band and node-1 seamlessly follows!
 		mt.Heal(n1.addr, n2.addr)
 		if err := n2.replica.ApplyTable(ctx, tbl2); err != nil {
 			t.Fatalf("n2 ApplyTable tbl2: %v", err)
@@ -671,6 +652,9 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 		waitUntil(t, 2*time.Second, "n1 applies postID", func() bool {
 			return n1.eng.AppliedLSN() >= n2.eng.CommittedLSN()
 		})
+		if exists, err := n1.eng.Exists(ctx, uncommittedID); err != nil || exists {
+			t.Fatalf("uncommitted run must be discarded by in-band truncation: exists=%v err=%v", exists, err)
+		}
 		if exists, _ := n1.eng.Exists(ctx, postID); !exists {
 			t.Fatal("recovered node-1 must replicate post-deposition writes from node-2")
 		}
@@ -832,8 +816,21 @@ func TestReplicaRF1DurableShrinkAndExpand(t *testing.T) {
 		t.Fatalf("RF=1 write not immediately durable: durable=%d staged=%d", durLSN, stagedLSN)
 	}
 
-	// Expand node-2 back into InSync.
+	// Expand node-2 back into InSync via BeginExpand -> ExpandInSync.
 	curRow2, _ := coord.Table().Shard(1)
+	if _, err := coord.Propose(ctx, cluster.Command{
+		Type:            cluster.CmdBeginExpand,
+		ShardID:         1,
+		ExpectedEpoch:   curRow2.Epoch,
+		ExpectedTerm:    curRow2.Term,
+		ProposerNodeID:  curRow2.Primary,
+		ProposerBootID:  curRow2.PrimaryBootID,
+		CandidateBootID: coord.Table().Nodes["node-2"].BootID,
+		NodeID:          "node-2",
+	}); err != nil {
+		t.Fatalf("CmdBeginExpand: %v", err)
+	}
+	curRow2, _ = coord.Table().Shard(1)
 	tblRF2, err := coord.Propose(ctx, cluster.Command{
 		Type:            cluster.CmdExpandInSync,
 		ShardID:         1,
@@ -1039,6 +1036,19 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 				missing = row.Replicas[1]
 			}
 			if _, err := coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdBeginExpand,
+				ShardID:         sid,
+				ExpectedEpoch:   row.Epoch,
+				ExpectedTerm:    row.Term,
+				ProposerNodeID:  row.Primary,
+				ProposerBootID:  row.PrimaryBootID,
+				CandidateBootID: coord.Table().Nodes[missing].BootID,
+				NodeID:          missing,
+			}); err != nil {
+				t.Fatalf("begin expand RF=2 shard %d: %v", sid, err)
+			}
+			row, _ = coord.Table().Shard(sid)
+			if _, err := coord.Propose(ctx, cluster.Command{
 				Type:            cluster.CmdExpandInSync,
 				ShardID:         sid,
 				ExpectedEpoch:   row.Epoch,
@@ -1115,24 +1125,10 @@ func TestReplicaPromotionReemitsRecentDeletedTombstones(t *testing.T) {
 
 	// Promote node-2 via planned transfer -> must re-emit the recently deleted run's idempotency tombstone.
 	curRow, _ := coord.Table().Shard(1)
-	prepRes, err := n1.replica.PrepareTransfer(ctx, curRow.Term)
-	if err != nil {
-		t.Fatalf("PrepareTransfer: %v", err)
+	if err := n1.replica.ExecuteTransferPrimary(ctx, "node-2", curRow.Term); err != nil {
+		t.Fatalf("ExecuteTransferPrimary: %v", err)
 	}
-	tbl2, err := coord.Propose(ctx, cluster.Command{
-		Type:            cluster.CmdTransferPrimary,
-		ShardID:         1,
-		ExpectedEpoch:   curRow.Epoch,
-		ExpectedTerm:    prepRes.Term,
-		ProposerNodeID:  "node-1",
-		ProposerBootID:  prepRes.BootID,
-		FromNode:        "node-1",
-		ToNode:          "node-2",
-		CandidateBootID: coord.Table().Nodes["node-2"].BootID,
-	})
-	if err != nil {
-		t.Fatalf("CmdTransferPrimary: %v", err)
-	}
+	tbl2 := coord.Table()
 	if err := n1.replica.ApplyTable(ctx, tbl2); err != nil {
 		t.Fatalf("n1 ApplyTable: %v", err)
 	}
