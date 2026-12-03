@@ -122,13 +122,31 @@ func (c *Client) Table() *Table {
 // and updates the client's atomic table cache.
 func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
 	if c.coord != nil {
-		tbl := c.coord.Table()
+		var (
+			tbl        *Table
+			refreshErr error
+		)
+		if refresher, ok := c.coord.(interface {
+			RefreshTable(context.Context) (*Table, error)
+		}); ok {
+			tbl, refreshErr = refresher.RefreshTable(ctx)
+		}
 		if addr := c.coord.LeaderAddr(); addr != "" {
 			c.setLeaderAddr(addr)
 		}
-		if tbl != nil {
+		if refreshErr == nil && tbl != nil {
 			c.storeTableIfNewer(tbl)
-			return tbl, nil
+			return c.table.Load(), nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cached := c.coord.Table(); cached != nil && (refreshErr == nil || cached.Version > 0 || len(cached.Shards) > 0) {
+			c.storeTableIfNewer(cached)
+			return c.table.Load(), nil
+		}
+		if refreshErr != nil {
+			return nil, refreshErr
 		}
 		return nil, errors.New("cluster: coordinator returned nil table")
 	}
@@ -276,9 +294,10 @@ func (c *Client) callNode(
 		return c.transport.CallBulk(ctx, addr, msgID, payload)
 	}
 	respID, respBytes, err := c.transport.Call(ctx, addr, msgID, payload)
-	if err != nil && errors.Is(err, tcp.ErrFrameTooLarge) && idempotent {
-		// Retry once on the bulk lane for idempotent calls when a control-lane
-		// response exceeds MaxSmallFrameBytes (for example oversized metadata).
+	if err != nil && errors.Is(err, tcp.ErrFrameTooLarge) && (idempotent || (msgID == MsgCreateRun && len(payload) <= MaxSmallFrameBytes)) {
+		// Retry once on the bulk lane when a control-lane response exceeds
+		// MaxSmallFrameBytes (for example oversized metadata or an existing
+		// run returned on a Create collision).
 		return c.transport.CallBulk(ctx, addr, msgID, payload)
 	}
 	return respID, respBytes, err
@@ -441,10 +460,11 @@ func (c *Client) routeAndCallWithPolicy(
 
 		lastAddr = targetAddr
 		callBulk := forceBulk
-		if !callBulk && msgID == MsgCreateRun && len(payload) > MaxSmallFrameBytes-32*1024 {
-			// CreateRunResp echoes the created state with initialized metadata;
-			// route requests near MaxSmallFrameBytes over the bulk lane so the
-			// response never overflows the control lane post-commit.
+		if !callBulk && msgID == MsgCreateRun && len(payload) > MaxSmallFrameBytes/2 {
+			// CreateRunResp echoes the created state with initialized metadata
+			// and stack entries; route requests above half MaxSmallFrameBytes
+			// over the bulk lane so the response never overflows the control
+			// lane post-commit.
 			callBulk = true
 		}
 		respID, respBytes, rpcErr := c.callNode(ctx, targetAddr, msgID, payload, callBulk, idempotent)
@@ -548,6 +568,7 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 		return statev2.State{}, err
 	}
 
+	forceBulk := false
 	idemKey := cs.Metadata.Config.Idempotency
 	if idemKey != "" && len(tbl.IdemShardIDs) > 0 {
 		acctStr := cs.Metadata.ID.Tenant.AccountID.String()
@@ -589,8 +610,10 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 			// Switch target RunID to the previously claimed RunID and proceed to
 			// RunShard Create so phantom claims are recovered and live/deleted
 			// runs return their authoritative ErrIdentifierExists or
-			// ErrIdentifierTombstone response.
+			// ErrIdentifierTombstone response. Use the bulk lane because the
+			// existing run's metadata may exceed MaxSmallFrameBytes.
 			cs.Metadata.ID.RunID = claimResp.RunID
+			forceBulk = true
 		case IdemClaimCreated:
 			// Claim acquired for cs.Metadata.ID.RunID; proceed to RunShard Create.
 		}
@@ -608,7 +631,7 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 				State:       cs,
 			})
 		},
-		false,
+		forceBulk,
 		false,
 		func(b []byte) (error, error) {
 			var decErr error

@@ -721,7 +721,9 @@ func (st *idemStripe) allocSlotLocked(nowMS int64) (uint32, bool) {
 	// Both bump and free list are exhausted: sweep ALL expired entries at the
 	// FIFO head (uncapped) to reclaim every genuinely expired slot before
 	// rejecting. NEVER evict an unexpired entry.
-	st.sweepAllExpiredLocked(nowMS)
+	if nowMS > 0 {
+		st.sweepAllExpiredLocked(nowMS)
+	}
 	if st.freeHead != NilSlot {
 		slot := st.freeHead
 		st.freeHead = st.slots[slot].nextBucket
@@ -1074,10 +1076,12 @@ func (s *idemStore) seedClaim(accountID uuid.UUID, key string, runID ulid.ULID, 
 
 // restoreKeyWithLSN restores an idempotency entry (explicit, implicit, or
 // deleted-run) with an exact original expiresAtMS during cold/WAL recovery.
-// Entries already expired at currentNowMS are skipped. Existing tombstones for
+// When recordNowMS > 0 (from the WAL record timestamp, never the local clock),
+// entries already expired at recordNowMS may be swept/replaced; when
+// recordNowMS == 0, no expiry sweeping is performed. Existing tombstones for
 // the same runID are never downgraded to live entries.
-func (s *idemStore) restoreKeyWithLSN(ik idemKey, runID ulid.ULID, isTombstone bool, expiresAtMS int64, walLSN uint64, currentNowMS int64) error {
-	if s.closed.Load() || currentNowMS >= expiresAtMS {
+func (s *idemStore) restoreKeyWithLSN(ik idemKey, runID ulid.ULID, isTombstone bool, expiresAtMS int64, walLSN uint64, recordNowMS int64) error {
+	if s.closed.Load() || expiresAtMS <= 0 {
 		return nil
 	}
 	st := s.stripeForKey(ik)
@@ -1086,11 +1090,13 @@ func (s *idemStore) restoreKeyWithLSN(ik idemKey, runID ulid.ULID, isTombstone b
 	if s.closed.Load() || len(st.slots) == 0 {
 		return ErrArenaClosed
 	}
-	st.sweepExpiredLocked(currentNowMS, auxMaxSweepPop)
+	if recordNowMS > 0 {
+		st.sweepExpiredLocked(recordNowMS, auxMaxSweepPop)
+	}
 	if existingSlot := st.findSlotLocked(ik); existingSlot != NilSlot {
 		ent := &st.slots[existingSlot]
-		if currentNowMS < ent.expiresAtMS {
-			if ent.runID == runID {
+		if ent.runID == runID {
+			if recordNowMS == 0 || recordNowMS < ent.expiresAtMS {
 				// a key that is already a tombstone keeps the walLSN of its older
 				// record.  a restart replays records above the commit point, and
 				// a truncate can still remove them.
@@ -1119,12 +1125,15 @@ func (s *idemStore) restoreKeyWithLSN(ik idemKey, runID ulid.ULID, isTombstone b
 				}
 				return nil
 			}
-			// Do not overwrite another unexpired run's active key.
+			st.freeSlotLocked(existingSlot)
+		} else if (recordNowMS > 0 && recordNowMS >= ent.expiresAtMS) || (recordNowMS == 0 && expiresAtMS > ent.expiresAtMS) {
+			st.freeSlotLocked(existingSlot)
+		} else {
+			// Do not overwrite another unexpired/newer run's active key.
 			return nil
 		}
-		st.freeSlotLocked(existingSlot)
 	}
-	slot, ok := st.allocSlotLocked(currentNowMS)
+	slot, ok := st.allocSlotLocked(recordNowMS)
 	if !ok {
 		return ErrIdemFull
 	}
@@ -1687,7 +1696,9 @@ func (st *claimStripe) allocSlotLocked(nowMS int64) (uint32, bool) {
 	// Both bump and free list are exhausted: sweep ALL expired claims at the
 	// FIFO head (uncapped) to reclaim every genuinely expired slot before
 	// rejecting. NEVER evict an unexpired claim.
-	st.sweepAllExpiredLocked(nowMS)
+	if nowMS > 0 {
+		st.sweepAllExpiredLocked(nowMS)
+	}
 	if st.freeHead != NilSlot {
 		slot := st.freeHead
 		st.freeHead = st.slots[slot].nextBucket
@@ -1883,9 +1894,9 @@ func (s *claimStore) tryClaimWithHooks(
 	return s.newClaimHandleWithHook(st, ck, token, beforeRelease), nil
 }
 
-// hasDifferentLiveToken reports whether ck currently holds an unexpired active
-// hot claim with a token different from token.
-func (s *claimStore) hasDifferentLiveToken(ck claimKey, token uint64, currentNowMS int64) bool {
+// hasDifferentLiveToken reports whether ck currently holds an active
+// hot claim with a token different from token without consulting the local clock.
+func (s *claimStore) hasDifferentLiveToken(ck claimKey, token uint64) bool {
 	if s.closed.Load() {
 		return false
 	}
@@ -1895,27 +1906,26 @@ func (s *claimStore) hasDifferentLiveToken(ck claimKey, token uint64, currentNow
 	if s.closed.Load() || len(st.slots) == 0 {
 		return false
 	}
-	st.sweepExpiredLocked(currentNowMS, auxMaxSweepPop)
 	slot := st.findSlotLocked(ck)
 	if slot == NilSlot {
 		return false
 	}
 	ent := &st.slots[slot]
-	return ent.occupied && !ent.released && currentNowMS < ent.expiresAtMS && ent.token != token
+	return ent.occupied && !ent.released && ent.token != token
 }
 
 // replayClaim installs a persisted finalization claim during WAL replay,
-// maintaining ascending expiresAtMS FIFO order.  existing WAL files can have a
-// second record for the same token, which renews the claim.  while that record
-// is above commitLSN the claim keeps its older walLSN, which a truncate of the
-// record needs.
-func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64, commitLSN uint64, currentNowMS int64) error {
+// maintaining ascending expiresAtMS FIFO order without reading the local clock.
+// Existing WAL files can have a second record for the same token, which renews
+// the claim. While that record is above commitLSN the claim keeps its older
+// walLSN, which a truncate of the record needs.
+func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64, commitLSN uint64) error {
 	if s.closed.Load() {
 		return ErrArenaClosed
 	}
 	// Advance nextToken past replayed tokens so post-recovery claims never collide.
 	s.advanceNextToken(token)
-	if currentNowMS >= expiresAtMS {
+	if expiresAtMS <= 0 {
 		return nil
 	}
 	st := s.stripeFor(ck)
@@ -1924,7 +1934,6 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 	if s.closed.Load() || len(st.slots) == 0 {
 		return ErrArenaClosed
 	}
-	st.sweepExpiredLocked(currentNowMS, auxMaxSweepPop)
 	if existingSlot := st.findSlotLocked(ck); existingSlot != NilSlot {
 		st.fifoUnlinkLocked(existingSlot)
 		ent := &st.slots[existingSlot]
@@ -1942,7 +1951,7 @@ func (s *claimStore) replayClaim(ck claimKey, token uint64, expiresAtMS int64, w
 		st.fifoInsertByExpiryLocked(existingSlot)
 		return nil
 	}
-	slot, ok := st.allocSlotLocked(currentNowMS)
+	slot, ok := st.allocSlotLocked(0)
 	if !ok {
 		return ErrClaimFull
 	}

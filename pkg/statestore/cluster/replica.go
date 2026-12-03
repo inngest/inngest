@@ -552,6 +552,14 @@ type Replica struct {
 	bgMu     sync.Mutex
 	bgClosed bool
 	bgWG     sync.WaitGroup
+
+	slowShrinkMu       sync.Mutex
+	slowShrinkInFlight map[slowShrinkKey]struct{}
+}
+
+type slowShrinkKey struct {
+	peerID string
+	hard   bool
 }
 
 // NewReplica constructs a Replica around either cfg.Engine (ShardKindRun) or
@@ -997,7 +1005,13 @@ func (r *Replica) CurrentTerm() uint64 {
 // IsOpen reports whether the primary replica is currently open for reads and
 // writes.
 func (r *Replica) IsOpen() bool {
-	return r.open.Load()
+	if !r.open.Load() {
+		return false
+	}
+	if r.cfg.Coordinator != nil && !r.lease.Valid(r.cfg.Clock.MonoNow()) {
+		return false
+	}
+	return true
 }
 
 // HasPlannedTransfer reports whether this replica has voluntarily relinquished
@@ -1368,8 +1382,9 @@ func (r *Replica) checkPrimary(op string) error {
 		tableVer = ps.tableVersion
 	}
 
+	// Read-only check: never mutate r.open from a snapshot that a concurrent
+	// promotion or lease renewal on the event loop may have already superseded.
 	if mode != ModePrimary {
-		r.open.Store(false)
 		return &NotPrimaryError{
 			ShardID:      r.shardID,
 			PrimaryNode:  primaryNode,
@@ -1381,7 +1396,6 @@ func (r *Replica) checkPrimary(op string) error {
 		}
 	}
 	if !r.lease.Valid(r.cfg.Clock.MonoNow()) {
-		r.open.Store(false)
 		return &NotPrimaryError{
 			ShardID:      r.shardID,
 			PrimaryNode:  primaryNode,
@@ -2773,6 +2787,14 @@ func (r *Replica) runTransferTask(
 	}
 	defer releaseTransferTask()
 
+	replied := false
+	replyCaller := func(err error) {
+		if !replied {
+			replied = true
+			replyCh <- err
+		}
+	}
+
 	taskCtx := opCtx
 	var cancelTask context.CancelFunc
 	var stopLink func() bool
@@ -2820,8 +2842,24 @@ func (r *Replica) runTransferTask(
 	r.transferFencing.Store(true)
 	_, fencedLSN, _, err := r.store.Fence()
 	if err != nil {
-		taskReleased = true
-		r.postEvent(evTransferPreFenceAbort{opID: opID, term: curTerm, err: err, replyCh: replyCh})
+		if !r.store.IsFenced() {
+			taskReleased = true
+			r.postEvent(evTransferPreFenceAbort{opID: opID, term: curTerm, err: err, replyCh: replyCh})
+			return
+		}
+		committedLSN := fencedLSN
+		if rep != nil {
+			committedLSN = rep.CommittedLSN()
+		}
+		// Fence marks the store fenced before flushing the WAL; route a flush
+		// failure through the fenced abort/restore path so the primary never
+		// remains stuck in ModePrimary with a fenced store.
+		if r.enterFencedTransferFollower(opID, curTerm, committedLSN) &&
+			r.restoreAfterTransferAbort(opID, opCtx, curTerm, 0, err, func() { replyCaller(err) }) {
+			taskReleased = true
+		}
+		releaseTransferTask()
+		replyCaller(err)
 		return
 	}
 
@@ -2833,11 +2871,11 @@ func (r *Replica) runTransferTask(
 				// the store is fenced.  revoke the lease and step down, then
 				// restore only if the table confirms this primary.
 				if r.enterFencedTransferFollower(opID, curTerm, committedLSN) &&
-					r.restoreAfterTransferAbort(opID, opCtx, curTerm, flushErr) {
+					r.restoreAfterTransferAbort(opID, opCtx, curTerm, 0, flushErr, func() { replyCaller(flushErr) }) {
 					taskReleased = true
 				}
 				releaseTransferTask()
-				replyCh <- flushErr
+				replyCaller(flushErr)
 				return
 			}
 		} else if flushedLSN > committedLSN {
@@ -2857,7 +2895,10 @@ func (r *Replica) runTransferTask(
 	// CmdTransferPrimary directly from this primary with up to 3
 	// ErrEpochMismatch retries while toNodeID remains in InSync.
 	sim.BuggifyYield("replica.transfer.before_propose")
-	var lastErr error
+	var (
+		lastErr          error
+		maxTransferEpoch uint64
+	)
 	for attempt := range 4 {
 		if err := taskCtx.Err(); err != nil {
 			lastErr = err
@@ -2897,6 +2938,9 @@ func (r *Replica) runTransferTask(
 			break
 		}
 
+		if sr.Epoch > maxTransferEpoch {
+			maxTransferEpoch = sr.Epoch
+		}
 		nextTbl, propErr := r.propose(taskCtx, Command{
 			Type:            CmdTransferPrimary,
 			ShardID:         r.shardID,
@@ -2938,19 +2982,28 @@ func (r *Replica) runTransferTask(
 	// the transfer did not commit, or its outcome is not known.  a rejection,
 	// an ambiguous error and a cancelled caller all go to the table, which
 	// decides if this node restores itself.
-	if r.restoreAfterTransferAbort(opID, opCtx, curTerm, lastErr) {
+	if r.restoreAfterTransferAbort(opID, opCtx, curTerm, maxTransferEpoch, lastErr, func() { replyCaller(lastErr) }) {
 		taskReleased = true
 	}
 	releaseTransferTask()
-	replyCh <- lastErr
+	replyCaller(lastErr)
 }
 
 // restoreAfterTransferAbort restores this node as primary at curTerm after a
 // fenced transfer that did not commit.  it restores only after the table
 // accepts confirmTransferAbort.  it returns true when it ran the restore
-// promotion, which then owns the task slot.
-func (r *Replica) restoreAfterTransferAbort(opID uint64, opCtx context.Context, curTerm uint64, cause error) bool {
-	tbl, confirmed := r.confirmTransferAbort(opCtx, curTerm)
+// promotion, which then owns the task slot.  when confirmTransferAbort needs to
+// enter retry backoff after a transient error, onRetryWait unblocks the RPC
+// caller while this task keeps retrying in the background until confirmed,
+// deposed, stopped, or LeaseTTL elapses.
+func (r *Replica) restoreAfterTransferAbort(opID uint64, opCtx context.Context, curTerm, maxTransferEpoch uint64, cause error, onRetryWait func()) bool {
+	timeout := DefaultLeaseTTL
+	if curTbl := r.currentTableForPropose(); curTbl != nil && curTbl.LeaseTTL() > 0 {
+		timeout = curTbl.LeaseTTL()
+	}
+	confirmCtx, cancelConfirm := withClockTimeout(opCtx, r.cfg.Clock, timeout)
+	defer cancelConfirm()
+	tbl, confirmed := r.confirmTransferAbort(confirmCtx, curTerm, maxTransferEpoch, onRetryWait)
 	if !confirmed {
 		return false
 	}
@@ -2979,26 +3032,113 @@ func (r *Replica) restoreAfterTransferAbort(opID uint64, opCtx context.Context, 
 	return true
 }
 
+func isDefinitiveTransferAbortErr(err error) bool {
+	return errors.Is(err, ErrTermStale) ||
+		errors.Is(err, ErrNotPrimary) ||
+		errors.Is(err, ErrInvalidCommand) ||
+		errors.Is(err, ErrShardNotFound) ||
+		errors.Is(err, ErrNodeNotFound) ||
+		errors.Is(err, ErrReplicaClosed)
+}
+
+func (r *Replica) isTransferAbortDeposed(tbl *Table, curTerm uint64) (ShardRow, bool) {
+	sr, ok := tbl.Shard(r.shardID)
+	if !ok || sr.Primary != r.nodeID || sr.Term != curTerm {
+		return ShardRow{}, true
+	}
+	if sr.PrimaryBootID != "" && r.cfg.BootID != "" && sr.PrimaryBootID != r.cfg.BootID {
+		return ShardRow{}, true
+	}
+	if len(tbl.Nodes) > 0 {
+		n, nodeOK := tbl.Node(r.nodeID)
+		if !nodeOK || n.Removed || (n.BootID != "" && r.cfg.BootID != "" && n.BootID != r.cfg.BootID) {
+			return ShardRow{}, true
+		}
+	}
+	return sr, false
+}
+
+func (r *Replica) refreshTableForConfirmAbort(ctx context.Context, cur *Table, allowRemote bool) *Table {
+	best := cur
+	adopt := func(cand *Table) {
+		if cand != nil && (best == nil || cand.Version > best.Version) {
+			best = cand
+		}
+	}
+	adopt(r.currentTableForPropose())
+	if ps := r.primarySnap.Load(); ps != nil {
+		adopt(ps.table)
+	}
+	if allowRemote && r.cfg.Coordinator != nil {
+		if refresher, ok := r.cfg.Coordinator.(interface {
+			RefreshTable(context.Context) (*Table, error)
+		}); ok {
+			refCtx, cancel := withClockTimeout(ctx, r.cfg.Clock, 500*time.Millisecond)
+			refreshed, err := refresher.RefreshTable(refCtx)
+			cancel()
+			if err == nil {
+				adopt(refreshed)
+			}
+		}
+	}
+	return best
+}
+
 // confirmTransferAbort proposes CmdConfirmTermBarrier at curTerm, which applies
 // only while the shard row names this node as primary at curTerm and which
-// increments the shard epoch.  a delayed or resent CmdTransferPrimary with an
-// older epoch then can not apply.  it returns false when the row names another
-// primary or term, or when the result is not known, and the store then stays
-// fenced until a table with a new term arrives.
-func (r *Replica) confirmTransferAbort(ctx context.Context, curTerm uint64) (*Table, bool) {
+// increments the shard epoch so any delayed or resent CmdTransferPrimary with
+// an older epoch cannot apply. Transient or ambiguous errors are retried with
+// bounded clock backoff until confirmed, deposed by the table, or ctx ends.
+// If the first attempt cannot complete immediately and enters retry wait,
+// onRetryWait is invoked once so the RPC caller can return while the transfer
+// task continues retrying in the background.
+func (r *Replica) confirmTransferAbort(ctx context.Context, curTerm, maxTransferEpoch uint64, onRetryWait func()) (*Table, bool) {
 	if r.cfg.ProposeFunc == nil && r.cfg.Coordinator == nil {
 		return nil, false
 	}
-	tbl := r.currentTableForPropose()
-	for tbl != nil && ctx.Err() == nil {
-		sr, ok := tbl.Shard(r.shardID)
-		if !ok || sr.Primary != r.nodeID || sr.Term != curTerm {
+	notifyRetryWait := func() {
+		if onRetryWait != nil {
+			onRetryWait()
+			onRetryWait = nil
+		}
+	}
+	tbl := r.refreshTableForConfirmAbort(ctx, nil, false)
+	backoff := 50 * time.Millisecond
+	const maxBackoff = 500 * time.Millisecond
+	var (
+		proposedConfirm      bool
+		proposedConfirmEpoch uint64
+	)
+	for ctx.Err() == nil {
+		if tbl == nil {
+			tbl = r.refreshTableForConfirmAbort(ctx, nil, true)
+			if tbl == nil {
+				notifyRetryWait()
+				if sleepClock(ctx, r.cfg.Clock, backoff) != nil {
+					return nil, false
+				}
+				backoff = min(backoff*2, maxBackoff)
+				continue
+			}
+		}
+		sr, deposed := r.isTransferAbortDeposed(tbl, curTerm)
+		if deposed {
 			return nil, false
 		}
+		if proposedConfirm && sr.Epoch > proposedConfirmEpoch && sr.Epoch > maxTransferEpoch && sr.MinCommittedTerm >= curTerm {
+			return tbl, true
+		}
+
+		attemptEpoch := sr.Epoch
+		proposedConfirm = true
+		if attemptEpoch > proposedConfirmEpoch {
+			proposedConfirmEpoch = attemptEpoch
+		}
+
 		next, err := r.propose(ctx, Command{
 			Type:           CmdConfirmTermBarrier,
 			ShardID:        r.shardID,
-			ExpectedEpoch:  sr.Epoch,
+			ExpectedEpoch:  attemptEpoch,
 			ExpectedTerm:   curTerm,
 			NodeID:         r.nodeID,
 			ProposerNodeID: r.nodeID,
@@ -3008,14 +3148,54 @@ func (r *Replica) confirmTransferAbort(ctx context.Context, curTerm uint64) (*Ta
 		if err == nil {
 			return next, true
 		}
-		if !errors.Is(err, ErrEpochMismatch) || r.cfg.Coordinator == nil {
+		if isDefinitiveTransferAbortErr(err) || ctx.Err() != nil {
 			return nil, false
 		}
-		// the cached table can be older than the table that rejected the
-		// command.  read the shard row again from a newer table version.
-		watchCtx, cancel := withClockTimeout(ctx, r.cfg.Clock, tbl.LeaseTTL())
-		tbl, _ = r.cfg.Coordinator.Watch(watchCtx, tbl.Version)
-		cancel()
+
+		prevVer := tbl.Version
+		tbl = r.refreshTableForConfirmAbort(ctx, tbl, true)
+		if tbl != nil {
+			sr2, deposed2 := r.isTransferAbortDeposed(tbl, curTerm)
+			if deposed2 {
+				return nil, false
+			}
+			if sr2.Epoch > proposedConfirmEpoch && sr2.Epoch > maxTransferEpoch && sr2.MinCommittedTerm >= curTerm {
+				return tbl, true
+			}
+			if errors.Is(err, ErrEpochMismatch) && sr2.Epoch > attemptEpoch {
+				continue
+			}
+		}
+
+		notifyRetryWait()
+		waitedBackoff := false
+		if r.cfg.Coordinator != nil && tbl != nil {
+			watchCtx, cancel := withClockTimeout(ctx, r.cfg.Clock, backoff)
+			watched, werr := r.cfg.Coordinator.Watch(watchCtx, prevVer)
+			timedOut := watchCtx.Err() != nil && ctx.Err() == nil
+			cancel()
+			if werr == nil && watched != nil && watched.Version > tbl.Version {
+				tbl = watched
+				sr3, deposed3 := r.isTransferAbortDeposed(tbl, curTerm)
+				if deposed3 {
+					return nil, false
+				}
+				if sr3.Epoch > proposedConfirmEpoch && sr3.Epoch > maxTransferEpoch && sr3.MinCommittedTerm >= curTerm {
+					return tbl, true
+				}
+				if errors.Is(err, ErrEpochMismatch) && sr3.Epoch > attemptEpoch {
+					continue
+				}
+			}
+			waitedBackoff = timedOut
+		}
+		if !waitedBackoff {
+			if sleepClock(ctx, r.cfg.Clock, backoff) != nil {
+				return nil, false
+			}
+		}
+		backoff = min(backoff*2, maxBackoff)
+		tbl = r.refreshTableForConfirmAbort(ctx, tbl, true)
 	}
 	return nil, false
 }
@@ -3487,11 +3667,37 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 	if r.cfg.ProposeFunc == nil && r.cfg.Coordinator == nil {
 		return
 	}
-	if r.Mode() == ModeStopped || !r.addBG() {
+	localLeaderCtrl := r.cfg.Controller != nil && (r.cfg.Coordinator == nil || r.cfg.Coordinator.IsLeader())
+	if !isHardTimeout && !localLeaderCtrl {
+		return
+	}
+	if r.Mode() == ModeStopped {
+		return
+	}
+	shrinkKey := slowShrinkKey{peerID: peerID, hard: isHardTimeout}
+	r.slowShrinkMu.Lock()
+	if r.slowShrinkInFlight == nil {
+		r.slowShrinkInFlight = make(map[slowShrinkKey]struct{})
+	}
+	if _, active := r.slowShrinkInFlight[shrinkKey]; active {
+		r.slowShrinkMu.Unlock()
+		return
+	}
+	r.slowShrinkInFlight[shrinkKey] = struct{}{}
+	r.slowShrinkMu.Unlock()
+	if !r.addBG() {
+		r.slowShrinkMu.Lock()
+		delete(r.slowShrinkInFlight, shrinkKey)
+		r.slowShrinkMu.Unlock()
 		return
 	}
 	go func() {
 		defer r.bgWG.Done()
+		defer func() {
+			r.slowShrinkMu.Lock()
+			delete(r.slowShrinkInFlight, shrinkKey)
+			r.slowShrinkMu.Unlock()
+		}()
 		ctx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
 		defer cancel()
 		ps := r.primarySnap.Load()
@@ -3886,8 +4092,12 @@ func (r *Replica) BuildReport() ShardReport {
 	var followerP99 map[string]uint64
 	if rep != nil {
 		followerP99 = rep.FollowerAckP99US()
-		if repCommitted := rep.CommittedLSN(); repCommitted > committedLSN {
-			committedLSN = repCommitted
+		// Never advertise a commit point from an unconfirmed promoting
+		// replicator before CmdConfirmTermBarrier commits.
+		if ps != nil && ps.mode == ModePrimary && ps.termBarrierDurable && !ps.promoting {
+			if repCommitted := rep.CommittedLSN(); repCommitted > committedLSN {
+				committedLSN = repCommitted
+			}
 		}
 	}
 
@@ -3908,7 +4118,7 @@ func (r *Replica) BuildReport() ShardReport {
 	base.AppliedLSN = appliedLSN
 	base.CommittedLSN = committedLSN
 	base.PrefixHash = prefixHash
-	base.Open = r.open.Load()
+	base.Open = r.IsOpen()
 	base.NeedsCatchup = needsCatchup
 	base.LocalApplyP99US = localApplyP99US
 	base.DiskReadP99US = diskReadP99US
@@ -4177,6 +4387,9 @@ func (r *Replica) handleCatchupBegin(ev evCatchupBegin) {
 	if r.promoting || r.mode == ModePrimary || r.mode == ModeRecovering || r.followerCatchupDone != nil || r.taskRunning || r.pendingTruncate != nil {
 		ev.replyCh <- catchupBeginReply{err: ErrCatchupAborted}
 		return
+	}
+	if r.opCancel != nil {
+		r.opCancel()
 	}
 	opID := r.nextOpID()
 	r.opCancel = ev.cancel

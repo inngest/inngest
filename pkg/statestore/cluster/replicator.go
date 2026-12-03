@@ -30,9 +30,10 @@ const (
 	defaultLatencyWindowDuration  = 10 * time.Second
 	defaultLatencyWindowMaxSample = 128
 
-	replBatchHeaderBytes  = 72
-	replRecordHeaderBytes = 33
-	maxTruncateAttempts   = 4
+	replBatchHeaderBytes       = 72
+	replRecordHeaderBytes      = 33
+	maxTruncateAttempts        = 4
+	slowFollowerNotifyCooldown = 100 * time.Millisecond
 )
 
 // ReplicatorConfig configures a primary shard Replicator.
@@ -209,6 +210,9 @@ type peerState struct {
 	slowSince              time.Duration
 	hasSlowSince           bool
 	lastNeedCatchupAt      time.Duration
+	hasSlowNotify          bool
+	lastSlowNotifyAt       time.Duration
+	lastSlowNotifyHard     bool
 	lat                    *latencyWindow
 
 	wakeCh        chan struct{}
@@ -1366,8 +1370,8 @@ func (r *Replicator) sendCommitHeartbeat(
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if ((tableExpanding && isTimeout && !idleOnly) || (inQuorum && errs >= 3)) && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		if ((tableExpanding && isTimeout && !idleOnly) || (inQuorum && errs >= 3)) {
+			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true
 	}
@@ -1417,8 +1421,8 @@ func (r *Replicator) sendCommitHeartbeat(
 				r.cfg.OnPeerNeedCatchup(p.peerID, ack)
 			}
 		}
-		if !ack.NeedCatchup && inQuorum && nonCatchupErrs >= 3 && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		if !ack.NeedCatchup && inQuorum && nonCatchupErrs >= 3 {
+			r.notifySlowFollower(p, true, rttUS)
 		}
 		if ack.NeedCatchup {
 			nowMono := r.cfg.Clock.MonoNow()
@@ -1446,8 +1450,8 @@ func (r *Replicator) sendCommitHeartbeat(
 			if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
 				r.cfg.OnPeerNeedCatchup(p.peerID, ack)
 			}
-			if inQuorum && errs >= 3 && r.cfg.OnSlowFollower != nil {
-				r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+			if inQuorum && errs >= 3 {
+				r.notifySlowFollower(p, true, rttUS)
 			}
 		}
 		return false, true
@@ -1468,8 +1472,8 @@ func (r *Replicator) sendCommitHeartbeat(
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if inQuorum && errs >= 3 && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		if inQuorum && errs >= 3 {
+			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true
 	}
@@ -1522,8 +1526,8 @@ func (r *Replicator) sendCommitHeartbeat(
 	}
 	p.mu.Unlock()
 
-	if abortTableExpand && r.cfg.OnSlowFollower != nil {
-		r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+	if abortTableExpand {
+		r.notifySlowFollower(p, true, rttUS)
 	}
 
 	r.mu.Lock()
@@ -1587,8 +1591,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 				NeedCatchup: true,
 			})
 		}
-		if inQuorum && errs >= 3 && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, 0)
+		if inQuorum && errs >= 3 {
+			r.notifySlowFollower(p, true, 0)
 		}
 		return false, true, false
 	}
@@ -1745,8 +1749,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if inQuorum && (isTimeout || errs >= 3) && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		if inQuorum && (isTimeout || errs >= 3) {
+			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true, false
 	}
@@ -1784,8 +1788,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if !ack.NeedCatchup && inQuorum && nonCatchupErrs >= 3 && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		if !ack.NeedCatchup && inQuorum && nonCatchupErrs >= 3 {
+			r.notifySlowFollower(p, true, rttUS)
 		}
 		if ack.NeedCatchup {
 			nowMono := r.cfg.Clock.MonoNow()
@@ -1841,8 +1845,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 			if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
 				r.cfg.OnPeerNeedCatchup(p.peerID, ack)
 			}
-			if inQuorum && errs >= 3 && r.cfg.OnSlowFollower != nil {
-				r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+			if inQuorum && errs >= 3 {
+				r.notifySlowFollower(p, true, rttUS)
 			}
 		}
 		return false, true, false
@@ -1918,8 +1922,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 				AppliedLSN:  ack.AppliedLSN,
 			})
 		}
-		if ack.DurableLSN < firstSentLSN && inQuorum && errs >= 3 && r.cfg.OnSlowFollower != nil {
-			r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+		if ack.DurableLSN < firstSentLSN && inQuorum && errs >= 3 {
+			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true, false
 	}
@@ -1997,8 +2001,8 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	}
 	p.mu.Unlock()
 
-	if abortTableExpand && r.cfg.OnSlowFollower != nil {
-		r.cfg.OnSlowFollower(p.peerID, true, rttUS)
+	if abortTableExpand {
+		r.notifySlowFollower(p, true, rttUS)
 	}
 
 	r.mu.Lock()
@@ -2017,11 +2021,34 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	r.mu.Unlock()
 	r.fireCommitCallbacks(advLSN, advanced, ready)
 
-	if triggerSlowSLA && r.cfg.OnSlowFollower != nil {
-		r.cfg.OnSlowFollower(p.peerID, false, slowP99)
+	if triggerSlowSLA {
+		r.notifySlowFollower(p, false, slowP99)
 	}
 	r.fireExpandCallback(action, p.peerID, expandBootID)
 	return true, false, false
+}
+
+// notifySlowFollower invokes OnSlowFollower at most once per peer per cooldown
+// interval, while permitting immediate escalation from a soft SLA notice to a
+// hard timeout.
+func (r *Replicator) notifySlowFollower(p *peerState, isHardTimeout bool, p99US uint64) {
+	if r.cfg.OnSlowFollower == nil {
+		return
+	}
+	nowMono := r.cfg.Clock.MonoNow()
+	p.mu.Lock()
+	shouldNotify := !p.hasSlowNotify ||
+		nowMono-p.lastSlowNotifyAt >= slowFollowerNotifyCooldown ||
+		(isHardTimeout && !p.lastSlowNotifyHard)
+	if shouldNotify {
+		p.hasSlowNotify = true
+		p.lastSlowNotifyAt = nowMono
+		p.lastSlowNotifyHard = isHardTimeout
+	}
+	p.mu.Unlock()
+	if shouldNotify {
+		r.cfg.OnSlowFollower(p.peerID, isHardTimeout, p99US)
+	}
 }
 
 type expandAction uint8

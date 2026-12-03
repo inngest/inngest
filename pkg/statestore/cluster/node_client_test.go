@@ -1486,3 +1486,199 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 		t.Fatalf("LoadMetadata oversized blob mismatch: ok=%v len=%d", ok, len(gotBlob))
 	}
 }
+
+type mockRefreshingCoord struct {
+	cluster.Coordinator
+	refreshFn func(ctx context.Context) (*cluster.Table, error)
+	tableFn   func() *cluster.Table
+}
+
+func (m *mockRefreshingCoord) RefreshTable(ctx context.Context) (*cluster.Table, error) {
+	return m.refreshFn(ctx)
+}
+
+func (m *mockRefreshingCoord) Table() *cluster.Table {
+	if m.tableFn != nil {
+		return m.tableFn()
+	}
+	return m.Coordinator.Table()
+}
+
+func TestClientRefreshTableUsesRemoteCoordinator(t *testing.T) {
+	ctx := context.Background()
+	tc := newTCPTestCluster(t, 1, 0)
+
+	// Construct a fresh RemoteCoordinator (starts with empty Version 0 table)
+	// and pass it to a standalone Client without calling rc.RefreshTable first.
+	n1Row, ok := tc.coord.Table().Node("n1")
+	if !ok {
+		t.Fatal("missing n1 in coordinator table")
+	}
+	seedAddr := n1Row.Addr
+	rc, err := cluster.NewRemoteCoordinator(cluster.RemoteCoordinatorConfig{
+		Transport: tc.clientTr,
+		Seeds:     []string{seedAddr},
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteCoordinator: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	if rc.Table().Version != 0 {
+		t.Fatalf("fresh RemoteCoordinator version = %d, want 0", rc.Table().Version)
+	}
+
+	cli, err := cluster.NewClient(cluster.ClientConfig{
+		Transport:   tc.clientTr,
+		Coordinator: rc,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Client.RefreshTable must invoke RemoteCoordinator.RefreshTable instead of
+	// staying pinned at the initial Version 0 table.
+	tbl, err := cli.RefreshTable(ctx)
+	if err != nil {
+		t.Fatalf("Client.RefreshTable: %v", err)
+	}
+	if tbl == nil || tbl.Version == 0 || len(tbl.Shards) == 0 {
+		t.Fatalf("Client.RefreshTable returned stale/empty table: %+v", tbl)
+	}
+	if rc.Table().Version != tbl.Version {
+		t.Fatalf("RemoteCoordinator table version = %d, want %d", rc.Table().Version, tbl.Version)
+	}
+
+	// Verify a normal Client operation also succeeds using the refreshed table.
+	id := makeNowRunID(uint64(time.Now().UnixMilli()), 81)
+	if _, err := cli.Create(ctx, makeClusterCreateState(id, "remote-coord-refresh")); err != nil {
+		t.Fatalf("Create via RemoteCoordinator-backed client: %v", err)
+	}
+
+	// Verify fallback behavior when RefreshTable fails:
+	// 1. With no populated cached table -> returns refresh error.
+	// 2. With a populated cached table -> falls back to cached table.
+	wantErr := errors.New("seed unreachable")
+	emptyMock := &mockRefreshingCoord{
+		Coordinator: tc.coord,
+		refreshFn:   func(context.Context) (*cluster.Table, error) { return nil, wantErr },
+		tableFn:     func() *cluster.Table { return cluster.NewTable() },
+	}
+	cliErr, err := cluster.NewClient(cluster.ClientConfig{
+		Transport:   tc.clientTr,
+		Coordinator: emptyMock,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(emptyMock): %v", err)
+	}
+	if _, err := cliErr.RefreshTable(ctx); !errors.Is(err, wantErr) {
+		t.Fatalf("RefreshTable(empty cached + refresh err) = %v, want %v", err, wantErr)
+	}
+
+	cachedMock := &mockRefreshingCoord{
+		Coordinator: tc.coord,
+		refreshFn:   func(context.Context) (*cluster.Table, error) { return nil, wantErr },
+		tableFn:     func() *cluster.Table { return tbl },
+	}
+	cliCached, err := cluster.NewClient(cluster.ClientConfig{
+		Transport:   tc.clientTr,
+		Coordinator: cachedMock,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(cachedMock): %v", err)
+	}
+	gotCached, err := cliCached.RefreshTable(ctx)
+	if err != nil {
+		t.Fatalf("RefreshTable(populated cached + refresh err) unexpected err: %v", err)
+	}
+	if gotCached == nil || gotCached.Version != tbl.Version {
+		t.Fatalf("RefreshTable fallback version = %v, want %d", gotCached, tbl.Version)
+	}
+}
+
+func TestClientCreateLargeResponseUsesBulkLane(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fresh create with large steps expanding response past MaxSmallFrameBytes", func(t *testing.T) {
+		tc := newTCPTestCluster(t, 1, 1)
+		c := tc.client
+		nowMS := uint64(time.Now().UnixMilli())
+
+		// Fresh Create with ~150 KiB of Steps whose IDs are duplicated into
+		// Metadata.Stack in CreateRunResp, pushing the encoded response above
+		// MaxSmallFrameBytes (256 KiB) while the request stays under 224 KiB.
+		// Proactive bulk routing (> MaxSmallFrameBytes/2) must handle this cleanly
+		// over real tcp.Transport without hitting ErrFrameTooLarge post-commit.
+		idSteps := makeNowRunID(nowMS, 85)
+		steps := make([]state.MemoizedStep, 0, 150)
+		for i := range 150 {
+			stepID := fmt.Sprintf("step-%03d-%s", i, strings.Repeat("k", 960))
+			steps = append(steps, state.MemoizedStep{
+				ID:   stepID,
+				Data: json.RawMessage(`"ok"`),
+			})
+		}
+		csSteps := makeClusterCreateState(idSteps, "large-steps-create")
+		csSteps.Steps = steps
+		stSteps, err := c.Create(ctx, csSteps)
+		if err != nil {
+			t.Fatalf("Create with ~150 KiB steps (response >256 KiB): %v", err)
+		}
+		if len(stSteps.Steps) != len(steps) || len(stSteps.Metadata.Stack) != len(steps) {
+			t.Fatalf("Create returned steps=%d stack=%d, want %d", len(stSteps.Steps), len(stSteps.Metadata.Stack), len(steps))
+		}
+	})
+
+	t.Run("duplicate create against existing run with >256 KiB metadata", func(t *testing.T) {
+		tc := newTCPTestCluster(t, 1, 1)
+		c := tc.client
+		nowMS := uint64(time.Now().UnixMilli())
+
+		// (a) Via IdemShard collision (IdemClaimExists routes directly over CallBulk).
+		// (b) Via direct RunID collision without IdemKey (control-lane response hits
+		//     ErrFrameTooLarge and falls back once to CallBulk).
+		origID := makeNowRunID(nowMS+1, 86)
+		bigCfg := statev2.Config{
+			Idempotency: "huge-meta-dup-key",
+			StartedAt:   time.Unix(int64(nowMS/1000), 0).UTC(),
+			EventIDs:    []ulid.ULID{origID.RunID},
+			Context: map[string]any{
+				"blob": strings.Repeat("M", 300<<10),
+			},
+		}
+		statev2.InitConfig(&bigCfg)
+		if _, err := c.Create(ctx, statev2.CreateState{
+			Metadata: statev2.Metadata{ID: origID, Config: bigCfg},
+			Events:   []json.RawMessage{json.RawMessage(`{"name":"huge/meta"}`)},
+		}); err != nil {
+			t.Fatalf("Create initial huge-metadata run: %v", err)
+		}
+
+		// (a) Small duplicate Create using the same Idempotency key.
+		dupIdemID := makeNowRunID(nowMS+2, 87)
+		stDupIdem, err := c.Create(ctx, makeClusterCreateState(dupIdemID, "huge-meta-dup-key"))
+		if !errors.Is(err, state.ErrIdentifierExists) {
+			t.Fatalf("duplicate Create (idem collision on >300 KiB metadata) err = %v, want ErrIdentifierExists", err)
+		}
+		if stDupIdem.Metadata.ID.RunID != origID.RunID {
+			t.Fatalf("duplicate Create (idem) RunID = %s, want %s", stDupIdem.Metadata.ID.RunID, origID.RunID)
+		}
+
+		// (b) Small duplicate Create targeting origID directly without Idempotency key.
+		directDupCfg := statev2.Config{
+			StartedAt: time.Unix(int64(nowMS/1000), 0).UTC(),
+			EventIDs:  []ulid.ULID{origID.RunID},
+		}
+		statev2.InitConfig(&directDupCfg)
+		stDupDirect, err := c.Create(ctx, statev2.CreateState{
+			Metadata: statev2.Metadata{ID: origID, Config: directDupCfg},
+			Events:   []json.RawMessage{json.RawMessage(`{"name":"direct/dup"}`)},
+		})
+		if !errors.Is(err, state.ErrIdentifierExists) {
+			t.Fatalf("duplicate Create (direct RunID collision on >300 KiB metadata) err = %v, want ErrIdentifierExists", err)
+		}
+		if gotBlob, ok := stDupDirect.Metadata.Config.Context["blob"].(string); !ok || len(gotBlob) != 300<<10 {
+			t.Fatalf("duplicate Create (direct) metadata blob mismatch: ok=%v len=%d", ok, len(gotBlob))
+		}
+	})
+}

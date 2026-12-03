@@ -100,6 +100,25 @@ type SlotSyncMeta struct {
 // Compile-time assertion: SlotSyncMeta MUST be exactly 40 bytes.
 var _ [40]byte = [unsafe.Sizeof(SlotSyncMeta{})]byte{}
 
+// ColdTargetBlock packs the cold tombstone state sentinel in the lower 32 bits
+// and the node-local cold record version written to cold.Store in the upper 32
+// bits, keeping SlotSyncMeta at 40 bytes without heap pointers.
+func (m *SlotSyncMeta) coldTombState() uint64 {
+	return m.ColdTargetBlock & 0xFFFFFFFF
+}
+
+func (m *SlotSyncMeta) setColdTombState(v uint64) {
+	m.ColdTargetBlock = (m.ColdTargetBlock &^ 0xFFFFFFFF) | (v & 0xFFFFFFFF)
+}
+
+func (m *SlotSyncMeta) coldBlockVer() uint32 {
+	return uint32(m.ColdTargetBlock >> 32)
+}
+
+func (m *SlotSyncMeta) setColdBlockVer(v uint32) {
+	m.ColdTargetBlock = (m.ColdTargetBlock & 0xFFFFFFFF) | (uint64(v) << 32)
+}
+
 // IsLive reports whether e represents an active (non-empty, non-tombstone) run.
 func (e *RunIndexEntry) IsLive() bool {
 	return e.TierState == TierHot ||
@@ -657,26 +676,36 @@ func (sp *indexSprig) unlinkTombstoneLocked(slot uint32) bool {
 	return true
 }
 
+// markTombstoneWithGenLocked transitions a live entry at slot to TierTombstone
+// with the exact supplied generation, clears HotHandle/PendingCount/DeferCount,
+// updates liveCount, and appends slot to the FIFO tombstone list in O(1).
+func (sp *indexSprig) markTombstoneWithGenLocked(slot uint32, nowSec uint32, gen uint32) SlabHandle {
+	e := &sp.entries[slot]
+	oldHandle := SlabHandle(e.HotHandle)
+	e.HotHandle = 0
+	e.TierState = TierTombstone
+	e.Generation = gen
+	e.LastTouchSec = nowSec
+	e.PendingCount = 0
+	e.DeferCount = 0
+	if c := sp.liveCount.Load(); c > 0 {
+		sp.liveCount.Store(c - 1)
+	}
+	sp.pushTombstoneLocked(slot)
+	return oldHandle
+}
+
 // markTombstoneLocked transitions a live entry at slot to TierTombstone, bumps
 // Generation (skipping 0 on wrap), clears HotHandle/PendingCount/DeferCount,
 // updates liveCount, and appends slot to the FIFO tombstone list in O(1).
 func (sp *indexSprig) markTombstoneLocked(slot uint32, nowSec uint32) (oldHandle SlabHandle, gen uint32) {
 	e := &sp.entries[slot]
-	oldHandle = SlabHandle(e.HotHandle)
-	e.HotHandle = 0
-	e.TierState = TierTombstone
 	e.Generation++
 	if e.Generation == 0 {
 		e.Generation = 1
 	}
-	e.LastTouchSec = nowSec
-	e.PendingCount = 0
-	e.DeferCount = 0
 	gen = e.Generation
-	if c := sp.liveCount.Load(); c > 0 {
-		sp.liveCount.Store(c - 1)
-	}
-	sp.pushTombstoneLocked(slot)
+	oldHandle = sp.markTombstoneWithGenLocked(slot, nowSec, gen)
 	return oldHandle, gen
 }
 

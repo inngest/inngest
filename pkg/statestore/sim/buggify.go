@@ -74,9 +74,25 @@ func BuggifyHit(point string, prob float64) bool {
 	return r.Chance(prob)
 }
 
+var pointHook atomic.Pointer[func(point string)]
+
+// SetPointHook makes BuggifyYield call fn with the name of each point that it
+// reaches.  a test uses it to run work at one exact place inside an
+// operation.  nil removes the hook.
+func SetPointHook(fn func(point string)) {
+	if fn == nil {
+		pointHook.Store(nil)
+		return
+	}
+	pointHook.Store(&fn)
+}
+
 // BuggifyYield probabilistically yields the current goroutine via
 // runtime.Gosched() when buggify is enabled to expose concurrency interleavings.
 func BuggifyYield(point string) {
+	if fn := pointHook.Load(); fn != nil {
+		(*fn)(point)
+	}
 	if !buggifyEnabled.Load() {
 		return
 	}

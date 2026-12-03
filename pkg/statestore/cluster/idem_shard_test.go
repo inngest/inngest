@@ -2,7 +2,9 @@ package cluster_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"testing"
 	"time"
 
@@ -400,5 +402,264 @@ func TestIdemStoreDurableSnapRestoreAndReclaimWAL(t *testing.T) {
 	}
 	if got, st := foll2.Lookup("acct", "key-b"); st != cluster.IdemClaimTombstone || got != run2 {
 		t.Fatalf("restarted follower key-b = (%v, %v), want (%v, Tombstone)", got, st, run2)
+	}
+}
+
+func TestIdemStoreFollowerClockSkewDeterminism(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	pWAL, err := wal.Open(sim.NewSimFS(sim.NewRand(401)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("open primary wal: %v", err)
+	}
+	pCoord := wal.NewNodeWALCoordinator(pWAL, clk)
+	defer func() { _ = pCoord.Close() }()
+	primary, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID:  30,
+		Clock:    clk,
+		WALCoord: pCoord,
+	})
+	if err != nil {
+		t.Fatalf("primary NewIdemStore: %v", err)
+	}
+	defer func() { _ = primary.Close() }()
+
+	var recs []wal.Record
+	primary.SetReplicationHook(replicationHookFunc(func(_ context.Context, rec wal.Record) error {
+		cp := rec
+		cp.Payload = append([]byte(nil), rec.Payload...)
+		recs = append(recs, cp)
+		return nil
+	}))
+	if _, err := primary.AppendTermBarrier(1); err != nil {
+		t.Fatalf("primary barrier: %v", err)
+	}
+
+	run1 := ulid.MustNew(1_700_000_000_101, nil)
+	run2 := ulid.MustNew(1_700_000_000_102, nil)
+	run3 := ulid.MustNew(1_700_000_000_103, nil)
+
+	// 1. Forward-skewed follower (+5m) must preserve short-TTL claims and
+	// tombstones across apply, SweepExpired, ReclaimWAL, restart, and Restore.
+	fwdClk := clk.NodeClock("fwd")
+	fwdClk.SetWallSkew(5 * time.Minute)
+	fwdWALFS := sim.NewSimFS(sim.NewRand(402))
+	fwdSnapFS := sim.NewSimFS(sim.NewRand(403))
+	openFollower := func(wfs, sfs *sim.SimFS, fClk *sim.NodeClock) (*cluster.IdemStore, *wal.NodeWALCoordinator) {
+		t.Helper()
+		w, err := wal.Open(wfs, wal.WithClock(fClk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("open follower wal: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(w, fClk)
+		st, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+			ShardID:        30,
+			Clock:          fClk,
+			WALCoord:       coord,
+			SnapFS:         sfs,
+			CommitTracking: true,
+			StartFenced:    true,
+		})
+		if err != nil {
+			t.Fatalf("follower NewIdemStore: %v", err)
+		}
+		return st, coord
+	}
+
+	fwd, fwdCoord := openFollower(fwdWALFS, fwdSnapFS, fwdClk)
+	if _, err := fwd.AppendTermBarrier(1); err != nil {
+		t.Fatalf("fwd barrier: %v", err)
+	}
+	fwd.UnfenceFollower(1)
+
+	if _, st, err := primary.Claim(ctx, "acct", "k-claim", run1, 30*time.Second); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("primary Claim k-claim = (%v, %v)", st, err)
+	}
+	if err := primary.TombstoneWithRunID(ctx, "acct", "k-tomb", run2, clk.NowMS()+(30*time.Second).Milliseconds()); err != nil {
+		t.Fatalf("primary Tombstone k-tomb: %v", err)
+	}
+	lastLSN := recs[len(recs)-1].LSN
+	if err := fwd.ApplyReplicatedWithCommit(recs, lastLSN); err != nil {
+		t.Fatalf("fwd ApplyReplicatedWithCommit: %v", err)
+	}
+	if swept := fwd.SweepExpired(); swept != 0 {
+		t.Fatalf("fwd SweepExpired within skew grace removed %d entries, want 0", swept)
+	}
+	if err := fwd.ReclaimWAL(); err != nil {
+		t.Fatalf("fwd ReclaimWAL: %v", err)
+	}
+	_ = fwd.Close()
+	_ = fwdCoord.Close()
+
+	// Reopen forward-skewed follower, then clear skew and promote to verify
+	// both entries survived idem.snap + WAL recovery intact.
+	fwd2, fwdCoord2 := openFollower(fwdWALFS, fwdSnapFS, fwdClk)
+	defer func() {
+		_ = fwd2.Close()
+		_ = fwdCoord2.Close()
+	}()
+	fwdClk.SetWallSkew(0)
+	fwd2.Unfence(1)
+	if got, st, err := fwd2.LookupContext(ctx, "acct", "k-claim"); err != nil || st != cluster.IdemClaimExists || got != run1 {
+		t.Fatalf("promoted fwd k-claim = (%v, %v, %v), want (%v, Exists, nil)", got, st, err, run1)
+	}
+	if got, st, err := fwd2.LookupContext(ctx, "acct", "k-tomb"); err != nil || st != cluster.IdemClaimTombstone || got != run2 {
+		t.Fatalf("promoted fwd k-tomb = (%v, %v, %v), want (%v, Tombstone, nil)", got, st, err, run2)
+	}
+
+	// Restore into a separate forward-skewed follower must also keep all
+	// entries present in the primary snapshot.
+	snapBytes, err := primary.Snapshot()
+	if err != nil {
+		t.Fatalf("primary Snapshot: %v", err)
+	}
+	pTerm, pLSN, _, pHash := primary.WALState()
+	restClk := clk.NodeClock("restore-fwd")
+	restClk.SetWallSkew(5 * time.Minute)
+	rest, restCoord := openFollower(sim.NewSimFS(sim.NewRand(404)), sim.NewSimFS(sim.NewRand(405)), restClk)
+	defer func() {
+		_ = rest.Close()
+		_ = restCoord.Close()
+	}()
+	if err := rest.Restore(snapBytes, pTerm, pLSN, pHash); err != nil {
+		t.Fatalf("Restore on forward-skewed follower: %v", err)
+	}
+	restClk.SetWallSkew(0)
+	rest.Unfence(pTerm)
+	if got, st, err := rest.LookupContext(ctx, "acct", "k-claim"); err != nil || st != cluster.IdemClaimExists || got != run1 {
+		t.Fatalf("restored fwd k-claim = (%v, %v, %v), want (%v, Exists, nil)", got, st, err, run1)
+	}
+	if got, st, err := rest.LookupContext(ctx, "acct", "k-tomb"); err != nil || st != cluster.IdemClaimTombstone || got != run2 {
+		t.Fatalf("restored fwd k-tomb = (%v, %v, %v), want (%v, Tombstone, nil)", got, st, err, run2)
+	}
+
+	// 2. Backward-skewed follower (-5m) must apply a newer claim after an
+	// expired tombstone and a newer tombstone after an expired claim using the
+	// WAL record's exact values rather than rejecting or clamping against stale
+	// local state.
+	bwdClk := clk.NodeClock("bwd")
+	bwdClk.SetWallSkew(-5 * time.Minute)
+	bwd, bwdCoord := openFollower(sim.NewSimFS(sim.NewRand(406)), sim.NewSimFS(sim.NewRand(407)), bwdClk)
+	defer func() {
+		_ = bwd.Close()
+		_ = bwdCoord.Close()
+	}()
+	if _, err := bwd.AppendTermBarrier(1); err != nil {
+		t.Fatalf("bwd barrier: %v", err)
+	}
+	bwd.UnfenceFollower(1)
+
+	// Advance primary past the 30s expiry of k-claim and k-tomb, then re-claim
+	// k-tomb with run3 (1h TTL) and tombstone k-claim with a zero runID (1h TTL).
+	clk.Advance(45 * time.Second)
+	if _, st, err := primary.Claim(ctx, "acct", "k-tomb", run3, time.Hour); err != nil || st != cluster.IdemClaimCreated {
+		t.Fatalf("primary reclaim k-tomb = (%v, %v)", st, err)
+	}
+	if err := primary.TombstoneWithRunID(ctx, "acct", "k-claim", ulid.ULID{}, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("primary tombstone k-claim: %v", err)
+	}
+	finalLSN := recs[len(recs)-1].LSN
+	if err := bwd.ApplyReplicatedWithCommit(recs, finalLSN); err != nil {
+		t.Fatalf("bwd ApplyReplicatedWithCommit: %v", err)
+	}
+	bwdClk.SetWallSkew(0)
+	bwd.Unfence(1)
+	if got, st, err := bwd.LookupContext(ctx, "acct", "k-tomb"); err != nil || st != cluster.IdemClaimExists || got != run3 {
+		t.Fatalf("bwd k-tomb after reclaim = (%v, %v, %v), want (%v, Exists, nil)", got, st, err, run3)
+	}
+	if got, st, err := bwd.LookupContext(ctx, "acct", "k-claim"); err != nil || st != cluster.IdemClaimTombstone || got != (ulid.ULID{}) {
+		t.Fatalf("bwd k-claim after expired-claim tombstone = (%v, %v, %v), want (zero, Tombstone, nil)", got, st, err)
+	}
+
+	// 3. Past the follower skew grace, SweepExpired reclaims expired entries on
+	// a follower so follower memory remains bounded.
+	boundClk := clk.NodeClock("bound")
+	boundClk.SetWallSkew(5 * time.Minute)
+	bound, boundCoord := openFollower(sim.NewSimFS(sim.NewRand(408)), sim.NewSimFS(sim.NewRand(409)), boundClk)
+	defer func() {
+		_ = bound.Close()
+		_ = boundCoord.Close()
+	}()
+	if _, err := bound.AppendTermBarrier(1); err != nil {
+		t.Fatalf("bound barrier: %v", err)
+	}
+	bound.UnfenceFollower(1)
+	if err := bound.ApplyReplicatedWithCommit(recs, finalLSN); err != nil {
+		t.Fatalf("bound ApplyReplicatedWithCommit: %v", err)
+	}
+	clk.Advance(3 * time.Hour)
+	if swept := bound.SweepExpired(); swept != 2 {
+		t.Fatalf("bound SweepExpired past grace = %d, want 2", swept)
+	}
+}
+
+func TestIdemStoreSnapshotRejectsImplausibleCount(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	// 1. Wire snapshot Restore with huge entry count (0xffffffff) must return
+	// ErrInvalidMessage immediately without allocating.
+	snapFS := sim.NewSimFS(sim.NewRand(501))
+	store, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID: 21,
+		Clock:   clk,
+		SnapFS:  snapFS,
+	})
+	if err != nil {
+		t.Fatalf("NewIdemStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	var wireBuf []byte
+	wireBuf = binary.LittleEndian.AppendUint32(wireBuf, 0x4944454D) // "IDEM"
+	wireBuf = append(wireBuf, 1)                                   // version 1
+	wireBuf = binary.LittleEndian.AppendUint32(wireBuf, 0xffffffff)
+	err = store.Restore(wireBuf, 1, 10, 0xabc)
+	if !errors.Is(err, cluster.ErrInvalidMessage) {
+		t.Fatalf("Restore(count=0xffffffff) err = %v, want ErrInvalidMessage", err)
+	}
+
+	// Even count=1 with truncated remaining bytes (< 33 bytes) must be rejected.
+	var truncWire []byte
+	truncWire = binary.LittleEndian.AppendUint32(truncWire, 0x4944454D)
+	truncWire = append(truncWire, 1)
+	truncWire = binary.LittleEndian.AppendUint32(truncWire, 1)
+	truncWire = append(truncWire, make([]byte, 16)...)
+	err = store.Restore(truncWire, 1, 10, 0xabc)
+	if !errors.Is(err, cluster.ErrInvalidMessage) {
+		t.Fatalf("Restore(truncated count=1) err = %v, want ErrInvalidMessage", err)
+	}
+
+	// 2. On-disk idem.snap with valid CRC32 but huge entry count (0xffffffff)
+	// must fail cleanly in readDiskSnapshotFileLocked without allocating.
+	corruptFS := sim.NewSimFS(sim.NewRand(502))
+	var diskBody []byte
+	diskBody = binary.LittleEndian.AppendUint32(diskBody, 0x49444D53) // "IDMS"
+	diskBody = append(diskBody, 1)                                    // version 1
+	diskBody = binary.LittleEndian.AppendUint64(diskBody, 1)          // term
+	diskBody = binary.LittleEndian.AppendUint64(diskBody, 10)         // snapLSN
+	diskBody = binary.LittleEndian.AppendUint64(diskBody, 0x1234)     // prefixHash
+	diskBody = binary.LittleEndian.AppendUint32(diskBody, 0xffffffff) // implausible count
+	crc := crc32.Checksum(diskBody, crc32.MakeTable(crc32.Castagnoli))
+	diskBuf := binary.LittleEndian.AppendUint32(diskBody, crc)
+
+	f, err := corruptFS.Open("idem.snap")
+	if err != nil {
+		t.Fatalf("open idem.snap: %v", err)
+	}
+	if _, err := f.Pwrite(diskBuf, 0); err != nil {
+		t.Fatalf("write idem.snap: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close idem.snap: %v", err)
+	}
+
+	_, err = cluster.NewIdemStore(cluster.IdemStoreConfig{
+		ShardID: 22,
+		Clock:   clk,
+		SnapFS:  corruptFS,
+	})
+	if !errors.Is(err, cluster.ErrInvalidMessage) {
+		t.Fatalf("NewIdemStore(corrupt idem.snap count=0xffffffff) err = %v, want ErrInvalidMessage", err)
 	}
 }

@@ -137,13 +137,14 @@ func TestFixR11FollowerCommitWaitsForConfirmTermBarrier(t *testing.T) {
 	require.LessOrEqual(t, bWAL.PersistedCommittedLSN(1), commitBase, "b persisted a WAL commit point above the commit base")
 	require.LessOrEqual(t, a.eng.CommittedLSN(), commitBase, "a committed records above the commit base before CmdConfirmTermBarrier")
 	require.LessOrEqual(t, aWAL.CommittedLSN(1), commitBase, "a recorded a WAL commit point above the commit base")
+	require.LessOrEqual(t, a.replica.BuildReport().CommittedLSN, commitBase, "a BuildReport advertised a commit point above the commit base before CmdConfirmTermBarrier")
 
 	// the confirm commits.  a and b then commit the record and the barrier.
 	blockConfirm.Store(false)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		sr, _ = coord.Table().Shard(1)
-		if sr.MinCommittedTerm == sr.Term && a.eng.CommittedLSN() >= bTip && b.eng.CommittedLSN() >= bTip {
+		if sr.MinCommittedTerm == sr.Term && a.eng.CommittedLSN() >= bTip && b.eng.CommittedLSN() >= bTip && a.replica.Mode() == cluster.ModePrimary {
 			break
 		}
 		require.True(t, time.Now().Before(deadline),
@@ -152,6 +153,7 @@ func TestFixR11FollowerCommitWaitsForConfirmTermBarrier(t *testing.T) {
 		clk.Advance(50 * time.Millisecond)
 		time.Sleep(2 * time.Millisecond)
 	}
+	require.GreaterOrEqual(t, a.replica.BuildReport().CommittedLSN, bTip)
 }
 
 // a follower that answers heartbeats late on a shard with no writes stays in
@@ -407,4 +409,376 @@ func TestFixR11HeartbeatDurableRegressionDropsOldAck(t *testing.T) {
 	cancel()
 	rep.Stop()
 	<-done
+}
+
+// concurrent CheckPrimaryRead/Write calls racing with promotion and lease
+// renewal must never clear r.open on a freshly opened primary, while an
+// expired lease still rejects checks and reports IsOpen()==false.
+func TestFixR11ControlCheckPrimaryDoesNotCloseNewlyOpenedPrimary(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_800_000, 0))
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1 := newFixCommitNode(t, "node-1", 7601, clk, coord, mt)
+	defer n1.close()
+	n2 := newFixCommitNode(t, "node-2", 7602, clk, coord, mt)
+	defer n2.close()
+
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	p, f := n1, n2
+	if row.Primary == "node-2" {
+		p, f = n2, n1
+	}
+	require.NoError(t, f.replica.ApplyTable(ctx, tbl))
+
+	// Hammer CheckPrimaryRead/Write across the ModeInit -> ModePrimary open
+	// transition so any stale-snapshot clear of r.open would be exposed.
+	stopReaders := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					_ = p.replica.CheckPrimaryRead()
+					_ = p.replica.CheckPrimaryWrite()
+				}
+			}
+		}()
+	}
+
+	require.NoError(t, p.replica.ApplyTable(ctx, tbl))
+	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
+	close(stopReaders)
+	wg.Wait()
+
+	require.Equal(t, cluster.ModePrimary, p.replica.Mode())
+	require.True(t, p.replica.IsOpen(), "stale CheckPrimary snapshot must not close a newly opened primary")
+	require.NoError(t, p.replica.CheckPrimaryRead())
+	require.NoError(t, p.replica.CheckPrimaryWrite())
+
+	// Expire lease -> CheckPrimary rejects and IsOpen reports false without
+	// mutating r.open from stale snapshots; renewing the lease re-opens cleanly.
+	clk.Advance(cluster.DefaultLeaseTTL + time.Millisecond)
+	require.Error(t, p.replica.CheckPrimaryRead())
+	require.False(t, p.replica.IsOpen())
+	require.False(t, p.replica.BuildReport().Open)
+
+	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
+	require.True(t, p.replica.IsOpen())
+	require.True(t, p.replica.BuildReport().Open)
+	require.NoError(t, p.replica.CheckPrimaryRead())
+}
+
+// BuildReport must not advertise a commit point from an unconfirmed promoting
+// replicator before CmdConfirmTermBarrier commits.
+func TestFixR11ControlBuildReportCapsCommittedLSNBeforeConfirm(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
+	mem := cluster.NewMemCoordinator(clk)
+	var blockConfirm atomic.Bool
+	coord := &fixCommitCoord{
+		MemCoordinator: mem,
+		onPropose: func(cmd cluster.Command) error {
+			if blockConfirm.Load() && cmd.Type == cluster.CmdConfirmTermBarrier {
+				return cluster.ErrNotLeader
+			}
+			return nil
+		},
+	}
+	defer func() { _ = coord.Close() }()
+	mt := cluster.NewMemTransport(clk)
+
+	n1 := newFixCommitNode(t, "node-1", 7701, clk, coord, mt)
+	defer n1.close()
+	n2 := newFixCommitNode(t, "node-2", 7702, clk, coord, mt)
+	defer n2.close()
+	tbl, err := coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+			{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	row, _ := tbl.Shard(1)
+	p, f := n1, n2
+	if row.Primary == "node-2" {
+		p, f = n2, n1
+	}
+
+	blockConfirm.Store(true)
+	require.NoError(t, f.replica.ApplyTable(ctx, tbl))
+	go func() { _ = p.replica.ApplyTable(ctx, tbl) }()
+
+	waitUntil(t, 5*time.Second, "promoting replicator receives follower ack for term barrier", func() bool {
+		rep := p.replica.Replicator()
+		return rep != nil && rep.CommittedLSN() >= 1
+	})
+
+	sr, _ := coord.Table().Shard(1)
+	require.Zero(t, sr.MinCommittedTerm, "term barrier must still be unconfirmed")
+	report := p.replica.BuildReport()
+	require.False(t, report.TermBarrierDurable)
+	require.Zero(t, report.CommittedLSN, "BuildReport must cap CommittedLSN at commitBase before CmdConfirmTermBarrier commits")
+
+	blockConfirm.Store(false)
+	waitUntil(t, 5*time.Second, "term barrier confirms and BuildReport exposes committed LSN", func() bool {
+		clk.Advance(50 * time.Millisecond)
+		cur, _ := coord.Table().Shard(1)
+		rep := p.replica.BuildReport()
+		return cur.MinCommittedTerm == cur.Term && rep.TermBarrierDurable && rep.CommittedLSN >= 1
+	})
+}
+
+func TestSlowFollowerCallbacksRateLimitedAndDeduplicated(t *testing.T) {
+	t.Run("replicator rate-limits soft SLA and escalates immediately on hard timeout", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_000_000, 0))
+		mt := cluster.NewMemTransport(clk)
+		const peerAddr = "n2:9000"
+
+		var (
+			durable  atomic.Uint64
+			failRPC  atomic.Bool
+			ackDelay atomic.Int64
+		)
+		ackDelay.Store(int64(5 * time.Millisecond))
+
+		mt.Register(peerAddr, func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
+			if failRPC.Load() {
+				return 0, nil, cluster.ErrPeerUnavailable
+			}
+			batch, err := cluster.DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			if d := time.Duration(ackDelay.Load()); d > 0 {
+				clk.Advance(d)
+			}
+			if n := len(batch.Records); n > 0 {
+				durable.Store(batch.Records[n-1].LSN)
+			}
+			return cluster.MsgReplAck, cluster.EncodeReplAck(cluster.ReplAckMsg{
+				ShardID:    batch.ShardID,
+				Epoch:      batch.Epoch,
+				Term:       batch.Term,
+				OK:         true,
+				LastTerm:   batch.Term,
+				DurableLSN: durable.Load(),
+				AppliedLSN: durable.Load(),
+			}), nil
+		})
+
+		var softCalls atomic.Int32
+		var hardCalls atomic.Int32
+		rep := cluster.NewReplicator(cluster.ReplicatorConfig{
+			ShardID:                 1,
+			NodeID:                  "n1",
+			Epoch:                   1,
+			Term:                    1,
+			Replicas:                []string{"n1", "n2"},
+			InSync:                  []string{"n1", "n2"},
+			Clock:                   clk,
+			Transport:               mt.Client("n1:9000"),
+			Tail:                    cluster.NewTail(0, 0),
+			AckTimeout:              100 * time.Millisecond,
+			SlowFollowerThresholdUS: 1000, // 1 ms
+			SlowFollowerDuration:    10 * time.Millisecond,
+			ResolveAddr:             func(id string) string { return id + ":9000" },
+			OnSlowFollower: func(peerID string, isHardTimeout bool, _ uint64) {
+				if peerID != "n2" {
+					return
+				}
+				if isHardTimeout {
+					hardCalls.Add(1)
+				} else {
+					softCalls.Add(1)
+				}
+			},
+		})
+		defer rep.Stop()
+
+		// Issue 10 slow writes (5ms each = 50ms total, past 10ms SlowFollowerDuration
+		// but strictly within the 100ms notification cooldown).
+		recs := fixCommitBarriers(0, 0, 0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1})
+		for i := range 10 {
+			require.NoError(t, rep.Replicate(context.Background(), recs[i]))
+		}
+		require.Equal(t, int32(1), softCalls.Load(), "repeated soft SLA notifications within 100ms must be rate-limited to 1")
+		require.Equal(t, int32(0), hardCalls.Load())
+
+		// Immediately escalate to hard timeout without waiting for the 100ms
+		// cooldown; repeated failures within the same 100ms window must also be
+		// rate-limited.
+		failRPC.Store(true)
+		wctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = rep.Replicate(wctx, recs[10])
+		}()
+		waitUntil(t, 3*time.Second, "hard timeout escalates immediately despite recent soft notification", func() bool {
+			clk.Advance(5 * time.Millisecond)
+			return hardCalls.Load() >= 1
+		})
+		// Advance only 30ms more (still < 100ms cooldown) while retries continue.
+		for range 6 {
+			clk.Advance(5 * time.Millisecond)
+			time.Sleep(2 * time.Millisecond)
+		}
+		require.Equal(t, int32(1), hardCalls.Load(), "repeated hard timeout notifications within 100ms must be rate-limited")
+
+		cancel()
+		rep.Stop()
+		<-done
+	})
+
+	t.Run("replica deduplicates concurrent in-flight shrink RPCs for same peer", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_767_100_000, 0))
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+		mt := cluster.NewMemTransport(clk)
+
+		n1 := newFixCommitNode(t, "node-1", 7801, clk, coord, mt)
+		defer n1.close()
+		n2 := newFixCommitNode(t, "node-2", 7802, clk, coord, mt)
+		defer n2.close()
+
+		var (
+			shrinkStarted   = make(chan struct{}, 8)
+			releaseShrink   = make(chan struct{})
+			shrinkCalls     atomic.Int32
+			maxInFlight     atomic.Int32
+			currentInFlight atomic.Int32
+			onSlowCount     atomic.Int32
+		)
+
+		// Rebuild n1's replica with a blocking LeaderShrinkFunc so we can observe
+		// whether repeated slow-follower callbacks stack concurrent shrink RPCs.
+		n1.replica.Stop()
+		var repErr error
+		n1.replica, repErr = cluster.NewReplica(cluster.ReplicaConfig{
+			ShardID:     1,
+			NodeID:      "node-1",
+			BootID:      "b1",
+			Engine:      n1.eng,
+			Clock:       clk,
+			Transport:   mt.Client(n1.addr),
+			Coordinator: coord,
+			ResolveAddr: func(id string) string { return id + ":9000" },
+			OnSlowFollower: func(peerID string, isHardTimeout bool, _ uint64) {
+				if peerID == "node-2" && isHardTimeout {
+					onSlowCount.Add(1)
+				}
+			},
+			LeaderShrinkFunc: func(rctx context.Context, _ uint32, _ string, _, _ string, _, _ uint64) error {
+				shrinkCalls.Add(1)
+				cur := currentInFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				select {
+				case shrinkStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseShrink:
+				case <-rctx.Done():
+				}
+				currentInFlight.Add(-1)
+				return nil
+			},
+		})
+		require.NoError(t, repErr)
+		mt.Register(n1.addr, n1.replica.HandleRPC)
+
+		tbl, err := coord.Propose(ctx, cluster.Command{
+			Type: cluster.CmdInit,
+			Nodes: []cluster.NodeRow{
+				{ID: "node-1", Addr: n1.addr, AZ: "az-a", BootID: "b1"},
+				{ID: "node-2", Addr: n2.addr, AZ: "az-b", BootID: "b2"},
+			},
+			RF:           2,
+			NumRunShards: 1,
+		})
+		require.NoError(t, err)
+		row, _ := tbl.Shard(1)
+		if row.Primary != "node-1" {
+			tbl, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdElectPrimary,
+				ShardID:         1,
+				ExpectedEpoch:   row.Epoch,
+				ExpectedTerm:    row.Term,
+				NodeID:          "node-1",
+				CandidateBootID: "b1",
+				CandidateTerm:   row.Term,
+				NewInSync:       []string{"node-1", "node-2"},
+			})
+			require.NoError(t, err)
+		}
+		require.NoError(t, n2.replica.ApplyTable(ctx, tbl))
+		require.NoError(t, n1.replica.ApplyTable(ctx, tbl))
+		grantLease(n1.replica, clk, cluster.DefaultLeaseTTL)
+
+		// Partition node-2 and issue a write so hard-timeout slow notifications
+		// fire repeatedly across multiple 100ms cooldown windows while the first
+		// LeaderShrinkFunc RPC remains blocked.
+		mt.PartitionOneWay(n1.addr, n2.addr)
+		wctx, wcancel := context.WithCancel(ctx)
+		writeDone := make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			_, _ = n1.eng.Create(wctx, makeClusterCreateState(makeClusterRunID(7899), "shrink-dedup"))
+		}()
+
+		waitUntil(t, 5*time.Second, "first LeaderShrinkFunc call", func() bool {
+			clk.Advance(50 * time.Millisecond)
+			grantLease(n1.replica, clk, cluster.DefaultLeaseTTL)
+			select {
+			case <-shrinkStarted:
+				return true
+			default:
+				return false
+			}
+		})
+
+		// Advance clock past multiple 100ms slow-follower cooldown intervals so
+		// Replicator fires handleSlowFollower multiple times while shrink #1 is
+		// still in-flight.
+		waitUntil(t, 5*time.Second, "multiple OnSlowFollower callbacks observed while shrink is blocked", func() bool {
+			clk.Advance(120 * time.Millisecond)
+			grantLease(n1.replica, clk, cluster.DefaultLeaseTTL)
+			return onSlowCount.Load() >= 3
+		})
+
+		require.Equal(t, int32(1), shrinkCalls.Load(), "in-flight shrink RPC must not stack duplicate RPCs for the same peer")
+		require.Equal(t, int32(1), maxInFlight.Load(), "at most one shrink RPC per peer may be in flight")
+
+		close(releaseShrink)
+		wcancel()
+		n1.replica.Stop()
+		<-writeDone
+	})
 }

@@ -5,10 +5,13 @@ import (
 	"errors"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/cold"
+	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -1251,4 +1254,710 @@ func TestFixClaimRelease_FailedSpillOverrideRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+// When a claim with everSpilled=true is released while spilling and the first
+// SpillClaims fails, rollbackSpillingClaims must retain the override and keep
+// the release WAL LSN pinned until ReclaimWAL or Close drains it.
+func TestFixClaimRelease_SpillRollbackEverSpilledRetainsOverrideAndPin(t *testing.T) {
+	ctx := context.Background()
+	errInjected := errors.New("injected first spill error")
+
+	t.Run("drain_on_reclaim", func(t *testing.T) {
+		seed := uint64(9810)
+		m := newLeftoverTestEngine(t, seed)
+		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+		claim, token, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !claim.Claimed() {
+			t.Fatalf("ClaimFinalizationWithToken: claimed=%v err=%v", claim.Claimed(), err)
+		}
+		_, committed, _, _ := m.eng.WALState()
+		if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
+			t.Fatalf("FlushDirtyForSnapshot: %v", err)
+		}
+		requireAuxClaimActive(t, m.eng, md, token, "after snapshot mirror")
+		if ent, hot := hotClaimEntry(t, m.eng, md); !hot || !ent.everSpilled {
+			t.Fatalf("expected hot claim with everSpilled=true: hot=%v everSpilled=%v", hot, ent.everSpilled)
+		}
+
+		cand := markSpilling(t, m.eng, md)
+		if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+			t.Fatalf("ReleaseFinalizationByID while spilling: %v", err)
+		}
+		_, relLSN, _, _ := m.eng.WALState()
+
+		origFS := m.eng.auxSpill.fs
+		m.eng.auxSpill.fs = &failFirstSpillAuxFS{FileStore: origFS, err: errInjected}
+		m.eng.auxSpillMu.Lock()
+		_, _, spillErr := m.eng.commitSpilledClaimsLocked([]spilledClaimEntry{cand}, nil)
+		m.eng.auxSpillMu.Unlock()
+		m.eng.auxSpill.fs = origFS
+		if !errors.Is(spillErr, errInjected) {
+			t.Fatalf("commitSpilledClaimsLocked = %v, want %v", spillErr, errInjected)
+		}
+
+		if !m.eng.hasPendingClaimReleaseOverrides() {
+			t.Fatalf("expected rollback of everSpilled released claim to retain override")
+		}
+		if _, pins := parkedRelease(m.eng, relLSN); pins == 0 {
+			t.Fatalf("expected release LSN %d to remain pinned in pendingClaimReleases", relLSN)
+		}
+		if ent, hot := hotClaimEntry(t, m.eng, md); !hot || !ent.released || !ent.everSpilled {
+			t.Fatalf("hot slot after rollback = (hot=%v released=%v everSpilled=%v), want all true", hot, ent.released, ent.everSpilled)
+		}
+
+		if _, err := m.eng.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL: %v", err)
+		}
+		requireNoActiveAuxClaim(t, m.eng, md, token, "after ReclaimWAL drained retained override")
+		if m.eng.hasPendingClaimReleaseOverrides() {
+			t.Fatalf("pendingClaimReleaseOverrides not cleared by ReclaimWAL")
+		}
+		if _, pins := parkedRelease(m.eng, relLSN); pins != 0 {
+			t.Fatalf("release LSN %d pin = %d after drain, want 0", relLSN, pins)
+		}
+		if _, hot := hotClaimEntry(t, m.eng, md); hot {
+			t.Fatalf("released hot slot was not freed after ReclaimWAL drain")
+		}
+	})
+
+	t.Run("drain_on_close", func(t *testing.T) {
+		seed := uint64(9820)
+		m := newLeftoverTestEngine(t, seed)
+		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+		claim, token, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !claim.Claimed() {
+			t.Fatalf("ClaimFinalizationWithToken: claimed=%v err=%v", claim.Claimed(), err)
+		}
+		_, committed, _, _ := m.eng.WALState()
+		if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
+			t.Fatalf("FlushDirtyForSnapshot: %v", err)
+		}
+		cand := markSpilling(t, m.eng, md)
+		if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+			t.Fatalf("ReleaseFinalizationByID while spilling: %v", err)
+		}
+		origFS := m.eng.auxSpill.fs
+		m.eng.auxSpill.fs = &failFirstSpillAuxFS{FileStore: origFS, err: errInjected}
+		m.eng.auxSpillMu.Lock()
+		_, _, spillErr := m.eng.commitSpilledClaimsLocked([]spilledClaimEntry{cand}, nil)
+		m.eng.auxSpillMu.Unlock()
+		m.eng.auxSpill.fs = origFS
+		if !errors.Is(spillErr, errInjected) {
+			t.Fatalf("commitSpilledClaimsLocked = %v, want %v", spillErr, errInjected)
+		}
+		if err := m.eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		m.eng = m.open(t, true)
+		m.eng.Unfence(1)
+		requireNoActiveAuxClaim(t, m.eng, md, token, "after Close drained retained override and reopen")
+	})
+}
+
+type failFirstSpillAuxFS struct {
+	sys.FileStore
+	err    error
+	failed bool
+}
+
+func (f *failFirstSpillAuxFS) Open(name string) (sys.File, error) {
+	if !f.failed && strings.HasSuffix(name, ".tmp") {
+		f.failed = true
+		return nil, f.err
+	}
+	return f.FileStore.Open(name)
+}
+
+// A primary calling ReleaseFinalizationByID on a claim currently parked in
+// claimReleasesAwaitingCommit must write RecReleaseFinalization and release it
+// once committed rather than returning nil without writing a record.
+func TestFixClaimRelease_PrimaryReleasesParkedClaim(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(9830)
+	m := newLeftoverTestEngine(t, seed)
+	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+
+	// Claim T1, release T1, and re-claim T2 without writing to auxSpill/cold so
+	// persisted commit stays at 0 across reopen.
+	claim1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !claim1.Claimed() {
+		t.Fatalf("ClaimFinalizationWithToken(1): claimed=%v err=%v", claim1.Claimed(), err)
+	}
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		t.Fatalf("ReleaseFinalizationByID(tok1): %v", err)
+	}
+	claim2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !claim2.Claimed() {
+		t.Fatalf("ClaimFinalizationWithToken(2): claimed=%v err=%v", claim2.Claimed(), err)
+	}
+	if err := m.eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen: persisted commit is 0, so Release(T1) and Claim(T2) are parked in
+	// claimReleasesAwaitingCommit.
+	m.eng = m.open(t, true)
+	m.eng.Unfence(1)
+	if !m.eng.hasPendingParkedClaim(claimKeyForMetadata(md), tok2) {
+		t.Fatalf("expected tok2=%d to be parked in claimReleasesAwaitingCommit after reopen", tok2)
+	}
+
+	// Releasing tok2 on the primary must stage RecReleaseFinalization and drain
+	// the parked claim + release once committed.
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+		t.Fatalf("ReleaseFinalizationByID(tok2): %v", err)
+	}
+	if ent, hot := hotClaimEntry(t, m.eng, md); hot && !ent.released {
+		t.Fatalf("expected claim to be free after releasing parked tok2, got hot token=%d", ent.token)
+	}
+	claim3, _, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !claim3.Claimed() {
+		t.Fatalf("re-claim after releasing parked tok2: claimed=%v err=%v", claim3.Claimed(), err)
+	}
+}
+
+// A follower with parked claim ops after restart must materialize committed
+// parked ops before applying newer replicated RecReleaseFinalization records so
+// a released re-claim is never resurrected.
+func TestFixClaimRelease_FollowerApplyDrainsParkedClaimBeforeRelease(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(9840)
+
+	m := newLeftoverTestEngine(t, seed)
+
+	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+	c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !c1.Claimed() {
+		t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+	}
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		t.Fatalf("Release(1): %v", err)
+	}
+	c2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !c2.Claimed() {
+		t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
+	}
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+		t.Fatalf("Release(2): %v", err)
+	}
+	var recs []wal.Record
+	if err := m.eng.wal.ReplayShardRange(m.eng.shardID, 1, 0, func(rec wal.Record) error {
+		recs = append(recs, cloneEngineWALRecord(rec))
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShardRange: %v", err)
+	}
+	if len(recs) != 4 {
+		t.Fatalf("recorded %d WAL records, want 4", len(recs))
+	}
+
+	// Open a follower, ship records 1..3 (Claim1, Release1, Claim2), then close
+	// and reopen with persisted commit == 0 so Release1 and Claim2 are parked.
+	fol := newLeftoverTestEngine(t, seed+100)
+	if err := fol.eng.ApplyReplicatedWithCommit(recs[:3], recs[2].LSN); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(1..3): %v", err)
+	}
+	if err := fol.eng.Close(); err != nil {
+		t.Fatalf("follower Close: %v", err)
+	}
+	fol.eng = fol.open(t, true)
+	fol.eng.UnfenceFollower(1)
+
+	// Ship record 4 (Release2) with leaderCommittedLSN covering all 4 records.
+	if err := fol.eng.ApplyReplicatedWithCommit(recs[3:4], recs[3].LSN); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(4): %v", err)
+	}
+	if err := fol.eng.applyCommittedClaimReleases(); err != nil {
+		t.Fatalf("applyCommittedClaimReleases: %v", err)
+	}
+	if ent, hot := hotClaimEntry(t, fol.eng, md); hot && !ent.released {
+		t.Fatalf("follower resurrected released claim tok=%d after ApplyReplicatedWithCommit", ent.token)
+	}
+}
+
+// Concurrent ApplyReplicated(RecReleaseFinalization) racing with
+// applyCommittedClaimReleases applying a parked re-claim must not drop the
+// release or resurrect the re-claim.
+func TestFixClaimRelease_ConcurrentApplyCommittedAndApplyReplicated(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(9850)
+
+	m := newLeftoverTestEngine(t, seed)
+	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+	c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !c1.Claimed() {
+		t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+	}
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		t.Fatalf("Release(1): %v", err)
+	}
+	c2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	if err != nil || !c2.Claimed() {
+		t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
+	}
+	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+		t.Fatalf("Release(2): %v", err)
+	}
+	var recs []wal.Record
+	if err := m.eng.wal.ReplayShardRange(m.eng.shardID, 1, 0, func(rec wal.Record) error {
+		recs = append(recs, cloneEngineWALRecord(rec))
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShardRange: %v", err)
+	}
+	if len(recs) != 4 {
+		t.Fatalf("recorded %d WAL records, want 4", len(recs))
+	}
+
+	fol := newLeftoverTestEngine(t, seed+100)
+	if err := fol.eng.ApplyReplicatedWithCommit(recs[:3], recs[2].LSN); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(1..3): %v", err)
+	}
+	if err := fol.eng.Close(); err != nil {
+		t.Fatalf("follower Close: %v", err)
+	}
+	fol.eng = fol.open(t, true)
+	fol.eng.UnfenceFollower(1)
+	fol.eng.SetCommittedLSN(recs[2].LSN)
+
+	// Pause applyCommittedClaimReleases right before applying the parked re-claim
+	// (2nd yield: 1st is Release(tok1), 2nd is Claim(tok2)).
+	var hits atomic.Int32
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	sim.SetPointHook(func(point string) {
+		if point == "engine.apply_committed_claim.before_apply" && hits.Add(1) == 2 {
+			close(paused)
+			<-release
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- fol.eng.applyCommittedClaimReleases()
+	}()
+	<-paused
+
+	// While Claim(tok2) is paused before apply, it must STILL remain visible in
+	// claimReleasesAwaitingCommit so hasAwaitingClaimOpBefore sees it.
+	ck := claimKeyForMetadata(md)
+	if !fol.eng.hasAwaitingClaimOpBefore(ck, recs[3].LSN) {
+		close(release)
+		t.Fatalf("expected parked Claim(tok2) LSN=%d to remain in claimReleasesAwaitingCommit while applying (applyErr=%v)", recs[2].LSN, <-applyDone)
+	}
+
+	// Race ApplyReplicatedWithCommit(Release(tok2)) concurrently with the paused
+	// applyCommittedClaimReleases.
+	repDone := make(chan error, 1)
+	go func() {
+		repDone <- fol.eng.ApplyReplicatedWithCommit(recs[3:4], recs[3].LSN)
+	}()
+
+	// Give the racing ApplyReplicatedWithCommit goroutine time to enter and block
+	// on applyClaimReleasesMu, then unblock applyCommittedClaimReleases.
+	runtime.Gosched()
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+
+	if err := <-applyDone; err != nil {
+		t.Fatalf("applyCommittedClaimReleases: %v", err)
+	}
+	if err := <-repDone; err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit(4): %v", err)
+	}
+	if err := fol.eng.applyCommittedClaimReleases(); err != nil {
+		t.Fatalf("final applyCommittedClaimReleases: %v", err)
+	}
+	if ent, hot := hotClaimEntry(t, fol.eng, md); hot && !ent.released {
+		t.Fatalf("follower resurrected released claim tok=%d after concurrent applyCommittedClaimReleases + ApplyReplicated", ent.token)
+	}
+}
+
+// Concurrent ClaimFinalizationWithToken and ReleaseFinalizationByID racing with
+// applyCommittedClaimReleases must serialize cleanly without falsely denying a
+// claim after a committed release or silently dropping a release of a parked
+// re-claim.
+func TestFixClaimRelease_ConcurrentApplyCommittedAndClaimOrRelease(t *testing.T) {
+	t.Run("claim waits for in-flight committed release", func(t *testing.T) {
+		ctx := context.Background()
+		seed := uint64(9860)
+		m := newLeftoverTestEngine(t, seed)
+		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+
+		c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c1.Claimed() {
+			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+		}
+		if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+			t.Fatalf("Release(1): %v", err)
+		}
+		_, relLSN, _, _ := m.eng.WALState()
+		if err := m.eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen with persisted commit == 0 so Release(tok1) is parked.
+		m.eng = m.open(t, true)
+		m.eng.Unfence(1)
+		m.eng.SetCommittedLSN(relLSN)
+
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		var once atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "engine.apply_committed_claim.before_apply" && once.CompareAndSwap(false, true) {
+				close(paused)
+				<-release
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		applyDone := make(chan error, 1)
+		go func() {
+			applyDone <- m.eng.applyCommittedClaimReleases()
+		}()
+		<-paused
+
+		type claimRes struct {
+			claimed bool
+			err     error
+		}
+		claimDone := make(chan claimRes, 1)
+		go func() {
+			c, _, cErr := m.eng.ClaimFinalizationWithToken(ctx, md)
+			claimDone <- claimRes{claimed: c.Claimed(), err: cErr}
+		}()
+
+		// ClaimFinalizationWithToken must wait on applyClaimReleasesMu rather than
+		// returning claimed=false while Release(tok1) has not finished applying.
+		select {
+		case res := <-claimDone:
+			close(release)
+			t.Fatalf("ClaimFinalizationWithToken returned early while committed release was mid-apply: claimed=%v err=%v (applyErr=%v)", res.claimed, res.err, <-applyDone)
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-applyDone; err != nil {
+			t.Fatalf("applyCommittedClaimReleases: %v", err)
+		}
+		res := <-claimDone
+		if res.err != nil || !res.claimed {
+			t.Fatalf("ClaimFinalizationWithToken after committed release: claimed=%v err=%v, want claimed=true", res.claimed, res.err)
+		}
+	})
+
+	t.Run("release sees parked re-claim mid-apply", func(t *testing.T) {
+		ctx := context.Background()
+		seed := uint64(9870)
+		m := newLeftoverTestEngine(t, seed)
+		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
+
+		c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c1.Claimed() {
+			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+		}
+		if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+			t.Fatalf("Release(1): %v", err)
+		}
+		c2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c2.Claimed() {
+			t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
+		}
+		_, claim2LSN, _, _ := m.eng.WALState()
+		if err := m.eng.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		m.eng = m.open(t, true)
+		m.eng.Unfence(1)
+		m.eng.SetCommittedLSN(claim2LSN)
+
+		var hits atomic.Int32
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		sim.SetPointHook(func(point string) {
+			if point == "engine.apply_committed_claim.before_apply" && hits.Add(1) == 2 {
+				close(paused)
+				<-release
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		applyDone := make(chan error, 1)
+		go func() {
+			applyDone <- m.eng.applyCommittedClaimReleases()
+		}()
+		<-paused
+
+		// Even while Claim(tok2) is mid-apply, hasPendingParkedClaim must remain
+		// true until Claim(tok2) is installed.
+		if !m.eng.hasPendingParkedClaim(claimKeyForMetadata(md), tok2) {
+			close(release)
+			t.Fatalf("expected hasPendingParkedClaim(tok2=%d) == true while applying (applyErr=%v)", tok2, <-applyDone)
+		}
+
+		relDone := make(chan error, 1)
+		go func() {
+			relDone <- m.eng.ReleaseFinalizationByID(ctx, md, tok2)
+		}()
+
+		runtime.Gosched()
+		time.Sleep(10 * time.Millisecond)
+		close(release)
+
+		if err := <-applyDone; err != nil {
+			t.Fatalf("applyCommittedClaimReleases: %v", err)
+		}
+		if err := <-relDone; err != nil {
+			t.Fatalf("ReleaseFinalizationByID(tok2): %v", err)
+		}
+		c3, _, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c3.Claimed() {
+			t.Fatalf("Claim(3) after concurrent Release(tok2): claimed=%v err=%v, want claimed=true", c3.Claimed(), err)
+		}
+	})
+}
+
+// Verify releaseFinalizationOnce rollback when finishWAL fails under
+// overridePending > 0, and verify hot slot cleanup when an older token's
+// override finishes (including with an error) after a newer token replaced and
+// released the slot.
+func TestFixClaimRelease_OverridePendingFinishFailureRollbackAndTokenMismatchCleanup(t *testing.T) {
+	openStandalone := func(t *testing.T, seed uint64, auxFS sys.FileStore) (*Engine, *sim.SimClock) {
+		t.Helper()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(seed))
+		coldFS := sim.NewSimFS(sim.NewRand(seed + 2))
+		if auxFS == nil {
+			auxFS = sim.NewSimFS(sim.NewRand(seed + 1))
+		}
+		eng, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(4<<20),
+			WithMaxRuns(128),
+			WithAuxMaxEntries(128),
+			WithWALStore(walFS, wal.WithPerShardLSN(true)),
+			WithColdStore(coldFS, cold.WithSyncIO(true)),
+			WithAuxSpillStore(auxFS),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = eng.Close() })
+		return eng, clk
+	}
+
+	t.Run("finishWAL failure rolls back without losing active tok2 even when tok1 override finishes", func(t *testing.T) {
+		ctx := context.Background()
+		eng, _ := openStandalone(t, 9880, nil)
+		md := statev2.Metadata{ID: makeFenceTestRunID(9881)}
+
+		c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c1.Claimed() {
+			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+		}
+		firstCand := markSpilling(t, eng, md)
+		if err := eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+			t.Fatalf("Release(1): %v", err)
+		}
+		c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c2.Claimed() {
+			t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
+		}
+		if ent, hot := hotClaimEntry(t, eng, md); !hot || ent.token != tok2 || ent.overridePending != 1 {
+			t.Fatalf("before Release(2): hot=%v token=%d overridePending=%d, want tok2=%d overridePending=1", hot, ent.token, ent.overridePending, tok2)
+		}
+
+		entered := make(chan struct{})
+		gate := make(chan struct{})
+		injErr := errors.New("injected wal finish failure")
+		eng.SetMutationObserver(func(rec wal.Record, waitLocal func() error) error {
+			if rec.Type == wal.RecReleaseFinalization {
+				close(entered)
+				<-gate
+				return injErr
+			}
+			return waitLocal()
+		})
+		eng.commitTrackingEnabled.Store(false)
+
+		relDone := make(chan error, 1)
+		go func() {
+			relDone <- eng.ReleaseFinalizationByID(ctx, md, tok2)
+		}()
+		<-entered
+
+		// While Release(tok2) is paused in finishWAL, tok2 must stay active and
+		// finishing tok1's spill must NOT free tok2's slot.
+		if c3, _, err := eng.ClaimFinalizationWithToken(ctx, md); err != nil || c3.Claimed() {
+			close(gate)
+			t.Fatalf("Claim(3) while Release(2) paused in finishWAL: claimed=%v err=%v (relErr=%v)", c3.Claimed(), err, <-relDone)
+		}
+		finishSpill(t, eng, firstCand)
+		if ent, hot := hotClaimEntry(t, eng, md); !hot || ent.token != tok2 || ent.released {
+			close(gate)
+			t.Fatalf("after tok1 spill finished during Release(2) wait: hot=%v token=%d released=%v, want active tok2 (relErr=%v)", hot, ent.token, ent.released, <-relDone)
+		}
+
+		// Fail Release(tok2)'s finishWAL: tok2 must remain active with
+		// overridePending==0 and released==false.
+		close(gate)
+		if err := <-relDone; !errors.Is(err, injErr) {
+			t.Fatalf("Release(2) err = %v, want %v", err, injErr)
+		}
+		ent, hot := hotClaimEntry(t, eng, md)
+		if !hot || ent.token != tok2 || ent.released || ent.releasePending || ent.overridePending != 0 {
+			t.Fatalf("after failed Release(2): hot=%v ent=%+v, want active tok2=%d with released=false releasePending=false overridePending=0", hot, ent, tok2)
+		}
+		if c3, _, err := eng.ClaimFinalizationWithToken(ctx, md); err != nil || c3.Claimed() {
+			t.Fatalf("Claim(3) after failed Release(2): claimed=%v err=%v, want claimed=false", c3.Claimed(), err)
+		}
+	})
+
+	t.Run("finishWAL success frees slot when tok1 override already finished concurrently", func(t *testing.T) {
+		ctx := context.Background()
+		eng, _ := openStandalone(t, 9885, nil)
+		md := statev2.Metadata{ID: makeFenceTestRunID(9886)}
+
+		c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c1.Claimed() {
+			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+		}
+		firstCand := markSpilling(t, eng, md)
+		if err := eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+			t.Fatalf("Release(1): %v", err)
+		}
+		c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c2.Claimed() {
+			t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
+		}
+
+		entered := make(chan struct{})
+		gate := make(chan struct{})
+		eng.SetMutationObserver(func(rec wal.Record, waitLocal func() error) error {
+			if rec.Type == wal.RecReleaseFinalization {
+				close(entered)
+				<-gate
+			}
+			return waitLocal()
+		})
+		eng.commitTrackingEnabled.Store(false)
+
+		relDone := make(chan error, 1)
+		go func() {
+			relDone <- eng.ReleaseFinalizationByID(ctx, md, tok2)
+		}()
+		<-entered
+		finishSpill(t, eng, firstCand)
+		close(gate)
+
+		if err := <-relDone; err != nil {
+			t.Fatalf("Release(2): %v", err)
+		}
+		if ent, hot := hotClaimEntry(t, eng, md); hot {
+			t.Fatalf("slot leaked after concurrent tok1 override + Release(2) success: %+v", ent)
+		}
+	})
+
+	t.Run("older token override error frees replaced released slot instead of leaking", func(t *testing.T) {
+		ctx := context.Background()
+		baseAuxFS := sim.NewSimFS(sim.NewRand(9891))
+		var failAux atomic.Bool
+		auxFS := &toggleFailAuxFS{FileStore: baseAuxFS, fail: &failAux, err: errors.New("injected aux spill write failure")}
+		eng, _ := openStandalone(t, 9890, auxFS)
+		md := statev2.Metadata{ID: makeFenceTestRunID(9892)}
+
+		c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c1.Claimed() {
+			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
+		}
+		// Mirror tok1 to auxSpill while keeping it hot with everSpilled=true.
+		_, snapLSN, _, _ := eng.WALState()
+		if err := eng.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
+			t.Fatalf("FlushDirtyForSnapshot: %v", err)
+		}
+		if ent, hot := hotClaimEntry(t, eng, md); !hot || !ent.everSpilled {
+			t.Fatalf("expected tok1 hot with everSpilled=true: hot=%v everSpilled=%v", hot, ent.everSpilled)
+		}
+
+		// Pause Release(tok1) in finishWAL after it has set released=true and
+		// overridePending=1, before it calls auxSpill.SpillClaims.
+		tok1Paused := make(chan struct{})
+		tok1Resume := make(chan struct{})
+		eng.SetMutationObserver(func(rec wal.Record, waitLocal func() error) error {
+			if err := waitLocal(); err != nil {
+				return err
+			}
+			if rec.Type == wal.RecReleaseFinalization {
+				_, tok, dErr := decodeWALReleaseFinalization(rec.Payload)
+				if dErr == nil && tok == tok1 {
+					close(tok1Paused)
+					<-tok1Resume
+				}
+			}
+			return nil
+		})
+		eng.commitTrackingEnabled.Store(false)
+
+		rel1Done := make(chan error, 1)
+		go func() {
+			rel1Done <- eng.ReleaseFinalizationByID(ctx, md, tok1)
+		}()
+		<-tok1Paused
+
+		// Re-acquire tok2 in the hot slot (inheriting overridePending=1 from tok1)
+		// and release tok2 cleanly (slot stays pinned with released=true while
+		// tok1's overridePending==1).
+		c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c2.Claimed() {
+			close(tok1Resume)
+			t.Fatalf("Claim(2): claimed=%v err=%v (rel1Err=%v)", c2.Claimed(), err, <-rel1Done)
+		}
+		if err := eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+			close(tok1Resume)
+			t.Fatalf("Release(2): %v (rel1Err=%v)", err, <-rel1Done)
+		}
+		if ent, hot := hotClaimEntry(t, eng, md); !hot || ent.token != tok2 || !ent.released || ent.overridePending != 1 {
+			close(tok1Resume)
+			t.Fatalf("expected pinned released tok2: hot=%v ent=%+v (rel1Err=%v)", hot, ent, <-rel1Done)
+		}
+
+		// Now fail tok1's auxSpill override write (sErr != nil). Because the slot
+		// now holds released tok2 (!everSpilled) and overridePending drops to 0,
+		// tok1's failure path must free the slot instead of leaking it until TTL.
+		failAux.Store(true)
+		close(tok1Resume)
+		if err := <-rel1Done; err == nil {
+			t.Fatalf("expected Release(1) auxSpill override error, got nil")
+		}
+		if ent, hot := hotClaimEntry(t, eng, md); hot {
+			t.Fatalf("tok2 slot leaked after tok1 override failed: %+v", ent)
+		}
+
+		// Once auxSpill recovers, a new Claim drains tok1's parked override and
+		// acquires the claim cleanly.
+		failAux.Store(false)
+		eng.SetMutationObserver(nil)
+		c3, _, err := eng.ClaimFinalizationWithToken(ctx, md)
+		if err != nil || !c3.Claimed() {
+			t.Fatalf("Claim(3) after auxSpill recovery: claimed=%v err=%v, want claimed=true", c3.Claimed(), err)
+		}
+	})
+}
+
+type toggleFailAuxFS struct {
+	sys.FileStore
+	fail *atomic.Bool
+	err  error
+}
+
+func (f *toggleFailAuxFS) Open(name string) (sys.File, error) {
+	if f.fail.Load() && strings.HasSuffix(name, ".tmp") {
+		return nil, f.err
+	}
+	return f.FileStore.Open(name)
 }

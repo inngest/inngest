@@ -36,8 +36,9 @@ const (
 )
 
 const (
-	defaultIdemTTL  = 24 * time.Hour
-	idemStripeCount = 16
+	defaultIdemTTL      = 24 * time.Hour
+	followerExpiryGrace = time.Hour
+	idemStripeCount     = 16
 
 	idemWALOpClaim      uint8  = 1
 	idemWALOpTombstone  uint8  = 2
@@ -47,6 +48,7 @@ const (
 	idemDiskSnapVersion uint8  = 1
 	idemSnapFilename           = "idem.snap"
 	idemSnapTmpFilename        = "idem.snap.tmp"
+	idemSnapMinItemBytes       = 4 + 4 + 16 + 8 + 1 // acct len + key len + runID + expiresAtMS + tombstoned
 )
 
 var idemSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
@@ -478,12 +480,27 @@ func (s *IdemStore) LookupContext(ctx context.Context, accountID, key string) (u
 	}
 }
 
+// sweepCutoffMS returns the expiration cutoff for background sweeping and
+// snapshot compaction. Followers subtract followerExpiryGrace because they do
+// not observe the primary's wall clock and must not evict entries that are
+// still live on a primary behind their local clock.
+func (s *IdemStore) sweepCutoffMS() int64 {
+	nowMS := s.clock.NowMS()
+	if s.replicaOnly.Load() || s.fenced.Load() {
+		return nowMS - followerExpiryGrace.Milliseconds()
+	}
+	return nowMS
+}
+
 // SweepExpired removes all expired committed entries across all stripes and
 // returns the number of reclaimed entries. Uncommitted entries are preserved so
 // an in-flight overwrite with a shorter expiry cannot drop its prior committed
 // entry before commit.
 func (s *IdemStore) SweepExpired() int {
-	nowMS := s.clock.NowMS()
+	if s.fenced.Load() {
+		return 0
+	}
+	cutoffMS := s.sweepCutoffMS()
 	trackCommit := s.commitTracking.Load()
 	safeLSN := s.committedLSN.Load()
 	removed := 0
@@ -494,7 +511,7 @@ func (s *IdemStore) SweepExpired() int {
 			if trackCommit && ent.walLSN > safeLSN {
 				continue
 			}
-			if nowMS >= ent.expiresAtMS {
+			if cutoffMS >= ent.expiresAtMS {
 				delete(st.entries, k)
 				removed++
 			}
@@ -678,7 +695,7 @@ func (s *IdemStore) ReclaimWAL() error {
 			safeLSN = capLSN
 		}
 	}
-	nowMS := s.clock.NowMS()
+	cutoffMS := s.sweepCutoffMS()
 
 	if s.snapFS != nil {
 		var (
@@ -694,7 +711,7 @@ func (s *IdemStore) ReclaimWAL() error {
 					continue
 				}
 				if ent.walLSN <= safeLSN {
-					if nowMS >= eff.expiresAtMS {
+					if cutoffMS >= eff.expiresAtMS {
 						delete(st.entries, k)
 						continue
 					}
@@ -709,7 +726,7 @@ func (s *IdemStore) ReclaimWAL() error {
 					// An uncommitted overwrite is in flight for an already-committed
 					// entry: emit the prior committed entry into idem.snap so a crash
 					// or deposition rebuild never loses the committed idempotency key.
-					if nowMS < eff.expiresAtMS {
+					if cutoffMS < eff.expiresAtMS {
 						items = append(items, idemSnapItem{mk: k, ent: eff})
 					}
 					if eff.walLSN > 0 && (minPrevLSN == 0 || eff.walLSN < minPrevLSN) {
@@ -791,7 +808,7 @@ func (s *IdemStore) ReclaimWAL() error {
 				continue
 			}
 			if ent.walLSN <= safeLSN {
-				if nowMS >= eff.expiresAtMS {
+				if cutoffMS >= eff.expiresAtMS {
 					delete(st.entries, k)
 					continue
 				}
@@ -1093,11 +1110,10 @@ func (s *IdemStore) drainPendingReplicatedLocked(leaderCommittedLSN uint64) erro
 		return nil
 	}
 
-	nowMS := s.clock.NowMS()
 	applied := 0
 	for applied < drainCount {
 		rec := s.pendingReplicated[applied]
-		if err := s.applyRecordMemory(rec, nowMS); err != nil {
+		if err := s.applyRecordMemory(rec); err != nil {
 			s.consumePendingLocked(applied)
 			return err
 		}
@@ -1134,7 +1150,7 @@ func (s *IdemStore) consumePendingLocked(n int) {
 	s.syncPendingMinLSNLocked()
 }
 
-func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
+func (s *IdemStore) applyRecordMemory(rec wal.Record) error {
 	if rec.Type == wal.RecShardReset {
 		s.term.Store(rec.Term)
 		return nil
@@ -1165,22 +1181,14 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	// the new entry keeps the versions it replaces, as TombstoneWithRunID
-	// does.  a startup replay also applies records that are not committed.
-	// without the versions, idem.snap omits the committed entry, and a
-	// truncate of the record loses the key.  an expired cur that is not
-	// committed can have a live committed version under it, so it is kept too.
+	// The WAL record already carries the primary's resolved post-state (runID
+	// and expiresAtMS). Applying it without consulting the local clock keeps
+	// all replicas deterministic under clock skew and preserves prior versions
+	// in prevs so uncommitted tails can still roll back to the committed entry.
 	cur, exists := st.entries[mk]
-	hasCur := exists && nowMS < cur.expiresAtMS
 	var next idemEntry
 	switch op {
 	case idemWALOpClaim:
-		if nowMS >= expiresAtMS {
-			return nil
-		}
-		if hasCur && cur.tombstoned {
-			return nil
-		}
 		next = idemEntry{
 			runID:       runID,
 			expiresAtMS: expiresAtMS,
@@ -1188,21 +1196,9 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record, nowMS int64) error {
 			walLSN:      rec.LSN,
 		}
 	case idemWALOpTombstone:
-		// an expired tombstone stays in the map until it is committed and
-		// swept.  it supersedes any earlier longer-lived claim for the same
-		// key, so replay cannot resurrect that claim.
-		targetExp := expiresAtMS
-		if hasCur {
-			if cur.expiresAtMS < targetExp {
-				targetExp = cur.expiresAtMS
-			}
-			if runID == (ulid.ULID{}) {
-				runID = cur.runID
-			}
-		}
 		next = idemEntry{
 			runID:       runID,
-			expiresAtMS: targetExp,
+			expiresAtMS: expiresAtMS,
 			tombstoned:  true,
 			walLSN:      rec.LSN,
 		}
@@ -1235,7 +1231,7 @@ func (s *IdemStore) SnapshotUpTo(minCommittedLSN uint64) ([]byte, error) {
 	if minCommittedLSN > 0 && trackCommit && safeLSN < minCommittedLSN {
 		return nil, fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, safeLSN, minCommittedLSN)
 	}
-	nowMS := s.clock.NowMS()
+	cutoffMS := s.sweepCutoffMS()
 	w := newBinWriter(256)
 	w.putUint32(idemSnapMagic)
 	w.putUint8(idemSnapVersion)
@@ -1246,7 +1242,7 @@ func (s *IdemStore) SnapshotUpTo(minCommittedLSN uint64) ([]byte, error) {
 		st.mu.RLock()
 		for k, ent := range st.entries {
 			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, trackCommit)
-			if !ok || nowMS >= eff.expiresAtMS {
+			if !ok || cutoffMS >= eff.expiresAtMS {
 				continue
 			}
 			items = append(items, idemSnapItem{mk: k, ent: eff})
@@ -1300,7 +1296,9 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 		if err != nil {
 			return err
 		}
-		nowMS := s.clock.NowMS()
+		if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
+			return fmt.Errorf("%w: implausible idem snapshot entry count %d (remaining=%d)", ErrInvalidMessage, count, r.remaining())
+		}
 		items = make([]idemSnapItem, 0, count)
 		for range count {
 			acct, err := r.getString()
@@ -1325,16 +1323,14 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 			if err != nil {
 				return err
 			}
-			if nowMS < expMS {
-				items = append(items, idemSnapItem{
-					mk: idemMapKey{accountID: acct, key: key},
-					ent: idemEntry{
-						runID:       runID,
-						expiresAtMS: expMS,
-						tombstoned:  tomb,
-					},
-				})
-			}
+			items = append(items, idemSnapItem{
+				mk: idemMapKey{accountID: acct, key: key},
+				ent: idemEntry{
+					runID:       runID,
+					expiresAtMS: expMS,
+					tombstoned:  tomb,
+				},
+			})
 		}
 		if err := r.checkDone(); err != nil {
 			return err
@@ -1575,7 +1571,9 @@ func (s *IdemStore) readDiskSnapshotFileLocked(filename string) (term, snapLSN, 
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	nowMS := s.clock.NowMS()
+	if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
+		return 0, 0, 0, nil, fmt.Errorf("%w: implausible %s entry count %d (remaining=%d)", ErrInvalidMessage, filename, count, r.remaining())
+	}
 	items = make([]idemSnapItem, 0, count)
 	for range count {
 		acct, err := r.getString()
@@ -1600,16 +1598,14 @@ func (s *IdemStore) readDiskSnapshotFileLocked(filename string) (term, snapLSN, 
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		if nowMS < expMS {
-			items = append(items, idemSnapItem{
-				mk: idemMapKey{accountID: acct, key: key},
-				ent: idemEntry{
-					runID:       runID,
-					expiresAtMS: expMS,
-					tombstoned:  tomb,
-				},
-			})
-		}
+		items = append(items, idemSnapItem{
+			mk: idemMapKey{accountID: acct, key: key},
+			ent: idemEntry{
+				runID:       runID,
+				expiresAtMS: expMS,
+				tombstoned:  tomb,
+			},
+		})
 	}
 	if err := r.checkDone(); err != nil {
 		return 0, 0, 0, nil, err
@@ -1732,7 +1728,6 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			return err
 		}
 		if !bounded || maxLSN > 0 {
-			nowMS := s.clock.NowMS()
 			fromLSN := max(s.wal.Checkpoint(s.shardID), replayFrom)
 			if !bounded && s.commitTracking.Load() {
 				// applyRecordMemory compares with this commit point to link
@@ -1744,7 +1739,7 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 					if rec.LSN > lastLSN {
 						lastLSN = rec.LSN
 					}
-					return s.applyRecordMemory(rec, nowMS)
+					return s.applyRecordMemory(rec)
 				})
 				if err != nil {
 					return err

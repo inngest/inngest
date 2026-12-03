@@ -29,6 +29,7 @@ var (
 	oracleOpsFlag   = flag.Int("statestore.oracle.ops", 0, "operations per seed of TestOracleEngineDifferential, 0 picks 200 to 500")
 	oracleNoClaims  = flag.Bool("statestore.oracle.noclaims", false, "skip the claim operations and checks, to find other differences")
 	oracleTraceFlag = flag.String("statestore.oracle.trace", "", "run name, such as r0, whose claim state is logged after each operation")
+	oracleFaults    = flag.Bool("statestore.oracle.faults", true, "inject I/O errors and crash points into background actions and claim spills")
 )
 
 // errOracleWouldBlock is what the test commit waiter returns when it does not
@@ -37,20 +38,23 @@ var (
 var errOracleWouldBlock = errors.New("oracle: commit wait refused")
 
 type oracleRun struct {
-	live  bool
-	fnVer int
-	key   string
-	steps map[string]string
+	live     bool
+	migrated bool
+	fnVer    int
+	key      string
+	steps    map[string]string
 }
 
 type oracleIdem struct {
-	runID ulid.ULID
-	tomb  bool
+	runID       ulid.ULID
+	tomb        bool
+	expiresAtMS int64
 }
 
 type oracleClaim struct {
-	token    uint64
-	released bool
+	token       uint64
+	expiresAtMS int64
+	released    bool
 }
 
 // oracleState is the committed state that the oracle expects at one LSN.
@@ -79,11 +83,12 @@ type oracleEffect struct {
 // keeps a log of the effect of every WAL record that the replication hook
 // sees.  the state at an LSN is the log applied up to that LSN.
 type oracleEngineHarness struct {
-	t    *testing.T
-	seed uint64
-	ctx  context.Context
-	rng  *sim.Rand
-	clk  *sim.SimClock
+	t        *testing.T
+	seed     uint64
+	ctx      context.Context
+	rng      *sim.Rand
+	faultRNG *sim.Rand
+	clk      *sim.SimClock
 	pclk *processClock
 	eng  *Engine
 	term uint64
@@ -91,6 +96,8 @@ type oracleEngineHarness struct {
 	walFS  *sim.SimFS
 	coldFS *sim.SimFS
 	auxFS  *sim.SimFS
+	// plan injects I/O errors and crash points into the stores of eng.
+	plan *faultPlan
 
 	// pCommit is the chance in percent that the hook commits a record.
 	pCommit int
@@ -124,14 +131,16 @@ type oracleEngineHarness struct {
 func newOracleEngineHarness(t *testing.T, seed uint64) *oracleEngineHarness {
 	rng := sim.NewRand(seed)
 	h := &oracleEngineHarness{
-		t:       t,
-		seed:    seed,
-		ctx:     context.Background(),
-		rng:     rng,
-		clk:     sim.NewSimClock(time.Unix(1_760_900_000, 0)),
+		t:        t,
+		seed:     seed,
+		ctx:      context.Background(),
+		rng:      rng,
+		faultRNG: rng.Derive("faults"),
+		clk:      sim.NewSimClock(time.Unix(1_760_900_000, 0)),
 		walFS:   sim.NewSimFS(rng.Derive("wal")),
 		coldFS:  sim.NewSimFS(rng.Derive("cold")),
 		auxFS:   sim.NewSimFS(rng.Derive("aux")),
+		plan:    &faultPlan{},
 		term:    1,
 		pCommit: 30 + rng.IntN(60),
 		spillAge: []time.Duration{
@@ -159,15 +168,20 @@ func newOracleEngineHarness(t *testing.T, seed uint64) *oracleEngineHarness {
 func (h *oracleEngineHarness) open(t *testing.T, walFS, coldFS, auxFS *sim.SimFS, primary bool) *Engine {
 	t.Helper()
 	pclk := newProcessClock(h.clk)
+	plan := &faultPlan{}
+	if primary {
+		plan = h.plan
+		plan.reset()
+	}
 	opts := []Option{
 		WithClock(pclk),
 		WithShardID(1),
 		WithArenaBytes(16 << 20),
 		WithMaxRuns(512),
 		WithAuxMaxEntries(1024),
-		WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(1024)),
-		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
+		WithWALStore(newFaultFS(walFS, "wal", plan), wal.WithPerShardLSN(true), wal.WithSegmentBytes(1024)),
+		WithColdStore(newFaultFS(coldFS, "cold", plan), cold.WithSyncIO(true)),
+		WithAuxSpillStore(newFaultFS(auxFS, "aux", plan)),
 		WithAuxSpillAge(h.spillAge),
 		WithClaimTTL(2 * time.Hour),
 		WithCommitTracking(true),
@@ -716,12 +730,31 @@ func (h *oracleEngineHarness) opReleaseDuringSpill() {
 	md := statev2.Metadata{ID: id}
 	ck := claimKeyForMetadata(md)
 
+	// Drain any pending claim release overrides before starting the simulated
+	// spill so ReleaseFinalizationByID does not contend on auxSpillMu while
+	// ent.spilling is set.
+	if err := e.applyCommittedClaimReleases(); err != nil {
+		if !errors.Is(err, sim.ErrInjectedIO) {
+			h.fail("ReleaseDuringSpill: applyCommittedClaimReleases: %v", err)
+		}
+		return
+	}
+
 	e.lifecycleMu.RLock(0)
-	e.auxSpillMu.Lock()
 	st := e.claims.stripeFor(ck)
 	st.mu.Lock()
 	slot := st.findSlotLocked(ck)
+	if slot == NilSlot {
+		st.mu.Unlock()
+		e.lifecycleMu.RUnlock(0)
+		return
+	}
 	ent := &st.slots[slot]
+	if !ent.occupied || ent.released || ent.spilling || ent.walLSN > committed {
+		st.mu.Unlock()
+		e.lifecycleMu.RUnlock(0)
+		return
+	}
 	ent.spilling = true
 	maxLSN := ent.walLSN
 	cand := spilledClaimEntry{
@@ -730,38 +763,38 @@ func (h *oracleEngineHarness) opReleaseDuringSpill() {
 		ExpiresAtMS: ent.expiresAtMS,
 	}
 	st.mu.Unlock()
+	e.lifecycleMu.RUnlock(0)
 
 	token := cand.Token
 	h.beginOp()
-	done := make(chan error, 1)
-	go func() {
-		done <- e.ReleaseFinalizationByID(h.ctx, md, token)
-	}()
-	var relErr error
-	finished := false
-	select {
-	case relErr = <-done:
-		finished = true
-	case <-time.After(300 * time.Millisecond):
-		h.stats["release-blocked-by-spill"]++
-	}
+	relErr := e.ReleaseFinalizationByID(h.ctx, md, token)
+
+	e.lifecycleMu.RLock(0)
+	e.auxSpillMu.Lock()
 	spillErr := e.persistCommittedBeforeAuxWrite(maxLSN, committed)
 	if spillErr != nil {
 		e.rollbackSpillingClaims([]spilledClaimEntry{cand})
 	} else {
+		// with faults, the first SpillClaims fails in half of the cases, as
+		// an aux disk error does.
+		injected := *oracleFaults && h.faultRNG.IntN(2) == 0
+		if injected {
+			h.plan.arm("aux-write", 1, 0)
+			h.stats["spill-write-error"]++
+		}
 		_, _, spillErr = e.commitSpilledClaimsLocked([]spilledClaimEntry{cand}, st)
+		if injected {
+			h.plan.disarm()
+		}
 		if spillErr == nil && maxLSN > 0 {
 			advanceAtomicMax(&e.auxSpillMaxLSN, maxLSN)
 		}
 	}
 	e.auxSpillMu.Unlock()
 	e.lifecycleMu.RUnlock(0)
-	if !finished {
-		relErr = <-done
-	}
 	desc := fmt.Sprintf("ReleaseDuringSpill(%s,%d)", h.runName(id.RunID), token)
 	h.note("%s = %v spill=%v", desc, relErr, spillErr)
-	if spillErr != nil {
+	if spillErr != nil && !errors.Is(spillErr, sim.ErrInjectedIO) {
 		h.fail("%s: spill: %v", desc, spillErr)
 	}
 	if !allowedErr(relErr) {
@@ -791,19 +824,28 @@ func (h *oracleEngineHarness) background() {
 		err  error
 	)
 	h.beginOp()
+	if *oracleFaults && h.faultRNG.IntN(100) < 20 {
+		// an I/O error in one store, or a crash at one of the next writes,
+		// syncs or renames of the action.
+		if h.faultRNG.IntN(2) == 0 {
+			h.plan.arm([]string{"aux-write", "cold-write", "fsync", "rename"}[h.faultRNG.IntN(4)], 1, 0)
+		} else {
+			h.plan.arm("", 0, 1+h.faultRNG.IntN(6))
+		}
+	}
 	switch roll := h.rng.IntN(100); {
 	case roll < 20:
 		tailState := h.stateAt(h.tail)
 		id, ok := h.pickID(tailState)
 		if !ok {
+			h.plan.disarm()
 			return
 		}
 		name = fmt.Sprintf("FlushRun(%s)", h.runName(id.RunID))
 		err = e.FlushRun(id.RunID)
-		if err != nil && !errors.Is(err, errOracleWouldBlock) && !statev2.IsRunNotFound(err) {
-			h.note("%s = %v", name, err)
+		if errors.Is(err, errOracleWouldBlock) || statev2.IsRunNotFound(err) {
+			err = nil
 		}
-		err = nil
 	case roll < 30:
 		name = "FlushAgedRuns"
 		_, err = e.FlushAgedRuns()
@@ -858,7 +900,19 @@ func (h *oracleEngineHarness) background() {
 	h.stats[strings.FieldsFunc(name, func(r rune) bool {
 		return r == '(' || r == '='
 	})[0]]++
-	if err != nil && !errors.Is(err, errOracleWouldBlock) {
+	hits, crashed := h.plan.disarm()
+	if len(hits) > 0 {
+		h.note("%s faults: %v", name, hits)
+		h.stats["fault"]++
+	}
+	if crashed || storeHalted(e) {
+		// the process died inside the action, or a store stopped after a
+		// failed sync.  a new process starts from the files.
+		h.stats["crash-point"]++
+		h.restart(true)
+		return
+	}
+	if err != nil && !errors.Is(err, errOracleWouldBlock) && !errors.Is(err, sim.ErrInjectedIO) {
 		h.fail("%s: unexpected error %v", name, err)
 	}
 	h.endOp(name, nil)
@@ -870,7 +924,19 @@ func (h *oracleEngineHarness) background() {
 // --- restart, truncate and snapshot ---
 
 func (h *oracleEngineHarness) crashOrClose() {
-	if h.rng.IntN(2) == 0 {
+	h.restart(h.rng.IntN(2) != 0)
+}
+
+// storeHalted reports whether the WAL or the cold store of e stopped after a
+// failed sync.  the process must restart.
+func storeHalted(e *Engine) bool {
+	return (e.wal != nil && e.wal.Halted()) || (e.cold != nil && e.cold.Halted())
+}
+
+// restart stops the engine with a power loss when hard, else with a clean
+// close, and opens it again from its files.
+func (h *oracleEngineHarness) restart(hard bool) {
+	if !hard {
 		h.note("Close")
 		if err := h.eng.Close(); err != nil {
 			h.fail("Close: %v", err)

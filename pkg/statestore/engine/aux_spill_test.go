@@ -1580,6 +1580,1115 @@ func TestAuxSpillLookupClaimIgnoresStaleReleaseToken(t *testing.T) {
 	}
 }
 
+func TestAuxSpillPartialCompactionPreservesOlderTokenRelease(t *testing.T) {
+	t.Run("direct_partial_compaction", func(t *testing.T) {
+		rng := sim.NewRand(9701)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		k := makeRandomDigest(rng)
+
+		// Segment 1 (uncompacted older segment): active T1=10.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		// Segment 2: active T2=20.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 20, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+		// Segment 3: release tombstone for older token T1=10.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 3: %v", err)
+		}
+
+		// Compact only Segments 2 & 3, leaving Segment 1 uncompacted.
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("compactPrefixWriteLocked(2): %v", err)
+		}
+		if st := store.Stats(); st.ClaimSegments != 2 {
+			t.Fatalf("ClaimSegments after partial compaction = %d, want 2", st.ClaimSegments)
+		}
+
+		// Before releasing T2, T2 must remain active.
+		got, found, err := store.LookupClaim(k, baseMS)
+		if err != nil || !found || got.Token != 20 {
+			t.Fatalf("LookupClaim before releasing T2 = (%+v, %v, %v), want Token=20", got, found, err)
+		}
+
+		// Release T2 in Segment 4: T1 in Segment 1 must NOT be resurrected.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 20, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims release T2: %v", err)
+		}
+		if got, found, err := store.LookupClaim(k, baseMS); err != nil || found {
+			t.Fatalf("LookupClaim after releasing T2 = (%+v, %v, %v), want not found (must not resurrect T1)", got, found, err)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if got, found, err := reopened.LookupClaim(k, baseMS); err != nil || found {
+			t.Fatalf("LookupClaim after reopen = (%+v, %v, %v), want not found", got, found, err)
+		}
+	})
+
+	t.Run("automatic_prefix_compaction", func(t *testing.T) {
+		rng := sim.NewRand(9702)
+		baseMS := int64(1_700_000_000_000)
+		expHour1 := baseMS + auxSpillHourBucketMS + 60_000
+		expHour2 := baseMS + 2*auxSpillHourBucketMS + 60_000
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		k := makeRandomDigest(rng)
+
+		// Segment 1 in hour bucket 1: active T1=10.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: expHour1, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		// Segment 2 in hour bucket 2: active T2=20.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 20, ExpiresAtMS: expHour2, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+		// Segment 3 in hour bucket 2: release tombstone for T1=10.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: expHour2, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 3: %v", err)
+		}
+
+		// Spill enough filler segments in hour bucket 2 to exceed auxSpillMaxSegments
+		// and trigger automatic newest-prefix compaction of hour bucket 2 while
+		// Segment 1 (hour bucket 1) stays uncompacted.
+		for i := 0; i < auxSpillMaxSegments-2; i++ {
+			if err := store.SpillClaims([]spilledClaimEntry{
+				{
+					Key:         makeRandomDigest(rng),
+					Token:       uint64(100 + i),
+					ExpiresAtMS: expHour2,
+				},
+			}); err != nil {
+				t.Fatalf("SpillClaims filler %d: %v", i, err)
+			}
+		}
+		if st := store.Stats(); st.ClaimSegments != 2 {
+			t.Fatalf("ClaimSegments after automatic partial compaction = %d, want 2", st.ClaimSegments)
+		}
+
+		got, found, err := store.LookupClaim(k, baseMS)
+		if err != nil || !found || got.Token != 20 {
+			t.Fatalf("LookupClaim before releasing T2 = (%+v, %v, %v), want Token=20", got, found, err)
+		}
+
+		// Release T2: T1 in Segment 1 must NOT be resurrected.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 20, ExpiresAtMS: expHour2, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims release T2: %v", err)
+		}
+		if got, found, err := store.LookupClaim(k, baseMS); err != nil || found {
+			t.Fatalf("LookupClaim after releasing T2 = (%+v, %v, %v), want not found", got, found, err)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		simFS.Crash(sim.PowerLossReorderSubset)
+		reopened, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("reopen after crash: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if got, found, err := reopened.LookupClaim(k, baseMS); err != nil || found {
+			t.Fatalf("LookupClaim after crash+reopen = (%+v, %v, %v), want not found", got, found, err)
+		}
+	})
+
+	t.Run("t2_expires_does_not_resurrect_released_t1", func(t *testing.T) {
+		rng := sim.NewRand(9703)
+		baseMS := int64(1_700_000_000_000)
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		k := makeRandomDigest(rng)
+		// Seg 1: T1 active until +10s.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: baseMS + 10_000, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		// Seg 2: T2 active until +2s.
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 20, ExpiresAtMS: baseMS + 2_000, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+		// Seg 3: T1 released (tombstone valid until +10s).
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: baseMS + 10_000, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 3: %v", err)
+		}
+
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("compactPrefixWriteLocked(2): %v", err)
+		}
+
+		// At +1s, T2 is still active.
+		got, found, err := store.LookupClaim(k, baseMS+1_000)
+		if err != nil || !found || got.Token != 20 {
+			t.Fatalf("LookupClaim(+1s) = (%+v, %v, %v), want Token=20", got, found, err)
+		}
+		// At +3s, T2 has expired and T1 was released; LookupClaim must return not found.
+		if got, found, err := store.LookupClaim(k, baseMS+3_000); err != nil || found {
+			t.Fatalf("LookupClaim(+3s) = (%+v, %v, %v), want not found", got, found, err)
+		}
+	})
+}
+
+func TestAuxSpillFullCompactionDropsReleasedTokensAndPreservesActiveAcrossReopen(t *testing.T) {
+	t.Run("direct_full_compaction_drops_released_and_preserves_max_token", func(t *testing.T) {
+		rng := sim.NewRand(9704)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		kReleased := makeRandomDigest(rng)
+		kActive := makeRandomDigest(rng)
+		kHighReleased := makeRandomDigest(rng)
+
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+			{Key: kActive, Token: 15, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 20, ExpiresAtMS: expMS, IsReleased: false},
+			{Key: kHighReleased, Token: 100, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+			{Key: kReleased, Token: 20, ExpiresAtMS: expMS, IsReleased: true},
+			{Key: kHighReleased, Token: 100, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 3: %v", err)
+		}
+
+		// Full compaction of all 3 segments drops all released tokens cleanly.
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 3, baseMS)
+		store.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("compactPrefixWriteLocked(3): %v", err)
+		}
+
+		st := store.Stats()
+		if st.ClaimSegments != 1 || st.ClaimEntries != 1 {
+			t.Fatalf("Stats after full compaction = %+v, want 1 segment and 1 active entry", st)
+		}
+
+		verify := func(s *auxSpillStore, label string) {
+			t.Helper()
+			if got, found, err := s.LookupClaim(kReleased, baseMS); err != nil || found {
+				t.Fatalf("%s LookupClaim(kReleased) = (%+v, %v, %v), want not found", label, got, found, err)
+			}
+			if got, found, err := s.LookupClaim(kHighReleased, baseMS); err != nil || found {
+				t.Fatalf("%s LookupClaim(kHighReleased) = (%+v, %v, %v), want not found", label, got, found, err)
+			}
+			got, found, err := s.LookupClaim(kActive, baseMS)
+			if err != nil || !found || got.Token != 15 || got.IsReleased {
+				t.Fatalf("%s LookupClaim(kActive) = (%+v, %v, %v), want active Token=15", label, got, found, err)
+			}
+		}
+		verify(store, "before reopen")
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		simFS.Crash(sim.PowerLossReorderSubset)
+		reopened, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		verify(reopened, "after reopen")
+		if got := reopened.MaxClaimToken(); got != 100 {
+			t.Fatalf("MaxClaimToken after reopen = %d, want 100", got)
+		}
+	})
+
+	t.Run("all_released_full_compaction_removes_all_segments", func(t *testing.T) {
+		rng := sim.NewRand(9705)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		k := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims active: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims release: %v", err)
+		}
+
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("compactPrefixWriteLocked(2): %v", err)
+		}
+
+		if st := store.Stats(); st.ClaimSegments != 0 || st.ClaimEntries != 0 {
+			t.Fatalf("Stats after all-released full compaction = %+v, want 0 segments / 0 entries", st)
+		}
+		if got, found, err := store.LookupClaim(k, baseMS); err != nil || found {
+			t.Fatalf("LookupClaim after all-released full compaction = (%+v, %v, %v), want not found", got, found, err)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if st := reopened.Stats(); st.ClaimSegments != 0 || st.ClaimEntries != 0 {
+			t.Fatalf("reopened Stats = %+v, want 0 segments / 0 entries", st)
+		}
+		if got, found, err := reopened.LookupClaim(k, baseMS); err != nil || found {
+			t.Fatalf("reopened LookupClaim = (%+v, %v, %v), want not found", got, found, err)
+		}
+	})
+
+	t.Run("automatic_full_compaction_same_hour_bucket", func(t *testing.T) {
+		rng := sim.NewRand(9706)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS + 60_000
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		kReleased := makeRandomDigest(rng)
+		kActive := makeRandomDigest(rng)
+
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+			{Key: kActive, Token: 11, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 20, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+			{Key: kReleased, Token: 20, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 3: %v", err)
+		}
+
+		const fillers = auxSpillMaxSegments - 2
+		for i := 0; i < fillers; i++ {
+			if err := store.SpillClaims([]spilledClaimEntry{
+				{
+					Key:         makeRandomDigest(rng),
+					Token:       uint64(100 + i),
+					ExpiresAtMS: expMS,
+				},
+			}); err != nil {
+				t.Fatalf("SpillClaims filler %d: %v", i, err)
+			}
+		}
+
+		// All 29 segments share one hour bucket, so automatic compaction merges
+		// all of them into 1 segment and drops the 2 released entries on kReleased.
+		wantEntries := int64(1 + fillers)
+		if st := store.Stats(); st.ClaimSegments != 1 || st.ClaimEntries != wantEntries {
+			t.Fatalf("Stats after automatic full compaction = %+v, want 1 segment / %d entries", st, wantEntries)
+		}
+		if got, found, err := store.LookupClaim(kReleased, baseMS); err != nil || found {
+			t.Fatalf("LookupClaim(kReleased) = (%+v, %v, %v), want not found", got, found, err)
+		}
+		if got, found, err := store.LookupClaim(kActive, baseMS); err != nil || !found || got.Token != 11 {
+			t.Fatalf("LookupClaim(kActive) = (%+v, %v, %v), want Token=11", got, found, err)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if got, found, err := reopened.LookupClaim(kReleased, baseMS); err != nil || found {
+			t.Fatalf("reopened LookupClaim(kReleased) = (%+v, %v, %v), want not found", got, found, err)
+		}
+		if got, found, err := reopened.LookupClaim(kActive, baseMS); err != nil || !found || got.Token != 11 {
+			t.Fatalf("reopened LookupClaim(kActive) = (%+v, %v, %v), want Token=11", got, found, err)
+		}
+	})
+}
+
+func TestAuxSpillClaimMultiTokenPageBoundaryAndDeterminism(t *testing.T) {
+	rng := sim.NewRand(9707)
+	baseMS := int64(1_700_000_000_000)
+	expMS := baseMS + 2*auxSpillHourBucketMS
+	clock := sim.NewSimClock(time.UnixMilli(baseMS))
+	simFS := sim.NewSimFS(rng)
+	simFS.SetRequireAlignedIO(4096)
+
+	store, err := openAuxSpillStore(simFS, clock)
+	if err != nil {
+		t.Fatalf("openAuxSpillStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Build 84 keys strictly smaller than targetKey so targetKey's entries span
+	// the boundary between page 0 (slot 84) and page 1 (slots 0 and 1).
+	var targetKey [16]byte
+	targetKey[0] = 0x80
+
+	// Segment 1 (older): active T1=10 and T2=20 on targetKey.
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: targetKey, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+		{Key: targetKey, Token: 20, ExpiresAtMS: expMS, IsReleased: false},
+	}); err != nil {
+		t.Fatalf("SpillClaims seg 1: %v", err)
+	}
+
+	// Segment 2: 84 smaller keys + (targetKey, T3=30, active) at page 0 slot 84
+	// + (targetKey, T2=20, released) at page 1 slot 0
+	// + (targetKey, T1=10, released) at page 1 slot 1.
+	batch := make([]spilledClaimEntry, 0, auxSpillEntriesPerPage+2)
+	for i := 0; i < auxSpillEntriesPerPage-1; i++ {
+		var k [16]byte
+		k[0] = 0x10
+		k[15] = byte(i)
+		batch = append(batch, spilledClaimEntry{
+			Key:         k,
+			Token:       uint64(1000 + i),
+			ExpiresAtMS: expMS,
+		})
+	}
+	batch = append(batch,
+		spilledClaimEntry{Key: targetKey, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+		spilledClaimEntry{Key: targetKey, Token: 20, ExpiresAtMS: expMS, IsReleased: true},
+		spilledClaimEntry{Key: targetKey, Token: 30, ExpiresAtMS: expMS, IsReleased: false},
+	)
+	if err := store.SpillClaims(batch); err != nil {
+		t.Fatalf("SpillClaims seg 2: %v", err)
+	}
+
+	// Confirm the entries actually straddle the page 0 -> page 1 boundary.
+	store.mu.RLock()
+	seg2 := store.claimSegs[0]
+	if seg2.dataPageCount != 2 || seg2.fenceKeys[1] != targetKey {
+		store.mu.RUnlock()
+		t.Fatalf("expected seg2 to span 2 pages with fenceKeys[1]==targetKey, got dataPageCount=%d fenceKeys=%x",
+			seg2.dataPageCount, seg2.fenceKeys)
+	}
+	store.mu.RUnlock()
+
+	// Before releasing T3: T3=30 on page 0 slot 84 must be found.
+	got, found, err := store.LookupClaim(targetKey, baseMS)
+	if err != nil || !found || got.Token != 30 {
+		t.Fatalf("LookupClaim(targetKey) before releasing T3 = (%+v, %v, %v), want Token=30", got, found, err)
+	}
+
+	// Release T3 in Segment 3: LookupClaim must scan both page 0 and page 1 of
+	// Segment 2, pick up the T2 & T1 release tombstones on page 1, and NOT
+	// resurrect T1 or T2 from Segment 1.
+	if err := store.SpillClaims([]spilledClaimEntry{
+		{Key: targetKey, Token: 30, ExpiresAtMS: expMS, IsReleased: true},
+	}); err != nil {
+		t.Fatalf("SpillClaims release T3: %v", err)
+	}
+	if got, found, err := store.LookupClaim(targetKey, baseMS); err != nil || found {
+		t.Fatalf("LookupClaim(targetKey) after releasing T3 = (%+v, %v, %v), want not found", got, found, err)
+	}
+
+	// Determinism check: dedupeAndSortClaims must return identical order for
+	// distinct (Key, Token) entries regardless of input order.
+	kA := [16]byte{0x01}
+	kB := [16]byte{0x02}
+	in1 := []spilledClaimEntry{
+		{Key: kB, Token: 5, ExpiresAtMS: expMS, IsReleased: true},
+		{Key: kA, Token: 1, ExpiresAtMS: expMS, IsReleased: false},
+		{Key: kA, Token: 9, ExpiresAtMS: expMS, IsReleased: true},
+		{Key: kB, Token: 8, ExpiresAtMS: expMS, IsReleased: false},
+	}
+	in2 := []spilledClaimEntry{in1[3], in1[2], in1[0], in1[1]}
+	out1 := dedupeAndSortClaims(in1)
+	out2 := dedupeAndSortClaims(in2)
+	if len(out1) != len(out2) || len(out1) != 4 {
+		t.Fatalf("dedupeAndSortClaims len mismatch: %d vs %d", len(out1), len(out2))
+	}
+	for i := range out1 {
+		if out1[i] != out2[i] {
+			t.Fatalf("dedupeAndSortClaims nondeterministic at [%d]: %+v vs %+v", i, out1[i], out2[i])
+		}
+	}
+	if out1[0].Key != kA || out1[0].Token != 9 || out1[1].Key != kA || out1[1].Token != 1 ||
+		out1[2].Key != kB || out1[2].Token != 8 || out1[3].Key != kB || out1[3].Token != 5 {
+		t.Fatalf("unexpected dedupeAndSortClaims order: %+v", out1)
+	}
+}
+
+type hookSyncRemoveFS struct {
+	sys.FileStore
+	onRemove  func(name string) error
+	onSyncDir func() error
+}
+
+func (f *hookSyncRemoveFS) Remove(name string) error {
+	if f.onRemove != nil {
+		if err := f.onRemove(name); err != nil {
+			return err
+		}
+	}
+	return f.FileStore.Remove(name)
+}
+
+func (f *hookSyncRemoveFS) SyncDir() error {
+	if f.onSyncDir != nil {
+		if err := f.onSyncDir(); err != nil {
+			return err
+		}
+	}
+	return f.FileStore.SyncDir()
+}
+
+func TestAuxSpillPinSegmentsDoesNotBlockSpillPruneOrClose(t *testing.T) {
+	t.Run("spills_past_max_segments_and_prune_nonblocking", func(t *testing.T) {
+		rng := sim.NewRand(9801)
+		baseMS := int64(1_700_000_000_000)
+		expShort := baseMS + 1000
+		expLong := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		// Fill up to auxSpillMaxSegments claim segments plus 1 idem segment.
+		for i := 0; i < auxSpillMaxSegments; i++ {
+			if err := store.SpillClaims([]spilledClaimEntry{
+				{Key: makeRandomDigest(rng), Token: uint64(i + 1), ExpiresAtMS: expShort},
+			}); err != nil {
+				t.Fatalf("SpillClaims %d: %v", i, err)
+			}
+		}
+		if err := store.SpillIdem([]spilledIdemEntry{
+			{Key: makeRandomDigest(rng), RunID: rng.NewULID(uint64(baseMS)), ExpiresAtMS: expShort},
+		}); err != nil {
+			t.Fatalf("SpillIdem: %v", err)
+		}
+
+		pinned, unpin, err := store.PinSegments()
+		if err != nil {
+			t.Fatalf("PinSegments: %v", err)
+		}
+		if len(pinned) != auxSpillMaxSegments+1 {
+			t.Fatalf("len(pinned) = %d, want %d", len(pinned), auxSpillMaxSegments+1)
+		}
+
+		// PruneExpired must not block on pinned expired segments.
+		pruneDone := make(chan error, 1)
+		go func() {
+			removed, pErr := store.PruneExpired(expShort + 1000)
+			if pErr != nil {
+				pruneDone <- pErr
+				return
+			}
+			if removed != 0 {
+				pruneDone <- fmt.Errorf("PruneExpired removed %d while pinned, want 0", removed)
+				return
+			}
+			pruneDone <- nil
+		}()
+		select {
+		case pErr := <-pruneDone:
+			if pErr != nil {
+				t.Fatalf("PruneExpired while pinned: %v", pErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("PruneExpired blocked while PinSegments held")
+		}
+
+		// SpillClaims past auxSpillMaxSegments must not block while pinned.
+		var newKeys [3][16]byte
+		spillDone := make(chan error, 1)
+		go func() {
+			for i := range newKeys {
+				newKeys[i] = makeRandomDigest(rng)
+				if sErr := store.SpillClaims([]spilledClaimEntry{
+					{Key: newKeys[i], Token: uint64(1000 + i), ExpiresAtMS: expLong},
+				}); sErr != nil {
+					spillDone <- sErr
+					return
+				}
+			}
+			spillDone <- nil
+		}()
+		select {
+		case sErr := <-spillDone:
+			if sErr != nil {
+				t.Fatalf("SpillClaims while pinned: %v", sErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("SpillClaims blocked while PinSegments held")
+		}
+
+		// An unpinned expired segment added later is still pruned without blocking.
+		if err := store.SpillIdem([]spilledIdemEntry{
+			{Key: makeRandomDigest(rng), RunID: rng.NewULID(uint64(baseMS + 1)), ExpiresAtMS: expShort},
+		}); err != nil {
+			t.Fatalf("SpillIdem unpinned expired: %v", err)
+		}
+		removed, err := store.PruneExpired(expShort + 1000)
+		if err != nil || removed != 1 {
+			t.Fatalf("PruneExpired(mixed) = (%d, %v), want (1, nil)", removed, err)
+		}
+
+		// Every pinned segment must still be readable via ReadSegmentChunk.
+		var pageBuf [auxSpillPageSize]byte
+		for _, info := range pinned {
+			n, rErr := store.ReadSegmentChunk(info.Filename, 0, pageBuf[:])
+			if rErr != nil || n != auxSpillPageSize {
+				t.Fatalf("ReadSegmentChunk(%s) = (%d, %v), want (%d, nil)", info.Filename, n, rErr, auxSpillPageSize)
+			}
+		}
+
+		// Newly spilled claims are visible via LookupClaim.
+		for i, k := range newKeys {
+			got, found, lErr := store.LookupClaim(k, expShort+1000)
+			if lErr != nil || !found || got.Token != uint64(1000+i) {
+				t.Fatalf("LookupClaim(newKeys[%d]) = (%+v, %v, %v), want Token=%d", i, got, found, lErr, 1000+i)
+			}
+		}
+
+		// Release snapshot pin (calling twice to check idempotency).
+		unpin()
+		unpin()
+
+		// Now PruneExpired removes all previously pinned expired segments.
+		removed, err = store.PruneExpired(expShort + 1000)
+		if err != nil || removed != auxSpillMaxSegments+1 {
+			t.Fatalf("PruneExpired after unpin = (%d, %v), want (%d, nil)", removed, err, auxSpillMaxSegments+1)
+		}
+		st := store.Stats()
+		if st.IdemSegments != 0 || st.ClaimSegments != 1 {
+			t.Fatalf("Stats after unpin+prune = %+v, want IdemSegments=0 ClaimSegments=1", st)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if open := simFS.Stats().OpenHandles; open != 0 {
+			t.Fatalf("OpenHandles = %d, want 0", open)
+		}
+	})
+
+	t.Run("concurrent_pin_during_compaction_aborts_cleanly", func(t *testing.T) {
+		rng := sim.NewRand(9802)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		inCompactRead := make(chan struct{})
+		resumeCompactRead := make(chan struct{})
+		var armed atomic.Bool
+		wrappedFS := &hookPreadFS{
+			FileStore: simFS,
+			onPread: func(string, int64, int) {
+				if armed.CompareAndSwap(true, false) {
+					close(inCompactRead)
+					<-resumeCompactRead
+				}
+			},
+		}
+
+		store, err := openAuxSpillStore(wrappedFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		k1 := makeRandomDigest(rng)
+		k2 := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k1, Token: 10, ExpiresAtMS: expMS},
+		}); err != nil {
+			t.Fatalf("SpillClaims 1: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k2, Token: 20, ExpiresAtMS: expMS},
+		}); err != nil {
+			t.Fatalf("SpillClaims 2: %v", err)
+		}
+
+		armed.Store(true)
+		compactDone := make(chan error, 1)
+		go func() {
+			store.writeMu.Lock()
+			cErr := store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+			store.writeMu.Unlock()
+			compactDone <- cErr
+		}()
+
+		<-inCompactRead
+
+		// Pin segments after compaction started reading targets.
+		pinned, unpin, err := store.PinSegments()
+		if err != nil {
+			t.Fatalf("PinSegments: %v", err)
+		}
+		if len(pinned) != 2 {
+			t.Fatalf("len(pinned) = %d, want 2", len(pinned))
+		}
+
+		close(resumeCompactRead)
+
+		select {
+		case cErr := <-compactDone:
+			if cErr != nil {
+				t.Fatalf("compactPrefixWriteLocked: %v", cErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("compactPrefixWriteLocked blocked on concurrent PinSegments")
+		}
+
+		// Both pinned segments must still exist and be readable, with no orphan compacted file.
+		if st := store.Stats(); st.ClaimSegments != 2 {
+			t.Fatalf("ClaimSegments = %d, want 2", st.ClaimSegments)
+		}
+		names, err := simFS.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		segCount := 0
+		for _, name := range names {
+			if _, _, ok := parseAuxSpillSegName(name); ok {
+				segCount++
+			}
+		}
+		if segCount != 2 {
+			t.Fatalf("on-disk seg files = %d (%v), want 2", segCount, names)
+		}
+		var pageBuf [auxSpillPageSize]byte
+		for _, info := range pinned {
+			if n, rErr := store.ReadSegmentChunk(info.Filename, 0, pageBuf[:]); rErr != nil || n != auxSpillPageSize {
+				t.Fatalf("ReadSegmentChunk(%s) = (%d, %v), want (%d, nil)", info.Filename, n, rErr, auxSpillPageSize)
+			}
+		}
+
+		unpin()
+
+		// Once unpinned, compaction completes cleanly.
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("compactPrefixWriteLocked after unpin: %v", err)
+		}
+		if st := store.Stats(); st.ClaimSegments != 1 {
+			t.Fatalf("ClaimSegments after unpin compaction = %d, want 1", st.ClaimSegments)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if open := simFS.Stats().OpenHandles; open != 0 {
+			t.Fatalf("OpenHandles = %d, want 0", open)
+		}
+	})
+
+	t.Run("close_while_pinned_does_not_deadlock", func(t *testing.T) {
+		rng := sim.NewRand(9803)
+		baseMS := int64(1_700_000_000_000)
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: makeRandomDigest(rng), Token: 1, ExpiresAtMS: baseMS + 1000},
+		}); err != nil {
+			t.Fatalf("SpillClaims: %v", err)
+		}
+
+		_, unpin, err := store.PinSegments()
+		if err != nil {
+			t.Fatalf("PinSegments: %v", err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- store.Close()
+		}()
+		select {
+		case cErr := <-closeDone:
+			if cErr != nil {
+				t.Fatalf("Close: %v", cErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Close deadlocked while PinSegments was held")
+		}
+
+		unpin()
+		if open := simFS.Stats().OpenHandles; open != 0 {
+			t.Fatalf("OpenHandles = %d, want 0", open)
+		}
+	})
+}
+
+func TestAuxSpillFullCompactionSyncDirErrorStopsBeforeUnlinkingNewerTombstones(t *testing.T) {
+	t.Run("intermediate_syncdir_error_preserves_newer_tombstone_with_new_seg", func(t *testing.T) {
+		rng := sim.NewRand(9811)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		var (
+			failOnSyncCall atomic.Int32
+			syncCalls      atomic.Int32
+			removedMu      sync.Mutex
+			removedNames   []string
+		)
+		wrappedFS := &hookSyncRemoveFS{
+			FileStore: simFS,
+			onRemove: func(name string) error {
+				removedMu.Lock()
+				removedNames = append(removedNames, name)
+				removedMu.Unlock()
+				return nil
+			},
+			onSyncDir: func() error {
+				n := syncCalls.Add(1)
+				if target := failOnSyncCall.Load(); target > 0 && n == target {
+					return sim.ErrInjectedIO
+				}
+				return nil
+			},
+		}
+
+		store, err := openAuxSpillStore(wrappedFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		kReleased := makeRandomDigest(rng)
+		kActive := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+			{Key: kActive, Token: 15, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+
+		seg1Name := auxSpillSegFileName(auxSpillKindClaim, 1, false)
+		seg2Name := auxSpillSegFileName(auxSpillKindClaim, 2, false)
+
+		// Reset tracking right before full compaction:
+		// SyncDir #1 is writeSegment's commit of the merged segment;
+		// SyncDir #2 is the barrier immediately after unlinking seg 1 (before seg 2).
+		removedMu.Lock()
+		removedNames = nil
+		removedMu.Unlock()
+		syncCalls.Store(0)
+		failOnSyncCall.Store(2)
+
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if !errors.Is(err, sim.ErrInjectedIO) {
+			t.Fatalf("compactPrefixWriteLocked err = %v, want ErrInjectedIO", err)
+		}
+
+		// Must have attempted to remove seg 1, stopped on SyncDir error, and NOT removed seg 2.
+		removedMu.Lock()
+		gotRemoved := append([]string(nil), removedNames...)
+		removedMu.Unlock()
+		if len(gotRemoved) != 1 || gotRemoved[0] != seg1Name {
+			t.Fatalf("removed files = %v, want only [%s]", gotRemoved, seg1Name)
+		}
+
+		names, err := simFS.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		foundSeg2 := false
+		for _, name := range names {
+			if name == seg2Name {
+				foundSeg2 = true
+			}
+		}
+		if !foundSeg2 {
+			t.Fatalf("newer tombstone segment %s was unexpectedly unlinked; dir=%v", seg2Name, names)
+		}
+
+		failOnSyncCall.Store(0)
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Even after a power-loss reorder crash, seg 2 remains on disk so
+		// kReleased cannot be resurrected while kActive stays intact.
+		simFS.Crash(sim.PowerLossReorderSubset)
+		reopened, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if got, found, err := reopened.LookupClaim(kReleased, baseMS); err != nil || found {
+			t.Fatalf("reopened LookupClaim(kReleased) = (%+v, %v, %v), want not found", got, found, err)
+		}
+		got, found, err := reopened.LookupClaim(kActive, baseMS)
+		if err != nil || !found || got.Token != 15 {
+			t.Fatalf("reopened LookupClaim(kActive) = (%+v, %v, %v), want Token=15", got, found, err)
+		}
+	})
+
+	t.Run("intermediate_syncdir_error_all_released_preserves_newer_tombstone", func(t *testing.T) {
+		rng := sim.NewRand(9812)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		var (
+			failOnSyncCall atomic.Int32
+			syncCalls      atomic.Int32
+			removedMu      sync.Mutex
+			removedNames   []string
+		)
+		wrappedFS := &hookSyncRemoveFS{
+			FileStore: simFS,
+			onRemove: func(name string) error {
+				removedMu.Lock()
+				removedNames = append(removedNames, name)
+				removedMu.Unlock()
+				return nil
+			},
+			onSyncDir: func() error {
+				n := syncCalls.Add(1)
+				if target := failOnSyncCall.Load(); target > 0 && n == target {
+					return sim.ErrInjectedIO
+				}
+				return nil
+			},
+		}
+
+		store, err := openAuxSpillStore(wrappedFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+
+		kReleased := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: false},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 1: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: kReleased, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims seg 2: %v", err)
+		}
+
+		seg1Name := auxSpillSegFileName(auxSpillKindClaim, 1, false)
+		seg2Name := auxSpillSegFileName(auxSpillKindClaim, 2, false)
+
+		// All entries are released so no new segment is written; SyncDir #1 is
+		// the barrier immediately after unlinking seg 1.
+		removedMu.Lock()
+		removedNames = nil
+		removedMu.Unlock()
+		syncCalls.Store(0)
+		failOnSyncCall.Store(1)
+
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if !errors.Is(err, sim.ErrInjectedIO) {
+			t.Fatalf("compactPrefixWriteLocked err = %v, want ErrInjectedIO", err)
+		}
+
+		removedMu.Lock()
+		gotRemoved := append([]string(nil), removedNames...)
+		removedMu.Unlock()
+		if len(gotRemoved) != 1 || gotRemoved[0] != seg1Name {
+			t.Fatalf("removed files = %v, want only [%s]", gotRemoved, seg1Name)
+		}
+
+		names, err := simFS.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		foundSeg2 := false
+		for _, name := range names {
+			if name == seg2Name {
+				foundSeg2 = true
+			}
+		}
+		if !foundSeg2 {
+			t.Fatalf("newer tombstone segment %s was unexpectedly unlinked; dir=%v", seg2Name, names)
+		}
+
+		failOnSyncCall.Store(0)
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("final_syncdir_error_returned", func(t *testing.T) {
+		rng := sim.NewRand(9813)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+		simFS.SetRequireAlignedIO(4096)
+
+		var (
+			failOnSyncCall atomic.Int32
+			syncCalls      atomic.Int32
+		)
+		wrappedFS := &hookSyncRemoveFS{
+			FileStore: simFS,
+			onSyncDir: func() error {
+				n := syncCalls.Add(1)
+				if target := failOnSyncCall.Load(); target > 0 && n == target {
+					return sim.ErrInjectedIO
+				}
+				return nil
+			},
+		}
+
+		store, err := openAuxSpillStore(wrappedFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: makeRandomDigest(rng), Token: 1, ExpiresAtMS: expMS},
+		}); err != nil {
+			t.Fatalf("SpillClaims 1: %v", err)
+		}
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: makeRandomDigest(rng), Token: 2, ExpiresAtMS: expMS},
+		}); err != nil {
+			t.Fatalf("SpillClaims 2: %v", err)
+		}
+
+		// SyncDir #1 is writeSegment's commit; SyncDir #2 is the final SyncDir after unlinks.
+		syncCalls.Store(0)
+		failOnSyncCall.Store(2)
+
+		store.writeMu.Lock()
+		err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+		store.writeMu.Unlock()
+		if !errors.Is(err, sim.ErrInjectedIO) {
+			t.Fatalf("compactPrefixWriteLocked final SyncDir err = %v, want ErrInjectedIO", err)
+		}
+		failOnSyncCall.Store(0)
+	})
+}
+
 // BenchmarkAuxSpillMayContainParallel probes 28 live idem segments from
 // GOMAXPROCS goroutines with keys that are not in the store.  this is the
 // check Create runs under an idempotency stripe lock.

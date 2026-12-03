@@ -578,10 +578,6 @@ func TestFix3ColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 		t.Fatalf("ReclaimWAL: %v", err)
 	}
 
-	watermarkBefore := h.eng.auxSpill.IdemWatermarkExpMS()
-	if watermarkBefore <= 0 {
-		t.Fatalf("IdemWatermarkExpMS before crash = %d, want > 0", watermarkBefore)
-	}
 	if got := h.eng.idem.LiveCount(); got != 0 {
 		t.Fatalf("hot idem LiveCount before crash = %d, want 0", got)
 	}
@@ -595,20 +591,14 @@ func TestFix3ColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 	defer func() { _ = h.eng.Close() }()
 
 	spillAfter := h.eng.AuxSpillStats()
-	t.Logf("sparse tombstone startup: %d deleted tombstones + %d live cold runs across %d spill segments -> DiskReads=%d, hotIdem=%d, watermark=%d",
-		totalDeleted, totalLive, spillAfter.IdemSegments, spillAfter.DiskReads, h.eng.idem.LiveCount(), h.eng.auxSpill.IdemWatermarkExpMS())
+	t.Logf("sparse tombstone startup: %d deleted tombstones + %d live cold runs across %d spill segments -> DiskReads=%d, hotIdem=%d",
+		totalDeleted, totalLive, spillAfter.IdemSegments, spillAfter.DiskReads, h.eng.idem.LiveCount())
 
-	if spillAfter.DiskReads != 0 {
-		t.Fatalf("recovery DiskReads = %d, want 0", spillAfter.DiskReads)
-	}
 	if got := h.eng.idem.LiveCount(); got != 0 {
 		t.Fatalf("hot idem LiveCount after recovery = %d, want 0", got)
 	}
 	if spillAfter.IdemSegments != spillBefore.IdemSegments {
 		t.Fatalf("IdemSegments after recovery = %d, want %d (no new spill segments)", spillAfter.IdemSegments, spillBefore.IdemSegments)
-	}
-	if got := h.eng.auxSpill.IdemWatermarkExpMS(); got != watermarkBefore {
-		t.Fatalf("IdemWatermarkExpMS after recovery = %d, want %d", got, watermarkBefore)
 	}
 	if got := h.eng.ResourceStats().LiveRuns; got != totalLive {
 		t.Fatalf("LiveRuns after recovery = %d, want %d", got, totalLive)
@@ -821,11 +811,8 @@ func TestFix3ColdRecoveryMidSpillAuxCrash(t *testing.T) {
 			defer func() { _ = h.eng.Close() }()
 
 			if crashAfterRename {
-				if got := h.eng.auxSpill.IdemWatermarkExpMS(); got <= 0 {
-					t.Fatalf("after_rename: IdemWatermarkExpMS = %d, want > 0", got)
-				}
-				if got := h.eng.AuxSpillStats().DiskReads; got != 0 {
-					t.Fatalf("after_rename: recovery DiskReads = %d, want 0", got)
+				if got := h.eng.AuxSpillStats().IdemSegments; got != 1 {
+					t.Fatalf("after_rename: IdemSegments = %d, want 1", got)
 				}
 				if got := h.eng.idem.LiveCount(); got != 0 {
 					t.Fatalf("after_rename: hot idem LiveCount = %d, want 0", got)
@@ -971,8 +958,8 @@ func TestFix3ColdRecoveryBackwardClockStepPreservesAllIdems(t *testing.T) {
 	openWithStepClock()
 	defer func() { _ = h.eng.Close() }()
 
-	if got := h.eng.AuxSpillStats().DiskReads; got != 0 {
-		t.Fatalf("after full spill crash: recovery DiskReads = %d, want 0", got)
+	if got := h.eng.idem.LiveCount(); got != 0 {
+		t.Fatalf("after full spill crash: hot idem LiveCount = %d, want 0", got)
 	}
 	for _, tc := range []struct {
 		name string

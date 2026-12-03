@@ -438,12 +438,17 @@ type auxSpillSegment struct {
 	file sys.File
 
 	// Reader pin tracking for lock-free single-Pread lookups while allowing
-	// PruneExpired to deterministically wait for in-flight readers before
-	// closing and removing an expired segment.
-	readers   atomic.Int32
-	retired   atomic.Bool
-	drainOnce sync.Once
-	drained   chan struct{}
+	// PruneExpired and compaction to deterministically wait for short-lived
+	// in-flight readers before closing and removing a retired segment.
+	//
+	// snapshotPins tracks long-lived PinSegments holds (catchup snapshot
+	// streaming). Compaction and PruneExpired skip segments with
+	// snapshotPins > 0 instead of blocking under spill/lifecycle locks.
+	readers      atomic.Int32
+	snapshotPins atomic.Int32
+	retired      atomic.Bool
+	drainOnce    sync.Once
+	drained      chan struct{}
 }
 
 func (seg *auxSpillSegment) unpin() {
@@ -474,6 +479,30 @@ func (seg *auxSpillSegment) locatePage(key [16]byte) (int, bool) {
 		return -1, false
 	}
 	return idx - 1, true
+}
+
+// locatePageRange returns the inclusive range [firstPage, lastPage] of data
+// pages that may contain entries with Key == key when multiple entries share
+// the same key (for example, distinct claim tokens in a claim segment).
+func (seg *auxSpillSegment) locatePageRange(key [16]byte) (int, int, bool) {
+	if len(seg.fenceKeys) == 0 {
+		return -1, -1, false
+	}
+	hiIdx := sort.Search(len(seg.fenceKeys), func(i int) bool {
+		return bytes.Compare(seg.fenceKeys[i][:], key[:]) > 0
+	})
+	if hiIdx == 0 {
+		return -1, -1, false
+	}
+	lastPage := hiIdx - 1
+	loIdx := sort.Search(hiIdx, func(i int) bool {
+		return bytes.Compare(seg.fenceKeys[i][:], key[:]) >= 0
+	})
+	firstPage := loIdx - 1
+	if firstPage < 0 {
+		firstPage = 0
+	}
+	return firstPage, lastPage, true
 }
 
 // auxSpillStore persists spilled idempotency and finalization-claim batches in
@@ -517,6 +546,17 @@ type auxSpillStore struct {
 // a second open on the same directory returns an error that wraps
 // sys.ErrLocked, because two stores delete each other's segments.
 func openAuxSpillStore(fs sys.FileStore, clock sys.Clock) (*auxSpillStore, error) {
+	if clock == nil {
+		clock = sys.NewRealClock()
+	}
+	return openAuxSpillStoreWithCutoff(fs, clock, clock.NowMS())
+}
+
+// openAuxSpillStoreWithCutoff opens or recovers an auxSpillStore backed by fs.
+// When pruneCutoffMS > 0, segments with MaxExpiresAtMS <= pruneCutoffMS are
+// deleted on open; when pruneCutoffMS == 0, all valid segments are loaded so
+// clock-skewed replicas never drop live entries on restart.
+func openAuxSpillStoreWithCutoff(fs sys.FileStore, clock sys.Clock, pruneCutoffMS int64) (*auxSpillStore, error) {
 	if fs == nil {
 		return nil, errors.New("statestore/engine: aux spill store requires non-nil FileStore")
 	}
@@ -561,7 +601,7 @@ func openAuxSpillStore(fs sys.FileStore, clock sys.Clock) (*auxSpillStore, error
 		return nil, fmt.Errorf("statestore/engine: list aux spill dir: %w", err)
 	}
 
-	nowMS := clock.NowMS()
+	nowMS := pruneCutoffMS
 	var maxSegID uint64
 	dirDirty := false
 
@@ -673,7 +713,7 @@ func loadAuxSpillSegment(fs sys.FileStore, name string, expectedKind uint16, exp
 		return nil, false, err
 	}
 
-	if hdr.MaxExpiresAtMS <= nowMS {
+	if nowMS > 0 && hdr.MaxExpiresAtMS <= nowMS {
 		return nil, true, nil
 	}
 
@@ -782,12 +822,13 @@ func (s *auxSpillStore) SpillIdemWithWatermark(entries []spilledIdemEntry, water
 	}
 
 	s.insertSegment(seg)
-	return s.maybeCompactWriteLocked(auxSpillKindIdem, s.clock.NowMS())
+	return s.maybeCompactWriteLocked(auxSpillKindIdem, 0)
 }
 
 // SpillClaims writes a deduplicated, sorted batch of finalization claims as a
-// new durable 4 KiB-aligned immutable segment. Duplicate keys within the batch
-// keep the latest entry in slice order.
+// new durable 4 KiB-aligned immutable segment. Entries are deduplicated by
+// (Key, Token), preserving IsReleased overrides for each token, and sorted by
+// (Key ascending, Token descending).
 func (s *auxSpillStore) SpillClaims(entries []spilledClaimEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -829,7 +870,7 @@ func (s *auxSpillStore) SpillClaims(entries []spilledClaimEntry) error {
 	}
 
 	s.insertSegment(seg)
-	return s.maybeCompactWriteLocked(auxSpillKindClaim, s.clock.NowMS())
+	return s.maybeCompactWriteLocked(auxSpillKindClaim, 0)
 }
 
 // maybeCompactWriteLocked bounds live segment fan-out to <= auxSpillMaxSegments
@@ -853,112 +894,221 @@ func (s *auxSpillStore) maybeCompactWriteLocked(kind uint16, nowMS int64) error 
 			return nil
 		}
 
+		// Count leading segments not pinned by a catchup snapshot. Compaction
+		// never retires snapshot-pinned segments so spills cannot block on
+		// long-lived snapshot streams under writeMu/opWG.
+		unpinnedPrefix := 0
+		for unpinnedPrefix < len(segs) && segs[unpinnedPrefix].snapshotPins.Load() == 0 {
+			unpinnedPrefix++
+		}
+		if unpinnedPrefix < 2 {
+			s.mu.RUnlock()
+			return nil
+		}
+
 		// First prefer merging all newest contiguous segments sharing the same
 		// 1-hour expiry bucket so O(1) whole-file hourly expiry GC stays crisp.
 		hour0 := segs[0].maxExpiresAtMS / auxSpillHourBucketMS
 		k := 1
-		for k < len(segs) && segs[k].maxExpiresAtMS/auxSpillHourBucketMS == hour0 {
+		for k < unpinnedPrefix && segs[k].maxExpiresAtMS/auxSpillHourBucketMS == hour0 {
 			k++
 		}
 		// If the newest hour bucket only has 1 segment (or merging it still
 		// leaves > auxSpillMaxSegments), extend the prefix just enough to drop
-		// the count back within auxSpillMaxSegments.
+		// the count back within auxSpillMaxSegments, bounded by unpinnedPrefix.
 		minNeed := len(segs) - auxSpillMaxSegments + 1
 		if k < minNeed {
 			k = minNeed
 		}
+		if k > unpinnedPrefix {
+			k = unpinnedPrefix
+		}
 		if k < 2 {
 			k = 2
 		}
-		targets := make([]*auxSpillSegment, k)
-		for i := 0; i < k; i++ {
-			segs[i].readers.Add(1)
-			targets[i] = segs[i]
-		}
 		s.mu.RUnlock()
 
-		var (
-			newSeg *auxSpillSegment
-			err    error
-		)
-		if kind == auxSpillKindIdem {
-			newSeg, err = s.buildMergedIdemSegment(targets, nowMS)
-		} else {
-			newSeg, err = s.buildMergedClaimSegment(targets, nowMS)
-		}
-		for _, seg := range targets {
-			seg.unpin()
-		}
+		compacted, err := s.compactPrefix(kind, k, nowMS)
 		if err != nil {
 			return err
 		}
-
-		// Atomically replace targets in s.idemSegs / s.claimSegs with newSeg
-		// (or remove them all if every merged entry had already expired).
-		targetSet := make(map[uint64]struct{}, len(targets))
-		for _, seg := range targets {
-			targetSet[seg.segID] = struct{}{}
-		}
-		var retired []*auxSpillSegment
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			if newSeg != nil && newSeg.file != nil {
-				_ = newSeg.file.Close()
-			}
-			return ErrAuxSpillClosed
-		}
-		replace := func(cur []*auxSpillSegment) []*auxSpillSegment {
-			next := make([]*auxSpillSegment, 0, len(cur)-len(targets)+1)
-			if newSeg != nil {
-				next = append(next, newSeg)
-			}
-			for _, seg := range cur {
-				if _, drop := targetSet[seg.segID]; drop {
-					seg.retired.Store(true)
-					retired = append(retired, seg)
-					continue
-				}
-				next = append(next, seg)
-			}
-			sort.Slice(next, func(i, j int) bool {
-				return next[i].segID > next[j].segID
-			})
-			return next
-		}
-		if kind == auxSpillKindIdem {
-			s.idemSegs = replace(s.idemSegs)
-			if newSeg != nil && newSeg.spillWatermarkExpMS > s.idemWatermarkExpMS {
-				s.idemWatermarkExpMS = newSeg.spillWatermarkExpMS
-			}
-			s.idemGen.Add(1)
-		} else {
-			s.claimSegs = replace(s.claimSegs)
-			s.claimGen.Add(1)
-			if newSeg != nil && newSeg.maxToken > s.maxClaimToken {
-				s.maxClaimToken = newSeg.maxToken
-			}
-		}
-		s.mu.Unlock()
-
-		// Wait off s.mu for any in-flight readers on replaced segments, then remove them.
-		removed := 0
-		for _, seg := range retired {
-			if seg.readers.Load() > 0 {
-				<-seg.drained
-			}
-			if seg.file != nil {
-				_ = seg.file.Close()
-				seg.file = nil
-			}
-			if rmErr := s.fs.Remove(seg.name); rmErr == nil {
-				removed++
-			}
-		}
-		if removed > 0 {
-			_ = s.fs.SyncDir()
+		if !compacted {
+			return nil
 		}
 	}
+}
+
+// compactPrefixWriteLocked merges the newest k segments of kind into a single
+// freshly written sorted segment with segID > targets[0].segID. Caller must
+// hold s.writeMu.
+func (s *auxSpillStore) compactPrefixWriteLocked(kind uint16, k int, nowMS int64) error {
+	_, err := s.compactPrefix(kind, k, nowMS)
+	return err
+}
+
+func (s *auxSpillStore) compactPrefix(kind uint16, k int, nowMS int64) (bool, error) {
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return false, ErrAuxSpillClosed
+	}
+	segs := s.idemSegs
+	if kind == auxSpillKindClaim {
+		segs = s.claimSegs
+	}
+	if k > len(segs) {
+		k = len(segs)
+	}
+	if k < 2 {
+		s.mu.RUnlock()
+		return false, nil
+	}
+	for i := 0; i < k; i++ {
+		if segs[i].snapshotPins.Load() > 0 {
+			s.mu.RUnlock()
+			return false, nil
+		}
+	}
+	fullCompaction := k == len(segs)
+	targets := make([]*auxSpillSegment, k)
+	for i := 0; i < k; i++ {
+		segs[i].readers.Add(1)
+		targets[i] = segs[i]
+	}
+	s.mu.RUnlock()
+
+	var (
+		newSeg          *auxSpillSegment
+		droppedReleased bool
+		err             error
+	)
+	if kind == auxSpillKindIdem {
+		newSeg, err = s.buildMergedIdemSegment(targets, nowMS)
+	} else {
+		newSeg, droppedReleased, err = s.buildMergedClaimSegment(targets, nowMS, fullCompaction)
+	}
+	for _, seg := range targets {
+		seg.unpin()
+	}
+	if err != nil {
+		return false, err
+	}
+
+	// Atomically replace targets in s.idemSegs / s.claimSegs with newSeg
+	// (or remove them all if every merged entry had expired or been released).
+	targetSet := make(map[uint64]struct{}, len(targets))
+	for _, seg := range targets {
+		targetSet[seg.segID] = struct{}{}
+	}
+	var retired []*auxSpillSegment
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		if newSeg != nil && newSeg.file != nil {
+			_ = newSeg.file.Close()
+		}
+		return false, ErrAuxSpillClosed
+	}
+	// Re-check snapshot pins under the exclusive lock in case PinSegments
+	// raced with buildMerged*. Abort replacement cleanly so pinned files stay
+	// intact and compaction never blocks on a snapshot stream.
+	for _, seg := range targets {
+		if seg.snapshotPins.Load() > 0 {
+			s.mu.Unlock()
+			if newSeg != nil {
+				if newSeg.file != nil {
+					_ = newSeg.file.Close()
+					newSeg.file = nil
+				}
+				rmErr := s.fs.Remove(newSeg.name)
+				if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					return false, fmt.Errorf("statestore/engine: remove aborted compacted aux spill %s: %w", newSeg.name, rmErr)
+				}
+				if rmErr == nil {
+					if syncErr := s.fs.SyncDir(); syncErr != nil {
+						return false, fmt.Errorf("statestore/engine: sync dir after aborting compacted aux spill %s: %w", newSeg.name, syncErr)
+					}
+				}
+			}
+			return false, nil
+		}
+	}
+	replace := func(cur []*auxSpillSegment) []*auxSpillSegment {
+		next := make([]*auxSpillSegment, 0, len(cur)-len(targets)+1)
+		if newSeg != nil {
+			next = append(next, newSeg)
+		}
+		for _, seg := range cur {
+			if _, drop := targetSet[seg.segID]; drop {
+				seg.retired.Store(true)
+				retired = append(retired, seg)
+				continue
+			}
+			next = append(next, seg)
+		}
+		sort.Slice(next, func(i, j int) bool {
+			return next[i].segID > next[j].segID
+		})
+		return next
+	}
+	if kind == auxSpillKindIdem {
+		s.idemSegs = replace(s.idemSegs)
+		if newSeg != nil && newSeg.spillWatermarkExpMS > s.idemWatermarkExpMS {
+			s.idemWatermarkExpMS = newSeg.spillWatermarkExpMS
+		}
+		s.idemGen.Add(1)
+	} else {
+		s.claimSegs = replace(s.claimSegs)
+		s.claimGen.Add(1)
+		if newSeg != nil && newSeg.maxToken > s.maxClaimToken {
+			s.maxClaimToken = newSeg.maxToken
+		}
+	}
+	s.mu.Unlock()
+
+	// Wait off s.mu for any short-lived in-flight readers on replaced segments
+	// and close their handles before unlinking files oldest-to-newest.
+	sort.Slice(retired, func(i, j int) bool {
+		return retired[i].segID < retired[j].segID
+	})
+	for _, seg := range retired {
+		if seg.readers.Load() > 0 {
+			<-seg.drained
+		}
+		if seg.file != nil {
+			_ = seg.file.Close()
+			seg.file = nil
+		}
+	}
+	// When a full claim compaction dropped IsReleased tombstones, sync after
+	// each older segment removal and abort immediately on SyncDir failure so a
+	// crash or reordered unlink can never remove a newer release tombstone
+	// while an older active segment remains.
+	needsSync := false
+	for i, seg := range retired {
+		rmErr := s.fs.Remove(seg.name)
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if droppedReleased {
+				break
+			}
+			continue
+		}
+		if rmErr == nil {
+			needsSync = true
+			if droppedReleased && i < len(retired)-1 {
+				if err := s.fs.SyncDir(); err != nil {
+					return true, fmt.Errorf("statestore/engine: sync dir after removing compacted aux spill %s: %w", seg.name, err)
+				}
+				needsSync = false
+			}
+		}
+	}
+	if needsSync {
+		if err := s.fs.SyncDir(); err != nil {
+			return true, fmt.Errorf("statestore/engine: sync dir after aux spill compaction: %w", err)
+		}
+	}
+	return true, nil
 }
 
 func (s *auxSpillStore) readAllRawEntries(seg *auxSpillSegment, onEntry func(raw []byte)) error {
@@ -1008,7 +1158,7 @@ func (s *auxSpillStore) buildMergedIdemSegment(targets []*auxSpillSegment, nowMS
 	for i := len(targets) - 1; i >= 0; i-- {
 		if err := s.readAllRawEntries(targets[i], func(raw []byte) {
 			ent := decodeIdemEntry(raw)
-			if ent.ExpiresAtMS > nowMS {
+			if nowMS == 0 || ent.ExpiresAtMS > nowMS {
 				entries = append(entries, ent)
 			}
 		}); err != nil {
@@ -1049,28 +1199,46 @@ func (s *auxSpillStore) buildMergedIdemSegment(targets []*auxSpillSegment, nowMS
 	})
 }
 
-func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowMS int64) (*auxSpillSegment, error) {
+func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowMS int64, dropReleased bool) (*auxSpillSegment, bool, error) {
 	totalCap := 0
 	for _, seg := range targets {
 		totalCap += int(seg.entryCount)
 	}
 	entries := make([]spilledClaimEntry, 0, totalCap)
-	// Read oldest-to-newest so SliceStable in dedupeAndSortClaims keeps the newest entry
-	// (including IsReleased markers that shadow older active claims).
+	// Read oldest-to-newest so SliceStable in dedupeAndSortClaims resolves
+	// duplicate (Key, Token) pairs with newest-entry precedence and sticky
+	// IsReleased tombstones.
 	for i := len(targets) - 1; i >= 0; i-- {
 		if err := s.readAllRawEntries(targets[i], func(raw []byte) {
 			ent := decodeClaimEntry(raw)
-			if ent.ExpiresAtMS > nowMS {
+			if nowMS == 0 || ent.ExpiresAtMS > nowMS {
 				entries = append(entries, ent)
 			}
 		}); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if len(entries) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	sorted := dedupeAndSortClaims(entries)
+	droppedReleased := false
+	if dropReleased {
+		// Full compaction of all claim segments: no older uncompacted segment
+		// exists to hold an unreleased copy of a released (Key, Token).
+		kept := sorted[:0]
+		for _, ent := range sorted {
+			if ent.IsReleased {
+				droppedReleased = true
+				continue
+			}
+			kept = append(kept, ent)
+		}
+		sorted = kept
+	}
+	if len(sorted) == 0 {
+		return nil, droppedReleased, nil
+	}
 	minExp, maxExp := sorted[0].ExpiresAtMS, sorted[0].ExpiresAtMS
 	maxToken := sorted[0].Token
 	for i := 1; i < len(sorted); i++ {
@@ -1082,19 +1250,26 @@ func (s *auxSpillStore) buildMergedClaimSegment(targets []*auxSpillSegment, nowM
 		}
 		maxToken = max(maxToken, sorted[i].Token)
 	}
+	for _, seg := range targets {
+		maxToken = max(maxToken, seg.maxToken)
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, ErrAuxSpillClosed
+		return nil, false, ErrAuxSpillClosed
 	}
 	segID := s.nextSegID
 	s.nextSegID++
 	s.mu.Unlock()
 
-	return s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, 0, func(i int, dst []byte) [16]byte {
+	seg, err := s.writeSegment(auxSpillKindClaim, segID, len(sorted), minExp, maxExp, maxToken, 0, func(i int, dst []byte) [16]byte {
 		encodeClaimEntry(dst, sorted[i])
 		return sorted[i].Key
 	})
+	if err != nil {
+		return nil, false, err
+	}
+	return seg, droppedReleased, nil
 }
 
 func dedupeAndSortIdem(entries []spilledIdemEntry) []spilledIdemEntry {
@@ -1130,18 +1305,33 @@ func dedupeAndSortClaims(entries []spilledClaimEntry) []spilledClaimEntry {
 	cp := make([]spilledClaimEntry, len(entries))
 	copy(cp, entries)
 	sort.SliceStable(cp, func(i, j int) bool {
-		return bytes.Compare(cp[i].Key[:], cp[j].Key[:]) < 0
+		if cmp := bytes.Compare(cp[i].Key[:], cp[j].Key[:]); cmp != 0 {
+			return cmp < 0
+		}
+		// Deterministic descending token order within a key so lookups inspect
+		// newer tokens before older tokens for the same key.
+		return cp[i].Token > cp[j].Token
 	})
 	out := cp[:0]
 	for i := 0; i < len(cp); {
 		best := cp[i]
 		j := i + 1
-		for j < len(cp) && cp[j].Key == best.Key {
+		for j < len(cp) && cp[j].Key == best.Key && cp[j].Token == best.Token {
 			cand := cp[j]
-			// Higher fencing token always supersedes lower tokens; for the same
-			// token, the later entry (e.g. renewal or release override) wins so
-			// a stale release for an older token never shadows a newer claim.
-			if cand.Token >= best.Token {
+			// Deduplicate per (Key, Token) in oldest-to-newest order:
+			// IsReleased is sticky so an active entry cannot un-release a token,
+			// and the release tombstone keeps the maximum expiry so it outlives
+			// any older copy of that token.
+			switch {
+			case cand.IsReleased:
+				exp := max(best.ExpiresAtMS, cand.ExpiresAtMS)
+				best = cand
+				best.ExpiresAtMS = exp
+			case best.IsReleased:
+				if cand.ExpiresAtMS > best.ExpiresAtMS {
+					best.ExpiresAtMS = cand.ExpiresAtMS
+				}
+			default:
 				best = cand
 			}
 			j++
@@ -1234,7 +1424,7 @@ func (s *auxSpillStore) mayContain(kind uint16, key [16]byte, nowMS int64) bool 
 		return false
 	}
 	for _, seg := range segs {
-		if seg.maxExpiresAtMS <= nowMS {
+		if nowMS > 0 && seg.maxExpiresAtMS <= nowMS {
 			continue
 		}
 		if !seg.bloom.MayContain(key) {
@@ -1424,7 +1614,7 @@ func (s *auxSpillStore) snapshotCandidateSegments(
 	pinned := stackBuf[:0]
 	var checks, hits uint64
 	for _, seg := range segs {
-		if seg.maxExpiresAtMS <= nowMS {
+		if nowMS > 0 && seg.maxExpiresAtMS <= nowMS {
 			continue
 		}
 		checks++
@@ -1541,7 +1731,7 @@ func (s *auxSpillStore) BatchHasIdem(keys []idemKey, nowMS int64) ([]bool, error
 	}
 	var segs []*auxSpillSegment
 	for _, seg := range s.idemSegs {
-		if seg.maxExpiresAtMS <= nowMS {
+		if nowMS > 0 && seg.maxExpiresAtMS <= nowMS {
 			continue
 		}
 		seg.readers.Add(1)
@@ -1633,7 +1823,7 @@ func (s *auxSpillStore) BatchHasIdem(keys []idemKey, nowMS int64) ([]bool, error
 				if cmp == 0 {
 					ent := decodeIdemEntry(buf[eOff : eOff+auxSpillEntrySize])
 					decided[c.idx] = true
-					if ent.ExpiresAtMS > nowMS {
+					if nowMS == 0 || ent.ExpiresAtMS > nowMS {
 						found[c.idx] = true
 					}
 					break
@@ -1650,9 +1840,188 @@ func (s *auxSpillStore) BatchHasIdem(keys []idemKey, nowMS int64) ([]bool, error
 	return found, nil
 }
 
+// BatchHasIdemCovering reports for each coldRecoveredIdem whether the newest
+// matching spilled entry already covers it (same RunID, or a newer run with
+// ExpiresAtMS >= item.ExpiresAtMS), without reading the local clock.
+func (s *auxSpillStore) BatchHasIdemCovering(items []coldRecoveredIdem) ([]bool, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, ErrAuxSpillClosed
+	}
+	var segs []*auxSpillSegment
+	for _, seg := range s.idemSegs {
+		seg.readers.Add(1)
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		s.mu.RUnlock()
+		return make([]bool, len(items)), nil
+	}
+	s.opWG.Add(1)
+	s.mu.RUnlock()
+
+	defer func() {
+		for _, seg := range segs {
+			seg.unpin()
+		}
+		s.opWG.Done()
+	}()
+
+	covered := make([]bool, len(items))
+
+	type candidate struct {
+		item coldRecoveredIdem
+		idx  int
+	}
+	var cands []candidate
+	for i, it := range items {
+		for _, seg := range segs {
+			if seg.bloom.MayContain(it.KeyDigest) && len(seg.fenceKeys) > 0 && bytes.Compare(it.KeyDigest[:], seg.fenceKeys[0][:]) >= 0 {
+				cands = append(cands, candidate{item: it, idx: i})
+				break
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return covered, nil
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		return bytes.Compare(cands[i].item.KeyDigest[:], cands[j].item.KeyDigest[:]) < 0
+	})
+
+	decided := make([]bool, len(items))
+	buf := auxSpillPagePool.Get().(*[auxSpillPageSize]byte)
+	defer auxSpillPagePool.Put(buf)
+
+	for _, seg := range segs {
+		if len(seg.fenceKeys) == 0 {
+			continue
+		}
+		cachedPage := -1
+		cachedCount := 0
+		for _, c := range cands {
+			if decided[c.idx] {
+				continue
+			}
+			if !seg.bloom.MayContain(c.item.KeyDigest) {
+				continue
+			}
+			pageIdx, ok := seg.locatePage(c.item.KeyDigest)
+			if !ok {
+				continue
+			}
+			if pageIdx != cachedPage {
+				off := int64(1+pageIdx) * auxSpillPageSize
+				s.diskReads.Add(1)
+				n, err := seg.file.Pread(buf[:], off)
+				if err != nil {
+					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+						return nil, fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+					}
+					return nil, fmt.Errorf("statestore/engine: pread aux spill %s page %d: %w", seg.name, pageIdx, err)
+				}
+				if n != auxSpillPageSize {
+					return nil, fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+				}
+				if err := checkAuxSpillPage(buf[:], seg.name, pageIdx); err != nil {
+					return nil, err
+				}
+				cachedPage = pageIdx
+				cachedCount = seg.entriesInPage(pageIdx)
+			}
+
+			lo, hi := 0, cachedCount
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				eOff := mid * auxSpillEntrySize
+				cmp := bytes.Compare(buf[eOff:eOff+16], c.item.KeyDigest[:])
+				if cmp == 0 {
+					ent := decodeIdemEntry(buf[eOff : eOff+auxSpillEntrySize])
+					decided[c.idx] = true
+					if ent.RunID == c.item.RunID || ent.ExpiresAtMS >= c.item.ExpiresAtMS {
+						covered[c.idx] = true
+					}
+					break
+				}
+				if cmp < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+		}
+	}
+
+	return covered, nil
+}
+
+// scanClaimSegment scans every entry with Key == key in seg in sorted order
+// (descending Token for a given key), verifying each touched page's CRC32C.
+// Scanning stops early as soon as onEntry returns true.
+func (s *auxSpillStore) scanClaimSegment(
+	seg *auxSpillSegment,
+	key [16]byte,
+	onEntry func(spilledClaimEntry) bool,
+) error {
+	firstPage, lastPage, ok := seg.locatePageRange(key)
+	if !ok {
+		return nil
+	}
+
+	buf := auxSpillPagePool.Get().(*[auxSpillPageSize]byte)
+	defer auxSpillPagePool.Put(buf)
+
+	for pageIdx := firstPage; pageIdx <= lastPage; pageIdx++ {
+		off := int64(1+pageIdx) * auxSpillPageSize
+		s.diskReads.Add(1)
+		n, err := seg.file.Pread(buf[:], off)
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+			}
+			return fmt.Errorf("statestore/engine: pread aux spill %s page %d: %w", seg.name, pageIdx, err)
+		}
+		if n != auxSpillPageSize {
+			return fmt.Errorf("%w: %s: short page read at offset %d (%d bytes)", ErrCorruptAuxSpill, seg.name, off, n)
+		}
+		if err := checkAuxSpillPage(buf[:], seg.name, pageIdx); err != nil {
+			return err
+		}
+
+		count := seg.entriesInPage(pageIdx)
+		lo, hi := 0, count
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			eOff := mid * auxSpillEntrySize
+			if bytes.Compare(buf[eOff:eOff+16], key[:]) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		for idx := lo; idx < count; idx++ {
+			eOff := idx * auxSpillEntrySize
+			if !bytes.Equal(buf[eOff:eOff+16], key[:]) {
+				return nil
+			}
+			if onEntry(decodeClaimEntry(buf[eOff : eOff+auxSpillEntrySize])) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
 // LookupClaim searches spilled finalization-claim segments newest-to-oldest
-// using per-segment Bloom filters and sparse 4 KiB fence indexes. An entry
-// marked IsReleased only cancels an older live entry with the exact matching
+// using per-segment Bloom filters and sparse 4 KiB fence indexes. Within each
+// segment all entries matching key are scanned in descending Token order; an
+// entry marked IsReleased only cancels older entries with the exact matching
 // Token, so a stale release override for an older token can never invalidate a
 // newer claim carrying a different token.
 func (s *auxSpillStore) LookupClaim(key [16]byte, nowMS int64) (spilledClaimEntry, bool, error) {
@@ -1668,38 +2037,39 @@ func (s *auxSpillStore) LookupClaim(key [16]byte, nowMS int64) (spilledClaimEntr
 		s.opWG.Done()
 	}()
 
-	var releasedBuf [4]uint64
-	released := releasedBuf[:0]
-	isReleasedToken := func(tok uint64) bool {
-		for _, rt := range released {
-			if rt == tok {
+	var skipBuf [4]uint64
+	skipTokens := skipBuf[:0]
+	isSkipped := func(tok uint64) bool {
+		for _, st := range skipTokens {
+			if st == tok {
 				return true
 			}
 		}
 		return false
 	}
 
+	var (
+		result spilledClaimEntry
+		found  bool
+	)
 	for _, seg := range pinned {
-		raw, buf, found, err := s.readAndSearchPage(seg, key)
-		if err != nil {
+		if err := s.scanClaimSegment(seg, key, func(entry spilledClaimEntry) bool {
+			if isSkipped(entry.Token) {
+				return false
+			}
+			if entry.IsReleased || (nowMS > 0 && entry.ExpiresAtMS <= nowMS) {
+				skipTokens = append(skipTokens, entry.Token)
+				return false
+			}
+			result = entry
+			found = true
+			return true
+		}); err != nil {
 			return spilledClaimEntry{}, false, err
 		}
-		if !found {
-			continue
+		if found {
+			return result, true, nil
 		}
-		entry := decodeClaimEntry(raw)
-		auxSpillPagePool.Put(buf)
-		if entry.IsReleased {
-			released = append(released, entry.Token)
-			continue
-		}
-		if isReleasedToken(entry.Token) {
-			continue
-		}
-		if entry.ExpiresAtMS <= nowMS {
-			return spilledClaimEntry{}, false, nil
-		}
-		return entry, true, nil
 	}
 
 	return spilledClaimEntry{}, false, nil
@@ -1761,7 +2131,7 @@ func (s *auxSpillStore) PruneExpired(nowMS int64) (int, error) {
 func detachExpiredSegments(segs []*auxSpillSegment, nowMS int64, expired []*auxSpillSegment) ([]*auxSpillSegment, []*auxSpillSegment) {
 	kept := segs[:0]
 	for _, seg := range segs {
-		if seg.maxExpiresAtMS <= nowMS {
+		if seg.maxExpiresAtMS <= nowMS && seg.snapshotPins.Load() == 0 {
 			seg.retired.Store(true)
 			expired = append(expired, seg)
 			continue
@@ -1869,7 +2239,7 @@ func (s *auxSpillStore) PinSegments() ([]AuxSegmentFileInfo, func(), error) {
 	pinned := make([]*auxSpillSegment, 0, len(s.idemSegs)+len(s.claimSegs))
 	infos := make([]AuxSegmentFileInfo, 0, len(s.idemSegs)+len(s.claimSegs))
 	for _, seg := range s.idemSegs {
-		seg.readers.Add(1)
+		seg.snapshotPins.Add(1)
 		pinned = append(pinned, seg)
 		infos = append(infos, AuxSegmentFileInfo{
 			Filename: seg.name,
@@ -1879,7 +2249,7 @@ func (s *auxSpillStore) PinSegments() ([]AuxSegmentFileInfo, func(), error) {
 		})
 	}
 	for _, seg := range s.claimSegs {
-		seg.readers.Add(1)
+		seg.snapshotPins.Add(1)
 		pinned = append(pinned, seg)
 		infos = append(infos, AuxSegmentFileInfo{
 			Filename: seg.name,
@@ -1898,7 +2268,7 @@ func (s *auxSpillStore) PinSegments() ([]AuxSegmentFileInfo, func(), error) {
 	unpin := func() {
 		once.Do(func() {
 			for _, seg := range pinned {
-				seg.unpin()
+				seg.snapshotPins.Add(-1)
 			}
 		})
 	}
@@ -2117,7 +2487,6 @@ func (s *auxSpillStore) Reload() error {
 		return fmt.Errorf("statestore/engine: list aux spill dir for reload: %w", err)
 	}
 
-	nowMS := s.clock.NowMS()
 	var (
 		newIdemSegs  []*auxSpillSegment
 		newClaimSegs []*auxSpillSegment
@@ -2155,7 +2524,7 @@ func (s *auxSpillStore) Reload() error {
 		if segID > maxSegID {
 			maxSegID = segID
 		}
-		seg, expired, loadErr := loadAuxSpillSegment(s.fs, name, kind, segID, nowMS)
+		seg, expired, loadErr := loadAuxSpillSegment(s.fs, name, kind, segID, 0)
 		if loadErr != nil {
 			closeNew()
 			return loadErr

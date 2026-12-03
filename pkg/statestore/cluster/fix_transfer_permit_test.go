@@ -653,3 +653,170 @@ func TestFixTransferPermitReadRechecksLeaseAfterRead(t *testing.T) {
 	sc.coord.SetLeader(true)
 	require.ErrorIs(t, res.err, cluster.ErrNotPrimary, "the read returned data after the lease expired: %v", res.steps)
 }
+
+// a transient Raft leader change during confirmTransferAbort retries with
+// clock backoff and restores the primary promptly instead of stalling until
+// lease expiry failover.
+func TestFixTransferPermitConfirmAbortRetriesTransientFailureAndRestores(t *testing.T) {
+	ctx := context.Background()
+	clk, coord, p, f, row := fixTransferPair(t, 9471)
+	startMono := clk.MonoNow()
+
+	var confirmAttempts atomic.Int32
+	coord.setOnPropose(func(cmd cluster.Command) (bool, *cluster.Table, error) {
+		if cmd.Type == cluster.CmdTransferPrimary {
+			return true, nil, cluster.ErrNotLeader
+		}
+		if cmd.Type == cluster.CmdConfirmTermBarrier {
+			if confirmAttempts.Add(1) <= 2 {
+				return true, nil, cluster.ErrNotLeader
+			}
+		}
+		return false, nil, nil
+	})
+
+	stopClock := fixAdvanceClock(clk)
+	err := p.replica.ExecuteTransferPrimary(ctx, f.id, row.Term)
+	require.ErrorIs(t, err, cluster.ErrNotLeader)
+	waitUntil(t, 5*time.Second, "primary restores after confirmTransferAbort retry", func() bool {
+		return p.replica.Mode() == cluster.ModePrimary && !p.replica.HasPlannedTransfer(0)
+	})
+	stopClock()
+
+	require.Equal(t, int32(3), confirmAttempts.Load(), "confirmTransferAbort should retry transient ErrNotLeader until it succeeds")
+	require.Equal(t, cluster.ModePrimary, p.replica.Mode(), "primary must restore after confirmTransferAbort retry succeeds")
+	require.False(t, p.replica.HasPlannedTransfer(0))
+	require.Less(t, clk.MonoNow()-startMono, cluster.DefaultLeaseTTL, "restore must complete well before lease expiry")
+
+	cur, _ := coord.Table().Shard(1)
+	require.Equal(t, p.id, cur.Primary)
+	require.Equal(t, row.Term, cur.Term)
+	require.Greater(t, cur.Epoch, row.Epoch)
+
+	clk.Advance(time.Millisecond)
+	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
+	require.True(t, p.replica.IsOpen())
+}
+
+// an ambiguous lost reply on confirmTransferAbort whose CmdConfirmTermBarrier
+// actually committed in the routing table is recognized on table refresh and
+// restores the primary immediately without waiting for another proposal.
+func TestFixTransferPermitConfirmAbortLostReplyRecognizesCommittedEpoch(t *testing.T) {
+	ctx := context.Background()
+	clk, coord, p, f, row := fixTransferPair(t, 9475)
+
+	var confirmAttempts atomic.Int32
+	coord.setOnPropose(func(cmd cluster.Command) (bool, *cluster.Table, error) {
+		if cmd.Type == cluster.CmdTransferPrimary {
+			return true, nil, cluster.ErrNotLeader
+		}
+		if cmd.Type == cluster.CmdConfirmTermBarrier {
+			if confirmAttempts.Add(1) == 1 {
+				// Commit the barrier in the coordinator but simulate a lost reply.
+				if _, err := coord.MemCoordinator.Propose(context.Background(), cmd); err != nil {
+					return true, nil, err
+				}
+				return true, nil, cluster.ErrNotLeader
+			}
+		}
+		return false, nil, nil
+	})
+
+	err := p.replica.ExecuteTransferPrimary(ctx, f.id, row.Term)
+	require.ErrorIs(t, err, cluster.ErrNotLeader)
+	require.Equal(t, int32(1), confirmAttempts.Load(), "confirmTransferAbort should recognize the already-committed epoch on refresh")
+	require.Equal(t, cluster.ModePrimary, p.replica.Mode())
+	require.False(t, p.replica.HasPlannedTransfer(0))
+
+	cur, _ := coord.Table().Shard(1)
+	require.Equal(t, p.id, cur.Primary)
+	require.Equal(t, row.Term, cur.Term)
+	require.Greater(t, cur.Epoch, row.Epoch)
+
+	clk.Advance(time.Millisecond)
+	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
+	require.True(t, p.replica.IsOpen())
+}
+
+// if the routing table deposes the relinquishing primary while
+// confirmTransferAbort is retrying a transient error, it must stop retrying
+// immediately and never restore the old primary.
+func TestFixTransferPermitConfirmAbortStopsImmediatelyWhenDeposed(t *testing.T) {
+	ctx := context.Background()
+	clk, coord, p, f, row := fixTransferPair(t, 9479)
+
+	var confirmAttempts atomic.Int32
+	coord.setOnPropose(func(cmd cluster.Command) (bool, *cluster.Table, error) {
+		if cmd.Type == cluster.CmdTransferPrimary {
+			return true, nil, cluster.ErrNotLeader
+		}
+		if cmd.Type == cluster.CmdConfirmTermBarrier {
+			confirmAttempts.Add(1)
+			return true, nil, cluster.ErrNotLeader
+		}
+		return false, nil, nil
+	})
+
+	// ExecuteTransferPrimary returns immediately once confirmTransferAbort
+	// enters its background retry wait after the first transient failure.
+	err := p.replica.ExecuteTransferPrimary(ctx, f.id, row.Term)
+	require.ErrorIs(t, err, cluster.ErrNotLeader)
+	require.Equal(t, int32(1), confirmAttempts.Load())
+
+	// Elect f at Term+1 while confirmTransferAbort is waiting to retry.
+	fNode, ok := coord.Table().Node(f.id)
+	require.True(t, ok)
+	curRow, _ := coord.Table().Shard(1)
+	electedTbl, err := coord.MemCoordinator.Propose(ctx, cluster.Command{
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         1,
+		ExpectedEpoch:   curRow.Epoch,
+		ExpectedTerm:    curRow.Term,
+		NodeID:          f.id,
+		CandidateBootID: fNode.BootID,
+		CandidateTerm:   curRow.Term,
+		NewInSync:       []string{f.id},
+	})
+	require.NoError(t, err)
+
+	// Advance past several backoff intervals before delivering electedTbl:
+	// the background confirmTransferAbort loop must detect deposition via the
+	// coordinator table and stop without issuing another proposal.
+	for range 5 {
+		clk.Advance(100 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
+	}
+	require.Equal(t, int32(1), confirmAttempts.Load(), "confirmTransferAbort must stop immediately once deposed without further retries")
+	require.NotEqual(t, cluster.ModePrimary, p.replica.Mode())
+	require.False(t, p.replica.IsOpen())
+
+	require.NoError(t, p.replica.ApplyTable(ctx, electedTbl))
+	require.Equal(t, cluster.ModeFollower, p.replica.Mode())
+	require.Equal(t, row.Term+1, p.replica.CurrentTerm())
+}
+
+// a WAL flush failure inside Fence during ExecuteTransferPrimary leaves the
+// backing store fenced; the transfer must route through the fenced abort path
+// rather than leaving the replica wedged in ModePrimary with a fenced store.
+func TestFixTransferPermitFenceFlushFailureDoesNotWedgePrimary(t *testing.T) {
+	ctx := context.Background()
+	_, _, p, f, row := fixTransferPair(t, 9483)
+
+	injectedErr := errors.New("injected wal sync failure during fence")
+	p.walFS.InjectSyncError(injectedErr, 1)
+	// Queue a pending WAL record on an unrelated shard so shard 1's FlushPeers
+	// succeeds without flushing, forcing Fence() itself to hit the sync error.
+	_, err := p.walCoord.WAL().AppendStaged(wal.Record{
+		Type:    wal.RecTermBarrier,
+		ShardID: 99,
+		Term:    1,
+		Payload: wal.EncodeTermBarrier(wal.TermBarrierPayload{Term: 1}),
+	}, false)
+	require.NoError(t, err)
+
+	err = p.replica.ExecuteTransferPrimary(ctx, f.id, row.Term)
+	require.ErrorIs(t, err, injectedErr)
+	require.True(t, p.eng.IsFenced())
+	require.NotEqual(t, cluster.ModePrimary, p.replica.Mode(), "failed WAL flush inside Fence must not leave primary wedged in ModePrimary while fenced")
+	require.False(t, p.replica.IsOpen())
+}

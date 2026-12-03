@@ -1,0 +1,55 @@
+package cluster
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/inngest/inngest/pkg/statestore/internal/puritycheck"
+)
+
+// clusterApplyPurityAllow lists the findings that cannot change replicated
+// state.  the key is the rule, the function, or "*" for any function, and the
+// flagged expression.
+var clusterApplyPurityAllow = map[string]string{
+	"clock * f.clock.MonoNow()":                          "times the apply for the follower latency metric",
+	"clock latencyWindow.p99 s.atMono >= cutoff":         "reads the follower latency metric window",
+	"clock IdemStore.quarantineSnapLocked s.clock.Now()": "names the quarantined idem.snap file",
+}
+
+// TestApplyPurityIdemAndFollower checks that the apply and replay paths of
+// the idempotency store and the follower batch handler do not read the local
+// clock, a local counter or a random source.  every replica applies the same
+// committed log, so such a read makes the replicas differ.
+func TestApplyPurityIdemAndFollower(t *testing.T) {
+	findings, err := puritycheck.Run(puritycheck.Config{
+		Dir: ".",
+		Entries: []string{
+			"IdemStore.ApplyReplicated",
+			"IdemStore.ApplyReplicatedWithCommit",
+			"IdemStore.applyRecordMemory",
+			"IdemStore.RebuildFromWAL",
+			"IdemStore.RebuildFromWALAll",
+			"IdemStore.Restore",
+			"NewIdemStore",
+			"Follower.HandleBatch",
+		},
+		Files: []string{
+			"idem_shard.go",
+			"follower.go",
+		},
+	})
+	if err != nil {
+		t.Fatalf("puritycheck: %v", err)
+	}
+	bad, unused := puritycheck.Filter(findings, clusterApplyPurityAllow)
+	for _, k := range unused {
+		t.Errorf("allowlist entry matches nothing: %s", k)
+	}
+	if len(bad) > 0 {
+		lines := make([]string, 0, len(bad))
+		for _, f := range bad {
+			lines = append(lines, f.String())
+		}
+		t.Errorf("%d sites let a node-local input reach replicated state:\n  %s", len(bad), strings.Join(lines, "\n  "))
+	}
+}

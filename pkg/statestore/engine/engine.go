@@ -19,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
+	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -449,9 +450,8 @@ type Engine struct {
 
 	// Catchup cold-dedup state preserved across ResetFromColdSnapshot -> ApplyReplicated
 	// (protected by applyMu).
-	catchupColdFlushedLSN       map[ulid.ULID]uint64
-	catchupColdMaxFlushedLSN    uint64
-	catchupColdRecoveredTombGen map[ulid.ULID]uint32
+	catchupColdFlushedLSN    map[ulid.ULID]uint64
+	catchupColdMaxFlushedLSN uint64
 
 	// Unapplied durable replicated records buffered on followers until
 	// LeaderCommittedLSN advances or promotion flushes them (protected by applyMu).
@@ -531,13 +531,20 @@ type Engine struct {
 	// Per-block Tombstone GC and unpersisted cold-delete tracking (leaf lock).
 	userCanReclaimTomb     func(slotIdx uint32, ent *RunIndexEntry) bool
 	tombMu                 sync.Mutex
-	unpersistedColdDeletes map[ulid.ULID]unpersistedColdDelete
+	unpersistedColdDeletes map[ulid.ULID][]unpersistedColdDelete
 	// coldDeletesAwaitingCommit holds the cold deletes of Delete and Migrate
 	// records above the commit point, from calls that returned before the
 	// commit and from a restart or rebuild replay.  tombMu guards it.  a
 	// rebuild clears it, and each record that the rebuild replays does its
 	// own cold delete.
 	coldDeletesAwaitingCommit map[ulid.ULID][]coldDeleteAwaitingCommit
+
+	// applyClaimReleasesMu serializes applyCommittedClaimReleases so parked
+	// claim ops apply strictly in ascending WAL LSN order and concurrent
+	// callers wait for committed ops to materialize before proceeding.
+	// Always acquired outside lifecycleMu, walCkptMu, auxSpillMu, claims.mu,
+	// and pendingClaimReleaseMu.
+	applyClaimReleasesMu sync.Mutex
 
 	// In-flight spilled-claim Release WAL LSN pins (leaf lock) so ReclaimWAL
 	// never advances past a RecReleaseFinalization before IsReleased:true is
@@ -555,10 +562,20 @@ type Engine struct {
 	// FlushDirtyForSnapshot wakes up.  pendingClaimReleaseMu guards it.
 	claimReleaseWaitCh chan struct{}
 	// pendingClaimReleaseOverrides retains IsReleased:true overrides whose
-	// SpillClaims write failed after an initial SpillClaims persisted
-	// IsReleased:false.  pendingClaimReleaseMu guards it, and a rebuild or
-	// snapshot reset clears it.
-	pendingClaimReleaseOverrides map[claimReleaseKey]spilledClaimEntry
+	// SpillClaims write failed or whose spill rolled back while an earlier
+	// spilled copy existed in auxSpill.  pendingClaimReleaseMu guards it, and a
+	// rebuild or snapshot reset clears it.
+	pendingClaimReleaseOverrides map[claimReleaseKey]pendingClaimReleaseOverride
+	// spillingReleaseLSNs maps an in-flight spilling claim released via
+	// ReleaseFinalizationByID to its WAL LSN (pinned in pendingClaimReleases)
+	// until the spiller persists IsReleased:true, rolls back without an older
+	// spilled copy, or transfers the pin into pendingClaimReleaseOverrides.
+	spillingReleaseLSNs map[claimReleaseKey]uint64
+}
+
+type pendingClaimReleaseOverride struct {
+	entry  spilledClaimEntry
+	walLSN uint64
 }
 
 type awaitingClaimOp struct {
@@ -727,7 +744,7 @@ func New(opts ...Option) (*Engine, error) {
 	var auxSpill *auxSpillStore
 	if auxSpillFS != nil {
 		var err error
-		auxSpill, err = openAuxSpillStore(auxSpillFS, cfg.clock)
+		auxSpill, err = openAuxSpillStoreWithCutoff(auxSpillFS, cfg.clock, 0)
 		if err != nil {
 			if walStore != nil && !sharedWAL {
 				_ = walStore.Close()
@@ -835,7 +852,7 @@ func New(opts ...Option) (*Engine, error) {
 		maintErrHandler:        cfg.maintErrHandler,
 		keepReplayBytes:        cfg.keepReplayBytes,
 		userCanReclaimTomb:     cfg.canReclaimTombstone,
-		unpersistedColdDeletes: make(map[ulid.ULID]unpersistedColdDelete),
+		unpersistedColdDeletes: make(map[ulid.ULID][]unpersistedColdDelete),
 		pendingClaimReleases:   make(map[uint64]int),
 	}
 	e.flushCond = sync.NewCond(&e.flushMu)
@@ -1063,6 +1080,11 @@ func (e *Engine) Close() error {
 	if e.closed.Swap(true) {
 		return nil
 	}
+	if e.auxSpill != nil && !e.fenced.Load() && (e.wal == nil || !e.wal.Halted()) && e.hasPendingClaimReleaseOverrides() {
+		e.auxSpillMu.Lock()
+		_ = e.drainPendingClaimReleaseOverridesLocked()
+		e.auxSpillMu.Unlock()
+	}
 	e.pendingReplicated = nil
 	e.pendingMinLSN.Store(0)
 	e.broadcastCommitWaiters()
@@ -1273,7 +1295,7 @@ func (e *Engine) maybeSpillAuxMaintenance() error {
 	lastMS := e.lastMaintAuxSpillMS.Load()
 	due := lastMS == 0 || nowMS-lastMS >= intervalMS
 	if !due && !e.auxHasHighOccupancyStripe() {
-		_, err := e.auxSpill.PruneExpired(nowMS)
+		_, err := e.auxSpill.PruneExpired(e.sweepCutoffMS())
 		return err
 	}
 	_, _, err := e.SpillAux()
@@ -1392,8 +1414,22 @@ func (e *Engine) VisitStepChunks(id statev2.ID, fn func(chunk []byte, used int) 
 	return nil
 }
 
+const followerExpiryGrace = time.Hour
+
 func (e *Engine) nowMS() int64 {
 	return e.clock.NowMS()
+}
+
+// sweepCutoffMS returns the expiration cutoff for background sweeping, spilling,
+// pruning, and WAL checkpoint collection. Followers and fenced nodes subtract
+// followerExpiryGrace so a local clock ahead of the primary never evicts live
+// claims or idempotency entries.
+func (e *Engine) sweepCutoffMS() int64 {
+	nowMS := e.nowMS()
+	if e.replicaOnly.Load() || e.fenced.Load() {
+		return nowMS - followerExpiryGrace.Milliseconds()
+	}
+	return nowMS
 }
 
 func (e *Engine) nowSec() uint32 {
@@ -1839,7 +1875,7 @@ func (e *Engine) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 
 		// Ensure hot idemStore stripe has capacity BEFORE allocating slab chunks;
 		// spill oldest 50% of this stripe to NVMe on-demand if auxSpill is configured.
-		if !hadClaim && !hadSpilledClaim && !stripe.hasFreeSlotLocked(1, nowMS) {
+		if rc == nil && !hadClaim && !hadSpilledClaim && !stripe.hasFreeSlotLocked(1, nowMS) {
 			if e.auxSpill != nil {
 				sp.mu.Unlock()
 				stripe.mu.Unlock()
@@ -1988,12 +2024,7 @@ func (e *Engine) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 	if reuseSlot != NilSlot {
 		prevGen = sp.entries[reuseSlot].Generation
 	}
-	var newGen uint32
-	if rc != nil && rc.gen > 0 {
-		newGen = rc.gen
-	} else {
-		newGen = e.nextGenAboveColdTombstones(id.RunID, prevGen)
-	}
+	newGen := e.nextGenAboveColdTombstones(rc, id.RunID, prevGen)
 
 	var (
 		walLSN uint64
@@ -2190,6 +2221,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		oldHandle       SlabHandle
 		oldColdLoc      cold.ColdLoc
 		gen             uint32
+		coldDelVer      uint32
 		delLSN          uint64
 		walSA           stagedWAL
 		wasLive         bool
@@ -2567,12 +2599,17 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 			}
 		}
 
-		nextGen := ent.Generation + 1
-		if nextGen == 0 {
-			nextGen = 1
-		}
-		if rc != nil && rc.gen > 0 {
+		var nextGen uint32
+		if rc == nil {
+			nextGen = ent.Generation + 1
+			if nextGen == 0 {
+				nextGen = 1
+			}
+		} else {
 			nextGen = rc.gen
+			if nextGen == 0 {
+				nextGen = 1
+			}
 		}
 
 		deletedIdemKey = curInfo.idemKey
@@ -2609,11 +2646,9 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		}
 
 		oldColdLoc = cold.ColdLoc(ent.ColdLoc)
-		oldHandle, gen = sp.markTombstoneLocked(slot, nowSec)
-		if rc != nil && rc.gen > 0 {
-			ent.Generation = rc.gen
-			gen = rc.gen
-		}
+		coldDelVer = max(nextGen, sp.syncMeta[slot].coldBlockVer(), ent.Generation)
+		oldHandle = sp.markTombstoneWithGenLocked(slot, nowSec, nextGen)
+		gen = nextGen
 		ent.ColdLoc = 0
 		// FirstUnflushedLSN stays on the tombstone.  until DeleteLSN commits,
 		// the WAL from FirstUnflushedLSN is the only durable copy of the run's
@@ -2626,7 +2661,13 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		if !oldColdLoc.IsZero() && e.cold != nil {
 			// coldTombPending pins DeleteLSN in checkpointLSNUnlocked until
 			// cold.DeleteRun completes and transitions to coldTombRecorded.
-			sp.syncMeta[slot].ColdTargetBlock = coldTombPending
+			// Recording the unpersisted cold delete before releasing sp.mu
+			// keeps DefragStep from dropping the old cold record if a
+			// concurrent Create reuses the tombstone slot and overwrites
+			// syncMeta before the Delete WAL record is durable.
+			sp.syncMeta[slot].setColdTombState(coldTombPending)
+			sp.syncMeta[slot].setColdBlockVer(coldDelVer)
+			e.recordUnpersistedColdDelete(id.RunID, delLSN, coldDelVer)
 			inFlightColdDel = true
 			e.inFlightColdDeletes.Add(1)
 		}
@@ -2674,47 +2715,58 @@ func (e *Engine) deleteInternal(ctx context.Context, id statev2.ID, opts []state
 		coldDelErr error
 		waitTombs  bool
 	)
-	shouldRecordColdDel := waitErr == nil ||
-		((errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded)) &&
-			!e.fenced.Load() && !e.closed.Load())
-	// a restart or a rebuild replays the local WAL, which can hold records
-	// above the commit point.
-	localReplay := rc != nil && rc.skipTombFlush
-	if shouldRecordColdDel && (waitErr != nil || localReplay) && wasLive && !oldColdLoc.IsZero() && e.cold != nil &&
-		e.commitTrackingEnabled.Load() && delLSN > e.committedLSN.Load() {
-		// a truncate can still remove the Delete record.  the cold store keeps
-		// the run until the record commits, and the tombstone flusher then
-		// queues this cold delete.
-		e.recordUnpersistedColdDelete(id.RunID, delLSN, gen)
-		e.deferColdDeleteUntilCommit(id.RunID, gen, oldColdLoc, delLSN)
-		shouldRecordColdDel = false
-	}
-	if shouldRecordColdDel && wasLive && !oldColdLoc.IsZero() && e.cold != nil {
-		// Record WAL pin right before cold.DeleteRun and clean it up if DeleteRun
-		// returns an error without queueing a tombstone. Even on caller ctx
-		// cancel/deadline, queuing DeleteRunWithLSN (fenced by WithDurableLSN ->
-		// min(durableLSN, committedLSN)) prevents coldTombPending from
-		// permanently pinning WAL reclamation.
-		e.recordUnpersistedColdDelete(id.RunID, delLSN, gen)
-		var flushed []cold.TombstoneEntry
-		_, flushed, coldDelErr = e.cold.DeleteRunWithLSN(id.RunID, gen, oldColdLoc, delLSN)
-		if len(flushed) > 0 {
-			if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
-				advanceAtomicMax(&e.coldMaxFlushedLSN, maxTombLSN)
+	if wasLive && !oldColdLoc.IsZero() && e.cold != nil {
+		// Any non-nil error from finishWAL wraps ErrMutationOutcomeUnknown
+		// because the Delete record was already staged to the WAL and may still
+		// commit later. Keep the cold store untouched until delLSN commits (or
+		// is truncated on rebuild), then let queueCommittedColdDeletesLocked
+		// record the cold tombstone and clear coldTombPending.
+		ambiguousWaitErr := waitErr != nil && !e.closed.Load() &&
+			(errors.Is(waitErr, ErrMutationOutcomeUnknown) ||
+				errors.Is(waitErr, context.Canceled) ||
+				errors.Is(waitErr, context.DeadlineExceeded))
+		localReplay := rc != nil && rc.skipTombFlush
+		deferUntilCommit := (waitErr == nil && localReplay && e.commitTrackingEnabled.Load() && delLSN > e.committedLSN.Load()) ||
+			(ambiguousWaitErr && (e.fenced.Load() || (e.commitTrackingEnabled.Load() && delLSN > e.committedLSN.Load()) || delLSN > e.shardDurableLSN()))
+		switch {
+		case deferUntilCommit:
+			e.deferColdDeleteUntilCommit(id.RunID, coldDelVer, oldColdLoc, delLSN)
+		case waitErr == nil || ambiguousWaitErr:
+			var flushed []cold.TombstoneEntry
+			_, flushed, coldDelErr = e.cold.DeleteRunWithLSN(id.RunID, coldDelVer, oldColdLoc, delLSN)
+			if len(flushed) > 0 {
+				if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
+					advanceAtomicMax(&e.coldMaxFlushedLSN, maxTombLSN)
+				}
 			}
-		}
-		if coldDelErr != nil {
-			e.clearUnpersistedColdDelete(id.RunID, gen, delLSN)
-		} else {
-			e.markQueuedColdDelete(id.RunID, gen)
+			if coldDelErr != nil {
+				// Keep the WAL pin and queue for retry via
+				// queueCommittedColdDeletesLocked so coldTombPending never
+				// wedges WAL reclamation or tombstone slot reuse.
+				e.deferColdDeleteUntilCommit(id.RunID, coldDelVer, oldColdLoc, delLSN)
+			} else {
+				e.markQueuedColdDelete(id.RunID, coldDelVer)
+				if sp, bi, ok := e.index.tryLockSprig(id.RunID); ok {
+					if slot, ent, found := sp.findLocked(bi, id.RunID); found && ent.TierState == TierTombstone &&
+						(sp.syncMeta[slot].DeleteLSN == delLSN || ent.Generation == gen) {
+						sp.syncMeta[slot].setColdTombState(coldTombRecorded)
+					}
+					sp.mu.Unlock()
+				}
+				if waitErr == nil {
+					waitTombs, coldDelErr = e.queuedColdTombstone(rc)
+				}
+			}
+		default:
+			// Definitive failure (or closed engine): release the WAL pin and
+			// clear coldTombPending so reclamation and slot reuse never wedge.
+			e.clearUnpersistedColdDelete(id.RunID, coldDelVer, delLSN)
 			if sp, bi, ok := e.index.tryLockSprig(id.RunID); ok {
-				if slot, ent, found := sp.findLocked(bi, id.RunID); found && ent.TierState == TierTombstone && ent.Generation == gen {
-					sp.syncMeta[slot].ColdTargetBlock = coldTombRecorded
+				if slot, ent, found := sp.findLocked(bi, id.RunID); found && ent.TierState == TierTombstone &&
+					(sp.syncMeta[slot].DeleteLSN == delLSN || ent.Generation == gen) {
+					sp.syncMeta[slot].setColdTombState(0)
 				}
 				sp.mu.Unlock()
-			}
-			if waitErr == nil {
-				waitTombs, coldDelErr = e.queuedColdTombstone(rc)
 			}
 		}
 	}
@@ -4006,12 +4058,7 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, id
 			}
 		}
 		if found {
-			var nextGen uint32
-			if rc != nil && rc.gen > 0 {
-				nextGen = rc.gen
-			} else {
-				nextGen = e.nextGenAboveColdTombstones(id.RunID, ent.Generation)
-			}
+			nextGen := e.nextGenAboveColdTombstones(rc, id.RunID, ent.Generation)
 
 			walLSN = 0
 			if e.wal != nil || rc != nil {
@@ -4038,7 +4085,10 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, id
 			if ent.IsLive() {
 				oldHandle = SlabHandle(ent.HotHandle)
 				oldColdLoc = cold.ColdLoc(ent.ColdLoc)
-				oldColdGen = ent.Generation
+				oldColdGen = sp.syncMeta[slot].coldBlockVer()
+				if oldColdGen == 0 {
+					oldColdGen = ent.Generation
+				}
 				if !oldColdLoc.IsZero() && e.cold != nil {
 					// the run has no ColdLoc after this.  with the pin, defrag keeps
 					// the old cold record until its tombstone is durable, because a
@@ -4085,12 +4135,7 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, id
 				return abortBuild(err)
 			}
 
-			var nextGen uint32
-			if rc != nil && rc.gen > 0 {
-				nextGen = rc.gen
-			} else {
-				nextGen = e.nextGenAboveColdTombstones(id.RunID, 0)
-			}
+			nextGen := e.nextGenAboveColdTombstones(rc, id.RunID, 0)
 
 			walLSN = 0
 			if e.wal != nil || rc != nil {
@@ -4174,23 +4219,18 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, id
 		coldDelErr error
 		waitTombs  bool
 	)
-	shouldRecordColdDel := waitErr == nil ||
-		((errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded)) &&
-			!e.fenced.Load() && !e.closed.Load())
-	// a truncate can still remove the Migrate record.  the cold store keeps the
-	// old cold record until the record commits, and the tombstone flusher then
-	// queues this cold delete.  a restart or a rebuild replays the local WAL,
-	// which can hold records above the commit point.
-	localReplay := rc != nil && rc.skipTombFlush
-	coldDelWaits := shouldRecordColdDel && (waitErr != nil || localReplay) && !oldColdLoc.IsZero() && e.cold != nil &&
-		e.commitTrackingEnabled.Load() && walLSN > e.committedLSN.Load()
-	if coldDelWaits {
-		e.deferColdDeleteUntilCommit(id.RunID, oldColdGen, oldColdLoc, walLSN)
-	}
-	if !oldColdLoc.IsZero() && e.cold != nil && !coldDelWaits {
-		if !shouldRecordColdDel {
-			e.clearUnpersistedColdDelete(id.RunID, oldColdGen, walLSN)
-		} else {
+	if !oldColdLoc.IsZero() && e.cold != nil {
+		ambiguousWaitErr := waitErr != nil && !e.closed.Load() &&
+			(errors.Is(waitErr, ErrMutationOutcomeUnknown) ||
+				errors.Is(waitErr, context.Canceled) ||
+				errors.Is(waitErr, context.DeadlineExceeded))
+		localReplay := rc != nil && rc.skipTombFlush
+		deferUntilCommit := (waitErr == nil && localReplay && e.commitTrackingEnabled.Load() && walLSN > e.committedLSN.Load()) ||
+			(ambiguousWaitErr && (e.fenced.Load() || (e.commitTrackingEnabled.Load() && walLSN > e.committedLSN.Load()) || walLSN > e.shardDurableLSN()))
+		switch {
+		case deferUntilCommit:
+			e.deferColdDeleteUntilCommit(id.RunID, oldColdGen, oldColdLoc, walLSN)
+		case waitErr == nil || ambiguousWaitErr:
 			// Pass oldColdGen (strictly < new ent.Generation) so the old cold copy is
 			// tombstoned and its Jumbo/standard blocks are accounted as dead while any
 			// future cold flush of the migrated run strictly dominates oldColdGen.
@@ -4201,13 +4241,21 @@ func (e *Engine) migrateInternal(ctx context.Context, s statev2.MigrateState, id
 				}
 			}
 			if cErr != nil {
-				e.clearUnpersistedColdDelete(id.RunID, oldColdGen, walLSN)
+				// Keep the WAL pin and defer for retry via
+				// queueCommittedColdDeletesLocked so the old cold copy is
+				// tombstoned once the cold store recovers.
+				e.deferColdDeleteUntilCommit(id.RunID, oldColdGen, oldColdLoc, walLSN)
+				if waitErr == nil {
+					coldDelErr = cErr
+				}
 			} else {
 				e.markQueuedColdDelete(id.RunID, oldColdGen)
 				if waitErr == nil {
 					waitTombs, coldDelErr = e.queuedColdTombstone(rc)
 				}
 			}
+		default:
+			e.clearUnpersistedColdDelete(id.RunID, oldColdGen, walLSN)
 		}
 	}
 	if inFlightColdDel {
@@ -6835,6 +6883,9 @@ func (e *Engine) releaseFinalizationByKey(relCtx context.Context, runID ulid.ULI
 	var staged stagedWAL
 	err := e.releaseFinalizationOnce(relCtx, runID, ck, claimToken, &staged)
 	if staged.LSN() == 0 {
+		if err == nil && !e.fenced.Load() && e.hasCommittedClaimReleases() {
+			return e.applyCommittedClaimReleases()
+		}
 		return err
 	}
 	defer e.removePendingClaimRelease(staged.LSN())
@@ -6890,9 +6941,11 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 	}
 	if slot := curSt.findSlotLocked(ck); slot != NilSlot && curSt.slots[slot].token == claimToken {
 		var (
-			needSpillOverride bool
-			releaseLSN        uint64
-			waitThenFree      bool
+			needSpillOverride    bool
+			pinOverrideForFinish bool
+			prevReleasePending   bool
+			releaseLSN           uint64
+			waitThenFree         bool
 		)
 		if curSt.slots[slot].released {
 			curSt.mu.Unlock()
@@ -6932,6 +6985,9 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 			// immediately re-acquires in RAM while the in-flight spiller
 			// emits the IsReleased:true override before freeing the slot.
 			ent.released = true
+			if useWAL && relSA.LSN() > 0 {
+				e.recordSpillingClaimRelease(ck, claimToken, relSA.LSN())
+			}
 		case ent.everSpilled && e.auxSpill != nil:
 			// This claim was mirrored to auxSpill while remaining hot
 			// (e.g. during FlushDirtyForSnapshot). Pin the hot slot with
@@ -6948,7 +7004,20 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 		case ent.overridePending > 0:
 			// An older token's IsReleased override is still in flight; keep
 			// the slot pinned until that override completes and frees it.
-			ent.released = true
+			// When finishWAL can fail, defer setting ent.released until finish
+			// succeeds and pin overridePending+releasePending across the wait
+			// so neither the older override nor a spill can evict the slot
+			// prematurely and a finish error leaves the claim active.
+			if !applyStaged && useWAL {
+				prevReleasePending = ent.releasePending
+				ent.releasePending = true
+				ent.overridePending++
+				pinOverrideForFinish = true
+				releaseLSN = relSA.LSN()
+				e.addPendingClaimRelease(releaseLSN)
+			} else {
+				ent.released = true
+			}
 		default:
 			curSt.freeSlotLocked(slot)
 		}
@@ -6970,43 +7039,100 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 			*staged = relSA
 			return err
 		}
-		if !needSpillOverride {
-			return finish(relSA)
-		}
 		if releaseLSN > 0 {
 			defer e.removePendingClaimRelease(releaseLSN)
 		}
-		if wErr := finish(relSA); wErr != nil {
-			parkRelease := e.commitTrackingEnabled.Load() && releaseLSN > 0
+		finishDone := false
+		if pinOverrideForFinish {
+			wErr := finish(relSA)
+			finishDone = true
 			curSt.mu.Lock()
 			if !e.claims.closed.Load() && len(curSt.slots) > 0 {
 				if s := curSt.findSlotLocked(ck); s != NilSlot {
-					if curSt.slots[s].overridePending > 0 {
-						curSt.slots[s].overridePending--
+					ent := &curSt.slots[s]
+					if ent.overridePending > 0 {
+						ent.overridePending--
 					}
-					if curSt.slots[s].released && curSt.slots[s].token == claimToken {
-						curSt.slots[s].released = false
-						if parkRelease {
-							curSt.slots[s].releasePending = true
+					if wErr != nil {
+						if ent.token == claimToken {
+							ent.releasePending = prevReleasePending
+						} else if ent.released && !ent.spilling && ent.overridePending == 0 && !ent.everSpilled {
+							curSt.freeSlotLocked(s)
+						}
+					} else if ent.token != claimToken {
+						if ent.released && !ent.spilling && ent.overridePending == 0 && !ent.everSpilled {
+							curSt.freeSlotLocked(s)
+						}
+					} else {
+						ent.releasePending = false
+						switch {
+						case ent.released:
+							if !ent.spilling && ent.overridePending == 0 && !ent.everSpilled {
+								curSt.freeSlotLocked(s)
+							}
+						case ent.spilling:
+							ent.released = true
+							if releaseLSN > 0 {
+								e.recordSpillingClaimRelease(ck, claimToken, releaseLSN)
+							}
+						case ent.everSpilled && e.auxSpill != nil:
+							ent.released = true
+							ent.overridePending++
+							needSpillOverride = true
+						case ent.overridePending > 0:
+							ent.released = true
+						default:
+							curSt.freeSlotLocked(s)
 						}
 					}
 				}
 			}
 			curSt.mu.Unlock()
-			if parkRelease {
-				// the aux spill store gets IsReleased only after the record
-				// commits, when applyCommittedClaimReleases applies it.
-				e.awaitClaimReleaseCommit(ck, claimToken, releaseLSN)
+			if wErr != nil || !needSpillOverride {
+				return wErr
 			}
-			return wErr
 		}
+		if !needSpillOverride {
+			return finish(relSA)
+		}
+		if !finishDone {
+			if wErr := finish(relSA); wErr != nil {
+				parkRelease := e.commitTrackingEnabled.Load() && releaseLSN > 0
+				curSt.mu.Lock()
+				if !e.claims.closed.Load() && len(curSt.slots) > 0 {
+					if s := curSt.findSlotLocked(ck); s != NilSlot {
+						ent := &curSt.slots[s]
+						if ent.overridePending > 0 {
+							ent.overridePending--
+						}
+						if ent.token == claimToken {
+							if ent.released {
+								ent.released = false
+								if parkRelease {
+									ent.releasePending = true
+								}
+							}
+						} else if ent.released && !ent.spilling && ent.overridePending == 0 && !ent.everSpilled {
+							curSt.freeSlotLocked(s)
+						}
+					}
+				}
+				curSt.mu.Unlock()
+				if parkRelease {
+					// the aux spill store gets IsReleased only after the record
+					// commits, when applyCommittedClaimReleases applies it.
+					e.awaitClaimReleaseCommit(ck, claimToken, releaseLSN)
+				}
+				return wErr
+			}
+		}
+		var failedSpilledOv *spilledClaimEntry
 		e.auxSpillMu.Lock()
-		recheckNowMS := e.nowMS()
 		var sErr error
 		commitTracking := e.commitTrackingEnabled.Load()
 		committedLSN := e.committedLSN.Load()
-		if (!commitTracking || releaseLSN <= committedLSN) && e.auxSpill.MayContainClaim(ck, recheckNowMS) {
-			curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, recheckNowMS)
+		if (!commitTracking || releaseLSN <= committedLSN) && e.auxSpill.MayContainClaim(ck, 0) {
+			curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, 0)
 			if rErr != nil {
 				sErr = rErr
 			} else if curFound && curSpilled.Token == claimToken {
@@ -7014,12 +7140,16 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 					sErr = e.persistCommittedBeforeAuxWrite(releaseLSN, committedLSN)
 				}
 				if sErr == nil {
-					sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{{
+					ov := spilledClaimEntry{
 						Key:         ck,
 						Token:       claimToken,
 						ExpiresAtMS: curSpilled.ExpiresAtMS,
 						IsReleased:  true,
-					}})
+					}
+					sErr = e.auxSpill.SpillClaims([]spilledClaimEntry{ov})
+					if sErr != nil {
+						failedSpilledOv = &ov
+					}
 				}
 				if sErr == nil && releaseLSN > 0 {
 					advanceAtomicMax(&e.auxSpillMaxLSN, releaseLSN)
@@ -7028,6 +7158,7 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 		}
 		e.auxSpillMu.Unlock()
 
+		var replacedByNewer bool
 		curSt.mu.Lock()
 		if !e.claims.closed.Load() && len(curSt.slots) > 0 {
 			if s := curSt.findSlotLocked(ck); s != NilSlot {
@@ -7035,18 +7166,30 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 				if ent.overridePending > 0 {
 					ent.overridePending--
 				}
-				if sErr == nil && ent.released && !ent.spilling && ent.overridePending == 0 {
-					curSt.freeSlotLocked(s)
-				}
-				if sErr != nil && ent.released && ent.token == claimToken {
-					ent.released = false
-					ent.releasePending = true
+				if sErr == nil {
+					if ent.released && !ent.spilling && ent.overridePending == 0 && (ent.token == claimToken || !ent.everSpilled) {
+						curSt.freeSlotLocked(s)
+					}
+				} else if ent.token == claimToken {
+					if ent.released {
+						ent.released = false
+						ent.releasePending = true
+					}
+				} else {
+					replacedByNewer = true
+					if ent.released && !ent.spilling && ent.overridePending == 0 && !ent.everSpilled {
+						curSt.freeSlotLocked(s)
+					}
 				}
 			}
 		}
 		curSt.mu.Unlock()
-		if sErr != nil && !applyStaged && releaseLSN > 0 {
-			e.awaitClaimReleaseCommit(ck, claimToken, releaseLSN)
+		if sErr != nil {
+			if !applyStaged && releaseLSN > 0 {
+				e.awaitClaimReleaseCommit(ck, claimToken, releaseLSN)
+			} else if replacedByNewer && releaseLSN == 0 && failedSpilledOv != nil {
+				e.retainFailedClaimReleaseOverrides([]spilledClaimEntry{*failedSpilledOv})
+			}
 		}
 		return sErr
 	}
@@ -7059,15 +7202,14 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 	// persist an IsReleased marker segment so spilled claims release cleanly
 	// without racing against concurrent SpillAux / ReclaimWAL writes.
 	if e.auxSpill != nil {
-		nowMS := e.nowMS()
 		e.auxSpillMu.Lock()
 		var (
 			spilled    spilledClaimEntry
 			foundSpill bool
 			lErr       error
 		)
-		if e.auxSpill.MayContainClaim(ck, nowMS) {
-			spilled, foundSpill, lErr = e.auxSpill.LookupClaim(ck, nowMS)
+		if e.auxSpill.MayContainClaim(ck, 0) {
+			spilled, foundSpill, lErr = e.auxSpill.LookupClaim(ck, 0)
 		}
 		e.auxSpillMu.Unlock()
 		if lErr != nil {
@@ -7103,12 +7245,11 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 				}
 			}
 			e.auxSpillMu.Lock()
-			recheckNowMS := e.nowMS()
 			var sErr error
 			commitTracking := e.commitTrackingEnabled.Load()
 			committedLSN := e.committedLSN.Load()
 			if !commitTracking || releaseLSN <= committedLSN {
-				curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, recheckNowMS)
+				curSpilled, curFound, rErr := e.auxSpill.LookupClaim(ck, 0)
 				if rErr != nil {
 					sErr = rErr
 				} else if curFound && curSpilled.Token == claimToken {
@@ -7135,6 +7276,23 @@ func (e *Engine) releaseFinalizationOnce(relCtx context.Context, runID ulid.ULID
 			return sErr
 		}
 	}
+	if !applyStaged && useWAL && e.hasPendingParkedClaim(ck, claimToken) {
+		e.walCkptMu.RLock()
+		sa, sErr := e.stageWAL(nil, runID, wal.RecReleaseFinalization, encodeWALReleaseFinalization(ck, claimToken))
+		var releaseLSN uint64
+		if sErr == nil {
+			releaseLSN = sa.LSN()
+			e.addPendingClaimRelease(releaseLSN)
+		}
+		e.walCkptMu.RUnlock()
+		if sErr != nil {
+			return sErr
+		}
+		wErr := e.finishWAL(relCtx, nil, sa)
+		e.awaitClaimReleaseCommit(ck, claimToken, releaseLSN)
+		e.removePendingClaimRelease(releaseLSN)
+		return wErr
+	}
 	return nil
 }
 
@@ -7152,6 +7310,14 @@ func (e *Engine) removePendingClaimRelease(lsn uint64) {
 		return
 	}
 	e.pendingClaimReleaseMu.Lock()
+	e.removePendingClaimReleaseLocked(lsn)
+	e.pendingClaimReleaseMu.Unlock()
+}
+
+func (e *Engine) removePendingClaimReleaseLocked(lsn uint64) {
+	if lsn == 0 {
+		return
+	}
 	if n := e.pendingClaimReleases[lsn]; n <= 1 {
 		delete(e.pendingClaimReleases, lsn)
 	} else {
@@ -7161,7 +7327,77 @@ func (e *Engine) removePendingClaimRelease(lsn uint64) {
 		close(e.claimReleaseWaitCh)
 		e.claimReleaseWaitCh = nil
 	}
+}
+
+func (e *Engine) recordSpillingClaimRelease(ck claimKey, token, lsn uint64) {
+	if lsn == 0 {
+		return
+	}
+	k := claimReleaseKey{ck: ck, token: token}
+	e.pendingClaimReleaseMu.Lock()
+	if e.spillingReleaseLSNs == nil {
+		e.spillingReleaseLSNs = make(map[claimReleaseKey]uint64)
+	}
+	if prev, ok := e.spillingReleaseLSNs[k]; ok {
+		if lsn < prev {
+			e.removePendingClaimReleaseLocked(prev)
+			e.spillingReleaseLSNs[k] = lsn
+			e.pendingClaimReleases[lsn]++
+		}
+	} else {
+		e.spillingReleaseLSNs[k] = lsn
+		e.pendingClaimReleases[lsn]++
+	}
 	e.pendingClaimReleaseMu.Unlock()
+}
+
+func (e *Engine) clearSpillingClaimRelease(ck claimKey, token uint64) {
+	k := claimReleaseKey{ck: ck, token: token}
+	e.pendingClaimReleaseMu.Lock()
+	if lsn, ok := e.spillingReleaseLSNs[k]; ok {
+		delete(e.spillingReleaseLSNs, k)
+		e.removePendingClaimReleaseLocked(lsn)
+	}
+	e.pendingClaimReleaseMu.Unlock()
+}
+
+func (e *Engine) clearSpillingClaimReleases(overrides []spilledClaimEntry) {
+	if len(overrides) == 0 {
+		return
+	}
+	e.pendingClaimReleaseMu.Lock()
+	for _, ov := range overrides {
+		k := claimReleaseKey{ck: ov.Key, token: ov.Token}
+		if lsn, ok := e.spillingReleaseLSNs[k]; ok {
+			delete(e.spillingReleaseLSNs, k)
+			e.removePendingClaimReleaseLocked(lsn)
+		}
+	}
+	e.pendingClaimReleaseMu.Unlock()
+}
+
+func (e *Engine) maxSpillingClaimReleaseLSN(overrides []spilledClaimEntry) uint64 {
+	if len(overrides) == 0 {
+		return 0
+	}
+	var maxLSN uint64
+	e.pendingClaimReleaseMu.Lock()
+	for _, ov := range overrides {
+		if lsn := e.spillingReleaseLSNs[claimReleaseKey{ck: ov.Key, token: ov.Token}]; lsn > maxLSN {
+			maxLSN = lsn
+		}
+	}
+	e.pendingClaimReleaseMu.Unlock()
+	return maxLSN
+}
+
+func (e *Engine) hasPendingClaimReleaseOverrideLSNLocked(lsn uint64) bool {
+	for _, ov := range e.pendingClaimReleaseOverrides {
+		if ov.walLSN == lsn {
+			return true
+		}
+	}
+	return false
 }
 
 // awaitClaimReleaseCommit records a release record above the commit point,
@@ -7211,11 +7447,54 @@ func (e *Engine) awaitClaimReplayCommit(ck claimKey, token uint64, expiresAtMS i
 	e.pendingClaimReleases[lsn]++
 }
 
-func (e *Engine) hasAwaitingClaimRelease(ck claimKey) bool {
+func (e *Engine) hasAwaitingClaimOpBefore(ck claimKey, lsn uint64) bool {
+	if lsn == 0 {
+		return false
+	}
 	e.pendingClaimReleaseMu.Lock()
 	defer e.pendingClaimReleaseMu.Unlock()
-	for _, op := range e.claimReleasesAwaitingCommit {
-		if op.key.ck == ck {
+	for opLSN, op := range e.claimReleasesAwaitingCommit {
+		if op.key.ck == ck && opLSN < lsn {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) hasPendingParkedClaim(ck claimKey, token uint64) bool {
+	e.pendingClaimReleaseMu.Lock()
+	defer e.pendingClaimReleaseMu.Unlock()
+	var (
+		maxClaimLSN   uint64
+		maxReleaseLSN uint64
+		hasClaim      bool
+	)
+	for opLSN, op := range e.claimReleasesAwaitingCommit {
+		if op.key.ck != ck || op.key.token != token {
+			continue
+		}
+		if op.isClaim {
+			if !hasClaim || opLSN > maxClaimLSN {
+				maxClaimLSN = opLSN
+				hasClaim = true
+			}
+		} else if opLSN > maxReleaseLSN {
+			maxReleaseLSN = opLSN
+		}
+	}
+	return hasClaim && maxClaimLSN > maxReleaseLSN
+}
+
+func (e *Engine) hasCommittedClaimReleases() bool {
+	commitTracking := e.commitTrackingEnabled.Load()
+	committed := e.committedLSN.Load()
+	e.pendingClaimReleaseMu.Lock()
+	defer e.pendingClaimReleaseMu.Unlock()
+	if len(e.pendingClaimReleaseOverrides) > 0 {
+		return true
+	}
+	for lsn := range e.claimReleasesAwaitingCommit {
+		if !commitTracking || lsn <= committed {
 			return true
 		}
 	}
@@ -7228,15 +7507,34 @@ func (e *Engine) retainFailedClaimReleaseOverrides(overrides []spilledClaimEntry
 	}
 	e.pendingClaimReleaseMu.Lock()
 	if e.pendingClaimReleaseOverrides == nil {
-		e.pendingClaimReleaseOverrides = make(map[claimReleaseKey]spilledClaimEntry, len(overrides))
+		e.pendingClaimReleaseOverrides = make(map[claimReleaseKey]pendingClaimReleaseOverride, len(overrides))
 	}
 	for _, ov := range overrides {
 		k := claimReleaseKey{ck: ov.Key, token: ov.Token}
-		e.pendingClaimReleaseOverrides[k] = spilledClaimEntry{
-			Key:         ov.Key,
-			Token:       ov.Token,
-			ExpiresAtMS: ov.ExpiresAtMS,
-			IsReleased:  true,
+		lsn := e.spillingReleaseLSNs[k]
+		delete(e.spillingReleaseLSNs, k)
+		if prev, exists := e.pendingClaimReleaseOverrides[k]; exists {
+			if lsn > 0 {
+				if prev.walLSN == 0 {
+					// Transfer the WAL pin from spillingReleaseLSNs.
+				} else if lsn < prev.walLSN {
+					e.removePendingClaimReleaseLocked(prev.walLSN)
+				} else {
+					e.removePendingClaimReleaseLocked(lsn)
+					lsn = prev.walLSN
+				}
+			} else {
+				lsn = prev.walLSN
+			}
+		}
+		e.pendingClaimReleaseOverrides[k] = pendingClaimReleaseOverride{
+			entry: spilledClaimEntry{
+				Key:         ov.Key,
+				Token:       ov.Token,
+				ExpiresAtMS: ov.ExpiresAtMS,
+				IsReleased:  true,
+			},
+			walLSN: lsn,
 		}
 	}
 	e.pendingClaimReleaseMu.Unlock()
@@ -7275,50 +7573,69 @@ func (e *Engine) drainPendingClaimReleaseOverridesLocked() error {
 		e.pendingClaimReleaseMu.Unlock()
 		return nil
 	}
-	batch := make([]spilledClaimEntry, 0, len(e.pendingClaimReleaseOverrides))
+	batch := make([]pendingClaimReleaseOverride, 0, len(e.pendingClaimReleaseOverrides))
 	for _, ov := range e.pendingClaimReleaseOverrides {
 		batch = append(batch, ov)
 	}
 	e.pendingClaimReleaseMu.Unlock()
 
-	nowMS := e.nowMS()
-	var toWrite []spilledClaimEntry
+	var (
+		toWrite []spilledClaimEntry
+		maxLSN  uint64
+	)
 	for _, ov := range batch {
-		if !e.auxSpill.MayContainClaim(ov.Key, nowMS) {
+		if !e.auxSpill.MayContainClaim(ov.entry.Key, 0) {
 			continue
 		}
-		curSpilled, curFound, err := e.auxSpill.LookupClaim(ov.Key, nowMS)
+		curSpilled, curFound, err := e.auxSpill.LookupClaim(ov.entry.Key, 0)
 		if err != nil {
 			return err
 		}
-		if curFound && curSpilled.Token == ov.Token {
+		if curFound && curSpilled.Token == ov.entry.Token {
 			toWrite = append(toWrite, spilledClaimEntry{
-				Key:         ov.Key,
-				Token:       ov.Token,
+				Key:         ov.entry.Key,
+				Token:       ov.entry.Token,
 				ExpiresAtMS: curSpilled.ExpiresAtMS,
 				IsReleased:  true,
 			})
+			if ov.walLSN > maxLSN {
+				maxLSN = ov.walLSN
+			}
 		}
 	}
 	if len(toWrite) > 0 {
+		if e.commitTrackingEnabled.Load() && maxLSN > 0 {
+			if err := e.persistCommittedBeforeAuxWrite(maxLSN, e.committedLSN.Load()); err != nil {
+				return err
+			}
+		}
 		if err := e.auxSpill.SpillClaims(toWrite); err != nil {
 			return err
+		}
+		if maxLSN > 0 {
+			advanceAtomicMax(&e.auxSpillMaxLSN, maxLSN)
 		}
 	}
 
 	e.pendingClaimReleaseMu.Lock()
 	for _, ov := range batch {
-		delete(e.pendingClaimReleaseOverrides, claimReleaseKey{ck: ov.Key, token: ov.Token})
+		k := claimReleaseKey{ck: ov.entry.Key, token: ov.entry.Token}
+		if cur, ok := e.pendingClaimReleaseOverrides[k]; ok {
+			delete(e.pendingClaimReleaseOverrides, k)
+			if cur.walLSN > 0 {
+				e.removePendingClaimReleaseLocked(cur.walLSN)
+			}
+		}
 	}
 	e.pendingClaimReleaseMu.Unlock()
 
 	for _, ov := range batch {
-		cst := e.claims.stripeFor(ov.Key)
+		cst := e.claims.stripeFor(ov.entry.Key)
 		cst.mu.Lock()
 		if !e.claims.closed.Load() && len(cst.slots) > 0 {
-			if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
+			if slot := cst.findSlotLocked(ov.entry.Key); slot != NilSlot {
 				cur := &cst.slots[slot]
-				if cur.occupied && cur.keyDigest == ov.Key && cur.token == ov.Token && cur.released && !cur.spilling && cur.overridePending == 0 {
+				if cur.occupied && cur.keyDigest == ov.entry.Key && cur.token == ov.entry.Token && cur.released && !cur.spilling && cur.overridePending == 0 {
 					cst.freeSlotLocked(slot)
 				}
 			}
@@ -7332,70 +7649,96 @@ func (e *Engine) drainPendingClaimReleaseOverridesLocked() error {
 // claimReleasesAwaitingCommit whose record committed, in ascending WAL LSN
 // order.  the caller must not hold lifecycleMu.
 func (e *Engine) applyCommittedClaimReleases() error {
+	e.applyClaimReleasesMu.Lock()
+	defer e.applyClaimReleasesMu.Unlock()
+
 	if err := e.drainPendingClaimReleaseOverrides(); err != nil {
 		return err
 	}
-	type readyOp struct {
-		lsn uint64
-		op  awaitingClaimOp
-	}
-	committed := e.committedLSN.Load()
-	var ready []readyOp
-	e.pendingClaimReleaseMu.Lock()
-	for lsn, op := range e.claimReleasesAwaitingCommit {
-		if lsn <= committed {
-			ready = append(ready, readyOp{
-				lsn: lsn,
-				op:  op,
-			})
-			delete(e.claimReleasesAwaitingCommit, lsn)
-		}
-	}
-	e.pendingClaimReleaseMu.Unlock()
-	if len(ready) == 0 {
-		return nil
-	}
-	sort.Slice(ready, func(i, j int) bool {
-		return ready[i].lsn < ready[j].lsn
-	})
 
-	for i, r := range ready {
-		var err error
-		if r.op.isClaim {
+	for {
+		commitTracking := e.commitTrackingEnabled.Load()
+		committed := e.committedLSN.Load()
+		var (
+			nextLSN uint64
+			nextOp  awaitingClaimOp
+			found   bool
+		)
+		e.pendingClaimReleaseMu.Lock()
+		for lsn, op := range e.claimReleasesAwaitingCommit {
+			if (!commitTracking || lsn <= committed) && (!found || lsn < nextLSN) {
+				nextLSN = lsn
+				nextOp = op
+				found = true
+			}
+		}
+		e.pendingClaimReleaseMu.Unlock()
+		if !found {
+			return nil
+		}
+
+		// Keep nextLSN in claimReleasesAwaitingCommit until after apply finishes
+		// so concurrent readers (hasAwaitingClaimOpBefore, hasPendingParkedClaim)
+		// still observe the parked op and never reorder or drop a racing op.
+		sim.BuggifyYield("engine.apply_committed_claim.before_apply")
+
+		var (
+			err      error
+			deferred bool
+			dropped  bool
+		)
+		if nextOp.isClaim {
 			e.lifecycleMu.RLock(0)
 			if e.closed.Load() {
 				err = ErrEngineClosed
 			} else {
-				err = e.replayClaimWithSpill(r.op.key.ck, r.op.key.token, r.op.expiresAtMS, r.lsn, e.nowMS())
+				e.pendingClaimReleaseMu.Lock()
+				_, stillPresent := e.claimReleasesAwaitingCommit[nextLSN]
+				e.pendingClaimReleaseMu.Unlock()
+				if !stillPresent {
+					dropped = true
+				} else {
+					deferred, err = e.replayClaimWithSpillChecked(nextOp.key.ck, nextOp.key.token, nextOp.expiresAtMS, nextLSN)
+				}
 			}
 			e.lifecycleMu.RUnlock(0)
 		} else {
 			// a parked re-claim installs its claim without releasePending.
 			// without the mark, the release of that claim does nothing.
 			e.lifecycleMu.RLock(0)
-			if !e.closed.Load() {
-				e.claims.replayRelease(r.op.key.ck, r.op.key.token, true)
+			if e.closed.Load() {
+				err = ErrEngineClosed
+			} else {
+				e.pendingClaimReleaseMu.Lock()
+				_, stillPresent := e.claimReleasesAwaitingCommit[nextLSN]
+				e.pendingClaimReleaseMu.Unlock()
+				if !stillPresent {
+					dropped = true
+				} else {
+					e.claims.replayRelease(nextOp.key.ck, nextOp.key.token, true)
+				}
 			}
 			e.lifecycleMu.RUnlock(0)
-			staged := stagedWAL{sa: wal.StagedAppend{LSN: r.lsn}}
-			err = e.releaseFinalizationOnce(context.Background(), ulid.ULID{}, r.op.key.ck, r.op.key.token, &staged)
+			if err == nil && !dropped {
+				staged := stagedWAL{sa: wal.StagedAppend{LSN: nextLSN}}
+				err = e.releaseFinalizationOnce(context.Background(), ulid.ULID{}, nextOp.key.ck, nextOp.key.token, &staged)
+			}
 		}
 		if err != nil {
-			// the next call tries the remaining ops again.  their pins stay in
-			// pendingClaimReleases until then.
-			e.pendingClaimReleaseMu.Lock()
-			if e.claimReleasesAwaitingCommit == nil {
-				e.claimReleasesAwaitingCommit = make(map[uint64]awaitingClaimOp)
-			}
-			for _, rest := range ready[i:] {
-				e.claimReleasesAwaitingCommit[rest.lsn] = rest.op
-			}
-			e.pendingClaimReleaseMu.Unlock()
+			// Keep nextLSN in claimReleasesAwaitingCommit and pendingClaimReleases
+			// so the next call retries it cleanly.
 			return err
 		}
-		e.removePendingClaimRelease(r.lsn)
+		if deferred || dropped {
+			continue
+		}
+		e.pendingClaimReleaseMu.Lock()
+		if _, ok := e.claimReleasesAwaitingCommit[nextLSN]; ok {
+			delete(e.claimReleasesAwaitingCommit, nextLSN)
+			e.removePendingClaimReleaseLocked(nextLSN)
+		}
+		e.pendingClaimReleaseMu.Unlock()
 	}
-	return nil
 }
 
 // --- Internal helpers ---
@@ -8342,9 +8685,16 @@ func bumpGeneration(ent *RunIndexEntry) {
 
 // nextGenAboveColdTombstones returns the next strictly monotonic generation for
 // runID that dominates both prevGen and any pending or live on-disk cold
-// tombstone generation for runID. Safe to call under sp.mu (canonical order
-// indexSprig.mu -> cold.mu); zero overhead on hot-only engines (e.cold == nil).
-func (e *Engine) nextGenAboveColdTombstones(runID ulid.ULID, prevGen uint32) uint32 {
+// tombstone generation for runID on the primary; on replay it uses the
+// generation carried by the WAL record. Safe to call under sp.mu (canonical
+// order indexSprig.mu -> cold.mu); zero overhead on hot-only engines.
+func (e *Engine) nextGenAboveColdTombstones(rc *replayCtx, runID ulid.ULID, prevGen uint32) uint32 {
+	if rc != nil {
+		if rc.gen > 0 {
+			return rc.gen
+		}
+		return 1
+	}
 	gen := prevGen + 1
 	if gen == 0 {
 		gen = 1

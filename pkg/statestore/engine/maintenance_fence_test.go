@@ -595,7 +595,7 @@ func TestCommitSpilledClaimsRenewDoesNotEmitSpuriousReleaseOverride(t *testing.T
 	// a replayed renew record of the same token extends the expiry while the
 	// spill is in flight.
 	clk.Advance(time.Minute)
-	if err := eng.claims.replayClaim(ck, origToken, clk.NowMS()+(30*time.Minute).Milliseconds(), 0, 0, clk.NowMS()); err != nil {
+	if err := eng.claims.replayClaim(ck, origToken, clk.NowMS()+(30*time.Minute).Milliseconds(), 0, 0); err != nil {
 		t.Fatalf("replayClaim renew while spilling: %v", err)
 	}
 

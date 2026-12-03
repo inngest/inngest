@@ -3,10 +3,13 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -393,4 +396,476 @@ func TestFixR11Data_WALLostWithColdTombstoneOnlyNeedsCatchup(t *testing.T) {
 	m.walFS = sim.NewSimFS(sim.NewRand(seed + 9))
 	m.eng = m.open(t, true)
 	requireNeedsCatchupMarker(t, m, true, "open after WAL loss with cold tombstones")
+}
+
+// Flushing an older queued cold tombstone must not clear the WAL pin for a
+// newer cold delete of the same run at a higher generation and LSN.
+func TestFixR11Data_PartialTombstoneFlushKeepsNewerPin(t *testing.T) {
+	seed := uint64(11950)
+	m := newLeftoverTestEngine(t, seed)
+	run := makeFenceTestRunID(seed + 1).RunID
+
+	m.eng.recordUnpersistedColdDelete(run, 10, 1)
+	m.eng.markQueuedColdDelete(run, 1)
+	m.eng.recordUnpersistedColdDelete(run, 20, 2)
+	m.eng.markQueuedColdDelete(run, 2)
+
+	if got := m.eng.unpersistedColdDeleteLSN(run); got != 10 {
+		t.Fatalf("earliest pin before flush = %d, want 10", got)
+	}
+	if got := m.eng.maxUnpersistedColdDeleteLSN(run); got != 20 {
+		t.Fatalf("latest pin before flush = %d, want 20", got)
+	}
+
+	m.eng.clearFlushedColdDeletes([]cold.TombstoneEntry{{
+		RunID:      run,
+		Generation: 1,
+		WALlsn:     10,
+	}})
+
+	if got := m.eng.unpersistedColdDeleteLSN(run); got != 20 {
+		t.Fatalf("pin after flushing gen=1 = %d, want newer pin 20 preserved", got)
+	}
+	if !m.eng.hasUnpersistedColdDeletes() {
+		t.Fatalf("hasUnpersistedColdDeletes = false, want true while gen=2 is unpersisted")
+	}
+}
+
+// Verify that an ambiguous finishWAL error (ErrMutationOutcomeUnknown) or a
+// cold.DeleteRunWithLSN failure in Delete or Migrate keeps the cold delete
+// recoverable via coldDeletesAwaitingCommit instead of wedging coldTombPending
+// or omitting the cold tombstone once committed / recovered.
+func TestFixR11Data_ColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
+	t.Run("Delete ErrMutationOutcomeUnknown defers until commit then ReclaimWAL advances", func(t *testing.T) {
+		ctx := context.Background()
+		seed := uint64(11960)
+		m := newLeftoverTestEngine(t, seed)
+		id := makeFenceTestRunID(seed + 1)
+		if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "r11-del-unknown")); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := m.eng.FlushRun(id.RunID); err != nil {
+			t.Fatalf("FlushRun: %v", err)
+		}
+
+		// Install a replication hook that fails Delete with a non-context error
+		// so finishWAL wraps it in ErrMutationOutcomeUnknown without committing.
+		quorumErr := errors.New("quorum timeout")
+		m.eng.SetReplicationHook(fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
+			if rec.Type == wal.RecDeleteRun {
+				return quorumErr
+			}
+			m.eng.SetCommittedLSN(rec.LSN)
+			return nil
+		}))
+
+		err := m.eng.Delete(ctx, id)
+		if !errors.Is(err, ErrMutationOutcomeUnknown) || !errors.Is(err, quorumErr) {
+			t.Fatalf("Delete err = %v, want ErrMutationOutcomeUnknown wrapping %v", err, quorumErr)
+		}
+		_, delLSN, _, _ := m.eng.WALState()
+
+		// While delLSN is uncommitted, cold tombstone must not be queued yet, and
+		// the WAL pin must stay in place.
+		if n := m.eng.cold.PendingTombstones(); n != 0 {
+			t.Fatalf("PendingTombstones while uncommitted = %d, want 0", n)
+		}
+		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != delLSN {
+			t.Fatalf("unpersistedColdDeleteLSN while uncommitted = %d, want %d", got, delLSN)
+		}
+
+		// Once committed, ReclaimWAL must queue and flush the cold tombstone,
+		// clear coldTombPending, and advance CheckpointLSN past delLSN.
+		m.eng.SetCommittedLSN(delLSN)
+		if _, err := m.eng.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL after commit: %v", err)
+		}
+		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+			t.Fatalf("unpersistedColdDeleteLSN after commit+ReclaimWAL = %d, want 0", got)
+		}
+		if cp := m.eng.CheckpointLSN(); cp <= delLSN {
+			t.Fatalf("CheckpointLSN = %d, want > delLSN %d (coldTombPending must not wedge)", cp, delLSN)
+		}
+		if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+			t.Fatalf("expected cold tombstone to be recorded for deleted run")
+		}
+	})
+
+	t.Run("Migrate ErrMutationOutcomeUnknown defers until commit then ReclaimWAL advances", func(t *testing.T) {
+		ctx := context.Background()
+		seed := uint64(11970)
+		m := newLeftoverTestEngine(t, seed)
+		id := makeFenceTestRunID(seed + 1)
+		cs := makeFenceTestCreateState(id, "r11-mig-unknown")
+		if _, err := m.eng.Create(ctx, cs); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := m.eng.FlushRun(id.RunID); err != nil {
+			t.Fatalf("FlushRun: %v", err)
+		}
+
+		quorumErr := errors.New("quorum timeout")
+		m.eng.SetReplicationHook(fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
+			if rec.Type == wal.RecMigrateRun {
+				return quorumErr
+			}
+			m.eng.SetCommittedLSN(rec.LSN)
+			return nil
+		}))
+
+		err := m.eng.Migrate(ctx, statev2.MigrateState{
+			Metadata: cs.Metadata,
+			Events:   cs.Events,
+		})
+		if !errors.Is(err, ErrMutationOutcomeUnknown) || !errors.Is(err, quorumErr) {
+			t.Fatalf("Migrate err = %v, want ErrMutationOutcomeUnknown wrapping %v", err, quorumErr)
+		}
+		_, migLSN, _, _ := m.eng.WALState()
+
+		if n := m.eng.cold.PendingTombstones(); n != 0 {
+			t.Fatalf("PendingTombstones while uncommitted = %d, want 0", n)
+		}
+		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != migLSN {
+			t.Fatalf("unpersistedColdDeleteLSN while uncommitted = %d, want %d", got, migLSN)
+		}
+
+		// Commit Migrate, flush the migrated hot run, and reclaim WAL: the old
+		// cold copy's tombstone must be recorded and unpersistedColdDeletes cleared.
+		m.eng.SetCommittedLSN(migLSN)
+		if err := m.eng.FlushRun(id.RunID); err != nil {
+			t.Fatalf("FlushRun migrated run: %v", err)
+		}
+		if _, err := m.eng.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL after commit: %v", err)
+		}
+		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+			t.Fatalf("unpersistedColdDeleteLSN after commit+ReclaimWAL = %d, want 0", got)
+		}
+		if cp := m.eng.CheckpointLSN(); cp <= migLSN {
+			t.Fatalf("CheckpointLSN = %d, want > migLSN %d", cp, migLSN)
+		}
+		if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+			t.Fatalf("expected cold tombstone to be recorded for migrated run's old cold copy")
+		}
+	})
+
+	t.Run("DeleteRunWithLSN error keeps delete deferred and recoverable", func(t *testing.T) {
+		ctx := context.Background()
+		for _, isMigrate := range []bool{false, true} {
+			name := "Delete"
+			if isMigrate {
+				name = "Migrate"
+			}
+			t.Run(name, func(t *testing.T) {
+				seed := uint64(11980)
+				if isMigrate {
+					seed += 10
+				}
+				m := newLeftoverTestEngine(t, seed)
+				id := makeFenceTestRunID(seed + 1)
+				cs := makeFenceTestCreateState(id, "r11-delrun-err-"+name)
+				if _, err := m.eng.Create(ctx, cs); err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				if err := m.eng.FlushRun(id.RunID); err != nil {
+					t.Fatalf("FlushRun: %v", err)
+				}
+				sp, bi, _ := m.eng.index.tryRLockSprig(id.RunID)
+				_, ent, found := sp.findLocked(bi, id.RunID)
+				oldLoc := cold.ColdLoc(ent.ColdLoc)
+				sp.mu.RUnlock()
+				if !found || oldLoc.IsZero() {
+					t.Fatalf("expected cold run, found=%v loc=%x", found, uint64(oldLoc))
+				}
+
+				// Halt the cold store via an injected sync error on
+				// SealActiveColdBlock so DeleteRunWithLSN returns ErrColdHalted.
+				m.coldFS.InjectSyncError(sim.ErrInjectedIO, 1)
+				if err := m.eng.SealActiveColdBlock(); err == nil {
+					t.Fatalf("expected SealActiveColdBlock to fail under InjectSyncError")
+				}
+				if !m.eng.cold.Halted() {
+					t.Fatalf("expected cold store to be halted")
+				}
+
+				var opErr error
+				if isMigrate {
+					opErr = m.eng.Migrate(ctx, statev2.MigrateState{
+						Metadata: cs.Metadata,
+						Events:   cs.Events,
+					})
+				} else {
+					opErr = m.eng.Delete(ctx, id)
+				}
+				if !errors.Is(opErr, cold.ErrColdHalted) {
+					t.Fatalf("%s err = %v, want cold.ErrColdHalted", name, opErr)
+				}
+				_, opLSN, _, _ := m.eng.WALState()
+
+				// The WAL pin and deferred cold delete must stay retained so
+				// recovery/retry queues the tombstone instead of stranding
+				// coldTombPending or dropping the tombstone.
+				if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != opLSN {
+					t.Fatalf("unpersistedColdDeleteLSN = %d, want %d", got, opLSN)
+				}
+				if !m.eng.coldDeleteAwaitingCommitFor(id.RunID, oldLoc) {
+					t.Fatalf("expected failed DeleteRunWithLSN to retain entry in coldDeletesAwaitingCommit")
+				}
+
+				// Swap in a freshly reopened healthy cold store on the same
+				// coldFS to simulate recovery of the transient error and verify
+				// ReclaimWAL retries queueCommittedColdDeletesLocked cleanly.
+				oldCold := m.eng.cold
+				_ = oldCold.Close()
+				reopenedCold, err := cold.Open(m.coldFS,
+					cold.WithSyncIO(true),
+					cold.WithDurableLSN(m.eng.coldTombstoneDurableLSN),
+				)
+				if err != nil {
+					t.Fatalf("reopen cold store: %v", err)
+				}
+				m.eng.cold = reopenedCold
+
+				if isMigrate {
+					if err := m.eng.FlushRun(id.RunID); err != nil {
+						t.Fatalf("FlushRun after cold recovery: %v", err)
+					}
+				}
+				if _, err := m.eng.ReclaimWAL(0); err != nil {
+					t.Fatalf("ReclaimWAL after cold recovery: %v", err)
+				}
+				if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+					t.Fatalf("unpersistedColdDeleteLSN after recovery+ReclaimWAL = %d, want 0", got)
+				}
+				if cp := m.eng.CheckpointLSN(); cp <= opLSN {
+					t.Fatalf("CheckpointLSN = %d, want > opLSN %d", cp, opLSN)
+				}
+				if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+					t.Fatalf("expected cold tombstone after retry")
+				}
+			})
+		}
+	})
+}
+
+type localSyncRepHookFunc func(ctx context.Context, rec wal.Record, waitLocal func() error) error
+
+func (f localSyncRepHookFunc) OnMutation(ctx context.Context, rec wal.Record) error {
+	return f(ctx, rec, func() error { return nil })
+}
+
+func (f localSyncRepHookFunc) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	return f(ctx, rec, waitLocal)
+}
+
+// FlushDirtyForSnapshot must call queueCommittedColdDeletesLocked again after
+// waiting on inFlightColdDeletes so a cold delete deferred while waiting is
+// flushed before FlushTombstonesUpTo(snapLSN) seals the snapshot.
+func TestFixR11Data_FlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(12000)
+	m := newLeftoverTestEngine(t, seed)
+	id := makeFenceTestRunID(seed + 1)
+	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "r11-snap-deferred-del")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.eng.FlushRun(id.RunID); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+
+	delStaged := make(chan uint64, 1)
+	delResume := make(chan struct{})
+	m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, rec wal.Record, waitLocal func() error) error {
+		if rec.Type == wal.RecDeleteRun {
+			delStaged <- rec.LSN
+			<-delResume
+			// Return an ambiguous error BEFORE waitLocal() so delLSN >
+			// shardDurableLSN(), forcing deleteInternal to defer via
+			// deferColdDeleteUntilCommit and decrement inFlightColdDeletes.
+			return errors.New("transient hook timeout")
+		}
+		if err := waitLocal(); err != nil {
+			return err
+		}
+		m.eng.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- m.eng.Delete(ctx, id)
+	}()
+	delLSN := <-delStaged
+
+	// Commit delLSN while Delete is still paused in finishWAL, then start
+	// FlushDirtyForSnapshot(delLSN). It passes its first
+	// queueCommittedColdDeletesLocked (empty) and blocks waiting on
+	// inFlightColdDeletes == 1.
+	m.eng.SetCommittedLSN(delLSN)
+	snapDone := make(chan error, 1)
+	go func() {
+		snapDone <- m.eng.FlushDirtyForSnapshot(ctx, delLSN, 0)
+	}()
+
+	// Verify FlushDirtyForSnapshot blocks inside the inFlightColdDeletes wait
+	// loop (past its first queueCommittedColdDeletesLocked call).
+	select {
+	case err := <-snapDone:
+		close(delResume)
+		t.Fatalf("FlushDirtyForSnapshot returned before in-flight Delete finished: %v (delErr=%v)", err, <-delDone)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Let Delete defer its cold delete and decrement inFlightColdDeletes -> 0,
+	// waking FlushDirtyForSnapshot.
+	close(delResume)
+	if err := <-delDone; !errors.Is(err, ErrMutationOutcomeUnknown) {
+		t.Fatalf("Delete err = %v, want ErrMutationOutcomeUnknown", err)
+	}
+	if err := <-snapDone; err != nil {
+		t.Fatalf("FlushDirtyForSnapshot(%d): %v", delLSN, err)
+	}
+
+	// The deferred cold delete MUST have been queued and flushed into the
+	// snapshot before FlushDirtyForSnapshot returned.
+	if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+		t.Fatalf("unpersistedColdDeleteLSN after FlushDirtyForSnapshot = %d, want 0", got)
+	}
+	if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+		t.Fatalf("expected cold tombstone to be durably flushed by FlushDirtyForSnapshot")
+	}
+}
+
+// deleteInternal must record unpersistedColdDelete before releasing sp.mu so
+// that a concurrent Create reusing the tombstone slot (wiping syncMeta) while
+// Delete is still waiting for WAL durability cannot let DefragStep drop the
+// old cold record before the Delete WAL record is durable.
+func TestFixR11Data_DeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
+	ctx := context.Background()
+	seed := uint64(12020)
+	m := newLeftoverTestEngine(t, seed)
+
+	idTarget := makeFenceTestRunID(seed + 1)
+	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(idTarget, "r11-del-pin-target")); err != nil {
+		t.Fatalf("Create(target): %v", err)
+	}
+	if err := m.eng.FlushRun(idTarget.RunID); err != nil {
+		t.Fatalf("FlushRun(target): %v", err)
+	}
+
+	// Add and delete several filler runs in the same cold block so that once
+	// sealed, the block is heavily dead and immediately eligible for DefragStep.
+	for i := 0; i < 8; i++ {
+		fid := makeFenceTestRunID(seed + 10 + uint64(i))
+		if _, err := m.eng.Create(ctx, makeFenceTestCreateState(fid, fmt.Sprintf("r11-del-pin-fill-%d", i))); err != nil {
+			t.Fatalf("Create(fill %d): %v", i, err)
+		}
+		if _, err := m.eng.SaveStep(ctx, fid, "pad", []byte(`"`+strings.Repeat("a", 8192)+`"`)); err != nil {
+			t.Fatalf("SaveStep(fill %d): %v", i, err)
+		}
+		if err := m.eng.FlushRun(fid.RunID); err != nil {
+			t.Fatalf("FlushRun(fill %d): %v", i, err)
+		}
+		if err := m.eng.Delete(ctx, fid); err != nil {
+			t.Fatalf("Delete(fill %d): %v", i, err)
+		}
+	}
+	if err := m.eng.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+	if err := m.eng.SealActiveColdBlock(); err != nil {
+		t.Fatalf("SealActiveColdBlock: %v", err)
+	}
+
+	// Record target's cold block location before Delete.
+	sp, bi, _ := m.eng.index.tryRLockSprig(idTarget.RunID)
+	_, ent, found := sp.findLocked(bi, idTarget.RunID)
+	origLoc := cold.ColdLoc(ent.ColdLoc)
+	sp.mu.RUnlock()
+	if !found || origLoc.IsZero() {
+		t.Fatalf("target run not in cold: found=%v loc=%x", found, uint64(origLoc))
+	}
+
+	// Pause Delete(idTarget) inside finishWAL BEFORE waitLocal() so its WAL
+	// record is NOT durable yet (delLSN > shardDurableLSN()).
+	delStaged := make(chan uint64, 1)
+	delResume := make(chan struct{})
+	var holdTargetDel atomic.Bool
+	holdTargetDel.Store(true)
+	m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, rec wal.Record, waitLocal func() error) error {
+		if rec.Type == wal.RecDeleteRun && holdTargetDel.CompareAndSwap(true, false) {
+			delStaged <- rec.LSN
+			<-delResume
+			if err := waitLocal(); err != nil {
+				return err
+			}
+			m.eng.SetCommittedLSN(rec.LSN)
+			return nil
+		}
+		if err := waitLocal(); err != nil {
+			return err
+		}
+		m.eng.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- m.eng.Delete(ctx, idTarget)
+	}()
+	delLSN := <-delStaged
+
+	// Commit delLSN (while Delete is still paused BEFORE local WAL sync so
+	// delLSN > shardDurableLSN()) and Create the same RunID with a new
+	// idempotency key so Create reuses the tombstone slot and wipes syncMeta
+	// (removing coldTombPending and DeleteLSN from the sprig).
+	m.eng.SetCommittedLSN(delLSN)
+	m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, _ wal.Record, _ func() error) error {
+		// Return without calling waitLocal so local WAL durability stays < delLSN.
+		return errors.New("skip local sync")
+	}))
+	_, _ = m.eng.Create(ctx, makeFenceTestCreateState(idTarget, "r11-del-pin-recreate"))
+
+	// Verify Create reused the slot (run is now TierHot with ColdLoc==0, so
+	// syncMeta no longer carries coldTombPending or DeleteLSN).
+	sp, bi, _ = m.eng.index.tryRLockSprig(idTarget.RunID)
+	_, curEnt, curFound := sp.findLocked(bi, idTarget.RunID)
+	sp.mu.RUnlock()
+	if !curFound || curEnt.TierState != TierHot || curEnt.ColdLoc != 0 {
+		close(delResume)
+		t.Fatalf("expected Create to reuse tombstone slot as TierHot without ColdLoc, got found=%v tier=%v loc=%x (delErr=%v)", curFound, curEnt.TierState, curEnt.ColdLoc, <-delDone)
+	}
+
+	// Even though Create wiped syncMeta on the tombstone slot, the unpersisted
+	// cold delete pin recorded under sp.mu MUST still protect delLSN!
+	if got := m.eng.unpersistedColdDeleteLSN(idTarget.RunID); got != delLSN {
+		close(delResume)
+		t.Fatalf("unpersistedColdDeleteLSN after Delete+Create reuse = %d, want %d (delErr=%v)", got, delLSN, <-delDone)
+	}
+
+	// Run DefragStep while delLSN is still undurable: DefragStep MUST treat the
+	// old cold record as live (either relocating it or aborting with
+	// ErrDefragAborted because Create replaced ColdLoc with 0) rather than
+	// dropping and recycling the cold block.
+	res, err := m.eng.DefragStep()
+	if err != nil && !errors.Is(err, cold.ErrDefragAborted) {
+		close(delResume)
+		t.Fatalf("DefragStep: %v (delErr=%v)", err, <-delDone)
+	}
+	if !m.eng.cold.HasOnDiskBlocks(idTarget.RunID) {
+		close(delResume)
+		t.Fatalf("DefragStep dropped idTarget's old cold record before Delete WAL record became durable (res=%+v, err=%v, delErr=%v)", res, err, <-delDone)
+	}
+
+	// Unblock Delete and verify cleanup finishes cleanly.
+	close(delResume)
+	if err := <-delDone; err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := m.eng.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+	if got := m.eng.unpersistedColdDeleteLSN(idTarget.RunID); got != 0 {
+		t.Fatalf("unpersistedColdDeleteLSN after Delete+FlushTombstones = %d, want 0", got)
+	}
 }
