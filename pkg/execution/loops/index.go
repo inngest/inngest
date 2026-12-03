@@ -125,22 +125,67 @@ func (idx *kvIndex) Upsert(ctx context.Context, tenant domain.Tenant, entry Inde
 		}
 	}
 
-	_, err = idx.lists.Push(
-		ctx,
-		scopeIndexKVKey(tenant, entry.Scope),
-		kv.Item{
-			ID:    entry.LoopID.String(),
-			Value: val,
-		},
-		kv.WithOverwrite(),
-		kv.WithMaxItems(consts.MaxLoopsPerScope),
-		kv.WithMaxBytes(consts.MaxLoopScopeIndexBytes),
-		kv.WithTTL(ttl),
-	)
-	if errors.Is(err, kv.ErrFull) {
+	key := scopeIndexKVKey(tenant, entry.Scope)
+	push := func() error {
+		_, err := idx.lists.Push(
+			ctx,
+			key,
+			kv.Item{
+				ID:    entry.LoopID.String(),
+				Value: val,
+			},
+			kv.WithOverwrite(),
+			kv.WithMaxItems(consts.MaxLoopsPerScope),
+			kv.WithMaxBytes(consts.MaxLoopScopeIndexBytes),
+			kv.WithTTL(ttl),
+		)
+		return err
+	}
+
+	err = push()
+	if !errors.Is(err, kv.ErrFull) {
+		return err
+	}
+
+	// Expired entries are normally removed by the expiry job; if that job was
+	// lost they would hold slots forever, so sweep them and retry once.
+	swept, err := idx.sweepExpired(ctx, key, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if swept == 0 {
+		return ErrScopeIndexFull
+	}
+	if err = push(); errors.Is(err, kv.ErrFull) {
 		return ErrScopeIndexFull
 	}
 	return err
+}
+
+// sweepExpired removes expired entries and returns how many it removed.
+// Not atomic: a loop renewing at this instant can lose its entry until its next commit rewrites it.
+func (idx *kvIndex) sweepExpired(ctx context.Context, key kv.Key, now time.Time) (int, error) {
+	items, err := idx.lists.Peek(ctx, key, 0)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for _, it := range items {
+		var e IndexEntry
+		if err := json.Unmarshal(it.Value, &e); err != nil {
+			continue
+		}
+		if e.IsExpired(now) {
+			ids = append(ids, it.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if err := idx.lists.Remove(ctx, key, ids, kv.WithTTL(consts.MaxLoopIdleTTL+ExpiredTTL)); err != nil {
+		return 0, err
+	}
+	return len(ids), nil
 }
 
 func (idx *kvIndex) Delete(ctx context.Context, tenant domain.Tenant, scope string, loopID ulid.ULID) error {

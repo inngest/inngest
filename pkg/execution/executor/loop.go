@@ -227,6 +227,10 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		if err != nil {
 			return nil, nil, fmt.Errorf("error opening loop instance: %w", err)
 		}
+	}
+	// a record that never committed may belong to a run that died before
+	// admission, so admit it again.  the index write is an idempotent overwrite.
+	if !found || snap.Counter == 0 {
 		if err := e.upsertLoopIndex(ctx, id, snap); err != nil {
 			// Roll back the newly opened record so it is neither orphaned
 			// without an expiry job nor able to bypass ErrScopeIndexFull on a
@@ -824,6 +828,13 @@ func (e *executor) upsertLoopIndex(ctx context.Context, id loops.ID, snap loops.
 	if e.loopIndex == nil || id.Scope == "" || snap.LoopID == (ulid.ULID{}) {
 		return nil
 	}
+	// Touch extends the stored expiry by up to consts.MaxFunctionTimeout while
+	// a run is in flight and the index is not rewritten then, so the entry
+	// carries the same grace to stay listed.  the expiry job still removes it.
+	expiresAt := snap.ExpiresAt
+	if !expiresAt.IsZero() {
+		expiresAt = expiresAt.Add(consts.MaxFunctionTimeout)
+	}
 	return e.loopIndex.Upsert(ctx, id.Tenant, loops.IndexEntry{
 		LoopID:     snap.LoopID,
 		FunctionID: id.FunctionID,
@@ -831,7 +842,7 @@ func (e *executor) upsertLoopIndex(ctx context.Context, id loops.ID, snap loops.
 		Key:        id.Key,
 		Card:       snap.Card,
 		UpdatedAt:  snap.UpdatedAt,
-		ExpiresAt:  snap.ExpiresAt,
+		ExpiresAt:  expiresAt,
 	})
 }
 
