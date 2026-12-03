@@ -227,6 +227,10 @@ func (e *executor) loopRequest(ctx context.Context, i *runInstance) (*driver.SDK
 		if err != nil {
 			return nil, nil, fmt.Errorf("error opening loop instance: %w", err)
 		}
+	}
+	// a record that never committed may belong to a run that died before
+	// admission, so admit it again.  the index write is an idempotent overwrite.
+	if !found || snap.Counter == 0 {
 		if err := e.upsertLoopIndex(ctx, id, snap); err != nil {
 			// Roll back the newly opened record so it is neither orphaned
 			// without an expiry job nor able to bypass ErrScopeIndexFull on a
