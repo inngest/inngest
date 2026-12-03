@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -113,7 +114,7 @@ func addRunSpanAttrs(attrs *meta.SerializableAttrs, md *sv2.Metadata) {
 // which spans and which attributes this package emits is expected to diverge
 // from sqlite over time.
 type SpanExporter struct {
-	sink Sink
+	sink tracingv3.Sink
 }
 
 // ExportSpans implements sdktrace.SpanExporter. The listener's private
@@ -145,7 +146,7 @@ func (se *SpanExporter) Shutdown(context.Context) error { return nil }
 // ID, or a marshaling failure) — attributes is NOT NULL, so a row silently
 // missing whatever it was trying to say is worse than not emitting it at
 // all.
-func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s Span, ok bool) {
+func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s tracingv3.Span, ok bool) {
 	traceID := span.SpanContext().TraceID().String()
 	spanID := span.SpanContext().SpanID().String()
 	parentID := span.Parent().SpanID().String()
@@ -193,36 +194,56 @@ func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s Span, ok 
 
 	if runID == "" {
 		l.Error("dualwrite: span export missing run ID", "span_id", spanID, "trace_id", traceID, "name", span.Name())
-		return Span{}, false
+		return tracingv3.Span{}, false
 	}
 	rid, err := ulid.Parse(runID)
 	if err != nil {
 		l.Error("dualwrite: span export run ID is not a valid ULID", "run_id", runID, "error", err)
-		return Span{}, false
+		return tracingv3.Span{}, false
+	}
+	acctUUID, err := parseOptionalUUID(accountID)
+	if err != nil {
+		l.Error("dualwrite: span export account ID is not a valid UUID", "account_id", accountID, "error", err)
+		return tracingv3.Span{}, false
+	}
+	envUUID, err := parseOptionalUUID(envID)
+	if err != nil {
+		l.Error("dualwrite: span export env ID is not a valid UUID", "env_id", envID, "error", err)
+		return tracingv3.Span{}, false
+	}
+	appUUID, err := parseOptionalUUID(appID)
+	if err != nil {
+		l.Error("dualwrite: span export app ID is not a valid UUID", "app_id", appID, "error", err)
+		return tracingv3.Span{}, false
+	}
+	fnUUID, err := parseOptionalUUID(functionID)
+	if err != nil {
+		l.Error("dualwrite: span export function ID is not a valid UUID", "function_id", functionID, "error", err)
+		return tracingv3.Span{}, false
 	}
 
 	attrsByt, err := json.Marshal(attrs)
 	if err != nil {
 		l.Error("dualwrite: failed to marshal span attributes", "span_id", spanID, "trace_id", traceID, "error", err)
-		return Span{}, false
+		return tracingv3.Span{}, false
 	}
 	// Split once here, so readers take output/error as stored rather than
 	// each unwrapping the envelope.
 	data, errVal, _ := cqrs.SplitSpanOutputEnvelope(anyToJSONBytes(output))
-	s = Span{
+	s = tracingv3.Span{
 		SpanID:       spanID,
 		TraceID:      traceID,
 		ParentSpanID: parentID,
 		Name:         span.Name(),
 		StartTime:    span.StartTime().Round(0), // strip monotonic clock reading, as dbExporter does
 		EndTime:      span.EndTime().Round(0),
-		RunID:        runID,
+		RunID:        rid,
 		RunQueuedAt:  rid.Timestamp(),
-		AccountID:    accountID,
-		EnvID:        envID,
-		AppID:        appID,
+		AccountID:    acctUUID,
+		EnvID:        envUUID,
+		AppID:        appUUID,
 		AppName:      appName,
-		FunctionID:   functionID,
+		FunctionID:   fnUUID,
 		FunctionSlug: functionSlug,
 		Attributes:   json.RawMessage(attrsByt),
 		Output:       data,
@@ -231,6 +252,13 @@ func spanExportRow(ctx context.Context, span sdktrace.ReadOnlySpan) (s Span, ok 
 	}
 
 	return s, true
+}
+
+func parseOptionalUUID(s string) (uuid.UUID, error) {
+	if s == "" {
+		return uuid.Nil, nil
+	}
+	return uuid.Parse(s)
 }
 
 // anyToJSONBytes converts a value to []byte for storage in a JSON column,

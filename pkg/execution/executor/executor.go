@@ -4946,9 +4946,10 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 			for _, e := range e.lifecycles {
 				go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
 			}
+			attempt := runCtx.AttemptCount()
 			syncNow := e.now()
 			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, syncNow)
+				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, enums.StepStatusErrored, attempt, syncNow)
 			})
 
 			// This will retry, as it hits the queue directly.
@@ -5009,9 +5010,14 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 		// step statuses when a step finishes.
 		go l.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr)
 	}
+	status := enums.StepStatusCompleted
+	if gatewayErr != nil {
+		status = enums.StepStatusFailed
+	}
+	attempt := runCtx.AttemptCount()
 	syncNow := e.now()
 	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, syncNow)
+		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, status, attempt, syncNow)
 	})
 
 	groupID := uuid.New().String()
@@ -5115,9 +5121,10 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 				// step statuses when a step finishes.
 				go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
 			}
+			attempt := runCtx.AttemptCount()
 			syncNow := e.now()
 			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, syncNow)
+				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, enums.StepStatusErrored, attempt, syncNow)
 			})
 
 			// This will retry, as it hits the queue directly.
@@ -5186,9 +5193,14 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 		// step statuses when a step finishes.
 		go l.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr)
 	}
+	status := enums.StepStatusCompleted
+	if gatewayErr != nil {
+		status = enums.StepStatusFailed
+	}
+	attempt := runCtx.AttemptCount()
 	syncNow := e.now()
 	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, syncNow)
+		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, status, attempt, syncNow)
 	})
 
 	// XXX: If auto-call is supported and a tool is provided, auto-call invokes
@@ -6349,6 +6361,7 @@ func (e *executor) createMetadataSpanOnParent(ctx context.Context, runCtx execut
 			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepAttempt)
 			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepUserlandID)
 			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepUserlandIndex)
+			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepType)
 		},
 	}
 
@@ -6408,8 +6421,11 @@ func (e *executor) handleGeneratorMetadata(ctx context.Context, runCtx execution
 
 	for _, ex := range extra {
 		// TODO: maybe make all metadata have a Scope() method?
-		// For now, we hardcode extra metadata to be step attempt-scoped, as that's the only place we use it and it makes the most sense for it to be tied to the specific attempt that emitted it.
-		if _, err := e.createMetadataSpan(ctx, runCtx, "executor.handleGeneratorMetadata.extra", ex, enums.MetadataScopeStepAttempt, gen); err != nil {
+		// For now, extra metadata is always step scoped. step_attempt is
+		// legacy (see enums.MetadataScopeStepAttempt), and the attempt that
+		// emitted it is still on the span (createMetadataSpan parents a
+		// retryable error's metadata on its retry span).
+		if _, err := e.createMetadataSpan(ctx, runCtx, "executor.handleGeneratorMetadata.extra", ex, enums.MetadataScopeStep, gen); err != nil {
 			e.log.Warn("error creating metadata span from generator extra metadata", "error", err, "run_id", runCtx.Metadata().ID.RunID, "step_id", sanitizeLogValue(gen.ID))
 		}
 	}

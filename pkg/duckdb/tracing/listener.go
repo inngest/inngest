@@ -48,7 +48,7 @@ import (
 type listener struct {
 	execution.NoopSyncLifecycleListener
 
-	sink Sink
+	sink tracingv3.Sink
 
 	// tp backs every per-step hook's span creation (l.createSpan) — see
 	// tracing.go. It exports through a SpanExporter wired to sink.
@@ -58,15 +58,15 @@ type listener struct {
 // newListenerWithSink returns a listener with no TracerProvider, so hooks
 // that only create spans are no-ops. Used by tests that exercise a hook's
 // own entity building in isolation.
-func newListenerWithSink(sink Sink) *listener {
+func newListenerWithSink(sink tracingv3.Sink) *listener {
 	return &listener{sink: sink}
 }
 
-func (l *listener) sendEvent(ctx context.Context, e Event) {
+func (l *listener) sendEvent(ctx context.Context, e tracingv3.Event) {
 	l.sink.SendEvent(ctx, e)
 }
 
-func (l *listener) sendMetadata(ctx context.Context, m RunMetadata) {
+func (l *listener) sendMetadata(ctx context.Context, m tracingv3.RunMetadata) {
 	l.sink.SendRunMetadata(ctx, m)
 }
 
@@ -488,7 +488,7 @@ func (l *listener) OnEventReceived(ctx context.Context, evt event.TrackedEvent) 
 	// NOTE: Use internalID.Timestamp() instead of time.Now() for ordering simplicity in queries
 	receivedAt := internalID.Timestamp()
 
-	l.sendEvent(ctx, Event{
+	l.sendEvent(ctx, tracingv3.Event{
 		AccountID:  evt.GetAccountID(),
 		EnvID:      evt.GetWorkspaceID(),
 		InternalID: internalID,
@@ -551,22 +551,29 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 
 	spanID := tracing.SpanContextFromMetadata(entry.Parent).SpanID().String()
 
-	m := RunMetadata{
-		AccountID:   entry.AccountID.String(),
-		EnvID:       entry.EnvID.String(),
-		RunID:       entry.RunID.String(),
-		RunQueuedAt: ulid.Time(entry.RunID.Time()),
-		SpanID:      spanID,
-		Scope:       entry.Scope.String(),
-		Kind:        entry.Kind.Suffix(),
-		IsUser:      entry.Kind.IsUser(),
-		Values:      json.RawMessage(valuesByt),
-		CreatedAt:   entry.CreatedAt,
-		StepIndex:   entry.StepIndex,
-		StepAttempt: entry.StepAttempt,
+	m := tracingv3.RunMetadata{
+		AccountID:    entry.AccountID,
+		EnvID:        entry.EnvID,
+		AppID:        entry.AppID,
+		AppName:      entry.AppName,
+		FunctionID:   entry.FunctionID,
+		FunctionSlug: entry.FunctionSlug,
+		RunID:        entry.RunID,
+		RunQueuedAt:  ulid.Time(entry.RunID.Time()),
+		SpanID:       spanID,
+		Scope:        entry.Scope.String(),
+		Kind:         entry.Kind.Suffix(),
+		IsUser:       entry.Kind.IsUser(),
+		Values:       json.RawMessage(valuesByt),
+		CreatedAt:    entry.CreatedAt,
+		StepIndex:    entry.StepIndex,
+		StepAttempt:  entry.StepAttempt,
 	}
 	if entry.StepID != "" {
 		m.StepID = &entry.StepID
+	}
+	if entry.StepType != "" {
+		m.StepType = &entry.StepType
 	}
 
 	l.sendMetadata(ctx, m)
@@ -852,21 +859,22 @@ func resumeAttrs(pause statev1.Pause, r execution.ResumeRequest) *meta.Serializa
 	return attrs
 }
 
-func (l *listener) OnStepGatewayRequestFinished(ctx context.Context, md sv2.Metadata, item queue.Item, _ inngest.Edge, gen statev1.GeneratorOpcode, _ *http.Response, userErr *statev1.UserError, now time.Time) {
+func (l *listener) OnStepGatewayRequestFinished(ctx context.Context, md sv2.Metadata, item queue.Item, _ inngest.Edge, gen statev1.GeneratorOpcode, _ *http.Response, userErr *statev1.UserError, status enums.StepStatus, attempt int, now time.Time) {
 	attrs, startedAt, endedAt := stepAttrs(&gen, item, md, now)
-	// Approximates emitStepSpan's real switch (Errored if retryable, else
-	// Failed) as Failed only: retryability isn't derivable here (no
-	// runCtx/attempt count).
-	status := enums.StepStatusCompleted
 	if userErr != nil {
-		status = enums.StepStatusFailed
 		attrs.AddErr(errors.New(userErr.Message))
 	}
 	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, &status)
+	meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
+
+	seed := tracing.FinalizedStepDynamicSeed(gen.ID)
+	if status == enums.StepStatusErrored {
+		seed = tracing.RetryStepDynamicSeed(gen.ID, attempt)
+	}
 
 	mdPtr := safeMetadata(md)
 	_, _ = l.createSpan(ctx, tracingv3.SpanNameStep, &tracing.CreateSpanOptions{
-		Seed:       tracing.FinalizedStepDynamicSeed(gen.ID),
+		Seed:       seed,
 		Metadata:   mdPtr,
 		QueueItem:  &item,
 		Parent:     tracing.RunSpanRefFromMetadata(mdPtr),
@@ -1047,7 +1055,7 @@ func NewListener(db *sql.DB, opts ...Option) execution.SyncLifecycleListener {
 // NewListenerWithInserter returns a listener whose entities are buffered and
 // batched in process (NewBatchingSink) and flushed through ins. Close stops
 // the batchers and closes ins if it implements interface{ Close() error }.
-func NewListenerWithInserter(ins Inserter, opts ...Option) execution.SyncLifecycleListener {
+func NewListenerWithInserter(ins tracingv3.Inserter, opts ...Option) execution.SyncLifecycleListener {
 	return NewListenerWithSink(NewBatchingSink(ins, opts...), opts...)
 }
 
@@ -1057,7 +1065,7 @@ func NewListenerWithInserter(ins Inserter, opts ...Option) execution.SyncLifecyc
 // Use this when the destination does its own buffering (e.g. an async Kafka
 // producer). Close closes sink if it implements
 // interface{ Close(context.Context) error }.
-func NewListenerWithSink(sink Sink, opts ...Option) execution.SyncLifecycleListener {
+func NewListenerWithSink(sink tracingv3.Sink, opts ...Option) execution.SyncLifecycleListener {
 	o := defaultSetupOpts()
 	for _, apply := range opts {
 		apply(&o)

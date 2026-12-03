@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
+	"github.com/inngest/inngest/pkg/execution/exechttp"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	statev1 "github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -245,5 +248,186 @@ func TestSyncLifecycleRegistrationIsStaticOptionOnly(t *testing.T) {
 				typ, name,
 			)
 		}
+	}
+}
+
+type gatewaySyncCall struct {
+	userErr *statev1.UserError
+	status  enums.StepStatus
+	attempt int
+}
+
+type recordingGatewaySyncLifecycle struct {
+	execution.NoopSyncLifecycleListener
+	calls []gatewaySyncCall
+}
+
+func (r *recordingGatewaySyncLifecycle) OnStepGatewayRequestFinished(
+	_ context.Context,
+	_ sv2.Metadata,
+	_ queue.Item,
+	_ inngest.Edge,
+	_ statev1.GeneratorOpcode,
+	_ *http.Response,
+	userErr *statev1.UserError,
+	status enums.StepStatus,
+	attempt int,
+	_ time.Time,
+) {
+	r.calls = append(r.calls, gatewaySyncCall{userErr: userErr, status: status, attempt: attempt})
+}
+
+type gatewayRunContext struct {
+	mockRunContext
+	shouldRetry bool
+}
+
+func (g *gatewayRunContext) ShouldRetry() bool { return g.shouldRetry }
+
+type errHTTPClient struct {
+	statusCode int
+	body       []byte
+	err        error
+}
+
+func (c *errHTTPClient) DoRequest(_ context.Context, _ exechttp.SerializableRequest) (*exechttp.Response, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return &exechttp.Response{StatusCode: c.statusCode, Body: c.body}, nil
+}
+
+func TestGatewaySyncLifecycleStatusAndAttempt(t *testing.T) {
+	tests := []struct {
+		name        string
+		op          enums.Opcode
+		opts        json.RawMessage
+		client      exechttp.RequestExecutor
+		shouldRetry bool
+		attempt     int
+		wantErr     bool
+		wantUserErr bool
+		wantStatus  enums.StepStatus
+	}{
+		{
+			name:        "gateway retryable error",
+			op:          enums.OpcodeGateway,
+			opts:        json.RawMessage(`{"url":"https://example.com","method":"GET"}`),
+			client:      &errHTTPClient{err: errors.New("dial timeout")},
+			shouldRetry: true,
+			attempt:     1,
+			wantErr:     true,
+			wantUserErr: true,
+			wantStatus:  enums.StepStatusErrored,
+		},
+		{
+			name:        "gateway terminal failure",
+			op:          enums.OpcodeGateway,
+			opts:        json.RawMessage(`{"url":"https://example.com","method":"GET"}`),
+			client:      &errHTTPClient{err: errors.New("dial timeout")},
+			shouldRetry: false,
+			attempt:     3,
+			wantErr:     false,
+			wantUserErr: true,
+			wantStatus:  enums.StepStatusFailed,
+		},
+		{
+			name:        "gateway success",
+			op:          enums.OpcodeGateway,
+			opts:        json.RawMessage(`{"url":"https://example.com","method":"GET"}`),
+			client:      &errHTTPClient{statusCode: 200, body: []byte(`ok`)},
+			shouldRetry: true,
+			attempt:     0,
+			wantErr:     false,
+			wantUserErr: false,
+			wantStatus:  enums.StepStatusCompleted,
+		},
+		{
+			name:        "ai gateway retryable error",
+			op:          enums.OpcodeAIGateway,
+			opts:        json.RawMessage(`{"url":"","format":"openai-chat","body":{}}`),
+			client:      &errHTTPClient{statusCode: 500, body: []byte(`fail`)},
+			shouldRetry: true,
+			attempt:     2,
+			wantErr:     true,
+			wantUserErr: true,
+			wantStatus:  enums.StepStatusErrored,
+		},
+		{
+			name:        "ai gateway terminal failure",
+			op:          enums.OpcodeAIGateway,
+			opts:        json.RawMessage(`{"url":"","format":"openai-chat","body":{}}`),
+			client:      &errHTTPClient{statusCode: 500, body: []byte(`fail`)},
+			shouldRetry: false,
+			attempt:     3,
+			wantErr:     false,
+			wantUserErr: true,
+			wantStatus:  enums.StepStatusFailed,
+		},
+		{
+			name:        "ai gateway success",
+			op:          enums.OpcodeAIGateway,
+			opts:        json.RawMessage(`{"url":"","format":"openai-chat","body":{}}`),
+			client:      &errHTTPClient{statusCode: 200, body: []byte(`{"result":"ok"}`)},
+			shouldRetry: true,
+			attempt:     0,
+			wantErr:     false,
+			wantUserErr: false,
+			wantStatus:  enums.StepStatusCompleted,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := &recordingGatewaySyncLifecycle{}
+			e := &executor{
+				smv2:           &stubRunServiceMD{},
+				queue:          &dedupeQueue{},
+				log:            logger.VoidLogger(),
+				tracerProvider: tracing.NewNoopTracerProvider(),
+				syncLifecycles: []execution.SyncLifecycleListener{rec},
+			}
+
+			rc := &gatewayRunContext{
+				mockRunContext: mockRunContext{
+					md: sv2.Metadata{
+						ID:     sv2.ID{RunID: ulid.MustNew(ulid.Now(), nil), FunctionID: uuid.New()},
+						Config: *sv2.InitConfig(&sv2.Config{}),
+					},
+					httpClient: tt.client,
+					attempt:    tt.attempt,
+				},
+				shouldRetry: tt.shouldRetry,
+			}
+
+			gen := statev1.GeneratorOpcode{
+				Op:   tt.op,
+				ID:   "gw-1",
+				Opts: tt.opts,
+			}
+			edge := queue.PayloadEdge{Edge: inngest.Edge{Incoming: "trigger"}}
+
+			var err error
+			if tt.op == enums.OpcodeAIGateway {
+				err = e.handleGeneratorAIGateway(context.Background(), rc, gen, edge, OpcodeGroup{})
+			} else {
+				err = e.handleGeneratorGateway(context.Background(), rc, gen, edge, OpcodeGroup{})
+			}
+
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			require.Len(t, rec.calls, 1)
+			require.Equal(t, tt.wantStatus, rec.calls[0].status)
+			require.Equal(t, tt.attempt, rec.calls[0].attempt)
+			if tt.wantUserErr {
+				require.NotNil(t, rec.calls[0].userErr)
+			} else {
+				require.Nil(t, rec.calls[0].userErr)
+			}
+		})
 	}
 }
