@@ -76,6 +76,12 @@ func WithLoopInboxStore(s loops.InboxStore) ExecutorOpt {
 	return set(func(e *executor) { e.loopInbox = s })
 }
 
+// WithLoopIndex sets the secondary index that tracks active scoped loop
+// instances and their status cards.
+func WithLoopIndex(idx loops.Index) ExecutorOpt {
+	return set(func(e *executor) { e.loopIndex = idx })
+}
+
 // WithLoopSubscriptionMaxTTL sets the longest ttl a tenant's loop
 // subscriptions can have.  a nil function or a duration of zero or less uses
 // loops.MaxSubscriptionTTL.

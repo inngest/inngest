@@ -61,6 +61,7 @@ type record struct {
 	UpdatedAt time.Time       `json:"u"`
 	ExpiresAt time.Time       `json:"e,omitzero"`
 	State     json.RawMessage `json:"s"`
+	Card      json.RawMessage `json:"k,omitempty"`
 }
 
 // store keeps one kv entry per instance.  the kv version guards each
@@ -176,6 +177,12 @@ func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 		if state == nil {
 			state = json.RawMessage("null")
 		}
+		card := c.Card
+		if card == nil {
+			card = cur.Card
+		} else if string(card) == "null" {
+			card = nil
+		}
 		rec := record{
 			LoopID:    cur.LoopID,
 			LastRunID: &runID,
@@ -183,6 +190,7 @@ func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 			UpdatedAt: time.Now().UTC(),
 			ExpiresAt: c.ExpiresAt.UTC(),
 			State:     state,
+			Card:      card,
 		}
 		written, err := s.write(ctx, key, rec, kv.WithExpected(e.Version))
 		if err == nil {
@@ -321,10 +329,15 @@ func toSnapshot(id ID, e kv.Entry, rec record) (Snapshot, error) {
 	if string(state) == "null" {
 		state = nil
 	}
+	card := rec.Card
+	if string(card) == "null" {
+		card = nil
+	}
 	return Snapshot{
 		ID:        id,
 		LoopID:    rec.LoopID,
 		State:     state,
+		Card:      card,
 		LastRunID: rec.LastRunID,
 		Counter:   rec.Counter,
 		UpdatedAt: rec.UpdatedAt.UTC(),

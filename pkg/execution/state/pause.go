@@ -285,6 +285,10 @@ type PauseSubscribe struct {
 	// instance.  a matching event goes into the loop inbox store and not into
 	// run state.
 	LoopKey string `json:"loopKey,omitempty"`
+
+	// LoopScope is the optional sub-tenant scope of the loop instance that
+	// owns this inbox pause.
+	LoopScope string `json:"loopScope,omitempty"`
 }
 
 // CreatedAfter reports whether this pause was created after the given

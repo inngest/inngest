@@ -88,9 +88,10 @@ const (
 // started the run.  Kind is one of the input constants.  ID is the wake id
 // or the subscription id and empty otherwise.
 type Input struct {
-	Kind string
-	Key  LoopKey
-	ID   string
+	Kind  string
+	Scope string
+	Key   LoopKey
+	ID    string
 	// LoopID is the LoopID of the record a tick or a wake was enqueued
 	// for.  the executor drops the input when the record in the store has
 	// another loop id.  without it a timer of an ended instance is delivered
@@ -142,6 +143,19 @@ func NewExpiredEvent(key LoopKey, inboxID string, loopID ulid.ULID) event.Event 
 	})
 }
 
+// WithEventScope attaches a sub-tenant scope to an internal loop event when
+// scope is non-empty.
+func WithEventScope(evt event.Event, scope string) event.Event {
+	if scope == "" {
+		return evt
+	}
+	if evt.Data == nil {
+		evt.Data = map[string]any{}
+	}
+	evt.Data["scope"] = scope
+	return evt
+}
+
 func newLoopEvent(name string, data map[string]any) event.Event {
 	return event.Event{
 		ID:        ulid.MustNew(ulid.Now(), rand.Reader).String(),
@@ -167,9 +181,17 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 		if err != nil {
 			return Input{}, err
 		}
+		var scope string
+		if loop.Scope != "" {
+			scope, err = EvaluateScope(ctx, loop.Scope, evt)
+			if err != nil {
+				return Input{}, err
+			}
+		}
 		return Input{
-			Kind: InputEvent,
-			Key:  key,
+			Kind:  InputEvent,
+			Scope: scope,
+			Key:   key,
 		}, nil
 	}
 
@@ -178,9 +200,13 @@ func InputFromEvent(ctx context.Context, loop inngest.Loop, evt map[string]any) 
 	if key == "" {
 		return Input{}, fmt.Errorf("loop: event %s has no key", name)
 	}
+	// the scope the instance was created with wins, even when empty: the
+	// function may have gained a scope expression since.
+	scope, _ := data["scope"].(string)
 	in := Input{
-		Kind: InputTick,
-		Key:  key,
+		Kind:  InputTick,
+		Scope: scope,
+		Key:   key,
 	}
 	if s, _ := data["loop_id"].(string); s != "" {
 		if loopID, err := ulid.Parse(s); err == nil {
@@ -215,6 +241,11 @@ var (
 	// ErrNoKey means the key expression evaluated to nil, false, or the
 	// empty string.  no run is created for the event.
 	ErrNoKey = errors.New("loop: key expression evaluated to no value")
+	// ErrNoScope means the scope expression evaluated to nil, false, or the
+	// empty string.  no run is created for the event.
+	ErrNoScope = errors.New("loop: scope expression evaluated to no value")
+	// ErrScopeRequired means a scoped operation was called without a scope.
+	ErrScopeRequired = errors.New("loop: scope is required")
 	// ErrConflict means the record moved or is gone since the run loaded
 	// it.  the run fails without retry and the next tick reconciles.
 	ErrConflict = errors.New("loop: state conflict")
@@ -228,45 +259,68 @@ type LoopKey = string
 // returns the key as text.  the value is printed with %v, which is the same
 // formatting the keyed function semaphore uses, so the two keys agree.
 func EvaluateKey(ctx context.Context, expr string, evt map[string]any) (LoopKey, error) {
+	return evaluateExpr(ctx, "key", expr, evt, ErrNoKey)
+}
+
+// EvaluateScope evaluates the loop scope expression against the event and
+// returns the scope as text.
+func EvaluateScope(ctx context.Context, expr string, evt map[string]any) (string, error) {
+	return evaluateExpr(ctx, "scope", expr, evt, ErrNoScope)
+}
+
+func evaluateExpr(ctx context.Context, label string, expr string, evt map[string]any, emptyErr error) (string, error) {
 	val, err := expressions.Evaluate(ctx, expr, map[string]any{"event": evt})
 	if err != nil {
-		return "", fmt.Errorf("loop: evaluating key %q: %w", expr, err)
+		return "", fmt.Errorf("loop: evaluating %s %q: %w", label, expr, err)
 	}
 	// a field that is missing from the event evaluates to false, and an
 	// explicit null evaluates to structpb.NullValue.
 	switch v := val.(type) {
 	case nil, structpb.NullValue:
-		return "", ErrNoKey
+		return "", emptyErr
 	case bool:
 		if !v {
-			return "", ErrNoKey
+			return "", emptyErr
 		}
 	}
-	key := fmt.Sprintf("%v", val)
-	if key == "" {
-		return "", ErrNoKey
+	out := fmt.Sprintf("%v", val)
+	if out == "" {
+		return "", emptyErr
 	}
-	return key, nil
+	return out, nil
 }
 
-// NewID returns a new loop ID.
+// NewID returns a new unscoped loop ID.
 func NewID(t domain.Tenant, fnID domain.FunctionID, key LoopKey) ID {
 	return ID{Tenant: t, FunctionID: fnID, Key: key}
+}
+
+// NewScopedID returns a new loop ID with an optional sub-tenant scope.
+func NewScopedID(t domain.Tenant, fnID domain.FunctionID, scope string, key LoopKey) ID {
+	return ID{Tenant: t, FunctionID: fnID, Scope: scope, Key: key}
 }
 
 type ID struct {
 	Tenant domain.Tenant
 	// FunctionID is the function that owns the loop.
 	FunctionID domain.FunctionID
+	// Scope is the optional sub-tenant scope (e.g. end-user or org ID) that
+	// partitions loop instances and enables scoped discovery.
+	Scope string
 	// Key is the key the loop was started with.  one function has one
-	// instance per key.
+	// instance per (Scope, Key).
 	Key LoopKey
 }
 
-// InstanceID returns uuid5(FunctionID, Key).  two loops in one env keyed by
-// the same value get different ids.
+// InstanceID returns uuid5(FunctionID, Key) for unscoped loops and
+// uuid5(uuid5(FunctionID, Scope), Key) for scoped loops.  two loops in one
+// env keyed by the same value in different scopes or functions get different
+// ids, without delimiter collisions even when Scope or Key contain null bytes.
 func (id ID) InstanceID() uuid.UUID {
-	return uuid.NewSHA1(id.FunctionID, []byte(id.Key))
+	if id.Scope == "" {
+		return uuid.NewSHA1(id.FunctionID, []byte(id.Key))
+	}
+	return uuid.NewSHA1(uuid.NewSHA1(id.FunctionID, []byte(id.Scope)), []byte(id.Key))
 }
 
 // kvKey returns the kv key for the instance.  the key part is the instance
@@ -291,7 +345,10 @@ type Snapshot struct {
 	LoopID ulid.ULID
 	// State is the marshalled state for the loop.  the state is one kv
 	// entry.  it is nil until the first commit.
-	State     json.RawMessage
+	State json.RawMessage
+	// Card is the optional externally readable status card committed alongside
+	// State.  it is nil until set.
+	Card      json.RawMessage
 	LastRunID *domain.RunID
 	// Counter is the number of commits so far.  it also acts as a lock for
 	// each commit.  a record that Open created and no run has committed is
@@ -326,6 +383,9 @@ type Commit struct {
 	// State is the new state.  nil leaves the state unchanged.  for empty
 	// state write the JSON object "{}".
 	State json.RawMessage
+	// Card is the new status card.  nil leaves the card unchanged; "null"
+	// clears it.
+	Card json.RawMessage
 	// ExpiresAt sets the instance's expiry deadline.  zero clears the deadline.
 	ExpiresAt time.Time
 }

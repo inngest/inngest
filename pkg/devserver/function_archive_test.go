@@ -28,7 +28,7 @@ func TestFunctionArchiveUnsupported(t *testing.T) {
 	before, err := provider.GetFunctionByApp(t.Context(), "app", "fn")
 	require.NoError(t, err)
 	params := apiParams{
-		CQRS: ds.Data, Functions: provider, Clients: &redisClients{},
+		CQRS: ds.Data, Functions: provider, Clients: &redisClients{}, Devserver: &devserver{},
 		DualWrite: &dualWrite{data: ds.Data},
 	}
 	handler, err := apiv2.NewHTTPHandler(t.Context(), params.v2ServiceOptions(), apiv2.HTTPHandlerOptions{}, apiv2base.NewBase())
