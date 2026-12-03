@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/consts"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -117,7 +119,7 @@ func benchmarkTieredCreateParallelWAL2ms(b *testing.B, walStripes int) {
 			}
 			id := baseID
 			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -202,7 +204,7 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 			ops++
 			id := baseID
 			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -215,11 +217,11 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 				b.Errorf("Create: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 				b.Errorf("SaveStep 1: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s2", payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
 				b.Errorf("SaveStep 2: %v", err)
 				return
 			}
@@ -295,7 +297,7 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 				AccountID: acct,
 			},
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID: id,
 				Config: *statev2.InitConfig(&statev2.Config{
@@ -337,7 +339,7 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 				}
 				clock.ms.Add(200_000)
 				slot.id.RunID = rng.NewULID(uint64(clock.NowMS()))
-				if _, err := eng.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID: slot.id,
 						Config: *statev2.InitConfig(&statev2.Config{
@@ -355,7 +357,7 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 			}
 			stepID := stepIDs[slot.steps]
 			slot.steps++
-			_, err := eng.SaveStep(ctx, slot.id, stepID, payload)
+			_, err := eng.SaveStep(ctx, slot.id, stepID, payload, 0)
 			slot.mu.Unlock()
 			if err != nil {
 				b.Errorf("SaveStep: %v", err)
@@ -444,7 +446,7 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 					AccountID: acct,
 				},
 			}
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -456,7 +458,7 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 				b.Fatalf("refill SaveStep %d: %v", i, err)
 			}
 			ids[i] = id
@@ -540,7 +542,7 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 					AccountID: acct,
 				},
 			}
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -552,7 +554,7 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 				b.Fatalf("refill SaveStep %d: %v", i, err)
 			}
 			ids[i] = id
@@ -624,7 +626,7 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 				AccountID: acct,
 			},
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID: id,
 				Config: *statev2.InitConfig(&statev2.Config{
@@ -636,7 +638,7 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 			b.Fatalf("SaveStep %d: %v", i, err)
 		}
 		ids[i] = id
@@ -707,7 +709,7 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 				AccountID: acct,
 			},
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID: id,
 				Config: *statev2.InitConfig(&statev2.Config{
@@ -720,7 +722,7 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 			b.Fatalf("Create %d: %v", i, err)
 		}
 		for s := 0; s < stepsPerRun; s++ {
-			if _, err := eng.SaveStep(ctx, id, stepIDs[s], payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, stepIDs[s], payload, 0); err != nil {
 				b.Fatalf("SaveStep %d/%d: %v", i, s, err)
 			}
 		}
@@ -804,7 +806,7 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 					AccountID: acct,
 				},
 			}
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -816,7 +818,7 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s-base", basePayload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s-base", basePayload, 0); err != nil {
 				b.Fatalf("refill SaveStep %d: %v", i, err)
 			}
 			ids[i] = id
@@ -841,7 +843,7 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 			refill()
 			b.StartTimer()
 		}
-		if _, err := eng.SaveStep(ctx, ids[idx], "s-delta", deltaPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, ids[idx], "s-delta", deltaPayload, 0); err != nil {
 			b.Fatalf("SaveStep cold delta: %v", err)
 		}
 	}
@@ -891,7 +893,7 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 				AccountID: acct,
 			},
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID: id,
 				Config: *statev2.InitConfig(&statev2.Config{
@@ -903,10 +905,10 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("setup Create: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 			b.Fatalf("setup SaveStep 1: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s2", payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
 			b.Fatalf("setup SaveStep 2: %v", err)
 		}
 		return id
@@ -1012,7 +1014,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 							FunctionID: fn,
 							Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
 						}
-						if _, err := eng.Create(ctx, statev2.CreateState{
+						if _, err := testCreate(ctx, eng, statev2.CreateState{
 							Metadata: statev2.Metadata{
 								ID:     id,
 								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1021,7 +1023,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						}); err != nil {
 							b.Fatalf("seed cold Create: %v", err)
 						}
-						if _, err := eng.SaveStep(ctx, id, "cold-s", coldPayload); err != nil {
+						if _, err := eng.SaveStep(ctx, id, "cold-s", coldPayload, 0); err != nil {
 							b.Fatalf("seed cold SaveStep: %v", err)
 						}
 						blkIDs = append(blkIDs, id)
@@ -1064,7 +1066,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 					FunctionID: fn,
 					Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
 				}
-				if _, err := eng.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID:     id,
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -1127,7 +1129,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						slot.mu.Lock()
 						id := slot.id
 						slot.mu.Unlock()
-						if _, err := eng.LoadMetadata(ctx, id); err != nil && !statev2.IsRunNotFound(err) {
+						if _, err := eng.LoadMetadata(ctx, id); err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							b.Errorf("LoadMetadata: %v", err)
 							return
 						}
@@ -1141,7 +1143,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 							}
 							clock.ms.Add(200_000)
 							slot.id.RunID = rng.NewULID(uint64(clock.NowMS()))
-							if _, err := eng.Create(ctx, statev2.CreateState{
+							if _, err := testCreate(ctx, eng, statev2.CreateState{
 								Metadata: statev2.Metadata{
 									ID:     slot.id,
 									Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -1158,7 +1160,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						slot.steps++
 						id := slot.id
 						slot.mu.Unlock()
-						if _, err := eng.SaveStep(ctx, id, sid, stepPayload); err != nil && !statev2.IsRunNotFound(err) {
+						if _, err := eng.SaveStep(ctx, id, sid, stepPayload, 0); err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							b.Errorf("SaveStep: %v", err)
 							return
 						}

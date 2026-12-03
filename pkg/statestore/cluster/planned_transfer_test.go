@@ -91,7 +91,7 @@ func newTransferPair(t *testing.T, seed uint64) (*sim.SimClock, *transferTestCoo
 		cur, _ := mem.Table().Shard(1)
 		return cur.MinCommittedTerm == cur.Term && p.replica.IsOpen()
 	})
-	_, err = p.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(seed), "transfer-run"))
+	_, err = extCreate(ctx, p.eng, makeClusterCreateState(makeClusterRunID(seed), "transfer-run"))
 	require.NoError(t, err)
 	row, _ = mem.Table().Shard(1)
 	return clk, coord, p, f, row
@@ -360,7 +360,7 @@ func TestShrinkDuringTransferReachesReplicator(t *testing.T) {
 		return cur.MinCommittedTerm == cur.Term && p.replica.IsOpen()
 	})
 	sr, _ = coord.Table().Shard(1)
-	_, err = p.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(9441), "k0"))
+	_, err = extCreate(ctx, p.eng, makeClusterCreateState(makeClusterRunID(9441), "k0"))
 	require.NoError(t, err)
 
 	// F stops acking.  W1 stays uncommitted, so FlushPeers waits for F.
@@ -369,7 +369,7 @@ func TestShrinkDuringTransferReachesReplicator(t *testing.T) {
 	go func() {
 		c, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		_, err := p.eng.Create(c, makeClusterCreateState(makeClusterRunID(9442), "k1"))
+		_, err := extCreate(c, p.eng, makeClusterCreateState(makeClusterRunID(9442), "k1"))
 		w1 <- err
 	}()
 	waitUntil(t, 2*time.Second, "W1 staged", func() bool {
@@ -415,7 +415,7 @@ func TestShrinkDuringTransferReachesReplicator(t *testing.T) {
 	})
 	c2, cancel2 := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel2()
-	_, err = prim.eng.Create(c2, makeClusterCreateState(makeClusterRunID(9443), "k2"))
+	_, err = extCreate(c2, prim.eng, makeClusterCreateState(makeClusterRunID(9443), "k2"))
 	require.NoError(t, err, "a write on %s does not commit with InSync=%v", prim.id, row.InSync)
 }
 
@@ -425,7 +425,7 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 	ctx := context.Background()
 	clk, coord, p, f, row := newTransferPair(t, 9451)
 	id := makeClusterRunID(9451)
-	_, err := p.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`))
+	_, err := p.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0)
 	require.NoError(t, err)
 	require.NoError(t, p.replica.CheckPrimaryWrite())
 
@@ -446,7 +446,7 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 
 	_, _, staged0, _ := p.eng.WALState()
 	applied0 := p.eng.AppliedLSN()
-	_, err = p.eng.SaveStep(ctx, id, "stale", []byte(`"from-old-primary"`))
+	_, err = p.eng.SaveStep(ctx, id, "stale", []byte(`"from-old-primary"`), 0)
 	require.ErrorIs(t, err, engine.ErrFenced)
 	require.False(t, errors.Is(err, engine.ErrMutationOutcomeUnknown), "the stale write staged before it failed: %v", err)
 	_, _, staged1, _ := p.eng.WALState()
@@ -461,7 +461,7 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 	})
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, err = f.eng.SaveStep(wctx, id, "s2", []byte(`"v2"`))
+	_, err = f.eng.SaveStep(wctx, id, "s2", []byte(`"v2"`), 0)
 	require.NoError(t, err)
 	require.False(t, p.replica.NeedsCatchup())
 	require.False(t, p.replica.Follower().HasFatalDivergence())
@@ -554,7 +554,7 @@ func TestReadRechecksLeaseAfterRead(t *testing.T) {
 	id := makeNowRunID(uint64(sc.clk.NowMS()), 7)
 	created := make(chan error, 1)
 	go func() {
-		_, err := eng.Create(ctx, makeClusterCreateState(id, "read-run"))
+		_, err := extCreate(ctx, eng, makeClusterCreateState(id, "read-run"))
 		created <- err
 	}()
 	var createErr error
@@ -572,7 +572,7 @@ func TestReadRechecksLeaseAfterRead(t *testing.T) {
 
 	// s2 stages on the primary but does not commit while the follower is cut off.
 	sc.mt.Partition(primAddr, folAddr)
-	go func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`)) }()
+	go func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0) }()
 	waitUntil(t, 2*time.Second, "s2 staged", func() bool {
 		_, _, staged, _ := eng.WALState()
 		return staged > eng.CommittedLSN()

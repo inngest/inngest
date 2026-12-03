@@ -67,7 +67,7 @@ func TestFollowerCommitWaitsForConfirmTermBarrier(t *testing.T) {
 	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
 
 	id := makeClusterRunID(7301)
-	_, err = p.eng.Create(ctx, makeClusterCreateState(id, "preconfirm-run"))
+	_, err = extCreate(ctx, p.eng, makeClusterCreateState(id, "preconfirm-run"))
 	require.NoError(t, err)
 
 	// b misses the next record.  it reaches a only and never commits.
@@ -79,7 +79,7 @@ func TestFollowerCommitWaitsForConfirmTermBarrier(t *testing.T) {
 		defer wg.Done()
 		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, _ = p.eng.SaveStep(wctx, id, "s1", []byte(`"unacked"`))
+		_, _ = p.eng.SaveStep(wctx, id, "s1", []byte(`"unacked"`), 0)
 	}()
 	waitUntil(t, 3*time.Second, "a has the unacked record", func() bool {
 		_, dur, _, _ := a.eng.WALState()
@@ -750,7 +750,7 @@ func TestSlowFollowerCallbacksRateLimitedAndDeduplicated(t *testing.T) {
 		writeDone := make(chan struct{})
 		go func() {
 			defer close(writeDone)
-			_, _ = n1.eng.Create(wctx, makeClusterCreateState(makeClusterRunID(7899), "shrink-dedup"))
+			_, _ = extCreate(wctx, n1.eng, makeClusterCreateState(makeClusterRunID(7899), "shrink-dedup"))
 		}()
 
 		waitUntil(t, 5*time.Second, "first LeaderShrinkFunc call", func() bool {

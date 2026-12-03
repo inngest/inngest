@@ -292,10 +292,10 @@ func BenchmarkCluster2NodeTCPHotRead(b *testing.B) {
 	stepPayload := []byte(`{"status":"ok","value":12345}`)
 	for i := range numSeeded {
 		id := benchRunID(nowMS, uint64(i+1))
-		if _, err := bc.client.Create(ctx, benchCreateState(id)); err != nil {
+		if _, err := extCreate(ctx, bc.client, benchCreateState(id)); err != nil {
 			b.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload); err != nil {
+		if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
 			b.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		ids[i] = id
@@ -385,14 +385,14 @@ func BenchmarkCluster2NodeTCPHotWrite(b *testing.B) {
 			id := benchRunID(uint64(time.Now().UnixMilli()), s)
 
 			t0 := time.Now()
-			if _, err := bc.client.Create(ctx, benchCreateState(id)); err != nil {
+			if _, err := extCreate(ctx, bc.client, benchCreateState(id)); err != nil {
 				b.Errorf("Create: %v", err)
 				return
 			}
 			local = append(local, time.Since(t0).Nanoseconds())
 
 			t1 := time.Now()
-			if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload); err != nil {
+			if _, err := bc.client.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
 				b.Errorf("SaveStep: %v", err)
 				return
 			}
@@ -430,10 +430,10 @@ func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
 	nowMS := uint64(time.Now().UnixMilli())
 	for i := range numSeeded {
 		id := benchRunID(nowMS, uint64(i+1))
-		if _, err := bc.client.Create(ctx, benchCreateState(id)); err != nil {
+		if _, err := extCreate(ctx, bc.client, benchCreateState(id)); err != nil {
 			b.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := bc.client.SaveStep(ctx, id, "seed", []byte(`{"seed":true}`)); err != nil {
+		if _, err := bc.client.SaveStep(ctx, id, "seed", []byte(`{"seed":true}`), 0); err != nil {
 			b.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		ids[i] = id
@@ -458,7 +458,7 @@ func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
 			t0 := time.Now()
 			switch n % 10 {
 			case 0, 5: // 20% SaveStep writes
-				if _, err := bc.client.SaveStep(ctx, id, fmt.Sprintf("m-%d", n), stepData); err != nil {
+				if _, err := bc.client.SaveStep(ctx, id, fmt.Sprintf("m-%d", n), stepData, 0); err != nil {
 					b.Errorf("SaveStep: %v", err)
 					return
 				}

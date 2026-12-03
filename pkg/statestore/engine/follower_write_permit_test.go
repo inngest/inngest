@@ -36,7 +36,7 @@ func TestWritePermitFollowerRefusesClientWrites(t *testing.T) {
 		t.Fatalf("UnfenceFollower left the engine fenced")
 	}
 	_, _, staged0, _ := eng.WALState()
-	_, err = eng.Create(ctx, makeRepCreateState(makeRepRunID(9481), "follower-permit"))
+	_, err = extCreate(ctx, eng, makeRepCreateState(makeRepRunID(9481), "follower-permit"))
 	if !errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrMutationOutcomeUnknown) {
 		t.Fatalf("follower Create err = %v, want a pre-stage ErrFenced", err)
 	}
@@ -49,7 +49,7 @@ func TestWritePermitFollowerRefusesClientWrites(t *testing.T) {
 	}
 	eng.Unfence(1)
 	eng.UnfenceFollower(1)
-	if _, err := eng.Create(ctx, makeRepCreateState(makeRepRunID(9482), "primary-permit")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(makeRepRunID(9482), "primary-permit")); err != nil {
 		t.Fatalf("primary Create after a late UnfenceFollower: %v", err)
 	}
 }

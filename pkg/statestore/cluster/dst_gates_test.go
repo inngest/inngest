@@ -17,6 +17,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/execution/state/statestore"
+	"github.com/inngest/inngest/pkg/execution/state/statestore/statestoretest"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -207,6 +209,7 @@ type gateCluster struct {
 	nodePart     map[string]*atomic.Bool
 	nodeCancels  map[string]context.CancelFunc
 	client       *cluster.Client
+	svc          *statestore.Service
 	ctx          context.Context
 	cancel       context.CancelFunc
 	// replClockMu prevents discrete SimClock jumps from straddling synchronous
@@ -353,6 +356,7 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 		t.Fatalf("NewClient: %v", err)
 	}
 	gc.client = client
+	gc.svc = statestore.New(client)
 
 	t.Cleanup(gc.close)
 	return gc
@@ -829,17 +833,17 @@ func TestGateClockSkewVsEpochsNoOrphans(t *testing.T) {
 		for _, skewMS := range []int64{15_000, 40_000} {
 			seq++
 			idNoIdem := gateRunID(uint64(nowMS+skewMS), seq)
-			if _, err := gc.client.Create(ctx, gateCreateState(idNoIdem, "", 0)); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
+			if _, err := gc.svc.Create(ctx, gateCreateState(idNoIdem, "", 0)); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
 				t.Fatalf("%s (+%ds, no idem): got err=%v, want ErrClockSkewTooHigh", label, skewMS/1000, err)
 			}
 
 			seq++
 			idemKey := fmt.Sprintf("skew-%s-%d-%d", label, skewMS, seq)
 			idWithIdem := gateRunID(uint64(nowMS+skewMS), seq)
-			if _, err := gc.client.Create(ctx, gateCreateState(idWithIdem, idemKey, 0)); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
+			if _, err := gc.svc.Create(ctx, gateCreateState(idWithIdem, idemKey, 0)); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
 				t.Fatalf("%s (+%ds, with idem): got err=%v, want ErrClockSkewTooHigh", label, skewMS/1000, err)
 			}
-			if ent, err := gc.client.LookupIdempotency(ctx, idWithIdem, idemKey); err != nil || ent != nil {
+			if ent, err := gc.svc.LookupIdempotency(ctx, idWithIdem, idemKey); err != nil || ent != nil {
 				t.Fatalf("%s (+%ds): rejected create leaked idem entry (%+v, %v)", label, skewMS/1000, ent, err)
 			}
 		}
@@ -853,7 +857,7 @@ func TestGateClockSkewVsEpochsNoOrphans(t *testing.T) {
 	for i := range 6 {
 		seq++
 		id := gateRunID(uint64(tNew), seq)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t0-%d", i), 0)); err != nil {
+		if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t0-%d", i), 0)); err != nil {
 			t.Fatalf("Create at T_new #%d: %v", i, err)
 		}
 		sr, ep, ok := gc.client.Table().RouteRun(id.RunID)
@@ -879,7 +883,7 @@ func TestGateClockSkewVsEpochsNoOrphans(t *testing.T) {
 	for i := range 6 {
 		seq++
 		id := gateRunID(uint64(t55), seq)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t55-%d", i), 0)); err != nil {
+		if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t55-%d", i), 0)); err != nil {
 			t.Fatalf("Create at T_new+55s #%d: %v", i, err)
 		}
 		sr, ep, ok := gc.client.Table().RouteRun(id.RunID)
@@ -899,7 +903,7 @@ func TestGateClockSkewVsEpochsNoOrphans(t *testing.T) {
 	for i := range 6 {
 		seq++
 		id := gateRunID(uint64(t60), seq)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t60-%d", i), 0)); err != nil {
+		if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t60-%d", i), 0)); err != nil {
 			t.Fatalf("Create at T_new+60s #%d: %v", i, err)
 		}
 		sr, ep, ok := gc.client.Table().RouteRun(id.RunID)
@@ -916,7 +920,7 @@ func TestGateClockSkewVsEpochsNoOrphans(t *testing.T) {
 	for i := range 6 {
 		seq++
 		id := gateRunID(uint64(t70), seq)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t70-%d", i), 0)); err != nil {
+		if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("valid-t70-%d", i), 0)); err != nil {
 			t.Fatalf("Create at T_new+70s #%d: %v", i, err)
 		}
 		sr, ep, ok := gc.client.Table().RouteRun(id.RunID)
@@ -940,11 +944,11 @@ func TestGateClockSkewVsEpochsNoOrphans(t *testing.T) {
 			t.Fatalf("run #%d (t+%ds): routing drifted to shard=%d epoch=%d, want shard=%d epoch=%d",
 				i, r.createdAtS, sr.ShardID, ep.EpochID, r.wantShard, r.wantEpoch)
 		}
-		exists, err := gc.client.Exists(ctx, r.id)
+		exists, err := gc.svc.Exists(ctx, r.id)
 		if err != nil || !exists {
 			t.Fatalf("run #%d (t+%ds) orphaned in Exists: (%v, %v)", i, r.createdAtS, exists, err)
 		}
-		md, err := gc.client.LoadMetadata(ctx, r.id)
+		md, err := gc.svc.LoadMetadata(ctx, r.id)
 		if err != nil {
 			t.Fatalf("run #%d (t+%ds) orphaned in LoadMetadata: %v", i, r.createdAtS, err)
 		}
@@ -991,10 +995,10 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 		term1Runs := make([]statev2.ID, 4)
 		for i := range term1Runs {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
-			if _, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("t1-run-%d", i), 0)); err != nil {
+			if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("t1-run-%d", i), 0)); err != nil {
 				t.Fatalf("Create Term 1 run %d: %v", i, err)
 			}
-			if _, err := gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"term":1,"i":%d}`, i))); err != nil {
+			if _, err := gc.svc.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"term":1,"i":%d}`, i))); err != nil {
 				t.Fatalf("SaveStep Term 1 run %d: %v", i, err)
 			}
 			term1Runs[i] = id
@@ -1106,7 +1110,7 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 
 		// Every committed Term 1 run must survive intact.
 		for i, id := range term1Runs {
-			steps, err := gc.client.LoadSteps(ctx, id)
+			steps, err := gc.svc.LoadSteps(ctx, id)
 			if err != nil {
 				t.Fatalf("LoadSteps run %d after dual crash: %v", i, err)
 			}
@@ -1156,10 +1160,10 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 		term2Runs := make([]statev2.ID, 4)
 		for i := range term2Runs {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(100+i))
-			if _, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("t2-run-%d", i), 0)); err != nil {
+			if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("t2-run-%d", i), 0)); err != nil {
 				t.Fatalf("Create Term 2 run %d: %v", i, err)
 			}
-			if _, err := gc.client.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"term":2,"i":%d}`, i))); err != nil {
+			if _, err := gc.svc.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"term":2,"i":%d}`, i))); err != nil {
 				t.Fatalf("SaveStep Term 2 run %d: %v", i, err)
 			}
 			term2Runs[i] = id
@@ -1231,13 +1235,13 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 
 		// All Term 1 AND Term 2 runs must survive and remain readable.
 		for i, id := range term1Runs {
-			steps, err := gc.client.LoadSteps(ctx, id)
+			steps, err := gc.svc.LoadSteps(ctx, id)
 			if err != nil || string(steps["s1"]) != fmt.Sprintf(`{"term":1,"i":%d}`, i) {
 				t.Fatalf("Term 1 run %d missing/corrupt after recovery: steps=%v err=%v", i, steps, err)
 			}
 		}
 		for i, id := range term2Runs {
-			steps, err := gc.client.LoadSteps(ctx, id)
+			steps, err := gc.svc.LoadSteps(ctx, id)
 			if err != nil || string(steps["s2"]) != fmt.Sprintf(`{"term":2,"i":%d}`, i) {
 				t.Fatalf("Term 2 run %d missing/corrupt after recovery: steps=%v err=%v", i, steps, err)
 			}
@@ -1304,7 +1308,7 @@ func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 	for sid := uint32(1); sid <= numShards; sid++ {
 		for range 2 {
 			id := runIDForShard(sid)
-			if _, err := gc.client.Create(ctx, gateCreateState(id, "", 4<<10)); err != nil {
+			if _, err := gc.svc.Create(ctx, gateCreateState(id, "", 4<<10)); err != nil {
 				t.Fatalf("seed Create on shard %d: %v", sid, err)
 			}
 			seededRuns = append(seededRuns, id)
@@ -1361,7 +1365,7 @@ func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 		id := runIDForShard(sid)
 		doneCh := make(chan error, 1)
 		go func() {
-			_, err := gc.client.Create(ctx, gateCreateState(id, "", 512))
+			_, err := gc.svc.Create(ctx, gateCreateState(id, "", 512))
 			doneCh <- err
 		}()
 		waitUntil(t, 5*time.Second, fmt.Sprintf("RF=1 Create on shard %d", sid), func() bool {
@@ -1390,7 +1394,7 @@ func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 
 	// Verify every seeded and post-failover run remains readable.
 	for i, id := range append(seededRuns, postFailoverRuns...) {
-		if ok, err := gc.client.Exists(ctx, id); err != nil || !ok {
+		if ok, err := gc.svc.Exists(ctx, id); err != nil || !ok {
 			t.Fatalf("run #%d missing after RF=1 failover: (%v, %v)", i, ok, err)
 		}
 	}
@@ -1529,7 +1533,7 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 		seedRun := func(eng *engine.Engine) (statev2.ID, bool) {
 			seq := idCounter.Add(1)
 			id := gateRunID(uint64(clk.NowMS()), seq)
-			if _, err := eng.Create(ctx, gateCreateState(id, "", 256)); err != nil {
+			if _, err := statestore.NewEngineService(eng).Create(ctx, gateCreateState(id, "", 256)); err != nil {
 				return statev2.ID{}, false
 			}
 			poolMu.Lock()
@@ -1614,7 +1618,7 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 						s := stepSeq.Add(1)
 						stepKey := fmt.Sprintf("st-%d", s)
 						opCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-						_, err := prim.eng.SaveStep(opCtx, id, stepKey, stepJSON)
+						_, err := statestore.NewEngineService(prim.eng).SaveStep(opCtx, id, stepKey, stepJSON)
 						cancel()
 						if err == nil {
 							poolMu.Lock()
@@ -1928,7 +1932,7 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 
 	// 1. Write 1 dirty run on the idle shard (do NOT flush it yet).
 	idleRun := runIDForShard(idleShardID)
-	if _, err := gc.client.Create(ctx, gateCreateState(idleRun, "", 1024)); err != nil {
+	if _, err := gc.svc.Create(ctx, gateCreateState(idleRun, "", 1024)); err != nil {
 		t.Fatalf("Create idle shard run: %v", err)
 	}
 
@@ -1937,7 +1941,7 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 	catchupRuns := make([]statev2.ID, 4)
 	for i := range catchupRuns {
 		id := runIDForShard(catchupShardID)
-		if _, err := gc.client.Create(ctx, gateCreateState(id, "", 8<<10)); err != nil {
+		if _, err := gc.svc.Create(ctx, gateCreateState(id, "", 8<<10)); err != nil {
 			t.Fatalf("Create catchup shard run %d: %v", i, err)
 		}
 		if err := primNode.Engine(catchupShardID).FlushRun(id.RunID); err != nil {
@@ -1952,7 +1956,7 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 	for sid := uint32(2); sid < catchupShardID; sid++ {
 		for range 2 {
 			id := runIDForShard(sid)
-			if _, err := gc.client.Create(ctx, gateCreateState(id, "", 6<<10)); err != nil {
+			if _, err := gc.svc.Create(ctx, gateCreateState(id, "", 6<<10)); err != nil {
 				t.Fatalf("hammer Create shard %d: %v", sid, err)
 			}
 			runsByShard[sid] = append(runsByShard[sid], id)
@@ -2121,7 +2125,7 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 				break
 			}
 		}
-		if _, err := gc.client.Create(ctx, gateCreateState(id, "", 0)); err != nil {
+		if _, err := gc.svc.Create(ctx, gateCreateState(id, "", 0)); err != nil {
 			t.Fatalf("seed Create shard %d: %v", sid, err)
 		}
 		runs[sid] = id
@@ -2153,7 +2157,7 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, err := gc.client.SaveStep(ctx, runID, stepName, []byte(`{"ok":true}`)); err != nil {
+				if _, err := gc.svc.SaveStep(ctx, runID, stepName, []byte(`{"ok":true}`)); err != nil {
 					errCh <- err
 				}
 			}()
@@ -2309,7 +2313,7 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 
 	// Verify all 16 seeded runs remain readable with their brownout steps intact.
 	for sid := uint32(1); sid <= numShards; sid++ {
-		steps, err := gc.client.LoadSteps(ctx, runs[sid])
+		steps, err := gc.svc.LoadSteps(ctx, runs[sid])
 		if err != nil {
 			t.Fatalf("LoadSteps shard %d after transfers: %v", sid, err)
 		}
@@ -2321,7 +2325,7 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 
 // TestGateClusterLinearizabilityMultiSeed runs a deterministic multi-seed fuzz
 // suite (5 seeds x 150 operations) against a 3-node RF=2 cluster (4 run shards,
-// 2 idem shards) verified step-by-step against sim.Oracle, mixing Create,
+// 2 idem shards) verified step-by-step against statestoretest.Oracle, mixing Create,
 // SaveStep, UpdateMetadata, SavePending, LoadMetadata, LoadSteps,
 // LoadExecutionState, and Delete alongside injected TransferPrimary, temporary
 // network partitions/heals, and primary failovers.
@@ -2349,7 +2353,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 			})
 			ctx := context.Background()
 			rng := sim.NewRand(seed)
-			oracle := sim.NewOracle(gc.clk, sim.NewRand(seed+1))
+			oracle := statestoretest.NewOracle(gc.clk, sim.NewRand(seed+1))
 
 			var (
 				knownIDs   []statev2.ID
@@ -2463,7 +2467,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				// Perform a linearizability read check while degraded to RF=1 on affected shards.
 				if len(knownIDs) > 0 {
 					probeID := knownIDs[rng.IntN(len(knownIDs))]
-					gotEx, gotErr := gc.client.Exists(ctx, probeID)
+					gotEx, gotErr := gc.svc.Exists(ctx, probeID)
 					wantEx, wantErr := oracle.Exists(ctx, probeID)
 					if gotErr != nil || wantErr != nil || gotEx != wantEx {
 						t.Fatalf("Exists during partition(%s): got=(%v,%v) want=(%v,%v)", victim, gotEx, gotErr, wantEx, wantErr)
@@ -2585,7 +2589,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						idemKey = knownKeys[rng.IntN(len(knownKeys))]
 					}
 					cs := gateCreateState(id, idemKey, 0)
-					gotSt, gotErr := gc.client.Create(opCtx, cs)
+					gotSt, gotErr := gc.svc.Create(opCtx, cs)
 					checkOpTimeout("Create", gotErr)
 					wantSt, wantErr := oracle.Create(ctx, cs)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2609,7 +2613,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 					stepSeq++
 					stepID := fmt.Sprintf("step-%d", rng.IntN(6))
 					data := []byte(fmt.Sprintf(`{"op":%d,"seq":%d}`, op, stepSeq%3))
-					gotPend, gotErr := gc.client.SaveStep(opCtx, id, stepID, data)
+					gotPend, gotErr := gc.svc.SaveStep(opCtx, id, stepID, data)
 					checkOpTimeout("SaveStep", gotErr)
 					wantPend, wantErr := oracle.SaveStep(ctx, id, stepID, data)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2627,7 +2631,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						ForceStepPlan:  rng.IntN(2) == 1,
 						HasAI:          rng.IntN(2) == 1,
 					}
-					gotErr := gc.client.UpdateMetadata(opCtx, id, mc)
+					gotErr := gc.svc.UpdateMetadata(opCtx, id, mc)
 					checkOpTimeout("UpdateMetadata", gotErr)
 					wantErr := oracle.UpdateMetadata(ctx, id, mc)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2638,7 +2642,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 					// SavePending.
 					id := knownIDs[rng.IntN(len(knownIDs))]
 					pending := []string{fmt.Sprintf("step-%d", rng.IntN(6)), fmt.Sprintf("step-%d", rng.IntN(6))}
-					gotErr := gc.client.SavePending(opCtx, id, pending)
+					gotErr := gc.svc.SavePending(opCtx, id, pending)
 					checkOpTimeout("SavePending", gotErr)
 					wantErr := oracle.SavePending(ctx, id, pending)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2648,7 +2652,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				case roll < 74:
 					// LoadMetadata.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotMD, gotErr := gc.client.LoadMetadata(opCtx, id)
+					gotMD, gotErr := gc.svc.LoadMetadata(opCtx, id)
 					checkOpTimeout("LoadMetadata", gotErr)
 					wantMD, wantErr := oracle.LoadMetadata(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2667,7 +2671,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				case roll < 84:
 					// LoadSteps.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotSteps, gotErr := gc.client.LoadSteps(opCtx, id)
+					gotSteps, gotErr := gc.svc.LoadSteps(opCtx, id)
 					checkOpTimeout("LoadSteps", gotErr)
 					wantSteps, wantErr := oracle.LoadSteps(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2685,7 +2689,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				case roll < 92:
 					// LoadExecutionState.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotES, gotErr := gc.client.LoadExecutionState(opCtx, id, cluster.MaskMetadata|cluster.MaskSteps|cluster.MaskStack|cluster.MaskPending)
+					gotES, gotErr := gc.svc.LoadExecutionState(opCtx, id, cluster.MaskMetadata|cluster.MaskSteps|cluster.MaskStack|cluster.MaskPending)
 					checkOpTimeout("LoadExecutionState", gotErr)
 					wantMD, wantErr := oracle.LoadMetadata(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -2708,7 +2712,7 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				default:
 					// Delete.
 					id := knownIDs[rng.IntN(len(knownIDs))]
-					gotErr := gc.client.Delete(opCtx, id)
+					gotErr := gc.svc.Delete(opCtx, id)
 					checkOpTimeout("Delete", gotErr)
 					wantErr := oracle.Delete(ctx, id)
 					if !sameDomainErr(gotErr, wantErr) {
@@ -3080,7 +3084,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						_, createErr = gc.client.Create(opCtx, gateCreateState(id, idemKey, 64))
+						_, createErr = gc.svc.Create(opCtx, gateCreateState(id, idemKey, 64))
 					})
 					if createErr != nil {
 						continue
@@ -3090,7 +3094,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						md, mdErr = gc.client.LoadMetadata(opCtx, id)
+						md, mdErr = gc.svc.LoadMetadata(opCtx, id)
 					})
 					if mdErr != nil {
 						t.Fatalf("LoadMetadata right after acknowledged Create(%s): %v", id.RunID, mdErr)
@@ -3113,7 +3117,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody)
+							_, stepErr = gc.svc.SaveStep(opCtx, id, stepKey, stepBody)
 						})
 						if stepErr == nil {
 							ent.stepsAcked[stepKey] = stepBody
@@ -3126,7 +3130,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						incErr = gc.client.IncrementMetadataSize(opCtx, id, delta)
+						incErr = gc.svc.IncrementMetadataSize(opCtx, id, delta)
 					})
 					if incErr == nil {
 						ent.metaDeltaAcked += delta
@@ -3144,7 +3148,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							claim, claimErr = gc.client.ClaimFinalization(opCtx, md)
+							claim, claimErr = gc.svc.ClaimFinalization(opCtx, md)
 						})
 						if ent.claimWinners == 0 && !ent.claimAmbiguous && claimErr == nil && !claim.Claimed() {
 							t.Fatalf("run %s: first ClaimFinalization returned Claimed=false with nil error and no prior winner", id.RunID)
@@ -3171,7 +3175,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 							runWithClock(func() {
 								opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 								defer cancel()
-								delErr = gc.client.Delete(opCtx, ent.id)
+								delErr = gc.svc.Delete(opCtx, ent.id)
 							})
 							if delErr == nil {
 								ent.deletedAcked = true
@@ -3191,7 +3195,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						exists, exErr = gc.client.Exists(opCtx, ent.id)
+						exists, exErr = gc.svc.Exists(opCtx, ent.id)
 					})
 					if exErr != nil {
 						t.Fatalf("%s: Exists(%s) err=%v", stage, rid, exErr)
@@ -3207,7 +3211,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 							runWithClock(func() {
 								opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 								defer cancel()
-								_, dupErr = gc.client.Create(opCtx, gateCreateState(dupID, ent.idemKey, 32))
+								_, dupErr = gc.svc.Create(opCtx, gateCreateState(dupID, ent.idemKey, 32))
 							})
 							if !errors.Is(dupErr, state.ErrIdentifierTombstone) {
 								t.Fatalf("%s: deleted run %s idemKey=%q allowed duplicate or wrong error: %v", stage, rid, ent.idemKey, dupErr)
@@ -3228,7 +3232,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							_, dupErr = gc.client.Create(opCtx, gateCreateState(dupID, ent.idemKey, 32))
+							_, dupErr = gc.svc.Create(opCtx, gateCreateState(dupID, ent.idemKey, 32))
 						})
 						if !errors.Is(dupErr, state.ErrIdentifierExists) {
 							t.Fatalf("%s: live run %s idemKey=%q allowed duplicate or wrong error: %v", stage, rid, ent.idemKey, dupErr)
@@ -3240,7 +3244,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						md, mdErr = gc.client.LoadMetadata(opCtx, ent.id)
+						md, mdErr = gc.svc.LoadMetadata(opCtx, ent.id)
 					})
 					if mdErr != nil {
 						t.Fatalf("%s: LoadMetadata(%s) err=%v", stage, rid, mdErr)
@@ -3257,7 +3261,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						steps, stErr = gc.client.LoadSteps(opCtx, ent.id)
+						steps, stErr = gc.svc.LoadSteps(opCtx, ent.id)
 					})
 					if stErr != nil {
 						t.Fatalf("%s: LoadSteps(%s) err=%v", stage, rid, stErr)
@@ -3277,7 +3281,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							c2, c2Err = gc.client.ClaimFinalization(opCtx, md)
+							c2, c2Err = gc.svc.ClaimFinalization(opCtx, md)
 						})
 						if c2Err != nil {
 							t.Fatalf("%s: re-ClaimFinalization(%s) err=%v", stage, rid, c2Err)
@@ -3374,7 +3378,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					go func() {
 						opCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 						defer cancel()
-						_, _ = gc.client.Create(opCtx, gateCreateState(gateRunID(uint64(gc.clk.NowMS()), 900_000+uint64(round)), "", 32))
+						_, _ = gc.svc.Create(opCtx, gateCreateState(gateRunID(uint64(gc.clk.NowMS()), 900_000+uint64(round)), "", 32))
 					}()
 					waitUntil(t, 5*time.Second, fmt.Sprintf("round %d partitioned follower shrunk", round), func() bool {
 						gc.advanceClock(10 * time.Millisecond)
@@ -3444,7 +3448,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						_, createErr = gc.client.Create(opCtx, gateCreateState(id, idemKey, 64))
+						_, createErr = gc.svc.Create(opCtx, gateCreateState(id, idemKey, 64))
 					})
 					if createErr != nil {
 						break
@@ -3454,7 +3458,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						md, mdErr = gc.client.LoadMetadata(opCtx, id)
+						md, mdErr = gc.svc.LoadMetadata(opCtx, id)
 					})
 					if mdErr != nil {
 						t.Fatalf("round %d LoadMetadata after Create: %v", round, mdErr)
@@ -3495,13 +3499,13 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						defer opWG.Done()
 						opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 						defer cancel()
-						incErr = gc.client.IncrementMetadataSize(opCtx, id, delta)
+						incErr = gc.svc.IncrementMetadataSize(opCtx, id, delta)
 					}()
 					go func() {
 						defer opWG.Done()
 						opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 						defer cancel()
-						claim, claimErr = gc.client.ClaimFinalization(opCtx, md)
+						claim, claimErr = gc.svc.ClaimFinalization(opCtx, md)
 					}()
 					for range 5 {
 						gc.advanceClock(2 * time.Millisecond)

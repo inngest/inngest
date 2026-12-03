@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -373,7 +373,7 @@ func TestIdemFailClosedAndNoRetryReturnWithinTimeout(t *testing.T) {
 	})
 	id := gateRunID(uint64(gc.clk.NowMS()), 47_102)
 	createCtx, cancelCreate := context.WithTimeout(ctx, 10*time.Second)
-	_, createErr := gc.client.Create(createCtx, gateCreateState(id, "gap-no-retry-create", 64))
+	_, createErr := extCreate(createCtx, gc.client, gateCreateState(id, "gap-no-retry-create", 64))
 	cancelCreate()
 	require.ErrorIs(t, createErr, cluster.ErrPeerUnavailable)
 	require.Equal(t, int32(1), createCalls.Load(), "Client.Create must not resend after ErrPeerUnavailable on the send")
@@ -431,7 +431,7 @@ func TestIdemFailClosedAndNoRetryReturnWithinTimeout(t *testing.T) {
 	}
 	lostID := gateRunID(uint64(gc.clk.NowMS()), 47_103)
 	lostCtx, cancelLost := context.WithTimeout(ctx, 10*time.Second)
-	_, lostErr := gc.client.Create(lostCtx, gateCreateState(lostID, "gap-lost-reply-create", 64))
+	_, lostErr := extCreate(lostCtx, gc.client, gateCreateState(lostID, "gap-lost-reply-create", 64))
 	cancelLost()
 	require.ErrorIs(t, lostErr, engine.ErrMutationOutcomeUnknown)
 	require.Equal(t, int32(1), outcomeCalls.Load(), "Client.Create must not resend after ErrMutationOutcomeUnknown")
@@ -513,7 +513,7 @@ func TestIdemFullCatchupKeysSurviveWithTwoRunShards(t *testing.T) {
 		runWithClock("create "+key, func() {
 			opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			_, err = gc.client.Create(opCtx, gateCreateState(id, key, 64))
+			_, err = extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 		})
 		require.NoError(t, err)
 		acked = append(acked, ackedRun{
@@ -623,9 +623,9 @@ func TestIdemFullCatchupKeysSurviveWithTwoRunShards(t *testing.T) {
 		runWithClock("duplicate create", func() {
 			opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			gotSt, gotErr = gc.client.Create(opCtx, gateCreateState(dupID, a.idemKey, 64))
+			gotSt, gotErr = extCreate(opCtx, gc.client, gateCreateState(dupID, a.idemKey, 64))
 		})
-		require.ErrorIs(t, gotErr, state.ErrIdentifierExists, "key #%d %q allowed a duplicate run", i, a.idemKey)
+		require.ErrorIs(t, gotErr, statestore.ErrAlreadyExists, "key #%d %q allowed a duplicate run", i, a.idemKey)
 		require.Equal(t, a.id.RunID, gotSt.Metadata.ID.RunID, "key #%d %q returned the wrong run", i, a.idemKey)
 	}
 }
@@ -668,7 +668,7 @@ func TestFollowerRefusesBoundaryBatchWithWrongPrefixHash(t *testing.T) {
 		grantLease(prim.replica, clk, 30*time.Second)
 		return prim.replica.IsOpen()
 	})
-	_, err = prim.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(47_210), "gap-hash-1"))
+	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(makeClusterRunID(47_210), "gap-hash-1"))
 	require.NoError(t, err)
 	durable := fol.eng.DurableLSN()
 	require.Equal(t, prim.eng.CommittedLSN(), durable)
@@ -689,7 +689,7 @@ func TestFollowerRefusesBoundaryBatchWithWrongPrefixHash(t *testing.T) {
 	})
 	writeDone := make(chan error, 1)
 	go func() {
-		_, wErr := prim.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(47_211), "gap-hash-2"))
+		_, wErr := extCreate(ctx, prim.eng, makeClusterCreateState(makeClusterRunID(47_211), "gap-hash-2"))
 		writeDone <- wErr
 	}()
 	var payload []byte
@@ -955,7 +955,7 @@ func TestForcedElectWaitsForOldLeaseBeforeOpen(t *testing.T) {
 	}, gc.shardDiag)
 	writeDone := make(chan error, 1)
 	go func() {
-		_, wErr := gc.nodes[newPrim].Engine(sid).Create(ctx, gateCreateState(gateRunID(uint64(gc.clk.NowMS()), 47_301), "gap-forced-elect-w", 64))
+		_, wErr := extCreate(ctx, gc.nodes[newPrim].Engine(sid), gateCreateState(gateRunID(uint64(gc.clk.NowMS()), 47_301), "gap-forced-elect-w", 64))
 		writeDone <- wErr
 	}()
 	var wErr error

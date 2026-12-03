@@ -109,7 +109,7 @@ func TestHaltedWALPrimaryFailsOver(t *testing.T) {
 	clk, p, f := c.clk, c.p, c.f
 
 	p.walFS.InjectSyncError(errors.New("injected fdatasync EIO"), 1)
-	_, err := p.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(15012), "halt-1"))
+	_, err := extCreate(ctx, p.eng, makeClusterCreateState(makeClusterRunID(15012), "halt-1"))
 	require.Error(t, err)
 	require.True(t, p.walCoord.WAL().Halted(), "the node WAL halts after one fsync error")
 	haltedAt := clk.MonoNow()
@@ -121,7 +121,7 @@ func TestHaltedWALPrimaryFailsOver(t *testing.T) {
 		// the report loop sends a lease renewal to every replica.
 		grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
 		grantLease(f.replica, clk, cluster.DefaultLeaseTTL)
-		_, err := p.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(uint64(15020)+uint64(clk.MonoNow())), "halt-n"))
+		_, err := extCreate(ctx, p.eng, makeClusterCreateState(makeClusterRunID(uint64(15020)+uint64(clk.MonoNow())), "halt-n"))
 		require.Error(t, err, "every write fails once the WAL halted")
 		now := clk.MonoNow()
 		reports := map[string]cluster.NodeReportState{
@@ -149,7 +149,7 @@ func TestHaltedWALPrimaryFailsOver(t *testing.T) {
 	}
 	t.Logf("the follower serves %v after the WAL halt", clk.MonoNow()-haltedAt)
 	require.True(t, f.replica.IsOpen(), "the follower is not the serving primary %v after the WAL halt: mode=%s", budget, f.replica.Mode())
-	_, err = f.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(15099), "after-failover"))
+	_, err = extCreate(ctx, f.eng, makeClusterCreateState(makeClusterRunID(15099), "after-failover"))
 	require.NoError(t, err)
 }
 
@@ -583,7 +583,7 @@ func TestTransferFlushToSilentFollowerAborts(t *testing.T) {
 	writeCtx, cancelWrite := context.WithCancel(ctx)
 	t.Cleanup(cancelWrite)
 	go func() {
-		_, _ = p.eng.Create(writeCtx, makeClusterCreateState(makeClusterRunID(15402), "silent-follower"))
+		_, _ = extCreate(writeCtx, p.eng, makeClusterCreateState(makeClusterRunID(15402), "silent-follower"))
 	}()
 	waitUntil(t, 2*time.Second, "a write stages and does not commit", func() bool {
 		_, _, staged, _ := p.eng.WALState()

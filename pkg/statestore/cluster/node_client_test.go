@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -419,7 +420,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// Create + Exists.
-	created, err := c.Create(ctx, cs)
+	created, err := extCreate(ctx, c, cs)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
@@ -471,22 +472,22 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// SaveStep small + idempotent retry + duplicate conflict + bulk (>256 KiB).
-	hasPending, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`))
+	hasPending, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0)
 	if err != nil || !hasPending {
 		t.Fatalf("SaveStep small: got (%v, %v), want (true, nil)", hasPending, err)
 	}
-	hasPendingDup, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`))
-	if !errors.Is(err, statev2.ErrIdempotentResponse) || !hasPendingDup {
-		t.Fatalf("SaveStep idempotent retry: got (%v, %v), want (true, ErrIdempotentResponse)", hasPendingDup, err)
+	hasPendingDup, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0)
+	if !errors.Is(err, statestore.ErrIdempotentItem) || !hasPendingDup {
+		t.Fatalf("SaveStep idempotent retry: got (%v, %v), want (true, ErrIdempotentItem)", hasPendingDup, err)
 	}
-	if _, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"conflict"}`)); !errors.Is(err, statev2.ErrDuplicateResponse) {
-		t.Fatalf("SaveStep duplicate conflict: got %v, want ErrDuplicateResponse", err)
+	if _, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"conflict"}`), 0); !errors.Is(err, statestore.ErrDuplicateItem) {
+		t.Fatalf("SaveStep duplicate conflict: got %v, want ErrDuplicateItem", err)
 	}
 
 	// Bulk step (>256 KiB) exercises CallBulk over TCP.
 	bigText := bytes.Repeat([]byte("A"), 300<<10)
 	bulkJSON := append(append([]byte(`{"blob":"`), bigText...), []byte(`"}`)...)
-	hasPendingBulk, err := c.SaveStep(ctx, id, "step-bulk", bulkJSON)
+	hasPendingBulk, err := c.SaveStep(ctx, id, "step-bulk", bulkJSON, 0)
 	if err != nil || hasPendingBulk {
 		t.Fatalf("SaveStep bulk: got (%v, %v), want (false, nil)", hasPendingBulk, err)
 	}
@@ -537,7 +538,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// ConsumePause.
-	pauseRes, err := c.ConsumePause(ctx, state.Pause{
+	pauseRes, err := extConsumePause(ctx, c, state.Pause{
 		WorkspaceID: id.Tenant.EnvID,
 		Identifier:  statev2.NewPauseIdentifier(id),
 		DataKey:     "pause-step-1",
@@ -554,7 +555,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		Input:          json.RawMessage(`{"x":1}`),
 		Meta:           json.RawMessage(`{"layer":"a"}`),
 	}
-	if err := c.SaveDefer(ctx, id, d1); err != nil {
+	if err := c.SaveDefer(ctx, id, d1, extDeferLimits); err != nil {
 		t.Fatalf("SaveDefer: %v", err)
 	}
 	defers, err := c.LoadDefers(ctx, id)
@@ -564,7 +565,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	if err := c.SetDeferStatus(ctx, id, "defer-hash-1", enums.DeferStatusAborted); err != nil {
 		t.Fatalf("SetDeferStatus: %v", err)
 	}
-	if err := c.SaveRejectedDefer(ctx, id, "app-on-defer", "defer-hash-rej"); err != nil {
+	if err := c.SaveRejectedDefer(ctx, id, "app-on-defer", "defer-hash-rej", extDeferLimits); err != nil {
 		t.Fatalf("SaveRejectedDefer: %v", err)
 	}
 	defersMeta, err := c.LoadDefersMeta(ctx, id)
@@ -623,8 +624,8 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		StepID: "inbox-msg-after-close",
 		Inbox:  "inbox-1",
 		Value:  []byte(`{"late":true}`),
-	}); !errors.Is(err, statev2.ErrInboxClosed) {
-		t.Fatalf("SaveInboxMessage on closed inbox: got %v, want ErrInboxClosed", err)
+	}); !errors.Is(err, statestore.ErrMailboxClosed) {
+		t.Fatalf("SaveInboxMessage on closed inbox: got %v, want ErrMailboxClosed", err)
 	}
 
 	// Composite LoadExecutionState with subset masks + RunLSN monotonicity.
@@ -642,7 +643,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("unrequested fields should be nil in partial ExecutionState")
 	}
 
-	if _, err := c.SaveStep(ctx, id, "step-after-lsn", []byte(`{"v":2}`)); err != nil {
+	if _, err := c.SaveStep(ctx, id, "step-after-lsn", []byte(`{"v":2}`), 0); err != nil {
 		t.Fatalf("SaveStep after lsn: %v", err)
 	}
 	esFull, err := c.LoadExecutionState(ctx, id, cluster.MaskAll)
@@ -657,11 +658,11 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// FinalizationClaim: acquire -> duplicate blocked -> survives Delete -> release -> re-acquire succeeds.
-	claim1, err := c.ClaimFinalization(ctx, md2)
+	claim1, err := extClaim(ctx, c, md2)
 	if err != nil || !claim1.Claimed() {
 		t.Fatalf("ClaimFinalization #1: got (%v, %v), want (true, nil)", claim1.Claimed(), err)
 	}
-	claimDup, err := c.ClaimFinalization(ctx, md2)
+	claimDup, err := extClaim(ctx, c, md2)
 	if err != nil || claimDup.Claimed() {
 		t.Fatalf("ClaimFinalization duplicate: got (%v, %v), want (false, nil)", claimDup.Claimed(), err)
 	}
@@ -674,14 +675,14 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	if err != nil || existsAfterDel {
 		t.Fatalf("Exists after Delete: got (%v, %v), want (false, nil)", existsAfterDel, err)
 	}
-	claimAfterDel, err := c.ClaimFinalization(ctx, md2)
+	claimAfterDel, err := extClaim(ctx, c, md2)
 	if err != nil || claimAfterDel.Claimed() {
 		t.Fatalf("ClaimFinalization after Delete should remain claimed: got (%v, %v)", claimAfterDel.Claimed(), err)
 	}
 	if err := claim1.Release(ctx); err != nil {
 		t.Fatalf("claim1.Release: %v", err)
 	}
-	claimReacquired, err := c.ClaimFinalization(ctx, md2)
+	claimReacquired, err := extClaim(ctx, c, md2)
 	if err != nil || !claimReacquired.Claimed() {
 		t.Fatalf("ClaimFinalization after Release: got (%v, %v), want (true, nil)", claimReacquired.Claimed(), err)
 	}
@@ -695,7 +696,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		Idempotency:     "mig-idem-key",
 	}
 	statev2.InitConfig(&migCfg)
-	if err := c.Migrate(ctx, statev2.MigrateState{
+	if err := extMigrate(ctx, c, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     migID,
 			Config: migCfg,
@@ -741,7 +742,7 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	// 1. Normal create -> duplicate returns ErrIdentifierExists with original RunID.
 	id1 := makeNowRunID(uint64(baseMS), 10)
 	cs1 := makeClusterCreateState(id1, "idem-dup-key")
-	st1, err := c.Create(ctx, cs1)
+	st1, err := extCreate(ctx, c, cs1)
 	if err != nil {
 		t.Fatalf("Create #1: %v", err)
 	}
@@ -750,15 +751,15 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	}
 
 	id1Dup := makeNowRunID(uint64(baseMS+1), 11)
-	stDup, err := c.Create(ctx, makeClusterCreateState(id1Dup, "idem-dup-key"))
-	if !errors.Is(err, state.ErrIdentifierExists) {
-		t.Fatalf("duplicate Create: got err=%v, want ErrIdentifierExists", err)
+	stDup, err := extCreate(ctx, c, makeClusterCreateState(id1Dup, "idem-dup-key"))
+	if !errors.Is(err, statestore.ErrAlreadyExists) {
+		t.Fatalf("duplicate Create: got err=%v, want ErrAlreadyExists", err)
 	}
 	if stDup.Metadata.ID.RunID != id1.RunID {
 		t.Fatalf("duplicate Create returned RunID %s, want original %s", stDup.Metadata.ID.RunID, id1.RunID)
 	}
 
-	entry, err := c.LookupIdempotency(ctx, id1, "idem-dup-key")
+	entry, err := extLookupIdem(ctx, c, id1, "idem-dup-key")
 	if err != nil || entry == nil || entry.RunID != id1.RunID || entry.IsTombstone {
 		t.Fatalf("LookupIdempotency live: got (%+v, %v)", entry, err)
 	}
@@ -782,7 +783,7 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	// Client attempts Create with a brand-new RunID and the same key; it must
 	// recover the phantom claim and create the run under phantomRunID.RunID.
 	callerID := makeNowRunID(uint64(baseMS+3), 21)
-	recovered, err := c.Create(ctx, makeClusterCreateState(callerID, "idem-phantom-key"))
+	recovered, err := extCreate(ctx, c, makeClusterCreateState(callerID, "idem-phantom-key"))
 	if err != nil {
 		t.Fatalf("phantom-key recovery Create failed: %v", err)
 	}
@@ -794,13 +795,13 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	}
 	// A subsequent Create with the same key now returns ErrIdentifierExists with phantomRunID.
 	callerID2 := makeNowRunID(uint64(baseMS+4), 22)
-	dupPhantom, err := c.Create(ctx, makeClusterCreateState(callerID2, "idem-phantom-key"))
-	if !errors.Is(err, state.ErrIdentifierExists) || dupPhantom.Metadata.ID.RunID != phantomRunID.RunID {
-		t.Fatalf("post-recovery duplicate Create: got (%s, %v), want (%s, ErrIdentifierExists)",
+	dupPhantom, err := extCreate(ctx, c, makeClusterCreateState(callerID2, "idem-phantom-key"))
+	if !errors.Is(err, statestore.ErrAlreadyExists) || dupPhantom.Metadata.ID.RunID != phantomRunID.RunID {
+		t.Fatalf("post-recovery duplicate Create: got (%s, %v), want (%s, ErrAlreadyExists)",
 			dupPhantom.Metadata.ID.RunID, err, phantomRunID.RunID)
 	}
 
-	// 3. Delete -> async IdemTombstone propagated to IdemShard -> Create returns ErrIdentifierTombstone.
+	// 3. Delete -> async IdemTombstone propagated to IdemShard -> Create returns ErrTombstoned.
 	if err := c.Delete(ctx, id1); err != nil {
 		t.Fatalf("Delete id1: %v", err)
 	}
@@ -812,14 +813,14 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	})
 
 	idAfterDel := makeNowRunID(uint64(baseMS+5), 30)
-	if _, err := c.Create(ctx, makeClusterCreateState(idAfterDel, "idem-dup-key")); !errors.Is(err, state.ErrIdentifierTombstone) {
-		t.Fatalf("Create after Delete: got err=%v, want ErrIdentifierTombstone", err)
+	if _, err := extCreate(ctx, c, makeClusterCreateState(idAfterDel, "idem-dup-key")); !errors.Is(err, statestore.ErrTombstoned) {
+		t.Fatalf("Create after Delete: got err=%v, want ErrTombstoned", err)
 	}
 
 	// 4. Defense-in-depth: block MsgIdemTombstoneReq so IdemShard retains live
-	// claim; RunShard DeletedTombstone must still return ErrIdentifierTombstone.
+	// claim; RunShard DeletedTombstone must still return ErrTombstoned.
 	idDef := makeNowRunID(uint64(baseMS+6), 40)
-	if _, err := c.Create(ctx, makeClusterCreateState(idDef, "idem-defense-key")); err != nil {
+	if _, err := extCreate(ctx, c, makeClusterCreateState(idDef, "idem-defense-key")); err != nil {
 		t.Fatalf("Create idDef: %v", err)
 	}
 	sc.mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
@@ -840,10 +841,10 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	}
 
 	// Create with a fresh RunID and the same key must STILL be rejected with
-	// ErrIdentifierTombstone by RunShard's 24h DeletedTombstone defense-in-depth.
+	// ErrTombstoned by RunShard's 24h DeletedTombstone defense-in-depth.
 	idDefRetry := makeNowRunID(uint64(baseMS+7), 41)
-	if _, err := c.Create(ctx, makeClusterCreateState(idDefRetry, "idem-defense-key")); !errors.Is(err, state.ErrIdentifierTombstone) {
-		t.Fatalf("defense-in-depth Create: got err=%v, want ErrIdentifierTombstone", err)
+	if _, err := extCreate(ctx, c, makeClusterCreateState(idDefRetry, "idem-defense-key")); !errors.Is(err, statestore.ErrTombstoned) {
+		t.Fatalf("defense-in-depth Create: got err=%v, want ErrTombstoned", err)
 	}
 	sc.mt.SetDropHook(nil)
 }
@@ -858,23 +859,23 @@ func TestCreateClockSkewGuard(t *testing.T) {
 
 	// +15s in the future (exceeds MaxAllowedClockSkewMS = 10s), without idem key.
 	futureID := makeNowRunID(uint64(baseMS+15_000), 1)
-	if _, err := c.Create(ctx, makeClusterCreateState(futureID, "")); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
+	if _, err := extCreate(ctx, c, makeClusterCreateState(futureID, "")); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
 		t.Fatalf("future Create (no idem key): got %v, want ErrClockSkewTooHigh", err)
 	}
 
 	// +15s in the future with idem key must also reject with ErrClockSkewTooHigh
 	// and must not pollute IdemStore.
 	futureID2 := makeNowRunID(uint64(baseMS+15_000), 2)
-	if _, err := c.Create(ctx, makeClusterCreateState(futureID2, "skew-idem-key")); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
+	if _, err := extCreate(ctx, c, makeClusterCreateState(futureID2, "skew-idem-key")); !errors.Is(err, cluster.ErrClockSkewTooHigh) {
 		t.Fatalf("future Create (with idem key): got %v, want ErrClockSkewTooHigh", err)
 	}
-	if ent, err := c.LookupIdempotency(ctx, futureID2, "skew-idem-key"); err != nil || ent != nil {
+	if ent, err := extLookupIdem(ctx, c, futureID2, "skew-idem-key"); err != nil || ent != nil {
 		t.Fatalf("rejected future Create should not leave claim in IdemShard: got (%+v, %v)", ent, err)
 	}
 
 	// +5s in the future is within the 10s skew window and succeeds.
 	validID := makeNowRunID(uint64(baseMS+5_000), 3)
-	if _, err := c.Create(ctx, makeClusterCreateState(validID, "valid-skew-key")); err != nil {
+	if _, err := extCreate(ctx, c, makeClusterCreateState(validID, "valid-skew-key")); err != nil {
 		t.Fatalf("within-skew Create failed: %v", err)
 	}
 }
@@ -903,7 +904,7 @@ func TestAdminDrainAndAddEpoch(t *testing.T) {
 
 	// 3. Create an old run in epoch 1.
 	oldRunID := makeNowRunID(uint64(baseMS), 50)
-	if _, err := c.Create(ctx, makeClusterCreateState(oldRunID, "epoch-old-key")); err != nil {
+	if _, err := extCreate(ctx, c, makeClusterCreateState(oldRunID, "epoch-old-key")); err != nil {
 		t.Fatalf("Create oldRunID: %v", err)
 	}
 	oldShard, oldEpoch, ok := sc.coord.Table().RouteRun(oldRunID.RunID)
@@ -976,7 +977,7 @@ func TestAdminDrainAndAddEpoch(t *testing.T) {
 	sc.sendAllReports(ctx)
 
 	newRunID := makeNowRunID(uint64(sc.clk.NowMS()), 60)
-	if _, err := c.Create(ctx, makeClusterCreateState(newRunID, "epoch-new-key")); err != nil {
+	if _, err := extCreate(ctx, c, makeClusterCreateState(newRunID, "epoch-new-key")); err != nil {
 		t.Fatalf("Create newRunID in epoch 2: %v", err)
 	}
 	newShard, newEpoch, ok := c.Table().RouteRun(newRunID.RunID)
@@ -1011,10 +1012,10 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 	tbl := tc.coord.Table()
 	for i := range 24 {
 		id := makeNowRunID(nowMS+uint64(i), byte(i+1))
-		if _, err := c.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("admin-seed-%d", i))); err != nil {
+		if _, err := extCreate(ctx, c, makeClusterCreateState(id, fmt.Sprintf("admin-seed-%d", i))); err != nil {
 			t.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := c.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"idx":%d}`, i))); err != nil {
+		if _, err := c.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"idx":%d}`, i)), 0); err != nil {
 			t.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		sr, _, _ := tbl.RouteRun(id.RunID)
@@ -1112,7 +1113,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 				clientErrs = append(clientErrs, fmt.Errorf("LoadMetadata #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
 			}
-			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`)); err != nil && !errors.Is(err, statev2.ErrIdempotentResponse) {
+			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`), 0); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
 				clientErrMu.Lock()
 				clientErrs = append(clientErrs, fmt.Errorf("SaveStep #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
@@ -1206,17 +1207,16 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 // coordinator/admin codec round-trips.
 func TestClientCodecRoundTrip(t *testing.T) {
 	sentinels := []error{
-		state.ErrIdentifierExists,
-		state.ErrIdentifierTombstone,
-		statev2.ErrRunNotFound,
-		statev2.ErrMetadataNotFound,
-		statev2.ErrDuplicateResponse,
-		statev2.ErrIdempotentResponse,
-		statev2.ErrDeferLimitExceeded,
-		statev2.ErrDeferInputAggregateExceeded,
-		statev2.ErrInboxClosed,
-		statev2.ErrInboxStepsFull,
-		statev2.ErrInboxStateFull,
+		statestore.ErrNotFound,
+		statestore.ErrAlreadyExists,
+		statestore.ErrTombstoned,
+		statestore.ErrDuplicateItem,
+		statestore.ErrIdempotentItem,
+		statestore.ErrLimitExceeded,
+		statestore.ErrAggregateExceeded,
+		statestore.ErrSubRecordNotFound,
+		statestore.ErrMailboxClosed,
+		statestore.ErrInvalidArg,
 		engine.ErrEngineClosed,
 		engine.ErrFenced,
 		engine.ErrIdemFull,
@@ -1338,7 +1338,7 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 		EventIDs:    []ulid.ULID{id.RunID},
 	}
 	statev2.InitConfig(&cfg)
-	if _, err := c.Create(ctx, statev2.CreateState{
+	if _, err := extCreate(ctx, c, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: id, Config: cfg},
 		Events:   []json.RawMessage{json.RawMessage(`{"name":"claim/test"}`)},
 	}); err != nil {
@@ -1350,13 +1350,13 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 	}
 
 	// Acquire finalization claim on initial primary.
-	claim1, err := c.ClaimFinalization(ctx, md)
+	claim1, err := extClaim(ctx, c, md)
 	if err != nil || !claim1.Claimed() {
 		t.Fatalf("ClaimFinalization 1: claimed=%v err=%v", claim1.Claimed(), err)
 	}
 
 	// Competing acquire must see Claimed == false.
-	claimDup, err := c.ClaimFinalization(ctx, md)
+	claimDup, err := extClaim(ctx, c, md)
 	if err != nil || claimDup.Claimed() {
 		t.Fatalf("ClaimFinalization dup: claimed=%v err=%v", claimDup.Claimed(), err)
 	}
@@ -1372,7 +1372,7 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 	}
 
 	// Claim must still be held on the new primary.
-	claimAfterTransfer, err := c.ClaimFinalization(ctx, md)
+	claimAfterTransfer, err := extClaim(ctx, c, md)
 	if err != nil || claimAfterTransfer.Claimed() {
 		t.Fatalf("ClaimFinalization after transfer should still be held: claimed=%v err=%v", claimAfterTransfer.Claimed(), err)
 	}
@@ -1384,7 +1384,7 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 	}
 
 	// A new finalization claim must now succeed on the new primary.
-	claim2, err := c.ClaimFinalization(ctx, md)
+	claim2, err := extClaim(ctx, c, md)
 	if err != nil || !claim2.Claimed() {
 		t.Fatalf("ClaimFinalization after Release on new primary: claimed=%v err=%v", claim2.Claimed(), err)
 	}
@@ -1399,7 +1399,7 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 	waitUntil(t, 3*time.Second, "idem tombstone propagated with original RunID", func() bool {
-		ent, err := c.LookupIdempotency(ctx, statev2.ID{Tenant: id.Tenant}, "claim-failover-key")
+		ent, err := extLookupIdem(ctx, c, statev2.ID{Tenant: id.Tenant}, "claim-failover-key")
 		return err == nil && ent != nil && ent.IsTombstone && ent.RunID == id.RunID
 	})
 	dupID := makeNowRunID(nowMS+1, 72)
@@ -1409,12 +1409,12 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 		EventIDs:    []ulid.ULID{dupID.RunID},
 	}
 	statev2.InitConfig(&dupCfg)
-	tombState, err := c.Create(ctx, statev2.CreateState{
+	tombState, err := extCreate(ctx, c, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: dupID, Config: dupCfg},
 		Events:   []json.RawMessage{json.RawMessage(`{"name":"claim/dup"}`)},
 	})
-	if !errors.Is(err, state.ErrIdentifierTombstone) {
-		t.Fatalf("recreate tombstoned key err=%v, want ErrIdentifierTombstone", err)
+	if !errors.Is(err, statestore.ErrTombstoned) {
+		t.Fatalf("recreate tombstoned key err=%v, want ErrTombstoned", err)
 	}
 	if tombState.Metadata.ID.RunID != id.RunID {
 		t.Fatalf("tombstone state RunID=%s, want original deleted RunID=%s", tombState.Metadata.ID.RunID, id.RunID)
@@ -1434,7 +1434,7 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 		EventIDs:    []ulid.ULID{id.RunID},
 	}
 	statev2.InitConfig(&cfg)
-	if _, err := c.Create(ctx, statev2.CreateState{
+	if _, err := extCreate(ctx, c, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: id, Config: cfg},
 		Events:   []json.RawMessage{json.RawMessage(`{"name":"delta/test"}`)},
 	}); err != nil {
@@ -1446,8 +1446,7 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	}
 
 	const delta = 1234
-	stepCtx := state.WithMetadataSizeDelta(ctx, delta)
-	if _, err := c.SaveStep(stepCtx, id, "step-delta", []byte(`{"ok":true}`)); err != nil {
+	if _, err := c.SaveStep(ctx, id, "step-delta", []byte(`{"ok":true}`), delta); err != nil {
 		t.Fatalf("SaveStep with MetadataSizeDelta: %v", err)
 	}
 
@@ -1472,7 +1471,7 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 		},
 	}
 	statev2.InitConfig(&bigCfg)
-	if _, err := c.Create(ctx, statev2.CreateState{
+	if _, err := extCreate(ctx, c, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: bigID, Config: bigCfg},
 		Events:   []json.RawMessage{json.RawMessage(`{"name":"oversized/meta"}`)},
 	}); err != nil {
@@ -1551,7 +1550,7 @@ func TestClientRefreshTableUsesRemoteCoordinator(t *testing.T) {
 
 	// Verify a normal Client operation also succeeds using the refreshed table.
 	id := makeNowRunID(uint64(time.Now().UnixMilli()), 81)
-	if _, err := cli.Create(ctx, makeClusterCreateState(id, "remote-coord-refresh")); err != nil {
+	if _, err := extCreate(ctx, cli, makeClusterCreateState(id, "remote-coord-refresh")); err != nil {
 		t.Fatalf("Create via RemoteCoordinator-backed client: %v", err)
 	}
 
@@ -1620,7 +1619,7 @@ func TestClientCreateLargeResponseUsesBulkLane(t *testing.T) {
 		}
 		csSteps := makeClusterCreateState(idSteps, "large-steps-create")
 		csSteps.Steps = steps
-		stSteps, err := c.Create(ctx, csSteps)
+		stSteps, err := extCreate(ctx, c, csSteps)
 		if err != nil {
 			t.Fatalf("Create with ~150 KiB steps (response >256 KiB): %v", err)
 		}
@@ -1647,7 +1646,7 @@ func TestClientCreateLargeResponseUsesBulkLane(t *testing.T) {
 			},
 		}
 		statev2.InitConfig(&bigCfg)
-		if _, err := c.Create(ctx, statev2.CreateState{
+		if _, err := extCreate(ctx, c, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: origID, Config: bigCfg},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"huge/meta"}`)},
 		}); err != nil {
@@ -1656,9 +1655,9 @@ func TestClientCreateLargeResponseUsesBulkLane(t *testing.T) {
 
 		// (a) Small duplicate Create using the same Idempotency key.
 		dupIdemID := makeNowRunID(nowMS+2, 87)
-		stDupIdem, err := c.Create(ctx, makeClusterCreateState(dupIdemID, "huge-meta-dup-key"))
-		if !errors.Is(err, state.ErrIdentifierExists) {
-			t.Fatalf("duplicate Create (idem collision on >300 KiB metadata) err = %v, want ErrIdentifierExists", err)
+		stDupIdem, err := extCreate(ctx, c, makeClusterCreateState(dupIdemID, "huge-meta-dup-key"))
+		if !errors.Is(err, statestore.ErrAlreadyExists) {
+			t.Fatalf("duplicate Create (idem collision on >300 KiB metadata) err = %v, want ErrAlreadyExists", err)
 		}
 		if stDupIdem.Metadata.ID.RunID != origID.RunID {
 			t.Fatalf("duplicate Create (idem) RunID = %s, want %s", stDupIdem.Metadata.ID.RunID, origID.RunID)
@@ -1670,12 +1669,12 @@ func TestClientCreateLargeResponseUsesBulkLane(t *testing.T) {
 			EventIDs:  []ulid.ULID{origID.RunID},
 		}
 		statev2.InitConfig(&directDupCfg)
-		stDupDirect, err := c.Create(ctx, statev2.CreateState{
+		stDupDirect, err := extCreate(ctx, c, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: origID, Config: directDupCfg},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"direct/dup"}`)},
 		})
-		if !errors.Is(err, state.ErrIdentifierExists) {
-			t.Fatalf("duplicate Create (direct RunID collision on >300 KiB metadata) err = %v, want ErrIdentifierExists", err)
+		if !errors.Is(err, statestore.ErrAlreadyExists) {
+			t.Fatalf("duplicate Create (direct RunID collision on >300 KiB metadata) err = %v, want ErrAlreadyExists", err)
 		}
 		if gotBlob, ok := stDupDirect.Metadata.Config.Context["blob"].(string); !ok || len(gotBlob) != 300<<10 {
 			t.Fatalf("duplicate Create (direct) metadata blob mismatch: ok=%v len=%d", ok, len(gotBlob))

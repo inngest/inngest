@@ -81,16 +81,16 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 	initialIDs := make([]statev2.ID, 0, initialRuns)
 	for i := uint64(1); i <= initialRuns; i++ {
 		id := makeClusterRunID(1000 + i)
-		if _, err := primary.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("init-%d", i))); err != nil {
+		if _, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, fmt.Sprintf("init-%d", i))); err != nil {
 			t.Fatalf("Create init-%d: %v", i, err)
 		}
-		if _, err := primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"init":%d}`, i))); err != nil {
+		if _, err := primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"init":%d}`, i)), 0); err != nil {
 			t.Fatalf("SaveStep init-%d: %v", i, err)
 		}
 		initialIDs = append(initialIDs, id)
 	}
 	// Claim finalization on run 1 and delete run 2 to exercise aux spill + cold tombstones.
-	if claim, err := primary.eng.ClaimFinalization(ctx, statev2.Metadata{ID: initialIDs[0]}); err != nil || !claim.Claimed() {
+	if claim, err := extClaim(ctx, primary.eng, statev2.Metadata{ID: initialIDs[0]}); err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
 	if err := primary.eng.Delete(ctx, initialIDs[1]); err != nil {
@@ -136,17 +136,17 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		for i := range concurrentRuns {
 			id := makeClusterRunID(2000 + uint64(i))
 			concurrentIDs[i] = id
-			if _, err := primary.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("live-%d", i))); err != nil {
+			if _, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, fmt.Sprintf("live-%d", i))); err != nil {
 				writeErr.Store(err)
 				return
 			}
-			if _, err := primary.eng.SaveStep(ctx, id, "live-step", []byte(fmt.Sprintf(`{"live":%d}`, i))); err != nil {
+			if _, err := primary.eng.SaveStep(ctx, id, "live-step", []byte(fmt.Sprintf(`{"live":%d}`, i)), 0); err != nil {
 				writeErr.Store(err)
 				return
 			}
 			// Mutate an existing cold run concurrently during catchup.
 			if i == 5 {
-				if _, err := primary.eng.SaveStep(ctx, initialIDs[0], "s2-concurrent", []byte(`"updated-during-catchup"`)); err != nil {
+				if _, err := primary.eng.SaveStep(ctx, initialIDs[0], "s2-concurrent", []byte(`"updated-during-catchup"`), 0); err != nil {
 					writeErr.Store(err)
 					return
 				}
@@ -231,7 +231,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		t.Fatalf("concurrent update to cold run missing: %+v err=%v", steps0, err)
 	}
 	// Aux finalization claim on initialIDs[0] must be preserved on caught-up follower.
-	if c, err := freshFollower.eng.ClaimFinalization(ctx, statev2.Metadata{ID: initialIDs[0]}); err != nil || c.Claimed() {
+	if c, err := extClaim(ctx, freshFollower.eng, statev2.Metadata{ID: initialIDs[0]}); err != nil || c.Claimed() {
 		t.Fatalf("aux finalization claim not preserved after catchup: claimed=%v err=%v", c.Claimed(), err)
 	}
 
@@ -320,7 +320,7 @@ func TestCatchupStalledAbortUnpinsCleanlyWithoutPinningPrimaryWAL(t *testing.T) 
 
 	// Seed data on primary so cold blocks exist.
 	for i := uint64(1); i <= 5; i++ {
-		if _, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(4000+i), fmt.Sprintf("stall-%d", i))); err != nil {
+		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(4000+i), fmt.Sprintf("stall-%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
@@ -387,7 +387,7 @@ func TestCatchupStalledAbortUnpinsCleanlyWithoutPinningPrimaryWAL(t *testing.T) 
 	}
 
 	// Verify primary writes remain completely unblocked and WAL is not pinned.
-	if _, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(4999), "after-stall")); err != nil {
+	if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(4999), "after-stall")); err != nil {
 		t.Fatalf("primary Create after stall: %v", err)
 	}
 }
@@ -553,10 +553,10 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 	var initialIDs []statev2.ID
 	for i := uint64(1); i <= 5; i++ {
 		id := makeClusterRunID(7000 + i)
-		if _, err := n1.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("delta-init-%d", i))); err != nil {
+		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id, fmt.Sprintf("delta-init-%d", i))); err != nil {
 			t.Fatalf("Create init %d: %v", i, err)
 		}
-		if _, err := n1.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i))); err != nil {
+		if _, err := n1.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0); err != nil {
 			t.Fatalf("SaveStep init %d: %v", i, err)
 		}
 		initialIDs = append(initialIDs, id)
@@ -590,10 +590,10 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 	var deltaIDs []statev2.ID
 	for i := uint64(1); i <= 10; i++ {
 		id := makeClusterRunID(8000 + i)
-		if _, err := n1.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("delta-new-%d", i))); err != nil {
+		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id, fmt.Sprintf("delta-new-%d", i))); err != nil {
 			t.Fatalf("Create delta %d: %v", i, err)
 		}
-		if _, err := n1.eng.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i))); err != nil {
+		if _, err := n1.eng.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i)), 0); err != nil {
 			t.Fatalf("SaveStep delta %d: %v", i, err)
 		}
 		deltaIDs = append(deltaIDs, id)

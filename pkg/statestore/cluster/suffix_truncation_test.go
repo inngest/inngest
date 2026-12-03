@@ -278,9 +278,9 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 	// Commit LSN 1 (Term 1 barrier), LSN 2 (run1), LSN 3 (run2) across all 3 replicas.
 	run1 := makeClusterRunID(9801)
 	run2 := makeClusterRunID(9802)
-	_, err = pNode.eng.Create(ctx, makeClusterCreateState(run1, "rf3-k1"))
+	_, err = extCreate(ctx, pNode.eng, makeClusterCreateState(run1, "rf3-k1"))
 	require.NoError(t, err)
-	_, err = pNode.eng.Create(ctx, makeClusterCreateState(run2, "rf3-k2"))
+	_, err = extCreate(ctx, pNode.eng, makeClusterCreateState(run2, "rf3-k2"))
 	require.NoError(t, err)
 
 	committedLSN := pNode.eng.CommittedLSN()
@@ -299,14 +299,14 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 	uncommErr4 := make(chan error, 1)
 	uncommErr5 := make(chan error, 1)
 	go func() {
-		_, e := pNode.eng.Create(ctx, makeClusterCreateState(uncommRun4, "rf3-uncomm-4"))
+		_, e := extCreate(ctx, pNode.eng, makeClusterCreateState(uncommRun4, "rf3-uncomm-4"))
 		uncommErr4 <- e
 	}()
 	waitUntil(t, 2*time.Second, "F1 durably persists uncommitted LSN 4", func() bool {
 		return f1Node.eng.DurableLSN() >= 4
 	})
 	go func() {
-		_, e := pNode.eng.Create(ctx, makeClusterCreateState(uncommRun5, "rf3-uncomm-5"))
+		_, e := extCreate(ctx, pNode.eng, makeClusterCreateState(uncommRun5, "rf3-uncomm-5"))
 		uncommErr5 <- e
 	}()
 	waitUntil(t, 2*time.Second, "F1 durably persists uncommitted LSN 5", func() bool {
@@ -372,9 +372,9 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 	// Commit new Term 2 writes across {F2, F1} and verify full parity!
 	term2RunA := makeClusterRunID(9810)
 	term2RunB := makeClusterRunID(9811)
-	_, err = f2Node.eng.Create(ctx, makeClusterCreateState(term2RunA, "rf3-t2-a"))
+	_, err = extCreate(ctx, f2Node.eng, makeClusterCreateState(term2RunA, "rf3-t2-a"))
 	require.NoError(t, err)
-	_, err = f2Node.eng.Create(ctx, makeClusterCreateState(term2RunB, "rf3-t2-b"))
+	_, err = extCreate(ctx, f2Node.eng, makeClusterCreateState(term2RunB, "rf3-t2-b"))
 	require.NoError(t, err)
 
 	finalCommitted := f2Node.eng.CommittedLSN()
@@ -478,9 +478,9 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 	// Commit LSN 1 (Term 1 barrier), LSN 2 (run1), LSN 3 (run2) across all 3 replicas.
 	run1 := makeClusterRunID(9901)
 	run2 := makeClusterRunID(9902)
-	_, err = pNode.eng.Create(ctx, makeClusterCreateState(run1, "restart-k1"))
+	_, err = extCreate(ctx, pNode.eng, makeClusterCreateState(run1, "restart-k1"))
 	require.NoError(t, err)
-	_, err = pNode.eng.Create(ctx, makeClusterCreateState(run2, "restart-k2"))
+	_, err = extCreate(ctx, pNode.eng, makeClusterCreateState(run2, "restart-k2"))
 	require.NoError(t, err)
 
 	committedLSN := pNode.eng.CommittedLSN()
@@ -496,14 +496,14 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 	uncommErr4 := make(chan error, 1)
 	uncommErr5 := make(chan error, 1)
 	go func() {
-		_, e := pNode.eng.Create(ctx, makeClusterCreateState(uncommRun4, "restart-uncomm-4"))
+		_, e := extCreate(ctx, pNode.eng, makeClusterCreateState(uncommRun4, "restart-uncomm-4"))
 		uncommErr4 <- e
 	}()
 	waitUntil(t, 2*time.Second, "F1 persists uncommitted LSN 4", func() bool {
 		return f1Node.eng.DurableLSN() >= 4
 	})
 	go func() {
-		_, e := pNode.eng.Create(ctx, makeClusterCreateState(uncommRun5, "restart-uncomm-5"))
+		_, e := extCreate(ctx, pNode.eng, makeClusterCreateState(uncommRun5, "restart-uncomm-5"))
 		uncommErr5 <- e
 	}()
 	waitUntil(t, 2*time.Second, "F1 persists uncommitted LSN 5", func() bool {
@@ -609,7 +609,7 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 
 	// Write a new Term 2 run on F2 and verify parity across {F2, F1}.
 	term2Run := makeClusterRunID(9910)
-	_, err = f2Node.eng.Create(ctx, makeClusterCreateState(term2Run, "restart-t2-run"))
+	_, err = extCreate(ctx, f2Node.eng, makeClusterCreateState(term2Run, "restart-t2-run"))
 	require.NoError(t, err)
 
 	finalCommitted := f2Node.eng.CommittedLSN()

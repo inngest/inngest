@@ -36,7 +36,7 @@ func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
 			},
 		},
 	}
-	metaAux, err := encodeMetaAux(&s.Metadata.Config, nil, 0)
+	metaAux, err := encodeMetaAux(&s.Metadata.Config, metaAuxKeys{})
 	if err != nil {
 		t.Fatalf("encodeMetaAux: %v", err)
 	}

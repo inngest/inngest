@@ -137,7 +137,7 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 	var beforeIDs []statev2.ID
 	for i := range 6 {
 		id := gateRunID(uint64(clk.NowMS()), uint64(100+i))
-		_, err := nodes[primID].Engine(sid).Create(ctx, gateCreateState(id, fmt.Sprintf("before-remove-%d", i), 512))
+		_, err := extCreate(ctx, nodes[primID].Engine(sid), gateCreateState(id, fmt.Sprintf("before-remove-%d", i), 512))
 		require.NoError(t, err)
 		beforeIDs = append(beforeIDs, id)
 	}
@@ -190,14 +190,14 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 	var afterIDs []statev2.ID
 	for i := range 6 {
 		id := gateRunID(uint64(clk.NowMS()), uint64(200+i))
-		_, err := nodes[primID].Engine(sid).Create(ctx, gateCreateState(id, fmt.Sprintf("after-remove-%d", i), 512))
+		_, err := extCreate(ctx, nodes[primID].Engine(sid), gateCreateState(id, fmt.Sprintf("after-remove-%d", i), 512))
 		require.NoError(t, err)
 		afterIDs = append(afterIDs, id)
 	}
 	if otherSR, ok := coord.Table().Shard(otherSID); ok && slices.Contains(otherSR.Replicas, removedID) {
 		for i := range 10 {
 			id := gateRunID(uint64(clk.NowMS()), uint64(300+i))
-			_, err := nodes[otherSR.Primary].Engine(otherSID).Create(ctx, gateCreateState(id, fmt.Sprintf("rotate-%d", i), 1024))
+			_, err := extCreate(ctx, nodes[otherSR.Primary].Engine(otherSID), gateCreateState(id, fmt.Sprintf("rotate-%d", i), 1024))
 			require.NoError(t, err)
 		}
 	}
@@ -608,7 +608,7 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 	writeDone := make(chan error, 1)
 	writeID := gateRunID(uint64(clk.NowMS()), 777)
 	go func() {
-		_, wErr := n2.Engine(sid1).Create(writeCtx, gateCreateState(writeID, "forwarded-timeout-shrink", 32))
+		_, wErr := extCreate(writeCtx, n2.Engine(sid1), gateCreateState(writeID, "forwarded-timeout-shrink", 32))
 		writeDone <- wErr
 	}()
 
@@ -932,7 +932,7 @@ func TestClientCreateNearMaxSmallFrameRoutesToBulkLane(t *testing.T) {
 
 	// Small run (< 224 KiB): must use small control lane.
 	smallID := gateRunID(uint64(clk.NowMS()), 1)
-	_, err = cli.Create(ctx, gateCreateState(smallID, "small-create", 128))
+	_, err = extCreate(ctx, cli, gateCreateState(smallID, "small-create", 128))
 	require.NoError(t, err)
 	require.Equal(t, int32(1), spy.smallCall.Load())
 	require.Equal(t, int32(0), spy.bulkCall.Load())
@@ -942,7 +942,7 @@ func TestClientCreateNearMaxSmallFrameRoutesToBulkLane(t *testing.T) {
 	cs := gateCreateState(nearLimitID, "near-limit-create", 0)
 	bigPayload := `{"data":"` + strings.Repeat("x", 235*1024) + `"}`
 	cs.Events = []json.RawMessage{json.RawMessage(bigPayload)}
-	_, err = cli.Create(ctx, cs)
+	_, err = extCreate(ctx, cli, cs)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), spy.smallCall.Load(), "near-limit CreateRunReq must not use small lane")
 	require.Equal(t, int32(1), spy.bulkCall.Load(), "near-limit CreateRunReq (>224 KiB) must route over CallBulk")

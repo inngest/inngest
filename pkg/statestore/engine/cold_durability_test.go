@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -89,7 +89,7 @@ func (h *crashEnv) newID() statev2.ID {
 
 func (h *crashEnv) create(id statev2.ID, key string, step []byte) {
 	h.t.Helper()
-	if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+	if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
@@ -99,7 +99,7 @@ func (h *crashEnv) create(id statev2.ID, key string, step []byte) {
 		h.t.Fatalf("Create: %v", err)
 	}
 	if step != nil {
-		if _, err := h.eng.SaveStep(h.ctx, id, "s1", step); err != nil {
+		if _, err := h.eng.SaveStep(h.ctx, id, "s1", step, 0); err != nil {
 			h.t.Fatalf("SaveStep: %v", err)
 		}
 	}
@@ -198,7 +198,7 @@ func TestMigrateTombstoneWaitsForWAL(t *testing.T) {
 	h.create(r1, "K", []byte(`"durable"`))
 	h.makeColdOnly(r1)
 
-	if err := h.eng.Migrate(h.ctx, statev2.MigrateState{
+	if err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K"}),
@@ -254,19 +254,19 @@ func TestDeleteTombstoneWaitsForWAL(t *testing.T) {
 		h.mustStep(r1, []byte(`"durable"`))
 		return
 	}
-	ie, err := h.eng.LookupIdempotency(h.ctx, r1, "K")
+	ie, err := testLookupIdem(h.ctx, h.eng, r1, "K")
 	if err != nil || ie == nil || !ie.IsTombstone || ie.RunID != r1.RunID {
 		t.Fatalf("key of deleted run = (%+v, %v), want a tombstone for %s", ie, err, r1.RunID)
 	}
 	r2 := h.newID()
-	st, err := h.eng.Create(h.ctx, statev2.CreateState{
+	st, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K"}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"again"}`)},
 	})
-	if !errors.Is(err, state.ErrIdentifierTombstone) || st.Metadata.ID.RunID != r1.RunID {
+	if !errors.Is(err, statestore.ErrTombstoned) || st.Metadata.ID.RunID != r1.RunID {
 		t.Fatalf("Create with the key of deleted run = (%s, %v), want ErrIdentifierTombstone for %s", st.Metadata.ID.RunID, err, r1.RunID)
 	}
 }
@@ -312,14 +312,14 @@ func TestDefragKeepsRunWithPendingTombstone(t *testing.T) {
 				if err := h.eng.FlushRun(r1.RunID); err != nil {
 					t.Fatalf("FlushRun: %v", err)
 				}
-				if _, err := h.eng.SaveStep(h.ctx, r1, "s2", []byte(`"delta"`)); err != nil {
+				if _, err := h.eng.SaveStep(h.ctx, r1, "s2", []byte(`"delta"`), 0); err != nil {
 					t.Fatalf("SaveStep: %v", err)
 				}
 			}
 			h.makeColdOnly(r1)
 
 			if tc.migrate {
-				if err := h.eng.Migrate(h.ctx, statev2.MigrateState{
+				if err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
 					Metadata: statev2.Metadata{
 						ID:     r1,
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
@@ -602,7 +602,7 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		if err := h.eng.FlushRun(deltas[i].RunID); err != nil {
 			t.Fatalf("FlushRun: %v", err)
 		}
-		if _, err := h.eng.SaveStep(h.ctx, deltas[i], "s2", []byte(`"delta"`)); err != nil {
+		if _, err := h.eng.SaveStep(h.ctx, deltas[i], "s2", []byte(`"delta"`), 0); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 		if ent, _ := h.eng.IndexLookup(deltas[i].RunID); ent.TierState != TierColdWithHotDelta {

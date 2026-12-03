@@ -324,7 +324,7 @@ func TestNewPrimaryKeepsPreBarrierTailUncommitted(t *testing.T) {
 	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
 
 	id := makeClusterRunID(5201)
-	_, err = p.eng.Create(ctx, makeClusterCreateState(id, "commit-rule-2"))
+	_, err = extCreate(ctx, p.eng, makeClusterCreateState(id, "commit-rule-2"))
 	require.NoError(t, err)
 
 	// b stops getting batches, so the next record reaches a but never commits.
@@ -336,7 +336,7 @@ func TestNewPrimaryKeepsPreBarrierTailUncommitted(t *testing.T) {
 		defer wg.Done()
 		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, _ = p.eng.SaveStep(wctx, id, "s1", []byte(`"unacked"`))
+		_, _ = p.eng.SaveStep(wctx, id, "s1", []byte(`"unacked"`), 0)
 	}()
 	waitUntil(t, 3*time.Second, "a holds the unacked record", func() bool {
 		_, dur, _, _ := a.eng.WALState()
@@ -409,9 +409,9 @@ func TestTransferRestoreStartsAtFencedCommit(t *testing.T) {
 	grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
 
 	id := makeClusterRunID(5301)
-	_, err = p.eng.Create(ctx, makeClusterCreateState(id, "commit-rule-1"))
+	_, err = extCreate(ctx, p.eng, makeClusterCreateState(id, "commit-rule-1"))
 	require.NoError(t, err)
-	_, err = p.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`))
+	_, err = p.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0)
 	require.NoError(t, err)
 
 	// CmdTransferPrimary is proposed after the fence.  the hook stages one

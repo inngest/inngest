@@ -1,20 +1,17 @@
 package engine
 
 import (
-	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/consts"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -50,75 +47,20 @@ const (
 	defaultAuxMaxEntries = 1 << 18 // 262,144
 	maxAuxEntries        = 1 << 28 // ~268M upper bound against int overflow
 
-	// Domain separation tags:
-	// - Input domain bytes distinguish every key namespace before hashing.
-	// - 2-bit output tags in digest[0] (bits 0..1) make the explicit (SHA-256),
-	//   implicit (xxhash), and deleted-run (xxhash) key domains mathematically
-	//   disjoint with 126 uniform hash bits.
-	auxDomainIdemExplicit  byte = 0x01
-	auxDomainIdemImplicit  byte = 0x02
-	auxDomainClaimExplicit byte = 0x03
-	auxDomainClaimImplicit byte = 0x04
+	// defaultKeyTTL is the default retention TTL for local TTL keys, deleted
+	// record markers, and leases when not configured explicitly.
+	defaultKeyTTL = 24 * time.Hour
+
+	// Domain separation tag for storage-internal deleted-record markers.
+	// Output tag 0x02 in digest[0] (bits 0..1) is disjoint from caller-derived
+	// explicit (0x00) and implicit (0x01) key domains.
 	domainDeletedRun       byte = 0x05
-
 	auxDigestTagMask       byte = 0xFC
-	auxDigestTagExplicit   byte = 0x00
-	auxDigestTagImplicit   byte = 0x01
 	auxDigestTagDeletedRun byte = 0x02
-
-	// Stack buffer size for zero-allocation key digesting:
-	// 1B domain + 16B accountID + up to 256B key string.
-	auxDigestStackBufSize = 1 + 16 + 256
 )
 
-// digestExplicitKey computes a deterministic, collision-free 128-bit digest for
-// an explicit key: SHA-256(domain || accountID[16] || keyBytes)[:16] with
-// 2-bit domain tag 0x00 in digest[0].
-// Zero heap allocations for keys up to 256 bytes.
-func digestExplicitKey(domain byte, accountID uuid.UUID, key string) [16]byte {
-	needed := 1 + 16 + len(key)
-	var sum [32]byte
-	if needed <= auxDigestStackBufSize {
-		var buf [auxDigestStackBufSize]byte
-		buf[0] = domain
-		copy(buf[1:17], accountID[:])
-		copy(buf[17:needed], key)
-		sum = sha256.Sum256(buf[:needed])
-	} else {
-		buf := make([]byte, needed)
-		buf[0] = domain
-		copy(buf[1:17], accountID[:])
-		copy(buf[17:], key)
-		sum = sha256.Sum256(buf)
-	}
-	var out [16]byte
-	copy(out[:], sum[:16])
-	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagExplicit
-	return out
-}
-
-// digestImplicitKey computes a deterministic, fast 128-bit digest for an
-// empty-key run namespace using 2-pass xxhash.Sum64 over
-// (domain || accountID[16] || fnID[16] || runID[16]) with 2-bit domain tag
-// 0x01 in digest[0]. Always zero heap allocations.
-func digestImplicitKey(domain byte, accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) [16]byte {
-	var buf [1 + 16 + 16 + 16]byte
-	buf[0] = domain
-	copy(buf[1:17], accountID[:])
-	copy(buf[17:33], fnID[:])
-	copy(buf[33:49], runID[:])
-	h1 := xxhash.Sum64(buf[:])
-	buf[0] = domain ^ 0x80
-	h2 := xxhash.Sum64(buf[:])
-	var out [16]byte
-	binary.LittleEndian.PutUint64(out[0:8], h1)
-	binary.LittleEndian.PutUint64(out[8:16], h2)
-	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagImplicit
-	return out
-}
-
-// digestDeletedRunKey computes a deterministic, fast 128-bit digest for a 24h
-// deleted-run tombstone marker using 2-pass xxhash.Sum64 over
+// digestDeletedRunKey computes a deterministic, fast 128-bit digest for a
+// deleted-record tombstone marker using 2-pass xxhash.Sum64 over
 // (domain || runID[16]) with 2-bit domain tag 0x02 in digest[0].
 // Always zero heap allocations.
 func digestDeletedRunKey(domain byte, runID ulid.ULID) [16]byte {
@@ -205,30 +147,12 @@ func auxStripeLayout(maxEntries int) (slotsPerStripe int, bucketsPerStripe int, 
 
 // --- Off-heap Idempotency Store ---
 
-// idemKey is a 128-bit domain-separated digest uniquely identifying an explicit
-// Config.Idempotency key (domain 0x01: accountID + key), an implicit empty-key
-// run tombstone entry (domain 0x02: accountID + fnID + runID), or a 24h
-// deleted-run tombstone marker (domain 0x05: runID). The namespaces are
-// strictly disjoint so keys can never collide across domains.
+// idemKey is an opaque 128-bit digest uniquely identifying a caller-derived
+// local TTL key or an internal deleted-record marker (domain 0x05: runID).
 type idemKey [16]byte
-
-func explicitIdemKey(accountID uuid.UUID, key string) idemKey {
-	return idemKey(digestExplicitKey(auxDomainIdemExplicit, accountID, key))
-}
-
-func implicitIdemKey(accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) idemKey {
-	return idemKey(digestImplicitKey(auxDomainIdemImplicit, accountID, fnID, runID))
-}
 
 func deletedRunIdemKey(runID ulid.ULID) idemKey {
 	return idemKey(digestDeletedRunKey(domainDeletedRun, runID))
-}
-
-func idemKeyForRun(accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID, key string) idemKey {
-	if key != "" {
-		return explicitIdemKey(accountID, key)
-	}
-	return implicitIdemKey(accountID, fnID, runID)
 }
 
 // idemEntry is a 64-byte (single cache line), pointer-free off-heap slot stored
@@ -270,12 +194,14 @@ var _ [0]byte = [unsafe.Sizeof(idemStripe{}) % 64]byte{}
 // idemStore is an off-heap mmap-backed fixed-slot hash table partitioned across
 // 1024 cache-line-padded lock stripes with zero Go heap pointers per entry.
 type idemStore struct {
-	closeMu      sync.Mutex
-	mmapRegion   []byte
-	stripes      [numAuxStripes]idemStripe
-	capacity     int
-	rejectedFull atomic.Uint64
-	closed       atomic.Bool
+	closeMu            sync.Mutex
+	mmapRegion         []byte
+	stripes            [numAuxStripes]idemStripe
+	capacity           int
+	keyTTLMS           int64
+	deletedRecordTTLMS int64
+	rejectedFull       atomic.Uint64
+	closed             atomic.Bool
 }
 
 // newIdemStore allocates an off-heap idemStore with defaultAuxMaxEntries capacity.
@@ -307,8 +233,10 @@ func newIdemStoreWithCap(maxEntries int) (*idemStore, error) {
 	allBuckets := unsafe.Slice((*uint32)(unsafe.Pointer(&region[slotsBytes])), totalBuckets)
 
 	s := &idemStore{
-		mmapRegion: region,
-		capacity:   totalSlots,
+		mmapRegion:         region,
+		capacity:           totalSlots,
+		keyTTLMS:           defaultKeyTTL.Milliseconds(),
+		deletedRecordTTLMS: defaultKeyTTL.Milliseconds(),
 	}
 	for i := 0; i < numAuxStripes; i++ {
 		sStart := i * slotsPerStripe
@@ -410,31 +338,11 @@ func (s *idemStore) stripeForKey(k idemKey) *idemStripe {
 	return &s.stripes[auxStripeIndex(k)]
 }
 
-// lockStripe locks the stripe owning an explicit idempotency key and returns
-// both the locked stripe and its key. Callers must unlock st.mu.
-func (s *idemStore) lockStripe(accountID uuid.UUID, key string) (*idemStripe, idemKey) {
-	ik := explicitIdemKey(accountID, key)
+// lockStripeKey locks the stripe owning opaque key ik. Callers must unlock st.mu.
+func (s *idemStore) lockStripeKey(ik idemKey) *idemStripe {
 	st := s.stripeForKey(ik)
 	st.mu.Lock()
-	return st, ik
-}
-
-// lockEmptyStripe locks the stripe owning the empty-key (Config.Idempotency == "")
-// 24h tombstone namespace for (accountID, fnID, runID). Callers must unlock st.mu.
-func (s *idemStore) lockEmptyStripe(accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) (*idemStripe, idemKey) {
-	ik := implicitIdemKey(accountID, fnID, runID)
-	st := s.stripeForKey(ik)
-	st.mu.Lock()
-	return st, ik
-}
-
-// lockStripeForRun locks the stripe for either the explicit key (when key != "")
-// or the implicit empty-key namespace (when key == ""). Callers must unlock st.mu.
-func (s *idemStore) lockStripeForRun(accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID, key string) (*idemStripe, idemKey) {
-	ik := idemKeyForRun(accountID, fnID, runID, key)
-	st := s.stripeForKey(ik)
-	st.mu.Lock()
-	return st, ik
+	return st
 }
 
 // lockedIdemStripes holds one or more idemStripe locks acquired in strictly
@@ -796,12 +704,15 @@ func (st *idemStripe) getActiveLocked(k idemKey, nowMS int64) *idemEntry {
 // it inserts by ascending expiresAtMS so FIFO expiry scans remain sorted. If
 // the stripe is full of unexpired entries, it sweeps all expired head entries
 // and fails closed with ErrIdemFull without evicting any unexpired entry.
-func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64) (*idemEntry, error) {
+func (st *idemStripe) tryPutWithTTLLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64, ttlMS int64) (*idemEntry, error) {
 	if len(st.slots) == 0 {
 		return nil, ErrArenaClosed
 	}
 	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
-	expiresAtMS := nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+	if ttlMS <= 0 {
+		ttlMS = defaultKeyTTL.Milliseconds()
+	}
+	expiresAtMS := nowMS + ttlMS
 	if existingSlot := st.findSlotLocked(k); existingSlot != NilSlot {
 		st.fifoUnlinkLocked(existingSlot)
 		ent := &st.slots[existingSlot]
@@ -833,6 +744,14 @@ func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool,
 	}
 	st.liveCount.Store(st.liveCount.Load() + 1)
 	return ent, nil
+}
+
+func (st *idemStripe) tryPutLocked(k idemKey, runID ulid.ULID, isTombstone bool, nowMS int64) (*idemEntry, error) {
+	ttlMS := defaultKeyTTL.Milliseconds()
+	if st.owner != nil && st.owner.keyTTLMS > 0 {
+		ttlMS = st.owner.keyTTLMS
+	}
+	return st.tryPutWithTTLLocked(k, runID, isTombstone, nowMS, ttlMS)
 }
 
 // putLocked sweeps up to auxMaxSweepPop expired entries in O(1), replaces any
@@ -868,21 +787,6 @@ func (st *idemStripe) tombstoneWithLSNLocked(k idemKey, runID ulid.ULID, nowMS i
 		return true, ent.expiresAtMS
 	}
 	return false, 0
-}
-
-// tombstoneLocked marks an active explicit-key entry as tombstoned while the
-// caller holds st.mu (enabling atomic idemStripe.mu -> sprig.mu Delete).
-func (s *idemStore) tombstoneLocked(st *idemStripe, accountID uuid.UUID, key string, runID ulid.ULID, nowMS int64) bool {
-	if key == "" {
-		return false
-	}
-	return st.tombstoneLocked(explicitIdemKey(accountID, key), runID, nowMS)
-}
-
-// tombstoneEmptyLocked marks an active empty-key entry as tombstoned while the
-// caller holds st.mu (enabling atomic idemStripe.mu -> sprig.mu Delete).
-func (s *idemStore) tombstoneEmptyLocked(st *idemStripe, accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID, nowMS int64) bool {
-	return st.tombstoneLocked(implicitIdemKey(accountID, fnID, runID), runID, nowMS)
 }
 
 // tombstoneKeyLocked marks an active entry for ik as tombstoned while the
@@ -956,7 +860,11 @@ func (s *idemStore) ensureTombstoneKeyWithExpAndLSNLocked(st *idemStripe, ik ide
 		st.freeSlotLocked(existingSlot)
 	}
 	if expiresAtMS <= 0 {
-		expiresAtMS = nowMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+		ttlMS := s.keyTTLMS
+		if ttlMS <= 0 {
+			ttlMS = defaultKeyTTL.Milliseconds()
+		}
+		expiresAtMS = nowMS + ttlMS
 	}
 	if nowMS >= expiresAtMS {
 		return 0, nil
@@ -1006,7 +914,11 @@ func (s *idemStore) recordDeletedRunWithLSN(runID ulid.ULID, nowMS int64, walLSN
 		}
 		return nil
 	}
-	ent, err := st.tryPutLocked(dk, runID, true, nowMS)
+	ttlMS := s.deletedRecordTTLMS
+	if ttlMS <= 0 {
+		ttlMS = s.keyTTLMS
+	}
+	ent, err := st.tryPutWithTTLLocked(dk, runID, true, nowMS, ttlMS)
 	if err != nil {
 		return err
 	}
@@ -1016,7 +928,7 @@ func (s *idemStore) recordDeletedRunWithLSN(runID ulid.ULID, nowMS int64, walLSN
 	return nil
 }
 
-// isRunDeleted reports in O(1) off-heap whether runID has an unexpired 24h
+// isRunDeleted reports in O(1) off-heap whether runID has an unexpired
 // deleted-run tombstone marker. Callers must NOT hold any idemStripe.mu when
 // calling isRunDeleted.
 func (s *idemStore) isRunDeleted(runID ulid.ULID, nowMS int64) bool {
@@ -1035,38 +947,35 @@ func (s *idemStore) isRunDeleted(runID ulid.ULID, nowMS int64) bool {
 	return ent != nil && ent.isTombstone && ent.runID == runID
 }
 
-func (s *idemStore) lookup(accountID uuid.UUID, key string, nowMS int64) *statev2.IdempotencyEntry {
-	ent, _ := s.lookupWithLSN(accountID, key, nowMS)
-	return ent
+func (s *idemStore) lookupKey(ik idemKey, nowMS int64) (ulid.ULID, bool, bool) {
+	runID, isTomb, _, _, found := s.lookupKeyWithLSN(ik, nowMS)
+	return runID, isTomb, found
 }
 
-func (s *idemStore) lookupWithLSN(accountID uuid.UUID, key string, nowMS int64) (*statev2.IdempotencyEntry, uint64) {
-	if key == "" || s.closed.Load() {
-		return nil, 0
+func (s *idemStore) lookupKeyWithLSN(ik idemKey, nowMS int64) (ulid.ULID, bool, int64, uint64, bool) {
+	if s.closed.Load() {
+		return ulid.ULID{}, false, 0, 0, false
 	}
-	st, ik := s.lockStripe(accountID, key)
+	st := s.lockStripeKey(ik)
 	defer st.mu.Unlock()
 	if s.closed.Load() || len(st.slots) == 0 {
-		return nil, 0
+		return ulid.ULID{}, false, 0, 0, false
 	}
 	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
 	ent := st.getActiveLocked(ik, nowMS)
 	if ent == nil {
-		return nil, 0
+		return ulid.ULID{}, false, 0, 0, false
 	}
-	return &statev2.IdempotencyEntry{
-		RunID:       ent.runID,
-		IsTombstone: ent.isTombstone,
-	}, ent.walLSN
+	return ent.runID, ent.isTombstone, ent.expiresAtMS, ent.walLSN, true
 }
 
-// seedClaim inserts a live explicit idempotency entry pointing to runID without
-// creating the run in RunIndex (used for phantom-claim recovery tests).
-func (s *idemStore) seedClaim(accountID uuid.UUID, key string, runID ulid.ULID, nowMS int64) {
-	if key == "" || s.closed.Load() {
+// seedClaimKey inserts a live entry pointing to runID without creating the
+// record in RunIndex (used for phantom-claim recovery tests).
+func (s *idemStore) seedClaimKey(ik idemKey, runID ulid.ULID, nowMS int64) {
+	if s.closed.Load() {
 		return
 	}
-	st, ik := s.lockStripe(accountID, key)
+	st := s.lockStripeKey(ik)
 	defer st.mu.Unlock()
 	if s.closed.Load() || len(st.slots) == 0 {
 		return
@@ -1280,29 +1189,10 @@ func (s *idemStore) advanceCheckpointedLSN(entries []walCheckpointIdem, newLSN u
 	}
 }
 
-// --- Off-heap Token-fenced FinalizationClaim Store ---
+// --- Off-heap Token-fenced Lease Store ---
 
-// claimKey is a 128-bit domain-separated digest matching Redis
-// Identifier.IdempotencyKey() scoping:
-//   - Explicit Config.Idempotency != "": domain 0x03 (accountID, key) — NO fnID.
-//   - Empty Config.Idempotency == "": domain 0x04 (accountID, fnID, runID) — disjoint
-//     from any explicit key even if explicit key equals RunID.String().
+// claimKey is an opaque 128-bit digest identifying a token-fenced lease.
 type claimKey [16]byte
-
-func explicitClaimKey(accountID uuid.UUID, key string) claimKey {
-	return claimKey(digestExplicitKey(auxDomainClaimExplicit, accountID, key))
-}
-
-func implicitClaimKey(accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) claimKey {
-	return claimKey(digestImplicitKey(auxDomainClaimImplicit, accountID, fnID, runID))
-}
-
-func claimKeyForMetadata(md statev2.Metadata) claimKey {
-	if md.Config.Idempotency != "" {
-		return explicitClaimKey(md.ID.Tenant.AccountID, md.Config.Idempotency)
-	}
-	return implicitClaimKey(md.ID.Tenant.AccountID, md.ID.FunctionID, md.ID.RunID)
-}
 
 // claimEntry is a 64-byte (single cache line), pointer-free off-heap slot
 // stored inside claimStore's contiguous anonymous mmap region.
@@ -1387,7 +1277,7 @@ func newClaimStoreWithCap(maxEntries int) (*claimStore, error) {
 	s := &claimStore{
 		mmapRegion: region,
 		capacity:   totalSlots,
-		claimTTLMS: consts.FunctionIdempotencyPeriod.Milliseconds(),
+		claimTTLMS: defaultKeyTTL.Milliseconds(),
 	}
 	for i := 0; i < numAuxStripes; i++ {
 		sStart := i * slotsPerStripe
@@ -1797,44 +1687,39 @@ func (st *claimStripe) putLocked(k claimKey, token uint64, expiresAtMS int64, no
 
 // tryClaim attempts to acquire a 24h token-fenced finalization claim for md.
 // Returns (Claimed()==false, nil) if another unexpired claim already holds the
-// key, (Claimed()==false, ErrClaimFull) if the stripe is full of unexpired
-// claims (fail closed; never evicts), or (Claimed()==false, ErrArenaClosed) if
-// the store has been closed.
-func (s *claimStore) tryClaim(md statev2.Metadata, nowMS int64) (statev2.FinalizationClaim, error) {
-	return s.tryClaimWithHooks(md, nowMS, nil, nil)
+// tryClaimKey acquires a token-fenced lease for ck, returning
+// (Lease{Acquired:true, Token, ExpiresAtMS}, nil) on success,
+// (Lease{Acquired:false}, nil) if an active unexpired lease already exists,
+// (Lease{}, ErrClaimFull) if the stripe is full of unexpired leases (fail
+// closed; never evicts), or (Lease{}, ErrArenaClosed) if closed.
+func (s *claimStore) tryClaimKey(ck claimKey, nowMS int64) (statestore.Lease, error) {
+	return s.tryClaimKeyWithHooks(ck, nowMS, nil)
 }
 
-// tryClaimWithHooks acquires a 24h token-fenced finalization claim, invoking
-// beforeCommit (if non-nil) before mutating the claim stripe (e.g., to persist
-// RecClaimFinalization to the WAL and return its LSN) and beforeRelease (if
-// non-nil) before deleting the claim on Release (e.g., to persist
-// RecReleaseFinalization).
-func (s *claimStore) tryClaimWithHooks(
-	md statev2.Metadata,
+func (s *claimStore) tryClaimKeyWithHooks(
+	ck claimKey,
 	nowMS int64,
 	beforeCommit func(ck claimKey, token uint64, expiresAtMS int64) (uint64, error),
-	beforeRelease func(ck claimKey, token uint64) error,
-) (statev2.FinalizationClaim, error) {
+) (statestore.Lease, error) {
 	if s.closed.Load() {
-		return statev2.FinalizationClaim{}, ErrArenaClosed
+		return statestore.Lease{}, ErrArenaClosed
 	}
-	ck := claimKeyForMetadata(md)
 	st := s.stripeFor(ck)
 	st.mu.Lock()
 	if s.closed.Load() || len(st.slots) == 0 {
 		st.mu.Unlock()
-		return statev2.FinalizationClaim{}, ErrArenaClosed
+		return statestore.Lease{}, ErrArenaClosed
 	}
 	st.sweepExpiredLocked(nowMS, auxMaxSweepPop)
 	ttlMS := s.claimTTLMS
 	if ttlMS <= 0 {
-		ttlMS = consts.FunctionIdempotencyPeriod.Milliseconds()
+		ttlMS = defaultKeyTTL.Milliseconds()
 	}
 	expiresAtMS := nowMS + ttlMS
 	if existingSlot := st.findSlotLocked(ck); existingSlot != NilSlot {
 		if !st.slots[existingSlot].released && nowMS < st.slots[existingSlot].expiresAtMS {
 			st.mu.Unlock()
-			return statev2.NewFinalizationClaim(false, nil), nil
+			return statestore.Lease{Acquired: false}, nil
 		}
 		token := s.nextToken.Add(1)
 		var walLSN uint64
@@ -1843,7 +1728,7 @@ func (s *claimStore) tryClaimWithHooks(
 			walLSN, err = beforeCommit(ck, token, expiresAtMS)
 			if err != nil {
 				st.mu.Unlock()
-				return statev2.FinalizationClaim{}, err
+				return statestore.Lease{}, err
 			}
 		}
 		st.fifoUnlinkLocked(existingSlot)
@@ -1860,7 +1745,7 @@ func (s *claimStore) tryClaimWithHooks(
 		ent.everSpilled = false
 		st.fifoLinkTailLocked(existingSlot)
 		st.mu.Unlock()
-		return s.newClaimHandleWithHook(st, ck, token, beforeRelease), nil
+		return statestore.Lease{Token: token, Acquired: true, ExpiresAtMS: expiresAtMS}, nil
 	}
 	// Pre-check slot availability BEFORE calling beforeCommit so ErrClaimFull
 	// never appends a phantom WAL record.
@@ -1871,7 +1756,7 @@ func (s *claimStore) tryClaimWithHooks(
 				st.owner.rejectedFull.Add(1)
 			}
 			st.mu.Unlock()
-			return statev2.FinalizationClaim{}, ErrClaimFull
+			return statestore.Lease{}, ErrClaimFull
 		}
 	}
 	token := s.nextToken.Add(1)
@@ -1881,17 +1766,34 @@ func (s *claimStore) tryClaimWithHooks(
 		walLSN, err = beforeCommit(ck, token, expiresAtMS)
 		if err != nil {
 			st.mu.Unlock()
-			return statev2.FinalizationClaim{}, err
+			return statestore.Lease{}, err
 		}
 	}
 	ent, err := st.tryPutLocked(ck, token, expiresAtMS, nowMS)
 	if err != nil {
 		st.mu.Unlock()
-		return statev2.FinalizationClaim{}, err
+		return statestore.Lease{}, err
 	}
 	ent.walLSN = walLSN
 	st.mu.Unlock()
-	return s.newClaimHandleWithHook(st, ck, token, beforeRelease), nil
+	return statestore.Lease{Token: token, Acquired: true, ExpiresAtMS: expiresAtMS}, nil
+}
+
+// releaseKey releases an active hot lease if its token matches.
+func (s *claimStore) releaseKey(ck claimKey, token uint64) error {
+	if s.closed.Load() {
+		return nil
+	}
+	st := s.stripeFor(ck)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if s.closed.Load() || len(st.slots) == 0 {
+		return nil
+	}
+	if slot := st.findSlotLocked(ck); slot != NilSlot && st.slots[slot].token == token {
+		st.freeSlotLocked(slot)
+	}
+	return nil
 }
 
 // hasDifferentLiveToken reports whether ck currently holds an active
@@ -2114,41 +2016,4 @@ func (s *claimStore) replayRelease(ck claimKey, token uint64, pending bool) {
 		}
 		st.freeSlotLocked(slot)
 	}
-}
-
-// claim is a backwards-compatible wrapper around tryClaim that fails closed
-// (Claimed()==false) on ErrClaimFull or ErrArenaClosed. Callers that propagate
-// errors (such as Engine.ClaimFinalization) should call tryClaim.
-func (s *claimStore) claim(md statev2.Metadata, nowMS int64) statev2.FinalizationClaim {
-	c, err := s.tryClaim(md, nowMS)
-	if err != nil {
-		return statev2.NewFinalizationClaim(false, nil)
-	}
-	return c
-}
-
-func (s *claimStore) newClaimHandleWithHook(
-	st *claimStripe,
-	ck claimKey,
-	token uint64,
-	beforeRelease func(ck claimKey, token uint64) error,
-) statev2.FinalizationClaim {
-	release := func(_ context.Context) error {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		if s.closed.Load() || len(st.slots) == 0 {
-			return nil
-		}
-		// Token-fenced compare-and-delete: a late Release never clobbers a newer claim.
-		if slot := st.findSlotLocked(ck); slot != NilSlot && st.slots[slot].token == token {
-			if beforeRelease != nil {
-				if err := beforeRelease(ck, token); err != nil {
-					return err
-				}
-			}
-			st.freeSlotLocked(slot)
-		}
-		return nil
-	}
-	return statev2.NewFinalizationClaim(true, release)
 }

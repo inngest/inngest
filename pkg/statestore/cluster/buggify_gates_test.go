@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -180,7 +180,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			require.NoError(t, runOp(func() error {
 				opCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
-				_, err := gc.client.Create(opCtx, gateCreateState(regID, regKey, 64))
+				_, err := extCreate(opCtx, gc.client, gateCreateState(regID, regKey, 64))
 				return err
 			}))
 			ackedRuns = append(ackedRuns, ackedRun{
@@ -195,7 +195,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				key := fmt.Sprintf("buggify-%d-%s-%d", seed, prefix, s)
 				opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
-				st, err := gc.client.Create(opCtx, gateCreateState(id, key, 96))
+				st, err := extCreate(opCtx, gc.client, gateCreateState(id, key, 96))
 				if err != nil {
 					return err
 				}
@@ -218,7 +218,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				payload := fmt.Sprintf(`{"v":%d}`, ver)
 				opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
-				_, err := gc.client.SaveStep(opCtx, regID, stepKey, []byte(payload))
+				_, err := gc.client.SaveStep(opCtx, regID, stepKey, []byte(payload), 0)
 				if err != nil {
 					return err
 				}
@@ -375,7 +375,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			go func() {
 				wCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
 				defer cancel()
-				_, wErr := gc.nodes[oldPrim].Engine(runSID).Create(wCtx, gateCreateState(uncommID, fmt.Sprintf("buggify-%d-uncomm", seed), 64))
+				_, wErr := extCreate(wCtx, gc.nodes[oldPrim].Engine(runSID), gateCreateState(uncommID, fmt.Sprintf("buggify-%d-uncomm", seed), 64))
 				uncommDone <- wErr
 			}()
 			for range 12 {
@@ -424,7 +424,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				go func() {
 					wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 					defer cancel()
-					_, err := gc.nodes[node].Engine(runSID).Create(wCtx, gateCreateState(id, key, 64))
+					_, err := extCreate(wCtx, gc.nodes[node].Engine(runSID), gateCreateState(id, key, 64))
 					done <- err
 				}()
 				record := func() {
@@ -719,11 +719,11 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 					opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 					defer cancel()
 					var err error
-					gotSt, err = gc.client.Create(opCtx, gateCreateState(dupID, ar.idemKey, 64))
+					gotSt, err = extCreate(opCtx, gc.client, gateCreateState(dupID, ar.idemKey, 64))
 					return err
 				})
-				if !errors.Is(gotErr, state.ErrIdentifierExists) {
-					t.Fatalf("seed %d: duplicate key %q returned err=%v, want ErrIdentifierExists", seed, ar.idemKey, gotErr)
+				if !errors.Is(gotErr, statestore.ErrAlreadyExists) {
+					t.Fatalf("seed %d: duplicate key %q returned err=%v, want ErrAlreadyExists", seed, ar.idemKey, gotErr)
 				}
 				require.Equal(t, ar.id.RunID, gotSt.Metadata.ID.RunID)
 			}

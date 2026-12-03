@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -3983,7 +3984,7 @@ func (r *Replica) spawnRecentTombstoneReemit() {
 			if r.stopCtx.Err() != nil || r.Mode() != ModePrimary {
 				return
 			}
-			if info.IdemKey == "" && len(info.PrevIdemKeys) == 0 {
+			if info.GlobalKey.Key == "" && len(info.PrevGlobalKeys) == 0 {
 				continue
 			}
 			if r.cfg.OnReemitIdemTombstone != nil {
@@ -3992,21 +3993,22 @@ func (r *Replica) spawnRecentTombstoneReemit() {
 				cancel()
 				continue
 			}
-			keys := make([]string, 0, 1+len(info.PrevIdemKeys))
-			if info.IdemKey != "" {
-				keys = append(keys, info.IdemKey)
+			keys := make([]statestore.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
+			if info.GlobalKey.Key != "" {
+				keys = append(keys, info.GlobalKey)
 			}
-			keys = append(keys, info.PrevIdemKeys...)
+			keys = append(keys, info.PrevGlobalKeys...)
 			for _, k := range keys {
 				if r.stopCtx.Err() != nil || r.Mode() != ModePrimary {
 					return
 				}
-				if k == "" {
+				if k.Key == "" {
 					continue
 				}
 				itemCtx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
 				item := info
-				item.IdemKey = k
+				item.GlobalKey = k
+				item.PrevGlobalKeys = nil
 				r.sendIdemTombstoneRPC(itemCtx, item)
 				cancel()
 			}
@@ -4015,23 +4017,22 @@ func (r *Replica) spawnRecentTombstoneReemit() {
 }
 
 func (r *Replica) sendIdemTombstoneRPC(ctx context.Context, info engine.DeletedTombstoneInfo) {
-	if r.cfg.Transport == nil {
+	if r.cfg.Transport == nil || info.GlobalKey.Key == "" {
 		return
 	}
 	ps := r.primarySnap.Load()
 	if ps == nil || ps.table == nil {
 		return
 	}
-	acctStr := info.AccountID.String()
-	idemRow, ok := ps.table.RouteIdem(acctStr, info.IdemKey)
+	idemRow, ok := ps.table.RouteIdem(info.GlobalKey.Namespace, info.GlobalKey.Key)
 	if !ok || idemRow.Primary == "" {
 		return
 	}
 	addr := r.resolveNodeAddr(idemRow.Primary)
 	payload := EncodeIdemTombstoneReq(IdemTombstoneReqMsg{
 		ShardID:       idemRow.ShardID,
-		AccountID:     acctStr,
-		IdemKey:       info.IdemKey,
+		AccountID:     info.GlobalKey.Namespace,
+		IdemKey:       info.GlobalKey.Key,
 		RunID:         info.RunID,
 		OrigExpiresMS: info.ExpiresAtMS,
 	})

@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -89,9 +89,9 @@ type oracleEngineHarness struct {
 	rng      *sim.Rand
 	faultRNG *sim.Rand
 	clk      *sim.SimClock
-	pclk *processClock
-	eng  *Engine
-	term uint64
+	pclk     *processClock
+	eng      *Engine
+	term     uint64
 
 	walFS  *sim.SimFS
 	coldFS *sim.SimFS
@@ -137,12 +137,12 @@ func newOracleEngineHarness(t *testing.T, seed uint64) *oracleEngineHarness {
 		rng:      rng,
 		faultRNG: rng.Derive("faults"),
 		clk:      sim.NewSimClock(time.Unix(1_760_900_000, 0)),
-		walFS:   sim.NewSimFS(rng.Derive("wal")),
-		coldFS:  sim.NewSimFS(rng.Derive("cold")),
-		auxFS:   sim.NewSimFS(rng.Derive("aux")),
-		plan:    &faultPlan{},
-		term:    1,
-		pCommit: 30 + rng.IntN(60),
+		walFS:    sim.NewSimFS(rng.Derive("wal")),
+		coldFS:   sim.NewSimFS(rng.Derive("cold")),
+		auxFS:    sim.NewSimFS(rng.Derive("aux")),
+		plan:     &faultPlan{},
+		term:     1,
+		pCommit:  30 + rng.IntN(60),
 		spillAge: []time.Duration{
 			time.Millisecond,
 			time.Hour,
@@ -428,7 +428,7 @@ func (h *oracleEngineHarness) opCreate() {
 	}
 	statev2.InitConfig(&cfg)
 	h.beginOp()
-	_, err := h.eng.Create(h.ctx, statev2.CreateState{
+	_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: cfg,
@@ -437,7 +437,7 @@ func (h *oracleEngineHarness) opCreate() {
 	})
 	desc := fmt.Sprintf("Create(%s,%q)", h.runName(id.RunID), key)
 	h.note("%s = %v", desc, err)
-	if !allowedErr(err, state.ErrIdentifierExists, state.ErrIdentifierTombstone) {
+	if !allowedErr(err, statestore.ErrAlreadyExists, statestore.ErrTombstoned) {
 		h.fail("%s: unexpected error %v", desc, err)
 	}
 	runID := id.RunID
@@ -461,7 +461,7 @@ func (h *oracleEngineHarness) opCreate() {
 	if wrote && takenTail {
 		h.fail("%s: Create wrote a record for a key that the WAL tail maps to %+v", desc, tailState.idem[key])
 	}
-	refused := errors.Is(err, state.ErrIdentifierExists) || errors.Is(err, state.ErrIdentifierTombstone)
+	refused := errors.Is(err, statestore.ErrAlreadyExists) || errors.Is(err, statestore.ErrTombstoned)
 	if refused && !h.anyPrefix(committed, h.tail, func(s *oracleState) bool {
 		_, ok := s.idem[key]
 		return ok
@@ -480,10 +480,10 @@ func (h *oracleEngineHarness) opSaveStep() {
 	sid := fmt.Sprintf("s%d", h.stepSeq)
 	data := h.stepData()
 	h.beginOp()
-	_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(data))
+	_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(data), 0)
 	desc := fmt.Sprintf("SaveStep(%s,%s,%dB)", h.runName(id.RunID), sid, len(data))
 	h.note("%s = %v", desc, err)
-	if !allowedErr(err, statev2.ErrRunNotFound) {
+	if !allowedErr(err, statestore.ErrNotFound) {
 		h.fail("%s: unexpected error %v", desc, err)
 	}
 	runID := id.RunID
@@ -588,7 +588,7 @@ func (h *oracleEngineHarness) opMigrate() {
 	}
 	statev2.InitConfig(&cfg)
 	h.beginOp()
-	err := h.eng.Migrate(h.ctx, statev2.MigrateState{
+	err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: cfg,
@@ -626,7 +626,7 @@ func (h *oracleEngineHarness) opClaim() {
 	committed := h.eng.CommittedLSN()
 	md := statev2.Metadata{ID: id}
 	h.beginOp()
-	claim, _, err := h.eng.ClaimFinalizationWithToken(h.ctx, md)
+	claim, _, err := testAcquireClaim(h.ctx, h.eng, md)
 	desc := fmt.Sprintf("Claim(%s)", h.runName(id.RunID))
 	if !allowedErr(err) {
 		h.note("%s = %v", desc, err)
@@ -696,7 +696,7 @@ func (h *oracleEngineHarness) opRelease() {
 		return
 	}
 	h.beginOp()
-	err := h.eng.ReleaseFinalizationByID(h.ctx, statev2.Metadata{ID: id}, token)
+	err := testReleaseClaim(h.ctx, h.eng, statev2.Metadata{ID: id}, token)
 	desc := fmt.Sprintf("Release(%s,%d)", h.runName(id.RunID), token)
 	h.note("%s = %v", desc, err)
 	if !allowedErr(err) {
@@ -767,7 +767,7 @@ func (h *oracleEngineHarness) opReleaseDuringSpill() {
 
 	token := cand.Token
 	h.beginOp()
-	relErr := e.ReleaseFinalizationByID(h.ctx, md, token)
+	relErr := testReleaseClaim(h.ctx, e, md, token)
 
 	e.lifecycleMu.RLock(0)
 	e.auxSpillMu.Lock()
@@ -843,7 +843,7 @@ func (h *oracleEngineHarness) background() {
 		}
 		name = fmt.Sprintf("FlushRun(%s)", h.runName(id.RunID))
 		err = e.FlushRun(id.RunID)
-		if errors.Is(err, errOracleWouldBlock) || statev2.IsRunNotFound(err) {
+		if errors.Is(err, errOracleWouldBlock) || errors.Is(err, statestore.ErrNotFound) {
 			err = nil
 		}
 	case roll < 30:
@@ -1258,7 +1258,7 @@ func (h *oracleEngineHarness) compare(e *Engine, lsn uint64, where string) {
 		},
 	}
 	for _, k := range h.keys {
-		ent, err := e.LookupIdempotency(ctx, probe, k)
+		ent, err := testLookupIdem(ctx, e, probe, k)
 		w, wantOK := want.idem[k]
 		switch {
 		case err != nil:

@@ -49,7 +49,7 @@ func hotClaimEntry(t *testing.T, eng *Engine, md statev2.Metadata) (claimEntry, 
 // the claim.
 func requireClaimHeld(t *testing.T, eng *Engine, md statev2.Metadata, when string) {
 	t.Helper()
-	other, err := eng.ClaimFinalization(context.Background(), md)
+	other, err := testClaim(context.Background(), eng, md)
 	if err != nil {
 		t.Fatalf("ClaimFinalization %s: %v", when, err)
 	}
@@ -70,7 +70,7 @@ func TestClaimReleaseReplayOfRenewRecord(t *testing.T) {
 			ctx := context.Background()
 			m := newFencedMarkerTestEngine(t, 9700)
 			md := statev2.Metadata{ID: makeFenceTestRunID(9701)}
-			claim, err := m.eng.ClaimFinalization(ctx, md)
+			claim, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim.Claimed() {
 				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 			}
@@ -132,7 +132,7 @@ func releaseWaiting(m *markerTestEngine, md statev2.Metadata, token uint64) (fin
 	m.commit.Store(false)
 	relErr := make(chan error, 1)
 	go func() {
-		relErr <- m.eng.ReleaseFinalizationByID(context.Background(), md, token)
+		relErr <- testReleaseClaim(context.Background(), m.eng, md, token)
 	}()
 	<-staged
 	return func() error {
@@ -199,7 +199,7 @@ func TestClaimReleaseDuringSpillWaitsForCommit(t *testing.T) {
 		ctx := context.Background()
 		m := newFencedMarkerTestEngine(t, 9720)
 		md := statev2.Metadata{ID: makeFenceTestRunID(9721)}
-		claim, err := m.eng.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -227,16 +227,16 @@ func TestClaimReleaseDuringSpillWaitsForCommit(t *testing.T) {
 		ctx := context.Background()
 		m := newFencedMarkerTestEngine(t, 9730)
 		md := statev2.Metadata{ID: makeFenceTestRunID(9731)}
-		first, err := m.eng.ClaimFinalization(ctx, md)
+		first, err := testClaim(ctx, m.eng, md)
 		if err != nil || !first.Claimed() {
 			t.Fatalf("ClaimFinalization: claimed=%v err=%v", first.Claimed(), err)
 		}
 		firstToken := m.claimToken(t, md)
 		firstCand := markSpilling(t, m.eng, md)
-		if err := m.eng.ReleaseFinalizationByID(ctx, md, firstToken); err != nil {
+		if err := testReleaseClaim(ctx, m.eng, md, firstToken); err != nil {
 			t.Fatalf("ReleaseFinalizationByID: %v", err)
 		}
-		claim, err := m.eng.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("second ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -266,7 +266,7 @@ func TestClaimReleaseDuringSpillWaitsForCommit(t *testing.T) {
 		ctx := context.Background()
 		m := newFencedMarkerTestEngine(t, 9740)
 		md := statev2.Metadata{ID: makeFenceTestRunID(9741)}
-		claim, err := m.eng.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -279,7 +279,7 @@ func TestClaimReleaseDuringSpillWaitsForCommit(t *testing.T) {
 		m.commit.Store(false)
 		relErr := make(chan error, 1)
 		go func() {
-			relErr <- m.eng.ReleaseFinalizationByID(ctx, md, token)
+			relErr <- testReleaseClaim(ctx, m.eng, md, token)
 		}()
 		<-staged
 		if _, _, _, err := m.eng.Fence(); err != nil {
@@ -320,14 +320,14 @@ func TestClaimReleaseBoundedRebuildKeepsTailUncommitted(t *testing.T) {
 		{
 			name: "release of a hot claim",
 			op: func(ctx context.Context, m *markerTestEngine, md statev2.Metadata, token uint64) error {
-				return m.eng.ReleaseFinalizationByID(ctx, md, token)
+				return testReleaseClaim(ctx, m.eng, md, token)
 			},
 		},
 		{
 			name:  "release of a spilled claim",
 			spill: true,
 			op: func(ctx context.Context, m *markerTestEngine, md statev2.Metadata, token uint64) error {
-				return m.eng.ReleaseFinalizationByID(ctx, md, token)
+				return testReleaseClaim(ctx, m.eng, md, token)
 			},
 		},
 		{
@@ -343,7 +343,7 @@ func TestClaimReleaseBoundedRebuildKeepsTailUncommitted(t *testing.T) {
 			seed := uint64(9750 + 10*i)
 			m := newFencedMarkerTestEngine(t, seed)
 			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-			claim, err := m.eng.ClaimFinalization(ctx, md)
+			claim, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim.Claimed() {
 				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 			}
@@ -423,7 +423,7 @@ func TestClaimReleaseRestartReplaysUncommittedRelease(t *testing.T) {
 			seed := uint64(9800 + 10*i)
 			m := newFencedMarkerTestEngine(t, seed)
 			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-			claim, err := m.eng.ClaimFinalization(ctx, md)
+			claim, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim.Claimed() {
 				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 			}
@@ -438,7 +438,7 @@ func TestClaimReleaseRestartReplaysUncommittedRelease(t *testing.T) {
 			term, committed, _, hash := m.eng.WALState()
 
 			m.commit.Store(false)
-			requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, token))
+			requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, md, token))
 			_, relLSN, _, _ := m.eng.WALState()
 			m.restart(t)
 			if got := m.eng.CommittedLSN(); got != committed {
@@ -450,7 +450,7 @@ func TestClaimReleaseRestartReplaysUncommittedRelease(t *testing.T) {
 			if tc.commit {
 				m.commit.Store(true)
 				m.eng.SetCommittedLSN(relLSN)
-				again, err := m.eng.ClaimFinalization(ctx, md)
+				again, err := testClaim(ctx, m.eng, md)
 				if err != nil || !again.Claimed() {
 					t.Fatalf("ClaimFinalization after the release committed: claimed=%v err=%v", again.Claimed(), err)
 				}
@@ -485,7 +485,7 @@ func TestClaimReleaseCommittedReleasePinsRecordUntilApplied(t *testing.T) {
 	ctx := context.Background()
 	m := newFencedMarkerTestEngine(t, 9860)
 	md := statev2.Metadata{ID: makeFenceTestRunID(9861)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -504,7 +504,7 @@ func TestClaimReleaseCommittedReleasePinsRecordUntilApplied(t *testing.T) {
 		}
 		return nil
 	}))
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, token); err != nil {
 		t.Fatalf("ReleaseFinalizationByID: %v", err)
 	}
 	if relLSN == 0 || cpLSN > relLSN {
@@ -513,7 +513,7 @@ func TestClaimReleaseCommittedReleasePinsRecordUntilApplied(t *testing.T) {
 	if got := m.eng.CheckpointLSN(); got <= relLSN {
 		t.Fatalf("CheckpointLSN = %d after the release applied its record, want > %d", got, relLSN)
 	}
-	again, err := m.eng.ClaimFinalization(ctx, md)
+	again, err := testClaim(ctx, m.eng, md)
 	if err != nil || !again.Claimed() {
 		t.Fatalf("ClaimFinalization after the release: claimed=%v err=%v", again.Claimed(), err)
 	}
@@ -565,10 +565,10 @@ func TestClaimReleaseFailedWaitKeepsClaim(t *testing.T) {
 			setup: func(t *testing.T, m *markerTestEngine, md statev2.Metadata, seed uint64) (uint64, func()) {
 				ctx := context.Background()
 				firstCand := markSpilling(t, m.eng, md)
-				if err := m.eng.ReleaseFinalizationByID(ctx, md, firstCand.Token); err != nil {
+				if err := testReleaseClaim(ctx, m.eng, md, firstCand.Token); err != nil {
 					t.Fatalf("ReleaseFinalizationByID: %v", err)
 				}
-				claim, err := m.eng.ClaimFinalization(ctx, md)
+				claim, err := testClaim(ctx, m.eng, md)
 				if err != nil || !claim.Claimed() {
 					t.Fatalf("second ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 				}
@@ -599,7 +599,7 @@ func TestClaimReleaseFailedWaitKeepsClaim(t *testing.T) {
 		ctx := context.Background()
 		m := newFencedMarkerTestEngine(t, seed)
 		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-		claim, err := m.eng.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -621,7 +621,7 @@ func TestClaimReleaseFailedWaitKeepsClaim(t *testing.T) {
 				term, committed, _, hash := m.eng.WALState()
 
 				m.commit.Store(false)
-				requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, f.md, f.token))
+				requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, f.md, f.token))
 				_, relLSN, _, _ := m.eng.WALState()
 				requireClaimHeld(t, m.eng, f.md, "after a release with a failed wait")
 				f.finish()
@@ -648,7 +648,7 @@ func TestClaimReleaseFailedWaitKeepsClaim(t *testing.T) {
 					t.Fatalf("CheckpointLSN = %d after the release record %d committed and before the release applied it, want <= %d", cp, relLSN, relLSN)
 				}
 				m.commit.Store(true)
-				other, err := m.eng.ClaimFinalization(ctx, f.md)
+				other, err := testClaim(ctx, m.eng, f.md)
 				if err != nil || !other.Claimed() {
 					t.Fatalf("ClaimFinalization after the release record committed: claimed=%v err=%v", other.Claimed(), err)
 				}
@@ -668,7 +668,7 @@ func TestClaimReleaseFailedWaitKeepsClaim(t *testing.T) {
 		term, committed, _, hash := m.eng.WALState()
 
 		m.commit.Store(false)
-		requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, f.md, f.token))
+		requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, f.md, f.token))
 		_, relLSN, _, _ := m.eng.WALState()
 		m.rollBackTo(t, term, committed, hash)
 		m.fillCommittedWALAgain(t, ctx, 9992)
@@ -688,7 +688,7 @@ func TestClaimReleaseFailedWaitThenReclaimKeepsClaim(t *testing.T) {
 	seed := uint64(13100)
 	m := newFencedMarkerTestEngine(t, seed)
 	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -697,7 +697,7 @@ func TestClaimReleaseFailedWaitThenReclaimKeepsClaim(t *testing.T) {
 	term, committed, _, hash := m.eng.WALState()
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, token))
+	requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, md, token))
 	if got := m.eng.CommittedLSN(); got != committed {
 		t.Fatalf("CommittedLSN = %d, want %d", got, committed)
 	}
@@ -717,7 +717,7 @@ func TestClaimReleaseFailedWaitThenSnapshotKeepsClaim(t *testing.T) {
 	seed := uint64(13150)
 	m := newFencedMarkerTestEngine(t, seed)
 	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -726,7 +726,7 @@ func TestClaimReleaseFailedWaitThenSnapshotKeepsClaim(t *testing.T) {
 	_, committed, _, _ := m.eng.WALState()
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, token))
+	requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, md, token))
 	if got := m.eng.CommittedLSN(); got != committed {
 		t.Fatalf("CommittedLSN = %d, want %d", got, committed)
 	}
@@ -752,7 +752,7 @@ func TestClaimReleaseReplayUncommittedReclaimPreservesCommittedClaim(t *testing.
 			m := newFencedMarkerTestEngine(t, seed)
 			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
 
-			claim1, err := m.eng.ClaimFinalization(ctx, md)
+			claim1, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim1.Claimed() {
 				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim1.Claimed(), err)
 			}
@@ -765,7 +765,7 @@ func TestClaimReleaseReplayUncommittedReclaimPreservesCommittedClaim(t *testing.
 			// Stage an uncommitted Release(tok1) and a subsequent uncommitted
 			// Claim(tok2) on the same key above the persisted commit point.
 			m.commit.Store(false)
-			requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, tok1))
+			requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, md, tok1))
 			_, relLSN, _, _ := m.eng.WALState()
 
 			tok2 := tok1 + 10
@@ -823,10 +823,10 @@ func TestClaimReleaseReplayUncommittedReclaimPreservesCommittedClaim(t *testing.
 				t.Fatalf("hot claim after commit = ok=%v token=%d walLSN=%d releasePending=%v released=%v, want token=%d walLSN=%d",
 					ok, got2.token, got2.walLSN, got2.releasePending, got2.released, tok2, reclaimLSN)
 			}
-			if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+			if err := testReleaseClaim(ctx, m.eng, md, tok2); err != nil {
 				t.Fatalf("ReleaseFinalizationByID(tok2): %v", err)
 			}
-			claim3, err := m.eng.ClaimFinalization(ctx, md)
+			claim3, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim3.Claimed() {
 				t.Fatalf("ClaimFinalization after releasing tok2: claimed=%v err=%v", claim3.Claimed(), err)
 			}
@@ -857,7 +857,7 @@ func TestClaimReleaseSnapshotWaitsForCommittedRelease(t *testing.T) {
 	ctx := context.Background()
 	m := newFencedMarkerTestEngine(t, 9600)
 	md := statev2.Metadata{ID: makeFenceTestRunID(9601)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -885,7 +885,7 @@ func TestClaimReleaseSnapshotWaitsForCommittedRelease(t *testing.T) {
 		}
 		return nil
 	}))
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, token); err != nil {
 		t.Fatalf("ReleaseFinalizationByID: %v", err)
 	}
 	if !sealedEarly {
@@ -903,7 +903,7 @@ func TestClaimReleaseSpillKeepsReleasePendingClaimHot(t *testing.T) {
 	ctx := context.Background()
 	m := newFencedMarkerTestEngine(t, 9620)
 	md := statev2.Metadata{ID: makeFenceTestRunID(9621)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -925,7 +925,7 @@ func TestClaimReleaseSpillKeepsReleasePendingClaimHot(t *testing.T) {
 
 	m.commit.Store(true)
 	m.eng.SetCommittedLSN(relLSN)
-	other, err := m.eng.ClaimFinalization(ctx, md)
+	other, err := testClaim(ctx, m.eng, md)
 	if err != nil || !other.Claimed() {
 		t.Fatalf("ClaimFinalization after the release committed: claimed=%v err=%v", other.Claimed(), err)
 	}
@@ -985,7 +985,7 @@ func TestClaimReleaseAuxErrorAfterCommitParksRelease(t *testing.T) {
 			seed := uint64(9640 + 10*i)
 			m := newFencedMarkerTestEngine(t, seed)
 			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-			claim, err := m.eng.ClaimFinalization(ctx, md)
+			claim, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim.Claimed() {
 				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 			}
@@ -996,7 +996,7 @@ func TestClaimReleaseAuxErrorAfterCommitParksRelease(t *testing.T) {
 				m.auxFS.InjectWriteError(errInjected, 1)
 			}
 
-			if err := m.eng.ReleaseFinalizationByID(ctx, md, token); !errors.Is(err, errInjected) {
+			if err := testReleaseClaim(ctx, m.eng, md, token); !errors.Is(err, errInjected) {
 				t.Fatalf("ReleaseFinalizationByID = %v, want the aux write error", err)
 			}
 			_, relLSN, _, _ := m.eng.WALState()
@@ -1007,7 +1007,7 @@ func TestClaimReleaseAuxErrorAfterCommitParksRelease(t *testing.T) {
 				t.Fatalf("release record %d after the aux write error: parked=%v pins=%d, want parked with 1 pin", relLSN, parked, pins)
 			}
 
-			other, err := m.eng.ClaimFinalization(ctx, md)
+			other, err := testClaim(ctx, m.eng, md)
 			if err != nil || !other.Claimed() {
 				t.Fatalf("ClaimFinalization after the aux write error: claimed=%v err=%v", other.Claimed(), err)
 			}
@@ -1027,7 +1027,7 @@ func TestClaimReleaseSnapshotSeesReleaseCommittedBeforeItsPin(t *testing.T) {
 	ctx := context.Background()
 	m := newFencedMarkerTestEngine(t, 9680)
 	md := statev2.Metadata{ID: makeFenceTestRunID(9681)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -1083,7 +1083,7 @@ func TestClaimReleaseSnapshotWakesOnParkedClaimCommit(t *testing.T) {
 	ctx := context.Background()
 	m := newFencedMarkerTestEngine(t, 9720)
 	md := statev2.Metadata{ID: makeFenceTestRunID(9721)}
-	claim, err := m.eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, m.eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -1091,7 +1091,7 @@ func TestClaimReleaseSnapshotWakesOnParkedClaimCommit(t *testing.T) {
 	m.fillCommittedWAL(t, ctx, 9722)
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "ReleaseFinalizationByID", m.eng.ReleaseFinalizationByID(ctx, md, token))
+	requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, md, token))
 	_, relLSN, _, _ := m.eng.WALState()
 	if parked, pins := parkedRelease(m.eng, relLSN); !parked || pins != 1 {
 		t.Fatalf("release record %d: parked=%v pins=%d, want parked with 1 pin", relLSN, parked, pins)
@@ -1215,14 +1215,14 @@ func TestClaimReleaseFailedSpillOverrideRetried(t *testing.T) {
 			seed := uint64(9740 + 10*i)
 			m := newFencedMarkerTestEngine(t, seed)
 			md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-			claim, err := m.eng.ClaimFinalization(ctx, md)
+			claim, err := testClaim(ctx, m.eng, md)
 			if err != nil || !claim.Claimed() {
 				t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 			}
 			cand := markSpilling(t, m.eng, md)
 
 			if tc.name == "commitSpilledClaimsLocked" {
-				if err := m.eng.ReleaseFinalizationByID(ctx, md, cand.Token); err != nil {
+				if err := testReleaseClaim(ctx, m.eng, md, cand.Token); err != nil {
 					t.Fatalf("ReleaseFinalizationByID while spilling: %v", err)
 				}
 			}
@@ -1267,7 +1267,7 @@ func TestClaimReleaseSpillRollbackEverSpilledRetainsOverrideAndPin(t *testing.T)
 		seed := uint64(9810)
 		m := newFencedMarkerTestEngine(t, seed)
 		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-		claim, token, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		claim, token, err := testAcquireClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("ClaimFinalizationWithToken: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -1281,7 +1281,7 @@ func TestClaimReleaseSpillRollbackEverSpilledRetainsOverrideAndPin(t *testing.T)
 		}
 
 		cand := markSpilling(t, m.eng, md)
-		if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+		if err := testReleaseClaim(ctx, m.eng, md, token); err != nil {
 			t.Fatalf("ReleaseFinalizationByID while spilling: %v", err)
 		}
 		_, relLSN, _, _ := m.eng.WALState()
@@ -1325,7 +1325,7 @@ func TestClaimReleaseSpillRollbackEverSpilledRetainsOverrideAndPin(t *testing.T)
 		seed := uint64(9820)
 		m := newFencedMarkerTestEngine(t, seed)
 		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-		claim, token, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		claim, token, err := testAcquireClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("ClaimFinalizationWithToken: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -1334,7 +1334,7 @@ func TestClaimReleaseSpillRollbackEverSpilledRetainsOverrideAndPin(t *testing.T)
 			t.Fatalf("FlushDirtyForSnapshot: %v", err)
 		}
 		cand := markSpilling(t, m.eng, md)
-		if err := m.eng.ReleaseFinalizationByID(ctx, md, token); err != nil {
+		if err := testReleaseClaim(ctx, m.eng, md, token); err != nil {
 			t.Fatalf("ReleaseFinalizationByID while spilling: %v", err)
 		}
 		origFS := m.eng.auxSpill.fs
@@ -1380,14 +1380,14 @@ func TestClaimReleasePrimaryReleasesParkedClaim(t *testing.T) {
 
 	// Claim T1, release T1, and re-claim T2 without writing to auxSpill/cold so
 	// persisted commit stays at 0 across reopen.
-	claim1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	claim1, tok1, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !claim1.Claimed() {
 		t.Fatalf("ClaimFinalizationWithToken(1): claimed=%v err=%v", claim1.Claimed(), err)
 	}
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, tok1); err != nil {
 		t.Fatalf("ReleaseFinalizationByID(tok1): %v", err)
 	}
-	claim2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	claim2, tok2, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !claim2.Claimed() {
 		t.Fatalf("ClaimFinalizationWithToken(2): claimed=%v err=%v", claim2.Claimed(), err)
 	}
@@ -1405,13 +1405,13 @@ func TestClaimReleasePrimaryReleasesParkedClaim(t *testing.T) {
 
 	// Releasing tok2 on the primary must stage RecReleaseFinalization and drain
 	// the parked claim + release once committed.
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, tok2); err != nil {
 		t.Fatalf("ReleaseFinalizationByID(tok2): %v", err)
 	}
 	if ent, hot := hotClaimEntry(t, m.eng, md); hot && !ent.released {
 		t.Fatalf("expected claim to be free after releasing parked tok2, got hot token=%d", ent.token)
 	}
-	claim3, _, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	claim3, _, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !claim3.Claimed() {
 		t.Fatalf("re-claim after releasing parked tok2: claimed=%v err=%v", claim3.Claimed(), err)
 	}
@@ -1427,18 +1427,18 @@ func TestClaimReleaseFollowerApplyDrainsParkedClaimBeforeRelease(t *testing.T) {
 	m := newFencedMarkerTestEngine(t, seed)
 
 	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-	c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	c1, tok1, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !c1.Claimed() {
 		t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 	}
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, tok1); err != nil {
 		t.Fatalf("Release(1): %v", err)
 	}
-	c2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	c2, tok2, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !c2.Claimed() {
 		t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
 	}
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, tok2); err != nil {
 		t.Fatalf("Release(2): %v", err)
 	}
 	var recs []wal.Record
@@ -1485,18 +1485,18 @@ func TestClaimReleaseConcurrentApplyCommittedAndApplyReplicated(t *testing.T) {
 
 	m := newFencedMarkerTestEngine(t, seed)
 	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-	c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	c1, tok1, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !c1.Claimed() {
 		t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 	}
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, tok1); err != nil {
 		t.Fatalf("Release(1): %v", err)
 	}
-	c2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+	c2, tok2, err := testAcquireClaim(ctx, m.eng, md)
 	if err != nil || !c2.Claimed() {
 		t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
 	}
-	if err := m.eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+	if err := testReleaseClaim(ctx, m.eng, md, tok2); err != nil {
 		t.Fatalf("Release(2): %v", err)
 	}
 	var recs []wal.Record
@@ -1586,11 +1586,11 @@ func TestClaimReleaseConcurrentApplyCommittedAndClaimOrRelease(t *testing.T) {
 		m := newFencedMarkerTestEngine(t, seed)
 		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
 
-		c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		c1, tok1, err := testAcquireClaim(ctx, m.eng, md)
 		if err != nil || !c1.Claimed() {
 			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 		}
-		if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		if err := testReleaseClaim(ctx, m.eng, md, tok1); err != nil {
 			t.Fatalf("Release(1): %v", err)
 		}
 		_, relLSN, _, _ := m.eng.WALState()
@@ -1626,7 +1626,7 @@ func TestClaimReleaseConcurrentApplyCommittedAndClaimOrRelease(t *testing.T) {
 		}
 		claimDone := make(chan claimRes, 1)
 		go func() {
-			c, _, cErr := m.eng.ClaimFinalizationWithToken(ctx, md)
+			c, _, cErr := testAcquireClaim(ctx, m.eng, md)
 			claimDone <- claimRes{claimed: c.Claimed(), err: cErr}
 		}()
 
@@ -1655,14 +1655,14 @@ func TestClaimReleaseConcurrentApplyCommittedAndClaimOrRelease(t *testing.T) {
 		m := newFencedMarkerTestEngine(t, seed)
 		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
 
-		c1, tok1, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		c1, tok1, err := testAcquireClaim(ctx, m.eng, md)
 		if err != nil || !c1.Claimed() {
 			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 		}
-		if err := m.eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		if err := testReleaseClaim(ctx, m.eng, md, tok1); err != nil {
 			t.Fatalf("Release(1): %v", err)
 		}
-		c2, tok2, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		c2, tok2, err := testAcquireClaim(ctx, m.eng, md)
 		if err != nil || !c2.Claimed() {
 			t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
 		}
@@ -1701,7 +1701,7 @@ func TestClaimReleaseConcurrentApplyCommittedAndClaimOrRelease(t *testing.T) {
 
 		relDone := make(chan error, 1)
 		go func() {
-			relDone <- m.eng.ReleaseFinalizationByID(ctx, md, tok2)
+			relDone <- testReleaseClaim(ctx, m.eng, md, tok2)
 		}()
 
 		runtime.Gosched()
@@ -1714,7 +1714,7 @@ func TestClaimReleaseConcurrentApplyCommittedAndClaimOrRelease(t *testing.T) {
 		if err := <-relDone; err != nil {
 			t.Fatalf("ReleaseFinalizationByID(tok2): %v", err)
 		}
-		c3, _, err := m.eng.ClaimFinalizationWithToken(ctx, md)
+		c3, _, err := testAcquireClaim(ctx, m.eng, md)
 		if err != nil || !c3.Claimed() {
 			t.Fatalf("Claim(3) after concurrent Release(tok2): claimed=%v err=%v, want claimed=true", c3.Claimed(), err)
 		}
@@ -1756,15 +1756,15 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 		eng, _ := openStandalone(t, 9880, nil)
 		md := statev2.Metadata{ID: makeFenceTestRunID(9881)}
 
-		c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c1, tok1, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c1.Claimed() {
 			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 		}
 		firstCand := markSpilling(t, eng, md)
-		if err := eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		if err := testReleaseClaim(ctx, eng, md, tok1); err != nil {
 			t.Fatalf("Release(1): %v", err)
 		}
-		c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c2, tok2, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c2.Claimed() {
 			t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
 		}
@@ -1787,13 +1787,13 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 
 		relDone := make(chan error, 1)
 		go func() {
-			relDone <- eng.ReleaseFinalizationByID(ctx, md, tok2)
+			relDone <- testReleaseClaim(ctx, eng, md, tok2)
 		}()
 		<-entered
 
 		// While Release(tok2) is paused in finishWAL, tok2 must stay active and
 		// finishing tok1's spill must NOT free tok2's slot.
-		if c3, _, err := eng.ClaimFinalizationWithToken(ctx, md); err != nil || c3.Claimed() {
+		if c3, _, err := testAcquireClaim(ctx, eng, md); err != nil || c3.Claimed() {
 			close(gate)
 			t.Fatalf("Claim(3) while Release(2) paused in finishWAL: claimed=%v err=%v (relErr=%v)", c3.Claimed(), err, <-relDone)
 		}
@@ -1813,7 +1813,7 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 		if !hot || ent.token != tok2 || ent.released || ent.releasePending || ent.overridePending != 0 {
 			t.Fatalf("after failed Release(2): hot=%v ent=%+v, want active tok2=%d with released=false releasePending=false overridePending=0", hot, ent, tok2)
 		}
-		if c3, _, err := eng.ClaimFinalizationWithToken(ctx, md); err != nil || c3.Claimed() {
+		if c3, _, err := testAcquireClaim(ctx, eng, md); err != nil || c3.Claimed() {
 			t.Fatalf("Claim(3) after failed Release(2): claimed=%v err=%v, want claimed=false", c3.Claimed(), err)
 		}
 	})
@@ -1823,15 +1823,15 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 		eng, _ := openStandalone(t, 9885, nil)
 		md := statev2.Metadata{ID: makeFenceTestRunID(9886)}
 
-		c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c1, tok1, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c1.Claimed() {
 			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 		}
 		firstCand := markSpilling(t, eng, md)
-		if err := eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+		if err := testReleaseClaim(ctx, eng, md, tok1); err != nil {
 			t.Fatalf("Release(1): %v", err)
 		}
-		c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c2, tok2, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c2.Claimed() {
 			t.Fatalf("Claim(2): claimed=%v err=%v", c2.Claimed(), err)
 		}
@@ -1849,7 +1849,7 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 
 		relDone := make(chan error, 1)
 		go func() {
-			relDone <- eng.ReleaseFinalizationByID(ctx, md, tok2)
+			relDone <- testReleaseClaim(ctx, eng, md, tok2)
 		}()
 		<-entered
 		finishSpill(t, eng, firstCand)
@@ -1871,7 +1871,7 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 		eng, _ := openStandalone(t, 9890, auxFS)
 		md := statev2.Metadata{ID: makeFenceTestRunID(9892)}
 
-		c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c1, tok1, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c1.Claimed() {
 			t.Fatalf("Claim(1): claimed=%v err=%v", c1.Claimed(), err)
 		}
@@ -1905,19 +1905,19 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 
 		rel1Done := make(chan error, 1)
 		go func() {
-			rel1Done <- eng.ReleaseFinalizationByID(ctx, md, tok1)
+			rel1Done <- testReleaseClaim(ctx, eng, md, tok1)
 		}()
 		<-tok1Paused
 
 		// Re-acquire tok2 in the hot slot (inheriting overridePending=1 from tok1)
 		// and release tok2 cleanly (slot stays pinned with released=true while
 		// tok1's overridePending==1).
-		c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c2, tok2, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c2.Claimed() {
 			close(tok1Resume)
 			t.Fatalf("Claim(2): claimed=%v err=%v (rel1Err=%v)", c2.Claimed(), err, <-rel1Done)
 		}
-		if err := eng.ReleaseFinalizationByID(ctx, md, tok2); err != nil {
+		if err := testReleaseClaim(ctx, eng, md, tok2); err != nil {
 			close(tok1Resume)
 			t.Fatalf("Release(2): %v (rel1Err=%v)", err, <-rel1Done)
 		}
@@ -1942,7 +1942,7 @@ func TestClaimReleaseOverridePendingFinishFailureRollbackAndTokenMismatchCleanup
 		// acquires the claim cleanly.
 		failAux.Store(false)
 		eng.SetMutationObserver(nil)
-		c3, _, err := eng.ClaimFinalizationWithToken(ctx, md)
+		c3, _, err := testAcquireClaim(ctx, eng, md)
 		if err != nil || !c3.Claimed() {
 			t.Fatalf("Claim(3) after auxSpill recovery: claimed=%v err=%v, want claimed=true", c3.Claimed(), err)
 		}

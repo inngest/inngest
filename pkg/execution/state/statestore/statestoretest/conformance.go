@@ -1,4 +1,4 @@
-package sim
+package statestoretest
 
 import (
 	"bytes"
@@ -21,12 +21,13 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
 
 // ServiceFactory constructs a fresh v2.RunService wired to clock, rng, and an
 // optional PauseDeleteRecorder for conformance and differential testing.
-type ServiceFactory func(t *testing.T, clock *SimClock, rng *Rand, pd PauseDeleteRecorder) statev2.RunService
+type ServiceFactory func(t *testing.T, clock *sim.SimClock, rng *sim.Rand, pd PauseDeleteRecorder) statev2.RunService
 
 type recordedPauseDelete struct {
 	runID       ulid.ULID
@@ -80,8 +81,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	}
 
 	t.Run("MissingRunAsymmetricErrors", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(101)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(101)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -134,8 +135,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("CreateStepsInputsAndNoResurrection", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(102)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(102)
 		pd := &mockPauseDeleter{}
 		svc := newSvc(t, clock, rng, pd)
 		ctx := context.Background()
@@ -330,8 +331,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("ConsumePauseEdgeCases", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(103)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(103)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -378,8 +379,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("DefersLimitsAbortAndSentinel", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(104)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(104)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -510,8 +511,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("InboxSemanticsAndMigrate", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(105)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(105)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -585,8 +586,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("FinalizationClaimTokenFencing", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(106)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(106)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		md := statev2.Metadata{ID: makeRunID(rng, clock)}
@@ -716,8 +717,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("LookupIdempotencyAndOmitMetricsAndMetadataSize", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(107)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(107)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -783,8 +784,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("DefersMaxCountAndSaveRejected", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(108)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(108)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -826,8 +827,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("InboxBatchTimeoutCapsAndMigrate", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(109)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(109)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 		id := makeRunID(rng, clock)
@@ -943,8 +944,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("MigratePreservesExistingIdempotencyKey", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(110)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(110)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 
@@ -982,8 +983,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if cfg.redisCompatMode {
 			t.Skip("legacy redis_state Delete only tombstones post-Migrate metadata key and New resurrects missing RunID")
 		}
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(114)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(114)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 
@@ -1035,8 +1036,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if strconv.IntSize < 64 {
 			t.Skip("requires 64-bit int")
 		}
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(111)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(111)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 
@@ -1090,8 +1091,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("LoadEventsWhitespaceCompaction", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(112)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(112)
 		svc := newSvc(t, clock, rng, nil)
 		ctx := context.Background()
 
@@ -1157,8 +1158,8 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	})
 
 	t.Run("IncrementMetadataSizeNegativeDelta", func(t *testing.T) {
-		clock := NewSimClock(time.Time{})
-		rng := NewRand(113)
+		clock := sim.NewSimClock(time.Time{})
+		rng := sim.NewRand(113)
 		svc := newSvc(t, clock, rng, nil)
 		inc, ok := svc.(statev2.MetadataSizeIncrementer)
 		if !ok {
@@ -1213,8 +1214,8 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 		cfg.MaxRuns = 16
 	}
 
-	clock := NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	root := NewRand(cfg.Seed)
+	clock := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	root := sim.NewRand(cfg.Seed)
 	oracle := NewOracle(clock, root.Derive("oracle"))
 	target := newTarget(t, clock, root.Derive("target"), nil)
 	work := root.Derive("workload")
@@ -1806,8 +1807,8 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 			t.Fatalf("quiescence Delete migrated(%s): %v", id.RunID, err)
 		}
 	}
-	if cr, ok := target.(ConservationReporter); ok {
-		if err := VerifyConservation(cr); err != nil {
+	if cr, ok := target.(sim.ConservationReporter); ok {
+		if err := sim.VerifyConservation(cr); err != nil {
 			t.Fatalf("seed=%d %v", cfg.Seed, err)
 		}
 	}
@@ -2137,7 +2138,7 @@ func sameErrorClass(a, b error) bool {
 	return a.Error() == b.Error()
 }
 
-func makeRunID(rng *Rand, clock *SimClock) statev2.ID {
+func makeRunID(rng *sim.Rand, clock *sim.SimClock) statev2.ID {
 	return statev2.ID{
 		RunID:      rng.NewULID(uint64(clock.NowMS())),
 		FunctionID: rng.NewUUID(),
@@ -2149,7 +2150,7 @@ func makeRunID(rng *Rand, clock *SimClock) statev2.ID {
 	}
 }
 
-func basicCreateState(id statev2.ID, clock *SimClock) statev2.CreateState {
+func basicCreateState(id statev2.ID, clock *sim.SimClock) statev2.CreateState {
 	return statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID: id,

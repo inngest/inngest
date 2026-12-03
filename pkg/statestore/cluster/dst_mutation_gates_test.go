@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
@@ -99,9 +99,9 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 		runWithClock(func() {
 			opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			_, err = gc.client.Create(opCtx, gateCreateState(id, key, 64))
+			_, err = extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 			if err == nil {
-				_, err = gc.client.SaveStep(opCtx, id, "s0", body)
+				_, err = gc.client.SaveStep(opCtx, id, "s0", body, 0)
 			}
 		})
 		require.NoError(t, err)
@@ -139,7 +139,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 				id := baseline[idx].id
 				stepKey := fmt.Sprintf("inflight-step-%d", idx)
 				body := []byte(fmt.Sprintf(`{"phase":"inflight-step","i":%d}`, idx))
-				_, err := gc.client.SaveStep(opCtx, id, stepKey, body)
+				_, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0)
 				mu.Lock()
 				inflight[idx] = trackedWrite{id: id, stepKey: stepKey, stepBody: body, acked: err == nil}
 				mu.Unlock()
@@ -148,10 +148,10 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(200+idx))
 			key := fmt.Sprintf("inflight-new-%d", idx)
 			body := []byte(fmt.Sprintf(`{"phase":"inflight-new","i":%d}`, idx))
-			_, err := gc.client.Create(opCtx, gateCreateState(id, key, 64))
+			_, err := extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 			acked := err == nil
 			if acked {
-				_, err = gc.client.SaveStep(opCtx, id, "s1", body)
+				_, err = gc.client.SaveStep(opCtx, id, "s1", body, 0)
 				acked = err == nil
 			}
 			mu.Lock()
@@ -353,9 +353,9 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	id1 := gateRunID(uint64(gc.clk.NowMS()), 1)
 	var err error
 	runWithClock(func() {
-		_, err = gc.client.Create(ctx, gateCreateState(id1, "stale-read-1", 64))
+		_, err = extCreate(ctx, gc.client, gateCreateState(id1, "stale-read-1", 64))
 		if err == nil {
-			_, err = gc.client.SaveStep(ctx, id1, "s1", []byte(`"v1"`))
+			_, err = gc.client.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0)
 		}
 	})
 	require.NoError(t, err)
@@ -390,9 +390,9 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	id2 := gateRunID(uint64(gc.clk.NowMS()), 2)
 	runWithClock(func() {
 		_, _ = gc.client.RefreshTable(ctx)
-		_, err = gc.client.Create(ctx, gateCreateState(id2, "stale-read-2", 64))
+		_, err = extCreate(ctx, gc.client, gateCreateState(id2, "stale-read-2", 64))
 		if err == nil {
-			_, err = gc.client.SaveStep(ctx, id2, "s2", []byte(`"v2"`))
+			_, err = gc.client.SaveStep(ctx, id2, "s2", []byte(`"v2"`), 0)
 		}
 	})
 	require.NoError(t, err)
@@ -575,7 +575,7 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 		key := fmt.Sprintf("%s-%d", keyPrefix, s)
 		opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		st, err := gc.client.Create(opCtx, gateCreateState(id, key, 128))
+		st, err := extCreate(opCtx, gc.client, gateCreateState(id, key, 128))
 		if err != nil {
 			return err
 		}
@@ -754,9 +754,9 @@ func TestGateFullCatchupLiveWritesRestartIdempotency(t *testing.T) {
 		runWithClock(func() {
 			opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			gotSt, gotErr = gc.client.Create(opCtx, gateCreateState(dupID, orig.idemKey, 64))
+			gotSt, gotErr = extCreate(opCtx, gc.client, gateCreateState(dupID, orig.idemKey, 64))
 		})
-		require.ErrorIs(t, gotErr, state.ErrIdentifierExists,
+		require.ErrorIs(t, gotErr, statestore.ErrAlreadyExists,
 			"key #%d (%q) allowed duplicate run after full catchup + restart + promotion", i, orig.idemKey)
 		require.Equal(t, orig.id.RunID, gotSt.Metadata.ID.RunID,
 			"key #%d (%q) returned wrong RunID", i, orig.idemKey)
@@ -1197,7 +1197,7 @@ func TestPromotionDoesNotAdvanceStoreCommittedLSNBeforeBarrierCommits(t *testing
 
 	// Commit run1 across both nodes.
 	id1 := makeClusterRunID(8121)
-	_, err = n1.eng.Create(ctx, makeClusterCreateState(id1, "pre-barrier-1"))
+	_, err = extCreate(ctx, n1.eng, makeClusterCreateState(id1, "pre-barrier-1"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "n2 applies run1", func() bool {
 		return n2.eng.AppliedLSN() >= n1.eng.CommittedLSN()
@@ -1212,7 +1212,7 @@ func TestPromotionDoesNotAdvanceStoreCommittedLSNBeforeBarrierCommits(t *testing
 	go func() {
 		wCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		_, wErr := n1.eng.Create(wCtx, makeClusterCreateState(makeClusterRunID(8122), "pre-barrier-2"))
+		_, wErr := extCreate(wCtx, n1.eng, makeClusterCreateState(makeClusterRunID(8122), "pre-barrier-2"))
 		uncommDone <- wErr
 	}()
 	waitUntil(t, 2*time.Second, "uncommitted write staged in n1 tail", func() bool {
@@ -1432,7 +1432,7 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 				go func() {
 					wCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 					defer cancel()
-					_, wErr := n1Eng.Create(wCtx, makeClusterCreateState(makeClusterRunID(uint64(8139+expandCalls.Load())), keySuffix))
+					_, wErr := extCreate(wCtx, n1Eng, makeClusterCreateState(makeClusterRunID(uint64(8139+expandCalls.Load())), keySuffix))
 					writeDone <- wErr
 				}()
 				require.Error(t, <-writeDone, "write %s must stay held on ambiguous %s instead of committing without expanding peer", keySuffix, tc.name)
@@ -1480,7 +1480,7 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 			})
 			wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			_, err = n1Eng.Create(wCtx, makeClusterCreateState(makeClusterRunID(8199), "post-abort-"+tc.name))
+			_, err = extCreate(wCtx, n1Eng, makeClusterCreateState(makeClusterRunID(8199), "post-abort-"+tc.name))
 			require.NoError(t, err, "new write on n1 must commit cleanly after CmdAbortExpand")
 		})
 	}
@@ -1528,7 +1528,7 @@ func TestCatchupDoneRejectsWithoutActiveReplicatorAndWatchdogBoundsWaitCommitted
 	mt.Partition(n1.addr, n2.addr)
 	writeDone := make(chan error, 1)
 	go func() {
-		_, wErr := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(8145), "watchdog-stalled"))
+		_, wErr := extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(8145), "watchdog-stalled"))
 		writeDone <- wErr
 	}()
 	waitUntil(t, 2*time.Second, "uncommitted write reaches tail", func() bool {
@@ -1959,7 +1959,7 @@ func TestDuplicateCreateOver300KiBReturnsErrIdentifierExistsOverTCP(t *testing.T
 	require.NoError(t, err)
 	cs1.Events = []json.RawMessage{evJSON}
 
-	st1, err := tc.client.Create(ctx, cs1)
+	st1, err := extCreate(ctx, tc.client, cs1)
 	require.NoError(t, err)
 	require.Equal(t, id1.RunID, st1.Metadata.ID.RunID)
 
@@ -1967,8 +1967,8 @@ func TestDuplicateCreateOver300KiBReturnsErrIdentifierExistsOverTCP(t *testing.T
 	// (so Client routes it over the small control lane Call!).
 	id2 := makeNowRunID(uint64(time.Now().UnixMilli())+1, 92)
 	csDup := makeClusterCreateState(id2, "large-run-dup-key")
-	stDup, dupErr := tc.client.Create(ctx, csDup)
-	require.ErrorIs(t, dupErr, state.ErrIdentifierExists)
+	stDup, dupErr := extCreate(ctx, tc.client, csDup)
+	require.ErrorIs(t, dupErr, statestore.ErrAlreadyExists)
 	require.False(t, errors.Is(dupErr, tcp.ErrFrameTooLarge), "duplicate Create must not overflow MaxSmallFrameBytes")
 	require.Equal(t, id1.RunID, stDup.Metadata.ID.RunID)
 	require.Empty(t, stDup.Events, "duplicate Create response should omit bulk Events")

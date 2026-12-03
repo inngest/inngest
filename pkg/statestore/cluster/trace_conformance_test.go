@@ -1314,7 +1314,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 			go func() {
 				opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
-				_, err := gc.client.Create(opCtx, gateCreateState(id, idem, 64))
+				_, err := extCreate(opCtx, gc.client, gateCreateState(id, idem, 64))
 				errCh <- err
 			}()
 			conformWait(t, gc, 20*time.Second, "client write", func() bool {
@@ -1358,7 +1358,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 		go func() {
 			wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			_, _ = gc.nodes[p0].Engine(sid).Create(wCtx, gateCreateState(idUncommitted, "conf-uncommitted", 64))
+			_, _ = extCreate(wCtx, gc.nodes[p0].Engine(sid), gateCreateState(idUncommitted, "conf-uncommitted", 64))
 		}()
 		waitUntil(t, 10*time.Second, "LSN 3 is durable on p0 and fHigh only", func() bool {
 			return gc.nodes[p0].Engine(sid).DurableLSN() >= 3 && gc.nodes[fHigh].Engine(sid).DurableLSN() >= 3

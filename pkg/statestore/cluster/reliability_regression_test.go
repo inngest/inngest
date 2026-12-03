@@ -48,7 +48,7 @@ func TestQuickPrimaryRestartPreservesCommittedWrites(t *testing.T) {
 	runIDs := make([]statev2.ID, 0, 5)
 	for i := range 5 {
 		id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
-		_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("quick-restart-%d", i), 128))
+		_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("quick-restart-%d", i), 128))
 		require.NoError(t, err)
 		runIDs = append(runIDs, id)
 	}
@@ -244,10 +244,10 @@ func TestFollowerOverlapVerificationAndPrimaryAckClamping(t *testing.T) {
 }
 
 // TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch verifies that:
-// 1. SendReport never reopens a deposed primary even when reply.Table == nil.
-// 2. A higher-term ReplBatch arriving at a live primary immediately fences and
-//    deposes it instead of applying into the live primary store.
-// 3. HandleFence latches fencedTerm so ApplyTable never re-promotes at a stale term.
+//  1. SendReport never reopens a deposed primary even when reply.Table == nil.
+//  2. A higher-term ReplBatch arriving at a live primary immediately fences and
+//     deposes it instead of applying into the live primary store.
+//  3. HandleFence latches fencedTerm so ApplyTable never re-promotes at a stale term.
 func TestDeposedPrimaryNeverReopensAndStepsDownOnHigherTermBatch(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -432,11 +432,11 @@ func TestControllerDefaultWiringAndLeaseDrainProtection(t *testing.T) {
 }
 
 // TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN verifies:
-// 1. Under durable-only acks, election ranks DurableLSN ahead of AppliedLSN so
-//    the follower with the highest durable log wins.
-// 2. Replicator.CanShrinkPeer refuses to eject the sole follower holding
-//    committedLSN while another in-sync follower lags, and flushes primary WAL
-//    when dropping to RF=1.
+//  1. Under durable-only acks, election ranks DurableLSN ahead of AppliedLSN so
+//     the follower with the highest durable log wins.
+//  2. Replicator.CanShrinkPeer refuses to eject the sole follower holding
+//     committedLSN while another in-sync follower lags, and flushes primary WAL
+//     when dropping to RF=1.
 func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -632,9 +632,9 @@ func TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup(t *testing.T) {
 	ids := make([]statev2.ID, 0, 10)
 	for i := range 10 {
 		id := makeClusterRunID(3000 + uint64(i))
-		_, err := primary.eng.Create(ctx, makeClusterCreateState(id, fmt.Sprintf("conc-%d", i)))
+		_, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, fmt.Sprintf("conc-%d", i)))
 		require.NoError(t, err)
-		_, err = primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
+		_, err = primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0)
 		require.NoError(t, err)
 		ids = append(ids, id)
 	}
@@ -706,7 +706,7 @@ func TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints(t *testing.T) {
 	runIDs := make([]statev2.ID, 0, 12)
 	for i := range 12 {
 		id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
-		_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("reclaim-key-%d", i), 2048))
+		_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("reclaim-key-%d", i), 2048))
 		require.NoError(t, err)
 		runIDs = append(runIDs, id)
 	}
@@ -791,7 +791,7 @@ func TestDurableWALBeforeRF1Commit(t *testing.T) {
 	id := makeClusterRunID(4444)
 	writeDone := make(chan error, 1)
 	go func() {
-		_, err := primary.eng.Create(ctx, makeClusterCreateState(id, "rf1-order"))
+		_, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, "rf1-order"))
 		writeDone <- err
 	}()
 
@@ -975,10 +975,10 @@ func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
 	// Perform mutations + cold flush + cold read so both LocalApplyP99US and
 	// DiskReadP99US record real non-zero durations.
 	id := makeClusterRunID(9001)
-	_, err = eng.Create(ctx, makeClusterCreateState(id, "tel-1"))
+	_, err = extCreate(ctx, eng, makeClusterCreateState(id, "tel-1"))
 	require.NoError(t, err)
 	for i := range 20 {
-		_, err = eng.SaveStep(ctx, id, fmt.Sprintf("step-%d", i), make([]byte, 4096))
+		_, err = eng.SaveStep(ctx, id, fmt.Sprintf("step-%d", i), make([]byte, 4096), 0)
 		require.NoError(t, err)
 	}
 	require.NoError(t, eng.FlushRun(id.RunID))
@@ -1003,10 +1003,10 @@ func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
 }
 
 // TestIdemStoreFailClosedAndClientNonIdempotentNoRetry verifies:
-// 1. IdemStore.finishWAL fails closed when fenced or commitTracking is enabled
-//    without a replication hook.
-// 2. Client.Create Step 2 (MsgCreateRun) and Client.MoveShard do NOT retry on
-//    post-send transport errors (including ErrPeerUnavailable).
+//  1. IdemStore.finishWAL fails closed when fenced or commitTracking is enabled
+//     without a replication hook.
+//  2. Client.Create Step 2 (MsgCreateRun) and Client.MoveShard do NOT retry on
+//     post-send transport errors (including ErrPeerUnavailable).
 func TestIdemStoreFailClosedAndClientNonIdempotentNoRetry(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1052,7 +1052,7 @@ func TestIdemStoreFailClosedAndClientNonIdempotentNoRetry(t *testing.T) {
 		return nil
 	})
 	id := gateRunID(uint64(gc.clk.NowMS()), 777)
-	_, createErr := gc.client.Create(ctx, gateCreateState(id, "no-retry-create", 64))
+	_, createErr := extCreate(ctx, gc.client, gateCreateState(id, "no-retry-create", 64))
 	require.ErrorIs(t, createErr, cluster.ErrPeerUnavailable)
 	require.Equal(t, int32(1), createCalls.Load(), "Client.Create Step 2 must not retry on ErrPeerUnavailable after send")
 
@@ -1205,9 +1205,9 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 		ids := make([]statev2.ID, 4)
 		for i := range ids {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(500+i))
-			_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("barrier-run-%d", i), 0))
+			_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("barrier-run-%d", i), 0))
 			require.NoError(t, err)
-			_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
+			_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0)
 			require.NoError(t, err)
 			ids[i] = id
 		}
@@ -1313,9 +1313,9 @@ func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testin
 
 	// Write acknowledged runs before the AZ failure.
 	id := gateRunID(uint64(gc.clk.NowMS()), 777)
-	_, err := gc.client.Create(ctx, gateCreateState(id, "az-fail-run", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(id, "az-fail-run", 0))
 	require.NoError(t, err)
-	_, err = gc.client.SaveStep(ctx, id, "s1", []byte(`"survived-az"`))
+	_, err = gc.client.SaveStep(ctx, id, "s1", []byte(`"survived-az"`), 0)
 	require.NoError(t, err)
 
 	// AZ failure kills deadPrimary; simultaneously Raft leadership turns over,
@@ -1395,9 +1395,9 @@ func TestDualCrashPreservesAllAckedWritesRegardlessOfRegistrationOrder(t *testin
 			ids := make([]statev2.ID, 5)
 			for i := range ids {
 				id := gateRunID(uint64(gc.clk.NowMS()), uint64(900+i))
-				_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("dual-order-%d", i), 0))
+				_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("dual-order-%d", i), 0))
 				require.NoError(t, err)
-				_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"n":%d}`, i)))
+				_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"n":%d}`, i)), 0)
 				require.NoError(t, err)
 				ids[i] = id
 			}
@@ -1637,7 +1637,7 @@ func TestCatchupSessionReapedAfterAllFilesServedWithoutDone(t *testing.T) {
 
 	// Write a run so catchup snapshot has at least one cold block pinned.
 	id := gateRunID(uint64(clk.NowMS()), 11)
-	_, err = pNode.eng.Create(ctx, gateCreateState(id, "pin-leak-run", 0))
+	_, err = extCreate(ctx, pNode.eng, gateCreateState(id, "pin-leak-run", 0))
 	require.NoError(t, err)
 
 	startResp := pNode.replica.HandleCatchupStart(ctx, cluster.CatchupStartReqMsg{
@@ -1957,9 +1957,9 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 	var ids []statev2.ID
 	for i := range 5 {
 		id := gateRunID(uint64(gc.clk.NowMS()), uint64(9000+i))
-		_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("rf3-dbl-%d", i), 64))
+		_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("rf3-dbl-%d", i), 64))
 		require.NoError(t, err)
-		_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
+		_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0)
 		require.NoError(t, err)
 		ids = append(ids, id)
 	}
@@ -1994,9 +1994,9 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 
 	// Commit an additional write across all 3 replicas after the followers rebooted.
 	postID := gateRunID(uint64(gc.clk.NowMS()), 9999)
-	_, err := gc.client.Create(ctx, gateCreateState(postID, "rf3-dbl-post", 64))
+	_, err := extCreate(ctx, gc.client, gateCreateState(postID, "rf3-dbl-post", 64))
 	require.NoError(t, err)
-	_, err = gc.client.SaveStep(ctx, postID, "s1", []byte(`{"v":5}`))
+	_, err = gc.client.SaveStep(ctx, postID, "s1", []byte(`{"v":5}`), 0)
 	require.NoError(t, err)
 	ids = append(ids, postID)
 
@@ -2293,7 +2293,7 @@ func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
 	// spawns spawnRecentTombstoneReemit.
 	eng.Unfence(1)
 	id := gateRunID(uint64(clk.NowMS()), 42)
-	_, err = eng.Create(ctx, gateCreateState(id, "reemit-stop-key", 0))
+	_, err = extCreate(ctx, eng, gateCreateState(id, "reemit-stop-key", 0))
 	require.NoError(t, err)
 	require.NoError(t, eng.Delete(ctx, id))
 	_, _, _, _ = eng.Fence()

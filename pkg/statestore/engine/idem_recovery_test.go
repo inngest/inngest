@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 )
 
@@ -28,7 +28,7 @@ func (h *replayDiffHarness) crashAndReopen() {
 
 func (h *replayDiffHarness) mustCreate(id statev2.ID, key string, fnVer int) {
 	h.t.Helper()
-	if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+	if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: fnVer, Idempotency: key}),
@@ -41,7 +41,7 @@ func (h *replayDiffHarness) mustCreate(id statev2.ID, key string, fnVer int) {
 
 func (h *replayDiffHarness) mustMigrate(id statev2.ID, key string, fnVer int) {
 	h.t.Helper()
-	if err := h.eng.Migrate(h.ctx, statev2.MigrateState{
+	if err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: fnVer, Idempotency: key}),
@@ -59,7 +59,7 @@ func (h *replayDiffHarness) sealWAL() {
 	for i := 0; i < 8; i++ {
 		pad := json.RawMessage(`{"pad":` + string(makeIncompressibleJSONString(h.rng, 1500)) + `}`)
 		id := h.newRunID()
-		if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+		if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("filler-%d", h.opSeq)}),
@@ -86,7 +86,7 @@ func (h *replayDiffHarness) implicitOf(id statev2.ID) replayDiffIdem {
 
 func (h *replayDiffHarness) explicitOf(key string) replayDiffIdem {
 	h.t.Helper()
-	ie, err := h.eng.LookupIdempotency(h.ctx, h.allIDs[0], key)
+	ie, err := testLookupIdem(h.ctx, h.eng, h.allIDs[0], key)
 	if err != nil {
 		h.t.Fatalf("LookupIdempotency(%q): %v", key, err)
 	}
@@ -108,13 +108,13 @@ func TestReplayCreateIgnoresLaterSpilledKey(t *testing.T) {
 	h.mustOpen()
 	first := h.newRunID()
 	h.mustCreate(first, "K", 1)
-	if _, err := h.eng.SaveStep(h.ctx, first, "a", []byte(`"first"`)); err != nil {
+	if _, err := h.eng.SaveStep(h.ctx, first, "a", []byte(`"first"`), 0); err != nil {
 		t.Fatalf("SaveStep(first): %v", err)
 	}
 	h.clock.Advance(25 * time.Hour)
 	second := h.newRunID()
 	h.mustCreate(second, "K", 2)
-	if _, err := h.eng.SaveStep(h.ctx, second, "b", []byte(`"second"`)); err != nil {
+	if _, err := h.eng.SaveStep(h.ctx, second, "b", []byte(`"second"`), 0); err != nil {
 		t.Fatalf("SaveStep(second): %v", err)
 	}
 	h.clock.Advance(2 * time.Millisecond)
@@ -171,7 +171,7 @@ func TestDeleteTombstoneKeepsLiveExpiryAfterCrash(t *testing.T) {
 	if got := h.explicitOf("K"); got != wantK {
 		t.Fatalf("key K after crash = %s, live = %s", h.idemString(got), h.idemString(wantK))
 	}
-	if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+	if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     run,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3}),
@@ -221,13 +221,13 @@ func TestMigrateKeepsImplicitKeyAfterReclaim(t *testing.T) {
 				t.Fatalf("Delete: %v", err)
 			}
 			h.clock.Advance(6 * time.Minute)
-			_, err := h.eng.Create(h.ctx, statev2.CreateState{
+			_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     run,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3}),
 				},
 			})
-			if !errors.Is(err, state.ErrIdentifierTombstone) {
+			if !errors.Is(err, statestore.ErrTombstoned) {
 				t.Fatalf("Create of the deleted run = %v, want ErrIdentifierTombstone", err)
 			}
 		})
@@ -294,13 +294,13 @@ func TestDeleteRacingSpillKeepsTombstone(t *testing.T) {
 		if !got.present || !got.isTombstone || got.runID != run.RunID {
 			t.Fatalf("%s: key K = %s, want tombstone for the deleted run", phase, h.idemString(got))
 		}
-		_, err := h.eng.Create(h.ctx, statev2.CreateState{
+		_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     h.newRunID(),
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K"}),
 			},
 		})
-		if !errors.Is(err, state.ErrIdentifierTombstone) {
+		if !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("%s: Create with K = %v, want ErrIdentifierTombstone", phase, err)
 		}
 		if ex, err := h.eng.Exists(h.ctx, run); err != nil || ex {
@@ -357,7 +357,7 @@ func TestColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) {
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
 
-	ie, err := h.eng.LookupIdempotency(h.ctx, r1, "K1")
+	ie, err := testLookupIdem(h.ctx, h.eng, r1, "K1")
 	if err != nil {
 		t.Fatalf("LookupIdempotency(K1): %v", err)
 	}
@@ -365,7 +365,7 @@ func TestColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) {
 		t.Fatalf("LookupIdempotency(K1) after crash = %+v, want tombstone for %s", ie, r1.RunID)
 	}
 
-	ie2, err := h.eng.LookupIdempotency(h.ctx, r1, "K2")
+	ie2, err := testLookupIdem(h.ctx, h.eng, r1, "K2")
 	if err != nil {
 		t.Fatalf("LookupIdempotency(K2): %v", err)
 	}
@@ -374,13 +374,13 @@ func TestColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) {
 	}
 
 	r2 := h.newID()
-	_, err = h.eng.Create(h.ctx, statev2.CreateState{
+	_, err = testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1"}),
 		},
 	})
-	if !errors.Is(err, state.ErrIdentifierTombstone) {
+	if !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("Create(R2, K1) after crash = %v, want ErrIdentifierTombstone", err)
 	}
 }
@@ -447,7 +447,7 @@ func TestColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing
 				t.Fatalf("recovery DiskReads = %d, want 0 (stale gen-1 cold key skipped via WAL delete set)", got)
 			}
 
-			ie1, err := h.eng.LookupIdempotency(h.ctx, r1, "K1")
+			ie1, err := testLookupIdem(h.ctx, h.eng, r1, "K1")
 			if err != nil {
 				t.Fatalf("LookupIdempotency(K1): %v", err)
 			}
@@ -455,7 +455,7 @@ func TestColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing
 				t.Fatalf("LookupIdempotency(K1) after delete + reuse crash = %+v, want tombstone for %s", ie1, r1.RunID)
 			}
 
-			ie2, err := h.eng.LookupIdempotency(h.ctx, r1, "K2")
+			ie2, err := testLookupIdem(h.ctx, h.eng, r1, "K2")
 			if err != nil {
 				t.Fatalf("LookupIdempotency(K2): %v", err)
 			}
@@ -464,13 +464,13 @@ func TestColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing
 			}
 			h.mustStep(r1, []byte(`"v2"`))
 
-			_, err = h.eng.Create(h.ctx, statev2.CreateState{
+			_, err = testCreate(h.ctx, h.eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     h.newID(),
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1"}),
 				},
 			})
-			if !errors.Is(err, state.ErrIdentifierTombstone) {
+			if !errors.Is(err, statestore.ErrTombstoned) {
 				t.Fatalf("Create(R3, K1) after crash = %v, want ErrIdentifierTombstone", err)
 			}
 		})

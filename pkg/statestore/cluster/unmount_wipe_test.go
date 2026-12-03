@@ -9,6 +9,7 @@ import (
 	"time"
 
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -75,7 +76,7 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 			Config: cfg,
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"test/event","data":{}}`)},
-	})
+	}, statestore.RecordKeys{})
 	require.NoError(t, err)
 	_, durable, _, _ := eng.WALState()
 	require.NotZero(t, durable)

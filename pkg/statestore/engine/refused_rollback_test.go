@@ -15,7 +15,7 @@ func TestRefusedRollbackLatchesNeedsCatchupDurably(t *testing.T) {
 	ctx := context.Background()
 	m := newMarkerTestEngine(t, 9700)
 	id := makeFenceTestRunID(9701)
-	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "rollback-latch")); err != nil {
+	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "rollback-latch")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	maxLSN := m.eng.shardDurableLSN()

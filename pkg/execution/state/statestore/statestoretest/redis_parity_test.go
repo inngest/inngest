@@ -1,4 +1,4 @@
-package sim_test
+package statestoretest_test
 
 import (
 	"context"
@@ -12,13 +12,14 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
+	"github.com/inngest/inngest/pkg/execution/state/statestore/statestoretest"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/redis/rueidis"
 )
 
-func newRedisServiceFactory() sim.ServiceFactory {
-	return func(t *testing.T, clock *sim.SimClock, _ *sim.Rand, pd sim.PauseDeleteRecorder) statev2.RunService {
+func newRedisServiceFactory() statestoretest.ServiceFactory {
+	return func(t *testing.T, clock *sim.SimClock, _ *sim.Rand, pd statestoretest.PauseDeleteRecorder) statev2.RunService {
 		t.Helper()
 		ctx := context.Background()
 
@@ -68,14 +69,14 @@ func newRedisServiceFactory() sim.ServiceFactory {
 // directly against the production redis_state.MustRunServiceV2 backend so any
 // semantic drift between Oracle and production Redis is caught immediately.
 func TestRedisParityConformance(t *testing.T) {
-	sim.RunConformance(t, newRedisServiceFactory(), sim.WithRedisCompatMode())
+	statestoretest.RunConformance(t, newRedisServiceFactory(), statestoretest.WithRedisCompatMode())
 }
 
 // TestRedisParityDifferentialFuzz cross-checks Oracle against production
 // redis_state.MustRunServiceV2 across seeded fuzz workloads.
 func TestRedisParityDifferentialFuzz(t *testing.T) {
 	for _, seed := range []uint64{42, 1337, 2026, 987654321} {
-		sim.RunDifferentialFuzz(t, sim.FuzzConfig{
+		statestoretest.RunDifferentialFuzz(t, statestoretest.FuzzConfig{
 			Seed:            seed,
 			Ops:             400,
 			MaxRuns:         8,
@@ -92,7 +93,7 @@ func TestOracleParityEdgeCases(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(777)
-	o := sim.NewOracle(clock, rng)
+	o := statestoretest.NewOracle(clock, rng)
 
 	newID := func() statev2.ID {
 		return statev2.ID{

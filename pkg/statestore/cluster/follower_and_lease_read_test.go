@@ -334,7 +334,7 @@ func TestExistsReturnsZeroOnLeaseRecheckError(t *testing.T) {
 	id := makeNowRunID(uint64(sc.clk.NowMS()), 9)
 	created := make(chan error, 1)
 	go func() {
-		_, err := eng.Create(ctx, makeClusterCreateState(id, "exists-recheck"))
+		_, err := extCreate(ctx, eng, makeClusterCreateState(id, "exists-recheck"))
 		created <- err
 	}()
 	var createErr error
@@ -352,7 +352,7 @@ func TestExistsReturnsZeroOnLeaseRecheckError(t *testing.T) {
 
 	b := readAfterLeaseExpiry(t, sc, sid,
 		eng.SetReadCommitWaiter,
-		func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`)) },
+		func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0) },
 		func() bool {
 			_, _, staged, _ := eng.WALState()
 			return staged > eng.CommittedLSN()
@@ -398,8 +398,8 @@ func TestIdemLookupReturnsZeroOnLeaseRecheckError(t *testing.T) {
 				Epoch:        row.Epoch,
 				TableVersion: tbl.Version,
 			},
-			AccountID: "acct",
-			IdemKey:   "key",
+			Namespace: "acct",
+			Key:       "key",
 		}),
 	)
 	resp, err := cluster.DecodeIdemClaimResp(b)

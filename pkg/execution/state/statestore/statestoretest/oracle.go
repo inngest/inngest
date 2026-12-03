@@ -1,4 +1,4 @@
-package sim
+package statestoretest
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )
@@ -22,35 +23,6 @@ import (
 // PauseDeleteRecorder observes pause deletions triggered by RunService.Delete
 // so conformance tests verify WithIsMigration skips cascading pause deletion.
 type PauseDeleteRecorder = sys.PauseDeleteRecorder
-
-// ResourceStats reports engine resource accounting for quiescence conservation
-// checks (0 leaked DRAM slabs, 0 leaked 4 MB NVMe blocks, 0 WAL pin leaks).
-type ResourceStats = sys.ResourceStats
-
-// ConservationReporter is optionally implemented by storage engines under test
-// so the simulation harness can assert zero resource leaks at quiescence.
-type ConservationReporter = sys.ConservationReporter
-
-// VerifyConservation asserts that an empty/quiescent engine has leaked zero
-// hot slab chunks, cold/jumbo NVMe blocks, or WAL pins.
-func VerifyConservation(r ConservationReporter) error {
-	st := r.ResourceStats()
-	if st.LiveRuns == 0 {
-		if st.AllocatedHotChunks != 0 {
-			return fmt.Errorf("sim conservation leak: LiveRuns=0 but AllocatedHotChunks=%d", st.AllocatedHotChunks)
-		}
-		if st.AllocatedColdBlocks != 0 {
-			return fmt.Errorf("sim conservation leak: LiveRuns=0 but AllocatedColdBlocks=%d", st.AllocatedColdBlocks)
-		}
-		if st.AllocatedJumboBlocks != 0 {
-			return fmt.Errorf("sim conservation leak: LiveRuns=0 but AllocatedJumboBlocks=%d", st.AllocatedJumboBlocks)
-		}
-		if st.PinnedWALSegments != 0 {
-			return fmt.Errorf("sim conservation leak: LiveRuns=0 but PinnedWALSegments=%d", st.PinnedWALSegments)
-		}
-	}
-	return nil
-}
 
 type idemKey struct {
 	accountID uuid.UUID
@@ -104,8 +76,8 @@ type oracleRun struct {
 // Scylla test suites and never calls time.Now() or crypto/rand directly.
 type Oracle struct {
 	mu           sync.Mutex
-	clock        Clock
-	rng          *Rand
+	clock        sim.Clock
+	rng          *sim.Rand
 	pauseDeleter PauseDeleteRecorder
 
 	runs      map[ulid.ULID]*oracleRun
@@ -130,12 +102,12 @@ func WithPauseDeleter(pd PauseDeleteRecorder) OracleOption {
 }
 
 // NewOracle constructs a deterministic reference Oracle backed by clock and rng.
-func NewOracle(clock Clock, rng *Rand, opts ...OracleOption) *Oracle {
+func NewOracle(clock sim.Clock, rng *sim.Rand, opts ...OracleOption) *Oracle {
 	if clock == nil {
-		clock = NewSimClock(time.Time{})
+		clock = sim.NewSimClock(time.Time{})
 	}
 	if rng == nil {
-		rng = NewRand(1)
+		rng = sim.NewRand(1)
 	}
 	o := &Oracle{
 		clock:     clock,
@@ -151,11 +123,11 @@ func NewOracle(clock Clock, rng *Rand, opts ...OracleOption) *Oracle {
 	return o
 }
 
-// ResourceStats implements ConservationReporter for Oracle self-testing.
-func (o *Oracle) ResourceStats() ResourceStats {
+// ResourceStats implements sim.ConservationReporter for Oracle self-testing.
+func (o *Oracle) ResourceStats() sim.ResourceStats {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return ResourceStats{LiveRuns: int64(len(o.runs))}
+	return sim.ResourceStats{LiveRuns: int64(len(o.runs))}
 }
 
 func (o *Oracle) nowMS() int64 { return o.clock.NowMS() }

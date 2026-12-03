@@ -11,13 +11,13 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/oklog/ulid/v2"
 )
 
 // Additional client RPC wire message IDs within the client namespace (32..63).
 const (
-	MsgConsumePause          uint8 = 54
 	MsgIncrementMetadataSize uint8 = 55
 )
 
@@ -78,41 +78,17 @@ const (
 	WireErrNone WireErrorCode = iota
 	WireErrGeneric
 
-	// State and state/v2 domain sentinels.
-	WireErrIdentifierExists
-	WireErrIdentifierTombstone
-	WireErrRunNotFound
-	WireErrMetadataNotFound
-	WireErrDuplicateResponse
-	WireErrIdempotentResponse
-	WireErrEventNotFound
-	WireErrFunctionOverflowed
-	WireErrStateOverflowed
-	WireErrDeferLimitExceeded
-	WireErrDeferInputAggregateExceeded
-	WireErrDeferInputTooLarge
-	WireErrDeferInputInvalid
-	WireErrDeferMetaTooLarge
-	WireErrDeferMetaInvalid
-	WireErrInboxStepsFull
-	WireErrInboxStateFull
-	WireErrInboxClosed
-	WireErrStepInputTooLarge
-	WireErrStepOutputTooLarge
-	WireErrStepIncomplete
-	WireErrPauseNotFound
-	WireErrInvokePauseNotFound
-	WireErrPauseNotInBuffer
-	WireErrPauseLeased
-	WireErrPauseAlreadyExists
-	WireErrSignalConflict
-	WireErrInvalidIdentifier
-	WireErrFunctionCancelled
-	WireErrFunctionComplete
-	WireErrFunctionFailed
-	WireErrFunctionPaused
-	WireErrTimeoutTooLong
-	WireErrConnectWorkerCapacity
+	// Generic statestore sentinels.
+	WireErrNotFound
+	WireErrRecordAlreadyExists
+	WireErrTombstoned
+	WireErrDuplicateItem
+	WireErrIdempotentItem
+	WireErrLimitExceeded
+	WireErrAggregateExceeded
+	WireErrSubRecordNotFound
+	WireErrMailboxClosed
+	WireErrInvalidArg
 
 	// Storage engine sentinels.
 	WireErrEngineClosed
@@ -214,74 +190,26 @@ func EncodeWireError(err error) WireError {
 	}
 
 	switch {
-	case errors.Is(err, state.ErrIdentifierExists):
-		return WireError{Code: WireErrIdentifierExists, Msg: err.Error()}
-	case errors.Is(err, state.ErrIdentifierTombstone):
-		return WireError{Code: WireErrIdentifierTombstone, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrRunNotFound):
-		return WireError{Code: WireErrRunNotFound, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrMetadataNotFound):
-		return WireError{Code: WireErrMetadataNotFound, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrDuplicateResponse):
-		return WireError{Code: WireErrDuplicateResponse, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrIdempotentResponse):
-		return WireError{Code: WireErrIdempotentResponse, Msg: err.Error()}
-	case errors.Is(err, state.ErrEventNotFound):
-		return WireError{Code: WireErrEventNotFound, Msg: err.Error()}
-	case errors.Is(err, state.ErrFunctionOverflowed):
-		return WireError{Code: WireErrFunctionOverflowed, Msg: err.Error()}
-	case errors.Is(err, state.ErrStateOverflowed):
-		return WireError{Code: WireErrStateOverflowed, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrDeferLimitExceeded):
-		return WireError{Code: WireErrDeferLimitExceeded, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrDeferInputAggregateExceeded):
-		return WireError{Code: WireErrDeferInputAggregateExceeded, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrDeferInputTooLarge):
-		return WireError{Code: WireErrDeferInputTooLarge, Msg: err.Error()}
-	case errors.Is(err, state.ErrDeferInputInvalid):
-		return WireError{Code: WireErrDeferInputInvalid, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrDeferMetaTooLarge):
-		return WireError{Code: WireErrDeferMetaTooLarge, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrDeferMetaInvalid):
-		return WireError{Code: WireErrDeferMetaInvalid, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrInboxStepsFull):
-		return WireError{Code: WireErrInboxStepsFull, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrInboxStateFull):
-		return WireError{Code: WireErrInboxStateFull, Msg: err.Error()}
-	case errors.Is(err, statev2.ErrInboxClosed):
-		return WireError{Code: WireErrInboxClosed, Msg: err.Error()}
-	case errors.Is(err, state.ErrStepInputTooLarge):
-		return WireError{Code: WireErrStepInputTooLarge, Msg: err.Error()}
-	case errors.Is(err, state.ErrStepOutputTooLarge):
-		return WireError{Code: WireErrStepOutputTooLarge, Msg: err.Error()}
-	case errors.Is(err, state.ErrStepIncomplete):
-		return WireError{Code: WireErrStepIncomplete, Msg: err.Error()}
-	case errors.Is(err, state.ErrPauseNotFound):
-		return WireError{Code: WireErrPauseNotFound, Msg: err.Error()}
-	case errors.Is(err, state.ErrInvokePauseNotFound):
-		return WireError{Code: WireErrInvokePauseNotFound, Msg: err.Error()}
-	case errors.Is(err, state.ErrPauseNotInBuffer):
-		return WireError{Code: WireErrPauseNotInBuffer, Msg: err.Error()}
-	case errors.Is(err, state.ErrPauseLeased):
-		return WireError{Code: WireErrPauseLeased, Msg: err.Error()}
-	case errors.Is(err, state.ErrPauseAlreadyExists):
-		return WireError{Code: WireErrPauseAlreadyExists, Msg: err.Error()}
-	case errors.Is(err, state.ErrSignalConflict):
-		return WireError{Code: WireErrSignalConflict, Msg: err.Error()}
-	case errors.Is(err, state.ErrInvalidIdentifier):
-		return WireError{Code: WireErrInvalidIdentifier, Msg: err.Error()}
-	case errors.Is(err, state.ErrFunctionCancelled):
-		return WireError{Code: WireErrFunctionCancelled, Msg: err.Error()}
-	case errors.Is(err, state.ErrFunctionComplete):
-		return WireError{Code: WireErrFunctionComplete, Msg: err.Error()}
-	case errors.Is(err, state.ErrFunctionFailed):
-		return WireError{Code: WireErrFunctionFailed, Msg: err.Error()}
-	case errors.Is(err, state.ErrFunctionPaused):
-		return WireError{Code: WireErrFunctionPaused, Msg: err.Error()}
-	case errors.Is(err, state.ErrTimeoutTooLong):
-		return WireError{Code: WireErrTimeoutTooLong, Msg: err.Error()}
-	case errors.Is(err, state.ErrConnectWorkerCapacity):
-		return WireError{Code: WireErrConnectWorkerCapacity, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrNotFound):
+		return WireError{Code: WireErrNotFound, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrAlreadyExists):
+		return WireError{Code: WireErrRecordAlreadyExists, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrTombstoned):
+		return WireError{Code: WireErrTombstoned, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrDuplicateItem):
+		return WireError{Code: WireErrDuplicateItem, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrIdempotentItem):
+		return WireError{Code: WireErrIdempotentItem, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrLimitExceeded):
+		return WireError{Code: WireErrLimitExceeded, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrAggregateExceeded):
+		return WireError{Code: WireErrAggregateExceeded, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrSubRecordNotFound):
+		return WireError{Code: WireErrSubRecordNotFound, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrMailboxClosed):
+		return WireError{Code: WireErrMailboxClosed, Msg: err.Error()}
+	case errors.Is(err, statestore.ErrInvalidArg):
+		return WireError{Code: WireErrInvalidArg, Msg: err.Error()}
 
 	case errors.Is(err, engine.ErrEngineClosed):
 		return WireError{Code: WireErrEngineClosed, Msg: err.Error()}
@@ -391,74 +319,26 @@ func DecodeWireError(we WireError) error {
 			Reason:     we.Msg,
 		}
 
-	case WireErrIdentifierExists:
-		return wrapSentinel(state.ErrIdentifierExists, we.Msg)
-	case WireErrIdentifierTombstone:
-		return wrapSentinel(state.ErrIdentifierTombstone, we.Msg)
-	case WireErrRunNotFound:
-		return wrapSentinel(statev2.ErrRunNotFound, we.Msg)
-	case WireErrMetadataNotFound:
-		return wrapSentinel(statev2.ErrMetadataNotFound, we.Msg)
-	case WireErrDuplicateResponse:
-		return wrapSentinel(statev2.ErrDuplicateResponse, we.Msg)
-	case WireErrIdempotentResponse:
-		return wrapSentinel(statev2.ErrIdempotentResponse, we.Msg)
-	case WireErrEventNotFound:
-		return wrapSentinel(state.ErrEventNotFound, we.Msg)
-	case WireErrFunctionOverflowed:
-		return wrapSentinel(state.ErrFunctionOverflowed, we.Msg)
-	case WireErrStateOverflowed:
-		return wrapSentinel(state.ErrStateOverflowed, we.Msg)
-	case WireErrDeferLimitExceeded:
-		return wrapSentinel(statev2.ErrDeferLimitExceeded, we.Msg)
-	case WireErrDeferInputAggregateExceeded:
-		return wrapSentinel(statev2.ErrDeferInputAggregateExceeded, we.Msg)
-	case WireErrDeferInputTooLarge:
-		return wrapSentinel(statev2.ErrDeferInputTooLarge, we.Msg)
-	case WireErrDeferInputInvalid:
-		return wrapSentinel(state.ErrDeferInputInvalid, we.Msg)
-	case WireErrDeferMetaTooLarge:
-		return wrapSentinel(statev2.ErrDeferMetaTooLarge, we.Msg)
-	case WireErrDeferMetaInvalid:
-		return wrapSentinel(statev2.ErrDeferMetaInvalid, we.Msg)
-	case WireErrInboxStepsFull:
-		return wrapSentinel(statev2.ErrInboxStepsFull, we.Msg)
-	case WireErrInboxStateFull:
-		return wrapSentinel(statev2.ErrInboxStateFull, we.Msg)
-	case WireErrInboxClosed:
-		return wrapSentinel(statev2.ErrInboxClosed, we.Msg)
-	case WireErrStepInputTooLarge:
-		return wrapSentinel(state.ErrStepInputTooLarge, we.Msg)
-	case WireErrStepOutputTooLarge:
-		return wrapSentinel(state.ErrStepOutputTooLarge, we.Msg)
-	case WireErrStepIncomplete:
-		return wrapSentinel(state.ErrStepIncomplete, we.Msg)
-	case WireErrPauseNotFound:
-		return wrapSentinel(state.ErrPauseNotFound, we.Msg)
-	case WireErrInvokePauseNotFound:
-		return wrapSentinel(state.ErrInvokePauseNotFound, we.Msg)
-	case WireErrPauseNotInBuffer:
-		return wrapSentinel(state.ErrPauseNotInBuffer, we.Msg)
-	case WireErrPauseLeased:
-		return wrapSentinel(state.ErrPauseLeased, we.Msg)
-	case WireErrPauseAlreadyExists:
-		return wrapSentinel(state.ErrPauseAlreadyExists, we.Msg)
-	case WireErrSignalConflict:
-		return wrapSentinel(state.ErrSignalConflict, we.Msg)
-	case WireErrInvalidIdentifier:
-		return wrapSentinel(state.ErrInvalidIdentifier, we.Msg)
-	case WireErrFunctionCancelled:
-		return wrapSentinel(state.ErrFunctionCancelled, we.Msg)
-	case WireErrFunctionComplete:
-		return wrapSentinel(state.ErrFunctionComplete, we.Msg)
-	case WireErrFunctionFailed:
-		return wrapSentinel(state.ErrFunctionFailed, we.Msg)
-	case WireErrFunctionPaused:
-		return wrapSentinel(state.ErrFunctionPaused, we.Msg)
-	case WireErrTimeoutTooLong:
-		return wrapSentinel(state.ErrTimeoutTooLong, we.Msg)
-	case WireErrConnectWorkerCapacity:
-		return wrapSentinel(state.ErrConnectWorkerCapacity, we.Msg)
+	case WireErrNotFound:
+		return wrapSentinel(statestore.ErrNotFound, we.Msg)
+	case WireErrRecordAlreadyExists:
+		return wrapSentinel(statestore.ErrAlreadyExists, we.Msg)
+	case WireErrTombstoned:
+		return wrapSentinel(statestore.ErrTombstoned, we.Msg)
+	case WireErrDuplicateItem:
+		return wrapSentinel(statestore.ErrDuplicateItem, we.Msg)
+	case WireErrIdempotentItem:
+		return wrapSentinel(statestore.ErrIdempotentItem, we.Msg)
+	case WireErrLimitExceeded:
+		return wrapSentinel(statestore.ErrLimitExceeded, we.Msg)
+	case WireErrAggregateExceeded:
+		return wrapSentinel(statestore.ErrAggregateExceeded, we.Msg)
+	case WireErrSubRecordNotFound:
+		return wrapSentinel(statestore.ErrSubRecordNotFound, we.Msg)
+	case WireErrMailboxClosed:
+		return wrapSentinel(statestore.ErrMailboxClosed, we.Msg)
+	case WireErrInvalidArg:
+		return wrapSentinel(statestore.ErrInvalidArg, we.Msg)
 
 	case WireErrEngineClosed:
 		return wrapSentinel(engine.ErrEngineClosed, we.Msg)
@@ -1014,11 +894,75 @@ func (r *binReader) getClientHeader() (ClientHeader, error) {
 	return h, nil
 }
 
+func (w *binWriter) putKey128(k statestore.Key128) {
+	w.buf = append(w.buf, k[:]...)
+}
+
+func (r *binReader) getKey128() (statestore.Key128, error) {
+	var k statestore.Key128
+	if len(r.b)-r.off < 16 {
+		return k, fmt.Errorf("%w: truncated key128", ErrInvalidMessage)
+	}
+	copy(k[:], r.b[r.off:r.off+16])
+	r.off += 16
+	return k, nil
+}
+
+func (w *binWriter) putRecordKeys(keys statestore.RecordKeys) {
+	w.putUint16(uint16(len(keys.LocalKeys)))
+	for _, k := range keys.LocalKeys {
+		w.putKey128(k)
+	}
+	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" {
+		w.putBool(true)
+		w.putString(keys.GlobalKey.Namespace)
+		w.putString(keys.GlobalKey.Key)
+	} else {
+		w.putBool(false)
+	}
+}
+
+func (r *binReader) getRecordKeys() (statestore.RecordKeys, error) {
+	var keys statestore.RecordKeys
+	n, err := r.getUint16()
+	if err != nil {
+		return keys, err
+	}
+	if int(n)*16 > r.remaining() {
+		return keys, fmt.Errorf("%w: implausible local key count %d", ErrInvalidMessage, n)
+	}
+	if n > 0 {
+		keys.LocalKeys = make([]statestore.Key128, n)
+		for i := range keys.LocalKeys {
+			if keys.LocalKeys[i], err = r.getKey128(); err != nil {
+				return keys, err
+			}
+		}
+	}
+	hasGlobal, err := r.getBool()
+	if err != nil {
+		return keys, err
+	}
+	if hasGlobal {
+		ns, err := r.getString()
+		if err != nil {
+			return keys, err
+		}
+		k, err := r.getString()
+		if err != nil {
+			return keys, err
+		}
+		keys.GlobalKey = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
+	}
+	return keys, nil
+}
+
 // CreateRunReq carries a run-creation request to the owning run shard.
 type CreateRunReq struct {
 	Header      ClientHeader
 	IfNotExists bool
 	State       statev2.CreateState
+	Keys        statestore.RecordKeys
 }
 
 // CreateRunResp carries the resulting State and structured error for CreateRun.
@@ -1070,6 +1014,7 @@ func appendCreateRunReq(dst []byte, req CreateRunReq) ([]byte, error) {
 		}
 		w.putBytes(raw)
 	}
+	w.putRecordKeys(req.Keys)
 	return w.buf, nil
 }
 
@@ -1133,6 +1078,10 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 			}
 			req.State.StepInputs[i] = state.MemoizedStep{ID: id, Data: json.RawMessage(raw)}
 		}
+	}
+
+	if req.Keys, err = r.getRecordKeys(); err != nil {
+		return req, err
 	}
 
 	if err := r.checkDone(); err != nil {
@@ -1990,6 +1939,7 @@ func DecodeDeleteRunReq(b []byte) (DeleteRunReq, error) {
 type MigrateRunReq struct {
 	Header ClientHeader
 	State  statev2.MigrateState
+	Keys   statestore.RecordKeys
 }
 
 // EncodeMigrateRunReq encodes MigrateRunReq.
@@ -2010,6 +1960,7 @@ func EncodeMigrateRunReq(req MigrateRunReq) ([]byte, error) {
 		return nil, err
 	}
 	w.putBytes(inboxRaw)
+	w.putRecordKeys(req.Keys)
 	return w.buf, nil
 }
 
@@ -2051,80 +2002,13 @@ func DecodeMigrateRunReq(b []byte) (MigrateRunReq, error) {
 			return req, fmt.Errorf("%w: unmarshal migrate inbox waits: %v", ErrInvalidMessage, err)
 		}
 	}
-	if err := r.checkDone(); err != nil {
-		return req, err
-	}
-	return req, nil
-}
-
-// ConsumePauseReq carries a ConsumePause RPC to the owning run shard.
-type ConsumePauseReq struct {
-	Header  ClientHeader
-	ID      statev2.ID
-	DataKey string
-	Data    []byte
-}
-
-// EncodeConsumePauseReq encodes ConsumePauseReq.
-func EncodeConsumePauseReq(req ConsumePauseReq) []byte {
-	w := newBinWriter(112 + len(req.DataKey) + len(req.Data))
-	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putString(req.DataKey)
-	w.putBytes(req.Data)
-	return w.buf
-}
-
-// DecodeConsumePauseReq decodes ConsumePauseReq.
-func DecodeConsumePauseReq(b []byte) (ConsumePauseReq, error) {
-	r := newBinReader(b)
-	var req ConsumePauseReq
-	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
-		return req, err
-	}
-	if req.ID, err = r.getStateID(); err != nil {
-		return req, err
-	}
-	if req.DataKey, err = r.getString(); err != nil {
-		return req, err
-	}
-	if req.Data, err = r.getBytes(); err != nil {
+	if req.Keys, err = r.getRecordKeys(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
 	return req, nil
-}
-
-// EncodeConsumePauseResp encodes a ConsumePauseResult response.
-func EncodeConsumePauseResp(res state.ConsumePauseResult, err error) []byte {
-	w := newBinWriter(36)
-	w.putWireError(EncodeWireError(err))
-	w.putBool(res.DidConsume)
-	w.putBool(res.HasPendingSteps)
-	return w.buf
-}
-
-// DecodeConsumePauseResp decodes a ConsumePauseResult response.
-func DecodeConsumePauseResp(b []byte) (state.ConsumePauseResult, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
-	if err != nil {
-		return state.ConsumePauseResult{}, err
-	}
-	var res state.ConsumePauseResult
-	if res.DidConsume, err = r.getBool(); err != nil {
-		return res, err
-	}
-	if res.HasPendingSteps, err = r.getBool(); err != nil {
-		return res, err
-	}
-	if err := r.checkDone(); err != nil {
-		return res, err
-	}
-	return res, DecodeWireError(we)
 }
 
 // DeferSubOp identifies the specific defer operation multiplexed on MsgDeferOp.
@@ -2138,7 +2022,7 @@ const (
 	DeferOpLoadMeta     DeferSubOp = 5
 )
 
-// DeferOpReq carries any statev2.RunService defer operation.
+// DeferOpReq carries any defer operation.
 type DeferOpReq struct {
 	Header   ClientHeader
 	SubOp    DeferSubOp
@@ -2147,6 +2031,7 @@ type DeferOpReq struct {
 	FnSlug   string
 	HashedID string
 	Status   enums.DeferStatus
+	Limits   statestore.SubRecordLimits
 }
 
 // DeferOpResp carries the response for any DeferSubOp.
@@ -2166,12 +2051,16 @@ func EncodeDeferOpReq(req DeferOpReq) []byte {
 	switch req.SubOp {
 	case DeferOpSave:
 		w.putDefer(req.Defer)
+		w.putInt32(int32(req.Limits.MaxCount))
+		w.putInt64(req.Limits.MaxAggBytes)
 	case DeferOpSetStatus:
 		w.putString(req.HashedID)
 		w.putInt32(int32(req.Status))
 	case DeferOpSaveRejected:
 		w.putString(req.FnSlug)
 		w.putString(req.HashedID)
+		w.putInt32(int32(req.Limits.MaxCount))
+		w.putInt64(req.Limits.MaxAggBytes)
 	}
 	return w.buf
 }
@@ -2197,6 +2086,18 @@ func DecodeDeferOpReq(b []byte) (DeferOpReq, error) {
 		if req.Defer, err = r.getDefer(); err != nil {
 			return req, err
 		}
+		maxCount, err := r.getInt32()
+		if err != nil {
+			return req, err
+		}
+		maxAgg, err := r.getInt64()
+		if err != nil {
+			return req, err
+		}
+		req.Limits = statestore.SubRecordLimits{
+			MaxCount:    int(maxCount),
+			MaxAggBytes: maxAgg,
+		}
 	case DeferOpSetStatus:
 		if req.HashedID, err = r.getString(); err != nil {
 			return req, err
@@ -2212,6 +2113,18 @@ func DecodeDeferOpReq(b []byte) (DeferOpReq, error) {
 		}
 		if req.HashedID, err = r.getString(); err != nil {
 			return req, err
+		}
+		maxCount, err := r.getInt32()
+		if err != nil {
+			return req, err
+		}
+		maxAgg, err := r.getInt64()
+		if err != nil {
+			return req, err
+		}
+		req.Limits = statestore.SubRecordLimits{
+			MaxCount:    int(maxCount),
+			MaxAggBytes: maxAgg,
 		}
 	case DeferOpLoad, DeferOpLoadMeta:
 	default:
@@ -2523,34 +2436,35 @@ const (
 	FinalizationClaimRenew FinalizationClaimSubOp = 3
 )
 
-// FinalizationClaimReq requests acquiring or releasing a run's finalization
-// claim. HandleID carries the durable WAL-replicated fencing token returned by
+// FinalizationClaimReq requests acquiring or releasing a fencing lease on a
+// shard. HandleID carries the durable WAL-replicated fencing token returned by
 // FinalizationClaimAcquire.
 type FinalizationClaimReq struct {
 	Header   ClientHeader
 	SubOp    FinalizationClaimSubOp
-	Metadata statev2.Metadata
+	RouteID  ulid.ULID
+	Key      statestore.Key128
 	HandleID uint64
 	// TTLMS stays in the encoding so that requests from older clients decode.
 	TTLMS int64
 }
 
-// FinalizationClaimResp returns whether the claim was acquired (with the
-// durable fencing token in HandleID) and any structured error.
+// FinalizationClaimResp returns whether the lease was acquired (with the
+// durable fencing token in HandleID and expiry in ExpiresAtMS) and any error.
 type FinalizationClaimResp struct {
-	Err      WireError
-	Claimed  bool
-	HandleID uint64
+	Err         WireError
+	Claimed     bool
+	HandleID    uint64
+	ExpiresAtMS int64
 }
 
 // EncodeFinalizationClaimReq encodes FinalizationClaimReq.
 func EncodeFinalizationClaimReq(req FinalizationClaimReq) ([]byte, error) {
-	w := newBinWriter(136)
+	w := newBinWriter(96)
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
-	if err := w.putMetadata(req.Metadata); err != nil {
-		return nil, err
-	}
+	w.putULID(req.RouteID)
+	w.putKey128(req.Key)
 	w.putUint64(req.HandleID)
 	w.putInt64(req.TTLMS)
 	return w.buf, nil
@@ -2569,7 +2483,10 @@ func DecodeFinalizationClaimReq(b []byte) (FinalizationClaimReq, error) {
 		return req, err
 	}
 	req.SubOp = FinalizationClaimSubOp(op)
-	if req.Metadata, err = r.getMetadata(); err != nil {
+	if req.RouteID, err = r.getULID(); err != nil {
+		return req, err
+	}
+	if req.Key, err = r.getKey128(); err != nil {
 		return req, err
 	}
 	if req.HandleID, err = r.getUint64(); err != nil {
@@ -2588,10 +2505,11 @@ func DecodeFinalizationClaimReq(b []byte) (FinalizationClaimReq, error) {
 
 // EncodeFinalizationClaimResp encodes FinalizationClaimResp.
 func EncodeFinalizationClaimResp(resp FinalizationClaimResp) []byte {
-	w := newBinWriter(40)
+	w := newBinWriter(48)
 	w.putWireError(resp.Err)
 	w.putBool(resp.Claimed)
 	w.putUint64(resp.HandleID)
+	w.putInt64(resp.ExpiresAtMS)
 	return w.buf
 }
 
@@ -2609,19 +2527,23 @@ func DecodeFinalizationClaimResp(b []byte) (FinalizationClaimResp, error) {
 	if resp.HandleID, err = r.getUint64(); err != nil {
 		return resp, err
 	}
+	if r.remaining() > 0 {
+		if resp.ExpiresAtMS, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+	}
 	if err := r.checkDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
 }
 
-// IdemClaimReq claims an idempotency key on an authoritative IdemShard.
+// IdemClaimReq claims a global TTL key on an authoritative IdemShard.
 type IdemClaimReq struct {
 	Header    ClientHeader
 	AccountID string
 	IdemKey   string
 	RunID     ulid.ULID
-	TTLMS     int64
 }
 
 // IdemClaimResp returns the claim outcome and associated RunID.
@@ -2633,12 +2555,11 @@ type IdemClaimResp struct {
 
 // EncodeIdemClaimReq encodes IdemClaimReq.
 func EncodeIdemClaimReq(req IdemClaimReq) []byte {
-	w := newBinWriter(64 + len(req.AccountID) + len(req.IdemKey))
+	w := newBinWriter(56 + len(req.AccountID) + len(req.IdemKey))
 	w.putClientHeader(req.Header)
 	w.putString(req.AccountID)
 	w.putString(req.IdemKey)
 	w.putULID(req.RunID)
-	w.putInt64(req.TTLMS)
 	return w.buf
 }
 
@@ -2657,9 +2578,6 @@ func DecodeIdemClaimReq(b []byte) (IdemClaimReq, error) {
 		return req, err
 	}
 	if req.RunID, err = r.getULID(); err != nil {
-		return req, err
-	}
-	if req.TTLMS, err = r.getInt64(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -2699,21 +2617,23 @@ func DecodeIdemClaimResp(b []byte) (IdemClaimResp, error) {
 	return resp, nil
 }
 
-// IdemLookupReq looks up an idempotency key on an IdemShard (or fallback RunShard).
+// IdemLookupReq looks up a global key on an IdemShard or a local key on a RunShard.
 type IdemLookupReq struct {
 	Header    ClientHeader
-	ID        statev2.ID
-	AccountID string
-	IdemKey   string
+	RouteID   ulid.ULID
+	LocalKey  statestore.Key128
+	Namespace string
+	Key       string
 }
 
 // EncodeIdemLookupReq encodes IdemLookupReq.
 func EncodeIdemLookupReq(req IdemLookupReq) []byte {
-	w := newBinWriter(128 + len(req.AccountID) + len(req.IdemKey))
+	w := newBinWriter(80 + len(req.Namespace) + len(req.Key))
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putString(req.AccountID)
-	w.putString(req.IdemKey)
+	w.putULID(req.RouteID)
+	w.putKey128(req.LocalKey)
+	w.putString(req.Namespace)
+	w.putString(req.Key)
 	return w.buf
 }
 
@@ -2725,13 +2645,16 @@ func DecodeIdemLookupReq(b []byte) (IdemLookupReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.RouteID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.AccountID, err = r.getString(); err != nil {
+	if req.LocalKey, err = r.getKey128(); err != nil {
 		return req, err
 	}
-	if req.IdemKey, err = r.getString(); err != nil {
+	if req.Namespace, err = r.getString(); err != nil {
+		return req, err
+	}
+	if req.Key, err = r.getString(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {

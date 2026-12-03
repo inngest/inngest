@@ -11,10 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -28,9 +27,7 @@ const (
 )
 
 var (
-	_ statev2.RunService               = (*Client)(nil)
-	_ statev2.FinalizationClaimAdapter = (*Client)(nil)
-	_ statev2.MetadataSizeIncrementer  = (*Client)(nil)
+	_ statev2.MetadataSizeIncrementer = (*Client)(nil)
 )
 
 // ClientConfig configures a State Store cluster Client.
@@ -41,7 +38,6 @@ type ClientConfig struct {
 	Clock        sys.Clock
 	MaxRetries   int
 	RetryBackoff time.Duration
-	IdemTTL      time.Duration
 }
 
 func (c ClientConfig) withDefaults() ClientConfig {
@@ -54,17 +50,14 @@ func (c ClientConfig) withDefaults() ClientConfig {
 	if c.RetryBackoff <= 0 {
 		c.RetryBackoff = defaultClientRetryBackoff
 	}
-	if c.IdemTTL <= 0 {
-		c.IdemTTL = consts.FunctionIdempotencyPeriod
-	}
 	return c
 }
 
-// Client is a drop-in statev2.RunService client for a sharded State Store
-// cluster. It caches the immutable routing Table, automatically retries on
-// primary changes and shard routing mismatches, routes large payloads over the
-// bulk transport lane, executes 2-step idempotency claims with phantom-key
-// recovery, and exposes composite LoadExecutionState and live Admin RPCs.
+// Client is a sharded State Store cluster client. It caches the immutable
+// routing Table, automatically retries on primary changes and shard routing
+// mismatches, routes large payloads over the bulk transport lane, executes
+// 2-step global TTL key claims with phantom-key recovery, and exposes composite
+// LoadExecutionState and live Admin RPCs.
 type Client struct {
 	transport    RPCTransport
 	coord        Coordinator
@@ -72,7 +65,6 @@ type Client struct {
 	clock        sys.Clock
 	maxRetries   int
 	retryBackoff time.Duration
-	idemTTL      time.Duration
 
 	table atomic.Pointer[Table]
 
@@ -98,7 +90,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		clock:        cfg.Clock,
 		maxRetries:   cfg.MaxRetries,
 		retryBackoff: cfg.RetryBackoff,
-		idemTTL:      cfg.IdemTTL,
 	}
 
 	if cfg.Coordinator != nil {
@@ -551,11 +542,12 @@ func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow
 	}
 }
 
-// --- statev2.RunService implementation ---
+// --- Record operations ---
 
-// Create executes a 2-step idempotent run creation across IdemShards[] and
-// RunShards[] with phantom-key recovery and tombstone defense-in-depth.
-func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.State, error) {
+// Create executes a 2-step idempotent record creation across IdemShards[]
+// (when keys.GlobalKey is non-nil) and RunShards[] with phantom-key recovery
+// and tombstone defense-in-depth.
+func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys) (statev2.State, error) {
 	if len(s.Events) > 0 && s.SerializedEvents.Len() > 0 {
 		return statev2.State{}, errors.New("cluster: CreateState must not specify both Events and SerializedEvents")
 	}
@@ -569,21 +561,20 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 	}
 
 	forceBulk := false
-	idemKey := cs.Metadata.Config.Idempotency
-	if idemKey != "" && len(tbl.IdemShardIDs) > 0 {
-		acctStr := cs.Metadata.ID.Tenant.AccountID.String()
+	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" && len(tbl.IdemShardIDs) > 0 {
+		ns := keys.GlobalKey.Namespace
+		gk := keys.GlobalKey.Key
 		var claimResp IdemClaimResp
 		_, err := c.routeAndCall(
 			ctx,
-			c.routeIdemFunc(acctStr, idemKey),
+			c.routeIdemFunc(ns, gk),
 			MsgIdemClaim,
 			func(_ []byte, hdr ClientHeader) ([]byte, error) {
 				return EncodeIdemClaimReq(IdemClaimReq{
 					Header:    hdr,
-					AccountID: acctStr,
-					IdemKey:   idemKey,
+					AccountID: ns,
+					IdemKey:   gk,
 					RunID:     cs.Metadata.ID.RunID,
-					TTLMS:     c.idemTTL.Milliseconds(),
 				}), nil
 			},
 			false,
@@ -605,12 +596,12 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 
 		switch claimResp.Status {
 		case IdemClaimTombstone:
-			return clientTombstoneState(cs.Metadata, claimResp.RunID), state.ErrIdentifierTombstone
+			return clientTombstoneState(cs.Metadata, claimResp.RunID), statestore.ErrTombstoned
 		case IdemClaimExists:
 			// Switch target RunID to the previously claimed RunID and proceed to
 			// RunShard Create so phantom claims are recovered and live/deleted
-			// runs return their authoritative ErrIdentifierExists or
-			// ErrIdentifierTombstone response. Use the bulk lane because the
+			// runs return their authoritative ErrAlreadyExists or
+			// ErrTombstoned response. Use the bulk lane because the
 			// existing run's metadata may exceed MaxSmallFrameBytes.
 			cs.Metadata.ID.RunID = claimResp.RunID
 			forceBulk = true
@@ -629,6 +620,7 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState) (statev2.Sta
 				Header:      hdr,
 				IfNotExists: true,
 				State:       cs,
+				Keys:        keys,
 			})
 		},
 		forceBulk,
@@ -924,9 +916,8 @@ func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask Exe
 
 // SaveStep persists step output for id. Payloads exceeding MaxSmallFrameBytes
 // automatically travel over CallBulk.
-func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte) (bool, error) {
+func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64) (bool, error) {
 	forceBulk := len(data) > MaxSmallFrameBytes
-	metaDelta := int64(state.MetadataSizeDeltaFromContext(ctx))
 	var (
 		out    bool
 		outErr error
@@ -941,7 +932,7 @@ func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, dat
 				ID:                id,
 				StepID:            stepID,
 				Data:              data,
-				MetadataSizeDelta: metaDelta,
+				MetadataSizeDelta: metaSizeDelta,
 			}), nil
 		},
 		forceBulk,
@@ -1064,9 +1055,9 @@ func (c *Client) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 	return outErr
 }
 
-// Migrate atomically installs a full run-state snapshot on the target run shard
-// over the bulk lane.
-func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState) error {
+// Migrate atomically installs a full record snapshot on the target run shard
+// over the bulk lane without claiming on IdemShard.
+func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys) error {
 	var outErr error
 	_, err := c.routeAndCall(
 		ctx,
@@ -1076,6 +1067,7 @@ func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState) error {
 			return EncodeMigrateRunReq(MigrateRunReq{
 				Header: hdr,
 				State:  s,
+				Keys:   keys,
 			})
 		},
 		true,
@@ -1090,28 +1082,26 @@ func (c *Client) Migrate(ctx context.Context, s statev2.MigrateState) error {
 	return outErr
 }
 
-// LookupIdempotency queries the authoritative IdemShard (when configured) or
-// falls back to the RunShard to return any active idempotency entry or
-// tombstone for (id.Tenant.AccountID, key).
-func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key string) (*statev2.IdempotencyEntry, error) {
+// LookupKey queries the authoritative IdemShard (when configured) for ref or
+// falls back to the RunShard specified in fallback to return any active TTL
+// key entry or tombstone.
+func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, fallback *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
 	tbl, err := c.ensureTable(ctx)
 	if err != nil {
-		return nil, err
+		return statestore.TTLKeyResult{}, err
 	}
 
-	acctStr := id.Tenant.AccountID.String()
-	if key != "" && len(tbl.IdemShardIDs) > 0 {
+	if ref.Key != "" && len(tbl.IdemShardIDs) > 0 {
 		var resp IdemClaimResp
 		_, err := c.routeAndCall(
 			ctx,
-			c.routeIdemFunc(acctStr, key),
+			c.routeIdemFunc(ref.Namespace, ref.Key),
 			MsgIdemLookup,
 			func(_ []byte, hdr ClientHeader) ([]byte, error) {
 				return EncodeIdemLookupReq(IdemLookupReq{
 					Header:    hdr,
-					ID:        id,
-					AccountID: acctStr,
-					IdemKey:   key,
+					Namespace: ref.Namespace,
+					Key:       ref.Key,
 				}), nil
 			},
 			false,
@@ -1125,38 +1115,39 @@ func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key strin
 			},
 		)
 		if err != nil {
-			return nil, err
+			return statestore.TTLKeyResult{}, err
 		}
 		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return nil, wErr
+			return statestore.TTLKeyResult{}, wErr
 		}
 		switch resp.Status {
 		case IdemClaimExists:
-			return &statev2.IdempotencyEntry{RunID: resp.RunID, IsTombstone: false}, nil
+			return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
 		case IdemClaimTombstone:
-			return &statev2.IdempotencyEntry{RunID: resp.RunID, IsTombstone: true}, nil
+			return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
 		case IdemClaimNotFound:
-			if id.RunID == (ulid.ULID{}) {
-				return nil, nil
+			if fallback == nil || fallback.RouteID == (ulid.ULID{}) {
+				return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
 			}
 		}
 	}
 
-	if id.RunID == (ulid.ULID{}) {
-		return nil, nil
+	if fallback == nil || fallback.RouteID == (ulid.ULID{}) {
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
 	}
 
 	var resp IdemClaimResp
 	_, err = c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(fallback.RouteID),
 		MsgIdemLookup,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeIdemLookupReq(IdemLookupReq{
 				Header:    hdr,
-				ID:        id,
-				AccountID: acctStr,
-				IdemKey:   key,
+				RouteID:   fallback.RouteID,
+				LocalKey:  fallback.Key,
+				Namespace: ref.Namespace,
+				Key:       ref.Key,
 			}), nil
 		},
 		false,
@@ -1170,64 +1161,15 @@ func (c *Client) LookupIdempotency(ctx context.Context, id statev2.ID, key strin
 		},
 	)
 	if err != nil {
-		return nil, err
+		return statestore.TTLKeyResult{}, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return nil, wErr
+		return statestore.TTLKeyResult{}, wErr
 	}
-	switch resp.Status {
-	case IdemClaimExists:
-		return &statev2.IdempotencyEntry{RunID: resp.RunID, IsTombstone: false}, nil
-	case IdemClaimTombstone:
-		return &statev2.IdempotencyEntry{RunID: resp.RunID, IsTombstone: true}, nil
-	default:
-		return nil, nil
-	}
-}
-
-// ConsumePause writes pause data into the run's step state on the owning shard.
-func (c *Client) ConsumePause(ctx context.Context, p state.Pause, opts state.ConsumePauseOpts) (state.ConsumePauseResult, error) {
-	if p.DataKey == "" {
-		return state.ConsumePauseResult{DidConsume: true}, nil
-	}
-	id := statev2.IDFromPause(p)
-	var raw []byte
-	if b, ok := opts.Data.([]byte); ok && json.Valid(b) {
-		raw = b
-	} else {
-		var err error
-		raw, err = json.Marshal(opts.Data)
-		if err != nil {
-			return state.ConsumePauseResult{}, fmt.Errorf("cluster: marshal pause data: %w", err)
-		}
-	}
-
-	var (
-		out    state.ConsumePauseResult
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgConsumePause,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeConsumePauseReq(ConsumePauseReq{
-				Header:  hdr,
-				ID:      id,
-				DataKey: p.DataKey,
-				Data:    raw,
-			}), nil
-		},
-		len(raw) > MaxSmallFrameBytes,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeConsumePauseResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return state.ConsumePauseResult{}, err
-	}
-	return out, outErr
+	return statestore.TTLKeyResult{
+		Status: statestore.TTLKeyStatus(resp.Status),
+		Value:  resp.RunID,
+	}, nil
 }
 
 // --- Defer operations ---
@@ -1260,11 +1202,12 @@ func (c *Client) callDeferOp(ctx context.Context, req DeferOpReq, forceBulk bool
 }
 
 // SaveDefer persists or updates a deferred run entry on the owning run shard.
-func (c *Client) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer) error {
+func (c *Client) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer, limits statestore.SubRecordLimits) error {
 	resp, err := c.callDeferOp(ctx, DeferOpReq{
-		SubOp: DeferOpSave,
-		ID:    id,
-		Defer: d,
+		SubOp:  DeferOpSave,
+		ID:     id,
+		Defer:  d,
+		Limits: limits,
 	}, len(d.Input)+len(d.Meta) > MaxSmallFrameBytes)
 	if err != nil {
 		return err
@@ -1287,12 +1230,13 @@ func (c *Client) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID str
 }
 
 // SaveRejectedDefer idempotently records a rejected defer sentinel.
-func (c *Client) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string) error {
+func (c *Client) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string, limits statestore.SubRecordLimits) error {
 	resp, err := c.callDeferOp(ctx, DeferOpReq{
 		SubOp:    DeferOpSaveRejected,
 		ID:       id,
 		FnSlug:   fnSlug,
 		HashedID: hashedID,
+		Limits:   limits,
 	}, false)
 	if err != nil {
 		return err
@@ -1434,21 +1378,22 @@ func (c *Client) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.Inb
 	return resp.WaitSet, DecodeWireError(resp.Err)
 }
 
-// --- FinalizationClaimAdapter implementation ---
+// --- Fencing Lease operations ---
 
-// ClaimFinalization acquires a first-writer-wins finalization claim on the
-// owning run shard. The claim survives run Delete until released or expired.
-func (c *Client) ClaimFinalization(ctx context.Context, md statev2.Metadata) (statev2.FinalizationClaim, error) {
+// AcquireLease acquires a first-writer-wins fencing lease for key on the shard
+// owning routeID. The lease survives record Delete until released or expired.
+func (c *Client) AcquireLease(ctx context.Context, routeID ulid.ULID, key statestore.Key128) (statestore.Lease, error) {
 	var resp FinalizationClaimResp
 	_, err := c.routeAndCallWithPolicy(
 		ctx,
-		c.routeRunFunc(md.ID.RunID),
+		c.routeRunFunc(routeID),
 		MsgFinalizationClaim,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeFinalizationClaimReq(FinalizationClaimReq{
-				Header:   hdr,
-				SubOp:    FinalizationClaimAcquire,
-				Metadata: md,
+				Header:  hdr,
+				SubOp:   FinalizationClaimAcquire,
+				RouteID: routeID,
+				Key:     key,
 			})
 		},
 		false,
@@ -1463,33 +1408,36 @@ func (c *Client) ClaimFinalization(ctx context.Context, md statev2.Metadata) (st
 		},
 	)
 	if err != nil {
-		return statev2.FinalizationClaim{}, err
+		return statestore.Lease{}, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return statev2.FinalizationClaim{}, wErr
+		return statestore.Lease{}, wErr
 	}
-	if !resp.Claimed {
-		return statev2.NewFinalizationClaim(false, nil), nil
-	}
-
-	handleID := resp.HandleID
-	return statev2.NewFinalizationClaim(true, func(relCtx context.Context) error {
-		return c.releaseFinalizationClaim(relCtx, md, handleID)
-	}), nil
+	return statestore.Lease{
+		Token:       resp.HandleID,
+		Acquired:    resp.Claimed,
+		ExpiresAtMS: resp.ExpiresAtMS,
+	}, nil
 }
 
-func (c *Client) releaseFinalizationClaim(ctx context.Context, md statev2.Metadata, handleID uint64) error {
+// ReleaseLease durably releases the fencing lease identified by (routeID, key)
+// if its active fencing token matches token.
+func (c *Client) ReleaseLease(ctx context.Context, routeID ulid.ULID, key statestore.Key128, token uint64) error {
+	if token == 0 {
+		return nil
+	}
 	var resp FinalizationClaimResp
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(md.ID.RunID),
+		c.routeRunFunc(routeID),
 		MsgFinalizationClaim,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeFinalizationClaimReq(FinalizationClaimReq{
 				Header:   hdr,
 				SubOp:    FinalizationClaimRelease,
-				Metadata: md,
-				HandleID: handleID,
+				RouteID:  routeID,
+				Key:      key,
+				HandleID: token,
 			})
 		},
 		false,

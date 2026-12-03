@@ -12,10 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/consts"
-	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -701,16 +699,15 @@ const (
 	recentDeleteMaxAgeMS       = int64(10 * 60 * 1000) // 10 minutes
 )
 
-// DeletedTombstoneInfo captures the idempotency metadata of a recently deleted
-// run so a newly promoted primary can re-emit idempotency tombstones for recent
-// deletes without requiring an additional WAL record type.
+// DeletedTombstoneInfo captures the global TTL key metadata of a recently
+// deleted record so a newly promoted primary can re-emit global tombstones for
+// recent deletes without requiring an additional WAL record type.
 type DeletedTombstoneInfo struct {
-	RunID        ulid.ULID
-	AccountID    uuid.UUID
-	IdemKey      string
-	PrevIdemKeys []string
-	ExpiresAtMS  int64
-	DeletedAtMS  int64
+	RunID          ulid.ULID
+	GlobalKey      statestore.GlobalKeyRef
+	PrevGlobalKeys []statestore.GlobalKeyRef
+	ExpiresAtMS    int64
+	DeletedAtMS    int64
 }
 
 func (e *Engine) recordRecentDeletedTombstone(info DeletedTombstoneInfo) {
@@ -1317,12 +1314,6 @@ func (e *Engine) applyWALRecord(
 		}
 		runID := dec.State.Metadata.ID.RunID
 		expiresAtMS := dec.IdemExpiresAtMS
-		ik := idemKeyForRun(
-			dec.State.Metadata.ID.Tenant.AccountID,
-			dec.State.Metadata.ID.FunctionID,
-			runID,
-			dec.State.Metadata.Config.Idempotency,
-		)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[runID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1336,11 +1327,11 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		_, err = e.Create(withReplayCtx(baseCtx, &rc), dec.State)
-		if err != nil && !errors.Is(err, state.ErrIdentifierExists) && !errors.Is(err, state.ErrIdentifierTombstone) {
+		_, err = e.Create(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys)
+		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
-		if err == nil && expiresAtMS > 0 {
+		if err == nil && expiresAtMS > 0 && len(dec.Keys.LocalKeys) > 0 {
 			if !holdLifecycle {
 				e.lifecycleMu.RLock(0)
 				defer e.lifecycleMu.RUnlock(0)
@@ -1348,7 +1339,11 @@ func (e *Engine) applyWALRecord(
 					return ErrEngineClosed
 				}
 			}
-			return e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, dec.NowMS)
+			for _, lk := range dec.Keys.LocalKeys {
+				if rErr := e.restoreIdemWithSpill(idemKey(lk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); rErr != nil {
+					return rErr
+				}
+			}
 		}
 		return nil
 
@@ -1364,14 +1359,11 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		sctx := withReplayCtx(baseCtx, &rc)
-		if dec.MetadataSizeDelta > 0 {
-			sctx = state.WithMetadataSizeDelta(sctx, int(dec.MetadataSizeDelta))
-		}
-		_, err = e.SaveStep(sctx, dec.ID, dec.StepID, dec.Data)
+		_, err = e.SaveStep(sctx, dec.ID, dec.StepID, dec.Data, dec.MetadataSizeDelta)
 		if err != nil &&
-			!statev2.IsRunNotFound(err) &&
-			!errors.Is(err, statev2.ErrIdempotentResponse) &&
-			!errors.Is(err, statev2.ErrDuplicateResponse) {
+			!errors.Is(err, statestore.ErrNotFound) &&
+			!errors.Is(err, statestore.ErrIdempotentItem) &&
+			!errors.Is(err, statestore.ErrDuplicateItem) {
 			return err
 		}
 		return nil
@@ -1388,7 +1380,7 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		err = e.SavePending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
-		if err != nil && !statev2.IsRunNotFound(err) {
+		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
@@ -1405,7 +1397,7 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		err = e.UpdateMetadata(withReplayCtx(baseCtx, &rc), dec.ID, dec.Config)
-		if err != nil && !statev2.IsRunNotFound(err) {
+		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
@@ -1422,7 +1414,7 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		err = e.IncrementMetadataSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
-		if err != nil && !statev2.IsRunNotFound(err) {
+		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
@@ -1438,12 +1430,11 @@ func (e *Engine) applyWALRecord(
 				expMS = dec.Tombs[0].ExpiresAtMS
 			}
 			e.recordRecentDeletedTombstone(DeletedTombstoneInfo{
-				RunID:        dec.ID.RunID,
-				AccountID:    dec.ID.Tenant.AccountID,
-				IdemKey:      dec.IdemKey,
-				PrevIdemKeys: dec.PrevIdemKeys,
-				ExpiresAtMS:  expMS,
-				DeletedAtMS:  dec.NowMS,
+				RunID:          dec.ID.RunID,
+				GlobalKey:      dec.GlobalKey,
+				PrevGlobalKeys: dec.PrevGlobalKeys,
+				ExpiresAtMS:    expMS,
+				DeletedAtMS:    dec.NowMS,
 			})
 		}
 		if coldFlushedLSN != nil {
@@ -1514,21 +1505,21 @@ func (e *Engine) applyWALRecord(
 		dctx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
 		case deferSubSave:
-			err = e.SaveDefer(dctx, dec.ID, dec.Defer)
+			err = e.SaveDefer(dctx, dec.ID, dec.Defer, dec.Limits)
 			if err != nil &&
-				!statev2.IsRunNotFound(err) &&
-				!errors.Is(err, statev2.ErrDeferLimitExceeded) &&
-				!errors.Is(err, statev2.ErrDeferInputAggregateExceeded) {
+				!errors.Is(err, statestore.ErrNotFound) &&
+				!errors.Is(err, statestore.ErrLimitExceeded) &&
+				!errors.Is(err, statestore.ErrAggregateExceeded) {
 				return err
 			}
 		case deferSubSetStatus:
 			err = e.SetDeferStatus(dctx, dec.ID, dec.HashedID, dec.Status)
-			if err != nil && !statev2.IsRunNotFound(err) && !errors.Is(err, errDeferNotFound) {
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) && !errors.Is(err, statestore.ErrSubRecordNotFound) {
 				return err
 			}
 		case deferSubSaveRejected:
-			err = e.SaveRejectedDefer(dctx, dec.ID, dec.FnSlug, dec.HashedID)
-			if err != nil && !statev2.IsRunNotFound(err) && !errors.Is(err, statev2.ErrDeferLimitExceeded) {
+			err = e.SaveRejectedDefer(dctx, dec.ID, dec.FnSlug, dec.HashedID, dec.Limits)
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) && !errors.Is(err, statestore.ErrLimitExceeded) {
 				return err
 			}
 		}
@@ -1550,31 +1541,31 @@ func (e *Engine) applyWALRecord(
 		case inboxSubSaveMessage:
 			_, err = e.SaveInboxMessage(ictx, dec.ID, dec.Msg)
 			if err != nil &&
-				!statev2.IsRunNotFound(err) &&
-				!errors.Is(err, statev2.ErrInboxClosed) &&
-				!errors.Is(err, statev2.ErrDuplicateResponse) &&
-				!errors.Is(err, statev2.ErrInboxStepsFull) &&
-				!errors.Is(err, statev2.ErrInboxStateFull) {
+				!errors.Is(err, statestore.ErrNotFound) &&
+				!errors.Is(err, statestore.ErrMailboxClosed) &&
+				!errors.Is(err, statestore.ErrDuplicateItem) &&
+				!errors.Is(err, statestore.ErrLimitExceeded) &&
+				!errors.Is(err, statestore.ErrAggregateExceeded) {
 				return err
 			}
 		case inboxSubRecordWait:
 			_, err = e.RecordInboxWait(ictx, dec.ID, dec.Wait)
-			if err != nil && !statev2.IsRunNotFound(err) {
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case inboxSubTimeoutWait:
 			_, err = e.TimeoutInboxWait(ictx, dec.ID, dec.Inbox, dec.WaitID, dec.Data)
-			if err != nil && !statev2.IsRunNotFound(err) {
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case inboxSubClose:
 			_, _, err = e.CloseInbox(ictx, dec.ID, dec.Closing)
-			if err != nil && !statev2.IsRunNotFound(err) {
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case inboxSubDeleteWait:
 			err = e.DeleteInboxWait(ictx, dec.ID, dec.Inbox, dec.WaitID)
-			if err != nil && !statev2.IsRunNotFound(err) {
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		}
@@ -1598,13 +1589,13 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.State, dec.Idem); err != nil {
+		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys, dec.Idem); err != nil {
 			return err
 		}
 		expiresAtMS := dec.Idem.expiresAtMS
 		if expiresAtMS <= 0 {
 			createdMS := runCreatedAtMS(runID, uint32(max(dec.NowMS/1000, 0)))
-			expiresAtMS = createdMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+			expiresAtMS = createdMS + e.keyTTL.Milliseconds()
 		}
 		if dec.NowMS >= expiresAtMS {
 			return nil
@@ -1616,24 +1607,15 @@ func (e *Engine) applyWALRecord(
 				return ErrEngineClosed
 			}
 		}
-		md := dec.State.Metadata
 		if dec.Idem.hasLive {
-			ik := idemKeyForRun(md.ID.Tenant.AccountID, md.ID.FunctionID, runID, md.Config.Idempotency)
-			if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
-				return err
+			for _, lk := range dec.Keys.LocalKeys {
+				if err := e.restoreIdemWithSpill(idemKey(lk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
+					return err
+				}
 			}
 		}
-		if dec.Idem.hasImplicit {
-			ik := implicitIdemKey(md.ID.Tenant.AccountID, md.ID.FunctionID, runID)
-			if err := e.restoreIdemWithSpill(ik, runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
-				return err
-			}
-		}
-		for _, pk := range dec.Idem.prevKeys {
-			if pk == "" {
-				continue
-			}
-			if err := e.restoreIdemWithSpill(explicitIdemKey(md.ID.Tenant.AccountID, pk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
+		for _, pk := range dec.Idem.prevLocalKeys {
+			if err := e.restoreIdemWithSpill(idemKey(pk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
 				return err
 			}
 		}
@@ -2543,6 +2525,8 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 		idem.PreFault()
 		claims.PreFault()
 	}
+	idem.keyTTLMS = e.keyTTL.Milliseconds()
+	idem.deletedRecordTTLMS = e.deletedRecordTTL.Milliseconds()
 	claims.claimTTLMS = e.claimTTL.Milliseconds()
 	if e.claims != nil {
 		claims.advanceNextToken(e.claims.nextToken.Load())
@@ -3021,7 +3005,7 @@ type ExecutionStateSnapshot struct {
 }
 
 // LoadExecutionStateRaw acquires the run's sprig lock once, enforces committed
-// visibility via waitSlotCommitted, returns statev2.ErrRunNotFound consistently
+// visibility via waitSlotCommitted, returns statestore.ErrNotFound consistently
 // when the run is missing (regardless of mask bits), and gathers all requested
 // components alongside CommittedLSN in a single tear-free view.
 func (e *Engine) LoadExecutionStateRaw(ctx context.Context, id statev2.ID, mask uint32) (ExecutionStateSnapshot, error) {
@@ -3045,7 +3029,7 @@ func (e *Engine) LoadExecutionStateRaw(ctx context.Context, id statev2.ID, mask 
 		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
-			return ExecutionStateSnapshot{}, statev2.ErrRunNotFound
+			return ExecutionStateSnapshot{}, statestore.ErrNotFound
 		}
 
 		runLSN := e.CommittedLSN()

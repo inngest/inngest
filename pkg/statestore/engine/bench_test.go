@@ -83,7 +83,7 @@ func TestOffHeapGCProof(t *testing.T) {
 				FunctionID: fn,
 				Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
 			}
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -97,7 +97,7 @@ func TestOffHeapGCProof(t *testing.T) {
 				t.Fatalf("Create %d: %v", i, err)
 			}
 			for s := 0; s < stepsPerRun; s++ {
-				if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", s), payload); err != nil {
+				if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", s), payload, 0); err != nil {
 					t.Fatalf("SaveStep %d/%d: %v", i, s, err)
 				}
 			}
@@ -170,10 +170,10 @@ func TestOffHeapGCProof(t *testing.T) {
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("warm-%d", i)}),
 			}
-			if _, err := eng.Create(ctx, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
+			if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
 				t.Fatalf("warmup Create %d: %v", i, err)
 			}
-			if _, err := eng.ClaimFinalization(ctx, md); err != nil {
+			if _, err := testClaim(ctx, eng, md); err != nil {
 				t.Fatalf("warmup ClaimFinalization %d: %v", i, err)
 			}
 			if err := eng.Delete(ctx, id); err != nil {
@@ -209,10 +209,10 @@ func TestOffHeapGCProof(t *testing.T) {
 					Idempotency:     idemKey,
 				}),
 			}
-			if _, err := eng.Create(ctx, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
+			if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
 				t.Fatalf("Create %d: %v", i, err)
 			}
-			claim, err := eng.ClaimFinalization(ctx, md)
+			claim, err := testClaim(ctx, eng, md)
 			if err != nil || !claim.Claimed() {
 				t.Fatalf("ClaimFinalization %d = (%v, %v), want (true, nil)", i, claim.Claimed(), err)
 			}
@@ -294,7 +294,7 @@ func BenchmarkEngineCreate(b *testing.B) {
 		}
 		id := baseID
 		id.RunID = rng.NewULID(uint64(clock.NowMS()))
-		_, err := eng.Create(ctx, statev2.CreateState{
+		_, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID: id,
 				Config: *statev2.InitConfig(&statev2.Config{
@@ -316,7 +316,7 @@ func BenchmarkEngineSaveStep(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
 	id := benchRunID(rng, clock)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -341,7 +341,7 @@ func BenchmarkEngineSaveStep(b *testing.B) {
 			_ = eng.Delete(ctx, id)
 			clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
 			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -352,7 +352,7 @@ func BenchmarkEngineSaveStep(b *testing.B) {
 			}
 			b.StartTimer()
 		}
-		if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0); err != nil {
 			b.Fatalf("SaveStep: %v", err)
 		}
 	}
@@ -362,7 +362,7 @@ func BenchmarkEngineLoadMetadata(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
 	id := benchRunID(rng, clock)
-	_, _ = eng.Create(ctx, statev2.CreateState{
+	_, _ = testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -370,7 +370,7 @@ func BenchmarkEngineLoadMetadata(b *testing.B) {
 		Events: []json.RawMessage{json.RawMessage(`{"name":"bench/md"}`)},
 	})
 	for i := 0; i < 10; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", i), []byte(`{"data":"ok"}`))
+		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", i), []byte(`{"data":"ok"}`), 0)
 	}
 
 	b.ResetTimer()
@@ -385,7 +385,7 @@ func BenchmarkEngineLoadSteps(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
 	id := benchRunID(rng, clock)
-	_, _ = eng.Create(ctx, statev2.CreateState{
+	_, _ = testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -395,7 +395,7 @@ func BenchmarkEngineLoadSteps(b *testing.B) {
 	payload := bytes.Repeat([]byte("b"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 20; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%02d", i), payload)
+		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%02d", i), payload, 0)
 	}
 
 	b.ResetTimer()
@@ -410,7 +410,7 @@ func BenchmarkEngineLoadStepsWithIDs(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
 	id := benchRunID(rng, clock)
-	_, _ = eng.Create(ctx, statev2.CreateState{
+	_, _ = testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -420,7 +420,7 @@ func BenchmarkEngineLoadStepsWithIDs(b *testing.B) {
 	payload := bytes.Repeat([]byte("c"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 100; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%03d", i), payload)
+		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%03d", i), payload, 0)
 	}
 	want := []string{"s-005", "s-050", "s-099"}
 
@@ -446,7 +446,7 @@ func BenchmarkEngineDelete(b *testing.B) {
 			id := baseID
 			id.RunID = rng.NewULID(uint64(clock.NowMS()))
 			ids[i] = id
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -455,7 +455,7 @@ func BenchmarkEngineDelete(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("refill Create: %v", err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"data":"ok"}`)); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"data":"ok"}`), 0); err != nil {
 				b.Fatalf("refill SaveStep: %v", err)
 			}
 		}
@@ -493,7 +493,7 @@ func BenchmarkEngineMixedLifecycle(b *testing.B) {
 		}
 		id := baseID
 		id.RunID = rng.NewULID(uint64(clock.NowMS()))
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -502,10 +502,10 @@ func BenchmarkEngineMixedLifecycle(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("Create: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 			b.Fatalf("SaveStep 1: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s2", payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
 			b.Fatalf("SaveStep 2: %v", err)
 		}
 		if _, err := eng.LoadMetadata(ctx, id); err != nil {
@@ -576,7 +576,7 @@ func BenchmarkEngineCreateParallel(b *testing.B) {
 			}
 			id := baseID
 			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			_, err := eng.Create(ctx, statev2.CreateState{
+			_, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID: id,
 					Config: *statev2.InitConfig(&statev2.Config{
@@ -624,7 +624,7 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 				AccountID: rng.NewUUID(),
 			},
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -642,7 +642,7 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 				_ = eng.Delete(ctx, id)
 				clock.ms.Add(200_000)
 				id.RunID = rng.NewULID(uint64(clock.NowMS()))
-				if _, err := eng.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID:     id,
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -653,7 +653,7 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 					return
 				}
 			}
-			if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0); err != nil {
 				b.Errorf("SaveStep: %v", err)
 				return
 			}
@@ -692,7 +692,7 @@ func BenchmarkEngineMixedLifecycleParallel(b *testing.B) {
 			ops++
 			id := baseID
 			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
@@ -702,11 +702,11 @@ func BenchmarkEngineMixedLifecycleParallel(b *testing.B) {
 				b.Errorf("Create: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 				b.Errorf("SaveStep 1: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s2", payload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0); err != nil {
 				b.Errorf("SaveStep 2: %v", err)
 				return
 			}

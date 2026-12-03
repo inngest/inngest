@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -136,7 +136,7 @@ func (h *replayDiffHarness) step() error {
 	roll := h.rng.IntN(100)
 	switch {
 	case roll < 14:
-		_, err := h.eng.Create(h.ctx, statev2.CreateState{
+		_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op, Idempotency: k}),
@@ -144,13 +144,13 @@ func (h *replayDiffHarness) step() error {
 			Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"op":%d}`, op))},
 		})
 		h.history = append(h.history, fmt.Sprintf("op=%d Create(%s,%q)=%v", op, h.runName(id), k, err))
-		if err != nil && !errors.Is(err, state.ErrIdentifierExists) && !errors.Is(err, state.ErrIdentifierTombstone) {
+		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
 	case roll < 26:
 		// create a fresh run with a key that other runs used before.
 		fresh := h.newRunID()
-		_, err := h.eng.Create(h.ctx, statev2.CreateState{
+		_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     fresh,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op, Idempotency: k}),
@@ -158,14 +158,14 @@ func (h *replayDiffHarness) step() error {
 			Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"fresh":%d}`, op))},
 		})
 		h.history = append(h.history, fmt.Sprintf("op=%d CreateFresh(%s,%q)=%v", op, h.runName(fresh), k, err))
-		if err != nil && !errors.Is(err, state.ErrIdentifierExists) && !errors.Is(err, state.ErrIdentifierTombstone) {
+		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
 		if err == nil && h.rng.IntN(2) == 0 {
 			h.pool[h.rng.IntN(len(h.pool))] = fresh
 		}
 	case roll < 46:
-		err := h.eng.Migrate(h.ctx, statev2.MigrateState{
+		err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op, Idempotency: k}),
@@ -184,9 +184,9 @@ func (h *replayDiffHarness) step() error {
 		h.stepSeq++
 		sid := fmt.Sprintf("s%d", h.stepSeq)
 		pad := makeIncompressibleJSONString(h.rng, 2+h.rng.IntN(900))
-		_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)))
+		_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)), 0)
 		h.history = append(h.history, fmt.Sprintf("op=%d SaveStep(%s,%s)=%v", op, h.runName(id), sid, err))
-		if err != nil && !statev2.IsRunNotFound(err) {
+		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 	case roll < 72:
@@ -199,7 +199,7 @@ func (h *replayDiffHarness) step() error {
 		if h.withCold {
 			err := h.eng.FlushRun(id.RunID)
 			h.history = append(h.history, fmt.Sprintf("op=%d FlushRun(%s)=%v", op, h.runName(id), err))
-			if err != nil && !statev2.IsRunNotFound(err) {
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		}
@@ -272,7 +272,7 @@ func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
 		if k == "" {
 			continue
 		}
-		ie, err := eng.LookupIdempotency(h.ctx, h.allIDs[0], k)
+		ie, err := testLookupIdem(h.ctx, eng, h.allIDs[0], k)
 		if err != nil {
 			return snap, err
 		}

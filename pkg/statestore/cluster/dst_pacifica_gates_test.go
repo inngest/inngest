@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
@@ -35,7 +35,6 @@ func assertEventually(timeout, interval time.Duration, fn func() bool) bool {
 	}
 	return fn()
 }
-
 
 // TestGateUncommittedSuffixDivergenceUnderPartition verifies end-to-end RF=3
 // uncommitted suffix divergence across cluster.Node, cluster.Controller, and
@@ -123,9 +122,9 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 		runWithClock(func() {
 			opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			_, createErr = gc.client.Create(opCtx, gateCreateState(id, idemKey, 128))
+			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 128))
 			if createErr == nil {
-				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody)
+				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0)
 			}
 		})
 		require.NoError(t, createErr)
@@ -183,14 +182,14 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 	uncommErr1 := make(chan error, 1)
 	uncommErr2 := make(chan error, 1)
 	go func() {
-		_, err := primEng.Create(uncommCtx, gateCreateState(uncomm1, "part-uncomm-1", 128))
+		_, err := extCreate(uncommCtx, primEng, gateCreateState(uncomm1, "part-uncomm-1", 128))
 		uncommErr1 <- err
 	}()
 	waitUntil(t, 3*time.Second, "f1 durably persists uncommitted LSN+1", func() bool {
 		return f1Eng.DurableLSN() >= baselineLSN+1
 	})
 	go func() {
-		_, err := primEng.Create(uncommCtx, gateCreateState(uncomm2, "part-uncomm-2", 128))
+		_, err := extCreate(uncommCtx, primEng, gateCreateState(uncomm2, "part-uncomm-2", 128))
 		uncommErr2 <- err
 	}()
 	waitUntil(t, 3*time.Second, "f1 durably persists uncommitted LSN+2", func() bool {
@@ -276,9 +275,9 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 		runWithClock(func() {
 			opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			_, createErr = gc.client.Create(opCtx, gateCreateState(id, idemKey, 128))
+			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 128))
 			if createErr == nil {
-				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody)
+				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0)
 			}
 		})
 		require.NoError(t, createErr)
@@ -513,7 +512,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 				idemKey := fmt.Sprintf("pl-%s-%d", prof.name, s)
 				opCtx, cancel := context.WithTimeout(ctx, opTimeout)
 				defer cancel()
-				if _, err := gc.client.Create(opCtx, gateCreateState(id, idemKey, 2048)); err != nil {
+				if _, err := extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 2048)); err != nil {
 					return
 				}
 				md, mdErr := gc.client.LoadMetadata(opCtx, id)
@@ -535,7 +534,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 				for stepIdx := range 2 {
 					stepKey := fmt.Sprintf("s%d-%d", s, stepIdx)
 					body := []byte(fmt.Sprintf(`{"prof":%q,"seq":%d,"step":%d,"pad":"%0512d"}`, prof.name, s, stepIdx, s))
-					if _, err := gc.client.SaveStep(opCtx, id, stepKey, body); err == nil {
+					if _, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0); err == nil {
 						ledgerMu.Lock()
 						ent.stepsAcked[stepKey] = body
 						ledgerMu.Unlock()
@@ -552,7 +551,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 					ent.metaDeltaMax += delta
 					ledgerMu.Unlock()
 				}
-				claim, claimErr := gc.client.ClaimFinalization(opCtx, md)
+				claim, claimErr := extClaim(opCtx, gc.client, md)
 				ledgerMu.Lock()
 				if claimErr != nil {
 					ent.claimAmbiguous = true
@@ -616,9 +615,9 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							_, dupErr = gc.client.Create(opCtx, gateCreateState(dupID, ent.idemKey, 64))
+							_, dupErr = extCreate(opCtx, gc.client, gateCreateState(dupID, ent.idemKey, 64))
 						})
-						require.ErrorIs(t, dupErr, state.ErrIdentifierTombstone, "%s: deleted idem %q", stage, ent.idemKey)
+						require.ErrorIs(t, dupErr, statestore.ErrTombstoned, "%s: deleted idem %q", stage, ent.idemKey)
 						continue
 					}
 					if ent.createdAcked && !ent.deleteAttempted {
@@ -654,7 +653,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							c2, c2Err = gc.client.ClaimFinalization(opCtx, md)
+							c2, c2Err = extClaim(opCtx, gc.client, md)
 						})
 						require.NoError(t, c2Err)
 						require.False(t, c2.Claimed(), "%s: duplicate ClaimFinalization on %s", stage, rid)
@@ -962,11 +961,11 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		runWithClock(func() {
 			opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			_, createErr = gc.client.Create(opCtx, gateCreateState(id, idemKey, 64))
+			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 64))
 			if createErr != nil {
 				return
 			}
-			_, stepErr = gc.client.SaveStep(opCtx, id, "big", stepPayload)
+			_, stepErr = gc.client.SaveStep(opCtx, id, "big", stepPayload, 0)
 			if stepErr != nil {
 				return
 			}
@@ -974,7 +973,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 			if mdErr != nil {
 				return
 			}
-			claim, claimErr = gc.client.ClaimFinalization(opCtx, md)
+			claim, claimErr = extClaim(opCtx, gc.client, md)
 		})
 		require.NoError(t, createErr, "Create %d", i)
 		require.NoError(t, stepErr, "SaveStep %d", i)
@@ -1040,14 +1039,14 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 	uncommErr1 := make(chan error, 1)
 	uncommErr2 := make(chan error, 1)
 	go func() {
-		_, err := primEng.Create(uncommCtx, gateCreateState(uncomm1, "bg-uncomm-1", 4096))
+		_, err := extCreate(uncommCtx, primEng, gateCreateState(uncomm1, "bg-uncomm-1", 4096))
 		uncommErr1 <- err
 	}()
 	waitUntil(t, 3*time.Second, "f1 persists uncommitted run 1", func() bool {
 		return f1Eng.DurableLSN() >= baselineLSN+1
 	})
 	go func() {
-		_, err := primEng.Create(uncommCtx, gateCreateState(uncomm2, "bg-uncomm-2", 4096))
+		_, err := extCreate(uncommCtx, primEng, gateCreateState(uncomm2, "bg-uncomm-2", 4096))
 		uncommErr2 <- err
 	}()
 	waitUntil(t, 3*time.Second, "f1 persists uncommitted run 2", func() bool {
@@ -1600,9 +1599,9 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 			stepKey := fmt.Sprintf("step-%d", s)
 			stepBody := []byte(fmt.Sprintf(`{"raft_test":true,"seq":%d}`, s))
 			opCtx, opCancel := context.WithTimeout(writerCtx, 2*time.Second)
-			_, createErr := client.Create(opCtx, gateCreateState(id, idemKey, 96))
+			_, createErr := extCreate(opCtx, client, gateCreateState(id, idemKey, 96))
 			if createErr == nil {
-				_, stepErr := client.SaveStep(opCtx, id, stepKey, stepBody)
+				_, stepErr := client.SaveStep(opCtx, id, stepKey, stepBody, 0)
 				isPost := postFailFlag.Load()
 				ledgerMu.Lock()
 				rec := ackedRecord{id: id, idemKey: idemKey, postFail: isPost}

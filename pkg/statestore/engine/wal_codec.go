@@ -10,10 +10,10 @@ import (
 	"sort"
 	"time"
 
-	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -162,6 +162,7 @@ type decodedWALCreateRun struct {
 	NowMS           int64
 	Generation      uint32
 	IdemExpiresAtMS int64
+	Keys            statestore.RecordKeys
 	State           statev2.CreateState
 }
 
@@ -232,13 +233,16 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	if flags&hdrFlagScheduledAtSet != 0 {
 		cfg.ScheduledAt = time.UnixMilli(int64(scheduledAtMS)).UTC()
 	}
-	var idemExpiresAtMS int64
+	var auxKeys metaAuxKeys
 	if len(metaAux) > 0 {
 		if err := decodeMetaAux(metaAux, &cfg); err != nil {
 			return decodedWALCreateRun{}, err
 		}
-		_, _, idemExpiresAtMS, _ = extractMetaAuxIdem(metaAux)
+		if auxKeys, err = extractMetaAuxKeys(metaAux); err != nil {
+			return decodedWALCreateRun{}, err
+		}
 	}
+	idemExpiresAtMS := auxKeys.IdemExpiresAtMS
 	statev2.InitConfig(&cfg)
 
 	evts, err := decodeEvents(encEvents)
@@ -305,13 +309,17 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	}
 
 	if idemExpiresAtMS <= 0 {
-		idemExpiresAtMS = int64(nowU) + consts.FunctionIdempotencyPeriod.Milliseconds()
+		idemExpiresAtMS = int64(nowU) + defaultKeyTTL.Milliseconds()
 	}
 
 	return decodedWALCreateRun{
 		NowMS:           int64(nowU),
 		Generation:      gen,
 		IdemExpiresAtMS: idemExpiresAtMS,
+		Keys: statestore.RecordKeys{
+			LocalKeys: auxKeys.LocalKeys,
+			GlobalKey: auxKeys.GlobalKey,
+		},
 		State: statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
@@ -569,8 +577,17 @@ type walDeleteTomb struct {
 
 const walDeleteTombSize = 16 + 8
 
-func encodeWALDeleteRun(nowMS int64, id statev2.ID, isMigration bool, gen uint32, tombs []walDeleteTomb, idemKey string, idemExpiresAtMS int64, prevIdemKeys []string) []byte {
-	buf := make([]byte, 0, 96+len(tombs)*walDeleteTombSize+2+len(idemKey)+8+2+len(prevIdemKeys)*32)
+func encodeWALDeleteRun(
+	nowMS int64,
+	id statev2.ID,
+	isMigration bool,
+	gen uint32,
+	tombs []walDeleteTomb,
+	globalKey statestore.GlobalKeyRef,
+	idemExpiresAtMS int64,
+	prevGlobalKeys []statestore.GlobalKeyRef,
+) []byte {
+	buf := make([]byte, 0, 96+len(tombs)*walDeleteTombSize+4+len(globalKey.Namespace)+len(globalKey.Key)+8+2+len(prevGlobalKeys)*48)
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
@@ -585,23 +602,27 @@ func encodeWALDeleteRun(nowMS int64, id statev2.ID, isMigration bool, gen uint32
 		buf = append(buf, tb.Key[:]...)
 		buf = appendUint64(buf, uint64(tb.ExpiresAtMS))
 	}
-	if idemKey != "" || idemExpiresAtMS > 0 || len(prevIdemKeys) > 0 {
-		if len(idemKey) <= math.MaxUint16 {
-			buf = appendUint16(buf, uint16(len(idemKey)))
-			buf = append(buf, idemKey...)
+	if globalKey.Key != "" || idemExpiresAtMS > 0 || len(prevGlobalKeys) > 0 {
+		if len(globalKey.Namespace) <= math.MaxUint16 && len(globalKey.Key) <= math.MaxUint16 {
+			buf = appendUint16(buf, uint16(len(globalKey.Namespace)))
+			buf = append(buf, globalKey.Namespace...)
+			buf = appendUint16(buf, uint16(len(globalKey.Key)))
+			buf = append(buf, globalKey.Key...)
 			buf = appendUint64(buf, uint64(idemExpiresAtMS))
-			if len(prevIdemKeys) > 0 {
-				validPrev := make([]string, 0, len(prevIdemKeys))
-				for _, pk := range prevIdemKeys {
-					if pk != "" && len(pk) <= math.MaxUint16 {
+			if len(prevGlobalKeys) > 0 {
+				validPrev := make([]statestore.GlobalKeyRef, 0, len(prevGlobalKeys))
+				for _, pk := range prevGlobalKeys {
+					if pk.Key != "" && len(pk.Namespace) <= math.MaxUint16 && len(pk.Key) <= math.MaxUint16 {
 						validPrev = append(validPrev, pk)
 					}
 				}
 				if len(validPrev) > 0 && len(validPrev) <= math.MaxUint16 {
 					buf = appendUint16(buf, uint16(len(validPrev)))
 					for _, pk := range validPrev {
-						buf = appendUint16(buf, uint16(len(pk)))
-						buf = append(buf, pk...)
+						buf = appendUint16(buf, uint16(len(pk.Namespace)))
+						buf = append(buf, pk.Namespace...)
+						buf = appendUint16(buf, uint16(len(pk.Key)))
+						buf = append(buf, pk.Key...)
 					}
 				}
 			}
@@ -616,9 +637,9 @@ type decodedWALDeleteRun struct {
 	Generation      uint32
 	IsMigration     bool
 	Tombs           []walDeleteTomb
-	IdemKey         string
+	GlobalKey       statestore.GlobalKeyRef
 	IdemExpiresAtMS int64
-	PrevIdemKeys    []string
+	PrevGlobalKeys  []statestore.GlobalKeyRef
 }
 
 func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
@@ -659,33 +680,41 @@ func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
 			off += walDeleteTombSize
 		}
 	}
-	var idemKey string
+	var globalKey statestore.GlobalKeyRef
 	var idemExpMS int64
-	var prevIdemKeys []string
+	var prevGlobalKeys []statestore.GlobalKeyRef
 	if len(src)-off >= 2 {
-		if k, nextOff, kErr := readStr16(src, off); kErr == nil {
-			idemKey = k
+		if ns, nextOff, nsErr := readStr16(src, off); nsErr == nil {
 			off = nextOff
-			if len(src)-off >= 8 {
-				if expU, nextOff2, eErr := readUint64(src, off); eErr == nil {
-					idemExpMS = int64(expU)
-					off = nextOff2
-					if len(src)-off >= 2 {
-						if nPrev, nextOff3, pErr := readUint16(src, off); pErr == nil && nPrev > 0 {
-							off = nextOff3
-							prev := make([]string, 0, nPrev)
-							okPrev := true
-							for i := uint16(0); i < nPrev; i++ {
-								pk, nextOff4, sErr := readStr16(src, off)
-								if sErr != nil {
-									okPrev = false
-									break
-								}
+			if k, nextOff2, kErr := readStr16(src, off); kErr == nil {
+				globalKey = statestore.GlobalKeyRef{Namespace: ns, Key: k}
+				off = nextOff2
+				if len(src)-off >= 8 {
+					if expU, nextOff3, eErr := readUint64(src, off); eErr == nil {
+						idemExpMS = int64(expU)
+						off = nextOff3
+						if len(src)-off >= 2 {
+							if nPrev, nextOff4, pErr := readUint16(src, off); pErr == nil && nPrev > 0 {
 								off = nextOff4
-								prev = append(prev, pk)
-							}
-							if okPrev {
-								prevIdemKeys = prev
+								prev := make([]statestore.GlobalKeyRef, 0, nPrev)
+								okPrev := true
+								for i := uint16(0); i < nPrev; i++ {
+									pns, n5, sErr := readStr16(src, off)
+									if sErr != nil {
+										okPrev = false
+										break
+									}
+									pk, n6, sErr := readStr16(src, n5)
+									if sErr != nil {
+										okPrev = false
+										break
+									}
+									off = n6
+									prev = append(prev, statestore.GlobalKeyRef{Namespace: pns, Key: pk})
+								}
+								if okPrev {
+									prevGlobalKeys = prev
+								}
 							}
 						}
 					}
@@ -699,16 +728,16 @@ func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
 		Generation:      gen,
 		IsMigration:     isMig,
 		Tombs:           tombs,
-		IdemKey:         idemKey,
+		GlobalKey:       globalKey,
 		IdemExpiresAtMS: idemExpMS,
-		PrevIdemKeys:    prevIdemKeys,
+		PrevGlobalKeys:  prevGlobalKeys,
 	}, nil
 }
 
 // --- RecDeferOp ---
 
-func encodeWALSaveDefer(nowMS int64, id statev2.ID, d statev2.Defer) ([]byte, error) {
-	buf := make([]byte, 0, 128+len(d.FnSlug)+len(d.HashedID)+len(d.Input)+len(d.Meta))
+func encodeWALSaveDefer(nowMS int64, id statev2.ID, d statev2.Defer, limits statestore.SubRecordLimits) ([]byte, error) {
+	buf := make([]byte, 0, 144+len(d.FnSlug)+len(d.HashedID)+len(d.Input)+len(d.Meta))
 	buf = append(buf, walPayloadVersion, deferSubSave)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
@@ -731,6 +760,8 @@ func encodeWALSaveDefer(nowMS int64, id statev2.ID, d statev2.Defer) ([]byte, er
 	if buf, err = appendBytes32(buf, d.Input); err != nil {
 		return nil, err
 	}
+	buf = appendUint64(buf, uint64(int64(limits.MaxCount)))
+	buf = appendUint64(buf, uint64(limits.MaxAggBytes))
 	return buf, nil
 }
 
@@ -747,8 +778,8 @@ func encodeWALSetDeferStatus(nowMS int64, id statev2.ID, hashedID string, status
 	return buf, nil
 }
 
-func encodeWALSaveRejectedDefer(nowMS int64, id statev2.ID, fnSlug, hashedID string) ([]byte, error) {
-	buf := make([]byte, 0, 100+len(fnSlug)+len(hashedID))
+func encodeWALSaveRejectedDefer(nowMS int64, id statev2.ID, fnSlug, hashedID string, limits statestore.SubRecordLimits) ([]byte, error) {
+	buf := make([]byte, 0, 116+len(fnSlug)+len(hashedID))
 	buf = append(buf, walPayloadVersion, deferSubSaveRejected)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendStateID(buf, id)
@@ -759,6 +790,8 @@ func encodeWALSaveRejectedDefer(nowMS int64, id statev2.ID, fnSlug, hashedID str
 	if buf, err = appendString16(buf, hashedID); err != nil {
 		return nil, err
 	}
+	buf = appendUint64(buf, uint64(int64(limits.MaxCount)))
+	buf = appendUint64(buf, uint64(limits.MaxAggBytes))
 	return buf, nil
 }
 
@@ -770,6 +803,7 @@ type decodedWALDeferOp struct {
 	FnSlug   string
 	HashedID string
 	Status   enums.DeferStatus
+	Limits   statestore.SubRecordLimits
 }
 
 func decodeWALDeferOp(src []byte) (decodedWALDeferOp, error) {
@@ -819,7 +853,15 @@ func decodeWALDeferOp(src []byte) (decodedWALDeferOp, error) {
 			meta = m
 			nextOff = n2
 		}
-		input, _, err := readBytes32(src, nextOff)
+		input, nextOff, err := readBytes32(src, nextOff)
+		if err != nil {
+			return decodedWALDeferOp{}, err
+		}
+		maxCountU, nextOff, err := readUint64(src, nextOff)
+		if err != nil {
+			return decodedWALDeferOp{}, err
+		}
+		maxAggU, _, err := readUint64(src, nextOff)
 		if err != nil {
 			return decodedWALDeferOp{}, err
 		}
@@ -829,6 +871,10 @@ func decodeWALDeferOp(src []byte) (decodedWALDeferOp, error) {
 			ScheduleStatus: enums.DeferStatus(int64(statusU)),
 			Input:          input,
 			Meta:           meta,
+		}
+		res.Limits = statestore.SubRecordLimits{
+			MaxCount:    int(int64(maxCountU)),
+			MaxAggBytes: int64(maxAggU),
 		}
 		return res, nil
 	case deferSubSetStatus:
@@ -848,12 +894,24 @@ func decodeWALDeferOp(src []byte) (decodedWALDeferOp, error) {
 		if err != nil {
 			return decodedWALDeferOp{}, err
 		}
-		hashedID, _, err := readStr16(src, nextOff)
+		hashedID, nextOff, err := readStr16(src, nextOff)
+		if err != nil {
+			return decodedWALDeferOp{}, err
+		}
+		maxCountU, nextOff, err := readUint64(src, nextOff)
+		if err != nil {
+			return decodedWALDeferOp{}, err
+		}
+		maxAggU, _, err := readUint64(src, nextOff)
 		if err != nil {
 			return decodedWALDeferOp{}, err
 		}
 		res.FnSlug = fnSlug
 		res.HashedID = hashedID
+		res.Limits = statestore.SubRecordLimits{
+			MaxCount:    int(int64(maxCountU)),
+			MaxAggBytes: int64(maxAggU),
+		}
 		return res, nil
 	default:
 		return decodedWALDeferOp{}, ErrCorruptFrame
@@ -1077,7 +1135,7 @@ func encodeWALMigrateRun(
 	idemFlags uint16,
 	gen uint32,
 ) ([]byte, error) {
-	flags := idemFlags & (hdrFlagHasLiveIdem | hdrFlagHasLiveImplicitIdem)
+	flags := idemFlags & hdrFlagHasLiveIdem
 	if s.Metadata.Config.HasAI {
 		flags |= hdrFlagHasAI
 	}
@@ -1211,6 +1269,7 @@ func encodeWALMigrateRun(
 type decodedWALMigrateRun struct {
 	NowMS      int64
 	Generation uint32
+	Keys       statestore.RecordKeys
 	State      statev2.MigrateState
 	Idem       migrateIdem
 }
@@ -1290,13 +1349,14 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	if flags&hdrFlagScheduledAtSet != 0 {
 		cfg.ScheduledAt = time.UnixMilli(int64(scheduledAtMS)).UTC()
 	}
-	var prevIdemKeys []string
-	var idemExpiresAtMS int64
+	var auxKeys metaAuxKeys
 	if len(metaAux) > 0 {
 		if err := decodeMetaAux(metaAux, &cfg); err != nil {
 			return decodedWALMigrateRun{}, err
 		}
-		_, prevIdemKeys, idemExpiresAtMS, _ = extractMetaAuxIdem(metaAux)
+		if auxKeys, err = extractMetaAuxKeys(metaAux); err != nil {
+			return decodedWALMigrateRun{}, err
+		}
 	}
 	statev2.InitConfig(&cfg)
 
@@ -1457,11 +1517,15 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	return decodedWALMigrateRun{
 		NowMS:      int64(nowU),
 		Generation: gen,
+		Keys: statestore.RecordKeys{
+			LocalKeys: auxKeys.LocalKeys,
+			GlobalKey: auxKeys.GlobalKey,
+		},
 		Idem: migrateIdem{
-			prevKeys:    prevIdemKeys,
-			hasLive:     flags&hdrFlagHasLiveIdem != 0,
-			hasImplicit: flags&hdrFlagHasLiveImplicitIdem != 0,
-			expiresAtMS: idemExpiresAtMS,
+			prevLocalKeys:  auxKeys.PrevLocalKeys,
+			prevGlobalKeys: auxKeys.PrevGlobalKeys,
+			hasLive:        flags&hdrFlagHasLiveIdem != 0,
+			expiresAtMS:    auxKeys.IdemExpiresAtMS,
 		},
 		State: statev2.MigrateState{
 			Metadata: statev2.Metadata{
@@ -2486,12 +2550,12 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, []coldRecoveredI
 			if err != nil {
 				return nil, false, nil, fmt.Errorf("decode cold metadata for %s: %w", item.rr.RunID, err)
 			}
-			idemKeyStr, prevKeys, err := extractIdemAndPrevKeysFromMetaAux(cm.MetaAux)
+			auxKeys, err := extractMetaAuxKeys(cm.MetaAux)
 			if err != nil {
 				return nil, false, nil, fmt.Errorf("decode cold metadata aux for %s: %w", item.rr.RunID, err)
 			}
 			item.cm = cm
-			item.sum = newColdSummary(item.rr.RunID, cm, idemKeyStr, prevKeys)
+			item.sum = newColdSummary(item.rr.RunID, cm, auxKeys, e.keyTTL.Milliseconds())
 		}
 		e.recovery.coldMetaReads += len(metaIdx)
 	}
@@ -2564,29 +2628,22 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, []coldRecoveredI
 			continue
 		}
 		cm := item.cm
-		idemKeyStr, prevKeys, _ := extractIdemAndPrevKeysFromMetaAux(cm.MetaAux)
+		auxKeys, _ := extractMetaAuxKeys(cm.MetaAux)
 		if cm.HdrFlags&hdrFlagMigrated == 0 || cm.HdrFlags&hdrFlagHasLiveIdem != 0 {
-			coldIdems = append(coldIdems, coldRecoveredIdem{
-				RunID:       rr.RunID,
-				KeyDigest:   idemKeyForRun(cm.AccountID, cm.FunctionID, rr.RunID, idemKeyStr),
-				ExpiresAtMS: expMS,
-			})
-		}
-		if cm.HdrFlags&hdrFlagHasLiveImplicitIdem != 0 {
-			coldIdems = append(coldIdems, coldRecoveredIdem{
-				RunID:       rr.RunID,
-				KeyDigest:   implicitIdemKey(cm.AccountID, cm.FunctionID, rr.RunID),
-				ExpiresAtMS: expMS,
-			})
-		}
-		for _, pk := range prevKeys {
-			if pk != "" {
+			for _, lk := range auxKeys.LocalKeys {
 				coldIdems = append(coldIdems, coldRecoveredIdem{
 					RunID:       rr.RunID,
-					KeyDigest:   explicitIdemKey(cm.AccountID, pk),
+					KeyDigest:   idemKey(lk),
 					ExpiresAtMS: expMS,
 				})
 			}
+		}
+		for _, pk := range auxKeys.PrevLocalKeys {
+			coldIdems = append(coldIdems, coldRecoveredIdem{
+				RunID:       rr.RunID,
+				KeyDigest:   idemKey(pk),
+				ExpiresAtMS: expMS,
+			})
 		}
 	}
 

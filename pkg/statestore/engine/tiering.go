@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/oklog/ulid/v2"
 )
@@ -356,11 +356,14 @@ const (
 )
 
 // newColdSummary returns the summary of the run that cm describes.
-// idemKeyStr and prevKeys are the keys in cm.MetaAux.
-func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, idemKeyStr string, prevKeys []string) coldSummary {
+// keys are the opaque TTL keys decoded from cm.MetaAux.
+func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keys metaAuxKeys, keyTTLMS int64) coldSummary {
+	if keyTTLMS <= 0 {
+		keyTTLMS = defaultKeyTTL.Milliseconds()
+	}
 	expMS := cm.IdemExpiresAtMS
 	if expMS <= 0 && cm.CreatedAtMS > 0 {
-		expMS = cm.CreatedAtMS + consts.FunctionIdempotencyPeriod.Milliseconds()
+		expMS = cm.CreatedAtMS + keyTTLMS
 	}
 	sum := coldSummary{
 		stateSize:       cm.StateSize,
@@ -374,11 +377,11 @@ func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, idemKeyStr string, pre
 		startedAtDelta:  startedAtDeltaSec(runID, cm.StartedAtMS, cm.HdrFlags&hdrFlagStartedAtSet != 0),
 		flushedLSN:      cm.FlushedLSN,
 		idemExpiresAtMS: expMS,
-		readMeta:        cm.HdrFlags&(hdrFlagMigrated|hdrFlagHasLiveImplicitIdem) != 0 || len(prevKeys) > 0,
+		readMeta:        cm.HdrFlags&hdrFlagMigrated != 0 || len(keys.PrevLocalKeys) > 0 || len(keys.LocalKeys) > 1,
 	}
-	if !sum.readMeta {
+	if !sum.readMeta && len(keys.LocalKeys) == 1 {
 		sum.hasIdem = true
-		sum.idemKey = idemKeyForRun(cm.AccountID, cm.FunctionID, runID, idemKeyStr)
+		sum.idemKey = idemKey(keys.LocalKeys[0])
 	}
 	return sum
 }
@@ -841,7 +844,7 @@ func (e *Engine) buildColdRunDataLocked(
 		return nil, err
 	}
 
-	idemKeyStr, prevKeys, idemExpMS, err := extractMetaAuxIdem(metaAux)
+	auxKeys, err := extractMetaAuxKeys(metaAux)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +867,7 @@ func (e *Engine) buildColdRunDataLocked(
 		StartedAtMS:     hdr.StartedAtMS,
 		ScheduledAtMS:   hdr.ScheduledAtMS,
 		CreatedAtMS:     runCreatedAtMS(hdr.RunID, lastTouchSec),
-		IdemExpiresAtMS: idemExpMS,
+		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
 		FlushedLSN:      flushedLSN,
 		EventSize:       hdr.EventSize,
 		StateSize:       hdr.StateSize,
@@ -882,7 +885,7 @@ func (e *Engine) buildColdRunDataLocked(
 	if err != nil {
 		return nil, err
 	}
-	sum := newColdSummary(hdr.RunID, cm, idemKeyStr, prevKeys)
+	sum := newColdSummary(hdr.RunID, cm, auxKeys, e.keyTTL.Milliseconds())
 	return &cold.ColdRunData{
 		RunID:       hdr.RunID,
 		Generation:  gen,
@@ -928,7 +931,7 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 		return nil, err
 	}
 
-	idemKeyStr, prevKeys, idemExpMS, err := extractMetaAuxIdem(metaAux)
+	auxKeys, err := extractMetaAuxKeys(metaAux)
 	if err != nil {
 		return nil, err
 	}
@@ -951,7 +954,7 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 		StartedAtMS:     hdr.StartedAtMS,
 		ScheduledAtMS:   hdr.ScheduledAtMS,
 		CreatedAtMS:     runCreatedAtMS(hdr.RunID, lastTouchSec),
-		IdemExpiresAtMS: idemExpMS,
+		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
 		FlushedLSN:      flushedLSN,
 		EventSize:       hdr.EventSize,
 		StateSize:       hdr.StateSize,
@@ -964,7 +967,7 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 		Pending:         pendingBytes,
 		Inbox:           inboxBytes,
 	}
-	sum := newColdSummary(hdr.RunID, cm, idemKeyStr, prevKeys)
+	sum := newColdSummary(hdr.RunID, cm, auxKeys, e.keyTTL.Milliseconds())
 	return &hotDeltaSnapshot{
 		coldMeta:   cm,
 		summary:    sum.encode(),
@@ -1066,7 +1069,7 @@ func (e *Engine) flushRunWithOpts(
 		slot, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() {
 			sp.mu.Unlock()
-			return false, statev2.ErrRunNotFound
+			return false, statestore.ErrNotFound
 		}
 		if ent.TierState == TierCold {
 			sp.mu.Unlock()
@@ -1546,7 +1549,7 @@ func (e *Engine) flushRunsBatch(
 		}
 		didFlush, err := e.flushRunWithOpts(runID, uint32(e.index.SprigFor(runID)), checkAge, e.nowSec(), minAgeSec)
 		if err != nil {
-			if statev2.IsRunNotFound(err) {
+			if errors.Is(err, statestore.ErrNotFound) {
 				continue
 			}
 			return flushed, err
@@ -1761,7 +1764,7 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 
 	nowMS := e.nowMS()
 	sweepCutoff := e.sweepCutoffMS()
-	idemTTLMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	idemTTLMS := e.keyTTL.Milliseconds()
 	claimTTLMS := e.claimTTL.Milliseconds()
 	if claimTTLMS <= 0 {
 		claimTTLMS = idemTTLMS
@@ -3014,10 +3017,10 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 }
 
 type runIdemInfo struct {
-	acct            uuid.UUID
-	fnID            uuid.UUID
-	idemKey         string
-	prevKeys        []string
+	localKeys       []statestore.Key128
+	prevLocalKeys   []statestore.Key128
+	globalKey       *statestore.GlobalKeyRef
+	prevGlobalKeys  []statestore.GlobalKeyRef
 	idemExpiresAtMS int64
 	isMigrated      bool
 }
@@ -3827,19 +3830,19 @@ func (e *Engine) extractIdemInfoFromCold(loc cold.ColdLoc) (runIdemInfo, error) 
 	if err != nil {
 		return runIdemInfo{}, err
 	}
-	idemKey, prevKeys, metaExpMS, err := extractMetaAuxIdem(cm.MetaAux)
+	auxKeys, err := extractMetaAuxKeys(cm.MetaAux)
 	if err != nil {
 		return runIdemInfo{}, err
 	}
 	idemExpMS := cm.IdemExpiresAtMS
 	if idemExpMS <= 0 {
-		idemExpMS = metaExpMS
+		idemExpMS = auxKeys.IdemExpiresAtMS
 	}
 	return runIdemInfo{
-		acct:            cm.AccountID,
-		fnID:            cm.FunctionID,
-		idemKey:         idemKey,
-		prevKeys:        prevKeys,
+		localKeys:       auxKeys.LocalKeys,
+		prevLocalKeys:   auxKeys.PrevLocalKeys,
+		globalKey:       auxKeys.GlobalKey,
+		prevGlobalKeys:  auxKeys.PrevGlobalKeys,
 		idemExpiresAtMS: idemExpMS,
 		isMigrated:      cm.HdrFlags&hdrFlagMigrated != 0,
 	}, nil

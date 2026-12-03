@@ -20,6 +20,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -74,7 +75,7 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 	coord := wal.NewNodeWALCoordinator(sharedW, clk)
 
 	const (
-		numShards   = 8
+		numShards    = 8
 		runsPerShard = 15
 	)
 	coldFSs := make([]*sim.SimFS, numShards)
@@ -113,11 +114,11 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 			ids := make([]statev2.ID, 0, runsPerShard)
 			for r := 0; r < runsPerShard; r++ {
 				id := makeRepRunID(uint64(shardID*1000 + uint32(r)))
-				if _, err := eng.Create(ctx, makeRepCreateState(id, fmt.Sprintf("k-%d-%d", shardID, r))); err != nil {
+				if _, err := extCreate(ctx, eng, makeRepCreateState(id, fmt.Sprintf("k-%d-%d", shardID, r))); err != nil {
 					errs <- fmt.Errorf("shard %d create %d: %w", shardID, r, err)
 					return
 				}
-				if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, r))); err != nil {
+				if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, r)), 0); err != nil {
 					errs <- fmt.Errorf("shard %d step %d: %w", shardID, r, err)
 					return
 				}
@@ -270,13 +271,13 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	}
 
 	id := makeRepRunID(1)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"ok"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"ok"`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
-	claim, err := eng.ClaimFinalization(ctx, statev2.Metadata{ID: id})
+	claim, err := extClaim(ctx, eng, statev2.Metadata{ID: id})
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -303,10 +304,10 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 
 	// Every mutating operation must fail with ErrFenced.
 	id2 := makeRepRunID(2)
-	if _, err := eng.Create(ctx, makeRepCreateState(id2, "k2")); !errors.Is(err, engine.ErrFenced) {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "k2")); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Create expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`1`)); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`1`), 0); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveStep expected ErrFenced, got %v", err)
 	}
 	if err := eng.UpdateMetadata(ctx, id, statev2.MutableConfig{HasAI: true}); !errors.Is(err, engine.ErrFenced) {
@@ -321,16 +322,16 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if err := eng.Delete(ctx, id); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Delete expected ErrFenced, got %v", err)
 	}
-	if err := eng.Migrate(ctx, statev2.MigrateState{Metadata: statev2.Metadata{ID: id2}}); !errors.Is(err, engine.ErrFenced) {
+	if err := extMigrate(ctx, eng, statev2.MigrateState{Metadata: statev2.Metadata{ID: id2}}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Migrate expected ErrFenced, got %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "h1"}); !errors.Is(err, engine.ErrFenced) {
+	if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "h1"}, extDeferLimits); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveDefer expected ErrFenced, got %v", err)
 	}
 	if err := eng.SetDeferStatus(ctx, id, "h1", enums.DeferStatusScheduled); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SetDeferStatus expected ErrFenced, got %v", err)
 	}
-	if err := eng.SaveRejectedDefer(ctx, id, "fn", "h2"); !errors.Is(err, engine.ErrFenced) {
+	if err := eng.SaveRejectedDefer(ctx, id, "fn", "h2", extDeferLimits); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveRejectedDefer expected ErrFenced, got %v", err)
 	}
 	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{Inbox: "i", StepID: "m1", Value: []byte(`1`)}); !errors.Is(err, engine.ErrFenced) {
@@ -348,7 +349,7 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if err := eng.DeleteInboxWait(ctx, id, "i", "w1"); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("DeleteInboxWait expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.ClaimFinalization(ctx, statev2.Metadata{ID: id2}); !errors.Is(err, engine.ErrFenced) {
+	if _, err := extClaim(ctx, eng, statev2.Metadata{ID: id2}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("ClaimFinalization expected ErrFenced, got %v", err)
 	}
 	if err := claim.Release(ctx); !errors.Is(err, engine.ErrFenced) {
@@ -360,7 +361,7 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if eng.IsFenced() || eng.Term() != 4 {
 		t.Fatalf("after Unfence(4): fenced=%v term=%d", eng.IsFenced(), eng.Term())
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"resumed"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"resumed"`), 0); err != nil {
 		t.Fatalf("SaveStep after Unfence: %v", err)
 	}
 	wTerm, wDur, _, _ = eng.WALState()
@@ -430,10 +431,10 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	id2 := makeRepRunID(102)
 	id3 := makeRepRunID(103)
 
-	if _, err := prim.Create(ctx, makeRepCreateState(id1, "idem-1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id1, "idem-1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id1, "step-a", []byte(`{"a":1}`)); err != nil {
+	if _, err := prim.SaveStep(ctx, id1, "step-a", []byte(`{"a":1}`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	if err := prim.UpdateMetadata(ctx, id1, statev2.MutableConfig{RequestVersion: 5, HasAI: true, ForceStepPlan: true}); err != nil {
@@ -445,13 +446,13 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	if err := prim.SavePending(ctx, id1, []string{"p1", "p2"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := prim.SaveDefer(ctx, id1, statev2.Defer{FnSlug: "fn-d", HashedID: "dh1", ScheduleStatus: enums.DeferStatusScheduled, Input: json.RawMessage(`{"x":1}`), Meta: json.RawMessage(`{"m":1}`)}); err != nil {
+	if err := prim.SaveDefer(ctx, id1, statev2.Defer{FnSlug: "fn-d", HashedID: "dh1", ScheduleStatus: enums.DeferStatusScheduled, Input: json.RawMessage(`{"x":1}`), Meta: json.RawMessage(`{"m":1}`)}, extDeferLimits); err != nil {
 		t.Fatalf("SaveDefer: %v", err)
 	}
 	if err := prim.SetDeferStatus(ctx, id1, "dh1", enums.DeferStatusAborted); err != nil {
 		t.Fatalf("SetDeferStatus: %v", err)
 	}
-	if err := prim.SaveRejectedDefer(ctx, id1, "fn-r", "dh2"); err != nil {
+	if err := prim.SaveRejectedDefer(ctx, id1, "fn-r", "dh2", extDeferLimits); err != nil {
 		t.Fatalf("SaveRejectedDefer: %v", err)
 	}
 	if _, err := prim.RecordInboxWait(ctx, id1, statev2.InboxWait{Inbox: "in1", ID: "w1"}); err != nil {
@@ -474,7 +475,7 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	}
 
 	// Create + Delete id2 (populates recent deleted tombstones).
-	if _, err := prim.Create(ctx, makeRepCreateState(id2, "idem-2")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id2, "idem-2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
 	if err := prim.Delete(ctx, id2); err != nil {
@@ -484,7 +485,7 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	// Migrate id3.
 	migCfg := statev2.Config{FunctionVersion: 3, RequestVersion: 1, Idempotency: "idem-3"}
 	statev2.InitConfig(&migCfg)
-	if err := prim.Migrate(ctx, statev2.MigrateState{
+	if err := extMigrate(ctx, prim, statev2.MigrateState{
 		Metadata: statev2.Metadata{ID: id3, Config: migCfg},
 		Events:   []json.RawMessage{json.RawMessage(`{"name":"mig"}`)},
 		Steps:    map[string]json.RawMessage{"ms1": json.RawMessage(`{"mig":true}`)},
@@ -493,11 +494,11 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	}
 
 	// ClaimFinalization + Release on id3, and active claim on id1.
-	c1, err := prim.ClaimFinalization(ctx, statev2.Metadata{ID: id1})
+	c1, err := extClaim(ctx, prim, statev2.Metadata{ID: id1})
 	if err != nil || !c1.Claimed() {
 		t.Fatalf("ClaimFinalization id1: %v", err)
 	}
-	c3, err := prim.ClaimFinalization(ctx, statev2.Metadata{ID: id3})
+	c3, err := extClaim(ctx, prim, statev2.Metadata{ID: id3})
 	if err != nil || !c3.Claimed() {
 		t.Fatalf("ClaimFinalization id3: %v", err)
 	}
@@ -594,17 +595,17 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	if len(pDel) != 1 || len(fDel) != 1 {
 		t.Fatalf("expected 1 recent delete on both, got prim=%d foll=%d", len(pDel), len(fDel))
 	}
-	if pDel[0].RunID != id2.RunID || fDel[0].RunID != id2.RunID || pDel[0].IdemKey != "idem-2" || fDel[0].IdemKey != "idem-2" {
+	if pDel[0].RunID != id2.RunID || fDel[0].RunID != id2.RunID || pDel[0].GlobalKey.Key != "idem-2" || fDel[0].GlobalKey.Key != "idem-2" {
 		t.Fatalf("recent delete mismatch: prim=%+v foll=%+v", pDel[0], fDel[0])
 	}
 
 	// Unfence follower and verify claim state parity (id1 still claimed, id3 released).
 	foll.Unfence(2)
-	fc1, err := foll.ClaimFinalization(ctx, statev2.Metadata{ID: id1})
+	fc1, err := extClaim(ctx, foll, statev2.Metadata{ID: id1})
 	if err != nil || fc1.Claimed() {
 		t.Fatalf("expected id1 to remain claimed on follower, claimed=%v err=%v", fc1.Claimed(), err)
 	}
-	fc3, err := foll.ClaimFinalization(ctx, statev2.Metadata{ID: id3})
+	fc3, err := extClaim(ctx, foll, statev2.Metadata{ID: id3})
 	if err != nil || !fc3.Claimed() {
 		t.Fatalf("expected released id3 to be claimable on follower, claimed=%v err=%v", fc3.Claimed(), err)
 	}
@@ -652,7 +653,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 
 	// 1. Create a run without advancing committedLSN.
 	id := makeRepRunID(201)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "vis-1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "vis-1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	createLSN := <-lastStagedCh
@@ -699,7 +700,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		<-wctx.Done()
 		return wctx.Err()
 	})
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"uncommitted"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"uncommitted"`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	stepLSN := <-lastStagedCh
@@ -720,7 +721,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	if err := eng.FlushRun(id.RunID); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"delta"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"delta"`), 0); err != nil {
 		t.Fatalf("SaveStep delta: %v", err)
 	}
 	deltaLSN := <-lastStagedCh
@@ -803,7 +804,7 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 	ids := make([]statev2.ID, 6)
 	for i := range ids {
 		ids[i] = makeRepRunID(uint64(300 + i))
-		if _, err := prim.Create(ctx, makeRepCreateState(ids[i], fmt.Sprintf("snap-k-%d", i))); err != nil {
+		if _, err := extCreate(ctx, prim, makeRepCreateState(ids[i], fmt.Sprintf("snap-k-%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 		stepSize := 1024
@@ -811,17 +812,17 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 			stepSize = 300 << 10 // triggers Jumbo block when flushed to cold
 		}
 		stepVal := fmt.Sprintf(`{"s":%q}`, bytes.Repeat([]byte("A"), stepSize))
-		if _, err := prim.SaveStep(ctx, ids[i], "s1", []byte(stepVal)); err != nil {
+		if _, err := prim.SaveStep(ctx, ids[i], "s1", []byte(stepVal), 0); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
-	if err := prim.SaveDefer(ctx, ids[1], statev2.Defer{FnSlug: "fn", HashedID: "d1", ScheduleStatus: enums.DeferStatusScheduled}); err != nil {
+	if err := prim.SaveDefer(ctx, ids[1], statev2.Defer{FnSlug: "fn", HashedID: "d1", ScheduleStatus: enums.DeferStatusScheduled}, extDeferLimits); err != nil {
 		t.Fatalf("SaveDefer: %v", err)
 	}
 	if _, err := prim.RecordInboxWait(ctx, ids[2], statev2.InboxWait{Inbox: "in", ID: "w1"}); err != nil {
 		t.Fatalf("RecordInboxWait: %v", err)
 	}
-	if _, err := prim.ClaimFinalization(ctx, statev2.Metadata{ID: ids[3]}); err != nil {
+	if _, err := extClaim(ctx, prim, statev2.Metadata{ID: ids[3]}); err != nil {
 		t.Fatalf("ClaimFinalization: %v", err)
 	}
 	if err := prim.Delete(ctx, ids[5]); err != nil {
@@ -846,10 +847,10 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 
 	// Primary continues accepting post-snapshot mutations while raw block streaming runs.
 	postID := makeRepRunID(399)
-	if _, err := prim.Create(ctx, makeRepCreateState(postID, "post-snap-key")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(postID, "post-snap-key")); err != nil {
 		t.Fatalf("post-snap Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, ids[1], "s-post", []byte(`"after-snap"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, ids[1], "s-post", []byte(`"after-snap"`), 0); err != nil {
 		t.Fatalf("post-snap SaveStep: %v", err)
 	}
 	_, finalLSN, _, _ := prim.WALState()
@@ -872,7 +873,7 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 	}
 	defer func() { _ = foll.Close() }()
 	staleID := makeRepRunID(999)
-	if _, err := foll.Create(ctx, makeRepCreateState(staleID, "stale-k")); err != nil {
+	if _, err := extCreate(ctx, foll, makeRepCreateState(staleID, "stale-k")); err != nil {
 		t.Fatalf("stale follower Create: %v", err)
 	}
 
@@ -965,12 +966,12 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		}
 	}
 	// Verify deleted run's idempotency tombstone transferred via auxSpill!
-	idemEnt, err := foll.LookupIdempotency(ctx, ids[5], "snap-k-5")
+	idemEnt, err := extLookupIdem(ctx, foll, ids[5], "snap-k-5")
 	if err != nil || idemEnt == nil || !idemEnt.IsTombstone {
 		t.Fatalf("expected deleted idempotency tombstone for snap-k-5 on follower, got %+v err=%v", idemEnt, err)
 	}
 	// Verify finalization claim transferred via auxSpill!
-	fc, err := foll.ClaimFinalization(ctx, statev2.Metadata{ID: ids[3]})
+	fc, err := extClaim(ctx, foll, statev2.Metadata{ID: ids[3]})
 	if err != nil || fc.Claimed() {
 		t.Fatalf("expected ids[3] finalization claim to remain held on follower: claimed=%v err=%v", fc.Claimed(), err)
 	}
@@ -1001,25 +1002,25 @@ func TestRebuildFromWAL_DropsUncommittedWrites(t *testing.T) {
 	id2 := makeRepRunID(402)
 	idUncommitted := makeRepRunID(403)
 
-	if _, err := eng.Create(ctx, makeRepCreateState(id1, "c1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "c1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 	if err := eng.FlushRun(id1.RunID); err != nil {
 		t.Fatalf("FlushRun id1: %v", err)
 	}
-	if _, err := eng.Create(ctx, makeRepCreateState(id2, "c2")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "c2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id2, "committed-step", []byte(`"yes"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id2, "committed-step", []byte(`"yes"`), 0); err != nil {
 		t.Fatalf("SaveStep committed: %v", err)
 	}
 	_, committedLSN, _, _ := eng.WALState()
 
 	// Uncommitted writes (written before primary was deposed).
-	if _, err := eng.SaveStep(ctx, id2, "uncommitted-step", []byte(`"no"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id2, "uncommitted-step", []byte(`"no"`), 0); err != nil {
 		t.Fatalf("SaveStep uncommitted: %v", err)
 	}
-	if _, err := eng.Create(ctx, makeRepCreateState(idUncommitted, "u3")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(idUncommitted, "u3")); err != nil {
 		t.Fatalf("Create uncommitted: %v", err)
 	}
 
@@ -1074,7 +1075,7 @@ func TestDrainBufferedHotRuns_WithDrainLimiter(t *testing.T) {
 	ids := make([]statev2.ID, 12)
 	for i := range ids {
 		ids[i] = makeRepRunID(uint64(500 + i))
-		if _, err := eng.Create(ctx, makeRepCreateState(ids[i], fmt.Sprintf("drain-%d", i))); err != nil {
+		if _, err := extCreate(ctx, eng, makeRepCreateState(ids[i], fmt.Sprintf("drain-%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
@@ -1128,16 +1129,16 @@ func TestRebuildFromWAL_DeleteAndMigrateWithReclaimHookNoDeadlock(t *testing.T) 
 
 	idDel := makeRepRunID(601)
 	idMig := makeRepRunID(602)
-	if _, err := eng.Create(ctx, makeRepCreateState(idDel, "k-del")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(idDel, "k-del")); err != nil {
 		t.Fatalf("Create idDel: %v", err)
 	}
-	if _, err := eng.Create(ctx, makeRepCreateState(idMig, "k-mig-1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(idMig, "k-mig-1")); err != nil {
 		t.Fatalf("Create idMig: %v", err)
 	}
 	if err := eng.Delete(ctx, idDel); err != nil {
 		t.Fatalf("Delete idDel: %v", err)
 	}
-	if err := eng.Migrate(ctx, statev2.MigrateState{
+	if err := extMigrate(ctx, eng, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID: idMig,
 			Config: statev2.Config{
@@ -1195,7 +1196,7 @@ func TestRebuildFromWAL_ZeroDropsAllUncommittedWrites(t *testing.T) {
 	ids := make([]statev2.ID, 5)
 	for i := range ids {
 		ids[i] = makeRepRunID(uint64(610 + i))
-		if _, err := eng.Create(ctx, makeRepCreateState(ids[i], fmt.Sprintf("u-%d", i))); err != nil {
+		if _, err := extCreate(ctx, eng, makeRepCreateState(ids[i], fmt.Sprintf("u-%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
@@ -1255,10 +1256,10 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	// Create a run, commit it, flush it to cold, and acquire a finalization claim
 	// so ReclaimWAL has an unexpired aux entry requiring RecCheckpoint.
 	id1 := makeRepRunID(620)
-	if _, err := eng.Create(ctx, makeRepCreateState(id1, "fence-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "fence-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.ClaimFinalization(ctx, statev2.Metadata{ID: id1}); err != nil {
+	if _, err := extClaim(ctx, eng, statev2.Metadata{ID: id1}); err != nil {
 		t.Fatalf("ClaimFinalization: %v", err)
 	}
 	_, curDur, _, _ := eng.WALState()
@@ -1268,11 +1269,11 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	}
 	// Write another run (committed) and flush so a sealed WAL segment exists.
 	id2 := makeRepRunID(621)
-	if _, err := eng.Create(ctx, makeRepCreateState(id2, "fence-k2")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "fence-k2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
 	for i := 0; i < 6; i++ {
-		if _, err := eng.SaveStep(ctx, id2, fmt.Sprintf("s%d", i), bytes.Repeat([]byte(`"x"`), 60)); err != nil {
+		if _, err := eng.SaveStep(ctx, id2, fmt.Sprintf("s%d", i), bytes.Repeat([]byte(`"x"`), 60), 0); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	}
@@ -1308,7 +1309,7 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	if _, err := eng.Exists(ctx, id2); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Exists while fenced err=%v, want ErrFenced", err)
 	}
-	if _, err := eng.LookupIdempotency(ctx, id2, "fence-k2"); !errors.Is(err, engine.ErrFenced) {
+	if _, err := extLookupIdem(ctx, eng, id2, "fence-k2"); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("LookupIdempotency while fenced err=%v, want ErrFenced", err)
 	}
 	if _, err := eng.LoadExecutionStateRaw(ctx, id2, engine.ExecMaskMetadata); !errors.Is(err, engine.ErrFenced) {
@@ -1366,7 +1367,7 @@ func TestLookupIdempotency_CommittedOnlyVisibility(t *testing.T) {
 	id1 := makeRepRunID(630)
 	createDone := make(chan error, 1)
 	go func() {
-		_, cErr := eng.Create(ctx, makeRepCreateState(id1, "comm-idem-k1"))
+		_, cErr := extCreate(ctx, eng, makeRepCreateState(id1, "comm-idem-k1"))
 		createDone <- cErr
 	}()
 
@@ -1376,7 +1377,7 @@ func TestLookupIdempotency_CommittedOnlyVisibility(t *testing.T) {
 	lookupDone := make(chan *statev2.IdempotencyEntry, 1)
 	lookupErr := make(chan error, 1)
 	go func() {
-		ent, lErr := eng.LookupIdempotency(ctx, id1, "comm-idem-k1")
+		ent, lErr := extLookupIdem(ctx, eng, id1, "comm-idem-k1")
 		lookupErr <- lErr
 		lookupDone <- ent
 	}()
@@ -1429,7 +1430,7 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 	defer func() { _ = prim.Close() }()
 
 	id1 := makeRepRunID(640)
-	if _, err := prim.Create(ctx, makeRepCreateState(id1, "snap-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id1, "snap-k1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 
@@ -1449,7 +1450,7 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 	}
 	// Also test SavePending on a run that will be deleted before snapshot.
 	idDel := makeRepRunID(641)
-	if _, err := prim.Create(ctx, makeRepCreateState(idDel, "snap-del")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(idDel, "snap-del")); err != nil {
 		t.Fatalf("Create idDel: %v", err)
 	}
 	if err := prim.SavePending(ctx, idDel, []string{"p1"}); err != nil {
@@ -1566,7 +1567,7 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	// Missing run must ALWAYS return ErrRunNotFound regardless of mask bits.
 	missingID := makeRepRunID(650)
 	for _, mask := range []uint32{0, engine.ExecMaskSteps, engine.ExecMaskPending, engine.ExecMaskAll} {
-		if _, err := eng.LoadExecutionStateRaw(ctx, missingID, mask); !statev2.IsRunNotFound(err) {
+		if _, err := eng.LoadExecutionStateRaw(ctx, missingID, mask); !errors.Is(err, statestore.ErrNotFound) {
 			t.Fatalf("missing run mask=0x%x err=%v, want ErrRunNotFound", mask, err)
 		}
 	}
@@ -1574,16 +1575,16 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	id := makeRepRunID(651)
 	cs := makeRepCreateState(id, "exec-raw-k1")
 	cs.StepInputs = []state.MemoizedStep{{ID: "in1", Data: map[string]int{"a": 1}}}
-	if _, err := eng.Create(ctx, cs); err != nil {
+	if _, err := extCreate(ctx, eng, cs); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "step-1", []byte(`{"r":1}`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "step-1", []byte(`{"r":1}`), 0); err != nil {
 		t.Fatalf("SaveStep 1: %v", err)
 	}
 	if err := eng.SavePending(ctx, id, []string{"pend-1"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "dh1", ScheduleStatus: enums.DeferStatusScheduled, Meta: json.RawMessage(`{"m":1}`)}); err != nil {
+	if err := eng.SaveDefer(ctx, id, statev2.Defer{FnSlug: "fn", HashedID: "dh1", ScheduleStatus: enums.DeferStatusScheduled, Meta: json.RawMessage(`{"m":1}`)}, extDeferLimits); err != nil {
 		t.Fatalf("SaveDefer: %v", err)
 	}
 	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{Inbox: "ib1", ID: "w1"}); err != nil {
@@ -1635,7 +1636,7 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	verify("cold", 1)
 
 	// 3. TierColdWithHotDelta
-	if _, err := eng.SaveStep(ctx, id, "step-2", []byte(`{"r":2}`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "step-2", []byte(`{"r":2}`), 0); err != nil {
 		t.Fatalf("SaveStep 2: %v", err)
 	}
 	verify("cold+delta", 2)
@@ -1682,7 +1683,7 @@ func TestFinalizationClaim_FailoverReleaseByID(t *testing.T) {
 	defer func() { _ = foll.Close() }()
 
 	md := statev2.Metadata{ID: makeRepRunID(660), Config: statev2.Config{Idempotency: "claim-failover-k"}}
-	claim, token, err := prim.ClaimFinalizationWithToken(ctx, md)
+	claim, token, err := extAcquireClaim(ctx, prim, md)
 	if err != nil || !claim.Claimed() || token == 0 {
 		t.Fatalf("ClaimFinalizationWithToken: claimed=%v token=%d err=%v", claim.Claimed(), token, err)
 	}
@@ -1702,18 +1703,18 @@ func TestFinalizationClaim_FailoverReleaseByID(t *testing.T) {
 	}
 
 	// Failover: follower becomes new primary. Wrong token must NOT release.
-	if err := foll.ReleaseFinalizationByID(ctx, md, token+999); err != nil {
+	if err := extReleaseClaim(ctx, foll, md, token+999); err != nil {
 		t.Fatalf("ReleaseFinalizationByID wrong token: %v", err)
 	}
-	if dup, err := foll.ClaimFinalization(ctx, md); err != nil || dup.Claimed() {
+	if dup, err := extClaim(ctx, foll, md); err != nil || dup.Claimed() {
 		t.Fatalf("claim should still be held after a release with the wrong token: claimed=%v err=%v", dup.Claimed(), err)
 	}
 
 	// Release on new primary by (md, token) without any local handle map!
-	if err := foll.ReleaseFinalizationByID(ctx, md, token); err != nil {
+	if err := extReleaseClaim(ctx, foll, md, token); err != nil {
 		t.Fatalf("ReleaseFinalizationByID valid token: %v", err)
 	}
-	reacq, newTok, err := foll.ClaimFinalizationWithToken(ctx, md)
+	reacq, newTok, err := extAcquireClaim(ctx, foll, md)
 	if err != nil || !reacq.Claimed() || newTok <= token {
 		t.Fatalf("expected re-acquire after failover release: claimed=%v newTok=%d oldTok=%d err=%v", reacq.Claimed(), newTok, token, err)
 	}
@@ -1758,11 +1759,11 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 	defer func() { _ = foll.Close() }()
 
 	id := makeRepRunID(670)
-	if _, err := prim.Create(ctx, makeRepCreateState(id, "primary-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "primary-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	// Migrate run to a new idempotency key so "primary-k1" becomes a PrevIdemKey.
-	if err := prim.Migrate(ctx, statev2.MigrateState{
+	if err := extMigrate(ctx, prim, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: statev2.Config{Idempotency: "primary-k2"},
@@ -1779,14 +1780,15 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 	if len(infos) != 1 {
 		t.Fatalf("DeleteWithInfo len=%d, want 1", len(infos))
 	}
-	if infos[0].RunID != id.RunID || infos[0].IdemKey != "primary-k2" {
+	if infos[0].RunID != id.RunID || infos[0].GlobalKey.Key != "primary-k2" {
 		t.Fatalf("unexpected DeleteWithInfo primary: %+v", infos[0])
 	}
-	if !reflect.DeepEqual(infos[0].PrevIdemKeys, []string{"primary-k1"}) {
-		t.Fatalf("DeleteWithInfo PrevIdemKeys=%v, want [primary-k1]", infos[0].PrevIdemKeys)
+	wantPrev := []statestore.GlobalKeyRef{{Namespace: id.Tenant.AccountID.String(), Key: "primary-k1"}}
+	if !reflect.DeepEqual(infos[0].PrevGlobalKeys, wantPrev) {
+		t.Fatalf("DeleteWithInfo PrevGlobalKeys=%v, want %v", infos[0].PrevGlobalKeys, wantPrev)
 	}
 
-	// Replicate WAL to follower and verify PrevIdemKeys survives WAL encoding into ScanRecentDeletedTombstones.
+	// Replicate WAL to follower and verify PrevGlobalKeys survives WAL encoding into ScanRecentDeletedTombstones.
 	var recs []wal.Record
 	if err := primWAL.ReplayShard(1, 1, func(r wal.Record) error {
 		cp := r
@@ -1800,8 +1802,8 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 		t.Fatalf("ApplyReplicated: %v", err)
 	}
 	recent := foll.ScanRecentDeletedTombstones(clk.Now().Add(-time.Minute))
-	if len(recent) != 1 || recent[0].IdemKey != "primary-k2" || !reflect.DeepEqual(recent[0].PrevIdemKeys, []string{"primary-k1"}) {
-		t.Fatalf("follower ScanRecentDeletedTombstones=%+v, want IdemKey=primary-k2 PrevIdemKeys=[primary-k1]", recent)
+	if len(recent) != 1 || recent[0].GlobalKey.Key != "primary-k2" || !reflect.DeepEqual(recent[0].PrevGlobalKeys, wantPrev) {
+		t.Fatalf("follower ScanRecentDeletedTombstones=%+v, want GlobalKey.Key=primary-k2 PrevGlobalKeys=%v", recent, wantPrev)
 	}
 }
 
@@ -1835,7 +1837,7 @@ func TestDelete_CallerCtxCancelStillQueuesFencedColdTombstone(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	id := makeRepRunID(680)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "cancel-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "cancel-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	_, createLSN, _, _ := eng.WALState()
@@ -1893,7 +1895,7 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	id := makeRepRunID(700)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "fc-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "fc-k1")); err != nil {
 		t.Fatalf("Create with hook: %v", err)
 	}
 	committedBefore := eng.CommittedLSN()
@@ -1905,7 +1907,7 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 	// demotion or leadership transfer). Subsequent mutations must fail closed
 	// with ErrFenced and must never locally advance CommittedLSN.
 	eng.SetReplicationHook(nil)
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"unreplicated"`)); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"unreplicated"`), 0); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveStep without hook err=%v, want ErrFenced", err)
 	}
 	if got := eng.CommittedLSN(); got != committedBefore {
@@ -1914,7 +1916,7 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 
 	// Explicitly disabling commit tracking restores standalone single-node commits.
 	eng.EnableCommitTracking(false)
-	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"standalone"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", []byte(`"standalone"`), 0); err != nil {
 		t.Fatalf("SaveStep in standalone mode: %v", err)
 	}
 	if got := eng.CommittedLSN(); got <= committedBefore {
@@ -1945,14 +1947,14 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 
 	// 1. Create idA (LSN 1) and commit it. Create idB (LSN 2) and leave it uncommitted.
 	idA := makeRepRunID(710)
-	if _, err := eng.Create(ctx, makeRepCreateState(idA, "flush-kA")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(idA, "flush-kA")); err != nil {
 		t.Fatalf("Create idA: %v", err)
 	}
 	_, lsnA, _, _ := eng.WALState()
 	eng.SetCommittedLSN(lsnA)
 
 	idB := makeRepRunID(711)
-	if _, err := eng.Create(ctx, makeRepCreateState(idB, "flush-kB")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(idB, "flush-kB")); err != nil {
 		t.Fatalf("Create idB: %v", err)
 	}
 	_, lsnB, _, _ := eng.WALState()
@@ -2043,11 +2045,11 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 	for r := 0; r < numRuns; r++ {
 		rid := makeRepRunID(uint64(720 + r))
 		runIDs[r] = rid
-		if _, err := prim.Create(ctx, makeRepCreateState(rid, fmt.Sprintf("batch-k-%d", r))); err != nil {
+		if _, err := extCreate(ctx, prim, makeRepCreateState(rid, fmt.Sprintf("batch-k-%d", r))); err != nil {
 			t.Fatalf("prim Create %d: %v", r, err)
 		}
 		for s := 0; s < stepsPerRun; s++ {
-			if _, err := prim.SaveStep(ctx, rid, fmt.Sprintf("step-%d", s), []byte(fmt.Sprintf(`{"v":%d}`, s))); err != nil {
+			if _, err := prim.SaveStep(ctx, rid, fmt.Sprintf("step-%d", s), []byte(fmt.Sprintf(`{"v":%d}`, s)), 0); err != nil {
 				t.Fatalf("prim SaveStep %d/%d: %v", r, s, err)
 			}
 		}
@@ -2180,7 +2182,7 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 	defer func() { _ = prim.Close() }()
 
 	id := makeRepRunID(730)
-	if _, err := prim.Create(ctx, makeRepCreateState(id, "del-snap-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "del-snap-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	_, createLSN, _, _ := prim.WALState()
@@ -2327,10 +2329,10 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 	defer func() { _ = prim.Close() }()
 
 	snapID := makeRepRunID(740)
-	if _, err := prim.Create(ctx, makeRepCreateState(snapID, "snap-install-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(snapID, "snap-install-k1")); err != nil {
 		t.Fatalf("prim Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, snapID, "s1", []byte(`"from-primary"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, snapID, "s1", []byte(`"from-primary"`), 0); err != nil {
 		t.Fatalf("prim SaveStep: %v", err)
 	}
 	term, snapLSN, _, ph := prim.WALState()
@@ -2386,7 +2388,7 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 	// Populate local follower hot runs and a deleted cold run so background loops have active work.
 	for i := 0; i < 4; i++ {
 		lid := makeRepRunID(uint64(750 + i))
-		if _, err := foll.Create(ctx, makeRepCreateState(lid, fmt.Sprintf("foll-k-%d", i))); err != nil {
+		if _, err := extCreate(ctx, foll, makeRepCreateState(lid, fmt.Sprintf("foll-k-%d", i))); err != nil {
 			t.Fatalf("foll Create %d: %v", i, err)
 		}
 		if i == 0 {
@@ -2503,7 +2505,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 
 	id1 := makeRepRunID(760)
 	md1 := statev2.Metadata{ID: id1}
-	c1, tok1, err := eng1.ClaimFinalizationWithToken(ctx, md1)
+	c1, tok1, err := extAcquireClaim(ctx, eng1, md1)
 	if err != nil || !c1.Claimed() || tok1 == 0 {
 		t.Fatalf("ClaimFinalizationWithToken 1: claimed=%v tok=%d err=%v", c1.Claimed(), tok1, err)
 	}
@@ -2514,7 +2516,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 	}
 	for i := 0; i < 16; i++ {
 		rid := makeRepRunID(uint64(770 + i))
-		if _, err := eng1.Create(ctx, makeRepCreateState(rid, fmt.Sprintf("pad-%d", i))); err != nil {
+		if _, err := extCreate(ctx, eng1, makeRepCreateState(rid, fmt.Sprintf("pad-%d", i))); err != nil {
 			t.Fatalf("Create pad %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(rid.RunID); err != nil {
@@ -2544,7 +2546,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 	if err != nil {
 		t.Fatalf("reopen eng2: %v", err)
 	}
-	c2, tok2, err := eng2.ClaimFinalizationWithToken(ctx, md1)
+	c2, tok2, err := extAcquireClaim(ctx, eng2, md1)
 	if err != nil || !c2.Claimed() {
 		t.Fatalf("ClaimFinalizationWithToken 2: claimed=%v tok=%d err=%v", c2.Claimed(), tok2, err)
 	}
@@ -2590,7 +2592,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 	defer func() { _ = eng3.Close() }()
 
 	mdT := statev2.Metadata{ID: makeRepRunID(790)}
-	firstClaim, firstTok, err := eng3.ClaimFinalizationWithToken(ctx, mdT)
+	firstClaim, firstTok, err := extAcquireClaim(ctx, eng3, mdT)
 	if err != nil || !firstClaim.Claimed() {
 		t.Fatalf("initial ClaimFinalizationWithToken: claimed=%v err=%v", firstClaim.Claimed(), err)
 	}
@@ -2604,7 +2606,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 	pauseRelease.Store(true)
 	relErrCh := make(chan error, 1)
 	go func() {
-		relErrCh <- eng3.ReleaseFinalizationByID(ctx, mdT, firstTok)
+		relErrCh <- extReleaseClaim(ctx, eng3, mdT, firstTok)
 	}()
 	<-relEntered
 	pauseRelease.Store(false)
@@ -2612,7 +2614,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 	// While Release(firstTok) is paused, firstTok expires and a new caller
 	// acquires secondTok and spills it to auxSpill.
 	clk.Advance(2 * time.Hour)
-	secondClaim, secondTok, err := eng3.ClaimFinalizationWithToken(ctx, mdT)
+	secondClaim, secondTok, err := extAcquireClaim(ctx, eng3, mdT)
 	if err != nil || !secondClaim.Claimed() || secondTok <= firstTok {
 		t.Fatalf("re-claim after expiry: claimed=%v secondTok=%d firstTok=%d err=%v", secondClaim.Claimed(), secondTok, firstTok, err)
 	}
@@ -2628,7 +2630,7 @@ func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *t
 	}
 
 	// The newer claim (secondTok) MUST still be held!
-	contender, err := eng3.ClaimFinalization(ctx, mdT)
+	contender, err := extClaim(ctx, eng3, mdT)
 	if err != nil {
 		t.Fatalf("contender ClaimFinalization: %v", err)
 	}
@@ -2708,10 +2710,10 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 	}
 
 	id := makeRepRunID(800)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "tel-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "tel-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"v1"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 
@@ -2788,7 +2790,7 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 	// -> ReleaseFinalizationByID must emit IsReleased:true to auxSpill so the
 	// next ClaimFinalization succeeds instead of hitting a stale spilled entry.
 	md := statev2.Metadata{ID: makeRepRunID(810)}
-	c1, tok1, err := eng.ClaimFinalizationWithToken(ctx, md)
+	c1, tok1, err := extAcquireClaim(ctx, eng, md)
 	if err != nil || !c1.Claimed() {
 		t.Fatalf("initial ClaimFinalizationWithToken: claimed=%v tok=%d err=%v", c1.Claimed(), tok1, err)
 	}
@@ -2797,11 +2799,11 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 		t.Fatalf("FlushDirtyForSnapshot: %v", err)
 	}
 
-	if err := eng.ReleaseFinalizationByID(ctx, md, tok1); err != nil {
+	if err := extReleaseClaim(ctx, eng, md, tok1); err != nil {
 		t.Fatalf("ReleaseFinalizationByID: %v", err)
 	}
 
-	c2, tok2, err := eng.ClaimFinalizationWithToken(ctx, md)
+	c2, tok2, err := extAcquireClaim(ctx, eng, md)
 	if err != nil || !c2.Claimed() {
 		t.Fatalf("ClaimFinalization after snapshot+release failed (stale auxSpill claim): claimed=%v tok=%d err=%v", c2.Claimed(), tok2, err)
 	}
@@ -2820,12 +2822,12 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 	pauseRelease.Store(true)
 	relErrCh := make(chan error, 1)
 	go func() {
-		relErrCh <- eng.ReleaseFinalizationByID(ctx, md, tok2)
+		relErrCh <- extReleaseClaim(ctx, eng, md, tok2)
 	}()
 	<-relEntered
 	pauseRelease.Store(false)
 
-	early, _, err := eng.ClaimFinalizationWithToken(ctx, md)
+	early, _, err := extAcquireClaim(ctx, eng, md)
 	if err != nil {
 		t.Fatalf("concurrent claim during uncommitted release: %v", err)
 	}
@@ -2837,11 +2839,11 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 		t.Fatalf("paused ReleaseFinalizationByID: %v", err)
 	}
 
-	c3, tok3, err := eng.ClaimFinalizationWithToken(ctx, md)
+	c3, tok3, err := extAcquireClaim(ctx, eng, md)
 	if err != nil || !c3.Claimed() || tok3 <= tok2 {
 		t.Fatalf("re-claim after committed release: claimed=%v tok3=%d tok2=%d err=%v", c3.Claimed(), tok3, tok2, err)
 	}
-	contender, err := eng.ClaimFinalization(ctx, md)
+	contender, err := extClaim(ctx, eng, md)
 	if err != nil {
 		t.Fatalf("contender ClaimFinalization: %v", err)
 	}
@@ -2851,7 +2853,7 @@ func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
 	if err := c3.Release(ctx); err != nil {
 		t.Fatalf("release c3: %v", err)
 	}
-	c4, err := eng.ClaimFinalization(ctx, md)
+	c4, err := extClaim(ctx, eng, md)
 	if err != nil || !c4.Claimed() {
 		t.Fatalf("re-claim after releasing c3 failed: claimed=%v err=%v", c4.Claimed(), err)
 	}
@@ -2886,7 +2888,7 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	id1 := makeRepRunID(820)
-	if _, err := eng.Create(ctx, makeRepCreateState(id1, "reclaim-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "reclaim-k1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 	if err := eng.Delete(ctx, id1); err != nil {
@@ -2907,10 +2909,10 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 	// Allocate a new run in the replacement arena so any stray free into the
 	// new allocator would poison its slab handle.
 	id2 := makeRepRunID(821)
-	if _, err := eng.Create(ctx, makeRepCreateState(id2, "reclaim-k2")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "reclaim-k2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id2, "step-1", []byte(`"ok"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id2, "step-1", []byte(`"ok"`), 0); err != nil {
 		t.Fatalf("SaveStep id2: %v", err)
 	}
 
@@ -2967,7 +2969,7 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 	defer func() { _ = eng.Close() }()
 
 	id1 := makeRepRunID(830)
-	if _, err := eng.Create(ctx, makeRepCreateState(id1, "ckpt-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "ckpt-k1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 	_, committedLSN, _, _ := eng.WALState()
@@ -2987,7 +2989,7 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 	// past committed state.
 	blockHook.Store(true)
 	mdUncommitted := statev2.Metadata{ID: makeRepRunID(831)}
-	if _, err := eng.ClaimFinalization(ctx, mdUncommitted); !errors.Is(err, context.Canceled) {
+	if _, err := extClaim(ctx, eng, mdUncommitted); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled for uncommitted claim, got %v", err)
 	}
 	if err := eng.FlushWAL(); err != nil {
@@ -3022,7 +3024,7 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 	}
 	defer func() { _ = eng2.Close() }()
 	md2 := statev2.Metadata{ID: makeRepRunID(832)}
-	claim2, err := eng2.ClaimFinalization(ctx, md2)
+	claim2, err := extClaim(ctx, eng2, md2)
 	if err != nil {
 		t.Fatalf("ClaimFinalization shard 2: %v", err)
 	}
@@ -3077,7 +3079,7 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	id := makeRepRunID(9401)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "ambig-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "ambig-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
@@ -3085,7 +3087,7 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 	// and the underlying hook error.
 	depErr := fmt.Errorf("deposed: %w", engine.ErrFenced)
 	hookErr.Store(&depErr)
-	_, err = eng.SaveStep(ctx, id, "s-hook", []byte(`"v"`))
+	_, err = eng.SaveStep(ctx, id, "s-hook", []byte(`"v"`), 0)
 	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("post-stage hook error = %v, want ErrMutationOutcomeUnknown + ErrFenced", err)
 	}
@@ -3121,7 +3123,7 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 		}
 		return obsErr
 	})
-	_, err = eng.SaveStep(ctx, id, "s-obs", []byte(`"v2"`))
+	_, err = eng.SaveStep(ctx, id, "s-obs", []byte(`"v2"`), 0)
 	if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, obsErr) {
 		t.Fatalf("post-stage observer error = %v, want ErrMutationOutcomeUnknown + obsErr", err)
 	}
@@ -3164,7 +3166,7 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 	defer func() { _ = prim.Close() }()
 
 	id := makeRepRunID(9410)
-	if _, err := prim.Create(ctx, makeRepCreateState(id, "snap-race-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "snap-race-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
@@ -3179,7 +3181,7 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 				return
 			default:
 			}
-			if _, err := prim.SaveStep(ctx, id, fmt.Sprintf("s%d", i), []byte(`"v"`)); err != nil {
+			if _, err := prim.SaveStep(ctx, id, fmt.Sprintf("s%d", i), []byte(`"v"`), 0); err != nil {
 				return
 			}
 		}
@@ -3323,10 +3325,10 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 	defer func() { _ = prim.Close() }()
 
 	id := makeRepRunID(9420)
-	if _, err := prim.Create(ctx, makeRepCreateState(id, "foll-ckpt-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "foll-ckpt-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`{"v":1}`)); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`{"v":1}`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 
@@ -3427,10 +3429,10 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 	}
 	defer func() { _ = instEng.Close() }()
 	md := statev2.Metadata{ID: makeRepRunID(9425)}
-	if _, err := instEng.Create(ctx, makeRepCreateState(md.ID, "")); err != nil {
+	if _, err := extCreate(ctx, instEng, makeRepCreateState(md.ID, "")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if c, err := instEng.ClaimFinalization(ctx, md); err != nil || !c.Claimed() {
+	if c, err := extClaim(ctx, instEng, md); err != nil || !c.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", c.Claimed(), err)
 	}
 	if err := instEng.FlushRun(md.ID.RunID); err != nil {
@@ -3450,7 +3452,7 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 	if err := instEng.ResetFromColdSnapshot(0, 0, 0); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
-	cAfter, err := instEng.ClaimFinalization(ctx, md)
+	cAfter, err := extClaim(ctx, instEng, md)
 	if err != nil || !cAfter.Claimed() {
 		t.Fatalf("stale claim survived snapshot install: claimed=%v err=%v", cAfter.Claimed(), err)
 	}
@@ -3477,13 +3479,13 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 	}
 	defer func() { _ = noAuxEng.Close() }()
 	claimMD := statev2.Metadata{ID: makeRepRunID(9428)}
-	if c, err := noAuxEng.ClaimFinalization(ctx, claimMD); err != nil || !c.Claimed() {
+	if c, err := extClaim(ctx, noAuxEng, claimMD); err != nil || !c.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", c.Claimed(), err)
 	}
 	// Write enough records to rotate a WAL segment, then call ReclaimWAL.
 	for i := 0; i < 16; i++ {
 		rid := makeRepRunID(uint64(9430 + i))
-		if _, err := noAuxEng.Create(ctx, makeRepCreateState(rid, fmt.Sprintf("k-%d", i))); err != nil {
+		if _, err := extCreate(ctx, noAuxEng, makeRepCreateState(rid, fmt.Sprintf("k-%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 		if err := noAuxEng.Delete(ctx, rid); err != nil {
@@ -3525,7 +3527,7 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 	defer func() { _ = prim.Close() }()
 
 	id1 := makeRepRunID(9440)
-	if _, err := prim.Create(ctx, makeRepCreateState(id1, "dedup-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id1, "dedup-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	_, snapLSN, _, snapHash := prim.WALState()
@@ -3644,10 +3646,10 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 	ids := make([]statev2.ID, 20)
 	for i := range ids {
 		ids[i] = makeRepRunID(uint64(9450 + i))
-		if _, err := foll.Create(ctx, makeRepCreateState(ids[i], fmt.Sprintf("cm-k%d", i))); err != nil {
+		if _, err := extCreate(ctx, foll, makeRepCreateState(ids[i], fmt.Sprintf("cm-k%d", i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := foll.SaveStep(ctx, ids[i], "s", []byte(`"x"`)); err != nil {
+		if _, err := foll.SaveStep(ctx, ids[i], "s", []byte(`"x"`), 0); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
@@ -3744,7 +3746,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	id := makeRepRunID(9460)
-	if _, err := eng.Create(ctx, makeRepCreateState(id, "uncomm-idem-k1")); err != nil {
+	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "uncomm-idem-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
@@ -3753,7 +3755,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	ctxA, cancelA := context.WithCancel(ctx)
 	firstErrCh := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveStep(ctxA, id, "s1", []byte(`"step-data"`))
+		_, err := eng.SaveStep(ctxA, id, "s1", []byte(`"step-data"`), 0)
 		firstErrCh <- err
 	}()
 	s1LSN := <-entered
@@ -3766,7 +3768,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	// None of them may ack as idempotent until s1LSN commits!
 	retryStepCh := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`))
+		_, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0)
 		retryStepCh <- err
 	}()
 
@@ -3781,7 +3783,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 			WorkspaceID: id.Tenant.EnvID,
 			DataKey:     "s1",
 		}
-		_, err := eng.ConsumePause(ctx, p, state.ConsumePauseOpts{Data: []byte(`"step-data"`)})
+		_, err := extConsumePause(ctx, eng, p, state.ConsumePauseOpts{Data: []byte(`"step-data"`)})
 		retryPauseCh <- err
 	}()
 
@@ -3831,7 +3833,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	// Now unfence and commit s1LSN: idempotent retry must succeed cleanly.
 	eng.Unfence(2)
 	eng.SetCommittedLSN(s1LSN)
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`)); !errors.Is(err, statev2.ErrIdempotentResponse) {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0); !errors.Is(err, statestore.ErrIdempotentItem) {
 		t.Fatalf("SaveStep after commit = %v, want ErrIdempotentResponse", err)
 	}
 	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{
@@ -3906,13 +3908,13 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 
 	idA := makeRepRunID(9471)
 	idB := makeRepRunID(9472)
-	if _, err := prim.Create(ctx, makeRepCreateState(idA, "per-run-a")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(idA, "per-run-a")); err != nil {
 		t.Fatalf("Create A: %v", err)
 	}
-	if _, err := prim.Create(ctx, makeRepCreateState(idB, "per-run-b")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(idB, "per-run-b")); err != nil {
 		t.Fatalf("Create B: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, idA, "s1", []byte(`"a1"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, idA, "s1", []byte(`"a1"`), 0); err != nil {
 		t.Fatalf("SaveStep A: %v", err)
 	}
 
@@ -3997,7 +3999,7 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 	// Primary has idLive still alive; idDeleted is absent from primary snapshot.
 	idDeleted := makeRepRunID(9481)
 	idLive := makeRepRunID(9482)
-	if _, err := prim.Create(ctx, makeRepCreateState(idLive, "live-key")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(idLive, "live-key")); err != nil {
 		t.Fatalf("Create idLive: %v", err)
 	}
 	term, snapLSN, _, snapHash := prim.WALState()
@@ -4026,13 +4028,13 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 
 	since := clk.Now().Add(-time.Minute)
 	// Follower locally deleted both idDeleted and idLive before catchup.
-	if _, err := foll.Create(ctx, makeRepCreateState(idDeleted, "del-key")); err != nil {
+	if _, err := extCreate(ctx, foll, makeRepCreateState(idDeleted, "del-key")); err != nil {
 		t.Fatalf("foll Create idDeleted: %v", err)
 	}
 	if err := foll.Delete(ctx, idDeleted); err != nil {
 		t.Fatalf("foll Delete idDeleted: %v", err)
 	}
-	if _, err := foll.Create(ctx, makeRepCreateState(idLive, "live-key")); err != nil {
+	if _, err := extCreate(ctx, foll, makeRepCreateState(idLive, "live-key")); err != nil {
 		t.Fatalf("foll Create idLive: %v", err)
 	}
 	if err := foll.Delete(ctx, idLive); err != nil {
@@ -4068,7 +4070,7 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 	}
 
 	recent := foll.ScanRecentDeletedTombstones(since)
-	if len(recent) != 1 || recent[0].RunID != idDeleted.RunID || recent[0].IdemKey != "del-key" {
+	if len(recent) != 1 || recent[0].RunID != idDeleted.RunID || recent[0].GlobalKey.Key != "del-key" {
 		t.Fatalf("ScanRecentDeletedTombstones = %+v, want only idDeleted (%s)", recent, idDeleted.RunID)
 	}
 }
@@ -4202,10 +4204,10 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 	defer func() { _ = prim.Close() }()
 
 	id := makeRepRunID(9501)
-	if _, err := prim.Create(ctx, makeRepCreateState(id, "foll-sync-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "foll-sync-k1")); err != nil {
 		t.Fatalf("primary Create: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"ok"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"ok"`), 0); err != nil {
 		t.Fatalf("primary SaveStep: %v", err)
 	}
 
@@ -4333,7 +4335,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 
 		id := makeRepRunID(9510)
 		before := fs.segFdatasyncs.Load()
-		if _, err := eng.Create(ctx, makeRepCreateState(id, "lsh-k1")); err != nil {
+		if _, err := extCreate(ctx, eng, makeRepCreateState(id, "lsh-k1")); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
 		if plainCalled.Load() != 0 {
@@ -4352,7 +4354,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 		// Hook errors must wrap ErrMutationOutcomeUnknown.
 		repErr := errors.New("quorum lost")
 		injectHookErr.Store(&repErr)
-		if _, err := eng.SaveStep(ctx, id, "s-err", []byte(`"v"`)); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, repErr) {
+		if _, err := eng.SaveStep(ctx, id, "s-err", []byte(`"v"`), 0); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, repErr) {
 			t.Fatalf("SaveStep hook error = %v, want ErrMutationOutcomeUnknown + quorum lost", err)
 		}
 		injectHookErr.Store(nil)
@@ -4361,7 +4363,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 		fs.mu.Lock()
 		fs.failSegSync = errors.New("nvme write error")
 		fs.mu.Unlock()
-		if _, err := eng.SaveStep(ctx, id, "s-disk-err", []byte(`"v2"`)); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
+		if _, err := eng.SaveStep(ctx, id, "s-disk-err", []byte(`"v2"`), 0); !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
 			t.Fatalf("SaveStep local sync error = %v, want ErrMutationOutcomeUnknown + ErrWALHalted", err)
 		}
 	})
@@ -4402,7 +4404,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 
 		id := makeRepRunID(9511)
 		beforeOpSyncs.Store(fs.segFdatasyncs.Load())
-		if _, err := eng.Create(ctx, makeRepCreateState(id, "plain-k1")); err != nil {
+		if _, err := extCreate(ctx, eng, makeRepCreateState(id, "plain-k1")); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
 		if !hookCalled.Load() {
@@ -4419,7 +4421,7 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 		fs.failSegSync = errors.New("nvme failure")
 		fs.mu.Unlock()
 
-		_, err = eng.SaveStep(ctx, id, "s-fail", []byte(`"v"`))
+		_, err = eng.SaveStep(ctx, id, "s-fail", []byte(`"v"`), 0)
 		if !errors.Is(err, engine.ErrMutationOutcomeUnknown) || !errors.Is(err, wal.ErrWALHalted) {
 			t.Fatalf("SaveStep with failed WaitDurable = %v, want ErrMutationOutcomeUnknown + ErrWALHalted", err)
 		}
@@ -4467,7 +4469,7 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		{run2, "idem-r2"},
 		{run3, "idem-r3"},
 	} {
-		if _, err := p1.Create(ctx, makeRepCreateState(tc.id, tc.key)); err != nil {
+		if _, err := extCreate(ctx, p1, makeRepCreateState(tc.id, tc.key)); err != nil {
 			t.Fatalf("p1 Create %d: %v", i, err)
 		}
 		p1.SetCommittedLSN(uint64(i + 1))
@@ -4602,7 +4604,7 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		{run3Prime, "idem-r3-prime"},
 		{run4Prime, "idem-r4-prime"},
 	} {
-		if _, err := p2.Create(ctx, makeRepCreateState(tc.id, tc.key)); err != nil {
+		if _, err := extCreate(ctx, p2, makeRepCreateState(tc.id, tc.key)); err != nil {
 			t.Fatalf("p2 Create %d: %v", i, err)
 		}
 		p2.SetCommittedLSN(bLSN + uint64(i+1))
@@ -4704,11 +4706,11 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 	run8 := makeRepRunID(9708)
 	claimMD := statev2.Metadata{ID: run1}
 
-	if _, err := prim.Create(ctx, makeRepCreateState(run1, "idem-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(run1, "idem-k1")); err != nil {
 		t.Fatalf("prim Create run1: %v", err)
 	}
 	prim.SetCommittedLSN(1)
-	if _, err := prim.Create(ctx, makeRepCreateState(run2, "idem-k2")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(run2, "idem-k2")); err != nil {
 		t.Fatalf("prim Create run2: %v", err)
 	}
 	prim.SetCommittedLSN(2)
@@ -4716,12 +4718,12 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		t.Fatalf("prim Delete run2: %v", err)
 	}
 	prim.SetCommittedLSN(3)
-	claim, err := prim.ClaimFinalization(ctx, claimMD)
+	claim, err := extClaim(ctx, prim, claimMD)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("prim ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
 	prim.SetCommittedLSN(4)
-	if _, err := prim.SaveStep(ctx, run1, "step-1", []byte(`{"ok":true}`)); err != nil {
+	if _, err := prim.SaveStep(ctx, run1, "step-1", []byte(`{"ok":true}`), 0); err != nil {
 		t.Fatalf("prim SaveStep run1: %v", err)
 	}
 	prim.SetCommittedLSN(5)
@@ -4734,7 +4736,7 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		{run7, "idem-k7"},
 		{run8, "idem-k8"},
 	} {
-		if _, err := prim.Create(ctx, makeRepCreateState(tc.id, tc.key)); err != nil {
+		if _, err := extCreate(ctx, prim, makeRepCreateState(tc.id, tc.key)); err != nil {
 			t.Fatalf("prim Create uncommitted %d: %v", i, err)
 		}
 		prim.SetCommittedLSN(uint64(6 + i))
@@ -4839,18 +4841,18 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 
 	// Verify live idempotency key "idem-k1" survived.
 	dup1 := makeRepRunID(9791)
-	if _, err := reopened.Create(ctx, makeRepCreateState(dup1, "idem-k1")); !errors.Is(err, state.ErrIdentifierExists) {
-		t.Fatalf("reopened Create dup idem-k1 = %v, want ErrIdentifierExists", err)
+	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup1, "idem-k1")); !errors.Is(err, statestore.ErrAlreadyExists) {
+		t.Fatalf("reopened Create dup idem-k1 = %v, want ErrAlreadyExists", err)
 	}
 
 	// Verify idempotency tombstone "idem-k2" survived.
 	dup2 := makeRepRunID(9792)
-	if _, err := reopened.Create(ctx, makeRepCreateState(dup2, "idem-k2")); !errors.Is(err, state.ErrIdentifierTombstone) {
-		t.Fatalf("reopened Create tombstoned idem-k2 = %v, want ErrIdentifierTombstone", err)
+	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup2, "idem-k2")); !errors.Is(err, statestore.ErrTombstoned) {
+		t.Fatalf("reopened Create tombstoned idem-k2 = %v, want ErrTombstoned", err)
 	}
 
 	// Verify active finalization claim survived.
-	claim2, err := reopened.ClaimFinalization(ctx, claimMD)
+	claim2, err := extClaim(ctx, reopened, claimMD)
 	if err != nil {
 		t.Fatalf("reopened ClaimFinalization: %v", err)
 	}
@@ -4922,7 +4924,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					HashedID:       "d-over",
 					ScheduleStatus: enums.DeferStatusAfterRun,
 					Input:          over2M,
-				})
+				}, extDeferLimits)
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
 				return eng.SaveDefer(ctx, id, statev2.Defer{
@@ -4930,9 +4932,9 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					HashedID:       "d-over",
 					ScheduleStatus: enums.DeferStatusAfterRun,
 					Input:          over2M,
-				})
+				}, extDeferLimits)
 			},
-			wantFirst: statev2.ErrDeferInputAggregateExceeded,
+			wantFirst: statestore.ErrAggregateExceeded,
 		},
 		{
 			name: "normal_defer",
@@ -4942,7 +4944,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					HashedID:       "d-norm",
 					ScheduleStatus: enums.DeferStatusAfterRun,
 					Input:          json.RawMessage(`"ok"`),
-				})
+				}, extDeferLimits)
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
 				return eng.SaveDefer(ctx, id, statev2.Defer{
@@ -4950,16 +4952,16 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					HashedID:       "d-norm",
 					ScheduleStatus: enums.DeferStatusAfterRun,
 					Input:          json.RawMessage(`"ok"`),
-				})
+				}, extDeferLimits)
 			},
 		},
 		{
 			name: "save_rejected_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej")
+				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej", extDeferLimits)
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej")
+				return eng.SaveRejectedDefer(ctx, id, "app-fn", "d-rej", extDeferLimits)
 			},
 		},
 	}
@@ -5008,7 +5010,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 				eng.SetTerm(1)
 
 				id := makeRepRunID(uint64(9800 + idx*10))
-				if _, err := eng.Create(ctx, makeRepCreateState(id, fmt.Sprintf("idem-def-%d-%s", idx, mode))); err != nil {
+				if _, err := extCreate(ctx, eng, makeRepCreateState(id, fmt.Sprintf("idem-def-%d-%s", idx, mode))); err != nil {
 					t.Fatalf("Create: %v", err)
 				}
 				if err := eng.SaveDefer(ctx, id, statev2.Defer{
@@ -5016,7 +5018,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					HashedID:       "d-base-3m",
 					ScheduleStatus: enums.DeferStatusAfterRun,
 					Input:          big3M,
-				}); err != nil {
+				}, extDeferLimits); err != nil {
 					t.Fatalf("SaveDefer base 3MiB: %v", err)
 				}
 
@@ -5139,7 +5141,7 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 	runIDs := make([]statev2.ID, 5)
 	for i := 0; i < 5; i++ {
 		runIDs[i] = makeRepRunID(uint64(9810 + i))
-		if _, err := prim.Create(ctx, makeRepCreateState(runIDs[i], fmt.Sprintf("cap-k-%d", i))); err != nil {
+		if _, err := extCreate(ctx, prim, makeRepCreateState(runIDs[i], fmt.Sprintf("cap-k-%d", i))); err != nil {
 			t.Fatalf("prim Create %d: %v", i, err)
 		}
 		prim.SetCommittedLSN(uint64(i + 1))
@@ -5339,7 +5341,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	// uncommitted InFlightLSN retry loop (waitForCommitLSN > 0,
 	// uncommittedRetries >= 2, and snapshotPauseWrites activation).
 	id1 := makeRepRunID(9510)
-	if _, err := prim.Create(ctx, makeRepCreateState(id1, "det-snap-k1")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id1, "det-snap-k1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 	snapTerm, snapLSN, _, snapHash := prim.WALState()
@@ -5355,7 +5357,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	launchStep := func(name string) stepOp {
 		ch := make(chan error, 1)
 		go func() {
-			_, sErr := prim.SaveStep(ctx, id1, name, []byte(`"val-`+name+`"`))
+			_, sErr := prim.SaveStep(ctx, id1, name, []byte(`"val-`+name+`"`), 0)
 			ch <- sErr
 		}()
 		return stepOp{errCh: ch}
@@ -5529,10 +5531,10 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	hookMu.Unlock()
 
 	id2 := makeRepRunID(9520)
-	if _, err := prim.Create(ctx, makeRepCreateState(id2, "det-snap-k2")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id2, "det-snap-k2")); err != nil {
 		t.Fatalf("Create id2: %v", err)
 	}
-	if _, err := prim.SaveStep(ctx, id2, "flushing-step", []byte(`"ok"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, id2, "flushing-step", []byte(`"ok"`), 0); err != nil {
 		t.Fatalf("SaveStep id2: %v", err)
 	}
 	snapTerm2, snapLSN2, _, snapHash2 := prim.WALState()

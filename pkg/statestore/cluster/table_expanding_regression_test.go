@@ -301,7 +301,7 @@ func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbor
 	mt.Partition("n1:9000", joining.addr)
 	writeErrCh := make(chan error, 1)
 	go func() {
-		_, wErr := n1Eng.Create(ctx, makeClusterCreateState(makeClusterRunID(9410), "hold-across-epoch-bump"))
+		_, wErr := extCreate(ctx, n1Eng, makeClusterCreateState(makeClusterRunID(9410), "hold-across-epoch-bump"))
 		writeErrCh <- wErr
 	}()
 
@@ -405,9 +405,9 @@ func TestIdemStorePendingMinLSNClampsBarrierReclaimAndPreservesCommitTracking(t 
 }
 
 type gatedRPCTransport struct {
-	mu       sync.Mutex
-	calls    int
-	onCall   func(callNum int, ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error)
+	mu     sync.Mutex
+	calls  int
+	onCall func(callNum int, ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error)
 }
 
 func (g *gatedRPCTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {

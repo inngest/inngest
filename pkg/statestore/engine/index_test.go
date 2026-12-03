@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/consts"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
@@ -154,7 +156,7 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 			AccountID: rng.NewUUID(),
 		},
 	}
-	_, err = eng.Create(ctx, statev2.CreateState{
+	_, err = testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID: id,
 			Config: *statev2.InitConfig(&statev2.Config{
@@ -168,7 +170,7 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	chunksBeforeDelete := eng.ResourceStats().AllocatedHotChunks
@@ -188,19 +190,19 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	}
 
 	// Late mutations against Tombstone MUST return ErrRunNotFound with ZERO allocations.
-	if _, err := eng.SaveStep(ctx, id, "late", []byte(`{"x":1}`)); !statev2.IsRunNotFound(err) {
+	if _, err := eng.SaveStep(ctx, id, "late", []byte(`{"x":1}`), 0); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late SaveStep err = %v, want ErrRunNotFound", err)
 	}
-	if err := eng.UpdateMetadata(ctx, id, statev2.MutableConfig{HasAI: true}); !statev2.IsRunNotFound(err) {
+	if err := eng.UpdateMetadata(ctx, id, statev2.MutableConfig{HasAI: true}); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late UpdateMetadata err = %v, want ErrRunNotFound", err)
 	}
-	if err := eng.IncrementMetadataSize(ctx, id, 10); !statev2.IsRunNotFound(err) {
+	if err := eng.IncrementMetadataSize(ctx, id, 10); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late IncrementMetadataSize err = %v, want ErrRunNotFound", err)
 	}
-	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{StepID: "m1", Inbox: "i1", Value: []byte(`{}`)}); !statev2.IsRunNotFound(err) {
+	if _, err := eng.SaveInboxMessage(ctx, id, statev2.InboxMessage{StepID: "m1", Inbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late SaveInboxMessage err = %v, want ErrRunNotFound", err)
 	}
-	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{ID: "w1", Inbox: "i1"}); !statev2.IsRunNotFound(err) {
+	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{ID: "w1", Inbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late RecordInboxWait err = %v, want ErrRunNotFound", err)
 	}
 	if eng.ResourceStats().AllocatedHotChunks != chunksBeforeDelete {

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -14,13 +14,13 @@ import (
 // reserved renew sub-op still decodes, and that a node answers it with an
 // error that the client decodes.  the node does not touch a shard for it.
 func TestFinalizationClaimRenewSubOpIsReserved(t *testing.T) {
-	md := statev2.Metadata{
-		ID: statev2.ID{RunID: ulid.MustNew(1_766_000_000_000, nil)},
-	}
+	routeID := ulid.MustNew(1_766_000_000_000, nil)
+	key := statestore.Key128{1, 2, 3, 4}
 	full, err := EncodeFinalizationClaimReq(FinalizationClaimReq{
 		Header:   ClientHeader{ShardID: 3},
 		SubOp:    FinalizationClaimRenew,
-		Metadata: md,
+		RouteID:  routeID,
+		Key:      key,
 		HandleID: 42,
 		TTLMS:    60_000,
 	})
@@ -40,7 +40,7 @@ func TestFinalizationClaimRenewSubOpIsReserved(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DecodeFinalizationClaimReq: %v", err)
 			}
-			if req.SubOp != FinalizationClaimRenew || req.HandleID != 42 || req.Metadata.ID.RunID != md.ID.RunID {
+			if req.SubOp != FinalizationClaimRenew || req.HandleID != 42 || req.RouteID != routeID || req.Key != key {
 				t.Fatalf("decoded request = %+v", req)
 			}
 

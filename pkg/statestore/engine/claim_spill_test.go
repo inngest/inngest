@@ -50,7 +50,7 @@ func (p *parkFS) Rename(oldName, newName string) error {
 
 func (h *replayDiffHarness) mustClaim(md statev2.Metadata, phase string) {
 	h.t.Helper()
-	cl, err := h.eng.ClaimFinalization(h.ctx, md)
+	cl, err := testClaim(h.ctx, h.eng, md)
 	if err != nil {
 		h.t.Fatalf("%s: ClaimFinalization: %v", phase, err)
 	}
@@ -76,7 +76,7 @@ func TestClaimReleasedDuringSpillIsNotStuck(t *testing.T) {
 				ID:     h.newRunID(),
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "claim-K"}),
 			}
-			cl, err := h.eng.ClaimFinalization(h.ctx, md)
+			cl, err := testClaim(h.ctx, h.eng, md)
 			if err != nil || !cl.Claimed() {
 				t.Fatalf("ClaimFinalization = (%v, %v), want a claim", cl.Claimed(), err)
 			}
@@ -134,7 +134,7 @@ func TestClaimReleaseMarkerCrash(t *testing.T) {
 		ID:     h.newRunID(),
 		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "claim-K"}),
 	}
-	cl, err := h.eng.ClaimFinalization(h.ctx, md)
+	cl, err := testClaim(h.ctx, h.eng, md)
 	if err != nil || !cl.Claimed() {
 		t.Fatalf("ClaimFinalization = (%v, %v), want a claim", cl.Claimed(), err)
 	}
@@ -222,7 +222,7 @@ func TestConcurrentClaimReleaseDuringSpill(t *testing.T) {
 		go func(w int) {
 			defer wg.Done()
 			for i := w; i < totalClaims; i += workers {
-				cl, err := h.eng.ClaimFinalization(h.ctx, mds[i])
+				cl, err := testClaim(h.ctx, h.eng, mds[i])
 				if err != nil || !cl.Claimed() {
 					errs <- fmt.Errorf("claim %d = (%v, %v)", i, cl.Claimed(), err)
 					return
@@ -252,7 +252,7 @@ func TestConcurrentClaimReleaseDuringSpill(t *testing.T) {
 		t.Helper()
 		n := 0
 		for i := range mds {
-			cl, err := h.eng.ClaimFinalization(h.ctx, mds[i])
+			cl, err := testClaim(h.ctx, h.eng, mds[i])
 			if err != nil {
 				t.Fatalf("%s: ClaimFinalization(%d): %v", phase, i, err)
 			}
@@ -287,7 +287,7 @@ func TestSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 		ID:     h.newRunID(),
 		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "spilled-release-claim"}),
 	}
-	cl, err := h.eng.ClaimFinalization(h.ctx, md)
+	cl, err := testClaim(h.ctx, h.eng, md)
 	if err != nil || !cl.Claimed() {
 		t.Fatalf("ClaimFinalization = (%v, %v), want a claim", cl.Claimed(), err)
 	}
@@ -307,23 +307,23 @@ func TestSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 	go func() {
 		relDone <- cl.Release(h.ctx)
 	}()
-	waitForBlockedGoroutine(t, "ClaimFinalization", "(*RWMutex).RLock")
+	waitForBlockedGoroutine(t, "releaseFinalizationOnce", "(*RWMutex).RLock")
 
 	// Advance past the hot claimStore lookup to the auxSpill LookupClaim lock.
 	h.eng.auxSpillMu.Lock()
 	h.eng.walCkptMu.Unlock()
-	waitForBlockedGoroutine(t, "ClaimFinalization", "(*Mutex).Lock")
+	waitForBlockedGoroutine(t, "releaseFinalizationOnce", "(*Mutex).Lock")
 
 	// Advance past LookupClaim to walCkptMu.RLock before staging the WAL release.
 	h.eng.walCkptMu.Lock()
 	h.eng.auxSpillMu.Unlock()
-	waitForBlockedGoroutine(t, "ClaimFinalization", "(*RWMutex).RLock")
+	waitForBlockedGoroutine(t, "releaseFinalizationOnce", "(*RWMutex).RLock")
 
 	// Advance past stageWAL + addPendingClaimRelease + waitWAL to auxSpillMu.Lock
 	// right before SpillClaims.
 	h.eng.auxSpillMu.Lock()
 	h.eng.walCkptMu.Unlock()
-	waitForBlockedGoroutine(t, "ClaimFinalization", "(*Mutex).Lock")
+	waitForBlockedGoroutine(t, "releaseFinalizationOnce", "(*Mutex).Lock")
 
 	releaseLSN := h.eng.wal.LastLSN()
 	if releaseLSN <= beforeReleaseLSN {
@@ -389,7 +389,7 @@ func TestClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
 		ID:     h.newRunID(),
 		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "override-reacquire-claim"}),
 	}
-	cl1, err := h.eng.ClaimFinalization(h.ctx, md)
+	cl1, err := testClaim(h.ctx, h.eng, md)
 	if err != nil || !cl1.Claimed() {
 		t.Fatalf("ClaimFinalization #1 = (%v, %v), want a claim", cl1.Claimed(), err)
 	}
@@ -425,14 +425,14 @@ func TestClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
 	// The override write is now parked in flight while the initial spilled
 	// token is already visible in auxSpill. Repeated re-acquire/release cycles
 	// must stay shielded by overridePending in hot claimStore.
-	cl2, err := h.eng.ClaimFinalization(h.ctx, md)
+	cl2, err := testClaim(h.ctx, h.eng, md)
 	if err != nil || !cl2.Claimed() {
 		t.Fatalf("ClaimFinalization #2 during override write = (%v, %v), want claimed", cl2.Claimed(), err)
 	}
 	if err := cl2.Release(h.ctx); err != nil {
 		t.Fatalf("Release #2 during override write: %v", err)
 	}
-	cl3, err := h.eng.ClaimFinalization(h.ctx, md)
+	cl3, err := testClaim(h.ctx, h.eng, md)
 	if err != nil || !cl3.Claimed() {
 		t.Fatalf("ClaimFinalization #3 during override write = (%v, %v), want claimed (must not see stale spilled token)", cl3.Claimed(), err)
 	}

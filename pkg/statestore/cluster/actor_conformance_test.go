@@ -630,7 +630,7 @@ func TestActorConformCatchupAndTruncate(t *testing.T) {
 	require.NoError(t, n1.replica.ApplyTable(ctx, tbl))
 	actorOpen(t, clk, n1)
 	for i := uint64(1); i <= 3; i++ {
-		_, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(97_100+i), fmt.Sprintf("c-%d", i)))
+		_, err := extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(97_100+i), fmt.Sprintf("c-%d", i)))
 		require.NoError(t, err)
 	}
 	committed := n1.eng.CommittedLSN()
@@ -655,7 +655,7 @@ func TestActorConformCatchupAndTruncate(t *testing.T) {
 	})
 	defer mt.SetDropHook(nil)
 	wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	_, _ = n1.eng.Create(wctx, makeClusterCreateState(makeClusterRunID(97_200), "uncommitted"))
+	_, _ = extCreate(wctx, n1.eng, makeClusterCreateState(makeClusterRunID(97_200), "uncommitted"))
 	cancel()
 	var anchor wal.Record
 	require.NoError(t, n1.walCoord.WAL().ReplayShardRange(1, committed, committed, func(rec wal.Record) error {
@@ -896,7 +896,7 @@ func TestActorConformDoubleStop(t *testing.T) {
 	defer mt.SetDropHook(nil)
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go func() { _, _ = n1.eng.Create(wctx, makeClusterCreateState(makeClusterRunID(97_400), "stop")) }()
+	go func() { _, _ = extCreate(wctx, n1.eng, makeClusterCreateState(makeClusterRunID(97_400), "stop")) }()
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
@@ -930,7 +930,7 @@ func TestActorConformTransfer(t *testing.T) {
 	require.NoError(t, n2.replica.ApplyTable(ctx, tbl))
 	require.NoError(t, n1.replica.ApplyTable(ctx, tbl))
 	actorOpen(t, clk, n1)
-	_, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(97_500), "xfer"))
+	_, err := extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(97_500), "xfer"))
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
@@ -1033,7 +1033,7 @@ func runActorChaosSeed(t *testing.T, seed uint64, rec *actorTraceRecorder) {
 				withClock(func() {
 					opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 					defer cancel()
-					_, _ = gc.client.Create(opCtx, gateCreateState(id, fmt.Sprintf("actor-%d-%d", seed, seq), 64))
+					_, _ = extCreate(opCtx, gc.client, gateCreateState(id, fmt.Sprintf("actor-%d-%d", seed, seq), 64))
 				})
 			}
 		case 1:

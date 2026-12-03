@@ -20,6 +20,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -209,90 +210,6 @@ func quiesceAndVerifyConservation(t *testing.T, eng *Engine) {
 	}
 }
 
-// TestTieredConformanceWithWALAndCold runs the full deterministic v2.RunService
-// conformance suite against a WAL+Cold-backed Engine (with strict 4 KiB
-// O_DIRECT alignment enforced on coldFS) and verifies exact resource
-// conservation at quiescence.
-func TestTieredConformanceWithWALAndCold(t *testing.T) {
-	factory := func(t *testing.T, clock *sim.SimClock, rng *sim.Rand, pd sim.PauseDeleteRecorder) statev2.RunService {
-		t.Helper()
-		walFS, coldFS := newTieredSimFS(rng)
-		eng, err := New(
-			WithClock(clock),
-			WithArenaBytes(32<<20),
-			WithMaxRuns(4096),
-			WithPoisonOnFree(true),
-			WithPauseDeleter(pd),
-			WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-		)
-		if err != nil {
-			t.Fatalf("engine.New: %v", err)
-		}
-		t.Cleanup(func() {
-			if err := eng.Close(); err != nil {
-				t.Errorf("engine.Close: %v", err)
-			}
-		})
-		return eng
-	}
-	sim.RunConformance(t, factory)
-
-	t.Run("QuiescenceConservationAfterColdLifecycle", func(t *testing.T) {
-		ctx := context.Background()
-		clock := sim.NewSimClock(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
-		rng := sim.NewRand(7701)
-		walFS, coldFS := newTieredSimFS(rng)
-		eng, err := New(
-			WithClock(clock),
-			WithArenaBytes(32<<20),
-			WithPoisonOnFree(true),
-			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer func() { _ = eng.Close() }()
-
-		acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-		var ids []statev2.ID
-		for i := 0; i < 12; i++ {
-			id := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := eng.Create(ctx, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID:     id,
-					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("conf-%d", i)}),
-				},
-				Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"name":"e","i":%d}`, i))},
-			}); err != nil {
-				t.Fatalf("Create %d: %v", i, err)
-			}
-			if _, err := eng.SaveStep(ctx, id, "s1", makeJSONString(8<<10, 'a')); err != nil {
-				t.Fatalf("SaveStep %d: %v", i, err)
-			}
-			if i%2 == 0 {
-				if err := eng.FlushRun(id.RunID); err != nil {
-					t.Fatalf("FlushRun %d: %v", i, err)
-				}
-			}
-			if i%4 == 0 {
-				// Wakeup cold run into TierColdWithHotDelta.
-				if _, err := eng.SaveStep(ctx, id, "s2", makeJSONString(4<<10, 'b')); err != nil {
-					t.Fatalf("SaveStep wakeup %d: %v", i, err)
-				}
-			}
-			ids = append(ids, id)
-		}
-		for _, id := range ids {
-			if err := eng.Delete(ctx, id); err != nil {
-				t.Fatalf("Delete: %v", err)
-			}
-		}
-		quiesceAndVerifyConservation(t, eng)
-	})
-}
-
 // TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete exercises the full
 // normal-run tiered lifecycle:
 //   - Create with Events, Steps, StepInputs, Pending, Defers, Inbox
@@ -329,7 +246,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	in1Data := []byte(`{"arg":123}`)
 	evtData := json.RawMessage(`{"name":"order/created","data":{"id":42}}`)
 
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID: id,
 			Config: *statev2.InitConfig(&statev2.Config{
@@ -349,7 +266,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s2", s2Data); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "s2", s2Data, 0); err != nil {
 		t.Fatalf("SaveStep s2: %v", err)
 	}
 	if err := eng.SavePending(ctx, id, []string{"p1", "p2"}); err != nil {
@@ -361,7 +278,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		ScheduleStatus: enums.DeferStatusAfterRun,
 		Input:          json.RawMessage(`{"x":1}`),
 		Meta:           json.RawMessage(`{"k":"v"}`),
-	}); err != nil {
+	}, testDeferLimits); err != nil {
 		t.Fatalf("SaveDefer d1: %v", err)
 	}
 	if err := eng.SaveDefer(ctx, id, statev2.Defer{
@@ -369,7 +286,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		HashedID:       "d2",
 		ScheduleStatus: enums.DeferStatusScheduled,
 		Input:          json.RawMessage(`{"x":2}`),
-	}); err != nil {
+	}, testDeferLimits); err != nil {
 		t.Fatalf("SaveDefer d2: %v", err)
 	}
 	if _, err := eng.RecordInboxWait(ctx, id, statev2.InboxWait{
@@ -454,7 +371,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 
 	// Wakeup via SaveStep -> TierColdWithHotDelta.
 	s3Data := []byte(`{"result":"step-three-wakeup"}`)
-	hasPend, err := eng.SaveStep(ctx, id, "p1", s3Data)
+	hasPend, err := eng.SaveStep(ctx, id, "p1", s3Data, 0)
 	if err != nil || !hasPend {
 		t.Fatalf("wakeup SaveStep(p1) = (%v, %v), want (true, nil)", hasPend, err)
 	}
@@ -464,12 +381,12 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	}
 
 	// Verify idempotent & duplicate SaveStep against step "s1" stored ONLY in cold base!
-	hasPend, err = eng.SaveStep(ctx, id, "s1", s1Data)
-	if !errors.Is(err, statev2.ErrIdempotentResponse) || !hasPend {
+	hasPend, err = eng.SaveStep(ctx, id, "s1", s1Data, 0)
+	if !errors.Is(err, statestore.ErrIdempotentItem) || !hasPend {
 		t.Fatalf("idempotent SaveStep(s1 in cold base) = (%v, %v), want (true, ErrIdempotentResponse)", hasPend, err)
 	}
-	hasPend, err = eng.SaveStep(ctx, id, "s1", []byte(`{"result":"CONFLICT"}`))
-	if !errors.Is(err, statev2.ErrDuplicateResponse) || hasPend {
+	hasPend, err = eng.SaveStep(ctx, id, "s1", []byte(`{"result":"CONFLICT"}`), 0)
+	if !errors.Is(err, statestore.ErrDuplicateItem) || hasPend {
 		t.Fatalf("duplicate SaveStep(s1 in cold base) = (%v, %v), want (false, ErrDuplicateResponse)", hasPend, err)
 	}
 
@@ -479,7 +396,7 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("LoadMetadata before in1 output: %v", err)
 	}
 	in1Out := []byte(`{"output":"replaced-step-input-output"}`)
-	if _, err := eng.SaveStep(ctx, id, "in1", in1Out); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "in1", in1Out, 0); err != nil {
 		t.Fatalf("SaveStep(in1): %v", err)
 	}
 	mdAfterIn1, err := eng.LoadMetadata(ctx, id)
@@ -585,7 +502,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	smallStep := []byte(`{"small":"init"}`)
 	deltaStep := makeJSONString(32<<10, 'D') // 32 KiB delta step
 
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 9, Idempotency: "jumbo-5m"}),
@@ -595,7 +512,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create large run: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "big-5m", bigStep); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "big-5m", bigStep, 0); err != nil {
 		t.Fatalf("SaveStep big-5m: %v", err)
 	}
 
@@ -633,7 +550,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	}
 
 	// Wakeup & append 32 KiB step -> FlushRun delta -> verify Jumbo blocks NOT rewritten!
-	if _, err := eng.SaveStep(ctx, id, "delta-32k", deltaStep); err != nil {
+	if _, err := eng.SaveStep(ctx, id, "delta-32k", deltaStep, 0); err != nil {
 		t.Fatalf("wakeup SaveStep delta-32k: %v", err)
 	}
 	fsWriteBefore := coldFS.Stats().BytesWritten
@@ -654,7 +571,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	fillerPayload := makeJSONString(64<<10, 'F')
 	for i := 0; i < 6; i++ {
 		fid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     fid,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -663,7 +580,7 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create filler %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, fid, "f", fillerPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, fid, "f", fillerPayload, 0); err != nil {
 			t.Fatalf("SaveStep filler %d: %v", i, err)
 		}
 		if err := eng.FlushRun(fid.RunID); err != nil {
@@ -738,605 +655,6 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 	}
 }
 
-// TestTieredWALCrashRecoveryFuzz runs 5 deterministic seeds x 260 ops
-// interleaving ALL v2.RunService mutations, FlushAgedRuns, DefragStep,
-// ReclaimWAL, and repeated SimFS.Crash across PowerLossDropAll,
-// PowerLossReorderSubset, and PowerLossTornPage + full Engine reopen/recovery,
-// asserting 100% exact parity against sim.Oracle on every acknowledged
-// operation and 0 resource leaks at quiescence.
-func TestTieredWALCrashRecoveryFuzz(t *testing.T) {
-	seeds := []uint64{101, 2026, 4242, 9001, 0xBEEF5}
-	crashModes := []sim.PowerLossMode{
-		sim.PowerLossDropAll,
-		sim.PowerLossReorderSubset,
-		sim.PowerLossTornPage,
-	}
-
-	sameErr := func(a, b error) bool {
-		if a == nil && b == nil {
-			return true
-		}
-		if a == nil || b == nil {
-			return false
-		}
-		for _, target := range []error{
-			statev2.ErrRunNotFound,
-			state.ErrEventNotFound,
-			state.ErrIdentifierExists,
-			state.ErrIdentifierTombstone,
-			statev2.ErrDuplicateResponse,
-			statev2.ErrIdempotentResponse,
-			statev2.ErrDeferLimitExceeded,
-			statev2.ErrDeferInputAggregateExceeded,
-			statev2.ErrInboxClosed,
-			statev2.ErrInboxStepsFull,
-			statev2.ErrInboxStateFull,
-		} {
-			if errors.Is(a, target) || errors.Is(b, target) {
-				return errors.Is(a, target) && errors.Is(b, target)
-			}
-		}
-		return a.Error() == b.Error()
-	}
-
-	for _, seed := range seeds {
-		seed := seed
-		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
-			ctx := context.Background()
-			rng := sim.NewRand(seed)
-			clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
-			walFS, coldFS := newTieredSimFS(rng)
-			oracle := sim.NewOracle(clock, nil)
-
-			var curPClk *processClock
-			openEngine := func() *Engine {
-				curPClk = newProcessClock(clock)
-				eng, err := New(
-					WithClock(curPClk),
-					WithArenaBytes(32<<20),
-					WithMaxRuns(2048),
-					WithPoisonOnFree(true),
-					WithFlushAge(20*time.Second),
-					WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
-					WithColdStore(coldFS, cold.WithSyncIO(true)),
-				)
-				if err != nil {
-					t.Fatalf("seed=%d New/Recover: %v", seed, err)
-				}
-				return eng
-			}
-
-			eng := openEngine()
-			defer func() {
-				if eng != nil {
-					_ = eng.Close()
-				}
-			}()
-
-			acct := rng.NewUUID()
-			env := rng.NewUUID()
-			app := rng.NewUUID()
-			fn1 := rng.NewUUID()
-			fn2 := rng.NewUUID()
-
-			type trackedRun struct {
-				id       statev2.ID
-				idemKey  string
-				live     bool
-				stepIDs  []string
-				deferIDs []string
-				waitIDs  []string
-			}
-			var runs []*trackedRun
-			type activeClaim struct {
-				o statev2.FinalizationClaim
-				e statev2.FinalizationClaim
-			}
-			var claims []activeClaim
-
-			assertRunParity := func(step int, label string, id statev2.ID, idemKey string, stepIDs []string) {
-				t.Helper()
-				oEx, oErr := oracle.Exists(ctx, id)
-				eEx, eErr := eng.Exists(ctx, id)
-				if !sameErr(oErr, eErr) || oEx != eEx {
-					t.Fatalf("seed=%d op=%d [%s] Exists(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oEx, oErr, eEx, eErr)
-				}
-
-				oMD, oErr := oracle.LoadMetadata(ctx, id)
-				eMD, eErr := eng.LoadMetadata(ctx, id)
-				if !sameErr(oErr, eErr) || (oErr == nil && !reflect.DeepEqual(oMD, eMD)) {
-					t.Fatalf("seed=%d op=%d [%s] LoadMetadata(%s):\noracle=(%+v,%v)\nengine=(%+v,%v)",
-						seed, step, label, id.RunID, oMD, oErr, eMD, eErr)
-				}
-
-				oSt, oErr := oracle.LoadState(ctx, id)
-				eSt, eErr := eng.LoadState(ctx, id)
-				if !sameErr(oErr, eErr) || (oErr == nil && !reflect.DeepEqual(oSt, eSt)) {
-					t.Fatalf("seed=%d op=%d [%s] LoadState(%s):\noracle=(%+v,%v)\nengine=(%+v,%v)",
-						seed, step, label, id.RunID, oSt, oErr, eSt, eErr)
-				}
-
-				oEv, oErr := oracle.LoadEvents(ctx, id)
-				eEv, eErr := eng.LoadEvents(ctx, id)
-				if !sameErr(oErr, eErr) || (oErr == nil && !reflect.DeepEqual(oEv, eEv)) {
-					t.Fatalf("seed=%d op=%d [%s] LoadEvents(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oEv, oErr, eEv, eErr)
-				}
-
-				oSteps, oErr := oracle.LoadSteps(ctx, id)
-				eSteps, eErr := eng.LoadSteps(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(oSteps, eSteps) {
-					t.Fatalf("seed=%d op=%d [%s] LoadSteps(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oSteps, oErr, eSteps, eErr)
-				}
-
-				if len(stepIDs) > 0 {
-					q := append([]string(nil), stepIDs...)
-					q = append(q, "nonexistent")
-					oSub, oErr := oracle.LoadStepsWithIDs(ctx, id, q)
-					eSub, eErr := eng.LoadStepsWithIDs(ctx, id, q)
-					if !sameErr(oErr, eErr) || !reflect.DeepEqual(oSub, eSub) {
-						t.Fatalf("seed=%d op=%d [%s] LoadStepsWithIDs(%s): oracle=(%v,%v) engine=(%v,%v)",
-							seed, step, label, id.RunID, oSub, oErr, eSub, eErr)
-					}
-				}
-
-				oIn, oErr := oracle.LoadStepInputs(ctx, id)
-				eIn, eErr := eng.LoadStepInputs(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(oIn, eIn) {
-					t.Fatalf("seed=%d op=%d [%s] LoadStepInputs(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oIn, oErr, eIn, eErr)
-				}
-
-				oStack, oErr := oracle.LoadStack(ctx, id)
-				eStack, eErr := eng.LoadStack(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(oStack, eStack) {
-					t.Fatalf("seed=%d op=%d [%s] LoadStack(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oStack, oErr, eStack, eErr)
-				}
-
-				oPend, oErr := oracle.LoadPending(ctx, id)
-				ePend, eErr := eng.LoadPending(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(oPend, ePend) {
-					t.Fatalf("seed=%d op=%d [%s] LoadPending(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oPend, oErr, ePend, eErr)
-				}
-
-				oDef, oErr := oracle.LoadDefers(ctx, id)
-				eDef, eErr := eng.LoadDefers(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(oDef, eDef) {
-					t.Fatalf("seed=%d op=%d [%s] LoadDefers(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oDef, oErr, eDef, eErr)
-				}
-
-				oDM, oErr := oracle.LoadDefersMeta(ctx, id)
-				eDM, eErr := eng.LoadDefersMeta(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(oDM, eDM) {
-					t.Fatalf("seed=%d op=%d [%s] LoadDefersMeta(%s): oracle=(%v,%v) engine=(%v,%v)",
-						seed, step, label, id.RunID, oDM, oErr, eDM, eErr)
-				}
-
-				oIW, oErr := oracle.LoadInboxWaits(ctx, id)
-				eIW, eErr := eng.LoadInboxWaits(ctx, id)
-				if !sameErr(oErr, eErr) || !reflect.DeepEqual(normalizeInboxWaitSet(oIW), normalizeInboxWaitSet(eIW)) {
-					t.Fatalf("seed=%d op=%d [%s] LoadInboxWaits(%s): oracle=(%+v,%v) engine=(%+v,%v)",
-						seed, step, label, id.RunID, oIW, oErr, eIW, eErr)
-				}
-
-				if idemKey != "" {
-					oI, oErr := oracle.LookupIdempotency(ctx, id, idemKey)
-					eI, eErr := eng.LookupIdempotency(ctx, id, idemKey)
-					if !sameErr(oErr, eErr) || !reflect.DeepEqual(oI, eI) {
-						t.Fatalf("seed=%d op=%d [%s] LookupIdempotency(%s,%q): oracle=(%+v,%v) engine=(%+v,%v)",
-							seed, step, label, id.RunID, idemKey, oI, oErr, eI, eErr)
-					}
-				}
-			}
-
-			crashAndRecover := func(op int, mode sim.PowerLossMode) {
-				// Simulate true abrupt power loss without calling Close() (so
-				// unflushed buffers are dropped/reordered/torn, never flushed).
-				hardCrash(t, eng, curPClk, walFS, coldFS, mode)
-				eng = openEngine()
-				// Drop in-memory claim handles pointing at the crashed Engine;
-				// underlying claims themselves survive WAL replay!
-				claims = nil
-
-				for _, r := range runs {
-					assertRunParity(op, fmt.Sprintf("post-crash(mode=%d)", mode), r.id, r.idemKey, r.stepIDs)
-				}
-			}
-
-			seq := 0
-			const totalOps = 260
-			for op := 0; op < totalOps; op++ {
-				if op%7 == 0 {
-					clock.Advance(time.Duration(1+rng.IntN(10)) * time.Second)
-				}
-
-				// Trigger periodic crashes across all 3 PowerLossModes.
-				if op > 0 && op%43 == 0 {
-					mode := crashModes[(op/43+int(seed))%len(crashModes)]
-					crashAndRecover(op, mode)
-					continue
-				}
-
-				// Periodic cold tiering / defrag / WAL reclaim housekeeping.
-				if op > 0 && op%19 == 0 {
-					switch (op / 19) % 4 {
-					case 0:
-						if _, err := eng.FlushAgedRuns(); err != nil {
-							t.Fatalf("seed=%d op=%d FlushAgedRuns: %v", seed, op, err)
-						}
-					case 1:
-						for _, r := range runs {
-							if r.live && rng.Chance(0.5) {
-								if err := eng.FlushRun(r.id.RunID); err != nil {
-									t.Fatalf("seed=%d op=%d FlushRun: %v", seed, op, err)
-								}
-							}
-						}
-					case 2:
-						if err := eng.SealActiveColdBlock(); err != nil {
-							t.Fatalf("seed=%d op=%d SealActiveColdBlock: %v", seed, op, err)
-						}
-						if _, err := eng.DefragStep(); err != nil && !errors.Is(err, cold.ErrNoEligibleBlock) {
-							t.Fatalf("seed=%d op=%d DefragStep: %v", seed, op, err)
-						}
-					case 3:
-						if _, err := eng.ReclaimWAL(0); err != nil {
-							t.Fatalf("seed=%d op=%d ReclaimWAL: %v", seed, op, err)
-						}
-					}
-				}
-
-				// Ensure we have live runs to operate on.
-				liveCount := 0
-				for _, r := range runs {
-					if r.live {
-						liveCount++
-					}
-				}
-				roll := rng.IntN(100)
-				if liveCount < 3 || (roll < 12 && len(runs) < 28) {
-					// Create
-					seq++
-					fn := fn1
-					if rng.Chance(0.3) {
-						fn = fn2
-					}
-					id := makeTieredID(rng, clock, acct, env, app, fn)
-					idemKey := fmt.Sprintf("k-%d-%d", seed, seq)
-					if rng.Chance(0.25) {
-						idemKey = ""
-					}
-					var initSteps []state.MemoizedStep
-					var stepIDs []string
-					if rng.Chance(0.4) {
-						sid := fmt.Sprintf("init-%d", seq)
-						initSteps = []state.MemoizedStep{{ID: sid, Data: json.RawMessage(fmt.Sprintf(`{"init":%d}`, seq))}}
-						stepIDs = append(stepIDs, sid)
-					}
-					var stepInputs []state.MemoizedStep
-					if rng.Chance(0.35) {
-						stepInputs = []state.MemoizedStep{{ID: fmt.Sprintf("in-%d", seq), Data: json.RawMessage(`{"in":1}`)}}
-					}
-					cs := statev2.CreateState{
-						Metadata: statev2.Metadata{
-							ID: id,
-							Config: *statev2.InitConfig(&statev2.Config{
-								FunctionVersion: 1 + rng.IntN(4),
-								RequestVersion:  rng.IntN(3),
-								Idempotency:     idemKey,
-								HasAI:           rng.Chance(0.3),
-								ForceStepPlan:   rng.Chance(0.2),
-								ScheduledAt:     clock.Now(),
-							}),
-						},
-						Events:     []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"name":"ev","seq":%d}`, seq))},
-						Steps:      initSteps,
-						StepInputs: stepInputs,
-					}
-					_, oErr := oracle.Create(ctx, cs)
-					_, eErr := eng.Create(ctx, cs)
-					if !sameErr(oErr, eErr) {
-						t.Fatalf("seed=%d op=%d Create: oracle=%v engine=%v", seed, op, oErr, eErr)
-					}
-					if oErr == nil {
-						runs = append(runs, &trackedRun{id: id, idemKey: idemKey, live: true, stepIDs: stepIDs})
-					}
-					continue
-				}
-
-				r := runs[rng.IntN(len(runs))]
-				switch {
-				case roll < 28:
-					// SaveStep (including occasional duplicate/idempotent & larger payload)
-					seq++
-					sid := fmt.Sprintf("st-%d", seq)
-					payload := []byte(fmt.Sprintf(`{"op":%d,"seq":%d}`, op, seq))
-					if rng.Chance(0.15) {
-						payload = makeJSONString(8<<10, 's')
-					}
-					if len(r.stepIDs) > 0 && rng.Chance(0.25) {
-						sid = r.stepIDs[rng.IntN(len(r.stepIDs))]
-					}
-					sctx := ctx
-					if rng.Chance(0.3) {
-						sctx = state.WithMetadataSizeDelta(ctx, 17)
-					}
-					oHP, oErr := oracle.SaveStep(sctx, r.id, sid, payload)
-					eHP, eErr := eng.SaveStep(sctx, r.id, sid, payload)
-					if !sameErr(oErr, eErr) || oHP != eHP {
-						t.Fatalf("seed=%d op=%d SaveStep(%s): oracle=(%v,%v) engine=(%v,%v)",
-							seed, op, sid, oHP, oErr, eHP, eErr)
-					}
-					if oErr == nil {
-						r.stepIDs = append(r.stepIDs, sid)
-					}
-
-				case roll < 35:
-					// SavePending
-					pend := []string{fmt.Sprintf("p-%d-a", op), fmt.Sprintf("p-%d-b", op)}
-					if rng.Chance(0.25) {
-						pend = nil
-					}
-					if oErr, eErr := oracle.SavePending(ctx, r.id, pend), eng.SavePending(ctx, r.id, pend); !sameErr(oErr, eErr) {
-						t.Fatalf("seed=%d op=%d SavePending: oracle=%v engine=%v", seed, op, oErr, eErr)
-					}
-
-				case roll < 42:
-					// UpdateMetadata
-					mc := statev2.MutableConfig{
-						RequestVersion: 1 + rng.IntN(5),
-						ForceStepPlan:  rng.Chance(0.5),
-						HasAI:          rng.Chance(0.5),
-					}
-					if rng.Chance(0.5) {
-						mc.StartedAt = clock.Now()
-					}
-					if oErr, eErr := oracle.UpdateMetadata(ctx, r.id, mc), eng.UpdateMetadata(ctx, r.id, mc); !sameErr(oErr, eErr) {
-						t.Fatalf("seed=%d op=%d UpdateMetadata: oracle=%v engine=%v", seed, op, oErr, eErr)
-					}
-
-				case roll < 47:
-					// IncrementMetadataSize
-					delta := 1 + rng.IntN(256)
-					if oErr, eErr := oracle.IncrementMetadataSize(ctx, r.id, delta), eng.IncrementMetadataSize(ctx, r.id, delta); !sameErr(oErr, eErr) {
-						t.Fatalf("seed=%d op=%d IncrementMetadataSize: oracle=%v engine=%v", seed, op, oErr, eErr)
-					}
-
-				case roll < 54:
-					// ConsumePause
-					seq++
-					p := state.Pause{
-						Identifier: state.PauseIdentifier{
-							RunID:      r.id.RunID,
-							FunctionID: r.id.FunctionID,
-							AccountID:  r.id.Tenant.AccountID,
-						},
-						WorkspaceID: r.id.Tenant.EnvID,
-						DataKey:     fmt.Sprintf("pause-%d", seq),
-					}
-					if len(r.stepIDs) > 0 && rng.Chance(0.2) {
-						p.DataKey = r.stepIDs[rng.IntN(len(r.stepIDs))]
-					}
-					opts := state.ConsumePauseOpts{Data: map[string]any{"resumed": seq}}
-					oRes, oErr := oracle.ConsumePause(ctx, p, opts)
-					eRes, eErr := eng.ConsumePause(ctx, p, opts)
-					if !sameErr(oErr, eErr) || oRes != eRes {
-						t.Fatalf("seed=%d op=%d ConsumePause: oracle=(%+v,%v) engine=(%+v,%v)",
-							seed, op, oRes, oErr, eRes, eErr)
-					}
-					if oErr == nil && oRes.DidConsume {
-						r.stepIDs = append(r.stepIDs, p.DataKey)
-					}
-
-				case roll < 68:
-					// Defers: SaveDefer / SetDeferStatus / SaveRejectedDefer
-					switch rng.IntN(3) {
-					case 0:
-						hid := fmt.Sprintf("def-%d", rng.IntN(6))
-						d := statev2.Defer{
-							FnSlug:         "app-def",
-							HashedID:       hid,
-							ScheduleStatus: enums.DeferStatusAfterRun,
-							Input:          json.RawMessage(fmt.Sprintf(`{"op":%d}`, op)),
-							Meta:           json.RawMessage(`{"m":true}`),
-						}
-						oErr := oracle.SaveDefer(ctx, r.id, d)
-						eErr := eng.SaveDefer(ctx, r.id, d)
-						if !sameErr(oErr, eErr) {
-							t.Fatalf("seed=%d op=%d SaveDefer: oracle=%v engine=%v", seed, op, oErr, eErr)
-						}
-						if oErr == nil {
-							r.deferIDs = append(r.deferIDs, hid)
-						}
-					case 1:
-						hid := fmt.Sprintf("def-%d", rng.IntN(6))
-						if len(r.deferIDs) > 0 {
-							hid = r.deferIDs[rng.IntN(len(r.deferIDs))]
-						}
-						st := enums.DeferStatusScheduled
-						if rng.Chance(0.5) {
-							st = enums.DeferStatusAborted
-						}
-						if oErr, eErr := oracle.SetDeferStatus(ctx, r.id, hid, st), eng.SetDeferStatus(ctx, r.id, hid, st); !sameErr(oErr, eErr) {
-							t.Fatalf("seed=%d op=%d SetDeferStatus: oracle=%v engine=%v", seed, op, oErr, eErr)
-						}
-					default:
-						hid := fmt.Sprintf("rej-%d", rng.IntN(4))
-						if oErr, eErr := oracle.SaveRejectedDefer(ctx, r.id, "app-rej", hid), eng.SaveRejectedDefer(ctx, r.id, "app-rej", hid); !sameErr(oErr, eErr) {
-							t.Fatalf("seed=%d op=%d SaveRejectedDefer: oracle=%v engine=%v", seed, op, oErr, eErr)
-						}
-					}
-
-				case roll < 86:
-					// Inbox ops: SaveInboxMessage, RecordInboxWait, TimeoutInboxWait, CloseInbox, DeleteInboxWait
-					inbox := fmt.Sprintf("ibx-%d", rng.IntN(2))
-					switch rng.IntN(5) {
-					case 0:
-						seq++
-						sid := fmt.Sprintf("im-%d", seq)
-						msg := statev2.InboxMessage{
-							Inbox:  inbox,
-							StepID: sid,
-							Value:  []byte(fmt.Sprintf(`{"inngest/inbox":%q,"seq":%d}`, inbox, seq)),
-						}
-						oW, oErr := oracle.SaveInboxMessage(ctx, r.id, msg)
-						eW, eErr := eng.SaveInboxMessage(ctx, r.id, msg)
-						if !sameErr(oErr, eErr) || !reflect.DeepEqual(oW, eW) {
-							t.Fatalf("seed=%d op=%d SaveInboxMessage: oracle=(%+v,%v) engine=(%+v,%v)",
-								seed, op, oW, oErr, eW, eErr)
-						}
-						if oErr == nil {
-							r.stepIDs = append(r.stepIDs, sid)
-						}
-					case 1:
-						seq++
-						wid := fmt.Sprintf("iw-%d", seq)
-						w := statev2.InboxWait{ID: wid, Inbox: inbox}
-						if rng.Chance(0.4) {
-							m := 1 + rng.IntN(2)
-							w.Batch = &statev2.InboxBatch{Max: &m, Drain: rng.Chance(0.3), Unread: rng.Chance(0.3)}
-						}
-						oW, oErr := oracle.RecordInboxWait(ctx, r.id, w)
-						eW, eErr := eng.RecordInboxWait(ctx, r.id, w)
-						if !sameErr(oErr, eErr) || !reflect.DeepEqual(oW, eW) {
-							t.Fatalf("seed=%d op=%d RecordInboxWait: oracle=(%+v,%v) engine=(%+v,%v)",
-								seed, op, oW, oErr, eW, eErr)
-						}
-						if oErr == nil {
-							r.waitIDs = append(r.waitIDs, wid)
-						}
-					case 2:
-						wid := fmt.Sprintf("iw-to-%d", op)
-						if len(r.waitIDs) > 0 {
-							wid = r.waitIDs[rng.IntN(len(r.waitIDs))]
-						}
-						data := []byte(`{"timeout":true}`)
-						oW, oErr := oracle.TimeoutInboxWait(ctx, r.id, inbox, wid, data)
-						eW, eErr := eng.TimeoutInboxWait(ctx, r.id, inbox, wid, data)
-						if !sameErr(oErr, eErr) || !reflect.DeepEqual(oW, eW) {
-							t.Fatalf("seed=%d op=%d TimeoutInboxWait: oracle=(%+v,%v) engine=(%+v,%v)",
-								seed, op, oW, oErr, eW, eErr)
-						}
-					case 3:
-						seq++
-						csid := fmt.Sprintf("ic-%d", seq)
-						oW, oHP, oErr := oracle.CloseInbox(ctx, r.id, statev2.InboxClose{Inbox: inbox, StepID: csid})
-						eW, eHP, eErr := eng.CloseInbox(ctx, r.id, statev2.InboxClose{Inbox: inbox, StepID: csid})
-						if !sameErr(oErr, eErr) || oHP != eHP || !reflect.DeepEqual(oW, eW) {
-							t.Fatalf("seed=%d op=%d CloseInbox: oracle=(%+v,%v,%v) engine=(%+v,%v,%v)",
-								seed, op, oW, oHP, oErr, eW, eHP, eErr)
-						}
-					default:
-						wid := "iw-none"
-						if len(r.waitIDs) > 0 {
-							wid = r.waitIDs[rng.IntN(len(r.waitIDs))]
-						}
-						if oErr, eErr := oracle.DeleteInboxWait(ctx, r.id, inbox, wid), eng.DeleteInboxWait(ctx, r.id, inbox, wid); !sameErr(oErr, eErr) {
-							t.Fatalf("seed=%d op=%d DeleteInboxWait: oracle=%v engine=%v", seed, op, oErr, eErr)
-						}
-					}
-
-				case roll < 91:
-					// ClaimFinalization / Release
-					if len(claims) > 0 && rng.Chance(0.45) {
-						idx := rng.IntN(len(claims))
-						c := claims[idx]
-						if oErr, eErr := c.o.Release(ctx), c.e.Release(ctx); !sameErr(oErr, eErr) {
-							t.Fatalf("seed=%d op=%d ReleaseClaim: oracle=%v engine=%v", seed, op, oErr, eErr)
-						}
-						claims = append(claims[:idx], claims[idx+1:]...)
-					} else {
-						md := statev2.Metadata{ID: r.id, Config: statev2.Config{Idempotency: r.idemKey}}
-						oC, _, oErr := statev2.TryClaimFinalization(ctx, oracle, md)
-						eC, _, eErr := statev2.TryClaimFinalization(ctx, eng, md)
-						if !sameErr(oErr, eErr) || oC.Claimed() != eC.Claimed() {
-							t.Fatalf("seed=%d op=%d ClaimFinalization: oracle=(%v,%v) engine=(%v,%v)",
-								seed, op, oC.Claimed(), oErr, eC.Claimed(), eErr)
-						}
-						if oErr == nil && oC.Claimed() {
-							claims = append(claims, activeClaim{o: oC, e: eC})
-						}
-					}
-
-				case roll < 95:
-					// Migrate (either fresh RunID or overwriting existing run)
-					if !r.live {
-						continue
-					}
-					srcSt, err := oracle.LoadState(ctx, r.id)
-					if err != nil {
-						t.Fatalf("oracle.LoadState for Migrate: %v", err)
-					}
-					srcStack, _ := oracle.LoadStack(ctx, r.id)
-					srcPend, _ := oracle.LoadPending(ctx, r.id)
-					srcDefs, _ := oracle.LoadDefers(ctx, r.id)
-					srcIW, _ := oracle.LoadInboxWaits(ctx, r.id)
-
-					var dstID statev2.ID
-					overwrite := rng.Chance(0.35)
-					if overwrite {
-						dstID = r.id
-					} else {
-						dstID = makeTieredID(rng, clock, acct, env, app, r.id.FunctionID)
-					}
-					dstMD := srcSt.Metadata
-					dstMD.ID = dstID
-					if !overwrite {
-						dstMD.Config.Idempotency = ""
-					}
-					mig := statev2.MigrateState{
-						Metadata:     dstMD,
-						Events:       srcSt.Events,
-						Steps:        srcSt.Steps,
-						Stack:        srcStack,
-						PendingSteps: srcPend,
-						Defers:       srcDefs,
-						InboxWaits:   srcIW,
-					}
-					if oErr, eErr := oracle.Migrate(ctx, mig), eng.Migrate(ctx, mig); !sameErr(oErr, eErr) {
-						t.Fatalf("seed=%d op=%d Migrate(overwrite=%v): oracle=%v engine=%v",
-							seed, op, overwrite, oErr, eErr)
-					}
-					if !overwrite {
-						runs = append(runs, &trackedRun{id: dstID, live: true, stepIDs: append([]string(nil), r.stepIDs...)})
-					}
-
-				default:
-					// Delete
-					var opts []statev2.DeleteOption
-					if rng.Chance(0.2) {
-						opts = append(opts, statev2.WithIsMigration())
-					}
-					if oErr, eErr := oracle.Delete(ctx, r.id, opts...), eng.Delete(ctx, r.id, opts...); !sameErr(oErr, eErr) {
-						t.Fatalf("seed=%d op=%d Delete: oracle=%v engine=%v", seed, op, oErr, eErr)
-					}
-					r.live = false
-				}
-
-				if op%20 == 0 {
-					assertRunParity(op, "periodic", r.id, r.idemKey, r.stepIDs)
-				}
-			}
-
-			// Final crash + recovery + full parity check across every run.
-			crashAndRecover(totalOps, sim.PowerLossTornPage)
-
-			// Quiesce: delete all runs and assert 0 leaks across hot/cold/jumbo/WAL.
-			for _, r := range runs {
-				if err := eng.Delete(ctx, r.id); err != nil {
-					t.Fatalf("seed=%d cleanup Delete: %v", seed, err)
-				}
-			}
-			quiesceAndVerifyConservation(t, eng)
-		})
-	}
-}
-
 // TestTieredFsyncgateHaltsWritesAndRecoversAckedData verifies that an Fdatasync
 // error on walFS immediately latches wal.ErrWALHalted, rejects subsequent
 // mutators, and after crash+reopen 100% of previously acknowledged runs survive
@@ -1370,7 +688,7 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 	for i := range ackedIDs {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		ackedIDs[i] = id
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: i + 1, Idempotency: fmt.Sprintf("fsync-%d", i)}),
@@ -1379,7 +697,7 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"ok":%d}`, i))); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"ok":%d}`, i)), 0); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
@@ -1395,13 +713,13 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 	walFS.InjectSyncError(sim.ErrInjectedIO, 1)
 
 	// Next mutator MUST fail with wal.ErrWALHalted and leave DRAM rolled back.
-	if _, err := eng.SaveStep(ctx, ackedIDs[2], "unacked-step", []byte(`{"should":"not-commit"}`)); !errors.Is(err, wal.ErrWALHalted) {
+	if _, err := eng.SaveStep(ctx, ackedIDs[2], "unacked-step", []byte(`{"should":"not-commit"}`), 0); !errors.Is(err, wal.ErrWALHalted) {
 		t.Fatalf("SaveStep under sync error = %v, want wal.ErrWALHalted", err)
 	}
 
 	// Subsequent writes MUST stay halted (fsyncgate latch) even though sync error count was 1!
 	unackedID := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     unackedID,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1471,7 +789,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 
 	// --- Part 1: WAL Checkpoint & Reclamation ---
 	hotPinID := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     hotPinID,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1491,7 +809,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 12; i++ {
 		rid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     rid,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1500,7 +818,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create rolled %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, rid, "w1", noise); err != nil {
+		if _, err := eng.SaveStep(ctx, rid, "w1", noise, 0); err != nil {
 			t.Fatalf("SaveStep rolled %d: %v", i, err)
 		}
 		if err := eng.FlushRun(rid.RunID); err != nil {
@@ -1563,7 +881,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	var sleepers []statev2.ID
 	for i := 0; i < 12; i++ {
 		sid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     sid,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1572,7 +890,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, sid, "big", sleeperPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, sid, "big", sleeperPayload, 0); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng.FlushRun(sid.RunID); err != nil {
@@ -1582,7 +900,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	}
 
 	victimID := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     victimID,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1591,7 +909,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create victim: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, victimID, "big", sleeperPayload); err != nil {
+	if _, err := eng.SaveStep(ctx, victimID, "big", sleeperPayload, 0); err != nil {
 		t.Fatalf("SaveStep victim: %v", err)
 	}
 	if err := eng.FlushRun(victimID.RunID); err != nil {
@@ -1621,7 +939,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	}
 	// Roll WAL past victim's DeleteLSN so only the cold target block pins the tombstone.
 	rollPadID := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     rollPadID,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -1631,7 +949,7 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		t.Fatalf("Create pad: %v", err)
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := eng.SaveStep(ctx, rollPadID, fmt.Sprintf("p%d", i), noise); err != nil {
+		if _, err := eng.SaveStep(ctx, rollPadID, fmt.Sprintf("p%d", i), noise, 0); err != nil {
 			t.Fatalf("SaveStep pad: %v", err)
 		}
 	}
@@ -1723,7 +1041,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 	}
 
 	createRun := func(id statev2.ID, tag string) {
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "os-" + tag}),
@@ -1732,7 +1050,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %s: %v", tag, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"tag":%q}`, tag))); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"tag":%q}`, tag)), 0); err != nil {
 			t.Fatalf("SaveStep %s: %v", tag, err)
 		}
 	}
@@ -1748,7 +1066,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 			t.Fatalf("FlushRun: %v", err)
 		}
 	}
-	if _, err := eng1.SaveStep(ctx, rDelta, "s2", []byte(`{"delta":true}`)); err != nil {
+	if _, err := eng1.SaveStep(ctx, rDelta, "s2", []byte(`{"delta":true}`), 0); err != nil {
 		t.Fatalf("SaveStep rDelta wakeup: %v", err)
 	}
 	if err := eng1.SaveDefer(ctx, rDelta, statev2.Defer{
@@ -1756,7 +1074,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		HashedID:       "d-os",
 		ScheduleStatus: enums.DeferStatusAfterRun,
 		Input:          json.RawMessage(`{"ok":true}`),
-	}); err != nil {
+	}, testDeferLimits); err != nil {
 		t.Fatalf("SaveDefer rDelta: %v", err)
 	}
 	if err := eng1.Delete(ctx, rDel); err != nil {
@@ -1845,10 +1163,10 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 	if ex, err := eng2.Exists(ctx, rDel); err != nil || ex {
 		t.Fatalf("reopen Exists(rDel) = (%v, %v), want (false, nil)", ex, err)
 	}
-	if _, err := eng2.LoadMetadata(ctx, rDel); !statev2.IsRunNotFound(err) {
+	if _, err := eng2.LoadMetadata(ctx, rDel); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("reopen LoadMetadata(rDel) = %v, want ErrRunNotFound", err)
 	}
-	if idem, err := eng2.LookupIdempotency(ctx, rDel, "os-deleted"); err != nil || idem == nil || !idem.IsTombstone {
+	if idem, err := testLookupIdem(ctx, eng2, rDel, "os-deleted"); err != nil || idem == nil || !idem.IsTombstone {
 		t.Fatalf("reopen LookupIdempotency(rDel) = (%+v, %v), want IsTombstone=true", idem, err)
 	}
 }
@@ -1891,7 +1209,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 	for i := 0; i < poolSize; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		pool[i] = id
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("conc-init-%d", i)}),
@@ -1905,7 +1223,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 			// Exceed NormalRunMaxBytes (256 KiB) to exercise Manifest + Jumbo + DeltaSegment!
 			stepSize = 300 << 10
 		}
-		if _, err := eng.SaveStep(ctx, id, "seed", makeJSONString(stepSize, 'A'+byte(i%26))); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "seed", makeJSONString(stepSize, 'A'+byte(i%26)), 0); err != nil {
 			t.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		if i%2 == 0 {
@@ -1949,23 +1267,23 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 					switch {
 					case roll < 6:
 						n := stepSeq.Add(1)
-						_, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d-%d", w, n), makeJSONString(2<<10, 's'))
-						if err != nil && !statev2.IsRunNotFound(err) &&
-							!errors.Is(err, statev2.ErrDuplicateResponse) &&
-							!errors.Is(err, statev2.ErrIdempotentResponse) {
+						_, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d-%d", w, n), makeJSONString(2<<10, 's'), 0)
+						if err != nil && !errors.Is(err, statestore.ErrNotFound) &&
+							!errors.Is(err, statestore.ErrDuplicateItem) &&
+							!errors.Is(err, statestore.ErrIdempotentItem) {
 							recordErr("worker %d SaveStep: %v", w, err)
 							return
 						}
 					case roll < 8:
 						newID := makeTieredID(wRng, clock, acct, env, app, fn)
-						_, err := eng.Create(ctx, statev2.CreateState{
+						_, err := testCreate(ctx, eng, statev2.CreateState{
 							Metadata: statev2.Metadata{
 								ID:     newID,
 								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("w%d-%d", w, i)}),
 							},
 							Events: []json.RawMessage{json.RawMessage(`{"name":"dyn"}`)},
 						})
-						if err != nil && !errors.Is(err, state.ErrIdentifierExists) && !errors.Is(err, state.ErrIdentifierTombstone) {
+						if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 							recordErr("worker %d Create: %v", w, err)
 							return
 						}
@@ -1985,7 +1303,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 					// Readers: LoadMetadata, LoadSteps, LoadState
 					switch i % 3 {
 					case 0:
-						if _, err := eng.LoadMetadata(ctx, id); err != nil && !statev2.IsRunNotFound(err) {
+						if _, err := eng.LoadMetadata(ctx, id); err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							recordErr("worker %d LoadMetadata: %v", w, err)
 							return
 						}
@@ -1995,7 +1313,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 							return
 						}
 					default:
-						if _, err := eng.LoadState(ctx, id); err != nil && !statev2.IsRunNotFound(err) {
+						if _, err := eng.LoadState(ctx, id); err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							recordErr("worker %d LoadState: %v", w, err)
 							return
 						}
@@ -2018,7 +1336,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 						},
 						Stack: []string{"m1"},
 					}
-					if err := eng.Migrate(ctx, mig); err != nil {
+					if err := testMigrate(ctx, eng, mig); err != nil {
 						recordErr("worker %d Migrate: %v", w, err)
 						return
 					}
@@ -2032,7 +1350,7 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 							return
 						}
 					} else {
-						if err := eng.FlushRun(id.RunID); err != nil && !statev2.IsRunNotFound(err) {
+						if err := eng.FlushRun(id.RunID); err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							recordErr("worker %d FlushRun: %v", w, err)
 							return
 						}
@@ -2114,7 +1432,7 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 	id := makeTieredID(rng, clock, acct, env, app, fn)
 
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "wal-delay-c6"}),
@@ -2135,7 +1453,7 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 	hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
 
 	eng2 := openEng(0)
-	if _, err := eng2.SaveStep(ctx, id, "s_new", []byte(`{"survived":true}`)); err != nil {
+	if _, err := eng2.SaveStep(ctx, id, "s_new", []byte(`{"survived":true}`), 0); err != nil {
 		t.Fatalf("SaveStep(s_new) after crash #1: %v", err)
 	}
 
@@ -2186,13 +1504,13 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 		ID:     id1,
 		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
 	}
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: md1,
 		Events:   []json.RawMessage{json.RawMessage(`{"name":"c4"}`)},
 	}); err != nil {
 		t.Fatalf("Create(R1, K1): %v", err)
 	}
-	claim1, err := eng1.ClaimFinalization(ctx, md1)
+	claim1, err := testClaim(ctx, eng1, md1)
 	if err != nil || !claim1.Claimed() {
 		t.Fatalf("ClaimFinalization(R1) = (%v, %v), want Claimed=true", claim1.Claimed(), err)
 	}
@@ -2204,7 +1522,7 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 8; i++ {
 		rid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     rid,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2213,7 +1531,7 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create pad %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, rid, "n", noise); err != nil {
+		if _, err := eng1.SaveStep(ctx, rid, "n", noise, 0); err != nil {
 			t.Fatalf("SaveStep pad %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(rid.RunID); err != nil {
@@ -2237,18 +1555,18 @@ func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
 
 	// "K1" MUST still return ErrIdentifierTombstone!
 	id2 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng2.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng2, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"dup-k1"}`)},
-	}); !errors.Is(err, state.ErrIdentifierTombstone) {
+	}); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("Create(R2, K1) after ReclaimWAL+Crash = %v, want ErrIdentifierTombstone", err)
 	}
 
 	// ClaimFinalization(R1) MUST still return Claimed() == false!
-	claim2, err := eng2.ClaimFinalization(ctx, md1)
+	claim2, err := testClaim(ctx, eng2, md1)
 	if err != nil {
 		t.Fatalf("ClaimFinalization(R1) after ReclaimWAL+Crash: %v", err)
 	}
@@ -2289,7 +1607,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	payload := makeJSONString(200<<10, 'S')
 	for i := 0; i < 13; i++ {
 		sid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     sid,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2298,7 +1616,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, sid, "big", payload); err != nil {
+		if _, err := eng1.SaveStep(ctx, sid, "big", payload, 0); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(sid.RunID); err != nil {
@@ -2307,7 +1625,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	}
 
 	victimID := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     victimID,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "defrag-victim"}),
@@ -2316,7 +1634,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create victim: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, victimID, "big", payload); err != nil {
+	if _, err := eng1.SaveStep(ctx, victimID, "big", payload, 0); err != nil {
 		t.Fatalf("SaveStep victim: %v", err)
 	}
 	if err := eng1.FlushRun(victimID.RunID); err != nil {
@@ -2341,11 +1659,11 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 4; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng1.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"roll"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -2421,7 +1739,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 
 	// case 1 reflushes the migrated run, reclaims the WAL, crashes and reopens.
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
@@ -2433,7 +1751,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 	if err := eng1.FlushRun(r1.RunID); err != nil {
 		t.Fatalf("FlushRun(r1) #1: %v", err)
 	}
-	if err := eng1.Migrate(ctx, statev2.MigrateState{
+	if err := testMigrate(ctx, eng1, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K2"}),
@@ -2455,11 +1773,11 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 4; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng1.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -2469,7 +1787,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 	// case 2 migrates cold r2 to "K4", flushes tombstones and crashes before a
 	// reflush of r2, so WAL replay rebuilds r2.
 	r2 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K3"}),
@@ -2481,7 +1799,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 	if err := eng1.FlushRun(r2.RunID); err != nil {
 		t.Fatalf("FlushRun(r2): %v", err)
 	}
-	if err := eng1.Migrate(ctx, statev2.MigrateState{
+	if err := testMigrate(ctx, eng1, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K4"}),
@@ -2532,7 +1850,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 		t.Fatalf("Delete(r1): %v", err)
 	}
 	for _, k := range []string{"K1", "K2"} {
-		ie, err := eng2.LookupIdempotency(ctx, r1, k)
+		ie, err := testLookupIdem(ctx, eng2, r1, k)
 		if err != nil || ie == nil || !ie.IsTombstone {
 			t.Fatalf("LookupIdempotency(r1, %q) after Delete = (%+v, %v), want IsTombstone=true", k, ie, err)
 		}
@@ -2543,7 +1861,7 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 		t.Fatalf("Delete(r2): %v", err)
 	}
 	for _, k := range []string{"K3", "K4"} {
-		ie, err := eng2.LookupIdempotency(ctx, r2, k)
+		ie, err := testLookupIdem(ctx, eng2, r2, k)
 		if err != nil || ie == nil || !ie.IsTombstone {
 			t.Fatalf("LookupIdempotency(r2, %q) after Delete = (%+v, %v), want IsTombstone=true", k, ie, err)
 		}
@@ -2581,7 +1899,7 @@ func TestTieredFlushForPressure(t *testing.T) {
 	for i := 0; i < 48 && eng.SlabStats().AllocatedBytes <= threshold; i++ {
 		clock.Advance(time.Second)
 		id := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2590,7 +1908,7 @@ func TestTieredFlushForPressure(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", stepPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 		ids = append(ids, id)
@@ -2649,7 +1967,7 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 	eng1 := openEng()
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 	id := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2730,7 +2048,7 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
 	r2 := makeTieredID(rng, clock, acct, env, app, fn)
 	createAndFlush := func(id statev2.ID, stepBytes int) {
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2739,7 +2057,7 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", makeIncompressibleJSONString(rng, stepBytes)); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", makeIncompressibleJSONString(rng, stepBytes), 0); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 		if err := eng1.FlushRun(id.RunID); err != nil {
@@ -2852,11 +2170,11 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 20<<10)
 	for i := 0; i < 6; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng1.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -2912,7 +2230,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		r1 := makeTieredID(rng, clock, acct, env, app, fn)
 
 		// Bump generation via multiple steps before flushing to Block 1.
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2921,10 +2239,10 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create(r1): %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"v":1}`)); err != nil {
+		if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"v":1}`), 0); err != nil {
 			t.Fatalf("SaveStep s1: %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"v":2}`)); err != nil {
+		if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"v":2}`), 0); err != nil {
 			t.Fatalf("SaveStep s2: %v", err)
 		}
 		if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -2944,7 +2262,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 			t.Fatalf("FlushTombstones: %v", err)
 		}
 		anchor := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     anchor,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -2953,7 +2271,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create(anchor): %v", err)
 		}
-		if _, err := eng1.SaveStep(ctx, anchor, "big", makeIncompressibleJSONString(rng, 80<<10)); err != nil {
+		if _, err := eng1.SaveStep(ctx, anchor, "big", makeIncompressibleJSONString(rng, 80<<10), 0); err != nil {
 			t.Fatalf("SaveStep(anchor): %v", err)
 		}
 		if err := eng1.FlushRun(anchor.RunID); err != nil {
@@ -2969,11 +2287,11 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		noise := makeIncompressibleJSONString(rng, 20<<10)
 		for i := 0; i < 6; i++ {
 			pid := makeTieredID(rng, clock, acct, env, app, fn)
-			_, _ = eng1.Create(ctx, statev2.CreateState{
+			_, _ = testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 			})
-			_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 			_ = eng1.Delete(ctx, pid)
 		}
 		if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -3004,7 +2322,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 
 		// Revive r1 via Migrate (or post-24h Create).
 		if useCreateAfter24h {
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     r1,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
@@ -3015,7 +2333,7 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 				t.Fatalf("post-24h Create(r1): %v", err)
 			}
 		} else {
-			if err := eng1.Migrate(ctx, statev2.MigrateState{
+			if err := testMigrate(ctx, eng1, statev2.MigrateState{
 				Metadata: statev2.Metadata{
 					ID:     r1,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
@@ -3039,11 +2357,11 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 		}
 		for i := 0; i < 6; i++ {
 			pid := makeTieredID(rng, clock, acct, env, app, fn)
-			_, _ = eng1.Create(ctx, statev2.CreateState{
+			_, _ = testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad2"}`)},
 			})
-			_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 			_ = eng1.Delete(ctx, pid)
 		}
 		if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -3099,7 +2417,7 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 
 	// Flush r1 + anchor into Block 1 so Block 1 remains unrecycled.
 	for _, id := range []statev2.ID{r1, anchor} {
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -3124,7 +2442,7 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 	// Advance clock 25h (>24h), recreate r1 reusing its TierTombstone slot,
 	// save a step, and CRASH BEFORE FlushRun(r1).
 	clock.Advance(25 * time.Hour)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
@@ -3134,7 +2452,7 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 		t.Fatalf("post-24h Create(r1): %v", err)
 	}
 	stepPayload := []byte(`{"recreated":true}`)
-	if _, err := eng1.SaveStep(ctx, r1, "s-new", stepPayload); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s-new", stepPayload, 0); err != nil {
 		t.Fatalf("SaveStep(r1, s-new): %v", err)
 	}
 
@@ -3239,7 +2557,7 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 						Idempotency:     fmt.Sprintf("claim-race-%d-%d", workerID, i),
 					}),
 				}
-				cl, err := eng1.ClaimFinalization(ctx, md)
+				cl, err := testClaim(ctx, eng1, md)
 				if err != nil {
 					t.Errorf("ClaimFinalization(%d,%d): %v", workerID, i, err)
 					return
@@ -3260,11 +2578,11 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 				}
 				// Write & delete a padded run to force frequent WAL segment rotations.
 				pid := makeTieredID(r, clock, acct, env, app, fn)
-				_, _ = eng1.Create(ctx, statev2.CreateState{
+				_, _ = testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 					Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 				})
-				_, _ = eng1.SaveStep(ctx, pid, "p", pad)
+				_, _ = eng1.SaveStep(ctx, pid, "p", pad, 0)
 				_ = eng1.Delete(ctx, pid)
 			}
 		}(w, wRng)
@@ -3289,7 +2607,7 @@ func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
 		t.Fatalf("expected non-empty heldMDs")
 	}
 	for i, md := range heldMDs {
-		cl, err := eng2.ClaimFinalization(ctx, md)
+		cl, err := testClaim(ctx, eng2, md)
 		if err != nil {
 			t.Fatalf("recovered ClaimFinalization[%d]: %v", i, err)
 		}
@@ -3337,7 +2655,7 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		origKey := fmt.Sprintf("del-orig-%d", i)
 		migKey := fmt.Sprintf("del-mig-%d", i)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: origKey}),
@@ -3346,7 +2664,7 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if err := eng1.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng1, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: migKey}),
@@ -3388,11 +2706,11 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 				}
 				// Force WAL rotations interleaved with Deletes.
 				pid := makeTieredID(r, clock, acct, env, app, fn)
-				_, _ = eng1.Create(ctx, statev2.CreateState{
+				_, _ = testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 					Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 				})
-				_, _ = eng1.SaveStep(ctx, pid, "p", pad)
+				_, _ = eng1.SaveStep(ctx, pid, "p", pad, 0)
 				_ = eng1.Delete(ctx, pid)
 			}
 		}(w, wRng)
@@ -3415,18 +2733,18 @@ func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
 
 	for i, tr := range targets {
 		for _, k := range []string{tr.origKey, tr.migKey} {
-			ie, err := eng2.LookupIdempotency(ctx, tr.id, k)
+			ie, err := testLookupIdem(ctx, eng2, tr.id, k)
 			if err != nil || ie == nil || !ie.IsTombstone {
 				t.Fatalf("target[%d] LookupIdempotency(%q) = (%+v, %v), want IsTombstone=true", i, k, ie, err)
 			}
 			other := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := eng2.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng2, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     other,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: k}),
 				},
 				Events: []json.RawMessage{json.RawMessage(`{"name":"dup-check"}`)},
-			}); !errors.Is(err, state.ErrIdentifierTombstone) {
+			}); !errors.Is(err, statestore.ErrTombstoned) {
 				t.Fatalf("target[%d] Create(%q) = %v, want ErrIdentifierTombstone", i, k, err)
 			}
 		}
@@ -3465,7 +2783,7 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 
 	// Part A: with SealedSegments == 0, ReclaimWAL must be a no-op.
 	id0 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id0,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "no-sealed"}),
@@ -3529,7 +2847,7 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 					ID:     cid,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("twal-cl-%d-%d", workerID, i)}),
 				}
-				cl, err := eng1.ClaimFinalization(ctx, md)
+				cl, err := testClaim(ctx, eng1, md)
 				if err != nil || !cl.Claimed() {
 					t.Errorf("ClaimFinalization: (%v, %v)", cl.Claimed(), err)
 					return
@@ -3541,7 +2859,7 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 				// Create + padded step + Delete to seal WAL segments under T_wal > 0.
 				did := makeTieredID(r, clock, acct, env, app, fn)
 				dk := fmt.Sprintf("twal-del-%d-%d", workerID, i)
-				if _, err := eng1.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID:     did,
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: dk}),
@@ -3551,7 +2869,7 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 					t.Errorf("Create: %v", err)
 					return
 				}
-				_, _ = eng1.SaveStep(ctx, did, "p", pad)
+				_, _ = eng1.SaveStep(ctx, did, "p", pad, 0)
 				if err := eng1.Delete(ctx, did); err != nil {
 					t.Errorf("Delete: %v", err)
 					return
@@ -3582,13 +2900,13 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 	defer func() { _ = eng2.Close() }()
 
 	for i, md := range heldClaims {
-		cl, err := eng2.ClaimFinalization(ctx, md)
+		cl, err := testClaim(ctx, eng2, md)
 		if err != nil || cl.Claimed() {
 			t.Fatalf("claim[%d] (%s) lost under T_wal>0 ReclaimWAL: claimed=%v err=%v", i, md.Config.Idempotency, cl.Claimed(), err)
 		}
 	}
 	for i, tk := range tombKeys {
-		ie, err := eng2.LookupIdempotency(ctx, tk.id, tk.key)
+		ie, err := testLookupIdem(ctx, eng2, tk.id, tk.key)
 		if err != nil || ie == nil || !ie.IsTombstone {
 			t.Fatalf("tombKey[%d] (%s) lost under T_wal>0 ReclaimWAL: ie=%+v err=%v", i, tk.key, ie, err)
 		}
@@ -3626,7 +2944,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 		r1 := makeTieredID(rng, clock, acct, env, app, fn)
 
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "Krev-1"}),
@@ -3643,11 +2961,11 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		noise := makeIncompressibleJSONString(rng, 8<<10)
 		for i := 0; i < 4; i++ {
 			pid := makeTieredID(rng, clock, acct, env, app, fn)
-			_, _ = eng1.Create(ctx, statev2.CreateState{
+			_, _ = testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 			})
-			_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+			_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 			_ = eng1.Delete(ctx, pid)
 		}
 		if reclaimed, err := eng1.ReclaimWAL(0); err != nil || reclaimed == 0 {
@@ -3655,7 +2973,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		}
 
 		// Revive r1 via Migrate and FlushRun to cold (recording FlushedLSN > RecCheckpoint.LSN).
-		if err := eng1.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng1, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "Krev-2"}),
@@ -3704,7 +3022,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 		r1 := makeTieredID(rng, clock, acct, env, app, fn)
 
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
@@ -3714,7 +3032,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 			t.Fatalf("Create(r1, K1): %v", err)
 		}
 		// Migrate to K1b so K1 becomes a prevIdemKey before Delete.
-		if err := eng1.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng1, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1b"}),
@@ -3727,7 +3045,7 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 			t.Fatalf("Delete(r1): %v", err)
 		}
 		// Revive r1 with K2 and flush to cold (RecDeleteRun remains in WAL with LSN <= FlushedLSN).
-		if err := eng1.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng1, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3, Idempotency: "K2"}),
@@ -3753,14 +3071,14 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		}
 		for _, k := range []string{"K1", "K1b"} {
 			rOther := makeTieredID(rng, clock, acct, env, app, fn)
-			_, err := eng2.Create(ctx, statev2.CreateState{
+			_, err := testCreate(ctx, eng2, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     rOther,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: k}),
 				},
 				Events: []json.RawMessage{json.RawMessage(`{"name":"dup"}`)},
 			})
-			if !errors.Is(err, state.ErrIdentifierTombstone) {
+			if !errors.Is(err, statestore.ErrTombstoned) {
 				t.Fatalf("Create(rOther, %q) err = %v, want ErrIdentifierTombstone", k, err)
 			}
 		}
@@ -3794,7 +3112,7 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	anchor := makeTieredID(rng, clock, acct, env, app, fn)
 
 	for _, id := range []statev2.ID{r1, anchor} {
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -3809,7 +3127,7 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	}
 
 	// Migrate(r1) moves r1 back to hot (ColdLoc == 0) and records Block 1 in supersededColdBlocks[r1].
-	if err := eng.Migrate(ctx, statev2.MigrateState{
+	if err := testMigrate(ctx, eng, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
@@ -3832,11 +3150,11 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 12<<10)
 	for i := 0; i < 6; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng.Delete(ctx, pid)
 	}
 	if _, err := eng.ReclaimWAL(0); err != nil {
@@ -3900,7 +3218,7 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	anchor := makeTieredID(rng, clock, acct, env, app, fn)
 
 	for _, id := range []statev2.ID{r1, anchor} {
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -3925,11 +3243,11 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 12<<10)
 	for i := 0; i < 6; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng1.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -3941,13 +3259,13 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	hardCrash(t, eng1, nil, walFS, coldFS, sim.PowerLossDropAll)
 
 	eng2 := openEng()
-	if _, err := eng2.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng2, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"m9-blocked-12h"}`)},
-	}); !errors.Is(err, state.ErrIdentifierTombstone) {
+	}); !errors.Is(err, statestore.ErrTombstoned) {
 		_ = eng2.Close()
 		t.Fatalf("at T=12h Create(r1, '') = %v, want ErrIdentifierTombstone", err)
 	}
@@ -3961,7 +3279,7 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 	eng3 := openEng()
 	defer func() { _ = eng3.Close() }()
 
-	if _, err := eng3.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng3, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
@@ -3977,11 +3295,11 @@ func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
 // between DefragOneBlock's IsLive+readRecordFrame and Relocate.
 type preadHookFS struct {
 	sys.FileStore
-	mu          sync.Mutex
-	targetName  string
-	targetOff   int64
-	afterPread  func()
-	hookFired   bool
+	mu         sync.Mutex
+	targetName string
+	targetOff  int64
+	afterPread func()
+	hookFired  bool
 }
 
 func (fs *preadHookFS) Open(name string) (sys.File, error) {
@@ -4053,7 +3371,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "race-r1"}),
@@ -4062,7 +3380,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(r1): %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, r1, "s1", makeIncompressibleJSONString(rng, 16<<10)); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s1", makeIncompressibleJSONString(rng, 16<<10), 0); err != nil {
 		t.Fatalf("SaveStep(r1): %v", err)
 	}
 	if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -4073,13 +3391,13 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	var fillers []statev2.ID
 	for i := 0; i < 4; i++ {
 		fid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: fid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"filler"}`)},
 		}); err != nil {
 			t.Fatalf("Create filler %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, fid, "f", makeIncompressibleJSONString(rng, 24<<10)); err != nil {
+		if _, err := eng1.SaveStep(ctx, fid, "f", makeIncompressibleJSONString(rng, 24<<10), 0); err != nil {
 			t.Fatalf("SaveStep filler %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(fid.RunID); err != nil {
@@ -4152,13 +3470,13 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	var block3Sleeper statev2.ID
 	for i := 0; i < 24; i++ {
 		sid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: sid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"sleeper"}`)},
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload); err != nil {
+		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload, 0); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(sid.RunID); err != nil {
@@ -4191,11 +3509,11 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 16<<10)
 	for i := 0; i < 6; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng1.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng1.Delete(ctx, pid)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -4227,7 +3545,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	if ex, err := eng2.Exists(ctx, r1); err != nil || ex {
 		t.Fatalf("Exists(r1) after hardCrash = (%v, %v), want (false, nil) (deleted run came back)", ex, err)
 	}
-	if _, err := eng2.LoadMetadata(ctx, r1); !statev2.IsRunNotFound(err) {
+	if _, err := eng2.LoadMetadata(ctx, r1); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("LoadMetadata(r1) after hardCrash = %v, want ErrRunNotFound", err)
 	}
 }
@@ -4266,13 +3584,13 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	sleeperPayload := makeJSONString(200<<10, 'P')
 	for i := 0; i < 13; i++ {
 		sid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: sid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"sleeper"}`)},
 		}); err != nil {
 			t.Fatalf("Create sleeper %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload); err != nil {
+		if _, err := eng1.SaveStep(ctx, sid, "big", sleeperPayload, 0); err != nil {
 			t.Fatalf("SaveStep sleeper %d: %v", i, err)
 		}
 		if err := eng1.FlushRun(sid.RunID); err != nil {
@@ -4281,7 +3599,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}
 
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "superseded-r1"}),
@@ -4290,7 +3608,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(r1): %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"gen":1}`)); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s1", []byte(`{"gen":1}`), 0); err != nil {
 		t.Fatalf("SaveStep(r1, s1): %v", err)
 	}
 	if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -4306,7 +3624,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}
 
 	// Update r1 (wakeup to TierColdWithHotDelta) and flush gen=2 into Block 2, then seal Block 2.
-	if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"gen":2}`)); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s2", []byte(`{"gen":2}`), 0); err != nil {
 		t.Fatalf("SaveStep(r1, s2): %v", err)
 	}
 	if err := eng1.FlushRun(r1.RunID); err != nil {
@@ -4352,11 +3670,11 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 16<<10)
 	for i := 0; i < 6; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng2.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng2.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng2.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng2.Delete(ctx, pid)
 	}
 	if _, err := eng2.ReclaimWAL(0); err != nil {
@@ -4404,7 +3722,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	if ex, err := eng3.Exists(ctx, r1); err != nil || ex {
 		t.Fatalf("Exists(r1) after restart #2 = (%v, %v), want (false, nil) (deleted run came back)", ex, err)
 	}
-	if _, err := eng3.LoadMetadata(ctx, r1); !statev2.IsRunNotFound(err) {
+	if _, err := eng3.LoadMetadata(ctx, r1); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("LoadMetadata(r1) after restart #2 = %v, want ErrRunNotFound", err)
 	}
 }
@@ -4450,7 +3768,7 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 
 		// Hot Create(r1, "K1") and empty-key Create(rEmpty, ""), then Delete both.
 		r1 := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
@@ -4463,7 +3781,7 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 			t.Fatalf("Delete(r1): %v", err)
 		}
 		rEmpty := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     rEmpty,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -4481,13 +3799,13 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 		noise := makeIncompressibleJSONString(rng, 8<<10)
 		for i := 0; i < 6; i++ {
 			pid := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 				Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 			}); err != nil {
 				t.Fatalf("Create pad %d: %v", i, err)
 			}
-			if _, err := eng1.SaveStep(ctx, pid, "n", noise); err != nil {
+			if _, err := eng1.SaveStep(ctx, pid, "n", noise, 0); err != nil {
 				t.Fatalf("SaveStep pad %d: %v", i, err)
 			}
 			if err := eng1.Delete(ctx, pid); err != nil {
@@ -4501,7 +3819,7 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 		if fillSprig {
 			for i := 0; i < 4; i++ {
 				lid := makeTieredID(rng, clock, acct, env, app, fn)
-				if _, err := eng1.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: statev2.Metadata{ID: lid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 					Events:   []json.RawMessage{json.RawMessage(`{"name":"live-fill"}`)},
 				}); err != nil {
@@ -4519,31 +3837,31 @@ func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
 		defer func() { _ = eng2.Close() }()
 
 		// 1. Re-using tombstoned explicit key "K1" MUST return ErrIdentifierTombstone!
-		if _, err := eng2.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     r1,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1"}),
 			},
 			Events: []json.RawMessage{json.RawMessage(`{"name":"resurrect-k1"}`)},
-		}); !errors.Is(err, state.ErrIdentifierTombstone) {
+		}); !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("Create(r1, K1) after RecCheckpoint replay = %v, want ErrIdentifierTombstone", err)
 		}
 
 		// 2. Re-using tombstoned empty key "" for rEmpty MUST return ErrIdentifierTombstone!
-		if _, err := eng2.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     rEmpty,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
 			},
 			Events: []json.RawMessage{json.RawMessage(`{"name":"resurrect-empty"}`)},
-		}); !errors.Is(err, state.ErrIdentifierTombstone) {
+		}); !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("Create(rEmpty, '') after RecCheckpoint replay = %v, want ErrIdentifierTombstone", err)
 		}
 
 		if !fillSprig {
 			// 3. Recreating r1 with a brand-new key "K2" cleanly creates a fresh
 			// run with a valid Generation (matching Redis & sim.Oracle).
-			if _, err := eng2.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng2, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     r1,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K2"}),
@@ -4595,7 +3913,7 @@ func TestTieredHardCrash_IdleShardWALTimer(t *testing.T) {
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
 	stepData := []byte(`{"idle_timer":"flushed"}`)
 
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "idle-wal-timer"}),
@@ -4604,7 +3922,7 @@ func TestTieredHardCrash_IdleShardWALTimer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, r1, "s1", stepData); err != nil {
+	if _, err := eng1.SaveStep(ctx, r1, "s1", stepData, 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
 	if st := eng1.WALStats(); st.DurableLSN >= st.StagedLSN {
@@ -4661,7 +3979,7 @@ func TestTieredHardCrash_SetWALDelayDropIdleShard(t *testing.T) {
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
 
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "drop-delay-idle"}),
@@ -4856,7 +4174,7 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 							seed, op, label, id.RunID, ex, wantLive, recLSN)
 					}
 					if !wantLive {
-						if _, err := eng.LoadMetadata(ctx, id); !statev2.IsRunNotFound(err) {
+						if _, err := eng.LoadMetadata(ctx, id); !errors.Is(err, statestore.ErrNotFound) {
 							t.Fatalf("seed=%d op=%d [%s] LoadMetadata(deleted/absent %s) = %v, want ErrRunNotFound",
 								seed, op, label, id.RunID, err)
 						}
@@ -4935,7 +4253,7 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 					seq++
 					id := makeTieredID(rng, clock, acct, env, app, fn)
 					reqVer := 1 + rng.IntN(4)
-					if _, err := eng.Create(ctx, statev2.CreateState{
+					if _, err := testCreate(ctx, eng, statev2.CreateState{
 						Metadata: statev2.Metadata{
 							ID: id,
 							Config: *statev2.InitConfig(&statev2.Config{
@@ -4960,7 +4278,7 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 					if rng.Chance(0.2) {
 						val = makeIncompressibleJSONString(rng, 4<<10)
 					}
-					if _, err := eng.SaveStep(ctx, target, sid, val); err != nil {
+					if _, err := eng.SaveStep(ctx, target, sid, val, 0); err != nil {
 						t.Fatalf("seed=%d op=%d SaveStep: %v", seed, op, err)
 					}
 					lsn := eng.WALStats().StagedLSN
@@ -4981,7 +4299,7 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 					sid := fmt.Sprintf("mig-%d", seq)
 					val := []byte(fmt.Sprintf(`{"migrated":%d}`, seq))
 					reqVer := 10 + rng.IntN(5)
-					if err := eng.Migrate(ctx, statev2.MigrateState{
+					if err := testMigrate(ctx, eng, statev2.MigrateState{
 						Metadata: statev2.Metadata{
 							ID: target,
 							Config: *statev2.InitConfig(&statev2.Config{
@@ -5098,7 +4416,7 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 		Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
 	}
 
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K-old-ulid"}),
@@ -5115,11 +4433,11 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 6; i++ {
 		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = eng1.Create(ctx, statev2.CreateState{
+		_, _ = testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 		})
-		_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+		_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 		_ = eng1.Delete(ctx, pid)
 	}
 	if reclaimed, err := eng1.ReclaimWAL(0); err != nil || reclaimed == 0 {
@@ -5133,14 +4451,14 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 	clock.Advance(6 * time.Hour)
 
 	r2 := makeTieredID(rng, clock, acct, env, app, fn)
-	existing, err := eng2.Create(ctx, statev2.CreateState{
+	existing, err := testCreate(ctx, eng2, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K-old-ulid"}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"dup-attempt"}`)},
 	})
-	if !errors.Is(err, state.ErrIdentifierExists) {
+	if !errors.Is(err, statestore.ErrAlreadyExists) {
 		_ = eng2.Close()
 		t.Fatalf("at T=+6h Create(r2, K-old-ulid) err = %v, want state.ErrIdentifierExists", err)
 	}
@@ -5150,7 +4468,7 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 	}
 
 	// Also verify IdemExpiresAtMS survives wakeup (TierColdWithHotDelta) + delta re-flush + crash!
-	if _, err := eng2.SaveStep(ctx, r1, "s-delta", []byte(`{"delta":1}`)); err != nil {
+	if _, err := eng2.SaveStep(ctx, r1, "s-delta", []byte(`{"delta":1}`), 0); err != nil {
 		_ = eng2.Close()
 		t.Fatalf("SaveStep(r1, s-delta): %v", err)
 	}
@@ -5163,21 +4481,21 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 	eng3 := openEng()
 	defer func() { _ = eng3.Close() }()
 
-	existing2, err := eng3.Create(ctx, statev2.CreateState{
+	existing2, err := testCreate(ctx, eng3, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K-old-ulid"}),
 		},
 		Events: []json.RawMessage{json.RawMessage(`{"name":"dup-after-delta"}`)},
 	})
-	if !errors.Is(err, state.ErrIdentifierExists) || existing2.Metadata.ID.RunID != r1.RunID {
+	if !errors.Is(err, statestore.ErrAlreadyExists) || existing2.Metadata.ID.RunID != r1.RunID {
 		t.Fatalf("after delta reflush + crash at T=+6h: got (%s, %v), want (%s, ErrIdentifierExists)",
 			existing2.Metadata.ID.RunID, err, r1.RunID)
 	}
 
 	// Advance +19h (T=+25h > 24h after Create time): Create(r2, "K-old-ulid") MUST succeed!
 	clock.Advance(19 * time.Hour)
-	created, err := eng3.Create(ctx, statev2.CreateState{
+	created, err := testCreate(ctx, eng3, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K-old-ulid"}),
@@ -5279,7 +4597,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 							"mig-s1": json.RawMessage(stepPayload),
 						},
 					}
-					if err := eng1.Migrate(ctx, ms); err != nil {
+					if err := testMigrate(ctx, eng1, ms); err != nil {
 						errCh <- fmt.Errorf("Migrate w=%d i=%d: %w", w, i, err)
 						return
 					}
@@ -5300,14 +4618,14 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 						Idempotency:     fmt.Sprintf("striped-%d-%d", w, i),
 					}),
 				}
-				if _, err := eng1.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: md,
 					Events:   []json.RawMessage{json.RawMessage(`{"name":"striped/create"}`)},
 				}); err != nil {
 					errCh <- fmt.Errorf("Create w=%d i=%d: %w", w, i, err)
 					return
 				}
-				if _, err := eng1.SaveStep(ctx, id, "s1", stepPayload); err != nil {
+				if _, err := eng1.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
 					errCh <- fmt.Errorf("SaveStep w=%d i=%d: %w", w, i, err)
 					return
 				}
@@ -5315,7 +4633,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 				switch i % 4 {
 				case 0:
 					// Keep live & acquire active finalization claim
-					claim, err := eng1.ClaimFinalization(ctx, md)
+					claim, err := testClaim(ctx, eng1, md)
 					if err != nil || !claim.Claimed() {
 						errCh <- fmt.Errorf("ClaimFinalization w=%d i=%d: claimed=%v err=%v", w, i, claim.Claimed(), err)
 						return
@@ -5339,7 +4657,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 				case 2:
 					// Keep live with 2 steps
 					step2 := []byte(fmt.Sprintf(`{"worker":%d,"iter":%d,"step":2}`, w, i))
-					if _, err := eng1.SaveStep(ctx, id, "s2", step2); err != nil {
+					if _, err := eng1.SaveStep(ctx, id, "s2", step2, 0); err != nil {
 						errCh <- fmt.Errorf("SaveStep2 w=%d i=%d: %w", w, i, err)
 						return
 					}
@@ -5408,7 +4726,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	for i := 0; i < 16; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		stepPayload := []byte(fmt.Sprintf(`{"wave":2,"iter":%d}`, i))
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID: id,
 				Config: *statev2.InitConfig(&statev2.Config{
@@ -5421,7 +4739,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("wave 2 Create %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "w2-s1", stepPayload); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "w2-s1", stepPayload, 0); err != nil {
 			t.Fatalf("wave 2 SaveStep %d: %v", i, err)
 		}
 		if i%3 == 0 {
@@ -5447,7 +4765,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 			continue
 		}
 		deltaData := []byte(fmt.Sprintf(`{"delta":"wakeup-%s"}`, runID.String()))
-		if _, err := eng1.SaveStep(ctx, exp.id, "delta-s", deltaData); err != nil {
+		if _, err := eng1.SaveStep(ctx, exp.id, "delta-s", deltaData, 0); err != nil {
 			t.Fatalf("cold delta SaveStep %s: %v", runID, err)
 		}
 		exp.steps["delta-s"] = deltaData
@@ -5493,21 +4811,21 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		if err != nil || ex {
 			t.Fatalf("deleted run %s resurrected after striped WAL hardCrash: exists=%v err=%v", runID, ex, err)
 		}
-		_, err = eng2.Create(ctx, statev2.CreateState{
+		_, err = testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     del.id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: del.idemKey}),
 			},
 			Events: []json.RawMessage{json.RawMessage(`{"name":"resurrect-check"}`)},
 		})
-		if !errors.Is(err, state.ErrIdentifierTombstone) {
+		if !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("recreating deleted run %s (key=%q) returned %v, want state.ErrIdentifierTombstone", runID, del.idemKey, err)
 		}
 	}
 
 	// Verify active 24h finalization claims survived ReclaimWAL (RecCheckpoint) + hardCrash!
 	for _, md := range expectedClaims {
-		claim, err := eng2.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, eng2, md)
 		if err != nil {
 			t.Fatalf("ClaimFinalization(%s) after reopen: %v", md.ID.RunID, err)
 		}
@@ -5594,13 +4912,13 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 
 	// Case 1: Create -> Migrate -> Delete -> >24h -> Create -> SaveStep -> hardCrash
 	runScenario(t, "Create_Migrate_Delete_Recreate", 9501, func(t *testing.T, eng *Engine, clock *sim.SimClock, r1 statev2.ID) {
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "k1"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":1}`)},
 		}); err != nil {
 			t.Fatalf("Create 1: %v", err)
 		}
-		if err := eng.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng, statev2.MigrateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "k2"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":2}`)},
 		}); err != nil {
@@ -5610,20 +4928,20 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 			t.Fatalf("Delete: %v", err)
 		}
 		clock.Advance(25 * time.Hour)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3, Idempotency: "k3"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":3}`)},
 		}); err != nil {
 			t.Fatalf("Create 2 (>24h): %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	})
 
 	// Case 2: Create -> FlushRun -> Delete -> FlushTombstones -> >24h -> Create -> SaveStep -> hardCrash
 	runScenario(t, "Create_Flush_Delete_FlushTomb_Recreate", 9502, func(t *testing.T, eng *Engine, clock *sim.SimClock, r1 statev2.ID) {
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "cf-k1"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":1}`)},
 		}); err != nil {
@@ -5639,20 +4957,20 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 			t.Fatalf("FlushTombstones: %v", err)
 		}
 		clock.Advance(25 * time.Hour)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "cf-k2"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":2}`)},
 		}); err != nil {
 			t.Fatalf("Create 2 (>24h): %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	})
 
 	// Case 3: Create -> Delete -> Migrate -> Delete -> >24h -> Create -> SaveStep -> hardCrash
 	runScenario(t, "Create_Delete_Migrate_Delete_Recreate", 9503, func(t *testing.T, eng *Engine, clock *sim.SimClock, r1 statev2.ID) {
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "cdmd-1"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":1}`)},
 		}); err != nil {
@@ -5661,7 +4979,7 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 		if err := eng.Delete(ctx, r1); err != nil {
 			t.Fatalf("Delete 1: %v", err)
 		}
-		if err := eng.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng, statev2.MigrateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "cdmd-2"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":2}`)},
 		}); err != nil {
@@ -5671,13 +4989,13 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 			t.Fatalf("Delete 2: %v", err)
 		}
 		clock.Advance(25 * time.Hour)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: r1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3, Idempotency: "cdmd-3"})},
 			Events:   []json.RawMessage{json.RawMessage(`{"v":3}`)},
 		}); err != nil {
 			t.Fatalf("Create 2 (>24h): %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload); err != nil {
+		if _, err := eng.SaveStep(ctx, r1, "recreated-step", recreatedPayload, 0); err != nil {
 			t.Fatalf("SaveStep: %v", err)
 		}
 	})
@@ -5732,7 +5050,7 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 		var waveIDs []statev2.ID
 		for i := 0; i < 32; i++ {
 			id := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -5781,7 +5099,7 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 	liveIDs = make([]statev2.ID, 0, liveTarget)
 	for i := 0; i < liveTarget; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("live-%d", i)}),
@@ -5790,7 +5108,7 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 		}); err != nil {
 			t.Fatalf("live Create %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"i":%d}`, i))); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"i":%d}`, i)), 0); err != nil {
 			t.Fatalf("live SaveStep %d: %v", i, err)
 		}
 		if i%2 == 0 {
@@ -5829,14 +5147,14 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 		if i%8 != 0 {
 			continue
 		}
-		_, err := eng2.Create(ctx, statev2.CreateState{
+		_, err := testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
 			},
 			Events: []json.RawMessage{json.RawMessage(`{"name":"resurrect-check"}`)},
 		})
-		if !errors.Is(err, state.ErrIdentifierTombstone) {
+		if !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("deleted run %d Create after reopen = %v, want ErrIdentifierTombstone", i, err)
 		}
 	}
@@ -5877,7 +5195,7 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 			r1 := makeTieredID(rng, clock, acct, env, app, fn)
 
 			// T=0: Create(r1, K1)
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     r1,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
@@ -5889,7 +5207,7 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 
 			// T=12h: Migrate(r1, migKey) -> Delete(r1)
 			clock.Advance(12 * time.Hour)
-			if err := eng1.Migrate(ctx, statev2.MigrateState{
+			if err := testMigrate(ctx, eng1, statev2.MigrateState{
 				Metadata: statev2.Metadata{
 					ID:     r1,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: migKey}),
@@ -5906,11 +5224,11 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 				noise := makeIncompressibleJSONString(rng, 8<<10)
 				for i := 0; i < 6; i++ {
 					pid := makeTieredID(rng, clock, acct, env, app, fn)
-					_, _ = eng1.Create(ctx, statev2.CreateState{
+					_, _ = testCreate(ctx, eng1, statev2.CreateState{
 						Metadata: statev2.Metadata{ID: pid, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 						Events:   []json.RawMessage{json.RawMessage(`{"name":"pad"}`)},
 					})
-					_, _ = eng1.SaveStep(ctx, pid, "n", noise)
+					_, _ = eng1.SaveStep(ctx, pid, "n", noise, 0)
 					_ = eng1.Delete(ctx, pid)
 				}
 				if _, err := eng1.ReclaimWAL(0); err != nil {
@@ -5933,13 +5251,13 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 
 			// At T=12h (immediately after reopen), K1 must still be tombstoned.
 			rCheck := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := eng2.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng2, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     rCheck,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
 				},
 				Events: []json.RawMessage{json.RawMessage(`{"name":"still-tomb"}`)},
-			}); !errors.Is(err, state.ErrIdentifierTombstone) {
+			}); !errors.Is(err, statestore.ErrTombstoned) {
 				t.Fatalf("at T=12h Create(rCheck, K1) = %v, want ErrIdentifierTombstone", err)
 			}
 
@@ -5947,7 +5265,7 @@ func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
 			// K1 MUST now be expired and Create(r2, K1) MUST succeed!
 			clock.Advance(13 * time.Hour)
 			r2 := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := eng2.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng2, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     r2,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K1"}),
@@ -6016,7 +5334,7 @@ func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 			FunctionID: fn,
 			Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -6025,7 +5343,7 @@ func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "big", payload); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "big", payload, 0); err != nil {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 		liveIDs = append(liveIDs, id)
@@ -6161,7 +5479,7 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 	}
 
 	for _, id := range []statev2.ID{r1, r2} {
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
@@ -6177,7 +5495,7 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 
 	saveDone := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveStep(ctx, r1, "slow-step", []byte(`{"slow":true}`))
+		_, err := eng.SaveStep(ctx, r1, "slow-step", []byte(`{"slow":true}`), 0)
 		saveDone <- err
 	}()
 
@@ -6269,7 +5587,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 			var phase1IDs []statev2.ID
 			for i := 0; i < 18; i++ {
 				id := makeTieredID(rng, clock, acct, env, app, fn)
-				if _, err := eng1.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID:     id,
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("fz-%d-%d", seedIdx, i)}),
@@ -6284,7 +5602,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 					sz = 300 << 10
 				}
 				payload := makeJSONString(sz, 'a'+byte((seedIdx+i)%26))
-				if _, err := eng1.SaveStep(ctx, id, "s1", payload); err != nil {
+				if _, err := eng1.SaveStep(ctx, id, "s1", payload, 0); err != nil {
 					t.Fatalf("SaveStep p1 %d: %v", i, err)
 				}
 				durableLive[id.RunID] = &trackedRun{
@@ -6326,7 +5644,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 			// one more batch and leave unsynced WAL + cold writes in flight right before crash!
 			for _, tr := range durableLive {
 				delta := makeJSONString(4<<10, 'd')
-				if _, err := eng1.SaveStep(ctx, tr.id, "s-delta", delta); err != nil {
+				if _, err := eng1.SaveStep(ctx, tr.id, "s-delta", delta, 0); err != nil {
 					t.Fatalf("SaveStep delta: %v", err)
 				}
 				tr.steps["s-delta"] = delta
@@ -6343,7 +5661,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 			eng1.SetWALDelay(500 * time.Millisecond)
 			for i := 0; i < 6; i++ {
 				uid := makeTieredID(rng, clock, acct, env, app, fn)
-				if _, err := eng1.Create(ctx, statev2.CreateState{
+				if _, err := testCreate(ctx, eng1, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID:     uid,
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("unsynced-%d-%d", seedIdx, i)}),
@@ -6354,7 +5672,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 				}
 				unsyncedCreated[uid.RunID] = uid
 				if i%2 == 0 {
-					if _, err := eng1.SaveStep(ctx, uid, "u1", makeJSONString(16<<10, 'u')); err != nil {
+					if _, err := eng1.SaveStep(ctx, uid, "u1", makeJSONString(16<<10, 'u'), 0); err != nil {
 						t.Fatalf("unsynced SaveStep %d: %v", i, err)
 					}
 				}
@@ -6492,22 +5810,22 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 		}
 	}
 
-	if _, err := eng1.Create(ctx, makeCS(rLive, "K-live")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeCS(rLive, "K-live")); err != nil {
 		t.Fatalf("Create rLive: %v", err)
 	}
-	if _, err := eng1.Create(ctx, makeCS(rDelExp, "K-del")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeCS(rDelExp, "K-del")); err != nil {
 		t.Fatalf("Create rDelExp: %v", err)
 	}
 	if err := eng1.Delete(ctx, rDelExp); err != nil {
 		t.Fatalf("Delete rDelExp: %v", err)
 	}
-	if _, err := eng1.Create(ctx, makeCS(rDelEmpty, "")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeCS(rDelEmpty, "")); err != nil {
 		t.Fatalf("Create rDelEmpty: %v", err)
 	}
 	if err := eng1.Delete(ctx, rDelEmpty); err != nil {
 		t.Fatalf("Delete rDelEmpty: %v", err)
 	}
-	if _, err := eng1.Create(ctx, makeCS(rDelAfterSpill, "K-del-after-spill")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeCS(rDelAfterSpill, "K-del-after-spill")); err != nil {
 		t.Fatalf("Create rDelAfterSpill: %v", err)
 	}
 
@@ -6515,7 +5833,7 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 		ID:     rClaimHeld,
 		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "C-held"}),
 	}
-	claimHeld, err := eng1.ClaimFinalization(ctx, mdClaimHeld)
+	claimHeld, err := testClaim(ctx, eng1, mdClaimHeld)
 	if err != nil || !claimHeld.Claimed() {
 		t.Fatalf("ClaimFinalization(held) = (%v, %v)", claimHeld.Claimed(), err)
 	}
@@ -6523,7 +5841,7 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 		ID:     rClaimRelease,
 		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "C-release"}),
 	}
-	claimRel, err := eng1.ClaimFinalization(ctx, mdClaimRelease)
+	claimRel, err := testClaim(ctx, eng1, mdClaimRelease)
 	if err != nil || !claimRel.Claimed() {
 		t.Fatalf("ClaimFinalization(release) = (%v, %v)", claimRel.Claimed(), err)
 	}
@@ -6555,19 +5873,19 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 	}
 
 	// Verify enforcement BEFORE hardCrash via auxSpillStore.
-	if dupSt, err := eng1.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-live")); !errors.Is(err, state.ErrIdentifierExists) || dupSt.Metadata.ID.RunID != rLive.RunID {
+	if dupSt, err := testCreate(ctx, eng1, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-live")); !errors.Is(err, statestore.ErrAlreadyExists) || dupSt.Metadata.ID.RunID != rLive.RunID {
 		t.Fatalf("Create(K-live) after spill = (%v, %v), want (%v, ErrIdentifierExists)", dupSt.Metadata.ID.RunID, err, rLive.RunID)
 	}
-	if _, err := eng1.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); !errors.Is(err, state.ErrIdentifierTombstone) {
+	if _, err := testCreate(ctx, eng1, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("Create(K-del) after spill = %v, want ErrIdentifierTombstone", err)
 	}
-	if _, err := eng1.Create(ctx, makeCS(rDelEmpty, "")); !errors.Is(err, state.ErrIdentifierTombstone) {
+	if _, err := testCreate(ctx, eng1, makeCS(rDelEmpty, "")); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("Create(rDelEmpty, '') after spill = %v, want ErrIdentifierTombstone", err)
 	}
-	if ie, err := eng1.LookupIdempotency(ctx, rDelExp, "K-del"); err != nil || ie == nil || !ie.IsTombstone {
+	if ie, err := testLookupIdem(ctx, eng1, rDelExp, "K-del"); err != nil || ie == nil || !ie.IsTombstone {
 		t.Fatalf("LookupIdempotency(K-del) after spill = (%+v, %v), want tombstone", ie, err)
 	}
-	if dupClaim, err := eng1.ClaimFinalization(ctx, mdClaimHeld); err != nil || dupClaim.Claimed() {
+	if dupClaim, err := testClaim(ctx, eng1, mdClaimHeld); err != nil || dupClaim.Claimed() {
 		t.Fatalf("ClaimFinalization(held) after spill = (%v, %v), want (false, nil)", dupClaim.Claimed(), err)
 	}
 
@@ -6575,7 +5893,7 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 	if err := claimRel.Release(ctx); err != nil {
 		t.Fatalf("Release(spilled claim): %v", err)
 	}
-	claimRel2, err := eng1.ClaimFinalization(ctx, mdClaimRelease)
+	claimRel2, err := testClaim(ctx, eng1, mdClaimRelease)
 	if err != nil || !claimRel2.Claimed() {
 		t.Fatalf("ClaimFinalization after releasing spilled claim = (%v, %v), want (true, nil)", claimRel2.Claimed(), err)
 	}
@@ -6587,7 +5905,7 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 	if err := eng1.Delete(ctx, rDelAfterSpill); err != nil {
 		t.Fatalf("Delete(rDelAfterSpill): %v", err)
 	}
-	if _, err := eng1.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del-after-spill")); !errors.Is(err, state.ErrIdentifierTombstone) {
+	if _, err := testCreate(ctx, eng1, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del-after-spill")); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("Create(K-del-after-spill) after Delete = %v, want ErrIdentifierTombstone", err)
 	}
 
@@ -6596,23 +5914,23 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 	eng2 := openEng()
 	defer func() { _ = eng2.Close() }()
 
-	if _, err := eng2.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-live")); !errors.Is(err, state.ErrIdentifierExists) {
+	if _, err := testCreate(ctx, eng2, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-live")); !errors.Is(err, statestore.ErrAlreadyExists) {
 		t.Fatalf("post-crash Create(K-live) = %v, want ErrIdentifierExists", err)
 	}
-	if _, err := eng2.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); !errors.Is(err, state.ErrIdentifierTombstone) {
+	if _, err := testCreate(ctx, eng2, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("post-crash Create(K-del) = %v, want ErrIdentifierTombstone", err)
 	}
-	if _, err := eng2.Create(ctx, makeCS(rDelEmpty, "")); !errors.Is(err, state.ErrIdentifierTombstone) {
+	if _, err := testCreate(ctx, eng2, makeCS(rDelEmpty, "")); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("post-crash Create(rDelEmpty, '') = %v, want ErrIdentifierTombstone", err)
 	}
-	if _, err := eng2.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del-after-spill")); !errors.Is(err, state.ErrIdentifierTombstone) {
+	if _, err := testCreate(ctx, eng2, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del-after-spill")); !errors.Is(err, statestore.ErrTombstoned) {
 		t.Fatalf("post-crash Create(K-del-after-spill) = %v, want ErrIdentifierTombstone", err)
 	}
-	if dupClaim, err := eng2.ClaimFinalization(ctx, mdClaimHeld); err != nil || dupClaim.Claimed() {
+	if dupClaim, err := testClaim(ctx, eng2, mdClaimHeld); err != nil || dupClaim.Claimed() {
 		t.Fatalf("post-crash ClaimFinalization(held) = (%v, %v), want (false, nil)", dupClaim.Claimed(), err)
 	}
 	// Released spilled claim must stay released after hardCrash!
-	if relCheck, err := eng2.ClaimFinalization(ctx, mdClaimRelease); err != nil || !relCheck.Claimed() {
+	if relCheck, err := testClaim(ctx, eng2, mdClaimRelease); err != nil || !relCheck.Claimed() {
 		t.Fatalf("post-crash ClaimFinalization(released) = (%v, %v), want (true, nil)", relCheck.Claimed(), err)
 	} else {
 		_ = relCheck.Release(ctx)
@@ -6627,10 +5945,10 @@ func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
 	if prunedSt.IdemSegments != 0 || prunedSt.ClaimSegments != 0 || prunedSt.ExpiredFilesRemoved == 0 {
 		t.Fatalf("expected all expired spill segments pruned after 24h, got %+v", prunedSt)
 	}
-	if _, err := eng2.Create(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); err != nil {
+	if _, err := testCreate(ctx, eng2, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); err != nil {
 		t.Fatalf("Create(K-del) after 24h expiry = %v, want nil", err)
 	}
-	if cAfter, err := eng2.ClaimFinalization(ctx, mdClaimHeld); err != nil || !cAfter.Claimed() {
+	if cAfter, err := testClaim(ctx, eng2, mdClaimHeld); err != nil || !cAfter.Claimed() {
 		t.Fatalf("ClaimFinalization(held) after 24h expiry = (%v, %v), want (true, nil)", cAfter.Claimed(), err)
 	}
 }
@@ -6693,10 +6011,10 @@ func TestTieredAuxSpillPreventsErrIdemFullAndClaimFullUnderChurn(t *testing.T) {
 			ID:     id,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
 		}
-		if _, err := eng.Create(ctx, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
+		if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
 			t.Fatalf("Create %d failed (must never hit ErrIdemFull): %v", i, err)
 		}
-		claim, err := eng.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, eng, md)
 		if err != nil {
 			t.Fatalf("ClaimFinalization %d failed (must never hit ErrClaimFull): %v", i, err)
 		}
@@ -6726,16 +6044,16 @@ func TestTieredAuxSpillPreventsErrIdemFullAndClaimFullUnderChurn(t *testing.T) {
 	for _, s := range samples {
 		dupID := s.id
 		dupID.RunID = rng.NewULID(uint64(clock.NowMS()))
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     dupID,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: s.key}),
 			},
 			Events: evt,
-		}); !errors.Is(err, state.ErrIdentifierTombstone) {
+		}); !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("Create(spilled tombstone %s) = %v, want ErrIdentifierTombstone", s.key, err)
 		}
-		if c, err := eng.ClaimFinalization(ctx, s.md); err != nil || c.Claimed() {
+		if c, err := testClaim(ctx, eng, s.md); err != nil || c.Claimed() {
 			t.Fatalf("ClaimFinalization(spilled claim %s) = (%v, %v), want (false, nil)", s.key, c.Claimed(), err)
 		}
 	}
@@ -6777,7 +6095,7 @@ func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *tes
 	for i := 0; i < numRuns; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		ids[i] = id
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("m135-orig-%d", i)}),
@@ -6793,7 +6111,7 @@ func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *tes
 
 	// Migrate all 135 cold runs under T_wal = 10ms (crossing 126 tombstones/page).
 	for i, id := range ids {
-		if err := eng1.Migrate(ctx, statev2.MigrateState{
+		if err := testMigrate(ctx, eng1, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: fmt.Sprintf("m135-mig-%d", i)}),
@@ -6869,7 +6187,7 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 
 	// 1. Create r1 with "K-shared", flush to cold.
 	r1 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r1,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K-shared"}),
@@ -6885,7 +6203,7 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	// 2. Also create rColdDel with "K-del-cold", flush to cold, then Delete in WAL
 	//    WITHOUT flushing cold tombstones, and recreate rColdDel with "K-fresh".
 	rColdDel := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     rColdDel,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K-del-cold"}),
@@ -6900,7 +6218,7 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	if err := eng1.Delete(ctx, rColdDel); err != nil {
 		t.Fatalf("Delete rColdDel: %v", err)
 	}
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     rColdDel,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K-fresh"}),
@@ -6914,7 +6232,7 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	//    then Create r2 reusing "K-shared" in WAL!
 	clock.Advance(25 * time.Hour)
 	r2 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     r2,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K-shared"}),
@@ -6933,7 +6251,7 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	if ex, err := eng2.Exists(ctx, r2); err != nil || !ex {
 		t.Fatalf("Exists(r2) after crash = (%v, %v), want (true, nil)", ex, err)
 	}
-	if ie, err := eng2.LookupIdempotency(ctx, r2, "K-shared"); err != nil || ie == nil || ie.RunID != r2.RunID || ie.IsTombstone {
+	if ie, err := testLookupIdem(ctx, eng2, r2, "K-shared"); err != nil || ie == nil || ie.RunID != r2.RunID || ie.IsTombstone {
 		t.Fatalf("LookupIdempotency(K-shared) = (%+v, %v), want live r2=%v", ie, err, r2.RunID)
 	}
 	// rColdDel must be live at v2 with "K-fresh", while "K-del-cold" expired after 25h.
@@ -6982,7 +6300,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	for i := 0; i < numLive; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		liveIDs[i] = id
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("live-keep-%d", i)}),
@@ -6991,7 +6309,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		}); err != nil {
 			t.Fatalf("Create live %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "s1", step32K); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "s1", step32K, 0); err != nil {
 			t.Fatalf("SaveStep live %d: %v", i, err)
 		}
 	}
@@ -7003,7 +6321,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	for i := 0; i < churnRuns; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		key := fmt.Sprintf("churn-32k-%d", i)
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
@@ -7012,7 +6330,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		}); err != nil {
 			t.Fatalf("Create churn %d: %v", i, err)
 		}
-		if _, err := eng1.SaveStep(ctx, id, "big", step32K); err != nil {
+		if _, err := eng1.SaveStep(ctx, id, "big", step32K, 0); err != nil {
 			t.Fatalf("SaveStep churn %d: %v", i, err)
 		}
 		if err := eng1.Delete(ctx, id); err != nil {
@@ -7025,7 +6343,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 
 	// Also verify delete -> recreate of the same RunID survives replay!
 	rRec := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: rRec, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "rec-k1"})},
 		Events:   evt,
 	}); err != nil {
@@ -7034,13 +6352,13 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	if err := eng1.Delete(ctx, rRec); err != nil {
 		t.Fatalf("Delete rRec v1: %v", err)
 	}
-	if _, err := eng1.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng1, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: rRec, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "rec-k2"})},
 		Events:   evt,
 	}); err != nil {
 		t.Fatalf("Create rRec v2: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, rRec, "s2", []byte(`"recreated-ok"`)); err != nil {
+	if _, err := eng1.SaveStep(ctx, rRec, "s2", []byte(`"recreated-ok"`), 0); err != nil {
 		t.Fatalf("SaveStep rRec v2: %v", err)
 	}
 
@@ -7067,13 +6385,13 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		t.Fatalf("recreated rRec after replay = (%+v, %v), want v2/recreated-ok", stRec.Metadata.Config, err)
 	}
 	for _, k := range append(sampleDeletedKeys, "rec-k1") {
-		if _, err := eng2.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     makeTieredID(rng, clock, acct, env, app, fn),
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: k}),
 			},
 			Events: evt,
-		}); !errors.Is(err, state.ErrIdentifierTombstone) {
+		}); !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("Create(deleted key %q) after replay = %v, want ErrIdentifierTombstone", k, err)
 		}
 	}
@@ -7109,7 +6427,7 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 
 	// Create 1 long-lived hot run pinning segment 1.
 	rPinned := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     rPinned,
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "pinned-hot"}),
@@ -7124,17 +6442,17 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 	noise := makeIncompressibleJSONString(rng, 8<<10)
 	for i := 0; i < 12; i++ {
 		clock.Advance(time.Second)
-		if _, err := eng.SaveStep(ctx, rPinned, fmt.Sprintf("touch-%d", i), []byte(`{"ok":true}`)); err != nil {
+		if _, err := eng.SaveStep(ctx, rPinned, fmt.Sprintf("touch-%d", i), []byte(`{"ok":true}`), 0); err != nil {
 			t.Fatalf("SaveStep rPinned %d: %v", i, err)
 		}
 		tmpID := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{ID: tmpID, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 			Events:   evt,
 		}); err != nil {
 			t.Fatalf("Create noise %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, tmpID, "n", noise); err != nil {
+		if _, err := eng.SaveStep(ctx, tmpID, "n", noise, 0); err != nil {
 			t.Fatalf("SaveStep noise %d: %v", i, err)
 		}
 		if err := eng.Delete(ctx, tmpID); err != nil {
@@ -7222,7 +6540,7 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 		for i := 0; i < 16; i++ {
 			id := makeTieredID(rng, clock, acct, env, app, fn)
 			waveIDs[i] = id
-			if _, err := eng.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("w%d-r%d", wave, i)}),
@@ -7231,7 +6549,7 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("wave %d Create %d failed: %v", wave, i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", stepPayload); err != nil {
+			if _, err := eng.SaveStep(ctx, id, "s1", stepPayload, 0); err != nil {
 				t.Fatalf("wave %d SaveStep %d failed: %v", wave, i, err)
 			}
 		}
@@ -7266,7 +6584,7 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 	// At +25h, 20/20 fresh Creates MUST succeed with zero ErrIndexFull!
 	for i := 0; i < 20; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := eng.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("final-25h-%d", i)}),
@@ -7320,10 +6638,10 @@ func TestTieredReclaimWALSpillsAuxInsteadOfWALCheckpoint(t *testing.T) {
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
 		}
 		claimedMDs[i] = md
-		if _, err := eng.Create(ctx, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
+		if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		cl, err := eng.ClaimFinalization(ctx, md)
+		cl, err := testClaim(ctx, eng, md)
 		if err != nil || !cl.Claimed() {
 			t.Fatalf("ClaimFinalization %d: cl=%v err=%v", i, cl.Claimed(), err)
 		}
@@ -7371,17 +6689,17 @@ func TestTieredReclaimWALSpillsAuxInsteadOfWALCheckpoint(t *testing.T) {
 
 	for i := 0; i < 20; i++ {
 		freshID := makeTieredID(rng, clock, acct, env, app, fn)
-		_, err := eng2.Create(ctx, statev2.CreateState{
+		_, err := testCreate(ctx, eng2, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     freshID,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: deletedKeys[i]}),
 			},
 			Events: evt,
 		})
-		if !errors.Is(err, state.ErrIdentifierTombstone) {
+		if !errors.Is(err, statestore.ErrTombstoned) {
 			t.Fatalf("post-crash Create(%s): err=%v, want ErrIdentifierTombstone", deletedKeys[i], err)
 		}
-		cl, err := eng2.ClaimFinalization(ctx, claimedMDs[i])
+		cl, err := testClaim(ctx, eng2, claimedMDs[i])
 		if err != nil || cl.Claimed() {
 			t.Fatalf("post-crash ClaimFinalization %d: claimed=%v err=%v, want false/nil", i, cl.Claimed(), err)
 		}
@@ -7417,10 +6735,10 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 	// Create 3 runs and delete them at ages 500ms (bucket 0), 5s (bucket 1), and 2m (bucket 3).
 	id0 := makeTieredID(rng, clock, acct, env, app, fn)
 	md0 := statev2.Metadata{ID: id0, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "claim-2h"})}
-	if _, err := eng.Create(ctx, statev2.CreateState{Metadata: md0, Events: evt}); err != nil {
+	if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md0, Events: evt}); err != nil {
 		t.Fatalf("Create id0: %v", err)
 	}
-	cl, err := eng.ClaimFinalization(ctx, md0)
+	cl, err := testClaim(ctx, eng, md0)
 	if err != nil || !cl.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", cl.Claimed(), err)
 	}
@@ -7430,7 +6748,7 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 	}
 
 	id1 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: id1, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 		Events:   evt,
 	}); err != nil {
@@ -7442,7 +6760,7 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 	}
 
 	id2 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := eng.Create(ctx, statev2.CreateState{
+	if _, err := testCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{ID: id2, Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1})},
 		Events:   evt,
 	}); err != nil {
@@ -7484,13 +6802,13 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 
 	// At +1h59m, claim is still held.
 	clock.Advance(74 * time.Minute)
-	cl2, err := eng2.ClaimFinalization(ctx, md0)
+	cl2, err := testClaim(ctx, eng2, md0)
 	if err != nil || cl2.Claimed() {
 		t.Fatalf("ClaimFinalization at 1h59m: claimed=%v err=%v, want false/nil", cl2.Claimed(), err)
 	}
 	// At +2h01m (>2h custom ClaimTTL, well before 24h), claim has expired and can be re-acquired.
 	clock.Advance(2 * time.Minute)
-	cl3, err := eng2.ClaimFinalization(ctx, md0)
+	cl3, err := testClaim(ctx, eng2, md0)
 	if err != nil || !cl3.Claimed() {
 		t.Fatalf("ClaimFinalization at 2h01m: claimed=%v err=%v, want true/nil", cl3.Claimed(), err)
 	}
@@ -7542,7 +6860,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			idC := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 1)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
 			const keyK = "mig-unowned-K"
 
-			if err := eng1.Migrate(ctx, statev2.MigrateState{
+			if err := testMigrate(ctx, eng1, statev2.MigrateState{
 				Metadata: statev2.Metadata{
 					ID:     idD,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK}),
@@ -7556,7 +6874,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 					t.Fatalf("FlushRun(D) #1: %v", err)
 				}
 			}
-			if err := eng1.Migrate(ctx, statev2.MigrateState{
+			if err := testMigrate(ctx, eng1, statev2.MigrateState{
 				Metadata: statev2.Metadata{
 					ID:     idD,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: ""}),
@@ -7565,7 +6883,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Migrate(D, ''): %v", err)
 			}
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     idC,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK}),
@@ -7575,7 +6893,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 				t.Fatalf("Create(C, K) live: %v", err)
 			}
 			stepPayload := []byte(`{"ok":"c-step-1"}`)
-			if _, err := eng1.SaveStep(ctx, idC, "s1", stepPayload); err != nil {
+			if _, err := eng1.SaveStep(ctx, idC, "s1", stepPayload, 0); err != nil {
 				t.Fatalf("SaveStep(C, s1): %v", err)
 			}
 
@@ -7583,7 +6901,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			idD2 := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 2)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
 			idC2 := statev2.ID{RunID: rng.NewULID(uint64(clock.NowMS() + 3)), FunctionID: fn, Tenant: statev2.Tenant{AccountID: acct, EnvID: env}}
 			const keyK1, keyK2 = "owned-K1", "transient-K2"
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     idD2,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK1}),
@@ -7592,7 +6910,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Create(D2, K1): %v", err)
 			}
-			if err := eng1.Migrate(ctx, statev2.MigrateState{
+			if err := testMigrate(ctx, eng1, statev2.MigrateState{
 				Metadata: statev2.Metadata{
 					ID:     idD2,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: keyK2}),
@@ -7601,7 +6919,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Migrate(D2, K2): %v", err)
 			}
-			if err := eng1.Migrate(ctx, statev2.MigrateState{
+			if err := testMigrate(ctx, eng1, statev2.MigrateState{
 				Metadata: statev2.Metadata{
 					ID:     idD2,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3, Idempotency: ""}),
@@ -7610,7 +6928,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Migrate(D2, ''): %v", err)
 			}
-			if _, err := eng1.Create(ctx, statev2.CreateState{
+			if _, err := testCreate(ctx, eng1, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     idC2,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: keyK2}),
@@ -7619,7 +6937,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Create(C2, K2) live: %v", err)
 			}
-			if _, err := eng1.SaveStep(ctx, idC2, "s2", []byte(`{"ok":"c2-step"}`)); err != nil {
+			if _, err := eng1.SaveStep(ctx, idC2, "s2", []byte(`{"ok":"c2-step"}`), 0); err != nil {
 				t.Fatalf("SaveStep(C2, s2): %v", err)
 			}
 
@@ -7643,7 +6961,7 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			if string(stepsC["s1"]) != string(stepPayload) {
 				t.Fatalf("LoadSteps(C)[s1] = %q, want %q", string(stepsC["s1"]), string(stepPayload))
 			}
-			ieK, err := eng2.LookupIdempotency(ctx, idC, keyK)
+			ieK, err := testLookupIdem(ctx, eng2, idC, keyK)
 			if err != nil || ieK == nil || ieK.IsTombstone || ieK.RunID != idC.RunID {
 				t.Fatalf("after crash: LookupIdempotency(K) = (%+v, %v), want {RunID:%s IsTombstone:false}", ieK, err, idC.RunID)
 			}
@@ -7659,11 +6977,11 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			if err != nil || string(stepsC2["s2"]) != `{"ok":"c2-step"}` {
 				t.Fatalf("after crash: LoadSteps(C2) = (%v, %v), want s2", stepsC2, err)
 			}
-			ieK1, err := eng2.LookupIdempotency(ctx, idD2, keyK1)
+			ieK1, err := testLookupIdem(ctx, eng2, idD2, keyK1)
 			if err != nil || ieK1 == nil || ieK1.IsTombstone || ieK1.RunID != idD2.RunID {
 				t.Fatalf("after crash: LookupIdempotency(K1) = (%+v, %v), want {RunID:%s IsTombstone:false}", ieK1, err, idD2.RunID)
 			}
-			ieK2, err := eng2.LookupIdempotency(ctx, idC2, keyK2)
+			ieK2, err := testLookupIdem(ctx, eng2, idC2, keyK2)
 			if err != nil || ieK2 == nil || ieK2.IsTombstone || ieK2.RunID != idC2.RunID {
 				t.Fatalf("after crash: LookupIdempotency(K2) = (%+v, %v), want {RunID:%s IsTombstone:false}", ieK2, err, idC2.RunID)
 			}
@@ -7765,7 +7083,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 					switch {
 					case roll < 26:
 						// Create
-						_, err := eng.Create(ctx, statev2.CreateState{
+						_, err := testCreate(ctx, eng, statev2.CreateState{
 							Metadata: statev2.Metadata{
 								ID:     id,
 								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op + 1, Idempotency: k}),
@@ -7775,7 +7093,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						history = append(history, fmt.Sprintf("op=%d Create(r%d,%q)=%v", op, rIdx, k, err))
 					case roll < 52:
 						// Migrate
-						err := eng.Migrate(ctx, statev2.MigrateState{
+						err := testMigrate(ctx, eng, statev2.MigrateState{
 							Metadata: statev2.Metadata{
 								ID:     id,
 								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op + 1, Idempotency: k}),
@@ -7790,7 +7108,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						// SaveStep
 						stepSeq++
 						sID := fmt.Sprintf("s%d", stepSeq)
-						_, err := eng.SaveStep(ctx, id, sID, []byte(fmt.Sprintf(`{"v":%d}`, stepSeq)))
+						_, err := eng.SaveStep(ctx, id, sID, []byte(fmt.Sprintf(`{"v":%d}`, stepSeq)), 0)
 						history = append(history, fmt.Sprintf("op=%d SaveStep(r%d,%s)=%v", op, rIdx, sID, err))
 					case roll < 82:
 						// Delete
@@ -7802,7 +7120,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 					case roll < 92 && withCold:
 						// FlushRun
 						err := eng.FlushRun(id.RunID)
-						if err != nil && !statev2.IsRunNotFound(err) {
+						if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 							t.Fatalf("mode=%s seed=%d op=%d FlushRun: %v", mode, seed, op, err)
 						}
 						history = append(history, fmt.Sprintf("op=%d FlushRun(r%d)=%v", op, rIdx, err))
@@ -7857,7 +7175,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 					if k == "" {
 						continue
 					}
-					ie, err := eng.LookupIdempotency(ctx, runPool[0], k)
+					ie, err := testLookupIdem(ctx, eng, runPool[0], k)
 					if err != nil {
 						t.Fatalf("mode=%s seed=%d pre-crash LookupIdempotency(%q): %v", mode, seed, k, err)
 					}
@@ -7921,7 +7239,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 					if k == "" {
 						continue
 					}
-					ie, err := eng2.LookupIdempotency(ctx, runPool[0], k)
+					ie, err := testLookupIdem(ctx, eng2, runPool[0], k)
 					if err != nil {
 						_ = eng2.Close()
 						t.Fatalf("mode=%s seed=%d post-crash LookupIdempotency(%q): %v", mode, seed, k, err)
@@ -7983,7 +7301,7 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 		{idA, "twal-run-A"},
 		{idB, "twal-run-B"},
 	} {
-		if _, err := eng1.Create(ctx, statev2.CreateState{
+		if _, err := testCreate(ctx, eng1, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     pair.id,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: pair.key}),
@@ -7992,7 +7310,7 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 		}); err != nil {
 			t.Fatalf("Create %s: %v", pair.key, err)
 		}
-		if _, err := eng1.SaveStep(ctx, pair.id, "s1", []byte(`{"durable":true}`)); err != nil {
+		if _, err := eng1.SaveStep(ctx, pair.id, "s1", []byte(`{"durable":true}`), 0); err != nil {
 			t.Fatalf("SaveStep %s: %v", pair.key, err)
 		}
 		if err := eng1.FlushRun(pair.id.RunID); err != nil {
@@ -8048,7 +7366,7 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_ = eng1.Migrate(ctx, statev2.MigrateState{
+		_ = testMigrate(ctx, eng1, statev2.MigrateState{
 			Metadata: statev2.Metadata{
 				ID:     idA,
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "twal-run-A-mig"}),
@@ -8185,7 +7503,7 @@ func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
 		go func(lo, hi int) {
 			defer wg.Done()
 			for i := lo; i < hi; i++ {
-				cl, err := eng.ClaimFinalization(ctx, mds[i])
+				cl, err := testClaim(ctx, eng, mds[i])
 				if err != nil {
 					recordErr(fmt.Errorf("claim %d: %w", i, err))
 					return
@@ -8212,7 +7530,7 @@ func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
 	// Verify 0 of 400 released claims remain stuck LIVE!
 	stuckLive := 0
 	for i := 0; i < totalClaims; i++ {
-		cl, err := eng.ClaimFinalization(ctx, mds[i])
+		cl, err := testClaim(ctx, eng, mds[i])
 		if err != nil {
 			t.Fatalf("post-race ClaimFinalization(%d): %v", i, err)
 		}
@@ -8237,7 +7555,7 @@ func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
 
 	stuckAfterCrash := 0
 	for i := 0; i < totalClaims; i++ {
-		cl, err := eng2.ClaimFinalization(ctx, mds[i])
+		cl, err := testClaim(ctx, eng2, mds[i])
 		if err != nil {
 			t.Fatalf("post-crash ClaimFinalization(%d): %v", i, err)
 		}

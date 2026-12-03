@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -60,8 +60,11 @@ type NodeConfig struct {
 	WireLZ4Threshold   int
 	ReportInterval     time.Duration
 
-	EngineOpts   []engine.Option
-	PauseDeleter sys.PauseDeleteRecorder
+	KeyTTL           time.Duration
+	LeaseTTL         time.Duration
+	DeletedRecordTTL time.Duration
+
+	EngineOpts []engine.Option
 
 	CatchupBandwidthBytesPerSec int64
 	AckTimeout                  time.Duration
@@ -1076,6 +1079,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			Clock:          n.clock,
 			WALCoord:       n.walCoord,
 			SnapFS:         coldFS,
+			DefaultTTL:     n.cfg.KeyTTL,
 			CommitTracking: true,
 			StartFenced:    true,
 		})
@@ -1087,7 +1091,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 
 	default: // ShardKindRun
 		reclaimer := NewDeferredReclaimer()
-		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+10)
+		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+12)
 		opts = append(opts, n.cfg.EngineOpts...)
 		opts = append(opts,
 			engine.WithClock(n.clock),
@@ -1097,14 +1101,20 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
 		)
+		if n.cfg.KeyTTL > 0 {
+			opts = append(opts, engine.WithKeyTTL(n.cfg.KeyTTL))
+		}
+		if n.cfg.LeaseTTL > 0 {
+			opts = append(opts, engine.WithLeaseTTL(n.cfg.LeaseTTL))
+		}
+		if n.cfg.DeletedRecordTTL > 0 {
+			opts = append(opts, engine.WithDeletedRecordTTL(n.cfg.DeletedRecordTTL))
+		}
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
 		}
 		if auxFS != nil {
 			opts = append(opts, engine.WithAuxSpillStore(auxFS))
-		}
-		if n.cfg.PauseDeleter != nil {
-			opts = append(opts, engine.WithPauseDeleter(n.cfg.PauseDeleter))
 		}
 
 		eng, err := engine.New(opts...)
@@ -1695,12 +1705,12 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		st, createErr := ms.eng.Create(ctx, req.State)
+		st, createErr := ms.eng.Create(ctx, req.State, req.Keys)
 		createErr = n.mapFencedError(req.Header.ShardID, createErr)
 		hasState := createErr == nil ||
-			errors.Is(createErr, state.ErrIdentifierExists) ||
-			errors.Is(createErr, state.ErrIdentifierTombstone)
-		if errors.Is(createErr, state.ErrIdentifierExists) || errors.Is(createErr, state.ErrIdentifierTombstone) {
+			errors.Is(createErr, statestore.ErrAlreadyExists) ||
+			errors.Is(createErr, statestore.ErrTombstoned)
+		if errors.Is(createErr, statestore.ErrAlreadyExists) || errors.Is(createErr, statestore.ErrTombstoned) {
 			// Return only RunID + Metadata on duplicate/tombstone collisions so
 			// small control-lane retries against large runs (>256 KiB of events
 			// or steps) never overflow MaxSmallFrameBytes.
@@ -1858,11 +1868,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), nil
 		}
-		stepCtx := ctx
-		if req.MetadataSizeDelta != 0 {
-			stepCtx = state.WithMetadataSizeDelta(ctx, int(req.MetadataSizeDelta))
-		}
-		hasPending, err := ms.eng.SaveStep(stepCtx, req.ID, req.StepID, req.Data)
+		hasPending, err := ms.eng.SaveStep(ctx, req.ID, req.StepID, req.Data, req.MetadataSizeDelta)
 		return msgID, EncodeBoolResp(hasPending, n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgSavePending:
@@ -1940,29 +1946,8 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		err = ms.eng.Migrate(ctx, req.State)
+		err = ms.eng.Migrate(ctx, req.State, req.Keys)
 		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
-
-	case MsgConsumePause:
-		req, err := DecodeConsumePauseReq(payload)
-		if err != nil {
-			return msgID, EncodeConsumePauseResp(state.ConsumePauseResult{}, err), nil
-		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true)
-		if err != nil {
-			return msgID, EncodeConsumePauseResp(state.ConsumePauseResult{}, err), nil
-		}
-		p := state.Pause{
-			WorkspaceID: req.ID.Tenant.EnvID,
-			Identifier: state.PauseIdentifier{
-				RunID:      req.ID.RunID,
-				FunctionID: req.ID.FunctionID,
-				AccountID:  req.ID.Tenant.AccountID,
-			},
-			DataKey: req.DataKey,
-		}
-		res, err := ms.eng.ConsumePause(ctx, p, state.ConsumePauseOpts{Data: req.Data})
-		return msgID, EncodeConsumePauseResp(res, n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgDeferOp:
 		return n.handleDeferOp(ctx, msgID, payload)
@@ -1985,8 +1970,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err := n.checkClockSkew(tbl, ms.replica, req.RunID); err != nil {
 			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
 		}
-		ttl := time.Duration(req.TTLMS) * time.Millisecond
-		runID, status, err := ms.idem.Claim(ctx, req.AccountID, req.IdemKey, req.RunID, ttl)
+		runID, status, err := ms.idem.Claim(ctx, req.AccountID, req.IdemKey, req.RunID, 0)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{
 			Err:    EncodeWireError(err),
@@ -2043,11 +2027,11 @@ func (n *Node) handleDeferOp(ctx context.Context, msgID uint8, payload []byte) (
 	resp := DeferOpResp{SubOp: req.SubOp}
 	switch req.SubOp {
 	case DeferOpSave:
-		err = ms.eng.SaveDefer(ctx, req.ID, req.Defer)
+		err = ms.eng.SaveDefer(ctx, req.ID, req.Defer, req.Limits)
 	case DeferOpSetStatus:
 		err = ms.eng.SetDeferStatus(ctx, req.ID, req.HashedID, req.Status)
 	case DeferOpSaveRejected:
-		err = ms.eng.SaveRejectedDefer(ctx, req.ID, req.FnSlug, req.HashedID)
+		err = ms.eng.SaveRejectedDefer(ctx, req.ID, req.FnSlug, req.HashedID, req.Limits)
 	case DeferOpLoad:
 		resp.Defers, err = ms.eng.LoadDefers(ctx, req.ID)
 	case DeferOpLoadMeta:
@@ -2112,25 +2096,26 @@ func (n *Node) handleFinalizationClaim(ctx context.Context, msgID uint8, payload
 			Err: EncodeWireError(fmt.Errorf("%w: finalization claim renew is not supported", ErrInvalidMessage)),
 		}), nil
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.Metadata.ID.RunID, true)
+	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, true)
 	if err != nil {
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
 	}
 
 	switch req.SubOp {
 	case FinalizationClaimAcquire:
-		claim, token, err := ms.eng.ClaimFinalizationWithToken(ctx, req.Metadata)
+		lease, err := ms.eng.AcquireLease(ctx, req.Key)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		if err != nil {
 			return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
 		}
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Claimed:  claim.Claimed(),
-			HandleID: token,
+			Claimed:     lease.Acquired,
+			HandleID:    lease.Token,
+			ExpiresAtMS: lease.ExpiresAtMS,
 		}), nil
 
 	case FinalizationClaimRelease:
-		relErr := n.mapFencedError(req.Header.ShardID, ms.eng.ReleaseFinalizationByID(ctx, req.Metadata, req.HandleID))
+		relErr := n.mapFencedError(req.Header.ShardID, ms.eng.ReleaseLease(ctx, req.Key, req.HandleID))
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(relErr)}), nil
 
 	default:
@@ -2146,11 +2131,11 @@ func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookup
 	n.mu.RUnlock()
 
 	if ms != nil && ms.idem != nil {
-		ms, _, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, false)
+		ms, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
 		if err != nil {
 			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
 		}
-		runID, status, err := ms.idem.LookupContext(ctx, req.AccountID, req.IdemKey)
+		runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
 		if err = recheckRead(ms, err); err != nil {
 			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
 		}
@@ -2162,24 +2147,20 @@ func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookup
 
 	// Fallback when looking up directly on a run shard (e.g., when the cluster
 	// has no dedicated idempotency shards or for migrated runs).
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
+	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, false)
 	if err != nil {
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
 	}
-	ent, err := ms.eng.LookupIdempotency(ctx, req.ID, req.IdemKey)
+	res, err := ms.eng.LookupLocalKey(ctx, req.LocalKey)
 	if err = recheckRead(ms, err); err != nil {
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
 	}
-	if ent == nil {
+	if res.Status == statestore.TTLKeyNotFound {
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound}), nil
 	}
-	status := IdemClaimExists
-	if ent.IsTombstone {
-		status = IdemClaimTombstone
-	}
 	return msgID, EncodeIdemClaimResp(IdemClaimResp{
-		RunID:  ent.RunID,
-		Status: status,
+		RunID:  res.Value,
+		Status: IdemClaimStatus(res.Status),
 	}), nil
 }
 
@@ -2198,16 +2179,16 @@ func (n *Node) tombstoneWorkerLoop() {
 
 func (n *Node) enqueueDeletedIdemTombstones(infos []engine.DeletedTombstoneInfo) {
 	for _, info := range infos {
-		if info.IdemKey != "" {
+		if info.GlobalKey.Key != "" {
 			n.enqueueSingleTombstone(info)
 		}
-		for _, prevKey := range info.PrevIdemKeys {
-			if prevKey == "" || prevKey == info.IdemKey {
+		for _, prevKey := range info.PrevGlobalKeys {
+			if prevKey.Key == "" || prevKey == info.GlobalKey {
 				continue
 			}
 			item := info
-			item.IdemKey = prevKey
-			item.PrevIdemKeys = nil
+			item.GlobalKey = prevKey
+			item.PrevGlobalKeys = nil
 			n.enqueueSingleTombstone(item)
 		}
 	}
@@ -2225,26 +2206,25 @@ func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
 }
 
 func (n *Node) onReemitIdemTombstone(ctx context.Context, info engine.DeletedTombstoneInfo) {
-	if info.IdemKey != "" {
+	if info.GlobalKey.Key != "" {
 		n.deliverIdemTombstoneWithRetry(ctx, info)
 	}
-	for _, prevKey := range info.PrevIdemKeys {
-		if prevKey == "" || prevKey == info.IdemKey {
+	for _, prevKey := range info.PrevGlobalKeys {
+		if prevKey.Key == "" || prevKey == info.GlobalKey {
 			continue
 		}
 		item := info
-		item.IdemKey = prevKey
-		item.PrevIdemKeys = nil
+		item.GlobalKey = prevKey
+		item.PrevGlobalKeys = nil
 		n.deliverIdemTombstoneWithRetry(ctx, item)
 	}
 }
 
 func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.DeletedTombstoneInfo) {
-	if info.IdemKey == "" || n.transport == nil {
+	if info.GlobalKey.Key == "" || n.transport == nil {
 		return
 	}
 	backoff := 20 * time.Millisecond
-	acctStr := info.AccountID.String()
 
 	for attempt := range defaultIdemTombstoneAttempts {
 		if ctx.Err() != nil || n.nodeCtx.Err() != nil {
@@ -2254,7 +2234,7 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 		if tbl == nil || len(tbl.IdemShardIDs) == 0 {
 			return
 		}
-		idemRow, ok := tbl.RouteIdem(acctStr, info.IdemKey)
+		idemRow, ok := tbl.RouteIdem(info.GlobalKey.Namespace, info.GlobalKey.Key)
 		if !ok || idemRow.Primary == "" {
 			if err := sleepClock(ctx, n.clock, backoff); err != nil {
 				return
@@ -2264,8 +2244,8 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 		addr := n.resolveNodeAddr(tbl, idemRow.Primary)
 		payload := EncodeIdemTombstoneReq(IdemTombstoneReqMsg{
 			ShardID:       idemRow.ShardID,
-			AccountID:     acctStr,
-			IdemKey:       info.IdemKey,
+			AccountID:     info.GlobalKey.Namespace,
+			IdemKey:       info.GlobalKey.Key,
 			RunID:         info.RunID,
 			OrigExpiresMS: info.ExpiresAtMS,
 		})

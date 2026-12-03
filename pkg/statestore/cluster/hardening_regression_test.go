@@ -45,7 +45,7 @@ func TestPowerLossSingleSurvivorElection(t *testing.T) {
 			ids := make([]statev2.ID, 5)
 			for i := range ids {
 				id := gateRunID(uint64(gc.clk.NowMS()), uint64(100+i))
-				_, err := gc.client.Create(ctx, gateCreateState(id, fmt.Sprintf("power-loss-%d", i), 64))
+				_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("power-loss-%d", i), 64))
 				require.NoError(t, err)
 				ids[i] = id
 			}
@@ -556,7 +556,7 @@ func TestCatchupLiveStreamOverflowAndFailedCatchupDoneSafety(t *testing.T) {
 	grantLease(n1.replica, clk, 30*time.Second)
 
 	// Seed an initial run on primary.
-	_, err = n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(1), "seed"))
+	_, err = extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(1), "seed"))
 	require.NoError(t, err)
 
 	// Part A: Block live-batch delivery while starting a catchup session, burst
@@ -583,7 +583,7 @@ func TestCatchupLiveStreamOverflowAndFailedCatchupDoneSafety(t *testing.T) {
 	// Overflow the tiny liveCh buffer (capacity 2) while the live-stream sender
 	// is blocked on the first batch.
 	for i := uint64(2); i <= 12; i++ {
-		_, err := n1.eng.Create(ctx, makeClusterCreateState(makeClusterRunID(i), fmt.Sprintf("burst-%d", i)))
+		_, err := extCreate(ctx, n1.eng, makeClusterCreateState(makeClusterRunID(i), fmt.Sprintf("burst-%d", i)))
 		require.NoError(t, err)
 	}
 	close(blockLive)
@@ -1047,7 +1047,7 @@ func TestPrepareTransferFlushFailureUnwindsWithoutBrickingPrimary(t *testing.T) 
 	grantLease(prim.replica, clk, 30*time.Second)
 
 	id1 := makeClusterRunID(7310)
-	_, err = prim.eng.Create(ctx, makeClusterCreateState(id1, "prep-1"))
+	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(id1, "prep-1"))
 	require.NoError(t, err)
 
 	// Partition follower and stage an unacked write so FlushPeers blocks and fails on ctx cancel.
@@ -1055,7 +1055,7 @@ func TestPrepareTransferFlushFailureUnwindsWithoutBrickingPrimary(t *testing.T) 
 	id2 := makeClusterRunID(7311)
 	writeDone := make(chan error, 1)
 	go func() {
-		_, err := prim.eng.Create(ctx, makeClusterCreateState(id2, "prep-2"))
+		_, err := extCreate(ctx, prim.eng, makeClusterCreateState(id2, "prep-2"))
 		writeDone <- err
 	}()
 	waitUntil(t, 2*time.Second, "id2 staged ahead of follower ack", func() bool {
@@ -1094,7 +1094,7 @@ func TestPrepareTransferFlushFailureUnwindsWithoutBrickingPrimary(t *testing.T) 
 		require.ErrorIs(t, writeDoneErr, cluster.ErrNotPrimary)
 	}
 	id3 := makeClusterRunID(7312)
-	_, err = prim.eng.Create(ctx, makeClusterCreateState(id3, "prep-3"))
+	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(id3, "prep-3"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "follower applies id3", func() bool {
 		return fol.eng.AppliedLSN() >= prim.eng.CommittedLSN()
@@ -1395,7 +1395,7 @@ func TestForceElectSucceedsWithBenignLSNGapNeedsCatchup(t *testing.T) {
 	grantLease(prim.replica, clk, 30*time.Second)
 
 	id1 := makeClusterRunID(7455)
-	_, err = prim.eng.Create(ctx, makeClusterCreateState(id1, "gap-1"))
+	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(id1, "gap-1"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "follower applies id1", func() bool {
 		return fol.eng.AppliedLSN() >= prim.eng.CommittedLSN()
@@ -1495,7 +1495,7 @@ func TestExpandingFollowerStuckInCatchupNotExpandedUntilPostCatchupReplAck(t *te
 
 	// Write one run, then shrink follower out of InSync.
 	id1 := makeClusterRunID(7465)
-	_, err = prim.eng.Create(ctx, makeClusterCreateState(id1, "exp-1"))
+	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(id1, "exp-1"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "follower applies id1", func() bool {
 		return fol.eng.AppliedLSN() >= prim.eng.CommittedLSN()

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -276,7 +276,7 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 		if i%10 == 0 {
 			key = fmt.Sprintf("k-%d", i)
 		}
-		if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+		if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 			Metadata: statev2.Metadata{
 				ID:     ids[i],
 				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
@@ -363,7 +363,7 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 		}
 	}
 	for i := 0; i < runs; i += 10 {
-		ie, err := h.eng.LookupIdempotency(h.ctx, ids[i], fmt.Sprintf("k-%d", i))
+		ie, err := testLookupIdem(h.ctx, h.eng, ids[i], fmt.Sprintf("k-%d", i))
 		if err != nil || ie == nil || ie.RunID != ids[i].RunID || ie.IsTombstone {
 			t.Fatalf("key k-%d after recovery = (%+v, %v), want live run %d", i, ie, err, i)
 		}
@@ -412,7 +412,7 @@ func TestColdRecoverySkipsAlreadySpilledIdems(t *testing.T) {
 				if i%10 == 0 {
 					key = fmt.Sprintf("spilled-k-%d", i)
 				}
-				if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+				if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 					Metadata: statev2.Metadata{
 						ID:     ids[i],
 						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
@@ -467,7 +467,7 @@ func TestColdRecoverySkipsAlreadySpilledIdems(t *testing.T) {
 			}
 
 			for _, i := range []int{0, 5000, runs - 10} {
-				ie, err := h.eng.LookupIdempotency(h.ctx, ids[i], fmt.Sprintf("spilled-k-%d", i))
+				ie, err := testLookupIdem(h.ctx, h.eng, ids[i], fmt.Sprintf("spilled-k-%d", i))
 				if err != nil || ie == nil || ie.RunID != ids[i].RunID || ie.IsTombstone {
 					t.Fatalf("key spilled-k-%d after recovery = (%+v, %v), want live", i, ie, err)
 				}
@@ -491,11 +491,11 @@ func TestColdRecoverySkipsAlreadySpilledIdems(t *testing.T) {
 // cold run and sampled deleted tombstones.
 func TestColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 	const (
-		waves         = 10
-		deletedPerWv  = 2_000
-		livePerWv     = 200
-		totalDeleted  = waves * deletedPerWv
-		totalLive     = waves * livePerWv
+		waves        = 10
+		deletedPerWv = 2_000
+		livePerWv    = 200
+		totalDeleted = waves * deletedPerWv
+		totalLive    = waves * livePerWv
 	)
 
 	h := newCrashEnv(t, 7310)
@@ -518,7 +518,7 @@ func TestColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 		for i := 0; i < deletedPerWv; i++ {
 			id := h.newID()
 			key := fmt.Sprintf("tomb-%d-%d", w, i)
-			if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+			if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
@@ -545,7 +545,7 @@ func TestColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 			if idx%2 == 0 {
 				key = fmt.Sprintf("live-cold-%d", idx)
 			}
-			if _, err := h.eng.Create(h.ctx, statev2.CreateState{
+			if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     id,
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
@@ -607,7 +607,7 @@ func TestColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 	// Every one of the 2,000 live cold runs must enforce exact idempotency.
 	for i, id := range liveIDs {
 		if i%2 == 0 {
-			ie, err := h.eng.LookupIdempotency(h.ctx, id, fmt.Sprintf("live-cold-%d", i))
+			ie, err := testLookupIdem(h.ctx, h.eng, id, fmt.Sprintf("live-cold-%d", i))
 			if err != nil || ie == nil || ie.RunID != id.RunID || ie.IsTombstone {
 				t.Fatalf("live explicit key %d after recovery = (%+v, %v), want live run %s", i, ie, err, id.RunID)
 			}
@@ -621,18 +621,18 @@ func TestColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
 
 	// Sampled deleted runs must remain tombstoned and block reuse.
 	for i, del := range sampledDeleted {
-		ie, err := h.eng.LookupIdempotency(h.ctx, del.id, del.key)
+		ie, err := testLookupIdem(h.ctx, h.eng, del.id, del.key)
 		if err != nil || ie == nil || !ie.IsTombstone || ie.RunID != del.id.RunID {
 			t.Fatalf("deleted sample %d (%s) after recovery = (%+v, %v), want tombstone", i, del.key, ie, err)
 		}
 		if i < 5 {
-			_, err = h.eng.Create(h.ctx, statev2.CreateState{
+			_, err = testCreate(h.ctx, h.eng, statev2.CreateState{
 				Metadata: statev2.Metadata{
 					ID:     h.newID(),
 					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: del.key}),
 				},
 			})
-			if !errors.Is(err, state.ErrIdentifierTombstone) {
+			if !errors.Is(err, statestore.ErrTombstoned) {
 				t.Fatalf("Create with deleted key %s = %v, want ErrIdentifierTombstone", del.key, err)
 			}
 		}
@@ -687,7 +687,7 @@ func TestColdRecoveryWithoutSpillWatermark(t *testing.T) {
 	for i, id := range ids {
 		if i%2 == 0 {
 			key := fmt.Sprintf("nospill-%d", i)
-			ie, err := h.eng.LookupIdempotency(h.ctx, id, key)
+			ie, err := testLookupIdem(h.ctx, h.eng, id, key)
 			if err != nil || ie == nil || ie.RunID != id.RunID || ie.IsTombstone {
 				t.Fatalf("explicit key %s after recovery = (%+v, %v), want live", key, ie, err)
 			}
@@ -698,13 +698,13 @@ func TestColdRecoveryWithoutSpillWatermark(t *testing.T) {
 			}
 		}
 	}
-	_, err := h.eng.Create(h.ctx, statev2.CreateState{
+	_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     h.newID(),
 			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "nospill-0"}),
 		},
 	})
-	if !errors.Is(err, state.ErrIdentifierExists) {
+	if !errors.Is(err, statestore.ErrAlreadyExists) {
 		t.Fatalf("duplicate Create after recovery = %v, want ErrIdentifierExists", err)
 	}
 }
@@ -832,7 +832,7 @@ func TestColdRecoveryMidSpillAuxCrash(t *testing.T) {
 			for i, id := range ids {
 				if i%2 == 0 {
 					key := fmt.Sprintf("midspill-%d", i)
-					ie, err := h.eng.LookupIdempotency(h.ctx, id, key)
+					ie, err := testLookupIdem(h.ctx, h.eng, id, key)
 					if err != nil || ie == nil || ie.RunID != id.RunID || ie.IsTombstone {
 						t.Fatalf("%s: explicit key %s after recovery = (%+v, %v), want live", name, key, ie, err)
 					}
@@ -943,7 +943,7 @@ func TestColdRecoveryBackwardClockStepPreservesAllIdems(t *testing.T) {
 		{"B", idB, keyB},
 		{"C", idC, "ntp-key-C"},
 	} {
-		ie, err := h.eng.LookupIdempotency(h.ctx, tc.id, tc.key)
+		ie, err := testLookupIdem(h.ctx, h.eng, tc.id, tc.key)
 		if err != nil || ie == nil || ie.RunID != tc.id.RunID || ie.IsTombstone {
 			t.Fatalf("after partial spill crash: key %s (%s) = (%+v, %v), want live run %s", tc.name, tc.key, ie, err, tc.id.RunID)
 		}
@@ -970,7 +970,7 @@ func TestColdRecoveryBackwardClockStepPreservesAllIdems(t *testing.T) {
 		{"B", idB, keyB},
 		{"C", idC, "ntp-key-C"},
 	} {
-		ie, err := h.eng.LookupIdempotency(h.ctx, tc.id, tc.key)
+		ie, err := testLookupIdem(h.ctx, h.eng, tc.id, tc.key)
 		if err != nil || ie == nil || ie.RunID != tc.id.RunID || ie.IsTombstone {
 			t.Fatalf("after full spill crash: key %s (%s) = (%+v, %v), want live run %s", tc.name, tc.key, ie, err, tc.id.RunID)
 		}

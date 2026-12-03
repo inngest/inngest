@@ -86,7 +86,7 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	})
 
 	id1 := makeClusterRunID(9101)
-	_, err = primNode.Engine(sid).Create(ctx, makeClusterCreateState(id1, "conc-transfer-1"))
+	_, err = extCreate(ctx, primNode.Engine(sid), makeClusterCreateState(id1, "conc-transfer-1"))
 	require.NoError(t, err)
 
 	// Hold the first transfer briefly inside FlushPeers by partitioning the
@@ -96,7 +96,7 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	id2 := makeClusterRunID(9102)
 	writeDone := make(chan error, 1)
 	go func() {
-		_, wErr := primNode.Engine(sid).Create(ctx, makeClusterCreateState(id2, "conc-transfer-2"))
+		_, wErr := extCreate(ctx, primNode.Engine(sid), makeClusterCreateState(id2, "conc-transfer-2"))
 		writeDone <- wErr
 	}()
 	waitUntil(t, 2*time.Second, "id2 staged ahead of follower ack", func() bool {
@@ -227,7 +227,7 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 		return nil
 	})
 	idW := makeClusterRunID(9210)
-	_, err = prim.eng.Create(ctx, makeClusterCreateState(idW, "lagging-commit-acked-W"))
+	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(idW, "lagging-commit-acked-W"))
 	require.NoError(t, err)
 	require.Equal(t, lsnW, prim.eng.CommittedLSN())
 	require.Equal(t, lsnW, folB.eng.DurableLSN(), "folB must hold W durably on disk")
@@ -489,7 +489,7 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 	require.True(t, fol.replica.IsOpen())
 
 	idCheck := makeClusterRunID(9399)
-	_, err = fol.eng.Create(ctx, makeClusterCreateState(idCheck, "post-stress"))
+	_, err = extCreate(ctx, fol.eng, makeClusterCreateState(idCheck, "post-stress"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "old primary replicates post-stress write as follower", func() bool {
 		return prim.eng.AppliedLSN() >= fol.eng.CommittedLSN()
@@ -528,10 +528,12 @@ func (g *gatingFileStore) Open(name string) (sys.File, error) {
 	return &gatingFile{File: f, gate: g}, nil
 }
 
-func (g *gatingFileStore) Remove(name string) error          { return g.inner.Remove(name) }
-func (g *gatingFileStore) Rename(oldName, newName string) error { return g.inner.Rename(oldName, newName) }
-func (g *gatingFileStore) List() ([]string, error)           { return g.inner.List() }
-func (g *gatingFileStore) SyncDir() error                    { return g.inner.SyncDir() }
+func (g *gatingFileStore) Remove(name string) error { return g.inner.Remove(name) }
+func (g *gatingFileStore) Rename(oldName, newName string) error {
+	return g.inner.Rename(oldName, newName)
+}
+func (g *gatingFileStore) List() ([]string, error) { return g.inner.List() }
+func (g *gatingFileStore) SyncDir() error          { return g.inner.SyncDir() }
 
 type gatingFile struct {
 	sys.File
@@ -660,7 +662,7 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 
 	// Commit one run across both nodes.
 	idComm := makeClusterRunID(9410)
-	_, err = fNode.eng.Create(ctx, makeClusterCreateState(idComm, "trunc-comm"))
+	_, err = extCreate(ctx, fNode.eng, makeClusterCreateState(idComm, "trunc-comm"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "node-p applies committed run", func() bool {
 		return pNode.eng.AppliedLSN() >= fNode.eng.CommittedLSN()
@@ -671,7 +673,7 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 	idUncomm := makeClusterRunID(9411)
 	uncommDone := make(chan error, 1)
 	go func() {
-		_, wErr := fNode.eng.Create(ctx, makeClusterCreateState(idUncomm, "trunc-uncomm"))
+		_, wErr := extCreate(ctx, fNode.eng, makeClusterCreateState(idUncomm, "trunc-uncomm"))
 		uncommDone <- wErr
 	}()
 	waitUntil(t, 2*time.Second, "node-f stages and applies uncommitted run", func() bool {
@@ -756,7 +758,7 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 	})
 
 	idAfter := makeClusterRunID(9412)
-	_, err = pNode.eng.Create(ctx, makeClusterCreateState(idAfter, "after-trunc"))
+	_, err = extCreate(ctx, pNode.eng, makeClusterCreateState(idAfter, "after-trunc"))
 	require.NoError(t, err)
 	waitUntil(t, 2*time.Second, "node-f replicates write after recovery", func() bool {
 		return fNode.eng.AppliedLSN() >= pNode.eng.CommittedLSN()

@@ -84,10 +84,10 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	coldLive := makeFenceTestRunID(2)
 	coldToDelete := makeFenceTestRunID(3)
 	for i, id := range []statev2.ID{coldDead, coldLive, coldToDelete} {
-		if _, err := eng.Create(ctx, makeFenceTestCreateState(id, fmt.Sprintf("cold-k-%d", i))); err != nil {
+		if _, err := testCreate(ctx, eng, makeFenceTestCreateState(id, fmt.Sprintf("cold-k-%d", i))); err != nil {
 			t.Fatalf("Create cold %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", bytes.Repeat([]byte(`"payload"`), 40)); err != nil {
+		if _, err := eng.SaveStep(ctx, id, "s1", bytes.Repeat([]byte(`"payload"`), 40), 0); err != nil {
 			t.Fatalf("SaveStep cold %d: %v", i, err)
 		}
 		if err := eng.FlushRun(id.RunID); err != nil {
@@ -107,10 +107,10 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	// 2. Create a hot run + a finalization claim, and delete coldToDelete so
 	// a cold tombstone is queued and unpersisted.
 	hotID := makeFenceTestRunID(4)
-	if _, err := eng.Create(ctx, makeFenceTestCreateState(hotID, "hot-k")); err != nil {
+	if _, err := testCreate(ctx, eng, makeFenceTestCreateState(hotID, "hot-k")); err != nil {
 		t.Fatalf("Create hotID: %v", err)
 	}
-	if _, err := eng.ClaimFinalization(ctx, statev2.Metadata{ID: hotID}); err != nil {
+	if _, err := testClaim(ctx, eng, statev2.Metadata{ID: hotID}); err != nil {
 		t.Fatalf("ClaimFinalization: %v", err)
 	}
 	if err := eng.Delete(ctx, coldToDelete); err != nil {
@@ -227,28 +227,28 @@ func TestSpillAux_CommitTrackingSkipsUncommittedEntries(t *testing.T) {
 
 	// Committed run + committed claim (LSN <= committedLSN).
 	committedID := makeFenceTestRunID(10)
-	if _, err := eng.Create(ctx, makeFenceTestCreateState(committedID, "idem-committed")); err != nil {
+	if _, err := testCreate(ctx, eng, makeFenceTestCreateState(committedID, "idem-committed")); err != nil {
 		t.Fatalf("Create committed: %v", err)
 	}
 	committedClaimMD := statev2.Metadata{
 		ID:     committedID,
 		Config: statev2.Config{Idempotency: "claim-committed"},
 	}
-	if _, err := eng.ClaimFinalization(ctx, committedClaimMD); err != nil {
+	if _, err := testClaim(ctx, eng, committedClaimMD); err != nil {
 		t.Fatalf("ClaimFinalization committed: %v", err)
 	}
 
 	// Uncommitted run + uncommitted claim (LSN > committedLSN).
 	commitEnabled = false
 	uncommittedID := makeFenceTestRunID(11)
-	if _, err := eng.Create(ctx, makeFenceTestCreateState(uncommittedID, "idem-uncommitted")); err != nil {
+	if _, err := testCreate(ctx, eng, makeFenceTestCreateState(uncommittedID, "idem-uncommitted")); err != nil {
 		t.Fatalf("Create uncommitted: %v", err)
 	}
 	uncommittedClaimMD := statev2.Metadata{
 		ID:     uncommittedID,
 		Config: statev2.Config{Idempotency: "claim-uncommitted"},
 	}
-	if _, err := eng.ClaimFinalization(ctx, uncommittedClaimMD); err != nil {
+	if _, err := testClaim(ctx, eng, uncommittedClaimMD); err != nil {
 		t.Fatalf("ClaimFinalization uncommitted: %v", err)
 	}
 
@@ -308,7 +308,7 @@ func TestSpillAux_CommitTrackingSkipsUncommittedEntries(t *testing.T) {
 			continue
 		}
 		id := makeFenceTestRunID(uint64(100 + i))
-		if _, err := eng.Create(ctx, makeFenceTestCreateState(id, k)); err != nil {
+		if _, err := testCreate(ctx, eng, makeFenceTestCreateState(id, k)); err != nil {
 			t.Fatalf("fill stripe Create %d: %v", i, err)
 		}
 	}
@@ -449,14 +449,14 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 	}
 
 	id1 := makeFenceTestRunID(40)
-	if _, err := eng.Create(ctx, makeFenceTestCreateState(id1, "rb-k1")); err != nil {
+	if _, err := testCreate(ctx, eng, makeFenceTestCreateState(id1, "rb-k1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 	_, lsn1, _, _ := eng.WALState()
-	if _, err := eng.SaveStep(ctx, id1, "s1", []byte(`"v1"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0); err != nil {
 		t.Fatalf("SaveStep 1: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id1, "s2", []byte(`"v2"`)); err != nil {
+	if _, err := eng.SaveStep(ctx, id1, "s2", []byte(`"v2"`), 0); err != nil {
 		t.Fatalf("SaveStep 2: %v", err)
 	}
 	_, lsn3, _, _ := eng.WALState()
@@ -535,12 +535,12 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 	defer func() { _ = eng3.Close() }()
 
 	idA := makeFenceTestRunID(50)
-	if _, err := eng3.Create(ctx, makeFenceTestCreateState(idA, "aux-rb-1")); err != nil {
+	if _, err := testCreate(ctx, eng3, makeFenceTestCreateState(idA, "aux-rb-1")); err != nil {
 		t.Fatalf("Create idA: %v", err)
 	}
 	_, lsnA, _, _ := eng3.WALState()
 	idB := makeFenceTestRunID(51)
-	if _, err := eng3.Create(ctx, makeFenceTestCreateState(idB, "aux-rb-2")); err != nil {
+	if _, err := testCreate(ctx, eng3, makeFenceTestCreateState(idB, "aux-rb-2")); err != nil {
 		t.Fatalf("Create idB: %v", err)
 	}
 	clk.Advance(time.Minute)
@@ -574,7 +574,7 @@ func TestCommitSpilledClaimsRenewDoesNotEmitSpuriousReleaseOverride(t *testing.T
 	defer func() { _ = eng.Close() }()
 
 	md := statev2.Metadata{ID: makeFenceTestRunID(70)}
-	claim, err := eng.ClaimFinalization(ctx, md)
+	claim, err := testClaim(ctx, eng, md)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -640,7 +640,7 @@ func TestCommitSpilledClaimsRenewDoesNotEmitSpuriousReleaseOverride(t *testing.T
 	}
 
 	// A real ReleaseFinalizationByID afterwards MUST emit IsReleased:true because everSpilled==true.
-	if err := eng.ReleaseFinalizationByID(ctx, md, origToken); err != nil {
+	if err := testReleaseClaim(ctx, eng, md, origToken); err != nil {
 		t.Fatalf("ReleaseFinalizationByID: %v", err)
 	}
 	if _, foundAfter, err := eng.auxSpill.LookupClaim(ck, nowMS); err != nil || foundAfter {
@@ -669,7 +669,7 @@ func TestFlushDirtyForSnapshotRecordsTombstoneLSNForRebuildGuard(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	id1 := makeFenceTestRunID(81)
-	if _, err := eng.Create(ctx, makeFenceTestCreateState(id1, "snap-tomb-1")); err != nil {
+	if _, err := testCreate(ctx, eng, makeFenceTestCreateState(id1, "snap-tomb-1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
 	_, createLSN, _, _ := eng.WALState()
@@ -719,11 +719,11 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 	}
 
 	runID := makeFenceTestRunID(91)
-	if _, err := eng1.Create(ctx, makeFenceTestCreateState(runID, "restart-leak-1")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeFenceTestCreateState(runID, "restart-leak-1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	claimMD := statev2.Metadata{ID: runID}
-	claim, err := eng1.ClaimFinalization(ctx, claimMD)
+	claim, err := testClaim(ctx, eng1, claimMD)
 	if err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
@@ -803,7 +803,7 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 				t.Fatalf("boot 3 RebuildFromWAL: %v", err)
 			}
 			engN.Unfence(2)
-			dup, err := engN.ClaimFinalization(ctx, claimMD)
+			dup, err := testClaim(ctx, engN, claimMD)
 			if err != nil {
 				t.Fatalf("boot 3 ClaimFinalization after rollback: %v", err)
 			}
@@ -854,12 +854,12 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 
 	// LSN 1: Committed Run A stays hot in DRAM to pin wal.Checkpoint <= 1.
 	runA := makeFenceTestRunID(201)
-	if _, err := eng1.Create(ctx, makeFenceTestCreateState(runA, "pin-run-a")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeFenceTestCreateState(runA, "pin-run-a")); err != nil {
 		t.Fatalf("Create runA: %v", err)
 	}
 	// LSN 2: Committed finalization claim on Run A, later spilled to auxSpill.
 	claimMD := statev2.Metadata{ID: runA}
-	claimRes, err := eng1.ClaimFinalization(ctx, claimMD)
+	claimRes, err := testClaim(ctx, eng1, claimMD)
 	if err != nil || !claimRes.Claimed() {
 		t.Fatalf("ClaimFinalization runA: claimed=%v err=%v", claimRes.Claimed(), err)
 	}
@@ -871,10 +871,10 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 
 	// LSN 3..500: Committed Run B + step + metadata updates so Run B's LastMutLSN == 500.
 	runB := makeFenceTestRunID(202)
-	if _, err := eng1.Create(ctx, makeFenceTestCreateState(runB, "cold-run-b")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeFenceTestCreateState(runB, "cold-run-b")); err != nil {
 		t.Fatalf("Create runB: %v", err)
 	}
-	if _, err := eng1.SaveStep(ctx, runB, "s-1", []byte(`{"ok":true}`)); err != nil {
+	if _, err := eng1.SaveStep(ctx, runB, "s-1", []byte(`{"ok":true}`), 0); err != nil {
 		t.Fatalf("SaveStep runB: %v", err)
 	}
 	for ver := 5; ver <= 500; ver++ {
@@ -916,16 +916,16 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	commitEnabled = false
 	runC := makeFenceTestRunID(203)
 	// LSN 501: uncommitted Create (hot run + idem).
-	if _, err := eng1.Create(ctx, makeFenceTestCreateState(runC, "uncommitted-run-c")); err != nil {
+	if _, err := testCreate(ctx, eng1, makeFenceTestCreateState(runC, "uncommitted-run-c")); err != nil {
 		t.Fatalf("Create runC (LSN 501): %v", err)
 	}
 	// LSN 502: uncommitted SaveStep on Run C.
-	if _, err := eng1.SaveStep(ctx, runC, "s-uncommitted", []byte(`"draft"`)); err != nil {
+	if _, err := eng1.SaveStep(ctx, runC, "s-uncommitted", []byte(`"draft"`), 0); err != nil {
 		t.Fatalf("SaveStep runC (LSN 502): %v", err)
 	}
 	// LSN 503: uncommitted ClaimFinalization on Run C.
 	claimMDC := statev2.Metadata{ID: runC}
-	if cRes, err := eng1.ClaimFinalization(ctx, claimMDC); err != nil || !cRes.Claimed() {
+	if cRes, err := testClaim(ctx, eng1, claimMDC); err != nil || !cRes.Claimed() {
 		t.Fatalf("ClaimFinalization runC (LSN 503): claimed=%v err=%v", cRes.Claimed(), err)
 	}
 	// LSN 504: uncommitted Delete of cold Run B (queues pending cold tombstone).
@@ -933,7 +933,7 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		t.Fatalf("Delete runB (LSN 504): %v", err)
 	}
 	// LSN 505: uncommitted ReleaseFinalization of Run A's spilled claim.
-	if err := eng1.ReleaseFinalizationByID(ctx, claimMD, claimTokenA); err != nil {
+	if err := testReleaseClaim(ctx, eng1, claimMD, claimTokenA); err != nil {
 		t.Fatalf("ReleaseFinalizationByID runA (LSN 505): %v", err)
 	}
 
@@ -1059,7 +1059,7 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 			if ex, err := engN.Exists(ctx, runC); err != nil || ex {
 				t.Fatalf("boot 3 after rollback: uncommitted runC should be gone: exists=%v err=%v", ex, err)
 			}
-			dupClaim, err := engN.ClaimFinalization(ctx, claimMD)
+			dupClaim, err := testClaim(ctx, engN, claimMD)
 			if err != nil {
 				t.Fatalf("boot 3 ClaimFinalization runA after rollback: %v", err)
 			}

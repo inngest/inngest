@@ -39,15 +39,15 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 	}
 	defer func() { _ = prim.Close() }()
 	prim.SetTerm(1)
-	if _, err := prim.Create(ctx, makeRepCreateState(id, "commit-rule")); err != nil {
+	if _, err := extCreate(ctx, prim, makeRepCreateState(id, "commit-rule")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	prim.SetCommittedLSN(1)
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"v1"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0); err != nil {
 		t.Fatalf("SaveStep s1: %v", err)
 	}
 	prim.SetCommittedLSN(2)
-	if _, err := prim.SaveStep(ctx, id, "s2", []byte(`"v2"`)); err != nil {
+	if _, err := prim.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0); err != nil {
 		t.Fatalf("SaveStep s2: %v", err)
 	}
 	prim.SetCommittedLSN(3)

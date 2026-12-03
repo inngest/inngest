@@ -19,7 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -97,10 +97,10 @@ type detHarness struct {
 	rng      *sim.Rand
 	faultRNG *sim.Rand
 	clk      *sim.SimClock
-	term  uint64
-	long  bool
-	ops   int
-	stats map[string]int
+	term     uint64
+	long     bool
+	ops      int
+	stats    map[string]int
 
 	P *detNode
 	F []*detNode
@@ -127,14 +127,14 @@ type detHarness struct {
 func newDetHarness(t *testing.T, seed uint64) *detHarness {
 	rng := sim.NewRand(seed)
 	h := &detHarness{
-		t:        t,
-		seed:     seed,
-		ctx:      context.Background(),
-		rng:      rng,
-		faultRNG: rng.Derive("faults"),
-		clk:      sim.NewSimClock(time.Unix(1_760_900_000, 0)),
-		term:     1,
-		long:     seed%2 == 1,
+		t:          t,
+		seed:       seed,
+		ctx:        context.Background(),
+		rng:        rng,
+		faultRNG:   rng.Derive("faults"),
+		clk:        sim.NewSimClock(time.Unix(1_760_900_000, 0)),
+		term:       1,
+		long:       seed%2 == 1,
 		stats:      make(map[string]int),
 		recs:       make(map[uint64]wal.Record),
 		prefixHash: make(map[uint64]uint64),
@@ -462,7 +462,7 @@ func (h *detHarness) clientOp() {
 			p = append(p, fmt.Sprintf("p%d", h.rng.IntN(6)))
 		}
 		err := e.SavePending(ctx, id, p)
-		h.clientDone(fmt.Sprintf("SavePending(%s,%v)", h.runName(id.RunID), p), err, []error{statev2.ErrRunNotFound}, nil)
+		h.clientDone(fmt.Sprintf("SavePending(%s,%v)", h.runName(id.RunID), p), err, []error{statestore.ErrNotFound}, nil)
 	case r < 380:
 		id, ok := h.pick()
 		if !ok {
@@ -474,7 +474,7 @@ func (h *detHarness) clientOp() {
 			ForceStepPlan:  h.rng.IntN(2) == 0,
 			HasAI:          h.rng.IntN(2) == 0,
 		})
-		h.clientDone(fmt.Sprintf("UpdateMetadata(%s)", h.runName(id.RunID)), err, []error{statev2.ErrRunNotFound}, nil)
+		h.clientDone(fmt.Sprintf("UpdateMetadata(%s)", h.runName(id.RunID)), err, []error{statestore.ErrNotFound}, nil)
 	case r < 410:
 		id, ok := h.pick()
 		if !ok {
@@ -482,7 +482,7 @@ func (h *detHarness) clientOp() {
 		}
 		d := h.rng.IntN(200) - 50
 		err := e.IncrementMetadataSize(ctx, id, d)
-		h.clientDone(fmt.Sprintf("IncrementMetadataSize(%s,%d)", h.runName(id.RunID), d), err, []error{statev2.ErrRunNotFound}, nil)
+		h.clientDone(fmt.Sprintf("IncrementMetadataSize(%s,%d)", h.runName(id.RunID), d), err, []error{statestore.ErrNotFound}, nil)
 	case r < 470:
 		id, ok := h.pick()
 		if !ok {
@@ -504,13 +504,13 @@ func (h *detHarness) clientOp() {
 				HashedID:       hid,
 				ScheduleStatus: st,
 				Input:          json.RawMessage(fmt.Sprintf(`{"op":%d}`, h.opN)),
-			})
+			}, testDeferLimits)
 		case 1:
 			err = e.SetDeferStatus(ctx, id, hid, st)
 		default:
-			err = e.SaveRejectedDefer(ctx, id, "app-fn", hid)
+			err = e.SaveRejectedDefer(ctx, id, "app-fn", hid, testDeferLimits)
 		}
-		h.clientDone(fmt.Sprintf("Defer(%s,%s,%v)", h.runName(id.RunID), hid, st), err, []error{statev2.ErrRunNotFound}, nil)
+		h.clientDone(fmt.Sprintf("Defer(%s,%s,%v)", h.runName(id.RunID), hid, st), err, []error{statestore.ErrNotFound}, nil)
 	case r < 610:
 		id, ok := h.pick()
 		if !ok {
@@ -552,13 +552,13 @@ func (h *detHarness) clientOp() {
 		default:
 			err = e.DeleteInboxWait(ctx, id, ib, wid)
 		}
-		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id.RunID), ib, wid), err, []error{statev2.ErrRunNotFound}, nil)
+		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id.RunID), ib, wid), err, []error{statestore.ErrNotFound}, nil)
 	case r < 740:
 		id, ok := h.pick()
 		if !ok {
 			return
 		}
-		_, _, err := e.ClaimFinalizationWithToken(ctx, statev2.Metadata{ID: id})
+		_, _, err := testAcquireClaim(ctx, e, statev2.Metadata{ID: id})
 		var (
 			token uint64
 			exp   int64
@@ -590,7 +590,7 @@ func (h *detHarness) clientOp() {
 		}
 		id := held[h.rng.IntN(len(held))]
 		token, _ := tail.claimHeld(id.RunID)
-		err := e.ReleaseFinalizationByID(ctx, statev2.Metadata{ID: id}, token)
+		err := testReleaseClaim(ctx, e, statev2.Metadata{ID: id}, token)
 		runID := id.RunID
 		h.clientDone(fmt.Sprintf("Release(%s,%d)", h.runName(runID), token), err, nil, func(s *oracleState) {
 			if c, ok := s.claims[runID]; ok && c.token == token {
@@ -621,7 +621,7 @@ func (h *detHarness) opCreate(id statev2.ID, key string) {
 	}
 	statev2.InitConfig(&cfg)
 	h.opLSNs = h.opLSNs[:0]
-	_, err := h.P.eng.Create(h.ctx, statev2.CreateState{
+	_, err := testCreate(h.ctx, h.P.eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: cfg,
@@ -637,7 +637,7 @@ func (h *detHarness) opCreate(id statev2.ID, key string) {
 		idemExpMS = dec.IdemExpiresAtMS
 	}
 	desc := fmt.Sprintf("Create(%s,%q)", h.runName(id.RunID), key)
-	h.clientDone(desc, err, []error{state.ErrIdentifierExists, state.ErrIdentifierTombstone}, func(s *oracleState) {
+	h.clientDone(desc, err, []error{statestore.ErrAlreadyExists, statestore.ErrTombstoned}, func(s *oracleState) {
 		s.runs[id.RunID] = &oracleRun{
 			live:  true,
 			fnVer: fnVer,
@@ -658,8 +658,8 @@ func (h *detHarness) opSaveStep(id statev2.ID) {
 	sid := fmt.Sprintf("s%d", h.stepSeq)
 	data := h.stepData()
 	h.opLSNs = h.opLSNs[:0]
-	_, err := h.P.eng.SaveStep(h.ctx, id, sid, []byte(data))
-	h.clientDone(fmt.Sprintf("SaveStep(%s,%s,%dB)", h.runName(id.RunID), sid, len(data)), err, []error{statev2.ErrRunNotFound}, func(s *oracleState) {
+	_, err := h.P.eng.SaveStep(h.ctx, id, sid, []byte(data), 0)
+	h.clientDone(fmt.Sprintf("SaveStep(%s,%s,%dB)", h.runName(id.RunID), sid, len(data)), err, []error{statestore.ErrNotFound}, func(s *oracleState) {
 		if r := s.runs[id.RunID]; r != nil && r.live {
 			r.steps[sid] = data
 		}
@@ -680,8 +680,8 @@ func (h *detHarness) opDelete(id statev2.ID) {
 		}
 		delNowMS = dec.NowMS
 		delExpMS = dec.IdemExpiresAtMS
-		if dec.IdemKey != "" {
-			ik := explicitIdemKey(h.acct, dec.IdemKey)
+		if dec.GlobalKey.Key != "" {
+			ik := explicitIdemKey(h.acct, dec.GlobalKey.Key)
 			for _, tb := range dec.Tombs {
 				if tb.Key == ik && tb.ExpiresAtMS > 0 {
 					delExpMS = tb.ExpiresAtMS
@@ -725,7 +725,7 @@ func (h *detHarness) opMigrate(id statev2.ID, key string) {
 	}
 	statev2.InitConfig(&cfg)
 	h.opLSNs = h.opLSNs[:0]
-	err := h.P.eng.Migrate(h.ctx, statev2.MigrateState{
+	err := testMigrate(h.ctx, h.P.eng, statev2.MigrateState{
 		Metadata: statev2.Metadata{
 			ID:     id,
 			Config: cfg,
@@ -776,7 +776,7 @@ func (h *detHarness) background(n *detNode) (string, error) {
 			return "FlushRun", nil
 		}
 		err := e.FlushRun(id.RunID)
-		if statev2.IsRunNotFound(err) || errors.Is(err, errOracleWouldBlock) {
+		if errors.Is(err, statestore.ErrNotFound) || errors.Is(err, errOracleWouldBlock) {
 			err = nil
 		}
 		return fmt.Sprintf("FlushRun(%s)", h.runName(id.RunID)), err
@@ -1181,7 +1181,7 @@ func (h *detHarness) detIdem(e *Engine, key string, refMS int64) string {
 			AccountID: h.acct,
 		},
 	}
-	ent, err := e.LookupIdempotency(h.ctx, probe, key)
+	ent, err := testLookupIdem(h.ctx, e, probe, key)
 	switch {
 	case err != nil:
 		return fmt.Sprintf("err=%v", err)
@@ -1397,7 +1397,7 @@ func (h *detHarness) checkModel(n *detNode, lsn uint64, claims bool, where strin
 	for _, k := range h.keys {
 		w, ok := want.idem[k]
 		wantLive := ok && refMS < w.expiresAtMS
-		ent, err := e.LookupIdempotency(ctx, probe, k)
+		ent, err := testLookupIdem(ctx, e, probe, k)
 		switch {
 		case err != nil:
 			h.failDiverged(n, []string{k}, fmt.Sprintf("%s: %s key %s: %v", where, n.name, k, err))

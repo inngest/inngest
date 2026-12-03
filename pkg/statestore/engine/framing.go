@@ -15,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -66,17 +67,21 @@ const (
 	maxChainHops = 65536
 
 	// MetaAux optional field bitmask.
-	auxBitSpanID        uint16 = 1 << 0
-	auxBitBatchID       uint16 = 1 << 1
-	auxBitEventIDs      uint16 = 1 << 2
-	auxBitReplayID      uint16 = 1 << 3
-	auxBitOriginalRunID uint16 = 1 << 4
-	auxBitPriority      uint16 = 1 << 5
-	auxBitConcurrency   uint16 = 1 << 6
+	auxBitSpanID          uint16 = 1 << 0
+	auxBitBatchID         uint16 = 1 << 1
+	auxBitEventIDs        uint16 = 1 << 2
+	auxBitReplayID        uint16 = 1 << 3
+	auxBitOriginalRunID   uint16 = 1 << 4
+	auxBitPriority        uint16 = 1 << 5
+	auxBitConcurrency     uint16 = 1 << 6
 	auxBitContext         uint16 = 1 << 7
 	auxBitSemaphores      uint16 = 1 << 8
 	auxBitPrevIdemKeys    uint16 = 1 << 9
 	auxBitIdemExpiresAtMS uint16 = 1 << 10
+	auxBitLocalKeys       uint16 = 1 << 11
+	auxBitPrevLocalKeys   uint16 = 1 << 12
+	auxBitGlobalKey       uint16 = 1 << 13
+	auxBitPrevGlobalKeys  uint16 = 1 << 14
 )
 
 var (
@@ -1316,16 +1321,26 @@ func appendBytes32(b []byte, v []byte) ([]byte, error) {
 	return append(b, v...), nil
 }
 
-// encodeMetaAux encodes optional Config fields, any prior idempotency keys
-// preserved across Migrate overwrites, and the run's exact idempotency expiry
-// timestamp (when > 0) into a compact binary slice.
-// Idempotency is placed first so Delete can extract it in O(1) from chunk 0
-// without decoding Context or Semaphores when prevIdemKeys is empty.
-func encodeMetaAux(cfg *statev2.Config, prevIdemKeys []string, idemExpiresAtMS int64) ([]byte, error) {
-	return encodeMetaAuxInto(nil, cfg, prevIdemKeys, idemExpiresAtMS)
+// metaAuxKeys carries opaque local and global TTL keys plus expiry persisted
+// in a record's MetaAux blob.
+type metaAuxKeys struct {
+	LocalKeys       []statestore.Key128
+	PrevLocalKeys   []statestore.Key128
+	GlobalKey       *statestore.GlobalKeyRef
+	PrevGlobalKeys  []statestore.GlobalKeyRef
+	IdemExpiresAtMS int64
 }
 
-func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, prevIdemKeys []string, idemExpiresAtMS int64) ([]byte, error) {
+// encodeMetaAux encodes optional Config fields, opaque local/global TTL keys
+// (including prior keys preserved across Migrate overwrites), and the record's
+// exact TTL expiry timestamp (when > 0) into a compact binary slice.
+// IdemExpiresAtMS is placed last so Create can patch it in place on phantom
+// claim recovery without changing the encoded byte length.
+func encodeMetaAux(cfg *statev2.Config, keys metaAuxKeys) ([]byte, error) {
+	return encodeMetaAuxInto(nil, cfg, keys)
+}
+
+func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, keys metaAuxKeys) ([]byte, error) {
 	var bits uint16
 	if cfg.SpanID != "" {
 		bits |= auxBitSpanID
@@ -1354,13 +1369,28 @@ func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, prevIdemKeys []string, i
 	if cfg.Semaphores != nil {
 		bits |= auxBitSemaphores
 	}
-	if len(prevIdemKeys) > 0 {
-		if len(prevIdemKeys) > math.MaxUint16 {
-			return nil, fmt.Errorf("engine: prevIdemKeys count %d exceeds uint16", len(prevIdemKeys))
+	if len(keys.LocalKeys) > 0 {
+		if len(keys.LocalKeys) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: localKeys count %d exceeds uint16", len(keys.LocalKeys))
 		}
-		bits |= auxBitPrevIdemKeys
+		bits |= auxBitLocalKeys
 	}
-	if idemExpiresAtMS > 0 {
+	if len(keys.PrevLocalKeys) > 0 {
+		if len(keys.PrevLocalKeys) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: prevLocalKeys count %d exceeds uint16", len(keys.PrevLocalKeys))
+		}
+		bits |= auxBitPrevLocalKeys
+	}
+	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" {
+		bits |= auxBitGlobalKey
+	}
+	if len(keys.PrevGlobalKeys) > 0 {
+		if len(keys.PrevGlobalKeys) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: prevGlobalKeys count %d exceeds uint16", len(keys.PrevGlobalKeys))
+		}
+		bits |= auxBitPrevGlobalKeys
+	}
+	if keys.IdemExpiresAtMS > 0 {
 		bits |= auxBitIdemExpiresAtMS
 	}
 	if bits == 0 && cfg.Idempotency == "" {
@@ -1370,7 +1400,7 @@ func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, prevIdemKeys []string, i
 	var err error
 	buf := dst[:0]
 	if cap(buf) == 0 {
-		buf = make([]byte, 0, 64)
+		buf = make([]byte, 0, 128)
 	}
 	buf = appendUint16(buf, bits)
 	if buf, err = appendString16(buf, cfg.Idempotency); err != nil {
@@ -1430,29 +1460,52 @@ func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, prevIdemKeys []string, i
 			return nil, err
 		}
 	}
-	if bits&auxBitPrevIdemKeys != 0 {
-		buf = appendUint16(buf, uint16(len(prevIdemKeys)))
-		for _, k := range prevIdemKeys {
-			if buf, err = appendString16(buf, k); err != nil {
+	if bits&auxBitLocalKeys != 0 {
+		buf = appendUint16(buf, uint16(len(keys.LocalKeys)))
+		for _, k := range keys.LocalKeys {
+			buf = append(buf, k[:]...)
+		}
+	}
+	if bits&auxBitPrevLocalKeys != 0 {
+		buf = appendUint16(buf, uint16(len(keys.PrevLocalKeys)))
+		for _, k := range keys.PrevLocalKeys {
+			buf = append(buf, k[:]...)
+		}
+	}
+	if bits&auxBitGlobalKey != 0 {
+		if buf, err = appendString16(buf, keys.GlobalKey.Namespace); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, keys.GlobalKey.Key); err != nil {
+			return nil, err
+		}
+	}
+	if bits&auxBitPrevGlobalKeys != 0 {
+		buf = appendUint16(buf, uint16(len(keys.PrevGlobalKeys)))
+		for _, gk := range keys.PrevGlobalKeys {
+			if buf, err = appendString16(buf, gk.Namespace); err != nil {
+				return nil, err
+			}
+			if buf, err = appendString16(buf, gk.Key); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if bits&auxBitIdemExpiresAtMS != 0 {
-		buf = appendUint64(buf, uint64(idemExpiresAtMS))
+		buf = appendUint64(buf, uint64(keys.IdemExpiresAtMS))
 	}
 	return buf, nil
 }
 
-// extractMetaAuxIdem extracts Config.Idempotency, any preserved PrevIdemKeys,
-// and the run's persisted IdemExpiresAtMS (0 if absent) without unmarshaling
-// JSON fields (Context, Semaphores, CustomConcurrencyKeys).
-func extractMetaAuxIdem(buf []byte) (string, []string, int64, error) {
+// extractMetaAuxKeys extracts opaque local/global TTL keys and expiry from
+// MetaAux without unmarshaling JSON fields (Context, Semaphores,
+// CustomConcurrencyKeys).
+func extractMetaAuxKeys(buf []byte) (metaAuxKeys, error) {
 	if len(buf) == 0 {
-		return "", nil, 0, nil
+		return metaAuxKeys{}, nil
 	}
 	if len(buf) < 4 {
-		return "", nil, 0, ErrCorruptFrame
+		return metaAuxKeys{}, ErrCorruptFrame
 	}
 	le := binary.LittleEndian
 	off := 0
@@ -1462,117 +1515,193 @@ func extractMetaAuxIdem(buf []byte) (string, []string, int64, error) {
 	idemLen := int(le.Uint16(buf[off : off+2]))
 	off += 2
 	if idemLen > len(buf)-off {
-		return "", nil, 0, ErrCorruptFrame
+		return metaAuxKeys{}, ErrCorruptFrame
 	}
-	idem := string(buf[off : off+idemLen])
 	off += idemLen
 
-	if bits&(auxBitPrevIdemKeys|auxBitIdemExpiresAtMS) == 0 {
-		return idem, nil, 0, nil
+	const keyBitsMask = auxBitPrevIdemKeys | auxBitIdemExpiresAtMS | auxBitLocalKeys | auxBitPrevLocalKeys | auxBitGlobalKey | auxBitPrevGlobalKeys
+	if bits&keyBitsMask == 0 {
+		return metaAuxKeys{}, nil
 	}
 
 	// Skip intervening optional fields by length without decoding JSON.
 	if bits&auxBitSpanID != 0 {
 		if len(buf)-off < 2 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		n := int(le.Uint16(buf[off : off+2]))
 		off += 2
 		if n > len(buf)-off {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		off += n
 	}
 	if bits&auxBitBatchID != 0 {
 		if len(buf)-off < 16 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		off += 16
 	}
 	if bits&auxBitEventIDs != 0 {
 		if len(buf)-off < 4 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		n := uint64(le.Uint32(buf[off : off+4]))
 		off += 4
 		if n*16 > uint64(len(buf)-off) {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		off += int(n * 16)
 	}
 	if bits&auxBitReplayID != 0 {
 		if len(buf)-off < 16 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		off += 16
 	}
 	if bits&auxBitOriginalRunID != 0 {
 		if len(buf)-off < 16 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		off += 16
 	}
 	if bits&auxBitPriority != 0 {
 		if len(buf)-off < 8 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		off += 8
 	}
 	for _, bit := range [3]uint16{auxBitConcurrency, auxBitContext, auxBitSemaphores} {
 		if bits&bit != 0 {
 			if len(buf)-off < 4 {
-				return "", nil, 0, ErrCorruptFrame
+				return metaAuxKeys{}, ErrCorruptFrame
 			}
 			n := uint64(le.Uint32(buf[off : off+4]))
 			off += 4
 			if n > uint64(len(buf)-off) {
-				return "", nil, 0, ErrCorruptFrame
+				return metaAuxKeys{}, ErrCorruptFrame
 			}
 			off += int(n)
 		}
 	}
 
-	var prevKeys []string
 	if bits&auxBitPrevIdemKeys != 0 {
 		if len(buf)-off < 2 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		cnt := int(le.Uint16(buf[off : off+2]))
 		off += 2
 		if uint64(cnt)*2 > uint64(len(buf)-off) {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
-		prevKeys = make([]string, cnt)
 		for i := 0; i < cnt; i++ {
 			if len(buf)-off < 2 {
-				return "", nil, 0, ErrCorruptFrame
+				return metaAuxKeys{}, ErrCorruptFrame
 			}
 			kl := int(le.Uint16(buf[off : off+2]))
 			off += 2
 			if kl > len(buf)-off {
-				return "", nil, 0, ErrCorruptFrame
+				return metaAuxKeys{}, ErrCorruptFrame
 			}
-			prevKeys[i] = string(buf[off : off+kl])
 			off += kl
 		}
 	}
 
-	var idemExpiresAtMS int64
+	var out metaAuxKeys
+	if bits&auxBitLocalKeys != 0 {
+		if len(buf)-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*16 > uint64(len(buf)-off) {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.LocalKeys = make([]statestore.Key128, cnt)
+		for i := 0; i < cnt; i++ {
+			copy(out.LocalKeys[i][:], buf[off:off+16])
+			off += 16
+		}
+	}
+	if bits&auxBitPrevLocalKeys != 0 {
+		if len(buf)-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*16 > uint64(len(buf)-off) {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.PrevLocalKeys = make([]statestore.Key128, cnt)
+		for i := 0; i < cnt; i++ {
+			copy(out.PrevLocalKeys[i][:], buf[off:off+16])
+			off += 16
+		}
+	}
+	if bits&auxBitGlobalKey != 0 {
+		if len(buf)-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		nsLen := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if nsLen > len(buf)-off {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		ns := string(buf[off : off+nsLen])
+		off += nsLen
+		if len(buf)-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		kLen := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if kLen > len(buf)-off {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		k := string(buf[off : off+kLen])
+		off += kLen
+		out.GlobalKey = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
+	}
+	if bits&auxBitPrevGlobalKeys != 0 {
+		if len(buf)-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*4 > uint64(len(buf)-off) {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.PrevGlobalKeys = make([]statestore.GlobalKeyRef, cnt)
+		for i := 0; i < cnt; i++ {
+			if len(buf)-off < 2 {
+				return metaAuxKeys{}, ErrCorruptFrame
+			}
+			nsLen := int(le.Uint16(buf[off : off+2]))
+			off += 2
+			if nsLen > len(buf)-off {
+				return metaAuxKeys{}, ErrCorruptFrame
+			}
+			ns := string(buf[off : off+nsLen])
+			off += nsLen
+			if len(buf)-off < 2 {
+				return metaAuxKeys{}, ErrCorruptFrame
+			}
+			kLen := int(le.Uint16(buf[off : off+2]))
+			off += 2
+			if kLen > len(buf)-off {
+				return metaAuxKeys{}, ErrCorruptFrame
+			}
+			k := string(buf[off : off+kLen])
+			off += kLen
+			out.PrevGlobalKeys[i] = statestore.GlobalKeyRef{Namespace: ns, Key: k}
+		}
+	}
 	if bits&auxBitIdemExpiresAtMS != 0 {
 		if len(buf)-off < 8 {
-			return "", nil, 0, ErrCorruptFrame
+			return metaAuxKeys{}, ErrCorruptFrame
 		}
-		idemExpiresAtMS = int64(le.Uint64(buf[off : off+8]))
+		out.IdemExpiresAtMS = int64(le.Uint64(buf[off : off+8]))
 	}
-	return idem, prevKeys, idemExpiresAtMS, nil
-}
-
-// extractIdemAndPrevKeysFromMetaAux extracts Config.Idempotency and any
-// preserved PrevIdemKeys without unmarshaling JSON fields (Context, Semaphores,
-// CustomConcurrencyKeys).
-func extractIdemAndPrevKeysFromMetaAux(buf []byte) (string, []string, error) {
-	idem, prevKeys, _, err := extractMetaAuxIdem(buf)
-	return idem, prevKeys, err
+	return out, nil
 }
 
 func decodeMetaAux(buf []byte, cfg *statev2.Config) error {
@@ -1725,6 +1854,64 @@ func decodeMetaAux(buf []byte, cfg *statev2.Config) error {
 				return ErrCorruptFrame
 			}
 			off += kl
+		}
+	}
+	if bits&auxBitLocalKeys != 0 {
+		if len(buf)-off < 2 {
+			return ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*16 > uint64(len(buf)-off) {
+			return ErrCorruptFrame
+		}
+		off += cnt * 16
+	}
+	if bits&auxBitPrevLocalKeys != 0 {
+		if len(buf)-off < 2 {
+			return ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*16 > uint64(len(buf)-off) {
+			return ErrCorruptFrame
+		}
+		off += cnt * 16
+	}
+	if bits&auxBitGlobalKey != 0 {
+		for range 2 {
+			if len(buf)-off < 2 {
+				return ErrCorruptFrame
+			}
+			n := int(le.Uint16(buf[off : off+2]))
+			off += 2
+			if n > len(buf)-off {
+				return ErrCorruptFrame
+			}
+			off += n
+		}
+	}
+	if bits&auxBitPrevGlobalKeys != 0 {
+		if len(buf)-off < 2 {
+			return ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*4 > uint64(len(buf)-off) {
+			return ErrCorruptFrame
+		}
+		for i := 0; i < cnt; i++ {
+			for range 2 {
+				if len(buf)-off < 2 {
+					return ErrCorruptFrame
+				}
+				n := int(le.Uint16(buf[off : off+2]))
+				off += 2
+				if n > len(buf)-off {
+					return ErrCorruptFrame
+				}
+				off += n
+			}
 		}
 	}
 	if bits&auxBitIdemExpiresAtMS != 0 {

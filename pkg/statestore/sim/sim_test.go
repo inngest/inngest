@@ -2,7 +2,6 @@ package sim
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,8 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 )
 
 func TestSimClockDeterminismSkewDriftAndPause(t *testing.T) {
@@ -366,36 +363,6 @@ func TestPoisonFillAndCheck(t *testing.T) {
 	}
 }
 
-func TestOracleConformance(t *testing.T) {
-	RunConformance(t, func(_ *testing.T, clock *SimClock, rng *Rand, pd PauseDeleteRecorder) statev2.RunService {
-		return NewOracle(clock, rng, WithPauseDeleter(pd))
-	})
-}
-
-func TestDifferentialFuzzDeterministic(t *testing.T) {
-	// Verify Oracle against an independent Oracle across multiple seeds, and
-	// prove that running the same seed twice yields bit-for-bit identical traces.
-	for _, seed := range []uint64{1, 42, 1337, 987654321} {
-		h1 := RunDifferentialFuzz(t, FuzzConfig{
-			Seed:    seed,
-			Ops:     400,
-			MaxRuns: 12,
-		}, func(_ *testing.T, clock *SimClock, rng *Rand, pd PauseDeleteRecorder) statev2.RunService {
-			return NewOracle(clock, rng, WithPauseDeleter(pd))
-		})
-		h2 := RunDifferentialFuzz(t, FuzzConfig{
-			Seed:    seed,
-			Ops:     400,
-			MaxRuns: 12,
-		}, func(_ *testing.T, clock *SimClock, rng *Rand, pd PauseDeleteRecorder) statev2.RunService {
-			return NewOracle(clock, rng, WithPauseDeleter(pd))
-		})
-		if h1 != h2 {
-			t.Fatalf("seed=%d non-deterministic transcript hash: %s vs %s", seed, h1, h2)
-		}
-	}
-}
-
 func TestSimWorldSeedReproducibility(t *testing.T) {
 	runWorld := func(seed uint64) string {
 		w := NewSimWorld(seed, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
@@ -439,19 +406,26 @@ func TestSimWorldSeedReproducibility(t *testing.T) {
 	}
 }
 
-func TestOracleVerifyConservation(t *testing.T) {
-	o := NewOracle(NewSimClock(time.Time{}), NewRand(7))
-	ctx := context.Background()
-	id := makeRunID(NewRand(7), NewSimClock(time.Time{}))
-	if _, err := o.Create(ctx, basicCreateState(id, NewSimClock(time.Time{}))); err != nil {
-		t.Fatalf("Create: %v", err)
+type stubConservationReporter ResourceStats
+
+func (s stubConservationReporter) ResourceStats() ResourceStats { return ResourceStats(s) }
+
+func TestVerifyConservation(t *testing.T) {
+	if err := VerifyConservation(stubConservationReporter{}); err != nil {
+		t.Fatalf("VerifyConservation(empty) = %v, want nil", err)
 	}
-	if o.ResourceStats().LiveRuns != 1 {
-		t.Fatalf("LiveRuns = %d, want 1", o.ResourceStats().LiveRuns)
+	if err := VerifyConservation(stubConservationReporter{LiveRuns: 1, AllocatedHotChunks: 2}); err != nil {
+		t.Fatalf("VerifyConservation(live) = %v, want nil", err)
 	}
-	_ = o.Delete(ctx, id)
-	if err := VerifyConservation(o); err != nil {
-		t.Fatalf("VerifyConservation: %v", err)
+	for _, tc := range []ResourceStats{
+		{AllocatedHotChunks: 1},
+		{AllocatedColdBlocks: 1},
+		{AllocatedJumboBlocks: 1},
+		{PinnedWALSegments: 1},
+	} {
+		if err := VerifyConservation(stubConservationReporter(tc)); err == nil {
+			t.Fatalf("VerifyConservation(%+v) = nil, want leak error", tc)
+		}
 	}
 }
 

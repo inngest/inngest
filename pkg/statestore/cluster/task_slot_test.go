@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -147,7 +148,7 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 					},
 				},
 			},
-		})
+		}, statestore.RecordKeys{})
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
@@ -404,7 +405,7 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 					},
 				},
 			},
-		})
+		}, statestore.RecordKeys{})
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())

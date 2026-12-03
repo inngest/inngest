@@ -83,7 +83,7 @@ func (m *markerTestEngine) open(t *testing.T, startFenced bool) *Engine {
 func (m *markerTestEngine) fillCommittedWAL(t *testing.T, ctx context.Context, seed uint64) {
 	t.Helper()
 	filler := makeFenceTestRunID(seed)
-	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(filler, "marker-filler")); err != nil {
+	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(filler, "marker-filler")); err != nil {
 		t.Fatalf("Create filler: %v", err)
 	}
 	for ver := 3; ver < 40; ver++ {
@@ -142,7 +142,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		ctx := context.Background()
 		m := newMarkerTestEngine(t, 9100)
 		id := makeFenceTestRunID(9101)
-		if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "marker-delete")); err != nil {
+		if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "marker-delete")); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
 		createLSN := m.eng.CommittedLSN()
@@ -174,7 +174,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		m := newMarkerTestEngine(t, 9110)
 		id := makeFenceTestRunID(9111)
 		cs := makeFenceTestCreateState(id, "marker-migrate")
-		if _, err := m.eng.Create(ctx, cs); err != nil {
+		if _, err := testCreate(ctx, m.eng, cs); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
 		createLSN := m.eng.CommittedLSN()
@@ -182,7 +182,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		term, committed, _, hash := m.eng.WALState()
 
 		m.commit.Store(false)
-		requireOutcomeUnknown(t, "Migrate", m.eng.Migrate(ctx, statev2.MigrateState{
+		requireOutcomeUnknown(t, "Migrate", testMigrate(ctx, m.eng, statev2.MigrateState{
 			Metadata: cs.Metadata,
 			Events:   []json.RawMessage{json.RawMessage(`{"name":"test/migrated","data":{}}`)},
 		}))
@@ -210,7 +210,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		m := newMarkerTestEngine(t, 9125)
 		id := makeFenceTestRunID(9126)
 		md := statev2.Metadata{ID: id}
-		claim, err := m.eng.ClaimFinalization(ctx, md)
+		claim, err := testClaim(ctx, m.eng, md)
 		if err != nil || !claim.Claimed() {
 			t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 		}
@@ -239,7 +239,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		}
 
 		m.rollBackTo(t, term, committed, hash)
-		other, err := m.eng.ClaimFinalization(ctx, md)
+		other, err := testClaim(ctx, m.eng, md)
 		if err != nil {
 			t.Fatalf("ClaimFinalization after rollback: %v", err)
 		}
@@ -256,7 +256,7 @@ func TestReplayedUncommittedTailBlocksReads(t *testing.T) {
 	ctx := context.Background()
 	m := newMarkerTestEngine(t, 9130)
 	id := makeFenceTestRunID(9131)
-	if _, err := m.eng.Create(ctx, makeFenceTestCreateState(id, "marker-replay")); err != nil {
+	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "marker-replay")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	createLSN := m.eng.CommittedLSN()
@@ -308,7 +308,7 @@ func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 		{
 			name: "migrate",
 			op: func(ctx context.Context, eng *Engine, cs statev2.CreateState) error {
-				return eng.Migrate(ctx, statev2.MigrateState{
+				return testMigrate(ctx, eng, statev2.MigrateState{
 					Metadata: cs.Metadata,
 					Events:   cs.Events,
 				})
@@ -322,11 +322,11 @@ func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 			m := newMarkerTestEngine(t, seed)
 			id := makeFenceTestRunID(seed + 1)
 			cs := makeFenceTestCreateState(id, "marker-cold-"+tc.name)
-			if _, err := m.eng.Create(ctx, cs); err != nil {
+			if _, err := testCreate(ctx, m.eng, cs); err != nil {
 				t.Fatalf("Create: %v", err)
 			}
 			big, _ := json.Marshal(strings.Repeat("x", 300<<10))
-			if _, err := m.eng.SaveStep(ctx, id, "big", big); err != nil {
+			if _, err := m.eng.SaveStep(ctx, id, "big", big, 0); err != nil {
 				t.Fatalf("SaveStep: %v", err)
 			}
 			if err := m.eng.FlushRun(id.RunID); err != nil {
