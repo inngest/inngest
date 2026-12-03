@@ -86,6 +86,11 @@ func TestStringDurationUnmarshalJSONNumber(t *testing.T) {
 			expected: Duration(time.Second),
 		},
 		{
+			name:     "above 2^53 preserves exact int64 precision",
+			input:    `9007199254740993`,
+			expected: Duration(9007199254740993),
+		},
+		{
 			name:     "float nanoseconds",
 			input:    `1.5e9`,
 			expected: Duration(1500 * time.Millisecond),
@@ -117,6 +122,15 @@ func TestStringDurationUnmarshalJSONErrors(t *testing.T) {
 
 	err := json.Unmarshal([]byte(`"invalid"`), &sd)
 	require.Error(t, err)
+
+	for _, outOfRange := range []string{
+		`9223372036854775808`,
+		`-9223372036854775809`,
+		`1e20`,
+	} {
+		err = json.Unmarshal([]byte(outOfRange), &sd)
+		require.Error(t, err, "expected error for out-of-range duration %s", outOfRange)
+	}
 
 	sd = 123
 	err = json.Unmarshal([]byte(`""`), &sd)
