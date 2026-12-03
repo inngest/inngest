@@ -633,6 +633,73 @@ func TestListenerOnStepRunFailedCreatesStepSpan(t *testing.T) {
 	}
 }
 
+func TestListenerOnStepGatewayRequestFinishedCreatesStepSpan(t *testing.T) {
+	tests := []struct {
+		name       string
+		userErr    *statev1.UserError
+		status     enums.StepStatus
+		attempt    int
+		wantSpanID func(md sv2.Metadata, stepID string) string
+	}{
+		{
+			name:    "retryable error",
+			userErr: &statev1.UserError{Name: "GatewayError", Message: "boom"},
+			status:  enums.StepStatusErrored,
+			attempt: 2,
+			wantSpanID: func(md sv2.Metadata, stepID string) string {
+				return tracing.RetryStepSpanRefFromMetadataAndStepID(&md, stepID, 2).DynamicSpanID
+			},
+		},
+		{
+			name:    "final failure",
+			userErr: &statev1.UserError{Name: "GatewayError", Message: "boom"},
+			status:  enums.StepStatusFailed,
+			attempt: 3,
+			wantSpanID: func(md sv2.Metadata, stepID string) string {
+				return tracing.FinalizedStepSpanRefFromMetadataAndStepID(&md, stepID).DynamicSpanID
+			},
+		},
+		{
+			name:    "success",
+			userErr: nil,
+			status:  enums.StepStatusCompleted,
+			attempt: 0,
+			wantSpanID: func(md sv2.Metadata, stepID string) string {
+				return tracing.FinalizedStepSpanRefFromMetadataAndStepID(&md, stepID).DynamicSpanID
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+
+			md := testMetadata(t)
+			gen := statev1.GeneratorOpcode{ID: "gw-step-1", Name: "my-gw-step", Op: enums.OpcodeGateway}
+
+			l.OnStepGatewayRequestFinished(context.Background(), md, queue.Item{}, inngest.Edge{}, gen, nil, tt.userErr, tt.status, tt.attempt, time.Now())
+
+			require.Eventually(t, func() bool {
+				var count int
+				row := db.QueryRowContext(context.Background(), "SELECT count(*) FROM inngest.run_trace_spans WHERE name = ?;", tracingv3.SpanNameStep)
+				_ = row.Scan(&count)
+				return count == 1
+			}, 2*time.Second, 20*time.Millisecond, "executor.step span should land after a batch flush")
+
+			rows := selectRows(t, db, "SELECT span_id, attributes FROM inngest.run_trace_spans WHERE name = ?;", tracingv3.SpanNameStep)
+			require.Len(t, rows, 1)
+
+			attrs, ok := rows[0]["attributes"].(map[string]any)
+			require.True(t, ok, "attributes column should decode to a map, got %T", rows[0]["attributes"])
+			require.Equal(t, tt.status.String(), attrs[meta.Attrs.DynamicStatus.Key()])
+			require.EqualValues(t, tt.attempt, attrs[meta.Attrs.StepAttempt.Key()])
+			require.Equal(t, tt.wantSpanID(md, gen.ID), rows[0]["span_id"])
+		})
+	}
+}
+
 // TestListenerSetsSignalAttrsOnPauseStartedSpan mirrors the WaitForEvent
 // test above for OnWaitForSignal's step.signal.name attribute.
 func TestListenerSetsSignalAttrsOnPauseStartedSpan(t *testing.T) {
@@ -1099,16 +1166,18 @@ func TestListenerOnMetadataEntryWritesRow(t *testing.T) {
 	parent := tracing.RunSpanRefFromMetadata(&md)
 
 	entry := execution.MetadataEntry{
-		AccountID:  accountID,
-		EnvID:      envID,
-		AppID:      appID,
-		FunctionID: functionID,
-		RunID:      runID,
-		Parent:     parent,
-		Kind:       metadata.Kind("test.kind"),
-		Scope:      enums.MetadataScopeRun,
-		Values:     metadata.Values{"foo": json.RawMessage(`"bar"`)},
-		CreatedAt:  time.Now(),
+		AccountID:    accountID,
+		EnvID:        envID,
+		AppID:        appID,
+		AppName:      "test-app",
+		FunctionID:   functionID,
+		FunctionSlug: "test-app-fn",
+		RunID:        runID,
+		Parent:       parent,
+		Kind:         metadata.Kind("test.kind"),
+		Scope:        enums.MetadataScopeRun,
+		Values:       metadata.Values{"foo": json.RawMessage(`"bar"`)},
+		CreatedAt:    time.Now(),
 	}
 	l.OnMetadataEntry(context.Background(), entry)
 
@@ -1119,8 +1188,12 @@ func TestListenerOnMetadataEntryWritesRow(t *testing.T) {
 		return count == 1
 	}, 2*time.Second, 20*time.Millisecond, "metadata row should land after a batch flush")
 
-	rows := selectRows(t, db, "SELECT run_id, span_id, kind, scope, is_user, values, step_id, step_index, step_attempt FROM inngest.run_metadata;")
+	rows := selectRows(t, db, "SELECT app_id, app_name, function_id, function_slug, run_id, span_id, kind, scope, is_user, values, step_id, step_index, step_attempt, step_type FROM inngest.run_metadata;")
 	require.Len(t, rows, 1)
+	require.Equal(t, appID.String(), rows[0]["app_id"])
+	require.Equal(t, "test-app", rows[0]["app_name"])
+	require.Equal(t, functionID.String(), rows[0]["function_id"])
+	require.Equal(t, "test-app-fn", rows[0]["function_slug"])
 	require.Equal(t, runID.String(), rows[0]["run_id"])
 	require.Equal(t, tracing.SpanContextFromMetadata(parent).SpanID().String(), rows[0]["span_id"])
 	require.Equal(t, "test.kind", rows[0]["kind"])
@@ -1129,6 +1202,7 @@ func TestListenerOnMetadataEntryWritesRow(t *testing.T) {
 	require.Nil(t, rows[0]["step_id"], "run-scoped metadata should have no step_id")
 	require.Nil(t, rows[0]["step_index"])
 	require.Nil(t, rows[0]["step_attempt"])
+	require.Nil(t, rows[0]["step_type"])
 
 	values, ok := rows[0]["values"].(map[string]any)
 	require.True(t, ok, "values column should decode to a map, got %T", rows[0]["values"])
@@ -1156,19 +1230,22 @@ func TestListenerOnMetadataEntryWritesStepLevelRow(t *testing.T) {
 	stepIndex := 2
 	stepAttempt := 1
 	entry := execution.MetadataEntry{
-		AccountID:   accountID,
-		EnvID:       envID,
-		AppID:       appID,
-		FunctionID:  functionID,
-		RunID:       runID,
-		Parent:      parent,
-		Kind:        metadata.Kind("test.kind"),
-		Scope:       enums.MetadataScopeStep,
-		Values:      metadata.Values{"foo": json.RawMessage(`"bar"`)},
-		CreatedAt:   time.Now(),
-		StepID:      "step-hash-1",
-		StepIndex:   &stepIndex,
-		StepAttempt: &stepAttempt,
+		AccountID:    accountID,
+		EnvID:        envID,
+		AppID:        appID,
+		AppName:      "test-app",
+		FunctionID:   functionID,
+		FunctionSlug: "test-app-fn",
+		RunID:        runID,
+		Parent:       parent,
+		Kind:         metadata.Kind("test.kind"),
+		Scope:        enums.MetadataScopeStep,
+		Values:       metadata.Values{"foo": json.RawMessage(`"bar"`)},
+		CreatedAt:    time.Now(),
+		StepID:       "step-hash-1",
+		StepIndex:    &stepIndex,
+		StepAttempt:  &stepAttempt,
+		StepType:     enums.StepTypeGroupExperiment.String(),
 	}
 	l.OnMetadataEntry(context.Background(), entry)
 
@@ -1179,12 +1256,17 @@ func TestListenerOnMetadataEntryWritesStepLevelRow(t *testing.T) {
 		return count == 1
 	}, 2*time.Second, 20*time.Millisecond, "metadata row should land after a batch flush")
 
-	rows := selectRows(t, db, "SELECT scope, step_id, step_index, step_attempt FROM inngest.run_metadata;")
+	rows := selectRows(t, db, "SELECT app_id, app_name, function_id, function_slug, scope, step_id, step_index, step_attempt, step_type FROM inngest.run_metadata;")
 	require.Len(t, rows, 1)
+	require.Equal(t, appID.String(), rows[0]["app_id"])
+	require.Equal(t, "test-app", rows[0]["app_name"])
+	require.Equal(t, functionID.String(), rows[0]["function_id"])
+	require.Equal(t, "test-app-fn", rows[0]["function_slug"])
 	require.Equal(t, enums.MetadataScopeStep.String(), rows[0]["scope"])
 	require.Equal(t, "step-hash-1", rows[0]["step_id"])
 	require.EqualValues(t, 2, rows[0]["step_index"])
 	require.EqualValues(t, 1, rows[0]["step_attempt"])
+	require.Equal(t, enums.StepTypeGroupExperiment.String(), rows[0]["step_type"])
 }
 
 // deferScheduleEventJSON builds the raw JSON of an inngest/deferred.schedule
