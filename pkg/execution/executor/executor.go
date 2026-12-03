@@ -5182,9 +5182,10 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 			for _, e := range e.lifecycles {
 				go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
 			}
+			attempt := runCtx.AttemptCount()
 			syncNow := e.now()
 			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, syncNow)
+				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, enums.StepStatusErrored, attempt, syncNow)
 			})
 
 			// This will retry, as it hits the queue directly.
@@ -5245,9 +5246,14 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 		// step statuses when a step finishes.
 		go l.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr)
 	}
+	status := enums.StepStatusCompleted
+	if gatewayErr != nil {
+		status = enums.StepStatusFailed
+	}
+	attempt := runCtx.AttemptCount()
 	syncNow := e.now()
 	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, syncNow)
+		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, status, attempt, syncNow)
 	})
 
 	groupID := uuid.New().String()
@@ -5351,9 +5357,10 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 				// step statuses when a step finishes.
 				go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
 			}
+			attempt := runCtx.AttemptCount()
 			syncNow := e.now()
 			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, syncNow)
+				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, enums.StepStatusErrored, attempt, syncNow)
 			})
 
 			// This will retry, as it hits the queue directly.
@@ -5422,9 +5429,14 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 		// step statuses when a step finishes.
 		go l.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr)
 	}
+	status := enums.StepStatusCompleted
+	if gatewayErr != nil {
+		status = enums.StepStatusFailed
+	}
+	attempt := runCtx.AttemptCount()
 	syncNow := e.now()
 	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
-		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, syncNow)
+		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, status, attempt, syncNow)
 	})
 
 	// XXX: If auto-call is supported and a tool is provided, auto-call invokes
