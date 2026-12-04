@@ -154,13 +154,13 @@ func nodeCommand() *cli.Command {
 				Name:    "shards",
 				Value:   16,
 				Sources: env("SHARDS"),
-				Usage:   "Number of run-state shards to initialize on cluster bootstrap. 0 disables auto-init.",
+				Usage:   "Number of run-state shards to initialize on cluster bootstrap (defaults to 0 when --shard-kinds excludes run).",
 			},
 			&cli.IntFlag{
 				Name:    "idem-shards",
 				Value:   4,
 				Sources: env("IDEM_SHARDS"),
-				Usage:   "Number of idempotency shards to initialize on cluster bootstrap.",
+				Usage:   "Number of idempotency shards to initialize on cluster bootstrap (defaults to 0 when --shard-kinds excludes idem).",
 			},
 			&cli.IntFlag{
 				Name:    "kv-shards",
@@ -299,6 +299,18 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		return clusterfx.Config{}, err
 	}
 
+	// When --shard-kinds restricts a node away from run or idem shards, do not
+	// apply the built-in non-zero defaults for those kinds unless explicitly
+	// set via flag or environment variable.
+	shardCount := cmd.Int("shards")
+	if !cmd.IsSet("shards") && !shardKinds.Accepts(cluster.ShardKindRun) {
+		shardCount = 0
+	}
+	idemShardCount := cmd.Int("idem-shards")
+	if !cmd.IsSet("idem-shards") && !shardKinds.Accepts(cluster.ShardKindIdem) {
+		idemShardCount = 0
+	}
+
 	cfg := clusterfx.Config{
 		NodeID:            nodeID,
 		AZ:                cmd.String("az"),
@@ -317,8 +329,8 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		DiscoveryTimeout:  cmd.Duration("discovery-timeout"),
 		Peers:             peers,
 		NoBootstrap:       cmd.Bool("no-bootstrap"),
-		ShardCount:        cmd.Int("shards"),
-		IdemShardCount:    cmd.Int("idem-shards"),
+		ShardCount:        shardCount,
+		IdemShardCount:    idemShardCount,
 		KVShardCount:      cmd.Int("kv-shards"),
 		KVCacheBytes:      cmd.Int64("kv-cache-bytes"),
 		KVMemTableBytes:   cmd.Int("kv-memtable-bytes"),

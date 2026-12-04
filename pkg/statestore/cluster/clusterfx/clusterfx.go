@@ -125,7 +125,8 @@ type Config struct {
 	NoBootstrap bool
 
 	// ShardCount is the number of run shards to initialize on cluster
-	// bootstrap. Zero disables automatic table initialization.
+	// bootstrap. When ShardCount, IdemShardCount, and KVShardCount are all
+	// zero, automatic table initialization is disabled.
 	ShardCount int
 	// IdemShardCount is the number of idempotency shards to initialize on
 	// cluster bootstrap.
@@ -144,13 +145,13 @@ type Config struct {
 	// Pebble (intended for tests and deterministic simulation).
 	KVUseMemEngine bool
 	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
-	// When ShardCount > 0 and ReplicationFactor == 0, it defaults to
-	// cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for single-node
-	// clusters.
+	// When any initial shard count is > 0 and ReplicationFactor == 0, it
+	// defaults to cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for
+	// single-node clusters.
 	ReplicationFactor int
 	// BootstrapExpect is the number of live registered nodes the Raft leader
-	// waits for before proposing CmdInit. When zero and ShardCount > 0, it
-	// defaults to max(1, len(Peers)).
+	// waits for before proposing CmdInit. When zero and any initial shard
+	// count is > 0, it defaults to max(1, len(Peers)).
 	BootstrapExpect int
 
 	// KeyTTL is the retention TTL for idempotency keys and tombstones across
@@ -244,7 +245,7 @@ func (c Config) Validate() error {
 	if c.BootstrapExpect < 0 {
 		return fmt.Errorf("clusterfx: BootstrapExpect must be >= 0, got %d", c.BootstrapExpect)
 	}
-	if c.ShardCount > 0 {
+	if c.hasBootstrapShards() && ((c.RaftAddr != "" && !c.NoBootstrap) || c.BootstrapExpect > 0) {
 		expect := c.effectiveBootstrapExpect()
 		rf := c.effectiveRF()
 		if expect < rf {
@@ -332,6 +333,10 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c Config) hasBootstrapShards() bool {
+	return c.ShardCount > 0 || c.IdemShardCount > 0 || c.KVShardCount > 0
 }
 
 func (c Config) effectiveBootstrapExpect() int {
@@ -745,7 +750,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if s.ctrl != nil {
 		s.ctrl.Start(s.runCtx)
 	}
-	if s.raftCoord != nil && cfg.ShardCount > 0 && !cfg.NoBootstrap {
+	if s.raftCoord != nil && cfg.hasBootstrapShards() && !cfg.NoBootstrap {
 		s.bgWG.Add(1)
 		go func() {
 			defer s.bgWG.Done()
@@ -806,7 +811,7 @@ func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
 
 // bootstrapLoop watches the routing table and, when this node is the active
 // Raft leader and enough nodes have registered, proposes CmdInit to create the
-// initial run and idempotency shards.
+// initial run, idempotency, and KV shards.
 func (s *Store) bootstrapLoop(ctx context.Context) {
 	expect := s.cfg.effectiveBootstrapExpect()
 	rf := s.cfg.effectiveRF()
@@ -829,7 +834,7 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 			if tbl != nil && len(tbl.Shards) > 0 {
 				return
 			}
-			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodes(tbl, rf, s.cfg.IdemShardCount, s.cfg.KVShardCount) {
+			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodesForCounts(tbl, rf, s.cfg.ShardCount, s.cfg.IdemShardCount, s.cfg.KVShardCount) {
 				cmd := cluster.Command{
 					Type:          cluster.CmdInit,
 					RF:            rf,
@@ -874,9 +879,18 @@ func countEligibleNodes(tbl *cluster.Table) int {
 }
 
 // initHasNodes reports whether each shard kind that CmdInit creates has rf
-// eligible nodes that accept it.  the table refuses CmdInit when it does not,
-// and each refused CmdInit is one more entry in the Raft log.
+// eligible nodes that accept it when run shards are included.
 func initHasNodes(tbl *cluster.Table, rf, idemShards, kvShards int) bool {
+	return initHasNodesForCounts(tbl, rf, 1, idemShards, kvShards)
+}
+
+// initHasNodesForCounts reports whether each shard kind that CmdInit creates
+// has rf eligible nodes that accept it. The table refuses CmdInit when it does
+// not, and each refused CmdInit is one more entry in the Raft log.
+func initHasNodesForCounts(tbl *cluster.Table, rf, runShards, idemShards, kvShards int) bool {
+	if runShards <= 0 && idemShards <= 0 && kvShards <= 0 {
+		return false
+	}
 	var run, idem, kv int
 	for _, n := range tbl.LiveNodes() {
 		if n.Degraded || n.Drain {
@@ -892,7 +906,9 @@ func initHasNodes(tbl *cluster.Table, rf, idemShards, kvShards int) bool {
 			kv++
 		}
 	}
-	return run >= rf && (idemShards == 0 || idem >= rf) && (kvShards == 0 || kv >= rf)
+	return (runShards <= 0 || run >= rf) &&
+		(idemShards <= 0 || idem >= rf) &&
+		(kvShards <= 0 || kv >= rf)
 }
 
 func (s *Store) runLoop(ctx context.Context) error {

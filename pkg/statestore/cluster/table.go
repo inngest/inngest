@@ -715,14 +715,17 @@ func (t *Table) applyInit(cmd Command) error {
 	if rf < 1 || rf > 3 {
 		return fmt.Errorf("%w: RF must be between 1 and 3, got %d", ErrInvalidCommand, rf)
 	}
-	if cmd.NumRunShards < 1 {
-		return fmt.Errorf("%w: NumRunShards must be >= 1, got %d", ErrInvalidCommand, cmd.NumRunShards)
+	if cmd.NumRunShards < 0 {
+		return fmt.Errorf("%w: NumRunShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumRunShards)
 	}
 	if cmd.NumIdemShards < 0 {
 		return fmt.Errorf("%w: NumIdemShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumIdemShards)
 	}
 	if cmd.NumKVShards < 0 {
 		return fmt.Errorf("%w: NumKVShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumKVShards)
+	}
+	if cmd.NumRunShards+cmd.NumIdemShards+cmd.NumKVShards < 1 {
+		return fmt.Errorf("%w: init must create at least one shard", ErrInvalidCommand)
 	}
 	if cmd.LeaseTTLMS < 0 {
 		return fmt.Errorf("%w: LeaseTTLMS must be >= 0, got %d", ErrInvalidCommand, cmd.LeaseTTLMS)
@@ -757,7 +760,7 @@ func (t *Table) applyInit(cmd Command) error {
 		return fmt.Errorf("%w: need at least %d eligible nodes for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(eligible))
 	}
 	runNodes := nodesAccepting(eligible, ShardKindRun)
-	if len(runNodes) < rf {
+	if cmd.NumRunShards > 0 && len(runNodes) < rf {
 		return fmt.Errorf("%w: need at least %d eligible nodes that accept run shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(runNodes))
 	}
 	idemNodes := nodesAccepting(eligible, ShardKindIdem)
@@ -851,12 +854,14 @@ func (t *Table) applyInit(cmd Command) error {
 	}
 	t.KVSlots = NewEvenSlotTable(t.KVShardIDs)
 
-	t.Epochs = []PlacementEpoch{
-		{
-			EpochID: 1,
-			StartMS: cmd.InitialEpochStartMS,
-			Shards:  epochShards,
-		},
+	if len(epochShards) > 0 {
+		t.Epochs = []PlacementEpoch{
+			{
+				EpochID: 1,
+				StartMS: cmd.InitialEpochStartMS,
+				Shards:  epochShards,
+			},
+		}
 	}
 	return nil
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
 )
@@ -200,6 +201,19 @@ func TestConfigValidate(t *testing.T) {
 		cfg.ReplicationFactor = 3
 		cfg.BootstrapExpect = 2
 		require.ErrorContains(t, cfg.Validate(), "BootstrapExpect")
+
+		kvOnly := validBase()
+		kvOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		kvOnly.ShardCount = 0
+		kvOnly.IdemShardCount = 0
+		kvOnly.KVShardCount = 6
+		kvOnly.KVUseMemEngine = true
+		kvOnly.ReplicationFactor = 3
+		kvOnly.BootstrapExpect = 2
+		require.ErrorContains(t, kvOnly.Validate(), "BootstrapExpect")
+
+		kvOnly.BootstrapExpect = 3
+		require.NoError(t, kvOnly.Validate())
 	})
 
 	t.Run("rejects negative shard counts", func(t *testing.T) {
@@ -860,4 +874,180 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 	require.Equal(t, http.StatusOK, rCode)
 	require.Equal(t, statusReady, rSt.Status)
 	require.Equal(t, 9, rSt.TotalShards)
+}
+
+func TestInitHasNodesForCounts(t *testing.T) {
+	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	idemOnly := cluster.NewShardKindSet(cluster.ShardKindIdem)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	table := func(kinds ...cluster.ShardKindSet) *cluster.Table {
+		tbl := cluster.NewTable()
+		for i, k := range kinds {
+			id := string(rune('a' + i))
+			tbl.Nodes[id] = cluster.NodeRow{
+				ID:         id,
+				BootID:     "boot-" + id,
+				ShardKinds: k,
+			}
+		}
+		return tbl
+	}
+
+	require.True(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 6))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly), 3, 0, 0, 6))
+	require.False(t, initHasNodesForCounts(table(runOnly, runOnly, runOnly), 3, 0, 0, 6))
+	require.True(t, initHasNodesForCounts(table(idemOnly, idemOnly), 2, 0, 4, 0))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 0))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 1, 0, 6))
+
+	draining := table(kvOnly, kvOnly, kvOnly)
+	row := draining.Nodes["c"]
+	row.Drain = true
+	draining.Nodes["c"] = row
+	require.False(t, initHasNodesForCounts(draining, 3, 0, 0, 6))
+	require.True(t, initHasNodesForCounts(draining, 2, 0, 0, 6))
+}
+
+func TestThreeNodeKVOnlyClusterAutoBootstrap(t *testing.T) {
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodeIDs := []string{"kv-1", "kv-2", "kv-3"}
+	azs := []string{"az-a", "az-b", "az-c"}
+	rpcAddrs := make([]string, len(nodeIDs))
+	raftAddrs := make([]string, len(nodeIDs))
+	peers := make([]PeerConfig, len(nodeIDs))
+
+	for i, id := range nodeIDs {
+		rpcAddrs[i] = reserveTCPAddr(t)
+		raftAddrs[i] = reserveTCPAddr(t)
+		peers[i] = PeerConfig{
+			ID:       id,
+			RaftAddr: raftAddrs[i],
+			Addr:     rpcAddrs[i],
+			AZ:       azs[i],
+			Voter:    true,
+		}
+	}
+
+	stores := make([]*Store, len(nodeIDs))
+	for i, id := range nodeIDs {
+		cfg := Config{
+			NodeID:            id,
+			AZ:                azs[i],
+			ShardKinds:        kvOnly,
+			BindAddr:          rpcAddrs[i],
+			AdvertiseAddr:     rpcAddrs[i],
+			RaftAddr:          raftAddrs[i],
+			HTTPAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			Peers:             peers,
+			ShardCount:        0,
+			IdemShardCount:    0,
+			KVShardCount:      6,
+			KVUseMemEngine:    true,
+			ReplicationFactor: 3,
+			BootstrapExpect:   3,
+			KeyTTL:            24 * time.Hour,
+			ClaimTTL:          24 * time.Hour,
+			ReportInterval:    50 * time.Millisecond,
+			StepInterval:      100 * time.Millisecond,
+			DrainTimeout:      5 * time.Second,
+			Metrics:           MetricsNone,
+			LoopbackOnly:      true,
+			TuneRaft:          fastTestRaft,
+			Logger:            logger.VoidLogger(),
+		}
+		s, err := New(cfg)
+		require.NoError(t, err)
+		stores[i] = s
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		for _, s := range stores {
+			s.CutDrain()
+			_ = s.Stop(stopCtx)
+		}
+	})
+
+	for _, s := range stores {
+		require.NoError(t, s.Start(ctx))
+	}
+	for _, s := range stores {
+		require.NoError(t, s.WaitReady(ctx), "kv-only node %s did not become ready", s.NodeID())
+	}
+
+	leaderCount := 0
+	for _, s := range stores {
+		rCode, rSt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/ready")
+		require.Equal(t, http.StatusOK, rCode)
+		require.Equal(t, statusReady, rSt.Status)
+		require.Equal(t, 6, rSt.TotalShards)
+		require.Equal(t, 6, rSt.AssignedShards)
+		require.Equal(t, 6, rSt.MountedShards)
+		if rSt.IsLeader {
+			leaderCount++
+		}
+	}
+	require.Equal(t, 1, leaderCount, "expected exactly one Raft leader")
+
+	tbl := stores[0].Coordinator().Table()
+	require.NotNil(t, tbl)
+	require.NoError(t, tbl.ValidateInvariants())
+	require.Empty(t, tbl.RunShardIDs)
+	require.Empty(t, tbl.IdemShardIDs)
+	require.Empty(t, tbl.Epochs)
+	require.Len(t, tbl.KVShardIDs, 6)
+	for _, id := range nodeIDs {
+		row, ok := tbl.Node(id)
+		require.True(t, ok)
+		require.Equal(t, kvOnly, row.ShardKinds)
+	}
+
+	clTr := stores[0].ClientTransport()
+	defer func() { _ = clTr.Close() }()
+	client, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: clTr,
+		Seeds:     rpcAddrs,
+	})
+	require.NoError(t, err)
+	_, err = client.RefreshTable(ctx)
+	require.NoError(t, err)
+
+	// Exercise KVSet and KVGet across keys routing to all 6 KV shards.
+	keysByShard := make(map[uint32]kvstore.Key, len(tbl.KVShardIDs))
+	for i := range 5000 {
+		if len(keysByShard) == len(tbl.KVShardIDs) {
+			break
+		}
+		var tenant [32]byte
+		tenant[0] = byte(i)
+		k, keyErr := kvstore.NewKey(tenant, kvstore.KindValue, "ns", fmt.Sprintf("k_%d", i))
+		require.NoError(t, keyErr)
+		sr, ok := tbl.RouteKVKey(k)
+		require.True(t, ok)
+		if _, exists := keysByShard[sr.ShardID]; !exists {
+			keysByShard[sr.ShardID] = k
+		}
+	}
+	require.Len(t, keysByShard, 6)
+
+	for shardID, key := range keysByShard {
+		want := fmt.Appendf(nil, "payload-shard-%d", shardID)
+		meta, setErr := client.KVSet(ctx, kvstore.SetReq{
+			Key:   key,
+			Value: want,
+			TTL:   time.Hour,
+		})
+		require.NoError(t, setErr)
+		require.Positive(t, meta.Version)
+
+		gotMeta, gotVal, getErr := client.KVGet(ctx, key)
+		require.NoError(t, getErr)
+		require.Equal(t, meta.Version, gotMeta.Version)
+		require.Equal(t, want, gotVal)
+	}
 }

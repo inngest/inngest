@@ -158,25 +158,90 @@ func TestCommandShardKinds(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun), cfg.ShardKinds)
+	require.Equal(t, 16, cfg.ShardCount)
+	require.Equal(t, 0, cfg.IdemShardCount)
+
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindIdem), cfg.ShardKinds)
+	require.Equal(t, 0, cfg.ShardCount)
+	require.Equal(t, 4, cfg.IdemShardCount)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds=run,idem,kv")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV), cfg.ShardKinds)
+	require.Equal(t, 16, cfg.ShardCount)
+	require.Equal(t, 4, cfg.IdemShardCount)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
+	require.Equal(t, 0, cfg.ShardCount)
+	require.Equal(t, 0, cfg.IdemShardCount)
 	require.Equal(t, 0, cfg.KVShardCount)
 
-	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "4")...)
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "6")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
-	require.Equal(t, 4, cfg.KVShardCount)
+	require.Equal(t, 0, cfg.ShardCount)
+	require.Equal(t, 0, cfg.IdemShardCount)
+	require.Equal(t, 6, cfg.KVShardCount)
 	require.Equal(t, cluster.DefaultKVCacheBytes, cfg.KVCacheBytes)
 	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.KVMemTableBytes)
+
+	cfg, code, err = parseNodeConfig(t, base(
+		"--shard-kinds", "kv",
+		"--shards", "0",
+		"--idem-shards", "0",
+		"--kv-shards", "18",
+		"--rf", "3",
+		"--bootstrap-expect", "3",
+	)...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
+	require.Equal(t, 0, cfg.ShardCount)
+	require.Equal(t, 0, cfg.IdemShardCount)
+	require.Equal(t, 18, cfg.KVShardCount)
+	require.Equal(t, 3, cfg.ReplicationFactor)
+	require.Equal(t, 3, cfg.BootstrapExpect)
+
+	_, code, err = parseNodeConfig(t, base(
+		"--shard-kinds", "kv",
+		"--kv-shards", "6",
+		"--rf", "3",
+		"--bootstrap-expect", "2",
+	)...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "BootstrapExpect")
+
+	// Explicit --shards / --idem-shards flags or env overrides still take effect
+	// on restricted nodes (e.g. mixed-pool voters).
+	cfg, code, err = parseNodeConfig(t, base(
+		"--shard-kinds", "kv",
+		"--shards", "12",
+		"--idem-shards", "2",
+		"--kv-shards", "6",
+	)...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 12, cfg.ShardCount)
+	require.Equal(t, 2, cfg.IdemShardCount)
+	require.Equal(t, 6, cfg.KVShardCount)
+
+	t.Setenv(envPrefix+"SHARDS", "8")
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "6")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 8, cfg.ShardCount)
+	require.Equal(t, 0, cfg.IdemShardCount)
+	require.Equal(t, 6, cfg.KVShardCount)
+	t.Setenv(envPrefix+"SHARDS", "")
 
 	cfg, code, err = parseNodeConfig(t, base(
 		"--shard-kinds", "kv",

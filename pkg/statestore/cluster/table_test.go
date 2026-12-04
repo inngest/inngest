@@ -588,3 +588,148 @@ func TestAddEpochMaxLeaderNowMSAndDegradedExclusion(t *testing.T) {
 	})
 	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 }
+
+func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
+	kvNodes := threeAZNodes()[:3]
+	for i := range kvNodes {
+		kvNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+	}
+
+	for _, rf := range []int{2, 3} {
+		t.Run("RF="+string(rune('0'+rf)), func(t *testing.T) {
+			tbl, err := cluster.NewTable().Apply(cluster.Command{
+				Type:          cluster.CmdInit,
+				Nodes:         kvNodes,
+				RF:            rf,
+				NumRunShards:  0,
+				NumIdemShards: 0,
+				NumKVShards:   6,
+			})
+			require.NoError(t, err)
+			require.NoError(t, tbl.ValidateInvariants())
+			require.Empty(t, tbl.RunShardIDs)
+			require.Empty(t, tbl.IdemShardIDs)
+			require.Empty(t, tbl.Epochs)
+			require.Len(t, tbl.KVShardIDs, 6)
+			require.Len(t, tbl.Shards, 6)
+
+			primaryCounts := map[string]int{}
+			replicaCounts := map[string]int{}
+			for _, id := range tbl.KVShardIDs {
+				s, ok := tbl.Shard(id)
+				require.True(t, ok)
+				require.Equal(t, cluster.ShardKindKV, s.Kind)
+				require.Len(t, s.Replicas, rf)
+				require.Len(t, s.InSync, rf)
+				seenAZ := map[string]bool{}
+				for _, r := range s.Replicas {
+					n, ok := tbl.Node(r)
+					require.True(t, ok)
+					require.True(t, n.ShardKinds.Accepts(cluster.ShardKindKV))
+					require.False(t, seenAZ[n.AZ])
+					seenAZ[n.AZ] = true
+					replicaCounts[r]++
+				}
+				primaryCounts[s.Primary]++
+			}
+			for _, n := range kvNodes {
+				require.Equal(t, 2, primaryCounts[n.ID])
+				require.Equal(t, 2*rf, replicaCounts[n.ID])
+			}
+
+			_, _, ok := tbl.RouteRun(makeULID(1_700_000_000_000, 1))
+			require.False(t, ok)
+
+			for slot := range uint16(cluster.SlotCount) {
+				sr, found := tbl.RouteKV(slot)
+				require.True(t, found)
+				require.Equal(t, cluster.ShardKindKV, sr.Kind)
+			}
+
+			raw, err := tbl.MarshalBinary()
+			require.NoError(t, err)
+			decoded, err := cluster.DecodeTable(raw)
+			require.NoError(t, err)
+			require.NoError(t, decoded.ValidateInvariants())
+			require.Equal(t, tbl.KVShardIDs, decoded.KVShardIDs)
+			require.Empty(t, decoded.Epochs)
+		})
+	}
+
+	t.Run("mixed pool places kv shards only on kv nodes when NumRunShards is zero", func(t *testing.T) {
+		mixed := threeAZNodes()
+		for i := range 3 {
+			mixed[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+		}
+		for i := 3; i < 6; i++ {
+			mixed[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		}
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:        cluster.CmdInit,
+			Nodes:       mixed,
+			RF:          3,
+			NumKVShards: 6,
+		})
+		require.NoError(t, err)
+		require.NoError(t, tbl.ValidateInvariants())
+		require.Len(t, tbl.KVShardIDs, 6)
+		for _, id := range tbl.KVShardIDs {
+			s, ok := tbl.Shard(id)
+			require.True(t, ok)
+			for _, r := range s.Replicas {
+				require.Contains(t, []string{"n4", "n5", "n6"}, r)
+			}
+		}
+	})
+
+	t.Run("idem-only init succeeds on idem-only nodes", func(t *testing.T) {
+		idemNodes := threeAZNodes()[:3]
+		for i := range idemNodes {
+			idemNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindIdem)
+		}
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:          cluster.CmdInit,
+			Nodes:         idemNodes,
+			RF:            2,
+			NumIdemShards: 4,
+		})
+		require.NoError(t, err)
+		require.NoError(t, tbl.ValidateInvariants())
+		require.Empty(t, tbl.RunShardIDs)
+		require.Empty(t, tbl.Epochs)
+		require.Len(t, tbl.IdemShardIDs, 4)
+	})
+
+	t.Run("rejects zero total shards and negative run shards", func(t *testing.T) {
+		_, err := cluster.NewTable().Apply(cluster.Command{
+			Type:  cluster.CmdInit,
+			Nodes: kvNodes,
+			RF:    2,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+
+		_, err = cluster.NewTable().Apply(cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        kvNodes,
+			RF:           2,
+			NumRunShards: -1,
+			NumKVShards:  6,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	})
+
+	t.Run("rejects kv-only init when no nodes accept kv shards", func(t *testing.T) {
+		runNodes := threeAZNodes()[:3]
+		for i := range runNodes {
+			runNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+		}
+		_, err := cluster.NewTable().Apply(cluster.Command{
+			Type:        cluster.CmdInit,
+			Nodes:       runNodes,
+			RF:          2,
+			NumKVShards: 6,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorContains(t, err, "accept kv shards")
+	})
+}
