@@ -970,29 +970,70 @@ func TestCommitWait(t *testing.T) {
 // dropped has a higher version than the state the dropped cell had, so a
 // follower that still has the old state takes the new one.
 func TestLogTATVersion(t *testing.T) {
-	var c gcraCell
-	write := func(c *gcraCell, nowMS int64) *gcraState {
-		st, ok := c.update(nowMS, func(float64, bool) (float64, bool, int64) { return 1, true, 1 })
+	var tbl gcraTable
+	key := cellKey{a: 11, b: 22}
+	write := func(tbl *gcraTable, nowMS int64) gcraState {
+		st, ok := tbl.update(key, nowMS, nil, func(float64, bool) (float64, bool, int64) { return 1, true, 1 })
 		require.True(t, ok)
 		return st
 	}
-	a := write(&c, 1_000)
-	b := write(&c, 1_000)
+	a := write(&tbl, 1_000)
+	b := write(&tbl, 1_000)
 	require.Greater(t, b.version, a.version)
-	back := write(&c, 900)
+	back := write(&tbl, 900)
 	require.Greater(t, back.version, b.version, "a clock that went back")
 
-	require.True(t, c.kill(5_000))
-	var fresh gcraCell
+	var fresh gcraTable
 	again := write(&fresh, 5_000)
 	require.Greater(t, again.version, back.version)
 
-	var follower gcraCell
-	require.True(t, follower.apply(2, 9_000, b.version))
-	require.True(t, follower.apply(3, 9_000, a.version))
-	tat, ok := follower.load(0)
+	var follower gcraTable
+	follower.apply(key, 2, 9_000, b.version, nil)
+	follower.apply(key, 3, 9_000, a.version, nil)
+	tat, ok := follower.load(key, 0)
 	require.True(t, ok)
 	require.EqualValues(t, 2, tat, "an older version does not replace a newer one")
+}
+
+func TestExportAllowsRateLimitCheck(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClockAt(replStart)
+	primary, _ := newReplPrimary(t, clock)
+	shape := replShapes(1)[2]
+	req := shape.acquire(clock, "export-check", 1)
+	req.CommitLevel = constraintapi.CommitLevelPrimary
+	resp, err := primary.Acquire(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, resp.Leases, 1)
+
+	check := &constraintapi.CapacityCheckRequest{
+		AccountID:     req.AccountID,
+		EnvID:         req.EnvID,
+		FunctionID:    req.FunctionID,
+		Configuration: req.Configuration,
+		Constraints:   req.Constraints,
+	}
+	var checkErr error
+	var checked bool
+	primary.Freeze(func() {
+		primary.Export(func(r Record) {
+			if r.Kind != RecTAT {
+				return
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, userErr, internalErr := primary.Check(ctx, check)
+				done <- errors.Join(userErr, internalErr)
+			}()
+			select {
+			case checkErr = <-done:
+				checked = true
+			case <-time.After(5 * time.Second):
+			}
+		})
+	})
+	require.True(t, checked, "check must finish while the rate limit record is being exported")
+	require.NoError(t, checkErr)
 }
 
 // TestExportHasSetWaitingForDrop checks the export has a set that left the

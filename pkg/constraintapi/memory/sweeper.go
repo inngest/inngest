@@ -171,12 +171,7 @@ func (m *Manager) housekeep(nowMS int64) {
 		}
 		return true
 	})
-	m.gcra.Range(func(k, v any) bool {
-		if v.(*gcraCell).kill(nowMS) {
-			m.gcra.CompareAndDelete(k, v)
-		}
-		return true
-	})
+	m.reapGCRA(nowMS)
 }
 
 // run is the sweeper goroutine.  every tick reclaims expired leases and
