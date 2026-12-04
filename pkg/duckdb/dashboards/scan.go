@@ -80,6 +80,40 @@ func asInt64(v any, col string) (int64, error) {
 	return n, nil
 }
 
+// asUint64 converts a non-negative integer column value to uint64.
+func asUint64(v any, col string) (uint64, error) {
+	n, err := asInt64(v, col)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("expected non-negative integer for column %q, got %d", col, n)
+	}
+	return uint64(n), nil
+}
+
+// asNullableFloat64 converts a scanned DOUBLE/numeric column value to
+// *float64, returning nil for SQL NULL.
+func asNullableFloat64(v any, col string) (*float64, error) {
+	if v == nil {
+		return nil, nil
+	}
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case float32:
+		f = float64(n)
+	default:
+		i, err := driver.AsInt64(v)
+		if err != nil {
+			return nil, fmt.Errorf("expected float for column %q, got %T (%v)", col, v, v)
+		}
+		f = float64(i)
+	}
+	return &f, nil
+}
+
 // asFunctionRefs decodes a `list_distinct(list(struct_pack(function_slug,
 // app_id, app_name)))`-shaped column -- a LIST(STRUCT(...)) decodes as
 // []any of map[string]any (confirmed empirically), one entry per distinct
