@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,12 +84,14 @@ type Engine struct {
 	db *pebble.DB
 
 	// applyMu makes Apply and the copy step of Checkpoint exclusive.  it
-	// also guards batch and the three buffers.
-	applyMu sync.Mutex
-	batch   *pebble.Batch
-	keyBuf  [maxKeyLen]byte
-	metaBuf [metaLen]byte
-	lsnBuf  [lsnLen]byte
+	// also guards batch and the scratch buffers.
+	applyMu  sync.Mutex
+	batch    *pebble.Batch
+	keyBuf   [maxPhysKeyLen]byte
+	keyBuf2  [maxPhysKeyLen]byte
+	metaBuf  [metaLen]byte
+	lsnBuf   [lsnLen]byte
+	idValBuf [listIDValLen]byte
 
 	// applied is the LSN of the last Apply that Pebble committed.
 	applied atomic.Uint64
@@ -213,10 +216,10 @@ func (e *Engine) Apply(muts []kvstore.Mutation, lsn uint64) error {
 	b.Reset()
 	for i := range muts {
 		m := &muts[i]
-		n := encodeKey(&e.keyBuf, m.Key)
-		key := e.keyBuf[:n+1]
 		switch m.Op {
 		case kvstore.OpPut:
+			n := encodeKeyPrefix(e.keyBuf[:], m.Key)
+			key := e.keyBuf[:n+1]
 			key[n] = suffixMeta
 			encodeMeta(&e.metaBuf, m.Meta)
 			if err := b.Set(key, e.metaBuf[:], nil); err != nil {
@@ -227,18 +230,59 @@ func (e *Engine) Apply(muts []kvstore.Mutation, lsn uint64) error {
 				return err
 			}
 		case kvstore.OpSetMeta:
+			n := encodeKeyPrefix(e.keyBuf[:], m.Key)
+			key := e.keyBuf[:n+1]
 			key[n] = suffixMeta
 			encodeMeta(&e.metaBuf, m.Meta)
 			if err := b.Set(key, e.metaBuf[:], nil); err != nil {
 				return err
 			}
 		case kvstore.OpDelete:
+			n := encodeKeyPrefix(e.keyBuf[:], m.Key)
+			key := e.keyBuf[:n+1]
 			key[n] = suffixMeta
 			if err := b.Delete(key, nil); err != nil {
 				return err
 			}
 			key[n] = suffixValue
 			if err := b.Delete(key, nil); err != nil {
+				return err
+			}
+		case kvstore.OpPutListItem:
+			if m.Key.Kind != kvstore.KindList || m.ItemSeq == 0 {
+				return fmt.Errorf("statestore/kvpebble: invalid list item put")
+			}
+			itemKey := encodeListItemKey(&e.keyBuf, m.Key, m.ItemSeq, m.ItemIDBytes())
+			if err := b.Set(itemKey, m.Value, nil); err != nil {
+				return err
+			}
+			if m.ItemIDLen > 0 {
+				idKey := encodeListIDKey(&e.keyBuf, m.Key, m.ItemIDBytes())
+				encodeListIDValue(&e.idValBuf, m.ItemSeq, uint32(len(m.Value)))
+				if err := b.Set(idKey, e.idValBuf[:], nil); err != nil {
+					return err
+				}
+			}
+		case kvstore.OpDeleteListItem:
+			if m.Key.Kind != kvstore.KindList || m.ItemSeq == 0 {
+				return fmt.Errorf("statestore/kvpebble: invalid list item delete")
+			}
+			itemKey := encodeListItemKey(&e.keyBuf, m.Key, m.ItemSeq, m.ItemIDBytes())
+			if err := b.Delete(itemKey, nil); err != nil {
+				return err
+			}
+			if m.ItemIDLen > 0 {
+				idKey := encodeListIDKey(&e.keyBuf, m.Key, m.ItemIDBytes())
+				if err := b.Delete(idKey, nil); err != nil {
+					return err
+				}
+			}
+		case kvstore.OpDeleteListItems:
+			if m.Key.Kind != kvstore.KindList {
+				return fmt.Errorf("statestore/kvpebble: invalid list items delete")
+			}
+			start, end := encodeListItemsRange(&e.keyBuf, &e.keyBuf2, m.Key)
+			if err := b.DeleteRange(start, end, nil); err != nil {
 				return err
 			}
 		default:
@@ -279,7 +323,7 @@ func (e *Engine) Flush() (uint64, error) {
 
 	// drop an error that came in before this flush started.
 	select {
-	case <-e.bgErr:
+	case <-e.bgErr: //nolint:errcheck
 	default:
 	}
 	done, err := e.db.AsyncFlush()
@@ -304,8 +348,8 @@ func (e *Engine) Flush() (uint64, error) {
 // from readerPool so that a read does not allocate.
 type reader struct {
 	iter     *pebble.Iterator
-	metaKey  [maxKeyLen]byte
-	valueKey [maxKeyLen]byte
+	metaKey  [maxPhysKeyLen]byte
+	valueKey [maxPhysKeyLen]byte
 }
 
 var readerPool = sync.Pool{
@@ -331,7 +375,7 @@ var getIterOptions = pebble.IterOptions{
 func (e *Engine) GetMeta(k kvstore.Key) (kvstore.Meta, bool, error) {
 	r := readerPool.Get().(*reader)
 	defer readerPool.Put(r)
-	n := encodeKey(&r.metaKey, k)
+	n := encodeKeyPrefix(r.metaKey[:], k)
 	r.metaKey[n] = suffixMeta
 
 	v, closer, err := e.db.Get(r.metaKey[:n+1])
@@ -353,9 +397,9 @@ func (e *Engine) GetMeta(k kvstore.Key) (kvstore.Meta, bool, error) {
 // stay valid until Release, which closes the iterator.
 func (e *Engine) Get(k kvstore.Key) (kvstore.Meta, kvstore.Pinned, bool, error) {
 	r := readerPool.Get().(*reader)
-	n := encodeKey(&r.metaKey, k)
+	n := encodeKeyPrefix(r.metaKey[:], k)
 	r.metaKey[n] = suffixMeta
-	r.valueKey = r.metaKey
+	copy(r.valueKey[:n], r.metaKey[:n])
 	r.valueKey[n] = suffixValue
 
 	it, err := e.db.NewIter(&getIterOptions)
@@ -399,23 +443,111 @@ func (e *Engine) Get(k kvstore.Key) (kvstore.Meta, kvstore.Pinned, bool, error) 
 	return m, kvstore.NewPinned(v, r), true, nil
 }
 
+// GetListItemSeq looks up the arrival number and value byte length of itemID
+// in list k using the ID index.
+func (e *Engine) GetListItemSeq(k kvstore.Key, itemID string) (uint64, uint32, bool, error) {
+	r := readerPool.Get().(*reader)
+	defer readerPool.Put(r)
+	idKey := encodeListIDKeyString(&r.metaKey, k, itemID)
+
+	v, closer, err := e.db.Get(idKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	seq, valLen, err := decodeListIDValue(v)
+	if err != nil {
+		_ = closer.Close()
+		return 0, 0, false, err
+	}
+	if err := closer.Close(); err != nil {
+		return 0, 0, false, err
+	}
+	return seq, valLen, true, nil
+}
+
+// ScanListItems scans list k's items with minSeq <= seq <= maxSeq in
+// ascending arrival order, stopping early when fn returns false.
+func (e *Engine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) (err error) {
+	if maxSeq == 0 || minSeq > maxSeq {
+		return nil
+	}
+	r := readerPool.Get().(*reader)
+	defer readerPool.Put(r)
+
+	prefixLen := encodeKeyPrefix(r.metaKey[:], k)
+	r.metaKey[prefixLen] = suffixListItem
+	binary.BigEndian.PutUint64(r.metaKey[prefixLen+1:prefixLen+1+seqLen], minSeq)
+	lower := r.metaKey[:prefixLen+1+seqLen]
+
+	copy(r.valueKey[:prefixLen], r.metaKey[:prefixLen])
+	var upper []byte
+	if maxSeq == math.MaxUint64 {
+		r.valueKey[prefixLen] = suffixListID
+		upper = r.valueKey[:prefixLen+1]
+	} else {
+		r.valueKey[prefixLen] = suffixListItem
+		binary.BigEndian.PutUint64(r.valueKey[prefixLen+1:prefixLen+1+seqLen], maxSeq+1)
+		upper = r.valueKey[:prefixLen+1+seqLen]
+	}
+
+	it, err := e.db.NewIter(&pebble.IterOptions{
+		LowerBound: lower,
+		UpperBound: upper,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil {
+			err = cerr
+		}
+	}()
+
+	minItemKeyLen := prefixLen + 1 + seqLen
+	for ok := it.First(); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) < minItemKeyLen || len(pk) > minItemKeyLen+kvstore.MaxPartLen || pk[prefixLen] != suffixListItem {
+			return errBadKey
+		}
+		seq := binary.BigEndian.Uint64(pk[prefixLen+1 : minItemKeyLen])
+		itemID := string(pk[minItemKeyLen:])
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return err
+		}
+		if !fn(seq, itemID, v) {
+			break
+		}
+	}
+	return it.Error()
+}
+
 var errNoValue = errors.New("statestore/kvpebble: meta record without a value record")
 
 // ScanMeta calls fn for meta records in physical key order.  the cursor is
 // a copy of the physical key of the last record that fn got, and the next
-// call starts after both records of that key.  the scan steps over a value
-// record without a read of its bytes.
+// call starts after all records of that key.  the scan skips over value
+// records, list item records and list ID index records without reading their
+// values.
 func (e *Engine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvstore.Meta) bool) (next []byte, err error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("statestore/kvpebble: scan limit %d", limit)
 	}
 	var lower []byte
 	if cursor != nil {
-		if _, suffix, err := decodeKey(cursor); err != nil || suffix != suffixMeta {
+		ck, suffix, err := decodeKey(cursor)
+		if err != nil || suffix != suffixMeta {
 			return nil, fmt.Errorf("statestore/kvpebble: scan cursor: %w", errBadKey)
 		}
 		lower = append([]byte(nil), cursor...)
-		lower[len(lower)-1] = suffixValue + 1
+		if ck.Kind == kvstore.KindList {
+			lower[len(lower)-1] = suffixListEnd
+		} else {
+			lower[len(lower)-1] = suffixValue + 1
+		}
 	}
 
 	it, err := e.db.NewIter(&pebble.IterOptions{
@@ -431,27 +563,49 @@ func (e *Engine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvstore
 		}
 	}()
 
+	var skipBuf [maxPhysKeyLen]byte
 	n := 0
-	for ok := it.First(); ok; ok = it.Next() {
+	for ok := it.First(); ok; {
 		pk := it.Key()
-		k, suffix, err := decodeKey(pk)
+		k, prefixLen, suffix, err := decodeKeyPrefix(pk)
 		if err != nil {
 			return nil, err
 		}
-		if suffix != suffixMeta {
-			continue
-		}
-		mv, err := it.ValueAndErr()
-		if err != nil {
-			return nil, err
-		}
-		m, err := decodeMeta(mv)
-		if err != nil {
-			return nil, err
-		}
-		n++
-		if !fn(k, m) || n == limit {
-			return append([]byte(nil), pk...), nil
+		switch suffix {
+		case suffixMeta:
+			if len(pk) != prefixLen+1 {
+				return nil, errBadKey
+			}
+			mv, err := it.ValueAndErr()
+			if err != nil {
+				return nil, err
+			}
+			m, err := decodeMeta(mv)
+			if err != nil {
+				return nil, err
+			}
+			n++
+			if !fn(k, m) || n == limit {
+				return append([]byte(nil), pk...), nil
+			}
+			if k.Kind == kvstore.KindList {
+				copy(skipBuf[:prefixLen], pk[:prefixLen])
+				skipBuf[prefixLen] = suffixListEnd
+				ok = it.SeekGE(skipBuf[:prefixLen+1])
+			} else {
+				ok = it.Next()
+			}
+		case suffixValue:
+			if len(pk) != prefixLen+1 {
+				return nil, errBadKey
+			}
+			ok = it.Next()
+		case suffixListItem, suffixListID:
+			copy(skipBuf[:prefixLen], pk[:prefixLen])
+			skipBuf[prefixLen] = suffixListEnd
+			ok = it.SeekGE(skipBuf[:prefixLen+1])
+		default:
+			return nil, errBadKey
 		}
 	}
 	return nil, it.Error()

@@ -130,6 +130,9 @@ type Config struct {
 	// IdemShardCount is the number of idempotency shards to initialize on
 	// cluster bootstrap.
 	IdemShardCount int
+	// KVShardCount is the number of KV shards to initialize on cluster
+	// bootstrap. Zero disables KV shards.
+	KVShardCount int
 	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
 	// When ShardCount > 0 and ReplicationFactor == 0, it defaults to
 	// cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for single-node
@@ -215,6 +218,12 @@ func (c Config) Validate() error {
 	}
 	if c.IdemShardCount < 0 {
 		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
+	}
+	if c.KVShardCount < 0 {
+		return fmt.Errorf("clusterfx: KVShardCount must be >= 0, got %d", c.KVShardCount)
+	}
+	if c.KVShardCount > 0 {
+		return fmt.Errorf("clusterfx: KVShardCount=%d: kv shards are not yet mountable on cluster nodes", c.KVShardCount)
 	}
 	if c.ReplicationFactor < 0 || c.ReplicationFactor > 3 {
 		return fmt.Errorf("clusterfx: ReplicationFactor must be between 0 and 3, got %d", c.ReplicationFactor)
@@ -761,12 +770,13 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 			if tbl != nil && len(tbl.Shards) > 0 {
 				return
 			}
-			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodes(tbl, rf, s.cfg.IdemShardCount) {
+			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodes(tbl, rf, s.cfg.IdemShardCount, s.cfg.KVShardCount) {
 				cmd := cluster.Command{
 					Type:          cluster.CmdInit,
 					RF:            rf,
 					NumRunShards:  s.cfg.ShardCount,
 					NumIdemShards: s.cfg.IdemShardCount,
+					NumKVShards:   s.cfg.KVShardCount,
 				}
 				if s.cfg.LeaseTTL > 0 {
 					cmd.LeaseTTLMS = s.cfg.LeaseTTL.Milliseconds()
@@ -807,8 +817,8 @@ func countEligibleNodes(tbl *cluster.Table) int {
 // initHasNodes reports whether each shard kind that CmdInit creates has rf
 // eligible nodes that accept it.  the table refuses CmdInit when it does not,
 // and each refused CmdInit is one more entry in the Raft log.
-func initHasNodes(tbl *cluster.Table, rf, idemShards int) bool {
-	var run, idem int
+func initHasNodes(tbl *cluster.Table, rf, idemShards, kvShards int) bool {
+	var run, idem, kv int
 	for _, n := range tbl.LiveNodes() {
 		if n.Degraded || n.Drain {
 			continue
@@ -819,8 +829,11 @@ func initHasNodes(tbl *cluster.Table, rf, idemShards int) bool {
 		if n.ShardKinds.Accepts(cluster.ShardKindIdem) {
 			idem++
 		}
+		if n.ShardKinds.Accepts(cluster.ShardKindKV) {
+			kv++
+		}
 	}
-	return run >= rf && (idemShards == 0 || idem >= rf)
+	return run >= rf && (idemShards == 0 || idem >= rf) && (kvShards == 0 || kv >= rf)
 }
 
 func (s *Store) runLoop(ctx context.Context) error {

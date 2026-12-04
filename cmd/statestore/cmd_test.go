@@ -159,21 +159,37 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun), cfg.ShardKinds)
 
-	cfg, code, err = parseNodeConfig(t, base("--shard-kinds=run,idem")...)
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds=run,idem,kv")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
-	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem), cfg.ShardKinds)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV), cfg.ShardKinds)
+
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
+	require.Equal(t, 0, cfg.KVShardCount)
+
+	_, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "24")...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "kv shards are not yet mountable on cluster nodes")
+
+	_, code, err = parseNodeConfig(t, base("--kv-shards", "1")...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "kv shards are not yet mountable on cluster nodes")
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem", "--shard-kinds", " run ")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem), cfg.ShardKinds)
 
-	t.Setenv(envPrefix+"SHARD_KINDS", "idem")
+	t.Setenv(envPrefix+"SHARD_KINDS", "kv")
 	cfg, code, err = parseNodeConfig(t, base()...)
 	require.NoError(t, err)
 	require.Zero(t, code)
-	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindIdem), cfg.ShardKinds)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
 	t.Setenv(envPrefix+"SHARD_KINDS", "")
 
 	_, code, err = parseNodeConfig(t, base("--shard-kinds", "run,loops")...)

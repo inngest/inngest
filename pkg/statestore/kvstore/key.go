@@ -53,20 +53,26 @@ func (k Key) PartName() string {
 	return string(k.Name[:k.NameLen])
 }
 
+// MaxRouteKeyLen is the maximum byte length written by Key.AppendRouteKey.
+const MaxRouteKeyLen = 32 + 1 + 1 + MaxPartLen + 1 + MaxPartLen
+
+// AppendRouteKey appends the canonical routing bytes of k to dst and returns
+// the resulting slice.  every node and every client hashes these exact bytes
+// to compute the key's routing slot.
+func (k Key) AppendRouteKey(dst []byte) []byte {
+	dst = append(dst, k.Tenant[:]...)
+	dst = append(dst, byte(k.Kind), k.NSLen)
+	dst = append(dst, k.NS[:k.NSLen]...)
+	dst = append(dst, k.NameLen)
+	dst = append(dst, k.Name[:k.NameLen]...)
+	return dst
+}
+
 // RouteHash returns the hash that routes the key to a shard.  every node
 // and every client must compute the same value for the same key.
 func (k Key) RouteHash() uint64 {
-	var buf [32 + 1 + 1 + MaxPartLen + 1 + MaxPartLen]byte
-	n := copy(buf[:], k.Tenant[:])
-	buf[n] = byte(k.Kind)
-	n++
-	buf[n] = k.NSLen
-	n++
-	n += copy(buf[n:], k.NS[:k.NSLen])
-	buf[n] = k.NameLen
-	n++
-	n += copy(buf[n:], k.Name[:k.NameLen])
-	return xxhash.Sum64(buf[:n])
+	var buf [MaxRouteKeyLen]byte
+	return xxhash.Sum64(k.AppendRouteKey(buf[:0]))
 }
 
 // Slot returns the routing slot of the key, in the range 0 to SlotCount-1.

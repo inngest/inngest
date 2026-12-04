@@ -57,10 +57,19 @@ type TraceEvent struct {
 	State  map[string]any `json:"state,omitempty"`
 }
 
-// shardStore is the unified storage backend interface satisfied by both
-// *engine.Engine (run shards) and *IdemStore (idempotency shards).
+// commitTrackedStore is implemented by shard stores that gate read visibility
+// behind the shard's committed LSN and wait for replication commit on reads of
+// uncommitted records.
+type commitTrackedStore interface {
+	EnableCommitTracking(enabled bool)
+	SetReadCommitWaiter(fn engine.ReadCommitWaiter)
+}
+
+// shardStore is the unified storage backend interface satisfied by run shards
+// (*engine.Engine), idempotency shards (*IdemStore), and KV shards (*KVShard).
 type shardStore interface {
 	followerStore
+	commitTrackedStore
 	Fence() (term, lastLSN, prefixHash uint64, err error)
 	Unfence(newTerm uint64)
 	UnfenceFollower(newTerm uint64)
@@ -140,13 +149,10 @@ type ReplicaConfig struct {
 	IdemStore         *IdemStore
 	DeferredReclaimer *DeferredReclaimer
 
-	// Store is a backing store that is not a run engine and not an IdemStore.
-	// the replica reads it only when Engine and IdemStore are nil.  a full
-	// catchup fails with ErrSnapshotUnsupported unless Store is also a
-	// FileSnapshotStore.
-	//
-	// KNOWN LIMITATION: the replica does not call EnableCommitTracking or
-	// SetReadCommitWaiter on Store.
+	// Store is a backing store that is not a run engine and not an IdemStore
+	// (for example, *KVShard). The replica reads it only when Engine and
+	// IdemStore are nil. A full catchup fails with ErrSnapshotUnsupported unless
+	// Store is also a FileSnapshotStore.
 	Store shardStore
 
 	// Replication tuning.
@@ -184,10 +190,15 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 		c.Clock = sys.NewRealClock()
 	}
 	if c.Kind == 0 {
-		if c.IdemStore != nil && c.Engine == nil {
-			c.Kind = ShardKindIdem
-		} else {
+		switch {
+		case c.Engine != nil:
 			c.Kind = ShardKindRun
+		case c.IdemStore != nil:
+			c.Kind = ShardKindIdem
+		case c.Store != nil:
+			if _, ok := c.Store.(*KVShard); ok {
+				c.Kind = ShardKindKV
+			}
 		}
 	}
 	if c.CatchupConcurrency <= 0 {
@@ -580,14 +591,17 @@ type slowShrinkKey struct {
 // event loop.
 func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 	cfg = cfg.withDefaults()
+	switch cfg.Kind {
+	case ShardKindRun, ShardKindIdem, ShardKindKV:
+	default:
+		return nil, fmt.Errorf("%w: invalid shard kind %d", ErrInvalidCommand, cfg.Kind)
+	}
 	var store shardStore
 	var snap FileSnapshotStore
 	if cfg.Engine != nil {
-		cfg.Engine.EnableCommitTracking(true)
 		store = cfg.Engine
 		snap = runEngineSnapshot{Engine: cfg.Engine}
 	} else if cfg.IdemStore != nil {
-		cfg.IdemStore.EnableCommitTracking(true)
 		store = cfg.IdemStore
 	} else if cfg.Store != nil {
 		store = cfg.Store
@@ -595,6 +609,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 	} else {
 		return nil, fmt.Errorf("cluster: NewReplica requires Engine, IdemStore or Store")
 	}
+	store.EnableCommitTracking(true)
 
 	tail := NewTail(cfg.TailMaxBytes, cfg.TailMaxRecords)
 	stTerm, stDur, _, stHash := store.WALState()
@@ -906,12 +921,7 @@ func (r *Replica) detachFollowerCatchupLocked() chan struct{} {
 
 func (r *Replica) detachReplicatorHooks() {
 	r.store.SetReplicationHook(nil)
-	if r.eng != nil {
-		r.eng.SetReadCommitWaiter(nil)
-	}
-	if r.idem != nil {
-		r.idem.SetReadCommitWaiter(nil)
-	}
+	r.store.SetReadCommitWaiter(nil)
 	if r.cfg.DeferredReclaimer != nil {
 		r.cfg.DeferredReclaimer.SetReplicator(nil)
 	}
@@ -1377,12 +1387,7 @@ func (r *Replica) handleHigherTermDepose(ev evHigherTermDepose) {
 }
 
 func (r *Replica) keepCommitTrackingEnabled() {
-	if r.eng != nil {
-		r.eng.EnableCommitTracking(true)
-	}
-	if r.idem != nil {
-		r.idem.EnableCommitTracking(true)
-	}
+	r.store.EnableCommitTracking(true)
 }
 
 // CheckPrimaryRead verifies that this replica is currently an open primary with
@@ -1996,12 +2001,7 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 	// its replicator in the store.  they go in before the unfence, so no write
 	// can stage without the replicator.
 	r.store.SetReplicationHook(ev.rep)
-	if r.eng != nil {
-		r.eng.SetReadCommitWaiter(ev.rep.WaitCommitted)
-	}
-	if r.idem != nil {
-		r.idem.SetReadCommitWaiter(ev.rep.WaitCommitted)
-	}
+	r.store.SetReadCommitWaiter(ev.rep.WaitCommitted)
 	if r.cfg.DeferredReclaimer != nil {
 		r.cfg.DeferredReclaimer.SetReplicator(ev.rep)
 	}

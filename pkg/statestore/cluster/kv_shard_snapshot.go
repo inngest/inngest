@@ -36,7 +36,7 @@ const (
 	kvMemSnapFilename    = "kv.snap"
 	kvMemSnapTmpFilename = "kv.snap.tmp"
 	kvMemSnapMagic       = uint32(0x4B56534E) // "KVSN"
-	kvMemSnapVersion     = uint8(1)
+	kvMemSnapVersion     = uint8(2)
 )
 
 var kvSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
@@ -54,7 +54,7 @@ type KVSnapshotEngine interface {
 	WipeLocal() error
 	Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error
 
-	PinSnapshot(eng kvstore.Engine, snapLSN uint64) ([]SnapshotFile, func(), error)
+	PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
 	ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 	WipeForInstall() error
 	WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error
@@ -322,10 +322,10 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	return syncVFSDir(p.fs, quarRoot)
 }
 
-func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) ([]SnapshotFile, func(), error) {
+func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
 	pe, ok := eng.(*kvpebble.Engine)
 	if !ok || pe == nil {
-		return nil, nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
+		return 0, nil, nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
 	}
 
 	p.mu.Lock()
@@ -337,13 +337,13 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) ([]Snaps
 	lsn, err := pe.Checkpoint(ckptDir)
 	if err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 
 	names, err := p.fs.List(ckptDir)
 	if err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
-		return nil, nil, fmt.Errorf("cluster: list pebble checkpoint %s: %w", ckptDir, err)
+		return 0, nil, nil, fmt.Errorf("cluster: list pebble checkpoint %s: %w", ckptDir, err)
 	}
 	sort.Strings(names)
 
@@ -356,7 +356,7 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) ([]Snaps
 		info, err := p.fs.Stat(p.fs.PathJoin(ckptDir, name))
 		if err != nil {
 			_ = p.fs.RemoveAll(ckptDir)
-			return nil, nil, fmt.Errorf("cluster: stat pebble checkpoint file %s: %w", name, err)
+			return 0, nil, nil, fmt.Errorf("cluster: stat pebble checkpoint file %s: %w", name, err)
 		}
 		if info.IsDir() {
 			continue
@@ -385,7 +385,7 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) ([]Snaps
 			p.releasePin(pin)
 		})
 	}
-	return files, unpin, nil
+	return lsn, files, unpin, nil
 }
 
 func (p *PebbleKVSnapshotter) releasePin(pin *pebblePinnedSnapshot) {
@@ -791,17 +791,17 @@ func (m *MemKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Leve
 	return sys.QuarantineFile(m.metaFS, kvMemSnapFilename, lsn, now, level, attrs...)
 }
 
-func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) ([]SnapshotFile, func(), error) {
+func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
 	if eng == nil {
-		return nil, nil, errors.New("cluster: MemKVSnapshotter cannot pin nil engine")
+		return 0, nil, nil, errors.New("cluster: MemKVSnapshotter cannot pin nil engine")
 	}
 	flushedLSN, err := eng.Flush()
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	blob, err := encodeMemEngineSnapshot(eng, flushedLSN)
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 
 	m.mu.Lock()
@@ -833,7 +833,7 @@ func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) ([]Snapshot
 			m.mu.Unlock()
 		})
 	}
-	return files, unpin, nil
+	return flushedLSN, files, unpin, nil
 }
 
 func (m *MemKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
@@ -984,9 +984,10 @@ func (m *MemKVSnapshotter) Close() error {
 }
 
 type kvMemSnapEntry struct {
-	key  kvstore.Key
-	meta kvstore.Meta
-	val  []byte
+	key   kvstore.Key
+	meta  kvstore.Meta
+	val   []byte
+	items []kvstore.Item
 }
 
 func encodeMemEngineSnapshot(eng kvstore.Engine, appliedLSN uint64) ([]byte, error) {
@@ -994,7 +995,27 @@ func encodeMemEngineSnapshot(eng kvstore.Engine, appliedLSN uint64) ([]byte, err
 	var cursor []byte
 	for {
 		var scanErr error
-		next, err := eng.ScanMeta(cursor, 256, func(k kvstore.Key, _ kvstore.Meta) bool {
+		next, err := eng.ScanMeta(cursor, 256, func(k kvstore.Key, meta kvstore.Meta) bool {
+			if k.Kind == kvstore.KindList {
+				var items []kvstore.Item
+				if sErr := eng.ScanListItems(k, 0, kvstore.NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+					items = append(items, kvstore.Item{
+						ID:    id,
+						Seq:   seq,
+						Value: bytes.Clone(val),
+					})
+					return true
+				}); sErr != nil {
+					scanErr = sErr
+					return false
+				}
+				entries = append(entries, kvMemSnapEntry{
+					key:   k,
+					meta:  meta,
+					items: items,
+				})
+				return true
+			}
 			meta, pin, ok, gErr := eng.Get(k)
 			if gErr != nil {
 				scanErr = gErr
@@ -1042,8 +1063,19 @@ func encodeMemEngineSnapshot(eng kvstore.Engine, appliedLSN uint64) ([]byte, err
 		w.putUint32(ent.meta.Count)
 		w.putUint64(ent.meta.Bytes)
 		w.putUint64(ent.meta.LastSeq)
-		w.putUint32(uint32(len(ent.val)))
-		w.buf = append(w.buf, ent.val...)
+		if ent.key.Kind == kvstore.KindList {
+			w.putUint32(uint32(len(ent.items)))
+			for _, it := range ent.items {
+				w.putUint64(it.Seq)
+				w.putUint8(uint8(len(it.ID)))
+				w.buf = append(w.buf, it.ID...)
+				w.putUint32(uint32(len(it.Value)))
+				w.buf = append(w.buf, it.Value...)
+			}
+		} else {
+			w.putUint32(uint32(len(ent.val)))
+			w.buf = append(w.buf, ent.val...)
+		}
 	}
 	checksum := crc32.Checksum(w.buf, kvSnapCRC32Table)
 	w.putUint32(checksum)
@@ -1141,23 +1173,81 @@ func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
 		if meta.LastSeq, err = r.getUint64(); err != nil {
 			return nil, err
 		}
-		valLen, err := r.getUint32()
-		if err != nil {
-			return nil, err
-		}
-		if valLen > kvstore.MaxValueBytes || r.remaining() < int(valLen) {
-			return nil, fmt.Errorf("%w: invalid kv mem snapshot value len %d", ErrInvalidMessage, valLen)
-		}
-		val := bytes.Clone(r.b[r.off : r.off+int(valLen)])
-		r.off += int(valLen)
-		meta.ValueLen = valLen
 
-		muts = append(muts, kvstore.Mutation{
-			Op:    kvstore.OpPut,
-			Key:   k,
-			Meta:  meta,
-			Value: val,
-		})
+		switch k.Kind {
+		case kvstore.KindValue:
+			valLen, err := r.getUint32()
+			if err != nil {
+				return nil, err
+			}
+			if valLen > kvstore.MaxValueBytes || r.remaining() < int(valLen) {
+				return nil, fmt.Errorf("%w: invalid kv mem snapshot value len %d", ErrInvalidMessage, valLen)
+			}
+			val := bytes.Clone(r.b[r.off : r.off+int(valLen)])
+			r.off += int(valLen)
+			meta.ValueLen = valLen
+
+			muts = append(muts, kvstore.Mutation{
+				Op:    kvstore.OpPut,
+				Key:   k,
+				Meta:  meta,
+				Value: val,
+			})
+		case kvstore.KindList:
+			itemCount, err := r.getUint32()
+			if err != nil {
+				return nil, err
+			}
+			const minItemBytes = 8 + 1 + 4
+			if uint64(itemCount) > uint64(r.remaining()/minItemBytes) || itemCount > math.MaxInt32 {
+				return nil, fmt.Errorf("%w: implausible kv mem snapshot list item count %d", ErrInvalidMessage, itemCount)
+			}
+			for range itemCount {
+				seq, err := r.getUint64()
+				if err != nil {
+					return nil, err
+				}
+				if seq == 0 {
+					return nil, fmt.Errorf("%w: invalid kv mem snapshot list item seq 0", ErrInvalidMessage)
+				}
+				idLen, err := r.getUint8()
+				if err != nil {
+					return nil, err
+				}
+				if idLen > kvstore.MaxPartLen || r.remaining() < int(idLen)+4 {
+					return nil, fmt.Errorf("%w: invalid kv mem snapshot list item id len %d", ErrInvalidMessage, idLen)
+				}
+				var idBuf [kvstore.MaxPartLen]byte
+				copy(idBuf[:idLen], r.b[r.off:r.off+int(idLen)])
+				r.off += int(idLen)
+
+				valLen, err := r.getUint32()
+				if err != nil {
+					return nil, err
+				}
+				if valLen > kvstore.MaxValueBytes || r.remaining() < int(valLen) {
+					return nil, fmt.Errorf("%w: invalid kv mem snapshot list item value len %d", ErrInvalidMessage, valLen)
+				}
+				val := bytes.Clone(r.b[r.off : r.off+int(valLen)])
+				r.off += int(valLen)
+
+				muts = append(muts, kvstore.Mutation{
+					Op:        kvstore.OpPutListItem,
+					Key:       k,
+					ItemSeq:   seq,
+					ItemIDLen: idLen,
+					ItemID:    idBuf,
+					Value:     val,
+				})
+			}
+			muts = append(muts, kvstore.Mutation{
+				Op:   kvstore.OpSetMeta,
+				Key:  k,
+				Meta: meta,
+			})
+		default:
+			return nil, fmt.Errorf("%w: unknown kv mem snapshot kind %d", ErrInvalidMessage, k.Kind)
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return nil, err

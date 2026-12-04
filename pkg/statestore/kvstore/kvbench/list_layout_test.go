@@ -443,7 +443,7 @@ func runInboxWholeValue(t *testing.T, items, itemBytes int) listBenchRow {
 	}
 
 	t0 = time.Now()
-	peeked, err := tr.Peek(ctx, key, 10, 0)
+	peeked, err := tr.Peek(ctx, key, 10, kvstore.NoMaxSeq)
 	peekRec.Record(time.Since(t0))
 	if err != nil || len(peeked) != 10 {
 		t.Fatalf("whole Peek(10): len=%d err=%v", len(peeked), err)
@@ -640,7 +640,7 @@ func runScopeIdxWholeValue(t *testing.T, items, overwrites, itemBytes int) listB
 	}
 
 	t0 := time.Now()
-	peeked, err := tr.Peek(ctx, key, 0, 0)
+	peeked, err := tr.Peek(ctx, key, 0, kvstore.NoMaxSeq)
 	peekRec.Record(time.Since(t0))
 	if err != nil || len(peeked) != items {
 		t.Fatalf("whole scope Peek(0): len=%d err=%v", len(peeked), err)
@@ -738,18 +738,28 @@ func runScopeIdxPerItem(t *testing.T, items, overwrites, itemBytes int) listBenc
 	}
 }
 
-// TestPerItemListSmoke verifies the per-item list reference implementation
-// matches whole-value semantics on a small dataset during normal `go test -race`.
+// TestPerItemListSmoke verifies kvstore.Table Push and Remove achieve
+// per-item WAL write amplification (<= 1.25x logical bytes, matching the
+// 1.0x-1.1x per-item model) on both loop_inbox and loop_scope_idx workloads.
 func TestPerItemListSmoke(t *testing.T) {
-	w := runInboxWholeValue(t, 10, 4<<10)
-	p := runInboxPerItem(t, 10, 4<<10)
-	if w.WALBytes <= p.WALBytes {
-		t.Fatalf("expected whole-value WAL bytes (%d) > per-item WAL bytes (%d)", w.WALBytes, p.WALBytes)
+	tblInbox := runInboxWholeValue(t, 50, 16<<10)
+	refInbox := runInboxPerItem(t, 50, 16<<10)
+	inboxWA := float64(tblInbox.WALBytes) / float64(tblInbox.LogicalBytes)
+	t.Logf("loop_inbox table WAL WA=%.3fx (%d / %d, ref=%.3fx)",
+		inboxWA, tblInbox.WALBytes, tblInbox.LogicalBytes, float64(refInbox.WALBytes)/float64(refInbox.LogicalBytes))
+	if inboxWA > 1.25 {
+		t.Fatalf("table inbox WAL write amp %.3fx > 1.25x (%d / %d, ref=%d)",
+			inboxWA, tblInbox.WALBytes, tblInbox.LogicalBytes, refInbox.WALBytes)
 	}
-	sw := runScopeIdxWholeValue(t, 20, 5, 1<<10)
-	sp := runScopeIdxPerItem(t, 20, 5, 1<<10)
-	if sw.WALBytes <= sp.WALBytes {
-		t.Fatalf("expected whole-value scope WAL bytes (%d) > per-item (%d)", sw.WALBytes, sp.WALBytes)
+
+	tblScope := runScopeIdxWholeValue(t, 100, 25, 2<<10)
+	refScope := runScopeIdxPerItem(t, 100, 25, 2<<10)
+	scopeWA := float64(tblScope.WALBytes) / float64(tblScope.LogicalBytes)
+	t.Logf("loop_scope_idx table WAL WA=%.3fx (%d / %d, ref=%.3fx)",
+		scopeWA, tblScope.WALBytes, tblScope.LogicalBytes, float64(refScope.WALBytes)/float64(refScope.LogicalBytes))
+	if scopeWA > 1.25 {
+		t.Fatalf("table scope WAL write amp %.3fx > 1.25x (%d / %d, ref=%d)",
+			scopeWA, tblScope.WALBytes, tblScope.LogicalBytes, refScope.WALBytes)
 	}
 }
 

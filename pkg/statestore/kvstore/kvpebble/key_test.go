@@ -262,3 +262,88 @@ func TestMetaRoundTrip(t *testing.T) {
 	_, err = decodeMeta(append(buf[:], 0))
 	require.ErrorIs(t, err, errBadMeta)
 }
+
+func TestListKeyLayoutAndRangeBounds(t *testing.T) {
+	var ffTenant [32]byte
+	for i := range ffTenant {
+		ffTenant[i] = 0xff
+	}
+	foo, err := kvstore.NewKey(ffTenant, kvstore.KindList, "ns", "foo")
+	require.NoError(t, err)
+	fooBar, err := kvstore.NewKey(ffTenant, kvstore.KindList, "ns", "foo_bar")
+	require.NoError(t, err)
+	nsA, err := kvstore.NewKey(ffTenant, kvstore.KindList, "a", "z")
+	require.NoError(t, err)
+	nsAB, err := kvstore.NewKey(ffTenant, kvstore.KindList, "ab", "a")
+	require.NoError(t, err)
+
+	// Item keys sort in ascending arrival order regardless of itemID.
+	seqs := []uint64{1, 2, 255, 256, 65535, 65536, 1 << 32, math.MaxUint64}
+	ids := []string{"", "z", "a", "item-256", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "b", "mid", "last"}
+	var prev []byte
+	for i, seq := range seqs {
+		var buf [maxPhysKeyLen]byte
+		k := bytes.Clone(encodeListItemKey(&buf, foo, seq, []byte(ids[i])))
+		if prev != nil {
+			require.Negative(t, bytes.Compare(prev, k), "seq %d did not sort after previous", seq)
+		}
+		prev = k
+	}
+
+	// Range delete bounds for foo cover every item and ID of foo, never touch
+	// foo's meta, and never overlap adjacent lists (even with 0xFF tenant).
+	var sBuf, eBuf [maxPhysKeyLen]byte
+	start, end := encodeListItemsRange(&sBuf, &eBuf, foo)
+	require.Negative(t, bytes.Compare(start, end))
+	require.Negative(t, bytes.Compare(end, keysEnd))
+
+	inRange := func(p []byte) bool {
+		return bytes.Compare(p, start) >= 0 && bytes.Compare(p, end) < 0
+	}
+
+	require.False(t, inRange(physKey(foo, suffixMeta)), "range must not touch list header meta")
+	for i, seq := range seqs {
+		var buf [maxPhysKeyLen]byte
+		require.True(t, inRange(encodeListItemKey(&buf, foo, seq, []byte(ids[i]))), "item seq %d must be in range", seq)
+	}
+	for _, id := range []string{"a", "ab", "item-1", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"} {
+		var buf [maxPhysKeyLen]byte
+		require.True(t, inRange(encodeListIDKeyString(&buf, foo, id)), "id %q must be in range", id)
+	}
+
+	for _, other := range []kvstore.Key{fooBar, nsA, nsAB} {
+		require.False(t, inRange(physKey(other, suffixMeta)))
+		var buf [maxPhysKeyLen]byte
+		require.False(t, inRange(encodeListItemKey(&buf, other, 1, []byte("a"))))
+		require.False(t, inRange(encodeListIDKeyString(&buf, other, "a")))
+	}
+
+	// No physical key across all 4 families is a prefix of another (each seq is unique per list).
+	var all [][]byte
+	for _, k := range []kvstore.Key{foo, fooBar, nsA, nsAB} {
+		all = append(all, physKey(k, suffixMeta))
+		for i, seq := range []uint64{1, 2, math.MaxUint64} {
+			var buf [maxPhysKeyLen]byte
+			all = append(all, bytes.Clone(encodeListItemKey(&buf, k, seq, []byte(ids[i]))))
+		}
+		for _, id := range []string{"a", "ab", "abc", "b"} {
+			var buf [maxPhysKeyLen]byte
+			all = append(all, bytes.Clone(encodeListIDKeyString(&buf, k, id)))
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return bytes.Compare(all[i], all[j]) < 0 })
+	for i := 1; i < len(all); i++ {
+		require.NotEqual(t, all[i-1], all[i])
+		require.False(t, bytes.HasPrefix(all[i], all[i-1]), "%x is a prefix of %x", all[i-1], all[i])
+	}
+
+	// List ID index value round-trip (seq + valLen).
+	var idVal [listIDValLen]byte
+	encodeListIDValue(&idVal, 0x0102030405060708, 0x11223344)
+	gotSeq, gotLen, err := decodeListIDValue(idVal[:])
+	require.NoError(t, err)
+	require.EqualValues(t, 0x0102030405060708, gotSeq)
+	require.EqualValues(t, 0x11223344, gotLen)
+	_, _, err = decodeListIDValue(idVal[:listIDValLen-1])
+	require.ErrorIs(t, err, errBadListSeq)
+}

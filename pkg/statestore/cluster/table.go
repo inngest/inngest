@@ -11,15 +11,17 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/oklog/ulid/v2"
 )
 
-// ShardKind distinguishes run-state shards from idempotency-key shards.
+// ShardKind distinguishes run-state, idempotency-key, and KV shards.
 type ShardKind uint8
 
 const (
 	ShardKindRun  ShardKind = 1
 	ShardKindIdem ShardKind = 2
+	ShardKindKV   ShardKind = 3
 )
 
 // String returns a human-readable label for a ShardKind.
@@ -29,6 +31,8 @@ func (k ShardKind) String() string {
 		return "run"
 	case ShardKindIdem:
 		return "idem"
+	case ShardKindKV:
+		return "kv"
 	default:
 		return fmt.Sprintf("unknown(%d)", k)
 	}
@@ -41,6 +45,8 @@ func ParseShardKind(name string) (ShardKind, error) {
 		return ShardKindRun, nil
 	case "idem":
 		return ShardKindIdem, nil
+	case "kv":
+		return ShardKindKV, nil
 	default:
 		return 0, fmt.Errorf("cluster: unknown shard kind %q", name)
 	}
@@ -51,12 +57,18 @@ func ParseShardKind(name string) (ShardKind, error) {
 type ShardKindSet uint32
 
 // knownShardKinds contains every kind that the table can place.
-const knownShardKinds = ShardKindSet(1<<ShardKindRun | 1<<ShardKindIdem)
+const knownShardKinds = ShardKindSet(1<<ShardKindRun | 1<<ShardKindIdem | 1<<ShardKindKV)
 
 // NewShardKindSet returns the set that accepts only the given kinds.
 func NewShardKindSet(kinds ...ShardKind) ShardKindSet {
 	var s ShardKindSet
 	for _, k := range kinds {
+		if k >= 32 {
+			// Keep an out-of-range kind invalid instead of letting the shift
+			// collapse to zero (which means "accepts every kind").
+			s |= 1 << 31
+			continue
+		}
 		s |= 1 << k
 	}
 	return s
@@ -64,6 +76,9 @@ func NewShardKindSet(kinds ...ShardKind) ShardKindSet {
 
 // Accepts reports whether a node with this set takes replicas of kind.
 func (s ShardKindSet) Accepts(kind ShardKind) bool {
+	if kind >= 32 || knownShardKinds&(1<<kind) == 0 {
+		return false
+	}
 	return s == 0 || s&(1<<kind) != 0
 }
 
@@ -171,8 +186,11 @@ type Table struct {
 	// IdemSlots maps each slot to the idem shard that owns its keys.  it is
 	// filled by CmdInit and no command changes it, so a key never moves to
 	// a different shard.
-	IdemSlots SlotTable        `json:"idem_slots"`
-	Epochs    []PlacementEpoch `json:"epochs"`
+	IdemSlots  SlotTable `json:"idem_slots"`
+	KVShardIDs []uint32  `json:"kv_shard_ids,omitempty"`
+	// KVSlots maps each slot to the KV shard that owns its keys.
+	KVSlots SlotTable        `json:"kv_slots"`
+	Epochs  []PlacementEpoch `json:"epochs"`
 }
 
 // LeaseTTL returns the cluster-authoritative monotonic lease duration, falling
@@ -231,6 +249,7 @@ type Command struct {
 	RF                  int       `json:"rf,omitempty"`
 	NumRunShards        int       `json:"num_run_shards,omitempty"`
 	NumIdemShards       int       `json:"num_idem_shards,omitempty"`
+	NumKVShards         int       `json:"num_kv_shards,omitempty"`
 	InitialEpochStartMS int64     `json:"initial_epoch_start_ms,omitempty"`
 	LeaseTTLMS          int64     `json:"lease_ttl_ms,omitempty"`
 	MaxDriftMS          int64     `json:"max_drift_ms,omitempty"`
@@ -351,6 +370,8 @@ func (t *Table) Clone() *Table {
 		RunShardIDs:    slices.Clone(t.RunShardIDs),
 		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
 		IdemSlots:      t.IdemSlots.Clone(),
+		KVShardIDs:     slices.Clone(t.KVShardIDs),
+		KVSlots:        t.KVSlots.Clone(),
 		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
@@ -377,6 +398,7 @@ func (t *Table) Clone() *Table {
 func (t *Table) normalize() {
 	slices.Sort(t.RunShardIDs)
 	slices.Sort(t.IdemShardIDs)
+	slices.Sort(t.KVShardIDs)
 	for i := range t.Epochs {
 		ep := &t.Epochs[i]
 		cum := make([]uint64, len(ep.Shards))
@@ -481,6 +503,26 @@ func (t *Table) RouteIdem(accountID, idemKey string) (ShardRow, bool) {
 	}
 	row, ok := t.Shards[shardID]
 	return row, ok
+}
+
+// RouteKV resolves a KV routing slot deterministically to its KV shard with
+// zero heap allocations.
+func (t *Table) RouteKV(slot uint16) (ShardRow, bool) {
+	if t == nil {
+		return ShardRow{}, false
+	}
+	shardID, ok := t.KVSlots.Route(slot)
+	if !ok {
+		return ShardRow{}, false
+	}
+	row, ok := t.Shards[shardID]
+	return row, ok
+}
+
+// RouteKVKey resolves a kvstore.Key deterministically to its KV shard with
+// zero heap allocations.
+func (t *Table) RouteKVKey(k kvstore.Key) (ShardRow, bool) {
+	return t.RouteKV(KVSlot(k))
 }
 
 // CheckCreateClockSkew rejects run creations whose ULID timestamp lies further
@@ -679,6 +721,9 @@ func (t *Table) applyInit(cmd Command) error {
 	if cmd.NumIdemShards < 0 {
 		return fmt.Errorf("%w: NumIdemShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumIdemShards)
 	}
+	if cmd.NumKVShards < 0 {
+		return fmt.Errorf("%w: NumKVShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumKVShards)
+	}
 	if cmd.LeaseTTLMS < 0 {
 		return fmt.Errorf("%w: LeaseTTLMS must be >= 0, got %d", ErrInvalidCommand, cmd.LeaseTTLMS)
 	}
@@ -718,6 +763,10 @@ func (t *Table) applyInit(cmd Command) error {
 	idemNodes := nodesAccepting(eligible, ShardKindIdem)
 	if cmd.NumIdemShards > 0 && len(idemNodes) < rf {
 		return fmt.Errorf("%w: need at least %d eligible nodes that accept idem shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(idemNodes))
+	}
+	kvNodes := nodesAccepting(eligible, ShardKindKV)
+	if cmd.NumKVShards > 0 && len(kvNodes) < rf {
+		return fmt.Errorf("%w: need at least %d eligible nodes that accept kv shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(kvNodes))
 	}
 
 	t.RF = rf
@@ -779,6 +828,28 @@ func (t *Table) applyInit(cmd Command) error {
 		t.IdemShardIDs = append(t.IdemShardIDs, id)
 	}
 	t.IdemSlots = NewEvenSlotTable(t.IdemShardIDs)
+
+	kvPrimaryCounts := map[string]int{}
+	kvReplicaCounts := map[string]int{}
+	kvAZCounts := map[string]int{}
+	for range cmd.NumKVShards {
+		replicas := placeReplicas(kvNodes, rf, kvPrimaryCounts, kvReplicaCounts, kvAZCounts)
+		id := t.nextShardID()
+		t.Shards[id] = ShardRow{
+			ShardID:          id,
+			Kind:             ShardKindKV,
+			Nonce:            t.nextNonce(),
+			Epoch:            1,
+			Term:             1,
+			MinCommittedTerm: 0,
+			Primary:          replicas[0],
+			PrimaryBootID:    t.Nodes[replicas[0]].BootID,
+			Replicas:         replicas,
+			InSync:           slices.Clone(replicas),
+		}
+		t.KVShardIDs = append(t.KVShardIDs, id)
+	}
+	t.KVSlots = NewEvenSlotTable(t.KVShardIDs)
 
 	t.Epochs = []PlacementEpoch{
 		{
@@ -1069,7 +1140,9 @@ func (t *Table) applyAddShards(cmd Command) error {
 	if kind == 0 {
 		kind = ShardKindRun
 	}
-	if kind != ShardKindRun && kind != ShardKindIdem {
+	switch kind {
+	case ShardKindRun, ShardKindIdem, ShardKindKV:
+	default:
 		return fmt.Errorf("%w: invalid shard kind %d", ErrInvalidCommand, kind)
 	}
 
@@ -1143,13 +1216,25 @@ func (t *Table) applyAddShards(cmd Command) error {
 			Replicas:         replicas,
 			InSync:           slices.Clone(replicas),
 		}
-		if kind == ShardKindRun {
+		switch kind {
+		case ShardKindRun:
 			t.RunShardIDs = append(t.RunShardIDs, id)
-		} else {
-			// a new idem shard gets no slots, so IdemSlots stays as it is and
-			// no key routes to a different shard.
+		case ShardKindIdem:
 			t.IdemShardIDs = append(t.IdemShardIDs, id)
+		case ShardKindKV:
+			t.KVShardIDs = append(t.KVShardIDs, id)
+		default:
+			return fmt.Errorf("%w: invalid shard kind %d", ErrInvalidCommand, kind)
 		}
+	}
+	// Populate the slot table when adding the first slot-routed shards to a
+	// cluster that initialized without them; once populated, existing slots
+	// remain immutable so keys never move to a different shard.
+	if kind == ShardKindIdem && len(t.IdemSlots.shards) == 0 {
+		t.IdemSlots = NewEvenSlotTable(t.IdemShardIDs)
+	}
+	if kind == ShardKindKV && len(t.KVSlots.shards) == 0 {
+		t.KVSlots = NewEvenSlotTable(t.KVShardIDs)
 	}
 	return nil
 }
@@ -1217,8 +1302,22 @@ func (t *Table) ValidateInvariants() error {
 	if err := t.IdemSlots.validate(ShardKindIdem, seenIdem); err != nil {
 		return err
 	}
-	if len(seenRun)+len(seenIdem) != len(t.Shards) {
-		return fmt.Errorf("shard index mismatch: run=%d idem=%d total=%d", len(seenRun), len(seenIdem), len(t.Shards))
+	seenKV := make(map[uint32]bool, len(t.KVShardIDs))
+	for _, id := range t.KVShardIDs {
+		if seenKV[id] {
+			return fmt.Errorf("duplicate kv shard ID %d", id)
+		}
+		seenKV[id] = true
+		s, ok := t.Shards[id]
+		if !ok || s.Kind != ShardKindKV {
+			return fmt.Errorf("kv shard ID %d missing or wrong kind", id)
+		}
+	}
+	if err := t.KVSlots.validate(ShardKindKV, seenKV); err != nil {
+		return err
+	}
+	if len(seenRun)+len(seenIdem)+len(seenKV) != len(t.Shards) {
+		return fmt.Errorf("shard index mismatch: run=%d idem=%d kv=%d total=%d", len(seenRun), len(seenIdem), len(seenKV), len(t.Shards))
 	}
 	for id, s := range t.Shards {
 		if s.ShardID != id {

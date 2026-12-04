@@ -32,7 +32,7 @@ type Runner interface {
 	Get(ctx context.Context, k kvstore.Key, dst []byte) (kvstore.Meta, []byte, error)
 	Set(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, error)
 	Delete(ctx context.Context, req kvstore.DeleteReq) error
-	Extend(ctx context.Context, k kvstore.Key, ttl time.Duration) error
+	Extend(ctx context.Context, k kvstore.Key, expiresAtMS int64) error
 	Push(ctx context.Context, req kvstore.PushReq) (bool, error)
 	Peek(ctx context.Context, k kvstore.Key, limit int, maxSeq uint64) ([]kvstore.Item, error)
 	Stat(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error)
@@ -389,6 +389,9 @@ type Config struct {
 	InboxItemBytes int
 	// BaseTTL is the loop state and inbox TTL (default 10m).
 	BaseTTL time.Duration
+	// Clock supplies wall time for computing absolute Extend deadlines.
+	// Defaults to sys.NewRealClock().
+	Clock sys.Clock
 	// RecordLatencies controls whether per-op timestamps are recorded.
 	// Defaults to true when using NewWorkload; disable in tight alloc microbenches
 	// only if desired (recording itself is 0-alloc when pre-sized).
@@ -427,6 +430,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.BaseTTL <= 0 {
 		c.BaseTTL = DefaultBaseTTL
+	}
+	if c.Clock == nil {
+		c.Clock = sys.NewRealClock()
 	}
 	return c
 }
@@ -615,10 +621,11 @@ func (wk *Worker) RunOneOnLoop(ctx context.Context, r Runner, idx int) error {
 	if expected > 0 {
 		for j := 0; j < cfg.ExtendsPerRun; j++ {
 			ttl := cfg.BaseTTL + time.Duration(j+1)*time.Minute
+			expiresAtMS := cfg.Clock.NowMS() + ttl.Milliseconds()
 			if rec {
 				t0 = time.Now()
 			}
-			err := r.Extend(ctx, e.stateKey, ttl)
+			err := r.Extend(ctx, e.stateKey, expiresAtMS)
 			if rec {
 				wk.stats.Ops[OpExtend].Record(time.Since(t0))
 			}
@@ -938,8 +945,8 @@ func (tr *TableRunner) Delete(ctx context.Context, req kvstore.DeleteReq) error 
 	return tr.table.Delete(ctx, req)
 }
 
-func (tr *TableRunner) Extend(ctx context.Context, k kvstore.Key, ttl time.Duration) error {
-	return tr.table.Extend(ctx, k, ttl)
+func (tr *TableRunner) Extend(ctx context.Context, k kvstore.Key, expiresAtMS int64) error {
+	return tr.table.Extend(ctx, k, expiresAtMS)
 }
 
 func (tr *TableRunner) Push(ctx context.Context, req kvstore.PushReq) (bool, error) {

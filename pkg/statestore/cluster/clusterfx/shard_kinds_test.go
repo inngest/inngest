@@ -20,17 +20,37 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
 		ClaimTTL:          24 * time.Hour,
-		ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem),
+		ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV),
 	}
 	require.NoError(t, cfg.Validate())
 
 	cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKind(7))
 	require.ErrorContains(t, cfg.Validate(), "unknown shard kind")
+
+	cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+	cfg.KVShardCount = -1
+	require.ErrorContains(t, cfg.Validate(), "KVShardCount")
+
+	cfg.KVShardCount = 1
+	require.ErrorContains(t, cfg.Validate(), "kv shards are not yet mountable on cluster nodes")
+	cfg.KVShardCount = 24
+	require.ErrorContains(t, cfg.Validate(), "kv shards are not yet mountable on cluster nodes")
+
+	cfg.KVShardCount = 0
+	require.NoError(t, cfg.Validate())
+}
+
+func TestShardKindLabel(t *testing.T) {
+	require.Equal(t, "run", shardKindLabel(cluster.ShardKindRun))
+	require.Equal(t, "idem", shardKindLabel(cluster.ShardKindIdem))
+	require.Equal(t, "kv", shardKindLabel(cluster.ShardKindKV))
+	require.Equal(t, "unknown", shardKindLabel(cluster.ShardKind(99)))
 }
 
 func TestInitHasNodes(t *testing.T) {
 	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
 	idemOnly := cluster.NewShardKindSet(cluster.ShardKindIdem)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
 	table := func(kinds ...cluster.ShardKindSet) *cluster.Table {
 		tbl := cluster.NewTable()
 		for i, k := range kinds {
@@ -44,18 +64,28 @@ func TestInitHasNodes(t *testing.T) {
 		return tbl
 	}
 
-	require.True(t, initHasNodes(table(0, 0), 2, 4))
-	require.True(t, initHasNodes(table(runOnly, runOnly, idemOnly, idemOnly), 2, 4))
-	require.True(t, initHasNodes(table(runOnly, 0, idemOnly), 2, 4))
-	require.False(t, initHasNodes(table(runOnly, runOnly, runOnly, idemOnly), 2, 4))
-	require.True(t, initHasNodes(table(runOnly, runOnly, runOnly, idemOnly), 2, 0), "a cluster with no idem shards needs no idem node")
-	require.False(t, initHasNodes(table(runOnly, idemOnly, idemOnly), 2, 4))
+	require.True(t, initHasNodes(table(0, 0), 2, 4, 0))
+	require.True(t, initHasNodes(table(0, 0), 2, 4, 8))
+	require.True(t, initHasNodes(table(runOnly, runOnly, idemOnly, idemOnly), 2, 4, 0))
+	require.False(t, initHasNodes(table(runOnly, runOnly, idemOnly, idemOnly), 2, 4, 8), "need kv-accepting nodes when kv shards requested")
+	require.True(t, initHasNodes(table(runOnly, runOnly, idemOnly, idemOnly, kvOnly, kvOnly), 2, 4, 8))
+	require.True(t, initHasNodes(table(runOnly, 0, idemOnly), 2, 4, 0))
+	require.False(t, initHasNodes(table(runOnly, runOnly, runOnly, idemOnly), 2, 4, 0))
+	require.True(t, initHasNodes(table(runOnly, runOnly, runOnly, idemOnly), 2, 0, 0), "a cluster with no idem shards needs no idem node")
+	require.False(t, initHasNodes(table(runOnly, idemOnly, idemOnly), 2, 4, 0))
 
-	draining := table(runOnly, runOnly, idemOnly, idemOnly)
+	draining := table(runOnly, runOnly, idemOnly, idemOnly, kvOnly, kvOnly)
 	row := draining.Nodes["d"]
 	row.Drain = true
 	draining.Nodes["d"] = row
-	require.False(t, initHasNodes(draining, 2, 4))
+	require.False(t, initHasNodes(draining, 2, 4, 8))
+
+	drainingKV := table(runOnly, runOnly, idemOnly, idemOnly, kvOnly, kvOnly)
+	kvRow := drainingKV.Nodes["f"]
+	kvRow.Drain = true
+	drainingKV.Nodes["f"] = kvRow
+	require.False(t, initHasNodes(drainingKV, 2, 4, 8))
+	require.True(t, initHasNodes(drainingKV, 2, 4, 0))
 }
 
 // the test starts one node that accepts only run shards and reads the node

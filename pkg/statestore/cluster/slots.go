@@ -6,15 +6,29 @@ import (
 	"slices"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
 // SlotCount is the number of hash slots in a SlotTable.  a route key always
 // has the same slot, so a change of this value moves every key.
 const SlotCount = 4096
 
+// Compile-time check that cluster.SlotCount and kvstore.SlotCount stay equal.
+const (
+	_ = uint(SlotCount - kvstore.SlotCount)
+	_ = uint(kvstore.SlotCount - SlotCount)
+)
+
 // SlotOf returns the slot of a route key.
 func SlotOf(routeKey []byte) uint16 {
 	return uint16(xxhash.Sum64(routeKey) & (SlotCount - 1))
+}
+
+// KVSlot returns the routing slot of k.  it hashes k's canonical route key
+// through SlotOf with zero heap allocations and always equals k.Slot().
+func KVSlot(k kvstore.Key) uint16 {
+	var buf [kvstore.MaxRouteKeyLen]byte
+	return SlotOf(k.AppendRouteKey(buf[:0]))
 }
 
 // IdemSlot returns the slot of an idempotency key.  the route key is

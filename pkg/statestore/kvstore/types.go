@@ -2,6 +2,7 @@ package kvstore
 
 import (
 	"errors"
+	"math"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
@@ -11,14 +12,17 @@ const (
 	// MaxPartLen is the most bytes a namespace or a name can have.
 	MaxPartLen = 32
 
-	// MaxValueBytes is the most bytes one value or one whole list can have.
-	// the store rejects a larger write with ErrTooLarge whatever limits the
-	// caller passes.  it must stay under the 40 MiB bulk frame of the cluster
-	// transport.
+	// MaxValueBytes is the most bytes one value or one list item value can
+	// have.  the store rejects a larger write with ErrTooLarge whatever limits
+	// the caller passes.  it must stay under the 40 MiB bulk frame of the
+	// cluster transport.
 	MaxValueBytes = 16 << 20
 
 	// SlotCount is the number of routing slots.  it is a power of two.
 	SlotCount = 4096
+
+	// NoMaxSeq is the upper bound that includes every list item.
+	NoMaxSeq uint64 = math.MaxUint64
 )
 
 var (
@@ -30,7 +34,7 @@ var (
 	// ErrFull means a push would take the list past the caller's item or
 	// byte limit.  nothing is written.
 	ErrFull = errors.New("statestore/kvstore: list full")
-	// ErrTooLarge means the value or the whole list would be larger than
+	// ErrTooLarge means a value or list item value is larger than
 	// MaxValueBytes.  nothing is written.
 	ErrTooLarge = errors.New("statestore/kvstore: value too large")
 	// ErrOverlayFull means the records that wait for the engine use the whole
@@ -64,8 +68,10 @@ type Key struct {
 // Meta is the small record of an entry.  Extend, a version check and Stat
 // read and write it without the value.
 type Meta struct {
-	// Version starts at 1 on the first write of a key and goes up by one on
-	// every later write of its value.  Extend does not change it.
+	// Version is a non-zero version that never repeats for a key, even across
+	// deletes and restarts.  a newly created key starts above every earlier
+	// LSN of its shard (lastLSN + 1), and every later overwrite of a live key
+	// raises it by one.  Extend does not change it.
 	Version uint64
 	// ExpiresAtMS is the unix time in milliseconds at which the entry reads
 	// as missing.  zero means no expiry.  the primary sets it and followers
@@ -96,16 +102,25 @@ type SetReq struct {
 	// Expected is the version the key must have.  zero means the key must
 	// not exist.  nil means no check.
 	Expected *uint64
-	// TTL is how long the entry lives after the write.  zero means no
-	// expiry, and removes an expiry the entry had.
+	// TTL is how long the entry lives after the write when ExpiresAtMS is
+	// zero.  zero means no expiry, and removes an expiry the entry had.
 	TTL time.Duration
+	// ExpiresAtMS is an absolute expiry in unix milliseconds.  when positive,
+	// it is used directly instead of TTL.  zero falls back to TTL.  a
+	// negative value is rejected with statestore.ErrInvalidArg.
+	ExpiresAtMS int64
 }
 
-// DeleteReq removes one value.  without Expected, a missing key is not an
-// error.
+// DeleteReq removes one value.  without Expected or ExpectedExpiresAtMS, a
+// missing key is not an error.
 type DeleteReq struct {
 	Key      Key
 	Expected *uint64
+	// ExpectedExpiresAtMS, when non-nil, requires the live entry's
+	// Meta.ExpiresAtMS to equal *ExpectedExpiresAtMS (zero for a missing or
+	// expired key, or a live key with no expiry).  a mismatch returns
+	// ErrConflict without deleting.
+	ExpectedExpiresAtMS *int64
 }
 
 // Item is one element of a list.
@@ -128,18 +143,28 @@ type PushReq struct {
 	// MaxBytes counts item values only.
 	MaxItems int
 	MaxBytes int64
-	// TTL is set on the list when the push adds or replaces an item.  zero
-	// means no expiry, and removes an expiry the list had.
+	// TTL is set on the list when the push adds or replaces an item and
+	// ExpiresAtMS is zero.  zero means no expiry, and removes an expiry the
+	// list had.
 	TTL time.Duration
+	// ExpiresAtMS is an absolute expiry in unix milliseconds.  when positive,
+	// it is used directly instead of TTL.  zero falls back to TTL.  a
+	// negative value is rejected with statestore.ErrInvalidArg.
+	ExpiresAtMS int64
 }
 
 // RemoveReq removes items by ID.  IDs that are not in the list are ignored.
 type RemoveReq struct {
 	Key Key
 	IDs []string
-	// TTL is set on the list the same way as for a push, and only when at
-	// least one item is removed.
+	// TTL is set on the list when at least one item is removed and
+	// ExpiresAtMS is zero.  zero means no expiry, and removes an expiry the
+	// list had.
 	TTL time.Duration
+	// ExpiresAtMS is an absolute expiry in unix milliseconds.  when positive,
+	// it is used directly instead of TTL.  zero falls back to TTL.  a
+	// negative value is rejected with statestore.ErrInvalidArg.
+	ExpiresAtMS int64
 }
 
 // ListStat describes a list without its items.  a missing list is the zero

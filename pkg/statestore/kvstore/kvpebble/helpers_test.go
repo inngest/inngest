@@ -20,12 +20,15 @@ type batchRec struct {
 }
 
 // streamGen makes a deterministic stream of Apply calls on a small set of
-// keys, so that puts, meta writes and deletes meet on the same keys.
+// keys, so that puts, meta writes, list item mutations and deletes meet on
+// the same keys.
 type streamGen struct {
-	rng  *rand.Rand
-	keys []kvstore.Key
-	live map[kvstore.Key]kvstore.Meta
-	lsn  uint64
+	rng      *rand.Rand
+	keys     []kvstore.Key
+	live     map[kvstore.Key]kvstore.Meta
+	listSeqs map[kvstore.Key]uint64
+	listIDs  map[kvstore.Key]map[string]uint64
+	lsn      uint64
 	// maxValue is the largest value length the stream contains.
 	maxValue int
 }
@@ -35,6 +38,8 @@ func newStreamGen(seed uint64, maxValue int) *streamGen {
 		rng:      rand.New(rand.NewPCG(seed, 0x9e3779b97f4a7c15)),
 		keys:     testKeys(),
 		live:     make(map[kvstore.Key]kvstore.Meta),
+		listSeqs: make(map[kvstore.Key]uint64),
+		listIDs:  make(map[kvstore.Key]map[string]uint64),
 		maxValue: maxValue,
 	}
 }
@@ -85,6 +90,20 @@ func (g *streamGen) value() []byte {
 	return fillBytes(g.rng, n)
 }
 
+func (g *streamGen) listItemValue() []byte {
+	var n int
+	switch p := g.rng.IntN(100); {
+	case p < 10:
+		n = 0
+	case p < 95:
+		n = 1 + g.rng.IntN(128)
+	default:
+		// Exercise >16 KiB value separation on list items too.
+		n = (16 << 10) + g.rng.IntN(max(1, g.maxValue-(16<<10)))
+	}
+	return fillBytes(g.rng, n)
+}
+
 func fillBytes(rng *rand.Rand, n int) []byte {
 	b := make([]byte, n+8)
 	for i := 0; i < n; i += 8 {
@@ -98,10 +117,89 @@ func (g *streamGen) next() batchRec {
 	rec := batchRec{
 		lsn: g.lsn,
 	}
+	itemIDs := []string{"i0", "i1", "i2", "item_a", ""}
 	for i, n := 0, 1+g.rng.IntN(6); i < n; i++ {
 		k := g.keys[g.rng.IntN(len(g.keys))]
 		prev, live := g.live[k]
 		p := g.rng.IntN(100)
+		if k.Kind == kvstore.KindList {
+			ids := g.listIDs[k]
+			switch {
+			case p < 25:
+				// Clear list items and header.
+				delete(g.live, k)
+				delete(g.listIDs, k)
+				rec.muts = append(rec.muts,
+					kvstore.Mutation{Op: kvstore.OpDeleteListItems, Key: k},
+					kvstore.Mutation{Op: kvstore.OpDelete, Key: k},
+				)
+			case p < 35 && len(ids) > 0:
+				// Delete one existing list item deterministically by smallest seq.
+				var delID string
+				var delSeq uint64
+				for id, seq := range ids {
+					if delSeq == 0 || seq < delSeq {
+						delID, delSeq = id, seq
+					}
+				}
+				delete(ids, delID)
+				dm := kvstore.Mutation{
+					Op:      kvstore.OpDeleteListItem,
+					Key:     k,
+					ItemSeq: delSeq,
+				}
+				dm.SetItemID(delID)
+				rec.muts = append(rec.muts, dm)
+				if len(ids) == 0 {
+					delete(g.live, k)
+					rec.muts = append(rec.muts, kvstore.Mutation{Op: kvstore.OpDelete, Key: k})
+				} else {
+					m := prev
+					m.Version++
+					m.Count = uint32(len(ids))
+					g.live[k] = m
+					rec.muts = append(rec.muts, kvstore.Mutation{Op: kvstore.OpSetMeta, Key: k, Meta: m})
+				}
+			default:
+				// Push or overwrite a list item and update header meta.
+				id := itemIDs[g.rng.IntN(len(itemIDs))]
+				if ids == nil {
+					ids = make(map[string]uint64)
+					g.listIDs[k] = ids
+				}
+				seq, exists := ids[id]
+				if id == "" || !exists {
+					g.listSeqs[k]++
+					seq = g.listSeqs[k]
+					if id != "" {
+						ids[id] = seq
+					}
+				}
+				v := g.listItemValue()
+				pm := kvstore.Mutation{
+					Op:      kvstore.OpPutListItem,
+					Key:     k,
+					ItemSeq: seq,
+					Value:   v,
+				}
+				pm.SetItemID(id)
+				m := kvstore.Meta{
+					Version: prev.Version + 1,
+					Count:   uint32(len(ids)),
+					Bytes:   prev.Bytes + uint64(len(v)),
+					LastSeq: g.listSeqs[k],
+				}
+				if g.rng.IntN(2) == 0 {
+					m.ExpiresAtMS = g.rng.Int64N(1 << 41)
+				}
+				g.live[k] = m
+				rec.muts = append(rec.muts,
+					pm,
+					kvstore.Mutation{Op: kvstore.OpSetMeta, Key: k, Meta: m},
+				)
+			}
+			continue
+		}
 		switch {
 		case p < 20 && live:
 			m := prev
@@ -126,11 +224,6 @@ func (g *streamGen) next() batchRec {
 			}
 			if g.rng.IntN(2) == 0 {
 				m.ExpiresAtMS = g.rng.Int64N(1 << 41)
-			}
-			if k.Kind == kvstore.KindList {
-				m.Count = g.rng.Uint32()
-				m.Bytes = g.rng.Uint64()
-				m.LastSeq = g.rng.Uint64()
 			}
 			g.live[k] = m
 			rec.muts = append(rec.muts, kvstore.Mutation{
@@ -191,7 +284,8 @@ func scanAll(t testing.TB, eng kvstore.Engine, limit int) map[kvstore.Key]kvstor
 }
 
 // requireSameState fails when got and want differ in the applied LSN, in the
-// meta or the value of a key, or in the set of meta records a scan returns.
+// meta, value, or list items of a key, or in the set of meta records a scan
+// returns.
 func requireSameState(t testing.TB, got, want kvstore.Engine, keys []kvstore.Key, scanLimit int) {
 	t.Helper()
 	require.Equal(t, want.AppliedLSN(), got.AppliedLSN(), "applied LSN")
@@ -202,6 +296,35 @@ func requireSameState(t testing.TB, got, want kvstore.Engine, keys []kvstore.Key
 		require.NoError(t, err)
 		require.Equal(t, wantOK, gotOK, "GetMeta found, key %s/%s", k.Namespace(), k.PartName())
 		require.Equal(t, wantMeta, gotMeta, "GetMeta, key %s/%s", k.Namespace(), k.PartName())
+
+		if k.Kind == kvstore.KindList {
+			var wantItems, gotItems []kvstore.Item
+			require.NoError(t, want.ScanListItems(k, 0, kvstore.NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+				wantItems = append(wantItems, kvstore.Item{ID: id, Seq: seq, Value: bytes.Clone(val)})
+				return true
+			}))
+			require.NoError(t, got.ScanListItems(k, 0, kvstore.NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+				gotItems = append(gotItems, kvstore.Item{ID: id, Seq: seq, Value: bytes.Clone(val)})
+				return true
+			}))
+			require.Len(t, gotItems, len(wantItems), "ScanListItems len, key %s/%s", k.Namespace(), k.PartName())
+			for i := range wantItems {
+				require.Equal(t, wantItems[i].Seq, gotItems[i].Seq)
+				require.Equal(t, wantItems[i].ID, gotItems[i].ID)
+				require.True(t, bytes.Equal(wantItems[i].Value, gotItems[i].Value),
+					"list item %d value differs on %s/%s", i, k.Namespace(), k.PartName())
+				if (i == 0 || i == len(wantItems)-1) && wantItems[i].ID != "" {
+					wSeq, wLen, wOK, err := want.GetListItemSeq(k, wantItems[i].ID)
+					require.NoError(t, err)
+					gSeq, gLen, gOK, err := got.GetListItemSeq(k, wantItems[i].ID)
+					require.NoError(t, err)
+					require.Equal(t, wOK, gOK)
+					require.Equal(t, wSeq, gSeq)
+					require.Equal(t, wLen, gLen)
+				}
+			}
+			continue
+		}
 
 		wantMeta, wantVal, wantOK, err := want.Get(k)
 		require.NoError(t, err)

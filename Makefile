@@ -171,9 +171,9 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with s
 	exit $$failed
 
 .PHONY: statestore-tla-conform
-statestore-tla-conform: ## Run Go trace conformance tests against StateStoreProtocol.tla & ReplicaActor.tla
+statestore-tla-conform: ## Run Go trace conformance tests against StateStoreProtocol.tla, ReplicaActor.tla & KVPipeline.tla
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform' ./pkg/statestore/cluster
+	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform' ./pkg/statestore/cluster
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
@@ -183,3 +183,8 @@ statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_S
 
 .PHONY: statestore-tla-all
 statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ## Run all statestore TLA+ model checks, bug checks, and trace conformance
+
+.PHONY: statestore-lockrank
+statestore-lockrank: ## Run the statestore KV tests with the lock-order checker of pkg/statestore/internal/lockrank
+	go test -count=1 -race -tags lockrank ./pkg/statestore/internal/lockrank/ ./pkg/statestore/kvstore/
+	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform' ./pkg/statestore/cluster/

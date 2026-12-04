@@ -16,6 +16,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/stretchr/testify/require"
 )
 
@@ -830,4 +831,185 @@ func TestScanMetaReadsNoBlobValues(t *testing.T) {
 		keys, keys*size>>20, on, off)
 	require.Less(t, on, int64(256<<10))
 	require.Greater(t, off, int64(keys*size))
+}
+
+type pebbleTestLog struct {
+	mu   sync.Mutex
+	next uint64
+}
+
+func (l *pebbleTestLog) Stage([]byte) (kvstore.Staged, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.next++
+	return kvstore.Staged{LSN: l.next}, nil
+}
+
+func (l *pebbleTestLog) Finish(context.Context, kvstore.Staged) error { return nil }
+
+func (l *pebbleTestLog) WaitCommitted(context.Context, uint64) error { return nil }
+
+func TestExtendPreservesValueLenAndEmptySuffixApplyAcrossRestart(t *testing.T) {
+	fs := vfs.NewMem()
+	opts := Options{
+		Dir:   "shard",
+		FS:    fs,
+		Cache: testCache(t),
+	}
+	e := mustOpen(t, opts)
+	log := &pebbleTestLog{}
+	clk := sys.NewRealClock()
+	tbl, err := kvstore.NewTable(kvstore.TableOptions{
+		Engine: e,
+		Log:    log,
+		Clock:  clk,
+	})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "ext")
+	val := bytes.Repeat([]byte("pebble-val-"), 50)
+	m1, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: val, TTL: time.Minute})
+	require.NoError(t, err)
+	require.Equal(t, uint32(len(val)), m1.ValueLen)
+
+	require.NoError(t, tbl.Extend(ctx, k, clk.NowMS()+(2*time.Hour).Milliseconds()))
+	require.NoError(t, tbl.Commit(2))
+
+	gotMeta, ok, err := e.GetMeta(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, uint32(len(val)), gotMeta.ValueLen)
+	require.Greater(t, gotMeta.ExpiresAtMS, m1.ExpiresAtMS)
+
+	// Advance commit past LSN 2 with no KV overlay records (trailing non-KV records).
+	tbl.AdvanceCommit(6)
+	require.NoError(t, tbl.Apply(6))
+	require.EqualValues(t, 6, e.AppliedLSN())
+
+	flushed, err := e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 6, flushed)
+	require.NoError(t, e.Close())
+
+	// Reopen and verify both ValueLen after OpSetMeta and marker after empty-suffix Apply survived.
+	e2 := mustOpen(t, opts)
+	defer func() { require.NoError(t, e2.Close()) }()
+	require.EqualValues(t, 6, e2.AppliedLSN())
+
+	reMeta, ok, err := e2.GetMeta(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, gotMeta, reMeta)
+
+	reGetMeta, pin, ok, err := e2.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, gotMeta, reGetMeta)
+	require.Equal(t, val, pin.Bytes)
+	pin.Release()
+}
+
+func TestListItemsDeleteRangeAndScanMetaSkip(t *testing.T) {
+	e := memEngine(t, Options{})
+	foo := mustKey(t, 1, kvstore.KindList, "ns", "foo")
+	fooBar := mustKey(t, 1, kvstore.KindList, "ns", "foo_bar")
+	vk := mustKey(t, 1, kvstore.KindValue, "ns", "foo")
+
+	bigVal := bytes.Repeat([]byte("LARGE-LIST-ITEM-"), 2048) // 32 KiB -> blob separated
+	putItem := func(k kvstore.Key, seq uint64, id string, val []byte) kvstore.Mutation {
+		m := kvstore.Mutation{Op: kvstore.OpPutListItem, Key: k, ItemSeq: seq, Value: val}
+		m.SetItemID(id)
+		return m
+	}
+
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		put(vk, 1, []byte("val")),
+		putItem(foo, 10, "a", []byte("alpha")),
+		putItem(foo, 20, "b", bigVal),
+		putItem(foo, 30, "", []byte("trace")),
+		{Op: kvstore.OpSetMeta, Key: foo, Meta: kvstore.Meta{Version: 1, Count: 3, Bytes: uint64(10 + len(bigVal)), LastSeq: 30}},
+		putItem(fooBar, 1, "x", []byte("keep-me")),
+		{Op: kvstore.OpSetMeta, Key: fooBar, Meta: kvstore.Meta{Version: 1, Count: 1, Bytes: 7, LastSeq: 1}},
+	}, 1))
+	_, err := e.Flush()
+	require.NoError(t, err)
+
+	// ScanMeta with small page size returns all 3 meta keys without visiting items.
+	scanned := scanAll(t, e, 1)
+	require.Len(t, scanned, 3)
+	require.Contains(t, scanned, vk)
+	require.Contains(t, scanned, foo)
+	require.Contains(t, scanned, fooBar)
+
+	// ScanListItems respects minSeq, maxSeq, and ascending order.
+	var gotSeqs []uint64
+	require.NoError(t, e.ScanListItems(foo, 0, 20, func(seq uint64, id string, val []byte) bool {
+		gotSeqs = append(gotSeqs, seq)
+		if seq == 20 {
+			require.Equal(t, "b", id)
+			require.Equal(t, bigVal, val)
+		}
+		return true
+	}))
+	require.Equal(t, []uint64{10, 20}, gotSeqs)
+
+	gotSeqs = gotSeqs[:0]
+	require.NoError(t, e.ScanListItems(foo, 15, kvstore.NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+		gotSeqs = append(gotSeqs, seq)
+		if seq == 30 {
+			require.Equal(t, "", id)
+			require.Equal(t, []byte("trace"), val)
+		}
+		return true
+	}))
+	require.Equal(t, []uint64{20, 30}, gotSeqs)
+
+	// maxSeq == 0 or minSeq > maxSeq returns nothing.
+	for _, bounds := range [][2]uint64{{0, 0}, {21, 20}} {
+		called := false
+		require.NoError(t, e.ScanListItems(foo, bounds[0], bounds[1], func(uint64, string, []byte) bool {
+			called = true
+			return true
+		}))
+		require.False(t, called)
+	}
+
+	// GetListItemSeq returns both seq and value byte length.
+	seqB, lenB, ok, err := e.GetListItemSeq(foo, "b")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 20, seqB)
+	require.EqualValues(t, len(bigVal), lenB)
+
+	// OpDeleteListItems on foo deletes foo's items & IDs without touching
+	// foo's meta (until OpDelete) or fooBar's items.
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{Op: kvstore.OpDeleteListItems, Key: foo},
+	}, 2))
+	_, ok, err = e.GetMeta(foo)
+	require.NoError(t, err)
+	require.True(t, ok, "OpDeleteListItems must not delete list header meta")
+	_, _, ok, err = e.GetListItemSeq(foo, "a")
+	require.NoError(t, err)
+	require.False(t, ok)
+	var remaining []uint64
+	require.NoError(t, e.ScanListItems(foo, 0, kvstore.NoMaxSeq, func(seq uint64, _ string, _ []byte) bool {
+		remaining = append(remaining, seq)
+		return true
+	}))
+	require.Empty(t, remaining)
+
+	// Adjacent list foo_bar is completely intact.
+	seq, valLen, ok, err := e.GetListItemSeq(fooBar, "x")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 1, seq)
+	require.EqualValues(t, len("keep-me"), valLen)
+	var fooBarItems []kvstore.Item
+	require.NoError(t, e.ScanListItems(fooBar, 0, kvstore.NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+		fooBarItems = append(fooBarItems, kvstore.Item{ID: id, Seq: seq, Value: bytes.Clone(val)})
+		return true
+	}))
+	require.Equal(t, []kvstore.Item{{ID: "x", Seq: 1, Value: []byte("keep-me")}}, fooBarItems)
 }

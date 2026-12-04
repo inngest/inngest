@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -97,7 +99,7 @@ func TestOverlayBudget(t *testing.T) {
 	_, err = tbl.Set(bg, SetReq{Key: valueKey(t, 1, "e"), Value: val})
 	wantErr(t, err, ErrOverlayFull)
 	wantErr(t, tbl.Delete(bg, DeleteReq{Key: keys[0]}), ErrOverlayFull)
-	wantErr(t, tbl.Extend(bg, keys[0], 2*time.Hour), ErrOverlayFull)
+	wantErr(t, tbl.Extend(bg, keys[0], clk.NowMS()+(2*time.Hour).Milliseconds()), ErrOverlayFull)
 	_, err = tbl.Push(bg, PushReq{Key: listKey(t, 1, "l"), Item: testItem(1)})
 	wantErr(t, err, ErrOverlayFull)
 	if log.last() != 4 || tbl.OverlayBytes() != 4*putCost {
@@ -118,7 +120,7 @@ func TestOverlayBudget(t *testing.T) {
 	if got := tbl.OverlayBytes(); got != 3*putCost {
 		t.Fatalf("overlay uses %d bytes after Commit(1), want %d", got, 3*putCost)
 	}
-	if err := tbl.Extend(bg, keys[0], 2*time.Hour); err != nil {
+	if err := tbl.Extend(bg, keys[0], clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
 		t.Fatalf("Extend after Commit: %v", err)
 	}
 	if got := tbl.OverlayBytes(); got != 3*putCost+recCost {
@@ -164,7 +166,7 @@ func TestReadWaitsForCommit(t *testing.T) {
 		log.commitTo(lsn)
 		return nil
 	}
-	wantItems(t, mustPeek(t, tbl, lk, 0, 0), []Item{seqItem(1, 1)})
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{seqItem(1, 2)})
 	if st := mustStat(t, tbl, lk); st.Count != 1 {
 		t.Fatalf("stat %+v", st)
 	}
@@ -301,7 +303,7 @@ func TestNoWriteAnswerWaitsForCommit(t *testing.T) {
 			name: "Extend of a key with no expiry",
 			lsn:  1,
 			op: func(e env) error {
-				return e.tbl.Extend(bg, k, time.Hour)
+				return e.tbl.Extend(bg, k, 1_000+time.Hour.Milliseconds())
 			},
 			gone: ErrNotFound,
 		},
@@ -399,7 +401,7 @@ func TestWriteDecidesOnUncommittedRecord(t *testing.T) {
 			_, err := tbl.Set(bg, SetReq{Key: k, Value: []byte("v2"), Expected: new(uint64(1)), TTL: time.Second})
 			return err
 		},
-		func() error { return tbl.Extend(bg, k, time.Minute) },
+		func() error { return tbl.Extend(bg, k, clk.NowMS()+time.Minute.Milliseconds()) },
 		func() error {
 			_, err := tbl.Set(bg, SetReq{Key: k, Value: []byte("v3"), Expected: new(uint64(2))})
 			return err
@@ -432,11 +434,11 @@ func TestWriteDecidesOnUncommittedRecord(t *testing.T) {
 	log.commitTo(log.last())
 	mustCommit(t, tbl, log.last())
 	meta, val := mustGet(t, tbl, k)
-	wantMeta(t, meta, 1, clk.ms.Load()+1000, 2)
+	wantMeta(t, meta, 6, clk.ms.Load()+1000, 2)
 	if string(val) != "n1" {
 		t.Fatalf("value %q", val)
 	}
-	wantItems(t, mustPeek(t, tbl, lk, 0, 0), []Item{seqItem(4, 1)})
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{seqItem(4, 12)})
 }
 
 func TestTruncate(t *testing.T) {
@@ -470,12 +472,16 @@ func TestTruncate(t *testing.T) {
 		t.Fatalf("key a is version %d value %q after the truncate, want version 2 value a2", meta.Version, val)
 	}
 	wantNotFound(t, tbl, b)
-	wantItems(t, mustPeek(t, tbl, lk, 0, 0), []Item{seqItem(1, 1)})
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{seqItem(1, 2)})
 
 	// the next write gets the LSN after the truncate point and builds on
 	// the state that is left.
 	wantMeta(t, mustSet(t, tbl, SetReq{Key: a, Value: []byte("a4"), Expected: new(uint64(2))}), 3, 0, 2)
-	wantMeta(t, mustSet(t, tbl, SetReq{Key: b, Value: []byte("b2"), Expected: new(uint64(0))}), 1, 0, 2)
+	bMeta := mustSet(t, tbl, SetReq{Key: b, Value: []byte("b2"), Expected: new(uint64(0))})
+	if bMeta.Version <= 3 {
+		t.Fatalf("new key b after truncate got version %d, want > 3", bMeta.Version)
+	}
+	wantMeta(t, bMeta, bMeta.Version, 0, 2)
 	mustPush(t, tbl, PushReq{Key: lk, Item: testItem(3)})
 	if log.last() != 6 {
 		t.Fatalf("last LSN %d, want 6", log.last())
@@ -485,8 +491,8 @@ func TestTruncate(t *testing.T) {
 		t.Fatalf("applied LSN %d and %d overlay bytes", eng.AppliedLSN(), tbl.OverlayBytes())
 	}
 	requireRow(t, eng, a, 3, "a4")
-	requireRow(t, eng, b, 1, "b2")
-	wantItems(t, mustPeek(t, tbl, lk, 0, 0), []Item{seqItem(1, 1), seqItem(3, 2)})
+	requireRow(t, eng, b, bMeta.Version, "b2")
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{seqItem(1, 2), seqItem(3, 6)})
 
 	// a truncate of everything that is not applied leaves the engine.
 	log.stalled = true
@@ -522,13 +528,13 @@ func TestCommitBatches(t *testing.T) {
 		mustSet(t, tbl, SetReq{Key: k(i), Value: val(400), TTL: time.Hour})
 	}
 	mustSet(t, tbl, SetReq{Key: k(6), Value: val(5000)})
-	if err := tbl.Extend(bg, k(1), 2*time.Hour); err != nil {
+	if err := tbl.Extend(bg, k(1), clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	if err := tbl.Delete(bg, DeleteReq{Key: k(2)}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if err := tbl.Extend(bg, k(3), 2*time.Hour); err != nil {
+	if err := tbl.Extend(bg, k(3), clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 
@@ -623,7 +629,7 @@ func TestStageErrorWritesNothing(t *testing.T) {
 	log.stageErr = fenced
 	_, err := tbl.Set(bg, SetReq{Key: k, Value: []byte("v2")})
 	wantErr(t, err, fenced)
-	wantErr(t, tbl.Extend(bg, k, time.Hour), fenced)
+	wantErr(t, tbl.Extend(bg, k, clk.NowMS()+time.Hour.Milliseconds()), fenced)
 	wantErr(t, tbl.Delete(bg, DeleteReq{Key: k}), fenced)
 	_, err = tbl.Push(bg, PushReq{Key: lk, Item: testItem(2)})
 	wantErr(t, err, fenced)
@@ -640,7 +646,7 @@ func TestStageErrorWritesNothing(t *testing.T) {
 		t.Fatalf("value %q", val)
 	}
 	wantMeta(t, mustSet(t, tbl, SetReq{Key: k, Value: []byte("v2"), Expected: new(uint64(1))}), 2, 0, 2)
-	wantItems(t, mustPeek(t, tbl, lk, 0, 0), []Item{seqItem(1, 1)})
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{seqItem(1, 2)})
 	mustCommit(t, tbl, log.last())
 	if eng.AppliedLSN() != 3 || tbl.OverlayBytes() != 0 {
 		t.Fatalf("applied LSN %d and %d overlay bytes", eng.AppliedLSN(), tbl.OverlayBytes())
@@ -671,7 +677,7 @@ func TestAddReplicated(t *testing.T) {
 	mustSet(t, primary, SetReq{Key: a, Value: []byte("a1"), TTL: time.Minute})
 	mustSet(t, primary, SetReq{Key: b, Value: []byte("b1")})
 	mustPush(t, primary, PushReq{Key: lk, Item: testItem(1), TTL: time.Hour})
-	if err := primary.Extend(bg, a, time.Hour); err != nil {
+	if err := primary.Extend(bg, a, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	mustSet(t, primary, SetReq{Key: a, Value: []byte{}, Expected: new(uint64(1))})
@@ -749,7 +755,7 @@ func TestFollowerOverlayThenPrimary(t *testing.T) {
 	a := valueKey(t, 1, "a")
 	lk := listKey(t, 1, "l")
 	mustSet(t, src, SetReq{Key: a, Value: []byte("a1"), TTL: time.Minute})
-	if err := src.Extend(bg, a, time.Hour); err != nil {
+	if err := src.Extend(bg, a, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	mustPush(t, src, PushReq{Key: lk, Item: testItem(1)})
@@ -777,7 +783,7 @@ func TestFollowerOverlayThenPrimary(t *testing.T) {
 	}
 	wantMeta(t, mustSet(t, tbl, SetReq{Key: a, Value: []byte("a22"), Expected: new(uint64(1))}), 2, 0, 3)
 	mustPush(t, tbl, PushReq{Key: lk, Item: testItem(2)})
-	wantItems(t, mustPeek(t, tbl, lk, 0, 0), []Item{seqItem(1, 1), seqItem(2, 2)})
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{seqItem(1, 3), seqItem(2, 5)})
 	mustCommit(t, tbl, log.last())
 	requireRow(t, eng, a, 2, "a22")
 }
@@ -791,17 +797,18 @@ func TestGetThroughMetaRecords(t *testing.T) {
 	now := clk.ms.Load()
 
 	// the value of a is in the engine and the value of b is in the overlay.
-	mustSet(t, tbl, SetReq{Key: a, Value: []byte("in engine"), TTL: time.Second})
+	aMeta := mustSet(t, tbl, SetReq{Key: a, Value: []byte("in engine"), TTL: time.Second})
 	mustCommit(t, tbl, log.last())
-	mustSet(t, tbl, SetReq{Key: b, Value: []byte("in overlay"), TTL: time.Second})
+	bMeta := mustSet(t, tbl, SetReq{Key: b, Value: []byte("in overlay"), TTL: time.Second})
+	wantVers := []uint64{aMeta.Version, bMeta.Version}
 	for i, k := range []Key{a, b} {
 		want := []string{"in engine", "in overlay"}[i]
 		for j := 1; j <= 3; j++ {
-			if err := tbl.Extend(bg, k, time.Duration(j)*time.Minute); err != nil {
+			if err := tbl.Extend(bg, k, now+int64(j)*time.Minute.Milliseconds()); err != nil {
 				t.Fatalf("Extend: %v", err)
 			}
 			meta, val := mustGet(t, tbl, k)
-			wantMeta(t, meta, 1, now+int64(j)*60_000, len(want))
+			wantMeta(t, meta, wantVers[i], now+int64(j)*60_000, len(want))
 			if string(val) != want {
 				t.Fatalf("value %q, want %q", val, want)
 			}
@@ -811,7 +818,7 @@ func TestGetThroughMetaRecords(t *testing.T) {
 	// the same after the engine has every record.
 	mustCommit(t, tbl, log.last())
 	meta, val := mustGet(t, tbl, b)
-	wantMeta(t, meta, 1, now+180_000, 10)
+	wantMeta(t, meta, bMeta.Version, now+180_000, 10)
 	if string(val) != "in overlay" {
 		t.Fatalf("value %q", val)
 	}
@@ -877,11 +884,17 @@ func TestSweep(t *testing.T) {
 	if got := log.last() - staged; got != 12 {
 		t.Fatalf("the sweep staged %d records, want 12", got)
 	}
-	// every record of the sweep is a delete.
+	// every record of the sweep is a value delete or a list items+header delete.
 	for lsn := staged + 1; lsn <= log.last(); lsn++ {
 		muts, err := DecodeMutations(nil, log.record(lsn).payload)
-		if err != nil || len(muts) != 1 || muts[0].Op != OpDelete {
-			t.Fatalf("sweep record at LSN %d: %d mutations, err %v", lsn, len(muts), err)
+		if err != nil {
+			t.Fatalf("sweep record at LSN %d: err %v", lsn, err)
+		}
+		switch {
+		case len(muts) == 1 && muts[0].Key.Kind == KindValue && muts[0].Op == OpDelete:
+		case len(muts) == 2 && muts[0].Key.Kind == KindList && muts[0].Op == OpDeleteListItems && muts[1].Op == OpDelete:
+		default:
+			t.Fatalf("sweep record at LSN %d: unexpected mutations %+v", lsn, muts)
 		}
 	}
 
@@ -903,7 +916,12 @@ func TestSweep(t *testing.T) {
 	if _, val := mustGet(t, tbl, valueKey(t, 1, name(0))); string(val) != "new" {
 		t.Fatalf("the sweep deleted a key with a new value")
 	}
-	wantItems(t, mustPeek(t, tbl, listKey(t, 1, name(0)), 0, 0), []Item{seqItem(9, 1)})
+	lk0 := listKey(t, 1, name(0))
+	lk0Stat := mustStat(t, tbl, lk0)
+	if lk0Stat.Count != 1 || lk0Stat.LastSeq <= 1 {
+		t.Fatalf("list stat after push to expired list: %+v", lk0Stat)
+	}
+	wantItems(t, mustPeek(t, tbl, lk0, 0, NoMaxSeq), []Item{seqItem(9, lk0Stat.LastSeq)})
 
 	// a bad limit is an error, and the cursor comes back.
 	cur := []byte("cursor")
@@ -1031,7 +1049,7 @@ func TestStagedPayloadStableUntilFinish(t *testing.T) {
 		mustCommit(t, tbl, lsn)
 		for i := range 4 {
 			mustSet(t, tbl, SetReq{Key: valueKey(t, 2, fmt.Sprintf("o%d", i)), Value: other, TTL: time.Hour})
-			if err := tbl.Extend(bg, valueKey(t, 2, fmt.Sprintf("o%d", i)), 2*time.Hour); err != nil {
+			if err := tbl.Extend(bg, valueKey(t, 2, fmt.Sprintf("o%d", i)), clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
 				t.Fatalf("Extend: %v", err)
 			}
 			if err := tbl.Delete(bg, DeleteReq{Key: valueKey(t, 2, fmt.Sprintf("o%d", i))}); err != nil {
@@ -1040,7 +1058,7 @@ func TestStagedPayloadStableUntilFinish(t *testing.T) {
 		}
 	}
 	mustSet(t, tbl, SetReq{Key: a, Value: val, TTL: time.Hour})
-	if err := tbl.Extend(bg, a, 2*time.Hour); err != nil {
+	if err := tbl.Extend(bg, a, clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "x", Value: val}})
@@ -1056,11 +1074,12 @@ func TestStagedPayloadStableUntilFinish(t *testing.T) {
 	}
 }
 
-// hookEngine calls onGet one time before a Get, and sends on applied after
-// each Apply.
+// hookEngine calls onGet/onScan one time before a Get/ScanListItems, and sends
+// on applied after each Apply.
 type hookEngine struct {
 	*MemEngine
 	onGet   func()
+	onScan  func()
 	applied chan struct{}
 }
 
@@ -1070,6 +1089,14 @@ func (e *hookEngine) Get(k Key) (Meta, Pinned, bool, error) {
 		f()
 	}
 	return e.MemEngine.Get(k)
+}
+
+func (e *hookEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	if f := e.onScan; f != nil {
+		e.onScan = nil
+		f()
+	}
+	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
 }
 
 func (e *hookEngine) Apply(muts []Mutation, lsn uint64) error {
@@ -1099,7 +1126,7 @@ func TestReadDuringCommit(t *testing.T) {
 	mustSet(t, tbl, SetReq{Key: k, Value: []byte("v1"), TTL: time.Second})
 	mustCommit(t, tbl, 1)
 	log.stalled = true
-	if err := tbl.Extend(bg, k, time.Hour); !errors.Is(err, errLogStalled) {
+	if err := tbl.Extend(bg, k, clk.NowMS()+time.Hour.Milliseconds()); !errors.Is(err, errLogStalled) {
 		t.Fatalf("Extend: %v", err)
 	}
 
@@ -1137,5 +1164,594 @@ func TestReadDuringCommit(t *testing.T) {
 	}
 	if eng.onGet != nil {
 		t.Fatalf("the read did not ask the engine for the value")
+	}
+}
+
+func TestExtendPreservesValueLenAcrossReplayAndRestart(t *testing.T) {
+	clk := newFakeClock(1_000_000)
+	primary, peng, plog := newTestTable(t, clk)
+	k := valueKey(t, 1, "big")
+	val := bytes.Repeat([]byte("z"), 137)
+
+	m1 := mustSet(t, primary, SetReq{Key: k, Value: val, TTL: time.Minute})
+	wantMeta(t, m1, m1.Version, clk.ms.Load()+60_000, len(val))
+	mustCommit(t, primary, plog.last())
+
+	clk.advance(10 * time.Second)
+	wantExp := clk.ms.Load() + 120_000
+	if err := primary.Extend(bg, k, wantExp); err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	// Overlay Get sees preserved ValueLen.
+	gotMeta, gotVal := mustGet(t, primary, k)
+	wantMeta(t, gotMeta, m1.Version, wantExp, len(val))
+	if !bytes.Equal(gotVal, val) {
+		t.Fatalf("value mismatch")
+	}
+	// After Commit, engine GetMeta directly preserves ValueLen.
+	mustCommit(t, primary, plog.last())
+	engMeta, ok, err := peng.GetMeta(k)
+	if err != nil || !ok {
+		t.Fatalf("GetMeta: ok=%v err=%v", ok, err)
+	}
+	wantMeta(t, engMeta, m1.Version, wantExp, len(val))
+
+	// Follower WAL replay preserves ValueLen.
+	follower, feng, _ := newTestTable(t, newFakeClock(42))
+	for lsn := uint64(1); lsn <= plog.last(); lsn++ {
+		if err := follower.AddReplicated(lsn, plog.record(lsn).payload); err != nil {
+			t.Fatalf("AddReplicated(%d): %v", lsn, err)
+		}
+	}
+	mustCommit(t, follower, plog.last())
+	fMeta, ok, err := feng.GetMeta(k)
+	if err != nil || !ok {
+		t.Fatalf("follower GetMeta: ok=%v err=%v", ok, err)
+	}
+	wantMeta(t, fMeta, m1.Version, wantExp, len(val))
+
+	// Crash + replay from WAL preserves ValueLen.
+	peng.Crash()
+	restarted, err := NewTable(TableOptions{Engine: peng, Log: newFakeLog(), Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	for lsn := peng.AppliedLSN() + 1; lsn <= plog.last(); lsn++ {
+		if err := restarted.AddReplicated(lsn, plog.record(lsn).payload); err != nil {
+			t.Fatalf("replay AddReplicated(%d): %v", lsn, err)
+		}
+	}
+	mustCommit(t, restarted, plog.last())
+	rMeta, ok, err := peng.GetMeta(k)
+	if err != nil || !ok {
+		t.Fatalf("restarted GetMeta: ok=%v err=%v", ok, err)
+	}
+	wantMeta(t, rMeta, m1.Version, wantExp, len(val))
+}
+
+func TestVersionMonotonicAcrossDeleteAndRestart(t *testing.T) {
+	clk := newFakeClock(1_000_000)
+	tbl, eng, log := newTestTable(t, clk)
+	k := valueKey(t, 1, "reuse")
+
+	m1 := mustSet(t, tbl, SetReq{Key: k, Value: []byte("v1")})
+	m2 := mustSet(t, tbl, SetReq{Key: k, Value: []byte("v2")})
+	if m2.Version != m1.Version+1 {
+		t.Fatalf("overwrite version %d, want %d", m2.Version, m1.Version+1)
+	}
+	if err := tbl.Delete(bg, DeleteReq{Key: k}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	mustCommit(t, tbl, log.last())
+	if _, err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Simulate restart with a fresh Table seeded via SetLastLSN
+	// (including trailing non-KV WAL records past eng.AppliedLSN).
+	walTip := log.last() + 5
+	restarted, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    newFakeLog(),
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	restarted.SetLastLSN(walTip)
+	m3 := mustSet(t, restarted, SetReq{Key: k, Value: []byte("v3")})
+	if m3.Version <= m2.Version || m3.Version != walTip+1 {
+		t.Fatalf("recreated version after restart = %d, want %d (> %d)", m3.Version, walTip+1, m2.Version)
+	}
+
+	// SetLastLSN monotonically advances the version floor.
+	restarted.SetLastLSN(walTip + 20)
+	k2 := valueKey(t, 1, "fresh")
+	mk2 := mustSet(t, restarted, SetReq{Key: k2, Value: []byte("x")})
+	if mk2.Version != walTip+21 {
+		t.Fatalf("k2 version = %d, want %d", mk2.Version, walTip+21)
+	}
+}
+
+func TestAdvanceCommitAndApplySplit(t *testing.T) {
+	t.Run("advance_unblocks_reads_and_apply_clamps_to_committed", func(t *testing.T) {
+		tbl, eng, log, _ := stalledTable(t)
+		k1 := valueKey(t, 1, "k1")
+		k2 := valueKey(t, 1, "k2")
+
+		_, err := tbl.Set(bg, SetReq{Key: k1, Value: []byte("v1")})
+		wantErr(t, err, errLogStalled)
+		_, err = tbl.Set(bg, SetReq{Key: k2, Value: []byte("v2")})
+		wantErr(t, err, errLogStalled)
+
+		// Apply before AdvanceCommit must not apply anything to the engine.
+		if err := tbl.Apply(2); err != nil {
+			t.Fatalf("Apply(2) before AdvanceCommit: %v", err)
+		}
+		if eng.AppliedLSN() != 0 {
+			t.Fatalf("AppliedLSN = %d before AdvanceCommit, want 0", eng.AppliedLSN())
+		}
+
+		// AdvanceCommit(1) unblocks reads of k1 immediately with zero WaitCommitted
+		// and zero Engine.Apply calls.
+		var waitCalls atomic.Int32
+		log.onWait = func(lsn uint64) error {
+			waitCalls.Add(1)
+			return errLogStalled
+		}
+		tbl.AdvanceCommit(1)
+		if eng.AppliedLSN() != 0 {
+			t.Fatalf("AdvanceCommit unexpectedly applied to engine: %d", eng.AppliedLSN())
+		}
+		_, val := mustGet(t, tbl, k1)
+		if string(val) != "v1" {
+			t.Fatalf("k1 value %q, want v1", val)
+		}
+		if waitCalls.Load() != 0 {
+			t.Fatalf("Get of AdvanceCommit'd key called WaitCommitted %d times, want 0", waitCalls.Load())
+		}
+
+		// k2 at LSN 2 is still uncommitted, so Apply(2) must clamp to committed (1).
+		if err := tbl.Apply(2); err != nil {
+			t.Fatalf("Apply(2): %v", err)
+		}
+		if eng.AppliedLSN() != 1 {
+			t.Fatalf("AppliedLSN = %d, want 1 (clamped to committed)", eng.AppliedLSN())
+		}
+
+		// AdvanceCommit(2) + Apply(2) drains k2 into engine.
+		tbl.AdvanceCommit(2)
+		if err := tbl.Apply(2); err != nil {
+			t.Fatalf("Apply(2) after AdvanceCommit(2): %v", err)
+		}
+		if eng.AppliedLSN() != 2 || tbl.OverlayBytes() != 0 {
+			t.Fatalf("AppliedLSN=%d OverlayBytes=%d, want 2 and 0", eng.AppliedLSN(), tbl.OverlayBytes())
+		}
+	})
+
+	t.Run("empty_suffix_advances_engine_marker", func(t *testing.T) {
+		clk := newFakeClock(1000)
+		eng := &spyEngine{MemEngine: NewMemEngine()}
+		log := newFakeLog()
+		tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		k := valueKey(t, 1, "k")
+		mustSet(t, tbl, SetReq{Key: k, Value: []byte("v1")})
+		mustCommit(t, tbl, 1)
+		if eng.AppliedLSN() != 1 {
+			t.Fatalf("AppliedLSN = %d, want 1", eng.AppliedLSN())
+		}
+
+		// Advance commit past LSN 1 with no KV records for LSNs 2..5 (e.g. non-KV WAL records).
+		tbl.AdvanceCommit(5)
+		if err := tbl.Apply(5); err != nil {
+			t.Fatalf("Apply(5): %v", err)
+		}
+		if eng.AppliedLSN() != 5 {
+			t.Fatalf("AppliedLSN = %d after empty-suffix Apply(5), want 5", eng.AppliedLSN())
+		}
+		// Repeating Apply(5) does not call eng.Apply again.
+		appliesBefore := len(eng.applies)
+		if err := tbl.Apply(5); err != nil {
+			t.Fatalf("Apply(5) repeat: %v", err)
+		}
+		if len(eng.applies) != appliesBefore {
+			t.Fatalf("redundant Apply(5) invoked Engine.Apply")
+		}
+	})
+
+	t.Run("concurrent_advance_apply_get_truncate", func(t *testing.T) {
+		clk := newFakeClock(1_000_000)
+		eng := NewMemEngine()
+		log := newFakeLog()
+		log.stalled = true
+		tbl, err := NewTable(TableOptions{
+			Engine:          eng,
+			Log:             log,
+			Clock:           clk,
+			ApplyBatchBytes: 64,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		keys := []Key{valueKey(t, 1, "a"), valueKey(t, 1, "b"), valueKey(t, 1, "c")}
+		log.onWait = func(uint64) error { return errLogStalled }
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		for r := range 4 {
+			wg.Add(1)
+			go func(r int) {
+				defer wg.Done()
+				var buf []byte
+				for i := r; !stop.Load(); i++ {
+					var err error
+					_, buf, err = tbl.Get(bg, keys[i%len(keys)], buf[:0])
+					if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, errLogStalled) {
+						t.Errorf("Get: %v", err)
+						return
+					}
+				}
+			}(r)
+		}
+
+		// Drive AdvanceCommit, Apply, Set, and Truncate concurrently with readers.
+		var committed uint64
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				c := tbl.committed.Load()
+				if err := tbl.Apply(c); err != nil {
+					t.Errorf("Apply(%d): %v", c, err)
+					return
+				}
+			}
+		}()
+
+		for i := range 200 {
+			k := keys[i%len(keys)]
+			_, err := tbl.Set(bg, SetReq{Key: k, Value: fmt.Appendf(nil, "val-%d", i)})
+			if !errors.Is(err, errLogStalled) {
+				t.Fatalf("Set %d: %v", i, err)
+			}
+			if i%5 == 0 {
+				// Truncate uncommitted tail above committed.
+				log.truncateTo(committed)
+				tbl.Truncate(committed)
+			} else {
+				committed = log.commitTo(log.last())
+				tbl.AdvanceCommit(committed)
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+
+		if err := tbl.Apply(committed); err != nil {
+			t.Fatalf("final Apply: %v", err)
+		}
+		if eng.AppliedLSN() != committed || tbl.OverlayBytes() != 0 {
+			t.Fatalf("AppliedLSN=%d OverlayBytes=%d, want %d and 0", eng.AppliedLSN(), tbl.OverlayBytes(), committed)
+		}
+	})
+}
+
+// TestListPushToExpiredDoesNotResurrect verifies that pushing onto an expired
+// list whose old items are committed in the engine emits OpDeleteListItems and
+// never resurrects stale items in the overlay or after Commit.
+func TestListPushToExpiredDoesNotResurrect(t *testing.T) {
+	clk := newFakeClock(10_000)
+	tbl, eng, log := newTestTable(t, clk)
+	lk := listKey(t, 1, "inbox")
+
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "old1", Value: []byte("stale1")}, TTL: time.Second})
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "old2", Value: []byte("stale2")}, TTL: time.Second})
+	mustCommit(t, tbl, log.last())
+	oldLastSeq := mustStat(t, tbl, lk).LastSeq
+
+	// Expire the list on disk without sweeping it.
+	clk.advance(time.Second)
+	if items := mustPeek(t, tbl, lk, 0, NoMaxSeq); len(items) != 0 {
+		t.Fatalf("expired list returned %d items", len(items))
+	}
+
+	// Push one new item; check WAL record has OpDeleteListItems first.
+	beforeLSN := log.last()
+	if !mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "new1", Value: []byte("fresh")}, TTL: time.Hour}) {
+		t.Fatalf("Push to expired list returned false")
+	}
+	muts, err := DecodeMutations(nil, log.record(beforeLSN+1).payload)
+	if err != nil {
+		t.Fatalf("DecodeMutations: %v", err)
+	}
+	if len(muts) != 3 || muts[0].Op != OpDeleteListItems || muts[1].Op != OpPutListItem || muts[2].Op != OpSetMeta {
+		t.Fatalf("unexpected mutations for push to expired list: %+v", muts)
+	}
+
+	// Before Commit (overlay merge): only new1 is visible, old1/old2 are NOT resurrected.
+	st := mustStat(t, tbl, lk)
+	if st.Count != 1 || st.Bytes != 5 || st.LastSeq <= oldLastSeq {
+		t.Fatalf("unexpected stat before Commit: %+v (oldLastSeq=%d)", st, oldLastSeq)
+	}
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{{ID: "new1", Seq: st.LastSeq, Value: []byte("fresh")}})
+	// Pushing old1 now adds it as a brand-new item (not a duplicate).
+	if !mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "old1", Value: []byte("reborn")}, TTL: time.Hour}) {
+		t.Fatalf("Push of old1 after expiry returned false")
+	}
+	st2 := mustStat(t, tbl, lk)
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{
+		{ID: "new1", Seq: st.LastSeq, Value: []byte("fresh")},
+		{ID: "old1", Seq: st2.LastSeq, Value: []byte("reborn")},
+	})
+
+	// After Commit: engine contains ONLY new1 and reborn old1 (no stale old2).
+	mustCommit(t, tbl, log.last())
+	if _, _, ok, err := eng.GetListItemSeq(lk, "old2"); err != nil || ok {
+		t.Fatalf("stale item old2 survived in engine: ok=%v err=%v", ok, err)
+	}
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{
+		{ID: "new1", Seq: st.LastSeq, Value: []byte("fresh")},
+		{ID: "old1", Seq: st2.LastSeq, Value: []byte("reborn")},
+	})
+}
+
+// TestListLastSeqNeverRepeatsAcrossLifecycle verifies that LastSeq strictly
+// increases across Remove-to-empty, Clear, expiry, and table restart.
+func TestListLastSeqNeverRepeatsAcrossLifecycle(t *testing.T) {
+	clk := newFakeClock(10_000)
+	tbl, eng, log := newTestTable(t, clk)
+	lk := listKey(t, 1, "seq")
+
+	mustPush(t, tbl, PushReq{Key: lk, Item: testItem(1)})
+	s1 := mustStat(t, tbl, lk).LastSeq
+
+	// Remove last item -> empty -> recreate.
+	mustRemove(t, tbl, RemoveReq{Key: lk, IDs: []string{testItem(1).ID}})
+	mustPush(t, tbl, PushReq{Key: lk, Item: testItem(2)})
+	s2 := mustStat(t, tbl, lk).LastSeq
+	if s2 <= s1 {
+		t.Fatalf("LastSeq after remove-to-empty %d <= %d", s2, s1)
+	}
+
+	// Clear -> recreate.
+	if err := tbl.Clear(bg, lk); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	mustPush(t, tbl, PushReq{Key: lk, Item: testItem(3), TTL: time.Second})
+	s3 := mustStat(t, tbl, lk).LastSeq
+	if s3 <= s2 {
+		t.Fatalf("LastSeq after Clear %d <= %d", s3, s2)
+	}
+
+	// Commit, expire, recreate.
+	mustCommit(t, tbl, log.last())
+	clk.advance(time.Second)
+	mustPush(t, tbl, PushReq{Key: lk, Item: testItem(4)})
+	s4 := mustStat(t, tbl, lk).LastSeq
+	if s4 <= s3 {
+		t.Fatalf("LastSeq after expiry %d <= %d", s4, s3)
+	}
+
+	// Clear, commit, flush, restart a brand-new Table on the same engine.
+	if err := tbl.Clear(bg, lk); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	mustCommit(t, tbl, log.last())
+	if _, err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	tbl2, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    log,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable after restart: %v", err)
+	}
+	mustPush(t, tbl2, PushReq{Key: lk, Item: testItem(5)})
+	s5 := mustStat(t, tbl2, lk).LastSeq
+	if s5 <= s4 {
+		t.Fatalf("LastSeq after restart %d <= %d", s5, s4)
+	}
+}
+
+// TestListOverlayMergePeekAndRemove exercises multi-op overlay merging on top
+// of committed engine items: engine items, overlay push, overlay overwrite of
+// engine item, overlay remove of engine item, and Peek with maxSeq and limit.
+func TestListOverlayMergePeekAndRemove(t *testing.T) {
+	clk := newFakeClock(10_000)
+	tbl, _, log := newTestTable(t, clk)
+	lk := listKey(t, 1, "merge")
+
+	// Commit items a(1), b(2), c(3) into engine.
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "a", Value: []byte("a1")}})
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "b", Value: []byte("b1")}})
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "c", Value: []byte("c1")}})
+	mustCommit(t, tbl, log.last())
+
+	// Overlay mutations (NOT committed to engine yet):
+	// - overwrite b -> "b2" (keeps seq 2)
+	// - remove a (seq 1)
+	// - push d (seq 6)
+	// - push e (seq 7), then overwrite e -> "e2"
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "b", Value: []byte("b2")}, Overwrite: true})
+	mustRemove(t, tbl, RemoveReq{Key: lk, IDs: []string{"a"}})
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "d", Value: []byte("d1")}})
+	seqD := mustStat(t, tbl, lk).LastSeq
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "e", Value: []byte("e1")}})
+	seqE := mustStat(t, tbl, lk).LastSeq
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "e", Value: []byte("e2")}, Overwrite: true})
+
+	wantAll := []Item{
+		{ID: "b", Seq: 2, Value: []byte("b2")},
+		{ID: "c", Seq: 3, Value: []byte("c1")},
+		{ID: "d", Seq: seqD, Value: []byte("d1")},
+		{ID: "e", Seq: seqE, Value: []byte("e2")},
+	}
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), wantAll)
+	wantItems(t, mustPeek(t, tbl, lk, 2, NoMaxSeq), wantAll[:2])
+	wantItems(t, mustPeek(t, tbl, lk, 0, 3), wantAll[:2])
+	wantItems(t, mustPeek(t, tbl, lk, 2, seqD), wantAll[:2])
+	if items := mustPeek(t, tbl, lk, 0, 0); len(items) != 0 {
+		t.Fatalf("Peek(0, 0) returned %d items, want 0", len(items))
+	}
+
+	// Remove mixed engine (c) and overlay (d) items in one call.
+	mustRemove(t, tbl, RemoveReq{Key: lk, IDs: []string{"c", "d", "c"}})
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{wantAll[0], wantAll[3]})
+
+	// Commit and verify identical result from engine.
+	mustCommit(t, tbl, log.last())
+	wantItems(t, mustPeek(t, tbl, lk, 0, NoMaxSeq), []Item{wantAll[0], wantAll[3]})
+}
+
+// TestPeekReleasesStripeLockAndRetriesOnCommit checks that Peek releases the
+// stripe lock before calling Engine.ScanListItems and retries if a concurrent
+// Commit advances the engine past the snapshotted overlay record.
+func TestPeekReleasesStripeLockAndRetriesOnCommit(t *testing.T) {
+	clk := newFakeClock(10_000)
+	eng := &hookEngine{MemEngine: NewMemEngine()}
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	lk := listKey(t, 1, "lockfree")
+
+	// Commit a(1) and b(2) into the engine.
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "a", Value: []byte("a1")}})
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "b", Value: []byte("b1")}})
+	mustCommit(t, tbl, log.last())
+
+	// Stage c(3) in the overlay and commit it in memory without applying to engine.
+	mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "c", Value: []byte("c1")}})
+	lsnC := log.last()
+	tbl.AdvanceCommit(lsnC)
+
+	// While Peek is inside ScanListItems, perform another write on the same
+	// stripe (proving the stripe lock is NOT held) and Commit it to the engine
+	// (removing b and overwriting c -> c2).  Peek must not deadlock and must
+	// retry instead of returning a torn mix of the old overlay and new engine.
+	var scans int
+	eng.onScan = func() {
+		scans++
+		mustRemove(t, tbl, RemoveReq{Key: lk, IDs: []string{"b"}})
+		mustPush(t, tbl, PushReq{Key: lk, Item: Item{ID: "c", Value: []byte("c2")}, Overwrite: true})
+		mustCommit(t, tbl, log.last())
+	}
+
+	got := mustPeek(t, tbl, lk, 0, NoMaxSeq)
+	if scans != 1 {
+		t.Fatalf("onScan ran %d times, want 1", scans)
+	}
+	want := []Item{
+		{ID: "a", Seq: 1, Value: []byte("a1")},
+		{ID: "c", Seq: lsnC, Value: []byte("c2")},
+	}
+	wantItems(t, got, want)
+}
+
+func TestTruncateLowersCommitPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		truncateTo   uint64
+		applyBefore  uint64
+		wantStagedAt uint64
+	}{
+		{name: "truncate_to_2", truncateTo: 2, applyBefore: 2, wantStagedAt: 3},
+		{name: "truncate_to_0", truncateTo: 0, applyBefore: 0, wantStagedAt: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, _, log, _ := stalledTable(t)
+			log.stalled = false
+
+			keys := make([]Key, 5)
+			for i := range keys {
+				keys[i] = valueKey(t, 1, fmt.Sprintf("k-%d", i+1))
+				mustSet(t, tbl, SetReq{Key: keys[i], Value: []byte(fmt.Sprintf("v-%d", i+1))})
+			}
+			if tc.applyBefore > 0 {
+				mustCommit(t, tbl, tc.applyBefore)
+			}
+			tbl.AdvanceCommit(5)
+			if got := tbl.committed.Load(); got != 5 {
+				t.Fatalf("committed before truncate = %d, want 5", got)
+			}
+
+			// Reset log and truncate table down to tc.truncateTo.
+			log.mu.Lock()
+			log.recs = log.recs[:tc.truncateTo]
+			log.committed = tc.truncateTo
+			log.cuts++
+			log.mu.Unlock()
+
+			tbl.Truncate(tc.truncateTo)
+			if got := tbl.committed.Load(); got != tc.truncateTo {
+				t.Fatalf("committed after Truncate(%d) = %d, want %d", tc.truncateTo, got, tc.truncateTo)
+			}
+			if got := tbl.lastLSN.Load(); got != tc.truncateTo {
+				t.Fatalf("lastLSN after Truncate(%d) = %d, want %d", tc.truncateTo, got, tc.truncateTo)
+			}
+
+			// Stage a new write at wantStagedAt while log is stalled (uncommitted).
+			log.stalled = true
+			targetKey := valueKey(t, 1, "post-truncate")
+			_, err := tbl.Set(bg, SetReq{Key: targetKey, Value: []byte("uncommitted")})
+			wantErr(t, err, errLogStalled)
+			if got := log.last(); got != tc.wantStagedAt {
+				t.Fatalf("staged LSN = %d, want %d", got, tc.wantStagedAt)
+			}
+
+			// A read MUST treat wantStagedAt as uncommitted and block in WaitCommitted
+			// until the commit point advances again.
+			waitEntered := make(chan uint64, 1)
+			releaseWait := make(chan struct{})
+			log.onWait = func(lsn uint64) error {
+				waitEntered <- lsn
+				<-releaseWait
+				return nil
+			}
+
+			type getResult struct {
+				val []byte
+				err error
+			}
+			resCh := make(chan getResult, 1)
+			go func() {
+				_, val, gErr := tbl.Get(bg, targetKey, nil)
+				resCh <- getResult{val: val, err: gErr}
+			}()
+
+			select {
+			case waitedLSN := <-waitEntered:
+				if waitedLSN != tc.wantStagedAt {
+					t.Fatalf("WaitCommitted called with LSN %d, want %d", waitedLSN, tc.wantStagedAt)
+				}
+			case res := <-resCh:
+				t.Fatalf("Get returned prematurely without waiting for uncommitted LSN %d: val=%q err=%v", tc.wantStagedAt, res.val, res.err)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for Get to call WaitCommitted(%d)", tc.wantStagedAt)
+			}
+
+			// Advance commit and release WaitCommitted; Get should now return the value.
+			log.commitTo(tc.wantStagedAt)
+			tbl.AdvanceCommit(tc.wantStagedAt)
+			close(releaseWait)
+
+			select {
+			case res := <-resCh:
+				if res.err != nil {
+					t.Fatalf("Get after AdvanceCommit(%d): %v", tc.wantStagedAt, res.err)
+				}
+				if string(res.val) != "uncommitted" {
+					t.Fatalf("Get value = %q, want %q", res.val, "uncommitted")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for Get to finish after commit")
+			}
+		})
 	}
 }

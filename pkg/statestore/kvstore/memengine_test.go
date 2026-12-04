@@ -306,6 +306,115 @@ func TestMemEngineClose(t *testing.T) {
 	if _, err := e.ScanMeta(nil, 1, func(Key, Meta) bool { return true }); err == nil {
 		t.Fatalf("ScanMeta after Close returned no error")
 	}
+	lk := listKey(t, 1, "l")
+	if _, _, _, err := e.GetListItemSeq(lk, "a"); err == nil {
+		t.Fatalf("GetListItemSeq after Close returned no error")
+	}
+	if err := e.ScanListItems(lk, 0, NoMaxSeq, func(uint64, string, []byte) bool { return true }); err == nil {
+		t.Fatalf("ScanListItems after Close returned no error")
+	}
+}
+
+func TestMemEngineListItemsAndCrash(t *testing.T) {
+	e := NewMemEngine()
+	lk := listKey(t, 1, "inbox")
+
+	putItem := func(seq uint64, id, val string) Mutation {
+		m := Mutation{Op: OpPutListItem, Key: lk, ItemSeq: seq, Value: []byte(val)}
+		m.SetItemID(id)
+		return m
+	}
+	delItem := func(seq uint64, id string) Mutation {
+		m := Mutation{Op: OpDeleteListItem, Key: lk, ItemSeq: seq}
+		m.SetItemID(id)
+		return m
+	}
+
+	mustApply(t, e, 1,
+		putItem(10, "b", "val-b"),
+		putItem(5, "a", "val-a"),
+		putItem(15, "", "trace-only"),
+		Mutation{Op: OpSetMeta, Key: lk, Meta: Meta{Version: 1, Count: 3, Bytes: 20, LastSeq: 15}},
+	)
+	if _, err := e.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// ScanListItems returns ascending seq order and respects minSeq, maxSeq and early stop.
+	var seqs []uint64
+	if err := e.ScanListItems(lk, 0, NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+		seqs = append(seqs, seq)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanListItems: %v", err)
+	}
+	if len(seqs) != 3 || seqs[0] != 5 || seqs[1] != 10 || seqs[2] != 15 {
+		t.Fatalf("ScanListItems order = %v, want [5 10 15]", seqs)
+	}
+
+	seqs = seqs[:0]
+	if err := e.ScanListItems(lk, 0, 10, func(seq uint64, id string, val []byte) bool {
+		seqs = append(seqs, seq)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanListItems(0, 10): %v", err)
+	}
+	if len(seqs) != 2 || seqs[0] != 5 || seqs[1] != 10 {
+		t.Fatalf("ScanListItems(0, 10) = %v, want [5 10]", seqs)
+	}
+
+	seqs = seqs[:0]
+	if err := e.ScanListItems(lk, 6, 15, func(seq uint64, id string, val []byte) bool {
+		seqs = append(seqs, seq)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanListItems(6, 15): %v", err)
+	}
+	if len(seqs) != 2 || seqs[0] != 10 || seqs[1] != 15 {
+		t.Fatalf("ScanListItems(6, 15) = %v, want [10 15]", seqs)
+	}
+
+	// maxSeq == 0 or minSeq > maxSeq returns nothing.
+	for _, bounds := range [][2]uint64{{0, 0}, {11, 10}} {
+		called := false
+		if err := e.ScanListItems(lk, bounds[0], bounds[1], func(uint64, string, []byte) bool {
+			called = true
+			return true
+		}); err != nil {
+			t.Fatalf("ScanListItems(%d, %d): %v", bounds[0], bounds[1], err)
+		}
+		if called {
+			t.Fatalf("ScanListItems(%d, %d) visited an item", bounds[0], bounds[1])
+		}
+	}
+
+	// ID index lookup returns seq and value length.
+	if seq, valLen, ok, err := e.GetListItemSeq(lk, "b"); err != nil || !ok || seq != 10 || valLen != 5 {
+		t.Fatalf("GetListItemSeq(b) = (%d, %d, %v, %v)", seq, valLen, ok, err)
+	}
+	if _, _, ok, err := e.GetListItemSeq(lk, "missing"); err != nil || ok {
+		t.Fatalf("GetListItemSeq(missing) = (%v, %v)", ok, err)
+	}
+
+	// Unflushed delete + clear rolled back by Crash.
+	flushed := dumpEngine(t, e)
+	mustApply(t, e, 2, delItem(5, "a"), Mutation{Op: OpDeleteListItems, Key: lk}, Mutation{Op: OpDelete, Key: lk})
+	if _, _, ok, _ := e.GetListItemSeq(lk, "b"); ok {
+		t.Fatalf("expected item b gone after OpDeleteListItems")
+	}
+	e.Crash()
+	requireSameRows(t, "after crash on list", flushed, dumpEngine(t, e))
+
+	// Atomic rollback on bad mutation mid-batch after list changes.
+	badBatch := []Mutation{
+		putItem(20, "c", "val-c"),
+		{Op: OpDeleteListItems, Key: lk},
+		{Op: OpSetMeta, Key: valueKey(t, 1, "no-such-val")},
+	}
+	if err := e.Apply(badBatch, 3); err == nil {
+		t.Fatalf("expected error on bad batch")
+	}
+	requireSameRows(t, "after failed batch on list", flushed, dumpEngine(t, e))
 }
 
 func TestMemEngineEmptyValue(t *testing.T) {

@@ -322,6 +322,38 @@ func (t *Tail) PrevStateFor(lsn uint64) (prevLSN uint64, prevPrefixHash uint64, 
 	return 0, 0, false
 }
 
+// StateAt returns the (term, prefixHash) recorded at lsn when lsn is either
+// the tail's base watermark, retained in the ring buffer, or buffered in the
+// reorder map.
+func (t *Tail) StateAt(lsn uint64) (term uint64, prefixHash uint64, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if lsn == 0 {
+		if t.baseLSN == 0 {
+			return t.baseTerm, 0, true
+		}
+		return 0, 0, false
+	}
+	if lsn == t.baseLSN {
+		if t.basePrefixHash == 0 {
+			return 0, 0, false
+		}
+		return t.baseTerm, t.basePrefixHash, true
+	}
+	if t.count > 0 && lsn >= t.minLSN && lsn <= t.maxLSN {
+		idx := (t.head + int(lsn-t.minLSN)) % len(t.ring)
+		rec := t.ring[idx]
+		if rec.LSN == lsn && rec.PrefixHash != 0 {
+			return rec.Term, rec.PrefixHash, true
+		}
+	}
+	if rec, found := t.pending[lsn]; found && rec.LSN == lsn && rec.PrefixHash != 0 {
+		return rec.Term, rec.PrefixHash, true
+	}
+	return 0, 0, false
+}
+
 // MatchesAnchor reports whether the tail's retained history matches the exact
 // (lsn, term, prefixHash) anchor at either its base watermark or a ring entry.
 func (t *Tail) MatchesAnchor(lsn, term, prefixHash uint64) bool {

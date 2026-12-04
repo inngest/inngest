@@ -920,6 +920,95 @@ func TestPersistCommittedLSN_RoundTripPiggybackAndFastNoOp(t *testing.T) {
 	}
 }
 
+func TestPersistCommittedAll_ZeroIONoOpAndMultiShardBatchCrashRecovery(t *testing.T) {
+	fs := newCkptFaultFS(8602)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for _, sid := range []uint32{1, 2, 3} {
+		for i := 1; i <= 10; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: sid,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("s%d-%d", sid, i)),
+			}); err != nil {
+				t.Fatalf("append shard %d rec %d: %v", sid, i, err)
+			}
+		}
+	}
+
+	// Clean WAL: PersistCommittedAll must be a zero-I/O no-op.
+	statsBefore := fs.Stats()
+	if err := w.PersistCommittedAll(); err != nil {
+		t.Fatalf("PersistCommittedAll clean: %v", err)
+	}
+	if after := fs.Stats(); after.SyncDirCount != statsBefore.SyncDirCount || after.FdatasyncCount != statsBefore.FdatasyncCount {
+		t.Fatalf("PersistCommittedAll clean performed I/O: before=%+v after=%+v", statsBefore, after)
+	}
+
+	// Record committed watermarks across three shards with zero disk I/O.
+	w.RecordCommittedLSN(1, 7)
+	w.RecordCommittedLSN(2, 4)
+	w.RecordCommittedLSN(3, 10)
+	if after := fs.Stats(); after.SyncDirCount != statsBefore.SyncDirCount {
+		t.Fatalf("RecordCommittedLSN performed unexpected SyncDir: before=%d after=%d", statsBefore.SyncDirCount, after.SyncDirCount)
+	}
+
+	// PersistCommittedAll must persist ALL three shards in a single wal.ckpt write.
+	syncsBefore := fs.Stats().SyncDirCount
+	if err := w.PersistCommittedAll(); err != nil {
+		t.Fatalf("PersistCommittedAll dirty: %v", err)
+	}
+	if got := fs.Stats().SyncDirCount - syncsBefore; got != 1 {
+		t.Fatalf("PersistCommittedAll performed %d SyncDir calls for 3 dirty shards, want 1", got)
+	}
+	for sid, want := range map[uint32]uint64{1: 7, 2: 4, 3: 10} {
+		if got := w.PersistedCommittedLSN(sid); got != want {
+			t.Fatalf("PersistedCommittedLSN(%d) = %d, want %d", sid, got, want)
+		}
+	}
+
+	// Second call with no new recorded commits must perform zero disk I/O.
+	statsBefore = fs.Stats()
+	if err := w.PersistCommittedAll(); err != nil {
+		t.Fatalf("PersistCommittedAll second clean: %v", err)
+	}
+	if after := fs.Stats(); after.SyncDirCount != statsBefore.SyncDirCount || after.FdatasyncCount != statsBefore.FdatasyncCount {
+		t.Fatalf("PersistCommittedAll second clean performed I/O: before=%+v after=%+v", statsBefore, after)
+	}
+
+	// Simulate crash (drop any unsynced data) and reopen; all three shards'
+	// PersistedCommittedLSN values must survive.
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fs.Crash(sim.PowerLossDropAll)
+
+	w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	for sid, want := range map[uint32]uint64{1: 7, 2: 4, 3: 10} {
+		if got := w2.PersistedCommittedLSN(sid); got != want {
+			t.Fatalf("reopened PersistedCommittedLSN(%d) = %d, want %d", sid, got, want)
+		}
+		if got := w2.CommittedLSN(sid); got != want {
+			t.Fatalf("reopened CommittedLSN(%d) = %d, want %d", sid, got, want)
+		}
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close w2: %v", err)
+	}
+	if err := w2.PersistCommittedAll(); !errors.Is(err, wal.ErrWALClosed) {
+		t.Fatalf("PersistCommittedAll on closed WAL = %v, want ErrWALClosed", err)
+	}
+}
+
 func TestPersistCommittedLSN_ClampsOnResetAndTruncate(t *testing.T) {
 	t.Run("AppendShardReset", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(8611))

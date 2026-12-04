@@ -21,6 +21,8 @@ func TestApplyPurity(t *testing.T) {
 		Dir: ".",
 		Entries: []string{
 			"Table.AddReplicated",
+			"Table.AdvanceCommit",
+			"Table.Apply",
 			"Table.Commit",
 			"Table.Truncate",
 			"DecodeMutations",

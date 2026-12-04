@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -90,11 +91,25 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	return c
 }
 
+// reclaimableStore is implemented by shard stores that advance their
+// shared-WAL checkpoint during periodic node WAL reclamation (IdemStore, KVShard).
+type reclaimableStore interface {
+	ReclaimWAL() error
+}
+
+// replayReclaimableStore is implemented by shard stores whose WAL reclamation
+// accepts a byte replay retention budget (*engine.Engine).
+type replayReclaimableStore interface {
+	ReclaimWAL(keepReplayBytes int64) (int, error)
+}
+
 type mountedShard struct {
 	shardID   uint32
 	kind      ShardKind
 	eng       *engine.Engine
 	idem      *IdemStore
+	store     shardStore
+	snap      FileSnapshotStore
 	reclaimer *DeferredReclaimer
 	replica   *Replica
 	catchupFS sys.FileStore
@@ -105,6 +120,45 @@ type mountedShard struct {
 	catchupDoneTerm  uint64
 	catchupCancel    context.CancelFunc
 	catchupWG        sync.WaitGroup
+}
+
+func (ms *mountedShard) mountedStore() shardStore {
+	if ms.store != nil {
+		return ms.store
+	}
+	if ms.replica != nil && ms.replica.store != nil {
+		return ms.replica.store
+	}
+	if ms.eng != nil {
+		return ms.eng
+	}
+	if ms.idem != nil {
+		return ms.idem
+	}
+	return nil
+}
+
+func (ms *mountedShard) snapshotStore() FileSnapshotStore {
+	if ms.snap != nil {
+		return ms.snap
+	}
+	if ms.replica != nil && ms.replica.snap != nil {
+		return ms.replica.snap
+	}
+	if ms.eng != nil {
+		return runEngineSnapshot{Engine: ms.eng}
+	}
+	if snap, ok := ms.mountedStore().(FileSnapshotStore); ok {
+		return snap
+	}
+	return nil
+}
+
+func (ms *mountedShard) closeStore() error {
+	if c, ok := ms.mountedStore().(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 type cachedShardLease struct {
@@ -694,13 +748,13 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 
 	var firstErr error
 	for _, ms := range replicas {
-		if ms.eng != nil {
-			if _, err := ms.eng.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
+		switch s := ms.mountedStore().(type) {
+		case replayReclaimableStore:
+			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
 				firstErr = err
 			}
-		}
-		if ms.idem != nil {
-			if err := ms.idem.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
+		case reclaimableStore:
+			if err := s.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -1082,23 +1136,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 	}
 
 	switch sr.Kind {
-	case ShardKindIdem:
-		idem, err := NewIdemStore(IdemStoreConfig{
-			ShardID:        sr.ShardID,
-			Clock:          n.clock,
-			WALCoord:       n.walCoord,
-			SnapFS:         coldFS,
-			DefaultTTL:     n.cfg.KeyTTL,
-			CommitTracking: true,
-			StartFenced:    true,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("cluster: open idem store shard %d: %w", sr.ShardID, err)
-		}
-		ms.idem = idem
-		repCfg.IdemStore = idem
-
-	default: // ShardKindRun
+	case ShardKindRun:
 		reclaimer := NewDeferredReclaimer()
 		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+12)
 		opts = append(opts, n.cfg.EngineOpts...)
@@ -1124,19 +1162,39 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			return nil, fmt.Errorf("cluster: open engine shard %d: %w", sr.ShardID, err)
 		}
 		ms.eng = eng
+		ms.store = eng
+		ms.snap = runEngineSnapshot{Engine: eng}
 		ms.reclaimer = reclaimer
 		repCfg.Engine = eng
 		repCfg.DeferredReclaimer = reclaimer
+
+	case ShardKindIdem:
+		idem, err := NewIdemStore(IdemStoreConfig{
+			ShardID:        sr.ShardID,
+			Clock:          n.clock,
+			WALCoord:       n.walCoord,
+			SnapFS:         coldFS,
+			DefaultTTL:     n.cfg.KeyTTL,
+			CommitTracking: true,
+			StartFenced:    true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("cluster: open idem store shard %d: %w", sr.ShardID, err)
+		}
+		ms.idem = idem
+		ms.store = idem
+		repCfg.IdemStore = idem
+
+	case ShardKindKV:
+		return nil, fmt.Errorf("%w: kv shard %d mounting is not yet configured on Node", ErrInvalidCommand, sr.ShardID)
+
+	default:
+		return nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, sr.Kind, sr.ShardID)
 	}
 
 	rep, err := NewReplica(repCfg)
 	if err != nil {
-		if ms.eng != nil {
-			_ = ms.eng.Close()
-		}
-		if ms.idem != nil {
-			_ = ms.idem.Close()
-		}
+		_ = ms.closeStore()
 		return nil, fmt.Errorf("cluster: create replica shard %d: %w", sr.ShardID, err)
 	}
 	ms.replica = rep
@@ -1145,12 +1203,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 	if n.closed {
 		n.mu.Unlock()
 		rep.Stop()
-		if ms.eng != nil {
-			_ = ms.eng.Close()
-		}
-		if ms.idem != nil {
-			_ = ms.idem.Close()
-		}
+		_ = ms.closeStore()
 		return nil, ErrReplicaClosed
 	}
 	n.replicas[sr.ShardID] = ms
@@ -1172,26 +1225,24 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	ms.catchupWG.Wait()
 
 	ms.replica.Stop()
-	if forgetWAL && ms.eng != nil {
-		// on an error the files stay as they are and the shard is not
-		// forgotten.  if the wipe wrote its install marker, the next start of
-		// the shard discards cold and aux and catches up.
-		if err := ms.eng.WipeColdAndAuxForInstall(); err != nil {
-			_ = ms.eng.Close()
-			if ms.idem != nil {
-				_ = ms.idem.Close()
-			}
+	snap := ms.snapshotStore()
+	if forgetWAL && snap != nil {
+		// On an error the files stay as they are and the shard is not
+		// forgotten. If the wipe wrote its install marker, the next start of
+		// the shard discards local files and catches up.
+		if err := snap.WipeForInstall(); err != nil {
+			_ = ms.closeStore()
 			return
 		}
 	}
-	if ms.eng != nil {
-		_ = ms.eng.Close()
+	if ms.idem == nil {
+		_ = ms.closeStore()
 	}
 	if forgetWAL && n.walCoord != nil {
 		if w := n.walCoord.WAL(); w != nil {
-			// the RecShardReset must be durable before idem.snap is removed.
-			// if idem.snap goes first, a restart replays only the WAL tail and
-			// loses the keys in idem.snap.  on an error the files stay as they
+			// The RecShardReset must be durable before idem.snap is removed.
+			// If idem.snap goes first, a restart replays only the WAL tail and
+			// loses the keys in idem.snap. On an error the files stay as they
 			// are and the shard is not forgotten.
 			if err := w.AppendShardReset(ms.shardID, 0, 0, 0); err != nil {
 				if ms.idem != nil {
@@ -1213,6 +1264,11 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 }
 
 func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catchupFS sys.FileStore, err error) {
+	switch kind {
+	case ShardKindRun, ShardKindIdem, ShardKindKV:
+	default:
+		return nil, nil, nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, kind, shardID)
+	}
 	if n.cfg.ShardFSFactory != nil {
 		return n.cfg.ShardFSFactory(shardID, kind)
 	}
@@ -1224,22 +1280,32 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("cluster: open catchup dir for shard %d: %w", shardID, err)
 	}
-	if kind == ShardKindIdem {
+	switch kind {
+	case ShardKindRun:
+		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "cold"))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cluster: open cold dir for shard %d: %w", shardID, err)
+		}
+		auxFS, err = sys.NewOSFileStore(filepath.Join(base, "aux"))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cluster: open aux dir for shard %d: %w", shardID, err)
+		}
+		return coldFS, auxFS, catchupFS, nil
+	case ShardKindIdem:
 		snapFS, err := sys.NewOSFileStore(filepath.Join(base, "idem"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open idem dir for shard %d: %w", shardID, err)
 		}
 		return snapFS, nil, catchupFS, nil
+	case ShardKindKV:
+		kvFS, err := sys.NewOSFileStore(filepath.Join(base, "kv"))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cluster: open kv dir for shard %d: %w", shardID, err)
+		}
+		return kvFS, nil, catchupFS, nil
+	default:
+		return nil, nil, nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, kind, shardID)
 	}
-	coldFS, err = sys.NewOSFileStore(filepath.Join(base, "cold"))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("cluster: open cold dir for shard %d: %w", shardID, err)
-	}
-	auxFS, err = sys.NewOSFileStore(filepath.Join(base, "aux"))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("cluster: open aux dir for shard %d: %w", shardID, err)
-	}
-	return coldFS, auxFS, catchupFS, nil
 }
 
 func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
@@ -1366,15 +1432,8 @@ func (n *Node) Close() error {
 	var firstErr error
 	for _, ms := range replicas {
 		ms.replica.Stop()
-		if ms.eng != nil {
-			if err := ms.eng.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		if ms.idem != nil {
-			if err := ms.idem.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		if err := ms.closeStore(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if n.walCoord != nil {

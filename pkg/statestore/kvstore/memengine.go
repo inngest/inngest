@@ -2,8 +2,10 @@ package kvstore
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 )
@@ -17,11 +19,51 @@ type memEntry struct {
 	val  []byte
 }
 
-// memUndo is the entry a key had before one mutation of an Apply.
+type memListItem struct {
+	id  string
+	val []byte
+}
+
+type memListID struct {
+	seq    uint64
+	valLen uint32
+}
+
+type memList struct {
+	items map[uint64]memListItem
+	byID  map[string]memListID
+}
+
+func (l *memList) clone() *memList {
+	return &memList{
+		items: maps.Clone(l.items),
+		byID:  maps.Clone(l.byID),
+	}
+}
+
+type memUndoKind uint8
+
+const (
+	undoLiveKey memUndoKind = iota
+	undoListItem
+	undoListClear
+)
+
+// memUndo records the prior state of one mutation of an Apply so an error
+// mid-batch leaves the engine unchanged.
 type memUndo struct {
-	key Key
-	old memEntry
-	had bool
+	kind    memUndoKind
+	key     Key
+	old     memEntry
+	had     bool
+	seq     uint64
+	oldItem memListItem
+	hadItem bool
+	id      string
+	oldID   memListID
+	hadID   bool
+	hadList bool
+	oldList *memList
 }
 
 // MemEngine is an Engine on Go maps.  it is the reference for other engines
@@ -34,27 +76,33 @@ type MemEngine struct {
 	live    map[Key]memEntry
 	durable map[Key]memEntry
 	// dirty contains the keys that live and durable can differ on.
-	dirty   map[Key]struct{}
-	applied uint64
-	flushed uint64
-	closed  bool
-	undo    []memUndo
+	dirty        map[Key]struct{}
+	liveLists    map[Key]*memList
+	durableLists map[Key]*memList
+	dirtyLists   map[Key]struct{}
+	applied      uint64
+	flushed      uint64
+	closed       bool
+	undo         []memUndo
 }
 
 // NewMemEngine returns an empty engine with applied LSN zero.
 func NewMemEngine() *MemEngine {
 	return &MemEngine{
-		live:    make(map[Key]memEntry),
-		durable: make(map[Key]memEntry),
-		dirty:   make(map[Key]struct{}),
+		live:         make(map[Key]memEntry),
+		durable:      make(map[Key]memEntry),
+		dirty:        make(map[Key]struct{}),
+		liveLists:    make(map[Key]*memList),
+		durableLists: make(map[Key]*memList),
+		dirtyLists:   make(map[Key]struct{}),
 	}
 }
 
 // Apply writes the mutations and sets the applied LSN to lsn.  it copies
 // each value, so the caller can use its buffers again.  it stores the meta
 // of a mutation as it is given.  an lsn at or below the applied LSN, an
-// unknown op, or an OpSetMeta for a key with no record returns an error and
-// changes nothing.
+// unknown op, or an OpSetMeta for a KindValue key with no record returns an
+// error and changes nothing.
 func (e *MemEngine) Apply(muts []Mutation, lsn uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -69,49 +117,183 @@ func (e *MemEngine) Apply(muts []Mutation, lsn uint64) error {
 	var err error
 	for i := range muts {
 		m := &muts[i]
-		old, had := e.live[m.Key]
 		switch m.Op {
 		case OpPut:
+			old, had := e.live[m.Key]
 			e.live[m.Key] = memEntry{
 				meta: m.Meta,
 				val:  bytes.Clone(m.Value),
 			}
+			e.undo = append(e.undo, memUndo{
+				kind: undoLiveKey,
+				key:  m.Key,
+				old:  old,
+				had:  had,
+			})
 		case OpDelete:
+			old, had := e.live[m.Key]
 			delete(e.live, m.Key)
+			e.undo = append(e.undo, memUndo{
+				kind: undoLiveKey,
+				key:  m.Key,
+				old:  old,
+				had:  had,
+			})
 		case OpSetMeta:
-			if !had {
+			old, had := e.live[m.Key]
+			if m.Key.Kind == KindValue && !had {
 				err = fmt.Errorf("statestore/kvstore: meta write at LSN %d for a key with no record", lsn)
 			} else {
 				e.live[m.Key] = memEntry{
 					meta: m.Meta,
 					val:  old.val,
 				}
+				e.undo = append(e.undo, memUndo{
+					kind: undoLiveKey,
+					key:  m.Key,
+					old:  old,
+					had:  had,
+				})
 			}
+		case OpPutListItem:
+			if m.Key.Kind != KindList || m.ItemSeq == 0 {
+				err = fmt.Errorf("statestore/kvstore: invalid list item put at LSN %d", lsn)
+				break
+			}
+			ml := e.liveLists[m.Key]
+			hadList := ml != nil
+			if !hadList {
+				ml = &memList{
+					items: make(map[uint64]memListItem),
+					byID:  make(map[string]memListID),
+				}
+				e.liveLists[m.Key] = ml
+			}
+			oldItem, hadItem := ml.items[m.ItemSeq]
+			var idStr string
+			var oldID memListID
+			var hadID bool
+			if m.ItemIDLen > 0 {
+				idStr = string(m.ItemID[:m.ItemIDLen])
+				oldID, hadID = ml.byID[idStr]
+				ml.byID[idStr] = memListID{
+					seq:    m.ItemSeq,
+					valLen: uint32(len(m.Value)),
+				}
+			}
+			ml.items[m.ItemSeq] = memListItem{
+				id:  idStr,
+				val: bytes.Clone(m.Value),
+			}
+			e.undo = append(e.undo, memUndo{
+				kind:    undoListItem,
+				key:     m.Key,
+				seq:     m.ItemSeq,
+				oldItem: oldItem,
+				hadItem: hadItem,
+				id:      idStr,
+				oldID:   oldID,
+				hadID:   hadID,
+				hadList: hadList,
+			})
+		case OpDeleteListItem:
+			if m.Key.Kind != KindList || m.ItemSeq == 0 {
+				err = fmt.Errorf("statestore/kvstore: invalid list item delete at LSN %d", lsn)
+				break
+			}
+			ml := e.liveLists[m.Key]
+			if ml == nil {
+				continue
+			}
+			oldItem, hadItem := ml.items[m.ItemSeq]
+			delete(ml.items, m.ItemSeq)
+			var idStr string
+			var oldID memListID
+			var hadID bool
+			if m.ItemIDLen > 0 {
+				idStr = string(m.ItemID[:m.ItemIDLen])
+				oldID, hadID = ml.byID[idStr]
+				delete(ml.byID, idStr)
+			}
+			e.undo = append(e.undo, memUndo{
+				kind:    undoListItem,
+				key:     m.Key,
+				seq:     m.ItemSeq,
+				oldItem: oldItem,
+				hadItem: hadItem,
+				id:      idStr,
+				oldID:   oldID,
+				hadID:   hadID,
+				hadList: true,
+			})
+		case OpDeleteListItems:
+			if m.Key.Kind != KindList {
+				err = fmt.Errorf("statestore/kvstore: invalid list items delete at LSN %d", lsn)
+				break
+			}
+			oldList := e.liveLists[m.Key]
+			delete(e.liveLists, m.Key)
+			e.undo = append(e.undo, memUndo{
+				kind:    undoListClear,
+				key:     m.Key,
+				oldList: oldList,
+			})
 		default:
 			err = fmt.Errorf("statestore/kvstore: unknown op %d at LSN %d", m.Op, lsn)
 		}
 		if err != nil {
 			break
 		}
-		e.undo = append(e.undo, memUndo{
-			key: m.Key,
-			old: old,
-			had: had,
-		})
 	}
 
 	if err != nil {
 		for i := len(e.undo) - 1; i >= 0; i-- {
 			u := &e.undo[i]
-			if u.had {
-				e.live[u.key] = u.old
-			} else {
-				delete(e.live, u.key)
+			switch u.kind {
+			case undoLiveKey:
+				if u.had {
+					e.live[u.key] = u.old
+				} else {
+					delete(e.live, u.key)
+				}
+			case undoListClear:
+				if u.oldList != nil {
+					e.liveLists[u.key] = u.oldList
+				} else {
+					delete(e.liveLists, u.key)
+				}
+			case undoListItem:
+				if !u.hadList {
+					delete(e.liveLists, u.key)
+					continue
+				}
+				ml := e.liveLists[u.key]
+				if u.hadItem {
+					ml.items[u.seq] = u.oldItem
+				} else {
+					delete(ml.items, u.seq)
+				}
+				if u.id != "" {
+					if u.hadID {
+						ml.byID[u.id] = u.oldID
+					} else {
+						delete(ml.byID, u.id)
+					}
+				}
 			}
 		}
 	} else {
 		for i := range e.undo {
-			e.dirty[e.undo[i].key] = struct{}{}
+			u := &e.undo[i]
+			switch u.kind {
+			case undoLiveKey:
+				e.dirty[u.key] = struct{}{}
+			case undoListItem, undoListClear:
+				e.dirtyLists[u.key] = struct{}{}
+				if ml := e.liveLists[u.key]; ml != nil && len(ml.items) == 0 && len(ml.byID) == 0 {
+					delete(e.liveLists, u.key)
+				}
+			}
 		}
 		e.applied = lsn
 	}
@@ -142,6 +324,14 @@ func (e *MemEngine) Flush() (uint64, error) {
 		}
 	}
 	clear(e.dirty)
+	for k := range e.dirtyLists {
+		if ml, ok := e.liveLists[k]; ok && (len(ml.items) > 0 || len(ml.byID) > 0) {
+			e.durableLists[k] = ml.clone()
+		} else {
+			delete(e.durableLists, k)
+		}
+	}
+	clear(e.dirtyLists)
 	e.flushed = e.applied
 	return e.flushed, nil
 }
@@ -160,6 +350,14 @@ func (e *MemEngine) Crash() {
 		}
 	}
 	clear(e.dirty)
+	for k := range e.dirtyLists {
+		if ml, ok := e.durableLists[k]; ok {
+			e.liveLists[k] = ml.clone()
+		} else {
+			delete(e.liveLists, k)
+		}
+	}
+	clear(e.dirtyLists)
 	e.applied = e.flushed
 }
 
@@ -184,6 +382,65 @@ func (e *MemEngine) Get(k Key) (Meta, Pinned, bool, error) {
 		return Meta{}, Pinned{}, false, nil
 	}
 	return ent.meta, NewPinned(ent.val, nil), true, nil
+}
+
+func (e *MemEngine) GetListItemSeq(k Key, itemID string) (uint64, uint32, bool, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
+		return 0, 0, false, errMemEngineClosed
+	}
+	ml := e.liveLists[k]
+	if ml == nil {
+		return 0, 0, false, nil
+	}
+	entry, ok := ml.byID[itemID]
+	return entry.seq, entry.valLen, ok, nil
+}
+
+type memListScanRow struct {
+	seq uint64
+	id  string
+	val []byte
+}
+
+func (e *MemEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return errMemEngineClosed
+	}
+	if maxSeq == 0 || minSeq > maxSeq {
+		e.mu.RUnlock()
+		return nil
+	}
+	ml := e.liveLists[k]
+	if ml == nil || len(ml.items) == 0 {
+		e.mu.RUnlock()
+		return nil
+	}
+	rows := make([]memListScanRow, 0, len(ml.items))
+	for seq, it := range ml.items {
+		if seq < minSeq || seq > maxSeq {
+			continue
+		}
+		rows = append(rows, memListScanRow{
+			seq: seq,
+			id:  it.id,
+			val: it.val,
+		})
+	}
+	e.mu.RUnlock()
+
+	slices.SortFunc(rows, func(a, b memListScanRow) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	for i := range rows {
+		if !fn(rows[i].seq, rows[i].id, rows[i].val) {
+			break
+		}
+	}
+	return nil
 }
 
 // memScanRow is one meta record of a scan with its position in key order.

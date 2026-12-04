@@ -6,6 +6,8 @@ import (
 	"runtime/debug"
 	"testing"
 	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 )
 
 // nopLog is a Log that commits every record at once and does not allocate.
@@ -38,6 +40,9 @@ func TestAllocBudgets(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector makes sync.Pool drop items")
 	}
+	if lockrank.Enabled {
+		t.Skip("the lockrank build tag makes a lock allocate")
+	}
 	// the pools give their items to the garbage collector, and they have
 	// one set of items for each P.  AllocsPerRun runs with one P.
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
@@ -56,6 +61,7 @@ func TestAllocBudgets(t *testing.T) {
 	}
 	ctx := context.Background()
 	k := valueKey(t, 1, "state")
+	lk := listKey(t, 1, "inbox")
 	val := make([]byte, 2048)
 	dst := make([]byte, 0, 4096)
 	var version uint64
@@ -76,7 +82,7 @@ func TestAllocBudgets(t *testing.T) {
 		// the clock moves, so each call has a later expiry and stages a
 		// record.
 		clk.advance(time.Millisecond)
-		if err := tbl.Extend(ctx, k, time.Hour); err != nil {
+		if err := tbl.Extend(ctx, k, clk.NowMS()+time.Hour.Milliseconds()); err != nil {
 			t.Fatalf("Extend: %v", err)
 		}
 	}
@@ -84,6 +90,23 @@ func TestAllocBudgets(t *testing.T) {
 		meta, out, err := tbl.Get(ctx, k, dst[:0])
 		if err != nil || len(out) != len(val) || meta.Version != version {
 			t.Fatalf("Get returned version %d, %d bytes, %v", meta.Version, len(out), err)
+		}
+	}
+	pushOverwrite := func() {
+		ok, err := tbl.Push(ctx, PushReq{
+			Key:       lk,
+			Item:      Item{ID: "i1", Value: val},
+			Overwrite: true,
+			TTL:       time.Hour,
+		})
+		if err != nil || !ok {
+			t.Fatalf("Push returned ok=%v err=%v", ok, err)
+		}
+	}
+	stat := func() {
+		st, err := tbl.Stat(ctx, lk)
+		if err != nil || st.Count != 1 {
+			t.Fatalf("Stat returned %+v, %v", st, err)
 		}
 	}
 	commit := func() {
@@ -98,6 +121,7 @@ func TestAllocBudgets(t *testing.T) {
 	for range 2 * runs {
 		set(nil)
 		extend()
+		pushOverwrite()
 	}
 	commit()
 
@@ -109,6 +133,10 @@ func TestAllocBudgets(t *testing.T) {
 		{
 			name: "Get from the engine",
 			fn:   get,
+		},
+		{
+			name: "Stat from the engine",
+			fn:   stat,
 		},
 		{
 			name: "Extend",
@@ -134,6 +162,14 @@ func TestAllocBudgets(t *testing.T) {
 			},
 		},
 		{
+			name: "Push overwrite",
+			fn:   pushOverwrite,
+		},
+		{
+			name: "Stat from the overlay",
+			fn:   stat,
+		},
+		{
 			name: "Get from the overlay",
 			fn:   get,
 		},
@@ -150,6 +186,12 @@ func TestAllocBudgets(t *testing.T) {
 	for _, c := range cases {
 		if c.name == "Get from the overlay" {
 			set(nil)
+			if tbl.OverlayBytes() == 0 {
+				t.Fatalf("the overlay is empty")
+			}
+		}
+		if c.name == "Stat from the overlay" {
+			pushOverwrite()
 			if tbl.OverlayBytes() == 0 {
 				t.Fatalf("the overlay is empty")
 			}

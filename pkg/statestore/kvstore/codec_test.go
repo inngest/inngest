@@ -30,6 +30,37 @@ func codecMutations(t testing.TB) []Mutation {
 		Bytes:       math.MaxUint64,
 		LastSeq:     math.MaxUint64,
 	}
+	putItem := Mutation{
+		Op:      OpPutListItem,
+		Key:     codecKey(t, KindList, "ns", "list"),
+		ItemSeq: 42,
+		Value:   []byte("payload"),
+	}
+	putItem.SetItemID("item-1")
+	putItemLong := Mutation{
+		Op:      OpPutListItem,
+		Key:     codecKey(t, KindList, long, long),
+		ItemSeq: math.MaxUint64,
+		Value:   bytes.Repeat([]byte{0, 1, 2}, 100),
+	}
+	putItemLong.SetItemID(long)
+	putItemNoID := Mutation{
+		Op:      OpPutListItem,
+		Key:     codecKey(t, KindList, "trace", "t1"),
+		ItemSeq: 1,
+		Value:   []byte{},
+	}
+	delItem := Mutation{
+		Op:      OpDeleteListItem,
+		Key:     codecKey(t, KindList, "ns", "list"),
+		ItemSeq: 99,
+	}
+	delItem.SetItemID("item-99")
+	delItemNoID := Mutation{
+		Op:      OpDeleteListItem,
+		Key:     codecKey(t, KindList, "trace", "t1"),
+		ItemSeq: 1,
+	}
 	return []Mutation{
 		{
 			Op:    OpPut,
@@ -60,12 +91,21 @@ func codecMutations(t testing.TB) []Mutation {
 		{
 			Op:   OpSetMeta,
 			Key:  codecKey(t, KindValue, "ns", long),
-			Meta: fullMeta,
+			Meta: withValueLen(fullMeta, MaxValueBytes),
 		},
 		{
 			Op:   OpSetMeta,
 			Key:  codecKey(t, KindList, "ns", "name"),
-			Meta: Meta{Version: 2, ExpiresAtMS: 1_700_000_000_000, Count: 3, Bytes: 99, LastSeq: 12},
+			Meta: Meta{Version: 2, ExpiresAtMS: 1_700_000_000_000, ValueLen: 42, Count: 3, Bytes: 99, LastSeq: 12},
+		},
+		putItem,
+		putItemLong,
+		putItemNoID,
+		delItem,
+		delItemNoID,
+		{
+			Op:  OpDeleteListItems,
+			Key: codecKey(t, KindList, long, "clear"),
 		},
 	}
 }
@@ -77,9 +117,12 @@ func withValueLen(m Meta, n uint32) Meta {
 
 func requireMutation(t *testing.T, got, want Mutation) {
 	t.Helper()
-	if got.Op != want.Op || got.Key != want.Key || got.Meta != want.Meta || !bytes.Equal(got.Value, want.Value) {
-		t.Fatalf("decoded op %d key %q meta %+v with %d value bytes, want op %d key %q meta %+v with %d",
-			got.Op, got.Key.PartName(), got.Meta, len(got.Value), want.Op, want.Key.PartName(), want.Meta, len(want.Value))
+	if got.Op != want.Op || got.Key != want.Key || got.Meta != want.Meta ||
+		got.ItemSeq != want.ItemSeq || got.ItemIDLen != want.ItemIDLen || got.ItemID != want.ItemID ||
+		!bytes.Equal(got.Value, want.Value) {
+		t.Fatalf("decoded op %d key %q meta %+v seq %d id %q (%d value bytes), want op %d key %q meta %+v seq %d id %q (%d)",
+			got.Op, got.Key.PartName(), got.Meta, got.ItemSeq, got.ItemIDBytes(), len(got.Value),
+			want.Op, want.Key.PartName(), want.Meta, want.ItemSeq, want.ItemIDBytes(), len(want.Value))
 	}
 }
 
@@ -134,7 +177,8 @@ func TestMutationFieldsNotOnTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpSetMeta: %v", err)
 	}
-	requireMutation(t, got[0], Mutation{Op: OpSetMeta, Key: k, Meta: withValueLen(dirty, 0)})
+	// OpSetMeta carries ValueLen on the wire and drops Value bytes.
+	requireMutation(t, got[0], Mutation{Op: OpSetMeta, Key: k, Meta: dirty})
 
 	got, err = DecodeMutations(nil, AppendMutation(nil, Mutation{Op: OpDelete, Key: k, Meta: dirty, Value: []byte("x")}))
 	if err != nil {
@@ -205,29 +249,71 @@ func TestDecodeMutationsRejects(t *testing.T) {
 		offNSLen    = 34
 		offNS       = 35
 		offNameLen  = 37
-		offValueLen = 38 + 4 + metaWireLen
+		offValueLen = 38 + 4 + metaWireLen - 4
 	)
 	change := func(off int, b byte) []byte {
 		p := bytes.Clone(put)
 		p[off] = b
 		return p
 	}
+	badSetMeta := AppendMutation(nil, Mutation{
+		Op:   OpSetMeta,
+		Key:  codecKey(t, KindValue, "ns", "name"),
+		Meta: Meta{Version: 1, ValueLen: MaxValueBytes + 1},
+	})
+	badListKindPut := AppendMutation(nil, Mutation{
+		Op:      OpPutListItem,
+		Key:     codecKey(t, KindValue, "ns", "name"),
+		ItemSeq: 1,
+	})
+	badListKindDel := AppendMutation(nil, Mutation{
+		Op:      OpDeleteListItem,
+		Key:     codecKey(t, KindValue, "ns", "name"),
+		ItemSeq: 1,
+	})
+	badListKindClear := AppendMutation(nil, Mutation{
+		Op:  OpDeleteListItems,
+		Key: codecKey(t, KindValue, "ns", "name"),
+	})
+	badListSeqZero := AppendMutation(nil, Mutation{
+		Op:      OpPutListItem,
+		Key:     codecKey(t, KindList, "ns", "name"),
+		ItemSeq: 0,
+	})
+	badListDelSeqZero := AppendMutation(nil, Mutation{
+		Op:      OpDeleteListItem,
+		Key:     codecKey(t, KindList, "ns", "name"),
+		ItemSeq: 0,
+	})
+	badListItemID := Mutation{
+		Op:      OpPutListItem,
+		Key:     codecKey(t, KindList, "ns", "name"),
+		ItemSeq: 1,
+	}
+	badListItemID.SetItemID("bad/id")
 	cases := map[string][]byte{
-		"empty payload":          {},
-		"op zero":                change(offOp, 0),
-		"op unknown":             change(offOp, 4),
-		"kind zero":              change(offKind, 0),
-		"kind unknown":           change(offKind, 3),
-		"empty namespace":        change(offNSLen, 0),
-		"namespace too long":     change(offNSLen, MaxPartLen+1),
-		"namespace length 255":   change(offNSLen, 255),
-		"namespace with a slash": change(offNS, '/'),
-		"namespace with a zero":  change(offNS, 0),
-		"empty name":             change(offNameLen, 0),
-		"name with a space":      change(offNameLen+1, ' '),
-		"value longer than rest": change(offValueLen, 6),
-		"value shorter, garbage": change(offValueLen, 4),
-		"value length too large": change(offValueLen+3, 0xFF),
+		"empty payload":              {},
+		"op zero":                    change(offOp, 0),
+		"op unknown":                 change(offOp, 7),
+		"kind zero":                  change(offKind, 0),
+		"kind unknown":               change(offKind, 3),
+		"empty namespace":            change(offNSLen, 0),
+		"namespace too long":         change(offNSLen, MaxPartLen+1),
+		"namespace length 255":       change(offNSLen, 255),
+		"namespace with a slash":     change(offNS, '/'),
+		"namespace with a zero":      change(offNS, 0),
+		"empty name":                 change(offNameLen, 0),
+		"name with a space":          change(offNameLen+1, ' '),
+		"value longer than rest":     change(offValueLen, 6),
+		"value shorter, garbage":     change(offValueLen, 4),
+		"value length too large":     change(offValueLen+3, 0xFF),
+		"setmeta valueLen too large": badSetMeta,
+		"put list item wrong kind":   badListKindPut,
+		"del list item wrong kind":   badListKindDel,
+		"clear list wrong kind":      badListKindClear,
+		"put list item seq zero":     badListSeqZero,
+		"del list item seq zero":     badListDelSeqZero,
+		"put list item bad id":       AppendMutation(nil, badListItemID),
 	}
 	for name, p := range cases {
 		prefix := []Mutation{{Op: OpDelete}}
@@ -293,11 +379,33 @@ func FuzzDecodeMutations(f *testing.F) {
 			if !ValidPart(m.Key.Namespace()) || !ValidPart(m.Key.PartName()) {
 				t.Fatalf("mutation %d has an invalid key part", i)
 			}
-			if m.Op != OpPut && (m.Value != nil || m.Meta.ValueLen != 0) {
-				t.Fatalf("mutation %d of op %d has a value", i, m.Op)
-			}
-			if int(m.Meta.ValueLen) != len(m.Value) || len(m.Value) > MaxValueBytes {
-				t.Fatalf("mutation %d has value length %d and %d value bytes", i, m.Meta.ValueLen, len(m.Value))
+			switch m.Op {
+			case OpDelete, OpDeleteListItems:
+				if m.Value != nil || m.Meta != (Meta{}) || m.ItemSeq != 0 || m.ItemIDLen != 0 {
+					t.Fatalf("mutation %d of op %d has unexpected fields", i, m.Op)
+				}
+			case OpSetMeta:
+				if m.Value != nil || m.Meta.ValueLen > MaxValueBytes {
+					t.Fatalf("mutation %d of OpSetMeta has value or invalid valueLen %d", i, m.Meta.ValueLen)
+				}
+			case OpPut:
+				if int(m.Meta.ValueLen) != len(m.Value) || len(m.Value) > MaxValueBytes {
+					t.Fatalf("mutation %d has value length %d and %d value bytes", i, m.Meta.ValueLen, len(m.Value))
+				}
+			case OpPutListItem:
+				if m.Key.Kind != KindList || m.ItemSeq == 0 || len(m.Value) > MaxValueBytes {
+					t.Fatalf("mutation %d of OpPutListItem invalid", i)
+				}
+				if m.ItemIDLen > 0 && !ValidPart(string(m.ItemIDBytes())) {
+					t.Fatalf("mutation %d of OpPutListItem has invalid item ID", i)
+				}
+			case OpDeleteListItem:
+				if m.Key.Kind != KindList || m.ItemSeq == 0 || m.Value != nil {
+					t.Fatalf("mutation %d of OpDeleteListItem invalid", i)
+				}
+				if m.ItemIDLen > 0 && !ValidPart(string(m.ItemIDBytes())) {
+					t.Fatalf("mutation %d of OpDeleteListItem has invalid item ID", i)
+				}
 			}
 			again = AppendMutation(again, *m)
 		}

@@ -25,10 +25,10 @@ func (s runEngineSnapshot) FlushForSnapshot(ctx context.Context, snapLSN uint64,
 	return s.FlushDirtyForSnapshot(ctx, snapLSN, maxBytesPerSec)
 }
 
-func (s runEngineSnapshot) PinSnapshot(snapLSN uint64) ([]SnapshotFile, func(), error) {
+func (s runEngineSnapshot) PinSnapshot(snapLSN uint64) (uint64, []SnapshotFile, func(), error) {
 	snap, err := s.PinCatchupSnapshotUpTo(snapLSN)
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	files := make([]SnapshotFile, 0, len(snap.ColdBlocks)+len(snap.AuxSegments))
 	for _, b := range snap.ColdBlocks {
@@ -45,7 +45,7 @@ func (s runEngineSnapshot) PinSnapshot(snapLSN uint64) ([]SnapshotFile, func(), 
 			Size:   a.Size,
 		})
 	}
-	return files, snap.Unpin, nil
+	return snapLSN, files, snap.Unpin, nil
 }
 
 func (s runEngineSnapshot) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {

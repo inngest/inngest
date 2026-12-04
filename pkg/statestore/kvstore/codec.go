@@ -9,29 +9,50 @@ import (
 var ErrBadPayload = errors.New("statestore/kvstore: malformed mutation payload")
 
 const (
-	// metaWireLen is the byte length of version, expiresAtMS, count, bytes
-	// and lastSeq in a payload.
-	metaWireLen = 8 + 8 + 4 + 8 + 8
+	// metaWireLen is the byte length of version, expiresAtMS, count, bytes,
+	// lastSeq and valueLen in a payload.
+	metaWireLen = 8 + 8 + 4 + 8 + 8 + 4
 
 	// maxMutationHead is the most bytes one mutation has before its value.
-	maxMutationHead = 1 + 1 + 32 + 1 + MaxPartLen + 1 + MaxPartLen + metaWireLen + 4
+	// OpPutListItem has the largest header: op(1) + kind(1) + tenant(32) +
+	// nsLen(1) + ns(32) + nameLen(1) + name(32) + itemSeq(8) + idLen(1) +
+	// id(32) + valueLen(4) = 145 bytes.
+	maxMutationHead = 1 + 1 + 32 + 1 + MaxPartLen + 1 + MaxPartLen + 8 + 1 + MaxPartLen + 4
 )
 
 // AppendMutation appends the payload form of m to dst and returns the
-// longer slice.  it does not allocate when dst has room.  the value length
-// in the payload is len(m.Value).  an OpSetMeta payload has no value length,
-// so m.Meta.ValueLen does not reach a replica.
+// longer slice.  it does not allocate when dst has room.  for OpPut and
+// OpPutListItem the value length in the payload is len(m.Value); for
+// OpSetMeta it is m.Meta.ValueLen.
 func AppendMutation(dst []byte, m Mutation) []byte {
-	dst = appendMutationHead(dst, m.Op, &m.Key, &m.Meta, len(m.Value))
-	if m.Op == OpPut {
-		dst = append(dst, m.Value...)
+	dst = appendMutationKeyHead(dst, m.Op, &m.Key)
+	switch m.Op {
+	case OpDelete, OpDeleteListItems:
+		return dst
+	case OpPut, OpSetMeta:
+		dst = appendMetaWire(dst, &m.Meta, m.Op == OpPut, len(m.Value))
+		if m.Op == OpPut {
+			dst = append(dst, m.Value...)
+		}
+		return dst
+	case OpPutListItem:
+		dst = binary.LittleEndian.AppendUint64(dst, m.ItemSeq)
+		idLen := min(m.ItemIDLen, MaxPartLen)
+		dst = append(dst, idLen)
+		dst = append(dst, m.ItemID[:idLen]...)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Value)))
+		return append(dst, m.Value...)
+	case OpDeleteListItem:
+		dst = binary.LittleEndian.AppendUint64(dst, m.ItemSeq)
+		idLen := min(m.ItemIDLen, MaxPartLen)
+		dst = append(dst, idLen)
+		return append(dst, m.ItemID[:idLen]...)
+	default:
+		return dst
 	}
-	return dst
 }
 
-// appendMutationHead appends every byte of a mutation that comes before the
-// value.  for an OpPut the caller must append exactly valueLen bytes next.
-func appendMutationHead(dst []byte, op Op, k *Key, meta *Meta, valueLen int) []byte {
+func appendMutationKeyHead(dst []byte, op Op, k *Key) []byte {
 	dst = append(dst, byte(op), byte(k.Kind))
 	dst = append(dst, k.Tenant[:]...)
 	nsLen := min(k.NSLen, MaxPartLen)
@@ -40,18 +61,32 @@ func appendMutationHead(dst []byte, op Op, k *Key, meta *Meta, valueLen int) []b
 	nameLen := min(k.NameLen, MaxPartLen)
 	dst = append(dst, nameLen)
 	dst = append(dst, k.Name[:nameLen]...)
-	if op == OpDelete {
-		return dst
-	}
+	return dst
+}
+
+func appendMetaWire(dst []byte, meta *Meta, isPut bool, valueLen int) []byte {
 	dst = binary.LittleEndian.AppendUint64(dst, meta.Version)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(meta.ExpiresAtMS))
 	dst = binary.LittleEndian.AppendUint32(dst, meta.Count)
 	dst = binary.LittleEndian.AppendUint64(dst, meta.Bytes)
 	dst = binary.LittleEndian.AppendUint64(dst, meta.LastSeq)
-	if op == OpPut {
+	if isPut {
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(valueLen))
+	} else {
+		dst = binary.LittleEndian.AppendUint32(dst, meta.ValueLen)
 	}
 	return dst
+}
+
+// appendMutationHead appends every byte of an OpPut, OpDelete or OpSetMeta
+// mutation that comes before the value.  for an OpPut the caller must append
+// exactly valueLen bytes next.
+func appendMutationHead(dst []byte, op Op, k *Key, meta *Meta, valueLen int) []byte {
+	dst = appendMutationKeyHead(dst, op, k)
+	if op == OpDelete || op == OpDeleteListItems {
+		return dst
+	}
+	return appendMetaWire(dst, meta, op == OpPut, valueLen)
 }
 
 // DecodeMutations appends the mutations of one payload to dst.  the Value
@@ -82,11 +117,16 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return 0, false
 	}
 	m.Op = Op(p[0])
-	if m.Op != OpPut && m.Op != OpDelete && m.Op != OpSetMeta {
+	switch m.Op {
+	case OpPut, OpDelete, OpSetMeta, OpPutListItem, OpDeleteListItem, OpDeleteListItems:
+	default:
 		return 0, false
 	}
 	m.Key.Kind = Kind(p[1])
 	if m.Key.Kind != KindValue && m.Key.Kind != KindList {
+		return 0, false
+	}
+	if (m.Op == OpPutListItem || m.Op == OpDeleteListItem || m.Op == OpDeleteListItems) && m.Key.Kind != KindList {
 		return 0, false
 	}
 	copy(m.Key.Tenant[:], p[2:34])
@@ -106,34 +146,65 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 	m.Key.NameLen = uint8(n)
 	off += 1 + n
 
-	if m.Op == OpDelete {
+	switch m.Op {
+	case OpDelete, OpDeleteListItems:
 		return off, true
-	}
-	if len(p)-off < metaWireLen {
+	case OpPut, OpSetMeta:
+		if len(p)-off < metaWireLen {
+			return 0, false
+		}
+		m.Meta.Version = binary.LittleEndian.Uint64(p[off:])
+		m.Meta.ExpiresAtMS = int64(binary.LittleEndian.Uint64(p[off+8:]))
+		m.Meta.Count = binary.LittleEndian.Uint32(p[off+16:])
+		m.Meta.Bytes = binary.LittleEndian.Uint64(p[off+20:])
+		m.Meta.LastSeq = binary.LittleEndian.Uint64(p[off+28:])
+		valueLen := binary.LittleEndian.Uint32(p[off+36:])
+		off += metaWireLen
+		if valueLen > MaxValueBytes {
+			return 0, false
+		}
+		m.Meta.ValueLen = valueLen
+		if m.Op == OpSetMeta {
+			return off, true
+		}
+		if uint64(len(p)-off) < uint64(valueLen) {
+			return 0, false
+		}
+		end := off + int(valueLen)
+		m.Value = p[off:end:end]
+		return end, true
+	case OpPutListItem, OpDeleteListItem:
+		if len(p)-off < 8+1 {
+			return 0, false
+		}
+		m.ItemSeq = binary.LittleEndian.Uint64(p[off:])
+		if m.ItemSeq == 0 {
+			return 0, false
+		}
+		off += 8
+		idLen, ok := decodeOptionalPart(&m.ItemID, p[off:])
+		if !ok {
+			return 0, false
+		}
+		m.ItemIDLen = uint8(idLen)
+		off += 1 + idLen
+		if m.Op == OpDeleteListItem {
+			return off, true
+		}
+		if len(p)-off < 4 {
+			return 0, false
+		}
+		valueLen := binary.LittleEndian.Uint32(p[off:])
+		off += 4
+		if valueLen > MaxValueBytes || uint64(len(p)-off) < uint64(valueLen) {
+			return 0, false
+		}
+		end := off + int(valueLen)
+		m.Value = p[off:end:end]
+		return end, true
+	default:
 		return 0, false
 	}
-	m.Meta.Version = binary.LittleEndian.Uint64(p[off:])
-	m.Meta.ExpiresAtMS = int64(binary.LittleEndian.Uint64(p[off+8:]))
-	m.Meta.Count = binary.LittleEndian.Uint32(p[off+16:])
-	m.Meta.Bytes = binary.LittleEndian.Uint64(p[off+20:])
-	m.Meta.LastSeq = binary.LittleEndian.Uint64(p[off+28:])
-	off += metaWireLen
-	if m.Op == OpSetMeta {
-		return off, true
-	}
-
-	if len(p)-off < 4 {
-		return 0, false
-	}
-	valueLen := binary.LittleEndian.Uint32(p[off:])
-	off += 4
-	if valueLen > MaxValueBytes || uint64(len(p)-off) < uint64(valueLen) {
-		return 0, false
-	}
-	end := off + int(valueLen)
-	m.Meta.ValueLen = valueLen
-	m.Value = p[off:end:end]
-	return end, true
 }
 
 // decodePart reads a length byte and that many bytes of a key part from the
@@ -143,6 +214,22 @@ func decodePart(dst *[MaxPartLen]byte, p []byte) (int, bool) {
 		return 0, false
 	}
 	n := int(p[0])
+	if len(p) < 1+n || !ValidPart(string(p[1:1+n])) {
+		return 0, false
+	}
+	copy(dst[:], p[1:1+n])
+	return n, true
+}
+
+// decodeOptionalPart reads a length byte (0 or a valid part) into dst.
+func decodeOptionalPart(dst *[MaxPartLen]byte, p []byte) (int, bool) {
+	if len(p) < 1 {
+		return 0, false
+	}
+	n := int(p[0])
+	if n == 0 {
+		return 0, true
+	}
 	if len(p) < 1+n || !ValidPart(string(p[1:1+n])) {
 		return 0, false
 	}

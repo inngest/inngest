@@ -41,10 +41,11 @@ type FileSnapshotStore interface {
 	// replica calls it on the primary after snapLSN is committed.
 	FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error
 
-	// PinSnapshot returns the files that contain the state at snapLSN.  the
-	// store keeps each file unchanged on disk until unpin is called.  the
-	// replica calls unpin one time.
-	PinSnapshot(snapLSN uint64) (files []SnapshotFile, unpin func(), err error)
+	// PinSnapshot pins the files that contain a committed point-in-time state
+	// at actualSnapLSN >= minSnapLSN (and <= CommittedLSN).  the store keeps
+	// each file unchanged on disk until unpin is called.  the replica calls
+	// unpin one time.
+	PinSnapshot(minSnapLSN uint64) (actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
 
 	// ReadSnapshotChunk reads from a pinned file on the primary.
 	ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)

@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
@@ -41,7 +40,7 @@ type TableOptions struct {
 	// the largest write the shard accepts, or that write never succeeds.
 	// zero means DefaultOverlayBytes.
 	OverlayBytes int64
-	// ApplyBatchBytes bounds the value bytes that Commit gives to one
+	// ApplyBatchBytes bounds the value bytes that Apply gives to one
 	// Engine.Apply call.  one WAL record is never split, so a record larger
 	// than the bound is a batch of its own.  zero means
 	// DefaultApplyBatchBytes.
@@ -50,7 +49,7 @@ type TableOptions struct {
 
 // stripe is one key lock and the overlay records of the keys it guards.
 type stripe struct {
-	mu sync.Mutex
+	mu lockrank.Mutex[lockrank.KVStripe]
 	// recs maps a key to its newest overlay record.  rec.older links the
 	// earlier records of the same key.
 	recs map[Key]*rec
@@ -75,27 +74,27 @@ type Table struct {
 
 	// used is the budget that overlay records use now.
 	used atomic.Int64
-	// committed is the highest LSN that Commit was called with.
+	// committed is the highest LSN that AdvanceCommit or Commit was called with.
 	committed atomic.Uint64
 
-	// qmu guards the queue of overlay records in LSN order.  a write keeps
-	// it locked from Log.Stage until its record is in the queue, so the
-	// queue order is the LSN order and Commit never sees a gap.
-	qmu     sync.Mutex
+	// qmu guards the queue of overlay records in LSN order.  a write keeps it
+	// locked from Log.Stage until its record is in the queue, so the queue
+	// order is the LSN order and Apply never sees a gap.
+	qmu     lockrank.Mutex[lockrank.KVQueue]
 	head    *rec
 	tail    *rec
-	lastLSN uint64
+	lastLSN atomic.Uint64
 
-	// cmu makes Commit and Truncate run one at a time.
-	cmu   sync.Mutex
+	// cmu makes Apply and Truncate run one at a time.
+	cmu   lockrank.Mutex[lockrank.KVCommit]
 	batch []Mutation
 
 	// rmu guards decoded.
-	rmu     sync.Mutex
+	rmu     lockrank.Mutex[lockrank.KVReplicated]
 	decoded []Mutation
 
 	// smu guards the scratch slices of Sweep.
-	smu         sync.Mutex
+	smu         lockrank.Mutex[lockrank.KVSweep]
 	sweepKeys   []Key
 	sweepStaged []sweepStaged
 }
@@ -124,12 +123,32 @@ func NewTable(o TableOptions) (*Table, error) {
 		clock:      o.Clock,
 		budget:     o.OverlayBytes,
 		batchBytes: o.ApplyBatchBytes,
-		lastLSN:    o.Engine.AppliedLSN(),
 	}
+	t.lastLSN.Store(o.Engine.AppliedLSN())
 	for i := range t.stripes {
 		t.stripes[i].recs = make(map[Key]*rec)
 	}
 	return t, nil
+}
+
+// SetLastLSN raises the table's last-seen LSN floor to at least lsn without
+// taking any Table mutex.  the shard lifecycle calls it after recovery,
+// snapshot reset, or non-KV WAL records so new keys never reuse an earlier
+// version.
+func (t *Table) SetLastLSN(lsn uint64) {
+	for {
+		cur := t.lastLSN.Load()
+		if lsn <= cur || t.lastLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+// nextFirstVersion returns the version for a key that does not exist or is
+// expired.  every earlier version on this shard is at or below its record's
+// LSN, so lastLSN+1 exceeds every prior version.
+func (t *Table) nextFirstVersion() uint64 {
+	return t.lastLSN.Load() + 1
 }
 
 // OverlayBytes returns the budget that overlay records use now.
@@ -230,8 +249,8 @@ func (t *Table) readLocked(st *stripe, k *Key, known uint64) (r *rec, wait, comm
 
 // engineAhead reports whether the engine can contain a record of the key
 // that is newer than r.  the caller has the stripe lock and got r and
-// committed from readLocked.  Commit raises the commit point before it
-// applies a batch, and it unlinks the records after.  so a read that
+// committed from readLocked.  AdvanceCommit raises the commit point before
+// Apply writes a batch and unlinks the records after.  so a read that
 // answers from a record that is not the newest of its key, and takes the
 // value from the engine, can get the value of a newer record with the meta
 // of r.  such a read calls readLocked again.
@@ -336,6 +355,9 @@ func (t *Table) Set(ctx context.Context, req SetReq) (Meta, error) {
 	if len(req.Value) > MaxValueBytes {
 		return Meta{}, ErrTooLarge
 	}
+	if req.ExpiresAtMS < 0 {
+		return Meta{}, fmt.Errorf("statestore/kvstore: negative ExpiresAtMS %d: %w", req.ExpiresAtMS, statestore.ErrInvalidArg)
+	}
 	ttlMS := req.TTL.Milliseconds()
 	st := t.stripeOf(k)
 	var known uint64
@@ -363,9 +385,17 @@ func (t *Table) Set(ctx context.Context, req SetReq) (Meta, error) {
 			return Meta{}, ErrConflict
 		}
 
+		ver := cur.Version + 1
+		if cur.Version == 0 {
+			ver = t.nextFirstVersion()
+		}
+		exp := req.ExpiresAtMS
+		if exp == 0 {
+			exp = expiryAt(now, ttlMS)
+		}
 		meta := Meta{
-			Version:     cur.Version + 1,
-			ExpiresAtMS: expiryAt(now, ttlMS),
+			Version:     ver,
+			ExpiresAtMS: exp,
 			ValueLen:    uint32(len(req.Value)),
 		}
 		r, err := t.newRec(OpPut, k, &meta, len(req.Value))
@@ -401,7 +431,8 @@ func (t *Table) Delete(ctx context.Context, req DeleteReq) error {
 		if !live {
 			cur = Meta{}
 		}
-		conflict := req.Expected != nil && *req.Expected != cur.Version
+		conflict := (req.Expected != nil && *req.Expected != cur.Version) ||
+			(req.ExpectedExpiresAtMS != nil && *req.ExpectedExpiresAtMS != cur.ExpiresAtMS)
 		if conflict || !live {
 			src := recLSN(cr)
 			st.mu.Unlock()
@@ -421,14 +452,17 @@ func (t *Table) Delete(ctx context.Context, req DeleteReq) error {
 	}
 }
 
-// Extend moves the expiry of a value to ttl from now when that is later
-// than the expiry it has.  the version and the value do not change.  a key
-// with no expiry keeps none.  a missing or expired key returns ErrNotFound.
-func (t *Table) Extend(ctx context.Context, k Key, ttl time.Duration) error {
+// Extend moves the expiry of a value to expiresAtMS (unix milliseconds) when
+// that is later than the expiry it has.  the version and the value do not
+// change.  a key with no expiry keeps none.  a missing or expired key returns
+// ErrNotFound.
+func (t *Table) Extend(ctx context.Context, k Key, expiresAtMS int64) error {
 	if !validKey(&k, KindValue) {
 		return ErrInvalidKey
 	}
-	ttlMS := ttl.Milliseconds()
+	if expiresAtMS < 0 {
+		return statestore.ErrInvalidArg
+	}
 	st := t.stripeOf(&k)
 	var known uint64
 	for {
@@ -440,7 +474,7 @@ func (t *Table) Extend(ctx context.Context, k Key, ttl time.Duration) error {
 			return err
 		}
 		live := ok && !expired(cur.ExpiresAtMS, now)
-		if !live || cur.ExpiresAtMS == 0 || now+ttlMS <= cur.ExpiresAtMS {
+		if !live || cur.ExpiresAtMS == 0 || expiresAtMS <= cur.ExpiresAtMS {
 			src := recLSN(cr)
 			st.mu.Unlock()
 			again, err := t.confirm(ctx, src, &known)
@@ -455,11 +489,7 @@ func (t *Table) Extend(ctx context.Context, k Key, ttl time.Duration) error {
 			}
 			return nil
 		}
-		cur.ExpiresAtMS = now + ttlMS
-		// an OpSetMeta payload has no value length.  a follower decodes
-		// zero, so the primary gives its engine zero too.  with another
-		// number here the meta records of two replicas differ.
-		cur.ValueLen = 0
+		cur.ExpiresAtMS = expiresAtMS
 		return t.stageSmall(ctx, st, OpSetMeta, &k, &cur)
 	}
 }

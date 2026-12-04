@@ -26,6 +26,15 @@ type Engine interface {
 	// it does not check the expiry.
 	Get(k Key) (Meta, Pinned, bool, error)
 
+	// GetListItemSeq looks up the arrival number and value byte length of
+	// itemID in list k using the ID index.
+	GetListItemSeq(k Key, itemID string) (seq uint64, valLen uint32, ok bool, err error)
+	// ScanListItems calls fn for each item of list k with minSeq <= seq <=
+	// maxSeq in ascending arrival order.  when maxSeq is zero or minSeq
+	// exceeds maxSeq it returns nil without reading.  val is valid only for
+	// the duration of fn.  returning false from fn stops the scan early.
+	ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error
+
 	// ScanMeta calls fn for meta records in the engine's key order, from
 	// the position in cursor, until fn returns false or limit records were
 	// read.  it returns the cursor for the next call, or nil at the end.  a

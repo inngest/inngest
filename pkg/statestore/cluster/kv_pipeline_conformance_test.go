@@ -1,0 +1,1526 @@
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/kvstore/kvpebble"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	kvConformMaxLSN      = 8
+	kvConformHiddenSteps = 4
+	kvConformBaseUnix    = int64(1_700_000_000)
+	kvConformExpUnitMS   = int64(time.Hour / time.Millisecond)
+)
+
+type kvSpecRec struct {
+	Op  string `json:"op"`
+	Ver int    `json:"ver"`
+	Val int    `json:"val"`
+	Exp int    `json:"exp"`
+}
+
+type kvSpecEntry struct {
+	Present bool `json:"present"`
+	Ver     int  `json:"ver"`
+	Val     int  `json:"val"`
+	Exp     int  `json:"exp"`
+}
+
+type kvSpecEng struct {
+	Marker int         `json:"marker"`
+	Entry  kvSpecEntry `json:"entry"`
+}
+
+type kvSpecSnap struct {
+	Valid bool        `json:"valid"`
+	LSN   int         `json:"lsn"`
+	Entry kvSpecEntry `json:"entry"`
+}
+
+type kvPipelineObs struct {
+	Action string         `json:"action,omitempty"`
+	State  map[string]any `json:"state,omitempty"`
+}
+
+func kvNoRec() kvSpecRec {
+	return kvSpecRec{Op: "none"}
+}
+
+func kvEmptyEng() kvSpecEng {
+	return kvSpecEng{}
+}
+
+func kvEmptySnap() kvSpecSnap {
+	return kvSpecSnap{}
+}
+
+func kvEmptyOverlay() []kvSpecRec {
+	ov := make([]kvSpecRec, kvConformMaxLSN)
+	for i := range ov {
+		ov[i] = kvNoRec()
+	}
+	return ov
+}
+
+func kvEncodeVal(lsn int, tag string) []byte {
+	if tag == "" {
+		return []byte(fmt.Sprintf("v-%d", lsn))
+	}
+	return []byte(fmt.Sprintf("v-%d-%s", lsn, tag))
+}
+
+func kvDecodeVal(t *testing.T, b []byte) int {
+	t.Helper()
+	s := string(b)
+	require.Truef(t, strings.HasPrefix(s, "v-"), "unexpected encoded value %q", s)
+	rest := strings.TrimPrefix(s, "v-")
+	if idx := strings.IndexByte(rest, '-'); idx >= 0 {
+		rest = rest[:idx]
+	}
+	n, err := strconv.Atoi(rest)
+	require.NoErrorf(t, err, "parse value %q", s)
+	return n
+}
+
+func kvEncodeTTL(lsn int) time.Duration {
+	return time.Duration(lsn) * time.Hour
+}
+
+func kvDecodeExp(t *testing.T, expiresAtMS, baseMS int64) int {
+	t.Helper()
+	if expiresAtMS == 0 {
+		return 0
+	}
+	diff := expiresAtMS - baseMS
+	require.Zerof(t, diff%kvConformExpUnitMS, "expiry %d not aligned to base %d", expiresAtMS, baseMS)
+	return int(diff / kvConformExpUnitMS)
+}
+
+func kvApplySpecRec(e kvSpecEntry, r kvSpecRec) kvSpecEntry {
+	switch r.Op {
+	case "Put":
+		return kvSpecEntry{Present: true, Ver: r.Ver, Val: r.Val, Exp: r.Exp}
+	case "Del":
+		return kvSpecEntry{}
+	case "Meta":
+		if e.Present {
+			e.Ver = r.Ver
+			e.Exp = r.Exp
+		}
+		return e
+	default:
+		return e
+	}
+}
+
+func kvEvalVisible(eng kvSpecEntry, overlay []kvSpecRec) kvSpecEntry {
+	cur := eng
+	for _, r := range overlay {
+		cur = kvApplySpecRec(cur, r)
+	}
+	return cur
+}
+
+func readKVSpecEng(t *testing.T, eng kvstore.Engine, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
+	t.Helper()
+	if eng == nil {
+		return kvEmptyEng()
+	}
+	marker := int(eng.AppliedLSN())
+	meta, pin, ok, err := eng.Get(trackedKey)
+	require.NoError(t, err)
+	defer pin.Release()
+	if !ok {
+		return kvSpecEng{Marker: marker}
+	}
+	return kvSpecEng{
+		Marker: marker,
+		Entry: kvSpecEntry{
+			Present: true,
+			Ver:     int(meta.Version),
+			Val:     kvDecodeVal(t, pin.Bytes),
+			Exp:     kvDecodeExp(t, meta.ExpiresAtMS, baseMS),
+		},
+	}
+}
+
+func readKVSpecDurableEng(t *testing.T, h *kvBackendHarness, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
+	t.Helper()
+	switch h.kind {
+	case kvBackendMem:
+		blob, found, err := loadMemSnapFile(h.simFS)
+		require.NoError(t, err)
+		if !found {
+			return kvEmptyEng()
+		}
+		eng, err := decodeMemEngineSnapshot(blob)
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+		return readKVSpecEng(t, eng, trackedKey, baseMS)
+	case kvBackendPebble:
+		memFS, ok := h.pebbleFS.(*vfs.MemFS)
+		require.True(t, ok, "expected *vfs.MemFS for pebble conformance harness")
+		cloneFS := memFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+		names, err := cloneFS.List(h.pebbleDir)
+		if errors.Is(err, os.ErrNotExist) || len(names) == 0 {
+			return kvEmptyEng()
+		}
+		require.NoError(t, err)
+		eng, err := kvpebble.Open(kvpebble.Options{
+			Dir:           h.pebbleDir,
+			FS:            cloneFS,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+		return readKVSpecEng(t, eng, trackedKey, baseMS)
+	default:
+		t.Fatalf("unknown backend kind %q", h.kind)
+		return kvEmptyEng()
+	}
+}
+
+func readKVSpecPinnedSnap(
+	t *testing.T,
+	kind kvBackendKind,
+	sh *KVShard,
+	files []SnapshotFile,
+	trackedKey kvstore.Key,
+	baseMS int64,
+) kvSpecSnap {
+	t.Helper()
+	readFile := func(f SnapshotFile) []byte {
+		buf := make([]byte, f.Size)
+		var off int64
+		for off < f.Size {
+			n, err := sh.ReadSnapshotChunk(f.Family, f.Name, off, buf[off:])
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, err)
+			}
+			off += int64(n)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+		}
+		require.Equal(t, f.Size, off)
+		return buf
+	}
+
+	switch kind {
+	case kvBackendMem:
+		require.Len(t, files, 1)
+		eng, err := decodeMemEngineSnapshot(readFile(files[0]))
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+		se := readKVSpecEng(t, eng, trackedKey, baseMS)
+		return kvSpecSnap{Valid: true, LSN: se.Marker, Entry: se.Entry}
+	case kvBackendPebble:
+		snapFS := vfs.NewMem()
+		const snapDir = "snap"
+		require.NoError(t, snapFS.MkdirAll(snapDir, 0o755))
+		for _, f := range files {
+			data := readFile(f)
+			dst, err := snapFS.Create(snapFS.PathJoin(snapDir, f.Name), vfs.WriteCategoryUnspecified)
+			require.NoError(t, err)
+			if len(data) > 0 {
+				_, err = dst.Write(data)
+				require.NoError(t, err)
+			}
+			require.NoError(t, dst.Close())
+		}
+		eng, err := kvpebble.OpenCheckpoint(kvpebble.Options{
+			Dir:           snapDir,
+			FS:            snapFS,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+		se := readKVSpecEng(t, eng, trackedKey, baseMS)
+		return kvSpecSnap{Valid: true, LSN: se.Marker, Entry: se.Entry}
+	default:
+		t.Fatalf("unknown backend kind %q", kind)
+		return kvEmptySnap()
+	}
+}
+
+type kvPipelineRecorder struct {
+	shardID      uint32
+	trackedKey   kvstore.Key
+	baseMS       int64
+	quorumCommit int
+	snap         kvSpecSnap
+	observations []kvPipelineObs
+}
+
+func newKVPipelineRecorder(shardID uint32, trackedKey kvstore.Key, baseMS int64) *kvPipelineRecorder {
+	return &kvPipelineRecorder{
+		shardID:    shardID,
+		trackedKey: trackedKey,
+		baseMS:     baseMS,
+		snap:       kvEmptySnap(),
+	}
+}
+
+func (r *kvPipelineRecorder) readWAL(t *testing.T, w *wal.WAL) []kvSpecRec {
+	t.Helper()
+	st, ok := w.ShardState(r.shardID)
+	if !ok || st.DurableLSN == 0 {
+		return make([]kvSpecRec, 0)
+	}
+	recs := make([]kvSpecRec, 0, st.DurableLSN)
+	err := w.ReplayShardRange(r.shardID, 1, st.DurableLSN, func(rec wal.Record) error {
+		switch rec.Type {
+		case wal.RecShardReset, wal.RecShardTruncate:
+			return nil
+		case wal.RecKVOp:
+			muts, decErr := kvstore.DecodeMutations(nil, rec.Payload)
+			if decErr != nil {
+				return decErr
+			}
+			specRec := kvSpecRec{Op: "Other"}
+			for _, m := range muts {
+				if m.Key != r.trackedKey {
+					continue
+				}
+				switch m.Op {
+				case kvstore.OpPut:
+					specRec = kvSpecRec{
+						Op:  "Put",
+						Ver: int(m.Meta.Version),
+						Val: kvDecodeVal(t, m.Value),
+						Exp: kvDecodeExp(t, m.Meta.ExpiresAtMS, r.baseMS),
+					}
+				case kvstore.OpDelete:
+					specRec = kvSpecRec{Op: "Del"}
+				case kvstore.OpSetMeta:
+					specRec = kvSpecRec{
+						Op:  "Meta",
+						Ver: int(m.Meta.Version),
+						Val: 0,
+						Exp: kvDecodeExp(t, m.Meta.ExpiresAtMS, r.baseMS),
+					}
+				}
+			}
+			recs = append(recs, specRec)
+		default:
+			recs = append(recs, kvSpecRec{Op: "Other"})
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Lenf(t, recs, int(st.DurableLSN), "WAL replay length mismatch (durable=%d)", st.DurableLSN)
+	return recs
+}
+
+func (r *kvPipelineRecorder) observe(
+	t *testing.T,
+	ctx context.Context,
+	sh *KVShard,
+	coord *wal.NodeWALCoordinator,
+	h *kvBackendHarness,
+	action string,
+) {
+	t.Helper()
+	w := coord.WAL()
+	walRecs := r.readWAL(t, w)
+	walCkpt := int(max(uint64(1), w.Checkpoint(r.shardID)))
+	commitLSN := int(sh.CommittedLSN())
+	persistedCommit := int(w.PersistedCommittedLSN(r.shardID))
+	fenced := sh.IsFenced()
+	lastLSN := int(sh.walLastLSN.Load())
+	engMem := readKVSpecEng(t, sh.eng, r.trackedKey, r.baseMS)
+	engDisk := readKVSpecDurableEng(t, h, r.trackedKey, r.baseMS)
+
+	marked, err := sh.backend.HasInstallMarker()
+	require.NoError(t, err)
+	needsCatchup := sh.NeedsCatchup()
+
+	overlay := kvEmptyOverlay()
+	overlayBytes := sh.Table().OverlayBytes()
+	if overlayBytes > 0 {
+		require.Less(t, engMem.Marker, len(walRecs), "non-empty overlay with no WAL records above engMem.marker")
+		for i := engMem.Marker + 1; i <= len(walRecs) && i <= kvConformMaxLSN; i++ {
+			overlay[i-1] = walRecs[i-1]
+		}
+	}
+
+	// When the shard is usable, unfenced, and all WAL records are committed,
+	// cross-check Table.Get against Fold(overlay, engMem.entry) so overlay reads
+	// are verified on the live Go table as well as in TLA+.
+	if !fenced && !needsCatchup && commitLSN == len(walRecs) {
+		wantVisible := kvEvalVisible(engMem.Entry, overlay)
+		gotMeta, gotVal, gErr := sh.Table().Get(ctx, r.trackedKey, nil)
+		if !wantVisible.Present {
+			require.ErrorIs(t, gErr, kvstore.ErrNotFound)
+		} else {
+			require.NoError(t, gErr)
+			require.Equal(t, wantVisible.Ver, int(gotMeta.Version))
+			require.Equal(t, wantVisible.Val, kvDecodeVal(t, gotVal))
+			require.Equal(t, wantVisible.Exp, kvDecodeExp(t, gotMeta.ExpiresAtMS, r.baseMS))
+		}
+	}
+
+	st := map[string]any{
+		"wal":             walRecs,
+		"walCkpt":         walCkpt,
+		"quorumCommit":    r.quorumCommit,
+		"commitLSN":       commitLSN,
+		"persistedCommit": persistedCommit,
+		"fenced":          fenced,
+		"lastLSN":         lastLSN,
+		"overlay":         overlay,
+		"engMem":          engMem,
+		"engDisk":         engDisk,
+		"snap":            r.snap,
+		"installMarker":   marked,
+		"needsCatchup":    needsCatchup,
+	}
+	r.observations = append(r.observations, kvPipelineObs{
+		Action: action,
+		State:  st,
+	})
+}
+
+func (r *kvPipelineRecorder) observeBeginInstall(t *testing.T, sh *KVShard) {
+	t.Helper()
+	marked, err := sh.backend.HasInstallMarker()
+	require.NoError(t, err)
+	r.observations = append(r.observations, kvPipelineObs{
+		Action: "BeginInstall",
+		State: map[string]any{
+			"fenced":        sh.IsFenced(),
+			"installMarker": marked,
+			"needsCatchup":  sh.NeedsCatchup(),
+		},
+	})
+}
+
+func (r *kvPipelineRecorder) observeQuarantineMarked(t *testing.T, backend KVSnapshotEngine, h *kvBackendHarness) {
+	t.Helper()
+	marked, err := backend.HasInstallMarker()
+	require.NoError(t, err)
+	engDisk := readKVSpecDurableEng(t, h, r.trackedKey, r.baseMS)
+	r.observations = append(r.observations, kvPipelineObs{
+		Action: "QuarantineStep1",
+		State: map[string]any{
+			"wal":             make([]kvSpecRec, 0),
+			"walCkpt":         1,
+			"quorumCommit":    0,
+			"commitLSN":       0,
+			"persistedCommit": 0,
+			"fenced":          true,
+			"engDisk":         engDisk,
+			"installMarker":   marked,
+			"needsCatchup":    true,
+		},
+	})
+}
+
+func findKVPipelineEverystate(t *testing.T) string {
+	t.Helper()
+	if p, err := exec.LookPath("everystate"); err == nil {
+		return p
+	}
+	const brewPath = "/opt/homebrew/bin/everystate"
+	if _, err := os.Stat(brewPath); err == nil {
+		return brewPath
+	}
+	t.Skip("everystate not installed")
+	return ""
+}
+
+func kvPipelineSpecDir(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	return filepath.Join(filepath.Dir(file), "spec")
+}
+
+func writeKVPipelineTrace(t *testing.T, name string, obs []kvPipelineObs) string {
+	t.Helper()
+	dir := os.Getenv("STATESTORE_CONFORM_TRACE_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	var sb strings.Builder
+	for _, o := range obs {
+		b, err := json.Marshal(o)
+		require.NoError(t, err)
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	tracePath := filepath.Join(dir, strings.ReplaceAll(name, "/", "_")+".jsonl")
+	require.NoError(t, os.WriteFile(tracePath, []byte(sb.String()), 0o600))
+	return tracePath
+}
+
+func runKVPipelineConform(t *testing.T, everystateBin, tracePath string) (string, error) {
+	t.Helper()
+	specDir := kvPipelineSpecDir(t)
+	cmd := exec.Command(
+		everystateBin,
+		"conform",
+		"-stutter",
+		"-hidden", fmt.Sprint(kvConformHiddenSteps),
+		"-config", filepath.Join(specDir, "KVPipeline_Conformance.cfg"),
+		"-trace", tracePath,
+		filepath.Join(specDir, "KVPipeline.tla"),
+	)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func requireKVPipelineConform(t *testing.T, everystateBin, name string, obs []kvPipelineObs) {
+	t.Helper()
+	tracePath := writeKVPipelineTrace(t, name, obs)
+	out, err := runKVPipelineConform(t, everystateBin, tracePath)
+	if err != nil {
+		traceBytes, _ := os.ReadFile(tracePath)
+		t.Fatalf("everystate conform failed (%v):\n%s\ntrace (%s):\n%s",
+			err, out, tracePath, string(traceBytes))
+	}
+	t.Logf("%s (%d observations): %s", name, len(obs), strings.TrimSpace(out))
+}
+
+func openKVConformShard(
+	t *testing.T,
+	clk *sim.SimClock,
+	walFS *sim.SimFS,
+	h *kvBackendHarness,
+	startFenced bool,
+) (*KVShard, *wal.NodeWALCoordinator) {
+	t.Helper()
+	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		c.CommitTracking = true
+		c.DeferEngineApply = true
+		c.StartFenced = startFenced
+	})
+	// Install a no-op replication hook with no ReadCommitWaiter so primary
+	// Table writes stage into the WAL and overlay and return synchronously
+	// without auto-committing, letting the test drive AdvanceCommit,
+	// PersistCommit, ApplyPersisted, Flush, and ReclaimWAL as distinct steps.
+	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error {
+		return nil
+	}))
+	return sh, coord
+}
+
+// crashKVShard simulates an abrupt power loss that drops any unflushed engine
+// memtable state before closing the live handles.
+func crashKVShard(t *testing.T, sh *KVShard, coord *wal.NodeWALCoordinator, walFS *sim.SimFS, h *kvBackendHarness) {
+	t.Helper()
+	if h.kind == kvBackendPebble {
+		memFS, ok := h.pebbleFS.(*vfs.MemFS)
+		require.True(t, ok)
+		crashedFS := memFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+		require.NoError(t, sh.Close())
+		require.NoError(t, coord.Close())
+		h.pebbleFS = crashedFS
+	} else {
+		require.NoError(t, sh.Close())
+		require.NoError(t, coord.Close())
+		h.crashDropUnsynced()
+	}
+	walFS.Crash(sim.PowerLossDropAll)
+}
+
+// installEmptySnapshot performs a full FileSnapshotStore transfer of a valid
+// LSN-0 snapshot from a fresh source shard of the same backend kind into dst.
+func installEmptySnapshot(t *testing.T, clk *sim.SimClock, kind kvBackendKind, seed uint64, dst *KVShard, onWiped func()) {
+	t.Helper()
+	srcH := newKVBackendHarness(t, kind, seed)
+	src, srcCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+1)), srcH.newBackend(t), nil)
+	defer func() {
+		_ = src.Close()
+		_ = srcCoord.Close()
+	}()
+
+	pinnedLSN, files, unpin, err := src.PinSnapshot(0)
+	require.NoError(t, err)
+	require.Zero(t, pinnedLSN)
+	defer unpin()
+	require.NotEmpty(t, files)
+
+	require.NoError(t, dst.WipeForInstall())
+	if onWiped != nil {
+		onWiped()
+	}
+
+	buf := make([]byte, 4096)
+	for _, f := range files {
+		if f.Size == 0 {
+			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+			continue
+		}
+		for off := int64(0); off < f.Size; {
+			n, rErr := src.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, rErr)
+			}
+			if n > 0 {
+				require.NoError(t, dst.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+				off += int64(n)
+			}
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+		}
+		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+	}
+	require.NoError(t, dst.ResetFromSnapshot(0, 0, 0))
+	dst.Unfence(0)
+}
+
+func recordStageCommitPersistApplyDrop(t *testing.T, kind kvBackendKind, seed uint64) []kvPipelineObs {
+	t.Helper()
+	ctx := context.Background()
+	baseTime := time.Unix(kvConformBaseUnix, 0)
+	baseMS := baseTime.UnixMilli()
+	clk := sim.NewSimClock(baseTime)
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	h := newKVBackendHarness(t, kind, seed+1)
+
+	sh, coord := openKVConformShard(t, clk, walFS, h, false)
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+
+	trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+	otherKey := kvTestKey(t, kvstore.KindValue, "ns", "other")
+	rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+
+	// Initial empty state.
+	rec.observe(t, ctx, sh, coord, h, "")
+
+	// LSN 1: Put(K) -> AdvanceCommit(1).
+	m1, err := sh.Table().Set(ctx, kvstore.SetReq{
+		Key:   trackedKey,
+		Value: kvEncodeVal(1, ""),
+		TTL:   kvEncodeTTL(1),
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), m1.Version)
+	rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+	rec.quorumCommit = 1
+	sh.SetCommittedLSN(1)
+	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+	// LSN 2: Extend(K) resolved directly from uncommitted-to-engine overlay -> AdvanceCommit(2).
+	require.NoError(t, sh.Table().Extend(ctx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds()))
+	rec.observe(t, ctx, sh, coord, h, "StageMeta")
+
+	rec.quorumCommit = 2
+	sh.SetCommittedLSN(2)
+	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+	// PersistCommittedLSN(2) -> ApplyPersisted(2) -> explicit FlushEngine.
+	require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
+	rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+	require.NoError(t, sh.ApplyPersisted(2))
+	require.Equal(t, uint64(2), sh.EngineAppliedLSN())
+	require.Zero(t, sh.Table().OverlayBytes())
+	rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+	flushedLSN, err := sh.eng.Flush()
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), flushedLSN)
+	rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+
+	// LSN 3: Put(K) overwrite -> AdvanceCommit(3).
+	m3, err := sh.Table().Set(ctx, kvstore.SetReq{
+		Key:   trackedKey,
+		Value: kvEncodeVal(3, ""),
+		TTL:   kvEncodeTTL(3),
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), m3.Version)
+	rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+	rec.quorumCommit = 3
+	sh.SetCommittedLSN(3)
+	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+	// LSN 4: Delete(K) -> AdvanceCommit(4).
+	require.NoError(t, sh.Table().Delete(ctx, kvstore.DeleteReq{Key: trackedKey}))
+	rec.observe(t, ctx, sh, coord, h, "StageDel")
+
+	rec.quorumCommit = 4
+	sh.SetCommittedLSN(4)
+	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+	// LSN 5: Put(K) recreate after delete; version must strictly exceed previous.
+	m5, err := sh.Table().Set(ctx, kvstore.SetReq{
+		Key:   trackedKey,
+		Value: kvEncodeVal(5, ""),
+		TTL:   kvEncodeTTL(5),
+	})
+	require.NoError(t, err)
+	require.Greater(t, m5.Version, m3.Version, "recreated key version must strictly exceed prior version")
+	rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+	rec.quorumCommit = 5
+	sh.SetCommittedLSN(5)
+	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+	// LSN 6: Write to another key ("Other") -> AdvanceCommit(6).
+	_, err = sh.Table().Set(ctx, kvstore.SetReq{
+		Key:   otherKey,
+		Value: []byte("other-val"),
+		TTL:   time.Hour,
+	})
+	require.NoError(t, err)
+	rec.observe(t, ctx, sh, coord, h, "StageOther")
+
+	rec.quorumCommit = 6
+	sh.SetCommittedLSN(6)
+	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+	// PersistCommittedAll -> ApplyPersisted(6) -> ReclaimWAL (flushes engDisk & advances walCkpt to 7).
+	require.NoError(t, coord.WAL().PersistCommittedAll())
+	require.Equal(t, uint64(6), coord.WAL().PersistedCommittedLSN(kvTestShard))
+	rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+	require.NoError(t, sh.ApplyPersisted(6))
+	require.Equal(t, uint64(6), sh.EngineAppliedLSN())
+	require.Zero(t, sh.Table().OverlayBytes())
+	rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+	require.NoError(t, sh.ReclaimWAL())
+	_, err = coord.Reclaim(0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), coord.WAL().Checkpoint(kvTestShard))
+	rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+
+	return rec.observations
+}
+
+// generateKVConformPrimaryRecords runs ops on a fresh primary KVShard starting
+// at LSN 1 and returns cloned RecKVOp records for follower replication tests.
+func generateKVConformPrimaryRecords(
+	t *testing.T,
+	baseTime time.Time,
+	kind kvBackendKind,
+	seed uint64,
+	ops func(ctx context.Context, tbl *kvstore.Table),
+) []wal.Record {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(baseTime)
+	h := newKVBackendHarness(t, kind, seed)
+	sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+1)), h.newBackend(t), nil)
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+	var recs []wal.Record
+	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		recs = append(recs, cloneWALRecord(rec))
+		return nil
+	}))
+	ops(ctx, sh.Table())
+	return recs
+}
+
+func TestKVPipelineEverystateConform(t *testing.T) {
+	everystateBin := findKVPipelineEverystate(t)
+
+	t.Run("StageCommitPersistApplyDrop", func(t *testing.T) {
+		forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+			obs := recordStageCommitPersistApplyDrop(t, kind, 9100)
+			requireKVPipelineConform(t, everystateBin, "stage_commit_persist_apply_drop_"+string(kind), obs)
+		})
+	})
+
+	t.Run("ExportSnapshot_And_Restart", func(t *testing.T) {
+		forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+			ctx := context.Background()
+			baseTime := time.Unix(kvConformBaseUnix, 0)
+			baseMS := baseTime.UnixMilli()
+			clk := sim.NewSimClock(baseTime)
+			walFS := sim.NewSimFS(sim.NewRand(9200))
+			h := newKVBackendHarness(t, kind, 9201)
+
+			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+			rec.observe(t, ctx, sh, coord, h, "")
+
+			// Put(1) -> Commit -> Persist -> Apply.
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, ""),
+				TTL:   kvEncodeTTL(1),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 1
+			sh.SetCommittedLSN(1)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(1))
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			// Export snapshot via FlushForSnapshot + PinSnapshot.
+			require.NoError(t, sh.FlushForSnapshot(ctx, 1, 0))
+			pinnedLSN, files, unpin, err := sh.PinSnapshot(1)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), pinnedLSN)
+			rec.snap = readKVSpecPinnedSnap(t, kind, sh, files, trackedKey, baseMS)
+			unpin()
+			require.Equal(t, 1, rec.snap.LSN)
+			require.True(t, rec.snap.Entry.Present)
+			rec.observe(t, ctx, sh, coord, h, "ExportSnapshot")
+
+			// Stage Put(2) uncommitted in WAL + overlay, then crash and reopen.
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(2, ""),
+				TTL:   kvEncodeTTL(2),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			crashKVShard(t, sh, coord, walFS, h)
+
+			sh2, coord2 := openKVConformShard(t, clk, walFS, h, true)
+			defer func() {
+				_ = sh2.Close()
+				_ = coord2.Close()
+			}()
+			require.Equal(t, uint64(1), sh2.CommittedLSN())
+			require.Equal(t, uint64(1), sh2.EngineAppliedLSN())
+			require.Positive(t, sh2.Table().OverlayBytes(), "uncommitted LSN 2 must be preserved in overlay after crash")
+			rec.observe(t, ctx, sh2, coord2, h, "CrashAndRecover")
+
+			// Unfence and commit + persist + apply LSN 2, then verify visible value.
+			sh2.Unfence(0)
+			rec.observe(t, ctx, sh2, coord2, h, "UnfenceStore")
+
+			rec.quorumCommit = 2
+			sh2.SetCommittedLSN(2)
+			rec.observe(t, ctx, sh2, coord2, h, "AdvanceCommit")
+
+			require.NoError(t, coord2.WAL().PersistCommittedLSN(kvTestShard, 2))
+			rec.observe(t, ctx, sh2, coord2, h, "PersistCommit")
+
+			require.NoError(t, sh2.ApplyPersisted(2))
+			rec.observe(t, ctx, sh2, coord2, h, "DropApplied")
+
+			requireKVPipelineConform(t, everystateBin, "export_snapshot_and_restart_"+string(kind), rec.observations)
+		})
+	})
+
+	t.Run("Fence_TruncateOverlay", func(t *testing.T) {
+		forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+			ctx := context.Background()
+			baseTime := time.Unix(kvConformBaseUnix, 0)
+			baseMS := baseTime.UnixMilli()
+			clk := sim.NewSimClock(baseTime)
+			walFS := sim.NewSimFS(sim.NewRand(9300))
+			h := newKVBackendHarness(t, kind, 9301)
+
+			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+			rec.observe(t, ctx, sh, coord, h, "")
+
+			// Put(1) -> Commit -> Persist -> Apply.
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, "committed"),
+				TTL:   kvEncodeTTL(1),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 1
+			sh.SetCommittedLSN(1)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(1))
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			var anchor wal.Record
+			require.NoError(t, coord.WAL().ReplayShardRange(kvTestShard, 1, 1, func(r wal.Record) error {
+				anchor = r
+				return nil
+			}))
+			require.Equal(t, uint64(1), anchor.LSN)
+
+			// Put(2) uncommitted in WAL + overlay.
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(2, "diverged"),
+				TTL:   kvEncodeTTL(2),
+			})
+			require.NoError(t, err)
+			require.Positive(t, sh.Table().OverlayBytes())
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			// Fence -> verify writes are rejected -> TruncateWAL(1) + RebuildFromWAL(1):
+			// overlay drops LSN 2, engine stays at 1.
+			_, _, _, err = sh.Fence()
+			require.NoError(t, err)
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(3, "fenced"),
+				TTL:   kvEncodeTTL(3),
+			})
+			require.ErrorIs(t, err, engine.ErrFenced)
+			rec.observe(t, ctx, sh, coord, h, "FenceStore")
+
+			require.NoError(t, sh.TruncateWAL(anchor.Term, 1, anchor.PrefixHash))
+			require.NoError(t, sh.RebuildFromWAL(1))
+			require.Zero(t, sh.Table().OverlayBytes(), "overlay must drop truncated LSN 2")
+			require.Equal(t, uint64(1), sh.EngineAppliedLSN())
+			rec.observe(t, ctx, sh, coord, h, "TruncateOverlay")
+
+			// Unfence and confirm reads still see committed LSN 1, then write a new LSN 2.
+			sh.Unfence(anchor.Term)
+			rec.observe(t, ctx, sh, coord, h, "UnfenceStore")
+
+			_, gotVal, err := sh.Table().Get(ctx, trackedKey, nil)
+			require.NoError(t, err)
+			require.Equal(t, kvEncodeVal(1, "committed"), gotVal)
+
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(2, "replacement"),
+				TTL:   kvEncodeTTL(2),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 2
+			sh.SetCommittedLSN(2)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(2))
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			_, gotVal, err = sh.Table().Get(ctx, trackedKey, nil)
+			require.NoError(t, err)
+			require.Equal(t, kvEncodeVal(2, "replacement"), gotVal)
+
+			requireKVPipelineConform(t, everystateBin, "fence_truncate_overlay_"+string(kind), rec.observations)
+		})
+	})
+
+	t.Run("Quarantine_DoubleCrash_CatchupRestore", func(t *testing.T) {
+		forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+			ctx := context.Background()
+			baseTime := time.Unix(kvConformBaseUnix, 0)
+			baseMS := baseTime.UnixMilli()
+			clk := sim.NewSimClock(baseTime)
+			walFS := sim.NewSimFS(sim.NewRand(9400))
+			h := newKVBackendHarness(t, kind, 9401)
+
+			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+			rec.observe(t, ctx, sh, coord, h, "")
+
+			// Populate durable engine state at LSN 1 and reclaim WAL.
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, ""),
+				TTL:   kvEncodeTTL(1),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 1
+			sh.SetCommittedLSN(1)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(1))
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			require.NoError(t, sh.ReclaimWAL())
+			_, err = coord.Reclaim(0)
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+
+			require.NoError(t, sh.Close())
+			require.NoError(t, coord.Close())
+
+			// Simulate WAL external loss + crash right after WriteInstallMarker
+			// and before Quarantine rename, verifying marker-first ordering.
+			freshWAL := sim.NewSimFS(sim.NewRand(9402))
+			wFail, err := wal.Open(freshWAL, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			require.NoError(t, err)
+			failCoord := wal.NewNodeWALCoordinator(wFail, clk)
+			var failBackend KVSnapshotEngine
+			switch kind {
+			case kvBackendMem:
+				failBackend = NewMemKVSnapshotterWithFS(nil, quarantineNoRenameFS{SimFS: h.simFS})
+			case kvBackendPebble:
+				failBackend, err = NewPebbleKVSnapshotter(kvpebble.Options{
+					Dir:           h.pebbleDir,
+					FS:            pebbleNoRenameFS{FS: h.pebbleFS},
+					MemTableBytes: 256 << 10,
+				})
+				require.NoError(t, err)
+			}
+			_, err = OpenKVShard(KVShardConfig{
+				ShardID:          kvTestShard,
+				Clock:            clk,
+				WALCoord:         failCoord,
+				Backend:          failBackend,
+				CommitTracking:   true,
+				DeferEngineApply: true,
+				StartFenced:      true,
+			})
+			require.Error(t, err)
+			require.NoError(t, failCoord.Close())
+
+			rec.quorumCommit = 0
+			rec.observeQuarantineMarked(t, failBackend, h)
+
+			// Reopen on healthy FS: completes quarantine, wipes local engine,
+			// and leaves NeedsCatchup + install.inprogress latched.
+			sh2, coord2 := openKVConformShard(t, clk, freshWAL, h, true)
+			require.True(t, sh2.NeedsCatchup())
+			require.True(t, sh2.IsFenced())
+			require.True(t, h.hasQuarantineEntry(t))
+			rec.snap = kvEmptySnap()
+			rec.observe(t, ctx, sh2, coord2, h, "CrashAndRecover")
+
+			require.NoError(t, sh2.Close())
+			require.NoError(t, coord2.Close())
+
+			// Second crash/reopen before catchup restore MUST preserve NeedsCatchup & marker.
+			sh3, coord3 := openKVConformShard(t, clk, freshWAL, h, true)
+			defer func() {
+				_ = sh3.Close()
+				_ = coord3.Close()
+			}()
+			require.True(t, sh3.NeedsCatchup())
+			marked, err := sh3.backend.HasInstallMarker()
+			require.NoError(t, err)
+			require.True(t, marked)
+			rec.observe(t, ctx, sh3, coord3, h, "CrashAndRecover")
+
+			// Complete catchup restore from snapshot clears marker and resumes cleanly.
+			installEmptySnapshot(t, clk, kind, 9410, sh3, nil)
+			require.False(t, sh3.NeedsCatchup())
+			marked, err = sh3.backend.HasInstallMarker()
+			require.NoError(t, err)
+			require.False(t, marked)
+			rec.observe(t, ctx, sh3, coord3, h, "CompleteCatchupRestore")
+
+			// Fresh write after catchup restore conforms cleanly.
+			_, err = sh3.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, "post-restore"),
+				TTL:   kvEncodeTTL(1),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh3, coord3, h, "StagePut")
+
+			rec.quorumCommit = 1
+			sh3.SetCommittedLSN(1)
+			rec.observe(t, ctx, sh3, coord3, h, "AdvanceCommit")
+
+			require.NoError(t, coord3.WAL().PersistCommittedLSN(kvTestShard, 1))
+			rec.observe(t, ctx, sh3, coord3, h, "PersistCommit")
+
+			require.NoError(t, sh3.ApplyPersisted(1))
+			rec.observe(t, ctx, sh3, coord3, h, "DropApplied")
+
+			requireKVPipelineConform(t, everystateBin, "quarantine_double_crash_catchup_"+string(kind), rec.observations)
+		})
+	})
+
+	t.Run("BeginInstall_ConcurrentApplyReset", func(t *testing.T) {
+		forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+			ctx := context.Background()
+			baseTime := time.Unix(kvConformBaseUnix, 0)
+			baseMS := baseTime.UnixMilli()
+			clk := sim.NewSimClock(baseTime)
+			walFS := sim.NewSimFS(sim.NewRand(9500))
+			h := newKVBackendHarness(t, kind, 9501)
+
+			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+			rec.observe(t, ctx, sh, coord, h, "")
+
+			// Put(1) committed, persisted, applied, and flushed.
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, ""),
+				TTL:   kvEncodeTTL(1),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 1
+			sh.SetCommittedLSN(1)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(1))
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			_, err = sh.eng.Flush()
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+
+			// Put(2) committed and persisted in WAL, still pending in overlay (unapplied).
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(2, ""),
+				TTL:   kvEncodeTTL(2),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 2
+			sh.SetCommittedLSN(2)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			// Fence shard before beginning full catchup install.
+			_, _, _, err = sh.Fence()
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "FenceStore")
+
+			// WipeForInstall -> verify concurrent ApplyPersisted & ReclaimWAL are
+			// ignored during install -> ResetFromSnapshot -> Unfence.
+			installEmptySnapshot(t, clk, kind, 9510, sh, func() {
+				rec.observeBeginInstall(t, sh)
+				require.NoError(t, sh.ApplyPersisted(2))
+				require.NoError(t, sh.ReclaimWAL())
+			})
+			rec.quorumCommit = 0
+			rec.snap = kvEmptySnap()
+			rec.observe(t, ctx, sh, coord, h, "CompleteCatchupRestore")
+
+			// Post-install write confirms clean resumed state.
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, "resumed"),
+				TTL:   kvEncodeTTL(1),
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 1
+			sh.SetCommittedLSN(1)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(1))
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			requireKVPipelineConform(t, everystateBin, "begin_install_concurrent_apply_reset_"+string(kind), rec.observations)
+		})
+	})
+
+	t.Run("Follower_ApplyReplicated_Commit_Truncate_Reset", func(t *testing.T) {
+		forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+			ctx := context.Background()
+			baseTime := time.Unix(kvConformBaseUnix, 0)
+			baseMS := baseTime.UnixMilli()
+			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+			otherKey := kvTestKey(t, kvstore.KindValue, "ns", "other")
+
+			runPrefix := func(ctx context.Context, tbl *kvstore.Table) {
+				// LSN 1: Put(K)
+				_, err := tbl.Set(ctx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, ""),
+					TTL:   kvEncodeTTL(1),
+				})
+				require.NoError(t, err)
+				// LSN 2: Meta(K) via Extend
+				require.NoError(t, tbl.Extend(ctx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds()))
+				// LSN 3: Put(K) overwrite
+				_, err = tbl.Set(ctx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(3, ""),
+					TTL:   kvEncodeTTL(3),
+				})
+				require.NoError(t, err)
+				// LSN 4: Del(K)
+				require.NoError(t, tbl.Delete(ctx, kvstore.DeleteReq{Key: trackedKey}))
+				// LSN 5: Other key write
+				_, err = tbl.Set(ctx, kvstore.SetReq{
+					Key:   otherKey,
+					Value: []byte("other-val"),
+					TTL:   time.Hour,
+				})
+				require.NoError(t, err)
+			}
+
+			recsA := generateKVConformPrimaryRecords(t, baseTime, kind, 9700, func(ctx context.Context, tbl *kvstore.Table) {
+				runPrefix(ctx, tbl)
+				// LSN 6 (diverged uncommitted tail): Put(K)
+				_, err := tbl.Set(ctx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(6, "diverged"),
+					TTL:   kvEncodeTTL(6),
+				})
+				require.NoError(t, err)
+			})
+			require.Len(t, recsA, 6)
+
+			recsB := generateKVConformPrimaryRecords(t, baseTime, kind, 9702, func(ctx context.Context, tbl *kvstore.Table) {
+				runPrefix(ctx, tbl)
+				// LSN 6 (replacement after truncation): Put(K)
+				_, err := tbl.Set(ctx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(6, "replacement"),
+					TTL:   kvEncodeTTL(6),
+				})
+				require.NoError(t, err)
+			})
+			require.Len(t, recsB, 6)
+			require.Equal(t, recsA[4].PrefixHash, recsB[4].PrefixHash)
+
+			clk := sim.NewSimClock(baseTime)
+			walFS := sim.NewSimFS(sim.NewRand(9704))
+			h := newKVBackendHarness(t, kind, 9705)
+
+			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+			rec.observe(t, ctx, sh, coord, h, "")
+
+			// Transition into follower-only mode (client writes blocked; replication allowed).
+			_, _, _, err := sh.Fence()
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "FenceStore")
+			sh.UnfenceFollower(0)
+			rec.observe(t, ctx, sh, coord, h, "UnfenceStore")
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: trackedKey, Value: []byte("client-blocked")})
+			require.ErrorIs(t, err, engine.ErrFenced)
+
+			// LSN 1: Put(K) replicated uncommitted, then committed via leaderCommittedLSN.
+			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[0]}, 0))
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			rec.quorumCommit = 1
+			require.NoError(t, sh.ApplyReplicatedWithCommit(nil, 1))
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			// LSN 2: Meta(K) replicated uncommitted, then committed via SetCommittedLSN.
+			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[1]}, 1))
+			rec.observe(t, ctx, sh, coord, h, "StageMeta")
+
+			rec.quorumCommit = 2
+			sh.SetCommittedLSN(2)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			// PersistCommittedAll -> ApplyPersisted(2) -> FlushEngine.
+			require.NoError(t, coord.WAL().PersistCommittedAll())
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(2))
+			require.Equal(t, uint64(2), sh.EngineAppliedLSN())
+			require.Zero(t, sh.Table().OverlayBytes())
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			flushedLSN, err := sh.eng.Flush()
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), flushedLSN)
+			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+
+			// LSN 3: Put(K) overwrite replicated and committed together via leaderCommittedLSN.
+			rec.quorumCommit = 3
+			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[2]}, 3))
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			// LSN 4: Del(K) replicated uncommitted, then committed.
+			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[3]}, 3))
+			rec.observe(t, ctx, sh, coord, h, "StageDel")
+
+			rec.quorumCommit = 4
+			require.NoError(t, sh.ApplyReplicatedWithCommit(nil, 4))
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			// LSN 5: Other key replicated uncommitted, then committed.
+			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[4]}, 4))
+			rec.observe(t, ctx, sh, coord, h, "StageOther")
+
+			rec.quorumCommit = 5
+			sh.SetCommittedLSN(5)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			// PersistCommittedAll -> ApplyPersisted(5) -> ReclaimWAL.
+			require.NoError(t, coord.WAL().PersistCommittedAll())
+			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+			require.NoError(t, sh.ApplyPersisted(5))
+			require.Equal(t, uint64(5), sh.EngineAppliedLSN())
+			require.Zero(t, sh.Table().OverlayBytes())
+			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+			require.NoError(t, sh.ReclaimWAL())
+			_, err = coord.Reclaim(0)
+			require.NoError(t, err)
+			require.Equal(t, uint64(6), coord.WAL().Checkpoint(kvTestShard))
+			rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+
+			// LSN 6 (diverged tail) replicated uncommitted into WAL + overlay.
+			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[5]}, 5))
+			require.Equal(t, uint64(5), sh.CommittedLSN())
+			require.Equal(t, uint64(5), sh.EngineAppliedLSN())
+			require.Positive(t, sh.Table().OverlayBytes())
+			rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+			// Crash and reopen: uncommitted replicated overlay at LSN 6 MUST be preserved.
+			crashKVShard(t, sh, coord, walFS, h)
+
+			sh2, coord2 := openKVConformShard(t, clk, walFS, h, true)
+			defer func() {
+				_ = sh2.Close()
+				_ = coord2.Close()
+			}()
+			require.True(t, sh2.IsFenced())
+			require.Equal(t, uint64(5), sh2.CommittedLSN())
+			require.Equal(t, uint64(5), sh2.EngineAppliedLSN())
+			require.Positive(t, sh2.Table().OverlayBytes(), "uncommitted replicated LSN 6 must survive crash in overlay")
+			rec.observe(t, ctx, sh2, coord2, h, "CrashAndRecover")
+
+			// While fenced, truncate the diverged tail at LSN 5 via TruncateWAL + RebuildFromWAL.
+			require.NoError(t, sh2.TruncateWAL(recsA[4].Term, 5, recsA[4].PrefixHash))
+			require.NoError(t, sh2.RebuildFromWAL(5))
+			require.Zero(t, sh2.Table().OverlayBytes())
+			require.Equal(t, uint64(5), sh2.EngineAppliedLSN())
+			rec.observe(t, ctx, sh2, coord2, h, "TruncateOverlay")
+
+			// Unfence as follower, replicate replacement LSN 6, commit, persist, and apply.
+			sh2.UnfenceFollower(recsA[4].Term)
+			rec.observe(t, ctx, sh2, coord2, h, "UnfenceStore")
+			_, err = sh2.Table().Set(ctx, kvstore.SetReq{Key: trackedKey, Value: []byte("still-blocked")})
+			require.ErrorIs(t, err, engine.ErrFenced)
+
+			require.NoError(t, sh2.ApplyReplicatedWithCommit([]wal.Record{recsB[5]}, 5))
+			rec.observe(t, ctx, sh2, coord2, h, "StagePut")
+
+			rec.quorumCommit = 6
+			require.NoError(t, sh2.ApplyReplicatedWithCommit(nil, 6))
+			rec.observe(t, ctx, sh2, coord2, h, "AdvanceCommit")
+
+			require.NoError(t, coord2.WAL().PersistCommittedAll())
+			rec.observe(t, ctx, sh2, coord2, h, "PersistCommit")
+
+			require.NoError(t, sh2.ApplyPersisted(6))
+			require.Equal(t, uint64(6), sh2.EngineAppliedLSN())
+			rec.observe(t, ctx, sh2, coord2, h, "DropApplied")
+
+			gotMeta, gotVal, err := sh2.Table().Get(ctx, trackedKey, nil)
+			require.NoError(t, err)
+			require.Equal(t, uint64(6), gotMeta.Version)
+			require.Equal(t, kvEncodeVal(6, "replacement"), gotVal)
+
+			// Fence and reset the follower via snapshot install, then replicate a fresh LSN 1.
+			_, _, _, err = sh2.Fence()
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh2, coord2, h, "FenceStore")
+
+			installEmptySnapshot(t, clk, kind, 9710, sh2, func() {
+				rec.observeBeginInstall(t, sh2)
+			})
+			rec.quorumCommit = 0
+			rec.snap = kvEmptySnap()
+			rec.observe(t, ctx, sh2, coord2, h, "CompleteCatchupRestore")
+
+			require.NoError(t, sh2.ApplyReplicatedWithCommit([]wal.Record{recsA[0]}, 0))
+			rec.observe(t, ctx, sh2, coord2, h, "StagePut")
+
+			rec.quorumCommit = 1
+			require.NoError(t, sh2.ApplyReplicatedWithCommit(nil, 1))
+			rec.observe(t, ctx, sh2, coord2, h, "AdvanceCommit")
+
+			require.NoError(t, coord2.WAL().PersistCommittedAll())
+			rec.observe(t, ctx, sh2, coord2, h, "PersistCommit")
+
+			require.NoError(t, sh2.ApplyPersisted(1))
+			rec.observe(t, ctx, sh2, coord2, h, "DropApplied")
+
+			gotMeta, gotVal, err = sh2.Table().Get(ctx, trackedKey, nil)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), gotMeta.Version)
+			require.Equal(t, kvEncodeVal(1, ""), gotVal)
+
+			requireKVPipelineConform(t, everystateBin, "follower_apply_replicated_commit_truncate_reset_"+string(kind), rec.observations)
+		})
+	})
+
+	t.Run("MutatedTraceRejected", func(t *testing.T) {
+		// Build a short valid baseline trace (Put(1) -> Commit -> Persist -> Apply -> Flush -> Reclaim)
+		// from a real KVShard so mutations test the conformance harness directly.
+		ctx := context.Background()
+		baseTime := time.Unix(kvConformBaseUnix, 0)
+		baseMS := baseTime.UnixMilli()
+		clk := sim.NewSimClock(baseTime)
+		walFS := sim.NewSimFS(sim.NewRand(9600))
+		h := newKVBackendHarness(t, kvBackendMem, 9601)
+
+		sh, coord := openKVConformShard(t, clk, walFS, h, false)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+		trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
+		rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
+		rec.observe(t, ctx, sh, coord, h, "")
+
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{
+			Key:   trackedKey,
+			Value: kvEncodeVal(1, ""),
+			TTL:   kvEncodeTTL(1),
+		})
+		require.NoError(t, err)
+		rec.observe(t, ctx, sh, coord, h, "StagePut")
+
+		rec.quorumCommit = 1
+		sh.SetCommittedLSN(1)
+		rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+		require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+		rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+
+		require.NoError(t, sh.ApplyPersisted(1))
+		rec.observe(t, ctx, sh, coord, h, "DropApplied")
+
+		require.NoError(t, sh.ReclaimWAL())
+		_, err = coord.Reclaim(0)
+		require.NoError(t, err)
+		rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+
+		// Confirm baseline trace conforms before mutating it.
+		requireKVPipelineConform(t, everystateBin, "negative_control_baseline", rec.observations)
+
+		cloneObs := func(src []kvPipelineObs) []kvPipelineObs {
+			b, mErr := json.Marshal(src)
+			require.NoError(t, mErr)
+			var dst []kvPipelineObs
+			require.NoError(t, json.Unmarshal(b, &dst))
+			return dst
+		}
+
+		assertRejected := func(t *testing.T, name string, mutated []kvPipelineObs) {
+			t.Helper()
+			tracePath := writeKVPipelineTrace(t, name, mutated)
+			out, cErr := runKVPipelineConform(t, everystateBin, tracePath)
+			require.Error(t, cErr, "expected everystate conform to reject mutated trace %s, got output:\n%s", name, out)
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, cErr, &exitErr)
+			code := exitErr.ExitCode()
+			require.Contains(t, []int{12, 20}, code, "expected exit code 12 or 20, got %d:\n%s", code, out)
+			t.Logf("negative control %s rejected as expected (exit %d): %s", name, code, strings.TrimSpace(out))
+		}
+
+		t.Run("engine_marker_above_persisted_commit", func(t *testing.T) {
+			mut := cloneObs(rec.observations[:3]) // Init, StagePut(1), AdvanceCommit(1) with persistedCommit=0
+			mut[2].Action = ""
+			mut[2].State["engMem"] = map[string]any{
+				"marker": 1,
+				"entry":  map[string]any{"present": true, "ver": 1, "val": 1, "exp": 1},
+			}
+			assertRejected(t, "mut_marker_above_persisted_commit", mut)
+		})
+
+		t.Run("version_restarts_at_one_after_delete", func(t *testing.T) {
+			// Append Del(2) -> Put(3) with ver=1 (violates VersionNeverRepeats & StagePut).
+			mut := cloneObs(rec.observations)
+			delWAL := []any{
+				map[string]any{"op": "Put", "ver": 1, "val": 1, "exp": 1},
+				map[string]any{"op": "Del", "ver": 0, "val": 0, "exp": 0},
+			}
+			delOverlay := kvEmptyOverlay()
+			delOverlay[1] = kvSpecRec{Op: "Del"}
+			mut = append(mut, kvPipelineObs{
+				Action: "StageDel",
+				State: map[string]any{
+					"wal":             delWAL,
+					"walCkpt":         2,
+					"quorumCommit":    1,
+					"commitLSN":       1,
+					"persistedCommit": 1,
+					"fenced":          false,
+					"lastLSN":         2,
+					"overlay":         delOverlay,
+				},
+			})
+			badPutWAL := append(delWAL, map[string]any{"op": "Put", "ver": 1, "val": 3, "exp": 3})
+			badPutOverlay := kvEmptyOverlay()
+			badPutOverlay[1] = kvSpecRec{Op: "Del"}
+			badPutOverlay[2] = kvSpecRec{Op: "Put", Ver: 1, Val: 3, Exp: 3}
+			mut = append(mut, kvPipelineObs{
+				Action: "StagePut",
+				State: map[string]any{
+					"wal":             badPutWAL,
+					"walCkpt":         2,
+					"quorumCommit":    1,
+					"commitLSN":       1,
+					"persistedCommit": 1,
+					"fenced":          false,
+					"lastLSN":         3,
+					"overlay":         badPutOverlay,
+				},
+			})
+			assertRejected(t, "mut_version_restarts_at_one", mut)
+		})
+
+		t.Run("wal_ckpt_past_unflushed_disk_marker", func(t *testing.T) {
+			// Mutate DropApplied step (where engDisk.marker == 0) to claim walCkpt == 2 > engDisk.marker + 1.
+			mut := cloneObs(rec.observations[:5])
+			mut[4].Action = ""
+			mut[4].State["walCkpt"] = 2
+			assertRejected(t, "mut_wal_ckpt_past_unflushed", mut)
+		})
+	})
+}

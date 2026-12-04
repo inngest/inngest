@@ -211,7 +211,7 @@ func TestKVShardBasicCRUDListsAndFencing(t *testing.T) {
 		require.Equal(t, uint64(1), gotMeta.Version)
 		require.Equal(t, []byte("hello"), gotVal)
 
-		require.NoError(t, sh.Table().Extend(ctx, k1, 2*time.Hour))
+		require.NoError(t, sh.Table().Extend(ctx, k1, clk.NowMS()+(2*time.Hour).Milliseconds()))
 
 		pushed, err := sh.Table().Push(ctx, kvstore.PushReq{
 			Key:  l1,
@@ -225,7 +225,7 @@ func TestKVShardBasicCRUDListsAndFencing(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint32(1), st.Count)
 
-		items, err := sh.Table().Peek(ctx, l1, 10, 0)
+		items, err := sh.Table().Peek(ctx, l1, 10, kvstore.NoMaxSeq)
 		require.NoError(t, err)
 		require.Len(t, items, 1)
 		require.Equal(t, []byte("item-one"), items[0].Value)
@@ -937,7 +937,7 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 			lKey := kvTestKey(t, kvstore.KindList, "ns", "mylist")
 			bigVal := bytes.Repeat([]byte("BLOBDATA-"), 4096) // > 32 KiB exercises Pebble blob files
 
-			_, err = primary.Table().Set(ctx, kvstore.SetReq{Key: kSmall, Value: []byte("tiny"), TTL: time.Hour})
+			smallMeta, err := primary.Table().Set(ctx, kvstore.SetReq{Key: kSmall, Value: []byte("tiny"), TTL: time.Hour})
 			require.NoError(t, err)
 			_, err = primary.Table().Set(ctx, kvstore.SetReq{Key: kBlob, Value: bigVal})
 			require.NoError(t, err)
@@ -954,8 +954,9 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 			require.Equal(t, uint64(6), snapLSN)
 
 			require.NoError(t, primary.FlushForSnapshot(ctx, snapLSN, 0))
-			files, unpin, err := primary.PinSnapshot(snapLSN)
+			pinnedLSN, files, unpin, err := primary.PinSnapshot(snapLSN)
 			require.NoError(t, err)
+			require.Equal(t, snapLSN, pinnedLSN)
 			require.NotEmpty(t, files)
 
 			if expectZeroByteMarkers {
@@ -1044,7 +1045,7 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 			follower.Unfence(snapTerm)
 			m, v, err := follower.Table().Get(ctx, kSmall, nil)
 			require.NoError(t, err)
-			require.Equal(t, uint64(1), m.Version)
+			require.Equal(t, smallMeta.Version, m.Version)
 			require.Equal(t, []byte("tiny"), v)
 
 			_, v, err = follower.Table().Get(ctx, kBlob, nil)
@@ -1054,7 +1055,7 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 			_, _, err = follower.Table().Get(ctx, kDeleted, nil)
 			require.ErrorIs(t, err, kvstore.ErrNotFound)
 
-			items, err := follower.Table().Peek(ctx, lKey, 10, 0)
+			items, err := follower.Table().Peek(ctx, lKey, 10, kvstore.NoMaxSeq)
 			require.NoError(t, err)
 			require.Len(t, items, 1)
 			require.Equal(t, []byte("alpha"), items[0].Value)
@@ -1270,5 +1271,956 @@ func TestKVShardReplicaFullCatchupAndEngineTagMismatch(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return pRep.ActiveCatchupSessions() == 0
 		}, 2*time.Second, 5*time.Millisecond, fmt.Sprintf("active sessions=%d", pRep.ActiveCatchupSessions()))
+	})
+}
+
+// applyHookEngine wraps a kvstore.Engine to run a hook during Apply.
+type applyHookEngine struct {
+	kvstore.Engine
+	onApply func()
+}
+
+func (e *applyHookEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+	if fn := e.onApply; fn != nil {
+		e.onApply = nil
+		fn()
+	}
+	return e.Engine.Apply(muts, lsn)
+}
+
+type applyHookBackend struct {
+	KVSnapshotEngine
+	mu      sync.Mutex
+	onApply func()
+}
+
+func (b *applyHookBackend) Open() (kvstore.Engine, error) {
+	eng, err := b.KVSnapshotEngine.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &applyHookEngine{
+		Engine: eng,
+		onApply: func() {
+			b.mu.Lock()
+			fn := b.onApply
+			b.onApply = nil
+			b.mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+	}, nil
+}
+
+func TestKVShardAdvanceCommitUnblocksReadsBeforePersist(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		k1 := kvTestKey(t, kvstore.KindValue, "ns", "k1")
+
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("fast-read")})
+			require.NoError(t, err)
+		})
+
+		h := newKVBackendHarness(t, kind, 910)
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(911)), h.newBackend(t), func(c *KVShardConfig) {
+			c.CommitTracking = true
+			c.DeferEngineApply = true
+			c.StartFenced = true
+		})
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+		_, err := sh.AppendTermBarrier(1)
+		require.NoError(t, err)
+		sh.Unfence(1)
+
+		var waiterCalls atomic.Int32
+		sh.SetReadCommitWaiter(func(_ context.Context, _ uint64) error {
+			waiterCalls.Add(1)
+			return errors.New("unexpected WaitCommitted after AdvanceCommit")
+		})
+
+		// Replicate LSN 2 and advance commit watermark with zero disk persist.
+		require.NoError(t, sh.ApplyReplicatedWithCommit(recs, 2))
+		require.Equal(t, uint64(2), sh.CommittedLSN())
+		require.Equal(t, uint64(0), coord.WAL().PersistedCommittedLSN(kvTestShard))
+		require.Equal(t, uint64(0), sh.EngineAppliedLSN())
+		require.Positive(t, sh.Table().OverlayBytes())
+
+		// Table.AdvanceCommit already raised Table.committed, so Get answers
+		// directly from the overlay without calling ReadCommitWaiter and before
+		// WAL.PersistCommittedAll or ApplyPersisted runs.
+		_, val, err := sh.Table().Get(ctx, k1, nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("fast-read"), val)
+		require.Zero(t, waiterCalls.Load())
+	})
+}
+
+func TestKVShardPersistCommittedAllDrainsMultipleShards(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(920))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		defer func() { _ = coord.Close() }()
+
+		shardIDs := []uint32{101, 102, 103}
+		shards := make([]*KVShard, len(shardIDs))
+		keys := make([]kvstore.Key, len(shardIDs))
+		for i, sid := range shardIDs {
+			h := newKVBackendHarness(t, kind, uint64(921+i))
+			sh, err := OpenKVShard(KVShardConfig{
+				ShardID:          sid,
+				Clock:            clk,
+				WALCoord:         coord,
+				Backend:          h.newBackend(t),
+				DeferEngineApply: true,
+			})
+			require.NoError(t, err)
+			shards[i] = sh
+			defer func(s *KVShard) { _ = s.Close() }(sh)
+
+			keys[i] = kvTestKey(t, kvstore.KindValue, "ns", fmt.Sprintf("k-%d", sid))
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   keys[i],
+				Value: []byte(fmt.Sprintf("val-%d", sid)),
+			})
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), sh.CommittedLSN())
+			require.Equal(t, uint64(0), w.PersistedCommittedLSN(sid))
+			require.Equal(t, uint64(0), sh.EngineAppliedLSN())
+		}
+
+		// Persist all 3 shards' committed watermarks in a single wal.ckpt write.
+		syncsBefore := walFS.Stats().SyncDirCount
+		require.NoError(t, w.PersistCommittedAll())
+		require.Equal(t, syncsBefore+1, walFS.Stats().SyncDirCount)
+
+		// Wake every shard's background apply worker; each drains its overlay.
+		for _, sh := range shards {
+			sh.NotifyPersistedCommit()
+		}
+		for i, sh := range shards {
+			require.Eventually(t, func() bool {
+				return sh.EngineAppliedLSN() == 1 && sh.Table().OverlayBytes() == 0
+			}, 2*time.Second, time.Millisecond, "shard %d did not drain overlay", shardIDs[i])
+
+			_, got, err := sh.Table().Get(ctx, keys[i], nil)
+			require.NoError(t, err)
+			require.Equal(t, []byte(fmt.Sprintf("val-%d", shardIDs[i])), got)
+		}
+	})
+}
+
+func TestKVShardInFlightApplyDrainedBeforeResetAndClose(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		t.Run("stale_apply_blocked_by_reset_gen", func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			h := newKVBackendHarness(t, kind, 930)
+			sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(931)), h.newBackend(t), func(c *KVShardConfig) {
+				c.DeferEngineApply = true
+			})
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+
+			k1 := kvTestKey(t, kvstore.KindValue, "ns", "stale")
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("pre-reset")})
+			require.NoError(t, err)
+			require.NoError(t, coord.WAL().PersistCommittedAll())
+			require.Equal(t, uint64(0), sh.EngineAppliedLSN())
+
+			// Pause an ApplyPersisted call after reading resetGen and persistedLSN,
+			// complete a full WipeForInstall + ResetFromSnapshot to an empty shard,
+			// then resume the stale ApplyPersisted call.
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			hook := func() {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			sh.beforeApplyHook.Store(&hook)
+
+			applyDone := make(chan error, 1)
+			go func() {
+				applyDone <- sh.ApplyPersisted(1)
+			}()
+			<-entered
+			sh.beforeApplyHook.Store(nil)
+
+			// Take a clean empty snapshot from a fresh shard to install on sh.
+			emptyH := newKVBackendHarness(t, kind, 932)
+			emptySh, emptyCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(933)), emptyH.newBackend(t), nil)
+			defer func() {
+				_ = emptySh.Close()
+				_ = emptyCoord.Close()
+			}()
+			pinnedLSN, files, unpin, err := emptySh.PinSnapshot(0)
+			require.NoError(t, err)
+			require.Zero(t, pinnedLSN)
+
+			require.NoError(t, sh.WipeForInstall())
+			buf := make([]byte, 4096)
+			for _, f := range files {
+				if f.Size == 0 {
+					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+					continue
+				}
+				for off := int64(0); off < f.Size; {
+					n, rErr := emptySh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						t.Fatalf("ReadSnapshotChunk: %v", rErr)
+					}
+					if n > 0 {
+						require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+						off += int64(n)
+					}
+					if errors.Is(rErr, io.EOF) {
+						break
+					}
+				}
+				require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+			}
+			unpin()
+			require.NoError(t, sh.ResetFromSnapshot(2, 0, 0))
+			sh.Unfence(2)
+
+			// Resume the stale pre-reset ApplyPersisted; resetGen mismatch must drop it.
+			close(release)
+			require.NoError(t, <-applyDone)
+			require.Equal(t, uint64(0), sh.EngineAppliedLSN())
+			_, _, err = sh.Table().Get(ctx, k1, nil)
+			require.ErrorIs(t, err, kvstore.ErrNotFound)
+		})
+
+		t.Run("inflight_apply_drained_before_wipe_and_close", func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+			for _, op := range []string{"wipe", "close"} {
+				t.Run(op, func(t *testing.T) {
+					h := newKVBackendHarness(t, kind, 940)
+					hookBackend := &applyHookBackend{KVSnapshotEngine: h.newBackend(t)}
+					sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(941)), hookBackend, func(c *KVShardConfig) {
+						c.DeferEngineApply = true
+					})
+					defer func() { _ = coord.Close() }()
+
+					k1 := kvTestKey(t, kvstore.KindValue, "ns", "inflight")
+					_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("busy")})
+					require.NoError(t, err)
+					require.NoError(t, coord.WAL().PersistCommittedAll())
+
+					inApply := make(chan struct{})
+					releaseApply := make(chan struct{})
+					hookBackend.mu.Lock()
+					hookBackend.onApply = func() {
+						close(inApply)
+						<-releaseApply
+					}
+					hookBackend.mu.Unlock()
+
+					// Wake background worker and wait until it is inside Engine.Apply.
+					sh.NotifyPersistedCommit()
+					<-inApply
+
+					opDone := make(chan error, 1)
+					go func() {
+						if op == "wipe" {
+							opDone <- sh.WipeForInstall()
+						} else {
+							opDone <- sh.Close()
+						}
+					}()
+
+					// WipeForInstall / Close MUST wait until Engine.Apply finishes.
+					select {
+					case err := <-opDone:
+						t.Fatalf("%s returned early while Engine.Apply was in flight (err=%v)", op, err)
+					case <-time.After(50 * time.Millisecond):
+					}
+
+					close(releaseApply)
+					select {
+					case err := <-opDone:
+						require.NoError(t, err)
+					case <-time.After(5 * time.Second):
+						t.Fatalf("%s did not complete after Engine.Apply finished", op)
+					}
+					if op == "wipe" {
+						require.NoError(t, sh.Close())
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestKVShardTrailingNonKVRecordsAdvanceMarkerForReclaim(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		h := newKVBackendHarness(t, kind, 950)
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(951)), h.newBackend(t), func(c *KVShardConfig) {
+			c.CommitTracking = true
+			c.DeferEngineApply = true
+		})
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		// LSN 1: RecTermBarrier(1), LSN 2: KV Set, LSN 3..4: trailing RecTermBarriers.
+		tb1, err := sh.AppendTermBarrier(1)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), tb1)
+
+		k1 := kvTestKey(t, kvstore.KindValue, "ns", "k1")
+		setDone := make(chan error, 1)
+		go func() {
+			_, sErr := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+			setDone <- sErr
+		}()
+		require.Eventually(t, func() bool {
+			return sh.DurableLSN() == 2
+		}, 2*time.Second, time.Millisecond)
+		sh.SetCommittedLSN(2)
+		require.NoError(t, <-setDone)
+
+		tb2, err := sh.AppendTermBarrier(2)
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), tb2)
+		tb3, err := sh.AppendTermBarrier(3)
+		require.NoError(t, err)
+		require.Equal(t, uint64(4), tb3)
+
+		// Commit and persist up to trailing non-KV LSN 4, then apply.
+		sh.SetCommittedLSN(4)
+		require.NoError(t, coord.WAL().PersistCommittedAll())
+		require.NoError(t, sh.ApplyPersisted(4))
+		require.Equal(t, uint64(4), sh.EngineAppliedLSN())
+
+		// ReclaimWAL must flush the marker at 4 and advance WAL checkpoint to 5.
+		require.NoError(t, sh.ReclaimWAL())
+		safe, ok := coord.EffectiveSafeLSN(kvTestShard)
+		require.True(t, ok)
+		require.Equal(t, uint64(5), safe)
+	})
+}
+
+func TestKVShardVersionMonotonicAcrossDeleteAndRestart(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(960))
+		h := newKVBackendHarness(t, kind, 961)
+		k1 := kvTestKey(t, kvstore.KindValue, "ns", "ver")
+
+		sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), nil)
+		m1, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("one")})
+		require.NoError(t, err)
+		m2, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("two")})
+		require.NoError(t, err)
+		require.Equal(t, m1.Version+1, m2.Version)
+		require.NoError(t, sh.Table().Delete(ctx, kvstore.DeleteReq{Key: k1}))
+		_, err = sh.AppendTermBarrier(1)
+		require.NoError(t, err)
+		require.NoError(t, sh.ReclaimWAL())
+		require.NoError(t, sh.Close())
+		require.NoError(t, coord.Close())
+
+		// Reopen and recreate k1; version must strictly exceed m2.Version.
+		sh2, coord2 := openKVTestShard(t, clk, walFS, h.newBackend(t), nil)
+		defer func() {
+			_ = sh2.Close()
+			_ = coord2.Close()
+		}()
+		m3, err := sh2.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("three")})
+		require.NoError(t, err)
+		require.Greater(t, m3.Version, m2.Version)
+	})
+}
+
+func TestKVShardInFlightApplyDrainedBeforeReplicatedReset(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		h := newKVBackendHarness(t, kind, 970)
+		hookBackend := &applyHookBackend{KVSnapshotEngine: h.newBackend(t)}
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(971)), hookBackend, func(c *KVShardConfig) {
+			c.DeferEngineApply = true
+		})
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		k1 := kvTestKey(t, kvstore.KindValue, "ns", "inflight-reset")
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("busy")})
+		require.NoError(t, err)
+		require.NoError(t, coord.WAL().PersistCommittedAll())
+
+		inApply := make(chan struct{})
+		releaseApply := make(chan struct{})
+		hookBackend.mu.Lock()
+		hookBackend.onApply = func() {
+			close(inApply)
+			<-releaseApply
+		}
+		hookBackend.mu.Unlock()
+
+		sh.NotifyPersistedCommit()
+		<-inApply
+
+		genBefore := sh.resetGen.Load()
+		resetDone := make(chan error, 1)
+		go func() {
+			resetDone <- sh.ApplyReplicatedWithCommit([]wal.Record{{
+				Type:    wal.RecShardReset,
+				ShardID: kvTestShard,
+				Term:    2,
+				LSN:     0,
+			}}, 0)
+		}()
+
+		// Replicated RecShardReset MUST wait until the in-flight apply finishes
+		// before mutating the WAL, resetGen, or Table.
+		select {
+		case err := <-resetDone:
+			t.Fatalf("ApplyReplicatedWithCommit(RecShardReset) returned while Engine.Apply was in flight (err=%v)", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		require.Equal(t, genBefore, sh.resetGen.Load(), "resetGen mutated while Engine.Apply was in flight")
+
+		close(releaseApply)
+		select {
+		case err := <-resetDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ApplyReplicatedWithCommit(RecShardReset) did not complete after Engine.Apply finished")
+		}
+		require.Greater(t, sh.resetGen.Load(), genBefore)
+		require.Equal(t, uint64(0), sh.CommittedLSN())
+		require.Zero(t, sh.Table().OverlayBytes())
+	})
+}
+
+type errInjectApplyEngine struct {
+	kvstore.Engine
+	mu      *sync.Mutex
+	failErr *error
+}
+
+func (e *errInjectApplyEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+	e.mu.Lock()
+	err := *e.failErr
+	e.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return e.Engine.Apply(muts, lsn)
+}
+
+type errInjectApplyBackend struct {
+	KVSnapshotEngine
+	mu      sync.Mutex
+	failErr error
+}
+
+func (b *errInjectApplyBackend) Open() (kvstore.Engine, error) {
+	eng, err := b.KVSnapshotEngine.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &errInjectApplyEngine{
+		Engine:  eng,
+		mu:      &b.mu,
+		failErr: &b.failErr,
+	}, nil
+}
+
+func (b *errInjectApplyBackend) setFailErr(err error) {
+	b.mu.Lock()
+	b.failErr = err
+	b.mu.Unlock()
+}
+
+func TestKVShardApplyWorkerErrorTrackingAndRetry(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		h := newKVBackendHarness(t, kind, 980)
+		errBackend := &errInjectApplyBackend{KVSnapshotEngine: h.newBackend(t)}
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(981)), errBackend, func(c *KVShardConfig) {
+			c.DeferEngineApply = true
+		})
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		k1 := kvTestKey(t, kvstore.KindValue, "ns", "retry-key")
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("retry-val")})
+		require.NoError(t, err)
+		require.Nil(t, sh.LastApplyError())
+		require.False(t, sh.HasPendingApply(), "not yet persisted in wal.ckpt")
+
+		require.NoError(t, coord.WAL().PersistCommittedAll())
+		require.True(t, sh.HasPendingApply(), "persisted commit ahead of engine")
+
+		injected := errors.New("injected engine apply error")
+		errBackend.setFailErr(injected)
+
+		sh.NotifyPersistedCommit()
+		require.Eventually(t, func() bool {
+			return errors.Is(sh.LastApplyError(), injected)
+		}, 2*time.Second, time.Millisecond)
+		require.True(t, sh.HasPendingApply())
+		require.Equal(t, uint64(0), sh.EngineAppliedLSN())
+
+		// Clear the injected error and notify again: worker retries, succeeds,
+		// drains the overlay, and clears LastApplyError.
+		errBackend.setFailErr(nil)
+		sh.NotifyPersistedCommit()
+		require.Eventually(t, func() bool {
+			return sh.EngineAppliedLSN() == 1 && sh.LastApplyError() == nil && !sh.HasPendingApply()
+		}, 2*time.Second, time.Millisecond)
+		require.Zero(t, sh.Table().OverlayBytes())
+
+		_, val, err := sh.Table().Get(ctx, k1, nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("retry-val"), val)
+	})
+}
+
+func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		h := newKVBackendHarness(t, kind, 990)
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(991)), h.newBackend(t), nil)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		const numWorkers = 6
+		const numBarriers = 80
+
+		valKeys := make([]kvstore.Key, numWorkers)
+		listKeys := make([]kvstore.Key, numWorkers)
+		baseExp := clk.NowMS() + time.Hour.Milliseconds()
+		for i := range numWorkers {
+			valKeys[i] = kvTestKey(t, kvstore.KindValue, "dl", fmt.Sprintf("v-%d", i))
+			listKeys[i] = kvTestKey(t, kvstore.KindList, "dl", fmt.Sprintf("l-%d", i))
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{
+				Key:         valKeys[i],
+				Value:       []byte("init"),
+				ExpiresAtMS: baseExp,
+			})
+			require.NoError(t, err)
+		}
+
+		stopWriters := make(chan struct{})
+		errCh := make(chan error, numWorkers+1)
+		var wg sync.WaitGroup
+
+		for w := range numWorkers {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				k := valKeys[worker]
+				lk := listKeys[worker]
+				for iter := 0; ; iter++ {
+					select {
+					case <-stopWriters:
+						return
+					case <-ctx.Done():
+						return
+					default:
+					}
+					switch iter % 3 {
+					case 0:
+						if _, err := sh.Table().Set(ctx, kvstore.SetReq{
+							Key:         k,
+							Value:       []byte(fmt.Sprintf("w%d-i%d", worker, iter)),
+							ExpiresAtMS: baseExp + int64(iter+1)*1000,
+						}); err != nil {
+							errCh <- fmt.Errorf("worker %d Set(%d): %w", worker, iter, err)
+							return
+						}
+					case 1:
+						if err := sh.Table().Extend(ctx, k, baseExp+int64(iter+2)*1000); err != nil {
+							errCh <- fmt.Errorf("worker %d Extend(%d): %w", worker, iter, err)
+							return
+						}
+					case 2:
+						if _, err := sh.Table().Push(ctx, kvstore.PushReq{
+							Key:  lk,
+							Item: kvstore.Item{ID: fmt.Sprintf("item-%d", iter), Value: []byte("p")},
+						}); err != nil {
+							errCh <- fmt.Errorf("worker %d Push(%d): %w", worker, iter, err)
+							return
+						}
+					}
+				}
+			}(w)
+		}
+
+		barrierDone := make(chan struct{})
+		go func() {
+			defer close(barrierDone)
+			for term := uint64(1); term <= numBarriers; term++ {
+				if _, err := sh.AppendTermBarrier(term); err != nil {
+					errCh <- fmt.Errorf("AppendTermBarrier(%d): %w", term, err)
+					return
+				}
+			}
+		}()
+
+		select {
+		case <-barrierDone:
+		case <-time.After(5 * time.Second):
+			close(stopWriters)
+			t.Fatal("deadlock detected: AppendTermBarrier did not finish within 5s under concurrent Table writes")
+		}
+
+		close(stopWriters)
+		writersDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(writersDone)
+		}()
+		select {
+		case <-writersDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlock detected: Table writers did not exit within 5s")
+		}
+
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+		require.Equal(t, uint64(numBarriers), sh.Term())
+	})
+}
+
+type kvFlushHookStore struct {
+	*KVShard
+	onAfterFlush func()
+}
+
+func (s *kvFlushHookStore) FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error {
+	if err := s.KVShard.FlushForSnapshot(ctx, snapLSN, maxBytesPerSec); err != nil {
+		return err
+	}
+	if s.onAfterFlush != nil {
+		s.onAfterFlush()
+	}
+	return nil
+}
+
+func TestKVShardReplicaFullCatchupUnderLiveWrites(t *testing.T) {
+	setupLiveCluster := func(t *testing.T, kind kvBackendKind, wrapPrimary func(*KVShard) shardStore) (
+		coord *MemCoordinator,
+		shardID uint32,
+		primaryID string,
+		followerID string,
+		pShard *KVShard,
+		fShard *KVShard,
+		pRep *Replica,
+		fRep *Replica,
+	) {
+		t.Helper()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		coord = NewMemCoordinator(clk)
+		t.Cleanup(func() { _ = coord.Close() })
+
+		tbl, err := coord.Propose(context.Background(), Command{
+			Type: CmdInit,
+			Nodes: []NodeRow{
+				{ID: "node-1", Addr: "node-1:9000", AZ: "az-a", BootID: "boot-node-1"},
+				{ID: "node-2", Addr: "node-2:9000", AZ: "az-b", BootID: "boot-node-2"},
+			},
+			RF:            2,
+			NumRunShards:  1,
+			NumIdemShards: 1,
+		})
+		require.NoError(t, err)
+		shardID = tbl.IdemShardIDs[0]
+		row, _ := tbl.Shard(shardID)
+		primaryID = row.Primary
+		followerID = row.Replicas[1]
+		if followerID == primaryID {
+			followerID = row.Replicas[0]
+		}
+		tbl, err = coord.Propose(context.Background(), Command{
+			Type:           CmdShrinkInSync,
+			ShardID:        shardID,
+			ExpectedEpoch:  row.Epoch,
+			ExpectedTerm:   row.Term,
+			ProposerNodeID: row.Primary,
+			ProposerBootID: row.PrimaryBootID,
+			NodeID:         followerID,
+		})
+		require.NoError(t, err)
+
+		mt := NewMemTransport(clk)
+		makeReplica := func(nodeID string, seed uint64, wrap func(*KVShard) shardStore) (*KVShard, *Replica) {
+			w, err := wal.Open(sim.NewSimFS(sim.NewRand(seed)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+			require.NoError(t, err)
+			wc := wal.NewNodeWALCoordinator(w, clk)
+			h := newKVBackendHarness(t, kind, seed+100)
+			sh, err := OpenKVShard(KVShardConfig{
+				ShardID:        shardID,
+				Clock:          clk,
+				WALCoord:       wc,
+				Backend:        h.newBackend(t),
+				CommitTracking: true,
+			})
+			require.NoError(t, err)
+			var st shardStore = sh
+			if wrap != nil {
+				st = wrap(sh)
+			}
+			addr := nodeID + ":9000"
+			rep, err := NewReplica(ReplicaConfig{
+				ShardID:           shardID,
+				Kind:              ShardKindIdem,
+				NodeID:            nodeID,
+				BootID:            "boot-" + nodeID,
+				SelfAddr:          addr,
+				Clock:             clk,
+				WALCoord:          wc,
+				Coordinator:       coord,
+				Transport:         mt.Client(addr),
+				Store:             st,
+				CatchupChunkBytes: 4096,
+			})
+			require.NoError(t, err)
+			sh.SetReadCommitWaiter(rep.WaitCommitted)
+			mt.Register(addr, rep.HandleRPC)
+			t.Cleanup(func() {
+				rep.Stop()
+				_ = sh.Close()
+				_ = wc.Close()
+			})
+			return sh, rep
+		}
+
+		pShard, pRep = makeReplica(primaryID, 8101, wrapPrimary)
+		fShard, fRep = makeReplica(followerID, 8102, nil)
+
+		ctx := context.Background()
+		require.NoError(t, fRep.ApplyTable(ctx, tbl))
+		require.NoError(t, pRep.ApplyTable(ctx, tbl))
+		sent := pRep.OnReportSent()
+		pRep.OnReportAck(sent, 30*time.Second, clk.NowMS())
+		return
+	}
+
+	assertKVParity := func(t *testing.T, ctx context.Context, pShard, fShard *KVShard, valKeys, listKeys []kvstore.Key) {
+		t.Helper()
+		for _, k := range valKeys {
+			pm, pv, pErr := pShard.Table().Get(ctx, k, nil)
+			fm, fv, fErr := fShard.Table().Get(ctx, k, nil)
+			if errors.Is(pErr, kvstore.ErrNotFound) {
+				require.ErrorIs(t, fErr, kvstore.ErrNotFound, "key %s missing on primary must be missing on follower", k.Name[:k.NameLen])
+				continue
+			}
+			require.NoError(t, pErr)
+			require.NoError(t, fErr)
+			require.Equal(t, pm.Version, fm.Version)
+			require.Equal(t, pv, fv)
+		}
+		for _, lk := range listKeys {
+			pItems, pErr := pShard.Table().Peek(ctx, lk, 0, kvstore.NoMaxSeq)
+			fItems, fErr := fShard.Table().Peek(ctx, lk, 0, kvstore.NoMaxSeq)
+			require.NoError(t, pErr)
+			require.NoError(t, fErr)
+			require.Equal(t, pItems, fItems)
+		}
+	}
+
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		t.Run("deterministic_advance_between_flush_and_pin", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			var hookShard *KVShard
+			var hookOnce sync.Once
+			var advancedAfterFlush atomic.Bool
+			kBetween1 := kvTestKey(t, kvstore.KindValue, "live", "between-1")
+			kBetween2 := kvTestKey(t, kvstore.KindValue, "live", "between-2")
+			kBetweenList := kvTestKey(t, kvstore.KindList, "live", "between-list")
+
+			coord, shardID, primaryID, followerID, pShard, fShard, pRep, fRep := setupLiveCluster(t, kind, func(sh *KVShard) shardStore {
+				hookShard = sh
+				return &kvFlushHookStore{
+					KVShard: sh,
+					onAfterFlush: func() {
+						hookOnce.Do(func() {
+							// Commit and apply new writes AFTER FlushForSnapshot and BEFORE
+							// PinSnapshot so engine.AppliedLSN() strictly exceeds snapLSN.
+							_, err := hookShard.Table().Set(ctx, kvstore.SetReq{Key: kBetween1, Value: []byte("mid-catchup-1")})
+							require.NoError(t, err)
+							_, err = hookShard.Table().Set(ctx, kvstore.SetReq{Key: kBetween2, Value: bytes.Repeat([]byte("M"), 20<<10)})
+							require.NoError(t, err)
+							_, err = hookShard.Table().Push(ctx, kvstore.PushReq{
+								Key:  kBetweenList,
+								Item: kvstore.Item{ID: "mid", Value: []byte("mid-item")},
+							})
+							require.NoError(t, err)
+							advancedAfterFlush.Store(true)
+						})
+					},
+				}
+			})
+
+			kBefore := kvTestKey(t, kvstore.KindValue, "live", "before")
+			_, err := pShard.Table().Set(ctx, kvstore.SetReq{Key: kBefore, Value: []byte("initial")})
+			require.NoError(t, err)
+
+			require.NoError(t, fRep.RunFullCatchup(ctx, primaryID+":9000", sim.NewSimFS(sim.NewRand(8103))))
+			require.True(t, advancedAfterFlush.Load(), "hook must have advanced engine LSN between flush and pin")
+			require.Eventually(t, func() bool {
+				row, _ := coord.Table().Shard(shardID)
+				return slices.Contains(row.InSync, followerID)
+			}, 3*time.Second, 5*time.Millisecond)
+			require.False(t, fShard.NeedsCatchup())
+			require.Zero(t, pRep.ActiveCatchupSessions())
+
+			// Write after catchup to confirm live replication chains cleanly on top of actualSnapLSN.
+			kAfter := kvTestKey(t, kvstore.KindValue, "live", "after")
+			_, err = pShard.Table().Set(ctx, kvstore.SetReq{Key: kAfter, Value: []byte("post-catchup")})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				return fShard.CommittedLSN() >= pShard.CommittedLSN()
+			}, 3*time.Second, 5*time.Millisecond)
+
+			assertKVParity(t, ctx, pShard, fShard,
+				[]kvstore.Key{kBefore, kBetween1, kBetween2, kAfter},
+				[]kvstore.Key{kBetweenList},
+			)
+		})
+
+		t.Run("concurrent_live_writes", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			coord, shardID, primaryID, followerID, pShard, fShard, pRep, fRep := setupLiveCluster(t, kind, nil)
+
+			const numWorkers = 4
+			const keysPerWorker = 8
+			valKeys := make([]kvstore.Key, 0, numWorkers*keysPerWorker)
+			listKeys := make([]kvstore.Key, numWorkers)
+			for w := range numWorkers {
+				listKeys[w] = kvTestKey(t, kvstore.KindList, "live", fmt.Sprintf("list-%d", w))
+				for j := range keysPerWorker {
+					k := kvTestKey(t, kvstore.KindValue, "live", fmt.Sprintf("w%d-k%d", w, j))
+					valKeys = append(valKeys, k)
+					_, err := pShard.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("seed")})
+					require.NoError(t, err)
+				}
+			}
+
+			stopWrites := make(chan struct{})
+			var totalWrites atomic.Int64
+			errCh := make(chan error, numWorkers)
+			var wg sync.WaitGroup
+			for w := range numWorkers {
+				wg.Add(1)
+				go func(worker int) {
+					defer wg.Done()
+					lk := listKeys[worker]
+					for iter := 0; ; iter++ {
+						select {
+						case <-stopWrites:
+							return
+						case <-ctx.Done():
+							return
+						default:
+						}
+						k := valKeys[worker*keysPerWorker+(iter%keysPerWorker)]
+						switch iter % 5 {
+						case 0, 1:
+							val := []byte(fmt.Sprintf("w%d-iter%d", worker, iter))
+							if iter%10 == 0 {
+								val = bytes.Repeat([]byte{byte('A' + worker)}, 18<<10)
+							}
+							if _, err := pShard.Table().Set(ctx, kvstore.SetReq{Key: k, Value: val}); err != nil {
+								errCh <- fmt.Errorf("worker %d Set(%d): %w", worker, iter, err)
+								return
+							}
+						case 2:
+							if _, err := pShard.Table().Push(ctx, kvstore.PushReq{
+								Key:  lk,
+								Item: kvstore.Item{ID: fmt.Sprintf("w%d-i%d", worker, iter), Value: []byte("item")},
+							}); err != nil {
+								errCh <- fmt.Errorf("worker %d Push(%d): %w", worker, iter, err)
+								return
+							}
+						case 3:
+							if err := pShard.Table().Delete(ctx, kvstore.DeleteReq{Key: k}); err != nil {
+								errCh <- fmt.Errorf("worker %d Delete(%d): %w", worker, iter, err)
+								return
+							}
+						case 4:
+							if _, err := pShard.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("recreated")}); err != nil {
+								errCh <- fmt.Errorf("worker %d Set recreate(%d): %w", worker, iter, err)
+								return
+							}
+						}
+						totalWrites.Add(1)
+					}
+				}(w)
+			}
+
+			// Wait for live writers to get underway before starting full catchup.
+			require.Eventually(t, func() bool {
+				return totalWrites.Load() >= 20
+			}, 5*time.Second, time.Millisecond)
+
+			require.NoError(t, fRep.RunFullCatchup(ctx, primaryID+":9000", sim.NewSimFS(sim.NewRand(8104))))
+			require.Eventually(t, func() bool {
+				row, _ := coord.Table().Shard(shardID)
+				return slices.Contains(row.InSync, followerID)
+			}, 5*time.Second, 5*time.Millisecond)
+
+			// Let writers issue additional mutations while follower is InSync.
+			writesAtInSync := totalWrites.Load()
+			require.Eventually(t, func() bool {
+				return totalWrites.Load() >= writesAtInSync+16
+			}, 5*time.Second, time.Millisecond)
+
+			close(stopWrites)
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				require.NoError(t, err)
+			}
+
+			require.Eventually(t, func() bool {
+				return fShard.CommittedLSN() >= pShard.CommittedLSN() && fShard.AppliedLSN() >= pShard.CommittedLSN()
+			}, 5*time.Second, 5*time.Millisecond)
+			require.False(t, fShard.NeedsCatchup())
+			require.Zero(t, pRep.ActiveCatchupSessions())
+
+			assertKVParity(t, ctx, pShard, fShard, valKeys, listKeys)
+		})
 	})
 }

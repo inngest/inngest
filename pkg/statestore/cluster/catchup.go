@@ -27,17 +27,20 @@ const (
 )
 
 type primaryCatchupSession struct {
-	sessionID      uint64
-	followerID     string
-	followerAddr   string
-	term           uint64
-	snapTerm       uint64
-	snapLSN        uint64
-	snapPrefixHash uint64
-	subID          uint64
-	unsubscribe    func()
+	sessionID            uint64
+	followerID           string
+	followerAddr         string
+	term                 uint64
+	streamBaseTerm       uint64
+	streamBaseLSN        uint64
+	streamBasePrefixHash uint64
+	subID                uint64
+	unsubscribe          func()
 
 	mu               sync.Mutex
+	snapTerm         uint64
+	snapLSN          uint64
+	snapPrefixHash   uint64
 	unpin            func()
 	allowedBlocks    map[string]int64
 	allowedAux       map[string]int64
@@ -198,19 +201,22 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 
 	sessCtx, cancel := context.WithCancel(context.Background())
 	sess := &primaryCatchupSession{
-		sessionID:        sessionID,
-		followerID:       req.FollowerID,
-		followerAddr:     req.FollowerAddr,
-		term:             curTerm,
-		snapTerm:         snapTerm,
-		snapLSN:          snapLSN,
-		snapPrefixHash:   snapPrefixHash,
-		subID:            subID,
-		unsubscribe:      unsubscribe,
-		lastActivityMono: r.cfg.Clock.MonoNow(),
-		ctx:              sessCtx,
-		cancel:           cancel,
-		streamDone:       make(chan struct{}),
+		sessionID:            sessionID,
+		followerID:           req.FollowerID,
+		followerAddr:         req.FollowerAddr,
+		term:                 curTerm,
+		streamBaseTerm:       snapTerm,
+		streamBaseLSN:        snapLSN,
+		streamBasePrefixHash: snapPrefixHash,
+		snapTerm:             snapTerm,
+		snapLSN:              snapLSN,
+		snapPrefixHash:       snapPrefixHash,
+		subID:                subID,
+		unsubscribe:          unsubscribe,
+		lastActivityMono:     r.cfg.Clock.MonoNow(),
+		ctx:                  sessCtx,
+		cancel:               cancel,
+		streamDone:           make(chan struct{}),
 	}
 
 	ps2 := r.primarySnap.Load()
@@ -332,7 +338,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			}
 		}
 		sess.touch(r.cfg.Clock.MonoNow())
-		files, unpin, err := r.snap.PinSnapshot(snapLSN)
+		actualSnapLSN, files, unpin, err := r.snap.PinSnapshot(snapLSN)
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
 			return CatchupStartRespMsg{
@@ -341,6 +347,49 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				OK:        false,
 				ErrMsg:    fmt.Sprintf("pin catchup snapshot: %v", err),
 			}
+		}
+		if actualSnapLSN < snapLSN {
+			unpin()
+			abortErr := fmt.Errorf("%w: pinned snapshot lsn %d < requested snap lsn %d", ErrCatchupAborted, actualSnapLSN, snapLSN)
+			r.abortCatchupSession(sessionID, abortErr)
+			return CatchupStartRespMsg{
+				ShardID:   r.shardID,
+				SessionID: sessionID,
+				OK:        false,
+				ErrMsg:    abortErr.Error(),
+			}
+		}
+		if actualSnapLSN > snapLSN {
+			if waitErr := r.waitCommittedForCatchup(ctx, sess, actualSnapLSN); waitErr != nil {
+				unpin()
+				r.abortCatchupSession(sessionID, waitErr)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    fmt.Sprintf("wait committed for pinned snapshot: %v", waitErr),
+				}
+			}
+			actualTerm, actualHash, ok := r.lookupRecordState(actualSnapLSN)
+			if !ok || actualTerm > curTerm {
+				unpin()
+				abortErr := fmt.Errorf("%w: cannot resolve pinned snapshot state at lsn %d (found=%v term=%d curTerm=%d)",
+					ErrCatchupAborted, actualSnapLSN, ok, actualTerm, curTerm)
+				r.abortCatchupSession(sessionID, abortErr)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    abortErr.Error(),
+				}
+			}
+			snapLSN = actualSnapLSN
+			snapPrefixHash = actualHash
+			if actualTerm > 0 {
+				snapTerm = actualTerm
+			}
+			resp.SnapLSN = snapLSN
+			resp.PrefixHash = snapPrefixHash
 		}
 
 		allowedBlocks := make(map[string]int64, len(files))
@@ -402,12 +451,28 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				ErrMsg:    abortErr.Error(),
 			}
 		}
+		sess.snapTerm = snapTerm
+		sess.snapLSN = snapLSN
+		sess.snapPrefixHash = snapPrefixHash
 		sess.unpin = unpin
 		sess.allowedBlocks = allowedBlocks
 		sess.allowedAux = allowedAux
 		sess.servedFiles = make(map[string]bool, len(allowedBlocks)+len(allowedAux))
+		// Zero-byte snapshot files (such as Pebble marker and empty log files)
+		// require no chunk RPCs, so pre-mark them as served to allow the stall
+		// timeout to relax cleanly once all non-empty files finish streaming.
+		for name, sz := range allowedBlocks {
+			if sz == 0 {
+				sess.servedFiles["b:"+name] = true
+			}
+		}
+		for name, sz := range allowedAux {
+			if sz == 0 {
+				sess.servedFiles["a:"+name] = true
+			}
+		}
 		sess.lastActivityMono = r.cfg.Clock.MonoNow()
-		if len(allowedBlocks) == 0 && len(allowedAux) == 0 {
+		if len(sess.servedFiles) >= len(allowedBlocks)+len(allowedAux) {
 			sess.allFilesServed = true
 		}
 		sess.mu.Unlock()
@@ -477,6 +542,41 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 
 	r.armCatchupWatchdog(sess)
 	return resp
+}
+
+func (r *Replica) lookupRecordState(lsn uint64) (term, prefixHash uint64, ok bool) {
+	if lsn == 0 {
+		return 0, 0, true
+	}
+	if r.tail != nil {
+		if t, h, found := r.tail.StateAt(lsn); found {
+			return t, h, true
+		}
+	}
+	if stTerm, stDur, _, stHash := r.store.WALState(); stDur == lsn && stHash != 0 {
+		return stTerm, stHash, true
+	}
+	if r.cfg.WALCoord == nil || r.cfg.WALCoord.WAL() == nil {
+		return 0, 0, false
+	}
+	w := r.cfg.WALCoord.WAL()
+	if anchor, found := walShardResetAnchor(w, r.shardID); found && anchor.LSN == lsn && anchor.PrefixHash != 0 {
+		return anchor.Term, anchor.PrefixHash, true
+	}
+	var foundTerm, foundHash uint64
+	var found bool
+	err := w.ReplayShardRange(r.shardID, lsn, lsn, func(rec wal.Record) error {
+		if rec.LSN == lsn && rec.PrefixHash != 0 {
+			foundTerm = rec.Term
+			foundHash = rec.PrefixHash
+			found = true
+		}
+		return nil
+	})
+	if err != nil || !found {
+		return 0, 0, false
+	}
+	return foundTerm, foundHash, true
 }
 
 func (r *Replica) waitCommittedForCatchup(ctx context.Context, sess *primaryCatchupSession, snapLSN uint64) error {
@@ -743,9 +843,9 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 			ShardID:            r.shardID,
 			SessionID:          sess.sessionID,
 			Term:               sess.term,
-			BaseTerm:           sess.snapTerm,
-			BaseLSN:            sess.snapLSN,
-			BasePrefixHash:     sess.snapPrefixHash,
+			BaseTerm:           sess.streamBaseTerm,
+			BaseLSN:            sess.streamBaseLSN,
+			BasePrefixHash:     sess.streamBasePrefixHash,
 			LeaderCommittedLSN: leaderCommitted,
 			Records:            batch,
 		}
@@ -1671,6 +1771,16 @@ func (r *Replica) copyOneSnapshotFile(
 	task catchupFileTask,
 	chunkSize int,
 ) error {
+	if task.size == 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.snap.WriteSnapshotChunk(task.family, task.filename, 0, nil); err != nil {
+			return err
+		}
+		return r.snap.FinalizeSnapshotFile(task.family, task.filename)
+	}
+
 	var offset int64
 	reqMsgID := MsgCatchupBlockChunkReq
 	wantRespID := MsgCatchupBlockChunkResp

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/inngest/inngest/pkg/statestore"
 )
 
 // confEnv is one store under the conformance suite with the clock that
@@ -43,9 +45,9 @@ func (c *committingStore) Delete(ctx context.Context, req DeleteReq) error {
 	return c.Table.Delete(ctx, req)
 }
 
-func (c *committingStore) Extend(ctx context.Context, k Key, ttl time.Duration) error {
+func (c *committingStore) Extend(ctx context.Context, k Key, expiresAtMS int64) error {
 	defer c.sync()
-	return c.Table.Extend(ctx, k, ttl)
+	return c.Table.Extend(ctx, k, expiresAtMS)
 }
 
 func (c *committingStore) Push(ctx context.Context, req PushReq) (bool, error) {
@@ -106,6 +108,69 @@ func TestConformanceTableEngine(t *testing.T) {
 	})
 }
 
+// periodicCommitStore commits every 2 writes so reads and writes continuously
+// merge overlay records with committed engine records.
+type periodicCommitStore struct {
+	*Table
+	log   *fakeLog
+	t     testing.TB
+	count int
+}
+
+func (p *periodicCommitStore) tick() {
+	p.count++
+	if p.count%2 == 0 {
+		if err := p.Table.Commit(p.log.committedLSN()); err != nil {
+			p.t.Fatalf("Commit: %v", err)
+		}
+	}
+}
+
+func (p *periodicCommitStore) Set(ctx context.Context, req SetReq) (Meta, error) {
+	defer p.tick()
+	return p.Table.Set(ctx, req)
+}
+
+func (p *periodicCommitStore) Delete(ctx context.Context, req DeleteReq) error {
+	defer p.tick()
+	return p.Table.Delete(ctx, req)
+}
+
+func (p *periodicCommitStore) Extend(ctx context.Context, k Key, expiresAtMS int64) error {
+	defer p.tick()
+	return p.Table.Extend(ctx, k, expiresAtMS)
+}
+
+func (p *periodicCommitStore) Push(ctx context.Context, req PushReq) (bool, error) {
+	defer p.tick()
+	return p.Table.Push(ctx, req)
+}
+
+func (p *periodicCommitStore) Remove(ctx context.Context, req RemoveReq) error {
+	defer p.tick()
+	return p.Table.Remove(ctx, req)
+}
+
+func (p *periodicCommitStore) Clear(ctx context.Context, k Key) error {
+	defer p.tick()
+	return p.Table.Clear(ctx, k)
+}
+
+func TestConformanceTableMixedOverlayEngine(t *testing.T) {
+	runConformance(t, func(t *testing.T) confEnv {
+		clk := newFakeClock(1_000_000)
+		tbl, _, log := newTestTable(t, clk)
+		return confEnv{
+			s: &periodicCommitStore{
+				Table: tbl,
+				log:   log,
+				t:     t,
+			},
+			clk: clk,
+		}
+	})
+}
+
 func runConformance(t *testing.T, newEnv func(t *testing.T) confEnv) {
 	cases := []struct {
 		name string
@@ -115,6 +180,8 @@ func runConformance(t *testing.T, newEnv func(t *testing.T) confEnv) {
 		{"Versions", confVersions},
 		{"Expected", confExpected},
 		{"ValueExpiry", confValueExpiry},
+		{"AbsoluteExpiry", confAbsoluteExpiry},
+		{"DeleteExpectedExpiry", confDeleteExpectedExpiry},
 		{"SetWithoutTTLRemovesExpiry", confSetWithoutTTL},
 		{"Extend", confExtend},
 		{"ValueBytes", confValueBytes},
@@ -133,6 +200,7 @@ func runConformance(t *testing.T, newEnv func(t *testing.T) confEnv) {
 		{"ListEmptyIsDeleted", confListEmptyIsDeleted},
 		{"ListClear", confListClear},
 		{"ListExpiry", confListExpiry},
+		{"ListAbsoluteExpiry", confListAbsoluteExpiry},
 		{"ListItemIDs", confListItemIDs},
 		{"ListTooLarge", confListTooLarge},
 	}
@@ -276,16 +344,22 @@ func confMissingValue(t *testing.T, e confEnv) {
 	wantErr(t, e.s.Delete(bg, DeleteReq{Key: k, Expected: new(uint64(1))}), ErrConflict)
 
 	// Extend does not create the key.
-	wantErr(t, e.s.Extend(bg, k, time.Hour), ErrNotFound)
+	wantErr(t, e.s.Extend(bg, k, e.clk.NowMS()+time.Hour.Milliseconds()), ErrNotFound)
 	wantNotFound(t, e.s, k)
 }
 
 func confVersions(t *testing.T, e confEnv) {
 	k := valueKey(t, 1, "a")
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("one")}), 1, 0, 3)
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("two!")}), 2, 0, 4)
+	m1 := mustSet(t, e.s, SetReq{Key: k, Value: []byte("one")})
+	if m1.Version < 1 {
+		t.Fatalf("first version %d, want >= 1", m1.Version)
+	}
+	wantMeta(t, m1, m1.Version, 0, 3)
+
+	m2 := mustSet(t, e.s, SetReq{Key: k, Value: []byte("two!")})
+	wantMeta(t, m2, m1.Version+1, 0, 4)
 	meta, val := mustGet(t, e.s, k)
-	wantMeta(t, meta, 2, 0, 4)
+	wantMeta(t, meta, m2.Version, 0, 4)
 	if string(val) != "two!" {
 		t.Fatalf("value %q", val)
 	}
@@ -296,18 +370,27 @@ func confVersions(t *testing.T, e confEnv) {
 		t.Fatalf("Get into a buffer returned %q, %v", val, err)
 	}
 
-	// a key that was deleted starts at version 1 again.
+	// a key that was deleted and recreated gets a strictly higher version so
+	// versions never repeat across deletes.
 	if err := e.s.Delete(bg, DeleteReq{Key: k}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	wantNotFound(t, e.s, k)
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("three")}), 1, 0, 5)
+	m3 := mustSet(t, e.s, SetReq{Key: k, Value: []byte("three")})
+	if m3.Version <= m2.Version {
+		t.Fatalf("version after delete %d did not increase past %d", m3.Version, m2.Version)
+	}
+	wantMeta(t, m3, m3.Version, 0, 5)
 
-	// another key has its own versions.
+	// another key gets a non-zero version without changing k.
 	k2 := valueKey(t, 2, "a")
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k2, Value: []byte("x")}), 1, 0, 1)
+	m4 := mustSet(t, e.s, SetReq{Key: k2, Value: []byte("x")})
+	if m4.Version < 1 {
+		t.Fatalf("k2 version %d, want >= 1", m4.Version)
+	}
+	wantMeta(t, m4, m4.Version, 0, 1)
 	meta, _ = mustGet(t, e.s, k)
-	wantMeta(t, meta, 1, 0, 5)
+	wantMeta(t, meta, m3.Version, 0, 5)
 }
 
 func confExpected(t *testing.T, e confEnv) {
@@ -356,7 +439,7 @@ func confValueExpiry(t *testing.T, e confEnv) {
 	// at the expiry time the key reads as missing and has version 0.
 	e.clk.advance(time.Millisecond)
 	wantNotFound(t, e.s, k)
-	wantErr(t, e.s.Extend(bg, k, time.Hour), ErrNotFound)
+	wantErr(t, e.s.Extend(bg, k, e.clk.NowMS()+time.Hour.Milliseconds()), ErrNotFound)
 	wantErr(t, e.s.Delete(bg, DeleteReq{Key: k, Expected: new(uint64(2))}), ErrConflict)
 	_, err := e.s.Set(bg, SetReq{Key: k, Value: []byte("w"), Expected: new(uint64(2))})
 	wantErr(t, err, ErrConflict)
@@ -364,16 +447,102 @@ func confValueExpiry(t *testing.T, e confEnv) {
 		t.Fatalf("Delete of an expired key: %v", err)
 	}
 
-	// a Set on an expired key is a first write.
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("new"), Expected: new(uint64(0))}), 1, 0, 3)
+	// a Set on an expired key creates a new entry with a strictly higher version.
+	m3 := mustSet(t, e.s, SetReq{Key: k, Value: []byte("new"), Expected: new(uint64(0))})
+	if m3.Version <= 2 {
+		t.Fatalf("version after expiry %d did not increase past 2", m3.Version)
+	}
+	wantMeta(t, m3, m3.Version, 0, 3)
 	meta, val := mustGet(t, e.s, k)
-	wantMeta(t, meta, 1, 0, 3)
+	wantMeta(t, meta, m3.Version, 0, 3)
 	if string(val) != "new" {
 		t.Fatalf("value %q", val)
 	}
 
 	// a TTL under one millisecond is no expiry.
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("x"), TTL: time.Microsecond}), 2, 0, 1)
+	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("x"), TTL: time.Microsecond}), m3.Version+1, 0, 1)
+}
+
+func confAbsoluteExpiry(t *testing.T, e confEnv) {
+	k := valueKey(t, 1, "abs")
+	now := e.clk.ms.Load()
+
+	// Negative ExpiresAtMS is rejected.
+	_, err := e.s.Set(bg, SetReq{Key: k, Value: []byte("bad"), ExpiresAtMS: -1})
+	wantErr(t, err, statestore.ErrInvalidArg)
+	wantNotFound(t, e.s, k)
+
+	// Positive ExpiresAtMS sets exact expiry and takes precedence over TTL.
+	exp := now + 5_000
+	m := mustSet(t, e.s, SetReq{Key: k, Value: []byte("v1"), TTL: time.Hour, ExpiresAtMS: exp})
+	wantMeta(t, m, m.Version, exp, 2)
+	gotMeta, gotVal := mustGet(t, e.s, k)
+	wantMeta(t, gotMeta, m.Version, exp, 2)
+	if string(gotVal) != "v1" {
+		t.Fatalf("value %q", gotVal)
+	}
+
+	// Still live 1ms before expiry, missing at expiry.
+	e.clk.advance(4_999 * time.Millisecond)
+	mustGet(t, e.s, k)
+	e.clk.advance(time.Millisecond)
+	wantNotFound(t, e.s, k)
+
+	// ExpiresAtMS == 0 falls back to TTL, and both 0 clears expiry.
+	now = e.clk.ms.Load()
+	m2 := mustSet(t, e.s, SetReq{Key: k, Value: []byte("v2"), TTL: 2 * time.Second})
+	wantMeta(t, m2, m2.Version, now+2_000, 2)
+	m3 := mustSet(t, e.s, SetReq{Key: k, Value: []byte("v3")})
+	wantMeta(t, m3, m2.Version+1, 0, 2)
+}
+
+func confDeleteExpectedExpiry(t *testing.T, e confEnv) {
+	k := valueKey(t, 1, "del-exp")
+	now := e.clk.ms.Load()
+
+	// Missing key has effective expiry 0.
+	wantErr(t, e.s.Delete(bg, DeleteReq{Key: k, ExpectedExpiresAtMS: new(now + 1000)}), ErrConflict)
+	if err := e.s.Delete(bg, DeleteReq{Key: k, ExpectedExpiresAtMS: new(int64(0))}); err != nil {
+		t.Fatalf("Delete missing key with ExpectedExpiresAtMS=0: %v", err)
+	}
+
+	m := mustSet(t, e.s, SetReq{Key: k, Value: []byte("v1"), ExpiresAtMS: now + 10_000})
+	// Wrong expiry conflicts without deleting.
+	wantErr(t, e.s.Delete(bg, DeleteReq{Key: k, ExpectedExpiresAtMS: new(now + 9_000)}), ErrConflict)
+	wantErr(t, e.s.Delete(bg, DeleteReq{Key: k, Expected: new(m.Version), ExpectedExpiresAtMS: new(int64(0))}), ErrConflict)
+	mustGet(t, e.s, k)
+
+	// Extend moves expiry without changing version; a conditional Delete using
+	// the pre-Extend expiry conflicts instead of deleting the extended key.
+	e.clk.advance(5_000 * time.Millisecond)
+	if err := e.s.Extend(bg, k, now+25_000); err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	wantErr(t, e.s.Delete(bg, DeleteReq{
+		Key:                 k,
+		Expected:            new(m.Version),
+		ExpectedExpiresAtMS: new(m.ExpiresAtMS),
+	}), ErrConflict)
+	afterExt, _ := mustGet(t, e.s, k)
+	wantMeta(t, afterExt, m.Version, now+25_000, 2)
+
+	// Matching both version and extended expiry deletes cleanly.
+	if err := e.s.Delete(bg, DeleteReq{
+		Key:                 k,
+		Expected:            new(afterExt.Version),
+		ExpectedExpiresAtMS: new(afterExt.ExpiresAtMS),
+	}); err != nil {
+		t.Fatalf("Delete with matching version and expiry: %v", err)
+	}
+	wantNotFound(t, e.s, k)
+
+	// Key with no expiry (ExpiresAtMS == 0).
+	mNoExp := mustSet(t, e.s, SetReq{Key: k, Value: []byte("forever")})
+	wantErr(t, e.s.Delete(bg, DeleteReq{Key: k, ExpectedExpiresAtMS: new(now + 1000)}), ErrConflict)
+	if err := e.s.Delete(bg, DeleteReq{Key: k, Expected: new(mNoExp.Version), ExpectedExpiresAtMS: new(int64(0))}); err != nil {
+		t.Fatalf("Delete no-expiry key with ExpectedExpiresAtMS=0: %v", err)
+	}
+	wantNotFound(t, e.s, k)
 }
 
 func confSetWithoutTTL(t *testing.T, e confEnv) {
@@ -392,18 +561,21 @@ func confExtend(t *testing.T, e confEnv) {
 
 	// a key with no expiry keeps none.
 	mustSet(t, e.s, SetReq{Key: k, Value: []byte("val")})
-	if err := e.s.Extend(bg, k, time.Hour); err != nil {
+	if err := e.s.Extend(bg, k, now+time.Hour.Milliseconds()); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	meta, _ := mustGet(t, e.s, k)
 	wantMeta(t, meta, 1, 0, 3)
 
+	// negative expiresAtMS is rejected.
+	wantErr(t, e.s.Extend(bg, k, -1), statestore.ErrInvalidArg)
+
 	mustSet(t, e.s, SetReq{Key: k, Value: []byte("val"), TTL: 10 * time.Second})
 
 	// an earlier or equal expiry changes nothing.
-	for _, ttl := range []time.Duration{time.Second, 10 * time.Second, 0, -time.Second} {
-		if err := e.s.Extend(bg, k, ttl); err != nil {
-			t.Fatalf("Extend %v: %v", ttl, err)
+	for _, exp := range []int64{now + 1_000, now + 10_000, 0} {
+		if err := e.s.Extend(bg, k, exp); err != nil {
+			t.Fatalf("Extend %d: %v", exp, err)
 		}
 		meta, _ = mustGet(t, e.s, k)
 		wantMeta(t, meta, 2, now+10_000, 3)
@@ -411,7 +583,7 @@ func confExtend(t *testing.T, e confEnv) {
 
 	// a later expiry moves it.  the version and the value stay.
 	e.clk.advance(4 * time.Second)
-	if err := e.s.Extend(bg, k, 10*time.Second); err != nil {
+	if err := e.s.Extend(bg, k, now+14_000); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	meta, val := mustGet(t, e.s, k)
@@ -423,10 +595,10 @@ func confExtend(t *testing.T, e confEnv) {
 	// a write with the version from before the Extend does not conflict.
 	e.clk.advance(7 * time.Second)
 	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("val2"), Expected: new(uint64(2)), TTL: time.Second}), 3, now+12_000, 4)
-	if err := e.s.Extend(bg, k, 2*time.Second); err != nil {
+	if err := e.s.Extend(bg, k, now+13_000); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
-	if err := e.s.Extend(bg, k, 3*time.Second); err != nil {
+	if err := e.s.Extend(bg, k, now+14_000); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	meta, val = mustGet(t, e.s, k)
@@ -436,7 +608,7 @@ func confExtend(t *testing.T, e confEnv) {
 	}
 
 	e.clk.advance(3 * time.Second)
-	wantErr(t, e.s.Extend(bg, k, time.Hour), ErrNotFound)
+	wantErr(t, e.s.Extend(bg, k, e.clk.NowMS()+time.Hour.Milliseconds()), ErrNotFound)
 	wantNotFound(t, e.s, k)
 }
 
@@ -448,14 +620,20 @@ func confValueBytes(t *testing.T, e confEnv) {
 		bytes.Repeat([]byte{0xAB}, 300),
 		bytes.Repeat([]byte("0123456789abcdef"), 4096),
 	}
+	vers := make([]uint64, len(vals))
 	for i, v := range vals {
 		k := valueKey(t, 1, fmt.Sprintf("k%d", i))
-		wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: v}), 1, 0, len(v))
+		m := mustSet(t, e.s, SetReq{Key: k, Value: v})
+		if m.Version < 1 {
+			t.Fatalf("key %d version %d, want >= 1", i, m.Version)
+		}
+		vers[i] = m.Version
+		wantMeta(t, m, vers[i], 0, len(v))
 	}
 	for i, v := range vals {
 		k := valueKey(t, 1, fmt.Sprintf("k%d", i))
 		meta, got := mustGet(t, e.s, k)
-		wantMeta(t, meta, 1, 0, len(v))
+		wantMeta(t, meta, vers[i], 0, len(v))
 		if !bytes.Equal(got, v) {
 			t.Fatalf("value %d has other bytes", i)
 		}
@@ -499,11 +677,15 @@ func confKinds(t *testing.T, e confEnv) {
 	if _, val := mustGet(t, e.s, vk); string(val) != "value" {
 		t.Fatalf("value %q", val)
 	}
-	wantItems(t, mustPeek(t, e.s, lk, 0, 0), []Item{seqItem(1, 1)})
+	lkSeq := mustStat(t, e.s, lk).LastSeq
+	if lkSeq == 0 {
+		t.Fatalf("expected non-zero LastSeq")
+	}
+	wantItems(t, mustPeek(t, e.s, lk, 0, NoMaxSeq), []Item{seqItem(1, lkSeq)})
 	if err := e.s.Delete(bg, DeleteReq{Key: vk}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	wantItems(t, mustPeek(t, e.s, lk, 0, 0), []Item{seqItem(1, 1)})
+	wantItems(t, mustPeek(t, e.s, lk, 0, NoMaxSeq), []Item{seqItem(1, lkSeq)})
 	mustSet(t, e.s, SetReq{Key: vk, Value: []byte("value")})
 	if err := e.s.Clear(bg, lk); err != nil {
 		t.Fatalf("Clear: %v", err)
@@ -519,9 +701,11 @@ func confKinds(t *testing.T, e confEnv) {
 	_, err = e.s.Set(bg, SetReq{Key: lk, Value: []byte("x")})
 	wantErr(t, err, ErrInvalidKey)
 	wantErr(t, e.s.Delete(bg, DeleteReq{Key: lk}), ErrInvalidKey)
-	wantErr(t, e.s.Extend(bg, lk, time.Hour), ErrInvalidKey)
+	wantErr(t, e.s.Extend(bg, lk, e.clk.NowMS()+time.Hour.Milliseconds()), ErrInvalidKey)
 
 	_, err = e.s.Push(bg, PushReq{Key: vk, Item: testItem(1)})
+	wantErr(t, err, ErrInvalidKey)
+	_, err = e.s.Peek(bg, vk, 0, NoMaxSeq)
 	wantErr(t, err, ErrInvalidKey)
 	_, err = e.s.Peek(bg, vk, 0, 0)
 	wantErr(t, err, ErrInvalidKey)
@@ -553,7 +737,7 @@ func confListOrder(t *testing.T, e confEnv) {
 	k := listKey(t, 1, "l")
 
 	// a missing list has no items and the zero stat.
-	if items := mustPeek(t, e.s, k, 0, 0); len(items) != 0 {
+	if items := mustPeek(t, e.s, k, 0, NoMaxSeq); len(items) != 0 {
 		t.Fatalf("a missing list has %d items", len(items))
 	}
 	if st := mustStat(t, e.s, k); st != (ListStat{}) {
@@ -569,10 +753,10 @@ func confListOrder(t *testing.T, e confEnv) {
 		want = append(want, seqItem(i, uint64(i+1)))
 		size += uint64(len(testItem(i).Value))
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), want)
-	wantItems(t, mustPeek(t, e.s, k, 2, 0), want[:2])
-	wantItems(t, mustPeek(t, e.s, k, -1, 0), want)
-	wantItems(t, mustPeek(t, e.s, k, 20, 0), want)
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), want)
+	wantItems(t, mustPeek(t, e.s, k, 2, NoMaxSeq), want[:2])
+	wantItems(t, mustPeek(t, e.s, k, -1, NoMaxSeq), want)
+	wantItems(t, mustPeek(t, e.s, k, 20, NoMaxSeq), want)
 
 	want2 := ListStat{
 		Count:   12,
@@ -599,17 +783,22 @@ func confListValueBytes(t *testing.T, e confEnv) {
 			t.Fatalf("Push %s returned false", it.ID)
 		}
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), items)
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), items)
 
 	// the store keeps its own copy of the bytes, and so does the caller of
 	// Peek.
+	ownKey := listKey(t, 1, "own")
 	buf := []byte("first")
-	mustPush(t, e.s, PushReq{Key: listKey(t, 1, "own"), Item: Item{ID: "a", Value: buf}})
+	mustPush(t, e.s, PushReq{Key: ownKey, Item: Item{ID: "a", Value: buf}})
+	ownSeq := mustStat(t, e.s, ownKey).LastSeq
+	if ownSeq <= 6 {
+		t.Fatalf("expected ownSeq > 6, got %d", ownSeq)
+	}
 	copy(buf, "XXXXX")
-	got := mustPeek(t, e.s, listKey(t, 1, "own"), 0, 0)
-	wantItems(t, got, []Item{{ID: "a", Seq: 1, Value: []byte("first")}})
+	got := mustPeek(t, e.s, ownKey, 0, NoMaxSeq)
+	wantItems(t, got, []Item{{ID: "a", Seq: ownSeq, Value: []byte("first")}})
 	copy(got[0].Value, "YYYYY")
-	wantItems(t, mustPeek(t, e.s, listKey(t, 1, "own"), 0, 0), []Item{{ID: "a", Seq: 1, Value: []byte("first")}})
+	wantItems(t, mustPeek(t, e.s, ownKey, 0, NoMaxSeq), []Item{{ID: "a", Seq: ownSeq, Value: []byte("first")}})
 }
 
 func confListDuplicate(t *testing.T, e confEnv) {
@@ -627,17 +816,21 @@ func confListDuplicate(t *testing.T, e confEnv) {
 	if mustPush(t, e.s, PushReq{Key: k, Item: a}) || mustPush(t, e.s, PushReq{Key: k, Item: dup, TTL: 2 * time.Hour}) {
 		t.Fatalf("a duplicate push returned true")
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(1, 1), seqItem(2, 2)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(1, 1), seqItem(2, 2)})
 	if st := mustStat(t, e.s, k); st.ExpiresAtMS != now+3_600_000 || st.LastSeq != 2 {
 		t.Fatalf("a duplicate push changed the stat to %+v", st)
 	}
 
-	// after a remove, the same ID goes to the end with a new arrival number.
+	// after a remove, the same ID goes to the end with a strictly higher arrival number.
 	mustRemove(t, e.s, RemoveReq{Key: k, IDs: []string{a.ID}})
 	if !mustPush(t, e.s, PushReq{Key: k, Item: a}) {
 		t.Fatalf("Push after Remove returned false")
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(2, 2), seqItem(1, 3)})
+	seqAfter := mustStat(t, e.s, k).LastSeq
+	if seqAfter <= 2 {
+		t.Fatalf("arrival number after Remove+Push %d did not increase past 2", seqAfter)
+	}
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(2, 2), seqItem(1, seqAfter)})
 }
 
 func confListOverwrite(t *testing.T, e confEnv) {
@@ -656,7 +849,7 @@ func confListOverwrite(t *testing.T, e confEnv) {
 	if !mustPush(t, e.s, PushReq{Key: k, Item: updated, Overwrite: true, MaxItems: 1, TTL: time.Hour}) {
 		t.Fatalf("an overwrite past MaxItems returned false")
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{updated, seqItem(2, 2)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{updated, seqItem(2, 2)})
 	want := ListStat{
 		Count:       2,
 		Bytes:       uint64(len(updated.Value) + len(b.Value)),
@@ -682,7 +875,7 @@ func confListOverwrite(t *testing.T, e confEnv) {
 	mustPush(t, e.s, PushReq{Key: k, Item: smaller, Overwrite: true, MaxBytes: maxBytes})
 	biggerB := Item{ID: b.ID, Seq: 2, Value: []byte(`{"n":2,"extra":"fits"}`)}
 	mustPush(t, e.s, PushReq{Key: k, Item: biggerB, Overwrite: true, MaxBytes: maxBytes})
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{smaller, biggerB})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{smaller, biggerB})
 	want = ListStat{
 		Count:   2,
 		Bytes:   uint64(len(smaller.Value) + len(biggerB.Value)),
@@ -705,7 +898,7 @@ func confListMaxItems(t *testing.T, e confEnv) {
 	if mustPush(t, e.s, PushReq{Key: k, Item: testItem(0), MaxItems: 3}) {
 		t.Fatalf("a duplicate push returned true")
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(0, 1), seqItem(1, 2), seqItem(2, 3)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(0, 1), seqItem(1, 2), seqItem(2, 3)})
 
 	// a push with no limit is not bound by the limit of an earlier push.
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(3)})
@@ -713,9 +906,13 @@ func confListMaxItems(t *testing.T, e confEnv) {
 	// a remove makes room.  the refused push did not use an arrival number.
 	mustRemove(t, e.s, RemoveReq{Key: k, IDs: []string{testItem(0).ID, testItem(1).ID}})
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(100), MaxItems: 3})
+	seq100 := mustStat(t, e.s, k).LastSeq
+	if seq100 <= 4 {
+		t.Fatalf("expected seq100 > 4, got %d", seq100)
+	}
 	_, err = e.s.Push(bg, PushReq{Key: k, Item: testItem(101), MaxItems: 3})
 	wantErr(t, err, ErrFull)
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(2, 3), seqItem(3, 4), seqItem(100, 5)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(2, 3), seqItem(3, 4), seqItem(100, seq100)})
 }
 
 func confListMaxBytes(t *testing.T, e confEnv) {
@@ -758,11 +955,15 @@ func confListPeekMaxSeq(t *testing.T, e confEnv) {
 		mustPush(t, e.s, PushReq{Key: k, Item: testItem(i)})
 	}
 	all := []Item{seqItem(0, 1), seqItem(1, 2), seqItem(2, 3), seqItem(3, 4), seqItem(4, 5)}
+	if items := mustPeek(t, e.s, k, 0, 0); len(items) != 0 {
+		t.Fatalf("Peek(maxSeq=0) returned %d items, want 0", len(items))
+	}
 	wantItems(t, mustPeek(t, e.s, k, 0, 3), all[:3])
 	wantItems(t, mustPeek(t, e.s, k, 2, 3), all[:2])
 	wantItems(t, mustPeek(t, e.s, k, 4, 3), all[:3])
 	wantItems(t, mustPeek(t, e.s, k, 0, 5), all)
 	wantItems(t, mustPeek(t, e.s, k, 0, 99), all)
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), all)
 
 	// items that arrive after the bound was taken are not returned, and
 	// an overwrite keeps the arrival number.
@@ -773,7 +974,10 @@ func confListPeekMaxSeq(t *testing.T, e confEnv) {
 	wantItems(t, mustPeek(t, e.s, k, 0, 5), []Item{all[0], upd, all[3], all[4]})
 	wantItems(t, mustPeek(t, e.s, k, 0, 3), []Item{all[0], upd})
 	wantItems(t, mustPeek(t, e.s, k, 0, 2), []Item{all[0]})
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{all[0], upd, all[3], all[4], seqItem(5, 6)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{all[0], upd, all[3], all[4], seqItem(5, 6)})
+	if items := mustPeek(t, e.s, k, 0, 0); len(items) != 0 {
+		t.Fatalf("Peek(maxSeq=0) returned %d items, want 0", len(items))
+	}
 }
 
 func confListRemove(t *testing.T, e confEnv) {
@@ -788,7 +992,7 @@ func confListRemove(t *testing.T, e confEnv) {
 	}
 	// unknown ids and an id that is given twice are ignored.
 	mustRemove(t, e.s, RemoveReq{Key: k, IDs: []string{testItem(1).ID, "unknown", testItem(3).ID, testItem(1).ID}})
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(0, 1), seqItem(2, 3), seqItem(4, 5)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(0, 1), seqItem(2, 3), seqItem(4, 5)})
 	want := ListStat{
 		Count:   3,
 		Bytes:   uint64(len(testItem(0).Value) + len(testItem(2).Value) + len(testItem(4).Value)),
@@ -807,7 +1011,11 @@ func confListRemove(t *testing.T, e confEnv) {
 	// the last arrival number does not go down when the last item goes.
 	mustRemove(t, e.s, RemoveReq{Key: k, IDs: []string{testItem(4).ID}})
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(9)})
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(0, 1), seqItem(2, 3), seqItem(9, 6)})
+	seq9 := mustStat(t, e.s, k).LastSeq
+	if seq9 <= 5 {
+		t.Fatalf("expected seq9 > 5, got %d", seq9)
+	}
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(0, 1), seqItem(2, 3), seqItem(9, seq9)})
 }
 
 func confListRemoveExpiry(t *testing.T, e confEnv) {
@@ -836,7 +1044,7 @@ func confListRemoveExpiry(t *testing.T, e confEnv) {
 		t.Fatalf("stat %+v", st)
 	}
 	e.clk.advance(3 * time.Hour)
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(2, 3), seqItem(3, 4)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(2, 3), seqItem(3, 4)})
 }
 
 func confListEmptyIsDeleted(t *testing.T, e confEnv) {
@@ -850,20 +1058,24 @@ func confListEmptyIsDeleted(t *testing.T, e confEnv) {
 	if st := mustStat(t, e.s, k); st != (ListStat{}) {
 		t.Fatalf("stat of an emptied list %+v", st)
 	}
-	if items := mustPeek(t, e.s, k, 0, 0); len(items) != 0 {
+	if items := mustPeek(t, e.s, k, 0, NoMaxSeq); len(items) != 0 {
 		t.Fatalf("an emptied list has %d items", len(items))
 	}
 
-	// a new list starts its arrival numbers at 1.
+	// a recreated list never repeats an earlier arrival number.
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(3)})
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(3, 1)})
+	st3 := mustStat(t, e.s, k)
+	if st3.LastSeq <= 2 {
+		t.Fatalf("arrival number after empty %d did not increase past 2", st3.LastSeq)
+	}
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(3, st3.LastSeq)})
 	want := ListStat{
 		Count:   1,
 		Bytes:   uint64(len(testItem(3).Value)),
-		LastSeq: 1,
+		LastSeq: st3.LastSeq,
 	}
-	if st := mustStat(t, e.s, k); st != want {
-		t.Fatalf("stat %+v, want %+v", st, want)
+	if st3 != want {
+		t.Fatalf("stat %+v, want %+v", st3, want)
 	}
 
 	// one remove of every item deletes the list too.
@@ -881,21 +1093,27 @@ func confListClear(t *testing.T, e confEnv) {
 	}
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(1)})
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(2)})
+	oldLastSeq := mustStat(t, e.s, k).LastSeq
 	if err := e.s.Clear(bg, k); err != nil {
 		t.Fatalf("Clear: %v", err)
 	}
-	if items := mustPeek(t, e.s, k, 0, 0); len(items) != 0 {
+	if items := mustPeek(t, e.s, k, 0, NoMaxSeq); len(items) != 0 {
 		t.Fatalf("a cleared list has %d items", len(items))
 	}
 	if st := mustStat(t, e.s, k); st != (ListStat{}) {
 		t.Fatalf("stat of a cleared list %+v", st)
 	}
 
-	// the item that was cleared is not a duplicate in the new list.
+	// the item that was cleared is not a duplicate in the new list, and its
+	// arrival number is strictly higher than before the clear.
 	if !mustPush(t, e.s, PushReq{Key: k, Item: testItem(2)}) {
 		t.Fatalf("Push after Clear returned false")
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(2, 1)})
+	newSeq := mustStat(t, e.s, k).LastSeq
+	if newSeq <= oldLastSeq {
+		t.Fatalf("arrival number after Clear %d did not increase past %d", newSeq, oldLastSeq)
+	}
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(2, newSeq)})
 }
 
 func confListExpiry(t *testing.T, e confEnv) {
@@ -903,13 +1121,14 @@ func confListExpiry(t *testing.T, e confEnv) {
 	now := e.clk.ms.Load()
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(1), TTL: time.Second})
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(2), TTL: time.Second})
-	if st := mustStat(t, e.s, k); st.ExpiresAtMS != now+1000 || st.Count != 2 {
-		t.Fatalf("stat %+v", st)
+	stBefore := mustStat(t, e.s, k)
+	if stBefore.ExpiresAtMS != now+1000 || stBefore.Count != 2 {
+		t.Fatalf("stat %+v", stBefore)
 	}
 
 	// an expired list reads as missing, and its items do not count.
 	e.clk.advance(time.Second)
-	if items := mustPeek(t, e.s, k, 0, 0); len(items) != 0 {
+	if items := mustPeek(t, e.s, k, 0, NoMaxSeq); len(items) != 0 {
 		t.Fatalf("an expired list has %d items", len(items))
 	}
 	if st := mustStat(t, e.s, k); st != (ListStat{}) {
@@ -920,22 +1139,82 @@ func confListExpiry(t *testing.T, e confEnv) {
 		t.Fatalf("Clear of an expired list: %v", err)
 	}
 
-	// a push to an expired list starts a new list.
+	// a push to an expired list starts a new list without resurrecting old
+	// items and with a strictly higher arrival number.
 	if !mustPush(t, e.s, PushReq{Key: k, Item: testItem(2), MaxItems: 1, TTL: time.Second}) {
 		t.Fatalf("Push to an expired list returned false")
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(2, 1)})
+	stAfter := mustStat(t, e.s, k)
+	if stAfter.LastSeq <= stBefore.LastSeq {
+		t.Fatalf("arrival number after expiry %d did not increase past %d", stAfter.LastSeq, stBefore.LastSeq)
+	}
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(2, stAfter.LastSeq)})
 
 	// a push without a TTL removes the expiry.
 	mustPush(t, e.s, PushReq{Key: k, Item: testItem(3)})
 	e.clk.advance(time.Hour)
+	stFinal := mustStat(t, e.s, k)
+	if stFinal.LastSeq <= stAfter.LastSeq {
+		t.Fatalf("arrival number %d did not increase past %d", stFinal.LastSeq, stAfter.LastSeq)
+	}
 	want := ListStat{
 		Count:   2,
 		Bytes:   uint64(len(testItem(2).Value) + len(testItem(3).Value)),
-		LastSeq: 2,
+		LastSeq: stFinal.LastSeq,
 	}
-	if st := mustStat(t, e.s, k); st != want {
-		t.Fatalf("stat %+v, want %+v", st, want)
+	if stFinal != want {
+		t.Fatalf("stat %+v, want %+v", stFinal, want)
+	}
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(2, stAfter.LastSeq), seqItem(3, stFinal.LastSeq)})
+}
+
+func confListAbsoluteExpiry(t *testing.T, e confEnv) {
+	k := listKey(t, 1, "abs")
+	now := e.clk.ms.Load()
+
+	// negative ExpiresAtMS is rejected on Push and Remove.
+	_, err := e.s.Push(bg, PushReq{Key: k, Item: testItem(1), ExpiresAtMS: -1})
+	wantErr(t, err, statestore.ErrInvalidArg)
+	wantErr(t, e.s.Remove(bg, RemoveReq{Key: k, IDs: []string{testItem(1).ID}, ExpiresAtMS: -1}), statestore.ErrInvalidArg)
+	wantErr(t, e.s.Remove(bg, RemoveReq{Key: k, ExpiresAtMS: -1}), statestore.ErrInvalidArg)
+
+	// positive ExpiresAtMS takes precedence over TTL on Push.
+	absPush := now + 5000
+	mustPush(t, e.s, PushReq{Key: k, Item: testItem(1), TTL: time.Hour, ExpiresAtMS: absPush})
+	if st := mustStat(t, e.s, k); st.ExpiresAtMS != absPush {
+		t.Fatalf("Push ExpiresAtMS = %d, want %d", st.ExpiresAtMS, absPush)
+	}
+	// duplicate Push does not change expiry.
+	if mustPush(t, e.s, PushReq{Key: k, Item: testItem(1), ExpiresAtMS: now + 9000}) {
+		t.Fatalf("duplicate Push returned true")
+	}
+	if st := mustStat(t, e.s, k); st.ExpiresAtMS != absPush {
+		t.Fatalf("duplicate Push changed ExpiresAtMS to %d, want %d", st.ExpiresAtMS, absPush)
+	}
+
+	mustPush(t, e.s, PushReq{Key: k, Item: testItem(2), ExpiresAtMS: absPush})
+
+	// Remove of unknown ID does not change expiry.
+	mustRemove(t, e.s, RemoveReq{Key: k, IDs: []string{"unknown"}, ExpiresAtMS: now + 9000})
+	if st := mustStat(t, e.s, k); st.ExpiresAtMS != absPush {
+		t.Fatalf("no-op Remove changed ExpiresAtMS to %d, want %d", st.ExpiresAtMS, absPush)
+	}
+
+	// positive ExpiresAtMS takes precedence over TTL on Remove.
+	absRem := now + 8000
+	mustRemove(t, e.s, RemoveReq{Key: k, IDs: []string{testItem(1).ID}, TTL: time.Hour, ExpiresAtMS: absRem})
+	if st := mustStat(t, e.s, k); st.ExpiresAtMS != absRem || st.Count != 1 {
+		t.Fatalf("Remove ExpiresAtMS stat = %+v, want exp=%d count=1", st, absRem)
+	}
+
+	// expires right at absRem.
+	e.clk.advance(7999 * time.Millisecond)
+	if st := mustStat(t, e.s, k); st.Count != 1 {
+		t.Fatalf("expired early: %+v", st)
+	}
+	e.clk.advance(time.Millisecond)
+	if st := mustStat(t, e.s, k); st != (ListStat{}) {
+		t.Fatalf("did not expire at absRem: %+v", st)
 	}
 }
 
@@ -947,7 +1226,7 @@ func confListItemIDs(t *testing.T, e confEnv) {
 		wantErr(t, err, ErrInvalidKey)
 		wantErr(t, e.s.Remove(bg, RemoveReq{Key: k, IDs: []string{testItem(1).ID, id}}), ErrInvalidKey)
 	}
-	wantItems(t, mustPeek(t, e.s, k, 0, 0), []Item{seqItem(1, 1)})
+	wantItems(t, mustPeek(t, e.s, k, 0, NoMaxSeq), []Item{seqItem(1, 1)})
 }
 
 func confListTooLarge(t *testing.T, e confEnv) {
@@ -957,31 +1236,27 @@ func confListTooLarge(t *testing.T, e confEnv) {
 	_, err := e.s.Push(bg, PushReq{Key: k, Item: Item{ID: "huge", Value: make([]byte, MaxValueBytes+1)}})
 	wantErr(t, err, ErrTooLarge)
 
-	// four values of a quarter of the cap fit as values, but the list
-	// with its directory does not.  the caller's limits do not change that.
-	quarter := make([]byte, MaxValueBytes/4)
-	for i := range 3 {
-		mustPush(t, e.s, PushReq{Key: k, Item: Item{ID: fmt.Sprintf("q%d", i), Value: quarter}})
+	// an item of exactly MaxValueBytes fits, and a list has no whole-list cap
+	// beyond the caller's MaxItems/MaxBytes.
+	full := make([]byte, MaxValueBytes)
+	full[MaxValueBytes-1] = 0x5A
+	if !mustPush(t, e.s, PushReq{Key: k, Item: Item{ID: "max1", Value: full}}) {
+		t.Fatalf("Push of MaxValueBytes item returned false")
 	}
-	_, err = e.s.Push(bg, PushReq{Key: k, Item: Item{ID: "q3", Value: quarter}})
-	wantErr(t, err, ErrTooLarge)
-	_, err = e.s.Push(bg, PushReq{Key: k, Item: Item{ID: "q3", Value: quarter}, MaxBytes: 1 << 40, MaxItems: 100})
-	wantErr(t, err, ErrTooLarge)
-	_, err = e.s.Push(bg, PushReq{Key: k, Item: Item{ID: "q0", Value: make([]byte, MaxValueBytes/2)}, Overwrite: true})
+	half := make([]byte, MaxValueBytes/2)
+	if !mustPush(t, e.s, PushReq{Key: k, Item: Item{ID: "half", Value: half}}) {
+		t.Fatalf("second item past whole-list MaxValueBytes returned false")
+	}
+	// an overwrite above MaxValueBytes is refused.
+	_, err = e.s.Push(bg, PushReq{Key: k, Item: Item{ID: "half", Value: make([]byte, MaxValueBytes+1)}, Overwrite: true})
 	wantErr(t, err, ErrTooLarge)
 
 	want := ListStat{
-		Count:   3,
-		Bytes:   uint64(3 * len(quarter)),
-		LastSeq: 3,
+		Count:   2,
+		Bytes:   uint64(len(full) + len(half)),
+		LastSeq: 2,
 	}
 	if st := mustStat(t, e.s, k); st != want {
 		t.Fatalf("stat %+v, want %+v", st, want)
 	}
-
-	// a value that fills the list to exactly the cap fits.
-	room := MaxValueBytes - (listHeadLen + 4*listEntryLen(2) + 3*len(quarter))
-	mustPush(t, e.s, PushReq{Key: k, Item: Item{ID: "q3", Value: make([]byte, room)}})
-	_, err = e.s.Push(bg, PushReq{Key: k, Item: Item{ID: "q4"}})
-	wantErr(t, err, ErrTooLarge)
 }

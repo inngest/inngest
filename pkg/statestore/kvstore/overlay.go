@@ -1,6 +1,7 @@
 package kvstore
 
 import (
+	"context"
 	"fmt"
 	"math/bits"
 	"sync"
@@ -22,21 +23,25 @@ const (
 // rec is one mutation that is staged in the WAL and not yet dropped from
 // the overlay.
 type rec struct {
-	lsn  uint64
-	op   Op
-	key  Key
-	meta Meta
-	// val is the value of an OpPut.  it is a slice of buf.
+	lsn       uint64
+	op        Op
+	key       Key
+	meta      Meta
+	itemSeq   uint64
+	itemIDLen uint8
+	itemID    [MaxPartLen]byte
+	// val is the value of an OpPut or OpPutListItem.  it is a slice of buf
+	// (either this rec's buf, or for a staged multi-mutation record, the last
+	// rec's buf, which is always released after earlier recs in the same LSN).
 	val []byte
-	// payload is the encoded mutation that the primary gives to Log.Stage.
-	// it is a slice of buf for an OpPut and a slice of head for other ops.
-	// it does not change until the rec is free, because the log can read it
-	// until Finish returns.
+	// payload is the encoded WAL record that the primary gives to Log.Stage.
+	// it is a slice of buf or head and does not change until the rec is free,
+	// because the log can read it until Finish returns.
 	payload []byte
 	head    [maxMutationHead]byte
 	buf     *obuf
 	// headLen and valLen are the payload bytes before the value and of the
-	// value.
+	// value for the single-mutation newRec path.
 	headLen int
 	valLen  int
 	// cost is what the rec took from the budget.
@@ -92,6 +97,24 @@ func getBuf(class int) *obuf {
 func putBuf(b *obuf) {
 	b.b = b.b[:0]
 	bufPools[b.class].Put(b)
+}
+
+func mutationWireLen(m *Mutation) int {
+	n := 2 + 32 + 1 + int(min(m.Key.NSLen, MaxPartLen)) + 1 + int(min(m.Key.NameLen, MaxPartLen))
+	switch m.Op {
+	case OpDelete, OpDeleteListItems:
+		return n
+	case OpSetMeta:
+		return n + metaWireLen
+	case OpPut:
+		return n + metaWireLen + len(m.Value)
+	case OpPutListItem:
+		return n + 8 + 1 + int(min(m.ItemIDLen, MaxPartLen)) + 4 + len(m.Value)
+	case OpDeleteListItem:
+		return n + 8 + 1 + int(min(m.ItemIDLen, MaxPartLen))
+	default:
+		return n
+	}
 }
 
 // newRec takes the budget for one record of the primary and returns the
@@ -160,6 +183,105 @@ func (t *Table) stageLocked(st *stripe, r *rec) (Staged, error) {
 	return s, nil
 }
 
+// stageBatchLocked encodes all mutations of muts (which must share the same
+// key guarded by st) into one atomic WAL record, stages it, and links all
+// resulting overlay records under st.  it returns the final rec (which owns
+// the payload buffer and holds the caller's reference) and the Staged handle.
+func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, error) {
+	payloadLen := 0
+	for i := range muts {
+		payloadLen += mutationWireLen(&muts[i])
+	}
+	if payloadLen > 1<<maxBufShift {
+		return nil, Staged{}, ErrTooLarge
+	}
+	class := bufClass(payloadLen)
+	bufCost := int64(bufCap(class))
+	totalCost := int64(len(muts))*recCost + bufCost
+	if t.used.Add(totalCost) > t.budget {
+		t.used.Add(-totalCost)
+		return nil, Staged{}, ErrOverlayFull
+	}
+
+	b := getBuf(class)
+	p := b.b[:0]
+	var first, prev *rec
+	for i := range muts {
+		m := &muts[i]
+		r := recPool.Get().(*rec)
+		r.op = m.Op
+		r.key = m.Key
+		r.meta = m.Meta
+		r.itemSeq = m.ItemSeq
+		r.itemIDLen = m.ItemIDLen
+		r.itemID = m.ItemID
+		r.cost = recCost
+		r.refs = 1
+		p = AppendMutation(p, *m)
+		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
+			r.val = p[len(p)-len(m.Value) : len(p) : len(p)]
+		}
+		if first == nil {
+			first = r
+		} else {
+			prev.next = r
+		}
+		prev = r
+	}
+	last := prev
+	last.buf = b
+	last.payload = p
+	last.cost += bufCost
+	// one reference is for the overlay and one for the caller, which releases
+	// it after Log.Finish.
+	last.refs = 2
+
+	t.qmu.Lock()
+	s, err := t.log.Stage(last.payload)
+	if err != nil {
+		t.qmu.Unlock()
+		for r := first; r != nil; {
+			next := r.next
+			if r == last {
+				r.refs = 1
+			}
+			t.release(r)
+			r = next
+		}
+		return nil, Staged{}, err
+	}
+	for r := first; r != nil; r = r.next {
+		r.lsn = s.LSN
+	}
+	t.enqueueLocked(first, last)
+	t.qmu.Unlock()
+
+	// stop at last before reading last.next because enqueueLocked can link
+	// later records onto it once qmu is unlocked.
+	for r := first; ; {
+		r.older = st.recs[r.key]
+		st.recs[r.key] = r
+		if r == last {
+			break
+		}
+		r = r.next
+	}
+	return last, s, nil
+}
+
+// stageBatchAndWait stages muts as one atomic WAL record, unlocks st, and
+// waits for the commit.  the caller has the stripe lock.
+func (t *Table) stageBatchAndWait(ctx context.Context, st *stripe, muts []Mutation) error {
+	last, s, err := t.stageBatchLocked(st, muts)
+	st.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	err = t.log.Finish(ctx, s)
+	t.release(last)
+	return err
+}
+
 // enqueueLocked puts the linked records first to last at the end of the
 // queue.  the caller has qmu.
 func (t *Table) enqueueLocked(first, last *rec) {
@@ -169,7 +291,7 @@ func (t *Table) enqueueLocked(first, last *rec) {
 		t.tail.next = first
 	}
 	t.tail = last
-	t.lastLSN = last.lsn
+	t.SetLastLSN(last.lsn)
 }
 
 // release drops one reference to r.  the last one gives the budget, the
@@ -186,26 +308,59 @@ func (t *Table) release(r *rec) {
 	recPool.Put(r)
 }
 
-// unlink removes r from the records of its key.  after it, no read and no
-// write can reach r.
-func (t *Table) unlink(r *rec) {
-	st := t.stripeOf(&r.key)
+// unlinkRun removes a consecutive run of records sharing the same key from
+// st.recs under one stripe lock so readers never see a partial WAL record.
+func (t *Table) unlinkRun(first, last *rec) {
+	st := t.stripeOf(&first.key)
 	st.mu.Lock()
-	p := st.recs[r.key]
-	switch {
-	case p == r && r.older == nil:
-		delete(st.recs, r.key)
-	case p == r:
-		st.recs[r.key] = r.older
-	default:
-		for p != nil && p.older != r {
-			p = p.older
+	for r := first; ; {
+		p := st.recs[r.key]
+		switch {
+		case p == r && r.older == nil:
+			delete(st.recs, r.key)
+		case p == r:
+			st.recs[r.key] = r.older
+		default:
+			for p != nil && p.older != r {
+				p = p.older
+			}
+			if p != nil {
+				p.older = r.older
+			}
 		}
-		if p != nil {
-			p.older = r.older
+		if r == last {
+			break
 		}
+		r = r.next
 	}
 	st.mu.Unlock()
+}
+
+// unlinkAndReleaseRange unlinks and releases records from first through last
+// inclusive in queue order.  within each key run, all records are unlinked
+// atomically before any is released so shared payload buffers stay valid.
+func (t *Table) unlinkAndReleaseRange(first, last *rec) {
+	for r := first; ; {
+		runFirst := r
+		runLast := r
+		for runLast != last && runLast.next != nil && runLast.next.key == runFirst.key {
+			runLast = runLast.next
+		}
+		next, done := runLast.next, runLast == last
+		t.unlinkRun(runFirst, runLast)
+		for p := runFirst; ; {
+			pNext, pDone := p.next, p == runLast
+			t.release(p)
+			if pDone {
+				break
+			}
+			p = pNext
+		}
+		if done {
+			break
+		}
+		r = next
+	}
 }
 
 // AddReplicated decodes one WAL payload and puts its mutations in the
@@ -225,7 +380,7 @@ func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
 	defer clear(muts)
 
 	t.qmu.Lock()
-	last := t.lastLSN
+	last := t.lastLSN.Load()
 	t.qmu.Unlock()
 	if lsn <= last {
 		return fmt.Errorf("statestore/kvstore: replicated LSN %d at or below the last LSN %d", lsn, last)
@@ -242,21 +397,18 @@ func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
 		r.op = m.Op
 		r.key = m.Key
 		r.meta = m.Meta
+		r.itemSeq = m.ItemSeq
+		r.itemIDLen = m.ItemIDLen
+		r.itemID = m.ItemID
 		r.cost = recCost
 		r.refs = 1
-		if m.Op == OpPut && len(m.Value) > 0 {
+		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
 			class := bufClass(len(m.Value))
 			r.buf = getBuf(class)
 			r.val = append(r.buf.b[:0], m.Value...)
 			r.cost += int64(bufCap(class))
 		}
 		t.used.Add(r.cost)
-
-		st := t.stripeOf(&r.key)
-		st.mu.Lock()
-		r.older = st.recs[r.key]
-		st.recs[r.key] = r
-		st.mu.Unlock()
 
 		if first == nil {
 			first = r
@@ -266,26 +418,58 @@ func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
 		prev = r
 	}
 
+	// link consecutive mutations for the same key under one stripe lock.
+	for r := first; r != nil; {
+		runFirst := r
+		runLast := r
+		for runLast.next != nil && runLast.next.key == runFirst.key {
+			runLast = runLast.next
+		}
+		st := t.stripeOf(&runFirst.key)
+		st.mu.Lock()
+		for p := runFirst; ; p = p.next {
+			p.older = st.recs[p.key]
+			st.recs[p.key] = p
+			if p == runLast {
+				break
+			}
+		}
+		st.mu.Unlock()
+		r = runLast.next
+	}
+
 	t.qmu.Lock()
 	t.enqueueLocked(first, prev)
 	t.qmu.Unlock()
 	return nil
 }
 
-// Commit applies every overlay record with an LSN up to lsn to the engine
-// and drops it from the overlay.  a record stays readable in the overlay
-// until the engine has it.  one goroutine can call Commit while reads and
-// writes run.  after an engine error the records stay in the overlay and
-// the next Commit applies them again.
-func (t *Table) Commit(lsn uint64) error {
-	t.cmu.Lock()
-	defer t.cmu.Unlock()
-
+// AdvanceCommit monotonically raises the table's in-memory commit point to at
+// least lsn without performing any engine or disk I/O.  readers immediately
+// see committed overlay entries up to lsn without waiting on the log.
+func (t *Table) AdvanceCommit(lsn uint64) {
 	for {
 		c := t.committed.Load()
 		if lsn <= c || t.committed.CompareAndSwap(c, lsn) {
-			break
+			return
 		}
+	}
+}
+
+// Apply drains committed overlay records with an LSN up to min(lsn, committed)
+// into the engine in bounded batches and drops them from the overlay.  records
+// stay readable in the overlay until the engine has them.  if the engine's
+// applied LSN still trails target after draining overlay records (for example,
+// trailing non-KV WAL records), Apply advances the engine marker to target so
+// WAL reclamation does not lag.  after an engine error unapplied records stay
+// in the overlay and a later Apply retries them.
+func (t *Table) Apply(lsn uint64) error {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	target := min(lsn, t.committed.Load())
+	if target == 0 {
+		return nil
 	}
 
 	for {
@@ -295,15 +479,18 @@ func (t *Table) Commit(lsn uint64) error {
 		size := 0
 		var last *rec
 		t.qmu.Lock()
-		for r := t.head; r != nil && r.lsn <= lsn; r = r.next {
+		for r := t.head; r != nil && r.lsn <= target; r = r.next {
 			if last != nil && r.lsn != last.lsn && size+len(r.val) > t.batchBytes {
 				break
 			}
 			t.batch = append(t.batch, Mutation{
-				Op:    r.op,
-				Key:   r.key,
-				Meta:  r.meta,
-				Value: r.val,
+				Op:        r.op,
+				Key:       r.key,
+				Meta:      r.meta,
+				ItemSeq:   r.itemSeq,
+				ItemIDLen: r.itemIDLen,
+				ItemID:    r.itemID,
+				Value:     r.val,
 			})
 			size += len(r.val)
 			last = r
@@ -311,7 +498,7 @@ func (t *Table) Commit(lsn uint64) error {
 		first := t.head
 		t.qmu.Unlock()
 		if last == nil {
-			return nil
+			break
 		}
 
 		err := t.eng.Apply(t.batch, last.lsn)
@@ -327,20 +514,32 @@ func (t *Table) Commit(lsn uint64) error {
 		}
 		t.qmu.Unlock()
 
-		for r := first; ; {
-			next, done := r.next, r == last
-			t.unlink(r)
-			t.release(r)
-			if done {
-				break
-			}
-			r = next
-		}
+		t.unlinkAndReleaseRange(first, last)
 	}
+
+	if t.eng.AppliedLSN() < target {
+		if err := t.eng.Apply(nil, target); err != nil {
+			return err
+		}
+		t.SetLastLSN(target)
+	}
+	return nil
 }
 
-// Truncate drops every overlay record with an LSN above lsn.  a write that
-// waits in Log.Finish for such a record gets its answer from the log.
+// Commit raises the commit point to at least lsn and applies every overlay
+// record with an LSN up to lsn to the engine, dropping applied records from
+// the overlay.  a record stays readable in the overlay until the engine has
+// it.  one goroutine can call Commit while reads and writes run.  after an
+// engine error the records stay in the overlay and the next Commit applies
+// them again.
+func (t *Table) Commit(lsn uint64) error {
+	t.AdvanceCommit(lsn)
+	return t.Apply(lsn)
+}
+
+// Truncate drops every overlay record with an LSN above lsn and lowers both
+// lastLSN and the in-memory commit point to at most lsn.  a write that waits
+// in Log.Finish for a dropped record gets its answer from the log.
 func (t *Table) Truncate(lsn uint64) {
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
@@ -352,21 +551,29 @@ func (t *Table) Truncate(lsn uint64) {
 		keep = r
 		r = r.next
 	}
+	dropFirst := r
+	dropLast := t.tail
 	if keep == nil {
 		t.head = nil
 	} else {
 		keep.next = nil
 	}
 	t.tail = keep
-	if t.lastLSN > lsn {
-		t.lastLSN = lsn
+	for {
+		cur := t.lastLSN.Load()
+		if cur <= lsn || t.lastLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	for {
+		c := t.committed.Load()
+		if c <= lsn || t.committed.CompareAndSwap(c, lsn) {
+			break
+		}
 	}
 	t.qmu.Unlock()
 
-	for r != nil {
-		next := r.next
-		t.unlink(r)
-		t.release(r)
-		r = next
+	if dropFirst != nil {
+		t.unlinkAndReleaseRange(dropFirst, dropLast)
 	}
 }

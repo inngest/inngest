@@ -240,22 +240,26 @@ func newTestTable(t testing.TB, clk sys.Clock) (*Table, *MemEngine, *fakeLog) {
 	return tbl, eng, log
 }
 
-// engineRow is both records of one key as an engine returns them.
+// engineRow is all records of one key as an engine returns them.
 type engineRow struct {
-	meta Meta
-	val  []byte
+	meta  Meta
+	val   []byte
+	items []Item
 }
 
-// dumpEngine reads every record of an engine through ScanMeta and Get.  it
-// reads a few records for each ScanMeta call, so it also checks the cursor.
+// dumpEngine reads every record of an engine through ScanMeta, Get, and
+// ScanListItems.  it reads a few records for each ScanMeta call, so it also
+// checks the cursor.
 func dumpEngine(t testing.TB, e Engine) map[Key]engineRow {
 	t.Helper()
 	out := make(map[Key]engineRow)
 	var keys []Key
+	var metas []Meta
 	var cursor []byte
 	for {
 		next, err := e.ScanMeta(cursor, 3, func(k Key, m Meta) bool {
 			keys = append(keys, k)
+			metas = append(metas, m)
 			return true
 		})
 		if err != nil {
@@ -266,9 +270,42 @@ func dumpEngine(t testing.TB, e Engine) map[Key]engineRow {
 		}
 		cursor = next
 	}
-	for _, k := range keys {
+	for i, k := range keys {
 		if _, dup := out[k]; dup {
 			t.Fatalf("ScanMeta returned key %q twice", k.PartName())
+		}
+		if k.Kind == KindList {
+			meta, ok, err := e.GetMeta(k)
+			if err != nil || !ok {
+				t.Fatalf("GetMeta of scanned list %q: ok=%v err=%v", k.PartName(), ok, err)
+			}
+			if meta != metas[i] {
+				t.Fatalf("GetMeta of list %q = %+v, ScanMeta = %+v", k.PartName(), meta, metas[i])
+			}
+			var items []Item
+			if err := e.ScanListItems(k, 0, NoMaxSeq, func(seq uint64, id string, val []byte) bool {
+				items = append(items, Item{
+					ID:    id,
+					Seq:   seq,
+					Value: bytes.Clone(val),
+				})
+				return true
+			}); err != nil {
+				t.Fatalf("ScanListItems of %q: %v", k.PartName(), err)
+			}
+			for _, it := range items {
+				if it.ID != "" {
+					gotSeq, gotLen, ok, err := e.GetListItemSeq(k, it.ID)
+					if err != nil || !ok || gotSeq != it.Seq || gotLen != uint32(len(it.Value)) {
+						t.Fatalf("GetListItemSeq(%q, %q) = (%d, %d, %v, %v), want (%d, %d)", k.PartName(), it.ID, gotSeq, gotLen, ok, err, it.Seq, len(it.Value))
+					}
+				}
+			}
+			out[k] = engineRow{
+				meta:  meta,
+				items: items,
+			}
+			continue
 		}
 		meta, pin, ok, err := e.Get(k)
 		if err != nil || !ok {
@@ -284,7 +321,7 @@ func dumpEngine(t testing.TB, e Engine) map[Key]engineRow {
 }
 
 // requireSameRows fails when two engine dumps differ in a key, a meta
-// field or a value byte.
+// field, a value byte, or a list item.
 func requireSameRows(t testing.TB, what string, want, got map[Key]engineRow) {
 	t.Helper()
 	if len(want) != len(got) {
@@ -300,6 +337,15 @@ func requireSameRows(t testing.TB, what string, want, got map[Key]engineRow) {
 		}
 		if !bytes.Equal(g.val, w.val) {
 			t.Fatalf("%s: key %q/%d value differs", what, k.PartName(), k.Kind)
+		}
+		if len(g.items) != len(w.items) {
+			t.Fatalf("%s: key %q/%d has %d items, want %d", what, k.PartName(), k.Kind, len(g.items), len(w.items))
+		}
+		for i := range w.items {
+			if g.items[i].ID != w.items[i].ID || g.items[i].Seq != w.items[i].Seq || !bytes.Equal(g.items[i].Value, w.items[i].Value) {
+				t.Fatalf("%s: key %q/%d item %d differs: got %s/%d, want %s/%d",
+					what, k.PartName(), k.Kind, i, g.items[i].ID, g.items[i].Seq, w.items[i].ID, w.items[i].Seq)
+			}
 		}
 	}
 }

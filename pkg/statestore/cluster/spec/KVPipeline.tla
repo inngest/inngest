@@ -5,11 +5,20 @@
  * pkg/statestore/kvstore/, pkg/statestore/kvstore/kvpebble/, and
  * pkg/statestore/wal/.
  *
- * one shard WAL contains records for one tracked key and for other keys.  a
- * record contains the result that the primary computed (version, value,
- * expiry), so apply is a blind write and the committed state of any WAL
- * prefix 1..n is a pure function of wal (Eval).  a list is one value, so a
- * list push, remove, or clear is a Put or a Del here.
+ * one shard WAL contains records for one tracked key and for other keys.  each
+ * WAL record is one atomic wal.RecKVOp containing resolved mutations computed
+ * by the primary (version, arrival number, value, expiry, list counts), so
+ * apply is a blind write and the committed state of any WAL prefix 1..n is a
+ * pure function of wal (Eval).  a value key stores a meta record and a value
+ * record (OpPut, OpDelete, OpSetMeta).  a list uses a 3-family per-item layout
+ * under the parent list key's prefix and stripe lock — header meta (OpSetMeta,
+ * OpDelete), items keyed by arrival number (OpPutListItem, OpDeleteListItem,
+ * OpDeleteListItems), and an ID-to-arrival index (OpPutListItem,
+ * OpDeleteListItem, OpDeleteListItems).  every list operation packs all of its
+ * mutations into one atomic WAL record that Table.Apply never splits across
+ * Engine.Apply batches, and arrival numbers share the lastLSN + 1 monotonicity
+ * rule with key versions, so this single-key abstraction covers the pipeline
+ * safety invariants for both value keys and per-item lists.
  *
  * the engine contains committed records only.  a record that is staged and
  * not yet applied is in the overlay.  the engine can make its applied state
@@ -21,14 +30,18 @@
  *                    wal.RecKVOp with a kvstore.Mutation list as payload
  *   walCkpt          WAL.ckpts[shardID] reclaim floor (1 = none reclaimed)
  *   quorumCommit     cluster quorum commit point (Replicator.committedLSN)
- *   commitLSN        KVShard.committedLSN (cluster/kv_shard.go) and WAL.committed[shardID],
- *                    which WAL.RecordCommittedLSN raises with no disk write.  a read
- *                    gets it through Log.WaitCommitted
+ *   commitLSN        KVShard.committedLSN (cluster/kv_shard.go), Table.committed
+ *                    (raised by Table.AdvanceCommit), and WAL.committed[shardID]
+ *                    (raised by WAL.RecordCommittedLSN with no disk write)
  *   persistedCommit  WAL.persistedCommitted[shardID] in wal.ckpt
- *   lastLSN          Table.lastLSN (kvstore/table.go, kvstore/overlay.go)
- *   overlay          Table.head queue of rec and the stripe maps (kvstore/overlay.go)
- *   engMem           the state that Engine.Get reads, with Engine.AppliedLSN as
- *                    marker (kvpebble.Engine, MemEngine.live and .applied)
+ *   lastLSN          Table.lastLSN (kvstore/table.go, kvstore/overlay.go,
+ *                    seeded via Table.SetLastLSN on recovery and reset; seeds
+ *                    first key versions and list arrival numbers via nextFirstVersion)
+ *   overlay          Table.head queue of rec and the stripe maps (kvstore/overlay.go,
+ *                    one newest-first chain per value key or parent list key)
+ *   engMem           the state that Engine reads (Get, GetMeta, GetListItem,
+ *                    ScanListItems), with Engine.AppliedLSN as marker
+ *                    (kvpebble.Engine, MemEngine.live and .applied)
  *   engDisk          the state that survives a crash, with the marker record
  *                    "\xffapplied-lsn" (kvpebble/key.go, MemEngine.durable and .flushed)
  *   snap             the checkpoint directory that KVSnapshotEngine.PinSnapshot serves
@@ -37,24 +50,43 @@
  *   fenced           KVShard.fenced
  *   kvReclaim        one KVShard.ReclaimWAL call.  lsn is the result of Engine.Flush,
  *                    stale is a change of WAL.ShardResetGen during the flush
- *   kvApply          one KVShard.ApplyPersisted call.  KVShard.applyMu and
- *                    KVShard.installing stop it across an install and a close
+ *   kvApply          one KVShard.ApplyPersisted / runApplyWorker pass.  KVShard.resetGen,
+ *                    KVShard.pauseAndDrainApply, and KVShard.installing stop it across
+ *                    an install, reset, and close
  *   installMarker    the file <dir>.install.inprogress (KVSnapshotEngine.HasInstallMarker)
  *   needsCatchup     KVShard.needsCatchup
  *   quarPhase        the steps of KVShard.openAndRecover and handleMarkedStartupLocked
  *
  * action-to-Go mapping (for everystate conform)
- *   StagePut                          Table.Set / Push / Remove, then kvShardLog.Stage
- *   StageDel                          Table.Delete / Clear / Sweep, and a Remove of the last item
- *   StageMeta                         Table.Extend
- *   StageOther                        a write to a different key
+ *   StagePut                          Table.Set (OpPut), Table.Push (OpPutListItem +
+ *                                     OpSetMeta, prefixed by OpDeleteListItems when
+ *                                     replacing an expired list), and non-final
+ *                                     Table.Remove (OpDeleteListItem + OpSetMeta),
+ *                                     staged via kvShardLog.Stage
+ *   StageDel                          Table.Delete (OpDelete), Table.Clear
+ *                                     (OpDeleteListItems + OpDelete), Table.Sweep
+ *                                     (OpDelete, or OpDeleteListItems + OpDelete for
+ *                                     expired lists), and Table.Remove of the last item
+ *                                     (OpDeleteListItem + OpDelete), staged via
+ *                                     kvShardLog.Stage
+ *   StageMeta                         Table.Extend (OpSetMeta, preserving version and value)
+ *   StageOther                        a write (OpPut, OpDelete, OpSetMeta, OpPutListItem,
+ *                                     OpDeleteListItem, OpDeleteListItems) to a different
+ *                                     key, or a non-KV WAL record
  *   (a follower takes the same four steps in KVShard.ApplyReplicated and Table.AddReplicated)
- *   AdvanceCommit                     KVShard.SetCommittedLSN (advanceCommittedWatermarkOnly)
- *   PersistCommit                     WAL.PersistCommittedLSN in KVShard.persistAndCommitLocked
- *                                     and KVShard.ReclaimWAL
- *   StartApply                        KVShard.ApplyPersisted, the read of WAL.PersistedCommittedLSN
- *   FinishApply                       Table.Commit, the call to Engine.Apply
- *   DropApplied                       Table.Commit, the calls to Table.unlink
+ *   AdvanceCommit                     KVShard.SetCommittedLSN / ApplyReplicatedWithCommit
+ *                                     (advanceCommittedWatermarkOnly -> Table.AdvanceCommit +
+ *                                     WAL.RecordCommittedLSN)
+ *   PersistCommit                     WAL.PersistCommittedAll (exists in wal/wal.go; no
+ *                                     Node loop calls it yet) and WAL.PersistCommittedLSN
+ *                                     in KVShard.persistAndCommitLocked and KVShard.ReclaimWAL
+ *   StartApply                        KVShard.ApplyPersisted / runApplyWorker (woken by
+ *                                     KVShard.NotifyPersistedCommit, called by resumeApply
+ *                                     and tests until Stage 2 Node wires the persist loop),
+ *                                     reading KVShard.resetGen and WAL.PersistedCommittedLSN
+ *   FinishApply                       Table.Apply, the call to Engine.Apply (including
+ *                                     marker-only advance for trailing non-KV WAL records)
+ *   DropApplied                       Table.Apply, the calls to Table.unlink
  *   FlushEngine                       Engine.Flush, and a memtable flush that Pebble starts
  *   StartReclaim/FinishReclaim        KVShard.ReclaimWAL, before and after Engine.Flush
  *   ExportSnapshot                    KVShard.FlushForSnapshot / PinSnapshot
@@ -67,9 +99,10 @@
  *   CompleteCatchupRestore            KVShard.ResetFromSnapshot
  *
  * differences between the Go code and this spec
- *   FirstVersion     Table.Set gives a new key version 1.  that is BugVersionRestartsAtOne
- *   PersistCommit    no Go code calls KVShard.ApplyPersisted outside tests.  a shard
- *                    opened with DeferEngineApply has no caller that persists and applies
+ *   PersistCommit    WAL.PersistCommittedAll, KVShard.NotifyPersistedCommit, and
+ *                    KVShard.runApplyWorker exist in WAL and KVShard, but no Node loop
+ *                    calls WAL.PersistCommittedAll and KVShard.NotifyPersistedCommit yet
+ *                    (Stage 2 wires that loop on Node).
  *
  * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended design, and everystate must find no error.

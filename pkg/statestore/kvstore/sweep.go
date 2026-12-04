@@ -45,14 +45,21 @@ func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byt
 		_, cur, ok, serr := t.newestLocked(st, k)
 		if serr == nil && ok && expired(cur.ExpiresAtMS, now) {
 			var r *rec
-			if r, serr = t.newRec(OpDelete, k, &Meta{}, 0); serr == nil {
-				var s Staged
-				if s, serr = t.stageLocked(st, r); serr == nil {
-					t.sweepStaged = append(t.sweepStaged, sweepStaged{
-						r: r,
-						s: s,
-					})
+			var s Staged
+			if k.Kind == KindList {
+				muts := [2]Mutation{
+					{Op: OpDeleteListItems, Key: *k},
+					{Op: OpDelete, Key: *k},
 				}
+				r, s, serr = t.stageBatchLocked(st, muts[:])
+			} else if r, serr = t.newRec(OpDelete, k, &Meta{}, 0); serr == nil {
+				s, serr = t.stageLocked(st, r)
+			}
+			if serr == nil {
+				t.sweepStaged = append(t.sweepStaged, sweepStaged{
+					r: r,
+					s: s,
+				})
 			}
 		}
 		st.mu.Unlock()

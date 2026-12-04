@@ -307,12 +307,15 @@ func (o *oracle) sweep() {
 	o.stats.sweeps++
 	o.stats.swept += staged
 	// the model treats an expired entry as missing, so a delete of one
-	// does not change it.  the records still take LSNs.
-	if staged > 0 && o.log.stalled {
-		o.hist = append(o.hist, modelAt{
-			lsn: o.log.last(),
-			m:   o.mdl.clone(),
-		})
+	// does not change it.  the records still take LSNs, one per staged delete.
+	for i := 1; i <= staged; i++ {
+		o.mdl.lastLSN++
+		if o.log.stalled {
+			o.hist = append(o.hist, modelAt{
+				lsn: before + uint64(i),
+				m:   o.mdl.clone(),
+			})
+		}
 	}
 }
 
@@ -362,6 +365,25 @@ func (o *oracle) expected(k Key) *uint64 {
 	}
 }
 
+// expectedExpiry returns an expected expiry in ms.  it often matches the
+// model's expiry for the key.
+func (o *oracle) expectedExpiry(k Key) *int64 {
+	var cur int64
+	if v := o.mdl.value(o.clk.ms.Load(), k); v != nil {
+		cur = v.exp
+	}
+	switch n := o.rng.IntN(10); {
+	case n < 5:
+		return nil
+	case n < 8:
+		return new(cur)
+	case n < 9:
+		return new(cur + 100)
+	default:
+		return new(int64(0))
+	}
+}
+
 func (o *oracle) itemID() string {
 	return fmt.Sprintf("i%d", o.rng.IntN(7))
 }
@@ -387,22 +409,36 @@ func (o *oracle) kvOp() {
 			Expected: o.expected(vk),
 			TTL:      o.ttl(),
 		}
+		if o.rng.IntN(4) == 0 {
+			req.ExpiresAtMS = o.clk.ms.Load() + int64(1+o.rng.IntN(3000))
+		}
 		run = func(s kvAPI) (string, error) {
 			meta, err := s.Set(bg, req)
 			return fmt.Sprintf("%+v", meta), err
 		}
 	case n < 41:
 		req := DeleteReq{
-			Key:      vk,
-			Expected: o.expected(vk),
+			Key:                 vk,
+			Expected:            o.expected(vk),
+			ExpectedExpiresAtMS: o.expectedExpiry(vk),
 		}
 		run = func(s kvAPI) (string, error) {
 			return "", s.Delete(bg, req)
 		}
 	case n < 53:
-		ttl := o.ttl()
+		var expiresAtMS int64
+		switch o.rng.IntN(10) {
+		case 0:
+			expiresAtMS = -1
+		case 1:
+			expiresAtMS = 0
+		default:
+			expiresAtMS = o.clk.ms.Load() + o.ttl().Milliseconds()
+		}
+		// a negative expiry is rejected before reading the key.
+		noRead = expiresAtMS < 0
 		run = func(s kvAPI) (string, error) {
-			return "", s.Extend(bg, vk, ttl)
+			return "", s.Extend(bg, vk, expiresAtMS)
 		}
 	case n < 73:
 		req := PushReq{
@@ -422,10 +458,16 @@ func (o *oracle) kvOp() {
 		}
 	case n < 82:
 		limit := o.rng.IntN(5) - 1
-		maxSeq := uint64(0)
+		maxSeq := NoMaxSeq
 		if o.rng.IntN(2) == 0 {
-			maxSeq = uint64(o.rng.IntN(12))
+			hi := o.mdl.lastLSN + 5
+			if l := o.mdl.list(o.clk.ms.Load(), lk); l != nil && len(l.items) > 0 && o.rng.IntN(2) == 0 {
+				maxSeq = l.items[o.rng.IntN(len(l.items))].Seq
+			} else {
+				maxSeq = o.rng.Uint64N(hi + 1)
+			}
 		}
+		noRead = maxSeq == 0
 		run = func(s kvAPI) (string, error) {
 			items, err := s.Peek(bg, lk, limit, maxSeq)
 			out := ""
@@ -631,15 +673,10 @@ func (o *oracle) compareWithModel(rows map[Key]engineRow) {
 		if l == nil {
 			o.fatalf("the engine has list %q that the model does not have", k.PartName())
 		}
-		view, err := parseList(row.val)
-		if err != nil {
-			o.fatalf("list %q in the engine: %v", k.PartName(), err)
-		}
-		items := view.items(0, 0)
+		items := row.items
 		wantMeta := Meta{
 			Version:     row.meta.Version,
 			ExpiresAtMS: l.exp,
-			ValueLen:    uint32(modelListSize(l.items)),
 			Count:       uint32(len(l.items)),
 			Bytes:       uint64(modelListBytes(l.items)),
 			LastSeq:     l.lastSeq,

@@ -373,9 +373,9 @@ type WAL struct {
 	closed       bool
 	closedAtomic atomic.Bool
 
-	// ckptMu serializes SetCheckpoint, PersistCommittedLSN, and Close, and is
-	// locked before mu. File I/O for wal.ckpt runs without mu so appends do not
-	// wait for that I/O.
+	// ckptMu serializes SetCheckpoint, PersistCommittedLSN,
+	// PersistCommittedAll, and Close, and is locked before mu. File I/O for
+	// wal.ckpt runs without mu so appends do not wait for that I/O.
 	ckptMu sync.Mutex
 	ckpts  map[uint32]uint64
 
@@ -3347,6 +3347,66 @@ func (w *WAL) PersistCommittedLSN(shardID uint32, lsn uint64) error {
 		return err
 	}
 	return nil
+}
+
+// hasUnpersistedCommittedLocked reports whether any shard has a recorded
+// committed LSN above its last persisted watermark. Caller must hold
+// w.commitMu.RLock() or w.commitMu.Lock().
+func (w *WAL) hasUnpersistedCommittedLocked() bool {
+	for sid, lsn := range w.committed {
+		if lsn > w.persistedCommitted[sid] {
+			return true
+		}
+	}
+	return false
+}
+
+// PersistCommittedAll durably persists every shard's recorded committed LSN
+// that exceeds its last persisted watermark in a single wal.ckpt rewrite.
+// When no shard has an unpersisted committed LSN, PersistCommittedAll returns
+// nil with zero disk I/O. Any I/O failure halts the WAL.
+func (w *WAL) PersistCommittedAll() error {
+	if w.closedAtomic.Load() {
+		return ErrWALClosed
+	}
+	if w.haltedAtomic.Load() {
+		w.mu.RLock()
+		err := w.haltedErrLocked()
+		w.mu.RUnlock()
+		return err
+	}
+
+	w.commitMu.RLock()
+	dirty := w.hasUnpersistedCommittedLocked()
+	w.commitMu.RUnlock()
+	if !dirty {
+		return nil
+	}
+
+	w.ckptMu.Lock()
+	defer w.ckptMu.Unlock()
+
+	w.mu.RLock()
+	var stateErr error
+	switch {
+	case w.closed || w.closing:
+		stateErr = ErrWALClosed
+	case w.halted:
+		stateErr = w.haltedErrLocked()
+	}
+	w.mu.RUnlock()
+	if stateErr != nil {
+		return stateErr
+	}
+
+	w.commitMu.RLock()
+	dirty = w.hasUnpersistedCommittedLocked()
+	w.commitMu.RUnlock()
+	if !dirty {
+		return nil
+	}
+
+	return w.persistCheckpointsLocked()
 }
 
 // ShardResetAnchor returns the most recent RecShardReset anchor record

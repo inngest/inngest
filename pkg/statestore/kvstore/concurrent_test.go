@@ -80,7 +80,7 @@ func TestConcurrentCompareAndSet(t *testing.T) {
 						return
 					default:
 						n = binary.LittleEndian.Uint64(val)
-						if n != meta.Version {
+						if meta.Version < n {
 							t.Errorf("counter %d at version %d", n, meta.Version)
 							return
 						}
@@ -99,8 +99,12 @@ func TestConcurrentCompareAndSet(t *testing.T) {
 						t.Errorf("Set: %v", err)
 						return
 					}
-					if got.Version != n+1 {
-						t.Errorf("Set returned version %d after version %d", got.Version, n)
+					if meta.Version == 0 {
+						if got.Version < 1 {
+							t.Errorf("Set first write returned version %d", got.Version)
+						}
+					} else if got.Version != meta.Version+1 {
+						t.Errorf("Set returned version %d after version %d", got.Version, meta.Version)
 					}
 					// a read after the write returned sees the write, from
 					// the overlay or from the engine.
@@ -120,7 +124,7 @@ func TestConcurrentCompareAndSet(t *testing.T) {
 	go func() {
 		defer close(extDone)
 		for i := 0; !extends.Load(); i++ {
-			err := tbl.Extend(bg, keys[i%len(keys)], time.Duration(2+i)*time.Hour)
+			err := tbl.Extend(bg, keys[i%len(keys)], tbl.clock.NowMS()+(time.Duration(2+i)*time.Hour).Milliseconds())
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				t.Errorf("Extend: %v", err)
 				return
@@ -140,7 +144,7 @@ func TestConcurrentCompareAndSet(t *testing.T) {
 			t.Fatalf("counter is not in the engine: ok=%v err=%v", ok, err)
 		}
 		n := binary.LittleEndian.Uint64(pin.Bytes)
-		if n != meta.Version {
+		if meta.Version < n {
 			t.Fatalf("counter %d at version %d in the engine", n, meta.Version)
 		}
 		total += n
@@ -194,18 +198,20 @@ func requireFull(t *testing.T, tbl *Table, k Key, items []Item, added []bool, er
 	if len(ok) != want || full != len(items)-want {
 		t.Fatalf("%d pushes added an item and %d were full, want %d and %d", len(ok), full, want, len(items)-want)
 	}
-	got := mustPeek(t, tbl, k, 0, 0)
+	got := mustPeek(t, tbl, k, 0, NoMaxSeq)
 	if len(got) != want {
 		t.Fatalf("the list has %d items, want %d", len(got), want)
 	}
 	seen := map[string]bool{}
+	var prevSeq uint64
 	for i, it := range got {
 		if !ok[it.ID] || seen[it.ID] {
 			t.Fatalf("item %s is in the list twice, or its push failed", it.ID)
 		}
-		if it.Seq != uint64(i+1) {
-			t.Fatalf("item %d has arrival number %d", i, it.Seq)
+		if it.Seq <= prevSeq {
+			t.Fatalf("item %d has non-increasing arrival number %d after %d", i, it.Seq, prevSeq)
 		}
+		prevSeq = it.Seq
 		seen[it.ID] = true
 	}
 }
@@ -259,7 +265,11 @@ func TestConcurrentListLimits(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("%d pushes added the same id", n)
 		}
-		wantItems(t, mustPeek(t, tbl, k, 0, 0), []Item{seqItem(1, 1)})
+		st := mustStat(t, tbl, k)
+		if st.LastSeq == 0 {
+			t.Fatalf("expected non-zero LastSeq")
+		}
+		wantItems(t, mustPeek(t, tbl, k, 0, NoMaxSeq), []Item{seqItem(1, st.LastSeq)})
 	})
 }
 
@@ -356,13 +366,21 @@ func TestConcurrentFollowerReads(t *testing.T) {
 	primary, _, plog := newTestTable(t, clk)
 	keys := []Key{valueKey(t, 1, "a"), valueKey(t, 1, "b"), valueKey(t, 2, "a"), valueKey(t, 2, "b")}
 	const writes = 1500
+	// Record the exact version assigned for each (key, writeSeq) on the primary.
+	versByKeySeq := make([][]uint64, len(keys))
+	for i := range keys {
+		versByKeySeq[i] = make([]uint64, writes/len(keys)+2)
+	}
 	for i := range writes {
-		k := keys[i%len(keys)]
+		ki := i % len(keys)
+		k := keys[ki]
+		seq := uint64(i/len(keys) + 1)
 		var val [8]byte
-		binary.LittleEndian.PutUint64(val[:], uint64(i/len(keys)+1))
-		mustSet(t, primary, SetReq{Key: k, Value: val[:], TTL: time.Hour})
+		binary.LittleEndian.PutUint64(val[:], seq)
+		meta := mustSet(t, primary, SetReq{Key: k, Value: val[:], TTL: time.Hour})
+		versByKeySeq[ki][seq] = meta.Version
 		if i%7 == 0 {
-			if err := primary.Extend(bg, k, time.Duration(2+i)*time.Hour); err != nil {
+			if err := primary.Extend(bg, k, clk.NowMS()+(time.Duration(2+i)*time.Hour).Milliseconds()); err != nil {
 				t.Fatalf("Extend: %v", err)
 			}
 		}
@@ -402,8 +420,9 @@ func TestConcurrentFollowerReads(t *testing.T) {
 					t.Errorf("Get: %v", err)
 					return
 				}
-				if n := binary.LittleEndian.Uint64(val); n != meta.Version || n < seen[ki] {
-					t.Errorf("key %d has value %d at version %d after version %d", ki, n, meta.Version, seen[ki])
+				seq := binary.LittleEndian.Uint64(val)
+				if seq == 0 || int(seq) >= len(versByKeySeq[ki]) || versByKeySeq[ki][seq] != meta.Version || meta.Version < seen[ki] {
+					t.Errorf("key %d has seq %d at version %d (want %d) after version %d", ki, seq, meta.Version, versByKeySeq[ki][seq], seen[ki])
 					return
 				}
 				seen[ki] = meta.Version

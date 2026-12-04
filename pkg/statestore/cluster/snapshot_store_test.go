@@ -61,10 +61,10 @@ func (s *fakeFileStore) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ 
 	return ctx.Err()
 }
 
-func (s *fakeFileStore) PinSnapshot(snapLSN uint64) ([]cluster.SnapshotFile, func(), error) {
+func (s *fakeFileStore) PinSnapshot(snapLSN uint64) (uint64, []cluster.SnapshotFile, func(), error) {
 	blob, err := s.SnapshotUpTo(snapLSN)
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	stateKey := fakeFileKey{
 		family: cluster.SnapshotFamilyBlock,
@@ -98,7 +98,7 @@ func (s *fakeFileStore) PinSnapshot(snapLSN uint64) ([]cluster.SnapshotFile, fun
 		s.unpins++
 		s.mu.Unlock()
 	}
-	return files, unpin, nil
+	return snapLSN, files, unpin, nil
 }
 
 func (s *fakeFileStore) ReadSnapshotChunk(family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {

@@ -83,7 +83,7 @@ func nodeCommand() *cli.Command {
 			&cli.StringSliceFlag{
 				Name:    "shard-kinds",
 				Sources: env("SHARD_KINDS"),
-				Usage:   "Shard kinds this node accepts replicas of (run, idem). Empty accepts every kind.",
+				Usage:   "Shard kinds this node accepts replicas of (run, idem, kv). Empty accepts every kind.",
 			},
 			&cli.StringFlag{
 				Name:     "bind-addr",
@@ -161,6 +161,12 @@ func nodeCommand() *cli.Command {
 				Value:   4,
 				Sources: env("IDEM_SHARDS"),
 				Usage:   "Number of idempotency shards to initialize on cluster bootstrap.",
+			},
+			&cli.IntFlag{
+				Name:    "kv-shards",
+				Value:   0,
+				Sources: env("KV_SHARDS"),
+				Usage:   "Number of KV shards to initialize on cluster bootstrap.",
 			},
 			&cli.IntFlag{
 				Name:    "rf",
@@ -301,6 +307,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		NoBootstrap:       cmd.Bool("no-bootstrap"),
 		ShardCount:        cmd.Int("shards"),
 		IdemShardCount:    cmd.Int("idem-shards"),
+		KVShardCount:      cmd.Int("kv-shards"),
 		ReplicationFactor: cmd.Int("rf"),
 		BootstrapExpect:   cmd.Int("bootstrap-expect"),
 		KeyTTL:            cmd.Duration("key-ttl"),
