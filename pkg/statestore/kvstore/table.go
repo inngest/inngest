@@ -164,8 +164,9 @@ func (t *Table) stripeOf(k *Key) *stripe {
 
 func validKey(k *Key, kind Kind) bool {
 	return k.Kind == kind &&
-		k.NSLen >= 1 && k.NSLen <= MaxPartLen &&
-		k.NameLen >= 1 && k.NameLen <= MaxPartLen
+		k.NSLen <= MaxPartLen && k.NameLen <= MaxPartLen &&
+		ValidPart(string(k.NS[:k.NSLen])) &&
+		ValidPart(string(k.Name[:k.NameLen]))
 }
 
 func expired(expiresAtMS, nowMS int64) bool {

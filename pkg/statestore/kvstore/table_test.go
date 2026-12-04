@@ -71,6 +71,24 @@ func TestNewTableOptions(t *testing.T) {
 	}
 }
 
+func TestInvalidKeyBytesDoNotStage(t *testing.T) {
+	tbl, _, log := newTestTable(t, newFakeClock(1000))
+
+	badNamespace := valueKey(t, 1, "value")
+	badNamespace.NS[0] = '.'
+	_, err := tbl.Set(bg, SetReq{Key: badNamespace, Value: []byte("value")})
+	wantErr(t, err, ErrInvalidKey)
+
+	badName := listKey(t, 1, "list")
+	badName.Name[0] = '.'
+	_, err = tbl.Push(bg, PushReq{Key: badName, Item: testItem(1)})
+	wantErr(t, err, ErrInvalidKey)
+
+	if got := log.last(); got != 0 {
+		t.Fatalf("invalid keys staged records through LSN %d", got)
+	}
+}
+
 func TestOverlayBudget(t *testing.T) {
 	clk := newFakeClock(1000)
 	eng := NewMemEngine()
