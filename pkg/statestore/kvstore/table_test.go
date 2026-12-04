@@ -2276,3 +2276,322 @@ func TestSweepStartCursorAndWrapAround(t *testing.T) {
 		t.Fatalf("engine still has %d keys after wrapped sweep", len(rows))
 	}
 }
+
+func TestReplicatedBatchOverlayCostAndAdmission(t *testing.T) {
+	// Produce authentic WAL records from a primary Table for every mutation shape
+	// (single OpPut, OpSetMeta, OpDelete, multi-mutation Push / Remove / Clear,
+	// and >1 MiB values).
+	producePayloads := func(t *testing.T, fn func(primary *Table, clk *fakeClock)) [][]byte {
+		t.Helper()
+		clk := newFakeClock(10_000)
+		primary, _, log := newTestTable(t, clk)
+		fn(primary, clk)
+		last := log.last()
+		out := make([][]byte, 0, last)
+		for lsn := uint64(1); lsn <= last; lsn++ {
+			out = append(out, bytes.Clone(log.record(lsn).payload))
+		}
+		return out
+	}
+
+	makePutPayload := func(t *testing.T, name string, valLen int) []byte {
+		t.Helper()
+		return AppendMutation(nil, Mutation{
+			Op:    OpPut,
+			Key:   valueKey(t, 1, name),
+			Meta:  Meta{Version: 1, ValueLen: uint32(valLen)},
+			Value: bytes.Repeat([]byte("v"), valLen),
+		})
+	}
+
+	// Capture individual primary-generated payloads for list and metadata ops.
+	metaPayloads := producePayloads(t, func(p *Table, clk *fakeClock) {
+		k := valueKey(t, 1, "meta-k")
+		mustSet(t, p, SetReq{Key: k, Value: []byte("init"), TTL: time.Minute})
+		if err := p.Extend(bg, k, clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
+			t.Fatalf("Extend: %v", err)
+		}
+	})
+	setMetaPayload := metaPayloads[1]
+
+	delPayloads := producePayloads(t, func(p *Table, _ *fakeClock) {
+		k := valueKey(t, 1, "del-k")
+		mustSet(t, p, SetReq{Key: k, Value: []byte("bye")})
+		if err := p.Delete(bg, DeleteReq{Key: k}); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+	})
+	deletePayload := delPayloads[1]
+
+	listPayloads := producePayloads(t, func(p *Table, clk *fakeClock) {
+		lk := listKey(t, 1, "list-k")
+		// Push fresh (OpPutListItem + OpSetMeta)
+		mustPush(t, p, PushReq{Key: lk, Item: Item{ID: "i1", Value: bytes.Repeat([]byte("a"), 32)}, TTL: time.Second})
+		// Push second item
+		mustPush(t, p, PushReq{Key: lk, Item: Item{ID: "i2", Value: bytes.Repeat([]byte("b"), 300)}, TTL: time.Second})
+		// Push empty-value item
+		mustPush(t, p, PushReq{Key: lk, Item: Item{ID: "i3", Value: nil}, TTL: time.Second})
+		// Remove two items in one record (2x OpDeleteListItem + OpSetMeta)
+		mustRemove(t, p, RemoveReq{Key: lk, IDs: []string{"i1", "i2"}})
+		// Clear remaining item (OpDeleteListItems + OpDelete)
+		if err := p.Clear(bg, lk); err != nil {
+			t.Fatalf("Clear: %v", err)
+		}
+		// Push after expiry to exercise 3-mutation Push (OpDeleteListItems + OpPutListItem + OpSetMeta)
+		mustPush(t, p, PushReq{Key: lk, Item: Item{ID: "i4", Value: []byte("exp")}, TTL: time.Second})
+		clk.advance(2 * time.Second)
+		mustPush(t, p, PushReq{Key: lk, Item: Item{ID: "i5", Value: bytes.Repeat([]byte("c"), 64)}, TTL: time.Hour})
+	})
+	pushPayload := listPayloads[0]
+	pushEmptyItemPayload := listPayloads[2]
+	removePayload := listPayloads[3]
+	clearPayload := listPayloads[4]
+	pushExpiredPayload := listPayloads[6]
+
+	// Multi-record batch of 15 mixed records.
+	mixed15 := make([][]byte, 0, 15)
+	for i := range 5 {
+		mixed15 = append(mixed15, makePutPayload(t, fmt.Sprintf("m-put-%d", i), 64))
+	}
+	mixed15 = append(mixed15,
+		setMetaPayload,
+		deletePayload,
+		pushPayload,
+		pushEmptyItemPayload,
+		removePayload,
+		clearPayload,
+		pushExpiredPayload,
+		makePutPayload(t, "m-put-512", 512),
+		makePutPayload(t, "m-put-1b", 1),
+		makePutPayload(t, "m-put-0b", 0),
+	)
+
+	// Multi-record batch of 50 small OpPut records (the classic 2x-10x underestimate case).
+	small50 := make([][]byte, 50)
+	for i := range small50 {
+		small50[i] = makePutPayload(t, fmt.Sprintf("small-%02d", i), 16)
+	}
+
+	// Multi-record batch of 30 multi-mutation list operations.
+	listBatch30 := make([][]byte, 0, 30)
+	for i := range 10 {
+		_ = i
+		listBatch30 = append(listBatch30, pushPayload, removePayload, clearPayload)
+	}
+
+	largeVal1 := (1 << maxPoolBufShift) + 1
+	largeVal2 := (1 << maxPoolBufShift) + 123_456
+	largePayload1 := makePutPayload(t, "large-1", largeVal1)
+	largePayload2 := makePutPayload(t, "large-2", largeVal2)
+	maxValPayload := makePutPayload(t, "large-max", MaxValueBytes)
+
+	cases := []struct {
+		name     string
+		payloads [][]byte
+	}{
+		{name: "single_put_0B", payloads: [][]byte{makePutPayload(t, "p0", 0)}},
+		{name: "single_put_1B", payloads: [][]byte{makePutPayload(t, "p1", 1)}},
+		{name: "single_put_64B", payloads: [][]byte{makePutPayload(t, "p64", 64)}},
+		{name: "single_put_512B", payloads: [][]byte{makePutPayload(t, "p512", 512)}},
+		{name: "single_set_meta", payloads: [][]byte{setMetaPayload}},
+		{name: "single_delete", payloads: [][]byte{deletePayload}},
+		{name: "multi_mut_push", payloads: [][]byte{pushPayload}},
+		{name: "multi_mut_push_empty_val", payloads: [][]byte{pushEmptyItemPayload}},
+		{name: "multi_mut_push_after_expiry", payloads: [][]byte{pushExpiredPayload}},
+		{name: "multi_mut_remove", payloads: [][]byte{removePayload}},
+		{name: "multi_mut_clear", payloads: [][]byte{clearPayload}},
+		{name: "batch_15_mixed", payloads: mixed15},
+		{name: "batch_50_small_puts", payloads: small50},
+		{name: "batch_30_list_ops", payloads: listBatch30},
+		{name: "single_large_gt_1MiB", payloads: [][]byte{largePayload1}},
+		{name: "single_max_value", payloads: [][]byte{maxValPayload}},
+		{name: "batch_large_gt_1MiB", payloads: [][]byte{largePayload1, largePayload2, pushPayload}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Exact byte-for-byte equality between ReplicatedBatchOverlayCost
+			//    and the OverlayBytes delta after applying every payload.
+			measureTbl, err := NewTable(TableOptions{
+				Engine:       NewMemEngine(),
+				Log:          newFakeLog(),
+				Clock:        newFakeClock(1000),
+				OverlayBytes: 64 << 20,
+			})
+			if err != nil {
+				t.Fatalf("NewTable: %v", err)
+			}
+
+			exactCost, err := measureTbl.ReplicatedBatchOverlayCost(tc.payloads)
+			if err != nil {
+				t.Fatalf("ReplicatedBatchOverlayCost: %v", err)
+			}
+			if exactCost <= 0 {
+				t.Fatalf("ReplicatedBatchOverlayCost = %d, want > 0", exactCost)
+			}
+			// Cost calculation must not mutate overlay accounting or lastLSN.
+			if measureTbl.OverlayBytes() != 0 || measureTbl.lastLSN.Load() != 0 {
+				t.Fatalf("ReplicatedBatchOverlayCost mutated table: bytes=%d lastLSN=%d",
+					measureTbl.OverlayBytes(), measureTbl.lastLSN.Load())
+			}
+
+			before := measureTbl.OverlayBytes()
+			for i, p := range tc.payloads {
+				if err := measureTbl.AddReplicatedBounded(uint64(i+1), p); err != nil {
+					t.Fatalf("AddReplicatedBounded(%d): %v", i+1, err)
+				}
+			}
+			delta := measureTbl.OverlayBytes() - before
+			if exactCost != delta {
+				t.Fatalf("ReplicatedBatchOverlayCost = %d, actual OverlayBytes delta = %d", exactCost, delta)
+			}
+
+			// 2. Boundary precision with both empty overlay (preUsed == 0) and
+			//    partially filled overlay (preUsed > 0).
+			seedPayload := makePutPayload(t, "seed", 64)
+			const seedCost = recCost + 1<<minBufShift
+
+			for _, preFill := range []bool{false, true} {
+				var preUsed int64
+				if preFill {
+					preUsed = seedCost
+				}
+
+				// 2a. remaining == exactCost: CanAdmitReplicatedBatch returns (true, nil)
+				//     and every AddReplicatedBounded call in the batch succeeds.
+				exactTbl, err := NewTable(TableOptions{
+					Engine:       NewMemEngine(),
+					Log:          newFakeLog(),
+					Clock:        newFakeClock(1000),
+					OverlayBytes: preUsed + exactCost,
+				})
+				if err != nil {
+					t.Fatalf("NewTable(exact): %v", err)
+				}
+				var nextLSN uint64 = 1
+				if preFill {
+					if err := exactTbl.AddReplicatedBounded(nextLSN, seedPayload); err != nil {
+						t.Fatalf("seed AddReplicatedBounded: %v", err)
+					}
+					nextLSN++
+				}
+				admit, err := exactTbl.CanAdmitReplicatedBatch(tc.payloads)
+				if err != nil || !admit {
+					t.Fatalf("preFill=%v remaining==exactCost: CanAdmitReplicatedBatch = (%v, %v), want (true, nil)",
+						preFill, admit, err)
+				}
+				for _, p := range tc.payloads {
+					if err := exactTbl.AddReplicatedBounded(nextLSN, p); err != nil {
+						t.Fatalf("preFill=%v remaining==exactCost: AddReplicatedBounded(%d) failed: %v",
+							preFill, nextLSN, err)
+					}
+					nextLSN++
+				}
+				if got := exactTbl.OverlayBytes(); got != exactTbl.OverlayBudget() {
+					t.Fatalf("preFill=%v remaining==exactCost: OverlayBytes = %d, want budget %d",
+						preFill, got, exactTbl.OverlayBudget())
+				}
+
+				// 2b. remaining == exactCost - 1: CanAdmitReplicatedBatch returns (false, nil),
+				//     and actually applying the batch would hit ErrOverlayFull.
+				shortTbl, err := NewTable(TableOptions{
+					Engine:       NewMemEngine(),
+					Log:          newFakeLog(),
+					Clock:        newFakeClock(1000),
+					OverlayBytes: preUsed + exactCost - 1,
+				})
+				if err != nil {
+					t.Fatalf("NewTable(short): %v", err)
+				}
+				nextLSN = 1
+				if preFill {
+					if err := shortTbl.AddReplicatedBounded(nextLSN, seedPayload); err != nil {
+						t.Fatalf("seed AddReplicatedBounded(short): %v", err)
+					}
+					nextLSN++
+				}
+				admit, err = shortTbl.CanAdmitReplicatedBatch(tc.payloads)
+				if err != nil || admit {
+					t.Fatalf("preFill=%v remaining==exactCost-1: CanAdmitReplicatedBatch = (%v, %v), want (false, nil)",
+						preFill, admit, err)
+				}
+				if got := shortTbl.OverlayBytes(); got != preUsed {
+					t.Fatalf("CanAdmitReplicatedBatch mutated OverlayBytes to %d, want %d", got, preUsed)
+				}
+				var hitFull bool
+				for _, p := range tc.payloads {
+					if err := shortTbl.AddReplicatedBounded(nextLSN, p); errors.Is(err, ErrOverlayFull) {
+						hitFull = true
+						break
+					} else if err != nil {
+						t.Fatalf("unexpected error during short apply: %v", err)
+					}
+					nextLSN++
+				}
+				if !hitFull {
+					t.Fatalf("preFill=%v remaining==exactCost-1: expected AddReplicatedBounded to return ErrOverlayFull", preFill)
+				}
+			}
+		})
+	}
+
+	// Verify edge cases: empty batch, malformed payloads, and over-budget state after replay.
+	t.Run("edge_cases", func(t *testing.T) {
+		tbl, err := NewTable(TableOptions{
+			Engine:       NewMemEngine(),
+			Log:          newFakeLog(),
+			Clock:        newFakeClock(1000),
+			OverlayBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+
+		// Empty batch (nil and zero-length).
+		for _, empty := range [][][]byte{nil, {}} {
+			cost, err := tbl.ReplicatedBatchOverlayCost(empty)
+			if err != nil || cost != 0 {
+				t.Fatalf("ReplicatedBatchOverlayCost(empty) = (%d, %v), want (0, nil)", cost, err)
+			}
+			admit, err := tbl.CanAdmitReplicatedBatch(empty)
+			if err != nil || !admit {
+				t.Fatalf("CanAdmitReplicatedBatch(empty) = (%v, %v), want (true, nil)", admit, err)
+			}
+		}
+
+		// Corrupt payload in first, middle, or last position must fail with ErrBadPayload.
+		good := makePutPayload(t, "good", 32)
+		badCases := [][][]byte{
+			{nil},
+			{{}},
+			{{1, 2, 3}},
+			{good, {1, 2, 3}},
+			{good, {}, good},
+		}
+		for i, batch := range badCases {
+			cost, err := tbl.ReplicatedBatchOverlayCost(batch)
+			if !errors.Is(err, ErrBadPayload) || cost != 0 {
+				t.Fatalf("bad case %d: ReplicatedBatchOverlayCost = (%d, %v), want (0, ErrBadPayload)", i, cost, err)
+			}
+			admit, err := tbl.CanAdmitReplicatedBatch(batch)
+			if !errors.Is(err, ErrBadPayload) || admit {
+				t.Fatalf("bad case %d: CanAdmitReplicatedBatch = (%v, %v), want (false, ErrBadPayload)", i, admit, err)
+			}
+		}
+
+		// After unbounded AddReplicated exceeds budget, CanAdmitReplicatedBatch
+		// rejects any non-empty batch but still admits an empty batch.
+		oversized := makePutPayload(t, "over", 8192)
+		if err := tbl.AddReplicated(1, oversized); err != nil {
+			t.Fatalf("AddReplicated(oversized): %v", err)
+		}
+		admit, err := tbl.CanAdmitReplicatedBatch([][]byte{good})
+		if err != nil || admit {
+			t.Fatalf("over-budget CanAdmitReplicatedBatch(non-empty) = (%v, %v), want (false, nil)", admit, err)
+		}
+		admit, err = tbl.CanAdmitReplicatedBatch(nil)
+		if err != nil || !admit {
+			t.Fatalf("over-budget CanAdmitReplicatedBatch(nil) = (%v, %v), want (true, nil)", admit, err)
+		}
+	})
+}

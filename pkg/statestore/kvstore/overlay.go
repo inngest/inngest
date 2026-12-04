@@ -3,6 +3,7 @@ package kvstore
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -124,6 +125,25 @@ func putBuf(b *obuf) {
 	bufPools[b.class].Put(b)
 }
 
+// mutationsOverlayCost returns the exact overlay budget cost in bytes that
+// addReplicated charges for muts.
+func mutationsOverlayCost(muts []Mutation) int64 {
+	var total int64
+	for i := range muts {
+		m := &muts[i]
+		cost := int64(recCost)
+		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
+			bufSize, _ := bufSizeAndClass(len(m.Value))
+			cost += int64(bufSize)
+		}
+		if total > math.MaxInt64-cost {
+			return math.MaxInt64
+		}
+		total += cost
+	}
+	return total
+}
+
 func estimateOverlayCost(payloadBytes int64) int64 {
 	if payloadBytes <= 0 {
 		return recCost
@@ -149,6 +169,49 @@ func (t *Table) CanAdmitOverlay(payloadBytes int64) bool {
 		return payloadBytes <= rem-recCost
 	}
 	return estimateOverlayCost(payloadBytes) <= rem
+}
+
+// ReplicatedBatchOverlayCost decodes every WAL payload in payloads and returns
+// the exact overlay budget cost in bytes that AddReplicatedBounded would charge
+// for the batch.  If any payload is malformed, it returns (0, err).
+func (t *Table) ReplicatedBatchOverlayCost(payloads [][]byte) (int64, error) {
+	if len(payloads) == 0 {
+		return 0, nil
+	}
+	t.rmu.Lock()
+	defer t.rmu.Unlock()
+
+	var total int64
+	for _, payload := range payloads {
+		muts, err := DecodeMutations(t.decoded[:0], payload)
+		t.decoded = muts
+		if err != nil {
+			return 0, err
+		}
+		cost := mutationsOverlayCost(muts)
+		clear(muts)
+		if total > math.MaxInt64-cost {
+			total = math.MaxInt64
+			continue
+		}
+		total += cost
+	}
+	return total, nil
+}
+
+// CanAdmitReplicatedBatch reports whether the overlay currently has enough
+// budget headroom to admit every WAL payload in payloads without mutating
+// overlay state.  If any payload is malformed, it returns (false, err).
+func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
+	cost, err := t.ReplicatedBatchOverlayCost(payloads)
+	if err != nil {
+		return false, err
+	}
+	if cost == 0 {
+		return true, nil
+	}
+	used := t.used.Load()
+	return cost <= t.budget && used <= t.budget-cost, nil
 }
 
 func mutationWireLen(m *Mutation) int {
@@ -452,15 +515,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		return fmt.Errorf("statestore/kvstore: replicated LSN %d at or below the last LSN %d", lsn, last)
 	}
 
-	var totalCost int64
-	for i := range muts {
-		m := &muts[i]
-		totalCost += recCost
-		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
-			bufSize, _ := bufSizeAndClass(len(m.Value))
-			totalCost += int64(bufSize)
-		}
-	}
+	totalCost := mutationsOverlayCost(muts)
 	if bounded {
 		if t.used.Add(totalCost) > t.budget {
 			t.used.Add(-totalCost)
