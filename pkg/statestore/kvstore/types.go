@@ -18,6 +18,10 @@ const (
 	// cluster transport.
 	MaxValueBytes = 8 << 20
 
+	// MaxRemoveIDs is the maximum number of item IDs accepted in a single
+	// RemoveReq.
+	MaxRemoveIDs = 4096
+
 	// SlotCount is the number of routing slots.  it is a power of two.
 	SlotCount = 4096
 

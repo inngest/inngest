@@ -290,11 +290,28 @@ func (t *Table) valueLocked(r *rec) ([]byte, Pinned, error) {
 }
 
 // Get appends the value of a key to dst and returns its meta and the longer
-// slice.  it does not allocate when dst has room.  a missing or expired key
+// slice. It does not allocate when dst has room. A missing or expired key
 // returns ErrNotFound.
 func (t *Table) Get(ctx context.Context, k Key, dst []byte) (Meta, []byte, error) {
+	var meta Meta
+	err := t.GetView(ctx, k, func(m Meta, val []byte) error {
+		meta = m
+		dst = append(dst, val...)
+		return nil
+	})
+	if err != nil {
+		return Meta{}, dst, err
+	}
+	return meta, dst, nil
+}
+
+// GetView reads the value of a key and passes a borrowed view of its bytes to
+// fn before releasing the underlying engine pin or overlay lock. Callers must
+// not retain val past fn's return, must not block inside fn, and must not call
+// back into the Table from fn. A missing or expired key returns ErrNotFound.
+func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byte) error) error {
 	if !validKey(&k, KindValue) {
-		return Meta{}, dst, ErrInvalidKey
+		return ErrInvalidKey
 	}
 	st := t.stripeOf(&k)
 	var known uint64
@@ -304,33 +321,32 @@ func (t *Table) Get(ctx context.Context, k Key, dst []byte) (Meta, []byte, error
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {
-				return Meta{}, dst, err
+				return err
 			}
 			known = wait
 			continue
 		}
 		if r == nil {
-			// the key has no record in the overlay, so the engine has its
-			// newest committed state.  the engine read does not need the
-			// lock.
+			// The key has no record in the overlay, so the engine has its
+			// newest committed state. The engine read does not need the lock.
 			st.mu.Unlock()
 			meta, pin, ok, err := t.eng.Get(k)
 			if err != nil {
-				return Meta{}, dst, err
+				return err
 			}
 			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
 				pin.Release()
-				return Meta{}, dst, ErrNotFound
+				return ErrNotFound
 			}
-			dst = append(dst, pin.Bytes...)
 			meta.ValueLen = uint32(len(pin.Bytes))
+			fnErr := fn(meta, pin.Bytes)
 			pin.Release()
-			return meta, dst, nil
+			return fnErr
 		}
 
 		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
 			st.mu.Unlock()
-			return Meta{}, dst, ErrNotFound
+			return ErrNotFound
 		}
 		meta := r.meta
 		val, pin, err := t.valueLocked(r)
@@ -341,13 +357,13 @@ func (t *Table) Get(ctx context.Context, k Key, dst []byte) (Meta, []byte, error
 		}
 		if err != nil {
 			st.mu.Unlock()
-			return Meta{}, dst, err
+			return err
 		}
-		dst = append(dst, val...)
 		meta.ValueLen = uint32(len(val))
+		fnErr := fn(meta, val)
 		pin.Release()
 		st.mu.Unlock()
-		return meta, dst, nil
+		return fnErr
 	}
 }
 

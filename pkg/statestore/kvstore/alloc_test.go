@@ -1,7 +1,9 @@
 package kvstore
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"runtime"
 	"runtime/debug"
 	"testing"
@@ -202,6 +204,82 @@ func TestAllocBudgets(t *testing.T) {
 		commit()
 		if tbl.OverlayBytes() != 0 {
 			t.Fatalf("%s: %d overlay bytes after Commit", c.name, tbl.OverlayBytes())
+		}
+	}
+}
+
+func TestGetViewZeroCopy(t *testing.T) {
+	clk := newFakeClock(1_700_000_000_000)
+	eng := NewMemEngine()
+	log := &nopLog{}
+	tbl, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    log,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	ctx := context.Background()
+	k := valueKey(t, 1, "view-key")
+	want := bytes.Repeat([]byte("abcd1234"), 1024)
+
+	if err := tbl.GetView(ctx, k, func(Meta, []byte) error {
+		t.Fatal("callback must not run on missing key")
+		return nil
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing key GetView = %v, want ErrNotFound", err)
+	}
+
+	meta, err := tbl.Set(ctx, SetReq{Key: k, Value: want, TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Overlay hit.
+	if err := tbl.GetView(ctx, k, func(m Meta, val []byte) error {
+		if m.Version != meta.Version || m.ValueLen != uint32(len(want)) {
+			t.Fatalf("overlay meta = %+v, want version=%d len=%d", m, meta.Version, len(want))
+		}
+		if !bytes.Equal(val, want) {
+			t.Fatalf("overlay value mismatch")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("overlay GetView: %v", err)
+	}
+
+	// Engine hit after Commit.
+	if err := tbl.Commit(log.next); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := tbl.GetView(ctx, k, func(m Meta, val []byte) error {
+		if m.Version != meta.Version || m.ValueLen != uint32(len(want)) {
+			t.Fatalf("engine meta = %+v, want version=%d len=%d", m, meta.Version, len(want))
+		}
+		if !bytes.Equal(val, want) {
+			t.Fatalf("engine value mismatch")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("engine GetView: %v", err)
+	}
+
+	if !raceEnabled && !lockrank.Enabled {
+		defer debug.SetGCPercent(debug.SetGCPercent(-1))
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		got := testing.AllocsPerRun(100, func() {
+			if err := tbl.GetView(ctx, k, func(m Meta, val []byte) error {
+				if len(val) != len(want) || m.Version != meta.Version {
+					t.Fatalf("unexpected view result")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("GetView: %v", err)
+			}
+		})
+		if got != 0 {
+			t.Fatalf("GetView allocated %v times per run, want 0", got)
 		}
 	}
 }

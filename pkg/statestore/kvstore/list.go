@@ -186,11 +186,25 @@ func (t *Table) Peek(ctx context.Context, k Key, limit int, maxSeq uint64) ([]It
 // would push the total past maxBytes; if the very first item exceeds maxBytes
 // it returns ErrTooLarge.
 func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64, maxBytes int) ([]Item, error) {
+	items, _, err := t.PeekRangeBounded(ctx, k, limit, 0, maxSeq, maxBytes, 0)
+	return items, err
+}
+
+// PeekRangeBounded returns copies of up to limit items of a list with arrival
+// number in [minSeq, maxSeq] in ascending arrival order, while bounding the
+// cumulative byte cost of the returned items to at most maxBytes.  when
+// maxBytes <= 0 it imposes no byte bound.  when maxBytes > 0, each item's cost
+// is perItemOverhead + len(item.ID) + len(item.Value) if perItemOverhead > 0,
+// or len(item.Value) otherwise.  scanning stops before adding an item that
+// would push the total past maxBytes and reports truncated as true so callers
+// can resume from items[len(items)-1].Seq + 1.  if the very first matching
+// item exceeds maxBytes it returns (nil, false, ErrTooLarge).
+func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
 	if !validKey(&k, KindList) {
-		return nil, ErrInvalidKey
+		return nil, false, ErrInvalidKey
 	}
-	if maxSeq == 0 {
-		return nil, nil
+	if maxSeq == 0 || minSeq > maxSeq {
+		return nil, false, nil
 	}
 	st := t.stripeOf(&k)
 	var known uint64
@@ -200,7 +214,7 @@ func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			known = wait
 			continue
@@ -209,32 +223,32 @@ func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64
 			st.mu.Unlock()
 			meta, ok, err := t.eng.GetMeta(k)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
-				return nil, nil
+				return nil, false, nil
 			}
-			return t.scanEngineList(k, limit, maxSeq, maxBytes)
+			return t.scanEngineList(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
 		}
 
 		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
 			st.mu.Unlock()
-			return nil, nil
+			return nil, false, nil
 		}
 
 		// copy staged mutations under the stripe lock so the engine scan runs
 		// without holding the lock and never touches a released overlay rec.
 		rLSN := r.lsn
-		snap := snapshotOverlayLocked(r, limit, maxSeq, maxBytes)
+		snap := snapshotOverlayLocked(r, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
 		st.mu.Unlock()
 		if snap.cleared {
 			if snap.tooLarge {
-				return nil, ErrTooLarge
+				return nil, false, ErrTooLarge
 			}
-			return snap.items, nil
+			return snap.items, snap.truncated, nil
 		}
 
-		items, err := t.mergeOverlayAndEngine(k, limit, maxSeq, maxBytes, snap)
+		items, truncated, err := t.mergeOverlayAndEngine(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap)
 		st.mu.Lock()
 		cur := st.recs[k]
 		stale := t.committed.Load() != committed && (cur != r || cur.lsn != rLSN)
@@ -242,18 +256,29 @@ func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64
 		if stale {
 			continue
 		}
-		return items, err
+		return items, truncated, err
 	}
 }
 
-func (t *Table) scanEngineList(k Key, limit int, maxSeq uint64, maxBytes int) ([]Item, error) {
+func peekItemCost(idLen, valLen, perItemOverhead int) int {
+	if perItemOverhead > 0 {
+		return perItemOverhead + idLen + valLen
+	}
+	return valLen
+}
+
+func (t *Table) scanEngineList(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
 	var out []Item
 	var totalBytes int
 	var tooLarge bool
-	err := t.eng.ScanListItems(k, 0, maxSeq, func(seq uint64, id string, val []byte) bool {
-		if maxBytes > 0 && totalBytes+len(val) > maxBytes {
+	var truncated bool
+	err := t.eng.ScanListItems(k, minSeq, maxSeq, func(seq uint64, id string, val []byte) bool {
+		cost := peekItemCost(len(id), len(val), perItemOverhead)
+		if maxBytes > 0 && totalBytes+cost > maxBytes {
 			if len(out) == 0 {
 				tooLarge = true
+			} else {
+				truncated = true
 			}
 			return false
 		}
@@ -262,34 +287,35 @@ func (t *Table) scanEngineList(k Key, limit int, maxSeq uint64, maxBytes int) ([
 			Seq:   seq,
 			Value: bytes.Clone(val),
 		})
-		totalBytes += len(val)
+		totalBytes += cost
 		return limit <= 0 || len(out) < limit
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if tooLarge {
-		return nil, ErrTooLarge
+		return nil, false, ErrTooLarge
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 type overlayListItem struct {
-	item   Item
-	valLen int
+	item Item
+	cost int
 }
 
 type overlayListSnap struct {
-	cleared  bool
-	tooLarge bool
-	items    []Item
-	ov       []overlayListItem
-	dels     map[uint64]struct{}
+	cleared   bool
+	tooLarge  bool
+	truncated bool
+	items     []Item
+	ov        []overlayListItem
+	dels      map[uint64]struct{}
 }
 
 // snapshotOverlayLocked copies the overlay list mutations at or before r up to
 // the first clear or delete barrier.  the caller has the stripe lock.
-func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overlayListSnap {
+func snapshotOverlayLocked(r *rec, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) overlayListSnap {
 	var (
 		cleared bool
 		puts    map[uint64]*rec
@@ -298,7 +324,7 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 	for p := r; p != nil; p = p.older {
 		switch p.op {
 		case OpPutListItem:
-			if p.itemSeq > maxSeq {
+			if p.itemSeq < minSeq || p.itemSeq > maxSeq {
 				continue
 			}
 			if _, del := dels[p.itemSeq]; del {
@@ -312,7 +338,7 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 			}
 			puts[p.itemSeq] = p
 		case OpDeleteListItem:
-			if p.itemSeq > maxSeq {
+			if p.itemSeq < minSeq || p.itemSeq > maxSeq {
 				continue
 			}
 			if _, seen := puts[p.itemSeq]; seen {
@@ -333,6 +359,7 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 	if cleared {
 		var items []Item
 		var tooLarge bool
+		var truncated bool
 		if len(puts) > 0 {
 			putRecs := make([]*rec, 0, len(puts))
 			for _, p := range puts {
@@ -347,9 +374,12 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 			items = make([]Item, 0, len(putRecs))
 			totalBytes := 0
 			for _, p := range putRecs {
-				if maxBytes > 0 && totalBytes+len(p.val) > maxBytes {
+				cost := peekItemCost(int(p.itemIDLen), len(p.val), perItemOverhead)
+				if maxBytes > 0 && totalBytes+cost > maxBytes {
 					if len(items) == 0 {
 						tooLarge = true
+					} else {
+						truncated = true
 					}
 					break
 				}
@@ -358,13 +388,14 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 					Seq:   p.itemSeq,
 					Value: bytes.Clone(p.val),
 				})
-				totalBytes += len(p.val)
+				totalBytes += cost
 			}
 		}
 		return overlayListSnap{
-			cleared:  true,
-			tooLarge: tooLarge,
-			items:    items,
+			cleared:   true,
+			tooLarge:  tooLarge,
+			truncated: truncated,
+			items:     items,
 		}
 	}
 
@@ -383,13 +414,14 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 		ov = make([]overlayListItem, 0, len(putRecs))
 		totalBytes := 0
 		for _, p := range putRecs {
-			if maxBytes > 0 && totalBytes+len(p.val) > maxBytes {
-				// Record the boundary item's sequence and value length without
+			cost := peekItemCost(int(p.itemIDLen), len(p.val), perItemOverhead)
+			if maxBytes > 0 && totalBytes+cost > maxBytes {
+				// Record the boundary item's sequence and byte cost without
 				// cloning its payload; any later overlay item cannot fit once
 				// merge reaches this sequence.
 				ov = append(ov, overlayListItem{
-					item:   Item{Seq: p.itemSeq},
-					valLen: len(p.val),
+					item: Item{Seq: p.itemSeq},
+					cost: cost,
 				})
 				break
 			}
@@ -399,9 +431,9 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 					Seq:   p.itemSeq,
 					Value: bytes.Clone(p.val),
 				},
-				valLen: len(p.val),
+				cost: cost,
 			})
-			totalBytes += len(p.val)
+			totalBytes += cost
 		}
 	}
 	return overlayListSnap{
@@ -410,15 +442,18 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overl
 	}
 }
 
-func (t *Table) mergeOverlayAndEngine(k Key, limit int, maxSeq uint64, maxBytes int, snap overlayListSnap) ([]Item, error) {
+func (t *Table) mergeOverlayAndEngine(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int, snap overlayListSnap) ([]Item, bool, error) {
 	var out []Item
 	var totalBytes int
 	var tooLarge bool
+	var truncated bool
 	var stopped bool
-	tryAppend := func(seq uint64, id string, val []byte, valLen int, clone bool) bool {
-		if maxBytes > 0 && totalBytes+valLen > maxBytes {
+	tryAppend := func(seq uint64, id string, val []byte, cost int, clone bool) bool {
+		if maxBytes > 0 && totalBytes+cost > maxBytes {
 			if len(out) == 0 {
 				tooLarge = true
+			} else {
+				truncated = true
 			}
 			stopped = true
 			return false
@@ -432,19 +467,19 @@ func (t *Table) mergeOverlayAndEngine(k Key, limit int, maxSeq uint64, maxBytes 
 			Seq:   seq,
 			Value: v,
 		})
-		totalBytes += valLen
+		totalBytes += cost
 		return true
 	}
 
 	oi := 0
-	err := t.eng.ScanListItems(k, 0, maxSeq, func(seq uint64, id string, val []byte) bool {
+	err := t.eng.ScanListItems(k, minSeq, maxSeq, func(seq uint64, id string, val []byte) bool {
 		for oi < len(snap.ov) && snap.ov[oi].item.Seq < seq {
 			if limit > 0 && len(out) >= limit {
 				stopped = true
 				return false
 			}
 			o := snap.ov[oi]
-			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.valLen, false) {
+			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.cost, false) {
 				return false
 			}
 			oi++
@@ -458,12 +493,13 @@ func (t *Table) mergeOverlayAndEngine(k Key, limit int, maxSeq uint64, maxBytes 
 		}
 		if oi < len(snap.ov) && snap.ov[oi].item.Seq == seq {
 			o := snap.ov[oi]
-			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.valLen, false) {
+			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.cost, false) {
 				return false
 			}
 			oi++
 		} else {
-			if !tryAppend(seq, id, val, len(val), true) {
+			cost := peekItemCost(len(id), len(val), perItemOverhead)
+			if !tryAppend(seq, id, val, cost, true) {
 				return false
 			}
 		}
@@ -474,21 +510,21 @@ func (t *Table) mergeOverlayAndEngine(k Key, limit int, maxSeq uint64, maxBytes 
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !stopped {
 		for oi < len(snap.ov) && (limit <= 0 || len(out) < limit) {
 			o := snap.ov[oi]
-			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.valLen, false) {
+			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.cost, false) {
 				break
 			}
 			oi++
 		}
 	}
 	if tooLarge {
-		return nil, ErrTooLarge
+		return nil, false, ErrTooLarge
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 type removeTarget struct {
@@ -502,6 +538,9 @@ func (t *Table) Remove(ctx context.Context, req RemoveReq) error {
 	k := &req.Key
 	if !validKey(k, KindList) {
 		return ErrInvalidKey
+	}
+	if len(req.IDs) > MaxRemoveIDs {
+		return fmt.Errorf("statestore/kvstore: remove id count %d exceeds maximum %d: %w", len(req.IDs), MaxRemoveIDs, statestore.ErrInvalidArg)
 	}
 	for i := range req.IDs {
 		if !ValidPart(req.IDs[i]) {
