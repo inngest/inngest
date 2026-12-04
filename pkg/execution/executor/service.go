@@ -48,7 +48,7 @@ func WithExecutionManager(l cqrs.Manager) func(s *Service) {
 	}
 }
 
-func WithState(sm state.Manager) func(s *Service) {
+func WithState(sm sv2.RunService) func(s *Service) {
 	return func(s *Service) {
 		s.state = sm
 	}
@@ -145,7 +145,7 @@ type Service struct {
 	// data provides an interface for data access
 	data cqrs.Manager
 	// state allows us to record step results
-	state state.Manager
+	state sv2.RunService
 	// queue allows us to enqueue next steps.
 	queue queue.Queue
 	// queueProcessor owns queue worker lifecycle.
@@ -589,8 +589,20 @@ func (s *Service) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Can
 	}
 
 	// Get the metadata to check if the run has started.
-	metadata, err := s.state.Metadata(ctx, consts.DevServerAccountID, runID)
-	if err != nil && (errors.Is(err, state.ErrRunNotFound) || errors.Is(err, sv2.ErrMetadataNotFound)) {
+	metadataAcctID := c.AccountID
+	if metadataAcctID == uuid.Nil {
+		metadataAcctID = consts.DevServerAccountID
+	}
+	metadata, err := s.state.LoadMetadata(ctx, sv2.ID{
+		RunID:      runID,
+		FunctionID: c.FunctionID,
+		Tenant: sv2.Tenant{
+			AccountID: metadataAcctID,
+			EnvID:     c.WorkspaceID,
+			AppID:     c.AppID,
+		},
+	}, sv2.OmitStackAndStepMetrics())
+	if err != nil && sv2.IsRunNotFound(err) {
 		// already gone, do nothing
 		return nil
 	}
@@ -599,7 +611,7 @@ func (s *Service) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Can
 		return fmt.Errorf("error loading metadata for cancellation: %w", err)
 	}
 
-	jobStarteddAt := metadata.StartedAt
+	jobStarteddAt := metadata.Config.StartedAt
 	timeSinceStart := time.Since(jobStarteddAt)
 	if timeSinceStart > *timeout {
 		// cancel the run
@@ -668,8 +680,20 @@ func (s *Service) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Canc
 	}
 
 	// Get the metadata to check if the run has started.
-	metadata, err := s.state.Metadata(ctx, consts.DevServerAccountID, runID)
-	if err != nil && (errors.Is(err, state.ErrRunNotFound) || errors.Is(err, sv2.ErrMetadataNotFound)) {
+	metadataAcctID := c.AccountID
+	if metadataAcctID == uuid.Nil {
+		metadataAcctID = consts.DevServerAccountID
+	}
+	metadata, err := s.state.LoadMetadata(ctx, sv2.ID{
+		RunID:      runID,
+		FunctionID: c.FunctionID,
+		Tenant: sv2.Tenant{
+			AccountID: metadataAcctID,
+			EnvID:     c.WorkspaceID,
+			AppID:     c.AppID,
+		},
+	}, sv2.OmitStackAndStepMetrics())
+	if err != nil && sv2.IsRunNotFound(err) {
 		// already gone.
 		return nil
 	}
@@ -679,7 +703,7 @@ func (s *Service) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Canc
 	}
 
 	// start timeout does not affect already started runs.
-	if !metadata.StartedAt.IsZero() {
+	if !metadata.Config.StartedAt.IsZero() {
 		return nil
 	}
 	jobEnqueuedAt := ulid.Time(runID.Time())
@@ -759,14 +783,13 @@ func (s *Service) handleEagerCancelBacklog(ctx context.Context, c cqrs.Cancellat
 		// Check if it's a run
 		if !qi.Data.Identifier.RunID.IsZero() {
 			if c.If != nil {
-				st, err := s.state.Load(ctx, c.AccountID, qi.Data.Identifier.RunID)
+				evt, err := s.loadFirstEventForCancellation(ctx, c, qi.Data.Identifier)
 				if err != nil {
 					l.Error("error loading state for cancellation", "error", err, "queue_item", qi)
 					return fmt.Errorf("error loading state for cancellation: %w", err)
 				}
 
-				event := st.Event()
-				ok, err := expressions.EvaluateBoolean(ctx, *c.If, map[string]any{"event": event})
+				ok, err := expressions.EvaluateBoolean(ctx, *c.If, map[string]any{"event": evt})
 				if err != nil {
 					// NOTE: log but don't exit here, since we want to conitnue
 					l.Error("error evaluating cancellation expression", "error", err, "queue_item", qi)
@@ -871,14 +894,13 @@ func (s *Service) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellat
 		}
 
 		if c.If != nil {
-			st, err := s.state.Load(ctx, c.AccountID, qi.Data.Identifier.RunID)
+			evt, err := s.loadFirstEventForCancellation(ctx, c, qi.Data.Identifier)
 			if err != nil {
 				l.Warn("error loading state for cancellation", "error", err, "queue_item", qi)
 				continue
 			}
 
-			event := st.Event()
-			ok, err := expressions.EvaluateBoolean(ctx, *c.If, map[string]any{"event": event})
+			ok, err := expressions.EvaluateBoolean(ctx, *c.If, map[string]any{"event": evt})
 			if err != nil {
 				// NOTE: log but don't exit here, since we want to conitnue
 				l.Error("error evaluating cancellation expression", "error", err, "queue_item", qi)
@@ -899,6 +921,30 @@ func (s *Service) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellat
 		}
 	}
 	return nil
+}
+
+// loadFirstEventForCancellation loads and decodes the triggering event of a run
+// so conditional cancellation expressions can evaluate against it.
+func (s *Service) loadFirstEventForCancellation(ctx context.Context, c cqrs.Cancellation, v1id state.Identifier) (map[string]any, error) {
+	id := sv2.IDFromV1(v1id)
+	if id.Tenant.AccountID == uuid.Nil {
+		id.Tenant.AccountID = c.AccountID
+	}
+	if id.FunctionID == uuid.Nil {
+		id.FunctionID = c.FunctionID
+	}
+	events, err := s.state.LoadEvents(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(events) == 0 {
+		return nil, state.ErrEventNotFound
+	}
+	var evt map[string]any
+	if err := json.Unmarshal(events[0], &evt); err != nil {
+		return nil, fmt.Errorf("error unmarshalling event: %w", err)
+	}
+	return evt, nil
 }
 
 func (s *Service) handleCronHealthCheck(ctx context.Context, item queue.Item) error {

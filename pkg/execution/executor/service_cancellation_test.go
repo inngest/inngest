@@ -162,15 +162,15 @@ func TestEagerBulkCancellationNoPartition(t *testing.T) {
 }
 
 type bulkCancellationState struct {
-	state.Manager
+	sv2.RunService
 	failRun ulid.ULID
 }
 
-func (s bulkCancellationState) Load(_ context.Context, _ uuid.UUID, runID ulid.ULID) (state.State, error) {
-	if runID == s.failRun {
+func (s bulkCancellationState) LoadEvents(_ context.Context, id sv2.ID) ([]json.RawMessage, error) {
+	if id.RunID == s.failRun {
 		return nil, errors.New("load failed")
 	}
-	return state.NewStateInstance(state.Identifier{RunID: runID}, state.Metadata{}, []map[string]any{{"data": map[string]any{"cancel": true}}}, nil, nil), nil
+	return []json.RawMessage{json.RawMessage(`{"data":{"cancel":true}}`)}, nil
 }
 
 func TestEagerBulkCancellationContinuesAfterItemError(t *testing.T) {

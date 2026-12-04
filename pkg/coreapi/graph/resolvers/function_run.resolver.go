@@ -16,7 +16,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/executor"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	statev1 "github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/history_reader"
 	"github.com/inngest/inngest/pkg/run"
@@ -30,12 +29,12 @@ const (
 )
 
 func (r *functionRunResolver) PendingSteps(ctx context.Context, obj *models.FunctionRun) (*int, error) {
-	randomId := uuid.UUID{}
-
-	md, err := r.Runner.StateManager().Metadata(ctx, randomId, ulid.MustParse(obj.ID))
+	md, err := r.Runner.StateManager().LoadMetadata(ctx, state.ID{
+		RunID: ulid.MustParse(obj.ID),
+	}, state.OmitStackAndStepMetrics())
 	if err != nil {
 		zero := 0
-		if errors.Is(err, statev1.ErrRunNotFound) {
+		if state.IsRunNotFound(err) {
 			return &zero, nil
 		}
 		return nil, fmt.Errorf("Run ID not found: %w", err)
@@ -43,11 +42,11 @@ func (r *functionRunResolver) PendingSteps(ctx context.Context, obj *models.Func
 	pending, _ := r.QueueReader.OutstandingJobCount(
 		ctx,
 		queue.Scope{
-			AccountID:  md.Identifier.AccountID,
-			EnvID:      md.Identifier.WorkspaceID,
-			FunctionID: md.Identifier.WorkflowID,
+			AccountID:  md.ID.Tenant.AccountID,
+			EnvID:      md.ID.Tenant.EnvID,
+			FunctionID: md.ID.FunctionID,
 		},
-		md.Identifier.RunID,
+		md.ID.RunID,
 	)
 	return &pending, nil
 }

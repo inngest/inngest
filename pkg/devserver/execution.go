@@ -352,17 +352,17 @@ func newExecutor(p executorParams) (execution.Executor, error) {
 type executorServiceParams struct {
 	fx.In
 
-	Opts      StartOpts
-	Log       logger.Logger
-	CQRS      cqrs.Manager
-	State     state.Manager
-	Queue     queueProcessor
-	Registry  queue.ShardRegistryController
-	Executor  execution.Executor
-	Batcher   batch.BatchManager
-	Debouncer debounce.Debouncer
-	Croner    cron.CronManager
-	Publisher pubsub.Publisher
+	Opts       StartOpts
+	Log        logger.Logger
+	CQRS       cqrs.Manager
+	RunService sv2.RunService
+	Queue      queueProcessor
+	Registry   queue.ShardRegistryController
+	Executor   execution.Executor
+	Batcher    batch.BatchManager
+	Debouncer  debounce.Debouncer
+	Croner     cron.CronManager
+	Publisher  pubsub.Publisher
 }
 
 // newExecutorTask runs the jobs on the queue, such as steps and crons.
@@ -370,7 +370,7 @@ func newExecutorTask(p executorServiceParams) (servicefx.Task, error) {
 	svc, err := executor.NewService(
 		p.Opts.Config,
 		executor.WithExecutionManager(p.CQRS),
-		executor.WithState(p.State),
+		executor.WithState(p.RunService),
 		executor.WithServiceQueueProcessor(p.Queue),
 		executor.WithServiceExecutor(p.Executor),
 		executor.WithServiceBatcher(p.Batcher),
@@ -393,17 +393,17 @@ func newExecutorTask(p executorServiceParams) (servicefx.Task, error) {
 type runnerParams struct {
 	fx.In
 
-	Context   context.Context
-	Opts      StartOpts
-	Log       logger.Logger
-	CQRS      cqrs.Manager
-	Executor  execution.Executor
-	Pauses    pauses.Manager
-	State     state.Manager
-	Batcher   batch.BatchManager
-	Croner    cron.CronManager
-	Publisher pubsub.Publisher
-	DualWrite *dualWrite
+	Context    context.Context
+	Opts       StartOpts
+	Log        logger.Logger
+	CQRS       cqrs.Manager
+	Executor   execution.Executor
+	Pauses     pauses.Manager
+	RunService sv2.RunService
+	Batcher    batch.BatchManager
+	Croner     cron.CronManager
+	Publisher  pubsub.Publisher
+	DualWrite  *dualWrite
 }
 
 // newRunner creates the runner, which starts the function runs that events
@@ -416,7 +416,7 @@ func newRunner(p runnerParams) (runner.Runner, error) {
 		runner.WithExecutor(p.Executor),
 		runner.WithExecutionManager(p.CQRS),
 		runner.WithPauseManager(p.Pauses),
-		runner.WithStateManager(p.State),
+		runner.WithStateManager(p.RunService),
 		runner.WithBatchManager(p.Batcher),
 		runner.WithCronManager(p.Croner),
 		runner.WithPublisher(p.Publisher),

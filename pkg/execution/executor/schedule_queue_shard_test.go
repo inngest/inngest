@@ -170,7 +170,7 @@ func TestDeleteStateOnFinalRoutingError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mgr := &routingDeleteStateManager{}
+			mgr := &queueRoutingRunService{}
 			s := &Service{state: mgr}
 			item := queue.Item{
 				Attempt:     tt.attempt,
@@ -184,17 +184,7 @@ func TestDeleteStateOnFinalRoutingError(t *testing.T) {
 				return
 			}
 			require.Len(t, mgr.deleted, 1)
-			require.Equal(t, routingErr.ID, sv2.IDFromV1(mgr.deleted[0]))
+			require.Equal(t, routingErr.ID, mgr.deleted[0])
 		})
 	}
-}
-
-type routingDeleteStateManager struct {
-	state.Manager
-	deleted []state.Identifier
-}
-
-func (m *routingDeleteStateManager) Delete(_ context.Context, i state.Identifier, _ ...state.DeleteOption) error {
-	m.deleted = append(m.deleted, i)
-	return nil
 }

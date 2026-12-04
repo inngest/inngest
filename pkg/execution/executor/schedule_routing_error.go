@@ -6,7 +6,6 @@ import (
 
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/oklog/ulid/v2"
@@ -57,18 +56,12 @@ func (s *Service) deleteStateOnFinalRoutingError(ctx context.Context, item queue
 		return
 	}
 
-	id := state.Identifier{
-		RunID:       routingErr.ID.RunID,
-		WorkflowID:  routingErr.ID.FunctionID,
-		WorkspaceID: routingErr.ID.Tenant.EnvID,
-		AccountID:   routingErr.ID.Tenant.AccountID,
-		AppID:       routingErr.ID.Tenant.AppID,
-	}
-	if derr := s.state.Delete(context.WithoutCancel(ctx), id); derr != nil && !errors.Is(derr, state.ErrRunNotFound) {
+	id := routingErr.ID
+	if derr := s.state.Delete(context.WithoutCancel(ctx), id); derr != nil && !sv2.IsRunNotFound(derr) {
 		logger.StdlibLogger(ctx).ReportError(derr, "error deleting run state after final queue routing failure",
 			logger.WithErrorReportTags(map[string]string{
 				"run_id":     id.RunID.String(),
-				"account_id": id.AccountID.String(),
+				"account_id": id.Tenant.AccountID.String(),
 			}),
 		)
 	}

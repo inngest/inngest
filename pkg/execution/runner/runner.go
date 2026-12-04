@@ -26,6 +26,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/expressions"
 	"github.com/inngest/inngest/pkg/inngest"
@@ -56,7 +57,7 @@ type Runner interface {
 	// This allows publishing of events to local CQRS for development.
 	event.Publisher
 
-	StateManager() state.Manager
+	StateManager() sv2.RunService
 	InitializeCrons(ctx context.Context) error
 }
 
@@ -84,7 +85,7 @@ func WithPauseManager(pm pauses.Manager) func(s *svc) {
 	}
 }
 
-func WithStateManager(sm state.Manager) func(s *svc) {
+func WithStateManager(sm sv2.RunService) func(s *svc) {
 	return func(s *svc) {
 		s.state = sm
 	}
@@ -136,10 +137,11 @@ func NewService(ctx context.Context, c config.Config, opts ...Opt) (Runner, erro
 	}
 
 	if s.state == nil {
-		s.state, err = s.config.State.Service.Concrete.SingleClusterManager(ctx, nil)
+		sm, err := s.config.State.Service.Concrete.SingleClusterManager(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
+		s.state = redis_state.MustRunServiceV2(sm)
 	}
 
 	return s, nil
@@ -167,7 +169,7 @@ type svc struct {
 	// from events.
 	data cqrs.Manager
 	// state allows the creation of new function runs.
-	state state.Manager
+	state sv2.RunService
 	// pauses allows management of pauses, used to resume function runs on matching events.
 	pm pauses.Manager
 	// batcher handles batch operations
@@ -293,7 +295,7 @@ func (s *svc) InitializeCrons(ctx context.Context) error {
 	return s.croner.EnqueueNextHealthCheck(ctx)
 }
 
-func (s *svc) StateManager() state.Manager {
+func (s *svc) StateManager() sv2.RunService {
 	return s.state
 }
 
