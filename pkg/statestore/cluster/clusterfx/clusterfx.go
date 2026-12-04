@@ -236,8 +236,8 @@ func (c Config) Validate() error {
 	if c.KVCacheBytes < 0 {
 		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.KVCacheBytes)
 	}
-	if c.KVMemTableBytes < 0 {
-		return fmt.Errorf("clusterfx: KVMemTableBytes must be >= 0, got %d", c.KVMemTableBytes)
+	if err := cluster.ValidateKVMemTableBytes(c.KVMemTableBytes); err != nil {
+		return fmt.Errorf("clusterfx: %w", err)
 	}
 	if c.ReplicationFactor < 0 || c.ReplicationFactor > 3 {
 		return fmt.Errorf("clusterfx: ReplicationFactor must be between 0 and 3, got %d", c.ReplicationFactor)
@@ -363,6 +363,12 @@ func (c Config) estimateKVReplicasPerNode() int {
 	if c.KVShardCount <= 0 {
 		return 0
 	}
+	// A node joining an existing cluster via Seeds, Join, or NoBootstrap without
+	// an explicit cluster size does not know how many KV-capable nodes exist yet.
+	// Validate at least one replica here and enforce the exact count at mount time.
+	if (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0 {
+		return 1
+	}
 	rf := c.effectiveRF()
 	nodes := c.effectiveBootstrapExpect()
 	if nodes < rf {
@@ -440,6 +446,7 @@ type Store struct {
 
 	metricsMu        sync.Mutex
 	emittedShardKeys map[shardGaugeKey]struct{}
+	lastKVMetrics    cluster.KVNodeMetrics
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx

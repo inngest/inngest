@@ -176,9 +176,98 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 		PkgName: metricsPkgName,
 	})
 
+	s.flushKVMetrics(ctx, open)
+
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rc.FlushMetrics(ctx)
 	}
+}
+
+func (s *Store) flushKVMetrics(ctx context.Context, open bool) {
+	var (
+		kv                 cluster.KVNodeMetrics
+		pressureWakesDelta int64
+		persistErrorsDelta int64
+		sweepRunsDelta     int64
+		sweepDeletedDelta  int64
+		sweepErrorsDelta   int64
+	)
+	if node := s.nodePtr.Load(); node != nil {
+		kv = node.KVMetrics()
+		s.metricsMu.Lock()
+		prev := s.lastKVMetrics
+		if kv.OverlayPressureWakes >= prev.OverlayPressureWakes {
+			pressureWakesDelta = int64(kv.OverlayPressureWakes - prev.OverlayPressureWakes)
+		}
+		if kv.PersistErrors >= prev.PersistErrors {
+			persistErrorsDelta = int64(kv.PersistErrors - prev.PersistErrors)
+		}
+		if kv.SweepPasses >= prev.SweepPasses {
+			sweepRunsDelta = int64(kv.SweepPasses - prev.SweepPasses)
+		}
+		if kv.SweepKeysDeleted >= prev.SweepKeysDeleted {
+			sweepDeletedDelta = int64(kv.SweepKeysDeleted - prev.SweepKeysDeleted)
+		}
+		if kv.SweepErrors >= prev.SweepErrors {
+			sweepErrorsDelta = int64(kv.SweepErrors - prev.SweepErrors)
+		}
+		s.lastKVMetrics = kv
+		s.metricsMu.Unlock()
+	}
+
+	var (
+		overlayBytes     int64
+		applyLagLSN      int64
+		persistLatencyMS int64
+	)
+	if open {
+		overlayBytes = kv.OverlayBytes
+		applyLagLSN = int64(kv.MaxApplyLagLSN)
+		persistLatencyMS = time.Duration(kv.LastPersistLatencyNS).Milliseconds()
+	}
+
+	metrics.RecordCounterMetric(ctx, pressureWakesDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_overlay_pressure_wakes_total",
+		Description: "Total number of KV overlay-pressure commit-persist wake signals",
+	})
+	metrics.RecordGaugeMetric(ctx, overlayBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_overlay_bytes",
+		Description: "Current total KV overlay bytes across mounted KV shards",
+		Unit:        "By",
+	})
+	metrics.RecordGaugeMetric(ctx, applyLagLSN, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_apply_lag_lsn",
+		Description: "Maximum committed-minus-applied LSN lag across mounted KV shards",
+	})
+	metrics.RecordGaugeMetric(ctx, persistLatencyMS, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_persist_latency_ms",
+		Description: "Duration in milliseconds of the most recent KV commit checkpoint persist",
+		Unit:        "ms",
+	})
+	metrics.RecordCounterMetric(ctx, persistErrorsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_persist_errors_total",
+		Description: "Total number of failed KV commit checkpoint persist calls",
+	})
+	metrics.RecordCounterMetric(ctx, sweepRunsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_sweep_runs_total",
+		Description: "Total number of KV TTL sweep passes executed on primary shards",
+	})
+	metrics.RecordCounterMetric(ctx, sweepDeletedDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_sweep_keys_deleted_total",
+		Description: "Total number of expired KV keys deleted by TTL sweep passes",
+	})
+	metrics.RecordCounterMetric(ctx, sweepErrorsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_sweep_errors_total",
+		Description: "Total number of unexpected KV TTL sweep errors",
+	})
 }
 
 func shardKindLabel(k cluster.ShardKind) string {

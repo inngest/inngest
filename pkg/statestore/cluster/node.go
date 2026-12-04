@@ -133,6 +133,7 @@ type mountedShard struct {
 	eng           *engine.Engine
 	idem          *IdemStore
 	kv            *KVShard
+	kvPebble      bool
 	kvBulkReadSem chan struct{}
 	store         shardStore
 	snap          FileSnapshotStore
@@ -220,18 +221,19 @@ type Node struct {
 	reconcileNextRetryMono time.Duration
 	reconcileBackoff       time.Duration
 	lastShardLeases        map[uint32]cachedShardLease
-	lastLeaderNowMS int64
-	started         bool
-	closed          bool
-	nodeCtx         context.Context
-	nodeCancel      context.CancelFunc
-	reportWakeCh    chan struct{}
-	kvPersistWakeCh chan struct{}
-	tombstoneCh     chan engine.DeletedTombstoneInfo
+	lastLeaderNowMS        int64
+	started                bool
+	closed                 bool
+	nodeCtx                context.Context
+	nodeCancel             context.CancelFunc
+	reportWakeCh           chan struct{}
+	kvPersistWakeCh        chan struct{}
+	tombstoneCh            chan engine.DeletedTombstoneInfo
 
 	kvCacheMu     sync.Mutex
 	kvSharedCache *pebble.Cache
 	kvOwnedCache  bool
+	kvMetrics     kvNodeMetricsState
 
 	bgWG sync.WaitGroup
 }
@@ -1155,6 +1157,10 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		}
 	}
 
+	if tbl.Version > 0 && len(tbl.Shards) > 0 {
+		n.forgetOrphanWALShards(assignedSet)
+	}
+
 	if firstErr == nil && tbl.Version > 0 {
 		n.mu.Lock()
 		if tbl.Version > n.reconciledVer {
@@ -1202,19 +1208,19 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 	}
 
 	repCfg := ReplicaConfig{
-		ShardID:                 sr.ShardID,
-		Kind:                    sr.Kind,
-		NodeID:                  n.cfg.NodeID,
-		BootID:                  n.cfg.BootID,
-		SelfAddr:                n.cfg.Addr,
-		Clock:                   n.clock,
-		WALCoord:                n.walCoord,
-		Coordinator:             n.coord,
-		ProposeFunc:             n.proposeForward,
-		LeaderShrinkFunc:        n.forwardLeaderTimeoutShrink,
-		Controller:              n.cfg.Controller,
-		Transport:               n.transport,
-		ResolveAddr:             n.resolveNodeAddrCurrent,
+		ShardID:          sr.ShardID,
+		Kind:             sr.Kind,
+		NodeID:           n.cfg.NodeID,
+		BootID:           n.cfg.BootID,
+		SelfAddr:         n.cfg.Addr,
+		Clock:            n.clock,
+		WALCoord:         n.walCoord,
+		Coordinator:      n.coord,
+		ProposeFunc:      n.proposeForward,
+		LeaderShrinkFunc: n.forwardLeaderTimeoutShrink,
+		Controller:       n.cfg.Controller,
+		Transport:        n.transport,
+		ResolveAddr:      n.resolveNodeAddrCurrent,
 		WakeReport: func() {
 			select {
 			case n.reportWakeCh <- struct{}{}:
@@ -1331,6 +1337,11 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 		// forgotten. If the wipe wrote its install marker, the next start of
 		// the shard discards local files and catches up.
 		if err := snap.WipeForInstall(); err != nil {
+			slog.Warn("cluster: unmount shard wipe failed",
+				"node_id", n.cfg.NodeID,
+				"shard_id", ms.shardID,
+				"err", err,
+			)
 			_ = ms.closeStore()
 			return
 		}
@@ -1345,6 +1356,11 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 			// loses the keys in idem.snap. On an error the files stay as they
 			// are and the shard is not forgotten.
 			if err := w.AppendShardReset(ms.shardID, 0, 0, 0); err != nil {
+				slog.Warn("cluster: unmount shard wal reset failed",
+					"node_id", n.cfg.NodeID,
+					"shard_id", ms.shardID,
+					"err", err,
+				)
 				if ms.idem != nil {
 					_ = ms.idem.Close()
 				}
@@ -1360,6 +1376,43 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	}
 	if forgetWAL && n.walCoord != nil {
 		n.walCoord.ForgetShard(ms.shardID)
+	}
+}
+
+// forgetOrphanWALShards marks any WAL shard that is neither assigned to this
+// node in the latest routing table nor currently mounted as forgotten so
+// shards removed while this node was down (or after an unmount failure) do not
+// pin sealed shared-WAL segments forever.
+func (n *Node) forgetOrphanWALShards(assignedSet map[uint32]ShardRow) {
+	if n.walCoord == nil {
+		return
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return
+	}
+	for shardID := range w.AllShardStates() {
+		if _, assigned := assignedSet[shardID]; assigned {
+			continue
+		}
+		n.mu.RLock()
+		closed := n.closed
+		_, mounted := n.replicas[shardID]
+		n.mu.RUnlock()
+		if closed {
+			return
+		}
+		if mounted || w.IsShardForgotten(shardID) {
+			continue
+		}
+		n.walCoord.ForgetShard(shardID)
+		if !w.IsShardForgotten(shardID) {
+			slog.Warn("cluster: failed to forget orphan wal shard",
+				"node_id", n.cfg.NodeID,
+				"shard_id", shardID,
+				"wal_halt_err", w.HaltErr(),
+			)
+		}
 	}
 }
 

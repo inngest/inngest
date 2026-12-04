@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -27,6 +28,12 @@ const (
 	// DefaultKVMemTableBytes is the Pebble memtable size of each mounted KV
 	// shard when NodeConfig.KVMemTableBytes is zero.
 	DefaultKVMemTableBytes int = kvpebble.DefaultMemTableBytes
+	// MinKVMemTableBytes is the minimum allowed per-shard Pebble memtable size
+	// (1 MiB) when explicitly configured.
+	MinKVMemTableBytes int64 = 1 << 20
+	// MaxKVMemTableBytes is the maximum allowed per-shard Pebble memtable size
+	// (< 4 GiB, matching Pebble's memtable size limit).
+	MaxKVMemTableBytes int64 = (4 << 30) - 1
 	// DefaultKVOverlayBytes is the default per-shard KV overlay memory budget (128 MiB).
 	DefaultKVOverlayBytes int64 = 128 << 20
 	// DefaultKVCommitPersistInterval is the default periodic interval for the
@@ -47,12 +54,26 @@ const (
 	defaultKVMaxConcurrentBulkReadsPerShard = 32
 )
 
+// ValidateKVMemTableBytes verifies that memTableBytes is either 0 (use default)
+// or within [MinKVMemTableBytes, MaxKVMemTableBytes].
+func ValidateKVMemTableBytes(memTableBytes int) error {
+	if memTableBytes == 0 {
+		return nil
+	}
+	v := int64(memTableBytes)
+	if v < MinKVMemTableBytes || v > MaxKVMemTableBytes {
+		return fmt.Errorf("cluster: KVMemTableBytes must be 0 or in [%d, %d] (got %d): %w",
+			MinKVMemTableBytes, MaxKVMemTableBytes, memTableBytes, statestore.ErrInvalidArg)
+	}
+	return nil
+}
+
 func (c NodeConfig) validateKVConfig() error {
 	if c.KVCacheBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.KVCacheBytes must be >= 0 (got %d): %w", c.KVCacheBytes, statestore.ErrInvalidArg)
 	}
-	if c.KVMemTableBytes < 0 {
-		return fmt.Errorf("cluster: NodeConfig.KVMemTableBytes must be >= 0 (got %d): %w", c.KVMemTableBytes, statestore.ErrInvalidArg)
+	if err := ValidateKVMemTableBytes(c.KVMemTableBytes); err != nil {
+		return err
 	}
 	if c.KVMinBlockCacheBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.KVMinBlockCacheBytes must be >= 0 (got %d): %w", c.KVMinBlockCacheBytes, statestore.ErrInvalidArg)
@@ -148,8 +169,111 @@ func (n *Node) closeKVCache() {
 	n.kvCacheMu.Unlock()
 }
 
+// KVNodeMetrics reports operational counters and gauges across all KV shards
+// mounted on a Node.
+type KVNodeMetrics struct {
+	MountedShards        int
+	OverlayPressureWakes uint64
+	OverlayBytes         int64
+	OverlayBudgetBytes   int64
+	MaxApplyLagLSN       uint64
+	TotalApplyLagLSN     uint64
+	PersistCalls         uint64
+	PersistErrors        uint64
+	LastPersistLatencyNS int64
+	MaxPersistLatencyNS  int64
+	SweepPasses          uint64
+	SweepKeysDeleted     uint64
+	SweepErrors          uint64
+}
+
+type kvNodeMetricsState struct {
+	overlayPressureWakes atomic.Uint64
+	persistCalls         atomic.Uint64
+	persistErrors        atomic.Uint64
+	lastPersistLatencyNS atomic.Int64
+	maxPersistLatencyNS  atomic.Int64
+	sweepPasses          atomic.Uint64
+	sweepKeysDeleted     atomic.Uint64
+	sweepErrors          atomic.Uint64
+}
+
+func (n *Node) recordKVPersist(elapsedNS int64, err error) {
+	n.kvMetrics.persistCalls.Add(1)
+	if elapsedNS < 0 {
+		elapsedNS = 0
+	}
+	n.kvMetrics.lastPersistLatencyNS.Store(elapsedNS)
+	for {
+		prev := n.kvMetrics.maxPersistLatencyNS.Load()
+		if elapsedNS <= prev || n.kvMetrics.maxPersistLatencyNS.CompareAndSwap(prev, elapsedNS) {
+			break
+		}
+	}
+	if err != nil && !errors.Is(err, wal.ErrWALClosed) {
+		n.kvMetrics.persistErrors.Add(1)
+	}
+}
+
+// KVMetrics returns a point-in-time snapshot of KV operational metrics for all
+// KV shards mounted on this node.
+func (n *Node) KVMetrics() KVNodeMetrics {
+	kvShards := n.mountedKVShards()
+	var w *wal.WAL
+	if n.walCoord != nil {
+		w = n.walCoord.WAL()
+	}
+	out := KVNodeMetrics{
+		MountedShards:        len(kvShards),
+		OverlayPressureWakes: n.kvMetrics.overlayPressureWakes.Load(),
+		PersistCalls:         n.kvMetrics.persistCalls.Load(),
+		PersistErrors:        n.kvMetrics.persistErrors.Load(),
+		LastPersistLatencyNS: n.kvMetrics.lastPersistLatencyNS.Load(),
+		MaxPersistLatencyNS:  n.kvMetrics.maxPersistLatencyNS.Load(),
+		SweepPasses:          n.kvMetrics.sweepPasses.Load(),
+		SweepKeysDeleted:     n.kvMetrics.sweepKeysDeleted.Load(),
+		SweepErrors:          n.kvMetrics.sweepErrors.Load(),
+	}
+	for _, kv := range kvShards {
+		if tbl := kv.Table(); tbl != nil {
+			out.OverlayBytes += tbl.OverlayBytes()
+			out.OverlayBudgetBytes += tbl.OverlayBudget()
+		}
+		committed := kv.CommittedLSN()
+		if w != nil {
+			if wc := w.CommittedLSN(kv.ShardID()); wc > committed {
+				committed = wc
+			}
+		}
+		applied := kv.AppliedLSN()
+		if committed > applied {
+			lag := committed - applied
+			out.TotalApplyLagLSN += lag
+			if lag > out.MaxApplyLagLSN {
+				out.MaxApplyLagLSN = lag
+			}
+		}
+	}
+	return out
+}
+
+func (n *Node) mountedPebbleKVCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	count := 0
+	for _, ms := range n.replicas {
+		if ms.kv != nil && ms.kvPebble {
+			count++
+		}
+	}
+	return count
+}
+
 func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig) error {
-	var backend KVSnapshotEngine
+	var (
+		backend  KVSnapshotEngine
+		isPebble bool
+	)
 	if n.cfg.KVUseMemEngine || (n.cfg.DataDir == "" && n.cfg.KVPebbleFS == nil) {
 		if kvFS != nil {
 			backend = NewMemKVSnapshotterWithFS(nil, kvFS)
@@ -157,6 +281,15 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 			backend = NewMemKVSnapshotter(nil)
 		}
 	} else {
+		mountedPebbleKV := n.mountedPebbleKVCount()
+		if err := ValidateKVCacheBudget(
+			n.cfg.KVCacheBytes,
+			int64(n.cfg.KVMemTableBytes),
+			mountedPebbleKV+1,
+			n.cfg.KVMinBlockCacheBytes,
+		); err != nil {
+			return fmt.Errorf("cluster: mount kv shard %d: %w", sr.ShardID, err)
+		}
 		pfs := n.cfg.KVPebbleFS
 		if pfs == nil {
 			pfs = vfs.Default
@@ -190,6 +323,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		if err != nil {
 			return fmt.Errorf("cluster: create kv pebble snapshotter shard %d: %w", sr.ShardID, err)
 		}
+		isPebble = true
 	}
 
 	var w *wal.WAL
@@ -214,6 +348,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	}
 
 	ms.kv = kvShard
+	ms.kvPebble = isPebble
 	ms.kvBulkReadSem = make(chan struct{}, defaultKVMaxConcurrentBulkReadsPerShard)
 	ms.store = kvShard
 	ms.snap = kvShard
@@ -222,6 +357,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 }
 
 func (n *Node) signalKVCommitPersist() {
+	n.kvMetrics.overlayPressureWakes.Add(1)
 	select {
 	case n.kvPersistWakeCh <- struct{}{}:
 	default:
@@ -244,12 +380,49 @@ func (n *Node) mountedKVShards() []*KVShard {
 	return kvShards
 }
 
+// hasUnpersistedKVCommit reports whether at least one mounted KV shard has a
+// committed LSN ahead of its durably persisted commit watermark in the WAL.
+func (n *Node) hasUnpersistedKVCommit(kvShards []*KVShard) bool {
+	if n.walCoord == nil {
+		return false
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return false
+	}
+	for _, kv := range kvShards {
+		sid := kv.ShardID()
+		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnpersistedKVCommitBlockingApply reports whether any mounted KV shard has
+// an unpersisted commit watermark and has already drained its previously
+// persisted records, so persisting wal.ckpt now will immediately unblock apply.
+func (n *Node) hasUnpersistedKVCommitBlockingApply(kvShards []*KVShard) bool {
+	if n.walCoord == nil {
+		return false
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return false
+	}
+	for _, kv := range kvShards {
+		sid := kv.ShardID()
+		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) && !kv.HasPendingApply() {
+			return true
+		}
+	}
+	return false
+}
+
 // PersistKVCommitsNow executes one synchronous node-wide KV commit-persistence
-// and apply-notification pass. When no KV shards are mounted it returns nil
-// immediately without touching wal.ckpt. Otherwise it persists recorded
-// committed LSNs in a single WAL.PersistCommittedAll call (performing zero I/O
-// when WAL piggybacking already persisted everything) and wakes every mounted
-// KV shard that still has pending apply work or a recorded apply error.
+// and apply-notification pass. When no KV shards are mounted or no mounted KV
+// shard has an unpersisted commit watermark, it skips wal.ckpt I/O completely
+// and still wakes any KV shard with pending apply work.
 func (n *Node) PersistKVCommitsNow() error {
 	kvShards := n.mountedKVShards()
 	if len(kvShards) == 0 {
@@ -257,9 +430,13 @@ func (n *Node) PersistKVCommitsNow() error {
 	}
 
 	var persistErr error
-	if n.walCoord != nil {
+	if n.hasUnpersistedKVCommit(kvShards) {
 		if w := n.walCoord.WAL(); w != nil {
-			if err := w.PersistCommittedAll(); err != nil && !errors.Is(err, wal.ErrWALClosed) {
+			start := n.clock.MonoNow()
+			err := w.PersistCommittedAll()
+			elapsedNS := (n.clock.MonoNow() - start).Nanoseconds()
+			n.recordKVPersist(elapsedNS, err)
+			if err != nil && !errors.Is(err, wal.ErrWALClosed) {
 				persistErr = err
 			}
 		}
@@ -364,6 +541,26 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		hasPersisted = true
 	}
 
+	runEarlyPass := func() {
+		kvShards := n.mountedKVShards()
+		if len(kvShards) == 0 {
+			return
+		}
+		if n.hasUnpersistedKVCommitBlockingApply(kvShards) {
+			runPersistPass()
+			return
+		}
+		// Skip wal.ckpt rewrite when no KV shard is blocked on an unpersisted
+		// commit watermark; wake any shard with pending apply work with zero I/O.
+		for _, kv := range kvShards {
+			if kv.HasPendingApply() {
+				kv.NotifyPersistedCommit()
+			}
+		}
+		lastPersistMono = n.clock.MonoNow()
+		hasPersisted = true
+	}
+
 	runPeriodicPass := func() {
 		kvShards := n.mountedKVShards()
 		if len(kvShards) == 0 {
@@ -371,22 +568,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		}
 		now := n.clock.MonoNow()
 		if now-lastCkptMono >= ckptFallbackInterval {
-			var w *wal.WAL
-			if n.walCoord != nil {
-				w = n.walCoord.WAL()
-			}
-			needFallbackPersist := false
-			for _, kv := range kvShards {
-				if kv.HasPendingApply() {
-					needFallbackPersist = true
-					break
-				}
-				if w != nil && w.CommittedLSN(kv.ShardID()) > w.PersistedCommittedLSN(kv.ShardID()) {
-					needFallbackPersist = true
-					break
-				}
-			}
-			if needFallbackPersist {
+			if n.hasUnpersistedKVCommit(kvShards) {
 				runPersistPass()
 				return
 			}
@@ -416,7 +598,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 					continue
 				}
 			}
-			runPersistPass()
+			runEarlyPass()
 		case <-n.kvPersistWakeCh:
 			if hasPersisted {
 				elapsed := n.clock.MonoNow() - lastPersistMono
@@ -425,7 +607,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 					continue
 				}
 			}
-			runPersistPass()
+			runEarlyPass()
 		}
 	}
 }
@@ -526,17 +708,34 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			cursors[ms.shardID] = kvstore.SweepStartCursor(seed)
 			initialized[ms.shardID] = true
 		}
-		var next []byte
+		var (
+			next    []byte
+			deleted int
+		)
 		err := ms.kv.WithTable(func(tbl *kvstore.Table) error {
 			var sweepErr error
-			next, _, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], n.cfg.KVSweepBatchLimit)
+			next, deleted, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], n.cfg.KVSweepBatchLimit)
 			return sweepErr
 		})
+		n.kvMetrics.sweepPasses.Add(1)
+		if deleted > 0 {
+			n.kvMetrics.sweepKeysDeleted.Add(uint64(deleted))
+		}
 		if err != nil {
 			if errors.Is(err, engine.ErrFenced) || errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrEngineClosed) {
 				delete(cursors, ms.shardID)
 				delete(initialized, ms.shardID)
+				continue
 			}
+			if errors.Is(err, context.Canceled) {
+				continue
+			}
+			n.kvMetrics.sweepErrors.Add(1)
+			slog.Warn("cluster: kv ttl sweep failed",
+				"node_id", n.cfg.NodeID,
+				"shard_id", ms.shardID,
+				"err", err,
+			)
 			continue
 		}
 		// Keep initialized[ms.shardID] set when wrapping next == nil so the
@@ -590,15 +789,22 @@ func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite 
 	return ms, tbl, nil
 }
 
+// acquireKVBulkReadSem claims a per-shard bulk read slot without blocking so a
+// stalled shard cannot hold node-wide transport bulk handler slots above its
+// per-shard cap and starve healthy shards or run RPCs.
 func acquireKVBulkReadSem(ctx context.Context, ms *mountedShard) (func(), error) {
 	if ms.kvBulkReadSem == nil {
 		return func() {}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, contextCauseOrErr(ctx)
+	}
 	select {
 	case ms.kvBulkReadSem <- struct{}{}:
 		return func() { <-ms.kvBulkReadSem }, nil
-	case <-ctx.Done():
-		return nil, contextCauseOrErr(ctx)
+	default:
+		return nil, fmt.Errorf("cluster: kv shard %d concurrent bulk read limit (%d) exceeded: %w",
+			ms.shardID, cap(ms.kvBulkReadSem), statestore.ErrLimitExceeded)
 	}
 }
 
@@ -622,27 +828,28 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 		}
 		defer release()
 		var (
-			meta kvstore.Meta
-			val  []byte
+			encoded []byte
+			encErr  error
 		)
 		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
-			var getErr error
-			meta, val, getErr = kvTbl.Get(ctx, req.Key, nil)
-			return getErr
+			return kvTbl.GetView(ctx, req.Key, func(meta kvstore.Meta, val []byte) error {
+				encoded, encErr = EncodeKVGetResp(KVGetResp{
+					Meta:  meta,
+					Value: val,
+				})
+				return nil
+			})
 		})
 		if err = recheckRead(ms, err); err != nil {
-			meta = kvstore.Meta{}
-			val = nil
+			b, errEnc := EncodeKVGetResp(KVGetResp{
+				Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
+			})
+			return msgID, b, errEnc
 		}
-		b, encErr := EncodeKVGetResp(KVGetResp{
-			Err:   EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
-			Meta:  meta,
-			Value: val,
-		})
-		return msgID, b, encErr
+		return msgID, encoded, encErr
 
 	case MsgKVSet:
-		req, err := DecodeKVSetReq(payload)
+		req, err := decodeKVSetReqBorrowed(payload)
 		if err != nil {
 			b, encErr := EncodeKVSetResp(KVSetResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -713,7 +920,7 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 		return msgID, b, encErr
 
 	case MsgKVListPush:
-		req, err := DecodeKVListPushReq(payload)
+		req, err := decodeKVListPushReqBorrowed(payload)
 		if err != nil {
 			b, encErr := EncodeKVListPushResp(KVListPushResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -760,18 +967,31 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			return msgID, b, encErr
 		}
 		defer release()
-		var items []kvstore.Item
+		var (
+			items     []kvstore.Item
+			truncated bool
+		)
 		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
 			var peekErr error
-			items, peekErr = kvTbl.PeekBounded(ctx, req.Key, req.Limit, req.MaxSeq, MaxKVListPeekResponseBytes)
+			items, truncated, peekErr = kvTbl.PeekRangeBounded(
+				ctx,
+				req.Key,
+				req.Limit,
+				req.MinSeq,
+				req.MaxSeq,
+				MaxKVListPeekResponseBytes-KVListPeekRespHeaderBytes,
+				KVListPeekItemWireOverhead,
+			)
 			return peekErr
 		})
 		if err = recheckRead(ms, err); err != nil {
 			items = nil
+			truncated = false
 		}
 		b, encErr := EncodeKVListPeekResp(KVListPeekResp{
-			Err:   EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
-			Items: items,
+			Err:       EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
+			Items:     items,
+			Truncated: truncated,
 		})
 		return msgID, b, encErr
 

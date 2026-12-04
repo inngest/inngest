@@ -380,6 +380,21 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 		)
 		require.Equal(t, 2, code)
 	})
+
+	t.Run("kv-memtable-bytes range validation", func(t *testing.T) {
+		for _, bad := range []int{1024, 512 << 10, 4 << 30, 8 << 30} {
+			_, code, err := parseNodeConfig(t, base("--kv-memtable-bytes", fmt.Sprintf("%d", bad))...)
+			require.Error(t, err, "expected error for --kv-memtable-bytes=%d", bad)
+			require.Equal(t, 2, code)
+			require.ErrorContains(t, err, "KVMemTableBytes")
+		}
+		for _, good := range []int{0, 1 << 20, 20 << 20, 64 << 20} {
+			cfg, code, err := parseNodeConfig(t, base("--kv-memtable-bytes", fmt.Sprintf("%d", good))...)
+			require.NoError(t, err, "expected valid --kv-memtable-bytes=%d", good)
+			require.Zero(t, code)
+			require.Equal(t, good, cfg.KVMemTableBytes)
+		}
+	})
 }
 
 func TestCommandJoinAndLoopbackFlags(t *testing.T) {

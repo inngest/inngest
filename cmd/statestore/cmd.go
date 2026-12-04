@@ -178,7 +178,7 @@ func nodeCommand() *cli.Command {
 				Name:    "kv-memtable-bytes",
 				Value:   cluster.DefaultKVMemTableBytes,
 				Sources: env("KV_MEMTABLE_BYTES"),
-				Usage:   "Per-shard Pebble memtable size in bytes for mounted KV shards.",
+				Usage:   "Per-shard Pebble memtable size in bytes for mounted KV shards (0 for default, or 1 MiB to < 4 GiB).",
 			},
 			&cli.IntFlag{
 				Name:    "rf",

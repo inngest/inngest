@@ -216,6 +216,47 @@ func TestConfigValidate(t *testing.T) {
 		require.NoError(t, kvOnly.Validate())
 	})
 
+	t.Run("validates KVMemTableBytes range", func(t *testing.T) {
+		for _, bad := range []int{-1, 1024, 512 << 10, 4 << 30, 8 << 30} {
+			cfg := validBase()
+			cfg.KVMemTableBytes = bad
+			err := cfg.Validate()
+			require.ErrorIs(t, err, statestore.ErrInvalidArg, "KVMemTableBytes=%d", bad)
+			require.ErrorContains(t, err, "KVMemTableBytes")
+		}
+		for _, good := range []int{0, 1 << 20, 20 << 20, 64 << 20} {
+			cfg := validBase()
+			cfg.KVMemTableBytes = good
+			require.NoError(t, cfg.Validate(), "KVMemTableBytes=%d", good)
+		}
+	})
+
+	t.Run("joining node with seeds is not falsely rejected by single-node KV estimate", func(t *testing.T) {
+		cfg := validBase()
+		cfg.RaftAddr = ""
+		cfg.Seeds = []string{"127.0.0.1:9001"}
+		cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		cfg.ShardCount = 0
+		cfg.IdemShardCount = 0
+		cfg.KVShardCount = 24
+		cfg.KVCacheBytes = 1 << 30
+		require.NoError(t, cfg.Validate())
+
+		// Undersized cache below even 1 KV replica + min block cache is still rejected.
+		cfg.KVCacheBytes = 128 << 20
+		require.ErrorContains(t, cfg.Validate(), "kv cache")
+
+		// NoBootstrap voter joining an existing cluster follows the same rule.
+		voterJoin := validBase()
+		voterJoin.NoBootstrap = true
+		voterJoin.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		voterJoin.ShardCount = 0
+		voterJoin.IdemShardCount = 0
+		voterJoin.KVShardCount = 24
+		voterJoin.KVCacheBytes = 1 << 30
+		require.NoError(t, voterJoin.Validate())
+	})
+
 	t.Run("rejects negative shard counts", func(t *testing.T) {
 		cfg := validBase()
 		cfg.ShardCount = -1
@@ -424,22 +465,22 @@ func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
 	stores := make([]*Store, len(nodeIDs))
 	for i, id := range nodeIDs {
 		cfg := Config{
-			NodeID:            id,
-			AZ:                azs[i],
-			BindAddr:          rpcAddrs[i],
-			AdvertiseAddr:     rpcAddrs[i],
-			RaftAddr:          raftAddrs[i],
-			HTTPAddr:          "127.0.0.1:0",
-			DataDir:           t.TempDir(),
-			Peers:             peers,
-			ShardCount:        6,
-			IdemShardCount:    3,
-			ReplicationFactor: 3,
-			BootstrapExpect:   3,
-			KeyTTL:            24 * time.Hour,
-			ClaimTTL:          24 * time.Hour,
-			ReportInterval:    60 * time.Millisecond,
-			StepInterval:      100 * time.Millisecond,
+			NodeID:             id,
+			AZ:                 azs[i],
+			BindAddr:           rpcAddrs[i],
+			AdvertiseAddr:      rpcAddrs[i],
+			RaftAddr:           raftAddrs[i],
+			HTTPAddr:           "127.0.0.1:0",
+			DataDir:            t.TempDir(),
+			Peers:              peers,
+			ShardCount:         6,
+			IdemShardCount:     3,
+			ReplicationFactor:  3,
+			BootstrapExpect:    3,
+			KeyTTL:             24 * time.Hour,
+			ClaimTTL:           24 * time.Hour,
+			ReportInterval:     60 * time.Millisecond,
+			StepInterval:       100 * time.Millisecond,
 			DrainTimeout:       5 * time.Second,
 			AuthToken:          "cluster-test-secret",
 			AcceptedAuthTokens: []string{"cluster-old-secret"},
@@ -449,8 +490,8 @@ func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
 			RaftClientTLS:      clientTLS,
 			LoopbackOnly:       true,
 			EngineOpts:         testEngineOpts(),
-			TuneRaft:          fastTestRaft,
-			Logger:            logger.VoidLogger(),
+			TuneRaft:           fastTestRaft,
+			Logger:             logger.VoidLogger(),
 		}
 		s, err := New(cfg)
 		require.NoError(t, err)

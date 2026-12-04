@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
@@ -372,4 +374,97 @@ func TestStoreMetricsUnderReplicated(t *testing.T) {
 	require.True(t, okRun)
 	require.True(t, okIdem)
 	require.Greater(t, underRun+underIdem, int64(0), "expected under-replicated shard gauge > 0 on primary owner")
+}
+
+func TestStoreKVMetricsEmission(t *testing.T) {
+	ensureTestMeterProvider()
+
+	cfg := Config{
+		NodeID:            "node-kv-metrics",
+		AZ:                "az-a",
+		ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindKV),
+		BindAddr:          "127.0.0.1:0",
+		RaftAddr:          reserveTCPAddr(t),
+		HTTPAddr:          "127.0.0.1:0",
+		DataDir:           t.TempDir(),
+		ShardCount:        0,
+		IdemShardCount:    0,
+		KVShardCount:      2,
+		KVUseMemEngine:    true,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+		ReportInterval:    50 * time.Millisecond,
+		StepInterval:      100 * time.Millisecond,
+		Metrics:           MetricsPrometheus,
+		MetricsInterval:   40 * time.Millisecond,
+		TuneRaft:          fastTestRaft,
+		Logger:            logger.VoidLogger(),
+	}
+
+	s, err := New(cfg)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, s.Start(ctx))
+	t.Cleanup(func() {
+		s.CutDrain()
+		_ = s.Stop(context.Background())
+	})
+	require.NoError(t, s.WaitReady(ctx))
+
+	clTr := s.ClientTransport()
+	defer func() { _ = clTr.Close() }()
+	client, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: clTr,
+		Seeds:     []string{s.AdvertiseAddr()},
+	})
+	require.NoError(t, err)
+	_, err = client.RefreshTable(ctx)
+	require.NoError(t, err)
+
+	var tenant [32]byte
+	tenant[0] = 7
+	key, err := kvstore.NewKey(tenant, kvstore.KindValue, "metrics", "k1")
+	require.NoError(t, err)
+	_, err = client.KVSet(ctx, kvstore.SetReq{
+		Key:   key,
+		Value: []byte("metric-value"),
+		TTL:   time.Hour,
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Node().PersistKVCommitsNow())
+
+	s.FlushMetrics(ctx)
+
+	for _, name := range []string{
+		"inngest_statestore_kv_overlay_pressure_wakes_total",
+		"inngest_statestore_kv_overlay_bytes",
+		"inngest_statestore_kv_apply_lag_lsn",
+		"inngest_statestore_kv_persist_latency_ms",
+		"inngest_statestore_kv_persist_errors_total",
+		"inngest_statestore_kv_sweep_runs_total",
+		"inngest_statestore_kv_sweep_keys_deleted_total",
+		"inngest_statestore_kv_sweep_errors_total",
+	} {
+		_, ok := gaugeValue(t, name, nil)
+		require.True(t, ok, "expected KV metric %s to be emitted", name)
+	}
+
+	families := scrapeMetrics(t, s.HTTPAddr())
+	require.NotEmpty(t, families)
+
+	// Stopping the store must zero KV gauges.
+	s.CutDrain()
+	require.NoError(t, s.Stop(ctx))
+	for _, gaugeName := range []string{
+		"inngest_statestore_kv_overlay_bytes",
+		"inngest_statestore_kv_apply_lag_lsn",
+		"inngest_statestore_kv_persist_latency_ms",
+	} {
+		val, ok := gaugeValue(t, gaugeName, nil)
+		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)
+		require.Equal(t, int64(0), val, "gauge %s should be 0 after stop", gaugeName)
+	}
 }
