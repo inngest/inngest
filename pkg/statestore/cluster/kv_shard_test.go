@@ -18,6 +18,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore/kvpebble"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -1859,12 +1860,12 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 							Key:         k,
 							Value:       []byte(fmt.Sprintf("w%d-i%d", worker, iter)),
 							ExpiresAtMS: baseExp + int64(iter+1)*1000,
-						}); err != nil {
+						}); err != nil && !errors.Is(err, engine.ErrFenced) {
 							errCh <- fmt.Errorf("worker %d Set(%d): %w", worker, iter, err)
 							return
 						}
 					case 1:
-						if err := sh.Table().Extend(ctx, k, baseExp+int64(iter+2)*1000); err != nil {
+						if err := sh.Table().Extend(ctx, k, baseExp+int64(iter+2)*1000); err != nil && !errors.Is(err, engine.ErrFenced) {
 							errCh <- fmt.Errorf("worker %d Extend(%d): %w", worker, iter, err)
 							return
 						}
@@ -1872,7 +1873,7 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 						if _, err := sh.Table().Push(ctx, kvstore.PushReq{
 							Key:  lk,
 							Item: kvstore.Item{ID: fmt.Sprintf("item-%d", iter), Value: []byte("p")},
-						}); err != nil {
+						}); err != nil && !errors.Is(err, engine.ErrFenced) {
 							errCh <- fmt.Errorf("worker %d Push(%d): %w", worker, iter, err)
 							return
 						}
@@ -2119,6 +2120,9 @@ func TestKVShardReplicaFullCatchupUnderLiveWrites(t *testing.T) {
 		})
 
 		t.Run("concurrent_live_writes", func(t *testing.T) {
+			if lockrank.Enabled {
+				t.Skip("the lockrank build tag slows each lock, and the follower's ack then does not reach the last LSN of four writers in 5 seconds")
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 
@@ -2223,4 +2227,145 @@ func TestKVShardReplicaFullCatchupUnderLiveWrites(t *testing.T) {
 			assertKVParity(t, ctx, pShard, fShard, valKeys, listKeys)
 		})
 	})
+}
+
+func TestKVShardFinishFailsAfterFenceTruncateAndLSNReuse(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8201))
+	sh, coord := openKVTestShard(t, clk, walFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.CommitTracking = true
+	})
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+
+	k1 := kvTestKey(t, kvstore.KindValue, "ns", "base")
+	k2 := kvTestKey(t, kvstore.KindValue, "ns", "reuse")
+
+	// Commit LSN 1 as the durable anchor.
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("anchor")})
+		done1 <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, dur, _, _ := sh.WALState()
+		return dur >= 1
+	}, 2*time.Second, time.Millisecond)
+	sh.SetCommittedLSN(1)
+	require.NoError(t, <-done1)
+
+	// Stage a record directly at LSN 2, then pause before Finish while the
+	// shard is fenced, truncated back to LSN 1, unfenced, and a replacement
+	// write commits at reused LSN 2.
+	anchorTerm, anchorLSN, _, anchorHash := sh.WALState()
+	require.Equal(t, uint64(1), anchorLSN)
+
+	curTbl := sh.Table()
+	log := &kvShardLog{shard: sh}
+	log.table.Store(curTbl)
+	staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
+		Op:    kvstore.OpPut,
+		Key:   k2,
+		Meta:  kvstore.Meta{Version: 2, ValueLen: 9},
+		Value: []byte("truncated"),
+	}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), staged.LSN)
+
+	_, _, _, err = sh.Fence()
+	require.NoError(t, err)
+	require.NoError(t, sh.TruncateWAL(anchorTerm, anchorLSN, anchorHash))
+	sh.Unfence(anchorTerm)
+
+	// Commit a replacement write at reused LSN 2.
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("replacement")})
+		done2 <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, dur, _, _ := sh.WALState()
+		return dur >= 2
+	}, 2*time.Second, time.Millisecond)
+	sh.SetCommittedLSN(2)
+	require.NoError(t, <-done2)
+
+	// The pre-fence write's Finish must NOT acknowledge success even though
+	// committedLSN >= 2 on the reused LSN.
+	finishErr := log.Finish(ctx, staged)
+	require.ErrorIs(t, finishErr, engine.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, finishErr, engine.ErrFenced)
+
+	_, val, err := sh.Table().Get(ctx, k2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("replacement"), val)
+}
+
+func TestKVShardOldTableCannotStageAfterResetFromSnapshot(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8202))
+	sh, coord := openKVTestShard(t, clk, walFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.DeferEngineApply = true
+	})
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+
+	k1 := kvTestKey(t, kvstore.KindValue, "ns", "before")
+	k2 := kvTestKey(t, kvstore.KindValue, "ns", "stale-caller")
+
+	oldTbl := sh.Table()
+	_, err := oldTbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	require.NoError(t, err)
+
+	// Install an empty snapshot (replacing the Table) and unfence as primary.
+	emptySnap := NewMemKVSnapshotter(nil)
+	emptyEng, err := emptySnap.Open()
+	require.NoError(t, err)
+	defer func() { _ = emptyEng.Close() }()
+	_, files, unpin, err := emptySnap.PinSnapshot(emptyEng, 0)
+	require.NoError(t, err)
+	defer unpin()
+
+	require.NoError(t, sh.WipeForInstall())
+	for _, f := range files {
+		buf := make([]byte, f.Size)
+		if f.Size > 0 {
+			n, rErr := emptySnap.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				require.NoError(t, rErr)
+			}
+			buf = buf[:n]
+		}
+		require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, 0, buf))
+		require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+	}
+	require.NoError(t, sh.ResetFromSnapshot(2, 0, 0))
+	sh.Unfence(2)
+
+	newTbl := sh.Table()
+	require.NotSame(t, oldTbl, newTbl)
+
+	// k1 is still in oldTbl's overlay so oldTbl.Set(k1) reaches oldTbl's Log.Stage
+	// without touching the closed engine; isCurrentTable must reject it with ErrFenced
+	// and never append to the WAL.
+	_, err = oldTbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("ghost")})
+	require.ErrorIs(t, err, engine.ErrFenced)
+
+	_, dur, _, _ := sh.WALState()
+	require.Equal(t, uint64(0), dur)
+	_, _, err = newTbl.Get(ctx, k1, nil)
+	require.ErrorIs(t, err, kvstore.ErrNotFound)
+
+	// Writes through the new Table continue to work normally.
+	_, err = newTbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("live")})
+	require.NoError(t, err)
+	_, val, err := newTbl.Get(ctx, k2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("live"), val)
 }

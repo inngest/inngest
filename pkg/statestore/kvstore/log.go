@@ -29,6 +29,7 @@ type Log interface {
 // Staged is one record that Stage wrote and Finish has not completed.
 type Staged struct {
 	LSN    uint64
+	Gen    uint64
 	Append wal.StagedAppend
 	Record wal.Record
 }
