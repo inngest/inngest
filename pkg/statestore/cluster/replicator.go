@@ -16,6 +16,7 @@ import (
 
 const (
 	defaultMaxBatchRecords        = 1024
+	defaultMaxInFlightBatches     = 4
 	defaultAckTimeout             = 100 * time.Millisecond
 	defaultSlowFollowerThreshold  = uint64(8000) // 8 ms in microseconds
 	defaultSlowFollowerDuration   = 3 * time.Second
@@ -52,6 +53,7 @@ type ReplicatorConfig struct {
 	WAL                     *wal.WAL
 	MaxBatchBytes           int
 	MaxBatchRecords         int
+	MaxInFlightBatches      int
 	AckTimeout              time.Duration
 	SlowFollowerThresholdUS uint64
 	SlowFollowerDuration    time.Duration
@@ -87,6 +89,9 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 	}
 	if c.MaxBatchRecords <= 0 {
 		c.MaxBatchRecords = defaultMaxBatchRecords
+	}
+	if c.MaxInFlightBatches <= 0 {
+		c.MaxInFlightBatches = defaultMaxInFlightBatches
 	}
 	if c.AckTimeout <= 0 {
 		c.AckTimeout = defaultAckTimeout
@@ -178,6 +183,26 @@ func (w *latencyWindow) p99(nowMono time.Duration) (uint64, int) {
 	return vals[idx], len(vals)
 }
 
+type inFlightBatch struct {
+	seq             uint64
+	sentGen         uint64
+	term            uint64
+	firstLSN        uint64
+	lastLSN         uint64
+	leaderCommitted uint64
+	isBulk          bool
+	hasPendingTrunc bool
+	startMono       time.Duration
+
+	done        bool
+	endMono     time.Duration
+	rttUS       uint64
+	respID      uint8
+	respPayload []byte
+	err         error
+	isTimeout   bool
+}
+
 type peerState struct {
 	peerID string
 
@@ -206,6 +231,8 @@ type peerState struct {
 	pendingTruncateHash    uint64
 	truncateAttempts       int
 	inFlight               bool
+	inFlightSeq            uint64
+	inFlightQueue          []*inFlightBatch
 	consecutiveErrs        int
 	slowSince              time.Duration
 	hasSlowSince           bool
@@ -215,6 +242,8 @@ type peerState struct {
 	lastSlowNotifyHard     bool
 	lat                    *latencyWindow
 
+	inFlightWG    sync.WaitGroup
+	inFlightCh    chan struct{}
 	wakeCh        chan struct{}
 	backoffWakeCh chan struct{}
 	stopCh        chan struct{}
@@ -680,6 +709,7 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 		p.pendingTruncateHash = 0
 		p.truncateAttempts = 0
 		p.mu.Unlock()
+		signalWake(p.inFlightCh)
 		signalWake(p.backoffWakeCh)
 		signalWake(p.wakeCh)
 		advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
@@ -720,6 +750,7 @@ func (r *Replicator) newPeerLocked(peerID string, inSync, expanding, tableExpand
 		appliedLSN:           initialAcked,
 		lastSentCommittedLSN: initialAcked,
 		lat:                  newLatencyWindow(defaultLatencyWindowDuration),
+		inFlightCh:           make(chan struct{}, 1),
 		wakeCh:               make(chan struct{}, 1),
 		backoffWakeCh:        make(chan struct{}, 1),
 		stopCh:               make(chan struct{}),
@@ -1109,82 +1140,243 @@ func (r *Replicator) fireCommitCallbacks(_ uint64, _ bool, ready []func()) {
 	}
 }
 
+func clearInFlightLocked(p *peerState) {
+	for i := range p.inFlightQueue {
+		p.inFlightQueue[i] = nil
+	}
+	p.inFlightQueue = p.inFlightQueue[:0]
+	p.inFlight = false
+}
+
+func (r *Replicator) waitPeerBackoff(p *peerState, backoff *time.Duration, heartbeatOnly bool) bool {
+	timerCh := make(chan struct{})
+	timer := r.cfg.Clock.AfterFunc(*backoff, func() {
+		close(timerCh)
+	})
+	if heartbeatOnly {
+		select {
+		case <-p.stopCh:
+			timer.Stop()
+			return false
+		case <-p.backoffWakeCh:
+			timer.Stop()
+			*backoff = r.cfg.RetryBackoff
+		case <-p.wakeCh:
+			timer.Stop()
+			*backoff = r.cfg.RetryBackoff
+		case <-timerCh:
+			*backoff = min(*backoff*2, defaultPeerMaxRetryBackoff)
+		}
+		return true
+	}
+	select {
+	case <-p.stopCh:
+		timer.Stop()
+		return false
+	case <-p.backoffWakeCh:
+		timer.Stop()
+		*backoff = r.cfg.RetryBackoff
+	case <-timerCh:
+		*backoff = min(*backoff*2, defaultPeerMaxRetryBackoff)
+	}
+	return true
+}
+
 func (r *Replicator) peerLoop(p *peerState) {
-	defer close(p.doneCh)
+	var genCancel context.CancelFunc
+	defer func() {
+		if genCancel != nil {
+			genCancel()
+		}
+		p.cancel()
+		p.inFlightWG.Wait()
+		close(p.doneCh)
+	}()
 
 	backoff := r.cfg.RetryBackoff
+	var genCtx context.Context
+	var activeGen uint64
+	resetGenCtx := func(gen uint64) {
+		if genCancel != nil {
+			genCancel()
+		}
+		genCtx, genCancel = context.WithCancel(p.ctx)
+		activeGen = gen
+	}
+
+	p.mu.Lock()
+	resetGenCtx(p.resetGen)
+	p.mu.Unlock()
+
 	for {
 		select {
 		case <-p.stopCh:
 			return
 		default:
 		}
-		// Drain stale wake signals before reading replication state so prior
-		// writes or member updates cannot bypass backoff after a later failure.
+
+		// Drain completion signal before inspecting head.done so any concurrent
+		// completion that marks done=true after our check re-arms inFlightCh.
 		select {
-		case <-p.backoffWakeCh:
-		default:
-		}
-		select {
-		case <-p.wakeCh:
+		case <-p.inFlightCh:
 		default:
 		}
 
-		sent, needBackoff, heartbeatOnly := r.sendOneBatch(p)
-		if sent {
+		// 1. Drain completed batches from the head of inFlightQueue in strict FIFO order.
+		needBackoff := false
+		abortedPipeline := false
+		for {
+			p.mu.Lock()
+			if p.resetGen != activeGen {
+				clearInFlightLocked(p)
+				newGen := p.resetGen
+				p.mu.Unlock()
+				resetGenCtx(newGen)
+				backoff = r.cfg.RetryBackoff
+				abortedPipeline = true
+				break
+			}
+			if len(p.inFlightQueue) == 0 || !p.inFlightQueue[0].done {
+				p.mu.Unlock()
+				break
+			}
+			head := p.inFlightQueue[0]
+			copy(p.inFlightQueue, p.inFlightQueue[1:])
+			p.inFlightQueue[len(p.inFlightQueue)-1] = nil
+			p.inFlightQueue = p.inFlightQueue[:len(p.inFlightQueue)-1]
+			p.inFlight = len(p.inFlightQueue) > 0
+			p.mu.Unlock()
+
+			okContinue, nb := r.handleDataBatchResult(p, head)
+			if !okContinue {
+				p.mu.Lock()
+				if p.resetGen == activeGen {
+					p.resetGen++
+				}
+				newGen := p.resetGen
+				clearInFlightLocked(p)
+				p.mu.Unlock()
+				resetGenCtx(newGen)
+				needBackoff = nb
+				abortedPipeline = true
+				break
+			}
+			backoff = r.cfg.RetryBackoff
+		}
+		if needBackoff {
+			if !r.waitPeerBackoff(p, &backoff, false) {
+				return
+			}
+			continue
+		}
+		if abortedPipeline {
+			continue
+		}
+
+		// 2. Dispatch new work when idle or fill remaining pipeline slots.
+		p.mu.Lock()
+		if p.resetGen != activeGen {
+			clearInFlightLocked(p)
+			newGen := p.resetGen
+			p.mu.Unlock()
+			resetGenCtx(newGen)
 			backoff = r.cfg.RetryBackoff
 			continue
 		}
-		if needBackoff {
-			timerCh := make(chan struct{})
-			timer := r.cfg.Clock.AfterFunc(backoff, func() {
-				close(timerCh)
+		inFlightCount := len(p.inFlightQueue)
+		p.mu.Unlock()
+
+		if inFlightCount == 0 {
+			// Drain stale wake signals before reading replication state so prior
+			// writes or member updates cannot bypass backoff after a later failure.
+			select {
+			case <-p.backoffWakeCh:
+			default:
+			}
+			select {
+			case <-p.wakeCh:
+			default:
+			}
+
+			dispatched, sent, nb, heartbeatOnly := r.dispatchOrHeartbeatWhenIdle(p, genCtx, activeGen)
+			if dispatched {
+				continue
+			}
+			if sent {
+				backoff = r.cfg.RetryBackoff
+				continue
+			}
+			if nb {
+				if !r.waitPeerBackoff(p, &backoff, heartbeatOnly) {
+					return
+				}
+				continue
+			}
+
+			// An idle peer wakes at the idle heartbeat interval even without a
+			// write, so it can repeat the commit point.
+			idleCh := make(chan struct{})
+			idleTimer := r.cfg.Clock.AfterFunc(defaultIdleHeartbeatInterval, func() {
+				close(idleCh)
 			})
-			if heartbeatOnly {
-				select {
-				case <-p.stopCh:
-					timer.Stop()
-					return
-				case <-p.backoffWakeCh:
-					timer.Stop()
-					backoff = r.cfg.RetryBackoff
-				case <-p.wakeCh:
-					timer.Stop()
-					backoff = r.cfg.RetryBackoff
-				case <-timerCh:
-					backoff = min(backoff*2, defaultPeerMaxRetryBackoff)
-				}
-			} else {
-				select {
-				case <-p.stopCh:
-					timer.Stop()
-					return
-				case <-p.backoffWakeCh:
-					timer.Stop()
-					backoff = r.cfg.RetryBackoff
-				case <-timerCh:
-					backoff = min(backoff*2, defaultPeerMaxRetryBackoff)
-				}
+			select {
+			case <-p.stopCh:
+				idleTimer.Stop()
+				return
+			case <-p.backoffWakeCh:
+				idleTimer.Stop()
+				backoff = r.cfg.RetryBackoff
+			case <-p.wakeCh:
+				idleTimer.Stop()
+			case <-idleCh:
 			}
 			continue
 		}
 
-		// an idle peer wakes at the idle heartbeat interval even without a
-		// write, so sendOneBatch can repeat the commit point.
-		idleCh := make(chan struct{})
-		idleTimer := r.cfg.Clock.AfterFunc(defaultIdleHeartbeatInterval, func() {
-			close(idleCh)
-		})
-		select {
-		case <-p.stopCh:
-			idleTimer.Stop()
-			return
-		case <-p.backoffWakeCh:
-			idleTimer.Stop()
-			backoff = r.cfg.RetryBackoff
-		case <-p.wakeCh:
-			idleTimer.Stop()
-		case <-idleCh:
+		// 3. One or more batches are already in flight: pipeline additional small
+		// data batches up to MaxInFlightBatches without waiting for earlier fsyncs.
+		canAcceptMore := false
+		for {
+			eligible, nextLSN, firstInFlightLSN := r.checkPipelineSlot(p, activeGen)
+			if !eligible {
+				break
+			}
+			select {
+			case <-p.wakeCh:
+			default:
+			}
+			dispatched, blockedByBatch := r.tryDispatchPipelinedData(p, genCtx, activeGen, nextLSN, firstInFlightLSN)
+			if dispatched {
+				continue
+			}
+			if !blockedByBatch {
+				canAcceptMore = true
+			}
+			break
+		}
+
+		p.mu.Lock()
+		readyNow := p.resetGen != activeGen || len(p.inFlightQueue) == 0 || p.inFlightQueue[0].done
+		p.mu.Unlock()
+		if readyNow {
+			continue
+		}
+
+		if canAcceptMore {
+			select {
+			case <-p.stopCh:
+				return
+			case <-p.inFlightCh:
+			case <-p.backoffWakeCh:
+			case <-p.wakeCh:
+			}
+		} else {
+			select {
+			case <-p.stopCh:
+				return
+			case <-p.inFlightCh:
+			case <-p.backoffWakeCh:
+			}
 		}
 	}
 }
@@ -1239,11 +1431,15 @@ func (r *Replicator) findCommonAncestor(anchors []LogAnchor) (LogAnchor, bool) {
 	return LogAnchor{}, false
 }
 
-func (r *Replicator) tryScheduleTruncate(p *peerState, ack ReplAckMsg) bool {
+func (r *Replicator) tryScheduleTruncate(p *peerState, sentGen uint64, ack ReplAckMsg) bool {
 	if !ack.NeedTruncate || len(ack.Anchors) == 0 {
 		return false
 	}
 	p.mu.Lock()
+	if p.resetGen != sentGen {
+		p.mu.Unlock()
+		return false
+	}
 	attempts := p.truncateAttempts
 	p.mu.Unlock()
 	if attempts >= maxTruncateAttempts {
@@ -1254,6 +1450,10 @@ func (r *Replicator) tryScheduleTruncate(p *peerState, ack ReplAckMsg) bool {
 		return false
 	}
 	p.mu.Lock()
+	if p.resetGen != sentGen {
+		p.mu.Unlock()
+		return false
+	}
 	p.truncateAttempts++
 	p.hasPendingTruncate = true
 	p.pendingTruncateLSN = anchor.LSN
@@ -1383,7 +1583,7 @@ func (r *Replicator) sendCommitHeartbeat(
 	}
 	if !ack.OK {
 		if ack.NeedTruncate {
-			if r.tryScheduleTruncate(p, ack) {
+			if r.tryScheduleTruncate(p, sentGen, ack) {
 				return true, false
 			}
 			ack.NeedCatchup = true
@@ -1543,95 +1743,15 @@ func (r *Replicator) sendCommitHeartbeat(
 	return true, false
 }
 
-func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, heartbeatOnly bool) {
-	if r.cfg.Transport == nil {
-		return false, true, false
-	}
-
-	p.mu.Lock()
-	sentGen := p.resetGen
-	nextLSN := p.nextLSN
-	if nextLSN == 0 {
-		nextLSN = 1
-		p.nextLSN = 1
-	}
-	hasPendingTrunc := p.hasPendingTruncate
-	truncLSN := p.pendingTruncateLSN
-	truncTerm := p.pendingTruncateTerm
-	truncHash := p.pendingTruncateHash
-	ackedLSN := p.ackedLSN
-	appliedLSN := p.appliedLSN
-	lastSentCommitted := p.lastSentCommittedLSN
-	p.mu.Unlock()
-
-	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
-	if !ok {
-		// Peer fell behind the bounded DRAM tail; request catchup rate-limited
-		// and escalate to hard shrink/abort if the peer is in InSync or Expanding.
-		nowMono := r.cfg.Clock.MonoNow()
-		p.mu.Lock()
-		if p.resetGen != sentGen {
-			p.mu.Unlock()
-			return true, false, false
-		}
-		inQuorum := p.inSync || p.tableExpanding
-		if inQuorum {
-			p.consecutiveErrs++
-		}
-		errs := p.consecutiveErrs
-		shouldNotify := nowMono-p.lastNeedCatchupAt >= 100*time.Millisecond
-		if shouldNotify {
-			p.lastNeedCatchupAt = nowMono
-		}
-		p.mu.Unlock()
-		if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
-			r.cfg.OnPeerNeedCatchup(p.peerID, ReplAckMsg{
-				ShardID:     r.cfg.ShardID,
-				NeedCatchup: true,
-			})
-		}
-		if inQuorum && errs >= 3 {
-			r.notifySlowFollower(p, true, 0)
-		}
-		return false, true, false
-	}
+func (r *Replicator) leaderCommittedForPeer() uint64 {
 	leaderCommitted := r.committedLSN.Load()
 	if r.cfg.TermConfirmed != nil && !r.cfg.TermConfirmed() {
 		leaderCommitted = min(leaderCommitted, r.cfg.BaseLSN)
 	}
-	if len(recs) == 0 {
-		p.mu.Lock()
-		if p.resetGen != sentGen {
-			p.mu.Unlock()
-			return true, false, false
-		}
-		// an expanding peer on an idle shard gets a heartbeat at each expand
-		// retry interval.  only the ack of that heartbeat can start or finish
-		// its expand, so a dead peer never joins the commit quorum.
-		expanding := (p.expanding || p.tableExpanding) && !p.inSync
-		nowMono := r.cfg.Clock.MonoNow()
-		needExpandProbe := expanding && (!p.seenPostCatchupAck || !p.hasExpandProbe || nowMono-p.lastExpandProbe >= defaultExpandRetryInterval)
-		if needExpandProbe {
-			p.hasExpandProbe = true
-			p.lastExpandProbe = nowMono
-		}
-		// the primary does not know the commit point of the follower.  a
-		// follower that restarted applies records above its commit point, so
-		// an idle shard repeats the commit point at a slow interval.
-		needIdleHeartbeat := leaderCommitted > 0 && p.hasIdleHeartbeat && nowMono-p.lastIdleHeartbeat >= defaultIdleHeartbeatInterval
-		if needIdleHeartbeat || !p.hasIdleHeartbeat {
-			p.hasIdleHeartbeat = true
-			p.lastIdleHeartbeat = nowMono
-		}
-		p.mu.Unlock()
-		needCommitHeartbeat := leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN)
-		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needIdleHeartbeat {
-			idleOnly := !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe
-			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, idleOnly)
-			return s, nb, true
-		}
-		return false, expanding, true
-	}
+	return leaderCommitted
+}
+
+func (r *Replicator) sliceDataBatch(recs []wal.Record) ([]wal.Record, int, bool) {
 	if len(recs) > r.cfg.MaxBatchRecords {
 		recs = recs[:r.cfg.MaxBatchRecords]
 	}
@@ -1660,7 +1780,49 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		}
 		recs = recs[:keep]
 	}
+	return recs, encodedBytes, isBulk
+}
 
+func (r *Replicator) checkPipelineSlot(p *peerState, activeGen uint64) (eligible bool, nextLSN uint64, firstInFlightLSN uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.resetGen != activeGen {
+		return false, 0, 0
+	}
+	if len(p.inFlightQueue) == 0 || len(p.inFlightQueue) >= r.cfg.MaxInFlightBatches {
+		return false, 0, 0
+	}
+	if p.consecutiveErrs > 0 || p.hasPendingTruncate {
+		return false, 0, 0
+	}
+	if !p.inSync && !p.seenPostCatchupAck {
+		return false, 0, 0
+	}
+	for _, b := range p.inFlightQueue {
+		if b.isBulk || b.hasPendingTrunc {
+			return false, 0, 0
+		}
+	}
+	nextLSN = p.nextLSN
+	if nextLSN == 0 {
+		nextLSN = 1
+		p.nextLSN = 1
+	}
+	return true, nextLSN, p.inFlightQueue[0].firstLSN
+}
+
+func (r *Replicator) enqueueAndSpawnDataBatch(
+	p *peerState,
+	genCtx context.Context,
+	sentGen uint64,
+	recs []wal.Record,
+	encodedBytes int,
+	isBulk bool,
+	disallowBulk bool,
+	leaderCommitted uint64,
+	hasPendingTrunc bool,
+	truncLSN, truncTerm, truncHash uint64,
+) (dispatched bool, blockedByBulk bool) {
 	prevLSN, prevHash, _ := r.cfg.Tail.PrevStateFor(recs[0].LSN)
 
 	r.mu.Lock()
@@ -1687,56 +1849,271 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	if !isBulk && len(payload) > MaxSmallFrameBytes {
 		isBulk = true
 	}
+	if disallowBulk && isBulk {
+		*bp = payload[:0]
+		releaseBinBuf(bp)
+		return false, true
+	}
 
+	firstSentLSN := recs[0].LSN
+	lastSentLSN := recs[len(recs)-1].LSN
 	addr := r.cfg.ResolveAddr(p.peerID)
-	callCtx, cancel := withClockTimeout(p.ctx, r.cfg.Clock, r.cfg.AckTimeout)
 	startMono := r.cfg.Clock.MonoNow()
+
+	b := &inFlightBatch{
+		sentGen:         sentGen,
+		term:            term,
+		firstLSN:        firstSentLSN,
+		lastLSN:         lastSentLSN,
+		leaderCommitted: leaderCommitted,
+		isBulk:          isBulk,
+		hasPendingTrunc: hasPendingTrunc,
+		startMono:       startMono,
+	}
 
 	p.mu.Lock()
 	if p.resetGen != sentGen {
 		p.mu.Unlock()
 		*bp = payload[:0]
 		releaseBinBuf(bp)
-		cancel()
-		return true, false, false
+		return false, false
 	}
+	p.inFlightSeq++
+	b.seq = p.inFlightSeq
+	p.inFlightQueue = append(p.inFlightQueue, b)
 	p.inFlight = true
+	if lastSentLSN+1 > p.nextLSN {
+		p.nextLSN = lastSentLSN + 1
+	}
 	p.mu.Unlock()
 
-	var (
-		respID      uint8
-		respPayload []byte
-		err         error
-	)
-	if isBulk {
-		respID, respPayload, err = r.cfg.Transport.CallBulk(callCtx, addr, MsgReplBatch, payload)
-	} else {
-		respID, respPayload, err = r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
+	r.spawnDataBatchRPC(p, genCtx, b, addr, bp, payload)
+	return true, false
+}
+
+func (r *Replicator) spawnDataBatchRPC(
+	p *peerState,
+	genCtx context.Context,
+	b *inFlightBatch,
+	addr string,
+	bp *[]byte,
+	payload []byte,
+) {
+	p.inFlightWG.Add(1)
+	go func() {
+		defer p.inFlightWG.Done()
+		callCtx, cancel := withClockTimeout(genCtx, r.cfg.Clock, r.cfg.AckTimeout)
+		var (
+			respID      uint8
+			respPayload []byte
+			err         error
+		)
+		if b.isBulk {
+			respID, respPayload, err = r.cfg.Transport.CallBulk(callCtx, addr, MsgReplBatch, payload)
+		} else {
+			respID, respPayload, err = r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
+		}
+		*bp = payload[:0]
+		releaseBinBuf(bp)
+		isTimeout := err != nil && (errors.Is(context.Cause(callCtx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded))
+		cancel()
+		endMono := r.cfg.Clock.MonoNow()
+		rttUS := uint64(max(endMono-b.startMono, 0) / time.Microsecond)
+
+		p.mu.Lock()
+		b.done = true
+		b.endMono = endMono
+		b.rttUS = rttUS
+		b.respID = respID
+		b.respPayload = respPayload
+		b.err = err
+		b.isTimeout = isTimeout
+		p.mu.Unlock()
+		signalWake(p.inFlightCh)
+	}()
+}
+
+func (r *Replicator) tryDispatchPipelinedData(
+	p *peerState,
+	genCtx context.Context,
+	sentGen uint64,
+	nextLSN uint64,
+	firstInFlightLSN uint64,
+) (dispatched bool, blockedByBatch bool) {
+	if r.cfg.Transport == nil {
+		return false, true
 	}
-	*bp = payload[:0]
-	releaseBinBuf(bp)
-	cancel()
-	endMono := r.cfg.Clock.MonoNow()
-	rttUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
+	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
+	if !ok || len(recs) == 0 {
+		return false, false
+	}
+	if recs[0].LSN > firstInFlightLSN && recs[0].LSN-firstInFlightLSN > maxFollowerReorderGapLSN {
+		return false, true
+	}
+	recs, encodedBytes, isBulk := r.sliceDataBatch(recs)
+	if isBulk {
+		return false, true
+	}
+	leaderCommitted := r.leaderCommittedForPeer()
+	return r.enqueueAndSpawnDataBatch(
+		p,
+		genCtx,
+		sentGen,
+		recs,
+		encodedBytes,
+		false,
+		true,
+		leaderCommitted,
+		false,
+		0,
+		0,
+		0,
+	)
+}
+
+func (r *Replicator) dispatchOrHeartbeatWhenIdle(
+	p *peerState,
+	genCtx context.Context,
+	sentGen uint64,
+) (dispatched bool, sent bool, needBackoff bool, heartbeatOnly bool) {
+	if r.cfg.Transport == nil {
+		return false, false, true, false
+	}
 
 	p.mu.Lock()
-	p.inFlight = false
-	staleGen := p.resetGen != sentGen
-	p.mu.Unlock()
-	if staleGen {
-		return true, false, false
+	if p.resetGen != sentGen {
+		p.mu.Unlock()
+		return false, true, false, false
 	}
+	nextLSN := p.nextLSN
+	if nextLSN == 0 {
+		nextLSN = 1
+		p.nextLSN = 1
+	}
+	hasPendingTrunc := p.hasPendingTruncate
+	truncLSN := p.pendingTruncateLSN
+	truncTerm := p.pendingTruncateTerm
+	truncHash := p.pendingTruncateHash
+	ackedLSN := p.ackedLSN
+	appliedLSN := p.appliedLSN
+	lastSentCommitted := p.lastSentCommittedLSN
+	p.mu.Unlock()
 
-	if err != nil {
-		if p.ctx.Err() != nil {
-			return false, false, false
-		}
-		isTimeout := errors.Is(context.Cause(callCtx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
+	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
+	if !ok {
+		// Peer fell behind the bounded DRAM tail; request catchup rate-limited
+		// and escalate to hard shrink/abort if the peer is in InSync or Expanding.
+		nowMono := r.cfg.Clock.MonoNow()
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
-			return true, false, false
+			return false, true, false, false
 		}
+		inQuorum := p.inSync || p.tableExpanding
+		if inQuorum {
+			p.consecutiveErrs++
+		}
+		errs := p.consecutiveErrs
+		shouldNotify := nowMono-p.lastNeedCatchupAt >= 100*time.Millisecond
+		if shouldNotify {
+			p.lastNeedCatchupAt = nowMono
+		}
+		p.mu.Unlock()
+		if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
+			r.cfg.OnPeerNeedCatchup(p.peerID, ReplAckMsg{
+				ShardID:     r.cfg.ShardID,
+				NeedCatchup: true,
+			})
+		}
+		if inQuorum && errs >= 3 {
+			r.notifySlowFollower(p, true, 0)
+		}
+		return false, false, true, false
+	}
+	leaderCommitted := r.leaderCommittedForPeer()
+	if len(recs) == 0 {
+		p.mu.Lock()
+		if p.resetGen != sentGen {
+			p.mu.Unlock()
+			return false, true, false, false
+		}
+		// an expanding peer on an idle shard gets a heartbeat at each expand
+		// retry interval.  only the ack of that heartbeat can start or finish
+		// its expand, so a dead peer never joins the commit quorum.
+		expanding := (p.expanding || p.tableExpanding) && !p.inSync
+		nowMono := r.cfg.Clock.MonoNow()
+		needExpandProbe := expanding && (!p.seenPostCatchupAck || !p.hasExpandProbe || nowMono-p.lastExpandProbe >= defaultExpandRetryInterval)
+		if needExpandProbe {
+			p.hasExpandProbe = true
+			p.lastExpandProbe = nowMono
+		}
+		// the primary does not know the commit point of the follower.  a
+		// follower that restarted applies records above its commit point, so
+		// an idle shard repeats the commit point at a slow interval.
+		needIdleHeartbeat := leaderCommitted > 0 && p.hasIdleHeartbeat && nowMono-p.lastIdleHeartbeat >= defaultIdleHeartbeatInterval
+		if needIdleHeartbeat || !p.hasIdleHeartbeat {
+			p.hasIdleHeartbeat = true
+			p.lastIdleHeartbeat = nowMono
+		}
+		p.mu.Unlock()
+		needCommitHeartbeat := leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN)
+		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needIdleHeartbeat {
+			idleOnly := !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe
+			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, idleOnly)
+			return false, s, nb, true
+		}
+		return false, false, expanding, true
+	}
+
+	recs, encodedBytes, isBulk := r.sliceDataBatch(recs)
+	dispatched, _ = r.enqueueAndSpawnDataBatch(
+		p,
+		genCtx,
+		sentGen,
+		recs,
+		encodedBytes,
+		isBulk,
+		false,
+		leaderCommitted,
+		hasPendingTrunc,
+		truncLSN,
+		truncTerm,
+		truncHash,
+	)
+	if dispatched {
+		return true, false, false, false
+	}
+	// resetGen changed before enqueue; loop immediately to pick up new gen.
+	return false, true, false, false
+}
+
+func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okContinue bool, needBackoff bool) {
+	sentGen := b.sentGen
+	term := b.term
+	firstSentLSN := b.firstLSN
+	lastSentLSN := b.lastLSN
+	leaderCommitted := b.leaderCommitted
+	isBulk := b.isBulk
+	hasPendingTrunc := b.hasPendingTrunc
+	rttUS := b.rttUS
+
+	p.mu.Lock()
+	staleGen := p.resetGen != sentGen
+	p.mu.Unlock()
+	if staleGen {
+		return true, false
+	}
+
+	if b.err != nil {
+		if p.ctx.Err() != nil {
+			return false, false
+		}
+		p.mu.Lock()
+		if p.resetGen != sentGen {
+			p.mu.Unlock()
+			return true, false
+		}
+		p.nextLSN = firstSentLSN
 		inSync := p.inSync
 		inQuorum := inSync || p.tableExpanding
 		if inQuorum {
@@ -1748,24 +2125,35 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if inQuorum && (isTimeout || errs >= 3) {
+		if inQuorum && (b.isTimeout || errs >= 3) {
 			r.notifySlowFollower(p, true, rttUS)
 		}
-		return false, true, false
+		return false, true
 	}
 
-	if respID != MsgReplAck {
-		return false, true, false
+	if b.respID != MsgReplAck {
+		p.mu.Lock()
+		if p.resetGen == sentGen {
+			p.nextLSN = firstSentLSN
+		}
+		p.mu.Unlock()
+		return false, true
 	}
-	ack, err := DecodeReplAck(respPayload)
+	ack, err := DecodeReplAck(b.respPayload)
 	if err != nil {
-		return false, true, false
+		p.mu.Lock()
+		if p.resetGen == sentGen {
+			p.nextLSN = firstSentLSN
+		}
+		p.mu.Unlock()
+		return false, true
 	}
 
 	if !ack.OK {
 		if ack.NeedTruncate {
-			if r.tryScheduleTruncate(p, ack) {
-				return true, false, false
+			if r.tryScheduleTruncate(p, sentGen, ack) {
+				// Abort any subsequent pipelined batches and immediately send the truncate batch.
+				return false, false
 			}
 			// No common ancestor found in primary Tail or WAL (or repeated
 			// truncation failures); fall back cleanly to 3-phase catchup.
@@ -1775,8 +2163,9 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
-			return true, false, false
+			return true, false
 		}
+		p.nextLSN = firstSentLSN
 		inSync := p.inSync
 		inQuorum := p.inSync || p.tableExpanding
 		if !ack.NeedCatchup && inQuorum {
@@ -1795,7 +2184,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 			p.mu.Lock()
 			if p.resetGen != sentGen {
 				p.mu.Unlock()
-				return true, false, false
+				return true, false
 			}
 			inQuorum := p.inSync || p.tableExpanding
 			if ack.DurableLSN < p.ackedLSN {
@@ -1848,16 +2237,19 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 				r.notifySlowFollower(p, true, rttUS)
 			}
 		}
-		return false, true, false
+		return false, true
 	}
 
 	if ack.Term != 0 && ack.Term != term {
 		// Follower replied for a different term; never credit replication progress.
-		return false, true, false
+		p.mu.Lock()
+		if p.resetGen == sentGen {
+			p.nextLSN = firstSentLSN
+		}
+		p.mu.Unlock()
+		return false, true
 	}
 
-	firstSentLSN := recs[0].LSN
-	lastSentLSN := recs[len(recs)-1].LSN
 	credited := min(lastSentLSN, ack.DurableLSN)
 	if ack.DurableLSN < lastSentLSN {
 		// Follower did not durably persist through the end of the batch; never
@@ -1867,7 +2259,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
-			return true, false, false
+			return true, false
 		}
 		if credited > p.ackedLSN {
 			p.ackedLSN = credited
@@ -1905,7 +2297,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 			r.mu.Lock()
 			if r.stopped.Load() {
 				r.mu.Unlock()
-				return false, false, false
+				return false, false
 			}
 			advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
 			close(r.commitWaitCh)
@@ -1924,18 +2316,19 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		if ack.DurableLSN < firstSentLSN && inQuorum && errs >= 3 {
 			r.notifySlowFollower(p, true, rttUS)
 		}
-		return false, true, false
+		return false, true
 	}
-	ackedLSN = credited
+	ackedLSN := credited
 
 	var triggerSlowSLA bool
 	var slowP99 uint64
 	var abortTableExpand bool
+	nowMono := r.cfg.Clock.MonoNow()
 
 	p.mu.Lock()
 	if p.resetGen != sentGen {
 		p.mu.Unlock()
-		return true, false, false
+		return true, false
 	}
 	p.consecutiveErrs = 0
 	if hasPendingTrunc {
@@ -1978,15 +2371,15 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	// Bulk writes (> 256 KiB) are explicitly excluded from the follower P99 SLA
 	// latency tracker so large step payloads never trigger false shrinks.
 	if !isBulk {
-		p.lat.add(endMono, rttUS)
+		p.lat.add(nowMono, rttUS)
 		if p.inSync {
-			p99, _ := p.lat.p99(endMono)
+			p99, _ := p.lat.p99(nowMono)
 			if p99 > r.cfg.SlowFollowerThresholdUS {
 				if !p.hasSlowSince {
-					p.slowSince = endMono
+					p.slowSince = nowMono
 					p.hasSlowSince = true
 				}
-				if endMono-p.slowSince >= r.cfg.SlowFollowerDuration {
+				if nowMono-p.slowSince >= r.cfg.SlowFollowerDuration {
 					triggerSlowSLA = true
 					slowP99 = p99
 				}
@@ -2007,12 +2400,12 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	r.mu.Lock()
 	if r.stopped.Load() {
 		r.mu.Unlock()
-		return false, false, false
+		return false, false
 	}
 	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
 	// Check expansion readiness under r.mu BEFORE releasing so concurrent
 	// writers cannot advance headLSN ahead of p.ackedLSN in the handoff window.
-	action, expandBootID := r.checkExpandLocked(p, endMono)
+	action, expandBootID := r.checkExpandLocked(p, nowMono)
 	// FlushPeers waits for the acked LSN of each peer, which can move when
 	// committedLSN does not.  wake its waiters on every ack.
 	close(r.commitWaitCh)
@@ -2024,7 +2417,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		r.notifySlowFollower(p, false, slowP99)
 	}
 	r.fireExpandCallback(action, p.peerID, expandBootID)
-	return true, false, false
+	return true, false
 }
 
 // notifySlowFollower invokes OnSlowFollower at most once per peer per cooldown

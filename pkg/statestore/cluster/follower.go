@@ -26,9 +26,12 @@ type followerStore interface {
 }
 
 const (
-	followerHistoryLimit    = 4096
-	followerAnchorRingLimit = 128
-	followerAckAnchorsMax   = 32
+	followerHistoryLimit       = 4096
+	followerAnchorRingLimit    = 128
+	followerAckAnchorsMax      = 32
+	defaultFollowerReorderWait = 50 * time.Millisecond
+	simFollowerReorderWallCap  = 15 * time.Millisecond
+	maxFollowerReorderGapLSN   = 4096
 )
 
 type appliedMeta struct {
@@ -55,6 +58,7 @@ type Follower struct {
 	needsCatchup            bool
 	applyDiverged           bool
 	truncating              bool
+	orderWaitCh             chan struct{}
 	applyLat                *latencyWindow
 	recentHistory           map[uint64]appliedMeta
 	historyRing             []uint64
@@ -89,6 +93,13 @@ func (f *Follower) syncAtomicsLocked() {
 	f.atomicApplyDiverged.Store(f.applyDiverged)
 }
 
+func (f *Follower) notifyOrderWaitersLocked() {
+	if f.orderWaitCh != nil {
+		close(f.orderWaitCh)
+		f.orderWaitCh = make(chan struct{})
+	}
+}
+
 // NewFollower creates a Follower receiver bound to store and clock.
 func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower {
 	if clock == nil {
@@ -98,6 +109,7 @@ func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower
 		shardID:       shardID,
 		clock:         clock,
 		store:         store,
+		orderWaitCh:   make(chan struct{}),
 		applyLat:      newLatencyWindow(defaultLatencyWindowDuration),
 		recentHistory: make(map[uint64]appliedMeta),
 	}
@@ -383,6 +395,7 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 			// BuildReport calls never deadlock on f.mu.
 			fb := f.truncateAppliedFallback
 			f.truncating = true
+			f.notifyOrderWaitersLocked()
 			func() {
 				f.mu.Unlock()
 				defer func() {
@@ -406,6 +419,7 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	f.applyDiverged = false
 	f.trimHistoryAfterLocked(anchorLSN)
 	f.syncAtomicsLocked()
+	f.notifyOrderWaitersLocked()
 	return nil
 }
 
@@ -524,6 +538,7 @@ func (f *Follower) SyncFromStore() {
 	f.verifiedLSN = 0
 	f.seedAnchorsFromWALLocked()
 	f.syncAtomicsLocked()
+	f.notifyOrderWaitersLocked()
 	f.mu.Unlock()
 }
 
@@ -576,11 +591,17 @@ func (f *Follower) commitLimitLocked(batch ReplBatchMsg) uint64 {
 // UpdateMembership updates the follower's expected routing table epoch and term.
 func (f *Follower) UpdateMembership(epoch, term uint64) {
 	f.mu.Lock()
+	changed := false
 	if epoch > f.epoch {
 		f.epoch = epoch
+		changed = true
 	}
 	if term > f.term {
 		f.term = term
+		changed = true
+	}
+	if changed {
+		f.notifyOrderWaitersLocked()
 	}
 	f.mu.Unlock()
 }
@@ -621,9 +642,10 @@ func (f *Follower) HasFatalDivergence() bool {
 // local divergence has been recorded.
 func (f *Follower) ClearGapNeedsCatchup() {
 	f.mu.Lock()
-	if !f.applyDiverged {
+	if !f.applyDiverged && f.needsCatchup {
 		f.needsCatchup = false
 		f.atomicNeedsCatchup.Store(false)
+		f.notifyOrderWaitersLocked()
 	}
 	f.mu.Unlock()
 }
@@ -637,6 +659,7 @@ func (f *Follower) SetNeedsCatchup(v bool) {
 	f.applyDiverged = v
 	f.atomicNeedsCatchup.Store(v)
 	f.atomicApplyDiverged.Store(v)
+	f.notifyOrderWaitersLocked()
 	f.mu.Unlock()
 }
 
@@ -650,12 +673,125 @@ func (f *Follower) ApplyP99US() uint64 {
 	return p99
 }
 
+func (f *Follower) canWaitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) bool {
+	if batch.TruncateToLSN > 0 || len(batch.Records) == 0 {
+		return false
+	}
+	if f.needsCatchup || f.applyDiverged || f.truncating {
+		return false
+	}
+	if f.term != 0 && batch.Term != f.term {
+		return false
+	}
+	if firstLSN <= f.durableLSN+1 {
+		return false
+	}
+	return firstLSN-(f.durableLSN+1) <= maxFollowerReorderGapLSN
+}
+
+// waitForReorderLocked briefly waits (releasing f.mu) for preceding pipelined
+// batches to advance f.durableLSN up to firstLSN-1. Returns an early error ack
+// if truncation, divergence, or a higher term occurred while waiting.
+func (f *Follower) waitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) (ReplAckMsg, bool) {
+	if !f.canWaitForReorderLocked(batch, firstLSN) {
+		return ReplAckMsg{}, false
+	}
+
+	clockExpired := make(chan struct{})
+	clockTimer := f.clock.AfterFunc(defaultFollowerReorderWait, func() {
+		close(clockExpired)
+	})
+	defer clockTimer.Stop()
+
+	var wallCh <-chan time.Time
+	var wallTimer *time.Timer
+	if _, isReal := f.clock.(*sys.RealClock); !isReal {
+		// Cap wall-time wait when driven by a simulated clock so synchronous
+		// single-goroutine callers delivering a deliberate gap never deadlock.
+		wallTimer = time.NewTimer(simFollowerReorderWallCap)
+		wallCh = wallTimer.C
+		defer wallTimer.Stop()
+	}
+
+	for f.canWaitForReorderLocked(batch, firstLSN) {
+		if f.orderWaitCh == nil {
+			f.orderWaitCh = make(chan struct{})
+		}
+		waitCh := f.orderWaitCh
+		f.mu.Unlock()
+		var timedOut bool
+		select {
+		case <-waitCh:
+		case <-clockExpired:
+			timedOut = true
+		case <-wallCh:
+			timedOut = true
+		}
+		f.mu.Lock()
+		if timedOut {
+			break
+		}
+		if f.truncating {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     "follower truncation in progress",
+			}, true
+		}
+		if f.applyDiverged {
+			return ReplAckMsg{
+				ShardID:     f.shardID,
+				Epoch:       f.epoch,
+				Term:        f.term,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    f.lastTerm,
+				DurableLSN:  f.durableLSN,
+				AppliedLSN:  f.appliedLSN,
+				PrefixHash:  f.prefixHash,
+				ErrMsg:      "follower WAL and in-memory state diverged; catchup required",
+			}, true
+		}
+		if batch.Term < f.term || batch.Term < f.lastTerm {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   max(f.term, f.lastTerm),
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     ErrTermStale.Error(),
+			}, true
+		}
+	}
+	return ReplAckMsg{}, false
+}
+
 // HandleBatch validates and applies one ReplBatchMsg, returning a structured
 // ReplAckMsg.
 func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	defer f.syncAtomicsLocked()
+	prevDurable, prevTerm, prevEpoch := f.durableLSN, f.term, f.epoch
+	prevNeedsCatchup, prevApplyDiverged := f.needsCatchup, f.applyDiverged
+	defer func() {
+		f.syncAtomicsLocked()
+		if f.durableLSN != prevDurable ||
+			f.term != prevTerm ||
+			f.epoch != prevEpoch ||
+			f.needsCatchup != prevNeedsCatchup ||
+			f.applyDiverged != prevApplyDiverged {
+			f.notifyOrderWaitersLocked()
+		}
+	}()
 
 	if f.truncating {
 		return ReplAckMsg{
@@ -722,6 +858,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				}
 			}
 			f.seedAnchorsFromWALLocked()
+			f.notifyOrderWaitersLocked()
 		} else {
 			f.appliedLSN = stApplied
 			if stDur > 0 && stTerm > f.lastTerm {
@@ -938,6 +1075,15 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	}
 
 	firstLSN := batch.Records[0].LSN
+	// Allow a bounded in-order wait when a pipelined batch arrives ahead of
+	// an earlier in-flight batch from the same term.
+	if firstLSN > f.durableLSN+1 {
+		if earlyAck, ok := f.waitForReorderLocked(batch, firstLSN); ok {
+			return earlyAck
+		}
+		prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
+		prevNeedsCatchup, prevApplyDiverged = f.needsCatchup, f.applyDiverged
+	}
 	// Check for LSN gap above local durable WAL state.
 	if firstLSN > f.durableLSN+1 {
 		f.needsCatchup = true
