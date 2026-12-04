@@ -1036,14 +1036,18 @@ func nonNilStrings(in []string) []string {
 
 func findEverystateBinary(t *testing.T) string {
 	t.Helper()
-	if p, err := exec.LookPath("everystate"); err == nil {
+	if p, err := exec.LookPath("everystate"); err == nil && p != "" {
 		return p
 	}
 	const brewPath = "/opt/homebrew/bin/everystate"
 	if _, err := os.Stat(brewPath); err == nil {
 		return brewPath
 	}
-	t.Skip("everystate not installed")
+	if os.Getenv("CI") != "" || os.Getenv("REQUIRE_EVERYSTATE") != "" {
+		t.Fatalf("everystate binary not found in PATH (required when CI or REQUIRE_EVERYSTATE is set); install everystate to run conformance gates")
+		return ""
+	}
+	t.Skipf("everystate binary not found in PATH; install everystate or set CI=1 to require conformance gates")
 	return ""
 }
 

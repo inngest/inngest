@@ -117,17 +117,6 @@ func (b *faultKVSnapshotBackend) CommitInstall(snapLSN uint64) (kvstore.Engine, 
 	return eng, nil
 }
 
-func findOptionalEverystate() string {
-	if p, err := exec.LookPath("everystate"); err == nil {
-		return p
-	}
-	const brewPath = "/opt/homebrew/bin/everystate"
-	if _, err := os.Stat(brewPath); err == nil {
-		return brewPath
-	}
-	return ""
-}
-
 func runKVPipelineConformHidden(t *testing.T, everystateBin, tracePath string, hidden int) (string, error) {
 	t.Helper()
 	specDir := kvPipelineSpecDir(t)
@@ -280,7 +269,7 @@ func openKVGateShard(
 // -----------------------------------------------------------------------------
 
 func TestGateKVEngineBoundaryMutations(t *testing.T) {
-	everystateBin := findOptionalEverystate()
+	everystateBin := lookupEverystateBinary(t)
 
 	t.Run("ReclaimPastFlushedLSN", func(t *testing.T) {
 		runScenario := func(t *testing.T, mutate bool) (trace []kvPipelineObs, reclaimInvErr error, recoveryErr error) {
@@ -413,18 +402,14 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		okTrace, invErr, recErr := runScenario(t, false)
 		require.NoError(t, invErr, "unmutated reclaim must not advance past flushed marker")
 		require.NoError(t, recErr, "unmutated crash recovery must preserve committed key")
-		if everystateBin != "" {
-			requireKVPipelineConformHidden(t, everystateBin, "gate_reclaim_past_flushed_control", okTrace, 6)
-		}
+		requireKVPipelineConformHidden(t, everystateBin, "gate_reclaim_past_flushed_control", okTrace, 6)
 
 		// Mutated: skipping flush before advancing walCkpt loses the committed
 		// key on power-loss recovery and is rejected by everystate conform.
 		mutTrace, mutInvErr, mutRecErr := runScenario(t, true)
 		require.Error(t, mutInvErr, "mutated reclaim must violate walCkpt <= engDisk.marker + 1")
 		require.Error(t, mutRecErr, "mutated reclaim must lose committed key after power-loss recovery")
-		if everystateBin != "" {
-			requireKVPipelineRejected(t, everystateBin, "gate_reclaim_past_flushed_mutated", mutTrace, 6)
-		}
+		requireKVPipelineRejected(t, everystateBin, "gate_reclaim_past_flushed_mutated", mutTrace, 6)
 	})
 
 	t.Run("ApplyUncommittedRecord", func(t *testing.T) {
@@ -577,9 +562,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		okTrace, invErr, rollbackErr := runScenario(t, false)
 		require.NoError(t, invErr)
 		require.NoError(t, rollbackErr)
-		if everystateBin != "" {
-			requireKVPipelineConformHidden(t, everystateBin, "gate_apply_uncommitted_control", okTrace, 6)
-		}
+		requireKVPipelineConformHidden(t, everystateBin, "gate_apply_uncommitted_control", okTrace, 6)
 
 		// Mutated: applying uncommitted LSN 2 violates the committed-prefix
 		// invariant, strands RebuildFromWAL with ErrNeedCatchup, and is rejected
@@ -587,9 +570,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		mutTrace, mutInvErr, mutRollbackErr := runScenario(t, true)
 		require.Error(t, mutInvErr, "mutated engine apply must violate committed-prefix invariant")
 		require.ErrorIs(t, mutRollbackErr, ErrNeedCatchup, "mutated engine above truncTarget must strand RebuildFromWAL")
-		if everystateBin != "" {
-			requireKVPipelineRejected(t, everystateBin, "gate_apply_uncommitted_mutated", mutTrace, 6)
-		}
+		requireKVPipelineRejected(t, everystateBin, "gate_apply_uncommitted_mutated", mutTrace, 6)
 	})
 
 	t.Run("BatchWithoutMarker", func(t *testing.T) {
@@ -761,18 +742,14 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		okTrace, invErr, reopenErr := runScenario(t, false)
 		require.NoError(t, invErr)
 		require.NoError(t, reopenErr)
-		if everystateBin != "" {
-			requireKVPipelineConformHidden(t, everystateBin, "gate_batch_without_marker_control", okTrace, 6)
-		}
+		requireKVPipelineConformHidden(t, everystateBin, "gate_batch_without_marker_control", okTrace, 6)
 
 		// Mutated: batch without marker violates EngineEqualsLogPrefix, fails
 		// crash/reopen replay of OpSetMeta, and is rejected by everystate conform.
 		mutTrace, mutInvErr, mutReopenErr := runScenario(t, true)
 		require.Error(t, mutInvErr, "mutated batch without marker must violate marker-vs-state invariant")
 		require.Error(t, mutReopenErr, "reopen replay from stale marker must fail on double-applied OpSetMeta")
-		if everystateBin != "" {
-			requireKVPipelineRejected(t, everystateBin, "gate_batch_without_marker_mutated", mutTrace, 6)
-		}
+		requireKVPipelineRejected(t, everystateBin, "gate_batch_without_marker_mutated", mutTrace, 6)
 	})
 
 	t.Run("SnapshotAboveCommitPoint", func(t *testing.T) {
@@ -871,9 +848,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 
 		recOK.snap = snapOK
 		recOK.observe(t, ctx, shOK, coordOK, hOK, "ExportSnapshot")
-		if everystateBin != "" {
-			requireKVPipelineConformHidden(t, everystateBin, "gate_snapshot_above_commit_control", recOK.observations, 6)
-		}
+		requireKVPipelineConformHidden(t, everystateBin, "gate_snapshot_above_commit_control", recOK.observations, 6)
 
 		// Mutated: backend PinSnapshot builds a snapshot including uncommitted
 		// LSN 2 above CommittedLSN. Verify both KVShard.PinSnapshot's direct
@@ -958,9 +933,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		leakedSpec := readKVSpecEng(t, leakedEng, trackedKey, baseMS)
 		recMut.snap = kvSpecSnap{Valid: true, LSN: leakedSpec.Marker, Entry: leakedSpec.Entry}
 		recMut.observe(t, ctx, shMut, coordMut, hMut, "")
-		if everystateBin != "" {
-			requireKVPipelineRejected(t, everystateBin, "gate_snapshot_above_commit_mutated", recMut.observations, 6)
-		}
+		requireKVPipelineRejected(t, everystateBin, "gate_snapshot_above_commit_mutated", recMut.observations, 6)
 	})
 }
 
@@ -1493,11 +1466,17 @@ type kvKeyHistory struct {
 	pending *kvExpectedValState // non-nil when an ambiguous write may or may not have committed
 }
 
-func (h *kvKeyHistory) observeVersion(ver uint64) error {
+func (h *kvKeyHistory) completedMaxVer() uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ver < h.maxVer {
-		return fmt.Errorf("version regressed: got %d < maxObserved %d", ver, h.maxVer)
+	return h.maxVer
+}
+
+func (h *kvKeyHistory) observeVersionSince(ver, minVer uint64) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ver < minVer {
+		return fmt.Errorf("version regressed: got %d < minExpected %d", ver, minVer)
 	}
 	if ver > h.maxVer {
 		h.maxVer = ver
@@ -1578,18 +1557,90 @@ func (s kvExpectedListState) matchesPrefix(got []kvstore.Item, maxSeq uint64) er
 type kvListHistory struct {
 	mu         sync.Mutex
 	maxLastSeq uint64
+	removeGen  uint64
+	pushedIDs  map[string]struct{}
+	removedAt  map[string]uint64
 	cur        kvExpectedListState
 	pending    *kvExpectedListState
 }
 
-func (h *kvListHistory) observeLastSeq(seq uint64) error {
+func newKVListHistory() *kvListHistory {
+	return &kvListHistory{
+		pushedIDs: make(map[string]struct{}),
+		removedAt: make(map[string]uint64),
+	}
+}
+
+func (h *kvListHistory) recordPushedID(id string) {
+	h.mu.Lock()
+	h.pushedIDs[id] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *kvListHistory) markRemovedLocked(id string) {
+	h.removeGen++
+	h.removedAt[id] = h.removeGen
+}
+
+func (h *kvListHistory) completedRemoveGen() uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if seq > 0 && seq < h.maxLastSeq {
-		return fmt.Errorf("list LastSeq regressed: got %d < maxObserved %d", seq, h.maxLastSeq)
+	return h.removeGen
+}
+
+func (h *kvListHistory) completedMaxLastSeq() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.maxLastSeq
+}
+
+// observeLastSeqSince checks real-time monotonicity of Stat.LastSeq: any non-empty
+// list observed by an operation invoked after minSeq was already completed must not
+// regress below minSeq (kvstore preserves LastSeq on partial Remove and seeds past
+// prior LastSeq on recreate after empty/clear/expiry).
+func (h *kvListHistory) observeLastSeqSince(seq, minSeq uint64) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if seq > 0 && seq < minSeq {
+		return fmt.Errorf("list LastSeq regressed: got %d < minExpected %d", seq, minSeq)
 	}
 	if seq > h.maxLastSeq {
 		h.maxLastSeq = seq
+	}
+	return nil
+}
+
+// verifyPeek checks invariants on a KVListPeek(32) slice without comparing its
+// tail item seq against Stat.LastSeq: removing the newest item or holding >32
+// items legitimately leaves items[last].Seq < Stat.LastSeq.
+func (h *kvListHistory) verifyPeek(items []kvstore.Item, genBefore uint64) error {
+	var prevSeq uint64
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if it.Seq <= prevSeq {
+			return fmt.Errorf("non-ascending item seq %d <= %d", it.Seq, prevSeq)
+		}
+		if _, dup := seen[it.ID]; dup {
+			return fmt.Errorf("duplicate item ID %q in Peek response", it.ID)
+		}
+		seen[it.ID] = struct{}{}
+		prevSeq = it.Seq
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, it := range items {
+		if _, known := h.pushedIDs[it.ID]; !known {
+			return fmt.Errorf("unknown unpushed item %q (seq=%d) in Peek response", it.ID, it.Seq)
+		}
+		if remGen, removed := h.removedAt[it.ID]; removed && remGen <= genBefore {
+			return fmt.Errorf("resurrected item %q (seq=%d) removed at gen %d before Peek gen %d",
+				it.ID, it.Seq, remGen, genBefore)
+		}
+	}
+	// Any live item proves Stat.LastSeq reached at least prevSeq.
+	if prevSeq > h.maxLastSeq {
+		h.maxLastSeq = prevSeq
 	}
 	return nil
 }
@@ -1658,7 +1709,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 			}
 			listHist := make([]*kvListHistory, len(listKeys))
 			for i := range listHist {
-				listHist[i] = &kvListHistory{}
+				listHist[i] = newKVListHistory()
 			}
 
 			// Seed initial acknowledged state on every key and list before chaos begins.
@@ -1686,6 +1737,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 			for i, lk := range listKeys {
 				exp := baseExp + int64(i*10_000)
 				itemVal := fmt.Appendf(nil, "seed-item-%d-l%d", seed, i)
+				listHist[i].recordPushedID("init-0")
 				pushed, err := c.KVListPush(ctx, kvstore.PushReq{
 					Key:         lk,
 					Item:        kvstore.Item{ID: "init-0", Value: itemVal},
@@ -1728,6 +1780,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 			// Helper to resolve an ambiguous value write via KVGet.
 			reconcileVal := func(opCtx context.Context, idx int) bool {
 				h := valHist[idx]
+				minVer := h.completedMaxVer()
 				meta, val, err := c.KVGet(opCtx, valKeys[idx])
 				if err != nil {
 					if errors.Is(err, kvstore.ErrNotFound) {
@@ -1752,7 +1805,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 					return false
 				}
 
-				if err := h.observeVersion(meta.Version); err != nil {
+				if err := h.observeVersionSince(meta.Version, minVer); err != nil {
 					recordFatal("key %d: %v", idx, err)
 					return false
 				}
@@ -2027,6 +2080,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 			reconcileList := func(opCtx context.Context, idx int) bool {
 				h := listHist[idx]
 				lk := listKeys[idx]
+				minLastSeq := h.completedMaxLastSeq()
 				st, err := c.KVListStat(opCtx, lk)
 				if err != nil {
 					if isChaosTransientErr(err) {
@@ -2043,7 +2097,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 					recordFatal("list %d: reconcile KVListPeek err: %v", idx, err)
 					return false
 				}
-				if err := h.observeLastSeq(st.LastSeq); err != nil {
+				if err := h.observeLastSeqSince(st.LastSeq, minLastSeq); err != nil {
 					recordFatal("list %d: %v", idx, err)
 					return false
 				}
@@ -2056,8 +2110,15 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 						lastSeq:     st.LastSeq,
 						expiresAtMS: st.ExpiresAtMS,
 					}
+					presentIDs := make(map[string]struct{}, len(items))
 					for i, it := range items {
 						next.items[i] = kvListItemRecord{id: it.ID, seq: it.Seq, value: bytes.Clone(it.Value)}
+						presentIDs[it.ID] = struct{}{}
+					}
+					for _, prev := range h.cur.items {
+						if _, ok := presentIDs[prev.id]; !ok {
+							h.markRemovedLocked(prev.id)
+						}
 					}
 					h.cur = next
 					h.pending = nil
@@ -2141,6 +2202,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 							cand.items = append(cand.items, kvListItemRecord{id: id, seq: 0, value: val})
 							cand.expiresAtMS = exp
 
+							h.recordPushedID(id)
 							pushed, err := c.KVListPush(opCtx, kvstore.PushReq{
 								Key:         lk,
 								Item:        kvstore.Item{ID: id, Value: val},
@@ -2184,7 +2246,9 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 							cand.items[len(cand.items)-1].seq = st.LastSeq
 							cand.lastSeq = st.LastSeq
 							h.mu.Lock()
-							h.maxLastSeq = st.LastSeq
+							if st.LastSeq > h.maxLastSeq {
+								h.maxLastSeq = st.LastSeq
+							}
 							h.cur = cand
 							h.mu.Unlock()
 							listOps.Add(1)
@@ -2311,6 +2375,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 								return
 							}
 							h.mu.Lock()
+							h.markRemovedLocked(rmID)
 							h.cur = cand
 							h.mu.Unlock()
 							listOps.Add(1)
@@ -2338,10 +2403,11 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 						opCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 						if rng.IntN(2) == 0 {
 							idx := rng.IntN(len(valKeys))
+							minVer := valHist[idx].completedMaxVer()
 							meta, _, err := c.KVGet(opCtx, valKeys[idx])
 							cancel()
 							if err == nil {
-								if vErr := valHist[idx].observeVersion(meta.Version); vErr != nil {
+								if vErr := valHist[idx].observeVersionSince(meta.Version, minVer); vErr != nil {
 									recordFatal("reader %d key %d: %v", readerID, idx, vErr)
 									return
 								}
@@ -2349,25 +2415,48 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 							}
 						} else {
 							idx := rng.IntN(len(listKeys))
+							h := listHist[idx]
+							genBefore := h.completedRemoveGen()
 							items, err := c.KVListPeek(opCtx, listKeys[idx], 32, kvstore.NoMaxSeq)
-							cancel()
 							if err == nil {
-								var prevSeq uint64
-								for _, it := range items {
-									if it.Seq <= prevSeq {
-										recordFatal("reader %d list %d: non-ascending item seq %d <= %d", readerID, idx, it.Seq, prevSeq)
-										return
-									}
-									prevSeq = it.Seq
+								if pErr := h.verifyPeek(items, genBefore); pErr != nil {
+									cancel()
+									recordFatal("reader %d list %d: %v", readerID, idx, pErr)
+									return
 								}
-								if prevSeq > 0 {
-									if sErr := listHist[idx].observeLastSeq(prevSeq); sErr != nil {
-										recordFatal("reader %d list %d: %v", readerID, idx, sErr)
-										return
+								minLastSeq := h.completedMaxLastSeq()
+								st, sErr := c.KVListStat(opCtx, listKeys[idx])
+								if sErr == nil {
+									if st.LastSeq == 0 {
+										if st.Count != 0 || st.Bytes != 0 {
+											cancel()
+											recordFatal("reader %d list %d: empty LastSeq=0 with count=%d bytes=%d",
+												readerID, idx, st.Count, st.Bytes)
+											return
+										}
+									} else {
+										if st.Count == 0 {
+											cancel()
+											recordFatal("reader %d list %d: non-zero LastSeq=%d with count=0",
+												readerID, idx, st.LastSeq)
+											return
+										}
+										if len(items) > 0 && items[len(items)-1].Seq > st.LastSeq {
+											cancel()
+											recordFatal("reader %d list %d: peek max seq %d exceeded subsequent Stat.LastSeq %d",
+												readerID, idx, items[len(items)-1].Seq, st.LastSeq)
+											return
+										}
+										if oErr := h.observeLastSeqSince(st.LastSeq, minLastSeq); oErr != nil {
+											cancel()
+											recordFatal("reader %d list %d: %v", readerID, idx, oErr)
+											return
+										}
 									}
 								}
 								readOps.Add(1)
 							}
+							cancel()
 						}
 						time.Sleep(2 * time.Millisecond)
 					}

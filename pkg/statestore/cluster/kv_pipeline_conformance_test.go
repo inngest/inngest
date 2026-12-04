@@ -435,17 +435,55 @@ func (r *kvPipelineRecorder) observeQuarantineMarked(t *testing.T, backend KVSna
 	})
 }
 
-func findKVPipelineEverystate(t *testing.T) string {
-	t.Helper()
-	if p, err := exec.LookPath("everystate"); err == nil {
-		return p
+func resolveEverystateBinary(
+	lookPath func(string) (string, error),
+	stat func(string) (os.FileInfo, error),
+	getenv func(string) string,
+) (path string, required bool, err error) {
+	if lookPath != nil {
+		if p, err := lookPath("everystate"); err == nil && p != "" {
+			return p, false, nil
+		}
 	}
 	const brewPath = "/opt/homebrew/bin/everystate"
-	if _, err := os.Stat(brewPath); err == nil {
-		return brewPath
+	if stat != nil {
+		if _, err := stat(brewPath); err == nil {
+			return brewPath, false, nil
+		}
 	}
-	t.Skip("everystate not installed")
+	if getenv != nil && (getenv("CI") != "" || getenv("REQUIRE_EVERYSTATE") != "") {
+		required = true
+	}
+	return "", required, errors.New("everystate binary not found in PATH")
+}
+
+func lookupEverystateBinaryWith(
+	t testing.TB,
+	lookPath func(string) (string, error),
+	stat func(string) (os.FileInfo, error),
+	getenv func(string) string,
+) string {
+	t.Helper()
+	path, required, err := resolveEverystateBinary(lookPath, stat, getenv)
+	if err == nil {
+		return path
+	}
+	if required {
+		t.Fatalf("everystate binary not found in PATH (required when CI or REQUIRE_EVERYSTATE is set); install everystate to run conformance gates")
+		return ""
+	}
+	t.Skipf("everystate binary not found in PATH; install everystate or set CI=1 to require conformance gates")
 	return ""
+}
+
+func lookupEverystateBinary(t testing.TB) string {
+	t.Helper()
+	return lookupEverystateBinaryWith(t, exec.LookPath, os.Stat, os.Getenv)
+}
+
+func findKVPipelineEverystate(t *testing.T) string {
+	t.Helper()
+	return lookupEverystateBinary(t)
 }
 
 func kvPipelineSpecDir(t *testing.T) string {
@@ -1522,5 +1560,105 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			mut[4].State["walCkpt"] = 2
 			assertRejected(t, "mut_wal_ckpt_past_unflushed", mut)
 		})
+	})
+}
+
+type everystateSpyTB struct {
+	testing.TB
+	fatalMsg string
+	skipMsg  string
+}
+
+func (s *everystateSpyTB) Helper() {}
+
+func (s *everystateSpyTB) Fatalf(format string, args ...any) {
+	s.fatalMsg = fmt.Sprintf(format, args...)
+}
+
+func (s *everystateSpyTB) Skipf(format string, args ...any) {
+	s.skipMsg = fmt.Sprintf(format, args...)
+}
+
+func TestFindEverystateFailsInCI(t *testing.T) {
+	noStat := func(string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	}
+
+	t.Run("missing_with_CI_fails_loudly", func(t *testing.T) {
+		t.Setenv("CI", "1")
+		t.Setenv("REQUIRE_EVERYSTATE", "")
+		t.Setenv("PATH", t.TempDir())
+
+		path, required, err := resolveEverystateBinary(exec.LookPath, noStat, os.Getenv)
+		require.Error(t, err)
+		require.Empty(t, path)
+		require.True(t, required)
+
+		spy := &everystateSpyTB{TB: t}
+		got := lookupEverystateBinaryWith(spy, exec.LookPath, noStat, os.Getenv)
+		require.Empty(t, got)
+		require.NotEmpty(t, spy.fatalMsg, "expected Fatalf when CI=1 and everystate is missing")
+		require.Empty(t, spy.skipMsg, "must fail loudly rather than skip when CI=1")
+	})
+
+	t.Run("missing_with_REQUIRE_EVERYSTATE_fails_loudly", func(t *testing.T) {
+		t.Setenv("CI", "")
+		t.Setenv("REQUIRE_EVERYSTATE", "1")
+		t.Setenv("PATH", t.TempDir())
+
+		path, required, err := resolveEverystateBinary(exec.LookPath, noStat, os.Getenv)
+		require.Error(t, err)
+		require.Empty(t, path)
+		require.True(t, required)
+
+		spy := &everystateSpyTB{TB: t}
+		got := lookupEverystateBinaryWith(spy, exec.LookPath, noStat, os.Getenv)
+		require.Empty(t, got)
+		require.NotEmpty(t, spy.fatalMsg, "expected Fatalf when REQUIRE_EVERYSTATE=1 and everystate is missing")
+		require.Empty(t, spy.skipMsg, "must fail loudly rather than skip when REQUIRE_EVERYSTATE=1")
+	})
+
+	t.Run("missing_local_skips_instead_of_silent_pass", func(t *testing.T) {
+		t.Setenv("CI", "")
+		t.Setenv("REQUIRE_EVERYSTATE", "")
+		t.Setenv("PATH", t.TempDir())
+
+		path, required, err := resolveEverystateBinary(exec.LookPath, noStat, os.Getenv)
+		require.Error(t, err)
+		require.Empty(t, path)
+		require.False(t, required)
+
+		spy := &everystateSpyTB{TB: t}
+		got := lookupEverystateBinaryWith(spy, exec.LookPath, noStat, os.Getenv)
+		require.Empty(t, got)
+		require.Empty(t, spy.fatalMsg, "local missing everystate should skip, not fail")
+		require.NotEmpty(t, spy.skipMsg, "local missing everystate must call Skipf, not silently pass")
+	})
+
+	t.Run("found_on_PATH_succeeds", func(t *testing.T) {
+		foundLookPath := func(name string) (string, error) {
+			require.Equal(t, "everystate", name)
+			return "/usr/local/bin/everystate", nil
+		}
+		spy := &everystateSpyTB{TB: t}
+		got := lookupEverystateBinaryWith(spy, foundLookPath, noStat, func(string) string { return "1" })
+		require.Equal(t, "/usr/local/bin/everystate", got)
+		require.Empty(t, spy.fatalMsg)
+		require.Empty(t, spy.skipMsg)
+	})
+
+	t.Run("found_via_homebrew_fallback_succeeds", func(t *testing.T) {
+		missingLookPath := func(string) (string, error) {
+			return "", exec.ErrNotFound
+		}
+		foundBrew := func(name string) (os.FileInfo, error) {
+			require.Equal(t, "/opt/homebrew/bin/everystate", name)
+			return nil, nil
+		}
+		spy := &everystateSpyTB{TB: t}
+		got := lookupEverystateBinaryWith(spy, missingLookPath, foundBrew, func(string) string { return "1" })
+		require.Equal(t, "/opt/homebrew/bin/everystate", got)
+		require.Empty(t, spy.fatalMsg)
+		require.Empty(t, spy.skipMsg)
 	})
 }

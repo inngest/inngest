@@ -360,15 +360,7 @@ func actorSpecDir(t *testing.T) string {
 
 func actorEverystate(t *testing.T) string {
 	t.Helper()
-	if p, err := exec.LookPath("everystate"); err == nil {
-		return p
-	}
-	const brewPath = "/opt/homebrew/bin/everystate"
-	if _, err := os.Stat(brewPath); err == nil {
-		return brewPath
-	}
-	t.Skip("everystate not installed")
-	return ""
+	return findEverystateBinary(t)
 }
 
 // checkActorConform checks tr with everystate conform against
