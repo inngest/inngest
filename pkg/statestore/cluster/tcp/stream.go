@@ -28,17 +28,6 @@ type reassemblyEntry struct {
 	poolClass int
 }
 
-type transportStats struct {
-	controlRequests atomic.Uint64
-	bulkRequests    atomic.Uint64
-	chunksSent      atomic.Uint64
-	chunksRecv      atomic.Uint64
-	bytesSent       atomic.Uint64
-	bytesRecv       atomic.Uint64
-	activeStreams   atomic.Int64
-	errors          atomic.Uint64
-}
-
 // streamBase holds framing, coalesced write buffering, and multi-chunk
 // reassembly shared by client and server streams.
 type streamBase struct {
@@ -54,6 +43,7 @@ type streamBase struct {
 	writeCh        chan writeItem
 	closed         chan struct{}
 	stats          *transportStats
+	counter        *byteCounter
 
 	// Reusable scratch arrays owned exclusively by the single readLoop goroutine
 	// so frame header reads do not escape to the heap.
@@ -88,6 +78,7 @@ func newStreamBase(
 		writeCh:        make(chan writeItem, writeCap),
 		closed:         make(chan struct{}),
 		stats:          stats,
+		counter:        stats.counter(),
 	}
 }
 
@@ -147,7 +138,7 @@ func (s *streamBase) writeOne(item writeItem) error {
 	if err != nil {
 		return err
 	}
-	s.stats.bytesSent.Add(uint64(item.n))
+	s.counter.sent.Add(int64(item.n))
 	return nil
 }
 
@@ -269,6 +260,7 @@ func (s *streamBase) enqueueChunkCancel(msgID uint8, reqID uint64, baseFlags uin
 
 	select {
 	case s.writeCh <- writeItem{bp: bp, n: frameHeaderSize, poolClass: class}:
+		s.stats.cancelFramesSent.Add(1)
 		return
 	case <-s.closed:
 		putFrameBuf(bp, class)
@@ -280,6 +272,7 @@ func (s *streamBase) enqueueChunkCancel(msgID uint8, reqID uint64, baseFlags uin
 	defer releaseTimer(timer)
 	select {
 	case s.writeCh <- writeItem{bp: bp, n: frameHeaderSize, poolClass: class}:
+		s.stats.cancelFramesSent.Add(1)
 	case <-s.closed:
 		putFrameBuf(bp, class)
 	case <-timer.C:
@@ -307,6 +300,7 @@ func (s *streamBase) enqueueReqCancel(msgID uint8, reqID uint64) {
 
 	select {
 	case s.writeCh <- writeItem{bp: bp, n: frameHeaderSize, poolClass: class}:
+		s.stats.cancelFramesSent.Add(1)
 		return
 	case <-s.closed:
 		putFrameBuf(bp, class)
@@ -318,6 +312,7 @@ func (s *streamBase) enqueueReqCancel(msgID uint8, reqID uint64) {
 	defer releaseTimer(timer)
 	select {
 	case s.writeCh <- writeItem{bp: bp, n: frameHeaderSize, poolClass: class}:
+		s.stats.cancelFramesSent.Add(1)
 	case <-s.closed:
 		putFrameBuf(bp, class)
 	case <-timer.C:
@@ -421,7 +416,8 @@ func (s *streamBase) readNextMessage(
 				if bodyLen > 0 || expectResponse {
 					return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: cancel frame must be empty request"))
 				}
-				s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+				s.counter.received.Add(int64(frameLenSize + frameLen))
+				s.stats.cancelFramesRecv.Add(1)
 				return msgID, reqID, flags, nil, nil, -1, nil
 			}
 			var body []byte
@@ -434,7 +430,7 @@ func (s *streamBase) readNextMessage(
 					return 0, 0, 0, nil, nil, -1, err
 				}
 			}
-			s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+			s.counter.received.Add(int64(frameLenSize + frameLen))
 			return msgID, reqID, flags, body, nil, -1, nil
 		}
 
@@ -450,7 +446,8 @@ func (s *streamBase) readNextMessage(
 			if bodyLen > 0 {
 				return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: cancel frame must be empty"))
 			}
-			s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+			s.counter.received.Add(int64(frameLenSize + frameLen))
+			s.stats.cancelFramesRecv.Add(1)
 			if entry, ok := reassembly[reqID]; ok {
 				*reassemblyBytes -= entry.totalSize
 				putBulkRecvBuf(entry.bp, entry.poolClass)
@@ -490,7 +487,7 @@ func (s *streamBase) readNextMessage(
 						return 0, 0, 0, nil, nil, -1, err
 					}
 				}
-				s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+				s.counter.received.Add(int64(frameLenSize + frameLen))
 				return msgID, reqID, flags, buf, nil, -1, nil
 			}
 
@@ -513,7 +510,7 @@ func (s *streamBase) readNextMessage(
 					return 0, 0, 0, nil, nil, -1, err
 				}
 			}
-			s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+			s.counter.received.Add(int64(frameLenSize + frameLen))
 
 			reassembly[reqID] = &reassemblyEntry{
 				msgID:     msgID,
@@ -540,7 +537,7 @@ func (s *streamBase) readNextMessage(
 			}
 		}
 		entry.offset += bodyLen
-		s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+		s.counter.received.Add(int64(frameLenSize + frameLen))
 
 		if flags&flagFinalChunk != 0 {
 			*reassemblyBytes -= entry.totalSize
@@ -586,7 +583,7 @@ func newClientStream(conn net.Conn, lane uint8, cfg Config, stats *transportStat
 		streamBase: newStreamBase(conn, lane, cfg, stats),
 		pending:    make(map[uint64]*pendingCall, 32),
 	}
-	stats.activeStreams.Add(1)
+	stats.connections.Add(1)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -633,7 +630,7 @@ func (cs *clientStream) fail(err error) {
 	if !errors.Is(err, ErrClosed) {
 		cs.stats.errors.Add(1)
 	}
-	cs.stats.activeStreams.Add(-1)
+	cs.stats.connections.Add(-1)
 	close(cs.closed)
 	_ = cs.conn.Close()
 }
@@ -819,7 +816,7 @@ func newServerStream(
 		maxPendingBytes: maxPendingBytes,
 		pendingWake:     make(chan struct{}, 1),
 	}
-	stats.activeStreams.Add(1)
+	stats.connections.Add(1)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -871,7 +868,7 @@ func (ss *serverStream) fail(err error) {
 		close(ss.closed)
 		_ = ss.conn.Close()
 		ss.cancel()
-		ss.stats.activeStreams.Add(-1)
+		ss.stats.connections.Add(-1)
 		if ss.onClose != nil {
 			ss.onClose(ss)
 		}

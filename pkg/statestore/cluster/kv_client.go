@@ -55,6 +55,7 @@ func (c *Client) callKV(
 		if !overlayFull || attempt == c.maxRetries {
 			return nil
 		}
+		recordClientRetry(ctx, msgID, "overlay_full")
 		if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 			return sleepErr
 		}

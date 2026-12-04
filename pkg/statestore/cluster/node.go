@@ -20,6 +20,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
@@ -140,6 +141,11 @@ type mountedShard struct {
 	reclaimer     *DeferredReclaimer
 	replica       *Replica
 	catchupFS     sys.FileStore
+	topk          *topk.Tracker
+
+	// Guarded by Node.reconcileMu; tracks last observed primary ISR for metric deltas.
+	lastInSyncInit bool
+	lastInSync     []string
 
 	catchupMu        sync.Mutex
 	catchingUp       bool
@@ -234,6 +240,9 @@ type Node struct {
 	kvSharedCache *pebble.Cache
 	kvOwnedCache  bool
 	kvMetrics     kvNodeMetricsState
+
+	adminDebugHandler atomic.Pointer[Handler]
+	metrics           nodeMetrics
 
 	bgWG sync.WaitGroup
 }
@@ -330,6 +339,19 @@ func (n *Node) ID() string { return n.cfg.NodeID }
 
 // Addr returns this node's advertised RPC address.
 func (n *Node) Addr() string { return n.cfg.Addr }
+
+// Transport returns the node's configured RPC transport.
+func (n *Node) Transport() RPCTransport { return n.transport }
+
+// SetAdminDebugHandler registers (or clears when fn is nil) the handler for
+// read-only Admin Debug RPCs (MsgAdminStatus..MsgAdminDebugTenant).
+func (n *Node) SetAdminDebugHandler(fn Handler) {
+	if fn == nil {
+		n.adminDebugHandler.Store(nil)
+		return
+	}
+	n.adminDebugHandler.Store(&fn)
+}
 
 // WALCoordinator returns the node's shared WAL coordinator.
 func (n *Node) WALCoordinator() *wal.NodeWALCoordinator { return n.walCoord }
@@ -939,8 +961,10 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		}
 	}
 	if err != nil {
+		n.metrics.recordLeaseRenewal(false, max((n.clock.MonoNow()-reqStartMono).Milliseconds(), 0))
 		return ReportReply{}, err
 	}
+	n.metrics.recordLeaseRenewal(true, max((n.clock.MonoNow()-reqStartMono).Milliseconds(), 0))
 
 	var adoptedTable *Table
 	n.mu.Lock()
@@ -1135,6 +1159,26 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 			firstErr = applyErr
 		}
 
+		if sr.Primary == n.cfg.NodeID {
+			if ms.lastInSyncInit {
+				for _, id := range sr.InSync {
+					if !slices.Contains(ms.lastInSync, id) {
+						n.metrics.recordISRChange("expand", "reconcile")
+					}
+				}
+				for _, id := range ms.lastInSync {
+					if !slices.Contains(sr.InSync, id) {
+						n.metrics.recordISRChange("shrink", "reconcile")
+					}
+				}
+			}
+			ms.lastInSync = slices.Clone(sr.InSync)
+			ms.lastInSyncInit = true
+		} else {
+			ms.lastInSync = nil
+			ms.lastInSyncInit = false
+		}
+
 		if sr.Primary == n.cfg.NodeID && (sr.PrimaryBootID == "" || sr.PrimaryBootID == n.cfg.BootID) && !ms.replica.HasPlannedTransfer(sr.Term) {
 			// read the lease after ApplyTable.  SendReport deletes a lease that
 			// a deposition or a transfer ended while ApplyTable ran.
@@ -1205,6 +1249,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		shardID:   sr.ShardID,
 		kind:      sr.Kind,
 		catchupFS: catchupFS,
+		topk:      topk.NewTracker(topk.TrackerOptions{Now: n.clock.Now()}),
 	}
 
 	repCfg := ReplicaConfig{
@@ -1237,6 +1282,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		},
 		OnReemitIdemTombstone: n.onReemitIdemTombstone,
 		TraceSink:             n.cfg.TraceSink,
+		metrics:               &n.metrics,
 	}
 
 	switch sr.Kind {
@@ -1807,11 +1853,11 @@ func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write b
 
 	if write {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return ms, tbl, err
 		}
 	} else {
 		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
+			return ms, tbl, err
 		}
 	}
 	return ms, tbl, nil
@@ -1852,11 +1898,11 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 
 	if write {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return ms, tbl, err
 		}
 	} else {
 		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
+			return ms, tbl, err
 		}
 	}
 	return ms, tbl, nil
@@ -1923,26 +1969,93 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 	return tbl.CheckCreateClockSkew(runID, raftNowMS, MaxAllowedClockSkewMS)
 }
 
+type clientRPCOutcome struct {
+	ms         *mountedShard
+	shardKind  ShardKind
+	wireErr    error
+	readBytes  int64
+	writeBytes int64
+	tenant     string
+	namespace  string
+	key        string
+}
+
 func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	op := rpcOpForMsgID(msgID)
+	defaultKindIdx := opShardKindIdx[op]
+	n.metrics.inFlight[defaultKindIdx].Add(1)
+	defer n.metrics.inFlight[defaultKindIdx].Add(-1)
+
+	startMono := n.clock.MonoNow()
+	respID, respBytes, out, encErr := n.dispatchClientRPC(ctx, msgID, payload)
+	durUS := max((n.clock.MonoNow() - startMono).Microseconds(), 0)
+
+	effErr := out.wireErr
+	if effErr == nil {
+		effErr = encErr
+	}
+	kindIdx := defaultKindIdx
+	if out.shardKind != 0 {
+		kindIdx = shardKindIndex(out.shardKind)
+	}
+	status, _ := n.metrics.recordClientRPC(op, kindIdx, effErr, durUS, out.readBytes, out.writeBytes)
+
+	if out.ms != nil && out.ms.topk != nil {
+		var errReason string
+		if effErr != nil {
+			errReason = statusNames[status]
+		}
+		out.ms.topk.Record(n.clock.Now(), topk.Event{
+			Tenant:     out.tenant,
+			Namespace:  out.namespace,
+			Key:        out.key,
+			ShardKind:  shardKindNames[kindIdx],
+			Op:         opNames[op],
+			IsWrite:    opIsWrite[op],
+			IsError:    effErr != nil,
+			ErrReason:  errReason,
+			ReadBytes:  out.readBytes,
+			WriteBytes: out.writeBytes,
+		})
+	}
+	return respID, respBytes, encErr
+}
+
+func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	switch msgID {
 	case MsgCreateRun:
 		req, err := DecodeCreateRunReq(payload)
 		if err != nil {
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
-			return msgID, b, encErr
+			return msgID, b, clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, encErr
+		}
+		var tenant string
+		if req.Req.Keys.GlobalKey != nil {
+			tenant = req.Req.Keys.GlobalKey.Namespace
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			tenant:     tenant,
+			namespace:  "run",
+			key:        req.Req.ID.String(),
 		}
 		ms, tbl, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
+			out.wireErr = err
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
-			return msgID, b, encErr
+			return msgID, b, out, encErr
 		}
 		if err := n.checkClockSkew(tbl, ms.replica, req.Req.ID); err != nil {
+			out.wireErr = err
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
-			return msgID, b, encErr
+			return msgID, b, out, encErr
 		}
 		req.Req.ReplaceIfExists = false
 		sec, createErr := ms.eng.CreateRecord(ctx, req.Req)
 		createErr = n.mapFencedError(req.Header.ShardID, createErr)
+		out.wireErr = createErr
 		var (
 			hasSections bool
 			respMask    statestore.SectionMask
@@ -1969,203 +2082,347 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			Mask:        respMask,
 			Sections:    sec,
 		})
-		return msgID, b, encErr
+		return msgID, b, out, encErr
 
 	case MsgExists:
 		req, err := DecodeRunIDReq(payload)
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			return msgID, EncodeBoolResp(false, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			key:       req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			out.wireErr = err
+			return msgID, EncodeBoolResp(false, err), out, nil
 		}
 		ok, err := ms.eng.RecordExists(ctx, req.ID)
 		if err = recheckRead(ms, err); err != nil {
 			ok = false
 		}
-		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		b := EncodeBoolResp(ok, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgLoadSteps:
 		req, err := DecodeRunIDReq(payload)
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			key:       req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			out.wireErr = err
+			return msgID, EncodeByteMapResp(nil, err), out, nil
 		}
 		sec, err := ms.eng.LoadSections(ctx, req.ID, statestore.SectionItems)
 		if errors.Is(err, statestore.ErrNotFound) {
 			sec.Items = map[string][]byte{}
 			err = nil
 		}
-		return msgID, EncodeByteMapResp(sec.Items, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		err = n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))
+		out.wireErr = err
+		b := EncodeByteMapResp(sec.Items, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgLoadStepsWithIDs:
 		req, err := DecodeLoadStepsWithIDsReq(payload)
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			key:       req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			out.wireErr = err
+			return msgID, EncodeByteMapResp(nil, err), out, nil
 		}
 		items, err := ms.eng.LoadItemsByID(ctx, req.ID, req.ItemIDs)
-		return msgID, EncodeByteMapResp(items, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		err = n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))
+		out.wireErr = err
+		b := EncodeByteMapResp(items, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgLoadExecutionState:
 		req, err := DecodeLoadSectionsReq(payload)
 		if err != nil {
-			return msgID, EncodeLoadSectionsResp(0, statestore.RecordSections{}, err), nil
+			return msgID, EncodeLoadSectionsResp(0, statestore.RecordSections{}, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			key:       req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), nil
+			out.wireErr = err
+			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), out, nil
 		}
 		sec, err := ms.eng.LoadSections(ctx, req.ID, req.Mask)
-		return msgID, EncodeLoadSectionsResp(req.Mask, sec, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		err = n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))
+		out.wireErr = err
+		b := EncodeLoadSectionsResp(req.Mask, sec, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgSaveStep:
 		req, err := DecodeSaveStepReq(payload)
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			return msgID, EncodeBoolResp(false, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			key:        req.Req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			out.wireErr = err
+			return msgID, EncodeBoolResp(false, err), out, nil
 		}
 		res, err := ms.eng.AppendItem(ctx, req.Req)
-		return msgID, EncodeBoolResp(res.HasPending, n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeBoolResp(res.HasPending, err), out, nil
 
 	case MsgSavePending:
 		req, err := DecodeSavePendingReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			key:        req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
-		err = ms.eng.SetPending(ctx, req.ID, req.Pending)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, ms.eng.SetPending(ctx, req.ID, req.Pending))
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgUpdateMetadata:
 		req, err := DecodeUpdateMetadataReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			key:        req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
-		err = ms.eng.UpdateRecordMeta(ctx, req.ID, req.Patch)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, ms.eng.UpdateRecordMeta(ctx, req.ID, req.Patch))
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgIncrementMetadataSize:
 		req, err := DecodeIncrementMetadataSizeReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			key:        req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
-		err = ms.eng.IncrementMetaSize(ctx, req.ID, req.Delta)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, ms.eng.IncrementMetaSize(ctx, req.ID, req.Delta))
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgUpdateStack:
 		req, err := DecodeUpdateStackReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		if _, _, err := n.validateRunShardAccess(req.Header, req.ID, true); err != nil {
-			return msgID, EncodeErrorResp(err), nil
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			key:        req.ID.String(),
 		}
-		return msgID, EncodeErrorResp(fmt.Errorf("%w: order is managed via AppendItem and ReplaceIfExists", ErrInvalidCommand)), nil
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
+		}
+		err = fmt.Errorf("%w: order is managed via AppendItem and ReplaceIfExists", ErrInvalidCommand)
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgDeleteRun:
 		req, err := DecodeDeleteRunReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			key:        req.Req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
 		infos, err := ms.eng.DeleteRecordWithInfo(ctx, req.Req)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		if err == nil && !req.Req.SkipOutbox && len(infos) > 0 {
 			n.enqueueDeletedIdemTombstones(infos)
 		}
-		return msgID, EncodeErrorResp(err), nil
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgMigrateRun:
 		req, err := DecodeCreateRunReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+		}
+		var tenant string
+		if req.Req.Keys.GlobalKey != nil {
+			tenant = req.Req.Keys.GlobalKey.Namespace
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			tenant:     tenant,
+			namespace:  "run",
+			key:        req.Req.ID.String(),
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
 		req.Req.ReplaceIfExists = true
 		_, err = ms.eng.CreateRecord(ctx, req.Req)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgDeferOp:
-		return n.handleSubRecordOp(ctx, msgID, payload)
+		return n.dispatchSubRecordOp(ctx, msgID, payload)
 
 	case MsgInboxOp:
-		return n.handleMailboxOp(ctx, msgID, payload)
+		return n.dispatchMailboxOp(ctx, msgID, payload)
 
 	case MsgFinalizationClaim:
-		return n.handleFinalizationClaim(ctx, msgID, payload)
+		return n.dispatchFinalizationClaim(ctx, msgID, payload)
 
 	case MsgIdemClaim:
 		req, err := DecodeIdemClaimReq(payload)
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindIdem, wireErr: err}, nil
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindIdem,
+			writeBytes: int64(len(payload)),
+			tenant:     req.AccountID,
+			namespace:  "idem",
+			key:        req.IdemKey,
 		}
 		ms, tbl, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			out.wireErr = err
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
 		if err := n.checkClockSkew(tbl, ms.replica, req.RunID); err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			out.wireErr = err
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
 		runID, status, err := ms.idem.Claim(ctx, req.AccountID, req.IdemKey, req.RunID, 0)
 		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{
 			Err:    EncodeWireError(err),
 			RunID:  runID,
 			Status: status,
-		}), nil
+		}), out, nil
 
 	case MsgIdemLookup:
 		req, err := DecodeIdemLookupReq(payload)
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindIdem, wireErr: err}, nil
 		}
-		return n.handleIdemLookup(ctx, msgID, req)
+		return n.dispatchIdemLookup(ctx, msgID, req)
 
 	case MsgKVGet, MsgKVSet, MsgKVDelete, MsgKVExtend,
 		MsgKVListPush, MsgKVListPeek, MsgKVListRemove, MsgKVListClear, MsgKVListStat:
-		return n.handleKVClientRPC(ctx, msgID, payload)
+		return n.dispatchKVClientRPC(ctx, msgID, payload)
 
 	default:
-		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)), nil
+		err := fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)
+		return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 	}
 }
 
-func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (n *Node) dispatchSubRecordOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	req, err := DecodeSubRecordOpReq(payload)
 	if err != nil {
-		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), nil
+		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+	}
+	out := clientRPCOutcome{
+		shardKind:  ShardKindRun,
+		writeBytes: int64(len(payload)),
+		namespace:  "run",
+		key:        req.ID.String(),
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	out.ms = ms
 	if err != nil {
-		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), nil
+		out.wireErr = err
+		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), out, nil
 	}
 
 	resp := SubRecordOpResp{SubOp: req.SubOp}
@@ -2177,20 +2434,30 @@ func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byt
 	default:
 		err = fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
-	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
-	return msgID, EncodeSubRecordOpResp(resp), nil
+	err = n.mapFencedError(req.Header.ShardID, err)
+	out.wireErr = err
+	resp.Err = EncodeWireError(err)
+	return msgID, EncodeSubRecordOpResp(resp), out, nil
 }
 
-func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (n *Node) dispatchMailboxOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	req, err := DecodeMailboxOpReq(payload)
 	if err != nil {
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err)})
-		return msgID, b, encErr
+		return msgID, b, clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, encErr
+	}
+	out := clientRPCOutcome{
+		shardKind:  ShardKindRun,
+		writeBytes: int64(len(payload)),
+		namespace:  "run",
+		key:        req.ID.String(),
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	out.ms = ms
 	if err != nil {
+		out.wireErr = err
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err), SubOp: req.SubOp})
-		return msgID, b, encErr
+		return msgID, b, out, encErr
 	}
 
 	resp := MailboxOpResp{SubOp: req.SubOp}
@@ -2208,89 +2475,140 @@ func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte)
 	default:
 		err = fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
-	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
+	err = n.mapFencedError(req.Header.ShardID, err)
+	out.wireErr = err
+	resp.Err = EncodeWireError(err)
 	b, encErr := EncodeMailboxOpResp(resp)
-	return msgID, b, encErr
+	return msgID, b, out, encErr
 }
 
 func (n *Node) handleFinalizationClaim(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	id, b, _, err := n.dispatchFinalizationClaim(ctx, msgID, payload)
+	return id, b, err
+}
+
+func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	req, err := DecodeFinalizationClaimReq(payload)
 	if err != nil {
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+	}
+	out := clientRPCOutcome{
+		shardKind:  ShardKindRun,
+		writeBytes: int64(len(payload)),
+		namespace:  "run",
+		key:        req.RouteID.String(),
 	}
 	// every node answers the reserved renew sub-op with an error, so the
 	// request never changes a claim and is not sent to another node.
 	if req.SubOp == FinalizationClaimRenew {
+		err = fmt.Errorf("%w: finalization claim renew is not supported", ErrInvalidMessage)
+		out.wireErr = err
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Err: EncodeWireError(fmt.Errorf("%w: finalization claim renew is not supported", ErrInvalidMessage)),
-		}), nil
+			Err: EncodeWireError(err),
+		}), out, nil
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, true)
+	out.ms = ms
 	if err != nil {
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
+		out.wireErr = err
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
 
 	switch req.SubOp {
 	case FinalizationClaimAcquire:
 		lease, err := ms.eng.AcquireLease(ctx, req.Key)
 		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
 		if err != nil {
-			return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
+			return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
 			Claimed:     lease.Acquired,
 			HandleID:    lease.Token,
 			ExpiresAtMS: lease.ExpiresAtMS,
-		}), nil
+		}), out, nil
 
 	case FinalizationClaimRelease:
 		relErr := n.mapFencedError(req.Header.ShardID, ms.eng.ReleaseLease(ctx, req.Key, req.HandleID))
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(relErr)}), nil
+		out.wireErr = relErr
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(relErr)}), out, nil
 
 	default:
+		err = fmt.Errorf("%w: unknown finalization claim sub-op %d", ErrInvalidMessage, req.SubOp)
+		out.wireErr = err
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Err: EncodeWireError(fmt.Errorf("%w: unknown finalization claim sub-op %d", ErrInvalidMessage, req.SubOp)),
-		}), nil
+			Err: EncodeWireError(err),
+		}), out, nil
 	}
 }
 
-func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookupReq) (uint8, []byte, error) {
+func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLookupReq) (uint8, []byte, clientRPCOutcome, error) {
 	n.mu.RLock()
 	ms := n.replicas[req.Header.ShardID]
 	n.mu.RUnlock()
 
 	if ms != nil && ms.idem != nil {
+		out := clientRPCOutcome{
+			shardKind: ShardKindIdem,
+			tenant:    req.Namespace,
+			namespace: "idem",
+			key:       req.Key,
+		}
 		ms, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			out.wireErr = err
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
 		runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
 		if err = recheckRead(ms, err); err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
+			err = n.mapFencedError(req.Header.ShardID, err)
+			out.wireErr = err
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{
+		b := EncodeIdemClaimResp(IdemClaimResp{
 			RunID:  runID,
 			Status: status,
-		}), nil
+		})
+		out.readBytes = int64(len(b))
+		return msgID, b, out, nil
 	}
 
 	// Fallback when looking up directly on a run shard (e.g., when the cluster
 	// has no dedicated idempotency shards or for migrated runs).
+	key := req.Key
+	if key == "" && req.RouteID != (ulid.ULID{}) {
+		key = req.RouteID.String()
+	}
+	out := clientRPCOutcome{
+		shardKind: ShardKindRun,
+		tenant:    req.Namespace,
+		namespace: "run",
+		key:       key,
+	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, false)
+	out.ms = ms
 	if err != nil {
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+		out.wireErr = err
+		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
 	res, err := ms.eng.LookupLocalKey(ctx, req.LocalKey)
 	if err = recheckRead(ms, err); err != nil {
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
+	var b []byte
 	if res.Status == statestore.TTLKeyNotFound {
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound}), nil
+		b = EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound})
+	} else {
+		b = EncodeIdemClaimResp(IdemClaimResp{
+			RunID:  res.Value,
+			Status: IdemClaimStatus(res.Status),
+		})
 	}
-	return msgID, EncodeIdemClaimResp(IdemClaimResp{
-		RunID:  res.Value,
-		Status: IdemClaimStatus(res.Status),
-	}), nil
+	out.readBytes = int64(len(b))
+	return msgID, b, out, nil
 }
 
 // --- Async IdemShard Tombstone Propagation ---
@@ -2331,6 +2649,7 @@ func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
 	default:
 		// Drop gracefully under extreme backlog; promotion rescan provides
 		// defense-in-depth re-emission.
+		n.metrics.recordTombstoneRetry("dropped")
 	}
 }
 
@@ -2383,14 +2702,18 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 		cancel()
 		if err == nil && respID == MsgIdemTombstoneResp {
 			if resp, decErr := DecodeIdemTombstoneResp(respBytes); decErr == nil && resp.OK {
+				n.metrics.recordTombstoneDelivered()
 				return
 			}
 		}
 		if attempt+1 < defaultIdemTombstoneAttempts {
+			n.metrics.recordTombstoneRetry("retry")
 			if err := sleepClock(ctx, n.clock, backoff); err != nil {
 				return
 			}
 			backoff = min(backoff*2, 500*time.Millisecond)
+		} else {
+			n.metrics.recordTombstoneRetry("exhausted")
 		}
 	}
 }
@@ -2628,6 +2951,14 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 		}
 		err = n.executeForceElect(ctx, req.ShardID, req.CandidateNodeID, req.AllowDataLoss)
 		return msgID, EncodeErrorResp(err), nil
+
+	case MsgAdminStatus, MsgAdminDebugRaft, MsgAdminDebugReports,
+		MsgAdminDebugShard, MsgAdminDebugShards, MsgAdminDebugReady,
+		MsgAdminDebugTopK, MsgAdminDebugTenant:
+		if h := n.adminDebugHandler.Load(); h != nil && *h != nil {
+			return (*h)(ctx, msgID, payload)
+		}
+		return msgID, EncodeErrorResp(fmt.Errorf("%w: admin debug handler not registered", ErrInvalidMessage)), nil
 
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported admin msgID %d", ErrInvalidMessage, msgID)), nil

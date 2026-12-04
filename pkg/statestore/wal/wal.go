@@ -162,24 +162,50 @@ type StagedAppend struct {
 	needWait   bool
 }
 
+// FsyncDurationBoundsUS lists the 15 explicit upper bounds (in microseconds)
+// for Stats.FsyncDurationBuckets and WAL.DrainFsyncDurationBuckets, matching
+// metrics.StatestoreLatencyBoundaries. Bucket i counts observations with
+// duration <= FsyncDurationBoundsUS[i] (and > previous bound); bucket 15
+// holds overflow observations (> 5_000_000 us).
+var FsyncDurationBoundsUS = [15]int64{
+	25, 50, 100, 250, 500,
+	1_000, 2_500, 5_000, 10_000, 25_000, 50_000,
+	100_000, 250_000, 1_000_000, 5_000_000,
+}
+
+func fsyncDurationBucket(us int64) int {
+	for i, bound := range FsyncDurationBoundsUS {
+		if us <= bound {
+			return i
+		}
+	}
+	return len(FsyncDurationBoundsUS)
+}
+
 // Stats reports WAL operational and conservation metrics.
 type Stats struct {
-	Segments          int
-	SealedSegments    int
-	SealedMaxLSN      uint64
-	PinnedSegments    int64
-	DurableLSN        uint64
-	StagedLSN         uint64
-	OldestRetainedLSN uint64
-	PendingRecords    int
-	PendingBytes      int
-	BatchesWritten    int64
-	LZ4Batches        int64
-	RecordsWritten    int64
-	RawBytesWritten   int64
-	DiskBytesWritten  int64
-	ReclaimedSegments int64
-	Halted            bool
+	Segments             int
+	ActiveSegments       int
+	SealedSegments       int
+	SealedMaxLSN         uint64
+	PinnedSegments       int64
+	DurableLSN           uint64
+	StagedLSN            uint64
+	OldestRetainedLSN    uint64
+	PendingRecords       int
+	PendingBytes         int
+	BatchesWritten       int64
+	LZ4Batches           int64
+	RawBatches           int64
+	RecordsWritten       int64
+	RawBytesWritten      int64
+	DiskBytesWritten     int64
+	CurrentDiskBytes     int64
+	ReclaimedSegments    int64
+	FsyncDurationBuckets [16]uint64
+	LastFsyncUS          int64
+	MaxFsyncUS           int64
+	Halted               bool
 }
 
 type segmentMeta struct {
@@ -376,10 +402,19 @@ type WAL struct {
 	pinnedSegments    int64
 	batchesWritten    int64
 	lz4Batches        int64
+	rawBatches        int64
 	recordsWritten    int64
 	rawBytesWritten   int64
 	diskBytesWritten  int64
 	reclaimedSegments int64
+
+	// Lock-free fsync duration histogram (15 explicit bounds + 1 overflow).
+	// fsyncBucketsCum feeds Stats() cumulatively while fsyncBucketsDelta is
+	// atomically drained by DrainFsyncDurationBuckets() for periodic OTel export.
+	fsyncBucketsCum   [16]atomic.Uint64
+	fsyncBucketsDelta [16]atomic.Uint64
+	lastFsyncUS       atomic.Int64
+	maxFsyncUS        atomic.Int64
 
 	halted       bool
 	haltedAtomic atomic.Bool
@@ -2732,6 +2767,7 @@ func (w *WAL) leadFlushLocked() error {
 	if encErr != nil {
 		ioErr = encErr
 	} else {
+		ioStart := w.clock.MonoNow()
 		n, wErr := activeFile.Pwrite(frame, batchOff)
 		if wErr != nil || n != len(frame) {
 			if wErr == nil {
@@ -2741,6 +2777,12 @@ func (w *WAL) leadFlushLocked() error {
 		} else if sErr := activeFile.Fdatasync(); sErr != nil {
 			// fsyncgate: never retry Fdatasync; immediately latch halted state.
 			ioErr = sErr
+		} else {
+			dur := w.clock.MonoNow() - ioStart
+			if dur < 0 {
+				dur = 0
+			}
+			w.recordFsyncDuration(dur.Microseconds())
 		}
 	}
 
@@ -2909,6 +2951,8 @@ func (w *WAL) leadFlushLocked() error {
 	w.batchesWritten++
 	if compressed {
 		w.lz4Batches++
+	} else {
+		w.rawBatches++
 	}
 	w.recordsWritten += int64(len(batch))
 	w.rawBytesWritten += int64(rawLen)
@@ -4689,36 +4733,77 @@ func (w *WAL) SegmentSpans(segID uint64) ([]ShardSpan, bool) {
 	return nil, false
 }
 
+func (w *WAL) recordFsyncDuration(us int64) {
+	b := fsyncDurationBucket(us)
+	w.fsyncBucketsCum[b].Add(1)
+	w.fsyncBucketsDelta[b].Add(1)
+	w.lastFsyncUS.Store(us)
+	for {
+		cur := w.maxFsyncUS.Load()
+		if us <= cur || w.maxFsyncUS.CompareAndSwap(cur, us) {
+			break
+		}
+	}
+}
+
+// DrainFsyncDurationBuckets atomically swaps each fsync duration delta bucket
+// to zero and returns the counts observed since the previous drain. Bucket i
+// corresponds to FsyncDurationBoundsUS[i] (<= bound), with bucket 15 holding
+// overflow observations (> 5_000_000 us). Cumulative totals in Stats() are
+// unaffected.
+func (w *WAL) DrainFsyncDurationBuckets() [16]uint64 {
+	var out [16]uint64
+	for i := range out {
+		out[i] = w.fsyncBucketsDelta[i].Swap(0)
+	}
+	return out
+}
+
 // Stats returns a point-in-time snapshot of WAL metrics.
 func (w *WAL) Stats() Stats {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	active := 0
 	sealed := 0
 	var sealedMaxLSN uint64
+	var currentDiskBytes int64
 	for _, seg := range w.segments {
+		currentDiskBytes += seg.fileSize
 		if seg.sealed {
 			sealed++
 			if seg.maxLSN > sealedMaxLSN {
 				sealedMaxLSN = seg.maxLSN
 			}
+		} else {
+			active++
 		}
 	}
+	var fsyncBuckets [16]uint64
+	for i := range fsyncBuckets {
+		fsyncBuckets[i] = w.fsyncBucketsCum[i].Load()
+	}
 	return Stats{
-		Segments:          len(w.segments),
-		SealedSegments:    sealed,
-		SealedMaxLSN:      sealedMaxLSN,
-		PinnedSegments:    w.pinnedSegments,
-		DurableLSN:        w.durableLSN,
-		StagedLSN:         w.stagedLSN,
-		OldestRetainedLSN: w.oldestRetainedLSN,
-		PendingRecords:    len(w.pending),
-		PendingBytes:      w.pendingBytes,
-		BatchesWritten:    w.batchesWritten,
-		LZ4Batches:        w.lz4Batches,
-		RecordsWritten:    w.recordsWritten,
-		RawBytesWritten:   w.rawBytesWritten,
-		DiskBytesWritten:  w.diskBytesWritten,
-		ReclaimedSegments: w.reclaimedSegments,
-		Halted:            w.halted,
+		Segments:             len(w.segments),
+		ActiveSegments:       active,
+		SealedSegments:       sealed,
+		SealedMaxLSN:         sealedMaxLSN,
+		PinnedSegments:       w.pinnedSegments,
+		DurableLSN:           w.durableLSN,
+		StagedLSN:            w.stagedLSN,
+		OldestRetainedLSN:    w.oldestRetainedLSN,
+		PendingRecords:       len(w.pending),
+		PendingBytes:         w.pendingBytes,
+		BatchesWritten:       w.batchesWritten,
+		LZ4Batches:           w.lz4Batches,
+		RawBatches:           w.rawBatches,
+		RecordsWritten:       w.recordsWritten,
+		RawBytesWritten:      w.rawBytesWritten,
+		DiskBytesWritten:     w.diskBytesWritten,
+		CurrentDiskBytes:     currentDiskBytes,
+		ReclaimedSegments:    w.reclaimedSegments,
+		FsyncDurationBuckets: fsyncBuckets,
+		LastFsyncUS:          w.lastFsyncUS.Load(),
+		MaxFsyncUS:           w.maxFsyncUS.Load(),
+		Halted:               w.halted,
 	}
 }

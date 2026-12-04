@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -1355,13 +1356,20 @@ func (r *Replica) RunFullCatchup(ctx context.Context, primaryAddr string, catchu
 	return r.runCatchup(ctx, primaryAddr, catchupFS, true)
 }
 
-func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore, forceFull bool) error {
+func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore, forceFull bool) (retErr error) {
 	if r.cfg.Transport == nil {
 		return errors.New("cluster: catchup requires transport")
 	}
 	if catchupFS == nil {
 		return errors.New("cluster: catchup requires isolated catchup FileStore")
 	}
+
+	catchupStartMono := r.cfg.Clock.MonoNow()
+	var (
+		transferStarted  bool
+		isDeltaTransfer  bool
+		transferredBytes atomic.Int64
+	)
 
 	catchupCtx, catchupCancel := context.WithCancel(ctx)
 	catchupDone := make(chan struct{})
@@ -1443,6 +1451,18 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	walClosed := false
 
 	defer func() {
+		if transferStarted && r.cfg.metrics != nil {
+			durMS := max((r.cfg.Clock.MonoNow() - catchupStartMono).Milliseconds(), 0)
+			res := resOK
+			if !completed {
+				if errors.Is(retErr, ErrCatchupAborted) || errors.Is(retErr, context.Canceled) {
+					res = resAborted
+				} else {
+					res = resErr
+				}
+			}
+			r.cfg.metrics.recordCatchupComplete(isDeltaTransfer, res, transferredBytes.Load(), durMS)
+		}
 		if installStarted && !installDone {
 			r.snap.AbortSnapshotInstall()
 		}
@@ -1545,6 +1565,20 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		return fmt.Errorf("%w: %s", ErrCatchupAborted, startResp.ErrMsg)
 	}
 	startedOnPrimary = true
+	transferStarted = true
+	isDeltaTransfer = startResp.DeltaMode
+	r.cfg.metrics.recordCatchupStart(isDeltaTransfer)
+	if startResp.DeltaMode {
+		var deltaBytes int64
+		for i := range startResp.DeltaRecords {
+			deltaBytes += int64(len(startResp.DeltaRecords[i].Payload))
+		}
+		if deltaBytes > 0 {
+			transferredBytes.Add(deltaBytes)
+		}
+	} else if len(startResp.IdemSnapshot) > 0 {
+		transferredBytes.Add(int64(len(startResp.IdemSnapshot)))
+	}
 
 	enterCh := make(chan error, 1)
 	if !r.sendEvent(catchupCtx, evCatchupEnterMode{doneCh: catchupDone, replyCh: enterCh}) {
@@ -1572,6 +1606,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			return err
 		}
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("catchup")
 		if len(startResp.DeltaRecords) == 0 {
 			if err := r.store.ApplyReplicatedWithCommit(nil, startResp.SnapLSN); err != nil {
 				r.follower.SetNeedsCatchup(true)
@@ -1601,11 +1636,12 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 		r.follower.SetNeedsCatchup(true)
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("catchup")
 		if err := r.snap.WipeForInstall(); err != nil {
 			return fmt.Errorf("cluster: wipe cold/aux for install: %w", err)
 		}
 		installStarted = true
-		if err := r.copySnapshotFiles(catchupCtx, primaryAddr, startResp); err != nil {
+		if err := r.copySnapshotFiles(catchupCtx, primaryAddr, startResp, &transferredBytes); err != nil {
 			return err
 		}
 		if err := catchupCtx.Err(); err != nil {
@@ -1618,6 +1654,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	} else if r.idem != nil {
 		r.follower.SetNeedsCatchup(true)
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("catchup")
 		if err := r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
 			return fmt.Errorf("cluster: restore idem snapshot: %w", err)
 		}
@@ -1776,7 +1813,7 @@ type catchupFileTask struct {
 	family   SnapshotFileFamily
 }
 
-func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, resp CatchupStartRespMsg) error {
+func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, resp CatchupStartRespMsg, transferredBytes *atomic.Int64) error {
 	tasks := make([]catchupFileTask, 0, len(resp.ColdBlocks)+len(resp.AuxSegments))
 	for _, b := range resp.ColdBlocks {
 		tasks = append(tasks, catchupFileTask{
@@ -1839,7 +1876,7 @@ func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, res
 				if workCtx.Err() != nil {
 					return
 				}
-				if err := r.copyOneSnapshotFile(workCtx, primaryAddr, resp.SessionID, task, chunkSize); err != nil {
+				if err := r.copyOneSnapshotFile(workCtx, primaryAddr, resp.SessionID, task, chunkSize, transferredBytes); err != nil {
 					setErr(err)
 					return
 				}
@@ -1856,6 +1893,7 @@ func (r *Replica) copyOneSnapshotFile(
 	sessionID uint64,
 	task catchupFileTask,
 	chunkSize int,
+	transferredBytes *atomic.Int64,
 ) error {
 	if task.size == 0 {
 		if err := ctx.Err(); err != nil {
@@ -1914,6 +1952,9 @@ func (r *Replica) copyOneSnapshotFile(
 			}
 			if err := r.snap.WriteSnapshotChunk(task.family, task.filename, offset, chunkResp.Data); err != nil {
 				return err
+			}
+			if transferredBytes != nil {
+				transferredBytes.Add(int64(len(chunkResp.Data)))
 			}
 			offset += int64(len(chunkResp.Data))
 		}

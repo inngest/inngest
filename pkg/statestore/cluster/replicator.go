@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -84,6 +85,9 @@ type ReplicatorConfig struct {
 	// BaseLSN, because an election can still pick a PreBarrierInSync member
 	// that does not have those records.  nil counts as confirmed.
 	TermConfirmed func() bool
+
+	shardKind ShardKind
+	metrics   *nodeMetrics
 }
 
 func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
@@ -378,6 +382,17 @@ func (r *Replicator) OnMutation(ctx context.Context, rec wal.Record) error {
 // peer sender loops so followers receive and fsync in parallel while waitLocal
 // completes the primary's local Fdatasync on the caller goroutine.
 func (r *Replicator) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	if r.cfg.metrics == nil || rec.LSN == 0 {
+		return r.onMutationWithLocalSync(ctx, rec, waitLocal)
+	}
+	startMono := r.cfg.Clock.MonoNow()
+	err := r.onMutationWithLocalSync(ctx, rec, waitLocal)
+	durUS := max((r.cfg.Clock.MonoNow() - startMono).Microseconds(), 0)
+	r.cfg.metrics.observeQuorumCommit(r.cfg.shardKind, durUS, err == nil)
+	return err
+}
+
+func (r *Replicator) onMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
 	if r.stopped.Load() {
 		return ErrNotPrimary
 	}
@@ -1057,6 +1072,53 @@ func (r *Replicator) PeerAckedLSN(peerID string) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.ackedLSN
+}
+
+// PeerDebugStats returns a read-only snapshot of every tracked peer follower's
+// replication progress, lag, and latency, sorted by NodeID.
+func (r *Replicator) PeerDebugStats() []PeerReplDebug {
+	nowMono := r.cfg.Clock.MonoNow()
+	r.mu.Lock()
+	headLSN := max(r.headLSN, r.committedLSN.Load())
+	peers := make([]*peerState, 0, len(r.peers))
+	for _, p := range r.peers {
+		peers = append(peers, p)
+	}
+	r.mu.Unlock()
+
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]PeerReplDebug, 0, len(peers))
+	for _, p := range peers {
+		p.mu.Lock()
+		inSync := p.inSync
+		expanding := p.expanding || p.tableExpanding
+		acked := p.ackedLSN
+		applied := p.appliedLSN
+		errs := p.consecutiveErrs
+		p99, _ := p.lat.p99(nowMono)
+		p.mu.Unlock()
+
+		var lagLSN uint64
+		if headLSN > acked {
+			lagLSN = headLSN - acked
+		}
+		out = append(out, PeerReplDebug{
+			NodeID:          p.peerID,
+			InSync:          inSync,
+			Expanding:       expanding,
+			AckedLSN:        acked,
+			AppliedLSN:      applied,
+			LagLSN:          lagLSN,
+			AckP99US:        p99,
+			ConsecutiveErrs: errs,
+		})
+	}
+	slices.SortFunc(out, func(a, b PeerReplDebug) int {
+		return cmp.Compare(a.NodeID, b.NodeID)
+	})
+	return out
 }
 
 // CanShrinkPeer reports whether shrinking peerID out of InSync preserves at

@@ -286,6 +286,7 @@ func (c *Client) callNode(
 		// Retry once on the bulk lane when a control-lane response exceeds
 		// MaxSmallFrameBytes (for example oversized metadata or an existing
 		// run returned on a Create collision).
+		recordClientRetry(ctx, msgID, "bulk_fallback")
 		return c.transport.CallBulk(ctx, addr, msgID, payload)
 	}
 	return respID, respBytes, err
@@ -387,6 +388,7 @@ func (c *Client) routeAndCallWithPolicy(
 		if err != nil {
 			lastErr = err
 			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 					return nil, sleepErr
 				}
@@ -401,6 +403,7 @@ func (c *Client) routeAndCallWithPolicy(
 			if err != nil {
 				lastErr = err
 				if attempt < c.maxRetries {
+					recordClientRetry(ctx, msgID, "transport")
 					if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 						return nil, sleepErr
 					}
@@ -426,6 +429,7 @@ func (c *Client) routeAndCallWithPolicy(
 			lastErr = &NotPrimaryError{ShardID: shard.ShardID, TableVersion: tbl.Version, Reason: "no primary assigned"}
 			_, _ = c.RefreshTable(ctx)
 			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "not_primary")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 					return nil, sleepErr
 				}
@@ -476,6 +480,7 @@ func (c *Client) routeAndCallWithPolicy(
 			lastErr = rpcErr
 			_, _ = c.RefreshTable(ctx)
 			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 					return nil, sleepErr
 				}
@@ -508,6 +513,17 @@ func (c *Client) routeAndCallWithPolicy(
 		_, _ = c.RefreshTable(ctx)
 
 		if attempt < c.maxRetries {
+			reason := "transport"
+			switch {
+			case errors.Is(wireErr, ErrWrongShard):
+				reason = "wrong_shard"
+			case errors.Is(wireErr, ErrNotPrimary),
+				errors.Is(wireErr, engine.ErrFenced),
+				errors.Is(wireErr, engine.ErrEngineClosed),
+				errors.Is(wireErr, ErrReplicaClosed):
+				reason = "not_primary"
+			}
+			recordClientRetry(ctx, msgID, reason)
 			// Immediately follow a fresh routing hint to a different node without
 			// sleeping so planned leadership transfers complete with sub-ms retry.
 			if immediate && hintAddr != "" && hintAddr != lastAddr {

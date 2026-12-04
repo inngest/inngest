@@ -571,9 +571,11 @@ func (t *Transport) acquireStream(ctx context.Context, addr string, lane uint8, 
 
 func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (net.Conn, error) {
 	if ctx.Err() != nil {
+		t.stats.dials[dialCanceled].Add(1)
 		return nil, ctx.Err()
 	}
 	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
+		t.stats.dials[dialFailed].Add(1)
 		return nil, fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
 	}
 
@@ -604,16 +606,20 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 	}
 	if err != nil {
 		if t.closed.Load() {
+			t.stats.dials[dialCanceled].Add(1)
 			return nil, ErrClosed
 		}
 		if ctx.Err() != nil {
+			t.stats.dials[dialCanceled].Add(1)
 			return nil, ctx.Err()
 		}
+		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
 		return nil, err
 	}
 	if t.cfg.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
 		_ = conn.Close()
+		t.stats.dials[dialFailed].Add(1)
 		t.stats.errors.Add(1)
 		return nil, fmt.Errorf("%w: dial address %q resolved to %s", ErrLoopbackOnly, addr, conn.RemoteAddr())
 	}
@@ -627,35 +633,42 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 	if err := clientHandshake(dialCtx, conn, lane, t.cfg.AuthToken, t.cfg.DialTimeout); err != nil {
 		_ = conn.Close()
 		if t.closed.Load() {
+			t.stats.dials[dialCanceled].Add(1)
 			return nil, ErrClosed
 		}
 		if ctx.Err() != nil {
+			t.stats.dials[dialCanceled].Add(1)
 			return nil, ctx.Err()
 		}
+		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
 		return nil, err
 	}
 	if t.closed.Load() {
 		_ = conn.Close()
+		t.stats.dials[dialCanceled].Add(1)
 		return nil, ErrClosed
 	}
 	if ctx.Err() != nil {
 		_ = conn.Close()
+		t.stats.dials[dialCanceled].Add(1)
 		return nil, ctx.Err()
 	}
+	t.stats.dials[dialOK].Add(1)
 	return conn, nil
 }
 
 // Stats returns a snapshot of transport counters.
 func (t *Transport) Stats() Stats {
+	sent, recv := t.stats.totalBytes()
 	return Stats{
 		ControlRequests: t.stats.controlRequests.Load(),
 		BulkRequests:    t.stats.bulkRequests.Load(),
 		ChunksSent:      t.stats.chunksSent.Load(),
 		ChunksRecv:      t.stats.chunksRecv.Load(),
-		BytesSent:       t.stats.bytesSent.Load(),
-		BytesRecv:       t.stats.bytesRecv.Load(),
-		ActiveStreams:   t.stats.activeStreams.Load(),
+		BytesSent:       uint64(sent),
+		BytesRecv:       uint64(recv),
+		ActiveStreams:   t.stats.connections.Load(),
 		Errors:          t.stats.errors.Load(),
 	}
 }

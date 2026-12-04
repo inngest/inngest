@@ -198,6 +198,8 @@ type ReplicaConfig struct {
 	OnSlowFollower    func(peerID string, isHardTimeout bool, p99US uint64)
 	OnPeerNeedCatchup func(peerID string, ack ReplAckMsg)
 	TraceSink         func(TraceEvent)
+
+	metrics *nodeMetrics
 }
 
 func (c ReplicaConfig) withDefaults() ReplicaConfig {
@@ -1310,6 +1312,12 @@ func awaitLoopReply[T any](r *Replica, ctx context.Context, ch <-chan T, finish 
 	}
 }
 
+func (r *Replica) recordFence(reason string) {
+	if r.cfg.metrics != nil {
+		r.cfg.metrics.recordFence(r.kind, reason)
+	}
+}
+
 func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 	if r.mode == ModeStopped {
 		ev.doneCh <- revokeDeposedReply{}
@@ -1378,6 +1386,7 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 		r.replicator = nil
 		abortCatchup = true
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("deposed")
 
 		// Pure PacificA deposition: keep WAL & memory intact (never roll back
 		// locally to a stale committedLSN). Transition directly to ModeFollower
@@ -1435,6 +1444,7 @@ func (r *Replica) handleHigherTermDepose(ev evHigherTermDepose) {
 		r.replicator = nil
 		abortCatchup = true
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("higher_term")
 
 		r.term = ev.newTerm
 		r.mode = ModeFollower
@@ -1598,6 +1608,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 		r.lease.Revoke()
 		r.cancelActiveOp(ErrReplicaClosed)
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("removed")
 		r.resolvePendingApplyReplies(ErrReplicaClosed)
 		r.resolvePendingTruncate(ErrReplicaClosed)
 		sendApplyReplies(replies, applyTableReply{needStop: true})
@@ -1744,6 +1755,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 		oldRep := r.replicator
 		r.replicator = nil
 		_, _, _, _ = r.store.Fence()
+		r.recordFence("deposed")
 
 		// Pure PacificA deposition: preserve durable WAL and memory intact,
 		// keep commit tracking enabled, keep the store fenced against any
@@ -1921,6 +1933,7 @@ func (r *Replica) runPromotionTask(
 	r.open.Store(false)
 
 	sim.BuggifyYield("replica.promote.before_fence")
+	r.recordFence("promote")
 	if _, _, _, err := r.store.Fence(); err != nil {
 		r.postPromoteFailed(opID, promotedTerm, fmt.Errorf("cluster: fence before promotion: %w", err))
 		return
@@ -2329,6 +2342,8 @@ func (r *Replica) setupPromotionReplicator(
 		BaseLSN:                 commitBase,
 		BarrierLSN:              repBarrierLSN,
 		TermConfirmed:           commitForwardEnabled.Load,
+		shardKind:               r.kind,
+		metrics:                 r.cfg.metrics,
 		Replicas:                shard.Replicas,
 		InSync:                  shard.InSync,
 		Expanding:               shard.Expanding,
@@ -3018,6 +3033,7 @@ func (r *Replica) runTransferTask(
 	// strictly uncommitted suffix above committed stays intact in WAL.
 	sim.BuggifyYield("replica.transfer.before_fence")
 	r.transferFencing.Store(true)
+	r.recordFence("transfer")
 	_, fencedLSN, _, err := r.store.Fence()
 	if err != nil {
 		if !r.store.IsFenced() {
@@ -3645,6 +3661,7 @@ func (r *Replica) runTruncateTask(opCtx context.Context, anchorLSN, anchorTerm, 
 		return ErrTermStale
 	}
 	sim.BuggifyYield("replica.truncate.before_fence")
+	r.recordFence("truncate")
 	if _, _, _, err := r.store.Fence(); err != nil {
 		return err
 	}
@@ -3837,6 +3854,13 @@ func (r *Replica) adoptCommittedPrimaryTable(rep *Replicator, expectedTerm uint6
 }
 
 func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US uint64) {
+	if r.cfg.metrics != nil {
+		if isHardTimeout {
+			r.cfg.metrics.recordSlowFollower("hard_timeout")
+		} else {
+			r.cfg.metrics.recordSlowFollower("latency_sla")
+		}
+	}
 	if r.cfg.OnSlowFollower != nil {
 		r.cfg.OnSlowFollower(peerID, isHardTimeout, p99US)
 	}
@@ -4754,6 +4778,7 @@ func (r *Replica) stop() {
 	}
 
 	_, _, _, _ = r.store.Fence()
+	r.recordFence("stop")
 	r.detachReplicatorHooks()
 	if res.oldRep != nil {
 		res.oldRep.Stop()

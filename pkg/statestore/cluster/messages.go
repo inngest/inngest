@@ -87,6 +87,14 @@ const (
 	MsgAdminDrainNode         uint8 = 100
 	MsgAdminForceRemoveMember uint8 = 101
 	MsgAdminForceElect        uint8 = 102
+	MsgAdminStatus            uint8 = 103
+	MsgAdminDebugRaft         uint8 = 104
+	MsgAdminDebugReports      uint8 = 105
+	MsgAdminDebugShard        uint8 = 106
+	MsgAdminDebugShards       uint8 = 107
+	MsgAdminDebugReady        uint8 = 108
+	MsgAdminDebugTopK         uint8 = 109
+	MsgAdminDebugTenant       uint8 = 110
 
 	// Extended State Store Client RPCs (128..191) are reserved for future
 	// client RPCs beyond the primary 32..63 range.
