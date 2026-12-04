@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -1287,6 +1288,10 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		expectedLSN++
 	}
 
+	if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && f.prefixHashMatchesLocked(batch.PrevLSN, batch.PrevPrefixHash) {
+		f.markVerifiedLocked(batch.Term, batch.PrevLSN)
+	}
+
 	startMono := f.clock.MonoNow()
 	if f.store != nil {
 		// the WAL append checks the prefix hash chain from the local tip.  when
@@ -1300,6 +1305,15 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 			_, stDur, stStaged, _ := f.store.WALState()
 			if isWALConflict && max(stDur, stStaged) <= f.durableLSN {
 				return f.needTruncateAckLocked(err.Error())
+			}
+			if errors.Is(err, kvstore.ErrOverlayFull) && max(stDur, stStaged) <= f.durableLSN {
+				// Deliver the verified commit watermark even when the new batch
+				// cannot enter a full overlay so already-durable records on
+				// this follower can drain and clear overlay space.
+				if verifiedCommit := f.commitLimitLocked(batch); verifiedCommit > f.store.CommittedLSN() {
+					_ = f.store.ApplyReplicatedWithCommit(nil, verifiedCommit)
+				}
+				f.appliedLSN = f.store.AppliedLSN()
 			}
 			needCatchup := isWALConflict
 			if max(stDur, stStaged) > f.durableLSN {

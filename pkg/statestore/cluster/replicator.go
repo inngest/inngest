@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -303,6 +305,9 @@ type peerState struct {
 	inFlightSeq            uint64
 	inFlightQueue          []*inFlightBatch
 	consecutiveErrs        int
+	hasOverlayBackpressure bool
+	overlayBackpressureAt  time.Duration
+	overlayLastAppliedLSN  uint64
 	slowSince              time.Duration
 	hasSlowSince           bool
 	lastSlowSampleAt       time.Duration
@@ -321,6 +326,17 @@ type peerState struct {
 	doneCh        chan struct{}
 	ctx           context.Context
 	cancel        context.CancelFunc
+}
+
+func (p *peerState) clearOverlayBackpressureLocked() {
+	p.hasOverlayBackpressure = false
+	p.overlayBackpressureAt = 0
+	p.overlayLastAppliedLSN = 0
+}
+
+func isOverlayFullAck(ack ReplAckMsg) bool {
+	return !ack.OK && !ack.NeedCatchup && !ack.NeedTruncate &&
+		strings.Contains(ack.ErrMsg, kvstore.ErrOverlayFull.Error())
 }
 
 // Replicator manages asynchronous ISR replication from one primary shard to
@@ -702,6 +718,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 				}
 				if !wasInSync {
 					p.consecutiveErrs = 0
+					p.clearOverlayBackpressureLocked()
 					p.hasSlowSince = false
 					p.slowSince = 0
 					p.hasLastSlowSample = false
@@ -713,6 +730,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 					p.lastExpandAttempt = 0
 					p.hasExpandProbe = false
 					p.consecutiveErrs = 0
+					p.clearOverlayBackpressureLocked()
 				}
 			} else if wasTableExpanding {
 				p.expanding = false
@@ -781,6 +799,7 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 		p.hasExpandAttempt = false
 		p.lastExpandAttempt = 0
 		p.consecutiveErrs = 0
+		p.clearOverlayBackpressureLocked()
 		p.hasSlowSince = false
 		p.slowSince = 0
 		p.hasLastSlowSample = false
@@ -1876,6 +1895,10 @@ func (r *Replicator) sendCommitHeartbeat(
 	applied := min(ack.AppliedLSN, p.ackedLSN)
 	if applied > p.appliedLSN {
 		p.appliedLSN = applied
+		if p.hasOverlayBackpressure && applied > p.overlayLastAppliedLSN {
+			p.overlayBackpressureAt = endMono
+			p.overlayLastAppliedLSN = applied
+		}
 	}
 	p.mu.Unlock()
 
@@ -1946,7 +1969,7 @@ func (r *Replicator) checkPipelineSlot(p *peerState, activeGen uint64) (eligible
 	if len(p.inFlightQueue) == 0 || len(p.inFlightQueue) >= r.cfg.MaxInFlightBatches {
 		return false, 0, 0
 	}
-	if p.consecutiveErrs > 0 || p.hasPendingTruncate {
+	if p.consecutiveErrs > 0 || p.hasOverlayBackpressure || p.hasPendingTruncate {
 		return false, 0, 0
 	}
 	if !p.inSync && !p.seenPostCatchupAck {
@@ -2163,6 +2186,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	ackedLSN := p.ackedLSN
 	appliedLSN := p.appliedLSN
 	lastSentCommitted := p.lastSentCommittedLSN
+	retrying := p.consecutiveErrs > 0 || p.hasOverlayBackpressure
 	p.mu.Unlock()
 
 	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
@@ -2231,6 +2255,15 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		return false, false, expanding, true
 	}
 
+	// When retrying after an error or overlay backpressure while a newer commit
+	// watermark has not yet been acknowledged by the follower, send a commit
+	// heartbeat first so the follower can drain committed records even under
+	// sustained write load.
+	if retrying && leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN) {
+		s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, false)
+		return false, s, nb, false
+	}
+
 	recs, encodedBytes, isBulk := r.sliceDataBatch(recs)
 	dispatched, _ = r.enqueueAndSpawnDataBatch(
 		p,
@@ -2280,6 +2313,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			return true, false
 		}
 		p.nextLSN = firstSentLSN
+		p.clearOverlayBackpressureLocked()
 		inSync := p.inSync
 		inQuorum := inSync || p.tableExpanding
 		if inQuorum {
@@ -2326,12 +2360,51 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			ack.NeedCatchup = true
 		}
 
+		if isOverlayFullAck(ack) {
+			nowMono := r.cfg.Clock.MonoNow()
+			stallWindow := r.cfg.SlowFollowerDuration
+			if stallWindow <= 0 {
+				stallWindow = defaultSlowFollowerDuration
+			}
+			p.mu.Lock()
+			if p.resetGen != sentGen {
+				p.mu.Unlock()
+				return true, false
+			}
+			p.nextLSN = firstSentLSN
+			inSync := p.inSync
+			inQuorum := p.inSync || p.tableExpanding
+			// Refresh appliedLSN from the rejection ack so active overlay
+			// draining resets the backpressure stall window.
+			if applied := min(ack.AppliedLSN, p.ackedLSN); applied > p.appliedLSN {
+				p.appliedLSN = applied
+			}
+			if !p.hasOverlayBackpressure {
+				p.hasOverlayBackpressure = true
+				p.overlayBackpressureAt = nowMono
+				p.overlayLastAppliedLSN = p.appliedLSN
+			} else if p.appliedLSN > p.overlayLastAppliedLSN {
+				p.overlayBackpressureAt = nowMono
+				p.overlayLastAppliedLSN = p.appliedLSN
+			}
+			stalled := inQuorum && nowMono-p.overlayBackpressureAt >= stallWindow
+			p.mu.Unlock()
+			if stalled {
+				if inSync {
+					r.signalPeerFailure()
+				}
+				r.notifySlowFollower(p, true, rttUS)
+			}
+			return false, true
+		}
+
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
 			return true, false
 		}
 		p.nextLSN = firstSentLSN
+		p.clearOverlayBackpressureLocked()
 		inSync := p.inSync
 		inQuorum := p.inSync || p.tableExpanding
 		if !ack.NeedCatchup && inQuorum {
@@ -2447,6 +2520,9 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		inQuorum := p.inSync || p.tableExpanding
 		var errs int
 		var shouldNotify bool
+		if ack.DurableLSN >= firstSentLSN {
+			p.clearOverlayBackpressureLocked()
+		}
 		if ack.DurableLSN < firstSentLSN {
 			if inQuorum {
 				p.consecutiveErrs++
@@ -2497,6 +2573,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		return true, false
 	}
 	p.consecutiveErrs = 0
+	p.clearOverlayBackpressureLocked()
 	if hasPendingTrunc {
 		p.hasPendingTruncate = false
 		p.pendingTruncateLSN = 0

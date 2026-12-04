@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -26,6 +27,10 @@ const (
 	maxCatchupLiveBatchBytes      = 32 << 20
 	maxCatchupChunkBytes          = 4 << 20
 	maxCatchupDeltaBytes          = 32 << 20
+	catchupReplayMaxBatchRecords  = 256
+	catchupReplayDefaultMaxBytes  = 8 << 20
+	catchupReplayMaxBytesCap      = 16 << 20
+	catchupReplayRecordOverhead   = 256
 	catchupClosingReason          = "catchup receiver closing"
 )
 
@@ -1613,16 +1618,16 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				return fmt.Errorf("cluster: apply catchup delta commit: %w", err)
 			}
 		} else {
-			const deltaBatchSize = 256
-			for off := 0; off < len(startResp.DeltaRecords); off += deltaBatchSize {
-				if err := catchupCtx.Err(); err != nil {
-					return err
-				}
-				end := min(off+deltaBatchSize, len(startResp.DeltaRecords))
-				if err := r.store.ApplyReplicatedWithCommit(startResp.DeltaRecords[off:end], startResp.SnapLSN); err != nil {
+			batcher := newCatchupReplayBatcher(r, catchupCtx, startResp.SnapLSN)
+			for i := range startResp.DeltaRecords {
+				if err := batcher.Add(startResp.DeltaRecords[i]); err != nil {
 					r.follower.SetNeedsCatchup(true)
 					return fmt.Errorf("cluster: apply catchup delta records: %w", err)
 				}
+			}
+			if err := batcher.Flush(); err != nil {
+				r.follower.SetNeedsCatchup(true)
+				return fmt.Errorf("cluster: apply catchup delta records: %w", err)
 			}
 		}
 		if commitTo := min(startResp.SnapLSN, r.store.AppliedLSN()); commitTo > r.store.CommittedLSN() {
@@ -1683,35 +1688,18 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 
 	appliedLSN := startResp.SnapLSN
 	if initialized {
-		const replayBatchSize = 256
-		batch := make([]wal.Record, 0, replayBatchSize)
-		flushBatch := func() error {
-			if len(batch) == 0 {
-				return nil
-			}
-			if err := catchupCtx.Err(); err != nil {
-				return err
-			}
-			if err := r.store.ApplyReplicatedWithCommit(batch, leaderCommittedLSN); err != nil {
-				return err
-			}
-			appliedLSN = batch[len(batch)-1].LSN
-			batch = batch[:0]
-			return nil
-		}
-
+		batcher := newCatchupReplayBatcher(r, catchupCtx, leaderCommittedLSN)
 		err := catchupWAL.ReplayShard(r.shardID, startResp.SnapLSN+1, func(rec wal.Record) error {
-			batch = append(batch, rec)
-			if len(batch) >= replayBatchSize {
-				return flushBatch()
-			}
-			return nil
+			return batcher.Add(rec)
 		})
 		if err != nil {
 			return fmt.Errorf("cluster: replay catchup wal: %w", err)
 		}
-		if err := flushBatch(); err != nil {
+		if err := batcher.Flush(); err != nil {
 			return fmt.Errorf("cluster: apply catchup wal batch: %w", err)
+		}
+		if batcher.lastLSN > appliedLSN {
+			appliedLSN = batcher.lastLSN
 		}
 	}
 
@@ -1967,6 +1955,146 @@ func (r *Replica) copyOneSnapshotFile(
 	}
 
 	return r.snap.FinalizeSnapshotFile(task.family, task.filename)
+}
+
+type catchupReplayBatcher struct {
+	replica            *Replica
+	ctx                context.Context
+	leaderCommittedLSN uint64
+	maxBatchBytes      int
+	batch              []wal.Record
+	batchBytes         int
+	lastLSN            uint64
+}
+
+func newCatchupReplayBatcher(r *Replica, ctx context.Context, leaderCommittedLSN uint64) *catchupReplayBatcher {
+	return &catchupReplayBatcher{
+		replica:            r,
+		ctx:                ctx,
+		leaderCommittedLSN: leaderCommittedLSN,
+		maxBatchBytes:      r.catchupReplayMaxBatchBytes(),
+		batch:              make([]wal.Record, 0, catchupReplayMaxBatchRecords),
+	}
+}
+
+func (b *catchupReplayBatcher) Add(rec wal.Record) error {
+	recBytes := catchupReplayRecordBytes(rec)
+	if len(b.batch) > 0 && (len(b.batch) >= catchupReplayMaxBatchRecords || b.batchBytes+recBytes > b.maxBatchBytes) {
+		if err := b.Flush(); err != nil {
+			return err
+		}
+	}
+	b.batch = append(b.batch, rec)
+	b.batchBytes += recBytes
+	if len(b.batch) >= catchupReplayMaxBatchRecords || b.batchBytes >= b.maxBatchBytes {
+		return b.Flush()
+	}
+	return nil
+}
+
+func (b *catchupReplayBatcher) Flush() error {
+	if len(b.batch) == 0 {
+		return nil
+	}
+	if err := b.replica.applyCatchupBatchWithDrain(b.ctx, b.batch, b.leaderCommittedLSN); err != nil {
+		return err
+	}
+	b.lastLSN = b.batch[len(b.batch)-1].LSN
+	clear(b.batch)
+	b.batch = b.batch[:0]
+	b.batchBytes = 0
+	return nil
+}
+
+func (r *Replica) catchupReplayMaxBatchBytes() int {
+	if kv, ok := r.store.(*KVShard); ok {
+		if tbl := kv.Table(); tbl != nil {
+			if budget := tbl.OverlayBudget(); budget > 0 {
+				half := budget / 2
+				if half < 1 {
+					half = 1
+				}
+				if half > catchupReplayMaxBytesCap {
+					return catchupReplayMaxBytesCap
+				}
+				return int(half)
+			}
+		}
+	}
+	return catchupReplayDefaultMaxBytes
+}
+
+func catchupReplayRecordBytes(rec wal.Record) int {
+	return catchupReplayRecordOverhead + len(rec.Payload)
+}
+
+func (r *Replica) drainCatchupOverlay(ctx context.Context, leaderCommittedLSN uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Advance the commit watermark for already-durable records up to
+	// leaderCommittedLSN before flushing so previously uncommitted overlay
+	// records (such as at the start of delta replay) can drain cleanly.
+	if leaderCommittedLSN > r.store.CommittedLSN() {
+		if err := r.store.ApplyReplicatedWithCommit(nil, leaderCommittedLSN); err != nil {
+			return err
+		}
+	}
+	if cf, ok := r.store.(contextFlushPendingStore); ok {
+		return cf.FlushPendingReplicatedContext(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.store.FlushPendingReplicated()
+}
+
+func (r *Replica) applyCatchupBatchWithDrain(ctx context.Context, batch []wal.Record, leaderCommittedLSN uint64) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := r.store.ApplyReplicatedWithCommit(batch, leaderCommittedLSN)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, kvstore.ErrOverlayFull) {
+		return err
+	}
+	if drainErr := r.drainCatchupOverlay(ctx, leaderCommittedLSN); drainErr != nil {
+		return drainErr
+	}
+	err = r.store.ApplyReplicatedWithCommit(batch, leaderCommittedLSN)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, kvstore.ErrOverlayFull) || len(batch) == 1 {
+		return err
+	}
+	// The batch itself exceeds available overlay headroom (for example when
+	// the store uses a small overlay budget or the batch straddles
+	// leaderCommittedLSN). Apply one record at a time, draining committed
+	// records whenever the overlay fills.
+	for i := range batch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		single := batch[i : i+1]
+		if err := r.store.ApplyReplicatedWithCommit(single, leaderCommittedLSN); err != nil {
+			if !errors.Is(err, kvstore.ErrOverlayFull) {
+				return err
+			}
+			if drainErr := r.drainCatchupOverlay(ctx, leaderCommittedLSN); drainErr != nil {
+				return drainErr
+			}
+			if err := r.store.ApplyReplicatedWithCommit(single, leaderCommittedLSN); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func wipeFileStore(fs sys.FileStore) error {
