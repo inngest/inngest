@@ -12,6 +12,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
 	"github.com/urfave/cli/v3"
 )
@@ -78,6 +79,11 @@ func nodeCommand() *cli.Command {
 				Name:    "az",
 				Sources: env("AZ"),
 				Usage:   "Availability zone advertised for placement diversity.",
+			},
+			&cli.StringSliceFlag{
+				Name:    "shard-kinds",
+				Sources: env("SHARD_KINDS"),
+				Usage:   "Shard kinds this node accepts replicas of (run, idem). Empty accepts every kind.",
 			},
 			&cli.StringFlag{
 				Name:     "bind-addr",
@@ -260,6 +266,11 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		return clusterfx.Config{}, cli.Exit(err.Error(), 2)
 	}
 
+	shardKinds, err := parseShardKinds(cmd.StringSlice("shard-kinds"))
+	if err != nil {
+		return clusterfx.Config{}, cli.Exit(err.Error(), 2)
+	}
+
 	authToken, err := readAuthToken(cmd)
 	if err != nil {
 		return clusterfx.Config{}, err
@@ -273,6 +284,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 	cfg := clusterfx.Config{
 		NodeID:            nodeID,
 		AZ:                cmd.String("az"),
+		ShardKinds:        shardKinds,
 		BindAddr:          cmd.String("bind-addr"),
 		AdvertiseAddr:     cmd.String("advertise-addr"),
 		RaftAddr:          cmd.String("raft-addr"),
@@ -313,6 +325,24 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		return clusterfx.Config{}, cli.Exit(err.Error(), 2)
 	}
 	return cfg, nil
+}
+
+// parseShardKinds parses the --shard-kinds names into the set that the node
+// registers.  no names give the zero value, which accepts every kind.
+func parseShardKinds(names []string) (cluster.ShardKindSet, error) {
+	kinds := make([]cluster.ShardKind, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		kind, err := cluster.ParseShardKind(name)
+		if err != nil {
+			return 0, fmt.Errorf("invalid --shard-kinds entry %q: %w", raw, err)
+		}
+		kinds = append(kinds, kind)
+	}
+	return cluster.NewShardKindSet(kinds...), nil
 }
 
 // parsePeers parses peer specifications of the form:

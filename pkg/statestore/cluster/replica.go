@@ -140,6 +140,15 @@ type ReplicaConfig struct {
 	IdemStore         *IdemStore
 	DeferredReclaimer *DeferredReclaimer
 
+	// Store is a backing store that is not a run engine and not an IdemStore.
+	// the replica reads it only when Engine and IdemStore are nil.  a full
+	// catchup fails with ErrSnapshotUnsupported unless Store is also a
+	// FileSnapshotStore.
+	//
+	// KNOWN LIMITATION: the replica does not call EnableCommitTracking or
+	// SetReadCommitWaiter on Store.
+	Store shardStore
+
 	// Replication tuning.
 	TailMaxBytes            int
 	TailMaxRecords          int
@@ -490,6 +499,9 @@ type Replica struct {
 	eng   *engine.Engine
 	idem  *IdemStore
 	store shardStore
+	// snap moves the full snapshot as files.  it is nil for an IdemStore,
+	// which sends its snapshot in CatchupStartRespMsg.IdemSnapshot.
+	snap FileSnapshotStore
 
 	tail     *Tail
 	follower *Follower
@@ -563,19 +575,25 @@ type slowShrinkKey struct {
 	hard   bool
 }
 
-// NewReplica constructs a Replica around either cfg.Engine (ShardKindRun) or
-// cfg.IdemStore (ShardKindIdem) and starts its dedicated control event loop.
+// NewReplica constructs a Replica around cfg.Engine (ShardKindRun),
+// cfg.IdemStore (ShardKindIdem) or cfg.Store and starts its dedicated control
+// event loop.
 func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 	cfg = cfg.withDefaults()
 	var store shardStore
+	var snap FileSnapshotStore
 	if cfg.Engine != nil {
 		cfg.Engine.EnableCommitTracking(true)
 		store = cfg.Engine
+		snap = runEngineSnapshot{Engine: cfg.Engine}
 	} else if cfg.IdemStore != nil {
 		cfg.IdemStore.EnableCommitTracking(true)
 		store = cfg.IdemStore
+	} else if cfg.Store != nil {
+		store = cfg.Store
+		snap, _ = cfg.Store.(FileSnapshotStore)
 	} else {
-		return nil, fmt.Errorf("cluster: NewReplica requires either Engine or IdemStore")
+		return nil, fmt.Errorf("cluster: NewReplica requires Engine, IdemStore or Store")
 	}
 
 	tail := NewTail(cfg.TailMaxBytes, cfg.TailMaxRecords)
@@ -593,6 +611,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		eng:             cfg.Engine,
 		idem:            cfg.IdemStore,
 		store:           store,
+		snap:            snap,
 		tail:            tail,
 		follower:        NewFollower(cfg.ShardID, store, cfg.Clock),
 		lease:           NewLeaseTracker(),
@@ -1030,7 +1049,7 @@ func (r *Replica) HasPlannedTransfer(term uint64) bool {
 // NeedsCatchup reports whether either the backing engine or the follower
 // receiver requires catchup before participating in elections or replication.
 func (r *Replica) NeedsCatchup() bool {
-	if (r.eng != nil && r.eng.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
+	if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
 		return true
 	}
 	return r.follower.NeedsCatchup()
@@ -1682,7 +1701,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 func (r *Replica) startPromotionLocked(ctx context.Context, tbl *Table, shard ShardRow, replies []chan applyTableReply) {
 	waitCatchupDone := r.detachFollowerCatchupLocked()
 	if waitCatchupDone == nil && r.NeedsCatchup() {
-		engNeedsCatchup := r.eng != nil && r.eng.NeedsCatchup()
+		engNeedsCatchup := r.snap != nil && r.snap.NeedsCatchup()
 		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
 		if soleInSync && !engNeedsCatchup && !r.follower.HasFatalDivergence() {
 			r.follower.ClearGapNeedsCatchup()
@@ -1798,7 +1817,7 @@ func (r *Replica) runPromotionTask(
 			return
 		}
 		if r.NeedsCatchup() {
-			engNeedsCatchup := r.eng != nil && r.eng.NeedsCatchup()
+			engNeedsCatchup := r.snap != nil && r.snap.NeedsCatchup()
 			soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
 			if soleInSync && !engNeedsCatchup && !r.follower.HasFatalDivergence() {
 				r.follower.ClearGapNeedsCatchup()
@@ -4096,7 +4115,7 @@ func (r *Replica) BuildReport() ShardReport {
 		walTerm, durableLSN, stagedLSN, prefixHash = r.store.WALState()
 	}
 	committedLSN := r.store.CommittedLSN()
-	needsCatchup := fNeedsCatchup || (r.eng != nil && r.eng.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup())
+	needsCatchup := fNeedsCatchup || (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup())
 
 	lastTerm := walTerm
 	var appliedLSN uint64

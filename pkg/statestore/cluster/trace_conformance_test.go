@@ -1273,14 +1273,17 @@ func TestEverystateTraceConformance(t *testing.T) {
 		}
 		rec.recordTogglePartition(gc, nodeID, true)
 	}
+	// reconnectNode records the observation before it heals the links.  after
+	// the heal the primary can deliver a record to the node at once, and an
+	// observation that contains that record does not match TogglePartition.
 	reconnectNode := func(gc *gateCluster, rec *protocolTraceRecorder, nodeID string) {
+		rec.recordTogglePartition(gc, nodeID, false)
 		gc.nodePart[nodeID].Store(false)
 		for _, other := range nodeNames {
 			if other != nodeID {
 				gc.mt.Heal(gc.nodeSpecs[nodeID].Addr, gc.nodeSpecs[other].Addr)
 			}
 		}
-		rec.recordTogglePartition(gc, nodeID, false)
 	}
 
 	checkTrace := func(t *testing.T, rec *protocolTraceRecorder, name string, minObs int) {

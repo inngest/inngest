@@ -1255,6 +1255,11 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 
 	// Step 1: Add the replacement replica temporarily creating RF+1 replicas.
 	if !slices.Contains(shard.Replicas, toNode) {
+		// the table refuses CmdAddReplica for this node, and Step sends the
+		// same refused command on each pass if it gets one here.
+		if n, exists := t.Nodes[toNode]; exists && !n.ShardKinds.Accepts(shard.Kind) {
+			return Command{}, false
+		}
 		return Command{
 			Type:          CmdAddReplica,
 			ShardID:       shardID,
@@ -1537,6 +1542,9 @@ func (c *Controller) selectReplacementNode(
 			continue
 		}
 		if slices.Contains(shard.Replicas, n.ID) {
+			continue
+		}
+		if !n.ShardKinds.Accepts(shard.Kind) {
 			continue
 		}
 		if !c.isNodeLive(t, reports, n.ID, nowMono) {

@@ -1,0 +1,490 @@
+package kvstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+)
+
+const (
+	// DefaultOverlayBytes is the overlay budget when TableOptions has none.
+	DefaultOverlayBytes = 256 << 20
+	// DefaultApplyBatchBytes is the apply batch bound when TableOptions has
+	// none.
+	DefaultApplyBatchBytes = 4 << 20
+
+	// stripeCount is the number of key locks.  it is a power of two.
+	stripeCount = 256
+)
+
+// errOverlayState means the overlay and the engine do not agree, for
+// example a meta record in the overlay for a key with no value anywhere.
+var errOverlayState = errors.New("statestore/kvstore: overlay does not match the engine")
+
+// TableOptions configures a Table.  Engine, Log and Clock are required.
+type TableOptions struct {
+	Engine Engine
+	Log    Log
+	// Clock gives the time for expiry.  only operations on the primary read
+	// it.  AddReplicated and Commit do not.
+	Clock sys.Clock
+	// OverlayBytes is the memory budget of the records that wait for the
+	// engine.  a write that does not fit returns ErrOverlayFull.  a record
+	// uses the capacity of its buffer, which is the next power of two above
+	// its payload, plus a fixed amount.  the budget must be large enough for
+	// the largest write the shard accepts, or that write never succeeds.
+	// zero means DefaultOverlayBytes.
+	OverlayBytes int64
+	// ApplyBatchBytes bounds the value bytes that Commit gives to one
+	// Engine.Apply call.  one WAL record is never split, so a record larger
+	// than the bound is a batch of its own.  zero means
+	// DefaultApplyBatchBytes.
+	ApplyBatchBytes int
+}
+
+// stripe is one key lock and the overlay records of the keys it guards.
+type stripe struct {
+	mu sync.Mutex
+	// recs maps a key to its newest overlay record.  rec.older links the
+	// earlier records of the same key.
+	recs map[Key]*rec
+}
+
+// Table is the key-value table of one shard.  its methods are safe for use
+// from many goroutines.
+//
+// Get, Set, Delete, Extend, the list operations and Sweep are for the
+// primary.  AddReplicated, Commit and Truncate are for the shard lifecycle.
+// the lifecycle calls AddReplicated and Truncate from one goroutine at a
+// time, and it calls Commit(lsn) only after AddReplicated returned for
+// every replicated record up to lsn.  Commit can run on another goroutine.
+type Table struct {
+	eng        Engine
+	log        Log
+	clock      sys.Clock
+	budget     int64
+	batchBytes int
+
+	stripes [stripeCount]stripe
+
+	// used is the budget that overlay records use now.
+	used atomic.Int64
+	// committed is the highest LSN that Commit was called with.
+	committed atomic.Uint64
+
+	// qmu guards the queue of overlay records in LSN order.  a write keeps
+	// it locked from Log.Stage until its record is in the queue, so the
+	// queue order is the LSN order and Commit never sees a gap.
+	qmu     sync.Mutex
+	head    *rec
+	tail    *rec
+	lastLSN uint64
+
+	// cmu makes Commit and Truncate run one at a time.
+	cmu   sync.Mutex
+	batch []Mutation
+
+	// rmu guards decoded.
+	rmu     sync.Mutex
+	decoded []Mutation
+
+	// smu guards the scratch slices of Sweep.
+	smu         sync.Mutex
+	sweepKeys   []Key
+	sweepStaged []sweepStaged
+}
+
+var _ Committer = (*Table)(nil)
+
+// NewTable returns a Table on an engine.  records above the engine's
+// applied LSN are not in it.  the lifecycle adds them again with
+// AddReplicated before the Table serves a request.
+func NewTable(o TableOptions) (*Table, error) {
+	if o.Engine == nil || o.Log == nil || o.Clock == nil {
+		return nil, fmt.Errorf("statestore/kvstore: TableOptions needs Engine, Log and Clock: %w", statestore.ErrInvalidArg)
+	}
+	if o.OverlayBytes < 0 || o.ApplyBatchBytes < 0 {
+		return nil, fmt.Errorf("statestore/kvstore: negative size in TableOptions: %w", statestore.ErrInvalidArg)
+	}
+	if o.OverlayBytes == 0 {
+		o.OverlayBytes = DefaultOverlayBytes
+	}
+	if o.ApplyBatchBytes == 0 {
+		o.ApplyBatchBytes = DefaultApplyBatchBytes
+	}
+	t := &Table{
+		eng:        o.Engine,
+		log:        o.Log,
+		clock:      o.Clock,
+		budget:     o.OverlayBytes,
+		batchBytes: o.ApplyBatchBytes,
+		lastLSN:    o.Engine.AppliedLSN(),
+	}
+	for i := range t.stripes {
+		t.stripes[i].recs = make(map[Key]*rec)
+	}
+	return t, nil
+}
+
+// OverlayBytes returns the budget that overlay records use now.
+func (t *Table) OverlayBytes() int64 {
+	return t.used.Load()
+}
+
+// stripeOf returns the lock of a key.  a shard owns a subset of the routing
+// slots, which are the low bits of the hash, so the stripe uses high bits.
+func (t *Table) stripeOf(k *Key) *stripe {
+	return &t.stripes[(k.RouteHash()>>32)&(stripeCount-1)]
+}
+
+func validKey(k *Key, kind Kind) bool {
+	return k.Kind == kind &&
+		k.NSLen >= 1 && k.NSLen <= MaxPartLen &&
+		k.NameLen >= 1 && k.NameLen <= MaxPartLen
+}
+
+func expired(expiresAtMS, nowMS int64) bool {
+	return expiresAtMS != 0 && nowMS >= expiresAtMS
+}
+
+// expiryAt returns the expiry of a write at nowMS.  a TTL under one
+// millisecond is no expiry.
+func expiryAt(nowMS, ttlMS int64) int64 {
+	if ttlMS <= 0 {
+		return 0
+	}
+	return nowMS + ttlMS
+}
+
+// newestLocked returns the state of a key after every record that is
+// staged, committed or not.  r is the overlay record the state comes from,
+// or nil when it comes from the engine.  the caller has the stripe lock.
+// the expiry is not checked.
+func (t *Table) newestLocked(st *stripe, k *Key) (r *rec, meta Meta, ok bool, err error) {
+	if r = st.recs[*k]; r != nil {
+		if r.op == OpDelete {
+			return r, Meta{}, false, nil
+		}
+		return r, r.meta, true, nil
+	}
+	meta, ok, err = t.eng.GetMeta(*k)
+	return nil, meta, ok, err
+}
+
+// recLSN returns the LSN of r, or zero for the engine.
+func recLSN(r *rec) uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.lsn
+}
+
+// confirm is called by a write that staged nothing, before it answers.  src
+// is the LSN of the overlay record the answer was decided on.  when that
+// record is not committed, confirm waits for it and returns true, and the
+// caller decides again.  without the wait, a caller gets an answer from a
+// record that a truncate can remove.
+func (t *Table) confirm(ctx context.Context, src uint64, known *uint64) (again bool, err error) {
+	if src <= *known || src <= t.committed.Load() {
+		return false, nil
+	}
+	if err := t.log.WaitCommitted(ctx, src); err != nil {
+		return false, err
+	}
+	*known = src
+	return true, nil
+}
+
+// readLocked picks the overlay record that a read answers from.  the
+// caller has the stripe lock.  a nil record with wait zero means the read
+// answers from the engine.  a wait above zero is the LSN of the newest
+// record of the key, which is not committed.  the caller waits for it
+// without the lock and calls again with known set to it.  the second call
+// answers from the newest record up to known, so a stream of new writes
+// cannot make a read wait again.  committed is the commit point that the
+// choice was made with, for engineAhead.
+func (t *Table) readLocked(st *stripe, k *Key, known uint64) (r *rec, wait, committed uint64) {
+	committed = t.committed.Load()
+	r = st.recs[*k]
+	if r == nil {
+		return nil, 0, committed
+	}
+	c := max(known, committed)
+	if r.lsn <= c {
+		return r, 0, committed
+	}
+	if known == 0 {
+		return nil, r.lsn, committed
+	}
+	for r != nil && r.lsn > c {
+		r = r.older
+	}
+	return r, 0, committed
+}
+
+// engineAhead reports whether the engine can contain a record of the key
+// that is newer than r.  the caller has the stripe lock and got r and
+// committed from readLocked.  Commit raises the commit point before it
+// applies a batch, and it unlinks the records after.  so a read that
+// answers from a record that is not the newest of its key, and takes the
+// value from the engine, can get the value of a newer record with the meta
+// of r.  such a read calls readLocked again.
+func (t *Table) engineAhead(st *stripe, r *rec, committed uint64) bool {
+	return st.recs[r.key] != r && t.committed.Load() != committed
+}
+
+// valueLocked returns the value of a key as of the overlay record r.  it
+// is the value of the nearest OpPut at or before r, or the value in the
+// engine.  the caller has the stripe lock and must call Release on the
+// Pinned after it used the bytes.
+func (t *Table) valueLocked(r *rec) ([]byte, Pinned, error) {
+	for p := r; p != nil; p = p.older {
+		switch p.op {
+		case OpPut:
+			return p.val, Pinned{}, nil
+		case OpDelete:
+			return nil, Pinned{}, errOverlayState
+		}
+	}
+	_, pin, ok, err := t.eng.Get(r.key)
+	if err != nil {
+		return nil, Pinned{}, err
+	}
+	if !ok {
+		pin.Release()
+		return nil, Pinned{}, errOverlayState
+	}
+	return pin.Bytes, pin, nil
+}
+
+// Get appends the value of a key to dst and returns its meta and the longer
+// slice.  it does not allocate when dst has room.  a missing or expired key
+// returns ErrNotFound.
+func (t *Table) Get(ctx context.Context, k Key, dst []byte) (Meta, []byte, error) {
+	if !validKey(&k, KindValue) {
+		return Meta{}, dst, ErrInvalidKey
+	}
+	st := t.stripeOf(&k)
+	var known uint64
+	for {
+		st.mu.Lock()
+		r, wait, committed := t.readLocked(st, &k, known)
+		if wait != 0 {
+			st.mu.Unlock()
+			if err := t.log.WaitCommitted(ctx, wait); err != nil {
+				return Meta{}, dst, err
+			}
+			known = wait
+			continue
+		}
+		if r == nil {
+			// the key has no record in the overlay, so the engine has its
+			// newest committed state.  the engine read does not need the
+			// lock.
+			st.mu.Unlock()
+			meta, pin, ok, err := t.eng.Get(k)
+			if err != nil {
+				return Meta{}, dst, err
+			}
+			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
+				pin.Release()
+				return Meta{}, dst, ErrNotFound
+			}
+			dst = append(dst, pin.Bytes...)
+			meta.ValueLen = uint32(len(pin.Bytes))
+			pin.Release()
+			return meta, dst, nil
+		}
+
+		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
+			st.mu.Unlock()
+			return Meta{}, dst, ErrNotFound
+		}
+		meta := r.meta
+		val, pin, err := t.valueLocked(r)
+		if t.engineAhead(st, r, committed) {
+			pin.Release()
+			st.mu.Unlock()
+			continue
+		}
+		if err != nil {
+			st.mu.Unlock()
+			return Meta{}, dst, err
+		}
+		dst = append(dst, val...)
+		meta.ValueLen = uint32(len(val))
+		pin.Release()
+		st.mu.Unlock()
+		return meta, dst, nil
+	}
+}
+
+// Set writes one value and returns its new meta.  it returns after the
+// record is committed.  an error from the log after the record was staged
+// means the outcome is not known.
+func (t *Table) Set(ctx context.Context, req SetReq) (Meta, error) {
+	k := &req.Key
+	if !validKey(k, KindValue) {
+		return Meta{}, ErrInvalidKey
+	}
+	if len(req.Value) > MaxValueBytes {
+		return Meta{}, ErrTooLarge
+	}
+	ttlMS := req.TTL.Milliseconds()
+	st := t.stripeOf(k)
+	var known uint64
+	for {
+		st.mu.Lock()
+		now := t.clock.NowMS()
+		cr, cur, ok, err := t.newestLocked(st, k)
+		if err != nil {
+			st.mu.Unlock()
+			return Meta{}, err
+		}
+		if !ok || expired(cur.ExpiresAtMS, now) {
+			cur = Meta{}
+		}
+		if req.Expected != nil && *req.Expected != cur.Version {
+			src := recLSN(cr)
+			st.mu.Unlock()
+			again, err := t.confirm(ctx, src, &known)
+			if err != nil {
+				return Meta{}, err
+			}
+			if again {
+				continue
+			}
+			return Meta{}, ErrConflict
+		}
+
+		meta := Meta{
+			Version:     cur.Version + 1,
+			ExpiresAtMS: expiryAt(now, ttlMS),
+			ValueLen:    uint32(len(req.Value)),
+		}
+		r, err := t.newRec(OpPut, k, &meta, len(req.Value))
+		if err != nil {
+			st.mu.Unlock()
+			return Meta{}, err
+		}
+		r.payload = append(r.payload, req.Value...)
+		if err := t.stageAndWait(ctx, st, r); err != nil {
+			return Meta{}, err
+		}
+		return meta, nil
+	}
+}
+
+// Delete removes one value.  it returns after the record is committed.
+func (t *Table) Delete(ctx context.Context, req DeleteReq) error {
+	k := &req.Key
+	if !validKey(k, KindValue) {
+		return ErrInvalidKey
+	}
+	st := t.stripeOf(k)
+	var known uint64
+	for {
+		st.mu.Lock()
+		now := t.clock.NowMS()
+		cr, cur, ok, err := t.newestLocked(st, k)
+		if err != nil {
+			st.mu.Unlock()
+			return err
+		}
+		live := ok && !expired(cur.ExpiresAtMS, now)
+		if !live {
+			cur = Meta{}
+		}
+		conflict := req.Expected != nil && *req.Expected != cur.Version
+		if conflict || !live {
+			src := recLSN(cr)
+			st.mu.Unlock()
+			again, err := t.confirm(ctx, src, &known)
+			if err != nil {
+				return err
+			}
+			if again {
+				continue
+			}
+			if conflict {
+				return ErrConflict
+			}
+			return nil
+		}
+		return t.stageSmall(ctx, st, OpDelete, k, &Meta{})
+	}
+}
+
+// Extend moves the expiry of a value to ttl from now when that is later
+// than the expiry it has.  the version and the value do not change.  a key
+// with no expiry keeps none.  a missing or expired key returns ErrNotFound.
+func (t *Table) Extend(ctx context.Context, k Key, ttl time.Duration) error {
+	if !validKey(&k, KindValue) {
+		return ErrInvalidKey
+	}
+	ttlMS := ttl.Milliseconds()
+	st := t.stripeOf(&k)
+	var known uint64
+	for {
+		st.mu.Lock()
+		now := t.clock.NowMS()
+		cr, cur, ok, err := t.newestLocked(st, &k)
+		if err != nil {
+			st.mu.Unlock()
+			return err
+		}
+		live := ok && !expired(cur.ExpiresAtMS, now)
+		if !live || cur.ExpiresAtMS == 0 || now+ttlMS <= cur.ExpiresAtMS {
+			src := recLSN(cr)
+			st.mu.Unlock()
+			again, err := t.confirm(ctx, src, &known)
+			if err != nil {
+				return err
+			}
+			if again {
+				continue
+			}
+			if !live {
+				return ErrNotFound
+			}
+			return nil
+		}
+		cur.ExpiresAtMS = now + ttlMS
+		// an OpSetMeta payload has no value length.  a follower decodes
+		// zero, so the primary gives its engine zero too.  with another
+		// number here the meta records of two replicas differ.
+		cur.ValueLen = 0
+		return t.stageSmall(ctx, st, OpSetMeta, &k, &cur)
+	}
+}
+
+// stageSmall stages one record with no value, unlocks the stripe, and
+// waits for the commit.  the caller has the stripe lock.
+func (t *Table) stageSmall(ctx context.Context, st *stripe, op Op, k *Key, meta *Meta) error {
+	r, err := t.newRec(op, k, meta, 0)
+	if err != nil {
+		st.mu.Unlock()
+		return err
+	}
+	return t.stageAndWait(ctx, st, r)
+}
+
+// stageAndWait stages r, unlocks the stripe, and waits for the commit.  the
+// caller has the stripe lock.  the wait runs without a lock, so a slow
+// commit does not stop other writes to the stripe.
+func (t *Table) stageAndWait(ctx context.Context, st *stripe, r *rec) error {
+	s, err := t.stageLocked(st, r)
+	st.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	err = t.log.Finish(ctx, s)
+	t.release(r)
+	return err
+}

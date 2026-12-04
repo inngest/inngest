@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -133,6 +134,52 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.True(t, cfg.Pprof)
 	require.True(t, cfg.SkipDrain)
 	require.True(t, cfg.DisableLZ4WAL)
+}
+
+func TestCommandShardKinds(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+	base := func(extra ...string) []string {
+		return append([]string{
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "127.0.0.1:9001",
+			"--raft-addr", "127.0.0.1:9002",
+			"--data-dir", dataDir,
+		}, extra...)
+	}
+
+	cfg, code, err := parseNodeConfig(t, base()...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.ShardKindSet(0), cfg.ShardKinds, "no flag accepts every kind")
+
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "run")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun), cfg.ShardKinds)
+
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds=run,idem")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem), cfg.ShardKinds)
+
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem", "--shard-kinds", " run ")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem), cfg.ShardKinds)
+
+	t.Setenv(envPrefix+"SHARD_KINDS", "idem")
+	cfg, code, err = parseNodeConfig(t, base()...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindIdem), cfg.ShardKinds)
+	t.Setenv(envPrefix+"SHARD_KINDS", "")
+
+	_, code, err = parseNodeConfig(t, base("--shard-kinds", "run,loops")...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, `unknown shard kind "loops"`)
 }
 
 func TestCommandNonVoterWithSeeds(t *testing.T) {

@@ -493,7 +493,7 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 
 // EncodeCatchupStartResp encodes a CatchupStartRespMsg.
 func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
-	hint := 72 + len(m.IdemSnapshot) + len(m.ErrMsg)
+	hint := 76 + len(m.EngineTag) + len(m.IdemSnapshot) + len(m.ErrMsg)
 	for i := range m.DeltaRecords {
 		hint += 33 + len(m.DeltaRecords[i].Payload)
 	}
@@ -504,6 +504,7 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 	w.putUint64(m.Term)
 	w.putUint64(m.SnapLSN)
 	w.putUint64(m.PrefixHash)
+	w.putString(m.EngineTag)
 	w.putUint32(uint32(len(m.ColdBlocks)))
 	for _, blk := range m.ColdBlocks {
 		w.putUint32(blk.BlockID)
@@ -550,6 +551,9 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 		return m, err
 	}
 	if m.PrefixHash, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.EngineTag, err = r.getString(); err != nil {
 		return m, err
 	}
 	numBlocks, err := r.getUint32()

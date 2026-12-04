@@ -1,0 +1,833 @@
+package kvpebble
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewEngineIsEmpty(t *testing.T) {
+	e := memEngine(t, Options{})
+	require.Zero(t, e.AppliedLSN())
+
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	_, ok, err := e.GetMeta(k)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, _, ok, err = e.Get(k)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	next, err := e.ScanMeta(nil, 10, func(kvstore.Key, kvstore.Meta) bool {
+		t.Fatal("a new engine has no meta records")
+		return false
+	})
+	require.NoError(t, err)
+	require.Nil(t, next)
+
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.Zero(t, lsn)
+}
+
+func TestApplyPutSetMetaDelete(t *testing.T) {
+	e := memEngine(t, Options{})
+	k := mustKey(t, 1, kvstore.KindList, "ns", "name")
+	other := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+
+	meta := kvstore.Meta{
+		Version:     7,
+		ExpiresAtMS: 1234,
+		ValueLen:    5,
+		Count:       2,
+		Bytes:       5,
+		LastSeq:     9,
+	}
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{
+			Op:    kvstore.OpPut,
+			Key:   k,
+			Meta:  meta,
+			Value: []byte("hello"),
+		},
+	}, 10))
+	require.EqualValues(t, 10, e.AppliedLSN())
+
+	got, ok, err := e.GetMeta(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, meta, got)
+
+	got, v, ok, err := e.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, meta, got)
+	require.Equal(t, []byte("hello"), v.Bytes)
+	v.Release()
+
+	// the same tenant, namespace and name with the other kind is another key.
+	_, ok, err = e.GetMeta(other)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// OpSetMeta changes the meta record and keeps the value.
+	meta.ExpiresAtMS = 99999
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{
+			Op:   kvstore.OpSetMeta,
+			Key:  k,
+			Meta: meta,
+		},
+	}, 11))
+	got, v, ok, err = e.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, meta, got)
+	require.Equal(t, []byte("hello"), v.Bytes)
+	v.Release()
+
+	// OpDelete removes both records.
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{
+			Op:  kvstore.OpDelete,
+			Key: k,
+		},
+	}, 12))
+	require.EqualValues(t, 12, e.AppliedLSN())
+	_, ok, err = e.GetMeta(k)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, _, ok, err = e.Get(k)
+	require.NoError(t, err)
+	require.False(t, ok)
+	for _, suffix := range []byte{suffixMeta, suffixValue} {
+		_, _, err := e.db.Get(physKey(k, suffix))
+		require.ErrorIs(t, err, pebble.ErrNotFound)
+	}
+
+	// a delete of a missing key is not an error.
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{
+			Op:  kvstore.OpDelete,
+			Key: other,
+		},
+	}, 13))
+}
+
+func TestApplyEmptyValueAndEmptyBatch(t *testing.T) {
+	e := memEngine(t, Options{})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "empty")
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, nil)}, 1))
+	m, v, ok, err := e.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 1, m.Version)
+	require.Empty(t, v.Bytes)
+	v.Release()
+
+	// an Apply with no mutations still moves the applied LSN.
+	require.NoError(t, e.Apply(nil, 2))
+	require.EqualValues(t, 2, e.AppliedLSN())
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, lsn)
+}
+
+func TestApplyOrderInOneBatch(t *testing.T) {
+	e := memEngine(t, Options{})
+	a := mustKey(t, 1, kvstore.KindValue, "ns", "a")
+	b := mustKey(t, 1, kvstore.KindValue, "ns", "b")
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		put(a, 1, []byte("first")),
+		put(a, 2, []byte("second")),
+		put(b, 1, []byte("gone")),
+		{
+			Op:  kvstore.OpDelete,
+			Key: b,
+		},
+	}, 1))
+
+	m, v, ok, err := e.Get(a)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 2, m.Version)
+	require.Equal(t, []byte("second"), v.Bytes)
+	v.Release()
+	_, ok, err = e.GetMeta(b)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+func TestFailedApplyChangesNothing(t *testing.T) {
+	e := memEngine(t, Options{})
+	a := mustKey(t, 1, kvstore.KindValue, "ns", "a")
+	b := mustKey(t, 1, kvstore.KindValue, "ns", "b")
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(a, 1, []byte("one"))}, 5))
+
+	// the batch has a good mutation before the bad one.  neither is written.
+	err := e.Apply([]kvstore.Mutation{
+		put(b, 1, []byte("never")),
+		{
+			Op:  kvstore.Op(99),
+			Key: a,
+		},
+	}, 6)
+	require.Error(t, err)
+	require.EqualValues(t, 5, e.AppliedLSN())
+	_, ok, err := e.GetMeta(b)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// an LSN that does not go up is refused.
+	for _, lsn := range []uint64{0, 4, 5} {
+		require.Error(t, e.Apply([]kvstore.Mutation{put(b, 1, []byte("never"))}, lsn))
+		require.EqualValues(t, 5, e.AppliedLSN())
+	}
+	_, ok, err = e.GetMeta(b)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// the next good Apply does not contain a part of a failed one.
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(a, 2, []byte("two"))}, 6))
+	require.EqualValues(t, 6, e.AppliedLSN())
+	_, ok, err = e.GetMeta(b)
+	require.NoError(t, err)
+	require.False(t, ok)
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 6, lsn)
+	marker, err := readMarker(e.db)
+	require.NoError(t, err)
+	require.EqualValues(t, 6, marker)
+}
+
+func TestAppliedLSNAcrossReopen(t *testing.T) {
+	fs := vfs.NewMem()
+	opts := Options{
+		Dir:   "shard",
+		FS:    fs,
+		Cache: testCache(t),
+	}
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+
+	e := mustOpen(t, opts)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("flushed"))}, 3))
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, lsn)
+	// Close does not flush, so this Apply is lost with its marker.
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, []byte("lost"))}, 4))
+	require.EqualValues(t, 4, e.AppliedLSN())
+	require.NoError(t, e.Close())
+
+	e = mustOpen(t, opts)
+	require.EqualValues(t, 3, e.AppliedLSN())
+	m, v, ok, err := e.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 1, m.Version)
+	require.Equal(t, []byte("flushed"), v.Bytes)
+	v.Release()
+
+	// the caller replays from the applied LSN.
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, []byte("again"))}, 4))
+	lsn, err = e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 4, lsn)
+	require.NoError(t, e.Close())
+
+	e = mustOpen(t, opts)
+	require.EqualValues(t, 4, e.AppliedLSN())
+	require.NoError(t, e.Close())
+}
+
+func TestPebbleWALIsOff(t *testing.T) {
+	fs := vfs.NewMem()
+	e := memEngine(t, Options{
+		FS: fs,
+	})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("v"))}, 1))
+	_, err := e.Flush()
+	require.NoError(t, err)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, []byte("w"))}, 2))
+
+	// Pebble makes one WAL file at every open and never writes to it.
+	names, err := fs.List("shard")
+	require.NoError(t, err)
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		info, err := fs.Stat(fs.PathJoin("shard", name))
+		require.NoError(t, err)
+		require.Zero(t, info.Size(), "Pebble wrote to its WAL file %s", name)
+	}
+	require.Zero(t, e.db.Metrics().WAL.BytesIn)
+}
+
+// TestFlushWithNothingNew checks that a Flush with no Apply after the last
+// one does not start a Pebble flush.
+func TestFlushWithNothingNew(t *testing.T) {
+	e := memEngine(t, Options{})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.Zero(t, lsn)
+	require.Zero(t, e.db.Metrics().Flush.Count)
+
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("v"))}, 8))
+	lsn, err = e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 8, lsn)
+	require.EqualValues(t, 1, e.db.Metrics().Flush.Count)
+
+	for i := 0; i < 3; i++ {
+		lsn, err = e.Flush()
+		require.NoError(t, err)
+		require.EqualValues(t, 8, lsn)
+	}
+	require.EqualValues(t, 1, e.db.Metrics().Flush.Count)
+}
+
+// TestFlushAfterBackgroundFlush checks Flush when Pebble already flushed the
+// memtable on its own and the memtable is empty.
+func TestFlushAfterBackgroundFlush(t *testing.T) {
+	e := memEngine(t, Options{})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("v"))}, 1))
+	require.NoError(t, e.db.Flush())
+
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, lsn)
+	marker, err := readMarker(e.db)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, marker)
+}
+
+// faultFS fails the creation of sstables while fail is set.
+type faultFS struct {
+	vfs.FS
+	fail atomic.Bool
+}
+
+var errInjected = errors.New("injected disk error")
+
+func (f *faultFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if f.fail.Load() && strings.HasSuffix(name, ".sst") {
+		return nil, errInjected
+	}
+	return f.FS.Create(name, category)
+}
+
+func TestFlushReturnsDiskError(t *testing.T) {
+	fs := &faultFS{
+		FS: vfs.NewMem(),
+	}
+	e := memEngine(t, Options{
+		FS: fs,
+	})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("one"))}, 1))
+	lsn, err := e.Flush()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, lsn)
+
+	fs.fail.Store(true)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, []byte("two"))}, 2))
+	lsn, err = e.Flush()
+	require.ErrorIs(t, err, errInjected)
+	require.EqualValues(t, 1, lsn, "a failed Flush must return the LSN that is on disk")
+	require.EqualValues(t, 2, e.AppliedLSN())
+
+	// a checkpoint needs the flush, so it fails too and writes nothing.
+	_, err = e.Checkpoint("checkpoint")
+	require.ErrorIs(t, err, errInjected)
+	_, err = fs.Stat("checkpoint")
+	require.Error(t, err)
+
+	// reads still see the Apply that is not on disk.
+	m, ok, err := e.GetMeta(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 2, m.Version)
+
+	// Pebble tries the flush again on its own.  a Flush can still return the
+	// error of a try that started before the disk worked again.
+	fs.fail.Store(false)
+	require.Eventually(t, func() bool {
+		lsn, err = e.Flush()
+		return err == nil
+	}, 10*time.Second, time.Millisecond)
+	require.EqualValues(t, 2, lsn)
+	marker, err := readMarker(e.db)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, marker)
+}
+
+func TestGetPinsBytesUntilRelease(t *testing.T) {
+	e := memEngine(t, Options{
+		MemTableBytes: 256 << 10,
+	})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "pinned")
+	want := bytes.Repeat([]byte("pinned-value-"), 1000)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, want)}, 1))
+
+	_, v, ok, err := e.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// overwrite the key, flush and compact while the value is pinned.
+	lsn := uint64(1)
+	for i := 0; i < 50; i++ {
+		lsn++
+		require.NoError(t, e.Apply([]kvstore.Mutation{
+			put(k, lsn, bytes.Repeat([]byte{byte(i)}, 20<<10)),
+		}, lsn))
+		if i%10 == 0 {
+			_, err := e.Flush()
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, e.db.Compact(context.Background(), []byte{0}, []byte{0xff, 0xff}, false))
+	require.Equal(t, want, v.Bytes)
+	v.Release()
+
+	m, v, ok, err := e.Get(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, lsn, m.Version)
+	require.Len(t, v.Bytes, 20<<10)
+	v.Release()
+}
+
+func TestGetMetaWithoutValueRecord(t *testing.T) {
+	e := memEngine(t, Options{})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	// the Table never writes a meta record for a key with no value record.
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{
+			Op:  kvstore.OpSetMeta,
+			Key: k,
+			Meta: kvstore.Meta{
+				Version: 1,
+			},
+		},
+	}, 1))
+	_, ok, err := e.GetMeta(k)
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, _, ok, err = e.Get(k)
+	require.ErrorIs(t, err, errNoValue)
+	require.False(t, ok)
+}
+
+func TestScanMeta(t *testing.T) {
+	e := memEngine(t, Options{
+		MemTableBytes: 256 << 10,
+	})
+	keys := testKeys()
+	want := make(map[kvstore.Key]kvstore.Meta)
+	lsn := uint64(0)
+	for i, k := range keys {
+		lsn++
+		mut := put(k, uint64(i+1), bytes.Repeat([]byte{byte(i)}, 1+i*37))
+		mut.Meta.ExpiresAtMS = int64(i) * 1000
+		want[k] = mut.Meta
+		require.NoError(t, e.Apply([]kvstore.Mutation{mut}, lsn))
+		// leave records in sstables and in the memtable.
+		if i == len(keys)/2 {
+			_, err := e.Flush()
+			require.NoError(t, err)
+		}
+	}
+	// a deleted key is not in the scan.
+	lsn++
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		{
+			Op:  kvstore.OpDelete,
+			Key: keys[3],
+		},
+	}, lsn))
+	delete(want, keys[3])
+
+	t.Run("all in physical key order", func(t *testing.T) {
+		var got []kvstore.Key
+		next, err := e.ScanMeta(nil, len(keys)+1, func(k kvstore.Key, m kvstore.Meta) bool {
+			require.Equal(t, want[k], m)
+			got = append(got, k)
+			return true
+		})
+		require.NoError(t, err)
+		require.Nil(t, next)
+		require.Len(t, got, len(want))
+		require.True(t, sort.SliceIsSorted(got, func(i, j int) bool {
+			return bytes.Compare(physKey(got[i], suffixMeta), physKey(got[j], suffixMeta)) < 0
+		}))
+	})
+
+	t.Run("pages", func(t *testing.T) {
+		for _, limit := range []int{1, 2, 7, len(want) - 1, len(want), len(want) + 1} {
+			require.Equal(t, want, scanAll(t, e, limit), "limit %d", limit)
+		}
+	})
+
+	t.Run("cursor is the last key read", func(t *testing.T) {
+		var last kvstore.Key
+		next, err := e.ScanMeta(nil, 3, func(k kvstore.Key, _ kvstore.Meta) bool {
+			last = k
+			return true
+		})
+		require.NoError(t, err)
+		require.Equal(t, physKey(last, suffixMeta), next)
+	})
+
+	t.Run("fn stops the scan", func(t *testing.T) {
+		var first []kvstore.Key
+		next, err := e.ScanMeta(nil, 100, func(k kvstore.Key, _ kvstore.Meta) bool {
+			first = append(first, k)
+			return len(first) < 4
+		})
+		require.NoError(t, err)
+		require.Len(t, first, 4)
+		require.NotNil(t, next)
+
+		// the next call starts after the record on which fn stopped.
+		got := make(map[kvstore.Key]bool)
+		for _, k := range first {
+			got[k] = true
+		}
+		for next != nil {
+			next, err = e.ScanMeta(next, 5, func(k kvstore.Key, _ kvstore.Meta) bool {
+				require.False(t, got[k])
+				got[k] = true
+				return true
+			})
+			require.NoError(t, err)
+		}
+		require.Len(t, got, len(want))
+	})
+
+	t.Run("a cursor of a deleted key", func(t *testing.T) {
+		cursor := physKey(keys[3], suffixMeta)
+		n := 0
+		_, err := e.ScanMeta(cursor, 1000, func(k kvstore.Key, _ kvstore.Meta) bool {
+			require.Positive(t, bytes.Compare(physKey(k, suffixMeta), cursor))
+			n++
+			return true
+		})
+		require.NoError(t, err)
+		require.Positive(t, n)
+	})
+
+	t.Run("bad arguments", func(t *testing.T) {
+		fn := func(kvstore.Key, kvstore.Meta) bool { return true }
+		_, err := e.ScanMeta(nil, 0, fn)
+		require.Error(t, err)
+		_, err = e.ScanMeta([]byte("not a key"), 1, fn)
+		require.ErrorIs(t, err, errBadKey)
+		_, err = e.ScanMeta(physKey(keys[0], suffixValue), 1, fn)
+		require.ErrorIs(t, err, errBadKey)
+		_, err = e.ScanMeta(markerKey, 1, fn)
+		require.ErrorIs(t, err, errBadKey)
+	})
+}
+
+// TestMaxValueStaysInMemtable checks that with the default memtable size one
+// value of kvstore.MaxValueBytes is copied into the memtable.  Pebble gives a
+// larger batch its own place in the flush queue and starts a flush at once.
+func TestMaxValueStaysInMemtable(t *testing.T) {
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "big")
+	small := mustKey(t, 1, kvstore.KindValue, "ns", "small")
+	value := bytes.Repeat([]byte("0123456789abcdef"), kvstore.MaxValueBytes/16)
+	require.Len(t, value, kvstore.MaxValueBytes)
+
+	t.Run("default memtable", func(t *testing.T) {
+		e := memEngine(t, Options{})
+		require.NoError(t, e.Apply([]kvstore.Mutation{
+			put(small, 1, []byte("s")),
+			put(k, 1, value),
+		}, 1))
+		// Pebble takes the buffer of a batch that it does not copy into the
+		// memtable, and the batch is then empty.
+		require.Greater(t, e.batch.Len(), kvstore.MaxValueBytes, "the batch was not copied into the memtable")
+		m := e.db.Metrics()
+		require.Zero(t, m.Flush.Count)
+		require.Zero(t, m.Flush.NumInProgress)
+
+		checkBig := func(e *Engine) {
+			meta, ok, err := e.GetMeta(k)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.EqualValues(t, kvstore.MaxValueBytes, meta.ValueLen)
+			_, v, ok, err := e.Get(k)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.True(t, bytes.Equal(value, v.Bytes))
+			v.Release()
+		}
+		checkBig(e)
+		lsn, err := e.Flush()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, lsn)
+		checkBig(e)
+	})
+
+	t.Run("memtable of 16 MiB", func(t *testing.T) {
+		// this shows what the check above detects.  the same Apply with a
+		// memtable that is too small is not copied into the memtable.
+		e := memEngine(t, Options{
+			MemTableBytes: 16 << 20,
+		})
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, value)}, 1))
+		require.Less(t, e.batch.Len(), 1<<10)
+		_, v, ok, err := e.Get(k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, bytes.Equal(value, v.Bytes))
+		v.Release()
+	})
+}
+
+// TestValueSeparation checks which values go to blob files.
+func TestValueSeparation(t *testing.T) {
+	blobFiles := func(t *testing.T, disable bool, size int) int {
+		fs := vfs.NewMem()
+		e := memEngine(t, Options{
+			FS:                     fs,
+			DisableValueSeparation: disable,
+		})
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+		tiny := mustKey(t, 1, kvstore.KindValue, "ns", "tiny")
+		value := bytes.Repeat([]byte("v"), size)
+		require.NoError(t, e.Apply([]kvstore.Mutation{
+			put(k, 1, value),
+			put(tiny, 1, []byte("t")),
+		}, 1))
+		_, err := e.Flush()
+		require.NoError(t, err)
+
+		_, v, ok, err := e.Get(k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, bytes.Equal(value, v.Bytes))
+		v.Release()
+		require.Len(t, scanAll(t, e, 1), 2)
+
+		names, err := fs.List("shard")
+		require.NoError(t, err)
+		blobs := 0
+		for _, name := range names {
+			if strings.HasSuffix(name, ".blob") {
+				blobs++
+			}
+		}
+		return blobs
+	}
+
+	require.Equal(t, 1, blobFiles(t, false, valueSeparationMinBytes),
+		"a value of the minimum size must go to a blob file")
+	require.Zero(t, blobFiles(t, false, valueSeparationMinBytes-1),
+		"a value under the minimum size must stay in the sstable")
+	require.Zero(t, blobFiles(t, true, 4*valueSeparationMinBytes),
+		"value separation is disabled and a blob file was written")
+}
+
+// TestReadsDuringApply runs Get, GetMeta, ScanMeta and Flush while Apply
+// overwrites the same keys.  each value is made from the version in its meta
+// record, so a Get that returns the meta of one Apply with the value of
+// another one fails.
+func TestReadsDuringApply(t *testing.T) {
+	e := memEngine(t, Options{
+		MemTableBytes: 256 << 10,
+	})
+	keys := testKeys()[:16]
+	const rounds = 1500
+
+	valueFor := func(version uint64) []byte {
+		return bytes.Repeat([]byte{byte(version)}, 1+int(version%700))
+	}
+	require.NoError(t, e.Apply([]kvstore.Mutation{}, 1))
+
+	var applied atomic.Uint64
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	fail := make(chan string, 64)
+	report := func(msg string) {
+		select {
+		case fail <- msg:
+		default:
+		}
+	}
+
+	for r := 0; r < 6; r++ {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			for i := 0; !stop.Load(); i++ {
+				k := keys[(i+r)%len(keys)]
+				before := applied.Load()
+				m, v, ok, err := e.Get(k)
+				if err != nil {
+					report("Get: " + err.Error())
+					return
+				}
+				if ok {
+					if !bytes.Equal(v.Bytes, valueFor(m.Version)) || int(m.ValueLen) != len(v.Bytes) {
+						report("Get returned the meta of one Apply and the value of another")
+					}
+					if m.Version < before/uint64(len(keys)) {
+						report("Get returned a version older than a completed Apply")
+					}
+					v.Release()
+				}
+				if _, _, err := e.GetMeta(k); err != nil {
+					report("GetMeta: " + err.Error())
+					return
+				}
+				if i%50 == 0 {
+					_, err := e.ScanMeta(nil, 8, func(kvstore.Key, kvstore.Meta) bool { return true })
+					if err != nil {
+						report("ScanMeta: " + err.Error())
+						return
+					}
+				}
+			}
+		}(r)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		last := uint64(0)
+		for !stop.Load() {
+			lsn, err := e.Flush()
+			if err != nil {
+				report("Flush: " + err.Error())
+				return
+			}
+			if lsn < last || lsn > e.AppliedLSN() {
+				report("Flush returned an LSN out of range")
+			}
+			last = lsn
+		}
+	}()
+
+	// each round writes every key with the round number as its version.
+	lsn := uint64(1)
+	for round := uint64(1); round <= rounds; round++ {
+		muts := make([]kvstore.Mutation, 0, len(keys))
+		for _, k := range keys {
+			muts = append(muts, put(k, round, valueFor(round)))
+		}
+		lsn++
+		require.NoError(t, e.Apply(muts, lsn))
+		applied.Store(round * uint64(len(keys)))
+	}
+	stop.Store(true)
+	wg.Wait()
+	close(fail)
+	for msg := range fail {
+		t.Error(msg)
+	}
+
+	for _, k := range keys {
+		m, ok, err := e.GetMeta(k)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.EqualValues(t, rounds, m.Version)
+	}
+}
+
+// readCountFS counts the bytes that Pebble reads from files.
+type readCountFS struct {
+	vfs.FS
+	bytes atomic.Int64
+}
+
+func (f *readCountFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, error) {
+	file, err := f.FS.Open(name, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &readCountFile{
+		File: file,
+		fs:   f,
+	}, nil
+}
+
+type readCountFile struct {
+	vfs.File
+	fs *readCountFS
+}
+
+func (f *readCountFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	f.fs.bytes.Add(int64(n))
+	return n, err
+}
+
+func (f *readCountFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	f.fs.bytes.Add(int64(n))
+	return n, err
+}
+
+// TestScanMetaReadsNoBlobValues checks that a scan with an empty block cache
+// does not read the values that are in blob files.  with value separation
+// disabled the values are in the same sstable blocks as the meta records,
+// and the scan reads them from the file.
+func TestScanMetaReadsNoBlobValues(t *testing.T) {
+	const keys, size = 32, 1 << 20
+	scanBytes := func(t *testing.T, disable bool) int64 {
+		fs := &readCountFS{
+			FS: vfs.NewMem(),
+		}
+		opts := Options{
+			Dir:                    "shard",
+			FS:                     fs,
+			Cache:                  testCache(t),
+			DisableValueSeparation: disable,
+		}
+		e := mustOpen(t, opts)
+		for i := 0; i < keys; i++ {
+			k := mustKey(t, 1, kvstore.KindValue, "ns", fmt.Sprintf("key-%d", i))
+			value := fillBytes(rand.New(rand.NewPCG(uint64(i), 1)), size)
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, value)}, uint64(i+1)))
+		}
+		_, err := e.Flush()
+		require.NoError(t, err)
+		require.NoError(t, e.Close())
+
+		// a new cache, so every block the scan needs comes from a file.
+		opts.Cache = testCache(t)
+		e = mustOpen(t, opts)
+		defer func() {
+			require.NoError(t, e.Close())
+		}()
+		before := fs.bytes.Load()
+		require.Len(t, scanAll(t, e, 7), keys)
+		return fs.bytes.Load() - before
+	}
+
+	on := scanBytes(t, false)
+	off := scanBytes(t, true)
+	t.Logf("a scan of %d keys with %d MiB of values read %d bytes with blob files and %d bytes without",
+		keys, keys*size>>20, on, off)
+	require.Less(t, on, int64(256<<10))
+	require.Greater(t, off, int64(keys*size))
+}

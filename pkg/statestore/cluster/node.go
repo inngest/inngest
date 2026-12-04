@@ -41,6 +41,9 @@ type NodeConfig struct {
 	BootID string
 	Voter  bool
 	RF     int
+	// ShardKinds is the set of shard kinds that this node registers as
+	// accepted.  the zero value accepts every kind.
+	ShardKinds ShardKindSet
 
 	DataDir        string
 	WALDir         string
@@ -496,6 +499,7 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 			if existing.Addr == n.cfg.Addr &&
 				existing.BootID == n.cfg.BootID &&
 				existing.AZ == n.cfg.AZ &&
+				existing.ShardKinds == n.cfg.ShardKinds &&
 				(!n.cfg.Voter || existing.Voter) {
 				n.registered.Store(true)
 				return true
@@ -505,11 +509,12 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	cmd := Command{
 		Type: CmdRegisterNode,
 		Node: NodeRow{
-			ID:     n.cfg.NodeID,
-			Addr:   n.cfg.Addr,
-			AZ:     n.cfg.AZ,
-			BootID: n.cfg.BootID,
-			Voter:  n.cfg.Voter,
+			ID:         n.cfg.NodeID,
+			Addr:       n.cfg.Addr,
+			AZ:         n.cfg.AZ,
+			BootID:     n.cfg.BootID,
+			Voter:      n.cfg.Voter,
+			ShardKinds: n.cfg.ShardKinds,
 		},
 	}
 	if _, err := n.proposeForward(ctx, cmd); err != nil {

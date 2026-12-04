@@ -1,0 +1,73 @@
+package cluster
+
+import "context"
+
+// SnapshotFileFamily selects the chunk message pair that moves a snapshot
+// file.  a store with one set of files uses SnapshotFamilyBlock for all of
+// them.
+type SnapshotFileFamily uint8
+
+const (
+	// SnapshotFamilyBlock files are listed in CatchupStartRespMsg.ColdBlocks
+	// and move with MsgCatchupBlockChunkReq.
+	SnapshotFamilyBlock SnapshotFileFamily = iota
+	// SnapshotFamilyAux files are listed in CatchupStartRespMsg.AuxSegments
+	// and move with MsgCatchupAuxChunkReq.
+	SnapshotFamilyAux
+)
+
+// SnapshotFile is one file of a pinned snapshot.  Name is unique in its
+// family.
+type SnapshotFile struct {
+	Family SnapshotFileFamily
+	Name   string
+	Size   int64
+}
+
+// FileSnapshotStore is a shard store whose full snapshot is a set of files.
+// a Replica moves those files from the primary to a follower in chunks
+// during a full catchup.
+type FileSnapshotStore interface {
+	// SnapshotEngineTag names the file format of the snapshot.  a follower
+	// refuses a snapshot whose tag is different from its own, because it
+	// cannot open those files.
+	SnapshotEngineTag() string
+
+	// NeedsCatchup is true when the local files are not a complete snapshot.
+	// it stays true after a process restart until ResetFromSnapshot succeeds.
+	NeedsCatchup() bool
+
+	// FlushForSnapshot writes every record up to snapLSN into the files.  the
+	// replica calls it on the primary after snapLSN is committed.
+	FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error
+
+	// PinSnapshot returns the files that contain the state at snapLSN.  the
+	// store keeps each file unchanged on disk until unpin is called.  the
+	// replica calls unpin one time.
+	PinSnapshot(snapLSN uint64) (files []SnapshotFile, unpin func(), err error)
+
+	// ReadSnapshotChunk reads from a pinned file on the primary.
+	ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
+
+	// WipeForInstall deletes the local files on the follower.  from this
+	// call NeedsCatchup is true.
+	WipeForInstall() error
+
+	// WriteSnapshotChunk writes a part of one file on the follower.  the
+	// replica writes different files from different goroutines at the same
+	// time.
+	WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error
+
+	// FinalizeSnapshotFile makes one fully written file durable.  a file of
+	// size 0 gets this call and no WriteSnapshotChunk call.
+	FinalizeSnapshotFile(family SnapshotFileFamily, name string) error
+
+	// ResetFromSnapshot loads the installed files and moves the shard's WAL
+	// state to term, snapLSN and prefixHash.
+	ResetFromSnapshot(term, snapLSN, prefixHash uint64) error
+
+	// AbortSnapshotInstall ends an install that did not reach a successful
+	// ResetFromSnapshot.  the replica calls it only after WipeForInstall
+	// returned nil.
+	AbortSnapshotInstall()
+}

@@ -34,6 +34,45 @@ func (k ShardKind) String() string {
 	}
 }
 
+// ParseShardKind returns the ShardKind that String prints as name.
+func ParseShardKind(name string) (ShardKind, error) {
+	switch name {
+	case "run":
+		return ShardKindRun, nil
+	case "idem":
+		return ShardKindIdem, nil
+	default:
+		return 0, fmt.Errorf("cluster: unknown shard kind %q", name)
+	}
+}
+
+// ShardKindSet is the set of shard kinds that a node accepts replicas of.
+// the zero value accepts every kind.
+type ShardKindSet uint32
+
+// knownShardKinds contains every kind that the table can place.
+const knownShardKinds = ShardKindSet(1<<ShardKindRun | 1<<ShardKindIdem)
+
+// NewShardKindSet returns the set that accepts only the given kinds.
+func NewShardKindSet(kinds ...ShardKind) ShardKindSet {
+	var s ShardKindSet
+	for _, k := range kinds {
+		s |= 1 << k
+	}
+	return s
+}
+
+// Accepts reports whether a node with this set takes replicas of kind.
+func (s ShardKindSet) Accepts(kind ShardKind) bool {
+	return s == 0 || s&(1<<kind) != 0
+}
+
+// Valid reports whether each kind in the set is one that the table can
+// place.  the table refuses a node row with a set that is not valid.
+func (s ShardKindSet) Valid() bool {
+	return s&^knownShardKinds == 0
+}
+
 const (
 	// DefaultRF is the default replication factor when CmdInit omits RF.
 	DefaultRF = 2
@@ -61,6 +100,10 @@ type NodeRow struct {
 	Removed        bool     `json:"removed,omitempty"`
 	Drain          bool     `json:"drain,omitempty"`
 	Weight         uint32   `json:"weight,omitempty"`
+	// ShardKinds limits the shards that placement puts on this node.  the
+	// node sends it in each CmdRegisterNode, and the zero value accepts
+	// every kind.
+	ShardKinds ShardKindSet `json:"shard_kinds,omitempty"`
 }
 
 // ShardRow records the authoritative ownership and replication membership of
@@ -125,7 +168,11 @@ type Table struct {
 	Shards         map[uint32]ShardRow `json:"shards"`
 	RunShardIDs    []uint32            `json:"run_shard_ids"`
 	IdemShardIDs   []uint32            `json:"idem_shard_ids"`
-	Epochs         []PlacementEpoch    `json:"epochs"`
+	// IdemSlots maps each slot to the idem shard that owns its keys.  it is
+	// filled by CmdInit and no command changes it, so a key never moves to
+	// a different shard.
+	IdemSlots SlotTable        `json:"idem_slots"`
+	Epochs    []PlacementEpoch `json:"epochs"`
 }
 
 // LeaseTTL returns the cluster-authoritative monotonic lease duration, falling
@@ -303,6 +350,7 @@ func (t *Table) Clone() *Table {
 		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
 		RunShardIDs:    slices.Clone(t.RunShardIDs),
 		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
+		IdemSlots:      t.IdemSlots.Clone(),
 		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
@@ -424,15 +472,13 @@ func (t *Table) RouteRun(runID ulid.ULID) (ShardRow, PlacementEpoch, bool) {
 // RouteIdem resolves an (accountID, idemKey) pair deterministically to its
 // idempotency shard with zero heap allocations.
 func (t *Table) RouteIdem(accountID, idemKey string) (ShardRow, bool) {
-	if t == nil || len(t.IdemShardIDs) == 0 {
+	if t == nil {
 		return ShardRow{}, false
 	}
-	var d xxhash.Digest
-	_, _ = d.WriteString(accountID)
-	_, _ = d.WriteString("\x00")
-	_, _ = d.WriteString(idemKey)
-	h := d.Sum64()
-	shardID := t.IdemShardIDs[h%uint64(len(t.IdemShardIDs))]
+	shardID, ok := t.IdemSlots.Route(IdemSlot(accountID, idemKey))
+	if !ok {
+		return ShardRow{}, false
+	}
 	row, ok := t.Shards[shardID]
 	return row, ok
 }
@@ -650,6 +696,9 @@ func (t *Table) applyInit(cmd Command) error {
 				return fmt.Errorf("%w: duplicate node %q in init", ErrInvalidCommand, n.ID)
 			}
 			seen[n.ID] = true
+			if !n.ShardKinds.Valid() {
+				return fmt.Errorf("%w: node %q has unknown shard kinds in set %#x", ErrInvalidCommand, n.ID, uint32(n.ShardKinds))
+			}
 			if n.Weight == 0 {
 				n.Weight = DefaultNodeWeight
 			}
@@ -661,6 +710,14 @@ func (t *Table) applyInit(cmd Command) error {
 	eligible := t.eligibleNodes()
 	if len(eligible) < rf {
 		return fmt.Errorf("%w: need at least %d eligible nodes for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(eligible))
+	}
+	runNodes := nodesAccepting(eligible, ShardKindRun)
+	if len(runNodes) < rf {
+		return fmt.Errorf("%w: need at least %d eligible nodes that accept run shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(runNodes))
+	}
+	idemNodes := nodesAccepting(eligible, ShardKindIdem)
+	if cmd.NumIdemShards > 0 && len(idemNodes) < rf {
+		return fmt.Errorf("%w: need at least %d eligible nodes that accept idem shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(idemNodes))
 	}
 
 	t.RF = rf
@@ -680,7 +737,7 @@ func (t *Table) applyInit(cmd Command) error {
 
 	epochShards := make([]WeightedShard, 0, cmd.NumRunShards)
 	for range cmd.NumRunShards {
-		replicas := placeReplicas(eligible, rf, primaryCounts, replicaCounts, azCounts)
+		replicas := placeReplicas(runNodes, rf, primaryCounts, replicaCounts, azCounts)
 		id := t.nextShardID()
 		t.Shards[id] = ShardRow{
 			ShardID:          id,
@@ -705,7 +762,7 @@ func (t *Table) applyInit(cmd Command) error {
 	idemReplicaCounts := map[string]int{}
 	idemAZCounts := map[string]int{}
 	for range cmd.NumIdemShards {
-		replicas := placeReplicas(eligible, rf, idemPrimaryCounts, idemReplicaCounts, idemAZCounts)
+		replicas := placeReplicas(idemNodes, rf, idemPrimaryCounts, idemReplicaCounts, idemAZCounts)
 		id := t.nextShardID()
 		t.Shards[id] = ShardRow{
 			ShardID:          id,
@@ -721,6 +778,7 @@ func (t *Table) applyInit(cmd Command) error {
 		}
 		t.IdemShardIDs = append(t.IdemShardIDs, id)
 	}
+	t.IdemSlots = NewEvenSlotTable(t.IdemShardIDs)
 
 	t.Epochs = []PlacementEpoch{
 		{
@@ -751,6 +809,18 @@ func (t *Table) eligibleNodes() []NodeRow {
 		}
 		return 0
 	})
+	return out
+}
+
+// nodesAccepting returns the nodes that accept replicas of kind, in the order
+// of nodes.
+func nodesAccepting(nodes []NodeRow, kind ShardKind) []NodeRow {
+	out := make([]NodeRow, 0, len(nodes))
+	for _, n := range nodes {
+		if n.ShardKinds.Accepts(kind) {
+			out = append(out, n)
+		}
+	}
 	return out
 }
 
@@ -840,6 +910,9 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 	if cmd.Node.BootID == "" {
 		return fmt.Errorf("%w: boot ID is required", ErrInvalidCommand)
 	}
+	if !cmd.Node.ShardKinds.Valid() {
+		return fmt.Errorf("%w: node %q has unknown shard kinds in set %#x", ErrInvalidCommand, cmd.Node.ID, uint32(cmd.Node.ShardKinds))
+	}
 	old, exists := t.Nodes[cmd.Node.ID]
 	if exists && old.Removed && !cmd.Force {
 		return fmt.Errorf("%w: removed node %q cannot re-register without Force", ErrInvalidCommand, cmd.Node.ID)
@@ -904,6 +977,10 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		Drain:          old.Drain,
 		Removed:        false,
 		Weight:         weight,
+		// the set comes from the flags of the process that registers, so a
+		// restart without the flag makes the node accept every kind again.
+		// the replicas that are on the node at that time stay there.
+		ShardKinds: cmd.Node.ShardKinds,
 	}
 
 	if rebooted {
@@ -1011,6 +1088,9 @@ func (t *Table) applyAddShards(cmd Command) error {
 			if n.Removed || n.Degraded || n.Drain {
 				return fmt.Errorf("%w: node %q is not eligible for new shards", ErrInvalidCommand, id)
 			}
+			if !n.ShardKinds.Accepts(kind) {
+				return fmt.Errorf("%w: node %q does not accept %s shards", ErrInvalidCommand, id, kind)
+			}
 			eligible = append(eligible, n)
 		}
 		slices.SortFunc(eligible, func(a, b NodeRow) int {
@@ -1023,11 +1103,11 @@ func (t *Table) applyAddShards(cmd Command) error {
 			return 0
 		})
 	} else {
-		eligible = t.eligibleNodes()
+		eligible = nodesAccepting(t.eligibleNodes(), kind)
 	}
 
 	if len(eligible) < rf {
-		return fmt.Errorf("%w: need at least %d eligible nodes for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(eligible))
+		return fmt.Errorf("%w: need at least %d eligible nodes that accept %s shards for RF=%d, have %d", ErrInvalidCommand, rf, kind, rf, len(eligible))
 	}
 
 	primaryCounts := map[string]int{}
@@ -1066,6 +1146,8 @@ func (t *Table) applyAddShards(cmd Command) error {
 		if kind == ShardKindRun {
 			t.RunShardIDs = append(t.RunShardIDs, id)
 		} else {
+			// a new idem shard gets no slots, so IdemSlots stays as it is and
+			// no key routes to a different shard.
 			t.IdemShardIDs = append(t.IdemShardIDs, id)
 		}
 	}
@@ -1131,6 +1213,9 @@ func (t *Table) ValidateInvariants() error {
 		if !ok || s.Kind != ShardKindIdem {
 			return fmt.Errorf("idem shard ID %d missing or wrong kind", id)
 		}
+	}
+	if err := t.IdemSlots.validate(ShardKindIdem, seenIdem); err != nil {
+		return err
 	}
 	if len(seenRun)+len(seenIdem) != len(t.Shards) {
 		return fmt.Errorf("shard index mismatch: run=%d idem=%d total=%d", len(seenRun), len(seenIdem), len(t.Shards))
@@ -1602,6 +1687,9 @@ func (t *Table) applyAddReplica(cmd Command) error {
 	}
 	if node.Removed || node.Degraded || node.Drain {
 		return fmt.Errorf("%w: node %q is removed, degraded, or draining", ErrInvalidCommand, cmd.NodeID)
+	}
+	if !node.ShardKinds.Accepts(shard.Kind) {
+		return fmt.Errorf("%w: node %q does not accept %s shards", ErrInvalidCommand, cmd.NodeID, shard.Kind)
 	}
 	if slices.Contains(shard.Replicas, cmd.NodeID) {
 		return fmt.Errorf("%w: node %q is already a replica of shard %d", ErrAlreadyExists, cmd.NodeID, cmd.ShardID)

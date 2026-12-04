@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -39,7 +38,7 @@ type primaryCatchupSession struct {
 	unsubscribe    func()
 
 	mu               sync.Mutex
-	snap             *engine.CatchupSnapshot
+	unpin            func()
 	allowedBlocks    map[string]int64
 	allowedAux       map[string]int64
 	servedFiles      map[string]bool
@@ -91,8 +90,8 @@ func (s *primaryCatchupSession) closeAndUnpin(abort bool, cause error) {
 	}
 	alreadyClosed := s.closed
 	s.closed = true
-	snap := s.snap
-	s.snap = nil
+	unpin := s.unpin
+	s.unpin = nil
 	watchdog := s.watchdog
 	s.watchdog = nil
 	s.mu.Unlock()
@@ -107,8 +106,8 @@ func (s *primaryCatchupSession) closeAndUnpin(abort bool, cause error) {
 	if !alreadyClosed && s.streamDone != nil {
 		<-s.streamDone
 	}
-	if snap != nil {
-		snap.Unpin()
+	if unpin != nil {
+		unpin()
 	}
 }
 
@@ -307,7 +306,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 	}
 
-	if r.eng != nil {
+	if r.snap != nil {
 		// Wait for all mutations and deletes up to snapLSN to commit before
 		// flushing dirty hot runs and pinning immutable cold blocks and aux
 		// spill segments. Cancel if either the RPC context or the catchup
@@ -319,7 +318,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		if flushErr == nil {
 			flushCtx, cancelFlush := context.WithCancel(ctx)
 			stopLink := context.AfterFunc(sess.ctx, cancelFlush)
-			flushErr = r.eng.FlushDirtyForSnapshot(flushCtx, snapLSN, r.cfg.CatchupFlushBytesPerSec)
+			flushErr = r.snap.FlushForSnapshot(flushCtx, snapLSN, r.cfg.CatchupFlushBytesPerSec)
 			stopLink()
 			cancelFlush()
 		}
@@ -333,7 +332,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			}
 		}
 		sess.touch(r.cfg.Clock.MonoNow())
-		snap, err := r.eng.PinCatchupSnapshotUpTo(snapLSN)
+		files, unpin, err := r.snap.PinSnapshot(snapLSN)
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
 			return CatchupStartRespMsg{
@@ -344,32 +343,41 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			}
 		}
 
-		allowedBlocks := make(map[string]int64, len(snap.ColdBlocks))
-		blocks := make([]CatchupBlockInfo, len(snap.ColdBlocks))
-		for i, b := range snap.ColdBlocks {
-			allowedBlocks[b.Filename] = b.Size
-			blocks[i] = CatchupBlockInfo{
-				BlockID:    b.BlockID,
-				Filename:   b.Filename,
-				Size:       b.Size,
-				IsJumbo:    b.IsJumbo,
-				BlockEpoch: b.BlockEpoch,
-			}
-		}
-		allowedAux := make(map[string]int64, len(snap.AuxSegments))
-		auxSegs := make([]CatchupAuxInfo, len(snap.AuxSegments))
-		for i, a := range snap.AuxSegments {
-			allowedAux[a.Filename] = a.Size
-			auxSegs[i] = CatchupAuxInfo{
-				Filename: a.Filename,
-				Size:     a.Size,
-				Kind:     a.Kind,
-				SegID:    a.SegID,
+		allowedBlocks := make(map[string]int64, len(files))
+		allowedAux := make(map[string]int64)
+		var blocks []CatchupBlockInfo
+		var auxSegs []CatchupAuxInfo
+		for _, f := range files {
+			switch f.Family {
+			case SnapshotFamilyBlock:
+				allowedBlocks[f.Name] = f.Size
+				blocks = append(blocks, CatchupBlockInfo{
+					Filename: f.Name,
+					Size:     f.Size,
+				})
+			case SnapshotFamilyAux:
+				allowedAux[f.Name] = f.Size
+				auxSegs = append(auxSegs, CatchupAuxInfo{
+					Filename: f.Name,
+					Size:     f.Size,
+				})
+			default:
+				// no chunk message moves this file.  an OK response here
+				// gives the follower a snapshot with a file missing.
+				unpin()
+				err := fmt.Errorf("cluster: snapshot file %q has unknown family %d", f.Name, f.Family)
+				r.abortCatchupSession(sessionID, err)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    err.Error(),
+				}
 			}
 		}
 
 		if r.Mode() != ModePrimary {
-			snap.Unpin()
+			unpin()
 			r.abortCatchupSession(sessionID, ErrNotPrimary)
 			return CatchupStartRespMsg{
 				ShardID:   r.shardID,
@@ -383,7 +391,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		if sess.aborted || sess.closed {
 			abortErr := sess.abortErr
 			sess.mu.Unlock()
-			snap.Unpin()
+			unpin()
 			if abortErr == nil {
 				abortErr = ErrCatchupAborted
 			}
@@ -394,7 +402,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				ErrMsg:    abortErr.Error(),
 			}
 		}
-		sess.snap = snap
+		sess.unpin = unpin
 		sess.allowedBlocks = allowedBlocks
 		sess.allowedAux = allowedAux
 		sess.servedFiles = make(map[string]bool, len(allowedBlocks)+len(allowedAux))
@@ -404,6 +412,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 		sess.mu.Unlock()
 
+		resp.EngineTag = r.snap.SnapshotEngineTag()
 		resp.ColdBlocks = blocks
 		resp.AuxSegments = auxSegs
 	} else if r.idem != nil {
@@ -456,6 +465,14 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 		resp.IdemSnapshot = idemData
 		sess.markAllFilesServed(r.cfg.Clock.MonoNow())
+	} else {
+		r.abortCatchupSession(sessionID, ErrSnapshotUnsupported)
+		return CatchupStartRespMsg{
+			ShardID:   r.shardID,
+			SessionID: sessionID,
+			OK:        false,
+			ErrMsg:    ErrSnapshotUnsupported.Error(),
+		}
 	}
 
 	r.armCatchupWatchdog(sess)
@@ -816,16 +833,16 @@ func (r *Replica) ActiveCatchupSessions() int {
 // HandleCatchupBlockChunk serves a raw byte range from a pinned cold block
 // file during catchup.
 func (r *Replica) HandleCatchupBlockChunk(req CatchupChunkReqMsg) CatchupChunkRespMsg {
-	return r.handleCatchupChunk(req, false)
+	return r.handleCatchupChunk(req, SnapshotFamilyBlock)
 }
 
 // HandleCatchupAuxChunk serves a raw byte range from a pinned aux spill segment
 // during catchup.
 func (r *Replica) HandleCatchupAuxChunk(req CatchupChunkReqMsg) CatchupChunkRespMsg {
-	return r.handleCatchupChunk(req, true)
+	return r.handleCatchupChunk(req, SnapshotFamilyAux)
 }
 
-func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, isAux bool) CatchupChunkRespMsg {
+func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFileFamily) CatchupChunkRespMsg {
 	if req.ShardID != r.shardID {
 		return CatchupChunkRespMsg{
 			ShardID:   r.shardID,
@@ -862,7 +879,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, isAux bool) Catchup
 	sess.mu.Lock()
 	var fileSize int64
 	var allowed bool
-	if isAux {
+	if family == SnapshotFamilyAux {
 		fileSize, allowed = sess.allowedAux[req.Filename]
 	} else {
 		fileSize, allowed = sess.allowedBlocks[req.Filename]
@@ -900,15 +917,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, isAux bool) Catchup
 	}
 
 	buf := make([]byte, length)
-	var (
-		n   int
-		err error
-	)
-	if isAux {
-		n, err = r.eng.ReadAuxSegmentChunk(req.Filename, req.Offset, buf)
-	} else {
-		n, err = r.eng.ReadColdBlockChunk(req.Filename, req.Offset, buf)
-	}
+	n, err := r.snap.ReadSnapshotChunk(family, req.Filename, req.Offset, buf)
 	eof := errors.Is(err, io.EOF)
 	if err != nil && !eof {
 		return CatchupChunkRespMsg{
@@ -923,7 +932,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, isAux bool) Catchup
 	}
 	if eof {
 		fileKey := "b:" + req.Filename
-		if isAux {
+		if family == SnapshotFamilyAux {
 			fileKey = "a:" + req.Filename
 		}
 		sess.mu.Lock()
@@ -1269,8 +1278,8 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	walClosed := false
 
 	defer func() {
-		if installStarted && !installDone && r.eng != nil {
-			r.eng.AbortSnapshotInstall()
+		if installStarted && !installDone {
+			r.snap.AbortSnapshotInstall()
 		}
 
 		r.catchupRecvMu.Lock()
@@ -1398,10 +1407,15 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				return fmt.Errorf("cluster: apply catchup delta records: %w", err)
 			}
 		}
-	} else if r.eng != nil {
+	} else if r.snap != nil {
+		// the check is before the wipe, so a refused snapshot leaves the
+		// local files as they were.
+		if tag := r.snap.SnapshotEngineTag(); startResp.EngineTag != tag {
+			return fmt.Errorf("%w: primary sent %q, local store is %q", ErrSnapshotEngineMismatch, startResp.EngineTag, tag)
+		}
 		r.follower.SetNeedsCatchup(true)
 		_, _, _, _ = r.store.Fence()
-		if err := r.eng.WipeColdAndAuxForInstall(); err != nil {
+		if err := r.snap.WipeForInstall(); err != nil {
 			return fmt.Errorf("cluster: wipe cold/aux for install: %w", err)
 		}
 		installStarted = true
@@ -1411,7 +1425,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		if err := catchupCtx.Err(); err != nil {
 			return err
 		}
-		if err := r.eng.ResetFromColdSnapshot(startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
+		if err := r.snap.ResetFromSnapshot(startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
 			return fmt.Errorf("cluster: reset from cold snapshot: %w", err)
 		}
 		installDone = true
@@ -1421,6 +1435,8 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		if err := r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
 			return fmt.Errorf("cluster: restore idem snapshot: %w", err)
 		}
+	} else {
+		return ErrSnapshotUnsupported
 	}
 
 	if err := catchupCtx.Err(); err != nil {
@@ -1571,7 +1587,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 type catchupFileTask struct {
 	filename string
 	size     int64
-	isAux    bool
+	family   SnapshotFileFamily
 }
 
 func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, resp CatchupStartRespMsg) error {
@@ -1580,14 +1596,14 @@ func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, res
 		tasks = append(tasks, catchupFileTask{
 			filename: b.Filename,
 			size:     b.Size,
-			isAux:    false,
+			family:   SnapshotFamilyBlock,
 		})
 	}
 	for _, a := range resp.AuxSegments {
 		tasks = append(tasks, catchupFileTask{
 			filename: a.Filename,
 			size:     a.Size,
-			isAux:    true,
+			family:   SnapshotFamilyAux,
 		})
 	}
 	if len(tasks) == 0 {
@@ -1658,7 +1674,7 @@ func (r *Replica) copyOneSnapshotFile(
 	var offset int64
 	reqMsgID := MsgCatchupBlockChunkReq
 	wantRespID := MsgCatchupBlockChunkResp
-	if task.isAux {
+	if task.family == SnapshotFamilyAux {
 		reqMsgID = MsgCatchupAuxChunkReq
 		wantRespID = MsgCatchupAuxChunkResp
 	}
@@ -1700,12 +1716,7 @@ func (r *Replica) copyOneSnapshotFile(
 					return err
 				}
 			}
-			if task.isAux {
-				err = r.eng.WriteAuxSegmentChunk(task.filename, offset, chunkResp.Data)
-			} else {
-				err = r.eng.WriteColdBlockChunk(task.filename, offset, chunkResp.Data)
-			}
-			if err != nil {
+			if err := r.snap.WriteSnapshotChunk(task.family, task.filename, offset, chunkResp.Data); err != nil {
 				return err
 			}
 			offset += int64(len(chunkResp.Data))
@@ -1718,10 +1729,7 @@ func (r *Replica) copyOneSnapshotFile(
 		}
 	}
 
-	if task.isAux {
-		return r.eng.FinalizeAuxSegment(task.filename)
-	}
-	return r.eng.FinalizeColdBlock(task.filename)
+	return r.snap.FinalizeSnapshotFile(task.family, task.filename)
 }
 
 func wipeFileStore(fs sys.FileStore) error {

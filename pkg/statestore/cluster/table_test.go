@@ -274,11 +274,14 @@ func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
 	})
 	require.Equal(t, 0.0, allocsIdem, "RouteIdem must be zero-allocation")
 
-	// Verify RouteIdem matches direct xxhash(accountID + "\x00" + idemKey).
+	// Verify RouteIdem matches the slot of xxhash(accountID + "\x00" + idemKey).
 	gotIdem, ok := tbl.RouteIdem("acct-123", "idem-key-456")
 	require.True(t, ok)
-	expectedIdx := xxhash.Sum64String("acct-123\x00idem-key-456") % uint64(len(tbl.IdemShardIDs))
-	require.Equal(t, tbl.IdemShardIDs[expectedIdx], gotIdem.ShardID)
+	expectedSlot := uint16(xxhash.Sum64String("acct-123\x00idem-key-456") & (cluster.SlotCount - 1))
+	require.Equal(t, expectedSlot, cluster.IdemSlot("acct-123", "idem-key-456"))
+	expectedShard, ok := tbl.IdemSlots.Route(expectedSlot)
+	require.True(t, ok)
+	require.Equal(t, expectedShard, gotIdem.ShardID)
 
 	// Verify CheckCreateClockSkew (+15s rejected, +5s accepted, +10s accepted).
 	require.ErrorIs(t,

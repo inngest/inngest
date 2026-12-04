@@ -103,6 +103,12 @@ var (
 	// ErrCatchupAborted is returned when an in-progress catchup session is
 	// explicitly aborted or cancelled.
 	ErrCatchupAborted = errors.New("cluster: catchup aborted")
+	// ErrSnapshotUnsupported is returned when a full catchup runs on a shard
+	// store that is not a FileSnapshotStore and not an IdemStore.
+	ErrSnapshotUnsupported = errors.New("cluster: shard store has no full snapshot")
+	// ErrSnapshotEngineMismatch is returned when the snapshot of the primary
+	// has a different engine tag from the local store.
+	ErrSnapshotEngineMismatch = errors.New("cluster: snapshot engine tag mismatch")
 	// ErrPeerUnavailable is returned when the transport cannot reach a peer.
 	ErrPeerUnavailable = errors.New("cluster: peer unavailable")
 	// ErrReplicaClosed is returned when a replica has been stopped or closed.
@@ -248,6 +254,8 @@ type CatchupStartReqMsg struct {
 // CatchupStartRespMsg returns the pinned snapshot manifest for a catchup
 // session, or a fast WAL delta when DeltaMode is true. For idempotency shards
 // needing a full snapshot, IdemSnapshot holds the serialized key table.
+// EngineTag is the SnapshotEngineTag of the primary's FileSnapshotStore.  it
+// is empty in a delta response and in an idempotency snapshot.
 type CatchupStartRespMsg struct {
 	ShardID      uint32
 	OK           bool
@@ -255,6 +263,7 @@ type CatchupStartRespMsg struct {
 	Term         uint64
 	SnapLSN      uint64
 	PrefixHash   uint64
+	EngineTag    string
 	ColdBlocks   []CatchupBlockInfo
 	AuxSegments  []CatchupAuxInfo
 	IdemSnapshot []byte

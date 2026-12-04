@@ -65,6 +65,9 @@ type Config struct {
 	NodeID string
 	// AZ is the availability zone advertised for this node.
 	AZ string
+	// ShardKinds is the set of shard kinds that this node accepts replicas
+	// of.  the zero value accepts every kind.
+	ShardKinds cluster.ShardKindSet
 	// BootID uniquely identifies this process incarnation. When empty,
 	// cluster.Node generates a monotonic boot identifier.
 	BootID string
@@ -203,6 +206,9 @@ func (c Config) Validate() error {
 	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
 	default:
 		return fmt.Errorf("clusterfx: metrics must be %q, %q, or %q, got %q", MetricsNone, MetricsPrometheus, MetricsOTLP, c.Metrics)
+	}
+	if !c.ShardKinds.Valid() {
+		return fmt.Errorf("clusterfx: ShardKinds %#x contains an unknown shard kind", uint32(c.ShardKinds))
 	}
 	if c.ShardCount < 0 {
 		return fmt.Errorf("clusterfx: ShardCount must be >= 0, got %d", c.ShardCount)
@@ -636,6 +642,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		NodeID:          cfg.NodeID,
 		Addr:            advertiseAddr,
 		AZ:              cfg.AZ,
+		ShardKinds:      cfg.ShardKinds,
 		BootID:          cfg.BootID,
 		Voter:           isVoter,
 		RF:              nodeRF,
@@ -754,7 +761,7 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 			if tbl != nil && len(tbl.Shards) > 0 {
 				return
 			}
-			if tbl != nil && countEligibleNodes(tbl) >= expect {
+			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodes(tbl, rf, s.cfg.IdemShardCount) {
 				cmd := cluster.Command{
 					Type:          cluster.CmdInit,
 					RF:            rf,
@@ -795,6 +802,25 @@ func countEligibleNodes(tbl *cluster.Table) int {
 		}
 	}
 	return count
+}
+
+// initHasNodes reports whether each shard kind that CmdInit creates has rf
+// eligible nodes that accept it.  the table refuses CmdInit when it does not,
+// and each refused CmdInit is one more entry in the Raft log.
+func initHasNodes(tbl *cluster.Table, rf, idemShards int) bool {
+	var run, idem int
+	for _, n := range tbl.LiveNodes() {
+		if n.Degraded || n.Drain {
+			continue
+		}
+		if n.ShardKinds.Accepts(cluster.ShardKindRun) {
+			run++
+		}
+		if n.ShardKinds.Accepts(cluster.ShardKindIdem) {
+			idem++
+		}
+	}
+	return run >= rf && (idemShards == 0 || idem >= rf)
 }
 
 func (s *Store) runLoop(ctx context.Context) error {
