@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -13,13 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/consts"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
 )
 
 func makeTieredBenchStores(b *testing.B) (walFS, coldFS *sys.OSFileStore) {
@@ -76,7 +74,6 @@ func benchmarkTieredCreateParallelWAL2ms(b *testing.B, walStripes int) {
 		WithWALDelay(2*time.Millisecond),
 		WithWALStripes(walStripes),
 		WithBackgroundMaintenance(50*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -86,7 +83,7 @@ func benchmarkTieredCreateParallelWAL2ms(b *testing.B, walStripes int) {
 	b.Cleanup(func() { _ = eng.Close() })
 
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/create","data":{"user":"u1","n":42}}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/create","data":{"user":"u1","n":42}}`)}
 	var workerSeq atomic.Uint64
 
 	b.ReportAllocs()
@@ -94,17 +91,10 @@ func benchmarkTieredCreateParallelWAL2ms(b *testing.B, walStripes int) {
 	b.RunParallel(func(pb *testing.PB) {
 		wid := workerSeq.Add(1)
 		rng := sim.NewRand(10_000 + wid)
-		baseID := statev2.ID{
-			FunctionID: rng.NewUUID(),
-			Tenant: statev2.Tenant{
-				AppID:     rng.NewUUID(),
-				EnvID:     rng.NewUUID(),
-				AccountID: rng.NewUUID(),
-			},
-		}
+		acct, fn := rng.NewUUID(), rng.NewUUID()
 
 		const ringSize = 64
-		var ring [ringSize]statev2.ID
+		var ring [ringSize]ulid.ULID
 		var used [ringSize]bool
 		idx := 0
 		ops := 0
@@ -115,23 +105,13 @@ func benchmarkTieredCreateParallelWAL2ms(b *testing.B, walStripes int) {
 			}
 			ops++
 			if used[idx] {
-				if err := eng.Delete(ctx, ring[idx]); err != nil {
+				if err := engDelete(ctx, eng, ring[idx]); err != nil {
 					b.Errorf("Delete: %v", err)
 					return
 				}
 			}
-			id := baseID
-			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  2,
-					}),
-				},
-				Events: evt,
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Errorf("Create: %v", err)
 				return
 			}
@@ -173,7 +153,6 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 		WithWALDelay(2*time.Millisecond),
 		WithWALStripes(walStripes),
 		WithBackgroundMaintenance(50*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -183,7 +162,7 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 	b.Cleanup(func() { _ = eng.Close() })
 
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/mix","v":1}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/mix","v":1}`)}
 	payload := bytes.Repeat([]byte("m"), 512)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	var workerSeq atomic.Uint64
@@ -193,14 +172,7 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 	b.RunParallel(func(pb *testing.PB) {
 		wid := workerSeq.Add(1)
 		rng := sim.NewRand(20_000 + wid)
-		baseID := statev2.ID{
-			FunctionID: rng.NewUUID(),
-			Tenant: statev2.Tenant{
-				AppID:     rng.NewUUID(),
-				EnvID:     rng.NewUUID(),
-				AccountID: rng.NewUUID(),
-			},
-		}
+		acct, fn := rng.NewUUID(), rng.NewUUID()
 
 		ops := 0
 		for pb.Next() {
@@ -208,34 +180,24 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 				clock.ms.Add(200_000)
 			}
 			ops++
-			id := baseID
-			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  2,
-					}),
-				},
-				Events: evt,
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Errorf("Create: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-				b.Errorf("SaveStep 1: %v", err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+				b.Errorf("AppendItem 1: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
-				b.Errorf("SaveStep 2: %v", err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s2", Data: payload}); err != nil {
+				b.Errorf("AppendItem 2: %v", err)
 				return
 			}
-			if _, err := eng.LoadMetadata(ctx, id); err != nil {
-				b.Errorf("LoadMetadata: %v", err)
+			if _, err := eng.LoadSections(ctx, id, statestore.SectionMeta|statestore.SectionOrder); err != nil {
+				b.Errorf("LoadSections: %v", err)
 				return
 			}
-			if err := eng.Delete(ctx, id); err != nil {
+			if err := engDelete(ctx, eng, id); err != nil {
 				b.Errorf("Delete: %v", err)
 				return
 			}
@@ -247,7 +209,7 @@ func benchmarkTieredMixedLifecycleParallelWAL2ms(b *testing.B, walStripes int) {
 
 type tieredBenchRunSlot struct {
 	mu    sync.Mutex
-	id    statev2.ID
+	id    ulid.ULID
 	steps int
 }
 
@@ -274,7 +236,6 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
 		WithWALStripes(walStripes),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -284,7 +245,7 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 	b.Cleanup(func() { _ = eng.Close() })
 
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/step"}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/step"}`)}
 	payload := bytes.Repeat([]byte("a"), 512)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
@@ -294,28 +255,11 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 	}
 
 	setupRng := sim.NewRand(30_000)
-	acct, env, app, fn := setupRng.NewUUID(), setupRng.NewUUID(), setupRng.NewUUID(), setupRng.NewUUID()
+	acct, fn := setupRng.NewUUID(), setupRng.NewUUID()
 	slots := make([]tieredBenchRunSlot, numLiveRuns)
 	for i := 0; i < numLiveRuns; i++ {
-		id := statev2.ID{
-			RunID:      setupRng.NewULID(uint64(clock.NowMS())),
-			FunctionID: fn,
-			Tenant: statev2.Tenant{
-				AppID:     app,
-				EnvID:     env,
-				AccountID: acct,
-			},
-		}
-		if _, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: id,
-				Config: *statev2.InitConfig(&statev2.Config{
-					FunctionVersion: 1,
-					RequestVersion:  2,
-				}),
-			},
-			Events: evt,
-		}); err != nil {
+		id := setupRng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 			b.Fatalf("setup Create %d: %v", i, err)
 		}
 		slots[i].id = id
@@ -341,23 +285,14 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 			slot := &slots[n&(numLiveRuns-1)]
 			slot.mu.Lock()
 			if slot.steps == stepsPerRun {
-				if err := eng.Delete(ctx, slot.id); err != nil {
+				if err := engDelete(ctx, eng, slot.id); err != nil {
 					slot.mu.Unlock()
 					b.Errorf("Delete rotate: %v", err)
 					return
 				}
 				clock.ms.Add(200_000)
-				slot.id.RunID = rng.NewULID(uint64(clock.NowMS()))
-				if _, err := testCreate(ctx, eng, statev2.CreateState{
-					Metadata: statev2.Metadata{
-						ID: slot.id,
-						Config: *statev2.InitConfig(&statev2.Config{
-							FunctionVersion: 1,
-							RequestVersion:  2,
-						}),
-					},
-					Events: evt,
-				}); err != nil {
+				slot.id = rng.NewULID(uint64(clock.NowMS()))
+				if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(slot.id, acct, fn, "", evt)); err != nil {
 					slot.mu.Unlock()
 					b.Errorf("Create rotate: %v", err)
 					return
@@ -366,10 +301,10 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 			}
 			stepID := stepIDs[slot.steps]
 			slot.steps++
-			_, err := eng.SaveStep(ctx, slot.id, stepID, payload, 0, "")
+			_, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: slot.id, ItemID: stepID, Data: payload})
 			slot.mu.Unlock()
 			if err != nil {
-				b.Errorf("SaveStep: %v", err)
+				b.Errorf("AppendItem: %v", err)
 				return
 			}
 		}
@@ -378,25 +313,25 @@ func benchmarkTieredSaveStepParallel(b *testing.B, walDelay time.Duration, walSt
 	reportOpsPerSec(b, b.N)
 }
 
-// BenchmarkTieredSaveStepParallelWAL2ms measures parallel SaveStep throughput
+// BenchmarkTieredSaveStepParallelWAL2ms measures parallel AppendItem throughput
 // across 1,024 live runs with WAL group-commit (T_wal = 2 ms).
 func BenchmarkTieredSaveStepParallelWAL2ms(b *testing.B) {
 	benchmarkTieredSaveStepParallel(b, 2*time.Millisecond, 1)
 }
 
-// BenchmarkTieredSaveStepParallelWAL2msStriped8 measures parallel SaveStep
+// BenchmarkTieredSaveStepParallelWAL2msStriped8 measures parallel AppendItem
 // throughput across 1,024 live runs with an 8-stripe WAL (T_wal = 2 ms).
 func BenchmarkTieredSaveStepParallelWAL2msStriped8(b *testing.B) {
 	benchmarkTieredSaveStepParallel(b, 2*time.Millisecond, 8)
 }
 
-// BenchmarkTieredSaveStepParallelWALSync measures parallel SaveStep throughput
+// BenchmarkTieredSaveStepParallelWALSync measures parallel AppendItem throughput
 // across 1,024 live runs with immediate Fdatasync per op (T_wal = 0).
 func BenchmarkTieredSaveStepParallelWALSync(b *testing.B) {
 	benchmarkTieredSaveStepParallel(b, 0, 1)
 }
 
-// BenchmarkTieredSaveStepParallelWALSyncStriped8 measures parallel SaveStep
+// BenchmarkTieredSaveStepParallelWALSyncStriped8 measures parallel AppendItem
 // throughput across 1,024 live runs with an 8-stripe WAL (T_wal = 0).
 func BenchmarkTieredSaveStepParallelWALSyncStriped8(b *testing.B) {
 	benchmarkTieredSaveStepParallel(b, 0, 8)
@@ -416,7 +351,6 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -427,19 +361,19 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 
 	ctx := context.Background()
 	rng := sim.NewRand(40_000)
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/flush"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/flush"}`)}
 	payload := bytes.Repeat([]byte("f"), 2048)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
 	const batch = 256
-	ids := make([]statev2.ID, batch)
+	ids := make([]ulid.ULID, batch)
 	populated := false
 
 	refill := func() {
 		if populated {
 			for _, id := range ids {
-				if err := eng.Delete(ctx, id); err != nil {
+				if err := engDelete(ctx, eng, id); err != nil {
 					b.Fatalf("refill Delete: %v", err)
 				}
 			}
@@ -447,31 +381,14 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 				b.Fatalf("refill FlushTombstones: %v", err)
 			}
 		}
-		clock.ms.Add(int64((consts.FunctionIdempotencyPeriod + time.Second) / time.Millisecond))
+		clock.ms.Add(int64((testDefaultKeyTTL + time.Second) / time.Millisecond))
 		for i := 0; i < batch; i++ {
-			id := statev2.ID{
-				RunID:      rng.NewULID(uint64(clock.NowMS())),
-				FunctionID: fn,
-				Tenant: statev2.Tenant{
-					AppID:     app,
-					EnvID:     env,
-					AccountID: acct,
-				},
-			}
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  2,
-					}),
-				},
-				Events: evt,
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-				b.Fatalf("refill SaveStep %d: %v", i, err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+				b.Fatalf("refill AppendItem %d: %v", i, err)
 			}
 			ids[i] = id
 		}
@@ -492,7 +409,7 @@ func BenchmarkTieredFlushRunToCold(b *testing.B) {
 			refill()
 			b.StartTimer()
 		}
-		if err := eng.FlushRun(ids[idx].RunID); err != nil {
+		if err := eng.FlushRun(ids[idx]); err != nil {
 			b.Fatalf("FlushRun: %v", err)
 		}
 	}
@@ -515,7 +432,6 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -526,19 +442,19 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 
 	ctx := context.Background()
 	rng := sim.NewRand(45_000)
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/flush-batch"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/flush-batch"}`)}
 	payload := bytes.Repeat([]byte("b"), 2048)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
 	const batch = 64
-	ids := make([]statev2.ID, batch)
+	ids := make([]ulid.ULID, batch)
 	populated := false
 
 	refill := func() {
 		if populated {
 			for _, id := range ids {
-				if err := eng.Delete(ctx, id); err != nil {
+				if err := engDelete(ctx, eng, id); err != nil {
 					b.Fatalf("refill Delete: %v", err)
 				}
 			}
@@ -546,31 +462,14 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 				b.Fatalf("refill FlushTombstones: %v", err)
 			}
 		}
-		clock.ms.Add(int64((consts.FunctionIdempotencyPeriod + time.Second) / time.Millisecond))
+		clock.ms.Add(int64((testDefaultKeyTTL + time.Second) / time.Millisecond))
 		for i := 0; i < batch; i++ {
-			id := statev2.ID{
-				RunID:      rng.NewULID(uint64(clock.NowMS())),
-				FunctionID: fn,
-				Tenant: statev2.Tenant{
-					AppID:     app,
-					EnvID:     env,
-					AccountID: acct,
-				},
-			}
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  2,
-					}),
-				},
-				Events: evt,
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-				b.Fatalf("refill SaveStep %d: %v", i, err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+				b.Fatalf("refill AppendItem %d: %v", i, err)
 			}
 			ids[i] = id
 		}
@@ -602,7 +501,7 @@ func BenchmarkTieredFlushAgedBatch64(b *testing.B) {
 	}
 }
 
-// BenchmarkTieredColdLoadMetadata measures LoadMetadata on 1,000 cold (TierCold)
+// BenchmarkTieredColdLoadMetadata measures LoadSections(Meta|Order) on 1,000 cold (TierCold)
 // runs (single 4 KiB Page 0 pread without full hydration).
 func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 	walFS, coldFS := makeTieredBenchStores(b)
@@ -616,7 +515,6 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -627,37 +525,20 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 
 	ctx := context.Background()
 	rng := sim.NewRand(50_000)
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/cold-md"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/cold-md"}`)}
 	payload := bytes.Repeat([]byte("c"), 512)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
 	const numRuns = 1000
-	ids := make([]statev2.ID, numRuns)
+	ids := make([]ulid.ULID, numRuns)
 	for i := 0; i < numRuns; i++ {
-		id := statev2.ID{
-			RunID:      rng.NewULID(uint64(clock.NowMS())),
-			FunctionID: fn,
-			Tenant: statev2.Tenant{
-				AppID:     app,
-				EnvID:     env,
-				AccountID: acct,
-			},
-		}
-		if _, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: id,
-				Config: *statev2.InitConfig(&statev2.Config{
-					FunctionVersion: 1,
-					RequestVersion:  2,
-				}),
-			},
-			Events: evt,
-		}); err != nil {
+		id := rng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 			b.Fatalf("Create %d: %v", i, err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-			b.Fatalf("SaveStep %d: %v", i, err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+			b.Fatalf("AppendItem %d: %v", i, err)
 		}
 		ids[i] = id
 	}
@@ -672,15 +553,15 @@ func BenchmarkTieredColdLoadMetadata(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := eng.LoadMetadata(ctx, ids[i%numRuns]); err != nil {
-			b.Fatalf("LoadMetadata: %v", err)
+		if _, err := eng.LoadSections(ctx, ids[i%numRuns], statestore.SectionMeta|statestore.SectionOrder); err != nil {
+			b.Fatalf("LoadSections: %v", err)
 		}
 	}
 	b.StopTimer()
 	reportOpsPerSec(b, b.N)
 }
 
-// BenchmarkTieredColdLoadStepsWithIDs measures LoadStepsWithIDs (2 of 8 steps)
+// BenchmarkTieredColdLoadStepsWithIDs measures LoadItemsByID (2 of 8 steps)
 // across 200 cold (TierCold) runs on local disk.
 func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 	walFS, coldFS := makeTieredBenchStores(b)
@@ -694,7 +575,6 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -705,8 +585,8 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 
 	ctx := context.Background()
 	rng := sim.NewRand(60_000)
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/cold-steps"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/cold-steps"}`)}
 	payload := bytes.Repeat([]byte("s"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
@@ -719,32 +599,15 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 		stepIDs[s] = fmt.Sprintf("s-%d", s)
 	}
 
-	ids := make([]statev2.ID, numRuns)
+	ids := make([]ulid.ULID, numRuns)
 	for i := 0; i < numRuns; i++ {
-		id := statev2.ID{
-			RunID:      rng.NewULID(uint64(clock.NowMS())),
-			FunctionID: fn,
-			Tenant: statev2.Tenant{
-				AppID:     app,
-				EnvID:     env,
-				AccountID: acct,
-			},
-		}
-		if _, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: id,
-				Config: *statev2.InitConfig(&statev2.Config{
-					FunctionVersion: 1,
-					RequestVersion:  2,
-				}),
-			},
-			Events: evt,
-		}); err != nil {
+		id := rng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 			b.Fatalf("Create %d: %v", i, err)
 		}
 		for s := 0; s < stepsPerRun; s++ {
-			if _, err := eng.SaveStep(ctx, id, stepIDs[s], payload, 0, ""); err != nil {
-				b.Fatalf("SaveStep %d/%d: %v", i, s, err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: stepIDs[s], Data: payload}); err != nil {
+				b.Fatalf("AppendItem %d/%d: %v", i, s, err)
 			}
 		}
 		ids[i] = id
@@ -759,19 +622,19 @@ func BenchmarkTieredColdLoadStepsWithIDs(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		got, err := eng.LoadStepsWithIDs(ctx, ids[i%numRuns], want)
+		got, err := eng.LoadItemsByID(ctx, ids[i%numRuns], want)
 		if err != nil {
-			b.Fatalf("LoadStepsWithIDs: %v", err)
+			b.Fatalf("LoadItemsByID: %v", err)
 		}
 		if len(got) != len(want) {
-			b.Fatalf("LoadStepsWithIDs len = %d, want %d", len(got), len(want))
+			b.Fatalf("LoadItemsByID len = %d, want %d", len(got), len(want))
 		}
 	}
 	b.StopTimer()
 	reportOpsPerSec(b, b.N)
 }
 
-// BenchmarkTieredColdSaveStepDelta measures SaveStep wakeup on a TierCold run
+// BenchmarkTieredColdSaveStepDelta measures AppendItem wakeup on a TierCold run
 // (TierCold -> TierColdWithHotDelta hot delta write).
 func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 	walFS, coldFS := makeTieredBenchStores(b)
@@ -786,7 +649,6 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -797,21 +659,21 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 
 	ctx := context.Background()
 	rng := sim.NewRand(70_000)
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/cold-delta"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/cold-delta"}`)}
 	basePayload := bytes.Repeat([]byte("b"), 1024)
 	basePayload[0], basePayload[len(basePayload)-1] = '"', '"'
 	deltaPayload := bytes.Repeat([]byte("d"), 1024)
 	deltaPayload[0], deltaPayload[len(deltaPayload)-1] = '"', '"'
 
 	const batch = 256
-	ids := make([]statev2.ID, batch)
+	ids := make([]ulid.ULID, batch)
 	populated := false
 
 	refill := func() {
 		if populated {
 			for _, id := range ids {
-				if err := eng.Delete(ctx, id); err != nil {
+				if err := engDelete(ctx, eng, id); err != nil {
 					b.Fatalf("refill Delete: %v", err)
 				}
 			}
@@ -819,31 +681,14 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 				b.Fatalf("refill FlushTombstones: %v", err)
 			}
 		}
-		clock.ms.Add(int64((consts.FunctionIdempotencyPeriod + time.Second) / time.Millisecond))
+		clock.ms.Add(int64((testDefaultKeyTTL + time.Second) / time.Millisecond))
 		for i := 0; i < batch; i++ {
-			id := statev2.ID{
-				RunID:      rng.NewULID(uint64(clock.NowMS())),
-				FunctionID: fn,
-				Tenant: statev2.Tenant{
-					AppID:     app,
-					EnvID:     env,
-					AccountID: acct,
-				},
-			}
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  2,
-					}),
-				},
-				Events: evt,
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Fatalf("refill Create %d: %v", i, err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s-base", basePayload, 0, ""); err != nil {
-				b.Fatalf("refill SaveStep %d: %v", i, err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s-base", Data: basePayload}); err != nil {
+				b.Fatalf("refill AppendItem %d: %v", i, err)
 			}
 			ids[i] = id
 		}
@@ -867,8 +712,8 @@ func BenchmarkTieredColdSaveStepDelta(b *testing.B) {
 			refill()
 			b.StartTimer()
 		}
-		if _, err := eng.SaveStep(ctx, ids[idx], "s-delta", deltaPayload, 0, ""); err != nil {
-			b.Fatalf("SaveStep cold delta: %v", err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: ids[idx], ItemID: "s-delta", Data: deltaPayload}); err != nil {
+			b.Fatalf("AppendItem cold delta: %v", err)
 		}
 	}
 	b.StopTimer()
@@ -895,7 +740,6 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithWALDelay(2*time.Millisecond),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -905,38 +749,21 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 
 	ctx := context.Background()
 	rng := sim.NewRand(80_000)
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/tiered/recover"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evt := [][]byte{[]byte(`{"name":"bench/tiered/recover"}`)}
 	payload := bytes.Repeat([]byte("r"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
-	createWithTwoSteps := func() statev2.ID {
-		id := statev2.ID{
-			RunID:      rng.NewULID(uint64(clock.NowMS())),
-			FunctionID: fn,
-			Tenant: statev2.Tenant{
-				AppID:     app,
-				EnvID:     env,
-				AccountID: acct,
-			},
-		}
-		if _, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: id,
-				Config: *statev2.InitConfig(&statev2.Config{
-					FunctionVersion: 1,
-					RequestVersion:  2,
-				}),
-			},
-			Events: evt,
-		}); err != nil {
+	createWithTwoSteps := func() ulid.ULID {
+		id := rng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 			b.Fatalf("setup Create: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-			b.Fatalf("setup SaveStep 1: %v", err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+			b.Fatalf("setup AppendItem 1: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
-			b.Fatalf("setup SaveStep 2: %v", err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s2", Data: payload}); err != nil {
+			b.Fatalf("setup AppendItem 2: %v", err)
 		}
 		return id
 	}
@@ -970,7 +797,6 @@ func BenchmarkTieredCrashRecovery(b *testing.B) {
 			WithWALStore(walFS),
 			WithColdStore(coldFS),
 			WithWALDelay(2*time.Millisecond),
-
 			WithKeyTTL(24*time.Hour),
 			WithClaimTTL(24*time.Hour),
 		)
@@ -1017,7 +843,6 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 				WithWALStore(walFS, wal.WithSegmentBytes(32<<20)),
 				WithColdStore(coldFS, cold.WithDefragMaxBytesPerSec(64<<20)),
 				WithWALDelay(2*time.Millisecond),
-
 				WithKeyTTL(24*time.Hour),
 				WithClaimTTL(24*time.Hour),
 			)
@@ -1028,8 +853,8 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 
 			ctx := context.Background()
 			setupRng := sim.NewRand(90_000)
-			acct, env, app, fn := setupRng.NewUUID(), setupRng.NewUUID(), setupRng.NewUUID(), setupRng.NewUUID()
-			evt := []json.RawMessage{json.RawMessage(`{"name":"bench/p999"}`)}
+			acct, fn := setupRng.NewUUID(), setupRng.NewUUID()
+			evt := [][]byte{[]byte(`{"name":"bench/p999"}`)}
 			stepPayload := bytes.Repeat([]byte("p"), 512)
 			stepPayload[0], stepPayload[len(stepPayload)-1] = '"', '"'
 			coldPayload := bytes.Repeat([]byte("c"), 32<<10)
@@ -1039,25 +864,15 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 			// has substantial real cold compaction + recycling work.
 			seedSparseColdBlocks := func(nBlocks int) {
 				for blk := 0; blk < nBlocks; blk++ {
-					var blkIDs []statev2.ID
+					var blkIDs []ulid.ULID
 					// ~100 runs x 32 KiB = ~3.2 MiB per sealed 4 MiB block.
 					for i := 0; i < 100; i++ {
-						id := statev2.ID{
-							RunID:      setupRng.NewULID(uint64(clock.NowMS())),
-							FunctionID: fn,
-							Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
-						}
-						if _, err := testCreate(ctx, eng, statev2.CreateState{
-							Metadata: statev2.Metadata{
-								ID:     id,
-								Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
-							},
-							Events: evt,
-						}); err != nil {
+						id := setupRng.NewULID(uint64(clock.NowMS()))
+						if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 							b.Fatalf("seed cold Create: %v", err)
 						}
-						if _, err := eng.SaveStep(ctx, id, "cold-s", coldPayload, 0, ""); err != nil {
-							b.Fatalf("seed cold SaveStep: %v", err)
+						if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "cold-s", Data: coldPayload}); err != nil {
+							b.Fatalf("seed cold AppendItem: %v", err)
 						}
 						blkIDs = append(blkIDs, id)
 					}
@@ -1068,7 +883,7 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 					// Delete 75% to make the block ~25% live (eligible for defrag).
 					for i, id := range blkIDs {
 						if i%4 != 0 {
-							if err := eng.Delete(ctx, id); err != nil {
+							if err := engDelete(ctx, eng, id); err != nil {
 								b.Fatalf("seed Delete: %v", err)
 							}
 						}
@@ -1094,18 +909,8 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 			}
 			slots := make([]tieredBenchRunSlot, numHotRuns)
 			for i := 0; i < numHotRuns; i++ {
-				id := statev2.ID{
-					RunID:      setupRng.NewULID(uint64(clock.NowMS())),
-					FunctionID: fn,
-					Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
-				}
-				if _, err := testCreate(ctx, eng, statev2.CreateState{
-					Metadata: statev2.Metadata{
-						ID:     id,
-						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-					},
-					Events: evt,
-				}); err != nil {
+				id := setupRng.NewULID(uint64(clock.NowMS()))
+				if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 					b.Fatalf("seed hot Create %d: %v", i, err)
 				}
 				slots[i].id = id
@@ -1162,27 +967,21 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						slot.mu.Lock()
 						id := slot.id
 						slot.mu.Unlock()
-						if _, err := eng.LoadMetadata(ctx, id); err != nil && !errors.Is(err, statestore.ErrNotFound) {
-							b.Errorf("LoadMetadata: %v", err)
+						if _, err := eng.LoadSections(ctx, id, statestore.SectionMeta|statestore.SectionOrder); err != nil && !errors.Is(err, statestore.ErrNotFound) {
+							b.Errorf("LoadSections: %v", err)
 							return
 						}
 					} else {
 						slot.mu.Lock()
 						if slot.steps == stepsPerRun {
-							if err := eng.Delete(ctx, slot.id); err != nil {
+							if err := engDelete(ctx, eng, slot.id); err != nil {
 								slot.mu.Unlock()
 								b.Errorf("Delete rotate: %v", err)
 								return
 							}
 							clock.ms.Add(200_000)
-							slot.id.RunID = rng.NewULID(uint64(clock.NowMS()))
-							if _, err := testCreate(ctx, eng, statev2.CreateState{
-								Metadata: statev2.Metadata{
-									ID:     slot.id,
-									Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-								},
-								Events: evt,
-							}); err != nil {
+							slot.id = rng.NewULID(uint64(clock.NowMS()))
+							if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(slot.id, acct, fn, "", evt)); err != nil {
 								slot.mu.Unlock()
 								b.Errorf("Create rotate: %v", err)
 								return
@@ -1193,8 +992,8 @@ func BenchmarkTieredLatencyP999WithConcurrentDefrag(b *testing.B) {
 						slot.steps++
 						id := slot.id
 						slot.mu.Unlock()
-						if _, err := eng.SaveStep(ctx, id, sid, stepPayload, 0, ""); err != nil && !errors.Is(err, statestore.ErrNotFound) {
-							b.Errorf("SaveStep: %v", err)
+						if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: sid, Data: stepPayload}); err != nil && !errors.Is(err, statestore.ErrNotFound) {
+							b.Errorf("AppendItem: %v", err)
 							return
 						}
 					}

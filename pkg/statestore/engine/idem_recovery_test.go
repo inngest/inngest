@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -10,7 +9,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/oklog/ulid/v2"
 )
 
 func (h *replayDiffHarness) mustOpen() {
@@ -26,28 +25,23 @@ func (h *replayDiffHarness) crashAndReopen() {
 	h.mustOpen()
 }
 
-func (h *replayDiffHarness) mustCreate(id statev2.ID, key string, fnVer int) {
+func (h *replayDiffHarness) mustCreate(id ulid.ULID, key string, fnVer int) {
 	h.t.Helper()
-	if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: fnVer, Idempotency: key}),
-		},
-		Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"v":%d}`, fnVer))},
-	}); err != nil {
-		h.t.Fatalf("Create(%s, %q): %v", h.runName(id), key, err)
+	req := testCreateReqFor(id, h.acct, h.fn, key, []byte(fmt.Sprintf(`{"v":%d}`, fnVer)))
+	req.Meta.AuxVersion = int64(fnVer)
+	req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, key, fnVer))
+	if _, err := h.eng.CreateRecord(h.ctx, req); err != nil {
+		h.t.Fatalf("CreateRecord(%s, %q): %v", h.runName(id), key, err)
 	}
 }
 
-func (h *replayDiffHarness) mustMigrate(id statev2.ID, key string, fnVer int) {
+func (h *replayDiffHarness) mustMigrate(id ulid.ULID, key string, fnVer int) {
 	h.t.Helper()
-	if err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: fnVer, Idempotency: key}),
-		},
-		Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"m":%d}`, fnVer))},
-	}); err != nil {
+	req := testCreateReqFor(id, h.acct, h.fn, key, []byte(fmt.Sprintf(`{"m":%d}`, fnVer)))
+	req.Meta.AuxVersion = int64(fnVer)
+	req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, key, fnVer))
+	req.ReplaceIfExists = true
+	if _, err := h.eng.CreateRecord(h.ctx, req); err != nil {
 		h.t.Fatalf("Migrate(%s, %q): %v", h.runName(id), key, err)
 	}
 }
@@ -57,27 +51,21 @@ func (h *replayDiffHarness) mustMigrate(id statev2.ID, key string, fnVer int) {
 func (h *replayDiffHarness) sealWAL() {
 	h.t.Helper()
 	for i := 0; i < 8; i++ {
-		pad := json.RawMessage(`{"pad":` + string(makeIncompressibleJSONString(h.rng, 1500)) + `}`)
+		pad := []byte(`{"pad":` + string(makeIncompressibleJSONString(h.rng, 1500)) + `}`)
 		id := h.newRunID()
-		if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("filler-%d", h.opSeq)}),
-			},
-			Events: []json.RawMessage{pad},
-		}); err != nil {
+		if _, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(id, h.acct, h.fn, fmt.Sprintf("filler-%d", h.opSeq), pad)); err != nil {
 			h.t.Fatalf("filler Create: %v", err)
 		}
 		h.opSeq++
-		if err := h.eng.Delete(h.ctx, id); err != nil {
+		if err := engDelete(h.ctx, h.eng, id); err != nil {
 			h.t.Fatalf("filler Delete: %v", err)
 		}
 	}
 }
 
-func (h *replayDiffHarness) implicitOf(id statev2.ID) replayDiffIdem {
+func (h *replayDiffHarness) implicitOf(id ulid.ULID) replayDiffIdem {
 	h.t.Helper()
-	got, err := lookupIdemDigest(h.eng, implicitIdemKey(id.Tenant.AccountID, id.FunctionID, id.RunID))
+	got, err := lookupIdemDigest(h.eng, implicitIdemKey(h.acct, h.fn, id))
 	if err != nil {
 		h.t.Fatalf("implicit lookup: %v", err)
 	}
@@ -86,17 +74,17 @@ func (h *replayDiffHarness) implicitOf(id statev2.ID) replayDiffIdem {
 
 func (h *replayDiffHarness) explicitOf(key string) replayDiffIdem {
 	h.t.Helper()
-	ie, err := testLookupIdem(h.ctx, h.eng, h.allIDs[0], key)
+	res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, key))
 	if err != nil {
-		h.t.Fatalf("LookupIdempotency(%q): %v", key, err)
+		h.t.Fatalf("LookupLocalKey(%q): %v", key, err)
 	}
-	if ie == nil {
+	if res.Status == statestore.TTLKeyNotFound {
 		return replayDiffIdem{}
 	}
 	return replayDiffIdem{
 		present:     true,
-		runID:       ie.RunID,
-		isTombstone: ie.IsTombstone,
+		runID:       res.Value,
+		isTombstone: res.Status == statestore.TTLKeyTombstone,
 	}
 }
 
@@ -108,14 +96,14 @@ func TestReplayCreateIgnoresLaterSpilledKey(t *testing.T) {
 	h.mustOpen()
 	first := h.newRunID()
 	h.mustCreate(first, "K", 1)
-	if _, err := h.eng.SaveStep(h.ctx, first, "a", []byte(`"first"`), 0, ""); err != nil {
-		t.Fatalf("SaveStep(first): %v", err)
+	if _, err := engAppendItem(h.ctx, h.eng, first, "a", []byte(`"first"`), 0); err != nil {
+		t.Fatalf("AppendItem(first): %v", err)
 	}
 	h.clock.Advance(25 * time.Hour)
 	second := h.newRunID()
 	h.mustCreate(second, "K", 2)
-	if _, err := h.eng.SaveStep(h.ctx, second, "b", []byte(`"second"`), 0, ""); err != nil {
-		t.Fatalf("SaveStep(second): %v", err)
+	if _, err := engAppendItem(h.ctx, h.eng, second, "b", []byte(`"second"`), 0); err != nil {
+		t.Fatalf("AppendItem(second): %v", err)
 	}
 	h.clock.Advance(2 * time.Millisecond)
 	if _, _, err := h.eng.SpillAux(); err != nil {
@@ -134,8 +122,8 @@ func TestReplayCreateIgnoresLaterSpilledKey(t *testing.T) {
 	if d := h.diff(want, got); d != "" {
 		t.Fatalf("recovered state differs from live state: %s", d)
 	}
-	if !got.runs[first.RunID].exists || got.runs[first.RunID].steps["a"] != `"first"` {
-		t.Fatalf("first run after crash = %+v, want its own step", got.runs[first.RunID])
+	if !got.runs[first].exists || got.runs[first].steps["a"] != `"first"` {
+		t.Fatalf("first run after crash = %+v, want its own step", got.runs[first])
 	}
 }
 
@@ -147,12 +135,12 @@ func TestDeleteTombstoneKeepsLiveExpiryAfterCrash(t *testing.T) {
 	h.mustOpen()
 	run := h.newRunID()
 	h.mustMigrate(run, "", 1)
-	if err := h.eng.Delete(h.ctx, run); err != nil {
+	if err := engDelete(h.ctx, h.eng, run); err != nil {
 		t.Fatalf("Delete #1: %v", err)
 	}
 	h.clock.Advance(10 * time.Hour)
 	h.mustMigrate(run, "K", 2)
-	if err := h.eng.Delete(h.ctx, run); err != nil {
+	if err := engDelete(h.ctx, h.eng, run); err != nil {
 		t.Fatalf("Delete #2: %v", err)
 	}
 	// the first tombstone expires here.  the tombstone for K does not.
@@ -171,12 +159,7 @@ func TestDeleteTombstoneKeepsLiveExpiryAfterCrash(t *testing.T) {
 	if got := h.explicitOf("K"); got != wantK {
 		t.Fatalf("key K after crash = %s, live = %s", h.idemString(got), h.idemString(wantK))
 	}
-	if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     run,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3}),
-		},
-	}); err != nil {
+	if _, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(run, h.acct, h.fn, "")); err != nil {
 		t.Fatalf("Create(run, \"\") after crash = %v, want nil as on the live engine", err)
 	}
 }
@@ -199,7 +182,7 @@ func TestMigrateKeepsImplicitKeyAfterReclaim(t *testing.T) {
 			h.sealWAL()
 			h.mustMigrate(run, "K", 2)
 			if withCold {
-				if err := h.eng.FlushRun(run.RunID); err != nil {
+				if err := h.eng.FlushRun(run); err != nil {
 					t.Fatalf("FlushRun: %v", err)
 				}
 			}
@@ -208,7 +191,7 @@ func TestMigrateKeepsImplicitKeyAfterReclaim(t *testing.T) {
 				t.Fatalf("ReclaimWAL = (%d, %v), want the Create record dropped", n, err)
 			}
 			want := h.implicitOf(run)
-			if !want.present || want.isTombstone || want.runID != run.RunID {
+			if !want.present || want.isTombstone || want.runID != run {
 				t.Fatalf("live implicit key = %s, want live entry for the run", h.idemString(want))
 			}
 
@@ -217,18 +200,13 @@ func TestMigrateKeepsImplicitKeyAfterReclaim(t *testing.T) {
 			if got := h.implicitOf(run); got != want {
 				t.Fatalf("implicit key after crash = %s, live = %s", h.idemString(got), h.idemString(want))
 			}
-			if err := h.eng.Delete(h.ctx, run); err != nil {
+			if err := engDelete(h.ctx, h.eng, run); err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
 			h.clock.Advance(6 * time.Minute)
-			_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID:     run,
-					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 3}),
-				},
-			})
+			_, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(run, h.acct, h.fn, ""))
 			if !errors.Is(err, statestore.ErrTombstoned) {
-				t.Fatalf("Create of the deleted run = %v, want ErrIdentifierTombstone", err)
+				t.Fatalf("Create of the deleted run = %v, want ErrTombstoned", err)
 			}
 		})
 	}
@@ -273,16 +251,16 @@ func TestDeleteRacingSpillKeepsTombstone(t *testing.T) {
 	h.eng.walCkptMu.Lock()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.eng.Delete(h.ctx, run)
+		done <- engDelete(h.ctx, h.eng, run)
 	}()
-	waitForBlockedGoroutine(t, "(*Engine).Delete", "(*RWMutex).RLock")
+	waitForBlockedGoroutine(t, "(*Engine).deleteInternal", "(*RWMutex).RLock")
 	idemSpilled, _, err := h.eng.SpillAux()
 	h.eng.walCkptMu.Unlock()
 	if err != nil {
 		t.Fatalf("SpillAux: %v", err)
 	}
 	if err := <-done; err != nil {
-		t.Fatalf("Delete: %v", err)
+		t.Fatalf("DeleteRecord: %v", err)
 	}
 	if idemSpilled == 0 {
 		t.Fatalf("SpillAux moved no key to disk while Delete waited")
@@ -291,20 +269,15 @@ func TestDeleteRacingSpillKeepsTombstone(t *testing.T) {
 	check := func(phase string) {
 		t.Helper()
 		got := h.explicitOf("K")
-		if !got.present || !got.isTombstone || got.runID != run.RunID {
+		if !got.present || !got.isTombstone || got.runID != run {
 			t.Fatalf("%s: key K = %s, want tombstone for the deleted run", phase, h.idemString(got))
 		}
-		_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     h.newRunID(),
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K"}),
-			},
-		})
+		_, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(h.newRunID(), h.acct, h.fn, "K"))
 		if !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("%s: Create with K = %v, want ErrIdentifierTombstone", phase, err)
+			t.Fatalf("%s: Create with K = %v, want ErrTombstoned", phase, err)
 		}
-		if ex, err := h.eng.Exists(h.ctx, run); err != nil || ex {
-			t.Fatalf("%s: Exists(deleted run) = (%v, %v), want (false, nil)", phase, ex, err)
+		if ex, err := h.eng.RecordExists(h.ctx, run); err != nil || ex {
+			t.Fatalf("%s: RecordExists(deleted run) = (%v, %v), want (false, nil)", phase, ex, err)
 		}
 	}
 	h.clock.Advance(6 * time.Minute)
@@ -328,14 +301,14 @@ func TestColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) {
 
 	r1 := h.newID()
 	h.create(r1, "K1", []byte(`"v1"`))
-	if err := h.eng.Delete(h.ctx, r1); err != nil {
+	if err := engDelete(h.ctx, h.eng, r1); err != nil {
 		t.Fatalf("Delete(R1): %v", err)
 	}
 	// Advance past RunIndex tombstone TTL (5m) so R1 can be reused cleanly,
 	// while K1's 24h idempotency tombstone remains active.
 	h.clock.Advance(6 * time.Minute)
 	h.create(r1, "K2", []byte(`"v2"`))
-	if err := h.eng.FlushRun(r1.RunID); err != nil {
+	if err := h.eng.FlushRun(r1); err != nil {
 		t.Fatalf("FlushRun(R1): %v", err)
 	}
 
@@ -357,31 +330,26 @@ func TestColdIdemRecoveryPreservesSpilledTombstoneOnRunIDReuse(t *testing.T) {
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
 
-	ie, err := testLookupIdem(h.ctx, h.eng, r1, "K1")
+	res1, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K1"))
 	if err != nil {
-		t.Fatalf("LookupIdempotency(K1): %v", err)
+		t.Fatalf("LookupLocalKey(K1): %v", err)
 	}
-	if ie == nil || !ie.IsTombstone || ie.RunID != r1.RunID {
-		t.Fatalf("LookupIdempotency(K1) after crash = %+v, want tombstone for %s", ie, r1.RunID)
+	if res1.Status != statestore.TTLKeyTombstone || res1.Value != r1 {
+		t.Fatalf("LookupLocalKey(K1) after crash = %+v, want tombstone for %s", res1, r1)
 	}
 
-	ie2, err := testLookupIdem(h.ctx, h.eng, r1, "K2")
+	res2, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K2"))
 	if err != nil {
-		t.Fatalf("LookupIdempotency(K2): %v", err)
+		t.Fatalf("LookupLocalKey(K2): %v", err)
 	}
-	if ie2 == nil || ie2.IsTombstone || ie2.RunID != r1.RunID {
-		t.Fatalf("LookupIdempotency(K2) after crash = %+v, want live for %s", ie2, r1.RunID)
+	if res2.Status != statestore.TTLKeyExists || res2.Value != r1 {
+		t.Fatalf("LookupLocalKey(K2) after crash = %+v, want live for %s", res2, r1)
 	}
 
 	r2 := h.newID()
-	_, err = testCreate(h.ctx, h.eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     r2,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1"}),
-		},
-	})
+	_, err = h.eng.CreateRecord(h.ctx, testCreateReqFor(r2, h.acct, h.fn, "K1"))
 	if !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(R2, K1) after crash = %v, want ErrIdentifierTombstone", err)
+		t.Fatalf("Create(R2, K1) after crash = %v, want ErrTombstoned", err)
 	}
 }
 
@@ -406,17 +374,13 @@ func TestColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing
 
 			r1 := h.newID()
 			h.create(r1, "K1", []byte(`"v1"`))
-			if err := h.eng.FlushRun(r1.RunID); err != nil {
+			if err := h.eng.FlushRun(r1); err != nil {
 				t.Fatalf("FlushRun(R1 gen-1): %v", err)
 			}
 
 			// Delete R1 without flushing cold tombstones so gen-1 stays live on
 			// cold disk while the delete and subsequent reuse live only in WAL.
-			var delOpts []statev2.DeleteOption
-			if isMigration {
-				delOpts = append(delOpts, statev2.WithIsMigration())
-			}
-			if err := h.eng.Delete(h.ctx, r1, delOpts...); err != nil {
+			if err := h.eng.DeleteRecord(h.ctx, statestore.DeleteRecordReq{ID: r1, SkipOutbox: isMigration}); err != nil {
 				t.Fatalf("Delete(R1): %v", err)
 			}
 
@@ -447,31 +411,26 @@ func TestColdIdemRecoverySkipsStaleColdSnapshotAfterWALDeleteAndReuse(t *testing
 				t.Fatalf("recovery DiskReads = %d, want 0 (stale gen-1 cold key skipped via WAL delete set)", got)
 			}
 
-			ie1, err := testLookupIdem(h.ctx, h.eng, r1, "K1")
+			res1, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K1"))
 			if err != nil {
-				t.Fatalf("LookupIdempotency(K1): %v", err)
+				t.Fatalf("LookupLocalKey(K1): %v", err)
 			}
-			if ie1 == nil || !ie1.IsTombstone || ie1.RunID != r1.RunID {
-				t.Fatalf("LookupIdempotency(K1) after delete + reuse crash = %+v, want tombstone for %s", ie1, r1.RunID)
+			if res1.Status != statestore.TTLKeyTombstone || res1.Value != r1 {
+				t.Fatalf("LookupLocalKey(K1) after delete + reuse crash = %+v, want tombstone for %s", res1, r1)
 			}
 
-			ie2, err := testLookupIdem(h.ctx, h.eng, r1, "K2")
+			res2, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K2"))
 			if err != nil {
-				t.Fatalf("LookupIdempotency(K2): %v", err)
+				t.Fatalf("LookupLocalKey(K2): %v", err)
 			}
-			if ie2 == nil || ie2.IsTombstone || ie2.RunID != r1.RunID {
-				t.Fatalf("LookupIdempotency(K2) after crash = %+v, want live for %s", ie2, r1.RunID)
+			if res2.Status != statestore.TTLKeyExists || res2.Value != r1 {
+				t.Fatalf("LookupLocalKey(K2) after crash = %+v, want live for %s", res2, r1)
 			}
 			h.mustStep(r1, []byte(`"v2"`))
 
-			_, err = testCreate(h.ctx, h.eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID:     h.newID(),
-					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K1"}),
-				},
-			})
+			_, err = h.eng.CreateRecord(h.ctx, testCreateReqFor(h.newID(), h.acct, h.fn, "K1"))
 			if !errors.Is(err, statestore.ErrTombstoned) {
-				t.Fatalf("Create(R3, K1) after crash = %v, want ErrIdentifierTombstone", err)
+				t.Fatalf("Create(R3, K1) after crash = %v, want ErrTombstoned", err)
 			}
 		})
 	}

@@ -12,8 +12,6 @@ import (
 	"unsafe"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/consts"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
@@ -47,7 +45,7 @@ func TestIdemStoreFIFOExpiryAndBoundedO1Sweep(t *testing.T) {
 
 	rng := sim.NewRand(700)
 	acct := rng.NewUUID()
-	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	ttlMS := testDefaultKeyTTL.Milliseconds()
 
 	// Insert 60 entries directly into stripe 0 so we can observe exact O(1)
 	// bounded popping (at most auxMaxSweepPop = 8 per op).
@@ -139,16 +137,16 @@ func TestIdemStoreEmptyKeyNamespaceAndAtomicTombstone(t *testing.T) {
 	runID := rng.NewULID(1_700_000_000_000)
 	otherRunID := rng.NewULID(1_700_000_001_000)
 	nowMS := int64(1_700_000_000_000)
-	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	ttlMS := testDefaultKeyTTL.Milliseconds()
 
 	// Insert empty-key entry for (acct, fn1, runID).
 	stEmpty, ek := store.lockEmptyStripe(acct, fn1, runID)
 	stEmpty.putLocked(ek, runID, false, nowMS)
 	stEmpty.mu.Unlock()
 
-	// lookup with explicit "" MUST always return nil.
-	if got := store.lookup(acct, "", nowMS); got != nil {
-		t.Fatalf("lookup with empty key returned %+v, want nil", got)
+	// lookup with explicit "" MUST always return not-found.
+	if _, _, found := store.lookupExplicit(acct, "", nowMS); found {
+		t.Fatalf("lookup with empty key returned found=true, want false")
 	}
 
 	// Explicit key equal to runID.String() MUST NOT collide with empty-key namespace!
@@ -156,8 +154,8 @@ func TestIdemStoreEmptyKeyNamespaceAndAtomicTombstone(t *testing.T) {
 	stExp.putLocked(ik, otherRunID, false, nowMS)
 	stExp.mu.Unlock()
 
-	if got := store.lookup(acct, runID.String(), nowMS); got == nil || got.RunID != otherRunID || got.IsTombstone {
-		t.Fatalf("explicit key = runID.String() lookup = %+v, want live otherRunID", got)
+	if gotRun, isTomb, found := store.lookupExplicit(acct, runID.String(), nowMS); !found || gotRun != otherRunID || isTomb {
+		t.Fatalf("explicit key = runID.String() lookup = (%v, %v, %v), want live otherRunID", gotRun, isTomb, found)
 	}
 
 	// Tombstoning the empty-key entry via atomic lock helper preserves original
@@ -192,8 +190,8 @@ func TestIdemStoreEmptyKeyNamespaceAndAtomicTombstone(t *testing.T) {
 	stFn2.mu.Unlock()
 
 	// Explicit key entry is still live and untouched, and atomic explicit tombstone works.
-	if got := store.lookup(acct, runID.String(), nowMS+5000); got == nil || got.IsTombstone {
-		t.Fatalf("explicit key should remain live after empty-key tombstone: %+v", got)
+	if gotRun, isTomb, found := store.lookupExplicit(acct, runID.String(), nowMS+5000); !found || isTomb {
+		t.Fatalf("explicit key should remain live after empty-key tombstone: (%v, %v, %v)", gotRun, isTomb, found)
 	}
 	stExp, _ = store.lockStripe(acct, runID.String())
 	if !store.tombstoneLocked(stExp, acct, runID.String(), otherRunID, nowMS+6000) {
@@ -201,8 +199,8 @@ func TestIdemStoreEmptyKeyNamespaceAndAtomicTombstone(t *testing.T) {
 		t.Fatalf("tombstoneLocked explicit key failed")
 	}
 	stExp.mu.Unlock()
-	if got := store.lookup(acct, runID.String(), nowMS+6000); got == nil || !got.IsTombstone || got.RunID != otherRunID {
-		t.Fatalf("explicit key after atomic tombstone = %+v, want tombstoned otherRunID", got)
+	if gotRun, isTomb, found := store.lookupExplicit(acct, runID.String(), nowMS+6000); !found || !isTomb || gotRun != otherRunID {
+		t.Fatalf("explicit key after atomic tombstone = (%v, %v, %v), want tombstoned otherRunID", gotRun, isTomb, found)
 	}
 }
 
@@ -220,31 +218,24 @@ func TestClaimStoreKeyScopingParityAndFIFOExpiry(t *testing.T) {
 	run1 := rng.NewULID(1_700_000_000_000)
 	run2 := rng.NewULID(1_700_000_001_000)
 	nowMS := int64(1_700_000_000_000)
-	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	ttlMS := testDefaultKeyTTL.Milliseconds()
 
-	makeMD := func(acct, fn uuid.UUID, run ulid.ULID, idem string) statev2.Metadata {
-		return statev2.Metadata{
-			ID: statev2.ID{
-				RunID:      run,
-				FunctionID: fn,
-				Tenant:     statev2.Tenant{AccountID: acct},
-			},
-			Config: statev2.Config{Idempotency: idem},
-		}
+	makeCK := func(acct, fn uuid.UUID, run ulid.ULID, idem string) claimKey {
+		return testClaimKeyGeneric(acct, fn, run, idem)
 	}
 
-	// 1. Explicit key scoping: (AccountID, key) WITHOUT FunctionID (Redis parity).
+	// 1. Explicit key scoping: (AccountID, key) WITHOUT FunctionID.
 	// Two different functions in the SAME AccountID with the SAME explicit key MUST collide.
-	c1 := cs.claim(makeMD(acct1, fn1, run1, "shared-key"), nowMS)
+	c1 := cs.claimGeneric(makeCK(acct1, fn1, run1, "shared-key"), nowMS)
 	if !c1.Claimed() {
 		t.Fatalf("expected initial explicit claim to acquire")
 	}
-	c2 := cs.claim(makeMD(acct1, fn2, run2, "shared-key"), nowMS+10)
+	c2 := cs.claimGeneric(makeCK(acct1, fn2, run2, "shared-key"), nowMS+10)
 	if c2.Claimed() {
 		t.Fatalf("same AccountID + same explicit Idempotency across different FunctionIDs MUST collide")
 	}
 	// Different AccountID with same explicit key MUST NOT collide.
-	cOtherAcct := cs.claim(makeMD(acct2, fn1, run1, "shared-key"), nowMS+10)
+	cOtherAcct := cs.claimGeneric(makeCK(acct2, fn1, run1, "shared-key"), nowMS+10)
 	if !cOtherAcct.Claimed() {
 		t.Fatalf("different AccountID with same explicit key should acquire")
 	}
@@ -252,7 +243,7 @@ func TestClaimStoreKeyScopingParityAndFIFOExpiry(t *testing.T) {
 	_ = c1.Release(ctx)
 
 	// After release, fn2 can acquire.
-	c2Retry := cs.claim(makeMD(acct1, fn2, run2, "shared-key"), nowMS+20)
+	c2Retry := cs.claimGeneric(makeCK(acct1, fn2, run2, "shared-key"), nowMS+20)
 	if !c2Retry.Claimed() {
 		t.Fatalf("claim after release should acquire")
 	}
@@ -260,16 +251,16 @@ func TestClaimStoreKeyScopingParityAndFIFOExpiry(t *testing.T) {
 
 	// 2. Empty key scoping: (AccountID, hasExplicit=false, FunctionID, RunID).
 	// Same AccountID + same RunID + DIFFERENT FunctionID MUST NOT collide.
-	ce1 := cs.claim(makeMD(acct1, fn1, run1, ""), nowMS)
+	ce1 := cs.claimGeneric(makeCK(acct1, fn1, run1, ""), nowMS)
 	if !ce1.Claimed() {
 		t.Fatalf("expected empty-key claim for fn1 to acquire")
 	}
-	ce2 := cs.claim(makeMD(acct1, fn2, run1, ""), nowMS)
+	ce2 := cs.claimGeneric(makeCK(acct1, fn2, run1, ""), nowMS)
 	if !ce2.Claimed() {
 		t.Fatalf("empty-key claims for different FunctionIDs with same RunID must not collide")
 	}
-	// Explicit Config.Idempotency == run1.String() MUST NOT collide with empty-key claim for run1!
-	ceExplicitSameStr := cs.claim(makeMD(acct1, fn1, run1, run1.String()), nowMS)
+	// Explicit key == run1.String() MUST NOT collide with empty-key claim for run1!
+	ceExplicitSameStr := cs.claimGeneric(makeCK(acct1, fn1, run1, run1.String()), nowMS)
 	if !ceExplicitSameStr.Claimed() {
 		t.Fatalf("explicit Idempotency == RunID.String() must not collide with empty-key claim")
 	}
@@ -278,17 +269,17 @@ func TestClaimStoreKeyScopingParityAndFIFOExpiry(t *testing.T) {
 	_ = ceExplicitSameStr.Release(ctx)
 
 	// 3. Token-fenced Release: late release of expired claim must NOT clobber newer claim.
-	oldClaim := cs.claim(makeMD(acct1, fn1, run1, "fenced-k"), nowMS)
+	oldClaim := cs.claimGeneric(makeCK(acct1, fn1, run1, "fenced-k"), nowMS)
 	if !oldClaim.Claimed() {
 		t.Fatalf("expected oldClaim to acquire")
 	}
-	newClaim := cs.claim(makeMD(acct1, fn1, run1, "fenced-k"), nowMS+ttlMS)
+	newClaim := cs.claimGeneric(makeCK(acct1, fn1, run1, "fenced-k"), nowMS+ttlMS)
 	if !newClaim.Claimed() {
 		t.Fatalf("expected newClaim after 24h TTL expiry to acquire")
 	}
 	// Late release of oldClaim must be a no-op.
 	_ = oldClaim.Release(ctx)
-	competing := cs.claim(makeMD(acct1, fn1, run1, "fenced-k"), nowMS+ttlMS+100)
+	competing := cs.claimGeneric(makeCK(acct1, fn1, run1, "fenced-k"), nowMS+ttlMS+100)
 	if competing.Claimed() {
 		t.Fatalf("late Release of expired claim wrongly clobbered active newClaim")
 	}
@@ -364,7 +355,7 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	rng := sim.NewRand(705)
 	acct := rng.NewUUID()
 	fn := rng.NewUUID()
-	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	ttlMS := testDefaultKeyTTL.Milliseconds()
 	const baseMS int64 = 1_700_000_000_000
 
 	// 1. idemStore MUST fail closed (ErrIdemFull) and NEVER evict unexpired entries.
@@ -494,21 +485,14 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 			stripe0Keys = append(stripe0Keys, k)
 		}
 	}
-	makeMD := func(idx int, ts int64) statev2.Metadata {
-		return statev2.Metadata{
-			ID: statev2.ID{
-				RunID:      rng.NewULID(uint64(ts)),
-				FunctionID: fn,
-				Tenant:     statev2.Tenant{AccountID: acct},
-			},
-			Config: statev2.Config{Idempotency: stripe0Keys[idx]},
-		}
+	makeCK := func(idx int, ts int64) claimKey {
+		return testClaimKeyGeneric(acct, fn, rng.NewULID(uint64(ts)), stripe0Keys[idx])
 	}
 
 	// Fill stripe 0 to 100% of capacity with unexpired claims (not released).
 	for i := 0; i < cCap; i++ {
 		now := baseMS + int64(i)*10
-		c, err := cs.tryClaim(makeMD(i, now), now)
+		c, err := cs.tryClaimGeneric(makeCK(i, now), now)
 		if err != nil || !c.Claimed() {
 			t.Fatalf("tryClaim %d failed: claimed=%v err=%v", i, c.Claimed(), err)
 		}
@@ -520,13 +504,13 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	// Attempt to claim 3 additional keys in full stripe 0 -> MUST fail closed with ErrClaimFull.
 	for i := cCap; i < cCap+3; i++ {
 		now := baseMS + 1000 + int64(i)*10
-		c, err := cs.tryClaim(makeMD(i, now), now)
+		c, err := cs.tryClaimGeneric(makeCK(i, now), now)
 		if !errors.Is(err, ErrClaimFull) || c.Claimed() {
 			t.Fatalf("tryClaim overflow %d = (claimed=%v, err=%v), want (false, ErrClaimFull)", i, c.Claimed(), err)
 		}
 	}
 	// Backwards-compatible claim() wrapper must also fail closed without evicting.
-	if c := cs.claim(makeMD(cCap+3, baseMS+2000), baseMS+2000); c.Claimed() {
+	if c := cs.claimGeneric(makeCK(cCap+3, baseMS+2000), baseMS+2000); c.Claimed() {
 		t.Fatalf("claim() on full stripe acquired unexpectedly")
 	}
 	if stats := cs.Stats(); stats.RejectedFull != 4 || cs.RejectedFull() != 4 || stats.LiveEntries != int64(cCap) {
@@ -536,7 +520,7 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	// Verify 100% of previously acquired unexpired claims are STILL active!
 	// Re-claiming each must return (Claimed()==false, err==nil) — NOT ErrClaimFull and NOT re-acquired.
 	for i := 0; i < cCap; i++ {
-		c, err := cs.tryClaim(makeMD(i, baseMS+2500), baseMS+2500)
+		c, err := cs.tryClaimGeneric(makeCK(i, baseMS+2500), baseMS+2500)
 		if err != nil || c.Claimed() {
 			t.Fatalf("unexpired claim %d was evicted or errored: claimed=%v err=%v", i, c.Claimed(), err)
 		}
@@ -551,7 +535,7 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 	for i := 0; i < cCap; i++ {
 		idx := cCap + 4 + i
 		now := claimAfterTTL + int64(i)
-		c, err := cs.tryClaim(makeMD(idx, now), now)
+		c, err := cs.tryClaimGeneric(makeCK(idx, now), now)
 		if err != nil || !c.Claimed() {
 			t.Fatalf("post-TTL tryClaim %d failed: claimed=%v err=%v", i, c.Claimed(), err)
 		}
@@ -580,7 +564,7 @@ func TestAuxRefusesWhenFullNeverEvictsUnexpired(t *testing.T) {
 func TestIdemStoreEnsureTombstone(t *testing.T) {
 	rng := sim.NewRand(709)
 	acct := rng.NewUUID()
-	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	ttlMS := testDefaultKeyTTL.Milliseconds()
 	const baseMS int64 = 1_700_000_000_000
 
 	store, err := newIdemStoreWithCap(64*4, 24*time.Hour)
@@ -709,7 +693,7 @@ func TestAuxHashCollisionsAndBucketUnlinking(t *testing.T) {
 	rng := sim.NewRand(706)
 	acct := rng.NewUUID()
 	const nowMS int64 = 1_700_000_000_000
-	ttlMS := consts.FunctionIdempotencyPeriod.Milliseconds()
+	ttlMS := testDefaultKeyTTL.Milliseconds()
 
 	// Use a small store so bucketMask is small and finding colliding bucket keys is instant.
 	idem, err := newIdemStoreWithCap(64*4, 24*time.Hour)
@@ -860,21 +844,14 @@ func TestAuxConcurrentRaceStress(t *testing.T) {
 				_, _ = st.tryPutLocked(ik, runID, false, nowMS)
 				_ = idem.ensureTombstoneKeyLocked(st, ik, runID, nowMS+10)
 				st.mu.Unlock()
-				_ = idem.lookup(acct, key, nowMS+20)
+				_, _, _ = idem.lookupExplicit(acct, key, nowMS+20)
 				_ = idem.Stats()
 
-				md := statev2.Metadata{
-					ID: statev2.ID{
-						RunID:      runID,
-						FunctionID: fn,
-						Tenant:     statev2.Tenant{AccountID: acct},
-					},
-					Config: statev2.Config{Idempotency: key},
-				}
+				claimIdem := key
 				if i%2 == 0 {
-					md.Config.Idempotency = ""
+					claimIdem = ""
 				}
-				c, _ := claims.tryClaim(md, nowMS)
+				c, _ := claims.tryClaimGeneric(testClaimKeyGeneric(acct, fn, runID, claimIdem), nowMS)
 				if c.Claimed() {
 					_ = c.Release(ctx)
 				}
@@ -925,17 +902,9 @@ func TestAuxConcurrentCloseSafety(t *testing.T) {
 					st.unlinkLocked(ent)
 				}
 				st.mu.Unlock()
-				_ = idem.lookup(acct, key, nowMS+3)
+				_, _, _ = idem.lookupExplicit(acct, key, nowMS+3)
 
-				md := statev2.Metadata{
-					ID: statev2.ID{
-						RunID:      runID,
-						FunctionID: fn,
-						Tenant:     statev2.Tenant{AccountID: acct},
-					},
-					Config: statev2.Config{Idempotency: key},
-				}
-				c := claims.claim(md, nowMS)
+				c := claims.claimGeneric(testClaimKeyGeneric(acct, fn, runID, key), nowMS)
 				if c.Claimed() {
 					_ = c.Release(ctx)
 				}
@@ -963,8 +932,8 @@ func TestAuxConcurrentCloseSafety(t *testing.T) {
 	wg.Wait()
 
 	// Post-close operations must safely return nil/false without touching unmapped memory.
-	if got := idem.lookup(acct, "post-close", 1_700_000_000_000); got != nil {
-		t.Fatalf("post-close idem.lookup = %+v, want nil", got)
+	if gotRun, isTomb, found := idem.lookupExplicit(acct, "post-close", 1_700_000_000_000); found {
+		t.Fatalf("post-close idem.lookup = (%v, %v, %v), want not found", gotRun, isTomb, found)
 	}
 	st, ik := idem.lockStripe(acct, "post-close")
 	if got := st.putLocked(ik, rng.NewULID(1_700_000_000_000), false, 1_700_000_000_000); got != nil {
@@ -973,14 +942,7 @@ func TestAuxConcurrentCloseSafety(t *testing.T) {
 	}
 	st.mu.Unlock()
 
-	postClaim := claims.claim(statev2.Metadata{
-		ID: statev2.ID{
-			RunID:      rng.NewULID(1_700_000_000_000),
-			FunctionID: fn,
-			Tenant:     statev2.Tenant{AccountID: acct},
-		},
-		Config: statev2.Config{Idempotency: "post-close"},
-	}, 1_700_000_000_000)
+	postClaim := claims.claimGeneric(testClaimKeyGeneric(acct, fn, rng.NewULID(1_700_000_000_000), "post-close"), 1_700_000_000_000)
 	if postClaim.Claimed() {
 		t.Fatalf("post-close claims.claim acquired unexpectedly")
 	}
@@ -1028,15 +990,7 @@ func TestAuxOffHeapGCProof(t *testing.T) {
 		}
 
 		// Acquire claim and do NOT call Release so all 50,000 claims stay live in claimStore.
-		md := statev2.Metadata{
-			ID: statev2.ID{
-				RunID:      runID,
-				FunctionID: fn,
-				Tenant:     statev2.Tenant{AccountID: acct},
-			},
-			Config: statev2.Config{Idempotency: key},
-		}
-		c := claims.claim(md, nowMS)
+		c := claims.claimGeneric(testClaimKeyGeneric(acct, fn, runID, key), nowMS)
 		if !c.Claimed() {
 			t.Fatalf("claims.claim %d failed to acquire", i)
 		}
@@ -1125,15 +1079,8 @@ func TestAuxPreFaultAndSmallCapacity(t *testing.T) {
 	}
 	st.mu.Unlock()
 
-	md := statev2.Metadata{
-		ID: statev2.ID{
-			RunID:      runID,
-			FunctionID: fn,
-			Tenant:     statev2.Tenant{AccountID: acct},
-		},
-		Config: statev2.Config{Idempotency: "prefault-claim"},
-	}
-	c, err := claims.tryClaim(md, nowMS)
+	ck := testClaimKeyGeneric(acct, fn, runID, "prefault-claim")
+	c, err := claims.tryClaimGeneric(ck, nowMS)
 	if err != nil || !c.Claimed() {
 		t.Fatalf("tryClaim: claimed=%v err=%v", c.Claimed(), err)
 	}
@@ -1142,10 +1089,10 @@ func TestAuxPreFaultAndSmallCapacity(t *testing.T) {
 	idem.PreFault()
 	claims.PreFault()
 
-	if got := idem.lookup(acct, "prefault-key", nowMS+1); got == nil || got.RunID != runID || got.IsTombstone {
-		t.Fatalf("idem entry corrupted by PreFault: %+v", got)
+	if gotRun, isTomb, found := idem.lookupExplicit(acct, "prefault-key", nowMS+1); !found || gotRun != runID || isTomb {
+		t.Fatalf("idem entry corrupted by PreFault: (%v, %v, %v)", gotRun, isTomb, found)
 	}
-	if dup, err := claims.tryClaim(md, nowMS+1); err != nil || dup.Claimed() {
+	if dup, err := claims.tryClaimGeneric(ck, nowMS+1); err != nil || dup.Claimed() {
 		t.Fatalf("claim entry corrupted by PreFault: claimed=%v err=%v", dup.Claimed(), err)
 	}
 

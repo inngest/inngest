@@ -63,7 +63,7 @@ func TestQuarantineWALLostDeletesColdAndNeedsCatchup(t *testing.T) {
 			t.Fatalf("cold block %s was kept over an empty WAL", n)
 		}
 	}
-	if _, err := re.LoadMetadata(context.Background(), id); err == nil {
+	if _, err := extLoadMeta(context.Background(), re, id); err == nil {
 		t.Fatalf("run from the cold blocks is still readable")
 	}
 	logs.mu.Lock()

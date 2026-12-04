@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
 )
 
 // newFencedMarkerTestEngine opens a markerTestEngine fenced, the same as a
@@ -46,16 +46,16 @@ func (m *markerTestEngine) restart(t *testing.T) {
 	m.eng = m.open(t, true)
 }
 
-// claimToken returns the token of the hot claim for md.
-func (m *markerTestEngine) claimToken(t *testing.T, md statev2.Metadata) uint64 {
+// claimToken returns the token of the hot claim for runID.
+func (m *markerTestEngine) claimToken(t *testing.T, runID ulid.ULID) uint64 {
 	t.Helper()
-	ck := claimKeyForMetadata(md)
+	ck := claimKey(makeFenceTestClaimKey(runID, ""))
 	st := m.eng.claims.stripeFor(ck)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	slot := st.findSlotLocked(ck)
 	if slot == NilSlot {
-		t.Fatalf("no hot claim for run %s", md.ID.RunID)
+		t.Fatalf("no hot claim for run %s", runID)
 	}
 	return st.slots[slot].token
 }
@@ -66,14 +66,11 @@ func (m *markerTestEngine) fillCommittedWALAgain(t *testing.T, ctx context.Conte
 	t.Helper()
 	filler := makeFenceTestRunID(seed)
 	for ver := 40; ver < 80; ver++ {
-		if err := m.eng.UpdateMetadata(ctx, filler, statev2.MutableConfig{
-			RequestVersion: ver,
-			StartedAt:      time.Unix(1_700_000_000, 0).UTC(),
-		}); err != nil {
-			t.Fatalf("UpdateMetadata filler %d: %v", ver, err)
+		if err := m.eng.UpdateRecordMeta(ctx, filler, testMetaPatch(int64(ver), time.Unix(1_700_000_000, 0).UTC(), false, false)); err != nil {
+			t.Fatalf("UpdateRecordMeta filler %d: %v", ver, err)
 		}
 	}
-	if err := m.eng.FlushRun(filler.RunID); err != nil {
+	if err := m.eng.FlushRun(filler); err != nil {
 		t.Fatalf("FlushRun filler: %v", err)
 	}
 }
@@ -84,21 +81,22 @@ func (m *markerTestEngine) fillCommittedWALAgain(t *testing.T, ctx context.Conte
 func TestReplayedUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 	cases := []struct {
 		name string
-		op   func(ctx context.Context, eng *Engine, cs statev2.CreateState) error
+		op   func(ctx context.Context, eng *Engine, cs statestore.CreateRecordReq) error
 	}{
 		{
 			name: "delete",
-			op: func(ctx context.Context, eng *Engine, cs statev2.CreateState) error {
-				return eng.Delete(ctx, cs.Metadata.ID)
+			op: func(ctx context.Context, eng *Engine, cs statestore.CreateRecordReq) error {
+				return engDelete(ctx, eng, cs.ID)
 			},
 		},
 		{
 			name: "migrate",
-			op: func(ctx context.Context, eng *Engine, cs statev2.CreateState) error {
-				return testMigrate(ctx, eng, statev2.MigrateState{
-					Metadata: cs.Metadata,
-					Events:   []json.RawMessage{json.RawMessage(`{"name":"test/migrated","data":{}}`)},
-				})
+			op: func(ctx context.Context, eng *Engine, cs statestore.CreateRecordReq) error {
+				mig := cs
+				mig.Events = [][]byte{[]byte(`{"name":"test/migrated","data":{}}`)}
+				mig.ReplaceIfExists = true
+				_, err := eng.CreateRecord(ctx, mig)
+				return err
 			},
 		},
 	}
@@ -110,18 +108,18 @@ func TestReplayedUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 				m := newFencedMarkerTestEngine(t, seed)
 				id := makeFenceTestRunID(seed + 1)
 				cs := makeFenceTestCreateState(id, "replayed-cold-"+tc.name)
-				if _, err := testCreate(ctx, m.eng, cs); err != nil {
+				if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 					t.Fatalf("Create: %v", err)
 				}
 				big, _ := json.Marshal(strings.Repeat("x", 300<<10))
-				if _, err := m.eng.SaveStep(ctx, id, "big", big, 0, ""); err != nil {
-					t.Fatalf("SaveStep: %v", err)
+				if _, err := engAppendItem(ctx, m.eng, id, "big", big, 0); err != nil {
+					t.Fatalf("AppendItem: %v", err)
 				}
-				if err := m.eng.FlushRun(id.RunID); err != nil {
+				if err := m.eng.FlushRun(id); err != nil {
 					t.Fatalf("FlushRun: %v", err)
 				}
-				sp, bi, _ := m.eng.index.tryRLockSprig(id.RunID)
-				_, ent, found := sp.findLocked(bi, id.RunID)
+				sp, bi, _ := m.eng.index.tryRLockSprig(id)
+				_, ent, found := sp.findLocked(bi, id)
 				loc := cold.ColdLoc(ent.ColdLoc)
 				sp.mu.RUnlock()
 				blockID, _, _, isManifest, _ := cold.DecodeColdLoc(loc)
@@ -160,15 +158,15 @@ func TestReplayedUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 
 				if mode != "restart then commit" {
 					m.rollBackTo(t, term, committed, hash)
-					st, err := m.eng.LoadState(ctx, id)
+					st, err := engLoadAll(ctx, m.eng, id)
 					if err != nil {
 						t.Fatalf("committed run after rollback of its %s: %v", tc.name, err)
 					}
 					if len(st.Events) != 1 || !strings.Contains(string(st.Events[0]), "test/event") {
 						t.Fatalf("events after rollback = %s, want the created event", st.Events)
 					}
-					if _, ok := st.Steps["big"]; !ok {
-						t.Fatalf("steps after rollback = %d entries, want the saved step", len(st.Steps))
+					if _, ok := st.Items["big"]; !ok {
+						t.Fatalf("items after rollback = %d entries, want the saved item", len(st.Items))
 					}
 					if after, _ := m.eng.cold.BlockMetaCopy(blockID); after.LiveBytes != before.LiveBytes {
 						t.Fatalf("manifest block LiveBytes = %d after rollback, want %d", after.LiveBytes, before.LiveBytes)
@@ -181,7 +179,7 @@ func TestReplayedUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 				if err := m.eng.FlushTombstones(); err != nil {
 					t.Fatalf("FlushTombstones: %v", err)
 				}
-				if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+				if got := m.eng.unpersistedColdDeleteLSN(id); got != 0 {
 					t.Fatalf("cold delete at LSN %d is not durable after its record committed", got)
 				}
 				if after, _ := m.eng.cold.BlockMetaCopy(blockID); after.LiveBytes >= before.LiveBytes {
@@ -212,30 +210,30 @@ func (m *markerTestEngine) holdUncommitted(staged chan<- uint64, gate <-chan str
 // release of a hot claim waits for its record to commit, a snapshot and a WAL
 // reclaim still read the committed claim.
 func TestUncommittedReleaseKeepsCommittedClaim(t *testing.T) {
-	setup := func(t *testing.T, seed uint64) (*markerTestEngine, statev2.Metadata, uint64) {
+	setup := func(t *testing.T, seed uint64) (*markerTestEngine, ulid.ULID, uint64) {
 		t.Helper()
 		ctx := context.Background()
 		m := newFencedMarkerTestEngine(t, seed)
-		md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-		claim, err := testClaim(ctx, m.eng, md)
+		runID := makeFenceTestRunID(seed + 1)
+		claim, _, err := engAcquireLease(ctx, m.eng, makeFenceTestClaimKey(runID, ""))
 		if err != nil || !claim.Claimed() {
-			t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+			t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
 		}
-		token := m.claimToken(t, md)
+		token := m.claimToken(t, runID)
 		m.fillCommittedWAL(t, ctx, seed+2)
-		return m, md, token
+		return m, runID, token
 	}
 	// releaseInWait starts a release of token and returns when its record is
 	// staged and its wait for the commit has started.  finish ends the wait
 	// without a commit and returns the release error.
-	releaseInWait := func(m *markerTestEngine, md statev2.Metadata, token uint64) (finish func() error) {
+	releaseInWait := func(m *markerTestEngine, runID ulid.ULID, token uint64) (finish func() error) {
 		staged := make(chan uint64, 1)
 		gate := make(chan struct{})
 		m.holdUncommitted(staged, gate)
 		m.commit.Store(false)
 		relErr := make(chan error, 1)
 		go func() {
-			relErr <- testReleaseClaim(context.Background(), m.eng, md, token)
+			relErr <- m.eng.ReleaseLease(context.Background(), makeFenceTestClaimKey(runID, ""), token)
 		}()
 		<-staged
 		return func() error {
@@ -246,66 +244,67 @@ func TestUncommittedReleaseKeepsCommittedClaim(t *testing.T) {
 
 	t.Run("reclaim", func(t *testing.T) {
 		ctx := context.Background()
-		m, md, token := setup(t, 9400)
+		m, runID, token := setup(t, 9400)
 		term, committed, _, hash := m.eng.WALState()
 
-		finish := releaseInWait(m, md, token)
+		finish := releaseInWait(m, runID, token)
 		_, reclaimErr := m.eng.ReclaimWAL(0)
-		requireOutcomeUnknown(t, "ReleaseFinalizationByID", finish())
+		requireOutcomeUnknown(t, "ReleaseLease", finish())
 		if reclaimErr != nil {
 			t.Fatalf("ReclaimWAL: %v", reclaimErr)
 		}
 
 		m.rollBackTo(t, term, committed, hash)
-		other, err := testClaim(ctx, m.eng, md)
+		other, _, err := engAcquireLease(ctx, m.eng, makeFenceTestClaimKey(runID, ""))
 		if err != nil {
-			t.Fatalf("ClaimFinalization after rollback: %v", err)
+			t.Fatalf("AcquireLease after rollback: %v", err)
 		}
 		if other.Claimed() {
-			t.Fatalf("a second ClaimFinalization took the committed claim after rollback of its release")
+			t.Fatalf("a second AcquireLease took the committed claim after rollback of its release")
 		}
 	})
 
 	t.Run("snapshot", func(t *testing.T) {
 		ctx := context.Background()
-		m, md, token := setup(t, 9410)
+		m, runID, token := setup(t, 9410)
 		_, committed, _, _ := m.eng.WALState()
 
-		finish := releaseInWait(m, md, token)
+		finish := releaseInWait(m, runID, token)
 		if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
 			t.Errorf("FlushDirtyForSnapshot: %v", err)
 		}
-		ck := claimKeyForMetadata(md)
+		ck := claimKey(makeFenceTestClaimKey(runID, ""))
 		m.eng.auxSpillMu.Lock()
 		spilled, found, err := m.eng.auxSpill.LookupClaim(ck, m.eng.nowMS())
 		m.eng.auxSpillMu.Unlock()
 		if err != nil || !found || spilled.Token != token || spilled.IsReleased {
 			t.Errorf("snapshot at %d has no committed claim: found=%v token=%d released=%v err=%v", committed, found, spilled.Token, spilled.IsReleased, err)
 		}
-		requireOutcomeUnknown(t, "ReleaseFinalizationByID", finish())
+		requireOutcomeUnknown(t, "ReleaseLease", finish())
 	})
 
 	t.Run("release frees the claim after its record commits", func(t *testing.T) {
 		ctx := context.Background()
-		m, md, token := setup(t, 9420)
+		m, runID, token := setup(t, 9420)
+		ck128 := makeFenceTestClaimKey(runID, "")
 
 		m.commit.Store(false)
-		requireOutcomeUnknown(t, "ReleaseFinalizationByID", testReleaseClaim(ctx, m.eng, md, token))
+		requireOutcomeUnknown(t, "ReleaseLease", m.eng.ReleaseLease(ctx, ck128, token))
 		_, relLSN, _, _ := m.eng.WALState()
-		requireClaimHeld(t, m.eng, md, "after a release with a failed wait")
+		requireClaimHeld(t, m.eng, runID, "after a release with a failed wait")
 		m.commit.Store(true)
 		m.eng.SetCommittedLSN(relLSN)
-		other, err := testClaim(ctx, m.eng, md)
+		other, _, err := engAcquireLease(ctx, m.eng, ck128)
 		if err != nil || !other.Claimed() {
-			t.Fatalf("ClaimFinalization after the release record committed: claimed=%v err=%v", other.Claimed(), err)
+			t.Fatalf("AcquireLease after the release record committed: claimed=%v err=%v", other.Claimed(), err)
 		}
-		otherToken := m.claimToken(t, md)
-		if err := testReleaseClaim(ctx, m.eng, md, otherToken); err != nil {
-			t.Fatalf("ReleaseFinalizationByID: %v", err)
+		otherToken := m.claimToken(t, runID)
+		if err := m.eng.ReleaseLease(ctx, ck128, otherToken); err != nil {
+			t.Fatalf("ReleaseLease: %v", err)
 		}
-		again, err := testClaim(ctx, m.eng, md)
+		again, _, err := engAcquireLease(ctx, m.eng, ck128)
 		if err != nil || !again.Claimed() {
-			t.Fatalf("ClaimFinalization after a committed release: claimed=%v err=%v", again.Claimed(), err)
+			t.Fatalf("AcquireLease after a committed release: claimed=%v err=%v", again.Claimed(), err)
 		}
 	})
 }
@@ -327,24 +326,23 @@ func testReTombstoneKeepsCommittedIdemLSN(t *testing.T, seed uint64, restart boo
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
 	cs := makeFenceTestCreateState(id, "retomb")
-	if _, err := testCreate(ctx, m.eng, cs); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := m.eng.Delete(ctx, id); err != nil {
+	if err := engDelete(ctx, m.eng, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	m.fillCommittedWAL(t, ctx, seed+2)
-	if err := testMigrate(ctx, m.eng, statev2.MigrateState{
-		Metadata: cs.Metadata,
-		Events:   cs.Events,
-	}); err != nil {
+	mig := cs
+	mig.ReplaceIfExists = true
+	if _, err := m.eng.CreateRecord(ctx, mig); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 	m.fillCommittedWALAgain(t, ctx, seed+2)
 	term, committed, _, hash := m.eng.WALState()
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "Delete", m.eng.Delete(ctx, id))
+	requireOutcomeUnknown(t, "Delete", engDelete(ctx, m.eng, id))
 	if restart {
 		m.restart(t)
 		m.eng.Unfence(term)
@@ -355,7 +353,7 @@ func testReTombstoneKeepsCommittedIdemLSN(t *testing.T, seed uint64, restart boo
 
 	m.rollBackTo(t, term, committed, hash)
 	other := makeFenceTestCreateState(makeFenceTestRunID(seed+4), "retomb")
-	if _, err := testCreate(ctx, m.eng, other); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create with the tombstoned key after rollback: err=%v, want ErrIdentifierTombstone", err)
+	if _, err := m.eng.CreateRecord(ctx, other); !errors.Is(err, statestore.ErrTombstoned) {
+		t.Fatalf("Create with the tombstoned key after rollback: err=%v, want ErrTombstoned", err)
 	}
 }

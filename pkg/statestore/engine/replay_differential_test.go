@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/statestore"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -28,8 +26,8 @@ type replayDiffIdem struct {
 
 type replayDiffRun struct {
 	exists   bool
-	idem     string
-	fnVer    int
+	body     string
+	auxVer   int64
 	steps    map[string]string
 	implicit replayDiffIdem
 }
@@ -55,8 +53,8 @@ type replayDiffHarness struct {
 	env      uuid.UUID
 	fn       uuid.UUID
 	keys     []string
-	pool     []statev2.ID
-	allIDs   []statev2.ID
+	pool     []ulid.ULID
+	allIDs   []ulid.ULID
 	history  []string
 	stepSeq  int
 	opSeq    int
@@ -105,26 +103,19 @@ func (h *replayDiffHarness) crash() {
 	}
 }
 
-func (h *replayDiffHarness) newRunID() statev2.ID {
-	id := statev2.ID{
-		RunID:      h.rng.NewULID(uint64(h.clock.NowMS())),
-		FunctionID: h.fn,
-		Tenant: statev2.Tenant{
-			AccountID: h.acct,
-			EnvID:     h.env,
-		},
-	}
+func (h *replayDiffHarness) newRunID() ulid.ULID {
+	id := h.rng.NewULID(uint64(h.clock.NowMS()))
 	h.allIDs = append(h.allIDs, id)
 	return id
 }
 
-func (h *replayDiffHarness) runName(id statev2.ID) string {
+func (h *replayDiffHarness) runName(id ulid.ULID) string {
 	for i, cur := range h.allIDs {
-		if cur.RunID == id.RunID {
+		if cur == id {
 			return fmt.Sprintf("r%d", i)
 		}
 	}
-	return id.RunID.String()
+	return id.String()
 }
 
 // step runs one random operation and returns an error only for results the
@@ -138,13 +129,10 @@ func (h *replayDiffHarness) step() error {
 	roll := h.rng.IntN(100)
 	switch {
 	case roll < 14:
-		_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op, Idempotency: k}),
-			},
-			Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"op":%d}`, op))},
-		})
+		req := testCreateReqFor(id, h.acct, h.fn, k, []byte(fmt.Sprintf(`{"op":%d}`, op)))
+		req.Meta.AuxVersion = int64(op)
+		req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, k, op))
+		_, err := h.eng.CreateRecord(h.ctx, req)
 		h.history = append(h.history, fmt.Sprintf("op=%d Create(%s,%q)=%v", op, h.runName(id), k, err))
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
@@ -152,13 +140,10 @@ func (h *replayDiffHarness) step() error {
 	case roll < 26:
 		// create a fresh run with a key that other runs used before.
 		fresh := h.newRunID()
-		_, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     fresh,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op, Idempotency: k}),
-			},
-			Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"fresh":%d}`, op))},
-		})
+		req := testCreateReqFor(fresh, h.acct, h.fn, k, []byte(fmt.Sprintf(`{"fresh":%d}`, op)))
+		req.Meta.AuxVersion = int64(op)
+		req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, k, op))
+		_, err := h.eng.CreateRecord(h.ctx, req)
 		h.history = append(h.history, fmt.Sprintf("op=%d CreateFresh(%s,%q)=%v", op, h.runName(fresh), k, err))
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
@@ -167,17 +152,13 @@ func (h *replayDiffHarness) step() error {
 			h.pool[h.rng.IntN(len(h.pool))] = fresh
 		}
 	case roll < 46:
-		err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: op, Idempotency: k}),
-			},
-			Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"mig":%d}`, op))},
-			Steps: map[string]json.RawMessage{
-				"m": json.RawMessage(fmt.Sprintf(`{"mig":%d}`, op)),
-			},
-			Stack: []string{"m"},
-		})
+		req := testCreateReqFor(id, h.acct, h.fn, k, []byte(fmt.Sprintf(`{"mig":%d}`, op)))
+		req.Meta.AuxVersion = int64(op)
+		req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, k, op))
+		req.Items = []statestore.KeyedBlob{{ID: "m", Data: []byte(fmt.Sprintf(`{"mig":%d}`, op))}}
+		req.Order = []string{"m"}
+		req.ReplaceIfExists = true
+		_, err := h.eng.CreateRecord(h.ctx, req)
 		h.history = append(h.history, fmt.Sprintf("op=%d Migrate(%s,%q)=%v", op, h.runName(id), k, err))
 		if err != nil {
 			return err
@@ -186,20 +167,20 @@ func (h *replayDiffHarness) step() error {
 		h.stepSeq++
 		sid := fmt.Sprintf("s%d", h.stepSeq)
 		pad := makeIncompressibleJSONString(h.rng, 2+h.rng.IntN(900))
-		_, err := h.eng.SaveStep(h.ctx, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)), 0, "")
+		_, err := engAppendItem(h.ctx, h.eng, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)), 0)
 		h.history = append(h.history, fmt.Sprintf("op=%d SaveStep(%s,%s)=%v", op, h.runName(id), sid, err))
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 	case roll < 72:
-		err := h.eng.Delete(h.ctx, id)
+		err := engDelete(h.ctx, h.eng, id)
 		h.history = append(h.history, fmt.Sprintf("op=%d Delete(%s)=%v", op, h.runName(id), err))
 		if err != nil {
 			return err
 		}
 	case roll < 79:
 		if h.withCold {
-			err := h.eng.FlushRun(id.RunID)
+			err := h.eng.FlushRun(id)
 			h.history = append(h.history, fmt.Sprintf("op=%d FlushRun(%s)=%v", op, h.runName(id), err))
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
@@ -242,19 +223,19 @@ func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
 		idems: make(map[string]replayDiffIdem, len(h.keys)),
 	}
 	for _, id := range h.allIDs {
-		ex, err := eng.Exists(h.ctx, id)
+		ex, err := eng.RecordExists(h.ctx, id)
 		if err != nil {
 			return snap, err
 		}
 		rs := replayDiffRun{exists: ex}
 		if ex {
-			md, err := eng.LoadMetadata(h.ctx, id)
+			meta, _, err := engLoadMeta(h.ctx, eng, id)
 			if err != nil {
 				return snap, err
 			}
-			rs.idem = md.Config.Idempotency
-			rs.fnVer = md.Config.FunctionVersion
-			steps, err := eng.LoadSteps(h.ctx, id)
+			rs.body = string(meta.Body)
+			rs.auxVer = meta.AuxVersion
+			steps, err := engLoadItems(h.ctx, eng, id)
 			if err != nil {
 				return snap, err
 			}
@@ -263,26 +244,26 @@ func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
 				rs.steps[sk] = string(sv)
 			}
 		}
-		imp, err := lookupIdemDigest(eng, implicitIdemKey(id.Tenant.AccountID, id.FunctionID, id.RunID))
+		imp, err := lookupIdemDigest(eng, implicitIdemKey(h.acct, h.fn, id))
 		if err != nil {
 			return snap, err
 		}
 		rs.implicit = imp
-		snap.runs[id.RunID] = rs
+		snap.runs[id] = rs
 	}
 	for _, k := range h.keys {
 		if k == "" {
 			continue
 		}
-		ie, err := testLookupIdem(h.ctx, eng, h.allIDs[0], k)
+		res, err := eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, k))
 		if err != nil {
 			return snap, err
 		}
-		if ie != nil {
+		if res.Status != statestore.TTLKeyNotFound {
 			snap.idems[k] = replayDiffIdem{
 				present:     true,
-				runID:       ie.RunID,
-				isTombstone: ie.IsTombstone,
+				runID:       res.Value,
+				isTombstone: res.Status == statestore.TTLKeyTombstone,
 			}
 		}
 	}
@@ -292,8 +273,8 @@ func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
 func (h *replayDiffHarness) diff(want, got replayDiffSnapshot) string {
 	var out []string
 	for _, id := range h.allIDs {
-		w, g := want.runs[id.RunID], got.runs[id.RunID]
-		if w.exists != g.exists || w.idem != g.idem || w.fnVer != g.fnVer || w.implicit != g.implicit || !stepMapsEqual(w.steps, g.steps) {
+		w, g := want.runs[id], got.runs[id]
+		if w.exists != g.exists || w.body != g.body || w.auxVer != g.auxVer || w.implicit != g.implicit || !stepMapsEqual(w.steps, g.steps) {
 			out = append(out, fmt.Sprintf("%s live=%+v recovered=%+v", h.runName(id), w, g))
 		}
 	}
@@ -314,9 +295,9 @@ func (h *replayDiffHarness) idemString(s replayDiffIdem) string {
 		return "none"
 	}
 	if s.isTombstone {
-		return "tomb:" + h.runName(statev2.ID{RunID: s.runID})
+		return "tomb:" + h.runName(s.runID)
 	}
-	return "live:" + h.runName(statev2.ID{RunID: s.runID})
+	return "live:" + h.runName(s.runID)
 }
 
 // lookupIdemDigest reads one key from the hot table and then the spill tier,

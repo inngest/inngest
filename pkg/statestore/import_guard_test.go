@@ -28,18 +28,10 @@ var nonTestAllowlist = map[string][]string{}
 // internalTestAllowlist maps a package directory (relative to pkg/statestore)
 // to the set of temporarily allowed forbidden imports in internal *_test.go
 // files (those whose package name does not end in "_test").
+// Empty: pkg/statestore/... internal test packages have zero domain dependencies.
 // External black-box *_test packages are exempt because they exercise the
 // pkg/execution/state/statestore adapter end-to-end.
-var internalTestAllowlist = map[string][]string{
-	"engine": {
-		"github.com/inngest/inngest/pkg/constraintapi",
-		"github.com/inngest/inngest/pkg/consts",
-		"github.com/inngest/inngest/pkg/enums",
-		"github.com/inngest/inngest/pkg/execution/state",
-		"github.com/inngest/inngest/pkg/execution/state/redis_state",
-		"github.com/inngest/inngest/pkg/execution/state/v2",
-	},
-}
+var internalTestAllowlist = map[string][]string{}
 
 func isForbiddenImport(imp string) bool {
 	for _, prefix := range forbiddenImportPrefixes {

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
 )
 
 // requireNeedsCatchupMarker checks NeedsCatchup and the install.inprogress
@@ -42,10 +42,10 @@ func TestWALLostNeedsCatchupSurvivesRestarts(t *testing.T) {
 	seed := uint64(11100)
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "wal-lost")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "wal-lost")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
 	if err := m.eng.Close(); err != nil {
@@ -59,7 +59,7 @@ func TestWALLostNeedsCatchupSurvivesRestarts(t *testing.T) {
 	requireNeedsCatchupMarker(t, m, true, "second open before a catchup")
 	m.restart(t)
 	requireNeedsCatchupMarker(t, m, true, "third open before a catchup")
-	if _, err := m.eng.LoadState(ctx, id); err == nil {
+	if _, err := engLoadAll(ctx, m.eng, id); err == nil {
 		t.Fatalf("run from the lost history is still loaded")
 	}
 
@@ -90,12 +90,12 @@ func TestWALLostWithAuxOnlyNeedsCatchup(t *testing.T) {
 	ctx := context.Background()
 	seed := uint64(11200)
 	m := newFencedMarkerTestEngine(t, seed)
-	md := statev2.Metadata{ID: makeFenceTestRunID(seed + 1)}
-	claim, err := testClaim(ctx, m.eng, md)
+	runID := makeFenceTestRunID(seed + 1)
+	claim, _, err := engAcquireLease(ctx, m.eng, makeFenceTestClaimKey(runID, ""))
 	if err != nil || !claim.Claimed() {
-		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+		t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
 	}
-	token := m.claimToken(t, md)
+	token := m.claimToken(t, runID)
 	_, committed, _, _ := m.eng.WALState()
 	if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot: %v", err)
@@ -106,7 +106,7 @@ func TestWALLostWithAuxOnlyNeedsCatchup(t *testing.T) {
 
 	m.restart(t)
 	requireNeedsCatchupMarker(t, m, false, "open with the WAL")
-	requireAuxClaimActive(t, m.eng, md, token, "after a restart with the WAL")
+	requireAuxClaimActive(t, m.eng, runID, token, "after a restart with the WAL")
 	if err := m.eng.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -122,37 +122,38 @@ func TestWALLostWithAuxOnlyNeedsCatchup(t *testing.T) {
 // setupSecondColdDelete makes a cold run, migrates it with a failed wait,
 // commits the Migrate with a write on another run, and flushes the migrated
 // run to cold again.  the Migrate cold delete still waits.
-func setupSecondColdDelete(t *testing.T, seed uint64) (*markerTestEngine, statev2.ID) {
+func setupSecondColdDelete(t *testing.T, seed uint64) (*markerTestEngine, ulid.ULID) {
 	t.Helper()
 	ctx := context.Background()
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
 	cs := makeFenceTestCreateState(id, "second-cold-delete")
-	if _, err := testCreate(ctx, m.eng, cs); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	big, _ := json.Marshal(strings.Repeat("x", 300<<10))
-	if _, err := m.eng.SaveStep(ctx, id, "big", big, 0, ""); err != nil {
-		t.Fatalf("SaveStep: %v", err)
+	if _, err := engAppendItem(ctx, m.eng, id, "big", big, 0); err != nil {
+		t.Fatalf("AppendItem: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "Migrate", testMigrate(ctx, m.eng, statev2.MigrateState{
-		Metadata: cs.Metadata,
-		Events:   []json.RawMessage{json.RawMessage(`{"name":"test/migrated","data":{}}`)},
-	}))
+	mig := cs
+	mig.Events = [][]byte{[]byte(`{"name":"test/migrated","data":{}}`)}
+	mig.ReplaceIfExists = true
+	_, migErr := m.eng.CreateRecord(ctx, mig)
+	requireOutcomeUnknown(t, "Migrate", migErr)
 	m.commit.Store(true)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(makeFenceTestRunID(seed+5), "other")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(makeFenceTestRunID(seed+5), "other")); err != nil {
 		t.Fatalf("Create other: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun after migrate: %v", err)
 	}
-	sp, bi, _ := m.eng.index.tryRLockSprig(id.RunID)
-	_, ent, found := sp.findLocked(bi, id.RunID)
+	sp, bi, _ := m.eng.index.tryRLockSprig(id)
+	_, ent, found := sp.findLocked(bi, id)
 	loc := cold.ColdLoc(ent.ColdLoc)
 	sp.mu.RUnlock()
 	if !found || loc.IsZero() {
@@ -164,10 +165,10 @@ func setupSecondColdDelete(t *testing.T, seed uint64) (*markerTestEngine, statev
 	return m, id
 }
 
-func waitingColdDeletes(m *markerTestEngine, id statev2.ID) int {
+func waitingColdDeletes(m *markerTestEngine, id ulid.ULID) int {
 	m.eng.tombMu.Lock()
 	defer m.eng.tombMu.Unlock()
-	return len(m.eng.coldDeletesAwaitingCommit[id.RunID])
+	return len(m.eng.coldDeletesAwaitingCommit[id])
 }
 
 // a run already has a cold delete that waits for commit.  a Delete with a
@@ -181,7 +182,7 @@ func TestSecondUncommittedColdDeleteWaits(t *testing.T) {
 	term, committed, _, hash := m.eng.WALState()
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "Delete", m.eng.Delete(ctx, id))
+	requireOutcomeUnknown(t, "Delete", engDelete(ctx, m.eng, id))
 	if n := m.eng.cold.PendingTombstones(); n != pendingBefore {
 		t.Fatalf("cold store pending tombstones %d -> %d after an uncommitted Delete", pendingBefore, n)
 	}
@@ -191,7 +192,7 @@ func TestSecondUncommittedColdDeleteWaits(t *testing.T) {
 
 	m.rollBackTo(t, term, committed, hash)
 	for i := 0; i < 4; i++ {
-		if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(makeFenceTestRunID(seed+20+uint64(i)), fmt.Sprintf("after-%d", i))); err != nil {
+		if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(makeFenceTestRunID(seed+20+uint64(i)), fmt.Sprintf("after-%d", i))); err != nil {
 			t.Fatalf("Create after rollback: %v", err)
 		}
 	}
@@ -201,7 +202,7 @@ func TestSecondUncommittedColdDeleteWaits(t *testing.T) {
 	term2, _, _, _ := m.eng.WALState()
 	m.restart(t)
 	m.eng.Unfence(term2)
-	st, err := m.eng.LoadState(ctx, id)
+	st, err := engLoadAll(ctx, m.eng, id)
 	if err != nil {
 		t.Fatalf("committed migrated run after rollback and restart: %v", err)
 	}
@@ -218,9 +219,9 @@ func TestSecondColdDeleteRunsAfterCommit(t *testing.T) {
 	m, id := setupSecondColdDelete(t, seed)
 
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "Delete", m.eng.Delete(ctx, id))
+	requireOutcomeUnknown(t, "Delete", engDelete(ctx, m.eng, id))
 	m.commit.Store(true)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(makeFenceTestRunID(seed+6), "commit")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(makeFenceTestRunID(seed+6), "commit")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	if err := m.eng.FlushTombstones(); err != nil {
@@ -229,13 +230,13 @@ func TestSecondColdDeleteRunsAfterCommit(t *testing.T) {
 	if n := waitingColdDeletes(m, id); n != 0 {
 		t.Fatalf("waiting cold deletes after the commit = %d, want 0", n)
 	}
-	if _, err := m.eng.LoadState(ctx, id); err == nil {
+	if _, err := engLoadAll(ctx, m.eng, id); err == nil {
 		t.Fatalf("deleted run loads after the commit")
 	}
 	term, _, _, _ := m.eng.WALState()
 	m.restart(t)
 	m.eng.Unfence(term)
-	if _, err := m.eng.LoadState(ctx, id); err == nil {
+	if _, err := engLoadAll(ctx, m.eng, id); err == nil {
 		t.Fatalf("deleted run loads after a restart")
 	}
 }
@@ -248,10 +249,10 @@ func TestWALResetToZeroWithColdNeedsCatchup(t *testing.T) {
 	seed := uint64(11500)
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "wal-reset")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "wal-reset")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
 	if err := m.eng.Close(); err != nil {
@@ -271,7 +272,7 @@ func TestWALResetToZeroWithColdNeedsCatchup(t *testing.T) {
 
 	m.eng = m.open(t, true)
 	requireNeedsCatchupMarker(t, m, true, "open after a WAL reset to LSN 0")
-	if _, err := m.eng.LoadState(ctx, id); err == nil {
+	if _, err := engLoadAll(ctx, m.eng, id); err == nil {
 		t.Fatalf("run from the old history is still loaded")
 	}
 }
@@ -283,12 +284,12 @@ func TestRebuildAllKeepsCommitPoint(t *testing.T) {
 	seed := uint64(11600)
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "rebuild-all")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "rebuild-all")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	m.commit.Store(false)
-	_, err := m.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0, "")
-	requireOutcomeUnknown(t, "SaveStep", err)
+	_, err := engAppendItem(ctx, m.eng, id, "s1", []byte(`"v1"`), 0)
+	requireOutcomeUnknown(t, "AppendItem", err)
 	committed := m.eng.CommittedLSN()
 	if _, dur, _, _ := m.eng.WALState(); dur <= committed {
 		t.Fatalf("durable LSN %d, want above the commit point %d", dur, committed)
@@ -310,7 +311,7 @@ func TestRebuildAllKeepsCommitPoint(t *testing.T) {
 func TestFailedColdDeleteKeepsEarlierPin(t *testing.T) {
 	seed := uint64(11700)
 	m := newFencedMarkerTestEngine(t, seed)
-	run := makeFenceTestRunID(seed + 1).RunID
+	run := makeFenceTestRunID(seed + 1)
 	m.eng.recordUnpersistedColdDelete(run, 10, 1)
 	m.eng.markQueuedColdDelete(run, 1)
 	m.eng.recordUnpersistedColdDelete(run, 20, 2)
@@ -319,7 +320,7 @@ func TestFailedColdDeleteKeepsEarlierPin(t *testing.T) {
 		t.Fatalf("pin after the failed cold delete = %d, want the earlier pin 10", got)
 	}
 
-	other := makeFenceTestRunID(seed + 2).RunID
+	other := makeFenceTestRunID(seed + 2)
 	m.eng.recordUnpersistedColdDelete(other, 30, 1)
 	m.eng.clearUnpersistedColdDelete(other, 1, 30)
 	if got := m.eng.unpersistedColdDeleteLSN(other); got != 0 {
@@ -334,10 +335,10 @@ func TestRebuildAllPreservesCommitAfterFullReclaim(t *testing.T) {
 	seed := uint64(11800)
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "reclaim-rebuild")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "reclaim-rebuild")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
 	m.fillCommittedWAL(t, ctx, seed+2)
@@ -370,13 +371,13 @@ func TestWALLostWithColdTombstoneOnlyNeedsCatchup(t *testing.T) {
 	seed := uint64(11900)
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "cold-tomb-only")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "cold-tomb-only")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
-	if err := m.eng.Delete(ctx, id); err != nil {
+	if err := engDelete(ctx, m.eng, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if err := m.eng.FlushTombstones(); err != nil {
@@ -403,7 +404,7 @@ func TestWALLostWithColdTombstoneOnlyNeedsCatchup(t *testing.T) {
 func TestPartialTombstoneFlushKeepsNewerPin(t *testing.T) {
 	seed := uint64(11950)
 	m := newFencedMarkerTestEngine(t, seed)
-	run := makeFenceTestRunID(seed + 1).RunID
+	run := makeFenceTestRunID(seed + 1)
 
 	m.eng.recordUnpersistedColdDelete(run, 10, 1)
 	m.eng.markQueuedColdDelete(run, 1)
@@ -441,10 +442,10 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 		seed := uint64(11960)
 		m := newFencedMarkerTestEngine(t, seed)
 		id := makeFenceTestRunID(seed + 1)
-		if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "del-unknown")); err != nil {
+		if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "del-unknown")); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if err := m.eng.FlushRun(id.RunID); err != nil {
+		if err := m.eng.FlushRun(id); err != nil {
 			t.Fatalf("FlushRun: %v", err)
 		}
 
@@ -459,7 +460,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 			return nil
 		}))
 
-		err := m.eng.Delete(ctx, id)
+		err := engDelete(ctx, m.eng, id)
 		if !errors.Is(err, ErrMutationOutcomeUnknown) || !errors.Is(err, quorumErr) {
 			t.Fatalf("Delete err = %v, want ErrMutationOutcomeUnknown wrapping %v", err, quorumErr)
 		}
@@ -470,7 +471,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 		if n := m.eng.cold.PendingTombstones(); n != 0 {
 			t.Fatalf("PendingTombstones while uncommitted = %d, want 0", n)
 		}
-		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != delLSN {
+		if got := m.eng.unpersistedColdDeleteLSN(id); got != delLSN {
 			t.Fatalf("unpersistedColdDeleteLSN while uncommitted = %d, want %d", got, delLSN)
 		}
 
@@ -480,13 +481,13 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 		if _, err := m.eng.ReclaimWAL(0); err != nil {
 			t.Fatalf("ReclaimWAL after commit: %v", err)
 		}
-		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+		if got := m.eng.unpersistedColdDeleteLSN(id); got != 0 {
 			t.Fatalf("unpersistedColdDeleteLSN after commit+ReclaimWAL = %d, want 0", got)
 		}
 		if cp := m.eng.CheckpointLSN(); cp <= delLSN {
 			t.Fatalf("CheckpointLSN = %d, want > delLSN %d (coldTombPending must not wedge)", cp, delLSN)
 		}
-		if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+		if m.eng.cold.MaxTombstoneGen(id) == 0 {
 			t.Fatalf("expected cold tombstone to be recorded for deleted run")
 		}
 	})
@@ -497,10 +498,10 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 		m := newFencedMarkerTestEngine(t, seed)
 		id := makeFenceTestRunID(seed + 1)
 		cs := makeFenceTestCreateState(id, "mig-unknown")
-		if _, err := testCreate(ctx, m.eng, cs); err != nil {
+		if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if err := m.eng.FlushRun(id.RunID); err != nil {
+		if err := m.eng.FlushRun(id); err != nil {
 			t.Fatalf("FlushRun: %v", err)
 		}
 
@@ -513,10 +514,9 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 			return nil
 		}))
 
-		err := testMigrate(ctx, m.eng, statev2.MigrateState{
-			Metadata: cs.Metadata,
-			Events:   cs.Events,
-		})
+		mig := cs
+		mig.ReplaceIfExists = true
+		_, err := m.eng.CreateRecord(ctx, mig)
 		if !errors.Is(err, ErrMutationOutcomeUnknown) || !errors.Is(err, quorumErr) {
 			t.Fatalf("Migrate err = %v, want ErrMutationOutcomeUnknown wrapping %v", err, quorumErr)
 		}
@@ -525,26 +525,26 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 		if n := m.eng.cold.PendingTombstones(); n != 0 {
 			t.Fatalf("PendingTombstones while uncommitted = %d, want 0", n)
 		}
-		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != migLSN {
+		if got := m.eng.unpersistedColdDeleteLSN(id); got != migLSN {
 			t.Fatalf("unpersistedColdDeleteLSN while uncommitted = %d, want %d", got, migLSN)
 		}
 
 		// Commit Migrate, flush the migrated hot run, and reclaim WAL: the old
 		// cold copy's tombstone must be recorded and unpersistedColdDeletes cleared.
 		m.eng.SetCommittedLSN(migLSN)
-		if err := m.eng.FlushRun(id.RunID); err != nil {
+		if err := m.eng.FlushRun(id); err != nil {
 			t.Fatalf("FlushRun migrated run: %v", err)
 		}
 		if _, err := m.eng.ReclaimWAL(0); err != nil {
 			t.Fatalf("ReclaimWAL after commit: %v", err)
 		}
-		if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+		if got := m.eng.unpersistedColdDeleteLSN(id); got != 0 {
 			t.Fatalf("unpersistedColdDeleteLSN after commit+ReclaimWAL = %d, want 0", got)
 		}
 		if cp := m.eng.CheckpointLSN(); cp <= migLSN {
 			t.Fatalf("CheckpointLSN = %d, want > migLSN %d", cp, migLSN)
 		}
-		if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+		if m.eng.cold.MaxTombstoneGen(id) == 0 {
 			t.Fatalf("expected cold tombstone to be recorded for migrated run's old cold copy")
 		}
 	})
@@ -564,14 +564,14 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 				m := newFencedMarkerTestEngine(t, seed)
 				id := makeFenceTestRunID(seed + 1)
 				cs := makeFenceTestCreateState(id, "delrun-err-"+name)
-				if _, err := testCreate(ctx, m.eng, cs); err != nil {
+				if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 					t.Fatalf("Create: %v", err)
 				}
-				if err := m.eng.FlushRun(id.RunID); err != nil {
+				if err := m.eng.FlushRun(id); err != nil {
 					t.Fatalf("FlushRun: %v", err)
 				}
-				sp, bi, _ := m.eng.index.tryRLockSprig(id.RunID)
-				_, ent, found := sp.findLocked(bi, id.RunID)
+				sp, bi, _ := m.eng.index.tryRLockSprig(id)
+				_, ent, found := sp.findLocked(bi, id)
 				oldLoc := cold.ColdLoc(ent.ColdLoc)
 				sp.mu.RUnlock()
 				if !found || oldLoc.IsZero() {
@@ -590,12 +590,11 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 
 				var opErr error
 				if isMigrate {
-					opErr = testMigrate(ctx, m.eng, statev2.MigrateState{
-						Metadata: cs.Metadata,
-						Events:   cs.Events,
-					})
+					mig := cs
+					mig.ReplaceIfExists = true
+					_, opErr = m.eng.CreateRecord(ctx, mig)
 				} else {
-					opErr = m.eng.Delete(ctx, id)
+					opErr = engDelete(ctx, m.eng, id)
 				}
 				if !errors.Is(opErr, cold.ErrColdHalted) {
 					t.Fatalf("%s err = %v, want cold.ErrColdHalted", name, opErr)
@@ -605,10 +604,10 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 				// The WAL pin and deferred cold delete must stay retained so
 				// recovery/retry queues the tombstone instead of stranding
 				// coldTombPending or dropping the tombstone.
-				if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != opLSN {
+				if got := m.eng.unpersistedColdDeleteLSN(id); got != opLSN {
 					t.Fatalf("unpersistedColdDeleteLSN = %d, want %d", got, opLSN)
 				}
-				if !m.eng.coldDeleteAwaitingCommitFor(id.RunID, oldLoc) {
+				if !m.eng.coldDeleteAwaitingCommitFor(id, oldLoc) {
 					t.Fatalf("expected failed DeleteRunWithLSN to retain entry in coldDeletesAwaitingCommit")
 				}
 
@@ -627,20 +626,20 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 				m.eng.cold = reopenedCold
 
 				if isMigrate {
-					if err := m.eng.FlushRun(id.RunID); err != nil {
+					if err := m.eng.FlushRun(id); err != nil {
 						t.Fatalf("FlushRun after cold recovery: %v", err)
 					}
 				}
 				if _, err := m.eng.ReclaimWAL(0); err != nil {
 					t.Fatalf("ReclaimWAL after cold recovery: %v", err)
 				}
-				if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+				if got := m.eng.unpersistedColdDeleteLSN(id); got != 0 {
 					t.Fatalf("unpersistedColdDeleteLSN after recovery+ReclaimWAL = %d, want 0", got)
 				}
 				if cp := m.eng.CheckpointLSN(); cp <= opLSN {
 					t.Fatalf("CheckpointLSN = %d, want > opLSN %d", cp, opLSN)
 				}
-				if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+				if m.eng.cold.MaxTombstoneGen(id) == 0 {
 					t.Fatalf("expected cold tombstone after retry")
 				}
 			})
@@ -666,10 +665,10 @@ func TestFlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
 	seed := uint64(12000)
 	m := newFencedMarkerTestEngine(t, seed)
 	id := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "snap-deferred-del")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "snap-deferred-del")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := m.eng.FlushRun(id.RunID); err != nil {
+	if err := m.eng.FlushRun(id); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
 
@@ -693,7 +692,7 @@ func TestFlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
 
 	delDone := make(chan error, 1)
 	go func() {
-		delDone <- m.eng.Delete(ctx, id)
+		delDone <- engDelete(ctx, m.eng, id)
 	}()
 	delLSN := <-delStaged
 
@@ -728,10 +727,10 @@ func TestFlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
 
 	// The deferred cold delete MUST have been queued and flushed into the
 	// snapshot before FlushDirtyForSnapshot returned.
-	if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+	if got := m.eng.unpersistedColdDeleteLSN(id); got != 0 {
 		t.Fatalf("unpersistedColdDeleteLSN after FlushDirtyForSnapshot = %d, want 0", got)
 	}
-	if m.eng.cold.MaxTombstoneGen(id.RunID) == 0 {
+	if m.eng.cold.MaxTombstoneGen(id) == 0 {
 		t.Fatalf("expected cold tombstone to be durably flushed by FlushDirtyForSnapshot")
 	}
 }
@@ -746,10 +745,10 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	m := newFencedMarkerTestEngine(t, seed)
 
 	idTarget := makeFenceTestRunID(seed + 1)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(idTarget, "del-pin-target")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(idTarget, "del-pin-target")); err != nil {
 		t.Fatalf("Create(target): %v", err)
 	}
-	if err := m.eng.FlushRun(idTarget.RunID); err != nil {
+	if err := m.eng.FlushRun(idTarget); err != nil {
 		t.Fatalf("FlushRun(target): %v", err)
 	}
 
@@ -757,16 +756,16 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	// sealed, the block is heavily dead and immediately eligible for DefragStep.
 	for i := 0; i < 8; i++ {
 		fid := makeFenceTestRunID(seed + 10 + uint64(i))
-		if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(fid, fmt.Sprintf("del-pin-fill-%d", i))); err != nil {
+		if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(fid, fmt.Sprintf("del-pin-fill-%d", i))); err != nil {
 			t.Fatalf("Create(fill %d): %v", i, err)
 		}
-		if _, err := m.eng.SaveStep(ctx, fid, "pad", []byte(`"`+strings.Repeat("a", 8192)+`"`), 0, ""); err != nil {
-			t.Fatalf("SaveStep(fill %d): %v", i, err)
+		if _, err := engAppendItem(ctx, m.eng, fid, "pad", []byte(`"`+strings.Repeat("a", 8192)+`"`), 0); err != nil {
+			t.Fatalf("AppendItem(fill %d): %v", i, err)
 		}
-		if err := m.eng.FlushRun(fid.RunID); err != nil {
+		if err := m.eng.FlushRun(fid); err != nil {
 			t.Fatalf("FlushRun(fill %d): %v", i, err)
 		}
-		if err := m.eng.Delete(ctx, fid); err != nil {
+		if err := engDelete(ctx, m.eng, fid); err != nil {
 			t.Fatalf("Delete(fill %d): %v", i, err)
 		}
 	}
@@ -778,8 +777,8 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	}
 
 	// Record target's cold block location before Delete.
-	sp, bi, _ := m.eng.index.tryRLockSprig(idTarget.RunID)
-	_, ent, found := sp.findLocked(bi, idTarget.RunID)
+	sp, bi, _ := m.eng.index.tryRLockSprig(idTarget)
+	_, ent, found := sp.findLocked(bi, idTarget)
 	origLoc := cold.ColdLoc(ent.ColdLoc)
 	sp.mu.RUnlock()
 	if !found || origLoc.IsZero() {
@@ -811,7 +810,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 
 	delDone := make(chan error, 1)
 	go func() {
-		delDone <- m.eng.Delete(ctx, idTarget)
+		delDone <- engDelete(ctx, m.eng, idTarget)
 	}()
 	delLSN := <-delStaged
 
@@ -824,12 +823,12 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 		// Return without calling waitLocal so local WAL durability stays < delLSN.
 		return errors.New("skip local sync")
 	}))
-	_, _ = testCreate(ctx, m.eng, makeFenceTestCreateState(idTarget, "del-pin-recreate"))
+	_, _ = m.eng.CreateRecord(ctx, makeFenceTestCreateState(idTarget, "del-pin-recreate"))
 
 	// Verify Create reused the slot (run is now TierHot with ColdLoc==0, so
 	// syncMeta no longer carries coldTombPending or DeleteLSN).
-	sp, bi, _ = m.eng.index.tryRLockSprig(idTarget.RunID)
-	_, curEnt, curFound := sp.findLocked(bi, idTarget.RunID)
+	sp, bi, _ = m.eng.index.tryRLockSprig(idTarget)
+	_, curEnt, curFound := sp.findLocked(bi, idTarget)
 	sp.mu.RUnlock()
 	if !curFound || curEnt.TierState != TierHot || curEnt.ColdLoc != 0 {
 		close(delResume)
@@ -838,7 +837,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 
 	// Even though Create wiped syncMeta on the tombstone slot, the unpersisted
 	// cold delete pin recorded under sp.mu MUST still protect delLSN!
-	if got := m.eng.unpersistedColdDeleteLSN(idTarget.RunID); got != delLSN {
+	if got := m.eng.unpersistedColdDeleteLSN(idTarget); got != delLSN {
 		close(delResume)
 		t.Fatalf("unpersistedColdDeleteLSN after Delete+Create reuse = %d, want %d (delErr=%v)", got, delLSN, <-delDone)
 	}
@@ -852,7 +851,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 		close(delResume)
 		t.Fatalf("DefragStep: %v (delErr=%v)", err, <-delDone)
 	}
-	if !m.eng.cold.HasOnDiskBlocks(idTarget.RunID) {
+	if !m.eng.cold.HasOnDiskBlocks(idTarget) {
 		close(delResume)
 		t.Fatalf("DefragStep dropped idTarget's old cold record before Delete WAL record became durable (res=%+v, err=%v, delErr=%v)", res, err, <-delDone)
 	}
@@ -865,7 +864,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	if err := m.eng.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones: %v", err)
 	}
-	if got := m.eng.unpersistedColdDeleteLSN(idTarget.RunID); got != 0 {
+	if got := m.eng.unpersistedColdDeleteLSN(idTarget); got != 0 {
 		t.Fatalf("unpersistedColdDeleteLSN after Delete+FlushTombstones = %d, want 0", got)
 	}
 }

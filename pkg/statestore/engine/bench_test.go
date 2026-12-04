@@ -3,17 +3,17 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/consts"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/oklog/ulid/v2"
 )
 
 // atomicBenchClock is a lock-free sys.Clock for parallel benchmarks that lets
@@ -36,11 +36,26 @@ func (c *atomicBenchClock) NowMS() int64 { return c.ms.Load() }
 
 func (c *atomicBenchClock) Now() time.Time { return time.UnixMilli(c.ms.Load()).UTC() }
 
+var benchMetaBody = []byte(`{"fn":"00000000-0000-0000-0000-000000000001","fv":1,"sp":"0123456789abcdef"}`)
+
+func makeBenchCreateReq(id ulid.ULID, acct, fn uuid.UUID, key string, events [][]byte) statestore.CreateRecordReq {
+	return statestore.CreateRecordReq{
+		ID: id,
+		Meta: statestore.RecordMeta{
+			ID:         id,
+			Body:       benchMetaBody,
+			AuxVersion: 2,
+		},
+		Events: events,
+		Keys:   testKeysGeneric(id, acct, fn, key),
+	}
+}
+
 // TestOffHeapGCProof proves that:
 //  1. Storing tens of megabytes of live runs inside Engine's off-heap mmap arena
 //     keeps Go's runtime.MemStats.HeapAlloc tiny.
-//  2. Running 50,000 Create + ClaimFinalization + Delete cycles (mix of explicit
-//     and empty idempotency keys) grows Go's HeapAlloc by < 2 MiB, proving
+//  2. Running 50,000 Create + AcquireLease + Delete cycles (mix of explicit
+//     and implicit idempotency keys) grows Go's HeapAlloc by < 2 MiB, proving
 //     idemStore and claimStore hold zero per-entry Go heap pointers.
 func TestOffHeapGCProof(t *testing.T) {
 	t.Run("LiveRunsOffHeap", func(t *testing.T) {
@@ -51,7 +66,6 @@ func TestOffHeapGCProof(t *testing.T) {
 			WithClock(clock),
 			WithArenaBytes(192<<20),
 			WithMaxRuns(16384),
-
 			WithKeyTTL(24*time.Hour),
 			WithClaimTTL(24*time.Hour),
 		)
@@ -66,8 +80,6 @@ func TestOffHeapGCProof(t *testing.T) {
 
 		ctx := context.Background()
 		acct := rng.NewUUID()
-		env := rng.NewUUID()
-		app := rng.NewUUID()
 		fn := rng.NewUUID()
 
 		// Insert 1,500 live runs, each with ~32 KB of step payloads = ~48 MiB of live run data off-heap.
@@ -78,30 +90,17 @@ func TestOffHeapGCProof(t *testing.T) {
 		)
 		payload := bytes.Repeat([]byte("x"), stepBodySize)
 		payload[0], payload[len(payload)-1] = '"', '"'
+		evts := [][]byte{[]byte(`{"name":"gc/proof"}`)}
 
-		ids := make([]statev2.ID, 0, numRuns)
+		ids := make([]ulid.ULID, 0, numRuns)
 		for i := 0; i < numRuns; i++ {
-			id := statev2.ID{
-				RunID:      rng.NewULID(uint64(clock.NowMS())),
-				FunctionID: fn,
-				Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
-			}
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  consts.RequestVersionUnknown,
-						ScheduledAt:     clock.Now(),
-					}),
-				},
-				Events: []json.RawMessage{json.RawMessage(`{"name":"gc/proof"}`)},
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evts)); err != nil {
 				t.Fatalf("Create %d: %v", i, err)
 			}
 			for s := 0; s < stepsPerRun; s++ {
-				if _, err := eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", s), payload, 0, ""); err != nil {
-					t.Fatalf("SaveStep %d/%d: %v", i, s, err)
+				if _, err := engAppendItem(ctx, eng, id, fmt.Sprintf("s-%d", s), payload, 0); err != nil {
+					t.Fatalf("AppendItem %d/%d: %v", i, s, err)
 				}
 			}
 			ids = append(ids, id)
@@ -129,7 +128,7 @@ func TestOffHeapGCProof(t *testing.T) {
 		}
 
 		for _, id := range ids {
-			if err := eng.Delete(ctx, id); err != nil {
+			if err := engDelete(ctx, eng, id); err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
 		}
@@ -149,7 +148,6 @@ func TestOffHeapGCProof(t *testing.T) {
 			WithMaxIdemEntries(131072),
 			WithMaxClaimEntries(131072),
 			WithTombstoneTTL(time.Second),
-
 			WithKeyTTL(24*time.Hour),
 			WithClaimTTL(24*time.Hour),
 		)
@@ -160,29 +158,20 @@ func TestOffHeapGCProof(t *testing.T) {
 
 		ctx := context.Background()
 		acct := rng.NewUUID()
-		env := rng.NewUUID()
-		app := rng.NewUUID()
 		fn := rng.NewUUID()
-		evt := []json.RawMessage{json.RawMessage(`{"name":"gc/churn"}`)}
+		evt := [][]byte{[]byte(`{"name":"gc/churn"}`)}
 
 		// Warm up reusable Go runtime caches before taking baseline measurement.
 		for i := 0; i < 256; i++ {
-			id := statev2.ID{
-				RunID:      rng.NewULID(uint64(clock.NowMS())),
-				FunctionID: fn,
-				Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
-			}
-			md := statev2.Metadata{
-				ID:     id,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("warm-%d", i)}),
-			}
-			if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			key := fmt.Sprintf("warm-%d", i)
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, key, evt)); err != nil {
 				t.Fatalf("warmup Create %d: %v", i, err)
 			}
-			if _, err := testClaim(ctx, eng, md); err != nil {
-				t.Fatalf("warmup ClaimFinalization %d: %v", i, err)
+			if _, err := eng.AcquireLease(ctx, testClaimKey128(acct, fn, id, key)); err != nil {
+				t.Fatalf("warmup AcquireLease %d: %v", i, err)
 			}
-			if err := eng.Delete(ctx, id); err != nil {
+			if err := engDelete(ctx, eng, id); err != nil {
 				t.Fatalf("warmup Delete %d: %v", i, err)
 			}
 		}
@@ -197,32 +186,19 @@ func TestOffHeapGCProof(t *testing.T) {
 			if i%5000 == 0 {
 				clock.Advance(2 * time.Second)
 			}
-			id := statev2.ID{
-				RunID:      rng.NewULID(uint64(clock.NowMS())),
-				FunctionID: fn,
-				Tenant:     statev2.Tenant{AppID: app, EnvID: env, AccountID: acct},
-			}
+			id := rng.NewULID(uint64(clock.NowMS()))
 			idemKey := ""
 			if i%2 == 0 {
 				idemKey = fmt.Sprintf("churn-k-%d", i)
 			}
-			md := statev2.Metadata{
-				ID: id,
-				Config: *statev2.InitConfig(&statev2.Config{
-					FunctionVersion: 1,
-					RequestVersion:  consts.RequestVersionUnknown,
-					ScheduledAt:     clock.Now(),
-					Idempotency:     idemKey,
-				}),
-			}
-			if _, err := testCreate(ctx, eng, statev2.CreateState{Metadata: md, Events: evt}); err != nil {
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, idemKey, evt)); err != nil {
 				t.Fatalf("Create %d: %v", i, err)
 			}
-			claim, err := testClaim(ctx, eng, md)
-			if err != nil || !claim.Claimed() {
-				t.Fatalf("ClaimFinalization %d = (%v, %v), want (true, nil)", i, claim.Claimed(), err)
+			lease, err := eng.AcquireLease(ctx, testClaimKey128(acct, fn, id, idemKey))
+			if err != nil || !lease.Acquired {
+				t.Fatalf("AcquireLease %d = (%v, %v), want (true, nil)", i, lease.Acquired, err)
 			}
-			if err := eng.Delete(ctx, id); err != nil {
+			if err := engDelete(ctx, eng, id); err != nil {
 				t.Fatalf("Delete %d: %v", i, err)
 			}
 		}
@@ -237,7 +213,7 @@ func TestOffHeapGCProof(t *testing.T) {
 			heapDeltaBytes = int64(after.HeapAlloc - before.HeapAlloc)
 		}
 		heapDeltaMB := float64(heapDeltaBytes) / (1 << 20)
-		t.Logf("50k Create+ClaimFinalization+Delete cycles: Go HeapAlloc delta=%.3f MiB (before=%.2f MiB, after=%.2f MiB)",
+		t.Logf("50k Create+AcquireLease+Delete cycles: Go HeapAlloc delta=%.3f MiB (before=%.2f MiB, after=%.2f MiB)",
 			heapDeltaMB, float64(before.HeapAlloc)/(1<<20), float64(after.HeapAlloc)/(1<<20))
 
 		if heapDeltaBytes >= 2<<20 {
@@ -258,7 +234,6 @@ func makeBenchEngine(b *testing.B) (*Engine, *sim.SimClock, *sim.Rand) {
 		WithArenaBytes(128<<20),
 		WithMaxRuns(131072),
 		WithPreFault(true),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -269,53 +244,29 @@ func makeBenchEngine(b *testing.B) (*Engine, *sim.SimClock, *sim.Rand) {
 	return eng, clock, rng
 }
 
-func benchRunID(rng *sim.Rand, clock *sim.SimClock) statev2.ID {
-	return statev2.ID{
-		RunID:      rng.NewULID(uint64(clock.NowMS())),
-		FunctionID: rng.NewUUID(),
-		Tenant: statev2.Tenant{
-			AppID:     rng.NewUUID(),
-			EnvID:     rng.NewUUID(),
-			AccountID: rng.NewUUID(),
-		},
-	}
-}
-
 func BenchmarkEngineCreate(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/evt","data":{"user":"u1","n":42}}`)}
-	baseID := benchRunID(rng, clock)
+	evt := [][]byte{[]byte(`{"name":"bench/evt","data":{"user":"u1","n":42}}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
 
 	const batch = 2048
-	live := make([]statev2.ID, 0, batch)
+	live := make([]ulid.ULID, 0, batch)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if len(live) == batch {
 			b.StopTimer()
 			for _, id := range live {
-				_ = eng.Delete(ctx, id)
+				_ = engDelete(ctx, eng, id)
 			}
 			live = live[:0]
-			clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
+			clock.Advance(testDefaultKeyTTL + time.Second)
 			b.StartTimer()
 		}
-		id := baseID
-		id.RunID = rng.NewULID(uint64(clock.NowMS()))
-		_, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: id,
-				Config: *statev2.InitConfig(&statev2.Config{
-					FunctionVersion: 1,
-					RequestVersion:  2,
-					ScheduledAt:     clock.Now(),
-				}),
-			},
-			Events: evt,
-		})
-		if err != nil {
-			b.Fatalf("Create: %v", err)
+		id := rng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
+			b.Fatalf("CreateRecord: %v", err)
 		}
 		live = append(live, id)
 	}
@@ -324,15 +275,11 @@ func BenchmarkEngineCreate(b *testing.B) {
 func BenchmarkEngineSaveStep(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	id := benchRunID(rng, clock)
-	if _, err := testCreate(ctx, eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"bench/step"}`)},
-	}); err != nil {
-		b.Fatalf("Create: %v", err)
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	evts := [][]byte{[]byte(`{"name":"bench/step"}`)}
+	id := rng.NewULID(uint64(clock.NowMS()))
+	if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evts)); err != nil {
+		b.Fatalf("CreateRecord: %v", err)
 	}
 	payload := bytes.Repeat([]byte("a"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
@@ -347,22 +294,16 @@ func BenchmarkEngineSaveStep(b *testing.B) {
 		idx := i & 4095
 		if idx == 0 && i > 0 {
 			b.StopTimer()
-			_ = eng.Delete(ctx, id)
-			clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
-			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID:     id,
-					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-				},
-				Events: []json.RawMessage{json.RawMessage(`{"name":"bench/step"}`)},
-			}); err != nil {
+			_ = engDelete(ctx, eng, id)
+			clock.Advance(testDefaultKeyTTL + time.Second)
+			id = rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evts)); err != nil {
 				b.Fatalf("Create rotate: %v", err)
 			}
 			b.StartTimer()
 		}
-		if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0, ""); err != nil {
-			b.Fatalf("SaveStep: %v", err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: stepIDs[idx], Data: payload}); err != nil {
+			b.Fatalf("AppendItem: %v", err)
 		}
 	}
 }
@@ -370,22 +311,17 @@ func BenchmarkEngineSaveStep(b *testing.B) {
 func BenchmarkEngineLoadMetadata(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	id := benchRunID(rng, clock)
-	_, _ = testCreate(ctx, eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"bench/md"}`)},
-	})
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	id := rng.NewULID(uint64(clock.NowMS()))
+	_, _ = eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", [][]byte{[]byte(`{"name":"bench/md"}`)}))
 	for i := 0; i < 10; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%d", i), []byte(`{"data":"ok"}`), 0, "")
+		_, _ = eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: fmt.Sprintf("s-%d", i), Data: []byte(`{"data":"ok"}`)})
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := eng.LoadMetadata(ctx, id); err != nil {
-			b.Fatalf("LoadMetadata: %v", err)
+		if _, err := eng.LoadSections(ctx, id, statestore.SectionMeta|statestore.SectionOrder); err != nil {
+			b.Fatalf("LoadSections: %v", err)
 		}
 	}
 }
@@ -393,24 +329,19 @@ func BenchmarkEngineLoadMetadata(b *testing.B) {
 func BenchmarkEngineLoadSteps(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	id := benchRunID(rng, clock)
-	_, _ = testCreate(ctx, eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"bench/ls"}`)},
-	})
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	id := rng.NewULID(uint64(clock.NowMS()))
+	_, _ = eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", [][]byte{[]byte(`{"name":"bench/ls"}`)}))
 	payload := bytes.Repeat([]byte("b"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 20; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%02d", i), payload, 0, "")
+		_, _ = eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: fmt.Sprintf("s-%02d", i), Data: payload})
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := eng.LoadSteps(ctx, id); err != nil {
-			b.Fatalf("LoadSteps: %v", err)
+		if _, err := eng.LoadSections(ctx, id, statestore.SectionItems); err != nil {
+			b.Fatalf("LoadSections(items): %v", err)
 		}
 	}
 }
@@ -418,25 +349,20 @@ func BenchmarkEngineLoadSteps(b *testing.B) {
 func BenchmarkEngineLoadStepsWithIDs(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	id := benchRunID(rng, clock)
-	_, _ = testCreate(ctx, eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"bench/lswi"}`)},
-	})
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	id := rng.NewULID(uint64(clock.NowMS()))
+	_, _ = eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", [][]byte{[]byte(`{"name":"bench/lswi"}`)}))
 	payload := bytes.Repeat([]byte("c"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	for i := 0; i < 100; i++ {
-		_, _ = eng.SaveStep(ctx, id, fmt.Sprintf("s-%03d", i), payload, 0, "")
+		_, _ = eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: fmt.Sprintf("s-%03d", i), Data: payload})
 	}
 	want := []string{"s-005", "s-050", "s-099"}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := eng.LoadStepsWithIDs(ctx, id, want); err != nil {
-			b.Fatalf("LoadStepsWithIDs: %v", err)
+		if _, err := eng.LoadItemsByID(ctx, id, want); err != nil {
+			b.Fatalf("LoadItemsByID: %v", err)
 		}
 	}
 }
@@ -444,28 +370,21 @@ func BenchmarkEngineLoadStepsWithIDs(b *testing.B) {
 func BenchmarkEngineDelete(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/del"}`)}
-	baseID := benchRunID(rng, clock)
+	evt := [][]byte{[]byte(`{"name":"bench/del"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
 
 	const batch = 1024
-	ids := make([]statev2.ID, batch)
+	ids := make([]ulid.ULID, batch)
 	refill := func() {
-		clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
+		clock.Advance(testDefaultKeyTTL + time.Second)
 		for i := 0; i < batch; i++ {
-			id := baseID
-			id.RunID = rng.NewULID(uint64(clock.NowMS()))
+			id := rng.NewULID(uint64(clock.NowMS()))
 			ids[i] = id
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID:     id,
-					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-				},
-				Events: evt,
-			}); err != nil {
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Fatalf("refill Create: %v", err)
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"data":"ok"}`), 0, ""); err != nil {
-				b.Fatalf("refill SaveStep: %v", err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: []byte(`{"data":"ok"}`)}); err != nil {
+				b.Fatalf("refill AppendItem: %v", err)
 			}
 		}
 	}
@@ -479,7 +398,55 @@ func BenchmarkEngineDelete(b *testing.B) {
 			refill()
 			b.StartTimer()
 		}
-		if err := eng.Delete(ctx, ids[idx]); err != nil {
+		if err := engDelete(ctx, eng, ids[idx]); err != nil {
+			b.Fatalf("Delete: %v", err)
+		}
+	}
+}
+
+// BenchmarkEngineDeleteLargeBody64KiB verifies that Delete stays fast even with
+// a 64 KiB RecordMeta.Body (multi-chunk MetaAux) because keys-first MetaAux
+// reads only chunk 0 to extract idempotency keys.
+func BenchmarkEngineDeleteLargeBody64KiB(b *testing.B) {
+	eng, clock, rng := makeBenchEngine(b)
+	ctx := context.Background()
+	evt := [][]byte{[]byte(`{"name":"bench/del64k"}`)}
+	acct, fn := rng.NewUUID(), rng.NewUUID()
+	largeBody := bytes.Repeat([]byte("A"), 64<<10)
+
+	const batch = 256
+	ids := make([]ulid.ULID, batch)
+	refill := func() {
+		clock.Advance(testDefaultKeyTTL + time.Second)
+		for i := 0; i < batch; i++ {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			ids[i] = id
+			req := statestore.CreateRecordReq{
+				ID: id,
+				Meta: statestore.RecordMeta{
+					ID:         id,
+					Body:       largeBody,
+					AuxVersion: 2,
+				},
+				Events: evt,
+				Keys:   testKeysGeneric(id, acct, fn, fmt.Sprintf("del64k-%d", i)),
+			}
+			if _, err := eng.CreateRecord(ctx, req); err != nil {
+				b.Fatalf("refill Create: %v", err)
+			}
+		}
+	}
+	refill()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		idx := i % batch
+		if idx == 0 && i > 0 {
+			b.StopTimer()
+			refill()
+			b.StartTimer()
+		}
+		if err := engDelete(ctx, eng, ids[idx]); err != nil {
 			b.Fatalf("Delete: %v", err)
 		}
 	}
@@ -488,42 +455,35 @@ func BenchmarkEngineDelete(b *testing.B) {
 func BenchmarkEngineMixedLifecycle(b *testing.B) {
 	eng, clock, rng := makeBenchEngine(b)
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/mix","v":1}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/mix","v":1}`)}
 	payload := bytes.Repeat([]byte("m"), 512)
 	payload[0], payload[len(payload)-1] = '"', '"'
-	baseID := benchRunID(rng, clock)
+	acct, fn := rng.NewUUID(), rng.NewUUID()
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if i > 0 && i&4095 == 0 {
 			b.StopTimer()
-			clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
+			clock.Advance(testDefaultKeyTTL + time.Second)
 			b.StartTimer()
 		}
-		id := baseID
-		id.RunID = rng.NewULID(uint64(clock.NowMS()))
-		if _, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-			},
-			Events: evt,
-		}); err != nil {
+		id := rng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 			b.Fatalf("Create: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-			b.Fatalf("SaveStep 1: %v", err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+			b.Fatalf("AppendItem 1: %v", err)
 		}
-		if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
-			b.Fatalf("SaveStep 2: %v", err)
+		if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s2", Data: payload}); err != nil {
+			b.Fatalf("AppendItem 2: %v", err)
 		}
-		if _, err := eng.LoadMetadata(ctx, id); err != nil {
-			b.Fatalf("LoadMetadata: %v", err)
+		if _, err := eng.LoadSections(ctx, id, statestore.SectionMeta|statestore.SectionOrder); err != nil {
+			b.Fatalf("LoadSections: %v", err)
 		}
-		if _, err := eng.LoadStepsWithIDs(ctx, id, []string{"s2"}); err != nil {
-			b.Fatalf("LoadStepsWithIDs: %v", err)
+		if _, err := eng.LoadItemsByID(ctx, id, []string{"s2"}); err != nil {
+			b.Fatalf("LoadItemsByID: %v", err)
 		}
-		if err := eng.Delete(ctx, id); err != nil {
+		if err := engDelete(ctx, eng, id); err != nil {
 			b.Fatalf("Delete: %v", err)
 		}
 	}
@@ -538,7 +498,6 @@ func makeParallelBenchEngine(b *testing.B) (*Engine, *atomicBenchClock) {
 		WithMaxRuns(262144),
 		WithTombstoneTTL(time.Second),
 		WithPreFault(true),
-
 		WithKeyTTL(24*time.Hour),
 		WithClaimTTL(24*time.Hour),
 	)
@@ -552,23 +511,16 @@ func makeParallelBenchEngine(b *testing.B) (*Engine, *atomicBenchClock) {
 func BenchmarkEngineCreateParallel(b *testing.B) {
 	eng, clock := makeParallelBenchEngine(b)
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/evt","data":{"user":"u1","n":42}}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/evt","data":{"user":"u1","n":42}}`)}
 	var workerSeq atomic.Uint64
 
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		wid := workerSeq.Add(1)
 		rng := sim.NewRand(1000 + wid)
-		baseID := statev2.ID{
-			FunctionID: rng.NewUUID(),
-			Tenant: statev2.Tenant{
-				AppID:     rng.NewUUID(),
-				EnvID:     rng.NewUUID(),
-				AccountID: rng.NewUUID(),
-			},
-		}
+		acct, fn := rng.NewUUID(), rng.NewUUID()
 		const ringSize = 64
-		var ring [ringSize]statev2.ID
+		var ring [ringSize]ulid.ULID
 		var used [ringSize]bool
 		idx := 0
 		ops := 0
@@ -581,24 +533,13 @@ func BenchmarkEngineCreateParallel(b *testing.B) {
 			}
 			ops++
 			if used[idx] {
-				if err := eng.Delete(ctx, ring[idx]); err != nil {
+				if err := engDelete(ctx, eng, ring[idx]); err != nil {
 					b.Errorf("Delete: %v", err)
 					return
 				}
 			}
-			id := baseID
-			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			_, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID: id,
-					Config: *statev2.InitConfig(&statev2.Config{
-						FunctionVersion: 1,
-						RequestVersion:  2,
-					}),
-				},
-				Events: evt,
-			})
-			if err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Errorf("Create: %v", err)
 				return
 			}
@@ -612,7 +553,7 @@ func BenchmarkEngineCreateParallel(b *testing.B) {
 func BenchmarkEngineSaveStepParallel(b *testing.B) {
 	eng, clock := makeParallelBenchEngine(b)
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/step"}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/step"}`)}
 	payload := bytes.Repeat([]byte("a"), 1024)
 	payload[0], payload[len(payload)-1] = '"', '"'
 
@@ -627,22 +568,9 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		wid := workerSeq.Add(1)
 		rng := sim.NewRand(2000 + wid)
-		id := statev2.ID{
-			RunID:      rng.NewULID(uint64(clock.NowMS())),
-			FunctionID: rng.NewUUID(),
-			Tenant: statev2.Tenant{
-				AppID:     rng.NewUUID(),
-				EnvID:     rng.NewUUID(),
-				AccountID: rng.NewUUID(),
-			},
-		}
-		if _, err := testCreate(ctx, eng, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-			},
-			Events: evt,
-		}); err != nil {
+		acct, fn := rng.NewUUID(), rng.NewUUID()
+		id := rng.NewULID(uint64(clock.NowMS()))
+		if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 			b.Errorf("Create: %v", err)
 			return
 		}
@@ -651,22 +579,16 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 		for pb.Next() {
 			idx := i & (stepsPerRun - 1)
 			if idx == 0 && i > 0 {
-				_ = eng.Delete(ctx, id)
+				_ = engDelete(ctx, eng, id)
 				clock.ms.Add(200_000)
-				id.RunID = rng.NewULID(uint64(clock.NowMS()))
-				if _, err := testCreate(ctx, eng, statev2.CreateState{
-					Metadata: statev2.Metadata{
-						ID:     id,
-						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-					},
-					Events: evt,
-				}); err != nil {
+				id = rng.NewULID(uint64(clock.NowMS()))
+				if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 					b.Errorf("Create rotate: %v", err)
 					return
 				}
 			}
-			if _, err := eng.SaveStep(ctx, id, stepIDs[idx], payload, 0, ""); err != nil {
-				b.Errorf("SaveStep: %v", err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: stepIDs[idx], Data: payload}); err != nil {
+				b.Errorf("AppendItem: %v", err)
 				return
 			}
 			i++
@@ -677,7 +599,7 @@ func BenchmarkEngineSaveStepParallel(b *testing.B) {
 func BenchmarkEngineMixedLifecycleParallel(b *testing.B) {
 	eng, clock := makeParallelBenchEngine(b)
 	ctx := context.Background()
-	evt := []json.RawMessage{json.RawMessage(`{"name":"bench/mix","v":1}`)}
+	evt := [][]byte{[]byte(`{"name":"bench/mix","v":1}`)}
 	payload := bytes.Repeat([]byte("m"), 512)
 	payload[0], payload[len(payload)-1] = '"', '"'
 	want := []string{"s2"}
@@ -687,14 +609,7 @@ func BenchmarkEngineMixedLifecycleParallel(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		wid := workerSeq.Add(1)
 		rng := sim.NewRand(3000 + wid)
-		baseID := statev2.ID{
-			FunctionID: rng.NewUUID(),
-			Tenant: statev2.Tenant{
-				AppID:     rng.NewUUID(),
-				EnvID:     rng.NewUUID(),
-				AccountID: rng.NewUUID(),
-			},
-		}
+		acct, fn := rng.NewUUID(), rng.NewUUID()
 
 		ops := 0
 		for pb.Next() {
@@ -702,35 +617,28 @@ func BenchmarkEngineMixedLifecycleParallel(b *testing.B) {
 				clock.ms.Add(200_000)
 			}
 			ops++
-			id := baseID
-			id.RunID = rng.NewULID(uint64(clock.NowMS()))
-			if _, err := testCreate(ctx, eng, statev2.CreateState{
-				Metadata: statev2.Metadata{
-					ID:     id,
-					Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, RequestVersion: 2}),
-				},
-				Events: evt,
-			}); err != nil {
+			id := rng.NewULID(uint64(clock.NowMS()))
+			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, "", evt)); err != nil {
 				b.Errorf("Create: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s1", payload, 0, ""); err != nil {
-				b.Errorf("SaveStep 1: %v", err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s1", Data: payload}); err != nil {
+				b.Errorf("AppendItem 1: %v", err)
 				return
 			}
-			if _, err := eng.SaveStep(ctx, id, "s2", payload, 0, ""); err != nil {
-				b.Errorf("SaveStep 2: %v", err)
+			if _, err := eng.AppendItem(ctx, statestore.AppendItemReq{ID: id, ItemID: "s2", Data: payload}); err != nil {
+				b.Errorf("AppendItem 2: %v", err)
 				return
 			}
-			if _, err := eng.LoadMetadata(ctx, id); err != nil {
-				b.Errorf("LoadMetadata: %v", err)
+			if _, err := eng.LoadSections(ctx, id, statestore.SectionMeta|statestore.SectionOrder); err != nil {
+				b.Errorf("LoadSections: %v", err)
 				return
 			}
-			if _, err := eng.LoadStepsWithIDs(ctx, id, want); err != nil {
-				b.Errorf("LoadStepsWithIDs: %v", err)
+			if _, err := eng.LoadItemsByID(ctx, id, want); err != nil {
+				b.Errorf("LoadItemsByID: %v", err)
 				return
 			}
-			if err := eng.Delete(ctx, id); err != nil {
+			if err := engDelete(ctx, eng, id); err != nil {
 				b.Errorf("Delete: %v", err)
 				return
 			}

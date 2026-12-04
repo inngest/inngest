@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -84,18 +84,15 @@ func (m *markerTestEngine) open(t *testing.T, startFenced bool) *Engine {
 func (m *markerTestEngine) fillCommittedWAL(t *testing.T, ctx context.Context, seed uint64) {
 	t.Helper()
 	filler := makeFenceTestRunID(seed)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(filler, "marker-filler")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(filler, "marker-filler")); err != nil {
 		t.Fatalf("Create filler: %v", err)
 	}
 	for ver := 3; ver < 40; ver++ {
-		if err := m.eng.UpdateMetadata(ctx, filler, statev2.MutableConfig{
-			RequestVersion: ver,
-			StartedAt:      time.Unix(1_700_000_000, 0).UTC(),
-		}); err != nil {
-			t.Fatalf("UpdateMetadata filler %d: %v", ver, err)
+		if err := m.eng.UpdateRecordMeta(ctx, filler, testMetaPatch(int64(ver), time.Unix(1_700_000_000, 0).UTC(), false, false)); err != nil {
+			t.Fatalf("UpdateRecordMeta filler %d: %v", ver, err)
 		}
 	}
-	if err := m.eng.FlushRun(filler.RunID); err != nil {
+	if err := m.eng.FlushRun(filler); err != nil {
 		t.Fatalf("FlushRun filler: %v", err)
 	}
 }
@@ -143,7 +140,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		ctx := context.Background()
 		m := newMarkerTestEngine(t, 9100)
 		id := makeFenceTestRunID(9101)
-		if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "marker-delete")); err != nil {
+		if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "marker-delete")); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
 		createLSN := m.eng.CommittedLSN()
@@ -154,7 +151,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		}
 
 		m.commit.Store(false)
-		requireOutcomeUnknown(t, "Delete", m.eng.Delete(ctx, id))
+		requireOutcomeUnknown(t, "Delete", engDelete(ctx, m.eng, id))
 
 		if cp := m.eng.CheckpointLSN(); cp > createLSN {
 			t.Errorf("CheckpointLSN after uncommitted Delete = %d, want <= %d", cp, createLSN)
@@ -165,7 +162,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		}
 
 		m.rollBackTo(t, term, committed, hash)
-		if ok, err := m.eng.Exists(ctx, id); err != nil || !ok {
+		if ok, err := m.eng.RecordExists(ctx, id); err != nil || !ok {
 			t.Fatalf("committed run after rollback of its Delete: exists=%v err=%v", ok, err)
 		}
 	})
@@ -175,7 +172,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		m := newMarkerTestEngine(t, 9110)
 		id := makeFenceTestRunID(9111)
 		cs := makeFenceTestCreateState(id, "marker-migrate")
-		if _, err := testCreate(ctx, m.eng, cs); err != nil {
+		if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
 		createLSN := m.eng.CommittedLSN()
@@ -183,10 +180,11 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		term, committed, _, hash := m.eng.WALState()
 
 		m.commit.Store(false)
-		requireOutcomeUnknown(t, "Migrate", testMigrate(ctx, m.eng, statev2.MigrateState{
-			Metadata: cs.Metadata,
-			Events:   []json.RawMessage{json.RawMessage(`{"name":"test/migrated","data":{}}`)},
-		}))
+		mig := cs
+		mig.Events = [][]byte{[]byte(`{"name":"test/migrated","data":{}}`)}
+		mig.ReplaceIfExists = true
+		_, err := m.eng.CreateRecord(ctx, mig)
+		requireOutcomeUnknown(t, "Migrate", err)
 
 		if cp := m.eng.CheckpointLSN(); cp > createLSN {
 			t.Errorf("CheckpointLSN after uncommitted Migrate = %d, want <= %d", cp, createLSN)
@@ -197,7 +195,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		}
 
 		m.rollBackTo(t, term, committed, hash)
-		st, err := m.eng.LoadState(ctx, id)
+		st, err := engLoadAll(ctx, m.eng, id)
 		if err != nil {
 			t.Fatalf("committed run after rollback of its Migrate: %v", err)
 		}
@@ -210,12 +208,12 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		ctx := context.Background()
 		m := newMarkerTestEngine(t, 9125)
 		id := makeFenceTestRunID(9126)
-		md := statev2.Metadata{ID: id}
-		claim, err := testClaim(ctx, m.eng, md)
+		ck128 := makeFenceTestClaimKey(id, "")
+		claim, _, err := engAcquireLease(ctx, m.eng, ck128)
 		if err != nil || !claim.Claimed() {
-			t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+			t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
 		}
-		ck := claimKeyForMetadata(md)
+		ck := claimKey(ck128)
 		st := m.eng.claims.stripeFor(ck)
 		st.mu.Lock()
 		token := st.slots[st.findSlotLocked(ck)].token
@@ -224,7 +222,7 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		term, committed, _, hash := m.eng.WALState()
 
 		m.commit.Store(false)
-		err = writeClaimRenewRecord(ctx, m.eng, md, token, m.clk.NowMS()+(3*time.Hour).Milliseconds())
+		err = writeClaimRenewRecord(ctx, m.eng, id, token, m.clk.NowMS()+(3*time.Hour).Milliseconds())
 		requireOutcomeUnknown(t, "write renew record", err)
 		if err := m.eng.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -240,12 +238,12 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		}
 
 		m.rollBackTo(t, term, committed, hash)
-		other, err := testClaim(ctx, m.eng, md)
+		other, _, err := engAcquireLease(ctx, m.eng, ck128)
 		if err != nil {
-			t.Fatalf("ClaimFinalization after rollback: %v", err)
+			t.Fatalf("AcquireLease after rollback: %v", err)
 		}
 		if other.Claimed() {
-			t.Fatalf("a second ClaimFinalization took the committed claim after rollback of its replayed renew")
+			t.Fatalf("a second AcquireLease took the committed claim after rollback of its replayed renew")
 		}
 	})
 }
@@ -257,15 +255,12 @@ func TestReplayedUncommittedTailBlocksReads(t *testing.T) {
 	ctx := context.Background()
 	m := newMarkerTestEngine(t, 9130)
 	id := makeFenceTestRunID(9131)
-	if _, err := testCreate(ctx, m.eng, makeFenceTestCreateState(id, "marker-replay")); err != nil {
+	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "marker-replay")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	createLSN := m.eng.CommittedLSN()
 	m.commit.Store(false)
-	requireOutcomeUnknown(t, "UpdateMetadata", m.eng.UpdateMetadata(ctx, id, statev2.MutableConfig{
-		RequestVersion: 77,
-		StartedAt:      time.Unix(1_700_000_000, 0).UTC(),
-	}))
+	requireOutcomeUnknown(t, "UpdateRecordMeta", m.eng.UpdateRecordMeta(ctx, id, testMetaPatch(77, time.Unix(1_700_000_000, 0).UTC(), false, false)))
 	_, tailLSN, _, _ := m.eng.WALState()
 	if err := m.eng.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -279,16 +274,16 @@ func TestReplayedUncommittedTailBlocksReads(t *testing.T) {
 	m.eng.Unfence(1)
 
 	readCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	md, err := m.eng.LoadMetadata(readCtx, id)
+	md, _, err := engLoadMeta(readCtx, m.eng, id)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("LoadMetadata before the tail commits: RequestVersion=%d err=%v, want a wait for LSN %d", md.Config.RequestVersion, err, tailLSN)
+		t.Fatalf("LoadMeta before the tail commits: AuxVersion=%d err=%v, want a wait for LSN %d", md.AuxVersion, err, tailLSN)
 	}
 
 	m.eng.SetCommittedLSN(tailLSN)
-	md, err = m.eng.LoadMetadata(ctx, id)
-	if err != nil || md.Config.RequestVersion != 77 {
-		t.Fatalf("LoadMetadata after the tail commits: RequestVersion=%d err=%v, want 77", md.Config.RequestVersion, err)
+	md, _, err = engLoadMeta(ctx, m.eng, id)
+	if err != nil || md.AuxVersion != 77 {
+		t.Fatalf("LoadMeta after the tail commits: AuxVersion=%d err=%v, want 77", md.AuxVersion, err)
 	}
 }
 
@@ -298,21 +293,21 @@ func TestReplayedUncommittedTailBlocksReads(t *testing.T) {
 func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 	cases := []struct {
 		name string
-		op   func(ctx context.Context, eng *Engine, cs statev2.CreateState) error
+		op   func(ctx context.Context, eng *Engine, cs statestore.CreateRecordReq) error
 	}{
 		{
 			name: "delete",
-			op: func(ctx context.Context, eng *Engine, cs statev2.CreateState) error {
-				return eng.Delete(ctx, cs.Metadata.ID)
+			op: func(ctx context.Context, eng *Engine, cs statestore.CreateRecordReq) error {
+				return engDelete(ctx, eng, cs.ID)
 			},
 		},
 		{
 			name: "migrate",
-			op: func(ctx context.Context, eng *Engine, cs statev2.CreateState) error {
-				return testMigrate(ctx, eng, statev2.MigrateState{
-					Metadata: cs.Metadata,
-					Events:   cs.Events,
-				})
+			op: func(ctx context.Context, eng *Engine, cs statestore.CreateRecordReq) error {
+				mig := cs
+				mig.ReplaceIfExists = true
+				_, err := eng.CreateRecord(ctx, mig)
+				return err
 			},
 		},
 	}
@@ -323,18 +318,18 @@ func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 			m := newMarkerTestEngine(t, seed)
 			id := makeFenceTestRunID(seed + 1)
 			cs := makeFenceTestCreateState(id, "marker-cold-"+tc.name)
-			if _, err := testCreate(ctx, m.eng, cs); err != nil {
+			if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 				t.Fatalf("Create: %v", err)
 			}
 			big, _ := json.Marshal(strings.Repeat("x", 300<<10))
-			if _, err := m.eng.SaveStep(ctx, id, "big", big, 0, ""); err != nil {
-				t.Fatalf("SaveStep: %v", err)
+			if _, err := engAppendItem(ctx, m.eng, id, "big", big, 0); err != nil {
+				t.Fatalf("AppendItem: %v", err)
 			}
-			if err := m.eng.FlushRun(id.RunID); err != nil {
+			if err := m.eng.FlushRun(id); err != nil {
 				t.Fatalf("FlushRun: %v", err)
 			}
-			sp, bi, _ := m.eng.index.tryRLockSprig(id.RunID)
-			_, ent, found := sp.findLocked(bi, id.RunID)
+			sp, bi, _ := m.eng.index.tryRLockSprig(id)
+			_, ent, found := sp.findLocked(bi, id)
 			loc := cold.ColdLoc(ent.ColdLoc)
 			sp.mu.RUnlock()
 			blockID, _, _, isManifest, _ := cold.DecodeColdLoc(loc)
@@ -359,7 +354,7 @@ func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 			if err := m.eng.FlushTombstones(); err != nil {
 				t.Fatalf("FlushTombstones: %v", err)
 			}
-			if got := m.eng.unpersistedColdDeleteLSN(id.RunID); got != 0 {
+			if got := m.eng.unpersistedColdDeleteLSN(id); got != 0 {
 				t.Fatalf("cold delete at LSN %d is not durable after its record committed", got)
 			}
 			if after, _ := m.eng.cold.BlockMetaCopy(blockID); after.LiveBytes >= before.LiveBytes {

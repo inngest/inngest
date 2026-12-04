@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
@@ -48,14 +48,14 @@ func (p *parkFS) Rename(oldName, newName string) error {
 	return p.FileStore.Rename(oldName, newName)
 }
 
-func (h *replayDiffHarness) mustClaim(md statev2.Metadata, phase string) {
+func (h *replayDiffHarness) mustClaim(ck statestore.Key128, phase string) {
 	h.t.Helper()
-	cl, err := testClaim(h.ctx, h.eng, md)
+	cl, _, err := engAcquireLease(h.ctx, h.eng, ck)
 	if err != nil {
-		h.t.Fatalf("%s: ClaimFinalization: %v", phase, err)
+		h.t.Fatalf("%s: AcquireLease: %v", phase, err)
 	}
 	if !cl.Claimed() {
-		h.t.Fatalf("%s: ClaimFinalization claimed nothing for a released claim", phase)
+		h.t.Fatalf("%s: AcquireLease claimed nothing for a released claim", phase)
 	}
 	if err := cl.Release(h.ctx); err != nil {
 		h.t.Fatalf("%s: Release: %v", phase, err)
@@ -72,13 +72,10 @@ func TestClaimReleasedDuringSpillIsNotStuck(t *testing.T) {
 			pfs := &parkFS{FileStore: h.spillFS}
 			h.spill = pfs
 			h.mustOpen()
-			md := statev2.Metadata{
-				ID:     h.newRunID(),
-				Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "claim-K"}),
-			}
-			cl, err := testClaim(h.ctx, h.eng, md)
+			ck := testClaimKey128(h.acct, h.fn, h.newRunID(), "claim-K")
+			cl, _, err := engAcquireLease(h.ctx, h.eng, ck)
 			if err != nil || !cl.Claimed() {
-				t.Fatalf("ClaimFinalization = (%v, %v), want a claim", cl.Claimed(), err)
+				t.Fatalf("AcquireLease = (%v, %v), want a claim", cl.Claimed(), err)
 			}
 			if path == "reclaim_wal" {
 				h.sealWAL()
@@ -112,12 +109,12 @@ func TestClaimReleasedDuringSpillIsNotStuck(t *testing.T) {
 				t.Fatalf("spill wrote no claim entry: %+v", st)
 			}
 
-			h.mustClaim(md, "after spill")
+			h.mustClaim(ck, "after spill")
 			h.clock.Advance(23 * time.Hour)
-			h.mustClaim(md, "23h later")
+			h.mustClaim(ck, "23h later")
 			h.crashAndReopen()
 			defer func() { _ = h.eng.Close() }()
-			h.mustClaim(md, "after crash")
+			h.mustClaim(ck, "after crash")
 		})
 	}
 }
@@ -130,13 +127,10 @@ func TestClaimReleaseMarkerCrash(t *testing.T) {
 	pfs := &parkFS{FileStore: h.spillFS}
 	h.spill = pfs
 	h.mustOpen()
-	md := statev2.Metadata{
-		ID:     h.newRunID(),
-		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "claim-K"}),
-	}
-	cl, err := testClaim(h.ctx, h.eng, md)
+	ck := testClaimKey128(h.acct, h.fn, h.newRunID(), "claim-K")
+	cl, _, err := engAcquireLease(h.ctx, h.eng, ck)
 	if err != nil || !cl.Claimed() {
-		t.Fatalf("ClaimFinalization = (%v, %v), want a claim", cl.Claimed(), err)
+		t.Fatalf("AcquireLease = (%v, %v), want a claim", cl.Claimed(), err)
 	}
 	h.clock.Advance(2 * time.Millisecond)
 
@@ -160,9 +154,9 @@ func TestClaimReleaseMarkerCrash(t *testing.T) {
 	h.walFS.Crash(sim.PowerLossDropAll)
 	h.spillFS.Crash(sim.PowerLossDropAll)
 	h.mustOpen()
-	h.mustClaim(md, "after crash")
+	h.mustClaim(ck, "after crash")
 	h.clock.Advance(23 * time.Hour)
-	h.mustClaim(md, "23h after crash")
+	h.mustClaim(ck, "23h after crash")
 	if err := h.eng.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -185,12 +179,9 @@ func TestConcurrentClaimReleaseDuringSpill(t *testing.T) {
 	)
 	h := newReplayDiffHarness(t, 9202, false, true)
 	h.mustOpen()
-	mds := make([]statev2.Metadata, totalClaims)
-	for i := range mds {
-		mds[i] = statev2.Metadata{
-			ID:     h.newRunID(),
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: fmt.Sprintf("race-claim-%03d", i)}),
-		}
+	cks := make([]statestore.Key128, totalClaims)
+	for i := range cks {
+		cks[i] = testClaimKey128(h.acct, h.fn, h.newRunID(), fmt.Sprintf("race-claim-%03d", i))
 	}
 
 	stop := make(chan struct{})
@@ -222,7 +213,7 @@ func TestConcurrentClaimReleaseDuringSpill(t *testing.T) {
 		go func(w int) {
 			defer wg.Done()
 			for i := w; i < totalClaims; i += workers {
-				cl, err := testClaim(h.ctx, h.eng, mds[i])
+				cl, _, err := engAcquireLease(h.ctx, h.eng, cks[i])
 				if err != nil || !cl.Claimed() {
 					errs <- fmt.Errorf("claim %d = (%v, %v)", i, cl.Claimed(), err)
 					return
@@ -251,10 +242,10 @@ func TestConcurrentClaimReleaseDuringSpill(t *testing.T) {
 	stuck := func(phase string) {
 		t.Helper()
 		n := 0
-		for i := range mds {
-			cl, err := testClaim(h.ctx, h.eng, mds[i])
+		for i := range cks {
+			cl, _, err := engAcquireLease(h.ctx, h.eng, cks[i])
 			if err != nil {
-				t.Fatalf("%s: ClaimFinalization(%d): %v", phase, i, err)
+				t.Fatalf("%s: AcquireLease(%d): %v", phase, i, err)
 			}
 			if !cl.Claimed() {
 				n++
@@ -283,13 +274,10 @@ func TestConcurrentClaimReleaseDuringSpill(t *testing.T) {
 func TestSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 	h := newReplayDiffHarness(t, 9204, false, true)
 	h.mustOpen()
-	md := statev2.Metadata{
-		ID:     h.newRunID(),
-		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "spilled-release-claim"}),
-	}
-	cl, err := testClaim(h.ctx, h.eng, md)
+	ck := testClaimKey128(h.acct, h.fn, h.newRunID(), "spilled-release-claim")
+	cl, _, err := engAcquireLease(h.ctx, h.eng, ck)
 	if err != nil || !cl.Claimed() {
-		t.Fatalf("ClaimFinalization = (%v, %v), want a claim", cl.Claimed(), err)
+		t.Fatalf("AcquireLease = (%v, %v), want a claim", cl.Claimed(), err)
 	}
 	h.clock.Advance(2 * time.Millisecond)
 	if _, claimsSpilled, err := h.eng.SpillAux(); err != nil || claimsSpilled == 0 {
@@ -359,9 +347,9 @@ func TestSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 	h.spillFS.Crash(sim.PowerLossDropAll)
 
 	h.mustOpen()
-	h.mustClaim(md, "after crash")
+	h.mustClaim(ck, "after crash")
 	h.clock.Advance(23 * time.Hour)
-	h.mustClaim(md, "23h after crash")
+	h.mustClaim(ck, "23h after crash")
 	if err := h.eng.Close(); err != nil {
 		old.auxSpillMu.Unlock()
 		t.Fatalf("Close: %v", err)
@@ -377,7 +365,7 @@ func TestSpilledClaimReleasePinsWALUntilOverrideDurable(t *testing.T) {
 
 // TestClaimReacquireAndReleaseDuringOverrideWrite verifies that while an
 // IsReleased:true override write for a claim released during spill is parked
-// in flight, repeated ClaimFinalization and Release calls on the same key all
+// in flight, repeated AcquireLease and Release calls on the same key all
 // succeed live without exposing the stale spilled claim on disk, and once the
 // override write completes the pinned released slot is freed cleanly.
 func TestClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
@@ -385,13 +373,10 @@ func TestClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
 	pfs := &parkFS{FileStore: h.spillFS}
 	h.spill = pfs
 	h.mustOpen()
-	md := statev2.Metadata{
-		ID:     h.newRunID(),
-		Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "override-reacquire-claim"}),
-	}
-	cl1, err := testClaim(h.ctx, h.eng, md)
+	ck := testClaimKey128(h.acct, h.fn, h.newRunID(), "override-reacquire-claim")
+	cl1, _, err := engAcquireLease(h.ctx, h.eng, ck)
 	if err != nil || !cl1.Claimed() {
-		t.Fatalf("ClaimFinalization #1 = (%v, %v), want a claim", cl1.Claimed(), err)
+		t.Fatalf("AcquireLease #1 = (%v, %v), want a claim", cl1.Claimed(), err)
 	}
 	h.clock.Advance(2 * time.Millisecond)
 
@@ -425,16 +410,16 @@ func TestClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
 	// The override write is now parked in flight while the initial spilled
 	// token is already visible in auxSpill. Repeated re-acquire/release cycles
 	// must stay shielded by overridePending in hot claimStore.
-	cl2, err := testClaim(h.ctx, h.eng, md)
+	cl2, _, err := engAcquireLease(h.ctx, h.eng, ck)
 	if err != nil || !cl2.Claimed() {
-		t.Fatalf("ClaimFinalization #2 during override write = (%v, %v), want claimed", cl2.Claimed(), err)
+		t.Fatalf("AcquireLease #2 during override write = (%v, %v), want claimed", cl2.Claimed(), err)
 	}
 	if err := cl2.Release(h.ctx); err != nil {
 		t.Fatalf("Release #2 during override write: %v", err)
 	}
-	cl3, err := testClaim(h.ctx, h.eng, md)
+	cl3, _, err := engAcquireLease(h.ctx, h.eng, ck)
 	if err != nil || !cl3.Claimed() {
-		t.Fatalf("ClaimFinalization #3 during override write = (%v, %v), want claimed (must not see stale spilled token)", cl3.Claimed(), err)
+		t.Fatalf("AcquireLease #3 during override write = (%v, %v), want claimed (must not see stale spilled token)", cl3.Claimed(), err)
 	}
 	if err := cl3.Release(h.ctx); err != nil {
 		t.Fatalf("Release #3 during override write: %v", err)
@@ -449,8 +434,8 @@ func TestClaimReacquireAndReleaseDuringOverrideWrite(t *testing.T) {
 		t.Fatalf("hot claimStore LiveCount after override write = %d, want 0", got)
 	}
 
-	h.mustClaim(md, "after override write")
+	h.mustClaim(ck, "after override write")
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
-	h.mustClaim(md, "after crash")
+	h.mustClaim(ck, "after crash")
 }

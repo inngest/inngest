@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"sync"
@@ -11,8 +10,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/inngest/inngest/pkg/consts"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/oklog/ulid/v2"
@@ -150,31 +147,13 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	ctx := context.Background()
-	id := statev2.ID{
-		RunID:      rng.NewULID(uint64(clock.NowMS())),
-		FunctionID: rng.NewUUID(),
-		Tenant: statev2.Tenant{
-			AppID:     rng.NewUUID(),
-			EnvID:     rng.NewUUID(),
-			AccountID: rng.NewUUID(),
-		},
-	}
-	_, err = testCreate(ctx, eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID: id,
-			Config: *statev2.InitConfig(&statev2.Config{
-				FunctionVersion: 1,
-				RequestVersion:  consts.RequestVersionUnknown,
-				ScheduledAt:     clock.Now(),
-			}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"test"}`)},
-	})
+	id := rng.NewULID(uint64(clock.NowMS()))
+	_, err = eng.CreateRecord(ctx, testSimpleCreateReq(id, "", []byte(`{"name":"test"}`)))
 	if err != nil {
-		t.Fatalf("Create: %v", err)
+		t.Fatalf("CreateRecord: %v", err)
 	}
-	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`{"ok":true}`), 0, ""); err != nil {
-		t.Fatalf("SaveStep: %v", err)
+	if _, err := engAppendItem(ctx, eng, id, "s1", []byte(`{"ok":true}`), 0); err != nil {
+		t.Fatalf("AppendItem: %v", err)
 	}
 	chunksBeforeDelete := eng.ResourceStats().AllocatedHotChunks
 	if chunksBeforeDelete == 0 {
@@ -182,8 +161,8 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	}
 
 	// Delete transitions entry to Tombstone and invokes deferred reclaim hook.
-	if err := eng.Delete(ctx, id); err != nil {
-		t.Fatalf("Delete: %v", err)
+	if err := engDelete(ctx, eng, id); err != nil {
+		t.Fatalf("DeleteRecord: %v", err)
 	}
 	if hookCalls.Load() != 1 || deferredRelease == nil || deferredGen < 2 {
 		t.Fatalf("reclaim hook not invoked properly: calls=%d gen=%d", hookCalls.Load(), deferredGen)
@@ -192,21 +171,21 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 		t.Fatalf("before deferred release: stats=%+v, want LiveRuns=0 AllocatedHotChunks=%d", st, chunksBeforeDelete)
 	}
 
-	// Late mutations against Tombstone MUST return ErrRunNotFound with ZERO allocations.
-	if _, err := eng.SaveStep(ctx, id, "late", []byte(`{"x":1}`), 0, ""); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late SaveStep err = %v, want ErrRunNotFound", err)
+	// Late mutations against Tombstone MUST return ErrNotFound with ZERO allocations.
+	if _, err := engAppendItem(ctx, eng, id, "late", []byte(`{"x":1}`), 0); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late AppendItem err = %v, want ErrNotFound", err)
 	}
-	if err := eng.UpdateMetadata(ctx, id, statev2.MutableConfig{HasAI: true}); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late UpdateMetadata err = %v, want ErrRunNotFound", err)
+	if err := eng.UpdateRecordMeta(ctx, id, testMetaPatch(0, time.Time{}, false, true)); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late UpdateRecordMeta err = %v, want ErrNotFound", err)
 	}
-	if err := eng.IncrementMetadataSize(ctx, id, 10); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late IncrementMetadataSize err = %v, want ErrRunNotFound", err)
+	if err := eng.IncrementMetaSize(ctx, id, 10); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late IncrementMetaSize err = %v, want ErrNotFound", err)
 	}
-	if _, err := eng.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{ItemID: "m1", Mailbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late SaveMailboxItem err = %v, want ErrRunNotFound", err)
+	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{ItemID: "m1", Mailbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late SaveMailboxItem err = %v, want ErrNotFound", err)
 	}
-	if _, err := eng.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{WaitID: "w1", Mailbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
-		t.Fatalf("late RecordMailboxWait err = %v, want ErrRunNotFound", err)
+	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{WaitID: "w1", Mailbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("late RecordMailboxWait err = %v, want ErrNotFound", err)
 	}
 	if eng.ResourceStats().AllocatedHotChunks != chunksBeforeDelete {
 		t.Fatalf("late mutations allocated chunks: got %d, want %d", eng.ResourceStats().AllocatedHotChunks, chunksBeforeDelete)

@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -14,11 +13,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/statestore"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
 )
 
 // crashEnv opens an engine on SimFS with a WAL and a cold store and crashes
@@ -85,34 +84,28 @@ func (h *crashEnv) crashAndReopen() {
 	h.open()
 }
 
-func (h *crashEnv) newID() statev2.ID {
-	return makeTieredID(h.rng, h.clock, h.acct, h.env, h.app, h.fn)
+func (h *crashEnv) newID() ulid.ULID {
+	return h.rng.NewULID(uint64(h.clock.NowMS()))
 }
 
-func (h *crashEnv) create(id statev2.ID, key string, step []byte) {
+func (h *crashEnv) create(id ulid.ULID, key string, step []byte) {
 	h.t.Helper()
-	if _, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: key}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"test"}`)},
-	}); err != nil {
-		h.t.Fatalf("Create: %v", err)
+	if _, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(id, h.acct, h.fn, key, []byte(`{"name":"test"}`))); err != nil {
+		h.t.Fatalf("CreateRecord: %v", err)
 	}
 	if step != nil {
-		if _, err := h.eng.SaveStep(h.ctx, id, "s1", step, 0, ""); err != nil {
-			h.t.Fatalf("SaveStep: %v", err)
+		if _, err := engAppendItem(h.ctx, h.eng, id, "s1", step, 0); err != nil {
+			h.t.Fatalf("AppendItem: %v", err)
 		}
 	}
 }
 
 // makeColdOnly flushes id to the cold store and reclaims every WAL record, so
 // the cold store is the only copy of the run.
-func (h *crashEnv) makeColdOnly(ids ...statev2.ID) {
+func (h *crashEnv) makeColdOnly(ids ...ulid.ULID) {
 	h.t.Helper()
 	for _, id := range ids {
-		if err := h.eng.FlushRun(id.RunID); err != nil {
+		if err := h.eng.FlushRun(id); err != nil {
 			h.t.Fatalf("FlushRun: %v", err)
 		}
 	}
@@ -130,14 +123,14 @@ func (h *crashEnv) makeColdOnly(ids ...statev2.ID) {
 	}
 }
 
-func (h *crashEnv) mustStep(id statev2.ID, want []byte) {
+func (h *crashEnv) mustStep(id ulid.ULID, want []byte) {
 	h.t.Helper()
-	st, err := h.eng.LoadState(h.ctx, id)
+	sec, err := engLoadAll(h.ctx, h.eng, id)
 	if err != nil {
-		h.t.Fatalf("LoadState: %v", err)
+		h.t.Fatalf("LoadSections: %v", err)
 	}
-	if !bytes.Equal(st.Steps["s1"], want) {
-		h.t.Fatalf("step s1 = %q, want %q", st.Steps["s1"], want)
+	if !bytes.Equal(sec.Items["s1"], want) {
+		h.t.Fatalf("step s1 = %q, want %q", sec.Items["s1"], want)
 	}
 }
 
@@ -182,9 +175,9 @@ func TestTermSurvivesReclaimAndReopen(t *testing.T) {
 	if got := h.eng.term.Load(); got != 6 {
 		t.Fatalf("term after crash = %d, want 6", got)
 	}
-	for _, id := range []statev2.ID{r1, r2, r3} {
-		if ok, err := h.eng.Exists(h.ctx, id); err != nil || !ok {
-			t.Fatalf("Exists(%s) = (%v, %v), want (true, nil)", id.RunID, ok, err)
+	for _, id := range []ulid.ULID{r1, r2, r3} {
+		if ok, err := h.eng.RecordExists(h.ctx, id); err != nil || !ok {
+			t.Fatalf("RecordExists(%s) = (%v, %v), want (true, nil)", id, ok, err)
 		}
 	}
 }
@@ -200,14 +193,10 @@ func TestMigrateTombstoneWaitsForWAL(t *testing.T) {
 	h.create(r1, "K", []byte(`"durable"`))
 	h.makeColdOnly(r1)
 
-	if err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
-		Metadata: statev2.Metadata{
-			ID:     r1,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2, Idempotency: "K"}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"migrated"}`)},
-		Steps:  map[string]json.RawMessage{"s1": json.RawMessage(`"migrated"`)},
-	}); err != nil {
+	migReq := testCreateReqFor(r1, h.acct, h.fn, "K", []byte(`{"name":"migrated"}`))
+	migReq.Items = []statestore.KeyedBlob{{ID: "s1", Data: []byte(`"migrated"`)}}
+	migReq.ReplaceIfExists = true
+	if _, err := h.eng.CreateRecord(h.ctx, migReq); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 	if st := h.eng.WALStats(); st.DurableLSN >= st.StagedLSN {
@@ -236,8 +225,8 @@ func TestDeleteTombstoneWaitsForWAL(t *testing.T) {
 	h.create(r1, "K", []byte(`"durable"`))
 	h.makeColdOnly(r1)
 
-	if err := h.eng.Delete(h.ctx, r1); err != nil {
-		t.Fatalf("Delete: %v", err)
+	if err := engDelete(h.ctx, h.eng, r1); err != nil {
+		t.Fatalf("DeleteRecord: %v", err)
 	}
 	if _, err := h.eng.cold.FlushTombstones(); err != nil {
 		t.Fatalf("cold FlushTombstones: %v", err)
@@ -248,28 +237,22 @@ func TestDeleteTombstoneWaitsForWAL(t *testing.T) {
 
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
-	ok, err := h.eng.Exists(h.ctx, r1)
+	ok, err := h.eng.RecordExists(h.ctx, r1)
 	if err != nil {
-		t.Fatalf("Exists: %v", err)
+		t.Fatalf("RecordExists: %v", err)
 	}
 	if ok {
 		h.mustStep(r1, []byte(`"durable"`))
 		return
 	}
-	ie, err := testLookupIdem(h.ctx, h.eng, r1, "K")
-	if err != nil || ie == nil || !ie.IsTombstone || ie.RunID != r1.RunID {
-		t.Fatalf("key of deleted run = (%+v, %v), want a tombstone for %s", ie, err, r1.RunID)
+	res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K"))
+	if err != nil || res.Status != statestore.TTLKeyTombstone || res.Value != r1 {
+		t.Fatalf("key of deleted run = (%+v, %v), want a tombstone for %s", res, err, r1)
 	}
 	r2 := h.newID()
-	st, err := testCreate(h.ctx, h.eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     r2,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "K"}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"again"}`)},
-	})
-	if !errors.Is(err, statestore.ErrTombstoned) || st.Metadata.ID.RunID != r1.RunID {
-		t.Fatalf("Create with the key of deleted run = (%s, %v), want ErrIdentifierTombstone for %s", st.Metadata.ID.RunID, err, r1.RunID)
+	sec, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(r2, h.acct, h.fn, "K", []byte(`{"name":"again"}`)))
+	if !errors.Is(err, statestore.ErrTombstoned) || sec.TombstoneID != r1 {
+		t.Fatalf("Create with the key of deleted run = (%s, %v), want ErrTombstoned for %s", sec.TombstoneID, err, r1)
 	}
 }
 
@@ -311,27 +294,23 @@ func TestDefragKeepsRunWithPendingTombstone(t *testing.T) {
 			h.create(r1, "", step)
 			if tc.delta {
 				// the second flush appends a delta segment to the Manifest.
-				if err := h.eng.FlushRun(r1.RunID); err != nil {
+				if err := h.eng.FlushRun(r1); err != nil {
 					t.Fatalf("FlushRun: %v", err)
 				}
-				if _, err := h.eng.SaveStep(h.ctx, r1, "s2", []byte(`"delta"`), 0, ""); err != nil {
-					t.Fatalf("SaveStep: %v", err)
+				if _, err := engAppendItem(h.ctx, h.eng, r1, "s2", []byte(`"delta"`), 0); err != nil {
+					t.Fatalf("AppendItem: %v", err)
 				}
 			}
 			h.makeColdOnly(r1)
 
 			if tc.migrate {
-				if err := testMigrate(h.ctx, h.eng, statev2.MigrateState{
-					Metadata: statev2.Metadata{
-						ID:     r1,
-						Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 2}),
-					},
-					Events: []json.RawMessage{json.RawMessage(`{"name":"migrated"}`)},
-				}); err != nil {
+				migReq := testCreateReqFor(r1, h.acct, h.fn, "", []byte(`{"name":"migrated"}`))
+				migReq.ReplaceIfExists = true
+				if _, err := h.eng.CreateRecord(h.ctx, migReq); err != nil {
 					t.Fatalf("Migrate: %v", err)
 				}
-			} else if err := h.eng.Delete(h.ctx, r1); err != nil {
-				t.Fatalf("Delete: %v", err)
+			} else if err := engDelete(h.ctx, h.eng, r1); err != nil {
+				t.Fatalf("DeleteRecord: %v", err)
 			}
 			if len(h.eng.cold.DefragEligible()) == 0 {
 				t.Fatalf("no cold block is eligible for defrag")
@@ -346,7 +325,7 @@ func TestDefragKeepsRunWithPendingTombstone(t *testing.T) {
 			defer func() { _ = h.eng.Close() }()
 			h.mustStep(r1, step)
 			if tc.delta {
-				steps, err := h.eng.LoadSteps(h.ctx, r1)
+				steps, err := engLoadItems(h.ctx, h.eng, r1)
 				if err != nil || string(steps["s2"]) != `"delta"` {
 					t.Fatalf("delta step s2 = (%q, %v), want %q", steps["s2"], err, `"delta"`)
 				}
@@ -415,7 +394,7 @@ func (f *coldSyncGateFile) Fdatasync() error {
 	if parked {
 		buf := make([]byte, 64<<10)
 		stack := buf[:runtime.Stack(buf, false)]
-		if bytes.Contains(stack, []byte("(*Engine).Delete(")) || bytes.Contains(stack, []byte("(*Engine).migrateInternal(")) {
+		if bytes.Contains(stack, []byte("(*Engine).deleteInternal(")) || bytes.Contains(stack, []byte("(*Engine).DeleteRecord(")) || bytes.Contains(stack, []byte("(*Engine).migrateInternal(")) {
 			g.foreground.Store(true)
 		}
 		g.enterOnce.Do(func() { close(g.entered) })
@@ -425,9 +404,9 @@ func (f *coldSyncGateFile) Fdatasync() error {
 }
 
 // createColdRuns creates n runs and flushes all of them to the cold store.
-func (h *crashEnv) createColdRuns(n int) []statev2.ID {
+func (h *crashEnv) createColdRuns(n int) []ulid.ULID {
 	h.t.Helper()
-	ids := make([]statev2.ID, n)
+	ids := make([]ulid.ULID, n)
 	for i := range ids {
 		ids[i] = h.newID()
 		h.create(ids[i], "", nil)
@@ -455,7 +434,7 @@ func TestDeleteLeavesTombstoneFlushToFlusher(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		for _, id := range ids {
-			if err := h.eng.Delete(h.ctx, id); err != nil {
+			if err := engDelete(h.ctx, h.eng, id); err != nil {
 				done <- err
 				return
 			}
@@ -465,7 +444,7 @@ func TestDeleteLeavesTombstoneFlushToFlusher(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("Delete: %v", err)
+			t.Fatalf("DeleteRecord: %v", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("Delete calls did not return while the cold Fdatasync was parked")
@@ -497,8 +476,8 @@ func TestDeleteLeavesTombstoneFlushToFlusher(t *testing.T) {
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
 	for _, id := range ids {
-		if ok, err := h.eng.Exists(h.ctx, id); err != nil || ok {
-			t.Fatalf("Exists(%s) after crash = (%v, %v), want (false, nil)", id.RunID, ok, err)
+		if ok, err := h.eng.RecordExists(h.ctx, id); err != nil || ok {
+			t.Fatalf("RecordExists(%s) after crash = (%v, %v), want (false, nil)", id, ok, err)
 		}
 	}
 }
@@ -521,7 +500,7 @@ func TestDeleteWaitsAtTombstoneCap(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		for _, id := range ids {
-			if err := h.eng.Delete(h.ctx, id); err != nil {
+			if err := engDelete(h.ctx, h.eng, id); err != nil {
 				done <- err
 				return
 			}
@@ -572,9 +551,9 @@ func TestDeleteWaitsAtTombstoneCap(t *testing.T) {
 	defer func() { _ = h.eng.Close() }()
 	n := int(deleted.Load())
 	for i, id := range ids {
-		ok, err := h.eng.Exists(h.ctx, id)
+		ok, err := h.eng.RecordExists(h.ctx, id)
 		if err != nil {
-			t.Fatalf("Exists: %v", err)
+			t.Fatalf("RecordExists: %v", err)
 		}
 		if i < n && ok {
 			t.Fatalf("run %d exists after its Delete returned", i)
@@ -597,21 +576,21 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 	h.open()
 	defer func() { _ = h.eng.Close() }()
 
-	deltas := make([]statev2.ID, deltaRuns)
+	deltas := make([]ulid.ULID, deltaRuns)
 	for i := range deltas {
 		deltas[i] = h.newID()
 		h.create(deltas[i], "", []byte(`"base"`))
-		if err := h.eng.FlushRun(deltas[i].RunID); err != nil {
+		if err := h.eng.FlushRun(deltas[i]); err != nil {
 			t.Fatalf("FlushRun: %v", err)
 		}
-		if _, err := h.eng.SaveStep(h.ctx, deltas[i], "s2", []byte(`"delta"`), 0, ""); err != nil {
-			t.Fatalf("SaveStep: %v", err)
+		if _, err := engAppendItem(h.ctx, h.eng, deltas[i], "s2", []byte(`"delta"`), 0); err != nil {
+			t.Fatalf("AppendItem: %v", err)
 		}
-		if ent, _ := h.eng.IndexLookup(deltas[i].RunID); ent.TierState != TierColdWithHotDelta {
+		if ent, _ := h.eng.IndexLookup(deltas[i]); ent.TierState != TierColdWithHotDelta {
 			t.Fatalf("woken run tier = %d, want TierColdWithHotDelta", ent.TierState)
 		}
 	}
-	hot := make([]statev2.ID, hotRuns)
+	hot := make([]ulid.ULID, hotRuns)
 	for i := range hot {
 		hot[i] = h.newID()
 		h.create(hot[i], "", []byte(fmt.Sprintf(`"hot-%d"`, i)))
@@ -628,8 +607,8 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		t.Fatalf("FlushAgedRuns flushed %d runs, want %d", got, hotRuns+deltaRuns)
 	}
 	for _, id := range append(hot, deltas...) {
-		if ent, _ := h.eng.IndexLookup(id.RunID); ent.TierState != TierCold {
-			t.Fatalf("run %s tier = %d after one pass, want TierCold", id.RunID, ent.TierState)
+		if ent, _ := h.eng.IndexLookup(id); ent.TierState != TierCold {
+			t.Fatalf("run %s tier = %d after one pass, want TierCold", id, ent.TierState)
 		}
 	}
 	if max := int64(deltaRuns + 16); syncs > max {

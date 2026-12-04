@@ -18,9 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/statestore"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -115,7 +113,7 @@ type detHarness struct {
 	// so checkModel can verify later ops never mutate an earlier prefix's model.
 	prefixHash map[uint64]uint64
 
-	ids     []statev2.ID
+	ids     []ulid.ULID
 	keys    []string
 	acct    uuid.UUID
 	fn      uuid.UUID
@@ -387,31 +385,27 @@ func (h *detHarness) endOp(desc string, apply func(*oracleState)) (uint64, bool)
 
 func (h *detHarness) runName(runID ulid.ULID) string {
 	for i, id := range h.ids {
-		if id.RunID == runID {
+		if id == runID {
 			return fmt.Sprintf("r%d", i)
 		}
 	}
 	return runID.String()
 }
 
-func (h *detHarness) newID() statev2.ID {
-	id := statev2.ID{
-		RunID:      h.rng.NewULID(uint64(h.clk.NowMS())),
-		FunctionID: h.fn,
-		Tenant: statev2.Tenant{
-			AccountID: h.acct,
-			EnvID:     h.acct,
-			AppID:     h.fn,
-		},
-	}
+func (h *detHarness) newID() ulid.ULID {
+	id := h.rng.NewULID(uint64(h.clk.NowMS()))
 	h.ids = append(h.ids, id)
 	return id
 }
 
+func (h *detHarness) claimKey128(id ulid.ULID) statestore.Key128 {
+	return testClaimKey128(h.acct, h.fn, id, "")
+}
+
 // pick returns a known run, a recent one in most cases.
-func (h *detHarness) pick() (statev2.ID, bool) {
+func (h *detHarness) pick() (ulid.ULID, bool) {
 	if len(h.ids) == 0 {
-		return statev2.ID{}, false
+		return ulid.ULID{}, false
 	}
 	i := h.rng.IntN(len(h.ids))
 	if h.rng.IntN(100) < 70 {
@@ -440,7 +434,7 @@ func (h *detHarness) clientOp() {
 		if h.rng.IntN(100) < 20 {
 			key = ""
 		}
-		var id statev2.ID
+		var id ulid.ULID
 		if h.rng.IntN(100) < 8 && len(h.ids) > 0 {
 			id, _ = h.pick()
 		} else {
@@ -462,28 +456,28 @@ func (h *detHarness) clientOp() {
 		for j := 0; j < h.rng.IntN(4); j++ {
 			p = append(p, fmt.Sprintf("p%d", h.rng.IntN(6)))
 		}
-		err := e.SavePending(ctx, id, p)
-		h.clientDone(fmt.Sprintf("SavePending(%s,%v)", h.runName(id.RunID), p), err, []error{statestore.ErrNotFound}, nil)
+		err := e.SetPending(ctx, id, p)
+		h.clientDone(fmt.Sprintf("SetPending(%s,%v)", h.runName(id), p), err, []error{statestore.ErrNotFound}, nil)
 	case r < 380:
 		id, ok := h.pick()
 		if !ok {
 			return
 		}
-		err := e.UpdateMetadata(ctx, id, statev2.MutableConfig{
-			StartedAt:      time.Unix(1_700_000_000+int64(h.rng.IntN(1000)), 0).UTC(),
-			RequestVersion: h.rng.IntN(3),
-			ForceStepPlan:  h.rng.IntN(2) == 0,
-			HasAI:          h.rng.IntN(2) == 0,
-		})
-		h.clientDone(fmt.Sprintf("UpdateMetadata(%s)", h.runName(id.RunID)), err, []error{statestore.ErrNotFound}, nil)
+		err := e.UpdateRecordMeta(ctx, id, testMetaPatch(
+			int64(h.rng.IntN(3)),
+			time.Unix(1_700_000_000+int64(h.rng.IntN(1000)), 0).UTC(),
+			h.rng.IntN(2) == 0,
+			h.rng.IntN(2) == 0,
+		))
+		h.clientDone(fmt.Sprintf("UpdateRecordMeta(%s)", h.runName(id)), err, []error{statestore.ErrNotFound}, nil)
 	case r < 410:
 		id, ok := h.pick()
 		if !ok {
 			return
 		}
 		d := h.rng.IntN(200) - 50
-		err := e.IncrementMetadataSize(ctx, id, d)
-		h.clientDone(fmt.Sprintf("IncrementMetadataSize(%s,%d)", h.runName(id.RunID), d), err, []error{statestore.ErrNotFound}, nil)
+		err := e.IncrementMetaSize(ctx, id, int64(d))
+		h.clientDone(fmt.Sprintf("IncrementMetaSize(%s,%d)", h.runName(id), d), err, []error{statestore.ErrNotFound}, nil)
 	case r < 470:
 		id, ok := h.pick()
 		if !ok {
@@ -496,22 +490,29 @@ func (h *detHarness) clientOp() {
 			return
 		}
 		hid := fmt.Sprintf("d%d", h.rng.IntN(4))
-		st := []enums.DeferStatus{enums.DeferStatusAfterRun, enums.DeferStatusScheduled, enums.DeferStatusAborted}[h.rng.IntN(3)]
+		st := []uint8{testSubStatusAfterRun, testSubStatusScheduled, testSubStatusAborted}[h.rng.IntN(3)]
 		var err error
 		switch h.rng.IntN(3) {
 		case 0:
-			err = testSaveDefer(ctx, e, id, statev2.Defer{
-				FnSlug:         "app-fn",
-				HashedID:       hid,
-				ScheduleStatus: st,
-				Input:          json.RawMessage(fmt.Sprintf(`{"op":%d}`, h.opN)),
+			err = engPutSubRecord(ctx, e, id, statestore.SubRecord{
+				Key:     hid,
+				Label:   "app-fn",
+				Status:  st,
+				Payload: []byte(fmt.Sprintf(`{"op":%d}`, h.opN)),
 			})
 		case 1:
-			err = testSetDeferStatus(ctx, e, id, hid, st)
+			err = e.SetSubRecordStatus(ctx, id, hid, st, st == testSubStatusAborted)
 		default:
-			err = testSaveRejectedDefer(ctx, e, id, "app-fn", hid)
+			err = e.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				Record: statestore.SubRecord{
+					Key:    hid,
+					Label:  "app-fn",
+					Status: testSubStatusRejected,
+				},
+				MaxCount: testMaxSubRecords,
+			})
 		}
-		h.clientDone(fmt.Sprintf("Defer(%s,%s,%v)", h.runName(id.RunID), hid, st), err, []error{statestore.ErrNotFound}, nil)
+		h.clientDone(fmt.Sprintf("Defer(%s,%s,%v)", h.runName(id), hid, st), err, []error{statestore.ErrNotFound}, nil)
 	case r < 610:
 		id, ok := h.pick()
 		if !ok {
@@ -523,43 +524,49 @@ func (h *detHarness) clientOp() {
 		switch h.rng.IntN(5) {
 		case 0:
 			h.stepSeq++
-			msg := statev2.InboxMessage{
-				StepID: fmt.Sprintf("im%d", h.stepSeq),
-				Inbox:  ib,
-				Value:  []byte(fmt.Sprintf(`{"m":%d}`, h.stepSeq)),
+			val := []byte(fmt.Sprintf(`{"m":%d}`, h.stepSeq))
+			msg := statestore.MailboxAppendReq{
+				ItemID:  fmt.Sprintf("im%d", h.stepSeq),
+				Mailbox: ib,
+				Value:   val,
+				ItemTag: testExtractTag(val),
 			}
 			if h.rng.IntN(5) == 0 {
-				msg.MaxSteps = 3 + h.rng.IntN(5)
+				msg.MaxItems = 3 + h.rng.IntN(5)
 			}
-			_, err = testSaveInboxMessage(ctx, e, id, msg)
+			_, err = e.SaveMailboxItem(ctx, id, msg)
 		case 1:
-			w := statev2.InboxWait{
-				ID:    wid,
-				Inbox: ib,
-				Timer: h.rng.IntN(2) == 0,
+			var meta []byte
+			if h.rng.IntN(2) == 0 {
+				meta = []byte(`{"t":true}`)
+			}
+			w := statestore.MailboxWait{
+				WaitID:  wid,
+				Mailbox: ib,
+				Meta:    meta,
 			}
 			if h.rng.IntN(3) == 0 {
-				w.Seen = fmt.Sprintf("im%d", max(1, h.stepSeq-h.rng.IntN(3)))
+				w.SeenItemID = fmt.Sprintf("im%d", max(1, h.stepSeq-h.rng.IntN(3)))
 			}
-			_, err = testRecordInboxWait(ctx, e, id, w)
+			_, err = e.RecordMailboxWait(ctx, id, w)
 		case 2:
-			_, err = testTimeoutInboxWait(ctx, e, id, ib, wid, []byte(`null`))
+			_, err = e.TimeoutMailboxWait(ctx, id, ib, wid, []byte(`null`))
 		case 3:
 			h.stepSeq++
-			_, _, err = testCloseInbox(ctx, e, id, statev2.InboxClose{
-				StepID: fmt.Sprintf("ic%d", h.stepSeq),
-				Inbox:  ib,
+			_, _, err = e.CloseMailbox(ctx, id, statestore.MailboxClose{
+				ItemID:  fmt.Sprintf("ic%d", h.stepSeq),
+				Mailbox: ib,
 			})
 		default:
-			err = e.DeleteMailboxWait(ctx, id.RunID, ib, wid)
+			err = e.DeleteMailboxWait(ctx, id, ib, wid)
 		}
-		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id.RunID), ib, wid), err, []error{statestore.ErrNotFound}, nil)
+		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id), ib, wid), err, []error{statestore.ErrNotFound}, nil)
 	case r < 740:
 		id, ok := h.pick()
 		if !ok {
 			return
 		}
-		_, _, err := testAcquireClaim(ctx, e, statev2.Metadata{ID: id})
+		_, _, err := engAcquireLease(ctx, e, h.claimKey128(id))
 		var (
 			token uint64
 			exp   int64
@@ -571,7 +578,7 @@ func (h *detHarness) clientOp() {
 			}
 			token, exp = tok, expMS
 		}
-		runID := id.RunID
+		runID := id
 		h.clientDone(fmt.Sprintf("Claim(%s) token %d", h.runName(runID), token), err, nil, func(s *oracleState) {
 			s.claims[runID] = oracleClaim{
 				token:       token,
@@ -580,9 +587,9 @@ func (h *detHarness) clientOp() {
 		})
 	case r < 840:
 		tail := h.stateAt(h.tail)
-		var held []statev2.ID
+		var held []ulid.ULID
 		for _, id := range h.ids {
-			if _, ok := tail.claimHeld(id.RunID); ok {
+			if _, ok := tail.claimHeld(id); ok {
 				held = append(held, id)
 			}
 		}
@@ -590,9 +597,9 @@ func (h *detHarness) clientOp() {
 			return
 		}
 		id := held[h.rng.IntN(len(held))]
-		token, _ := tail.claimHeld(id.RunID)
-		err := testReleaseClaim(ctx, e, statev2.Metadata{ID: id}, token)
-		runID := id.RunID
+		token, _ := tail.claimHeld(id)
+		err := e.ReleaseLease(ctx, h.claimKey128(id), token)
+		runID := id
 		h.clientDone(fmt.Sprintf("Release(%s,%d)", h.runName(runID), token), err, nil, func(s *oracleState) {
 			if c, ok := s.claims[runID]; ok && c.token == token {
 				c.released = true
@@ -606,29 +613,21 @@ func (h *detHarness) clientOp() {
 			id = h.newID()
 		}
 		key := h.keys[h.rng.IntN(len(h.keys))]
-		if r := tail.runs[id.RunID]; r != nil {
+		if r := tail.runs[id]; r != nil {
 			key = r.key
 		}
 		h.opMigrate(id, key)
 	}
 }
 
-func (h *detHarness) opCreate(id statev2.ID, key string) {
+func (h *detHarness) opCreate(id ulid.ULID, key string) {
 	fnVer := h.opN
-	cfg := statev2.Config{
-		FunctionVersion: fnVer,
-		Idempotency:     key,
-		StartedAt:       time.Unix(1_700_000_000, 0).UTC(),
-	}
-	statev2.InitConfig(&cfg)
+	req := testCreateReqFor(id, h.acct, h.fn, key, []byte(fmt.Sprintf(`{"name":"det/create","data":{"op":%d}}`, h.opN)))
+	req.Meta.Body = []byte(fmt.Sprintf(`{"fv":%d,"k":%q}`, fnVer, key))
+	req.Meta.StartedAtSet = true
+	req.Meta.StartedAtMS = time.Unix(1_700_000_000, 0).UTC().UnixMilli()
 	h.opLSNs = h.opLSNs[:0]
-	_, err := testCreate(h.ctx, h.P.eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: cfg,
-		},
-		Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"name":"det/create","data":{"op":%d}}`, h.opN))},
-	})
+	_, err := h.P.eng.CreateRecord(h.ctx, req)
 	var idemExpMS int64
 	if len(h.opLSNs) == 1 && key != "" {
 		dec, dErr := decodeWALCreateRun(h.recs[h.opLSNs[0]].Payload)
@@ -637,9 +636,9 @@ func (h *detHarness) opCreate(id statev2.ID, key string) {
 		}
 		idemExpMS = dec.IdemExpiresAtMS
 	}
-	desc := fmt.Sprintf("Create(%s,%q)", h.runName(id.RunID), key)
+	desc := fmt.Sprintf("Create(%s,%q)", h.runName(id), key)
 	h.clientDone(desc, err, []error{statestore.ErrAlreadyExists, statestore.ErrTombstoned}, func(s *oracleState) {
-		s.runs[id.RunID] = &oracleRun{
+		s.runs[id] = &oracleRun{
 			live:  true,
 			fnVer: fnVer,
 			key:   key,
@@ -647,29 +646,29 @@ func (h *detHarness) opCreate(id statev2.ID, key string) {
 		}
 		if key != "" {
 			s.idem[key] = oracleIdem{
-				runID:       id.RunID,
+				runID:       id,
 				expiresAtMS: idemExpMS,
 			}
 		}
 	})
 }
 
-func (h *detHarness) opSaveStep(id statev2.ID) {
+func (h *detHarness) opSaveStep(id ulid.ULID) {
 	h.stepSeq++
 	sid := fmt.Sprintf("s%d", h.stepSeq)
 	data := h.stepData()
 	h.opLSNs = h.opLSNs[:0]
-	_, err := h.P.eng.SaveStep(h.ctx, id, sid, []byte(data), 0, "")
-	h.clientDone(fmt.Sprintf("SaveStep(%s,%s,%dB)", h.runName(id.RunID), sid, len(data)), err, []error{statestore.ErrNotFound}, func(s *oracleState) {
-		if r := s.runs[id.RunID]; r != nil && r.live {
+	_, err := engAppendItem(h.ctx, h.P.eng, id, sid, []byte(data), 0)
+	h.clientDone(fmt.Sprintf("AppendItem(%s,%s,%dB)", h.runName(id), sid, len(data)), err, []error{statestore.ErrNotFound}, func(s *oracleState) {
+		if r := s.runs[id]; r != nil && r.live {
 			r.steps[sid] = data
 		}
 	})
 }
 
-func (h *detHarness) opDelete(id statev2.ID) {
+func (h *detHarness) opDelete(id ulid.ULID) {
 	h.opLSNs = h.opLSNs[:0]
-	err := h.P.eng.Delete(h.ctx, id)
+	err := engDelete(h.ctx, h.P.eng, id)
 	var (
 		delNowMS int64
 		delExpMS int64
@@ -691,7 +690,7 @@ func (h *detHarness) opDelete(id statev2.ID) {
 			}
 		}
 	}
-	runID := id.RunID
+	runID := id
 	h.clientDone(fmt.Sprintf("Delete(%s)", h.runName(runID)), err, nil, func(s *oracleState) {
 		r := s.runs[runID]
 		if r == nil || !r.live {
@@ -716,28 +715,19 @@ func (h *detHarness) opDelete(id statev2.ID) {
 	})
 }
 
-func (h *detHarness) opMigrate(id statev2.ID, key string) {
+func (h *detHarness) opMigrate(id ulid.ULID, key string) {
 	fnVer := h.opN
 	data := h.stepData()
-	cfg := statev2.Config{
-		FunctionVersion: fnVer,
-		Idempotency:     key,
-		StartedAt:       time.Unix(1_700_000_000, 0).UTC(),
-	}
-	statev2.InitConfig(&cfg)
+	req := testCreateReqFor(id, h.acct, h.fn, key, []byte(fmt.Sprintf(`{"name":"det/migrate","data":{"op":%d}}`, fnVer)))
+	req.Meta.Body = []byte(fmt.Sprintf(`{"fv":%d,"k":%q}`, fnVer, key))
+	req.Meta.StartedAtSet = true
+	req.Meta.StartedAtMS = time.Unix(1_700_000_000, 0).UTC().UnixMilli()
+	req.Items = []statestore.KeyedBlob{{ID: "m", Data: []byte(data)}}
+	req.Order = []string{"m"}
+	req.ReplaceIfExists = true
 	h.opLSNs = h.opLSNs[:0]
-	err := testMigrate(h.ctx, h.P.eng, statev2.MigrateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: cfg,
-		},
-		Events: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"name":"det/migrate","data":{"op":%d}}`, fnVer))},
-		Steps: map[string]json.RawMessage{
-			"m": json.RawMessage(data),
-		},
-		Stack: []string{"m"},
-	})
-	runID := id.RunID
+	_, err := h.P.eng.CreateRecord(h.ctx, req)
+	runID := id
 	h.clientDone(fmt.Sprintf("Migrate(%s,%q)", h.runName(runID), key), err, nil, func(s *oracleState) {
 		s.runs[runID] = &oracleRun{
 			live:     true,
@@ -776,11 +766,11 @@ func (h *detHarness) background(n *detNode) (string, error) {
 		if !ok {
 			return "FlushRun", nil
 		}
-		err := e.FlushRun(id.RunID)
+		err := e.FlushRun(id)
 		if errors.Is(err, statestore.ErrNotFound) || errors.Is(err, errOracleWouldBlock) {
 			err = nil
 		}
-		return fmt.Sprintf("FlushRun(%s)", h.runName(id.RunID)), err
+		return fmt.Sprintf("FlushRun(%s)", h.runName(id)), err
 	case r < 30:
 		_, err := e.FlushAgedRuns()
 		return "FlushAgedRuns", err
@@ -1128,13 +1118,13 @@ func stepHash(v []byte) string {
 	return fmt.Sprintf("%dB:%x", len(v), f.Sum64())
 }
 
-// detClaim is the claim of md at refMS as ClaimFinalization sees it, with
+// detClaim is the claim of ck at refMS as AcquireLease sees it, with
 // its stored token and expiry.
-func detClaim(e *Engine, md statev2.Metadata, refMS int64) string {
+func detClaim(e *Engine, ck claimKey, refMS int64) string {
 	if err := e.applyCommittedClaimReleases(); err != nil {
 		return fmt.Sprintf("claim err=%v", err)
 	}
-	if ent, ok := oracleHotClaim(e, md); ok {
+	if ent, ok := oracleHotClaim(e, ck); ok {
 		if ent.released || refMS >= ent.expiresAtMS {
 			return "claim free"
 		}
@@ -1143,7 +1133,7 @@ func detClaim(e *Engine, md statev2.Metadata, refMS int64) string {
 	if e.auxSpill == nil {
 		return "claim free"
 	}
-	sp, found, err := e.auxSpill.LookupClaim(claimKeyForMetadata(md), refMS)
+	sp, found, err := e.auxSpill.LookupClaim(ck, refMS)
 	switch {
 	case err != nil:
 		return fmt.Sprintf("claim err=%v", err)
@@ -1176,20 +1166,14 @@ func (h *detHarness) detIdem(e *Engine, key string, refMS int64) string {
 			return fmt.Sprintf("run=%s tomb=%v exp=%d", h.runName(sp.RunID), sp.IsTombstone, sp.ExpiresAtMS)
 		}
 	}
-	probe := statev2.ID{
-		FunctionID: h.fn,
-		Tenant: statev2.Tenant{
-			AccountID: h.acct,
-		},
-	}
-	ent, err := testLookupIdem(h.ctx, e, probe, key)
+	res, err := e.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, key))
 	switch {
 	case err != nil:
 		return fmt.Sprintf("err=%v", err)
-	case ent == nil:
+	case res.Status == statestore.TTLKeyNotFound:
 		return "none"
 	}
-	return fmt.Sprintf("run=%s tomb=%v exp=?", h.runName(ent.RunID), ent.IsTombstone)
+	return fmt.Sprintf("run=%s tomb=%v exp=?", h.runName(res.Value), res.Status == statestore.TTLKeyTombstone)
 }
 
 // dump returns the committed state of n at refMS, one block for each run and
@@ -1211,39 +1195,39 @@ func (h *detHarness) dump(n *detNode, refMS int64) ([]string, map[string]string)
 		name := fmt.Sprintf("r%d", i)
 		order = append(order, name)
 		var b strings.Builder
-		live, err := e.Exists(ctx, id)
+		live, err := e.RecordExists(ctx, id)
 		fmt.Fprintf(&b, "exists=%v err=%v", live, err)
 		if !*detNoClaims {
-			fmt.Fprintf(&b, "; %s", detClaim(e, statev2.Metadata{ID: id}, refMS))
+			fmt.Fprintf(&b, "; %s", detClaim(e, claimKey(h.claimKey128(id)), refMS))
 		}
 		if live {
-			md, err := e.LoadMetadata(ctx, id)
-			fmt.Fprintf(&b, "; md fv=%d key=%q rv=%d fsp=%v ai=%v start=%d msz=%d err=%v", md.Config.FunctionVersion, md.Config.Idempotency,
-				md.Config.RequestVersion, md.Config.ForceStepPlan, md.Config.HasAI, md.Config.StartedAt.UnixMilli(), md.Metrics.MetadataSize, err)
-			stack, err := e.LoadStack(ctx, id)
+			md, _, err := engLoadMeta(ctx, e, id)
+			fmt.Fprintf(&b, "; md body=%q rv=%d fl=%d start=%d msz=%d err=%v", string(md.Body),
+				md.AuxVersion, md.UserFlags, md.StartedAtMS, md.MetaSize, err)
+			stack, err := engLoadOrder(ctx, e, id)
 			fmt.Fprintf(&b, "; stack=%v err=%v", stack, err)
-			steps, err := e.LoadSteps(ctx, id)
+			steps, err := engLoadItems(ctx, e, id)
 			for _, k := range sortedKeys(steps) {
 				fmt.Fprintf(&b, "; step %s=%s", k, stepHash(steps[k]))
 			}
 			if err != nil {
 				fmt.Fprintf(&b, "; steps err=%v", err)
 			}
-			pend, err := e.LoadPending(ctx, id)
+			pend, err := engLoadPending(ctx, e, id)
 			sort.Strings(pend)
 			fmt.Fprintf(&b, "; pending=%v err=%v", pend, err)
-			defs, err := testLoadDefers(ctx, e, id)
+			defs, err := engLoadSubRecords(ctx, e, id)
 			for _, k := range sortedKeys(defs) {
 				d := defs[k]
-				fmt.Fprintf(&b, "; defer %s slug=%s st=%v in=%s", k, d.FnSlug, d.ScheduleStatus, d.Input)
+				fmt.Fprintf(&b, "; defer %s slug=%s st=%v in=%s", k, d.Label, d.Status, d.Payload)
 			}
 			if err != nil {
 				fmt.Fprintf(&b, "; defers err=%v", err)
 			}
-			ws, err := testLoadInboxWaits(ctx, e, id)
-			wj, _ := json.Marshal(normalizeInboxWaitSet(ws))
+			ws, err := engLoadMailboxWaits(ctx, e, id)
+			wj, _ := json.Marshal(normalizeMailboxWaitSet(ws))
 			fmt.Fprintf(&b, "; inbox=%s err=%v", wj, err)
-			evs, err := e.LoadEvents(ctx, id)
+			evs, err := engLoadEvents(ctx, e, id)
 			fmt.Fprintf(&b, "; events=%d err=%v", len(evs), err)
 		}
 		blocks[name] = b.String()
@@ -1295,9 +1279,9 @@ func (h *detHarness) compareDump(n *detNode, where string, refMS int64, pOrder [
 			var detail string
 			for i, id := range h.ids {
 				if k == fmt.Sprintf("r%d", i) {
-					md := statev2.Metadata{ID: id}
+					ck := claimKey(h.claimKey128(id))
 					h.P.pinMS, n.pinMS = refMS, refMS
-					detail = fmt.Sprintf("\n  claim detail: primary %s\n  claim detail: %s %s", claimDebug(h.P.eng, md), n.name, claimDebug(n.eng, md))
+					detail = fmt.Sprintf("\n  claim detail: primary %s\n  claim detail: %s %s", claimDebug(h.P.eng, ck), n.name, claimDebug(n.eng, ck))
 					h.P.pinMS, n.pinMS = 0, 0
 				}
 			}
@@ -1350,20 +1334,21 @@ func (h *detHarness) checkModel(n *detNode, lsn uint64, claims bool, where strin
 	ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
 	defer cancel()
 	for _, id := range h.ids {
-		name := h.runName(id.RunID)
-		w := want.runs[id.RunID]
+		name := h.runName(id)
+		w := want.runs[id]
 		wantLive := w != nil && w.live
-		live, err := e.Exists(ctx, id)
+		live, err := e.RecordExists(ctx, id)
 		if err != nil || live != wantLive {
 			h.failDiverged(n, []string{name}, fmt.Sprintf("%s: %s %s exists=%v err=%v, model %v at lsn %d", where, n.name, name, live, err, wantLive, lsn))
 		}
 		if live {
-			md, err := e.LoadMetadata(ctx, id)
-			if err != nil || md.Config.FunctionVersion != w.fnVer || md.Config.Idempotency != w.key {
-				h.failDiverged(n, []string{name}, fmt.Sprintf("%s: %s %s metadata fv=%d key=%q err=%v, model fv=%d key=%q at lsn %d",
-					where, n.name, name, md.Config.FunctionVersion, md.Config.Idempotency, err, w.fnVer, w.key, lsn))
+			md, _, err := engLoadMeta(ctx, e, id)
+			wantBody := fmt.Sprintf(`{"fv":%d,"k":%q}`, w.fnVer, w.key)
+			if err != nil || string(md.Body) != wantBody {
+				h.failDiverged(n, []string{name}, fmt.Sprintf("%s: %s %s metadata body=%q err=%v, model %q at lsn %d",
+					where, n.name, name, string(md.Body), err, wantBody, lsn))
 			}
-			steps, err := e.LoadSteps(ctx, id)
+			steps, err := engLoadItems(ctx, e, id)
 			got := make(map[string]string, len(steps))
 			for k, v := range steps {
 				// inbox operations save steps too.  the model has only the
@@ -1380,37 +1365,34 @@ func (h *detHarness) checkModel(n *detNode, lsn uint64, claims bool, where strin
 		if !claims || *detNoClaims {
 			continue
 		}
-		got := detClaim(e, statev2.Metadata{ID: id}, refMS)
+		ck := claimKey(h.claimKey128(id))
+		got := detClaim(e, ck, refMS)
 		wantClaim := "claim free"
-		if c, ok := want.claims[id.RunID]; ok && !c.released && refMS < c.expiresAtMS {
+		if c, ok := want.claims[id]; ok && !c.released && refMS < c.expiresAtMS {
 			wantClaim = fmt.Sprintf("claim token=%d exp=%d", c.token, c.expiresAtMS)
 		}
 		if got != wantClaim {
-			h.failDiverged(n, []string{name}, fmt.Sprintf("%s: %s %s %s, model %s at lsn %d (%s)", where, n.name, name, got, wantClaim, lsn, claimDebug(e, statev2.Metadata{ID: id})))
+			h.failDiverged(n, []string{name}, fmt.Sprintf("%s: %s %s %s, model %s at lsn %d (%s)", where, n.name, name, got, wantClaim, lsn, claimDebug(e, ck)))
 		}
-	}
-	probe := statev2.ID{
-		FunctionID: h.fn,
-		Tenant: statev2.Tenant{
-			AccountID: h.acct,
-		},
 	}
 	for _, k := range h.keys {
 		w, ok := want.idem[k]
 		wantLive := ok && refMS < w.expiresAtMS
-		ent, err := testLookupIdem(ctx, e, probe, k)
+		res, err := e.LookupLocalKey(ctx, testKey128Explicit(h.acct, k))
+		present := res.Status != statestore.TTLKeyNotFound
+		isTomb := res.Status == statestore.TTLKeyTombstone
 		switch {
 		case err != nil:
 			h.failDiverged(n, []string{k}, fmt.Sprintf("%s: %s key %s: %v", where, n.name, k, err))
-		case ent == nil && wantLive:
+		case !present && wantLive:
 			h.failDiverged(n, []string{k, h.runName(w.runID)}, fmt.Sprintf("%s: %s key %s missing, model %s tomb=%v exp=%d at lsn %d (ref %d, idem spill watermark %d)",
 				where, n.name, k, h.runName(w.runID), w.tomb, w.expiresAtMS, lsn, refMS, e.auxSpill.IdemWatermarkExpMS()))
-		case ent != nil && !wantLive:
-			h.failDiverged(n, []string{k, h.runName(ent.RunID)}, fmt.Sprintf("%s: %s key %s is %s tomb=%v, model has none at lsn %d (ref %d)",
-				where, n.name, k, h.runName(ent.RunID), ent.IsTombstone, lsn, refMS))
-		case ent != nil && (ent.RunID != w.runID || ent.IsTombstone != w.tomb):
-			h.failDiverged(n, []string{k, h.runName(ent.RunID), h.runName(w.runID)}, fmt.Sprintf("%s: %s key %s is %s tomb=%v, model %s tomb=%v at lsn %d", where, n.name, k,
-				h.runName(ent.RunID), ent.IsTombstone, h.runName(w.runID), w.tomb, lsn))
+		case present && !wantLive:
+			h.failDiverged(n, []string{k, h.runName(res.Value)}, fmt.Sprintf("%s: %s key %s is %s tomb=%v, model has none at lsn %d (ref %d)",
+				where, n.name, k, h.runName(res.Value), isTomb, lsn, refMS))
+		case present && (res.Value != w.runID || isTomb != w.tomb):
+			h.failDiverged(n, []string{k, h.runName(res.Value), h.runName(w.runID)}, fmt.Sprintf("%s: %s key %s is %s tomb=%v, model %s tomb=%v at lsn %d", where, n.name, k,
+				h.runName(res.Value), isTomb, h.runName(w.runID), w.tomb, lsn))
 		}
 	}
 	h.stats["model"]++
@@ -1447,9 +1429,9 @@ func (h *detHarness) trace() {
 		n.pinMS = refMS
 		for i, id := range h.ids {
 			if fmt.Sprintf("r%d", i) == *detTraceFlag {
-				ent, _ := n.eng.IndexLookup(id.RunID)
+				ent, _ := n.eng.IndexLookup(id)
 				h.note("trace %s %s: tier=%d gen=%d maxTombGen=%d %s", n.name, *detTraceFlag, ent.TierState, ent.Generation,
-					n.eng.cold.MaxTombstoneGen(id.RunID), detClaim(n.eng, statev2.Metadata{ID: id}, refMS))
+					n.eng.cold.MaxTombstoneGen(id), detClaim(n.eng, claimKey(h.claimKey128(id)), refMS))
 			}
 		}
 		if slices.Contains(h.keys, *detTraceFlag) {
@@ -1565,12 +1547,12 @@ func TestOracleReplicaDeterminism(t *testing.T) {
 func TestOracleReplicaDeterminismTombstonePin(t *testing.T) {
 	h := newDetHarness(t, 0xDE7E4000)
 	f := h.F[0]
-	flush := func(id statev2.ID) {
+	flush := func(id ulid.ULID) {
 		h.t.Helper()
-		err := f.eng.FlushRun(id.RunID)
-		h.note("%s FlushRun(%s) = %v", f.name, h.runName(id.RunID), err)
+		err := f.eng.FlushRun(id)
+		h.note("%s FlushRun(%s) = %v", f.name, h.runName(id), err)
 		if err != nil {
-			h.fail("FlushRun(%s): %v", h.runName(id.RunID), err)
+			h.fail("FlushRun(%s): %v", h.runName(id), err)
 		}
 	}
 	r := h.newID()
@@ -1592,7 +1574,7 @@ func TestOracleReplicaDeterminismTombstonePin(t *testing.T) {
 		h.note("%s in-batch FlushTombstones = %v", f.name, err)
 	}
 	h.syncNode(f)
-	var fillers []statev2.ID
+	var fillers []ulid.ULID
 	for i := 0; i < 6; i++ {
 		id := h.newID()
 		h.opCreate(id, "")

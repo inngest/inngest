@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -15,7 +14,7 @@ import (
 
 // commitRuleRecords returns the WAL records of a primary that creates run id
 // and then saves steps s1 and s2, so the records are LSN 1, 2 and 3.
-func commitRuleRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Record {
+func commitRuleRecords(t *testing.T, clk *sim.SimClock, id repID) []wal.Record {
 	t.Helper()
 	ctx := context.Background()
 	var recs []wal.Record
@@ -46,11 +45,11 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 		t.Fatalf("Create: %v", err)
 	}
 	prim.SetCommittedLSN(1)
-	if _, err := prim.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0, ""); err != nil {
+	if _, err := extAppendItem(ctx, prim, id, "s1", []byte(`"v1"`), 0); err != nil {
 		t.Fatalf("SaveStep s1: %v", err)
 	}
 	prim.SetCommittedLSN(2)
-	if _, err := prim.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0, ""); err != nil {
+	if _, err := extAppendItem(ctx, prim, id, "s2", []byte(`"v2"`), 0); err != nil {
 		t.Fatalf("SaveStep s2: %v", err)
 	}
 	prim.SetCommittedLSN(3)
@@ -182,7 +181,7 @@ func TestCommitRuleTruncateBelowPersistedCommitRefused(t *testing.T) {
 		t.Fatalf("DurableLSN after refused truncate = %d, want 3", dur)
 	}
 	fol.Unfence(1)
-	steps, err := fol.LoadSteps(ctx, id)
+	steps, err := extLoadItems(ctx, fol, id)
 	if err != nil {
 		t.Fatalf("LoadSteps: %v", err)
 	}
@@ -234,7 +233,7 @@ func TestCommitRuleTruncateChainKeepsDiscardedRecordOut(t *testing.T) {
 	}
 	_, dur, _, _ := re.WALState()
 	re.Unfence(1)
-	steps, err := re.LoadSteps(ctx, id)
+	steps, err := extLoadItems(ctx, re, id)
 	if err != nil {
 		t.Fatalf("LoadSteps after restart: %v", err)
 	}
