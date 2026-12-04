@@ -19,6 +19,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"slices"
+	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -258,6 +261,26 @@ func TestConfigValidate(t *testing.T) {
 
 		cfg.AuthToken = "new-token"
 		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("rejects Join without RaftAddr and negative discovery or metrics intervals", func(t *testing.T) {
+		cfg := validBase()
+		cfg.RaftAddr = ""
+		cfg.Seeds = []string{"127.0.0.1:9001"}
+		cfg.Join = []string{"127.0.0.1:9001"}
+		require.ErrorContains(t, cfg.Validate(), "Join requires RaftAddr")
+
+		cfg = validBase()
+		cfg.DiscoveryInterval = -time.Millisecond
+		require.ErrorContains(t, cfg.Validate(), "DiscoveryInterval")
+
+		cfg = validBase()
+		cfg.DiscoveryTimeout = -time.Millisecond
+		require.ErrorContains(t, cfg.Validate(), "DiscoveryTimeout")
+
+		cfg = validBase()
+		cfg.MetricsInterval = -time.Millisecond
+		require.ErrorContains(t, cfg.Validate(), "MetricsInterval")
 	})
 }
 
@@ -667,4 +690,174 @@ func TestRaftRejectsPlaintextAndNonMTLS(t *testing.T) {
 		_ = conn.Close()
 		require.Error(t, errors.Join(writeErr, readErr), "TLS client without client cert must be rejected by Raft mTLS")
 	}
+}
+
+type mockDNSResolver struct {
+	mu    sync.Mutex
+	hosts map[string][]string
+	srvs  map[string][]*net.SRV
+}
+
+func (m *mockDNSResolver) LookupHost(_ context.Context, host string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ips, ok := m.hosts[host]
+	if !ok {
+		return nil, fmt.Errorf("no host record for %q", host)
+	}
+	return slices.Clone(ips), nil
+}
+
+func (m *mockDNSResolver) LookupSRV(_ context.Context, service, proto, addr string) (string, []*net.SRV, error) {
+	key := addr
+	if service != "" && proto != "" {
+		key = fmt.Sprintf("_%s._%s.%s", service, proto, addr)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs, ok := m.srvs[key]
+	if !ok {
+		return "", nil, fmt.Errorf("no SRV record for %q", key)
+	}
+	return key, slices.Clone(recs), nil
+}
+
+func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
+	const srvSeed = "_statestore._tcp.cluster.local"
+
+	nodeIDs := []string{"disc-1", "disc-2", "disc-3"}
+	azs := []string{"az-a", "az-b", "az-c"}
+	rpcAddrs := make([]string, len(nodeIDs))
+	raftAddrs := make([]string, len(nodeIDs))
+	srvRecs := make([]*net.SRV, 0, len(nodeIDs))
+
+	for i := range nodeIDs {
+		rpcAddrs[i] = reserveTCPAddr(t)
+		raftAddrs[i] = reserveTCPAddr(t)
+		host, portStr, err := net.SplitHostPort(rpcAddrs[i])
+		require.NoError(t, err)
+		port, err := strconv.Atoi(portStr)
+		require.NoError(t, err)
+		srvRecs = append(srvRecs, &net.SRV{
+			Target:   host,
+			Port:     uint16(port),
+			Priority: 10,
+			Weight:   10,
+		})
+	}
+
+	resolver := &mockDNSResolver{
+		hosts: map[string][]string{},
+		srvs: map[string][]*net.SRV{
+			srvSeed: srvRecs,
+		},
+	}
+
+	stores := make([]*Store, len(nodeIDs))
+	for i, id := range nodeIDs {
+		cfg := Config{
+			NodeID:            id,
+			AZ:                azs[i],
+			BindAddr:          rpcAddrs[i],
+			AdvertiseAddr:     rpcAddrs[i],
+			RaftAddr:          raftAddrs[i],
+			HTTPAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			Join:              []string{srvSeed},
+			DNSResolver:       resolver,
+			DiscoveryInterval: 40 * time.Millisecond,
+			DiscoveryTimeout:  time.Second,
+			ShardCount:        6,
+			IdemShardCount:    3,
+			ReplicationFactor: 3,
+			BootstrapExpect:   3,
+			KeyTTL:            24 * time.Hour,
+			ClaimTTL:          24 * time.Hour,
+			ReportInterval:    60 * time.Millisecond,
+			StepInterval:      100 * time.Millisecond,
+			DrainTimeout:      5 * time.Second,
+			LoopbackOnly:      true,
+			EngineOpts:        testEngineOpts(),
+			TuneRaft:          fastTestRaft,
+			Logger:            logger.VoidLogger(),
+		}
+		s, err := New(cfg)
+		require.NoError(t, err)
+		stores[i] = s
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var allStores []*Store
+	allStores = append(allStores, stores...)
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		for _, s := range allStores {
+			s.CutDrain()
+			_ = s.Stop(stopCtx)
+		}
+	})
+
+	for _, s := range stores {
+		require.NoError(t, s.Start(ctx))
+	}
+
+	for _, s := range stores {
+		require.NoError(t, s.WaitReady(ctx), "discovered node %s did not become ready", s.NodeID())
+	}
+
+	leaderCount := 0
+	for _, s := range stores {
+		rCode, rSt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/ready")
+		require.Equal(t, http.StatusOK, rCode)
+		require.Equal(t, statusReady, rSt.Status)
+		require.Equal(t, 9, rSt.TotalShards)
+		require.Equal(t, 9, rSt.AssignedShards)
+		require.Equal(t, 9, rSt.MountedShards)
+		if rSt.IsLeader {
+			leaderCount++
+		}
+	}
+	require.Equal(t, 1, leaderCount, "expected exactly one Raft leader after dynamic discovery")
+
+	// Start a 4th node using Join-only mode (BootstrapExpect: 0) and verify it
+	// discovers the existing cluster via DNS SRV, joins Raft via MsgJoinReq,
+	// registers in the routing table, and reaches /ready 200.
+	joinerRPC := reserveTCPAddr(t)
+	joinerRaft := reserveTCPAddr(t)
+	joiner, err := New(Config{
+		NodeID:            "disc-4",
+		AZ:                "az-a",
+		BindAddr:          joinerRPC,
+		AdvertiseAddr:     joinerRPC,
+		RaftAddr:          joinerRaft,
+		HTTPAddr:          "127.0.0.1:0",
+		DataDir:           t.TempDir(),
+		Join:              []string{srvSeed},
+		DNSResolver:       resolver,
+		DiscoveryInterval: 40 * time.Millisecond,
+		DiscoveryTimeout:  time.Second,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+		ReportInterval:    60 * time.Millisecond,
+		StepInterval:      100 * time.Millisecond,
+		DrainTimeout:      5 * time.Second,
+		LoopbackOnly:      true,
+		EngineOpts:        testEngineOpts(),
+		TuneRaft:          fastTestRaft,
+		Logger:            logger.VoidLogger(),
+	})
+	require.NoError(t, err)
+	allStores = append(allStores, joiner)
+
+	require.NoError(t, joiner.Start(ctx))
+	require.NoError(t, joiner.WaitReady(ctx), "dynamically joined node did not become ready")
+	require.True(t, joiner.RaftCoordinator().InCluster())
+
+	rCode, rSt := fetchJSONStatus(t, "http://"+joiner.HTTPAddr()+"/ready")
+	require.Equal(t, http.StatusOK, rCode)
+	require.Equal(t, statusReady, rSt.Status)
+	require.Equal(t, 9, rSt.TotalShards)
 }

@@ -49,10 +49,11 @@ func Command() *cli.Command {
 const nodeDescription = `Runs one node of the replicated State Store.
 
 Voter nodes embed a HashiCorp Raft control-plane coordinator on --raft-addr and
-serve storage and replication RPCs on --bind-addr. Pass --peers on every voter
-to bootstrap a multi-node cluster, or omit --peers to bootstrap a single-node
-cluster. Non-voter storage nodes omit --raft-addr and connect to voter nodes via
---seeds.
+serve storage and replication RPCs on --bind-addr. Pass --join with
+--bootstrap-expect to discover peers dynamically (via static addresses, DNS
+A/AAAA, or DNS SRV), pass --peers on every voter to bootstrap a static
+multi-node cluster, or omit both to bootstrap a single-node cluster. Non-voter
+storage nodes omit --raft-addr and connect to voter nodes via --seeds.
 
 The first SIGINT or SIGTERM drains primary shard ownership for at most
 --drain-timeout before closing. A second signal aborts the drain immediately.
@@ -112,6 +113,21 @@ func nodeCommand() *cli.Command {
 				Sources:   env("WAL_DIR"),
 				TakesFile: true,
 				Usage:     "Optional override directory for the node's shared WAL (defaults to <data-dir>/wal).",
+			},
+			&cli.StringSliceFlag{
+				Name:    "join",
+				Sources: env("JOIN"),
+				Usage:   "Seed addresses (IP:port, DNS host:port, or DNS SRV name) for automatic Raft cluster discovery and joining.",
+			},
+			&cli.DurationFlag{
+				Name:    "discovery-interval",
+				Sources: env("DISCOVERY_INTERVAL"),
+				Usage:   "Interval between seed discovery rounds while unclustered.",
+			},
+			&cli.DurationFlag{
+				Name:    "discovery-timeout",
+				Sources: env("DISCOVERY_TIMEOUT"),
+				Usage:   "Timeout for each seed discovery and join RPC round.",
 			},
 			&cli.StringSliceFlag{
 				Name:    "peers",
@@ -187,7 +203,17 @@ func nodeCommand() *cli.Command {
 				Name:    "metrics",
 				Value:   clusterfx.MetricsPrometheus,
 				Sources: env("METRICS"),
-				Usage:   "Metrics exposition mode: prometheus or none.",
+				Usage:   "Metrics exposition mode: prometheus, otlp, or none.",
+			},
+			&cli.DurationFlag{
+				Name:    "metrics-interval",
+				Sources: env("METRICS_INTERVAL"),
+				Usage:   "Interval between periodic store and coordinator metrics collection.",
+			},
+			&cli.BoolFlag{
+				Name:    "loopback-only",
+				Sources: env("LOOPBACK_ONLY"),
+				Usage:   "Restrict bind, advertise, Raft, HTTP, and peer connections to loopback addresses.",
 			},
 			&cli.BoolFlag{
 				Name:    "pprof",
@@ -256,6 +282,9 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		DataDir:           cmd.String("data-dir"),
 		WALDir:            cmd.String("wal-dir"),
 		Seeds:             cmd.StringSlice("seeds"),
+		Join:              cmd.StringSlice("join"),
+		DiscoveryInterval: cmd.Duration("discovery-interval"),
+		DiscoveryTimeout:  cmd.Duration("discovery-timeout"),
 		Peers:             peers,
 		NoBootstrap:       cmd.Bool("no-bootstrap"),
 		ShardCount:        cmd.Int("shards"),
@@ -269,6 +298,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		DrainTimeout:      cmd.Duration("drain-timeout"),
 		LeaseTTL:          cmd.Duration("lease-ttl"),
 		MaxDrift:          cmd.Duration("max-drift"),
+		MetricsInterval:   cmd.Duration("metrics-interval"),
 		DisableLZ4WAL:     cmd.Bool("disable-lz4-wal"),
 		SkipDrain:         cmd.Bool("skip-drain"),
 		AuthToken:         authToken,
@@ -276,6 +306,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		ClientTLS:         tlsCfg.client,
 		RaftServerTLS:     tlsCfg.raftServer,
 		RaftClientTLS:     tlsCfg.raftClient,
+		LoopbackOnly:      cmd.Bool("loopback-only"),
 		Logger:            logr,
 	}
 	if err := cfg.Validate(); err != nil {

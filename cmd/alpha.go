@@ -6,6 +6,7 @@ import (
 	"github.com/inngest/inngest/cmd/constraintstore"
 	"github.com/inngest/inngest/cmd/debug"
 	"github.com/inngest/inngest/cmd/doctor"
+	"github.com/inngest/inngest/cmd/statestore"
 	"github.com/urfave/cli/v3"
 )
 
@@ -20,6 +21,7 @@ func alpha() *cli.Command {
 			constraintstore.Command(),
 			debug.Command(),
 			doctor.Command(),
+			statestore.Command(),
 		},
 	}
 }

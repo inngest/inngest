@@ -21,6 +21,15 @@ const (
 // routing table. The first OS signal initiates a graceful drain followed by
 // shutdown; a second signal aborts the drain immediately.
 func Run(ctx context.Context, cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	cfg = cfg.withDefaults()
+	if shutdown, err := setupMeter(cfg.Metrics); err != nil {
+		return err
+	} else if shutdown != nil {
+		defer shutdown()
+	}
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/service/servicefx"
 	"github.com/inngest/inngest/pkg/statestore"
@@ -33,6 +34,7 @@ import (
 const (
 	MetricsNone       = "none"
 	MetricsPrometheus = "prometheus"
+	MetricsOTLP       = "otlp"
 )
 
 const (
@@ -82,8 +84,8 @@ type Config struct {
 	HTTPAddr string
 	// Pprof enables /debug/pprof endpoints on HTTPAddr.
 	Pprof bool
-	// Metrics controls metrics exposition on HTTPAddr (MetricsNone or
-	// MetricsPrometheus). Empty defaults to MetricsPrometheus.
+	// Metrics controls metrics exposition (MetricsNone, MetricsPrometheus, or
+	// MetricsOTLP). Empty defaults to MetricsPrometheus.
 	Metrics string
 
 	// DataDir is the root directory for the node's shared WAL, per-shard cold
@@ -98,9 +100,22 @@ type Config struct {
 	// Seeds lists cluster RPC addresses of voter nodes used by non-voter
 	// storage nodes (via cluster.RemoteCoordinator).
 	Seeds []string
+	// Join lists seed addresses (static IP:port, DNS A/AAAA host:port, or DNS
+	// SRV names) used by Raft voter nodes for automatic peer discovery and
+	// cluster joining.
+	Join []string
+	// DNSResolver optionally overrides net.DefaultResolver for DNS A/AAAA and
+	// SRV seed resolution during Raft discovery.
+	DNSResolver clusternet.DNSResolver
+	// DiscoveryInterval controls how often unclustered Raft nodes retry seed
+	// discovery. Zero uses the raftcoord default.
+	DiscoveryInterval time.Duration
+	// DiscoveryTimeout bounds each discovery and join RPC round. Zero uses the
+	// raftcoord default.
+	DiscoveryTimeout time.Duration
 	// Peers lists the static Raft bootstrap membership for voter nodes. When
-	// empty on a voter node with NoBootstrap == false, the node bootstraps a
-	// single-voter cluster containing itself.
+	// empty on a voter node with NoBootstrap == false and Join empty, the node
+	// bootstraps a single-voter cluster containing itself.
 	Peers []PeerConfig
 	// NoBootstrap skips Raft bootstrap on startup so the node can be added to
 	// an existing Raft cluster as a learner/voter.
@@ -137,6 +152,7 @@ type Config struct {
 	LeaseTTL        time.Duration
 	MaxDrift        time.Duration
 	StepInterval    time.Duration
+	MetricsInterval time.Duration
 	WALSegmentBytes int64
 	DisableLZ4WAL   bool
 	EngineOpts      []engine.Option
@@ -171,6 +187,9 @@ func (c Config) Validate() error {
 	if c.RaftAddr == "" && len(c.Seeds) == 0 {
 		return errors.New("clusterfx: RaftAddr or Seeds is required")
 	}
+	if len(c.Join) > 0 && c.RaftAddr == "" {
+		return errors.New("clusterfx: Join requires RaftAddr")
+	}
 	if c.DataDir == "" {
 		return errors.New("clusterfx: DataDir is required")
 	}
@@ -181,9 +200,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("clusterfx: ClaimTTL must be > 0 (got %v): %w", c.ClaimTTL, statestore.ErrInvalidArg)
 	}
 	switch c.Metrics {
-	case "", MetricsNone, MetricsPrometheus:
+	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
 	default:
-		return fmt.Errorf("clusterfx: metrics must be %q or %q, got %q", MetricsNone, MetricsPrometheus, c.Metrics)
+		return fmt.Errorf("clusterfx: metrics must be %q, %q, or %q, got %q", MetricsNone, MetricsPrometheus, MetricsOTLP, c.Metrics)
 	}
 	if c.ShardCount < 0 {
 		return fmt.Errorf("clusterfx: ShardCount must be >= 0, got %d", c.ShardCount)
@@ -221,6 +240,15 @@ func (c Config) Validate() error {
 	}
 	if c.StepInterval < 0 {
 		return fmt.Errorf("clusterfx: StepInterval must be >= 0, got %v", c.StepInterval)
+	}
+	if c.DiscoveryInterval < 0 {
+		return fmt.Errorf("clusterfx: DiscoveryInterval must be >= 0, got %v", c.DiscoveryInterval)
+	}
+	if c.DiscoveryTimeout < 0 {
+		return fmt.Errorf("clusterfx: DiscoveryTimeout must be >= 0, got %v", c.DiscoveryTimeout)
+	}
+	if c.MetricsInterval < 0 {
+		return fmt.Errorf("clusterfx: MetricsInterval must be >= 0, got %v", c.MetricsInterval)
 	}
 	if c.WALSegmentBytes < 0 {
 		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
@@ -313,25 +341,29 @@ type Store struct {
 	advertiseAddr string
 	httpAddr      string
 
-	tr          *tcp.Transport
-	raftCoord   *raftcoord.RaftCoordinator
-	coord       cluster.Coordinator
-	ctrl        *cluster.Controller
-	node        *cluster.Node
-	nodePtr     atomic.Pointer[cluster.Node]
-	healthSrv   *http.Server
-	healthDone  chan struct{}
-	runCtx      context.Context
-	runCancel   context.CancelFunc
-	bgWG        sync.WaitGroup
-	startOnce   sync.Once
-	stopOnce    sync.Once
-	started     chan struct{}
-	startedFlag atomic.Bool
-	draining    atomic.Bool
-	closed      atomic.Bool
-	cut         chan struct{}
-	cutOnce     sync.Once
+	tr           *tcp.Transport
+	raftCoord    *raftcoord.RaftCoordinator
+	raftCoordPtr atomic.Pointer[raftcoord.RaftCoordinator]
+	coord        cluster.Coordinator
+	ctrl         *cluster.Controller
+	node         *cluster.Node
+	nodePtr      atomic.Pointer[cluster.Node]
+	healthSrv    *http.Server
+	healthDone   chan struct{}
+	runCtx       context.Context
+	runCancel    context.CancelFunc
+	bgWG         sync.WaitGroup
+	startOnce    sync.Once
+	stopOnce     sync.Once
+	started      chan struct{}
+	startedFlag  atomic.Bool
+	draining     atomic.Bool
+	closed       atomic.Bool
+	cut          chan struct{}
+	cutOnce      sync.Once
+
+	metricsMu        sync.Mutex
+	emittedShardKeys map[shardGaugeKey]struct{}
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx
@@ -490,6 +522,12 @@ func (s *Store) startLocked(ctx context.Context) error {
 	s.tr = tr
 
 	boundAddr, err := tr.Listen(cfg.BindAddr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if rc := s.raftCoordPtr.Load(); rc != nil {
+			respID, respPayload, handled, rpcErr := rc.HandleDiscoveryRPC(rpcCtx, msgID, payload)
+			if handled {
+				return respID, respPayload, rpcErr
+			}
+		}
 		n := s.nodePtr.Load()
 		if n == nil {
 			return 0, nil, cluster.ErrPeerUnavailable
@@ -519,23 +557,34 @@ func (s *Store) startLocked(ctx context.Context) error {
 				break
 			}
 		}
+		var raftBootstrapExpect int
+		if len(cfg.Join) > 0 && !cfg.NoBootstrap {
+			raftBootstrapExpect = cfg.BootstrapExpect
+		}
 		rcfg := raftcoord.Config{
-			ID:            cfg.NodeID,
-			Addr:          advertiseAddr,
-			RaftAddr:      cfg.RaftAddr,
-			Peers:         peers,
-			NoBootstrap:   cfg.NoBootstrap,
-			DataDir:       filepath.Join(cfg.DataDir, "raft"),
-			InMemory:      cfg.InMemoryRaft,
-			Clock:         cfg.Clock,
-			LeaseTTL:      cfg.LeaseTTL,
-			MaxDrift:      cfg.MaxDrift,
-			TLSConfig:     cfg.TLSConfig,
-			RaftServerTLS: cmp.Or(cfg.RaftServerTLS, cfg.ServerTLS, cfg.TLSConfig),
-			RaftClientTLS: cmp.Or(cfg.RaftClientTLS, cfg.ClientTLS, cfg.TLSConfig),
-			LoopbackOnly:  cfg.LoopbackOnly,
-			Logger:        s.logr.With("component", "raft"),
-			TuneRaft:      cfg.TuneRaft,
+			ID:                cfg.NodeID,
+			Addr:              advertiseAddr,
+			RaftAddr:          cfg.RaftAddr,
+			Peers:             peers,
+			NoBootstrap:       cfg.NoBootstrap,
+			Join:              cfg.Join,
+			BootstrapExpect:   raftBootstrapExpect,
+			DNSResolver:       cfg.DNSResolver,
+			Transport:         tr,
+			DiscoveryInterval: cfg.DiscoveryInterval,
+			DiscoveryTimeout:  cfg.DiscoveryTimeout,
+			DataDir:           filepath.Join(cfg.DataDir, "raft"),
+			InMemory:          cfg.InMemoryRaft,
+			Clock:             cfg.Clock,
+			LeaseTTL:          cfg.LeaseTTL,
+			MaxDrift:          cfg.MaxDrift,
+			TLSConfig:         cfg.TLSConfig,
+			RaftServerTLS:     cmp.Or(cfg.RaftServerTLS, cfg.ServerTLS, cfg.TLSConfig),
+			RaftClientTLS:     cmp.Or(cfg.RaftClientTLS, cfg.ClientTLS, cfg.TLSConfig),
+			LoopbackOnly:      cfg.LoopbackOnly,
+			Logger:            s.logr.With("component", "raft"),
+			MetricsInterval:   cfg.MetricsInterval,
+			TuneRaft:          cfg.TuneRaft,
 		}
 		rc, err := raftcoord.New(rcfg)
 		if err != nil {
@@ -543,6 +592,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 			return fmt.Errorf("clusterfx: start raft coordinator: %w", err)
 		}
 		s.raftCoord = rc
+		s.raftCoordPtr.Store(rc)
 		s.coord = rc
 
 		s.ctrl = cluster.NewController(rc, cluster.ControllerConfig{
@@ -627,6 +677,11 @@ func (s *Store) startLocked(ctx context.Context) error {
 			s.bootstrapLoop(s.runCtx)
 		}()
 	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		s.metricsLoop(s.runCtx)
+	}()
 
 	if err := s.startHealth(); err != nil {
 		_ = s.closeAll()

@@ -207,6 +207,62 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 		_, code, _ = parseNodeConfig(t, base("--peers", "n1=a@b@c@d")...)
 		require.Equal(t, 2, code)
 	})
+
+	t.Run("loopback-only rejects non-loopback bind addr", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t,
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "0.0.0.0:9001",
+			"--raft-addr", "127.0.0.1:9002",
+			"--http-addr", "127.0.0.1:8080",
+			"--data-dir", dataDir,
+			"--loopback-only",
+		)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("join requires raft-addr", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t,
+			"--seeds", "127.0.0.1:9001",
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "127.0.0.1:9001",
+			"--data-dir", dataDir,
+			"--join", "127.0.0.1:9001",
+		)
+		require.Equal(t, 2, code)
+	})
+}
+
+func TestCommandJoinAndLoopbackFlags(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+
+	cfg, code, err := parseNodeConfig(t,
+		"node",
+		"--node-id", "ss-disc-1",
+		"--bind-addr", "127.0.0.1:9001",
+		"--raft-addr", "127.0.0.1:9002",
+		"--http-addr", "127.0.0.1:8080",
+		"--data-dir", dataDir,
+		"--join", "_statestore._tcp.cluster.local",
+		"--join", "127.0.0.1:9003",
+		"--bootstrap-expect", "3",
+		"--discovery-interval", "100ms",
+		"--discovery-timeout", "1500ms",
+		"--metrics", "otlp",
+		"--metrics-interval", "500ms",
+		"--loopback-only",
+	)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, []string{"_statestore._tcp.cluster.local", "127.0.0.1:9003"}, cfg.Join)
+	require.Equal(t, 3, cfg.BootstrapExpect)
+	require.Equal(t, 100*time.Millisecond, cfg.DiscoveryInterval)
+	require.Equal(t, 1500*time.Millisecond, cfg.DiscoveryTimeout)
+	require.Equal(t, clusterfx.MetricsOTLP, cfg.Metrics)
+	require.Equal(t, 500*time.Millisecond, cfg.MetricsInterval)
+	require.True(t, cfg.LoopbackOnly)
 }
 
 func TestCommandEnvOverrides(t *testing.T) {
