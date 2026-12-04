@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
@@ -13,7 +14,7 @@ const (
 	kvKeyFixedSize     = 35 // Tenant(32) + Kind(1) + NSLen(1) + NameLen(1)
 	kvMetaWireSize     = 40 // Version(8) + ExpiresAtMS(8) + ValueLen(4) + Count(4) + Bytes(8) + LastSeq(8)
 	kvListStatWireSize = 28 // Count(4) + Bytes(8) + LastSeq(8) + ExpiresAtMS(8)
-	kvItemMinWireSize  = 16 // IDLen(4) + Seq(8) + ValueLen(4)
+	kvItemMinWireSize  = KVListPeekItemWireOverhead
 )
 
 func validateKVKeyBounds(k kvstore.Key) error {
@@ -157,7 +158,27 @@ func (w *binWriter) putKVItem(it kvstore.Item) {
 	w.putBytes(it.Value)
 }
 
+func (r *binReader) getBytesBorrowed() ([]byte, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(r.remaining()) {
+		return nil, fmt.Errorf("%w: truncated byte slice len=%d rem=%d", ErrInvalidMessage, n, r.remaining())
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := r.b[r.off : r.off+int(n) : r.off+int(n)]
+	r.off += int(n)
+	return out, nil
+}
+
 func (r *binReader) getKVItem() (kvstore.Item, error) {
+	return r.getKVItemWithBorrow(false)
+}
+
+func (r *binReader) getKVItemWithBorrow(borrowValue bool) (kvstore.Item, error) {
 	var it kvstore.Item
 	var err error
 	if it.ID, err = r.getString(); err != nil {
@@ -166,8 +187,14 @@ func (r *binReader) getKVItem() (kvstore.Item, error) {
 	if it.Seq, err = r.getUint64(); err != nil {
 		return it, err
 	}
-	if it.Value, err = r.getBytes(); err != nil {
-		return it, err
+	if borrowValue {
+		if it.Value, err = r.getBytesBorrowed(); err != nil {
+			return it, err
+		}
+	} else {
+		if it.Value, err = r.getBytes(); err != nil {
+			return it, err
+		}
 	}
 	return it, nil
 }
@@ -212,6 +239,35 @@ func (r *binReader) getOptInt64() (*int64, error) {
 		return nil, err
 	}
 	return &v, nil
+}
+
+func (r *binReader) getBoundedStringSlice(maxCount int) ([]string, error) {
+	present, err := r.getBool()
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, nil
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if maxCount >= 0 && uint64(n) > uint64(maxCount) {
+		return nil, fmt.Errorf("%w: string slice len %d exceeds maximum %d", ErrInvalidMessage, n, maxCount)
+	}
+	if uint64(n) > uint64(r.remaining()/4+1) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible string slice len %d", ErrInvalidMessage, n)
+	}
+	out := make([]string, n)
+	for i := range n {
+		s, err := r.getString()
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
 }
 
 // --- KVGet ---
@@ -315,6 +371,16 @@ func appendKVSetReq(dst []byte, req KVSetReq) ([]byte, error) {
 
 // DecodeKVSetReq decodes KVSetReq from binary bytes.
 func DecodeKVSetReq(b []byte) (KVSetReq, error) {
+	return decodeKVSetReq(b, false)
+}
+
+// decodeKVSetReqBorrowed decodes KVSetReq while borrowing req.Value directly
+// from b. Callers must not retain req.Value after b is reused or released.
+func decodeKVSetReqBorrowed(b []byte) (KVSetReq, error) {
+	return decodeKVSetReq(b, true)
+}
+
+func decodeKVSetReq(b []byte, borrowValue bool) (KVSetReq, error) {
 	r := newBinReader(b)
 	var req KVSetReq
 	var err error
@@ -324,8 +390,14 @@ func DecodeKVSetReq(b []byte) (KVSetReq, error) {
 	if req.Key, err = r.getKVKey(); err != nil {
 		return req, err
 	}
-	if req.Value, err = r.getBytes(); err != nil {
-		return req, err
+	if borrowValue {
+		if req.Value, err = r.getBytesBorrowed(); err != nil {
+			return req, err
+		}
+	} else {
+		if req.Value, err = r.getBytes(); err != nil {
+			return req, err
+		}
 	}
 	if req.Expected, err = r.getOptUint64(); err != nil {
 		return req, err
@@ -530,6 +602,17 @@ func appendKVListPushReq(dst []byte, req KVListPushReq) ([]byte, error) {
 
 // DecodeKVListPushReq decodes KVListPushReq from binary bytes.
 func DecodeKVListPushReq(b []byte) (KVListPushReq, error) {
+	return decodeKVListPushReq(b, false)
+}
+
+// decodeKVListPushReqBorrowed decodes KVListPushReq while borrowing
+// req.Item.Value directly from b. Callers must not retain req.Item.Value after
+// b is reused or released.
+func decodeKVListPushReqBorrowed(b []byte) (KVListPushReq, error) {
+	return decodeKVListPushReq(b, true)
+}
+
+func decodeKVListPushReq(b []byte, borrowValue bool) (KVListPushReq, error) {
 	r := newBinReader(b)
 	var req KVListPushReq
 	var err error
@@ -539,7 +622,7 @@ func DecodeKVListPushReq(b []byte) (KVListPushReq, error) {
 	if req.Key, err = r.getKVKey(); err != nil {
 		return req, err
 	}
-	if req.Item, err = r.getKVItem(); err != nil {
+	if req.Item, err = r.getKVItemWithBorrow(borrowValue); err != nil {
 		return req, err
 	}
 	if req.Overwrite, err = r.getBool(); err != nil {
@@ -611,11 +694,12 @@ func appendKVListPeekReq(dst []byte, req KVListPeekReq) ([]byte, error) {
 	if err := validateKVKeyBounds(req.Key); err != nil {
 		return nil, err
 	}
-	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 16
+	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 24
 	w := newBinWriterInto(dst, hint)
 	w.putClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putInt64(int64(req.Limit))
+	w.putUint64(req.MinSeq)
 	w.putUint64(req.MaxSeq)
 	return w.buf, nil
 }
@@ -636,6 +720,9 @@ func DecodeKVListPeekReq(b []byte) (KVListPeekReq, error) {
 		return req, err
 	}
 	req.Limit = int(limit)
+	if req.MinSeq, err = r.getUint64(); err != nil {
+		return req, err
+	}
 	if req.MaxSeq, err = r.getUint64(); err != nil {
 		return req, err
 	}
@@ -659,14 +746,14 @@ func EncodeKVListPeekResp(resp KVListPeekResp) ([]byte, error) {
 	if uint64(len(resp.Items)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: kv list item count %d exceeds uint32", ErrInvalidMessage, len(resp.Items))
 	}
-	total := uint64(wireErrHint(resp.Err)) + 4
+	total := uint64(KVListPeekRespHeaderBytes)
 	for i := range resp.Items {
 		idLen := uint64(len(resp.Items[i].ID))
 		valLen := uint64(len(resp.Items[i].Value))
 		if idLen > math.MaxUint32 || valLen > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: kv list item field exceeds uint32", ErrInvalidMessage)
 		}
-		itemBytes := uint64(kvItemMinWireSize) + idLen + valLen
+		itemBytes := uint64(KVListPeekItemWireOverhead) + idLen + valLen
 		if itemBytes > MaxKVListPeekResponseBytes || total > MaxKVListPeekResponseBytes-itemBytes {
 			we := EncodeWireError(fmt.Errorf("%w: kv list peek response exceeds %d bytes", kvstore.ErrTooLarge, MaxKVListPeekResponseBytes))
 			w := newBinWriter(wireErrHint(we))
@@ -677,6 +764,7 @@ func EncodeKVListPeekResp(resp KVListPeekResp) ([]byte, error) {
 	}
 	w := newBinWriter(int(total))
 	w.putWireError(resp.Err)
+	w.putBool(resp.Truncated)
 	w.putUint32(uint32(len(resp.Items)))
 	for i := range resp.Items {
 		w.putKVItem(resp.Items[i])
@@ -693,11 +781,14 @@ func DecodeKVListPeekResp(b []byte) (KVListPeekResp, error) {
 		return resp, err
 	}
 	if resp.Err.Code == WireErrNone {
+		if resp.Truncated, err = r.getBool(); err != nil {
+			return resp, err
+		}
 		n, err := r.getUint32()
 		if err != nil {
 			return resp, err
 		}
-		if uint64(n) > uint64(r.remaining()/kvItemMinWireSize) || n > math.MaxInt32 {
+		if uint64(n) > uint64(r.remaining()/KVListPeekItemWireOverhead) || n > math.MaxInt32 {
 			return resp, fmt.Errorf("%w: implausible kv item count %d", ErrInvalidMessage, n)
 		}
 		if n > 0 {
@@ -726,8 +817,8 @@ func appendKVListRemoveReq(dst []byte, req KVListRemoveReq) ([]byte, error) {
 	if err := validateKVKeyBounds(req.Key); err != nil {
 		return nil, err
 	}
-	if uint64(len(req.IDs)) > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: kv list remove id count %d exceeds uint32", ErrInvalidMessage, len(req.IDs))
+	if len(req.IDs) > kvstore.MaxRemoveIDs {
+		return nil, fmt.Errorf("cluster: kv list remove id count %d exceeds maximum %d: %w", len(req.IDs), kvstore.MaxRemoveIDs, statestore.ErrInvalidArg)
 	}
 	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 5 + 16
 	for _, id := range req.IDs {
@@ -753,7 +844,7 @@ func DecodeKVListRemoveReq(b []byte) (KVListRemoveReq, error) {
 	if req.Key, err = r.getKVKey(); err != nil {
 		return req, err
 	}
-	if req.IDs, err = r.getStringSlice(); err != nil {
+	if req.IDs, err = r.getBoundedStringSlice(kvstore.MaxRemoveIDs); err != nil {
 		return req, err
 	}
 	ttlNS, err := r.getInt64()

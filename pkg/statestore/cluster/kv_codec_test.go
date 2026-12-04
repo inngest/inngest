@@ -2,15 +2,19 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
 func testKVKey(t *testing.T, kind kvstore.Kind, tenantSeed byte, ns, name string) kvstore.Key {
@@ -391,6 +395,7 @@ func TestKVCodecRoundTripAndFraming(t *testing.T) {
 			Header: hdr,
 			Key:    listKey,
 			Limit:  50,
+			MinSeq: 12,
 			MaxSeq: kvstore.NoMaxSeq,
 		}
 		rb, err := EncodeKVListPeekReq(inReq)
@@ -419,6 +424,7 @@ func TestKVCodecRoundTripAndFraming(t *testing.T) {
 						{ID: "b", Seq: 2, Value: nil},
 						{ID: "c", Seq: 3, Value: []byte{}},
 					},
+					Truncated: true,
 				},
 				want: KVListPeekResp{
 					Items: []kvstore.Item{
@@ -426,12 +432,13 @@ func TestKVCodecRoundTripAndFraming(t *testing.T) {
 						{ID: "b", Seq: 2, Value: nil},
 						{ID: "c", Seq: 3, Value: nil},
 					},
+					Truncated: true,
 				},
 			},
 			{
 				name: "empty_items",
-				in:   KVListPeekResp{Items: nil},
-				want: KVListPeekResp{Items: nil},
+				in:   KVListPeekResp{Items: nil, Truncated: false},
+				want: KVListPeekResp{Items: nil, Truncated: false},
 			},
 			{
 				name: "err",
@@ -683,56 +690,155 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	hdr := ClientHeader{ShardID: 1, Epoch: 1, TableVersion: 1}
 	validKey := testKVKey(t, kvstore.KindValue, 1, "ns", "name")
 
-	// Encode rejects NSLen > MaxPartLen or NameLen > MaxPartLen without panicking.
+	// Exact MaxPartLen (32 bytes) on both NS and Name must encode and decode cleanly.
+	maxPartNS := strings.Repeat("a", kvstore.MaxPartLen)
+	maxPartName := strings.Repeat("b", kvstore.MaxPartLen)
+	maxKey := testKVKey(t, kvstore.KindValue, 2, maxPartNS, maxPartName)
+	maxWire, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: maxKey})
+	if err != nil {
+		t.Fatalf("EncodeKVGetReq(exact MaxPartLen): %v", err)
+	}
+	gotMax, err := DecodeKVGetReq(maxWire)
+	if err != nil {
+		t.Fatalf("DecodeKVGetReq(exact MaxPartLen): %v", err)
+	}
+	if gotMax.Key != maxKey {
+		t.Fatalf("exact MaxPartLen key round-trip mismatch")
+	}
+
+	// Encode rejects NSLen > MaxPartLen or NameLen > MaxPartLen across all request codecs.
 	badNS := validKey
 	badNS.NSLen = kvstore.MaxPartLen + 1
-	if _, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: badNS}); !errors.Is(err, kvstore.ErrInvalidKey) {
-		t.Fatalf("EncodeKVGetReq(bad NSLen): got %v, want ErrInvalidKey", err)
-	}
 	badName := validKey
 	badName.NameLen = kvstore.MaxPartLen + 1
-	if _, err := EncodeKVSetReq(KVSetReq{Header: hdr, Key: badName}); !errors.Is(err, kvstore.ErrInvalidKey) {
-		t.Fatalf("EncodeKVSetReq(bad NameLen): got %v, want ErrInvalidKey", err)
+	for _, k := range []kvstore.Key{badNS, badName} {
+		if _, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVGetReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVSetReq(KVSetReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVSetReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVDeleteReq(KVDeleteReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVDeleteReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVExtendReq(KVExtendReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVExtendReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVListPushReq(KVListPushReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVListPushReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVListPeekReq(KVListPeekReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVListPeekReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVListRemoveReq(KVListRemoveReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVListRemoveReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVListClearReq(KVListClearReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVListClearReq(bad key): got %v, want ErrInvalidKey", err)
+		}
+		if _, err := EncodeKVListStatReq(KVListStatReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
+			t.Fatalf("EncodeKVListStatReq(bad key): got %v, want ErrInvalidKey", err)
+		}
 	}
 
-	// Decode rejects NSLen > MaxPartLen on wire.
-	goodWire, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: validKey})
-	if err != nil {
-		t.Fatalf("EncodeKVGetReq: %v", err)
-	}
-	nsLenOff := kvClientHeaderSize + 32 + 1 // after ClientHeader(20) + Tenant(32) + Kind(1)
-	corruptNS := append([]byte(nil), goodWire...)
-	corruptNS[nsLenOff] = kvstore.MaxPartLen + 1
-	if _, err := DecodeKVGetReq(corruptNS); !errors.Is(err, ErrInvalidMessage) {
-		t.Fatalf("DecodeKVGetReq(oversized NSLen): got %v, want ErrInvalidMessage", err)
+	// Build complete non-truncated wire frames with 33-byte NS or 33-byte Name
+	// so decoding reaches and fails the MaxPartLen check rather than truncation.
+	buildRawKVGet := func(nsBytes, nameBytes []byte) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
+		b = binary.LittleEndian.AppendUint64(b, hdr.Epoch)
+		b = binary.LittleEndian.AppendUint64(b, hdr.TableVersion)
+		b = append(b, validKey.Tenant[:]...)
+		b = append(b, uint8(validKey.Kind))
+		b = append(b, uint8(len(nsBytes)))
+		b = append(b, nsBytes...)
+		b = append(b, uint8(len(nameBytes)))
+		b = append(b, nameBytes...)
+		return b
 	}
 
-	// Decode rejects NameLen > MaxPartLen on wire.
-	nameLenOff := nsLenOff + 1 + int(validKey.NSLen)
-	corruptName := append([]byte(nil), goodWire...)
-	corruptName[nameLenOff] = kvstore.MaxPartLen + 1
-	if _, err := DecodeKVGetReq(corruptName); !errors.Is(err, ErrInvalidMessage) {
-		t.Fatalf("DecodeKVGetReq(oversized NameLen): got %v, want ErrInvalidMessage", err)
+	corruptNS := buildRawKVGet(bytes.Repeat([]byte("n"), kvstore.MaxPartLen+1), []byte("name"))
+	if _, err := DecodeKVGetReq(corruptNS); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeKVGetReq(33-byte NS): got %v, want ErrInvalidMessage exceeding MaxPartLen", err)
+	}
+
+	corruptName := buildRawKVGet([]byte("ns"), bytes.Repeat([]byte("k"), kvstore.MaxPartLen+1))
+	if _, err := DecodeKVGetReq(corruptName); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeKVGetReq(33-byte Name): got %v, want ErrInvalidMessage exceeding MaxPartLen", err)
 	}
 
 	// DecodeKVListPeekResp rejects implausible item count without OOM.
 	var badPeek []byte
 	badPeek = binary.LittleEndian.AppendUint16(badPeek, uint16(WireErrNone))
+	badPeek = append(badPeek, 0)                                   // Truncated = false
 	badPeek = binary.LittleEndian.AppendUint32(badPeek, 1_000_000) // claims 1M items with 0 bytes remaining
 	if _, err := DecodeKVListPeekResp(badPeek); !errors.Is(err, ErrInvalidMessage) {
 		t.Fatalf("DecodeKVListPeekResp(implausible count): got %v, want ErrInvalidMessage", err)
 	}
 
-	// DecodeKVListRemoveReq rejects implausible IDs slice count without OOM.
+	// EncodeKVListRemoveReq rejects > MaxRemoveIDs with statestore.ErrInvalidArg,
+	// while exact MaxRemoveIDs encodes and decodes cleanly.
+	exactIDs := make([]string, kvstore.MaxRemoveIDs)
+	for i := range exactIDs {
+		exactIDs[i] = fmt.Sprintf("i%d", i)
+	}
+	exactRemWire, err := EncodeKVListRemoveReq(KVListRemoveReq{Header: hdr, Key: validKey, IDs: exactIDs})
+	if err != nil {
+		t.Fatalf("EncodeKVListRemoveReq(MaxRemoveIDs): %v", err)
+	}
+	gotExactRem, err := DecodeKVListRemoveReq(exactRemWire)
+	if err != nil || len(gotExactRem.IDs) != kvstore.MaxRemoveIDs {
+		t.Fatalf("DecodeKVListRemoveReq(MaxRemoveIDs): len=%d err=%v", len(gotExactRem.IDs), err)
+	}
+
+	tooManyIDs := append(exactIDs, "extra")
+	if _, err := EncodeKVListRemoveReq(KVListRemoveReq{Header: hdr, Key: validKey, IDs: tooManyIDs}); !errors.Is(err, statestore.ErrInvalidArg) {
+		t.Fatalf("EncodeKVListRemoveReq(MaxRemoveIDs+1): got %v, want statestore.ErrInvalidArg", err)
+	}
+
+	// DecodeKVListRemoveReq rejects > MaxRemoveIDs BEFORE allocating the IDs slice,
+	// even when the wire payload contains enough bytes to satisfy remaining/4.
+	var oversizedRem []byte
+	oversizedRem = binary.LittleEndian.AppendUint32(oversizedRem, hdr.ShardID)
+	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, hdr.Epoch)
+	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, hdr.TableVersion)
+	oversizedRem = append(oversizedRem, validKey.Tenant[:]...)
+	oversizedRem = append(oversizedRem, uint8(validKey.Kind))
+	oversizedRem = append(oversizedRem, validKey.NSLen)
+	oversizedRem = append(oversizedRem, validKey.NS[:validKey.NSLen]...)
+	oversizedRem = append(oversizedRem, validKey.NameLen)
+	oversizedRem = append(oversizedRem, validKey.Name[:validKey.NameLen]...)
+	oversizedRem = append(oversizedRem, 1) // present = true
+	const badCount = kvstore.MaxRemoveIDs + 1
+	oversizedRem = binary.LittleEndian.AppendUint32(oversizedRem, badCount)
+	for range badCount {
+		oversizedRem = binary.LittleEndian.AppendUint32(oversizedRem, 1)
+		oversizedRem = append(oversizedRem, 'a')
+	}
+	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, 0) // TTL
+	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, 0) // ExpiresAtMS
+	if _, err := DecodeKVListRemoveReq(oversizedRem); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("DecodeKVListRemoveReq(MaxRemoveIDs+1): got %v, want ErrInvalidMessage exceeding maximum", err)
+	}
+	remAllocs := testing.AllocsPerRun(20, func() {
+		_, _ = DecodeKVListRemoveReq(oversizedRem)
+	})
+	if remAllocs > 10 {
+		t.Fatalf("DecodeKVListRemoveReq(MaxRemoveIDs+1) allocated too much (%v allocs); must reject before slice allocation", remAllocs)
+	}
+
+	// DecodeKVListRemoveReq rejects implausible IDs slice count (e.g. 2M / 0x7fffffff) without OOM.
 	remWire, err := EncodeKVListRemoveReq(KVListRemoveReq{Header: hdr, Key: validKey, IDs: []string{"a"}})
 	if err != nil {
 		t.Fatalf("EncodeKVListRemoveReq: %v", err)
 	}
 	idsCountOff := kvClientHeaderSize + kvKeyWireSize(validKey) + 1 // after present bool
-	corruptRem := append([]byte(nil), remWire...)
-	binary.LittleEndian.PutUint32(corruptRem[idsCountOff:idsCountOff+4], 0x7fffffff)
-	if _, err := DecodeKVListRemoveReq(corruptRem); !errors.Is(err, ErrInvalidMessage) {
-		t.Fatalf("DecodeKVListRemoveReq(implausible count): got %v, want ErrInvalidMessage", err)
+	for _, bogus := range []uint32{2_000_000, 0x7fffffff} {
+		corruptRem := append([]byte(nil), remWire...)
+		binary.LittleEndian.PutUint32(corruptRem[idsCountOff:idsCountOff+4], bogus)
+		if _, err := DecodeKVListRemoveReq(corruptRem); !errors.Is(err, ErrInvalidMessage) {
+			t.Fatalf("DecodeKVListRemoveReq(count=%d): got %v, want ErrInvalidMessage", bogus, err)
+		}
 	}
 
 	// DecodeKVGetResp rejects oversized value length.
@@ -846,15 +952,16 @@ func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
 	}
 
 	// Exact boundary (MaxKVListPeekResponseBytes) must encode and round-trip cleanly.
-	const headerOverhead = 2 + 4 // WireErrNone(2) + ItemCount(4)
+	const headerOverhead = KVListPeekRespHeaderBytes // WireErrNone(2) + Truncated(1) + ItemCount(4)
 	itemID := "it"
-	perItemOverhead := kvItemMinWireSize + len(itemID)
+	perItemOverhead := KVListPeekItemWireOverhead + len(itemID)
 	halfValLen := (MaxKVListPeekResponseBytes - headerOverhead - 2*perItemOverhead) / 2
 	exactResp := KVListPeekResp{
 		Items: []kvstore.Item{
 			{ID: itemID, Seq: 1, Value: make([]byte, halfValLen)},
 			{ID: itemID, Seq: 2, Value: make([]byte, MaxKVListPeekResponseBytes-headerOverhead-2*perItemOverhead-halfValLen)},
 		},
+		Truncated: true,
 	}
 	exactWire, err := EncodeKVListPeekResp(exactResp)
 	if err != nil {
@@ -867,11 +974,76 @@ func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeKVListPeekResp(exact boundary): %v", err)
 	}
-	if decodedExact.Err.Code != WireErrNone || len(decodedExact.Items) != 2 ||
+	if decodedExact.Err.Code != WireErrNone || !decodedExact.Truncated || len(decodedExact.Items) != 2 ||
 		len(decodedExact.Items[0].Value) != len(exactResp.Items[0].Value) ||
 		len(decodedExact.Items[1].Value) != len(exactResp.Items[1].Value) {
-		t.Fatalf("exact boundary decoded mismatch: err=%+v items=%d", decodedExact.Err, len(decodedExact.Items))
+		t.Fatalf("exact boundary decoded mismatch: err=%+v trunc=%v items=%d", decodedExact.Err, decodedExact.Truncated, len(decodedExact.Items))
 	}
+
+	// Verify PeekRangeBounded + EncodeKVListPeekResp exact budget alignment on 4 x 8 MiB items.
+	t.Run("peek_range_bounded_matches_wire_budget_4x8MiB", func(t *testing.T) {
+		eng := kvstore.NewMemEngine()
+		k := testKVKey(t, kvstore.KindList, 77, "align_ns", "four_8mib")
+		val8MiB := bytes.Repeat([]byte{0x3C}, kvstore.MaxValueBytes)
+		muts := make([]kvstore.Mutation, 5)
+		for i := range 4 {
+			muts[i] = kvstore.Mutation{
+				Op:      kvstore.OpPutListItem,
+				Key:     k,
+				ItemSeq: uint64(i + 1),
+				Value:   val8MiB,
+			}
+			muts[i].SetItemID(fmt.Sprintf("i%d", i))
+		}
+		muts[4] = kvstore.Mutation{
+			Op:  kvstore.OpSetMeta,
+			Key: k,
+			Meta: kvstore.Meta{
+				Version: 1,
+				Count:   4,
+				Bytes:   4 * kvstore.MaxValueBytes,
+				LastSeq: 4,
+			},
+		}
+		if err := eng.Apply(muts, 1); err != nil {
+			t.Fatalf("eng.Apply: %v", err)
+		}
+		tbl, err := kvstore.NewTable(kvstore.TableOptions{
+			Engine: eng,
+			Log:    codecStubKVLog{},
+			Clock:  sys.NewRealClock(),
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+
+		budget := MaxKVListPeekResponseBytes - KVListPeekRespHeaderBytes
+		p1, trunc1, err := tbl.PeekRangeBounded(context.Background(), k, 0, 0, kvstore.NoMaxSeq, budget, KVListPeekItemWireOverhead)
+		if err != nil || len(p1) != 3 || !trunc1 {
+			t.Fatalf("page 1 = (len=%d, trunc=%v, err=%v), want (3, true, nil)", len(p1), trunc1, err)
+		}
+		w1, err := EncodeKVListPeekResp(KVListPeekResp{Items: p1, Truncated: trunc1})
+		if err != nil {
+			t.Fatalf("EncodeKVListPeekResp(page 1): %v", err)
+		}
+		d1, err := DecodeKVListPeekResp(w1)
+		if err != nil || d1.Err.Code != WireErrNone || !d1.Truncated || len(d1.Items) != 3 {
+			t.Fatalf("DecodeKVListPeekResp(page 1): err=%v wireErr=%+v trunc=%v len=%d", err, d1.Err, d1.Truncated, len(d1.Items))
+		}
+
+		p2, trunc2, err := tbl.PeekRangeBounded(context.Background(), k, 0, d1.Items[2].Seq+1, kvstore.NoMaxSeq, budget, KVListPeekItemWireOverhead)
+		if err != nil || len(p2) != 1 || trunc2 {
+			t.Fatalf("page 2 = (len=%d, trunc=%v, err=%v), want (1, false, nil)", len(p2), trunc2, err)
+		}
+		w2, err := EncodeKVListPeekResp(KVListPeekResp{Items: p2, Truncated: trunc2})
+		if err != nil {
+			t.Fatalf("EncodeKVListPeekResp(page 2): %v", err)
+		}
+		d2, err := DecodeKVListPeekResp(w2)
+		if err != nil || d2.Err.Code != WireErrNone || d2.Truncated || len(d2.Items) != 1 || d2.Items[0].ID != "i3" {
+			t.Fatalf("DecodeKVListPeekResp(page 2): err=%v wireErr=%+v trunc=%v items=%d", err, d2.Err, d2.Truncated, len(d2.Items))
+		}
+	})
 
 	// Exceeding MaxKVListPeekResponseBytes by even 1 byte (or by multiple large
 	// items totaling 36 MiB) must produce a tiny kvstore.ErrTooLarge wire error
@@ -917,4 +1089,403 @@ func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
 			}
 		})
 	}
+}
+
+type codecStubKVLog struct{}
+
+func (codecStubKVLog) Stage([]byte) (kvstore.Staged, error)         { return kvstore.Staged{}, nil }
+func (codecStubKVLog) Finish(context.Context, kvstore.Staged) error { return nil }
+func (codecStubKVLog) WaitCommitted(context.Context, uint64) error  { return nil }
+
+// TestKVCodecGoldenWireLayout asserts exact byte-for-byte wire encodings for
+// every KV request and response codec using distinct non-repeating values per
+// field so swapping any two fields in encoder and decoder fails immediately.
+func TestKVCodecGoldenWireLayout(t *testing.T) {
+	hdr := ClientHeader{
+		ShardID:      0x11223344,
+		Epoch:        0x0102030405060708,
+		TableVersion: 0x1112131415161718,
+	}
+	valKey := testKVKey(t, kvstore.KindValue, 0x20, "ns_v", "name_v")
+	listKey := testKVKey(t, kvstore.KindList, 0x40, "ns_l", "name_l")
+	meta := kvstore.Meta{
+		Version:     0x2122232425262728,
+		ExpiresAtMS: 0x3132333435363738,
+		ValueLen:    0x41424344,
+		Count:       0x51525354,
+		Bytes:       0x6162636465666768,
+		LastSeq:     0x7172737475767778,
+	}
+	stat := kvstore.ListStat{
+		Count:       0x13141516,
+		Bytes:       0x232425262728292a,
+		LastSeq:     0x333435363738393a,
+		ExpiresAtMS: 0x434445464748494a,
+	}
+
+	appendHdr := func(b []byte) []byte {
+		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
+		b = binary.LittleEndian.AppendUint64(b, hdr.Epoch)
+		b = binary.LittleEndian.AppendUint64(b, hdr.TableVersion)
+		return b
+	}
+	appendKey := func(b []byte, k kvstore.Key) []byte {
+		b = append(b, k.Tenant[:]...)
+		b = append(b, uint8(k.Kind))
+		b = append(b, k.NSLen)
+		b = append(b, k.NS[:k.NSLen]...)
+		b = append(b, k.NameLen)
+		b = append(b, k.Name[:k.NameLen]...)
+		return b
+	}
+	appendMeta := func(b []byte, m kvstore.Meta) []byte {
+		b = binary.LittleEndian.AppendUint64(b, m.Version)
+		b = binary.LittleEndian.AppendUint64(b, uint64(m.ExpiresAtMS))
+		b = binary.LittleEndian.AppendUint32(b, m.ValueLen)
+		b = binary.LittleEndian.AppendUint32(b, m.Count)
+		b = binary.LittleEndian.AppendUint64(b, m.Bytes)
+		b = binary.LittleEndian.AppendUint64(b, m.LastSeq)
+		return b
+	}
+	appendStr := func(b []byte, s string) []byte {
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(s)))
+		return append(b, s...)
+	}
+	appendBytes := func(b []byte, p []byte) []byte {
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(p)))
+		return append(b, p...)
+	}
+	appendOK := func(b []byte) []byte {
+		return binary.LittleEndian.AppendUint16(b, uint16(WireErrNone))
+	}
+
+	assertGolden := func(t *testing.T, name string, got, want []byte) {
+		t.Helper()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s golden wire mismatch:\ngot  (%dB): %x\nwant (%dB): %x", name, len(got), got, len(want), want)
+		}
+	}
+
+	t.Run("KVGetReq", func(t *testing.T) {
+		in := KVGetReq{Header: hdr, Key: valKey}
+		want := appendKey(appendHdr(nil), valKey)
+		got, err := EncodeKVGetReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVGetReq: %v", err)
+		}
+		assertGolden(t, "KVGetReq", got, want)
+		dec, err := DecodeKVGetReq(want)
+		if err != nil || dec != in {
+			t.Fatalf("DecodeKVGetReq: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("KVGetResp", func(t *testing.T) {
+		in := KVGetResp{Meta: meta, Value: []byte("get-val")}
+		want := appendBytes(appendMeta(appendOK(nil), meta), in.Value)
+		got, err := EncodeKVGetResp(in)
+		if err != nil {
+			t.Fatalf("EncodeKVGetResp: %v", err)
+		}
+		assertGolden(t, "KVGetResp", got, want)
+		dec, err := DecodeKVGetResp(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVGetResp: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("KVSetReq", func(t *testing.T) {
+		exp := uint64(0x5566778899aabbcc)
+		in := KVSetReq{
+			Header:      hdr,
+			Key:         valKey,
+			Value:       []byte("set-val"),
+			Expected:    &exp,
+			TTL:         time.Duration(0x102030405060708),
+			ExpiresAtMS: 0x0a0b0c0d0e0f1011,
+		}
+		want := appendBytes(appendKey(appendHdr(nil), valKey), in.Value)
+		want = append(want, 1)
+		want = binary.LittleEndian.AppendUint64(want, exp)
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.TTL))
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.ExpiresAtMS))
+		got, err := EncodeKVSetReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVSetReq: %v", err)
+		}
+		assertGolden(t, "KVSetReq", got, want)
+		dec, err := DecodeKVSetReq(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVSetReq: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("KVSetResp", func(t *testing.T) {
+		in := KVSetResp{Meta: meta}
+		want := appendMeta(appendOK(nil), meta)
+		got, err := EncodeKVSetResp(in)
+		if err != nil {
+			t.Fatalf("EncodeKVSetResp: %v", err)
+		}
+		assertGolden(t, "KVSetResp", got, want)
+		dec, err := DecodeKVSetResp(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVSetResp: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("KVDeleteReq", func(t *testing.T) {
+		exp := uint64(0x01030507090b0d0f)
+		expAt := int64(0x020406080a0c0e10)
+		in := KVDeleteReq{
+			Header:              hdr,
+			Key:                 valKey,
+			Expected:            &exp,
+			ExpectedExpiresAtMS: &expAt,
+		}
+		want := appendKey(appendHdr(nil), valKey)
+		want = append(want, 1)
+		want = binary.LittleEndian.AppendUint64(want, exp)
+		want = append(want, 1)
+		want = binary.LittleEndian.AppendUint64(want, uint64(expAt))
+		got, err := EncodeKVDeleteReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVDeleteReq: %v", err)
+		}
+		assertGolden(t, "KVDeleteReq", got, want)
+		dec, err := DecodeKVDeleteReq(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVDeleteReq: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("KVDeleteResp", func(t *testing.T) {
+		in := KVDeleteResp{}
+		want := appendOK(nil)
+		got, err := EncodeKVDeleteResp(in)
+		if err != nil {
+			t.Fatalf("EncodeKVDeleteResp: %v", err)
+		}
+		assertGolden(t, "KVDeleteResp", got, want)
+		dec, err := DecodeKVDeleteResp(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVDeleteResp: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("KVExtendReq_and_Resp", func(t *testing.T) {
+		in := KVExtendReq{Header: hdr, Key: valKey, ExpiresAtMS: 0x1929394959697989}
+		want := binary.LittleEndian.AppendUint64(appendKey(appendHdr(nil), valKey), uint64(in.ExpiresAtMS))
+		got, err := EncodeKVExtendReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVExtendReq: %v", err)
+		}
+		assertGolden(t, "KVExtendReq", got, want)
+		dec, err := DecodeKVExtendReq(want)
+		if err != nil || dec != in {
+			t.Fatalf("DecodeKVExtendReq: dec=%+v err=%v", dec, err)
+		}
+
+		respIn := KVExtendResp{}
+		respWant := appendOK(nil)
+		respGot, err := EncodeKVExtendResp(respIn)
+		if err != nil {
+			t.Fatalf("EncodeKVExtendResp: %v", err)
+		}
+		assertGolden(t, "KVExtendResp", respGot, respWant)
+		respDec, err := DecodeKVExtendResp(respWant)
+		if err != nil || !reflect.DeepEqual(respDec, respIn) {
+			t.Fatalf("DecodeKVExtendResp: dec=%+v err=%v", respDec, err)
+		}
+	})
+
+	t.Run("KVListPushReq_and_Resp", func(t *testing.T) {
+		in := KVListPushReq{
+			Header: hdr,
+			Key:    listKey,
+			Item: kvstore.Item{
+				ID:    "push-id",
+				Seq:   0x1111222233334444,
+				Value: []byte("push-val"),
+			},
+			Overwrite:   true,
+			MaxItems:    0x01020304,
+			MaxBytes:    0x05060708090a0b0c,
+			TTL:         time.Duration(0x0d0e0f1011121314),
+			ExpiresAtMS: 0x15161718191a1b1c,
+		}
+		want := appendKey(appendHdr(nil), listKey)
+		want = appendStr(want, in.Item.ID)
+		want = binary.LittleEndian.AppendUint64(want, in.Item.Seq)
+		want = appendBytes(want, in.Item.Value)
+		want = append(want, 1)
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.MaxItems))
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.MaxBytes))
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.TTL))
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.ExpiresAtMS))
+		got, err := EncodeKVListPushReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVListPushReq: %v", err)
+		}
+		assertGolden(t, "KVListPushReq", got, want)
+		dec, err := DecodeKVListPushReq(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVListPushReq: dec=%+v err=%v", dec, err)
+		}
+
+		respIn := KVListPushResp{Pushed: true}
+		respWant := append(appendOK(nil), 1)
+		respGot, err := EncodeKVListPushResp(respIn)
+		if err != nil {
+			t.Fatalf("EncodeKVListPushResp: %v", err)
+		}
+		assertGolden(t, "KVListPushResp", respGot, respWant)
+		respDec, err := DecodeKVListPushResp(respWant)
+		if err != nil || !reflect.DeepEqual(respDec, respIn) {
+			t.Fatalf("DecodeKVListPushResp: dec=%+v err=%v", respDec, err)
+		}
+	})
+
+	t.Run("KVListPeekReq_and_Resp", func(t *testing.T) {
+		in := KVListPeekReq{
+			Header: hdr,
+			Key:    listKey,
+			Limit:  0x123456,
+			MinSeq: 0x2223242526272829,
+			MaxSeq: 0x3233343536373839,
+		}
+		want := appendKey(appendHdr(nil), listKey)
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.Limit))
+		want = binary.LittleEndian.AppendUint64(want, in.MinSeq)
+		want = binary.LittleEndian.AppendUint64(want, in.MaxSeq)
+		got, err := EncodeKVListPeekReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVListPeekReq: %v", err)
+		}
+		assertGolden(t, "KVListPeekReq", got, want)
+		dec, err := DecodeKVListPeekReq(want)
+		if err != nil || dec != in {
+			t.Fatalf("DecodeKVListPeekReq: dec=%+v err=%v", dec, err)
+		}
+
+		respIn := KVListPeekResp{
+			Items: []kvstore.Item{
+				{ID: "p1", Seq: 0x4142434445464748, Value: []byte("v1")},
+				{ID: "p2", Seq: 0x5152535455565758, Value: []byte("v22")},
+			},
+			Truncated: true,
+		}
+		respWant := appendOK(nil)
+		respWant = append(respWant, 1) // Truncated = true
+		respWant = binary.LittleEndian.AppendUint32(respWant, 2)
+		for _, it := range respIn.Items {
+			respWant = appendStr(respWant, it.ID)
+			respWant = binary.LittleEndian.AppendUint64(respWant, it.Seq)
+			respWant = appendBytes(respWant, it.Value)
+		}
+		respGot, err := EncodeKVListPeekResp(respIn)
+		if err != nil {
+			t.Fatalf("EncodeKVListPeekResp: %v", err)
+		}
+		assertGolden(t, "KVListPeekResp", respGot, respWant)
+		respDec, err := DecodeKVListPeekResp(respWant)
+		if err != nil || !reflect.DeepEqual(respDec, respIn) {
+			t.Fatalf("DecodeKVListPeekResp: dec=%+v err=%v", respDec, err)
+		}
+	})
+
+	t.Run("KVListRemoveReq_and_Resp", func(t *testing.T) {
+		in := KVListRemoveReq{
+			Header:      hdr,
+			Key:         listKey,
+			IDs:         []string{"r1", "r22"},
+			TTL:         time.Duration(0x6162636465666768),
+			ExpiresAtMS: 0x7172737475767778,
+		}
+		want := appendKey(appendHdr(nil), listKey)
+		want = append(want, 1) // present = true
+		want = binary.LittleEndian.AppendUint32(want, uint32(len(in.IDs)))
+		for _, id := range in.IDs {
+			want = appendStr(want, id)
+		}
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.TTL))
+		want = binary.LittleEndian.AppendUint64(want, uint64(in.ExpiresAtMS))
+		got, err := EncodeKVListRemoveReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVListRemoveReq: %v", err)
+		}
+		assertGolden(t, "KVListRemoveReq", got, want)
+		dec, err := DecodeKVListRemoveReq(want)
+		if err != nil || !reflect.DeepEqual(dec, in) {
+			t.Fatalf("DecodeKVListRemoveReq: dec=%+v err=%v", dec, err)
+		}
+
+		respIn := KVListRemoveResp{}
+		respWant := appendOK(nil)
+		respGot, err := EncodeKVListRemoveResp(respIn)
+		if err != nil {
+			t.Fatalf("EncodeKVListRemoveResp: %v", err)
+		}
+		assertGolden(t, "KVListRemoveResp", respGot, respWant)
+		respDec, err := DecodeKVListRemoveResp(respWant)
+		if err != nil || !reflect.DeepEqual(respDec, respIn) {
+			t.Fatalf("DecodeKVListRemoveResp: dec=%+v err=%v", respDec, err)
+		}
+	})
+
+	t.Run("KVListClearReq_and_Resp", func(t *testing.T) {
+		in := KVListClearReq{Header: hdr, Key: listKey}
+		want := appendKey(appendHdr(nil), listKey)
+		got, err := EncodeKVListClearReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVListClearReq: %v", err)
+		}
+		assertGolden(t, "KVListClearReq", got, want)
+		dec, err := DecodeKVListClearReq(want)
+		if err != nil || dec != in {
+			t.Fatalf("DecodeKVListClearReq: dec=%+v err=%v", dec, err)
+		}
+
+		respIn := KVListClearResp{}
+		respWant := appendOK(nil)
+		respGot, err := EncodeKVListClearResp(respIn)
+		if err != nil {
+			t.Fatalf("EncodeKVListClearResp: %v", err)
+		}
+		assertGolden(t, "KVListClearResp", respGot, respWant)
+		respDec, err := DecodeKVListClearResp(respWant)
+		if err != nil || !reflect.DeepEqual(respDec, respIn) {
+			t.Fatalf("DecodeKVListClearResp: dec=%+v err=%v", respDec, err)
+		}
+	})
+
+	t.Run("KVListStatReq_and_Resp", func(t *testing.T) {
+		in := KVListStatReq{Header: hdr, Key: listKey}
+		want := appendKey(appendHdr(nil), listKey)
+		got, err := EncodeKVListStatReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVListStatReq: %v", err)
+		}
+		assertGolden(t, "KVListStatReq", got, want)
+		dec, err := DecodeKVListStatReq(want)
+		if err != nil || dec != in {
+			t.Fatalf("DecodeKVListStatReq: dec=%+v err=%v", dec, err)
+		}
+
+		respIn := KVListStatResp{Stat: stat}
+		respWant := appendOK(nil)
+		respWant = binary.LittleEndian.AppendUint32(respWant, stat.Count)
+		respWant = binary.LittleEndian.AppendUint64(respWant, stat.Bytes)
+		respWant = binary.LittleEndian.AppendUint64(respWant, stat.LastSeq)
+		respWant = binary.LittleEndian.AppendUint64(respWant, uint64(stat.ExpiresAtMS))
+		respGot, err := EncodeKVListStatResp(respIn)
+		if err != nil {
+			t.Fatalf("EncodeKVListStatResp: %v", err)
+		}
+		assertGolden(t, "KVListStatResp", respGot, respWant)
+		respDec, err := DecodeKVListStatResp(respWant)
+		if err != nil || !reflect.DeepEqual(respDec, respIn) {
+			t.Fatalf("DecodeKVListStatResp: dec=%+v err=%v", respDec, err)
+		}
+	})
 }

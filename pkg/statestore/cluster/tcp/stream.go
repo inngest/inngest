@@ -389,6 +389,7 @@ func (s *streamBase) readNextMessage(
 	reassembly map[uint64]*reassemblyEntry,
 	reassemblyBytes *int,
 	expectResponse bool,
+	beforeAlloc func(msgID uint8, incomingBytes int) bool,
 ) (msgID uint8, reqID uint64, flags uint8, payload []byte, bufPtr *[]byte, poolClass int, err error) {
 	maxReassembly := max(4*s.maxPayload, 160<<20)
 
@@ -425,6 +426,9 @@ func (s *streamBase) readNextMessage(
 			}
 			var body []byte
 			if bodyLen > 0 {
+				if beforeAlloc != nil && !beforeAlloc(msgID, bodyLen) {
+					return 0, 0, 0, nil, nil, -1, ErrClosed
+				}
 				body = make([]byte, bodyLen)
 				if err = s.readBody(body); err != nil {
 					return 0, 0, 0, nil, nil, -1, err
@@ -478,6 +482,9 @@ func (s *streamBase) readNextMessage(
 			if flags&flagFinalChunk != 0 {
 				var buf []byte
 				if firstDataLen > 0 {
+					if beforeAlloc != nil && !beforeAlloc(msgID, firstDataLen) {
+						return 0, 0, 0, nil, nil, -1, ErrClosed
+					}
 					buf = make([]byte, firstDataLen)
 					if err = s.readBody(buf); err != nil {
 						return 0, 0, 0, nil, nil, -1, err
@@ -493,6 +500,9 @@ func (s *streamBase) readNextMessage(
 			totalSize := int(rawTotal)
 			if *reassemblyBytes+totalSize > maxReassembly {
 				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
+			}
+			if beforeAlloc != nil && !beforeAlloc(msgID, totalSize) {
+				return 0, 0, 0, nil, nil, -1, ErrClosed
 			}
 
 			bp, cls := getBulkRecvBuf(totalSize)
@@ -637,7 +647,7 @@ func (cs *clientStream) readLoop() {
 	}()
 	reassemblyBytes := 0
 	for {
-		msgID, reqID, flags, payload, bp, poolClass, err := cs.readNextMessage(reassembly, &reassemblyBytes, true)
+		msgID, reqID, flags, payload, bp, poolClass, err := cs.readNextMessage(reassembly, &reassemblyBytes, true, nil)
 		if err != nil {
 			if err == io.EOF {
 				cs.fail(broken(io.EOF))
@@ -766,6 +776,13 @@ type serverStream struct {
 	inFlightMu sync.Mutex
 	inFlight   map[uint64]context.CancelFunc
 
+	pendingMu       sync.Mutex
+	pendingCount    int
+	pendingBytes    int
+	maxPendingCount int
+	maxPendingBytes int
+	pendingWake     chan struct{}
+
 	closeOnce  sync.Once
 	handlersWG sync.WaitGroup
 }
@@ -784,15 +801,23 @@ func newServerStream(
 	// Use a stream-scoped context rather than the transport's base context so
 	// Transport.Close() can close the socket before canceling in-flight handlers.
 	ctx, cancel := context.WithCancel(context.Background())
+	maxPendingCount := max(256, cap(handlerSem))
+	maxPendingBytes := max(4<<20, 16*cfg.MaxSmallFrameBytes)
+	if lane == laneBulk {
+		maxPendingBytes = max(8<<20, cfg.MaxBulkFrameBytes/4)
+	}
 	ss := &serverStream{
-		streamBase:     newStreamBase(conn, lane, cfg, stats),
-		handler:        handler,
-		handlerSem:     handlerSem,
-		replHandlerSem: replHandlerSem,
-		ctx:            ctx,
-		cancel:         cancel,
-		onClose:        onClose,
-		inFlight:       make(map[uint64]context.CancelFunc, 16),
+		streamBase:      newStreamBase(conn, lane, cfg, stats),
+		handler:         handler,
+		handlerSem:      handlerSem,
+		replHandlerSem:  replHandlerSem,
+		ctx:             ctx,
+		cancel:          cancel,
+		onClose:         onClose,
+		inFlight:        make(map[uint64]context.CancelFunc, 16),
+		maxPendingCount: maxPendingCount,
+		maxPendingBytes: maxPendingBytes,
+		pendingWake:     make(chan struct{}, 1),
 	}
 	stats.activeStreams.Add(1)
 	wg.Add(2)
@@ -874,6 +899,111 @@ func (ss *serverStream) selectHandlerSem(msgID uint8) chan struct{} {
 	return ss.handlerSem
 }
 
+func (ss *serverStream) waitPendingBudget(msgID uint8, incomingBytes int) bool {
+	sem := ss.selectHandlerSem(msgID)
+	for {
+		if len(sem) < cap(sem) {
+			return true
+		}
+		ss.pendingMu.Lock()
+		ok := ss.pendingCount == 0 ||
+			(ss.pendingCount < ss.maxPendingCount && ss.pendingBytes+incomingBytes <= ss.maxPendingBytes)
+		ss.pendingMu.Unlock()
+		if ok {
+			return true
+		}
+		select {
+		case <-ss.pendingWake:
+		case <-ss.closed:
+			return false
+		}
+	}
+}
+
+func (ss *serverStream) tryAcquirePending(cost int) bool {
+	ss.pendingMu.Lock()
+	defer ss.pendingMu.Unlock()
+	if ss.pendingCount == 0 ||
+		(ss.pendingCount < ss.maxPendingCount && ss.pendingBytes+cost <= ss.maxPendingBytes) {
+		ss.pendingCount++
+		ss.pendingBytes += cost
+		return true
+	}
+	return false
+}
+
+func (ss *serverStream) releasePending(cost int) {
+	ss.pendingMu.Lock()
+	ss.pendingCount--
+	ss.pendingBytes -= cost
+	ss.pendingMu.Unlock()
+	select {
+	case ss.pendingWake <- struct{}{}:
+	default:
+	}
+}
+
+func (ss *serverStream) startHandler(sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) {
+	reqCtx, reqCancel := context.WithCancel(ss.ctx)
+	ss.registerInFlight(reqID, reqCancel)
+	ss.handlersWG.Add(1)
+	go ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass)
+}
+
+func (ss *serverStream) enqueueOrHandle(sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) bool {
+	select {
+	case sem <- struct{}{}:
+		ss.startHandler(sem, msgID, reqID, payload, bp, poolClass)
+		return true
+	default:
+	}
+
+	// Semaphore is saturated: queue the request in a bounded waiter so readLoop
+	// stays free to read incoming flagCancel frames and unblock stalled handlers.
+	cost := len(payload)
+	for {
+		if ss.tryAcquirePending(cost) {
+			reqCtx, reqCancel := context.WithCancel(ss.ctx)
+			ss.registerInFlight(reqID, reqCancel)
+			ss.handlersWG.Add(1)
+			go ss.waitAndHandleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass, cost)
+			return true
+		}
+		select {
+		case sem <- struct{}{}:
+			ss.startHandler(sem, msgID, reqID, payload, bp, poolClass)
+			return true
+		case <-ss.pendingWake:
+		case <-ss.closed:
+			putBulkRecvBuf(bp, poolClass)
+			return false
+		}
+	}
+}
+
+func (ss *serverStream) waitAndHandleRequest(
+	reqCtx context.Context,
+	reqCancel context.CancelFunc,
+	sem chan struct{},
+	msgID uint8,
+	reqID uint64,
+	payload []byte,
+	bp *[]byte,
+	poolClass int,
+	pendingCost int,
+) {
+	select {
+	case sem <- struct{}{}:
+		ss.releasePending(pendingCost)
+		ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass)
+	case <-reqCtx.Done():
+		ss.releasePending(pendingCost)
+		ss.finishInFlight(reqID, reqCancel)
+		putBulkRecvBuf(bp, poolClass)
+		ss.handlersWG.Done()
+	}
+}
+
 func (ss *serverStream) readLoop() {
 	defer ss.handlersWG.Wait()
 
@@ -884,8 +1014,9 @@ func (ss *serverStream) readLoop() {
 		}
 	}()
 	reassemblyBytes := 0
+	waitBudget := ss.waitPendingBudget
 	for {
-		msgID, reqID, flags, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, false)
+		msgID, reqID, flags, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, false, waitBudget)
 		if err != nil {
 			ss.fail(err)
 			return
@@ -896,17 +1027,9 @@ func (ss *serverStream) readLoop() {
 		}
 
 		sem := ss.selectHandlerSem(msgID)
-		select {
-		case sem <- struct{}{}:
-		case <-ss.closed:
-			putBulkRecvBuf(bp, poolClass)
+		if !ss.enqueueOrHandle(sem, msgID, reqID, payload, bp, poolClass) {
 			return
 		}
-
-		reqCtx, reqCancel := context.WithCancel(ss.ctx)
-		ss.registerInFlight(reqID, reqCancel)
-		ss.handlersWG.Add(1)
-		go ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass)
 	}
 }
 
@@ -917,6 +1040,10 @@ func (ss *serverStream) handleRequest(reqCtx context.Context, reqCancel context.
 		<-sem
 		ss.handlersWG.Done()
 	}()
+
+	if reqCtx.Err() != nil {
+		return
+	}
 
 	respMsgID, respPayload, err := ss.handler(reqCtx, msgID, payload)
 	if reqCtx.Err() != nil {

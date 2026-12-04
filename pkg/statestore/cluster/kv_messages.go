@@ -6,11 +6,21 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
-// MaxKVListPeekResponseBytes is the maximum encoded wire payload size for a
-// single KVListPeekResp (32 MiB), kept strictly below tcp.MaxBulkFrameBytes
-// (40 MiB) so oversized list peeks return a kvstore.ErrTooLarge wire error
-// instead of triggering a fatal transport frame-too-large error.
-const MaxKVListPeekResponseBytes = 32 << 20
+const (
+	// MaxKVListPeekResponseBytes is the maximum encoded wire payload size for a
+	// single KVListPeekResp (32 MiB), kept strictly below tcp.MaxBulkFrameBytes
+	// (40 MiB) so oversized list peeks return a kvstore.ErrTooLarge wire error
+	// instead of triggering a fatal transport frame-too-large error.
+	MaxKVListPeekResponseBytes = 32 << 20
+
+	// KVListPeekItemWireOverhead is the fixed per-item wire overhead in bytes
+	// for EncodeKVListPeekResp: IDLen(4) + Seq(8) + ValueLen(4).
+	KVListPeekItemWireOverhead = 16
+
+	// KVListPeekRespHeaderBytes is the fixed wire header size in bytes for a
+	// non-error KVListPeekResp: WireErrNone(2) + Truncated(1) + ItemCount(4).
+	KVListPeekRespHeaderBytes = 2 + 1 + 4
+)
 
 // Wire message payloads for the KV shard client RPCs (MsgKVGet, MsgKVSet,
 // MsgKVDelete, MsgKVExtend, MsgKVListPush, MsgKVListPeek, MsgKVListRemove,
@@ -84,18 +94,21 @@ type KVListPushResp struct {
 	Pushed bool
 }
 
-// KVListPeekReq reads up to Limit items whose arrival sequence is <= MaxSeq.
-// MaxSeq == 0 returns no items; kvstore.NoMaxSeq (math.MaxUint64) is unbounded.
+// KVListPeekReq reads up to Limit items whose arrival sequence is in
+// [MinSeq, MaxSeq]. MaxSeq == 0 or MinSeq > MaxSeq returns no items;
+// kvstore.NoMaxSeq (math.MaxUint64) is unbounded.
 type KVListPeekReq struct {
 	Header ClientHeader
 	Key    kvstore.Key
 	Limit  int
+	MinSeq uint64
 	MaxSeq uint64
 }
 
 type KVListPeekResp struct {
-	Err   WireError
-	Items []kvstore.Item
+	Err       WireError
+	Items     []kvstore.Item
+	Truncated bool
 }
 
 type KVListRemoveReq struct {

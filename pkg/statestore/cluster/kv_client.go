@@ -3,7 +3,9 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
@@ -61,8 +63,10 @@ func (c *Client) callKV(
 	return nil
 }
 
-// KVGet fetches a value and its metadata from the owning KV shard. It always
-// uses the bulk transport lane because responses can be up to kvstore.MaxValueBytes.
+// KVGet fetches a value and its metadata from the owning KV shard. It starts
+// on the control transport lane for low latency on small values and
+// automatically retries on the bulk lane if the response exceeds
+// MaxSmallFrameBytes.
 func (c *Client) KVGet(ctx context.Context, k kvstore.Key) (kvstore.Meta, []byte, error) {
 	var resp KVGetResp
 	err := c.callKV(
@@ -75,7 +79,7 @@ func (c *Client) KVGet(ctx context.Context, k kvstore.Key) (kvstore.Meta, []byte
 				Key:    k,
 			})
 		},
-		true,
+		false,
 		true,
 		func(b []byte) (error, error) {
 			var decErr error
@@ -258,6 +262,16 @@ func (c *Client) KVListPush(ctx context.Context, req kvstore.PushReq) (bool, err
 // KV shard. It always uses the bulk transport lane because responses can
 // exceed MaxSmallFrameBytes.
 func (c *Client) KVListPeek(ctx context.Context, k kvstore.Key, limit int, maxSeq uint64) ([]kvstore.Item, error) {
+	items, _, err := c.KVListPeekPage(ctx, k, limit, 0, maxSeq)
+	return items, err
+}
+
+// KVListPeekPage reads up to limit list items with minSeq <= Seq <= maxSeq
+// from the owning KV shard. When the server truncates the response to stay
+// within MaxKVListPeekResponseBytes, truncated is true and callers can resume
+// from items[len(items)-1].Seq + 1. It always uses the bulk transport lane
+// because responses can exceed MaxSmallFrameBytes.
+func (c *Client) KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
 	var resp KVListPeekResp
 	err := c.callKV(
 		ctx,
@@ -268,6 +282,7 @@ func (c *Client) KVListPeek(ctx context.Context, k kvstore.Key, limit int, maxSe
 				Header: hdr,
 				Key:    k,
 				Limit:  limit,
+				MinSeq: minSeq,
 				MaxSeq: maxSeq,
 			})
 		},
@@ -283,16 +298,24 @@ func (c *Client) KVListPeek(ctx context.Context, k kvstore.Key, limit int, maxSe
 		},
 	)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return nil, wErr
+		return nil, false, wErr
 	}
-	return resp.Items, nil
+	return resp.Items, resp.Truncated, nil
 }
 
 // KVListRemove removes the named item IDs from a list on the owning KV shard.
+// Requests with more than kvstore.MaxRemoveIDs IDs are rejected locally before
+// encoding or sending.
 func (c *Client) KVListRemove(ctx context.Context, req kvstore.RemoveReq) error {
+	if err := validateKVKeyBounds(req.Key); err != nil {
+		return err
+	}
+	if len(req.IDs) > kvstore.MaxRemoveIDs {
+		return fmt.Errorf("cluster: kv list remove id count %d exceeds maximum %d: %w", len(req.IDs), kvstore.MaxRemoveIDs, statestore.ErrInvalidArg)
+	}
 	var resp KVListRemoveResp
 	err := c.callKV(
 		ctx,

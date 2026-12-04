@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -127,8 +129,8 @@ func TestKVClientRoutingViaKVSlots(t *testing.T) {
 			if msgID != MsgKVGet {
 				t.Fatalf("unexpected msgID %d", msgID)
 			}
-			if !bulk {
-				t.Fatalf("KVGet must use bulk lane")
+			if bulk {
+				t.Fatalf("small KVGet must use control lane")
 			}
 			req, err := DecodeKVGetReq(payload)
 			if err != nil {
@@ -413,6 +415,7 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 func TestKVClientTransportLaneSelection(t *testing.T) {
 	coord, _ := newTestKVCoord(t, 2)
 	valKey := testKVKey(t, kvstore.KindValue, 1, "ns", "lane_val")
+	bigValKey := testKVKey(t, kvstore.KindValue, 3, "ns", "lane_big_val")
 	listKey := testKVKey(t, kvstore.KindList, 2, "ns", "lane_list")
 
 	const eightMiB = 8 << 20
@@ -424,11 +427,25 @@ func TestKVClientTransportLaneSelection(t *testing.T) {
 		handler: func(_ context.Context, _ string, msgID uint8, payload []byte, bulk bool) (uint8, []byte, error) {
 			switch msgID {
 			case MsgKVGet:
+				req, err := DecodeKVGetReq(payload)
+				if err != nil {
+					return 0, nil, err
+				}
+				val := smallPayload
+				if req.Key == bigValKey {
+					val = eightMiBPayload
+				}
 				b, err := EncodeKVGetResp(KVGetResp{
-					Meta:  kvstore.Meta{Version: 1, ValueLen: eightMiB},
-					Value: eightMiBPayload,
+					Meta:  kvstore.Meta{Version: 1, ValueLen: uint32(len(val))},
+					Value: val,
 				})
-				return MsgKVGet, b, err
+				if err != nil {
+					return 0, nil, err
+				}
+				if !bulk && len(b) > MaxSmallFrameBytes {
+					return 0, nil, tcp.ErrFrameTooLarge
+				}
+				return MsgKVGet, b, nil
 			case MsgKVSet:
 				b, err := EncodeKVSetResp(KVSetResp{Meta: kvstore.Meta{Version: 2}})
 				return MsgKVSet, b, err
@@ -464,17 +481,31 @@ func TestKVClientTransportLaneSelection(t *testing.T) {
 	client := newTestKVClient(t, tr, coord)
 	ctx := context.Background()
 
-	// 1. KVGet ALWAYS uses CallBulk, even with a tiny request, and returns 8 MiB cleanly.
+	// 1a. Small KVGet stays on the control lane and never touches bulk.
 	tr.reset()
 	meta, val, err := client.KVGet(ctx, valKey)
 	if err != nil {
-		t.Fatalf("KVGet: %v", err)
+		t.Fatalf("KVGet(small): %v", err)
+	}
+	if meta.ValueLen != uint32(len(smallPayload)) || !bytes.Equal(val, smallPayload) {
+		t.Fatalf("KVGet(small) response mismatch: len=%d", len(val))
+	}
+	if calls := tr.snapshot(); len(calls) != 1 || calls[0].bulk {
+		t.Fatalf("KVGet(small) must stay on control lane: %+v", calls)
+	}
+
+	// 1b. Large KVGet (> MaxSmallFrameBytes) tries control lane first and
+	// automatically falls back to CallBulk on tcp.ErrFrameTooLarge.
+	tr.reset()
+	meta, val, err = client.KVGet(ctx, bigValKey)
+	if err != nil {
+		t.Fatalf("KVGet(8MiB): %v", err)
 	}
 	if meta.ValueLen != eightMiB || !bytes.Equal(val, eightMiBPayload) {
-		t.Fatalf("KVGet 8MiB response mismatch: len=%d", len(val))
+		t.Fatalf("KVGet(8MiB) response mismatch: len=%d", len(val))
 	}
-	if calls := tr.snapshot(); len(calls) != 1 || !calls[0].bulk || len(calls[0].payload) >= 200 {
-		t.Fatalf("KVGet must use CallBulk even for tiny request: %+v", calls)
+	if calls := tr.snapshot(); len(calls) != 2 || calls[0].bulk || !calls[1].bulk {
+		t.Fatalf("KVGet(8MiB) must try control then fall back to CallBulk: %+v", calls)
 	}
 
 	// 2. KVListPeek ALWAYS uses CallBulk, even with a tiny request, and returns 8 MiB item cleanly.
@@ -547,17 +578,27 @@ func TestKVClientTransportLaneSelection(t *testing.T) {
 		}
 	}
 
-	// 6. Huge KVListRemove (> MaxSmallFrameBytes) automatically switches to CallBulk.
-	hugeIDs := make([]string, 10000)
-	for i := range hugeIDs {
-		hugeIDs[i] = fmt.Sprintf("item_id_%024d", i)
+	// 6. KVListRemove with exact MaxRemoveIDs (4096) fits under MaxSmallFrameBytes
+	// on the control lane, while > MaxRemoveIDs is rejected locally with 0 RPCs.
+	maxIDs := make([]string, kvstore.MaxRemoveIDs)
+	for i := range maxIDs {
+		maxIDs[i] = fmt.Sprintf("item_id_%024d", i)
 	}
 	tr.reset()
-	if err := client.KVListRemove(ctx, kvstore.RemoveReq{Key: listKey, IDs: hugeIDs}); err != nil {
-		t.Fatalf("KVListRemove(huge): %v", err)
+	if err := client.KVListRemove(ctx, kvstore.RemoveReq{Key: listKey, IDs: maxIDs}); err != nil {
+		t.Fatalf("KVListRemove(MaxRemoveIDs): %v", err)
 	}
-	if calls := tr.snapshot(); len(calls) != 1 || !calls[0].bulk {
-		t.Fatalf("KVListRemove(huge) should use CallBulk, got bulk=%v", calls[0].bulk)
+	if calls := tr.snapshot(); len(calls) != 1 || calls[0].bulk {
+		t.Fatalf("KVListRemove(MaxRemoveIDs) should use small Call, got %+v", calls)
+	}
+
+	tr.reset()
+	tooManyIDs := append(maxIDs, "one_too_many")
+	if err := client.KVListRemove(ctx, kvstore.RemoveReq{Key: listKey, IDs: tooManyIDs}); !errors.Is(err, statestore.ErrInvalidArg) {
+		t.Fatalf("KVListRemove(MaxRemoveIDs+1): got %v, want statestore.ErrInvalidArg", err)
+	}
+	if calls := tr.snapshot(); len(calls) != 0 {
+		t.Fatalf("KVListRemove(MaxRemoveIDs+1) sent %d RPCs, want 0", len(calls))
 	}
 }
 
@@ -1175,4 +1216,131 @@ func TestKVClientRetriesOnErrOverlayFull(t *testing.T) {
 			t.Fatalf("expected 1 attempt before cancel, got %d", attempts)
 		}
 	})
+}
+
+func TestKVClientListPeekPagePagination(t *testing.T) {
+	coord, _ := newTestKVCoord(t, 2)
+	listKey := testKVKey(t, kvstore.KindList, 21, "ns", "page_list")
+
+	allItems := []kvstore.Item{
+		{ID: "i1", Seq: 10, Value: []byte("v1")},
+		{ID: "i2", Seq: 20, Value: []byte("v2")},
+		{ID: "i3", Seq: 30, Value: []byte("v3")},
+	}
+	var seenMinSeqs []uint64
+	tr := &mockKVTransport{
+		handler: func(_ context.Context, _ string, msgID uint8, payload []byte, bulk bool) (uint8, []byte, error) {
+			if msgID != MsgKVListPeek || !bulk {
+				t.Fatalf("unexpected call msgID=%d bulk=%v", msgID, bulk)
+			}
+			req, err := DecodeKVListPeekReq(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			seenMinSeqs = append(seenMinSeqs, req.MinSeq)
+			var page []kvstore.Item
+			for _, it := range allItems {
+				if it.Seq >= req.MinSeq && it.Seq <= req.MaxSeq {
+					page = append(page, it)
+				}
+			}
+			truncated := false
+			if len(page) > 2 {
+				page = page[:2]
+				truncated = true
+			}
+			b, err := EncodeKVListPeekResp(KVListPeekResp{Items: page, Truncated: truncated})
+			return MsgKVListPeek, b, err
+		},
+	}
+
+	client := newTestKVClient(t, tr, coord)
+	ctx := context.Background()
+
+	p1, trunc1, err := client.KVListPeekPage(ctx, listKey, 0, 0, kvstore.NoMaxSeq)
+	if err != nil || !trunc1 || len(p1) != 2 || p1[0].Seq != 10 || p1[1].Seq != 20 {
+		t.Fatalf("page 1: items=%+v trunc=%v err=%v", p1, trunc1, err)
+	}
+	p2, trunc2, err := client.KVListPeekPage(ctx, listKey, 0, p1[1].Seq+1, kvstore.NoMaxSeq)
+	if err != nil || trunc2 || len(p2) != 1 || p2[0].Seq != 30 {
+		t.Fatalf("page 2: items=%+v trunc=%v err=%v", p2, trunc2, err)
+	}
+	if !reflect.DeepEqual(seenMinSeqs, []uint64{0, 21}) {
+		t.Fatalf("seen MinSeqs = %v, want [0 21]", seenMinSeqs)
+	}
+}
+
+func TestKVClientGetControlLaneAndBulkFallbackOverTCP(t *testing.T) {
+	smallKey := testKVKey(t, kvstore.KindValue, 31, "tcp_ns", "small_val")
+	largeKey := testKVKey(t, kvstore.KindValue, 32, "tcp_ns", "large_val")
+	smallVal := bytes.Repeat([]byte{0x2A}, 1024)
+	largeVal := bytes.Repeat([]byte{0x7B}, 512<<10) // 512 KiB > MaxSmallFrameBytes
+
+	srv := tcp.New(tcp.Config{})
+	defer func() { _ = srv.Close() }()
+	addr, err := srv.Listen("127.0.0.1:0", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID != MsgKVGet {
+			return 0, nil, fmt.Errorf("unexpected msgID %d", msgID)
+		}
+		req, err := DecodeKVGetReq(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		val := smallVal
+		if req.Key == largeKey {
+			val = largeVal
+		}
+		b, err := EncodeKVGetResp(KVGetResp{
+			Meta:  kvstore.Meta{Version: 7, ValueLen: uint32(len(val))},
+			Value: val,
+		})
+		return MsgKVGet, b, err
+	})
+	if err != nil {
+		t.Fatalf("tcp Listen: %v", err)
+	}
+
+	cliTr := tcp.New(tcp.Config{})
+	defer func() { _ = cliTr.Close() }()
+
+	coord := NewMemCoordinator(sys.NewRealClock())
+	if _, err := coord.Propose(context.Background(), Command{
+		Type:         CmdInit,
+		RF:           1,
+		NumRunShards: 1,
+		NumKVShards:  2,
+		Nodes: []NodeRow{
+			{ID: "n1", Addr: addr, AZ: "az-a", BootID: "b1", Voter: true},
+		},
+	}); err != nil {
+		t.Fatalf("CmdInit: %v", err)
+	}
+	client := newTestKVClient(t, cliTr, coord)
+
+	// Small KVGet stays on control lane (BulkRequests remains 0).
+	meta, got, err := client.KVGet(context.Background(), smallKey)
+	if err != nil {
+		t.Fatalf("KVGet(small over TCP): %v", err)
+	}
+	if meta.Version != 7 || !bytes.Equal(got, smallVal) {
+		t.Fatalf("KVGet(small over TCP) mismatch: meta=%+v len=%d", meta, len(got))
+	}
+	st1 := cliTr.Stats()
+	if st1.ControlRequests != 1 || st1.BulkRequests != 0 {
+		t.Fatalf("after small KVGet: control=%d bulk=%d, want 1 and 0", st1.ControlRequests, st1.BulkRequests)
+	}
+
+	// Large KVGet (> MaxSmallFrameBytes) tries control, receives ErrFrameTooLarge,
+	// falls back to bulk, and returns the complete payload cleanly.
+	meta, got, err = client.KVGet(context.Background(), largeKey)
+	if err != nil {
+		t.Fatalf("KVGet(large over TCP): %v", err)
+	}
+	if meta.Version != 7 || !bytes.Equal(got, largeVal) {
+		t.Fatalf("KVGet(large over TCP) mismatch: meta=%+v len=%d", meta, len(got))
+	}
+	st2 := cliTr.Stats()
+	if st2.ControlRequests != 2 || st2.BulkRequests != 1 {
+		t.Fatalf("after large KVGet: control=%d bulk=%d, want 2 and 1", st2.ControlRequests, st2.BulkRequests)
+	}
 }

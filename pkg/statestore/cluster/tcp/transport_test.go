@@ -2022,3 +2022,150 @@ func TestTCPClientCancelPropagatesAndFreesBulkHandlers(t *testing.T) {
 		t.Fatalf("post-cancel Call failed: err=%v resp=%q", err, resp)
 	}
 }
+
+func TestTCPCancelUnblocksWhenBulkHandlerSemSaturatedWithQueuedRequests(t *testing.T) {
+	const (
+		bulkCap      = defaultMaxConcurrentBulkHandlers // 256
+		queuedCancel = 8
+		queuedOK     = 16
+	)
+
+	var (
+		stalledActive    atomic.Int32
+		stalledEntered   atomic.Int32
+		stalledCancelled atomic.Int32
+		queuedRan        atomic.Int32
+		cancelledQueued  atomic.Int32
+	)
+
+	_, addr := startEchoServer(t, Config{
+		MaxConcurrentBulkHandlers: bulkCap,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		switch msgID {
+		case 54: // Stalled bulk handler occupying all bulkCap slots.
+			stalledActive.Add(1)
+			stalledEntered.Add(1)
+			defer stalledActive.Add(-1)
+			<-ctx.Done()
+			stalledCancelled.Add(1)
+			return 0, nil, ctx.Err()
+		case 55: // Queued request that should be cancelled before running.
+			cancelledQueued.Add(1)
+			return msgID, payload, nil
+		case 56: // Queued request that should complete once slots free.
+			queuedRan.Add(1)
+			return msgID, payload, nil
+		default:
+			return msgID, payload, nil
+		}
+	})
+
+	// Use a single bulk stream so stalled requests, overflow requests, and cancel
+	// frames all share the same TCP stream readLoop.
+	cli := New(Config{BulkStreamsPerNode: 1})
+	defer func() { _ = cli.Close() }()
+
+	if _, resp, err := cli.CallBulk(context.Background(), addr, 60, []byte("warm")); err != nil || string(resp) != "warm" {
+		t.Fatalf("warmup CallBulk failed: err=%v resp=%q", err, resp)
+	}
+
+	// 1. Saturate all 256 bulk handler slots on the single stream.
+	stalledCtx, cancelStalled := context.WithCancel(context.Background())
+	defer cancelStalled()
+
+	var stalledWG sync.WaitGroup
+	stalledErrs := make(chan error, bulkCap)
+	for i := range bulkCap {
+		stalledWG.Add(1)
+		go func(n int) {
+			defer stalledWG.Done()
+			_, _, err := cli.CallBulk(stalledCtx, addr, 54, fmt.Appendf(nil, "stall-%d", n))
+			if !errors.Is(err, context.Canceled) {
+				stalledErrs <- fmt.Errorf("stall-%d: got %v, want context.Canceled", n, err)
+			}
+		}(i)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for stalledEntered.Load() < bulkCap && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := stalledEntered.Load(); got != bulkCap {
+		t.Fatalf("expected %d stalled bulk handlers to enter, got %d", bulkCap, got)
+	}
+
+	// 2. Send overflow requests (#257..#280) behind the 256 saturated slots on the
+	// same stream. Previously, request #257 wedged serverStream.readLoop on
+	// bulkHandlerSem so subsequent flagCancel frames could never be read.
+	queuedCancelCtx, cancelQueued := context.WithCancel(context.Background())
+	defer cancelQueued()
+
+	var queuedCancelWG sync.WaitGroup
+	for i := range queuedCancel {
+		queuedCancelWG.Add(1)
+		go func(n int) {
+			defer queuedCancelWG.Done()
+			_, _, _ = cli.CallBulk(queuedCancelCtx, addr, 55, fmt.Appendf(nil, "qcancel-%d", n))
+		}(i)
+	}
+
+	var queuedOKWG sync.WaitGroup
+	queuedOKErrs := make(chan error, queuedOK)
+	for i := range queuedOK {
+		queuedOKWG.Add(1)
+		go func(n int) {
+			defer queuedOKWG.Done()
+			want := fmt.Appendf(nil, "qok-%d", n)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, resp, err := cli.CallBulk(ctx, addr, 56, want)
+			if err != nil {
+				queuedOKErrs <- fmt.Errorf("qok-%d: %v", n, err)
+				return
+			}
+			if !bytes.Equal(resp, want) {
+				queuedOKErrs <- fmt.Errorf("qok-%d: resp=%q want=%q", n, resp, want)
+			}
+		}(i)
+	}
+
+	// Give the overflow requests time to reach the server and queue behind bulkHandlerSem.
+	time.Sleep(40 * time.Millisecond)
+
+	// 3. Cancel the queued-to-cancel requests first while slots are still full,
+	// then cancel all 256 stalled handlers. Cancel frames must be read promptly.
+	cancelQueued()
+	queuedCancelWG.Wait()
+	time.Sleep(25 * time.Millisecond)
+
+	cancelStalled()
+	stalledWG.Wait()
+	close(stalledErrs)
+	for err := range stalledErrs {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for (stalledActive.Load() > 0 || stalledCancelled.Load() < bulkCap) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := stalledActive.Load(); got != 0 {
+		t.Fatalf("expected 0 active stalled handlers after cancel, got %d (cancelled=%d)", got, stalledCancelled.Load())
+	}
+	if got := stalledCancelled.Load(); got != bulkCap {
+		t.Fatalf("expected %d cancelled stalled handlers, got %d", bulkCap, got)
+	}
+
+	// 4. All non-cancelled overflow requests must now run and succeed.
+	queuedOKWG.Wait()
+	close(queuedOKErrs)
+	for err := range queuedOKErrs {
+		t.Fatal(err)
+	}
+	if got := queuedRan.Load(); got != queuedOK {
+		t.Fatalf("expected %d queued OK handlers to run, got %d", queuedOK, got)
+	}
+	if got := cancelledQueued.Load(); got != 0 {
+		t.Fatalf("expected 0 cancelled queued handlers to run, got %d", got)
+	}
+}
