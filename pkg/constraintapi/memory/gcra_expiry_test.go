@@ -3,15 +3,18 @@ package memory
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/jonboulle/clockwork"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,6 +28,25 @@ func gcraBucketTotalKeys(e *gcraExpiryIndex) int {
 		return true
 	})
 	return total
+}
+
+func gcraTableExactLen(t *gcraTable) int {
+	n := 0
+	t.each(func(cellKey, gcraEntry) { n++ })
+	return n
+}
+
+func gcraTableNonNilShards(t *gcraTable) int {
+	n := 0
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.Lock()
+		if sh.m != nil {
+			n++
+		}
+		sh.mu.Unlock()
+	}
+	return n
 }
 
 func TestGCRAExpiryOExpiredSkipsLongLivedCells(t *testing.T) {
@@ -55,8 +77,8 @@ func TestGCRAExpiryOExpiredSkipsLongLivedCells(t *testing.T) {
 	}
 	nowMS := clock.Now().UnixMilli()
 
-	// Seed 2,000 long-lived (24h) GCRA cells directly on the follower via RecTAT
-	// (mirroring StateRecords / replication of 24h rate limits) and 200 on the
+	// Seed 2,000 long-lived (24h) GCRA entries directly on the follower via RecTAT
+	// (mirroring StateRecords / replication of 24h rate limits) and 50 on the
 	// primary via Acquire.
 	const followerLongCount = 2000
 	recs := make([]Record, 0, followerLongCount+5)
@@ -85,9 +107,9 @@ func TestGCRAExpiryOExpiredSkipsLongLivedCells(t *testing.T) {
 		})
 	}
 	require.NoError(t, follower.Apply(recs))
-	require.Equal(t, followerLongCount+5, syncMapLen(&follower.gcra))
-	require.Equal(t, int64(followerLongCount+5), follower.liveGCRA.Load())
-	// Replicated 24h cells should land directly in the 24h bucket (2 buckets total: 2s + 24h).
+	require.Equal(t, followerLongCount+5, gcraTableExactLen(&follower.gcra))
+	require.Equal(t, int64(followerLongCount+5), follower.gcra.len())
+	// Replicated 24h entries land directly in the 24h bucket (2 buckets total: 2s + 24h).
 	require.Equal(t, 2, follower.gcraExpiry.bucketCount())
 
 	// Primary: 50 long-lived (24h) + 5 short-lived (2s) rate-limit keys via Acquire.
@@ -162,34 +184,37 @@ func TestGCRAExpiryOExpiredSkipsLongLivedCells(t *testing.T) {
 		require.NoError(t, ierr)
 		require.Len(t, resp.Leases, 1)
 	}
-	require.Equal(t, primaryLongCount+5, syncMapLen(&primary.gcra))
-	require.Equal(t, int64(primaryLongCount+5), primary.liveGCRA.Load())
+	require.Equal(t, primaryLongCount+5, gcraTableExactLen(&primary.gcra))
+	require.Equal(t, int64(primaryLongCount+5), primary.gcra.len())
+	// Primary's entries also land directly in their true expiry buckets (2s + 24h).
+	require.Equal(t, 2, primary.gcraExpiry.bucketCount())
 
-	// Advance 5s: short-lived cells expire and are dropped; long-lived cells remain.
+	// Advance 5s: short-lived entries expire and are dropped; long-lived entries remain.
 	clock.Advance(5 * time.Second)
 	follower.FollowerHousekeep()
-	require.Equal(t, followerLongCount, syncMapLen(&follower.gcra))
-	require.Equal(t, int64(followerLongCount), follower.liveGCRA.Load())
+	require.Equal(t, followerLongCount, gcraTableExactLen(&follower.gcra))
+	require.Equal(t, int64(followerLongCount), follower.gcra.len())
 	require.Equal(t, 1, follower.gcraExpiry.bucketCount())
 
 	primary.housekeep(primary.nowMS())
-	require.Equal(t, primaryLongCount, syncMapLen(&primary.gcra))
-	require.Equal(t, int64(primaryLongCount), primary.liveGCRA.Load())
-	// Primary's 50 newly created cells moved once into the 24h bucket.
+	require.Equal(t, primaryLongCount, gcraTableExactLen(&primary.gcra))
+	require.Equal(t, int64(primaryLongCount), primary.gcra.len())
 	require.Equal(t, 1, primary.gcraExpiry.bucketCount())
 	require.Equal(t, primaryLongCount, gcraBucketTotalKeys(primary.gcraExpiry))
 
-	// Advance past 24h: all remaining cells are dropped and index empties completely.
+	// Advance past 24h: all remaining entries are dropped and empty shard maps reset to nil.
 	clock.Advance(24*time.Hour + 5*time.Second)
 	follower.FollowerHousekeep()
-	require.Zero(t, syncMapLen(&follower.gcra))
-	require.Zero(t, follower.liveGCRA.Load())
+	require.Zero(t, gcraTableExactLen(&follower.gcra))
+	require.Zero(t, follower.gcra.len())
 	require.Zero(t, follower.gcraExpiry.bucketCount())
+	require.Zero(t, gcraTableNonNilShards(&follower.gcra), "emptied shard maps must release backing memory")
 
 	primary.housekeep(primary.nowMS())
-	require.Zero(t, syncMapLen(&primary.gcra))
-	require.Zero(t, primary.liveGCRA.Load())
+	require.Zero(t, gcraTableExactLen(&primary.gcra))
+	require.Zero(t, primary.gcra.len())
 	require.Zero(t, primary.gcraExpiry.bucketCount())
+	require.Zero(t, gcraTableNonNilShards(&primary.gcra), "emptied shard maps must release backing memory")
 }
 
 func TestGCRAExpiryHotKeySingleBucketEntry(t *testing.T) {
@@ -249,45 +274,62 @@ func TestGCRAExpiryHotKeySingleBucketEntry(t *testing.T) {
 		require.Len(t, resp.Leases, 1)
 	}
 
-	require.Equal(t, 1, syncMapLen(&m.gcra))
+	require.Equal(t, 1, gcraTableExactLen(&m.gcra))
 	require.Equal(t, 1, gcraBucketTotalKeys(m.gcraExpiry), "hot key must have only one entry in the expiry index")
 
-	// Advance 2s and housekeep: cell is still live (~10s TAT ahead) and re-schedules once.
+	// Advance 2s and housekeep: entry is still live (~10s TAT ahead) and re-schedules once.
 	clock.Advance(2 * time.Second)
 	m.housekeep(m.nowMS())
-	require.Equal(t, 1, syncMapLen(&m.gcra))
-	require.Equal(t, int64(1), m.liveGCRA.Load())
+	require.Equal(t, 1, gcraTableExactLen(&m.gcra))
+	require.Equal(t, int64(1), m.gcra.len())
 	require.Equal(t, 1, gcraBucketTotalKeys(m.gcraExpiry))
 
-	// Advance past expiry with no more updates: cell is dropped cleanly.
+	// Advance past expiry with no more updates: entry is dropped cleanly.
 	clock.Advance(30 * time.Second)
 	m.housekeep(m.nowMS())
-	require.Zero(t, syncMapLen(&m.gcra))
-	require.Zero(t, m.liveGCRA.Load())
+	require.Zero(t, gcraTableExactLen(&m.gcra))
+	require.Zero(t, m.gcra.len())
 	require.Zero(t, m.gcraExpiry.bucketCount())
 }
 
-func TestGCRAExpiryUnusedCellDropped(t *testing.T) {
+func TestGCRAExpiryCheckDoesNotAllocateEntry(t *testing.T) {
+	ctx := context.Background()
 	clock := clockwork.NewFakeClockAt(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC))
 	m, err := NewManager(
-		WithShardName("gcra-unused"),
+		WithShardName("gcra-check"),
 		WithClock(clock),
 		WithSweepInterval(0),
 	)
 	require.NoError(t, err)
 	defer func() { _ = m.Close() }()
 
-	// Create an empty cell without writing any TAT state.
-	key := cellKey{a: 42, b: 99}
-	_ = m.gcraCell(key)
-	require.Equal(t, 1, syncMapLen(&m.gcra))
-	require.Equal(t, int64(1), m.liveGCRA.Load())
-
-	clock.Advance(2 * time.Second)
-	m.housekeep(m.nowMS())
-	require.Zero(t, syncMapLen(&m.gcra))
-	require.Zero(t, m.liveGCRA.Load())
-	require.Zero(t, m.gcraExpiry.bucketCount())
+	accountID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	_, uerr, ierr := m.Check(ctx, &constraintapi.CapacityCheckRequest{
+		AccountID:  accountID,
+		EnvID:      envID,
+		FunctionID: fnID,
+		Configuration: constraintapi.ConstraintConfig{
+			FunctionVersion: 1,
+			RateLimit: []constraintapi.RateLimitConfig{{
+				Scope:             enums.RateLimitScopeFn,
+				Limit:             1,
+				Period:            3600,
+				KeyExpressionHash: "expr",
+			}},
+		},
+		Constraints: []constraintapi.ConstraintItem{{
+			Kind: constraintapi.ConstraintKindRateLimit,
+			RateLimit: &constraintapi.RateLimitConstraint{
+				Scope:             enums.RateLimitScopeFn,
+				KeyExpressionHash: "expr",
+				EvaluatedKeyHash:  "never-written",
+			},
+		}},
+	})
+	require.NoError(t, uerr)
+	require.NoError(t, ierr)
+	require.Zero(t, m.gcra.len(), "read-only Check must not insert empty GCRA entries")
+	require.Zero(t, gcraTableNonNilShards(&m.gcra))
 }
 
 func TestGCRAExpiryRollbackReindexesEarlier(t *testing.T) {
@@ -335,7 +377,6 @@ func TestGCRAExpiryRollbackReindexesEarlier(t *testing.T) {
 		},
 	}
 
-	// Acquire 1 lease so the rate-limit cell moves into its long-lived bucket.
 	resp, ierr := m.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
 		IdempotencyKey:       "rb-1",
 		AccountID:            accountID,
@@ -355,15 +396,13 @@ func TestGCRAExpiryRollbackReindexesEarlier(t *testing.T) {
 
 	clock.Advance(2 * time.Second)
 	m.housekeep(m.nowMS())
-	require.Equal(t, 1, syncMapLen(&m.gcra))
+	require.Equal(t, 1, gcraTableExactLen(&m.gcra))
 
-	// Directly invoke rollbackGCRA to shrink TAT back to now (ttl=1s) and verify
-	// it gets re-indexed and dropped promptly rather than waiting 24h.
 	key := scopedKey('r', accountID, int(enums.RateLimitScopeFn), fnID, "rb-expr", "rb-key")
-	v, ok := m.gcra.Load(key)
-	require.True(t, ok)
-	cell := v.(*gcraCell)
-	oldBucket := cell.indexedBucket.Load()
+	sh := m.gcra.shard(key)
+	sh.mu.Lock()
+	oldBucket := sh.m[key].indexedBucket
+	sh.mu.Unlock()
 
 	rc := &resolvedConstraint{
 		item:     rlCI,
@@ -371,15 +410,18 @@ func TestGCRAExpiryRollbackReindexesEarlier(t *testing.T) {
 		stateKey: key,
 		period:   float64(24 * time.Hour),
 	}
-	rc.gcra.Store(cell)
 	var vw view
 	m.rollbackGCRA(passCtx{nowMS: m.nowMS(), nowNS: clock.Now().UnixNano()}, rc, 1, &vw)
-	require.Less(t, cell.indexedBucket.Load(), oldBucket, "rollback should schedule the cell in an earlier bucket")
+
+	sh.mu.Lock()
+	newBucket := sh.m[key].indexedBucket
+	sh.mu.Unlock()
+	require.Less(t, newBucket, oldBucket, "rollback should schedule the entry in an earlier bucket")
 
 	clock.Advance(3 * time.Second)
 	m.housekeep(m.nowMS())
-	require.Zero(t, syncMapLen(&m.gcra))
-	require.Zero(t, m.liveGCRA.Load())
+	require.Zero(t, gcraTableExactLen(&m.gcra))
+	require.Zero(t, m.gcra.len())
 }
 
 func TestFollowerHousekeepCellsConcurrentWithApply(t *testing.T) {
@@ -406,7 +448,6 @@ func TestFollowerHousekeepCellsConcurrentWithApply(t *testing.T) {
 		}
 	}()
 
-	// Apply goroutine streams short-lived and long-lived RecTAT + RecCell/RecDelta records.
 	baseMS := clock.Now().UnixMilli()
 	const longKeys = 200
 	longExpiry := baseMS + int64((time.Hour)/time.Millisecond)
@@ -449,17 +490,15 @@ func TestFollowerHousekeepCellsConcurrentWithApply(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 
-	// Advance past short-lived cells and run a final cleanup: all 200 long-lived keys remain intact.
+	// Advance past short-lived entries and run a final cleanup: all 200 long-lived keys remain intact.
 	clock.Advance(10 * time.Second)
 	follower.FollowerHousekeep()
-	require.Equal(t, longKeys, syncMapLen(&follower.gcra))
-	require.Equal(t, int64(longKeys), follower.liveGCRA.Load())
+	require.Equal(t, longKeys, gcraTableExactLen(&follower.gcra))
+	require.Equal(t, int64(longKeys), follower.gcra.len())
 	for i := range longKeys {
 		k := scopedKey('r', accountID, int(enums.RateLimitScopeFn), fnID, "long", fmt.Sprintf("k-%d", i))
-		v, ok := follower.gcra.Load(k)
-		require.True(t, ok, "long-lived key %d must survive concurrent housekeeping", i)
-		_, present := v.(*gcraCell).load(follower.nowMS())
-		require.True(t, present, "long-lived key %d must still be live", i)
+		_, present := follower.gcra.load(k, follower.nowMS())
+		require.True(t, present, "long-lived key %d must survive concurrent housekeeping", i)
 	}
 }
 
@@ -485,11 +524,6 @@ func TestFollowerHousekeepDoesNotReviveOlderRecTATInBatch(t *testing.T) {
 		}
 	}()
 
-	// For each round, a single Apply batch delivers a newer (expired) RecTAT
-	// followed by an older (still-live) RecTAT for the same key.  Even with
-	// concurrent FollowerHousekeepCells running, applyMu keeps the newer
-	// cell's version alive for the duration of the batch so the older record
-	// cannot revive it.
 	for round := range 25 {
 		key := scopedKey('r', accountID, int(enums.RateLimitScopeFn), fnID, "revive", fmt.Sprintf("k-%d", round))
 		nowMS := clock.Now().UnixMilli()
@@ -498,8 +532,6 @@ func TestFollowerHousekeepDoesNotReviveOlderRecTATInBatch(t *testing.T) {
 		newerVer := uint64(nowMS)<<tatVersionShift + 2
 		olderVer := uint64(nowMS)<<tatVersionShift + 1
 
-		// Seed the expired cell first and advance 2s so its expiry bucket is
-		// eligible to drain while the next batch runs.
 		require.NoError(t, follower.Apply([]Record{{
 			Kind:        RecTAT,
 			KeyA:        key.a,
@@ -534,14 +566,112 @@ func TestFollowerHousekeepDoesNotReviveOlderRecTATInBatch(t *testing.T) {
 		clock.Advance(2 * time.Second)
 		require.NoError(t, follower.Apply(batch))
 
-		if v, ok := follower.gcra.Load(key); ok {
-			_, present := v.(*gcraCell).load(follower.nowMS())
-			require.False(t, present, "older RecTAT in round %d must not revive expired cell", round)
-		}
+		_, present := follower.gcra.load(key, follower.nowMS())
+		require.False(t, present, "older RecTAT in round %d must not revive expired entry", round)
 	}
 
 	stop.Store(true)
 	wg.Wait()
+}
+
+func TestResolveStreamingHashParityAndZeroAllocs(t *testing.T) {
+	clock := clockwork.NewFakeClockAt(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC))
+	m, err := NewManager(
+		WithShardName("resolve-allocs"),
+		WithClock(clock),
+		WithSweepInterval(0),
+	)
+	require.NoError(t, err)
+	defer func() { _ = m.Close() }()
+
+	accountID, envID, fnID, appID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	leaseKeys := make([]string, 8)
+	leaseRuns := make(map[string]ulid.ULID, 8)
+	for i := range leaseKeys {
+		k := fmt.Sprintf("lease-idempotency-key-number-%02d-with-extra-padding", i)
+		leaseKeys[i] = k
+		leaseRuns[k] = ulid.Make()
+	}
+
+	req := &constraintapi.CapacityAcquireRequest{
+		IdempotencyKey:       "acquire-idempotency-key-with-realistic-production-length",
+		AccountID:            accountID,
+		EnvID:                envID,
+		FunctionID:           fnID,
+		AppID:                appID,
+		Amount:               8,
+		LeaseIdempotencyKeys: leaseKeys,
+		LeaseRunIDs:          leaseRuns,
+		CurrentTime:          clock.Now(),
+		Duration:             20 * time.Second,
+		MaximumLifetime:      5 * time.Minute,
+		Source: constraintapi.LeaseSource{
+			Service:  constraintapi.ServiceExecutor,
+			Location: constraintapi.CallerLocationItemLease,
+		},
+		Configuration: constraintapi.ConstraintConfig{
+			FunctionVersion: 7,
+			Concurrency: constraintapi.ConcurrencyConfig{
+				AccountConcurrency:  3000,
+				FunctionConcurrency: 50,
+				CustomConcurrencyKeys: []constraintapi.CustomConcurrencyLimit{{
+					Scope:             enums.ConcurrencyScopeFn,
+					Mode:              enums.ConcurrencyModeStep,
+					Limit:             10,
+					KeyExpressionHash: "expr-hash-concurrency-custom-key-0123456789abcdef",
+				}},
+			},
+			RateLimit: []constraintapi.RateLimitConfig{{
+				Scope:             enums.RateLimitScopeFn,
+				Limit:             100,
+				Period:            60,
+				KeyExpressionHash: "expr-hash-ratelimit-custom-key-0123456789abcdef",
+			}},
+		},
+		Constraints: []constraintapi.ConstraintItem{
+			{Kind: constraintapi.ConstraintKindConcurrency, Concurrency: &constraintapi.ConcurrencyConstraint{Scope: enums.ConcurrencyScopeAccount, Mode: enums.ConcurrencyModeStep}},
+			{Kind: constraintapi.ConstraintKindConcurrency, Concurrency: &constraintapi.ConcurrencyConstraint{Scope: enums.ConcurrencyScopeFn, Mode: enums.ConcurrencyModeStep}},
+			{Kind: constraintapi.ConstraintKindConcurrency, Concurrency: &constraintapi.ConcurrencyConstraint{Scope: enums.ConcurrencyScopeFn, Mode: enums.ConcurrencyModeStep, KeyExpressionHash: "expr-hash-concurrency-custom-key-0123456789abcdef", EvaluatedKeyHash: "eval-hash-concurrency-0123456789abcdef"}},
+			{Kind: constraintapi.ConstraintKindRateLimit, RateLimit: &constraintapi.RateLimitConstraint{Scope: enums.RateLimitScopeFn, KeyExpressionHash: "expr-hash-ratelimit-custom-key-0123456789abcdef", EvaluatedKeyHash: "eval-hash-ratelimit-0123456789abcdef"}},
+		},
+	}
+
+	// Verify exact byte-for-byte hash parity with contiguous byte-buffer hashing.
+	buf, ierr := appendSetIdentity(nil, req.AccountID, req.EnvID, req.FunctionID, req.AppID, req.Configuration, req.Constraints)
+	require.NoError(t, ierr)
+	buf = appendStr(buf, "acq")
+	buf = appendStr(buf, req.IdempotencyKey)
+	buf = appendInt(buf, req.Amount)
+	buf = appendU64(buf, uint64(req.MaximumLifetime.Milliseconds()))
+	buf = appendInt(buf, int(req.Source.Service))
+	buf = appendInt(buf, int(req.Source.Location))
+	buf = appendInt(buf, int(req.Source.RunProcessingMode))
+	buf = appendInt(buf, len(req.LeaseIdempotencyKeys))
+	for _, k := range req.LeaseIdempotencyKeys {
+		buf = appendStr(buf, k)
+	}
+	buf = appendInt(buf, len(req.LeaseRunIDs))
+	sortedKeys := make([]string, 0, len(req.LeaseRunIDs))
+	for k := range req.LeaseRunIDs {
+		sortedKeys = append(sortedKeys, k)
+	}
+	sort.Strings(sortedKeys)
+	for _, k := range sortedKeys {
+		v := req.LeaseRunIDs[k]
+		buf = appendStr(buf, k)
+		buf = appendBytes(buf, v[:])
+	}
+	wantAcqKey := xxhash.Sum64(buf)
+
+	// Warm up cached constraintSet, then verify hash parity and 0 allocs/op.
+	_, gotAcqKey, ierr := m.resolve(req)
+	require.NoError(t, ierr)
+	require.Equal(t, wantAcqKey, gotAcqKey)
+
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _, _ = m.resolve(req)
+	})
+	require.Zero(t, allocs, "cached resolve() for multi-constraint 8-lease batch must allocate 0 bytes")
 }
 
 func BenchmarkHousekeepWithLiveGCRA(b *testing.B) {
@@ -558,7 +688,7 @@ func BenchmarkHousekeepWithLiveGCRA(b *testing.B) {
 	accountID, fnID := uuid.New(), uuid.New()
 	nowMS := clock.Now().UnixMilli()
 	const liveCount = 200_000
-	// Place expiry far beyond b.N*5s so every iteration runs with all 200k cells live.
+	// Place expiry far beyond b.N*5s so every iteration runs with all 200k entries live.
 	longExpiryMS := nowMS + int64((100*365*24*time.Hour)/time.Millisecond)
 	recs := make([]Record, liveCount)
 	for i := range liveCount {
@@ -580,5 +710,5 @@ func BenchmarkHousekeepWithLiveGCRA(b *testing.B) {
 		follower.FollowerHousekeep()
 	}
 	b.StopTimer()
-	require.Equal(b, liveCount, syncMapLen(&follower.gcra))
+	require.Equal(b, liveCount, gcraTableExactLen(&follower.gcra))
 }

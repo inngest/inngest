@@ -77,7 +77,7 @@ func TestHousekeepingReturnsToEmpty(t *testing.T) {
 	require.NotZero(t, m.semIdem.len())
 	require.NotZero(t, m.expiry.bucketCount())
 	require.NotZero(t, syncMapLen(&m.sems))
-	require.Equal(t, 1, syncMapLen(&m.gcra), "the throttle has a TAT cell")
+	require.Equal(t, int64(1), m.gcra.len(), "the throttle has a TAT entry")
 
 	clock.Advance(constraintapi.MaximumLeaseLifetime + time.Minute)
 	reclaimed, err := m.Scavenge(ctx)
@@ -104,7 +104,7 @@ func TestHousekeepingReturnsToEmpty(t *testing.T) {
 	require.Zero(t, m.semIdem.len())
 	require.Zero(t, m.expiry.bucketCount())
 	require.Zero(t, syncMapLen(&m.sems), "zero valued semaphore and concurrency cells are dropped")
-	require.Zero(t, syncMapLen(&m.gcra), "an expired TAT cell is dropped")
+	require.Zero(t, m.gcra.len(), "an expired TAT entry is dropped")
 	require.LessOrEqual(t, m.slab.pageCount(), slabShards, "only the shards' current allocation pages stay")
 
 	require.Zero(t, syncMapLen(&m.sets), "manual scavenging drops an unused set")

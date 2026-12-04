@@ -23,12 +23,12 @@ type gcraExpiryBucket struct {
 }
 
 // gcraExpiryIndex tracks GCRA cell keys by expiry second so housekeeping is
-// O(expired) rather than scanning every live cell in Manager.gcra.
+// O(expired) rather than scanning every live entry in Manager.gcra.
 //
-// Each gcraCell stores its active bucket tag (sec + 1, or 0 when unindexed) in
-// gcraCell.indexedBucket.  Hot keys updated repeatedly while still live incur
-// zero expiry-index writes; when their scheduled bucket eventually drains,
-// reapGCRA re-schedules live cells once at their current expiresAt.
+// Each gcraEntry stores its active bucket tag (sec + 1, or 0 when unindexed)
+// in gcraEntry.indexedBucket.  Hot keys updated repeatedly while still live
+// incur zero expiry-index writes; when their scheduled bucket eventually
+// drains, reapGCRA re-schedules live entries once at their current expiresAt.
 type gcraExpiryIndex struct {
 	buckets sync.Map // int64 second -> *gcraExpiryBucket
 	swept   atomic.Int64
@@ -57,23 +57,17 @@ func (e *gcraExpiryIndex) advanceSwept(sec int64) {
 	}
 }
 
-// schedule ensures c has a queued check at or before bucket(expiresAtMS).
-// When c is already indexed at an earlier or equal undrained bucket, schedule
-// returns immediately with one atomic load and no locks.
-func (e *gcraExpiryIndex) schedule(c *gcraCell, key cellKey, expiresAtMS int64) {
+// schedule ensures key has a queued check at or before bucket(expiresAtMS).
+// Lock order: gcraExpiryBucket.mu -> gcraShard.mu.
+func (e *gcraExpiryIndex) schedule(t *gcraTable, key cellKey, expiresAtMS int64) {
 	sec := max(expiresAtMS/1000, 0)
+	sh := t.shard(key)
 	for {
 		if first := e.swept.Load() + 1; sec < first {
 			sec = first
 		}
 		tag := sec + 1
-		cur := c.indexedBucket.Load()
-		if cur != 0 && cur <= tag {
-			return
-		}
-		if !c.alive() {
-			return
-		}
+
 		b := e.bucket(sec)
 		b.mu.Lock()
 		if b.drained || sec <= e.swept.Load() {
@@ -88,10 +82,18 @@ func (e *gcraExpiryIndex) schedule(c *gcraCell, key cellKey, expiresAtMS int64) 
 			sec++
 			continue
 		}
-		if !c.indexedBucket.CompareAndSwap(cur, tag) {
+
+		sh.mu.Lock()
+		entry, ok := sh.m[key]
+		if !ok || (entry.indexedBucket != 0 && entry.indexedBucket <= tag) {
+			sh.mu.Unlock()
 			b.mu.Unlock()
-			continue
+			return
 		}
+		entry.indexedBucket = tag
+		sh.m[key] = entry
+		sh.mu.Unlock()
+
 		b.keys = append(b.keys, key)
 		b.mu.Unlock()
 		return
@@ -154,38 +156,56 @@ func (e *gcraExpiryIndex) bucketCount() int {
 	return n
 }
 
-// reapGCRA drops expired GCRA cells whose scheduled expiry bucket has passed,
-// and re-schedules cells whose TAT was extended past nowMS.  Caller holds
-// m.hkMu.
+// reapGCRA drops expired GCRA entries whose scheduled expiry bucket has
+// passed, and re-schedules entries whose TAT was extended past nowMS.
+// Caller holds m.hkMu.
 func (m *Manager) reapGCRA(nowMS int64) {
 	m.gcraExpiry.drain(nowMS, func(sec int64, key cellKey) {
-		v, ok := m.gcra.Load(key)
-		if !ok {
-			return
-		}
-		c := v.(*gcraCell)
 		tag := sec + 1
-		if !c.indexedBucket.CompareAndSwap(tag, 0) {
+		sh := m.gcra.shard(key)
+
+		// Fast path without applyMu: ignore stale tags and re-index still-live
+		// entries (re-indexing does not retire an entry's version).
+		sh.mu.Lock()
+		entry, ok := sh.m[key]
+		if !ok || entry.indexedBucket != tag {
+			sh.mu.Unlock()
 			return
 		}
-		for {
-			// Skip applyMu when the cell is already known to be dead or still
-			// live (re-indexing a live cell does not retire its version).
-			if st := c.state.Load(); st == deadGCRA {
-				return
-			} else if st != nil && st.expiresAt > nowMS {
-				m.gcraExpiry.schedule(c, key, st.expiresAt)
-				return
-			}
-			m.applyMu.Lock()
-			killed := c.kill(nowMS)
-			m.applyMu.Unlock()
-			if killed {
-				if m.gcra.CompareAndDelete(key, c) {
-					m.liveGCRA.Add(-1)
+		if entry.expiresAt > nowMS {
+			entry.indexedBucket = 0
+			sh.m[key] = entry
+			exp := entry.expiresAt
+			sh.mu.Unlock()
+			m.gcraExpiry.schedule(&m.gcra, key, exp)
+			return
+		}
+		sh.mu.Unlock()
+
+		// Retire expired entries only between Apply batches so an older RecTAT
+		// in the same batch cannot revive an expired cell's key.
+		m.applyMu.Lock()
+		sh.mu.Lock()
+		entry, ok = sh.m[key]
+		var reSched int64
+		if ok && entry.indexedBucket == tag {
+			if entry.expiresAt <= nowMS {
+				delete(sh.m, key)
+				if len(sh.m) == 0 {
+					sh.m = nil
 				}
-				return
+				m.gcra.live.Add(-1)
+			} else {
+				entry.indexedBucket = 0
+				sh.m[key] = entry
+				reSched = entry.expiresAt
 			}
+		}
+		sh.mu.Unlock()
+		m.applyMu.Unlock()
+
+		if reSched > 0 {
+			m.gcraExpiry.schedule(&m.gcra, key, reSched)
 		}
 	})
 }

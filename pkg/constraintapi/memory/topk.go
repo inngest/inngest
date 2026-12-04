@@ -800,7 +800,7 @@ func (m *Manager) TopK(opts TopKOptions) TopKSnapshot {
 		}
 		return true
 	})
-	snap.LiveGCRA = max(m.liveGCRA.Load(), 0)
+	snap.LiveGCRA = m.gcra.len()
 	snap.LiveLeases = int64(m.slab.live())
 
 	return snap
@@ -850,7 +850,7 @@ func (m *Manager) ShardMetricsSummary() ShardMetricsSummary {
 		}
 		return true
 	})
-	out.LiveGCRA = max(m.liveGCRA.Load(), 0)
+	out.LiveGCRA = m.gcra.len()
 	out.LiveLeases = int64(m.slab.live())
 
 	return out

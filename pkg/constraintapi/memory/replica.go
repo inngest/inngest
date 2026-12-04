@@ -186,13 +186,7 @@ func (m *Manager) apply(r *Record) error {
 
 	case RecTAT:
 		key := cellKey{a: r.KeyA, b: r.KeyB}
-		c := m.gcraCellAt(key, r.ExpiresAtMS)
-		for !c.apply(r.TAT, r.ExpiresAtMS, r.Version) {
-			c = m.gcraCellAt(key, r.ExpiresAtMS)
-		}
-		if st := c.state.Load(); st != nil && st != deadGCRA {
-			m.gcraExpiry.schedule(c, key, st.expiresAt)
-		}
+		m.gcra.apply(key, r.TAT, r.ExpiresAtMS, r.Version, m.gcraExpiry)
 
 	case RecCell:
 		key := cellKey{a: r.KeyA, b: r.KeyB}
@@ -434,12 +428,10 @@ func (m *Manager) Export(emit func(Record)) {
 		}
 	})
 
-	m.gcra.Range(func(k, v any) bool {
-		st := v.(*gcraCell).state.Load()
-		if st == nil || st == deadGCRA || st.expiresAt <= nowMS {
-			return true
+	m.gcra.each(func(key cellKey, st gcraEntry) {
+		if st.expiresAt <= nowMS {
+			return
 		}
-		key := k.(cellKey)
 		emit(Record{
 			Kind:        RecTAT,
 			KeyA:        key.a,
@@ -448,7 +440,6 @@ func (m *Manager) Export(emit func(Record)) {
 			ExpiresAtMS: st.expiresAt,
 			Version:     st.version,
 		})
-		return true
 	})
 
 	m.sems.Range(func(k, v any) bool {

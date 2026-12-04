@@ -970,27 +970,27 @@ func TestCommitWait(t *testing.T) {
 // dropped has a higher version than the state the dropped cell had, so a
 // follower that still has the old state takes the new one.
 func TestLogTATVersion(t *testing.T) {
-	var c gcraCell
-	write := func(c *gcraCell, nowMS int64) *gcraState {
-		st, ok := c.update(nowMS, func(float64, bool) (float64, bool, int64) { return 1, true, 1 })
+	var tbl gcraTable
+	key := cellKey{a: 11, b: 22}
+	write := func(tbl *gcraTable, nowMS int64) gcraState {
+		st, ok := tbl.update(key, nowMS, nil, func(float64, bool) (float64, bool, int64) { return 1, true, 1 })
 		require.True(t, ok)
 		return st
 	}
-	a := write(&c, 1_000)
-	b := write(&c, 1_000)
+	a := write(&tbl, 1_000)
+	b := write(&tbl, 1_000)
 	require.Greater(t, b.version, a.version)
-	back := write(&c, 900)
+	back := write(&tbl, 900)
 	require.Greater(t, back.version, b.version, "a clock that went back")
 
-	require.True(t, c.kill(5_000))
-	var fresh gcraCell
+	var fresh gcraTable
 	again := write(&fresh, 5_000)
 	require.Greater(t, again.version, back.version)
 
-	var follower gcraCell
-	require.True(t, follower.apply(2, 9_000, b.version))
-	require.True(t, follower.apply(3, 9_000, a.version))
-	tat, ok := follower.load(0)
+	var follower gcraTable
+	follower.apply(key, 2, 9_000, b.version, nil)
+	follower.apply(key, 3, 9_000, a.version, nil)
+	tat, ok := follower.load(key, 0)
 	require.True(t, ok)
 	require.EqualValues(t, 2, tat, "an older version does not replace a newer one")
 }
