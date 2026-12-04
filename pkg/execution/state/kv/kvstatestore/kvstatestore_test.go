@@ -1,0 +1,748 @@
+package kvstatestore_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/domain"
+	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/state/kv"
+	"github.com/inngest/inngest/pkg/execution/state/kv/kvstatestore"
+	"github.com/inngest/inngest/pkg/execution/state/kv/kvtest"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
+)
+
+type testCluster struct {
+	coord      *cluster.MemCoordinator
+	nodes      map[string]*cluster.Node
+	nodeOrder  []string
+	transports map[string]*tcp.Transport
+	clientTr   *tcp.Transport
+	client     *cluster.Client
+	store      *kvstatestore.Store
+	cancel     context.CancelFunc
+}
+
+func newTestCluster(t *testing.T, useMemEngine bool) *testCluster {
+	t.Helper()
+
+	clk := sys.NewRealClock()
+	nodeIDs := []string{"n1", "n2", "n3"}
+	azs := []string{"az-a", "az-b", "az-c"}
+
+	coord := cluster.NewMemCoordinatorWithConfig(cluster.MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "mem-leader",
+		LeaderAddr: "mem-leader",
+	})
+
+	var handlerMu sync.RWMutex
+	handlers := make(map[string]cluster.Handler, len(nodeIDs))
+	transports := make(map[string]*tcp.Transport, len(nodeIDs))
+	addrs := make(map[string]string, len(nodeIDs))
+
+	for _, id := range nodeIDs {
+		tr := tcp.New(tcp.Config{
+			ControlStreamsPerNode: 2,
+			BulkStreamsPerNode:    2,
+		})
+		nodeID := id
+		addr, err := tr.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			handlerMu.RLock()
+			h := handlers[nodeID]
+			handlerMu.RUnlock()
+			if h == nil {
+				return 0, nil, cluster.ErrPeerUnavailable
+			}
+			return h(ctx, msgID, payload)
+		})
+		require.NoError(t, err, "tcp listen %s", id)
+		transports[id] = tr
+		addrs[id] = addr
+	}
+
+	initNodes := make([]cluster.NodeRow, len(nodeIDs))
+	for i, id := range nodeIDs {
+		initNodes[i] = cluster.NodeRow{
+			ID:     id,
+			Addr:   addrs[id],
+			AZ:     azs[i],
+			BootID: id + "-boot-1",
+			Voter:  true,
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        initNodes,
+		RF:           2,
+		NumRunShards: 1,
+		NumKVShards:  4,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("CmdInit: %v", err)
+	}
+
+	nodes := make(map[string]*cluster.Node, len(nodeIDs))
+	for i, id := range nodeIDs {
+		node, err := cluster.NewNode(cluster.NodeConfig{
+			NodeID:                     id,
+			Addr:                       addrs[id],
+			AZ:                         azs[i],
+			BootID:                     id + "-boot-1",
+			Clock:                      clk,
+			Coordinator:                coord,
+			Transport:                  transports[id],
+			DataDir:                    t.TempDir(),
+			ReportInterval:             80 * time.Millisecond,
+			KeyTTL:                     24 * time.Hour,
+			ClaimTTL:                   24 * time.Hour,
+			KVUseMemEngine:             useMemEngine,
+			KVCacheBytes:               64 << 20,
+			KVMemTableBytes:            8 << 20,
+			KVMinBlockCacheBytes:       8 << 20,
+			KVCommitPersistInterval:    25 * time.Millisecond,
+			KVCommitPersistMinInterval: 5 * time.Millisecond,
+			KVSweepInterval:            cluster.DefaultKVSweepInterval,
+			EngineOpts: []engine.Option{
+				engine.WithArenaBytes(4 << 20),
+				engine.WithMaxOverflowBytes(8 << 20),
+				engine.WithMaxRuns(128),
+				engine.WithAuxMaxEntries(256),
+			},
+		})
+		if err != nil {
+			cancel()
+			t.Fatalf("NewNode %s: %v", id, err)
+		}
+		nodes[id] = node
+		handlerMu.Lock()
+		handlers[id] = node.HandleRPC
+		handlerMu.Unlock()
+	}
+
+	for _, id := range nodeIDs {
+		if err := nodes[id].Start(ctx); err != nil {
+			cancel()
+			t.Fatalf("Start %s: %v", id, err)
+		}
+	}
+
+	waitUntil(t, 10*time.Second, "all kv cluster primaries open and synced", func() bool {
+		tbl := coord.Table()
+		for _, sr := range tbl.Shards {
+			if sr.Primary == "" || sr.MinCommittedTerm < sr.Term {
+				return false
+			}
+			rep := nodes[sr.Primary].Replica(sr.ShardID)
+			if rep == nil || !rep.IsOpen() {
+				return false
+			}
+			for _, peer := range sr.InSync {
+				if peer == sr.Primary {
+					continue
+				}
+				if nodes[peer].Replica(sr.ShardID) == nil {
+					return false
+				}
+				if r := rep.Replicator(); r == nil || r.PeerAckedLSN(peer) < 1 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	for _, id := range nodeIDs {
+		_, err := nodes[id].SendReport(ctx)
+		require.NoError(t, err, "initial SendReport %s", id)
+	}
+
+	seeds := make([]string, len(nodeIDs))
+	for i, id := range nodeIDs {
+		seeds[i] = addrs[id]
+	}
+	clientTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 2,
+		BulkStreamsPerNode:    2,
+	})
+	client, err := cluster.NewClient(cluster.ClientConfig{
+		Transport:    clientTr,
+		Seeds:        seeds,
+		Clock:        clk,
+		MaxRetries:   10,
+		RetryBackoff: 15 * time.Millisecond,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	tc := &testCluster{
+		coord:      coord,
+		nodes:      nodes,
+		nodeOrder:  nodeIDs,
+		transports: transports,
+		clientTr:   clientTr,
+		client:     client,
+		store:      kvstatestore.New(client),
+		cancel:     cancel,
+	}
+	t.Cleanup(tc.close)
+	return tc
+}
+
+func (tc *testCluster) close() {
+	tc.cancel()
+	if tc.clientTr != nil {
+		_ = tc.clientTr.Close()
+	}
+	for _, id := range tc.nodeOrder {
+		if tr := tc.transports[id]; tr != nil {
+			_ = tr.Close()
+		}
+		if n := tc.nodes[id]; n != nil {
+			_ = n.Close()
+		}
+	}
+	_ = tc.coord.Close()
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cond() {
+		return
+	}
+	t.Fatalf("timed out after %v waiting for: %s", timeout, desc)
+}
+
+var engineModes = []struct {
+	name         string
+	useMemEngine bool
+}{
+	{name: "mem", useMemEngine: true},
+	{name: "pebble", useMemEngine: false},
+}
+
+func TestKVStatestoreConformance_Store(t *testing.T) {
+	for _, mode := range engineModes {
+		t.Run(mode.name, func(t *testing.T) {
+			tc := newTestCluster(t, mode.useMemEngine)
+			kvtest.RunStore(t, func(*testing.T) kv.Store {
+				return tc.store
+			})
+		})
+	}
+}
+
+func TestKVStatestoreConformance_ListStore(t *testing.T) {
+	for _, mode := range engineModes {
+		t.Run(mode.name, func(t *testing.T) {
+			tc := newTestCluster(t, mode.useMemEngine)
+			kvtest.RunListStore(t, func(*testing.T) kv.ListStore {
+				return tc.store
+			})
+		})
+	}
+}
+
+func TestKVStatestoreValidationAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	tc := newTestCluster(t, true)
+	s := tc.store
+
+	tenantA := domain.NewTenant(uuid.New(), uuid.New())
+	baseKey := kv.Key{Tenant: tenantA, Namespace: "ns_1", Key: "key_1"}
+
+	// Validate every kv.Key validation error before any network call.
+	invalidKeys := []struct {
+		name string
+		key  kv.Key
+		want error
+	}{
+		{
+			name: "empty namespace",
+			key:  kv.Key{Tenant: tenantA, Namespace: "", Key: "k"},
+			want: kv.ErrEmptyNamespace,
+		},
+		{
+			name: "namespace too long",
+			key:  kv.Key{Tenant: tenantA, Namespace: strings.Repeat("a", kv.MaxPartLen+1), Key: "k"},
+			want: kv.ErrNamespaceTooLong,
+		},
+		{
+			name: "invalid namespace",
+			key:  kv.Key{Tenant: tenantA, Namespace: "a/b", Key: "k"},
+			want: kv.ErrInvalidNamespace,
+		},
+		{
+			name: "empty key",
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: ""},
+			want: kv.ErrEmptyKey,
+		},
+		{
+			name: "key too long",
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: strings.Repeat("k", kv.MaxPartLen+1)},
+			want: kv.ErrKeyTooLong,
+		},
+		{
+			name: "invalid key",
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: "bad:key"},
+			want: kv.ErrInvalidKey,
+		},
+	}
+	for _, tt := range invalidKeys {
+		t.Run("key/"+tt.name, func(t *testing.T) {
+			_, err := s.Get(ctx, tt.key)
+			require.ErrorIs(t, err, tt.want)
+			_, err = s.Set(ctx, kv.Entry{Key: tt.key, Value: json.RawMessage(`1`)})
+			require.ErrorIs(t, err, tt.want)
+			require.ErrorIs(t, s.Delete(ctx, tt.key), tt.want)
+			require.ErrorIs(t, s.Extend(ctx, tt.key, time.Now().Add(time.Minute)), tt.want)
+			_, err = s.Push(ctx, tt.key, kv.Item{ID: "i1", Value: json.RawMessage(`1`)})
+			require.ErrorIs(t, err, tt.want)
+			_, err = s.Peek(ctx, tt.key, 0)
+			require.ErrorIs(t, err, tt.want)
+			_, err = s.PeekUpTo(ctx, tt.key, 1, 0)
+			require.ErrorIs(t, err, tt.want)
+			_, err = s.Stat(ctx, tt.key)
+			require.ErrorIs(t, err, tt.want)
+			require.ErrorIs(t, s.Remove(ctx, tt.key, []string{"i1"}), tt.want)
+			require.ErrorIs(t, s.Clear(ctx, tt.key), tt.want)
+		})
+	}
+
+	// Validate item IDs on Push and Remove.
+	for _, badID := range []string{"", "a:b", "#seq", strings.Repeat("x", kv.MaxPartLen+1)} {
+		_, err := s.Push(ctx, baseKey, kv.Item{ID: badID, Value: json.RawMessage(`1`)})
+		require.ErrorIs(t, err, kv.ErrInvalidItemID)
+		require.ErrorIs(t, s.Remove(ctx, baseKey, []string{"ok", badID}), kv.ErrInvalidItemID)
+	}
+
+	// Negative expected versions always conflict.
+	_, err := s.Set(ctx, kv.Entry{Key: baseKey, Value: json.RawMessage(`1`)}, kv.WithExpected(-1))
+	require.ErrorIs(t, err, kv.ErrConflict)
+	require.ErrorIs(t, s.Delete(ctx, baseKey, kv.WithExpected(-1)), kv.ErrConflict)
+
+	// Zero Extend returns ErrNotFound on missing key and is a no-op on live key.
+	require.ErrorIs(t, s.Extend(ctx, baseKey, time.Time{}), kv.ErrNotFound)
+
+	// Store value and ListStore list under the same kv.Key are isolated.
+	valEntry, err := s.Set(ctx, kv.Entry{Key: baseKey, Value: json.RawMessage(`{"kind":"value"}`)}, kv.WithTTL(time.Hour))
+	require.NoError(t, err)
+	require.False(t, valEntry.ExpiresAt.IsZero())
+	require.NoError(t, s.Extend(ctx, baseKey, time.Time{}))
+
+	added, err := s.Push(ctx, baseKey, kv.Item{ID: "item_1", Value: json.RawMessage(`{"kind":"list"}`)})
+	require.NoError(t, err)
+	require.True(t, added)
+
+	gotVal, err := s.Get(ctx, baseKey)
+	require.NoError(t, err)
+	require.Equal(t, valEntry, gotVal)
+
+	require.NoError(t, s.Delete(ctx, baseKey))
+	gotList, err := s.Peek(ctx, baseKey, 0)
+	require.NoError(t, err)
+	require.Len(t, gotList, 1)
+	require.Equal(t, "item_1", gotList[0].ID)
+
+	// Tenant isolation across both AccountID and EnvID.
+	tenantSameAcctDiffEnv := domain.NewTenant(tenantA.AccountID(), uuid.New())
+	tenantDiffAcctSameEnv := domain.NewTenant(uuid.New(), tenantA.EnvID())
+	kA := kv.Key{Tenant: tenantA, Namespace: "iso", Key: "shared"}
+	kB := kv.Key{Tenant: tenantSameAcctDiffEnv, Namespace: "iso", Key: "shared"}
+	kC := kv.Key{Tenant: tenantDiffAcctSameEnv, Namespace: "iso", Key: "shared"}
+
+	_, err = s.Set(ctx, kv.Entry{Key: kA, Value: json.RawMessage(`"A"`)})
+	require.NoError(t, err)
+	_, err = s.Set(ctx, kv.Entry{Key: kB, Value: json.RawMessage(`"B"`)})
+	require.NoError(t, err)
+	_, err = s.Set(ctx, kv.Entry{Key: kC, Value: json.RawMessage(`"C"`)})
+	require.NoError(t, err)
+
+	gotA, err := s.Get(ctx, kA)
+	require.NoError(t, err)
+	require.Equal(t, json.RawMessage(`"A"`), gotA.Value)
+	gotB, err := s.Get(ctx, kB)
+	require.NoError(t, err)
+	require.Equal(t, json.RawMessage(`"B"`), gotB.Value)
+	gotC, err := s.Get(ctx, kC)
+	require.NoError(t, err)
+	require.Equal(t, json.RawMessage(`"C"`), gotC.Value)
+
+	// Past WithExpiresAt expires immediately even when WithTTL is also supplied.
+	kPast := kv.Key{Tenant: tenantA, Namespace: "iso", Key: "past"}
+	_, err = s.Set(ctx, kv.Entry{Key: kPast, Value: json.RawMessage(`1`)}, kv.WithTTL(time.Hour), kv.WithExpiresAt(time.Now().Add(-time.Second)))
+	require.NoError(t, err)
+	_, err = s.Get(ctx, kPast)
+	require.ErrorIs(t, err, kv.ErrNotFound)
+
+	// Non-zero pre-epoch WithExpiresAt also expires immediately without error.
+	kEpoch := kv.Key{Tenant: tenantA, Namespace: "iso", Key: "epoch"}
+	_, err = s.Set(ctx, kv.Entry{Key: kEpoch, Value: json.RawMessage(`1`)}, kv.WithTTL(time.Hour), kv.WithExpiresAt(time.Unix(0, 0).UTC()))
+	require.NoError(t, err)
+	_, err = s.Get(ctx, kEpoch)
+	require.ErrorIs(t, err, kv.ErrNotFound)
+}
+
+type instrumentedInboxKV struct {
+	kv.Store
+	kv.ListStore
+}
+
+func TestKVStatestoreLoopsEndToEnd(t *testing.T) {
+	for _, mode := range engineModes {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := context.Background()
+			tc := newTestCluster(t, mode.useMemEngine)
+
+			var countsMu sync.Mutex
+			counts := map[kv.Op]int{}
+			resetCounts := func() {
+				countsMu.Lock()
+				clear(counts)
+				countsMu.Unlock()
+			}
+			snapshotCounts := func() map[kv.Op]int {
+				countsMu.Lock()
+				defer countsMu.Unlock()
+				out := make(map[kv.Op]int, len(counts))
+				for k, v := range counts {
+					out[k] = v
+				}
+				return out
+			}
+			hook := kv.HookFunc(func(_ context.Context, op kv.Operation) {
+				countsMu.Lock()
+				counts[op.Op]++
+				countsMu.Unlock()
+			})
+
+			instStore := kv.Instrument(tc.store, hook)
+			instList := kv.InstrumentList(tc.store, hook)
+			instBoth := instrumentedInboxKV{
+				Store:     instStore,
+				ListStore: instList,
+			}
+
+			loopStore := loops.NewStore(instStore)
+			inboxStore := loops.NewInboxStore(instBoth)
+			indexStore := loops.NewIndex(instList)
+
+			tenant := domain.NewTenant(uuid.New(), uuid.New())
+			fnA := uuid.New()
+			fnB := uuid.New()
+			id := loops.NewScopedID(tenant, fnA, "user-42", "pr-101")
+
+			// 1. Open creates the loop instance once, and Load returns it.
+			resetCounts()
+			snap, err := loopStore.Open(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, id, snap.ID)
+			require.NotEqual(t, ulid.ULID{}, snap.LoopID)
+			require.Equal(t, int64(0), snap.Counter)
+			require.Greater(t, snap.Version, int64(0))
+			require.Nil(t, snap.State)
+			require.Equal(t, map[kv.Op]int{kv.OpSet: 1}, snapshotCounts())
+
+			again, err := loopStore.Open(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, snap, again)
+
+			loaded, err := loopStore.Load(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, snap, loaded)
+
+			// 2. Touch does 0 Get, 0 Set, 1 Extend and preserves Version and Counter.
+			resetCounts()
+			touchedAt := time.Now().Add(2 * loops.OpenTTL).UTC().Truncate(time.Millisecond)
+			require.NoError(t, loopStore.Touch(ctx, id, touchedAt))
+			require.Equal(t, map[kv.Op]int{kv.OpExtend: 1}, snapshotCounts())
+
+			afterTouch, err := loopStore.Load(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, snap.Version, afterTouch.Version)
+			require.Equal(t, snap.Counter, afterTouch.Counter)
+			require.Equal(t, touchedAt, afterTouch.ExpiresAt)
+
+			// 3. Blind-CAS Commit does 0 Get, 1 Set, even after Touch.
+			resetCounts()
+			run1 := ulid.Make()
+			commit1Exp := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
+			c1, err := loopStore.Commit(ctx, loops.Commit{
+				Base:      snap,
+				RunID:     run1,
+				State:     json.RawMessage(`{"step":1,"ok":true}`),
+				Card:      json.RawMessage(`{"status":"running"}`),
+				ExpiresAt: commit1Exp,
+			})
+			require.NoError(t, err)
+			require.Equal(t, map[kv.Op]int{kv.OpSet: 1}, snapshotCounts())
+			require.Equal(t, int64(1), c1.Counter)
+			require.Greater(t, c1.Version, snap.Version)
+			require.Equal(t, commit1Exp, c1.ExpiresAt)
+
+			// 4. Blind-CAS Commit with a 4 MiB JSON state over the TCP bulk lane.
+			const fourMiB = 4 << 20
+			largeState := json.RawMessage(fmt.Sprintf(`{"blob":"%s"}`, strings.Repeat("a", fourMiB)))
+			bulkBefore := tc.clientTr.Stats().BulkRequests
+			resetCounts()
+			run2 := ulid.Make()
+			commit2Exp := time.Now().Add(90 * time.Minute).UTC().Truncate(time.Millisecond)
+			c2, err := loopStore.Commit(ctx, loops.Commit{
+				Base:      c1,
+				RunID:     run2,
+				State:     largeState,
+				ExpiresAt: commit2Exp,
+			})
+			require.NoError(t, err)
+			require.Equal(t, map[kv.Op]int{kv.OpSet: 1}, snapshotCounts())
+			require.Greater(t, tc.clientTr.Stats().BulkRequests, bulkBefore, "4 MiB loop commit must use TCP bulk lane")
+			require.Equal(t, int64(2), c2.Counter)
+			require.Equal(t, largeState, c2.State)
+			require.JSONEq(t, `{"status":"running"}`, string(c2.Card))
+
+			loadedLarge, err := loopStore.Load(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, c2, loadedLarge)
+
+			// Same-run retry falls back to 1 Get after CAS conflict and returns idempotently.
+			resetCounts()
+			c2Retry, err := loopStore.Commit(ctx, loops.Commit{
+				Base:      c1,
+				RunID:     run2,
+				State:     largeState,
+				ExpiresAt: commit2Exp,
+			})
+			require.NoError(t, err)
+			require.Equal(t, c2, c2Retry)
+			require.Equal(t, map[kv.Op]int{kv.OpSet: 1, kv.OpGet: 1}, snapshotCounts())
+
+			// 5. Expire is aborted by a concurrent Touch, then succeeds once expired.
+			extendedExp := commit2Exp.Add(time.Hour)
+			require.NoError(t, loopStore.Touch(ctx, id, extendedExp))
+			require.ErrorIs(t, loopStore.Expire(ctx, c2, commit2Exp.Add(time.Minute)), loops.ErrConflict)
+
+			afterExtend, err := loopStore.Load(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, extendedExp, afterExtend.ExpiresAt)
+			require.ErrorIs(t, loopStore.Expire(ctx, afterExtend, extendedExp.Add(-time.Second)), loops.ErrConflict)
+
+			resetCounts()
+			require.NoError(t, loopStore.Expire(ctx, afterExtend, extendedExp.Add(time.Second)))
+			require.Equal(t, map[kv.Op]int{kv.OpDelete: 1}, snapshotCounts())
+
+			_, err = loopStore.Load(ctx, id)
+			require.ErrorIs(t, err, loops.ErrNotFound)
+
+			// 6. Re-Open after Expire gets a new LoopID & strictly higher Version; End does 0 Get, 1 Delete.
+			fresh, err := loopStore.Open(ctx, id)
+			require.NoError(t, err)
+			require.NotEqual(t, snap.LoopID, fresh.LoopID)
+			require.Greater(t, fresh.Version, c2.Version)
+
+			resetCounts()
+			require.NoError(t, loopStore.End(ctx, fresh))
+			require.Equal(t, map[kv.Op]int{kv.OpDelete: 1}, snapshotCounts())
+			_, err = loopStore.Load(ctx, id)
+			require.ErrorIs(t, err, loops.ErrNotFound)
+
+			// 7. Inbox lifecycle: Push, Stat, SaveSnapshot, PeekUpTo, Remove, Delete.
+			inbox := loops.Inbox{
+				Tenant: tenant,
+				LoopID: fresh.LoopID,
+				Name:   "approvals",
+			}
+			ev1 := loops.InboxEvent{ID: ulid.Make(), Event: json.RawMessage(`{"name":"pr/approved","data":{"n":1}}`)}
+			ev2 := loops.InboxEvent{ID: ulid.Make(), Event: json.RawMessage(`{"name":"pr/approved","data":{"n":2}}`)}
+			ev3 := loops.InboxEvent{ID: ulid.Make(), Event: json.RawMessage(`{"name":"pr/approved","data":{"n":3}}`)}
+
+			require.NoError(t, inboxStore.Push(ctx, inbox, ev1))
+			require.NoError(t, inboxStore.Push(ctx, inbox, ev1)) // duplicate ignored
+			require.NoError(t, inboxStore.Push(ctx, inbox, ev2))
+
+			st, err := inboxStore.Stat(ctx, inbox)
+			require.NoError(t, err)
+			require.Equal(t, 2, st.Count)
+			require.Equal(t, int64(len(ev1.Event)+len(ev2.Event)), st.Bytes)
+			require.Greater(t, st.LastSeq, uint64(0))
+
+			snapRunID := ulid.Make()
+			wantSnap := loops.InboxSnapshot{
+				LoopID: fresh.LoopID,
+				Inboxes: map[string]loops.InboxWatermark{
+					inbox.Name: {Count: st.Count, MaxSeq: st.LastSeq},
+				},
+			}
+			savedSnap, err := inboxStore.SaveSnapshot(ctx, tenant, snapRunID, wantSnap)
+			require.NoError(t, err)
+			require.Equal(t, wantSnap, savedSnap)
+
+			// Push ev3 after snapshot watermark; SaveSnapshot retry returns original snapshot.
+			require.NoError(t, inboxStore.Push(ctx, inbox, ev3))
+			retriedSnap, err := inboxStore.SaveSnapshot(ctx, tenant, snapRunID, loops.InboxSnapshot{
+				LoopID:  fresh.LoopID,
+				Inboxes: map[string]loops.InboxWatermark{inbox.Name: {Count: 3, MaxSeq: st.LastSeq + 10}},
+			})
+			require.NoError(t, err)
+			require.Equal(t, wantSnap, retriedSnap)
+
+			loadedSnap, err := inboxStore.LoadSnapshot(ctx, tenant, snapRunID)
+			require.NoError(t, err)
+			require.Equal(t, wantSnap, loadedSnap)
+
+			// PeekUpTo returns only events at or before the watermark.
+			bounded, err := inboxStore.PeekUpTo(ctx, inbox, st.LastSeq, 0)
+			require.NoError(t, err)
+			require.Equal(t, []loops.InboxEvent{ev1, ev2}, bounded)
+
+			// Remove consumed events leaves only ev3.
+			require.NoError(t, inboxStore.Remove(ctx, inbox, []ulid.ULID{ev1.ID, ev2.ID}))
+			remaining, err := inboxStore.Peek(ctx, inbox, 0)
+			require.NoError(t, err)
+			require.Equal(t, []loops.InboxEvent{ev3}, remaining)
+
+			require.NoError(t, inboxStore.DeleteSnapshot(ctx, tenant, snapRunID))
+			_, err = inboxStore.LoadSnapshot(ctx, tenant, snapRunID)
+			require.ErrorIs(t, err, loops.ErrSnapshotNotFound)
+
+			require.NoError(t, inboxStore.Delete(ctx, inbox))
+			emptyInbox, err := inboxStore.Peek(ctx, inbox, 0)
+			require.NoError(t, err)
+			require.Empty(t, emptyInbox)
+
+			// 8. Subscriptions lifecycle: AddSubscription, Subscriptions, RemoveSubscription, ClearSubscriptions.
+			sub1 := loops.Inbox{Tenant: tenant, LoopID: fresh.LoopID, Name: "reviews"}
+			sub2 := loops.Inbox{Tenant: tenant, LoopID: fresh.LoopID, Name: "ci"}
+			pause1 := uuid.New()
+			pause2 := uuid.New()
+
+			require.NoError(t, inboxStore.AddSubscription(ctx, sub1, "pr/reviewed", "event.data.pr == 101", pause1))
+			require.NoError(t, inboxStore.AddSubscription(ctx, sub1, "pr/reviewed", "ignored", uuid.New())) // duplicate kept
+			require.NoError(t, inboxStore.AddSubscription(ctx, sub2, "ci/done", "", pause2))
+
+			subs, err := inboxStore.Subscriptions(ctx, tenant, fresh.LoopID)
+			require.NoError(t, err)
+			require.Equal(t, []loops.Subscription{
+				{Name: "reviews", Event: "pr/reviewed", If: "event.data.pr == 101", PauseID: pause1},
+				{Name: "ci", Event: "ci/done", PauseID: pause2},
+			}, subs)
+
+			require.NoError(t, inboxStore.RemoveSubscription(ctx, sub1))
+			subs, err = inboxStore.Subscriptions(ctx, tenant, fresh.LoopID)
+			require.NoError(t, err)
+			require.Equal(t, []loops.Subscription{
+				{Name: "ci", Event: "ci/done", PauseID: pause2},
+			}, subs)
+
+			require.NoError(t, inboxStore.ClearSubscriptions(ctx, tenant, fresh.LoopID))
+			subs, err = inboxStore.Subscriptions(ctx, tenant, fresh.LoopID)
+			require.NoError(t, err)
+			require.Empty(t, subs)
+
+			// 9. Scope index lifecycle: Upsert (including overwrite), List with filters, Delete.
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			loopA1 := ulid.Make()
+			loopA2 := ulid.Make()
+			loopB1 := ulid.Make()
+			loopExpired := ulid.Make()
+
+			require.NoError(t, indexStore.Upsert(ctx, tenant, loops.IndexEntry{
+				LoopID:     loopA1,
+				FunctionID: fnA,
+				Scope:      "user-42",
+				Key:        "pr-1",
+				Card:       json.RawMessage(`{"status":"pending"}`),
+				UpdatedAt:  now,
+				ExpiresAt:  now.Add(time.Hour),
+			}))
+			// Overwrite in place updates card.
+			require.NoError(t, indexStore.Upsert(ctx, tenant, loops.IndexEntry{
+				LoopID:     loopA1,
+				FunctionID: fnA,
+				Scope:      "user-42",
+				Key:        "pr-1",
+				Card:       json.RawMessage(`{"status":"approved"}`),
+				UpdatedAt:  now.Add(time.Second),
+				ExpiresAt:  now.Add(time.Hour),
+			}))
+			require.NoError(t, indexStore.Upsert(ctx, tenant, loops.IndexEntry{
+				LoopID:     loopA2,
+				FunctionID: fnA,
+				Scope:      "user-42",
+				Key:        "pr-2",
+				Card:       json.RawMessage(`{"status":"open"}`),
+				UpdatedAt:  now,
+				ExpiresAt:  now.Add(time.Hour),
+			}))
+			require.NoError(t, indexStore.Upsert(ctx, tenant, loops.IndexEntry{
+				LoopID:     loopB1,
+				FunctionID: fnB,
+				Scope:      "user-42",
+				Key:        "deploy-1",
+				UpdatedAt:  now,
+				ExpiresAt:  now.Add(time.Hour),
+			}))
+			require.NoError(t, indexStore.Upsert(ctx, tenant, loops.IndexEntry{
+				LoopID:     loopExpired,
+				FunctionID: fnA,
+				Scope:      "user-42",
+				Key:        "pr-old",
+				UpdatedAt:  now.Add(-2 * time.Hour),
+				ExpiresAt:  now.Add(-time.Minute),
+			}))
+
+			allActive, err := indexStore.List(ctx, loops.ListFilter{
+				Tenant: tenant,
+				Scope:  "user-42",
+				Now:    now,
+			})
+			require.NoError(t, err)
+			require.Len(t, allActive, 3)
+			require.Equal(t, loopA1, allActive[0].LoopID)
+			require.JSONEq(t, `{"status":"approved"}`, string(allActive[0].Card))
+
+			byFnAndPrefix, err := indexStore.List(ctx, loops.ListFilter{
+				Tenant:     tenant,
+				Scope:      "user-42",
+				FunctionID: &fnA,
+				KeyPrefix:  "pr-",
+				Now:        now,
+			})
+			require.NoError(t, err)
+			require.Len(t, byFnAndPrefix, 2)
+
+			require.NoError(t, indexStore.Delete(ctx, tenant, "user-42", loopA1))
+			afterDelete, err := indexStore.List(ctx, loops.ListFilter{
+				Tenant:     tenant,
+				Scope:      "user-42",
+				FunctionID: &fnA,
+				Now:        now,
+			})
+			require.NoError(t, err)
+			require.Len(t, afterDelete, 1)
+			require.Equal(t, loopA2, afterDelete[0].LoopID)
+		})
+	}
+}

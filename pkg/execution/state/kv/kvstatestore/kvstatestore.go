@@ -1,0 +1,302 @@
+// Package kvstatestore adapts a statestore cluster client to the kv.Store and
+// kv.ListStore interfaces.
+package kvstatestore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/inngest/inngest/pkg/execution/state/kv"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
+)
+
+// Store implements kv.Store and kv.ListStore on top of a statestore cluster
+// client.
+type Store struct {
+	client *cluster.Client
+}
+
+var (
+	_ kv.Store     = (*Store)(nil)
+	_ kv.ListStore = (*Store)(nil)
+)
+
+// New returns a Store backed by client.
+func New(client *cluster.Client) *Store {
+	return &Store{client: client}
+}
+
+// Get reads one value along with its version and expiry. A missing or expired
+// key returns kv.ErrNotFound.
+func (s *Store) Get(ctx context.Context, k kv.Key) (kv.Entry, error) {
+	key, err := toKVKey(k, kvstore.KindValue)
+	if err != nil {
+		return kv.Entry{}, err
+	}
+	meta, val, err := s.client.KVGet(ctx, key)
+	if err != nil {
+		return kv.Entry{}, mapErr(err)
+	}
+	return kv.Entry{
+		Key:       k,
+		Value:     json.RawMessage(val),
+		Version:   int64(meta.Version),
+		ExpiresAt: timeFromMS(meta.ExpiresAtMS),
+	}, nil
+}
+
+// Set writes one value and returns the entry with its new version and expiry.
+func (s *Store) Set(ctx context.Context, e kv.Entry, opts ...kv.Option) (kv.Entry, error) {
+	key, err := toKVKey(e.Key, kvstore.KindValue)
+	if err != nil {
+		return kv.Entry{}, err
+	}
+	o := kv.ApplyOptions(opts...)
+	expected, err := expectedVersion(o.Expected)
+	if err != nil {
+		return kv.Entry{}, err
+	}
+	ttl, expiresAtMS := expiryFromOptions(o)
+	meta, err := s.client.KVSet(ctx, kvstore.SetReq{
+		Key:         key,
+		Value:       []byte(e.Value),
+		Expected:    expected,
+		TTL:         ttl,
+		ExpiresAtMS: expiresAtMS,
+	})
+	if err != nil {
+		return kv.Entry{}, mapErr(err)
+	}
+	e.Version = int64(meta.Version)
+	e.ExpiresAt = timeFromMS(meta.ExpiresAtMS)
+	return e, nil
+}
+
+// Delete removes one value, optionally enforcing expected version and expiry
+// preconditions.
+func (s *Store) Delete(ctx context.Context, k kv.Key, opts ...kv.Option) error {
+	key, err := toKVKey(k, kvstore.KindValue)
+	if err != nil {
+		return err
+	}
+	o := kv.ApplyOptions(opts...)
+	expected, err := expectedVersion(o.Expected)
+	if err != nil {
+		return err
+	}
+	var expectedExpiresAtMS *int64
+	if o.ExpectedExpiresAt != nil {
+		var ms int64
+		if !o.ExpectedExpiresAt.IsZero() {
+			ms = o.ExpectedExpiresAt.UTC().UnixMilli()
+		}
+		expectedExpiresAtMS = &ms
+	}
+	return mapErr(s.client.KVDelete(ctx, kvstore.DeleteReq{
+		Key:                 key,
+		Expected:            expected,
+		ExpectedExpiresAtMS: expectedExpiresAtMS,
+	}))
+}
+
+// Extend advances the expiry of one key to expiresAt when strictly later than
+// its current expiry. A missing or expired key returns kv.ErrNotFound.
+func (s *Store) Extend(ctx context.Context, k kv.Key, expiresAt time.Time) error {
+	key, err := toKVKey(k, kvstore.KindValue)
+	if err != nil {
+		return err
+	}
+	var expiresAtMS int64
+	if !expiresAt.IsZero() {
+		if ms := expiresAt.UTC().UnixMilli(); ms > 0 {
+			expiresAtMS = ms
+		}
+	}
+	return mapErr(s.client.KVExtend(ctx, key, expiresAtMS))
+}
+
+// Push appends or replaces one item in a bounded list.
+func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Option) (bool, error) {
+	key, err := toKVKey(k, kvstore.KindList)
+	if err != nil {
+		return false, err
+	}
+	if err := kv.ValidateItemID(it.ID); err != nil {
+		return false, err
+	}
+	o := kv.ApplyOptions(opts...)
+	ttl, expiresAtMS := expiryFromOptions(o)
+	added, err := s.client.KVListPush(ctx, kvstore.PushReq{
+		Key: key,
+		Item: kvstore.Item{
+			ID:    it.ID,
+			Value: []byte(it.Value),
+		},
+		Overwrite:   o.Overwrite,
+		MaxItems:    o.MaxItems,
+		MaxBytes:    o.MaxBytes,
+		TTL:         ttl,
+		ExpiresAtMS: expiresAtMS,
+	})
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return added, nil
+}
+
+// Peek returns the first limit items of a list in arrival order, or all items
+// when limit is 0 or less.
+func (s *Store) Peek(ctx context.Context, k kv.Key, limit int) ([]kv.Item, error) {
+	key, err := toKVKey(k, kvstore.KindList)
+	if err != nil {
+		return nil, err
+	}
+	return s.peek(ctx, key, limit, kvstore.NoMaxSeq)
+}
+
+// PeekUpTo returns the first limit items of a list with Seq <= maxSeq in
+// arrival order. When maxSeq is 0, no items are returned.
+func (s *Store) PeekUpTo(ctx context.Context, k kv.Key, maxSeq uint64, limit int) ([]kv.Item, error) {
+	key, err := toKVKey(k, kvstore.KindList)
+	if err != nil {
+		return nil, err
+	}
+	if maxSeq == 0 {
+		return []kv.Item{}, nil
+	}
+	return s.peek(ctx, key, limit, maxSeq)
+}
+
+func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uint64) ([]kv.Item, error) {
+	raw, err := s.client.KVListPeek(ctx, key, limit, maxSeq)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	items := make([]kv.Item, len(raw))
+	for i, it := range raw {
+		items[i] = kv.Item{
+			ID:    it.ID,
+			Seq:   it.Seq,
+			Value: json.RawMessage(it.Value),
+		}
+	}
+	return items, nil
+}
+
+// Stat returns metadata about a list without reading its item values.
+func (s *Store) Stat(ctx context.Context, k kv.Key) (kv.ListStat, error) {
+	key, err := toKVKey(k, kvstore.KindList)
+	if err != nil {
+		return kv.ListStat{}, err
+	}
+	st, err := s.client.KVListStat(ctx, key)
+	if err != nil {
+		return kv.ListStat{}, mapErr(err)
+	}
+	return kv.ListStat{
+		Count:     int(st.Count),
+		Bytes:     int64(st.Bytes),
+		LastSeq:   st.LastSeq,
+		ExpiresAt: timeFromMS(st.ExpiresAtMS),
+	}, nil
+}
+
+// Remove deletes the items with the given IDs from a list.
+func (s *Store) Remove(ctx context.Context, k kv.Key, ids []string, opts ...kv.Option) error {
+	key, err := toKVKey(k, kvstore.KindList)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := kv.ValidateItemID(id); err != nil {
+			return err
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	o := kv.ApplyOptions(opts...)
+	ttl, expiresAtMS := expiryFromOptions(o)
+	return mapErr(s.client.KVListRemove(ctx, kvstore.RemoveReq{
+		Key:         key,
+		IDs:         ids,
+		TTL:         ttl,
+		ExpiresAtMS: expiresAtMS,
+	}))
+}
+
+// Clear deletes a list and all of its items.
+func (s *Store) Clear(ctx context.Context, k kv.Key) error {
+	key, err := toKVKey(k, kvstore.KindList)
+	if err != nil {
+		return err
+	}
+	return mapErr(s.client.KVListClear(ctx, key))
+}
+
+func toKVKey(k kv.Key, kind kvstore.Kind) (kvstore.Key, error) {
+	if err := k.Validate(); err != nil {
+		return kvstore.Key{}, err
+	}
+	key, err := kvstore.NewKey([32]byte(k.Tenant), kind, k.Namespace, k.Key)
+	if err != nil {
+		return kvstore.Key{}, mapErr(err)
+	}
+	return key, nil
+}
+
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, kvstore.ErrNotFound):
+		return kv.ErrNotFound
+	case errors.Is(err, kvstore.ErrConflict):
+		return kv.ErrConflict
+	case errors.Is(err, kvstore.ErrFull):
+		return kv.ErrFull
+	case errors.Is(err, kvstore.ErrInvalidKey):
+		return kv.ErrInvalidKey
+	default:
+		return err
+	}
+}
+
+func expectedVersion(expected *int64) (*uint64, error) {
+	if expected == nil {
+		return nil, nil
+	}
+	if *expected < 0 {
+		return nil, kv.ErrConflict
+	}
+	v := uint64(*expected)
+	return &v, nil
+}
+
+func expiryFromOptions(o kv.Options) (time.Duration, int64) {
+	if !o.ExpiresAt.IsZero() {
+		ms := o.ExpiresAt.UTC().UnixMilli()
+		if ms <= 0 {
+			// Ensure non-zero absolute expiries at or before the Unix epoch
+			// stay positive on the wire so they expire immediately rather than
+			// falling back to TTL or failing validation.
+			ms = 1
+		}
+		return 0, ms
+	}
+	if o.TTL > 0 {
+		return o.TTL, 0
+	}
+	return 0, 0
+}
+
+func timeFromMS(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
