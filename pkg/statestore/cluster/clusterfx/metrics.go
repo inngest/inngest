@@ -219,11 +219,13 @@ func (s *Store) flushKVMetrics(ctx context.Context, open bool) {
 		overlayBytes     int64
 		applyLagLSN      int64
 		persistLatencyMS int64
+		persistLatencyUS int64
 	)
 	if open {
 		overlayBytes = kv.OverlayBytes
 		applyLagLSN = int64(kv.MaxApplyLagLSN)
 		persistLatencyMS = time.Duration(kv.LastPersistLatencyNS).Milliseconds()
+		persistLatencyUS = time.Duration(kv.LastPersistLatencyNS).Microseconds()
 	}
 
 	metrics.RecordCounterMetric(ctx, pressureWakesDelta, metrics.CounterOpt{
@@ -247,6 +249,12 @@ func (s *Store) flushKVMetrics(ctx context.Context, open bool) {
 		MetricName:  "statestore_kv_persist_latency_ms",
 		Description: "Duration in milliseconds of the most recent KV commit checkpoint persist",
 		Unit:        "ms",
+	})
+	metrics.RecordGaugeMetric(ctx, persistLatencyUS, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_kv_persist_latency_us",
+		Description: "Duration in microseconds of the most recent KV commit checkpoint persist",
+		Unit:        "us",
 	})
 	metrics.RecordCounterMetric(ctx, persistErrorsDelta, metrics.CounterOpt{
 		PkgName:     metricsPkgName,

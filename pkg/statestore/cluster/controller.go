@@ -20,26 +20,31 @@ type PrimaryShrinkFunc func(ctx context.Context, primaryNodeID string, shardID u
 // ControllerConfig configures thresholds and timings for Controller.
 // Any zero-valued field defaults to the package production baseline.
 type ControllerConfig struct {
-	Clock                         sys.Clock
-	LeaseTTL                      time.Duration
-	MaxDrift                      time.Duration
-	StepInterval                  time.Duration
-	NodeDeadAfter                 time.Duration
-	ReplaceAfter                  time.Duration
-	SlowPrimaryThresholdUS        uint64
-	SlowPrimaryDuration           time.Duration
-	SlowPrimaryHealthyFollowerUS  uint64
-	SlowFollowerThresholdUS       uint64
-	SlowFollowerDuration          time.Duration
-	AntiFlapCooldown              time.Duration
-	AntiFlapHealthyLatencyUS      uint64
-	AntiFlapWindow                time.Duration
-	AntiFlapMaxShrinks            int
-	RF1CircuitBreakerRatio        float64
-	CorrelatedAZBrownoutThreshold int
-	TransferPrimaryFunc           TransferPrimaryFunc
-	PrimaryShrinkFunc             PrimaryShrinkFunc
-	AllowUnfencedTransferForTest  bool
+	Clock                          sys.Clock
+	LeaseTTL                       time.Duration
+	MaxDrift                       time.Duration
+	StepInterval                   time.Duration
+	NodeDeadAfter                  time.Duration
+	ReplaceAfter                   time.Duration
+	SlowPrimaryThresholdUS         uint64
+	SlowPrimaryDuration            time.Duration
+	SlowPrimaryHealthyFollowerUS   uint64
+	SlowFollowerThresholdUS        uint64
+	SlowFollowerDuration           time.Duration
+	KVSlowPrimaryThresholdUS       uint64
+	KVSlowPrimaryHealthyFollowerUS uint64
+	KVSlowFollowerThresholdUS      uint64
+	KVSlowFollowerDuration         time.Duration
+	AntiFlapCooldown               time.Duration
+	AntiFlapHealthyLatencyUS       uint64
+	KVAntiFlapHealthyLatencyUS     uint64
+	AntiFlapWindow                 time.Duration
+	AntiFlapMaxShrinks             int
+	RF1CircuitBreakerRatio         float64
+	CorrelatedAZBrownoutThreshold  int
+	TransferPrimaryFunc            TransferPrimaryFunc
+	PrimaryShrinkFunc              PrimaryShrinkFunc
+	AllowUnfencedTransferForTest   bool
 }
 
 func (cfg ControllerConfig) withDefaults() ControllerConfig {
@@ -76,11 +81,26 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 	if cfg.SlowFollowerDuration <= 0 {
 		cfg.SlowFollowerDuration = 3 * time.Second
 	}
+	if cfg.KVSlowPrimaryThresholdUS == 0 {
+		cfg.KVSlowPrimaryThresholdUS = DefaultKVSlowFollowerThresholdUS
+	}
+	if cfg.KVSlowPrimaryHealthyFollowerUS == 0 {
+		cfg.KVSlowPrimaryHealthyFollowerUS = DefaultKVSlowFollowerThresholdUS / 2
+	}
+	if cfg.KVSlowFollowerThresholdUS == 0 {
+		cfg.KVSlowFollowerThresholdUS = DefaultKVSlowFollowerThresholdUS
+	}
+	if cfg.KVSlowFollowerDuration <= 0 {
+		cfg.KVSlowFollowerDuration = DefaultKVSlowFollowerDuration
+	}
 	if cfg.AntiFlapCooldown <= 0 {
 		cfg.AntiFlapCooldown = 30 * time.Second
 	}
 	if cfg.AntiFlapHealthyLatencyUS == 0 {
 		cfg.AntiFlapHealthyLatencyUS = 3000
+	}
+	if cfg.KVAntiFlapHealthyLatencyUS == 0 {
+		cfg.KVAntiFlapHealthyLatencyUS = DefaultKVSlowFollowerThresholdUS / 2
 	}
 	if cfg.AntiFlapWindow <= 0 {
 		cfg.AntiFlapWindow = 10 * time.Minute
@@ -327,13 +347,15 @@ func (c *Controller) Step(ctx context.Context) error {
 			primaryBootID = primaryRep.Report.BootID
 		}
 		curLSN := max(primarySR.AppliedLSN, primarySR.DurableLSN, primarySR.CommittedLSN)
+		slowThresholdUS := c.slowFollowerThresholdUS(shard.Kind)
+		slowDuration := c.slowFollowerDuration(shard.Kind)
 		for _, followerID := range slices.Clone(shard.InSync) {
 			if followerID == shard.Primary {
 				continue
 			}
 			key := shardNodeKey{shardID: shard.ShardID, nodeID: followerID}
 			ackUS := primarySR.FollowerAckP99US[followerID]
-			if ackUS > c.cfg.SlowFollowerThresholdUS {
+			if ackUS > slowThresholdUS {
 				c.mu.Lock()
 				entry, exists := c.slowFollowerSince[key]
 				if !exists || entry.term != shard.Term {
@@ -346,7 +368,7 @@ func (c *Controller) Step(ctx context.Context) error {
 				}
 				c.mu.Unlock()
 
-				if nowMono-entry.since >= c.cfg.SlowFollowerDuration {
+				if nowMono-entry.since >= slowDuration {
 					// If the shard's WAL did not advance at all during
 					// SlowFollowerDuration, the shard is idle and the reported
 					// latency is stale rather than sustained slowness.
@@ -363,7 +385,7 @@ func (c *Controller) Step(ctx context.Context) error {
 							shrinkErr = c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, shard.ShardID, followerID, shard.Term, shard.Epoch)
 							if shrinkErr == nil && c.RecordSlowShrink(followerID, shard.ShardID, nowMono) {
 								if curTbl := c.coord.Table(); curTbl != nil {
-									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded {
+									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegraded(curTbl, followerID) {
 										_, _ = c.coord.Propose(ctx, Command{
 											Type:     CmdSetNodeDegraded,
 											NodeID:   followerID,
@@ -411,7 +433,8 @@ func (c *Controller) Step(ctx context.Context) error {
 			continue
 		}
 		primarySR, ok := reports[shard.Primary].Report.Shards[shardID]
-		if !ok || (primarySR.LocalApplyP99US <= c.cfg.SlowPrimaryThresholdUS && primarySR.DiskReadP99US <= c.cfg.SlowPrimaryThresholdUS) {
+		slowPrimaryThresholdUS := c.slowPrimaryThresholdUS(shard.Kind)
+		if !ok || (primarySR.LocalApplyP99US <= slowPrimaryThresholdUS && primarySR.DiskReadP99US <= slowPrimaryThresholdUS) {
 			c.mu.Lock()
 			delete(c.slowPrimarySince, shardID)
 			c.mu.Unlock()
@@ -898,15 +921,124 @@ func BetterElectCandidate(a, b ElectCandidate) bool {
 	return a.NodeID < b.NodeID
 }
 
+func (c *Controller) slowFollowerThresholdUS(kind ShardKind) uint64 {
+	if kind == ShardKindKV {
+		return c.cfg.KVSlowFollowerThresholdUS
+	}
+	return c.cfg.SlowFollowerThresholdUS
+}
+
+func (c *Controller) slowFollowerDuration(kind ShardKind) time.Duration {
+	if kind == ShardKindKV {
+		return c.cfg.KVSlowFollowerDuration
+	}
+	return c.cfg.SlowFollowerDuration
+}
+
+func (c *Controller) slowPrimaryThresholdUS(kind ShardKind) uint64 {
+	if kind == ShardKindKV {
+		return c.cfg.KVSlowPrimaryThresholdUS
+	}
+	return c.cfg.SlowPrimaryThresholdUS
+}
+
+func (c *Controller) slowPrimaryHealthyFollowerUS(kind ShardKind) uint64 {
+	if kind == ShardKindKV {
+		return c.cfg.KVSlowPrimaryHealthyFollowerUS
+	}
+	return c.cfg.SlowPrimaryHealthyFollowerUS
+}
+
+func (c *Controller) antiFlapHealthyLatencyUS(kind ShardKind) uint64 {
+	if kind == ShardKindKV {
+		return c.cfg.KVAntiFlapHealthyLatencyUS
+	}
+	return c.cfg.AntiFlapHealthyLatencyUS
+}
+
+// canMarkNodeDegraded reports whether marking nodeID degraded leaves a strict
+// majority of active (non-removed, non-draining) nodes healthy and non-degraded.
+// This prevents a cluster-wide latency event from cascade-quarantining every
+// node and permanently wedging ISR expansion.
+func (c *Controller) canMarkNodeDegraded(t *Table, nodeID string) bool {
+	if t == nil {
+		return false
+	}
+	target, ok := t.Nodes[nodeID]
+	if !ok || target.Removed || target.Drain || target.Degraded {
+		return false
+	}
+	totalActive := 0
+	healthyCount := 0
+	for _, n := range t.Nodes {
+		if n.Removed || n.Drain {
+			continue
+		}
+		totalActive++
+		if !n.Degraded {
+			healthyCount++
+		}
+	}
+	if totalActive <= 1 {
+		return false
+	}
+	minHealthy := totalActive/2 + 1
+	return healthyCount-1 >= minHealthy
+}
+
+// isClusterWideLatencySpike reports whether multiple distinct live follower
+// nodes are simultaneously reporting ack latency above the shard kind's
+// threshold. When multiple peers spike together, the cluster is experiencing
+// shared workload pressure rather than a single failing node, so latency-based
+// shrinks would trigger a cluster-wide cascade without helping.
+func (c *Controller) isClusterWideLatencySpike(t *Table, kind ShardKind, nowMono time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	reports := c.coord.LatestReports()
+	spikingNodes := make(map[string]struct{})
+	for _, s := range t.Shards {
+		if s.Kind != kind || s.Primary == "" {
+			continue
+		}
+		rep, ok := reports[s.Primary]
+		if !ok || nowMono-rep.ReceivedMono > c.cfg.NodeDeadAfter {
+			continue
+		}
+		sr, ok := rep.Report.Shards[s.ShardID]
+		if !ok {
+			continue
+		}
+		threshold := c.slowFollowerThresholdUS(s.Kind)
+		for fID, ackUS := range sr.FollowerAckP99US {
+			if ackUS <= threshold || fID == s.Primary || !slices.Contains(s.InSync, fID) {
+				continue
+			}
+			if !c.isNodeLive(t, reports, fID, nowMono) {
+				continue
+			}
+			spikingNodes[fID] = struct{}{}
+			if len(spikingNodes) >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AllowLatencyShrink reports whether a latency-triggered ShrinkInSync of
-// followerID on shardID is permitted under the RF=1 circuit breaker and
-// correlated cross-AZ brownout guard.
+// followerID on shardID is permitted under the cluster-wide load guard, RF=1
+// circuit breaker, and correlated cross-AZ brownout guard.
 func (c *Controller) AllowLatencyShrink(t *Table, shardID uint32, followerID string, nowMono time.Duration) bool {
 	if t == nil {
 		return false
 	}
 	shard, ok := t.Shards[shardID]
 	if !ok || len(shard.InSync) <= 1 || followerID == shard.Primary || !slices.Contains(shard.InSync, followerID) {
+		return false
+	}
+
+	if c.isClusterWideLatencySpike(t, shard.Kind, nowMono) {
 		return false
 	}
 
@@ -924,6 +1056,13 @@ func (c *Controller) AllowLatencyShrink(t *Table, shardID uint32, followerID str
 		} else if shard.Kind == ShardKindIdem && len(t.IdemShardIDs) > 0 {
 			total = len(t.IdemShardIDs)
 			for _, id := range t.IdemShardIDs {
+				if len(t.Shards[id].InSync) == 1 {
+					rf1Count++
+				}
+			}
+		} else if shard.Kind == ShardKindKV && len(t.KVShardIDs) > 0 {
+			total = len(t.KVShardIDs)
+			for _, id := range t.KVShardIDs {
 				if len(t.Shards[id].InSync) == 1 {
 					rf1Count++
 				}
@@ -984,8 +1123,9 @@ func (c *Controller) isCorrelatedAZBrownout(t *Table, targetShard ShardRow, foll
 		if !ok {
 			continue
 		}
+		threshold := c.slowFollowerThresholdUS(s.Kind)
 		for fID, ackUS := range sr.FollowerAckP99US {
-			if ackUS <= c.cfg.SlowFollowerThresholdUS {
+			if ackUS <= threshold {
 				continue
 			}
 			if !slices.Contains(s.InSync, fID) {
@@ -1012,7 +1152,8 @@ func (c *Controller) isCorrelatedAZBrownout(t *Table, targetShard ShardRow, foll
 		// local disk or apply slowdown for an inter-AZ network brownout.
 		if fRep, ok := reports[followerID]; ok && c.isNodeLive(t, reports, followerID, nowMono) {
 			for sid := range spikingShards {
-				if fSR, hasSR := fRep.Report.Shards[sid]; hasSR && (fSR.LocalApplyP99US > c.cfg.SlowFollowerThresholdUS || fSR.DiskReadP99US > c.cfg.SlowFollowerThresholdUS) {
+				spThreshold := c.slowFollowerThresholdUS(t.Shards[sid].Kind)
+				if fSR, hasSR := fRep.Report.Shards[sid]; hasSR && (fSR.LocalApplyP99US > spThreshold || fSR.DiskReadP99US > spThreshold) {
 					return false
 				}
 			}
@@ -1119,12 +1260,14 @@ func (c *Controller) ProposeLatencyShrink(
 	}
 
 	if c.RecordSlowShrink(followerID, shardID, nowMono) {
-		if node, exists := c.coord.Table().Nodes[followerID]; exists && !node.Degraded {
-			_, _ = c.coord.Propose(ctx, Command{
-				Type:     CmdSetNodeDegraded,
-				NodeID:   followerID,
-				Degraded: new(true),
-			})
+		if curTbl := c.coord.Table(); curTbl != nil {
+			if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegraded(curTbl, followerID) {
+				_, _ = c.coord.Propose(ctx, Command{
+					Type:     CmdSetNodeDegraded,
+					NodeID:   followerID,
+					Degraded: new(true),
+				})
+			}
 		}
 	}
 	return nil
@@ -1249,7 +1392,11 @@ func (c *Controller) CanExpandInSync(nodeID string, shardID uint32, nowMono time
 	if hasShrink {
 		if rep, ok := reports[nodeID]; ok {
 			if sr, hasSR := rep.Report.Shards[shardID]; hasSR {
-				if sr.LocalApplyP99US >= c.cfg.AntiFlapHealthyLatencyUS {
+				healthyLimit := c.cfg.AntiFlapHealthyLatencyUS
+				if shard, hasShard := t.Shards[shardID]; hasShard {
+					healthyLimit = c.antiFlapHealthyLatencyUS(shard.Kind)
+				}
+				if sr.LocalApplyP99US >= healthyLimit {
 					return false
 				}
 			}
@@ -1370,7 +1517,8 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
 			continue
 		}
-		if sr.LocalApplyP99US >= c.cfg.SlowPrimaryHealthyFollowerUS || sr.DiskReadP99US >= c.cfg.SlowPrimaryHealthyFollowerUS {
+		healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
+		if sr.LocalApplyP99US >= healthyLimit || sr.DiskReadP99US >= healthyLimit {
 			continue
 		}
 		if bestNode == "" || sr.LocalApplyP99US < bestLatency || (sr.LocalApplyP99US == bestLatency && n < bestNode) {

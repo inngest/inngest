@@ -60,6 +60,7 @@ type ReplicatorConfig struct {
 	MaxBatchRecords         int
 	MaxInFlightBatches      int
 	AckTimeout              time.Duration
+	BulkAckTimeout          time.Duration
 	SlowFollowerThresholdUS uint64
 	SlowFollowerDuration    time.Duration
 	CatchupReadyLag         uint64
@@ -100,6 +101,9 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 	}
 	if c.AckTimeout <= 0 {
 		c.AckTimeout = defaultAckTimeout
+	}
+	if c.BulkAckTimeout <= 0 {
+		c.BulkAckTimeout = max(c.AckTimeout*10, 2*time.Second)
 	}
 	if c.SlowFollowerThresholdUS == 0 {
 		c.SlowFollowerThresholdUS = defaultSlowFollowerThreshold
@@ -1998,7 +2002,11 @@ func (r *Replicator) spawnDataBatchRPC(
 	p.inFlightWG.Add(1)
 	go func() {
 		defer p.inFlightWG.Done()
-		callCtx, cancel := withClockTimeout(genCtx, r.cfg.Clock, r.cfg.AckTimeout)
+		timeout := r.cfg.AckTimeout
+		if b.isBulk {
+			timeout = r.cfg.BulkAckTimeout
+		}
+		callCtx, cancel := withClockTimeout(genCtx, r.cfg.Clock, timeout)
 		var (
 			respID      uint8
 			respPayload []byte

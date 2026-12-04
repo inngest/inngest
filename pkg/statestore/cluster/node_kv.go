@@ -48,6 +48,17 @@ const (
 	// DefaultKVSweepBatchLimit is the default maximum number of meta records
 	// scanned per KV shard during one sweep pass.
 	DefaultKVSweepBatchLimit = 256
+	// DefaultKVAckTimeout is the default replication ack timeout for KV shards,
+	// sized to tolerate WAL group-commit queueing behind concurrent multi-MiB
+	// KV writes while still detecting frozen or dead peers within seconds.
+	DefaultKVAckTimeout = 2 * time.Second
+	// DefaultKVSlowFollowerThresholdUS is the default slow-follower P99 ack
+	// latency threshold (500 ms) for KV shards sharing a node WAL with up to
+	// 8 MiB values.
+	DefaultKVSlowFollowerThresholdUS uint64 = 500_000
+	// DefaultKVSlowFollowerDuration is the default sustained duration before a
+	// KV follower exceeding DefaultKVSlowFollowerThresholdUS is treated as slow.
+	DefaultKVSlowFollowerDuration = 10 * time.Second
 	// defaultKVMaxConcurrentBulkReadsPerShard caps concurrent bulk read handlers
 	// per mounted KV shard so one stalled shard cannot starve healthy shards on
 	// the same node.
@@ -353,6 +364,15 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	ms.store = kvShard
 	ms.snap = kvShard
 	repCfg.Store = kvShard
+	if repCfg.AckTimeout <= 0 {
+		repCfg.AckTimeout = DefaultKVAckTimeout
+	}
+	if repCfg.SlowFollowerThresholdUS == 0 {
+		repCfg.SlowFollowerThresholdUS = DefaultKVSlowFollowerThresholdUS
+	}
+	if repCfg.SlowFollowerDuration <= 0 {
+		repCfg.SlowFollowerDuration = DefaultKVSlowFollowerDuration
+	}
 	return nil
 }
 

@@ -1103,3 +1103,269 @@ func TestTableGatedLeaseRenewalAndReportMonotonicity(t *testing.T) {
 	require.False(t, hasS1, "deposed shard s1 must immediately stop receiving lease renewals")
 	require.Equal(t, uint64(1), afterElect.GrantedShards[s2], "other healthy shard s2 on n1 must continue receiving lease renewals")
 }
+
+func TestKVClusterMixedLatencyDoesNotSelfQuarantine(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "n1:9001", AZ: "us-east-2c", BootID: "b1", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+		{ID: "n2", Addr: "n2:9001", AZ: "us-east-2c", BootID: "b2", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+		{ID: "n3", Addr: "n3:9001", AZ: "us-east-2c", BootID: "b3", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		Nodes:       nodes,
+		RF:          3,
+		NumKVShards: 18,
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+	// Confirm term barriers on all 18 KV shards.
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, ok := coord.Table().Shard(sid)
+		require.True(t, ok)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	// Simulate 60s of mixed 512B..8MiB KV traffic where every follower reports
+	// 145 ms P99 small-frame ack latency (above the 8ms run-shard SLA, below the
+	// 500ms KV threshold) and advancing LSNs.
+	for tick := uint64(1); tick <= 60; tick++ {
+		clk.Advance(time.Second)
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for _, sid := range tbl.KVShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer != n.ID {
+							acks[peer] = 145_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				} else {
+					shards[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Term:            sh.Term,
+						Role:            "follower",
+						DurableLSN:      tick * 100,
+						CommittedLSN:    tick * 100,
+						AppliedLSN:      tick * 100,
+						LocalApplyP99US: 25_000,
+					}
+				}
+			}
+			_, err = coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, err)
+		}
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	tbl := coord.Table()
+	for _, n := range nodes {
+		nr, ok := tbl.Node(n.ID)
+		require.True(t, ok)
+		require.False(t, nr.Degraded, "healthy KV node %s must not be marked Degraded under 145ms mixed workload", n.ID)
+	}
+	for _, sid := range tbl.KVShardIDs {
+		sh := tbl.Shards[sid]
+		require.Len(t, sh.InSync, 3, "KV shard %d must remain 3/3 InSync", sid)
+	}
+}
+
+func TestClusterWideLatencySpikeBlocksShrinkAndDegradeCascade(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "n1:9001", AZ: "us-east-2c", BootID: "b1", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+		{ID: "n2", Addr: "n2:9001", AZ: "us-east-2c", BootID: "b2", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+		{ID: "n3", Addr: "n3:9001", AZ: "us-east-2c", BootID: "b3", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		Nodes:       nodes,
+		RF:          3,
+		NumKVShards: 6,
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapMaxShrinks:     3,
+	})
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, ok := coord.Table().Shard(sid)
+		require.True(t, ok)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	// 1. Cluster-wide spike (> 500ms on ALL 3 nodes simultaneously) must NOT
+	// shrink any follower or mark any node Degraded.
+	for tick := uint64(1); tick <= 20; tick++ {
+		clk.Advance(time.Second)
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for _, sid := range tbl.KVShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer != n.ID {
+							acks[peer] = 800_000 // 800ms > 500ms KV threshold on all peers
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				}
+			}
+			_, err = coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
+			require.NoError(t, err)
+		}
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	for _, sid := range coord.Table().KVShardIDs {
+		require.Len(t, coord.Table().Shards[sid].InSync, 3, "cluster-wide latency spike must not shrink shard %d", sid)
+	}
+	for _, n := range nodes {
+		nr, _ := coord.Table().Node(n.ID)
+		require.False(t, nr.Degraded, "cluster-wide latency spike must not degrade %s", n.ID)
+	}
+
+	// 2. A single genuine outlier node (n3 > 500ms for > 10s while n1 and n2
+	// stay fast) MUST still shrink and can be quarantined, while a 2nd node on a
+	// 3-node cluster must NEVER be auto-degraded (majority stays healthy).
+	for tick := uint64(21); tick <= 35; tick++ {
+		clk.Advance(time.Second)
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for _, sid := range tbl.KVShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == "n3" {
+							acks[peer] = 800_000 // single outlier slow disk
+						} else {
+							acks[peer] = 5_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				}
+			}
+			_, err = coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
+			require.NoError(t, err)
+		}
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	n3Row, _ := coord.Table().Node("n3")
+	require.True(t, n3Row.Degraded, "single outlier slow node n3 should be quarantined")
+
+	// Even if n2 subsequently gets 3 slow shrinks, majority-degrade guard must
+	// refuse to mark a 2nd node Degraded on a 3-node cluster.
+	for tick := uint64(36); tick <= 50; tick++ {
+		clk.Advance(time.Second)
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for _, sid := range tbl.KVShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == "n2" {
+							acks[peer] = 800_000
+						} else {
+							acks[peer] = 5_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				}
+			}
+			_, err = coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
+			require.NoError(t, err)
+		}
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	n1Row, _ := coord.Table().Node("n1")
+	n2Row, _ := coord.Table().Node("n2")
+	require.False(t, n1Row.Degraded, "majority healthy nodes must be preserved")
+	require.False(t, n2Row.Degraded, "2nd node on 3-node cluster must not be auto-degraded")
+}
