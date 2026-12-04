@@ -408,7 +408,6 @@ func listMonotonicSeqOnClear(t *testing.T, s kv.ListStore) {
 		require.Greater(t, items[0].Seq, prev)
 		prev = st.LastSeq
 		require.NoError(t, s.Clear(ctx, k))
-		time.Sleep(time.Millisecond)
 	}
 }
 

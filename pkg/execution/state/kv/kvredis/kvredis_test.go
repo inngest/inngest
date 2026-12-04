@@ -82,7 +82,6 @@ func TestStoreRoundTrip(t *testing.T) {
 	require.NoError(t, s.Delete(ctx, key))
 
 	// recreating after delete gets a strictly higher version than before.
-	time.Sleep(time.Millisecond)
 	out3, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`3`)})
 	require.NoError(t, err)
 	require.Greater(t, out3.Version, out2.Version)
@@ -361,4 +360,124 @@ func TestStoreInstrumented(t *testing.T) {
 		{Tenant: key.Tenant, Namespace: "a/b", Op: kv.OpGet, Result: kv.ResultError},
 	}
 	require.Equal(t, want, hook.ops)
+}
+
+func TestStoreMonotonicVersionFrozenAndBackwardClock(t *testing.T) {
+	for _, prefix := range []string{"{kv}:", "kv:", ""} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			ctx := context.Background()
+			s, r := newStore(t, prefix)
+			base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			r.SetTime(base)
+			key := testKey()
+
+			// Set -> Delete -> Set under a frozen clock must never reuse a version.
+			e1, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"first"`)})
+			require.NoError(t, err)
+			require.Equal(t, prefix+seqKeySuffix, s.seqKey())
+			require.True(t, r.Exists(s.seqKey()))
+			require.Zero(t, r.TTL(s.seqKey()))
+
+			require.NoError(t, s.Delete(ctx, key))
+			require.True(t, r.Exists(s.seqKey()))
+			require.Zero(t, r.TTL(s.seqKey()))
+
+			e2, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"second"`)})
+			require.NoError(t, err)
+			require.Greater(t, e2.Version, e1.Version)
+
+			// A stale CAS using the pre-delete version must conflict rather than overwrite.
+			_, err = s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"stale"`)}, kv.WithExpected(e1.Version))
+			require.ErrorIs(t, err, kv.ErrConflict)
+			got, err := s.Get(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, json.RawMessage(`"second"`), got.Value)
+			require.Equal(t, e2.Version, got.Version)
+
+			// Stepping the Redis clock backwards before Delete -> Set still produces a higher version.
+			r.SetTime(base.Add(-time.Hour))
+			require.NoError(t, s.Delete(ctx, key))
+			e3, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"third"`)})
+			require.NoError(t, err)
+			require.Greater(t, e3.Version, e2.Version)
+			_, err = s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"stale"`)}, kv.WithExpected(e2.Version))
+			require.ErrorIs(t, err, kv.ErrConflict)
+
+			// Rapid burst pushes cur well above nowUs; deleting and recreating with a
+			// frozen or backward clock must still advance strictly past the burst.
+			r.SetTime(base)
+			burst := e3
+			for range 50 {
+				burst, err = s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"burst"`)}, kv.WithExpected(burst.Version))
+				require.NoError(t, err)
+			}
+			require.NoError(t, s.Delete(ctx, key))
+			afterBurst, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"after-burst"`)})
+			require.NoError(t, err)
+			require.Greater(t, afterBurst.Version, burst.Version)
+			_, err = s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"stale"`)}, kv.WithExpected(burst.Version))
+			require.ErrorIs(t, err, kv.ErrConflict)
+
+			// Recreating after TTL expiry must not reuse versions and must leave the
+			// store counter key persistent without an expiry.
+			expiring, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"ttl"`)}, kv.WithTTL(time.Second))
+			require.NoError(t, err)
+			require.Greater(t, expiring.Version, afterBurst.Version)
+			r.FastForward(2 * time.Second)
+			_, err = s.Get(ctx, key)
+			require.ErrorIs(t, err, kv.ErrNotFound)
+			require.True(t, r.Exists(s.seqKey()))
+			require.Zero(t, r.TTL(s.seqKey()))
+
+			r.SetTime(base.Add(-2 * time.Hour))
+			afterExpire, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"reborn"`)})
+			require.NoError(t, err)
+			require.Greater(t, afterExpire.Version, expiring.Version)
+			_, err = s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"stale"`)}, kv.WithExpected(expiring.Version))
+			require.ErrorIs(t, err, kv.ErrConflict)
+		})
+	}
+}
+
+func TestHasHashTagAndScriptKeys(t *testing.T) {
+	require.True(t, hasHashTag("{kv}:"))
+	require.True(t, hasHashTag("a{kv}b:"))
+	require.True(t, hasHashTag("{kv}{other}:"))
+	require.False(t, hasHashTag(""))
+	require.False(t, hasHashTag("kv:"))
+	require.False(t, hasHashTag("{}:"))
+	require.False(t, hasHashTag("{kv"))
+
+	tagged := New(nil, "{kv}:")
+	keys, arg := tagged.scriptKeys("{kv}:k")
+	require.Equal(t, []string{"{kv}:k", "{kv}:#seq"}, keys)
+	require.Empty(t, arg)
+
+	untagged := New(nil, "kv:")
+	keys, arg = untagged.scriptKeys("kv:k")
+	require.Equal(t, []string{"kv:k"}, keys)
+	require.Equal(t, "kv:#seq", arg)
+}
+
+func TestStoreMonotonicVersionUpgradeFromExistingKey(t *testing.T) {
+	ctx := context.Background()
+	s, r := newStore(t, "{kv}:")
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r.SetTime(base)
+	key := testKey()
+
+	// Simulate a key written before the store-wide counter key existed, whose
+	// version was already pushed above nowUs by a burst.
+	preExisting := base.UnixMicro() + 500
+	r.HSet(s.redisKey(key), fieldVersion, strconv.FormatInt(preExisting, 10), fieldData, `"legacy"`)
+	require.False(t, r.Exists(s.seqKey()))
+
+	updated, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"next"`)}, kv.WithExpected(preExisting))
+	require.NoError(t, err)
+	require.Greater(t, updated.Version, preExisting)
+
+	require.NoError(t, s.Delete(ctx, key))
+	recreated, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"recreated"`)})
+	require.NoError(t, err)
+	require.Greater(t, recreated.Version, updated.Version)
 }

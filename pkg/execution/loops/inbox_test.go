@@ -48,10 +48,23 @@ func testEvent(n int) InboxEvent {
 	}
 }
 
-// onlyKey returns the one redis key in r.  each test writes one inbox.
+// dataKeys returns all redis keys in r excluding the persistent kvredis
+// monotonic counter key.
+func dataKeys(r *miniredis.Miniredis) []string {
+	var out []string
+	for _, k := range r.Keys() {
+		if strings.HasSuffix(k, "#seq") {
+			continue
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+// onlyKey returns the one redis data key in r.  each test writes one inbox.
 func onlyKey(t *testing.T, r *miniredis.Miniredis) string {
 	t.Helper()
-	keys := r.Keys()
+	keys := dataKeys(r)
 	require.Len(t, keys, 1)
 	return keys[0]
 }
@@ -195,9 +208,9 @@ func TestInboxDelete(t *testing.T) {
 	require.NoError(t, s.Delete(ctx, in))
 
 	require.NoError(t, s.Push(ctx, in, testEvent(1)))
-	require.Len(t, r.Keys(), 1)
+	require.Len(t, dataKeys(r), 1)
 	require.NoError(t, s.Delete(ctx, in))
-	require.Empty(t, r.Keys())
+	require.Empty(t, dataKeys(r))
 	require.Empty(t, inboxIDs(t, s, in))
 
 	// a push after a delete starts a new inbox.
@@ -379,7 +392,7 @@ func TestSubscriptions(t *testing.T) {
 	names, err = s.Subscriptions(ctx, tenant, loopID)
 	require.NoError(t, err)
 	require.Empty(t, names)
-	require.Empty(t, r.Keys())
+	require.Empty(t, dataKeys(r))
 }
 
 func TestSubscriptionsTTL(t *testing.T) {
@@ -606,5 +619,5 @@ func TestInboxSnapshot(t *testing.T) {
 	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
 	_, err = s.LoadSnapshot(ctx, tenant, runID)
 	require.ErrorIs(t, err, ErrSnapshotNotFound)
-	require.Empty(t, r.Keys())
+	require.Empty(t, dataKeys(r))
 }

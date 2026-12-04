@@ -87,7 +87,6 @@ func storeMonotonicVersion(t *testing.T, s kv.Store) {
 			prev = e.Version
 		}
 		require.NoError(t, s.Delete(ctx, k, kv.WithExpected(prev)))
-		time.Sleep(time.Millisecond)
 	}
 }
 
