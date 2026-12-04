@@ -24,3 +24,20 @@ func TestCommandConnectGRPCIPFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestCommandStatestoreFlags(t *testing.T) {
+	flags := map[string]cli.Flag{}
+	for _, flag := range Command().Flags {
+		for _, name := range flag.Names() {
+			flags[name] = flag
+		}
+	}
+
+	flag, ok := flags["statestore"]
+	require.True(t, ok)
+	require.Equal(t, false, flag.Get())
+
+	dirFlag, ok := flags["statestore-dir"]
+	require.True(t, ok)
+	require.Equal(t, "", dirFlag.Get())
+}

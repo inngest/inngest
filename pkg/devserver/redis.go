@@ -232,7 +232,13 @@ type redisState struct {
 	RunService sv2.RunService
 }
 
-func newRedisState(ctx context.Context, clients *redisClients) (redisState, error) {
+func newRedisState(
+	ctx context.Context,
+	opts StartOpts,
+	log logger.Logger,
+	clients *redisClients,
+	lifecycle fx.Lifecycle,
+) (redisState, error) {
 	unsharded := redis_state.NewUnshardedClient(clients.unsharded, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
 	sharded := redis_state.NewShardedClient(redis_state.ShardedClientOpts{
 		UnshardedClient:        unsharded,
@@ -249,12 +255,22 @@ func newRedisState(ctx context.Context, clients *redisClients) (redisState, erro
 		return redisState{}, err
 	}
 
+	var runService sv2.RunService
+	if opts.UseStatestore {
+		runService, err = newEmbeddedStatestoreRunService(opts, pauseMgr, log, lifecycle)
+		if err != nil {
+			return redisState{}, err
+		}
+	} else {
+		runService = redis_state.MustRunServiceV2(sm)
+	}
+
 	return redisState{
 		Unsharded:  unsharded,
 		Sharded:    sharded,
 		Pauses:     pauseMgr,
 		State:      sm,
-		RunService: redis_state.MustRunServiceV2(sm),
+		RunService: runService,
 	}, nil
 }
 

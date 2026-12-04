@@ -124,6 +124,18 @@ func Command() *cli.Command {
 				Usage:    "Serve the GQL API and REST trace/run endpoints from DuckDB (requires --duckdb)",
 				Value:    false,
 			},
+			&cli.BoolFlag{
+				Category: "Advanced",
+				Name:     "statestore",
+				Usage:    "Use the embedded statestore engine for function run state",
+				Value:    false,
+			},
+			&cli.StringFlag{
+				Category: "Advanced",
+				Name:     "statestore-dir",
+				Usage:    "Directory for embedded statestore WAL and cold storage (in-memory when empty)",
+				Hidden:   true,
+			},
 			&cli.StringFlag{
 				Category: "Persistence",
 				Name:     "postgres-uri",

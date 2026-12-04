@@ -125,6 +125,15 @@ type StartOpts struct {
 	// default, independent of EnableDuckDB's own default.
 	EnableDuckDBReads bool `json:"enable_duckdb_reads"`
 
+	// UseStatestore opts into the embedded single-node statestore engine as
+	// the RunService backend instead of Redis. Off by default.
+	UseStatestore bool `json:"use_statestore"`
+
+	// StatestoreDir optionally configures the on-disk directory for the
+	// embedded statestore WAL and cold storage when UseStatestore is true.
+	// When empty, the embedded statestore runs purely in memory.
+	StatestoreDir string `json:"statestore_dir"`
+
 	// Debug API
 	DebugAPIPort int `json:"debugAPIPort"`
 }
