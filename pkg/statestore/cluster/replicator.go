@@ -15,8 +15,12 @@ import (
 )
 
 const (
-	defaultMaxBatchRecords        = 1024
-	defaultMaxInFlightBatches     = 4
+	defaultMaxBatchRecords = 1024
+	// defaultMaxInFlightBatches defaults to 1 so writes arriving while a batch
+	// is syncing on the follower coalesce in Tail into one larger next batch
+	// instead of splitting into multiple serial follower Fdatasyncs. Callers
+	// on high-RTT links can raise MaxInFlightBatches explicitly.
+	defaultMaxInFlightBatches     = 1
 	defaultAckTimeout             = 100 * time.Millisecond
 	defaultSlowFollowerThreshold  = uint64(8000) // 8 ms in microseconds
 	defaultSlowFollowerDuration   = 3 * time.Second
