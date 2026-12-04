@@ -3,11 +3,12 @@
 package raftcoord
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
@@ -43,6 +45,33 @@ type Config struct {
 	// added to an existing cluster via AddNonvoter/AddVoter.
 	NoBootstrap bool
 
+	// Join lists seed addresses (static IP:port, DNS A/AAAA host:port, or DNS
+	// SRV names) used for automatic cluster discovery and joining.
+	Join []string
+	// BootstrapExpect is the number of initial voting peers required before
+	// unclustered peers discovered via Join bootstrap a new Raft cluster.
+	// Zero disables automatic seed-based bootstrap (Join-only mode joins an
+	// existing cluster without ever bootstrapping).
+	BootstrapExpect int
+	// Resolve optionally overrides seed resolution during discovery. When nil,
+	// ResolveSeed is called with DNSResolver (or net.DefaultResolver).
+	Resolve func(ctx context.Context, seed string) ([]string, error)
+	// DNSResolver optionally overrides net.DefaultResolver for DNS A/AAAA and
+	// SRV seed resolution.
+	DNSResolver DNSResolver
+	// DiscoveryClient exchanges discovery and join RPCs with seed peers. When
+	// nil and Transport is set, an RPCTransport-backed client is used.
+	DiscoveryClient DiscoveryClient
+	// Transport optionally supplies a cluster.RPCTransport for peer discovery
+	// and join RPCs when DiscoveryClient is nil.
+	Transport cluster.RPCTransport
+	// DiscoveryInterval controls how often unclustered nodes retry seed
+	// discovery. Defaults to 250ms when zero.
+	DiscoveryInterval time.Duration
+	// DiscoveryTimeout bounds each discovery and join RPC round. Defaults to
+	// min(2s, ApplyTimeout) when zero.
+	DiscoveryTimeout time.Duration
+
 	// DataDir holds the BoltDB log/stable store and file snapshots when
 	// InMemory is false.
 	DataDir  string
@@ -54,6 +83,32 @@ type Config struct {
 	LeaseTTL     time.Duration
 	MaxDrift     time.Duration
 	ApplyTimeout time.Duration
+
+	// TLSConfig is a convenience fallback used for both RaftServerTLS and
+	// RaftClientTLS when either side is nil.
+	TLSConfig *tls.Config
+	// RaftServerTLS, when non-nil, wraps accepted Raft TCP connections with
+	// TLS (enforcing TLS 1.3 minimum when MinVersion is zero).
+	RaftServerTLS *tls.Config
+	// RaftClientTLS, when non-nil, dials Raft peers over TLS (enforcing
+	// TLS 1.3 minimum when MinVersion is zero).
+	RaftClientTLS *tls.Config
+	// LoopbackOnly restricts RaftAddr listening and peer dialing to loopback
+	// addresses and rejects non-loopback remote peers.
+	LoopbackOnly bool
+	// RaftHandshakeTimeout bounds server-side TLS handshakes on accepted Raft
+	// connections. Defaults to 5 seconds when zero.
+	RaftHandshakeTimeout time.Duration
+
+	// Logger optionally receives HashiCorp Raft and TLS refusal logs. When
+	// nil, Raft logs are discarded.
+	Logger logger.Logger
+	// LogLevel sets HashiCorp Raft's log level when Logger is non-nil
+	// ("TRACE", "DEBUG", "INFO", "WARN", "ERROR"). Empty defaults to "INFO".
+	LogLevel string
+	// MetricsInterval controls how often coordinator metrics are flushed.
+	// Defaults to 1 second when zero.
+	MetricsInterval time.Duration
 
 	// RaftTransport injects a custom Raft transport (e.g., InmemTransport for
 	// multi-node tests). When nil, a TCP transport is bound to RaftAddr.
@@ -74,29 +129,38 @@ type barrierFlight struct {
 // RaftCoordinator is a HashiCorp Raft backed implementation of
 // cluster.Coordinator.
 type RaftCoordinator struct {
-	cfg          Config
-	clock        sys.Clock
-	applyTimeout time.Duration
-	leases       *cluster.CoordinatorLeaseBook
-	raft         *raft.Raft
-	boltStore    *raftboltdb.BoltStore
-	ownedTrans   raft.Transport
-	progress     *progressTracker
+	cfg             Config
+	clock           sys.Clock
+	applyTimeout    time.Duration
+	raftAddr        string
+	discoveryClient DiscoveryClient
+	leases          *cluster.CoordinatorLeaseBook
+	raft            *raft.Raft
+	boltStore       *raftboltdb.BoltStore
+	ownedTrans      raft.Transport
+	progress        *progressTracker
 
-	isLeader   atomic.Bool
-	leaderTerm atomic.Uint64
-	leaderMu   sync.Mutex
-	observer   *raft.Observer
-	stopCh     chan struct{}
-	doneCh     chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	isLeader        atomic.Bool
+	leaderTerm      atomic.Uint64
+	leaderMu        sync.Mutex
+	leaderSinceMono time.Duration
+	observer        *raft.Observer
+	stopCh          chan struct{}
+	bgWG            sync.WaitGroup
 
 	barrierMu      sync.Mutex
 	barrierRunning *barrierFlight
 	barrierNext    *barrierFlight
 
+	metrics coordMetrics
+
 	mu      sync.Mutex
 	table   *cluster.Table
 	addrs   map[raft.ServerID]string
+	fresh   []string
 	changed chan struct{}
 	closed  bool
 }
@@ -116,16 +180,23 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		applyTimeout = defaultApplyTimeout
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &RaftCoordinator{
 		cfg:          cfg,
 		clock:        clk,
 		applyTimeout: applyTimeout,
 		leases:       cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
+		ctx:          ctx,
+		cancel:       cancel,
 		stopCh:       make(chan struct{}),
-		doneCh:       make(chan struct{}),
 		table:        cluster.NewTable(),
 		addrs:        map[raft.ServerID]string{},
 		changed:      make(chan struct{}),
+	}
+	if cfg.DiscoveryClient != nil {
+		c.discoveryClient = cfg.DiscoveryClient
+	} else if cfg.Transport != nil {
+		c.discoveryClient = NewRPCDiscoveryClient(cfg.Transport)
 	}
 
 	var servers []raft.Server
@@ -151,15 +222,23 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		c.addrs[raft.ServerID(cfg.ID)] = cfg.Addr
 	}
 
+	logOut := io.Discard
+	logLevel := "OFF"
+	if cfg.Logger != nil {
+		logOut = raftLogWriter{logr: cfg.Logger}
+		logLevel = cmp.Or(cfg.LogLevel, "INFO")
+	}
+
 	conf := raft.DefaultConfig()
 	conf.LocalID = raft.ServerID(cfg.ID)
-	conf.LogOutput = io.Discard
-	conf.LogLevel = "OFF"
+	conf.LogOutput = logOut
+	conf.LogLevel = logLevel
 	if cfg.TuneRaft != nil {
 		cfg.TuneRaft(conf)
 	}
 
 	fail := func(err error) (*RaftCoordinator, error) {
+		cancel()
 		if c.boltStore != nil {
 			_ = c.boltStore.Close()
 		}
@@ -192,7 +271,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		}
 		c.boltStore = store
 		logs, stable = store, store
-		snaps, err = raft.NewFileSnapshotStore(cfg.DataDir, 2, io.Discard)
+		snaps, err = raft.NewFileSnapshotStore(cfg.DataDir, 2, logOut)
 		if err != nil {
 			return fail(err)
 		}
@@ -203,15 +282,17 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		if raftAddr == "" {
 			return fail(errors.New("RaftAddr or RaftTransport is required"))
 		}
-		addr, err := net.ResolveTCPAddr("tcp", raftAddr)
-		if err != nil {
-			return fail(err)
-		}
-		trans, err = raft.NewTCPTransport(raftAddr, addr, 3, applyTimeout, io.Discard)
+		var err error
+		trans, err = tcpTransport(raftAddr, applyTimeout, logOut, cfg)
 		if err != nil {
 			return fail(err)
 		}
 		c.ownedTrans = trans
+	}
+	if local := string(trans.LocalAddr()); local != "" {
+		c.raftAddr = local
+	} else {
+		c.raftAddr = raftAddr
 	}
 
 	progress, raftTrans := wrapProgressTransport(trans)
@@ -221,7 +302,8 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	if err != nil {
 		return fail(err)
 	}
-	if !existing && !cfg.NoBootstrap && len(servers) > 0 {
+	discoverMode := len(cfg.Join) > 0 || cfg.BootstrapExpect > 0
+	if !existing && !cfg.NoBootstrap && !discoverMode && len(servers) > 0 {
 		membership := raft.Configuration{Servers: servers}
 		if err := raft.BootstrapCluster(conf, logs, stable, snaps, raftTrans, membership); err != nil {
 			return fail(err)
@@ -235,7 +317,13 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	c.raft = r
 	c.observer = raft.NewObserver(nil, false, c.onRaftObservation)
 	c.raft.RegisterObserver(c.observer)
+	c.bgWG.Add(2)
 	go c.watchLeadership()
+	go c.metricsLoop()
+	if discoverMode {
+		c.bgWG.Add(1)
+		go c.discoverLoop()
+	}
 	return c, nil
 }
 
@@ -280,35 +368,44 @@ func (c *RaftCoordinator) onBecomeLeader() {
 		return
 	}
 
-	c.leases.OnBecomeLeader(c.clock.MonoNow())
+	nowMono := c.clock.MonoNow()
+	c.leases.OnBecomeLeader(nowMono)
 
 	// Re-check after initializing the grace window in case Raft stepped down
 	// just before its observer acquired leaderMu.
 	if c.raft.State() != raft.Leader || c.raft.CurrentTerm() != term {
 		c.leaderTerm.Store(0)
+		c.leaderSinceMono = 0
 		c.isLeader.Store(false)
 		c.leases.OnLoseLeadership()
 		return
 	}
 
+	c.leaderSinceMono = nowMono
 	c.leaderTerm.Store(term)
-	c.isLeader.Store(true)
+	if !c.isLeader.Swap(true) {
+		c.metrics.events.Inc(evLeaderChanges, "gained", "")
+	}
 }
 
 func (c *RaftCoordinator) onLoseLeadership() {
 	c.leaderMu.Lock()
 	defer c.leaderMu.Unlock()
 
+	wasLeader := c.isLeader.Swap(false)
 	c.leaderTerm.Store(0)
-	c.isLeader.Store(false)
+	c.leaderSinceMono = 0
 	c.leases.OnLoseLeadership()
+	if wasLeader {
+		c.metrics.events.Inc(evLeaderChanges, "lost", "")
+	}
 	if c.progress != nil {
 		c.progress.notify()
 	}
 }
 
 func (c *RaftCoordinator) watchLeadership() {
-	defer close(c.doneCh)
+	defer c.bgWG.Done()
 	leaderCh := c.raft.LeaderCh()
 	for {
 		select {
@@ -387,8 +484,16 @@ func (c *RaftCoordinator) Watch(ctx context.Context, afterVersion uint64) (*clus
 // Propose replicates cmd through Raft and returns the resulting immutable
 // table once committed. Returns cluster.ErrNotLeader when called on a
 // non-leader node.
-func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (*cluster.Table, error) {
-	if err := ctx.Err(); err != nil {
+func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl *cluster.Table, err error) {
+	defer func() {
+		kind := string(cmd.Type)
+		if kind == "" {
+			kind = "unknown"
+		}
+		c.metrics.events.Inc(evProposals, kind, proposeStatusOf(err))
+	}()
+
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	if !c.IsLeader() {
@@ -404,6 +509,7 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (*cl
 		return nil, err
 	}
 
+	start := time.Now()
 	future := c.raft.Apply(data, c.applyTimeout)
 	done := make(chan error, 1)
 	go func() {
@@ -412,13 +518,23 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (*cl
 
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		err = ctx.Err()
+		c.metrics.recordApplyDuration(ctx, time.Since(start))
+		c.metrics.events.Inc(evApplies, applyStatusOf(err), "")
+		return nil, err
 	case <-c.stopCh:
-		return nil, cluster.ErrNotLeader
-	case err := <-done:
-		if err != nil {
-			return nil, mapRaftErr(err)
+		err = cluster.ErrNotLeader
+		c.metrics.recordApplyDuration(ctx, time.Since(start))
+		c.metrics.events.Inc(evApplies, applyStatusOf(err), "")
+		return nil, err
+	case applyErr := <-done:
+		c.metrics.recordApplyDuration(ctx, time.Since(start))
+		if applyErr != nil {
+			err = mapRaftErr(applyErr)
+			c.metrics.events.Inc(evApplies, applyStatusOf(err), "")
+			return nil, err
 		}
+		c.metrics.events.Inc(evApplies, "ok", "")
 	}
 
 	res, ok := future.Response().(applyResult)
@@ -432,8 +548,12 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (*cl
 // Raft barrier so quorum leadership and FSM table state are linearizable,
 // records its monotonic lease bound against the committed routing table, and
 // returns per-shard lease grants, leader wall-clock timestamp, and table update.
-func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (cluster.ReportReply, error) {
-	if err := ctx.Err(); err != nil {
+func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (reply cluster.ReportReply, err error) {
+	defer func() {
+		c.metrics.events.Inc(evReports, reportStatusOf(err), "")
+	}()
+
+	if err = ctx.Err(); err != nil {
 		return cluster.ReportReply{}, err
 	}
 	// Sample leader monotonic clock BEFORE waiting on Raft so any barrier
@@ -443,7 +563,7 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (c
 	if !ok {
 		return cluster.ReportReply{}, cluster.ErrNotLeader
 	}
-	if err := c.barrierLeader(ctx); err != nil {
+	if err = c.barrierLeader(ctx); err != nil {
 		return cluster.ReportReply{}, err
 	}
 
@@ -465,7 +585,7 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (c
 		}
 	}
 
-	reply := cluster.ReportReply{
+	reply = cluster.ReportReply{
 		TableVersion:    t.Version,
 		RaftLeaderNowMS: c.clock.NowMS(),
 		LeaseTTL:        leaseTTL,
@@ -559,7 +679,9 @@ func (c *RaftCoordinator) AddNonvoter(ctx context.Context, id, raftAddr string) 
 	if !c.IsLeader() {
 		return cluster.ErrNotLeader
 	}
-	return c.waitIndexFuture(ctx, c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
+	err := c.waitIndexFuture(ctx, c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
+	c.metrics.events.Inc(evMembership, "add_nonvoter", resultOf(err))
+	return err
 }
 
 // AddNonvoterWithAddr registers the peer's application RPC address and adds it
@@ -578,7 +700,9 @@ func (c *RaftCoordinator) addNonvoterWithAddrIndex(ctx context.Context, id, raft
 	}
 	c.SetPeerAddr(id, appAddr)
 	f := c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout)
-	if err := c.waitIndexFuture(ctx, f); err != nil {
+	err := c.waitIndexFuture(ctx, f)
+	c.metrics.events.Inc(evMembership, "add_nonvoter", resultOf(err))
+	if err != nil {
 		return 0, err
 	}
 	return f.Index(), nil
@@ -592,7 +716,10 @@ func (c *RaftCoordinator) addNonvoterWithAddrIndex(ctx context.Context, id, raft
 //  3. Wait until newID has replicated through the committed target index.
 //  4. Remove oldID first so quorum stays intact with the remaining live voters.
 //  5. Promote newID to a voting member.
-func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaftAddr, newAppAddr string) error {
+func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaftAddr, newAppAddr string) (retErr error) {
+	defer func() {
+		c.metrics.events.Inc(evMembership, "replace_voter", resultOf(retErr))
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -742,7 +869,9 @@ func (c *RaftCoordinator) AddVoter(ctx context.Context, id, raftAddr string) err
 	if !c.IsLeader() {
 		return cluster.ErrNotLeader
 	}
-	return c.waitIndexFuture(ctx, c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
+	err := c.waitIndexFuture(ctx, c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
+	c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
+	return err
 }
 
 // AddVoterWithAddr registers the peer's application RPC address and adds or
@@ -755,7 +884,9 @@ func (c *RaftCoordinator) AddVoterWithAddr(ctx context.Context, id, raftAddr, ap
 		return cluster.ErrNotLeader
 	}
 	c.SetPeerAddr(id, appAddr)
-	return c.waitIndexFuture(ctx, c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
+	err := c.waitIndexFuture(ctx, c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
+	c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
+	return err
 }
 
 // RemoveServer removes a member from the Raft configuration.
@@ -766,7 +897,9 @@ func (c *RaftCoordinator) RemoveServer(ctx context.Context, id string) error {
 	if !c.IsLeader() {
 		return cluster.ErrNotLeader
 	}
-	return c.waitIndexFuture(ctx, c.raft.RemoveServer(raft.ServerID(id), 0, c.applyTimeout))
+	err := c.waitIndexFuture(ctx, c.raft.RemoveServer(raft.ServerID(id), 0, c.applyTimeout))
+	c.metrics.events.Inc(evMembership, "remove_server", resultOf(err))
+	return err
 }
 
 // Snapshot triggers an immediate Raft snapshot of the current routing table.
@@ -883,7 +1016,7 @@ func (c *RaftCoordinator) waitIndexFuture(ctx context.Context, f raft.IndexFutur
 	}
 }
 
-// Close shuts down the leadership watcher, Raft instance, and backing stores.
+// Close shuts down background loops, the Raft instance, and backing stores.
 func (c *RaftCoordinator) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -894,8 +1027,9 @@ func (c *RaftCoordinator) Close() error {
 	close(c.changed)
 	c.mu.Unlock()
 
+	c.cancel()
 	close(c.stopCh)
-	<-c.doneCh
+	c.bgWG.Wait()
 
 	if c.observer != nil {
 		c.raft.DeregisterObserver(c.observer)
@@ -918,5 +1052,6 @@ func (c *RaftCoordinator) Close() error {
 			}
 		}
 	}
+	c.flushMetrics(context.Background(), false)
 	return firstErr
 }

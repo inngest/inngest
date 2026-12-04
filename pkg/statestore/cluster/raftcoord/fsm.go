@@ -21,16 +21,23 @@ func (f *fsm) Apply(l *raft.Log) any {
 	c := (*RaftCoordinator)(f)
 	cmd, err := cluster.DecodeCommand(l.Data)
 	if err != nil {
+		c.metrics.events.Inc(evCommands, "unknown", "decode_error")
 		return applyResult{err: fmt.Errorf("raftcoord: log index %d: %w", l.Index, err)}
+	}
+	kind := string(cmd.Type)
+	if kind == "" {
+		kind = "unknown"
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next, err := c.table.Apply(cmd)
 	if err != nil {
+		c.metrics.events.Inc(evCommands, kind, "rejected")
 		return applyResult{err: err}
 	}
 	c.publishLocked(next)
+	c.metrics.events.Inc(evCommands, kind, "applied")
 	return applyResult{table: next}
 }
 
