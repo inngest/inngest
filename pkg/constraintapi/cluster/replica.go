@@ -752,9 +752,10 @@ func (r *replica) movePrimary(ctx context.Context) error {
 		return nil
 	}
 	r.open.Store(false)
-	r.mu.Unlock()
-	// turn away requests that got the manager before the seat closed.
+	// turn away requests that got the manager before the seat closed.  under
+	// mu, so a later term's SetLog always lifts it.
 	rp.mgr.Fence()
+	r.mu.Unlock()
 
 	moved := false
 	defer func() {
