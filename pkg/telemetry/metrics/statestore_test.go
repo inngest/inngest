@@ -47,6 +47,10 @@ func TestStatestoreMetrics(t *testing.T) {
 		"client_retries_total":             {fn: IncrStatestoreClientRetriesCounter},
 		"rpc_sent_bytes_total":             {fn: IncrStatestoreRPCSentBytesCounter, unit: "By"},
 		"rpc_received_bytes_total":         {fn: IncrStatestoreRPCReceivedBytesCounter, unit: "By"},
+		"rejections_total":                 {fn: IncrStatestoreRejectionsCounter},
+		"payload_bytes_total":              {fn: IncrStatestorePayloadBytesCounter, unit: "By"},
+		"transport_dials_total":            {fn: IncrStatestoreTransportDialsCounter},
+		"transport_cancel_frames_total":    {fn: IncrStatestoreTransportCancelFramesCounter},
 		"cold_reads_total":                 {fn: IncrStatestoreColdReadsCounter},
 		"cold_flushes_total":               {fn: IncrStatestoreColdFlushesCounter},
 		"cold_flush_bytes_total":           {fn: IncrStatestoreColdFlushBytesCounter, unit: "By"},
@@ -54,6 +58,12 @@ func TestStatestoreMetrics(t *testing.T) {
 		"wal_bytes_written_total":          {fn: IncrStatestoreWALBytesWrittenCounter, unit: "By"},
 		"wal_batches_total":                {fn: IncrStatestoreWALBatchesCounter},
 		"aux_spills_total":                 {fn: IncrStatestoreAuxSpillsCounter},
+		"kv_overlay_pressure_wakes_total":  {fn: IncrStatestoreKVOverlayPressureWakesCounter},
+		"kv_persist_errors_total":          {fn: IncrStatestoreKVPersistErrorsCounter},
+		"kv_sweep_runs_total":              {fn: IncrStatestoreKVSweepRunsCounter},
+		"kv_sweep_keys_deleted_total":      {fn: IncrStatestoreKVSweepKeysDeletedCounter},
+		"kv_sweep_errors_total":            {fn: IncrStatestoreKVSweepErrorsCounter},
+		"fences_total":                     {fn: IncrStatestoreFencesCounter},
 		"catchup_transfers_total":          {fn: IncrStatestoreCatchupTransfersCounter},
 		"catchup_transfer_bytes_total":     {fn: IncrStatestoreCatchupTransferBytesCounter, unit: "By"},
 		"lease_renewals_total":             {fn: IncrStatestoreLeaseRenewalsCounter},
@@ -68,24 +78,33 @@ func TestStatestoreMetrics(t *testing.T) {
 		unit string
 	}
 	gauges := map[string]gaugeCase{
-		"rpc_in_flight":             {fn: GaugeStatestoreRPCInFlight},
-		"rpc_connections":           {fn: GaugeStatestoreRPCConnections},
-		"live_records":              {fn: GaugeStatestoreLiveRecords},
-		"hot_slab_bytes":            {fn: GaugeStatestoreHotSlabBytes, unit: "By"},
-		"hot_slab_free_slabs":       {fn: GaugeStatestoreHotSlabFreeSlabs},
-		"cold_disk_bytes":           {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
-		"cold_blocks":               {fn: GaugeStatestoreColdBlocks},
-		"wal_bytes":                 {fn: GaugeStatestoreWALBytes, unit: "By"},
-		"wal_segments":              {fn: GaugeStatestoreWALSegments},
-		"aux_spill_segments":        {fn: GaugeStatestoreAuxSpillSegments},
-		"aux_spill_entries":         {fn: GaugeStatestoreAuxSpillEntries},
-		"aux_spill_disk_bytes":      {fn: GaugeStatestoreAuxSpillDiskBytes, unit: "By"},
-		"shards":                    {fn: GaugeStatestoreShards},
-		"shards_under_replicated":   {fn: GaugeStatestoreShardsUnderReplicated},
-		"table_version":             {fn: GaugeStatestoreTableVersion},
-		"replication_lag_lsn_max":   {fn: GaugeStatestoreReplicationLagLSNMax},
-		"replication_lag_bytes_max": {fn: GaugeStatestoreReplicationLagBytesMax, unit: "By"},
-		"tombstone_outbox_depth":    {fn: GaugeStatestoreTombstoneOutboxDepth},
+		"rpc_in_flight":                  {fn: GaugeStatestoreRPCInFlight},
+		"rpc_connections":                {fn: GaugeStatestoreRPCConnections},
+		"transport_handler_slots_in_use": {fn: GaugeStatestoreTransportHandlerSlotsInUse},
+		"live_records":                   {fn: GaugeStatestoreLiveRecords},
+		"hot_slab_bytes":                 {fn: GaugeStatestoreHotSlabBytes, unit: "By"},
+		"hot_slab_free_slabs":            {fn: GaugeStatestoreHotSlabFreeSlabs},
+		"cold_disk_bytes":                {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
+		"cold_blocks":                    {fn: GaugeStatestoreColdBlocks},
+		"wal_bytes":                      {fn: GaugeStatestoreWALBytes, unit: "By"},
+		"wal_segments":                   {fn: GaugeStatestoreWALSegments},
+		"aux_spill_segments":             {fn: GaugeStatestoreAuxSpillSegments},
+		"aux_spill_entries":              {fn: GaugeStatestoreAuxSpillEntries},
+		"aux_spill_disk_bytes":           {fn: GaugeStatestoreAuxSpillDiskBytes, unit: "By"},
+		"kv_overlay_bytes":               {fn: GaugeStatestoreKVOverlayBytes, unit: "By"},
+		"kv_overlay_budget_bytes":        {fn: GaugeStatestoreKVOverlayBudgetBytes, unit: "By"},
+		"kv_apply_lag_lsn":               {fn: GaugeStatestoreKVApplyLagLSN},
+		"kv_persist_latency_ms":          {fn: GaugeStatestoreKVPersistLatencyMS, unit: "ms"},
+		"kv_persist_latency_us":          {fn: GaugeStatestoreKVPersistLatencyUS, unit: "us"},
+		"shards":                         {fn: GaugeStatestoreShards},
+		"shards_under_replicated":        {fn: GaugeStatestoreShardsUnderReplicated},
+		"shards_single_copy":             {fn: GaugeStatestoreShardsSingleCopy},
+		"primaries_not_open":             {fn: GaugeStatestorePrimariesNotOpen},
+		"node_degraded":                  {fn: GaugeStatestoreNodeDegraded},
+		"table_version":                  {fn: GaugeStatestoreTableVersion},
+		"replication_lag_lsn_max":        {fn: GaugeStatestoreReplicationLagLSNMax},
+		"replication_lag_bytes_max":      {fn: GaugeStatestoreReplicationLagBytesMax, unit: "By"},
+		"tombstone_outbox_depth":         {fn: GaugeStatestoreTombstoneOutboxDepth},
 	}
 
 	type histCase struct {
@@ -98,6 +117,11 @@ func TestStatestoreMetrics(t *testing.T) {
 			record:  func(ctx context.Context, o HistogramOpt) { HistogramStatestoreOpDuration(ctx, 250*time.Microsecond, o) },
 			prepare: PrepareStatestoreOpDuration,
 			unit:    "us",
+		},
+		"payload_bytes": {
+			record:  func(ctx context.Context, o HistogramOpt) { HistogramStatestorePayloadBytes(ctx, 2048, o) },
+			prepare: PrepareStatestorePayloadBytes,
+			unit:    "By",
 		},
 		"cold_read_duration": {
 			record: func(ctx context.Context, o HistogramOpt) {
@@ -125,6 +149,13 @@ func TestStatestoreMetrics(t *testing.T) {
 				HistogramStatestoreWALFsyncDuration(ctx, 300*time.Microsecond, o)
 			},
 			prepare: PrepareStatestoreWALFsyncDuration,
+			unit:    "us",
+		},
+		"kv_persist_duration": {
+			record: func(ctx context.Context, o HistogramOpt) {
+				HistogramStatestoreKVPersistDuration(ctx, 350*time.Microsecond, o)
+			},
+			prepare: PrepareStatestoreKVPersistDuration,
 			unit:    "us",
 		},
 		"replication_lag_lsn": {
@@ -264,6 +295,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreRPCConnections(ctx, 3, gOpt)
 	IncrStatestoreRPCSentBytesCounter(ctx, 128, cOpt)
 	IncrStatestoreRPCReceivedBytesCounter(ctx, 256, cOpt)
+	IncrStatestoreRejectionsCounter(ctx, 1, cOpt)
+	IncrStatestorePayloadBytesCounter(ctx, 4096, cOpt)
+	HistogramStatestorePayloadBytes(ctx, 2048, hOpt)
+	IncrStatestoreTransportDialsCounter(ctx, 1, cOpt)
+	GaugeStatestoreTransportHandlerSlotsInUse(ctx, 4, gOpt)
+	IncrStatestoreTransportCancelFramesCounter(ctx, 1, cOpt)
 
 	GaugeStatestoreLiveRecords(ctx, 10, gOpt)
 	GaugeStatestoreHotSlabBytes(ctx, 4096, gOpt)
@@ -287,8 +324,24 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreAuxSpillDiskBytes(ctx, 2048, gOpt)
 	IncrStatestoreAuxSpillsCounter(ctx, 1, cOpt)
 
+	GaugeStatestoreKVOverlayBytes(ctx, 4096, gOpt)
+	GaugeStatestoreKVOverlayBudgetBytes(ctx, 65536, gOpt)
+	IncrStatestoreKVOverlayPressureWakesCounter(ctx, 1, cOpt)
+	GaugeStatestoreKVApplyLagLSN(ctx, 3, gOpt)
+	GaugeStatestoreKVPersistLatencyMS(ctx, 2, gOpt)
+	GaugeStatestoreKVPersistLatencyUS(ctx, 2100, gOpt)
+	HistogramStatestoreKVPersistDuration(ctx, 2100*time.Microsecond, hOpt)
+	IncrStatestoreKVPersistErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVSweepRunsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVSweepKeysDeletedCounter(ctx, 12, cOpt)
+	IncrStatestoreKVSweepErrorsCounter(ctx, 1, cOpt)
+
 	GaugeStatestoreShards(ctx, 4, gOpt)
 	GaugeStatestoreShardsUnderReplicated(ctx, 0, gOpt)
+	GaugeStatestoreShardsSingleCopy(ctx, 0, gOpt)
+	GaugeStatestorePrimariesNotOpen(ctx, 0, gOpt)
+	GaugeStatestoreNodeDegraded(ctx, 0, gOpt)
+	IncrStatestoreFencesCounter(ctx, 1, cOpt)
 	GaugeStatestoreTableVersion(ctx, 12, gOpt)
 	GaugeStatestoreReplicationLagLSNMax(ctx, 5, gOpt)
 	GaugeStatestoreReplicationLagBytesMax(ctx, 1024, gOpt)
@@ -310,12 +363,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (46 statestore metrics + target_info).
+	// Expect every metric family to gather cleanly (67 statestore metrics + target_info).
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
 	}
-	require.Equal(t, 46, statestoreCount)
+	require.Equal(t, 67, statestoreCount)
 }
