@@ -1674,3 +1674,338 @@ func TestCommitWatermarkPiggyback_ResetAndTruncateNotOverwrittenByInFlightBatch(
 		}
 	})
 }
+
+func TestShardReset_ConcurrentOtherShardFlushNeverUndoesReset(t *testing.T) {
+	t.Run("deterministic_interleaving_between_reset_sync_and_ckpt", func(t *testing.T) {
+		for idx, tc := range []struct {
+			name    string
+			resetTo uint64
+			hash    uint64
+			sealed  bool
+		}{
+			{name: "reset_to_0_active", resetTo: 0, hash: 0, sealed: false},
+			{name: "reset_to_0_sealed", resetTo: 0, hash: 0, sealed: true},
+			{name: "reset_to_5_active", resetTo: 5, hash: 0xCAFE, sealed: false},
+			{name: "reset_to_5_sealed", resetTo: 5, hash: 0xCAFE, sealed: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fs := newCkptFaultFS(uint64(8800 + idx))
+				clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+
+				for i := 1; i <= 10; i++ {
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 1,
+						Term:    1,
+						Payload: []byte(fmt.Sprintf("a-%d", i)),
+					}); err != nil {
+						t.Fatalf("append shard 1 rec %d: %v", i, err)
+					}
+				}
+				// Record committed LSN 10 in memory without persisting wal.ckpt.
+				w.RecordCommittedLSN(1, 10)
+				if got := w.PersistedCommittedLSN(1); got != 0 {
+					t.Fatalf("PersistedCommittedLSN(1) before reset = %d, want 0", got)
+				}
+
+				// Pause the RecShardReset batch in Fdatasync so shard 2 stages its
+				// next batch and parks on leaderCond immediately behind it.
+				inSync := make(chan struct{})
+				releaseSync := make(chan struct{})
+				fs.mu.Lock()
+				fs.blockFdatasync = "wal-*"
+				fs.inFdatasync = inSync
+				fs.releaseFdatasync = releaseSync
+				fs.blockedOnce = false
+				fs.mu.Unlock()
+
+				resetDone := make(chan error, 1)
+				go func() {
+					resetDone <- w.AppendShardReset(1, 2, tc.resetTo, tc.hash)
+				}()
+				<-inSync
+
+				otherDone := make(chan error, 1)
+				go func() {
+					_, aErr := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 2,
+						Term:    1,
+						Payload: []byte("b-immediate-after-reset"),
+					})
+					otherDone <- aErr
+				}()
+				time.Sleep(10 * time.Millisecond)
+				close(releaseSync)
+
+				if err := <-resetDone; err != nil {
+					t.Fatalf("AppendShardReset: %v", err)
+				}
+				if err := <-otherDone; err != nil {
+					t.Fatalf("shard 2 Append: %v", err)
+				}
+
+				// Flush another batch on shard 2 and optionally seal/rotate.
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 2,
+					Term:    1,
+					Payload: []byte("b-post-reset"),
+				}); err != nil {
+					t.Fatalf("shard 2 post-reset Append: %v", err)
+				}
+				if tc.sealed {
+					if err := w.SealActiveSegment(); err != nil {
+						t.Fatalf("SealActiveSegment: %v", err)
+					}
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 2,
+						Term:    1,
+						Payload: []byte("b-new-segment"),
+					}); err != nil {
+						t.Fatalf("shard 2 new-segment Append: %v", err)
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+				if err != nil {
+					t.Fatalf("reopen: %v", err)
+				}
+				defer func() { _ = w2.Close() }()
+
+				if got := w2.CommittedLSN(1); got != tc.resetTo {
+					t.Fatalf("reopened CommittedLSN(1) = %d, want %d", got, tc.resetTo)
+				}
+				if got := w2.PersistedCommittedLSN(1); got != tc.resetTo {
+					t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want %d", got, tc.resetTo)
+				}
+				if st, ok := w2.ShardState(1); !ok || st.DurableLSN != tc.resetTo {
+					t.Fatalf("reopened ShardState(1) = (%+v, %v), want DurableLSN=%d", st, ok, tc.resetTo)
+				}
+			})
+		}
+	})
+
+	t.Run("stress_300_iterations_concurrent_other_shard_flushes", func(t *testing.T) {
+		const iterations = 300
+		for iter := 0; iter < iterations; iter++ {
+			resetTo := uint64(0)
+			resetHash := uint64(0)
+			if iter%3 == 1 {
+				resetTo = 5
+				resetHash = 0xBEEF
+			}
+			sealSegment := iter%2 == 1
+
+			fs := sim.NewSimFS(sim.NewRand(uint64(8900 + iter)))
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("iter %d Open: %v", iter, err)
+			}
+
+			for i := 1; i <= 10; i++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("a"),
+				}); err != nil {
+					t.Fatalf("iter %d append shard 1 rec %d: %v", iter, i, err)
+				}
+			}
+			// Leave commit point dirty in memory (not yet in wal.ckpt).
+			w.RecordCommittedLSN(1, 10)
+
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			errCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					if _, aErr := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 2,
+						Term:    1,
+						Payload: []byte("b"),
+					}); aErr != nil {
+						select {
+						case errCh <- aErr:
+						default:
+						}
+						return
+					}
+				}
+			}()
+
+			if err := w.AppendShardReset(1, 2, resetTo, resetHash); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("iter %d AppendShardReset(%d): %v", iter, resetTo, err)
+			}
+			// Keep shard 2 flushing briefly after reset before stopping.
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte("b-after"),
+			}); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("iter %d post-reset shard 2 append: %v", iter, err)
+			}
+			stop.Store(true)
+			wg.Wait()
+			select {
+			case aErr := <-errCh:
+				t.Fatalf("iter %d shard 2 goroutine error: %v", iter, aErr)
+			default:
+			}
+
+			if sealSegment {
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("iter %d SealActiveSegment: %v", iter, err)
+				}
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 2,
+					Term:    1,
+					Payload: []byte("b-seg2"),
+				}); err != nil {
+					t.Fatalf("iter %d seg2 append: %v", iter, err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("iter %d Close: %v", iter, err)
+			}
+
+			w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("iter %d reopen: %v", iter, err)
+			}
+			gotCommitted := w2.CommittedLSN(1)
+			gotPersisted := w2.PersistedCommittedLSN(1)
+			st, ok := w2.ShardState(1)
+			_ = w2.Close()
+
+			if gotCommitted != resetTo || gotPersisted != resetTo || !ok || st.DurableLSN != resetTo {
+				t.Fatalf("iter %d (resetTo=%d sealed=%v): got committed=%d persisted=%d durable=(%d,%v), want all %d",
+					iter, resetTo, sealSegment, gotCommitted, gotPersisted, st.DurableLSN, ok, resetTo)
+			}
+		}
+	})
+
+	t.Run("truncate_under_concurrent_other_shard_flushes", func(t *testing.T) {
+		for iter := 0; iter < 50; iter++ {
+			sealSegment := iter%2 == 1
+			fs := sim.NewSimFS(sim.NewRand(uint64(9500 + iter)))
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("iter %d Open: %v", iter, err)
+			}
+
+			var hashAt8 uint64
+			for i := 1; i <= 15; i++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("a"),
+				}); err != nil {
+					t.Fatalf("iter %d append shard 1 rec %d: %v", iter, i, err)
+				}
+				if i == 8 {
+					st, _ := w.ShardState(1)
+					hashAt8 = st.PrefixHash
+				}
+			}
+			w.RecordCommittedLSN(1, 5)
+
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			errCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					if _, aErr := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 2,
+						Term:    1,
+						Payload: []byte("b"),
+					}); aErr != nil {
+						select {
+						case errCh <- aErr:
+						default:
+						}
+						return
+					}
+				}
+			}()
+
+			if err := w.AppendShardTruncate(1, 1, 8, hashAt8); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("iter %d AppendShardTruncate(8): %v", iter, err)
+			}
+			// A stale pre-truncate RecordCommittedLSN(1, 15) must be clamped to 8.
+			w.RecordCommittedLSN(1, 15)
+
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte("b-after-trunc"),
+			}); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("iter %d post-truncate shard 2 append: %v", iter, err)
+			}
+			stop.Store(true)
+			wg.Wait()
+			select {
+			case aErr := <-errCh:
+				t.Fatalf("iter %d shard 2 goroutine error: %v", iter, aErr)
+			default:
+			}
+
+			if sealSegment {
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("iter %d SealActiveSegment: %v", iter, err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("iter %d Close: %v", iter, err)
+			}
+
+			w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("iter %d reopen: %v", iter, err)
+			}
+			gotCommitted := w2.CommittedLSN(1)
+			gotPersisted := w2.PersistedCommittedLSN(1)
+			st, ok := w2.ShardState(1)
+			_ = w2.Close()
+
+			if !ok || st.DurableLSN != 8 {
+				t.Fatalf("iter %d reopened ShardState(1) = (%+v, %v), want DurableLSN=8", iter, st, ok)
+			}
+			if gotCommitted > 8 || gotCommitted < 5 {
+				t.Fatalf("iter %d reopened CommittedLSN(1) = %d, want in [5, 8]", iter, gotCommitted)
+			}
+			if gotPersisted > 8 || gotPersisted < 5 {
+				t.Fatalf("iter %d reopened PersistedCommittedLSN(1) = %d, want in [5, 8]", iter, gotPersisted)
+			}
+		}
+	})
+}

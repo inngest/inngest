@@ -941,21 +941,29 @@ func (w *WAL) applyRecoveredCommits(segCommitted *map[uint32]uint64, commits []c
 	if len(commits) == 0 {
 		return
 	}
-	if *segCommitted == nil {
-		*segCommitted = make(map[uint32]uint64, len(commits))
-	}
 	for _, c := range commits {
-		if c.LSN == 0 {
+		lsn := c.LSN
+		if st, hasShard := w.durableShards[c.ShardID]; hasShard {
+			if lsn > st.DurableLSN {
+				lsn = st.DurableLSN
+			}
+		} else if !w.perShardLSN && lsn > w.durableLSN {
+			lsn = w.durableLSN
+		}
+		if lsn == 0 {
 			continue
 		}
-		if c.LSN > (*segCommitted)[c.ShardID] {
-			(*segCommitted)[c.ShardID] = c.LSN
+		if *segCommitted == nil {
+			*segCommitted = make(map[uint32]uint64, len(commits))
 		}
-		if c.LSN > w.committed[c.ShardID] {
-			w.committed[c.ShardID] = c.LSN
+		if lsn > (*segCommitted)[c.ShardID] {
+			(*segCommitted)[c.ShardID] = lsn
 		}
-		if c.LSN > w.persistedCommitted[c.ShardID] {
-			w.persistedCommitted[c.ShardID] = c.LSN
+		if lsn > w.committed[c.ShardID] {
+			w.committed[c.ShardID] = lsn
+		}
+		if lsn > w.persistedCommitted[c.ShardID] {
+			w.persistedCommitted[c.ShardID] = lsn
 		}
 	}
 }
@@ -1839,6 +1847,10 @@ func (w *WAL) AppendShardReset(shardID uint32, term, newLSN, prefixHash uint64) 
 		return stateErr
 	}
 
+	w.commitMu.RLock()
+	hadCommitAbove := w.committed[shardID] > newLSN || w.persistedCommitted[shardID] > newLSN
+	w.commitMu.RUnlock()
+
 	// Durably persist RecShardReset FIRST so a crash or I/O failure before
 	// durability leaves the prior wal.ckpt intact. If a crash occurs after
 	// RecShardReset syncs but before wal.ckpt is rewritten, loadCheckpoint
@@ -1857,16 +1869,16 @@ func (w *WAL) AppendShardReset(shardID uint32, term, newLSN, prefixHash uint64) 
 		return err
 	}
 
-	// Increment the shard's reset generation under w.mu while still holding
-	// ckptMu so any WriteCheckpointsGuarded that snapshotted an earlier
-	// generation cannot write a stale pre-reset checkpoint after ckptMu releases.
+	// leadFlushLocked already incremented w.shardResetGen[shardID] and clamped
+	// w.committed / w.persistedCommitted / w.active.committed atomically when
+	// RecShardReset became durable (before releasing w.flushing). Clear any
+	// forgotten marker while still holding ckptMu, then clamp wal.ckpt.
 	w.mu.Lock()
-	w.shardResetGen[shardID]++
 	oldForgottenLSN, wasForgotten := w.forgotten[shardID]
 	delete(w.forgotten, shardID)
 	w.mu.Unlock()
 
-	return w.clampCkptAndCommittedLocked(shardID, targetCkpt, newLSN, wasForgotten, oldForgottenLSN)
+	return w.clampCkptAndCommittedLocked(shardID, targetCkpt, newLSN, hadCommitAbove, wasForgotten, oldForgottenLSN)
 }
 
 // AppendShardTruncate durably appends a RecShardTruncate record that discards
@@ -1923,28 +1935,26 @@ func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetH
 		return err
 	}
 
-	// Increment the shard's reset generation under w.mu while still holding
-	// ckptMu so any guarded checkpoint write that snapshotted an earlier
-	// generation cannot overwrite wal.ckpt after ckptMu releases.
+	// leadFlushLocked already incremented w.shardResetGen[shardID] and clamped
+	// commit maps atomically when RecShardTruncate became durable.
 	w.mu.Lock()
-	w.shardResetGen[shardID]++
 	oldForgottenLSN, wasForgotten := w.forgotten[shardID]
 	delete(w.forgotten, shardID)
 	w.mu.Unlock()
 
-	return w.clampCkptAndCommittedLocked(shardID, targetCkpt, targetLSN, wasForgotten, oldForgottenLSN)
+	return w.clampCkptAndCommittedLocked(shardID, targetCkpt, targetLSN, false, wasForgotten, oldForgottenLSN)
 }
 
 // clampCkptAndCommittedLocked clamps shardID's checkpoint to <= targetCkpt and
 // its committed LSN watermark to <= targetLSN, rewriting wal.ckpt if either
 // value was lowered or if shardID was un-forgotten. Caller must hold
 // w.ckptMu.Lock() and must NOT hold w.mu.
-func (w *WAL) clampCkptAndCommittedLocked(shardID uint32, targetCkpt, targetLSN uint64, wasForgotten bool, oldForgottenLSN uint64) error {
+func (w *WAL) clampCkptAndCommittedLocked(shardID uint32, targetCkpt, targetLSN uint64, commitAlreadyClamped, wasForgotten bool, oldForgottenLSN uint64) error {
 	var (
 		ckptChanged   bool
 		oldCkpt       uint64
 		hadCkpt       bool
-		commitChanged bool
+		commitChanged = commitAlreadyClamped
 		oldCommit     uint64
 		hadCommit     bool
 		oldPersisted  uint64
@@ -2475,6 +2485,14 @@ func (w *WAL) leadFlushLocked() error {
 		if _, isForg := w.forgotten[sid]; isForg {
 			continue
 		}
+		// Never emit a commit watermark above what this shard will have
+		// durably on disk once this batch lands.
+		if st, hasShard := w.stagedShards[sid]; hasShard && lsn > st.DurableLSN {
+			if st.DurableLSN <= w.persistedCommitted[sid] {
+				continue
+			}
+			lsn = st.DurableLSN
+		}
 		dirtyCommits = append(dirtyCommits, dirtyCommit{
 			entry:    checkpointEntry{ShardID: sid, LSN: lsn},
 			resetGen: w.shardResetGen[sid],
@@ -2540,6 +2558,11 @@ func (w *WAL) leadFlushLocked() error {
 
 	var batchMaxLSN uint64
 	batchHasTruncate := false
+	type resetClamp struct {
+		shardID uint32
+		maxLSN  uint64
+	}
+	var resetClamps []resetClamp
 	for i := range batch {
 		r := &batch[i]
 		if w.active.recordCount == 0 && i == 0 {
@@ -2573,7 +2596,8 @@ func (w *WAL) leadFlushLocked() error {
 				LSN:        r.LSN,
 				PrefixHash: r.PrefixHash,
 			}
-			clampCommitMap(w.active.committed, r.ShardID, r.LSN)
+			w.shardResetGen[r.ShardID]++
+			resetClamps = append(resetClamps, resetClamp{shardID: r.ShardID, maxLSN: r.LSN})
 			// Reset the shard's span in this segment so pre-reset LSNs do not
 			// inflate MaxLSN, ShardSealedMaxLSN, or pin reclamation.
 			w.active.shardSpans[r.ShardID] = &ShardSpan{
@@ -2595,7 +2619,8 @@ func (w *WAL) leadFlushLocked() error {
 				recIdx:    i,
 				targetLSN: r.LSN,
 			})
-			clampCommitMap(w.active.committed, r.ShardID, r.LSN)
+			w.shardResetGen[r.ShardID]++
+			resetClamps = append(resetClamps, resetClamp{shardID: r.ShardID, maxLSN: r.LSN})
 			applyTruncateSpan(w.active.shardSpans, batchOff, r)
 		default:
 			if sp, exists := w.active.shardSpans[r.ShardID]; !exists {
@@ -2631,8 +2656,16 @@ func (w *WAL) leadFlushLocked() error {
 	}
 	w.active.recordCount += uint32(len(batch))
 
-	if len(dirtyCommits) > 0 {
+	// Atomically clamp commit watermarks for any durable RecShardReset or
+	// RecShardTruncate before releasing w.flushing so no subsequent batch
+	// flush for another shard can piggyback a stale pre-reset commit point.
+	if len(resetClamps) > 0 || len(dirtyCommits) > 0 {
 		w.commitMu.Lock()
+		for _, rc := range resetClamps {
+			clampCommitMap(w.active.committed, rc.shardID, rc.maxLSN)
+			clampCommitMap(w.committed, rc.shardID, rc.maxLSN)
+			clampCommitMap(w.persistedCommitted, rc.shardID, rc.maxLSN)
+		}
 		for _, dc := range dirtyCommits {
 			sid := dc.entry.ShardID
 			if w.shardResetGen[sid] != dc.resetGen {
@@ -3503,12 +3536,19 @@ func (w *WAL) loadCheckpoint() error {
 			}
 			continue
 		}
-		w.ckptCommitted[e.ShardID] = e.LSN
-		if e.LSN > w.committed[e.ShardID] {
-			w.committed[e.ShardID] = e.LSN
+		commitLSN := e.LSN
+		if st, hasShard := w.durableShards[e.ShardID]; hasShard && commitLSN > st.DurableLSN {
+			commitLSN = st.DurableLSN
+			clamped = true
 		}
-		if e.LSN > w.persistedCommitted[e.ShardID] {
-			w.persistedCommitted[e.ShardID] = e.LSN
+		if commitLSN > 0 {
+			w.ckptCommitted[e.ShardID] = commitLSN
+			if commitLSN > w.committed[e.ShardID] {
+				w.committed[e.ShardID] = commitLSN
+			}
+			if commitLSN > w.persistedCommitted[e.ShardID] {
+				w.persistedCommitted[e.ShardID] = commitLSN
+			}
 		}
 	}
 	// Persist clamped checkpoints/committed watermarks/un-forgotten shards
@@ -3733,11 +3773,18 @@ func (w *WAL) RecordCommittedLSN(shardID uint32, lsn uint64) {
 	if lsn == 0 {
 		return
 	}
-	w.commitMu.Lock()
-	if lsn > w.committed[shardID] {
-		w.committed[shardID] = lsn
+	w.mu.RLock()
+	if st, hasShard := w.stagedShards[shardID]; hasShard && lsn > st.DurableLSN {
+		lsn = st.DurableLSN
 	}
-	w.commitMu.Unlock()
+	if lsn > 0 {
+		w.commitMu.Lock()
+		if lsn > w.committed[shardID] {
+			w.committed[shardID] = lsn
+		}
+		w.commitMu.Unlock()
+	}
+	w.mu.RUnlock()
 }
 
 // PersistCommittedLSN monotonically raises the committed LSN watermark for
@@ -3788,16 +3835,18 @@ func (w *WAL) PersistCommittedLSN(shardID uint32, lsn uint64) error {
 		oldForgottenLSN uint64
 	)
 	w.mu.Lock()
+	if st, hasShard := w.stagedShards[shardID]; hasShard && lsn > st.DurableLSN {
+		lsn = st.DurableLSN
+	}
 	if oldLSN, ok := w.forgotten[shardID]; ok {
 		wasForgotten = true
 		oldForgottenLSN = oldLSN
 		delete(w.forgotten, shardID)
 	}
-	w.mu.Unlock()
-
 	w.commitMu.Lock()
-	if !wasForgotten && w.persistedCommitted[shardID] >= lsn {
+	if !wasForgotten && (lsn == 0 || w.persistedCommitted[shardID] >= lsn) {
 		w.commitMu.Unlock()
+		w.mu.Unlock()
 		return nil
 	}
 	oldVal, hadEntry = w.committed[shardID]
@@ -3806,6 +3855,7 @@ func (w *WAL) PersistCommittedLSN(shardID uint32, lsn uint64) error {
 		raised = true
 	}
 	w.commitMu.Unlock()
+	w.mu.Unlock()
 
 	if err := w.persistCheckpointsLocked(); err != nil {
 		if raised {

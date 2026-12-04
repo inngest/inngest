@@ -213,3 +213,315 @@ func TestCheckpointDecodeRejectsNonZeroReserved(t *testing.T) {
 		t.Fatalf("decodeCheckpoint accepted non-zero Reserved bytes")
 	}
 }
+
+// TestShardResetClampsCommitAtomicallyInLeadFlush verifies deterministically
+// that RecShardReset and RecShardTruncate clamp w.committed,
+// w.persistedCommitted, and w.active.committed inside leadFlushLocked as soon
+// as the record becomes durable — before clampCkptAndCommittedLocked runs — so
+// a subsequent flush for another shard cannot piggyback the pre-reset commit
+// point physically after the reset record.
+func TestShardResetClampsCommitAtomicallyInLeadFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recType  RecordType
+		resetLSN uint64
+		sealed   bool
+	}{
+		{name: "reset_to_zero_active", recType: RecShardReset, resetLSN: 0, sealed: false},
+		{name: "reset_to_zero_sealed", recType: RecShardReset, resetLSN: 0, sealed: true},
+		{name: "reset_to_nonzero_active", recType: RecShardReset, resetLSN: 5, sealed: false},
+		{name: "reset_to_nonzero_sealed", recType: RecShardReset, resetLSN: 5, sealed: true},
+		{name: "truncate_active", recType: RecShardTruncate, resetLSN: 5, sealed: false},
+		{name: "truncate_sealed", recType: RecShardTruncate, resetLSN: 5, sealed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := sim.NewSimFS(sim.NewRand(7720))
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := Open(fs, WithClock(clk), WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			var hashAt5 uint64
+			for i := 1; i <= 10; i++ {
+				if _, err := w.Append(Record{
+					Type:    RecSaveStep,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("pre"),
+				}); err != nil {
+					t.Fatalf("Append %d: %v", i, err)
+				}
+				if i == 5 {
+					st, _ := w.ShardState(1)
+					hashAt5 = st.PrefixHash
+				}
+			}
+			// Record an unpersisted commit watermark at 10 (persistedCommitted is 0).
+			w.RecordCommittedLSN(1, 10)
+			if got := w.CommittedLSN(1); got != 10 {
+				t.Fatalf("CommittedLSN(1) = %d, want 10", got)
+			}
+			if got := w.PersistedCommittedLSN(1); got != 0 {
+				t.Fatalf("PersistedCommittedLSN(1) = %d, want 0", got)
+			}
+
+			// Flush ONLY the reset/truncate record via AppendStaged + WaitDurable,
+			// stopping BEFORE clampCkptAndCommittedLocked would run.
+			hash := uint64(0)
+			term := uint64(2)
+			if tc.recType == RecShardTruncate {
+				term = 1
+				hash = hashAt5
+			} else if tc.resetLSN > 0 {
+				hash = 0xCAFE
+			}
+			sa, err := w.AppendStaged(Record{
+				Type:       tc.recType,
+				ShardID:    1,
+				Term:       term,
+				LSN:        tc.resetLSN,
+				PrefixHash: hash,
+			}, true)
+			if err != nil {
+				t.Fatalf("AppendStaged(%v): %v", tc.recType, err)
+			}
+			if err := w.WaitDurable(sa); err != nil {
+				t.Fatalf("WaitDurable: %v", err)
+			}
+
+			// Immediately after WaitDurable, committed and persistedCommitted must
+			// already be clamped to <= resetLSN and resetGen incremented.
+			if got := w.CommittedLSN(1); got != tc.resetLSN {
+				t.Fatalf("CommittedLSN(1) right after WaitDurable = %d, want %d", got, tc.resetLSN)
+			}
+			if got := w.PersistedCommittedLSN(1); got > tc.resetLSN {
+				t.Fatalf("PersistedCommittedLSN(1) right after WaitDurable = %d, want <= %d", got, tc.resetLSN)
+			}
+			if got := w.ShardResetGen(1); got != 1 {
+				t.Fatalf("ShardResetGen(1) right after WaitDurable = %d, want 1", got)
+			}
+
+			// Now flush a batch for another shard (shard 2) BEFORE any wal.ckpt update.
+			if _, err := w.Append(Record{
+				Type:    RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte("other-shard"),
+			}); err != nil {
+				t.Fatalf("Append shard 2: %v", err)
+			}
+			if tc.sealed {
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("SealActiveSegment: %v", err)
+				}
+				if _, err := w.Append(Record{
+					Type:    RecSaveStep,
+					ShardID: 2,
+					Term:    1,
+					Payload: []byte("other-shard-seg2"),
+				}); err != nil {
+					t.Fatalf("Append shard 2 seg2: %v", err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			w2, err := Open(fs, WithClock(clk), WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = w2.Close() }()
+
+			if got := w2.CommittedLSN(1); got != tc.resetLSN {
+				t.Fatalf("reopened CommittedLSN(1) = %d, want %d", got, tc.resetLSN)
+			}
+			if got := w2.PersistedCommittedLSN(1); got != tc.resetLSN {
+				t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want %d", got, tc.resetLSN)
+			}
+			if st, ok := w2.ShardState(1); !ok || st.DurableLSN != tc.resetLSN {
+				t.Fatalf("reopened ShardState(1) = (%+v, %v), want DurableLSN=%d", st, ok, tc.resetLSN)
+			}
+		})
+	}
+}
+
+// TestOpenClampsStaleBatchAndFooterCommitsAfterShardReset verifies recovery
+// defense-in-depth: even if an on-disk batch frame or sealed segment footer
+// physically after RecShardReset carries a stale pre-reset commit watermark for
+// the reset shard, Open clamps it to the shard's post-reset durable LSN.
+func TestOpenClampsStaleBatchAndFooterCommitsAfterShardReset(t *testing.T) {
+	for _, resetLSN := range []uint64{0, 5} {
+		t.Run("active_and_sealed_stale_batch_commit", func(t *testing.T) {
+			for _, sealAfter := range []bool{false, true} {
+				fs := sim.NewSimFS(sim.NewRand(7730 + resetLSN))
+				clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+				w, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				for i := 1; i <= 10; i++ {
+					if _, err := w.Append(Record{
+						Type:    RecSaveStep,
+						ShardID: 1,
+						Term:    1,
+						Payload: []byte("pre"),
+					}); err != nil {
+						t.Fatalf("Append s1 %d: %v", i, err)
+					}
+				}
+				if err := w.AppendShardReset(1, 2, resetLSN, 0xCAFE); err != nil {
+					t.Fatalf("AppendShardReset(%d): %v", resetLSN, err)
+				}
+				if _, err := w.Append(Record{
+					Type:    RecSaveStep,
+					ShardID: 2,
+					Term:    1,
+					Payload: []byte("s2-1"),
+				}); err != nil {
+					t.Fatalf("Append s2-1: %v", err)
+				}
+				s2St, _ := w.ShardState(2)
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				// Directly append a valid-CRC batch for shard 2 carrying a stale
+				// pre-reset commit entry (shard 1, LSN 10) physically AFTER RecShardReset.
+				rec2 := Record{
+					Type:    RecSaveStep,
+					ShardID: 2,
+					Term:    1,
+					LSN:     s2St.DurableLSN + 1,
+					Payload: []byte("s2-2-with-stale-commit"),
+				}
+				rec2.PrefixHash = NextPrefixHash(s2St.PrefixHash, rec2.Term, rec2.LSN, rec2.Type, rec2.Payload)
+				var scratch batchEncoderScratch
+				frame, _, _, err := encodeBatchFrameFullWithScratch(
+					1,
+					[]Record{rec2},
+					[]checkpointEntry{{ShardID: 1, LSN: 10}},
+					false,
+					true,
+					&scratch,
+				)
+				if err != nil {
+					t.Fatalf("encodeBatchFrameFullWithScratch: %v", err)
+				}
+
+				f, err := fs.Open("wal-00000001.seg")
+				if err != nil {
+					t.Fatalf("Open seg: %v", err)
+				}
+				sz, err := f.Size()
+				if err != nil {
+					t.Fatalf("Size: %v", err)
+				}
+				if _, err := f.Pwrite(frame, sz); err != nil {
+					t.Fatalf("Pwrite: %v", err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync: %v", err)
+				}
+				_ = f.Close()
+
+				w2, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false))
+				if err != nil {
+					t.Fatalf("Open active with stale commit: %v", err)
+				}
+				if got := w2.CommittedLSN(1); got != resetLSN {
+					t.Fatalf("active reopen CommittedLSN(1) = %d, want %d", got, resetLSN)
+				}
+				if got := w2.PersistedCommittedLSN(1); got != resetLSN {
+					t.Fatalf("active reopen PersistedCommittedLSN(1) = %d, want %d", got, resetLSN)
+				}
+				if sealAfter {
+					if err := w2.SealActiveSegment(); err != nil {
+						t.Fatalf("SealActiveSegment: %v", err)
+					}
+					if err := w2.Close(); err != nil {
+						t.Fatalf("Close w2: %v", err)
+					}
+					// Reopen the sealed segment (exercises recoverSealedSegmentWithReset).
+					w3, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false))
+					if err != nil {
+						t.Fatalf("Open sealed with stale commit: %v", err)
+					}
+					if got := w3.CommittedLSN(1); got != resetLSN {
+						t.Fatalf("sealed reopen CommittedLSN(1) = %d, want %d", got, resetLSN)
+					}
+					if got := w3.PersistedCommittedLSN(1); got != resetLSN {
+						t.Fatalf("sealed reopen PersistedCommittedLSN(1) = %d, want %d", got, resetLSN)
+					}
+					_ = w3.Close()
+				} else {
+					_ = w2.Close()
+				}
+			}
+		})
+	}
+
+	t.Run("subsequent_sealed_footer_stale_commit_after_reset", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(7740))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		for i := 1; i <= 10; i++ {
+			if _, err := w.Append(Record{
+				Type:    RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte("pre"),
+			}); err != nil {
+				t.Fatalf("Append s1 %d: %v", i, err)
+			}
+		}
+		if err := w.AppendShardReset(1, 2, 0, 0); err != nil {
+			t.Fatalf("AppendShardReset(0): %v", err)
+		}
+		if err := w.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment seg 1: %v", err)
+		}
+		if _, err := w.Append(Record{
+			Type:    RecSaveStep,
+			ShardID: 2,
+			Term:    1,
+			Payload: []byte("s2-seg2"),
+		}); err != nil {
+			t.Fatalf("Append s2 seg 2: %v", err)
+		}
+		// Inject a stale commit entry into seg 2's active.committed right before
+		// sealing so seg 2's sealed footer carries (shard 1, LSN 10) without
+		// HasShardReset.
+		w.mu.Lock()
+		w.commitMu.Lock()
+		if w.active.committed == nil {
+			w.active.committed = make(map[uint32]uint64)
+		}
+		w.active.committed[1] = 10
+		w.commitMu.Unlock()
+		w.mu.Unlock()
+		if err := w.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment seg 2: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		w2, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+
+		if got := w2.CommittedLSN(1); got != 0 {
+			t.Fatalf("reopened CommittedLSN(1) = %d, want 0", got)
+		}
+		if got := w2.PersistedCommittedLSN(1); got != 0 {
+			t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want 0", got)
+		}
+	})
+}
