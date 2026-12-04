@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -315,6 +316,11 @@ const (
 	// 16 MiB step) are released immediately on flush instead of pinning heap.
 	walScratchMaxCap = 2 << 20
 	walPendingMaxCap = 4096
+	// walInlineArenaThreshold is the maximum payload size copied into the
+	// reusable pendingArena under w.mu. Payloads above this threshold are
+	// cloned and hashed before acquiring w.mu to keep the lock hold short and
+	// prevent multi-MiB payloads from ballooning pendingArena.
+	walInlineArenaThreshold = 4 << 10
 )
 
 type WAL struct {
@@ -1478,6 +1484,22 @@ func (w *WAL) AppendStagedSync(rec Record, forceSync bool) (StagedAppend, error)
 // blocking on disk Fdatasync. Callers holding shard/sprig locks should release
 // them before calling WaitDurable(sa).
 func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
+	var (
+		clonedPayload  []byte
+		payloadHash    uint64
+		hasPrecomputed bool
+	)
+	if len(rec.Payload) > walInlineArenaThreshold &&
+		rec.Type != 0 &&
+		len(rec.Payload) <= maxDecodableBatchRawBytes-recordHeaderSize &&
+		!w.closedAtomic.Load() && !w.haltedAtomic.Load() {
+		clonedPayload = bytes.Clone(rec.Payload)
+		if rec.Type != RecShardReset && rec.Type != RecShardTruncate {
+			payloadHash = xxhash.Sum64(clonedPayload)
+			hasPrecomputed = true
+		}
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1510,6 +1532,10 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 
 	r := rec
 	prevSt := w.stagedShards[r.ShardID]
+	var (
+		copiedToArena bool
+		arenaStart    int
+	)
 	if r.Type == RecShardReset || r.Type == RecShardTruncate {
 		// Explicit baseline reset or suffix truncation: caller supplies the exact
 		// (Term, LSN, PrefixHash) to establish for this shard.
@@ -1530,20 +1556,40 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 		if err := checkTerm(prevSt, &r); err != nil {
 			return StagedAppend{}, err
 		}
-		expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+		var expectedHash uint64
+		if hasPrecomputed {
+			expectedHash = nextPrefixHashWithPayloadHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, payloadHash)
+		} else {
+			if len(r.Payload) > 0 {
+				arenaStart = len(w.pendingArena)
+				w.pendingArena = append(w.pendingArena, r.Payload...)
+				r.Payload = w.pendingArena[arenaStart:len(w.pendingArena):len(w.pendingArena)]
+				copiedToArena = true
+			} else {
+				r.Payload = nil
+			}
+			expectedHash = NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+		}
 		if r.PrefixHash == 0 {
 			r.PrefixHash = expectedHash
 		} else if r.PrefixHash != expectedHash {
+			if copiedToArena {
+				w.pendingArena = w.pendingArena[:arenaStart]
+			}
 			return StagedAppend{}, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
 		}
 	}
 
-	if len(r.Payload) > 0 {
-		start := len(w.pendingArena)
-		w.pendingArena = append(w.pendingArena, r.Payload...)
-		r.Payload = w.pendingArena[start:len(w.pendingArena):len(w.pendingArena)]
-	} else {
-		r.Payload = nil
+	if clonedPayload != nil {
+		r.Payload = clonedPayload
+	} else if !copiedToArena {
+		if len(r.Payload) > 0 {
+			start := len(w.pendingArena)
+			w.pendingArena = append(w.pendingArena, r.Payload...)
+			r.Payload = w.pendingArena[start:len(w.pendingArena):len(w.pendingArena)]
+		} else {
+			r.Payload = nil
+		}
 	}
 
 	if len(w.pending) == 0 {
@@ -1742,6 +1788,12 @@ func batchRawSize(recs []Record) (int, error) {
 	return total, nil
 }
 
+type stagedLargePayload struct {
+	payload []byte
+	hash    uint64
+	hasHash bool
+}
+
 // AppendBatchStaged atomically validates all recs, assigns their monotonic LSNs
 // and per-shard PrefixHashes, and stages them into the in-memory pending batch
 // under a single w.mu.Lock() acquisition without blocking on disk Fdatasync
@@ -1754,6 +1806,34 @@ func batchRawSize(recs []Record) (int, error) {
 func (w *WAL) AppendBatchStaged(recs []Record, forceSync bool) (StagedAppend, error) {
 	if len(recs) == 1 {
 		return w.AppendStaged(recs[0], forceSync)
+	}
+
+	var largePayloads []stagedLargePayload
+	if len(recs) > 1 && !w.closedAtomic.Load() && !w.haltedAtomic.Load() {
+		hasLarge := false
+		for i := range recs {
+			if len(recs[i].Payload) > walInlineArenaThreshold {
+				hasLarge = true
+				break
+			}
+		}
+		if hasLarge {
+			if _, sizeErr := batchRawSize(recs); sizeErr == nil {
+				largePayloads = make([]stagedLargePayload, len(recs))
+				for i := range recs {
+					if len(recs[i].Payload) <= walInlineArenaThreshold {
+						continue
+					}
+					cloned := bytes.Clone(recs[i].Payload)
+					lp := stagedLargePayload{payload: cloned}
+					if recs[i].Type != RecShardReset && recs[i].Type != RecShardTruncate {
+						lp.hash = xxhash.Sum64(cloned)
+						lp.hasHash = true
+					}
+					largePayloads[i] = lp
+				}
+			}
+		}
 	}
 
 	w.mu.Lock()
@@ -1785,7 +1865,7 @@ func (w *WAL) AppendBatchStaged(recs []Record, forceSync bool) (StagedAppend, er
 		}
 	}
 
-	prepared, addedBytes, lastLSN, err := w.prepareRecordsLocked(recs)
+	prepared, addedBytes, lastLSN, err := w.prepareRecordsLocked(recs, largePayloads)
 	if err != nil {
 		return StagedAppend{}, err
 	}
@@ -2119,25 +2199,53 @@ func checkTerm(prev ShardState, r *Record) error {
 	return nil
 }
 
-// prepareRecordsLocked validates and normalizes recs without mutating WAL state
-// so validation failures are completely atomic.
-func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error) {
+// prepareRecordsLocked validates and normalizes recs without mutating committed
+// WAL state so validation failures are completely atomic. Small payloads are
+// copied into w.pendingArena before hashing (and rolled back on error), while
+// large payloads use the slices already cloned and hashed off-lock.
+func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePayload) ([]Record, int, uint64, error) {
 	totalBytes := 0
 	nextLSN := w.stagedLSN
 	prepared := make([]Record, len(recs))
 	localShards := make(map[uint32]ShardState, len(recs))
+	arenaStart := len(w.pendingArena)
+	rollbackArena := func() {
+		if arenaStart == 0 && cap(w.pendingArena) > walScratchMaxCap {
+			w.pendingArena = nil
+		} else {
+			w.pendingArena = w.pendingArena[:arenaStart]
+		}
+	}
 
 	for i := range recs {
 		sz, err := encodedRecordSize(&recs[i])
 		if err != nil {
+			rollbackArena()
 			return nil, 0, 0, err
 		}
 		totalBytes += sz
 		if totalBytes > maxDecodableBatchRawBytes {
+			rollbackArena()
 			return nil, 0, 0, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, totalBytes, maxDecodableBatchRawBytes)
 		}
 
 		r := recs[i]
+		var (
+			precomputedHash uint64
+			hasPrecomputed  bool
+		)
+		if i < len(largePayloads) && largePayloads[i].payload != nil {
+			r.Payload = largePayloads[i].payload
+			precomputedHash = largePayloads[i].hash
+			hasPrecomputed = largePayloads[i].hasHash
+		} else if len(r.Payload) > 0 {
+			start := len(w.pendingArena)
+			w.pendingArena = append(w.pendingArena, r.Payload...)
+			r.Payload = w.pendingArena[start:len(w.pendingArena):len(w.pendingArena)]
+		} else {
+			r.Payload = nil
+		}
+
 		prevSt, ok := localShards[r.ShardID]
 		if !ok {
 			prevSt = w.stagedShards[r.ShardID]
@@ -2151,6 +2259,7 @@ func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error)
 				if r.LSN == 0 {
 					r.LSN = prevSt.DurableLSN + 1
 				} else if r.LSN <= prevSt.DurableLSN {
+					rollbackArena()
 					return nil, 0, 0, fmt.Errorf("%w: shard %d got %d, last %d", ErrNonMonotonicLSN, r.ShardID, r.LSN, prevSt.DurableLSN)
 				}
 				if r.LSN > nextLSN {
@@ -2162,24 +2271,30 @@ func (w *WAL) prepareRecordsLocked(recs []Record) ([]Record, int, uint64, error)
 					r.LSN = nextLSN
 				} else {
 					if r.LSN <= nextLSN {
+						rollbackArena()
 						return nil, 0, 0, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, nextLSN)
 					}
 					nextLSN = r.LSN
 				}
 			}
 			if err := checkTerm(prevSt, &r); err != nil {
+				rollbackArena()
 				return nil, 0, 0, err
 			}
-			expectedHash := NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+			var expectedHash uint64
+			if hasPrecomputed {
+				expectedHash = nextPrefixHashWithPayloadHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, precomputedHash)
+			} else {
+				expectedHash = NextPrefixHash(prevSt.PrefixHash, r.Term, r.LSN, r.Type, r.Payload)
+			}
 			if r.PrefixHash == 0 {
 				r.PrefixHash = expectedHash
 			} else if r.PrefixHash != expectedHash {
+				rollbackArena()
 				return nil, 0, 0, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
 			}
 		}
 
-		// Payload is copied into w.pendingArena during commitStagedLocked (after
-		// any pre-commit flush) so validation remains atomic without per-record allocs.
 		localShards[r.ShardID] = ShardState{
 			ShardID:    r.ShardID,
 			LastTerm:   r.Term,
@@ -2201,15 +2316,6 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 	}
 	doneCh := w.pendingDone
 
-	for i := range prepared {
-		if len(prepared[i].Payload) > 0 {
-			start := len(w.pendingArena)
-			w.pendingArena = append(w.pendingArena, prepared[i].Payload...)
-			prepared[i].Payload = w.pendingArena[start:len(w.pendingArena):len(w.pendingArena)]
-		} else {
-			prepared[i].Payload = nil
-		}
-	}
 	w.pending = append(w.pending, prepared...)
 	w.pendingBytes += addedBytes
 	w.stagedSeq += uint64(len(prepared))

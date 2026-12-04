@@ -46,6 +46,9 @@ const (
 	// maxDecodableBatchRawBytes caps single-batch allocation during recovery so
 	// a corrupted RawLen header cannot trigger an OOM panic.
 	maxDecodableBatchRawBytes = 128 << 20
+	// minLZ4BatchBytes skips LZ4 compression attempts on tiny batch frames
+	// where compression overhead rarely pays off.
+	minLZ4BatchBytes = 512
 	// maxSegmentBytes caps segment size so uint32 shard offsets in the footer
 	// cannot overflow.
 	maxSegmentBytes int64 = math.MaxUint32 - (64 << 20)
@@ -560,8 +563,9 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 	}
 	sc.rawBuf = raw
 
+	tryLZ4 := useLZ4 && len(raw) >= minLZ4BatchBytes
 	bound := 0
-	if useLZ4 {
+	if tryLZ4 {
 		bound = lz4.CompressBlockBound(len(raw))
 	}
 	neededPayloadCap := len(raw)
@@ -582,7 +586,7 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 	if len(commits) > 0 {
 		flags |= batchFlagHasCommits
 	}
-	if useLZ4 && bound > 0 {
+	if tryLZ4 && bound > 0 {
 		n, compErr := sc.lz4Comp.CompressBlock(raw, frameBuf[BatchHeaderSize:BatchHeaderSize+bound])
 		if compErr == nil && n > 0 && n < len(raw) {
 			payloadLen = n

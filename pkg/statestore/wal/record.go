@@ -120,33 +120,20 @@ func DecodeTermBarrier(b []byte) (TermBarrierPayload, error) {
 	}, nil
 }
 
+func nextPrefixHashWithPayloadHash(prevHash, term, lsn uint64, recType RecordType, payloadHash uint64) uint64 {
+	var buf [33]byte
+	binary.LittleEndian.PutUint64(buf[0:8], prevHash)
+	binary.LittleEndian.PutUint64(buf[8:16], term)
+	binary.LittleEndian.PutUint64(buf[16:24], lsn)
+	buf[24] = byte(recType)
+	binary.LittleEndian.PutUint64(buf[25:33], payloadHash)
+	return xxhash.Sum64(buf[:])
+}
+
 // NextPrefixHash computes the deterministic per-shard prefix hash chain:
-// xxhash64(prevHash || term || lsn || type || payload).
+// xxhash64(prevHash || term || lsn || type || xxhash64(payload)).
 func NextPrefixHash(prevHash, term, lsn uint64, recType RecordType, payload []byte) uint64 {
-	const (
-		hdrSize         = 25
-		maxStackPayload = 4096
-	)
-	if len(payload) <= maxStackPayload {
-		var buf [hdrSize + maxStackPayload]byte
-		binary.LittleEndian.PutUint64(buf[0:8], prevHash)
-		binary.LittleEndian.PutUint64(buf[8:16], term)
-		binary.LittleEndian.PutUint64(buf[16:24], lsn)
-		buf[24] = byte(recType)
-		copy(buf[hdrSize:], payload)
-		return xxhash.Sum64(buf[:hdrSize+len(payload)])
-	}
-
-	var hdr [hdrSize]byte
-	binary.LittleEndian.PutUint64(hdr[0:8], prevHash)
-	binary.LittleEndian.PutUint64(hdr[8:16], term)
-	binary.LittleEndian.PutUint64(hdr[16:24], lsn)
-	hdr[24] = byte(recType)
-
-	d := xxhash.New()
-	_, _ = d.Write(hdr[:])
-	_, _ = d.Write(payload)
-	return d.Sum64()
+	return nextPrefixHashWithPayloadHash(prevHash, term, lsn, recType, xxhash.Sum64(payload))
 }
 
 // Per-record binary layout inside an uncompressed batch body:

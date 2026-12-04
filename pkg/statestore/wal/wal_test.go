@@ -6514,3 +6514,148 @@ func TestWALAppendBatchStaged(t *testing.T) {
 		}
 	})
 }
+
+func TestWALConcurrentLargeAndSmallAppendStaged(t *testing.T) {
+	rng := sim.NewRand(9201)
+	fs := sim.NewSimFS(rng)
+	clk := sim.NewSimClock(time.Time{})
+
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithWALDelay(0),
+		wal.WithSegmentBytes(64<<20),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	const (
+		largeSize  = 8 << 20
+		smallSize  = 512
+		largeCount = 3
+		smallCount = 48
+	)
+
+	largePayloads := make([][]byte, largeCount)
+	for i := range largePayloads {
+		buf := make([]byte, largeSize)
+		binary.LittleEndian.PutUint64(buf[0:8], uint64(i+1))
+		binary.LittleEndian.PutUint64(buf[len(buf)-8:], uint64(0xCAFE0000+i))
+		largePayloads[i] = buf
+	}
+	smallPayloads := make([][]byte, smallCount)
+	for i := range smallPayloads {
+		buf := make([]byte, smallSize)
+		binary.LittleEndian.PutUint64(buf[0:8], uint64(0xBEEF0000+i))
+		smallPayloads[i] = buf
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var prevHash uint64
+		for i, p := range largePayloads {
+			cp := bytes.Clone(p)
+			sa, err := w.AppendStaged(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: cp,
+			}, false)
+			if err != nil {
+				errCh <- fmt.Errorf("large %d AppendStaged: %w", i, err)
+				return
+			}
+			cp[0] ^= 0xFF
+			prevHash = wal.NextPrefixHash(prevHash, 1, sa.LSN, wal.RecSaveStep, p)
+			if sa.PrefixHash != prevHash {
+				errCh <- fmt.Errorf("large %d PrefixHash=0x%x want 0x%x", i, sa.PrefixHash, prevHash)
+				return
+			}
+			if err := w.WaitDurable(sa); err != nil {
+				errCh <- fmt.Errorf("large %d WaitDurable: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var prevHash uint64
+		for i, p := range smallPayloads {
+			cp := bytes.Clone(p)
+			sa, err := w.AppendStaged(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: cp,
+			}, false)
+			if err != nil {
+				errCh <- fmt.Errorf("small %d AppendStaged: %w", i, err)
+				return
+			}
+			cp[0] ^= 0xFF
+			prevHash = wal.NextPrefixHash(prevHash, 1, sa.LSN, wal.RecSaveStep, p)
+			if sa.PrefixHash != prevHash {
+				errCh <- fmt.Errorf("small %d PrefixHash=0x%x want 0x%x", i, sa.PrefixHash, prevHash)
+				return
+			}
+			if err := w.WaitDurable(sa); err != nil {
+				errCh <- fmt.Errorf("small %d WaitDurable: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w2, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithSegmentBytes(64<<20),
+	)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	checkShard := func(shardID uint32, want [][]byte) {
+		t.Helper()
+		var got []wal.Record
+		if err := w2.ReplayShard(shardID, 1, func(r wal.Record) error {
+			got = append(got, r)
+			return nil
+		}); err != nil {
+			t.Fatalf("ReplayShard(%d): %v", shardID, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("shard %d got %d records, want %d", shardID, len(got), len(want))
+		}
+		var prev uint64
+		for i, r := range got {
+			if !bytes.Equal(r.Payload, want[i]) {
+				t.Fatalf("shard %d rec %d payload mismatch", shardID, i)
+			}
+			prev = wal.NextPrefixHash(prev, r.Term, r.LSN, r.Type, r.Payload)
+			if r.PrefixHash != prev {
+				t.Fatalf("shard %d rec %d PrefixHash=0x%x want 0x%x", shardID, i, r.PrefixHash, prev)
+			}
+		}
+	}
+
+	checkShard(1, largePayloads)
+	checkShard(2, smallPayloads)
+}

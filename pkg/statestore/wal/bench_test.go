@@ -312,3 +312,62 @@ func BenchmarkWALAppend256WorkersTwal2ms(b *testing.B) {
 func BenchmarkWALAppendStaged256WorkersTwal0(b *testing.B) {
 	benchmarkWALAppendWorkers(b, 0, 256, true)
 }
+
+func BenchmarkWALAppendStagedSmallNoFlush(b *testing.B) {
+	fs := sim.NewSimFS(sim.NewRand(7))
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithWALDelay(time.Hour),
+		wal.WithMaxBatchBytes(16<<20),
+		wal.WithSegmentBytes(64<<20),
+	)
+	if err != nil {
+		b.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	const payloadSize = 512
+	payload := makeBenchStepPayload(payloadSize)
+	reclaimAll := func(uint32) uint64 { return ^uint64(0) }
+
+	// Warm up arena & shard map.
+	for i := uint32(0); i < 16; i++ {
+		if _, err := w.AppendStaged(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: i,
+			Term:    1,
+			Payload: payload,
+		}, false); err != nil {
+			b.Fatalf("warmup: %v", err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		b.Fatalf("warmup flush: %v", err)
+	}
+
+	b.SetBytes(payloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 && i&1023 == 0 {
+			b.StopTimer()
+			if err := w.Flush(); err != nil {
+				b.Fatalf("Flush: %v", err)
+			}
+			if _, err := w.Reclaim(reclaimAll, 0); err != nil {
+				b.Fatalf("Reclaim: %v", err)
+			}
+			b.StartTimer()
+		}
+		if _, err := w.AppendStaged(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: uint32(i & 15),
+			Term:    1,
+			Payload: payload,
+		}, false); err != nil {
+			b.Fatalf("AppendStaged: %v", err)
+		}
+	}
+	b.StopTimer()
+}
