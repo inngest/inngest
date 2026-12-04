@@ -448,64 +448,117 @@ func (f *Follower) overlapPrefixAnchorVerifiedLocked(records []wal.Record, apply
 	return true
 }
 
-func (f *Follower) verifyOverlapRecordLocked(rec wal.Record, anchorVerified bool) (bool, string) {
-	if rec.ShardID != f.shardID {
-		return false, fmt.Sprintf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
+type walRecordCheck struct {
+	term       uint64
+	prefixHash uint64
+	found      bool
+}
+
+func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerified bool) (bool, string) {
+	var missing []wal.Record
+	var minMissingLSN, maxMissingLSN uint64
+
+	// Pass 1: verify overlapping records that can be resolved in O(1) from the
+	// durable tip or in-memory history, collecting records that need WAL lookup.
+	for _, rec := range records {
+		if rec.ShardID != f.shardID {
+			return false, fmt.Sprintf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
+		}
+		if rec.LSN == f.durableLSN {
+			if f.lastTerm != 0 && rec.Term != f.lastTerm {
+				return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, f.lastTerm)
+			}
+			if rec.PrefixHash != 0 && f.prefixHash != 0 && rec.PrefixHash != f.prefixHash {
+				return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, f.prefixHash)
+			}
+			continue
+		}
+		if hist, ok := f.recentHistory[rec.LSN]; ok {
+			if hist.term != 0 && rec.Term != hist.term {
+				return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, hist.term)
+			}
+			if rec.PrefixHash != 0 && hist.prefixHash != 0 && rec.PrefixHash != hist.prefixHash {
+				return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, hist.prefixHash)
+			}
+			continue
+		}
+		if rec.Term > f.lastTerm {
+			return false, fmt.Sprintf("overlap term %d exceeds local last term %d at lsn %d", rec.Term, f.lastTerm, rec.LSN)
+		}
+		if f.wal == nil {
+			if anchorVerified {
+				continue
+			}
+			return false, fmt.Sprintf("unable to verify overlapping record at lsn %d against local history", rec.LSN)
+		}
+		missing = append(missing, rec)
+		if rec.LSN > 0 {
+			if minMissingLSN == 0 || rec.LSN < minMissingLSN {
+				minMissingLSN = rec.LSN
+			}
+			if rec.LSN > maxMissingLSN {
+				maxMissingLSN = rec.LSN
+			}
+		}
 	}
-	if rec.LSN == f.durableLSN {
-		if f.lastTerm != 0 && rec.Term != f.lastTerm {
-			return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, f.lastTerm)
-		}
-		if rec.PrefixHash != 0 && f.prefixHash != 0 && rec.PrefixHash != f.prefixHash {
-			return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, f.prefixHash)
-		}
+
+	if len(missing) == 0 {
 		return true, ""
 	}
-	if hist, ok := f.recentHistory[rec.LSN]; ok {
-		if hist.term != 0 && rec.Term != hist.term {
-			return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, hist.term)
+
+	// Pass 2: run at most one batched WAL range scan for all out-of-history
+	// overlapping records instead of scanning the WAL once per record.
+	var walMeta map[uint64]walRecordCheck
+	var walErr error
+	if maxMissingLSN > 0 {
+		walMeta = make(map[uint64]walRecordCheck, len(missing))
+		for _, rec := range missing {
+			if rec.LSN > 0 {
+				walMeta[rec.LSN] = walRecordCheck{}
+			}
 		}
-		if rec.PrefixHash != 0 && hist.prefixHash != 0 && rec.PrefixHash != hist.prefixHash {
-			return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, hist.prefixHash)
-		}
-		return true, ""
-	}
-	if rec.Term > f.lastTerm {
-		return false, fmt.Sprintf("overlap term %d exceeds local last term %d at lsn %d", rec.Term, f.lastTerm, rec.LSN)
-	}
-	if f.wal != nil {
-		found := false
-		var walRec wal.Record
-		err := f.wal.ReplayShardRange(f.shardID, rec.LSN, rec.LSN, func(r wal.Record) error {
-			if r.LSN == rec.LSN {
-				walRec = r
-				found = true
+		walErr = f.wal.ReplayShardRange(f.shardID, minMissingLSN, maxMissingLSN, func(r wal.Record) error {
+			if _, wanted := walMeta[r.LSN]; wanted {
+				walMeta[r.LSN] = walRecordCheck{
+					term:       r.Term,
+					prefixHash: r.PrefixHash,
+					found:      true,
+				}
 			}
 			return nil
 		})
-		if err == nil && found {
-			if walRec.Term != rec.Term {
-				return false, fmt.Sprintf("overlap wal term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, walRec.Term)
-			}
-			if rec.PrefixHash != 0 && walRec.PrefixHash != 0 && rec.PrefixHash != walRec.PrefixHash {
-				return false, fmt.Sprintf("overlap wal prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, walRec.PrefixHash)
-			}
-			return true, ""
-		}
-		if anchor, ok := walShardResetAnchor(f.wal, f.shardID); ok && anchor.LSN == rec.LSN {
-			if anchor.Term != rec.Term {
-				return false, fmt.Sprintf("overlap wal reset anchor term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, anchor.Term)
-			}
-			if rec.PrefixHash != 0 && anchor.PrefixHash != 0 && rec.PrefixHash != anchor.PrefixHash {
-				return false, fmt.Sprintf("overlap wal reset anchor prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, anchor.PrefixHash)
-			}
-			return true, ""
-		}
 	}
-	if anchorVerified {
-		return true, ""
+
+	resetAnchor, hasResetAnchor := walShardResetAnchor(f.wal, f.shardID)
+
+	for _, rec := range missing {
+		if walErr == nil {
+			if meta, ok := walMeta[rec.LSN]; ok && meta.found {
+				if meta.term != rec.Term {
+					return false, fmt.Sprintf("overlap wal term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, meta.term)
+				}
+				if rec.PrefixHash != 0 && meta.prefixHash != 0 && rec.PrefixHash != meta.prefixHash {
+					return false, fmt.Sprintf("overlap wal prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, meta.prefixHash)
+				}
+				continue
+			}
+		}
+		if hasResetAnchor && resetAnchor.LSN == rec.LSN {
+			if resetAnchor.Term != rec.Term {
+				return false, fmt.Sprintf("overlap wal reset anchor term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, resetAnchor.Term)
+			}
+			if rec.PrefixHash != 0 && resetAnchor.PrefixHash != 0 && rec.PrefixHash != resetAnchor.PrefixHash {
+				return false, fmt.Sprintf("overlap wal reset anchor prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, resetAnchor.PrefixHash)
+			}
+			continue
+		}
+		if anchorVerified {
+			continue
+		}
+		return false, fmt.Sprintf("unable to verify overlapping record at lsn %d against local history", rec.LSN)
 	}
-	return false, fmt.Sprintf("unable to verify overlapping record at lsn %d against local history", rec.LSN)
+
+	return true, ""
 }
 
 // SyncFromStore refreshes cached WAL watermarks from the backing store (for
@@ -987,7 +1040,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		}
 		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
 		if !anchorVerified {
-			if ok, _ := f.verifyOverlapRecordLocked(batch.Records[0], false); !ok {
+			if ok, _ := f.verifyOverlapRecordsLocked(batch.Records[:1], false); !ok {
 				if err := f.executeTruncationLocked(0, 0, 0); err != nil {
 					f.needsCatchup = true
 					return ReplAckMsg{
@@ -1136,25 +1189,22 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		// compacted away by a snapshot or WAL reset.
 		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
 
-		for i := 0; i < applyStart; i++ {
-			rec := batch.Records[i]
-			if ok, reason := f.verifyOverlapRecordLocked(rec, anchorVerified); !ok {
-				if f.store != nil {
-					return f.needTruncateAckLocked(reason)
-				}
-				f.needsCatchup = true
-				return ReplAckMsg{
-					ShardID:     f.shardID,
-					Epoch:       f.epoch,
-					Term:        f.term,
-					OK:          false,
-					NeedCatchup: true,
-					LastTerm:    f.lastTerm,
-					DurableLSN:  f.durableLSN,
-					AppliedLSN:  f.appliedLSN,
-					PrefixHash:  f.prefixHash,
-					ErrMsg:      reason,
-				}
+		if ok, reason := f.verifyOverlapRecordsLocked(batch.Records[:applyStart], anchorVerified); !ok {
+			if f.store != nil {
+				return f.needTruncateAckLocked(reason)
+			}
+			f.needsCatchup = true
+			return ReplAckMsg{
+				ShardID:     f.shardID,
+				Epoch:       f.epoch,
+				Term:        f.term,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    f.lastTerm,
+				DurableLSN:  f.durableLSN,
+				AppliedLSN:  f.appliedLSN,
+				PrefixHash:  f.prefixHash,
+				ErrMsg:      reason,
 			}
 		}
 		f.markVerifiedLocked(batch.Term, batch.Records[applyStart-1].LSN)
