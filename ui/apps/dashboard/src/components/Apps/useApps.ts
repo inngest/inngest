@@ -16,6 +16,8 @@ export type FlattenedApp = Omit<
   'latestSync' | 'functions'
 > & {
   __typename?: 'App';
+  /** Set from the authoritative Compute hosting signal when available. */
+  isDeployedOnInngest?: boolean;
   lastSyncedAt?: Date;
   error?: string | null;
   framework?: string | null;

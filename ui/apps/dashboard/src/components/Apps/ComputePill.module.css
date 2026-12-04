@@ -1,0 +1,34 @@
+.computePill {
+  --pill-fill: rgb(var(--color-background-canvas-subtle));
+  --pill-edge: rgb(var(--color-border-subtle));
+  background:
+    linear-gradient(var(--pill-fill), var(--pill-fill)) padding-box,
+    linear-gradient(
+      110deg,
+      var(--pill-edge) 30%,
+      rgb(var(--color-quaternary-cool-moderate)) 43%,
+      rgb(var(--color-secondary-moderate)) 55%,
+      var(--pill-edge) 70%
+    ) border-box;
+  background-size: 300% 100%;
+  background-position: 100% 50%;
+}
+
+:global(.dark) .computePill {
+  --pill-fill: rgb(var(--color-carbon-900));
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .computePill:hover {
+    animation: computeSheen 1.2s ease-in-out both;
+  }
+}
+
+@keyframes computeSheen {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
