@@ -8,7 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/loops"
-	"github.com/inngest/inngest/pkg/execution/state"
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -20,7 +20,7 @@ type LoopInboxAuthResolver func(ctx context.Context) (accountID uuid.UUID, err e
 
 // StateLoopInboxProviderOptions configures NewStateLoopInboxProvider.
 type StateLoopInboxProviderOptions struct {
-	State     state.Manager
+	State     statev2.StateLoader
 	LoopInbox loops.InboxStore
 	Auth      LoopInboxAuthResolver
 }
@@ -37,7 +37,7 @@ func NewStateLoopInboxProvider(opts StateLoopInboxProviderOptions) LoopInboxProv
 }
 
 type stateLoopInboxProvider struct {
-	state     state.Manager
+	state     statev2.StateLoader
 	loopInbox loops.InboxStore
 	auth      LoopInboxAuthResolver
 }
@@ -48,18 +48,26 @@ func (p *stateLoopInboxProvider) GetLoopInbox(ctx context.Context, runID ulid.UL
 		return nil, err
 	}
 
+	if p.state == nil {
+		return nil, errors.New("loop inbox provider state is nil")
+	}
+
 	// only the metadata is read.  a full load reads every step output of the
 	// run, and the SDK calls this on every request.
-	md, err := p.state.Metadata(ctx, accountID, runID)
-	if errors.Is(err, state.ErrRunNotFound) {
+	md, err := p.state.LoadMetadata(ctx, statev2.ID{
+		RunID: runID,
+		Tenant: statev2.Tenant{
+			AccountID: accountID,
+		},
+	}, statev2.OmitStackAndStepMetrics())
+	if statev2.IsRunNotFound(err) {
 		return nil, fmt.Errorf("%w: %v", ErrLoopRunStateGone, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("error loading loop run metadata: %w", err)
 	}
 
-	id := md.Identifier
-	tenant := domain.NewTenant(id.AccountID, id.WorkspaceID)
+	tenant := domain.NewTenant(md.ID.Tenant.AccountID, md.ID.Tenant.EnvID)
 	snap, err := p.loopInbox.LoadSnapshot(ctx, tenant, runID)
 	if errors.Is(err, loops.ErrSnapshotNotFound) {
 		return []loops.InboxEvent{}, nil

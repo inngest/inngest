@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/debounce"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	"github.com/inngest/inngest/pkg/execution/state"
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	pb "github.com/inngest/inngest/proto/gen/debug/v1"
 	"google.golang.org/grpc"
@@ -59,7 +59,7 @@ type Opts struct {
 	ItemReader       queue.QueueItemReader
 	PartitionReader  queue.QueuePartitionReader
 	BacklogReader    queue.QueueBacklogReader
-	State            state.Manager
+	State            statev2.RunService
 	Cron             cron.CronManager
 	PauseManager     pauses.Manager
 	CapacityManager  constraintapi.CapacityManager
@@ -92,7 +92,7 @@ type debugAPI struct {
 	itemReader    queue.QueueItemReader
 	partReader    queue.QueuePartitionReader
 	backlogReader queue.QueueBacklogReader
-	state         state.Manager
+	state         statev2.RunService
 	croner        cron.CronManager
 	pm            pauses.Manager
 	cm            constraintapi.CapacityManager

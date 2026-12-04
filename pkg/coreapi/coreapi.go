@@ -24,7 +24,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/runner"
-	"github.com/inngest/inngest/pkg/execution/state"
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/headers"
 	"github.com/inngest/inngest/pkg/history_reader"
 	"github.com/inngest/inngest/pkg/logger"
@@ -44,7 +44,7 @@ type Options struct {
 	Config         config.Config
 	Logger         logger.Logger
 	Runner         runner.Runner
-	State          state.Manager
+	State          statev2.RunService
 	QueueReader    queue.RunQueueReader
 	EventHandler   api.EventHandler
 	Executor       execution.Executor
@@ -138,7 +138,7 @@ type CoreAPI struct {
 	config   config.Config
 	log      logger.Logger
 	server   *http.Server
-	state    state.Manager
+	state    statev2.RunService
 	runner   runner.Runner
 	resolver *resolvers.Resolver
 }
@@ -178,8 +178,22 @@ func (a CoreAPI) GetActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find this run
-	state, err := a.state.Load(ctx, consts.DevServerAccountID, *runID)
+	if a.state == nil {
+		_ = publicerr.WriteHTTP(w, publicerr.Error{
+			Status:  500,
+			Message: "no state manager configured",
+		})
+		return
+	}
+
+	// Load metadata first so we have the full statev2.ID (including FunctionID)
+	// and can detect runs whose state has been removed.
+	md, err := a.state.LoadMetadata(ctx, statev2.ID{
+		RunID: *runID,
+		Tenant: statev2.Tenant{
+			AccountID: consts.DevServerAccountID,
+		},
+	}, statev2.OmitStackAndStepMetrics())
 	if err != nil {
 		_ = publicerr.WriteHTTP(w, publicerr.Error{
 			Status:  410,
@@ -189,7 +203,18 @@ func (a CoreAPI) GetActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	actions := state.Actions()
+	actions, err := a.state.LoadSteps(ctx, md.ID)
+	if err != nil {
+		_ = publicerr.WriteHTTP(w, publicerr.Error{
+			Status:  410,
+			Message: fmt.Sprintf("runtime state is no longer available for runID: %s", runID),
+			Err:     err,
+		})
+		return
+	}
+	if actions == nil {
+		actions = map[string]json.RawMessage{}
+	}
 	_ = json.NewEncoder(w).Encode(actions)
 }
 
@@ -231,8 +256,22 @@ func (a CoreAPI) GetEventBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find this run
-	state, err := a.state.Load(ctx, consts.DevServerAccountID, *runID)
+	if a.state == nil {
+		_ = publicerr.WriteHTTP(w, publicerr.Error{
+			Status:  500,
+			Message: "no state manager configured",
+		})
+		return
+	}
+
+	// Load metadata first so we have the full statev2.ID (including FunctionID)
+	// before fetching the run's event batch.
+	md, err := a.state.LoadMetadata(ctx, statev2.ID{
+		RunID: *runID,
+		Tenant: statev2.Tenant{
+			AccountID: consts.DevServerAccountID,
+		},
+	}, statev2.OmitStackAndStepMetrics())
 	if err != nil {
 		_ = publicerr.WriteHTTP(w, publicerr.Error{
 			Status:  410,
@@ -242,7 +281,18 @@ func (a CoreAPI) GetEventBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events := state.Events()
+	events, err := a.state.LoadEvents(ctx, md.ID)
+	if err != nil {
+		_ = publicerr.WriteHTTP(w, publicerr.Error{
+			Status:  410,
+			Message: fmt.Sprintf("runtime state is no longer available for runID: %s", runID),
+			Err:     err,
+		})
+		return
+	}
+	if events == nil {
+		events = []json.RawMessage{}
+	}
 	_ = json.NewEncoder(w).Encode(events)
 }
 

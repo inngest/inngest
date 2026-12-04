@@ -10,7 +10,6 @@ import (
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/realtime"
-	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
@@ -228,7 +227,6 @@ type redisState struct {
 	Unsharded  *redis_state.UnshardedClient
 	Sharded    *redis_state.ShardedClient
 	Pauses     pauses.Manager
-	State      state.Manager
 	RunService sv2.RunService
 }
 
@@ -250,18 +248,21 @@ func newRedisState(
 	})
 
 	pauseMgr := pauses.NewPauseStoreManager(unsharded)
-	sm, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
-	if err != nil {
-		return redisState{}, err
-	}
 
-	var runService sv2.RunService
+	var (
+		runService sv2.RunService
+		err        error
+	)
 	if opts.UseStatestore {
 		runService, err = newEmbeddedStatestoreRunService(opts, pauseMgr, log, lifecycle)
 		if err != nil {
 			return redisState{}, err
 		}
 	} else {
+		sm, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
+		if err != nil {
+			return redisState{}, err
+		}
 		runService = redis_state.MustRunServiceV2(sm)
 	}
 
@@ -269,7 +270,6 @@ func newRedisState(
 		Unsharded:  unsharded,
 		Sharded:    sharded,
 		Pauses:     pauseMgr,
-		State:      sm,
 		RunService: runService,
 	}, nil
 }

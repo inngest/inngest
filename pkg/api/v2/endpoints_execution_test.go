@@ -15,9 +15,9 @@ import (
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/loops"
-	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/oklog/ulid/v2"
 	"github.com/redis/rueidis"
 	"github.com/stretchr/testify/require"
@@ -44,11 +44,12 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 	})
 	sm, err := redis_state.New(ctx, redis_state.WithShardedClient(sc), redis_state.WithPauseDeleter(redis_state.NewPauseStore(uc)))
 	require.NoError(t, err)
+	runService := redis_state.MustRunServiceV2(sm)
 
 	inboxStore := loops.NewInboxStore(kvredis.New(rc, "{kv}:"))
 	handler, err := NewHTTPHandler(ctx, ServiceOptions{
 		LoopInbox: NewStateLoopInboxProvider(StateLoopInboxProviderOptions{
-			State:     sm,
+			State:     runService,
 			LoopInbox: inboxStore,
 			Auth: func(ctx context.Context) (uuid.UUID, error) {
 				return consts.DevServerAccountID, nil
@@ -63,14 +64,19 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 	loopID := ulid.Make()
 	tenant := domain.NewTenant(consts.DevServerAccountID, wsID)
 
-	_, err = sm.New(ctx, state.Input{
-		Identifier: state.Identifier{
-			RunID:       runID,
-			WorkflowID:  fnID,
-			AccountID:   consts.DevServerAccountID,
-			WorkspaceID: wsID,
+	_, err = runService.Create(ctx, statev2.CreateState{
+		Metadata: statev2.Metadata{
+			ID: statev2.ID{
+				RunID:      runID,
+				FunctionID: fnID,
+				Tenant: statev2.Tenant{
+					AccountID: consts.DevServerAccountID,
+					EnvID:     wsID,
+				},
+			},
+			Config: *statev2.InitConfig(&statev2.Config{}),
 		},
-		EventBatchData: []map[string]any{{"name": "app/test"}},
+		Events: []json.RawMessage{json.RawMessage(`{"name":"app/test"}`)},
 	})
 	require.NoError(t, err)
 
@@ -177,14 +183,14 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 	})
 }
 
-// failingStateManager fails every Metadata call with err.
-type failingStateManager struct {
-	state.Manager
+// failingStateLoader fails every LoadMetadata call with err.
+type failingStateLoader struct {
+	statev2.StateLoader
 	err error
 }
 
-func (m failingStateManager) Metadata(context.Context, uuid.UUID, ulid.ULID) (*state.Metadata, error) {
-	return nil, m.err
+func (m failingStateLoader) LoadMetadata(context.Context, statev2.ID, ...statev2.LoadMetadataOption) (statev2.Metadata, error) {
+	return statev2.Metadata{}, m.err
 }
 
 // TestGetLoopInboxStateErrors checks that only a run that is gone is reported
@@ -194,7 +200,7 @@ func TestGetLoopInboxStateErrors(t *testing.T) {
 	ctx := context.Background()
 	get := func(err error) error {
 		p := NewStateLoopInboxProvider(StateLoopInboxProviderOptions{
-			State: failingStateManager{
+			State: failingStateLoader{
 				err: err,
 			},
 			Auth: func(ctx context.Context) (uuid.UUID, error) {
@@ -205,7 +211,10 @@ func TestGetLoopInboxStateErrors(t *testing.T) {
 		return err
 	}
 
-	err := get(fmt.Errorf("failed to load metadata: %w", state.ErrRunNotFound))
+	err := get(fmt.Errorf("failed to load metadata: %w", statev2.ErrRunNotFound))
+	require.ErrorIs(t, err, ErrLoopRunStateGone)
+
+	err = get(fmt.Errorf("failed to load metadata: %w", statev2.ErrMetadataNotFound))
 	require.ErrorIs(t, err, ErrLoopRunStateGone)
 
 	err = get(errors.New("i/o timeout"))

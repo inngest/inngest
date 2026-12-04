@@ -27,7 +27,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/history"
 	"github.com/inngest/inngest/pkg/execution/runner"
-	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/inngest"
 	inngestversion "github.com/inngest/inngest/pkg/inngest/version"
 	"github.com/inngest/inngest/pkg/logger"
@@ -54,7 +53,6 @@ type devserverParams struct {
 	Clients    *redisClients
 	History    history.Driver
 	DualWrite  *dualWrite
-	State      state.Manager
 	Executor   execution.Executor
 	Semaphores constraintapi.SemaphoreManager
 	Croner     cron.CronManager
@@ -77,7 +75,6 @@ func newDevserver(p devserverParams) *devserver {
 		stepLimitOverrides:      p.Limits.steps,
 		stateSizeLimitOverrides: p.Limits.stateSize,
 		Runner:                  p.Runner,
-		State:                   p.State,
 		Executor:                p.Executor,
 		SemaphoreManager:        p.Semaphores,
 		publisher:               p.Publisher,
@@ -111,7 +108,6 @@ type devserver struct {
 
 	// Runner stores the Runner
 	Runner           runner.Runner
-	State            state.Manager
 	Executor         execution.Executor
 	SemaphoreManager constraintapi.SemaphoreManager
 	publisher        pubsub.Publisher

@@ -40,7 +40,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/runner"
-	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -110,7 +109,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		Config:         p.Opts.Config,
 		Logger:         p.Log,
 		Runner:         p.Runner,
-		State:          p.Devserver.State,
+		State:          p.RunService,
 		QueueReader:    p.Queue,
 		EventHandler:   p.Devserver.HandleEvent,
 		Executor:       p.Executor,
@@ -279,7 +278,7 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 		}),
 		LoopStates: loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 		LoopInbox: apiv2.NewStateLoopInboxProvider(apiv2.StateLoopInboxProviderOptions{
-			State:     p.Devserver.State,
+			State:     p.RunService,
 			LoopInbox: loops.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 			Auth: func(ctx context.Context) (uuid.UUID, error) {
 				return consts.DevServerAccountID, nil
@@ -323,7 +322,7 @@ type debugAPIParams struct {
 	Log        logger.Logger
 	CQRS       cqrs.Manager
 	Queue      queueProcessor
-	State      state.Manager
+	RunService sv2.RunService
 	Croner     cron.CronManager
 	Registry   queue.ShardRegistryController
 	Pauses     pauses.Manager
@@ -343,7 +342,7 @@ func newDebugAPITask(p debugAPIParams) servicefx.Task {
 		ItemReader:       p.Queue,
 		PartitionReader:  p.Queue,
 		BacklogReader:    p.Queue,
-		State:            p.State,
+		State:            p.RunService,
 		Cron:             p.Croner,
 		ShardRegistry:    p.Registry,
 		Port:             p.Opts.DebugAPIPort,

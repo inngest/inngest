@@ -3,10 +3,9 @@ package apiutil
 import (
 	"context"
 	"fmt"
-	"github.com/google/uuid"
 
-	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/google/uuid"
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/publicerr"
 	"github.com/oklog/ulid/v2"
 )
@@ -31,28 +30,35 @@ type InvokeAPIResponse struct {
 }
 
 // CancelRun cancels a run for a given run ID, returning consistent errors for public APIs
-func CancelRun(ctx context.Context, sm state.Manager, accountId uuid.UUID, runID ulid.ULID) error {
+func CancelRun(ctx context.Context, sm statev2.RunService, accountID uuid.UUID, runID ulid.ULID) error {
 	if sm == nil {
 		return fmt.Errorf("no state manager supplied to cancel run")
 	}
 
-	md, err := sm.Metadata(ctx, accountId, runID)
+	md, err := sm.LoadMetadata(ctx, statev2.ID{
+		RunID: runID,
+		Tenant: statev2.Tenant{
+			AccountID: accountID,
+		},
+	}, statev2.OmitStackAndStepMetrics())
 	if err != nil {
+		if statev2.IsRunNotFound(err) {
+			return publicerr.Error{
+				Message: "A function run with the given ID could not be found",
+				Status:  404,
+			}
+		}
 		return publicerr.Error{
-			Message: "A function run with the given ID could not be found",
-			Status:  404,
+			Message: "There was an error cancelling your function",
+			Err:     err,
+			Status:  500,
 		}
 	}
-	switch md.Status {
-	case enums.RunStatusFailed, enums.RunStatusCompleted, enums.RunStatusOverflowed:
-		return publicerr.Error{
-			Message: "This function has already completed",
-			Status:  409,
+
+	if err := sm.Delete(ctx, md.ID); err != nil {
+		if statev2.IsRunNotFound(err) {
+			return nil
 		}
-	case enums.RunStatusCancelled:
-		return nil
-	}
-	if err := sm.SetStatus(ctx, md.Identifier, enums.RunStatusCancelled); err != nil {
 		return publicerr.Error{
 			Message: "There was an error cancelling your function",
 			Err:     err,
