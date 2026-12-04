@@ -1315,16 +1315,16 @@ func measureColdGetsAfterRestart(t *testing.T, bc *benchPebbleCluster, w *Worklo
 }
 
 type idemInterferenceReport struct {
-	ClaimsPerPhase  int
-	Workers         int
-	BaseLat         LatencySummary
-	BaseElapsed     time.Duration
-	BaseOver100ms   int64
-	LoadLat         LatencySummary
-	LoadElapsed     time.Duration
-	LoadOver100ms   int64
-	KVWrites8MiB    int64
-	KVOverlayFull   int64
+	ClaimsPerPhase int
+	Workers        int
+	BaseLat        LatencySummary
+	BaseElapsed    time.Duration
+	BaseOver100ms  int64
+	LoadLat        LatencySummary
+	LoadElapsed    time.Duration
+	LoadOver100ms  int64
+	KVWrites8MiB   int64
+	KVOverlayFull  int64
 }
 
 func measureSharedNodeIdemInterference(t *testing.T) idemInterferenceReport {
@@ -1481,23 +1481,23 @@ type operationalTimingsReport struct {
 	CleanRestartShards    int
 	CleanRestartDiskBytes int64
 
-	ReplayRestartOpen     time.Duration
-	ReplayUnappliedRecs   uint64
-	ReplayUnappliedBytes  int64
-	ReplayRestartShards   int
+	ReplayRestartOpen    time.Duration
+	ReplayUnappliedRecs  uint64
+	ReplayUnappliedBytes int64
+	ReplayRestartShards  int
 
-	CatchupSnapBytes     int64
-	CatchupElapsed       time.Duration
+	CatchupSnapBytes      int64
+	CatchupElapsed        time.Duration
 	CatchupLive8MiBWrites int64
-	CatchupBaseSetLat    LatencySummary
-	CatchupDuringSetLat  LatencySummary
+	CatchupBaseSetLat     LatencySummary
+	CatchupDuringSetLat   LatencySummary
 
-	SweepTotalKeys    int
-	SweepExpiredKeys  int
-	SweepDeletedKeys  int
-	SweepElapsed      time.Duration
-	SweepReadOps      int64
-	SweepReadBytes    int64
+	SweepTotalKeys   int
+	SweepExpiredKeys int
+	SweepDeletedKeys int
+	SweepElapsed     time.Duration
+	SweepReadOps     int64
+	SweepReadBytes   int64
 }
 
 func measureOperationalTimings(t *testing.T) operationalTimingsReport {

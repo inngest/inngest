@@ -30,10 +30,12 @@ func (c *countingFileStore) Open(name string) (sys.File, error) {
 	return &countingFile{inner: f, preads: &c.preads}, nil
 }
 
-func (c *countingFileStore) Remove(name string) error              { return c.inner.Remove(name) }
-func (c *countingFileStore) Rename(oldName, newName string) error  { return c.inner.Rename(oldName, newName) }
-func (c *countingFileStore) List() ([]string, error)               { return c.inner.List() }
-func (c *countingFileStore) SyncDir() error                        { return c.inner.SyncDir() }
+func (c *countingFileStore) Remove(name string) error { return c.inner.Remove(name) }
+func (c *countingFileStore) Rename(oldName, newName string) error {
+	return c.inner.Rename(oldName, newName)
+}
+func (c *countingFileStore) List() ([]string, error) { return c.inner.List() }
+func (c *countingFileStore) SyncDir() error          { return c.inner.SyncDir() }
 
 func (c *countingFileStore) Lock(name string) (io.Closer, error) {
 	if l, ok := c.inner.(sys.Locker); ok {
@@ -108,11 +110,11 @@ func openCountingFollower(
 func TestFollowerOverlapVerificationSingleWALScan(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_767_200_000, 0))
 	const (
-		totalRecords  = 6000
-		batchSize     = 500
-		overlapStart  = 100 // 1-indexed LSN (index 99), evicted from recentHistory (limit 4096)
-		overlapCount  = 500 // LSNs 100..599
-		segmentBytes  = 16 << 10
+		totalRecords = 6000
+		batchSize    = 500
+		overlapStart = 100 // 1-indexed LSN (index 99), evicted from recentHistory (limit 4096)
+		overlapCount = 500 // LSNs 100..599
+		segmentBytes = 16 << 10
 	)
 
 	f, eng, w, cfs, cleanup := openCountingFollower(t, clk, 7101, segmentBytes)

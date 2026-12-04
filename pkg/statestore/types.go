@@ -115,12 +115,12 @@ type SubRecordMeta struct {
 //     MaxCount sub-records, returns ErrLimitExceeded.
 //  3. Aggregate payload cap: if len(Record.Payload) > 0, MaxAggPayload > 0, and
 //     (live aggregate payload bytes + len(Record.Payload)) > MaxAggPayload:
-//       - When RejectOnOverflow is true, storage atomically persists a
-//         zero-payload sentinel entry (same Key and Label, Status set to
-//         OverflowStatus, empty Meta and Payload, consuming 1 count slot and 0
-//         payload bytes) to WAL and memory, then returns ErrAggregateExceeded.
-//       - When RejectOnOverflow is false, storage leaves the record unchanged
-//         and returns ErrAggregateExceeded.
+//     - When RejectOnOverflow is true, storage atomically persists a
+//     zero-payload sentinel entry (same Key and Label, Status set to
+//     OverflowStatus, empty Meta and Payload, consuming 1 count slot and 0
+//     payload bytes) to WAL and memory, then returns ErrAggregateExceeded.
+//     - When RejectOnOverflow is false, storage leaves the record unchanged
+//     and returns ErrAggregateExceeded.
 type PutSubRecordReq struct {
 	Record           SubRecord
 	MaxCount         int

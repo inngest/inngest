@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/oklog/ulid/v2"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
 )
 
 // writeClaimRenewRecord appends a RecClaimFinalization for a token that

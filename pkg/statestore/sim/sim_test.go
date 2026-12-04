@@ -214,7 +214,7 @@ func TestSimFSPowerLossModesBitRotAndENOSPC(t *testing.T) {
 		fs.InjectBitRot("b1", 10, 0xFF)
 		buf := make([]byte, 32)
 		_, _ = f.Pread(buf, 0)
-		if buf[10] != (0x55 ^ 0xFF) || buf[9] != 0x55 {
+		if buf[10] != (0x55^0xFF) || buf[9] != 0x55 {
 			t.Fatalf("BitRot did not flip exact target byte: buf[9]=%x buf[10]=%x", buf[9], buf[10])
 		}
 		if err := fs.Remove("nonexistent"); !errors.Is(err, os.ErrNotExist) {

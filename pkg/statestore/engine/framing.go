@@ -88,11 +88,12 @@ var (
 // offset 0 of every record's 4 KB HeadChunk.
 //
 // Inline HeadChunk layout (4,096 bytes total, 3,904 bytes after header):
-//   [0 .. 192)                            hotRunHeader
-//   [192 .. 192+InlineMetaAuxLen)         inline MetaAux (when MetaAuxHandle == 0)
-//   [metaEnd .. metaEnd+InlineEventsLen)  inline Events  (when EventsHandle == 0)
-//   [eventsEnd .. +InlineStepsLen)        inline framed items growing forward (when StepHead/Dir/Stack == 0)
-//   [4096-InlinePendingLen .. 4096)       inline Pending set anchored at tail (when PendingHandle == 0)
+//
+//	[0 .. 192)                            hotRunHeader
+//	[192 .. 192+InlineMetaAuxLen)         inline MetaAux (when MetaAuxHandle == 0)
+//	[metaEnd .. metaEnd+InlineEventsLen)  inline Events  (when EventsHandle == 0)
+//	[eventsEnd .. +InlineStepsLen)        inline framed items growing forward (when StepHead/Dir/Stack == 0)
+//	[4096-InlinePendingLen .. 4096)       inline Pending set anchored at tail (when PendingHandle == 0)
 type hotRunHeader struct {
 	Flags            uint16
 	UserFlags        uint8

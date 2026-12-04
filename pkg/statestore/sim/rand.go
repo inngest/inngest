@@ -62,10 +62,10 @@ func (r *Rand) Derive(label string) *Rand {
 	return NewRand(d.Sum64())
 }
 
-func (r *Rand) Uint64() uint64   { return r.r.Uint64() }
-func (r *Rand) IntN(n int) int   { return r.r.IntN(n) }
+func (r *Rand) Uint64() uint64       { return r.r.Uint64() }
+func (r *Rand) IntN(n int) int       { return r.r.IntN(n) }
 func (r *Rand) Int64N(n int64) int64 { return r.r.Int64N(n) }
-func (r *Rand) Float64() float64 { return r.r.Float64() }
+func (r *Rand) Float64() float64     { return r.r.Float64() }
 
 // Chance returns true with probability p in [0, 1].
 func (r *Rand) Chance(p float64) bool {

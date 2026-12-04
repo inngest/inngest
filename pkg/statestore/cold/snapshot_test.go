@@ -14,11 +14,11 @@ import (
 
 func makeTestRunData(id ulid.ULID, gen uint32, stepPayloadSize int) *cold.ColdRunData {
 	return &cold.ColdRunData{
-		RunID:      id,
-		Generation: gen,
-		MetaBytes:  []byte(`{"id":"` + id.String() + `"}`),
+		RunID:       id,
+		Generation:  gen,
+		MetaBytes:   []byte(`{"id":"` + id.String() + `"}`),
 		EventsBytes: []byte(`[{"name":"test/event"}]`),
-		StackIDs:   []string{"step-1"},
+		StackIDs:    []string{"step-1"},
 		Steps: []cold.ColdStep{
 			{
 				ID:   "step-1",

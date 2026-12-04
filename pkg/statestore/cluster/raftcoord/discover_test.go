@@ -602,8 +602,8 @@ func TestDiscoverAddressReuseAndJoinRejections(t *testing.T) {
 
 	// Removing a node in the routing table prevents it from rejoining.
 	_, err = lead.coord.Propose(ctx, cluster.Command{
-		Type:   cluster.CmdRegisterNode,
-		Node:   cluster.NodeRow{ID: "retired", Addr: "10.0.0.88:7000", AZ: "az-a", BootID: "br"},
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{ID: "retired", Addr: "10.0.0.88:7000", AZ: "az-a", BootID: "br"},
 	})
 	require.NoError(t, err)
 	_, err = lead.coord.Propose(ctx, cluster.Command{

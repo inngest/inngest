@@ -144,20 +144,20 @@ type IdemTombstoneEmitter func(ctx context.Context, info engine.DeletedTombstone
 
 // ReplicaConfig configures one shard Replica state machine.
 type ReplicaConfig struct {
-	ShardID     uint32
-	Kind        ShardKind
-	NodeID      string
-	BootID      string
-	SelfAddr    string
-	Clock       sys.Clock
-	WALCoord    *wal.NodeWALCoordinator
+	ShardID          uint32
+	Kind             ShardKind
+	NodeID           string
+	BootID           string
+	SelfAddr         string
+	Clock            sys.Clock
+	WALCoord         *wal.NodeWALCoordinator
 	Coordinator      Coordinator
 	ProposeFunc      func(ctx context.Context, cmd Command) (*Table, error)
 	LeaderShrinkFunc func(ctx context.Context, shardID uint32, followerID, proposerNodeID, proposerBootID string, expectedTerm, expectedEpoch uint64) error
 	Controller       *Controller
-	Transport   RPCTransport
-	ResolveAddr func(nodeID string) string
-	WakeReport  func()
+	Transport        RPCTransport
+	ResolveAddr      func(nodeID string) string
+	WakeReport       func()
 
 	// Backing store: provide Engine for ShardKindRun or IdemStore for ShardKindIdem.
 	Engine            *engine.Engine

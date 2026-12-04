@@ -20,18 +20,18 @@ const (
 	// is syncing on the follower coalesce in Tail into one larger next batch
 	// instead of splitting into multiple serial follower Fdatasyncs. Callers
 	// on high-RTT links can raise MaxInFlightBatches explicitly.
-	defaultMaxInFlightBatches     = 1
-	defaultAckTimeout             = 100 * time.Millisecond
-	defaultSlowFollowerThreshold  = uint64(8000) // 8 ms in microseconds
-	defaultSlowFollowerDuration   = 3 * time.Second
-	defaultCatchupReadyLag        = uint64(64)
-	defaultPeerRetryBackoff       = 5 * time.Millisecond
-	defaultPeerMaxRetryBackoff    = 100 * time.Millisecond
-	defaultExpandRetryInterval    = 500 * time.Millisecond
+	defaultMaxInFlightBatches    = 1
+	defaultAckTimeout            = 100 * time.Millisecond
+	defaultSlowFollowerThreshold = uint64(8000) // 8 ms in microseconds
+	defaultSlowFollowerDuration  = 3 * time.Second
+	defaultCatchupReadyLag       = uint64(64)
+	defaultPeerRetryBackoff      = 5 * time.Millisecond
+	defaultPeerMaxRetryBackoff   = 100 * time.Millisecond
+	defaultExpandRetryInterval   = 500 * time.Millisecond
 	// defaultIdleHeartbeatInterval is the time between commit heartbeats to
 	// a peer on an idle shard.  a follower that restarts starts at its
 	// persisted commit point and learns the commit point only from them.
-	defaultIdleHeartbeatInterval = time.Second
+	defaultIdleHeartbeatInterval  = time.Second
 	defaultLatencyWindowDuration  = 10 * time.Second
 	defaultLatencyWindowMaxSample = 128
 	minSlowLatencySamples         = 2
@@ -178,7 +178,7 @@ func (w *latencyWindow) p99(nowMono time.Duration) (uint64, int) {
 		return 0, 0
 	}
 	slices.Sort(vals)
-	idx := (len(vals)*99 + 99) / 100 - 1
+	idx := (len(vals)*99+99)/100 - 1
 	if idx < 0 {
 		idx = 0
 	}
@@ -1657,7 +1657,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if ((tableExpanding && isTimeout && !idleOnly) || (inQuorum && errs >= 3)) {
+		if (tableExpanding && isTimeout && !idleOnly) || (inQuorum && errs >= 3) {
 			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true

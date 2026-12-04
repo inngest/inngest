@@ -132,8 +132,8 @@ type ShardRow struct {
 	MinCommittedTerm uint64    `json:"min_committed_term"`
 	Primary          string    `json:"primary,omitempty"`
 	PrimaryBootID    string    `json:"primary_boot_id,omitempty"`
-	Replicas []string `json:"replicas"`
-	InSync   []string `json:"in_sync"`
+	Replicas         []string  `json:"replicas"`
+	InSync           []string  `json:"in_sync"`
 	// Expanding lists caught-up non-ISR replicas participating in commit quorum
 	// before atomically entering InSync via CmdExpandInSync. Members of Expanding
 	// are never electable as primary.

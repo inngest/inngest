@@ -62,7 +62,7 @@ func newMockBoundShardStore(shardID uint32) *mockBoundShardStore {
 	}
 }
 
-func (m *mockBoundShardStore) EnableCommitTracking(bool)                 {}
+func (m *mockBoundShardStore) EnableCommitTracking(bool)                   {}
 func (m *mockBoundShardStore) SetReadCommitWaiter(engine.ReadCommitWaiter) {}
 func (m *mockBoundShardStore) SetReplicationHook(engine.ReplicationHook)   {}
 func (m *mockBoundShardStore) FlushWAL() error                             { return nil }

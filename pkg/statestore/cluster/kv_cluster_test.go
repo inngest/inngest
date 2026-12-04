@@ -1342,10 +1342,10 @@ func TestKVClusterFullCatchupAndShardMoveUnderLoad(t *testing.T) {
 		// Start concurrent background writers hammering KVSet, KVExtend, and KVListPush.
 		stopWriters := make(chan struct{})
 		var (
-			writersWG     sync.WaitGroup
-			writeCount    atomic.Int64
-			writerErrMu   sync.Mutex
-			writerErrs    []error
+			writersWG   sync.WaitGroup
+			writeCount  atomic.Int64
+			writerErrMu sync.Mutex
+			writerErrs  []error
 		)
 		recordErr := func(err error) {
 			writerErrMu.Lock()

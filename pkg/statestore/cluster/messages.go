@@ -16,7 +16,7 @@ const (
 	MsgReplBatch uint8 = 1
 	MsgReplAck   uint8 = 2
 	// Wire IDs 3 and 4 are reserved.
-	MsgCatchupStartReq uint8 = 5
+	MsgCatchupStartReq       uint8 = 5
 	MsgCatchupStartResp      uint8 = 6
 	MsgCatchupLiveBatch      uint8 = 7
 	MsgCatchupLiveAck        uint8 = 8
@@ -55,9 +55,9 @@ const (
 	MsgDeferOp            uint8 = 49
 	MsgInboxOp            uint8 = 50
 	MsgFinalizationClaim  uint8 = 51
-	MsgIdemClaim  uint8 = 52
-	MsgIdemLookup uint8 = 53
-	MsgKVGet      uint8 = 54
+	MsgIdemClaim          uint8 = 52
+	MsgIdemLookup         uint8 = 53
+	MsgKVGet              uint8 = 54
 	// Wire ID 55 is MsgIncrementMetadataSize (defined in client_codec.go).
 	MsgKVSet        uint8 = 56
 	MsgKVDelete     uint8 = 57

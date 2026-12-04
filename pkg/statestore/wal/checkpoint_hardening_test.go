@@ -21,19 +21,19 @@ import (
 type ckptFaultFS struct {
 	*sim.SimFS
 
-	mu              sync.Mutex
-	failOpen        string
-	failPwrite      string
-	failTruncate    string
-	failFdatasync   string
-	failClose       string
-	failRename      bool
-	failSyncDir     bool
-	errInjected     error
-	blockFdatasync  string
-	inFdatasync     chan struct{}
+	mu               sync.Mutex
+	failOpen         string
+	failPwrite       string
+	failTruncate     string
+	failFdatasync    string
+	failClose        string
+	failRename       bool
+	failSyncDir      bool
+	errInjected      error
+	blockFdatasync   string
+	inFdatasync      chan struct{}
 	releaseFdatasync chan struct{}
-	blockedOnce     bool
+	blockedOnce      bool
 }
 
 func newCkptFaultFS(seed uint64) *ckptFaultFS {

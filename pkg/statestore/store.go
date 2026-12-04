@@ -26,8 +26,8 @@ type RecordMeta struct {
 	ID           ulid.ULID
 	Body         []byte // opaque caller-encoded metadata
 	MetaSize     int64
-	AuxVersion   int64  // caller-defined mutable version
-	UserFlags    uint8  // caller-defined hot flags bitmask
+	AuxVersion   int64 // caller-defined mutable version
+	UserFlags    uint8 // caller-defined hot flags bitmask
 	StartedAtSet bool
 	StartedAtMS  int64 // write-once unix milliseconds
 	// Storage-computed metrics populated on read:

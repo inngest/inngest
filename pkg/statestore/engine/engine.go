@@ -374,19 +374,19 @@ func WithMaintenanceErrorHandler(fn func(error)) Option {
 //
 //	lifecycleMu (stripe RLock, or Close LockAll 0..127) -> walCkptMu -> {idemStripe.mu, claimStripe.mu} -> indexSprig.mu -> {SlabAllocator, wal.mu, cold.mu, tombMu}
 type Engine struct {
-	applyMu      sync.Mutex     // serializes ApplyReplicated; ordered before lifecycleMu
-	lifecycleMu  stripedRWMutex
-	stageMu      stripedRWMutex // guards primary WAL staging against concurrent Fence()
-	reclaimMu    sync.Mutex     // serializes ReclaimWAL off walCkptMu
-	walCkptMu    sync.RWMutex   // coordinates ReclaimWAL aux checkpoints with Release/Migrate
-	clock        sys.Clock
-	initCfg      engineConfig
-	alloc        *SlabAllocator
-	index        *RunIndex
-	idem         *idemStore
-	claims       *claimStore
-	reclaimHook  ReclaimFunc
-	closed       atomic.Bool
+	applyMu     sync.Mutex // serializes ApplyReplicated; ordered before lifecycleMu
+	lifecycleMu stripedRWMutex
+	stageMu     stripedRWMutex // guards primary WAL staging against concurrent Fence()
+	reclaimMu   sync.Mutex     // serializes ReclaimWAL off walCkptMu
+	walCkptMu   sync.RWMutex   // coordinates ReclaimWAL aux checkpoints with Release/Migrate
+	clock       sys.Clock
+	initCfg     engineConfig
+	alloc       *SlabAllocator
+	index       *RunIndex
+	idem        *idemStore
+	claims      *claimStore
+	reclaimHook ReclaimFunc
+	closed      atomic.Bool
 
 	// Cold tier, WAL (private or shared via NodeWALCoordinator), and NVMe aux spill.
 	shardID             uint32

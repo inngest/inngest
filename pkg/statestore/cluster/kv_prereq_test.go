@@ -34,16 +34,16 @@ type prereqZeroFileStore struct {
 	tag   string
 	files map[prereqZeroFileKey][]byte
 
-	mu               sync.Mutex
-	chunkReadCalls   map[prereqZeroFileKey]int
-	chunkWriteCalls  map[prereqZeroFileKey]int
-	finalizeCalls    map[prereqZeroFileKey]int
-	installed        map[prereqZeroFileKey][]byte
-	installedFinal   map[prereqZeroFileKey]bool
-	failWipe         atomic.Bool
-	wipes            atomic.Int64
-	closes           atomic.Int64
-	reclaims         atomic.Int64
+	mu              sync.Mutex
+	chunkReadCalls  map[prereqZeroFileKey]int
+	chunkWriteCalls map[prereqZeroFileKey]int
+	finalizeCalls   map[prereqZeroFileKey]int
+	installed       map[prereqZeroFileKey][]byte
+	installedFinal  map[prereqZeroFileKey]bool
+	failWipe        atomic.Bool
+	wipes           atomic.Int64
+	closes          atomic.Int64
+	reclaims        atomic.Int64
 }
 
 func newPrereqZeroFileStore(idem *IdemStore, tag string, files map[prereqZeroFileKey][]byte) *prereqZeroFileStore {

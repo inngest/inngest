@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/stretchr/testify/require"

@@ -699,7 +699,7 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 	for i := range ackedIDs {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		ackedIDs[i] = id
-		if _, err := tieredCreate(ctx, eng, id, i + 1, fmt.Sprintf("fsync-%d", i), []byte(fmt.Sprintf(`{"name":"acked","i":%d}`, i))); err != nil {
+		if _, err := tieredCreate(ctx, eng, id, i+1, fmt.Sprintf("fsync-%d", i), []byte(fmt.Sprintf(`{"name":"acked","i":%d}`, i))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 		if _, err := engAppendItem(ctx, eng, id.RunID, "s1", []byte(fmt.Sprintf(`{"ok":%d}`, i)), 0); err != nil {
@@ -993,7 +993,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		return tieredID{
 			RunID:      rng.NewULID(nowMS + offset),
 			FunctionID: fn,
-			AccountID: acct,
+			AccountID:  acct,
 		}
 	}
 
@@ -1016,7 +1016,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 	}
 
 	createRun := func(id tieredID, tag string) {
-		if _, err := tieredCreate(ctx, eng1, id, 2, "os-" + tag, []byte(fmt.Sprintf(`{"name":"os/%s"}`, tag))); err != nil {
+		if _, err := tieredCreate(ctx, eng1, id, 2, "os-"+tag, []byte(fmt.Sprintf(`{"name":"os/%s"}`, tag))); err != nil {
 			t.Fatalf("Create %s: %v", tag, err)
 		}
 		if _, err := engAppendItem(ctx, eng1, id.RunID, "s1", []byte(fmt.Sprintf(`{"tag":%q}`, tag)), 0); err != nil {
@@ -4100,7 +4100,7 @@ func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
 	r1 := tieredID{
 		RunID:      rng.NewULID(oldULIDTimeMS),
 		FunctionID: fn,
-		AccountID: acct,
+		AccountID:  acct,
 	}
 
 	if _, err := tieredCreate(ctx, eng1, r1, 1, "K-old-ulid", []byte(`{"name":"old-ulid"}`)); err != nil {
@@ -4906,7 +4906,7 @@ func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 		id := tieredID{
 			RunID:      rng.NewULID(uint64(time.Now().UnixMilli())),
 			FunctionID: fn,
-			AccountID: acct,
+			AccountID:  acct,
 		}
 		if _, err := tieredCreate(ctx, eng, id, 1, "", []byte(`{"name":"bg-maint"}`)); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
@@ -5031,7 +5031,7 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 	r1 := tieredID{
 		RunID:      rng.NewULID(nowMS),
 		FunctionID: fn,
-		AccountID: acct,
+		AccountID:  acct,
 	}
 	targetSprig := eng.index.SprigFor(r1.RunID)
 
@@ -5043,7 +5043,7 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 			r2 = tieredID{
 				RunID:      cand,
 				FunctionID: fn,
-				AccountID: acct,
+				AccountID:  acct,
 			}
 			break
 		}
@@ -6495,7 +6495,7 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 					runPool[i] = tieredID{
 						RunID:      rng.NewULID(uint64(clock.NowMS()) + uint64(i)),
 						FunctionID: fn,
-						AccountID: acct,
+						AccountID:  acct,
 					}
 				}
 
@@ -6512,11 +6512,11 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 					switch {
 					case roll < 26:
 						// Create
-						_, err := tieredCreate(ctx, eng, id, op + 1, k, []byte(fmt.Sprintf(`{"op":%d}`, op)))
+						_, err := tieredCreate(ctx, eng, id, op+1, k, []byte(fmt.Sprintf(`{"op":%d}`, op)))
 						history = append(history, fmt.Sprintf("op=%d Create(r%d,%q)=%v", op, rIdx, k, err))
 					case roll < 52:
 						// Migrate
-						err := tieredMigrate(ctx, eng, id, op + 1, k, []byte(fmt.Sprintf(`{"mig":%d}`, op)))
+						err := tieredMigrate(ctx, eng, id, op+1, k, []byte(fmt.Sprintf(`{"mig":%d}`, op)))
 						if err != nil {
 							t.Fatalf("mode=%s seed=%d op=%d Migrate: %v", mode, seed, op, err)
 						}

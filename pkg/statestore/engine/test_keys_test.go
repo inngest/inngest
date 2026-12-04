@@ -18,7 +18,7 @@ const (
 	auxDigestTagMask      byte = 0xFC
 	testDigestTagExplicit byte = 0x00
 	testDigestTagImplicit byte = 0x01
-	testDigestStackBuf    = 1 + 16 + 256
+	testDigestStackBuf         = 1 + 16 + 256
 )
 
 func digestExplicitKey(domain byte, accountID uuid.UUID, key string) [16]byte {

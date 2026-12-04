@@ -40,15 +40,15 @@ const (
 	followerExpiryGrace = time.Hour
 	idemStripeCount     = 16
 
-	idemWALOpClaim      uint8  = 1
-	idemWALOpTombstone  uint8  = 2
-	idemSnapMagic       uint32 = 0x4944454D // "IDEM" (wire snapshot)
-	idemSnapVersion     uint8  = 1
-	idemDiskSnapMagic   uint32 = 0x49444D53 // "IDMS" (on-disk idem.snap)
-	idemDiskSnapVersion uint8  = 1
-	idemSnapFilename           = "idem.snap"
-	idemSnapTmpFilename        = "idem.snap.tmp"
-	idemSnapMinItemBytes       = 4 + 4 + 16 + 8 + 1 // acct len + key len + runID + expiresAtMS + tombstoned
+	idemWALOpClaim       uint8  = 1
+	idemWALOpTombstone   uint8  = 2
+	idemSnapMagic        uint32 = 0x4944454D // "IDEM" (wire snapshot)
+	idemSnapVersion      uint8  = 1
+	idemDiskSnapMagic    uint32 = 0x49444D53 // "IDMS" (on-disk idem.snap)
+	idemDiskSnapVersion  uint8  = 1
+	idemSnapFilename            = "idem.snap"
+	idemSnapTmpFilename         = "idem.snap.tmp"
+	idemSnapMinItemBytes        = 4 + 4 + 16 + 8 + 1 // acct len + key len + runID + expiresAtMS + tombstoned
 )
 
 var idemSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
