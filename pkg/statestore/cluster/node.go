@@ -656,15 +656,41 @@ func (n *Node) triggerAsyncReconcile(tbl *Table) {
 func (n *Node) maybeRetryReconcile() {
 	nowMono := n.clock.MonoNow()
 	n.mu.RLock()
-	var pending *Table
-	if !n.closed && n.table != nil && n.table.Version > n.reconciledVer {
-		if n.reconcileFailVer != n.table.Version || nowMono >= n.reconcileNextRetryMono {
-			pending = n.table
+	if n.closed || n.table == nil {
+		n.mu.RUnlock()
+		return
+	}
+	tbl := n.table
+	if n.reconcileFailVer == tbl.Version && nowMono < n.reconcileNextRetryMono {
+		n.mu.RUnlock()
+		return
+	}
+	if tbl.Version > n.reconciledVer {
+		n.mu.RUnlock()
+		n.triggerAsyncReconcile(tbl)
+		return
+	}
+	type retryCandidate struct {
+		rep   *Replica
+		shard ShardRow
+	}
+	var candidates []retryCandidate
+	for sid, ms := range n.replicas {
+		sr, ok := tbl.Shard(sid)
+		if !ok || sr.Primary != n.cfg.NodeID {
+			continue
 		}
+		if sr.PrimaryBootID != "" && n.cfg.BootID != "" && sr.PrimaryBootID != n.cfg.BootID {
+			continue
+		}
+		candidates = append(candidates, retryCandidate{rep: ms.replica, shard: sr})
 	}
 	n.mu.RUnlock()
-	if pending != nil {
-		n.triggerAsyncReconcile(pending)
+	for _, c := range candidates {
+		if c.rep.NeedsPromotionRetry(c.shard) {
+			n.triggerAsyncReconcile(tbl)
+			return
+		}
 	}
 }
 

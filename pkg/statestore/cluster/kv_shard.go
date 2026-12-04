@@ -126,6 +126,7 @@ type KVShard struct {
 	opActive        int
 	lastApplyErr    error
 	flushErr        error
+	flushPending    *flushPendingWait
 
 	applyWakeCh   chan struct{}
 	applyStopCh   chan struct{}
@@ -164,6 +165,11 @@ type KVShard struct {
 }
 
 const defaultKVReclaimFlushTimeout = 10 * time.Second
+
+type flushPendingWait struct {
+	done chan struct{}
+	err  error
+}
 
 type flushContextEngine interface {
 	FlushContext(ctx context.Context) (uint64, error)
@@ -1098,7 +1104,7 @@ func (s *KVShard) persistAndCommitLocked(lsn uint64) error {
 	if tbl != nil {
 		if err := tbl.Commit(lsn); err != nil {
 			s.applyStateMu.Lock()
-			if !s.closed.Load() {
+			if !s.closed.Load() && !errors.Is(err, engine.ErrEngineClosed) {
 				s.lastApplyErr = err
 			}
 			s.applyStateMu.Unlock()
@@ -1197,7 +1203,10 @@ func (s *KVShard) UnhealthyError() error {
 }
 
 func (s *KVShard) recordFlushErr(gen uint64, err error) {
-	if err == nil {
+	if err == nil ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, engine.ErrEngineClosed) {
 		return
 	}
 	s.applyStateMu.Lock()
@@ -1356,7 +1365,11 @@ func (s *KVShard) applyPersistedWithGen(persistedLSN, gen uint64) error {
 	}
 	stillCurrent := s.resetGen.Load() == gen && !s.closed.Load()
 	if stillCurrent {
-		s.lastApplyErr = err
+		if err == nil {
+			s.lastApplyErr = nil
+		} else if !errors.Is(err, engine.ErrEngineClosed) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.lastApplyErr = err
+		}
 	}
 	s.applyStateMu.Unlock()
 
@@ -1592,27 +1605,25 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 			s.pauseAndDrainApply()
 			defer s.resumeApply()
 		} else if s.deferEngineApply {
-			var kvOpCount int64
-			var totalPayloadBytes int64
-			for _, rec := range recs {
-				if rec.ShardID == s.shardID && rec.Type == wal.RecKVOp {
-					kvOpCount++
-					totalPayloadBytes += int64(len(rec.Payload))
+			var payloadBuf [64][]byte
+			payloads := payloadBuf[:0]
+			for i := range recs {
+				if recs[i].ShardID == s.shardID && recs[i].Type == wal.RecKVOp {
+					payloads = append(payloads, recs[i].Payload)
 				}
 			}
-			if kvOpCount > 0 {
-				checkBytes := totalPayloadBytes
-				if kvOpCount > 1 {
-					// Account for fixed per-record overlay metadata beyond the
-					// first record so multi-record batches fail admission before
-					// appending to WAL rather than mid-batch after WAL append.
-					checkBytes += (kvOpCount - 1) * 128
-				}
-				if tbl := s.table.Load(); tbl != nil && !tbl.CanAdmitOverlay(checkBytes) {
-					if s.onOverlayPressure != nil {
-						s.onOverlayPressure()
+			if len(payloads) > 0 {
+				if tbl := s.table.Load(); tbl != nil {
+					ok, err := tbl.CanAdmitReplicatedBatch(payloads)
+					if err != nil {
+						return err
 					}
-					return kvstore.ErrOverlayFull
+					if !ok {
+						if s.onOverlayPressure != nil {
+							s.onOverlayPressure()
+						}
+						return kvstore.ErrOverlayFull
+					}
 				}
 			}
 		}
@@ -1678,7 +1689,9 @@ func contextCauseOrErr(ctx context.Context) error {
 
 // FlushPendingReplicatedContext drains committed overlay records into the
 // underlying engine while respecting ctx cancellation so primary promotion
-// cannot hang indefinitely on a stalled storage engine.
+// cannot hang indefinitely on a slow storage engine. A timeout leaves the
+// shard healthy and lets the in-flight drain keep making progress so retries
+// join it without spawning duplicate drain goroutines.
 func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1686,33 +1699,63 @@ func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return contextCauseOrErr(ctx)
 	}
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return engine.ErrEngineClosed
 	}
 	if err := s.UnhealthyError(); err != nil {
 		return err
 	}
 
-	gen := s.resetGen.Load()
-	done := make(chan error, 1)
-	go func() {
-		done <- s.FlushPendingReplicated()
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			if !errors.Is(err, engine.ErrEngineClosed) && !errors.Is(err, context.Canceled) {
-				s.recordFlushErr(gen, err)
-			}
+	target := s.committedLSN.Load()
+	for {
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
+		}
+		if s.closed.Load() || s.closing.Load() {
+			return engine.ErrEngineClosed
+		}
+		if err := s.UnhealthyError(); err != nil {
 			return err
 		}
-		return nil
-	case <-ctx.Done():
-		err := contextCauseOrErr(ctx)
-		if !errors.Is(err, context.Canceled) {
-			s.recordFlushErr(gen, err)
+
+		s.applyStateMu.Lock()
+		wait := s.flushPending
+		joined := wait != nil
+		if !joined {
+			gen := s.resetGen.Load()
+			wait = &flushPendingWait{done: make(chan struct{})}
+			s.flushPending = wait
+			go func(w *flushPendingWait, gen uint64) {
+				err := s.FlushPendingReplicated()
+				if err != nil {
+					s.recordFlushErr(gen, err)
+				} else {
+					s.clearFlushErr(gen)
+				}
+				s.applyStateMu.Lock()
+				w.err = err
+				if s.flushPending == w {
+					s.flushPending = nil
+				}
+				s.applyStateMu.Unlock()
+				close(w.done)
+			}(wait, gen)
 		}
-		return err
+		s.applyStateMu.Unlock()
+
+		select {
+		case <-wait.done:
+			if wait.err != nil {
+				return wait.err
+			}
+			curCommitted := s.committedLSN.Load()
+			needTarget := min(target, curCommitted)
+			if !joined || needTarget == 0 || s.appliedLSN.Load() >= needTarget || s.installing.Load() || s.needsCatchup.Load() {
+				return nil
+			}
+		case <-ctx.Done():
+			return contextCauseOrErr(ctx)
+		}
 	}
 }
 
@@ -2067,8 +2110,8 @@ func flushEngineContext(ctx context.Context, eng kvstore.Engine) (uint64, error)
 	}
 	if fce, ok := eng.(flushContextEngine); ok {
 		lsn, err := fce.FlushContext(ctx)
-		if err != nil {
-			if cause := context.Cause(ctx); errors.Is(cause, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) {
+			if cause := context.Cause(ctx); errors.Is(cause, context.DeadlineExceeded) {
 				err = fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
 			}
 		}
@@ -2144,9 +2187,10 @@ func (s *KVShard) ReclaimWALContext(ctx context.Context) error {
 	// Flush outside applyMu so concurrent follower applies do not wait on disk I/O.
 	flushedLSN, err := flushEngineContext(ctx, eng)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			s.recordFlushErr(gen, err)
-		}
+		// Timeouts and cancellations leave the shard healthy so WAL reclamation
+		// simply retains segments until the next pass; real engine errors are
+		// latched until a subsequent flush succeeds.
+		s.recordFlushErr(gen, err)
 		return err
 	}
 	s.clearFlushErr(gen)

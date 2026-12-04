@@ -2937,6 +2937,136 @@ func TestKVShardFollowerOverlayBudgetBackpressure(t *testing.T) {
 	})
 }
 
+func TestKVShardFollowerOverlayExactCostBackpressureNoDivergence(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		listKey := kvTestKey(t, kvstore.KindList, "bp_exact", "inbox")
+
+		// Generate small 64B Set + multi-mutation list Push records where raw
+		// payload length is far smaller than actual overlay cost (recCost=512
+		// per mutation + power-of-two buffer per value).
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+			for i := range 6 {
+				k := kvTestKey(t, kvstore.KindValue, "bp_exact", fmt.Sprintf("k-%d", i))
+				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: bytes.Repeat([]byte("a"), 64)})
+				require.NoError(t, err)
+			}
+			for i := range 6 {
+				_, err := tbl.Push(ctx, kvstore.PushReq{
+					Key: listKey,
+					Item: kvstore.Item{
+						ID:    fmt.Sprintf("item-%d", i),
+						Value: bytes.Repeat([]byte("b"), 64),
+					},
+					Overwrite: true,
+					TTL:       time.Hour,
+				})
+				require.NoError(t, err)
+			}
+		})
+		require.Len(t, recs, 12)
+
+		// Budget fits the first batch (recs[:4]) plus a partial amount, but is
+		// strictly below the exact overlay cost of recs[4:] (even though raw
+		// payload bytes of recs[4:] are tiny and would have passed a naive check).
+		var firstPayloads [][]byte
+		for _, r := range recs[:4] {
+			firstPayloads = append(firstPayloads, r.Payload)
+		}
+		var secondPayloads [][]byte
+		for _, r := range recs[4:] {
+			secondPayloads = append(secondPayloads, r.Payload)
+		}
+
+		hf := newKVBackendHarness(t, kind, 8356)
+		f, fCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8355)), hf.newBackend(t), func(c *KVShardConfig) {
+			c.CommitTracking = true
+			c.DeferEngineApply = true
+			c.OverlayBytes = 64 << 10
+		})
+		firstCost, err := f.Table().ReplicatedBatchOverlayCost(firstPayloads)
+		require.NoError(t, err)
+		secondCost, err := f.Table().ReplicatedBatchOverlayCost(secondPayloads)
+		require.NoError(t, err)
+		_ = f.Close()
+		_ = fCoord.Close()
+
+		// Choose budget = firstCost + secondCost - 1 (exact 1-byte overflow!).
+		tightBudget := firstCost + secondCost - 1
+		var pressureHits atomic.Int64
+		hf2 := newKVBackendHarness(t, kind, 8358)
+		f2, f2Coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8357)), hf2.newBackend(t), func(c *KVShardConfig) {
+			c.CommitTracking = true
+			c.DeferEngineApply = true
+			c.OverlayBytes = tightBudget
+			c.OnOverlayPressure = func() { pressureHits.Add(1) }
+		})
+		defer func() {
+			_ = f2.Close()
+			_ = f2Coord.Close()
+		}()
+
+		barrierLSN, err := f2.AppendTermBarrier(1)
+		require.NoError(t, err)
+		fol := NewFollower(f2.ShardID(), f2, clk)
+		fol.SetWAL(f2Coord.WAL())
+		fol.UpdateMembership(1, 1)
+		bTerm, bDur, _, bHash := f2.WALState()
+		require.Equal(t, barrierLSN, bDur)
+		require.Equal(t, uint64(1), bTerm)
+
+		// First batch (recs[:4]) fits exactly.
+		ack1 := fol.HandleBatch(ReplBatchMsg{
+			ShardID:            f2.ShardID(),
+			Epoch:              1,
+			Term:               1,
+			PrevLSN:            bDur,
+			PrevPrefixHash:     bHash,
+			LeaderCommittedLSN: recs[3].LSN,
+			Records:            recs[:4],
+		})
+		require.True(t, ack1.OK, "first batch err=%s", ack1.ErrMsg)
+		require.Equal(t, recs[3].LSN, ack1.DurableLSN)
+		require.Equal(t, firstCost, f2.Table().OverlayBytes())
+
+		// Second batch (recs[4:]) exceeds tightBudget by 1 byte. Must return
+		// clean backpressure (OK=false, NeedCatchup=false, applyDiverged=false)
+		// without advancing WAL DurableLSN.
+		_, prevDur, _, prevHash := f2.WALState()
+		batch2 := ReplBatchMsg{
+			ShardID:            f2.ShardID(),
+			Epoch:              1,
+			Term:               1,
+			PrevLSN:            prevDur,
+			PrevPrefixHash:     prevHash,
+			LeaderCommittedLSN: recs[len(recs)-1].LSN,
+			Records:            recs[4:],
+		}
+		ack2 := fol.HandleBatch(batch2)
+		require.False(t, ack2.OK)
+		require.False(t, ack2.NeedCatchup, "overlay backpressure must not trigger full catchup")
+		require.False(t, fol.NeedsCatchup(), "follower must stay eligible for retry without full copy")
+		require.False(t, fol.HasFatalDivergence(), "WAL must not diverge ahead of overlay")
+		require.Equal(t, prevDur, f2.DurableLSN(), "rejected batch must not reach follower WAL")
+		require.Positive(t, pressureHits.Load())
+
+		// Drain committed overlay records, then retry the exact same batch2.
+		require.NoError(t, f2Coord.WAL().PersistCommittedAll())
+		require.NoError(t, f2.ApplyPersisted(prevDur))
+		require.Zero(t, f2.Table().OverlayBytes())
+
+		ack3 := fol.HandleBatch(batch2)
+		require.True(t, ack3.OK, "retry after overlay drain err=%s", ack3.ErrMsg)
+		require.Equal(t, recs[len(recs)-1].LSN, ack3.DurableLSN)
+		require.Equal(t, secondCost, f2.Table().OverlayBytes())
+
+		items, err := f2.Table().Peek(ctx, listKey, 10, kvstore.NoMaxSeq)
+		require.NoError(t, err)
+		require.Len(t, items, 6)
+	})
+}
+
 func TestKVShardOverlappingPinnedSnapshotReads(t *testing.T) {
 	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
 		ctx := context.Background()
@@ -3048,10 +3178,14 @@ type stalledHealthEngine struct {
 	flushBlockCh chan struct{}
 	applyBlockCh chan struct{}
 	applyEntered chan struct{}
+	flushErr     atomic.Pointer[error]
 	bgErr        atomic.Pointer[error]
 }
 
 func (e *stalledHealthEngine) FlushContext(ctx context.Context) (uint64, error) {
+	if p := e.flushErr.Load(); p != nil {
+		return 0, *p
+	}
 	if e.flushBlockCh != nil {
 		select {
 		case <-e.flushBlockCh:
@@ -3107,18 +3241,21 @@ func TestKVShardStalledFlushAndUnhealthyError(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	k1 := kvTestKey(t, kvstore.KindValue, "health", "k1")
 
-	t.Run("stalled_reclaim_flush_times_out_and_latches_unhealthy", func(t *testing.T) {
+	t.Run("stalled_reclaim_flush_times_out_without_marking_unhealthy", func(t *testing.T) {
 		h := newKVBackendHarness(t, kvBackendPebble, 8371)
 		stalledEng := &stalledHealthEngine{
 			flushBlockCh: make(chan struct{}),
 		}
-		defer close(stalledEng.flushBlockCh)
+		var unblockOnce sync.Once
+		unblockFlush := func() { unblockOnce.Do(func() { close(stalledEng.flushBlockCh) }) }
+		defer unblockFlush()
 
 		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8370)), &stalledHealthBackend{
 			KVSnapshotEngine: h.newBackend(t),
 			eng:              stalledEng,
 		}, nil)
 		defer func() {
+			unblockFlush()
 			_ = sh.Close()
 			_ = coord.Close()
 		}()
@@ -3131,21 +3268,27 @@ func TestKVShardStalledFlushAndUnhealthyError(t *testing.T) {
 		defer cancel()
 		err = sh.ReclaimWALContext(shortCtx)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.ErrorIs(t, sh.UnhealthyError(), context.DeadlineExceeded)
+		// A slow flush timeout must NOT poison UnhealthyError.
+		require.NoError(t, sh.UnhealthyError())
 
-		// Unhealthy shard must reject replicated batches and FlushPendingReplicatedContext.
-		err = sh.ApplyReplicatedWithCommit(nil, 1)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		err = sh.FlushPendingReplicatedContext(ctx)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		// Healthy shard must keep accepting replicated batches and promotion drains.
+		require.NoError(t, sh.ApplyReplicatedWithCommit(nil, 1))
+		require.NoError(t, sh.FlushPendingReplicatedContext(ctx))
+
+		// Once the flush stall lifts, WAL reclaim succeeds and advances the checkpoint.
+		unblockFlush()
+		require.NoError(t, sh.ReclaimWALContext(ctx))
+		require.NoError(t, sh.UnhealthyError())
 	})
 
-	t.Run("stalled_apply_flush_pending_times_out_and_latches_unhealthy", func(t *testing.T) {
+	t.Run("stalled_apply_flush_pending_times_out_without_marking_unhealthy", func(t *testing.T) {
 		h := newKVBackendHarness(t, kvBackendPebble, 8373)
 		stalledEng := &stalledHealthEngine{
 			applyBlockCh: make(chan struct{}),
 			applyEntered: make(chan struct{}, 1),
 		}
+		var unblockOnce sync.Once
+		unblockApply := func() { unblockOnce.Do(func() { close(stalledEng.applyBlockCh) }) }
 
 		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8372)), &stalledHealthBackend{
 			KVSnapshotEngine: h.newBackend(t),
@@ -3154,10 +3297,10 @@ func TestKVShardStalledFlushAndUnhealthyError(t *testing.T) {
 			c.DeferEngineApply = true
 		})
 		defer func() {
+			unblockApply()
 			_ = sh.Close()
 			_ = coord.Close()
 		}()
-		defer close(stalledEng.applyBlockCh)
 
 		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
 		require.NoError(t, err)
@@ -3167,7 +3310,50 @@ func TestKVShardStalledFlushAndUnhealthyError(t *testing.T) {
 		defer cancel()
 		err = sh.FlushPendingReplicatedContext(shortCtx)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.ErrorIs(t, sh.UnhealthyError(), context.DeadlineExceeded)
+		// A slow promotion drain timeout must NOT poison UnhealthyError.
+		require.NoError(t, sh.UnhealthyError())
+
+		// A retry while still blocked joins the in-flight drain and times out cleanly.
+		shortCtx2, cancel2 := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel2()
+		err = sh.FlushPendingReplicatedContext(shortCtx2)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, sh.UnhealthyError())
+
+		// Once the stall lifts, the subsequent drain completes cleanly.
+		unblockApply()
+		require.NoError(t, sh.FlushPendingReplicatedContext(ctx))
+		require.NoError(t, sh.UnhealthyError())
+		require.GreaterOrEqual(t, sh.EngineAppliedLSN(), sh.CommittedLSN())
+	})
+
+	t.Run("real_flush_io_error_surfaces_in_unhealthy_and_clears_on_recovery", func(t *testing.T) {
+		h := newKVBackendHarness(t, kvBackendPebble, 8376)
+		stalledEng := &stalledHealthEngine{}
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8377)), &stalledHealthBackend{
+			KVSnapshotEngine: h.newBackend(t),
+			eng:              stalledEng,
+		}, nil)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		require.NoError(t, err)
+		require.NoError(t, sh.UnhealthyError())
+
+		ioErr := fmt.Errorf("disk I/O error: %w", io.ErrUnexpectedEOF)
+		stalledEng.flushErr.Store(&ioErr)
+		err = sh.ReclaimWALContext(ctx)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, sh.UnhealthyError(), io.ErrUnexpectedEOF)
+		require.ErrorIs(t, sh.ApplyReplicatedWithCommit(nil, 1), io.ErrUnexpectedEOF)
+
+		// Once the storage I/O error resolves, a subsequent successful flush clears flushErr.
+		stalledEng.flushErr.Store(nil)
+		require.NoError(t, sh.ReclaimWALContext(ctx))
+		require.NoError(t, sh.UnhealthyError())
 	})
 
 	t.Run("engine_background_error_surfaces_in_unhealthy", func(t *testing.T) {

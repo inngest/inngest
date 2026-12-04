@@ -1093,6 +1093,35 @@ func (r *Replica) NeedsCatchup() bool {
 	return r.follower.NeedsCatchup()
 }
 
+// NeedsPromotionRetry reports whether this replica is designated as primary in
+// shard but is currently idle in ModeInit (neither promoted nor actively
+// promoting, not transferring, and not blocked by storage errors or catchup),
+// so re-applying the current routing table can retry a transiently failed
+// promotion (such as a bounded promotion drain timeout).
+func (r *Replica) NeedsPromotionRetry(shard ShardRow) bool {
+	if r.walHalted() || r.storeUnhealthy() != nil {
+		return false
+	}
+	if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
+		return false
+	}
+	if r.follower.NeedsCatchup() {
+		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
+		if !soleInSync || r.follower.HasFatalDivergence() {
+			return false
+		}
+	}
+	ps := r.primarySnap.Load()
+	if ps == nil {
+		return false
+	}
+	return ps.mode == ModeInit &&
+		!ps.promoting &&
+		!ps.plannedTransfer &&
+		!ps.catchupStarting &&
+		ps.term <= shard.Term
+}
+
 // storeUnhealthy returns the backing store's latched health error when the
 // store implements healthCheckStore and has entered an unhealthy state.
 func (r *Replica) storeUnhealthy() error {
@@ -2517,10 +2546,35 @@ func (r *Replica) completePromotion(
 
 	// Drain any buffered replicated records into in-memory state before
 	// enabling live OnCommitted forwarding, advancing CommittedLSN, and
-	// unfencing.
+	// unfencing. On asynchronous promotions (retryTransientConfirm=true), keep
+	// retrying bounded drain timeouts until the drain completes or this replica
+	// is deposed, so a slow drain never permanently fences the sole in-sync
+	// replica in ModeInit.
 	sim.BuggifyYield("replica.promote.before_flush_pending")
-	if err := r.flushPendingReplicatedOnPromote(ctx, promoteCtx); err != nil {
-		return fmt.Errorf("cluster: flush pending replicated on promotion: %w", err)
+	flushBackoff := 50 * time.Millisecond
+	for {
+		err := r.flushPendingReplicatedOnPromote(ctx, promoteCtx)
+		if err == nil {
+			break
+		}
+		if !retryTransientConfirm ||
+			!errors.Is(err, context.DeadlineExceeded) ||
+			r.storeUnhealthy() != nil ||
+			ctx.Err() != nil ||
+			promoteCtx.Err() != nil {
+			return fmt.Errorf("cluster: flush pending replicated on promotion: %w", err)
+		}
+		if r.cfg.Coordinator != nil {
+			if latestTbl := r.cfg.Coordinator.Table(); latestTbl != nil && latestTbl.Version >= tbl.Version {
+				if row, ok := latestTbl.Shard(r.shardID); !ok || row.Primary != r.nodeID || row.Term != promotedTerm {
+					return ErrTermStale
+				}
+			}
+		}
+		if sleepErr := sleepClock(ctx, r.cfg.Clock, flushBackoff); sleepErr != nil {
+			return sleepErr
+		}
+		flushBackoff = min(flushBackoff*2, 250*time.Millisecond)
 	}
 	if enableCommitForward != nil {
 		enableCommitForward()
@@ -2596,7 +2650,7 @@ func (r *Replica) flushPendingReplicatedOnPromote(ctx, promoteCtx context.Contex
 	}
 	cause := context.Cause(flushCtx)
 	cancel()
-	if err != nil && errors.Is(cause, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) && errors.Is(cause, context.DeadlineExceeded) {
 		return fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
 	}
 	return err
