@@ -122,3 +122,63 @@ clean: ## Remove build artifacts
 	rm -f __debug_bin*
 	rm -rf docs/openapi/v2/*
 	rm -rf docs/openapi/v3/api/v2/*
+
+EVERYSTATE ?= everystate
+TLA_WORKERS ?= auto
+STATESTORE_SPEC_DIR := pkg/statestore/cluster/spec
+STATESTORE_CHAOS_SEEDS ?= 5
+
+.PHONY: statestore-tla
+statestore-tla: ## Model-check all positive statestore TLA+ specs with everystate
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	@set -e; cd $(STATESTORE_SPEC_DIR); \
+	for pair in \
+		"StateStoreProtocol_Commit.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_DurableAcks.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_Expand.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_ExpandShrink.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_Failover.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_Transfer.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_Liveness.cfg:StateStoreProtocol.tla" \
+		"ReplicaActor.cfg:ReplicaActor.tla" \
+		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
+		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
+		"EnginePipeline.cfg:EnginePipeline.tla"; do \
+		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
+		echo "==> Checking $$cfg ($$spec)"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec"; \
+	done
+
+.PHONY: statestore-tla-bugs
+statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with safety/liveness violations
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	@set -e; cd $(STATESTORE_SPEC_DIR); \
+	failed=0; \
+	for cfg in *_Bug*.cfg; do \
+		spec="$${cfg%%_Bug*}.tla"; \
+		set +e; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec" >/dev/null 2>&1; \
+		code=$$?; \
+		set -e; \
+		if [ "$$code" -eq 12 ] || [ "$$code" -eq 13 ]; then \
+			echo "OK (violation code=$$code): $$cfg"; \
+		else \
+			echo "FAIL (expected exit 12 or 13, got $$code): $$cfg"; \
+			failed=1; \
+		fi; \
+	done; \
+	exit $$failed
+
+.PHONY: statestore-tla-conform
+statestore-tla-conform: ## Run Go trace conformance tests against StateStoreProtocol.tla & ReplicaActor.tla
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform' ./pkg/statestore/cluster
+
+.PHONY: statestore-tla-conform-chaos
+statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	CGO_ENABLED=0 go test -v -count=1 -run TestGateAcknowledgedWriteDurabilityChaos ./pkg/statestore/cluster -statestore.chaos.conform -statestore.chaos.seeds=$(STATESTORE_CHAOS_SEEDS)
+	CGO_ENABLED=0 go test -v -count=1 -run TestActorConformChaos ./pkg/statestore/cluster -statestore.actor.conform.chaos=$(STATESTORE_CHAOS_SEEDS)
+
+.PHONY: statestore-tla-all
+statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ## Run all statestore TLA+ model checks, bug checks, and trace conformance
