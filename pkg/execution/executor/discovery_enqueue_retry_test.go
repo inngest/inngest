@@ -28,6 +28,8 @@ type scriptedQueue struct {
 	queue.Queue
 	mu   sync.Mutex
 	errs []error
+	// afterCall, if set, runs at the end of the nth (0-indexed) Enqueue call.
+	afterCall func(n int)
 
 	jobIDs       []string
 	ctxErrs      []error
@@ -43,6 +45,10 @@ func (q *scriptedQueue) Enqueue(ctx context.Context, item queue.Item, _ time.Tim
 	q.ctxErrs = append(q.ctxErrs, ctx.Err())
 	_, hasDeadline := ctx.Deadline()
 	q.hasDeadlines = append(q.hasDeadlines, hasDeadline)
+
+	if q.afterCall != nil {
+		q.afterCall(n)
+	}
 
 	if n < len(q.errs) {
 		return q.errs[n]
@@ -148,9 +154,13 @@ func TestDiscoveryEnqueueRetriesInPlace(t *testing.T) {
 		name string
 		errs []error
 		// cancelCtx cancels the handler's context before it runs.
-		cancelCtx     bool
-		wantCalls     int
-		wantErr       bool
+		cancelCtx bool
+		// cancelAfterCalls cancels the handler's context once this many
+		// enqueue attempts have been made (0 means never).
+		cancelAfterCalls int
+		wantCalls        int
+		// wantErr is the enqueue error the always-retry error must wrap.
+		wantErr       error
 		wantScheduled int
 	}{
 		{
@@ -183,17 +193,34 @@ func TestDiscoveryEnqueueRetriesInPlace(t *testing.T) {
 			wantScheduled: 0,
 		},
 		{
-			name:          "canceled context fails then succeeds on retry",
+			name:          "canceled context is not retried",
 			errs:          []error{context.Canceled},
 			cancelCtx:     true,
-			wantCalls:     2,
-			wantScheduled: 1,
+			wantCalls:     1,
+			wantErr:       context.Canceled,
+			wantScheduled: 0,
+		},
+		{
+			name:             "context canceled during the first attempt stops before the backoff",
+			errs:             always(errTransient),
+			cancelAfterCalls: 1,
+			wantCalls:        1,
+			wantErr:          errTransient,
+			wantScheduled:    0,
+		},
+		{
+			name:             "context canceled during a retry stops the remaining retries",
+			errs:             always(errTransient),
+			cancelAfterCalls: 2,
+			wantCalls:        2,
+			wantErr:          errTransient,
+			wantScheduled:    0,
 		},
 		{
 			name:          "fails every time",
 			errs:          always(errTransient),
 			wantCalls:     maxCalls,
-			wantErr:       true,
+			wantErr:       errTransient,
 			wantScheduled: 0,
 		},
 	}
@@ -224,13 +251,20 @@ func TestDiscoveryEnqueueRetriesInPlace(t *testing.T) {
 				if tc.cancelCtx {
 					cancel()
 				}
+				if tc.cancelAfterCalls > 0 {
+					q.afterCall = func(n int) {
+						if n+1 == tc.cancelAfterCalls {
+							cancel()
+						}
+					}
+				}
 
 				err := site.call(ctx, e, rc)
 
 				require.Equal(t, tc.wantCalls, q.calls())
-				if tc.wantErr {
+				if tc.wantErr != nil {
 					require.Error(t, err)
-					require.ErrorIs(t, err, errTransient)
+					require.ErrorIs(t, err, tc.wantErr)
 					require.True(t, queue.IsAlwaysRetryable(err))
 				} else {
 					require.NoError(t, err)
@@ -242,7 +276,8 @@ func TestDiscoveryEnqueueRetriesInPlace(t *testing.T) {
 				}
 
 				// The first attempt runs on the handler's context.  Retries
-				// run detached from its cancellation w/ their own deadline.
+				// run on it too, w/ their own deadline, and never start once
+				// it is done.
 				require.False(t, q.hasDeadlines[0])
 				if tc.cancelCtx {
 					require.ErrorIs(t, q.ctxErrs[0], context.Canceled)

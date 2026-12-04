@@ -4192,8 +4192,7 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 
 const (
 	// discoveryEnqueueRetryTimeout bounds each in-place retry of a discovery
-	// enqueue.  Retries run on a context detached from the job's cancellation,
-	// so they need their own deadline.
+	// enqueue.
 	discoveryEnqueueRetryTimeout = 500 * time.Millisecond
 )
 
@@ -4215,14 +4214,12 @@ var discoveryEnqueueBackoffs = []time.Duration{
 //
 // It returns nil once an attempt succeeds, queue.ErrQueueItemExists as soon as
 // any attempt reports the item as already enqueued (callers treat that as a
-// dedupe), and otherwise the last error once every attempt has failed.
+// dedupe), and otherwise the last enqueue error once every attempt has failed.
 //
-// The first attempt uses ctx as is.  Retries use ctx without its cancellation
-// and w/ a short timeout instead: if ctx itself was canceled (eg. the job lost
-// its queue lease) then no retry on it could ever succeed, and the enqueue is
-// still wanted because the step is already saved.  This is safe as discovery
-// job IDs are deterministic, so an enqueue racing w/ another attempt of the
-// same job dedupes via ErrQueueItemExists.
+// Both the backoffs and the retries are bound to ctx.  If ctx is done (eg. the
+// job lost its queue lease, or the executor is shutting down) we stop waiting
+// and return the last enqueue error right away, so the caller requeues the job
+// as it did before in-place retries existed.
 func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at time.Time) error {
 	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
 	if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
@@ -4230,14 +4227,20 @@ func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at
 	}
 
 	for n, backoff := range discoveryEnqueueBackoffs {
+		if ctx.Err() != nil {
+			return err
+		}
+
 		logger.StdlibLogger(ctx).Warn("error enqueueing discovery step, retrying in place",
 			"error", err,
 			"attempt", n+1,
 			"backoff_ms", backoff.Milliseconds(),
 		)
-		e.sleep(backoff)
+		if e.sleep(ctx, backoff) != nil {
+			return err
+		}
 
-		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discoveryEnqueueRetryTimeout)
+		retryCtx, cancel := context.WithTimeout(ctx, discoveryEnqueueRetryTimeout)
 		err = e.queue.Enqueue(retryCtx, item, at, queue.EnqueueOpts{})
 		cancel()
 		if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
@@ -4248,13 +4251,23 @@ func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at
 	return err
 }
 
-// sleep blocks for d using the executor's clock.
-func (e *executor) sleep(d time.Duration) {
-	if e.clock != nil {
-		e.clock.Sleep(d)
-		return
+// sleep waits for d on the executor's clock.  It returns early w/ ctx's error
+// if ctx is done first.
+func (e *executor) sleep(ctx context.Context, d time.Duration) error {
+	clock := e.clock
+	if clock == nil {
+		clock = clockwork.NewRealClock()
 	}
-	time.Sleep(d)
+
+	timer := clock.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.Chan():
+		return nil
+	}
 }
 
 // retryableEnqueueError marks a failure to enqueue a run's next discovery item
