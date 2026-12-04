@@ -715,9 +715,14 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		}
 		bhdr, hErr := decodeBatchHeader(hdrRaw[:])
 		if hErr != nil {
-			break
-		}
-		if !isPerShard && bhdr.Flags&batchFlagPerShardLSN == 0 && bhdr.FirstLSN <= w.durableLSN {
+			// A batch frame with an unsupported version or unknown flags whose
+			// SegmentID-salted CRC32C verifies is an intact frame written by a
+			// newer format rather than a torn crash write; fail closed instead
+			// of truncating it.
+			if errors.Is(hErr, errUnsupportedBatchFormat) && hasValidUnsupportedBatchFrame(f, sf.id, off, size, hdrRaw[:]) {
+				_ = f.Close()
+				return fmt.Errorf("%w: %s@%d: %v", ErrCorruptBatch, sf.name, off, hErr)
+			}
 			break
 		}
 		frameEnd := off + BatchHeaderSize + int64(bhdr.CompressedLen)
@@ -731,17 +736,34 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		}
 		recs, batchCommits, pErr := decodeBatchPayloadWithCommits(sf.id, hdrRaw[:], bhdr, payload)
 		if pErr != nil {
+			if !errors.Is(pErr, errBatchCRCMismatch) {
+				// The SegmentID-salted CRC32C passed, so this frame cannot be a
+				// torn crash write; fail closed instead of truncating.
+				_ = f.Close()
+				return fmt.Errorf("%w: %s@%d: %v", ErrCorruptBatch, sf.name, off, pErr)
+			}
 			break
 		}
 
+		// From this point on the batch passed its SegmentID-salted CRC32C, so
+		// any semantic violation (LSN ordering or PrefixHash mismatch) is
+		// durable corruption or a format incompatibility and must fail closed
+		// instead of truncating the segment.
+		if !isPerShard && bhdr.Flags&batchFlagPerShardLSN == 0 && bhdr.FirstLSN <= w.durableLSN {
+			_ = f.Close()
+			return fmt.Errorf("%w: %s@%d non-monotonic LSN %d <= %d", ErrCorruptBatch, sf.name, off, bhdr.FirstLSN, w.durableLSN)
+		}
+
 		if (isPerShard || bhdr.Flags&batchFlagPerShardLSN != 0) && !w.verifyBatchPerShardLSNs(recs) {
-			break
+			_ = f.Close()
+			return fmt.Errorf("%w: %s@%d non-monotonic per-shard LSN", ErrCorruptBatch, sf.name, off)
 		}
 
 		// Verify per-shard PrefixHash continuity for all records in this batch
 		// before committing the batch to recovered state.
-		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
-			break
+		if !w.verifyBatchPrefixHashes(recs, bhdr.Flags, hasOriginSegment) {
+			_ = f.Close()
+			return fmt.Errorf("%w: %s@%d prefix hash mismatch", ErrCorruptBatch, sf.name, off)
 		}
 
 		// Batch is valid; update recovered state.
@@ -1044,7 +1066,7 @@ func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff,
 		if !w.verifyBatchPerShardLSNs(recs) {
 			return nil, nil, fmt.Errorf("%w: %s@%d non-monotonic per-shard LSN", ErrCorruptBatch, sf.name, off)
 		}
-		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
+		if !w.verifyBatchPrefixHashes(recs, bhdr.Flags, hasOriginSegment) {
 			return nil, nil, fmt.Errorf("%w: %s@%d prefix hash mismatch", ErrCorruptBatch, sf.name, off)
 		}
 		batchHasTruncate := false
@@ -1299,7 +1321,8 @@ func (w *WAL) verifyBatchPerShardLSNs(recs []Record) bool {
 	return true
 }
 
-func (w *WAL) verifyBatchPrefixHashes(recs []Record, isFirstEverSegment bool) bool {
+func (w *WAL) verifyBatchPrefixHashes(recs []Record, batchFlags uint8, isFirstEverSegment bool) bool {
+	useV2 := batchFlags&batchFlagPrefixHashV2 != 0
 	local := make(map[uint32]uint64, len(recs))
 	for i := range recs {
 		rec := &recs[i]
@@ -1315,7 +1338,12 @@ func (w *WAL) verifyBatchPrefixHashes(recs []Record, isFirstEverSegment bool) bo
 			}
 		}
 		if known || isFirstEverSegment {
-			want := NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+			var want uint64
+			if useV2 {
+				want = NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+			} else {
+				want = LegacyNextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+			}
 			if rec.PrefixHash != want {
 				return false
 			}
@@ -1357,6 +1385,29 @@ func readFullAt(f sys.File, buf []byte, off int64) (int, error) {
 	return total, nil
 }
 
+// hasValidUnsupportedBatchFrame reports whether hdrRaw at off is the start of
+// a complete batch frame whose SegmentID-salted CRC32C verifies despite an
+// unsupported version or unknown flags.
+func hasValidUnsupportedBatchFrame(f sys.File, segID uint64, off, fileSize int64, hdrRaw []byte) bool {
+	if len(hdrRaw) < BatchHeaderSize || off < SegmentHeaderSize {
+		return false
+	}
+	compLen := binary.LittleEndian.Uint32(hdrRaw[8:12])
+	if compLen == 0 || compLen > maxDecodableBatchRawBytes {
+		return false
+	}
+	frameEnd := off + BatchHeaderSize + int64(compLen)
+	if frameEnd > fileSize || frameEnd < off {
+		return false
+	}
+	payload := make([]byte, compLen)
+	if _, err := readFullAt(f, payload, off+BatchHeaderSize); err != nil {
+		return false
+	}
+	wantCRC := binary.LittleEndian.Uint32(hdrRaw[36:40])
+	return computeBatchCRC32C(segID, hdrRaw[4:36], payload) == wantCRC
+}
+
 func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64, isPerShard bool) bool {
 	if off < SegmentHeaderSize || fileSize-off < BatchHeaderSize {
 		return false
@@ -1367,7 +1418,7 @@ func isValidBatchAt(f sys.File, segID uint64, off, fileSize int64, minLSN uint64
 	}
 	bhdr, err := decodeBatchHeader(hdrRaw[:])
 	if err != nil {
-		return false
+		return errors.Is(err, errUnsupportedBatchFormat) && hasValidUnsupportedBatchFrame(f, segID, off, fileSize, hdrRaw[:])
 	}
 	if !isPerShard && bhdr.Flags&batchFlagPerShardLSN == 0 && bhdr.FirstLSN <= minLSN {
 		return false
