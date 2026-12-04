@@ -2057,3 +2057,89 @@ func TestMeasureClusterBaseline(t *testing.T) {
 		t.Log(sb.String())
 	})
 }
+
+// TestMeasureClusterScaling measures 3-node Pebble TCP cluster RF=2 Fixed-512B
+// throughput and latency across 16, 64, and 256 concurrent workers plus Sweep
+// throughput. Gated behind KVBENCH_SCALING=1 so normal `go test` stays fast.
+func TestMeasureClusterScaling(t *testing.T) {
+	if os.Getenv("KVBENCH_SCALING") != "1" {
+		t.Skip("set KVBENCH_SCALING=1 to run 16/64/256-worker cluster scaling measurements")
+	}
+
+	specs := []clusterWorkloadSpec{
+		{
+			name: "Fixed-512B-w16",
+			cfg: Config{
+				Seed:            43,
+				NumLoops:        512,
+				NumTenants:      64,
+				ExtendsPerRun:   4,
+				SizeMode:        SizeModeFixed,
+				FixedSize:       512,
+				InboxItemBytes:  512,
+				BaseTTL:         10 * time.Minute,
+				RecordLatencies: true,
+			},
+			runs:    2000,
+			workers: 16,
+		},
+		{
+			name: "Fixed-512B-w64",
+			cfg: Config{
+				Seed:            43,
+				NumLoops:        512,
+				NumTenants:      64,
+				ExtendsPerRun:   4,
+				SizeMode:        SizeModeFixed,
+				FixedSize:       512,
+				InboxItemBytes:  512,
+				BaseTTL:         10 * time.Minute,
+				RecordLatencies: true,
+			},
+			runs:    4000,
+			workers: 64,
+		},
+		{
+			name: "Fixed-512B-w256",
+			cfg: Config{
+				Seed:            43,
+				NumLoops:        512,
+				NumTenants:      64,
+				ExtendsPerRun:   4,
+				SizeMode:        SizeModeFixed,
+				FixedSize:       512,
+				InboxItemBytes:  512,
+				BaseTTL:         10 * time.Minute,
+				RecordLatencies: true,
+			},
+			runs:    8000,
+			workers: 256,
+		},
+	}
+
+	var sb strings.Builder
+	sb.WriteString("\n### Cluster Scaling (3-Node Pebble TCP, RF=2, Fixed-512B, Strict Fsyncs)\n")
+	sb.WriteString("| Workers | Runs | Runs/s | Ops/s | Get (p50/p99/p99.9) | Extend (p50/p99/p99.9) | Set (p50/p99/p99.9) | Push (p50/p99/p99.9) | Remove (p50/p99/p99.9) | OverlayFull |\n")
+	sb.WriteString("|---:|---:|---:|---:|---|---|---|---|---|---:|\n")
+	for _, spec := range specs {
+		r, _ := runClusterWorkloadMeasurement(t, 2, spec, false)
+		sec := max(r.Elapsed.Seconds(), 1e-6)
+		fmt.Fprintf(&sb, "| %d | %d | %.1f | %.0f | %s | %s | %s | %s | %s | %d |\n",
+			r.Workers, r.Runs,
+			float64(r.Runs)/sec, float64(r.TotalOps)/sec,
+			fmtLatTriple(r.Stats.Ops[OpGet].Summary()),
+			fmtLatTriple(r.Stats.Ops[OpExtend].Summary()),
+			fmtLatTriple(r.Stats.Ops[OpSet].Summary()),
+			fmtLatTriple(r.Stats.Ops[OpPush].Summary()),
+			fmtLatTriple(r.Stats.Ops[OpRemove].Summary()),
+			r.OverlayFullCount,
+		)
+	}
+
+	opsRep := measureOperationalTimings(t)
+	sweepKeysPerSec := float64(opsRep.SweepTotalKeys) / max(opsRep.SweepElapsed.Seconds(), 1e-6)
+	fmt.Fprintf(&sb, "\nSweep pass: %s (%.0f keys/s; scanned=%d expired=%d deleted=%d)\n",
+		fmtShortDur(opsRep.SweepElapsed), sweepKeysPerSec,
+		opsRep.SweepTotalKeys, opsRep.SweepExpiredKeys, opsRep.SweepDeletedKeys)
+	t.Log(sb.String())
+}
