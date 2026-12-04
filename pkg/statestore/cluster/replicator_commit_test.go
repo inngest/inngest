@@ -10,6 +10,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -616,9 +617,23 @@ func TestSlowFollowerCallbacksRateLimitedAndDeduplicated(t *testing.T) {
 		})
 		defer rep.Stop()
 
-		// Issue 10 slow writes (5ms each = 50ms total, past 10ms SlowFollowerDuration
+		// Issue 10 slow data writes (5ms each = 50ms total, past 10ms SlowFollowerDuration
 		// but strictly within the 100ms notification cooldown).
-		recs := barrierRecords(0, 0, 0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1})
+		recs := make([]wal.Record, 0, 12)
+		var prevHash uint64
+		for i := range uint64(12) {
+			lsn := i + 1
+			payload := []byte("slow-write")
+			prevHash = wal.NextPrefixHash(prevHash, 1, lsn, wal.RecSaveStep, payload)
+			recs = append(recs, wal.Record{
+				Type:       wal.RecSaveStep,
+				ShardID:    1,
+				Term:       1,
+				LSN:        lsn,
+				PrefixHash: prevHash,
+				Payload:    payload,
+			})
+		}
 		for i := range 10 {
 			require.NoError(t, rep.Replicate(context.Background(), recs[i]))
 		}

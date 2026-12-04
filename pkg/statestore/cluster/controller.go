@@ -107,6 +107,12 @@ type termTimer struct {
 	since time.Duration
 }
 
+type slowFollowerTimer struct {
+	term     uint64
+	since    time.Duration
+	startLSN uint64
+}
+
 type azPair struct {
 	a string
 	b string
@@ -130,7 +136,7 @@ type Controller struct {
 	slowPrimarySince      map[uint32]termTimer
 	initPrimarySince      map[uint32]termTimer
 	unhealthyPrimarySince map[uint32]termTimer
-	slowFollowerSince     map[shardNodeKey]time.Duration
+	slowFollowerSince     map[shardNodeKey]slowFollowerTimer
 	shrinkHistory         map[string][]time.Duration
 	lastShrinkAt          map[shardNodeKey]time.Duration
 	nodeDeadSince         map[string]time.Duration
@@ -149,7 +155,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		slowPrimarySince:      map[uint32]termTimer{},
 		initPrimarySince:      map[uint32]termTimer{},
 		unhealthyPrimarySince: map[uint32]termTimer{},
-		slowFollowerSince:     map[shardNodeKey]time.Duration{},
+		slowFollowerSince:     map[shardNodeKey]slowFollowerTimer{},
 		shrinkHistory:         map[string][]time.Duration{},
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
 		nodeDeadSince:         map[string]time.Duration{},
@@ -320,6 +326,7 @@ func (c *Controller) Step(ctx context.Context) error {
 		if primaryRep.Report.BootID != "" {
 			primaryBootID = primaryRep.Report.BootID
 		}
+		curLSN := max(primarySR.AppliedLSN, primarySR.DurableLSN, primarySR.CommittedLSN)
 		for _, followerID := range slices.Clone(shard.InSync) {
 			if followerID == shard.Primary {
 				continue
@@ -328,14 +335,28 @@ func (c *Controller) Step(ctx context.Context) error {
 			ackUS := primarySR.FollowerAckP99US[followerID]
 			if ackUS > c.cfg.SlowFollowerThresholdUS {
 				c.mu.Lock()
-				since, exists := c.slowFollowerSince[key]
-				if !exists {
-					since = nowMono
-					c.slowFollowerSince[key] = since
+				entry, exists := c.slowFollowerSince[key]
+				if !exists || entry.term != shard.Term {
+					entry = slowFollowerTimer{
+						term:     shard.Term,
+						since:    nowMono,
+						startLSN: curLSN,
+					}
+					c.slowFollowerSince[key] = entry
 				}
 				c.mu.Unlock()
 
-				if nowMono-since >= c.cfg.SlowFollowerDuration {
+				if nowMono-entry.since >= c.cfg.SlowFollowerDuration {
+					// If the shard's WAL did not advance at all during
+					// SlowFollowerDuration, the shard is idle and the reported
+					// latency is stale rather than sustained slowness.
+					if entry.startLSN > 0 && curLSN <= entry.startLSN {
+						c.mu.Lock()
+						entry.since = nowMono
+						c.slowFollowerSince[key] = entry
+						c.mu.Unlock()
+						continue
+					}
 					if c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) && c.AllowLatencyShrink(t, shard.ShardID, followerID, nowMono) {
 						var shrinkErr error
 						if c.cfg.PrimaryShrinkFunc != nil {
@@ -1394,8 +1415,9 @@ func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 			delete(c.unhealthyPrimarySince, sid)
 		}
 	}
-	for k := range c.slowFollowerSince {
-		if _, hasShard := t.Shards[k.shardID]; !hasShard {
+	for k, entry := range c.slowFollowerSince {
+		shard, hasShard := t.Shards[k.shardID]
+		if !hasShard || shard.Term != entry.term || !slices.Contains(shard.InSync, k.nodeID) {
 			delete(c.slowFollowerSince, k)
 			continue
 		}

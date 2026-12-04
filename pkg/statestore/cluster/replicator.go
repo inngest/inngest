@@ -34,6 +34,7 @@ const (
 	defaultIdleHeartbeatInterval = time.Second
 	defaultLatencyWindowDuration  = 10 * time.Second
 	defaultLatencyWindowMaxSample = 128
+	minSlowLatencySamples         = 2
 
 	replBatchHeaderBytes       = 72
 	replRecordHeaderBytes      = 33
@@ -187,6 +188,61 @@ func (w *latencyWindow) p99(nowMono time.Duration) (uint64, int) {
 	return vals[idx], len(vals)
 }
 
+type latencyStats struct {
+	p99          uint64
+	count        int
+	slowCount    int
+	hasSample    bool
+	lastSampleAt time.Duration
+	hasSlow      bool
+	lastSlowAt   time.Duration
+}
+
+func (w *latencyWindow) slowStats(nowMono time.Duration, slowThresholdUS uint64) latencyStats {
+	n := w.nextIdx
+	if w.full {
+		n = len(w.samples)
+	}
+	if n == 0 {
+		return latencyStats{}
+	}
+	cutoff := nowMono - w.windowDur
+	vals := w.scratch[:0]
+	var st latencyStats
+	for i := range n {
+		s := w.samples[i]
+		if s.atMono >= cutoff {
+			vals = append(vals, s.us)
+			if !st.hasSample || s.atMono > st.lastSampleAt {
+				st.lastSampleAt = s.atMono
+				st.hasSample = true
+			}
+			if slowThresholdUS > 0 && s.us > slowThresholdUS {
+				st.slowCount++
+				if !st.hasSlow || s.atMono > st.lastSlowAt {
+					st.lastSlowAt = s.atMono
+					st.hasSlow = true
+				}
+			}
+		}
+	}
+	w.scratch = vals
+	if len(vals) == 0 {
+		return latencyStats{}
+	}
+	slices.Sort(vals)
+	idx := (len(vals)*99+99)/100 - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(vals) {
+		idx = len(vals) - 1
+	}
+	st.p99 = vals[idx]
+	st.count = len(vals)
+	return st
+}
+
 type inFlightBatch struct {
 	seq             uint64
 	sentGen         uint64
@@ -195,6 +251,7 @@ type inFlightBatch struct {
 	lastLSN         uint64
 	leaderCommitted uint64
 	isBulk          bool
+	isBarrierOnly   bool
 	hasPendingTrunc bool
 	startMono       time.Duration
 
@@ -240,6 +297,8 @@ type peerState struct {
 	consecutiveErrs        int
 	slowSince              time.Duration
 	hasSlowSince           bool
+	lastSlowSampleAt       time.Duration
+	hasLastSlowSample      bool
 	lastNeedCatchupAt      time.Duration
 	hasSlowNotify          bool
 	lastSlowNotifyAt       time.Duration
@@ -626,6 +685,8 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 					p.consecutiveErrs = 0
 					p.hasSlowSince = false
 					p.slowSince = 0
+					p.hasLastSlowSample = false
+					p.lastSlowSampleAt = 0
 				}
 			} else if isTableExpanding {
 				if !wasTableExpanding {
@@ -703,6 +764,8 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 		p.consecutiveErrs = 0
 		p.hasSlowSince = false
 		p.slowSince = 0
+		p.hasLastSlowSample = false
+		p.lastSlowSampleAt = 0
 		p.nextLSN = fromLSN
 		p.ackedLSN = fromLSN - 1
 		p.appliedLSN = 0
@@ -929,10 +992,25 @@ func (r *Replicator) FlushPeersUpTo(ctx context.Context, targetLSN uint64) error
 	}
 }
 
+func (r *Replicator) slowSampleStaleDuration() time.Duration {
+	// Treat a peer's latency window as idle/recovered once no recent non-barrier
+	// batch (or no recent slow sample) has arrived within half of
+	// SlowFollowerDuration so BuildReport clears stale spikes well before the
+	// controller's SlowFollowerDuration elapses.
+	d := r.cfg.SlowFollowerDuration / 2
+	if d <= 0 {
+		d = r.cfg.SlowFollowerDuration
+	}
+	return d
+}
+
 // FollowerAckP99US returns a snapshot of the current sliding P99 small-frame
-// replication ack latency (in microseconds) for each peer follower.
+// replication ack latency (in microseconds) for each peer follower with recent
+// non-barrier traffic. Idle peers and single-sample outliers are omitted so
+// stale spikes cannot latch slow-follower shrinks.
 func (r *Replicator) FollowerAckP99US() map[string]uint64 {
 	nowMono := r.cfg.Clock.MonoNow()
+	staleDur := r.slowSampleStaleDuration()
 	r.mu.Lock()
 	peers := make([]*peerState, 0, len(r.peers))
 	for _, p := range r.peers {
@@ -946,11 +1024,17 @@ func (r *Replicator) FollowerAckP99US() map[string]uint64 {
 	out := make(map[string]uint64, len(peers))
 	for _, p := range peers {
 		p.mu.Lock()
-		p99, cnt := p.lat.p99(nowMono)
+		st := p.lat.slowStats(nowMono, r.cfg.SlowFollowerThresholdUS)
 		p.mu.Unlock()
-		if cnt > 0 {
-			out[p.peerID] = p99
+		if st.count < minSlowLatencySamples || !st.hasSample || nowMono-st.lastSampleAt >= staleDur {
+			continue
 		}
+		if st.p99 > r.cfg.SlowFollowerThresholdUS {
+			if st.slowCount < minSlowLatencySamples || !st.hasSlow || nowMono-st.lastSlowAt >= staleDur {
+				continue
+			}
+		}
+		out[p.peerID] = st.p99
 	}
 	if len(out) == 0 {
 		return nil
@@ -1861,6 +1945,13 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 
 	firstSentLSN := recs[0].LSN
 	lastSentLSN := recs[len(recs)-1].LSN
+	isBarrierOnly := len(recs) > 0
+	for _, rec := range recs {
+		if rec.Type != wal.RecTermBarrier {
+			isBarrierOnly = false
+			break
+		}
+	}
 	addr := r.cfg.ResolveAddr(p.peerID)
 	startMono := r.cfg.Clock.MonoNow()
 
@@ -1871,6 +1962,7 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 		lastLSN:         lastSentLSN,
 		leaderCommitted: leaderCommitted,
 		isBulk:          isBulk,
+		isBarrierOnly:   isBarrierOnly,
 		hasPendingTrunc: hasPendingTrunc,
 		startMono:       startMono,
 	}
@@ -2372,20 +2464,31 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		p.nextLSN = ackedLSN + 1
 	}
 
-	// Bulk writes (> 256 KiB) are explicitly excluded from the follower P99 SLA
-	// latency tracker so large step payloads never trigger false shrinks.
-	if !isBulk {
+	// Bulk writes (> 256 KiB) and pure RecTermBarrier handshakes (e.g.
+	// bootstrap/promotion barriers sent while shards open storage
+	// simultaneously) are excluded from the follower P99 SLA latency tracker so
+	// large step payloads or one-time startup barriers never trigger false
+	// shrinks.
+	if !isBulk && !b.isBarrierOnly {
+		prevSlowAt := p.lastSlowSampleAt
+		hadPrevSlow := p.hasLastSlowSample
+		if rttUS > r.cfg.SlowFollowerThresholdUS {
+			p.lastSlowSampleAt = nowMono
+			p.hasLastSlowSample = true
+		}
 		p.lat.add(nowMono, rttUS)
 		if p.inSync {
-			p99, _ := p.lat.p99(nowMono)
-			if p99 > r.cfg.SlowFollowerThresholdUS {
-				if !p.hasSlowSince {
+			st := p.lat.slowStats(nowMono, r.cfg.SlowFollowerThresholdUS)
+			slowGapOK := !hadPrevSlow || nowMono-prevSlowAt < r.cfg.SlowFollowerDuration
+			recentSlow := st.hasSlow && nowMono-st.lastSlowAt < r.slowSampleStaleDuration()
+			if st.p99 > r.cfg.SlowFollowerThresholdUS && st.slowCount >= minSlowLatencySamples && recentSlow {
+				if !p.hasSlowSince || !slowGapOK {
 					p.slowSince = nowMono
 					p.hasSlowSince = true
 				}
 				if nowMono-p.slowSince >= r.cfg.SlowFollowerDuration {
 					triggerSlowSLA = true
-					slowP99 = p99
+					slowP99 = st.p99
 				}
 			} else {
 				p.hasSlowSince = false
@@ -2393,6 +2496,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			}
 		} else {
 			p.hasSlowSince = false
+			p.slowSince = 0
 		}
 	}
 	p.mu.Unlock()
