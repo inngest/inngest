@@ -27,6 +27,11 @@ func (m *Manager) Fence() {
 	m.Freeze(func() {})
 }
 
+// Unfence lifts a Fence, for a primary whose move failed.
+func (m *Manager) Unfence() {
+	m.fenced.Store(false)
+}
+
 // SetLog replaces the log of a primary and clears the fenced state.  a
 // primary that lost its seat and got it back uses it, because the log it had
 // was ended with Fail.  nothing may run an operation on the manager at the
