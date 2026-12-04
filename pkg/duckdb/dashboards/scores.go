@@ -78,8 +78,10 @@ type ScoreBucket struct {
 }
 
 // ScoreNamesOpts are ListScoreNames' caller-provided parameters.
+// ScoreNames, if non-empty, filters to those names before the discovery limit.
 type ScoreNamesOpts struct {
 	FunctionIDs []uuid.UUID
+	ScoreNames  []string
 	From        time.Time
 	Until       time.Time
 }
@@ -153,18 +155,28 @@ scores AS (
 func buildScoreNamesSQL(scope Scope) (string, []any, error) {
 	cte, fnArgs := scoreBaseCTE(scope.FunctionIDs)
 	args := append(tenantArgs(scope), fnArgs...)
+
+	var nameFilter string
+	if len(scope.ScoreNames) > 0 {
+		placeholders := make([]string, len(scope.ScoreNames))
+		for i, name := range scope.ScoreNames {
+			placeholders[i] = "?::VARCHAR"
+			args = append(args, name)
+		}
+		nameFilter = "\n  AND key IN (" + strings.Join(placeholders, ", ") + ")"
+	}
 	args = append(args, maxDiscoveredScoreKeys)
 
-	query := cte + `
+	query := cte + fmt.Sprintf(`
 SELECT
   key,
   count(*) AS seen,
   count(*) FILTER (WHERE is_bool) AS bool_count
 FROM scores
-WHERE value IS NOT NULL AND isfinite(value)
+WHERE value IS NOT NULL AND isfinite(value)%s
 GROUP BY key
 ORDER BY key ASC
-LIMIT ?;`
+LIMIT ?;`, nameFilter)
 	return query, args, nil
 }
 
@@ -294,26 +306,6 @@ func scoreKindFromCounts(seen, boolish uint64) ScoreKind {
 	return ScoreKindNumeric
 }
 
-// filterScores returns the subset of available whose name appears in
-// requested, preserving available's order. Empty requested returns available;
-// unknown names are dropped and duplicates are deduplicated.
-func filterScores(available []Score, requested []string) []Score {
-	if len(requested) == 0 {
-		return available
-	}
-	want := make(map[string]struct{}, len(requested))
-	for _, n := range requested {
-		want[n] = struct{}{}
-	}
-	out := make([]Score, 0, len(available))
-	for _, s := range available {
-		if _, ok := want[s.Name]; ok {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 // ListScoreNames returns the distinct score names observed in (accountID,
 // envID) during [From, Until), along with each score's kind (NUMERIC vs
 // BOOLEAN).
@@ -328,6 +320,7 @@ func ListScoreNames(ctx context.Context, db *sql.DB, accountID, envID uuid.UUID,
 		From:        from,
 		To:          until,
 		FunctionIDs: opts.FunctionIDs,
+		ScoreNames:  opts.ScoreNames,
 	}
 	result, err := Get(ctx, db, scope, KeyScoreNames)
 	if err != nil {
@@ -384,16 +377,15 @@ func GetScoreTimeSeries(ctx context.Context, db *sql.DB, accountID, envID uuid.U
 		starts = append(starts, t)
 	}
 
-	all, err := ListScoreNames(ctx, db, accountID, envID, ScoreNamesOpts{
+	selected, err := ListScoreNames(ctx, db, accountID, envID, ScoreNamesOpts{
 		FunctionIDs: opts.FunctionIDs,
+		ScoreNames:  opts.ScoreNames,
 		From:        from,
 		Until:       until,
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	selected := filterScores(all, opts.ScoreNames)
 	if len(selected) == 0 {
 		return []ScoreSeries{}, nil
 	}

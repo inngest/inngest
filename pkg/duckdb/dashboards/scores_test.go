@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -55,8 +56,6 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
 	)
 	require.NoError(t, err)
 }
-
-func strPtr(s string) *string { return &s }
 
 type scoreFixture struct {
 	db               *sql.DB
@@ -197,7 +196,7 @@ func TestListScoreNames(t *testing.T) {
 	// 1. groupExperiment step
 	f.md(t, testScoreMetadata{
 		runID: "r4", queuedAt: from.Add(10 * time.Minute), spanID: "s-exp",
-		scope: "step", stepType: strPtr("groupExperiment"),
+		scope: "step", stepType: new("groupExperiment"),
 		kind: "score.ignored_exp_step", values: map[string]any{"value": 1},
 	})
 	// 2. extended_trace / request scopes
@@ -449,4 +448,42 @@ func TestGetScoreTimeSeries_LargeFiniteValues(t *testing.T) {
 	require.NotNil(t, series[0].Buckets[0].Avg)
 	require.False(t, math.IsInf(*series[0].Buckets[0].Avg, 0))
 	require.InDelta(t, huge, *series[0].Buckets[0].Avg, huge*1e-12)
+}
+
+func TestGetScoreTimeSeries_ExplicitNamePastDiscoveryLimit(t *testing.T) {
+	f := newScoreFixture(t)
+	from := f.base
+	until := f.base.Add(10 * time.Minute)
+
+	// Seed 501 distinct scores in one legacy score map so score_500 falls past
+	// the 500-key discovery limit alphabetically.
+	vals := make(map[string]any, 501)
+	for i := range 501 {
+		vals[fmt.Sprintf("score_%03d", i)] = map[string]any{"value": float64(i)}
+	}
+	f.md(t, testScoreMetadata{
+		runID: "r1", queuedAt: from.Add(time.Minute), spanID: "s1",
+		kind: "score", values: vals,
+	})
+
+	all, err := dashboards.ListScoreNames(t.Context(), f.db, f.accountID, f.envID, dashboards.ScoreNamesOpts{
+		From:  from,
+		Until: until,
+	})
+	require.NoError(t, err)
+	require.Len(t, all, 500)
+
+	// Explicitly requesting score_500 must still return its series.
+	got, err := dashboards.GetScoreTimeSeries(t.Context(), f.db, f.accountID, f.envID, dashboards.ScoreTimeSeriesOpts{
+		From:          from,
+		Until:         until,
+		ScoreNames:    []string{"score_500"},
+		BucketSeconds: 600,
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "score_500", got[0].ScoreName)
+	require.Equal(t, dashboards.ScoreKindNumeric, got[0].Kind)
+	require.NotNil(t, got[0].Buckets[0].Avg)
+	require.InDelta(t, 500.0, *got[0].Buckets[0].Avg, 1e-9)
 }
