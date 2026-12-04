@@ -218,7 +218,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				payload := fmt.Sprintf(`{"v":%d}`, ver)
 				opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
-				_, err := gc.client.SaveStep(opCtx, regID, stepKey, []byte(payload), 0, "")
+				_, err := extSvc(gc.client).SaveStep(opCtx, regID, stepKey, []byte(payload))
 				if err != nil {
 					return err
 				}
@@ -239,7 +239,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				floorBefore := regLastAckedVer.Load()
 				opCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 				defer cancel()
-				steps, err := gc.client.LoadSteps(opCtx, regID)
+				steps, err := extSvc(gc.client).LoadSteps(opCtx, regID)
 				if err != nil {
 					return
 				}
@@ -674,11 +674,11 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			for _, ar := range allRuns {
 				for _, nid := range nodeNames {
 					eng := gc.nodes[nid].Engine(runSID)
-					ex, err := eng.Exists(ctx, ar.id)
+					ex, err := eng.RecordExists(ctx, ar.id.RunID)
 					require.NoError(t, err)
 					require.True(t, ex, "seed %d: acked run %s missing on replica %s", seed, ar.id.RunID, nid)
 					if len(ar.steps) > 0 {
-						gotSteps, err := eng.LoadSteps(ctx, ar.id)
+						gotSteps, err := extSvc(eng).LoadSteps(ctx, ar.id)
 						require.NoError(t, err)
 						for sk, wantVal := range ar.steps {
 							gotRaw, ok := gotSteps[sk]
@@ -700,7 +700,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			require.NoError(t, runOp(func() error {
 				opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
-				steps, err := gc.client.LoadSteps(opCtx, regID)
+				steps, err := extSvc(gc.client).LoadSteps(opCtx, regID)
 				if err != nil {
 					return err
 				}

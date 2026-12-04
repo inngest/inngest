@@ -2,13 +2,11 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -70,16 +68,12 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 		return nil
 	}))
 	eng.Unfence(1)
-	id := statev2.ID{RunID: ulid.MustNew(1_766_000_000_000, nil)}
-	cfg := statev2.Config{FunctionVersion: 1}
-	statev2.InitConfig(&cfg)
-	_, err = eng.Create(ctx, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     id,
-			Config: cfg,
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"test/event","data":{}}`)},
-	}, statestore.RecordKeys{}, nil)
+	id := ulid.MustNew(1_766_000_000_000, nil)
+	_, err = eng.CreateRecord(ctx, statestore.CreateRecordReq{
+		ID:     id,
+		Meta:   statestore.RecordMeta{ID: id},
+		Events: [][]byte{[]byte(`{"name":"test/event","data":{}}`)},
+	})
 	require.NoError(t, err)
 	_, durable, _, _ := eng.WALState()
 	require.NotZero(t, durable)
@@ -123,7 +117,7 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 	require.False(t, reopened.NeedsCatchup())
 	reopened.SetCommittedLSN(durable)
 	reopened.Unfence(1)
-	exists, err := reopened.Exists(ctx, id)
+	exists, err := reopened.RecordExists(ctx, id)
 	require.NoError(t, err)
 	require.True(t, exists, "the run is gone after a failed wipe")
 }

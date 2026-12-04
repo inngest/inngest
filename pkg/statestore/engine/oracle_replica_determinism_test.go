@@ -551,7 +551,7 @@ func (h *detHarness) clientOp() {
 				Inbox:  ib,
 			})
 		default:
-			err = e.DeleteMailboxWait(ctx, id, ib, wid)
+			err = e.DeleteMailboxWait(ctx, id.RunID, ib, wid)
 		}
 		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id.RunID), ib, wid), err, []error{statestore.ErrNotFound}, nil)
 	case r < 740:

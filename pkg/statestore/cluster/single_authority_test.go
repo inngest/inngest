@@ -91,7 +91,7 @@ func TestRF3PrimaryCrashAtomicallyPrunesDeadPrimaryViaNewInSync(t *testing.T) {
 
 	_, err = gc.client.RefreshTable(ctx)
 	require.NoError(t, err)
-	exists, err := gc.client.Exists(ctx, id1)
+	exists, err := gc.client.RecordExists(ctx, id1.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
 	id2 := gateRunID(uint64(gc.clk.NowMS()), 2)
@@ -202,7 +202,7 @@ func TestFollowerDiesMidModeInitPromotionShrunkByPromotingPrimary(t *testing.T) 
 			f1.replica.IsOpen()
 	})
 
-	exists, err := f1.eng.Exists(ctx, id1)
+	exists, err := f1.eng.RecordExists(ctx, id1.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
 }
@@ -454,7 +454,7 @@ func TestMoveShardRoutesShrinkThroughLivePrimary(t *testing.T) {
 	require.Equal(t, srAfter.Term, sc.ExpectedTerm)
 	require.Equal(t, fromNode, sc.NodeID)
 
-	exists, err := client.Exists(ctx, runID)
+	exists, err := client.RecordExists(ctx, runID.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
 }
@@ -550,7 +550,7 @@ func TestOperatorForceRemoveMemberAndForceElectEndToEnd(t *testing.T) {
 
 	_, err = gc.client.RefreshTable(ctx)
 	require.NoError(t, err)
-	exists, err := gc.client.Exists(ctx, id1)
+	exists, err := gc.client.RecordExists(ctx, id1.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
 	id2 := gateRunID(uint64(gc.clk.NowMS()), 2)

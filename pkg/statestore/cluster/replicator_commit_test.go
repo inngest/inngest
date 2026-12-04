@@ -79,7 +79,7 @@ func TestFollowerCommitWaitsForConfirmTermBarrier(t *testing.T) {
 		defer wg.Done()
 		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, _ = p.eng.SaveStep(wctx, id, "s1", []byte(`"unacked"`), 0, "")
+		_, _ = extSvc(p.eng).SaveStep(wctx, id, "s1", []byte(`"unacked"`))
 	}()
 	waitUntil(t, 3*time.Second, "a has the unacked record", func() bool {
 		_, dur, _, _ := a.eng.WALState()

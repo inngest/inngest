@@ -2,46 +2,43 @@ package engine
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"runtime"
 	"testing"
 
-	"github.com/google/uuid"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
 
 // TestDecodeWALMigrateRunBoundsCounts sets each element count of a
-// RecMigrateRun payload to 4 Mi.  the decoder must return ErrCorruptFrame
+// RecMigrateRun payload to 4 Mi. The decoder must return ErrCorruptFrame
 // without sizing an allocation from the count.
 func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
-	s := statev2.MigrateState{
-		Metadata: statev2.Metadata{
-			ID: statev2.ID{
-				RunID:      ulid.Make(),
-				FunctionID: uuid.New(),
+	id := ulid.Make()
+	req := statestore.CreateRecordReq{
+		ID: id,
+		Meta: statestore.RecordMeta{
+			ID:   id,
+			Body: []byte(`{"fv":1}`),
+		},
+		Items: []statestore.KeyedBlob{
+			{ID: "a", Data: []byte(`1`)},
+		},
+		Order:   []string{"a"},
+		Pending: []string{"p"},
+		SubRecords: []statestore.SubRecord{
+			{
+				Label: "fn",
+				Key:   "d",
 			},
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1}),
 		},
-		Steps: map[string]json.RawMessage{
-			"a": json.RawMessage(`1`),
-		},
-		Stack:        []string{"a"},
-		PendingSteps: []string{"p"},
+		ReplaceIfExists: true,
 	}
-	subs := []statestore.SubRecord{
-		{
-			Label: "fn",
-			Key:   "d",
-		},
-	}
-	metaAux, err := encodeMetaAux(&s.Metadata.Config, metaAuxKeys{})
+	metaAux, err := encodeMetaAux(req.Meta.Body, metaAuxKeys{})
 	if err != nil {
 		t.Fatalf("encodeMetaAux: %v", err)
 	}
-	payload, err := encodeWALMigrateRun(1, s, subs, statestore.MailboxWaitSet{}, nil, metaAux, nil, nil, 0, 1)
+	payload, err := encodeWALMigrateRun(1, req, metaAux, nil, nil, 0, 1)
 	if err != nil {
 		t.Fatalf("encodeWALMigrateRun: %v", err)
 	}
@@ -49,7 +46,7 @@ func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
 		t.Fatalf("decode of a valid payload: %v", err)
 	}
 
-	// walk the payload to the offset of each count field.
+	// Walk the payload to the offset of each count field.
 	must := func(off int, err error) int {
 		t.Helper()
 		if err != nil {
@@ -60,14 +57,17 @@ func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
 	off := 1
 	_, off, err = readUint64(payload, off)
 	off = must(off, err)
-	_, off, err = readStateID(payload, off)
+	_, off, err = readRunID(payload, off)
 	off = must(off, err)
 	_, off, err = readUint16(payload, off)
 	off = must(off, err)
-	for i := 0; i < 8; i++ {
+	off++ // UserFlags
+	for i := 0; i < 6; i++ {
 		_, off, err = readUint64(payload, off)
 		off = must(off, err)
 	}
+	_, off, err = readUint32(payload, off) // req.EventSize
+	off = must(off, err)
 	for i := 0; i < 3; i++ {
 		_, off, err = readBytes32(payload, off)
 		off = must(off, err)
@@ -78,6 +78,8 @@ func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
 	_, off, err = readStr16(payload, off)
 	off = must(off, err)
 	_, off, err = readBytes32(payload, off)
+	off = must(off, err)
+	_, off, err = readStr16(payload, off) // Tag
 	off = must(off, err)
 	counts["stack"] = off
 	off += 4

@@ -79,7 +79,7 @@ func TestQuickPrimaryRestartPreservesCommittedWrites(t *testing.T) {
 	// previously acknowledged writes are intact.
 	gc.waitAllShardsOpen(5 * time.Second)
 	for _, id := range runIDs {
-		exists, err := gc.client.Exists(ctx, id)
+		exists, err := gc.client.RecordExists(ctx, id.RunID)
 		require.NoError(t, err)
 		require.True(t, exists, "acknowledged run %s lost after quick primary restart", id.RunID)
 	}
@@ -637,7 +637,7 @@ func TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup(t *testing.T) {
 		id := makeClusterRunID(3000 + uint64(i))
 		_, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, fmt.Sprintf("conc-%d", i)))
 		require.NoError(t, err)
-		_, err = primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0, "")
+		_, err = extSvc(primary.eng).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
 		require.NoError(t, err)
 		ids = append(ids, id)
 	}
@@ -664,10 +664,10 @@ func TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup(t *testing.T) {
 
 	// Both followers must hold every run.
 	for _, id := range ids {
-		ok1, err := f1.eng.Exists(ctx, id)
+		ok1, err := f1.eng.RecordExists(ctx, id.RunID)
 		require.NoError(t, err)
 		require.True(t, ok1)
-		ok2, err := f2.eng.Exists(ctx, id)
+		ok2, err := f2.eng.RecordExists(ctx, id.RunID)
 		require.NoError(t, err)
 		require.True(t, ok2)
 	}
@@ -987,12 +987,12 @@ func TestRealTelemetryAndDiskSpaceInReports(t *testing.T) {
 	_, err = extCreate(ctx, eng, makeClusterCreateState(id, "tel-1"))
 	require.NoError(t, err)
 	for i := range 20 {
-		_, err = eng.SaveStep(ctx, id, fmt.Sprintf("step-%d", i), make([]byte, 4096), 0, "")
+		_, err = extSvc(eng).SaveStep(ctx, id, fmt.Sprintf("step-%d", i), make([]byte, 4096))
 		require.NoError(t, err)
 	}
 	require.NoError(t, eng.FlushRun(id.RunID))
 	for range 10 {
-		_, err = eng.LoadSteps(ctx, id)
+		_, err = extSvc(eng).LoadSteps(ctx, id)
 		require.NoError(t, err)
 	}
 
@@ -1218,7 +1218,7 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(500+i))
 			_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("barrier-run-%d", i), 0))
 			require.NoError(t, err)
-			_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0, "")
+			_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
 			require.NoError(t, err)
 			ids[i] = id
 		}
@@ -1283,7 +1283,7 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 
 		// Every acknowledged write must remain readable after recovery.
 		for i, id := range ids {
-			steps, err := gc.client.LoadSteps(ctx, id)
+			steps, err := extSvc(gc.client).LoadSteps(ctx, id)
 			require.NoError(t, err)
 			require.Equal(t, fmt.Sprintf(`{"v":%d}`, i), string(steps["s1"]))
 		}
@@ -1326,7 +1326,7 @@ func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testin
 	id := gateRunID(uint64(gc.clk.NowMS()), 777)
 	_, err := extCreate(ctx, gc.client, gateCreateState(id, "az-fail-run", 0))
 	require.NoError(t, err)
-	_, err = gc.client.SaveStep(ctx, id, "s1", []byte(`"survived-az"`), 0, "")
+	_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(`"survived-az"`))
 	require.NoError(t, err)
 
 	// AZ failure kills deadPrimary; simultaneously Raft leadership turns over,
@@ -1366,7 +1366,7 @@ func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testin
 	_, err = gc.client.RefreshTable(ctx)
 	require.NoError(t, err)
 
-	steps, err := gc.client.LoadSteps(ctx, id)
+	steps, err := extSvc(gc.client).LoadSteps(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, `"survived-az"`, string(steps["s1"]))
 }
@@ -1408,7 +1408,7 @@ func TestDualCrashPreservesAllAckedWritesRegardlessOfRegistrationOrder(t *testin
 				id := gateRunID(uint64(gc.clk.NowMS()), uint64(900+i))
 				_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("dual-order-%d", i), 0))
 				require.NoError(t, err)
-				_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"n":%d}`, i)), 0, "")
+				_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"n":%d}`, i)))
 				require.NoError(t, err)
 				ids[i] = id
 			}
@@ -1447,7 +1447,7 @@ func TestDualCrashPreservesAllAckedWritesRegardlessOfRegistrationOrder(t *testin
 
 			// All 5 acknowledged writes must be readable regardless of registration order.
 			for i, id := range ids {
-				steps, err := gc.client.LoadSteps(ctx, id)
+				steps, err := extSvc(gc.client).LoadSteps(ctx, id)
 				require.NoError(t, err, "missing run %d", i)
 				require.Equal(t, fmt.Sprintf(`{"n":%d}`, i), string(steps["s1"]))
 			}
@@ -1980,7 +1980,7 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 		id := gateRunID(uint64(gc.clk.NowMS()), uint64(9000+i))
 		_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("rf3-dbl-%d", i), 64))
 		require.NoError(t, err)
-		_, err = gc.client.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0, "")
+		_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
 		require.NoError(t, err)
 		ids = append(ids, id)
 	}
@@ -2017,7 +2017,7 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 	postID := gateRunID(uint64(gc.clk.NowMS()), 9999)
 	_, err := extCreate(ctx, gc.client, gateCreateState(postID, "rf3-dbl-post", 64))
 	require.NoError(t, err)
-	_, err = gc.client.SaveStep(ctx, postID, "s1", []byte(`{"v":5}`), 0, "")
+	_, err = extSvc(gc.client).SaveStep(ctx, postID, "s1", []byte(`{"v":5}`))
 	require.NoError(t, err)
 	ids = append(ids, postID)
 
@@ -2039,7 +2039,7 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 	require.NoError(t, err)
 
 	for i, id := range ids {
-		steps, err := gc.client.LoadSteps(ctx, id)
+		steps, err := extSvc(gc.client).LoadSteps(ctx, id)
 		require.NoError(t, err)
 		require.Equal(t, fmt.Sprintf(`{"v":%d}`, i), string(steps["s1"]))
 	}
@@ -2327,7 +2327,7 @@ func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
 	id := gateRunID(uint64(clk.NowMS()), 42)
 	_, err = extCreate(ctx, eng, gateCreateState(id, "reemit-stop-key", 0))
 	require.NoError(t, err)
-	require.NoError(t, eng.Delete(ctx, id))
+	require.NoError(t, extSvc(eng).Delete(ctx, id))
 	_, _, _, _ = eng.Fence()
 
 	reemitStarted := make(chan struct{})

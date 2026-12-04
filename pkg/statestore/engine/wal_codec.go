@@ -3,15 +3,12 @@ package engine
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
 	"sort"
 	"time"
 
-	"github.com/inngest/inngest/pkg/execution/state"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -19,7 +16,7 @@ import (
 )
 
 const (
-	walPayloadVersion uint8 = 1
+	walPayloadVersion uint8 = 2
 
 	subRecSubPut       uint8 = 1
 	subRecSubSetStatus uint8 = 2
@@ -33,26 +30,17 @@ const (
 
 // --- Compact binary WAL helpers ---
 
-func appendStateID(dst []byte, id statev2.ID) []byte {
-	dst = append(dst, id.RunID[:]...)
-	dst = append(dst, id.FunctionID[:]...)
-	dst = append(dst, id.Tenant.AppID[:]...)
-	dst = append(dst, id.Tenant.EnvID[:]...)
-	dst = append(dst, id.Tenant.AccountID[:]...)
-	return dst
+func appendRunID(dst []byte, id ulid.ULID) []byte {
+	return append(dst, id[:]...)
 }
 
-func readStateID(src []byte, off int) (statev2.ID, int, error) {
-	if len(src)-off < 80 {
-		return statev2.ID{}, off, ErrCorruptFrame
+func readRunID(src []byte, off int) (ulid.ULID, int, error) {
+	if len(src)-off < 16 {
+		return ulid.ULID{}, off, ErrCorruptFrame
 	}
-	var id statev2.ID
-	copy(id.RunID[:], src[off:off+16])
-	copy(id.FunctionID[:], src[off+16:off+32])
-	copy(id.Tenant.AppID[:], src[off+32:off+48])
-	copy(id.Tenant.EnvID[:], src[off+48:off+64])
-	copy(id.Tenant.AccountID[:], src[off+64:off+80])
-	return id, off + 80, nil
+	var id ulid.ULID
+	copy(id[:], src[off:off+16])
+	return id, off + 16, nil
 }
 
 func readStr16(src []byte, off int) (string, int, error) {
@@ -107,32 +95,26 @@ func readUint16(src []byte, off int) (uint16, int, error) {
 
 // --- RecCreateRun ---
 
-type walCreateStep struct {
-	ID  string
-	Raw []byte
-	Tag string
-}
-
 func encodeWALCreateRun(
 	nowMS int64,
-	id statev2.ID,
+	id ulid.ULID,
 	hdr *hotRunHeader,
 	metaAux []byte,
 	encodedEvents []byte,
 	encodedStepInputs []byte,
-	steps []walCreateStep,
+	items []statestore.KeyedBlob,
 	gen uint32,
 ) ([]byte, error) {
-	buf := make([]byte, 0, 164+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
+	buf := make([]byte, 0, 96+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	buf = appendUint16(buf, hdr.Flags)
-	buf = appendUint64(buf, uint64(hdr.FunctionVersion))
-	buf = appendUint64(buf, uint64(hdr.RequestVersion))
+	buf = append(buf, hdr.UserFlags)
+	buf = appendUint64(buf, uint64(hdr.AuxVersion))
 	buf = appendUint64(buf, uint64(hdr.MetadataSize))
 	buf = appendUint64(buf, uint64(hdr.StartedAtMS))
-	buf = appendUint64(buf, uint64(hdr.ScheduledAtMS))
+	buf = appendUint32(buf, hdr.EventSize)
 
 	var err error
 	if buf, err = appendBytes32(buf, metaAux); err != nil {
@@ -144,15 +126,15 @@ func encodeWALCreateRun(
 	if buf, err = appendBytes32(buf, encodedStepInputs); err != nil {
 		return nil, err
 	}
-	buf = appendUint32(buf, uint32(len(steps)))
-	for _, st := range steps {
-		if buf, err = appendString16(buf, st.ID); err != nil {
+	buf = appendUint32(buf, uint32(len(items)))
+	for _, it := range items {
+		if buf, err = appendString16(buf, it.ID); err != nil {
 			return nil, err
 		}
-		if buf, err = appendBytes32(buf, st.Raw); err != nil {
+		if buf, err = appendBytes32(buf, it.Data); err != nil {
 			return nil, err
 		}
-		if buf, err = appendString16(buf, st.Tag); err != nil {
+		if buf, err = appendString16(buf, it.Tag); err != nil {
 			return nil, err
 		}
 	}
@@ -164,9 +146,7 @@ type decodedWALCreateRun struct {
 	NowMS           int64
 	Generation      uint32
 	IdemExpiresAtMS int64
-	Keys            statestore.RecordKeys
-	State           statev2.CreateState
-	ItemTags        map[string]string
+	Req             statestore.CreateRecordReq
 }
 
 func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
@@ -178,7 +158,7 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
@@ -186,11 +166,12 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	fnVer, off, err := readUint64(src, off)
-	if err != nil {
-		return decodedWALCreateRun{}, err
+	if len(src)-off < 1 {
+		return decodedWALCreateRun{}, ErrCorruptFrame
 	}
-	reqVer, off, err := readUint64(src, off)
+	userFlags := src[off]
+	off++
+	auxVer, off, err := readUint64(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
@@ -202,7 +183,7 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	scheduledAtMS, off, err := readUint64(src, off)
+	eventSize, off, err := readUint32(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
@@ -219,41 +200,28 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	nSteps, off, err := readUint32(src, off)
+	nItems, off, err := readUint32(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
 
-	cfg := statev2.Config{
-		FunctionVersion: int(int64(fnVer)),
-		RequestVersion:  int(int64(reqVer)),
-		HasAI:           flags&hdrFlagHasAI != 0,
-		ForceStepPlan:   flags&hdrFlagForceStepPlan != 0,
-	}
-	if flags&hdrFlagStartedAtSet != 0 {
-		cfg.StartedAt = time.UnixMilli(int64(startedAtMS)).UTC()
-	}
-	if flags&hdrFlagScheduledAtSet != 0 {
-		cfg.ScheduledAt = time.UnixMilli(int64(scheduledAtMS)).UTC()
-	}
 	var auxKeys metaAuxKeys
+	var metaBody []byte
 	if len(metaAux) > 0 {
-		if err := decodeMetaAux(metaAux, &cfg); err != nil {
-			return decodedWALCreateRun{}, err
-		}
 		if auxKeys, err = extractMetaAuxKeys(metaAux); err != nil {
 			return decodedWALCreateRun{}, err
 		}
+		if metaBody, err = decodeMetaAuxBody(metaAux); err != nil {
+			return decodedWALCreateRun{}, err
+		}
 	}
-	idemExpiresAtMS := auxKeys.IdemExpiresAtMS
-	statev2.InitConfig(&cfg)
 
 	evts, err := decodeEvents(encEvents)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
 
-	var stepInputs []state.MemoizedStep
+	var itemInputs []statestore.KeyedBlob
 	if len(encStepInputs) > 0 {
 		siMap, err := decodeStepInputs(encStepInputs)
 		if err != nil {
@@ -264,27 +232,22 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		stepInputs = make([]state.MemoizedStep, 0, len(keys))
+		itemInputs = make([]statestore.KeyedBlob, 0, len(keys))
 		for _, k := range keys {
-			raw := siMap[k]
-			if len(raw) == 0 {
-				raw = []byte("null")
-			}
-			stepInputs = append(stepInputs, state.MemoizedStep{
+			itemInputs = append(itemInputs, statestore.KeyedBlob{
 				ID:   k,
-				Data: json.RawMessage(raw),
+				Data: siMap[k],
 			})
 		}
 	}
 
-	var steps []state.MemoizedStep
-	var itemTags map[string]string
-	if nSteps > 0 {
-		if uint64(nSteps)*8 > uint64(len(src)-off) {
+	var items []statestore.KeyedBlob
+	if nItems > 0 {
+		if uint64(nItems)*8 > uint64(len(src)-off) {
 			return decodedWALCreateRun{}, ErrCorruptFrame
 		}
-		steps = make([]state.MemoizedStep, 0, nSteps)
-		for i := uint32(0); i < nSteps; i++ {
+		items = make([]statestore.KeyedBlob, 0, nItems)
+		for i := uint32(0); i < nItems; i++ {
 			sid, nextOff, err := readStr16(src, off)
 			if err != nil {
 				return decodedWALCreateRun{}, err
@@ -298,19 +261,11 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 				return decodedWALCreateRun{}, err
 			}
 			off = nextOff
-			if len(raw) == 0 {
-				raw = []byte("null")
-			}
-			steps = append(steps, state.MemoizedStep{
+			items = append(items, statestore.KeyedBlob{
 				ID:   sid,
-				Data: json.RawMessage(raw),
+				Data: raw,
+				Tag:  tag,
 			})
-			if tag != "" {
-				if itemTags == nil {
-					itemTags = make(map[string]string)
-				}
-				itemTags[sid] = tag
-			}
 		}
 	}
 
@@ -325,34 +280,37 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 	return decodedWALCreateRun{
 		NowMS:           int64(nowU),
 		Generation:      gen,
-		IdemExpiresAtMS: idemExpiresAtMS,
-		Keys: statestore.RecordKeys{
-			LocalKeys: auxKeys.LocalKeys,
-			GlobalKey: auxKeys.GlobalKey,
-		},
-		ItemTags: itemTags,
-		State: statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: cfg,
-				Metrics: statev2.RunMetrics{
-					MetadataSize: int(int64(mdSize)),
-				},
+		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
+		Req: statestore.CreateRecordReq{
+			ID: id,
+			Meta: statestore.RecordMeta{
+				ID:           id,
+				Body:         metaBody,
+				MetaSize:     int64(mdSize),
+				AuxVersion:   int64(auxVer),
+				UserFlags:    userFlags,
+				StartedAtSet: flags&hdrFlagStartedAtSet != 0,
+				StartedAtMS:  int64(startedAtMS),
 			},
 			Events:     evts,
-			Steps:      steps,
-			StepInputs: stepInputs,
+			EventSize:  int(eventSize),
+			Items:      items,
+			ItemInputs: itemInputs,
+			Keys: statestore.RecordKeys{
+				LocalKeys: auxKeys.LocalKeys,
+				GlobalKey: auxKeys.GlobalKey,
+			},
 		},
 	}, nil
 }
 
 // --- RecSaveStep ---
 
-func encodeWALSaveStep(nowMS int64, id statev2.ID, stepID string, data []byte, metadataSizeDelta int64, itemTag string) ([]byte, error) {
-	buf := make([]byte, 0, 110+len(stepID)+len(data)+len(itemTag))
+func encodeWALSaveStep(nowMS int64, id ulid.ULID, stepID string, data []byte, metadataSizeDelta int64, itemTag string) ([]byte, error) {
+	buf := make([]byte, 0, 48+len(stepID)+len(data)+len(itemTag))
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, stepID); err != nil {
 		return nil, err
@@ -369,7 +327,7 @@ func encodeWALSaveStep(nowMS int64, id statev2.ID, stepID string, data []byte, m
 
 type decodedWALSaveStep struct {
 	NowMS             int64
-	ID                statev2.ID
+	ID                ulid.ULID
 	StepID            string
 	Data              []byte
 	MetadataSizeDelta int64
@@ -385,7 +343,7 @@ func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
@@ -420,11 +378,11 @@ func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
 
 // --- RecSavePending ---
 
-func encodeWALSavePending(nowMS int64, id statev2.ID, pending []string) ([]byte, error) {
-	buf := make([]byte, 0, 96+len(pending)*16)
+func encodeWALSavePending(nowMS int64, id ulid.ULID, pending []string) ([]byte, error) {
+	buf := make([]byte, 0, 32+len(pending)*16)
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	buf = appendUint32(buf, uint32(len(pending)))
 	var err error
 	for _, p := range pending {
@@ -437,7 +395,7 @@ func encodeWALSavePending(nowMS int64, id statev2.ID, pending []string) ([]byte,
 
 type decodedWALSavePending struct {
 	NowMS   int64
-	ID      statev2.ID
+	ID      ulid.ULID
 	Pending []string
 }
 
@@ -450,7 +408,7 @@ func decodeWALSavePending(src []byte) (decodedWALSavePending, error) {
 	if err != nil {
 		return decodedWALSavePending{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALSavePending{}, err
 	}
@@ -479,33 +437,47 @@ func decodeWALSavePending(src []byte) (decodedWALSavePending, error) {
 
 // --- RecUpdateMeta ---
 
-func encodeWALUpdateMeta(nowMS int64, id statev2.ID, cfg statev2.MutableConfig) []byte {
-	buf := make([]byte, 0, 112)
+const (
+	walMetaPatchAuxVersion  byte = 1 << 0
+	walMetaPatchStartedAtMS byte = 1 << 1
+	walMetaPatchReplaceBody byte = 1 << 2
+)
+
+func encodeWALUpdateMeta(nowMS int64, id ulid.ULID, patch statestore.MetaPatch) ([]byte, error) {
+	buf := make([]byte, 0, 48+len(patch.Body))
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
-	buf = appendUint64(buf, uint64(int64(cfg.RequestVersion)))
+	buf = appendRunID(buf, id)
 	var flags byte
-	if cfg.ForceStepPlan {
-		flags |= 1 << 0
+	if patch.AuxVersion != nil {
+		flags |= walMetaPatchAuxVersion
 	}
-	if cfg.HasAI {
-		flags |= 1 << 1
+	if patch.StartedAtMS != nil {
+		flags |= walMetaPatchStartedAtMS
 	}
-	var startedAtMS int64
-	if !cfg.StartedAt.IsZero() {
-		flags |= 1 << 2
-		startedAtMS = cfg.StartedAt.UnixMilli()
+	if patch.ReplaceBody {
+		flags |= walMetaPatchReplaceBody
 	}
-	buf = append(buf, flags)
-	buf = appendUint64(buf, uint64(startedAtMS))
-	return buf
+	buf = append(buf, flags, patch.UserFlagsMask, patch.UserFlagsVal)
+	if patch.AuxVersion != nil {
+		buf = appendUint64(buf, uint64(*patch.AuxVersion))
+	}
+	if patch.StartedAtMS != nil {
+		buf = appendUint64(buf, uint64(*patch.StartedAtMS))
+	}
+	if patch.ReplaceBody {
+		var err error
+		if buf, err = appendBytes32(buf, patch.Body); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
 }
 
 type decodedWALUpdateMeta struct {
-	NowMS  int64
-	ID     statev2.ID
-	Config statev2.MutableConfig
+	NowMS int64
+	ID    ulid.ULID
+	Patch statestore.MetaPatch
 }
 
 func decodeWALUpdateMeta(src []byte) (decodedWALUpdateMeta, error) {
@@ -517,53 +489,67 @@ func decodeWALUpdateMeta(src []byte) (decodedWALUpdateMeta, error) {
 	if err != nil {
 		return decodedWALUpdateMeta{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALUpdateMeta{}, err
 	}
-	reqVer, off, err := readUint64(src, off)
-	if err != nil {
-		return decodedWALUpdateMeta{}, err
-	}
-	if len(src)-off < 1 {
+	if len(src)-off < 3 {
 		return decodedWALUpdateMeta{}, ErrCorruptFrame
 	}
 	flags := src[off]
-	off++
-	startedU, _, err := readUint64(src, off)
-	if err != nil {
-		return decodedWALUpdateMeta{}, err
+	patch := statestore.MetaPatch{
+		UserFlagsMask: src[off+1],
+		UserFlagsVal:  src[off+2],
+		ReplaceBody:   flags&walMetaPatchReplaceBody != 0,
 	}
-	cfg := statev2.MutableConfig{
-		RequestVersion: int(int64(reqVer)),
-		ForceStepPlan:  flags&(1<<0) != 0,
-		HasAI:          flags&(1<<1) != 0,
+	off += 3
+	if flags&walMetaPatchAuxVersion != 0 {
+		u, nextOff, err := readUint64(src, off)
+		if err != nil {
+			return decodedWALUpdateMeta{}, err
+		}
+		v := int64(u)
+		patch.AuxVersion = &v
+		off = nextOff
 	}
-	if flags&(1<<2) != 0 {
-		cfg.StartedAt = time.UnixMilli(int64(startedU)).UTC()
+	if flags&walMetaPatchStartedAtMS != 0 {
+		u, nextOff, err := readUint64(src, off)
+		if err != nil {
+			return decodedWALUpdateMeta{}, err
+		}
+		v := int64(u)
+		patch.StartedAtMS = &v
+		off = nextOff
+	}
+	if flags&walMetaPatchReplaceBody != 0 {
+		body, _, err := readBytes32(src, off)
+		if err != nil {
+			return decodedWALUpdateMeta{}, err
+		}
+		patch.Body = body
 	}
 	return decodedWALUpdateMeta{
-		NowMS:  int64(nowU),
-		ID:     id,
-		Config: cfg,
+		NowMS: int64(nowU),
+		ID:    id,
+		Patch: patch,
 	}, nil
 }
 
 // --- RecIncrementMetaSize ---
 
-func encodeWALIncrementMetaSize(nowMS int64, id statev2.ID, delta int) []byte {
-	buf := make([]byte, 0, 97)
+func encodeWALIncrementMetaSize(nowMS int64, id ulid.ULID, delta int64) []byte {
+	buf := make([]byte, 0, 33)
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
-	buf = appendUint64(buf, uint64(int64(delta)))
+	buf = appendRunID(buf, id)
+	buf = appendUint64(buf, uint64(delta))
 	return buf
 }
 
 type decodedWALIncrementMetaSize struct {
 	NowMS int64
-	ID    statev2.ID
-	Delta int
+	ID    ulid.ULID
+	Delta int64
 }
 
 func decodeWALIncrementMetaSize(src []byte) (decodedWALIncrementMetaSize, error) {
@@ -575,7 +561,7 @@ func decodeWALIncrementMetaSize(src []byte) (decodedWALIncrementMetaSize, error)
 	if err != nil {
 		return decodedWALIncrementMetaSize{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALIncrementMetaSize{}, err
 	}
@@ -586,7 +572,7 @@ func decodeWALIncrementMetaSize(src []byte) (decodedWALIncrementMetaSize, error)
 	return decodedWALIncrementMetaSize{
 		NowMS: int64(nowU),
 		ID:    id,
-		Delta: int(int64(deltaU)),
+		Delta: int64(deltaU),
 	}, nil
 }
 
@@ -602,20 +588,20 @@ const walDeleteTombSize = 16 + 8
 
 func encodeWALDeleteRun(
 	nowMS int64,
-	id statev2.ID,
-	isMigration bool,
+	id ulid.ULID,
+	skipOutbox bool,
 	gen uint32,
 	tombs []walDeleteTomb,
 	globalKey statestore.GlobalKeyRef,
 	idemExpiresAtMS int64,
 	prevGlobalKeys []statestore.GlobalKeyRef,
 ) []byte {
-	buf := make([]byte, 0, 96+len(tombs)*walDeleteTombSize+4+len(globalKey.Namespace)+len(globalKey.Key)+8+2+len(prevGlobalKeys)*48)
+	buf := make([]byte, 0, 48+len(tombs)*walDeleteTombSize+4+len(globalKey.Namespace)+len(globalKey.Key)+8+2+len(prevGlobalKeys)*48)
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var flags byte
-	if isMigration {
+	if skipOutbox {
 		flags |= 1 << 0
 	}
 	buf = append(buf, flags)
@@ -656,9 +642,9 @@ func encodeWALDeleteRun(
 
 type decodedWALDeleteRun struct {
 	NowMS           int64
-	ID              statev2.ID
+	ID              ulid.ULID
 	Generation      uint32
-	IsMigration     bool
+	SkipOutbox      bool
 	Tombs           []walDeleteTomb
 	GlobalKey       statestore.GlobalKeyRef
 	IdemExpiresAtMS int64
@@ -674,14 +660,14 @@ func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
 	if err != nil {
 		return decodedWALDeleteRun{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALDeleteRun{}, err
 	}
 	if len(src)-off < 1 {
 		return decodedWALDeleteRun{}, ErrCorruptFrame
 	}
-	isMig := src[off]&(1<<0) != 0
+	skipOutbox := src[off]&(1<<0) != 0
 	off++
 	gen, off, err := readUint32(src, off)
 	if err != nil {
@@ -749,7 +735,7 @@ func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
 		NowMS:           int64(nowU),
 		ID:              id,
 		Generation:      gen,
-		IsMigration:     isMig,
+		SkipOutbox:      skipOutbox,
 		Tombs:           tombs,
 		GlobalKey:       globalKey,
 		IdemExpiresAtMS: idemExpMS,
@@ -759,12 +745,12 @@ func decodeWALDeleteRun(src []byte) (decodedWALDeleteRun, error) {
 
 // --- RecDeferOp (SubRecord operations) ---
 
-func encodeWALPutSubRecord(nowMS int64, id statev2.ID, req statestore.PutSubRecordReq) ([]byte, error) {
+func encodeWALPutSubRecord(nowMS int64, id ulid.ULID, req statestore.PutSubRecordReq) ([]byte, error) {
 	r := req.Record
-	buf := make([]byte, 0, 148+len(r.Label)+len(r.Key)+len(r.Payload)+len(r.Meta))
+	buf := make([]byte, 0, 84+len(r.Label)+len(r.Key)+len(r.Payload)+len(r.Meta))
 	buf = append(buf, walPayloadVersion, subRecSubPut)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, r.Label); err != nil {
 		return nil, err
@@ -795,11 +781,11 @@ func encodeWALPutSubRecord(nowMS int64, id statev2.ID, req statestore.PutSubReco
 	return buf, nil
 }
 
-func encodeWALSetSubRecordStatus(nowMS int64, id statev2.ID, key string, status uint8, dropPayload bool) ([]byte, error) {
-	buf := make([]byte, 0, 102+len(key))
+func encodeWALSetSubRecordStatus(nowMS int64, id ulid.ULID, key string, status uint8, dropPayload bool) ([]byte, error) {
+	buf := make([]byte, 0, 38+len(key))
 	buf = append(buf, walPayloadVersion, subRecSubSetStatus)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, key); err != nil {
 		return nil, err
@@ -816,7 +802,7 @@ func encodeWALSetSubRecordStatus(nowMS int64, id statev2.ID, key string, status 
 type decodedWALSubRecordOp struct {
 	SubOp       uint8
 	NowMS       int64
-	ID          statev2.ID
+	ID          ulid.ULID
 	PutReq      statestore.PutSubRecordReq
 	Key         string
 	Status      uint8
@@ -833,7 +819,7 @@ func decodeWALSubRecordOp(src []byte) (decodedWALSubRecordOp, error) {
 	if err != nil {
 		return decodedWALSubRecordOp{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALSubRecordOp{}, err
 	}
@@ -918,11 +904,11 @@ func decodeWALSubRecordOp(src []byte) (decodedWALSubRecordOp, error) {
 
 // --- RecInboxOp (Mailbox operations) ---
 
-func encodeWALSaveMailboxItem(nowMS int64, id statev2.ID, req statestore.MailboxAppendReq) ([]byte, error) {
-	buf := make([]byte, 0, 130+len(req.Mailbox)+len(req.ItemID)+len(req.Value)+len(req.ItemTag))
+func encodeWALSaveMailboxItem(nowMS int64, id ulid.ULID, req statestore.MailboxAppendReq) ([]byte, error) {
+	buf := make([]byte, 0, 66+len(req.Mailbox)+len(req.ItemID)+len(req.Value)+len(req.ItemTag))
 	buf = append(buf, walPayloadVersion, mailboxSubSaveItem)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, req.Mailbox); err != nil {
 		return nil, err
@@ -941,28 +927,28 @@ func encodeWALSaveMailboxItem(nowMS int64, id statev2.ID, req statestore.Mailbox
 	return buf, nil
 }
 
-func encodeWALRecordMailboxWait(nowMS int64, id statev2.ID, wait statestore.MailboxWait) ([]byte, error) {
+func encodeWALRecordMailboxWait(nowMS int64, id ulid.ULID, wait statestore.MailboxWait) ([]byte, error) {
 	ist := newStoredMailboxState()
 	ist.Waits[wait.Mailbox] = wait
 	enc, err := encodeMailboxState(ist)
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 0, 96+len(enc))
+	buf := make([]byte, 0, 32+len(enc))
 	buf = append(buf, walPayloadVersion, mailboxSubRecordWait)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	if buf, err = appendBytes32(buf, enc); err != nil {
 		return nil, err
 	}
 	return buf, nil
 }
 
-func encodeWALTimeoutMailboxWait(nowMS int64, id statev2.ID, mailbox, waitID string, data []byte) ([]byte, error) {
-	buf := make([]byte, 0, 108+len(mailbox)+len(waitID)+len(data))
+func encodeWALTimeoutMailboxWait(nowMS int64, id ulid.ULID, mailbox, waitID string, data []byte) ([]byte, error) {
+	buf := make([]byte, 0, 44+len(mailbox)+len(waitID)+len(data))
 	buf = append(buf, walPayloadVersion, mailboxSubTimeoutWait)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, mailbox); err != nil {
 		return nil, err
@@ -976,11 +962,11 @@ func encodeWALTimeoutMailboxWait(nowMS int64, id statev2.ID, mailbox, waitID str
 	return buf, nil
 }
 
-func encodeWALCloseMailbox(nowMS int64, id statev2.ID, closing statestore.MailboxClose) ([]byte, error) {
-	buf := make([]byte, 0, 100+len(closing.Mailbox)+len(closing.ItemID))
+func encodeWALCloseMailbox(nowMS int64, id ulid.ULID, closing statestore.MailboxClose) ([]byte, error) {
+	buf := make([]byte, 0, 36+len(closing.Mailbox)+len(closing.ItemID))
 	buf = append(buf, walPayloadVersion, mailboxSubClose)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, closing.Mailbox); err != nil {
 		return nil, err
@@ -991,11 +977,11 @@ func encodeWALCloseMailbox(nowMS int64, id statev2.ID, closing statestore.Mailbo
 	return buf, nil
 }
 
-func encodeWALDeleteMailboxWait(nowMS int64, id statev2.ID, mailbox, waitID string) ([]byte, error) {
-	buf := make([]byte, 0, 100+len(mailbox)+len(waitID))
+func encodeWALDeleteMailboxWait(nowMS int64, id ulid.ULID, mailbox, waitID string) ([]byte, error) {
+	buf := make([]byte, 0, 36+len(mailbox)+len(waitID))
 	buf = append(buf, walPayloadVersion, mailboxSubDeleteWait)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, id)
+	buf = appendRunID(buf, id)
 	var err error
 	if buf, err = appendString16(buf, mailbox); err != nil {
 		return nil, err
@@ -1009,7 +995,7 @@ func encodeWALDeleteMailboxWait(nowMS int64, id statev2.ID, mailbox, waitID stri
 type decodedWALMailboxOp struct {
 	SubOp   uint8
 	NowMS   int64
-	ID      statev2.ID
+	ID      ulid.ULID
 	Append  statestore.MailboxAppendReq
 	Wait    statestore.MailboxWait
 	Closing statestore.MailboxClose
@@ -1028,7 +1014,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 	if err != nil {
 		return decodedWALMailboxOp{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALMailboxOp{}, err
 	}
@@ -1134,10 +1120,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 
 func encodeWALMigrateRun(
 	nowMS int64,
-	s statev2.MigrateState,
-	subRecords []statestore.SubRecord,
-	mailboxWaits statestore.MailboxWaitSet,
-	itemTags map[string]string,
+	req statestore.CreateRecordReq,
 	metaAux []byte,
 	encodedEvents []byte,
 	encodedStepInputs []byte,
@@ -1145,35 +1128,23 @@ func encodeWALMigrateRun(
 	gen uint32,
 ) ([]byte, error) {
 	flags := idemFlags & hdrFlagHasLiveIdem
-	if s.Metadata.Config.HasAI {
-		flags |= hdrFlagHasAI
-	}
-	if s.Metadata.Config.ForceStepPlan {
-		flags |= hdrFlagForceStepPlan
-	}
-	var startedAtMS, scheduledAtMS int64
-	if !s.Metadata.Config.StartedAt.IsZero() {
+	if req.Meta.StartedAtSet {
 		flags |= hdrFlagStartedAtSet
-		startedAtMS = s.Metadata.Config.StartedAt.UnixMilli()
-	}
-	if !s.Metadata.Config.ScheduledAt.IsZero() {
-		flags |= hdrFlagScheduledAtSet
-		scheduledAtMS = s.Metadata.Config.ScheduledAt.UnixMilli()
 	}
 
-	buf := make([]byte, 0, 256+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
+	buf := make([]byte, 0, 160+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
 	buf = append(buf, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
-	buf = appendStateID(buf, s.Metadata.ID)
+	buf = appendRunID(buf, req.ID)
 	buf = appendUint16(buf, flags)
-	buf = appendUint64(buf, uint64(int64(s.Metadata.Config.FunctionVersion)))
-	buf = appendUint64(buf, uint64(int64(s.Metadata.Config.RequestVersion)))
-	buf = appendUint64(buf, uint64(int64(s.Metadata.Metrics.EventSize)))
-	buf = appendUint64(buf, uint64(int64(s.Metadata.Metrics.StateSize)))
-	buf = appendUint64(buf, uint64(int64(s.Metadata.Metrics.StepCount)))
-	buf = appendUint64(buf, uint64(int64(s.Metadata.Metrics.MetadataSize)))
-	buf = appendUint64(buf, uint64(startedAtMS))
-	buf = appendUint64(buf, uint64(scheduledAtMS))
+	buf = append(buf, req.Meta.UserFlags)
+	buf = appendUint64(buf, uint64(req.Meta.AuxVersion))
+	buf = appendUint64(buf, uint64(int64(req.Meta.EventSize)))
+	buf = appendUint64(buf, uint64(int64(req.Meta.StateSize)))
+	buf = appendUint64(buf, uint64(int64(req.Meta.StepCount)))
+	buf = appendUint64(buf, uint64(req.Meta.MetaSize))
+	buf = appendUint64(buf, uint64(req.Meta.StartedAtMS))
+	buf = appendUint32(buf, uint32(max(req.EventSize, 0)))
 
 	var err error
 	if buf, err = appendBytes32(buf, metaAux); err != nil {
@@ -1186,41 +1157,42 @@ func encodeWALMigrateRun(
 		return nil, err
 	}
 
-	// Steps sorted by key for determinism.
-	stepKeys := make([]string, 0, len(s.Steps))
-	for k := range s.Steps {
-		stepKeys = append(stepKeys, k)
-	}
-	sort.Strings(stepKeys)
-	buf = appendUint32(buf, uint32(len(stepKeys)))
-	for _, k := range stepKeys {
-		if buf, err = appendString16(buf, k); err != nil {
+	// Items sorted by ID for deterministic WAL bytes.
+	sortedItems := make([]statestore.KeyedBlob, len(req.Items))
+	copy(sortedItems, req.Items)
+	sort.Slice(sortedItems, func(i, j int) bool { return sortedItems[i].ID < sortedItems[j].ID })
+	buf = appendUint32(buf, uint32(len(sortedItems)))
+	for _, it := range sortedItems {
+		if buf, err = appendString16(buf, it.ID); err != nil {
 			return nil, err
 		}
-		if buf, err = appendBytes32(buf, s.Steps[k]); err != nil {
+		if buf, err = appendBytes32(buf, it.Data); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, it.Tag); err != nil {
 			return nil, err
 		}
 	}
 
-	// Stack
-	buf = appendUint32(buf, uint32(len(s.Stack)))
-	for _, sid := range s.Stack {
+	// Order
+	buf = appendUint32(buf, uint32(len(req.Order)))
+	for _, sid := range req.Order {
 		if buf, err = appendString16(buf, sid); err != nil {
 			return nil, err
 		}
 	}
 
-	// PendingSteps
-	buf = appendUint32(buf, uint32(len(s.PendingSteps)))
-	for _, pid := range s.PendingSteps {
+	// Pending
+	buf = appendUint32(buf, uint32(len(req.Pending)))
+	for _, pid := range req.Pending {
 		if buf, err = appendString16(buf, pid); err != nil {
 			return nil, err
 		}
 	}
 
 	// SubRecords sorted by key
-	sortedSubs := make([]statestore.SubRecord, len(subRecords))
-	copy(sortedSubs, subRecords)
+	sortedSubs := make([]statestore.SubRecord, len(req.SubRecords))
+	copy(sortedSubs, req.SubRecords)
 	sort.Slice(sortedSubs, func(i, j int) bool { return sortedSubs[i].Key < sortedSubs[j].Key })
 	buf = appendUint32(buf, uint32(len(sortedSubs)))
 	for _, sr := range sortedSubs {
@@ -1244,23 +1216,18 @@ func encodeWALMigrateRun(
 		}
 	}
 
-	// MailboxWaits + ItemTags
+	// MailboxWaits (item tags are already carried per item above)
 	var encMailbox []byte
-	if len(mailboxWaits.Waits) > 0 || len(mailboxWaits.Closed) > 0 || len(mailboxWaits.Answered) > 0 || len(itemTags) > 0 {
+	if len(req.MailboxWaits.Waits) > 0 || len(req.MailboxWaits.Closed) > 0 || len(req.MailboxWaits.Answered) > 0 {
 		ist := newStoredMailboxState()
-		for _, w := range mailboxWaits.Waits {
+		for _, w := range req.MailboxWaits.Waits {
 			ist.Waits[w.Mailbox] = cloneMailboxWait(w)
 		}
-		for _, mb := range mailboxWaits.Closed {
+		for _, mb := range req.MailboxWaits.Closed {
 			ist.Closed[mb] = "1"
 		}
-		for _, a := range mailboxWaits.Answered {
+		for _, a := range req.MailboxWaits.Answered {
 			ist.Answered[mailboxAnswerKey(a.Mailbox, a.WaitID)] = a
-		}
-		for k, v := range itemTags {
-			if v != "" {
-				ist.ItemTags[k] = v
-			}
 		}
 		encMailbox, err = encodeMailboxState(ist)
 		if err != nil {
@@ -1275,14 +1242,10 @@ func encodeWALMigrateRun(
 }
 
 type decodedWALMigrateRun struct {
-	NowMS        int64
-	Generation   uint32
-	Keys         statestore.RecordKeys
-	State        statev2.MigrateState
-	SubRecords   []statestore.SubRecord
-	MailboxWaits statestore.MailboxWaitSet
-	ItemTags     map[string]string
-	Idem         migrateIdem
+	NowMS      int64
+	Generation uint32
+	Req        statestore.CreateRecordReq
+	Idem       migrateIdem
 }
 
 func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
@@ -1294,7 +1257,7 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	id, off, err := readStateID(src, off)
+	id, off, err := readRunID(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
@@ -1302,11 +1265,12 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	fnVer, off, err := readUint64(src, off)
-	if err != nil {
-		return decodedWALMigrateRun{}, err
+	if len(src)-off < 1 {
+		return decodedWALMigrateRun{}, ErrCorruptFrame
 	}
-	reqVer, off, err := readUint64(src, off)
+	userFlags := src[off]
+	off++
+	auxVer, off, err := readUint64(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
@@ -1330,7 +1294,7 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	scheduledAtMS, off, err := readUint64(src, off)
+	reqEventSize, off, err := readUint32(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
@@ -1348,52 +1312,52 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		return decodedWALMigrateRun{}, err
 	}
 
-	cfg := statev2.Config{
-		FunctionVersion: int(int64(fnVer)),
-		RequestVersion:  int(int64(reqVer)),
-		HasAI:           flags&hdrFlagHasAI != 0,
-		ForceStepPlan:   flags&hdrFlagForceStepPlan != 0,
-	}
-	if flags&hdrFlagStartedAtSet != 0 {
-		cfg.StartedAt = time.UnixMilli(int64(startedAtMS)).UTC()
-	}
-	if flags&hdrFlagScheduledAtSet != 0 {
-		cfg.ScheduledAt = time.UnixMilli(int64(scheduledAtMS)).UTC()
-	}
 	var auxKeys metaAuxKeys
+	var metaBody []byte
 	if len(metaAux) > 0 {
-		if err := decodeMetaAux(metaAux, &cfg); err != nil {
-			return decodedWALMigrateRun{}, err
-		}
 		if auxKeys, err = extractMetaAuxKeys(metaAux); err != nil {
 			return decodedWALMigrateRun{}, err
 		}
+		if metaBody, err = decodeMetaAuxBody(metaAux); err != nil {
+			return decodedWALMigrateRun{}, err
+		}
 	}
-	statev2.InitConfig(&cfg)
 
 	evts, err := decodeEvents(encEvents)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	var stepInputs map[string]json.RawMessage
+	var itemInputs []statestore.KeyedBlob
 	if len(encStepInputs) > 0 {
-		stepInputs, err = decodeStepInputs(encStepInputs)
+		siMap, err := decodeStepInputs(encStepInputs)
 		if err != nil {
 			return decodedWALMigrateRun{}, err
 		}
+		keys := make([]string, 0, len(siMap))
+		for k := range siMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		itemInputs = make([]statestore.KeyedBlob, 0, len(keys))
+		for _, k := range keys {
+			itemInputs = append(itemInputs, statestore.KeyedBlob{
+				ID:   k,
+				Data: siMap[k],
+			})
+		}
 	}
 
-	nSteps, off, err := readUint32(src, off)
+	nItems, off, err := readUint32(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	var steps map[string]json.RawMessage
-	if nSteps > 0 {
-		if uint64(nSteps)*6 > uint64(len(src)-off) {
+	var items []statestore.KeyedBlob
+	if nItems > 0 {
+		if uint64(nItems)*8 > uint64(len(src)-off) {
 			return decodedWALMigrateRun{}, ErrCorruptFrame
 		}
-		steps = make(map[string]json.RawMessage, nSteps)
-		for i := uint32(0); i < nSteps; i++ {
+		items = make([]statestore.KeyedBlob, 0, nItems)
+		for i := uint32(0); i < nItems; i++ {
 			k, nextOff, err := readStr16(src, off)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
@@ -1402,28 +1366,36 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
+			tag, nextOff, err := readStr16(src, nextOff)
+			if err != nil {
+				return decodedWALMigrateRun{}, err
+			}
 			off = nextOff
-			steps[k] = v
+			items = append(items, statestore.KeyedBlob{
+				ID:   k,
+				Data: v,
+				Tag:  tag,
+			})
 		}
 	}
 
-	nStack, off, err := readUint32(src, off)
+	nOrder, off, err := readUint32(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	var stack []string
-	if nStack > 0 {
-		if uint64(nStack)*2 > uint64(len(src)-off) {
+	var order []string
+	if nOrder > 0 {
+		if uint64(nOrder)*2 > uint64(len(src)-off) {
 			return decodedWALMigrateRun{}, ErrCorruptFrame
 		}
-		stack = make([]string, 0, nStack)
-		for i := uint32(0); i < nStack; i++ {
+		order = make([]string, 0, nOrder)
+		for i := uint32(0); i < nOrder; i++ {
 			s, nextOff, err := readStr16(src, off)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
 			off = nextOff
-			stack = append(stack, s)
+			order = append(order, s)
 		}
 	}
 
@@ -1453,8 +1425,6 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	}
 	var subRecords []statestore.SubRecord
 	if nSubs > 0 {
-		// each sub-record has two string lengths (4), a status (1), a meta flag (1),
-		// and a payload length (4) = 10 bytes minimum.
 		if uint64(nSubs)*10 > uint64(len(src)-off) {
 			return decodedWALMigrateRun{}, ErrCorruptFrame
 		}
@@ -1504,16 +1474,12 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		return decodedWALMigrateRun{}, err
 	}
 	var mailboxWaits statestore.MailboxWaitSet
-	var itemTags map[string]string
 	if len(encMailbox) > 0 {
 		ist, err := decodeMailboxState(encMailbox)
 		if err != nil {
 			return decodedWALMigrateRun{}, err
 		}
 		mailboxWaits = storedMailboxToWaitSet(ist)
-		if len(ist.ItemTags) > 0 {
-			itemTags = ist.ItemTags
-		}
 	}
 	var gen uint32
 	if len(src)-off >= 4 {
@@ -1526,35 +1492,38 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	return decodedWALMigrateRun{
 		NowMS:      int64(nowU),
 		Generation: gen,
-		Keys: statestore.RecordKeys{
-			LocalKeys: auxKeys.LocalKeys,
-			GlobalKey: auxKeys.GlobalKey,
-		},
-		SubRecords:   subRecords,
-		MailboxWaits: mailboxWaits,
-		ItemTags:     itemTags,
 		Idem: migrateIdem{
-			prevLocalKeys:  auxKeys.PrevLocalKeys,
-			prevGlobalKeys: auxKeys.PrevGlobalKeys,
-			hasLive:        flags&hdrFlagHasLiveIdem != 0,
-			expiresAtMS:    auxKeys.IdemExpiresAtMS,
+			prevKeys:    auxKeys.PrevKeys,
+			hasLive:     flags&hdrFlagHasLiveIdem != 0,
+			expiresAtMS: auxKeys.IdemExpiresAtMS,
 		},
-		State: statev2.MigrateState{
-			Metadata: statev2.Metadata{
-				ID:     id,
-				Config: cfg,
-				Metrics: statev2.RunMetrics{
-					EventSize:    int(int64(eventSize)),
-					StateSize:    int(int64(stateSize)),
-					StepCount:    int(int64(stepCount)),
-					MetadataSize: int(int64(mdSize)),
-				},
+		Req: statestore.CreateRecordReq{
+			ID: id,
+			Meta: statestore.RecordMeta{
+				ID:           id,
+				Body:         metaBody,
+				MetaSize:     int64(mdSize),
+				AuxVersion:   int64(auxVer),
+				UserFlags:    userFlags,
+				StartedAtSet: flags&hdrFlagStartedAtSet != 0,
+				StartedAtMS:  int64(startedAtMS),
+				EventSize:    int(int64(eventSize)),
+				StateSize:    int(int64(stateSize)),
+				StepCount:    int(int64(stepCount)),
 			},
 			Events:       evts,
-			Steps:        steps,
-			StepInputs:   stepInputs,
-			Stack:        stack,
-			PendingSteps: pending,
+			EventSize:    int(reqEventSize),
+			Items:        items,
+			ItemInputs:   itemInputs,
+			Order:        order,
+			Pending:      pending,
+			SubRecords:   subRecords,
+			MailboxWaits: mailboxWaits,
+			Keys: statestore.RecordKeys{
+				LocalKeys: auxKeys.LocalKeys,
+				GlobalKey: auxKeys.GlobalKey,
+			},
+			ReplaceIfExists: true,
 		},
 	}, nil
 }
@@ -2648,10 +2617,10 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, []coldRecoveredI
 				})
 			}
 		}
-		for _, pk := range auxKeys.PrevLocalKeys {
+		for _, pk := range auxKeys.PrevKeys {
 			coldIdems = append(coldIdems, coldRecoveredIdem{
 				RunID:       rr.RunID,
-				KeyDigest:   idemKey(pk),
+				KeyDigest:   idemKey(pk.Local),
 				ExpiresAtMS: expMS,
 			})
 		}

@@ -425,7 +425,7 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 	ctx := context.Background()
 	clk, coord, p, f, row := newTransferPair(t, 9451)
 	id := makeClusterRunID(9451)
-	_, err := p.eng.SaveStep(ctx, id, "s1", []byte(`"v1"`), 0, "")
+	_, err := extSvc(p.eng).SaveStep(ctx, id, "s1", []byte(`"v1"`))
 	require.NoError(t, err)
 	require.NoError(t, p.replica.CheckPrimaryWrite())
 
@@ -446,7 +446,7 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 
 	_, _, staged0, _ := p.eng.WALState()
 	applied0 := p.eng.AppliedLSN()
-	_, err = p.eng.SaveStep(ctx, id, "stale", []byte(`"from-old-primary"`), 0, "")
+	_, err = extSvc(p.eng).SaveStep(ctx, id, "stale", []byte(`"from-old-primary"`))
 	require.ErrorIs(t, err, engine.ErrFenced)
 	require.False(t, errors.Is(err, engine.ErrMutationOutcomeUnknown), "the stale write staged before it failed: %v", err)
 	_, _, staged1, _ := p.eng.WALState()
@@ -461,7 +461,7 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 	})
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, err = f.eng.SaveStep(wctx, id, "s2", []byte(`"v2"`), 0, "")
+	_, err = extSvc(f.eng).SaveStep(wctx, id, "s2", []byte(`"v2"`))
 	require.NoError(t, err)
 	require.False(t, p.replica.NeedsCatchup())
 	require.False(t, p.replica.Follower().HasFatalDivergence())
@@ -574,7 +574,7 @@ func TestReadRechecksLeaseAfterRead(t *testing.T) {
 
 	// s2 stages on the primary but does not commit while the follower is cut off.
 	sc.mt.Partition(primAddr, folAddr)
-	go func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0, "") }()
+	go func() { _, _ = extSvc(eng).SaveStep(ctx, id, "s2", []byte(`"v2"`)) }()
 	waitUntil(t, 2*time.Second, "s2 staged", func() bool {
 		_, _, staged, _ := eng.WALState()
 		return staged > eng.CommittedLSN()
@@ -608,7 +608,7 @@ func TestReadRechecksLeaseAfterRead(t *testing.T) {
 				Epoch:        row.Epoch,
 				TableVersion: tbl.Version,
 			},
-			ID: id,
+			ID: id.RunID,
 		}))
 		if err != nil {
 			readDone <- readResult{err: err}
@@ -618,13 +618,9 @@ func TestReadRechecksLeaseAfterRead(t *testing.T) {
 			readDone <- readResult{err: fmt.Errorf("unexpected response id %d", respID)}
 			return
 		}
-		steps, derr := cluster.DecodeRawMessageMapResp(b)
-		out := make(map[string][]byte, len(steps))
-		for k, v := range steps {
-			out[k] = v
-		}
+		steps, derr := cluster.DecodeByteMapResp(b)
 		readDone <- readResult{
-			steps: out,
+			steps: steps,
 			err:   derr,
 		}
 	}()

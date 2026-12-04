@@ -418,7 +418,7 @@ func runMigratedDeleteOwnerCheck(t *testing.T, wantSameShard bool) {
 
 	// 3. Delete Run A -> Run A's shard emits global tombstone carrying Run A's ID.
 	beforeRPCs := tc.tombstoneRPCsDone.Load()
-	if err := tc.client.Delete(ctx, runA); err != nil {
+	if err := tc.client.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: runA.RunID}); err != nil {
 		t.Fatalf("Delete(runA): %v", err)
 	}
 
@@ -478,7 +478,7 @@ func runMigratedDeleteOwnerCheck(t *testing.T, wantSameShard bool) {
 	}
 
 	// 8. Run B itself must still exist and be readable.
-	if ex, err := tc.client.Exists(ctx, runB); err != nil || !ex {
+	if ex, err := tc.client.RecordExists(ctx, runB.RunID); err != nil || !ex {
 		t.Fatalf("Exists(runB) = (%v, %v), want (true, nil)", ex, err)
 	}
 	_ = fmt.Sprintf("verified wantSameShard=%v shardA=%d shardB=%d", wantSameShard, shardA.ShardID, shardB.ShardID)

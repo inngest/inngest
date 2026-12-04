@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -1694,30 +1693,43 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, tbl, err := n.validateRunShardAccess(req.Header, req.State.Metadata.ID.RunID, true)
+		ms, tbl, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		if err != nil {
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		if err := n.checkClockSkew(tbl, ms.replica, req.State.Metadata.ID.RunID); err != nil {
+		if err := n.checkClockSkew(tbl, ms.replica, req.Req.ID); err != nil {
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		st, createErr := ms.eng.Create(ctx, req.State, req.Keys, req.ItemTags)
+		req.Req.ReplaceIfExists = false
+		sec, createErr := ms.eng.CreateRecord(ctx, req.Req)
 		createErr = n.mapFencedError(req.Header.ShardID, createErr)
-		hasState := createErr == nil ||
-			errors.Is(createErr, statestore.ErrAlreadyExists) ||
-			errors.Is(createErr, statestore.ErrTombstoned)
-		if errors.Is(createErr, statestore.ErrAlreadyExists) || errors.Is(createErr, statestore.ErrTombstoned) {
-			// Return only RunID + Metadata on duplicate/tombstone collisions so
-			// small control-lane retries against large runs (>256 KiB of events
-			// or steps) never overflow MaxSmallFrameBytes.
-			st = statev2.State{Metadata: st.Metadata}
+		var (
+			hasSections bool
+			respMask    statestore.SectionMask
+		)
+		switch {
+		case createErr == nil:
+			hasSections = true
+			respMask = statestore.SectionMeta | statestore.SectionEvents | statestore.SectionItems | statestore.SectionOrder
+		case errors.Is(createErr, statestore.ErrAlreadyExists):
+			// Return only Meta + Order on duplicate collisions so small
+			// control-lane retries against large records (>256 KiB of events or
+			// items) never overflow MaxSmallFrameBytes.
+			hasSections = true
+			respMask = statestore.SectionMeta | statestore.SectionOrder
+			sec = statestore.RecordSections{Meta: sec.Meta, Order: sec.Order}
+		case errors.Is(createErr, statestore.ErrTombstoned):
+			hasSections = true
+			respMask = 0
+			sec = statestore.RecordSections{TombstoneID: sec.TombstoneID}
 		}
 		b, encErr := EncodeCreateRunResp(CreateRunResp{
-			Err:      EncodeWireError(createErr),
-			HasState: hasState,
-			State:    st,
+			Err:         EncodeWireError(createErr),
+			HasSections: hasSections,
+			Mask:        respMask,
+			Sections:    sec,
 		})
 		return msgID, b, encErr
 
@@ -1726,159 +1738,78 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), nil
 		}
-		ok, err := ms.eng.Exists(ctx, req.ID)
+		ok, err := ms.eng.RecordExists(ctx, req.ID)
 		if err = recheckRead(ms, err); err != nil {
 			ok = false
 		}
 		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, err)), nil
 
-	case MsgLoadMetadata:
-		req, err := DecodeLoadMetadataReq(payload)
-		if err != nil {
-			b, encErr := EncodeMetadataResp(statev2.Metadata{}, err)
-			return msgID, b, encErr
-		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
-		if err != nil {
-			b, encErr := EncodeMetadataResp(statev2.Metadata{}, err)
-			return msgID, b, encErr
-		}
-		var opts []statev2.LoadMetadataOption
-		if req.OmitStackAndStepMetrics {
-			opts = append(opts, statev2.OmitStackAndStepMetrics())
-		}
-		md, err := ms.eng.LoadMetadata(ctx, req.ID, opts...)
-		b, encErr := EncodeMetadataResp(md, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err)))
-		return msgID, b, encErr
-
-	case MsgLoadEvents:
-		req, err := DecodeRunIDReq(payload)
-		if err != nil {
-			return msgID, EncodeRawMessagesResp(nil, err), nil
-		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
-		if err != nil {
-			return msgID, EncodeRawMessagesResp(nil, err), nil
-		}
-		evts, err := ms.eng.LoadEvents(ctx, req.ID)
-		return msgID, EncodeRawMessagesResp(evts, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
-
 	case MsgLoadSteps:
 		req, err := DecodeRunIDReq(payload)
 		if err != nil {
-			return msgID, EncodeRawMessageMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		if err != nil {
-			return msgID, EncodeRawMessageMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), nil
 		}
-		steps, err := ms.eng.LoadSteps(ctx, req.ID)
-		return msgID, EncodeRawMessageMapResp(steps, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
-
-	case MsgLoadStepInputs:
-		req, err := DecodeRunIDReq(payload)
-		if err != nil {
-			return msgID, EncodeRawMessageMapResp(nil, err), nil
+		sec, err := ms.eng.LoadSections(ctx, req.ID, statestore.SectionItems)
+		if errors.Is(err, statestore.ErrNotFound) {
+			sec.Items = map[string][]byte{}
+			err = nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
-		if err != nil {
-			return msgID, EncodeRawMessageMapResp(nil, err), nil
-		}
-		inputs, err := ms.eng.LoadStepInputs(ctx, req.ID)
-		return msgID, EncodeRawMessageMapResp(inputs, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		return msgID, EncodeByteMapResp(sec.Items, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadStepsWithIDs:
 		req, err := DecodeLoadStepsWithIDsReq(payload)
 		if err != nil {
-			return msgID, EncodeRawMessageMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		if err != nil {
-			return msgID, EncodeRawMessageMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), nil
 		}
-		steps, err := ms.eng.LoadStepsWithIDs(ctx, req.ID, req.StepIDs)
-		return msgID, EncodeRawMessageMapResp(steps, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
-
-	case MsgLoadStack:
-		req, err := DecodeRunIDReq(payload)
-		if err != nil {
-			return msgID, EncodeStringSliceResp(nil, err), nil
-		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
-		if err != nil {
-			return msgID, EncodeStringSliceResp(nil, err), nil
-		}
-		stack, err := ms.eng.LoadStack(ctx, req.ID)
-		return msgID, EncodeStringSliceResp(stack, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
-
-	case MsgLoadPending:
-		req, err := DecodeRunIDReq(payload)
-		if err != nil {
-			return msgID, EncodeStringSliceResp(nil, err), nil
-		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
-		if err != nil {
-			return msgID, EncodeStringSliceResp(nil, err), nil
-		}
-		pending, err := ms.eng.LoadPending(ctx, req.ID)
-		return msgID, EncodeStringSliceResp(pending, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
-
-	case MsgLoadState:
-		req, err := DecodeRunIDReq(payload)
-		if err != nil {
-			b, encErr := EncodeLoadStateResp(statev2.State{}, err)
-			return msgID, b, encErr
-		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
-		if err != nil {
-			b, encErr := EncodeLoadStateResp(statev2.State{}, err)
-			return msgID, b, encErr
-		}
-		st, err := ms.eng.LoadState(ctx, req.ID)
-		b, encErr := EncodeLoadStateResp(st, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err)))
-		return msgID, b, encErr
+		items, err := ms.eng.LoadItemsByID(ctx, req.ID, req.ItemIDs)
+		return msgID, EncodeByteMapResp(items, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgLoadExecutionState:
-		req, err := DecodeLoadExecutionStateReq(payload)
+		req, err := DecodeLoadSectionsReq(payload)
 		if err != nil {
-			b, encErr := EncodeLoadExecutionStateResp(0, ExecutionState{}, err)
-			return msgID, b, encErr
+			return msgID, EncodeLoadSectionsResp(0, statestore.RecordSections{}, err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, false)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		if err != nil {
-			b, encErr := EncodeLoadExecutionStateResp(req.Mask, ExecutionState{}, err)
-			return msgID, b, encErr
+			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), nil
 		}
-		es, err := n.loadExecutionState(ctx, ms, req.ID, req.Mask)
-		b, encErr := EncodeLoadExecutionStateResp(req.Mask, es, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err)))
-		return msgID, b, encErr
+		sec, err := ms.eng.LoadSections(ctx, req.ID, req.Mask)
+		return msgID, EncodeLoadSectionsResp(req.Mask, sec, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
 
 	case MsgSaveStep:
 		req, err := DecodeSaveStepReq(payload)
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), nil
 		}
-		hasPending, err := ms.eng.SaveStep(ctx, req.ID, req.StepID, req.Data, req.MetadataSizeDelta, req.ItemTag)
-		return msgID, EncodeBoolResp(hasPending, n.mapFencedError(req.Header.ShardID, err)), nil
+		res, err := ms.eng.AppendItem(ctx, req.Req)
+		return msgID, EncodeBoolResp(res.HasPending, n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgSavePending:
 		req, err := DecodeSavePendingReq(payload)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		err = ms.eng.SavePending(ctx, req.ID, req.Pending)
+		err = ms.eng.SetPending(ctx, req.ID, req.Pending)
 		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgUpdateMetadata:
@@ -1886,11 +1817,11 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		err = ms.eng.UpdateMetadata(ctx, req.ID, req.Config)
+		err = ms.eng.UpdateRecordMeta(ctx, req.ID, req.Patch)
 		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgIncrementMetadataSize:
@@ -1898,11 +1829,11 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		err = ms.eng.IncrementMetadataSize(ctx, req.ID, req.Delta)
+		err = ms.eng.IncrementMetaSize(ctx, req.ID, req.Delta)
 		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgUpdateStack:
@@ -1910,41 +1841,38 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		if _, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true); err != nil {
+		if _, _, err := n.validateRunShardAccess(req.Header, req.ID, true); err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		return msgID, EncodeErrorResp(fmt.Errorf("%w: stack is managed via SaveStep and Migrate", ErrInvalidCommand)), nil
+		return msgID, EncodeErrorResp(fmt.Errorf("%w: order is managed via AppendItem and ReplaceIfExists", ErrInvalidCommand)), nil
 
 	case MsgDeleteRun:
 		req, err := DecodeDeleteRunReq(payload)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, true)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		var delOpts []statev2.DeleteOption
-		if req.IsMigration {
-			delOpts = append(delOpts, statev2.WithIsMigration())
-		}
-		infos, err := ms.eng.DeleteWithInfo(ctx, req.ID, delOpts...)
+		infos, err := ms.eng.DeleteRecordWithInfo(ctx, req.Req)
 		err = n.mapFencedError(req.Header.ShardID, err)
-		if err == nil && !req.IsMigration && len(infos) > 0 {
+		if err == nil && !req.Req.SkipOutbox && len(infos) > 0 {
 			n.enqueueDeletedIdemTombstones(infos)
 		}
 		return msgID, EncodeErrorResp(err), nil
 
 	case MsgMigrateRun:
-		req, err := DecodeMigrateRunReq(payload)
+		req, err := DecodeCreateRunReq(payload)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.State.Metadata.ID.RunID, true)
+		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		if err != nil {
 			return msgID, EncodeErrorResp(err), nil
 		}
-		err = ms.eng.Migrate(ctx, req.State, req.Keys, req.SubRecords, req.MailboxWaits, req.ItemTags)
+		req.Req.ReplaceIfExists = true
+		_, err = ms.eng.CreateRecord(ctx, req.Req)
 		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
 
 	case MsgDeferOp:
@@ -1988,36 +1916,12 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 	}
 }
 
-func (n *Node) loadExecutionState(
-	ctx context.Context,
-	ms *mountedShard,
-	id statev2.ID,
-	mask ExecutionStateMask,
-) (ExecutionState, error) {
-	snap, err := ms.eng.LoadExecutionStateRaw(ctx, id, uint32(mask))
-	if err != nil {
-		return ExecutionState{}, err
-	}
-	return ExecutionState{
-		RunLSN:         snap.RunLSN,
-		Metadata:       snap.Metadata,
-		Events:         snap.Events,
-		Steps:          snap.Steps,
-		StepInputs:     snap.StepInputs,
-		Stack:          snap.Stack,
-		Pending:        snap.Pending,
-		SubRecordsMeta: snap.SubRecordsMeta,
-		MailboxWaits:   snap.MailboxWaits,
-	}, nil
-}
-
 func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	req, err := DecodeSubRecordOpReq(payload)
 	if err != nil {
 		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), nil
 	}
-	isWrite := req.SubOp == SubRecordOpPut || req.SubOp == SubRecordOpSetStatus
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, isWrite)
+	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	if err != nil {
 		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), nil
 	}
@@ -2028,15 +1932,8 @@ func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byt
 		err = ms.eng.PutSubRecord(ctx, req.ID, req.Put)
 	case SubRecordOpSetStatus:
 		err = ms.eng.SetSubRecordStatus(ctx, req.ID, req.Key, req.Status, req.DropPayload)
-	case SubRecordOpLoad:
-		resp.SubRecords, err = ms.eng.LoadSubRecords(ctx, req.ID)
-	case SubRecordOpLoadMeta:
-		resp.SubRecordsMeta, err = ms.eng.LoadSubRecordsMeta(ctx, req.ID)
 	default:
 		err = fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, req.SubOp)
-	}
-	if !isWrite {
-		err = recheckRead(ms, err)
 	}
 	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
 	return msgID, EncodeSubRecordOpResp(resp), nil
@@ -2048,8 +1945,7 @@ func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte)
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err)})
 		return msgID, b, encErr
 	}
-	isWrite := req.SubOp != MailboxOpLoadWaits
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID.RunID, isWrite)
+	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	if err != nil {
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err), SubOp: req.SubOp})
 		return msgID, b, encErr
@@ -2067,13 +1963,8 @@ func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte)
 		resp.Wake, resp.HasPending, err = ms.eng.CloseMailbox(ctx, req.ID, req.Closing)
 	case MailboxOpDeleteWait:
 		err = ms.eng.DeleteMailboxWait(ctx, req.ID, req.Mailbox, req.WaitID)
-	case MailboxOpLoadWaits:
-		resp.WaitSet, err = ms.eng.LoadMailboxWaits(ctx, req.ID)
 	default:
 		err = fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
-	}
-	if !isWrite {
-		err = recheckRead(ms, err)
 	}
 	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
 	b, encErr := EncodeMailboxOpResp(resp)

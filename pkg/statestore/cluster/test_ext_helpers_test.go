@@ -2,6 +2,7 @@ package cluster_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/inngest/inngest/pkg/execution/state"
@@ -12,15 +13,38 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/engine"
 )
 
-type extKeyedBackend interface {
-	Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys, itemTags map[string]string) (statev2.State, error)
-	Migrate(ctx context.Context, s statev2.MigrateState, keys statestore.RecordKeys, subRecords []statestore.SubRecord, mailboxWaits statestore.MailboxWaitSet, itemTags map[string]string) error
+func extUnmapCreateErr(err error) error {
+	switch {
+	case errors.Is(err, state.ErrIdentifierExists):
+		return statestore.ErrAlreadyExists
+	case errors.Is(err, state.ErrIdentifierTombstone):
+		return statestore.ErrTombstoned
+	default:
+		return err
+	}
+}
+
+func extSvc(target any) *execstatestore.Service {
+	switch t := target.(type) {
+	case *execstatestore.Service:
+		return t
+	case *cluster.Client:
+		return execstatestore.New(t)
+	case *engine.Engine:
+		return execstatestore.NewEngineService(t)
+	default:
+		panic(fmt.Sprintf("extSvc: unsupported target %T", target))
+	}
 }
 
 func extCreate(ctx context.Context, target any, cs statev2.CreateState) (statev2.State, error) {
 	switch t := target.(type) {
-	case extKeyedBackend:
-		return t.Create(ctx, cs, execstatestore.RecordKeysForCreate(cs.Metadata.ID, cs.Metadata.Config.Idempotency), nil)
+	case *cluster.Client:
+		st, err := execstatestore.New(t).Create(ctx, cs)
+		return st, extUnmapCreateErr(err)
+	case *engine.Engine:
+		st, err := execstatestore.NewEngineService(t).Create(ctx, cs)
+		return st, extUnmapCreateErr(err)
 	case statev2.RunService:
 		return t.Create(ctx, cs)
 	default:

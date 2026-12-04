@@ -282,16 +282,16 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 			if _, err := extCreate(ctx, primary.eng, makeClusterCreateState(id1, "idem-1")); err != nil {
 				t.Fatalf("Create id1: %v", err)
 			}
-			if _, err := primary.eng.SaveStep(ctx, id1, "step-a", []byte(`{"result":42}`), 0, ""); err != nil {
+			if _, err := extSvc(primary.eng).SaveStep(ctx, id1, "step-a", []byte(`{"result":42}`)); err != nil {
 				t.Fatalf("SaveStep id1: %v", err)
 			}
-			if err := primary.eng.UpdateMetadata(ctx, id1, statev2.MutableConfig{
+			if err := extSvc(primary.eng).UpdateMetadata(ctx, id1, statev2.MutableConfig{
 				ForceStepPlan:  true,
 				RequestVersion: 3,
 			}); err != nil {
 				t.Fatalf("UpdateMetadata id1: %v", err)
 			}
-			if err := primary.eng.PutSubRecord(ctx, id1, statestore.PutSubRecordReq{
+			if err := primary.eng.PutSubRecord(ctx, id1.RunID, statestore.PutSubRecordReq{
 				Record: statestore.SubRecord{
 					Label:   "fn-slug",
 					Key:     "defer-1",
@@ -301,17 +301,17 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("PutSubRecord: %v", err)
 			}
-			if err := primary.eng.SetSubRecordStatus(ctx, id1, "defer-1", uint8(enums.DeferStatusScheduled), false); err != nil {
+			if err := primary.eng.SetSubRecordStatus(ctx, id1.RunID, "defer-1", uint8(enums.DeferStatusScheduled), false); err != nil {
 				t.Fatalf("SetSubRecordStatus: %v", err)
 			}
-			if _, err := primary.eng.SaveMailboxItem(ctx, id1, statestore.MailboxAppendReq{
+			if _, err := primary.eng.SaveMailboxItem(ctx, id1.RunID, statestore.MailboxAppendReq{
 				Mailbox: "inbox-1",
 				ItemID:  "msg-1",
 				Value:   []byte(`"hello"`),
 			}); err != nil {
 				t.Fatalf("SaveMailboxItem: %v", err)
 			}
-			if _, err := primary.eng.RecordMailboxWait(ctx, id1, statestore.MailboxWait{
+			if _, err := primary.eng.RecordMailboxWait(ctx, id1.RunID, statestore.MailboxWait{
 				Mailbox: "inbox-2",
 				WaitID:  "wait-1",
 			}); err != nil {
@@ -327,10 +327,10 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 			if _, err := extCreate(ctx, primary.eng, makeClusterCreateState(id2, "idem-2")); err != nil {
 				t.Fatalf("Create id2: %v", err)
 			}
-			if _, err := primary.eng.SaveStep(ctx, id2, "step-del", []byte(`"bye"`), 0, ""); err != nil {
+			if _, err := extSvc(primary.eng).SaveStep(ctx, id2, "step-del", []byte(`"bye"`)); err != nil {
 				t.Fatalf("SaveStep id2: %v", err)
 			}
-			if err := primary.eng.Delete(ctx, id2); err != nil {
+			if err := extSvc(primary.eng).Delete(ctx, id2); err != nil {
 				t.Fatalf("Delete id2: %v", err)
 			}
 
@@ -346,24 +346,24 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 					t.Fatalf("follower %s WAL mismatch: got (lsn=%d hash=0x%x), want (lsn=%d hash=0x%x)", f.id, fLSN, fHash, pLSN, pHash)
 				}
 
-				steps, err := f.eng.LoadSteps(ctx, id1)
+				fSvc := extSvc(f.eng)
+				steps, err := fSvc.LoadSteps(ctx, id1)
 				if err != nil {
 					t.Fatalf("follower %s LoadSteps: %v", f.id, err)
 				}
 				if !bytes.Equal(steps["step-a"], []byte(`{"result":42}`)) {
 					t.Fatalf("follower %s step-a = %s, want {\"result\":42}", f.id, string(steps["step-a"]))
 				}
-				md, err := f.eng.LoadMetadata(ctx, id1)
+				md, err := fSvc.LoadMetadata(ctx, id1)
 				if err != nil || !md.Config.ForceStepPlan || md.Config.RequestVersion != 3 {
 					t.Fatalf("follower %s metadata mismatch: %+v err=%v", f.id, md.Config, err)
 				}
-				subs, err := f.eng.LoadSubRecordsMeta(ctx, id1)
-				if err != nil || len(subs) != 1 || subs["defer-1"].Status != uint8(enums.DeferStatusScheduled) {
-					t.Fatalf("follower %s sub-records mismatch: %+v err=%v", f.id, subs, err)
+				sec, err := f.eng.LoadSections(ctx, id1.RunID, statestore.SectionSubRecordsMeta|statestore.SectionMailboxWaits)
+				if err != nil || len(sec.SubRecordsMeta) != 1 || sec.SubRecordsMeta[0].Key != "defer-1" || sec.SubRecordsMeta[0].Status != uint8(enums.DeferStatusScheduled) {
+					t.Fatalf("follower %s sub-records mismatch: %+v err=%v", f.id, sec.SubRecordsMeta, err)
 				}
-				waits, err := f.eng.LoadMailboxWaits(ctx, id1)
-				if err != nil || len(waits.Waits) != 1 {
-					t.Fatalf("follower %s mailbox waits mismatch: %+v err=%v", f.id, waits, err)
+				if len(sec.MailboxWaits.Waits) != 1 {
+					t.Fatalf("follower %s mailbox waits mismatch: %+v err=%v", f.id, sec.MailboxWaits, err)
 				}
 				// Finalization claim must already be held on follower.
 				c2, err := extClaim(ctx, f.eng, statev2.Metadata{ID: id1})
@@ -374,7 +374,7 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 					t.Fatalf("follower %s should see finalization already claimed", f.id)
 				}
 				// Deleted run id2 must not exist on follower.
-				exists, err := f.eng.Exists(ctx, id2)
+				exists, err := f.eng.RecordExists(ctx, id2.RunID)
 				if err != nil || exists {
 					t.Fatalf("follower %s id2 exists=%v err=%v, want false", f.id, exists, err)
 				}
@@ -510,7 +510,7 @@ func TestReplicaPlannedTransferPrimaryZeroRFDip(t *testing.T) {
 	if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id1, "transfer-1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
 	}
-	if _, err := n1.eng.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0, ""); err != nil {
+	if _, err := extSvc(n1.eng).SaveStep(ctx, id1, "s1", []byte(`"v1"`)); err != nil {
 		t.Fatalf("SaveStep id1: %v", err)
 	}
 
@@ -538,13 +538,13 @@ func TestReplicaPlannedTransferPrimaryZeroRFDip(t *testing.T) {
 	grantLease(n2.replica, clk, cluster.DefaultLeaseTTL)
 
 	// Writes on new primary node-2 must replicate cleanly back to node-1 with zero catchup!
-	if _, err := n2.eng.SaveStep(ctx, id1, "s2", []byte(`"v2-from-n2"`), 0, ""); err != nil {
+	if _, err := extSvc(n2.eng).SaveStep(ctx, id1, "s2", []byte(`"v2-from-n2"`)); err != nil {
 		t.Fatalf("SaveStep s2 on n2: %v", err)
 	}
 	waitUntil(t, 2*time.Second, "n1 applies s2", func() bool {
 		return n1.eng.AppliedLSN() >= n2.eng.CommittedLSN()
 	})
-	steps, err := n1.eng.LoadSteps(ctx, id1)
+	steps, err := extSvc(n1.eng).LoadSteps(ctx, id1)
 	if err != nil {
 		t.Fatalf("n1 LoadSteps: %v", err)
 	}
@@ -658,13 +658,13 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 		waitUntil(t, 2*time.Second, "n1 applies postID", func() bool {
 			return n1.eng.AppliedLSN() >= n2.eng.CommittedLSN()
 		})
-		if exists, err := n1.eng.Exists(ctx, uncommittedID); err != nil || exists {
+		if exists, err := n1.eng.RecordExists(ctx, uncommittedID.RunID); err != nil || exists {
 			t.Fatalf("uncommitted run must be discarded by in-band truncation: exists=%v err=%v", exists, err)
 		}
-		if exists, _ := n1.eng.Exists(ctx, postID); !exists {
+		if exists, _ := n1.eng.RecordExists(ctx, postID.RunID); !exists {
 			t.Fatal("recovered node-1 must replicate post-deposition writes from node-2")
 		}
-		if exists, _ := n1.eng.Exists(ctx, committedID); !exists {
+		if exists, _ := n1.eng.RecordExists(ctx, committedID.RunID); !exists {
 			t.Fatal("committed run must remain present after deposition")
 		}
 	})
@@ -743,7 +743,7 @@ func TestReplicaDepositionRecovery(t *testing.T) {
 		if err := n1.replica.RunCatchup(ctx, n2.addr, catchupFS); err != nil {
 			t.Fatalf("RunCatchup: %v", err)
 		}
-		if exists, _ := n1.eng.Exists(ctx, id2); !exists {
+		if exists, _ := n1.eng.RecordExists(ctx, id2.RunID); !exists {
 			t.Fatal("deposed node-1 must contain id2 after catchup recovery")
 		}
 		waitUntil(t, 2*time.Second, "node-1 expanded back into InSync", func() bool {
@@ -946,7 +946,7 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 	bulkJSON := append([]byte(`"`), append(bulkPayload, '"')...)
 	for i := range 6 {
 		clk.Advance(time.Second)
-		if _, err := n1.eng.SaveStep(ctx, id, fmt.Sprintf("bulk-%d", i), bulkJSON, 0, ""); err != nil {
+		if _, err := extSvc(n1.eng).SaveStep(ctx, id, fmt.Sprintf("bulk-%d", i), bulkJSON); err != nil {
 			t.Fatalf("SaveStep bulk-%d: %v", i, err)
 		}
 	}
@@ -1021,7 +1021,7 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 	for i := range 6 {
 		clk.Advance(time.Second)
 		reportN1()
-		if _, err := n1.eng.SaveStep(ctx, id, fmt.Sprintf("small-%d", i), []byte(`"tiny"`), 0, ""); err != nil {
+		if _, err := extSvc(n1.eng).SaveStep(ctx, id, fmt.Sprintf("small-%d", i), []byte(`"tiny"`)); err != nil {
 			t.Fatalf("SaveStep small-%d: %v", i, err)
 		}
 	}
@@ -1073,7 +1073,7 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 	}
 	clk.Advance(time.Second)
 	reportN1()
-	if _, err := n1.eng.SaveStep(ctx, id, "small-trigger", []byte(`"trigger"`), 0, ""); err != nil {
+	if _, err := extSvc(n1.eng).SaveStep(ctx, id, "small-trigger", []byte(`"trigger"`)); err != nil {
 		t.Fatalf("SaveStep small-trigger: %v", err)
 	}
 	waitUntil(t, 2*time.Second, "targetShard shrunk by SLA", func() bool {
@@ -1128,7 +1128,7 @@ func TestReplicaPromotionReemitsRecentDeletedTombstones(t *testing.T) {
 	if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(delID, "recent-del-idem")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := n1.eng.Delete(ctx, delID); err != nil {
+	if err := extSvc(n1.eng).Delete(ctx, delID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 

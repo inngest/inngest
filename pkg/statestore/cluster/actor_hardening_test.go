@@ -164,10 +164,10 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	require.True(t, folNode.Replica(sid).IsOpen(), "new primary must open cleanly after transfer")
 	require.Equal(t, cluster.ModePrimary, folNode.Replica(sid).Mode())
 
-	exists, err := folNode.Engine(sid).Exists(ctx, id1)
+	exists, err := folNode.Engine(sid).RecordExists(ctx, id1.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
-	exists, err = folNode.Engine(sid).Exists(ctx, id2)
+	exists, err = folNode.Engine(sid).RecordExists(ctx, id2.RunID)
 	require.NoError(t, err)
 	require.True(t, exists, "a write acknowledged before the transfer must exist on the new primary")
 }
@@ -302,7 +302,7 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 		return folB.replica.Mode() == cluster.ModePrimary && folB.replica.CurrentTerm() == 4 && folB.replica.IsOpen()
 	})
 
-	exists, err := folB.eng.Exists(ctx, idW)
+	exists, err := folB.eng.RecordExists(ctx, idW.RunID)
 	require.NoError(t, err)
 	require.True(t, exists, "acked write W must survive mid-promotion deposition and re-election intact")
 }
@@ -775,10 +775,10 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 	waitUntil(t, 2*time.Second, "node-f replicates write after recovery", func() bool {
 		return fNode.eng.AppliedLSN() >= pNode.eng.CommittedLSN()
 	})
-	existsUncomm, err := fNode.eng.Exists(ctx, idUncomm)
+	existsUncomm, err := fNode.eng.RecordExists(ctx, idUncomm.RunID)
 	require.NoError(t, err)
 	require.False(t, existsUncomm)
-	existsAfter, err := fNode.eng.Exists(ctx, idAfter)
+	existsAfter, err := fNode.eng.RecordExists(ctx, idAfter.RunID)
 	require.NoError(t, err)
 	require.True(t, existsAfter)
 }

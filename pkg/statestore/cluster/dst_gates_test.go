@@ -1646,8 +1646,9 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 						if !ok {
 							continue
 						}
-						_, _ = prim.eng.LoadSteps(ctx, id)
-						_, _ = prim.eng.LoadMetadata(ctx, id)
+						primSvc := statestore.NewEngineService(prim.eng)
+						_, _ = primSvc.LoadSteps(ctx, id)
+						_, _ = primSvc.LoadMetadata(ctx, id)
 					case 2: // Delete + Create overlapping run churner
 						if prim.replica.CheckPrimaryWrite() != nil {
 							runtime.Gosched()
@@ -1660,7 +1661,7 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 								attemptedDelete[id.RunID] = true
 								poolMu.Unlock()
 								opCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-								err := prim.eng.Delete(opCtx, id)
+								err := statestore.NewEngineService(prim.eng).Delete(opCtx, id)
 								cancel()
 								if err == nil {
 									poolMu.Lock()
@@ -1807,9 +1808,11 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 		checkedIDs := slices.Clone(allRunIDs)
 		poolMu.RUnlock()
 
+		finalPrimSvc := statestore.NewEngineService(finalPrim.eng)
+		finalFollSvc := statestore.NewEngineService(finalFoll.eng)
 		for _, id := range checkedIDs {
-			exP, errP := finalPrim.eng.Exists(ctx, id)
-			exF, errF := finalFoll.eng.Exists(ctx, id)
+			exP, errP := finalPrimSvc.Exists(ctx, id)
+			exF, errF := finalFollSvc.Exists(ctx, id)
 			if errP != nil || errF != nil || exP != exF {
 				pt, pd, ps, ph := finalPrim.eng.WALState()
 				ft, fd, fs, fh := finalFoll.eng.WALState()
@@ -1837,8 +1840,8 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			if !exP {
 				continue
 			}
-			mdP, errP := finalPrim.eng.LoadMetadata(ctx, id)
-			mdF, errF := finalFoll.eng.LoadMetadata(ctx, id)
+			mdP, errP := finalPrimSvc.LoadMetadata(ctx, id)
+			mdF, errF := finalFollSvc.LoadMetadata(ctx, id)
 			if errP != nil || errF != nil {
 				t.Fatalf("run %s LoadMetadata error: primary=%v follower=%v", id.RunID, errP, errF)
 			}
@@ -1846,8 +1849,8 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				t.Fatalf("run %s metadata mismatch: primary=(steps=%d stack=%v) follower=(steps=%d stack=%v)",
 					id.RunID, mdP.Metrics.StepCount, mdP.Stack, mdF.Metrics.StepCount, mdF.Stack)
 			}
-			stepsP, errP := finalPrim.eng.LoadSteps(ctx, id)
-			stepsF, errF := finalFoll.eng.LoadSteps(ctx, id)
+			stepsP, errP := finalPrimSvc.LoadSteps(ctx, id)
+			stepsF, errF := finalFollSvc.LoadSteps(ctx, id)
 			if errP != nil || errF != nil || len(stepsP) != len(stepsF) {
 				t.Fatalf("run %s LoadSteps count mismatch: primary=(%d,%v) follower=(%d,%v)",
 					id.RunID, len(stepsP), errP, len(stepsF), errF)
@@ -2081,7 +2084,7 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 		t.Fatalf("expected ActiveCatchupSessions() == 0 after completed catchup, got %d", active)
 	}
 	for _, id := range catchupRuns {
-		if ok, err := follNode.Engine(catchupShardID).Exists(ctx, id); err != nil || !ok {
+		if ok, err := statestore.NewEngineService(follNode.Engine(catchupShardID)).Exists(ctx, id); err != nil || !ok {
 			t.Fatalf("follower missing caught-up run %s: (%v, %v)", id.RunID, ok, err)
 		}
 	}
@@ -2767,12 +2770,12 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 						break
 					}
 				}
-				primEng := gc.nodes[sr.Primary].Engine(sr.ShardID)
-				follEng := gc.nodes[follID].Engine(sr.ShardID)
+				primSvc := statestore.NewEngineService(gc.nodes[sr.Primary].Engine(sr.ShardID))
+				follSvc := statestore.NewEngineService(gc.nodes[follID].Engine(sr.ShardID))
 
 				wantEx, _ := oracle.Exists(ctx, id)
-				primEx, errP := primEng.Exists(ctx, id)
-				follEx, errF := follEng.Exists(ctx, id)
+				primEx, errP := primSvc.Exists(ctx, id)
+				follEx, errF := follSvc.Exists(ctx, id)
 				if errP != nil || errF != nil || primEx != wantEx || follEx != wantEx {
 					t.Fatalf("quiescence Exists(%s): oracle=%v primary=(%v,%v) follower=(%v,%v)",
 						id.RunID, wantEx, primEx, errP, follEx, errF)
@@ -2782,8 +2785,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				}
 
 				wantMD, _ := oracle.LoadMetadata(ctx, id)
-				primMD, errP := primEng.LoadMetadata(ctx, id)
-				follMD, errF := follEng.LoadMetadata(ctx, id)
+				primMD, errP := primSvc.LoadMetadata(ctx, id)
+				follMD, errF := follSvc.LoadMetadata(ctx, id)
 				if errP != nil || errF != nil {
 					t.Fatalf("quiescence LoadMetadata(%s): primary=%v follower=%v", id.RunID, errP, errF)
 				}
@@ -2799,8 +2802,8 @@ func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
 				}
 
 				wantSteps, _ := oracle.LoadSteps(ctx, id)
-				primSteps, errP := primEng.LoadSteps(ctx, id)
-				follSteps, errF := follEng.LoadSteps(ctx, id)
+				primSteps, errP := primSvc.LoadSteps(ctx, id)
+				follSteps, errF := follSvc.LoadSteps(ctx, id)
 				if errP != nil || errF != nil || len(primSteps) != len(wantSteps) || len(follSteps) != len(wantSteps) {
 					t.Fatalf("quiescence LoadSteps(%s): oracle=%d primary=(%d,%v) follower=(%d,%v)",
 						id.RunID, len(wantSteps), len(primSteps), errP, len(follSteps), errF)
@@ -3679,19 +3682,19 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 
 			for _, rid := range runOrder {
 				ent := ledger[rid]
-				primEng := finalPrim.Engine(shardID)
-				primEx, err := primEng.Exists(ctx, ent.id)
+				primSvc := statestore.NewEngineService(finalPrim.Engine(shardID))
+				primEx, err := primSvc.Exists(ctx, ent.id)
 				if err != nil {
 					t.Fatalf("final primary Exists(%s): %v", rid, err)
 				}
 				var primMD statev2.Metadata
 				var primSteps map[string]json.RawMessage
 				if primEx {
-					primMD, err = primEng.LoadMetadata(ctx, ent.id)
+					primMD, err = primSvc.LoadMetadata(ctx, ent.id)
 					if err != nil {
 						t.Fatalf("final primary LoadMetadata(%s): %v", rid, err)
 					}
-					primSteps, err = primEng.LoadSteps(ctx, ent.id)
+					primSteps, err = primSvc.LoadSteps(ctx, ent.id)
 					if err != nil {
 						t.Fatalf("final primary LoadSteps(%s): %v", rid, err)
 					}
@@ -3702,7 +3705,8 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					}
 					follRep := gc.nodes[peerID].Replica(shardID)
 					follEng := gc.nodes[peerID].Engine(shardID)
-					follEx, err := follEng.Exists(ctx, ent.id)
+					follSvc := statestore.NewEngineService(follEng)
+					follEx, err := follSvc.Exists(ctx, ent.id)
 					if err != nil || follEx != primEx {
 						t.Fatalf("parity Exists(%s): primary=%v follower(%s)=(%v,%v) mode=%s needsCatchup=%v fenced=%v sr=%+v",
 							rid, primEx, peerID, follEx, err, follRep.Mode(), follRep.NeedsCatchup(), follEng.IsFenced(), finalSR)
@@ -3710,7 +3714,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					if !primEx {
 						continue
 					}
-					follMD, err := follEng.LoadMetadata(ctx, ent.id)
+					follMD, err := follSvc.LoadMetadata(ctx, ent.id)
 					if err != nil {
 						t.Fatalf("parity LoadMetadata(%s) on %s: %v", rid, peerID, err)
 					}
@@ -3722,7 +3726,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 							primMD.Metrics.MetadataSize, primMD.Metrics.StepCount, primMD.Stack,
 							follMD.Metrics.MetadataSize, follMD.Metrics.StepCount, follMD.Stack)
 					}
-					follSteps, err := follEng.LoadSteps(ctx, ent.id)
+					follSteps, err := follSvc.LoadSteps(ctx, ent.id)
 					if err != nil || len(follSteps) != len(primSteps) {
 						t.Fatalf("parity LoadSteps(%s) on %s: primary=%d follower=(%d,%v)", rid, peerID, len(primSteps), len(follSteps), err)
 					}

@@ -101,7 +101,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 			defer cancel()
 			_, err = extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 			if err == nil {
-				_, err = gc.client.SaveStep(opCtx, id, "s0", body, 0, "")
+				_, err = extSvc(gc.client).SaveStep(opCtx, id, "s0", body)
 			}
 		})
 		require.NoError(t, err)
@@ -139,7 +139,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 				id := baseline[idx].id
 				stepKey := fmt.Sprintf("inflight-step-%d", idx)
 				body := []byte(fmt.Sprintf(`{"phase":"inflight-step","i":%d}`, idx))
-				_, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0, "")
+				_, err := extSvc(gc.client).SaveStep(opCtx, id, stepKey, body)
 				mu.Lock()
 				inflight[idx] = trackedWrite{id: id, stepKey: stepKey, stepBody: body, acked: err == nil}
 				mu.Unlock()
@@ -151,7 +151,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 			_, err := extCreate(opCtx, gc.client, gateCreateState(id, key, 64))
 			acked := err == nil
 			if acked {
-				_, err = gc.client.SaveStep(opCtx, id, "s1", body, 0, "")
+				_, err = extSvc(gc.client).SaveStep(opCtx, id, "s1", body)
 				acked = err == nil
 			}
 			mu.Lock()
@@ -249,7 +249,7 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 	// Assert (a) 100% of acknowledged baseline writes survive on ALL 3 replicas.
 	for _, bw := range baseline {
 		for _, nid := range []string{"n1", "n2", "n3"} {
-			steps, err := gc.nodes[nid].Engine(sid).LoadSteps(ctx, bw.id)
+			steps, err := extSvc(gc.nodes[nid].Engine(sid)).LoadSteps(ctx, bw.id)
 			require.NoError(t, err, "node %s LoadSteps baseline %s", nid, bw.id.RunID)
 			require.Equal(t, string(bw.stepBody), string(steps[bw.stepKey]), "node %s baseline step mismatch", nid)
 		}
@@ -264,11 +264,11 @@ func TestGateInFlightWriteFaultInjection(t *testing.T) {
 		var stepVals [][]byte
 		for _, nid := range []string{"n1", "n2", "n3"} {
 			eng := gc.nodes[nid].Engine(sid)
-			ex, err := eng.Exists(ctx, w.id)
+			ex, err := eng.RecordExists(ctx, w.id.RunID)
 			require.NoError(t, err)
 			existsMask = append(existsMask, ex)
 			if ex {
-				steps, err := eng.LoadSteps(ctx, w.id)
+				steps, err := extSvc(eng).LoadSteps(ctx, w.id)
 				require.NoError(t, err)
 				val, hasStep := steps[w.stepKey]
 				stepMask = append(stepMask, hasStep)
@@ -355,7 +355,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	runWithClock(func() {
 		_, err = extCreate(ctx, gc.client, gateCreateState(id1, "stale-read-1", 64))
 		if err == nil {
-			_, err = gc.client.SaveStep(ctx, id1, "s1", []byte(`"v1"`), 0, "")
+			_, err = extSvc(gc.client).SaveStep(ctx, id1, "s1", []byte(`"v1"`))
 		}
 	})
 	require.NoError(t, err)
@@ -392,7 +392,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 		_, _ = gc.client.RefreshTable(ctx)
 		_, err = extCreate(ctx, gc.client, gateCreateState(id2, "stale-read-2", 64))
 		if err == nil {
-			_, err = gc.client.SaveStep(ctx, id2, "s2", []byte(`"v2"`), 0, "")
+			_, err = extSvc(gc.client).SaveStep(ctx, id2, "s2", []byte(`"v2"`))
 		}
 	})
 	require.NoError(t, err)
@@ -404,14 +404,14 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	directHdr := cluster.ClientHeader{ShardID: sid, Epoch: sr0.Epoch, TableVersion: gc.coord.Table().Version}
 
 	respID, respBytes, callErr := directTr.Call(ctx, oldPrimAddr, cluster.MsgLoadSteps,
-		cluster.EncodeRunIDReq(cluster.RunIDReq{Header: directHdr, ID: id1}))
+		cluster.EncodeRunIDReq(cluster.RunIDReq{Header: directHdr, ID: id1.RunID}))
 	require.NoError(t, callErr)
 	require.Equal(t, cluster.MsgLoadSteps, respID)
-	_, loadErr := cluster.DecodeRawMessageMapResp(respBytes)
+	_, loadErr := cluster.DecodeByteMapResp(respBytes)
 	require.ErrorIs(t, loadErr, cluster.ErrNotPrimary, "deposed primary must reject direct LoadSteps instead of serving stale data")
 
 	respID, respBytes, callErr = directTr.Call(ctx, oldPrimAddr, cluster.MsgExists,
-		cluster.EncodeRunIDReq(cluster.RunIDReq{Header: directHdr, ID: id1}))
+		cluster.EncodeRunIDReq(cluster.RunIDReq{Header: directHdr, ID: id1.RunID}))
 	require.NoError(t, callErr)
 	require.Equal(t, cluster.MsgExists, respID)
 	_, existsErr := cluster.DecodeBoolResp(respBytes)
@@ -480,7 +480,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	respID, respBytes, callErr = directTr.Call(ctx, curPrimAddr, cluster.MsgExists,
 		cluster.EncodeRunIDReq(cluster.RunIDReq{
 			Header: cluster.ClientHeader{ShardID: sid, Epoch: curSR.Epoch, TableVersion: bumpedTbl.Version},
-			ID:     id2,
+			ID:     id2.RunID,
 		}))
 	require.NoError(t, callErr)
 	require.Equal(t, cluster.MsgExists, respID)

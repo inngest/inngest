@@ -5,11 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"time"
 
-	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/execution/state"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/oklog/ulid/v2"
@@ -20,36 +16,23 @@ const (
 	MsgIncrementMetadataSize uint8 = 55
 )
 
-// ExecutionStateMask selects which run-state components LoadExecutionState
-// populates in a single round trip.
-type ExecutionStateMask uint32
+// ExecutionStateMask is an alias for statestore.SectionMask selecting which
+// record sections a composite LoadSections call populates in a single round trip.
+type ExecutionStateMask = statestore.SectionMask
 
 const (
-	MaskMetadata ExecutionStateMask = 1 << iota
-	MaskEvents
-	MaskSteps
-	MaskStepInputs
-	MaskStack
-	MaskPending
-	MaskSubRecordsMeta
-	MaskMailboxWaits
+	MaskMetadata       ExecutionStateMask = statestore.SectionMeta
+	MaskEvents         ExecutionStateMask = statestore.SectionEvents
+	MaskSteps          ExecutionStateMask = statestore.SectionItems
+	MaskStepInputs     ExecutionStateMask = statestore.SectionItemInputs
+	MaskStack          ExecutionStateMask = statestore.SectionOrder
+	MaskPending        ExecutionStateMask = statestore.SectionPending
+	MaskSubRecordsMeta ExecutionStateMask = statestore.SectionSubRecordsMeta
+	MaskMailboxWaits   ExecutionStateMask = statestore.SectionMailboxWaits
+	MaskSubRecords     ExecutionStateMask = statestore.SectionSubRecords
 
 	MaskAll ExecutionStateMask = MaskMetadata | MaskEvents | MaskSteps | MaskStepInputs | MaskStack | MaskPending | MaskSubRecordsMeta | MaskMailboxWaits
 )
-
-// ExecutionState holds the composite subset of run state requested by
-// LoadExecutionState alongside the shard WAL LSN observed at read time.
-type ExecutionState struct {
-	RunLSN         uint64
-	Metadata       statev2.Metadata
-	Events         []json.RawMessage
-	Steps          map[string]json.RawMessage
-	StepInputs     map[string]json.RawMessage
-	Stack          []string
-	Pending        []string
-	SubRecordsMeta map[string]statestore.SubRecordMeta
-	MailboxWaits   statestore.MailboxWaitSet
-}
 
 // NotLeaderError provides the current coordinator leader address hint when a
 // leader-only coordinator or admin RPC reaches a non-leader node.
@@ -486,49 +469,6 @@ func (r *binReader) getULID() (ulid.ULID, error) {
 	return id, nil
 }
 
-func (w *binWriter) putUUID(id uuid.UUID) {
-	w.buf = append(w.buf, id[:]...)
-}
-
-func (r *binReader) getUUID() (uuid.UUID, error) {
-	if r.remaining() < 16 {
-		return uuid.UUID{}, fmt.Errorf("%w: truncated UUID", ErrInvalidMessage)
-	}
-	var id uuid.UUID
-	copy(id[:], r.b[r.off:r.off+16])
-	r.off += 16
-	return id, nil
-}
-
-func (w *binWriter) putStateID(id statev2.ID) {
-	w.putULID(id.RunID)
-	w.putUUID(id.FunctionID)
-	w.putUUID(id.Tenant.AppID)
-	w.putUUID(id.Tenant.EnvID)
-	w.putUUID(id.Tenant.AccountID)
-}
-
-func (r *binReader) getStateID() (statev2.ID, error) {
-	var id statev2.ID
-	var err error
-	if id.RunID, err = r.getULID(); err != nil {
-		return id, err
-	}
-	if id.FunctionID, err = r.getUUID(); err != nil {
-		return id, err
-	}
-	if id.Tenant.AppID, err = r.getUUID(); err != nil {
-		return id, err
-	}
-	if id.Tenant.EnvID, err = r.getUUID(); err != nil {
-		return id, err
-	}
-	if id.Tenant.AccountID, err = r.getUUID(); err != nil {
-		return id, err
-	}
-	return id, nil
-}
-
 func (w *binWriter) putStringSlice(ss []string) {
 	if ss == nil {
 		w.putBool(false)
@@ -567,19 +507,19 @@ func (r *binReader) getStringSlice() ([]string, error) {
 	return out, nil
 }
 
-func (w *binWriter) putRawMessages(msgs []json.RawMessage) {
-	if msgs == nil {
+func (w *binWriter) putByteSlices(slices [][]byte) {
+	if slices == nil {
 		w.putBool(false)
 		return
 	}
 	w.putBool(true)
-	w.putUint32(uint32(len(msgs)))
-	for _, m := range msgs {
+	w.putUint32(uint32(len(slices)))
+	for _, m := range slices {
 		w.putBytes(m)
 	}
 }
 
-func (r *binReader) getRawMessages() ([]json.RawMessage, error) {
+func (r *binReader) getByteSlices() ([][]byte, error) {
 	present, err := r.getBool()
 	if err != nil {
 		return nil, err
@@ -592,22 +532,20 @@ func (r *binReader) getRawMessages() ([]json.RawMessage, error) {
 		return nil, err
 	}
 	if uint64(n) > uint64(r.remaining()/4+1) || n > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible raw message slice len %d", ErrInvalidMessage, n)
+		return nil, fmt.Errorf("%w: implausible byte slice count %d", ErrInvalidMessage, n)
 	}
-	out := make([]json.RawMessage, n)
+	out := make([][]byte, n)
 	for i := range n {
 		b, err := r.getBytes()
 		if err != nil {
 			return nil, err
 		}
-		if b != nil {
-			out[i] = json.RawMessage(b)
-		}
+		out[i] = b
 	}
 	return out, nil
 }
 
-func (w *binWriter) putRawMessageMap(m map[string]json.RawMessage) {
+func (w *binWriter) putByteMap(m map[string][]byte) {
 	if m == nil {
 		w.putBool(false)
 		return
@@ -620,7 +558,7 @@ func (w *binWriter) putRawMessageMap(m map[string]json.RawMessage) {
 	}
 }
 
-func (r *binReader) getRawMessageMap() (map[string]json.RawMessage, error) {
+func (r *binReader) getByteMap() (map[string][]byte, error) {
 	present, err := r.getBool()
 	if err != nil {
 		return nil, err
@@ -635,7 +573,7 @@ func (r *binReader) getRawMessageMap() (map[string]json.RawMessage, error) {
 	if uint64(n) > uint64(r.remaining()/8+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible map len %d", ErrInvalidMessage, n)
 	}
-	out := make(map[string]json.RawMessage, n)
+	out := make(map[string][]byte, n)
 	for range n {
 		k, err := r.getString()
 		if err != nil {
@@ -645,90 +583,21 @@ func (r *binReader) getRawMessageMap() (map[string]json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if v != nil {
-			out[k] = json.RawMessage(v)
-		} else {
-			out[k] = nil
-		}
+		out[k] = v
 	}
 	return out, nil
 }
 
-// TODO(statestore): Replace json.Marshal/json.Unmarshal of statev2.Metadata with
-// protobuf wire encoding once field parity with pkg/execution/state/v2/state_proto.go
-// (MetadataToProto/MetadataFromProto) is audited across every statev2.Config field.
-//
-// Why JSON is kept here for now:
-//   - Hand-rolling a positional binary layout for statev2.Metadata/Config creates
-//     a rolling-upgrade compatibility hazard whenever fields are added to Config.
-//   - Encoding via JSON adds ~15-20 allocs/op and ~4 KB/op on LoadMetadata and
-//     LoadExecutionState (dominating per-RPC Go heap churn).
-//   - Long-term path: negotiate a format byte per node and encode
-//     exact pb.Metadata wire bytes (either via statev2.MetadataToProto or
-//     zero-alloc protowire.Append* directly from hotRunHeader/statev2.Metadata
-//     into a pooled buffer) to get both protobuf schema evolution and low GC.
-func (w *binWriter) putMetadata(md statev2.Metadata) error {
-	raw, err := json.Marshal(md)
-	if err != nil {
-		return err
-	}
-	w.putBytes(raw)
-	return nil
-}
-
-func (r *binReader) getMetadata() (statev2.Metadata, error) {
-	raw, err := r.getBytesView()
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	var md statev2.Metadata
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &md); err != nil {
-			return statev2.Metadata{}, fmt.Errorf("%w: unmarshal metadata: %v", ErrInvalidMessage, err)
-		}
-	}
-	statev2.InitConfig(&md.Config)
-	return md, nil
-}
-
-func (w *binWriter) putState(st statev2.State) error {
-	if err := w.putMetadata(st.Metadata); err != nil {
-		return err
-	}
-	w.putRawMessages(st.Events)
-	w.putRawMessageMap(st.Steps)
-	return nil
-}
-
-func (r *binReader) getState() (statev2.State, error) {
-	md, err := r.getMetadata()
-	if err != nil {
-		return statev2.State{}, err
-	}
-	events, err := r.getRawMessages()
-	if err != nil {
-		return statev2.State{}, err
-	}
-	steps, err := r.getRawMessageMap()
-	if err != nil {
-		return statev2.State{}, err
-	}
-	return statev2.State{
-		Metadata: md,
-		Events:   events,
-		Steps:    steps,
-	}, nil
-}
-
-func (w *binWriter) putStringMap(m map[string]string) {
-	w.putUint32(uint32(len(m)))
-	for k, v := range m {
-		w.putString(k)
-		w.putString(v)
+func (w *binWriter) putKeyedBlobs(blobs []statestore.KeyedBlob) {
+	w.putUint32(uint32(len(blobs)))
+	for _, b := range blobs {
+		w.putString(b.ID)
+		w.putBytes(b.Data)
+		w.putString(b.Tag)
 	}
 }
 
-func (r *binReader) getStringMap() (map[string]string, error) {
+func (r *binReader) getKeyedBlobs() ([]statestore.KeyedBlob, error) {
 	n, err := r.getUint32()
 	if err != nil {
 		return nil, err
@@ -736,22 +605,249 @@ func (r *binReader) getStringMap() (map[string]string, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	if uint64(n) > uint64(r.remaining()/8+1) || n > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible string map len %d", ErrInvalidMessage, n)
+	if uint64(n) > uint64(r.remaining()/12+1) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible keyed blob count %d", ErrInvalidMessage, n)
 	}
-	out := make(map[string]string, n)
-	for range n {
-		k, err := r.getString()
+	out := make([]statestore.KeyedBlob, n)
+	for i := range n {
+		id, err := r.getString()
 		if err != nil {
 			return nil, err
 		}
-		v, err := r.getString()
+		data, err := r.getBytes()
 		if err != nil {
 			return nil, err
 		}
-		out[k] = v
+		tag, err := r.getString()
+		if err != nil {
+			return nil, err
+		}
+		out[i] = statestore.KeyedBlob{ID: id, Data: data, Tag: tag}
 	}
 	return out, nil
+}
+
+func (w *binWriter) putRecordMeta(rm statestore.RecordMeta) {
+	w.putULID(rm.ID)
+	w.putBytes(rm.Body)
+	w.putInt64(rm.MetaSize)
+	w.putInt64(rm.AuxVersion)
+	w.putUint8(rm.UserFlags)
+	w.putBool(rm.StartedAtSet)
+	if rm.StartedAtSet {
+		w.putInt64(rm.StartedAtMS)
+	}
+	w.putInt32(int32(rm.EventSize))
+	w.putInt32(int32(rm.StateSize))
+	w.putInt32(int32(rm.StepCount))
+}
+
+func (r *binReader) getRecordMeta() (statestore.RecordMeta, error) {
+	var rm statestore.RecordMeta
+	var err error
+	if rm.ID, err = r.getULID(); err != nil {
+		return rm, err
+	}
+	if rm.Body, err = r.getBytes(); err != nil {
+		return rm, err
+	}
+	if rm.MetaSize, err = r.getInt64(); err != nil {
+		return rm, err
+	}
+	if rm.AuxVersion, err = r.getInt64(); err != nil {
+		return rm, err
+	}
+	if rm.UserFlags, err = r.getUint8(); err != nil {
+		return rm, err
+	}
+	if rm.StartedAtSet, err = r.getBool(); err != nil {
+		return rm, err
+	}
+	if rm.StartedAtSet {
+		if rm.StartedAtMS, err = r.getInt64(); err != nil {
+			return rm, err
+		}
+	}
+	evSz, err := r.getInt32()
+	if err != nil {
+		return rm, err
+	}
+	stSz, err := r.getInt32()
+	if err != nil {
+		return rm, err
+	}
+	sc, err := r.getInt32()
+	if err != nil {
+		return rm, err
+	}
+	rm.EventSize = int(evSz)
+	rm.StateSize = int(stSz)
+	rm.StepCount = int(sc)
+	return rm, nil
+}
+
+func (w *binWriter) putMetaPatch(p statestore.MetaPatch) {
+	var flags uint8
+	if p.ReplaceBody {
+		flags |= 1 << 0
+	}
+	if p.AuxVersion != nil {
+		flags |= 1 << 1
+	}
+	if p.StartedAtMS != nil {
+		flags |= 1 << 2
+	}
+	w.putUint8(flags)
+	w.putUint8(p.UserFlagsMask)
+	w.putUint8(p.UserFlagsVal)
+	if p.ReplaceBody {
+		w.putBytes(p.Body)
+	}
+	if p.AuxVersion != nil {
+		w.putInt64(*p.AuxVersion)
+	}
+	if p.StartedAtMS != nil {
+		w.putInt64(*p.StartedAtMS)
+	}
+}
+
+func (r *binReader) getMetaPatch() (statestore.MetaPatch, error) {
+	var p statestore.MetaPatch
+	flags, err := r.getUint8()
+	if err != nil {
+		return p, err
+	}
+	if p.UserFlagsMask, err = r.getUint8(); err != nil {
+		return p, err
+	}
+	if p.UserFlagsVal, err = r.getUint8(); err != nil {
+		return p, err
+	}
+	if flags&(1<<0) != 0 {
+		p.ReplaceBody = true
+		if p.Body, err = r.getBytes(); err != nil {
+			return p, err
+		}
+	}
+	if flags&(1<<1) != 0 {
+		v, err := r.getInt64()
+		if err != nil {
+			return p, err
+		}
+		p.AuxVersion = &v
+	}
+	if flags&(1<<2) != 0 {
+		v, err := r.getInt64()
+		if err != nil {
+			return p, err
+		}
+		p.StartedAtMS = &v
+	}
+	return p, nil
+}
+
+func (w *binWriter) putRecordSections(mask statestore.SectionMask, sec statestore.RecordSections) {
+	w.putUint32(uint32(mask))
+	w.putUint64(sec.RunLSN)
+	hasTomb := sec.TombstoneID != (ulid.ULID{})
+	w.putBool(hasTomb)
+	if hasTomb {
+		w.putULID(sec.TombstoneID)
+	}
+	if mask&statestore.SectionMeta != 0 {
+		w.putRecordMeta(sec.Meta)
+	}
+	if mask&statestore.SectionEvents != 0 {
+		w.putByteSlices(sec.Events)
+	}
+	if mask&statestore.SectionItems != 0 {
+		w.putByteMap(sec.Items)
+	}
+	if mask&statestore.SectionItemInputs != 0 {
+		w.putByteMap(sec.ItemInputs)
+	}
+	if mask&statestore.SectionOrder != 0 {
+		w.putStringSlice(sec.Order)
+	}
+	if mask&statestore.SectionPending != 0 {
+		w.putStringSlice(sec.Pending)
+	}
+	if mask&statestore.SectionSubRecords != 0 {
+		w.putSubRecordSlice(sec.SubRecords)
+	}
+	if mask&statestore.SectionSubRecordsMeta != 0 {
+		w.putSubRecordMetaSlice(sec.SubRecordsMeta)
+	}
+	if mask&statestore.SectionMailboxWaits != 0 {
+		w.putMailboxWaitSet(sec.MailboxWaits)
+	}
+}
+
+func (r *binReader) getRecordSections() (statestore.RecordSections, error) {
+	var sec statestore.RecordSections
+	m, err := r.getUint32()
+	if err != nil {
+		return sec, err
+	}
+	mask := statestore.SectionMask(m)
+	if sec.RunLSN, err = r.getUint64(); err != nil {
+		return sec, err
+	}
+	hasTomb, err := r.getBool()
+	if err != nil {
+		return sec, err
+	}
+	if hasTomb {
+		if sec.TombstoneID, err = r.getULID(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionMeta != 0 {
+		if sec.Meta, err = r.getRecordMeta(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionEvents != 0 {
+		if sec.Events, err = r.getByteSlices(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionItems != 0 {
+		if sec.Items, err = r.getByteMap(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionItemInputs != 0 {
+		if sec.ItemInputs, err = r.getByteMap(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionOrder != 0 {
+		if sec.Order, err = r.getStringSlice(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionPending != 0 {
+		if sec.Pending, err = r.getStringSlice(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionSubRecords != 0 {
+		if sec.SubRecords, err = r.getSubRecordSlice(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionSubRecordsMeta != 0 {
+		if sec.SubRecordsMeta, err = r.getSubRecordMetaSlice(); err != nil {
+			return sec, err
+		}
+	}
+	if mask&statestore.SectionMailboxWaits != 0 {
+		if sec.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
+			return sec, err
+		}
+	}
+	return sec, nil
 }
 
 func (w *binWriter) putSubRecord(sr statestore.SubRecord) {
@@ -812,15 +908,9 @@ func (r *binReader) getSubRecordSlice() ([]statestore.SubRecord, error) {
 	return out, nil
 }
 
-func (w *binWriter) putSubRecordMetaMap(m map[string]statestore.SubRecordMeta) {
-	if m == nil {
-		w.putBool(false)
-		return
-	}
-	w.putBool(true)
-	w.putUint32(uint32(len(m)))
-	for k, v := range m {
-		w.putString(k)
+func (w *binWriter) putSubRecordMetaSlice(recs []statestore.SubRecordMeta) {
+	w.putUint32(uint32(len(recs)))
+	for _, v := range recs {
 		w.putString(v.Key)
 		w.putString(v.Label)
 		w.putUint8(v.Status)
@@ -829,27 +919,19 @@ func (w *binWriter) putSubRecordMetaMap(m map[string]statestore.SubRecordMeta) {
 	}
 }
 
-func (r *binReader) getSubRecordMetaMap() (map[string]statestore.SubRecordMeta, error) {
-	present, err := r.getBool()
-	if err != nil {
-		return nil, err
-	}
-	if !present {
-		return nil, nil
-	}
+func (r *binReader) getSubRecordMetaSlice() ([]statestore.SubRecordMeta, error) {
 	n, err := r.getUint32()
 	if err != nil {
 		return nil, err
 	}
-	if uint64(n) > uint64(r.remaining()/16+1) || n > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible sub-record meta map len %d", ErrInvalidMessage, n)
+	if n == 0 {
+		return nil, nil
 	}
-	out := make(map[string]statestore.SubRecordMeta, n)
-	for range n {
-		k, err := r.getString()
-		if err != nil {
-			return nil, err
-		}
+	if uint64(n) > uint64(r.remaining()/14+1) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible sub-record meta slice len %d", ErrInvalidMessage, n)
+	}
+	out := make([]statestore.SubRecordMeta, n)
+	for i := range n {
 		var sm statestore.SubRecordMeta
 		if sm.Key, err = r.getString(); err != nil {
 			return nil, err
@@ -866,50 +948,7 @@ func (r *binReader) getSubRecordMetaMap() (map[string]statestore.SubRecordMeta, 
 		if sm.Meta, err = r.getBytes(); err != nil {
 			return nil, err
 		}
-		out[k] = sm
-	}
-	return out, nil
-}
-
-func (w *binWriter) putSubRecordMap(m map[string]statestore.SubRecord) {
-	if m == nil {
-		w.putBool(false)
-		return
-	}
-	w.putBool(true)
-	w.putUint32(uint32(len(m)))
-	for k, v := range m {
-		w.putString(k)
-		w.putSubRecord(v)
-	}
-}
-
-func (r *binReader) getSubRecordMap() (map[string]statestore.SubRecord, error) {
-	present, err := r.getBool()
-	if err != nil {
-		return nil, err
-	}
-	if !present {
-		return nil, nil
-	}
-	n, err := r.getUint32()
-	if err != nil {
-		return nil, err
-	}
-	if uint64(n) > uint64(r.remaining()/20+1) || n > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible sub-record map len %d", ErrInvalidMessage, n)
-	}
-	out := make(map[string]statestore.SubRecord, n)
-	for range n {
-		k, err := r.getString()
-		if err != nil {
-			return nil, err
-		}
-		sr, err := r.getSubRecord()
-		if err != nil {
-			return nil, err
-		}
-		out[k] = sr
+		out[i] = sm
 	}
 	return out, nil
 }
@@ -1181,67 +1220,52 @@ func (r *binReader) getRecordKeys() (statestore.RecordKeys, error) {
 	return keys, nil
 }
 
-// CreateRunReq carries a run-creation request to the owning run shard.
+// CreateRunReq carries a record creation or atomic replacement request to the
+// owning record shard.
 type CreateRunReq struct {
-	Header      ClientHeader
-	IfNotExists bool
-	State       statev2.CreateState
-	Keys        statestore.RecordKeys
-	ItemTags    map[string]string
+	Header ClientHeader
+	Req    statestore.CreateRecordReq
 }
 
-// CreateRunResp carries the resulting State and structured error for CreateRun.
-// State may be populated even when Err is ErrIdentifierExists or ErrIdentifierTombstone.
+// CreateRunResp carries the resulting RecordSections and structured error for
+// CreateRecord. Sections may be populated even when Err is ErrAlreadyExists or
+// ErrTombstoned.
 type CreateRunResp struct {
-	Err      WireError
-	HasState bool
-	State    statev2.State
+	Err         WireError
+	HasSections bool
+	Mask        statestore.SectionMask
+	Sections    statestore.RecordSections
 }
 
 // EncodeCreateRunReq encodes CreateRunReq to compact binary form.
 func EncodeCreateRunReq(req CreateRunReq) ([]byte, error) {
-	return appendCreateRunReq(nil, req)
+	return appendCreateRunReq(nil, req), nil
 }
 
-func appendCreateRunReq(dst []byte, req CreateRunReq) ([]byte, error) {
-	evts := req.State.Events
-	if len(evts) == 0 && req.State.SerializedEvents.Len() > 0 {
-		evts = req.State.SerializedEvents.RawMessages()
-	}
-	hint := 1024
-	for _, ev := range evts {
+func appendCreateRunReq(dst []byte, req CreateRunReq) []byte {
+	cr := req.Req
+	hint := 256 + len(cr.Meta.Body)
+	for _, ev := range cr.Events {
 		hint += 4 + len(ev)
+	}
+	for _, it := range cr.Items {
+		hint += 12 + len(it.ID) + len(it.Data) + len(it.Tag)
 	}
 	w := newBinWriterInto(dst, hint)
 	w.putClientHeader(req.Header)
-	w.putBool(req.IfNotExists)
-	if err := w.putMetadata(req.State.Metadata); err != nil {
-		return nil, err
-	}
-	w.putRawMessages(evts)
-
-	w.putUint32(uint32(len(req.State.Steps)))
-	for _, st := range req.State.Steps {
-		w.putString(st.ID)
-		raw, err := json.Marshal(st.Data)
-		if err != nil {
-			return nil, fmt.Errorf("cluster: marshal create step %q: %w", st.ID, err)
-		}
-		w.putBytes(raw)
-	}
-
-	w.putUint32(uint32(len(req.State.StepInputs)))
-	for _, st := range req.State.StepInputs {
-		w.putString(st.ID)
-		raw, err := json.Marshal(st.Data)
-		if err != nil {
-			return nil, fmt.Errorf("cluster: marshal create step input %q: %w", st.ID, err)
-		}
-		w.putBytes(raw)
-	}
-	w.putRecordKeys(req.Keys)
-	w.putStringMap(req.ItemTags)
-	return w.buf, nil
+	w.putULID(cr.ID)
+	w.putBool(cr.ReplaceIfExists)
+	w.putRecordMeta(cr.Meta)
+	w.putByteSlices(cr.Events)
+	w.putInt32(int32(cr.EventSize))
+	w.putKeyedBlobs(cr.Items)
+	w.putKeyedBlobs(cr.ItemInputs)
+	w.putStringSlice(cr.Order)
+	w.putStringSlice(cr.Pending)
+	w.putSubRecordSlice(cr.SubRecords)
+	w.putMailboxWaitSet(cr.MailboxWaits)
+	w.putRecordKeys(cr.Keys)
+	return w.buf
 }
 
 // DecodeCreateRunReq decodes CreateRunReq from binary bytes.
@@ -1252,69 +1276,44 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.IfNotExists, err = r.getBool(); err != nil {
+	if req.Req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.State.Metadata, err = r.getMetadata(); err != nil {
+	if req.Req.ReplaceIfExists, err = r.getBool(); err != nil {
 		return req, err
 	}
-	if req.State.Events, err = r.getRawMessages(); err != nil {
+	if req.Req.Meta, err = r.getRecordMeta(); err != nil {
 		return req, err
 	}
-
-	numSteps, err := r.getUint32()
+	if req.Req.Events, err = r.getByteSlices(); err != nil {
+		return req, err
+	}
+	evSz, err := r.getInt32()
 	if err != nil {
 		return req, err
 	}
-	if uint64(numSteps) > uint64(r.remaining()/8+1) || numSteps > math.MaxInt32 {
-		return req, fmt.Errorf("%w: implausible create step count %d", ErrInvalidMessage, numSteps)
-	}
-	if numSteps > 0 {
-		req.State.Steps = make([]state.MemoizedStep, numSteps)
-		for i := range numSteps {
-			id, err := r.getString()
-			if err != nil {
-				return req, err
-			}
-			raw, err := r.getBytes()
-			if err != nil {
-				return req, err
-			}
-			req.State.Steps[i] = state.MemoizedStep{ID: id, Data: json.RawMessage(raw)}
-		}
-	}
-
-	numInputs, err := r.getUint32()
-	if err != nil {
+	req.Req.EventSize = int(evSz)
+	if req.Req.Items, err = r.getKeyedBlobs(); err != nil {
 		return req, err
 	}
-	if uint64(numInputs) > uint64(r.remaining()/8+1) || numInputs > math.MaxInt32 {
-		return req, fmt.Errorf("%w: implausible create step input count %d", ErrInvalidMessage, numInputs)
-	}
-	if numInputs > 0 {
-		req.State.StepInputs = make([]state.MemoizedStep, numInputs)
-		for i := range numInputs {
-			id, err := r.getString()
-			if err != nil {
-				return req, err
-			}
-			raw, err := r.getBytes()
-			if err != nil {
-				return req, err
-			}
-			req.State.StepInputs[i] = state.MemoizedStep{ID: id, Data: json.RawMessage(raw)}
-		}
-	}
-
-	if req.Keys, err = r.getRecordKeys(); err != nil {
+	if req.Req.ItemInputs, err = r.getKeyedBlobs(); err != nil {
 		return req, err
 	}
-	if r.remaining() > 0 {
-		if req.ItemTags, err = r.getStringMap(); err != nil {
-			return req, err
-		}
+	if req.Req.Order, err = r.getStringSlice(); err != nil {
+		return req, err
 	}
-
+	if req.Req.Pending, err = r.getStringSlice(); err != nil {
+		return req, err
+	}
+	if req.Req.SubRecords, err = r.getSubRecordSlice(); err != nil {
+		return req, err
+	}
+	if req.Req.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
+		return req, err
+	}
+	if req.Req.Keys, err = r.getRecordKeys(); err != nil {
+		return req, err
+	}
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
@@ -1324,22 +1323,20 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 // EncodeCreateRunResp encodes CreateRunResp.
 func EncodeCreateRunResp(resp CreateRunResp) ([]byte, error) {
 	hint := 64
-	if resp.HasState {
-		hint = 1024
-		for _, ev := range resp.State.Events {
+	if resp.HasSections {
+		hint = 128 + len(resp.Sections.Meta.Body)
+		for _, ev := range resp.Sections.Events {
 			hint += 4 + len(ev)
 		}
-		for k, v := range resp.State.Steps {
+		for k, v := range resp.Sections.Items {
 			hint += 8 + len(k) + len(v)
 		}
 	}
 	w := newBinWriter(hint)
 	w.putWireError(resp.Err)
-	w.putBool(resp.HasState)
-	if resp.HasState {
-		if err := w.putState(resp.State); err != nil {
-			return nil, err
-		}
+	w.putBool(resp.HasSections)
+	if resp.HasSections {
+		w.putRecordSections(resp.Mask, resp.Sections)
 	}
 	return w.buf, nil
 }
@@ -1352,11 +1349,11 @@ func DecodeCreateRunResp(b []byte) (CreateRunResp, error) {
 	if resp.Err, err = r.getWireError(); err != nil {
 		return resp, err
 	}
-	if resp.HasState, err = r.getBool(); err != nil {
+	if resp.HasSections, err = r.getBool(); err != nil {
 		return resp, err
 	}
-	if resp.HasState {
-		if resp.State, err = r.getState(); err != nil {
+	if resp.HasSections {
+		if resp.Sections, err = r.getRecordSections(); err != nil {
 			return resp, err
 		}
 	}
@@ -1366,10 +1363,10 @@ func DecodeCreateRunResp(b []byte) (CreateRunResp, error) {
 	return resp, nil
 }
 
-// RunIDReq is shared by single-run operations taking only a statev2.ID.
+// RunIDReq is shared by single-record operations taking only a ulid.ULID.
 type RunIDReq struct {
 	Header ClientHeader
-	ID     statev2.ID
+	ID     ulid.ULID
 }
 
 // EncodeRunIDReq encodes RunIDReq.
@@ -1378,9 +1375,9 @@ func EncodeRunIDReq(req RunIDReq) []byte {
 }
 
 func appendRunIDReq(dst []byte, req RunIDReq) []byte {
-	w := newBinWriterInto(dst, 100)
+	w := newBinWriterInto(dst, 40)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
+	w.putULID(req.ID)
 	return w.buf
 }
 
@@ -1392,7 +1389,7 @@ func DecodeRunIDReq(b []byte) (RunIDReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -1426,7 +1423,7 @@ func DecodeErrorResp(b []byte) error {
 	return DecodeWireError(we)
 }
 
-// BoolResp carries a boolean result and structured error (e.g., Exists, SaveStep).
+// BoolResp carries a boolean result and structured error (e.g., RecordExists, AppendItem).
 type BoolResp struct {
 	Err   WireError
 	Value bool
@@ -1457,99 +1454,19 @@ func DecodeBoolResp(b []byte) (bool, error) {
 	return val, DecodeWireError(we)
 }
 
-// LoadMetadataReq carries a LoadMetadata RPC with optional flags.
-type LoadMetadataReq struct {
-	Header                  ClientHeader
-	ID                      statev2.ID
-	OmitStackAndStepMetrics bool
-}
-
-// EncodeLoadMetadataReq encodes LoadMetadataReq.
-func EncodeLoadMetadataReq(req LoadMetadataReq) []byte {
-	return appendLoadMetadataReq(nil, req)
-}
-
-func appendLoadMetadataReq(dst []byte, req LoadMetadataReq) []byte {
-	w := newBinWriterInto(dst, 104)
-	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putBool(req.OmitStackAndStepMetrics)
-	return w.buf
-}
-
-// DecodeLoadMetadataReq decodes LoadMetadataReq.
-func DecodeLoadMetadataReq(b []byte) (LoadMetadataReq, error) {
-	r := newBinReader(b)
-	var req LoadMetadataReq
-	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
-		return req, err
-	}
-	if req.ID, err = r.getStateID(); err != nil {
-		return req, err
-	}
-	if req.OmitStackAndStepMetrics, err = r.getBool(); err != nil {
-		return req, err
-	}
-	if err := r.checkDone(); err != nil {
-		return req, err
-	}
-	return req, nil
-}
-
-// EncodeMetadataResp encodes a LoadMetadata response.
-func EncodeMetadataResp(md statev2.Metadata, err error) ([]byte, error) {
-	we := EncodeWireError(err)
-	hint := 64
-	if we.Code == WireErrNone {
-		hint = 1024
-	}
-	w := newBinWriter(hint)
-	w.putWireError(we)
-	if we.Code == WireErrNone {
-		if err := w.putMetadata(md); err != nil {
-			return nil, err
-		}
-	}
-	return w.buf, nil
-}
-
-// DecodeMetadataResp decodes a LoadMetadata response.
-func DecodeMetadataResp(b []byte) (statev2.Metadata, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
-			return statev2.Metadata{}, err
-		}
-		return statev2.Metadata{}, DecodeWireError(we)
-	}
-	md, err := r.getMetadata()
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	if err := r.checkDone(); err != nil {
-		return statev2.Metadata{}, err
-	}
-	return md, nil
-}
-
-// EncodeRawMessagesResp encodes a slice of JSON raw messages (e.g., LoadEvents).
-func EncodeRawMessagesResp(msgs []json.RawMessage, err error) []byte {
+// EncodeByteMapResp encodes a map[string][]byte response.
+func EncodeByteMapResp(m map[string][]byte, err error) []byte {
 	w := newBinWriter(128)
 	we := EncodeWireError(err)
 	w.putWireError(we)
 	if we.Code == WireErrNone {
-		w.putRawMessages(msgs)
+		w.putByteMap(m)
 	}
 	return w.buf
 }
 
-// DecodeRawMessagesResp decodes a slice of JSON raw messages.
-func DecodeRawMessagesResp(b []byte) ([]json.RawMessage, error) {
+// DecodeByteMapResp decodes a map[string][]byte response.
+func DecodeByteMapResp(b []byte) (map[string][]byte, error) {
 	r := newBinReader(b)
 	we, err := r.getWireError()
 	if err != nil {
@@ -1561,41 +1478,7 @@ func DecodeRawMessagesResp(b []byte) ([]json.RawMessage, error) {
 		}
 		return nil, DecodeWireError(we)
 	}
-	msgs, err := r.getRawMessages()
-	if err != nil {
-		return nil, err
-	}
-	if err := r.checkDone(); err != nil {
-		return nil, err
-	}
-	return msgs, nil
-}
-
-// EncodeRawMessageMapResp encodes a map[string]json.RawMessage response.
-func EncodeRawMessageMapResp(m map[string]json.RawMessage, err error) []byte {
-	w := newBinWriter(128)
-	we := EncodeWireError(err)
-	w.putWireError(we)
-	if we.Code == WireErrNone {
-		w.putRawMessageMap(m)
-	}
-	return w.buf
-}
-
-// DecodeRawMessageMapResp decodes a map[string]json.RawMessage response.
-func DecodeRawMessageMapResp(b []byte) (map[string]json.RawMessage, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
-	if err != nil {
-		return nil, err
-	}
-	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
-			return nil, err
-		}
-		return nil, DecodeWireError(we)
-	}
-	m, err := r.getRawMessageMap()
+	m, err := r.getByteMap()
 	if err != nil {
 		return nil, err
 	}
@@ -1605,53 +1488,19 @@ func DecodeRawMessageMapResp(b []byte) (map[string]json.RawMessage, error) {
 	return m, nil
 }
 
-// EncodeStringSliceResp encodes a []string response (LoadStack, LoadPending).
-func EncodeStringSliceResp(ss []string, err error) []byte {
-	w := newBinWriter(64)
-	we := EncodeWireError(err)
-	w.putWireError(we)
-	if we.Code == WireErrNone {
-		w.putStringSlice(ss)
-	}
-	return w.buf
-}
-
-// DecodeStringSliceResp decodes a []string response.
-func DecodeStringSliceResp(b []byte) ([]string, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
-	if err != nil {
-		return nil, err
-	}
-	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
-			return nil, err
-		}
-		return nil, DecodeWireError(we)
-	}
-	ss, err := r.getStringSlice()
-	if err != nil {
-		return nil, err
-	}
-	if err := r.checkDone(); err != nil {
-		return nil, err
-	}
-	return ss, nil
-}
-
-// LoadStepsWithIDsReq requests a specific subset of step IDs.
+// LoadStepsWithIDsReq requests a specific subset of item IDs.
 type LoadStepsWithIDsReq struct {
 	Header  ClientHeader
-	ID      statev2.ID
-	StepIDs []string
+	ID      ulid.ULID
+	ItemIDs []string
 }
 
 // EncodeLoadStepsWithIDsReq encodes LoadStepsWithIDsReq.
 func EncodeLoadStepsWithIDsReq(req LoadStepsWithIDsReq) []byte {
-	w := newBinWriter(128)
+	w := newBinWriter(64)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putStringSlice(req.StepIDs)
+	w.putULID(req.ID)
+	w.putStringSlice(req.ItemIDs)
 	return w.buf
 }
 
@@ -1663,10 +1512,10 @@ func DecodeLoadStepsWithIDsReq(b []byte) (LoadStepsWithIDsReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.StepIDs, err = r.getStringSlice(); err != nil {
+	if req.ItemIDs, err = r.getStringSlice(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -1675,115 +1524,69 @@ func DecodeLoadStepsWithIDsReq(b []byte) (LoadStepsWithIDsReq, error) {
 	return req, nil
 }
 
-// EncodeLoadStateResp encodes a LoadState response.
-func EncodeLoadStateResp(st statev2.State, err error) ([]byte, error) {
-	we := EncodeWireError(err)
-	hint := 64
-	if we.Code == WireErrNone {
-		hint = 1024
-		for _, ev := range st.Events {
-			hint += 4 + len(ev)
-		}
-		for k, v := range st.Steps {
-			hint += 8 + len(k) + len(v)
-		}
-	}
-	w := newBinWriter(hint)
-	w.putWireError(we)
-	if we.Code == WireErrNone {
-		if err := w.putState(st); err != nil {
-			return nil, err
-		}
-	}
-	return w.buf, nil
-}
-
-// DecodeLoadStateResp decodes a LoadState response.
-func DecodeLoadStateResp(b []byte) (statev2.State, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
-	if err != nil {
-		return statev2.State{}, err
-	}
-	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
-			return statev2.State{}, err
-		}
-		return statev2.State{}, DecodeWireError(we)
-	}
-	st, err := r.getState()
-	if err != nil {
-		return statev2.State{}, err
-	}
-	if err := r.checkDone(); err != nil {
-		return statev2.State{}, err
-	}
-	return st, nil
-}
-
-// LoadExecutionStateReq requests a masked composite snapshot of run state.
-type LoadExecutionStateReq struct {
+// LoadSectionsReq requests a masked composite snapshot of record sections.
+type LoadSectionsReq struct {
 	Header ClientHeader
-	ID     statev2.ID
-	Mask   ExecutionStateMask
+	ID     ulid.ULID
+	Mask   statestore.SectionMask
 }
 
-// EncodeLoadExecutionStateReq encodes LoadExecutionStateReq.
-func EncodeLoadExecutionStateReq(req LoadExecutionStateReq) []byte {
-	return appendLoadExecutionStateReq(nil, req)
+// EncodeLoadSectionsReq encodes LoadSectionsReq.
+func EncodeLoadSectionsReq(req LoadSectionsReq) []byte {
+	return appendLoadSectionsReq(nil, req)
 }
 
-func appendLoadExecutionStateReq(dst []byte, req LoadExecutionStateReq) []byte {
-	w := newBinWriterInto(dst, 108)
+func appendLoadSectionsReq(dst []byte, req LoadSectionsReq) []byte {
+	w := newBinWriterInto(dst, 44)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
+	w.putULID(req.ID)
 	w.putUint32(uint32(req.Mask))
 	return w.buf
 }
 
-// DecodeLoadExecutionStateReq decodes LoadExecutionStateReq.
-func DecodeLoadExecutionStateReq(b []byte) (LoadExecutionStateReq, error) {
+// DecodeLoadSectionsReq decodes LoadSectionsReq.
+func DecodeLoadSectionsReq(b []byte) (LoadSectionsReq, error) {
 	r := newBinReader(b)
-	var req LoadExecutionStateReq
+	var req LoadSectionsReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
 	m, err := r.getUint32()
 	if err != nil {
 		return req, err
 	}
-	req.Mask = ExecutionStateMask(m)
+	req.Mask = statestore.SectionMask(m)
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
 	return req, nil
 }
 
-// EncodeLoadExecutionStateResp encodes a LoadExecutionState response.
-func EncodeLoadExecutionStateResp(mask ExecutionStateMask, es ExecutionState, err error) ([]byte, error) {
+// EncodeLoadSectionsResp encodes a LoadSections response using pure binary framing.
+func EncodeLoadSectionsResp(mask statestore.SectionMask, sec statestore.RecordSections, err error) []byte {
 	we := EncodeWireError(err)
 	hint := 64
 	if we.Code == WireErrNone {
 		hint = 128
-		if mask&MaskMetadata != 0 {
-			hint += 1024
+		if mask&statestore.SectionMeta != 0 {
+			hint += 64 + len(sec.Meta.Body)
 		}
-		if mask&MaskEvents != 0 {
-			for _, ev := range es.Events {
+		if mask&statestore.SectionEvents != 0 {
+			for _, ev := range sec.Events {
 				hint += 4 + len(ev)
 			}
 		}
-		if mask&MaskSteps != 0 {
-			for k, v := range es.Steps {
+		if mask&statestore.SectionItems != 0 {
+			for k, v := range sec.Items {
 				hint += 8 + len(k) + len(v)
 			}
 		}
-		if mask&MaskStepInputs != 0 {
-			for k, v := range es.StepInputs {
+		if mask&statestore.SectionItemInputs != 0 {
+			for k, v := range sec.ItemInputs {
 				hint += 8 + len(k) + len(v)
 			}
 		}
@@ -1791,131 +1594,55 @@ func EncodeLoadExecutionStateResp(mask ExecutionStateMask, es ExecutionState, er
 	w := newBinWriter(hint)
 	w.putWireError(we)
 	if we.Code != WireErrNone {
-		return w.buf, nil
+		return w.buf
 	}
-	w.putUint32(uint32(mask))
-	w.putUint64(es.RunLSN)
-	if mask&MaskMetadata != 0 {
-		if err := w.putMetadata(es.Metadata); err != nil {
-			return nil, err
-		}
-	}
-	if mask&MaskEvents != 0 {
-		w.putRawMessages(es.Events)
-	}
-	if mask&MaskSteps != 0 {
-		w.putRawMessageMap(es.Steps)
-	}
-	if mask&MaskStepInputs != 0 {
-		w.putRawMessageMap(es.StepInputs)
-	}
-	if mask&MaskStack != 0 {
-		w.putStringSlice(es.Stack)
-	}
-	if mask&MaskPending != 0 {
-		w.putStringSlice(es.Pending)
-	}
-	if mask&MaskSubRecordsMeta != 0 {
-		w.putSubRecordMetaMap(es.SubRecordsMeta)
-	}
-	if mask&MaskMailboxWaits != 0 {
-		w.putMailboxWaitSet(es.MailboxWaits)
-	}
-	return w.buf, nil
+	w.putRecordSections(mask, sec)
+	return w.buf
 }
 
-// DecodeLoadExecutionStateResp decodes a LoadExecutionState response.
-func DecodeLoadExecutionStateResp(b []byte) (ExecutionState, error) {
+// DecodeLoadSectionsResp decodes a LoadSections response.
+func DecodeLoadSectionsResp(b []byte) (statestore.RecordSections, error) {
 	r := newBinReader(b)
 	we, err := r.getWireError()
 	if err != nil {
-		return ExecutionState{}, err
+		return statestore.RecordSections{}, err
 	}
 	if we.Code != WireErrNone {
 		if err := r.checkDone(); err != nil {
-			return ExecutionState{}, err
+			return statestore.RecordSections{}, err
 		}
-		return ExecutionState{}, DecodeWireError(we)
+		return statestore.RecordSections{}, DecodeWireError(we)
 	}
-	m, err := r.getUint32()
+	sec, err := r.getRecordSections()
 	if err != nil {
-		return ExecutionState{}, err
-	}
-	mask := ExecutionStateMask(m)
-	var es ExecutionState
-	if es.RunLSN, err = r.getUint64(); err != nil {
-		return es, err
-	}
-	if mask&MaskMetadata != 0 {
-		if es.Metadata, err = r.getMetadata(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskEvents != 0 {
-		if es.Events, err = r.getRawMessages(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskSteps != 0 {
-		if es.Steps, err = r.getRawMessageMap(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskStepInputs != 0 {
-		if es.StepInputs, err = r.getRawMessageMap(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskStack != 0 {
-		if es.Stack, err = r.getStringSlice(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskPending != 0 {
-		if es.Pending, err = r.getStringSlice(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskSubRecordsMeta != 0 {
-		if es.SubRecordsMeta, err = r.getSubRecordMetaMap(); err != nil {
-			return es, err
-		}
-	}
-	if mask&MaskMailboxWaits != 0 {
-		if es.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
-			return es, err
-		}
+		return statestore.RecordSections{}, err
 	}
 	if err := r.checkDone(); err != nil {
-		return es, err
+		return statestore.RecordSections{}, err
 	}
-	return es, nil
+	return sec, nil
 }
 
-// SaveStepReq carries a step output write to the run shard primary.
+// SaveStepReq carries an item append request to the record shard primary.
 type SaveStepReq struct {
-	Header            ClientHeader
-	ID                statev2.ID
-	StepID            string
-	Data              []byte
-	MetadataSizeDelta int64
-	ItemTag           string
+	Header ClientHeader
+	Req    statestore.AppendItemReq
 }
 
 // EncodeSaveStepReq encodes SaveStepReq using pure binary framing so large
-// (>256 KiB) step payloads incur zero base64 or JSON re-encoding overhead.
+// (>256 KiB) item payloads incur zero base64 or JSON re-encoding overhead.
 func EncodeSaveStepReq(req SaveStepReq) []byte {
 	return appendSaveStepReq(nil, req)
 }
 
 func appendSaveStepReq(dst []byte, req SaveStepReq) []byte {
-	w := newBinWriterInto(dst, 124+len(req.StepID)+len(req.Data)+len(req.ItemTag))
+	w := newBinWriterInto(dst, 64+len(req.Req.ItemID)+len(req.Req.Data)+len(req.Req.Tag))
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putString(req.StepID)
-	w.putBytes(req.Data)
-	w.putInt64(req.MetadataSizeDelta)
-	w.putString(req.ItemTag)
+	w.putULID(req.Req.ID)
+	w.putString(req.Req.ItemID)
+	w.putBytes(req.Req.Data)
+	w.putInt64(req.Req.MetaSizeDelta)
+	w.putString(req.Req.Tag)
 	return w.buf
 }
 
@@ -1927,24 +1654,20 @@ func DecodeSaveStepReq(b []byte) (SaveStepReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.Req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.StepID, err = r.getString(); err != nil {
+	if req.Req.ItemID, err = r.getString(); err != nil {
 		return req, err
 	}
-	if req.Data, err = r.getBytes(); err != nil {
+	if req.Req.Data, err = r.getBytes(); err != nil {
 		return req, err
 	}
-	if r.remaining() > 0 {
-		if req.MetadataSizeDelta, err = r.getInt64(); err != nil {
-			return req, err
-		}
+	if req.Req.MetaSizeDelta, err = r.getInt64(); err != nil {
+		return req, err
 	}
-	if r.remaining() > 0 {
-		if req.ItemTag, err = r.getString(); err != nil {
-			return req, err
-		}
+	if req.Req.Tag, err = r.getString(); err != nil {
+		return req, err
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err
@@ -1952,18 +1675,18 @@ func DecodeSaveStepReq(b []byte) (SaveStepReq, error) {
 	return req, nil
 }
 
-// SavePendingReq carries pending step IDs to persist on the run shard.
+// SavePendingReq carries pending item IDs to persist on the record shard.
 type SavePendingReq struct {
 	Header  ClientHeader
-	ID      statev2.ID
+	ID      ulid.ULID
 	Pending []string
 }
 
 // EncodeSavePendingReq encodes SavePendingReq.
 func EncodeSavePendingReq(req SavePendingReq) []byte {
-	w := newBinWriter(128)
+	w := newBinWriter(64)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
+	w.putULID(req.ID)
 	w.putStringSlice(req.Pending)
 	return w.buf
 }
@@ -1976,7 +1699,7 @@ func DecodeSavePendingReq(b []byte) (SavePendingReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
 	if req.Pending, err = r.getStringSlice(); err != nil {
@@ -1988,25 +1711,19 @@ func DecodeSavePendingReq(b []byte) (SavePendingReq, error) {
 	return req, nil
 }
 
-// UpdateMetadataReq carries a MutableConfig update for a run.
+// UpdateMetadataReq carries a MetaPatch update for a record.
 type UpdateMetadataReq struct {
 	Header ClientHeader
-	ID     statev2.ID
-	Config statev2.MutableConfig
+	ID     ulid.ULID
+	Patch  statestore.MetaPatch
 }
 
 // EncodeUpdateMetadataReq encodes UpdateMetadataReq.
 func EncodeUpdateMetadataReq(req UpdateMetadataReq) []byte {
-	w := newBinWriter(128)
+	w := newBinWriter(64 + len(req.Patch.Body))
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putBool(!req.Config.StartedAt.IsZero())
-	if !req.Config.StartedAt.IsZero() {
-		w.putInt64(req.Config.StartedAt.UTC().UnixNano())
-	}
-	w.putInt64(int64(req.Config.RequestVersion))
-	w.putBool(req.Config.ForceStepPlan)
-	w.putBool(req.Config.HasAI)
+	w.putULID(req.ID)
+	w.putMetaPatch(req.Patch)
 	return w.buf
 }
 
@@ -2018,29 +1735,10 @@ func DecodeUpdateMetadataReq(b []byte) (UpdateMetadataReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	hasStart, err := r.getBool()
-	if err != nil {
-		return req, err
-	}
-	if hasStart {
-		ns, err := r.getInt64()
-		if err != nil {
-			return req, err
-		}
-		req.Config.StartedAt = time.Unix(0, ns).UTC()
-	}
-	rv, err := r.getInt64()
-	if err != nil {
-		return req, err
-	}
-	req.Config.RequestVersion = int(rv)
-	if req.Config.ForceStepPlan, err = r.getBool(); err != nil {
-		return req, err
-	}
-	if req.Config.HasAI, err = r.getBool(); err != nil {
+	if req.Patch, err = r.getMetaPatch(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -2049,19 +1747,19 @@ func DecodeUpdateMetadataReq(b []byte) (UpdateMetadataReq, error) {
 	return req, nil
 }
 
-// IncrementMetadataSizeReq increments a run's cumulative metadata size counter.
+// IncrementMetadataSizeReq increments a record's cumulative metadata size counter.
 type IncrementMetadataSizeReq struct {
 	Header ClientHeader
-	ID     statev2.ID
-	Delta  int
+	ID     ulid.ULID
+	Delta  int64
 }
 
 // EncodeIncrementMetadataSizeReq encodes IncrementMetadataSizeReq.
 func EncodeIncrementMetadataSizeReq(req IncrementMetadataSizeReq) []byte {
-	w := newBinWriter(112)
+	w := newBinWriter(48)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putInt64(int64(req.Delta))
+	w.putULID(req.ID)
+	w.putInt64(req.Delta)
 	return w.buf
 }
 
@@ -2073,32 +1771,30 @@ func DecodeIncrementMetadataSizeReq(b []byte) (IncrementMetadataSizeReq, error) 
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	d, err := r.getInt64()
-	if err != nil {
+	if req.Delta, err = r.getInt64(); err != nil {
 		return req, err
 	}
-	req.Delta = int(d)
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
 	return req, nil
 }
 
-// UpdateStackReq carries a step stack replacement for MsgUpdateStack.
+// UpdateStackReq carries an order replacement for MsgUpdateStack.
 type UpdateStackReq struct {
 	Header ClientHeader
-	ID     statev2.ID
+	ID     ulid.ULID
 	Stack  []string
 }
 
 // EncodeUpdateStackReq encodes UpdateStackReq.
 func EncodeUpdateStackReq(req UpdateStackReq) []byte {
-	w := newBinWriter(128)
+	w := newBinWriter(64)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
+	w.putULID(req.ID)
 	w.putStringSlice(req.Stack)
 	return w.buf
 }
@@ -2111,7 +1807,7 @@ func DecodeUpdateStackReq(b []byte) (UpdateStackReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
 	if req.Stack, err = r.getStringSlice(); err != nil {
@@ -2123,11 +1819,10 @@ func DecodeUpdateStackReq(b []byte) (UpdateStackReq, error) {
 	return req, nil
 }
 
-// DeleteRunReq deletes a run from the owning run shard with optional DeleteOpts.
+// DeleteRunReq deletes a record from the owning record shard.
 type DeleteRunReq struct {
-	Header      ClientHeader
-	ID          statev2.ID
-	IsMigration bool
+	Header ClientHeader
+	Req    statestore.DeleteRecordReq
 }
 
 // EncodeDeleteRunReq encodes DeleteRunReq.
@@ -2136,10 +1831,10 @@ func EncodeDeleteRunReq(req DeleteRunReq) []byte {
 }
 
 func appendDeleteRunReq(dst []byte, req DeleteRunReq) []byte {
-	w := newBinWriterInto(dst, 104)
+	w := newBinWriterInto(dst, 44)
 	w.putClientHeader(req.Header)
-	w.putStateID(req.ID)
-	w.putBool(req.IsMigration)
+	w.putULID(req.Req.ID)
+	w.putBool(req.Req.SkipOutbox)
 	return w.buf
 }
 
@@ -2151,83 +1846,10 @@ func DecodeDeleteRunReq(b []byte) (DeleteRunReq, error) {
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.Req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.IsMigration, err = r.getBool(); err != nil {
-		return req, err
-	}
-	if err := r.checkDone(); err != nil {
-		return req, err
-	}
-	return req, nil
-}
-
-// MigrateRunReq transfers a complete MigrateState snapshot onto a run shard.
-type MigrateRunReq struct {
-	Header       ClientHeader
-	State        statev2.MigrateState
-	Keys         statestore.RecordKeys
-	SubRecords   []statestore.SubRecord
-	MailboxWaits statestore.MailboxWaitSet
-	ItemTags     map[string]string
-}
-
-// EncodeMigrateRunReq encodes MigrateRunReq.
-func EncodeMigrateRunReq(req MigrateRunReq) ([]byte, error) {
-	w := newBinWriter(256)
-	w.putClientHeader(req.Header)
-	if err := w.putMetadata(req.State.Metadata); err != nil {
-		return nil, err
-	}
-	w.putRawMessages(req.State.Events)
-	w.putRawMessageMap(req.State.Steps)
-	w.putRawMessageMap(req.State.StepInputs)
-	w.putStringSlice(req.State.Stack)
-	w.putStringSlice(req.State.PendingSteps)
-	w.putSubRecordSlice(req.SubRecords)
-	w.putMailboxWaitSet(req.MailboxWaits)
-	w.putStringMap(req.ItemTags)
-	w.putRecordKeys(req.Keys)
-	return w.buf, nil
-}
-
-// DecodeMigrateRunReq decodes MigrateRunReq.
-func DecodeMigrateRunReq(b []byte) (MigrateRunReq, error) {
-	r := newBinReader(b)
-	var req MigrateRunReq
-	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
-		return req, err
-	}
-	if req.State.Metadata, err = r.getMetadata(); err != nil {
-		return req, err
-	}
-	if req.State.Events, err = r.getRawMessages(); err != nil {
-		return req, err
-	}
-	if req.State.Steps, err = r.getRawMessageMap(); err != nil {
-		return req, err
-	}
-	if req.State.StepInputs, err = r.getRawMessageMap(); err != nil {
-		return req, err
-	}
-	if req.State.Stack, err = r.getStringSlice(); err != nil {
-		return req, err
-	}
-	if req.State.PendingSteps, err = r.getStringSlice(); err != nil {
-		return req, err
-	}
-	if req.SubRecords, err = r.getSubRecordSlice(); err != nil {
-		return req, err
-	}
-	if req.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
-		return req, err
-	}
-	if req.ItemTags, err = r.getStringMap(); err != nil {
-		return req, err
-	}
-	if req.Keys, err = r.getRecordKeys(); err != nil {
+	if req.Req.SkipOutbox, err = r.getBool(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -2242,35 +1864,31 @@ type SubRecordSubOp uint8
 const (
 	SubRecordOpPut       SubRecordSubOp = 1
 	SubRecordOpSetStatus SubRecordSubOp = 2
-	SubRecordOpLoad      SubRecordSubOp = 4
-	SubRecordOpLoadMeta  SubRecordSubOp = 5
 )
 
-// SubRecordOpReq carries any sub-record operation.
+// SubRecordOpReq carries a sub-record mutation.
 type SubRecordOpReq struct {
 	Header      ClientHeader
 	SubOp       SubRecordSubOp
-	ID          statev2.ID
+	ID          ulid.ULID
 	Put         statestore.PutSubRecordReq
 	Key         string
 	Status      uint8
 	DropPayload bool
 }
 
-// SubRecordOpResp carries the response for any SubRecordSubOp.
+// SubRecordOpResp carries the response for a SubRecordSubOp.
 type SubRecordOpResp struct {
-	Err            WireError
-	SubOp          SubRecordSubOp
-	SubRecords     map[string]statestore.SubRecord
-	SubRecordsMeta map[string]statestore.SubRecordMeta
+	Err   WireError
+	SubOp SubRecordSubOp
 }
 
 // EncodeSubRecordOpReq encodes SubRecordOpReq.
 func EncodeSubRecordOpReq(req SubRecordOpReq) []byte {
-	w := newBinWriter(128)
+	w := newBinWriter(64)
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
-	w.putStateID(req.ID)
+	w.putULID(req.ID)
 	switch req.SubOp {
 	case SubRecordOpPut:
 		w.putSubRecord(req.Put.Record)
@@ -2299,7 +1917,7 @@ func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 		return req, err
 	}
 	req.SubOp = SubRecordSubOp(op)
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
 	switch req.SubOp {
@@ -2331,7 +1949,6 @@ func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 		if req.DropPayload, err = r.getBool(); err != nil {
 			return req, err
 		}
-	case SubRecordOpLoad, SubRecordOpLoadMeta:
 	default:
 		return req, fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, op)
 	}
@@ -2343,17 +1960,9 @@ func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 
 // EncodeSubRecordOpResp encodes SubRecordOpResp.
 func EncodeSubRecordOpResp(resp SubRecordOpResp) []byte {
-	w := newBinWriter(128)
+	w := newBinWriter(40)
 	w.putWireError(resp.Err)
 	w.putUint8(uint8(resp.SubOp))
-	if resp.Err.Code == WireErrNone {
-		switch resp.SubOp {
-		case SubRecordOpLoad:
-			w.putSubRecordMap(resp.SubRecords)
-		case SubRecordOpLoadMeta:
-			w.putSubRecordMetaMap(resp.SubRecordsMeta)
-		}
-	}
 	return w.buf
 }
 
@@ -2370,18 +1979,6 @@ func DecodeSubRecordOpResp(b []byte) (SubRecordOpResp, error) {
 		return resp, err
 	}
 	resp.SubOp = SubRecordSubOp(op)
-	if resp.Err.Code == WireErrNone {
-		switch resp.SubOp {
-		case SubRecordOpLoad:
-			if resp.SubRecords, err = r.getSubRecordMap(); err != nil {
-				return resp, err
-			}
-		case SubRecordOpLoadMeta:
-			if resp.SubRecordsMeta, err = r.getSubRecordMetaMap(); err != nil {
-				return resp, err
-			}
-		}
-	}
 	if err := r.checkDone(); err != nil {
 		return resp, err
 	}
@@ -2397,14 +1994,13 @@ const (
 	MailboxOpTimeoutWait MailboxSubOp = 3
 	MailboxOpClose       MailboxSubOp = 4
 	MailboxOpDeleteWait  MailboxSubOp = 5
-	MailboxOpLoadWaits   MailboxSubOp = 6
 )
 
-// MailboxOpReq carries any mailbox operation.
+// MailboxOpReq carries a mailbox mutation.
 type MailboxOpReq struct {
 	Header  ClientHeader
 	SubOp   MailboxSubOp
-	ID      statev2.ID
+	ID      ulid.ULID
 	Append  statestore.MailboxAppendReq
 	Wait    statestore.MailboxWait
 	Closing statestore.MailboxClose
@@ -2419,15 +2015,14 @@ type MailboxOpResp struct {
 	SubOp      MailboxSubOp
 	Wake       *statestore.MailboxWake
 	HasPending bool
-	WaitSet    statestore.MailboxWaitSet
 }
 
 // EncodeMailboxOpReq encodes MailboxOpReq using compact binary framing.
 func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
-	w := newBinWriter(128)
+	w := newBinWriter(64)
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
-	w.putStateID(req.ID)
+	w.putULID(req.ID)
 	switch req.SubOp {
 	case MailboxOpSaveItem:
 		w.putString(req.Append.ItemID)
@@ -2448,7 +2043,6 @@ func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
 	case MailboxOpDeleteWait:
 		w.putString(req.Mailbox)
 		w.putString(req.WaitID)
-	case MailboxOpLoadWaits:
 	default:
 		return nil, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
@@ -2468,7 +2062,7 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 		return req, err
 	}
 	req.SubOp = MailboxSubOp(op)
-	if req.ID, err = r.getStateID(); err != nil {
+	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
 	switch req.SubOp {
@@ -2523,7 +2117,6 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 		if req.WaitID, err = r.getString(); err != nil {
 			return req, err
 		}
-	case MailboxOpLoadWaits:
 	default:
 		return req, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, op)
 	}
@@ -2535,7 +2128,7 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 
 // EncodeMailboxOpResp encodes MailboxOpResp using compact binary framing.
 func EncodeMailboxOpResp(resp MailboxOpResp) ([]byte, error) {
-	w := newBinWriter(128)
+	w := newBinWriter(64)
 	w.putWireError(resp.Err)
 	w.putUint8(uint8(resp.SubOp))
 	if resp.Err.Code == WireErrNone {
@@ -2545,8 +2138,6 @@ func EncodeMailboxOpResp(resp MailboxOpResp) ([]byte, error) {
 		case MailboxOpClose:
 			w.putMailboxWake(resp.Wake)
 			w.putBool(resp.HasPending)
-		case MailboxOpLoadWaits:
-			w.putMailboxWaitSet(resp.WaitSet)
 		}
 	}
 	return w.buf, nil
@@ -2575,10 +2166,6 @@ func DecodeMailboxOpResp(b []byte) (MailboxOpResp, error) {
 				if resp.HasPending, err = r.getBool(); err != nil {
 					return resp, err
 				}
-			}
-		case MailboxOpLoadWaits:
-			if resp.WaitSet, err = r.getMailboxWaitSet(); err != nil {
-				return resp, err
 			}
 		}
 	}

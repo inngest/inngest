@@ -384,7 +384,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 	}
 	for i := 0; i < 12; i++ {
 		rid := makeFenceTestRunID(uint64(30 + i))
-		payload, err := encodeWALSaveStep(clk.NowMS(), rid, "s1", bytes.Repeat([]byte(`"z"`), 40), 0, "")
+		payload, err := encodeWALSaveStep(clk.NowMS(), rid.RunID, "s1", bytes.Repeat([]byte(`"z"`), 40), 0, "")
 		if err != nil {
 			t.Fatalf("encodeWALSaveStep: %v", err)
 		}

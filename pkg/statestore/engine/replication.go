@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -1193,7 +1191,7 @@ func (e *Engine) applyWALRecord(
 			}
 		}
 		for _, tb := range dec.Tombs {
-			if err := e.restoreDeleteTombstoneWithSpill(tb.Key, dec.ID.RunID, tb.ExpiresAtMS, lsn, dec.NowMS); err != nil {
+			if err := e.restoreDeleteTombstoneWithSpill(tb.Key, dec.ID, tb.ExpiresAtMS, lsn, dec.NowMS); err != nil {
 				return err
 			}
 		}
@@ -1312,7 +1310,7 @@ func (e *Engine) applyWALRecord(
 		if err != nil {
 			return err
 		}
-		runID := dec.State.Metadata.ID.RunID
+		runID := dec.Req.ID
 		expiresAtMS := dec.IdemExpiresAtMS
 		if expiresAtMS <= 0 {
 			expiresAtMS = dec.NowMS + e.keyTTL.Milliseconds()
@@ -1330,11 +1328,11 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		_, err = e.Create(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys, dec.ItemTags)
+		_, err = e.CreateRecord(withReplayCtx(baseCtx, &rc), dec.Req)
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
-		if err == nil && expiresAtMS > 0 && len(dec.Keys.LocalKeys) > 0 {
+		if err == nil && expiresAtMS > 0 && len(dec.Req.Keys.LocalKeys) > 0 {
 			if !holdLifecycle {
 				e.lifecycleMu.RLock(0)
 				defer e.lifecycleMu.RUnlock(0)
@@ -1342,7 +1340,7 @@ func (e *Engine) applyWALRecord(
 					return ErrEngineClosed
 				}
 			}
-			for _, lk := range dec.Keys.LocalKeys {
+			for _, lk := range dec.Req.Keys.LocalKeys {
 				if rErr := e.restoreIdemWithSpill(idemKey(lk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); rErr != nil {
 					return rErr
 				}
@@ -1356,13 +1354,19 @@ func (e *Engine) applyWALRecord(
 			return err
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		sctx := withReplayCtx(baseCtx, &rc)
-		_, err = e.SaveStep(sctx, dec.ID, dec.StepID, dec.Data, dec.MetadataSizeDelta, dec.ItemTag)
+		_, err = e.AppendItem(sctx, statestore.AppendItemReq{
+			ID:            dec.ID,
+			ItemID:        dec.StepID,
+			Data:          dec.Data,
+			Tag:           dec.ItemTag,
+			MetaSizeDelta: dec.MetadataSizeDelta,
+		})
 		if err != nil &&
 			!errors.Is(err, statestore.ErrNotFound) &&
 			!errors.Is(err, statestore.ErrIdempotentItem) &&
@@ -1377,12 +1381,12 @@ func (e *Engine) applyWALRecord(
 			return err
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.SavePending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
+		err = e.SetPending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
@@ -1394,12 +1398,12 @@ func (e *Engine) applyWALRecord(
 			return err
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.UpdateMetadata(withReplayCtx(baseCtx, &rc), dec.ID, dec.Config)
+		err = e.UpdateRecordMeta(withReplayCtx(baseCtx, &rc), dec.ID, dec.Patch)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
@@ -1411,12 +1415,12 @@ func (e *Engine) applyWALRecord(
 			return err
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.IncrementMetadataSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
+		err = e.IncrementMetaSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
@@ -1427,13 +1431,13 @@ func (e *Engine) applyWALRecord(
 		if err != nil {
 			return err
 		}
-		if !dec.IsMigration {
+		if !dec.SkipOutbox {
 			expMS := dec.IdemExpiresAtMS
 			if expMS == 0 && len(dec.Tombs) > 0 {
 				expMS = dec.Tombs[0].ExpiresAtMS
 			}
 			e.recordRecentDeletedTombstone(DeletedTombstoneInfo{
-				RunID:          dec.ID.RunID,
+				RunID:          dec.ID,
 				GlobalKey:      dec.GlobalKey,
 				PrevGlobalKeys: dec.PrevGlobalKeys,
 				ExpiresAtMS:    expMS,
@@ -1441,20 +1445,20 @@ func (e *Engine) applyWALRecord(
 			})
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return restoreDeleteTombstones(dec, rec.LSN)
 			}
 		}
 		if deletedInWAL != nil {
-			deletedInWAL[dec.ID.RunID] = struct{}{}
+			deletedInWAL[dec.ID] = struct{}{}
 		}
 		var alreadyAbsentOrTomb bool
 		if !holdLifecycle {
-			e.lifecycleMu.RLock(uint32(e.index.SprigFor(dec.ID.RunID)))
+			e.lifecycleMu.RLock(uint32(e.index.SprigFor(dec.ID)))
 		}
 		if !e.closed.Load() {
-			if sp, bi, ok := e.index.tryLockSprig(dec.ID.RunID); ok {
-				slot, ent, found := sp.findLocked(bi, dec.ID.RunID)
+			if sp, bi, ok := e.index.tryLockSprig(dec.ID); ok {
+				slot, ent, found := sp.findLocked(bi, dec.ID)
 				if !found || ent.TierState == TierTombstone {
 					delSec := uint32(max(dec.NowMS/1000, 0))
 					if found {
@@ -1473,14 +1477,10 @@ func (e *Engine) applyWALRecord(
 			}
 		}
 		if !holdLifecycle {
-			e.lifecycleMu.RUnlock(uint32(e.index.SprigFor(dec.ID.RunID)))
+			e.lifecycleMu.RUnlock(uint32(e.index.SprigFor(dec.ID)))
 		}
 		if alreadyAbsentOrTomb {
 			return restoreDeleteTombstones(dec, rec.LSN)
-		}
-		var opts []statev2.DeleteOption
-		if dec.IsMigration {
-			opts = append(opts, statev2.WithIsMigration())
 		}
 		rc := replayCtx{
 			nowMS:         dec.NowMS,
@@ -1489,7 +1489,10 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		if err := e.Delete(withReplayCtx(baseCtx, &rc), dec.ID, opts...); err != nil {
+		if err := e.DeleteRecord(withReplayCtx(baseCtx, &rc), statestore.DeleteRecordReq{
+			ID:         dec.ID,
+			SkipOutbox: dec.SkipOutbox,
+		}); err != nil {
 			return err
 		}
 		return restoreDeleteTombstones(dec, rec.LSN)
@@ -1500,7 +1503,7 @@ func (e *Engine) applyWALRecord(
 			return err
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
@@ -1529,7 +1532,7 @@ func (e *Engine) applyWALRecord(
 			return err
 		}
 		if coldFlushedLSN != nil {
-			if fLSN, ok := coldFlushedLSN[dec.ID.RunID]; ok && rec.LSN <= fLSN {
+			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
@@ -1574,7 +1577,7 @@ func (e *Engine) applyWALRecord(
 		if err != nil {
 			return err
 		}
-		runID := dec.State.Metadata.ID.RunID
+		runID := dec.Req.ID
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[runID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1587,7 +1590,7 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.State, dec.Keys, dec.SubRecords, dec.MailboxWaits, dec.ItemTags, dec.Idem); err != nil {
+		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.Req, dec.Idem); err != nil {
 			return err
 		}
 		expiresAtMS := dec.Idem.expiresAtMS
@@ -1606,14 +1609,14 @@ func (e *Engine) applyWALRecord(
 			}
 		}
 		if dec.Idem.hasLive {
-			for _, lk := range dec.Keys.LocalKeys {
+			for _, lk := range dec.Req.Keys.LocalKeys {
 				if err := e.restoreIdemWithSpill(idemKey(lk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
 					return err
 				}
 			}
 		}
-		for _, pk := range dec.Idem.prevLocalKeys {
-			if err := e.restoreIdemWithSpill(idemKey(pk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
+		for _, pk := range dec.Idem.prevKeys {
+			if err := e.restoreIdemWithSpill(idemKey(pk.Local), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
 				return err
 			}
 		}
@@ -2968,83 +2971,58 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 	return flushedTotal, nil
 }
 
-// --- Atomic Composite Execution State Snapshot ---
+// --- Atomic Composite Record Section Snapshot ---
 
-// Execution state component bitmask constants for LoadExecutionStateRaw.
-const (
-	ExecMaskMetadata uint32 = 1 << iota
-	ExecMaskEvents
-	ExecMaskSteps
-	ExecMaskStepInputs
-	ExecMaskStack
-	ExecMaskPending
-	ExecMaskSubRecordsMeta
-	ExecMaskMailboxWaits
-
-	ExecMaskAll uint32 = ExecMaskMetadata | ExecMaskEvents | ExecMaskSteps | ExecMaskStepInputs | ExecMaskStack | ExecMaskPending | ExecMaskSubRecordsMeta | ExecMaskMailboxWaits
-)
-
-// ExecutionStateSnapshot holds a tear-free composite snapshot of requested run
-// state components alongside the shard's CommittedLSN observed under the same
-// sprig lock.
-type ExecutionStateSnapshot struct {
-	RunLSN         uint64
-	Metadata       statev2.Metadata
-	Events         []json.RawMessage
-	Steps          map[string]json.RawMessage
-	StepInputs     map[string]json.RawMessage
-	Stack          []string
-	Pending        []string
-	SubRecordsMeta map[string]statestore.SubRecordMeta
-	MailboxWaits   statestore.MailboxWaitSet
-}
-
-// LoadExecutionStateRaw acquires the run's sprig lock once, enforces committed
+// LoadSections acquires the record's sprig lock once, enforces committed
 // visibility via waitSlotCommitted, returns statestore.ErrNotFound consistently
-// when the run is missing (regardless of mask bits), and gathers all requested
-// components alongside CommittedLSN in a single tear-free view.
-func (e *Engine) LoadExecutionStateRaw(ctx context.Context, id statev2.ID, mask uint32) (ExecutionStateSnapshot, error) {
-	hint := uint32(e.index.SprigFor(id.RunID))
+// when the record is missing (regardless of mask bits), and gathers all
+// requested sections alongside CommittedLSN in a single tear-free view.
+//
+// On cold records, requests restricted to Page-0 fields (SectionMeta,
+// SectionPending, SectionMailboxWaits, and inline SectionOrder) issue only a
+// single 4 KiB metadata Pread without reading the cold record body.
+func (e *Engine) LoadSections(ctx context.Context, id ulid.ULID, mask statestore.SectionMask) (statestore.RecordSections, error) {
+	hint := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
 	if e.closed.Load() {
-		return ExecutionStateSnapshot{}, ErrEngineClosed
+		return statestore.RecordSections{}, ErrEngineClosed
 	}
 
 	for {
-		sp, bi, ok := e.index.tryRLockSprig(id.RunID)
+		sp, bi, ok := e.index.tryRLockSprig(id)
 		if !ok {
-			return ExecutionStateSnapshot{}, ErrEngineClosed
+			return statestore.RecordSections{}, ErrEngineClosed
 		}
-		slot, ent, found := sp.findLocked(bi, id.RunID)
+		slot, ent, found := sp.findLocked(bi, id)
 		if waited, err := e.waitSlotCommitted(ctx, hint, sp, slot, found); err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		} else if waited {
 			continue
 		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
-			return ExecutionStateSnapshot{}, statestore.ErrNotFound
+			return statestore.RecordSections{}, statestore.ErrNotFound
 		}
 
 		runLSN := e.CommittedLSN()
 		tier := ent.TierState
 		coldLoc := cold.ColdLoc(ent.ColdLoc)
 
-		// Pure hot run (or first-time flushing run with no cold base yet).
+		// Pure hot record (or first-time flushing record with no cold base yet).
 		if tier == TierHot || (tier == TierFlushing && coldLoc.IsZero()) {
-			snap, err := e.loadHotExecutionStateLocked(ent, mask, runLSN, hint)
+			snap, err := e.loadHotSectionsLocked(ent, mask, runLSN, hint)
 			sp.mu.RUnlock()
 			return snap, err
 		}
 
-		// Pure cold run: immutable on disk, read once and decode all requested fields.
+		// Pure cold record: immutable on disk, use Page-0 fast path when possible.
 		if tier == TierCold {
 			sp.mu.RUnlock()
 			if mask == 0 {
-				return ExecutionStateSnapshot{RunLSN: runLSN}, nil
+				return statestore.RecordSections{RunLSN: runLSN}, nil
 			}
-			snap, err := e.loadColdExecutionState(coldLoc, mask, runLSN)
+			snap, err := e.loadColdSections(coldLoc, mask, runLSN)
 			if errors.Is(err, cold.ErrInvalidColdLoc) {
 				continue
 			}
@@ -3052,17 +3030,35 @@ func (e *Engine) LoadExecutionStateRaw(ctx context.Context, id statev2.ID, mask 
 		}
 
 		// TierColdWithHotDelta (or TierFlushing from TierColdWithHotDelta):
-		// capture all hot-delta fields under this single sprig RLock, then read
-		// the immutable cold base once outside the sprig lock and merge.
-		hotSnap, hasColdStepInputs, err := e.loadHotDeltaExecutionStateLocked(ent, mask, runLSN, hint)
+		// capture all hot-delta sections under this single sprig RLock, then read
+		// the immutable cold base outside the sprig lock only when needed.
+		hotSnap, hasColdStepInputs, err := e.loadHotDeltaSectionsLocked(ent, mask, runLSN, hint)
 		sp.mu.RUnlock()
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
 
-		needColdBase := mask&(ExecMaskMetadata|ExecMaskEvents|ExecMaskSteps|ExecMaskStack) != 0 ||
-			(mask&ExecMaskStepInputs != 0 && hasColdStepInputs)
-		if !needColdBase {
+		needColdBody := mask&(statestore.SectionEvents|statestore.SectionItems) != 0 ||
+			(mask&statestore.SectionItemInputs != 0 && hasColdStepInputs)
+		needColdOrder := mask&statestore.SectionOrder != 0
+
+		if !needColdBody && !needColdOrder {
+			return hotSnap, nil
+		}
+
+		// Fast path when only Order needs the cold base: read Page 0 / inline stack.
+		if !needColdBody && needColdOrder {
+			baseOrder, err := e.loadColdBaseOrder(coldLoc)
+			if errors.Is(err, cold.ErrInvalidColdLoc) {
+				continue
+			}
+			if err != nil {
+				return statestore.RecordSections{}, err
+			}
+			merged := make([]string, 0, len(baseOrder)+len(hotSnap.Order))
+			merged = append(merged, baseOrder...)
+			merged = append(merged, hotSnap.Order...)
+			hotSnap.Order = merged
 			return hotSnap, nil
 		}
 
@@ -3071,97 +3067,98 @@ func (e *Engine) LoadExecutionStateRaw(ctx context.Context, id statev2.ID, mask 
 			continue
 		}
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
-		if err := mergeColdBaseIntoExecutionState(&hotSnap, coldRun, mask, hasColdStepInputs); err != nil {
-			return ExecutionStateSnapshot{}, err
+		if err := mergeColdBaseIntoSections(&hotSnap, coldRun, mask, hasColdStepInputs); err != nil {
+			return statestore.RecordSections{}, err
 		}
 		return hotSnap, nil
 	}
 }
 
-func (e *Engine) loadHotExecutionStateLocked(ent *RunIndexEntry, mask uint32, runLSN uint64, hint uint32) (ExecutionStateSnapshot, error) {
-	snap := ExecutionStateSnapshot{RunLSN: runLSN}
+func (e *Engine) loadHotSectionsLocked(ent *RunIndexEntry, mask statestore.SectionMask, runLSN uint64, hint uint32) (statestore.RecordSections, error) {
+	snap := statestore.RecordSections{RunLSN: runLSN}
 	if mask == 0 {
 		return snap, nil
 	}
 	headH, headChunk, err := e.hotHeadLocked(ent, hint)
 	if err != nil {
-		return ExecutionStateSnapshot{}, err
+		return statestore.RecordSections{}, err
 	}
 	hdr, err := decodeHotRunHeader(headChunk)
 	if err != nil {
-		return ExecutionStateSnapshot{}, err
+		return statestore.RecordSections{}, err
 	}
 
-	if mask&ExecMaskMetadata != 0 {
-		md, err := e.loadMetadataLocked(headH, false, hint)
+	if mask&statestore.SectionMeta != 0 {
+		rm, err := e.loadRecordMetaLocked(headChunk, &hdr, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
-		snap.Metadata = md
+		snap.Meta = rm
 	}
-	if mask&ExecMaskEvents != 0 {
+	if mask&statestore.SectionEvents != 0 {
 		evts, err := e.loadEventsLocked(headH, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
 		snap.Events = evts
 	}
-	if mask&ExecMaskSteps != 0 {
-		steps, err := e.loadMergedStepsLocked(headH, hint)
+	if mask&statestore.SectionItems != 0 {
+		items, err := e.loadMergedStepsLocked(headH, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
-		snap.Steps = steps
+		snap.Items = items
 	}
-	if mask&ExecMaskStepInputs != 0 {
+	if mask&statestore.SectionItemInputs != 0 {
 		if hdr.StepInputsHandle == InvalidHandle {
-			snap.StepInputs = map[string]json.RawMessage{}
+			snap.ItemInputs = map[string][]byte{}
 		} else {
 			buf, err := readBlobChain(e.alloc, hdr.StepInputsHandle, hint)
 			if err != nil {
-				return ExecutionStateSnapshot{}, err
+				return statestore.RecordSections{}, err
 			}
 			inputs, err := decodeStepInputs(buf)
 			if err != nil {
-				return ExecutionStateSnapshot{}, err
+				return statestore.RecordSections{}, err
 			}
-			snap.StepInputs = inputs
+			snap.ItemInputs = inputs
 		}
 	}
-	if mask&ExecMaskStack != 0 {
-		if mask&ExecMaskMetadata != 0 {
-			cp := make([]string, len(snap.Metadata.Stack))
-			copy(cp, snap.Metadata.Stack)
-			snap.Stack = cp
-		} else {
-			stack, err := e.readStackFromHeadLocked(headChunk, &hdr, hint)
-			if err != nil {
-				return ExecutionStateSnapshot{}, err
-			}
-			snap.Stack = stack
+	if mask&statestore.SectionOrder != 0 {
+		order, err := e.readStackFromHeadLocked(headChunk, &hdr, hint)
+		if err != nil {
+			return statestore.RecordSections{}, err
 		}
+		snap.Order = order
 	}
-	if mask&ExecMaskPending != 0 {
+	if mask&statestore.SectionPending != 0 {
 		pend, err := e.readPendingLocked(headChunk, &hdr, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
 		snap.Pending = pend
 	}
-	if mask&ExecMaskSubRecordsMeta != 0 {
-		sm, err := e.loadSubRecordsMetaFromHeaderLocked(&hdr, hint)
+	if mask&statestore.SectionSubRecords != 0 {
+		subs, err := e.loadSubRecordsSliceFromHeaderLocked(&hdr, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
+		}
+		snap.SubRecords = subs
+	}
+	if mask&statestore.SectionSubRecordsMeta != 0 {
+		sm, err := e.loadSubRecordsMetaSliceFromHeaderLocked(&hdr, hint)
+		if err != nil {
+			return statestore.RecordSections{}, err
 		}
 		snap.SubRecordsMeta = sm
 	}
-	if mask&ExecMaskMailboxWaits != 0 {
+	if mask&statestore.SectionMailboxWaits != 0 {
 		if hdr.InboxHandle != InvalidHandle {
 			ist, err := e.loadMailboxLocked(&hdr, hint)
 			if err != nil {
-				return ExecutionStateSnapshot{}, err
+				return statestore.RecordSections{}, err
 			}
 			snap.MailboxWaits = storedMailboxToWaitSet(ist)
 		}
@@ -3169,70 +3166,71 @@ func (e *Engine) loadHotExecutionStateLocked(ent *RunIndexEntry, mask uint32, ru
 	return snap, nil
 }
 
-func (e *Engine) loadHotDeltaExecutionStateLocked(ent *RunIndexEntry, mask uint32, runLSN uint64, hint uint32) (ExecutionStateSnapshot, bool, error) {
-	snap := ExecutionStateSnapshot{RunLSN: runLSN}
+func (e *Engine) loadHotDeltaSectionsLocked(ent *RunIndexEntry, mask statestore.SectionMask, runLSN uint64, hint uint32) (statestore.RecordSections, bool, error) {
+	snap := statestore.RecordSections{RunLSN: runLSN}
 	if mask == 0 {
 		return snap, false, nil
 	}
 	headH, headChunk, err := e.hotHeadLocked(ent, hint)
 	if err != nil {
-		return ExecutionStateSnapshot{}, false, err
+		return statestore.RecordSections{}, false, err
 	}
 	hdr, err := decodeHotRunHeader(headChunk)
 	if err != nil {
-		return ExecutionStateSnapshot{}, false, err
+		return statestore.RecordSections{}, false, err
 	}
 	hasColdStepInputs := hdr.Flags&hdrFlagColdHasStepInputs != 0
 
-	if mask&ExecMaskMetadata != 0 {
-		md, err := e.loadMetadataLocked(headH, false, hint)
+	if mask&statestore.SectionMeta != 0 {
+		rm, err := e.loadRecordMetaLocked(headChunk, &hdr, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, false, err
+			return statestore.RecordSections{}, false, err
 		}
-		snap.Metadata = md
+		snap.Meta = rm
 	}
-	if mask&ExecMaskSteps != 0 {
-		deltaSteps, err := e.loadMergedStepsLocked(headH, hint)
+	if mask&statestore.SectionItems != 0 {
+		deltaItems, err := e.loadMergedStepsLocked(headH, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, false, err
+			return statestore.RecordSections{}, false, err
 		}
-		snap.Steps = deltaSteps
+		snap.Items = deltaItems
 	}
-	if mask&ExecMaskStepInputs != 0 && !hasColdStepInputs {
-		snap.StepInputs = map[string]json.RawMessage{}
+	if mask&statestore.SectionItemInputs != 0 && !hasColdStepInputs {
+		snap.ItemInputs = map[string][]byte{}
 	}
-	if mask&ExecMaskStack != 0 {
-		if mask&ExecMaskMetadata != 0 {
-			cp := make([]string, len(snap.Metadata.Stack))
-			copy(cp, snap.Metadata.Stack)
-			snap.Stack = cp
-		} else {
-			deltaStack, err := e.readStackFromHeadLocked(headChunk, &hdr, hint)
-			if err != nil {
-				return ExecutionStateSnapshot{}, false, err
-			}
-			snap.Stack = deltaStack
+	if mask&statestore.SectionOrder != 0 {
+		deltaOrder, err := e.readStackFromHeadLocked(headChunk, &hdr, hint)
+		if err != nil {
+			return statestore.RecordSections{}, false, err
 		}
+		snap.Order = deltaOrder
 	}
-	if mask&ExecMaskPending != 0 {
+	if mask&statestore.SectionPending != 0 {
 		pend, err := e.readPendingLocked(headChunk, &hdr, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, false, err
+			return statestore.RecordSections{}, false, err
 		}
 		snap.Pending = pend
 	}
-	if mask&ExecMaskSubRecordsMeta != 0 {
-		sm, err := e.loadSubRecordsMetaFromHeaderLocked(&hdr, hint)
+	if mask&statestore.SectionSubRecords != 0 {
+		subs, err := e.loadSubRecordsSliceFromHeaderLocked(&hdr, hint)
 		if err != nil {
-			return ExecutionStateSnapshot{}, false, err
+			return statestore.RecordSections{}, false, err
+		}
+		snap.SubRecords = subs
+	}
+	if mask&statestore.SectionSubRecordsMeta != 0 {
+		sm, err := e.loadSubRecordsMetaSliceFromHeaderLocked(&hdr, hint)
+		if err != nil {
+			return statestore.RecordSections{}, false, err
 		}
 		snap.SubRecordsMeta = sm
 	}
-	if mask&ExecMaskMailboxWaits != 0 {
+	if mask&statestore.SectionMailboxWaits != 0 {
 		if hdr.InboxHandle != InvalidHandle {
 			ist, err := e.loadMailboxLocked(&hdr, hint)
 			if err != nil {
-				return ExecutionStateSnapshot{}, false, err
+				return statestore.RecordSections{}, false, err
 			}
 			snap.MailboxWaits = storedMailboxToWaitSet(ist)
 		}
@@ -3240,10 +3238,9 @@ func (e *Engine) loadHotDeltaExecutionStateLocked(ent *RunIndexEntry, mask uint3
 	return snap, hasColdStepInputs, nil
 }
 
-func (e *Engine) loadSubRecordsMetaFromHeaderLocked(hdr *hotRunHeader, hint uint32) (map[string]statestore.SubRecordMeta, error) {
-	out := make(map[string]statestore.SubRecordMeta)
+func (e *Engine) loadSubRecordsSliceFromHeaderLocked(hdr *hotRunHeader, hint uint32) ([]statestore.SubRecord, error) {
 	if hdr.DefersHandle == InvalidHandle {
-		return out, nil
+		return nil, nil
 	}
 	buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
 	if err != nil {
@@ -3253,31 +3250,190 @@ func (e *Engine) loadSubRecordsMetaFromHeaderLocked(hdr *hotRunHeader, hint uint
 	if err != nil {
 		return nil, err
 	}
+	out := make([]statestore.SubRecord, 0, len(subs))
+	for _, sr := range subs {
+		var payload []byte
+		if sr.PayloadHandle != InvalidHandle {
+			payload, err = readBlobChain(e.alloc, sr.PayloadHandle, hint)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var meta []byte
+		if sr.HasMeta && len(sr.Meta) > 0 {
+			meta = append([]byte(nil), sr.Meta...)
+		}
+		out = append(out, statestore.SubRecord{
+			Key:     sr.Key,
+			Label:   sr.Label,
+			Status:  sr.Status,
+			Meta:    meta,
+			Payload: payload,
+		})
+	}
+	return out, nil
+}
+
+func (e *Engine) loadSubRecordsMetaSliceFromHeaderLocked(hdr *hotRunHeader, hint uint32) ([]statestore.SubRecordMeta, error) {
+	if hdr.DefersHandle == InvalidHandle {
+		return nil, nil
+	}
+	buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+	if err != nil {
+		return nil, err
+	}
+	subs, err := decodeStoredSubRecords(buf)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]statestore.SubRecordMeta, 0, len(subs))
 	for _, sr := range subs {
 		var meta []byte
 		if sr.HasMeta && len(sr.Meta) > 0 {
 			meta = append([]byte(nil), sr.Meta...)
 		}
-		out[sr.Key] = statestore.SubRecordMeta{
+		out = append(out, statestore.SubRecordMeta{
 			Key:     sr.Key,
 			Label:   sr.Label,
 			Status:  sr.Status,
 			HasMeta: sr.HasMeta && len(meta) > 0,
 			Meta:    meta,
-		}
+		})
 	}
 	return out, nil
 }
 
-func (e *Engine) loadColdExecutionState(loc cold.ColdLoc, mask uint32, runLSN uint64) (ExecutionStateSnapshot, error) {
+func (e *Engine) loadColdBaseOrder(loc cold.ColdLoc) ([]string, error) {
 	if e.cold == nil {
-		return ExecutionStateSnapshot{}, ErrColdNotConfigured
+		return nil, ErrColdNotConfigured
 	}
+	rawMeta, err := e.coldReadMetadata(loc)
+	if err != nil {
+		return nil, err
+	}
+	cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
+	if err != nil {
+		return nil, err
+	}
+	if cm.ColdFlags&coldMetaFlagInlineStack != 0 {
+		if len(cm.InlineStack) == 0 {
+			return []string{}, nil
+		}
+		return cm.InlineStack, nil
+	}
+	stack, err := e.coldReadStack(loc)
+	if err != nil {
+		return nil, err
+	}
+	if stack == nil {
+		return []string{}, nil
+	}
+	return stack, nil
+}
+
+func (e *Engine) loadColdSections(loc cold.ColdLoc, mask statestore.SectionMask, runLSN uint64) (statestore.RecordSections, error) {
+	if e.cold == nil {
+		return statestore.RecordSections{}, ErrColdNotConfigured
+	}
+	snap := statestore.RecordSections{RunLSN: runLSN}
+
+	// Page-0-only fast path: Meta, Pending, MailboxWaits, and inline Order require
+	// only a single 4 KiB ReadMeta Pread.
+	const page0Mask = statestore.SectionMeta | statestore.SectionOrder | statestore.SectionPending | statestore.SectionMailboxWaits
+	if mask&^page0Mask == 0 {
+		rawMeta, err := e.coldReadMetadata(loc)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		if mask&statestore.SectionMeta != 0 {
+			rm, err := coldMetaToRecordMeta(cm)
+			if err != nil {
+				return statestore.RecordSections{}, err
+			}
+			snap.Meta = rm
+		}
+		if mask&statestore.SectionOrder != 0 {
+			if cm.ColdFlags&coldMetaFlagInlineStack != 0 {
+				if len(cm.InlineStack) == 0 {
+					snap.Order = []string{}
+				} else {
+					snap.Order = append([]string(nil), cm.InlineStack...)
+				}
+			} else {
+				stack, err := e.coldReadStack(loc)
+				if err != nil {
+					return statestore.RecordSections{}, err
+				}
+				if stack == nil {
+					stack = []string{}
+				}
+				snap.Order = stack
+			}
+		}
+		if mask&statestore.SectionPending != 0 {
+			if len(cm.Pending) == 0 {
+				snap.Pending = []string{}
+			} else {
+				pend, err := decodePendingSet(cm.Pending)
+				if err != nil {
+					return statestore.RecordSections{}, err
+				}
+				snap.Pending = pend
+			}
+		}
+		if mask&statestore.SectionMailboxWaits != 0 {
+			if len(cm.Inbox) > 0 {
+				ist, err := decodeMailboxState(cm.Inbox)
+				if err != nil {
+					return statestore.RecordSections{}, err
+				}
+				snap.MailboxWaits = storedMailboxToWaitSet(ist)
+			}
+		}
+		return snap, nil
+	}
+
+	// SubRecord-only fast path: read only the cold sub-record section.
+	const subMask = statestore.SectionSubRecords | statestore.SectionSubRecordsMeta
+	if mask&^subMask == 0 {
+		buf, err := e.coldReadDefers(loc)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		if len(buf) > 0 {
+			entries, err := decodeColdSubRecords(buf)
+			if err != nil {
+				return statestore.RecordSections{}, err
+			}
+			if mask&statestore.SectionSubRecords != 0 {
+				snap.SubRecords = coldSubRecordsToSlice(entries)
+			}
+			if mask&statestore.SectionSubRecordsMeta != 0 {
+				snap.SubRecordsMeta = coldSubRecordsMetaToSlice(entries)
+			}
+		}
+		return snap, nil
+	}
+
+	// ItemInputs-only fast path: check Page 0 HasStepInputs flag before reading StepInputs.
+	if mask == statestore.SectionItemInputs {
+		inputs, err := e.loadColdStepInputs(loc)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		snap.ItemInputs = inputs
+		return snap, nil
+	}
+
+	// Full cold record read when Events, Items, or mixed body sections are requested.
 	run, err := e.coldReadRun(loc)
 	if err != nil {
-		return ExecutionStateSnapshot{}, err
+		return statestore.RecordSections{}, err
 	}
-	snap := ExecutionStateSnapshot{RunLSN: runLSN}
 	var cm *decodedColdMeta
 	var cmDecoded bool
 	decodeCM := func() error {
@@ -3293,91 +3449,80 @@ func (e *Engine) loadColdExecutionState(loc cold.ColdLoc, mask uint32, runLSN ui
 		return nil
 	}
 
-	if mask&ExecMaskMetadata != 0 {
+	if mask&statestore.SectionMeta != 0 {
 		if err := decodeCM(); err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
-		md, err := coldMetaToStateV2Metadata(cm, run.StackIDs, false)
+		rm, err := coldMetaToRecordMeta(cm)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
-		snap.Metadata = md
+		snap.Meta = rm
 	}
-	if mask&ExecMaskEvents != 0 {
+	if mask&statestore.SectionEvents != 0 {
 		evts, err := decodeEvents(run.EventsBytes)
 		if err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
 		snap.Events = evts
 	}
-	if mask&ExecMaskSteps != 0 {
-		steps := make(map[string]json.RawMessage, len(run.Steps))
-		if err := mergeColdRunStepsInto(run, steps); err != nil {
-			return ExecutionStateSnapshot{}, err
+	if mask&statestore.SectionItems != 0 {
+		items := make(map[string][]byte, len(run.Steps))
+		if err := mergeColdRunStepsInto(run, items); err != nil {
+			return statestore.RecordSections{}, err
 		}
-		snap.Steps = steps
+		snap.Items = items
 	}
-	if mask&ExecMaskStepInputs != 0 {
+	if mask&statestore.SectionItemInputs != 0 {
 		if len(run.StepInBytes) == 0 {
-			snap.StepInputs = map[string]json.RawMessage{}
+			snap.ItemInputs = map[string][]byte{}
 		} else {
 			inputs, err := decodeStepInputs(run.StepInBytes)
 			if err != nil {
-				return ExecutionStateSnapshot{}, err
+				return statestore.RecordSections{}, err
 			}
-			snap.StepInputs = inputs
+			snap.ItemInputs = inputs
 		}
 	}
-	if mask&ExecMaskStack != 0 {
-		stack := make([]string, len(run.StackIDs))
-		copy(stack, run.StackIDs)
-		snap.Stack = stack
+	if mask&statestore.SectionOrder != 0 {
+		order := make([]string, len(run.StackIDs))
+		copy(order, run.StackIDs)
+		snap.Order = order
 	}
-	if mask&ExecMaskPending != 0 {
+	if mask&statestore.SectionPending != 0 {
 		if err := decodeCM(); err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
 		if len(cm.Pending) == 0 {
 			snap.Pending = []string{}
 		} else {
 			pend, err := decodePendingSet(cm.Pending)
 			if err != nil {
-				return ExecutionStateSnapshot{}, err
+				return statestore.RecordSections{}, err
 			}
 			snap.Pending = pend
 		}
 	}
-	if mask&ExecMaskSubRecordsMeta != 0 {
-		out := make(map[string]statestore.SubRecordMeta)
-		if len(run.DeferBytes) > 0 {
-			entries, err := decodeColdSubRecords(run.DeferBytes)
-			if err != nil {
-				return ExecutionStateSnapshot{}, err
-			}
-			for _, cs := range entries {
-				var meta []byte
-				if cs.HasMeta && len(cs.Meta) > 0 {
-					meta = append([]byte(nil), cs.Meta...)
-				}
-				out[cs.Key] = statestore.SubRecordMeta{
-					Key:     cs.Key,
-					Label:   cs.Label,
-					Status:  cs.Status,
-					HasMeta: cs.HasMeta && len(meta) > 0,
-					Meta:    meta,
-				}
-			}
+	if mask&(statestore.SectionSubRecords|statestore.SectionSubRecordsMeta) != 0 && len(run.DeferBytes) > 0 {
+		entries, err := decodeColdSubRecords(run.DeferBytes)
+		if err != nil {
+			return statestore.RecordSections{}, err
 		}
-		snap.SubRecordsMeta = out
+		if mask&statestore.SectionSubRecords != 0 {
+			snap.SubRecords = coldSubRecordsToSlice(entries)
+		}
+		if mask&statestore.SectionSubRecordsMeta != 0 {
+			snap.SubRecordsMeta = coldSubRecordsMetaToSlice(entries)
+		}
 	}
-	if mask&ExecMaskMailboxWaits != 0 {
+	if mask&statestore.SectionMailboxWaits != 0 {
 		if err := decodeCM(); err != nil {
-			return ExecutionStateSnapshot{}, err
+			return statestore.RecordSections{}, err
 		}
 		if len(cm.Inbox) > 0 {
 			ist, err := decodeMailboxState(cm.Inbox)
 			if err != nil {
-				return ExecutionStateSnapshot{}, err
+				return statestore.RecordSections{}, err
 			}
 			snap.MailboxWaits = storedMailboxToWaitSet(ist)
 		}
@@ -3385,46 +3530,80 @@ func (e *Engine) loadColdExecutionState(loc cold.ColdLoc, mask uint32, runLSN ui
 	return snap, nil
 }
 
-func mergeColdBaseIntoExecutionState(snap *ExecutionStateSnapshot, coldRun *cold.ColdRunData, mask uint32, hasColdStepInputs bool) error {
-	if mask&ExecMaskMetadata != 0 {
-		merged := make([]string, 0, len(coldRun.StackIDs)+len(snap.Metadata.Stack))
-		merged = append(merged, coldRun.StackIDs...)
-		merged = append(merged, snap.Metadata.Stack...)
-		snap.Metadata.Stack = merged
+func coldSubRecordsToSlice(entries []coldSubRecordEntry) []statestore.SubRecord {
+	out := make([]statestore.SubRecord, 0, len(entries))
+	for _, cs := range entries {
+		var payload []byte
+		if len(cs.Payload) > 0 {
+			payload = append([]byte(nil), cs.Payload...)
+		}
+		var meta []byte
+		if cs.HasMeta && len(cs.Meta) > 0 {
+			meta = append([]byte(nil), cs.Meta...)
+		}
+		out = append(out, statestore.SubRecord{
+			Key:     cs.Key,
+			Label:   cs.Label,
+			Status:  cs.Status,
+			Meta:    meta,
+			Payload: payload,
+		})
 	}
-	if mask&ExecMaskEvents != 0 {
+	return out
+}
+
+func coldSubRecordsMetaToSlice(entries []coldSubRecordEntry) []statestore.SubRecordMeta {
+	out := make([]statestore.SubRecordMeta, 0, len(entries))
+	for _, cs := range entries {
+		var meta []byte
+		if cs.HasMeta && len(cs.Meta) > 0 {
+			meta = append([]byte(nil), cs.Meta...)
+		}
+		out = append(out, statestore.SubRecordMeta{
+			Key:     cs.Key,
+			Label:   cs.Label,
+			Status:  cs.Status,
+			HasMeta: cs.HasMeta && len(meta) > 0,
+			Meta:    meta,
+		})
+	}
+	return out
+}
+
+func mergeColdBaseIntoSections(snap *statestore.RecordSections, coldRun *cold.ColdRunData, mask statestore.SectionMask, hasColdStepInputs bool) error {
+	if mask&statestore.SectionEvents != 0 {
 		evts, err := decodeEvents(coldRun.EventsBytes)
 		if err != nil {
 			return err
 		}
 		snap.Events = evts
 	}
-	if mask&ExecMaskSteps != 0 {
-		merged := make(map[string]json.RawMessage, len(coldRun.Steps)+len(snap.Steps))
+	if mask&statestore.SectionItems != 0 {
+		merged := make(map[string][]byte, len(coldRun.Steps)+len(snap.Items))
 		if err := mergeColdRunStepsInto(coldRun, merged); err != nil {
 			return err
 		}
-		for k, v := range snap.Steps {
+		for k, v := range snap.Items {
 			merged[k] = v
 		}
-		snap.Steps = merged
+		snap.Items = merged
 	}
-	if mask&ExecMaskStepInputs != 0 && hasColdStepInputs {
+	if mask&statestore.SectionItemInputs != 0 && hasColdStepInputs {
 		if len(coldRun.StepInBytes) == 0 {
-			snap.StepInputs = map[string]json.RawMessage{}
+			snap.ItemInputs = map[string][]byte{}
 		} else {
 			inputs, err := decodeStepInputs(coldRun.StepInBytes)
 			if err != nil {
 				return err
 			}
-			snap.StepInputs = inputs
+			snap.ItemInputs = inputs
 		}
 	}
-	if mask&ExecMaskStack != 0 {
-		merged := make([]string, 0, len(coldRun.StackIDs)+len(snap.Stack))
+	if mask&statestore.SectionOrder != 0 {
+		merged := make([]string, 0, len(coldRun.StackIDs)+len(snap.Order))
 		merged = append(merged, coldRun.StackIDs...)
-		merged = append(merged, snap.Stack...)
-		snap.Stack = merged
+		merged = append(merged, snap.Order...)
+		snap.Order = merged
 	}
 	return nil
 }

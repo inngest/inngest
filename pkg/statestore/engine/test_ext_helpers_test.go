@@ -10,7 +10,7 @@ import (
 )
 
 func extCreate(ctx context.Context, eng *engine.Engine, cs statev2.CreateState) (statev2.State, error) {
-	return eng.Create(ctx, cs, execstatestore.RecordKeysForCreate(cs.Metadata.ID, cs.Metadata.Config.Idempotency), nil)
+	return execstatestore.NewEngineService(eng).Create(ctx, cs)
 }
 
 func extMigrate(ctx context.Context, eng *engine.Engine, ms statev2.MigrateState) error {

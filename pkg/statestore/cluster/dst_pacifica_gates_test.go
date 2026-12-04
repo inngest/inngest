@@ -124,7 +124,7 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 			defer cancel()
 			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 128))
 			if createErr == nil {
-				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0, "")
+				_, stepErr = extSvc(gc.client).SaveStep(opCtx, id, stepKey, stepBody)
 			}
 		})
 		require.NoError(t, createErr)
@@ -200,10 +200,10 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 	// memory) and never reached f2 at all.
 	require.Equal(t, baselineLSN+2, f1Eng.DurableLSN())
 	require.Equal(t, baselineLSN, f1Eng.AppliedLSN())
-	ex1, err := f1Eng.Exists(ctx, uncomm1)
+	ex1, err := f1Eng.RecordExists(ctx, uncomm1.RunID)
 	require.NoError(t, err)
 	require.False(t, ex1, "uncommitted run 1 must not be applied in f1 memory")
-	ex2, err := f1Eng.Exists(ctx, uncomm2)
+	ex2, err := f1Eng.RecordExists(ctx, uncomm2.RunID)
 	require.NoError(t, err)
 	require.False(t, ex2, "uncommitted run 2 must not be applied in f1 memory")
 	require.Equal(t, baselineLSN, f2Eng.DurableLSN())
@@ -277,7 +277,7 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 			defer cancel()
 			_, createErr = extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 128))
 			if createErr == nil {
-				_, stepErr = gc.client.SaveStep(opCtx, id, stepKey, stepBody, 0, "")
+				_, stepErr = extSvc(gc.client).SaveStep(opCtx, id, stepKey, stepBody)
 			}
 		})
 		require.NoError(t, createErr)
@@ -294,10 +294,10 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 	waitUntil(t, 3*time.Second, "f1 applies Term 2 committed writes", func() bool {
 		return f1Eng.AppliedLSN() >= term2Committed
 	})
-	ex1After, err := f1Eng.Exists(ctx, uncomm1)
+	ex1After, err := f1Eng.RecordExists(ctx, uncomm1.RunID)
 	require.NoError(t, err)
 	require.False(t, ex1After, "truncated uncommitted run 1 must stay absent on f1")
-	ex2After, err := f1Eng.Exists(ctx, uncomm2)
+	ex2After, err := f1Eng.RecordExists(ctx, uncomm2.RunID)
 	require.NoError(t, err)
 	require.False(t, ex2After, "truncated uncommitted run 2 must stay absent on f1")
 
@@ -348,15 +348,15 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 	for _, nid := range []string{f2, f1, prim} {
 		eng := gc.nodes[nid].Engine(runShardID)
 		for _, cr := range allCommitted {
-			ex, err := eng.Exists(ctx, cr.id)
+			ex, err := eng.RecordExists(ctx, cr.id.RunID)
 			require.NoError(t, err)
 			require.True(t, ex, "replica %s missing committed run %s", nid, cr.id.RunID)
-			steps, err := eng.LoadSteps(ctx, cr.id)
+			steps, err := extSvc(eng).LoadSteps(ctx, cr.id)
 			require.NoError(t, err)
 			require.Equal(t, cr.stepBody, []byte(steps[cr.stepKey]), "replica %s step mismatch on %s", nid, cr.id.RunID)
 		}
 		for _, uid := range []statev2.ID{uncomm1, uncomm2} {
-			ex, err := eng.Exists(ctx, uid)
+			ex, err := eng.RecordExists(ctx, uid.RunID)
 			require.NoError(t, err)
 			require.False(t, ex, "replica %s leaked uncommitted run %s", nid, uid.RunID)
 		}
@@ -515,7 +515,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 				if _, err := extCreate(opCtx, gc.client, gateCreateState(id, idemKey, 2048)); err != nil {
 					return
 				}
-				md, mdErr := gc.client.LoadMetadata(opCtx, id)
+				md, mdErr := extSvc(gc.client).LoadMetadata(opCtx, id)
 				if mdErr != nil {
 					return
 				}
@@ -534,14 +534,14 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 				for stepIdx := range 2 {
 					stepKey := fmt.Sprintf("s%d-%d", s, stepIdx)
 					body := []byte(fmt.Sprintf(`{"prof":%q,"seq":%d,"step":%d,"pad":"%0512d"}`, prof.name, s, stepIdx, s))
-					if _, err := gc.client.SaveStep(opCtx, id, stepKey, body, 0, ""); err == nil {
+					if _, err := extSvc(gc.client).SaveStep(opCtx, id, stepKey, body); err == nil {
 						ledgerMu.Lock()
 						ent.stepsAcked[stepKey] = body
 						ledgerMu.Unlock()
 					}
 				}
 				delta := 17 + int(s%61)
-				if err := gc.client.IncrementMetadataSize(opCtx, id, delta); err == nil {
+				if err := extSvc(gc.client).IncrementMetadataSize(opCtx, id, delta); err == nil {
 					ledgerMu.Lock()
 					ent.metaDeltaAcked += delta
 					ent.metaDeltaMax += delta
@@ -582,7 +582,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 						runWithClock(func() {
 							opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 							defer cancel()
-							delErr = gc.client.Delete(opCtx, target.id)
+							delErr = extSvc(gc.client).Delete(opCtx, target.id)
 						})
 						if delErr == nil {
 							ledgerMu.Lock()
@@ -605,7 +605,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						exists, exErr = gc.client.Exists(opCtx, ent.id)
+						exists, exErr = gc.client.RecordExists(opCtx, ent.id.RunID)
 					})
 					require.NoError(t, exErr, "%s: Exists(%s)", stage, rid)
 					if ent.deletedAcked {
@@ -633,9 +633,9 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 					runWithClock(func() {
 						opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
-						md, mdErr = gc.client.LoadMetadata(opCtx, ent.id)
+						md, mdErr = extSvc(gc.client).LoadMetadata(opCtx, ent.id)
 						if mdErr == nil {
-							steps, stErr = gc.client.LoadSteps(opCtx, ent.id)
+							steps, stErr = extSvc(gc.client).LoadSteps(opCtx, ent.id)
 						}
 					})
 					require.NoError(t, mdErr, "%s: LoadMetadata(%s)", stage, rid)
@@ -831,11 +831,11 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 			primEng := gc.nodes[finalSR.Primary].Engine(runShardID)
 			for _, rid := range runOrder {
 				ent := ledger[rid]
-				primEx, err := primEng.Exists(ctx, ent.id)
+				primEx, err := primEng.RecordExists(ctx, ent.id.RunID)
 				require.NoError(t, err)
 				var primSteps map[string]json.RawMessage
 				if primEx {
-					primSteps, err = primEng.LoadSteps(ctx, ent.id)
+					primSteps, err = extSvc(primEng).LoadSteps(ctx, ent.id)
 					require.NoError(t, err)
 				}
 				for _, peerID := range finalSR.InSync {
@@ -843,13 +843,13 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 						continue
 					}
 					follEng := gc.nodes[peerID].Engine(runShardID)
-					follEx, err := follEng.Exists(ctx, ent.id)
+					follEx, err := follEng.RecordExists(ctx, ent.id.RunID)
 					require.NoError(t, err)
 					require.Equal(t, primEx, follEx, "parity Exists(%s) on %s", rid, peerID)
 					if !primEx {
 						continue
 					}
-					follSteps, err := follEng.LoadSteps(ctx, ent.id)
+					follSteps, err := extSvc(follEng).LoadSteps(ctx, ent.id)
 					require.NoError(t, err)
 					require.Equal(t, len(primSteps), len(follSteps), "parity step count(%s) on %s", rid, peerID)
 					for k, pv := range primSteps {
@@ -965,11 +965,11 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 			if createErr != nil {
 				return
 			}
-			_, stepErr = gc.client.SaveStep(opCtx, id, "big", stepPayload, 0, "")
+			_, stepErr = extSvc(gc.client).SaveStep(opCtx, id, "big", stepPayload)
 			if stepErr != nil {
 				return
 			}
-			md, mdErr = gc.client.LoadMetadata(opCtx, id)
+			md, mdErr = extSvc(gc.client).LoadMetadata(opCtx, id)
 			if mdErr != nil {
 				return
 			}
@@ -1066,7 +1066,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 	for _, nid := range gc.nodeOrder {
 		_, _ = gc.nodes[nid].ReclaimSharedWAL()
 	}
-	exUncommF1, err := f1Eng.Exists(ctx, uncomm1)
+	exUncommF1, err := f1Eng.RecordExists(ctx, uncomm1.RunID)
 	require.NoError(t, err)
 	require.False(t, exUncommF1, "background maintenance must not leak uncommitted run 1 on f1")
 
@@ -1124,7 +1124,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 	for _, nid := range gc.nodeOrder {
 		eng := gc.nodes[nid].Engine(runShardID)
 		for _, uid := range []statev2.ID{uncomm1, uncomm2} {
-			ex, err := eng.Exists(ctx, uid)
+			ex, err := eng.RecordExists(ctx, uid.RunID)
 			require.NoError(t, err)
 			require.False(t, ex, "node %s leaked uncommitted run %s into hot/cold state", nid, uid.RunID)
 		}
@@ -1138,7 +1138,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		runWithClock(func() {
 			opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			delErr = gc.client.Delete(opCtx, runs[i].id)
+			delErr = extSvc(gc.client).Delete(opCtx, runs[i].id)
 		})
 		require.NoError(t, delErr, "Delete %d", i)
 		runs[i].deleted = true
@@ -1230,14 +1230,14 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 	for _, r := range runs {
 		for _, nid := range gc.nodeOrder {
 			eng := gc.nodes[nid].Engine(runShardID)
-			ex, err := eng.Exists(ctx, r.id)
+			ex, err := eng.RecordExists(ctx, r.id.RunID)
 			require.NoError(t, err)
 			if r.deleted {
 				require.False(t, ex, "node %s resurrected deleted cold run %s", nid, r.id.RunID)
 				continue
 			}
 			require.True(t, ex, "node %s lost surviving cold run %s", nid, r.id.RunID)
-			steps, err := eng.LoadSteps(ctx, r.id)
+			steps, err := extSvc(eng).LoadSteps(ctx, r.id)
 			require.NoError(t, err)
 			require.Equal(t, stepPayload, []byte(steps["big"]), "node %s corrupted surviving cold step on %s", nid, r.id.RunID)
 		}
@@ -1604,7 +1604,7 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 			opCtx, opCancel := context.WithTimeout(writerCtx, 2*time.Second)
 			_, createErr := extCreate(opCtx, client, gateCreateState(id, idemKey, 96))
 			if createErr == nil {
-				_, stepErr := client.SaveStep(opCtx, id, stepKey, stepBody, 0, "")
+				_, stepErr := extSvc(client).SaveStep(opCtx, id, stepKey, stepBody)
 				isPost := postFailFlag.Load()
 				ledgerMu.Lock()
 				rec := ackedRecord{id: id, idemKey: idemKey, postFail: isPost}
@@ -1764,7 +1764,7 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 	require.GreaterOrEqual(t, len(snapshot), 30)
 
 	for _, rec := range snapshot {
-		ex, err := client.Exists(ctx, rec.id)
+		ex, err := client.RecordExists(ctx, rec.id.RunID)
 		require.NoError(t, err, "Exists(%s)", rec.id.RunID)
 		require.True(t, ex, "acknowledged run %s lost after Raft leader + storage primary failover (postFail=%v)", rec.id.RunID, rec.postFail)
 
@@ -1773,7 +1773,7 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 		require.Len(t, sr.InSync, 2)
 
 		if rec.stepKey != "" {
-			steps, err := client.LoadSteps(ctx, rec.id)
+			steps, err := extSvc(client).LoadSteps(ctx, rec.id)
 			require.NoError(t, err)
 			require.Equal(t, rec.stepBody, []byte(steps[rec.stepKey]), "step mismatch on %s", rec.id.RunID)
 		}
@@ -1781,11 +1781,11 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 		// Verify both surviving InSync replicas agree identically.
 		for _, peerID := range sr.InSync {
 			eng := voterByID[peerID].node.Engine(sr.ShardID)
-			pEx, err := eng.Exists(ctx, rec.id)
+			pEx, err := eng.RecordExists(ctx, rec.id.RunID)
 			require.NoError(t, err)
 			require.True(t, pEx, "surviving replica %s missing run %s", peerID, rec.id.RunID)
 			if rec.stepKey != "" {
-				pSteps, err := eng.LoadSteps(ctx, rec.id)
+				pSteps, err := extSvc(eng).LoadSteps(ctx, rec.id)
 				require.NoError(t, err)
 				require.Equal(t, rec.stepBody, []byte(pSteps[rec.stepKey]), "surviving replica %s step mismatch on %s", peerID, rec.id.RunID)
 			}

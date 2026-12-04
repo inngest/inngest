@@ -498,7 +498,7 @@ func TestEngineConcurrentCloseLifecycleSafety(t *testing.T) {
 						WorkspaceID: id.Tenant.EnvID,
 						DataKey:     "p1",
 					}, state.ConsumePauseOpts{Data: map[string]int{"x": i}})
-					_ = eng.VisitStepChunks(id, func(chunk []byte, used int) error {
+					_ = eng.VisitStepChunks(id.RunID, func(chunk []byte, used int) error {
 						if used < chunkHeaderSize || used > len(chunk) {
 							return ErrCorruptFrame
 						}
@@ -556,7 +556,7 @@ func TestEngineConcurrentCloseLifecycleSafety(t *testing.T) {
 		if _, err := eng.SaveStep(ctx, sharedID, "after-close", []byte(`{}`), 0, ""); !errors.Is(err, ErrEngineClosed) {
 			t.Fatalf("SaveStep after Close err = %v, want ErrEngineClosed", err)
 		}
-		if err := eng.VisitStepChunks(sharedID, func([]byte, int) error { return nil }); !errors.Is(err, ErrEngineClosed) {
+		if err := eng.VisitStepChunks(sharedID.RunID, func([]byte, int) error { return nil }); !errors.Is(err, ErrEngineClosed) {
 			t.Fatalf("VisitStepChunks after Close err = %v, want ErrEngineClosed", err)
 		}
 	}
@@ -1098,7 +1098,7 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 	if _, err := eng.LoadState(ctx, id); !errors.Is(err, ErrCorruptFrame) {
 		t.Fatalf("LoadState with bogus used err = %v, want ErrCorruptFrame", err)
 	}
-	if err := eng.VisitStepChunks(id, func([]byte, int) error { return nil }); !errors.Is(err, ErrCorruptFrame) {
+	if err := eng.VisitStepChunks(id.RunID, func([]byte, int) error { return nil }); !errors.Is(err, ErrCorruptFrame) {
 		t.Fatalf("VisitStepChunks with bogus used err = %v, want ErrCorruptFrame", err)
 	}
 	copy(stepChunk[:64], origStep)
@@ -1160,11 +1160,11 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 		return err
 	})
 	corruptBlobTotalLen("LoadDefers", hdr.DefersHandle, func() error {
-		_, err := eng.LoadSubRecords(ctx, id)
+		_, err := testLoadDefers(ctx, eng, id)
 		return err
 	})
 	corruptBlobTotalLen("LoadInboxWaits", hdr.InboxHandle, func() error {
-		_, err := eng.LoadMailboxWaits(ctx, id)
+		_, err := testLoadInboxWaits(ctx, eng, id)
 		return err
 	})
 
@@ -1210,7 +1210,7 @@ func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 			AccountID: rng.NewUUID(),
 		},
 	}
-	if err := eng.VisitStepChunks(id, func([]byte, int) error { return nil }); !errors.Is(err, statestore.ErrNotFound) {
+	if err := eng.VisitStepChunks(id.RunID, func([]byte, int) error { return nil }); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("VisitStepChunks(missing) err = %v, want ErrRunNotFound", err)
 	}
 
@@ -1233,7 +1233,7 @@ func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 
 	chunksSeen := 0
 	totalPayloadBytes := 0
-	if err := eng.VisitStepChunks(id, func(chunk []byte, used int) error {
+	if err := eng.VisitStepChunks(id.RunID, func(chunk []byte, used int) error {
 		chunksSeen++
 		totalPayloadBytes += used - chunkHeaderSize
 		return nil
@@ -1246,7 +1246,7 @@ func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 
 	// Early stop error must propagate.
 	stopErr := errors.New("stop early")
-	if err := eng.VisitStepChunks(id, func([]byte, int) error { return stopErr }); !errors.Is(err, stopErr) {
+	if err := eng.VisitStepChunks(id.RunID, func([]byte, int) error { return stopErr }); !errors.Is(err, stopErr) {
 		t.Fatalf("VisitStepChunks stopErr = %v, want %v", err, stopErr)
 	}
 }
@@ -1339,7 +1339,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 	// VisitStepChunks must also expose inline framed steps cleanly.
 	chunksVisited := 0
 	framedBytes := 0
-	if err := eng.VisitStepChunks(id, func(chunk []byte, used int) error {
+	if err := eng.VisitStepChunks(id.RunID, func(chunk []byte, used int) error {
 		chunksVisited++
 		framedBytes += used - chunkHeaderSize
 		return nil
@@ -1861,7 +1861,7 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 		t.Fatalf("RecordInboxWait w1 retry: redis=(%+v,%v) engine=(%+v,%v)", rW, rErr, eW, eErr)
 	}
 	_ = redisSvc.DeleteInboxWait(ctx, id1, "ibx-a", "w1")
-	_ = eng.DeleteMailboxWait(ctx, id1, "ibx-a", "w1")
+	_ = eng.DeleteMailboxWait(ctx, id1.RunID, "ibx-a", "w1")
 	// Retry after DeleteInboxWait returns Ended: true.
 	rW, rErr = redisSvc.RecordInboxWait(ctx, id1, w1)
 	eW, eErr = testRecordInboxWait(ctx, eng, id1, w1)
@@ -2126,7 +2126,7 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 		if err != nil || wake == nil || wake.MessageStep != "m1" || wake.Ended {
 			t.Fatalf("RecordInboxWait pck lost-response retry = (%+v, %v)", wake, err)
 		}
-		_ = eng.DeleteMailboxWait(ctx, id, "ibx-pck", "w-pck")
+		_ = eng.DeleteMailboxWait(ctx, id.RunID, "ibx-pck", "w-pck")
 		wake, err = testRecordInboxWait(ctx, eng, id, wPCK)
 		if err != nil || wake == nil || !wake.Ended {
 			t.Fatalf("RecordInboxWait pck after delete = (%+v, %v), want Ended=true", wake, err)
@@ -2585,7 +2585,7 @@ func TestEngineStepsAfterOver4MiBSpannedStep(t *testing.T) {
 	}
 	gotFramedBytes := 0
 	chunksVisited := 0
-	if err := eng.VisitStepChunks(id, func(_ []byte, used int) error {
+	if err := eng.VisitStepChunks(id.RunID, func(_ []byte, used int) error {
 		chunksVisited++
 		gotFramedBytes += used - chunkHeaderSize
 		return nil

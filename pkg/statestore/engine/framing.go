@@ -2,7 +2,6 @@ package engine
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -10,18 +9,15 @@ import (
 	"sort"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/google/uuid"
-	"github.com/inngest/inngest/pkg/constraintapi"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/oklog/ulid/v2"
 )
 
 const (
 	hotRunHeaderMagic   uint32 = 0x52554E48 // "RUNH"
-	hotRunHeaderVersion uint16 = 2
-	hotRunHeaderSize           = 256
-	headChunkInlineCap         = (4 << 10) - hotRunHeaderSize // 3840 bytes
+	hotRunHeaderVersion uint16 = 3
+	hotRunHeaderSize           = 192
+	headChunkInlineCap         = (4 << 10) - hotRunHeaderSize // 3904 bytes
 
 	// inlineMaxSteps caps how many framed steps may reside inline inside a
 	// run's 4 KB HeadChunk before promoting to external StepHead/StepDir/Stack
@@ -35,14 +31,11 @@ const (
 	maxAutoStepChunkClass = 3
 
 	// Header flags stored in hotRunHeader.Flags.
-	hdrFlagHasAI             uint16 = 1 << 0
-	hdrFlagForceStepPlan     uint16 = 1 << 1
-	hdrFlagStartedAtSet      uint16 = 1 << 2
-	hdrFlagScheduledAtSet    uint16 = 1 << 3
-	hdrFlagMigrated          uint16 = 1 << 4
-	hdrFlagColdDelta         uint16 = 1 << 5
-	hdrFlagColdHasStepInputs uint16 = 1 << 6
-	hdrFlagHasLiveIdem       uint16 = 1 << 7
+	hdrFlagStartedAtSet      uint16 = 1 << 0
+	hdrFlagMigrated          uint16 = 1 << 1
+	hdrFlagColdDelta         uint16 = 1 << 2
+	hdrFlagColdHasStepInputs uint16 = 1 << 3
+	hdrFlagHasLiveIdem       uint16 = 1 << 4
 
 	// Common 16-byte header for linked slab chunks:
 	//   [nextHandle:8][usedBytes:4][meta:4]
@@ -63,22 +56,24 @@ const (
 	// Maximum chunk-chain hops before treating a chain as corrupt/cyclic.
 	maxChainHops = 65536
 
-	// MetaAux optional field bitmask.
-	auxBitSpanID          uint16 = 1 << 0
-	auxBitBatchID         uint16 = 1 << 1
-	auxBitEventIDs        uint16 = 1 << 2
-	auxBitReplayID        uint16 = 1 << 3
-	auxBitOriginalRunID   uint16 = 1 << 4
-	auxBitPriority        uint16 = 1 << 5
-	auxBitConcurrency     uint16 = 1 << 6
-	auxBitContext         uint16 = 1 << 7
-	auxBitSemaphores      uint16 = 1 << 8
-	auxBitPrevIdemKeys    uint16 = 1 << 9
-	auxBitIdemExpiresAtMS uint16 = 1 << 10
-	auxBitLocalKeys       uint16 = 1 << 11
-	auxBitPrevLocalKeys   uint16 = 1 << 12
-	auxBitGlobalKey       uint16 = 1 << 13
-	auxBitPrevGlobalKeys  uint16 = 1 << 14
+	// Keys-first MetaAux binary framing version and field bitmask.
+	//
+	// Layout:
+	//   [version:1][flags:1][keySectionLen:4 (LE)]
+	//   Key section (exact length == keySectionLen, starting at offset 6):
+	//     [metaAuxBitIdemExpiresAt: IdemExpiresAtMS:8 (LE)] (fixed offset 6..14 for in-place patching)
+	//     [metaAuxBitLocalKeys:     count:2 + count*16]
+	//     [metaAuxBitGlobalKey:     nsLen:2 + ns + keyLen:2 + key]
+	//     [metaAuxBitPrevKeys:      count:2 + each(local[16] + hasGlobal:1 + opt(nsLen:2+ns+keyLen:2+key))]
+	//   Body section (starting at offset 6 + keySectionLen):
+	//     [metaAuxBitBody:          bodyLen:4 + body]
+	metaAuxVersion          byte  = 1
+	metaAuxHeaderSize             = 6
+	metaAuxBitIdemExpiresAt uint8 = 1 << 0
+	metaAuxBitLocalKeys     uint8 = 1 << 1
+	metaAuxBitGlobalKey     uint8 = 1 << 2
+	metaAuxBitPrevKeys      uint8 = 1 << 3
+	metaAuxBitBody          uint8 = 1 << 4
 )
 
 var (
@@ -89,27 +84,22 @@ var (
 	ErrCorruptFrame = errors.New("engine: corrupt step frame CRC32C")
 )
 
-// hotRunHeader is the fixed 256-byte binary header stored at offset 0 of every
-// run's 4 KB HeadChunk.
+// hotRunHeader is the fixed 192-byte (3 cache lines) binary header stored at
+// offset 0 of every record's 4 KB HeadChunk.
 //
-// Inline HeadChunk layout (4,096 bytes total, 3,840 bytes after header):
-//   [0 .. 256)                            hotRunHeader
-//   [256 .. 256+InlineMetaAuxLen)         inline MetaAux (immutable, when MetaAuxHandle == 0)
-//   [metaEnd .. metaEnd+InlineEventsLen)  inline Events  (immutable, when EventsHandle == 0)
-//   [eventsEnd .. +InlineStepsLen)        inline framed steps growing forward (when StepHead/Dir/Stack == 0)
+// Inline HeadChunk layout (4,096 bytes total, 3,904 bytes after header):
+//   [0 .. 192)                            hotRunHeader
+//   [192 .. 192+InlineMetaAuxLen)         inline MetaAux (when MetaAuxHandle == 0)
+//   [metaEnd .. metaEnd+InlineEventsLen)  inline Events  (when EventsHandle == 0)
+//   [eventsEnd .. +InlineStepsLen)        inline framed items growing forward (when StepHead/Dir/Stack == 0)
 //   [4096-InlinePendingLen .. 4096)       inline Pending set anchored at tail (when PendingHandle == 0)
 type hotRunHeader struct {
 	Flags            uint16
+	UserFlags        uint8
 	RunID            ulid.ULID
-	FunctionID       uuid.UUID
-	AppID            uuid.UUID
-	EnvID            uuid.UUID
-	AccountID        uuid.UUID
-	FunctionVersion  int64
-	RequestVersion   int64
+	AuxVersion       int64
 	MetadataSize     int64
 	StartedAtMS      int64
-	ScheduledAtMS    int64
 	EventSize        uint32
 	StateSize        uint32
 	StepCount        uint32
@@ -160,40 +150,37 @@ func (h *hotRunHeader) encode(dst []byte) {
 	le.PutUint32(dst[0:4], hotRunHeaderMagic)
 	le.PutUint16(dst[4:6], hotRunHeaderVersion)
 	le.PutUint16(dst[6:8], h.Flags)
-	copy(dst[8:24], h.RunID[:])
-	copy(dst[24:40], h.FunctionID[:])
-	copy(dst[40:56], h.AppID[:])
-	copy(dst[56:72], h.EnvID[:])
-	copy(dst[72:88], h.AccountID[:])
-	le.PutUint64(dst[88:96], uint64(h.FunctionVersion))
-	le.PutUint64(dst[96:104], uint64(h.RequestVersion))
-	le.PutUint64(dst[104:112], uint64(h.MetadataSize))
-	le.PutUint64(dst[112:120], uint64(h.StartedAtMS))
-	le.PutUint64(dst[120:128], uint64(h.ScheduledAtMS))
-	le.PutUint32(dst[128:132], h.EventSize)
-	le.PutUint32(dst[132:136], h.StateSize)
-	le.PutUint32(dst[136:140], h.StepCount)
-	le.PutUint32(dst[140:144], h.DeferAggBytes)
-	le.PutUint32(dst[144:148], h.StepTailOffset)
-	le.PutUint32(dst[148:152], h.StepDirCount)
-	le.PutUint32(dst[152:156], h.StackCount)
-	le.PutUint16(dst[156:158], h.DeferCount)
-	le.PutUint16(dst[158:160], h.PendingCount)
-	le.PutUint16(dst[160:162], h.InlineMetaAuxLen)
-	le.PutUint16(dst[162:164], h.InlineEventsLen)
-	le.PutUint16(dst[164:166], h.InlineStepsLen)
-	le.PutUint16(dst[166:168], h.InlinePendingLen)
-	le.PutUint64(dst[168:176], uint64(h.MetaAuxHandle))
-	le.PutUint64(dst[176:184], uint64(h.EventsHandle))
-	le.PutUint64(dst[184:192], uint64(h.StepInputsHandle))
-	le.PutUint64(dst[192:200], uint64(h.StepHeadHandle))
-	le.PutUint64(dst[200:208], uint64(h.StepTailHandle))
-	le.PutUint64(dst[208:216], uint64(h.StepDirHandle))
-	le.PutUint64(dst[216:224], uint64(h.StackHeadHandle))
-	le.PutUint64(dst[224:232], uint64(h.StackTailHandle))
-	le.PutUint64(dst[232:240], uint64(h.PendingHandle))
-	le.PutUint64(dst[240:248], uint64(h.DefersHandle))
-	le.PutUint64(dst[248:256], uint64(h.InboxHandle))
+	dst[8] = h.UserFlags
+	clear(dst[9:16])
+	copy(dst[16:32], h.RunID[:])
+	le.PutUint64(dst[32:40], uint64(h.AuxVersion))
+	le.PutUint64(dst[40:48], uint64(h.MetadataSize))
+	le.PutUint64(dst[48:56], uint64(h.StartedAtMS))
+	le.PutUint32(dst[56:60], h.EventSize)
+	le.PutUint32(dst[60:64], h.StateSize)
+	le.PutUint32(dst[64:68], h.StepCount)
+	le.PutUint32(dst[68:72], h.DeferAggBytes)
+	le.PutUint32(dst[72:76], h.StepTailOffset)
+	le.PutUint32(dst[76:80], h.StepDirCount)
+	le.PutUint32(dst[80:84], h.StackCount)
+	le.PutUint16(dst[84:86], h.DeferCount)
+	le.PutUint16(dst[86:88], h.PendingCount)
+	le.PutUint16(dst[88:90], h.InlineMetaAuxLen)
+	le.PutUint16(dst[90:92], h.InlineEventsLen)
+	le.PutUint16(dst[92:94], h.InlineStepsLen)
+	le.PutUint16(dst[94:96], h.InlinePendingLen)
+	le.PutUint64(dst[96:104], uint64(h.MetaAuxHandle))
+	le.PutUint64(dst[104:112], uint64(h.EventsHandle))
+	le.PutUint64(dst[112:120], uint64(h.StepInputsHandle))
+	le.PutUint64(dst[120:128], uint64(h.StepHeadHandle))
+	le.PutUint64(dst[128:136], uint64(h.StepTailHandle))
+	le.PutUint64(dst[136:144], uint64(h.StepDirHandle))
+	le.PutUint64(dst[144:152], uint64(h.StackHeadHandle))
+	le.PutUint64(dst[152:160], uint64(h.StackTailHandle))
+	le.PutUint64(dst[160:168], uint64(h.PendingHandle))
+	le.PutUint64(dst[168:176], uint64(h.DefersHandle))
+	le.PutUint64(dst[176:184], uint64(h.InboxHandle))
+	clear(dst[184:192])
 }
 
 func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
@@ -209,40 +196,35 @@ func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
 	}
 	var h hotRunHeader
 	h.Flags = le.Uint16(src[6:8])
-	copy(h.RunID[:], src[8:24])
-	copy(h.FunctionID[:], src[24:40])
-	copy(h.AppID[:], src[40:56])
-	copy(h.EnvID[:], src[56:72])
-	copy(h.AccountID[:], src[72:88])
-	h.FunctionVersion = int64(le.Uint64(src[88:96]))
-	h.RequestVersion = int64(le.Uint64(src[96:104]))
-	h.MetadataSize = int64(le.Uint64(src[104:112]))
-	h.StartedAtMS = int64(le.Uint64(src[112:120]))
-	h.ScheduledAtMS = int64(le.Uint64(src[120:128]))
-	h.EventSize = le.Uint32(src[128:132])
-	h.StateSize = le.Uint32(src[132:136])
-	h.StepCount = le.Uint32(src[136:140])
-	h.DeferAggBytes = le.Uint32(src[140:144])
-	h.StepTailOffset = le.Uint32(src[144:148])
-	h.StepDirCount = le.Uint32(src[148:152])
-	h.StackCount = le.Uint32(src[152:156])
-	h.DeferCount = le.Uint16(src[156:158])
-	h.PendingCount = le.Uint16(src[158:160])
-	h.InlineMetaAuxLen = le.Uint16(src[160:162])
-	h.InlineEventsLen = le.Uint16(src[162:164])
-	h.InlineStepsLen = le.Uint16(src[164:166])
-	h.InlinePendingLen = le.Uint16(src[166:168])
-	h.MetaAuxHandle = SlabHandle(le.Uint64(src[168:176]))
-	h.EventsHandle = SlabHandle(le.Uint64(src[176:184]))
-	h.StepInputsHandle = SlabHandle(le.Uint64(src[184:192]))
-	h.StepHeadHandle = SlabHandle(le.Uint64(src[192:200]))
-	h.StepTailHandle = SlabHandle(le.Uint64(src[200:208]))
-	h.StepDirHandle = SlabHandle(le.Uint64(src[208:216]))
-	h.StackHeadHandle = SlabHandle(le.Uint64(src[216:224]))
-	h.StackTailHandle = SlabHandle(le.Uint64(src[224:232]))
-	h.PendingHandle = SlabHandle(le.Uint64(src[232:240]))
-	h.DefersHandle = SlabHandle(le.Uint64(src[240:248]))
-	h.InboxHandle = SlabHandle(le.Uint64(src[248:256]))
+	h.UserFlags = src[8]
+	copy(h.RunID[:], src[16:32])
+	h.AuxVersion = int64(le.Uint64(src[32:40]))
+	h.MetadataSize = int64(le.Uint64(src[40:48]))
+	h.StartedAtMS = int64(le.Uint64(src[48:56]))
+	h.EventSize = le.Uint32(src[56:60])
+	h.StateSize = le.Uint32(src[60:64])
+	h.StepCount = le.Uint32(src[64:68])
+	h.DeferAggBytes = le.Uint32(src[68:72])
+	h.StepTailOffset = le.Uint32(src[72:76])
+	h.StepDirCount = le.Uint32(src[76:80])
+	h.StackCount = le.Uint32(src[80:84])
+	h.DeferCount = le.Uint16(src[84:86])
+	h.PendingCount = le.Uint16(src[86:88])
+	h.InlineMetaAuxLen = le.Uint16(src[88:90])
+	h.InlineEventsLen = le.Uint16(src[90:92])
+	h.InlineStepsLen = le.Uint16(src[92:94])
+	h.InlinePendingLen = le.Uint16(src[94:96])
+	h.MetaAuxHandle = SlabHandle(le.Uint64(src[96:104]))
+	h.EventsHandle = SlabHandle(le.Uint64(src[104:112]))
+	h.StepInputsHandle = SlabHandle(le.Uint64(src[112:120]))
+	h.StepHeadHandle = SlabHandle(le.Uint64(src[120:128]))
+	h.StepTailHandle = SlabHandle(le.Uint64(src[128:136]))
+	h.StepDirHandle = SlabHandle(le.Uint64(src[136:144]))
+	h.StackHeadHandle = SlabHandle(le.Uint64(src[144:152]))
+	h.StackTailHandle = SlabHandle(le.Uint64(src[152:160]))
+	h.PendingHandle = SlabHandle(le.Uint64(src[160:168]))
+	h.DefersHandle = SlabHandle(le.Uint64(src[168:176]))
+	h.InboxHandle = SlabHandle(le.Uint64(src[176:184]))
 
 	if h.StepDirHandle != InvalidHandle {
 		sz := h.StepDirHandle.Size()
@@ -629,7 +611,7 @@ func inlineStepLookup(headChunk []byte, hdr *hotRunHeader, stepID string) ([]byt
 	return nil, false, nil
 }
 
-func loadAllInlineSteps(headChunk []byte, hdr *hotRunHeader, dst map[string]json.RawMessage) error {
+func loadAllInlineSteps(headChunk []byte, hdr *hotRunHeader, dst map[string][]byte) error {
 	buf := inlineStepsSlice(headChunk, hdr)
 	off := 0
 	for off < len(buf) {
@@ -1192,7 +1174,7 @@ func readStack(alloc *SlabAllocator, hdr *hotRunHeader, hint uint32) ([]string, 
 
 // loadAllStepsFromChain reads every step frame in the run's step chunk chain
 // directly into dst (copying payload bytes so returned slices are independent).
-func loadAllStepsFromChain(alloc *SlabAllocator, head SlabHandle, dst map[string]json.RawMessage, hint uint32) error {
+func loadAllStepsFromChain(alloc *SlabAllocator, head SlabHandle, dst map[string][]byte, hint uint32) error {
 	cur := head
 	for hops := 0; cur != InvalidHandle; hops++ {
 		if hops >= maxChainHops {
@@ -1312,158 +1294,83 @@ func appendBytes32(b []byte, v []byte) ([]byte, error) {
 	return append(b, v...), nil
 }
 
+// prevKeyPair associates a previous local TTL key preserved across a
+// ReplaceIfExists overwrite with its optional paired global key.
+type prevKeyPair struct {
+	Local  statestore.Key128
+	Global *statestore.GlobalKeyRef
+}
+
 // metaAuxKeys carries opaque local and global TTL keys plus expiry persisted
-// in a record's MetaAux blob.
+// in the leading key section of a record's MetaAux blob.
 type metaAuxKeys struct {
 	LocalKeys       []statestore.Key128
-	PrevLocalKeys   []statestore.Key128
 	GlobalKey       *statestore.GlobalKeyRef
-	PrevGlobalKeys  []statestore.GlobalKeyRef
+	PrevKeys        []prevKeyPair
 	IdemExpiresAtMS int64
 }
 
-// encodeMetaAux encodes optional Config fields, opaque local/global TTL keys
-// (including prior keys preserved across Migrate overwrites), and the record's
-// exact TTL expiry timestamp (when > 0) into a compact binary slice.
-// IdemExpiresAtMS is placed last so Create can patch it in place on phantom
-// claim recovery without changing the encoded byte length.
-func encodeMetaAux(cfg *statev2.Config, keys metaAuxKeys) ([]byte, error) {
-	return encodeMetaAuxInto(nil, cfg, keys)
+// encodeMetaAux encodes opaque local/global TTL keys (first, before Body) and
+// the opaque caller metadata Body into a compact binary slice.
+//
+// Keys are written BEFORE Body with a leading keySectionLen prefix so
+// extractIdemInfoLocked can parse keys from chunk 0 alone without traversing
+// trailing chunks of a large Body. IdemExpiresAtMS is placed at fixed offset
+// [6..14) when present so phantom-claim recovery can patch it in place without
+// changing the encoded byte length.
+func encodeMetaAux(body []byte, keys metaAuxKeys) ([]byte, error) {
+	return encodeMetaAuxInto(nil, body, keys)
 }
 
-func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, keys metaAuxKeys) ([]byte, error) {
-	var bits uint16
-	if cfg.SpanID != "" {
-		bits |= auxBitSpanID
-	}
-	if cfg.BatchID != nil {
-		bits |= auxBitBatchID
-	}
-	if cfg.EventIDs != nil {
-		bits |= auxBitEventIDs
-	}
-	if cfg.ReplayID != nil {
-		bits |= auxBitReplayID
-	}
-	if cfg.OriginalRunID != nil {
-		bits |= auxBitOriginalRunID
-	}
-	if cfg.PriorityFactor != nil {
-		bits |= auxBitPriority
-	}
-	if cfg.CustomConcurrencyKeys != nil {
-		bits |= auxBitConcurrency
-	}
-	if cfg.Context != nil {
-		bits |= auxBitContext
-	}
-	if cfg.Semaphores != nil {
-		bits |= auxBitSemaphores
+func encodeMetaAuxInto(dst []byte, body []byte, keys metaAuxKeys) ([]byte, error) {
+	var flags uint8
+	if keys.IdemExpiresAtMS > 0 {
+		flags |= metaAuxBitIdemExpiresAt
 	}
 	if len(keys.LocalKeys) > 0 {
 		if len(keys.LocalKeys) > math.MaxUint16 {
 			return nil, fmt.Errorf("engine: localKeys count %d exceeds uint16", len(keys.LocalKeys))
 		}
-		bits |= auxBitLocalKeys
-	}
-	if len(keys.PrevLocalKeys) > 0 {
-		if len(keys.PrevLocalKeys) > math.MaxUint16 {
-			return nil, fmt.Errorf("engine: prevLocalKeys count %d exceeds uint16", len(keys.PrevLocalKeys))
-		}
-		bits |= auxBitPrevLocalKeys
+		flags |= metaAuxBitLocalKeys
 	}
 	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" {
-		bits |= auxBitGlobalKey
+		flags |= metaAuxBitGlobalKey
 	}
-	if len(keys.PrevGlobalKeys) > 0 {
-		if len(keys.PrevGlobalKeys) > math.MaxUint16 {
-			return nil, fmt.Errorf("engine: prevGlobalKeys count %d exceeds uint16", len(keys.PrevGlobalKeys))
+	if len(keys.PrevKeys) > 0 {
+		if len(keys.PrevKeys) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: prevKeys count %d exceeds uint16", len(keys.PrevKeys))
 		}
-		bits |= auxBitPrevGlobalKeys
+		flags |= metaAuxBitPrevKeys
 	}
-	if keys.IdemExpiresAtMS > 0 {
-		bits |= auxBitIdemExpiresAtMS
+	if len(body) > 0 {
+		if uint64(len(body)) > math.MaxUint32 {
+			return nil, fmt.Errorf("engine: meta body length %d exceeds uint32", len(body))
+		}
+		flags |= metaAuxBitBody
 	}
-	if bits == 0 && cfg.Idempotency == "" {
+	if flags == 0 {
 		return nil, nil
 	}
 
 	var err error
 	buf := dst[:0]
 	if cap(buf) == 0 {
-		buf = make([]byte, 0, 128)
+		buf = make([]byte, 0, 64+len(body))
 	}
-	buf = appendUint16(buf, bits)
-	if buf, err = appendString16(buf, cfg.Idempotency); err != nil {
-		return nil, err
-	}
+	// Reserve 6-byte header: [version:1][flags:1][keySectionLen:4].
+	buf = append(buf, metaAuxVersion, flags, 0, 0, 0, 0)
 
-	if bits&auxBitSpanID != 0 {
-		if buf, err = appendString16(buf, cfg.SpanID); err != nil {
-			return nil, err
-		}
+	// Key section starts at offset 6.
+	if flags&metaAuxBitIdemExpiresAt != 0 {
+		buf = appendUint64(buf, uint64(keys.IdemExpiresAtMS))
 	}
-	if bits&auxBitBatchID != 0 {
-		buf = append(buf, cfg.BatchID[:]...)
-	}
-	if bits&auxBitEventIDs != 0 {
-		if uint64(len(cfg.EventIDs)) > math.MaxUint32 {
-			return nil, fmt.Errorf("engine: EventIDs count %d exceeds uint32", len(cfg.EventIDs))
-		}
-		buf = appendUint32(buf, uint32(len(cfg.EventIDs)))
-		for _, eid := range cfg.EventIDs {
-			buf = append(buf, eid[:]...)
-		}
-	}
-	if bits&auxBitReplayID != 0 {
-		buf = append(buf, cfg.ReplayID[:]...)
-	}
-	if bits&auxBitOriginalRunID != 0 {
-		buf = append(buf, cfg.OriginalRunID[:]...)
-	}
-	if bits&auxBitPriority != 0 {
-		buf = appendUint64(buf, uint64(*cfg.PriorityFactor))
-	}
-	if bits&auxBitConcurrency != 0 {
-		raw, err := json.Marshal(cfg.CustomConcurrencyKeys)
-		if err != nil {
-			return nil, fmt.Errorf("engine: marshal custom concurrency keys: %w", err)
-		}
-		if buf, err = appendBytes32(buf, raw); err != nil {
-			return nil, err
-		}
-	}
-	if bits&auxBitContext != 0 {
-		raw, err := json.Marshal(cfg.Context)
-		if err != nil {
-			return nil, fmt.Errorf("engine: marshal config context: %w", err)
-		}
-		if buf, err = appendBytes32(buf, raw); err != nil {
-			return nil, err
-		}
-	}
-	if bits&auxBitSemaphores != 0 {
-		raw, err := json.Marshal(cfg.Semaphores)
-		if err != nil {
-			return nil, fmt.Errorf("engine: marshal semaphores: %w", err)
-		}
-		if buf, err = appendBytes32(buf, raw); err != nil {
-			return nil, err
-		}
-	}
-	if bits&auxBitLocalKeys != 0 {
+	if flags&metaAuxBitLocalKeys != 0 {
 		buf = appendUint16(buf, uint16(len(keys.LocalKeys)))
 		for _, k := range keys.LocalKeys {
 			buf = append(buf, k[:]...)
 		}
 	}
-	if bits&auxBitPrevLocalKeys != 0 {
-		buf = appendUint16(buf, uint16(len(keys.PrevLocalKeys)))
-		for _, k := range keys.PrevLocalKeys {
-			buf = append(buf, k[:]...)
-		}
-	}
-	if bits&auxBitGlobalKey != 0 {
+	if flags&metaAuxBitGlobalKey != 0 {
 		if buf, err = appendString16(buf, keys.GlobalKey.Namespace); err != nil {
 			return nil, err
 		}
@@ -1471,141 +1378,84 @@ func encodeMetaAuxInto(dst []byte, cfg *statev2.Config, keys metaAuxKeys) ([]byt
 			return nil, err
 		}
 	}
-	if bits&auxBitPrevGlobalKeys != 0 {
-		buf = appendUint16(buf, uint16(len(keys.PrevGlobalKeys)))
-		for _, gk := range keys.PrevGlobalKeys {
-			if buf, err = appendString16(buf, gk.Namespace); err != nil {
-				return nil, err
-			}
-			if buf, err = appendString16(buf, gk.Key); err != nil {
-				return nil, err
+	if flags&metaAuxBitPrevKeys != 0 {
+		buf = appendUint16(buf, uint16(len(keys.PrevKeys)))
+		for _, pk := range keys.PrevKeys {
+			buf = append(buf, pk.Local[:]...)
+			if pk.Global != nil && pk.Global.Key != "" {
+				buf = append(buf, 1)
+				if buf, err = appendString16(buf, pk.Global.Namespace); err != nil {
+					return nil, err
+				}
+				if buf, err = appendString16(buf, pk.Global.Key); err != nil {
+					return nil, err
+				}
+			} else {
+				buf = append(buf, 0)
 			}
 		}
 	}
-	if bits&auxBitIdemExpiresAtMS != 0 {
-		buf = appendUint64(buf, uint64(keys.IdemExpiresAtMS))
+
+	keySectionLen := len(buf) - metaAuxHeaderSize
+	if uint64(keySectionLen) > math.MaxUint32 {
+		return nil, fmt.Errorf("engine: metaAux key section length %d exceeds uint32", keySectionLen)
+	}
+	binary.LittleEndian.PutUint32(buf[2:6], uint32(keySectionLen))
+
+	// Opaque caller Body follows immediately after the key section.
+	if flags&metaAuxBitBody != 0 {
+		if buf, err = appendBytes32(buf, body); err != nil {
+			return nil, err
+		}
 	}
 	return buf, nil
 }
 
-// extractMetaAuxKeys extracts opaque local/global TTL keys and expiry from
-// MetaAux without unmarshaling JSON fields (Context, Semaphores,
-// CustomConcurrencyKeys).
+// patchMetaAuxIdemExpiresAt updates the fixed-offset IdemExpiresAtMS field in
+// place without changing the encoded MetaAux byte length. Returns false if the
+// buffer does not have metaAuxBitIdemExpiresAt set.
+func patchMetaAuxIdemExpiresAt(buf []byte, expMS int64) bool {
+	if len(buf) < metaAuxHeaderSize+8 || buf[0] != metaAuxVersion || buf[1]&metaAuxBitIdemExpiresAt == 0 {
+		return false
+	}
+	binary.LittleEndian.PutUint64(buf[metaAuxHeaderSize:metaAuxHeaderSize+8], uint64(expMS))
+	return true
+}
+
+// extractMetaAuxKeys parses the leading key section of MetaAux. It accepts
+// either the full MetaAux buffer or a prefix slice containing at least
+// metaAuxHeaderSize + keySectionLen bytes (e.g., chunk 0 of a multi-chunk blob).
 func extractMetaAuxKeys(buf []byte) (metaAuxKeys, error) {
 	if len(buf) == 0 {
 		return metaAuxKeys{}, nil
 	}
-	if len(buf) < 4 {
+	if len(buf) < metaAuxHeaderSize || buf[0] != metaAuxVersion {
 		return metaAuxKeys{}, ErrCorruptFrame
 	}
 	le := binary.LittleEndian
-	off := 0
-	bits := le.Uint16(buf[off : off+2])
-	off += 2
-
-	idemLen := int(le.Uint16(buf[off : off+2]))
-	off += 2
-	if idemLen > len(buf)-off {
+	flags := buf[1]
+	keySectionLen := uint64(le.Uint32(buf[2:6]))
+	if keySectionLen > uint64(len(buf)-metaAuxHeaderSize) {
 		return metaAuxKeys{}, ErrCorruptFrame
 	}
-	off += idemLen
-
-	const keyBitsMask = auxBitPrevIdemKeys | auxBitIdemExpiresAtMS | auxBitLocalKeys | auxBitPrevLocalKeys | auxBitGlobalKey | auxBitPrevGlobalKeys
-	if bits&keyBitsMask == 0 {
-		return metaAuxKeys{}, nil
-	}
-
-	// Skip intervening optional fields by length without decoding JSON.
-	if bits&auxBitSpanID != 0 {
-		if len(buf)-off < 2 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		n := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if n > len(buf)-off {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		off += n
-	}
-	if bits&auxBitBatchID != 0 {
-		if len(buf)-off < 16 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		off += 16
-	}
-	if bits&auxBitEventIDs != 0 {
-		if len(buf)-off < 4 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		n := uint64(le.Uint32(buf[off : off+4]))
-		off += 4
-		if n*16 > uint64(len(buf)-off) {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		off += int(n * 16)
-	}
-	if bits&auxBitReplayID != 0 {
-		if len(buf)-off < 16 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		off += 16
-	}
-	if bits&auxBitOriginalRunID != 0 {
-		if len(buf)-off < 16 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		off += 16
-	}
-	if bits&auxBitPriority != 0 {
-		if len(buf)-off < 8 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		off += 8
-	}
-	for _, bit := range [3]uint16{auxBitConcurrency, auxBitContext, auxBitSemaphores} {
-		if bits&bit != 0 {
-			if len(buf)-off < 4 {
-				return metaAuxKeys{}, ErrCorruptFrame
-			}
-			n := uint64(le.Uint32(buf[off : off+4]))
-			off += 4
-			if n > uint64(len(buf)-off) {
-				return metaAuxKeys{}, ErrCorruptFrame
-			}
-			off += int(n)
-		}
-	}
-
-	if bits&auxBitPrevIdemKeys != 0 {
-		if len(buf)-off < 2 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		cnt := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if uint64(cnt)*2 > uint64(len(buf)-off) {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		for i := 0; i < cnt; i++ {
-			if len(buf)-off < 2 {
-				return metaAuxKeys{}, ErrCorruptFrame
-			}
-			kl := int(le.Uint16(buf[off : off+2]))
-			off += 2
-			if kl > len(buf)-off {
-				return metaAuxKeys{}, ErrCorruptFrame
-			}
-			off += kl
-		}
-	}
+	end := metaAuxHeaderSize + int(keySectionLen)
+	off := metaAuxHeaderSize
 
 	var out metaAuxKeys
-	if bits&auxBitLocalKeys != 0 {
-		if len(buf)-off < 2 {
+	if flags&metaAuxBitIdemExpiresAt != 0 {
+		if end-off < 8 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.IdemExpiresAtMS = int64(le.Uint64(buf[off : off+8]))
+		off += 8
+	}
+	if flags&metaAuxBitLocalKeys != 0 {
+		if end-off < 2 {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		cnt := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if uint64(cnt)*16 > uint64(len(buf)-off) {
+		if uint64(cnt)*16 > uint64(end-off) {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		out.LocalKeys = make([]statestore.Key128, cnt)
@@ -1614,308 +1464,113 @@ func extractMetaAuxKeys(buf []byte) (metaAuxKeys, error) {
 			off += 16
 		}
 	}
-	if bits&auxBitPrevLocalKeys != 0 {
-		if len(buf)-off < 2 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		cnt := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if uint64(cnt)*16 > uint64(len(buf)-off) {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		out.PrevLocalKeys = make([]statestore.Key128, cnt)
-		for i := 0; i < cnt; i++ {
-			copy(out.PrevLocalKeys[i][:], buf[off:off+16])
-			off += 16
-		}
-	}
-	if bits&auxBitGlobalKey != 0 {
-		if len(buf)-off < 2 {
+	if flags&metaAuxBitGlobalKey != 0 {
+		if end-off < 2 {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		nsLen := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if nsLen > len(buf)-off {
+		if nsLen > end-off {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		ns := string(buf[off : off+nsLen])
 		off += nsLen
-		if len(buf)-off < 2 {
+		if end-off < 2 {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		kLen := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if kLen > len(buf)-off {
+		if kLen > end-off {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		k := string(buf[off : off+kLen])
 		off += kLen
 		out.GlobalKey = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
 	}
-	if bits&auxBitPrevGlobalKeys != 0 {
-		if len(buf)-off < 2 {
+	if flags&metaAuxBitPrevKeys != 0 {
+		if end-off < 2 {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
 		cnt := int(le.Uint16(buf[off : off+2]))
 		off += 2
-		if uint64(cnt)*4 > uint64(len(buf)-off) {
+		if uint64(cnt)*17 > uint64(end-off) {
 			return metaAuxKeys{}, ErrCorruptFrame
 		}
-		out.PrevGlobalKeys = make([]statestore.GlobalKeyRef, cnt)
+		out.PrevKeys = make([]prevKeyPair, cnt)
 		for i := 0; i < cnt; i++ {
-			if len(buf)-off < 2 {
+			if end-off < 17 {
 				return metaAuxKeys{}, ErrCorruptFrame
 			}
-			nsLen := int(le.Uint16(buf[off : off+2]))
-			off += 2
-			if nsLen > len(buf)-off {
-				return metaAuxKeys{}, ErrCorruptFrame
+			copy(out.PrevKeys[i].Local[:], buf[off:off+16])
+			off += 16
+			hasGlobal := buf[off]
+			off++
+			if hasGlobal != 0 {
+				if end-off < 2 {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				nsLen := int(le.Uint16(buf[off : off+2]))
+				off += 2
+				if nsLen > end-off {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				ns := string(buf[off : off+nsLen])
+				off += nsLen
+				if end-off < 2 {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				kLen := int(le.Uint16(buf[off : off+2]))
+				off += 2
+				if kLen > end-off {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				k := string(buf[off : off+kLen])
+				off += kLen
+				out.PrevKeys[i].Global = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
 			}
-			ns := string(buf[off : off+nsLen])
-			off += nsLen
-			if len(buf)-off < 2 {
-				return metaAuxKeys{}, ErrCorruptFrame
-			}
-			kLen := int(le.Uint16(buf[off : off+2]))
-			off += 2
-			if kLen > len(buf)-off {
-				return metaAuxKeys{}, ErrCorruptFrame
-			}
-			k := string(buf[off : off+kLen])
-			off += kLen
-			out.PrevGlobalKeys[i] = statestore.GlobalKeyRef{Namespace: ns, Key: k}
 		}
 	}
-	if bits&auxBitIdemExpiresAtMS != 0 {
-		if len(buf)-off < 8 {
-			return metaAuxKeys{}, ErrCorruptFrame
-		}
-		out.IdemExpiresAtMS = int64(le.Uint64(buf[off : off+8]))
+	if off != end {
+		return metaAuxKeys{}, ErrCorruptFrame
 	}
 	return out, nil
 }
 
-func decodeMetaAux(buf []byte, cfg *statev2.Config) error {
+// decodeMetaAuxBody skips the leading key section in O(1) and returns an owned
+// copy of the opaque caller metadata Body (or nil when empty).
+func decodeMetaAuxBody(buf []byte) ([]byte, error) {
 	if len(buf) == 0 {
-		return nil
+		return nil, nil
 	}
-	if len(buf) < 4 {
-		return ErrCorruptFrame
+	if len(buf) < metaAuxHeaderSize || buf[0] != metaAuxVersion {
+		return nil, ErrCorruptFrame
 	}
 	le := binary.LittleEndian
-	off := 0
-	bits := le.Uint16(buf[off : off+2])
-	off += 2
-
-	idemLen := int(le.Uint16(buf[off : off+2]))
-	off += 2
-	if idemLen > len(buf)-off {
-		return ErrCorruptFrame
+	flags := buf[1]
+	keySectionLen := uint64(le.Uint32(buf[2:6]))
+	if keySectionLen > uint64(len(buf)-metaAuxHeaderSize) {
+		return nil, ErrCorruptFrame
 	}
-	cfg.Idempotency = string(buf[off : off+idemLen])
-	off += idemLen
-
-	if bits&auxBitSpanID != 0 {
-		if len(buf)-off < 2 {
-			return ErrCorruptFrame
-		}
-		n := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if n > len(buf)-off {
-			return ErrCorruptFrame
-		}
-		cfg.SpanID = string(buf[off : off+n])
-		off += n
+	off := metaAuxHeaderSize + int(keySectionLen)
+	if flags&metaAuxBitBody == 0 {
+		return nil, nil
 	}
-	if bits&auxBitBatchID != 0 {
-		if len(buf)-off < 16 {
-			return ErrCorruptFrame
-		}
-		var u ulid.ULID
-		copy(u[:], buf[off:off+16])
-		off += 16
-		cfg.BatchID = &u
+	if len(buf)-off < 4 {
+		return nil, ErrCorruptFrame
 	}
-	if bits&auxBitEventIDs != 0 {
-		if len(buf)-off < 4 {
-			return ErrCorruptFrame
-		}
-		n := uint64(le.Uint32(buf[off : off+4]))
-		off += 4
-		if n*16 > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		ids := make([]ulid.ULID, int(n))
-		for i := range ids {
-			copy(ids[i][:], buf[off:off+16])
-			off += 16
-		}
-		cfg.EventIDs = ids
+	bodyLen := uint64(le.Uint32(buf[off : off+4]))
+	off += 4
+	if bodyLen > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
 	}
-	if bits&auxBitReplayID != 0 {
-		if len(buf)-off < 16 {
-			return ErrCorruptFrame
-		}
-		var u uuid.UUID
-		copy(u[:], buf[off:off+16])
-		off += 16
-		cfg.ReplayID = &u
-	}
-	if bits&auxBitOriginalRunID != 0 {
-		if len(buf)-off < 16 {
-			return ErrCorruptFrame
-		}
-		var u ulid.ULID
-		copy(u[:], buf[off:off+16])
-		off += 16
-		cfg.OriginalRunID = &u
-	}
-	if bits&auxBitPriority != 0 {
-		if len(buf)-off < 8 {
-			return ErrCorruptFrame
-		}
-		v := int64(le.Uint64(buf[off : off+8]))
-		off += 8
-		cfg.PriorityFactor = &v
-	}
-	if bits&auxBitConcurrency != 0 {
-		if len(buf)-off < 4 {
-			return ErrCorruptFrame
-		}
-		n := uint64(le.Uint32(buf[off : off+4]))
-		off += 4
-		if n > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		var cck []statev2.CustomConcurrency
-		if err := json.Unmarshal(buf[off:off+int(n)], &cck); err != nil {
-			return err
-		}
-		cfg.CustomConcurrencyKeys = cck
-		off += int(n)
-	}
-	if bits&auxBitContext != 0 {
-		if len(buf)-off < 4 {
-			return ErrCorruptFrame
-		}
-		n := uint64(le.Uint32(buf[off : off+4]))
-		off += 4
-		if n > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		var m map[string]any
-		if err := json.Unmarshal(buf[off:off+int(n)], &m); err != nil {
-			return err
-		}
-		cfg.Context = m
-		off += int(n)
-	}
-	if bits&auxBitSemaphores != 0 {
-		if len(buf)-off < 4 {
-			return ErrCorruptFrame
-		}
-		n := uint64(le.Uint32(buf[off : off+4]))
-		off += 4
-		if n > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		var sems []constraintapi.Semaphore
-		if err := json.Unmarshal(buf[off:off+int(n)], &sems); err != nil {
-			return err
-		}
-		cfg.Semaphores = sems
-		off += int(n)
-	}
-	if bits&auxBitPrevIdemKeys != 0 {
-		if len(buf)-off < 2 {
-			return ErrCorruptFrame
-		}
-		cnt := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if uint64(cnt)*2 > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		for i := 0; i < cnt; i++ {
-			if len(buf)-off < 2 {
-				return ErrCorruptFrame
-			}
-			kl := int(le.Uint16(buf[off : off+2]))
-			off += 2
-			if kl > len(buf)-off {
-				return ErrCorruptFrame
-			}
-			off += kl
-		}
-	}
-	if bits&auxBitLocalKeys != 0 {
-		if len(buf)-off < 2 {
-			return ErrCorruptFrame
-		}
-		cnt := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if uint64(cnt)*16 > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		off += cnt * 16
-	}
-	if bits&auxBitPrevLocalKeys != 0 {
-		if len(buf)-off < 2 {
-			return ErrCorruptFrame
-		}
-		cnt := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if uint64(cnt)*16 > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		off += cnt * 16
-	}
-	if bits&auxBitGlobalKey != 0 {
-		for range 2 {
-			if len(buf)-off < 2 {
-				return ErrCorruptFrame
-			}
-			n := int(le.Uint16(buf[off : off+2]))
-			off += 2
-			if n > len(buf)-off {
-				return ErrCorruptFrame
-			}
-			off += n
-		}
-	}
-	if bits&auxBitPrevGlobalKeys != 0 {
-		if len(buf)-off < 2 {
-			return ErrCorruptFrame
-		}
-		cnt := int(le.Uint16(buf[off : off+2]))
-		off += 2
-		if uint64(cnt)*4 > uint64(len(buf)-off) {
-			return ErrCorruptFrame
-		}
-		for i := 0; i < cnt; i++ {
-			for range 2 {
-				if len(buf)-off < 2 {
-					return ErrCorruptFrame
-				}
-				n := int(le.Uint16(buf[off : off+2]))
-				off += 2
-				if n > len(buf)-off {
-					return ErrCorruptFrame
-				}
-				off += n
-			}
-		}
-	}
-	if bits&auxBitIdemExpiresAtMS != 0 {
-		if len(buf)-off < 8 {
-			return ErrCorruptFrame
-		}
-	}
-	return nil
+	out := make([]byte, int(bodyLen))
+	copy(out, buf[off:off+int(bodyLen)])
+	return out, nil
 }
 
 // encodedEventsSize returns the exact encoded byte size for evts (0 when empty)
 // without allocating.
-func encodedEventsSize(evts []json.RawMessage) (int, error) {
+func encodedEventsSize(evts [][]byte) (int, error) {
 	if len(evts) == 0 {
 		return 0, nil
 	}
@@ -1932,9 +1587,9 @@ func encodedEventsSize(evts []json.RawMessage) (int, error) {
 	return size, nil
 }
 
-// encodeEventsInto writes raw event JSON slices directly into dst (which must
-// have length >= encodedEventsSize(evts)) with zero heap allocations.
-func encodeEventsInto(dst []byte, evts []json.RawMessage) {
+// encodeEventsInto writes raw event slices directly into dst (which must have
+// length >= encodedEventsSize(evts)) with zero heap allocations.
+func encodeEventsInto(dst []byte, evts [][]byte) {
 	le := binary.LittleEndian
 	le.PutUint32(dst[0:4], uint32(len(evts)))
 	off := 4
@@ -1946,8 +1601,8 @@ func encodeEventsInto(dst []byte, evts []json.RawMessage) {
 	}
 }
 
-// encodeEvents stores raw event JSON slices without re-parsing on load.
-func encodeEvents(evts []json.RawMessage) ([]byte, error) {
+// encodeEvents stores raw event slices without re-parsing on load.
+func encodeEvents(evts [][]byte) ([]byte, error) {
 	size, err := encodedEventsSize(evts)
 	if err != nil || size == 0 {
 		return nil, err
@@ -1957,9 +1612,9 @@ func encodeEvents(evts []json.RawMessage) ([]byte, error) {
 	return buf, nil
 }
 
-func decodeEvents(buf []byte) ([]json.RawMessage, error) {
+func decodeEvents(buf []byte) ([][]byte, error) {
 	if len(buf) == 0 {
-		return []json.RawMessage{}, nil
+		return [][]byte{}, nil
 	}
 	if len(buf) < 4 {
 		return nil, ErrCorruptFrame
@@ -1970,7 +1625,7 @@ func decodeEvents(buf []byte) ([]json.RawMessage, error) {
 	if n*4 > uint64(len(buf)-off) {
 		return nil, ErrCorruptFrame
 	}
-	out := make([]json.RawMessage, int(n))
+	out := make([][]byte, int(n))
 	for i := range out {
 		if len(buf)-off < 4 {
 			return nil, ErrCorruptFrame
@@ -1988,8 +1643,8 @@ func decodeEvents(buf []byte) ([]json.RawMessage, error) {
 	return out, nil
 }
 
-// encodeStepInputs encodes a stepID -> raw JSON map into a compact blob.
-func encodeStepInputs(inputs map[string]json.RawMessage) ([]byte, error) {
+// encodeStepInputs encodes an itemID -> raw bytes map into a compact blob.
+func encodeStepInputs(inputs map[string][]byte) ([]byte, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
@@ -2023,9 +1678,9 @@ func encodeStepInputs(inputs map[string]json.RawMessage) ([]byte, error) {
 	return buf, nil
 }
 
-func decodeStepInputs(buf []byte) (map[string]json.RawMessage, error) {
+func decodeStepInputs(buf []byte) (map[string][]byte, error) {
 	if len(buf) == 0 {
-		return map[string]json.RawMessage{}, nil
+		return map[string][]byte{}, nil
 	}
 	if len(buf) < 4 {
 		return nil, ErrCorruptFrame
@@ -2036,7 +1691,7 @@ func decodeStepInputs(buf []byte) (map[string]json.RawMessage, error) {
 	if n*6 > uint64(len(buf)-off) {
 		return nil, ErrCorruptFrame
 	}
-	out := make(map[string]json.RawMessage, int(n))
+	out := make(map[string][]byte, int(n))
 	for i := uint64(0); i < n; i++ {
 		if len(buf)-off < 2 {
 			return nil, ErrCorruptFrame
@@ -2583,28 +2238,6 @@ func decodeMailboxState(buf []byte) (*storedMailboxState, error) {
 		}
 	}
 	return st, nil
-}
-
-// normalizeEvents validates raw event JSON payloads on the zero-copy hot path:
-// nil slices normalize to non-nil empty []json.RawMessage{} ("[]", EventSize == 2),
-// empty/nil or invalid-JSON elements return an error, and valid raw payloads are
-// preserved verbatim without re-marshaling so Create incurs zero JSON-encoding
-// heap allocations. EventSize is computed in a single pass.
-func normalizeEvents(in []json.RawMessage) ([]json.RawMessage, int, error) {
-	if len(in) == 0 {
-		return []json.RawMessage{}, 2, nil // "[]"
-	}
-	eventSize := 2 + len(in) - 1 // '[' + ']' + commas
-	for i, raw := range in {
-		if len(raw) == 0 {
-			return nil, 0, errors.New("statestore/engine: empty or nil event")
-		}
-		if !json.Valid(raw) {
-			return nil, 0, fmt.Errorf("statestore/engine: invalid event[%d] JSON", i)
-		}
-		eventSize += len(raw)
-	}
-	return in, eventSize, nil
 }
 
 // freeRunChunks releases 100% of slab chunks owned by a run (including all

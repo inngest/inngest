@@ -395,6 +395,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	tc := newTCPTestCluster(t, 8, 4)
 	ctx := context.Background()
 	c := tc.client
+	svc := extSvc(c)
 
 	nowMS := uint64(time.Now().UnixMilli())
 	id := makeNowRunID(nowMS, 1)
@@ -437,20 +438,20 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("created EventID mismatch: got %s want %s", created.Metadata.Config.EventID(), id.RunID)
 	}
 
-	exists, err := c.Exists(ctx, id)
+	exists, err := c.RecordExists(ctx, id.RunID)
 	if err != nil || !exists {
 		t.Fatalf("Exists: got (%v, %v), want (true, nil)", exists, err)
 	}
 
 	// LoadMetadata (normal and OmitStackAndStepMetrics).
-	md, err := c.LoadMetadata(ctx, id)
+	md, err := svc.LoadMetadata(ctx, id)
 	if err != nil {
 		t.Fatalf("LoadMetadata: %v", err)
 	}
 	if md.Config.FunctionVersion != 3 || md.Config.FunctionSlug() != "app-fn" {
 		t.Fatalf("LoadMetadata config mismatch: %+v", md.Config)
 	}
-	mdOmit, err := c.LoadMetadata(ctx, id, statev2.OmitStackAndStepMetrics())
+	mdOmit, err := svc.LoadMetadata(ctx, id, statev2.OmitStackAndStepMetrics())
 	if err != nil {
 		t.Fatalf("LoadMetadata(OmitStackAndStepMetrics): %v", err)
 	}
@@ -459,72 +460,72 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// LoadEvents, LoadStepInputs, LoadSteps.
-	evts, err := c.LoadEvents(ctx, id)
+	evts, err := svc.LoadEvents(ctx, id)
 	if err != nil || len(evts) != 1 {
 		t.Fatalf("LoadEvents: got len=%d err=%v", len(evts), err)
 	}
-	inputs, err := c.LoadStepInputs(ctx, id)
+	inputs, err := svc.LoadStepInputs(ctx, id)
 	if err != nil || len(inputs) != 1 || string(inputs["input-step"]) != `{"prompt":"hello"}` {
 		t.Fatalf("LoadStepInputs: got %v err=%v", inputs, err)
 	}
 
 	// SavePending + LoadPending.
-	if err := c.SavePending(ctx, id, []string{"step-small", "step-bulk"}); err != nil {
+	if err := svc.SavePending(ctx, id, []string{"step-small", "step-bulk"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	pending, err := c.LoadPending(ctx, id)
+	pending, err := svc.LoadPending(ctx, id)
 	if err != nil || !slices.Contains(pending, "step-small") || !slices.Contains(pending, "step-bulk") {
 		t.Fatalf("LoadPending mismatch: %v err=%v", pending, err)
 	}
 
-	// SaveStep small + idempotent retry + duplicate conflict + bulk (>256 KiB).
-	hasPending, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0, "")
-	if err != nil || !hasPending {
-		t.Fatalf("SaveStep small: got (%v, %v), want (true, nil)", hasPending, err)
+	// AppendItem small + idempotent retry + duplicate conflict + bulk (>256 KiB).
+	smallRes, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"ok"}`)})
+	if err != nil || !smallRes.HasPending {
+		t.Fatalf("SaveStep small: got (%v, %v), want (true, nil)", smallRes.HasPending, err)
 	}
-	hasPendingDup, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"ok"}`), 0, "")
-	if !errors.Is(err, statestore.ErrIdempotentItem) || !hasPendingDup {
-		t.Fatalf("SaveStep idempotent retry: got (%v, %v), want (true, ErrIdempotentItem)", hasPendingDup, err)
+	dupRes, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"ok"}`)})
+	if !errors.Is(err, statestore.ErrIdempotentItem) || !dupRes.HasPending {
+		t.Fatalf("SaveStep idempotent retry: got (%v, %v), want (true, ErrIdempotentItem)", dupRes.HasPending, err)
 	}
-	if _, err := c.SaveStep(ctx, id, "step-small", []byte(`{"result":"conflict"}`), 0, ""); !errors.Is(err, statestore.ErrDuplicateItem) {
+	if _, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"conflict"}`)}); !errors.Is(err, statestore.ErrDuplicateItem) {
 		t.Fatalf("SaveStep duplicate conflict: got %v, want ErrDuplicateItem", err)
 	}
 
 	// Bulk step (>256 KiB) exercises CallBulk over TCP.
 	bigText := bytes.Repeat([]byte("A"), 300<<10)
 	bulkJSON := append(append([]byte(`{"blob":"`), bigText...), []byte(`"}`)...)
-	hasPendingBulk, err := c.SaveStep(ctx, id, "step-bulk", bulkJSON, 0, "")
-	if err != nil || hasPendingBulk {
-		t.Fatalf("SaveStep bulk: got (%v, %v), want (false, nil)", hasPendingBulk, err)
+	bulkRes, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-bulk", Data: bulkJSON})
+	if err != nil || bulkRes.HasPending {
+		t.Fatalf("SaveStep bulk: got (%v, %v), want (false, nil)", bulkRes.HasPending, err)
 	}
 	if tc.clientTr.Stats().BulkRequests == 0 {
 		t.Fatalf("expected BulkRequests > 0 after >256KiB SaveStep")
 	}
 
 	// LoadSteps, LoadStepsWithIDs, LoadStack, LoadState.
-	allSteps, err := c.LoadSteps(ctx, id)
+	allSteps, err := svc.LoadSteps(ctx, id)
 	if err != nil {
 		t.Fatalf("LoadSteps: %v", err)
 	}
 	if !bytes.Equal(allSteps["step-bulk"], bulkJSON) {
 		t.Fatalf("bulk step payload mismatch: got %d bytes want %d", len(allSteps["step-bulk"]), len(bulkJSON))
 	}
-	subset, err := c.LoadStepsWithIDs(ctx, id, []string{"step-small"})
+	subset, err := svc.LoadStepsWithIDs(ctx, id, []string{"step-small"})
 	if err != nil || len(subset) != 1 || string(subset["step-small"]) != `{"result":"ok"}` {
 		t.Fatalf("LoadStepsWithIDs: got %v err=%v", subset, err)
 	}
-	stack, err := c.LoadStack(ctx, id)
+	stack, err := svc.LoadStack(ctx, id)
 	if err != nil || !slices.Contains(stack, "step-small") || !slices.Contains(stack, "step-bulk") {
 		t.Fatalf("LoadStack: got %v err=%v", stack, err)
 	}
-	fullState, err := c.LoadState(ctx, id)
+	fullState, err := svc.LoadState(ctx, id)
 	if err != nil || len(fullState.Events) != 1 || len(fullState.Steps) < 3 {
 		t.Fatalf("LoadState: got events=%d steps=%d err=%v", len(fullState.Events), len(fullState.Steps), err)
 	}
 
 	// UpdateMetadata + IncrementMetadataSize.
 	newStart := time.Unix(int64(nowMS/1000)+5, 0).UTC()
-	if err := c.UpdateMetadata(ctx, id, statev2.MutableConfig{
+	if err := svc.UpdateMetadata(ctx, id, statev2.MutableConfig{
 		StartedAt:      newStart,
 		RequestVersion: 3,
 		ForceStepPlan:  true,
@@ -532,10 +533,10 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateMetadata: %v", err)
 	}
-	if err := c.IncrementMetadataSize(ctx, id, 128); err != nil {
+	if err := svc.IncrementMetadataSize(ctx, id, 128); err != nil {
 		t.Fatalf("IncrementMetadataSize: %v", err)
 	}
-	md2, err := c.LoadMetadata(ctx, id)
+	md2, err := svc.LoadMetadata(ctx, id)
 	if err != nil {
 		t.Fatalf("LoadMetadata after update: %v", err)
 	}
@@ -554,7 +555,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// SubRecord lifecycle.
-	if err := c.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+	if err := c.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 		Record: statestore.SubRecord{
 			Label:   "app-on-defer",
 			Key:     "defer-hash-1",
@@ -569,14 +570,14 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutSubRecord: %v", err)
 	}
-	subs, err := c.LoadSubRecords(ctx, id)
-	if err != nil || len(subs) != 1 || string(subs["defer-hash-1"].Payload) != `{"x":1}` {
-		t.Fatalf("LoadSubRecords: got %+v err=%v", subs, err)
+	subSec, err := c.LoadSections(ctx, id.RunID, statestore.SectionSubRecords)
+	if err != nil || len(subSec.SubRecords) != 1 || subSec.SubRecords[0].Key != "defer-hash-1" || string(subSec.SubRecords[0].Payload) != `{"x":1}` {
+		t.Fatalf("LoadSubRecords: got %+v err=%v", subSec.SubRecords, err)
 	}
-	if err := c.SetSubRecordStatus(ctx, id, "defer-hash-1", uint8(enums.DeferStatusAborted), true); err != nil {
+	if err := c.SetSubRecordStatus(ctx, id.RunID, "defer-hash-1", uint8(enums.DeferStatusAborted), true); err != nil {
 		t.Fatalf("SetSubRecordStatus: %v", err)
 	}
-	if err := c.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+	if err := c.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 		Record: statestore.SubRecord{
 			Label:  "app-on-defer",
 			Key:    "defer-hash-rej",
@@ -586,7 +587,11 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutSubRecord rejected: %v", err)
 	}
-	subsMeta, err := c.LoadSubRecordsMeta(ctx, id)
+	subMetaSec, err := c.LoadSections(ctx, id.RunID, statestore.SectionSubRecordsMeta)
+	subsMeta := make(map[string]statestore.SubRecordMeta, len(subMetaSec.SubRecordsMeta))
+	for _, sm := range subMetaSec.SubRecordsMeta {
+		subsMeta[sm.Key] = sm
+	}
 	if err != nil || len(subsMeta) != 2 ||
 		subsMeta["defer-hash-1"].Status != uint8(enums.DeferStatusAborted) ||
 		subsMeta["defer-hash-rej"].Status != uint8(enums.DeferStatusRejected) {
@@ -594,7 +599,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// Mailbox lifecycle.
-	wake, err := c.RecordMailboxWait(ctx, id, statestore.MailboxWait{
+	wake, err := c.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{
 		WaitID:     "wait-1",
 		Mailbox:    "inbox-1",
 		SeenItemID: "pause-step-1",
@@ -603,11 +608,11 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	if err != nil || wake != nil {
 		t.Fatalf("RecordMailboxWait: got (%+v, %v), want (nil, nil)", wake, err)
 	}
-	waitSet, err := c.LoadMailboxWaits(ctx, id)
-	if err != nil || len(waitSet.Waits) != 1 {
-		t.Fatalf("LoadMailboxWaits: got %+v err=%v", waitSet, err)
+	waitSec, err := c.LoadSections(ctx, id.RunID, statestore.SectionMailboxWaits)
+	if err != nil || len(waitSec.MailboxWaits.Waits) != 1 {
+		t.Fatalf("LoadMailboxWaits: got %+v err=%v", waitSec.MailboxWaits, err)
 	}
-	msgWake, err := c.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+	msgWake, err := c.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
 		ItemID:  "inbox-msg-1",
 		Mailbox: "inbox-1",
 		Value:   []byte(`{"inngest/inbox":"inbox-1","event":{"name":"ping"}}`),
@@ -616,11 +621,11 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	if err != nil || msgWake == nil || msgWake.ItemID != "inbox-msg-1" {
 		t.Fatalf("SaveMailboxItem: got (%+v, %v)", msgWake, err)
 	}
-	if err := c.DeleteMailboxWait(ctx, id, "inbox-1", "wait-1"); err != nil {
+	if err := c.DeleteMailboxWait(ctx, id.RunID, "inbox-1", "wait-1"); err != nil {
 		t.Fatalf("DeleteMailboxWait: %v", err)
 	}
 	// TimeoutMailboxWait on a fresh wait.
-	if _, err := c.RecordMailboxWait(ctx, id, statestore.MailboxWait{
+	if _, err := c.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{
 		WaitID:     "wait-2",
 		Mailbox:    "inbox-2",
 		SeenItemID: "inbox-msg-1",
@@ -628,15 +633,15 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordMailboxWait wait-2: %v", err)
 	}
-	toWake, err := c.TimeoutMailboxWait(ctx, id, "inbox-2", "wait-2", []byte(`{"timedOut":true}`))
+	toWake, err := c.TimeoutMailboxWait(ctx, id.RunID, "inbox-2", "wait-2", []byte(`{"timedOut":true}`))
 	if err != nil || toWake == nil || !toWake.TimedOut {
 		t.Fatalf("TimeoutMailboxWait: got (%+v, %v)", toWake, err)
 	}
 	// CloseMailbox + ErrMailboxClosed parity.
-	if _, _, err := c.CloseMailbox(ctx, id, statestore.MailboxClose{ItemID: "close-inbox-1", Mailbox: "inbox-1"}); err != nil {
+	if _, _, err := c.CloseMailbox(ctx, id.RunID, statestore.MailboxClose{ItemID: "close-inbox-1", Mailbox: "inbox-1"}); err != nil {
 		t.Fatalf("CloseMailbox: %v", err)
 	}
-	if _, err := c.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+	if _, err := c.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
 		ItemID:  "inbox-msg-after-close",
 		Mailbox: "inbox-1",
 		Value:   []byte(`{"late":true}`),
@@ -645,7 +650,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// Composite LoadExecutionState with subset masks + RunLSN monotonicity.
-	esPartial, err := c.LoadExecutionState(ctx, id, cluster.MaskMetadata|cluster.MaskSubRecordsMeta|cluster.MaskMailboxWaits)
+	esPartial, err := svc.LoadExecutionState(ctx, id, cluster.MaskMetadata|cluster.MaskSubRecordsMeta|cluster.MaskMailboxWaits)
 	if err != nil {
 		t.Fatalf("LoadExecutionState partial: %v", err)
 	}
@@ -659,10 +664,10 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("unrequested fields should be nil in partial ExecutionState")
 	}
 
-	if _, err := c.SaveStep(ctx, id, "step-after-lsn", []byte(`{"v":2}`), 0, ""); err != nil {
+	if _, err := svc.SaveStep(ctx, id, "step-after-lsn", []byte(`{"v":2}`)); err != nil {
 		t.Fatalf("SaveStep after lsn: %v", err)
 	}
-	esFull, err := c.LoadExecutionState(ctx, id, cluster.MaskAll)
+	esFull, err := svc.LoadExecutionState(ctx, id, cluster.MaskAll)
 	if err != nil {
 		t.Fatalf("LoadExecutionState full: %v", err)
 	}
@@ -684,10 +689,10 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// Delete the run and verify finalization claim survives Delete.
-	if err := c.Delete(ctx, id); err != nil {
+	if err := svc.Delete(ctx, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	existsAfterDel, err := c.Exists(ctx, id)
+	existsAfterDel, err := c.RecordExists(ctx, id.RunID)
 	if err != nil || existsAfterDel {
 		t.Fatalf("Exists after Delete: got (%v, %v), want (false, nil)", existsAfterDel, err)
 	}
@@ -733,14 +738,14 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	migLoaded, err := c.LoadState(ctx, migID)
+	migLoaded, err := svc.LoadState(ctx, migID)
 	if err != nil || string(migLoaded.Steps["m1"]) != `{"ok":1}` {
 		t.Fatalf("LoadState after Migrate: %+v err=%v", migLoaded, err)
 	}
-	if err := c.Delete(ctx, migID, statev2.WithIsMigration()); err != nil {
+	if err := svc.Delete(ctx, migID, statev2.WithIsMigration()); err != nil {
 		t.Fatalf("Delete(WithIsMigration): %v", err)
 	}
-	if ok, err := c.Exists(ctx, migID); err != nil || ok {
+	if ok, err := c.RecordExists(ctx, migID.RunID); err != nil || ok {
 		t.Fatalf("Exists after migration delete: got (%v, %v), want (false, nil)", ok, err)
 	}
 }
@@ -806,7 +811,7 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	if recovered.Metadata.ID.RunID != phantomRunID.RunID {
 		t.Fatalf("phantom recovery RunID=%s, want %s", recovered.Metadata.ID.RunID, phantomRunID.RunID)
 	}
-	if exists, err := c.Exists(ctx, phantomRunID); err != nil || !exists {
+	if exists, err := c.RecordExists(ctx, phantomRunID.RunID); err != nil || !exists {
 		t.Fatalf("recovered phantom run should exist on RunShard: (%v, %v)", exists, err)
 	}
 	// A subsequent Create with the same key now returns ErrIdentifierExists with phantomRunID.
@@ -818,7 +823,7 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 	}
 
 	// 3. Delete -> async IdemTombstone propagated to IdemShard -> Create returns ErrTombstoned.
-	if err := c.Delete(ctx, id1); err != nil {
+	if err := extSvc(c).Delete(ctx, id1); err != nil {
 		t.Fatalf("Delete id1: %v", err)
 	}
 	idemRow1, _ := tbl.RouteIdem(acctStr, "idem-dup-key")
@@ -845,7 +850,7 @@ func TestIdemShardsTwoStepCreateAndRecovery(t *testing.T) {
 		}
 		return nil
 	})
-	if err := c.Delete(ctx, idDef); err != nil {
+	if err := extSvc(c).Delete(ctx, idDef); err != nil {
 		t.Fatalf("Delete idDef: %v", err)
 	}
 
@@ -1005,10 +1010,10 @@ func TestAdminDrainAndAddEpoch(t *testing.T) {
 	if gotShard, gotEp, ok := c.Table().RouteRun(oldRunID.RunID); !ok || gotEp.EpochID != 1 || gotShard.ShardID != oldShard.ShardID {
 		t.Fatalf("oldRunID routing changed unexpectedly: shard=%d epoch=%d", gotShard.ShardID, gotEp.EpochID)
 	}
-	if ok, err := c.Exists(ctx, oldRunID); err != nil || !ok {
+	if ok, err := c.RecordExists(ctx, oldRunID.RunID); err != nil || !ok {
 		t.Fatalf("oldRunID should remain readable after epoch 2 activation: (%v, %v)", ok, err)
 	}
-	if ok, err := c.Exists(ctx, newRunID); err != nil || !ok {
+	if ok, err := c.RecordExists(ctx, newRunID.RunID); err != nil || !ok {
 		t.Fatalf("newRunID should exist on epoch 2 shard: (%v, %v)", ok, err)
 	}
 }
@@ -1031,7 +1036,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 		if _, err := extCreate(ctx, c, makeClusterCreateState(id, fmt.Sprintf("admin-seed-%d", i))); err != nil {
 			t.Fatalf("seed Create %d: %v", i, err)
 		}
-		if _, err := c.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"idx":%d}`, i)), 0, ""); err != nil {
+		if _, err := extSvc(c).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"idx":%d}`, i))); err != nil {
 			t.Fatalf("seed SaveStep %d: %v", i, err)
 		}
 		sr, _, _ := tbl.RouteRun(id.RunID)
@@ -1124,12 +1129,12 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 			default:
 			}
 			stepNum++
-			if _, err := c.LoadMetadata(ctx, targetRun); err != nil {
+			if _, err := extSvc(c).LoadMetadata(ctx, targetRun); err != nil {
 				clientErrMu.Lock()
 				clientErrs = append(clientErrs, fmt.Errorf("LoadMetadata #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
 			}
-			if _, err := c.SaveStep(ctx, targetRun, fmt.Sprintf("transfer-step-%d", stepNum), []byte(`{"ok":true}`), 0, ""); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
+			if _, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: targetRun.RunID, ItemID: fmt.Sprintf("transfer-step-%d", stepNum), Data: []byte(`{"ok":true}`)}); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
 				clientErrMu.Lock()
 				clientErrs = append(clientErrs, fmt.Errorf("SaveStep #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
@@ -1209,7 +1214,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 
 	// Verify EVERY run seeded on targetShard is readable after the move!
 	for _, rid := range runsByShard[targetShard] {
-		st, err := c.LoadState(ctx, rid)
+		st, err := extSvc(c).LoadState(ctx, rid)
 		if err != nil {
 			t.Fatalf("LoadState(%s) after MoveShard: %v", rid.RunID, err)
 		}
@@ -1332,11 +1337,11 @@ func TestClientCodecRoundTrip(t *testing.T) {
 	// UpdateStack codec.
 	usReq := cluster.UpdateStackReq{
 		Header: cluster.ClientHeader{ShardID: 2, Epoch: 1, TableVersion: 3},
-		ID:     makeNowRunID(1_750_000_000_000, 7),
+		ID:     makeNowRunID(1_750_000_000_000, 7).RunID,
 		Stack:  []string{"a", "b"},
 	}
 	gotUS, err := cluster.DecodeUpdateStackReq(cluster.EncodeUpdateStackReq(usReq))
-	if err != nil || !slices.Equal(gotUS.Stack, usReq.Stack) || gotUS.ID.RunID != usReq.ID.RunID {
+	if err != nil || !slices.Equal(gotUS.Stack, usReq.Stack) || gotUS.ID != usReq.ID {
 		t.Fatalf("UpdateStackReq round-trip mismatch: %+v err=%v", gotUS, err)
 	}
 }
@@ -1360,7 +1365,7 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	md, err := c.LoadMetadata(ctx, id)
+	md, err := extSvc(c).LoadMetadata(ctx, id)
 	if err != nil {
 		t.Fatalf("LoadMetadata: %v", err)
 	}
@@ -1411,7 +1416,7 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 	// Verify Delete propagates the original RunID to the IdemShard tombstone so
 	// recreating the same idempotency key returns ErrIdentifierTombstone with
 	// the original deleted RunID.
-	if err := c.Delete(ctx, id); err != nil {
+	if err := extSvc(c).Delete(ctx, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	waitUntil(t, 3*time.Second, "idem tombstone propagated with original RunID", func() bool {
@@ -1456,17 +1461,17 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	mdBefore, err := c.LoadMetadata(ctx, id)
+	mdBefore, err := extSvc(c).LoadMetadata(ctx, id)
 	if err != nil {
 		t.Fatalf("LoadMetadata before: %v", err)
 	}
 
 	const delta = 1234
-	if _, err := c.SaveStep(ctx, id, "step-delta", []byte(`{"ok":true}`), delta, ""); err != nil {
+	if _, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-delta", Data: []byte(`{"ok":true}`), MetaSizeDelta: delta}); err != nil {
 		t.Fatalf("SaveStep with MetadataSizeDelta: %v", err)
 	}
 
-	mdAfter, err := c.LoadMetadata(ctx, id)
+	mdAfter, err := extSvc(c).LoadMetadata(ctx, id)
 	if err != nil {
 		t.Fatalf("LoadMetadata after: %v", err)
 	}
@@ -1493,7 +1498,7 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	}); err != nil {
 		t.Fatalf("Create (>256 KiB metadata): %v", err)
 	}
-	gotMD, err := c.LoadMetadata(ctx, bigID)
+	gotMD, err := extSvc(c).LoadMetadata(ctx, bigID)
 	if err != nil {
 		t.Fatalf("LoadMetadata (>256 KiB bulk fallback): %v", err)
 	}

@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,8 +10,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/google/uuid"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/oklog/ulid/v2"
@@ -25,7 +22,7 @@ var (
 )
 
 const (
-	coldMetaVersion uint16 = 1
+	coldMetaVersion uint16 = 2
 
 	// Flags inside decodedColdMeta.ColdFlags.
 	coldMetaFlagHasStepInputs    uint16 = 1 << 0
@@ -55,16 +52,11 @@ const (
 type decodedColdMeta struct {
 	HdrFlags        uint16
 	ColdFlags       uint16
+	UserFlags       uint8
 	RunID           ulid.ULID
-	FunctionID      uuid.UUID
-	AppID           uuid.UUID
-	EnvID           uuid.UUID
-	AccountID       uuid.UUID
-	FunctionVersion int64
-	RequestVersion  int64
+	AuxVersion      int64
 	MetadataSize    int64
 	StartedAtMS     int64
-	ScheduledAtMS   int64
 	CreatedAtMS     int64
 	IdemExpiresAtMS int64
 	FlushedLSN      uint64
@@ -139,20 +131,15 @@ func encodeColdMetaBytes(m *decodedColdMeta) ([]byte, error) {
 		coldFlags |= coldMetaFlagHasIdemExpiresAt
 	}
 
-	buf := make([]byte, 0, 184+len(m.MetaAux)+len(m.Pending)+len(m.Inbox)+len(inlineStackBytes))
+	buf := make([]byte, 0, 108+len(m.MetaAux)+len(m.Pending)+len(m.Inbox)+len(inlineStackBytes))
 	buf = appendUint16(buf, coldMetaVersion)
 	buf = appendUint16(buf, m.HdrFlags)
 	buf = appendUint16(buf, coldFlags)
+	buf = append(buf, m.UserFlags)
 	buf = append(buf, m.RunID[:]...)
-	buf = append(buf, m.FunctionID[:]...)
-	buf = append(buf, m.AppID[:]...)
-	buf = append(buf, m.EnvID[:]...)
-	buf = append(buf, m.AccountID[:]...)
-	buf = appendUint64(buf, uint64(m.FunctionVersion))
-	buf = appendUint64(buf, uint64(m.RequestVersion))
+	buf = appendUint64(buf, uint64(m.AuxVersion))
 	buf = appendUint64(buf, uint64(m.MetadataSize))
 	buf = appendUint64(buf, uint64(m.StartedAtMS))
-	buf = appendUint64(buf, uint64(m.ScheduledAtMS))
 	buf = appendUint64(buf, uint64(m.CreatedAtMS))
 	buf = appendUint64(buf, m.FlushedLSN)
 	buf = appendUint32(buf, m.EventSize)
@@ -185,7 +172,7 @@ func encodeColdMetaBytes(m *decodedColdMeta) ([]byte, error) {
 }
 
 func decodeColdMetaBytes(src []byte) (*decodedColdMeta, error) {
-	if len(src) < 166 {
+	if len(src) < 99 {
 		return nil, ErrCorruptFrame
 	}
 	ver, off, err := readUint16(src, 0)
@@ -199,25 +186,19 @@ func decodeColdMetaBytes(src []byte) (*decodedColdMeta, error) {
 	if m.ColdFlags, off, err = readUint16(src, off); err != nil {
 		return nil, err
 	}
-	if len(src)-off < 80 {
+	if len(src)-off < 17 {
 		return nil, ErrCorruptFrame
 	}
+	m.UserFlags = src[off]
+	off++
 	copy(m.RunID[:], src[off:off+16])
-	copy(m.FunctionID[:], src[off+16:off+32])
-	copy(m.AppID[:], src[off+32:off+48])
-	copy(m.EnvID[:], src[off+48:off+64])
-	copy(m.AccountID[:], src[off+64:off+80])
-	off += 80
+	off += 16
 
 	var u uint64
 	if u, off, err = readUint64(src, off); err != nil {
 		return nil, err
 	}
-	m.FunctionVersion = int64(u)
-	if u, off, err = readUint64(src, off); err != nil {
-		return nil, err
-	}
-	m.RequestVersion = int64(u)
+	m.AuxVersion = int64(u)
 	if u, off, err = readUint64(src, off); err != nil {
 		return nil, err
 	}
@@ -226,10 +207,6 @@ func decodeColdMetaBytes(src []byte) (*decodedColdMeta, error) {
 		return nil, err
 	}
 	m.StartedAtMS = int64(u)
-	if u, off, err = readUint64(src, off); err != nil {
-		return nil, err
-	}
-	m.ScheduledAtMS = int64(u)
 	if u, off, err = readUint64(src, off); err != nil {
 		return nil, err
 	}
@@ -286,13 +263,7 @@ func decodeColdMetaBytes(src []byte) (*decodedColdMeta, error) {
 }
 
 func indexFlagsFromColdMeta(cm *decodedColdMeta) uint8 {
-	var f uint8
-	if cm.HdrFlags&hdrFlagHasAI != 0 {
-		f |= FlagHasAI
-	}
-	if cm.HdrFlags&hdrFlagForceStepPlan != 0 {
-		f |= FlagForceStepPlan
-	}
+	f := cm.UserFlags & (FlagUser0 | FlagUser1)
 	if cm.HdrFlags&hdrFlagStartedAtSet != 0 {
 		f |= FlagStartedAtSet
 	}
@@ -363,14 +334,14 @@ func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keys metaAuxKeys, keyT
 		lastTouchSec:    cm.LastTouchSec,
 		metadataSize:    clampUint32Cache(cm.MetadataSize),
 		stepCount:       satUint16(cm.StepCount),
-		reqVersion:      clampInt16Cache(cm.RequestVersion),
+		reqVersion:      clampInt16Cache(cm.AuxVersion),
 		flags:           indexFlagsFromColdMeta(cm),
 		deferCount:      satUint8(uint32(cm.DeferCount)),
 		pendingCount:    satUint8(uint32(cm.PendingCount)),
 		startedAtDelta:  startedAtDeltaSec(runID, cm.StartedAtMS, cm.HdrFlags&hdrFlagStartedAtSet != 0),
 		flushedLSN:      cm.FlushedLSN,
 		idemExpiresAtMS: expMS,
-		readMeta:        cm.HdrFlags&hdrFlagMigrated != 0 || len(keys.PrevLocalKeys) > 0 || len(keys.LocalKeys) > 1,
+		readMeta:        cm.HdrFlags&hdrFlagMigrated != 0 || len(keys.PrevKeys) > 0 || len(keys.LocalKeys) > 1,
 	}
 	if !sum.readMeta && len(keys.LocalKeys) == 1 {
 		sum.hasIdem = true
@@ -431,56 +402,23 @@ func decodeColdSummary(b *cold.Summary) (coldSummary, bool) {
 	return sum, true
 }
 
-func coldMetaToStateV2Metadata(cm *decodedColdMeta, stack []string, omitStackAndMetrics bool) (statev2.Metadata, error) {
-	cfg := statev2.Config{
-		FunctionVersion: int(cm.FunctionVersion),
-		RequestVersion:  int(cm.RequestVersion),
-		HasAI:           cm.HdrFlags&hdrFlagHasAI != 0,
-		ForceStepPlan:   cm.HdrFlags&hdrFlagForceStepPlan != 0,
+func coldMetaToRecordMeta(cm *decodedColdMeta) (statestore.RecordMeta, error) {
+	body, err := decodeMetaAuxBody(cm.MetaAux)
+	if err != nil {
+		return statestore.RecordMeta{}, err
 	}
-	if cm.HdrFlags&hdrFlagStartedAtSet != 0 {
-		cfg.StartedAt = time.UnixMilli(cm.StartedAtMS).UTC()
-	}
-	if cm.HdrFlags&hdrFlagScheduledAtSet != 0 {
-		cfg.ScheduledAt = time.UnixMilli(cm.ScheduledAtMS).UTC()
-	}
-	if len(cm.MetaAux) > 0 {
-		if err := decodeMetaAux(cm.MetaAux, &cfg); err != nil {
-			return statev2.Metadata{}, err
-		}
-	}
-	statev2.InitConfig(&cfg)
-
-	md := statev2.Metadata{
-		ID: statev2.ID{
-			RunID:      cm.RunID,
-			FunctionID: cm.FunctionID,
-			Tenant: statev2.Tenant{
-				AppID:     cm.AppID,
-				EnvID:     cm.EnvID,
-				AccountID: cm.AccountID,
-			},
-		},
-		Config: cfg,
-		Metrics: statev2.RunMetrics{
-			StateSize:          int(cm.StateSize),
-			EventSize:          int(cm.EventSize),
-			StepCount:          int(cm.StepCount),
-			MetadataSize:       int(cm.MetadataSize),
-			MetadataSizeLoaded: int(cm.MetadataSize),
-		},
-	}
-	if omitStackAndMetrics {
-		md.Stack = nil
-		md.Metrics.StepCount = 0
-		md.Metrics.StateSize = 0
-	} else {
-		if stack == nil {
-			stack = []string{}
-		}
-		md.Stack = stack
-	}
-	return md, nil
+	return statestore.RecordMeta{
+		ID:           cm.RunID,
+		Body:         body,
+		MetaSize:     cm.MetadataSize,
+		AuxVersion:   cm.AuxVersion,
+		UserFlags:    cm.UserFlags,
+		StartedAtSet: cm.HdrFlags&hdrFlagStartedAtSet != 0,
+		StartedAtMS:  cm.StartedAtMS,
+		EventSize:    int(cm.EventSize),
+		StateSize:    int(cm.StateSize),
+		StepCount:    int(cm.StepCount),
+	}, nil
 }
 
 // --- Cold SubRecords Codec (isolated from Page 0) ---
@@ -842,16 +780,11 @@ func (e *Engine) buildColdRunDataLocked(
 	cm := &decodedColdMeta{
 		HdrFlags:        hdr.Flags &^ (hdrFlagColdDelta | hdrFlagColdHasStepInputs),
 		ColdFlags:       coldFlags,
+		UserFlags:       hdr.UserFlags,
 		RunID:           hdr.RunID,
-		FunctionID:      hdr.FunctionID,
-		AppID:           hdr.AppID,
-		EnvID:           hdr.EnvID,
-		AccountID:       hdr.AccountID,
-		FunctionVersion: hdr.FunctionVersion,
-		RequestVersion:  hdr.RequestVersion,
+		AuxVersion:      hdr.AuxVersion,
 		MetadataSize:    hdr.MetadataSize,
 		StartedAtMS:     hdr.StartedAtMS,
-		ScheduledAtMS:   hdr.ScheduledAtMS,
 		CreatedAtMS:     runCreatedAtMS(hdr.RunID, lastTouchSec),
 		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
 		FlushedLSN:      flushedLSN,
@@ -929,16 +862,11 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 	cm := &decodedColdMeta{
 		HdrFlags:        hdr.Flags &^ (hdrFlagColdDelta | hdrFlagColdHasStepInputs),
 		ColdFlags:       coldFlags,
+		UserFlags:       hdr.UserFlags,
 		RunID:           hdr.RunID,
-		FunctionID:      hdr.FunctionID,
-		AppID:           hdr.AppID,
-		EnvID:           hdr.EnvID,
-		AccountID:       hdr.AccountID,
-		FunctionVersion: hdr.FunctionVersion,
-		RequestVersion:  hdr.RequestVersion,
+		AuxVersion:      hdr.AuxVersion,
 		MetadataSize:    hdr.MetadataSize,
 		StartedAtMS:     hdr.StartedAtMS,
-		ScheduledAtMS:   hdr.ScheduledAtMS,
 		CreatedAtMS:     runCreatedAtMS(hdr.RunID, lastTouchSec),
 		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
 		FlushedLSN:      flushedLSN,
@@ -1169,7 +1097,7 @@ func (e *Engine) flushRunWithOpts(
 				newLoc, writeErr = e.cold.WriteRun(runData)
 			} else {
 				var baseStack []string
-				baseStack, writeErr = e.loadColdBaseStack(oldColdLoc)
+				baseStack, writeErr = e.loadColdBaseOrder(oldColdLoc)
 				if writeErr == nil {
 					baseLen := len(baseStack)
 					fullStack := make([]string, 0, baseLen+len(deltaSnap.deltaStack))
@@ -3004,9 +2932,8 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 
 type runIdemInfo struct {
 	localKeys       []statestore.Key128
-	prevLocalKeys   []statestore.Key128
 	globalKey       *statestore.GlobalKeyRef
-	prevGlobalKeys  []statestore.GlobalKeyRef
+	prevKeys        []prevKeyPair
 	idemExpiresAtMS int64
 	isMigrated      bool
 }
@@ -3225,23 +3152,18 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 	}
 
 	hdr := hotRunHeader{
-		Flags:           (cm.HdrFlags &^ (hdrFlagColdDelta | hdrFlagColdHasStepInputs)) | hdrFlagColdDelta,
-		RunID:           cm.RunID,
-		FunctionID:      cm.FunctionID,
-		AppID:           cm.AppID,
-		EnvID:           cm.EnvID,
-		AccountID:       cm.AccountID,
-		FunctionVersion: cm.FunctionVersion,
-		RequestVersion:  cm.RequestVersion,
-		MetadataSize:    cm.MetadataSize,
-		StartedAtMS:     cm.StartedAtMS,
-		ScheduledAtMS:   cm.ScheduledAtMS,
-		EventSize:       cm.EventSize,
-		StateSize:       cm.StateSize,
-		StepCount:       cm.StepCount,
-		DeferAggBytes:   cm.DeferAggBytes,
-		DeferCount:      cm.DeferCount,
-		PendingCount:    cm.PendingCount,
+		Flags:         (cm.HdrFlags &^ (hdrFlagColdDelta | hdrFlagColdHasStepInputs)) | hdrFlagColdDelta,
+		UserFlags:     cm.UserFlags,
+		RunID:         cm.RunID,
+		AuxVersion:    cm.AuxVersion,
+		MetadataSize:  cm.MetadataSize,
+		StartedAtMS:   cm.StartedAtMS,
+		EventSize:     cm.EventSize,
+		StateSize:     cm.StateSize,
+		StepCount:     cm.StepCount,
+		DeferAggBytes: cm.DeferAggBytes,
+		DeferCount:    cm.DeferCount,
+		PendingCount:  cm.PendingCount,
 	}
 	if cm.ColdFlags&coldMetaFlagHasStepInputs != 0 {
 		hdr.Flags |= hdrFlagColdHasStepInputs
@@ -3464,71 +3386,7 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 
 // --- Cold & Merged Read Helpers ---
 
-func (e *Engine) loadColdMetadata(loc cold.ColdLoc, omitStackAndMetrics bool) (statev2.Metadata, error) {
-	if e.cold == nil {
-		return statev2.Metadata{}, ErrColdNotConfigured
-	}
-	rawMeta, err := e.coldReadMetadata(loc)
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	if omitStackAndMetrics {
-		return coldMetaToStateV2Metadata(cm, nil, true)
-	}
-	if cm.ColdFlags&coldMetaFlagInlineStack != 0 {
-		return coldMetaToStateV2Metadata(cm, cm.InlineStack, false)
-	}
-	stack, err := e.coldReadStack(loc)
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	return coldMetaToStateV2Metadata(cm, stack, false)
-}
-
-func (e *Engine) loadColdBaseStack(loc cold.ColdLoc) ([]string, error) {
-	if e.cold == nil {
-		return nil, ErrColdNotConfigured
-	}
-	rawMeta, err := e.coldReadMetadata(loc)
-	if err != nil {
-		return nil, err
-	}
-	cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
-	if err != nil {
-		return nil, err
-	}
-	if cm.ColdFlags&coldMetaFlagInlineStack != 0 {
-		if cm.InlineStack == nil {
-			return []string{}, nil
-		}
-		return cm.InlineStack, nil
-	}
-	stack, err := e.coldReadStack(loc)
-	if err != nil {
-		return nil, err
-	}
-	if stack == nil {
-		return []string{}, nil
-	}
-	return stack, nil
-}
-
-func (e *Engine) loadColdEvents(loc cold.ColdLoc) ([]json.RawMessage, error) {
-	if e.cold == nil {
-		return nil, ErrColdNotConfigured
-	}
-	run, err := e.coldReadRun(loc)
-	if err != nil {
-		return nil, err
-	}
-	return decodeEvents(run.EventsBytes)
-}
-
-func (e *Engine) loadColdStepInputs(loc cold.ColdLoc) (map[string]json.RawMessage, error) {
+func (e *Engine) loadColdStepInputs(loc cold.ColdLoc) (map[string][]byte, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
@@ -3541,14 +3399,14 @@ func (e *Engine) loadColdStepInputs(loc cold.ColdLoc) (map[string]json.RawMessag
 		return nil, err
 	}
 	if cm.ColdFlags&coldMetaFlagHasStepInputs == 0 {
-		return map[string]json.RawMessage{}, nil
+		return map[string][]byte{}, nil
 	}
 	rawStepIn, err := e.coldReadStepInputs(loc)
 	if err != nil {
 		return nil, err
 	}
 	if len(rawStepIn) == 0 {
-		return map[string]json.RawMessage{}, nil
+		return map[string][]byte{}, nil
 	}
 	return decodeStepInputs(rawStepIn)
 }
@@ -3565,7 +3423,7 @@ func (e *Engine) loadColdStepInputLen(loc cold.ColdLoc, stepID string) (int, boo
 	return len(raw), true, nil
 }
 
-func mergeColdRunStepsInto(run *cold.ColdRunData, dst map[string]json.RawMessage) error {
+func mergeColdRunStepsInto(run *cold.ColdRunData, dst map[string][]byte) error {
 	if len(run.StepInBytes) > 0 {
 		inputs, err := decodeStepInputs(run.StepInBytes)
 		if err != nil {
@@ -3591,26 +3449,11 @@ func mergeColdRunStepsInto(run *cold.ColdRunData, dst map[string]json.RawMessage
 	return nil
 }
 
-func (e *Engine) loadColdSteps(loc cold.ColdLoc) (map[string]json.RawMessage, error) {
+func (e *Engine) loadColdStepsWithIDs(loc cold.ColdLoc, stepIDs []string) (map[string][]byte, error) {
 	if e.cold == nil {
 		return nil, ErrColdNotConfigured
 	}
-	run, err := e.coldReadRun(loc)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]json.RawMessage, len(run.Steps))
-	if err := mergeColdRunStepsInto(run, out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (e *Engine) loadColdStepsWithIDs(loc cold.ColdLoc, stepIDs []string) (map[string]json.RawMessage, error) {
-	if e.cold == nil {
-		return nil, ErrColdNotConfigured
-	}
-	out := make(map[string]json.RawMessage)
+	out := make(map[string][]byte)
 	if len(stepIDs) == 0 {
 		return out, nil
 	}
@@ -3622,92 +3465,6 @@ func (e *Engine) loadColdStepsWithIDs(loc cold.ColdLoc, stepIDs []string) (map[s
 		cp := make([]byte, len(st.Data))
 		copy(cp, st.Data)
 		out[st.ID] = cp
-	}
-	return out, nil
-}
-
-func (e *Engine) loadColdPending(loc cold.ColdLoc) ([]string, error) {
-	if e.cold == nil {
-		return nil, ErrColdNotConfigured
-	}
-	rawMeta, err := e.coldReadMetadata(loc)
-	if err != nil {
-		return nil, err
-	}
-	cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
-	if err != nil {
-		return nil, err
-	}
-	if len(cm.Pending) == 0 {
-		return []string{}, nil
-	}
-	return decodePendingSet(cm.Pending)
-}
-
-func (e *Engine) loadColdSubRecords(loc cold.ColdLoc) (map[string]statestore.SubRecord, error) {
-	if e.cold == nil {
-		return nil, ErrColdNotConfigured
-	}
-	buf, err := e.coldReadDefers(loc)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]statestore.SubRecord)
-	if len(buf) == 0 {
-		return out, nil
-	}
-	entries, err := decodeColdSubRecords(buf)
-	if err != nil {
-		return nil, err
-	}
-	for _, cs := range entries {
-		var payload []byte
-		if len(cs.Payload) > 0 {
-			payload = append([]byte(nil), cs.Payload...)
-		}
-		var meta []byte
-		if cs.HasMeta && len(cs.Meta) > 0 {
-			meta = append([]byte(nil), cs.Meta...)
-		}
-		out[cs.Key] = statestore.SubRecord{
-			Key:     cs.Key,
-			Label:   cs.Label,
-			Status:  cs.Status,
-			Meta:    meta,
-			Payload: payload,
-		}
-	}
-	return out, nil
-}
-
-func (e *Engine) loadColdSubRecordsMeta(loc cold.ColdLoc) (map[string]statestore.SubRecordMeta, error) {
-	if e.cold == nil {
-		return nil, ErrColdNotConfigured
-	}
-	buf, err := e.coldReadDefers(loc)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]statestore.SubRecordMeta)
-	if len(buf) == 0 {
-		return out, nil
-	}
-	entries, err := decodeColdSubRecords(buf)
-	if err != nil {
-		return nil, err
-	}
-	for _, cs := range entries {
-		var meta []byte
-		if cs.HasMeta && len(cs.Meta) > 0 {
-			meta = append([]byte(nil), cs.Meta...)
-		}
-		out[cs.Key] = statestore.SubRecordMeta{
-			Key:     cs.Key,
-			Label:   cs.Label,
-			Status:  cs.Status,
-			HasMeta: cs.HasMeta && len(meta) > 0,
-			Meta:    meta,
-		}
 	}
 	return out, nil
 }
@@ -3752,59 +3509,6 @@ func storedMailboxToWaitSet(ist *storedMailboxState) statestore.MailboxWaitSet {
 	}
 }
 
-func (e *Engine) loadColdMailboxWaits(loc cold.ColdLoc) (statestore.MailboxWaitSet, error) {
-	if e.cold == nil {
-		return statestore.MailboxWaitSet{}, ErrColdNotConfigured
-	}
-	rawMeta, err := e.coldReadMetadata(loc)
-	if err != nil {
-		return statestore.MailboxWaitSet{}, err
-	}
-	cm, err := decodeColdMetaBytes(rawMeta.MetaBytes)
-	if err != nil {
-		return statestore.MailboxWaitSet{}, err
-	}
-	if len(cm.Inbox) == 0 {
-		return statestore.MailboxWaitSet{}, nil
-	}
-	ist, err := decodeMailboxState(cm.Inbox)
-	if err != nil {
-		return statestore.MailboxWaitSet{}, err
-	}
-	return storedMailboxToWaitSet(ist), nil
-}
-
-func (e *Engine) loadColdState(loc cold.ColdLoc) (statev2.State, error) {
-	if e.cold == nil {
-		return statev2.State{}, ErrColdNotConfigured
-	}
-	run, err := e.coldReadRun(loc)
-	if err != nil {
-		return statev2.State{}, err
-	}
-	cm, err := decodeColdMetaBytes(run.MetaBytes)
-	if err != nil {
-		return statev2.State{}, err
-	}
-	md, err := coldMetaToStateV2Metadata(cm, run.StackIDs, false)
-	if err != nil {
-		return statev2.State{}, err
-	}
-	evts, err := decodeEvents(run.EventsBytes)
-	if err != nil {
-		return statev2.State{}, err
-	}
-	steps := make(map[string]json.RawMessage, len(run.Steps))
-	if err := mergeColdRunStepsInto(run, steps); err != nil {
-		return statev2.State{}, err
-	}
-	return statev2.State{
-		Metadata: md,
-		Events:   evts,
-		Steps:    steps,
-	}, nil
-}
-
 func (e *Engine) extractIdemInfoFromCold(loc cold.ColdLoc) (runIdemInfo, error) {
 	if e.cold == nil {
 		return runIdemInfo{}, ErrColdNotConfigured
@@ -3827,9 +3531,8 @@ func (e *Engine) extractIdemInfoFromCold(loc cold.ColdLoc) (runIdemInfo, error) 
 	}
 	return runIdemInfo{
 		localKeys:       auxKeys.LocalKeys,
-		prevLocalKeys:   auxKeys.PrevLocalKeys,
 		globalKey:       auxKeys.GlobalKey,
-		prevGlobalKeys:  auxKeys.PrevGlobalKeys,
+		prevKeys:        auxKeys.PrevKeys,
 		idemExpiresAtMS: idemExpMS,
 		isMigrated:      cm.HdrFlags&hdrFlagMigrated != 0,
 	}, nil

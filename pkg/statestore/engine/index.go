@@ -37,12 +37,12 @@ const (
 	TierTombstone        uint8 = 5
 
 	// Bit flags stored in RunIndexEntry.Flags.
-	FlagHasAI         uint8 = 1 << 0
-	FlagForceStepPlan uint8 = 1 << 1
-	FlagStartedAtSet  uint8 = 1 << 2
-	FlagHasDefers     uint8 = 1 << 3
-	FlagHasInbox      uint8 = 1 << 4
-	FlagHasPauses     uint8 = 1 << 5
+	FlagUser0        uint8 = 1 << 0
+	FlagUser1        uint8 = 1 << 1
+	FlagStartedAtSet uint8 = 1 << 2
+	FlagHasDefers    uint8 = 1 << 3
+	FlagHasInbox     uint8 = 1 << 4
+	FlagHasPauses    uint8 = 1 << 5
 
 	// Upper bounds to prevent signed int / uint32 overflow in constructor math.
 	maxIndexSprigs = 1 << 20 // 1,048,576 sprigs

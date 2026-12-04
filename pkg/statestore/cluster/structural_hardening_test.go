@@ -247,7 +247,7 @@ func TestUnmountForgetWALAndReassignForcesCleanFullCatchup(t *testing.T) {
 	})
 
 	for i, id := range append(beforeIDs, afterIDs...) {
-		ex, err := nodes[removedID].Engine(sid).Exists(ctx, id)
+		ex, err := nodes[removedID].Engine(sid).RecordExists(ctx, id.RunID)
 		require.NoError(t, err, "run %d", i)
 		require.True(t, ex, "committed run %d missing after unmount+forgetWAL+reassign", i)
 	}
@@ -655,7 +655,7 @@ func TestNonLeaderPrimaryForwardsTimeoutShrinkToLeaderController(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the write blocked on dead follower n1 did not commit after the shrink")
 	}
-	exists, err := n2.Engine(sid1).Exists(ctx, writeID)
+	exists, err := n2.Engine(sid1).RecordExists(ctx, writeID.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
 }

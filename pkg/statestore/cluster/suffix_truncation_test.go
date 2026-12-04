@@ -324,10 +324,10 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 	// Verify uncommitted LSN 4..5 are in F1's WAL yet invisible in F1's memory!
 	require.Equal(t, uint64(5), f1Node.eng.DurableLSN())
 	require.Equal(t, uint64(3), f1Node.eng.AppliedLSN())
-	ex4, err := f1Node.eng.Exists(ctx, uncommRun4)
+	ex4, err := f1Node.eng.RecordExists(ctx, uncommRun4.RunID)
 	require.NoError(t, err)
 	require.False(t, ex4, "uncommitted LSN 4 must not be applied in F1 memory")
-	ex5, err := f1Node.eng.Exists(ctx, uncommRun5)
+	ex5, err := f1Node.eng.RecordExists(ctx, uncommRun5.RunID)
 	require.NoError(t, err)
 	require.False(t, ex5, "uncommitted LSN 5 must not be applied in F1 memory")
 	require.Equal(t, uint64(3), f2Node.eng.DurableLSN())
@@ -408,10 +408,10 @@ func TestRF3StaleTermSuffixTruncatedInBandWithoutFullCatchup(t *testing.T) {
 		{"term2RunA", term2RunA, true},
 		{"term2RunB", term2RunB, true},
 	} {
-		exF2, err := f2Node.eng.Exists(ctx, tc.id)
+		exF2, err := f2Node.eng.RecordExists(ctx, tc.id.RunID)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, exF2, "F2 Exists(%s)", tc.name)
-		exF1, err := f1Node.eng.Exists(ctx, tc.id)
+		exF1, err := f1Node.eng.RecordExists(ctx, tc.id.RunID)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, exF1, "F1 Exists(%s)", tc.name)
 	}
@@ -581,7 +581,7 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 	// Confirm restart replayed uncommitted LSN 4..5 into memory!
 	require.Equal(t, uint64(5), f1Restarted.eng.DurableLSN())
 	require.Equal(t, uint64(5), f1Restarted.eng.AppliedLSN())
-	ex4Before, err := f1Restarted.eng.Exists(ctx, uncommRun4)
+	ex4Before, err := f1Restarted.eng.RecordExists(ctx, uncommRun4.RunID)
 	require.NoError(t, err)
 	require.True(t, ex4Before, "restart WAL replay must have applied uncommitted LSN 4 to memory")
 
@@ -639,10 +639,10 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		{"uncommRun5", uncommRun5, false},
 		{"term2Run", term2Run, true},
 	} {
-		exF2, err := f2Node.eng.Exists(ctx, tc.id)
+		exF2, err := f2Node.eng.RecordExists(ctx, tc.id.RunID)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, exF2, "F2 Exists(%s)", tc.name)
-		exF1, err := f1Restarted.eng.Exists(ctx, tc.id)
+		exF1, err := f1Restarted.eng.RecordExists(ctx, tc.id.RunID)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, exF1, "F1 Exists(%s)", tc.name)
 	}

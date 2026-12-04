@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -26,7 +24,7 @@ const (
 )
 
 var (
-	_ statev2.MetadataSizeIncrementer = (*Client)(nil)
+	_ statestore.Store = (*Client)(nil)
 )
 
 // ClientConfig configures a State Store cluster Client.
@@ -541,28 +539,61 @@ func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow
 	}
 }
 
+// Close satisfies statestore.Store. The Client does not own its underlying
+// Transport or Coordinator, so Close is a no-op.
+func (c *Client) Close() error {
+	return nil
+}
+
 // --- Record operations ---
 
-// Create executes a 2-step idempotent record creation across IdemShards[]
-// (when keys.GlobalKey is non-nil) and RunShards[] with phantom-key recovery
-// and tombstone defense-in-depth.
-func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statestore.RecordKeys, itemTags map[string]string) (statev2.State, error) {
-	if len(s.Events) > 0 && s.SerializedEvents.Len() > 0 {
-		return statev2.State{}, errors.New("cluster: CreateState must not specify both Events and SerializedEvents")
+// CreateRecord creates a new record (ReplaceIfExists == false) or atomically
+// replaces an existing record snapshot (ReplaceIfExists == true).
+//
+// When ReplaceIfExists is false and req.Keys.GlobalKey is non-nil on a cluster
+// with IdemShards[], CreateRecord runs the 2-step global TTL key claim with
+// phantom-key recovery before routing to the owning record shard. When
+// ReplaceIfExists is true, global key claiming is skipped and the full record
+// snapshot is installed over the bulk lane.
+func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordReq) (statestore.RecordSections, error) {
+	if req.ID == (ulid.ULID{}) {
+		req.ID = req.Meta.ID
 	}
+	req.Meta.ID = req.ID
 
-	cs := s
-	cs.MaterializeEvents()
+	if req.ReplaceIfExists {
+		var outErr error
+		_, err := c.routeAndCall(
+			ctx,
+			c.routeRunFunc(req.ID),
+			MsgMigrateRun,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendCreateRunReq(dst, CreateRunReq{
+					Header: hdr,
+					Req:    req,
+				}), nil
+			},
+			true,
+			func(b []byte) (error, error) {
+				outErr = DecodeErrorResp(b)
+				return outErr, nil
+			},
+		)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		return statestore.RecordSections{}, outErr
+	}
 
 	tbl, err := c.ensureTable(ctx)
 	if err != nil {
-		return statev2.State{}, err
+		return statestore.RecordSections{}, err
 	}
 
 	forceBulk := false
-	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" && len(tbl.IdemShardIDs) > 0 {
-		ns := keys.GlobalKey.Namespace
-		gk := keys.GlobalKey.Key
+	if req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != "" && len(tbl.IdemShardIDs) > 0 {
+		ns := req.Keys.GlobalKey.Namespace
+		gk := req.Keys.GlobalKey.Key
 		var claimResp IdemClaimResp
 		_, err := c.routeAndCall(
 			ctx,
@@ -573,7 +604,7 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statest
 					Header:    hdr,
 					AccountID: ns,
 					IdemKey:   gk,
-					RunID:     cs.Metadata.ID.RunID,
+					RunID:     req.ID,
 				}), nil
 			},
 			false,
@@ -587,41 +618,39 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statest
 			},
 		)
 		if err != nil {
-			return statev2.State{}, err
+			return statestore.RecordSections{}, err
 		}
 		if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
-			return statev2.State{}, claimErr
+			return statestore.RecordSections{}, claimErr
 		}
 
 		switch claimResp.Status {
 		case IdemClaimTombstone:
-			return clientTombstoneState(cs.Metadata, claimResp.RunID), statestore.ErrTombstoned
+			return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
 		case IdemClaimExists:
-			// Switch target RunID to the previously claimed RunID and proceed to
-			// RunShard Create so phantom claims are recovered and live/deleted
-			// runs return their authoritative ErrAlreadyExists or
-			// ErrTombstoned response. Use the bulk lane because the
-			// existing run's metadata may exceed MaxSmallFrameBytes.
-			cs.Metadata.ID.RunID = claimResp.RunID
+			// Switch target ID to the previously claimed ID and proceed to
+			// RunShard CreateRecord so phantom claims are recovered and
+			// live/deleted records return their authoritative ErrAlreadyExists
+			// or ErrTombstoned response. Use the bulk lane because the
+			// existing record's metadata may exceed MaxSmallFrameBytes.
+			req.ID = claimResp.RunID
+			req.Meta.ID = claimResp.RunID
 			forceBulk = true
 		case IdemClaimCreated:
-			// Claim acquired for cs.Metadata.ID.RunID; proceed to RunShard Create.
+			// Claim acquired for req.ID; proceed to RunShard CreateRecord.
 		}
 	}
 
 	var resp CreateRunResp
 	_, err = c.routeAndCallWithPolicy(
 		ctx,
-		c.routeRunFunc(cs.Metadata.ID.RunID),
+		c.routeRunFunc(req.ID),
 		MsgCreateRun,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendCreateRunReq(dst, CreateRunReq{
-				Header:      hdr,
-				IfNotExists: true,
-				State:       cs,
-				Keys:        keys,
-				ItemTags:    itemTags,
-			})
+				Header: hdr,
+				Req:    req,
+			}), nil
 		},
 		forceBulk,
 		false,
@@ -635,29 +664,20 @@ func (c *Client) Create(ctx context.Context, s statev2.CreateState, keys statest
 		},
 	)
 	if err != nil {
-		return statev2.State{}, err
+		return statestore.RecordSections{}, err
 	}
-	return resp.State, DecodeWireError(resp.Err)
+	return resp.Sections, DecodeWireError(resp.Err)
 }
 
-func clientTombstoneState(md statev2.Metadata, origRunID ulid.ULID) statev2.State {
-	out := md
-	if origRunID != (ulid.ULID{}) {
-		out.ID.RunID = origRunID
-	}
-	statev2.InitConfig(&out.Config)
-	return statev2.State{Metadata: out}
-}
-
-// Exists checks whether a live run exists for id.
-func (c *Client) Exists(ctx context.Context, id statev2.ID) (bool, error) {
+// RecordExists checks whether a live record exists for id.
+func (c *Client) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
 	var (
 		out    bool
 		outErr error
 	)
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(id),
 		MsgExists,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
@@ -674,229 +694,20 @@ func (c *Client) Exists(ctx context.Context, id statev2.ID) (bool, error) {
 	return out, outErr
 }
 
-// LoadMetadata loads run metadata for id.
-func (c *Client) LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev2.LoadMetadataOption) (statev2.Metadata, error) {
-	lopts := statev2.ApplyLoadMetadataOpts(opts)
+// LoadSections fetches the sections selected by mask alongside the shard's
+// observed RunLSN in a single round trip.
+func (c *Client) LoadSections(ctx context.Context, id ulid.ULID, mask statestore.SectionMask) (statestore.RecordSections, error) {
+	forceBulk := mask&(statestore.SectionEvents|statestore.SectionItems|statestore.SectionItemInputs|statestore.SectionSubRecords|statestore.SectionSubRecordsMeta) != 0
 	var (
-		out    statev2.Metadata
+		out    statestore.RecordSections
 		outErr error
 	)
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadMetadata,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendLoadMetadataReq(dst, LoadMetadataReq{
-				Header:                  hdr,
-				ID:                      id,
-				OmitStackAndStepMetrics: lopts.OmitStackAndStepMetrics,
-			}), nil
-		},
-		false,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeMetadataResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return statev2.Metadata{}, err
-	}
-	return out, outErr
-}
-
-// LoadEvents loads the triggering events for id.
-func (c *Client) LoadEvents(ctx context.Context, id statev2.ID) ([]json.RawMessage, error) {
-	var (
-		out    []json.RawMessage
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadEvents,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
-		},
-		true,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeRawMessagesResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return out, outErr
-}
-
-// LoadSteps loads all step inputs and outputs for id.
-func (c *Client) LoadSteps(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
-	var (
-		out    map[string]json.RawMessage
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadSteps,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
-		},
-		true,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeRawMessageMapResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return out, outErr
-}
-
-// LoadStepInputs loads only step inputs for id.
-func (c *Client) LoadStepInputs(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
-	var (
-		out    map[string]json.RawMessage
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadStepInputs,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
-		},
-		true,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeRawMessageMapResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return out, outErr
-}
-
-// LoadStepsWithIDs loads the requested subset of steps for id.
-func (c *Client) LoadStepsWithIDs(ctx context.Context, id statev2.ID, stepIDs []string) (map[string]json.RawMessage, error) {
-	var (
-		out    map[string]json.RawMessage
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadStepsWithIDs,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeLoadStepsWithIDsReq(LoadStepsWithIDsReq{
-				Header:  hdr,
-				ID:      id,
-				StepIDs: stepIDs,
-			}), nil
-		},
-		true,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeRawMessageMapResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return out, outErr
-}
-
-// LoadStack loads the ordered step execution stack for id.
-func (c *Client) LoadStack(ctx context.Context, id statev2.ID) ([]string, error) {
-	var (
-		out    []string
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadStack,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
-		},
-		false,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeStringSliceResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return out, outErr
-}
-
-// LoadPending loads the set of pending step IDs for id.
-func (c *Client) LoadPending(ctx context.Context, id statev2.ID) ([]string, error) {
-	var (
-		out    []string
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadPending,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
-		},
-		false,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeStringSliceResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return out, outErr
-}
-
-// LoadState loads metadata, events, and all steps for id over the bulk lane.
-func (c *Client) LoadState(ctx context.Context, id statev2.ID) (statev2.State, error) {
-	var (
-		out    statev2.State
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
-		MsgLoadState,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
-		},
-		true,
-		func(b []byte) (error, error) {
-			out, outErr = DecodeLoadStateResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return statev2.State{}, err
-	}
-	return out, outErr
-}
-
-// LoadExecutionState fetches the components selected by mask alongside the
-// shard's observed RunLSN in a single round trip.
-func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask ExecutionStateMask) (ExecutionState, error) {
-	forceBulk := mask&(MaskEvents|MaskSteps|MaskStepInputs|MaskSubRecordsMeta) != 0
-	var (
-		out    ExecutionState
-		outErr error
-	)
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(id),
 		MsgLoadExecutionState,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendLoadExecutionStateReq(dst, LoadExecutionStateReq{
+			return appendLoadSectionsReq(dst, LoadSectionsReq{
 				Header: hdr,
 				ID:     id,
 				Mask:   mask,
@@ -904,36 +715,61 @@ func (c *Client) LoadExecutionState(ctx context.Context, id statev2.ID, mask Exe
 		},
 		forceBulk,
 		func(b []byte) (error, error) {
-			out, outErr = DecodeLoadExecutionStateResp(b)
+			out, outErr = DecodeLoadSectionsResp(b)
 			return outErr, nil
 		},
 	)
 	if err != nil {
-		return ExecutionState{}, err
+		return statestore.RecordSections{}, err
 	}
 	return out, outErr
 }
 
-// SaveStep persists step output for id. Payloads exceeding MaxSmallFrameBytes
+// LoadItemsByID loads the requested subset of items for id.
+func (c *Client) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []string) (map[string][]byte, error) {
+	var (
+		out    map[string][]byte
+		outErr error
+	)
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(id),
+		MsgLoadStepsWithIDs,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			return EncodeLoadStepsWithIDsReq(LoadStepsWithIDsReq{
+				Header:  hdr,
+				ID:      id,
+				ItemIDs: itemIDs,
+			}), nil
+		},
+		true,
+		func(b []byte) (error, error) {
+			out, outErr = DecodeByteMapResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return out, outErr
+}
+
+// AppendItem persists an item for req.ID. Payloads exceeding MaxSmallFrameBytes
 // automatically travel over CallBulk.
-func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, itemTag string) (bool, error) {
-	forceBulk := len(data) > MaxSmallFrameBytes
+func (c *Client) AppendItem(ctx context.Context, req statestore.AppendItemReq) (statestore.AppendItemResult, error) {
+	forceBulk := len(req.Data) > MaxSmallFrameBytes
 	var (
 		out    bool
 		outErr error
 	)
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(req.ID),
 		MsgSaveStep,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendSaveStepReq(dst, SaveStepReq{
-				Header:            hdr,
-				ID:                id,
-				StepID:            stepID,
-				Data:              data,
-				MetadataSizeDelta: metaSizeDelta,
-				ItemTag:           itemTag,
+				Header: hdr,
+				Req:    req,
 			}), nil
 		},
 		forceBulk,
@@ -943,17 +779,17 @@ func (c *Client) SaveStep(ctx context.Context, id statev2.ID, stepID string, dat
 		},
 	)
 	if err != nil {
-		return false, err
+		return statestore.AppendItemResult{}, err
 	}
-	return out, outErr
+	return statestore.AppendItemResult{HasPending: out}, outErr
 }
 
-// SavePending records pending step IDs for id.
-func (c *Client) SavePending(ctx context.Context, id statev2.ID, pending []string) error {
+// SetPending replaces the pending item IDs for id.
+func (c *Client) SetPending(ctx context.Context, id ulid.ULID, pending []string) error {
 	var outErr error
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(id),
 		MsgSavePending,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeSavePendingReq(SavePendingReq{
@@ -974,21 +810,22 @@ func (c *Client) SavePending(ctx context.Context, id statev2.ID, pending []strin
 	return outErr
 }
 
-// UpdateMetadata updates mutable configuration fields for id.
-func (c *Client) UpdateMetadata(ctx context.Context, id statev2.ID, config statev2.MutableConfig) error {
+// UpdateRecordMeta applies a MetaPatch to id.
+func (c *Client) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch statestore.MetaPatch) error {
+	forceBulk := len(patch.Body) > MaxSmallFrameBytes
 	var outErr error
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(id),
 		MsgUpdateMetadata,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeUpdateMetadataReq(UpdateMetadataReq{
 				Header: hdr,
 				ID:     id,
-				Config: config,
+				Patch:  patch,
 			}), nil
 		},
-		false,
+		forceBulk,
 		func(b []byte) (error, error) {
 			outErr = DecodeErrorResp(b)
 			return outErr, nil
@@ -1000,13 +837,13 @@ func (c *Client) UpdateMetadata(ctx context.Context, id statev2.ID, config state
 	return outErr
 }
 
-// IncrementMetadataSize atomically increments the cumulative metadata size
-// counter for id.
-func (c *Client) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta int) error {
+// IncrementMetaSize atomically increments the cumulative metadata size counter
+// for id.
+func (c *Client) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int64) error {
 	var outErr error
 	_, err := c.routeAndCallWithPolicy(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(id),
 		MsgIncrementMetadataSize,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeIncrementMetadataSizeReq(IncrementMetadataSizeReq{
@@ -1028,60 +865,21 @@ func (c *Client) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta
 	return outErr
 }
 
-// Delete removes run state for id and triggers asynchronous idempotency
-// tombstone propagation when not called with WithIsMigration.
-func (c *Client) Delete(ctx context.Context, id statev2.ID, opts ...statev2.DeleteOption) error {
-	dopts := statev2.ApplyDeleteOpts(opts)
+// DeleteRecord removes record state for req.ID and triggers asynchronous global
+// key tombstone propagation when req.SkipOutbox is false.
+func (c *Client) DeleteRecord(ctx context.Context, req statestore.DeleteRecordReq) error {
 	var outErr error
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(id.RunID),
+		c.routeRunFunc(req.ID),
 		MsgDeleteRun,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendDeleteRunReq(dst, DeleteRunReq{
-				Header:      hdr,
-				ID:          id,
-				IsMigration: dopts.IsMigration,
+				Header: hdr,
+				Req:    req,
 			}), nil
 		},
 		false,
-		func(b []byte) (error, error) {
-			outErr = DecodeErrorResp(b)
-			return outErr, nil
-		},
-	)
-	if err != nil {
-		return err
-	}
-	return outErr
-}
-
-// Migrate atomically installs a full record snapshot on the target run shard
-// over the bulk lane without claiming on IdemShard.
-func (c *Client) Migrate(
-	ctx context.Context,
-	s statev2.MigrateState,
-	keys statestore.RecordKeys,
-	subRecords []statestore.SubRecord,
-	mailboxWaits statestore.MailboxWaitSet,
-	itemTags map[string]string,
-) error {
-	var outErr error
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(s.Metadata.ID.RunID),
-		MsgMigrateRun,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeMigrateRunReq(MigrateRunReq{
-				Header:       hdr,
-				State:        s,
-				Keys:         keys,
-				SubRecords:   subRecords,
-				MailboxWaits: mailboxWaits,
-				ItemTags:     itemTags,
-			})
-		},
-		true,
 		func(b []byte) (error, error) {
 			outErr = DecodeErrorResp(b)
 			return outErr, nil
@@ -1189,7 +987,7 @@ func (c *Client) callSubRecordOp(ctx context.Context, req SubRecordOpReq, forceB
 	var resp SubRecordOpResp
 	_, err := c.routeAndCall(
 		ctx,
-		c.routeRunFunc(req.ID.RunID),
+		c.routeRunFunc(req.ID),
 		MsgDeferOp,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			r := req
@@ -1212,8 +1010,8 @@ func (c *Client) callSubRecordOp(ctx context.Context, req SubRecordOpReq, forceB
 	return resp, nil
 }
 
-// PutSubRecord persists a sub-record on the owning run shard under explicit caps.
-func (c *Client) PutSubRecord(ctx context.Context, id statev2.ID, req statestore.PutSubRecordReq) error {
+// PutSubRecord persists a sub-record on the owning record shard under explicit caps.
+func (c *Client) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.PutSubRecordReq) error {
 	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
 		SubOp: SubRecordOpPut,
 		ID:    id,
@@ -1227,7 +1025,7 @@ func (c *Client) PutSubRecord(ctx context.Context, id statev2.ID, req statestore
 
 // SetSubRecordStatus updates a sub-record's status byte atomically, optionally
 // freeing its payload blob chain when dropPayload is true.
-func (c *Client) SetSubRecordStatus(ctx context.Context, id statev2.ID, key string, status uint8, dropPayload bool) error {
+func (c *Client) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key string, status uint8, dropPayload bool) error {
 	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
 		SubOp:       SubRecordOpSetStatus,
 		ID:          id,
@@ -1241,37 +1039,13 @@ func (c *Client) SetSubRecordStatus(ctx context.Context, id statev2.ID, key stri
 	return DecodeWireError(resp.Err)
 }
 
-// LoadSubRecords loads all sub-records (including payloads) for id.
-func (c *Client) LoadSubRecords(ctx context.Context, id statev2.ID) (map[string]statestore.SubRecord, error) {
-	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
-		SubOp: SubRecordOpLoad,
-		ID:    id,
-	}, true)
-	if err != nil {
-		return nil, err
-	}
-	return resp.SubRecords, DecodeWireError(resp.Err)
-}
-
-// LoadSubRecordsMeta loads sub-record metadata without payloads for id.
-func (c *Client) LoadSubRecordsMeta(ctx context.Context, id statev2.ID) (map[string]statestore.SubRecordMeta, error) {
-	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
-		SubOp: SubRecordOpLoadMeta,
-		ID:    id,
-	}, true)
-	if err != nil {
-		return nil, err
-	}
-	return resp.SubRecordsMeta, DecodeWireError(resp.Err)
-}
-
 // --- Mailbox operations ---
 
 func (c *Client) callMailboxOp(ctx context.Context, req MailboxOpReq, forceBulk bool, idempotent bool) (MailboxOpResp, error) {
 	var resp MailboxOpResp
 	_, err := c.routeAndCallWithPolicy(
 		ctx,
-		c.routeRunFunc(req.ID.RunID),
+		c.routeRunFunc(req.ID),
 		MsgInboxOp,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			r := req
@@ -1296,7 +1070,7 @@ func (c *Client) callMailboxOp(ctx context.Context, req MailboxOpReq, forceBulk 
 }
 
 // SaveMailboxItem appends an item to a mailbox and returns any satisfied wait.
-func (c *Client) SaveMailboxItem(ctx context.Context, id statev2.ID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
+func (c *Client) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:  MailboxOpSaveItem,
 		ID:     id,
@@ -1309,7 +1083,7 @@ func (c *Client) SaveMailboxItem(ctx context.Context, id statev2.ID, req statest
 }
 
 // RecordMailboxWait records a single-reader mailbox wait and returns any immediate wake.
-func (c *Client) RecordMailboxWait(ctx context.Context, id statev2.ID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
+func (c *Client) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp: MailboxOpRecordWait,
 		ID:    id,
@@ -1322,7 +1096,7 @@ func (c *Client) RecordMailboxWait(ctx context.Context, id statev2.ID, wait stat
 }
 
 // TimeoutMailboxWait times out a mailbox wait and saves its timeout payload.
-func (c *Client) TimeoutMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
+func (c *Client) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:   MailboxOpTimeoutWait,
 		ID:      id,
@@ -1337,7 +1111,7 @@ func (c *Client) TimeoutMailboxWait(ctx context.Context, id statev2.ID, mailbox 
 }
 
 // CloseMailbox closes a mailbox and returns any satisfied wait and remaining pending flag.
-func (c *Client) CloseMailbox(ctx context.Context, id statev2.ID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
+func (c *Client) CloseMailbox(ctx context.Context, id ulid.ULID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:   MailboxOpClose,
 		ID:      id,
@@ -1350,7 +1124,7 @@ func (c *Client) CloseMailbox(ctx context.Context, id statev2.ID, closing states
 }
 
 // DeleteMailboxWait removes a recorded mailbox wait and any pending answer.
-func (c *Client) DeleteMailboxWait(ctx context.Context, id statev2.ID, mailbox string, waitID string) error {
+func (c *Client) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string) error {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:   MailboxOpDeleteWait,
 		ID:      id,
@@ -1361,18 +1135,6 @@ func (c *Client) DeleteMailboxWait(ctx context.Context, id statev2.ID, mailbox s
 		return err
 	}
 	return DecodeWireError(resp.Err)
-}
-
-// LoadMailboxWaits loads all recorded mailbox waits, closed mailboxes, and answers.
-func (c *Client) LoadMailboxWaits(ctx context.Context, id statev2.ID) (statestore.MailboxWaitSet, error) {
-	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
-		SubOp: MailboxOpLoadWaits,
-		ID:    id,
-	}, true, true)
-	if err != nil {
-		return statestore.MailboxWaitSet{}, err
-	}
-	return resp.WaitSet, DecodeWireError(resp.Err)
 }
 
 // --- Fencing Lease operations ---

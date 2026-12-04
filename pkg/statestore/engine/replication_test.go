@@ -334,28 +334,28 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if err := extMigrate(ctx, eng, statev2.MigrateState{Metadata: statev2.Metadata{ID: id2}}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Migrate expected ErrFenced, got %v", err)
 	}
-	if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "h1"}, MaxCount: 20}); !errors.Is(err, engine.ErrFenced) {
+	if err := eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "h1"}, MaxCount: 20}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("PutSubRecord expected ErrFenced, got %v", err)
 	}
-	if err := eng.SetSubRecordStatus(ctx, id, "h1", uint8(enums.DeferStatusScheduled), false); !errors.Is(err, engine.ErrFenced) {
+	if err := eng.SetSubRecordStatus(ctx, id.RunID, "h1", uint8(enums.DeferStatusScheduled), false); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SetSubRecordStatus expected ErrFenced, got %v", err)
 	}
-	if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "h2", Status: uint8(enums.DeferStatusRejected)}, MaxCount: 20}); !errors.Is(err, engine.ErrFenced) {
+	if err := eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "h2", Status: uint8(enums.DeferStatusRejected)}, MaxCount: 20}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("PutSubRecord rejected expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{Mailbox: "i", ItemID: "m1", Value: []byte(`1`)}); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{Mailbox: "i", ItemID: "m1", Value: []byte(`1`)}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("SaveMailboxItem expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{Mailbox: "i", WaitID: "w1"}); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{Mailbox: "i", WaitID: "w1"}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("RecordMailboxWait expected ErrFenced, got %v", err)
 	}
-	if _, err := eng.TimeoutMailboxWait(ctx, id, "i", "w1", []byte(`null`)); !errors.Is(err, engine.ErrFenced) {
+	if _, err := eng.TimeoutMailboxWait(ctx, id.RunID, "i", "w1", []byte(`null`)); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("TimeoutMailboxWait expected ErrFenced, got %v", err)
 	}
-	if _, _, err := eng.CloseMailbox(ctx, id, statestore.MailboxClose{Mailbox: "i", ItemID: "c1"}); !errors.Is(err, engine.ErrFenced) {
+	if _, _, err := eng.CloseMailbox(ctx, id.RunID, statestore.MailboxClose{Mailbox: "i", ItemID: "c1"}); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("CloseMailbox expected ErrFenced, got %v", err)
 	}
-	if err := eng.DeleteMailboxWait(ctx, id, "i", "w1"); !errors.Is(err, engine.ErrFenced) {
+	if err := eng.DeleteMailboxWait(ctx, id.RunID, "i", "w1"); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("DeleteMailboxWait expected ErrFenced, got %v", err)
 	}
 	if _, err := extClaim(ctx, eng, statev2.Metadata{ID: id2}); !errors.Is(err, engine.ErrFenced) {
@@ -461,31 +461,31 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	if err := prim.SavePending(ctx, id1, []string{"p1", "p2"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := prim.PutSubRecord(ctx, id1, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn-d", Key: "dh1", Status: uint8(enums.DeferStatusScheduled), Payload: []byte(`{"x":1}`), Meta: []byte(`{"m":1}`)}, MaxCount: 20, MaxAggPayload: 4 << 20, OverflowStatus: uint8(enums.DeferStatusRejected), RejectOnOverflow: true}); err != nil {
+	if err := prim.PutSubRecord(ctx, id1.RunID, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn-d", Key: "dh1", Status: uint8(enums.DeferStatusScheduled), Payload: []byte(`{"x":1}`), Meta: []byte(`{"m":1}`)}, MaxCount: 20, MaxAggPayload: 4 << 20, OverflowStatus: uint8(enums.DeferStatusRejected), RejectOnOverflow: true}); err != nil {
 		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if err := prim.SetSubRecordStatus(ctx, id1, "dh1", uint8(enums.DeferStatusAborted), true); err != nil {
+	if err := prim.SetSubRecordStatus(ctx, id1.RunID, "dh1", uint8(enums.DeferStatusAborted), true); err != nil {
 		t.Fatalf("SetSubRecordStatus: %v", err)
 	}
-	if err := prim.PutSubRecord(ctx, id1, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn-r", Key: "dh2", Status: uint8(enums.DeferStatusRejected)}, MaxCount: 20}); err != nil {
+	if err := prim.PutSubRecord(ctx, id1.RunID, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn-r", Key: "dh2", Status: uint8(enums.DeferStatusRejected)}, MaxCount: 20}); err != nil {
 		t.Fatalf("PutSubRecord rejected: %v", err)
 	}
-	if _, err := prim.RecordMailboxWait(ctx, id1, statestore.MailboxWait{Mailbox: "in1", WaitID: "w1"}); err != nil {
+	if _, err := prim.RecordMailboxWait(ctx, id1.RunID, statestore.MailboxWait{Mailbox: "in1", WaitID: "w1"}); err != nil {
 		t.Fatalf("RecordMailboxWait: %v", err)
 	}
-	if _, err := prim.SaveMailboxItem(ctx, id1, statestore.MailboxAppendReq{Mailbox: "in1", ItemID: "m1", Value: []byte(`"hi"`)}); err != nil {
+	if _, err := prim.SaveMailboxItem(ctx, id1.RunID, statestore.MailboxAppendReq{Mailbox: "in1", ItemID: "m1", Value: []byte(`"hi"`)}); err != nil {
 		t.Fatalf("SaveMailboxItem: %v", err)
 	}
-	if _, err := prim.RecordMailboxWait(ctx, id1, statestore.MailboxWait{Mailbox: "in2", WaitID: "w2"}); err != nil {
+	if _, err := prim.RecordMailboxWait(ctx, id1.RunID, statestore.MailboxWait{Mailbox: "in2", WaitID: "w2"}); err != nil {
 		t.Fatalf("RecordMailboxWait 2: %v", err)
 	}
-	if _, err := prim.TimeoutMailboxWait(ctx, id1, "in2", "w2", []byte(`"to"`)); err != nil {
+	if _, err := prim.TimeoutMailboxWait(ctx, id1.RunID, "in2", "w2", []byte(`"to"`)); err != nil {
 		t.Fatalf("TimeoutMailboxWait: %v", err)
 	}
-	if err := prim.DeleteMailboxWait(ctx, id1, "in2", "w2"); err != nil {
+	if err := prim.DeleteMailboxWait(ctx, id1.RunID, "in2", "w2"); err != nil {
 		t.Fatalf("DeleteMailboxWait: %v", err)
 	}
-	if _, _, err := prim.CloseMailbox(ctx, id1, statestore.MailboxClose{Mailbox: "in1", ItemID: "close-1"}); err != nil {
+	if _, _, err := prim.CloseMailbox(ctx, id1.RunID, statestore.MailboxClose{Mailbox: "in1", ItemID: "close-1"}); err != nil {
 		t.Fatalf("CloseMailbox: %v", err)
 	}
 
@@ -540,8 +540,7 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 					return
 				default:
 					_, _ = foll.LoadState(ctx, id1)
-					_, _ = foll.LoadSubRecords(ctx, id1)
-					_, _ = foll.LoadMailboxWaits(ctx, id1)
+					_, _ = foll.LoadSections(ctx, id1.RunID, statestore.SectionSubRecords|statestore.SectionMailboxWaits)
 					_, _ = foll.Exists(ctx, id2)
 					_, _ = foll.LoadState(ctx, id3)
 				}
@@ -576,15 +575,13 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 		if !reflect.DeepEqual(ps, fs) {
 			t.Fatalf("state mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, ps, fs)
 		}
-		pd, _ := prim.LoadSubRecords(ctx, id)
-		fd, _ := foll.LoadSubRecords(ctx, id)
-		if !reflect.DeepEqual(pd, fd) {
-			t.Fatalf("sub-records mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pd, fd)
+		pSec, _ := prim.LoadSections(ctx, id.RunID, statestore.SectionSubRecords|statestore.SectionMailboxWaits)
+		fSec, _ := foll.LoadSections(ctx, id.RunID, statestore.SectionSubRecords|statestore.SectionMailboxWaits)
+		if !reflect.DeepEqual(pSec.SubRecords, fSec.SubRecords) {
+			t.Fatalf("sub-records mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pSec.SubRecords, fSec.SubRecords)
 		}
-		pi, _ := prim.LoadMailboxWaits(ctx, id)
-		fi, _ := foll.LoadMailboxWaits(ctx, id)
-		if !reflect.DeepEqual(pi, fi) {
-			t.Fatalf("mailbox waits mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pi, fi)
+		if !reflect.DeepEqual(pSec.MailboxWaits, fSec.MailboxWaits) {
+			t.Fatalf("mailbox waits mismatch for %s:\nprimary:  %+v\nfollower: %+v", id.RunID, pSec.MailboxWaits, fSec.MailboxWaits)
 		}
 		pp, _ := prim.LoadPending(ctx, id)
 		fp, _ := foll.LoadPending(ctx, id)
@@ -837,10 +834,10 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 			t.Fatalf("SaveStep %d: %v", i, err)
 		}
 	}
-	if err := prim.PutSubRecord(ctx, ids[1], statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "d1", Status: uint8(enums.DeferStatusScheduled)}, MaxCount: 20}); err != nil {
+	if err := prim.PutSubRecord(ctx, ids[1].RunID, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "d1", Status: uint8(enums.DeferStatusScheduled)}, MaxCount: 20}); err != nil {
 		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if _, err := prim.RecordMailboxWait(ctx, ids[2], statestore.MailboxWait{Mailbox: "in", WaitID: "w1"}); err != nil {
+	if _, err := prim.RecordMailboxWait(ctx, ids[2].RunID, statestore.MailboxWait{Mailbox: "in", WaitID: "w1"}); err != nil {
 		t.Fatalf("RecordMailboxWait: %v", err)
 	}
 	if _, err := extClaim(ctx, prim, statev2.Metadata{ID: ids[3]}); err != nil {
@@ -1351,8 +1348,8 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	if _, err := extLookupIdem(ctx, eng, id2, "fence-k2"); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("LookupIdempotency while fenced err=%v, want ErrFenced", err)
 	}
-	if _, err := eng.LoadExecutionStateRaw(ctx, id2, engine.ExecMaskMetadata); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("LoadExecutionStateRaw while fenced err=%v, want ErrFenced", err)
+	if _, err := eng.LoadSections(ctx, id2.RunID, statestore.SectionMeta); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("LoadSections while fenced err=%v, want ErrFenced", err)
 	}
 
 	// 3. FlushTombstones must remain clamped to CommittedLSN so uncommitted
@@ -1615,11 +1612,11 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	// Missing run must ALWAYS return ErrRunNotFound regardless of mask bits.
+	// Missing run must ALWAYS return ErrNotFound regardless of mask bits.
 	missingID := makeRepRunID(650)
-	for _, mask := range []uint32{0, engine.ExecMaskSteps, engine.ExecMaskPending, engine.ExecMaskAll} {
-		if _, err := eng.LoadExecutionStateRaw(ctx, missingID, mask); !errors.Is(err, statestore.ErrNotFound) {
-			t.Fatalf("missing run mask=0x%x err=%v, want ErrRunNotFound", mask, err)
+	for _, mask := range []statestore.SectionMask{0, statestore.SectionItems, statestore.SectionPending, statestore.SectionAll} {
+		if _, err := eng.LoadSections(ctx, missingID.RunID, mask); !errors.Is(err, statestore.ErrNotFound) {
+			t.Fatalf("missing run mask=0x%x err=%v, want ErrNotFound", mask, err)
 		}
 	}
 
@@ -1635,41 +1632,48 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	if err := eng.SavePending(ctx, id, []string{"pend-1"}); err != nil {
 		t.Fatalf("SavePending: %v", err)
 	}
-	if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "dh1", Status: uint8(enums.DeferStatusScheduled), Meta: []byte(`{"m":1}`)}, MaxCount: 20}); err != nil {
+	if err := eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{Record: statestore.SubRecord{Label: "fn", Key: "dh1", Status: uint8(enums.DeferStatusScheduled), Meta: []byte(`{"m":1}`)}, MaxCount: 20}); err != nil {
 		t.Fatalf("PutSubRecord: %v", err)
 	}
-	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{Mailbox: "ib1", WaitID: "w1"}); err != nil {
+	if _, err := eng.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{Mailbox: "ib1", WaitID: "w1"}); err != nil {
 		t.Fatalf("RecordMailboxWait: %v", err)
 	}
 
 	verify := func(label string, wantSteps int) {
 		t.Helper()
-		snap, err := eng.LoadExecutionStateRaw(ctx, id, engine.ExecMaskAll)
+		snap, err := eng.LoadSections(ctx, id.RunID, statestore.SectionAll)
 		if err != nil {
-			t.Fatalf("%s LoadExecutionStateRaw: %v", label, err)
+			t.Fatalf("%s LoadSections: %v", label, err)
 		}
 		if snap.RunLSN == 0 {
 			t.Fatalf("%s expected non-zero RunLSN", label)
 		}
-		if snap.Metadata.ID.RunID != id.RunID {
+		if snap.Meta.ID != id.RunID {
 			t.Fatalf("%s metadata mismatch", label)
 		}
 		if len(snap.Events) != 1 {
 			t.Fatalf("%s events=%d, want 1", label, len(snap.Events))
 		}
-		if len(snap.Stack) != wantSteps {
-			t.Fatalf("%s stack=%v, want len %d", label, snap.Stack, wantSteps)
+		if len(snap.Order) != wantSteps {
+			t.Fatalf("%s order=%v, want len %d", label, snap.Order, wantSteps)
 		}
-		if _, ok := snap.Steps["step-1"]; !ok {
-			t.Fatalf("%s missing step-1 in steps %v", label, snap.Steps)
+		if _, ok := snap.Items["step-1"]; !ok {
+			t.Fatalf("%s missing step-1 in items %v", label, snap.Items)
 		}
-		if _, ok := snap.StepInputs["in1"]; !ok {
-			t.Fatalf("%s missing in1 in StepInputs %v", label, snap.StepInputs)
+		if _, ok := snap.ItemInputs["in1"]; !ok {
+			t.Fatalf("%s missing in1 in ItemInputs %v", label, snap.ItemInputs)
 		}
 		if len(snap.Pending) != 1 || snap.Pending[0] != "pend-1" {
 			t.Fatalf("%s pending=%v, want [pend-1]", label, snap.Pending)
 		}
-		if _, ok := snap.SubRecordsMeta["dh1"]; !ok {
+		foundDH1 := false
+		for _, sm := range snap.SubRecordsMeta {
+			if sm.Key == "dh1" {
+				foundDH1 = true
+				break
+			}
+		}
+		if !foundDH1 {
 			t.Fatalf("%s missing dh1 in SubRecordsMeta", label)
 		}
 		if len(snap.MailboxWaits.Waits) != 1 || snap.MailboxWaits.Waits[0].Mailbox != "ib1" {
@@ -3936,7 +3940,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 
 	retryInboxCh := make(chan error, 1)
 	go func() {
-		_, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+		_, err := eng.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
 			Mailbox: "in1",
 			ItemID:  "s1",
 			Value:   []byte(`"step-data"`),
@@ -3983,7 +3987,7 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	if _, err := eng.SaveStep(ctx, id, "s1", []byte(`"step-data"`), 0, ""); !errors.Is(err, statestore.ErrIdempotentItem) {
 		t.Fatalf("SaveStep after commit = %v, want ErrIdempotentResponse", err)
 	}
-	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+	if _, err := eng.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
 		Mailbox: "in1",
 		ItemID:  "s1",
 		Value:   []byte(`"step-data"`),
@@ -5033,14 +5037,14 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 
 	// Verify live idempotency key "idem-k1" survived.
 	dup1 := makeRepRunID(9791)
-	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup1, "idem-k1")); !errors.Is(err, statestore.ErrAlreadyExists) {
-		t.Fatalf("reopened Create dup idem-k1 = %v, want ErrAlreadyExists", err)
+	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup1, "idem-k1")); !errors.Is(err, state.ErrIdentifierExists) {
+		t.Fatalf("reopened Create dup idem-k1 = %v, want ErrIdentifierExists", err)
 	}
 
 	// Verify idempotency tombstone "idem-k2" survived.
 	dup2 := makeRepRunID(9792)
-	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup2, "idem-k2")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("reopened Create tombstoned idem-k2 = %v, want ErrTombstoned", err)
+	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup2, "idem-k2")); !errors.Is(err, state.ErrIdentifierTombstone) {
+		t.Fatalf("reopened Create tombstoned idem-k2 = %v, want ErrIdentifierTombstone", err)
 	}
 
 	// Verify active finalization claim survived.
@@ -5114,7 +5118,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 		{
 			name: "size_cap_rejected_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:   "app-fn",
 						Key:     "d-over",
@@ -5128,7 +5132,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 				})
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:   "app-fn",
 						Key:     "d-over",
@@ -5146,7 +5150,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 		{
 			name: "normal_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:   "app-fn",
 						Key:     "d-norm",
@@ -5160,7 +5164,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 				})
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:   "app-fn",
 						Key:     "d-norm",
@@ -5177,7 +5181,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 		{
 			name: "save_rejected_defer",
 			callFirst: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:  "app-fn",
 						Key:    "d-rej",
@@ -5187,7 +5191,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 				})
 			},
 			callRetry: func(ctx context.Context, eng *engine.Engine, id statev2.ID) error {
-				return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:  "app-fn",
 						Key:    "d-rej",
@@ -5249,7 +5253,7 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 				if _, err := extCreate(ctx, eng, makeRepCreateState(id, fmt.Sprintf("idem-def-%d-%s", idx, mode))); err != nil {
 					t.Fatalf("Create: %v", err)
 				}
-				if err := eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+				if err := eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 					Record: statestore.SubRecord{
 						Label:   "app-fn",
 						Key:     "d-base-3m",

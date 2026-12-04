@@ -202,10 +202,10 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	if err := eng.IncrementMetadataSize(ctx, id, 10); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late IncrementMetadataSize err = %v, want ErrRunNotFound", err)
 	}
-	if _, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{ItemID: "m1", Mailbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
+	if _, err := eng.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{ItemID: "m1", Mailbox: "i1", Value: []byte(`{}`)}); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late SaveMailboxItem err = %v, want ErrRunNotFound", err)
 	}
-	if _, err := eng.RecordMailboxWait(ctx, id, statestore.MailboxWait{WaitID: "w1", Mailbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
+	if _, err := eng.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{WaitID: "w1", Mailbox: "i1"}); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("late RecordMailboxWait err = %v, want ErrRunNotFound", err)
 	}
 	if eng.ResourceStats().AllocatedHotChunks != chunksBeforeDelete {

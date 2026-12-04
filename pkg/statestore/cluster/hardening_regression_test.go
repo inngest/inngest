@@ -90,7 +90,7 @@ func TestPowerLossSingleSurvivorElection(t *testing.T) {
 			_, err = gc.client.RefreshTable(ctx)
 			require.NoError(t, err)
 			for i, id := range ids {
-				ex, err := gc.client.Exists(ctx, id)
+				ex, err := gc.client.RecordExists(ctx, id.RunID)
 				require.NoError(t, err, "run %d", i)
 				require.True(t, ex, "committed run %d lost on sole survivor", i)
 			}
@@ -1113,7 +1113,7 @@ func TestPrepareTransferFlushFailureUnwindsWithoutBrickingPrimary(t *testing.T) 
 	waitUntil(t, 2*time.Second, "follower applies id3", func() bool {
 		return fol.eng.AppliedLSN() >= prim.eng.CommittedLSN()
 	})
-	exists, err := fol.eng.Exists(ctx, id3)
+	exists, err := fol.eng.RecordExists(ctx, id3.RunID)
 	require.NoError(t, err)
 	require.True(t, exists)
 }

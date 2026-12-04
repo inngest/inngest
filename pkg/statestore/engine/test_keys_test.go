@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/state"
@@ -220,31 +223,449 @@ func testExtractInboxTag(raw []byte) string {
 	return s
 }
 
-func testCreate(ctx context.Context, eng *Engine, cs statev2.CreateState) (statev2.State, error) {
-	var tags map[string]string
-	for _, st := range cs.Steps {
-		var raw []byte
-		switch v := st.Data.(type) {
-		case json.RawMessage:
-			raw = v
-		case []byte:
-			raw = v
-		default:
-			if v != nil {
-				raw, _ = json.Marshal(v)
-			}
-		}
-		if tag := testExtractInboxTag(raw); tag != "" {
-			if tags == nil {
-				tags = make(map[string]string)
-			}
-			tags[st.ID] = tag
+const (
+	testFlagForceStepPlan uint8 = 1 << 0
+	testFlagHasAI         uint8 = 1 << 1
+)
+
+type testRecordMetaBody struct {
+	FunctionID            uuid.UUID                    `json:"fn,omitempty"`
+	AppID                 uuid.UUID                    `json:"ap,omitempty"`
+	EnvID                 uuid.UUID                    `json:"en,omitempty"`
+	AccountID             uuid.UUID                    `json:"ac,omitempty"`
+	FunctionVersion       int                          `json:"fv,omitempty"`
+	SpanID                string                       `json:"sp,omitempty"`
+	BatchID               *ulid.ULID                   `json:"bi,omitempty"`
+	ScheduledAtMS         *int64                       `json:"sa,omitempty"`
+	EventIDs              *[]ulid.ULID                 `json:"ei,omitempty"`
+	Idempotency           string                       `json:"id,omitempty"`
+	ReplayID              *uuid.UUID                   `json:"ri,omitempty"`
+	OriginalRunID         *ulid.ULID                   `json:"or,omitempty"`
+	PriorityFactor        *int64                       `json:"pf,omitempty"`
+	CustomConcurrencyKeys *[]statev2.CustomConcurrency `json:"cc,omitempty"`
+	Context               *map[string]any              `json:"cx,omitempty"`
+	Semaphores            *[]constraintapi.Semaphore   `json:"sm,omitempty"`
+}
+
+func testEncodeRecordMeta(md statev2.Metadata) (statestore.RecordMeta, error) {
+	b := testRecordMetaBody{
+		FunctionID:      md.ID.FunctionID,
+		AppID:           md.ID.Tenant.AppID,
+		EnvID:           md.ID.Tenant.EnvID,
+		AccountID:       md.ID.Tenant.AccountID,
+		FunctionVersion: md.Config.FunctionVersion,
+		SpanID:          md.Config.SpanID,
+		BatchID:         md.Config.BatchID,
+		Idempotency:     md.Config.Idempotency,
+		ReplayID:        md.Config.ReplayID,
+		OriginalRunID:   md.Config.OriginalRunID,
+		PriorityFactor:  md.Config.PriorityFactor,
+	}
+	if !md.Config.ScheduledAt.IsZero() {
+		ms := md.Config.ScheduledAt.UTC().UnixMilli()
+		b.ScheduledAtMS = &ms
+	}
+	if md.Config.EventIDs != nil {
+		cp := append([]ulid.ULID{}, md.Config.EventIDs...)
+		b.EventIDs = &cp
+	}
+	if md.Config.CustomConcurrencyKeys != nil {
+		cp := append([]statev2.CustomConcurrency{}, md.Config.CustomConcurrencyKeys...)
+		b.CustomConcurrencyKeys = &cp
+	}
+	if md.Config.Context != nil {
+		cp := md.Config.Context
+		b.Context = &cp
+	}
+	if md.Config.Semaphores != nil {
+		cp := append([]constraintapi.Semaphore{}, md.Config.Semaphores...)
+		b.Semaphores = &cp
+	}
+	body, err := json.Marshal(b)
+	if err != nil {
+		return statestore.RecordMeta{}, err
+	}
+	var uflags uint8
+	if md.Config.ForceStepPlan {
+		uflags |= testFlagForceStepPlan
+	}
+	if md.Config.HasAI {
+		uflags |= testFlagHasAI
+	}
+	var startedAtMS int64
+	startedAtSet := !md.Config.StartedAt.IsZero()
+	if startedAtSet {
+		startedAtMS = md.Config.StartedAt.UTC().UnixMilli()
+	}
+	return statestore.RecordMeta{
+		ID:           md.ID.RunID,
+		Body:         body,
+		MetaSize:     int64(md.Metrics.MetadataSize),
+		AuxVersion:   int64(md.Config.RequestVersion),
+		UserFlags:    uflags,
+		StartedAtSet: startedAtSet,
+		StartedAtMS:  startedAtMS,
+		EventSize:    md.Metrics.EventSize,
+		StateSize:    md.Metrics.StateSize,
+		StepCount:    md.Metrics.StepCount,
+	}, nil
+}
+
+func testDecodeRecordMeta(rm statestore.RecordMeta, order []string, omit bool) (statev2.Metadata, error) {
+	var b testRecordMetaBody
+	if len(rm.Body) > 0 {
+		if err := json.Unmarshal(rm.Body, &b); err != nil {
+			return statev2.Metadata{}, err
 		}
 	}
-	return eng.Create(ctx, cs, testKeysForCreate(cs), tags)
+	cfg := statev2.Config{
+		FunctionVersion: b.FunctionVersion,
+		SpanID:          b.SpanID,
+		BatchID:         b.BatchID,
+		RequestVersion:  int(rm.AuxVersion),
+		Idempotency:     b.Idempotency,
+		HasAI:           rm.UserFlags&testFlagHasAI != 0,
+		ReplayID:        b.ReplayID,
+		OriginalRunID:   b.OriginalRunID,
+		PriorityFactor:  b.PriorityFactor,
+		ForceStepPlan:   rm.UserFlags&testFlagForceStepPlan != 0,
+	}
+	if rm.StartedAtSet {
+		cfg.StartedAt = time.UnixMilli(rm.StartedAtMS).UTC()
+	}
+	if b.ScheduledAtMS != nil {
+		cfg.ScheduledAt = time.UnixMilli(*b.ScheduledAtMS).UTC()
+	}
+	if b.EventIDs != nil {
+		cfg.EventIDs = *b.EventIDs
+	}
+	if b.CustomConcurrencyKeys != nil {
+		cfg.CustomConcurrencyKeys = *b.CustomConcurrencyKeys
+	}
+	if b.Context != nil {
+		cfg.Context = *b.Context
+	}
+	if b.Semaphores != nil {
+		cfg.Semaphores = *b.Semaphores
+	}
+	statev2.InitConfig(&cfg)
+	md := statev2.Metadata{
+		ID: statev2.ID{
+			RunID:      rm.ID,
+			FunctionID: b.FunctionID,
+			Tenant: statev2.Tenant{
+				AppID:     b.AppID,
+				EnvID:     b.EnvID,
+				AccountID: b.AccountID,
+			},
+		},
+		Config: cfg,
+		Metrics: statev2.RunMetrics{
+			StateSize:          rm.StateSize,
+			EventSize:          rm.EventSize,
+			StepCount:          rm.StepCount,
+			MetadataSize:       int(rm.MetaSize),
+			MetadataSizeLoaded: int(rm.MetaSize),
+		},
+	}
+	if omit {
+		md.Stack = nil
+		md.Metrics.StepCount = 0
+		md.Metrics.StateSize = 0
+	} else {
+		if order == nil {
+			order = []string{}
+		}
+		md.Stack = order
+	}
+	return md, nil
+}
+
+func testNormalizeEvents(in []json.RawMessage) ([][]byte, int, error) {
+	if len(in) == 0 {
+		return [][]byte{}, 2, nil
+	}
+	evSz := 2 + len(in) - 1
+	out := make([][]byte, len(in))
+	for i, raw := range in {
+		if len(raw) == 0 {
+			return nil, 0, errors.New("statestore/engine: empty or nil event")
+		}
+		if !json.Valid(raw) {
+			return nil, 0, fmt.Errorf("statestore/engine: invalid event[%d] JSON", i)
+		}
+		evSz += len(raw)
+		out[i] = raw
+	}
+	return out, evSz, nil
+}
+
+func testSectionsToState(sec statestore.RecordSections) (statev2.State, error) {
+	md, err := testDecodeRecordMeta(sec.Meta, sec.Order, false)
+	if err != nil {
+		return statev2.State{}, err
+	}
+	evts := make([]json.RawMessage, len(sec.Events))
+	for i, b := range sec.Events {
+		evts[i] = json.RawMessage(b)
+	}
+	var steps map[string]json.RawMessage
+	if sec.Items != nil {
+		steps = make(map[string]json.RawMessage, len(sec.Items))
+		for k, v := range sec.Items {
+			steps[k] = json.RawMessage(v)
+		}
+	}
+	return statev2.State{Metadata: md, Events: evts, Steps: steps}, nil
+}
+
+func testCloneMetadata(md statev2.Metadata) statev2.Metadata {
+	rm, err := testEncodeRecordMeta(md)
+	if err != nil {
+		out := md
+		statev2.InitConfig(&out.Config)
+		return out
+	}
+	out, err := testDecodeRecordMeta(rm, append([]string{}, md.Stack...), false)
+	if err != nil {
+		out = md
+		statev2.InitConfig(&out.Config)
+		return out
+	}
+	if md.Stack == nil {
+		out.Stack = nil
+	}
+	return out
+}
+
+// Test-only statev2 adapters on *Engine for internal white-box tests in package engine.
+func (e *Engine) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte, metaSizeDelta int64, itemTag string) (bool, error) {
+	if itemTag == "" {
+		itemTag = testExtractInboxTag(data)
+	}
+	res, err := e.AppendItem(ctx, statestore.AppendItemReq{
+		ID:            id.RunID,
+		ItemID:        stepID,
+		Data:          data,
+		Tag:           itemTag,
+		MetaSizeDelta: metaSizeDelta,
+	})
+	return res.HasPending, err
+}
+
+func (e *Engine) SavePending(ctx context.Context, id statev2.ID, pending []string) error {
+	return e.SetPending(ctx, id.RunID, pending)
+}
+
+func (e *Engine) UpdateMetadata(ctx context.Context, id statev2.ID, cfg statev2.MutableConfig) error {
+	rv := int64(cfg.RequestVersion)
+	patch := statestore.MetaPatch{
+		AuxVersion:    &rv,
+		UserFlagsMask: testFlagForceStepPlan,
+	}
+	if cfg.ForceStepPlan {
+		patch.UserFlagsVal |= testFlagForceStepPlan
+	}
+	if cfg.HasAI {
+		patch.UserFlagsMask |= testFlagHasAI
+		patch.UserFlagsVal |= testFlagHasAI
+	}
+	if !cfg.StartedAt.IsZero() {
+		ms := cfg.StartedAt.UTC().UnixMilli()
+		patch.StartedAtMS = &ms
+	}
+	return e.UpdateRecordMeta(ctx, id.RunID, patch)
+}
+
+func (e *Engine) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta int) error {
+	return e.IncrementMetaSize(ctx, id.RunID, int64(delta))
+}
+
+func (e *Engine) Delete(ctx context.Context, id statev2.ID, opts ...statev2.DeleteOption) error {
+	dopts := statev2.ApplyDeleteOpts(opts)
+	return e.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id.RunID, SkipOutbox: dopts.IsMigration})
+}
+
+func (e *Engine) DeleteWithInfo(ctx context.Context, id statev2.ID, opts ...statev2.DeleteOption) ([]DeletedTombstoneInfo, error) {
+	dopts := statev2.ApplyDeleteOpts(opts)
+	return e.DeleteRecordWithInfo(ctx, statestore.DeleteRecordReq{ID: id.RunID, SkipOutbox: dopts.IsMigration})
+}
+
+func (e *Engine) Exists(ctx context.Context, id statev2.ID) (bool, error) {
+	return e.RecordExists(ctx, id.RunID)
+}
+
+func (e *Engine) LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev2.LoadMetadataOption) (statev2.Metadata, error) {
+	lopts := statev2.ApplyLoadMetadataOpts(opts)
+	mask := statestore.SectionMeta | statestore.SectionOrder
+	if lopts.OmitStackAndStepMetrics {
+		mask = statestore.SectionMeta
+	}
+	sec, err := e.LoadSections(ctx, id.RunID, mask)
+	if err != nil {
+		return statev2.Metadata{}, err
+	}
+	return testDecodeRecordMeta(sec.Meta, sec.Order, lopts.OmitStackAndStepMetrics)
+}
+
+func (e *Engine) LoadEvents(ctx context.Context, id statev2.ID) ([]json.RawMessage, error) {
+	sec, err := e.LoadSections(ctx, id.RunID, statestore.SectionEvents)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]json.RawMessage, len(sec.Events))
+	for i, b := range sec.Events {
+		out[i] = json.RawMessage(b)
+	}
+	return out, nil
+}
+
+func (e *Engine) LoadSteps(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
+	sec, err := e.LoadSections(ctx, id.RunID, statestore.SectionItems)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return map[string]json.RawMessage{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]json.RawMessage, len(sec.Items))
+	for k, v := range sec.Items {
+		out[k] = json.RawMessage(v)
+	}
+	return out, nil
+}
+
+func (e *Engine) LoadStepInputs(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
+	sec, err := e.LoadSections(ctx, id.RunID, statestore.SectionItemInputs)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return map[string]json.RawMessage{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]json.RawMessage, len(sec.ItemInputs))
+	for k, v := range sec.ItemInputs {
+		out[k] = json.RawMessage(v)
+	}
+	return out, nil
+}
+
+func (e *Engine) LoadStepsWithIDs(ctx context.Context, id statev2.ID, stepIDs []string) (map[string]json.RawMessage, error) {
+	items, err := e.LoadItemsByID(ctx, id.RunID, stepIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]json.RawMessage, len(items))
+	for k, v := range items {
+		out[k] = json.RawMessage(v)
+	}
+	return out, nil
+}
+
+func (e *Engine) LoadStack(ctx context.Context, id statev2.ID) ([]string, error) {
+	sec, err := e.LoadSections(ctx, id.RunID, statestore.SectionOrder)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sec.Order == nil {
+		return []string{}, nil
+	}
+	return sec.Order, nil
+}
+
+func (e *Engine) LoadPending(ctx context.Context, id statev2.ID) ([]string, error) {
+	sec, err := e.LoadSections(ctx, id.RunID, statestore.SectionPending)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sec.Pending == nil {
+		return []string{}, nil
+	}
+	return sec.Pending, nil
+}
+
+func (e *Engine) LoadState(ctx context.Context, id statev2.ID) (statev2.State, error) {
+	sec, err := e.LoadSections(ctx, id.RunID, statestore.SectionMeta|statestore.SectionEvents|statestore.SectionItems|statestore.SectionOrder)
+	if err != nil {
+		return statev2.State{}, err
+	}
+	return testSectionsToState(sec)
+}
+
+func testCreate(ctx context.Context, eng *Engine, cs statev2.CreateState) (statev2.State, error) {
+	if len(cs.Events) > 0 && cs.SerializedEvents.Len() > 0 {
+		return statev2.State{}, errors.New("statestore/engine: CreateState must not specify both Events and SerializedEvents")
+	}
+	s := cs
+	s.MaterializeEvents()
+	evts, evSz, err := testNormalizeEvents(s.Events)
+	if err != nil {
+		return statev2.State{}, err
+	}
+	rm, err := testEncodeRecordMeta(s.Metadata)
+	if err != nil {
+		return statev2.State{}, err
+	}
+	var items []statestore.KeyedBlob
+	for _, st := range s.Steps {
+		raw, err := json.Marshal(st.Data)
+		if err != nil {
+			return statev2.State{}, err
+		}
+		items = append(items, statestore.KeyedBlob{ID: st.ID, Data: raw, Tag: testExtractInboxTag(raw)})
+	}
+	var inputs []statestore.KeyedBlob
+	for _, st := range s.StepInputs {
+		raw, err := json.Marshal(st.Data)
+		if err != nil {
+			return statev2.State{}, err
+		}
+		inputs = append(inputs, statestore.KeyedBlob{ID: st.ID, Data: raw})
+	}
+	sec, err := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+		ID:         s.Metadata.ID.RunID,
+		Meta:       rm,
+		Events:     evts,
+		EventSize:  evSz,
+		Items:      items,
+		ItemInputs: inputs,
+		Keys:       testKeysForCreate(s),
+	})
+	if errors.Is(err, statestore.ErrTombstoned) {
+		out := testCloneMetadata(s.Metadata)
+		if sec.TombstoneID != (ulid.ULID{}) {
+			out.ID.RunID = sec.TombstoneID
+		}
+		return statev2.State{Metadata: out}, err
+	}
+	if errors.Is(err, statestore.ErrAlreadyExists) {
+		st, decErr := testSectionsToState(sec)
+		if decErr != nil {
+			return statev2.State{}, decErr
+		}
+		return st, err
+	}
+	if err != nil {
+		return statev2.State{}, err
+	}
+	return testSectionsToState(sec)
 }
 
 func testMigrate(ctx context.Context, eng *Engine, ms statev2.MigrateState) error {
+	evts, evSz, err := testNormalizeEvents(ms.Events)
+	if err != nil {
+		return err
+	}
+	rm, err := testEncodeRecordMeta(ms.Metadata)
+	if err != nil {
+		return err
+	}
 	var subs []statestore.SubRecord
 	for k, d := range ms.Defers {
 		key := d.HashedID
@@ -271,19 +692,52 @@ func testMigrate(ctx context.Context, eng *Engine, ms statev2.MigrateState) erro
 			ItemID:  a.MessageStep,
 		})
 	}
-	var tags map[string]string
-	for sid, raw := range ms.Steps {
-		if tag := testExtractInboxTag(raw); tag != "" {
-			if tags == nil {
-				tags = make(map[string]string)
+	var items []statestore.KeyedBlob
+	seen := make(map[string]struct{}, len(ms.Steps))
+	for _, sid := range ms.Stack {
+		if raw, ok := ms.Steps[sid]; ok {
+			if _, dup := seen[sid]; dup {
+				continue
 			}
-			tags[sid] = tag
+			seen[sid] = struct{}{}
+			items = append(items, statestore.KeyedBlob{ID: sid, Data: raw, Tag: testExtractInboxTag(raw)})
 		}
 	}
-	clean := ms
-	clean.Defers = nil
-	clean.InboxWaits = statev2.InboxWaitSet{}
-	return eng.Migrate(ctx, clean, testKeysForMigrate(ms), subs, mbWaits, tags)
+	var extra []string
+	for sid := range ms.Steps {
+		if _, ok := seen[sid]; !ok {
+			extra = append(extra, sid)
+		}
+	}
+	sort.Strings(extra)
+	for _, sid := range extra {
+		raw := ms.Steps[sid]
+		items = append(items, statestore.KeyedBlob{ID: sid, Data: raw, Tag: testExtractInboxTag(raw)})
+	}
+	var inputs []statestore.KeyedBlob
+	var inKeys []string
+	for k := range ms.StepInputs {
+		inKeys = append(inKeys, k)
+	}
+	sort.Strings(inKeys)
+	for _, k := range inKeys {
+		inputs = append(inputs, statestore.KeyedBlob{ID: k, Data: ms.StepInputs[k]})
+	}
+	_, err = eng.CreateRecord(ctx, statestore.CreateRecordReq{
+		ID:              ms.Metadata.ID.RunID,
+		Meta:            rm,
+		Events:          evts,
+		EventSize:       evSz,
+		Items:           items,
+		ItemInputs:      inputs,
+		Order:           ms.Stack,
+		Pending:         ms.PendingSteps,
+		SubRecords:      subs,
+		MailboxWaits:    mbWaits,
+		Keys:            testKeysForMigrate(ms),
+		ReplaceIfExists: true,
+	})
+	return err
 }
 
 type testInboxWaitMeta struct {
@@ -364,7 +818,7 @@ func testMailboxWakeToInbox(w *statestore.MailboxWake) *statev2.InboxWake {
 }
 
 func testSaveDefer(ctx context.Context, eng *Engine, id statev2.ID, d statev2.Defer) error {
-	return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+	return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 		Record: statestore.SubRecord{
 			Key:     d.HashedID,
 			Label:   d.FnSlug,
@@ -380,11 +834,11 @@ func testSaveDefer(ctx context.Context, eng *Engine, id statev2.ID, d statev2.De
 }
 
 func testSetDeferStatus(ctx context.Context, eng *Engine, id statev2.ID, hashedID string, status enums.DeferStatus) error {
-	return eng.SetSubRecordStatus(ctx, id, hashedID, uint8(status), status == enums.DeferStatusAborted)
+	return eng.SetSubRecordStatus(ctx, id.RunID, hashedID, uint8(status), status == enums.DeferStatusAborted)
 }
 
 func testSaveRejectedDefer(ctx context.Context, eng *Engine, id statev2.ID, fnSlug, hashedID string) error {
-	return eng.PutSubRecord(ctx, id, statestore.PutSubRecordReq{
+	return eng.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
 		Record: statestore.SubRecord{
 			Key:    hashedID,
 			Label:  fnSlug,
@@ -395,12 +849,15 @@ func testSaveRejectedDefer(ctx context.Context, eng *Engine, id statev2.ID, fnSl
 }
 
 func testLoadDefers(ctx context.Context, eng *Engine, id statev2.ID) (map[string]statev2.Defer, error) {
-	subs, err := eng.LoadSubRecords(ctx, id)
+	sec, err := eng.LoadSections(ctx, id.RunID, statestore.SectionSubRecords)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return map[string]statev2.Defer{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]statev2.Defer, len(subs))
-	for k, sr := range subs {
+	out := make(map[string]statev2.Defer, len(sec.SubRecords))
+	for _, sr := range sec.SubRecords {
 		var in, meta json.RawMessage
 		if len(sr.Payload) > 0 {
 			in = json.RawMessage(sr.Payload)
@@ -408,7 +865,7 @@ func testLoadDefers(ctx context.Context, eng *Engine, id statev2.ID) (map[string
 		if len(sr.Meta) > 0 {
 			meta = json.RawMessage(sr.Meta)
 		}
-		out[k] = statev2.Defer{
+		out[sr.Key] = statev2.Defer{
 			FnSlug:         sr.Label,
 			HashedID:       sr.Key,
 			ScheduleStatus: enums.DeferStatus(sr.Status),
@@ -420,17 +877,20 @@ func testLoadDefers(ctx context.Context, eng *Engine, id statev2.ID) (map[string
 }
 
 func testLoadDefersMeta(ctx context.Context, eng *Engine, id statev2.ID) (map[string]statev2.DeferMeta, error) {
-	metas, err := eng.LoadSubRecordsMeta(ctx, id)
+	sec, err := eng.LoadSections(ctx, id.RunID, statestore.SectionSubRecordsMeta)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return map[string]statev2.DeferMeta{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]statev2.DeferMeta, len(metas))
-	for k, sm := range metas {
+	out := make(map[string]statev2.DeferMeta, len(sec.SubRecordsMeta))
+	for _, sm := range sec.SubRecordsMeta {
 		var meta json.RawMessage
 		if sm.HasMeta && len(sm.Meta) > 0 {
 			meta = json.RawMessage(sm.Meta)
 		}
-		out[k] = statev2.DeferMeta{
+		out[sm.Key] = statev2.DeferMeta{
 			FnSlug:         sm.Label,
 			HashedID:       sm.Key,
 			ScheduleStatus: enums.DeferStatus(sm.Status),
@@ -441,7 +901,7 @@ func testLoadDefersMeta(ctx context.Context, eng *Engine, id statev2.ID) (map[st
 }
 
 func testSaveInboxMessage(ctx context.Context, eng *Engine, id statev2.ID, msg statev2.InboxMessage) (*statev2.InboxWake, error) {
-	w, err := eng.SaveMailboxItem(ctx, id, statestore.MailboxAppendReq{
+	w, err := eng.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
 		Mailbox:      msg.Inbox,
 		ItemID:       msg.StepID,
 		Value:        msg.Value,
@@ -453,25 +913,29 @@ func testSaveInboxMessage(ctx context.Context, eng *Engine, id statev2.ID, msg s
 }
 
 func testRecordInboxWait(ctx context.Context, eng *Engine, id statev2.ID, wait statev2.InboxWait) (*statev2.InboxWake, error) {
-	w, err := eng.RecordMailboxWait(ctx, id, testInboxWaitToMailbox(wait))
+	w, err := eng.RecordMailboxWait(ctx, id.RunID, testInboxWaitToMailbox(wait))
 	return testMailboxWakeToInbox(w), err
 }
 
 func testTimeoutInboxWait(ctx context.Context, eng *Engine, id statev2.ID, inbox, waitID string, data []byte) (*statev2.InboxWake, error) {
-	w, err := eng.TimeoutMailboxWait(ctx, id, inbox, waitID, data)
+	w, err := eng.TimeoutMailboxWait(ctx, id.RunID, inbox, waitID, data)
 	return testMailboxWakeToInbox(w), err
 }
 
 func testCloseInbox(ctx context.Context, eng *Engine, id statev2.ID, closing statev2.InboxClose) (*statev2.InboxWake, bool, error) {
-	w, hp, err := eng.CloseMailbox(ctx, id, statestore.MailboxClose{Mailbox: closing.Inbox, ItemID: closing.StepID})
+	w, hp, err := eng.CloseMailbox(ctx, id.RunID, statestore.MailboxClose{Mailbox: closing.Inbox, ItemID: closing.StepID})
 	return testMailboxWakeToInbox(w), hp, err
 }
 
 func testLoadInboxWaits(ctx context.Context, eng *Engine, id statev2.ID) (statev2.InboxWaitSet, error) {
-	ws, err := eng.LoadMailboxWaits(ctx, id)
+	sec, err := eng.LoadSections(ctx, id.RunID, statestore.SectionMailboxWaits)
+	if errors.Is(err, statestore.ErrNotFound) {
+		return statev2.InboxWaitSet{}, nil
+	}
 	if err != nil {
 		return statev2.InboxWaitSet{}, err
 	}
+	ws := sec.MailboxWaits
 	var out statev2.InboxWaitSet
 	if len(ws.Waits) > 0 {
 		out.Waits = make([]statev2.InboxWait, len(ws.Waits))

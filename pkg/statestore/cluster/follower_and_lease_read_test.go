@@ -355,7 +355,7 @@ func TestExistsReturnsZeroOnLeaseRecheckError(t *testing.T) {
 
 	b := readAfterLeaseExpiry(t, sc, sid,
 		eng.SetReadCommitWaiter,
-		func() { _, _ = eng.SaveStep(ctx, id, "s2", []byte(`"v2"`), 0, "") },
+		func() { _, _ = extSvc(eng).SaveStep(ctx, id, "s2", []byte(`"v2"`)) },
 		func() bool {
 			_, _, staged, _ := eng.WALState()
 			return staged > eng.CommittedLSN()
@@ -367,7 +367,7 @@ func TestExistsReturnsZeroOnLeaseRecheckError(t *testing.T) {
 				Epoch:        row.Epoch,
 				TableVersion: tbl.Version,
 			},
-			ID: id,
+			ID: id.RunID,
 		}),
 	)
 	ok, err := cluster.DecodeBoolResp(b)

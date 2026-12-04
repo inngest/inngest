@@ -187,25 +187,6 @@ func (r *binReader) getBytes() ([]byte, error) {
 	return out, nil
 }
 
-// getBytesView returns a zero-copy subslice referencing the reader's backing
-// buffer. Callers must only use the returned slice transiently (e.g., passing
-// it directly to json.Unmarshal) and must never retain or mutate it.
-func (r *binReader) getBytesView() ([]byte, error) {
-	n, err := r.getUint32()
-	if err != nil {
-		return nil, err
-	}
-	if uint64(n) > uint64(r.remaining()) {
-		return nil, fmt.Errorf("%w: truncated byte slice len=%d rem=%d", ErrInvalidMessage, n, r.remaining())
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	out := r.b[r.off : r.off+int(n)]
-	r.off += int(n)
-	return out, nil
-}
-
 func (r *binReader) getString() (string, error) {
 	n, err := r.getUint32()
 	if err != nil {

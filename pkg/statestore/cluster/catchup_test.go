@@ -84,7 +84,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		if _, err := extCreate(ctx, primary.eng, makeClusterCreateState(id, fmt.Sprintf("init-%d", i))); err != nil {
 			t.Fatalf("Create init-%d: %v", i, err)
 		}
-		if _, err := primary.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"init":%d}`, i)), 0, ""); err != nil {
+		if _, err := extSvc(primary.eng).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"init":%d}`, i))); err != nil {
 			t.Fatalf("SaveStep init-%d: %v", i, err)
 		}
 		initialIDs = append(initialIDs, id)
@@ -93,7 +93,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 	if claim, err := extClaim(ctx, primary.eng, statev2.Metadata{ID: initialIDs[0]}); err != nil || !claim.Claimed() {
 		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
 	}
-	if err := primary.eng.Delete(ctx, initialIDs[1]); err != nil {
+	if err := extSvc(primary.eng).Delete(ctx, initialIDs[1]); err != nil {
 		t.Fatalf("Delete init[1]: %v", err)
 	}
 	// Flush first 10 runs to cold blocks ahead of catchup.
@@ -140,20 +140,20 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 				writeErr.Store(err)
 				return
 			}
-			if _, err := primary.eng.SaveStep(ctx, id, "live-step", []byte(fmt.Sprintf(`{"live":%d}`, i)), 0, ""); err != nil {
+			if _, err := extSvc(primary.eng).SaveStep(ctx, id, "live-step", []byte(fmt.Sprintf(`{"live":%d}`, i))); err != nil {
 				writeErr.Store(err)
 				return
 			}
 			// Mutate an existing cold run concurrently during catchup.
 			if i == 5 {
-				if _, err := primary.eng.SaveStep(ctx, initialIDs[0], "s2-concurrent", []byte(`"updated-during-catchup"`), 0, ""); err != nil {
+				if _, err := extSvc(primary.eng).SaveStep(ctx, initialIDs[0], "s2-concurrent", []byte(`"updated-during-catchup"`)); err != nil {
 					writeErr.Store(err)
 					return
 				}
 			}
 			// Delete one concurrent run during catchup.
 			if i == 10 {
-				if err := primary.eng.Delete(ctx, concurrentIDs[3]); err != nil {
+				if err := extSvc(primary.eng).Delete(ctx, concurrentIDs[3]); err != nil {
 					writeErr.Store(err)
 					return
 				}
@@ -204,7 +204,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 
 	// Verify exact state parity for initial runs, cold-updated run, deleted runs, and live runs!
 	for i, id := range initialIDs {
-		exists, err := freshFollower.eng.Exists(ctx, id)
+		exists, err := freshFollower.eng.RecordExists(ctx, id.RunID)
 		if err != nil {
 			t.Fatalf("Exists init[%d]: %v", i, err)
 		}
@@ -217,7 +217,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		if !exists {
 			t.Fatalf("initialIDs[%d] missing on caught-up follower", i)
 		}
-		steps, err := freshFollower.eng.LoadSteps(ctx, id)
+		steps, err := extSvc(freshFollower.eng).LoadSteps(ctx, id)
 		if err != nil {
 			t.Fatalf("LoadSteps init[%d]: %v", i, err)
 		}
@@ -226,7 +226,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 			t.Fatalf("init[%d] s1 = %s, want %s", i, string(steps["s1"]), want)
 		}
 	}
-	steps0, err := freshFollower.eng.LoadSteps(ctx, initialIDs[0])
+	steps0, err := extSvc(freshFollower.eng).LoadSteps(ctx, initialIDs[0])
 	if err != nil || !bytes.Equal(steps0["s2-concurrent"], []byte(`"updated-during-catchup"`)) {
 		t.Fatalf("concurrent update to cold run missing: %+v err=%v", steps0, err)
 	}
@@ -236,7 +236,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 	}
 
 	for i, id := range concurrentIDs {
-		exists, err := freshFollower.eng.Exists(ctx, id)
+		exists, err := freshFollower.eng.RecordExists(ctx, id.RunID)
 		if err != nil {
 			t.Fatalf("Exists live[%d]: %v", i, err)
 		}
@@ -249,7 +249,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		if !exists {
 			t.Fatalf("live[%d] missing on caught-up follower", i)
 		}
-		steps, err := freshFollower.eng.LoadSteps(ctx, id)
+		steps, err := extSvc(freshFollower.eng).LoadSteps(ctx, id)
 		if err != nil {
 			t.Fatalf("LoadSteps live[%d]: %v", i, err)
 		}
@@ -558,7 +558,7 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id, fmt.Sprintf("delta-init-%d", i))); err != nil {
 			t.Fatalf("Create init %d: %v", i, err)
 		}
-		if _, err := n1.eng.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)), 0, ""); err != nil {
+		if _, err := extSvc(n1.eng).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i))); err != nil {
 			t.Fatalf("SaveStep init %d: %v", i, err)
 		}
 		initialIDs = append(initialIDs, id)
@@ -595,7 +595,7 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		if _, err := extCreate(ctx, n1.eng, makeClusterCreateState(id, fmt.Sprintf("delta-new-%d", i))); err != nil {
 			t.Fatalf("Create delta %d: %v", i, err)
 		}
-		if _, err := n1.eng.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i)), 0, ""); err != nil {
+		if _, err := extSvc(n1.eng).SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"delta":%d}`, i))); err != nil {
 			t.Fatalf("SaveStep delta %d: %v", i, err)
 		}
 		deltaIDs = append(deltaIDs, id)
@@ -626,7 +626,7 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 	})
 
 	for i, id := range deltaIDs {
-		steps, err := n2.eng.LoadSteps(ctx, id)
+		steps, err := extSvc(n2.eng).LoadSteps(ctx, id)
 		if err != nil {
 			t.Fatalf("LoadSteps delta[%d]: %v", i, err)
 		}

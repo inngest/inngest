@@ -22,19 +22,8 @@ var forbiddenImportPrefixes = []string{
 
 // nonTestAllowlist maps a package directory (relative to pkg/statestore) to
 // the set of temporarily allowed forbidden imports in non-test Go files.
-// Entries are removed as domain dependencies are lifted out; stale entries
-// fail the test so the allowlist only shrinks.
-var nonTestAllowlist = map[string][]string{
-	"engine": {
-		"github.com/inngest/inngest/pkg/constraintapi",
-		"github.com/inngest/inngest/pkg/execution/state",
-		"github.com/inngest/inngest/pkg/execution/state/v2",
-	},
-	"cluster": {
-		"github.com/inngest/inngest/pkg/execution/state",
-		"github.com/inngest/inngest/pkg/execution/state/v2",
-	},
-}
+// Empty: pkg/statestore/... non-test packages have zero domain dependencies.
+var nonTestAllowlist = map[string][]string{}
 
 // internalTestAllowlist maps a package directory (relative to pkg/statestore)
 // to the set of temporarily allowed forbidden imports in internal *_test.go
@@ -48,9 +37,6 @@ var internalTestAllowlist = map[string][]string{
 		"github.com/inngest/inngest/pkg/enums",
 		"github.com/inngest/inngest/pkg/execution/state",
 		"github.com/inngest/inngest/pkg/execution/state/redis_state",
-		"github.com/inngest/inngest/pkg/execution/state/v2",
-	},
-	"cluster": {
 		"github.com/inngest/inngest/pkg/execution/state/v2",
 	},
 }

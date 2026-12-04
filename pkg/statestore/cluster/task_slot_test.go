@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -140,18 +138,10 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 		var ent [16]byte
 		binary.LittleEndian.PutUint64(ent[:8], uint64(7710+i))
 		runID := ulid.MustNew(uint64(clk.NowMS())+uint64(i), bytes.NewReader(ent[:]))
-		_, cErr := eng.Create(ctx, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: statev2.ID{
-					RunID:      runID,
-					FunctionID: uuid.NewSHA1(uuid.NameSpaceOID, []byte("task-slot-fn")),
-					Tenant: statev2.Tenant{
-						AccountID: uuid.NewSHA1(uuid.NameSpaceOID, []byte("task-slot-acct")),
-						EnvID:     uuid.NewSHA1(uuid.NameSpaceOID, []byte("task-slot-env")),
-					},
-				},
-			},
-		}, statestore.RecordKeys{}, nil)
+		_, cErr := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+			ID:   runID,
+			Meta: statestore.RecordMeta{ID: runID},
+		})
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
@@ -400,18 +390,10 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 		var ent [16]byte
 		binary.LittleEndian.PutUint64(ent[:8], uint64(7810+i))
 		runID := ulid.MustNew(uint64(clk.NowMS())+uint64(i), bytes.NewReader(ent[:]))
-		_, cErr := eng.Create(ctx, statev2.CreateState{
-			Metadata: statev2.Metadata{
-				ID: statev2.ID{
-					RunID:      runID,
-					FunctionID: uuid.NewSHA1(uuid.NameSpaceOID, []byte("task-slot-fn")),
-					Tenant: statev2.Tenant{
-						AccountID: uuid.NewSHA1(uuid.NameSpaceOID, []byte("task-slot-acct")),
-						EnvID:     uuid.NewSHA1(uuid.NameSpaceOID, []byte("task-slot-env")),
-					},
-				},
-			},
-		}, statestore.RecordKeys{}, nil)
+		_, cErr := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+			ID:   runID,
+			Meta: statestore.RecordMeta{ID: runID},
+		})
 		require.NoError(t, cErr)
 	}
 	require.NoError(t, eng.FlushWAL())
