@@ -290,6 +290,7 @@ func TestDiscoveryEnqueueFailureAlwaysRetries(t *testing.T) {
 				queue:          &erroringQueue{err: context.Canceled},
 				log:            logger.From(context.Background()),
 				tracerProvider: tracing.NewNoopTracerProvider(),
+				clock:          newAutoAdvancingClock(t),
 			}
 			i := &runInstance{
 				md: sv2.Metadata{

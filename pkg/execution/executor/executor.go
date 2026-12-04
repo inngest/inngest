@@ -4150,7 +4150,7 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 			e.log.Debug("error creating span for next step after Step", "error", err)
 		}
 
-		err = e.queue.Enqueue(ctx, nextItem, now, queue.EnqueueOpts{})
+		err = e.enqueueDiscoveryItem(ctx, nextItem, now)
 		if err != nil {
 			span.Drop()
 
@@ -4190,14 +4190,82 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 	return nil
 }
 
+const (
+	// discoveryEnqueueRetryTimeout bounds each in-place retry of a discovery
+	// enqueue.  Retries run on a context detached from the job's cancellation,
+	// so they need their own deadline.
+	discoveryEnqueueRetryTimeout = 500 * time.Millisecond
+)
+
+// discoveryEnqueueBackoffs are the waits before each in-place retry of a
+// failed discovery enqueue, so there are len(discoveryEnqueueBackoffs)+1
+// attempts in total.  The executor holds the job's queue lease (and a worker)
+// while these run, so the worst case added time is kept to ~1.25s
+// (50ms + 200ms of backoff plus two retries of up to
+// discoveryEnqueueRetryTimeout each).
+var discoveryEnqueueBackoffs = []time.Duration{
+	50 * time.Millisecond,
+	200 * time.Millisecond,
+}
+
+// enqueueDiscoveryItem enqueues a run's next discovery item, retrying in place
+// a few times if the enqueue fails.  By this point the step's output and span
+// are already written, so giving up and requeueing the whole job means
+// invoking the SDK again just to redo this enqueue.
+//
+// It returns nil once an attempt succeeds, queue.ErrQueueItemExists as soon as
+// any attempt reports the item as already enqueued (callers treat that as a
+// dedupe), and otherwise the last error once every attempt has failed.
+//
+// The first attempt uses ctx as is.  Retries use ctx without its cancellation
+// and w/ a short timeout instead: if ctx itself was canceled (eg. the job lost
+// its queue lease) then no retry on it could ever succeed, and the enqueue is
+// still wanted because the step is already saved.  This is safe as discovery
+// job IDs are deterministic, so an enqueue racing w/ another attempt of the
+// same job dedupes via ErrQueueItemExists.
+func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at time.Time) error {
+	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
+	if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
+		return err
+	}
+
+	for n, backoff := range discoveryEnqueueBackoffs {
+		logger.StdlibLogger(ctx).Warn("error enqueueing discovery step, retrying in place",
+			"error", err,
+			"attempt", n+1,
+			"backoff_ms", backoff.Milliseconds(),
+		)
+		e.sleep(backoff)
+
+		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discoveryEnqueueRetryTimeout)
+		err = e.queue.Enqueue(retryCtx, item, at, queue.EnqueueOpts{})
+		cancel()
+		if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
+			return err
+		}
+	}
+
+	return err
+}
+
+// sleep blocks for d using the executor's clock.
+func (e *executor) sleep(d time.Duration) {
+	if e.clock != nil {
+		e.clock.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
 // retryableEnqueueError marks a failure to enqueue a run's next discovery item
-// as always retryable.  The step's output is already saved by this point, so
-// the failure is ours (eg. a canceled context while selecting a queue shard)
-// and must not consume the function's retry budget.  If it did, functions w/
-// low retry counts permanently fail the edge job and the run is left Running
-// w/ nothing in the queue.  Retrying is safe as discovery job IDs are
-// deterministic, so a retry after a partially successful enqueue dedupes via
-// ErrQueueItemExists.
+// as always retryable.  It is only returned once the in-place retries in
+// enqueueDiscoveryItem are exhausted.  The step's output is already saved by
+// this point, so the failure is ours (eg. a canceled context while selecting a
+// queue shard) and must not consume the function's retry budget.  If it did,
+// functions w/ low retry counts permanently fail the edge job and the run is
+// left Running w/ nothing in the queue.  Requeueing the job is safe as
+// discovery job IDs are deterministic, so a retry after a partially successful
+// enqueue dedupes via ErrQueueItemExists, but it does invoke the SDK again.
 func retryableEnqueueError(err error) error {
 	return queue.AlwaysRetryError(fmt.Errorf("error enqueueing discovery step: %w", err))
 }
@@ -4542,7 +4610,7 @@ func (e *executor) handleStepFailed(ctx context.Context, runCtx execution.RunCon
 			e.log.Debug("error creating span for next step after StepFailed", "error", err)
 		}
 
-		err = e.queue.Enqueue(ctx, nextItem, now, queue.EnqueueOpts{})
+		err = e.enqueueDiscoveryItem(ctx, nextItem, now)
 		if errors.Is(err, queue.ErrQueueItemExists) {
 			span.Drop()
 			return nil
