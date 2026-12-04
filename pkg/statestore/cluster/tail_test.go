@@ -332,3 +332,61 @@ func TestTailConcurrentOutOfOrderAppendOrdering(t *testing.T) {
 		}
 	}
 }
+
+func TestTailSubscriberByteCapOverflowAndAck(t *testing.T) {
+	// Default tail cap (128 MiB) retains at least 10 x 8 MiB records without
+	// evicting the first record.
+	defaultTail := cluster.NewTail(0, 0)
+	bigPayload := make([]byte, 8<<20)
+	var ph uint64
+	for lsn := uint64(1); lsn <= 10; lsn++ {
+		rec := makeTestWALRec(1, 1, lsn, ph, bigPayload)
+		ph = rec.PrefixHash
+		defaultTail.Append(rec)
+	}
+	if got := defaultTail.MinLSN(); got != 1 {
+		t.Fatalf("default tail MinLSN = %d after 80 MiB, want 1", got)
+	}
+
+	// Unread subscriber with huge record capacity (1024) must still overflow
+	// once queued bytes exceed the tail's 16 MiB byte budget.
+	tail := cluster.NewTail(16<<20, 1024)
+	slowID, slowCh, _, unsubSlow := tail.Subscribe(0, 1024)
+	defer unsubSlow()
+	activeID, activeCh, _, unsubActive := tail.Subscribe(0, 1024)
+	defer unsubActive()
+
+	chunk := make([]byte, 7<<20) // 7 MiB + 64B overhead; 2 fit in 16 MiB, 3rd exceeds 16 MiB.
+	ph = 0
+	for lsn := uint64(1); lsn <= 6; lsn++ {
+		rec := makeTestWALRec(1, 1, lsn, ph, chunk)
+		ph = rec.PrefixHash
+		tail.Append(rec)
+
+		// Active subscriber immediately drains and acknowledges bytes so it
+		// stays well below the 16 MiB cap across 42 MiB of streamed records.
+		got := <-activeCh
+		if got.LSN != lsn {
+			t.Fatalf("active subscriber LSN = %d, want %d", got.LSN, lsn)
+		}
+		tail.AckSubscriberRecord(activeID, got)
+	}
+
+	if !tail.IsOverflowed(slowID) {
+		t.Fatal("expected unread subscriber to overflow on byte cap")
+	}
+	if tail.IsOverflowed(activeID) {
+		t.Fatal("active subscriber unexpectedly overflowed after acking consumed records")
+	}
+	if got := tail.Stats().OverflowedSubscribers; got != 1 {
+		t.Fatalf("OverflowedSubscribers = %d, want 1", got)
+	}
+
+	drained := 0
+	for range slowCh {
+		drained++
+	}
+	if drained != 2 {
+		t.Fatalf("unread subscriber buffered %d records before byte-cap close, want 2", drained)
+	}
+}

@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultMaxBatchRecords        = 64
+	defaultMaxBatchRecords        = 1024
 	defaultAckTimeout             = 100 * time.Millisecond
 	defaultSlowFollowerThreshold  = uint64(8000) // 8 ms in microseconds
 	defaultSlowFollowerDuration   = 3 * time.Second
@@ -292,8 +292,7 @@ func (r *Replicator) OnMutationWithLocalSync(ctx context.Context, rec wal.Record
 		return nil
 	}
 
-	r.cfg.Tail.Append(rec)
-	tailMax := r.cfg.Tail.MaxLSN()
+	tailMax := r.cfg.Tail.AppendAndHead(rec)
 
 	r.mu.Lock()
 	if r.stopped.Load() {
@@ -1641,6 +1640,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 	// small writes stay on the control lane and remain included in follower P99
 	// SLA latency tracking.
 	firstSingleEncoded := replBatchHeaderBytes + replRecordHeaderBytes + len(recs[0].Payload)
+	encodedBytes := firstSingleEncoded
 	isBulk := len(recs[0].Payload) > MaxSmallFrameBytes || firstSingleEncoded > MaxSmallFrameBytes
 	if isBulk {
 		recs = recs[:1]
@@ -1649,7 +1649,6 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		if maxSmall < firstSingleEncoded {
 			maxSmall = MaxSmallFrameBytes
 		}
-		encodedBytes := firstSingleEncoded
 		keep := 1
 		for keep < len(recs) {
 			recSize := replRecordHeaderBytes + len(recs[keep].Payload)
@@ -1683,7 +1682,7 @@ func (r *Replicator) sendOneBatch(p *peerState) (sent bool, needBackoff bool, he
 		batch.TruncateToTerm = truncTerm
 		batch.TruncateToHash = truncHash
 	}
-	bp := acquireBinBuf(replBatchHeaderBytes + len(recs)*replRecordHeaderBytes)
+	bp := acquireBinBuf(encodedBytes)
 	payload := encodeReplBatchInto((*bp)[:0], batch)
 	if !isBulk && len(payload) > MaxSmallFrameBytes {
 		isBulk = true

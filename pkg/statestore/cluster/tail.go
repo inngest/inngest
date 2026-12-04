@@ -2,12 +2,13 @@ package cluster
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
 const (
-	defaultTailMaxBytes   = 64 << 20 // 64 MiB
+	defaultTailMaxBytes   = 128 << 20 // 128 MiB
 	defaultTailMaxRecords = 65536
 	defaultSubBufSize     = 1024
 	tailRecordOverhead    = 64
@@ -28,11 +29,13 @@ type TailStats struct {
 }
 
 type tailSubscriber struct {
-	id         uint64
-	snapLSN    uint64
-	ch         chan wal.Record
-	overflowed bool
-	closed     bool
+	id          uint64
+	snapLSN     uint64
+	ch          chan wal.Record
+	maxBytes    int64
+	queuedBytes atomic.Int64
+	overflowed  bool
+	closed      bool
 }
 
 // Tail is a per-shard bounded DRAM ring buffer of WAL records indexed by
@@ -112,8 +115,14 @@ func cloneWALRecord(rec wal.Record) wal.Record {
 // slightly out of LSN order from concurrent writers are buffered and drained in
 // strict ascending order without wiping the ring.
 func (t *Tail) Append(rec wal.Record) {
+	_ = t.AppendAndHead(rec)
+}
+
+// AppendAndHead appends rec to the bounded ring and returns the tail's current
+// contiguous maxLSN in one lock acquisition.
+func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 	if rec.LSN == 0 {
-		return
+		return t.MaxLSN()
 	}
 	stored := cloneWALRecord(rec)
 
@@ -122,7 +131,7 @@ func (t *Tail) Append(rec wal.Record) {
 
 	if stored.LSN <= t.maxLSN {
 		// Ignore duplicate or older records.
-		return
+		return t.maxLSN
 	}
 
 	if stored.LSN == t.maxLSN+1 {
@@ -135,7 +144,7 @@ func (t *Tail) Append(rec wal.Record) {
 			delete(t.pending, next.LSN)
 			t.commitRecordLocked(next)
 		}
-		return
+		return t.maxLSN
 	}
 
 	// Out-of-order arrival within the reorder window: buffer until the missing
@@ -146,7 +155,7 @@ func (t *Tail) Append(rec wal.Record) {
 			t.pending = make(map[uint64]wal.Record)
 		}
 		t.pending[stored.LSN] = stored
-		return
+		return t.maxLSN
 	}
 
 	// Discontinuity beyond the reorder window: clear older entries so the tail
@@ -157,6 +166,7 @@ func (t *Tail) Append(rec wal.Record) {
 	t.baseTerm = 0
 	t.basePrefixHash = 0
 	t.commitRecordLocked(stored)
+	return t.maxLSN
 }
 
 func (t *Tail) commitRecordLocked(stored wal.Record) {
@@ -170,23 +180,34 @@ func (t *Tail) commitRecordLocked(stored wal.Record) {
 	t.evictLocked()
 
 	// Non-blocking delivery to live catchup subscribers. If a slow subscriber
-	// fills its buffer, mark it overflowed and close its channel immediately so
-	// primary writes are never blocked.
+	// fills its record buffer or exceeds its queued byte budget, mark it
+	// overflowed and close its channel immediately so primary writes never
+	// block and large payloads cannot retain unbounded memory.
+	recBytes := int64(tailRecordSize(stored))
 	for id, sub := range t.subscribers {
 		if stored.LSN <= sub.snapLSN {
 			continue
 		}
+		if sub.maxBytes > 0 && sub.queuedBytes.Load()+recBytes > sub.maxBytes {
+			t.overflowSubscriberLocked(id, sub)
+			continue
+		}
 		select {
 		case sub.ch <- stored:
+			sub.queuedBytes.Add(recBytes)
 		default:
-			sub.overflowed = true
-			sub.closed = true
-			close(sub.ch)
-			delete(t.subscribers, id)
-			t.overflowed[id] = true
-			t.overflowedSubscribers++
+			t.overflowSubscriberLocked(id, sub)
 		}
 	}
+}
+
+func (t *Tail) overflowSubscriberLocked(id uint64, sub *tailSubscriber) {
+	sub.overflowed = true
+	sub.closed = true
+	close(sub.ch)
+	delete(t.subscribers, id)
+	t.overflowed[id] = true
+	t.overflowedSubscribers++
 }
 
 func (t *Tail) pushLocked(rec wal.Record) {
@@ -401,9 +422,10 @@ func (t *Tail) SubscribeWithState(
 	snapPrefixHash = t.headPrefixHash
 
 	sub := &tailSubscriber{
-		id:      subID,
-		snapLSN: snapLSN,
-		ch:      make(chan wal.Record, bufSize),
+		id:       subID,
+		snapLSN:  snapLSN,
+		ch:       make(chan wal.Record, bufSize),
+		maxBytes: int64(t.maxBytes),
 	}
 	t.subscribers[subID] = sub
 	t.mu.Unlock()
@@ -424,6 +446,47 @@ func (t *Tail) SubscribeWithState(
 		})
 	}
 	return subID, sub.ch, snapLSN, snapTerm, snapPrefixHash, unsubscribe
+}
+
+// AckSubscriberRecord releases the queued byte accounting for one record read
+// from subID's subscription channel.
+func (t *Tail) AckSubscriberRecord(subID uint64, rec wal.Record) {
+	t.ackSubscriberBytes(subID, int64(tailRecordSize(rec)))
+}
+
+// AckSubscriberRecords releases the queued byte accounting for a batch of
+// records read from subID's subscription channel.
+func (t *Tail) AckSubscriberRecords(subID uint64, recs []wal.Record) {
+	if len(recs) == 0 {
+		return
+	}
+	var total int64
+	for i := range recs {
+		total += int64(tailRecordSize(recs[i]))
+	}
+	t.ackSubscriberBytes(subID, total)
+}
+
+func (t *Tail) ackSubscriberBytes(subID uint64, n int64) {
+	if n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	sub := t.subscribers[subID]
+	t.mu.Unlock()
+	if sub == nil {
+		return
+	}
+	for {
+		cur := sub.queuedBytes.Load()
+		next := cur - n
+		if next < 0 {
+			next = 0
+		}
+		if sub.queuedBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 // IsOverflowed reports whether subscriber subID was evicted and closed due to

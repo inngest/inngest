@@ -65,6 +65,21 @@ type commitTrackedStore interface {
 	SetReadCommitWaiter(fn engine.ReadCommitWaiter)
 }
 
+// contextFlushPendingStore is optionally implemented by shard stores whose
+// pending-replicated drain respects a bounded promotion context.
+type contextFlushPendingStore interface {
+	FlushPendingReplicatedContext(ctx context.Context) error
+}
+
+// healthCheckStore is optionally implemented by shard stores that track a
+// latched storage health error (such as a permanently failing background apply
+// engine).
+type healthCheckStore interface {
+	UnhealthyError() error
+}
+
+const defaultPromoteFlushTimeout = 10 * time.Second
+
 // shardStore is the unified storage backend interface satisfied by run shards
 // (*engine.Engine), idempotency shards (*IdemStore), and KV shards (*KVShard).
 type shardStore interface {
@@ -512,7 +527,9 @@ type Replica struct {
 	store shardStore
 	// snap moves the full snapshot as files.  it is nil for an IdemStore,
 	// which sends its snapshot in CatchupStartRespMsg.IdemSnapshot.
-	snap FileSnapshotStore
+	snap          FileSnapshotStore
+	ctxFlushStore contextFlushPendingStore
+	healthStore   healthCheckStore
 
 	tail     *Tail
 	follower *Follower
@@ -617,6 +634,9 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		tail.ResetWithState(stTerm, stDur, stHash)
 	}
 
+	ctxFlushStore, _ := store.(contextFlushPendingStore)
+	healthStore, _ := store.(healthCheckStore)
+
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	r := &Replica{
 		shardID:         cfg.ShardID,
@@ -627,6 +647,8 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		idem:            cfg.IdemStore,
 		store:           store,
 		snap:            snap,
+		ctxFlushStore:   ctxFlushStore,
+		healthStore:     healthStore,
 		tail:            tail,
 		follower:        NewFollower(cfg.ShardID, store, cfg.Clock),
 		lease:           NewLeaseTracker(),
@@ -1038,6 +1060,9 @@ func (r *Replica) IsOpen() bool {
 	if !r.open.Load() {
 		return false
 	}
+	if r.storeUnhealthy() != nil {
+		return false
+	}
 	if r.cfg.Coordinator != nil && !r.lease.Valid(r.cfg.Clock.MonoNow()) {
 		return false
 	}
@@ -1059,10 +1084,22 @@ func (r *Replica) HasPlannedTransfer(term uint64) bool {
 // NeedsCatchup reports whether either the backing engine or the follower
 // receiver requires catchup before participating in elections or replication.
 func (r *Replica) NeedsCatchup() bool {
+	if r.storeUnhealthy() != nil {
+		return true
+	}
 	if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
 		return true
 	}
 	return r.follower.NeedsCatchup()
+}
+
+// storeUnhealthy returns the backing store's latched health error when the
+// store implements healthCheckStore and has entered an unhealthy state.
+func (r *Replica) storeUnhealthy() error {
+	if r.healthStore == nil {
+		return nil
+	}
+	return r.healthStore.UnhealthyError()
 }
 
 // walHalted reports whether the node WAL stopped after a durability error.
@@ -1132,10 +1169,11 @@ func (r *Replica) handleReportAck(ev evReportAck) {
 	if r.mode == ModeStopped {
 		return
 	}
-	// a halted node WAL refuses every write until the process restarts.  the
-	// replica closes and takes no new lease, so its reports show open=false
-	// and the controller elects a primary on another node.
-	if r.walHalted() {
+	// a halted node WAL or unhealthy backing store refuses every write until
+	// repaired or restarted.  the replica closes and takes no new lease, so
+	// its reports show open=false and the controller elects a primary on
+	// another node.
+	if r.walHalted() || r.storeUnhealthy() != nil {
 		r.open.Store(false)
 		r.lease.Revoke()
 		return
@@ -1445,6 +1483,17 @@ func (r *Replica) checkPrimary(op string) error {
 			Reason:       fmt.Sprintf("%s rejected: monotonic lease expired", op),
 		}
 	}
+	if err := r.storeUnhealthy(); err != nil {
+		return &NotPrimaryError{
+			ShardID:      r.shardID,
+			PrimaryNode:  primaryNode,
+			PrimaryAddr:  primaryAddr,
+			Epoch:        epoch,
+			Term:         term,
+			TableVersion: tableVer,
+			Reason:       fmt.Sprintf("%s rejected: store unhealthy: %v", op, err),
+		}
+	}
 	if !r.open.Load() {
 		return &NotPrimaryError{
 			ShardID:      r.shardID,
@@ -1706,7 +1755,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 func (r *Replica) startPromotionLocked(ctx context.Context, tbl *Table, shard ShardRow, replies []chan applyTableReply) {
 	waitCatchupDone := r.detachFollowerCatchupLocked()
 	if waitCatchupDone == nil && r.NeedsCatchup() {
-		engNeedsCatchup := r.snap != nil && r.snap.NeedsCatchup()
+		engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || r.storeUnhealthy() != nil
 		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
 		if soleInSync && !engNeedsCatchup && !r.follower.HasFatalDivergence() {
 			r.follower.ClearGapNeedsCatchup()
@@ -1822,7 +1871,7 @@ func (r *Replica) runPromotionTask(
 			return
 		}
 		if r.NeedsCatchup() {
-			engNeedsCatchup := r.snap != nil && r.snap.NeedsCatchup()
+			engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || r.storeUnhealthy() != nil
 			soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
 			if soleInSync && !engNeedsCatchup && !r.follower.HasFatalDivergence() {
 				r.follower.ClearGapNeedsCatchup()
@@ -1905,7 +1954,7 @@ func (r *Replica) runPromotionTask(
 
 	err = r.completePromotion(syncCtx, opCtx, opID, rep, tbl, shard, promotedTerm, curLSN, enableCommitForward, false)
 	if err != nil {
-		if !isDefinitivePromotionErr(err) && syncCtx.Err() == nil && opCtx.Err() == nil {
+		if !isDefinitivePromotionErr(err) && !errors.Is(err, context.DeadlineExceeded) && r.storeUnhealthy() == nil && syncCtx.Err() == nil && opCtx.Err() == nil {
 			// Keep the active replicator and retry CmdConfirmTermBarrier in the
 			// background so a transient Raft/RPC hiccup does not permanently
 			// strand the shard in ModeInit.
@@ -2470,7 +2519,7 @@ func (r *Replica) completePromotion(
 	// enabling live OnCommitted forwarding, advancing CommittedLSN, and
 	// unfencing.
 	sim.BuggifyYield("replica.promote.before_flush_pending")
-	if err := r.store.FlushPendingReplicated(); err != nil {
+	if err := r.flushPendingReplicatedOnPromote(ctx, promoteCtx); err != nil {
 		return fmt.Errorf("cluster: flush pending replicated on promotion: %w", err)
 	}
 	if enableCommitForward != nil {
@@ -2520,6 +2569,37 @@ func (r *Replica) completePromotion(
 		r.spawnRecentTombstoneReemit()
 	}
 	return nil
+}
+
+func (r *Replica) flushPendingReplicatedOnPromote(ctx, promoteCtx context.Context) error {
+	if unhealthyErr := r.storeUnhealthy(); unhealthyErr != nil {
+		return unhealthyErr
+	}
+	if r.ctxFlushStore == nil {
+		return r.store.FlushPendingReplicated()
+	}
+	parent := ctx
+	if parent == nil {
+		parent = promoteCtx
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	flushCtx, cancel := withClockTimeout(parent, r.cfg.Clock, defaultPromoteFlushTimeout)
+	var stopLink func() bool
+	if promoteCtx != nil && promoteCtx != parent {
+		stopLink = context.AfterFunc(promoteCtx, cancel)
+	}
+	err := r.ctxFlushStore.FlushPendingReplicatedContext(flushCtx)
+	if stopLink != nil {
+		stopLink()
+	}
+	cause := context.Cause(flushCtx)
+	cancel()
+	if err != nil && errors.Is(cause, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+	}
+	return err
 }
 
 // waitBarrierCommitted waits until rep commits barrierLSN across all current
@@ -4115,7 +4195,10 @@ func (r *Replica) BuildReport() ShardReport {
 		walTerm, durableLSN, stagedLSN, prefixHash = r.store.WALState()
 	}
 	committedLSN := r.store.CommittedLSN()
-	needsCatchup := fNeedsCatchup || (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup())
+	needsCatchup := fNeedsCatchup ||
+		(r.snap != nil && r.snap.NeedsCatchup()) ||
+		(r.idem != nil && r.idem.NeedsCatchup()) ||
+		r.storeUnhealthy() != nil
 
 	lastTerm := walTerm
 	var appliedLSN uint64
@@ -4308,6 +4391,23 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				Term:    curTerm,
 				OK:      false,
 				ErrMsg:  errMsg,
+			}), nil
+		}
+		if unhealthyErr := r.storeUnhealthy(); unhealthyErr != nil {
+			r.batchGate.RUnlock()
+			walTerm, durLSN, ph := r.durableWALState()
+			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+				ShardID:     r.shardID,
+				Epoch:       curEpoch,
+				Term:        curTerm,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    walTerm,
+				DurableLSN:  durLSN,
+				AppliedLSN:  r.store.AppliedLSN(),
+				PrefixHash:  ph,
+				BootID:      r.cfg.BootID,
+				ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
 			}), nil
 		}
 		ack := r.follower.HandleBatch(req)

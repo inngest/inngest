@@ -20,7 +20,9 @@ const (
 	defaultCatchupLiveBufSize     = 1024
 	defaultCatchupStallTimeout    = 30 * time.Second
 	maxCatchupWaitCommittedWindow = 5 * time.Second
-	defaultCatchupLiveBatchMax    = 64
+	defaultCatchupLiveBatchMax    = 256
+	catchupLiveBatchHeaderBytes   = 64
+	maxCatchupLiveBatchBytes      = 32 << 20
 	maxCatchupChunkBytes          = 4 << 20
 	maxCatchupDeltaBytes          = 32 << 20
 	catchupClosingReason          = "catchup receiver closing"
@@ -41,6 +43,8 @@ type primaryCatchupSession struct {
 	snapTerm         uint64
 	snapLSN          uint64
 	snapPrefixHash   uint64
+	pinID            uint64
+	hasPinID         bool
 	unpin            func()
 	allowedBlocks    map[string]int64
 	allowedAux       map[string]int64
@@ -338,7 +342,20 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			}
 		}
 		sess.touch(r.cfg.Clock.MonoNow())
-		actualSnapLSN, files, unpin, err := r.snap.PinSnapshot(snapLSN)
+		var (
+			pinID         uint64
+			hasPinID      bool
+			actualSnapLSN uint64
+			files         []SnapshotFile
+			unpin         func()
+			err           error
+		)
+		if pinnedStore, ok := r.snap.(PinnedSnapshotStore); ok {
+			pinID, actualSnapLSN, files, unpin, err = pinnedStore.PinSnapshotWithHandle(snapLSN)
+			hasPinID = err == nil
+		} else {
+			actualSnapLSN, files, unpin, err = r.snap.PinSnapshot(snapLSN)
+		}
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
 			return CatchupStartRespMsg{
@@ -454,6 +471,8 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		sess.snapTerm = snapTerm
 		sess.snapLSN = snapLSN
 		sess.snapPrefixHash = snapPrefixHash
+		sess.pinID = pinID
+		sess.hasPinID = hasPinID
 		sess.unpin = unpin
 		sess.allowedBlocks = allowedBlocks
 		sess.allowedAux = allowedAux
@@ -793,27 +812,49 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 	}
 
 	batch := make([]wal.Record, 0, defaultCatchupLiveBatchMax)
+	var (
+		pendingRec wal.Record
+		hasPending bool
+	)
 	for {
+		clear(batch)
 		batch = batch[:0]
-		select {
-		case <-sess.ctx.Done():
-			if r.tail.IsOverflowed(sess.subID) {
-				sess.markAborted(ErrCatchupStalled)
-			}
-			return
-		case rec, ok := <-liveCh:
-			if !ok {
+		batchBytes := catchupLiveBatchHeaderBytes
+		if hasPending {
+			if sess.ctx.Err() != nil {
 				if r.tail.IsOverflowed(sess.subID) {
-					abortLiveStream(ErrCatchupStalled)
+					sess.markAborted(ErrCatchupStalled)
 				}
 				return
 			}
+			rec := pendingRec
+			pendingRec = wal.Record{}
+			hasPending = false
 			batch = append(batch, rec)
+			batchBytes += replRecordHeaderBytes + len(rec.Payload)
+		} else {
+			select {
+			case <-sess.ctx.Done():
+				if r.tail.IsOverflowed(sess.subID) {
+					sess.markAborted(ErrCatchupStalled)
+				}
+				return
+			case rec, ok := <-liveCh:
+				if !ok {
+					if r.tail.IsOverflowed(sess.subID) {
+						abortLiveStream(ErrCatchupStalled)
+					}
+					return
+				}
+				batch = append(batch, rec)
+				batchBytes += replRecordHeaderBytes + len(rec.Payload)
+			}
 		}
 
-		// Opportunistically drain additional queued records into one batch.
+		// Opportunistically drain additional queued records into one batch
+		// while keeping the encoded wire frame strictly below MaxBulkFrameBytes.
 	drainLoop:
-		for len(batch) < defaultCatchupLiveBatchMax {
+		for len(batch) < defaultCatchupLiveBatchMax && batchBytes < maxCatchupLiveBatchBytes {
 			select {
 			case rec, ok := <-liveCh:
 				if !ok {
@@ -823,11 +864,21 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 					}
 					break drainLoop
 				}
+				recBytes := replRecordHeaderBytes + len(rec.Payload)
+				if batchBytes+recBytes > maxCatchupLiveBatchBytes {
+					// Keep this record for the next iteration so no mutation is
+					// ever dropped or reordered while respecting the frame cap.
+					pendingRec = rec
+					hasPending = true
+					break drainLoop
+				}
 				batch = append(batch, rec)
+				batchBytes += recBytes
 			default:
 				break drainLoop
 			}
 		}
+		r.tail.AckSubscriberRecords(sess.subID, batch)
 
 		if r.cfg.Transport == nil || sess.followerAddr == "" {
 			continue
@@ -984,6 +1035,8 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	} else {
 		fileSize, allowed = sess.allowedBlocks[req.Filename]
 	}
+	pinID := sess.pinID
+	hasPinID := sess.hasPinID
 	sess.lastActivityMono = r.cfg.Clock.MonoNow()
 	sess.mu.Unlock()
 
@@ -1017,7 +1070,19 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 
 	buf := make([]byte, length)
-	n, err := r.snap.ReadSnapshotChunk(family, req.Filename, req.Offset, buf)
+	var (
+		n   int
+		err error
+	)
+	if hasPinID {
+		if pinnedStore, ok := r.snap.(PinnedSnapshotStore); ok {
+			n, err = pinnedStore.ReadSnapshotChunkForPin(pinID, family, req.Filename, req.Offset, buf)
+		} else {
+			n, err = r.snap.ReadSnapshotChunk(family, req.Filename, req.Offset, buf)
+		}
+	} else {
+		n, err = r.snap.ReadSnapshotChunk(family, req.Filename, req.Offset, buf)
+	}
 	eof := errors.Is(err, io.EOF)
 	if err != nil && !eof {
 		return CatchupChunkRespMsg{
@@ -1429,13 +1494,23 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	}()
 
 	sim.BuggifyYield("replica.catchup.before_start_rpc")
-	needsFull := forceFull || r.NeedsCatchup()
+	needsFull := forceFull ||
+		(r.snap != nil && r.snap.NeedsCatchup()) ||
+		(r.idem != nil && r.idem.NeedsCatchup()) ||
+		r.follower.HasFatalDivergence() ||
+		r.storeUnhealthy() != nil
 	var localTerm, localLSN, localHash uint64
 	if !needsFull {
 		stTerm, stDur, stStaged, stHash := r.store.WALState()
 		stApplied := r.store.AppliedLSN()
 		stComm := r.store.CommittedLSN()
-		if stDur > 0 && stDur == stStaged && stDur <= stApplied && stDur <= stComm && stHash != 0 {
+		// Allow delta catchup whenever the durable WAL tip is intact and not
+		// behind applied/committed watermarks. After a restart under load,
+		// CommittedLSN/AppliedLSN may trail DurableLSN by uncommitted records
+		// already recovered into WAL/overlay; primary verifies the exact
+		// (term, lsn, prefixHash) anchor and falls back to full snapshot on
+		// any divergence.
+		if stDur > 0 && stDur == stStaged && stApplied <= stDur && stComm <= stDur && stHash != 0 {
 			localTerm = stTerm
 			localLSN = stDur
 			localHash = stHash
@@ -1493,19 +1568,30 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	// Apply fast WAL delta records directly when matched, or copy raw cold
 	// blocks and aux spill segments in parallel / restore the idempotency snapshot.
 	if startResp.DeltaMode {
-		const deltaBatchSize = 64
-		for off := 0; off < len(startResp.DeltaRecords); off += deltaBatchSize {
-			if err := catchupCtx.Err(); err != nil {
-				return err
-			}
-			if off == 0 {
-				_, _, _, _ = r.store.Fence()
-			}
-			end := min(off+deltaBatchSize, len(startResp.DeltaRecords))
-			if err := r.store.ApplyReplicatedWithCommit(startResp.DeltaRecords[off:end], startResp.SnapLSN); err != nil {
+		if err := catchupCtx.Err(); err != nil {
+			return err
+		}
+		_, _, _, _ = r.store.Fence()
+		if len(startResp.DeltaRecords) == 0 {
+			if err := r.store.ApplyReplicatedWithCommit(nil, startResp.SnapLSN); err != nil {
 				r.follower.SetNeedsCatchup(true)
-				return fmt.Errorf("cluster: apply catchup delta records: %w", err)
+				return fmt.Errorf("cluster: apply catchup delta commit: %w", err)
 			}
+		} else {
+			const deltaBatchSize = 256
+			for off := 0; off < len(startResp.DeltaRecords); off += deltaBatchSize {
+				if err := catchupCtx.Err(); err != nil {
+					return err
+				}
+				end := min(off+deltaBatchSize, len(startResp.DeltaRecords))
+				if err := r.store.ApplyReplicatedWithCommit(startResp.DeltaRecords[off:end], startResp.SnapLSN); err != nil {
+					r.follower.SetNeedsCatchup(true)
+					return fmt.Errorf("cluster: apply catchup delta records: %w", err)
+				}
+			}
+		}
+		if commitTo := min(startResp.SnapLSN, r.store.AppliedLSN()); commitTo > r.store.CommittedLSN() {
+			r.store.SetCommittedLSN(commitTo)
 		}
 	} else if r.snap != nil {
 		// the check is before the wipe, so a refused snapshot leaves the
@@ -1560,7 +1646,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 
 	appliedLSN := startResp.SnapLSN
 	if initialized {
-		const replayBatchSize = 64
+		const replayBatchSize = 256
 		batch := make([]wal.Record, 0, replayBatchSize)
 		flushBatch := func() error {
 			if len(batch) == 0 {

@@ -72,3 +72,17 @@ type FileSnapshotStore interface {
 	// returned nil.
 	AbortSnapshotInstall()
 }
+
+// PinnedSnapshotStore is an optional extension of FileSnapshotStore that binds
+// each pinned snapshot to a unique pinID so overlapping catchup sessions always
+// read chunks from their own pinned snapshot files.
+type PinnedSnapshotStore interface {
+	// PinSnapshotWithHandle pins a committed snapshot at actualSnapLSN >=
+	// minSnapLSN and returns an opaque pinID identifying that exact pin for
+	// subsequent ReadSnapshotChunkForPin calls until unpin is invoked.
+	PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
+
+	// ReadSnapshotChunkForPin reads from a file belonging to the exact snapshot
+	// identified by pinID.
+	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
+}
