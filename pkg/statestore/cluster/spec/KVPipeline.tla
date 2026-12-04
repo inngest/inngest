@@ -17,12 +17,13 @@
  * a full memtable by itself.
  *
  * variable-to-Go mapping (for everystate conform trace hooks)
- *   wal              WAL per-shard record sequence (wal/wal.go), payload is a
- *                    kvstore.Mutation list (kvstore/mutation.go)
+ *   wal              WAL per-shard record sequence (wal/wal.go), records of type
+ *                    wal.RecKVOp with a kvstore.Mutation list as payload
  *   walCkpt          WAL.ckpts[shardID] reclaim floor (1 = none reclaimed)
  *   quorumCommit     cluster quorum commit point (Replicator.committedLSN)
- *   commitLSN        Table.committed (kvstore/table.go) and WAL.committed[shardID],
- *                    which WAL.RecordCommittedLSN raises with no disk write
+ *   commitLSN        KVShard.committedLSN (cluster/kv_shard.go) and WAL.committed[shardID],
+ *                    which WAL.RecordCommittedLSN raises with no disk write.  a read
+ *                    gets it through Log.WaitCommitted
  *   persistedCommit  WAL.persistedCommitted[shardID] in wal.ckpt
  *   lastLSN          Table.lastLSN (kvstore/table.go, kvstore/overlay.go)
  *   overlay          Table.head queue of rec and the stripe maps (kvstore/overlay.go)
@@ -30,38 +31,45 @@
  *                    marker (kvpebble.Engine, MemEngine.live and .applied)
  *   engDisk          the state that survives a crash, with the marker record
  *                    "\xffapplied-lsn" (kvpebble/key.go, MemEngine.durable and .flushed)
- *   snap             the directory that kvpebble.Engine.Checkpoint writes
- *   truncTarget      a Table.Truncate that is pending after WAL.AppendShardTruncate
- *   fenced           no Go code in kvstore
- *   kvReclaim        no Go code in kvstore
- *   kvApply          no Go code in kvstore.  Table.Commit applies in the caller's goroutine
- *   installMarker    no Go code in kvstore
- *   needsCatchup     FileSnapshotStore.NeedsCatchup (cluster/snapshot_store.go),
- *                    no implementation in kvstore
- *   quarPhase        no Go code in kvstore
+ *   snap             the checkpoint directory that KVSnapshotEngine.PinSnapshot serves
+ *                    (cluster/kv_shard_snapshot.go, kvpebble.Engine.Checkpoint)
+ *   truncTarget      the time between KVShard.TruncateWAL and KVShard.RebuildFromWAL
+ *   fenced           KVShard.fenced
+ *   kvReclaim        one KVShard.ReclaimWAL call.  lsn is the result of Engine.Flush,
+ *                    stale is a change of WAL.ShardResetGen during the flush
+ *   kvApply          one KVShard.ApplyPersisted call.  KVShard.applyMu and
+ *                    KVShard.installing stop it across an install and a close
+ *   installMarker    the file <dir>.install.inprogress (KVSnapshotEngine.HasInstallMarker)
+ *   needsCatchup     KVShard.needsCatchup
+ *   quarPhase        the steps of KVShard.openAndRecover and handleMarkedStartupLocked
  *
  * action-to-Go mapping (for everystate conform)
- *   StagePut                          Table.Set / Push / Remove (kvstore/table.go, list.go)
+ *   StagePut                          Table.Set / Push / Remove, then kvShardLog.Stage
  *   StageDel                          Table.Delete / Clear / Sweep, and a Remove of the last item
  *   StageMeta                         Table.Extend
  *   StageOther                        a write to a different key
- *   (a follower takes the same four steps in Table.AddReplicated)
- *   AdvanceCommit                     Table.Commit, the update of Table.committed
- *   StartApply                        no Go code reads WAL.PersistedCommittedLSN before an apply
+ *   (a follower takes the same four steps in KVShard.ApplyReplicated and Table.AddReplicated)
+ *   AdvanceCommit                     KVShard.SetCommittedLSN (advanceCommittedWatermarkOnly)
+ *   PersistCommit                     WAL.PersistCommittedLSN in KVShard.persistAndCommitLocked
+ *                                     and KVShard.ReclaimWAL
+ *   StartApply                        KVShard.ApplyPersisted, the read of WAL.PersistedCommittedLSN
  *   FinishApply                       Table.Commit, the call to Engine.Apply
  *   DropApplied                       Table.Commit, the calls to Table.unlink
  *   FlushEngine                       Engine.Flush, and a memtable flush that Pebble starts
- *   ExportSnapshot                    kvpebble.Engine.Checkpoint
- *   TruncateWAL/TruncateOverlay       WAL.AppendShardTruncate / Table.Truncate
- *   PersistCommit                     WAL.PersistCommittedLSN, no call from kvstore
- *   StartReclaim/FinishReclaim        no Go code in kvstore
- *   FenceStore/UnfenceStore           no Go code in kvstore
- *   CrashAndRecover                   kvpebble.Open (readMarker) and MemEngine.Crash.
- *                                     no Go code replays the WAL into the table
- *   WALExternalLoss/QuarantineStep1/2 no Go code in kvstore
- *   BeginInstall                      FileSnapshotStore.WipeForInstall, no implementation in kvstore
- *   CompleteCatchupRestore            FileSnapshotStore.ResetFromSnapshot and
- *                                     kvpebble.OpenCheckpoint, no implementation in kvstore
+ *   StartReclaim/FinishReclaim        KVShard.ReclaimWAL, before and after Engine.Flush
+ *   ExportSnapshot                    KVShard.FlushForSnapshot / PinSnapshot
+ *   FenceStore/UnfenceStore           KVShard.Fence / Unfence / UnfenceFollower
+ *   TruncateWAL/TruncateOverlay       KVShard.TruncateWAL / KVShard.RebuildFromWAL (Table.Truncate)
+ *   CrashAndRecover                   KVShard.openAndRecover
+ *   WALExternalLoss/QuarantineStep1/2 KVShard.openAndRecover with the marker above the WAL
+ *                                     (WriteInstallMarker, quarantineLocalLocked, resetToEmptyLocked)
+ *   BeginInstall                      KVShard.WipeForInstall
+ *   CompleteCatchupRestore            KVShard.ResetFromSnapshot
+ *
+ * differences between the Go code and this spec
+ *   FirstVersion     Table.Set gives a new key version 1.  that is BugVersionRestartsAtOne
+ *   PersistCommit    no Go code calls KVShard.ApplyPersisted outside tests.  a shard
+ *                    opened with DeferEngineApply has no caller that persists and applies
  *
  * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended design, and everystate must find no error.

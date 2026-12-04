@@ -143,7 +143,8 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"ReplicaActor.cfg:ReplicaActor.tla" \
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
-		"EnginePipeline.cfg:EnginePipeline.tla"; do \
+		"EnginePipeline.cfg:EnginePipeline.tla" \
+		"KVPipeline.cfg:KVPipeline.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec"; \
