@@ -21,7 +21,8 @@
  *                    kvstore.Mutation list (kvstore/mutation.go)
  *   walCkpt          WAL.ckpts[shardID] reclaim floor (1 = none reclaimed)
  *   quorumCommit     cluster quorum commit point (Replicator.committedLSN)
- *   commitLSN        Table.committed (kvstore/table.go)
+ *   commitLSN        Table.committed (kvstore/table.go) and WAL.committed[shardID],
+ *                    which WAL.RecordCommittedLSN raises with no disk write
  *   persistedCommit  WAL.persistedCommitted[shardID] in wal.ckpt
  *   lastLSN          Table.lastLSN (kvstore/table.go, kvstore/overlay.go)
  *   overlay          Table.head queue of rec and the stripe maps (kvstore/overlay.go)
@@ -33,6 +34,7 @@
  *   truncTarget      a Table.Truncate that is pending after WAL.AppendShardTruncate
  *   fenced           no Go code in kvstore
  *   kvReclaim        no Go code in kvstore
+ *   kvApply          no Go code in kvstore.  Table.Commit applies in the caller's goroutine
  *   installMarker    no Go code in kvstore
  *   needsCatchup     FileSnapshotStore.NeedsCatchup (cluster/snapshot_store.go),
  *                    no implementation in kvstore
@@ -45,7 +47,8 @@
  *   StageOther                        a write to a different key
  *   (a follower takes the same four steps in Table.AddReplicated)
  *   AdvanceCommit                     Table.Commit, the update of Table.committed
- *   ApplyCommitted                    Table.Commit, the call to Engine.Apply
+ *   StartApply                        no Go code reads WAL.PersistedCommittedLSN before an apply
+ *   FinishApply                       Table.Commit, the call to Engine.Apply
  *   DropApplied                       Table.Commit, the calls to Table.unlink
  *   FlushEngine                       Engine.Flush, and a memtable flush that Pebble starts
  *   ExportSnapshot                    kvpebble.Engine.Checkpoint
@@ -79,6 +82,7 @@ CONSTANTS
   BugTruncateBelowPersistedCommit, \* AppendShardTruncate allows target < persistedCommit
   BugApplyAboveCommit,             \* Engine.Apply gets a record above commitLSN
   BugApplyAbovePersistedCommit,    \* Engine.Apply gets a record above persistedCommit
+  BugApplyIgnoresReset,            \* an apply that started before a shard reset writes after it
   BugDropOverlayAtCommit,          \* a record leaves the overlay at commit, before the engine has it
   BugTruncateKeepsOverlay,         \* Table.Truncate leaves records above the target in the overlay
   BugResolveSkipsOverlay,          \* a write computes its result from the engine and ignores the overlay
@@ -105,6 +109,7 @@ VARIABLES
   engMem,
   engDisk,
   kvReclaim,
+  kvApply,
   snap,
   installMarker,
   needsCatchup,
@@ -113,7 +118,8 @@ VARIABLES
 
 vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
           truncTarget, justRecovered, lastLSN, overlay, engMem, engDisk,
-          kvReclaim, snap, installMarker, needsCatchup, mustCatchup, quarPhase>>
+          kvReclaim, kvApply, snap, installMarker, needsCatchup, mustCatchup,
+          quarPhase>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
@@ -127,6 +133,7 @@ EmptyEntry == [present |-> FALSE, ver |-> 0, val |-> 0, exp |-> 0]
 EmptyEng == [marker |-> 0, entry |-> EmptyEntry]
 EmptyOverlay == [i \in LSNs |-> NoRec]
 IdleReclaim == [active |-> FALSE, lsn |-> 0, stale |-> FALSE]
+IdleApply == [active |-> FALSE, to |-> 0, stale |-> FALSE]
 EmptySnap == [valid |-> FALSE, lsn |-> 0, entry |-> EmptyEntry]
 
 \* one record applied to the entry of the tracked key.  a Meta record writes
@@ -177,6 +184,7 @@ Init ==
   /\ engMem = EmptyEng
   /\ engDisk = EmptyEng
   /\ kvReclaim = IdleReclaim
+  /\ kvApply = IdleApply
   /\ snap = EmptySnap
   /\ installMarker = FALSE
   /\ needsCatchup = FALSE
@@ -202,7 +210,7 @@ StageRec(r) ==
   /\ lastLSN' = k
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, engMem, engDisk, kvReclaim, snap, installMarker,
+                 truncTarget, engMem, engDisk, kvReclaim, kvApply, snap, installMarker,
                  needsCatchup, mustCatchup, quarPhase>>
 
 \* in the intended design a version is at or below the LSN of its record, so
@@ -244,7 +252,7 @@ AdvanceCommit ==
                    ELSE overlay
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<wal, walCkpt, persistedCommit, fenced, truncTarget, lastLSN,
-                 engMem, engDisk, kvReclaim, snap, installMarker, needsCatchup,
+                 engMem, engDisk, kvReclaim, kvApply, snap, installMarker, needsCatchup,
                  mustCatchup, quarPhase>>
 
 PersistCommit ==
@@ -252,7 +260,7 @@ PersistCommit ==
   /\ persistedCommit < commitLSN
   /\ persistedCommit' = commitLSN
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, fenced, truncTarget,
-                 justRecovered, lastLSN, overlay, engMem, engDisk, kvReclaim,
+                 justRecovered, lastLSN, overlay, engMem, engDisk, kvReclaim, kvApply,
                  snap, installMarker, needsCatchup, mustCatchup, quarPhase>>
 
 \* the engine gets a record only at or below persistedCommit.  the engine can
@@ -263,12 +271,31 @@ ApplyLimit ==
     [] BugApplyAbovePersistedCommit -> Min(commitLSN, Len(wal))
     [] OTHER -> Min(persistedCommit, commitLSN)
 
-\* the batch comes from the overlay.  the marker moves in the same batch.
-ApplyCommitted ==
+\* apply phase 1.  the apply worker reads the limit and chooses the last LSN
+\* of its batch.
+StartApply ==
   /\ Usable
+  /\ ~kvApply.active
   /\ \E t \in (engMem.marker + 1)..ApplyLimit :
-       engMem' = [marker |-> t,
-                  entry |-> Fold(overlay, engMem.marker + 1, t, engMem.entry)]
+       kvApply' = [active |-> TRUE, to |-> t, stale |-> FALSE]
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
+                 truncTarget, justRecovered, lastLSN, overlay, engMem, engDisk,
+                 kvReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 quarPhase>>
+
+\* apply phase 2.  the batch comes from the overlay and the marker moves in
+\* the same batch.  a worker that started before the shard was reset for an
+\* install must not write to the engine of the new shard.
+FinishApply ==
+  /\ kvApply.active
+  /\ IF ~BugApplyIgnoresReset
+        /\ (kvApply.stale \/ needsCatchup \/ mustCatchup \/ quarPhase # "none")
+     THEN
+       UNCHANGED engMem
+     ELSE
+       engMem' = [marker |-> kvApply.to,
+                  entry |-> Fold(overlay, engMem.marker + 1, kvApply.to, engMem.entry)]
+  /\ kvApply' = IdleApply
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, lastLSN, overlay, engDisk,
                  kvReclaim, snap, installMarker, needsCatchup, mustCatchup,
@@ -280,7 +307,7 @@ DropApplied ==
   /\ overlay' = [i \in LSNs |-> IF i <= engMem.marker THEN NoRec ELSE overlay[i]]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, lastLSN, engMem, engDisk,
-                 kvReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 kvReclaim, kvApply, snap, installMarker, needsCatchup, mustCatchup,
                  quarPhase>>
 
 -----------------------------------------------------------------------------
@@ -292,7 +319,7 @@ FlushEngine ==
   /\ engDisk' = Flushed
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, lastLSN, overlay, engMem,
-                 kvReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 kvReclaim, kvApply, snap, installMarker, needsCatchup, mustCatchup,
                  quarPhase>>
 
 \* reclaim phase 1.  read the applied LSN, then flush the engine.
@@ -303,8 +330,8 @@ StartReclaim ==
   /\ engDisk' = IF BugReclaimPastUnflushed THEN engDisk ELSE Flushed
   /\ kvReclaim' = [active |-> TRUE, lsn |-> engMem.marker, stale |-> FALSE]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, lastLSN, overlay, engMem, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase>>
+                 truncTarget, justRecovered, lastLSN, overlay, engMem, kvApply,
+                 snap, installMarker, needsCatchup, mustCatchup, quarPhase>>
 
 \* reclaim phase 2.  check the fence and the WAL reset again, then move the
 \* checkpoint.  the checkpoint write also persists the commit point.
@@ -320,8 +347,8 @@ FinishReclaim ==
        /\ persistedCommit' = Max(persistedCommit, Min(Len(wal), commitLSN))
        /\ kvReclaim' = IdleReclaim
   /\ UNCHANGED <<wal, quorumCommit, commitLSN, fenced, truncTarget,
-                 justRecovered, lastLSN, overlay, engMem, engDisk, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase>>
+                 justRecovered, lastLSN, overlay, engMem, engDisk, kvApply,
+                 snap, installMarker, needsCatchup, mustCatchup, quarPhase>>
 
 \* the checkpoint flushes first.  its files then contain the applied state.
 ExportSnapshot ==
@@ -333,7 +360,7 @@ ExportSnapshot ==
      /\ snap' = [valid |-> TRUE, lsn |-> engMem.marker, entry |-> d.entry]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, lastLSN, overlay, engMem,
-                 kvReclaim, installMarker, needsCatchup, mustCatchup, quarPhase>>
+                 kvReclaim, kvApply, installMarker, needsCatchup, mustCatchup, quarPhase>>
 
 -----------------------------------------------------------------------------
 \* fencing, truncation, crash recovery, quarantine, and install.
@@ -343,7 +370,7 @@ FenceStore ==
   /\ fenced' = TRUE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  truncTarget, justRecovered, lastLSN, overlay, engMem, engDisk,
-                 kvReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 kvReclaim, kvApply, snap, installMarker, needsCatchup, mustCatchup,
                  quarPhase>>
 
 UnfenceStore ==
@@ -351,13 +378,16 @@ UnfenceStore ==
   /\ fenced' = FALSE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  truncTarget, justRecovered, lastLSN, overlay, engMem, engDisk,
-                 kvReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 kvReclaim, kvApply, snap, installMarker, needsCatchup, mustCatchup,
                  quarPhase>>
 
+\* AppendShardTruncate refuses a target below the persisted commit point and
+\* below the commit point that RecordCommittedLSN raised in memory.  a crash
+\* loses the second one, so only persistedCommit protects a durable record.
 TruncateWAL ==
   /\ fenced /\ Usable
   /\ \E target \in 0..Len(wal) :
-       /\ (target >= persistedCommit \/ BugTruncateBelowPersistedCommit)
+       /\ (target >= Max(persistedCommit, commitLSN) \/ BugTruncateBelowPersistedCommit)
        /\ wal' = SubSeq(wal, 1, target)
        /\ walCkpt' = Min(walCkpt, target + 1)
        /\ quorumCommit' = Min(quorumCommit, target)
@@ -365,8 +395,8 @@ TruncateWAL ==
   /\ kvReclaim' = StaleIfActive(kvReclaim)
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<commitLSN, persistedCommit, fenced, lastLSN, overlay, engMem,
-                 engDisk, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase>>
+                 engDisk, kvApply, snap, installMarker, needsCatchup,
+                 mustCatchup, quarPhase>>
 
 \* truncate clears the overlay above the target and changes nothing in the
 \* engine.  an engine that is above the target cannot go back, so the shard
@@ -383,7 +413,7 @@ TruncateOverlay ==
        /\ truncTarget' = -1
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                       fenced, justRecovered, lastLSN, overlay, engMem, engDisk,
-                      kvReclaim, snap, quarPhase>>
+                      kvReclaim, kvApply, snap, quarPhase>>
      ELSE
        /\ overlay' = IF BugTruncateKeepsOverlay THEN overlay
                      ELSE [i \in LSNs |-> IF i > target THEN NoRec ELSE overlay[i]]
@@ -392,7 +422,7 @@ TruncateOverlay ==
        /\ truncTarget' = -1
        /\ justRecovered' = TRUE
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit, fenced,
-                      engMem, engDisk, kvReclaim, snap, installMarker,
+                      engMem, engDisk, kvReclaim, kvApply, snap, installMarker,
                       needsCatchup, mustCatchup, quarPhase>>
 
 \* a crash and a restart.  the engine opens at its durable state.  recovery
@@ -416,6 +446,7 @@ CrashAndRecover ==
        /\ engMem' = EmptyEng
        /\ engDisk' = EmptyEng
        /\ kvReclaim' = IdleReclaim
+       /\ kvApply' = IdleApply
        /\ snap' = EmptySnap
        /\ needsCatchup' = TRUE
        /\ mustCatchup' = TRUE
@@ -436,6 +467,7 @@ CrashAndRecover ==
          /\ overlay' = EmptyOverlay
          /\ engMem' = engDisk
          /\ kvReclaim' = IdleReclaim
+         /\ kvApply' = IdleApply
          /\ mustCatchup' = TRUE
          /\ needsCatchup' = FALSE
          /\ quarPhase' = "pending"
@@ -453,6 +485,7 @@ CrashAndRecover ==
                           IF i > newMarker /\ i >= walCkpt /\ i <= Len(wal)
                           THEN wal[i] ELSE NoRec]
          /\ kvReclaim' = IdleReclaim
+         /\ kvApply' = IdleApply
          /\ needsCatchup' = FALSE
          /\ quarPhase' = "none"
          /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit, engDisk,
@@ -474,6 +507,7 @@ WALExternalLoss ==
   /\ overlay' = EmptyOverlay
   /\ engMem' = engDisk
   /\ kvReclaim' = IdleReclaim
+  /\ kvApply' = IdleApply
   /\ mustCatchup' = TRUE
   /\ needsCatchup' = FALSE
   /\ quarPhase' = "pending"
@@ -495,7 +529,7 @@ QuarantineStep1 ==
        /\ quarPhase' = "wiped"
        /\ UNCHANGED <<installMarker, needsCatchup>>
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, lastLSN, overlay, kvReclaim,
+                 truncTarget, justRecovered, lastLSN, overlay, kvReclaim, kvApply,
                  mustCatchup>>
 
 QuarantineStep2 ==
@@ -512,17 +546,18 @@ QuarantineStep2 ==
        /\ quarPhase' = "none"
        /\ UNCHANGED <<engMem, engDisk, snap>>
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, lastLSN, overlay, kvReclaim,
+                 truncTarget, justRecovered, lastLSN, overlay, kvReclaim, kvApply,
                  mustCatchup>>
 
-\* a full catchup starts on a running process.  a reclaim that is in
-\* progress continues to run and must see that the WAL was reset.
+\* a full catchup starts on a running process.  a reclaim or an apply that
+\* is in progress continues to run and must see that the shard was reset.
 BeginInstall ==
   /\ fenced /\ Usable
   /\ installMarker' = TRUE
   /\ needsCatchup' = TRUE
   /\ mustCatchup' = TRUE
   /\ kvReclaim' = StaleIfActive(kvReclaim)
+  /\ kvApply' = StaleIfActive(kvApply)
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, lastLSN, overlay, engMem, engDisk,
                  snap, quarPhase>>
@@ -544,6 +579,7 @@ CompleteCatchupRestore ==
   /\ engMem' = EmptyEng
   /\ engDisk' = EmptyEng
   /\ kvReclaim' = StaleIfActive(kvReclaim)
+  /\ kvApply' = StaleIfActive(kvApply)
   /\ snap' = EmptySnap
   /\ installMarker' = FALSE
   /\ needsCatchup' = FALSE
@@ -553,7 +589,7 @@ CompleteCatchupRestore ==
 Next ==
   \/ StagePut \/ StageDel \/ StageMeta \/ StageOther
   \/ AdvanceCommit \/ PersistCommit
-  \/ ApplyCommitted \/ DropApplied
+  \/ StartApply \/ FinishApply \/ DropApplied
   \/ FlushEngine \/ StartReclaim \/ FinishReclaim \/ ExportSnapshot
   \/ FenceStore \/ UnfenceStore \/ TruncateWAL \/ TruncateOverlay
   \/ CrashAndRecover \/ WALExternalLoss \/ QuarantineStep1 \/ QuarantineStep2
