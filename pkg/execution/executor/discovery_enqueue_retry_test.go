@@ -31,9 +31,8 @@ type scriptedQueue struct {
 	// afterCall, if set, runs at the end of the nth (0-indexed) Enqueue call.
 	afterCall func(n int)
 
-	jobIDs       []string
-	ctxErrs      []error
-	hasDeadlines []bool
+	jobIDs  []string
+	ctxErrs []error
 }
 
 func (q *scriptedQueue) Enqueue(ctx context.Context, item queue.Item, _ time.Time, _ queue.EnqueueOpts) error {
@@ -43,8 +42,6 @@ func (q *scriptedQueue) Enqueue(ctx context.Context, item queue.Item, _ time.Tim
 	n := len(q.jobIDs)
 	q.jobIDs = append(q.jobIDs, *item.JobID)
 	q.ctxErrs = append(q.ctxErrs, ctx.Err())
-	_, hasDeadline := ctx.Deadline()
-	q.hasDeadlines = append(q.hasDeadlines, hasDeadline)
 
 	if q.afterCall != nil {
 		q.afterCall(n)
@@ -275,16 +272,13 @@ func TestDiscoveryEnqueueRetriesInPlace(t *testing.T) {
 					require.Equal(t, q.jobIDs[0], jobID)
 				}
 
-				// The first attempt runs on the handler's context.  Retries
-				// run on it too, w/ their own deadline, and never start once
-				// it is done.
-				require.False(t, q.hasDeadlines[0])
+				// Every attempt runs on the handler's context, and retries
+				// never start once it is done.
 				if tc.cancelCtx {
 					require.ErrorIs(t, q.ctxErrs[0], context.Canceled)
 				}
 				for n := 1; n < len(q.ctxErrs); n++ {
 					require.NoError(t, q.ctxErrs[n], "retry %d ran on a done context", n)
-					require.True(t, q.hasDeadlines[n], "retry %d had no deadline", n)
 				}
 
 				// Everything around the enqueue happens once, however many

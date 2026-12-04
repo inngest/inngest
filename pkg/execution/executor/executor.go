@@ -4190,18 +4190,10 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 	return nil
 }
 
-const (
-	// discoveryEnqueueRetryTimeout bounds each in-place retry of a discovery
-	// enqueue.
-	discoveryEnqueueRetryTimeout = 500 * time.Millisecond
-)
-
 // discoveryEnqueueBackoffs are the waits before each in-place retry of a
 // failed discovery enqueue, so there are len(discoveryEnqueueBackoffs)+1
 // attempts in total.  The executor holds the job's queue lease (and a worker)
-// while these run, so the worst case added time is kept to ~1.25s
-// (50ms + 200ms of backoff plus two retries of up to
-// discoveryEnqueueRetryTimeout each).
+// while these run, so the backoff is kept to 250ms in total.
 var discoveryEnqueueBackoffs = []time.Duration{
 	50 * time.Millisecond,
 	200 * time.Millisecond,
@@ -4216,10 +4208,10 @@ var discoveryEnqueueBackoffs = []time.Duration{
 // any attempt reports the item as already enqueued (callers treat that as a
 // dedupe), and otherwise the last enqueue error once every attempt has failed.
 //
-// Both the backoffs and the retries are bound to ctx.  If ctx is done (eg. the
-// job lost its queue lease, or the executor is shutting down) we stop waiting
-// and return the last enqueue error right away, so the caller requeues the job
-// as it did before in-place retries existed.
+// Every attempt uses ctx as is, and the backoffs wait on it.  If ctx is done
+// (eg. the job lost its queue lease, or the executor is shutting down) we stop
+// waiting and return the last enqueue error right away, so the caller requeues
+// the job as it did before in-place retries existed.
 func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at time.Time) error {
 	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
 	if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
@@ -4240,9 +4232,7 @@ func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at
 			return err
 		}
 
-		retryCtx, cancel := context.WithTimeout(ctx, discoveryEnqueueRetryTimeout)
-		err = e.queue.Enqueue(retryCtx, item, at, queue.EnqueueOpts{})
-		cancel()
+		err = e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
 		if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
 			return err
 		}
