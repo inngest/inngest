@@ -28,7 +28,8 @@ import (
 // AccountID/EnvID/From/To/Limit/Cursor are read by every entry; SessionKey/
 // SessionID/Search are only meaningful to the session-scoped entries
 // (sessions.go), FunctionID/ExperimentName to the experiment ones
-// (experiments.go), and ignored by any entry that doesn't need them.
+// (experiments.go), FunctionIDs/ScoreNames/BucketSeconds to the score ones
+// (scores.go), and ignored by any entry that doesn't need them.
 type Scope struct {
 	AccountID uuid.UUID
 	EnvID     uuid.UUID
@@ -44,6 +45,12 @@ type Scope struct {
 	// (experiments.go). A zero FunctionID lists every function's.
 	FunctionID     uuid.UUID
 	ExperimentName string
+
+	// FunctionIDs, ScoreNames, and BucketSeconds scope the score entries
+	// (scores.go). Empty FunctionIDs/ScoreNames match all.
+	FunctionIDs   []uuid.UUID
+	ScoreNames    []string
+	BucketSeconds uint32
 }
 
 // Result is one query's raw output: column names and every row's values,
@@ -75,6 +82,9 @@ var registry = map[string]registryEntry{
 
 	KeyExperiments: {build: buildExperimentsSQL},
 	KeyExperiment:  {build: buildExperimentSQL},
+
+	KeyScoreNames:      {build: buildScoreNamesSQL},
+	KeyScoreTimeSeries: {build: buildScoreTimeSeriesSQL},
 }
 
 const (
