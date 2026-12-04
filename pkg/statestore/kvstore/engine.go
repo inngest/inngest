@@ -44,6 +44,23 @@ type Engine interface {
 	Close() error
 }
 
+// ListMetaScanner is an optional Engine capability that reads a list's header
+// metadata and scans its items from one consistent committed snapshot.
+type ListMetaScanner interface {
+	// ScanListWithMeta reads the meta record of list k and, if present and
+	// checkMeta returns true (or checkMeta is nil), calls fn for each item
+	// with minSeq <= seq <= maxSeq in ascending arrival order from the same
+	// committed snapshot.  When checkMeta returns false, ScanListWithMeta
+	// returns (meta, true, nil) without calling fn.  val is valid only for
+	// the duration of fn.
+	ScanListWithMeta(
+		k Key,
+		minSeq, maxSeq uint64,
+		checkMeta func(Meta) bool,
+		fn func(seq uint64, itemID string, val []byte) bool,
+	) (Meta, bool, error)
+}
+
 // Pinned is a value that the engine keeps valid until Release.  Bytes must
 // not be changed and must not be used after Release.
 type Pinned struct {

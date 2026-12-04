@@ -313,6 +313,9 @@ func TestMemEngineClose(t *testing.T) {
 	if err := e.ScanListItems(lk, 0, NoMaxSeq, func(uint64, string, []byte) bool { return true }); err == nil {
 		t.Fatalf("ScanListItems after Close returned no error")
 	}
+	if _, _, err := e.ScanListWithMeta(lk, 0, NoMaxSeq, nil, func(uint64, string, []byte) bool { return true }); err == nil {
+		t.Fatalf("ScanListWithMeta after Close returned no error")
+	}
 }
 
 func TestMemEngineListItemsAndCrash(t *testing.T) {
@@ -386,6 +389,30 @@ func TestMemEngineListItemsAndCrash(t *testing.T) {
 		if called {
 			t.Fatalf("ScanListItems(%d, %d) visited an item", bounds[0], bounds[1])
 		}
+	}
+
+	// ScanListWithMeta reads meta and items together and honors checkMeta.
+	seqs = seqs[:0]
+	gotMeta, found, err := e.ScanListWithMeta(lk, 6, 15, func(m Meta) bool {
+		return m.Version == 1
+	}, func(seq uint64, id string, val []byte) bool {
+		seqs = append(seqs, seq)
+		return true
+	})
+	if err != nil || !found || gotMeta.Version != 1 {
+		t.Fatalf("ScanListWithMeta = (%+v, %v, %v)", gotMeta, found, err)
+	}
+	if len(seqs) != 2 || seqs[0] != 10 || seqs[1] != 15 {
+		t.Fatalf("ScanListWithMeta(6, 15) = %v, want [10 15]", seqs)
+	}
+	gotMeta, found, err = e.ScanListWithMeta(lk, 6, 15, func(m Meta) bool {
+		return false
+	}, func(uint64, string, []byte) bool {
+		t.Fatalf("ScanListWithMeta visited item when checkMeta returned false")
+		return true
+	})
+	if err != nil || !found || gotMeta.Version != 1 {
+		t.Fatalf("ScanListWithMeta(checkMeta=false) = (%+v, %v, %v)", gotMeta, found, err)
 	}
 
 	// ID index lookup returns seq and value length.

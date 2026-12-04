@@ -221,14 +221,7 @@ func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, 
 		}
 		if r == nil {
 			st.mu.Unlock()
-			meta, ok, err := t.eng.GetMeta(k)
-			if err != nil {
-				return nil, false, err
-			}
-			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
-				return nil, false, nil
-			}
-			return t.scanEngineList(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
+			return t.scanEngineListWithMeta(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
 		}
 
 		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
@@ -267,12 +260,13 @@ func peekItemCost(idLen, valLen, perItemOverhead int) int {
 	return valLen
 }
 
-func (t *Table) scanEngineList(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
+func (t *Table) scanEngineListWithMeta(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
+	now := t.clock.NowMS()
 	var out []Item
 	var totalBytes int
 	var tooLarge bool
 	var truncated bool
-	err := t.eng.ScanListItems(k, minSeq, maxSeq, func(seq uint64, id string, val []byte) bool {
+	visit := func(seq uint64, id string, val []byte) bool {
 		cost := peekItemCost(len(id), len(val), perItemOverhead)
 		if maxBytes > 0 && totalBytes+cost > maxBytes {
 			if len(out) == 0 {
@@ -289,9 +283,28 @@ func (t *Table) scanEngineList(k Key, limit int, minSeq, maxSeq uint64, maxBytes
 		})
 		totalBytes += cost
 		return limit <= 0 || len(out) < limit
-	})
-	if err != nil {
-		return nil, false, err
+	}
+	if scanner, ok := t.eng.(ListMetaScanner); ok {
+		meta, found, err := scanner.ScanListWithMeta(k, minSeq, maxSeq, func(m Meta) bool {
+			return !expired(m.ExpiresAtMS, now)
+		}, visit)
+		if err != nil {
+			return nil, false, err
+		}
+		if !found || expired(meta.ExpiresAtMS, now) {
+			return nil, false, nil
+		}
+	} else {
+		meta, found, err := t.eng.GetMeta(k)
+		if err != nil {
+			return nil, false, err
+		}
+		if !found || expired(meta.ExpiresAtMS, now) {
+			return nil, false, nil
+		}
+		if err := t.eng.ScanListItems(k, minSeq, maxSeq, visit); err != nil {
+			return nil, false, err
+		}
 	}
 	if tooLarge {
 		return nil, false, ErrTooLarge

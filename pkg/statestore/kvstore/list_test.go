@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/inngest/inngest/pkg/statestore"
@@ -203,6 +205,18 @@ func (e *spyListEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq 
 	e.lastScanMin = minSeq
 	e.lastScanMax = maxSeq
 	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
+}
+
+func (e *spyListEngine) ScanListWithMeta(
+	k Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (Meta, bool, error) {
+	e.scanListCalls++
+	e.lastScanMin = minSeq
+	e.lastScanMax = maxSeq
+	return e.MemEngine.ScanListWithMeta(k, minSeq, maxSeq, checkMeta, fn)
 }
 
 func TestRemoveMaxIDsBound(t *testing.T) {
@@ -468,6 +482,179 @@ func TestPeekRangeBounded(t *testing.T) {
 		}
 		if p2[0].Seq != uint64(wantPage1+1) || p2[len(p2)-1].Seq != totalItems {
 			t.Fatalf("page 2 seq range = [%d, %d], want [%d, %d]", p2[0].Seq, p2[len(p2)-1].Seq, wantPage1+1, totalItems)
+		}
+	})
+}
+
+type atomicPeekProbeEngine struct {
+	*MemEngine
+	beforeScan   func()
+	getMetaCalls atomic.Int64
+	scanCalls    atomic.Int64
+	snapCalls    atomic.Int64
+}
+
+func (e *atomicPeekProbeEngine) GetMeta(k Key) (Meta, bool, error) {
+	e.getMetaCalls.Add(1)
+	return e.MemEngine.GetMeta(k)
+}
+
+func (e *atomicPeekProbeEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	e.scanCalls.Add(1)
+	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
+}
+
+func (e *atomicPeekProbeEngine) ScanListWithMeta(
+	k Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (Meta, bool, error) {
+	e.snapCalls.Add(1)
+	if f := e.beforeScan; f != nil {
+		e.beforeScan = nil
+		f()
+	}
+	return e.MemEngine.ScanListWithMeta(k, minSeq, maxSeq, checkMeta, fn)
+}
+
+func TestPeekAtomicMetaAndItemsNoExpiredLeak(t *testing.T) {
+	t.Run("deterministic overwrite with elapsed expiry before engine scan", func(t *testing.T) {
+		clk := newFakeClock(10_000)
+		eng := &atomicPeekProbeEngine{MemEngine: NewMemEngine()}
+		log := newFakeLog()
+		tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		k := listKey(t, 1, "atomic-peek")
+
+		// Seed a live committed list in the engine.
+		mustPush(t, tbl, PushReq{
+			Key:         k,
+			Item:        Item{ID: "live", Value: []byte("live-val")},
+			ExpiresAtMS: 20_000,
+		})
+		mustCommit(t, tbl, log.last())
+
+		eng.getMetaCalls.Store(0)
+		eng.scanCalls.Store(0)
+		eng.snapCalls.Store(0)
+
+		// Right as Peek enters the engine read, overwrite and commit the list
+		// with an already-expired timestamp and a new item payload.
+		eng.beforeScan = func() {
+			if eng.getMetaCalls.Load() != 0 {
+				t.Errorf("Peek called GetMeta before ScanListWithMeta (%d times)", eng.getMetaCalls.Load())
+			}
+			mustPush(t, tbl, PushReq{
+				Key:         k,
+				Item:        Item{ID: "expired-item", Value: []byte("should-not-leak")},
+				ExpiresAtMS: 9_999,
+			})
+			mustCommit(t, tbl, log.last())
+			eng.getMetaCalls.Store(0)
+		}
+
+		items, trunc, err := tbl.PeekRangeBounded(bg, k, 0, 0, NoMaxSeq, 0, 0)
+		if err != nil {
+			t.Fatalf("PeekRangeBounded: %v", err)
+		}
+		if trunc || len(items) != 0 {
+			t.Fatalf("PeekRangeBounded = (%v, trunc=%v), want empty non-truncated slice", items, trunc)
+		}
+		if eng.snapCalls.Load() != 1 || eng.getMetaCalls.Load() != 0 || eng.scanCalls.Load() != 0 {
+			t.Fatalf("expected single ScanListWithMeta without split GetMeta/ScanListItems, got snap=%d getMeta=%d scan=%d",
+				eng.snapCalls.Load(), eng.getMetaCalls.Load(), eng.scanCalls.Load())
+		}
+	})
+
+	t.Run("concurrent overwrite between live and expired never leaks expired items", func(t *testing.T) {
+		clk := newFakeClock(50_000)
+		eng := NewMemEngine()
+		log := newFakeLog()
+		log.blocking = true
+		tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		k := listKey(t, 2, "concurrent-expiry")
+
+		var stopCommit atomic.Bool
+		commitDone := make(chan struct{})
+		go func() {
+			defer close(commitDone)
+			for {
+				last := stopCommit.Load()
+				c := log.commitTo(log.last())
+				if err := tbl.Commit(c); err != nil {
+					t.Errorf("Commit(%d): %v", c, err)
+					return
+				}
+				if last {
+					return
+				}
+			}
+		}()
+		defer func() {
+			stopCommit.Store(true)
+			<-commitDone
+		}()
+
+		// Seed initial committed state so readers hit the r == nil engine path.
+		mustPush(t, tbl, PushReq{
+			Key:         k,
+			Item:        Item{ID: "live", Value: []byte("ok")},
+			ExpiresAtMS: 100_000,
+		})
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					items, err := tbl.Peek(bg, k, 0, NoMaxSeq)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					for _, it := range items {
+						if it.ID == "expired" {
+							errCh <- fmt.Errorf("Peek leaked expired item: %+v", it)
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		for i := range 300 {
+			if i%2 == 0 {
+				if err := tbl.Clear(bg, k); err != nil {
+					t.Fatalf("Clear: %v", err)
+				}
+				mustPush(t, tbl, PushReq{
+					Key:         k,
+					Item:        Item{ID: "expired", Value: []byte("bad")},
+					ExpiresAtMS: 49_999,
+				})
+			} else {
+				mustPush(t, tbl, PushReq{
+					Key:         k,
+					Item:        Item{ID: "live", Value: []byte("ok")},
+					ExpiresAtMS: 100_000,
+				})
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
 		}
 	})
 }

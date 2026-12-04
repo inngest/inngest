@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/inngest/inngest/pkg/execution/state/kv"
@@ -13,19 +14,35 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
+type kvClient interface {
+	KVGet(ctx context.Context, k kvstore.Key) (kvstore.Meta, []byte, error)
+	KVSet(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, error)
+	KVDelete(ctx context.Context, req kvstore.DeleteReq) error
+	KVExtend(ctx context.Context, k kvstore.Key, expiresAtMS int64) error
+	KVListPush(ctx context.Context, req kvstore.PushReq) (bool, error)
+	KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error)
+	KVListStat(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error)
+	KVListRemove(ctx context.Context, req kvstore.RemoveReq) error
+	KVListClear(ctx context.Context, k kvstore.Key) error
+}
+
 // Store implements kv.Store and kv.ListStore on top of a statestore cluster
 // client.
 type Store struct {
-	client *cluster.Client
+	client kvClient
 }
 
 var (
 	_ kv.Store     = (*Store)(nil)
 	_ kv.ListStore = (*Store)(nil)
+	_ kvClient     = (*cluster.Client)(nil)
 )
 
 // New returns a Store backed by client.
 func New(client *cluster.Client) *Store {
+	if client == nil {
+		return &Store{}
+	}
 	return &Store{client: client}
 }
 
@@ -171,17 +188,38 @@ func (s *Store) PeekUpTo(ctx context.Context, k kv.Key, maxSeq uint64, limit int
 }
 
 func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uint64) ([]kv.Item, error) {
-	raw, err := s.client.KVListPeek(ctx, key, limit, maxSeq)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	items := make([]kv.Item, len(raw))
-	for i, it := range raw {
-		items[i] = kv.Item{
-			ID:    it.ID,
-			Seq:   it.Seq,
-			Value: json.RawMessage(it.Value),
+	items := make([]kv.Item, 0)
+	var minSeq uint64
+	for {
+		remaining := 0
+		if limit > 0 {
+			remaining = limit - len(items)
+			if remaining <= 0 {
+				break
+			}
 		}
+		page, truncated, err := s.client.KVListPeekPage(ctx, key, remaining, minSeq, maxSeq)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		for _, it := range page {
+			items = append(items, kv.Item{
+				ID:    it.ID,
+				Seq:   it.Seq,
+				Value: json.RawMessage(it.Value),
+			})
+		}
+		if !truncated || len(page) == 0 {
+			break
+		}
+		if limit > 0 && len(items) >= limit {
+			break
+		}
+		lastSeq := page[len(page)-1].Seq
+		if lastSeq >= maxSeq || lastSeq == math.MaxUint64 {
+			break
+		}
+		minSeq = lastSeq + 1
 	}
 	return items, nil
 }

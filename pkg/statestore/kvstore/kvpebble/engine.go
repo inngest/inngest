@@ -80,6 +80,17 @@ type Options struct {
 	DisableValueSeparation bool
 }
 
+type inFlightFlush struct {
+	done chan struct{}
+	lsn  uint64
+	err  error
+}
+
+type bgError struct {
+	err error
+	seq uint64
+}
+
 // Engine is a kvstore.Engine on one Pebble database.  no method can be
 // called after Close.
 type Engine struct {
@@ -98,21 +109,39 @@ type Engine struct {
 	// applied is the LSN of the last Apply that Pebble committed.
 	applied atomic.Uint64
 
-	// flushSem serializes FlushContext calls while allowing waiters to respect
-	// context cancellation.  flushed is the highest applied LSN that is known
-	// to be on disk.
-	flushSem chan struct{}
-	flushed  atomic.Uint64
+	// flushMu guards activeFlush and isClosed.  Only one flush goroutine runs
+	// at a time so timed-out FlushContext calls join the active flush instead
+	// of calling AsyncFlush again and rotating extra memtables.  pendingFlush*
+	// is touched only by that serialized flush goroutine.  flushed is the
+	// highest applied LSN that is known to be on disk.
+	flushMu          sync.Mutex
+	activeFlush      *inFlightFlush
+	isClosed         bool
+	closed           chan struct{}
+	flushWG          sync.WaitGroup
+	pendingFlushDone <-chan struct{}
+	pendingFlushLSN  uint64
+	flushed          atomic.Uint64
 
 	// bgErr receives an error from a flush or a compaction that Pebble runs
 	// in the background.  Pebble tries a failed flush again forever, so
 	// without it a Flush on a broken disk never returns.  lastBgErr keeps
-	// the most recent background error visible for health inspection.
-	bgErr     chan error
-	lastBgErr atomic.Pointer[error]
+	// the most recent background error and its monotonic generation visible
+	// for lock-free health inspection; bgJobMu serializes updates and tracks
+	// the error generation observed when each flush or compaction began so a
+	// later successful job clears only errors that preceded it.
+	bgErr      chan error
+	lastBgErr  atomic.Pointer[bgError]
+	bgJobMu    sync.Mutex
+	bgErrSeq   uint64
+	compactSeq map[int]uint64
+	flushSeq   map[int]uint64
 }
 
-var _ kvstore.Engine = (*Engine)(nil)
+var (
+	_ kvstore.Engine          = (*Engine)(nil)
+	_ kvstore.ListMetaScanner = (*Engine)(nil)
+)
 
 // Open opens the database in opts.Dir and creates it when it does not exist.
 func Open(opts Options) (*Engine, error) {
@@ -121,8 +150,10 @@ func Open(opts Options) (*Engine, error) {
 
 func open(opts Options, mustExist bool) (*Engine, error) {
 	e := &Engine{
-		flushSem: make(chan struct{}, 1),
-		bgErr:    make(chan error, 1),
+		closed:     make(chan struct{}),
+		bgErr:      make(chan error, 1),
+		compactSeq: make(map[int]uint64),
+		flushSeq:   make(map[int]uint64),
 	}
 	po := &pebble.Options{
 		FS:                 opts.FS,
@@ -134,14 +165,46 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 		MemTableSize:       opts.MemTableBytes,
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {
-				if err != nil {
-					errCopy := err
-					e.lastBgErr.Store(&errCopy)
+				if err == nil {
+					return
 				}
+				e.recordBgError(err)
 				select {
 				case e.bgErr <- err:
 				default:
 				}
+			},
+			CompactionBegin: func(info pebble.CompactionInfo) {
+				e.bgJobMu.Lock()
+				e.compactSeq[info.JobID] = e.bgErrSeq
+				e.bgJobMu.Unlock()
+			},
+			CompactionEnd: func(info pebble.CompactionInfo) {
+				e.bgJobMu.Lock()
+				startSeq, ok := e.compactSeq[info.JobID]
+				delete(e.compactSeq, info.JobID)
+				if info.Err == nil && ok {
+					if cur := e.lastBgErr.Load(); cur != nil && cur.seq <= startSeq {
+						e.lastBgErr.Store(nil)
+					}
+				}
+				e.bgJobMu.Unlock()
+			},
+			FlushBegin: func(info pebble.FlushInfo) {
+				e.bgJobMu.Lock()
+				e.flushSeq[info.JobID] = e.bgErrSeq
+				e.bgJobMu.Unlock()
+			},
+			FlushEnd: func(info pebble.FlushInfo) {
+				e.bgJobMu.Lock()
+				startSeq, ok := e.flushSeq[info.JobID]
+				delete(e.flushSeq, info.JobID)
+				if info.Err == nil && ok {
+					if cur := e.lastBgErr.Load(); cur != nil && cur.seq <= startSeq {
+						e.lastBgErr.Store(nil)
+					}
+				}
+				e.bgJobMu.Unlock()
 			},
 		},
 	}
@@ -315,11 +378,26 @@ func (e *Engine) AppliedLSN() uint64 {
 	return e.applied.Load()
 }
 
+func (e *Engine) recordBgError(err error) {
+	e.bgJobMu.Lock()
+	e.bgErrSeq++
+	e.lastBgErr.Store(&bgError{err: err, seq: e.bgErrSeq})
+	e.bgJobMu.Unlock()
+}
+
+func (e *Engine) clearBgErrorBefore(maxSeq uint64) {
+	e.bgJobMu.Lock()
+	if cur := e.lastBgErr.Load(); cur != nil && cur.seq <= maxSeq {
+		e.lastBgErr.Store(nil)
+	}
+	e.bgJobMu.Unlock()
+}
+
 // BackgroundError returns the most recent background error reported by Pebble
 // (such as a failing flush or compaction), or nil if none is active.
 func (e *Engine) BackgroundError() error {
 	if p := e.lastBgErr.Load(); p != nil {
-		return *p
+		return p.err
 	}
 	return nil
 }
@@ -334,8 +412,8 @@ func (e *Engine) Flush() (uint64, error) {
 }
 
 // FlushContext behaves like Flush while respecting ctx cancellation both when
-// waiting for an in-flight flush to release serialization and while waiting
-// for Pebble's flush to complete.
+// joining an in-flight flush and while waiting for Pebble's AsyncFlush or
+// background flush to complete.
 func (e *Engine) FlushContext(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -343,55 +421,170 @@ func (e *Engine) FlushContext(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return e.flushed.Load(), err
 	}
+
+	wantLSN := e.applied.Load()
+	for {
+		e.flushMu.Lock()
+		if e.isClosed {
+			e.flushMu.Unlock()
+			return e.flushed.Load(), pebble.ErrClosed
+		}
+		if af := e.activeFlush; af != nil {
+			e.flushMu.Unlock()
+			select {
+			case <-af.done:
+			case <-ctx.Done():
+				select {
+				case <-af.done:
+				default:
+					return e.flushed.Load(), ctx.Err()
+				}
+			}
+			if af.err != nil {
+				return e.flushed.Load(), af.err
+			}
+			if af.lsn >= wantLSN {
+				return af.lsn, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return e.flushed.Load(), err
+			}
+			continue
+		}
+
+		lsn := e.applied.Load()
+		flushed := e.flushed.Load()
+		prevBgErr := e.lastBgErr.Load()
+		if lsn == flushed && prevBgErr == nil {
+			// No Apply completed after the last flush and no background error
+			// needs a disk health probe.
+			e.flushMu.Unlock()
+			return lsn, nil
+		}
+
+		af := &inFlightFlush{done: make(chan struct{})}
+		e.activeFlush = af
+		e.flushWG.Add(1)
+		go e.runFlush(af, lsn, prevBgErr)
+		e.flushMu.Unlock()
+
+		select {
+		case <-af.done:
+		case <-ctx.Done():
+			select {
+			case <-af.done:
+			default:
+				return e.flushed.Load(), ctx.Err()
+			}
+		}
+		if af.err != nil {
+			return e.flushed.Load(), af.err
+		}
+		if af.lsn >= wantLSN {
+			return af.lsn, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return e.flushed.Load(), err
+		}
+	}
+}
+
+func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
+	var (
+		flushedLSN uint64
+		flushErr   error
+	)
+	defer func() {
+		af.lsn = flushedLSN
+		af.err = flushErr
+		e.flushMu.Lock()
+		if e.activeFlush == af {
+			e.activeFlush = nil
+		}
+		e.flushMu.Unlock()
+		close(af.done)
+		e.flushWG.Done()
+	}()
+
 	select {
-	case e.flushSem <- struct{}{}:
-	case <-ctx.Done():
-		return e.flushed.Load(), ctx.Err()
-	}
-	defer func() { <-e.flushSem }()
-
-	lsn := e.applied.Load()
-	flushed := e.flushed.Load()
-	if lsn == flushed {
-		// no Apply completed after the last flush.  a flush of an empty
-		// memtable still allocates a new memtable and writes the manifest.
-		return lsn, nil
+	case <-e.closed:
+		flushErr = pebble.ErrClosed
+		return
+	default:
 	}
 
-	prevBgErr := e.lastBgErr.Load()
-	// drop an error that came in before this flush started.
+	// Drop any error queued before this flush wait started.
 	select {
 	case <-e.bgErr: //nolint:errcheck
 	default:
 	}
-	done, err := e.db.AsyncFlush()
-	if err != nil {
-		return flushed, err
+
+	done := e.pendingFlushDone
+	targetLSN := e.pendingFlushLSN
+	startedFresh := false
+
+	// If an earlier failed flush already completed in the background, reap its
+	// completion before deciding whether a fresh AsyncFlush is still needed.
+	if done != nil {
+		select {
+		case <-done:
+			e.pendingFlushDone = nil
+			if targetLSN > e.flushed.Load() {
+				e.flushed.Store(targetLSN)
+			}
+			e.pendingFlushLSN = 0
+			done = nil
+		default:
+		}
 	}
+
+	if done == nil {
+		curFlushed := e.flushed.Load()
+		prevBgErr = e.lastBgErr.Load()
+		if lsn <= curFlushed && prevBgErr == nil {
+			flushedLSN = curFlushed
+			return
+		}
+		var err error
+		done, err = e.db.AsyncFlush()
+		if err != nil {
+			flushErr = err
+			return
+		}
+		targetLSN = lsn
+		e.pendingFlushDone = done
+		e.pendingFlushLSN = targetLSN
+		startedFresh = true
+	}
+
 	select {
 	case <-done:
-	case err := <-e.bgErr:
+	default:
 		select {
 		case <-done:
-			// the flush completed and the error is from a compaction.
-		default:
-			return flushed, fmt.Errorf("statestore/kvpebble: flush: %w", err)
-		}
-	case <-ctx.Done():
-		select {
-		case <-done:
-			// the flush completed right as ctx expired.
-		default:
-			return flushed, ctx.Err()
+		case err := <-e.bgErr:
+			select {
+			case <-done:
+				// The flush completed and the error is from a compaction.
+			default:
+				flushErr = fmt.Errorf("statestore/kvpebble: flush: %w", err)
+				return
+			}
+		case <-e.closed:
+			flushErr = pebble.ErrClosed
+			return
 		}
 	}
-	e.flushed.Store(lsn)
-	// Clear a prior background error once a flush succeeds without any newer
-	// background error arriving during the flush.
-	if prevBgErr != nil {
-		e.lastBgErr.CompareAndSwap(prevBgErr, nil)
+
+	e.pendingFlushDone = nil
+	e.pendingFlushLSN = 0
+	if targetLSN > e.flushed.Load() {
+		e.flushed.Store(targetLSN)
 	}
-	return lsn, nil
+	if startedFresh && prevBgErr != nil {
+		e.clearBgErrorBefore(prevBgErr.seq)
+	}
+	flushedLSN = e.flushed.Load()
 }
 
 // reader contains the key buffers and the iterator of one read.  it comes
@@ -575,6 +768,95 @@ func (e *Engine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq
 	return it.Error()
 }
 
+// ScanListWithMeta reads k's meta record and scans its items in [minSeq, maxSeq]
+// through one Pebble iterator so header validation and item reads observe the
+// same committed Apply.
+func (e *Engine) ScanListWithMeta(
+	k kvstore.Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(kvstore.Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (meta kvstore.Meta, found bool, err error) {
+	r := readerPool.Get().(*reader)
+	defer readerPool.Put(r)
+
+	prefixLen := encodeKeyPrefix(r.metaKey[:], k)
+	r.metaKey[prefixLen] = suffixMeta
+	lower := r.metaKey[:prefixLen+1]
+
+	copy(r.valueKey[:prefixLen], r.metaKey[:prefixLen])
+	var upper []byte
+	if maxSeq == math.MaxUint64 {
+		r.valueKey[prefixLen] = suffixListID
+		upper = r.valueKey[:prefixLen+1]
+	} else {
+		r.valueKey[prefixLen] = suffixListItem
+		binary.BigEndian.PutUint64(r.valueKey[prefixLen+1:prefixLen+1+seqLen], maxSeq+1)
+		upper = r.valueKey[:prefixLen+1+seqLen]
+	}
+
+	it, err := e.db.NewIter(&pebble.IterOptions{
+		LowerBound: lower,
+		UpperBound: upper,
+	})
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil && cerr != nil {
+			err = cerr
+			found = false
+		}
+	}()
+
+	if !it.First() {
+		return kvstore.Meta{}, false, it.Error()
+	}
+	pk := it.Key()
+	if len(pk) != prefixLen+1 || pk[prefixLen] != suffixMeta {
+		return kvstore.Meta{}, false, it.Error()
+	}
+	mv, err := it.ValueAndErr()
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	m, err := decodeMeta(mv)
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	if checkMeta != nil && !checkMeta(m) {
+		return m, true, nil
+	}
+	if maxSeq == 0 || minSeq > maxSeq {
+		return m, true, nil
+	}
+
+	var seekBuf [maxKeyLen + seqLen]byte
+	copy(seekBuf[:prefixLen], r.metaKey[:prefixLen])
+	seekBuf[prefixLen] = suffixListItem
+	binary.BigEndian.PutUint64(seekBuf[prefixLen+1:prefixLen+1+seqLen], minSeq)
+	minItemKeyLen := prefixLen + 1 + seqLen
+	for ok := it.SeekGE(seekBuf[:minItemKeyLen]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) < minItemKeyLen || len(pk) > minItemKeyLen+kvstore.MaxPartLen || pk[prefixLen] != suffixListItem {
+			return kvstore.Meta{}, false, errBadKey
+		}
+		seq := binary.BigEndian.Uint64(pk[prefixLen+1 : minItemKeyLen])
+		itemID := string(pk[minItemKeyLen:])
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return kvstore.Meta{}, false, err
+		}
+		if !fn(seq, itemID, v) {
+			break
+		}
+	}
+	if err := it.Error(); err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	return m, true, nil
+}
+
 var errNoValue = errors.New("statestore/kvpebble: meta record without a value record")
 
 // ScanMeta calls fn for meta records in physical key order.  the cursor is
@@ -665,6 +947,14 @@ func (e *Engine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvstore
 // last Flush is lost and the caller replays it from the replicated WAL.
 // every value from Get must be released first.
 func (e *Engine) Close() error {
+	e.flushMu.Lock()
+	if !e.isClosed {
+		e.isClosed = true
+		close(e.closed)
+	}
+	e.flushMu.Unlock()
+	e.flushWG.Wait()
+
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	err := e.batch.Close()

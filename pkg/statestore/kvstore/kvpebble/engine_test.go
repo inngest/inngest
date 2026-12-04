@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -1169,4 +1170,355 @@ func TestScanMetaSweepStartCursor(t *testing.T) {
 		}
 		require.Len(t, seen, len(keys), "seed %d must cover all keys across wrap-around", seed)
 	}
+}
+
+func TestFlushContextRespectsDeadlineUnderWriteStall(t *testing.T) {
+	t.Run("repeated timed out FlushContext calls join single active flush without hanging", func(t *testing.T) {
+		fs := &stallFS{
+			FS:      vfs.NewMem(),
+			entered: make(chan struct{}),
+			unblock: make(chan struct{}),
+		}
+		var unblockOnce sync.Once
+		releaseStall := func() {
+			unblockOnce.Do(func() {
+				fs.stall.Store(false)
+				close(fs.unblock)
+			})
+		}
+		defer releaseStall()
+
+		const memBytes = 256 << 10
+		e := memEngine(t, Options{
+			FS:                     fs,
+			MemTableBytes:          memBytes,
+			DisableValueSeparation: true,
+		})
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "stall-join")
+		// Warm up memtable size to full MemTableBytes so two memtables reach
+		// Pebble's MemTableStopWritesThreshold.
+		payload := bytes.Repeat([]byte("a"), 100<<10)
+		var lsn uint64
+		for range 4 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+		flushed, err := e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, flushed)
+
+		fs.stall.Store(true)
+		lsn++
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+
+		// First timed-out FlushContext starts the active flush and returns promptly.
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel1()
+		start1 := time.Now()
+		gotLSN, err := e.FlushContext(ctx1)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, flushed, gotLSN)
+		require.Less(t, time.Since(start1), 500*time.Millisecond)
+
+		select {
+		case <-fs.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for stalled SST Create")
+		}
+
+		// Subsequent FlushContext calls while stalled join the single active
+		// flush and respect their own deadlines without rotating extra memtables.
+		for range 3 {
+			ctxN, cancelN := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			startN := time.Now()
+			gotN, errN := e.FlushContext(ctxN)
+			cancelN()
+			require.ErrorIs(t, errN, context.DeadlineExceeded)
+			require.Equal(t, flushed, gotN)
+			require.Less(t, time.Since(startN), 500*time.Millisecond)
+		}
+
+		releaseStall()
+		gotLSN, err = e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, gotLSN)
+	})
+
+	t.Run("AsyncFlush blocked inside Pebble write stall still honors FlushContext deadline", func(t *testing.T) {
+		fs := &stallFS{
+			FS:      vfs.NewMem(),
+			entered: make(chan struct{}),
+			unblock: make(chan struct{}),
+		}
+		var unblockOnce sync.Once
+		releaseStall := func() {
+			unblockOnce.Do(func() {
+				fs.stall.Store(false)
+				close(fs.unblock)
+			})
+		}
+		defer releaseStall()
+
+		const memBytes = 256 << 10
+		e := memEngine(t, Options{
+			FS:                     fs,
+			MemTableBytes:          memBytes,
+			DisableValueSeparation: true,
+		})
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "stall-asyncflush")
+		payload := bytes.Repeat([]byte("b"), 100<<10)
+		var lsn uint64
+		for range 4 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+		flushed, err := e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, flushed)
+
+		// Fill a full memtable with SST creation stalled so Pebble starts a
+		// background flush on its own, leaving the memtable queue at the write
+		// stall threshold before FlushContext even runs.
+		fs.stall.Store(true)
+		for range 3 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+		select {
+		case <-fs.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background flush SST Create")
+		}
+
+		// Even when e.db.AsyncFlush() blocks inside Pebble's write stall,
+		// FlushContext returns context.DeadlineExceeded promptly.
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		gotLSN, err := e.FlushContext(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, flushed, gotLSN)
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+
+		releaseStall()
+		gotLSN, err = e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, gotLSN)
+	})
+}
+
+func TestBackgroundErrorClearsAfterRecoveredCompactionAndIdleFlush(t *testing.T) {
+	t.Run("recovered compaction clears BackgroundError without Flush", func(t *testing.T) {
+		fs := &faultFS{FS: vfs.NewMem()}
+		e := memEngine(t, Options{
+			FS:                     fs,
+			MemTableBytes:          64 << 10,
+			DisableValueSeparation: true,
+		})
+		var lsn uint64
+		for i := range 6 {
+			k := mustKey(t, 1, kvstore.KindValue, "ns", fmt.Sprintf("k-%02d", i))
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, bytes.Repeat([]byte("v"), 4<<10))}, lsn))
+			flushed, err := e.Flush()
+			require.NoError(t, err)
+			require.Equal(t, lsn, flushed)
+		}
+
+		fs.fail.Store(true)
+		err := e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
+		require.Error(t, err)
+		require.ErrorIs(t, e.BackgroundError(), errInjected)
+
+		// Recovery compaction succeeds and clears BackgroundError even though
+		// lsn == flushed and no new Apply or Flush occurred.
+		fs.fail.Store(false)
+		require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
+		require.NoError(t, e.BackgroundError())
+	})
+
+	t.Run("idle FlushContext probes disk and clears stale BackgroundError", func(t *testing.T) {
+		fs := &faultFS{FS: vfs.NewMem()}
+		e := memEngine(t, Options{
+			FS:                     fs,
+			MemTableBytes:          64 << 10,
+			DisableValueSeparation: true,
+		})
+		var lsn uint64
+		for i := range 4 {
+			k := mustKey(t, 1, kvstore.KindValue, "ns", fmt.Sprintf("idle-%02d", i))
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, bytes.Repeat([]byte("w"), 4<<10))}, lsn))
+			flushed, err := e.Flush()
+			require.NoError(t, err)
+			require.Equal(t, lsn, flushed)
+		}
+
+		// Inject a transient compaction error while lsn == flushed.
+		fs.fail.Store(true)
+		err := e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
+		require.Error(t, err)
+		require.ErrorIs(t, e.BackgroundError(), errInjected)
+		require.Equal(t, e.AppliedLSN(), e.flushed.Load())
+
+		// Restore disk and call FlushContext while still idle (lsn == flushed).
+		// FlushContext must not short-circuit and must clear BackgroundError.
+		fs.fail.Store(false)
+		flushed, err := e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, flushed)
+		require.NoError(t, e.BackgroundError())
+	})
+
+	t.Run("older job completion does not clobber newer BackgroundError", func(t *testing.T) {
+		e := memEngine(t, Options{})
+		errOld := errors.New("old error")
+		errNew := errors.New("new error")
+
+		e.recordBgError(errOld)
+		e.bgJobMu.Lock()
+		oldSeq := e.bgErrSeq
+		e.bgJobMu.Unlock()
+
+		e.recordBgError(errNew)
+		e.clearBgErrorBefore(oldSeq)
+		require.ErrorIs(t, e.BackgroundError(), errNew)
+
+		e.bgJobMu.Lock()
+		newSeq := e.bgErrSeq
+		e.bgJobMu.Unlock()
+		e.clearBgErrorBefore(newSeq)
+		require.NoError(t, e.BackgroundError())
+	})
+}
+
+func TestScanListWithMeta(t *testing.T) {
+	e := memEngine(t, Options{
+		MemTableBytes:          64 << 10,
+		DisableValueSeparation: true,
+	})
+	lk := mustKey(t, 1, kvstore.KindList, "ns", "list-snap")
+
+	// Missing key returns found=false without invoking callbacks.
+	meta, found, err := e.ScanListWithMeta(lk, 0, kvstore.NoMaxSeq, func(kvstore.Meta) bool {
+		t.Fatal("checkMeta should not be called for missing key")
+		return true
+	}, func(uint64, string, []byte) bool {
+		t.Fatal("fn should not be called for missing key")
+		return true
+	})
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Zero(t, meta)
+
+	putItem := func(seq uint64, id, val string) kvstore.Mutation {
+		m := kvstore.Mutation{
+			Op:      kvstore.OpPutListItem,
+			Key:     lk,
+			ItemSeq: seq,
+			Value:   []byte(val),
+		}
+		m.SetItemID(id)
+		return m
+	}
+
+	wantMeta := kvstore.Meta{Version: 1, ExpiresAtMS: 20_000, Count: 3, Bytes: 6, LastSeq: math.MaxUint64}
+	require.NoError(t, e.Apply([]kvstore.Mutation{
+		putItem(5, "a", "va"),
+		putItem(10, "b", "vb"),
+		putItem(math.MaxUint64, "z", "vz"),
+		{Op: kvstore.OpSetMeta, Key: lk, Meta: wantMeta},
+	}, 1))
+
+	// checkMeta returning false skips item scanning.
+	gotMeta, found, err := e.ScanListWithMeta(lk, 0, kvstore.NoMaxSeq, func(m kvstore.Meta) bool {
+		require.Equal(t, wantMeta, m)
+		return false
+	}, func(uint64, string, []byte) bool {
+		t.Fatal("fn should not run when checkMeta returns false")
+		return true
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, wantMeta, gotMeta)
+
+	// Full scan including math.MaxUint64 arrival number.
+	var seqs []uint64
+	var ids []string
+	gotMeta, found, err = e.ScanListWithMeta(lk, 0, math.MaxUint64, func(kvstore.Meta) bool {
+		return true
+	}, func(seq uint64, id string, val []byte) bool {
+		seqs = append(seqs, seq)
+		ids = append(ids, id)
+		require.Equal(t, "v"+id, string(val))
+		return true
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, wantMeta, gotMeta)
+	require.Equal(t, []uint64{5, 10, math.MaxUint64}, seqs)
+	require.Equal(t, []string{"a", "b", "z"}, ids)
+
+	// Sub-range scan [6, 10].
+	seqs = nil
+	gotMeta, found, err = e.ScanListWithMeta(lk, 6, 10, nil, func(seq uint64, _ string, _ []byte) bool {
+		seqs = append(seqs, seq)
+		return true
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, wantMeta, gotMeta)
+	require.Equal(t, []uint64{10}, seqs)
+
+	// Concurrent writer alternates between a live list and an expired overwrite;
+	// ScanListWithMeta must never observe items from an expired commit.
+	const nowMS int64 = 50_000
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var lsn uint64 = 2
+		for i := 0; !stop.Load() && i < 400; i++ {
+			if i%2 == 0 {
+				lsn++
+				_ = e.Apply([]kvstore.Mutation{
+					{Op: kvstore.OpDeleteListItems, Key: lk},
+					putItem(lsn, "expired", "bad"),
+					{Op: kvstore.OpSetMeta, Key: lk, Meta: kvstore.Meta{
+						Version:     lsn,
+						ExpiresAtMS: nowMS - 1,
+						Count:       1,
+						Bytes:       3,
+						LastSeq:     lsn,
+					}},
+				}, lsn)
+			} else {
+				lsn++
+				_ = e.Apply([]kvstore.Mutation{
+					{Op: kvstore.OpDeleteListItems, Key: lk},
+					putItem(lsn, "live", "ok"),
+					{Op: kvstore.OpSetMeta, Key: lk, Meta: kvstore.Meta{
+						Version:     lsn,
+						ExpiresAtMS: nowMS + 60_000,
+						Count:       1,
+						Bytes:       2,
+						LastSeq:     lsn,
+					}},
+				}, lsn)
+			}
+		}
+		stop.Store(true)
+	}()
+
+	for !stop.Load() {
+		_, _, err := e.ScanListWithMeta(lk, 0, math.MaxUint64, func(m kvstore.Meta) bool {
+			return m.ExpiresAtMS == 0 || nowMS < m.ExpiresAtMS
+		}, func(_ uint64, id string, _ []byte) bool {
+			require.NotEqual(t, "expired", id, "ScanListWithMeta observed item from an expired snapshot")
+			return true
+		})
+		require.NoError(t, err)
+	}
+	wg.Wait()
 }
