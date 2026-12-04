@@ -2,13 +2,20 @@ package clusterfx
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/pprof"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
+	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -34,6 +41,73 @@ type HealthStatus struct {
 	AssignedShards int    `json:"assigned_shards"`
 	MountedShards  int    `json:"mounted_shards"`
 	OpenPrimaries  int    `json:"open_primaries"`
+}
+
+// DebugRaftSummary is a compact Raft leader and term summary included in
+// GET /debug/status when an embedded Raft coordinator is present.
+type DebugRaftSummary struct {
+	State      string `json:"state"`
+	Term       uint64 `json:"term"`
+	IsLeader   bool   `json:"is_leader"`
+	LeaderID   string `json:"leader_id,omitempty"`
+	LeaderAddr string `json:"leader_addr,omitempty"`
+	Voters     int    `json:"voters,omitempty"`
+	NonVoters  int    `json:"non_voters,omitempty"`
+}
+
+// DebugStatusResponse is the JSON payload served by GET /debug/status.
+type DebugStatusResponse struct {
+	cluster.NodeStatus
+	Raft *DebugRaftSummary `json:"raft,omitempty"`
+}
+
+// DebugRaftResponse is the JSON payload served by GET /debug/raft.
+type DebugRaftResponse struct {
+	raftcoord.RaftStats
+	IsLeader bool `json:"is_leader"`
+}
+
+// DebugReportsResponse is the JSON payload served by GET /debug/reports.
+type DebugReportsResponse struct {
+	raftcoord.ReportsDebug
+	Discovery *raftcoord.DiscoveryDebug `json:"discovery,omitempty"`
+}
+
+// DebugShardsResponse is the JSON payload served by GET /debug/shards.
+type DebugShardsResponse struct {
+	NodeID       string               `json:"node_id"`
+	TableVersion uint64               `json:"table_version"`
+	Shards       []cluster.ShardDebug `json:"shards"`
+}
+
+// DebugTopKResponse is the JSON payload served by GET /debug/topk.
+type DebugTopKResponse struct {
+	NodeID         string            `json:"node_id"`
+	ShardsIncluded int               `json:"shards_included"`
+	Snapshot       topk.TopKSnapshot `json:"snapshot"`
+}
+
+// DebugTenantSummary aggregates per-tenant rolling heavy-hitter totals across
+// shard kinds present in the filtered Top-K snapshot.
+type DebugTenantSummary struct {
+	Ops        int64              `json:"ops"`
+	WriteBytes int64              `json:"write_bytes"`
+	ReadBytes  int64              `json:"read_bytes"`
+	Errors     int64              `json:"errors"`
+	HotKeys    []topk.HotKeyEntry `json:"hot_keys"`
+}
+
+// DebugTenantResponse is the JSON payload served by GET /debug/tenant.
+type DebugTenantResponse struct {
+	NodeID         string             `json:"node_id"`
+	Tenant         string             `json:"tenant"`
+	ShardsIncluded int                `json:"shards_included"`
+	Summary        DebugTenantSummary `json:"summary"`
+	Snapshot       topk.TopKSnapshot  `json:"snapshot"`
+}
+
+type debugErrorResponse struct {
+	Error string `json:"error"`
 }
 
 // HealthStatus computes the current liveness status of the node without
@@ -167,8 +241,8 @@ func (s *Store) baseStatus() HealthStatus {
 	return st
 }
 
-// Handler returns the HTTP handler serving /health, /ready, optional /metrics,
-// and optional /debug/pprof endpoints.
+// Handler returns the HTTP handler serving /health, /ready, JSON /debug/*
+// inspection endpoints, optional /metrics, and optional /debug/pprof endpoints.
 func (s *Store) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -187,6 +261,14 @@ func (s *Store) Handler() http.Handler {
 		}
 		writeJSON(w, code, st)
 	})
+	mux.HandleFunc("/debug/status", debugGET(s.handleDebugStatus))
+	mux.HandleFunc("/debug/raft", debugGET(s.handleDebugRaft))
+	mux.HandleFunc("/debug/reports", debugGET(s.handleDebugReports))
+	mux.HandleFunc("/debug/shards", debugGET(s.handleDebugShards))
+	mux.HandleFunc("/debug/shard", debugGET(s.handleDebugShard))
+	mux.HandleFunc("/debug/table", debugGET(s.handleDebugTable))
+	mux.HandleFunc("/debug/topk", debugGET(s.handleDebugTopK))
+	mux.HandleFunc("/debug/tenant", debugGET(s.handleDebugTenant))
 	if s.cfg.Metrics == MetricsPrometheus {
 		mux.Handle("GET /metrics", metricsHandler(prometheus.DefaultGatherer))
 	}
@@ -198,6 +280,314 @@ func (s *Store) Handler() http.Handler {
 		mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
 	}
 	return mux
+}
+
+func debugGET(fn http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSON(w, http.StatusMethodNotAllowed, debugErrorResponse{
+				Error: "method not allowed",
+			})
+			return
+		}
+		fn(w, r)
+	}
+}
+
+func (s *Store) handleDebugStatus(w http.ResponseWriter, _ *http.Request) {
+	node := s.nodePtr.Load()
+	if node == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "node not started",
+		})
+		return
+	}
+	resp := DebugStatusResponse{
+		NodeStatus: node.Status(),
+	}
+	if rc := s.raftCoordPtr.Load(); rc != nil {
+		rs := rc.RaftStats()
+		resp.Raft = &DebugRaftSummary{
+			State:      rs.State,
+			Term:       rs.Term,
+			IsLeader:   rc.IsLeader(),
+			LeaderID:   rs.LeaderID,
+			LeaderAddr: rs.LeaderAddr,
+			Voters:     rs.Voters,
+			NonVoters:  rs.NonVoters,
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Store) handleDebugRaft(w http.ResponseWriter, _ *http.Request) {
+	rc := s.raftCoordPtr.Load()
+	if rc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "raft coordinator not available on this node",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, DebugRaftResponse{
+		RaftStats: rc.RaftStats(),
+		IsLeader:  rc.IsLeader(),
+	})
+}
+
+func (s *Store) handleDebugReports(w http.ResponseWriter, r *http.Request) {
+	rc := s.raftCoordPtr.Load()
+	if rc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "raft coordinator not available on this node",
+		})
+		return
+	}
+	resp := DebugReportsResponse{
+		ReportsDebug: rc.DebugReports(),
+	}
+	if parseBoolQuery(r.URL.Query().Get("discover")) {
+		disc := rc.DiscoverRound(r.Context())
+		resp.Discovery = &disc
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Store) handleDebugShards(w http.ResponseWriter, _ *http.Request) {
+	node := s.nodePtr.Load()
+	if node == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "node not started",
+		})
+		return
+	}
+	shards := node.AllShardsDebug()
+	if shards == nil {
+		shards = []cluster.ShardDebug{}
+	}
+	var tableVersion uint64
+	if coord := s.currentCoord(); coord != nil {
+		if tbl := coord.Table(); tbl != nil {
+			tableVersion = tbl.Version
+		}
+	}
+	writeJSON(w, http.StatusOK, DebugShardsResponse{
+		NodeID:       s.cfg.NodeID,
+		TableVersion: tableVersion,
+		Shards:       shards,
+	})
+}
+
+func (s *Store) handleDebugShard(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if rawID == "" {
+		writeJSON(w, http.StatusBadRequest, debugErrorResponse{
+			Error: "missing required query parameter: id",
+		})
+		return
+	}
+	id, err := strconv.ParseUint(rawID, 10, 32)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, debugErrorResponse{
+			Error: "invalid shard id: must be an unsigned 32-bit integer",
+		})
+		return
+	}
+	node := s.nodePtr.Load()
+	if node == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "node not started",
+		})
+		return
+	}
+	sd, ok := node.ShardDebug(uint32(id))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, debugErrorResponse{
+			Error: fmt.Sprintf("shard %d not mounted on node %s", id, s.cfg.NodeID),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, sd)
+}
+
+func (s *Store) handleDebugTable(w http.ResponseWriter, _ *http.Request) {
+	coord := s.currentCoord()
+	if coord == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "coordinator not started",
+		})
+		return
+	}
+	tbl := coord.Table()
+	if tbl == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "routing table not initialized",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, tbl)
+}
+
+func (s *Store) handleDebugTopK(w http.ResponseWriter, r *http.Request) {
+	opts, shardID, err := parseTopKQuery(r, false)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, debugErrorResponse{
+			Error: err.Error(),
+		})
+		return
+	}
+	node := s.nodePtr.Load()
+	if node == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "node not started",
+		})
+		return
+	}
+	snap, shardsIncluded, err := node.TopK(opts, shardID)
+	if err != nil {
+		writeTopKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, DebugTopKResponse{
+		NodeID:         s.cfg.NodeID,
+		ShardsIncluded: shardsIncluded,
+		Snapshot:       snap,
+	})
+}
+
+func (s *Store) handleDebugTenant(w http.ResponseWriter, r *http.Request) {
+	opts, shardID, err := parseTopKQuery(r, true)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, debugErrorResponse{
+			Error: err.Error(),
+		})
+		return
+	}
+	node := s.nodePtr.Load()
+	if node == nil {
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{
+			Error: "node not started",
+		})
+		return
+	}
+	snap, shardsIncluded, err := node.TopK(opts, shardID)
+	if err != nil {
+		writeTopKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, DebugTenantResponse{
+		NodeID:         s.cfg.NodeID,
+		Tenant:         opts.Tenant,
+		ShardsIncluded: shardsIncluded,
+		Summary:        summarizeTenantSnapshot(snap),
+		Snapshot:       snap,
+	})
+}
+
+func writeTopKError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, cluster.ErrShardNotFound):
+		writeJSON(w, http.StatusNotFound, debugErrorResponse{Error: err.Error()})
+	case errors.Is(err, cluster.ErrReplicaClosed):
+		writeJSON(w, http.StatusServiceUnavailable, debugErrorResponse{Error: err.Error()})
+	default:
+		writeJSON(w, http.StatusInternalServerError, debugErrorResponse{Error: err.Error()})
+	}
+}
+
+func parseTopKQuery(r *http.Request, requireTenant bool) (topk.TopKOptions, int, error) {
+	q := r.URL.Query()
+	opts := topk.TopKOptions{
+		TopN: topk.DefaultTopN,
+	}
+
+	if rawTop := strings.TrimSpace(q.Get("top")); rawTop != "" {
+		v, err := strconv.Atoi(rawTop)
+		if err != nil || v <= 0 {
+			return topk.TopKOptions{}, -1, errors.New("invalid top parameter: must be a positive integer")
+		}
+		if v > topk.MaxTopN {
+			v = topk.MaxTopN
+		}
+		opts.TopN = v
+	}
+
+	shardID := -1
+	if rawShard := strings.TrimSpace(q.Get("shard")); rawShard != "" {
+		v, err := strconv.Atoi(rawShard)
+		if err != nil || v < -1 || v > math.MaxUint32 {
+			return topk.TopKOptions{}, -1, errors.New("invalid shard parameter: must be -1 or a non-negative uint32")
+		}
+		shardID = v
+	}
+
+	opts.Tenant = strings.TrimSpace(q.Get("tenant"))
+	if requireTenant && opts.Tenant == "" {
+		return topk.TopKOptions{}, -1, errors.New("missing required query parameter: tenant")
+	}
+
+	if rawKind := strings.TrimSpace(q.Get("kind")); rawKind != "" {
+		switch rawKind {
+		case cluster.ShardKindRun.String(), cluster.ShardKindIdem.String(), cluster.ShardKindKV.String():
+			opts.ShardKind = rawKind
+		default:
+			return topk.TopKOptions{}, -1, fmt.Errorf("invalid kind parameter %q: must be run, idem, or kv", rawKind)
+		}
+	}
+
+	return opts, shardID, nil
+}
+
+func summarizeTenantSnapshot(snap topk.TopKSnapshot) DebugTenantSummary {
+	type kindTotals struct {
+		ops        int64
+		writeBytes int64
+		readBytes  int64
+		errors     int64
+	}
+	byKind := make(map[string]kindTotals, 3)
+	merge := func(entries []topk.TenantTrafficEntry) {
+		for _, e := range entries {
+			t := byKind[e.ShardKind]
+			if e.EstOps > t.ops {
+				t.ops = e.EstOps
+			}
+			if e.EstWriteBytes > t.writeBytes {
+				t.writeBytes = e.EstWriteBytes
+			}
+			if e.EstReadBytes > t.readBytes {
+				t.readBytes = e.EstReadBytes
+			}
+			if e.EstErrors > t.errors {
+				t.errors = e.EstErrors
+			}
+			byKind[e.ShardKind] = t
+		}
+	}
+	merge(snap.TopTenantsByOps)
+	merge(snap.TopTenantsByWriteBytes)
+	merge(snap.TopTenantsByReadBytes)
+	merge(snap.TopTenantsByErrors)
+
+	hotKeys := snap.TopHotKeys
+	if hotKeys == nil {
+		hotKeys = []topk.HotKeyEntry{}
+	}
+	summary := DebugTenantSummary{
+		HotKeys: hotKeys,
+	}
+	for _, t := range byKind {
+		summary.Ops += t.ops
+		summary.WriteBytes += t.writeBytes
+		summary.ReadBytes += t.readBytes
+		summary.Errors += t.errors
+	}
+	return summary
+}
+
+func parseBoolQuery(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 func (s *Store) startHealth() error {

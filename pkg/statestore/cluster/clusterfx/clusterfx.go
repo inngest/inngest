@@ -23,6 +23,7 @@ import (
 	"github.com/inngest/inngest/pkg/service/servicefx"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -83,7 +84,8 @@ type Config struct {
 	// non-voter storage node) must be set.
 	RaftAddr string
 	// HTTPAddr is the TCP address for the HTTP server serving /health, /ready,
-	// /metrics, and optional /debug/pprof. Empty disables the HTTP server.
+	// /metrics, JSON /debug/* inspection endpoints, and optional /debug/pprof.
+	// Empty disables the HTTP server.
 	HTTPAddr string
 	// Pprof enables /debug/pprof endpoints on HTTPAddr.
 	Pprof bool
@@ -443,10 +445,6 @@ type Store struct {
 	closed       atomic.Bool
 	cut          chan struct{}
 	cutOnce      sync.Once
-
-	metricsMu        sync.Mutex
-	emittedShardKeys map[shardGaugeKey]struct{}
-	lastKVMetrics    cluster.KVNodeMetrics
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx
@@ -525,6 +523,12 @@ func (s *Store) Coordinator() cluster.Coordinator {
 	if !s.startedFlag.Load() {
 		return nil
 	}
+	return s.currentCoord()
+}
+
+func (s *Store) currentCoord() cluster.Coordinator {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.coord
 }
 
@@ -559,6 +563,31 @@ func (s *Store) Transport() *tcp.Transport {
 // store's cluster.
 func (s *Store) ClientTransport() *tcp.Transport {
 	return s.cfg.ClientTransport()
+}
+
+// readySnapshot evaluates readiness through ReadyStatus so the admin debug RPC
+// and HTTP /ready report identical readiness and diagnostic details.
+func (s *Store) readySnapshot() (bool, map[string]any) {
+	st := s.ReadyStatus()
+	details := map[string]any{
+		"status":          st.Status,
+		"started":         st.Started,
+		"draining":        st.Draining,
+		"closed":          st.Closed,
+		"is_leader":       st.IsLeader,
+		"table_version":   st.TableVersion,
+		"total_shards":    st.TotalShards,
+		"assigned_shards": st.AssignedShards,
+		"mounted_shards":  st.MountedShards,
+		"open_primaries":  st.OpenPrimaries,
+	}
+	if st.LeaderAddr != "" {
+		details["leader_addr"] = st.LeaderAddr
+	}
+	if st.Reason != "" {
+		details["reason"] = st.Reason
+	}
+	return st.Status == statusReady, details
 }
 
 func (s *Store) task() servicefx.Task {
@@ -676,7 +705,9 @@ func (s *Store) startLocked(ctx context.Context) error {
 		}
 		s.raftCoord = rc
 		s.raftCoordPtr.Store(rc)
+		s.mu.Lock()
 		s.coord = rc
+		s.mu.Unlock()
 
 		s.ctrl = cluster.NewController(rc, cluster.ControllerConfig{
 			Clock:        cfg.Clock,
@@ -708,7 +739,9 @@ func (s *Store) startLocked(ctx context.Context) error {
 			_ = s.closeAll()
 			return fmt.Errorf("clusterfx: create remote coordinator: %w", err)
 		}
+		s.mu.Lock()
 		s.coord = rc
+		s.mu.Unlock()
 	}
 
 	nodeRF := 0
@@ -745,6 +778,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		_ = s.closeAll()
 		return fmt.Errorf("clusterfx: create storage node: %w", err)
 	}
+	admin.NewServer(node, s.raftCoord, s.readySnapshot).Register()
 	s.node = node
 	s.nodePtr.Store(node)
 

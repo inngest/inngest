@@ -16,28 +16,6 @@ const (
 	defaultMetricsInterval = time.Second
 )
 
-type shardGaugeKey struct {
-	shardKind string
-	role      string
-	mode      string
-}
-
-var (
-	allShardKinds = []string{
-		cluster.ShardKindRun.String(),
-		cluster.ShardKindIdem.String(),
-		cluster.ShardKindKV.String(),
-	}
-	baseShardGaugeKeys = []shardGaugeKey{
-		{shardKind: cluster.ShardKindRun.String(), role: "primary", mode: cluster.ModePrimary.String()},
-		{shardKind: cluster.ShardKindRun.String(), role: "follower", mode: cluster.ModeFollower.String()},
-		{shardKind: cluster.ShardKindIdem.String(), role: "primary", mode: cluster.ModePrimary.String()},
-		{shardKind: cluster.ShardKindIdem.String(), role: "follower", mode: cluster.ModeFollower.String()},
-		{shardKind: cluster.ShardKindKV.String(), role: "primary", mode: cluster.ModePrimary.String()},
-		{shardKind: cluster.ShardKindKV.String(), role: "follower", mode: cluster.ModeFollower.String()},
-	}
-)
-
 // setupMeter configures the global meter provider for Config.Metrics. It
 // returns nil when metrics are disabled. For MetricsPrometheus, the Prometheus
 // exporter registers with the default registry and should only be initialized
@@ -73,8 +51,8 @@ func metricsHandler(g prometheus.Gatherer) http.Handler {
 	})
 }
 
-// FlushMetrics emits the store's current shard and routing-table gauges and
-// flushes the embedded Raft coordinator's metrics when present.
+// FlushMetrics exports the storage node's operational metrics and flushes the
+// embedded Raft coordinator's metrics when present.
 func (s *Store) FlushMetrics(ctx context.Context) {
 	open := s.startedFlag.Load() && !s.closed.Load()
 	s.flushMetrics(ctx, open)
@@ -102,180 +80,12 @@ func (s *Store) metricsLoop(ctx context.Context) {
 }
 
 func (s *Store) flushMetrics(ctx context.Context, open bool) {
-	counts := make(map[shardGaugeKey]int64, len(baseShardGaugeKeys))
-	for _, k := range baseShardGaugeKeys {
-		counts[k] = 0
+	if node := s.nodePtr.Load(); node != nil {
+		node.FlushMetrics(ctx, open)
 	}
-	underReplicated := make(map[string]int64, len(allShardKinds))
-	for _, kind := range allShardKinds {
-		underReplicated[kind] = 0
-	}
-
-	var tableVersion int64
-	if open && s.coord != nil {
-		if tbl := s.coord.Table(); tbl != nil {
-			tableVersion = int64(tbl.Version)
-			node := s.nodePtr.Load()
-			for _, sr := range tbl.ShardsForNode(s.cfg.NodeID) {
-				kind := shardKindLabel(sr.Kind)
-				role := "follower"
-				if sr.Primary == s.cfg.NodeID {
-					role = "primary"
-					if tbl.RF > 0 && len(sr.InSync) < tbl.RF {
-						underReplicated[kind]++
-					}
-				}
-				mode := "unmounted"
-				if node != nil {
-					if rep := node.Replica(sr.ShardID); rep != nil {
-						mode = rep.Mode().String()
-					}
-				}
-				counts[shardGaugeKey{
-					shardKind: kind,
-					role:      role,
-					mode:      mode,
-				}]++
-			}
-		}
-	}
-
-	s.metricsMu.Lock()
-	if s.emittedShardKeys == nil {
-		s.emittedShardKeys = make(map[shardGaugeKey]struct{}, len(counts))
-	}
-	for k := range s.emittedShardKeys {
-		if _, ok := counts[k]; !ok {
-			counts[k] = 0
-		}
-	}
-	for k := range counts {
-		s.emittedShardKeys[k] = struct{}{}
-	}
-	s.metricsMu.Unlock()
-
-	for k, v := range counts {
-		metrics.GaugeStatestoreShards(ctx, v, metrics.GaugeOpt{
-			PkgName: metricsPkgName,
-			Tags: map[string]any{
-				"shard_kind": k.shardKind,
-				"role":       k.role,
-				"mode":       k.mode,
-			},
-		})
-	}
-	for _, kind := range allShardKinds {
-		metrics.GaugeStatestoreShardsUnderReplicated(ctx, underReplicated[kind], metrics.GaugeOpt{
-			PkgName: metricsPkgName,
-			Tags: map[string]any{
-				"shard_kind": kind,
-			},
-		})
-	}
-	metrics.GaugeStatestoreTableVersion(ctx, tableVersion, metrics.GaugeOpt{
-		PkgName: metricsPkgName,
-	})
-
-	s.flushKVMetrics(ctx, open)
-
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rc.FlushMetrics(ctx)
 	}
-}
-
-func (s *Store) flushKVMetrics(ctx context.Context, open bool) {
-	var (
-		kv                 cluster.KVNodeMetrics
-		pressureWakesDelta int64
-		persistErrorsDelta int64
-		sweepRunsDelta     int64
-		sweepDeletedDelta  int64
-		sweepErrorsDelta   int64
-	)
-	if node := s.nodePtr.Load(); node != nil {
-		kv = node.KVMetrics()
-		s.metricsMu.Lock()
-		prev := s.lastKVMetrics
-		if kv.OverlayPressureWakes >= prev.OverlayPressureWakes {
-			pressureWakesDelta = int64(kv.OverlayPressureWakes - prev.OverlayPressureWakes)
-		}
-		if kv.PersistErrors >= prev.PersistErrors {
-			persistErrorsDelta = int64(kv.PersistErrors - prev.PersistErrors)
-		}
-		if kv.SweepPasses >= prev.SweepPasses {
-			sweepRunsDelta = int64(kv.SweepPasses - prev.SweepPasses)
-		}
-		if kv.SweepKeysDeleted >= prev.SweepKeysDeleted {
-			sweepDeletedDelta = int64(kv.SweepKeysDeleted - prev.SweepKeysDeleted)
-		}
-		if kv.SweepErrors >= prev.SweepErrors {
-			sweepErrorsDelta = int64(kv.SweepErrors - prev.SweepErrors)
-		}
-		s.lastKVMetrics = kv
-		s.metricsMu.Unlock()
-	}
-
-	var (
-		overlayBytes     int64
-		applyLagLSN      int64
-		persistLatencyMS int64
-		persistLatencyUS int64
-	)
-	if open {
-		overlayBytes = kv.OverlayBytes
-		applyLagLSN = int64(kv.MaxApplyLagLSN)
-		persistLatencyMS = time.Duration(kv.LastPersistLatencyNS).Milliseconds()
-		persistLatencyUS = time.Duration(kv.LastPersistLatencyNS).Microseconds()
-	}
-
-	metrics.RecordCounterMetric(ctx, pressureWakesDelta, metrics.CounterOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_overlay_pressure_wakes_total",
-		Description: "Total number of KV overlay-pressure commit-persist wake signals",
-	})
-	metrics.RecordGaugeMetric(ctx, overlayBytes, metrics.GaugeOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_overlay_bytes",
-		Description: "Current total KV overlay bytes across mounted KV shards",
-		Unit:        "By",
-	})
-	metrics.RecordGaugeMetric(ctx, applyLagLSN, metrics.GaugeOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_apply_lag_lsn",
-		Description: "Maximum committed-minus-applied LSN lag across mounted KV shards",
-	})
-	metrics.RecordGaugeMetric(ctx, persistLatencyMS, metrics.GaugeOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_persist_latency_ms",
-		Description: "Duration in milliseconds of the most recent KV commit checkpoint persist",
-		Unit:        "ms",
-	})
-	metrics.RecordGaugeMetric(ctx, persistLatencyUS, metrics.GaugeOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_persist_latency_us",
-		Description: "Duration in microseconds of the most recent KV commit checkpoint persist",
-		Unit:        "us",
-	})
-	metrics.RecordCounterMetric(ctx, persistErrorsDelta, metrics.CounterOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_persist_errors_total",
-		Description: "Total number of failed KV commit checkpoint persist calls",
-	})
-	metrics.RecordCounterMetric(ctx, sweepRunsDelta, metrics.CounterOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_sweep_runs_total",
-		Description: "Total number of KV TTL sweep passes executed on primary shards",
-	})
-	metrics.RecordCounterMetric(ctx, sweepDeletedDelta, metrics.CounterOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_sweep_keys_deleted_total",
-		Description: "Total number of expired KV keys deleted by TTL sweep passes",
-	})
-	metrics.RecordCounterMetric(ctx, sweepErrorsDelta, metrics.CounterOpt{
-		PkgName:     metricsPkgName,
-		MetricName:  "statestore_kv_sweep_errors_total",
-		Description: "Total number of unexpected KV TTL sweep errors",
-	})
 }
 
 func shardKindLabel(k cluster.ShardKind) string {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/urfave/cli/v3"
 )
 
@@ -29,6 +30,10 @@ func NewTLSFiles(certFile, keyFile, caFile string, logr logger.Logger) (*TLSFile
 
 func securityFlags() []cli.Flag {
 	return []cli.Flag{
+		&cli.StringFlag{
+			Name:  "auth-token",
+			Usage: "Shared cluster auth token for RPC connections. Prefer --auth-token-file or " + authTokenEnv + " so secrets do not appear in process listings.",
+		},
 		&cli.StringFlag{
 			Name:      "auth-token-file",
 			Sources:   env("AUTH_TOKEN_FILE"),
@@ -66,16 +71,23 @@ func securityFlags() []cli.Flag {
 	}
 }
 
-// readAuthToken reads the shared cluster auth token from --auth-token-file or
-// STATE_STORE_AUTH_TOKEN, rejecting configurations that specify both.
+// readAuthToken reads the shared cluster auth token from --auth-token,
+// --auth-token-file, or STATE_STORE_AUTH_TOKEN, rejecting conflicting sources.
 func readAuthToken(cmd *cli.Command) (string, error) {
+	fromFlag := cmd.String("auth-token")
 	file := cmd.String("auth-token-file")
 	fromEnv := os.Getenv(authTokenEnv)
+	if fromFlag != "" && file != "" {
+		return "", cli.Exit("set --auth-token or --auth-token-file, not both", 2)
+	}
+	if file != "" && fromEnv != "" {
+		return "", cli.Exit("set --auth-token-file or "+authTokenEnv+", not both", 2)
+	}
+	if fromFlag != "" {
+		return fromFlag, nil
+	}
 	if file == "" {
 		return fromEnv, nil
-	}
-	if fromEnv != "" {
-		return "", cli.Exit("set --auth-token-file or "+authTokenEnv+", not both", 2)
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {
@@ -137,4 +149,46 @@ func readNodeTLS(cmd *cli.Command, logr logger.Logger) (nodeTLS, error) {
 		raftServer: raftServerCfg,
 		raftClient: raftClientCfg,
 	}, nil
+}
+
+// clientTCPConfig builds the tcp.Config used by admin and debug CLI commands.
+// It sends the cluster auth token when configured and dials over TLS 1.3 (or
+// mTLS when --tls-cert/--tls-key or --tls-mtls are set) when --tls-ca is set.
+func clientTCPConfig(cmd *cli.Command) (tcp.Config, error) {
+	tok, err := readAuthToken(cmd)
+	if err != nil {
+		return tcp.Config{}, err
+	}
+	cfg := tcp.Config{
+		AuthToken: tok,
+	}
+	ca := cmd.String("tls-ca")
+	cert := cmd.String("tls-cert")
+	key := cmd.String("tls-key")
+	mtls := cmd.Bool("tls-mtls")
+	if ca == "" && cert == "" && key == "" {
+		if mtls {
+			return tcp.Config{}, cli.Exit("--tls-mtls requires --tls-cert, --tls-key, and --tls-ca", 2)
+		}
+		return cfg, nil
+	}
+	if ca == "" {
+		return tcp.Config{}, cli.Exit("TLS client requires --tls-ca", 2)
+	}
+	if (cert == "") != (key == "") {
+		return tcp.Config{}, cli.Exit("TLS client requires both --tls-cert and --tls-key", 2)
+	}
+	if mtls && (cert == "" || key == "") {
+		return tcp.Config{}, cli.Exit("--tls-mtls requires --tls-cert, --tls-key, and --tls-ca", 2)
+	}
+	files, err := NewTLSFiles(cert, key, ca, nil)
+	if err != nil {
+		return tcp.Config{}, cli.Exit(err.Error(), 2)
+	}
+	presentCert := mtls || (cert != "" && key != "")
+	cfg.ClientTLSConfig, err = files.ClientConfig(cmd.String("tls-server-name"), presentCert)
+	if err != nil {
+		return tcp.Config{}, cli.Exit(err.Error(), 2)
+	}
+	return cfg, nil
 }

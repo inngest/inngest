@@ -40,9 +40,20 @@ func Command() *cli.Command {
 				Sources: env("SEEDS"),
 				Usage:   "Cluster RPC addresses (host:port) of voter coordinator nodes.",
 			},
+			&cli.StringFlag{
+				Name:    "node-addr",
+				Sources: cli.EnvVars(envPrefix+"NODE_ADDR", envPrefix+"ADDR"),
+				Usage:   "Cluster RPC address (host:port) of a single node for status and debug commands.",
+			},
+			&cli.BoolFlag{
+				Name:  "json",
+				Usage: "Output command results as JSON.",
+			},
 		}, securityFlags()...),
 		Commands: []*cli.Command{
 			nodeCommand(),
+			statusCommand(),
+			debugCommand(),
 		},
 	}
 }

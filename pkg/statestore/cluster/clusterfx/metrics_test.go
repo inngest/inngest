@@ -45,9 +45,11 @@ func ensureTestMeterProvider() *sdkmetric.ManualReader {
 }
 
 type collectedMetricPoint struct {
-	name  string
-	attrs attribute.Set
-	value int64
+	name      string
+	attrs     attribute.Set
+	value     int64
+	histCount uint64
+	isHist    bool
 }
 
 func collectMetricPoints(t testing.TB, prefix string) []collectedMetricPoint {
@@ -69,6 +71,10 @@ func collectMetricPoints(t testing.TB, prefix string) []collectedMetricPoint {
 				for _, p := range d.DataPoints {
 					out = append(out, collectedMetricPoint{name: m.Name, attrs: p.Attributes, value: p.Value})
 				}
+			case metricdata.Histogram[int64]:
+				for _, p := range d.DataPoints {
+					out = append(out, collectedMetricPoint{name: m.Name, attrs: p.Attributes, histCount: p.Count, isHist: true})
+				}
 			}
 		}
 	}
@@ -78,7 +84,7 @@ func collectMetricPoints(t testing.TB, prefix string) []collectedMetricPoint {
 func gaugeValue(t testing.TB, name string, tags map[string]string) (int64, bool) {
 	t.Helper()
 	for _, p := range collectMetricPoints(t, name) {
-		if p.name != name {
+		if p.name != name || p.isHist {
 			continue
 		}
 		match := true
@@ -91,6 +97,27 @@ func gaugeValue(t testing.TB, name string, tags map[string]string) (int64, bool)
 		}
 		if match {
 			return p.value, true
+		}
+	}
+	return 0, false
+}
+
+func histCount(t testing.TB, name string, tags map[string]string) (uint64, bool) {
+	t.Helper()
+	for _, p := range collectMetricPoints(t, name) {
+		if p.name != name || !p.isHist {
+			continue
+		}
+		match := true
+		for k, v := range tags {
+			got, ok := p.attrs.Value(attribute.Key(k))
+			if !ok || got.Emit() != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			return p.histCount, true
 		}
 	}
 	return 0, false
@@ -197,12 +224,20 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(0), underIdem)
 
-	// Verify /metrics serves both store and raftcoord families with low-cardinality tags only.
+	// Verify /metrics serves node operational and raftcoord families with low-cardinality tags only.
 	wantFamilies := []string{
 		"go_goroutines",
 		"inngest_statestore_shards",
 		"inngest_statestore_shards_under_replicated",
+		"inngest_statestore_shards_single_copy",
+		"inngest_statestore_primaries_not_open",
+		"inngest_statestore_node_degraded",
 		"inngest_statestore_table_version",
+		"inngest_statestore_wal_bytes",
+		"inngest_statestore_wal_segments",
+		"inngest_statestore_rpc_connections",
+		"inngest_statestore_rpc_in_flight",
+		"inngest_statestore_live_records",
 		"inngest_statestore_raftcoord_raft_leader",
 		"inngest_statestore_raftcoord_raft_voters",
 		"inngest_statestore_raftcoord_table_version",
@@ -214,6 +249,17 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		"kind",
 		"status",
 		"result",
+		"op",
+		"reason",
+		"direction",
+		"stage",
+		"action",
+		"state",
+		"compression",
+		"lane",
+		"tier",
+		"block_kind",
+		"le",
 		"otel_scope_name",
 		"otel_scope_version",
 		"otel_scope_schema_url",
@@ -260,6 +306,14 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 	tblVer, ok := gaugeValue(t, "inngest_statestore_table_version", nil)
 	require.True(t, ok)
 	require.Equal(t, int64(0), tblVer)
+
+	walBytes, ok := gaugeValue(t, "inngest_statestore_wal_bytes", nil)
+	require.True(t, ok)
+	require.Equal(t, int64(0), walBytes)
+
+	rpcConns, ok := gaugeValue(t, "inngest_statestore_rpc_connections", nil)
+	require.True(t, ok)
+	require.Equal(t, int64(0), rpcConns)
 
 	raftLeader, ok := gaugeValue(t, "inngest_statestore_raftcoord_raft_leader", nil)
 	require.True(t, ok)
@@ -439,29 +493,42 @@ func TestStoreKVMetricsEmission(t *testing.T) {
 	s.FlushMetrics(ctx)
 
 	for _, name := range []string{
-		"inngest_statestore_kv_overlay_pressure_wakes_total",
 		"inngest_statestore_kv_overlay_bytes",
+		"inngest_statestore_kv_overlay_budget_bytes",
 		"inngest_statestore_kv_apply_lag_lsn",
 		"inngest_statestore_kv_persist_latency_ms",
-		"inngest_statestore_kv_persist_errors_total",
-		"inngest_statestore_kv_sweep_runs_total",
-		"inngest_statestore_kv_sweep_keys_deleted_total",
-		"inngest_statestore_kv_sweep_errors_total",
+		"inngest_statestore_kv_persist_latency_us",
 	} {
 		_, ok := gaugeValue(t, name, nil)
-		require.True(t, ok, "expected KV metric %s to be emitted", name)
+		require.True(t, ok, "expected KV gauge %s to be emitted", name)
 	}
+
+	kvSetOps, ok := gaugeValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_set",
+		"status":     "ok",
+		"shard_kind": "kv",
+	})
+	require.True(t, ok, "expected inngest_statestore_ops_total for kv_set")
+	require.GreaterOrEqual(t, kvSetOps, int64(1))
+
+	persistHist, ok := histCount(t, "inngest_statestore_kv_persist_duration", nil)
+	require.True(t, ok, "expected inngest_statestore_kv_persist_duration histogram")
+	require.GreaterOrEqual(t, persistHist, uint64(1))
 
 	families := scrapeMetrics(t, s.HTTPAddr())
 	require.NotEmpty(t, families)
 
-	// Stopping the store must zero KV gauges.
+	// Stopping the store must zero KV and node operational gauges.
 	s.CutDrain()
 	require.NoError(t, s.Stop(ctx))
 	for _, gaugeName := range []string{
 		"inngest_statestore_kv_overlay_bytes",
+		"inngest_statestore_kv_overlay_budget_bytes",
 		"inngest_statestore_kv_apply_lag_lsn",
 		"inngest_statestore_kv_persist_latency_ms",
+		"inngest_statestore_kv_persist_latency_us",
+		"inngest_statestore_wal_bytes",
+		"inngest_statestore_rpc_connections",
 	} {
 		val, ok := gaugeValue(t, gaugeName, nil)
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)
