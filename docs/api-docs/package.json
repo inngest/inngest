@@ -5,8 +5,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite dev",
-    "build": "tsc --noEmit && vite build --mode=production",
+    "dev": "node init && vite dev",
+    "build": "node init && tsc --noEmit && vite build --mode=production",
     "generate": "tsx scripts/generate-docs.ts",
     "preview": "vite preview",
     "type-check": "tsc --noEmit",

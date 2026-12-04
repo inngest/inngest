@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,25 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 	return json.Marshal(str2duration.String(time.Duration(d)))
 }
 
+func isPlainIntLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	start := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		start = 1
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // UnmarshalJSON implements json.Unmarshaler, accepting string durations or
 // nanosecond durations as JSON numbers.
 func (d *Duration) UnmarshalJSON(b []byte) error {
@@ -30,28 +50,33 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
-	// Parse exact int64 nanoseconds first so values above 2^53 do not lose precision
-	// through float64, and reject out-of-range integers immediately.
-	if len(trimmed) > 0 && (trimmed[0] >= '0' && trimmed[0] <= '9' || trimmed[0] == '-') {
-		if i, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-			*d = Duration(i)
-			return nil
-		} else if errors.Is(err, strconv.ErrRange) {
-			return fmt.Errorf("duration out of range: %s: %w", trimmed, err)
-		}
-
+	if len(trimmed) > 0 && ((trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-') {
 		var num json.Number
 		if err := json.Unmarshal([]byte(trimmed), &num); err == nil {
-			f, err := num.Float64()
-			if err != nil {
-				return fmt.Errorf("invalid duration number %s: %w", trimmed, err)
+			raw := num.String()
+			if isPlainIntLiteral(raw) {
+				i, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					if errors.Is(err, strconv.ErrRange) {
+						return fmt.Errorf("duration out of range: %s: %w", trimmed, err)
+					}
+					return fmt.Errorf("invalid duration number %s: %w", trimmed, err)
+				}
+				*d = Duration(i)
+				return nil
 			}
-			// 2^63 is the exclusive upper bound for signed 64-bit integers.
-			const maxInt64Exclusive = 9223372036854775808.0
-			if math.IsNaN(f) || math.IsInf(f, 0) || f >= maxInt64Exclusive || f < -maxInt64Exclusive {
+
+			r, ok := new(big.Rat).SetString(raw)
+			if !ok {
+				return fmt.Errorf("invalid duration number %s", trimmed)
+			}
+			minBound := new(big.Rat).SetInt64(math.MinInt64)
+			maxBound := new(big.Rat).SetInt64(math.MaxInt64)
+			if r.Cmp(minBound) < 0 || r.Cmp(maxBound) > 0 {
 				return fmt.Errorf("duration out of range: %s", trimmed)
 			}
-			*d = Duration(time.Duration(f))
+			quot := new(big.Int).Quo(r.Num(), r.Denom())
+			*d = Duration(quot.Int64())
 			return nil
 		}
 	}

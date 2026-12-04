@@ -91,6 +91,11 @@ func TestStringDurationUnmarshalJSONNumber(t *testing.T) {
 			expected: Duration(9007199254740993),
 		},
 		{
+			name:     "scientific notation exact nanoseconds",
+			input:    `100000000000000000000e-11`,
+			expected: Duration(time.Second),
+		},
+		{
 			name:     "float nanoseconds",
 			input:    `1.5e9`,
 			expected: Duration(1500 * time.Millisecond),
