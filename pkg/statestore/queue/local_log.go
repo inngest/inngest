@@ -1,0 +1,222 @@
+package queue
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
+)
+
+// LocalWALRecord is one staged WAL entry retained by LocalLog for replay tests.
+type LocalWALRecord struct {
+	LSN     uint64
+	Payload []byte
+}
+
+// LocalLog is a standalone, thread-safe in-memory Log implementation for
+// single-node operation, unit tests, and deterministic conformance/replay tests.
+//
+// When AutoCommit is true (default in NewLocalLog), Finish immediately invokes
+// Table.AdvanceCommit(s.LSN) (and SetPersistedCommitLSN when AutoPersist is
+// true). Set AutoCommit = false to test uncommitted overlay staging,
+// invisibility to ClaimBatch, and Truncate rollback.
+type LocalLog struct {
+	stageMu lockrank.Mutex[lockrank.QueueStage]
+
+	mu                 sync.Mutex
+	nextLSN            uint64
+	committedLSN       uint64
+	persistedCommitLSN uint64
+	records            []LocalWALRecord
+	table        *Table
+	AutoCommit   bool
+	AutoPersist  bool
+	StageErr     error
+	FinishErr    error
+}
+
+// NewLocalLog creates a standalone LocalLog with AutoCommit and AutoPersist enabled.
+func NewLocalLog() *LocalLog {
+	return &LocalLog{
+		AutoCommit:  true,
+		AutoPersist: true,
+	}
+}
+
+// BindTable attaches t so LocalLog.Finish can auto-promote commits.
+func (l *LocalLog) BindTable(t *Table) {
+	l.mu.Lock()
+	l.table = t
+	l.mu.Unlock()
+}
+
+// SetBaseLSN advances the log's starting LSN (used after restoring a checkpoint).
+func (l *LocalLog) SetBaseLSN(lsn uint64) {
+	l.stageMu.Lock()
+	l.mu.Lock()
+	if lsn > l.nextLSN {
+		l.nextLSN = lsn
+	}
+	if lsn > l.committedLSN {
+		l.committedLSN = lsn
+	}
+	if lsn > l.persistedCommitLSN {
+		l.persistedCommitLSN = lsn
+	}
+	l.mu.Unlock()
+	l.stageMu.Unlock()
+}
+
+// Stage appends payload and assigns the next monotonic LSN under QueueStage.
+func (l *LocalLog) Stage(payload []byte) (Staged, error) {
+	l.stageMu.Lock()
+	defer l.stageMu.Unlock()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.StageErr != nil {
+		return Staged{}, l.StageErr
+	}
+	l.nextLSN++
+	lsn := l.nextLSN
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	l.records = append(l.records, LocalWALRecord{LSN: lsn, Payload: cp})
+	return Staged{LSN: lsn}, nil
+}
+
+// Finish completes a staged write. If AutoCommit is enabled and a Table is
+// bound, Finish immediately calls table.AdvanceCommit(s.LSN) (with zero Table
+// locks held).
+func (l *LocalLog) Finish(ctx context.Context, s Staged) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	finErr := l.FinishErr
+	autoCommit := l.AutoCommit
+	autoPersist := l.AutoPersist
+	tbl := l.table
+	if finErr == nil && autoCommit && s.LSN > l.committedLSN {
+		l.committedLSN = s.LSN
+	}
+	if finErr == nil && autoCommit && autoPersist && s.LSN > l.persistedCommitLSN {
+		l.persistedCommitLSN = s.LSN
+	}
+	l.mu.Unlock()
+
+	if finErr != nil {
+		return finErr
+	}
+	if autoCommit && tbl != nil {
+		tbl.AdvanceCommit(s.LSN)
+		if autoPersist {
+			tbl.SetPersistedCommitLSN(s.LSN)
+		}
+	}
+	return nil
+}
+
+// WaitCommitted returns immediately when lsn is already committed, or errors if
+// ctx is canceled.
+func (l *LocalLog) WaitCommitted(ctx context.Context, lsn uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	c := l.committedLSN
+	l.mu.Unlock()
+	if lsn <= c {
+		return nil
+	}
+	return ctx.Err()
+}
+
+// CommitUpTo manually advances the LocalLog's committed LSN and promotes on the
+// bound Table (used when AutoCommit == false).
+func (l *LocalLog) CommitUpTo(lsn uint64, persist bool) {
+	l.mu.Lock()
+	if lsn > l.committedLSN {
+		l.committedLSN = lsn
+	}
+	if persist && lsn > l.persistedCommitLSN {
+		l.persistedCommitLSN = lsn
+	}
+	tbl := l.table
+	l.mu.Unlock()
+	if tbl != nil {
+		tbl.AdvanceCommit(lsn)
+		if persist {
+			tbl.SetPersistedCommitLSN(lsn)
+		}
+	}
+}
+
+// TruncateTo drops all uncommitted records with LSN > lsn from the local log
+// and calls Table.Truncate(lsn) if bound. Never truncates below committedLSN
+// or persistedCommitLSN (clamping lsn to the floor).
+func (l *LocalLog) TruncateTo(lsn uint64) {
+	_ = l.truncateToImpl(lsn, false)
+}
+
+// TruncateToStrict drops all uncommitted records with LSN > lsn, returning
+// ErrTruncateBelowCommitted if lsn is below committedLSN or persistedCommitLSN.
+func (l *LocalLog) TruncateToStrict(lsn uint64) error {
+	return l.truncateToImpl(lsn, true)
+}
+
+func (l *LocalLog) truncateToImpl(lsn uint64, strict bool) error {
+	l.stageMu.Lock()
+	l.mu.Lock()
+	floor := max(l.committedLSN, l.persistedCommitLSN)
+	tbl := l.table
+	if tbl != nil {
+		floor = max(floor, tbl.persistedCommitLSN.Load(), tbl.appliedLSN.Load(), tbl.checkpointLSN.Load())
+	}
+	if lsn < floor {
+		if strict {
+			l.mu.Unlock()
+			l.stageMu.Unlock()
+			return fmt.Errorf("%w: local log truncate %d < floor %d", ErrTruncateBelowCommitted, lsn, floor)
+		}
+		lsn = floor
+	}
+	n := len(l.records)
+	for n > 0 && l.records[n-1].LSN > lsn {
+		n--
+	}
+	l.records = l.records[:n]
+	if l.nextLSN > lsn {
+		l.nextLSN = lsn
+	}
+	l.mu.Unlock()
+	l.stageMu.Unlock()
+
+	if tbl != nil {
+		tbl.Truncate(lsn)
+	}
+	return nil
+}
+
+// RecordsAfter returns a copy of all committed WAL records with LSN > afterLSN.
+func (l *LocalLog) RecordsAfter(afterLSN uint64) []LocalWALRecord {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []LocalWALRecord
+	for _, r := range l.records {
+		if r.LSN > afterLSN && r.LSN <= l.committedLSN {
+			cp := make([]byte, len(r.Payload))
+			copy(cp, r.Payload)
+			out = append(out, LocalWALRecord{LSN: r.LSN, Payload: cp})
+		}
+	}
+	return out
+}
+
+// LastLSN returns the highest staged LSN.
+func (l *LocalLog) LastLSN() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nextLSN
+}

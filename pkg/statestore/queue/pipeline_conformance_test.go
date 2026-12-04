@@ -1,0 +1,2085 @@
+package queue
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+const (
+	// Kept for legacy integration_fault_test.go; pipeline_conformance_test.go uses queue.Shard.
+	recQueueOp = DefaultQueueRecordType
+
+	queuePipelineConformMaxLSN      = 8
+	queuePipelineConformHiddenSteps = 4
+	queueConformShardID             = uint32(7)
+	queueConformVShard              = coldqueue.VShardID(7)
+	queueConformTerm                = uint64(1)
+)
+
+// ============================================================================
+// Everystate binary discovery (mirrors pkg/statestore/cluster/ fail-closed CI)
+// ============================================================================
+
+func resolveQueueEverystateBinary(
+	lookPath func(string) (string, error),
+	stat func(string) (os.FileInfo, error),
+	getenv func(string) string,
+) (path string, required bool, err error) {
+	if lookPath != nil {
+		if p, err := lookPath("everystate"); err == nil && p != "" {
+			return p, false, nil
+		}
+	}
+	const brewPath = "/opt/homebrew/bin/everystate"
+	if stat != nil {
+		if _, err := stat(brewPath); err == nil {
+			return brewPath, false, nil
+		}
+	}
+	if getenv != nil && (getenv("CI") != "" || getenv("REQUIRE_EVERYSTATE") != "") {
+		required = true
+	}
+	return "", required, errors.New("everystate binary not found in PATH")
+}
+
+func lookupQueueEverystateBinary(t testing.TB) string {
+	t.Helper()
+	path, required, err := resolveQueueEverystateBinary(exec.LookPath, os.Stat, os.Getenv)
+	if err == nil {
+		return path
+	}
+	if required {
+		t.Fatalf("everystate binary not found in PATH (required when CI or REQUIRE_EVERYSTATE is set); install everystate to run conformance gates")
+		return ""
+	}
+	t.Skipf("everystate binary not found in PATH; install everystate or set CI=1 to require conformance gates")
+	return ""
+}
+
+func queueSpecDir(t testing.TB) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	return filepath.Join(filepath.Dir(file), "spec")
+}
+
+// walQueueLog is kept for integration_fault_test.go; TestQueuePipelineConform
+// drives the real queue.Shard lifecycle owner exclusively.
+type walQueueLog struct {
+	stageMu lockrank.Mutex[lockrank.QueueStage]
+
+	mu          sync.Mutex
+	w           *wal.WAL
+	shardID     uint32
+	term        uint64
+	table       *Table
+	autoCommit  bool
+	autoPersist bool
+	fenced      bool
+}
+
+func newWALQueueLog(w *wal.WAL, shardID uint32, term uint64, autoCommit, autoPersist bool) *walQueueLog {
+	return &walQueueLog{
+		w:           w,
+		shardID:     shardID,
+		term:        term,
+		autoCommit:  autoCommit,
+		autoPersist: autoPersist,
+	}
+}
+
+func (l *walQueueLog) BindTable(t *Table) {
+	l.mu.Lock()
+	l.table = t
+	l.mu.Unlock()
+}
+
+func (l *walQueueLog) SetWAL(w *wal.WAL) {
+	l.stageMu.Lock()
+	l.mu.Lock()
+	l.w = w
+	l.mu.Unlock()
+	l.stageMu.Unlock()
+}
+
+func (l *walQueueLog) SetFenced(fenced bool) {
+	l.mu.Lock()
+	l.fenced = fenced
+	l.mu.Unlock()
+}
+
+func (l *walQueueLog) IsFenced() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fenced
+}
+
+func (l *walQueueLog) Stage(payload []byte) (Staged, error) {
+	l.stageMu.Lock()
+	defer l.stageMu.Unlock()
+
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	term := l.term
+	fenced := l.fenced
+	l.mu.Unlock()
+
+	if fenced {
+		return Staged{}, errors.New("statestore/queue: shard is fenced")
+	}
+	if w == nil {
+		return Staged{}, ErrClosed
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	sa, err := w.AppendStaged(wal.Record{
+		Type:    recQueueOp,
+		ShardID: shardID,
+		Term:    term,
+		Payload: cp,
+	}, true)
+	if err != nil {
+		return Staged{}, err
+	}
+	return Staged{
+		LSN:    sa.LSN,
+		Append: sa,
+	}, nil
+}
+
+func (l *walQueueLog) Finish(ctx context.Context, s Staged) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	autoCommit := l.autoCommit
+	autoPersist := l.autoPersist
+	tbl := l.table
+	l.mu.Unlock()
+
+	if w == nil {
+		return ErrClosed
+	}
+	if err := w.WaitDurable(s.Append); err != nil {
+		return err
+	}
+	if autoCommit {
+		w.RecordCommittedLSN(shardID, s.LSN)
+		if tbl != nil {
+			tbl.AdvanceCommit(s.LSN)
+		}
+		if autoPersist {
+			if err := w.PersistCommittedLSN(shardID, s.LSN); err != nil {
+				return err
+			}
+			if tbl != nil {
+				tbl.SetPersistedCommitLSN(s.LSN)
+			}
+		}
+	}
+	return nil
+}
+
+func (l *walQueueLog) WaitCommitted(ctx context.Context, lsn uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	l.mu.Unlock()
+	if w == nil {
+		return ErrClosed
+	}
+	if w.CommittedLSN(shardID) >= lsn {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func (l *walQueueLog) AdvanceCommit(lsn uint64) {
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	tbl := l.table
+	l.mu.Unlock()
+	if w != nil {
+		w.RecordCommittedLSN(shardID, lsn)
+	}
+	if tbl != nil {
+		tbl.AdvanceCommit(lsn)
+	}
+}
+
+func (l *walQueueLog) PersistCommit(lsn uint64) error {
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	tbl := l.table
+	l.mu.Unlock()
+	if w == nil {
+		return ErrClosed
+	}
+	if err := w.PersistCommittedLSN(shardID, lsn); err != nil {
+		return err
+	}
+	if tbl != nil {
+		tbl.SetPersistedCommitLSN(lsn)
+	}
+	return nil
+}
+
+func (l *walQueueLog) ReclaimWAL(ckptLSN uint64, expectedResetGen uint64) error {
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	l.mu.Unlock()
+	if w == nil {
+		return ErrClosed
+	}
+	return w.WriteCheckpointsGuarded(
+		map[uint32]uint64{shardID: ckptLSN + 1},
+		map[uint32]uint64{shardID: expectedResetGen},
+		func(_ uint32, cand uint64) (uint64, bool) {
+			if l.IsFenced() {
+				return 0, false
+			}
+			return cand, true
+		},
+	)
+}
+
+func (l *walQueueLog) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	l.stageMu.Lock()
+	defer l.stageMu.Unlock()
+	l.mu.Lock()
+	w := l.w
+	shardID := l.shardID
+	l.mu.Unlock()
+	if w == nil {
+		return ErrClosed
+	}
+	return w.AppendShardTruncate(shardID, targetTerm, targetLSN, targetHash)
+}
+
+// ============================================================================
+// QueuePipeline.tla JSON trace types & observation recorder
+// ============================================================================
+
+type qpSpecRec struct {
+	Op  string `json:"op"`
+	Gen int    `json:"gen"`
+}
+
+type qpSpecHot struct {
+	Status             string `json:"status"`
+	EnqLSN             int    `json:"enqLSN"`
+	LastMutLSN         int    `json:"lastMutLSN"`
+	LeaseGen           int    `json:"leaseGen"`
+	BacklogCount       int    `json:"backlogCount"`
+	TombstoneLSN       int    `json:"tombstoneLSN"`
+	InCold             bool   `json:"inCold"`
+	AlreadyDecremented bool   `json:"alreadyDecremented"`
+}
+
+type qpSpecCold struct {
+	SegHasItem       bool   `json:"segHasItem"`
+	SegEnqLSN        int    `json:"segEnqLSN"`
+	SegLastMutLSN    int    `json:"segLastMutLSN"`
+	SegPendingRetire bool   `json:"segPendingRetire"`
+	CkptLSN          int    `json:"ckptLSN"`
+	CkptStatus       string `json:"ckptStatus"`
+	CkptEnqLSN       int    `json:"ckptEnqLSN"`
+	CkptLastMutLSN   int    `json:"ckptLastMutLSN"`
+	CkptLeaseGen     int    `json:"ckptLeaseGen"`
+	CkptTombLSN      int    `json:"ckptTombLSN"`
+	CkptPopped       bool   `json:"ckptPopped"`
+	CkptAlreadyDec   bool   `json:"ckptAlreadyDec"`
+	MaxLSN           int    `json:"maxLSN"`
+}
+
+type qpSpecSnap struct {
+	Valid bool      `json:"valid"`
+	LSN   int       `json:"lsn"`
+	Item  qpSpecHot `json:"item"`
+}
+
+type qpObs struct {
+	Action string         `json:"action,omitempty"`
+	State  map[string]any `json:"state,omitempty"`
+}
+
+func qpNoRec() qpSpecRec {
+	return qpSpecRec{Op: "none", Gen: 0}
+}
+
+func qpEmptyOverlay() []qpSpecRec {
+	ov := make([]qpSpecRec, queuePipelineConformMaxLSN)
+	for i := range ov {
+		ov[i] = qpNoRec()
+	}
+	return ov
+}
+
+func qpEmptyHot() qpSpecHot {
+	return qpSpecHot{Status: "none"}
+}
+
+func qpEmptyCold() qpSpecCold {
+	return qpSpecCold{CkptStatus: "none"}
+}
+
+func qpEmptySnap() qpSpecSnap {
+	return qpSpecSnap{Valid: false, LSN: 0, Item: qpEmptyHot()}
+}
+
+func writeQueueTrace(t *testing.T, name string, obs any) string {
+	t.Helper()
+	dir := os.Getenv("STATESTORE_CONFORM_TRACE_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	raw, err := json.Marshal(obs)
+	if err != nil {
+		t.Fatalf("marshal trace %s: %v", name, err)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		t.Fatalf("unmarshal trace array %s: %v", name, err)
+	}
+	var sb strings.Builder
+	for _, it := range items {
+		sb.Write(it)
+		sb.WriteByte('\n')
+	}
+	tracePath := filepath.Join(dir, strings.ReplaceAll(name, "/", "_")+".jsonl")
+	if err := os.WriteFile(tracePath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write trace %s: %v", tracePath, err)
+	}
+	return tracePath
+}
+
+func runQueueConform(t *testing.T, everystateBin, specFile, cfgFile, tracePath string, hidden int) (string, error) {
+	t.Helper()
+	specDir := queueSpecDir(t)
+	cmd := exec.Command(
+		everystateBin,
+		"conform",
+		"-stutter",
+		"-hidden", fmt.Sprint(hidden),
+		"-config", filepath.Join(specDir, cfgFile),
+		"-trace", tracePath,
+		filepath.Join(specDir, specFile),
+	)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func requireQueuePipelineConform(t *testing.T, everystateBin, name string, obs []qpObs) {
+	t.Helper()
+	tracePath := writeQueueTrace(t, name, obs)
+	out, err := runQueueConform(t, everystateBin, "QueuePipeline.tla", "QueuePipeline_Conformance.cfg", tracePath, queuePipelineConformHiddenSteps)
+	if err != nil {
+		traceBytes, _ := os.ReadFile(tracePath)
+		t.Fatalf("everystate conform (%s) failed (%v):\n%s\ntrace (%s):\n%s",
+			name, err, out, tracePath, string(traceBytes))
+	}
+	t.Logf("%s (%d observations): %s", name, len(obs), strings.TrimSpace(out))
+}
+
+// ============================================================================
+// Direct on-disk coldFS inspection (ZERO harness bookkeeping for coldDisk!)
+// ============================================================================
+
+type diskColdItemSummary struct {
+	Found      bool
+	EnqLSN     int
+	LastMutLSN int
+}
+
+// scanColdFSForTrackedItem inspects the actual durable block files (0x10-0x12)
+// on coldFS without maintaining any shadow booleans in the test harness.
+func scanColdFSForTrackedItem(coldFS *sim.SimFS, trackedHash uint64) diskColdItemSummary {
+	if coldFS == nil {
+		return diskColdItemSummary{}
+	}
+	files := coldFS.DurableSnapshot()
+	var best diskColdItemSummary
+
+	scanPackedStream := func(stream []byte) {
+		off := 0
+		for off+coldqueue.ItemRecordOverhead <= len(stream) {
+			totalLen := int(binary.LittleEndian.Uint32(stream[off : off+4]))
+			if totalLen < coldqueue.ItemRecordOverhead || off+totalLen > len(stream) {
+				break
+			}
+			itemHash := binary.LittleEndian.Uint64(stream[off+4 : off+12])
+			if itemHash == trackedHash {
+				enqLSN := int(binary.LittleEndian.Uint64(stream[off+44 : off+52]))
+				lastMutLSN := int(binary.LittleEndian.Uint64(stream[off+52 : off+60]))
+				if lastMutLSN < enqLSN {
+					lastMutLSN = enqLSN
+				}
+				if !best.Found || lastMutLSN >= best.LastMutLSN {
+					best = diskColdItemSummary{
+						Found:      true,
+						EnqLSN:     enqLSN,
+						LastMutLSN: lastMutLSN,
+					}
+				}
+			}
+			off += totalLen
+		}
+	}
+
+	for name, data := range files {
+		if !strings.HasPrefix(name, "qblk-") || !strings.HasSuffix(name, ".dat") {
+			continue
+		}
+		if len(data) < coldqueue.PageSize {
+			continue
+		}
+		if binary.LittleEndian.Uint32(data[0:4]) != coldqueue.BlockHeaderMagic || data[4] != coldqueue.BlockFormatVersion {
+			continue
+		}
+		blkType := coldqueue.BlockType(data[5])
+		blkEpoch := binary.LittleEndian.Uint64(data[16:24])
+		switch blkType {
+		case coldqueue.BlockTypeFIFOSharedSlab:
+			for slotIdx := 0; slotIdx < coldqueue.SharedSlotsPerBlock; slotIdx++ {
+				slotOff := coldqueue.PageSize + slotIdx*coldqueue.SharedSlotSize
+				if slotOff+coldqueue.SharedSlotSize > len(data) {
+					break
+				}
+				slot := data[slotOff : slotOff+coldqueue.SharedSlotSize]
+				if binary.LittleEndian.Uint32(slot[0:4]) != coldqueue.SlotHeaderMagic {
+					continue
+				}
+				if binary.LittleEndian.Uint64(slot[8:16]) != blkEpoch {
+					continue
+				}
+				validBytes := int(binary.LittleEndian.Uint32(slot[92:96]))
+				if validBytes <= 0 || validBytes > coldqueue.SharedSlotPayloadCap {
+					continue
+				}
+				scanPackedStream(slot[coldqueue.SlotHeaderSize : coldqueue.SlotHeaderSize+validBytes])
+			}
+		case coldqueue.BlockTypeFIFODedicated, coldqueue.BlockTypeWheelBucket:
+			var stream []byte
+			for p := 1; p <= coldqueue.DataPagesPerBlock; p++ {
+				pageOff := p * coldqueue.PageSize
+				if pageOff+coldqueue.PageSize > len(data) {
+					break
+				}
+				page := data[pageOff : pageOff+coldqueue.PageSize]
+				if binary.LittleEndian.Uint32(page[0:4]) != coldqueue.PageFrameMagic {
+					break
+				}
+				if binary.LittleEndian.Uint64(page[4:12]) != blkEpoch {
+					break
+				}
+				validBytes := int(binary.LittleEndian.Uint16(page[16:18]))
+				if validBytes <= 0 || validBytes > coldqueue.PagePayloadCapacity {
+					continue
+				}
+				stream = append(stream, page[coldqueue.PageFrameSize:coldqueue.PageFrameSize+validBytes]...)
+			}
+			scanPackedStream(stream)
+		}
+	}
+	return best
+}
+
+// ============================================================================
+// qpHarness: real queue.Shard + *wal.WAL + *coldqueue.ODirectFIFOWheelStore
+// ============================================================================
+
+type qpHarness struct {
+	t           *testing.T
+	clk         *sim.SimClock
+	walFS       *sim.SimFS
+	coldFS      *sim.SimFS
+	w           *wal.WAL
+	cold        *coldqueue.ODirectFIFOWheelStore
+	sh          *Shard
+	ptr         PointerKey
+	trackedID   []byte
+	trackedHash uint64
+	trackedGID  [16]byte
+
+	// External quorum commit watermark (cluster Replicator.committedLSN in TLA+).
+	quorumCommit int
+	// True only while synchronously paused inside the "queue.pop.after_detach" hook.
+	popDetached bool
+
+	// Live receiver shard used to project ExportSnapshot directly from the
+	// receiver's installed state (NEVER from the source table!).
+	receiverSh   *Shard
+	receiverCold *coldqueue.ODirectFIFOWheelStore
+	receiverWAL  *wal.WAL
+
+	observations []qpObs
+}
+
+func newQPHarness(t *testing.T, seed uint64) *qpHarness {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	coldFS := sim.NewSimFS(sim.NewRand(seed + 1000))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:     coldFS,
+		Clock:  clk,
+		SyncIO: true,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:      queueConformShardID,
+		VShard:       queueConformVShard,
+		WAL:          w,
+		Cold:         cold,
+		Clock:        clk,
+		RecordType:   DefaultQueueRecordType,
+		Term:         queueConformTerm,
+		StageOnly:    true,
+		MaxKHot:      4,
+		MinKHot:      1,
+		MaxParkTTLMS: 5000,
+		PoisonOnFree: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+
+	ptr := makePtr(1, 1, 1001)
+	trackedID := []byte("tracked-item-1")
+	trackedGID := makeGroupIDWithTS(clk.NowMS(), 1)
+
+	return &qpHarness{
+		t:           t,
+		clk:         clk,
+		walFS:       walFS,
+		coldFS:      coldFS,
+		w:           w,
+		cold:        cold,
+		sh:          sh,
+		ptr:         ptr,
+		trackedID:   trackedID,
+		trackedHash: HashItemID(trackedID),
+		trackedGID:  trackedGID,
+	}
+}
+
+func (h *qpHarness) tbl() *Table {
+	if h.sh == nil {
+		return nil
+	}
+	return h.sh.Table()
+}
+
+func (h *qpHarness) closeReceiver() {
+	if h.receiverSh != nil {
+		_ = h.receiverSh.Close()
+		h.receiverSh = nil
+	}
+	if h.receiverCold != nil {
+		_ = h.receiverCold.Close()
+		h.receiverCold = nil
+	}
+	if h.receiverWAL != nil {
+		_ = h.receiverWAL.Close()
+		h.receiverWAL = nil
+	}
+}
+
+func (h *qpHarness) close() {
+	h.closeReceiver()
+	if h.sh != nil {
+		_ = h.sh.Close()
+		h.sh = nil
+	}
+	if h.cold != nil {
+		_ = h.cold.Close()
+		h.cold = nil
+	}
+	if h.w != nil {
+		_ = h.w.Close()
+		h.w = nil
+	}
+}
+
+// readWAL reads the real WAL records for queueConformShardID and projects each
+// record onto QueuePipeline.tla's resolved record schema.
+func (h *qpHarness) readWAL() []qpSpecRec {
+	h.t.Helper()
+	if h.w == nil {
+		return make([]qpSpecRec, 0)
+	}
+	st, ok := h.w.ShardState(queueConformShardID)
+	if !ok || st.DurableLSN == 0 {
+		return make([]qpSpecRec, 0)
+	}
+	recs := make([]qpSpecRec, 0, st.DurableLSN)
+	claimGen := 0
+	err := h.w.ReplayShardRange(queueConformShardID, 1, st.DurableLSN, func(rec wal.Record) error {
+		switch rec.Type {
+		case wal.RecShardReset, wal.RecShardTruncate:
+			return nil
+		case DefaultQueueRecordType:
+			muts, decErr := DecodeMutations(nil, rec.Payload)
+			if decErr != nil {
+				return decErr
+			}
+			specRec := qpSpecRec{Op: "Other", Gen: 0}
+			for _, m := range muts {
+				switch m.Op {
+				case OpEnqueue:
+					if m.ItemIDHash == h.trackedHash {
+						specRec = qpSpecRec{Op: "Enqueue", Gen: 0}
+					}
+				case OpClaim:
+					if m.ItemIDHash == h.trackedHash {
+						claimGen++
+						specRec = qpSpecRec{Op: "Claim", Gen: claimGen}
+					}
+				case OpAckLease:
+					if m.ItemIDHash == h.trackedHash {
+						specRec = qpSpecRec{Op: "Ack", Gen: claimGen}
+					}
+				case OpUnclaim:
+					if m.ItemIDHash == h.trackedHash {
+						specRec = qpSpecRec{Op: "Unclaim", Gen: claimGen}
+					}
+				case OpRequeue:
+					if m.ItemIDHash == h.trackedHash {
+						specRec = qpSpecRec{Op: "Requeue", Gen: claimGen}
+					}
+				case OpCancelItem:
+					if m.ItemIDHash == h.trackedHash {
+						specRec = qpSpecRec{Op: "Cancel", Gen: 0}
+					}
+				case OpCancelGroup:
+					if m.GroupID == h.trackedGID {
+						specRec = qpSpecRec{Op: "Cancel", Gen: 0}
+					}
+				case OpBulkCancel:
+					if m.GroupScope == h.ptr.Scope.L4 {
+						specRec = qpSpecRec{Op: "BulkCancel", Gen: 0}
+					}
+				}
+			}
+			recs = append(recs, specRec)
+		default:
+			recs = append(recs, qpSpecRec{Op: "Other", Gen: 0})
+		}
+		return nil
+	})
+	if err != nil {
+		h.t.Fatalf("ReplayShardRange: %v", err)
+	}
+	if len(recs) != int(st.DurableLSN) {
+		h.t.Fatalf("WAL replay length %d != DurableLSN %d", len(recs), st.DurableLSN)
+	}
+	return recs
+}
+
+func evalWALPrefixMeta(walRecs []qpSpecRec, upto int) (enqLSN, lastMutLSN, leaseGen int, acked bool) {
+	for i := 0; i < upto && i < len(walRecs); i++ {
+		switch walRecs[i].Op {
+		case "Enqueue":
+			enqLSN = i + 1
+			lastMutLSN = i + 1
+		case "Claim":
+			leaseGen = walRecs[i].Gen
+			lastMutLSN = i + 1
+		case "Ack":
+			acked = true
+			lastMutLSN = i + 1
+		case "Unclaim", "Requeue", "Cancel", "BulkCancel":
+			lastMutLSN = i + 1
+		}
+	}
+	return enqLSN, lastMutLSN, leaseGen, acked
+}
+
+// projectHotFromTable inspects a real *Table + *ODirectFIFOWheelStore to build
+// dramHot and inTransit. Used for BOTH the primary shard and the snapshot receiver!
+func (h *qpHarness) projectHotFromTable(
+	tbl *Table,
+	cold *coldqueue.ODirectFIFOWheelStore,
+	walRecs []qpSpecRec,
+	commitLSN int,
+	popDetached bool,
+) (qpSpecHot, bool) {
+	h.t.Helper()
+	if tbl == nil {
+		return qpEmptyHot(), false
+	}
+	walEnqLSN, walLastMutLSN, walLeaseGen, walAcked := evalWALPrefixMeta(walRecs, commitLSN)
+
+	st := tbl.Stats()
+	ipEntry, inProg := tbl.inProg.Get(h.trackedHash)
+
+	tbl.trackerMu.Lock()
+	ref, _, tracked := tbl.tracker.GetByItem(h.trackedHash)
+	tombLSN, itemCanceled := tbl.tombstones.IsItemCanceled(h.trackedHash)
+	_, inTransitMap := tbl.inTransitCold[h.trackedHash]
+	tbl.trackerMu.Unlock()
+
+	inTransit := inTransitMap || popDetached
+	coldHasUnpopped := cold != nil &&
+		(cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LaneNormal) != coldqueue.EmptyWatermarkMS ||
+			cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LanePriority) != coldqueue.EmptyWatermarkMS)
+
+	hot := qpSpecHot{
+		Status:       "none",
+		EnqLSN:       walEnqLSN,
+		LastMutLSN:   walLastMutLSN,
+		LeaseGen:     walLeaseGen,
+		BacklogCount: int(st.BacklogSize),
+		TombstoneLSN: int(tombLSN),
+	}
+
+	switch {
+	case itemCanceled:
+		hot.Status = "canceled"
+		hot.LastMutLSN = int(tombLSN)
+		hot.InCold = coldHasUnpopped || inTransit
+		hot.AlreadyDecremented = coldHasUnpopped || inTransit
+	case inProg:
+		hot.Status = "inprog"
+		hot.EnqLSN = int(ipEntry.EnqueueLSN)
+		hot.LastMutLSN = int(max(ipEntry.EnqueueLSN, ipEntry.LastMutLSN))
+		hot.InCold = false
+	case tracked && ref.StateFlags&jobFlagInCold != 0:
+		hot.Status = "queued"
+		hot.EnqLSN = int(ref.EnqueueLSN)
+		hot.LastMutLSN = int(ref.mutLSN())
+		hot.InCold = true
+	case tracked && (ref.StateFlags&jobFlagInHot != 0 || ref.StateFlags&jobFlagInL0 != 0):
+		hot.Status = "queued"
+		hot.EnqLSN = int(ref.EnqueueLSN)
+		hot.LastMutLSN = int(ref.mutLSN())
+		hot.InCold = false
+	case walAcked:
+		hot.Status = "done"
+		hot.InCold = false
+	default:
+		hot.Status = "none"
+	}
+
+	return hot, inTransit
+}
+
+// readColdDisk projects coldDisk strictly from the actual durable files on
+// h.coldFS (0x10-0x12 segments) + h.cold.LatestCheckpoint (0x13) +
+// h.cold.MaxPersistedLSN(), with ZERO harness shadow booleans!
+func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
+	h.t.Helper()
+	if h.cold == nil {
+		return qpEmptyCold()
+	}
+	cd := qpEmptyCold()
+
+	diskItem := scanColdFSForTrackedItem(h.coldFS, h.trackedHash)
+	if diskItem.Found {
+		cd.SegHasItem = true
+		cd.SegEnqLSN = diskItem.EnqLSN
+		cd.SegLastMutLSN = diskItem.LastMutLSN
+		coldHasLive := h.cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LaneNormal) != coldqueue.EmptyWatermarkMS ||
+			h.cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LanePriority) != coldqueue.EmptyWatermarkMS
+		cd.SegPendingRetire = !coldHasLive
+	}
+
+	cd.MaxLSN = int(h.cold.MaxPersistedLSN())
+	if ckpt, ok := h.cold.LatestCheckpoint(queueConformVShard); ok {
+		cd.CkptLSN = int(ckpt.CheckpointLSN)
+		if cd.CkptLSN > cd.MaxLSN {
+			cd.MaxLSN = cd.CkptLSN
+		}
+		for _, po := range ckpt.PopOffsets {
+			if po.VShard == queueConformVShard && po.PointerHash == h.ptr.PointerHash() && (po.ConsumedIdx > 0 || po.SeqNum > 0) {
+				cd.CkptPopped = true
+				break
+			}
+		}
+		if len(ckpt.Payload) > 0 {
+			snap, err := decodeCheckpointPayload(ckpt.Payload)
+			if err != nil {
+				h.t.Fatalf("decodeCheckpointPayload: %v", err)
+			}
+			enqLSN, lastMutLSN, leaseGen, acked := evalWALPrefixMeta(walRecs, cd.CkptLSN)
+			cd.CkptEnqLSN = enqLSN
+			cd.CkptLastMutLSN = lastMutLSN
+			cd.CkptLeaseGen = leaseGen
+
+			var foundTomb uint64
+			for _, it := range snap.ItemTombs {
+				if it.Key == h.trackedHash {
+					foundTomb = it.CancelLSN
+				}
+			}
+			foundInProg := false
+			for _, ip := range snap.InProgItems {
+				if ip.ItemIDHash == h.trackedHash {
+					foundInProg = true
+					cd.CkptEnqLSN = int(ip.EnqueueLSN)
+					cd.CkptLastMutLSN = int(max(ip.EnqueueLSN, ip.LastMutLSN))
+				}
+			}
+			foundColdRef := false
+			for _, cr := range snap.ColdRefs {
+				if cr.Ref.ItemIDHash == h.trackedHash {
+					foundColdRef = true
+					cd.CkptEnqLSN = int(cr.Ref.EnqueueLSN)
+					cd.CkptLastMutLSN = int(cr.Ref.mutLSN())
+				}
+			}
+			foundHead := false
+			for _, hi := range snap.HeadItems {
+				if hi.ItemIDHash == h.trackedHash {
+					foundHead = true
+					cd.CkptEnqLSN = int(hi.EnqueueLSN)
+					cd.CkptLastMutLSN = int(max(hi.EnqueueLSN, hi.LastMutLSN))
+				}
+			}
+
+			switch {
+			case foundTomb > 0:
+				cd.CkptStatus = "canceled"
+				cd.CkptTombLSN = int(foundTomb)
+				cd.CkptLastMutLSN = int(foundTomb)
+			case foundInProg:
+				cd.CkptStatus = "inprog"
+			case foundColdRef || foundHead:
+				cd.CkptStatus = "queued"
+			case acked:
+				cd.CkptStatus = "done"
+			default:
+				cd.CkptStatus = "none"
+			}
+			cd.CkptAlreadyDec = cd.SegHasItem && !cd.CkptPopped && cd.CkptStatus == "canceled"
+		}
+	}
+	return cd
+}
+
+// projectSnapFromReceiver projects ExportSnapshot strictly from the live
+// receiver Shard's installed state (NEVER from the source table!).
+func (h *qpHarness) projectSnapFromReceiver(walRecs []qpSpecRec) qpSpecSnap {
+	h.t.Helper()
+	if h.receiverSh == nil {
+		return qpEmptySnap()
+	}
+	snapLSN := int(h.receiverSh.CommittedLSN())
+	item, _ := h.projectHotFromTable(h.receiverSh.Table(), h.receiverCold, walRecs, snapLSN, false)
+	return qpSpecSnap{
+		Valid: snapLSN > 0,
+		LSN:   snapLSN,
+		Item:  item,
+	}
+}
+
+func (h *qpHarness) observe(action string) {
+	h.t.Helper()
+	walRecs := h.readWAL()
+	walCkpt := 1
+	persistedCommit := 0
+	if h.w != nil {
+		if c := h.w.Checkpoint(queueConformShardID); c > 1 {
+			walCkpt = int(c)
+		}
+		persistedCommit = int(h.w.PersistedCommittedLSN(queueConformShardID))
+	}
+	commitLSN := 0
+	overlayBytes := int64(0)
+	fenced := true
+	needsCatchup := false
+	if h.sh != nil {
+		commitLSN = int(h.sh.CommittedLSN())
+		fenced = h.sh.IsFenced()
+		needsCatchup = h.sh.NeedsCatchup()
+		if tbl := h.sh.Table(); tbl != nil {
+			overlayBytes = tbl.Stats().OverlayBytes
+		}
+	}
+
+	overlay := qpEmptyOverlay()
+	if overlayBytes > 0 {
+		for i := commitLSN + 1; i <= len(walRecs) && i <= queuePipelineConformMaxLSN; i++ {
+			overlay[i-1] = walRecs[i-1]
+		}
+	}
+
+	dramHot, inTransit := h.projectHotFromTable(h.tbl(), h.cold, walRecs, commitLSN, h.popDetached)
+	coldDisk := h.readColdDisk(walRecs)
+	snap := h.projectSnapFromReceiver(walRecs)
+	installMarker := h.cold != nil && h.cold.HasInstallMarker()
+	if !needsCatchup && h.cold != nil && h.cold.NeedsCatchup() {
+		needsCatchup = true
+	}
+
+	h.observations = append(h.observations, qpObs{
+		Action: action,
+		State: map[string]any{
+			"wal":             walRecs,
+			"walCkpt":         walCkpt,
+			"quorumCommit":    h.quorumCommit,
+			"commitLSN":       commitLSN,
+			"persistedCommit": persistedCommit,
+			"fenced":          fenced,
+			"truncTarget":     -1,
+			"overlay":         overlay,
+			"dramHot":         dramHot,
+			"inTransit":       inTransit,
+			"coldDisk":        coldDisk,
+			"snap":            snap,
+			"installMarker":   installMarker,
+			"needsCatchup":    needsCatchup,
+		},
+	})
+}
+
+func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) {
+	h.t.Helper()
+	// Abrupt power loss: drop unsynced data on both SimFS instances without closing cleanly.
+	h.walFS.Crash(mode)
+	h.coldFS.Crash(mode)
+	h.sh = nil
+	h.cold = nil
+	h.w = nil
+
+	w, err := wal.Open(h.walFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		h.t.Fatalf("reopen wal after crash: %v", err)
+	}
+	h.w = w
+
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:     h.coldFS,
+		Clock:  h.clk,
+		SyncIO: true,
+	})
+	if err != nil {
+		h.t.Fatalf("reopen coldqueue after crash: %v", err)
+	}
+	h.cold = cold
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:      queueConformShardID,
+		VShard:       queueConformVShard,
+		WAL:          w,
+		Cold:         cold,
+		Clock:        h.clk,
+		RecordType:   DefaultQueueRecordType,
+		Term:         queueConformTerm,
+		StartFenced:  true,
+		StageOnly:    true,
+		MaxKHot:      4,
+		MinKHot:      1,
+		MaxParkTTLMS: 5000,
+		PoisonOnFree: true,
+	})
+	if err != nil {
+		h.t.Fatalf("OpenShard after crash: %v", err)
+	}
+	h.sh = sh
+}
+
+// ============================================================================
+// TestQueuePipelineConform: Real everystate conform against QueuePipeline.tla
+// ============================================================================
+
+func TestQueuePipelineConform(t *testing.T) {
+	everystateBin := lookupQueueEverystateBinary(t)
+	ctx := context.Background()
+
+	var scenario1Obs []qpObs
+	var scenario2Obs []qpObs
+	var scenario3Obs []qpObs
+
+	// Scenario 1: Enqueue -> Commit -> Persist -> Spill -> WriteCheckpoint(1) ->
+	// PopColdDetach (via sim.SetPointHook on "queue.pop.after_detach") ->
+	// concurrent StageCancel + AdvanceCommit -> PopColdPublish (no double-decrement!) ->
+	// PersistCommit -> WriteCheckpoint(2) -> RetireColdBlock -> ReclaimWAL ->
+	// SimFS.Crash + OpenShard reopen!
+	t.Run("pop_detach_cancel_publish_retire_checkpoint_reclaim_crash", func(t *testing.T) {
+		h := newQPHarness(t, 1001)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue tracked item (uncommitted in overlay).
+		enqResp, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("pipeline-payload-1"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if enqResp.LSN != 1 {
+			t.Fatalf("expected LSN 1, got %d", enqResp.LSN)
+		}
+		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.OverlayBytes == 0 {
+			t.Fatalf("expected uncommitted item in overlay, got %+v", st)
+		}
+		h.observe("StageEnqueue")
+
+		// AdvanceCommit(1) -> immediately promotes to volatile DRAM via Shard.
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		if st := h.tbl().Stats(); st.BacklogSize != 1 || st.HotItemCount != 1 || st.OverlayBytes != 0 {
+			t.Fatalf("expected committed item in DRAM, got %+v", st)
+		}
+		h.observe("AdvanceCommit")
+
+		// PersistCommit(1) -> wal.ckpt persisted commit barrier reaches 1.
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		// Spill tracked item to real ODirectFIFOWheelStore (0x11 block on SimFS).
+		h.tbl().spillPointerUpTo(h.ptr, 0, h.sh.PersistedCommittedLSN())
+		if err := h.cold.FlushUpTo(ctx, queueConformVShard, 1); err != nil {
+			t.Fatalf("FlushUpTo(1): %v", err)
+		}
+		if st := h.tbl().Stats(); st.HotItemCount != 0 || st.ColdItemCount != 1 || st.BacklogSize != 1 {
+			t.Fatalf("expected item spilled to cold, got %+v", st)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 || disk.LastMutLSN != 1 {
+			t.Fatalf("expected physical cold segment on coldFS, got %+v", disk)
+		}
+		h.observe("SpillToCold")
+
+		// Write 0x13 checkpoint at LSN 1 and hold a snapshot pin across the pop/checkpoint
+		// so we can observe WriteCheckpoint (block still physically retained on disk)
+		// and RetireColdBlock (physical block recycled on unpin) as distinct real disk states!
+		ckpt1, err := h.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckpt1 != 1 {
+			t.Fatalf("FlushAndCheckpoint(1): ckpt=%d err=%v", ckpt1, err)
+		}
+		h.observe("WriteCheckpoint")
+
+		_, pinLSN, _, unpin, err := h.sh.PinSnapshotWithHandle(1)
+		if err != nil || pinLSN != 1 {
+			t.Fatalf("PinSnapshotWithHandle(1): lsn=%d err=%v", pinLSN, err)
+		}
+		unpinned := false
+		defer func() {
+			if !unpinned {
+				unpin()
+			}
+		}()
+
+		// PopColdDetach -> concurrent StageCancel(2) + AdvanceCommit(2) inside
+		// sim.SetPointHook("queue.pop.after_detach") -> PopColdPublish (no double-decrement!).
+		var hooked atomic.Bool
+		var hookErr error
+		sim.SetPointHook(func(point string) {
+			if point != "queue.pop.after_detach" || !hooked.CompareAndSwap(false, true) {
+				return
+			}
+			h.popDetached = true
+			defer func() { h.popDetached = false }()
+
+			// Physical 0x11 block MUST still be intact on coldFS while detached in-transit!
+			if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found {
+				hookErr = errors.New("physical cold segment vanished prematurely during PopColdDetach")
+				return
+			}
+			h.observe("PopColdDetach")
+
+			// Concurrent StageCancel (LSN 2) while item is in-transit!
+			if cerr := h.tbl().CancelItem(ctx, CancelItemReq{
+				Pointer:    h.ptr,
+				ItemIDHash: h.trackedHash,
+				GroupID:    h.trackedGID,
+			}); cerr != nil {
+				hookErr = fmt.Errorf("CancelItem during pop.after_detach: %w", cerr)
+				return
+			}
+			h.observe("StageCancel")
+
+			// Concurrent AdvanceCommit(2): decrements BacklogSize to 0 immediately.
+			h.quorumCommit = 2
+			h.sh.AdvanceCommit(2)
+			if st := h.tbl().Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 {
+				hookErr = fmt.Errorf("expected BacklogSize=0 after cancel commit, got %+v", st)
+				return
+			}
+			h.observe("AdvanceCommit")
+		})
+		refillErr := h.tbl().refillPointerFromCold(ctx, h.ptr, 4, 1)
+		sim.SetPointHook(nil)
+		if refillErr != nil {
+			t.Fatalf("refillPointerFromCold: %v", refillErr)
+		}
+		if hookErr != nil {
+			t.Fatalf("hook error: %v", hookErr)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.pop.after_detach point hook to fire")
+		}
+		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.HotItemCount != 0 || st.ColdItemCount != 0 {
+			t.Fatalf("double-decrement or leaked hot item after PopColdPublish: %+v", st)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found {
+			t.Fatalf("physical cold segment retired before replacement 0x13 checkpoint")
+		}
+		h.observe("PopColdPublish")
+
+		// PersistCommit(2) before 0x13 WriteCheckpoint.
+		if err := h.sh.PersistCommit(2); err != nil {
+			t.Fatalf("PersistCommit(2): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		// WriteCheckpoint (0x13 rotating checkpoint at LSN 2 via Shard.FlushAndCheckpoint).
+		// Because pinID still pins the 0x11 block, the segment stays physically on disk
+		// with segPendingRetire=true until unpin() triggers deferred recycle!
+		ckpt2, err := h.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckpt2 != 2 {
+			t.Fatalf("FlushAndCheckpoint(2): ckpt=%d err=%v", ckpt2, err)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found {
+			t.Fatalf("expected pinned 0x11 block still present until unpin")
+		}
+		h.observe("WriteCheckpoint")
+
+		// RetireColdBlock: release snapshot pin -> coldqueue physically recycles the
+		// deferred 0x11 block to BlockTypeFree now that 0x13 checkpoint at LSN 2 is durable!
+		unpin()
+		unpinned = true
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); disk.Found {
+			t.Fatalf("expected 0x11 block physically recycled on coldFS after unpin, still found %+v", disk)
+		}
+		h.observe("RetireColdBlock")
+
+		// ReclaimWAL via Shard.ReclaimWAL (StartReclaim -> FinishReclaim).
+		if err := h.sh.ReclaimWAL(ctx); err != nil {
+			t.Fatalf("Shard.ReclaimWAL: %v", err)
+		}
+		if gotCkpt := h.w.Checkpoint(queueConformShardID); gotCkpt != 3 {
+			t.Fatalf("expected walCkpt=3, got %d", gotCkpt)
+		}
+		h.observe("FinishReclaim")
+
+		// SimFS.Crash(PowerLossDropAll) + reopen via OpenShard!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.InProgCount != 0 || st.CheckpointLSN != 2 {
+			t.Fatalf("unexpected post-crash table stats: %+v", st)
+		}
+		if cs := h.cold.Stats(); cs.LiveItems != 0 {
+			t.Fatalf("canceled item resurrected after crash: cold=%+v", cs)
+		}
+		h.observe("CrashAndRecover")
+
+		scenario1Obs = h.observations
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 2: Enqueue -> Commit -> Persist -> Claim -> Commit -> StageRequeue ->
+	// AdvanceCommit (with persistedCommit STILL below requeue LSN!) -> verify cold
+	// does NOT spill unpersisted requeue -> PersistCommit -> SpillToCold ->
+	// WriteCheckpoint -> crash & recover!
+	t.Run("requeue_last_mut_lsn_spill_gate", func(t *testing.T) {
+		h := newQPHarness(t, 2001)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> Commit -> Persist(1).
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("requeue-v1"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		// LSN 2: Claim -> Commit (persistedCommit stays 1!).
+		if _, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "exec-requeue",
+		}); err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		h.observe("StageClaim")
+		h.quorumCommit = 2
+		h.sh.AdvanceCommit(2)
+		ipEntry, ok := h.tbl().inProg.Get(h.trackedHash)
+		if !ok {
+			t.Fatalf("expected tracked item in inProg after Claim commit")
+		}
+		h.observe("AdvanceCommit")
+
+		// LSN 3: StageRequeue -> AdvanceCommit(3) while persistedCommit is STILL 1!
+		if err := h.tbl().Requeue(ctx, RequeueReq{
+			ItemIDHash:     h.trackedHash,
+			LeaseToken:     ipEntry.LeaseToken,
+			NewAtMS:        h.clk.NowMS(),
+			ReplacePayload: true,
+			Payload:        []byte("requeue-v2"),
+		}); err != nil {
+			t.Fatalf("Requeue: %v", err)
+		}
+		h.observe("StageRequeue")
+		h.quorumCommit = 3
+		h.sh.AdvanceCommit(3)
+		if st := h.tbl().Stats(); st.BacklogSize != 1 || st.HotItemCount != 1 || st.InProgCount != 0 {
+			t.Fatalf("expected item requeued hot after commit, got %+v", st)
+		}
+		h.observe("AdvanceCommit")
+
+		// Attempt spill while persistedCommit == 1 < lastMutLSN == 3 (even though enqLSN == 1 <= 1!):
+		// cold MUST NOT spill the unpersisted requeue!
+		h.tbl().spillPointerUpTo(h.ptr, 0, h.sh.PersistedCommittedLSN())
+		if err := h.cold.FlushUpTo(ctx, queueConformVShard, h.sh.PersistedCommittedLSN()); err != nil {
+			t.Fatalf("FlushUpTo(1): %v", err)
+		}
+		if st := h.tbl().Stats(); st.ColdItemCount != 0 || st.HotItemCount != 1 {
+			t.Fatalf("unpersisted requeue illegally spilled to cold: %+v", st)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); disk.Found {
+			t.Fatalf("unpersisted requeue materialized on coldFS: %+v", disk)
+		}
+		if h.cold.MaxPersistedLSN() != 0 {
+			t.Fatalf("expected cold MaxPersistedLSN=0, got %d", h.cold.MaxPersistedLSN())
+		}
+
+		// Now PersistCommit(3) -> SpillToCold succeeds with segLastMutLSN=3!
+		if err := h.sh.PersistCommit(3); err != nil {
+			t.Fatalf("PersistCommit(3): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		h.tbl().spillPointerUpTo(h.ptr, 0, h.sh.PersistedCommittedLSN())
+		if err := h.cold.FlushUpTo(ctx, queueConformVShard, 3); err != nil {
+			t.Fatalf("FlushUpTo(3): %v", err)
+		}
+		if st := h.tbl().Stats(); st.ColdItemCount != 1 || st.HotItemCount != 0 || st.BacklogSize != 1 {
+			t.Fatalf("expected requeued item spilled to cold after PersistCommit(3), got %+v", st)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 || disk.LastMutLSN != 3 {
+			t.Fatalf("expected cold segment (enq=1, lastMut=3) on coldFS, got %+v", disk)
+		}
+		h.observe("SpillToCold")
+
+		// WriteCheckpoint(3) via Shard.FlushAndCheckpoint.
+		ckptLSN, err := h.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptLSN != 3 {
+			t.Fatalf("FlushAndCheckpoint(3): lsn=%d err=%v", ckptLSN, err)
+		}
+		h.observe("WriteCheckpoint")
+
+		// SimFS.Crash + OpenShard reopen!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		if st := h.tbl().Stats(); st.BacklogSize != 1 || st.ColdItemCount != 1 || st.CheckpointLSN != 3 {
+			t.Fatalf("unexpected post-crash state for requeued cold item: %+v", st)
+		}
+		h.observe("CrashAndRecover")
+
+		scenario2Obs = h.observations
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+
+		// Post-conformance verification: unfence, claim recovered item, and assert
+		// payload is "requeue-v2" (not reverted to "requeue-v1").
+		h.sh.Unfence()
+		h.sh.SetStageOnly(false)
+		clm, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "exec-post-crash",
+		})
+		if err != nil || len(clm.Items) != 1 || string(clm.Items[0].Payload) != "requeue-v2" {
+			t.Fatalf("expected recovered requeue-v2 payload, got %+v err=%v", clm.Items, err)
+		}
+	})
+
+	// Scenario 3: Enqueue -> Commit -> Claim -> Commit -> Ack -> Commit ->
+	// PersistCommit -> FlushAndCheckpoint -> reject too-new PinSnapshotWithHandle(persisted+1) ->
+	// Shard.PinSnapshotWithHandle -> full real receiver Shard install -> observe
+	// ExportSnapshot directly from receiver's installed state -> Fence ->
+	// reject invalid-anchor TruncateWAL(persisted-1) -> WipeForInstall -> ResetFromSnapshot!
+	t.Run("claim_ack_checkpoint_snapshot_install_real_receiver", func(t *testing.T) {
+		h := newQPHarness(t, 2002)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> Commit.
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("snap-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+
+		// LSN 2: Claim -> Commit.
+		if _, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "exec-snap",
+		}); err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		h.observe("StageClaim")
+		h.quorumCommit = 2
+		h.sh.AdvanceCommit(2)
+		ipEntry, ok := h.tbl().inProg.Get(h.trackedHash)
+		if !ok {
+			t.Fatalf("expected tracked item in inProg after Claim commit")
+		}
+		h.observe("AdvanceCommit")
+
+		// LSN 3: Ack -> Commit.
+		if err := h.tbl().AckLease(ctx, AckLeaseReq{
+			ItemIDHash: h.trackedHash,
+			LeaseToken: ipEntry.LeaseToken,
+			ClientID:   "exec-snap",
+		}); err != nil {
+			t.Fatalf("AckLease: %v", err)
+		}
+		h.observe("StageAck")
+		h.quorumCommit = 3
+		h.sh.AdvanceCommit(3)
+		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.InProgCount != 0 {
+			t.Fatalf("expected empty table after Ack commit, got %+v", st)
+		}
+		h.observe("AdvanceCommit")
+
+		// PersistCommit(3) -> WriteCheckpoint(3) via Shard.
+		if err := h.sh.PersistCommit(3); err != nil {
+			t.Fatalf("PersistCommit(3): %v", err)
+		}
+		h.observe("PersistCommit")
+		ckptLSN, err := h.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptLSN != 3 {
+			t.Fatalf("FlushAndCheckpoint(3): lsn=%d err=%v", ckptLSN, err)
+		}
+		h.observe("WriteCheckpoint")
+
+		// Verify Shard rejects too-new PinSnapshotWithHandle(persisted+1) with ErrSnapshotTooNew!
+		persisted := h.sh.PersistedCommittedLSN()
+		if _, _, _, _, err := h.sh.PinSnapshotWithHandle(persisted + 1); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
+			t.Fatalf("expected ErrSnapshotTooNew for minSnapLSN=%d, got %v", persisted+1, err)
+		}
+
+		// Pin snapshot via Shard.PinSnapshotWithHandle(3) and install into a REAL receiver Shard!
+		pinID, actualSnapLSN, files, unpin, err := h.sh.PinSnapshotWithHandle(3)
+		if err != nil {
+			t.Fatalf("Shard.PinSnapshotWithHandle(3): %v", err)
+		}
+		if actualSnapLSN != 3 || len(files) == 0 {
+			unpin()
+			t.Fatalf("unexpected snapshot pin: actualSnapLSN=%d files=%d", actualSnapLSN, len(files))
+		}
+		if h.cold.Stats().PinnedBlocks == 0 {
+			unpin()
+			t.Fatalf("expected PinnedBlocks > 0 while snapshot is pinned")
+		}
+
+		recvWALFS := sim.NewSimFS(sim.NewRand(2098))
+		recvColdFS := sim.NewSimFS(sim.NewRand(2099))
+		recvColdFS.SetRequireAlignedIO(coldqueue.PageSize)
+		recvWAL, err := wal.Open(recvWALFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			unpin()
+			t.Fatalf("open receiver wal: %v", err)
+		}
+		recvCold, err := coldqueue.Open(coldqueue.Options{
+			FS:     recvColdFS,
+			Clock:  h.clk,
+			SyncIO: true,
+		})
+		if err != nil {
+			unpin()
+			_ = recvWAL.Close()
+			t.Fatalf("open receiver cold: %v", err)
+		}
+		recvSh, err := OpenShard(ctx, ShardOptions{
+			ShardID:    queueConformShardID,
+			VShard:     queueConformVShard,
+			WAL:        recvWAL,
+			Cold:       recvCold,
+			Clock:      h.clk,
+			RecordType: DefaultQueueRecordType,
+			Term:       queueConformTerm,
+			StageOnly:  true,
+		})
+		if err != nil {
+			unpin()
+			_ = recvCold.Close()
+			_ = recvWAL.Close()
+			t.Fatalf("open receiver shard: %v", err)
+		}
+		h.receiverWAL = recvWAL
+		h.receiverCold = recvCold
+		h.receiverSh = recvSh
+
+		// Real receiver lifecycle: WipeForInstall -> chunk copy -> FinalizeSnapshotFile ->
+		// ResetFromSnapshot -> RestoreFromCheckpoint (performed inside Shard.ResetFromSnapshot)!
+		if err := recvSh.WipeForInstall(); err != nil {
+			unpin()
+			t.Fatalf("receiver WipeForInstall: %v", err)
+		}
+		if !recvSh.NeedsCatchup() || !recvCold.HasInstallMarker() || !recvCold.NeedsCatchup() {
+			unpin()
+			t.Fatalf("expected receiver install marker and needsCatchup during install")
+		}
+		chunkBuf := make([]byte, 64<<10)
+		for _, sf := range files {
+			var off int64
+			for off < sf.Size {
+				n, rerr := h.sh.ReadSnapshotChunkForPin(pinID, sf.Name, off, chunkBuf)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					unpin()
+					t.Fatalf("ReadSnapshotChunkForPin(%s, %d): %v", sf.Name, off, rerr)
+				}
+				if n > 0 {
+					if werr := recvSh.WriteSnapshotChunk(sf.Name, off, chunkBuf[:n]); werr != nil {
+						unpin()
+						t.Fatalf("WriteSnapshotChunk(%s, %d): %v", sf.Name, off, werr)
+					}
+					off += int64(n)
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+			}
+			if off != sf.Size {
+				unpin()
+				t.Fatalf("short snapshot copy for %s: got %d want %d", sf.Name, off, sf.Size)
+			}
+			if ferr := recvSh.FinalizeSnapshotFile(sf.Name); ferr != nil {
+				unpin()
+				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, ferr)
+			}
+		}
+		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
+			unpin()
+			t.Fatalf("receiver ResetFromSnapshot: %v", err)
+		}
+		if recvSh.NeedsCatchup() || recvCold.HasInstallMarker() || recvCold.NeedsCatchup() {
+			unpin()
+			t.Fatalf("receiver install marker/needsCatchup should clear after ResetFromSnapshot")
+		}
+		if rCkpt, ok := recvCold.LatestCheckpoint(queueConformVShard); !ok || rCkpt.CheckpointLSN != 3 {
+			unpin()
+			t.Fatalf("receiver checkpoint mismatch: ok=%v ckpt=%+v", ok, rCkpt)
+		} else if err := recvSh.Table().RestoreFromCheckpoint(rCkpt); err != nil {
+			unpin()
+			t.Fatalf("receiver RestoreFromCheckpoint: %v", err)
+		}
+		if rst := recvSh.Table().Stats(); rst.BacklogSize != 0 || rst.InProgCount != 0 || rst.CheckpointLSN != 3 {
+			unpin()
+			t.Fatalf("unexpected receiver restored state: %+v", rst)
+		}
+		unpin()
+		if h.cold.Stats().PinnedBlocks != 0 {
+			t.Fatalf("expected PinnedBlocks=0 after unpin, got %d", h.cold.Stats().PinnedBlocks)
+		}
+
+		// Observe ExportSnapshot directly from receiverSh's installed state!
+		h.observe("ExportSnapshot")
+
+		// Fence primary shard and verify invalid-anchor TruncateWAL(persisted-1) is
+		// rejected with wal.ErrTruncateBelowCommitted!
+		h.sh.Fence()
+		h.observe("FenceStore")
+		if err := h.sh.TruncateWAL(persisted - 1); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("expected ErrTruncateBelowCommitted for target=%d, got %v", persisted-1, err)
+		}
+		if err := h.sh.RebuildFromWAL(persisted - 1); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("expected ErrTruncateBelowCommitted from RebuildFromWAL(%d), got %v", persisted-1, err)
+		}
+
+		// Exercise BeginInstall (Shard.WipeForInstall) -> CompleteCatchupRestore
+		// (Shard.ResetFromSnapshot + Unfence) on the primary shard!
+		if err := h.sh.WipeForInstall(); err != nil {
+			t.Fatalf("primary Shard.WipeForInstall: %v", err)
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "BeginInstall",
+			State: map[string]any{
+				"fenced":        h.sh.IsFenced(),
+				"installMarker": h.cold.HasInstallMarker(),
+				"needsCatchup":  h.sh.NeedsCatchup(),
+			},
+		})
+
+		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
+			t.Fatalf("primary Shard.ResetFromSnapshot: %v", err)
+		}
+		h.sh.Unfence()
+		h.closeReceiver()
+		h.quorumCommit = 0
+		h.observe("CompleteCatchupRestore")
+
+		scenario3Obs = h.observations
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 4: Enqueue -> Commit -> Persist -> stage uncommitted claim ->
+	// FenceStore -> TruncateWAL + RebuildFromWAL (TruncateOverlay) ->
+	// verify uncommitted claim dropped & item remains queued and claimable!
+	t.Run("fence_truncate_uncommitted_overlay", func(t *testing.T) {
+		h := newQPHarness(t, 3003)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> Commit -> PersistCommit.
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("truncate-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		// LSN 2: Stage uncommitted Claim (do NOT advance commit!).
+		claimResp, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "exec-uncommitted",
+		})
+		if err != nil {
+			t.Fatalf("ClaimBatch uncommitted: %v", err)
+		}
+		if len(claimResp.Items) != 0 {
+			t.Fatalf("uncommitted claim should not return active lease items, got %d", len(claimResp.Items))
+		}
+		if st := h.tbl().Stats(); st.OverlayBytes == 0 || st.BacklogSize != 1 || st.InProgCount != 0 {
+			t.Fatalf("expected uncommitted claim in overlay only, got %+v", st)
+		}
+		h.observe("StageClaim")
+
+		// Fence store via Shard.Fence.
+		h.sh.Fence()
+		h.observe("FenceStore")
+
+		// Verify Shard rejects truncate/rebuild below persistedCommit=1!
+		if err := h.sh.TruncateWAL(0); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("expected ErrTruncateBelowCommitted for TruncateWAL(0), got %v", err)
+		}
+		if err := h.sh.RebuildFromWAL(0); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("expected ErrTruncateBelowCommitted for RebuildFromWAL(0), got %v", err)
+		}
+
+		// TruncateWAL(1) + RebuildFromWAL(1) drops uncommitted claim in O(1).
+		if err := h.sh.TruncateWAL(1); err != nil {
+			t.Fatalf("Shard.TruncateWAL(1): %v", err)
+		}
+		if err := h.sh.RebuildFromWAL(1); err != nil {
+			t.Fatalf("Shard.RebuildFromWAL(1): %v", err)
+		}
+		if st := h.tbl().Stats(); st.OverlayBytes != 0 || st.BacklogSize != 1 || st.InProgCount != 0 || st.HotItemCount != 1 {
+			t.Fatalf("expected uncommitted claim dropped cleanly and item still queued, got %+v", st)
+		}
+		h.observe("TruncateOverlay")
+
+		// Unfence and prove item is cleanly claimable after rollback!
+		h.sh.Unfence()
+		h.observe("UnfenceStore")
+
+		if _, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "exec-after-trunc",
+		}); err != nil {
+			t.Fatalf("ClaimBatch after truncate: %v", err)
+		}
+		h.observe("StageClaim")
+
+		h.quorumCommit = 2
+		h.sh.AdvanceCommit(2)
+		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.InProgCount != 1 {
+			t.Fatalf("expected item claimed after truncate rollback, got %+v", st)
+		}
+		h.observe("AdvanceCommit")
+
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 5: Persist item to cold -> simulate WAL external loss ->
+	// OpenShard writes install marker FIRST then quarantines cold ->
+	// double SimFS.Crash -> verify HasInstallMarker() && NeedsCatchup() survives ->
+	// snapshot install (ResetFromSnapshot) & recover!
+	t.Run("wal_loss_quarantine_double_crash_catchup", func(t *testing.T) {
+		h := newQPHarness(t, 4004)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// Persist item to cold at LSN 1.
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("quarantine-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		h.tbl().spillPointerUpTo(h.ptr, 0, h.sh.PersistedCommittedLSN())
+		if err := h.cold.FlushUpTo(ctx, queueConformVShard, 1); err != nil {
+			t.Fatalf("FlushUpTo(1): %v", err)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected cold block on coldFS before WAL loss, got %+v", disk)
+		}
+		h.observe("SpillToCold")
+
+		// Simulate external WAL loss (coldDisk.maxLSN=1 > wal DurableLSN=0).
+		_ = h.sh.Close()
+		h.sh = nil
+		_ = h.w.Close()
+		h.walFS = sim.NewSimFS(sim.NewRand(4199))
+		w, err := wal.Open(h.walFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("open fresh wal after loss: %v", err)
+		}
+		h.w = w
+		h.quorumCommit = 0
+
+		if h.cold.MaxPersistedLSN() <= h.w.ShardDurableLSN(queueConformShardID) {
+			t.Fatalf("expected cold maxLSN (%d) > wal durable (%d)", h.cold.MaxPersistedLSN(), h.w.ShardDurableLSN(queueConformShardID))
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "WALExternalLoss",
+			State: map[string]any{
+				"wal":             make([]qpSpecRec, 0),
+				"walCkpt":         1,
+				"quorumCommit":    0,
+				"commitLSN":       0,
+				"persistedCommit": 0,
+				"fenced":          true,
+				"dramHot":         qpEmptyHot(),
+				"inTransit":       false,
+				"coldDisk":        h.readColdDisk(nil),
+				"installMarker":   false,
+				"needsCatchup":    false,
+				"quarPhase":       "pending",
+			},
+		})
+
+		// OpenShard detects coldHighLSN > walSt.DurableLSN, writes the durable install
+		// marker FIRST (QuarantineStep1), then wipes cold blocks & enters catchup (QuarantineStep2)!
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:      queueConformShardID,
+			VShard:       queueConformVShard,
+			WAL:          h.w,
+			Cold:         h.cold,
+			Clock:        h.clk,
+			RecordType:   DefaultQueueRecordType,
+			Term:         queueConformTerm,
+			StartFenced:  true,
+			StageOnly:    true,
+			MaxKHot:      4,
+			MinKHot:      1,
+			MaxParkTTLMS: 5000,
+		})
+		if err != nil {
+			t.Fatalf("OpenShard quarantine: %v", err)
+		}
+		h.sh = sh
+		if !h.sh.NeedsCatchup() || !h.sh.IsFenced() || !h.cold.HasInstallMarker() || !h.cold.NeedsCatchup() {
+			t.Fatalf("expected quarantined shard with install marker + needsCatchup, got fenced=%v needsCatchup=%v marker=%v coldCatchup=%v",
+				h.sh.IsFenced(), h.sh.NeedsCatchup(), h.cold.HasInstallMarker(), h.cold.NeedsCatchup())
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); disk.Found {
+			t.Fatalf("expected cold segments wiped during quarantine, still found %+v", disk)
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "QuarantineStep2",
+			State: map[string]any{
+				"wal":             h.readWAL(),
+				"walCkpt":         1,
+				"quorumCommit":    0,
+				"commitLSN":       0,
+				"persistedCommit": 0,
+				"fenced":          h.sh.IsFenced(),
+				"dramHot":         qpEmptyHot(),
+				"inTransit":       false,
+				"coldDisk":        h.readColdDisk(nil),
+				"installMarker":   h.cold.HasInstallMarker(),
+				"needsCatchup":    h.sh.NeedsCatchup(),
+				"quarPhase":       "none",
+			},
+		})
+
+		// First SimFS.Crash + OpenShard -> install marker & NeedsCatchup MUST survive!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		if !h.sh.NeedsCatchup() || !h.sh.IsFenced() || !h.cold.HasInstallMarker() || !h.cold.NeedsCatchup() {
+			t.Fatalf("install marker / needsCatchup lost after crash #1")
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "CrashAndRecover",
+			State: map[string]any{
+				"wal":             h.readWAL(),
+				"walCkpt":         1,
+				"quorumCommit":    0,
+				"commitLSN":       0,
+				"persistedCommit": 0,
+				"fenced":          h.sh.IsFenced(),
+				"dramHot":         qpEmptyHot(),
+				"inTransit":       false,
+				"coldDisk":        h.readColdDisk(nil),
+				"installMarker":   h.cold.HasInstallMarker(),
+				"needsCatchup":    h.sh.NeedsCatchup(),
+				"quarPhase":       "none",
+			},
+		})
+
+		// Second SimFS.Crash + OpenShard -> marker & NeedsCatchup MUST survive double crash!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		if !h.sh.NeedsCatchup() || !h.sh.IsFenced() || !h.cold.HasInstallMarker() || !h.cold.NeedsCatchup() {
+			t.Fatalf("install marker / needsCatchup lost after double crash #2")
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "CrashAndRecover",
+			State: map[string]any{
+				"wal":             h.readWAL(),
+				"walCkpt":         1,
+				"quorumCommit":    0,
+				"commitLSN":       0,
+				"persistedCommit": 0,
+				"fenced":          h.sh.IsFenced(),
+				"dramHot":         qpEmptyHot(),
+				"inTransit":       false,
+				"coldDisk":        h.readColdDisk(nil),
+				"installMarker":   h.cold.HasInstallMarker(),
+				"needsCatchup":    h.sh.NeedsCatchup(),
+				"quarPhase":       "none",
+			},
+		})
+
+		// Snapshot install (WipeForInstall -> ResetFromSnapshot) + Unfence -> catchup complete!
+		if err := h.sh.WipeForInstall(); err != nil {
+			t.Fatalf("Shard.WipeForInstall: %v", err)
+		}
+		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
+			t.Fatalf("Shard.ResetFromSnapshot: %v", err)
+		}
+		h.sh.Unfence()
+		if h.sh.NeedsCatchup() || h.sh.IsFenced() || h.cold.HasInstallMarker() || h.cold.NeedsCatchup() {
+			t.Fatalf("expected marker/needsCatchup/fence cleared after ResetFromSnapshot + Unfence")
+		}
+		h.observe("CompleteCatchupRestore")
+
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Negative Controls: mutate valid traces in 7 distinct ways and assert
+	// everystate conform REJECTS every mutated trace (exit 12 or 20)!
+	t.Run("negative_controls", func(t *testing.T) {
+		if len(scenario1Obs) < 10 || len(scenario2Obs) < 8 || len(scenario3Obs) < 8 {
+			t.Fatalf("prerequisite scenario traces incomplete: s1=%d s2=%d s3=%d",
+				len(scenario1Obs), len(scenario2Obs), len(scenario3Obs))
+		}
+
+		cloneQPObs := func(src []qpObs) []qpObs {
+			raw, err := json.Marshal(src)
+			if err != nil {
+				t.Fatalf("marshal clone: %v", err)
+			}
+			var out []qpObs
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatalf("unmarshal clone: %v", err)
+			}
+			return out
+		}
+
+		findActionIdx := func(obs []qpObs, action string, occurrence int) int {
+			seen := 0
+			for i, o := range obs {
+				if o.Action == action {
+					seen++
+					if seen == occurrence {
+						return i
+					}
+				}
+			}
+			t.Fatalf("action %q (occurrence %d) not found in trace", action, occurrence)
+			return -1
+		}
+
+		assertRejected := func(t *testing.T, name string, mutated []qpObs) {
+			t.Helper()
+			tracePath := writeQueueTrace(t, name, mutated)
+			out, err := runQueueConform(t, everystateBin, "QueuePipeline.tla", "QueuePipeline_Conformance.cfg", tracePath, queuePipelineConformHiddenSteps)
+			if err == nil {
+				t.Fatalf("expected everystate conform to REJECT mutated trace %s, but it succeeded:\n%s", name, out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("expected *exec.ExitError for %s, got %v", name, err)
+			}
+			code := exitErr.ExitCode()
+			if code != 12 && code != 20 {
+				t.Fatalf("expected exit 12 or 20 for %s, got %d:\n%s", name, code, out)
+			}
+			t.Logf("negative control %s rejected as expected (exit %d): %s", name, code, strings.TrimSpace(out))
+		}
+
+		t.Run("claim_uncommitted_item", func(t *testing.T) {
+			// Init -> StageEnqueue(1) (commitLSN=0) -> illegal StageClaim(2) before commit!
+			mut := cloneQPObs(scenario1Obs[:2])
+			badOverlay := qpEmptyOverlay()
+			badOverlay[0] = qpSpecRec{Op: "Enqueue", Gen: 0}
+			badOverlay[1] = qpSpecRec{Op: "Claim", Gen: 1}
+			mut = append(mut, qpObs{
+				Action: "StageClaim",
+				State: map[string]any{
+					"wal": []qpSpecRec{
+						{Op: "Enqueue", Gen: 0},
+						{Op: "Claim", Gen: 1},
+					},
+					"walCkpt":         1,
+					"quorumCommit":    0,
+					"commitLSN":       0,
+					"persistedCommit": 0,
+					"fenced":          false,
+					"overlay":         badOverlay,
+				},
+			})
+			assertRejected(t, "qp_mut_claim_uncommitted", mut)
+		})
+
+		t.Run("cold_spill_above_persisted_commit", func(t *testing.T) {
+			// Init -> StageEnqueue(1) -> AdvanceCommit(1) (persistedCommit=0) -> illegal SpillToCold!
+			mut := cloneQPObs(scenario1Obs[:3])
+			badCold := qpEmptyCold()
+			badCold.SegHasItem = true
+			badCold.SegEnqLSN = 1
+			badCold.SegLastMutLSN = 1
+			badCold.MaxLSN = 1
+			mut = append(mut, qpObs{
+				Action: "SpillToCold",
+				State: map[string]any{
+					"persistedCommit": 0,
+					"coldDisk":        badCold,
+				},
+			})
+			assertRejected(t, "qp_mut_cold_spill_above_persisted_commit", mut)
+		})
+
+		t.Run("spill_unpersisted_requeue", func(t *testing.T) {
+			// From scenario 2 right after Requeue AdvanceCommit(3): enqLSN=1 <= persistedCommit=1,
+			// but lastMutLSN=3 > persistedCommit=1 -> illegal SpillToCold!
+			requeueCommitIdx := findActionIdx(scenario2Obs, "AdvanceCommit", 3)
+			mut := cloneQPObs(scenario2Obs[:requeueCommitIdx+1])
+			badCold := qpEmptyCold()
+			badCold.SegHasItem = true
+			badCold.SegEnqLSN = 1
+			badCold.SegLastMutLSN = 3
+			badCold.MaxLSN = 3
+			mut = append(mut, qpObs{
+				Action: "SpillToCold",
+				State: map[string]any{
+					"persistedCommit": 1,
+					"coldDisk":        badCold,
+				},
+			})
+			assertRejected(t, "qp_mut_spill_unpersisted_requeue", mut)
+		})
+
+		t.Run("retire_cold_before_replacement", func(t *testing.T) {
+			// From scenario 1 at PopColdDetach (where 0x13 checkpoint at LSN 1 still says queued):
+			// wipe coldDisk.segHasItem BEFORE any replacement 0x13 checkpoint commits!
+			detachIdx := findActionIdx(scenario1Obs, "PopColdDetach", 1)
+			mut := cloneQPObs(scenario1Obs[:detachIdx+1])
+			coldMap := mut[detachIdx].State["coldDisk"].(map[string]any)
+			coldMap["segHasItem"] = false
+			coldMap["segEnqLSN"] = 0
+			coldMap["segLastMutLSN"] = 0
+			coldMap["segPendingRetire"] = false
+			assertRejected(t, "qp_mut_retire_cold_before_replacement", mut)
+		})
+
+		t.Run("double_decrement_on_cold_cancel", func(t *testing.T) {
+			// Mutate PopColdPublish in scenario 1 to have backlogCount = -1!
+			pubIdx := findActionIdx(scenario1Obs, "PopColdPublish", 1)
+			mut := cloneQPObs(scenario1Obs[:pubIdx+1])
+			hotMap := mut[pubIdx].State["dramHot"].(map[string]any)
+			hotMap["backlogCount"] = -1
+			assertRejected(t, "qp_mut_double_decrement_cold_cancel", mut)
+		})
+
+		t.Run("snapshot_above_persisted_commit", func(t *testing.T) {
+			// From scenario 3 right after Ack AdvanceCommit(3) while persistedCommit=0:
+			// illegally export snapshot at LSN 3 above persistedCommit=0!
+			ackCommitIdx := findActionIdx(scenario3Obs, "AdvanceCommit", 3)
+			mut := cloneQPObs(scenario3Obs[:ackCommitIdx+1])
+			mut = append(mut, qpObs{
+				Action: "ExportSnapshot",
+				State: map[string]any{
+					"persistedCommit": 0,
+					"snap": map[string]any{
+						"valid": true,
+						"lsn":   3,
+						"item":  mut[ackCommitIdx].State["dramHot"],
+					},
+				},
+			})
+			assertRejected(t, "qp_mut_snapshot_above_persisted_commit", mut)
+		})
+
+		t.Run("wal_reclaim_past_unflushed_checkpoint", func(t *testing.T) {
+			// At PersistCommit(1) in scenario 1 (ckptLSN=0), mutate walCkpt to 2 (> ckptLSN+1).
+			persistIdx := findActionIdx(scenario1Obs, "PersistCommit", 1)
+			mut := cloneQPObs(scenario1Obs[:persistIdx+1])
+			mut[persistIdx].Action = ""
+			mut[persistIdx].State["walCkpt"] = 2
+			assertRejected(t, "qp_mut_wal_reclaim_past_checkpoint", mut)
+		})
+	})
+}
+
+// ============================================================================
+// TestQueueSpecModelChecks: Full BFS model checks + Bug*.cfg spot checks
+// ============================================================================
+
+func TestQueueSpecModelChecks(t *testing.T) {
+	everystateBin := lookupQueueEverystateBinary(t)
+	specDir := queueSpecDir(t)
+
+	runModelCheck := func(t *testing.T, tlaFile, cfgFile string, wantExit int) {
+		t.Helper()
+		cmd := exec.Command(
+			everystateBin,
+			"-workers", "auto",
+			"-deadlock",
+			"-config", filepath.Join(specDir, cfgFile),
+			filepath.Join(specDir, tlaFile),
+		)
+		out, err := cmd.CombinedOutput()
+		gotExit := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("everystate %s (%s) exec error: %v\n%s", tlaFile, cfgFile, err, string(out))
+			}
+			gotExit = exitErr.ExitCode()
+		}
+		if gotExit != wantExit {
+			t.Fatalf("everystate %s (%s): exit=%d want=%d\n%s", tlaFile, cfgFile, gotExit, wantExit, string(out))
+		}
+		t.Logf("%s (%s): exit=%d OK", tlaFile, cfgFile, gotExit)
+	}
+
+	t.Run("QueuePipeline_clean", func(t *testing.T) {
+		runModelCheck(t, "QueuePipeline.tla", "QueuePipeline.cfg", 0)
+	})
+
+	t.Run("QueueSemantics_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics.cfg", 0)
+	})
+
+	t.Run("CommitLeaseAtomicity_clean", func(t *testing.T) {
+		runModelCheck(t, "CommitLeaseAtomicity.tla", "CommitLeaseAtomicity.cfg", 0)
+	})
+
+	bugSpotChecks := []struct {
+		tla string
+		cfg string
+	}{
+		{"QueuePipeline.tla", "QueuePipeline_BugClaimUncommitted.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugColdSpillAbovePersistedCommit.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugDoubleDecrementOnColdCancel.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugRetireColdBeforeReplacement.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugSpillUnpersistedRequeue.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugProvisionalBurnsAttempt.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugScavengeIgnoresRenewal.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugClaimIgnoresConcurrentPark.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugUnparkWipesFreshPark.cfg"},
+		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
+		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
+	}
+	for _, bc := range bugSpotChecks {
+		bc := bc
+		t.Run(strings.TrimSuffix(bc.cfg, ".cfg"), func(t *testing.T) {
+			runModelCheck(t, bc.tla, bc.cfg, 12)
+		})
+	}
+}

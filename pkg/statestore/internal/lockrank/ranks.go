@@ -38,4 +38,30 @@ type (
 	KVWaiter [13]struct{}
 	// KVTail is KVShard.tailMu.
 	KVTail [14]struct{}
+
+	// Queue ranks (independent queue shard path; ordered strictly below KV ranks
+	// so TestRanksAreInOrder keeps a single monotonic sequence).
+	// QueueReclaim serializes queue WAL reclamation and cold checkpoint flushes.
+	QueueReclaim [15]struct{}
+	// QueueApply serializes committed record drains into hot DRAM / cold storage.
+	QueueApply [16]struct{}
+	// QueueCommit serializes overlay commit and truncation drains.
+	QueueCommit [17]struct{}
+	// QueueStripe is one of the 256 per-pointer stripe locks in queue.Table.
+	// A goroutine never holds two QueueStripe locks simultaneously.
+	QueueStripe [18]struct{}
+	// QueueInProg protects active lease maps and the 100ms in-progress wheel.
+	QueueInProg [19]struct{}
+	// QueueTracker protects GroupJobTracker and off-heap tombstone/cancel tables.
+	QueueTracker [20]struct{}
+	// QueueWheel protects the DRAM L0 timing wheel and parked-bucket wakeups.
+	QueueWheel [21]struct{}
+	// QueueOrder is queue.Table.qmu, held across Log.Stage and overlay enqueue.
+	QueueOrder [22]struct{}
+	// QueueStage is the queue WAL staging lock.
+	QueueStage [23]struct{}
+	// QueueCold protects ODirectFIFOWheelStore block/chain/wheel metadata.
+	QueueCold [24]struct{}
+	// QueueColdIO protects ODirectFIFOWheelStore file handle LRU cache.
+	QueueColdIO [25]struct{}
 )

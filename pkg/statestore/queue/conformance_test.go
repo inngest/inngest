@@ -1,0 +1,1615 @@
+package queue
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+// ============================================================================
+// Reference Ground-Truth Differential Oracle + FDB-Style Quiescence Checker
+// ============================================================================
+
+type oracleItem struct {
+	Pointer          PointerKey
+	ItemID           []byte
+	ItemIDHash       uint64
+	GroupID          [16]byte
+	AtMS             int64
+	EnqueueLSN       uint64
+	Flags            uint16
+	Payload          []byte
+	Attempt          uint32
+	InProg           bool
+	LeaseToken       uint64
+	LeaseExpiresAtMS int64
+	Provisional      bool
+}
+
+type oracleModel struct {
+	items           map[uint64]*oracleItem
+	canceledGroups  map[[16]byte]uint64
+	canceledItems   map[uint64]uint64
+	parked          map[PointerKey]int64
+	sequential      map[PointerKey]bool
+	bulkRules       []BulkCancelRule
+	maxAtMS         int64
+	maxParkTTLMS    int64
+}
+
+func newOracleModel(maxParkTTLMS int64) *oracleModel {
+	return &oracleModel{
+		items:          make(map[uint64]*oracleItem),
+		canceledGroups: make(map[[16]byte]uint64),
+		canceledItems:  make(map[uint64]uint64),
+		parked:         make(map[PointerKey]int64),
+		sequential:     make(map[PointerKey]bool),
+		maxParkTTLMS:   maxParkTTLMS,
+	}
+}
+
+func (o *oracleModel) backlogCount() int64 {
+	var n int64
+	for _, it := range o.items {
+		if !it.InProg {
+			n++
+		}
+	}
+	return n
+}
+
+func (o *oracleModel) inProgCount() int64 {
+	var n int64
+	for _, it := range o.items {
+		if it.InProg {
+			n++
+		}
+	}
+	return n
+}
+
+func (o *oracleModel) inProgForPointer(ptr PointerKey) int {
+	n := 0
+	for _, it := range o.items {
+		if it.InProg && it.Pointer == ptr {
+			n++
+		}
+	}
+	return n
+}
+
+func (o *oracleModel) verifyParity(t *testing.T, step int, tbl *Table) {
+	t.Helper()
+	st := tbl.Stats()
+	if st.BacklogSize != o.backlogCount() {
+		t.Fatalf("step %d: BacklogSize mismatch: table=%d oracle=%d (hot=%d l0=%d cold=%d)",
+			step, st.BacklogSize, o.backlogCount(), st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+	}
+	if st.InProgCount != o.inProgCount() {
+		t.Fatalf("step %d: InProgCount mismatch: table=%d oracle=%d", step, st.InProgCount, o.inProgCount())
+	}
+	// Check sequential pointer invariant: never > 1 in-progress per sequential pointer!
+	for ptr, seq := range o.sequential {
+		if seq && o.inProgForPointer(ptr) > 1 {
+			t.Fatalf("step %d: sequential pointer %+v has %d in-progress items", step, ptr, o.inProgForPointer(ptr))
+		}
+	}
+	// Check ItemsByGroup parity for every live group.
+	groups := make(map[[16]byte]int)
+	for _, it := range o.items {
+		groups[it.GroupID]++
+	}
+	for gid, wantCount := range groups {
+		resp, err := tbl.ItemsByGroup(context.Background(), gid)
+		if err != nil {
+			t.Fatalf("step %d: ItemsByGroup: %v", step, err)
+		}
+		if len(resp.Items) != wantCount {
+			t.Fatalf("step %d: ItemsByGroup(%x) len=%d want %d", step, gid[:8], len(resp.Items), wantCount)
+		}
+	}
+}
+
+func TestConformanceDifferentialOracleAndQuiescence(t *testing.T) {
+	seeds := []int64{1, 42, 1337, 2026}
+	for _, seed := range seeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			runDifferentialOracleSeed(t, seed, 350)
+		})
+	}
+}
+
+func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(seed))
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	log := NewLocalLog()
+	cold := newFakeColdQueueStore()
+	obs := &recordingObserver{}
+
+	const maxParkTTLMS int64 = 5000
+	newOpts := func(l *LocalLog, c *fakeColdQueueStore) TableOptions {
+		return TableOptions{
+			VShard:          1,
+			Log:             l,
+			Clock:           clk,
+			Cold:            c,
+			Observer:        obs,
+			MaxKHot:         6, // low K_hot so cold spilling/refilling triggers heavily!
+			MinKHot:         2,
+			L0SlotMaxBytes:  1024,
+			MaxParkTTLMS:    maxParkTTLMS,
+			PoisonOnFree:    true,
+		}
+	}
+
+	tbl, err := NewTable(newOpts(log, cold))
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	log.BindTable(tbl)
+	defer func() {
+		_ = tbl.Close()
+		_ = cold.Close()
+	}()
+
+	oracle := newOracleModel(maxParkTTLMS)
+
+	// 6 pointers across 3 groups: pointers 0 and 3 are opt-in Sequential FIFO;
+	// pointers 1, 2, 4, 5 are default parallel FIFO.
+	ptrs := []PointerKey{
+		makePtr(1, 0, 10),
+		makePtr(1, 1, 11),
+		makePtr(2, 0, 20),
+		makePtr(2, 1, 21),
+		makePtr(3, 0, 30),
+		makePtr(3, 1, 31),
+	}
+	seqPtr := map[PointerKey]bool{
+		ptrs[0]: true,
+		ptrs[3]: true,
+	}
+
+	itemSeq := 0
+	groupSeq := uint64(0)
+	var liveGroups [][16]byte
+	nextGroup := func() [16]byte {
+		if len(liveGroups) > 0 && rng.Intn(3) != 0 {
+			return liveGroups[rng.Intn(len(liveGroups))]
+		}
+		groupSeq++
+		g := makeGroupIDWithTS(clk.NowMS(), groupSeq)
+		liveGroups = append(liveGroups, g)
+		return g
+	}
+
+	pickLeased := func() *oracleItem {
+		var list []*oracleItem
+		for _, it := range oracle.items {
+			if it.InProg {
+				list = append(list, it)
+			}
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		return list[rng.Intn(len(list))]
+	}
+
+	var lastCheckpoint coldqueue.CheckpointData
+	hasCheckpoint := false
+
+	for step := 0; step < steps; step++ {
+		// Advance virtual clock stochastically.
+		clk.Advance(time.Duration(rng.Intn(1500)) * time.Millisecond)
+		now := clk.NowMS()
+
+		op := rng.Intn(100)
+		switch {
+		case op < 26: // Enqueue (immediate, L0 mid-future, or far-future)
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			gid := nextGroup()
+			itemSeq++
+			id := []byte(fmt.Sprintf("s%d-item-%d", seed, itemSeq))
+			payload := []byte(fmt.Sprintf("payload-%d", itemSeq))
+			var atMS int64
+			switch rng.Intn(3) {
+			case 0:
+				atMS = now + int64(rng.Intn(500))
+			case 1:
+				atMS = now + 7_000 + int64(rng.Intn(10_000)) // L0
+			case 2:
+				atMS = now + 70_000 + int64(rng.Intn(30_000)) // far-future
+			}
+			isSeq := seqPtr[ptr]
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer:    ptr,
+				ItemID:     id,
+				GroupID:    gid,
+				AtMS:       atMS,
+				Sequential: isSeq,
+				Payload:    payload,
+			})
+			_, grpCanceled := oracle.canceledGroups[gid]
+			if grpCanceled {
+				if err != ErrCanceled {
+					t.Fatalf("step %d: expected ErrCanceled for canceled group, got %v", step, err)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: Enqueue: %v", step, err)
+			}
+			if isSeq {
+				oracle.sequential[ptr] = true
+			}
+			if atMS > oracle.maxAtMS {
+				oracle.maxAtMS = atMS
+			}
+			oracle.items[resp.ItemIDHash] = &oracleItem{
+				Pointer:    ptr,
+				ItemID:     id,
+				ItemIDHash: resp.ItemIDHash,
+				GroupID:    gid,
+				AtMS:       atMS,
+				EnqueueLSN: resp.LSN,
+				Payload:    payload,
+			}
+
+		case op < 46: // ClaimBatch
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			maxItems := 1 + rng.Intn(4)
+			prov := rng.Intn(2) == 0
+			ttl := int64(1500 + rng.Intn(4000))
+			resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+				Pointer:     ptr,
+				MaxItems:    maxItems,
+				Provisional: prov,
+				LeaseTTLMS:  ttl,
+			})
+			if err != nil {
+				t.Fatalf("step %d: ClaimBatch: %v", step, err)
+			}
+			if wake, parked := oracle.parked[ptr]; parked {
+				if now < wake {
+					if !resp.Parked || len(resp.Items) != 0 {
+						t.Fatalf("step %d: claimed from parked pointer before wakeAtMS", step)
+					}
+					break
+				}
+				if len(resp.Items) > 0 {
+					delete(oracle.parked, ptr)
+				}
+			}
+			if oracle.sequential[ptr] {
+				if len(resp.Items) > 1 {
+					t.Fatalf("step %d: sequential pointer returned %d items", step, len(resp.Items))
+				}
+				if oracle.inProgForPointer(ptr) > 0 && len(resp.Items) > 0 {
+					t.Fatalf("step %d: sequential pointer claimed while busy", step)
+				}
+			}
+			for _, ci := range resp.Items {
+				oi, ok := oracle.items[ci.ItemIDHash]
+				if !ok || oi.InProg {
+					t.Fatalf("step %d: ClaimBatch returned unknown or already-inprog item %x", step, ci.ItemIDHash)
+				}
+				if !bytes.Equal(oi.Payload, ci.Payload) {
+					t.Fatalf("step %d: payload mismatch on claim: got %q want %q", step, ci.Payload, oi.Payload)
+				}
+				oi.InProg = true
+				oi.LeaseToken = ci.LeaseToken
+				oi.LeaseExpiresAtMS = ci.LeaseExpiresAtMS
+				oi.Provisional = ci.Provisional
+			}
+
+		case op < 54: // ExtendLease
+			oi := pickLeased()
+			if oi == nil {
+				break
+			}
+			newTTL := int64(2000 + rng.Intn(5000))
+			if err := tbl.ExtendLease(ctx, ExtendLeaseReq{
+				ItemIDHash:    oi.ItemIDHash,
+				LeaseToken:    oi.LeaseToken,
+				NewLeaseTTLMS: newTTL,
+				Confirm:       true,
+			}); err != nil {
+				t.Fatalf("step %d: ExtendLease: %v", step, err)
+			}
+			oi.LeaseExpiresAtMS = now + newTTL
+			oi.Provisional = false
+
+		case op < 64: // AckLease
+			oi := pickLeased()
+			if oi == nil {
+				break
+			}
+			if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: oi.ItemIDHash, LeaseToken: oi.LeaseToken}); err != nil {
+				t.Fatalf("step %d: AckLease: %v", step, err)
+			}
+			delete(oracle.items, oi.ItemIDHash)
+			delete(oracle.parked, oi.Pointer) // auto-unpark on AckLease
+
+		case op < 72: // CommitLease (atomic ack + enqueue next)
+			oi := pickLeased()
+			if oi == nil {
+				break
+			}
+			nextPtr := ptrs[rng.Intn(len(ptrs))]
+			nextGID := nextGroup()
+			if _, canceled := oracle.canceledGroups[nextGID]; canceled {
+				break
+			}
+			itemSeq++
+			id := []byte(fmt.Sprintf("s%d-commit-%d", seed, itemSeq))
+			pl := []byte(fmt.Sprintf("commit-pl-%d", itemSeq))
+			atMS := now + int64(rng.Intn(3000))
+			isSeq := seqPtr[nextPtr]
+			resps, err := tbl.CommitLease(ctx, CommitLeaseReq{
+				Ack: AckLeaseReq{ItemIDHash: oi.ItemIDHash, LeaseToken: oi.LeaseToken},
+				Next: []EnqueueReq{{
+					Pointer:    nextPtr,
+					ItemID:     id,
+					GroupID:    nextGID,
+					AtMS:       atMS,
+					Sequential: isSeq,
+					Payload:    pl,
+				}},
+			})
+			if err != nil || len(resps) != 1 {
+				t.Fatalf("step %d: CommitLease: %v", step, err)
+			}
+			delete(oracle.items, oi.ItemIDHash)
+			delete(oracle.parked, oi.Pointer)
+			if isSeq {
+				oracle.sequential[nextPtr] = true
+			}
+			if atMS > oracle.maxAtMS {
+				oracle.maxAtMS = atMS
+			}
+			oracle.items[resps[0].ItemIDHash] = &oracleItem{
+				Pointer:    nextPtr,
+				ItemID:     id,
+				ItemIDHash: resps[0].ItemIDHash,
+				GroupID:    nextGID,
+				AtMS:       atMS,
+				EnqueueLSN: resps[0].LSN,
+				Payload:    pl,
+			}
+
+		case op < 78: // UnclaimAndPark
+			oi := pickLeased()
+			if oi == nil {
+				break
+			}
+			parkTTL := int64(500 + rng.Intn(8000))
+			if err := tbl.UnclaimAndPark(ctx, UnclaimAndParkReq{
+				Pointer:   oi.Pointer,
+				Items:     []AckLeaseReq{{ItemIDHash: oi.ItemIDHash, LeaseToken: oi.LeaseToken}},
+				ParkTTLMS: parkTTL,
+			}); err != nil {
+				t.Fatalf("step %d: UnclaimAndPark: %v", step, err)
+			}
+			oi.InProg = false
+			oi.LeaseToken = 0
+			oi.Attempt++
+			oracle.parked[oi.Pointer] = clampParkWakeAtMS(now, 0, parkTTL, maxParkTTLMS)
+
+		case op < 83: // Requeue
+			oi := pickLeased()
+			if oi == nil {
+				break
+			}
+			newAt := now + int64(rng.Intn(4000))
+			newPl := []byte(fmt.Sprintf("requeued-%d", step))
+			if err := tbl.Requeue(ctx, RequeueReq{
+				ItemIDHash:     oi.ItemIDHash,
+				LeaseToken:     oi.LeaseToken,
+				NewAtMS:        newAt,
+				Payload:        newPl,
+				ReplacePayload: true,
+			}); err != nil {
+				t.Fatalf("step %d: Requeue: %v", step, err)
+			}
+			oi.InProg = false
+			oi.LeaseToken = 0
+			oi.AtMS = newAt
+			oi.Payload = newPl
+			oi.Attempt++
+			if newAt > oracle.maxAtMS {
+				oracle.maxAtMS = newAt
+			}
+
+		case op < 87: // Scavenge
+			scav, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 64})
+			if err != nil {
+				t.Fatalf("step %d: Scavenge: %v", step, err)
+			}
+			expectedRequeued := 0
+			for _, it := range oracle.items {
+				if it.InProg && it.LeaseExpiresAtMS <= now {
+					it.InProg = false
+					it.LeaseToken = 0
+					if !it.Provisional && !oracle.sequential[it.Pointer] {
+						it.AtMS = now
+					}
+					if !it.Provisional {
+						it.Attempt++
+					}
+					it.Provisional = false
+					expectedRequeued++
+				}
+			}
+			if scav.Requeued != expectedRequeued {
+				t.Fatalf("step %d: Scavenge requeued=%d want %d", step, scav.Requeued, expectedRequeued)
+			}
+
+		case op < 90: // CancelGroup or CancelItem
+			if rng.Intn(2) == 0 && len(liveGroups) > 0 {
+				gid := liveGroups[rng.Intn(len(liveGroups))]
+				if err := tbl.CancelGroup(ctx, CancelGroupReq{GroupID: gid}); err != nil {
+					t.Fatalf("step %d: CancelGroup: %v", step, err)
+				}
+				lsn := log.LastLSN()
+				oracle.canceledGroups[gid] = lsn
+				for h, it := range oracle.items {
+					if it.GroupID == gid {
+						delete(oracle.items, h)
+					}
+				}
+			} else if len(oracle.items) > 0 {
+				var pick *oracleItem
+				for _, it := range oracle.items {
+					if pick == nil || it.ItemIDHash < pick.ItemIDHash {
+						pick = it
+					}
+				}
+				if err := tbl.CancelItem(ctx, CancelItemReq{Pointer: pick.Pointer, ItemIDHash: pick.ItemIDHash, GroupID: pick.GroupID}); err != nil {
+					t.Fatalf("step %d: CancelItem: %v", step, err)
+				}
+				oracle.canceledItems[pick.ItemIDHash] = log.LastLSN()
+				delete(oracle.items, pick.ItemIDHash)
+			}
+
+		case op < 93: // BulkCancel
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			startMS := now - 5000
+			endMS := now - 500
+			if err := tbl.BulkCancel(ctx, BulkCancelReq{GroupScope: ptr.Scope.L4, StartMS: startMS, EndMS: endMS}); err != nil {
+				t.Fatalf("step %d: BulkCancel: %v", step, err)
+			}
+			cancelLSN := log.LastLSN()
+			oracle.bulkRules = append(oracle.bulkRules, BulkCancelRule{
+				GroupScope: ptr.Scope.L4,
+				StartMS:    startMS,
+				EndMS:      endMS,
+				CancelLSN:  cancelLSN,
+			})
+			for h, it := range oracle.items {
+				ts := coldqueue.GroupTimestampMS(it.GroupID)
+				if it.Pointer.Scope.L4 == ptr.Scope.L4 && it.EnqueueLSN <= cancelLSN && ts >= startMS && ts <= endMS {
+					delete(oracle.items, h)
+				}
+			}
+
+		case op < 95: // WakeGroup + PromoteDue
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			if err := tbl.WakeGroup(ctx, WakeGroupReq{GroupScope: ptr.Scope.L4}); err != nil {
+				t.Fatalf("step %d: WakeGroup: %v", step, err)
+			}
+			for p := range oracle.parked {
+				if p.Scope.L4 == ptr.Scope.L4 {
+					delete(oracle.parked, p)
+				}
+			}
+			if _, err := tbl.PromoteDue(ctx, now); err != nil {
+				t.Fatalf("step %d: PromoteDue: %v", step, err)
+			}
+
+		case op < 97: // Uncommitted overlay staging + Truncate rollback (must not mutate oracle!)
+			savedLSN := log.LastLSN()
+			log.AutoCommit = false
+			log.AutoPersist = false
+			_, _ = tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptrs[0],
+				ItemID:  []byte(fmt.Sprintf("uncommitted-%d", step)),
+				GroupID: makeGroupIDWithTS(now, uint64(999999+step)),
+				AtMS:    now,
+				Payload: []byte("rollback-me"),
+			})
+			log.TruncateTo(savedLSN)
+			log.AutoCommit = true
+			log.AutoPersist = true
+
+		default: // Checkpoint + Simulated Crash + RestoreFromCheckpoint + WAL Replay!
+			if !hasCheckpoint || rng.Intn(2) == 0 {
+				ckpt, ok, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+				if err != nil {
+					t.Fatalf("step %d: SpillAndCheckpoint: %v", step, err)
+				}
+				if ok {
+					lastCheckpoint = ckpt
+					hasCheckpoint = true
+				}
+			} else {
+				// Simulate full process crash and recovery from lastCheckpoint + WAL tail!
+				recs := log.RecordsAfter(lastCheckpoint.CheckpointLSN)
+				_ = tbl.Close()
+				if err := cold.Recover(ctx); err != nil {
+					t.Fatalf("step %d: cold.Recover: %v", step, err)
+				}
+
+				newTbl, err := NewTable(newOpts(log, cold))
+				if err != nil {
+					t.Fatalf("step %d: NewTable recovery: %v", step, err)
+				}
+				if err := newTbl.RestoreFromCheckpoint(lastCheckpoint); err != nil {
+					t.Fatalf("step %d: RestoreFromCheckpoint: %v", step, err)
+				}
+				for _, r := range recs {
+					if err := newTbl.AddReplicated(r.LSN, r.Payload); err != nil {
+						t.Fatalf("step %d: replay AddReplicated(%d): %v", step, r.LSN, err)
+					}
+					if err := newTbl.Commit(r.LSN); err != nil {
+						t.Fatalf("step %d: replay Commit(%d): %v", step, r.LSN, err)
+					}
+					newTbl.SetPersistedCommitLSN(r.LSN)
+				}
+				tbl = newTbl
+				log.BindTable(tbl)
+			}
+		}
+
+		// Verify strict oracle parity after every single step.
+		oracle.verifyParity(t, step, tbl)
+	}
+
+	// ========================================================================
+	// FDB-Style Quiescence Checker
+	// ========================================================================
+	// Advance SimClock past max(AtMS) + MaxParkTTL + max lease TTL, promote all
+	// L0/cold future items, unpark expired buckets, scavenge expired leases,
+	// drain every remaining item, and verify zero resource leaks!
+	advanceTo := oracle.maxAtMS + 120_000
+	if cur := clk.NowMS(); advanceTo > cur {
+		clk.Advance(time.Duration(advanceTo-cur) * time.Millisecond)
+	}
+	now := clk.NowMS()
+
+	if _, err := tbl.PromoteDue(ctx, now); err != nil {
+		t.Fatalf("quiescence PromoteDue: %v", err)
+	}
+	if _, err := tbl.UnparkExpired(ctx, now); err != nil {
+		t.Fatalf("quiescence UnparkExpired: %v", err)
+	}
+	if _, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10000}); err != nil {
+		t.Fatalf("quiescence Scavenge: %v", err)
+	}
+	// Verify watchdog invariants before draining.
+	if viols := tbl.VerifyWatchdogInvariants(now); len(viols) != 0 {
+		t.Fatalf("quiescence watchdog violations before drain: %+v", viols)
+	}
+
+	// Drain every pointer until empty.
+	for _, ptr := range ptrs {
+		for {
+			c, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 32})
+			if err != nil {
+				t.Fatalf("quiescence ClaimBatch: %v", err)
+			}
+			if len(c.Items) == 0 {
+				break
+			}
+			for _, it := range c.Items {
+				if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+					t.Fatalf("quiescence AckLease: %v", err)
+				}
+			}
+		}
+	}
+
+	st := tbl.Stats()
+	if st.BacklogSize != 0 || st.InProgCount != 0 || st.ReadyPointerCount != 0 ||
+		st.HotItemCount != 0 || st.L0ItemCount != 0 || st.ColdItemCount != 0 ||
+		st.AllocatedHotChunks != 0 || st.AllocatedHotBytes != 0 {
+		t.Fatalf("quiescence conservation FAILED: table=%+v cold=%+v", st, cold.Stats())
+	}
+	if cs := cold.Stats(); cs.LiveItems != 0 {
+		t.Fatalf("quiescence conservation FAILED: cold LiveItems=%d", cs.LiveItems)
+	}
+	if viols := tbl.VerifyWatchdogInvariants(clk.NowMS()); len(viols) != 0 {
+		t.Fatalf("quiescence watchdog violations after drain: %+v", viols)
+	}
+}
+
+// ============================================================================
+// Real-Cold + Real-WAL Exact-Order & Counter Differential Oracle + Crash/Defrag
+// ============================================================================
+
+type ledgerState uint8
+
+const (
+	ledgerQueued ledgerState = iota
+	ledgerInProg
+	ledgerDone
+	ledgerCanceled
+)
+
+func (s ledgerState) String() string {
+	switch s {
+	case ledgerQueued:
+		return "queued"
+	case ledgerInProg:
+		return "inprog"
+	case ledgerDone:
+		return "done"
+	case ledgerCanceled:
+		return "canceled"
+	default:
+		return fmt.Sprintf("unknown(%d)", s)
+	}
+}
+
+type realColdLedgerItem struct {
+	Pointer             PointerKey
+	ItemID              []byte
+	ItemIDHash          uint64
+	GroupID             [16]byte
+	AtMS                int64
+	EnqueueOrder        uint64
+	EnqueueLSN          uint64
+	Payload             []byte
+	State               ledgerState
+	LeaseToken          uint64
+	ExpiresAtMS         int64
+	Provisional         bool
+	Attempt             uint32
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+}
+
+type realColdLedger struct {
+	items          map[uint64]*realColdLedgerItem
+	canceledGroups map[[16]byte]bool
+	parked         map[PointerKey]int64
+	sequential     map[PointerKey]bool
+	nextEnqOrder   uint64
+	lastLeaseToken uint64
+	maxAtMS        int64
+	maxParkTTLMS   int64
+}
+
+func newRealColdLedger(maxParkTTLMS int64) *realColdLedger {
+	return &realColdLedger{
+		items:          make(map[uint64]*realColdLedgerItem),
+		canceledGroups: make(map[[16]byte]bool),
+		parked:         make(map[PointerKey]int64),
+		sequential:     make(map[PointerKey]bool),
+		maxParkTTLMS:   maxParkTTLMS,
+	}
+}
+
+func (l *realColdLedger) backlogCount() int64 {
+	var n int64
+	for _, it := range l.items {
+		if it.State == ledgerQueued {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *realColdLedger) inProgCount() int64 {
+	var n int64
+	for _, it := range l.items {
+		if it.State == ledgerInProg {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *realColdLedger) inProgForPointer(ptr PointerKey) int {
+	n := 0
+	for _, it := range l.items {
+		if it.State == ledgerInProg && it.Pointer == ptr {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *realColdLedger) eligibleForPointer(ptr PointerKey, nowMS int64) []*realColdLedgerItem {
+	var out []*realColdLedgerItem
+	for _, it := range l.items {
+		if it.State == ledgerQueued && it.Pointer == ptr && it.AtMS <= nowMS {
+			out = append(out, it)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AtMS != out[j].AtMS {
+			return out[i].AtMS < out[j].AtMS
+		}
+		return out[i].ItemIDHash < out[j].ItemIDHash
+	})
+	return out
+}
+
+func (l *realColdLedger) verifyParity(t *testing.T, label string, nowMS int64, tbl *Table) {
+	t.Helper()
+	st := tbl.Stats()
+	if st.BacklogSize != l.backlogCount() {
+		t.Fatalf("%s: BacklogSize mismatch: table=%d ledger=%d (hot=%d l0=%d cold=%d)",
+			label, st.BacklogSize, l.backlogCount(), st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+	}
+	if st.InProgCount != l.inProgCount() {
+		t.Fatalf("%s: InProgCount mismatch: table=%d ledger=%d", label, st.InProgCount, l.inProgCount())
+	}
+	for ptr, seq := range l.sequential {
+		if seq && l.inProgForPointer(ptr) > 1 {
+			t.Fatalf("%s: sequential pointer %+v has %d in-progress items", label, ptr, l.inProgForPointer(ptr))
+		}
+	}
+	groups := make(map[[16]byte]int)
+	for _, it := range l.items {
+		if it.State == ledgerQueued || it.State == ledgerInProg {
+			groups[it.GroupID]++
+		}
+	}
+	for gid, wantCount := range groups {
+		resp, err := tbl.ItemsByGroup(context.Background(), gid)
+		if err != nil {
+			t.Fatalf("%s: ItemsByGroup: %v", label, err)
+		}
+		if len(resp.Items) != wantCount {
+			t.Fatalf("%s: ItemsByGroup(%x) len=%d want %d", label, gid[:8], len(resp.Items), wantCount)
+		}
+	}
+	if viols := tbl.VerifyWatchdogInvariants(nowMS); len(viols) != 0 {
+		t.Fatalf("%s: watchdog invariant violations: %+v", label, viols)
+	}
+}
+
+func (l *realColdLedger) verifyAndApplyClaimBatch(
+	t *testing.T,
+	label string,
+	ptr PointerKey,
+	nowMS int64,
+	maxItems int,
+	provisional bool,
+	resp ClaimBatchResp,
+	tbl *Table,
+	cold *coldqueue.ODirectFIFOWheelStore,
+) int {
+	t.Helper()
+
+	dumpDiag := func(targetHash uint64) string {
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		ps := st.ptrs[ptr]
+		var hwItems []string
+		var coldCnt int64
+		var coldFloor, coldTailMax int64
+		if ps != nil {
+			coldCnt = ps.coldCount
+			coldFloor = ps.hw.coldFloorMS
+			coldTailMax = ps.hw.coldTailMaxAtMS
+			ps.hw.ForEach(func(e hotEntry) bool {
+				hwItems = append(hwItems, fmt.Sprintf("(at=%d hash=%x)", e.AtMS, e.ItemIDHash))
+				return true
+			})
+		}
+		st.mu.Unlock()
+		tbl.trackerMu.Lock()
+		ref, _, tracked := tbl.tracker.GetByItem(targetHash)
+		tbl.trackerMu.Unlock()
+		inL0 := tbl.l0.Has(targetHash)
+		_, inProg := tbl.inProg.Get(targetHash)
+		ph := ptr.PointerHash()
+		wmPrio := cold.ColdWatermarkMS(17, ph, coldqueue.LanePriority)
+		wmNorm := cold.ColdWatermarkMS(17, ph, coldqueue.LaneNormal)
+		return fmt.Sprintf("diag[target=%x tracked=%v flags=0x%x refAt=%d inL0=%v inProg=%v hw=%v coldCnt=%d coldFloor=%d coldTailMax=%d wmPrio=%d wmNorm=%d]",
+			targetHash, tracked, ref.StateFlags, ref.AtMS, inL0, inProg, hwItems, coldCnt, coldFloor, coldTailMax, wmPrio, wmNorm)
+	}
+
+	if wake, parked := l.parked[ptr]; parked {
+		if nowMS < wake {
+			if !resp.Parked || len(resp.Items) != 0 {
+				t.Fatalf("%s: claimed from parked pointer before wakeAtMS=%d (now=%d): resp=%+v",
+					label, wake, nowMS, resp)
+			}
+			return 0
+		}
+	}
+
+	if l.sequential[ptr] && l.inProgForPointer(ptr) > 0 {
+		if len(resp.Items) != 0 {
+			t.Fatalf("%s: sequential pointer claimed while busy: got %d items", label, len(resp.Items))
+		}
+		return 0
+	}
+
+	wantLimit := maxItems
+	if l.sequential[ptr] && wantLimit > 1 {
+		wantLimit = 1
+	}
+	eligible := l.eligibleForPointer(ptr, nowMS)
+	if len(eligible) > wantLimit {
+		eligible = eligible[:wantLimit]
+	}
+
+	if len(resp.Items) != len(eligible) {
+		var gotDesc, wantDesc []string
+		for _, ci := range resp.Items {
+			gotDesc = append(gotDesc, fmt.Sprintf("(%s at=%d hash=%x)", ci.ItemID, ci.AtMS, ci.ItemIDHash))
+		}
+		for _, wi := range eligible {
+			wantDesc = append(wantDesc, fmt.Sprintf("(%s at=%d hash=%x)", wi.ItemID, wi.AtMS, wi.ItemIDHash))
+		}
+		var targetHash uint64
+		if len(eligible) > len(resp.Items) {
+			targetHash = eligible[len(resp.Items)].ItemIDHash
+		}
+		t.Fatalf("%s: ClaimBatch count mismatch on ptr=%+v at now=%d: got %d %v, want %d %v | %s",
+			label, ptr, nowMS, len(resp.Items), gotDesc, len(eligible), wantDesc, dumpDiag(targetHash))
+	}
+
+	if len(resp.Items) > 0 {
+		delete(l.parked, ptr)
+	}
+
+	for i, ci := range resp.Items {
+		want := eligible[i]
+		if ci.ItemIDHash != want.ItemIDHash || !bytes.Equal(ci.ItemID, want.ItemID) {
+			t.Fatalf("%s: ClaimBatch[%d] exact order mismatch: got id=%q (at=%d hash=%x), want earliest eligible id=%q (at=%d hash=%x) | %s",
+				label, i, ci.ItemID, ci.AtMS, ci.ItemIDHash, want.ItemID, want.AtMS, want.ItemIDHash, dumpDiag(want.ItemIDHash))
+		}
+		if ci.AtMS != want.AtMS {
+			t.Fatalf("%s: ClaimBatch[%d] (%s) AtMS mismatch: got %d want %d",
+				label, i, ci.ItemID, ci.AtMS, want.AtMS)
+		}
+		if !bytes.Equal(ci.Payload, want.Payload) {
+			t.Fatalf("%s: ClaimBatch[%d] (%s) Payload mismatch (stale cold revert?): got %q want %q",
+				label, i, ci.ItemID, ci.Payload, want.Payload)
+		}
+		if ci.Attempt != want.Attempt || ci.ScavengeCount != want.ScavengeCount || ci.ProvisionalExpiries != want.ProvisionalExpiries {
+			t.Fatalf("%s: ClaimBatch[%d] (%s) counters mismatch: got (Attempt=%d Scavenge=%d ProvExp=%d) want (Attempt=%d Scavenge=%d ProvExp=%d)",
+				label, i, ci.ItemID,
+				ci.Attempt, ci.ScavengeCount, ci.ProvisionalExpiries,
+				want.Attempt, want.ScavengeCount, want.ProvisionalExpiries)
+		}
+		if ci.Provisional != provisional {
+			t.Fatalf("%s: ClaimBatch[%d] (%s) Provisional=%v want %v",
+				label, i, ci.ItemID, ci.Provisional, provisional)
+		}
+		if ci.LeaseToken <= l.lastLeaseToken {
+			t.Fatalf("%s: ClaimBatch[%d] (%s) non-monotonic LeaseToken=%d <= last=%d",
+				label, i, ci.ItemID, ci.LeaseToken, l.lastLeaseToken)
+		}
+		l.lastLeaseToken = ci.LeaseToken
+
+		want.State = ledgerInProg
+		want.LeaseToken = ci.LeaseToken
+		want.ExpiresAtMS = ci.LeaseExpiresAtMS
+		want.Provisional = ci.Provisional
+	}
+	return len(resp.Items)
+}
+
+type realColdOracleEnv struct {
+	t        *testing.T
+	walFS    *sim.SimFS
+	coldFS   *sim.SimFS
+	clk      *sim.SimClock
+	w        *wal.WAL
+	cold     *coldqueue.ODirectFIFOWheelStore
+	sh       *Shard
+	coldOpts coldqueue.Options
+	shOpts   ShardOptions
+}
+
+func openRealColdOracleEnv(t *testing.T, seed int64, maxParkTTLMS int64) *realColdOracleEnv {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(uint64(seed)*19 + 3))
+	coldFS := sim.NewSimFS(sim.NewRand(uint64(seed)*37 + 5))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	cOpts := coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 32 << 10,
+		MaxStagingBytes:       128 << 10,
+	}
+	cold, err := coldqueue.Open(cOpts)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	sOpts := ShardOptions{
+		ShardID:                 17,
+		VShard:                  17,
+		WAL:                     w,
+		Cold:                    cold,
+		Clock:                   clk,
+		MaxKHot:                 2, // tiny K_hot forces constant Tier-1 0x11 & LanePriority/LaneNormal spills
+		MinKHot:                 1,
+		L0SlotMaxBytes:          512,
+		MaxParkTTLMS:            maxParkTTLMS,
+		DefaultProvisionalTTLMS: 1000,
+		DefaultLeaseTTLMS:       4000,
+		PoisonOnFree:            true,
+		AutoPersist:             true,
+	}
+	sh, err := OpenShard(ctx, sOpts)
+	if err != nil {
+		_ = cold.Close()
+		_ = w.Close()
+		t.Fatalf("OpenShard: %v", err)
+	}
+	env := &realColdOracleEnv{
+		t:        t,
+		walFS:    walFS,
+		coldFS:   coldFS,
+		clk:      clk,
+		w:        w,
+		cold:     cold,
+		sh:       sh,
+		coldOpts: cOpts,
+		shOpts:   sOpts,
+	}
+	t.Cleanup(func() {
+		if env.sh != nil {
+			_ = env.sh.Close()
+		}
+		if env.cold != nil {
+			_ = env.cold.Close()
+		}
+		if env.w != nil {
+			_ = env.w.Close()
+		}
+	})
+	return env
+}
+
+// crashAndReopen simulates abrupt power loss (SimFS.Crash(PowerLossDropAll)
+// without graceful WAL/Cold Close) followed by full OpenShard recovery.
+func (e *realColdOracleEnv) crashAndReopen(ctx context.Context) {
+	e.t.Helper()
+	e.walFS.Crash(sim.PowerLossDropAll)
+	e.coldFS.Crash(sim.PowerLossDropAll)
+
+	// Release old off-heap arena mmaps only; SimFS already dropped unsynced pages.
+	if e.sh != nil {
+		if tbl := e.sh.Table(); tbl != nil {
+			_ = tbl.Close()
+		}
+	}
+	e.sh = nil
+	e.cold = nil
+	e.w = nil
+
+	w, err := wal.Open(e.walFS, wal.WithClock(e.clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		e.t.Fatalf("reopen wal.Open: %v", err)
+	}
+	cOpts := e.coldOpts
+	cOpts.FS = e.coldFS
+	cOpts.Clock = e.clk
+	cold, err := coldqueue.Open(cOpts)
+	if err != nil {
+		_ = w.Close()
+		e.t.Fatalf("reopen coldqueue.Open: %v", err)
+	}
+	sOpts := e.shOpts
+	sOpts.WAL = w
+	sOpts.Cold = cold
+	sOpts.Clock = e.clk
+	sh, err := OpenShard(ctx, sOpts)
+	if err != nil {
+		_ = cold.Close()
+		_ = w.Close()
+		e.t.Fatalf("reopen OpenShard: %v", err)
+	}
+	e.w = w
+	e.cold = cold
+	e.sh = sh
+}
+
+func TestConformanceRealColdOracleExactOrderAndCounters(t *testing.T) {
+	seeds := []int64{1, 42, 1337, 2026, 9001}
+	for _, seed := range seeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			runRealColdOracleSeed(t, seed, 320)
+		})
+	}
+}
+
+func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(seed))
+	const maxParkTTLMS int64 = 4000
+
+	env := openRealColdOracleEnv(t, seed, maxParkTTLMS)
+	ledger := newRealColdLedger(maxParkTTLMS)
+
+	// 4 pointers across 2 groups: pointers 0 & 2 are sequential FIFO;
+	// pointers 1 & 3 are parallel FIFO. Small pointer count + MaxKHot=2 ensures
+	// constant Tier-1 (0x11 LaneNormal & LanePriority) and Tier-2 (0x10) spills.
+	ptrs := []PointerKey{
+		makePtr(1, 0, 100),
+		makePtr(1, 1, 101),
+		makePtr(2, 0, 200),
+		makePtr(2, 1, 201),
+	}
+	seqPtr := map[PointerKey]bool{
+		ptrs[0]: true,
+		ptrs[2]: true,
+	}
+
+	itemSeq := 0
+	groupSeq := uint64(0)
+	var liveGroups [][16]byte
+	nextGroup := func() [16]byte {
+		if len(liveGroups) > 0 && rng.Intn(3) != 0 {
+			return liveGroups[rng.Intn(len(liveGroups))]
+		}
+		groupSeq++
+		g := makeGroupIDWithTS(env.clk.NowMS(), groupSeq)
+		liveGroups = append(liveGroups, g)
+		return g
+	}
+
+	pickInProg := func() *realColdLedgerItem {
+		var list []*realColdLedgerItem
+		for _, it := range ledger.items {
+			if it.State == ledgerInProg {
+				list = append(list, it)
+			}
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		return list[rng.Intn(len(list))]
+	}
+
+	pickLive := func() *realColdLedgerItem {
+		var list []*realColdLedgerItem
+		for _, it := range ledger.items {
+			if it.State == ledgerQueued || it.State == ledgerInProg {
+				list = append(list, it)
+			}
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		return list[rng.Intn(len(list))]
+	}
+
+	var (
+		totalClaimsVerified int
+		totalRequeues       int
+		totalCheckpoints    int
+		totalDefrags        int
+		totalCrashes        int
+		sawColdSpill        bool
+		sawPriorityLane     bool
+		sawNormalLane       bool
+		sawTier2Wheel       bool
+	)
+
+	recordColdCoverage := func() {
+		cs := env.cold.Stats()
+		if cs.LiveItems > 0 || env.sh.Table().Stats().ColdItemCount > 0 {
+			sawColdSpill = true
+		}
+		if cs.WheelBlocks > 0 {
+			sawTier2Wheel = true
+		}
+		for _, p := range ptrs {
+			ph := p.PointerHash()
+			if env.cold.ColdWatermarkMS(17, ph, coldqueue.LanePriority) != coldqueue.EmptyWatermarkMS {
+				sawPriorityLane = true
+			}
+			if env.cold.ColdWatermarkMS(17, ph, coldqueue.LaneNormal) != coldqueue.EmptyWatermarkMS {
+				sawNormalLane = true
+			}
+		}
+	}
+
+	for step := 0; step < steps; step++ {
+		// Advance virtual clock stochastically and promote due L0 + Tier-2 cold items
+		// so every due ledger item across all tiers is eligible for exact-order ClaimBatch.
+		env.clk.Advance(time.Duration(rng.Intn(1200)) * time.Millisecond)
+		now := env.clk.NowMS()
+		tbl := env.sh.Table()
+
+		if _, err := tbl.PromoteDue(ctx, now); err != nil {
+			t.Fatalf("step %d: PromoteDue: %v", step, err)
+		}
+
+		op := rng.Intn(100)
+		switch {
+		case op < 30: // Enqueue with out-of-order AtMS deadlines (backdated, immediate, L0, far-future Tier-2)
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			gid := nextGroup()
+			itemSeq++
+			id := []byte(fmt.Sprintf("rc-s%d-item-%04d", seed, itemSeq))
+			payload := []byte(fmt.Sprintf("v1-payload-s%d-%04d", seed, itemSeq))
+			var atMS int64
+			switch rng.Intn(4) {
+			case 0: // backdated / urgent out-of-order -> forces LanePriority spills when coldCount > 0!
+				atMS = now - int64(1+rng.Intn(600))
+			case 1: // immediate / near-term jittered -> overflows MaxKHot=2 into LaneNormal & LanePriority
+				atMS = now + int64(rng.Intn(2500))
+			case 2: // L0 mid-future
+				atMS = now + 7_000 + int64(rng.Intn(8_000))
+			case 3: // far-future -> spills to Tier-2 (0x10) wheel on FlushAndCheckpoint!
+				atMS = now + 65_000 + int64(rng.Intn(20_000))
+			}
+			isSeq := seqPtr[ptr]
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer:    ptr,
+				ItemID:     id,
+				GroupID:    gid,
+				AtMS:       atMS,
+				Sequential: isSeq,
+				Payload:    payload,
+			})
+			if ledger.canceledGroups[gid] {
+				if err != ErrCanceled {
+					t.Fatalf("step %d: expected ErrCanceled for canceled group, got %v", step, err)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: Enqueue: %v", step, err)
+			}
+			if isSeq {
+				ledger.sequential[ptr] = true
+			}
+			if atMS > ledger.maxAtMS {
+				ledger.maxAtMS = atMS
+			}
+			ledger.nextEnqOrder++
+			ledger.items[resp.ItemIDHash] = &realColdLedgerItem{
+				Pointer:      ptr,
+				ItemID:       append([]byte(nil), id...),
+				ItemIDHash:   resp.ItemIDHash,
+				GroupID:      gid,
+				AtMS:         atMS,
+				EnqueueOrder: ledger.nextEnqOrder,
+				EnqueueLSN:   resp.LSN,
+				Payload:      append([]byte(nil), payload...),
+				State:        ledgerQueued,
+			}
+
+		case op < 50: // ClaimBatch (provisional or confirmed) with EXACT order, payload, and counter checks!
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			maxItems := 1 + rng.Intn(3)
+			prov := rng.Intn(2) == 0
+			ttl := int64(1000 + rng.Intn(3000))
+			resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+				Pointer:     ptr,
+				MaxItems:    maxItems,
+				Provisional: prov,
+				LeaseTTLMS:  ttl,
+				ClientID:    fmt.Sprintf("w%d", 1+rng.Intn(3)),
+			})
+			if err != nil {
+				t.Fatalf("step %d: ClaimBatch: %v", step, err)
+			}
+			n := ledger.verifyAndApplyClaimBatch(t, fmt.Sprintf("step %d", step), ptr, now, maxItems, prov, resp, tbl, env.cold)
+			totalClaimsVerified += n
+
+		case op < 57: // ExtendLease (both provisional confirmation and confirmed extension)
+			it := pickInProg()
+			if it == nil {
+				break
+			}
+			newTTL := int64(1500 + rng.Intn(4000))
+			confirm := it.Provisional && rng.Intn(2) == 0
+			if err := tbl.ExtendLease(ctx, ExtendLeaseReq{
+				ItemIDHash:    it.ItemIDHash,
+				LeaseToken:    it.LeaseToken,
+				NewLeaseTTLMS: newTTL,
+				Confirm:       confirm,
+			}); err != nil {
+				t.Fatalf("step %d: ExtendLease: %v", step, err)
+			}
+			it.ExpiresAtMS = now + newTTL
+			if confirm {
+				it.Provisional = false
+			}
+
+		case op < 64: // AckLease
+			it := pickInProg()
+			if it == nil {
+				break
+			}
+			if err := tbl.AckLease(ctx, AckLeaseReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+			}); err != nil {
+				t.Fatalf("step %d: AckLease: %v", step, err)
+			}
+			it.State = ledgerDone
+			it.LeaseToken = 0
+			it.ExpiresAtMS = 0
+			it.Provisional = false
+			delete(ledger.parked, it.Pointer)
+
+		case op < 70: // CommitLease (atomic ack + enqueue successor)
+			it := pickInProg()
+			if it == nil {
+				break
+			}
+			nextPtr := ptrs[rng.Intn(len(ptrs))]
+			nextGID := nextGroup()
+			if ledger.canceledGroups[nextGID] {
+				break
+			}
+			itemSeq++
+			id := []byte(fmt.Sprintf("rc-s%d-commit-%04d", seed, itemSeq))
+			pl := []byte(fmt.Sprintf("commit-v1-s%d-%04d", seed, itemSeq))
+			atMS := now + int64(rng.Intn(2000)) - 200
+			isSeq := seqPtr[nextPtr]
+			resps, err := tbl.CommitLease(ctx, CommitLeaseReq{
+				Ack: AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken},
+				Next: []EnqueueReq{{
+					Pointer:    nextPtr,
+					ItemID:     id,
+					GroupID:    nextGID,
+					AtMS:       atMS,
+					Sequential: isSeq,
+					Payload:    pl,
+				}},
+			})
+			if err != nil || len(resps) != 1 {
+				t.Fatalf("step %d: CommitLease: resps=%d err=%v", step, len(resps), err)
+			}
+			it.State = ledgerDone
+			it.LeaseToken = 0
+			it.ExpiresAtMS = 0
+			it.Provisional = false
+			delete(ledger.parked, it.Pointer)
+			if isSeq {
+				ledger.sequential[nextPtr] = true
+			}
+			if atMS > ledger.maxAtMS {
+				ledger.maxAtMS = atMS
+			}
+			ledger.nextEnqOrder++
+			ledger.items[resps[0].ItemIDHash] = &realColdLedgerItem{
+				Pointer:      nextPtr,
+				ItemID:       append([]byte(nil), id...),
+				ItemIDHash:   resps[0].ItemIDHash,
+				GroupID:      nextGID,
+				AtMS:         atMS,
+				EnqueueOrder: ledger.nextEnqOrder,
+				EnqueueLSN:   resps[0].LSN,
+				Payload:      append([]byte(nil), pl...),
+				State:        ledgerQueued,
+			}
+
+		case op < 75: // UnclaimAndPark (preserves Attempt/ScavengeCount/ProvisionalExpiries and AtMS!)
+			it := pickInProg()
+			if it == nil {
+				break
+			}
+			parkTTL := int64(400 + rng.Intn(6000))
+			if err := tbl.UnclaimAndPark(ctx, UnclaimAndParkReq{
+				Pointer:   it.Pointer,
+				Items:     []AckLeaseReq{{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}},
+				ParkTTLMS: parkTTL,
+			}); err != nil {
+				t.Fatalf("step %d: UnclaimAndPark: %v", step, err)
+			}
+			it.State = ledgerQueued
+			it.LeaseToken = 0
+			it.ExpiresAtMS = 0
+			it.Provisional = false
+			ledger.parked[it.Pointer] = clampParkWakeAtMS(now, 0, parkTTL, maxParkTTLMS)
+
+		case op < 82: // Requeue with ReplacePayload: true (bumps Attempt, updates AtMS & Payload!)
+			it := pickInProg()
+			if it == nil {
+				break
+			}
+			var newAt int64
+			switch rng.Intn(3) {
+			case 0: // earlier out-of-order deadline -> exercises LanePriority + v2 payload over stale v1!
+				newAt = now - int64(1+rng.Intn(400))
+			case 1:
+				newAt = now + int64(rng.Intn(2000))
+			case 2:
+				newAt = now + 70_000 + int64(rng.Intn(10_000)) // far-future requeue into L0/Tier-2!
+			}
+			newPl := []byte(fmt.Sprintf("v%d-requeued-step-%d", it.Attempt+2, step))
+			if err := tbl.Requeue(ctx, RequeueReq{
+				ItemIDHash:     it.ItemIDHash,
+				LeaseToken:     it.LeaseToken,
+				NewAtMS:        newAt,
+				Payload:        newPl,
+				ReplacePayload: true,
+			}); err != nil {
+				t.Fatalf("step %d: Requeue: %v", step, err)
+			}
+			it.State = ledgerQueued
+			it.LeaseToken = 0
+			it.ExpiresAtMS = 0
+			it.Provisional = false
+			it.AtMS = newAt
+			it.Payload = append([]byte(nil), newPl...)
+			it.Attempt++
+			if newAt > ledger.maxAtMS {
+				ledger.maxAtMS = newAt
+			}
+			totalRequeues++
+
+		case op < 87: // Scavenge (verifies exact ProvisionalRequeued & ConfirmedRequeued!)
+			scav, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 512})
+			if err != nil {
+				t.Fatalf("step %d: Scavenge: %v", step, err)
+			}
+			wantProv, wantConf := 0, 0
+			for _, it := range ledger.items {
+				if it.State == ledgerInProg && it.ExpiresAtMS <= now {
+					it.State = ledgerQueued
+					it.LeaseToken = 0
+					it.ExpiresAtMS = 0
+					if it.Provisional {
+						it.Provisional = false
+						it.ProvisionalExpiries++
+						wantProv++
+					} else {
+						it.Attempt++
+						it.ScavengeCount++
+						if !ledger.sequential[it.Pointer] {
+							it.AtMS = now
+						}
+						wantConf++
+					}
+				}
+			}
+			if scav.ProvisionalRequeued != wantProv || scav.ConfirmedRequeued != wantConf || scav.Requeued != wantProv+wantConf {
+				t.Fatalf("step %d: Scavenge mismatch: got %+v want prov=%d conf=%d", step, scav, wantProv, wantConf)
+			}
+
+		case op < 90: // CancelItem or CancelGroup
+			if rng.Intn(2) == 0 && len(liveGroups) > 0 {
+				gid := liveGroups[rng.Intn(len(liveGroups))]
+				if err := tbl.CancelGroup(ctx, CancelGroupReq{GroupID: gid}); err != nil {
+					t.Fatalf("step %d: CancelGroup: %v", step, err)
+				}
+				ledger.canceledGroups[gid] = true
+				for _, it := range ledger.items {
+					if it.GroupID == gid && (it.State == ledgerQueued || it.State == ledgerInProg) {
+						it.State = ledgerCanceled
+						it.LeaseToken = 0
+						it.ExpiresAtMS = 0
+						it.Provisional = false
+					}
+				}
+			} else if pick := pickLive(); pick != nil {
+				if err := tbl.CancelItem(ctx, CancelItemReq{
+					Pointer:    pick.Pointer,
+					ItemIDHash: pick.ItemIDHash,
+					GroupID:    pick.GroupID,
+				}); err != nil {
+					t.Fatalf("step %d: CancelItem: %v", step, err)
+				}
+				pick.State = ledgerCanceled
+				pick.LeaseToken = 0
+				pick.ExpiresAtMS = 0
+				pick.Provisional = false
+			}
+
+		case op < 93: // BulkCancel
+			ptr := ptrs[rng.Intn(len(ptrs))]
+			startMS := now - 5000
+			endMS := now - 500
+			if err := tbl.BulkCancel(ctx, BulkCancelReq{
+				GroupScope: ptr.Scope.L4,
+				StartMS:    startMS,
+				EndMS:      endMS,
+			}); err != nil {
+				t.Fatalf("step %d: BulkCancel: %v", step, err)
+			}
+			cancelLSN := env.sh.CommittedLSN()
+			for _, it := range ledger.items {
+				if it.State != ledgerQueued && it.State != ledgerInProg {
+					continue
+				}
+				ts := coldqueue.GroupTimestampMS(it.GroupID)
+				if it.Pointer.Scope.L4 == ptr.Scope.L4 && it.EnqueueLSN <= cancelLSN && ts >= startMS && ts <= endMS {
+					it.State = ledgerCanceled
+					it.LeaseToken = 0
+					it.ExpiresAtMS = 0
+					it.Provisional = false
+				}
+			}
+
+		case op < 97: // FlushAndCheckpoint + DefragStep
+			l0Before := tbl.Stats().L0ItemCount
+			if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+				t.Fatalf("step %d: FlushAndCheckpoint: %v", step, err)
+			}
+			if tbl.Stats().L0ItemCount < l0Before {
+				sawTier2Wheel = true
+			}
+			totalCheckpoints++
+			recordColdCoverage()
+			if _, err := env.cold.DefragStep(ctx, now, tbl.makeColdTombstoneCheck()); err != nil {
+				t.Fatalf("step %d: DefragStep: %v", step, err)
+			}
+			totalDefrags++
+			ledger.verifyParity(t, fmt.Sprintf("step %d post-checkpoint+defrag", step), now, tbl)
+
+		default: // Abrupt SimFS.Crash(PowerLossDropAll) + OpenShard recovery!
+			if rng.Intn(2) == 0 {
+				l0Before := tbl.Stats().L0ItemCount
+				if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+					t.Fatalf("step %d: pre-crash FlushAndCheckpoint: %v", step, err)
+				}
+				if tbl.Stats().L0ItemCount < l0Before {
+					sawTier2Wheel = true
+				}
+				totalCheckpoints++
+				recordColdCoverage()
+			}
+			env.crashAndReopen(ctx)
+			totalCrashes++
+			tbl = env.sh.Table()
+			ledger.verifyParity(t, fmt.Sprintf("step %d post-crash-recovery", step), now, tbl)
+		}
+
+		recordColdCoverage()
+		ledger.verifyParity(t, fmt.Sprintf("step %d", step), now, env.sh.Table())
+	}
+
+	if !sawColdSpill || !sawNormalLane || !sawPriorityLane || !sawTier2Wheel {
+		t.Fatalf("seed=%d insufficient cold coverage: coldSpill=%v normalLane=%v priorityLane=%v tier2Wheel=%v",
+			seed, sawColdSpill, sawNormalLane, sawPriorityLane, sawTier2Wheel)
+	}
+	if totalClaimsVerified == 0 || totalRequeues == 0 || totalCheckpoints == 0 || totalDefrags == 0 || totalCrashes == 0 {
+		t.Fatalf("seed=%d insufficient operation coverage: claims=%d requeues=%d ckpts=%d defrags=%d crashes=%d",
+			seed, totalClaimsVerified, totalRequeues, totalCheckpoints, totalDefrags, totalCrashes)
+	}
+
+	// ========================================================================
+	// FDB-Style Quiescence Conservation & Exact-Order Full Drain
+	// ========================================================================
+	advanceTo := ledger.maxAtMS + 120_000
+	if cur := env.clk.NowMS(); advanceTo > cur {
+		env.clk.Advance(time.Duration(advanceTo-cur) * time.Millisecond)
+	}
+	now := env.clk.NowMS()
+	tbl := env.sh.Table()
+
+	if _, err := tbl.PromoteDue(ctx, now); err != nil {
+		t.Fatalf("quiescence PromoteDue: %v", err)
+	}
+	if _, err := tbl.UnparkExpired(ctx, now); err != nil {
+		t.Fatalf("quiescence UnparkExpired: %v", err)
+	}
+	for ptr := range ledger.parked {
+		delete(ledger.parked, ptr)
+	}
+	scav, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10000})
+	if err != nil {
+		t.Fatalf("quiescence Scavenge: %v", err)
+	}
+	wantProv, wantConf := 0, 0
+	for _, it := range ledger.items {
+		if it.State == ledgerInProg && it.ExpiresAtMS <= now {
+			it.State = ledgerQueued
+			it.LeaseToken = 0
+			it.ExpiresAtMS = 0
+			if it.Provisional {
+				it.Provisional = false
+				it.ProvisionalExpiries++
+				wantProv++
+			} else {
+				it.Attempt++
+				it.ScavengeCount++
+				if !ledger.sequential[it.Pointer] {
+					it.AtMS = now
+				}
+				wantConf++
+			}
+		}
+	}
+	if scav.ProvisionalRequeued != wantProv || scav.ConfirmedRequeued != wantConf {
+		t.Fatalf("quiescence Scavenge mismatch: got %+v want prov=%d conf=%d", scav, wantProv, wantConf)
+	}
+
+	ledger.verifyParity(t, "quiescence pre-drain", now, tbl)
+
+	// Drain EVERY pointer to completion while verifying exact (AtMS, ItemIDHash)
+	// order, exact Payload, and exact Attempt/ScavengeCount/ProvisionalExpiries!
+	for _, ptr := range ptrs {
+		for {
+			resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+				Pointer:    ptr,
+				MaxItems:   16,
+				LeaseTTLMS: 4000,
+				ClientID:   "drain",
+			})
+			if err != nil {
+				t.Fatalf("quiescence ClaimBatch: %v", err)
+			}
+			n := ledger.verifyAndApplyClaimBatch(t, "quiescence-drain", ptr, now, 16, false, resp, tbl, env.cold)
+			totalClaimsVerified += n
+			if n == 0 {
+				break
+			}
+			for _, ci := range resp.Items {
+				if err := tbl.AckLease(ctx, AckLeaseReq{
+					ItemIDHash: ci.ItemIDHash,
+					LeaseToken: ci.LeaseToken,
+					ClientID:   "drain",
+				}); err != nil {
+					t.Fatalf("quiescence AckLease: %v", err)
+				}
+				it := ledger.items[ci.ItemIDHash]
+				it.State = ledgerDone
+				it.LeaseToken = 0
+				it.ExpiresAtMS = 0
+				it.Provisional = false
+			}
+		}
+	}
+
+	// Reclaim any sparse tombstoned cold blocks and checkpoint quiescent empty state.
+	for i := 0; i < 8; i++ {
+		reclaimed, err := env.cold.DefragStep(ctx, now+120_000, tbl.makeColdTombstoneCheck())
+		if err != nil {
+			t.Fatalf("quiescence DefragStep: %v", err)
+		}
+		if reclaimed == 0 {
+			break
+		}
+	}
+	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("quiescence FlushAndCheckpoint: %v", err)
+	}
+
+	st := tbl.Stats()
+	cs := env.cold.Stats()
+	if st.BacklogSize != 0 || st.InProgCount != 0 || st.ReadyPointerCount != 0 ||
+		st.HotItemCount != 0 || st.L0ItemCount != 0 || st.ColdItemCount != 0 ||
+		st.AllocatedHotChunks != 0 || st.AllocatedHotBytes != 0 {
+		t.Fatalf("quiescence conservation FAILED: table=%+v cold=%+v", st, cs)
+	}
+	if cs.LiveItems != 0 {
+		t.Fatalf("quiescence conservation FAILED: cold LiveItems=%d (stats=%+v)", cs.LiveItems, cs)
+	}
+	if ledger.backlogCount() != 0 || ledger.inProgCount() != 0 {
+		t.Fatalf("quiescence ledger non-empty: backlog=%d inProg=%d", ledger.backlogCount(), ledger.inProgCount())
+	}
+	if viols := tbl.VerifyWatchdogInvariants(env.clk.NowMS()); len(viols) != 0 {
+		t.Fatalf("quiescence watchdog violations after drain: %+v", viols)
+	}
+
+	t.Logf("seed=%d PASSED: claims_verified=%d requeues=%d ckpts=%d defrags=%d crashes=%d",
+		seed, totalClaimsVerified, totalRequeues, totalCheckpoints, totalDefrags, totalCrashes)
+}

@@ -1,0 +1,125 @@
+package queue
+
+import (
+	"encoding/binary"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+)
+
+const (
+	// SlotCount is the number of virtual routing slots (0..4095), matching
+	// kvstore.SlotCount and coldqueue.VShardID.
+	SlotCount = 4096
+
+	// StripeCount is the number of per-pointer lock stripes in Table.
+	// Must be a power of two (256).
+	StripeCount = 256
+
+	// pointerKeyWireLen is the fixed canonical byte length of PointerKey:
+	// 4×16 (ScopePath) + 4 (BucketVer) + 8 (BucketID) + 8 (KeyHash) = 84 bytes.
+	pointerKeyWireLen = 64 + 4 + 8 + 8
+
+	// PointerFlagSequential opts a pointer into strict sequential FIFO mode:
+	// at most 1 item may be in-progress at a time for that pointer.
+	PointerFlagSequential uint16 = 1 << 0
+)
+
+// ScopePath is a fixed-size, pointer-free, stack-allocated, comparable opaque
+// 4-level hierarchy path (e.g., L1=Account, L2=Env, L3=App, L4=Group/Function).
+type ScopePath struct {
+	L1 [16]byte
+	L2 [16]byte
+	L3 [16]byte
+	L4 [16]byte
+}
+
+// PointerKey is a fixed-size, pointer-free, stack-allocated, comparable queue
+// pointer identifier.
+type PointerKey struct {
+	Scope     ScopePath
+	BucketVer uint32
+	BucketID  uint64
+	KeyHash   uint64
+}
+
+// appendCanonical writes the fixed 84-byte little-endian canonical form of p
+// into buf without allocating.
+func (p PointerKey) encodeCanonical(buf *[pointerKeyWireLen]byte) {
+	copy(buf[0:16], p.Scope.L1[:])
+	copy(buf[16:32], p.Scope.L2[:])
+	copy(buf[32:48], p.Scope.L3[:])
+	copy(buf[48:64], p.Scope.L4[:])
+	binary.LittleEndian.PutUint32(buf[64:68], p.BucketVer)
+	binary.LittleEndian.PutUint64(buf[68:76], p.BucketID)
+	binary.LittleEndian.PutUint64(buf[76:84], p.KeyHash)
+}
+
+// decodePointerKey reads a PointerKey from an 84-byte canonical slice.
+func decodePointerKey(b []byte) PointerKey {
+	var p PointerKey
+	copy(p.Scope.L1[:], b[0:16])
+	copy(p.Scope.L2[:], b[16:32])
+	copy(p.Scope.L3[:], b[32:48])
+	copy(p.Scope.L4[:], b[48:64])
+	p.BucketVer = binary.LittleEndian.Uint32(b[64:68])
+	p.BucketID = binary.LittleEndian.Uint64(b[68:76])
+	p.KeyHash = binary.LittleEndian.Uint64(b[76:84])
+	return p
+}
+
+// RouteHash returns the deterministic 64-bit xxhash64 routing hash of p with
+// zero heap allocations.
+func (p PointerKey) RouteHash() uint64 {
+	var buf [pointerKeyWireLen]byte
+	p.encodeCanonical(&buf)
+	return xxhash.Sum64(buf[:])
+}
+
+// Slot returns the routing virtual-shard slot of p in [0, SlotCount-1].
+func (p PointerKey) Slot() uint16 {
+	return uint16(p.RouteHash() & (SlotCount - 1))
+}
+
+// PointerHash returns the 64-bit coldqueue.PointerHash for p.
+func (p PointerKey) PointerHash() coldqueue.PointerHash {
+	return coldqueue.PointerHash(p.RouteHash())
+}
+
+// StripeIndex returns the lock-stripe index in [0, 255] derived from high hash
+// bits uncorrelated with the low 12 routing slot bits.
+func (p PointerKey) StripeIndex() uint8 {
+	return uint8((p.RouteHash() >> 32) & (StripeCount - 1))
+}
+
+// HashItemID computes the 64-bit xxhash64 of an opaque item identifier.
+func HashItemID(itemID []byte) uint64 {
+	return xxhash.Sum64(itemID)
+}
+
+// ReadyEventKind identifies a pointer readiness state transition.
+type ReadyEventKind uint8
+
+const (
+	ReadyEventReady ReadyEventKind = iota + 1
+	ReadyEventEmpty
+	ReadyEventParked
+)
+
+// ReadyEvent describes a pointer transition emitted to a ReadyObserver.
+type ReadyEvent struct {
+	Kind     ReadyEventKind
+	Pointer  PointerKey
+	MinAtMS  int64
+	Count    int64
+	WakeAtMS int64
+}
+
+// ReadyObserver receives synchronous DRAM notifications when pointers become
+// ready, empty, or parked. Implementations must not call back into Table while
+// executing a callback and must not block.
+type ReadyObserver interface {
+	OnPointerReady(ptr PointerKey, minAtMS int64, count int64)
+	OnPointerEmpty(ptr PointerKey)
+	OnPointerParked(ptr PointerKey, wakeAtMS int64)
+}

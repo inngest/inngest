@@ -1,0 +1,432 @@
+package coldqueue
+
+import (
+	"context"
+	"math"
+	"sort"
+
+	"github.com/inngest/inngest/pkg/statestore/sim"
+)
+
+// WriteCheckpoint durably persists ckpt (merged with current live pop offsets
+// and wheel fast-forwards for vshard) into a new rotating 0x13 block chain
+// (1 block for <= ~4.18 MiB, or N chained blocks linked via PrevBlockID for
+// larger checkpoints). All blocks of the previous 0x13 chain for vshard are
+// only retired AFTER the final chunk and its Page-1023 commit footer are
+// Fdatasynced and SyncDired.
+func (s *ODirectFIFOWheelStore) WriteCheckpoint(ctx context.Context, vshard VShardID, ckpt CheckpointData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	return s.writeCheckpointLocked(ctx, vshard, ckpt)
+}
+
+func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshard VShardID, ckpt CheckpointData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	merged := s.buildMergedCheckpointLocked(vshard, ckpt)
+
+	baseSeq := s.ckptSeq[vshard]
+	if s.ckptAllocSeq[vshard] > baseSeq {
+		baseSeq = s.ckptAllocSeq[vshard]
+	}
+	seq := baseSeq + 1
+	s.ckptAllocSeq[vshard] = seq
+
+	rawBuf, totalBytes, payloadCRC, err := encodeCheckpointStream(seq, merged)
+	if err != nil {
+		return err
+	}
+
+	totalChunks := (int(totalBytes) + ckptChunkCapacity - 1) / ckptChunkCapacity
+	if totalChunks < 1 {
+		totalChunks = 1
+	}
+
+	chunkMetas := make([]*BlockMeta, 0, totalChunks)
+	chunkIDs := make([]uint32, 0, totalChunks)
+	chunkValidBytes := make([]int64, 0, totalChunks)
+
+	cleanupChunksLocked := func() {
+		for _, id := range chunkIDs {
+			s.freeBlockLocked(id, false)
+		}
+	}
+
+	// Step 1: Allocate and durably write data pages for chunks 0..N-1 (Fdatasync each).
+	prevID := NoPrevBlockID
+	for c := 0; c < totalChunks; c++ {
+		if err := ctx.Err(); err != nil {
+			cleanupChunksLocked()
+			return err
+		}
+		hdr := BlockHeader{
+			BlockType:   BlockTypeCheckpointMeta,
+			VShardID:    vshard,
+			SeqNum:      seq,
+			PrevBlockID: prevID,
+		}
+		meta, err := s.allocateBlockLocked(hdr)
+		if err != nil {
+			cleanupChunksLocked()
+			return err
+		}
+		chunkMetas = append(chunkMetas, meta)
+		chunkIDs = append(chunkIDs, meta.BlockID)
+
+		start := c * ckptChunkCapacity
+		end := start + ckptChunkCapacity
+		if end > len(rawBuf) {
+			end = len(rawBuf)
+		}
+		chunkSlice := rawBuf[start:end]
+		writeBuf := chunkSlice
+		if rem := len(chunkSlice) % PageSize; rem != 0 {
+			aligned := make([]byte, len(chunkSlice)+(PageSize-rem))
+			copy(aligned, chunkSlice)
+			writeBuf = aligned
+		}
+
+		h, err := s.acquireHandle(meta.BlockID)
+		if err != nil {
+			cleanupChunksLocked()
+			return err
+		}
+		if err := s.pwriteFull(h.file, writeBuf, PageSize); err != nil {
+			s.releaseHandle(h)
+			cleanupChunksLocked()
+			return err
+		}
+		if err := s.io.Fdatasync(h.file); err != nil {
+			s.releaseHandle(h)
+			cleanupChunksLocked()
+			return err
+		}
+		s.releaseHandle(h)
+		s.bytesWritten += int64(len(writeBuf))
+		chunkValidBytes = append(chunkValidBytes, int64(len(chunkSlice)))
+		prevID = meta.BlockID
+	}
+
+	// Yield strictly outside s.mu right before writing the atomic Page-1023 commit footer.
+	// Hold ReadPins on in-flight chunks across the yield so nothing can disturb them.
+	for _, m := range chunkMetas {
+		m.ReadPins++
+	}
+	func() {
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		sim.BuggifyYield("coldqueue.checkpoint.before_commit_footer")
+	}()
+	for _, m := range chunkMetas {
+		if m.ReadPins > 0 {
+			m.ReadPins--
+		}
+	}
+	if err := s.checkOpenLocked(); err != nil {
+		if !s.closed {
+			cleanupChunksLocked()
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		cleanupChunksLocked()
+		return err
+	}
+
+	// Step 2: Write Page 1023 commit footer on final chunk N-1, Fdatasync, and SyncDir.
+	finalMeta := chunkMetas[len(chunkMetas)-1]
+	h, err := s.acquireHandle(finalMeta.BlockID)
+	if err != nil {
+		cleanupChunksLocked()
+		return err
+	}
+	commitPage := encodeCheckpointCommitPage(
+		finalMeta.BlockEpoch,
+		totalBytes,
+		payloadCRC,
+		uint16(totalChunks-1),
+		uint16(totalChunks),
+	)
+	if err := s.pwriteFull(h.file, commitPage[:], int64(SealFooterPageIdx)*PageSize); err != nil {
+		s.releaseHandle(h)
+		cleanupChunksLocked()
+		return err
+	}
+	if err := s.io.Fdatasync(h.file); err != nil {
+		s.releaseHandle(h)
+		cleanupChunksLocked()
+		return err
+	}
+	s.releaseHandle(h)
+	s.bytesWritten += PageSize
+
+	if err := s.io.SyncDir(s.fs); err != nil {
+		cleanupChunksLocked()
+		return err
+	}
+
+	// If a concurrent checkpoint with a higher SeqNum already committed while we
+	// yielded, discard our superseded chain without regressing state.
+	if seq <= s.ckptSeq[vshard] {
+		cleanupChunksLocked()
+		return nil
+	}
+
+	// New checkpoint chain is now 100% durable on disk. Swap pointers & retire old chain.
+	for i, m := range chunkMetas {
+		m.State = BlockStateSealed
+		m.ValidBytes = chunkValidBytes[i]
+		m.MaxEnqueueLSN = merged.CheckpointLSN
+	}
+
+	oldBlocks := s.ckptBlocks[vshard]
+	s.ckptBlocks[vshard] = chunkIDs
+	s.ckptData[vshard] = cloneCheckpointData(merged)
+	s.ckptSeq[vshard] = seq
+
+	if merged.CheckpointLSN > s.maxPersistedLSN {
+		s.maxPersistedLSN = merged.CheckpointLSN
+	}
+
+	for _, oldID := range oldBlocks {
+		s.freeBlockLocked(oldID, false)
+	}
+
+	// Pin all currently-live data blocks for vshard to the new durable checkpoint
+	// seq so they are never physically recycled before a newer checkpoint commits,
+	// and immediately recycle any blocks that were deferred for superseded checkpoints.
+	var deferred []uint32
+	for id, m := range s.blocks {
+		if m.VShard != vshard || m.BlockType == BlockTypeCheckpointMeta {
+			continue
+		}
+		switch m.State {
+		case BlockStateActive, BlockStateSealed:
+			m.CkptPinnedSeq = seq
+		case BlockStatePendingRecycle:
+			deferred = append(deferred, id)
+		}
+	}
+	sort.Slice(deferred, func(i, j int) bool { return deferred[i] < deferred[j] })
+	for _, id := range deferred {
+		if m, ok := s.blocks[id]; ok {
+			s.maybeRecycleDeferredLocked(m)
+		}
+	}
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in CheckpointData) CheckpointData {
+	out := cloneCheckpointData(in)
+
+	// Merge live pop offsets. LaneNormal tracks the single FIFO head/watermark per lane;
+	// LanePriority can pop out-of-order across segments so each partially consumed segment
+	// plus the lane watermark is tracked individually by (vshard, ptr, lane, seqNum).
+	type popKey struct {
+		vshard VShardID
+		ptr    PointerHash
+		lane   LaneID
+		seqNum uint64 // 0 for LaneNormal (singleton per lane); seg.seqNum for LanePriority
+	}
+	popByKey := make(map[popKey]PopOffsetEntry)
+	for _, po := range out.PopOffsets {
+		k := popKey{vshard: po.VShard, ptr: po.PointerHash, lane: po.Lane}
+		if po.Lane == LanePriority {
+			k.seqNum = po.SeqNum
+		}
+		if cur, ok := popByKey[k]; !ok || po.SeqNum > cur.SeqNum || (po.SeqNum == cur.SeqNum && po.ConsumedIdx > cur.ConsumedIdx) {
+			popByKey[k] = po
+		}
+	}
+
+	// Capture live segment consumption progress for vshard.
+	for k, st := range s.fifos {
+		if k.vshard != vshard {
+			continue
+		}
+		if k.lane == LanePriority {
+			for _, seg := range st.segs {
+				if !seg.live || seg.consumedIdx == 0 {
+					continue
+				}
+				pk := popKey{vshard: k.vshard, ptr: k.ptr, lane: k.lane, seqNum: seg.seqNum}
+				po := PopOffsetEntry{
+					VShard:      k.vshard,
+					PointerHash: k.ptr,
+					Lane:        k.lane,
+					BlockID:     seg.blockID,
+					BlockEpoch:  seg.blockEpoch,
+					SeqNum:      seg.seqNum,
+					SlotIdx:     seg.slotIdx,
+					ConsumedIdx: seg.consumedIdx,
+					ConsumedLSN: seg.consumedLSN,
+				}
+				if cur, ok := popByKey[pk]; !ok || po.ConsumedIdx > cur.ConsumedIdx {
+					popByKey[pk] = po
+				}
+			}
+			continue
+		}
+		var head *coldSegRef
+		for _, seg := range st.segs {
+			if seg.live {
+				head = seg
+				break
+			}
+		}
+		if head != nil && (head.consumedIdx > 0 || head.seqNum > 1) {
+			pk := popKey{vshard: k.vshard, ptr: k.ptr, lane: k.lane}
+			po := PopOffsetEntry{
+				VShard:      k.vshard,
+				PointerHash: k.ptr,
+				Lane:        k.lane,
+				BlockID:     head.blockID,
+				BlockEpoch:  head.blockEpoch,
+				SeqNum:      head.seqNum,
+				SlotIdx:     head.slotIdx,
+				ConsumedIdx: head.consumedIdx,
+				ConsumedLSN: head.consumedLSN,
+			}
+			if cur, ok := popByKey[pk]; !ok || po.SeqNum > cur.SeqNum || (po.SeqNum == cur.SeqNum && po.ConsumedIdx > cur.ConsumedIdx) {
+				popByKey[pk] = po
+			}
+		}
+	}
+
+	// Capture retired-segment sequence watermarks so drained 0x11 slots in still-live
+	// shared blocks are never resurrected on crash recovery. Never emit a watermark
+	// >= the lowest live segment's seqNum.
+	for k, wm := range s.popWatermarks {
+		if k.vshard != vshard || wm == 0 {
+			continue
+		}
+		if st := s.fifos[k]; st != nil {
+			for _, seg := range st.segs {
+				if seg.live {
+					if seg.seqNum <= wm {
+						if seg.seqNum > 0 {
+							wm = seg.seqNum - 1
+						} else {
+							wm = 0
+						}
+					}
+					break
+				}
+			}
+		}
+		if wm == 0 {
+			continue
+		}
+		pk := popKey{vshard: k.vshard, ptr: k.ptr, lane: k.lane}
+		if k.lane == LanePriority {
+			pk.seqNum = wm
+		}
+		if cur, ok := popByKey[pk]; ok && (cur.SeqNum > wm || (cur.SeqNum == wm && cur.ConsumedIdx == math.MaxUint32)) {
+			continue
+		}
+		popByKey[pk] = PopOffsetEntry{
+			VShard:      k.vshard,
+			PointerHash: k.ptr,
+			Lane:        k.lane,
+			SeqNum:      wm,
+			ConsumedIdx: math.MaxUint32,
+		}
+	}
+
+	out.PopOffsets = make([]PopOffsetEntry, 0, len(popByKey))
+	for _, po := range popByKey {
+		out.PopOffsets = append(out.PopOffsets, po)
+	}
+	sort.Slice(out.PopOffsets, func(i, j int) bool {
+		a, b := out.PopOffsets[i], out.PopOffsets[j]
+		if a.VShard != b.VShard {
+			return a.VShard < b.VShard
+		}
+		if a.PointerHash != b.PointerHash {
+			return a.PointerHash < b.PointerHash
+		}
+		if a.Lane != b.Lane {
+			return a.Lane < b.Lane
+		}
+		return a.SeqNum < b.SeqNum
+	})
+
+	// Merge live wheel fast-forward entries for vshard.
+	ffByBlock := make(map[uint32]WheelFastForwardEntry)
+	for _, ff := range out.WheelFastForwards {
+		ffByBlock[ff.BlockID] = ff
+	}
+	for blockID, ff := range s.wheelFastFwds {
+		if ff.VShard != vshard {
+			continue
+		}
+		if meta, ok := s.blocks[blockID]; ok && (meta.State == BlockStateActive || meta.State == BlockStateSealed) && meta.BlockEpoch == ff.BlockEpoch {
+			ffByBlock[blockID] = ff
+		}
+	}
+	out.WheelFastForwards = make([]WheelFastForwardEntry, 0, len(ffByBlock))
+	for _, ff := range ffByBlock {
+		out.WheelFastForwards = append(out.WheelFastForwards, ff)
+	}
+	sort.Slice(out.WheelFastForwards, func(i, j int) bool {
+		return out.WheelFastForwards[i].BlockID < out.WheelFastForwards[j].BlockID
+	})
+
+	// Merge mid-chain retired 0x11 shared-slab slots for vshard so recovery never
+	// resurrects dropped/canceled/defragged slots inside still-live shared blocks.
+	rsSet := make(map[retiredSlotKey]struct{}, len(out.RetiredSlots))
+	for _, rs := range out.RetiredSlots {
+		rsSet[retiredSlotKey{blockID: rs.BlockID, blockEpoch: rs.BlockEpoch, slotIdx: rs.SlotIdx}] = struct{}{}
+	}
+	for rk := range s.retiredSlots {
+		if meta, ok := s.blocks[rk.blockID]; ok &&
+			meta.VShard == vshard &&
+			meta.BlockEpoch == rk.blockEpoch &&
+			(meta.State == BlockStateActive || meta.State == BlockStateSealed || meta.State == BlockStatePendingRecycle) {
+			rsSet[rk] = struct{}{}
+		}
+	}
+	if len(rsSet) > 0 {
+		out.RetiredSlots = make([]RetiredSlotEntry, 0, len(rsSet))
+		for rk := range rsSet {
+			out.RetiredSlots = append(out.RetiredSlots, RetiredSlotEntry{
+				BlockID:    rk.blockID,
+				BlockEpoch: rk.blockEpoch,
+				SlotIdx:    rk.slotIdx,
+			})
+		}
+		sort.Slice(out.RetiredSlots, func(i, j int) bool {
+			a, b := out.RetiredSlots[i], out.RetiredSlots[j]
+			if a.BlockID != b.BlockID {
+				return a.BlockID < b.BlockID
+			}
+			if a.BlockEpoch != b.BlockEpoch {
+				return a.BlockEpoch < b.BlockEpoch
+			}
+			return a.SlotIdx < b.SlotIdx
+		})
+	} else {
+		out.RetiredSlots = nil
+	}
+
+	return out
+}
+
+// LatestCheckpoint returns a copy of the latest durable CheckpointData for vshard.
+func (s *ODirectFIFOWheelStore) LatestCheckpoint(vshard VShardID) (CheckpointData, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ckpt, ok := s.ckptData[vshard]
+	if !ok {
+		return CheckpointData{}, false
+	}
+	return cloneCheckpointData(ckpt), true
+}

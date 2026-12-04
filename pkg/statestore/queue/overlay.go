@@ -1,0 +1,532 @@
+package queue
+
+import (
+	"context"
+	"fmt"
+	"math/bits"
+	"sync"
+	"sync/atomic"
+
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+// Log is the shard's replicated WAL as the queue Table sees it on the primary.
+type Log interface {
+	// Stage appends one encoded payload and returns its staged LSN.
+	// Table holds qmu (QueueOrder) across Stage so overlay LSN order matches WAL
+	// order without gaps.
+	Stage(payload []byte) (Staged, error)
+	// Finish waits until the staged record is committed. Table calls Finish with
+	// zero locks held.
+	Finish(ctx context.Context, s Staged) error
+	// WaitCommitted blocks until lsn is committed.
+	WaitCommitted(ctx context.Context, lsn uint64) error
+}
+
+// Staged identifies one WAL record returned by Log.Stage.
+type Staged struct {
+	LSN    uint64
+	Seq    uint64
+	Append wal.StagedAppend
+	Record wal.Record
+}
+
+// Committer is the shard lifecycle boundary for replication, commit promotion,
+// truncation, and persisted-commit gating.
+type Committer interface {
+	AddReplicated(lsn uint64, payload []byte) error
+	AddReplicatedBounded(lsn uint64, payload []byte) error
+	AdvanceCommit(lsn uint64)
+	Apply(lsn uint64) error
+	Commit(lsn uint64) error
+	Truncate(lsn uint64)
+	SetPersistedCommitLSN(lsn uint64)
+}
+
+const (
+	overlayRecCost    = 256
+	overlayMinShift   = 8  // 256 B
+	overlayMaxShift   = 20 // 1 MiB
+	overlayMaxPayload = 1 << 25
+)
+
+type obuf struct {
+	b     []byte
+	class int
+}
+
+// applyOutcome holds the authoritative committed result of one WAL record,
+// populated synchronously inside applyRecordLocked and published via
+// overlayRec.outcome before the overlay reference is released.
+type applyOutcome struct {
+	err                 error
+	claimed             []ClaimedItem
+	scavenged           int
+	provisionalRequeued int
+	confirmedRequeued   int
+	droppedCanceled     int
+	scavengedIDs        []uint64
+	acked               bool
+}
+
+// overlayRec represents one staged or replicated WAL record (containing 1+
+// atomic mutations) awaiting commit promotion or truncation.
+//
+// Uncommitted records (lsn > committedLSN) live ONLY in the overlay linked list
+// and are completely invisible to ClaimBatch, HeadWindow, ReadyObserver, and
+// ColdQueueStore.
+type overlayRec struct {
+	lsn                uint64
+	buf                *obuf
+	payload            []byte
+	cost               int64
+	reservedArenaBytes atomic.Int64
+	refs               int32
+	hasCaller          bool
+	outcome            atomic.Pointer[applyOutcome]
+	next               *overlayRec
+}
+
+var (
+	overlayRecPool = sync.Pool{
+		New: func() any { return new(overlayRec) },
+	}
+	overlayBufPools [overlayMaxShift - overlayMinShift + 1]sync.Pool
+)
+
+func overlayBufClass(n int) int {
+	if n <= 1<<overlayMinShift {
+		return 0
+	}
+	return bits.Len(uint(n-1)) - overlayMinShift
+}
+
+func overlayBufCap(class int) int {
+	return 1 << (class + overlayMinShift)
+}
+
+func overlayBufSizeAndClass(n int) (size, class int) {
+	if n <= 1<<overlayMaxShift {
+		class = overlayBufClass(n)
+		return overlayBufCap(class), class
+	}
+	return n, -1
+}
+
+func getOverlayBuf(size, class int) *obuf {
+	if class < 0 {
+		return &obuf{b: make([]byte, 0, size), class: -1}
+	}
+	if b, ok := overlayBufPools[class].Get().(*obuf); ok {
+		return b
+	}
+	return &obuf{b: make([]byte, 0, size), class: class}
+}
+
+func putOverlayBuf(b *obuf) {
+	if b == nil {
+		return
+	}
+	if b.class < 0 {
+		b.b = nil
+		return
+	}
+	b.b = b.b[:0]
+	overlayBufPools[b.class].Put(b)
+}
+
+// prepareOverlayRec encodes muts into a pooled buffer BEFORE acquiring qmu
+// (QueueOrder), enforcing the overlay memory budget.
+func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec, error) {
+	if len(muts) == 0 {
+		return nil, ErrInvalidArg
+	}
+	wireLen := 0
+	for i := range muts {
+		wireLen += mutationWireLen(&muts[i])
+	}
+	if wireLen > overlayMaxPayload {
+		return nil, ErrInvalidArg
+	}
+	bufSize, class := overlayBufSizeAndClass(wireLen)
+	cost := int64(overlayRecCost) + int64(bufSize)
+	if t.overlayUsed.Add(cost) > t.overlayBudget {
+		t.overlayUsed.Add(-cost)
+		return nil, ErrOverlayFull
+	}
+
+	b := getOverlayBuf(bufSize, class)
+	p := AppendMutations(b.b[:0], muts)
+
+	r := overlayRecPool.Get().(*overlayRec)
+	r.lsn = 0
+	r.buf = b
+	r.payload = p
+	r.cost = cost
+	r.hasCaller = callerRef
+	r.reservedArenaBytes.Store(0)
+	r.outcome.Store(nil)
+	if callerRef {
+		r.refs = 2
+	} else {
+		r.refs = 1
+	}
+	r.next = nil
+	return r, nil
+}
+
+func (t *Table) releaseOverlayReserved(r *overlayRec) {
+	if r == nil {
+		return
+	}
+	if n := r.reservedArenaBytes.Swap(0); n > 0 {
+		t.arena.ReleaseReserved(n)
+	}
+}
+
+func (t *Table) releaseOverlayRec(r *overlayRec) {
+	if r == nil {
+		return
+	}
+	if atomic.AddInt32(&r.refs, -1) != 0 {
+		return
+	}
+	t.releaseOverlayReserved(r)
+	t.overlayUsed.Add(-r.cost)
+	if r.buf != nil {
+		putOverlayBuf(r.buf)
+	}
+	r.outcome.Store(nil)
+	*r = overlayRec{}
+	overlayRecPool.Put(r)
+}
+
+// enqueueOverlayLocked appends r to the LSN-ordered overlay list. Caller holds qmu.
+func (t *Table) enqueueOverlayLocked(r *overlayRec) {
+	if t.overlayTail == nil {
+		t.overlayHead = r
+	} else {
+		t.overlayTail.next = r
+	}
+	t.overlayTail = r
+	t.SetLastLSN(r.lsn)
+}
+
+// stagePreparedLocked stages an already-encoded overlayRec under qmu (QueueOrder).
+// Mutation encoding happened before calling this so qmu is held ONLY across
+// log.Stage and the O(1) linked-list append.
+func (t *Table) stagePreparedLocked(r *overlayRec) (Staged, error) {
+	t.qmu.Lock()
+	s, err := t.log.Stage(r.payload)
+	if err != nil {
+		t.qmu.Unlock()
+		r.refs = 1
+		t.releaseOverlayRec(r)
+		return Staged{}, err
+	}
+	r.lsn = s.LSN
+	t.enqueueOverlayLocked(r)
+	t.qmu.Unlock()
+	return s, nil
+}
+
+// AddReplicated validates and adds one replicated WAL payload to the overlay
+// without enforcing the budget (used during startup replay).
+func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
+	return t.addReplicated(lsn, payload, false)
+}
+
+// AddReplicatedBounded validates and adds one replicated WAL payload to the
+// overlay if it fits within the overlay budget, returning ErrOverlayFull
+// otherwise without mutating state.
+func (t *Table) AddReplicatedBounded(lsn uint64, payload []byte) error {
+	return t.addReplicated(lsn, payload, true)
+}
+
+func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	muts, err := DecodeMutations(t.replDecode[:0], payload)
+	if err != nil {
+		return err
+	}
+	t.replDecode = muts
+	clear(muts)
+
+	if lsn == 0 {
+		return fmt.Errorf("statestore/queue: replicated LSN must be > 0: %w", ErrInvalidArg)
+	}
+
+	bufSize, class := overlayBufSizeAndClass(len(payload))
+	cost := int64(overlayRecCost) + int64(bufSize)
+	if bounded {
+		if t.overlayUsed.Add(cost) > t.overlayBudget {
+			t.overlayUsed.Add(-cost)
+			return ErrOverlayFull
+		}
+	} else {
+		t.overlayUsed.Add(cost)
+	}
+
+	b := getOverlayBuf(bufSize, class)
+	p := append(b.b[:0], payload...)
+	r := overlayRecPool.Get().(*overlayRec)
+	r.lsn = lsn
+	r.buf = b
+	r.payload = p
+	r.cost = cost
+	r.refs = 1
+	r.hasCaller = false
+	r.outcome.Store(nil)
+	r.next = nil
+
+	t.qmu.Lock()
+	last := t.lastLSN.Load()
+	if lsn <= last {
+		t.qmu.Unlock()
+		t.releaseOverlayRec(r)
+		return fmt.Errorf("statestore/queue: replicated LSN %d at or below last LSN %d", lsn, last)
+	}
+	t.enqueueOverlayLocked(r)
+	t.qmu.Unlock()
+	return nil
+}
+
+// AdvanceCommit monotonically raises the in-memory commit point to at least lsn
+// and immediately promotes committed overlay records into volatile DRAM
+// (HeadWindow / L0 / InProg / Tracker / Tombstones / Parking / ReadyObserver)
+// with ZERO disk I/O so Enqueue -> Ready -> ClaimBatch has sub-microsecond
+// visibility.
+//
+// If applying a committed record fails arena allocation (ErrArenaFull), the
+// failed record remains at the head of the overlay, appliedLSN does NOT
+// advance, and LastApplyError() surfaces the failure until retried via Apply.
+func (t *Table) AdvanceCommit(lsn uint64) {
+	for {
+		c := t.committed.Load()
+		if lsn <= c || t.committed.CompareAndSwap(c, lsn) {
+			break
+		}
+	}
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+	_ = t.drainCommittedLocked(t.committed.Load())
+}
+
+// Apply drains committed overlay records up to min(lsn, committed) into
+// volatile DRAM and advances appliedLSN to target (handling trailing non-queue
+// WAL records cleanly). If any committed record fails arena allocation, Apply
+// returns the error without advancing appliedLSN so the WAL remains 100%
+// replayable.
+func (t *Table) Apply(lsn uint64) error {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	target := min(lsn, t.committed.Load())
+	if target == 0 {
+		return nil
+	}
+	if err := t.drainCommittedLocked(target); err != nil {
+		return err
+	}
+	if t.appliedLSN.Load() < target {
+		t.appliedLSN.Store(target)
+		t.SetLastLSN(target)
+	}
+	return nil
+}
+
+// waitOverlayOutcome returns the authoritative applyOutcome for a caller's
+// overlayRec once lsn has committed. If lsn has not yet been committed (e.g.
+// LocalLog AutoCommit=false or Shard StageOnly=true), returns nil. If lsn has
+// committed but drainCommittedLocked is blocked by an apply error (e.g.
+// ErrArenaFull on an earlier or current record), returns &applyOutcome{err: drainErr}
+// so callers never mistake a blocked apply for silent success.
+func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
+	if out := r.outcome.Load(); out != nil {
+		return out
+	}
+	if t.committed.Load() < lsn {
+		return nil
+	}
+	t.cmu.Lock()
+	drainErr := t.drainCommittedLocked(min(lsn, t.committed.Load()))
+	t.cmu.Unlock()
+	if out := r.outcome.Load(); out != nil {
+		return out
+	}
+	if drainErr != nil {
+		return &applyOutcome{err: drainErr}
+	}
+	return nil
+}
+
+// Commit raises the commit point to at least lsn and promotes all overlay
+// records up to lsn into volatile DRAM.
+func (t *Table) Commit(lsn uint64) error {
+	t.AdvanceCommit(lsn)
+	return t.Apply(lsn)
+}
+
+// Truncate drops every uncommitted overlay record with LSN > lsn in O(1)
+// without touching HeadWindow, L0, InProg, ReadyObserver, or ColdQueueStore.
+//
+// Floor guard: lsn is clamped to max(persistedCommitLSN, appliedLSN, checkpointLSN)
+// so Truncate never lowers committed or lastLSN below already-applied or
+// durably persisted commits.
+func (t *Table) Truncate(lsn uint64) {
+	_ = t.truncateImpl(lsn, false)
+}
+
+// TruncateStrict behaves like Truncate, except it returns
+// ErrTruncateBelowCommitted instead of clamping when lsn is strictly below
+// max(persistedCommitLSN, appliedLSN, checkpointLSN).
+func (t *Table) TruncateStrict(lsn uint64) error {
+	return t.truncateImpl(lsn, true)
+}
+
+func (t *Table) truncateImpl(lsn uint64, strict bool) error {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	floor := max(t.persistedCommitLSN.Load(), t.appliedLSN.Load(), t.checkpointLSN.Load())
+	if lsn < floor {
+		if strict {
+			return fmt.Errorf("%w: target %d < floor %d", ErrTruncateBelowCommitted, lsn, floor)
+		}
+		lsn = floor
+	}
+
+	t.qmu.Lock()
+	var keep *overlayRec
+	r := t.overlayHead
+	for r != nil && r.lsn <= lsn {
+		keep = r
+		r = r.next
+	}
+	dropFirst := r
+	if keep == nil {
+		t.overlayHead = nil
+	} else {
+		keep.next = nil
+	}
+	t.overlayTail = keep
+
+	for {
+		cur := t.lastLSN.Load()
+		if cur <= lsn || t.lastLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	for {
+		c := t.committed.Load()
+		if c <= lsn || t.committed.CompareAndSwap(c, lsn) {
+			break
+		}
+	}
+	t.qmu.Unlock()
+
+	// Release dropped uncommitted records and clear any pending claim reservations
+	// staged at LSN > lsn.
+	for p := dropFirst; p != nil; {
+		next := p.next
+		p.next = nil
+		t.releaseOverlayReserved(p)
+		t.releaseOverlayRec(p)
+		p = next
+	}
+	t.clearPendingAboveLSN(lsn)
+	return nil
+}
+
+// SetPersistedCommitLSN monotonically raises the persisted-commit LSN barrier.
+// All cold spills, flushes, and 0x13 checkpoints strictly gate on
+// lsn <= persistedCommitLSN.
+func (t *Table) SetPersistedCommitLSN(lsn uint64) {
+	for {
+		cur := t.persistedCommitLSN.Load()
+		if lsn <= cur || t.persistedCommitLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+// drainCommittedLocked pops committed overlay records up to target from the
+// overlay list and applies their mutations to volatile DRAM. Caller holds cmu.
+//
+// If applying a record returns a non-nil infrastructure error (e.g.,
+// ErrArenaFull), that record and all subsequent records are re-attached at the
+// head of the overlay list and appliedLSN is NOT advanced, preserving 100% WAL
+// replayability.
+func (t *Table) drainCommittedLocked(target uint64) error {
+	for {
+		t.qmu.Lock()
+		if t.overlayHead == nil || t.overlayHead.lsn > target {
+			t.qmu.Unlock()
+			return nil
+		}
+		first := t.overlayHead
+		last := first
+		for last.next != nil && last.next.lsn <= target {
+			last = last.next
+		}
+		t.overlayHead = last.next
+		if t.overlayHead == nil {
+			t.overlayTail = nil
+		}
+		last.next = nil
+		t.qmu.Unlock()
+
+		for r := first; r != nil; {
+			next := r.next
+			r.next = nil
+			muts, decErr := DecodeMutations(t.applyDecode[:0], r.payload)
+			if decErr == nil {
+				t.applyDecode = muts
+				out, applyErr := t.applyRecordLocked(r.lsn, muts, r.hasCaller)
+				clear(muts)
+				if applyErr != nil {
+					if r.hasCaller {
+						if out == nil {
+							out = &applyOutcome{err: applyErr}
+						} else if out.err == nil {
+							out.err = applyErr
+						}
+						r.outcome.Store(out)
+					}
+					errCopy := applyErr
+					t.lastApplyErr.Store(&errCopy)
+					// Re-attach r..last at the front of the overlay so a later
+					// Apply / AdvanceCommit retries them in exact LSN order.
+					r.next = next
+					t.qmu.Lock()
+					if t.overlayHead == nil {
+						t.overlayHead = r
+						t.overlayTail = last
+					} else {
+						last.next = t.overlayHead
+						t.overlayHead = r
+					}
+					t.qmu.Unlock()
+					return applyErr
+				}
+				t.lastApplyErr.Store(nil)
+				if r.hasCaller {
+					if out == nil {
+						out = &applyOutcome{}
+					}
+					r.outcome.Store(out)
+				}
+			} else if r.hasCaller {
+				r.outcome.Store(&applyOutcome{err: decErr})
+			}
+			if r.lsn > t.appliedLSN.Load() {
+				t.appliedLSN.Store(r.lsn)
+			}
+			t.releaseOverlayReserved(r)
+			t.releaseOverlayRec(r)
+			r = next
+		}
+	}
+}

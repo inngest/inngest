@@ -1,0 +1,1175 @@
+package coldqueue
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+)
+
+// Recover scans all qblk-*.dat files on disk, validates Page 0 + Page 1023 for
+// sealed blocks, forward-scans and truncates torn tails on unsealed blocks (with
+// fsyncgate re-dirty before Fdatasync), applies the latest valid 0x13 checkpoint
+// per vshard (PopOffsets and WheelFastForwards), sorts chains by SeqNum, and
+// restores BlockTable live accounting.
+func (s *ODirectFIFOWheelStore) Recover(ctx context.Context) error {
+	return s.recoverInternal(ctx, false)
+}
+
+func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstallMarker bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+
+	if !allowInstallMarker && s.fileExists(InstallMarkerFile) {
+		s.needsCatchup = true
+		return ErrNeedsCatchup
+	}
+
+	s.closeAllHandles()
+	s.resetInMemoryLocked()
+
+	names, err := s.fs.List()
+	if err != nil {
+		return fmt.Errorf("coldqueue: list dir for recovery: %w", err)
+	}
+
+	type blkFile struct {
+		id   uint32
+		name string
+	}
+	var files []blkFile
+	for _, name := range names {
+		if id, ok := parseBlockFileName(name); ok {
+			files = append(files, blkFile{id: id, name: name})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].id < files[j].id })
+
+	type recoveredCkptBlock struct {
+		hdr        BlockHeader
+		fileSize   int64
+		hasFooter  bool
+		footer     checkpointCommitFooter
+		corruptErr error
+	}
+	ckptBlocksByVShard := make(map[VShardID][]*recoveredCkptBlock)
+	var toRecycle []uint32
+	var maxBlockID uint32
+	var maxEpoch uint64
+
+	for _, bf := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if bf.id > maxBlockID {
+			maxBlockID = bf.id
+		}
+
+		h, err := s.acquireHandle(bf.id)
+		if err != nil {
+			return fmt.Errorf("coldqueue: open block %d during recovery: %w", bf.id, err)
+		}
+		fileSize, err := h.file.Size()
+		if err != nil {
+			s.releaseHandle(h)
+			return fmt.Errorf("coldqueue: stat block %d during recovery: %w", bf.id, err)
+		}
+
+		if fileSize < PageSize {
+			s.releaseHandle(h)
+			s.blocks[bf.id] = &BlockMeta{
+				BlockID: bf.id,
+				State:   BlockStatePendingRecycle,
+			}
+			toRecycle = append(toRecycle, bf.id)
+			continue
+		}
+
+		var page0 [PageSize]byte
+		n, err := s.preadFull(h.file, page0[:], 0)
+		s.bytesRead += int64(n)
+		if err != nil {
+			s.releaseHandle(h)
+			return fmt.Errorf("coldqueue: read page 0 of block %d: %w", bf.id, err)
+		}
+
+		hdr, err := decodeBlockHeaderPage(page0[:])
+		if err != nil {
+			s.releaseHandle(h)
+			if fileSize <= PageSize {
+				// Aborted/torn allocation before any data page was ever written.
+				s.blocks[bf.id] = &BlockMeta{
+					BlockID: bf.id,
+					State:   BlockStatePendingRecycle,
+				}
+				toRecycle = append(toRecycle, bf.id)
+				continue
+			}
+			return fmt.Errorf("coldqueue: corrupt page 0 of block %d: %w", bf.id, err)
+		}
+
+		if hdr.BlockID != bf.id {
+			s.releaseHandle(h)
+			if fileSize <= PageSize {
+				s.blocks[bf.id] = &BlockMeta{
+					BlockID:    bf.id,
+					BlockEpoch: hdr.BlockEpoch,
+					State:      BlockStatePendingRecycle,
+				}
+				toRecycle = append(toRecycle, bf.id)
+				continue
+			}
+			return fmt.Errorf("%w: block %d header BlockID=%d mismatch", ErrCorruptData, bf.id, hdr.BlockID)
+		}
+
+		if hdr.BlockEpoch > maxEpoch {
+			maxEpoch = hdr.BlockEpoch
+		}
+
+		switch hdr.BlockType {
+		case BlockTypeFree:
+			s.releaseHandle(h)
+			s.blocks[bf.id] = &BlockMeta{
+				BlockID:    bf.id,
+				BlockEpoch: hdr.BlockEpoch,
+				BlockType:  BlockTypeFree,
+				State:      BlockStateFree,
+			}
+			s.freeBlocks = append(s.freeBlocks, bf.id)
+
+		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
+			recErr := s.recoverDedicatedBlockLocked(h, fileSize, page0[:], hdr, &toRecycle)
+			s.releaseHandle(h)
+			if recErr != nil {
+				return recErr
+			}
+
+		case BlockTypeFIFOSharedSlab:
+			recErr := s.recoverSharedSlabBlockLocked(h, fileSize, page0[:], hdr, &toRecycle)
+			s.releaseHandle(h)
+			if recErr != nil {
+				return recErr
+			}
+
+		case BlockTypeCheckpointMeta:
+			rb := &recoveredCkptBlock{
+				hdr:      hdr,
+				fileSize: fileSize,
+			}
+			if fileSize >= BlockSize {
+				var page1023 [PageSize]byte
+				n, rerr := s.preadFull(h.file, page1023[:], int64(SealFooterPageIdx)*PageSize)
+				s.bytesRead += int64(n)
+				if rerr != nil {
+					s.releaseHandle(h)
+					return fmt.Errorf("coldqueue: read checkpoint commit page %d: %w", hdr.BlockID, rerr)
+				}
+				if !isAllZero(page1023[:]) {
+					cf, ferr := decodeCheckpointCommitPage(page1023[:], hdr.BlockEpoch)
+					if ferr != nil {
+						rb.corruptErr = fmt.Errorf("coldqueue: corrupt checkpoint commit footer on block %d: %w", hdr.BlockID, ferr)
+					} else {
+						rb.hasFooter = true
+						rb.footer = cf
+					}
+				}
+			}
+			s.releaseHandle(h)
+			ckptBlocksByVShard[hdr.VShardID] = append(ckptBlocksByVShard[hdr.VShardID], rb)
+
+		default:
+			s.releaseHandle(h)
+			if fileSize <= PageSize {
+				s.blocks[bf.id] = &BlockMeta{
+					BlockID:    bf.id,
+					BlockEpoch: hdr.BlockEpoch,
+					State:      BlockStatePendingRecycle,
+				}
+				toRecycle = append(toRecycle, bf.id)
+				continue
+			}
+			return fmt.Errorf("%w: unknown block type 0x%x on block %d", ErrCorruptData, hdr.BlockType, bf.id)
+		}
+	}
+
+	s.nextBlockID = maxBlockID + 1
+	if s.nextBlockID == 0 {
+		s.nextBlockID = 1
+	}
+	s.nextBlockEpoch = maxEpoch + 1
+	if s.nextBlockEpoch == 0 {
+		s.nextBlockEpoch = 1
+	}
+
+	// Select highest SeqNum complete valid (single- or multi-block chained) 0x13
+	// checkpoint per vshard; discard/recycle any incomplete higher SeqNum chains
+	// (mid-crash) and any superseded lower SeqNum chains.
+	var ckptVShards []VShardID
+	for vs := range ckptBlocksByVShard {
+		ckptVShards = append(ckptVShards, vs)
+	}
+	sort.Slice(ckptVShards, func(i, j int) bool { return ckptVShards[i] < ckptVShards[j] })
+
+	for _, vshard := range ckptVShards {
+		allBlocks := ckptBlocksByVShard[vshard]
+		bySeq := make(map[uint64][]*recoveredCkptBlock)
+		for _, rb := range allBlocks {
+			bySeq[rb.hdr.SeqNum] = append(bySeq[rb.hdr.SeqNum], rb)
+		}
+		seqs := make([]uint64, 0, len(bySeq))
+		for seq := range bySeq {
+			seqs = append(seqs, seq)
+		}
+		sort.Slice(seqs, func(i, j int) bool { return seqs[i] > seqs[j] })
+
+		var (
+			won             bool
+			winChain        []*recoveredCkptBlock
+			winData         CheckpointData
+			winSeq          uint64
+			winTotalBytes   uint32
+			firstCorruptErr error
+		)
+
+		for _, seq := range seqs {
+			group := bySeq[seq]
+			byID := make(map[uint32]*recoveredCkptBlock, len(group))
+			var commitBlocks []*recoveredCkptBlock
+			for _, rb := range group {
+				byID[rb.hdr.BlockID] = rb
+				if rb.corruptErr != nil && firstCorruptErr == nil {
+					firstCorruptErr = rb.corruptErr
+				}
+				if rb.hasFooter {
+					commitBlocks = append(commitBlocks, rb)
+				}
+			}
+			if len(commitBlocks) == 0 {
+				continue
+			}
+			sort.Slice(commitBlocks, func(i, j int) bool {
+				return commitBlocks[i].hdr.BlockEpoch > commitBlocks[j].hdr.BlockEpoch
+			})
+
+			for _, finalBlk := range commitBlocks {
+				cf := finalBlk.footer
+				totalChunks := int(cf.TotalChunks)
+				chain := make([]*recoveredCkptBlock, totalChunks)
+				seen := make(map[uint32]bool, totalChunks)
+				cur := finalBlk
+				chainOK := true
+				for c := totalChunks - 1; c >= 0; c-- {
+					if cur == nil || seen[cur.hdr.BlockID] {
+						chainOK = false
+						break
+					}
+					seen[cur.hdr.BlockID] = true
+					chain[c] = cur
+					if c < totalChunks-1 && cur.fileSize < int64(PageSize)+int64(ckptChunkCapacity) {
+						chainOK = false
+						break
+					}
+					if c == 0 {
+						if cur.hdr.PrevBlockID != NoPrevBlockID {
+							chainOK = false
+						}
+					} else {
+						cur = byID[cur.hdr.PrevBlockID]
+					}
+				}
+				if !chainOK {
+					continue
+				}
+
+				fullBuf := make([]byte, 0, int(cf.TotalBytes))
+				readOK := true
+				for c, blk := range chain {
+					wantBytes := ckptChunkCapacity
+					if c == totalChunks-1 {
+						wantBytes = int(cf.TotalBytes) - c*ckptChunkCapacity
+					}
+					if wantBytes <= 0 || wantBytes > ckptChunkCapacity {
+						readOK = false
+						break
+					}
+					alignedLen := ((wantBytes + PageSize - 1) / PageSize) * PageSize
+					if blk.fileSize < int64(PageSize)+int64(alignedLen) {
+						readOK = false
+						break
+					}
+					chHandle, aerr := s.acquireHandle(blk.hdr.BlockID)
+					if aerr != nil {
+						return fmt.Errorf("coldqueue: open checkpoint chunk block %d: %w", blk.hdr.BlockID, aerr)
+					}
+					chunkBuf := make([]byte, alignedLen)
+					rn, rerr := s.preadFull(chHandle.file, chunkBuf, PageSize)
+					s.releaseHandle(chHandle)
+					s.bytesRead += int64(rn)
+					if rerr != nil {
+						return fmt.Errorf("coldqueue: read checkpoint payload on block %d: %w", blk.hdr.BlockID, rerr)
+					}
+					fullBuf = append(fullBuf, chunkBuf[:wantBytes]...)
+				}
+				if !readOK || len(fullBuf) != int(cf.TotalBytes) {
+					continue
+				}
+
+				ckpt, derr := decodeCheckpointStream(fullBuf, seq, cf.PayloadCRC)
+				if derr != nil {
+					if firstCorruptErr == nil {
+						firstCorruptErr = fmt.Errorf("coldqueue: corrupt checkpoint payload on block %d: %w", finalBlk.hdr.BlockID, derr)
+					}
+					continue
+				}
+
+				won = true
+				winChain = chain
+				winData = ckpt
+				winSeq = seq
+				winTotalBytes = cf.TotalBytes
+				break
+			}
+			if won {
+				break
+			}
+		}
+
+		if !won {
+			if firstCorruptErr != nil {
+				return firstCorruptErr
+			}
+			for _, rb := range allBlocks {
+				s.blocks[rb.hdr.BlockID] = &BlockMeta{
+					BlockID:    rb.hdr.BlockID,
+					BlockEpoch: rb.hdr.BlockEpoch,
+					BlockType:  BlockTypeCheckpointMeta,
+					State:      BlockStatePendingRecycle,
+				}
+				toRecycle = append(toRecycle, rb.hdr.BlockID)
+			}
+			continue
+		}
+
+		winSet := make(map[uint32]bool, len(winChain))
+		chainIDs := make([]uint32, len(winChain))
+		for c, blk := range winChain {
+			winSet[blk.hdr.BlockID] = true
+			chainIDs[c] = blk.hdr.BlockID
+			validBytes := int64(ckptChunkCapacity)
+			if c == len(winChain)-1 {
+				validBytes = int64(winTotalBytes) - int64(c)*int64(ckptChunkCapacity)
+			}
+			s.blocks[blk.hdr.BlockID] = &BlockMeta{
+				BlockID:       blk.hdr.BlockID,
+				BlockEpoch:    blk.hdr.BlockEpoch,
+				BlockType:     BlockTypeCheckpointMeta,
+				State:         BlockStateSealed,
+				VShard:        vshard,
+				SeqNum:        winSeq,
+				CreatedAtMS:   s.clock.NowMS(),
+				ValidBytes:    validBytes,
+				MaxEnqueueLSN: winData.CheckpointLSN,
+			}
+		}
+		s.ckptBlocks[vshard] = chainIDs
+		s.ckptData[vshard] = cloneCheckpointData(winData)
+		s.ckptSeq[vshard] = winSeq
+		s.ckptAllocSeq[vshard] = winSeq
+		if winData.CheckpointLSN > s.maxPersistedLSN {
+			s.maxPersistedLSN = winData.CheckpointLSN
+		}
+
+		for _, rb := range allBlocks {
+			if winSet[rb.hdr.BlockID] {
+				continue
+			}
+			s.blocks[rb.hdr.BlockID] = &BlockMeta{
+				BlockID:    rb.hdr.BlockID,
+				BlockEpoch: rb.hdr.BlockEpoch,
+				BlockType:  BlockTypeCheckpointMeta,
+				State:      BlockStatePendingRecycle,
+			}
+			toRecycle = append(toRecycle, rb.hdr.BlockID)
+		}
+	}
+
+	// Apply RetiredSlots from latest valid 0x13 checkpoints BEFORE deduplicating
+	// segments so an already-retired older 0x11 slot can never beat a newer live
+	// slot in the same shared block.
+	for _, vs := range ckptVShards {
+		if ckpt, ok := s.ckptData[vs]; ok {
+			s.applyRecoveredRetiredSlotsLocked(ckpt)
+		}
+	}
+
+	// Deduplicate any segments sharing the same (owner, SeqNum) (crash mid-defrag);
+	// keep the higher BlockEpoch copy (breaking same-block ties by higher slotIdx)
+	// and retire the older one.
+	s.dedupRecoveredSegsLocked()
+
+	// Apply latest valid 0x13 checkpoints (WheelFastForwards & PopOffsets).
+	for _, vs := range ckptVShards {
+		if ckpt, ok := s.ckptData[vs]; ok {
+			s.applyRecoveredCheckpointLocked(ckpt)
+		}
+	}
+
+	// Sort all FIFO & Wheel segment chains by SeqNum ascending and compute derived state.
+	for _, st := range s.fifos {
+		sort.Slice(st.segs, func(i, j int) bool {
+			if st.segs[i].seqNum != st.segs[j].seqNum {
+				return st.segs[i].seqNum < st.segs[j].seqNum
+			}
+			return st.segs[i].blockEpoch < st.segs[j].blockEpoch
+		})
+		var maxSeq uint64
+		st.tier1Segs = 0
+		for _, seg := range st.segs {
+			if seg.seqNum > maxSeq {
+				maxSeq = seg.seqNum
+			}
+			if seg.blockType == BlockTypeFIFOSharedSlab {
+				st.tier1Segs++
+			}
+			if seg.maxEnqueueLSN > s.maxPersistedLSN {
+				s.maxPersistedLSN = seg.maxEnqueueLSN
+			}
+		}
+		if wm := s.popWatermarks[ptrLaneKey{vshard: st.vshard, ptr: st.ptr, lane: st.lane}]; wm > maxSeq {
+			maxSeq = wm
+		}
+		st.nextSeqNum = maxSeq + 1
+		st.tier2Bytes = computeFIFOTier2BytesLocked(st)
+	}
+
+	for _, wb := range s.wheel {
+		sort.Slice(wb.segs, func(i, j int) bool {
+			if wb.segs[i].seqNum != wb.segs[j].seqNum {
+				return wb.segs[i].seqNum < wb.segs[j].seqNum
+			}
+			return wb.segs[i].blockEpoch < wb.segs[j].blockEpoch
+		})
+		var maxSeq uint64
+		wb.tier1Segs = 0
+		for _, seg := range wb.segs {
+			if seg.seqNum > maxSeq {
+				maxSeq = seg.seqNum
+			}
+			if seg.blockType == BlockTypeFIFOSharedSlab {
+				wb.tier1Segs++
+			}
+			if seg.maxEnqueueLSN > s.maxPersistedLSN {
+				s.maxPersistedLSN = seg.maxEnqueueLSN
+			}
+		}
+		if wm := s.wheelSeqWatermarks[wheelBucketKey{vshard: wb.vshard, level: wb.level, bucketTimeSec: wb.bucketTimeSec}]; wm > maxSeq {
+			maxSeq = wm
+		}
+		wb.nextSeqNum = maxSeq + 1
+		wb.tier2Bytes = computeWheelTier2BytesLocked(wb)
+	}
+
+	// Physically recycle any aborted/empty/obsolete blocks collected above.
+	for _, bid := range toRecycle {
+		if meta, ok := s.blocks[bid]; ok && meta.State == BlockStatePendingRecycle {
+			s.recycleBlockLocked(meta)
+		}
+	}
+
+	// Pin all recovered live data blocks to their vshard's recovered durable
+	// checkpoint seq so subsequent crashes before the next checkpoint cannot
+	// lose data through premature physical recycling.
+	for _, meta := range s.blocks {
+		if meta.BlockType == BlockTypeCheckpointMeta {
+			continue
+		}
+		if meta.State == BlockStateActive || meta.State == BlockStateSealed {
+			if seq := s.ckptSeq[meta.VShard]; seq > 0 {
+				meta.CkptPinnedSeq = seq
+			}
+		}
+	}
+
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
+	s.blocks = make(map[uint32]*BlockMeta)
+	s.freeBlocks = nil
+	s.nextBlockID = 1
+	s.nextBlockEpoch = 1
+	s.fifos = make(map[ptrLaneKey]*ptrFIFOState)
+	s.parkedPtrs = make(map[ptrKey]bool)
+	s.popWatermarks = make(map[ptrLaneKey]uint64)
+	s.wheel = make(map[wheelBucketKey]*wheelBucketState)
+	s.wheelSeqWatermarks = make(map[wheelBucketKey]uint64)
+	s.activeShared = make(map[sharedActiveKey]*sharedBlockWriter)
+	s.stagingHead = nil
+	s.stagingTail = nil
+	s.stagingCount = 0
+	s.allocatedDedicatedBufs = 0
+	s.ckptBlocks = make(map[VShardID][]uint32)
+	s.ckptData = make(map[VShardID]CheckpointData)
+	s.ckptSeq = make(map[VShardID]uint64)
+	s.ckptAllocSeq = make(map[VShardID]uint64)
+	s.wheelFastFwds = make(map[uint32]WheelFastForwardEntry)
+	s.retiredSlots = make(map[retiredSlotKey]struct{})
+	s.maxPersistedLSN = 0
+	s.pins = make(map[uint64]*snapshotPin)
+}
+
+func (s *ODirectFIFOWheelStore) recoverDedicatedBlockLocked(
+	h *openHandle,
+	fileSize int64,
+	page0 []byte,
+	hdr BlockHeader,
+	toRecycle *[]uint32,
+) error {
+	// Fast path: check Page 1023 Seal Footer when block is full-sized.
+	// If Page 1023 is non-zero but fails CRC/epoch validation (e.g., torn Page-1023
+	// write after data pages were already Fdatasynced), fall back to forward-scanning
+	// Pages 1..1022 where every data page and item is individually CRC32C-verified.
+	if fileSize >= BlockSize {
+		var page1023 [PageSize]byte
+		n, err := s.preadFull(h.file, page1023[:], int64(SealFooterPageIdx)*PageSize)
+		s.bytesRead += int64(n)
+		if err != nil {
+			return fmt.Errorf("coldqueue: read seal footer of block %d: %w", hdr.BlockID, err)
+		}
+		if !isAllZero(page1023[:]) {
+			if footer, err := decodeSealFooterPage(page1023[:], hdr.BlockEpoch); err == nil {
+				s.registerRecoveredDedicatedLocked(hdr, footer.UsedPages, footer.TotalItemCount, int64(footer.TotalValidBytes),
+					footer.MinAtMS, footer.MaxAtMS, footer.MinGroupTS, footer.MaxGroupTS,
+					footer.MinEnqueueLSN, footer.MaxEnqueueLSN)
+				return nil
+			}
+		}
+	}
+
+	// Unsealed block (or torn Page 1023 fallback): forward-scan Pages 1..1022, stopping
+	// at first epoch/CRC mismatch or incomplete trailing record, then trim/truncate
+	// any torn tail with fsyncgate re-dirty.
+	maxPages := int((fileSize - PageSize) / PageSize)
+	if maxPages > DataPagesPerBlock {
+		maxPages = DataPagesPerBlock
+	}
+
+	var validPagesData [][]byte
+	for p := uint16(1); int(p) <= maxPages; p++ {
+		pageBuf := make([]byte, PageSize)
+		n, err := s.preadFull(h.file, pageBuf, int64(p)*PageSize)
+		s.bytesRead += int64(n)
+		if err != nil || n < PageSize {
+			break
+		}
+		if _, err := decodePageFrame(pageBuf, hdr.BlockEpoch, p); err != nil {
+			break
+		}
+		validPagesData = append(validPagesData, pageBuf)
+	}
+
+	// Parse complete ColdItem records from validPagesData, keeping exact per-record
+	// offsets so a torn multi-page record at the tail never leaves totalItems out
+	// of sync with the committed pages on disk.
+	var stream []byte
+	pageEndStreamLen := make([]int, len(validPagesData))
+	for i, pg := range validPagesData {
+		validBytes := int(uint16(pg[16]) | uint16(pg[17])<<8)
+		stream = append(stream, pg[PageFrameSize:PageFrameSize+validBytes]...)
+		pageEndStreamLen[i] = len(stream)
+	}
+
+	type parsedRec struct {
+		startOff int
+		endOff   int
+		item     ColdItem
+	}
+	var parsed []parsedRec
+	off := 0
+	lastCompleteOff := 0
+	for off < len(stream) {
+		it, n, err := decodeColdItem(stream[off:])
+		if err != nil {
+			break
+		}
+		parsed = append(parsed, parsedRec{startOff: off, endOff: off + n, item: it})
+		off += n
+		lastCompleteOff = off
+	}
+
+	// Locate the exact page containing the end of the last complete record, trim any
+	// partial trailing multi-page record prefix from that page, and compute metadata
+	// strictly from the committed items in pages 1..commitPages.
+	commitPages := uint16(0)
+	trimmedLastPage := false
+	if lastCompleteOff > 0 {
+		lastIdx := -1
+		for i, endLen := range pageEndStreamLen {
+			if lastCompleteOff <= endLen {
+				lastIdx = i
+				break
+			}
+		}
+		if lastIdx >= 0 {
+			commitPages = uint16(lastIdx + 1)
+			pageStartOff := 0
+			if lastIdx > 0 {
+				pageStartOff = pageEndStreamLen[lastIdx-1]
+			}
+			oldValidBytes := pageEndStreamLen[lastIdx] - pageStartOff
+			newValidBytes := lastCompleteOff - pageStartOff
+			if newValidBytes < oldValidBytes {
+				lastPg := validPagesData[lastIdx]
+				clear(lastPg[PageFrameSize+newValidBytes:])
+				firstRecOff := NoFirstRecOff
+				var pageItems uint16
+				pageMaxAtMS := int64(math.MinInt64)
+				for _, pr := range parsed {
+					if pr.startOff >= pageStartOff && pr.startOff < lastCompleteOff {
+						if firstRecOff == NoFirstRecOff {
+							firstRecOff = uint16(pr.startOff - pageStartOff)
+						}
+						pageItems++
+						if pr.item.AtMS > pageMaxAtMS {
+							pageMaxAtMS = pr.item.AtMS
+						}
+					}
+				}
+				encodePageFrame(lastPg, PageFrame{
+					BlockEpoch:  hdr.BlockEpoch,
+					PageIdx:     commitPages,
+					FirstRecOff: firstRecOff,
+					ValidBytes:  uint16(newValidBytes),
+					ItemCount:   pageItems,
+					MaxAtMS:     pageMaxAtMS,
+				})
+				trimmedLastPage = true
+			}
+		}
+	}
+
+	var totalItems uint32
+	var totalValidBytes int64
+	minAtMS := EmptyWatermarkMS
+	maxAtMS := int64(math.MinInt64)
+	minGroupTS := int64(math.MaxInt64)
+	maxGroupTS := int64(0)
+	minLSN := uint64(math.MaxUint64)
+	var maxLSN uint64
+
+	if commitPages > 0 {
+		for _, pr := range parsed {
+			if pr.endOff > lastCompleteOff {
+				break
+			}
+			it := pr.item
+			totalItems++
+			if it.AtMS < minAtMS {
+				minAtMS = it.AtMS
+			}
+			if it.AtMS > maxAtMS {
+				maxAtMS = it.AtMS
+			}
+			gts := GroupTimestampMS(it.GroupID)
+			if gts < minGroupTS {
+				minGroupTS = gts
+			}
+			if gts > maxGroupTS {
+				maxGroupTS = gts
+			}
+			effLSN := effectiveItemLSN(it)
+			if effLSN < minLSN {
+				minLSN = effLSN
+			}
+			if effLSN > maxLSN {
+				maxLSN = effLSN
+			}
+		}
+		totalValidBytes = int64(lastCompleteOff)
+	}
+
+	cleanSize := int64(commitPages+1) * PageSize
+	if fileSize > cleanSize || trimmedLastPage {
+		if fileSize > cleanSize {
+			if err := s.io.Truncate(h.file, cleanSize); err != nil {
+				return fmt.Errorf("coldqueue: truncate torn tail on block %d: %w", hdr.BlockID, err)
+			}
+		}
+		// Fsyncgate safety: write/re-dirty the last valid page (or Page 0) before Fdatasync.
+		if commitPages >= 1 {
+			if err := s.pwriteFull(h.file, validPagesData[commitPages-1], int64(commitPages)*PageSize); err != nil {
+				return err
+			}
+			s.bytesWritten += PageSize
+		} else {
+			if err := s.pwriteFull(h.file, page0, 0); err != nil {
+				return err
+			}
+			s.bytesWritten += PageSize
+		}
+		if err := s.io.Fdatasync(h.file); err != nil {
+			return err
+		}
+	}
+
+	if totalItems == 0 || commitPages == 0 {
+		s.blocks[hdr.BlockID] = &BlockMeta{
+			BlockID:    hdr.BlockID,
+			BlockEpoch: hdr.BlockEpoch,
+			BlockType:  hdr.BlockType,
+			State:      BlockStatePendingRecycle,
+		}
+		*toRecycle = append(*toRecycle, hdr.BlockID)
+		return nil
+	}
+
+	s.registerRecoveredDedicatedLocked(hdr, commitPages, totalItems, totalValidBytes,
+		minAtMS, maxAtMS, minGroupTS, maxGroupTS, minLSN, maxLSN)
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) registerRecoveredDedicatedLocked(
+	hdr BlockHeader,
+	usedPages uint16,
+	totalItems uint32,
+	validBytes int64,
+	minAtMS, maxAtMS int64,
+	minGroupTS, maxGroupTS int64,
+	minLSN, maxLSN uint64,
+) {
+	ownerKind := SlotOwnerFIFO
+	if hdr.BlockType == BlockTypeWheelBucket {
+		ownerKind = SlotOwnerWheel
+	}
+	seg := &coldSegRef{
+		blockID:       hdr.BlockID,
+		blockEpoch:    hdr.BlockEpoch,
+		blockType:     hdr.BlockType,
+		seqNum:        hdr.SeqNum,
+		vshard:        hdr.VShardID,
+		ownerKind:     ownerKind,
+		ptr:           hdr.PointerHash,
+		lane:          hdr.LaneID,
+		wheelLevel:    hdr.WheelLevel,
+		bucketTimeSec: hdr.BucketTimeSec,
+		minAtMS:       minAtMS,
+		maxAtMS:       maxAtMS,
+		minGroupTS:    minGroupTS,
+		maxGroupTS:    maxGroupTS,
+		minEnqueueLSN: minLSN,
+		maxEnqueueLSN: maxLSN,
+		totalItems:    totalItems,
+		validBytes:    validBytes,
+		usedPages:     usedPages,
+		sealed:        true,
+		live:          true,
+	}
+	meta := &BlockMeta{
+		BlockID:       hdr.BlockID,
+		BlockEpoch:    hdr.BlockEpoch,
+		BlockType:     hdr.BlockType,
+		State:         BlockStateSealed,
+		VShard:        hdr.VShardID,
+		PointerHash:   hdr.PointerHash,
+		Lane:          hdr.LaneID,
+		Flags:         hdr.Flags,
+		WheelLevel:    hdr.WheelLevel,
+		BucketTimeSec: hdr.BucketTimeSec,
+		SeqNum:        hdr.SeqNum,
+		CreatedAtMS:   s.clock.NowMS(),
+		MinAtMS:       minAtMS,
+		MaxAtMS:       maxAtMS,
+		MinGroupTS:    minGroupTS,
+		MaxGroupTS:    maxGroupTS,
+		MinEnqueueLSN: minLSN,
+		MaxEnqueueLSN: maxLSN,
+		TotalItems:    int32(totalItems),
+		LiveItems:     int32(totalItems),
+		ValidBytes:    validBytes,
+		UsedPages:     usedPages,
+		Seg:           seg,
+	}
+	s.blocks[hdr.BlockID] = meta
+
+	if ownerKind == SlotOwnerFIFO {
+		st := s.getOrCreateFIFOLocked(hdr.VShardID, hdr.PointerHash, hdr.LaneID, false)
+		st.segs = append(st.segs, seg)
+	} else {
+		wb := s.getOrCreateWheelBucketLocked(hdr.VShardID, hdr.WheelLevel, hdr.BucketTimeSec)
+		wb.segs = append(wb.segs, seg)
+	}
+}
+
+func (s *ODirectFIFOWheelStore) recoverSharedSlabBlockLocked(
+	h *openHandle,
+	fileSize int64,
+	page0 []byte,
+	hdr BlockHeader,
+	toRecycle *[]uint32,
+) error {
+	parked := (hdr.Flags & BlockFlagParked) != 0
+
+	// Fast path: sealed 0x11 block with Page 1023 Slot Directory.
+	// If Page 1023 is non-zero but fails CRC/epoch validation (e.g., torn Page-1023
+	// write after slots were already Fdatasynced), fall back to forward-scanning
+	// Slots 0..61 where every slot and item is individually CRC32C-verified.
+	if fileSize >= BlockSize {
+		var page1023 [PageSize]byte
+		n, err := s.preadFull(h.file, page1023[:], int64(SealFooterPageIdx)*PageSize)
+		s.bytesRead += int64(n)
+		if err != nil {
+			return fmt.Errorf("coldqueue: read slot dir of block %d: %w", hdr.BlockID, err)
+		}
+		if !isAllZero(page1023[:]) {
+			if _, entries, err := decodeSlotDirPage(page1023[:], hdr.BlockEpoch); err == nil {
+				if len(entries) == 0 {
+					s.blocks[hdr.BlockID] = &BlockMeta{
+						BlockID:    hdr.BlockID,
+						BlockEpoch: hdr.BlockEpoch,
+						BlockType:  BlockTypeFIFOSharedSlab,
+						State:      BlockStatePendingRecycle,
+					}
+					*toRecycle = append(*toRecycle, hdr.BlockID)
+					return nil
+				}
+				meta := &BlockMeta{
+					BlockID:       hdr.BlockID,
+					BlockEpoch:    hdr.BlockEpoch,
+					BlockType:     BlockTypeFIFOSharedSlab,
+					State:         BlockStateSealed,
+					VShard:        hdr.VShardID,
+					Flags:         hdr.Flags,
+					CreatedAtMS:   s.clock.NowMS(),
+					MinAtMS:       EmptyWatermarkMS,
+					MaxAtMS:       math.MinInt64,
+					MinGroupTS:    math.MaxInt64,
+					MaxGroupTS:    0,
+					MinEnqueueLSN: math.MaxUint64,
+				}
+				for i, e := range entries {
+					minLSN := e.MaxEnqueueLSN - uint64(e.LSNSpan)
+					if e.LSNSpan == slotDirLSNSpanMax {
+						// Fallback: read slot header for exact MinEnqueueLSN when LSN span >= 2^32.
+						var slotPage [PageSize]byte
+						slotOff := int64(PageSize) + int64(i)*SharedSlotSize
+						if rn, rerr := s.preadFull(h.file, slotPage[:], slotOff); rerr == nil && rn == PageSize {
+							s.bytesRead += int64(rn)
+							minLSN = uint64(slotPage[72]) | uint64(slotPage[73])<<8 | uint64(slotPage[74])<<16 |
+								uint64(slotPage[75])<<24 | uint64(slotPage[76])<<32 | uint64(slotPage[77])<<40 |
+								uint64(slotPage[78])<<48 | uint64(slotPage[79])<<56
+						}
+					}
+					s.attachRecoveredSharedSlotLocked(meta, uint16(i), parked, e.OwnerKind, e.LaneOrLevel, e.VShard,
+						e.OwnerKey, e.SeqNum, e.MinAtMS, e.MaxAtMS, e.MinGroupTS, e.MaxGroupTS,
+						minLSN, e.MaxEnqueueLSN, uint32(e.ItemCount), int64(e.ValidBytes))
+				}
+				s.blocks[hdr.BlockID] = meta
+				return nil
+			}
+		}
+	}
+
+	// Unsealed 0x11 block: forward-scan 64 KiB slots stopping at first epoch/CRC mismatch.
+	maxSlots := int((fileSize - PageSize) / SharedSlotSize)
+	if maxSlots > SharedSlotsPerBlock {
+		maxSlots = SharedSlotsPerBlock
+	}
+
+	var validHdrs []SharedSlotHeader
+	var lastSlotFirstPage []byte
+	for slotIdx := 0; slotIdx < maxSlots; slotIdx++ {
+		slotBuf := make([]byte, SharedSlotSize)
+		slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
+		n, err := s.preadFull(h.file, slotBuf, slotOff)
+		s.bytesRead += int64(n)
+		if err != nil || n < SharedSlotSize {
+			break
+		}
+		sh, err := decodeSharedSlotHeader(slotBuf, hdr.BlockEpoch, uint16(slotIdx))
+		if err != nil {
+			break
+		}
+		if _, err := decodeColdItemStream(slotBuf[SlotHeaderSize : SlotHeaderSize+int(sh.ValidBytes)]); err != nil {
+			break
+		}
+		validHdrs = append(validHdrs, sh)
+		lastSlotFirstPage = append([]byte(nil), slotBuf[:PageSize]...)
+	}
+
+	cleanSize := int64(PageSize) + int64(len(validHdrs))*SharedSlotSize
+	if fileSize > cleanSize {
+		if err := s.io.Truncate(h.file, cleanSize); err != nil {
+			return fmt.Errorf("coldqueue: truncate torn shared block %d: %w", hdr.BlockID, err)
+		}
+		if len(validHdrs) > 0 {
+			lastSlotOff := int64(PageSize) + int64(len(validHdrs)-1)*SharedSlotSize
+			if err := s.pwriteFull(h.file, lastSlotFirstPage, lastSlotOff); err != nil {
+				return err
+			}
+			s.bytesWritten += PageSize
+		} else {
+			if err := s.pwriteFull(h.file, page0, 0); err != nil {
+				return err
+			}
+			s.bytesWritten += PageSize
+		}
+		if err := s.io.Fdatasync(h.file); err != nil {
+			return err
+		}
+	}
+
+	if len(validHdrs) == 0 {
+		s.blocks[hdr.BlockID] = &BlockMeta{
+			BlockID:    hdr.BlockID,
+			BlockEpoch: hdr.BlockEpoch,
+			BlockType:  BlockTypeFIFOSharedSlab,
+			State:      BlockStatePendingRecycle,
+		}
+		*toRecycle = append(*toRecycle, hdr.BlockID)
+		return nil
+	}
+
+	meta := &BlockMeta{
+		BlockID:       hdr.BlockID,
+		BlockEpoch:    hdr.BlockEpoch,
+		BlockType:     BlockTypeFIFOSharedSlab,
+		State:         BlockStateSealed, // closed to new appends on recovery
+		VShard:        hdr.VShardID,
+		Flags:         hdr.Flags,
+		CreatedAtMS:   s.clock.NowMS(),
+		MinAtMS:       EmptyWatermarkMS,
+		MaxAtMS:       math.MinInt64,
+		MinGroupTS:    math.MaxInt64,
+		MaxGroupTS:    0,
+		MinEnqueueLSN: math.MaxUint64,
+	}
+	for i, sh := range validHdrs {
+		ownerKey := uint64(sh.PointerHash)
+		if sh.OwnerKind == SlotOwnerWheel {
+			ownerKey = uint64(sh.BucketTimeSec)
+		}
+		s.attachRecoveredSharedSlotLocked(meta, uint16(i), parked, sh.OwnerKind, sh.LaneOrLevel, sh.VShard,
+			ownerKey, sh.SeqNum, sh.MinAtMS, sh.MaxAtMS, sh.MinGroupTS, sh.MaxGroupTS,
+			sh.MinEnqueueLSN, sh.MaxEnqueueLSN, sh.ItemCount, int64(sh.ValidBytes))
+	}
+	s.blocks[hdr.BlockID] = meta
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) attachRecoveredSharedSlotLocked(
+	meta *BlockMeta,
+	slotIdx uint16,
+	parked bool,
+	ownerKind uint8,
+	laneOrLevel uint8,
+	vshard VShardID,
+	ownerKey uint64,
+	seqNum uint64,
+	minAtMS, maxAtMS int64,
+	minGroupTS, maxGroupTS int64,
+	minLSN, maxLSN uint64,
+	itemCount uint32,
+	validBytes int64,
+) {
+	seg := &coldSegRef{
+		blockID:       meta.BlockID,
+		blockEpoch:    meta.BlockEpoch,
+		blockType:     BlockTypeFIFOSharedSlab,
+		slotIdx:       slotIdx,
+		seqNum:        seqNum,
+		vshard:        vshard,
+		ownerKind:     ownerKind,
+		parked:        parked,
+		minAtMS:       minAtMS,
+		maxAtMS:       maxAtMS,
+		minGroupTS:    minGroupTS,
+		maxGroupTS:    maxGroupTS,
+		minEnqueueLSN: minLSN,
+		maxEnqueueLSN: maxLSN,
+		totalItems:    itemCount,
+		validBytes:    validBytes,
+		sealed:        true,
+		live:          true,
+	}
+	if ownerKind == SlotOwnerFIFO {
+		seg.ptr = PointerHash(ownerKey)
+		seg.lane = LaneID(laneOrLevel)
+		st := s.getOrCreateFIFOLocked(vshard, seg.ptr, seg.lane, parked)
+		st.segs = append(st.segs, seg)
+	} else {
+		seg.wheelLevel = laneOrLevel
+		seg.bucketTimeSec = int64(ownerKey)
+		wb := s.getOrCreateWheelBucketLocked(vshard, seg.wheelLevel, seg.bucketTimeSec)
+		wb.segs = append(wb.segs, seg)
+	}
+
+	meta.Slots[slotIdx] = seg
+	meta.TotalSlots++
+	meta.LiveSlots++
+	meta.TotalItems += int32(itemCount)
+	meta.LiveItems += int32(itemCount)
+	meta.ValidBytes += validBytes
+	if minAtMS < meta.MinAtMS {
+		meta.MinAtMS = minAtMS
+	}
+	if maxAtMS > meta.MaxAtMS {
+		meta.MaxAtMS = maxAtMS
+	}
+	if minGroupTS < meta.MinGroupTS {
+		meta.MinGroupTS = minGroupTS
+	}
+	if maxGroupTS > meta.MaxGroupTS {
+		meta.MaxGroupTS = maxGroupTS
+	}
+	if minLSN < meta.MinEnqueueLSN {
+		meta.MinEnqueueLSN = minLSN
+	}
+	if maxLSN > meta.MaxEnqueueLSN {
+		meta.MaxEnqueueLSN = maxLSN
+	}
+}
+
+func segIsNewer(cand, cur *coldSegRef) bool {
+	if cand.blockEpoch != cur.blockEpoch {
+		return cand.blockEpoch > cur.blockEpoch
+	}
+	return cand.slotIdx > cur.slotIdx
+}
+
+func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
+	for _, st := range s.fifos {
+		bySeq := make(map[uint64]*coldSegRef, len(st.segs))
+		var losers []*coldSegRef
+		for _, seg := range st.segs {
+			if !seg.live {
+				continue
+			}
+			if prev, exists := bySeq[seg.seqNum]; exists {
+				if segIsNewer(seg, prev) {
+					losers = append(losers, prev)
+					bySeq[seg.seqNum] = seg
+				} else {
+					losers = append(losers, seg)
+				}
+			} else {
+				bySeq[seg.seqNum] = seg
+			}
+		}
+		for _, loser := range losers {
+			s.retireSegImmediateLocked(loser)
+		}
+	}
+
+	for _, wb := range s.wheel {
+		bySeq := make(map[uint64]*coldSegRef, len(wb.segs))
+		var losers []*coldSegRef
+		for _, seg := range wb.segs {
+			if !seg.live {
+				continue
+			}
+			if prev, exists := bySeq[seg.seqNum]; exists {
+				if segIsNewer(seg, prev) {
+					losers = append(losers, prev)
+					bySeq[seg.seqNum] = seg
+				} else {
+					losers = append(losers, seg)
+				}
+			} else {
+				bySeq[seg.seqNum] = seg
+			}
+		}
+		for _, loser := range losers {
+			s.retireSegImmediateLocked(loser)
+		}
+	}
+}
+
+func (s *ODirectFIFOWheelStore) applyRecoveredRetiredSlotsLocked(ckpt CheckpointData) {
+	// Retire any mid-chain dropped/canceled/defragged/deferred 0x11 slots inside
+	// still-live shared blocks so they never resurrect or shadow newer slots.
+	for _, rs := range ckpt.RetiredSlots {
+		meta, ok := s.blocks[rs.BlockID]
+		if !ok || meta.BlockType != BlockTypeFIFOSharedSlab || meta.BlockEpoch != rs.BlockEpoch {
+			continue
+		}
+		if int(rs.SlotIdx) >= SharedSlotsPerBlock {
+			continue
+		}
+		s.recordRetiredSlotLocked(rs.BlockID, rs.BlockEpoch, rs.SlotIdx)
+		if seg := meta.Slots[rs.SlotIdx]; seg != nil && seg.live {
+			s.retireSegImmediateLocked(seg)
+		}
+	}
+}
+
+func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointData) {
+	// 1. Apply WheelFastForwards (relocate 0x12 blocks without touching Page 0).
+	for _, ff := range ckpt.WheelFastForwards {
+		meta, ok := s.blocks[ff.BlockID]
+		if !ok || meta.BlockType != BlockTypeWheelBucket || meta.BlockEpoch != ff.BlockEpoch || meta.Seg == nil || !meta.Seg.live {
+			continue
+		}
+		seg := meta.Seg
+		if seg.wheelLevel != ff.WheelLevel || seg.bucketTimeSec != ff.BucketTimeSec {
+			s.unlinkSegLocked(seg)
+			seg.wheelLevel = ff.WheelLevel
+			seg.bucketTimeSec = ff.BucketTimeSec
+			meta.WheelLevel = ff.WheelLevel
+			meta.BucketTimeSec = ff.BucketTimeSec
+			dstWB := s.getOrCreateWheelBucketLocked(ff.VShard, ff.WheelLevel, ff.BucketTimeSec)
+			dstWB.segs = append(dstWB.segs, seg)
+		}
+		s.wheelFastFwds[ff.BlockID] = ff
+	}
+
+	// 2. Apply PopOffsets (advance consumedIdx and retire already-drained earlier segments).
+	for _, po := range ckpt.PopOffsets {
+		k := ptrLaneKey{vshard: po.VShard, ptr: po.PointerHash, lane: po.Lane}
+		if po.ConsumedIdx == math.MaxUint32 {
+			if po.SeqNum > s.popWatermarks[k] {
+				s.popWatermarks[k] = po.SeqNum
+			}
+		} else if po.Lane == LaneNormal && po.SeqNum > 1 && po.SeqNum-1 > s.popWatermarks[k] {
+			s.popWatermarks[k] = po.SeqNum - 1
+		}
+
+		st := s.fifos[k]
+		if st == nil {
+			continue
+		}
+		segsCopy := append([]*coldSegRef(nil), st.segs...)
+		for _, seg := range segsCopy {
+			if !seg.live {
+				continue
+			}
+			if seg.seqNum < po.SeqNum {
+				if po.Lane == LaneNormal || po.ConsumedIdx == math.MaxUint32 {
+					s.retireSegImmediateLocked(seg)
+				}
+				continue
+			}
+			if seg.seqNum == po.SeqNum {
+				if po.ConsumedIdx == math.MaxUint32 || po.ConsumedIdx >= seg.totalItems {
+					s.retireSegImmediateLocked(seg)
+				} else if seg.blockID == po.BlockID && seg.blockEpoch == po.BlockEpoch && seg.slotIdx == po.SlotIdx {
+					if po.ConsumedIdx > seg.consumedIdx {
+						seg.consumedIdx = po.ConsumedIdx
+					}
+					if po.ConsumedLSN > seg.consumedLSN {
+						seg.consumedLSN = po.ConsumedLSN
+					}
+					if meta, ok := s.blocks[seg.blockID]; ok {
+						s.clampBlockLiveItemsLocked(meta)
+					}
+				}
+			}
+		}
+	}
+}

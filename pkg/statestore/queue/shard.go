@@ -1,0 +1,1366 @@
+package queue
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+// DefaultQueueRecordType is the default WAL RecordType used by queue.Shard
+// when ShardOptions.RecordType is zero.
+const DefaultQueueRecordType wal.RecordType = 18
+
+// ShardOptions configures a queue.Shard lifecycle owner connecting a *wal.WAL,
+// optional *wal.NodeWALCoordinator, *queue.Table, and coldqueue.ColdQueueStore.
+type ShardOptions struct {
+	ShardID    uint32
+	VShard     coldqueue.VShardID
+	WAL        *wal.WAL
+	WALCoord   *wal.NodeWALCoordinator
+	Cold       coldqueue.ColdQueueStore
+	Clock      sys.Clock
+	Observer   ReadyObserver
+	RecordType wal.RecordType
+	Term       uint64
+
+	StartFenced bool
+	// CommitTracking makes Log.Finish wait for external AdvanceCommit calls
+	// (replicated quorum commit mode) instead of auto-committing on local WAL
+	// durability.
+	CommitTracking bool
+	// StageOnly makes Log.Finish return after local WAL durability without
+	// advancing commit (useful for deterministic pipeline/truncation tests).
+	StageOnly bool
+	// AutoPersist makes single-node auto-commit also call PersistCommit during
+	// Log.Finish. When false (default), Finish promotes volatile DRAM via
+	// AdvanceCommit with zero wal.ckpt I/O.
+	AutoPersist bool
+
+	// Table tuning options forwarded to NewTable.
+	OverlayBytes            int64
+	MaxHotDRAMBytes         int64
+	ArenaMaxBytes           int64
+	MaxKHot                 int
+	MinKHot                 int
+	L0SlotMaxBytes          int64
+	MaxParkTTLMS            int64
+	DefaultProvisionalTTLMS int64
+	DefaultLeaseTTLMS       int64
+	PoisonOnFree            bool
+}
+
+// Shard is the single lifecycle owner for one queue shard, owning its *wal.WAL
+// binding, optional *wal.NodeWALCoordinator registration, *Table, and
+// coldqueue.ColdQueueStore.
+//
+// Locking follows pkg/statestore/internal/lockrank/ranks.go strictly:
+//
+//	QueueReclaim (reclaimMu) < QueueApply (applyMu) < Table.cmu (QueueCommit)
+//	< Table stripes/inProg/tracker/l0/qmu < QueueStage (stageMu) < QueueCold.
+type Shard struct {
+	shardID    uint32
+	vshard     coldqueue.VShardID
+	clock      sys.Clock
+	wal        *wal.WAL
+	walCoord   *wal.NodeWALCoordinator
+	cold       coldqueue.ColdQueueStore
+	recordType wal.RecordType
+	baseOpts   TableOptions
+
+	reclaimMu lockrank.Mutex[lockrank.QueueReclaim]
+	applyMu   lockrank.Mutex[lockrank.QueueApply]
+	stageMu   lockrank.RWMutex[lockrank.QueueStage]
+
+	commitWaitMu sync.Mutex // leaf lock protecting commitWaitCh only
+	commitWaitCh chan struct{}
+
+	table atomic.Pointer[Table]
+
+	term              atomic.Uint64
+	stageGen          atomic.Uint64
+	resetGen          atomic.Uint64
+	committedLSN      atomic.Uint64
+	lastCheckpointLSN atomic.Uint64
+	walLastLSN        atomic.Uint64
+
+	commitTracking atomic.Bool
+	stageOnly      atomic.Bool
+	autoPersist    atomic.Bool
+	fenced         atomic.Bool
+	needsCatchup   atomic.Bool
+	installing     atomic.Bool
+	closed         atomic.Bool
+}
+
+var _ Log = (*Shard)(nil)
+
+// OpenShard opens a queue.Shard, checks for leftover install markers or WAL
+// external loss (persisting the install marker BEFORE wiping/quarantining cold
+// blocks), recovers cold storage, restores the latest 0x13 checkpoint into the
+// Table, and replays durable WAL records strictly above ckptLSN.
+func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = sys.NewRealClock()
+	}
+	w := opts.WAL
+	if w == nil && opts.WALCoord != nil {
+		w = opts.WALCoord.WAL()
+	}
+	recType := opts.RecordType
+	if recType == 0 {
+		recType = DefaultQueueRecordType
+	}
+
+	s := &Shard{
+		shardID:      opts.ShardID,
+		vshard:       opts.VShard,
+		clock:        clk,
+		wal:          w,
+		walCoord:     opts.WALCoord,
+		cold:         opts.Cold,
+		recordType:   recType,
+		commitWaitCh: make(chan struct{}),
+		baseOpts: TableOptions{
+			VShard:                  opts.VShard,
+			Clock:                   clk,
+			Cold:                    opts.Cold,
+			Observer:                opts.Observer,
+			OverlayBytes:            opts.OverlayBytes,
+			MaxHotDRAMBytes:         opts.MaxHotDRAMBytes,
+			ArenaMaxBytes:           opts.ArenaMaxBytes,
+			MaxKHot:                 opts.MaxKHot,
+			MinKHot:                 opts.MinKHot,
+			L0SlotMaxBytes:          opts.L0SlotMaxBytes,
+			MaxParkTTLMS:            opts.MaxParkTTLMS,
+			DefaultProvisionalTTLMS: opts.DefaultProvisionalTTLMS,
+			DefaultLeaseTTLMS:       opts.DefaultLeaseTTLMS,
+			PoisonOnFree:            opts.PoisonOnFree,
+		},
+	}
+	s.commitTracking.Store(opts.CommitTracking)
+	s.stageOnly.Store(opts.StageOnly)
+	s.autoPersist.Store(opts.AutoPersist)
+	s.fenced.Store(opts.StartFenced)
+	if opts.Term > 0 {
+		s.term.Store(opts.Term)
+	} else {
+		s.term.Store(1)
+	}
+
+	if s.walCoord != nil {
+		s.walCoord.RegisterShard(s.shardID)
+	}
+	if err := s.openAndRecover(ctx); err != nil {
+		if tbl := s.table.Swap(nil); tbl != nil {
+			_ = tbl.Close()
+		}
+		if s.walCoord != nil {
+			s.walCoord.UnregisterShard(s.shardID)
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Shard) newTable() (*Table, error) {
+	opts := s.baseOpts
+	opts.Log = s
+	return NewTable(opts)
+}
+
+func (s *Shard) enterCatchupEmptyLocked() error {
+	s.needsCatchup.Store(true)
+	s.fenced.Store(true)
+	s.resetGen.Add(1)
+	s.stageGen.Add(1)
+
+	if s.cold != nil {
+		// WipeForInstall writes/preserves the durable install marker FIRST
+		// before removing local block files.
+		if err := s.cold.WipeForInstall(); err != nil {
+			return err
+		}
+	}
+	if s.wal != nil {
+		if err := s.wal.AppendShardReset(s.shardID, 0, 0, 0); err != nil {
+			return err
+		}
+	}
+	if s.walCoord != nil {
+		s.walCoord.ResetShardCheckpoint(s.shardID, 0)
+	}
+
+	tbl, err := s.newTable()
+	if err != nil {
+		return err
+	}
+	if old := s.table.Swap(tbl); old != nil {
+		_ = old.Close()
+	}
+	s.committedLSN.Store(0)
+	s.lastCheckpointLSN.Store(0)
+	s.walLastLSN.Store(0)
+	s.broadcastCommitWaiters()
+	return nil
+}
+
+func (s *Shard) openAndRecover(ctx context.Context) error {
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	// 1. Install marker check: a prior snapshot install or quarantine did not
+	// complete before crash. Keep the marker intact across double crashes,
+	// fence the shard, set needsCatchup, wipe leftover cold blocks, and reset
+	// the shard WAL anchor to 0.
+	if s.cold != nil && s.cold.HasInstallMarker() {
+		return s.enterCatchupEmptyLocked()
+	}
+
+	// 2. Recover ColdQueueStore if present.
+	var (
+		ckptData    coldqueue.CheckpointData
+		hasCkpt     bool
+		ckptLSN     uint64
+		coldHighLSN uint64
+	)
+	if s.cold != nil {
+		if err := s.cold.Recover(ctx); err != nil {
+			return err
+		}
+		if s.cold.NeedsCatchup() || s.cold.HasInstallMarker() {
+			return s.enterCatchupEmptyLocked()
+		}
+		coldMax := s.cold.MaxPersistedLSN()
+		ckptData, hasCkpt = s.cold.LatestCheckpoint(s.vshard)
+		if hasCkpt {
+			ckptLSN = ckptData.CheckpointLSN
+		}
+		coldHighLSN = max(coldMax, ckptLSN)
+	}
+
+	// 3. Flush WAL and check for WAL external loss or missing WAL prefix.
+	var (
+		walSt    wal.ShardState
+		walCkpt  uint64
+		hasReset bool
+		rstAnc   wal.Record
+	)
+	if s.wal != nil {
+		if err := s.wal.Flush(); err != nil {
+			return err
+		}
+		walSt, _ = s.wal.ShardState(s.shardID)
+		walCkpt = s.wal.Checkpoint(s.shardID)
+		rstAnc, hasReset = s.wal.ShardResetAnchor(s.shardID)
+
+		// WAL external loss: cold storage contains persisted records beyond
+		// what the WAL still has. Write the durable install marker FIRST before
+		// wiping/quarantining cold storage so a crash mid-quarantine still
+		// forces catchup on reopen!
+		if s.cold != nil && coldHighLSN > walSt.DurableLSN {
+			if err := s.cold.WriteInstallMarker(); err != nil {
+				return err
+			}
+			return s.enterCatchupEmptyLocked()
+		}
+
+		// Missing WAL prefix: retained WAL starts past ckptLSN+1 or WAL reset
+		// is ahead of cold checkpoint.
+		wantFrom := ckptLSN + 1
+		if walCkpt > wantFrom || (hasReset && rstAnc.LSN > ckptLSN) {
+			if s.cold != nil {
+				if err := s.cold.WriteInstallMarker(); err != nil {
+					return err
+				}
+			}
+			return s.enterCatchupEmptyLocked()
+		}
+	}
+
+	// 4. Build Table and restore latest 0x13 checkpoint.
+	tbl, err := s.newTable()
+	if err != nil {
+		return err
+	}
+	if hasCkpt {
+		if err := tbl.restoreFromCheckpointUnlocked(ckptData); err != nil {
+			_ = tbl.Close()
+			return err
+		}
+		s.lastCheckpointLSN.Store(ckptLSN)
+		s.committedLSN.Store(ckptLSN)
+		s.walLastLSN.Store(ckptLSN)
+	}
+
+	// 5. Bounded WAL replay strictly > ckptLSN.
+	if s.wal != nil {
+		if walSt.LastTerm > s.term.Load() {
+			s.term.Store(walSt.LastTerm)
+		}
+		fromLSN := ckptLSN + 1
+		maxSeen := max(walSt.DurableLSN, ckptLSN)
+		if err := s.wal.ReplayShard(s.shardID, fromLSN, func(rec wal.Record) error {
+			if rec.Term > s.term.Load() {
+				s.term.Store(rec.Term)
+			}
+			if rec.LSN > maxSeen {
+				maxSeen = rec.LSN
+			}
+			switch rec.Type {
+			case s.recordType:
+				return tbl.AddReplicated(rec.LSN, rec.Payload)
+			default:
+				tbl.SetLastLSN(rec.LSN)
+				return nil
+			}
+		}); err != nil {
+			_ = tbl.Close()
+			return err
+		}
+
+		s.walLastLSN.Store(maxSeen)
+
+		persisted := max(s.wal.PersistedCommittedLSN(s.shardID), ckptLSN)
+		if persisted > maxSeen {
+			persisted = maxSeen
+		}
+		tbl.SetPersistedCommitLSN(persisted)
+
+		var initCommit uint64
+		if !s.commitTracking.Load() && !s.stageOnly.Load() {
+			initCommit = maxSeen
+		} else {
+			c := s.wal.CommittedLSN(s.shardID)
+			if walCkpt > 0 && walCkpt-1 > c {
+				c = walCkpt - 1
+			}
+			if persisted > c {
+				c = persisted
+			}
+			if c > maxSeen {
+				c = maxSeen
+			}
+			initCommit = c
+		}
+
+		if initCommit > 0 {
+			if err := tbl.Commit(initCommit); err != nil {
+				_ = tbl.Close()
+				return err
+			}
+			s.committedLSN.Store(initCommit)
+			s.wal.RecordCommittedLSN(s.shardID, initCommit)
+			if !s.commitTracking.Load() && !s.stageOnly.Load() && s.autoPersist.Load() && initCommit > persisted {
+				if err := s.wal.PersistCommittedLSN(s.shardID, initCommit); err != nil {
+					_ = tbl.Close()
+					return err
+				}
+				tbl.SetPersistedCommitLSN(initCommit)
+			}
+		}
+
+		if s.walCoord != nil && ckptLSN > 0 {
+			s.walCoord.UpdateCheckpoint(s.shardID, clampQueueCheckpointLSN(ckptLSN))
+		}
+	}
+
+	s.table.Store(tbl)
+	return nil
+}
+
+// Table returns the shard's active *Table.
+func (s *Shard) Table() *Table {
+	return s.table.Load()
+}
+
+// SetStageOnly toggles whether Log.Finish skips automatic commit promotion.
+func (s *Shard) SetStageOnly(v bool) {
+	s.stageOnly.Store(v)
+}
+
+// Term returns the shard's current WAL term.
+func (s *Shard) Term() uint64 {
+	return s.term.Load()
+}
+
+// SetTerm updates the shard's WAL term.
+func (s *Shard) SetTerm(term uint64) {
+	if term > 0 {
+		s.term.Store(term)
+	}
+}
+
+// CommittedLSN returns the highest committed LSN recorded on this shard.
+func (s *Shard) CommittedLSN() uint64 {
+	return s.committedLSN.Load()
+}
+
+// LastCheckpointLSN returns the highest durably published 0x13 checkpoint LSN.
+func (s *Shard) LastCheckpointLSN() uint64 {
+	return s.lastCheckpointLSN.Load()
+}
+
+// DurableLSN returns the shard's durable WAL LSN.
+func (s *Shard) DurableLSN() uint64 {
+	if s.wal == nil {
+		return s.walLastLSN.Load()
+	}
+	return s.wal.ShardDurableLSN(s.shardID)
+}
+
+// PersistedCommittedLSN returns the shard's durable committed LSN from wal.ckpt.
+func (s *Shard) PersistedCommittedLSN() uint64 {
+	if s.wal == nil {
+		return s.committedLSN.Load()
+	}
+	return s.wal.PersistedCommittedLSN(s.shardID)
+}
+
+// ============================================================================
+// queue.Log implementation (Stage, Finish, WaitCommitted)
+// ============================================================================
+
+// Stage appends payload to the shard's WAL under QueueStage and returns its
+// staged handle. Rejects writes when closed, fenced, or awaiting catchup.
+func (s *Shard) Stage(payload []byte) (Staged, error) {
+	s.stageMu.RLock()
+	if s.closed.Load() {
+		s.stageMu.RUnlock()
+		return Staged{}, ErrClosed
+	}
+	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
+		s.stageMu.RUnlock()
+		return Staged{}, ErrFenced
+	}
+	gen := s.stageGen.Load()
+	term := s.term.Load()
+
+	if s.wal == nil {
+		lsn := s.walLastLSN.Add(1)
+		s.stageMu.RUnlock()
+		rec := wal.Record{
+			Type:    s.recordType,
+			ShardID: s.shardID,
+			Term:    term,
+			LSN:     lsn,
+			Payload: bytes.Clone(payload),
+		}
+		return Staged{
+			LSN:    lsn,
+			Seq:    gen,
+			Record: rec,
+		}, nil
+	}
+
+	forceSync := s.walCoord == nil || s.walCoord.IsAutoSync(s.shardID)
+	rec := wal.Record{
+		Type:    s.recordType,
+		ShardID: s.shardID,
+		Term:    term,
+		Payload: bytes.Clone(payload),
+	}
+	sa, err := s.wal.AppendStagedSync(rec, forceSync)
+	s.stageMu.RUnlock()
+	if err != nil {
+		return Staged{}, err
+	}
+	rec.LSN = sa.LSN
+	rec.Term = sa.Term
+	rec.PrefixHash = sa.PrefixHash
+	s.advanceWALLastLSN(sa.LSN)
+	return Staged{
+		LSN:    sa.LSN,
+		Seq:    gen,
+		Append: sa,
+		Record: rec,
+	}, nil
+}
+
+// Finish waits for local WAL durability (WaitDurable) and, depending on shard
+// mode, either promotes volatile DRAM via AdvanceCommit (and optionally
+// PersistCommit) or waits for external commit confirmation via WaitCommitted.
+func (s *Shard) Finish(ctx context.Context, st Staged) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if st.LSN == 0 {
+		return nil
+	}
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.fenced.Load() || s.stageGen.Load() != st.Seq {
+		return ErrFenced
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.wal != nil {
+		if err := s.wal.WaitDurable(st.Append); err != nil {
+			return err
+		}
+	}
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.fenced.Load() || s.stageGen.Load() != st.Seq {
+		return ErrFenced
+	}
+	if s.stageOnly.Load() {
+		return nil
+	}
+	if s.commitTracking.Load() {
+		return s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq)
+	}
+	s.AdvanceCommit(st.LSN)
+	if s.autoPersist.Load() {
+		if err := s.PersistCommit(st.LSN); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WaitCommitted blocks until lsn is committed on this shard, the shard is
+// fenced/closed, or ctx is canceled.
+func (s *Shard) WaitCommitted(ctx context.Context, lsn uint64) error {
+	return s.waitCommittedWithGen(ctx, lsn, false, 0)
+}
+
+func (s *Shard) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen bool, expectedGen uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stale := func() bool {
+		return checkGen && s.stageGen.Load() != expectedGen
+	}
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if stale() {
+		return ErrFenced
+	}
+	if lsn == 0 || s.committedLSN.Load() >= lsn {
+		return nil
+	}
+	if s.fenced.Load() {
+		return ErrFenced
+	}
+
+	for {
+		s.commitWaitMu.Lock()
+		if s.closed.Load() {
+			s.commitWaitMu.Unlock()
+			return ErrClosed
+		}
+		if stale() || s.fenced.Load() {
+			s.commitWaitMu.Unlock()
+			return ErrFenced
+		}
+		if s.committedLSN.Load() >= lsn {
+			s.commitWaitMu.Unlock()
+			return nil
+		}
+		ch := s.commitWaitCh
+		s.commitWaitMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *Shard) broadcastCommitWaiters() {
+	s.commitWaitMu.Lock()
+	close(s.commitWaitCh)
+	s.commitWaitCh = make(chan struct{})
+	s.commitWaitMu.Unlock()
+}
+
+// ============================================================================
+// Single-Authority Commit, Checkpoint, WAL Reclaim & Snapshot Lifecycle
+// ============================================================================
+
+// AdvanceCommit monotonically advances the shard's commit point, records the
+// commit watermark in memory on the WAL (zero disk I/O), and immediately
+// promotes committed overlay records into volatile DRAM via Table.AdvanceCommit.
+func (s *Shard) AdvanceCommit(lsn uint64) {
+	if s.closed.Load() || lsn == 0 {
+		return
+	}
+	for {
+		cur := s.committedLSN.Load()
+		if lsn <= cur || s.committedLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	if s.wal != nil {
+		s.wal.RecordCommittedLSN(s.shardID, lsn)
+	}
+	if tbl := s.table.Load(); tbl != nil {
+		tbl.AdvanceCommit(lsn)
+	}
+	s.broadcastCommitWaiters()
+}
+
+// PersistCommit durably persists lsn in wal.ckpt via WAL.PersistCommittedLSN
+// and raises Table's persisted-commit gate so cold spills and 0x13 checkpoints
+// may materialize records up to lsn.
+func (s *Shard) PersistCommit(lsn uint64) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.needsCatchup.Load() || s.installing.Load() {
+		return coldqueue.ErrNeedsCatchup
+	}
+	if lsn == 0 {
+		return nil
+	}
+	if s.wal != nil {
+		if err := s.wal.PersistCommittedLSN(s.shardID, lsn); err != nil {
+			return err
+		}
+	}
+	if tbl := s.table.Load(); tbl != nil {
+		tbl.SetPersistedCommitLSN(lsn)
+	}
+	return nil
+}
+
+// FlushAndCheckpoint captures a consistent persisted-commit cut under applyMu,
+// releases applyMu, spills cold segments & writes a durable 0x13 checkpoint off
+// applyMu, yields at "queue.checkpoint.before_publish", re-acquires applyMu to
+// re-validate shard liveness and reset generations, and publishes
+// lastCheckpointLSN.
+func (s *Shard) FlushAndCheckpoint(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.closed.Load() {
+		return 0, ErrClosed
+	}
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	return s.flushAndCheckpointLocked(ctx)
+}
+
+// flushAndCheckpointLocked implements FlushAndCheckpoint. Caller holds reclaimMu.
+func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	s.applyMu.Lock()
+	if s.closed.Load() {
+		s.applyMu.Unlock()
+		return 0, ErrClosed
+	}
+	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
+		s.applyMu.Unlock()
+		return 0, nil
+	}
+	tbl := s.table.Load()
+	if tbl == nil || s.cold == nil {
+		s.applyMu.Unlock()
+		return 0, nil
+	}
+	var walResetGen uint64
+	var persistedLSN uint64
+	if s.wal != nil {
+		walResetGen = s.wal.ShardResetGen(s.shardID)
+		persistedLSN = s.wal.PersistedCommittedLSN(s.shardID)
+	} else {
+		persistedLSN = s.committedLSN.Load()
+	}
+	resetGen := s.resetGen.Load()
+	cutLSN := min(persistedLSN, s.committedLSN.Load())
+	if s.wal != nil {
+		if dur := s.wal.ShardDurableLSN(s.shardID); dur < cutLSN {
+			cutLSN = dur
+		}
+	}
+	s.applyMu.Unlock()
+
+	if cutLSN == 0 {
+		return s.lastCheckpointLSN.Load(), nil
+	}
+
+	// Perform cold flush & 0x13 checkpoint strictly OFF applyMu so concurrent
+	// follower applies and truncations are never blocked on cold disk I/O.
+	ckpt, wrote, err := tbl.spillAndCheckpointUnlocked(ctx, cutLSN, persistedLSN)
+	if err != nil {
+		return 0, err
+	}
+
+	sim.BuggifyYield("queue.checkpoint.before_publish")
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return 0, ErrClosed
+	}
+	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() || s.resetGen.Load() != resetGen {
+		return 0, nil
+	}
+	if s.wal != nil && s.wal.ShardResetGen(s.shardID) != walResetGen {
+		return 0, nil
+	}
+
+	if wrote && ckpt.CheckpointLSN > 0 {
+		s.advanceLastCheckpointLSN(ckpt.CheckpointLSN)
+		return ckpt.CheckpointLSN, nil
+	}
+	return s.lastCheckpointLSN.Load(), nil
+}
+
+// ReclaimWAL flushes cold segments and writes a durable 0x13 checkpoint, yields
+// at "queue.reclaim.after_flush", re-validates fencing, catchup, and WAL /
+// coordinator reset generations, persists the committed LSN watermark, and
+// advances the WAL checkpoint guarded by reset generation (exact
+// KVShard.ReclaimWALContext pattern).
+func (s *Shard) ReclaimWAL(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.wal == nil || s.fenced.Load() || s.needsCatchup.Load() {
+		return nil
+	}
+
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+
+	s.applyMu.Lock()
+	if s.closed.Load() {
+		s.applyMu.Unlock()
+		return ErrClosed
+	}
+	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
+		s.applyMu.Unlock()
+		return nil
+	}
+	walResetGen := s.wal.ShardResetGen(s.shardID)
+	var coordResetGen uint64
+	if s.walCoord != nil {
+		coordResetGen = s.walCoord.ShardResetGen(s.shardID)
+	}
+	resetGen := s.resetGen.Load()
+	s.applyMu.Unlock()
+
+	flushedLSN, err := s.flushAndCheckpointLocked(ctx)
+	if err != nil {
+		return err
+	}
+
+	sim.BuggifyYield("queue.reclaim.after_flush")
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() ||
+		s.resetGen.Load() != resetGen ||
+		s.wal.ShardResetGen(s.shardID) != walResetGen ||
+		(s.walCoord != nil && s.walCoord.ShardResetGen(s.shardID) != coordResetGen) {
+		return nil
+	}
+
+	durableLSN := s.wal.ShardDurableLSN(s.shardID)
+	commitToPersist := min(durableLSN, s.committedLSN.Load())
+	if commitToPersist > 0 {
+		if err := s.wal.PersistCommittedLSN(s.shardID, commitToPersist); err != nil {
+			return err
+		}
+		if tbl := s.table.Load(); tbl != nil {
+			tbl.SetPersistedCommitLSN(commitToPersist)
+		}
+	}
+
+	if flushedLSN > durableLSN {
+		flushedLSN = durableLSN
+	}
+	if persisted := s.wal.PersistedCommittedLSN(s.shardID); flushedLSN > persisted {
+		flushedLSN = persisted
+	}
+	if flushedLSN > 0 {
+		ckpt := clampQueueCheckpointLSN(flushedLSN)
+		if s.walCoord != nil {
+			s.walCoord.UpdateCheckpointGuarded(s.shardID, ckpt, coordResetGen)
+		} else {
+			if err := s.wal.WriteCheckpointsGuarded(
+				map[uint32]uint64{s.shardID: ckpt},
+				map[uint32]uint64{s.shardID: walResetGen},
+				func(_ uint32, lsn uint64) (uint64, bool) {
+					if s.closed.Load() || s.fenced.Load() || s.needsCatchup.Load() || s.resetGen.Load() != resetGen {
+						return 0, false
+					}
+					return lsn, true
+				},
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// PinSnapshotWithHandle validates committed, persisted-commit, and durable cold
+// LSN bounds (matching KVShard.pinSnapshot) before pinning a point-in-time
+// snapshot of ColdQueueStore. Rejects needsCatchup with
+// coldqueue.ErrNeedsCatchup and rejects minSnapLSN exceeding committed,
+// persisted-commit, or durable cold LSN with coldqueue.ErrSnapshotTooNew.
+func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []coldqueue.SnapshotFile, unpin func(), err error) {
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if s.closed.Load() {
+		return 0, 0, nil, nil, ErrClosed
+	}
+	if s.needsCatchup.Load() || s.installing.Load() {
+		return 0, 0, nil, nil, coldqueue.ErrNeedsCatchup
+	}
+	if s.cold == nil {
+		return 0, 0, nil, nil, fmt.Errorf("statestore/queue: no cold store configured: %w", ErrInvalidArg)
+	}
+
+	committed := s.committedLSN.Load()
+	persisted := committed
+	if s.wal != nil {
+		persisted = s.wal.PersistedCommittedLSN(s.shardID)
+	}
+	if minSnapLSN > committed {
+		return 0, 0, nil, nil, fmt.Errorf("%w: min snap lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, minSnapLSN, committed)
+	}
+	if minSnapLSN > persisted {
+		return 0, 0, nil, nil, fmt.Errorf("%w: min snap lsn %d > persisted committed lsn %d", coldqueue.ErrSnapshotTooNew, minSnapLSN, persisted)
+	}
+
+	// A shard snapshot is only complete up to the latest durable hot+cold 0x13
+	// checkpoint cut (hotCkptLSN). Reject requests ahead of hotCkptLSN or when
+	// cold blocks contain spilled records beyond hotCkptLSN so a follower never
+	// installs a snapshot stamped past its serialized hot state.
+	hotCkptLSN := s.lastCheckpointLSN.Load()
+	if ck, ok := s.cold.LatestCheckpoint(s.vshard); ok && ck.CheckpointLSN > hotCkptLSN {
+		hotCkptLSN = ck.CheckpointLSN
+	}
+	if minSnapLSN > hotCkptLSN {
+		return 0, 0, nil, nil, fmt.Errorf("%w: min snap lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, minSnapLSN, hotCkptLSN)
+	}
+	if hotCkptLSN > persisted {
+		return 0, 0, nil, nil, fmt.Errorf("%w: hot checkpoint lsn %d > persisted committed lsn %d", coldqueue.ErrSnapshotTooNew, hotCkptLSN, persisted)
+	}
+	if hotCkptLSN > committed {
+		return 0, 0, nil, nil, fmt.Errorf("%w: hot checkpoint lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, hotCkptLSN, committed)
+	}
+	if coldMax := s.cold.MaxPersistedLSN(); coldMax > hotCkptLSN {
+		return 0, 0, nil, nil, fmt.Errorf("%w: cold persisted lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, coldMax, hotCkptLSN)
+	}
+
+	pinID, actualSnapLSN, files, unpin, err = s.cold.PinSnapshotWithHandle(minSnapLSN)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	if actualSnapLSN < minSnapLSN {
+		unpin()
+		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d < min snap lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, minSnapLSN)
+	}
+	if actualSnapLSN > hotCkptLSN {
+		unpin()
+		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, hotCkptLSN)
+	}
+	if actualSnapLSN > committed {
+		unpin()
+		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, committed)
+	}
+	if actualSnapLSN > persisted {
+		unpin()
+		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d > persisted committed lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, persisted)
+	}
+	return pinID, actualSnapLSN, files, unpin, nil
+}
+
+// ReadSnapshotChunkForPin reads a chunk from a file belonging to pinID.
+func (s *Shard) ReadSnapshotChunkForPin(pinID uint64, name string, off int64, buf []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, ErrClosed
+	}
+	if s.cold == nil {
+		return 0, ErrInvalidArg
+	}
+	return s.cold.ReadSnapshotChunkForPin(pinID, name, off, buf)
+}
+
+// WriteSnapshotChunk writes one chunk of a snapshot file during install.
+func (s *Shard) WriteSnapshotChunk(name string, off int64, data []byte) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if !s.installing.Load() {
+		return fmt.Errorf("statestore/queue: snapshot install not active: %w", ErrInvalidArg)
+	}
+	if s.cold == nil {
+		return ErrInvalidArg
+	}
+	return s.cold.WriteSnapshotChunk(name, off, data)
+}
+
+// FinalizeSnapshotFile durably finalizes one snapshot file during install.
+func (s *Shard) FinalizeSnapshotFile(name string) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if !s.installing.Load() {
+		return fmt.Errorf("statestore/queue: snapshot install not active: %w", ErrInvalidArg)
+	}
+	if s.cold == nil {
+		return ErrInvalidArg
+	}
+	return s.cold.FinalizeSnapshotFile(name)
+}
+
+// TruncateWAL durably appends a RecShardTruncate discarding uncommitted WAL
+// records > targetLSN and truncates the Table's uncommitted overlay tail.
+// Requires the shard to be fenced and refuses targetLSN < max(persistedCommitted, committedLSN)
+// with wal.ErrTruncateBelowCommitted.
+func (s *Shard) TruncateWAL(targetLSN uint64) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+
+	s.stageMu.Lock()
+	if s.closed.Load() {
+		s.stageMu.Unlock()
+		return ErrClosed
+	}
+	if !s.fenced.Load() {
+		s.stageMu.Unlock()
+		return ErrNotFenced
+	}
+
+	minAllowed := s.committedLSN.Load()
+	if tbl := s.table.Load(); tbl != nil {
+		minAllowed = max(minAllowed, tbl.appliedLSN.Load(), tbl.persistedCommitLSN.Load(), tbl.checkpointLSN.Load())
+	}
+	if s.wal != nil {
+		minAllowed = max(minAllowed, s.wal.PersistedCommittedLSN(s.shardID), s.wal.CommittedLSN(s.shardID))
+	}
+	if targetLSN < minAllowed {
+		s.stageMu.Unlock()
+		return fmt.Errorf("%w: shard %d truncate lsn %d < committed %d", wal.ErrTruncateBelowCommitted, s.shardID, targetLSN, minAllowed)
+	}
+
+	s.stageGen.Add(1)
+	s.resetGen.Add(1)
+
+	if s.wal != nil {
+		targetTerm, targetHash, err := s.resolveWALAnchorLocked(targetLSN)
+		if err != nil {
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
+			return err
+		}
+		if s.walCoord != nil {
+			s.walCoord.ClampShardCheckpoint(s.shardID, clampQueueCheckpointLSN(targetLSN))
+		}
+		if err := s.wal.AppendShardTruncate(s.shardID, targetTerm, targetLSN, targetHash); err != nil {
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
+			return err
+		}
+		if targetTerm > 0 {
+			s.term.Store(targetTerm)
+		}
+	}
+	s.stageMu.Unlock()
+	s.broadcastCommitWaiters()
+
+	if tbl := s.table.Load(); tbl != nil {
+		tbl.Truncate(targetLSN)
+	}
+	if s.committedLSN.Load() > targetLSN {
+		s.committedLSN.Store(targetLSN)
+	}
+	if s.walLastLSN.Load() > targetLSN {
+		s.walLastLSN.Store(targetLSN)
+	}
+	return nil
+}
+
+func (s *Shard) resolveWALAnchorLocked(targetLSN uint64) (term uint64, hash uint64, err error) {
+	if targetLSN == 0 || s.wal == nil {
+		return 0, 0, nil
+	}
+	if st, ok := s.wal.ShardState(s.shardID); ok && st.DurableLSN == targetLSN {
+		return st.LastTerm, st.PrefixHash, nil
+	}
+	if anc, ok := s.wal.ShardResetAnchor(s.shardID); ok && anc.LSN == targetLSN {
+		return anc.Term, anc.PrefixHash, nil
+	}
+	found := false
+	err = s.wal.ReplayShardRange(s.shardID, targetLSN, targetLSN, func(rec wal.Record) error {
+		if rec.LSN == targetLSN {
+			term = rec.Term
+			hash = rec.PrefixHash
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if !found {
+		term = s.term.Load()
+	}
+	return term, hash, nil
+}
+
+// RebuildFromWAL drops uncommitted overlay records above maxLSN via
+// Table.Truncate(maxLSN) without touching committed DRAM or cold storage.
+// Refuses maxLSN < max(persistedCommitted, committedLSN, coldMaxPersistedLSN, lastCheckpointLSN)
+// with wal.ErrTruncateBelowCommitted.
+func (s *Shard) RebuildFromWAL(maxLSN uint64) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+
+	minAllowed := max(s.committedLSN.Load(), s.lastCheckpointLSN.Load())
+	if tbl := s.table.Load(); tbl != nil {
+		minAllowed = max(minAllowed, tbl.appliedLSN.Load(), tbl.persistedCommitLSN.Load(), tbl.checkpointLSN.Load())
+	}
+	if s.wal != nil {
+		minAllowed = max(minAllowed, s.wal.PersistedCommittedLSN(s.shardID), s.wal.CommittedLSN(s.shardID))
+	}
+	if s.cold != nil {
+		minAllowed = max(minAllowed, s.cold.MaxPersistedLSN())
+	}
+	if maxLSN < minAllowed {
+		return fmt.Errorf("%w: shard %d rebuild maxLSN %d < committed/cold %d", wal.ErrTruncateBelowCommitted, s.shardID, maxLSN, minAllowed)
+	}
+
+	s.stageGen.Add(1)
+	if tbl := s.table.Load(); tbl != nil {
+		tbl.Truncate(maxLSN)
+	}
+	if s.walLastLSN.Load() > maxLSN {
+		s.walLastLSN.Store(maxLSN)
+	}
+	s.broadcastCommitWaiters()
+	return nil
+}
+
+// Fence blocks new primary WAL staging, wakes blocked commit waiters with
+// ErrFenced, and drains any in-flight Stage call.
+func (s *Shard) Fence() {
+	s.fenced.Store(true)
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+	s.stageMu.Lock()
+	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
+}
+
+// Unfence clears the fence so primary writes may resume. A shard that still
+// needs catchup or is closed remains fenced.
+func (s *Shard) Unfence() {
+	if s.closed.Load() || s.needsCatchup.Load() || s.installing.Load() {
+		return
+	}
+	s.fenced.Store(false)
+}
+
+// IsFenced reports whether primary writes are currently fenced.
+func (s *Shard) IsFenced() bool {
+	return s.fenced.Load()
+}
+
+// NeedsCatchup reports whether this shard requires a full snapshot catchup
+// install before serving reads or writes.
+func (s *Shard) NeedsCatchup() bool {
+	return s.needsCatchup.Load()
+}
+
+// WipeForInstall fences the shard, durably writes the install marker FIRST,
+// marks NeedsCatchup, wipes local cold storage blocks, and clears volatile
+// Table DRAM state to prepare for snapshot chunk transfer.
+func (s *Shard) WipeForInstall() error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	s.fenced.Store(true)
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+
+	s.stageMu.Lock()
+	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
+
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+
+	if s.cold != nil {
+		if err := s.cold.WriteInstallMarker(); err != nil {
+			return err
+		}
+	}
+	s.resetGen.Add(1)
+	s.needsCatchup.Store(true)
+	s.installing.Store(true)
+
+	if s.cold != nil {
+		if err := s.cold.WipeForInstall(); err != nil {
+			s.installing.Store(false)
+			return err
+		}
+	}
+	if tbl := s.table.Load(); tbl != nil {
+		if err := tbl.restoreFromCheckpointUnlocked(coldqueue.CheckpointData{}); err != nil {
+			s.installing.Store(false)
+			return err
+		}
+	}
+	s.committedLSN.Store(0)
+	s.lastCheckpointLSN.Store(0)
+	s.walLastLSN.Store(0)
+	return nil
+}
+
+// ResetFromSnapshot atomically recovers installed cold snapshot files,
+// validates the installed checkpoint LSN against snapLSN, restores a fresh
+// Table from the snapshot's 0x13 checkpoint, resets the shard's WAL anchor to
+// (term, snapLSN, prefixHash) and persists snapLSN as committed BEFORE
+// removing coldqueue.install.inprogress, and only then removes the install
+// marker and clears NeedsCatchup.
+func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if !s.installing.Load() {
+		return fmt.Errorf("statestore/queue: reset from snapshot without active install: %w", ErrInvalidArg)
+	}
+
+	// Reload installed cold files WITHOUT removing coldqueue.install.inprogress
+	// so any validation, restore, or WAL reset failure keeps the durable crash
+	// marker on disk and NeedsCatchup() == true across reopens.
+	var phased coldqueue.InstallPhasedColdStore
+	if s.cold != nil {
+		if p, ok := s.cold.(coldqueue.InstallPhasedColdStore); ok {
+			phased = p
+			if err := phased.ReloadSnapshotFiles(ctx); err != nil {
+				return err
+			}
+		} else {
+			if err := s.cold.ResetFromSnapshot(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	var ckpt coldqueue.CheckpointData
+	if snapLSN > 0 {
+		if s.cold == nil {
+			return fmt.Errorf("statestore/queue: reset to snap lsn %d requires cold store: %w", snapLSN, ErrInvalidArg)
+		}
+		c, ok := s.cold.LatestCheckpoint(s.vshard)
+		if !ok || c.CheckpointLSN != snapLSN {
+			return fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d (present=%v) does not match snap lsn %d", c.CheckpointLSN, ok, snapLSN)
+		}
+		ckpt = c
+	} else if s.cold != nil {
+		if c, ok := s.cold.LatestCheckpoint(s.vshard); ok && c.CheckpointLSN != 0 {
+			return fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d does not match snap lsn 0", c.CheckpointLSN)
+		}
+	}
+
+	newTbl, err := s.newTable()
+	if err != nil {
+		return err
+	}
+	if err := newTbl.restoreFromCheckpointUnlocked(ckpt); err != nil {
+		_ = newTbl.Close()
+		return err
+	}
+
+	s.stageMu.Lock()
+	s.stageGen.Add(1)
+	if s.wal != nil {
+		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
+			_ = newTbl.Close()
+			return err
+		}
+		if snapLSN > 0 {
+			if err := s.wal.PersistCommittedLSN(s.shardID, snapLSN); err != nil {
+				s.stageMu.Unlock()
+				s.broadcastCommitWaiters()
+				_ = newTbl.Close()
+				return err
+			}
+		}
+	}
+	if s.walCoord != nil {
+		var resetCkpt uint64
+		if snapLSN > 0 {
+			resetCkpt = clampQueueCheckpointLSN(snapLSN)
+		}
+		s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
+	}
+	s.stageMu.Unlock()
+
+	// Only after Table restore AND durable WAL reset succeed, remove
+	// coldqueue.install.inprogress (+ SyncDir) and publish the restored Table.
+	if phased != nil {
+		if err := phased.CompleteSnapshotInstall(); err != nil {
+			_ = newTbl.Close()
+			return err
+		}
+	}
+
+	s.resetGen.Add(1)
+	s.stageGen.Add(1)
+	if oldTbl := s.table.Swap(newTbl); oldTbl != nil {
+		_ = oldTbl.Close()
+	}
+	if term > 0 {
+		s.term.Store(term)
+	}
+	s.committedLSN.Store(snapLSN)
+	s.lastCheckpointLSN.Store(snapLSN)
+	s.walLastLSN.Store(snapLSN)
+	s.installing.Store(false)
+	s.needsCatchup.Store(false)
+	s.broadcastCommitWaiters()
+	return nil
+}
+
+// AbortSnapshotInstall aborts an in-progress snapshot install while keeping the
+// durable install marker and NeedsCatchup latched.
+func (s *Shard) AbortSnapshotInstall() error {
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	s.resetGen.Add(1)
+	s.needsCatchup.Store(true)
+	var err error
+	if s.cold != nil {
+		err = s.cold.AbortSnapshotInstall()
+	}
+	s.installing.Store(false)
+	return err
+}
+
+// Close fences the shard, drains in-flight WAL staging and reclaim/apply paths,
+// closes the owned Table, and unregisters the shard from WALCoord without
+// closing the externally provided WAL or ColdQueueStore.
+func (s *Shard) Close() error {
+	s.fenced.Store(true)
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+
+	s.stageMu.Lock()
+	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
+
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if !s.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	var firstErr error
+	if tbl := s.table.Swap(nil); tbl != nil {
+		if err := tbl.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if s.walCoord != nil {
+		s.walCoord.UnregisterShard(s.shardID)
+	}
+	return firstErr
+}
+
+func (s *Shard) advanceWALLastLSN(lsn uint64) {
+	for {
+		cur := s.walLastLSN.Load()
+		if lsn <= cur || s.walLastLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+func (s *Shard) advanceLastCheckpointLSN(lsn uint64) {
+	for {
+		cur := s.lastCheckpointLSN.Load()
+		if lsn <= cur || s.lastCheckpointLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+func clampQueueCheckpointLSN(targetLSN uint64) uint64 {
+	if targetLSN == 0 {
+		return 0
+	}
+	if targetLSN == math.MaxUint64 {
+		return math.MaxUint64
+	}
+	return targetLSN + 1
+}

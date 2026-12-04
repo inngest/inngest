@@ -1,0 +1,1071 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+func openTestShardEnv(
+	t *testing.T,
+	seed uint64,
+	withCoord bool,
+	mutOpts func(*ShardOptions),
+) (*sim.SimFS, *sim.SimFS, *sim.SimClock, *wal.WAL, *wal.NodeWALCoordinator, *coldqueue.ODirectFIFOWheelStore, *Shard) {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(seed*17 + 1))
+	coldFS := sim.NewSimFS(sim.NewRand(seed*31 + 2))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	var coord *wal.NodeWALCoordinator
+	if withCoord {
+		coord = wal.NewNodeWALCoordinator(w, clk)
+	}
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 64 << 10,
+		MaxStagingBytes:       256 << 10,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+
+	opts := ShardOptions{
+		ShardID:                 7,
+		VShard:                  7,
+		WAL:                     w,
+		WALCoord:                coord,
+		Cold:                    cold,
+		Clock:                   clk,
+		MaxKHot:                 4,
+		MinKHot:                 2,
+		L0SlotMaxBytes:          512,
+		DefaultProvisionalTTLMS: 1000,
+		DefaultLeaseTTLMS:       5000,
+		PoisonOnFree:            true,
+	}
+	if mutOpts != nil {
+		mutOpts(&opts)
+	}
+	sh, err := OpenShard(ctx, opts)
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = sh.Close()
+		_ = cold.Close()
+		_ = w.Close()
+	})
+	return walFS, coldFS, clk, w, coord, cold, sh
+}
+
+func TestQueueShardOpenRecoverCheckpointReclaimAndTruncate(t *testing.T) {
+	ctx := context.Background()
+	walFS, coldFS, clk, w, coord, cold, sh := openTestShardEnv(t, 101, true, nil)
+
+	ptr := makePtr(1, 0, 100)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	// 1. Enqueue auto-commits to volatile DRAM with 0 wal.ckpt persistence.
+	r1, err := sh.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("item-1"), GroupID: gid, AtMS: now, Payload: []byte("p1"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+	if sh.CommittedLSN() != r1.LSN {
+		t.Fatalf("CommittedLSN=%d, want %d", sh.CommittedLSN(), r1.LSN)
+	}
+	if sh.PersistedCommittedLSN() != 0 {
+		t.Fatalf("expected 0 wal.ckpt I/O on AdvanceCommit, got PersistedCommittedLSN=%d", sh.PersistedCommittedLSN())
+	}
+
+	// FlushAndCheckpoint MUST NOT checkpoint unpersisted commits.
+	ckptLSN, err := sh.FlushAndCheckpoint(ctx)
+	if err != nil {
+		t.Fatalf("FlushAndCheckpoint(unpersisted): %v", err)
+	}
+	if ckptLSN != 0 || sh.LastCheckpointLSN() != 0 {
+		t.Fatalf("expected 0 checkpoint before PersistCommit, got ckptLSN=%d last=%d", ckptLSN, sh.LastCheckpointLSN())
+	}
+
+	// 2. PersistCommit -> FlushAndCheckpoint -> ReclaimWAL.
+	if err := sh.PersistCommit(r1.LSN); err != nil {
+		t.Fatalf("PersistCommit: %v", err)
+	}
+	ckptLSN, err = sh.FlushAndCheckpoint(ctx)
+	if err != nil {
+		t.Fatalf("FlushAndCheckpoint: %v", err)
+	}
+	if ckptLSN != r1.LSN || sh.LastCheckpointLSN() != r1.LSN {
+		t.Fatalf("expected checkpoint at %d, got ckptLSN=%d last=%d", r1.LSN, ckptLSN, sh.LastCheckpointLSN())
+	}
+	if err := sh.ReclaimWAL(ctx); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
+	}
+	safe, ok := coord.EffectiveSafeLSN(7)
+	if !ok || safe != r1.LSN+1 {
+		t.Fatalf("EffectiveSafeLSN=%d (ok=%v), want %d", safe, ok, r1.LSN+1)
+	}
+
+	// 3. Stage an uncommitted record, Fence, verify TruncateWAL guards and overlay drop.
+	sh.SetStageOnly(true)
+	r2, err := sh.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("uncommitted-2"), GroupID: gid, AtMS: now, Payload: []byte("p2"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue uncommitted: %v", err)
+	}
+	if sh.Table().Stats().BacklogSize != 1 {
+		t.Fatalf("uncommitted item leaked into DRAM: backlog=%d", sh.Table().Stats().BacklogSize)
+	}
+	if err := sh.TruncateWAL(r1.LSN); !errors.Is(err, ErrNotFenced) {
+		t.Fatalf("expected ErrNotFenced before Fence, got %v", err)
+	}
+	sh.Fence()
+	if !sh.IsFenced() {
+		t.Fatalf("expected IsFenced=true")
+	}
+	if err := sh.TruncateWAL(0); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+		t.Fatalf("expected wal.ErrTruncateBelowCommitted, got %v", err)
+	}
+	if err := sh.TruncateWAL(r1.LSN); err != nil {
+		t.Fatalf("TruncateWAL(%d): %v", r1.LSN, err)
+	}
+	if sh.Table().Stats().OverlayBytes != 0 {
+		t.Fatalf("expected overlay truncated to 0 bytes, got %d", sh.Table().Stats().OverlayBytes)
+	}
+	if err := sh.RebuildFromWAL(0); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+		t.Fatalf("expected RebuildFromWAL below committed to fail with ErrTruncateBelowCommitted, got %v", err)
+	}
+	if err := sh.RebuildFromWAL(r1.LSN); err != nil {
+		t.Fatalf("RebuildFromWAL(%d): %v", r1.LSN, err)
+	}
+	_ = r2
+
+	// 4. Unfence, enqueue another committed item AFTER checkpoint, close, and reopen via OpenShard.
+	sh.Unfence()
+	sh.SetStageOnly(false)
+	r3, err := sh.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("item-3"), GroupID: gid, AtMS: now, Payload: []byte("p3"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue 3: %v", err)
+	}
+	if err := sh.PersistCommit(r3.LSN); err != nil {
+		t.Fatalf("PersistCommit 3: %v", err)
+	}
+
+	_ = sh.Close()
+	_ = cold.Close()
+	_ = w.Close()
+
+	// Reopen WAL + Cold + Shard: must restore 0x13 ckpt + replay WAL > ckptLSN!
+	w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	cold2, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open reopen: %v", err)
+	}
+	defer func() { _ = cold2.Close() }()
+	sh2, err := OpenShard(ctx, ShardOptions{
+		ShardID: 7, VShard: 7, WAL: w2, Cold: cold2, Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard reopen: %v", err)
+	}
+	defer func() { _ = sh2.Close() }()
+
+	if sh2.Table().Stats().BacklogSize != 2 {
+		t.Fatalf("expected 2 recovered items (ckpt + WAL replay), got %d", sh2.Table().Stats().BacklogSize)
+	}
+	clm, err := sh2.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 10})
+	if err != nil || len(clm.Items) != 2 {
+		t.Fatalf("expected 2 claimed items after recovery, got %d err=%v", len(clm.Items), err)
+	}
+}
+
+func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("checkpoint_before_publish_fenced", func(t *testing.T) {
+		_, _, clk, _, _, _, sh := openTestShardEnv(t, 201, true, nil)
+		ptr := makePtr(1, 0, 201)
+		r1, err := sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: ptr, ItemID: []byte("ck-1"), GroupID: makeGroupIDWithTS(clk.NowMS(), 1), AtMS: clk.NowMS(), Payload: []byte("x"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if err := sh.PersistCommit(r1.LSN); err != nil {
+			t.Fatalf("PersistCommit: %v", err)
+		}
+
+		var hooked atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.checkpoint.before_publish" && hooked.CompareAndSwap(false, true) {
+				sh.Fence()
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		got, err := sh.FlushAndCheckpoint(ctx)
+		if err != nil {
+			t.Fatalf("FlushAndCheckpoint: %v", err)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.checkpoint.before_publish hook to fire")
+		}
+		if got != 0 || sh.LastCheckpointLSN() != 0 {
+			t.Fatalf("fenced checkpoint must NOT publish lastCheckpointLSN: got=%d last=%d", got, sh.LastCheckpointLSN())
+		}
+	})
+
+	t.Run("reclaim_after_flush_fenced_with_coord", func(t *testing.T) {
+		_, _, clk, _, coord, _, sh := openTestShardEnv(t, 202, true, nil)
+		ptr := makePtr(1, 0, 202)
+		r1, err := sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: ptr, ItemID: []byte("rc-1"), GroupID: makeGroupIDWithTS(clk.NowMS(), 1), AtMS: clk.NowMS(), Payload: []byte("x"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if err := sh.PersistCommit(r1.LSN); err != nil {
+			t.Fatalf("PersistCommit: %v", err)
+		}
+
+		var hooked atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.reclaim.after_flush" && hooked.CompareAndSwap(false, true) {
+				sh.Fence()
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		if err := sh.ReclaimWAL(ctx); err != nil {
+			t.Fatalf("ReclaimWAL: %v", err)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.reclaim.after_flush hook to fire")
+		}
+		if safe, _ := coord.EffectiveSafeLSN(7); safe != 0 {
+			t.Fatalf("fenced ReclaimWAL must NOT advance coordinator checkpoint: got %d", safe)
+		}
+	})
+
+	t.Run("reclaim_without_coord_uses_guarded_write", func(t *testing.T) {
+		_, _, clk, w, _, _, sh := openTestShardEnv(t, 203, false, nil)
+		ptr := makePtr(1, 0, 203)
+		r1, err := sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: ptr, ItemID: []byte("rc-nc-1"), GroupID: makeGroupIDWithTS(clk.NowMS(), 1), AtMS: clk.NowMS(), Payload: []byte("x"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if err := sh.PersistCommit(r1.LSN); err != nil {
+			t.Fatalf("PersistCommit: %v", err)
+		}
+		if err := sh.ReclaimWAL(ctx); err != nil {
+			t.Fatalf("ReclaimWAL(no coord): %v", err)
+		}
+		if ck := w.Checkpoint(7); ck != r1.LSN+1 {
+			t.Fatalf("expected WAL checkpoint %d without coord, got %d", r1.LSN+1, ck)
+		}
+	})
+}
+
+func TestQueueShardPinSnapshotValidationAndCatchupInstall(t *testing.T) {
+	ctx := context.Background()
+	_, _, clk, _, _, _, leader := openTestShardEnv(t, 301, true, nil)
+
+	ptr := makePtr(2, 0, 301)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	r1, err := leader.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("snap-1"), GroupID: gid, AtMS: now, Payload: []byte("payload-1"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// 1. Reject minSnapLSN > committedLSN
+	if _, _, _, _, err := leader.PinSnapshotWithHandle(r1.LSN + 5); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
+		t.Fatalf("expected ErrSnapshotTooNew for minSnapLSN > committed, got %v", err)
+	}
+	// 2. Reject minSnapLSN > persistedCommittedLSN
+	if _, _, _, _, err := leader.PinSnapshotWithHandle(r1.LSN); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
+		t.Fatalf("expected ErrSnapshotTooNew before PersistCommit, got %v", err)
+	}
+	// 3. PersistCommit without FlushAndCheckpoint -> durable cold still 0 -> reject!
+	if err := leader.PersistCommit(r1.LSN); err != nil {
+		t.Fatalf("PersistCommit: %v", err)
+	}
+	if _, _, _, _, err := leader.PinSnapshotWithHandle(r1.LSN); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
+		t.Fatalf("expected ErrSnapshotTooNew before FlushAndCheckpoint, got %v", err)
+	}
+
+	// 4. FlushAndCheckpoint -> PinSnapshotWithHandle succeeds!
+	ckptLSN, err := leader.FlushAndCheckpoint(ctx)
+	if err != nil || ckptLSN != r1.LSN {
+		t.Fatalf("FlushAndCheckpoint: lsn=%d err=%v", ckptLSN, err)
+	}
+	pinID, actualLSN, files, unpin, err := leader.PinSnapshotWithHandle(r1.LSN)
+	if err != nil {
+		t.Fatalf("PinSnapshotWithHandle: %v", err)
+	}
+	defer unpin()
+	if actualLSN != r1.LSN || len(files) == 0 {
+		t.Fatalf("unexpected pin result: actualLSN=%d files=%d", actualLSN, len(files))
+	}
+
+	// 5. Install snapshot onto a follower Shard via WipeForInstall -> WriteSnapshotChunk -> ResetFromSnapshot.
+	_, _, _, _, _, _, follower := openTestShardEnv(t, 302, true, nil)
+	if err := follower.WipeForInstall(); err != nil {
+		t.Fatalf("WipeForInstall: %v", err)
+	}
+	if !follower.NeedsCatchup() || !follower.IsFenced() {
+		t.Fatalf("expected follower NeedsCatchup=true and IsFenced=true during install")
+	}
+	if _, _, _, _, err := follower.PinSnapshotWithHandle(0); !errors.Is(err, coldqueue.ErrNeedsCatchup) {
+		t.Fatalf("expected ErrNeedsCatchup when pinning follower needing catchup, got %v", err)
+	}
+
+	buf := make([]byte, 64<<10)
+	for _, f := range files {
+		for off := int64(0); off < f.Size; {
+			n, rErr := leader.ReadSnapshotChunkForPin(pinID, f.Name, off, buf)
+			if rErr != nil {
+				t.Fatalf("ReadSnapshotChunkForPin(%s): %v", f.Name, rErr)
+			}
+			if err := follower.WriteSnapshotChunk(f.Name, off, buf[:n]); err != nil {
+				t.Fatalf("WriteSnapshotChunk(%s): %v", f.Name, err)
+			}
+			off += int64(n)
+		}
+		if err := follower.FinalizeSnapshotFile(f.Name); err != nil {
+			t.Fatalf("FinalizeSnapshotFile(%s): %v", f.Name, err)
+		}
+	}
+
+	if err := follower.ResetFromSnapshot(ctx, 2, actualLSN, 0xABCD); err != nil {
+		t.Fatalf("ResetFromSnapshot: %v", err)
+	}
+	if follower.NeedsCatchup() {
+		t.Fatalf("expected NeedsCatchup=false after ResetFromSnapshot")
+	}
+	follower.Unfence()
+	if follower.Table().Stats().BacklogSize != 1 {
+		t.Fatalf("expected follower BacklogSize=1, got %d", follower.Table().Stats().BacklogSize)
+	}
+	clm, err := follower.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5})
+	if err != nil || len(clm.Items) != 1 || string(clm.Items[0].ItemID) != "snap-1" {
+		t.Fatalf("follower claim mismatch: %+v err=%v", clm, err)
+	}
+}
+
+func TestQueueShardWALExternalLossAndDoubleCrashMarker(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(401))
+	coldFS := sim.NewSimFS(sim.NewRand(402))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	w1, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	c1, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	sh1, err := OpenShard(ctx, ShardOptions{ShardID: 9, VShard: 9, WAL: w1, Cold: c1, Clock: clk})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	ptr := makePtr(3, 0, 401)
+	r1, err := sh1.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("lost-wal-1"), GroupID: makeGroupIDWithTS(clk.NowMS(), 1), AtMS: clk.NowMS(), Payload: []byte("v"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if err := sh1.PersistCommit(r1.LSN); err != nil {
+		t.Fatalf("PersistCommit: %v", err)
+	}
+	if _, err := sh1.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("FlushAndCheckpoint: %v", err)
+	}
+	_ = sh1.Close()
+	_ = c1.Close()
+	_ = w1.Close()
+
+	// Simulate WAL external loss: brand-new empty WAL paired with existing coldFS!
+	emptyWalFS := sim.NewSimFS(sim.NewRand(403))
+	w2, err := wal.Open(emptyWalFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open empty: %v", err)
+	}
+	c2, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open 2: %v", err)
+	}
+	sh2, err := OpenShard(ctx, ShardOptions{ShardID: 9, VShard: 9, WAL: w2, Cold: c2, Clock: clk})
+	if err != nil {
+		t.Fatalf("OpenShard external loss: %v", err)
+	}
+	if !sh2.NeedsCatchup() || !sh2.IsFenced() {
+		t.Fatalf("expected NeedsCatchup=true & IsFenced=true on WAL external loss")
+	}
+	if !c2.HasInstallMarker() {
+		t.Fatalf("expected durable install marker written on WAL external loss")
+	}
+	sh2.Unfence()
+	if !sh2.IsFenced() {
+		t.Fatalf("Unfence must not clear fence while NeedsCatchup is true")
+	}
+	_ = sh2.Close()
+	_ = c2.Close()
+	_ = w2.Close()
+
+	// Double crash reopen: install marker MUST remain set and keep NeedsCatchup=true!
+	w3, err := wal.Open(emptyWalFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open 3: %v", err)
+	}
+	defer func() { _ = w3.Close() }()
+	c3, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open 3: %v", err)
+	}
+	defer func() { _ = c3.Close() }()
+	sh3, err := OpenShard(ctx, ShardOptions{ShardID: 9, VShard: 9, WAL: w3, Cold: c3, Clock: clk})
+	if err != nil {
+		t.Fatalf("OpenShard double crash: %v", err)
+	}
+	defer func() { _ = sh3.Close() }()
+	if !sh3.NeedsCatchup() || !sh3.IsFenced() || !c3.HasInstallMarker() {
+		t.Fatalf("double crash must preserve install marker, NeedsCatchup, and fence")
+	}
+}
+
+func TestQueueExtendLeaseVsScavengeRace(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newTestTable(t)
+
+	ptr := makePtr(4, 0, 501)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	if _, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("race-ext"), GroupID: gid, AtMS: now, Payload: []byte("body"),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+		Pointer: ptr, MaxItems: 1, LeaseTTLMS: 2000, ClientID: "w1",
+	})
+	if err != nil || len(clm.Items) != 1 {
+		t.Fatalf("ClaimBatch: %+v err=%v", clm, err)
+	}
+	it := clm.Items[0]
+
+	// Advance clock past lease expiry (Option A: token remains valid until Scavenge commits).
+	clk.Advance(3 * time.Second)
+
+	// Hook between DetectExpiredLeases and Scavenge staging OpRequeue: ExtendLease commits first!
+	var extended atomic.Bool
+	sim.SetPointHook(func(point string) {
+		if point == "queue.scavenge.before_stage" && extended.CompareAndSwap(false, true) {
+			if eErr := tbl.ExtendLease(ctx, ExtendLeaseReq{
+				ItemIDHash:    it.ItemIDHash,
+				LeaseToken:    it.LeaseToken,
+				NewLeaseTTLMS: 10_000,
+				ClientID:      "w1",
+			}); eErr != nil {
+				t.Errorf("racing ExtendLease failed: %v", eErr)
+			}
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	scav, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10})
+	if err != nil {
+		t.Fatalf("Scavenge: %v", err)
+	}
+	if !extended.Load() {
+		t.Fatalf("expected queue.scavenge.before_stage hook to fire")
+	}
+	if scav.Requeued != 0 || scav.ConfirmedRequeued != 0 {
+		t.Fatalf("stale Scavenge must be a no-op after racing ExtendLease, got %+v", scav)
+	}
+	if tbl.Stats().InProgCount != 1 || tbl.Stats().BacklogSize != 0 {
+		t.Fatalf("renewed lease was wrongly evicted: stats=%+v", tbl.Stats())
+	}
+	// Original token must still Ack cleanly.
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken, ClientID: "w1"}); err != nil {
+		t.Fatalf("AckLease after racing scavenge failed: %v", err)
+	}
+}
+
+func TestQueueParkBucketVsClaimBatchRace(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newTestTable(t)
+
+	ptr := makePtr(4, 1, 502)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	if _, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptr, ItemID: []byte("race-park"), GroupID: gid, AtMS: now, Payload: []byte("body"),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	var parked atomic.Bool
+	sim.SetPointHook(func(point string) {
+		if point == "queue.claim.before_stage" && parked.CompareAndSwap(false, true) {
+			if pErr := tbl.ParkBucket(ctx, ParkBucketReq{Pointer: ptr, TTLMS: 4000}); pErr != nil {
+				t.Errorf("racing ParkBucket failed: %v", pErr)
+			}
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5, ClientID: "w1"})
+	if err != nil {
+		t.Fatalf("ClaimBatch: %v", err)
+	}
+	if !parked.Load() {
+		t.Fatalf("expected queue.claim.before_stage hook to fire")
+	}
+	if len(clm.Items) != 0 || !clm.Parked {
+		t.Fatalf("ClaimBatch must reject items when racing ParkBucket committed first: %+v", clm)
+	}
+	if tbl.Stats().InProgCount != 0 || tbl.Stats().BacklogSize != 1 {
+		t.Fatalf("item state corrupted after park/claim race: stats=%+v", tbl.Stats())
+	}
+}
+
+func TestQueueCommitLeaseAllOrNothingAndArenaExhaustion(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("duplicate_successor_aborts_atomically", func(t *testing.T) {
+		tbl, log, clk, _, _ := newTestTable(t)
+		ptr := makePtr(5, 0, 601)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{Pointer: ptr, ItemID: []byte("P"), GroupID: gid, AtMS: now, Payload: []byte("p")}); err != nil {
+			t.Fatalf("Enqueue P: %v", err)
+		}
+		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w1"})
+		if err != nil || len(clm.Items) != 1 {
+			t.Fatalf("Claim P: %v", err)
+		}
+		p := clm.Items[0]
+
+		// Pre-enqueue S2 so S2 collides at apply time!
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{Pointer: ptr, ItemID: []byte("S2"), GroupID: gid, AtMS: now, Payload: []byte("s2")}); err != nil {
+			t.Fatalf("Enqueue S2: %v", err)
+		}
+		// Craft CommitLease(P, [S1, S2]) directly via AddReplicated to test apply-time atomicity!
+		muts := []Mutation{
+			{Op: OpAckLease, ItemIDHash: p.ItemIDHash, LeaseToken: p.LeaseToken, NowMS: now},
+			{Op: OpEnqueue, Pointer: ptr, GroupID: gid, ItemIDHash: HashItemID([]byte("S1")), ItemID: []byte("S1"), AtMS: now, NowMS: now, Payload: []byte("s1")},
+			{Op: OpEnqueue, Pointer: ptr, GroupID: gid, ItemIDHash: HashItemID([]byte("S2")), ItemID: []byte("S2"), AtMS: now, NowMS: now, Payload: []byte("s2")},
+		}
+		payload := AppendMutations(nil, muts)
+		lsn := log.LastLSN() + 1
+		if err := tbl.AddReplicated(lsn, payload); err != nil {
+			t.Fatalf("AddReplicated: %v", err)
+		}
+		if err := tbl.Commit(lsn); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		// P must STILL be leased (NOT acked!) and S1 must NOT exist!
+		if _, ok := tbl.inProg.Validate(p.ItemIDHash, p.LeaseToken); !ok {
+			t.Fatalf("P was acked despite S2 duplicate failure!")
+		}
+		if tbl.Stats().BacklogSize != 1 { // only original S2
+			t.Fatalf("S1 leaked on atomic CommitLease abort: BacklogSize=%d", tbl.Stats().BacklogSize)
+		}
+	})
+
+	t.Run("arena_exhaustion_primary_and_replay_preserves_appliedLSN", func(t *testing.T) {
+		// 2 chunks of 4 KiB = 8 KiB max arena capacity.
+		tbl, log, clk, _, _ := newTestTable(t, func(o *TableOptions) {
+			o.Cold = nil // pure DRAM to exercise hard arena cap
+			o.ArenaMaxBytes = 8 << 10
+		})
+		ptr := makePtr(5, 1, 602)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		// Fill 2 chunks (P + Q).
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{Pointer: ptr, ItemID: []byte("P"), GroupID: gid, AtMS: now, Payload: []byte("a")}); err != nil {
+			t.Fatalf("Enqueue P: %v", err)
+		}
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{Pointer: ptr, ItemID: []byte("Q"), GroupID: gid, AtMS: now, Payload: []byte("b")}); err != nil {
+			t.Fatalf("Enqueue Q: %v", err)
+		}
+		// Primary pre-check rejects 3rd item with ErrArenaFull BEFORE writing WAL!
+		lsnBefore := log.LastLSN()
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{Pointer: ptr, ItemID: []byte("R"), GroupID: gid, AtMS: now, Payload: []byte("c")}); !errors.Is(err, ErrArenaFull) {
+			t.Fatalf("expected ErrArenaFull on primary Enqueue, got %v", err)
+		}
+		if log.LastLSN() != lsnBefore {
+			t.Fatalf("primary ErrArenaFull must NOT write WAL: before=%d after=%d", lsnBefore, log.LastLSN())
+		}
+
+		// Claim P so P is inProg (still occupies 1 chunk; Q occupies 1 chunk -> 8 KiB full).
+		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w1"})
+		if err != nil || len(clm.Items) != 1 {
+			t.Fatalf("Claim P: %v", err)
+		}
+		p := clm.Items[0]
+
+		// Replicated CommitLease(P, [S1, S2]) needs 2 pre-allocated chunks -> must fail with ErrArenaFull
+		// WITHOUT mutating P or advancing appliedLSN!
+		appliedBefore := tbl.Stats().AppliedLSN
+		muts := []Mutation{
+			{Op: OpAckLease, ItemIDHash: p.ItemIDHash, LeaseToken: p.LeaseToken, NowMS: now},
+			{Op: OpEnqueue, Pointer: ptr, GroupID: gid, ItemIDHash: HashItemID([]byte("S1")), ItemID: []byte("S1"), AtMS: now, NowMS: now, Payload: []byte("s1")},
+			{Op: OpEnqueue, Pointer: ptr, GroupID: gid, ItemIDHash: HashItemID([]byte("S2")), ItemID: []byte("S2"), AtMS: now, NowMS: now, Payload: []byte("s2")},
+		}
+		lsn := log.LastLSN() + 1
+		if err := tbl.AddReplicated(lsn, AppendMutations(nil, muts)); err != nil {
+			t.Fatalf("AddReplicated: %v", err)
+		}
+		if err := tbl.Commit(lsn); !errors.Is(err, ErrArenaFull) {
+			t.Fatalf("expected ErrArenaFull from Commit, got %v", err)
+		}
+		if tbl.Stats().AppliedLSN != appliedBefore {
+			t.Fatalf("appliedLSN advanced on ErrArenaFull: before=%d after=%d", appliedBefore, tbl.Stats().AppliedLSN)
+		}
+		if _, ok := tbl.inProg.Validate(p.ItemIDHash, p.LeaseToken); !ok {
+			t.Fatalf("P must remain leased when CommitLease hits ErrArenaFull!")
+		}
+
+		// Free Q's chunk (via direct arena cap lift simulation: expand? No, just cancel Q wouldn't work while lsn is ahead in overlay;
+		// verify record stayed in overlay and LastApplyError == ErrArenaFull).
+		if !errors.Is(tbl.LastApplyError(), ErrArenaFull) {
+			t.Fatalf("expected LastApplyError=ErrArenaFull, got %v", tbl.LastApplyError())
+		}
+	})
+}
+
+func TestQueueStrictNormalColdOrderingAndRetryCounters(t *testing.T) {
+	ctx := context.Background()
+	_, _, clk, _, _, _, sh := openTestShardEnv(t, 701, false, func(o *ShardOptions) {
+		o.MaxKHot = 2
+		o.MinKHot = 2
+		o.AutoPersist = true
+	})
+	tbl := sh.Table()
+	ptr := makePtr(6, 0, 701)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	// 1. Enqueue 4 items with AtMS = now+100, now+200, now+300, now+400 -> tail (300, 400) spills to LaneNormal.
+	//    coldTailMaxAtMS becomes now+400.
+	for i := 1; i <= 4; i++ {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("ord-%d", i)),
+			GroupID: gid,
+			AtMS:    now + int64(i*100),
+			Payload: []byte("v"),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+	if tbl.Stats().ColdItemCount == 0 {
+		t.Fatalf("expected tail items spilled to cold")
+	}
+
+	// 2. Now enqueue out-of-order urgent items with AtMS = now+150, now+250, now+350 (all < coldTailMaxAtMS = now+400!)
+	//    and push > 2*K_hot so overflow routes to LanePriority instead of breaking NormalColdFIFO order!
+	for _, off := range []int64{150, 250, 350, 50, 75} {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("urg-%d", off)),
+			GroupID: gid,
+			AtMS:    now + off,
+			Payload: []byte("u"),
+		}); err != nil {
+			t.Fatalf("Enqueue urg-%d: %v", off, err)
+		}
+	}
+
+	// Claim all 9 items (advance clock so all are due) and verify strictly non-decreasing AtMS order!
+	clk.Advance(time.Second)
+	var gotAt []int64
+	for len(gotAt) < 9 {
+		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1})
+		if err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if len(clm.Items) == 0 {
+			t.Fatalf("expected 9 items, stopped at %d", len(gotAt))
+		}
+		gotAt = append(gotAt, clm.Items[0].AtMS)
+		if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: clm.Items[0].ItemIDHash, LeaseToken: clm.Items[0].LeaseToken}); err != nil {
+			t.Fatalf("AckLease: %v", err)
+		}
+	}
+	for i := 1; i < len(gotAt); i++ {
+		if gotAt[i] < gotAt[i-1] {
+			t.Fatalf("cold ordering violated: gotAt=%v", gotAt)
+		}
+	}
+
+	// 3. Retry counters (Attempt, ScavengeCount, ProvisionalExpiries) preserved across cold spill & refill!
+	ptr2 := makePtr(6, 1, 702)
+	now2 := clk.NowMS()
+	if _, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptr2, ItemID: []byte("retry-item"), GroupID: gid, AtMS: now2 + 500, Payload: []byte("r"),
+	}); err != nil {
+		t.Fatalf("Enqueue retry-item: %v", err)
+	}
+	// Provisional claim -> expire -> scavenge => ProvisionalExpiries = 1, Attempt = 0, ScavengeCount = 0.
+	clk.Advance(time.Second)
+	c1, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 1, Provisional: true, LeaseTTLMS: 500, ClientID: "w1"})
+	if err != nil || len(c1.Items) != 1 {
+		t.Fatalf("Claim prov: %+v err=%v", c1, err)
+	}
+	clk.Advance(time.Second)
+	if _, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10}); err != nil {
+		t.Fatalf("Scavenge prov: %v", err)
+	}
+	// Confirmed claim -> expire -> scavenge => ProvisionalExpiries = 1, Attempt = 1, ScavengeCount = 1.
+	c2, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 1, Provisional: false, LeaseTTLMS: 500, ClientID: "w1"})
+	if err != nil || len(c2.Items) != 1 {
+		t.Fatalf("Claim conf: %+v err=%v", c2, err)
+	}
+	clk.Advance(time.Second)
+	if _, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10, RequeueDelayMS: 1000}); err != nil {
+		t.Fatalf("Scavenge conf: %v", err)
+	}
+	// Push 3 earlier items onto ptr2 so "retry-item" (with later AtMS) spills to ColdQueueStore!
+	now3 := clk.NowMS()
+	for i := 0; i < 3; i++ {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr2, ItemID: []byte(fmt.Sprintf("front-%d", i)), GroupID: gid, AtMS: now3 + int64(i), Payload: []byte("f"),
+		}); err != nil {
+			t.Fatalf("Enqueue front %d: %v", i, err)
+		}
+	}
+	if tbl.Stats().ColdItemCount == 0 {
+		t.Fatalf("expected retry-item to spill to cold")
+	}
+	// Advance clock, claim & ack front items, then refill and claim retry-item from cold!
+	clk.Advance(5 * time.Second)
+	var found *ClaimedItem
+	for i := 0; i < 4; i++ {
+		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 1})
+		if err != nil || len(clm.Items) != 1 {
+			t.Fatalf("Claim %d: %+v err=%v", i, clm, err)
+		}
+		if string(clm.Items[0].ItemID) == "retry-item" {
+			cp := clm.Items[0]
+			found = &cp
+		}
+		_ = tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: clm.Items[0].ItemIDHash, LeaseToken: clm.Items[0].LeaseToken})
+	}
+	if found == nil {
+		t.Fatalf("retry-item not recovered from cold")
+	}
+	if found.Attempt != 1 || found.ScavengeCount != 1 || found.ProvisionalExpiries != 1 {
+		t.Fatalf("retry counters lost across cold spill/refill: Attempt=%d Scavenge=%d ProvExp=%d (want 1/1/1)",
+			found.Attempt, found.ScavengeCount, found.ProvisionalExpiries)
+	}
+}
+
+func TestQueueInTransitAtomicHandoffPopAndL0(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pop_after_detach_cancel_no_double_decrement", func(t *testing.T) {
+		_, _, clk, _, _, _, sh := openTestShardEnv(t, 801, false, func(o *ShardOptions) {
+			o.MaxKHot = 2
+			o.MinKHot = 2
+			o.AutoPersist = true
+		})
+		tbl := sh.Table()
+		ptr := makePtr(7, 0, 801)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		for i := 0; i < 4; i++ {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte(fmt.Sprintf("p-%d", i)), GroupID: gid, AtMS: now + int64(i*10), Payload: []byte("v"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		// Claim & ack hot items (p-0, p-1) so only cold items (p-2, p-3) remain!
+		clk.Advance(time.Second)
+		c0, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2})
+		if err != nil || len(c0.Items) != 2 {
+			t.Fatalf("Claim initial: %+v err=%v", c0, err)
+		}
+		for _, it := range c0.Items {
+			_ = tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken})
+		}
+
+		// Cancel p-2 right at queue.pop.after_detach!
+		p2Hash := HashItemID([]byte("p-2"))
+		var hooked atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.pop.after_detach" && hooked.CompareAndSwap(false, true) {
+				if cErr := tbl.CancelItem(ctx, CancelItemReq{Pointer: ptr, ItemIDHash: p2Hash, GroupID: gid}); cErr != nil {
+					t.Errorf("CancelItem during pop.after_detach: %v", cErr)
+				}
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5})
+		if err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.pop.after_detach hook to fire")
+		}
+		if len(clm.Items) != 1 || string(clm.Items[0].ItemID) != "p-3" {
+			t.Fatalf("expected only p-3 claimed (p-2 canceled in-transit), got %+v", clm.Items)
+		}
+		if tbl.Stats().BacklogSize != 0 {
+			t.Fatalf("BacklogSize drift (double decrement?): got %d, want 0", tbl.Stats().BacklogSize)
+		}
+	})
+
+	t.Run("pop_after_detach_checkpoint_zero_loss", func(t *testing.T) {
+		_, _, clk, _, _, _, sh := openTestShardEnv(t, 802, false, func(o *ShardOptions) {
+			o.MaxKHot = 2
+			o.MinKHot = 2
+			o.AutoPersist = true
+		})
+		tbl := sh.Table()
+		ptr := makePtr(7, 1, 802)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		for i := 0; i < 4; i++ {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte(fmt.Sprintf("pc-%d", i)), GroupID: gid, AtMS: now + int64(i*10), Payload: []byte("v"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		clk.Advance(time.Second)
+		c0, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2})
+		if err != nil || len(c0.Items) != 2 {
+			t.Fatalf("Claim initial: %v", err)
+		}
+		for _, it := range c0.Items {
+			_ = tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken})
+		}
+
+		// Take a 0x13 checkpoint right during queue.pop.after_detach!
+		var capturedCkpt coldqueue.CheckpointData
+		var hooked atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.pop.after_detach" && hooked.CompareAndSwap(false, true) {
+				ck, wrote, cErr := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+				if cErr != nil || !wrote {
+					t.Errorf("SpillAndCheckpoint in pop.after_detach: wrote=%v err=%v", wrote, cErr)
+				}
+				capturedCkpt = ck
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		if _, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2}); err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.pop.after_detach hook to fire")
+		}
+
+		// Restore captured checkpoint into a fresh Table: MUST contain BOTH pc-2 and pc-3!
+		tbl2, _, _, _, _ := newTestTable(t)
+		if err := tbl2.RestoreFromCheckpoint(capturedCkpt); err != nil {
+			t.Fatalf("RestoreFromCheckpoint: %v", err)
+		}
+		if tbl2.Stats().BacklogSize != 2 {
+			t.Fatalf("in-transit popped items lost in 0x13 checkpoint: BacklogSize=%d, want 2", tbl2.Stats().BacklogSize)
+		}
+	})
+
+	t.Run("l0_after_detach_cancel_and_checkpoint", func(t *testing.T) {
+		tbl, _, clk, _, _ := newTestTable(t)
+		ptr := makePtr(7, 2, 803)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		// Enqueue 2 items into L0 (20s in the future).
+		for i := 0; i < 2; i++ {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte(fmt.Sprintf("l0-%d", i)), GroupID: gid, AtMS: now + 20_000 + int64(i), Payload: []byte("v"),
+			}); err != nil {
+				t.Fatalf("Enqueue l0-%d: %v", i, err)
+			}
+		}
+		if tbl.Stats().L0ItemCount != 2 {
+			t.Fatalf("expected L0ItemCount=2, got %d", tbl.Stats().L0ItemCount)
+		}
+
+		// Advance clock so both are due; at queue.l0.after_detach, take a 0x13 checkpoint AND cancel l0-0!
+		clk.Advance(20 * time.Second)
+		l0ZeroHash := HashItemID([]byte("l0-0"))
+		var ckptBeforeCancel coldqueue.CheckpointData
+		var hooked atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.l0.after_detach" && hooked.CompareAndSwap(false, true) {
+				ck, wrote, cErr := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+				if cErr != nil || !wrote {
+					t.Errorf("SpillAndCheckpoint in l0.after_detach: wrote=%v err=%v", wrote, cErr)
+				}
+				ckptBeforeCancel = ck
+				if cErr := tbl.CancelItem(ctx, CancelItemReq{Pointer: ptr, ItemIDHash: l0ZeroHash, GroupID: gid}); cErr != nil {
+					t.Errorf("CancelItem in l0.after_detach: %v", cErr)
+				}
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		promoted, err := tbl.PromoteDue(ctx, clk.NowMS())
+		if err != nil {
+			t.Fatalf("PromoteDue: %v", err)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.l0.after_detach hook to fire")
+		}
+		if promoted != 1 {
+			t.Fatalf("expected 1 promoted (l0-0 canceled in-transit), got %d", promoted)
+		}
+		if tbl.Stats().BacklogSize != 1 || tbl.Stats().HotItemCount != 1 || tbl.Stats().L0ItemCount != 0 {
+			t.Fatalf("L0 in-transit accounting mismatch: stats=%+v", tbl.Stats())
+		}
+		if tbl.Stats().AllocatedHotChunks != 1 {
+			t.Fatalf("arena leak on canceled in-transit L0 item: chunks=%d", tbl.Stats().AllocatedHotChunks)
+		}
+
+		// Checkpoint taken before cancel during l0.after_detach MUST preserve both items!
+		tbl2, _, _, _, _ := newTestTable(t)
+		if err := tbl2.RestoreFromCheckpoint(ckptBeforeCancel); err != nil {
+			t.Fatalf("RestoreFromCheckpoint: %v", err)
+		}
+		if tbl2.Stats().BacklogSize != 2 {
+			t.Fatalf("in-transit L0 items lost in 0x13 checkpoint: BacklogSize=%d, want 2", tbl2.Stats().BacklogSize)
+		}
+	})
+}
+
+func TestQueueColdRefillForwardProgressAndArenaFullStop(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("forward_progress_past_100pct_canceled_cold_batch", func(t *testing.T) {
+		_, _, clk, _, _, _, sh := openTestShardEnv(t, 901, false, func(o *ShardOptions) {
+			o.MaxKHot = 2
+			o.MinKHot = 2
+			o.AutoPersist = true
+		})
+		tbl := sh.Table()
+		ptr := makePtr(8, 0, 901)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		// Enqueue 12 items: first 2 stay hot, items 2..11 spill to cold.
+		for i := 0; i < 12; i++ {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte(fmt.Sprintf("fp-%02d", i)), GroupID: gid, AtMS: now + int64(i*10), Payload: []byte("v"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		// Cancel items 0..9 (including hot items AND first 8 cold items!), leaving only fp-10 and fp-11 live in cold.
+		for i := 0; i < 10; i++ {
+			if err := tbl.CancelItem(ctx, CancelItemReq{
+				Pointer: ptr, ItemIDHash: HashItemID([]byte(fmt.Sprintf("fp-%02d", i))), GroupID: gid,
+			}); err != nil {
+				t.Fatalf("CancelItem %d: %v", i, err)
+			}
+		}
+		clk.Advance(time.Second)
+		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5})
+		if err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if len(clm.Items) != 2 || string(clm.Items[0].ItemID) != "fp-10" || string(clm.Items[1].ItemID) != "fp-11" {
+			t.Fatalf("expected forward progress to fp-10 & fp-11, got %+v", clm.Items)
+		}
+	})
+
+	t.Run("arena_full_during_refill_preserves_uninserted_items", func(t *testing.T) {
+		// 3 x 4 KiB = 12 KiB arena cap; MaxKHot = 2 -> 3rd item spills to cold,
+		// so we can load 5 items total (2 hot + 3 cold), then test refill under tight arena!
+		_, _, clk, _, _, _, sh := openTestShardEnv(t, 902, false, func(o *ShardOptions) {
+			o.MaxKHot = 2
+			o.MinKHot = 2
+			o.ArenaMaxBytes = 12 << 10 // 3 chunks max
+			o.AutoPersist = true
+		})
+		tbl := sh.Table()
+		ptr := makePtr(8, 1, 902)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		for i := 0; i < 6; i++ {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte(fmt.Sprintf("af-%d", i)), GroupID: gid, AtMS: now + int64(i*10), Payload: []byte("v"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		if tbl.Stats().BacklogSize != 6 {
+			t.Fatalf("expected 6 items, got %d", tbl.Stats().BacklogSize)
+		}
+		// Claim and ack all 6 items one-by-one (even when refill requests more than remaining arena capacity!).
+		clk.Advance(time.Second)
+		seen := make(map[string]bool)
+		for len(seen) < 6 {
+			clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2})
+			if err != nil {
+				t.Fatalf("ClaimBatch: %v", err)
+			}
+			if len(clm.Items) == 0 {
+				t.Fatalf("lost items during arena-constrained refill: got %d/6", len(seen))
+			}
+			for _, it := range clm.Items {
+				seen[string(it.ItemID)] = true
+				if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+					t.Fatalf("AckLease: %v", err)
+				}
+			}
+		}
+		if tbl.Stats().BacklogSize != 0 || tbl.Stats().InProgCount != 0 || tbl.Stats().AllocatedHotChunks != 0 {
+			t.Fatalf("non-zero state at quiescence: stats=%+v", tbl.Stats())
+		}
+	})
+}
