@@ -13,14 +13,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/inngest/inngest/pkg/logger"
 )
 
 func startEchoServer(t *testing.T, cfg Config, handler Handler) (*Transport, string) {
@@ -1771,6 +1775,123 @@ func TestCallBulkPooledReuseAndIdempotentRelease(t *testing.T) {
 		close(errCh)
 		for e := range errCh {
 			t.Fatal(e)
+		}
+	}
+}
+
+type testSyncLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *testSyncLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *testSyncLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestAcceptedAuthTokensRotationAndRefusalLog(t *testing.T) {
+	var logs testSyncLogBuf
+	logr := logger.FromSlog(slog.New(slog.NewTextHandler(&logs, nil)), slog.LevelInfo)
+
+	_, addr := startEchoServer(t, Config{
+		AuthToken:          "token-new",
+		AcceptedAuthTokens: []string{"token-old", "token-canary", "token-new", ""},
+		Logger:             logr,
+	}, func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		return msgID, payload, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Primary and every accepted rotation token succeed.
+	for _, tok := range []string{"token-new", "token-old", "token-canary"} {
+		cli := New(Config{AuthToken: tok})
+		respID, resp, err := cli.Call(ctx, addr, 7, []byte("hello-"+tok))
+		_ = cli.Close()
+		if err != nil {
+			t.Fatalf("Call with token %q failed: %v", tok, err)
+		}
+		if respID != 7 || string(resp) != "hello-"+tok {
+			t.Fatalf("unexpected response for token %q: id=%d payload=%q", tok, respID, resp)
+		}
+	}
+
+	// Empty and unknown tokens are rejected with ErrAuthFailed and rate-limited refusal logs.
+	for _, bad := range []string{"", "token-wrong", "token-old-extra"} {
+		cli := New(Config{AuthToken: bad})
+		_, _, err := cli.Call(ctx, addr, 7, []byte("nope"))
+		_ = cli.Close()
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected ErrAuthFailed for token %q, got %v", bad, err)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.String(), "refused a connection") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := logs.String()
+	if got := strings.Count(out, "refused a connection"); got != 1 {
+		t.Fatalf("expected exactly 1 rate-limited refusal log, got %d:\n%s", got, out)
+	}
+	if !strings.Contains(out, "remote=127.0.0.1:") {
+		t.Fatalf("expected refusal log to include remote address, got:\n%s", out)
+	}
+}
+
+func TestLoopbackOnlyEnforcement(t *testing.T) {
+	echo := func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		return msgID, payload, nil
+	}
+
+	// Non-loopback listen addresses are rejected.
+	for _, badAddr := range []string{"0.0.0.0:0", "[::]:0", ":0"} {
+		tr := New(Config{LoopbackOnly: true})
+		_, err := tr.Listen(badAddr, echo)
+		_ = tr.Close()
+		if !errors.Is(err, ErrLoopbackOnly) {
+			t.Fatalf("Listen(%q) expected ErrLoopbackOnly, got %v", badAddr, err)
+		}
+	}
+
+	// Loopback listen and dial succeed; non-loopback dials are rejected immediately.
+	srv, addr := startEchoServer(t, Config{LoopbackOnly: true}, echo)
+	_ = srv
+
+	cli := New(Config{LoopbackOnly: true})
+	t.Cleanup(func() { _ = cli.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	respID, resp, err := cli.Call(ctx, addr, 3, []byte("loopback-ok"))
+	if err != nil || respID != 3 || string(resp) != "loopback-ok" {
+		t.Fatalf("loopback Call failed: id=%d resp=%q err=%v", respID, resp, err)
+	}
+
+	for _, badTarget := range []string{"192.0.2.1:7000", "example.com:7000", "0.0.0.0:7000"} {
+		if _, _, err := cli.Call(ctx, badTarget, 3, []byte("blocked")); !errors.Is(err, ErrLoopbackOnly) {
+			t.Fatalf("Call(%q) expected ErrLoopbackOnly, got %v", badTarget, err)
+		}
+		if _, _, err := cli.CallBulk(ctx, badTarget, 3, []byte("blocked")); !errors.Is(err, ErrLoopbackOnly) {
+			t.Fatalf("CallBulk(%q) expected ErrLoopbackOnly, got %v", badTarget, err)
+		}
+		if _, _, rel, err := cli.CallBulkPooled(ctx, badTarget, 3, []byte("blocked")); !errors.Is(err, ErrLoopbackOnly) {
+			rel()
+			t.Fatalf("CallBulkPooled(%q) expected ErrLoopbackOnly, got %v", badTarget, err)
+		} else {
+			rel()
 		}
 	}
 }

@@ -7,7 +7,6 @@ package tcp
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/inngest/inngest/pkg/clusternet"
 )
 
 const (
@@ -102,7 +103,7 @@ var (
 
 	// ErrAuthFailed is returned when the peer rejects or fails the handshake
 	// authentication token check.
-	ErrAuthFailed = errors.New("tcp: authentication failed")
+	ErrAuthFailed = clusternet.ErrAuthFailed
 
 	// ErrClosed is returned when an operation is attempted on a closed transport.
 	ErrClosed = errors.New("tcp: transport closed")
@@ -231,7 +232,7 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 
 // serverHandshake reads the client's stream preamble and verifies the protocol
 // version, lane identifier, and optional shared-secret auth token in constant time.
-func serverHandshake(conn net.Conn, hasAuth bool, authDigest [sha256.Size]byte) (uint8, error) {
+func serverHandshake(conn net.Conn, authDigests [][sha256.Size]byte) (uint8, error) {
 	var hdr [handshakeHeaderLen]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrBadHandshake, err)
@@ -260,13 +261,8 @@ func serverHandshake(conn net.Conn, hasAuth bool, authDigest [sha256.Size]byte) 
 		}
 	}
 
-	if hasAuth {
-		if tokenLen == 0 {
-			_, _ = conn.Write([]byte{handshakeAckAuthFail})
-			return 0, ErrAuthFailed
-		}
-		sum := sha256.Sum256(tokenBytes)
-		if subtle.ConstantTimeCompare(sum[:], authDigest[:]) != 1 {
+	if len(authDigests) > 0 {
+		if tokenLen == 0 || !clusternet.MatchSecretDigest(tokenBytes, authDigests) {
 			_, _ = conn.Write([]byte{handshakeAckAuthFail})
 			return 0, ErrAuthFailed
 		}

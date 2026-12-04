@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 )
 
@@ -231,22 +231,24 @@ func (c *Coordinator) ask(ctx context.Context, addr string) (DiscoverReply, erro
 	return r, nil
 }
 
-// resolveSeed looks up the host of a host and port in DNS.  every address
-// it finds gets the same port.
+// DNSResolver performs DNS A/AAAA and SRV lookups for seed discovery.
+type DNSResolver = clusternet.DNSResolver
+
+// ResolveSeed resolves a single seed entry (static IP:port, DNS A/AAAA
+// host:port, or DNS SRV name) into one or more host:port addresses.
+func ResolveSeed(ctx context.Context, resolver DNSResolver, seed string) ([]string, error) {
+	return clusternet.ResolveSeed(ctx, resolver, seed)
+}
+
+// ResolveSeeds resolves every seed in seeds and returns the deduplicated list
+// of addresses in discovery order.
+func ResolveSeeds(ctx context.Context, resolver DNSResolver, seeds []string) ([]string, error) {
+	return clusternet.ResolveSeeds(ctx, resolver, seeds)
+}
+
+// resolveSeed resolves a single seed via clusternet using net.DefaultResolver.
 func resolveSeed(ctx context.Context, seed string) ([]string, error) {
-	host, port, err := net.SplitHostPort(seed)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := net.DefaultResolver.LookupHost(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		out = append(out, net.JoinHostPort(ip, port))
-	}
-	return out, nil
+	return clusternet.ResolveSeed(ctx, nil, seed)
 }
 
 // inCluster is true when this node's Raft membership has this node.  a node

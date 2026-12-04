@@ -8,17 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync"
 	"syscall"
 	"time"
 
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/logger"
 )
 
-// refusalLogEvery is the shortest time between two log lines about refused
-// connections.  a peer with a wrong password dials again and again, and a
-// line for each dial fills the log.
-const refusalLogEvery = 10 * time.Second
+const refusalLogMessage = "tcp: refused a connection.  check the password and the TLS certificates of the peer"
 
 var (
 	errNoPassword    = errors.New("the client sent no password")
@@ -32,7 +29,8 @@ type ServerAuth struct {
 	tls      *tls.Config
 	digests  [][sha256.Size]byte
 	timeout  time.Duration
-	refusals refusalLog
+	logr     logger.Logger
+	refusals *clusternet.RefusalLog
 }
 
 // NewServerAuth returns the checks for a listener.  a nil serverTLS turns
@@ -43,12 +41,11 @@ func NewServerAuth(serverTLS *tls.Config, password string, accepted []string, lo
 		logr = logger.StdlibLogger(context.Background())
 	}
 	return &ServerAuth{
-		tls:     CloneTLSConfig(serverTLS),
-		digests: passwordDigests(password, accepted),
-		timeout: defaultAuthTimeout,
-		refusals: refusalLog{
-			logr: logr,
-		},
+		tls:      CloneTLSConfig(serverTLS),
+		digests:  clusternet.PasswordDigests(password, accepted),
+		timeout:  defaultAuthTimeout,
+		logr:     logr,
+		refusals: clusternet.NewRefusalLogWithMessage(logr, clusternet.DefaultRefusalLogInterval, refusalLogMessage),
 	}
 }
 
@@ -89,12 +86,14 @@ func (a *ServerAuth) refuse(conn net.Conn, reason error) error {
 		if remote := conn.RemoteAddr(); remote != nil {
 			addr = remote.String()
 		}
-		a.refusals.logr.Debug("tcp: peer closed connection during handshake",
-			"remote", addr,
-			"reason", reason.Error(),
-		)
+		if a.logr != nil {
+			a.logr.Debug("tcp: peer closed connection during handshake",
+				"remote", addr,
+				"reason", reason.Error(),
+			)
+		}
 	} else {
-		a.refusals.add(conn.RemoteAddr(), reason)
+		a.refusals.Add(conn.RemoteAddr(), reason)
 	}
 	return fmt.Errorf("%w: %w", ErrAuthFailed, reason)
 }
@@ -109,39 +108,6 @@ func isPeerAbort(err error) bool {
 		errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, net.ErrClosed)
 }
-
-// refusalLog writes at most one line per refusalLogEvery.  the line counts
-// the refusals that got no line of their own.
-type refusalLog struct {
-	logr    logger.Logger
-	mu      sync.Mutex
-	last    time.Time
-	skipped int
-}
-
-func (r *refusalLog) add(remote net.Addr, reason error) {
-	r.mu.Lock()
-	now := time.Now()
-	if !r.last.IsZero() && now.Sub(r.last) < refusalLogEvery {
-		r.skipped++
-		r.mu.Unlock()
-		return
-	}
-	skipped := r.skipped
-	r.skipped = 0
-	r.last = now
-	r.mu.Unlock()
-	addr := ""
-	if remote != nil {
-		addr = remote.String()
-	}
-	r.logr.Warn("tcp: refused a connection.  check the password and the TLS certificates of the peer",
-		"remote", addr,
-		"reason", reason.Error(),
-		"refused_without_log", skipped,
-	)
-}
-
 // failedDial returns the dial result for a dial that failed with err and
 // was not canceled.
 func failedDial(err error) int {

@@ -5,11 +5,17 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/inngest/inngest/pkg/clusternet"
+	"github.com/inngest/inngest/pkg/logger"
 )
+
+const refusalLogMessage = "tcp: refused a connection; check the auth token and TLS certificates of the peer"
 
 // Handler processes an inbound RPC request and returns the response message ID
 // and payload (or an error that is sent back to the caller as a RemoteError).
@@ -30,6 +36,9 @@ type Config struct {
 	ServerTLSConfig           *tls.Config
 	ClientTLSConfig           *tls.Config
 	AuthToken                 string
+	AcceptedAuthTokens        []string
+	LoopbackOnly              bool
+	Logger                    logger.Logger
 	MaxConcurrentHandlers     int
 	MaxConcurrentReplHandlers int
 	MaxConcurrentBulkHandlers int
@@ -148,8 +157,8 @@ type Transport struct {
 	cfg                Config
 	serverTLSCfg       *tls.Config
 	clientTLSCfg       *tls.Config
-	hasAuth            bool
-	authDigest         [sha256.Size]byte
+	authDigests        [][sha256.Size]byte
+	refusals           *clusternet.RefusalLog
 	controlHandlerSem  chan struct{}
 	replHandlerSem     chan struct{}
 	bulkHandlerSem     chan struct{}
@@ -192,6 +201,8 @@ func New(cfg Config) *Transport {
 		cfg:                cfg,
 		serverTLSCfg:       CloneTLSConfig(serverTLS),
 		clientTLSCfg:       CloneTLSConfig(clientTLS),
+		authDigests:        clusternet.PasswordDigests(cfg.AuthToken, cfg.AcceptedAuthTokens),
+		refusals:           clusternet.NewRefusalLogWithMessage(cfg.Logger, clusternet.DefaultRefusalLogInterval, refusalLogMessage),
 		controlHandlerSem:  make(chan struct{}, cfg.MaxConcurrentHandlers),
 		replHandlerSem:     make(chan struct{}, cfg.MaxConcurrentReplHandlers),
 		bulkHandlerSem:     make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
@@ -202,10 +213,6 @@ func New(cfg Config) *Transport {
 		preHandshakeConns:  make(map[net.Conn]struct{}),
 		srvStreams:         make(map[*serverStream]struct{}),
 	}
-	if cfg.AuthToken != "" {
-		t.hasAuth = true
-		t.authDigest = sha256.Sum256([]byte(cfg.AuthToken))
-	}
 	return t
 }
 
@@ -215,6 +222,9 @@ func New(cfg Config) *Transport {
 func (t *Transport) Listen(addr string, handler Handler) (string, error) {
 	if handler == nil {
 		return "", errors.New("tcp: handler must not be nil")
+	}
+	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
+		return "", fmt.Errorf("%w: listen address %q", ErrLoopbackOnly, addr)
 	}
 	if t.closed.Load() {
 		return "", ErrClosed
@@ -253,6 +263,10 @@ func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
 			}
 			t.stats.errors.Add(1)
 			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if t.cfg.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
+			_ = conn.Close()
 			continue
 		}
 		t.wg.Add(1)
@@ -296,6 +310,7 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		if err := tc.HandshakeContext(t.baseCtx); err != nil {
 			if !t.closed.Load() {
 				t.stats.errors.Add(1)
+				t.refusals.Add(conn.RemoteAddr(), fmt.Errorf("TLS handshake: %w", err))
 			}
 			_ = conn.Close()
 			return
@@ -303,10 +318,11 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		out = tc
 	}
 
-	lane, err := serverHandshake(out, t.hasAuth, t.authDigest)
+	lane, err := serverHandshake(out, t.authDigests)
 	if err != nil {
 		if !t.closed.Load() {
 			t.stats.errors.Add(1)
+			t.refusals.Add(conn.RemoteAddr(), err)
 		}
 		_ = out.Close()
 		return
@@ -398,6 +414,9 @@ func (t *Transport) CallBulkPooled(ctx context.Context, addr string, msgID uint8
 }
 
 func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID uint8, payload []byte, wantPooled bool) (uint8, []byte, func(), error) {
+	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
+		return 0, nil, noopRelease, fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
+	}
 	pool, err := t.getOrCreatePool(addr)
 	if err != nil {
 		return 0, nil, noopRelease, err
@@ -554,6 +573,9 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
+		return nil, fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
+	}
 
 	dialCtx, cancel := context.WithCancel(ctx)
 	stopBase := context.AfterFunc(t.baseCtx, cancel)
@@ -589,6 +611,11 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 		}
 		t.stats.errors.Add(1)
 		return nil, err
+	}
+	if t.cfg.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
+		_ = conn.Close()
+		t.stats.errors.Add(1)
+		return nil, fmt.Errorf("%w: dial address %q resolved to %s", ErrLoopbackOnly, addr, conn.RemoteAddr())
 	}
 
 	if tc, ok := conn.(*tls.Conn); ok {

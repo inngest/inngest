@@ -222,6 +222,41 @@ func TestConfigValidate(t *testing.T) {
 		cfg.Peers = []PeerConfig{{ID: "n1", RaftAddr: "", Voter: true}}
 		require.ErrorContains(t, cfg.Validate(), "Peers[0].RaftAddr")
 	})
+
+	t.Run("enforces LoopbackOnly on all bind addresses", func(t *testing.T) {
+		cfg := validBase()
+		cfg.LoopbackOnly = true
+		require.NoError(t, cfg.Validate())
+
+		badBind := validBase()
+		badBind.LoopbackOnly = true
+		badBind.BindAddr = "0.0.0.0:9001"
+		require.ErrorIs(t, badBind.Validate(), tcp.ErrLoopbackOnly)
+
+		badAdv := validBase()
+		badAdv.LoopbackOnly = true
+		badAdv.AdvertiseAddr = "10.0.0.1:9001"
+		require.ErrorIs(t, badAdv.Validate(), tcp.ErrLoopbackOnly)
+
+		badRaft := validBase()
+		badRaft.LoopbackOnly = true
+		badRaft.RaftAddr = "0.0.0.0:9002"
+		require.ErrorIs(t, badRaft.Validate(), tcp.ErrLoopbackOnly)
+
+		badHTTP := validBase()
+		badHTTP.LoopbackOnly = true
+		badHTTP.HTTPAddr = ":8080"
+		require.ErrorIs(t, badHTTP.Validate(), tcp.ErrLoopbackOnly)
+	})
+
+	t.Run("rejects AcceptedAuthTokens without AuthToken", func(t *testing.T) {
+		cfg := validBase()
+		cfg.AcceptedAuthTokens = []string{"old-token"}
+		require.ErrorContains(t, cfg.Validate(), "AcceptedAuthTokens")
+
+		cfg.AuthToken = "new-token"
+		require.NoError(t, cfg.Validate())
+	})
 }
 
 func TestSingleNodeStartupReadinessAndShutdown(t *testing.T) {
@@ -366,11 +401,15 @@ func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
 			ClaimTTL:          24 * time.Hour,
 			ReportInterval:    60 * time.Millisecond,
 			StepInterval:      100 * time.Millisecond,
-			DrainTimeout:      5 * time.Second,
-			AuthToken:         "cluster-test-secret",
-			ServerTLS:         serverTLS,
-			ClientTLS:         clientTLS,
-			EngineOpts:        testEngineOpts(),
+			DrainTimeout:       5 * time.Second,
+			AuthToken:          "cluster-test-secret",
+			AcceptedAuthTokens: []string{"cluster-old-secret"},
+			ServerTLS:          serverTLS,
+			ClientTLS:          clientTLS,
+			RaftServerTLS:      serverTLS,
+			RaftClientTLS:      clientTLS,
+			LoopbackOnly:       true,
+			EngineOpts:         testEngineOpts(),
 			TuneRaft:          fastTestRaft,
 			Logger:            logger.VoidLogger(),
 		}

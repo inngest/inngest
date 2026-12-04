@@ -143,11 +143,16 @@ type Config struct {
 	TuneRaft        func(*raft.Config)
 	SkipDrain       bool
 
-	// Transport security configuration for the cluster RPC TCP transport.
-	AuthToken string
-	TLSConfig *tls.Config
-	ServerTLS *tls.Config
-	ClientTLS *tls.Config
+	// Transport security configuration for the cluster RPC TCP transport and
+	// embedded HashiCorp Raft transport.
+	AuthToken          string
+	AcceptedAuthTokens []string
+	TLSConfig          *tls.Config
+	ServerTLS          *tls.Config
+	ClientTLS          *tls.Config
+	RaftServerTLS      *tls.Config
+	RaftClientTLS      *tls.Config
+	LoopbackOnly       bool
 
 	// Clock optionally injects a custom sys.Clock (defaults to real clock).
 	Clock sys.Clock
@@ -220,6 +225,23 @@ func (c Config) Validate() error {
 	if c.WALSegmentBytes < 0 {
 		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
 	}
+	if c.LoopbackOnly {
+		if !tcp.IsLoopbackAddr(c.BindAddr) {
+			return fmt.Errorf("clusterfx: %w: BindAddr %q", tcp.ErrLoopbackOnly, c.BindAddr)
+		}
+		if c.AdvertiseAddr != "" && !tcp.IsLoopbackAddr(c.AdvertiseAddr) {
+			return fmt.Errorf("clusterfx: %w: AdvertiseAddr %q", tcp.ErrLoopbackOnly, c.AdvertiseAddr)
+		}
+		if c.RaftAddr != "" && !tcp.IsLoopbackAddr(c.RaftAddr) {
+			return fmt.Errorf("clusterfx: %w: RaftAddr %q", tcp.ErrLoopbackOnly, c.RaftAddr)
+		}
+		if c.HTTPAddr != "" && !tcp.IsLoopbackAddr(c.HTTPAddr) {
+			return fmt.Errorf("clusterfx: %w: HTTPAddr %q", tcp.ErrLoopbackOnly, c.HTTPAddr)
+		}
+	}
+	if c.AuthToken == "" && len(c.AcceptedAuthTokens) > 0 {
+		return errors.New("clusterfx: AcceptedAuthTokens requires AuthToken")
+	}
 	for i, p := range c.Peers {
 		if p.ID == "" {
 			return fmt.Errorf("clusterfx: Peers[%d].ID is required", i)
@@ -265,11 +287,12 @@ func (c Config) withDefaults() Config {
 }
 
 // ClientTransport returns a *tcp.Transport configured with this Config's client
-// TLS and AuthToken settings for dialing nodes in this cluster.
+// TLS, AuthToken, and LoopbackOnly settings for dialing nodes in this cluster.
 func (c Config) ClientTransport() *tcp.Transport {
 	return tcp.New(tcp.Config{
 		ClientTLSConfig: cmp.Or(c.ClientTLS, c.TLSConfig),
 		AuthToken:       c.AuthToken,
+		LoopbackOnly:    c.LoopbackOnly,
 	})
 }
 
@@ -449,10 +472,13 @@ func (s *Store) startLocked(ctx context.Context) error {
 
 	cfg := s.cfg
 	tr := tcp.New(tcp.Config{
-		TLSConfig:       cfg.TLSConfig,
-		ServerTLSConfig: cmp.Or(cfg.ServerTLS, cfg.TLSConfig),
-		ClientTLSConfig: cmp.Or(cfg.ClientTLS, cfg.TLSConfig),
-		AuthToken:       cfg.AuthToken,
+		TLSConfig:          cfg.TLSConfig,
+		ServerTLSConfig:    cmp.Or(cfg.ServerTLS, cfg.TLSConfig),
+		ClientTLSConfig:    cmp.Or(cfg.ClientTLS, cfg.TLSConfig),
+		AuthToken:          cfg.AuthToken,
+		AcceptedAuthTokens: cfg.AcceptedAuthTokens,
+		LoopbackOnly:       cfg.LoopbackOnly,
+		Logger:             s.logr.With("component", "transport"),
 	})
 	s.tr = tr
 
@@ -487,17 +513,22 @@ func (s *Store) startLocked(ctx context.Context) error {
 			}
 		}
 		rcfg := raftcoord.Config{
-			ID:          cfg.NodeID,
-			Addr:        advertiseAddr,
-			RaftAddr:    cfg.RaftAddr,
-			Peers:       peers,
-			NoBootstrap: cfg.NoBootstrap,
-			DataDir:     filepath.Join(cfg.DataDir, "raft"),
-			InMemory:    cfg.InMemoryRaft,
-			Clock:       cfg.Clock,
-			LeaseTTL:    cfg.LeaseTTL,
-			MaxDrift:    cfg.MaxDrift,
-			TuneRaft:    cfg.TuneRaft,
+			ID:            cfg.NodeID,
+			Addr:          advertiseAddr,
+			RaftAddr:      cfg.RaftAddr,
+			Peers:         peers,
+			NoBootstrap:   cfg.NoBootstrap,
+			DataDir:       filepath.Join(cfg.DataDir, "raft"),
+			InMemory:      cfg.InMemoryRaft,
+			Clock:         cfg.Clock,
+			LeaseTTL:      cfg.LeaseTTL,
+			MaxDrift:      cfg.MaxDrift,
+			TLSConfig:     cfg.TLSConfig,
+			RaftServerTLS: cmp.Or(cfg.RaftServerTLS, cfg.ServerTLS, cfg.TLSConfig),
+			RaftClientTLS: cmp.Or(cfg.RaftClientTLS, cfg.ClientTLS, cfg.TLSConfig),
+			LoopbackOnly:  cfg.LoopbackOnly,
+			Logger:        s.logr.With("component", "raft"),
+			TuneRaft:      cfg.TuneRaft,
 		}
 		rc, err := raftcoord.New(rcfg)
 		if err != nil {

@@ -2,87 +2,74 @@ package tcp
 
 import (
 	"crypto/tls"
-	"crypto/x509"
-	"errors"
-	"fmt"
+	"net"
+
+	"github.com/inngest/inngest/pkg/clusternet"
+	"github.com/inngest/inngest/pkg/logger"
 )
+
+// ErrLoopbackOnly is returned by Listen or Call/Dial when LoopbackOnly is set
+// and the target or peer address is not a loopback address.
+var ErrLoopbackOnly = clusternet.ErrLoopbackOnly
+
+// TLSFiles manages PEM certificate, private key, and CA bundle files on disk
+// with transparent stat-on-handshake hot-reloading.
+type TLSFiles = clusternet.TLSFiles
+
+// IsLoopbackAddr reports whether addr is a host:port whose host is a loopback
+// IP (127.0.0.0/8, ::1) or "localhost".
+func IsLoopbackAddr(addr string) bool {
+	return clusternet.IsLoopbackAddr(addr)
+}
+
+// IsLoopbackNetAddr reports whether a resolved net.Addr is a loopback address.
+func IsLoopbackNetAddr(addr net.Addr) bool {
+	return clusternet.IsLoopbackNetAddr(addr)
+}
 
 // CloneTLSConfig clones cfg and enforces TLS 1.3 as the minimum version when
 // MinVersion is zero. It returns nil when cfg is nil.
 func CloneTLSConfig(cfg *tls.Config) *tls.Config {
-	if cfg == nil {
-		return nil
-	}
-	c := cfg.Clone()
-	if c.MinVersion == 0 {
-		c.MinVersion = tls.VersionTLS13
-	}
-	return c
+	return clusternet.CloneTLSConfig(cfg)
 }
 
 // ServerTLSFromPEM builds a TLS 1.3 server *tls.Config from PEM-encoded
 // certificate and private key bytes.
 func ServerTLSFromPEM(certPEM, keyPEM []byte) (*tls.Config, error) {
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("tcp: load server TLS certificate: %w", err)
-	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-	}, nil
+	return clusternet.ServerTLSFromPEM(certPEM, keyPEM)
 }
 
 // ClientTLSFromCA builds a TLS 1.3 client *tls.Config trusting caPEM.
 // serverName is verified against the server certificate's SANs.
 func ClientTLSFromCA(caPEM []byte, serverName string) (*tls.Config, error) {
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, errors.New("tcp: no valid CA certificates found in PEM")
-	}
-	return &tls.Config{
-		RootCAs:    pool,
-		ServerName: serverName,
-		MinVersion: tls.VersionTLS13,
-	}, nil
+	return clusternet.ClientTLSFromCA(caPEM, serverName)
 }
 
 // PeerTLSFromPEM builds server and client TLS 1.3 configs for cluster nodes
 // sharing a certificate/key and CA bundle.
 func PeerTLSFromPEM(certPEM, keyPEM, caPEM []byte, serverName string) (serverTLS, clientTLS *tls.Config, err error) {
-	serverTLS, err = ServerTLSFromPEM(certPEM, keyPEM)
-	if err != nil {
-		return nil, nil, err
-	}
-	clientTLS, err = ClientTLSFromCA(caPEM, serverName)
-	if err != nil {
-		return nil, nil, err
-	}
-	return serverTLS, clientTLS, nil
+	return clusternet.PeerTLSFromPEM(certPEM, keyPEM, caPEM, serverName)
 }
 
 // PeerMTLSFromPEM builds mutually-authenticated TLS 1.3 server and client
 // configs for peer-to-peer transports.
 func PeerMTLSFromPEM(certPEM, keyPEM, caPEM []byte, serverName string) (serverTLS, clientTLS *tls.Config, err error) {
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, nil, fmt.Errorf("tcp: load peer mTLS certificate: %w", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, nil, errors.New("tcp: no valid CA certificates found in PEM")
-	}
-	serverTLS = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		MinVersion:   tls.VersionTLS13,
-	}
-	clientTLS = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      pool,
-		ServerName:   serverName,
-		MinVersion:   tls.VersionTLS13,
-	}
-	return serverTLS, clientTLS, nil
+	return clusternet.PeerMTLSFromPEM(certPEM, keyPEM, caPEM, serverName)
+}
+
+// ServerTLSFromFiles builds a TLS 1.3 server *tls.Config from certificate and
+// private key files on disk, reloading them when modified.
+func ServerTLSFromFiles(certFile, keyFile string) (*tls.Config, error) {
+	return clusternet.ServerTLSFromFiles(certFile, keyFile)
+}
+
+// ClientTLSFromCAFile builds a TLS 1.3 client *tls.Config from a CA bundle
+// file on disk, reloading it when modified.
+func ClientTLSFromCAFile(caFile, serverName string) (*tls.Config, error) {
+	return clusternet.ClientTLSFromCAFile(caFile, serverName)
+}
+
+// NewTLSFiles loads and validates the initial PEM files from disk.
+func NewTLSFiles(certFile, keyFile, caFile string, logr logger.Logger) (*TLSFiles, error) {
+	return clusternet.NewTLSFiles(certFile, keyFile, caFile, logr)
 }

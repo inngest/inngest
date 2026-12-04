@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/clusternet/rafttls"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
@@ -336,11 +337,9 @@ func TestLoopbackOnlyEnforcement(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
-	layer := &tlsStreamLayer{
-		ln:           ln,
-		advertise:    ln.Addr(),
-		loopbackOnly: true,
-	}
+	layer := rafttls.NewStreamLayer(ln, ln.Addr(), rafttls.Config{
+		LoopbackOnly: true,
+	})
 	_, err = layer.Dial("192.0.2.1:7000", 100*time.Millisecond)
 	require.ErrorIs(t, err, ErrLoopbackOnly)
 }

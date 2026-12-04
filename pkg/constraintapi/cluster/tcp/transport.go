@@ -8,18 +8,17 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
 	"github.com/inngest/inngest/pkg/logger"
 )
@@ -117,24 +116,6 @@ func (t *Transport) maxConns() int {
 		return t.MaxConns
 	}
 	return defaultMaxConns
-}
-
-// passwordDigests returns the SHA-256 digest of password and of each
-// accepted password, without empty passwords and duplicates.  the server
-// compares digests, so the time of a check does not show the length of an
-// accepted password.
-func passwordDigests(password string, accepted []string) [][sha256.Size]byte {
-	var out [][sha256.Size]byte
-	for _, p := range append([]string{password}, accepted...) {
-		if p == "" {
-			continue
-		}
-		d := sha256.Sum256([]byte(p))
-		if !slices.Contains(out, d) {
-			out = append(out, d)
-		}
-	}
-	return out
 }
 
 var _ cluster.Transport = (*Transport)(nil)
@@ -307,14 +288,7 @@ func serverAuthHandshake(conn net.Conn, digests [][sha256.Size]byte) error {
 	if _, err := io.ReadFull(conn, got); err != nil {
 		return fmt.Errorf("read the password: %w", err)
 	}
-	// the loop compares with every digest and does not stop at a match.  the
-	// time of the check then does not show which password matched.
-	sum := sha256.Sum256(got)
-	matched := 0
-	for _, want := range digests {
-		matched |= subtle.ConstantTimeCompare(sum[:], want[:])
-	}
-	if matched != 1 {
+	if !clusternet.MatchSecretDigest(got, digests) {
 		_, _ = conn.Write([]byte{authAckFail})
 		return errWrongPassword
 	}

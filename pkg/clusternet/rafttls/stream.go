@@ -1,0 +1,236 @@
+// Package rafttls implements a HashiCorp Raft StreamLayer with optional TLS
+// 1.3 encryption, mutual TLS authentication, loopback-only address enforcement,
+// and non-blocking server-side handshakes.
+package rafttls
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/clusternet"
+	"github.com/inngest/inngest/pkg/logger"
+)
+
+// DefaultHandshakeTimeout is the default deadline for server-side TLS
+// handshakes on accepted Raft connections.
+const DefaultHandshakeTimeout = 5 * time.Second
+
+const defaultRefusalMessage = "rafttls: refused inbound Raft connection"
+
+// Config configures a StreamLayer.
+type Config struct {
+	// ServerTLS, when non-nil, wraps accepted connections with TLS (cloned,
+	// enforcing TLS 1.3 minimum when MinVersion is zero). Ignored when
+	// ServerHandshake is set.
+	ServerTLS *tls.Config
+	// ClientTLS, when non-nil, dials peers over TLS (cloned, enforcing TLS 1.3
+	// minimum when MinVersion is zero).
+	ClientTLS *tls.Config
+	// LoopbackOnly restricts listening, dialing, and accepted peer connections
+	// to loopback addresses.
+	LoopbackOnly bool
+	// HandshakeTimeout bounds server-side TLS handshakes on accepted
+	// connections. Defaults to DefaultHandshakeTimeout when zero.
+	HandshakeTimeout time.Duration
+	// Logger receives rate-limited warning logs when inbound Raft connections
+	// fail TLS handshakes. When nil, refusal logs are discarded.
+	Logger logger.Logger
+
+	// ServerHandshake optionally replaces the built-in TLS server handshake
+	// with a custom handshake (for example, TLS followed by a shared-password
+	// exchange). It runs lazily on the first Read or Write of an accepted
+	// connection, off the Accept goroutine, and must close conn on failure.
+	ServerHandshake func(conn net.Conn) (net.Conn, error)
+	// ClientHandshake optionally runs after dialing (and after ClientTLS
+	// handshake if configured) before returning the connection to Raft. On
+	// error the StreamLayer closes the connection and returns the error.
+	ClientHandshake func(conn net.Conn, timeout time.Duration) error
+}
+
+// StreamLayer implements raft.StreamLayer with optional TLS 1.3 transport
+// encryption, mutual TLS client verification, loopback-only enforcement, and
+// optional custom handshake hooks.
+type StreamLayer struct {
+	ln               net.Listener
+	advertise        net.Addr
+	serverTLS        *tls.Config
+	clientTLS        *tls.Config
+	loopbackOnly     bool
+	handshakeTimeout time.Duration
+	refusals         *clusternet.RefusalLog
+	serverHandshake  func(net.Conn) (net.Conn, error)
+	clientHandshake  func(net.Conn, time.Duration) error
+}
+
+var _ raft.StreamLayer = (*StreamLayer)(nil)
+
+// Listen binds a TCP listener on addr (enforcing LoopbackOnly when enabled)
+// and wraps it in a StreamLayer. When addr uses port 0, the advertised address
+// is resolved from the bound listener.
+func Listen(addr string, cfg Config) (*StreamLayer, error) {
+	if cfg.LoopbackOnly && !clusternet.IsLoopbackAddr(addr) {
+		return nil, fmt.Errorf("%w: raft address %q", clusternet.ErrLoopbackOnly, addr)
+	}
+	advertise, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	var advAddr net.Addr = advertise
+	if advertise.Port == 0 {
+		advAddr = ln.Addr()
+	}
+	return NewStreamLayer(ln, advAddr, cfg), nil
+}
+
+// NewStreamLayer wraps an existing net.Listener in a StreamLayer.
+func NewStreamLayer(ln net.Listener, advertise net.Addr, cfg Config) *StreamLayer {
+	timeout := cfg.HandshakeTimeout
+	if timeout <= 0 {
+		timeout = DefaultHandshakeTimeout
+	}
+	return &StreamLayer{
+		ln:               ln,
+		advertise:        advertise,
+		serverTLS:        clusternet.CloneTLSConfig(cfg.ServerTLS),
+		clientTLS:        clusternet.CloneTLSConfig(cfg.ClientTLS),
+		loopbackOnly:     cfg.LoopbackOnly,
+		handshakeTimeout: timeout,
+		refusals:         clusternet.NewRefusalLogWithMessage(cfg.Logger, clusternet.DefaultRefusalLogInterval, defaultRefusalMessage),
+		serverHandshake:  cfg.ServerHandshake,
+		clientHandshake:  cfg.ClientHandshake,
+	}
+}
+
+// Accept accepts the next Raft peer connection, rejecting non-loopback peers
+// when LoopbackOnly is enabled and deferring TLS/auth handshakes off the
+// Accept goroutine so stalled peers cannot block other peers.
+func (s *StreamLayer) Accept() (net.Conn, error) {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if s.loopbackOnly && !clusternet.IsLoopbackNetAddr(conn.RemoteAddr()) {
+			_ = conn.Close()
+			continue
+		}
+		if s.serverHandshake != nil {
+			return &handshakeConn{
+				Conn: conn,
+				fn:   s.serverHandshake,
+			}, nil
+		}
+		if s.serverTLS != nil {
+			return &handshakeConn{
+				Conn: conn,
+				fn:   s.tlsServerHandshake,
+			}, nil
+		}
+		return conn, nil
+	}
+}
+
+func (s *StreamLayer) tlsServerHandshake(conn net.Conn) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.handshakeTimeout)
+	defer cancel()
+	tc := tls.Server(conn, s.serverTLS)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		s.refusals.Add(conn.RemoteAddr(), err)
+		return nil, fmt.Errorf("rafttls: TLS handshake: %w", err)
+	}
+	return tc, nil
+}
+
+// Dial opens a Raft peer connection to address with optional TLS,
+// loopback-only validation, and custom client handshake.
+func (s *StreamLayer) Dial(address raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
+	addr := string(address)
+	if s.loopbackOnly && !clusternet.IsLoopbackAddr(addr) {
+		return nil, fmt.Errorf("%w: raft peer %q", clusternet.ErrLoopbackOnly, addr)
+	}
+	d := &net.Dialer{Timeout: timeout}
+	var (
+		conn net.Conn
+		err  error
+	)
+	if s.clientTLS != nil {
+		conn, err = tls.DialWithDialer(d, "tcp", addr, s.clientTLS)
+	} else {
+		conn, err = d.Dial("tcp", addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.loopbackOnly && !clusternet.IsLoopbackNetAddr(conn.RemoteAddr()) {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: raft peer %q resolved to %s", clusternet.ErrLoopbackOnly, addr, conn.RemoteAddr())
+	}
+	if s.clientHandshake != nil {
+		if err := s.clientHandshake(conn, timeout); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("raft peer %q: %w", addr, err)
+		}
+	}
+	return conn, nil
+}
+
+// Close closes the underlying listener.
+func (s *StreamLayer) Close() error {
+	return s.ln.Close()
+}
+
+// Addr returns the advertised address, falling back to the listener address.
+func (s *StreamLayer) Addr() net.Addr {
+	if s.advertise != nil {
+		return s.advertise
+	}
+	return s.ln.Addr()
+}
+
+// handshakeConn defers the server-side TLS/auth handshake until the first Read
+// or Write. HashiCorp Raft calls Accept from a single goroutine and spawns one
+// goroutine per accepted connection, so deferring the handshake ensures a
+// stalled peer cannot block Accept for other peers.
+type handshakeConn struct {
+	net.Conn
+	fn func(net.Conn) (net.Conn, error)
+
+	once sync.Once
+	conn net.Conn
+	err  error
+}
+
+func (c *handshakeConn) handshake() error {
+	c.once.Do(func() {
+		c.conn, c.err = c.fn(c.Conn)
+	})
+	return c.err
+}
+
+func (c *handshakeConn) Read(p []byte) (int, error) {
+	if c.handshake() != nil {
+		// Return io.EOF so HashiCorp Raft treats rejected peers cleanly
+		// without flooding its own read error log; RefusalLog emits a
+		// rate-limited warning when a logger is configured.
+		return 0, io.EOF
+	}
+	return c.conn.Read(p)
+}
+
+func (c *handshakeConn) Write(p []byte) (int, error) {
+	if err := c.handshake(); err != nil {
+		return 0, err
+	}
+	return c.conn.Write(p)
+}
