@@ -47,6 +47,13 @@ var (
 	ErrInvalidInboxEvent = errors.New("loop: invalid inbox event")
 )
 
+// InboxStat describes an inbox without reading its event payloads.
+type InboxStat struct {
+	Count   int
+	Bytes   int64
+	LastSeq uint64
+}
+
 // InboxStore stores the unread events of loop inboxes.  each call is atomic
 // for one inbox, so pushes and removes that run at the same time do not lose
 // events.
@@ -61,6 +68,15 @@ type InboxStore interface {
 	// of them when limit is 0 or less.  it does not write.  a missing inbox
 	// returns no events and no error.
 	Peek(ctx context.Context, in Inbox, limit int) ([]InboxEvent, error)
+	// PeekUpTo returns the first limit events with arrival number <= maxSeq
+	// in the order they arrived, or all such events when limit is 0 or less.
+	// when maxSeq is 0, no events are returned.  it does not write.  a missing
+	// inbox returns no events and no error.
+	PeekUpTo(ctx context.Context, in Inbox, maxSeq uint64, limit int) ([]InboxEvent, error)
+	// Stat returns the unread count, payload byte total, and last arrival
+	// number of the inbox without reading event payloads.  a missing inbox
+	// returns the zero InboxStat and no error.
+	Stat(ctx context.Context, in Inbox) (InboxStat, error)
 	// Remove removes the events with the given ids.  ids that are not in the
 	// inbox are ignored and a missing inbox is not an error, so a remove
 	// that is done again after a crash returns nil and writes nothing.
@@ -196,6 +212,38 @@ func (s *inboxStore) Peek(ctx context.Context, in Inbox, limit int) ([]InboxEven
 	if err != nil {
 		return nil, err
 	}
+	return decodeInboxEvents(items)
+}
+
+func (s *inboxStore) PeekUpTo(ctx context.Context, in Inbox, maxSeq uint64, limit int) ([]InboxEvent, error) {
+	key, err := in.kvKey()
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.lists.PeekUpTo(ctx, key, maxSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	return decodeInboxEvents(items)
+}
+
+func (s *inboxStore) Stat(ctx context.Context, in Inbox) (InboxStat, error) {
+	key, err := in.kvKey()
+	if err != nil {
+		return InboxStat{}, err
+	}
+	st, err := s.lists.Stat(ctx, key)
+	if err != nil {
+		return InboxStat{}, err
+	}
+	return InboxStat{
+		Count:   st.Count,
+		Bytes:   st.Bytes,
+		LastSeq: st.LastSeq,
+	}, nil
+}
+
+func decodeInboxEvents(items []kv.Item) ([]InboxEvent, error) {
 	events := make([]InboxEvent, len(items))
 	for i, it := range items {
 		id, err := ulid.ParseStrict(it.ID)

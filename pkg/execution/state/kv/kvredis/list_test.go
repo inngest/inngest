@@ -65,6 +65,18 @@ func listIDs(t *testing.T, s *Store, k kv.Key) []string {
 	return out
 }
 
+func requireListItems(t *testing.T, want, got []kv.Item) {
+	t.Helper()
+	require.Len(t, got, len(want))
+	var prevSeq uint64
+	for i := range want {
+		require.Equal(t, want[i].ID, got[i].ID)
+		require.Equal(t, want[i].Value, got[i].Value)
+		require.Greater(t, got[i].Seq, prevSeq)
+		prevSeq = got[i].Seq
+	}
+}
+
 func TestListPushPeek(t *testing.T) {
 	ctx := context.Background()
 	s, r := newStore(t, listPrefix)
@@ -81,7 +93,7 @@ func TestListPushPeek(t *testing.T) {
 
 	all, err := s.Peek(ctx, k, 0)
 	require.NoError(t, err)
-	require.Equal(t, pushed, all)
+	requireListItems(t, pushed, all)
 
 	first, err := s.Peek(ctx, k, 2)
 	require.NoError(t, err)
@@ -130,7 +142,7 @@ func TestListValueBytes(t *testing.T) {
 	}
 	got, err := s.Peek(ctx, k, 0)
 	require.NoError(t, err)
-	require.Equal(t, items, got)
+	requireListItems(t, items, got)
 }
 
 func TestListPushDuplicate(t *testing.T) {
@@ -160,7 +172,8 @@ func TestListPushDuplicate(t *testing.T) {
 	got, err := s.Peek(ctx, k, 0)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
-	require.Equal(t, it, got[0])
+	require.Equal(t, it.ID, got[0].ID)
+	require.Equal(t, it.Value, got[0].Value)
 }
 
 func TestListMaxItems(t *testing.T) {
@@ -259,16 +272,17 @@ func TestListRemove(t *testing.T) {
 	require.Equal(t, before, listFields(t, r, rk))
 
 	// removing the rest leaves the counters, with no value bytes.
+	seqBefore := r.HGet(rk, fieldSeq)
 	require.NoError(t, s.Remove(ctx, k, []string{pushed[1], pushed[2], pushed[4]}))
 	require.Empty(t, listIDs(t, s, k))
 	require.Equal(t, map[string]string{
-		fieldSeq:  "5",
+		fieldSeq:  seqBefore,
 		fieldSize: "0",
 	}, listFields(t, r, rk))
 
 	// a remove that is done again on an empty list writes nothing.
 	require.NoError(t, s.Remove(ctx, k, pushed))
-	require.Equal(t, "5", r.HGet(rk, fieldSeq))
+	require.Equal(t, seqBefore, r.HGet(rk, fieldSeq))
 }
 
 // TestListOrderAfterRemove checks that an item that is pushed after a remove
@@ -366,7 +380,7 @@ func TestListAndValue(t *testing.T) {
 	k := testKey()
 	value := json.RawMessage(`{"a":1}`)
 
-	_, err := s.Set(ctx, kv.Entry{
+	set, err := s.Set(ctx, kv.Entry{
 		Key:   k,
 		Value: value,
 	})
@@ -377,7 +391,7 @@ func TestListAndValue(t *testing.T) {
 	got, err := s.Get(ctx, k)
 	require.NoError(t, err)
 	require.Equal(t, value, got.Value)
-	require.Equal(t, int64(1), got.Version)
+	require.Equal(t, set.Version, got.Version)
 
 	require.NoError(t, s.Delete(ctx, k))
 	require.Equal(t, []string{testItem(1).ID}, listIDs(t, s, k))
@@ -408,12 +422,16 @@ func TestListValidatesBeforeRedis(t *testing.T) {
 	require.ErrorIs(t, push(s, bad, testItem(1)), kv.ErrInvalidNamespace)
 	_, err := s.Peek(ctx, bad, 0)
 	require.ErrorIs(t, err, kv.ErrInvalidNamespace)
+	_, err = s.PeekUpTo(ctx, bad, 1, 0)
+	require.ErrorIs(t, err, kv.ErrInvalidNamespace)
+	_, err = s.Stat(ctx, bad)
+	require.ErrorIs(t, err, kv.ErrInvalidNamespace)
 	require.ErrorIs(t, s.Remove(ctx, bad, []string{"a"}), kv.ErrInvalidNamespace)
 	require.ErrorIs(t, s.Clear(ctx, bad), kv.ErrInvalidNamespace)
 
 	// a counter field name is not a valid item id, so no call can read or
 	// write a counter as an item.
-	for _, id := range []string{"", fieldSeq, fieldSize, "a:b", strings.Repeat("x", kv.MaxPartLen+1)} {
+	for _, id := range []string{"", fieldSeq, fieldSize, fieldExp, "a:b", strings.Repeat("x", kv.MaxPartLen+1)} {
 		it := kv.Item{
 			ID:    id,
 			Value: json.RawMessage(`1`),
@@ -437,7 +455,12 @@ func TestListInstrumented(t *testing.T) {
 	require.NoError(t, push(s, k, it, kv.WithMaxItems(1)))
 	require.NoError(t, push(s, k, it, kv.WithMaxItems(1)))
 	require.ErrorIs(t, push(s, k, testItem(2), kv.WithMaxItems(1)), kv.ErrFull)
-	_, err := s.Peek(ctx, k, 0)
+	st, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Equal(t, 1, st.Count)
+	_, err = s.Peek(ctx, k, 0)
+	require.NoError(t, err)
+	_, err = s.PeekUpTo(ctx, k, st.LastSeq, 0)
 	require.NoError(t, err)
 	require.NoError(t, s.Remove(ctx, k, []string{it.ID}))
 	require.NoError(t, s.Clear(ctx, k))
@@ -458,7 +481,16 @@ func TestListInstrumented(t *testing.T) {
 			Result: kv.ResultFull,
 		},
 		{
+			Op:     kv.OpStat,
+			Result: kv.ResultOK,
+		},
+		{
 			Op:     kv.OpPeek,
+			Result: kv.ResultOK,
+			Bytes:  n,
+		},
+		{
+			Op:     kv.OpPeekUpTo,
 			Result: kv.ResultOK,
 			Bytes:  n,
 		},

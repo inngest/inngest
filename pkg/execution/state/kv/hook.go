@@ -16,10 +16,12 @@ const (
 	OpDelete Op = "delete"
 	OpExtend Op = "extend"
 
-	OpPush   Op = "push"
-	OpPeek   Op = "peek"
-	OpRemove Op = "remove"
-	OpClear  Op = "clear"
+	OpPush     Op = "push"
+	OpPeek     Op = "peek"
+	OpPeekUpTo Op = "peek_up_to"
+	OpStat     Op = "stat"
+	OpRemove   Op = "remove"
+	OpClear    Op = "clear"
 )
 
 // Result names how one kv call ended.

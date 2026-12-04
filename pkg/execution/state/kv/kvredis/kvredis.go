@@ -1,13 +1,14 @@
 // Package kvredis stores KV entries and lists as redis hashes.  each entry
-// is one hash with a version field and a data field, so a compare and set
-// reads and writes one key inside one script.  each list is one hash with
-// one field per item, and list.go describes its fields.
+// is one hash with version, data, and optional expiry fields, so a compare
+// and set reads and writes one key inside one script.  each list is one hash
+// with one field per item, and list.go describes its fields.
 package kvredis
 
 import (
 	"context"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -16,58 +17,107 @@ import (
 )
 
 const (
-	fieldVersion = "v"
-	fieldData    = "d"
+	fieldVersion   = "v"
+	fieldData      = "d"
+	fieldExpiresAt = "e"
 )
 
 // setScript writes the data and bumps the version.  ARGV[1] is the data,
-// ARGV[2] is the expected version or empty for none, and ARGV[3] is the ttl
-// in milliseconds or 0 for none.  it returns the new version, or -1 when
-// the expected version does not match.
+// ARGV[2] is the expected version or empty for none, ARGV[3] is the ttl in
+// milliseconds or 0 for none, ARGV[4] is the absolute expiry in unix
+// milliseconds or empty for none (takes precedence over ARGV[3]), and ARGV[5]
+// is a monotonic microsecond version floor for new keys.  it returns
+// {newVersion, expiresAtMS}, or {-1, 0} when the expected version does not
+// match.
 var setScript = rueidis.NewLuaScript(`
-local cur = tonumber(redis.call('HGET', KEYS[1], 'v') or '0')
+local cur = tonumber(redis.call('HGET', KEYS[1], '` + fieldVersion + `') or '0')
 if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= cur then
-	return -1
+	return {-1, 0}
 end
-local nv = cur + 1
-redis.call('HSET', KEYS[1], 'v', nv, 'd', ARGV[1])
-if tonumber(ARGV[3]) > 0 then
+local t = redis.call('TIME')
+local nowUs = tonumber(t[1]) * 1000000 + tonumber(t[2])
+local nowMs = math.floor(nowUs / 1000)
+local nv
+if cur == 0 then
+	local floor = tonumber(ARGV[5])
+	if floor > nowUs then
+		nv = floor
+	else
+		nv = nowUs
+	end
+	if nv < 1 then
+		nv = 1
+	end
+else
+	nv = cur + 1
+end
+local nvStr = string.format('%.0f', nv)
+local expAt = 0
+if ARGV[4] ~= '' then
+	expAt = tonumber(ARGV[4])
+	if expAt > nowMs then
+		local expStr = string.format('%.0f', expAt)
+		redis.call('HSET', KEYS[1], '` + fieldVersion + `', nvStr, '` + fieldData + `', ARGV[1], '` + fieldExpiresAt + `', expStr)
+		redis.call('PEXPIREAT', KEYS[1], expStr)
+	else
+		redis.call('DEL', KEYS[1])
+	end
+elseif tonumber(ARGV[3]) > 0 then
+	local ttl = tonumber(ARGV[3])
+	expAt = nowMs + ttl
+	local expStr = string.format('%.0f', expAt)
+	redis.call('HSET', KEYS[1], '` + fieldVersion + `', nvStr, '` + fieldData + `', ARGV[1], '` + fieldExpiresAt + `', expStr)
 	redis.call('PEXPIRE', KEYS[1], ARGV[3])
 else
+	redis.call('HSET', KEYS[1], '` + fieldVersion + `', nvStr, '` + fieldData + `', ARGV[1])
+	redis.call('HDEL', KEYS[1], '` + fieldExpiresAt + `')
 	redis.call('PERSIST', KEYS[1])
 end
-return nv
+return {nv, expAt}
 `)
 
 // deleteScript removes the key.  ARGV[1] is the expected version or empty
-// for none.  it returns 0, or -1 when the expected version does not match.
+// for none, and ARGV[2] is the expected expiry in unix milliseconds ('0' for
+// no expiry or missing) or empty for none.  it returns 0, or -1 when a check
+// does not match.
 var deleteScript = rueidis.NewLuaScript(`
-local cur = tonumber(redis.call('HGET', KEYS[1], 'v') or '0')
+local cur = tonumber(redis.call('HGET', KEYS[1], '` + fieldVersion + `') or '0')
 if ARGV[1] ~= '' and tonumber(ARGV[1]) ~= cur then
 	return -1
+end
+if ARGV[2] ~= '' then
+	local curExp = tonumber(redis.call('HGET', KEYS[1], '` + fieldExpiresAt + `') or '0')
+	if tonumber(ARGV[2]) ~= curExp then
+		return -1
+	end
 end
 redis.call('DEL', KEYS[1])
 return 0
 `)
 
-// extendScript moves the expiry later and never earlier.  ARGV[1] is the
-// new ttl in milliseconds.  PTTL returns -2 for a missing key and -1 for a
-// key without an expiry.  it returns 0, or -1 when the key is missing.
+// extendScript moves the expiry to an absolute unix millisecond timestamp when
+// strictly later than the current expiry.  ARGV[1] is the new expiry in unix
+// milliseconds (0 for none).  it returns 0, or -1 when the key is missing.
 var extendScript = rueidis.NewLuaScript(`
-local ttl = redis.call('PTTL', KEYS[1])
-if ttl == -2 then
+if redis.call('EXISTS', KEYS[1]) == 0 then
 	return -1
 end
-if ttl >= 0 and tonumber(ARGV[1]) > ttl then
-	redis.call('PEXPIRE', KEYS[1], ARGV[1])
+local curExp = tonumber(redis.call('HGET', KEYS[1], '` + fieldExpiresAt + `') or '0')
+local newExp = tonumber(ARGV[1])
+if curExp > 0 and newExp > curExp then
+	local expStr = string.format('%.0f', newExp)
+	redis.call('HSET', KEYS[1], '` + fieldExpiresAt + `', expStr)
+	redis.call('PEXPIREAT', KEYS[1], expStr)
 end
 return 0
 `)
 
-// Store is a kv.Store backed by redis
+// Store is a kv.Store backed by redis.
 type Store struct {
-	rc     rueidis.Client
-	prefix string
+	rc          rueidis.Client
+	prefix      string
+	lastVersion atomic.Int64
+	lastSeq     atomic.Uint64
 }
 
 // New returns a Store with keys prefixed by the given string.
@@ -78,20 +128,20 @@ func New(rc rueidis.Client, prefix string) *Store {
 	}
 }
 
-// Get reads one value.  the returned bytes alias the redis reply, so the
-// caller must treat them as read only.  a missing key returns
-// kv.ErrNotFound.
+// Get reads one value along with its version and expiry.  the returned bytes
+// alias the redis reply, so the caller must treat them as read only.  a
+// missing key returns kv.ErrNotFound.
 func (s *Store) Get(ctx context.Context, k kv.Key) (kv.Entry, error) {
 	if err := k.Validate(); err != nil {
 		return kv.Entry{}, err
 	}
 	e := kv.Entry{Key: k}
-	cmd := s.rc.B().Hmget().Key(s.redisKey(k)).Field(fieldVersion, fieldData).Build()
+	cmd := s.rc.B().Hmget().Key(s.redisKey(k)).Field(fieldVersion, fieldData, fieldExpiresAt).Build()
 	arr, err := s.rc.Do(ctx, cmd).ToArray()
 	if err != nil {
 		return e, err
 	}
-	if len(arr) != 2 || arr[0].IsNil() {
+	if len(arr) != 3 || arr[0].IsNil() {
 		return e, kv.ErrNotFound
 	}
 	e.Version, err = arr[0].AsInt64()
@@ -102,10 +152,19 @@ func (s *Store) Get(ctx context.Context, k kv.Key) (kv.Entry, error) {
 	if err != nil {
 		return e, err
 	}
+	if !arr[2].IsNil() {
+		expMS, err := arr[2].AsInt64()
+		if err != nil {
+			return e, err
+		}
+		if expMS > 0 {
+			e.ExpiresAt = time.UnixMilli(expMS).UTC()
+		}
+	}
 	return e, nil
 }
 
-// Set writes a value and returns the entry with its new version.
+// Set writes a value and returns the entry with its new version and expiry.
 func (s *Store) Set(ctx context.Context, e kv.Entry, opts ...kv.Option) (kv.Entry, error) {
 	if err := e.Key.Validate(); err != nil {
 		return kv.Entry{}, err
@@ -118,15 +177,34 @@ func (s *Store) Set(ctx context.Context, e kv.Entry, opts ...kv.Option) (kv.Entr
 		val,
 		expectedArg(o),
 		strconv.FormatInt(o.TTL.Milliseconds(), 10),
+		expiresAtArg(o),
+		strconv.FormatInt(s.nextVersionFloor(), 10),
 	}
-	v, err := setScript.Exec(ctx, s.rc, []string{s.redisKey(e.Key)}, args).AsInt64()
+	arr, err := setScript.Exec(ctx, s.rc, []string{s.redisKey(e.Key)}, args).ToArray()
+	if err != nil {
+		return kv.Entry{}, err
+	}
+	if len(arr) != 2 {
+		return kv.Entry{}, kv.ErrConflict
+	}
+	v, err := arr[0].AsInt64()
 	if err != nil {
 		return kv.Entry{}, err
 	}
 	if v < 0 {
 		return kv.Entry{}, kv.ErrConflict
 	}
+	s.observeVersion(v)
+	expMS, err := arr[1].AsInt64()
+	if err != nil {
+		return kv.Entry{}, err
+	}
 	e.Version = v
+	if expMS > 0 {
+		e.ExpiresAt = time.UnixMilli(expMS).UTC()
+	} else {
+		e.ExpiresAt = time.Time{}
+	}
 	return e, nil
 }
 
@@ -136,7 +214,10 @@ func (s *Store) Delete(ctx context.Context, k kv.Key, opts ...kv.Option) error {
 		return err
 	}
 	o := kv.ApplyOptions(opts...)
-	args := []string{expectedArg(o)}
+	args := []string{
+		expectedArg(o),
+		expectedExpiresAtArg(o),
+	}
 	v, err := deleteScript.Exec(ctx, s.rc, []string{s.redisKey(k)}, args).AsInt64()
 	if err != nil {
 		return err
@@ -147,14 +228,18 @@ func (s *Store) Delete(ctx context.Context, k kv.Key, opts ...kv.Option) error {
 	return nil
 }
 
-// Extend moves the expiry of one key to d from now when that is later than
-// the expiry the key has.  the hash fields are not written, so the version
-// stays the same.
-func (s *Store) Extend(ctx context.Context, k kv.Key, d time.Duration) error {
+// Extend moves the expiry of one key to expiresAt when that is strictly later
+// than the expiry the key has.  the version and data fields are not written,
+// so the version stays the same.
+func (s *Store) Extend(ctx context.Context, k kv.Key, expiresAt time.Time) error {
 	if err := k.Validate(); err != nil {
 		return err
 	}
-	args := []string{strconv.FormatInt(d.Milliseconds(), 10)}
+	expMS := int64(0)
+	if !expiresAt.IsZero() {
+		expMS = expiresAt.UTC().UnixMilli()
+	}
+	args := []string{strconv.FormatInt(expMS, 10)}
 	v, err := extendScript.Exec(ctx, s.rc, []string{s.redisKey(k)}, args).AsInt64()
 	if err != nil {
 		return err
@@ -165,6 +250,55 @@ func (s *Store) Extend(ctx context.Context, k kv.Key, d time.Duration) error {
 	return nil
 }
 
+// nextVersionFloor returns a monotonic microsecond-based floor so a newly
+// created key never reuses a version produced earlier in this store even
+// within the same microsecond or after rapid updates and deletes.
+func (s *Store) nextVersionFloor() int64 {
+	now := max(time.Now().UnixMicro(), int64(1))
+	for {
+		prev := s.lastVersion.Load()
+		next := max(now, prev+1)
+		if s.lastVersion.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func (s *Store) observeVersion(v int64) {
+	for {
+		prev := s.lastVersion.Load()
+		if v <= prev {
+			return
+		}
+		if s.lastVersion.CompareAndSwap(prev, v) {
+			return
+		}
+	}
+}
+
+func (s *Store) nextSeqFloor() uint64 {
+	now := uint64(max(time.Now().UnixMicro(), int64(1)))
+	for {
+		prev := s.lastSeq.Load()
+		next := max(now, prev+1)
+		if s.lastSeq.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func (s *Store) observeSeq(seq uint64) {
+	for {
+		prev := s.lastSeq.Load()
+		if seq <= prev {
+			return
+		}
+		if s.lastSeq.CompareAndSwap(prev, seq) {
+			return
+		}
+	}
+}
+
 // expectedArg returns the expected version as a script argument.  empty
 // means no check.
 func expectedArg(o kv.Options) string {
@@ -172,6 +306,27 @@ func expectedArg(o kv.Options) string {
 		return ""
 	}
 	return strconv.FormatInt(*o.Expected, 10)
+}
+
+// expectedExpiresAtArg returns the expected expiry in unix milliseconds as a
+// script argument.  empty means no check; "0" means no expiry or missing.
+func expectedExpiresAtArg(o kv.Options) string {
+	if o.ExpectedExpiresAt == nil {
+		return ""
+	}
+	if o.ExpectedExpiresAt.IsZero() {
+		return "0"
+	}
+	return strconv.FormatInt(o.ExpectedExpiresAt.UTC().UnixMilli(), 10)
+}
+
+// expiresAtArg returns the absolute expiry in unix milliseconds as a script
+// argument, or empty when o.ExpiresAt is zero.
+func expiresAtArg(o kv.Options) string {
+	if o.ExpiresAt.IsZero() {
+		return ""
+	}
+	return strconv.FormatInt(o.ExpiresAt.UTC().UnixMilli(), 10)
 }
 
 // redisKey returns prefix + key text.  the key text is built in a stack

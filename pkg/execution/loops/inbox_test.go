@@ -517,13 +517,58 @@ func subscriptionNames(subs []Subscription) []string {
 	return names
 }
 
+func TestInboxStatAndPeekUpTo(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newInboxStore(t)
+	in := testInbox()
+
+	st, err := s.Stat(ctx, in)
+	require.NoError(t, err)
+	require.Equal(t, InboxStat{}, st)
+
+	got, err := s.PeekUpTo(ctx, in, 100, 0)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	ev1, ev2, ev3 := testEvent(1), testEvent(2), testEvent(3)
+	require.NoError(t, s.Push(ctx, in, ev1))
+	require.NoError(t, s.Push(ctx, in, ev2))
+
+	st12, err := s.Stat(ctx, in)
+	require.NoError(t, err)
+	require.Equal(t, 2, st12.Count)
+	require.Equal(t, int64(len(ev1.Event)+len(ev2.Event)), st12.Bytes)
+	require.Greater(t, st12.LastSeq, uint64(0))
+
+	// Push ev3 after capturing st12.LastSeq.
+	require.NoError(t, s.Push(ctx, in, ev3))
+
+	bounded, err := s.PeekUpTo(ctx, in, st12.LastSeq, 0)
+	require.NoError(t, err)
+	require.Equal(t, []InboxEvent{ev1, ev2}, bounded)
+
+	limited, err := s.PeekUpTo(ctx, in, st12.LastSeq, 1)
+	require.NoError(t, err)
+	require.Equal(t, []InboxEvent{ev1}, limited)
+
+	zero, err := s.PeekUpTo(ctx, in, 0, 0)
+	require.NoError(t, err)
+	require.Empty(t, zero)
+
+	bad := in
+	bad.Name = ""
+	_, err = s.Stat(ctx, bad)
+	require.ErrorIs(t, err, ErrEmptyInboxName)
+	_, err = s.PeekUpTo(ctx, bad, st12.LastSeq, 0)
+	require.ErrorIs(t, err, ErrEmptyInboxName)
+}
+
 func TestInboxSnapshot(t *testing.T) {
 	ctx := context.Background()
 	s, r := newInboxStore(t)
 	in := testInbox()
 	tenant, loopID := in.Tenant, in.LoopID
 	runID := ulid.Make()
-	ev1, ev2, ev3 := ulid.Make(), ulid.Make(), ulid.Make()
 
 	_, err := s.LoadSnapshot(ctx, tenant, runID)
 	require.ErrorIs(t, err, ErrSnapshotNotFound)
@@ -531,8 +576,8 @@ func TestInboxSnapshot(t *testing.T) {
 
 	first := InboxSnapshot{
 		LoopID: loopID,
-		Inboxes: map[string][]ulid.ULID{
-			"orders": {ev1, ev2},
+		Inboxes: map[string]InboxWatermark{
+			"orders": {Count: 2, MaxSeq: 100},
 		},
 	}
 	saved, err := s.SaveSnapshot(ctx, tenant, runID, first)
@@ -545,8 +590,8 @@ func TestInboxSnapshot(t *testing.T) {
 	// a second SaveSnapshot for the same run keeps and returns the first one.
 	second := InboxSnapshot{
 		LoopID: loopID,
-		Inboxes: map[string][]ulid.ULID{
-			"orders": {ev1, ev2, ev3},
+		Inboxes: map[string]InboxWatermark{
+			"orders": {Count: 3, MaxSeq: 101},
 		},
 	}
 	saved, err = s.SaveSnapshot(ctx, tenant, runID, second)

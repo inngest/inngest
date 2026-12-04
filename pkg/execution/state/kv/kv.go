@@ -42,26 +42,33 @@ var (
 // version, and WithExpected turns a write into a compare and set on it.
 type Store interface {
 	Get(context.Context, Key) (Entry, error)
-	// Set writes a value and returns the entry with its new version.  without
-	// WithTTL the key does not expire, and an earlier TTL is removed.
+	// Set writes a value and returns the entry with its new version and
+	// expiry.  WithExpiresAt sets an absolute expiry; otherwise WithTTL sets a
+	// relative expiry from now.  without either the key does not expire, and
+	// an earlier expiry is removed.
 	Set(context.Context, Entry, ...Option) (Entry, error)
-	// Delete removes one key.  without WithExpected, a missing key is not an
-	// error.
+	// Delete removes one key.  without WithExpected or WithExpectedExpiresAt,
+	// a missing key is not an error.
 	Delete(context.Context, Key, ...Option) error
-	// Extend moves the key's expiry to d from now when that is later than
-	// the expiry the key has.  the value and the version do not change, so
-	// it cannot conflict with a compare and set.  a key without an expiry
-	// keeps none.  a missing key returns ErrNotFound and is not created.
-	Extend(context.Context, Key, time.Duration) error
+	// Extend moves the key's expiry to expiresAt (millisecond precision) when
+	// that is strictly later than the expiry the key has.  the value and the
+	// version do not change, so it cannot conflict with a compare and set on
+	// version alone.  a key without an expiry keeps none.  a missing key
+	// returns ErrNotFound and is not created.
+	Extend(context.Context, Key, time.Time) error
 }
 
 // Entry represents one value in a KV store.
 type Entry struct {
 	Key   Key
 	Value json.RawMessage
-	// Version is set by the store.  it starts at 1 on the first Set and
-	// goes up by one on every later Set.  a missing key has version 0.
+	// Version is set by the store.  it is positive for an existing key,
+	// increases on every write, and never repeats for a key even across
+	// deletes.  a missing key has version 0.
 	Version int64
+	// ExpiresAt is when the entry expires in UTC (millisecond precision).
+	// zero means no expiry.  Get and Set populate it.
+	ExpiresAt time.Time
 }
 
 // Options controls settings for a write to a Store or a ListStore.  stores
@@ -71,9 +78,18 @@ type Options struct {
 	// zero means the key must not exist.  nil means no check.  a ListStore
 	// ignores it.
 	Expected *int64
-	// TTL is how long the key lives after the write.  zero means no expiry.
-	// Delete ignores it.
+	// ExpectedExpiresAt, when non-nil, requires the key's current expiry
+	// (at millisecond precision; zero means no expiry or missing) to match
+	// *ExpectedExpiresAt for Delete to happen.  on a mismatch the store
+	// returns ErrConflict.  Set and ListStore ignore it.
+	ExpectedExpiresAt *time.Time
+	// TTL is how long the key lives after the write when ExpiresAt is zero.
+	// zero means no expiry.  Delete ignores it.
 	TTL time.Duration
+	// ExpiresAt is the absolute time when the key expires (millisecond
+	// precision).  when non-zero it takes precedence over TTL.  Delete
+	// ignores it.
+	ExpiresAt time.Time
 	// MaxItems is the most items a list can contain.  zero means no limit.
 	// only Push reads it.
 	MaxItems int
@@ -97,10 +113,28 @@ func WithExpected(v int64) Option {
 	}
 }
 
-// WithTTL makes the key expire d after the write.
+// WithExpectedExpiresAt requires the key's current expiry (at millisecond
+// precision; zero means no expiry or missing) to match t for Delete to happen.
+// on a mismatch the store returns ErrConflict.
+func WithExpectedExpiresAt(t time.Time) Option {
+	return func(o *Options) {
+		u := t.UTC()
+		o.ExpectedExpiresAt = &u
+	}
+}
+
+// WithTTL makes the key expire d after the write when WithExpiresAt is not set.
 func WithTTL(d time.Duration) Option {
 	return func(o *Options) {
 		o.TTL = d
+	}
+}
+
+// WithExpiresAt makes the key expire at the absolute time t (millisecond
+// precision).  when non-zero it takes precedence over WithTTL.
+func WithExpiresAt(t time.Time) Option {
+	return func(o *Options) {
+		o.ExpiresAt = t
 	}
 }
 

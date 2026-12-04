@@ -413,11 +413,12 @@ func TestLoopRequest(t *testing.T) {
 		}, loop)
 
 		// a commit by an earlier run is the state the next request sees.
+		opened, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		require.NoError(t, err)
 		_, err = h.store.Commit(h.ctx, loops.Commit{
-			ID:      h.loopID("user-1"),
-			RunID:   ulid.Make(),
-			Counter: 0,
-			State:   json.RawMessage(`{"n":1}`),
+			Base:  opened,
+			RunID: ulid.Make(),
+			State: json.RawMessage(`{"n":1}`),
 		})
 		require.NoError(t, err)
 
@@ -439,11 +440,12 @@ func TestLoopRequest(t *testing.T) {
 		require.NoError(t, err)
 		evts, err := h.e.smv2.LoadEvents(h.ctx, id)
 		require.NoError(t, err)
+		opened, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		require.NoError(t, err)
 		_, err = h.store.Commit(h.ctx, loops.Commit{
-			ID:      h.loopID("user-1"),
-			RunID:   id.RunID,
-			Counter: 0,
-			State:   json.RawMessage(`{"n":1}`),
+			Base:  opened,
+			RunID: id.RunID,
+			State: json.RawMessage(`{"n":1}`),
 		})
 		require.NoError(t, err)
 
