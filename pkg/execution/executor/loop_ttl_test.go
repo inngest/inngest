@@ -43,10 +43,11 @@ func (h *loopHarness) scheduleRun(t *testing.T, input *event.Event, steps ...str
 func (h *loopHarness) commitExpiring(t *testing.T, d time.Duration) loops.Snapshot {
 	t.Helper()
 	_, firstID := h.open(t)
+	opened, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	require.NoError(t, err)
 	snap, err := h.store.Commit(h.ctx, loops.Commit{
-		ID:        h.loopID("user-1"),
+		Base:      opened,
 		RunID:     firstID.RunID,
-		Counter:   0,
 		State:     json.RawMessage(`{"n":1}`),
 		ExpiresAt: time.Now().Add(d),
 	})

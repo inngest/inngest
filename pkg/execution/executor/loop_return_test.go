@@ -720,27 +720,28 @@ func TestLoopReturnRetryBeforeEnd(t *testing.T) {
 	})
 }
 
-// TestResolveLoopID covers the loop id an end saves when the handler has
-// none from its run instance.
-func TestResolveLoopID(t *testing.T) {
+// TestResolveLoopSnapshot covers loading the loop snapshot when the handler
+// has none from its run instance.
+func TestResolveLoopSnapshot(t *testing.T) {
 	h := newLoopHarness(t)
 	id := h.loopID("user-1")
 
-	// a missing record gives zero.
-	got, err := h.e.resolveLoopID(h.ctx, id, ulid.ULID{})
+	// a missing record gives nil.
+	got, err := h.e.resolveLoopSnapshot(h.ctx, id, nil)
 	require.NoError(t, err)
-	require.Equal(t, ulid.ULID{}, got)
+	require.Nil(t, got)
 
-	// a zero loop id is read from the record.
+	// a nil snapshot is read from the record.
 	opened, err := h.store.Open(h.ctx, id)
 	require.NoError(t, err)
-	got, err = h.e.resolveLoopID(h.ctx, id, ulid.ULID{})
+	got, err = h.e.resolveLoopSnapshot(h.ctx, id, nil)
 	require.NoError(t, err)
-	require.Equal(t, opened.LoopID, got)
+	require.NotNil(t, got)
+	require.Equal(t, opened, *got)
 
-	// a known loop id is kept.
-	known := ulid.Make()
-	got, err = h.e.resolveLoopID(h.ctx, id, known)
+	// a known snapshot is kept without reading the store.
+	known := &loops.Snapshot{ID: id, LoopID: ulid.Make(), Version: 42}
+	got, err = h.e.resolveLoopSnapshot(h.ctx, id, known)
 	require.NoError(t, err)
 	require.Equal(t, known, got)
 }

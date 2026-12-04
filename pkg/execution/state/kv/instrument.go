@@ -53,9 +53,9 @@ func (s *instrumented) Delete(ctx context.Context, k Key, opts ...Option) error 
 	return err
 }
 
-func (s *instrumented) Extend(ctx context.Context, k Key, d time.Duration) error {
+func (s *instrumented) Extend(ctx context.Context, k Key, expiresAt time.Time) error {
 	start := time.Now()
-	err := s.inner.Extend(ctx, k, d)
+	err := s.inner.Extend(ctx, k, expiresAt)
 	record(ctx, s.hook, start, k, OpExtend, err, 0)
 	return err
 }
@@ -99,6 +99,24 @@ func (s *instrumentedList) Peek(ctx context.Context, k Key, limit int) ([]Item, 
 	return items, err
 }
 
+func (s *instrumentedList) PeekUpTo(ctx context.Context, k Key, maxSeq uint64, limit int) ([]Item, error) {
+	start := time.Now()
+	items, err := s.inner.PeekUpTo(ctx, k, maxSeq, limit)
+	var n int64
+	for _, it := range items {
+		n += int64(len(it.Value))
+	}
+	record(ctx, s.hook, start, k, OpPeekUpTo, err, n)
+	return items, err
+}
+
+func (s *instrumentedList) Stat(ctx context.Context, k Key) (ListStat, error) {
+	start := time.Now()
+	st, err := s.inner.Stat(ctx, k)
+	record(ctx, s.hook, start, k, OpStat, err, 0)
+	return st, err
+}
+
 func (s *instrumentedList) Remove(ctx context.Context, k Key, ids []string, opts ...Option) error {
 	start := time.Now()
 	err := s.inner.Remove(ctx, k, ids, opts...)
@@ -117,7 +135,7 @@ func (s *instrumentedList) Clear(ctx context.Context, k Key) error {
 // call that moves no value bytes.
 func bytesDir(op Op) string {
 	switch op {
-	case OpGet, OpPeek:
+	case OpGet, OpPeek, OpPeekUpTo:
 		return "read"
 	case OpSet, OpPush:
 		return "written"
