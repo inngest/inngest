@@ -1,6 +1,7 @@
 package kvpebble
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,9 +20,10 @@ import (
 // zero.  Pebble copies a batch into the memtable only when the batch is
 // smaller than about half the memtable.  it keeps a larger batch in memory
 // as its own unit until the next flush, and cannot use its buffer again.
-// with 64 MiB that limit is about 32 MiB, so an Apply with one value of
-// kvstore.MaxValueBytes and its meta records stays under it.
-const DefaultMemTableBytes = 64 << 20
+// with 20 MiB that limit is about 10 MiB, so an Apply with one value of
+// kvstore.MaxValueBytes and its meta records stays under it.  each Engine
+// takes two memtables of this size from the capacity of the shared cache.
+const DefaultMemTableBytes = 20 << 20
 
 // the Pebble settings of every Engine.  a change of a block size or of the
 // value separation applies to the sstables that Pebble writes after it.
@@ -96,15 +98,18 @@ type Engine struct {
 	// applied is the LSN of the last Apply that Pebble committed.
 	applied atomic.Uint64
 
-	// flushMu makes Flush calls run one at a time.  flushed is the highest
-	// applied LSN that is known to be on disk.
-	flushMu sync.Mutex
-	flushed uint64
+	// flushSem serializes FlushContext calls while allowing waiters to respect
+	// context cancellation.  flushed is the highest applied LSN that is known
+	// to be on disk.
+	flushSem chan struct{}
+	flushed  atomic.Uint64
 
 	// bgErr receives an error from a flush or a compaction that Pebble runs
 	// in the background.  Pebble tries a failed flush again forever, so
-	// without it a Flush on a broken disk never returns.
-	bgErr chan error
+	// without it a Flush on a broken disk never returns.  lastBgErr keeps
+	// the most recent background error visible for health inspection.
+	bgErr     chan error
+	lastBgErr atomic.Pointer[error]
 }
 
 var _ kvstore.Engine = (*Engine)(nil)
@@ -116,7 +121,8 @@ func Open(opts Options) (*Engine, error) {
 
 func open(opts Options, mustExist bool) (*Engine, error) {
 	e := &Engine{
-		bgErr: make(chan error, 1),
+		flushSem: make(chan struct{}, 1),
+		bgErr:    make(chan error, 1),
 	}
 	po := &pebble.Options{
 		FS:                 opts.FS,
@@ -128,6 +134,10 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 		MemTableSize:       opts.MemTableBytes,
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {
+				if err != nil {
+					errCopy := err
+					e.lastBgErr.Store(&errCopy)
+				}
 				select {
 				case e.bgErr <- err:
 				default:
@@ -168,7 +178,7 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 	e.batch = db.NewBatch()
 	e.applied.Store(lsn)
 	// the WAL of Pebble is off, so every record that Open found is on disk.
-	e.flushed = lsn
+	e.flushed.Store(lsn)
 	return e, nil
 }
 
@@ -305,22 +315,50 @@ func (e *Engine) AppliedLSN() uint64 {
 	return e.applied.Load()
 }
 
+// BackgroundError returns the most recent background error reported by Pebble
+// (such as a failing flush or compaction), or nil if none is active.
+func (e *Engine) BackgroundError() error {
+	if p := e.lastBgErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // Flush writes the memtable to sstables and returns an applied LSN that is
 // on disk.  an Apply that runs at the same time can be in the flush or not,
 // so the LSN is the one that was applied when Flush started.  when Pebble
 // reports a background error before the flush completes, Flush returns that
 // error with the last LSN that is known to be on disk.
 func (e *Engine) Flush() (uint64, error) {
-	e.flushMu.Lock()
-	defer e.flushMu.Unlock()
+	return e.FlushContext(context.Background())
+}
+
+// FlushContext behaves like Flush while respecting ctx cancellation both when
+// waiting for an in-flight flush to release serialization and while waiting
+// for Pebble's flush to complete.
+func (e *Engine) FlushContext(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return e.flushed.Load(), err
+	}
+	select {
+	case e.flushSem <- struct{}{}:
+	case <-ctx.Done():
+		return e.flushed.Load(), ctx.Err()
+	}
+	defer func() { <-e.flushSem }()
 
 	lsn := e.applied.Load()
-	if lsn == e.flushed {
+	flushed := e.flushed.Load()
+	if lsn == flushed {
 		// no Apply completed after the last flush.  a flush of an empty
 		// memtable still allocates a new memtable and writes the manifest.
 		return lsn, nil
 	}
 
+	prevBgErr := e.lastBgErr.Load()
 	// drop an error that came in before this flush started.
 	select {
 	case <-e.bgErr: //nolint:errcheck
@@ -328,7 +366,7 @@ func (e *Engine) Flush() (uint64, error) {
 	}
 	done, err := e.db.AsyncFlush()
 	if err != nil {
-		return e.flushed, err
+		return flushed, err
 	}
 	select {
 	case <-done:
@@ -337,10 +375,22 @@ func (e *Engine) Flush() (uint64, error) {
 		case <-done:
 			// the flush completed and the error is from a compaction.
 		default:
-			return e.flushed, fmt.Errorf("statestore/kvpebble: flush: %w", err)
+			return flushed, fmt.Errorf("statestore/kvpebble: flush: %w", err)
+		}
+	case <-ctx.Done():
+		select {
+		case <-done:
+			// the flush completed right as ctx expired.
+		default:
+			return flushed, ctx.Err()
 		}
 	}
-	e.flushed = lsn
+	e.flushed.Store(lsn)
+	// Clear a prior background error once a flush succeeds without any newer
+	// background error arriving during the flush.
+	if prevBgErr != nil {
+		e.lastBgErr.CompareAndSwap(prevBgErr, nil)
+	}
 	return lsn, nil
 }
 

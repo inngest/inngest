@@ -177,6 +177,15 @@ func (t *Table) Push(ctx context.Context, req PushReq) (bool, error) {
 // all matching items.  maxSeq of zero returns no items; pass NoMaxSeq for no
 // upper bound.  a missing list returns no items.
 func (t *Table) Peek(ctx context.Context, k Key, limit int, maxSeq uint64) ([]Item, error) {
+	return t.PeekBounded(ctx, k, limit, maxSeq, 0)
+}
+
+// PeekBounded behaves like Peek while bounding the cumulative value bytes of
+// the returned items to at most maxBytes.  when maxBytes <= 0 it imposes no
+// byte bound.  when maxBytes > 0, scanning stops before adding an item that
+// would push the total past maxBytes; if the very first item exceeds maxBytes
+// it returns ErrTooLarge.
+func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64, maxBytes int) ([]Item, error) {
 	if !validKey(&k, KindList) {
 		return nil, ErrInvalidKey
 	}
@@ -205,7 +214,7 @@ func (t *Table) Peek(ctx context.Context, k Key, limit int, maxSeq uint64) ([]It
 			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
 				return nil, nil
 			}
-			return t.scanEngineList(k, limit, maxSeq)
+			return t.scanEngineList(k, limit, maxSeq, maxBytes)
 		}
 
 		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
@@ -216,13 +225,16 @@ func (t *Table) Peek(ctx context.Context, k Key, limit int, maxSeq uint64) ([]It
 		// copy staged mutations under the stripe lock so the engine scan runs
 		// without holding the lock and never touches a released overlay rec.
 		rLSN := r.lsn
-		snap := snapshotOverlayLocked(r, limit, maxSeq)
+		snap := snapshotOverlayLocked(r, limit, maxSeq, maxBytes)
 		st.mu.Unlock()
 		if snap.cleared {
-			return snap.ov, nil
+			if snap.tooLarge {
+				return nil, ErrTooLarge
+			}
+			return snap.items, nil
 		}
 
-		items, err := t.mergeOverlayAndEngine(k, limit, maxSeq, snap)
+		items, err := t.mergeOverlayAndEngine(k, limit, maxSeq, maxBytes, snap)
 		st.mu.Lock()
 		cur := st.recs[k]
 		stale := t.committed.Load() != committed && (cur != r || cur.lsn != rLSN)
@@ -234,31 +246,50 @@ func (t *Table) Peek(ctx context.Context, k Key, limit int, maxSeq uint64) ([]It
 	}
 }
 
-func (t *Table) scanEngineList(k Key, limit int, maxSeq uint64) ([]Item, error) {
+func (t *Table) scanEngineList(k Key, limit int, maxSeq uint64, maxBytes int) ([]Item, error) {
 	var out []Item
+	var totalBytes int
+	var tooLarge bool
 	err := t.eng.ScanListItems(k, 0, maxSeq, func(seq uint64, id string, val []byte) bool {
+		if maxBytes > 0 && totalBytes+len(val) > maxBytes {
+			if len(out) == 0 {
+				tooLarge = true
+			}
+			return false
+		}
 		out = append(out, Item{
 			ID:    id,
 			Seq:   seq,
 			Value: bytes.Clone(val),
 		})
+		totalBytes += len(val)
 		return limit <= 0 || len(out) < limit
 	})
 	if err != nil {
 		return nil, err
 	}
+	if tooLarge {
+		return nil, ErrTooLarge
+	}
 	return out, nil
 }
 
+type overlayListItem struct {
+	item   Item
+	valLen int
+}
+
 type overlayListSnap struct {
-	cleared bool
-	ov      []Item
-	dels    map[uint64]struct{}
+	cleared  bool
+	tooLarge bool
+	items    []Item
+	ov       []overlayListItem
+	dels     map[uint64]struct{}
 }
 
 // snapshotOverlayLocked copies the overlay list mutations at or before r up to
 // the first clear or delete barrier.  the caller has the stripe lock.
-func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64) overlayListSnap {
+func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64, maxBytes int) overlayListSnap {
 	var (
 		cleared bool
 		puts    map[uint64]*rec
@@ -299,7 +330,45 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64) overlayListSnap {
 		}
 	}
 
-	var ov []Item
+	if cleared {
+		var items []Item
+		var tooLarge bool
+		if len(puts) > 0 {
+			putRecs := make([]*rec, 0, len(puts))
+			for _, p := range puts {
+				putRecs = append(putRecs, p)
+			}
+			slices.SortFunc(putRecs, func(a, b *rec) int {
+				return cmp.Compare(a.itemSeq, b.itemSeq)
+			})
+			if limit > 0 && len(putRecs) > limit {
+				putRecs = putRecs[:limit]
+			}
+			items = make([]Item, 0, len(putRecs))
+			totalBytes := 0
+			for _, p := range putRecs {
+				if maxBytes > 0 && totalBytes+len(p.val) > maxBytes {
+					if len(items) == 0 {
+						tooLarge = true
+					}
+					break
+				}
+				items = append(items, Item{
+					ID:    string(p.itemID[:p.itemIDLen]),
+					Seq:   p.itemSeq,
+					Value: bytes.Clone(p.val),
+				})
+				totalBytes += len(p.val)
+			}
+		}
+		return overlayListSnap{
+			cleared:  true,
+			tooLarge: tooLarge,
+			items:    items,
+		}
+	}
+
+	var ov []overlayListItem
 	if len(puts) > 0 {
 		putRecs := make([]*rec, 0, len(puts))
 		for _, p := range puts {
@@ -311,19 +380,28 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64) overlayListSnap {
 		if limit > 0 && len(putRecs) > limit {
 			putRecs = putRecs[:limit]
 		}
-		ov = make([]Item, len(putRecs))
-		for i, p := range putRecs {
-			ov[i] = Item{
-				ID:    string(p.itemID[:p.itemIDLen]),
-				Seq:   p.itemSeq,
-				Value: bytes.Clone(p.val),
+		ov = make([]overlayListItem, 0, len(putRecs))
+		totalBytes := 0
+		for _, p := range putRecs {
+			if maxBytes > 0 && totalBytes+len(p.val) > maxBytes {
+				// Record the boundary item's sequence and value length without
+				// cloning its payload; any later overlay item cannot fit once
+				// merge reaches this sequence.
+				ov = append(ov, overlayListItem{
+					item:   Item{Seq: p.itemSeq},
+					valLen: len(p.val),
+				})
+				break
 			}
-		}
-	}
-	if cleared {
-		return overlayListSnap{
-			cleared: true,
-			ov:      ov,
+			ov = append(ov, overlayListItem{
+				item: Item{
+					ID:    string(p.itemID[:p.itemIDLen]),
+					Seq:   p.itemSeq,
+					Value: bytes.Clone(p.val),
+				},
+				valLen: len(p.val),
+			})
+			totalBytes += len(p.val)
 		}
 	}
 	return overlayListSnap{
@@ -332,41 +410,83 @@ func snapshotOverlayLocked(r *rec, limit int, maxSeq uint64) overlayListSnap {
 	}
 }
 
-func (t *Table) mergeOverlayAndEngine(k Key, limit int, maxSeq uint64, snap overlayListSnap) ([]Item, error) {
+func (t *Table) mergeOverlayAndEngine(k Key, limit int, maxSeq uint64, maxBytes int, snap overlayListSnap) ([]Item, error) {
 	var out []Item
+	var totalBytes int
+	var tooLarge bool
+	var stopped bool
+	tryAppend := func(seq uint64, id string, val []byte, valLen int, clone bool) bool {
+		if maxBytes > 0 && totalBytes+valLen > maxBytes {
+			if len(out) == 0 {
+				tooLarge = true
+			}
+			stopped = true
+			return false
+		}
+		v := val
+		if clone {
+			v = bytes.Clone(val)
+		}
+		out = append(out, Item{
+			ID:    id,
+			Seq:   seq,
+			Value: v,
+		})
+		totalBytes += valLen
+		return true
+	}
+
 	oi := 0
 	err := t.eng.ScanListItems(k, 0, maxSeq, func(seq uint64, id string, val []byte) bool {
-		for oi < len(snap.ov) && snap.ov[oi].Seq < seq {
+		for oi < len(snap.ov) && snap.ov[oi].item.Seq < seq {
 			if limit > 0 && len(out) >= limit {
+				stopped = true
 				return false
 			}
-			out = append(out, snap.ov[oi])
+			o := snap.ov[oi]
+			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.valLen, false) {
+				return false
+			}
 			oi++
 		}
 		if limit > 0 && len(out) >= limit {
+			stopped = true
 			return false
 		}
 		if _, del := snap.dels[seq]; del {
 			return true
 		}
-		if oi < len(snap.ov) && snap.ov[oi].Seq == seq {
-			out = append(out, snap.ov[oi])
+		if oi < len(snap.ov) && snap.ov[oi].item.Seq == seq {
+			o := snap.ov[oi]
+			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.valLen, false) {
+				return false
+			}
 			oi++
 		} else {
-			out = append(out, Item{
-				ID:    id,
-				Seq:   seq,
-				Value: bytes.Clone(val),
-			})
+			if !tryAppend(seq, id, val, len(val), true) {
+				return false
+			}
 		}
-		return limit <= 0 || len(out) < limit
+		if limit > 0 && len(out) >= limit {
+			stopped = true
+			return false
+		}
+		return true
 	})
 	if err != nil {
 		return nil, err
 	}
-	for oi < len(snap.ov) && (limit <= 0 || len(out) < limit) {
-		out = append(out, snap.ov[oi])
-		oi++
+	if !stopped {
+		for oi < len(snap.ov) && (limit <= 0 || len(out) < limit) {
+			o := snap.ov[oi]
+			if !tryAppend(o.item.Seq, o.item.ID, o.item.Value, o.valLen, false) {
+				break
+			}
+			oi++
+		}
+	}
+	if tooLarge {
+		return nil, ErrTooLarge
 	}
 	return out, nil
 }

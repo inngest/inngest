@@ -3,6 +3,7 @@ package kvstore
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -492,10 +493,13 @@ func (e *MemEngine) ScanMeta(cursor []byte, limit int, fn func(Key, Meta) bool) 
 	return nil, nil
 }
 
-// appendMemScanPos appends the bytes that order k in a scan.
+// appendMemScanPos appends the bytes that order k in a scan, prefixed by slot
+// and kind to match the physical engine order and SweepStartCursor.
 func appendMemScanPos(dst []byte, k *Key) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, k.Slot())
+	dst = append(dst, byte(k.Kind))
 	dst = append(dst, k.Tenant[:]...)
-	dst = append(dst, byte(k.Kind), k.NSLen)
+	dst = append(dst, k.NSLen)
 	dst = append(dst, k.NS[:]...)
 	dst = append(dst, k.NameLen)
 	dst = append(dst, k.Name[:]...)

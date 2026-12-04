@@ -16,7 +16,7 @@ const (
 	// have.  the store rejects a larger write with ErrTooLarge whatever limits
 	// the caller passes.  it must stay under the 40 MiB bulk frame of the
 	// cluster transport.
-	MaxValueBytes = 16 << 20
+	MaxValueBytes = 8 << 20
 
 	// SlotCount is the number of routing slots.  it is a power of two.
 	SlotCount = 4096

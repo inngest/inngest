@@ -34,11 +34,11 @@ type TableOptions struct {
 	// it.  AddReplicated and Commit do not.
 	Clock sys.Clock
 	// OverlayBytes is the memory budget of the records that wait for the
-	// engine.  a write that does not fit returns ErrOverlayFull.  a record
-	// uses the capacity of its buffer, which is the next power of two above
-	// its payload, plus a fixed amount.  the budget must be large enough for
-	// the largest write the shard accepts, or that write never succeeds.
-	// zero means DefaultOverlayBytes.
+	// engine.  a write that does not fit returns ErrOverlayFull.  buffers up
+	// to 1 MiB are pooled in powers of two; larger payloads allocate exact-
+	// sized buffers, plus a fixed per-record overhead.  the budget must be
+	// large enough for the largest write the shard accepts, or that write
+	// never succeeds.  zero means DefaultOverlayBytes.
 	OverlayBytes int64
 	// ApplyBatchBytes bounds the value bytes that Apply gives to one
 	// Engine.Apply call.  one WAL record is never split, so a record larger
@@ -86,8 +86,9 @@ type Table struct {
 	lastLSN atomic.Uint64
 
 	// cmu makes Apply and Truncate run one at a time.
-	cmu   lockrank.Mutex[lockrank.KVCommit]
-	batch []Mutation
+	cmu         lockrank.Mutex[lockrank.KVCommit]
+	batch       []Mutation
+	coalesceIdx map[Key]int
 
 	// rmu guards decoded.
 	rmu     lockrank.Mutex[lockrank.KVReplicated]
@@ -154,6 +155,11 @@ func (t *Table) nextFirstVersion() uint64 {
 // OverlayBytes returns the budget that overlay records use now.
 func (t *Table) OverlayBytes() int64 {
 	return t.used.Load()
+}
+
+// OverlayBudget returns the configured overlay memory budget in bytes.
+func (t *Table) OverlayBudget() int64 {
+	return t.budget
 }
 
 // stripeOf returns the lock of a key.  a shard owns a subset of the routing

@@ -54,7 +54,7 @@ func openPerItemListDB(dir string, fs vfs.FS, cache *pebble.Cache) (*perItemList
 		DisableWAL:         true,
 		FormatMajorVersion: pebble.FormatNewest,
 		Logger:             quietPebbleLogger{},
-		MemTableSize:       kvpebble.DefaultMemTableBytes,
+		MemTableSize:       64 << 20,
 	}
 	po.Levels[0].BlockSize = 32 << 10
 	po.Levels[0].IndexBlockSize = 256 << 10

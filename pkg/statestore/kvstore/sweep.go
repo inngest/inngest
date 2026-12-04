@@ -1,6 +1,34 @@
 package kvstore
 
-import "context"
+import (
+	"context"
+	"encoding/binary"
+	"sync"
+	"sync/atomic"
+)
+
+const maxSweepFinishWorkers = 32
+
+// SweepStartCursor builds a ScanMeta cursor positioned at a deterministic
+// point across the routing slot and tenant keyspace derived from seed.  A
+// primary can seed its first sweep cursor randomly and reset to nil once
+// Sweep returns a nil cursor so wrap-around covers every key without starving
+// high-numbered slots across restarts or primary changes.
+func SweepStartCursor(seed uint64) []byte {
+	// Match the physical meta key layout (slot, kind, 32-byte tenant, 1-byte
+	// namespace + NUL, 1-byte name + NUL, meta suffix) so both pebble and
+	// in-memory engines accept the cursor and start at the same slot/tenant.
+	buf := make([]byte, 2+1+32+1+1+1+1+1)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(seed%SlotCount))
+	buf[2] = byte(KindValue)
+	binary.BigEndian.PutUint64(buf[3:11], seed)
+	buf[35] = '-'
+	buf[36] = 0
+	buf[37] = '-'
+	buf[38] = 0
+	buf[39] = 0
+	return buf
+}
 
 // sweepStaged is one delete record of a Sweep that waits for its commit.
 type sweepStaged struct {
@@ -69,13 +97,57 @@ func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byt
 		}
 	}
 
-	for i := range t.sweepStaged {
-		ferr := t.log.Finish(ctx, t.sweepStaged[i].s)
-		t.release(t.sweepStaged[i].r)
+	switch len(t.sweepStaged) {
+	case 0:
+	case 1:
+		ferr := t.log.Finish(ctx, t.sweepStaged[0].s)
+		t.release(t.sweepStaged[0].r)
 		if ferr == nil {
 			deleted++
 		} else if err == nil {
 			err = ferr
+		}
+	default:
+		// Finish staged deletes concurrently up to maxSweepFinishWorkers so
+		// replication/sync waits pipeline instead of serializing per key.
+		workers := min(len(t.sweepStaged), maxSweepFinishWorkers)
+		finishCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		staged := t.sweepStaged
+		var (
+			nextIdx  atomic.Int64
+			delCount atomic.Int64
+			errOnce  sync.Once
+			firstErr error
+			wg       sync.WaitGroup
+		)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(staged) {
+						return
+					}
+					ferr := t.log.Finish(finishCtx, staged[i].s)
+					t.release(staged[i].r)
+					if ferr == nil {
+						delCount.Add(1)
+					} else {
+						errOnce.Do(func() {
+							firstErr = ferr
+							cancel()
+						})
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		deleted += int(delCount.Load())
+		if err == nil && firstErr != nil {
+			err = firstErr
 		}
 	}
 	clear(t.sweepStaged)

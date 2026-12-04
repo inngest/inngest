@@ -1013,3 +1013,160 @@ func TestListItemsDeleteRangeAndScanMetaSkip(t *testing.T) {
 	}))
 	require.Equal(t, []kvstore.Item{{ID: "x", Seq: 1, Value: []byte("keep-me")}}, fooBarItems)
 }
+
+// stallFS stalls creation of sstables until unblock is closed while stall is set.
+type stallFS struct {
+	vfs.FS
+	stall    atomic.Bool
+	entered  chan struct{}
+	unblock  chan struct{}
+	signaled sync.Once
+}
+
+func (f *stallFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if f.stall.Load() && strings.HasSuffix(name, ".sst") {
+		f.signaled.Do(func() { close(f.entered) })
+		<-f.unblock
+	}
+	return f.FS.Create(name, category)
+}
+
+func TestFlushContextTimeoutAndRecovery(t *testing.T) {
+	fs := &stallFS{
+		FS:      vfs.NewMem(),
+		entered: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	var unblockOnce sync.Once
+	releaseStall := func() {
+		unblockOnce.Do(func() {
+			fs.stall.Store(false)
+			close(fs.unblock)
+		})
+	}
+	defer releaseStall()
+
+	e := memEngine(t, Options{
+		FS: fs,
+	})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("one"))}, 1))
+	lsn, err := e.FlushContext(context.Background())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, lsn)
+
+	// Stall SST creation so Pebble's background flush blocks.
+	fs.stall.Store(true)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, []byte("two"))}, 2))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	lsn, err = e.FlushContext(ctx)
+	elapsed := time.Since(start)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.EqualValues(t, 1, lsn, "timed-out FlushContext must return last durable LSN")
+	require.Less(t, elapsed, time.Second, "FlushContext must return promptly on deadline")
+
+	// Wait until Pebble actually reached the stalled Create call, then verify a
+	// second FlushContext respects ctx.Done() even if another Flush is blocked
+	// holding flush serialization.
+	select {
+	case <-fs.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stalled SST Create")
+	}
+
+	blockerDone := make(chan error, 1)
+	go func() {
+		_, ferr := e.Flush()
+		blockerDone <- ferr
+	}()
+	// Give the blocking Flush a moment to acquire flushSem, then ensure a
+	// concurrent FlushContext still times out promptly instead of deadlocking.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	start2 := time.Now()
+	lsn2, err2 := e.FlushContext(ctx2)
+	require.ErrorIs(t, err2, context.DeadlineExceeded)
+	require.EqualValues(t, 1, lsn2)
+	require.Less(t, time.Since(start2), time.Second)
+
+	// Lift the stall and verify both the blocked Flush and subsequent FlushContext succeed.
+	releaseStall()
+	select {
+	case ferr := <-blockerDone:
+		require.NoError(t, ferr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked Flush did not complete after stall was lifted")
+	}
+	lsn, err = e.FlushContext(context.Background())
+	require.NoError(t, err)
+	require.EqualValues(t, 2, lsn)
+}
+
+func TestBackgroundErrorVisibility(t *testing.T) {
+	fs := &faultFS{
+		FS: vfs.NewMem(),
+	}
+	e := memEngine(t, Options{
+		FS: fs,
+	})
+	require.NoError(t, e.BackgroundError())
+
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "name")
+	fs.fail.Store(true)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, []byte("one"))}, 1))
+	_, err := e.Flush()
+	require.ErrorIs(t, err, errInjected)
+	require.ErrorIs(t, e.BackgroundError(), errInjected)
+
+	// Once the disk recovers and a flush completes without new background errors,
+	// BackgroundError clears.
+	fs.fail.Store(false)
+	require.Eventually(t, func() bool {
+		lsn, ferr := e.Flush()
+		return ferr == nil && lsn == 1
+	}, 10*time.Second, time.Millisecond)
+	require.NoError(t, e.BackgroundError())
+}
+
+func TestScanMetaSweepStartCursor(t *testing.T) {
+	e := memEngine(t, Options{})
+	keys := testKeys()
+	for i, k := range keys {
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, uint64(i+1), []byte("v"))}, uint64(i+1)))
+	}
+
+	for _, seed := range []uint64{0, 1, 777, kvstore.SlotCount / 2, kvstore.SlotCount - 1, 1<<40 + 123} {
+		cursor := kvstore.SweepStartCursor(seed)
+		seen := make(map[kvstore.Key]int)
+
+		// First pass: from seeded cursor to end of keyspace.
+		for {
+			next, err := e.ScanMeta(cursor, 3, func(k kvstore.Key, _ kvstore.Meta) bool {
+				seen[k]++
+				return true
+			})
+			require.NoError(t, err, "seed %d", seed)
+			if next == nil {
+				break
+			}
+			cursor = next
+		}
+		// Wrap-around pass from nil covers every key before the start cursor.
+		cursor = nil
+		for {
+			next, err := e.ScanMeta(cursor, 3, func(k kvstore.Key, _ kvstore.Meta) bool {
+				seen[k]++
+				return true
+			})
+			require.NoError(t, err, "seed %d wrap", seed)
+			if next == nil {
+				break
+			}
+			cursor = next
+		}
+		require.Len(t, seen, len(keys), "seed %d must cover all keys across wrap-around", seed)
+	}
+}

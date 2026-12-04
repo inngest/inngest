@@ -33,6 +33,7 @@ func benchEngineWithCache(b *testing.B, valueSeparation bool, cacheBytes int64) 
 	e, err := Open(Options{
 		Dir:                    b.TempDir(),
 		Cache:                  cache,
+		MemTableBytes:          64 << 20,
 		DisableValueSeparation: !valueSeparation,
 	})
 	if err != nil {

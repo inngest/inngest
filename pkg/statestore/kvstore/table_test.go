@@ -1773,3 +1773,506 @@ func TestTruncateLowersCommitPoint(t *testing.T) {
 		})
 	}
 }
+
+func TestLargeOverlayBuffersExactSizing(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := newFakeLog()
+	const budget = 4 * MaxValueBytes
+	tbl, err := NewTable(TableOptions{
+		Engine:       eng,
+		Log:          log,
+		Clock:        clk,
+		OverlayBytes: budget,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	if tbl.OverlayBudget() != budget {
+		t.Fatalf("OverlayBudget = %d, want %d", tbl.OverlayBudget(), budget)
+	}
+
+	val := bytes.Repeat([]byte("A"), MaxValueBytes)
+	// a value above 1 MiB costs its exact size and not the next power of
+	// two, so three values of MaxValueBytes fit a budget of four.
+	for i := range 3 {
+		k := valueKey(t, 1, fmt.Sprintf("big-%d", i))
+		mustSet(t, tbl, SetReq{Key: k, Value: val})
+		wantMax := int64(i+1) * int64(MaxValueBytes+maxMutationHead+recCost)
+		if got := tbl.OverlayBytes(); got > wantMax {
+			t.Fatalf("after %d writes of MaxValueBytes, OverlayBytes = %d, want <= %d", i+1, got, wantMax)
+		}
+	}
+	// the fourth does not fit, because each record also costs its head and
+	// recCost.
+	_, err = tbl.Set(bg, SetReq{Key: valueKey(t, 1, "big-3"), Value: val})
+	wantErr(t, err, ErrOverlayFull)
+
+	mustCommit(t, tbl, log.last())
+	if got := tbl.OverlayBytes(); got != 0 {
+		t.Fatalf("OverlayBytes after Commit = %d, want 0", got)
+	}
+
+	// a replicated record of MaxValueBytes also costs its exact size.
+	payload := AppendMutation(nil, Mutation{
+		Op:    OpPut,
+		Key:   valueKey(t, 2, "rep-big"),
+		Meta:  Meta{Version: 1, ValueLen: uint32(len(val))},
+		Value: val,
+	})
+	if !tbl.CanAdmitOverlay(int64(len(payload))) {
+		t.Fatalf("CanAdmitOverlay(MaxValueBytes) = false on an empty overlay")
+	}
+	for i := range 3 {
+		lsn := log.last() + uint64(i+1)
+		if err := tbl.AddReplicatedBounded(lsn, payload); err != nil {
+			t.Fatalf("AddReplicatedBounded #%d: %v", i, err)
+		}
+	}
+	if got := tbl.OverlayBytes(); got != 3*int64(MaxValueBytes+recCost) {
+		t.Fatalf("replicated OverlayBytes = %d, want %d", got, 3*int64(MaxValueBytes+recCost))
+	}
+	mustCommit(t, tbl, log.last()+3)
+	if got := tbl.OverlayBytes(); got != 0 {
+		t.Fatalf("OverlayBytes after replicated Commit = %d, want 0", got)
+	}
+}
+
+func TestOverlayBudgetReplicatedAdmission(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := newFakeLog()
+	const oneCost = recCost + 1<<minBufShift
+	tbl, err := NewTable(TableOptions{
+		Engine:       eng,
+		Log:          log,
+		Clock:        clk,
+		OverlayBytes: 2 * oneCost,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	if tbl.OverlayBudget() != 2*oneCost {
+		t.Fatalf("OverlayBudget = %d, want %d", tbl.OverlayBudget(), 2*oneCost)
+	}
+
+	makePayload := func(name string, n int) []byte {
+		return AppendMutation(nil, Mutation{
+			Op:    OpPut,
+			Key:   valueKey(t, 1, name),
+			Meta:  Meta{Version: 1, ValueLen: uint32(n)},
+			Value: bytes.Repeat([]byte("x"), n),
+		})
+	}
+
+	p1 := makePayload("k1", 100)
+	p2 := makePayload("k2", 100)
+	p3 := makePayload("k3", 100)
+
+	if !tbl.CanAdmitOverlay(int64(len(p1))) {
+		t.Fatalf("CanAdmitOverlay should admit first small record")
+	}
+	if err := tbl.AddReplicatedBounded(1, p1); err != nil {
+		t.Fatalf("AddReplicatedBounded(1): %v", err)
+	}
+	if !tbl.CanAdmitOverlay(int64(len(p2))) {
+		t.Fatalf("CanAdmitOverlay should admit second small record")
+	}
+	if err := tbl.AddReplicatedBounded(2, p2); err != nil {
+		t.Fatalf("AddReplicatedBounded(2): %v", err)
+	}
+	if tbl.CanAdmitOverlay(int64(len(p3))) {
+		t.Fatalf("CanAdmitOverlay should reject when overlay is full")
+	}
+	if err := tbl.AddReplicatedBounded(3, p3); !errors.Is(err, ErrOverlayFull) {
+		t.Fatalf("AddReplicatedBounded(3) = %v, want ErrOverlayFull", err)
+	}
+	// Rejected write must not mutate overlay state or lastLSN.
+	if tbl.OverlayBytes() != 2*oneCost {
+		t.Fatalf("OverlayBytes = %d after rejection, want %d", tbl.OverlayBytes(), 2*oneCost)
+	}
+	if got := tbl.lastLSN.Load(); got != 2 {
+		t.Fatalf("lastLSN = %d after rejection, want 2", got)
+	}
+
+	// Draining via Commit restores admission headroom.
+	mustCommit(t, tbl, 2)
+	if !tbl.CanAdmitOverlay(int64(len(p3))) {
+		t.Fatalf("CanAdmitOverlay should admit after Commit")
+	}
+	if err := tbl.AddReplicatedBounded(3, p3); err != nil {
+		t.Fatalf("AddReplicatedBounded(3) after Commit: %v", err)
+	}
+	mustCommit(t, tbl, 3)
+
+	// A single record exceeding the whole budget is rejected even on an empty overlay.
+	oversized := makePayload("huge", 4*oneCost)
+	if tbl.CanAdmitOverlay(int64(len(oversized))) {
+		t.Fatalf("CanAdmitOverlay should reject oversized record on empty overlay")
+	}
+	if err := tbl.AddReplicatedBounded(4, oversized); !errors.Is(err, ErrOverlayFull) {
+		t.Fatalf("AddReplicatedBounded(oversized) = %v, want ErrOverlayFull", err)
+	}
+	if tbl.OverlayBytes() != 0 || tbl.lastLSN.Load() != 3 {
+		t.Fatalf("oversized rejection mutated overlay: bytes=%d lastLSN=%d", tbl.OverlayBytes(), tbl.lastLSN.Load())
+	}
+
+	// Unbounded AddReplicated continues to accept records for startup replay.
+	if err := tbl.AddReplicated(4, oversized); err != nil {
+		t.Fatalf("AddReplicated(oversized): %v", err)
+	}
+	mustCommit(t, tbl, 4)
+	if tbl.OverlayBytes() != 0 {
+		t.Fatalf("OverlayBytes = %d after replay Commit, want 0", tbl.OverlayBytes())
+	}
+}
+
+func TestApplyBatchCoalescing(t *testing.T) {
+	clk := newFakeClock(1000)
+	spy := &spyEngine{MemEngine: NewMemEngine()}
+	ref := NewMemEngine()
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{
+		Engine:          spy,
+		Log:             log,
+		Clock:           clk,
+		ApplyBatchBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+
+	kPutPut := valueKey(t, 1, "put-put")
+	kPutMeta := valueKey(t, 1, "put-meta")
+	kMetaMeta := valueKey(t, 1, "meta-meta")
+	kPutDel := valueKey(t, 1, "put-del")
+	kMetaDel := valueKey(t, 1, "meta-del")
+	kDelPut := valueKey(t, 1, "del-put")
+	kList := listKey(t, 1, "list-preserved")
+
+	// Seed pre-existing keys for SetMeta+SetMeta, SetMeta+Delete, and Delete+Put.
+	mustSet(t, tbl, SetReq{Key: kMetaMeta, Value: []byte("base-mm"), TTL: time.Hour})
+	mustSet(t, tbl, SetReq{Key: kMetaDel, Value: []byte("base-md"), TTL: time.Hour})
+	mustSet(t, tbl, SetReq{Key: kDelPut, Value: []byte("base-dp"), TTL: time.Hour})
+	seedLSN := log.last()
+	// Mirror seeded records into the uncoalesced reference engine.
+	for lsn := uint64(1); lsn <= seedLSN; lsn++ {
+		muts, derr := DecodeMutations(nil, log.record(lsn).payload)
+		if derr != nil {
+			t.Fatalf("DecodeMutations(%d): %v", lsn, derr)
+		}
+		if err := ref.Apply(muts, lsn); err != nil {
+			t.Fatalf("ref.Apply(%d): %v", lsn, err)
+		}
+	}
+	mustCommit(t, tbl, seedLSN)
+	spy.applies = nil
+
+	// Queue redundant KindValue mutations interleaved with KindList mutations
+	// before committing them in a single Apply batch.
+	// 1. Put -> Put -> Put (3 -> 1)
+	mustSet(t, tbl, SetReq{Key: kPutPut, Value: []byte("v1"), TTL: time.Hour})
+	mustSet(t, tbl, SetReq{Key: kPutPut, Value: []byte("v2"), TTL: time.Hour})
+	mustSet(t, tbl, SetReq{Key: kPutPut, Value: []byte("v3"), TTL: time.Hour})
+
+	// 2. Put -> SetMeta -> SetMeta (3 -> 1 OpPut with final meta)
+	mustSet(t, tbl, SetReq{Key: kPutMeta, Value: []byte("pm-val"), TTL: time.Hour})
+	if err := tbl.Extend(bg, kPutMeta, clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kPutMeta 1: %v", err)
+	}
+	if err := tbl.Extend(bg, kPutMeta, clk.NowMS()+(3*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kPutMeta 2: %v", err)
+	}
+
+	// 3. KindList mutations must NOT be coalesced or reordered.
+	mustPush(t, tbl, PushReq{Key: kList, Item: Item{ID: "a", Value: []byte("1")}, TTL: time.Hour})
+	mustPush(t, tbl, PushReq{Key: kList, Item: Item{ID: "b", Value: []byte("2")}, TTL: time.Hour})
+	if err := tbl.Remove(bg, RemoveReq{Key: kList, IDs: []string{"a"}}); err != nil {
+		t.Fatalf("Remove list item: %v", err)
+	}
+
+	// 4. SetMeta -> SetMeta on pre-existing key (2 -> 1)
+	if err := tbl.Extend(bg, kMetaMeta, clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kMetaMeta 1: %v", err)
+	}
+	if err := tbl.Extend(bg, kMetaMeta, clk.NowMS()+(4*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kMetaMeta 2: %v", err)
+	}
+
+	// 5. Put -> SetMeta -> Delete (3 -> 1 OpDelete)
+	mustSet(t, tbl, SetReq{Key: kPutDel, Value: []byte("gone"), TTL: time.Hour})
+	if err := tbl.Extend(bg, kPutDel, clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kPutDel: %v", err)
+	}
+	if err := tbl.Delete(bg, DeleteReq{Key: kPutDel}); err != nil {
+		t.Fatalf("Delete kPutDel: %v", err)
+	}
+
+	// 6. SetMeta -> Delete on pre-existing key (2 -> 1 OpDelete)
+	if err := tbl.Extend(bg, kMetaDel, clk.NowMS()+(2*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kMetaDel: %v", err)
+	}
+	if err := tbl.Delete(bg, DeleteReq{Key: kMetaDel}); err != nil {
+		t.Fatalf("Delete kMetaDel: %v", err)
+	}
+
+	// 7. Delete -> Put -> SetMeta on pre-existing key (3 -> 1 OpPut)
+	if err := tbl.Delete(bg, DeleteReq{Key: kDelPut}); err != nil {
+		t.Fatalf("Delete kDelPut: %v", err)
+	}
+	mustSet(t, tbl, SetReq{Key: kDelPut, Value: []byte("reborn"), TTL: time.Hour})
+	if err := tbl.Extend(bg, kDelPut, clk.NowMS()+(5*time.Hour).Milliseconds()); err != nil {
+		t.Fatalf("Extend kDelPut: %v", err)
+	}
+
+	finalLSN := log.last()
+	// Apply the exact raw uncoalesced mutations to ref.
+	rawMutCount := 0
+	for lsn := seedLSN + 1; lsn <= finalLSN; lsn++ {
+		muts, derr := DecodeMutations(nil, log.record(lsn).payload)
+		if derr != nil {
+			t.Fatalf("DecodeMutations(%d): %v", lsn, derr)
+		}
+		rawMutCount += len(muts)
+		if err := ref.Apply(muts, lsn); err != nil {
+			t.Fatalf("ref.Apply(%d): %v", lsn, err)
+		}
+	}
+
+	mustCommit(t, tbl, finalLSN)
+
+	if len(spy.applies) != 1 {
+		t.Fatalf("expected 1 Apply batch, got %d (%+v)", len(spy.applies), spy.applies)
+	}
+	if spy.applies[0].lsn != finalLSN || spy.AppliedLSN() != finalLSN {
+		t.Fatalf("AppliedLSN = %d (batch lsn %d), want %d", spy.AppliedLSN(), spy.applies[0].lsn, finalLSN)
+	}
+	// 16 raw KindValue mutations collapse into 6, plus 6 preserved KindList mutations = 12 vs 22 raw.
+	if spy.applies[0].muts >= rawMutCount {
+		t.Fatalf("coalescing did not reduce mutation count: got %d, raw %d", spy.applies[0].muts, rawMutCount)
+	}
+	const wantCoalescedMuts = 6 + 6
+	if spy.applies[0].muts != wantCoalescedMuts {
+		t.Fatalf("coalesced mutation count = %d, want %d (raw %d)", spy.applies[0].muts, wantCoalescedMuts, rawMutCount)
+	}
+
+	gotRows := dumpEngine(t, spy.MemEngine)
+	wantRows := dumpEngine(t, ref)
+	if len(gotRows) != len(wantRows) {
+		t.Fatalf("engine key count = %d, want %d", len(gotRows), len(wantRows))
+	}
+	for k, wantRow := range wantRows {
+		gotRow, ok := gotRows[k]
+		if !ok {
+			t.Fatalf("missing key %q in coalesced engine", k.PartName())
+		}
+		if gotRow.meta != wantRow.meta || !bytes.Equal(gotRow.val, wantRow.val) {
+			t.Fatalf("key %q mismatch: got (%+v, %q), want (%+v, %q)", k.PartName(), gotRow.meta, gotRow.val, wantRow.meta, wantRow.val)
+		}
+		if len(gotRow.items) != len(wantRow.items) {
+			t.Fatalf("list %q items = %+v, want %+v", k.PartName(), gotRow.items, wantRow.items)
+		}
+		for i := range wantRow.items {
+			if gotRow.items[i].ID != wantRow.items[i].ID ||
+				gotRow.items[i].Seq != wantRow.items[i].Seq ||
+				!bytes.Equal(gotRow.items[i].Value, wantRow.items[i].Value) {
+				t.Fatalf("list %q item[%d] = %+v, want %+v", k.PartName(), i, gotRow.items[i], wantRow.items[i])
+			}
+		}
+	}
+}
+
+type delayedFinishLog struct {
+	mu          sync.Mutex
+	next        uint64
+	delay       time.Duration
+	failAt      uint64
+	failErr     error
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (l *delayedFinishLog) Stage([]byte) (Staged, error) {
+	l.mu.Lock()
+	l.next++
+	lsn := l.next
+	l.mu.Unlock()
+	return Staged{LSN: lsn}, nil
+}
+
+func (l *delayedFinishLog) Finish(ctx context.Context, s Staged) error {
+	cur := l.inFlight.Add(1)
+	for {
+		prev := l.maxInFlight.Load()
+		if cur <= prev || l.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer l.inFlight.Add(-1)
+
+	if l.failAt != 0 && s.LSN == l.failAt {
+		return l.failErr
+	}
+	timer := time.NewTimer(l.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *delayedFinishLog) WaitCommitted(context.Context, uint64) error {
+	return nil
+}
+
+func TestSweepPipelinedFinish(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := &delayedFinishLog{delay: 5 * time.Millisecond}
+	tbl, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    log,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+
+	const keyCount = 32
+	var muts []Mutation
+	for i := range keyCount {
+		k := valueKey(t, 1, fmt.Sprintf("exp-%02d", i))
+		muts = append(muts, Mutation{
+			Op:    OpPut,
+			Key:   k,
+			Meta:  Meta{Version: uint64(i + 1), ExpiresAtMS: 1500, ValueLen: 1},
+			Value: []byte("v"),
+		})
+	}
+	if err := eng.Apply(muts, 1); err != nil {
+		t.Fatalf("eng.Apply: %v", err)
+	}
+	tbl.SetLastLSN(1)
+	log.next = 1
+	clk.advance(time.Second)
+
+	start := time.Now()
+	next, deleted, err := tbl.Sweep(bg, nil, 100)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if deleted != keyCount || next != nil {
+		t.Fatalf("Sweep returned next=%v deleted=%d, want nil, %d", next, deleted, keyCount)
+	}
+	// Serial 32 x 5ms = 160ms; pipelined across 32 workers should finish well under 100ms
+	// and observe high concurrency inside Finish.
+	if log.maxInFlight.Load() < 8 {
+		t.Fatalf("Sweep did not pipeline Finish calls: maxInFlight=%d", log.maxInFlight.Load())
+	}
+	if elapsed >= 120*time.Millisecond {
+		t.Fatalf("Sweep took %v for %d keys with 5ms Finish delay (expected pipelined completion)", elapsed, keyCount)
+	}
+	mustCommit(t, tbl, log.next)
+	if tbl.OverlayBytes() != 0 {
+		t.Fatalf("OverlayBytes = %d after Commit, want 0", tbl.OverlayBytes())
+	}
+
+	// Verify error propagation cancels sibling Finish calls and releases all overlay recs.
+	var muts2 []Mutation
+	for i := range 16 {
+		k := valueKey(t, 2, fmt.Sprintf("fail-%02d", i))
+		muts2 = append(muts2, Mutation{
+			Op:    OpPut,
+			Key:   k,
+			Meta:  Meta{Version: uint64(i + 1), ExpiresAtMS: 2500, ValueLen: 1},
+			Value: []byte("v"),
+		})
+	}
+	baseLSN := log.next + 1
+	if err := eng.Apply(muts2, baseLSN); err != nil {
+		t.Fatalf("eng.Apply 2: %v", err)
+	}
+	tbl.SetLastLSN(baseLSN)
+	log.next = baseLSN
+	log.delay = 200 * time.Millisecond
+	log.failAt = baseLSN + 1
+	log.failErr = errLogStalled
+	clk.advance(time.Second)
+
+	failStart := time.Now()
+	_, _, serr := tbl.Sweep(bg, nil, 100)
+	failElapsed := time.Since(failStart)
+	if !errors.Is(serr, errLogStalled) {
+		t.Fatalf("Sweep error = %v, want %v", serr, errLogStalled)
+	}
+	if failElapsed >= 150*time.Millisecond {
+		t.Fatalf("Sweep did not cancel sibling Finish calls promptly on error: took %v", failElapsed)
+	}
+	tbl.Truncate(baseLSN)
+	if tbl.OverlayBytes() != 0 {
+		t.Fatalf("OverlayBytes = %d after Truncate, want 0 (leaked rec reference)", tbl.OverlayBytes())
+	}
+}
+
+func TestSweepStartCursorAndWrapAround(t *testing.T) {
+	c1 := SweepStartCursor(1)
+	c2 := SweepStartCursor(2048)
+	if bytes.Equal(c1, c2) {
+		t.Fatalf("SweepStartCursor produced identical cursors for different seeds")
+	}
+
+	clk := newFakeClock(1000)
+	tbl, eng, log := newTestTable(t, clk)
+
+	const totalKeys = 40
+	for i := range totalKeys {
+		k := valueKey(t, byte(i%7+1), fmt.Sprintf("wrap-%02d", i))
+		mustSet(t, tbl, SetReq{Key: k, Value: []byte("exp"), TTL: time.Second})
+	}
+	mustCommit(t, tbl, log.last())
+	clk.advance(time.Second)
+
+	// Start in the middle of the slot space; first pass sweeps from cursor to end,
+	// then wrapping to nil sweeps the remaining prefix.
+	cursor := SweepStartCursor(SlotCount / 2)
+	firstPassDeleted := 0
+	for {
+		next, n, err := tbl.Sweep(bg, cursor, 5)
+		if err != nil {
+			t.Fatalf("Sweep pass 1: %v", err)
+		}
+		firstPassDeleted += n
+		if next == nil {
+			break
+		}
+		cursor = next
+	}
+	if firstPassDeleted == 0 || firstPassDeleted == totalKeys {
+		t.Fatalf("mid-keyspace start cursor deleted %d/%d keys in first pass; expected partial range", firstPassDeleted, totalKeys)
+	}
+
+	// Wrap around from nil to sweep the remaining prefix.
+	cursor = nil
+	wrapPassDeleted := 0
+	for {
+		next, n, err := tbl.Sweep(bg, cursor, 5)
+		if err != nil {
+			t.Fatalf("Sweep wrap pass: %v", err)
+		}
+		wrapPassDeleted += n
+		if next == nil {
+			break
+		}
+		cursor = next
+	}
+	if firstPassDeleted+wrapPassDeleted != totalKeys {
+		t.Fatalf("total swept = %d + %d = %d, want %d", firstPassDeleted, wrapPassDeleted, firstPassDeleted+wrapPassDeleted, totalKeys)
+	}
+	mustCommit(t, tbl, log.last())
+	if rows := dumpEngine(t, eng); len(rows) != 0 {
+		t.Fatalf("engine still has %d keys after wrapped sweep", len(rows))
+	}
+}

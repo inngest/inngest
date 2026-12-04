@@ -13,11 +13,12 @@ const (
 	// buffer.  it covers the rec struct.
 	recCost = 512
 
-	// overlay buffers have capacities from 1<<minBufShift to 1<<maxBufShift
-	// bytes.  the largest has room for a payload with a value of
-	// MaxValueBytes.
-	minBufShift = 8
-	maxBufShift = 25
+	// pooled overlay buffers have capacities from 1<<minBufShift to
+	// 1<<maxPoolBufShift (1 MiB) bytes.  larger payloads allocate exact-sized
+	// buffers so large writes do not round up to the next power of two.
+	minBufShift     = 8
+	maxPoolBufShift = 20
+	maxPayloadBytes = 1 << 25
 )
 
 // rec is one mutation that is staged in the WAL and not yet dropped from
@@ -56,7 +57,8 @@ type rec struct {
 	next *rec
 }
 
-// obuf is one pooled buffer.  class is the index of its pool.
+// obuf is one overlay buffer.  class is the index of its pool, or -1 for an
+// exact-sized unpooled buffer larger than 1<<maxPoolBufShift.
 type obuf struct {
 	b     []byte
 	class int
@@ -68,11 +70,11 @@ var (
 			return new(rec)
 		},
 	}
-	bufPools [maxBufShift - minBufShift + 1]sync.Pool
+	bufPools [maxPoolBufShift - minBufShift + 1]sync.Pool
 )
 
-// bufClass returns the pool index of the smallest buffer that has room for
-// n bytes.
+// bufClass returns the pool index of the smallest pooled buffer that has room
+// for n bytes (where n <= 1<<maxPoolBufShift).
 func bufClass(n int) int {
 	if n <= 1<<minBufShift {
 		return 0
@@ -84,19 +86,69 @@ func bufCap(class int) int {
 	return 1 << (class + minBufShift)
 }
 
-func getBuf(class int) *obuf {
+// bufSizeAndClass returns the buffer allocation size and pool class for n
+// bytes.  Requests up to 1<<maxPoolBufShift use power-of-two pools; larger
+// requests allocate exact-sized buffers (class == -1) so multi-megabyte values
+// are charged their actual length rather than rounding up to the next power of
+// two.
+func bufSizeAndClass(n int) (size int, class int) {
+	if n <= 1<<maxPoolBufShift {
+		class = bufClass(n)
+		return bufCap(class), class
+	}
+	return n, -1
+}
+
+func getBuf(size, class int) *obuf {
+	if class < 0 {
+		return &obuf{
+			b:     make([]byte, 0, size),
+			class: -1,
+		}
+	}
 	if b, ok := bufPools[class].Get().(*obuf); ok {
 		return b
 	}
 	return &obuf{
-		b:     make([]byte, 0, bufCap(class)),
+		b:     make([]byte, 0, size),
 		class: class,
 	}
 }
 
 func putBuf(b *obuf) {
+	if b.class < 0 {
+		b.b = nil
+		return
+	}
 	b.b = b.b[:0]
 	bufPools[b.class].Put(b)
+}
+
+func estimateOverlayCost(payloadBytes int64) int64 {
+	if payloadBytes <= 0 {
+		return recCost
+	}
+	if payloadBytes <= 1<<maxPoolBufShift {
+		return recCost + int64(bufCap(bufClass(int(payloadBytes))))
+	}
+	return recCost + payloadBytes
+}
+
+// CanAdmitOverlay reports whether the overlay currently has enough budget
+// headroom to admit a replicated WAL payload of payloadBytes without mutating
+// overlay state.
+func (t *Table) CanAdmitOverlay(payloadBytes int64) bool {
+	if payloadBytes < 0 {
+		return false
+	}
+	rem := t.budget - t.used.Load()
+	if rem < recCost {
+		return false
+	}
+	if payloadBytes > 1<<maxPoolBufShift {
+		return payloadBytes <= rem-recCost
+	}
+	return estimateOverlayCost(payloadBytes) <= rem
 }
 
 func mutationWireLen(m *Mutation) int {
@@ -123,10 +175,11 @@ func mutationWireLen(m *Mutation) int {
 // them.  it returns ErrOverlayFull when the budget has no room.
 func (t *Table) newRec(op Op, k *Key, meta *Meta, valLen int) (*rec, error) {
 	cost := int64(recCost)
+	bufSize := 0
 	class := -1
 	if op == OpPut {
-		class = bufClass(maxMutationHead + valLen)
-		cost += int64(bufCap(class))
+		bufSize, class = bufSizeAndClass(maxMutationHead + valLen)
+		cost += int64(bufSize)
 	}
 	if t.used.Add(cost) > t.budget {
 		t.used.Add(-cost)
@@ -142,7 +195,7 @@ func (t *Table) newRec(op Op, k *Key, meta *Meta, valLen int) (*rec, error) {
 	// releases it after Log.Finish.
 	r.refs = 2
 	if op == OpPut {
-		r.buf = getBuf(class)
+		r.buf = getBuf(bufSize, class)
 		r.payload = appendMutationHead(r.buf.b[:0], op, k, meta, valLen)
 	} else {
 		r.payload = appendMutationHead(r.head[:0], op, k, meta, 0)
@@ -192,18 +245,18 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, err
 	for i := range muts {
 		payloadLen += mutationWireLen(&muts[i])
 	}
-	if payloadLen > 1<<maxBufShift {
+	if payloadLen > maxPayloadBytes {
 		return nil, Staged{}, ErrTooLarge
 	}
-	class := bufClass(payloadLen)
-	bufCost := int64(bufCap(class))
+	bufSize, class := bufSizeAndClass(payloadLen)
+	bufCost := int64(bufSize)
 	totalCost := int64(len(muts))*recCost + bufCost
 	if t.used.Add(totalCost) > t.budget {
 		t.used.Add(-totalCost)
 		return nil, Staged{}, ErrOverlayFull
 	}
 
-	b := getBuf(class)
+	b := getBuf(bufSize, class)
 	p := b.b[:0]
 	var first, prev *rec
 	for i := range muts {
@@ -365,10 +418,23 @@ func (t *Table) unlinkAndReleaseRange(first, last *rec) {
 
 // AddReplicated decodes one WAL payload and puts its mutations in the
 // overlay with the given LSN.  it copies the values, so the caller can use
-// payload again.  it does not check the budget, because the record is in
-// the WAL already.  an lsn at or below the last LSN the Table has seen
-// returns an error.
+// payload again.  it does not check the budget, because startup replay calls
+// it for records already in the WAL and drains them in batches.  an lsn at or
+// below the last LSN the Table has seen returns an error.
 func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
+	return t.addReplicated(lsn, payload, false)
+}
+
+// AddReplicatedBounded decodes one WAL payload and puts its mutations in the
+// overlay with the given LSN if the record fits within the overlay budget.
+// When adding the decoded record would exceed t.budget it returns
+// ErrOverlayFull without mutating the overlay.  an lsn at or below the last
+// LSN the Table has seen returns an error.
+func (t *Table) AddReplicatedBounded(lsn uint64, payload []byte) error {
+	return t.addReplicated(lsn, payload, true)
+}
+
+func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	t.rmu.Lock()
 	defer t.rmu.Unlock()
 
@@ -384,6 +450,24 @@ func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
 	t.qmu.Unlock()
 	if lsn <= last {
 		return fmt.Errorf("statestore/kvstore: replicated LSN %d at or below the last LSN %d", lsn, last)
+	}
+
+	var totalCost int64
+	for i := range muts {
+		m := &muts[i]
+		totalCost += recCost
+		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
+			bufSize, _ := bufSizeAndClass(len(m.Value))
+			totalCost += int64(bufSize)
+		}
+	}
+	if bounded {
+		if t.used.Add(totalCost) > t.budget {
+			t.used.Add(-totalCost)
+			return ErrOverlayFull
+		}
+	} else {
+		t.used.Add(totalCost)
 	}
 
 	// every record is in the records of its key before the queue has it.
@@ -403,12 +487,11 @@ func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
 		r.cost = recCost
 		r.refs = 1
 		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
-			class := bufClass(len(m.Value))
-			r.buf = getBuf(class)
+			bufSize, class := bufSizeAndClass(len(m.Value))
+			r.buf = getBuf(bufSize, class)
 			r.val = append(r.buf.b[:0], m.Value...)
-			r.cost += int64(bufCap(class))
+			r.cost += int64(bufSize)
 		}
-		t.used.Add(r.cost)
 
 		if first == nil {
 			first = r
@@ -456,6 +539,57 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 	}
 }
 
+// coalesceValueBatch merges redundant KindValue mutations for the same key
+// within muts in place and returns the compacted prefix.  KindList mutations
+// are preserved verbatim in their original order.  the caller holds cmu.
+func (t *Table) coalesceValueBatch(muts []Mutation) []Mutation {
+	if len(muts) <= 1 {
+		return muts
+	}
+	if t.coalesceIdx == nil {
+		t.coalesceIdx = make(map[Key]int, len(muts))
+	} else {
+		clear(t.coalesceIdx)
+	}
+	out := muts[:0]
+	for i := range muts {
+		m := muts[i]
+		if m.Key.Kind != KindValue {
+			out = append(out, m)
+			continue
+		}
+		switch m.Op {
+		case OpPut, OpSetMeta, OpDelete:
+		default:
+			out = append(out, m)
+			continue
+		}
+		if prevIdx, ok := t.coalesceIdx[m.Key]; ok {
+			prev := &out[prevIdx]
+			switch m.Op {
+			case OpPut, OpDelete:
+				*prev = m
+				continue
+			case OpSetMeta:
+				if prev.Op == OpPut {
+					prev.Meta = m.Meta
+					continue
+				}
+				if prev.Op == OpSetMeta {
+					*prev = m
+					continue
+				}
+				// prev.Op == OpDelete: leave uncoalesced so engines that reject
+				// OpSetMeta on a missing key still observe the error.
+			}
+		}
+		t.coalesceIdx[m.Key] = len(out)
+		out = append(out, m)
+	}
+	clear(muts[len(out):])
+	return out
+}
+
 // Apply drains committed overlay records with an LSN up to min(lsn, committed)
 // into the engine in bounded batches and drops them from the overlay.  records
 // stay readable in the overlay until the engine has them.  if the engine's
@@ -501,6 +635,7 @@ func (t *Table) Apply(lsn uint64) error {
 			break
 		}
 
+		t.batch = t.coalesceValueBatch(t.batch)
 		err := t.eng.Apply(t.batch, last.lsn)
 		clear(t.batch)
 		if err != nil {
