@@ -69,6 +69,9 @@ type replica struct {
 	tail    *tail
 
 	kick chan struct{}
+	// moving lets one movePrimary run at a time, so a move that gives up
+	// can't reopen writes under another.
+	moving chan struct{}
 }
 
 func newReplica(n *Node, shard int, version uint64, row ShardRow) (*replica, error) {
@@ -81,6 +84,7 @@ func newReplica(n *Node, shard int, version uint64, row ShardRow) (*replica, err
 		nonce:   row.Nonce,
 		tail:    newTail(n.cfg.TailBytes, n.cfg.TailWindow),
 		kick:    make(chan struct{}, 1),
+		moving:  make(chan struct{}, 1),
 	}
 	mgr, err := n.newManager(shard, row.Nonce)
 	if err != nil {
@@ -744,6 +748,13 @@ func (r *replica) acceptHello(h Hello, s Stream) {
 // has the most.  it stops accepting requests, waits until that follower has
 // every record, and proposes MovePrimary.
 func (r *replica) movePrimary(ctx context.Context) error {
+	select {
+	case r.moving <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-r.moving }()
+
 	cfg := &r.n.cfg
 	r.mu.Lock()
 	rp := r.rep
