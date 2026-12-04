@@ -1,0 +1,546 @@
+package clusterfx
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/service/servicefx"
+	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/fx"
+)
+
+func testEngineOpts() []engine.Option {
+	return []engine.Option{
+		engine.WithArenaBytes(4 << 20),
+		engine.WithMaxOverflowBytes(8 << 20),
+		engine.WithMaxRuns(256),
+		engine.WithAuxMaxEntries(512),
+	}
+}
+
+func fastTestRaft(conf *raft.Config) {
+	conf.HeartbeatTimeout = 80 * time.Millisecond
+	conf.ElectionTimeout = 80 * time.Millisecond
+	conf.LeaderLeaseTimeout = 80 * time.Millisecond
+	conf.CommitTimeout = 5 * time.Millisecond
+	conf.SnapshotThreshold = 1024
+}
+
+func reserveTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+func fetchJSONStatus(t *testing.T, url string) (int, HealthStatus) {
+	t.Helper()
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(url)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	var st HealthStatus
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&st))
+	return resp.StatusCode, st
+}
+
+func generateTestPKI(t *testing.T, dnsName string) (caPEM, certPEM, keyPEM []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-statestore-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	require.NoError(t, err)
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+}
+
+func TestConfigValidate(t *testing.T) {
+	validBase := func() Config {
+		return Config{
+			NodeID:            "node-1",
+			BindAddr:          "127.0.0.1:9001",
+			RaftAddr:          "127.0.0.1:9002",
+			HTTPAddr:          "127.0.0.1:8080",
+			DataDir:           t.TempDir(),
+			ShardCount:        4,
+			IdemShardCount:    2,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			ClaimTTL:          24 * time.Hour,
+		}
+	}
+
+	require.NoError(t, validBase().Validate())
+
+	t.Run("valid non-voter with seeds", func(t *testing.T) {
+		cfg := validBase()
+		cfg.RaftAddr = ""
+		cfg.Seeds = []string{"127.0.0.1:9001"}
+		cfg.ShardCount = 0
+		cfg.IdemShardCount = 0
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("missing NodeID", func(t *testing.T) {
+		cfg := validBase()
+		cfg.NodeID = ""
+		require.ErrorContains(t, cfg.Validate(), "NodeID")
+	})
+
+	t.Run("missing BindAddr", func(t *testing.T) {
+		cfg := validBase()
+		cfg.BindAddr = ""
+		require.ErrorContains(t, cfg.Validate(), "BindAddr")
+	})
+
+	t.Run("missing RaftAddr and Seeds", func(t *testing.T) {
+		cfg := validBase()
+		cfg.RaftAddr = ""
+		cfg.Seeds = nil
+		require.ErrorContains(t, cfg.Validate(), "RaftAddr or Seeds")
+	})
+
+	t.Run("missing DataDir", func(t *testing.T) {
+		cfg := validBase()
+		cfg.DataDir = ""
+		require.ErrorContains(t, cfg.Validate(), "DataDir")
+	})
+
+	t.Run("rejects zero or negative KeyTTL", func(t *testing.T) {
+		for _, ttl := range []time.Duration{0, -time.Second, 500 * time.Microsecond} {
+			cfg := validBase()
+			cfg.KeyTTL = ttl
+			err := cfg.Validate()
+			require.ErrorIs(t, err, statestore.ErrInvalidArg)
+			require.ErrorContains(t, err, "KeyTTL")
+		}
+	})
+
+	t.Run("rejects zero or negative ClaimTTL", func(t *testing.T) {
+		for _, ttl := range []time.Duration{0, -time.Second, 500 * time.Microsecond} {
+			cfg := validBase()
+			cfg.ClaimTTL = ttl
+			err := cfg.Validate()
+			require.ErrorIs(t, err, statestore.ErrInvalidArg)
+			require.ErrorContains(t, err, "ClaimTTL")
+		}
+	})
+
+	t.Run("rejects invalid replication factor", func(t *testing.T) {
+		cfg := validBase()
+		cfg.ReplicationFactor = 4
+		require.ErrorContains(t, cfg.Validate(), "ReplicationFactor")
+
+		cfg = validBase()
+		cfg.ReplicationFactor = -1
+		require.ErrorContains(t, cfg.Validate(), "ReplicationFactor")
+	})
+
+	t.Run("rejects BootstrapExpect smaller than ReplicationFactor", func(t *testing.T) {
+		cfg := validBase()
+		cfg.ReplicationFactor = 3
+		cfg.BootstrapExpect = 2
+		require.ErrorContains(t, cfg.Validate(), "BootstrapExpect")
+	})
+
+	t.Run("rejects negative shard counts", func(t *testing.T) {
+		cfg := validBase()
+		cfg.ShardCount = -1
+		require.ErrorContains(t, cfg.Validate(), "ShardCount")
+
+		cfg = validBase()
+		cfg.IdemShardCount = -1
+		require.ErrorContains(t, cfg.Validate(), "IdemShardCount")
+	})
+
+	t.Run("rejects invalid metrics setting", func(t *testing.T) {
+		cfg := validBase()
+		cfg.Metrics = "invalid"
+		require.ErrorContains(t, cfg.Validate(), "metrics")
+	})
+
+	t.Run("rejects incomplete peer entries", func(t *testing.T) {
+		cfg := validBase()
+		cfg.Peers = []PeerConfig{{ID: "", RaftAddr: "127.0.0.1:9002", Voter: true}}
+		require.ErrorContains(t, cfg.Validate(), "Peers[0].ID")
+
+		cfg = validBase()
+		cfg.Peers = []PeerConfig{{ID: "n1", RaftAddr: "", Voter: true}}
+		require.ErrorContains(t, cfg.Validate(), "Peers[0].RaftAddr")
+	})
+}
+
+func TestSingleNodeStartupReadinessAndShutdown(t *testing.T) {
+	baselineGoroutines := runtime.NumGoroutine()
+
+	cfg := Config{
+		NodeID:            "node-single",
+		AZ:                "az-a",
+		BindAddr:          "127.0.0.1:0",
+		RaftAddr:          reserveTCPAddr(t),
+		HTTPAddr:          "127.0.0.1:0",
+		DataDir:           t.TempDir(),
+		ShardCount:        4,
+		IdemShardCount:    2,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+		ReportInterval:    50 * time.Millisecond,
+		StepInterval:      100 * time.Millisecond,
+		EngineOpts:        testEngineOpts(),
+		TuneRaft:          fastTestRaft,
+		Logger:            logger.VoidLogger(),
+	}
+
+	s, err := New(cfg)
+	require.NoError(t, err)
+
+	// Before Start, handler reports not ready and nil runtime handles.
+	require.Nil(t, s.Node())
+	require.Nil(t, s.Coordinator())
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	require.NoError(t, s.Start(ctx))
+	require.NotEmpty(t, s.BindAddr())
+	require.NotEmpty(t, s.AdvertiseAddr())
+	require.NotEmpty(t, s.HTTPAddr())
+	require.NotNil(t, s.Node())
+	require.NotNil(t, s.Coordinator())
+	require.NotNil(t, s.RaftCoordinator())
+	require.NotNil(t, s.Controller())
+
+	healthCode, healthSt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/health")
+	require.Equal(t, http.StatusOK, healthCode)
+	require.Equal(t, statusOK, healthSt.Status)
+	require.Equal(t, "node-single", healthSt.NodeID)
+
+	require.NoError(t, s.WaitReady(ctx))
+
+	readyCode, readySt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/ready")
+	require.Equal(t, http.StatusOK, readyCode)
+	require.Equal(t, statusReady, readySt.Status)
+	require.True(t, readySt.IsLeader)
+	require.GreaterOrEqual(t, readySt.TableVersion, uint64(1))
+	require.Equal(t, 6, readySt.TotalShards)
+	require.Equal(t, 6, readySt.AssignedShards)
+	require.Equal(t, 6, readySt.MountedShards)
+	require.Equal(t, 6, readySt.OpenPrimaries)
+
+	// /metrics responds 200 with Prometheus text exposition format.
+	metricsResp, err := http.Get("http://" + s.HTTPAddr() + "/metrics")
+	require.NoError(t, err)
+	body, err := io.ReadAll(metricsResp.Body)
+	require.NoError(t, err)
+	require.NoError(t, metricsResp.Body.Close())
+	require.Equal(t, http.StatusOK, metricsResp.StatusCode)
+	require.Contains(t, string(body), "go_goroutines")
+
+	// Verify a cluster client can fetch the routing table from the live node.
+	clTr := cfg.ClientTransport()
+	defer func() { _ = clTr.Close() }()
+	cl, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: clTr,
+		Seeds:     []string{s.AdvertiseAddr()},
+	})
+	require.NoError(t, err)
+	tbl, err := cl.RefreshTable(ctx)
+	require.NoError(t, err)
+	require.Len(t, tbl.Shards, 6)
+
+	// Graceful shutdown completes cleanly.
+	require.NoError(t, s.Stop(ctx))
+
+	// After Stop, direct handler calls report closed (503).
+	recHealth := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	require.Equal(t, http.StatusServiceUnavailable, recHealth.Code)
+
+	recReady := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	require.Equal(t, http.StatusServiceUnavailable, recReady.Code)
+
+	// Verify goroutine count settles back near baseline (no leaked loops).
+	require.Eventually(t, func() bool {
+		return runtime.NumGoroutine() <= baselineGoroutines+6
+	}, 3*time.Second, 25*time.Millisecond, "goroutines did not settle after Stop")
+}
+
+func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestPKI(t, "statestore")
+	serverTLS, clientTLS, err := tcp.PeerMTLSFromPEM(certPEM, keyPEM, caPEM, "statestore")
+	require.NoError(t, err)
+
+	nodeIDs := []string{"n1", "n2", "n3"}
+	azs := []string{"az-a", "az-b", "az-c"}
+	rpcAddrs := make([]string, len(nodeIDs))
+	raftAddrs := make([]string, len(nodeIDs))
+	peers := make([]PeerConfig, len(nodeIDs))
+
+	for i, id := range nodeIDs {
+		rpcAddrs[i] = reserveTCPAddr(t)
+		raftAddrs[i] = reserveTCPAddr(t)
+		peers[i] = PeerConfig{
+			ID:       id,
+			RaftAddr: raftAddrs[i],
+			Addr:     rpcAddrs[i],
+			AZ:       azs[i],
+			Voter:    true,
+		}
+	}
+
+	stores := make([]*Store, len(nodeIDs))
+	for i, id := range nodeIDs {
+		cfg := Config{
+			NodeID:            id,
+			AZ:                azs[i],
+			BindAddr:          rpcAddrs[i],
+			AdvertiseAddr:     rpcAddrs[i],
+			RaftAddr:          raftAddrs[i],
+			HTTPAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			Peers:             peers,
+			ShardCount:        6,
+			IdemShardCount:    3,
+			ReplicationFactor: 3,
+			BootstrapExpect:   3,
+			KeyTTL:            24 * time.Hour,
+			ClaimTTL:          24 * time.Hour,
+			ReportInterval:    60 * time.Millisecond,
+			StepInterval:      100 * time.Millisecond,
+			DrainTimeout:      5 * time.Second,
+			AuthToken:         "cluster-test-secret",
+			ServerTLS:         serverTLS,
+			ClientTLS:         clientTLS,
+			EngineOpts:        testEngineOpts(),
+			TuneRaft:          fastTestRaft,
+			Logger:            logger.VoidLogger(),
+		}
+		s, err := New(cfg)
+		require.NoError(t, err)
+		stores[i] = s
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		for _, s := range stores {
+			_ = s.Stop(stopCtx)
+		}
+	})
+
+	for _, s := range stores {
+		require.NoError(t, s.Start(ctx))
+	}
+
+	for _, s := range stores {
+		require.NoError(t, s.WaitReady(ctx), "node %s did not become ready", s.NodeID())
+	}
+
+	leaderCount := 0
+	for _, s := range stores {
+		hCode, hSt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/health")
+		require.Equal(t, http.StatusOK, hCode)
+		require.Equal(t, statusOK, hSt.Status)
+
+		rCode, rSt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/ready")
+		require.Equal(t, http.StatusOK, rCode)
+		require.Equal(t, statusReady, rSt.Status)
+		require.Equal(t, 9, rSt.TotalShards)
+		require.Equal(t, 9, rSt.AssignedShards)
+		require.Equal(t, 9, rSt.MountedShards)
+		if rSt.IsLeader {
+			leaderCount++
+		}
+	}
+	require.Equal(t, 1, leaderCount, "expected exactly one Raft leader")
+
+	// Pick a non-leader node that owns at least one primary shard (or node 0)
+	// and gracefully stop it, verifying primary leadership transfers cleanly.
+	victim := stores[0]
+	for _, s := range stores {
+		if !s.Coordinator().IsLeader() {
+			victim = s
+			break
+		}
+	}
+	require.NoError(t, victim.Stop(ctx))
+
+	// Surviving nodes should see zero primaries still assigned to victim.
+	var survivor *Store
+	for _, s := range stores {
+		if s != victim {
+			survivor = s
+			break
+		}
+	}
+	require.Eventually(t, func() bool {
+		tbl := survivor.Coordinator().Table()
+		if tbl == nil {
+			return false
+		}
+		for _, sr := range tbl.Shards {
+			if sr.Primary == victim.NodeID() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 25*time.Millisecond, "primaries did not transfer away from stopped node %s", victim.NodeID())
+
+	// Shut down the remaining two nodes cleanly (cut drain since stopping
+	// the entire cluster dissolves Raft quorum).
+	for _, s := range stores {
+		if s != victim {
+			s.CutDrain()
+			require.NoError(t, s.Stop(ctx))
+		}
+	}
+}
+
+func TestRunGracefulShutdownOnSignal(t *testing.T) {
+	httpAddr := reserveTCPAddr(t)
+	cfg := Config{
+		NodeID:            "node-run",
+		BindAddr:          "127.0.0.1:0",
+		RaftAddr:          reserveTCPAddr(t),
+		HTTPAddr:          httpAddr,
+		DataDir:           t.TempDir(),
+		ShardCount:        2,
+		IdemShardCount:    1,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+		ReportInterval:    50 * time.Millisecond,
+		StepInterval:      100 * time.Millisecond,
+		EngineOpts:        testEngineOpts(),
+		TuneRaft:          fastTestRaft,
+		Logger:            logger.VoidLogger(),
+	}
+
+	signals := make(chan os.Signal, 2)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(context.Background(), cfg, signals)
+	}()
+
+	require.Eventually(t, func() bool {
+		client := &http.Client{Timeout: time.Second}
+		resp, err := client.Get("http://" + httpAddr + "/ready")
+		if err != nil {
+			return false
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode == http.StatusOK
+	}, 15*time.Second, 25*time.Millisecond, "node started via Run did not become ready")
+
+	signals <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop cleanly after SIGTERM")
+	}
+}
+
+func TestFxModuleLifecycle(t *testing.T) {
+	cfg := Config{
+		NodeID:            "node-fx",
+		BindAddr:          "127.0.0.1:0",
+		RaftAddr:          reserveTCPAddr(t),
+		HTTPAddr:          "127.0.0.1:0",
+		DataDir:           t.TempDir(),
+		ShardCount:        2,
+		IdemShardCount:    1,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+		ReportInterval:    50 * time.Millisecond,
+		StepInterval:      100 * time.Millisecond,
+		EngineOpts:        testEngineOpts(),
+		TuneRaft:          fastTestRaft,
+		Logger:            logger.VoidLogger(),
+	}
+
+	var store *Store
+	app := fx.New(
+		fx.NopLogger,
+		Module(cfg),
+		servicefx.Module(t.Context()),
+		fx.Populate(&store),
+	)
+	require.NoError(t, app.Err())
+	require.NotNil(t, store)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	require.NoError(t, app.Start(ctx))
+	require.NoError(t, store.WaitReady(ctx))
+
+	code, st := fetchJSONStatus(t, fmt.Sprintf("http://%s/ready", store.HTTPAddr()))
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, statusReady, st.Status)
+
+	require.NoError(t, app.Stop(ctx))
+}

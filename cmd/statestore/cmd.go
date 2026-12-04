@@ -1,0 +1,343 @@
+// Package statestore implements the CLI for running and operating a
+// standalone State Store cluster node.
+package statestore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
+	"github.com/urfave/cli/v3"
+)
+
+// envPrefix prefixes the environment variable source for every CLI flag.
+const envPrefix = "STATE_STORE_"
+
+// exitRemoved is the exit code returned when the node has been removed from
+// the cluster routing table.
+const exitRemoved = 3
+
+func env(name string) cli.ValueSourceChain {
+	return cli.EnvVars(envPrefix + name)
+}
+
+// Command returns the statestore CLI command (`inngest statestore`) and its
+// subcommands.
+func Command() *cli.Command {
+	return &cli.Command{
+		Name:  "statestore",
+		Usage: "Run and operate the replicated State Store.",
+		Flags: append([]cli.Flag{
+			&cli.StringSliceFlag{
+				Name:    "seeds",
+				Sources: env("SEEDS"),
+				Usage:   "Cluster RPC addresses (host:port) of voter coordinator nodes.",
+			},
+		}, securityFlags()...),
+		Commands: []*cli.Command{
+			nodeCommand(),
+		},
+	}
+}
+
+const nodeDescription = `Runs one node of the replicated State Store.
+
+Voter nodes embed a HashiCorp Raft control-plane coordinator on --raft-addr and
+serve storage and replication RPCs on --bind-addr. Pass --peers on every voter
+to bootstrap a multi-node cluster, or omit --peers to bootstrap a single-node
+cluster. Non-voter storage nodes omit --raft-addr and connect to voter nodes via
+--seeds.
+
+The first SIGINT or SIGTERM drains primary shard ownership for at most
+--drain-timeout before closing. A second signal aborts the drain immediately.
+
+/health on --http-addr returns 200 while the node is alive. /ready returns 200
+once the routing table is initialized, the node is registered, and all assigned
+shards are mounted and healthy. With --metrics prometheus, /metrics serves
+Prometheus metrics on --http-addr.`
+
+func nodeCommand() *cli.Command {
+	return &cli.Command{
+		Name:        "node",
+		Usage:       "Run one node of the State Store.",
+		Description: nodeDescription,
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:    "node-id",
+				Sources: env("NODE_ID"),
+				Usage:   "Unique identifier for this node. Defaults to the system hostname.",
+			},
+			&cli.StringFlag{
+				Name:    "az",
+				Sources: env("AZ"),
+				Usage:   "Availability zone advertised for placement diversity.",
+			},
+			&cli.StringFlag{
+				Name:     "bind-addr",
+				Sources:  env("BIND_ADDR"),
+				Required: true,
+				Usage:    "TCP address to bind for cluster and client RPC traffic (e.g. 0.0.0.0:9001).",
+			},
+			&cli.StringFlag{
+				Name:    "advertise-addr",
+				Sources: env("ADVERTISE_ADDR"),
+				Usage:   "Routable RPC address advertised to peers and clients. Defaults to the bound address.",
+			},
+			&cli.StringFlag{
+				Name:    "raft-addr",
+				Sources: env("RAFT_ADDR"),
+				Usage:   "TCP address for the embedded Raft control-plane transport. Omit to run a non-voter node using --seeds.",
+			},
+			&cli.StringFlag{
+				Name:    "http-addr",
+				Value:   ":8080",
+				Sources: env("HTTP_ADDR"),
+				Usage:   "HTTP address serving /health, /ready, and /metrics. Empty disables the HTTP server.",
+			},
+			&cli.StringFlag{
+				Name:      "data-dir",
+				Sources:   env("DATA_DIR"),
+				Required:  true,
+				TakesFile: true,
+				Usage:     "Root data directory for the shared WAL, shard storage, and Raft state.",
+			},
+			&cli.StringFlag{
+				Name:      "wal-dir",
+				Sources:   env("WAL_DIR"),
+				TakesFile: true,
+				Usage:     "Optional override directory for the node's shared WAL (defaults to <data-dir>/wal).",
+			},
+			&cli.StringSliceFlag{
+				Name:    "peers",
+				Sources: env("PEERS"),
+				Usage:   "Initial Raft voter peers in the form id=raftAddr@rpcAddr (or id=raftAddr@rpcAddr@az).",
+			},
+			&cli.IntFlag{
+				Name:    "bootstrap-expect",
+				Sources: env("BOOTSTRAP_EXPECT"),
+				Usage:   "Number of live registered nodes required before auto-initializing shards. 0 defaults to peer count (or 1).",
+			},
+			&cli.BoolFlag{
+				Name:    "no-bootstrap",
+				Sources: env("NO_BOOTSTRAP"),
+				Usage:   "Skip Raft bootstrap when joining an existing cluster.",
+			},
+			&cli.IntFlag{
+				Name:    "shards",
+				Value:   16,
+				Sources: env("SHARDS"),
+				Usage:   "Number of run-state shards to initialize on cluster bootstrap. 0 disables auto-init.",
+			},
+			&cli.IntFlag{
+				Name:    "idem-shards",
+				Value:   4,
+				Sources: env("IDEM_SHARDS"),
+				Usage:   "Number of idempotency shards to initialize on cluster bootstrap.",
+			},
+			&cli.IntFlag{
+				Name:    "rf",
+				Sources: env("RF"),
+				Usage:   "Per-shard replication factor (1, 2, or 3). 0 defaults to 2 for multi-node clusters and 1 for single-node.",
+			},
+			&cli.DurationFlag{
+				Name:    "key-ttl",
+				Value:   consts.FunctionIdempotencyPeriod,
+				Sources: env("KEY_TTL"),
+				Usage:   "Retention TTL for idempotency keys and tombstones (must be > 0).",
+			},
+			&cli.DurationFlag{
+				Name:    "claim-ttl",
+				Value:   consts.FunctionIdempotencyPeriod,
+				Sources: env("CLAIM_TTL"),
+				Usage:   "Retention TTL for run fencing leases (must be > 0).",
+			},
+			&cli.DurationFlag{
+				Name:    "report-interval",
+				Sources: env("REPORT_INTERVAL"),
+				Usage:   "Interval between node heartbeat reports to the coordinator leader.",
+			},
+			&cli.DurationFlag{
+				Name:    "ack-timeout",
+				Sources: env("ACK_TIMEOUT"),
+				Usage:   "Replication follower acknowledgement timeout.",
+			},
+			&cli.DurationFlag{
+				Name:    "drain-timeout",
+				Value:   30 * time.Second,
+				Sources: env("DRAIN_TIMEOUT"),
+				Usage:   "Maximum time spent transferring primary shards on the first shutdown signal.",
+			},
+			&cli.DurationFlag{
+				Name:    "lease-ttl",
+				Sources: env("LEASE_TTL"),
+				Usage:   "Monotonic primary lease duration configured during cluster initialization.",
+			},
+			&cli.DurationFlag{
+				Name:    "max-drift",
+				Sources: env("MAX_DRIFT"),
+				Usage:   "Maximum monotonic clock-drift safety margin configured during cluster initialization.",
+			},
+			&cli.StringFlag{
+				Name:    "metrics",
+				Value:   clusterfx.MetricsPrometheus,
+				Sources: env("METRICS"),
+				Usage:   "Metrics exposition mode: prometheus or none.",
+			},
+			&cli.BoolFlag{
+				Name:    "pprof",
+				Sources: env("PPROF"),
+				Usage:   "Expose /debug/pprof handlers on --http-addr.",
+			},
+			&cli.BoolFlag{
+				Name:    "skip-drain",
+				Sources: env("SKIP_DRAIN"),
+				Usage:   "Skip transferring primary shards during graceful shutdown.",
+			},
+			&cli.BoolFlag{
+				Name:    "disable-lz4-wal",
+				Sources: env("DISABLE_LZ4_WAL"),
+				Usage:   "Disable LZ4 compression on the node's shared WAL.",
+			},
+		},
+		Action: runNode,
+	}
+}
+
+func runNode(ctx context.Context, cmd *cli.Command) error {
+	cfg, err := nodeConfig(ctx, cmd)
+	if err != nil {
+		return err
+	}
+	return exitCode(clusterfx.Run(ctx, cfg))
+}
+
+func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error) {
+	logr := logger.StdlibLogger(ctx)
+
+	nodeID := cmd.String("node-id")
+	if nodeID == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "node"
+		}
+		nodeID = host
+	}
+
+	peers, err := parsePeers(cmd.StringSlice("peers"))
+	if err != nil {
+		return clusterfx.Config{}, cli.Exit(err.Error(), 2)
+	}
+
+	authToken, err := readAuthToken(cmd)
+	if err != nil {
+		return clusterfx.Config{}, err
+	}
+
+	tlsCfg, err := readNodeTLS(cmd, logr.With("component", "tls"))
+	if err != nil {
+		return clusterfx.Config{}, err
+	}
+
+	cfg := clusterfx.Config{
+		NodeID:            nodeID,
+		AZ:                cmd.String("az"),
+		BindAddr:          cmd.String("bind-addr"),
+		AdvertiseAddr:     cmd.String("advertise-addr"),
+		RaftAddr:          cmd.String("raft-addr"),
+		HTTPAddr:          cmd.String("http-addr"),
+		Pprof:             cmd.Bool("pprof"),
+		Metrics:           cmd.String("metrics"),
+		DataDir:           cmd.String("data-dir"),
+		WALDir:            cmd.String("wal-dir"),
+		Seeds:             cmd.StringSlice("seeds"),
+		Peers:             peers,
+		NoBootstrap:       cmd.Bool("no-bootstrap"),
+		ShardCount:        cmd.Int("shards"),
+		IdemShardCount:    cmd.Int("idem-shards"),
+		ReplicationFactor: cmd.Int("rf"),
+		BootstrapExpect:   cmd.Int("bootstrap-expect"),
+		KeyTTL:            cmd.Duration("key-ttl"),
+		ClaimTTL:          cmd.Duration("claim-ttl"),
+		ReportInterval:    cmd.Duration("report-interval"),
+		AckTimeout:        cmd.Duration("ack-timeout"),
+		DrainTimeout:      cmd.Duration("drain-timeout"),
+		LeaseTTL:          cmd.Duration("lease-ttl"),
+		MaxDrift:          cmd.Duration("max-drift"),
+		DisableLZ4WAL:     cmd.Bool("disable-lz4-wal"),
+		SkipDrain:         cmd.Bool("skip-drain"),
+		AuthToken:         authToken,
+		ServerTLS:         tlsCfg.server,
+		ClientTLS:         tlsCfg.client,
+		Logger:            logr,
+	}
+	if err := cfg.Validate(); err != nil {
+		return clusterfx.Config{}, cli.Exit(err.Error(), 2)
+	}
+	return cfg, nil
+}
+
+// parsePeers parses peer specifications of the form:
+//
+//	id=raftAddr
+//	id=raftAddr@rpcAddr
+//	id=raftAddr@rpcAddr@az
+func parsePeers(specs []string) ([]clusterfx.PeerConfig, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	peers := make([]clusterfx.PeerConfig, 0, len(specs))
+	seen := make(map[string]bool, len(specs))
+	for _, raw := range specs {
+		spec := strings.TrimSpace(raw)
+		if spec == "" {
+			continue
+		}
+		id, rest, ok := strings.Cut(spec, "=")
+		id = strings.TrimSpace(id)
+		rest = strings.TrimSpace(rest)
+		if !ok || id == "" || rest == "" {
+			return nil, fmt.Errorf("invalid --peers entry %q: expected id=raftAddr[@rpcAddr[@az]]", raw)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate peer ID %q in --peers", id)
+		}
+		seen[id] = true
+
+		parts := strings.Split(rest, "@")
+		if len(parts) > 3 {
+			return nil, fmt.Errorf("invalid --peers entry %q: too many '@' segments", raw)
+		}
+		raftAddr := strings.TrimSpace(parts[0])
+		if raftAddr == "" {
+			return nil, fmt.Errorf("invalid --peers entry %q: empty raft address", raw)
+		}
+		var rpcAddr, az string
+		if len(parts) >= 2 {
+			rpcAddr = strings.TrimSpace(parts[1])
+		}
+		if len(parts) == 3 {
+			az = strings.TrimSpace(parts[2])
+		}
+		peers = append(peers, clusterfx.PeerConfig{
+			ID:       id,
+			RaftAddr: raftAddr,
+			Addr:     rpcAddr,
+			AZ:       az,
+			Voter:    true,
+		})
+	}
+	return peers, nil
+}
+
+func exitCode(err error) error {
+	if errors.Is(err, clusterfx.ErrRemoved) {
+		return cli.Exit(err.Error(), exitRemoved)
+	}
+	return err
+}

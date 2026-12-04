@@ -1,0 +1,240 @@
+package statestore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
+	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v3"
+)
+
+func parseNodeConfig(t *testing.T, args ...string) (clusterfx.Config, int, error) {
+	t.Helper()
+	root := Command()
+	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+
+	var cfg clusterfx.Config
+	for _, c := range root.Commands {
+		if c.Name == "node" {
+			c.Action = func(ctx context.Context, cmd *cli.Command) error {
+				var err error
+				cfg, err = nodeConfig(ctx, cmd)
+				return err
+			}
+		}
+	}
+
+	err := root.Run(context.Background(), append([]string{"statestore"}, args...))
+	if exit, ok := err.(cli.ExitCoder); ok {
+		return cfg, exit.ExitCode(), err
+	}
+	return cfg, 0, err
+}
+
+func TestCommandFlagsAndDefaults(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+
+	cfg, code, err := parseNodeConfig(t,
+		"node",
+		"--bind-addr", "127.0.0.1:9001",
+		"--raft-addr", "127.0.0.1:9002",
+		"--data-dir", dataDir,
+	)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.NotEmpty(t, cfg.NodeID)
+	require.Equal(t, "127.0.0.1:9001", cfg.BindAddr)
+	require.Equal(t, "127.0.0.1:9002", cfg.RaftAddr)
+	require.Equal(t, ":8080", cfg.HTTPAddr)
+	require.Equal(t, dataDir, cfg.DataDir)
+	require.Equal(t, 16, cfg.ShardCount)
+	require.Equal(t, 4, cfg.IdemShardCount)
+	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.KeyTTL)
+	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.ClaimTTL)
+	require.Equal(t, 30*time.Second, cfg.DrainTimeout)
+	require.Equal(t, clusterfx.MetricsPrometheus, cfg.Metrics)
+	require.False(t, cfg.Pprof)
+	require.False(t, cfg.SkipDrain)
+}
+
+func TestCommandFullFlagsAndPeers(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+	walDir := t.TempDir()
+
+	cfg, code, err := parseNodeConfig(t,
+		"--seeds", "10.0.0.1:9001",
+		"--seeds", "10.0.0.2:9001",
+		"node",
+		"--node-id", "ss-1",
+		"--az", "us-east-1a",
+		"--bind-addr", "0.0.0.0:9001",
+		"--advertise-addr", "10.0.0.1:9001",
+		"--raft-addr", "10.0.0.1:9002",
+		"--http-addr", "127.0.0.1:8081",
+		"--data-dir", dataDir,
+		"--wal-dir", walDir,
+		"--peers", "ss-1=10.0.0.1:9002@10.0.0.1:9001@us-east-1a",
+		"--peers", "ss-2=10.0.0.2:9002@10.0.0.2:9001@us-east-1b",
+		"--peers", "ss-3=10.0.0.3:9002@10.0.0.3:9001@us-east-1c",
+		"--bootstrap-expect", "3",
+		"--shards", "64",
+		"--idem-shards", "8",
+		"--rf", "3",
+		"--key-ttl", "48h",
+		"--claim-ttl", "12h",
+		"--report-interval", "250ms",
+		"--ack-timeout", "400ms",
+		"--drain-timeout", "15s",
+		"--lease-ttl", "2s",
+		"--max-drift", "200ms",
+		"--metrics", "none",
+		"--pprof",
+		"--skip-drain",
+		"--disable-lz4-wal",
+	)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, "ss-1", cfg.NodeID)
+	require.Equal(t, "us-east-1a", cfg.AZ)
+	require.Equal(t, "0.0.0.0:9001", cfg.BindAddr)
+	require.Equal(t, "10.0.0.1:9001", cfg.AdvertiseAddr)
+	require.Equal(t, "10.0.0.1:9002", cfg.RaftAddr)
+	require.Equal(t, "127.0.0.1:8081", cfg.HTTPAddr)
+	require.Equal(t, dataDir, cfg.DataDir)
+	require.Equal(t, walDir, cfg.WALDir)
+	require.Equal(t, []string{"10.0.0.1:9001", "10.0.0.2:9001"}, cfg.Seeds)
+	require.Len(t, cfg.Peers, 3)
+	require.Equal(t, clusterfx.PeerConfig{
+		ID:       "ss-2",
+		RaftAddr: "10.0.0.2:9002",
+		Addr:     "10.0.0.2:9001",
+		AZ:       "us-east-1b",
+		Voter:    true,
+	}, cfg.Peers[1])
+	require.Equal(t, 3, cfg.BootstrapExpect)
+	require.Equal(t, 64, cfg.ShardCount)
+	require.Equal(t, 8, cfg.IdemShardCount)
+	require.Equal(t, 3, cfg.ReplicationFactor)
+	require.Equal(t, 48*time.Hour, cfg.KeyTTL)
+	require.Equal(t, 12*time.Hour, cfg.ClaimTTL)
+	require.Equal(t, 250*time.Millisecond, cfg.ReportInterval)
+	require.Equal(t, 400*time.Millisecond, cfg.AckTimeout)
+	require.Equal(t, 15*time.Second, cfg.DrainTimeout)
+	require.Equal(t, 2*time.Second, cfg.LeaseTTL)
+	require.Equal(t, 200*time.Millisecond, cfg.MaxDrift)
+	require.Equal(t, clusterfx.MetricsNone, cfg.Metrics)
+	require.True(t, cfg.Pprof)
+	require.True(t, cfg.SkipDrain)
+	require.True(t, cfg.DisableLZ4WAL)
+}
+
+func TestCommandNonVoterWithSeeds(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+
+	cfg, code, err := parseNodeConfig(t,
+		"--seeds", "10.0.0.1:9001",
+		"node",
+		"--node-id", "storage-4",
+		"--bind-addr", "127.0.0.1:9004",
+		"--data-dir", dataDir,
+		"--shards", "0",
+	)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Empty(t, cfg.RaftAddr)
+	require.Equal(t, []string{"10.0.0.1:9001"}, cfg.Seeds)
+}
+
+func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+
+	base := func(extra ...string) []string {
+		return append([]string{
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "127.0.0.1:9001",
+			"--raft-addr", "127.0.0.1:9002",
+			"--data-dir", dataDir,
+		}, extra...)
+	}
+
+	t.Run("missing both raft-addr and seeds", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t,
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "127.0.0.1:9001",
+			"--data-dir", dataDir,
+		)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("zero key-ttl", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--key-ttl", "0s")...)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("zero claim-ttl", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--claim-ttl", "0s")...)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("invalid rf", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--rf", "4")...)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("invalid metrics", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--metrics", "statsd")...)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("malformed peers", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--peers", "missing-equals")...)
+		require.Equal(t, 2, code)
+
+		_, code, _ = parseNodeConfig(t, base("--peers", "n1=127.0.0.1:9002", "--peers", "n1=127.0.0.1:9003")...)
+		require.Equal(t, 2, code)
+
+		_, code, _ = parseNodeConfig(t, base("--peers", "n1=a@b@c@d")...)
+		require.Equal(t, 2, code)
+	})
+}
+
+func TestCommandEnvOverrides(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+	t.Setenv(envPrefix+"NODE_ID", "env-node-1")
+	t.Setenv(envPrefix+"BIND_ADDR", "127.0.0.1:9101")
+	t.Setenv(envPrefix+"RAFT_ADDR", "127.0.0.1:9102")
+	t.Setenv(envPrefix+"DATA_DIR", dataDir)
+	t.Setenv(envPrefix+"KEY_TTL", "6h")
+	t.Setenv(envPrefix+"CLAIM_TTL", "3h")
+
+	cfg, code, err := parseNodeConfig(t, "node")
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, "env-node-1", cfg.NodeID)
+	require.Equal(t, "127.0.0.1:9101", cfg.BindAddr)
+	require.Equal(t, "127.0.0.1:9102", cfg.RaftAddr)
+	require.Equal(t, 6*time.Hour, cfg.KeyTTL)
+	require.Equal(t, 3*time.Hour, cfg.ClaimTTL)
+}
+
+func TestExitCode(t *testing.T) {
+	var ec cli.ExitCoder
+	require.True(t, errors.As(exitCode(fmt.Errorf("wrapped: %w", clusterfx.ErrRemoved)), &ec))
+	require.Equal(t, exitRemoved, ec.ExitCode())
+
+	other := errors.New("bind failed")
+	require.Equal(t, other, exitCode(other))
+	require.NoError(t, exitCode(nil))
+}

@@ -1,0 +1,908 @@
+// Package clusterfx manages the lifecycle of a State Store cluster node,
+// wiring its TCP transport, control-plane coordinator (embedded HashiCorp Raft
+// or remote coordinator), autonomous reconciliation controller, storage node,
+// and HTTP health/readiness/metrics server.
+package clusterfx
+
+import (
+	"cmp"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/service/servicefx"
+	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+	"go.uber.org/fx"
+)
+
+// Supported values for Config.Metrics.
+const (
+	MetricsNone       = "none"
+	MetricsPrometheus = "prometheus"
+)
+
+const (
+	defaultDrainTimeout  = 30 * time.Second
+	bootstrapPollPeriod  = 50 * time.Millisecond
+	readyPollPeriod      = 15 * time.Millisecond
+	defaultRunPollPeriod = 250 * time.Millisecond
+)
+
+// ErrRemoved is returned by Run when the node is marked removed in the cluster
+// routing table.
+var ErrRemoved = errors.New("clusterfx: node was removed from cluster")
+
+// PeerConfig describes one Raft cluster member in the initial bootstrap
+// topology.
+type PeerConfig struct {
+	ID       string
+	RaftAddr string
+	Addr     string
+	AZ       string
+	Voter    bool
+}
+
+// Config configures one State Store cluster node.
+type Config struct {
+	// NodeID uniquely identifies this node in the routing table and Raft
+	// cluster. Required.
+	NodeID string
+	// AZ is the availability zone advertised for this node.
+	AZ string
+	// BootID uniquely identifies this process incarnation. When empty,
+	// cluster.Node generates a monotonic boot identifier.
+	BootID string
+
+	// BindAddr is the TCP address on which the cluster RPC transport listens.
+	// Required.
+	BindAddr string
+	// AdvertiseAddr is the routable cluster RPC address advertised to peers
+	// and clients. Defaults to the bound listener address when empty.
+	AdvertiseAddr string
+	// RaftAddr is the TCP address for the embedded HashiCorp Raft transport.
+	// Either RaftAddr (for an embedded Raft coordinator node) or Seeds (for a
+	// non-voter storage node) must be set.
+	RaftAddr string
+	// HTTPAddr is the TCP address for the HTTP server serving /health, /ready,
+	// /metrics, and optional /debug/pprof. Empty disables the HTTP server.
+	HTTPAddr string
+	// Pprof enables /debug/pprof endpoints on HTTPAddr.
+	Pprof bool
+	// Metrics controls metrics exposition on HTTPAddr (MetricsNone or
+	// MetricsPrometheus). Empty defaults to MetricsPrometheus.
+	Metrics string
+
+	// DataDir is the root directory for the node's shared WAL, per-shard cold
+	// and aux files, and Raft log/snapshot state. Required.
+	DataDir string
+	// WALDir optionally overrides the shared WAL directory (defaults to
+	// filepath.Join(DataDir, "wal")).
+	WALDir string
+	// InMemoryRaft stores Raft logs and snapshots in memory instead of on disk.
+	InMemoryRaft bool
+
+	// Seeds lists cluster RPC addresses of voter nodes used by non-voter
+	// storage nodes (via cluster.RemoteCoordinator).
+	Seeds []string
+	// Peers lists the static Raft bootstrap membership for voter nodes. When
+	// empty on a voter node with NoBootstrap == false, the node bootstraps a
+	// single-voter cluster containing itself.
+	Peers []PeerConfig
+	// NoBootstrap skips Raft bootstrap on startup so the node can be added to
+	// an existing Raft cluster as a learner/voter.
+	NoBootstrap bool
+
+	// ShardCount is the number of run shards to initialize on cluster
+	// bootstrap. Zero disables automatic table initialization.
+	ShardCount int
+	// IdemShardCount is the number of idempotency shards to initialize on
+	// cluster bootstrap.
+	IdemShardCount int
+	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
+	// When ShardCount > 0 and ReplicationFactor == 0, it defaults to
+	// cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for single-node
+	// clusters.
+	ReplicationFactor int
+	// BootstrapExpect is the number of live registered nodes the Raft leader
+	// waits for before proposing CmdInit. When zero and ShardCount > 0, it
+	// defaults to max(1, len(Peers)).
+	BootstrapExpect int
+
+	// KeyTTL is the retention TTL for idempotency keys and tombstones across
+	// all mounted shards. Required (> 0).
+	KeyTTL time.Duration
+	// ClaimTTL is the retention TTL for fencing leases across all mounted run
+	// shards. Required (> 0).
+	ClaimTTL time.Duration
+
+	// Tuning options forwarded to the underlying node, controller, and Raft
+	// coordinator. Zero values use package defaults.
+	ReportInterval  time.Duration
+	AckTimeout      time.Duration
+	DrainTimeout    time.Duration
+	LeaseTTL        time.Duration
+	MaxDrift        time.Duration
+	StepInterval    time.Duration
+	WALSegmentBytes int64
+	DisableLZ4WAL   bool
+	EngineOpts      []engine.Option
+	TuneRaft        func(*raft.Config)
+	SkipDrain       bool
+
+	// Transport security configuration for the cluster RPC TCP transport.
+	AuthToken string
+	TLSConfig *tls.Config
+	ServerTLS *tls.Config
+	ClientTLS *tls.Config
+
+	// Clock optionally injects a custom sys.Clock (defaults to real clock).
+	Clock sys.Clock
+	// Logger receives structured lifecycle logs. Defaults to the stdlib logger.
+	Logger logger.Logger
+}
+
+// Validate checks cfg for missing required fields and invalid combinations.
+func (c Config) Validate() error {
+	if c.NodeID == "" {
+		return errors.New("clusterfx: NodeID is required")
+	}
+	if c.BindAddr == "" {
+		return errors.New("clusterfx: BindAddr is required")
+	}
+	if c.RaftAddr == "" && len(c.Seeds) == 0 {
+		return errors.New("clusterfx: RaftAddr or Seeds is required")
+	}
+	if c.DataDir == "" {
+		return errors.New("clusterfx: DataDir is required")
+	}
+	if c.KeyTTL <= 0 || c.KeyTTL.Milliseconds() <= 0 {
+		return fmt.Errorf("clusterfx: KeyTTL must be > 0 (got %v): %w", c.KeyTTL, statestore.ErrInvalidArg)
+	}
+	if c.ClaimTTL <= 0 || c.ClaimTTL.Milliseconds() <= 0 {
+		return fmt.Errorf("clusterfx: ClaimTTL must be > 0 (got %v): %w", c.ClaimTTL, statestore.ErrInvalidArg)
+	}
+	switch c.Metrics {
+	case "", MetricsNone, MetricsPrometheus:
+	default:
+		return fmt.Errorf("clusterfx: metrics must be %q or %q, got %q", MetricsNone, MetricsPrometheus, c.Metrics)
+	}
+	if c.ShardCount < 0 {
+		return fmt.Errorf("clusterfx: ShardCount must be >= 0, got %d", c.ShardCount)
+	}
+	if c.IdemShardCount < 0 {
+		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
+	}
+	if c.ReplicationFactor < 0 || c.ReplicationFactor > 3 {
+		return fmt.Errorf("clusterfx: ReplicationFactor must be between 0 and 3, got %d", c.ReplicationFactor)
+	}
+	if c.BootstrapExpect < 0 {
+		return fmt.Errorf("clusterfx: BootstrapExpect must be >= 0, got %d", c.BootstrapExpect)
+	}
+	if c.ShardCount > 0 {
+		expect := c.effectiveBootstrapExpect()
+		rf := c.effectiveRF()
+		if expect < rf {
+			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
+		}
+	}
+	if c.ReportInterval < 0 {
+		return fmt.Errorf("clusterfx: ReportInterval must be >= 0, got %v", c.ReportInterval)
+	}
+	if c.AckTimeout < 0 {
+		return fmt.Errorf("clusterfx: AckTimeout must be >= 0, got %v", c.AckTimeout)
+	}
+	if c.DrainTimeout < 0 {
+		return fmt.Errorf("clusterfx: DrainTimeout must be >= 0, got %v", c.DrainTimeout)
+	}
+	if c.LeaseTTL < 0 {
+		return fmt.Errorf("clusterfx: LeaseTTL must be >= 0, got %v", c.LeaseTTL)
+	}
+	if c.MaxDrift < 0 {
+		return fmt.Errorf("clusterfx: MaxDrift must be >= 0, got %v", c.MaxDrift)
+	}
+	if c.StepInterval < 0 {
+		return fmt.Errorf("clusterfx: StepInterval must be >= 0, got %v", c.StepInterval)
+	}
+	if c.WALSegmentBytes < 0 {
+		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
+	}
+	for i, p := range c.Peers {
+		if p.ID == "" {
+			return fmt.Errorf("clusterfx: Peers[%d].ID is required", i)
+		}
+		if p.RaftAddr == "" {
+			return fmt.Errorf("clusterfx: Peers[%d].RaftAddr is required", i)
+		}
+	}
+	return nil
+}
+
+func (c Config) effectiveBootstrapExpect() int {
+	if c.BootstrapExpect > 0 {
+		return c.BootstrapExpect
+	}
+	if len(c.Peers) > 0 {
+		return len(c.Peers)
+	}
+	return 1
+}
+
+func (c Config) effectiveRF() int {
+	if c.ReplicationFactor > 0 {
+		return c.ReplicationFactor
+	}
+	if c.effectiveBootstrapExpect() >= cluster.DefaultRF {
+		return cluster.DefaultRF
+	}
+	return 1
+}
+
+func (c Config) withDefaults() Config {
+	if c.Metrics == "" {
+		c.Metrics = MetricsPrometheus
+	}
+	if c.DrainTimeout <= 0 {
+		c.DrainTimeout = defaultDrainTimeout
+	}
+	if c.Clock == nil {
+		c.Clock = sys.NewRealClock()
+	}
+	return c
+}
+
+// ClientTransport returns a *tcp.Transport configured with this Config's client
+// TLS and AuthToken settings for dialing nodes in this cluster.
+func (c Config) ClientTransport() *tcp.Transport {
+	return tcp.New(tcp.Config{
+		ClientTLSConfig: cmp.Or(c.ClientTLS, c.TLSConfig),
+		AuthToken:       c.AuthToken,
+	})
+}
+
+// Store manages the full lifecycle of one State Store cluster node.
+type Store struct {
+	cfg  Config
+	logr logger.Logger
+
+	mu            sync.RWMutex
+	bindAddr      string
+	advertiseAddr string
+	httpAddr      string
+
+	tr          *tcp.Transport
+	raftCoord   *raftcoord.RaftCoordinator
+	coord       cluster.Coordinator
+	ctrl        *cluster.Controller
+	node        *cluster.Node
+	nodePtr     atomic.Pointer[cluster.Node]
+	healthSrv   *http.Server
+	healthDone  chan struct{}
+	runCtx      context.Context
+	runCancel   context.CancelFunc
+	bgWG        sync.WaitGroup
+	startOnce   sync.Once
+	stopOnce    sync.Once
+	started     chan struct{}
+	startedFlag atomic.Bool
+	draining    atomic.Bool
+	closed      atomic.Bool
+	cut         chan struct{}
+	cutOnce     sync.Once
+}
+
+// Module provides a *Store in an Fx application and registers its servicefx
+// lifecycle task.
+func Module(cfg Config) fx.Option {
+	return fx.Module(
+		"statestore",
+		fx.Provide(func(ctx context.Context) (*Store, error) {
+			if cfg.Logger == nil {
+				cfg.Logger = logger.StdlibLogger(ctx)
+			}
+			return New(cfg)
+		}),
+		servicefx.ProvideTasks(func(s *Store) servicefx.Task {
+			return s.task()
+		}),
+	)
+}
+
+// New validates cfg and constructs a Store without opening any network
+// listeners or files. Call Start, WaitReady, and Stop to manage its lifecycle.
+func New(cfg Config) (*Store, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	cfg = cfg.withDefaults()
+	logr := cfg.Logger
+	if logr == nil {
+		logr = logger.StdlibLogger(context.Background())
+	}
+	return &Store{
+		cfg:     cfg,
+		logr:    logr,
+		started: make(chan struct{}),
+		cut:     make(chan struct{}),
+	}, nil
+}
+
+// NodeID returns this node's configured identifier.
+func (s *Store) NodeID() string { return s.cfg.NodeID }
+
+// BindAddr returns the actual bound cluster RPC listener address once started.
+func (s *Store) BindAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.bindAddr
+}
+
+// AdvertiseAddr returns the advertised cluster RPC address once started.
+func (s *Store) AdvertiseAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.advertiseAddr
+}
+
+// HTTPAddr returns the actual bound HTTP server address once started, or ""
+// when HTTPAddr is disabled.
+func (s *Store) HTTPAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.httpAddr
+}
+
+// Node returns the underlying storage *cluster.Node once started, or nil before
+// Start completes.
+func (s *Store) Node() *cluster.Node {
+	if !s.startedFlag.Load() {
+		return nil
+	}
+	return s.node
+}
+
+// Coordinator returns the active cluster.Coordinator once started, or nil
+// before Start completes.
+func (s *Store) Coordinator() cluster.Coordinator {
+	if !s.startedFlag.Load() {
+		return nil
+	}
+	return s.coord
+}
+
+// RaftCoordinator returns the embedded *raftcoord.RaftCoordinator once started,
+// or nil for non-voter storage nodes and before Start completes.
+func (s *Store) RaftCoordinator() *raftcoord.RaftCoordinator {
+	if !s.startedFlag.Load() {
+		return nil
+	}
+	return s.raftCoord
+}
+
+// Controller returns the autonomous *cluster.Controller once started, or nil
+// for non-voter storage nodes and before Start completes.
+func (s *Store) Controller() *cluster.Controller {
+	if !s.startedFlag.Load() {
+		return nil
+	}
+	return s.ctrl
+}
+
+// Transport returns the underlying TCP transport once started, or nil before
+// Start completes.
+func (s *Store) Transport() *tcp.Transport {
+	if !s.startedFlag.Load() {
+		return nil
+	}
+	return s.tr
+}
+
+// ClientTransport returns a *tcp.Transport pre-configured for dialing this
+// store's cluster.
+func (s *Store) ClientTransport() *tcp.Transport {
+	return s.cfg.ClientTransport()
+}
+
+func (s *Store) task() servicefx.Task {
+	return servicefx.Task{
+		Name:  "statestore",
+		Start: s.Start,
+		Run:   s.runLoop,
+		Stop:  s.Stop,
+	}
+}
+
+// Start opens the TCP transport, starts the coordinator and controller, opens
+// the storage node, starts background bootstrap reconciliation (when configured),
+// and starts the HTTP health/readiness/metrics server. On any error, all
+// partially opened resources are closed cleanly.
+func (s *Store) Start(ctx context.Context) error {
+	var startErr error
+	startedNow := false
+	s.startOnce.Do(func() {
+		startedNow = true
+		startErr = s.startLocked(ctx)
+	})
+	if !startedNow {
+		return nil
+	}
+	return startErr
+}
+
+func (s *Store) startLocked(ctx context.Context) error {
+	if s.closed.Load() {
+		return cluster.ErrReplicaClosed
+	}
+
+	cfg := s.cfg
+	tr := tcp.New(tcp.Config{
+		TLSConfig:       cfg.TLSConfig,
+		ServerTLSConfig: cmp.Or(cfg.ServerTLS, cfg.TLSConfig),
+		ClientTLSConfig: cmp.Or(cfg.ClientTLS, cfg.TLSConfig),
+		AuthToken:       cfg.AuthToken,
+	})
+	s.tr = tr
+
+	boundAddr, err := tr.Listen(cfg.BindAddr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		n := s.nodePtr.Load()
+		if n == nil {
+			return 0, nil, cluster.ErrPeerUnavailable
+		}
+		return n.HandleRPC(rpcCtx, msgID, payload)
+	})
+	if err != nil {
+		_ = s.closeAll()
+		return fmt.Errorf("clusterfx: listen rpc at %s: %w", cfg.BindAddr, err)
+	}
+
+	advertiseAddr := cfg.AdvertiseAddr
+	if advertiseAddr == "" {
+		advertiseAddr = boundAddr
+	}
+	s.mu.Lock()
+	s.bindAddr = boundAddr
+	s.advertiseAddr = advertiseAddr
+	s.mu.Unlock()
+
+	isVoter := false
+	if cfg.RaftAddr != "" {
+		peers := s.buildRaftPeers(advertiseAddr)
+		for _, p := range peers {
+			if p.ID == cfg.NodeID && p.Voter {
+				isVoter = true
+				break
+			}
+		}
+		rcfg := raftcoord.Config{
+			ID:          cfg.NodeID,
+			Addr:        advertiseAddr,
+			RaftAddr:    cfg.RaftAddr,
+			Peers:       peers,
+			NoBootstrap: cfg.NoBootstrap,
+			DataDir:     filepath.Join(cfg.DataDir, "raft"),
+			InMemory:    cfg.InMemoryRaft,
+			Clock:       cfg.Clock,
+			LeaseTTL:    cfg.LeaseTTL,
+			MaxDrift:    cfg.MaxDrift,
+			TuneRaft:    cfg.TuneRaft,
+		}
+		rc, err := raftcoord.New(rcfg)
+		if err != nil {
+			_ = s.closeAll()
+			return fmt.Errorf("clusterfx: start raft coordinator: %w", err)
+		}
+		s.raftCoord = rc
+		s.coord = rc
+
+		s.ctrl = cluster.NewController(rc, cluster.ControllerConfig{
+			Clock:        cfg.Clock,
+			LeaseTTL:     cfg.LeaseTTL,
+			MaxDrift:     cfg.MaxDrift,
+			StepInterval: cfg.StepInterval,
+			TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+				n := s.nodePtr.Load()
+				if n == nil {
+					return cluster.ErrNotPrimary
+				}
+				return n.SendTransferPrimary(callCtx, fromNodeID, shardID, toNodeID, expectedTerm)
+			},
+			PrimaryShrinkFunc: func(callCtx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
+				n := s.nodePtr.Load()
+				if n == nil {
+					return cluster.ErrNotPrimary
+				}
+				return n.SendPrimaryShrink(callCtx, primaryNodeID, shardID, targetNodeID, expectedTerm, expectedEpoch)
+			},
+		})
+	} else {
+		rc, err := cluster.NewRemoteCoordinator(cluster.RemoteCoordinatorConfig{
+			Transport: tr,
+			Seeds:     cfg.Seeds,
+			Clock:     cfg.Clock,
+		})
+		if err != nil {
+			_ = s.closeAll()
+			return fmt.Errorf("clusterfx: create remote coordinator: %w", err)
+		}
+		s.coord = rc
+	}
+
+	nodeRF := 0
+	if cfg.ReplicationFactor == 2 || cfg.ReplicationFactor == 3 {
+		nodeRF = cfg.ReplicationFactor
+	}
+	nodeCfg := cluster.NodeConfig{
+		NodeID:          cfg.NodeID,
+		Addr:            advertiseAddr,
+		AZ:              cfg.AZ,
+		BootID:          cfg.BootID,
+		Voter:           isVoter,
+		RF:              nodeRF,
+		DataDir:         cfg.DataDir,
+		WALDir:          cfg.WALDir,
+		Clock:           cfg.Clock,
+		Coordinator:     s.coord,
+		Controller:      s.ctrl,
+		Transport:       tr,
+		WALSegmentBytes: cfg.WALSegmentBytes,
+		DisableLZ4WAL:   cfg.DisableLZ4WAL,
+		ReportInterval:  cfg.ReportInterval,
+		KeyTTL:          cfg.KeyTTL,
+		ClaimTTL:        cfg.ClaimTTL,
+		EngineOpts:      cfg.EngineOpts,
+		AckTimeout:      cfg.AckTimeout,
+	}
+	node, err := cluster.NewNode(nodeCfg)
+	if err != nil {
+		_ = s.closeAll()
+		return fmt.Errorf("clusterfx: create storage node: %w", err)
+	}
+	s.node = node
+	s.nodePtr.Store(node)
+
+	if err := node.Start(ctx); err != nil {
+		_ = s.closeAll()
+		return fmt.Errorf("clusterfx: start storage node: %w", err)
+	}
+
+	s.runCtx, s.runCancel = context.WithCancel(context.Background())
+	if s.ctrl != nil {
+		s.ctrl.Start(s.runCtx)
+	}
+	if s.raftCoord != nil && cfg.ShardCount > 0 && !cfg.NoBootstrap {
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			s.bootstrapLoop(s.runCtx)
+		}()
+	}
+
+	if err := s.startHealth(); err != nil {
+		_ = s.closeAll()
+		return err
+	}
+
+	s.startedFlag.Store(true)
+	close(s.started)
+
+	s.logr.Info("state store node started",
+		"node_id", cfg.NodeID,
+		"bind_addr", boundAddr,
+		"advertise_addr", advertiseAddr,
+		"raft_addr", cfg.RaftAddr,
+		"http_addr", s.HTTPAddr(),
+	)
+	return nil
+}
+
+func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
+	if len(s.cfg.Peers) == 0 {
+		if s.cfg.NoBootstrap {
+			return nil
+		}
+		return []raftcoord.Peer{{
+			ID:       s.cfg.NodeID,
+			RaftAddr: s.cfg.RaftAddr,
+			Addr:     advertiseAddr,
+			Voter:    true,
+		}}
+	}
+	peers := make([]raftcoord.Peer, 0, len(s.cfg.Peers))
+	for _, p := range s.cfg.Peers {
+		addr := p.Addr
+		if p.ID == s.cfg.NodeID && addr == "" {
+			addr = advertiseAddr
+		}
+		peers = append(peers, raftcoord.Peer{
+			ID:       p.ID,
+			RaftAddr: p.RaftAddr,
+			Addr:     addr,
+			Voter:    p.Voter,
+		})
+	}
+	return peers
+}
+
+// bootstrapLoop watches the routing table and, when this node is the active
+// Raft leader and enough nodes have registered, proposes CmdInit to create the
+// initial run and idempotency shards.
+func (s *Store) bootstrapLoop(ctx context.Context) {
+	expect := s.cfg.effectiveBootstrapExpect()
+	rf := s.cfg.effectiveRF()
+	tick := time.NewTicker(bootstrapPollPeriod)
+	defer tick.Stop()
+
+	for {
+		tbl := s.coord.Table()
+		if tbl != nil && len(tbl.Shards) > 0 {
+			return
+		}
+
+		if s.coord.IsLeader() {
+			// Prompt local registration immediately once Raft elects a leader
+			// rather than waiting for the periodic report interval.
+			if tbl == nil || !nodeRegistered(tbl, s.cfg.NodeID) {
+				_, _ = s.node.SendReport(ctx)
+				tbl = s.coord.Table()
+			}
+			if tbl != nil && len(tbl.Shards) > 0 {
+				return
+			}
+			if tbl != nil && countEligibleNodes(tbl) >= expect {
+				cmd := cluster.Command{
+					Type:          cluster.CmdInit,
+					RF:            rf,
+					NumRunShards:  s.cfg.ShardCount,
+					NumIdemShards: s.cfg.IdemShardCount,
+				}
+				if s.cfg.LeaseTTL > 0 {
+					cmd.LeaseTTLMS = s.cfg.LeaseTTL.Milliseconds()
+				}
+				if s.cfg.MaxDrift > 0 {
+					cmd.MaxDriftMS = s.cfg.MaxDrift.Milliseconds()
+				}
+				_, err := s.coord.Propose(ctx, cmd)
+				if err == nil || errors.Is(err, cluster.ErrAlreadyExists) {
+					return
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func nodeRegistered(tbl *cluster.Table, nodeID string) bool {
+	row, ok := tbl.Node(nodeID)
+	return ok && !row.Removed
+}
+
+func countEligibleNodes(tbl *cluster.Table) int {
+	count := 0
+	for _, n := range tbl.LiveNodes() {
+		if !n.Degraded && !n.Drain {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *Store) runLoop(ctx context.Context) error {
+	tick := time.NewTicker(defaultRunPollPeriod)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			if s.isRemoved() {
+				return ErrRemoved
+			}
+		}
+	}
+}
+
+func (s *Store) isRemoved() bool {
+	if s.coord == nil {
+		return false
+	}
+	tbl := s.coord.Table()
+	if tbl == nil {
+		return false
+	}
+	row, ok := tbl.Node(s.cfg.NodeID)
+	return ok && row.Removed
+}
+
+// WaitReady blocks until the node passes all readiness checks or ctx is
+// cancelled. Start must be called before WaitReady.
+func (s *Store) WaitReady(ctx context.Context) error {
+	select {
+	case <-s.started:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if st := s.ReadyStatus(); st.Status == statusReady {
+		return nil
+	}
+
+	tick := time.NewTicker(readyPollPeriod)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			st := s.ReadyStatus()
+			return fmt.Errorf("clusterfx: store not ready (%s): %w", st.Reason, ctx.Err())
+		case <-tick.C:
+			if st := s.ReadyStatus(); st.Status == statusReady {
+				return nil
+			}
+		}
+	}
+}
+
+// CutDrain aborts any in-flight graceful drain immediately.
+func (s *Store) CutDrain() {
+	s.cutOnce.Do(func() { close(s.cut) })
+}
+
+func (s *Store) drainCut() bool {
+	select {
+	case <-s.cut:
+		return true
+	default:
+		return false
+	}
+}
+
+// Stop gracefully drains primary shard ownership to in-sync followers (unless
+// SkipDrain is set or CutDrain was called) and closes all listeners, engines,
+// WAL, and coordinator resources.
+func (s *Store) Stop(ctx context.Context) error {
+	var stopErr error
+	s.stopOnce.Do(func() {
+		s.draining.Store(true)
+		if !s.cfg.SkipDrain && !s.drainCut() && s.startedFlag.Load() && !s.closed.Load() {
+			stopErr = s.drainPrimaries(ctx)
+		}
+		if closeErr := s.closeAll(); closeErr != nil {
+			stopErr = errors.Join(stopErr, closeErr)
+		}
+	})
+	return stopErr
+}
+
+// drainPrimaries transfers leadership of every locally owned primary shard
+// that has another in-sync replica before the node shuts down.
+func (s *Store) drainPrimaries(ctx context.Context) error {
+	if s.node == nil || s.coord == nil {
+		return nil
+	}
+	tbl := s.coord.Table()
+	if tbl == nil || len(tbl.Shards) == 0 {
+		return nil
+	}
+
+	drainCtx, cancel := context.WithTimeout(ctx, s.cfg.DrainTimeout)
+	defer cancel()
+	stopCut := make(chan struct{})
+	defer close(stopCut)
+	go func() {
+		select {
+		case <-s.cut:
+			cancel()
+		case <-stopCut:
+		case <-drainCtx.Done():
+		}
+	}()
+
+	started := time.Now()
+	var transferErrs []error
+	for _, initial := range tbl.ShardsForNode(s.cfg.NodeID) {
+		sr := initial
+		if latest := s.coord.Table(); latest != nil {
+			if cur, ok := latest.Shard(initial.ShardID); ok {
+				sr = cur
+			}
+		}
+		if sr.Primary != s.cfg.NodeID {
+			continue
+		}
+		targets := transferTargets(sr, s.cfg.NodeID)
+		if len(targets) == 0 {
+			continue
+		}
+		var lastErr error
+		transferred := false
+		for _, target := range targets {
+			err := s.node.SendTransferPrimary(drainCtx, s.cfg.NodeID, sr.ShardID, target, sr.Term)
+			if err == nil || errors.Is(err, cluster.ErrNotPrimary) || errors.Is(err, cluster.ErrTermStale) {
+				transferred = true
+				break
+			}
+			lastErr = fmt.Errorf("shard %d -> %s: %w", sr.ShardID, target, err)
+		}
+		if !transferred && lastErr != nil {
+			transferErrs = append(transferErrs, lastErr)
+		}
+	}
+
+	err := errors.Join(transferErrs...)
+	s.logr.Info("state store node drained",
+		"node_id", s.cfg.NodeID,
+		"duration", time.Since(started),
+		"err", err,
+	)
+	return err
+}
+
+func transferTargets(sr cluster.ShardRow, selfID string) []string {
+	candidates := make([]string, 0, len(sr.InSync))
+	for _, id := range sr.InSync {
+		if id != "" && id != selfID {
+			candidates = append(candidates, id)
+		}
+	}
+	slices.Sort(candidates)
+	return candidates
+}
+
+// closeAll tears down every started component in dependency order:
+// background loops -> controller -> HTTP server -> TCP transport -> storage
+// node -> coordinator.
+func (s *Store) closeAll() error {
+	s.closed.Store(true)
+
+	if s.runCancel != nil {
+		s.runCancel()
+	}
+	s.bgWG.Wait()
+
+	if s.ctrl != nil {
+		s.ctrl.Stop()
+	}
+
+	var errs []error
+	if s.healthSrv != nil {
+		if err := s.healthSrv.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, err)
+		}
+		if s.healthDone != nil {
+			<-s.healthDone
+		}
+	}
+	if s.tr != nil {
+		if err := s.tr.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.node != nil {
+		if err := s.node.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.coord != nil {
+		if err := s.coord.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
