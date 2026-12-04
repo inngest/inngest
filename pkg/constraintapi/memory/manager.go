@@ -73,13 +73,15 @@ type Manager struct {
 	// sems maps a usage or capacity key to its counter.  gcra maps a rate
 	// limit or throttle state key to its TAT cell.  sets maps a request shape
 	// to its interned constraint set.
-	sems sync.Map // cellKey -> *semaphoreCell
-	gcra sync.Map // cellKey -> *gcraCell
-	sets sync.Map // cellKey -> *constraintSet
+	sems     sync.Map // cellKey -> *semaphoreCell
+	gcra     sync.Map // cellKey -> *gcraCell
+	liveGCRA atomic.Int64
+	sets     sync.Map // cellKey -> *constraintSet
 
-	slab   slab
-	reqs   reqArena
-	expiry *expiryIndex
+	slab       slab
+	reqs       reqArena
+	expiry     *expiryIndex
+	gcraExpiry *gcraExpiryIndex
 
 	acqIdem *ttlMap[*acquireRecord]
 	extIdem *ttlMap[*constraintapi.CapacityExtendLeaseResponse]
@@ -114,8 +116,9 @@ type Manager struct {
 	// so a state export never runs in the middle of a sweep.  capMu makes a
 	// capacity write and its log append one step.  an operation takes its
 	// stripe lock first and capMu second.
-	hkMu  sync.Mutex
-	capMu sync.Mutex
+	hkMu    sync.Mutex
+	capMu   sync.Mutex
+	applyMu sync.Mutex
 
 	// setSeq issues constraint set IDs.  setDrops is the sets that left the
 	// sets map and whose RecSetDrop is not logged yet; the housekeeping
@@ -231,10 +234,12 @@ func NewManager(opts ...Option) (*Manager, error) {
 		}
 		m.nonce = nonce
 	}
-	m.expiry = newExpiryIndex(m.nowMS())
+	nowMS := m.nowMS()
+	m.expiry = newExpiryIndex(nowMS)
+	m.gcraExpiry = newGCRAExpiryIndex(nowMS)
 	m.stats = newStats(m.metricShard)
 	if !m.follower {
-		m.topk.Store(newTopKTracker(m.nowMS()))
+		m.topk.Store(newTopKTracker(nowMS))
 	}
 
 	m.wg.Add(1)
@@ -355,16 +360,31 @@ func (m *Manager) sem(key cellKey) *semaphoreCell {
 // gcraCell returns the live TAT cell for key, creating it on first use.  a
 // dead cell left behind by housekeeping is dropped and replaced.
 func (m *Manager) gcraCell(key cellKey) *gcraCell {
+	return m.gcraCellAt(key, m.nowMS())
+}
+
+// gcraCellAt returns the live TAT cell for key and schedules newly created
+// cells in gcraExpiry at expiresAtMS so replicated and exported states land
+// directly in their true expiry bucket.
+func (m *Manager) gcraCellAt(key cellKey, expiresAtMS int64) *gcraCell {
 	for {
 		v, ok := m.gcra.Load(key)
 		if !ok {
-			v, _ = m.gcra.LoadOrStore(key, &gcraCell{})
+			fresh := &gcraCell{}
+			var loaded bool
+			v, loaded = m.gcra.LoadOrStore(key, fresh)
+			if !loaded {
+				m.liveGCRA.Add(1)
+				m.gcraExpiry.schedule(fresh, key, expiresAtMS)
+			}
 		}
 		c := v.(*gcraCell)
 		if c.alive() {
 			return c
 		}
-		m.gcra.CompareAndDelete(key, c)
+		if m.gcra.CompareAndDelete(key, c) {
+			m.liveGCRA.Add(-1)
+		}
 	}
 }
 

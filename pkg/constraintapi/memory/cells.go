@@ -177,6 +177,9 @@ var deadGCRA = &gcraState{}
 // expiresAt <= now, the way an expired Redis key does.
 type gcraCell struct {
 	state atomic.Pointer[gcraState]
+	// indexedBucket is sec+1 for the gcraExpiryIndex bucket that currently
+	// holds this cell's key, or 0 when unindexed.
+	indexedBucket atomic.Int64
 }
 
 // load returns the stored TAT and whether it is present at nowMS.  a dead

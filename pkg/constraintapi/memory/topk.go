@@ -800,12 +800,7 @@ func (m *Manager) TopK(opts TopKOptions) TopKSnapshot {
 		}
 		return true
 	})
-	m.gcra.Range(func(_, v any) bool {
-		if v.(*gcraCell).alive() {
-			snap.LiveGCRA++
-		}
-		return true
-	})
+	snap.LiveGCRA = max(m.liveGCRA.Load(), 0)
 	snap.LiveLeases = int64(m.slab.live())
 
 	return snap
@@ -855,12 +850,7 @@ func (m *Manager) ShardMetricsSummary() ShardMetricsSummary {
 		}
 		return true
 	})
-	m.gcra.Range(func(_, v any) bool {
-		if v.(*gcraCell).alive() {
-			out.LiveGCRA++
-		}
-		return true
-	})
+	out.LiveGCRA = max(m.liveGCRA.Load(), 0)
 	out.LiveLeases = int64(m.slab.live())
 
 	return out

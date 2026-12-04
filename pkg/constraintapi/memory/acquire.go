@@ -1125,6 +1125,7 @@ func (m *Manager) rollbackGCRA(pc passCtx, rc *resolvedConstraint, units int, v 
 		if ok {
 			if stored != nil {
 				v.tat = stored
+				m.gcraExpiry.schedule(rc.gcra.Load(), rc.stateKey, stored.expiresAt)
 			}
 			break
 		}

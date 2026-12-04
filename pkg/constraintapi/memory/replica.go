@@ -69,10 +69,12 @@ func WithFollower() Option {
 	return func(m *Manager) { m.follower = true }
 }
 
-// Apply applies records in order.  one goroutine calls it, and nothing else
-// may change the manager at the same time.  an error means this manager no
-// longer matches the primary and must be rebuilt from a state export.
+// Apply applies one batch of records in order from the follower goroutine.
+// expired GCRA cells keep their versions until the batch ends so an older
+// record in the batch cannot revive them.  an error requires a state export.
 func (m *Manager) Apply(recs []Record) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 	for i := range recs {
 		if err := m.apply(&recs[i]); err != nil {
 			return err
@@ -184,7 +186,12 @@ func (m *Manager) apply(r *Record) error {
 
 	case RecTAT:
 		key := cellKey{a: r.KeyA, b: r.KeyB}
-		for c := m.gcraCell(key); !c.apply(r.TAT, r.ExpiresAtMS, r.Version); c = m.gcraCell(key) {
+		c := m.gcraCellAt(key, r.ExpiresAtMS)
+		for !c.apply(r.TAT, r.ExpiresAtMS, r.Version) {
+			c = m.gcraCellAt(key, r.ExpiresAtMS)
+		}
+		if st := c.state.Load(); st != nil && st != deadGCRA {
+			m.gcraExpiry.schedule(c, key, st.expiresAt)
 		}
 
 	case RecCell:
@@ -277,24 +284,38 @@ func (m *Manager) addCell(p *atomic.Pointer[semaphoreCell], key cellKey, delta i
 // keeps every constraint set, because the primary logs a definition once and
 // may use it again.  call it from the goroutine that calls Apply.
 func (m *Manager) FollowerHousekeep() {
+	m.FollowerHousekeepPages()
+	m.FollowerHousekeepCells()
+}
+
+// FollowerHousekeepPages performs the fast, O(pages) part of follower
+// housekeeping that must run on the goroutine calling Apply: rotating expired
+// idempotency buckets and freeing idle slab/request pages.
+func (m *Manager) FollowerHousekeepPages() {
 	nowMS := m.nowMS()
 	m.acqIdem.rotate(nowMS)
 	m.extIdem.rotate(nowMS)
 	m.semIdem.rotate(nowMS)
 	m.slab.freeIdlePages()
 	m.reqs.freePages()
+}
+
+// FollowerHousekeepCells drops zero counters and expired GCRA cells.
+// it runs alongside Apply and retires each GCRA cell between batches.
+func (m *Manager) FollowerHousekeepCells() {
+	m.hkMu.Lock()
+	defer m.hkMu.Unlock()
+	if m.fenced.Load() || !m.follower {
+		return
+	}
+	nowMS := m.nowMS()
 	m.sems.Range(func(k, v any) bool {
 		if v.(*semaphoreCell).kill() {
 			m.sems.CompareAndDelete(k, v)
 		}
 		return true
 	})
-	m.gcra.Range(func(k, v any) bool {
-		if v.(*gcraCell).kill(nowMS) {
-			m.gcra.CompareAndDelete(k, v)
-		}
-		return true
-	})
+	m.reapGCRA(nowMS)
 }
 
 // Freeze stops every change to the manager, runs fn, and lets changes go on.
