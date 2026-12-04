@@ -37,9 +37,9 @@ VALUES (?, ?, ?, ?, ?, ?, 'app', ?, 'app-fn', 'Completed', '{}', '[]');`,
 		require.NoError(t, err)
 		_, err = db.ExecContext(t.Context(), `
 INSERT INTO inngest.run_metadata
-  (account_id, env_id, run_id, run_queued_at, span_id, scope, kind, is_user, "values", created_at)
-VALUES (?, ?, ?, ?, ?, 'run', ?, false, ?, ?);`,
-			consts.DevServerAccountID.String(), consts.DevServerEnvID.String(), runID, queuedAt, runID+"-span", kind, string(b), queuedAt,
+  (account_id, env_id, app_id, app_name, function_id, function_slug, run_id, run_queued_at, span_id, scope, kind, is_user, "values", created_at)
+VALUES (?, ?, ?, 'app', ?, 'app-fn', ?, ?, ?, 'run', ?, false, ?, ?);`,
+			consts.DevServerAccountID.String(), consts.DevServerEnvID.String(), appID.String(), functionID.String(), runID, queuedAt, runID+"-span", kind, string(b), queuedAt,
 		)
 		require.NoError(t, err)
 	}

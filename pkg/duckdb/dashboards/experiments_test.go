@@ -12,14 +12,18 @@ import (
 )
 
 type testMetadata struct {
-	runID     string
-	queuedAt  time.Time
-	spanID    string
-	scope     string
-	kind      string
-	isUser    bool
-	values    any
-	createdAt time.Time
+	runID        string
+	queuedAt     time.Time
+	appID        uuid.UUID
+	appName      string
+	functionID   uuid.UUID
+	functionSlug string
+	spanID       string
+	scope        string
+	kind         string
+	isUser       bool
+	values       any
+	createdAt    time.Time
 }
 
 // insertMetadata inserts one inngest.run_metadata emission. kind is stored
@@ -31,14 +35,21 @@ func insertMetadata(t *testing.T, db *sql.DB, accountID, envID uuid.UUID, m test
 	if m.scope == "" {
 		m.scope = "step"
 	}
+	if m.appName == "" {
+		m.appName = "app"
+	}
+	if m.functionSlug == "" {
+		m.functionSlug = "app-fn"
+	}
 	if m.createdAt.IsZero() {
 		m.createdAt = m.queuedAt.Add(time.Second)
 	}
 	_, err = db.ExecContext(t.Context(), `
 INSERT INTO inngest.run_metadata
-  (account_id, env_id, run_id, run_queued_at, span_id, scope, kind, is_user, "values", created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-		accountID.String(), envID.String(), m.runID, m.queuedAt, m.spanID, m.scope, m.kind, m.isUser, string(values), m.createdAt,
+  (account_id, env_id, app_id, app_name, function_id, function_slug, run_id, run_queued_at, span_id, scope, kind, is_user, "values", created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		accountID.String(), envID.String(), m.appID.String(), m.appName, m.functionID.String(), m.functionSlug,
+		m.runID, m.queuedAt, m.spanID, m.scope, m.kind, m.isUser, string(values), m.createdAt,
 	)
 	require.NoError(t, err)
 }
@@ -61,6 +72,12 @@ func (f experimentFixture) run(t *testing.T, runID string, fn uuid.UUID, slug st
 
 func (f experimentFixture) md(t *testing.T, m testMetadata) {
 	t.Helper()
+	if m.appID == uuid.Nil {
+		m.appID = f.appID
+	}
+	if m.functionID == uuid.Nil {
+		m.functionID = f.checkoutFn
+	}
 	insertMetadata(t, f.db, f.accountID, f.envID, m)
 }
 
