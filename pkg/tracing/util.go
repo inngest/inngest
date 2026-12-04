@@ -503,8 +503,19 @@ func RetryStepSpanRefFromMetadataAndStepID(md *statev2.Metadata, stepID string, 
 
 // NonStepDynamicSeed returns the deterministic seed used to derive a dynamic span ID for non-step spans
 // execution (previously called Finalization).
-func NonStepDynamicSeed(item queue.Item) []byte {
-	return fmt.Appendf(nil, "nonstep:%s:%d", item.GroupID, item.Attempt)
+//
+// generationID is the queue item's dispatch generation (see
+// queue.GenerationIDFromContext).  The attempt alone doesn't identify a
+// dispatch, because some requeues don't bump it (queue.AlwaysRetryError, eg.
+// connect workers at capacity, and scavenged items whose requeue was lost), so
+// w/o the generation each of those dispatches writes the same span ID and
+// only the last one survives.  A zero generation (queues that don't track it)
+// keeps the old seed.
+func NonStepDynamicSeed(item queue.Item, generationID int) []byte {
+	if generationID == 0 {
+		return fmt.Appendf(nil, "nonstep:%s:%d", item.GroupID, item.Attempt)
+	}
+	return fmt.Appendf(nil, "nonstep:%s:%d:%d", item.GroupID, item.Attempt, generationID)
 }
 
 // SleepStepDynamicSeed derives the dynamic_span_id seed for a sleep step's
