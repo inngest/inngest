@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -361,12 +360,14 @@ type WAL struct {
 
 	pending             []Record
 	pendingArena        []byte
+	pendingPooled       []*[]byte
 	pendingBytes        int
 	pendingDone         chan struct{}
 	pendingLeaderWaiter bool
 	firstPendingMono    time.Duration
 	recyclePending      []Record
 	recycleArena        []byte
+	recyclePooled       []*[]byte
 	encScratch          batchEncoderScratch
 
 	flushTimer sys.Timer
@@ -465,16 +466,16 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 	})
 
 	w := &WAL{
-		fs:            fs,
-		lock:          lock,
-		clock:         cfg.clock,
-		segmentBytes:  cfg.segmentBytes,
-		maxBatchBytes: cfg.maxBatchBytes,
-		lz4Enabled:    cfg.lz4Enabled,
-		perShardLSN:   cfg.perShardLSN,
-		nextSegID:     1,
-		durableShards:     make(map[uint32]ShardState),
-		stagedShards:      make(map[uint32]ShardState),
+		fs:                 fs,
+		lock:               lock,
+		clock:              cfg.clock,
+		segmentBytes:       cfg.segmentBytes,
+		maxBatchBytes:      cfg.maxBatchBytes,
+		lz4Enabled:         cfg.lz4Enabled,
+		perShardLSN:        cfg.perShardLSN,
+		nextSegID:          1,
+		durableShards:      make(map[uint32]ShardState),
+		stagedShards:       make(map[uint32]ShardState),
 		shardResetPos:      make(map[uint32]shardResetLoc),
 		shardResetAnchors:  make(map[uint32]Record),
 		shardResetGen:      make(map[uint32]uint64),
@@ -1486,6 +1487,7 @@ func (w *WAL) AppendStagedSync(rec Record, forceSync bool) (StagedAppend, error)
 func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 	var (
 		clonedPayload  []byte
+		pooledBuf      *[]byte
 		payloadHash    uint64
 		hasPrecomputed bool
 	)
@@ -1493,13 +1495,21 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 		rec.Type != 0 &&
 		len(rec.Payload) <= maxDecodableBatchRawBytes-recordHeaderSize &&
 		!w.closedAtomic.Load() && !w.haltedAtomic.Load() {
-		clonedPayload = bytes.Clone(rec.Payload)
+		clonedPayload, pooledBuf = cloneLargePayload(rec.Payload)
 		if rec.Type != RecShardReset && rec.Type != RecShardTruncate {
 			payloadHash = xxhash.Sum64(clonedPayload)
 			hasPrecomputed = true
 		}
 	}
 
+	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, clonedPayload, pooledBuf, payloadHash, hasPrecomputed)
+	if err != nil && pooledBuf != nil {
+		putWALBuf(pooledBuf)
+	}
+	return sa, err
+}
+
+func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool) (StagedAppend, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1510,7 +1520,7 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 		return StagedAppend{}, w.haltedErrLocked()
 	}
 
-	sz, err := encodedRecordSize(&rec)
+	sz, err := encodedRecordSize(rec)
 	if err != nil {
 		return StagedAppend{}, err
 	}
@@ -1530,7 +1540,7 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 		}
 	}
 
-	r := rec
+	r := *rec
 	prevSt := w.stagedShards[r.ShardID]
 	var (
 		copiedToArena bool
@@ -1601,6 +1611,9 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 	doneCh := w.pendingDone
 
 	w.pending = append(w.pending, r)
+	if pooledBuf != nil {
+		w.pendingPooled = append(w.pendingPooled, pooledBuf)
+	}
 	w.pendingBytes += sz
 	w.stagedSeq++
 	mySeq := w.stagedSeq
@@ -1790,6 +1803,7 @@ func batchRawSize(recs []Record) (int, error) {
 
 type stagedLargePayload struct {
 	payload []byte
+	pooled  *[]byte
 	hash    uint64
 	hasHash bool
 }
@@ -1808,7 +1822,11 @@ func (w *WAL) AppendBatchStaged(recs []Record, forceSync bool) (StagedAppend, er
 		return w.AppendStaged(recs[0], forceSync)
 	}
 
-	var largePayloads []stagedLargePayload
+	const stackBatchCap = 16
+	var (
+		largePayloadsBuf [stackBatchCap]stagedLargePayload
+		largePayloads    []stagedLargePayload
+	)
 	if len(recs) > 1 && !w.closedAtomic.Load() && !w.haltedAtomic.Load() {
 		hasLarge := false
 		for i := range recs {
@@ -1819,13 +1837,17 @@ func (w *WAL) AppendBatchStaged(recs []Record, forceSync bool) (StagedAppend, er
 		}
 		if hasLarge {
 			if _, sizeErr := batchRawSize(recs); sizeErr == nil {
-				largePayloads = make([]stagedLargePayload, len(recs))
+				if len(recs) <= len(largePayloadsBuf) {
+					largePayloads = largePayloadsBuf[:len(recs)]
+				} else {
+					largePayloads = make([]stagedLargePayload, len(recs))
+				}
 				for i := range recs {
 					if len(recs[i].Payload) <= walInlineArenaThreshold {
 						continue
 					}
-					cloned := bytes.Clone(recs[i].Payload)
-					lp := stagedLargePayload{payload: cloned}
+					cloned, pooled := cloneLargePayload(recs[i].Payload)
+					lp := stagedLargePayload{payload: cloned, pooled: pooled}
 					if recs[i].Type != RecShardReset && recs[i].Type != RecShardTruncate {
 						lp.hash = xxhash.Sum64(cloned)
 						lp.hasHash = true
@@ -1836,6 +1858,19 @@ func (w *WAL) AppendBatchStaged(recs []Record, forceSync bool) (StagedAppend, er
 		}
 	}
 
+	sa, err := w.appendBatchStagedWithPrecomputed(recs, forceSync, largePayloads)
+	if err != nil {
+		for i := range largePayloads {
+			if largePayloads[i].pooled != nil {
+				putWALBuf(largePayloads[i].pooled)
+				largePayloads[i].pooled = nil
+			}
+		}
+	}
+	return sa, err
+}
+
+func (w *WAL) appendBatchStagedWithPrecomputed(recs []Record, forceSync bool, largePayloads []stagedLargePayload) (StagedAppend, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1865,13 +1900,24 @@ func (w *WAL) AppendBatchStaged(recs []Record, forceSync bool) (StagedAppend, er
 		}
 	}
 
-	prepared, addedBytes, lastLSN, err := w.prepareRecordsLocked(recs, largePayloads)
+	const stackPreparedCap = 16
+	var (
+		preparedBuf [stackPreparedCap]Record
+		prepared    []Record
+	)
+	if len(recs) <= len(preparedBuf) {
+		prepared = preparedBuf[:len(recs)]
+	} else {
+		prepared = make([]Record, len(recs))
+	}
+
+	addedBytes, lastLSN, err := w.prepareRecordsLocked(recs, largePayloads, prepared)
 	if err != nil {
 		return StagedAppend{}, err
 	}
 
 	lastRec := prepared[len(prepared)-1]
-	doneCh, mySeq := w.commitStagedLocked(prepared, addedBytes, lastLSN)
+	doneCh, mySeq := w.commitStagedLocked(prepared, addedBytes, lastLSN, largePayloads)
 	return w.planFlushLocked(lastRec.LSN, lastRec.Term, lastRec.PrefixHash, mySeq, doneCh, forceSync), nil
 }
 
@@ -2199,15 +2245,22 @@ func checkTerm(prev ShardState, r *Record) error {
 	return nil
 }
 
-// prepareRecordsLocked validates and normalizes recs without mutating committed
-// WAL state so validation failures are completely atomic. Small payloads are
-// copied into w.pendingArena before hashing (and rolled back on error), while
-// large payloads use the slices already cloned and hashed off-lock.
-func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePayload) ([]Record, int, uint64, error) {
+// prepareRecordsLocked validates and normalizes recs into prepared without
+// mutating committed WAL state so validation failures are completely atomic.
+// Small payloads are copied into w.pendingArena before hashing (and rolled back
+// on error), while large payloads use the slices already cloned and hashed
+// off-lock.
+func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePayload, prepared []Record) (int, uint64, error) {
 	totalBytes := 0
 	nextLSN := w.stagedLSN
-	prepared := make([]Record, len(recs))
-	localShards := make(map[uint32]ShardState, len(recs))
+	var (
+		localShardsArr [8]ShardState
+		localShardsLen int
+		localShardsMap map[uint32]ShardState
+	)
+	if len(recs) > len(localShardsArr) {
+		localShardsMap = make(map[uint32]ShardState, len(recs))
+	}
 	arenaStart := len(w.pendingArena)
 	rollbackArena := func() {
 		if arenaStart == 0 && cap(w.pendingArena) > walScratchMaxCap {
@@ -2221,12 +2274,12 @@ func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePay
 		sz, err := encodedRecordSize(&recs[i])
 		if err != nil {
 			rollbackArena()
-			return nil, 0, 0, err
+			return 0, 0, err
 		}
 		totalBytes += sz
 		if totalBytes > maxDecodableBatchRawBytes {
 			rollbackArena()
-			return nil, 0, 0, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, totalBytes, maxDecodableBatchRawBytes)
+			return 0, 0, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, totalBytes, maxDecodableBatchRawBytes)
 		}
 
 		r := recs[i]
@@ -2246,7 +2299,23 @@ func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePay
 			r.Payload = nil
 		}
 
-		prevSt, ok := localShards[r.ShardID]
+		var (
+			prevSt ShardState
+			ok     bool
+		)
+		localIdx := -1
+		if localShardsMap != nil {
+			prevSt, ok = localShardsMap[r.ShardID]
+		} else {
+			for j := 0; j < localShardsLen; j++ {
+				if localShardsArr[j].ShardID == r.ShardID {
+					prevSt = localShardsArr[j]
+					ok = true
+					localIdx = j
+					break
+				}
+			}
+		}
 		if !ok {
 			prevSt = w.stagedShards[r.ShardID]
 		}
@@ -2260,7 +2329,7 @@ func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePay
 					r.LSN = prevSt.DurableLSN + 1
 				} else if r.LSN <= prevSt.DurableLSN {
 					rollbackArena()
-					return nil, 0, 0, fmt.Errorf("%w: shard %d got %d, last %d", ErrNonMonotonicLSN, r.ShardID, r.LSN, prevSt.DurableLSN)
+					return 0, 0, fmt.Errorf("%w: shard %d got %d, last %d", ErrNonMonotonicLSN, r.ShardID, r.LSN, prevSt.DurableLSN)
 				}
 				if r.LSN > nextLSN {
 					nextLSN = r.LSN
@@ -2272,14 +2341,14 @@ func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePay
 				} else {
 					if r.LSN <= nextLSN {
 						rollbackArena()
-						return nil, 0, 0, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, nextLSN)
+						return 0, 0, fmt.Errorf("%w: got %d, last %d", ErrNonMonotonicLSN, r.LSN, nextLSN)
 					}
 					nextLSN = r.LSN
 				}
 			}
 			if err := checkTerm(prevSt, &r); err != nil {
 				rollbackArena()
-				return nil, 0, 0, err
+				return 0, 0, err
 			}
 			var expectedHash uint64
 			if hasPrecomputed {
@@ -2291,23 +2360,31 @@ func (w *WAL) prepareRecordsLocked(recs []Record, largePayloads []stagedLargePay
 				r.PrefixHash = expectedHash
 			} else if r.PrefixHash != expectedHash {
 				rollbackArena()
-				return nil, 0, 0, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
+				return 0, 0, fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x", ErrPrefixHashMismatch, r.ShardID, r.LSN, r.PrefixHash, expectedHash)
 			}
 		}
 
-		localShards[r.ShardID] = ShardState{
+		updatedSt := ShardState{
 			ShardID:    r.ShardID,
 			LastTerm:   r.Term,
 			DurableLSN: r.LSN,
 			PrefixHash: r.PrefixHash,
 		}
+		if localShardsMap != nil {
+			localShardsMap[r.ShardID] = updatedSt
+		} else if localIdx >= 0 {
+			localShardsArr[localIdx] = updatedSt
+		} else {
+			localShardsArr[localShardsLen] = updatedSt
+			localShardsLen++
+		}
 		prepared[i] = r
 	}
 
-	return prepared, totalBytes, nextLSN, nil
+	return totalBytes, nextLSN, nil
 }
 
-func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint64) (<-chan struct{}, uint64) {
+func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint64, largePayloads []stagedLargePayload) (<-chan struct{}, uint64) {
 	if len(w.pending) == 0 {
 		w.firstPendingMono = w.clock.MonoNow()
 	}
@@ -2317,6 +2394,11 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 	doneCh := w.pendingDone
 
 	w.pending = append(w.pending, prepared...)
+	for i := range largePayloads {
+		if largePayloads[i].pooled != nil {
+			w.pendingPooled = append(w.pendingPooled, largePayloads[i].pooled)
+		}
+	}
 	w.pendingBytes += addedBytes
 	w.stagedSeq += uint64(len(prepared))
 	mySeq := w.stagedSeq
@@ -2351,6 +2433,13 @@ func (w *WAL) haltLocked(cause error) error {
 	w.haltErr = cause
 	w.haltedAtomic.Store(true)
 	w.stopFlushTimerLocked()
+	if len(w.pendingPooled) > 0 {
+		for i := range w.pending {
+			w.pending[i].Payload = nil
+		}
+		releaseWALBufs(w.pendingPooled)
+		w.pendingPooled = nil
+	}
 	if w.pendingDone != nil {
 		close(w.pendingDone)
 		w.pendingDone = nil
@@ -2542,15 +2631,18 @@ func (w *WAL) leadFlushLocked() error {
 
 	batch := w.pending
 	batchArena := w.pendingArena
+	batchPooled := w.pendingPooled
 	batchDone := w.pendingDone
 	batchMaxSeq := w.stagedSeq
 	w.pending = w.recyclePending[:0]
 	w.pendingArena = w.recycleArena[:0]
+	w.pendingPooled = w.recyclePooled[:0]
 	w.pendingDone = nil
 	w.pendingLeaderWaiter = false
 	w.inFlightMaxSeq = batchMaxSeq
 	w.recyclePending = nil
 	w.recycleArena = nil
+	w.recyclePooled = nil
 	w.pendingBytes = 0
 	w.firstPendingMono = 0
 
@@ -2628,6 +2720,15 @@ func (w *WAL) leadFlushLocked() error {
 
 	var ioErr error
 	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, &w.encScratch)
+	if len(batchPooled) > 0 {
+		// Payloads are now copied into encScratch.rawBuf (or encoding failed).
+		// Drop payload refs and return pooled buffers off-lock before Pwrite /
+		// Fdatasync so concurrent writers can immediately reuse them.
+		for i := range batch {
+			batch[i].Payload = nil
+		}
+		releaseWALBufs(batchPooled)
+	}
 	if encErr != nil {
 		ioErr = encErr
 	} else {
@@ -2823,6 +2924,11 @@ func (w *WAL) leadFlushLocked() error {
 		w.recycleArena = nil
 	} else {
 		w.recycleArena = batchArena[:0]
+	}
+	if cap(batchPooled) > walPendingMaxCap {
+		w.recyclePooled = nil
+	} else {
+		w.recyclePooled = batchPooled[:0]
 	}
 	w.encScratch.resetOrShrink(walScratchMaxCap)
 
@@ -3367,8 +3473,8 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 	defer w.mu.Unlock()
 
 	var (
-		keepFromIdx  int
-		eligibleCnt  int
+		keepFromIdx int
+		eligibleCnt int
 	)
 	for {
 		for w.flushing {
@@ -4429,10 +4535,14 @@ func (w *WAL) Close() error {
 	w.closing = false
 	clear(w.pending)
 	clear(w.recyclePending)
+	releaseWALBufs(w.pendingPooled)
 	w.pending = nil
 	w.pendingArena = nil
+	w.pendingPooled = nil
 	w.recyclePending = nil
 	w.recycleArena = nil
+	w.recyclePooled = nil
+	w.encScratch.resetOrShrink(walScratchMaxCap)
 	w.encScratch = batchEncoderScratch{}
 	w.leaderCond.Broadcast()
 	if flushErr != nil {

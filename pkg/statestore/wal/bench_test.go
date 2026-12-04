@@ -371,3 +371,219 @@ func BenchmarkWALAppendStagedSmallNoFlush(b *testing.B) {
 	}
 	b.StopTimer()
 }
+
+type discardFile struct {
+	size int64
+}
+
+func (f *discardFile) Pread(p []byte, off int64) (int, error) { return 0, nil }
+func (f *discardFile) Pwrite(p []byte, off int64) (int, error) {
+	if end := off + int64(len(p)); end > f.size {
+		f.size = end
+	}
+	return len(p), nil
+}
+func (f *discardFile) Fdatasync() error          { return nil }
+func (f *discardFile) Truncate(size int64) error { f.size = size; return nil }
+func (f *discardFile) Size() (int64, error)      { return f.size, nil }
+func (f *discardFile) Close() error              { return nil }
+
+type discardFileStore struct{}
+
+func (discardFileStore) Open(string) (sys.File, error) { return &discardFile{}, nil }
+func (discardFileStore) Remove(string) error           { return nil }
+func (discardFileStore) Rename(string, string) error   { return nil }
+func (discardFileStore) List() ([]string, error)       { return nil, nil }
+func (discardFileStore) SyncDir() error                { return nil }
+
+func benchmarkWALAppendStagedSize(b *testing.B, payloadSize int, batchLen int, flushEvery int) {
+	fs := discardFileStore{}
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	segBytes := int64(64 << 20)
+	if payloadSize >= 1<<20 {
+		segBytes = int64(32 << 20)
+	}
+	w, err := wal.Open(fs,
+		wal.WithClock(clk),
+		wal.WithWALDelay(time.Hour),
+		wal.WithMaxBatchBytes(32<<20),
+		wal.WithSegmentBytes(segBytes),
+	)
+	if err != nil {
+		b.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	payload := makeBenchStepPayload(payloadSize)
+	reclaimAll := func(uint32) uint64 { return ^uint64(0) }
+
+	// Warm up shard map, pending/recycle slices, and buffer pools.
+	warmRecs := make([]wal.Record, batchLen)
+	for i := range warmRecs {
+		warmRecs[i] = wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: uint32(i & 15),
+			Term:    1,
+			Payload: payload,
+		}
+	}
+	for round := 0; round < 2; round++ {
+		for s := uint32(0); s < 16; s++ {
+			if batchLen == 1 {
+				if _, err := w.AppendStaged(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: s,
+					Term:    1,
+					Payload: payload,
+				}, false); err != nil {
+					b.Fatalf("warmup: %v", err)
+				}
+			} else {
+				for i := range warmRecs {
+					warmRecs[i].ShardID = (s + uint32(i)) & 15
+				}
+				if _, err := w.AppendBatchStaged(warmRecs, false); err != nil {
+					b.Fatalf("warmup batch: %v", err)
+				}
+			}
+			if flushEvery == 1 {
+				if err := w.Flush(); err != nil {
+					b.Fatalf("warmup flush: %v", err)
+				}
+				if _, err := w.Reclaim(reclaimAll, 0); err != nil {
+					b.Fatalf("warmup reclaim: %v", err)
+				}
+			}
+		}
+		if err := w.Flush(); err != nil {
+			b.Fatalf("warmup flush: %v", err)
+		}
+		if _, err := w.Reclaim(reclaimAll, 0); err != nil {
+			b.Fatalf("warmup reclaim: %v", err)
+		}
+	}
+
+	recs := make([]wal.Record, batchLen)
+	for i := range recs {
+		recs[i] = wal.Record{
+			Type:    wal.RecSaveStep,
+			Term:    1,
+			Payload: payload,
+		}
+	}
+
+	b.SetBytes(int64(payloadSize * batchLen))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 && i%flushEvery == 0 {
+			b.StopTimer()
+			if err := w.Flush(); err != nil {
+				b.Fatalf("Flush: %v", err)
+			}
+			if _, err := w.Reclaim(reclaimAll, 0); err != nil {
+				b.Fatalf("Reclaim: %v", err)
+			}
+			b.StartTimer()
+		}
+		if batchLen == 1 {
+			if _, err := w.AppendStaged(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: uint32(i & 15),
+				Term:    1,
+				Payload: payload,
+			}, false); err != nil {
+				b.Fatalf("AppendStaged: %v", err)
+			}
+		} else {
+			for j := range recs {
+				recs[j].ShardID = uint32((i + j) & 15)
+			}
+			if _, err := w.AppendBatchStaged(recs, false); err != nil {
+				b.Fatalf("AppendBatchStaged: %v", err)
+			}
+		}
+	}
+	b.StopTimer()
+}
+
+func BenchmarkWALAppendStagedSizes(b *testing.B) {
+	b.Run("512B", func(b *testing.B) { benchmarkWALAppendStagedSize(b, 512, 1, 1024) })
+	b.Run("64KiB", func(b *testing.B) { benchmarkWALAppendStagedSize(b, 64<<10, 1, 16) })
+	b.Run("8MiB", func(b *testing.B) { benchmarkWALAppendStagedSize(b, 8<<20, 1, 1) })
+}
+
+func BenchmarkWALAppendBatchStagedSizes(b *testing.B) {
+	b.Run("512B", func(b *testing.B) { benchmarkWALAppendStagedSize(b, 512, 2, 512) })
+	b.Run("64KiB", func(b *testing.B) { benchmarkWALAppendStagedSize(b, 64<<10, 2, 8) })
+	b.Run("8MiB", func(b *testing.B) { benchmarkWALAppendStagedSize(b, 8<<20, 2, 1) })
+}
+
+func BenchmarkWALAppendFlushSizes(b *testing.B) {
+	cases := []struct {
+		name         string
+		payloadSize  int
+		reclaimEvery int
+	}{
+		{"512B", 512, 256},
+		{"64KiB", 64 << 10, 64},
+		{"8MiB", 8 << 20, 4},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			fs := discardFileStore{}
+			clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+			segBytes := int64(64 << 20)
+			w, err := wal.Open(fs,
+				wal.WithClock(clk),
+				wal.WithLZ4(true),
+				wal.WithWALDelay(0),
+				wal.WithSegmentBytes(segBytes),
+			)
+			if err != nil {
+				b.Fatalf("wal.Open: %v", err)
+			}
+			defer func() { _ = w.Close() }()
+
+			payload := makeBenchStepPayload(tc.payloadSize)
+			reclaimAll := func(uint32) uint64 { return ^uint64(0) }
+
+			// Warm up shard map, active segment, and buffer pools.
+			for s := uint32(0); s < 16; s++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: s,
+					Term:    1,
+					Payload: payload,
+				}); err != nil {
+					b.Fatalf("warmup: %v", err)
+				}
+			}
+			if _, err := w.Reclaim(reclaimAll, 0); err != nil {
+				b.Fatalf("warmup reclaim: %v", err)
+			}
+
+			b.SetBytes(int64(tc.payloadSize))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if i > 0 && i%tc.reclaimEvery == 0 {
+					b.StopTimer()
+					if _, err := w.Reclaim(reclaimAll, 0); err != nil {
+						b.Fatalf("Reclaim: %v", err)
+					}
+					b.StartTimer()
+				}
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: uint32(i & 15),
+					Term:    1,
+					Payload: payload,
+				}); err != nil {
+					b.Fatalf("Append: %v", err)
+				}
+			}
+			b.StopTimer()
+		})
+	}
+}

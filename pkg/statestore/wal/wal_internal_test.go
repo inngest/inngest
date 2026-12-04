@@ -874,3 +874,381 @@ func TestWALStagingRollbackRewindsPendingArena(t *testing.T) {
 		t.Fatalf("pendingArena leaked after failed AppendBatchStaged: got %d, want %d", arenaLenAfterBadBatch, arenaLenAfterSeed)
 	}
 }
+
+func TestWALBufPoolClasses(t *testing.T) {
+	cases := []struct {
+		size      int
+		wantClass int
+		wantCap   int
+	}{
+		{-1, -1, 0},
+		{0, -1, 0},
+		{1, 0, 8 << 10},
+		{walInlineArenaThreshold + 1, 0, 8 << 10},
+		{8 << 10, 0, 8 << 10},
+		{(8 << 10) + 1, 1, 16 << 10},
+		{16 << 10, 1, 16 << 10},
+		{32 << 10, 2, 32 << 10},
+		{64 << 10, 3, 64 << 10},
+		{(64 << 10) + 1, 4, 128 << 10},
+		{128 << 10, 4, 128 << 10},
+		{256 << 10, 5, 256 << 10},
+		{512 << 10, 6, 512 << 10},
+		{1 << 20, 7, 1 << 20},
+		{2 << 20, 8, 2 << 20},
+		{4 << 20, 9, 4 << 20},
+		{8 << 20, 10, 8 << 20},
+		{(8 << 20) + 44, 11, 16 << 20},
+		{16 << 20, 11, 16 << 20},
+		{(16 << 20) + 1, -1, 0},
+	}
+	for _, tc := range cases {
+		got := walBufPoolClass(tc.size)
+		if got != tc.wantClass {
+			t.Fatalf("walBufPoolClass(%d) = %d, want %d", tc.size, got, tc.wantClass)
+		}
+		if tc.wantClass >= 0 {
+			bp := getWALBuf(tc.size)
+			if bp == nil {
+				t.Fatalf("getWALBuf(%d) = nil, want cap %d", tc.size, tc.wantCap)
+			}
+			if cap(*bp) != tc.wantCap || len(*bp) != tc.wantCap {
+				t.Fatalf("getWALBuf(%d) len=%d cap=%d, want %d", tc.size, len(*bp), cap(*bp), tc.wantCap)
+			}
+			putWALBuf(bp)
+		} else if bp := getWALBuf(tc.size); bp != nil {
+			t.Fatalf("getWALBuf(%d) = non-nil, want nil", tc.size)
+		}
+	}
+
+	// Verify > 16 MiB falls back to bytes.Clone with a nil pool handle.
+	huge := bytes.Repeat([]byte{0x5A}, walPoolMaxBytes+64)
+	cloned, handle := cloneLargePayload(huge)
+	if handle != nil {
+		t.Fatalf("cloneLargePayload(>16MiB) returned non-nil handle")
+	}
+	if len(cloned) != len(huge) || !bytes.Equal(cloned, huge) {
+		t.Fatalf("cloneLargePayload(>16MiB) content mismatch")
+	}
+	huge[0] ^= 0xFF
+	if cloned[0] != 0x5A {
+		t.Fatalf("cloneLargePayload(>16MiB) aliased caller buffer")
+	}
+}
+
+func TestWALPooledLargePayloadsConcurrentMutateNoAliasing(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(9201))
+	clk := sim.NewSimClock(time.Time{})
+
+	w, err := Open(fs,
+		WithClock(clk),
+		WithPerShardLSN(true),
+		WithWALDelay(0),
+		WithLZ4(true),
+		WithSegmentBytes(32<<20),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	makePattern := func(size int, seed byte) []byte {
+		b := make([]byte, size)
+		for i := range b {
+			b[i] = seed ^ byte(i*31+i>>8)
+		}
+		return b
+	}
+
+	const (
+		iters64K  = 16
+		iters8M   = 3
+		iters512B = 32
+	)
+	expected := map[uint32][][]byte{
+		1: make([][]byte, 0, iters64K),
+		2: make([][]byte, 0, iters8M),
+		3: make([][]byte, 0, iters512B),
+		4: make([][]byte, 0, iters64K*2),
+		5: make([][]byte, 0, iters8M*2),
+	}
+	for i := 0; i < iters64K; i++ {
+		expected[1] = append(expected[1], makePattern(64<<10, byte(0x10+i)))
+	}
+	for i := 0; i < iters8M; i++ {
+		expected[2] = append(expected[2], makePattern(8<<20, byte(0x40+i)))
+	}
+	for i := 0; i < iters512B; i++ {
+		expected[3] = append(expected[3], makePattern(512, byte(0x70+i)))
+	}
+	for i := 0; i < iters64K; i++ {
+		expected[4] = append(expected[4], makePattern(64<<10, byte(0x90+i)))
+		expected[4] = append(expected[4], makePattern(512, byte(0xB0+i)))
+	}
+	for i := 0; i < iters8M; i++ {
+		expected[5] = append(expected[5], makePattern(8<<20, byte(0xD0+i)))
+		expected[5] = append(expected[5], makePattern(512, byte(0xE0+i)))
+	}
+
+	errCh := make(chan error, 5)
+	var wg sync.WaitGroup
+	runSingle := func(shardID uint32, payloads [][]byte) {
+		defer wg.Done()
+		var prevHash uint64
+		for i, want := range payloads {
+			buf := bytes.Clone(want)
+			sa, err := w.AppendStaged(Record{
+				Type:    RecSaveStep,
+				ShardID: shardID,
+				Term:    1,
+				Payload: buf,
+			}, false)
+			if err != nil {
+				errCh <- fmt.Errorf("shard %d iter %d AppendStaged: %w", shardID, i, err)
+				return
+			}
+			// Mutate input immediately before WaitDurable to catch aliasing.
+			buf[0] ^= 0xFF
+			buf[len(buf)/2] ^= 0xFF
+			buf[len(buf)-1] ^= 0xFF
+
+			prevHash = NextPrefixHash(prevHash, 1, sa.LSN, RecSaveStep, want)
+			if sa.PrefixHash != prevHash {
+				errCh <- fmt.Errorf("shard %d iter %d PrefixHash=0x%x want 0x%x", shardID, i, sa.PrefixHash, prevHash)
+				return
+			}
+			if err := w.WaitDurable(sa); err != nil {
+				errCh <- fmt.Errorf("shard %d iter %d WaitDurable: %w", shardID, i, err)
+				return
+			}
+		}
+	}
+	runPairBatch := func(shardID uint32, payloads [][]byte) {
+		defer wg.Done()
+		var prevHash uint64
+		for i := 0; i < len(payloads); i += 2 {
+			b0 := bytes.Clone(payloads[i])
+			b1 := bytes.Clone(payloads[i+1])
+			sa, err := w.AppendBatchStaged([]Record{
+				{Type: RecSaveStep, ShardID: shardID, Term: 1, Payload: b0},
+				{Type: RecSaveStep, ShardID: shardID, Term: 1, Payload: b1},
+			}, false)
+			if err != nil {
+				errCh <- fmt.Errorf("shard %d batch %d AppendBatchStaged: %w", shardID, i/2, err)
+				return
+			}
+			b0[0] ^= 0xFF
+			b0[len(b0)-1] ^= 0xFF
+			b1[0] ^= 0xFF
+			b1[len(b1)-1] ^= 0xFF
+
+			prevHash = NextPrefixHash(prevHash, 1, sa.LSN-1, RecSaveStep, payloads[i])
+			prevHash = NextPrefixHash(prevHash, 1, sa.LSN, RecSaveStep, payloads[i+1])
+			if sa.PrefixHash != prevHash {
+				errCh <- fmt.Errorf("shard %d batch %d PrefixHash=0x%x want 0x%x", shardID, i/2, sa.PrefixHash, prevHash)
+				return
+			}
+			if err := w.WaitDurable(sa); err != nil {
+				errCh <- fmt.Errorf("shard %d batch %d WaitDurable: %w", shardID, i/2, err)
+				return
+			}
+		}
+	}
+
+	wg.Add(5)
+	go runSingle(1, expected[1])
+	go runSingle(2, expected[2])
+	go runSingle(3, expected[3])
+	go runPairBatch(4, expected[4])
+	go runPairBatch(5, expected[5])
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	w.mu.RLock()
+	pendingPooledLen := len(w.pendingPooled)
+	rawPool := w.encScratch.rawBufPool
+	framePool := w.encScratch.frameBufPool
+	pendingArenaCap := cap(w.pendingArena)
+	recycleArenaCap := cap(w.recycleArena)
+	w.mu.RUnlock()
+	if pendingPooledLen != 0 {
+		t.Fatalf("len(w.pendingPooled) = %d after durable flush, want 0", pendingPooledLen)
+	}
+	if rawPool != nil || framePool != nil {
+		t.Fatalf("encScratch retained pooled buffers after flush: raw=%v frame=%v", rawPool != nil, framePool != nil)
+	}
+	if pendingArenaCap > walScratchMaxCap || recycleArenaCap > walScratchMaxCap {
+		t.Fatalf("arena cap exceeded walScratchMaxCap: pending=%d recycle=%d", pendingArenaCap, recycleArenaCap)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w2, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithSegmentBytes(32<<20))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	for shardID, wantPayloads := range expected {
+		var got []Record
+		if err := w2.ReplayShard(shardID, 1, func(r Record) error {
+			got = append(got, r)
+			return nil
+		}); err != nil {
+			t.Fatalf("ReplayShard(%d): %v", shardID, err)
+		}
+		if len(got) != len(wantPayloads) {
+			t.Fatalf("shard %d replayed %d records, want %d", shardID, len(got), len(wantPayloads))
+		}
+		var prevHash uint64
+		for i, r := range got {
+			if !bytes.Equal(r.Payload, wantPayloads[i]) {
+				t.Fatalf("shard %d rec %d payload corrupted (len got=%d want=%d)", shardID, i, len(r.Payload), len(wantPayloads[i]))
+			}
+			wantHash := NextPrefixHash(prevHash, r.Term, r.LSN, r.Type, r.Payload)
+			if r.PrefixHash != wantHash {
+				t.Fatalf("shard %d rec %d PrefixHash=0x%x want 0x%x", shardID, i, r.PrefixHash, wantHash)
+			}
+			prevHash = wantHash
+		}
+	}
+}
+
+func TestWALPooledLargePayloadsErrorPathsReleaseCleanly(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(9202))
+	clk := sim.NewSimClock(time.Time{})
+
+	w, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithWALDelay(time.Hour))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	large64K := bytes.Repeat([]byte{0x33}, 64<<10)
+	// Seed one valid large staged record (term=2, lsn=1).
+	if _, err := w.AppendStaged(Record{
+		Type:    RecSaveStep,
+		ShardID: 1,
+		Term:    2,
+		LSN:     1,
+		Payload: large64K,
+	}, false); err != nil {
+		t.Fatalf("seed AppendStaged: %v", err)
+	}
+
+	assertPendingPooled := func(want int, label string) {
+		t.Helper()
+		w.mu.RLock()
+		got := len(w.pendingPooled)
+		w.mu.RUnlock()
+		if got != want {
+			t.Fatalf("%s: len(w.pendingPooled) = %d, want %d", label, got, want)
+		}
+	}
+	assertPendingPooled(1, "after seed")
+
+	// 1. Non-monotonic LSN (single & batch).
+	if _, err := w.AppendStaged(Record{
+		Type: RecSaveStep, ShardID: 1, Term: 2, LSN: 1, Payload: large64K,
+	}, false); !errors.Is(err, ErrNonMonotonicLSN) {
+		t.Fatalf("single non-monotonic err=%v, want ErrNonMonotonicLSN", err)
+	}
+	assertPendingPooled(1, "after single non-monotonic")
+
+	if _, err := w.AppendBatchStaged([]Record{
+		{Type: RecSaveStep, ShardID: 1, Term: 2, LSN: 2, Payload: large64K},
+		{Type: RecSaveStep, ShardID: 1, Term: 2, LSN: 2, Payload: large64K},
+	}, false); !errors.Is(err, ErrNonMonotonicLSN) {
+		t.Fatalf("batch non-monotonic err=%v, want ErrNonMonotonicLSN", err)
+	}
+	assertPendingPooled(1, "after batch non-monotonic")
+
+	// 2. Stale term (single & batch).
+	if _, err := w.AppendStaged(Record{
+		Type: RecSaveStep, ShardID: 1, Term: 1, LSN: 2, Payload: large64K,
+	}, false); !errors.Is(err, ErrStaleTerm) {
+		t.Fatalf("single stale term err=%v, want ErrStaleTerm", err)
+	}
+	assertPendingPooled(1, "after single stale term")
+
+	if _, err := w.AppendBatchStaged([]Record{
+		{Type: RecSaveStep, ShardID: 2, Term: 2, Payload: large64K},
+		{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: large64K},
+	}, false); !errors.Is(err, ErrStaleTerm) {
+		t.Fatalf("batch stale term err=%v, want ErrStaleTerm", err)
+	}
+	assertPendingPooled(1, "after batch stale term")
+
+	// 3. PrefixHash mismatch (single & batch).
+	if _, err := w.AppendStaged(Record{
+		Type: RecSaveStep, ShardID: 1, Term: 2, PrefixHash: 0xBAD, Payload: large64K,
+	}, false); !errors.Is(err, ErrPrefixHashMismatch) {
+		t.Fatalf("single bad hash err=%v, want ErrPrefixHashMismatch", err)
+	}
+	assertPendingPooled(1, "after single bad hash")
+
+	if _, err := w.AppendBatchStaged([]Record{
+		{Type: RecSaveStep, ShardID: 1, Term: 2, Payload: large64K},
+		{Type: RecSaveStep, ShardID: 1, Term: 2, PrefixHash: 0xBAD, Payload: large64K},
+	}, false); !errors.Is(err, ErrPrefixHashMismatch) {
+		t.Fatalf("batch bad hash err=%v, want ErrPrefixHashMismatch", err)
+	}
+	assertPendingPooled(1, "after batch bad hash")
+
+	// 4. Invalid record (Type == 0) in single and batch.
+	if _, err := w.AppendStaged(Record{
+		Type: 0, ShardID: 1, Term: 2, Payload: large64K,
+	}, false); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("single invalid err=%v, want ErrInvalidRecord", err)
+	}
+	assertPendingPooled(1, "after single invalid")
+
+	if _, err := w.AppendBatchStaged([]Record{
+		{Type: RecSaveStep, ShardID: 1, Term: 2, Payload: large64K},
+		{Type: 0, ShardID: 1, Term: 2, Payload: large64K},
+	}, false); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("batch invalid err=%v, want ErrInvalidRecord", err)
+	}
+	assertPendingPooled(1, "after batch invalid")
+
+	// 5. Halt with staged large record releases w.pendingPooled, and subsequent
+	// calls return ErrWALHalted without leaking.
+	w.mu.Lock()
+	_ = w.haltLocked(errors.New("injected disk error"))
+	w.mu.Unlock()
+	assertPendingPooled(0, "after haltLocked")
+
+	if _, err := w.AppendStaged(Record{
+		Type: RecSaveStep, ShardID: 1, Term: 2, Payload: large64K,
+	}, false); !errors.Is(err, ErrWALHalted) {
+		t.Fatalf("single halted err=%v, want ErrWALHalted", err)
+	}
+	if _, err := w.AppendBatchStaged([]Record{
+		{Type: RecSaveStep, ShardID: 1, Term: 2, Payload: large64K},
+		{Type: RecSaveStep, ShardID: 2, Term: 2, Payload: large64K},
+	}, false); !errors.Is(err, ErrWALHalted) {
+		t.Fatalf("batch halted err=%v, want ErrWALHalted", err)
+	}
+
+	// Close on halted WAL with pending records returns ErrWALHalted and does not
+	// double-put already-released pooled buffers.
+	if err := w.Close(); !errors.Is(err, ErrWALHalted) {
+		t.Fatalf("Close halted err=%v, want ErrWALHalted", err)
+	}
+
+	// 6. Closed WAL returns ErrWALClosed cleanly for both single and batch.
+	if _, err := w.AppendStaged(Record{
+		Type: RecSaveStep, ShardID: 1, Term: 2, Payload: large64K,
+	}, false); !errors.Is(err, ErrWALClosed) {
+		t.Fatalf("single closed err=%v, want ErrWALClosed", err)
+	}
+	if _, err := w.AppendBatchStaged([]Record{
+		{Type: RecSaveStep, ShardID: 1, Term: 2, Payload: large64K},
+		{Type: RecSaveStep, ShardID: 2, Term: 2, Payload: large64K},
+	}, false); !errors.Is(err, ErrWALClosed) {
+		t.Fatalf("batch closed err=%v, want ErrWALClosed", err)
+	}
+}

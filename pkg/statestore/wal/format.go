@@ -490,18 +490,66 @@ type batchHeader struct {
 }
 
 type batchEncoderScratch struct {
-	rawBuf   []byte
-	frameBuf []byte
-	lz4Comp  lz4.Compressor
+	rawBuf       []byte
+	rawBufPool   *[]byte
+	frameBuf     []byte
+	frameBufPool *[]byte
+	lz4Comp      lz4.Compressor
+}
+
+func (s *batchEncoderScratch) ensureRawBuf(needed int) []byte {
+	if cap(s.rawBuf) >= needed {
+		return s.rawBuf[:0]
+	}
+	if s.rawBufPool != nil {
+		putWALBuf(s.rawBufPool)
+		s.rawBufPool = nil
+	}
+	if needed > walScratchMaxCap {
+		if bp := getWALBuf(needed); bp != nil {
+			s.rawBufPool = bp
+			s.rawBuf = (*bp)[:0]
+			return s.rawBuf
+		}
+	}
+	s.rawBuf = make([]byte, 0, needed)
+	return s.rawBuf
+}
+
+func (s *batchEncoderScratch) ensureFrameBuf(needed int) []byte {
+	if cap(s.frameBuf) >= needed {
+		return s.frameBuf[:needed]
+	}
+	if s.frameBufPool != nil {
+		putWALBuf(s.frameBufPool)
+		s.frameBufPool = nil
+	}
+	if needed > walScratchMaxCap {
+		if bp := getWALBuf(needed); bp != nil {
+			s.frameBufPool = bp
+			s.frameBuf = *bp
+			return s.frameBuf[:needed]
+		}
+	}
+	s.frameBuf = make([]byte, needed)
+	return s.frameBuf
 }
 
 func (s *batchEncoderScratch) resetOrShrink(maxCap int) {
-	if cap(s.rawBuf) > maxCap {
+	if s.rawBufPool != nil {
+		putWALBuf(s.rawBufPool)
+		s.rawBufPool = nil
+		s.rawBuf = nil
+	} else if cap(s.rawBuf) > maxCap {
 		s.rawBuf = nil
 	} else {
 		s.rawBuf = s.rawBuf[:0]
 	}
-	if cap(s.frameBuf) > maxCap {
+	if s.frameBufPool != nil {
+		putWALBuf(s.frameBufPool)
+		s.frameBufPool = nil
+		s.frameBuf = nil
+	} else if cap(s.frameBuf) > maxCap {
 		s.frameBuf = nil
 	} else {
 		s.frameBuf = s.frameBuf[:0]
@@ -543,10 +591,7 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 		return nil, 0, false, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, totalRaw, maxDecodableBatchRawBytes)
 	}
 
-	if cap(sc.rawBuf) < totalRaw {
-		sc.rawBuf = make([]byte, 0, totalRaw)
-	}
-	raw := sc.rawBuf[:0]
+	raw := sc.ensureRawBuf(totalRaw)
 	for i := range recs {
 		raw = appendEncodedRecord(raw, &recs[i])
 	}
@@ -573,10 +618,7 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 		neededPayloadCap = bound
 	}
 	neededFrameCap := BatchHeaderSize + neededPayloadCap
-	if cap(sc.frameBuf) < neededFrameCap {
-		sc.frameBuf = make([]byte, neededFrameCap)
-	}
-	frameBuf := sc.frameBuf[:neededFrameCap]
+	frameBuf := sc.ensureFrameBuf(neededFrameCap)
 
 	var payloadLen int
 	var flags uint8
