@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -28,6 +30,7 @@ const (
 	defaultIdemTombstoneWorkers  = 4
 	defaultIdemTombstoneQueue    = 1024
 	defaultWALReclaimInterval    = 30 * time.Second
+	defaultShardReclaimTimeout   = 5 * time.Second
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
 )
@@ -112,6 +115,12 @@ type reclaimableStore interface {
 	ReclaimWAL() error
 }
 
+// contextReclaimableStore is implemented by shard stores whose WAL reclamation
+// honors a context deadline so a stalled flush cannot block other shards.
+type contextReclaimableStore interface {
+	ReclaimWALContext(ctx context.Context) error
+}
+
 // replayReclaimableStore is implemented by shard stores whose WAL reclamation
 // accepts a byte replay retention budget (*engine.Engine).
 type replayReclaimableStore interface {
@@ -119,16 +128,17 @@ type replayReclaimableStore interface {
 }
 
 type mountedShard struct {
-	shardID   uint32
-	kind      ShardKind
-	eng       *engine.Engine
-	idem      *IdemStore
-	kv        *KVShard
-	store     shardStore
-	snap      FileSnapshotStore
-	reclaimer *DeferredReclaimer
-	replica   *Replica
-	catchupFS sys.FileStore
+	shardID       uint32
+	kind          ShardKind
+	eng           *engine.Engine
+	idem          *IdemStore
+	kv            *KVShard
+	kvBulkReadSem chan struct{}
+	store         shardStore
+	snap          FileSnapshotStore
+	reclaimer     *DeferredReclaimer
+	replica       *Replica
+	catchupFS     sys.FileStore
 
 	catchupMu        sync.Mutex
 	catchingUp       bool
@@ -780,12 +790,40 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 	}
 	n.mu.RUnlock()
 
+	parentCtx := n.nodeCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	var firstErr error
 	for _, ms := range replicas {
 		switch s := ms.mountedStore().(type) {
 		case replayReclaimableStore:
 			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
 				firstErr = err
+			}
+		case contextReclaimableStore:
+			var (
+				reclaimCtx context.Context
+				cancel     context.CancelFunc
+			)
+			if n.clock != nil {
+				reclaimCtx, cancel = withClockTimeout(parentCtx, n.clock, defaultShardReclaimTimeout)
+			} else {
+				reclaimCtx, cancel = context.WithTimeout(parentCtx, defaultShardReclaimTimeout)
+			}
+			err := s.ReclaimWALContext(reclaimCtx)
+			cancel()
+			if err != nil && !errors.Is(err, engine.ErrEngineClosed) {
+				if errors.Is(err, context.DeadlineExceeded) {
+					slog.Warn("cluster: shard wal reclaim timed out",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"timeout", defaultShardReclaimTimeout,
+						"err", err)
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		case reclaimableStore:
 			if err := s.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
@@ -1299,6 +1337,19 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	}
 }
 
+func syncOSDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catchupFS sys.FileStore, err error) {
 	switch kind {
 	case ShardKindRun, ShardKindIdem, ShardKindKV:
@@ -1326,22 +1377,28 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open aux dir for shard %d: %w", shardID, err)
 		}
-		return coldFS, auxFS, catchupFS, nil
 	case ShardKindIdem:
-		snapFS, err := sys.NewOSFileStore(filepath.Join(base, "idem"))
+		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "idem"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open idem dir for shard %d: %w", shardID, err)
 		}
-		return snapFS, nil, catchupFS, nil
 	case ShardKindKV:
-		kvFS, err := sys.NewOSFileStore(filepath.Join(base, "kv"))
+		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "kv"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open kv dir for shard %d: %w", shardID, err)
 		}
-		return kvFS, nil, catchupFS, nil
 	default:
 		return nil, nil, nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, kind, shardID)
 	}
+	// Sync shard-<id> and DataDir so newly created shard directories survive a
+	// power loss once WAL metadata is durable.
+	if err := syncOSDir(base); err != nil {
+		return nil, nil, nil, fmt.Errorf("cluster: sync shard dir for shard %d: %w", shardID, err)
+	}
+	if err := syncOSDir(n.cfg.DataDir); err != nil {
+		return nil, nil, nil, fmt.Errorf("cluster: sync data dir for shard %d: %w", shardID, err)
+	}
+	return coldFS, auxFS, catchupFS, nil
 }
 
 func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
@@ -1515,13 +1572,14 @@ func (n *Node) resolveNodeAddr(tbl *Table, nodeID string) string {
 }
 
 // HandleRPC dispatches all inbound wire frames across the four protocol
-// namespaces: replication/catchup (1..31), client state operations (32..63),
-// coordinator control-plane operations (64..95), and live admin controls (96..127).
+// namespaces: replication/catchup (1..31), client state operations (32..63 and
+// 128..191), coordinator control-plane operations (64..95), and live admin
+// controls (96..127).
 func (n *Node) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	switch {
 	case msgID >= 1 && msgID <= 31:
 		return n.handleReplRPC(ctx, msgID, payload)
-	case msgID >= 32 && msgID <= 63:
+	case IsClientMessageID(msgID):
 		return n.handleClientRPC(ctx, msgID, payload)
 	case msgID >= 64 && msgID <= 95:
 		return n.handleCoordinatorRPC(ctx, msgID, payload)

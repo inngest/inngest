@@ -659,6 +659,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			sh, coord := openKVGateShard(t, clk, walFS, backend)
 
 			trackedKey := kvTestKey(t, kvstore.KindValue, "gate", "batch_no_marker")
+			otherKey := kvTestKey(t, kvstore.KindValue, "gate", "batch_no_marker_other")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
 			rec.observe(t, ctx, sh, coord, h, "")
 
@@ -685,33 +686,47 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
 
-			// LSN 2: Extend(K) (OpSetMeta), LSN 3: Delete(K) (OpDelete).
+			// LSN 2: Extend(K) (OpSetMeta), LSN 3: Put(otherKey) to split reopen
+			// apply batches so value coalescing does not collapse LSN 2 with LSN 4,
+			// LSN 4: Delete(K) (OpDelete).
 			require.NoError(t, sh.Table().Extend(ctx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds()))
 			rec.observe(t, ctx, sh, coord, h, "StageMeta")
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
-			require.NoError(t, sh.Table().Delete(ctx, kvstore.DeleteReq{Key: trackedKey}))
-			rec.observe(t, ctx, sh, coord, h, "StageDel")
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{
+				Key:   otherKey,
+				Value: bytes.Repeat([]byte("o"), 128),
+				TTL:   time.Hour,
+			})
+			require.NoError(t, err)
+			rec.observe(t, ctx, sh, coord, h, "StageOther")
 			rec.quorumCommit = 3
 			sh.SetCommittedLSN(3)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
-			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 3))
+			require.NoError(t, sh.Table().Delete(ctx, kvstore.DeleteReq{Key: trackedKey}))
+			rec.observe(t, ctx, sh, coord, h, "StageDel")
+			rec.quorumCommit = 4
+			sh.SetCommittedLSN(4)
+			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+
+			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 4))
 			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
 
-			// Apply LSN 2..3 batch and flush. With the mutation active, K is
+			// Apply LSN 2..4 batch and flush. With the mutation active, K is
 			// deleted from the engine while the marker remains stuck at LSN 1.
-			require.NoError(t, sh.ApplyPersisted(3))
+			require.NoError(t, sh.ApplyPersisted(4))
 			_, err = sh.eng.Flush()
 			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "")
 
-			markerInvErr = checkEngineMatchesWALPrefix(t, sh.eng, coord.WAL(), kvTestShard, trackedKey, 3)
+			markerInvErr = checkEngineMatchesWALPrefix(t, sh.eng, coord.WAL(), kvTestShard, trackedKey, 4)
 
 			// Crash and reopen on a clean backend: replaying LSN 2 (OpSetMeta)
-			// against an already-deleted key when the marker stayed at 1 fails.
+			// in its own apply batch against an already-deleted key when the
+			// marker stayed at 1 fails.
 			require.NoError(t, sh.Close())
 			require.NoError(t, coord.Close())
 			walFS.Crash(sim.PowerLossDropAll)
@@ -727,6 +742,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				Clock:            clk,
 				WALCoord:         coord2,
 				Backend:          NewMemKVSnapshotterWithFS(nil, metaFS),
+				ApplyBatchBytes:  64,
 				CommitTracking:   true,
 				DeferEngineApply: true,
 				StartFenced:      true,
@@ -734,7 +750,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			reopenErr = openErr
 			if sh2 != nil {
 				defer func() { _ = sh2.Close() }()
-				require.Equal(t, uint64(3), sh2.EngineAppliedLSN())
+				require.Equal(t, uint64(4), sh2.EngineAppliedLSN())
 			}
 
 			return rec.observations, markerInvErr, reopenErr
@@ -1592,6 +1608,7 @@ func isChaosTransientErr(err error) bool {
 		errors.Is(err, engine.ErrEngineClosed) ||
 		errors.Is(err, ErrReplicaClosed) ||
 		errors.Is(err, wal.ErrWALClosed) ||
+		errors.Is(err, wal.ErrWALHalted) ||
 		errors.Is(err, kvstore.ErrOverlayFull) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, context.Canceled) ||

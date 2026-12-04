@@ -2,8 +2,11 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"time"
@@ -21,10 +24,11 @@ import (
 const (
 	// DefaultKVCacheBytes is the default shared Pebble cache size per node (1 GiB).
 	DefaultKVCacheBytes int64 = 1 << 30
-	// DefaultKVMemTableBytes is the default per-shard Pebble memtable size (20 MiB).
-	DefaultKVMemTableBytes int = 20 << 20
-	// DefaultKVOverlayBytes is the default per-shard KV overlay memory budget (64 MiB).
-	DefaultKVOverlayBytes int64 = 64 << 20
+	// DefaultKVMemTableBytes is the Pebble memtable size of each mounted KV
+	// shard when NodeConfig.KVMemTableBytes is zero.
+	DefaultKVMemTableBytes int = kvpebble.DefaultMemTableBytes
+	// DefaultKVOverlayBytes is the default per-shard KV overlay memory budget (128 MiB).
+	DefaultKVOverlayBytes int64 = 128 << 20
 	// DefaultKVCommitPersistInterval is the default periodic interval for the
 	// node-wide KV commit-persistence loop.
 	DefaultKVCommitPersistInterval = 150 * time.Millisecond
@@ -37,6 +41,10 @@ const (
 	// DefaultKVSweepBatchLimit is the default maximum number of meta records
 	// scanned per KV shard during one sweep pass.
 	DefaultKVSweepBatchLimit = 256
+	// defaultKVMaxConcurrentBulkReadsPerShard caps concurrent bulk read handlers
+	// per mounted KV shard so one stalled shard cannot starve healthy shards on
+	// the same node.
+	defaultKVMaxConcurrentBulkReadsPerShard = 32
 )
 
 func (c NodeConfig) validateKVConfig() error {
@@ -159,8 +167,17 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		} else {
 			kvDir = fmt.Sprintf("shard-%d/kv", sr.ShardID)
 		}
-		if err := pfs.MkdirAll(pfs.PathDir(kvDir), 0o755); err != nil {
+		parentDir := pfs.PathDir(kvDir)
+		if err := pfs.MkdirAll(parentDir, 0o755); err != nil {
 			return fmt.Errorf("cluster: mkdir kv parent dir for shard %d: %w", sr.ShardID, err)
+		}
+		if err := syncVFSDir(pfs, parentDir); err != nil {
+			return fmt.Errorf("cluster: sync kv parent dir for shard %d: %w", sr.ShardID, err)
+		}
+		if n.cfg.DataDir != "" && pfs == vfs.Default {
+			if err := syncOSDir(n.cfg.DataDir); err != nil {
+				return fmt.Errorf("cluster: sync kv data dir for shard %d: %w", sr.ShardID, err)
+			}
 		}
 		sharedCache := n.getOrCreateKVCache()
 		var err error
@@ -197,6 +214,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	}
 
 	ms.kv = kvShard
+	ms.kvBulkReadSem = make(chan struct{}, defaultKVMaxConcurrentBulkReadsPerShard)
 	ms.store = kvShard
 	ms.snap = kvShard
 	repCfg.Store = kvShard
@@ -210,25 +228,11 @@ func (n *Node) signalKVCommitPersist() {
 	}
 }
 
-// PersistKVCommitsNow executes one synchronous node-wide KV commit-persistence
-// and apply-notification pass. It persists all shards' recorded committed LSNs
-// in a single WAL.PersistCommittedAll call (performing zero I/O when nothing
-// advanced) and wakes every mounted KV shard that still has pending apply work
-// or a recorded apply error.
-func (n *Node) PersistKVCommitsNow() error {
-	var persistErr error
-	if n.walCoord != nil {
-		if w := n.walCoord.WAL(); w != nil {
-			if err := w.PersistCommittedAll(); err != nil && !errors.Is(err, wal.ErrWALClosed) {
-				persistErr = err
-			}
-		}
-	}
-
+func (n *Node) mountedKVShards() []*KVShard {
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
-		return persistErr
+		return nil
 	}
 	kvShards := make([]*KVShard, 0, len(n.replicas))
 	for _, ms := range n.replicas {
@@ -237,6 +241,29 @@ func (n *Node) PersistKVCommitsNow() error {
 		}
 	}
 	n.mu.RUnlock()
+	return kvShards
+}
+
+// PersistKVCommitsNow executes one synchronous node-wide KV commit-persistence
+// and apply-notification pass. When no KV shards are mounted it returns nil
+// immediately without touching wal.ckpt. Otherwise it persists recorded
+// committed LSNs in a single WAL.PersistCommittedAll call (performing zero I/O
+// when WAL piggybacking already persisted everything) and wakes every mounted
+// KV shard that still has pending apply work or a recorded apply error.
+func (n *Node) PersistKVCommitsNow() error {
+	kvShards := n.mountedKVShards()
+	if len(kvShards) == 0 {
+		return nil
+	}
+
+	var persistErr error
+	if n.walCoord != nil {
+		if w := n.walCoord.WAL(); w != nil {
+			if err := w.PersistCommittedAll(); err != nil && !errors.Is(err, wal.ErrWALClosed) {
+				persistErr = err
+			}
+		}
+	}
 
 	for _, kv := range kvShards {
 		if kv.HasPendingApply() {
@@ -247,8 +274,9 @@ func (n *Node) PersistKVCommitsNow() error {
 }
 
 // kvCommitPersistLoop runs a single node-wide commit-persister goroutine that
-// batches wal.ckpt persistence across all mounted shards on a periodic tick or
-// rate-limited early wake from KV overlay pressure.
+// wakes KV apply workers periodically using WAL-piggybacked commit watermarks
+// and falls back to explicit wal.ckpt persistence when idle or under overlay
+// pressure.
 func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 	periodicCh := make(chan struct{}, 1)
 	earlyCh := make(chan struct{}, 1)
@@ -315,14 +343,61 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		timerMu.Unlock()
 	}()
 
+	ckptFallbackInterval := n.cfg.KVCommitPersistInterval * 6
+	if n.cfg.KVCommitPersistInterval >= DefaultKVCommitPersistInterval && ckptFallbackInterval < time.Second {
+		ckptFallbackInterval = time.Second
+	}
+
 	var (
 		hasPersisted    bool
 		lastPersistMono time.Duration
+		lastCkptMono    = n.clock.MonoNow()
 	)
-	runPass := func() {
-		_ = n.PersistKVCommitsNow()
-		lastPersistMono = n.clock.MonoNow()
+	runPersistPass := func() {
+		cancelEarly()
+		if err := n.PersistKVCommitsNow(); err != nil {
+			slog.Error("cluster: persist kv commits failed", "node_id", n.cfg.NodeID, "err", err)
+		}
+		now := n.clock.MonoNow()
+		lastPersistMono = now
+		lastCkptMono = now
 		hasPersisted = true
+	}
+
+	runPeriodicPass := func() {
+		kvShards := n.mountedKVShards()
+		if len(kvShards) == 0 {
+			return
+		}
+		now := n.clock.MonoNow()
+		if now-lastCkptMono >= ckptFallbackInterval {
+			var w *wal.WAL
+			if n.walCoord != nil {
+				w = n.walCoord.WAL()
+			}
+			needFallbackPersist := false
+			for _, kv := range kvShards {
+				if kv.HasPendingApply() {
+					needFallbackPersist = true
+					break
+				}
+				if w != nil && w.CommittedLSN(kv.ShardID()) > w.PersistedCommittedLSN(kv.ShardID()) {
+					needFallbackPersist = true
+					break
+				}
+			}
+			if needFallbackPersist {
+				runPersistPass()
+				return
+			}
+			lastCkptMono = now
+		}
+		// Zero-I/O apply drain using WAL-piggybacked persisted commit watermarks.
+		for _, kv := range kvShards {
+			if kv.HasPendingApply() {
+				kv.NotifyPersistedCommit()
+			}
+		}
 	}
 
 	for {
@@ -330,8 +405,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-periodicCh:
-			cancelEarly()
-			runPass()
+			runPeriodicPass()
 			schedulePeriodic()
 		case <-earlyCh:
 			cancelEarly()
@@ -342,7 +416,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 					continue
 				}
 			}
-			runPass()
+			runPersistPass()
 		case <-n.kvPersistWakeCh:
 			if hasPersisted {
 				elapsed := n.clock.MonoNow() - lastPersistMono
@@ -351,10 +425,19 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 					continue
 				}
 			}
-			cancelEarly()
-			runPass()
+			runPersistPass()
 		}
 	}
+}
+
+func kvSweepSeed(shardID uint32, bootID string, nowNano int64) uint64 {
+	h := fnv.New64a()
+	var buf [12]byte
+	binary.LittleEndian.PutUint32(buf[0:4], shardID)
+	binary.LittleEndian.PutUint64(buf[4:12], uint64(nowNano))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(bootID))
+	return h.Sum64()
 }
 
 // kvSweepLoop periodically sweeps expired KV keys on every mounted KV shard
@@ -389,18 +472,19 @@ func (n *Node) kvSweepLoop(ctx context.Context) {
 	}()
 
 	cursors := make(map[uint32][]byte)
+	initialized := make(map[uint32]bool)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tickCh:
-			n.sweepMountedKVShards(ctx, cursors)
+			n.sweepMountedKVShards(ctx, cursors, initialized)
 			scheduleNext()
 		}
 	}
 }
 
-func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]byte) {
+func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]byte, initialized map[uint32]bool) {
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
@@ -416,6 +500,12 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 	}
 	n.mu.RUnlock()
 
+	for id := range initialized {
+		if _, ok := mountedIDs[id]; !ok {
+			delete(cursors, id)
+			delete(initialized, id)
+		}
+	}
 	for id := range cursors {
 		if _, ok := mountedIDs[id]; !ok {
 			delete(cursors, id)
@@ -428,24 +518,30 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		}
 		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
 			delete(cursors, ms.shardID)
+			delete(initialized, ms.shardID)
 			continue
 		}
-		tbl := ms.kv.Table()
-		if tbl == nil {
-			continue
+		if !initialized[ms.shardID] {
+			seed := kvSweepSeed(ms.shardID, n.cfg.BootID, n.clock.Now().UnixNano())
+			cursors[ms.shardID] = kvstore.SweepStartCursor(seed)
+			initialized[ms.shardID] = true
 		}
-		next, _, err := tbl.Sweep(ctx, cursors[ms.shardID], n.cfg.KVSweepBatchLimit)
+		var next []byte
+		err := ms.kv.WithTable(func(tbl *kvstore.Table) error {
+			var sweepErr error
+			next, _, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], n.cfg.KVSweepBatchLimit)
+			return sweepErr
+		})
 		if err != nil {
 			if errors.Is(err, engine.ErrFenced) || errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrEngineClosed) {
 				delete(cursors, ms.shardID)
+				delete(initialized, ms.shardID)
 			}
 			continue
 		}
-		if next == nil {
-			delete(cursors, ms.shardID)
-		} else {
-			cursors[ms.shardID] = next
-		}
+		// Keep initialized[ms.shardID] set when wrapping next == nil so the
+		// following pass sweeps from the start of the keyspace.
+		cursors[ms.shardID] = next
 	}
 }
 
@@ -494,6 +590,18 @@ func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite 
 	return ms, tbl, nil
 }
 
+func acquireKVBulkReadSem(ctx context.Context, ms *mountedShard) (func(), error) {
+	if ms.kvBulkReadSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case ms.kvBulkReadSem <- struct{}{}:
+		return func() { <-ms.kvBulkReadSem }, nil
+	case <-ctx.Done():
+		return nil, contextCauseOrErr(ctx)
+	}
+}
+
 func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	switch msgID {
 	case MsgKVGet:
@@ -507,12 +615,21 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(engine.ErrEngineClosed)})
+		release, err := acquireKVBulkReadSem(ctx, ms)
+		if err != nil {
+			b, encErr := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		meta, val, err := kvTbl.Get(ctx, req.Key, nil)
+		defer release()
+		var (
+			meta kvstore.Meta
+			val  []byte
+		)
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			var getErr error
+			meta, val, getErr = kvTbl.Get(ctx, req.Key, nil)
+			return getErr
+		})
 		if err = recheckRead(ms, err); err != nil {
 			meta = kvstore.Meta{}
 			val = nil
@@ -535,17 +652,17 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVSetResp(KVSetResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVSetResp(KVSetResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		meta, err := kvTbl.Set(ctx, kvstore.SetReq{
-			Key:         req.Key,
-			Value:       req.Value,
-			Expected:    req.Expected,
-			TTL:         req.TTL,
-			ExpiresAtMS: req.ExpiresAtMS,
+		var meta kvstore.Meta
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			var setErr error
+			meta, setErr = kvTbl.Set(ctx, kvstore.SetReq{
+				Key:         req.Key,
+				Value:       req.Value,
+				Expected:    req.Expected,
+				TTL:         req.TTL,
+				ExpiresAtMS: req.ExpiresAtMS,
+			})
+			return setErr
 		})
 		b, encErr := EncodeKVSetResp(KVSetResp{
 			Err:  EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
@@ -564,15 +681,12 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVDeleteResp(KVDeleteResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVDeleteResp(KVDeleteResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		err = kvTbl.Delete(ctx, kvstore.DeleteReq{
-			Key:                 req.Key,
-			Expected:            req.Expected,
-			ExpectedExpiresAtMS: req.ExpectedExpiresAtMS,
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			return kvTbl.Delete(ctx, kvstore.DeleteReq{
+				Key:                 req.Key,
+				Expected:            req.Expected,
+				ExpectedExpiresAtMS: req.ExpectedExpiresAtMS,
+			})
 		})
 		b, encErr := EncodeKVDeleteResp(KVDeleteResp{
 			Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
@@ -590,12 +704,9 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVExtendResp(KVExtendResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVExtendResp(KVExtendResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		err = kvTbl.Extend(ctx, req.Key, req.ExpiresAtMS)
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			return kvTbl.Extend(ctx, req.Key, req.ExpiresAtMS)
+		})
 		b, encErr := EncodeKVExtendResp(KVExtendResp{
 			Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
 		})
@@ -612,19 +723,19 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVListPushResp(KVListPushResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVListPushResp(KVListPushResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		pushed, err := kvTbl.Push(ctx, kvstore.PushReq{
-			Key:         req.Key,
-			Item:        req.Item,
-			Overwrite:   req.Overwrite,
-			MaxItems:    req.MaxItems,
-			MaxBytes:    req.MaxBytes,
-			TTL:         req.TTL,
-			ExpiresAtMS: req.ExpiresAtMS,
+		var pushed bool
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			var pushErr error
+			pushed, pushErr = kvTbl.Push(ctx, kvstore.PushReq{
+				Key:         req.Key,
+				Item:        req.Item,
+				Overwrite:   req.Overwrite,
+				MaxItems:    req.MaxItems,
+				MaxBytes:    req.MaxBytes,
+				TTL:         req.TTL,
+				ExpiresAtMS: req.ExpiresAtMS,
+			})
+			return pushErr
 		})
 		b, encErr := EncodeKVListPushResp(KVListPushResp{
 			Err:    EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
@@ -643,12 +754,18 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVListPeekResp(KVListPeekResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVListPeekResp(KVListPeekResp{Err: EncodeWireError(engine.ErrEngineClosed)})
+		release, err := acquireKVBulkReadSem(ctx, ms)
+		if err != nil {
+			b, encErr := EncodeKVListPeekResp(KVListPeekResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		items, err := kvTbl.Peek(ctx, req.Key, req.Limit, req.MaxSeq)
+		defer release()
+		var items []kvstore.Item
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			var peekErr error
+			items, peekErr = kvTbl.PeekBounded(ctx, req.Key, req.Limit, req.MaxSeq, MaxKVListPeekResponseBytes)
+			return peekErr
+		})
 		if err = recheckRead(ms, err); err != nil {
 			items = nil
 		}
@@ -669,16 +786,13 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		err = kvTbl.Remove(ctx, kvstore.RemoveReq{
-			Key:         req.Key,
-			IDs:         req.IDs,
-			TTL:         req.TTL,
-			ExpiresAtMS: req.ExpiresAtMS,
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			return kvTbl.Remove(ctx, kvstore.RemoveReq{
+				Key:         req.Key,
+				IDs:         req.IDs,
+				TTL:         req.TTL,
+				ExpiresAtMS: req.ExpiresAtMS,
+			})
 		})
 		b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{
 			Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
@@ -696,12 +810,9 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVListClearResp(KVListClearResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVListClearResp(KVListClearResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		err = kvTbl.Clear(ctx, req.Key)
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			return kvTbl.Clear(ctx, req.Key)
+		})
 		b, encErr := EncodeKVListClearResp(KVListClearResp{
 			Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err)),
 		})
@@ -718,12 +829,12 @@ func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeKVListStatResp(KVListStatResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		kvTbl := ms.kv.Table()
-		if kvTbl == nil {
-			b, encErr := EncodeKVListStatResp(KVListStatResp{Err: EncodeWireError(engine.ErrEngineClosed)})
-			return msgID, b, encErr
-		}
-		stat, err := kvTbl.Stat(ctx, req.Key)
+		var stat kvstore.ListStat
+		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+			var statErr error
+			stat, statErr = kvTbl.Stat(ctx, req.Key)
+			return statErr
+		})
 		if err = recheckRead(ms, err); err != nil {
 			stat = kvstore.ListStat{}
 		}

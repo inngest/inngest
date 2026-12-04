@@ -12,17 +12,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
 type kvClusterOpts struct {
 	numNodes                int
 	numRunShards            int
+	numIdemShards           int
 	numKVShards             int
 	rf                      int
 	useMemEngine            bool
@@ -35,22 +39,33 @@ type kvClusterOpts struct {
 	kvCommitPersistInterval time.Duration
 	kvSweepInterval         time.Duration
 	kvOverlayBytes          int64
+	walSegmentBytes         int64
+	walKeepReplayBytes      int64
 	clock                   sys.Clock
 	useMemTransport         bool
 }
 
 type kvTestCluster struct {
 	t          *testing.T
+	opts       kvClusterOpts
 	clk        sys.Clock
 	simClk     *sim.SimClock
 	coord      *MemCoordinator
 	nodes      map[string]*Node
 	nodeOrder  []string
 	addrs      map[string]string
+	azs        map[string]string
+	shardKinds map[string]ShardKindSet
+	dataDirs   map[string]string
+	walFSs     map[string]*sim.SimFS
+	bootSeq    map[string]int
 	transports map[string]*tcp.Transport
+	handlerMu  *sync.RWMutex
+	handlers   map[string]Handler
 	clientTr   *tcp.Transport
 	mt         *MemTransport
 	client     *Client
+	ctx        context.Context
 	cancel     context.CancelFunc
 
 	closedMu    sync.Mutex
@@ -169,11 +184,12 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	initCmd := Command{
-		Type:         CmdInit,
-		Nodes:        initNodes,
-		RF:           opts.rf,
-		NumRunShards: opts.numRunShards,
-		NumKVShards:  opts.numKVShards,
+		Type:          CmdInit,
+		Nodes:         initNodes,
+		RF:            opts.rf,
+		NumRunShards:  opts.numRunShards,
+		NumIdemShards: opts.numIdemShards,
+		NumKVShards:   opts.numKVShards,
 	}
 	if opts.leaseTTL > 0 {
 		initCmd.LeaseTTLMS = opts.leaseTTL.Milliseconds()
@@ -187,11 +203,20 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 		t.Fatalf("CmdInit: %v", err)
 	}
 
+	azMap := make(map[string]string, len(nodeIDs))
+	kindMap := make(map[string]ShardKindSet, len(nodeIDs))
+	dataDirs := make(map[string]string, len(nodeIDs))
+	walFSs := make(map[string]*sim.SimFS, len(nodeIDs))
+	bootSeq := make(map[string]int, len(nodeIDs))
+
 	for i, id := range nodeIDs {
 		var kinds ShardKindSet
 		if i < len(opts.nodeShardKinds) {
 			kinds = opts.nodeShardKinds[i]
 		}
+		azMap[id] = azs[i]
+		kindMap[id] = kinds
+		bootSeq[id] = 1
 		var nodeTr RPCTransport
 		if opts.useMemTransport {
 			nodeTr = mt.Client(addrs[id])
@@ -208,6 +233,8 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 			Clock:                      clk,
 			Coordinator:                coord,
 			Transport:                  nodeTr,
+			WALSegmentBytes:            opts.walSegmentBytes,
+			WALKeepReplayBytes:         opts.walKeepReplayBytes,
 			ReportInterval:             opts.reportInterval,
 			KeyTTL:                     24 * time.Hour,
 			ClaimTTL:                   24 * time.Hour,
@@ -228,10 +255,14 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 		}
 		if opts.useMemTransport {
 			seedBase := uint64((i + 1) * 1000)
-			ncfg.WALFS = sim.NewSimFS(sim.NewRand(seedBase))
+			wfs := sim.NewSimFS(sim.NewRand(seedBase))
+			walFSs[id] = wfs
+			ncfg.WALFS = wfs
 			ncfg.ShardFSFactory = makeKVSimShardFSFactory(seedBase + 100)
 		} else {
-			ncfg.DataDir = t.TempDir()
+			dir := t.TempDir()
+			dataDirs[id] = dir
+			ncfg.DataDir = dir
 		}
 
 		node, err := NewNode(ncfg)
@@ -338,21 +369,102 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 
 	tc := &kvTestCluster{
 		t:           t,
+		opts:        opts,
 		clk:         clk,
 		simClk:      simClk,
 		coord:       coord,
 		nodes:       nodes,
 		nodeOrder:   nodeIDs,
 		addrs:       addrs,
+		azs:         azMap,
+		shardKinds:  kindMap,
+		dataDirs:    dataDirs,
+		walFSs:      walFSs,
+		bootSeq:     bootSeq,
 		transports:  transports,
+		handlerMu:   &handlerMu,
+		handlers:    handlers,
 		clientTr:    clientTr,
 		mt:          mt,
 		client:      client,
+		ctx:         ctx,
 		cancel:      cancel,
 		closedNodes: make(map[string]bool),
 	}
 	t.Cleanup(tc.close)
 	return tc
+}
+
+func (tc *kvTestCluster) shutdownNodeForRestart(id string) {
+	tc.t.Helper()
+	if tc.handlerMu != nil {
+		tc.handlerMu.Lock()
+		delete(tc.handlers, id)
+		tc.handlerMu.Unlock()
+	}
+	if tc.mt != nil {
+		tc.mt.Isolate(tc.addrs[id])
+	}
+	tc.closedMu.Lock()
+	n := tc.nodes[id]
+	tc.nodes[id] = nil
+	tc.closedMu.Unlock()
+	if n != nil {
+		require.NoError(tc.t, n.Close(), "close node %s for restart", id)
+	}
+}
+
+func (tc *kvTestCluster) startRestartedNode(id string) *Node {
+	tc.t.Helper()
+	require.False(tc.t, tc.opts.useMemTransport, "startRestartedNode requires OS DataDir TCP cluster")
+
+	tc.bootSeq[id]++
+	bootID := fmt.Sprintf("%s-boot-%d", id, tc.bootSeq[id])
+	ncfg := NodeConfig{
+		NodeID:                     id,
+		Addr:                       tc.addrs[id],
+		AZ:                         tc.azs[id],
+		BootID:                     bootID,
+		ShardKinds:                 tc.shardKinds[id],
+		DataDir:                    tc.dataDirs[id],
+		Clock:                      tc.clk,
+		Coordinator:                tc.coord,
+		Transport:                  tc.transports[id],
+		WALSegmentBytes:            tc.opts.walSegmentBytes,
+		WALKeepReplayBytes:         tc.opts.walKeepReplayBytes,
+		ReportInterval:             tc.opts.reportInterval,
+		KeyTTL:                     24 * time.Hour,
+		ClaimTTL:                   24 * time.Hour,
+		KVUseMemEngine:             tc.opts.useMemEngine,
+		KVCacheBytes:               64 << 20,
+		KVMemTableBytes:            4 << 20,
+		KVMinBlockCacheBytes:       8 << 20,
+		KVOverlayBytes:             tc.opts.kvOverlayBytes,
+		KVCommitPersistInterval:    tc.opts.kvCommitPersistInterval,
+		KVCommitPersistMinInterval: 5 * time.Millisecond,
+		KVSweepInterval:            tc.opts.kvSweepInterval,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(4 << 20),
+			engine.WithMaxOverflowBytes(8 << 20),
+			engine.WithMaxRuns(128),
+			engine.WithAuxMaxEntries(256),
+		},
+	}
+
+	node, err := NewNode(ncfg)
+	require.NoError(tc.t, err, "restart NewNode %s", id)
+
+	tc.closedMu.Lock()
+	tc.nodes[id] = node
+	tc.closedNodes[id] = false
+	tc.closedMu.Unlock()
+
+	tc.handlerMu.Lock()
+	tc.handlers[id] = node.HandleRPC
+	tc.handlerMu.Unlock()
+
+	require.NoError(tc.t, node.Start(tc.ctx), "restart Start %s", id)
+	return node
 }
 
 func (tc *kvTestCluster) stopNode(id string) {
@@ -1674,4 +1786,895 @@ func TestKVClusterSweepAndDedicatedNodePool(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, fmt.Appendf(nil, "pool-val-%d", targetKVShard), val)
 	})
+}
+
+func testRunULID(tsMS uint64, seq byte) ulid.ULID {
+	var id ulid.ULID
+	_ = id.SetTime(tsMS)
+	for i := 6; i < 16; i++ {
+		id[i] = seq + byte(i)
+	}
+	return id
+}
+
+// TestKVClusterRollingRestartUsesDeltaCatchup verifies that cleanly restarting
+// a KV follower under live write load rejoins InSync via delta catchup without
+// wiping its Pebble engine or setting NeedsCatchup, preserving all data.
+func TestKVClusterRollingRestartUsesDeltaCatchup(t *testing.T) {
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:                3,
+		numRunShards:            1,
+		numKVShards:             1,
+		rf:                      2,
+		useMemEngine:            false, // real Pebble + real TCP
+		kvCommitPersistInterval: 20 * time.Millisecond,
+	})
+	ctx := context.Background()
+	c := tc.client
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 1)
+
+	sid := tbl.KVShardIDs[0]
+	sr0, ok := tbl.Shard(sid)
+	require.True(t, ok)
+	primaryID := sr0.Primary
+	var followerID string
+	for _, r := range sr0.InSync {
+		if r != primaryID {
+			followerID = r
+			break
+		}
+	}
+	require.NotEmpty(t, followerID)
+
+	const numKeys = 20
+	keys := findKVKeysForShard(t, tbl, sid, kvstore.KindValue, "roll_v", numKeys)
+	listKey := findKVKeysForShard(t, tbl, sid, kvstore.KindList, "roll_l", 1)[0]
+
+	for i, k := range keys {
+		_, err := c.KVSet(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: fmt.Appendf(nil, "seed-rolling-%d", i),
+		})
+		require.NoError(t, err)
+	}
+	for i := range 3 {
+		pushed, err := c.KVListPush(ctx, kvstore.PushReq{
+			Key:  listKey,
+			Item: kvstore.Item{ID: fmt.Sprintf("roll-item-%d", i), Value: fmt.Appendf(nil, "val-%d", i)},
+		})
+		require.NoError(t, err)
+		require.True(t, pushed)
+	}
+
+	// Ensure initial writes are durable in Pebble on both replicas before restarting.
+	kvClusterWaitUntil(t, 5*time.Second, "seeded writes drained to Pebble", func() bool {
+		pKV := tc.nodes[primaryID].KVShard(sid)
+		fKV := tc.nodes[followerID].KVShard(sid)
+		if pKV == nil || fKV == nil || pKV.CommittedLSN() == 0 {
+			return false
+		}
+		want := pKV.CommittedLSN()
+		return pKV.EngineAppliedLSN() == want && !pKV.HasPendingApply() &&
+			fKV.CommittedLSN() == want && fKV.EngineAppliedLSN() == want && !fKV.HasPendingApply()
+	})
+	lsnBeforeRestart := tc.nodes[followerID].KVShard(sid).EngineAppliedLSN()
+	require.Positive(t, lsnBeforeRestart)
+
+	// Run background writes under load across the rolling restart.
+	stopWriters := make(chan struct{})
+	var (
+		writersWG  sync.WaitGroup
+		writeCount atomic.Int64
+		errMu      sync.Mutex
+		writeErrs  []error
+	)
+	writersWG.Add(1)
+	go func() {
+		defer writersWG.Done()
+		iter := 0
+		for {
+			select {
+			case <-stopWriters:
+				return
+			default:
+			}
+			iter++
+			k := keys[iter%numKeys]
+			val := fmt.Appendf(nil, "load-write-%d", iter)
+			if _, err := c.KVSet(ctx, kvstore.SetReq{
+				Key:   k,
+				Value: val,
+			}); err != nil && !errors.Is(err, kvstore.ErrOverlayFull) {
+				errMu.Lock()
+				writeErrs = append(writeErrs, err)
+				errMu.Unlock()
+				return
+			}
+			writeCount.Add(1)
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	kvClusterWaitUntil(t, 5*time.Second, "writer active before restart", func() bool {
+		return writeCount.Load() >= 10
+	})
+
+	// Cleanly stop follower, shrink it out of InSync so primary continues writing
+	// while follower is offline, then restart follower from its persisted DataDir.
+	tc.shutdownNodeForRestart(followerID)
+	curRow, ok := tc.coord.Table().Shard(sid)
+	require.True(t, ok)
+	require.NoError(t, tc.nodes[primaryID].SendPrimaryShrink(ctx, primaryID, sid, followerID, curRow.Term, curRow.Epoch))
+
+	writesAtDown := writeCount.Load()
+	kvClusterWaitUntil(t, 5*time.Second, "primary commits writes while follower is down", func() bool {
+		return writeCount.Load() >= writesAtDown+15
+	})
+
+	bulkBefore := tc.transports[followerID].Stats().BulkRequests
+	restartedNode := tc.startRestartedNode(followerID)
+	require.NotNil(t, restartedNode)
+
+	// Follower must catch up via delta catchup and rejoin InSync.
+	kvClusterWaitUntil(t, 10*time.Second, "restarted KV follower rejoins InSync", func() bool {
+		sr, exists := tc.coord.Table().Shard(sid)
+		return exists && slices.Contains(sr.InSync, followerID) && len(sr.InSync) == 2
+	})
+
+	close(stopWriters)
+	writersWG.Wait()
+	errMu.Lock()
+	errsCopy := slices.Clone(writeErrs)
+	errMu.Unlock()
+	require.Empty(t, errsCopy, "unexpected writer errors during rolling restart: %v", errsCopy)
+
+	kvClusterWaitUntil(t, 5*time.Second, "primary and restarted follower converge", func() bool {
+		pKV := tc.nodes[primaryID].KVShard(sid)
+		fKV := tc.nodes[followerID].KVShard(sid)
+		if pKV == nil || fKV == nil {
+			return false
+		}
+		want := pKV.CommittedLSN()
+		return pKV.EngineAppliedLSN() == want && !pKV.HasPendingApply() &&
+			fKV.CommittedLSN() == want && fKV.EngineAppliedLSN() == want && !fKV.HasPendingApply()
+	})
+
+	restartedKV := tc.nodes[followerID].KVShard(sid)
+	restartedRep := tc.nodes[followerID].Replica(sid)
+	require.NotNil(t, restartedKV)
+	require.NotNil(t, restartedRep)
+	require.Zero(t, restartedKV.resetGen.Load(), "delta catchup must not wipe or reset the Pebble engine")
+	require.False(t, restartedRep.NeedsCatchup(), "NeedsCatchup must remain false during delta catchup")
+	// MsgCatchupStartReq uses the bulk lane once; delta catchup sends zero
+	// snapshot chunk fetches afterwards.
+	require.Equal(t, bulkBefore+1, tc.transports[followerID].Stats().BulkRequests,
+		"delta catchup should only issue MsgCatchupStartReq on bulk lane (no snapshot chunks)")
+
+	primaryDump := snapshotKVEngineState(t, tc.nodes[primaryID].KVShard(sid))
+	followerDump := snapshotKVEngineState(t, restartedKV)
+	require.Len(t, primaryDump.Values, numKeys)
+	require.Len(t, primaryDump.Lists, 1)
+	require.True(t, reflect.DeepEqual(primaryDump, followerDump), "restarted follower state diverged from primary")
+}
+
+// TestRunAndIdemDeltaCatchupWithTrailingCommit verifies that a restarted Run
+// shard and Idem shard whose persisted committed watermark trails DurableLSN
+// (stComm < stDur) complete delta catchup cleanly with full data integrity.
+func TestRunAndIdemDeltaCatchupWithTrailingCommit(t *testing.T) {
+	t.Run("RunShard", func(t *testing.T) {
+		tc := newKVTestCluster(t, kvClusterOpts{
+			numNodes:      2,
+			numRunShards:  1,
+			numIdemShards: 0,
+			numKVShards:   0,
+			rf:            2,
+			useMemEngine:  false,
+		})
+		ctx := context.Background()
+		c := tc.client
+		tbl := tc.coord.Table()
+		require.Len(t, tbl.RunShardIDs, 1)
+		runSID := tbl.RunShardIDs[0]
+
+		primaryID := "n1"
+		followerID := "n2"
+		sr, ok := tc.coord.Table().Shard(runSID)
+		require.True(t, ok)
+		if sr.Primary != primaryID {
+			require.NoError(t, tc.nodes[sr.Primary].executeTransferPrimary(ctx, runSID, primaryID))
+		}
+		kvClusterWaitUntil(t, 5*time.Second, "n1 primary for run shard", func() bool {
+			cur, exists := tc.coord.Table().Shard(runSID)
+			rep := tc.nodes[primaryID].Replica(runSID)
+			return exists && cur.Primary == primaryID && slices.Contains(cur.InSync, followerID) && rep != nil && rep.IsOpen()
+		})
+
+		type runRecord struct {
+			id   ulid.ULID
+			body []byte
+		}
+		nowMS := uint64(time.Now().UnixMilli())
+		var records []runRecord
+		createRun := func(idx int) {
+			id := testRunULID(nowMS, byte(idx+1))
+			body := fmt.Appendf(nil, "run-meta-%d", idx)
+			_, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+				ID:     id,
+				Meta:   statestore.RecordMeta{ID: id, Body: body},
+				Events: [][]byte{fmt.Appendf(nil, `{"idx":%d}`, idx)},
+			})
+			require.NoError(t, err)
+			records = append(records, runRecord{id: id, body: body})
+		}
+
+		for i := range 6 {
+			createRun(i)
+		}
+
+		kvClusterWaitUntil(t, 5*time.Second, "follower durable on run shard", func() bool {
+			return tc.nodes[followerID].Engine(runSID).DurableLSN() >= tc.nodes[primaryID].Engine(runSID).CommittedLSN()
+		})
+		fWAL := tc.nodes[followerID].WALCoordinator().WAL()
+		runDurBefore := tc.nodes[followerID].Engine(runSID).DurableLSN()
+		runCommBefore := fWAL.PersistedCommittedLSN(runSID)
+		require.Less(t, runCommBefore, runDurBefore, "expected trailing persisted commit on Run shard before restart")
+
+		tc.shutdownNodeForRestart(followerID)
+		curRow, ok := tc.coord.Table().Shard(runSID)
+		require.True(t, ok)
+		require.NoError(t, tc.nodes[primaryID].SendPrimaryShrink(ctx, primaryID, runSID, followerID, curRow.Term, curRow.Epoch))
+
+		for i := 6; i < 10; i++ {
+			createRun(i)
+		}
+
+		bulkBefore := tc.transports[followerID].Stats().BulkRequests
+		tc.startRestartedNode(followerID)
+
+		kvClusterWaitUntil(t, 10*time.Second, "restarted follower rejoins InSync on run shard", func() bool {
+			cur, exists := tc.coord.Table().Shard(runSID)
+			return exists && slices.Contains(cur.InSync, followerID) && len(cur.InSync) == 2
+		})
+
+		require.False(t, tc.nodes[followerID].Replica(runSID).NeedsCatchup(), "run shard must rejoin via delta catchup")
+		require.Equal(t, bulkBefore+1, tc.transports[followerID].Stats().BulkRequests,
+			"run delta catchup should only issue MsgCatchupStartReq on bulk lane (no snapshot chunks)")
+
+		require.NoError(t, tc.nodes[primaryID].executeTransferPrimary(ctx, runSID, followerID))
+		for _, rec := range records {
+			exists, err := c.RecordExists(ctx, rec.id)
+			require.NoError(t, err)
+			require.True(t, exists, "run %s missing after delta catchup", rec.id)
+
+			sec, err := c.LoadSections(ctx, rec.id, statestore.SectionMeta|statestore.SectionEvents)
+			require.NoError(t, err)
+			require.Equal(t, rec.body, sec.Meta.Body)
+			require.Len(t, sec.Events, 1)
+		}
+	})
+
+	t.Run("IdemShard", func(t *testing.T) {
+		tc := newKVTestCluster(t, kvClusterOpts{
+			numNodes:      2,
+			numRunShards:  1,
+			numIdemShards: 1,
+			numKVShards:   0,
+			rf:            2,
+			useMemEngine:  false,
+		})
+		ctx := context.Background()
+		c := tc.client
+		tbl := tc.coord.Table()
+		require.Len(t, tbl.IdemShardIDs, 1)
+		idemSID := tbl.IdemShardIDs[0]
+
+		primaryID := "n1"
+		followerID := "n2"
+		sr, ok := tc.coord.Table().Shard(idemSID)
+		require.True(t, ok)
+		if sr.Primary != primaryID {
+			require.NoError(t, tc.nodes[sr.Primary].executeTransferPrimary(ctx, idemSID, primaryID))
+		}
+		kvClusterWaitUntil(t, 5*time.Second, "n1 primary for idem shard", func() bool {
+			cur, exists := tc.coord.Table().Shard(idemSID)
+			rep := tc.nodes[primaryID].Replica(idemSID)
+			return exists && cur.Primary == primaryID && slices.Contains(cur.InSync, followerID) && rep != nil && rep.IsOpen()
+		})
+
+		type idemRecord struct {
+			id      ulid.ULID
+			idemKey string
+		}
+		nowMS := uint64(time.Now().UnixMilli())
+		var records []idemRecord
+		claimKey := func(idx int) {
+			id := testRunULID(nowMS, byte(idx+1))
+			idemKey := fmt.Sprintf("delta-idem-key-%d", idx)
+			curTbl := tc.coord.Table()
+			row, exists := curTbl.Shard(idemSID)
+			require.True(t, exists)
+			reqBytes := EncodeIdemClaimReq(IdemClaimReq{
+				Header: ClientHeader{
+					ShardID:      idemSID,
+					TableVersion: curTbl.Version,
+					Epoch:        row.Epoch,
+				},
+				AccountID: "acct-delta",
+				IdemKey:   idemKey,
+				RunID:     id,
+			})
+			_, respBytes, err := tc.nodes[primaryID].HandleRPC(ctx, MsgIdemClaim, reqBytes)
+			require.NoError(t, err)
+			resp, err := DecodeIdemClaimResp(respBytes)
+			require.NoError(t, err)
+			require.NoError(t, DecodeWireError(resp.Err))
+			require.Equal(t, IdemClaimCreated, resp.Status)
+			records = append(records, idemRecord{id: id, idemKey: idemKey})
+		}
+
+		for i := range 6 {
+			claimKey(i)
+		}
+
+		kvClusterWaitUntil(t, 5*time.Second, "follower durable on idem shard", func() bool {
+			return tc.nodes[followerID].IdemStore(idemSID).DurableLSN() >= tc.nodes[primaryID].IdemStore(idemSID).CommittedLSN()
+		})
+		fWAL := tc.nodes[followerID].WALCoordinator().WAL()
+		idemDurBefore := tc.nodes[followerID].IdemStore(idemSID).DurableLSN()
+		idemCommBefore := fWAL.PersistedCommittedLSN(idemSID)
+		require.Less(t, idemCommBefore, idemDurBefore, "expected trailing persisted commit on Idem shard before restart")
+
+		tc.shutdownNodeForRestart(followerID)
+		curRow, ok := tc.coord.Table().Shard(idemSID)
+		require.True(t, ok)
+		require.NoError(t, tc.nodes[primaryID].SendPrimaryShrink(ctx, primaryID, idemSID, followerID, curRow.Term, curRow.Epoch))
+
+		for i := 6; i < 10; i++ {
+			claimKey(i)
+		}
+
+		bulkBefore := tc.transports[followerID].Stats().BulkRequests
+		tc.startRestartedNode(followerID)
+
+		kvClusterWaitUntil(t, 10*time.Second, "restarted follower rejoins InSync on idem shard", func() bool {
+			cur, exists := tc.coord.Table().Shard(idemSID)
+			return exists && slices.Contains(cur.InSync, followerID) && len(cur.InSync) == 2
+		})
+
+		require.False(t, tc.nodes[followerID].Replica(idemSID).NeedsCatchup(), "idem shard must rejoin via delta catchup")
+		require.Equal(t, bulkBefore+1, tc.transports[followerID].Stats().BulkRequests,
+			"idem delta catchup should only issue MsgCatchupStartReq on bulk lane (no snapshot chunks)")
+
+		require.NoError(t, tc.nodes[primaryID].executeTransferPrimary(ctx, idemSID, followerID))
+		for _, rec := range records {
+			lk, err := c.LookupKey(ctx, statestore.GlobalKeyRef{
+				Namespace: "acct-delta",
+				Key:       rec.idemKey,
+			}, nil)
+			require.NoError(t, err)
+			require.Equal(t, statestore.TTLKeyExists, lk.Status, "idem key %s missing after delta catchup", rec.idemKey)
+			require.Equal(t, rec.id, lk.Value)
+		}
+	})
+}
+
+func makeIncompressibleBytes(seed uint64, size int) []byte {
+	buf := make([]byte, size)
+	x := seed | 1
+	for i := range buf {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		buf[i] = byte(x)
+	}
+	return buf
+}
+
+// TestKVClusterForgetShardReclaimsWALAfterRestart verifies that forgetting a
+// moved-away KV shard persists across node restarts so ReclaimSharedWAL can
+// reclaim obsolete WAL segments written by the removed shard.
+func TestKVClusterForgetShardReclaimsWALAfterRestart(t *testing.T) {
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:                3,
+		numRunShards:            1,
+		numKVShards:             3,
+		rf:                      2,
+		useMemEngine:            false,
+		walSegmentBytes:         64 << 10,
+		walKeepReplayBytes:      0,
+		kvCommitPersistInterval: 20 * time.Millisecond,
+	})
+	ctx := context.Background()
+	c := tc.client
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 3)
+
+	// Pick a KV shard to move and a node hosting both that shard and at least
+	// one other KV shard that remains mounted on the node.
+	var movedSID, staySID uint32
+	var targetNode, thirdNode string
+	for _, sid := range tbl.KVShardIDs {
+		sr, ok := tbl.Shard(sid)
+		require.True(t, ok)
+		var missing string
+		for _, nid := range tc.nodeOrder {
+			if !slices.Contains(sr.Replicas, nid) {
+				missing = nid
+				break
+			}
+		}
+		if missing == "" {
+			continue
+		}
+		for _, cand := range sr.Replicas {
+			for _, other := range tbl.KVShardIDs {
+				if other == sid {
+					continue
+				}
+				osr, _ := tbl.Shard(other)
+				if slices.Contains(osr.Replicas, cand) {
+					movedSID = sid
+					staySID = other
+					targetNode = cand
+					thirdNode = missing
+					break
+				}
+			}
+			if targetNode != "" {
+				break
+			}
+		}
+		if targetNode != "" {
+			break
+		}
+	}
+	require.NotEmpty(t, targetNode)
+	require.NotEmpty(t, thirdNode)
+	require.NotZero(t, movedSID)
+	require.NotZero(t, staySID)
+
+	// Write ~320 KiB of incompressible values to movedSID so targetNode's shared
+	// WAL rolls multiple 64 KiB segments even with LZ4 enabled.
+	movedKeys := findKVKeysForShard(t, tbl, movedSID, kvstore.KindValue, "forget_m", 20)
+	for i, k := range movedKeys {
+		_, err := c.KVSet(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: makeIncompressibleBytes(uint64(i+1)*997, 16<<10),
+		})
+		require.NoError(t, err)
+	}
+	kvClusterWaitUntil(t, 5*time.Second, "movedSID writes drained on targetNode", func() bool {
+		kv := tc.nodes[targetNode].KVShard(movedSID)
+		return kv != nil && kv.CommittedLSN() >= 20 && kv.EngineAppliedLSN() == kv.CommittedLSN()
+	})
+	require.Greater(t, tc.nodes[targetNode].WALCoordinator().WAL().Stats().Segments, 1,
+		"expected multiple WAL segments on targetNode before moving shard")
+
+	// Move movedSID off targetNode onto thirdNode; targetNode unmounts movedSID
+	// and calls WALCoordinator.ForgetShard(movedSID).
+	moveCtx, moveCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer moveCancel()
+	require.NoError(t, c.MoveShard(moveCtx, movedSID, targetNode, thirdNode))
+	kvClusterWaitUntil(t, 5*time.Second, "targetNode unmounts movedSID", func() bool {
+		return tc.nodes[targetNode].KVShard(movedSID) == nil
+	})
+
+	// Move primary off targetNode for any remaining shard where it is primary
+	// (standard rolling-restart drain) before shutting down targetNode so
+	// remaining shards stay writable across targetNode's restart without a
+	// background Controller election.
+	for _, sr := range tc.coord.Table().ShardsForNode(targetNode) {
+		if sr.Primary != targetNode {
+			continue
+		}
+		var peer string
+		for _, r := range sr.InSync {
+			if r != targetNode {
+				peer = r
+				break
+			}
+		}
+		require.NotEmpty(t, peer)
+		require.NoError(t, tc.nodes[targetNode].executeTransferPrimary(ctx, sr.ShardID, peer))
+	}
+
+	// Restart targetNode cleanly and verify ForgetShard survived restart.
+	tc.shutdownNodeForRestart(targetNode)
+	tc.startRestartedNode(targetNode)
+	kvClusterWaitUntil(t, 10*time.Second, "restarted targetNode rejoins InSync on remaining shards", func() bool {
+		curTbl := tc.coord.Table()
+		for _, sr := range curTbl.ShardsForNode(targetNode) {
+			if !slices.Contains(sr.InSync, targetNode) {
+				return false
+			}
+			rep := tc.nodes[targetNode].Replica(sr.ShardID)
+			if rep == nil || rep.Mode() != ModeFollower {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Write ~320 KiB of incompressible values on staySID (plus advance any hosted
+	// run shard if present) so all remaining shards' checkpoints move well past
+	// the old movedSID segments.
+	stayKeys := findKVKeysForShard(t, tc.coord.Table(), staySID, kvstore.KindValue, "forget_s", 20)
+	for i, k := range stayKeys {
+		_, err := c.KVSet(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: makeIncompressibleBytes(uint64(i+101)*1301, 16<<10),
+		})
+		require.NoError(t, err)
+	}
+	// If targetNode also hosts the run shard, create one run so its checkpoint advances past old segments.
+	for _, rsid := range tc.coord.Table().RunShardIDs {
+		rsr, _ := tc.coord.Table().Shard(rsid)
+		if slices.Contains(rsr.Replicas, targetNode) {
+			id := testRunULID(uint64(time.Now().UnixMilli()), 99)
+			_, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+				ID:     id,
+				Meta:   statestore.RecordMeta{ID: id, Body: []byte("advance-run-ckpt")},
+				Events: [][]byte{[]byte(`{"ok":true}`)},
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	kvClusterWaitUntil(t, 5*time.Second, "staySID writes drained on restarted targetNode", func() bool {
+		kv := tc.nodes[targetNode].KVShard(staySID)
+		return kv != nil && kv.CommittedLSN() >= 20 && kv.EngineAppliedLSN() == kv.CommittedLSN() && !kv.HasPendingApply()
+	})
+	require.NoError(t, tc.nodes[targetNode].PersistKVCommitsNow())
+
+	reclaimed, err := tc.nodes[targetNode].ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.Positive(t, reclaimed, "ReclaimSharedWAL must reclaim old segments from forgotten shard after restart")
+
+	// Verify data integrity on both movedSID and staySID.
+	_, gotMoved, err := c.KVGet(ctx, movedKeys[0])
+	require.NoError(t, err)
+	require.Len(t, gotMoved, 16<<10)
+	_, gotStay, err := c.KVGet(ctx, stayKeys[0])
+	require.NoError(t, err)
+	require.Len(t, gotStay, 16<<10)
+}
+
+// TestNodeWithoutKVShardsSkipsKVCommitPersist verifies that PersistKVCommitsNow
+// performs zero wal.ckpt I/O on nodes hosting only Run and Idem shards.
+func TestNodeWithoutKVShardsSkipsKVCommitPersist(t *testing.T) {
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:                2,
+		numRunShards:            1,
+		numIdemShards:           1,
+		numKVShards:             0,
+		rf:                      2,
+		useMemEngine:            true,
+		useMemTransport:         true,
+		kvCommitPersistInterval: 10 * time.Minute,
+	})
+	ctx := context.Background()
+	c := tc.client
+
+	// Write runs with global keys so both Run and Idem shards have unpersisted
+	// recorded committed LSNs in the shared WAL.
+	nowMS := uint64(time.Now().UnixMilli())
+	for i := range 3 {
+		id := testRunULID(nowMS, byte(i+1))
+		_, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+			ID:     id,
+			Meta:   statestore.RecordMeta{ID: id, Body: fmt.Appendf(nil, "no-kv-%d", i)},
+			Events: [][]byte{[]byte(`{"e":1}`)},
+			Keys: statestore.RecordKeys{
+				GlobalKey: &statestore.GlobalKeyRef{
+					Namespace: "acct-nokv",
+					Key:       fmt.Sprintf("nokv-key-%d", i),
+				},
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	for _, nid := range tc.nodeOrder {
+		wfs := tc.walFSs[nid]
+		require.NotNil(t, wfs)
+		before := wfs.Stats()
+		for range 3 {
+			require.NoError(t, tc.nodes[nid].PersistKVCommitsNow())
+		}
+		after := wfs.Stats()
+		require.Equal(t, before.SyncDirCount, after.SyncDirCount, "node %s without KV shards performed SyncDir during PersistKVCommitsNow", nid)
+		require.Equal(t, before.FdatasyncCount, after.FdatasyncCount, "node %s without KV shards performed Fdatasync during PersistKVCommitsNow", nid)
+		require.Equal(t, before.BytesWritten, after.BytesWritten, "node %s without KV shards wrote bytes during PersistKVCommitsNow", nid)
+	}
+}
+
+// TestKVClusterSequential16MiBWritesSucceed verifies that sequential max-size
+// KVSet writes totaling >64 MiB (10 x 8 MiB = 80 MiB) succeed cleanly under the
+// default 128 MiB KV overlay budget without hitting ErrOverlayFull.
+func TestKVClusterSequential16MiBWritesSucceed(t *testing.T) {
+	require.Equal(t, int64(128<<20), DefaultKVOverlayBytes)
+
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:                3,
+		numRunShards:            1,
+		numKVShards:             1,
+		rf:                      2,
+		useMemEngine:            false,
+		kvOverlayBytes:          0, // use DefaultKVOverlayBytes (128 MiB)
+		kvCommitPersistInterval: 50 * time.Millisecond,
+	})
+	ctx := context.Background()
+	c := tc.client
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 1)
+
+	sid := tbl.KVShardIDs[0]
+	sr, ok := tbl.Shard(sid)
+	require.True(t, ok)
+	require.Equal(t, DefaultKVOverlayBytes, tc.nodes[sr.Primary].cfg.KVOverlayBytes)
+
+	const numWrites = 10
+	keys := findKVKeysForShard(t, tbl, sid, kvstore.KindValue, "seq16m", numWrites)
+	payload := make([]byte, kvstore.MaxValueBytes)
+	for i, k := range keys {
+		marker := byte(0x10 + i)
+		payload[0] = marker
+		payload[len(payload)/2] = marker ^ 0x55
+		payload[len(payload)-1] = marker ^ 0xAA
+
+		meta, err := c.KVSet(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: payload,
+		})
+		require.NoError(t, err, "max-size KVSet #%d failed", i)
+		require.Equal(t, uint32(kvstore.MaxValueBytes), meta.ValueLen)
+	}
+
+	for i, k := range keys {
+		marker := byte(0x10 + i)
+		gotMeta, gotVal, err := c.KVGet(ctx, k)
+		require.NoError(t, err, "max-size KVGet #%d failed", i)
+		require.Equal(t, uint32(kvstore.MaxValueBytes), gotMeta.ValueLen)
+		require.Len(t, gotVal, kvstore.MaxValueBytes)
+		require.Equal(t, marker, gotVal[0])
+		require.Equal(t, marker^0x55, gotVal[len(gotVal)/2])
+		require.Equal(t, marker^0xAA, gotVal[len(gotVal)-1])
+	}
+}
+
+// TestKVClusterListPeekBoundedBelow40MiB verifies that pushing six 7 MiB list
+// items (42 MiB total, exceeding the 40 MiB TCP bulk frame limit) and calling
+// KVListPeek returns a bounded response (4 items, 28 MiB <= MaxKVListPeekResponseBytes)
+// cleanly without a transport or ErrTooLarge error.
+func TestKVClusterListPeekBoundedBelow40MiB(t *testing.T) {
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:                3,
+		numRunShards:            1,
+		numKVShards:             1,
+		rf:                      2,
+		useMemEngine:            false,
+		kvOverlayBytes:          0, // default 128 MiB overlay
+		kvCommitPersistInterval: 50 * time.Millisecond,
+	})
+	ctx := context.Background()
+	c := tc.client
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 1)
+
+	sid := tbl.KVShardIDs[0]
+	lk := findKVKeysForShard(t, tbl, sid, kvstore.KindList, "peek_bound", 1)[0]
+
+	const sevenMiB = 7 << 20
+	itemBuf := make([]byte, sevenMiB)
+	for i := range 6 {
+		marker := byte(0x30 + i)
+		itemBuf[0] = marker
+		itemBuf[len(itemBuf)-1] = marker ^ 0xFF
+		pushed, err := c.KVListPush(ctx, kvstore.PushReq{
+			Key:  lk,
+			Item: kvstore.Item{ID: fmt.Sprintf("big-%d", i), Value: itemBuf},
+		})
+		require.NoError(t, err, "push 7 MiB item %d", i)
+		require.True(t, pushed)
+	}
+
+	assertBoundedPeek := func(phase string) {
+		t.Helper()
+		items, err := c.KVListPeek(ctx, lk, 10, kvstore.NoMaxSeq)
+		require.NoError(t, err, "%s: KVListPeek must return bounded prefix without transport error", phase)
+		require.Len(t, items, 4, "%s: expected 4 items (28 MiB <= 32 MiB cap)", phase)
+		totalBytes := 0
+		for i, it := range items {
+			marker := byte(0x30 + i)
+			require.Equal(t, fmt.Sprintf("big-%d", i), it.ID)
+			require.Len(t, it.Value, sevenMiB)
+			require.Equal(t, marker, it.Value[0])
+			require.Equal(t, marker^0xFF, it.Value[len(it.Value)-1])
+			totalBytes += len(it.Value)
+		}
+		require.LessOrEqual(t, totalBytes, MaxKVListPeekResponseBytes)
+	}
+
+	// Verify bounded peek while items may still be in the overlay.
+	assertBoundedPeek("overlay")
+
+	// Drain to Pebble and verify bounded peek on the engine scan path as well.
+	sr, ok := tc.coord.Table().Shard(sid)
+	require.True(t, ok)
+	require.NoError(t, tc.nodes[sr.Primary].PersistKVCommitsNow())
+	kvClusterWaitUntil(t, 5*time.Second, "7 MiB list items drained to Pebble", func() bool {
+		kv := tc.nodes[sr.Primary].KVShard(sid)
+		return kv != nil && kv.EngineAppliedLSN() == kv.CommittedLSN() && !kv.HasPendingApply()
+	})
+	assertBoundedPeek("pebble")
+}
+
+// TestKVClusterStalledShardBulkIsolation verifies that 70 stalled bulk KVGet
+// requests on shard A are capped by shard A's per-shard bulk read semaphore and
+// do not starve or fail KVGet requests on healthy shard B hosted on the same node.
+func TestKVClusterStalledShardBulkIsolation(t *testing.T) {
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:                2,
+		numRunShards:            1,
+		numKVShards:             2,
+		rf:                      2,
+		useMemEngine:            false,
+		kvCommitPersistInterval: 50 * time.Millisecond,
+	})
+	ctx := context.Background()
+	c := tc.client
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 2)
+
+	shardA := tbl.KVShardIDs[0]
+	shardB := tbl.KVShardIDs[1]
+
+	// Place primary of BOTH shardA and shardB on the exact same node.
+	srA, ok := tbl.Shard(shardA)
+	require.True(t, ok)
+	primaryID := srA.Primary
+	srB, ok := tbl.Shard(shardB)
+	require.True(t, ok)
+	if srB.Primary != primaryID {
+		require.NoError(t, tc.nodes[srB.Primary].executeTransferPrimary(ctx, shardB, primaryID))
+	}
+	kvClusterWaitUntil(t, 5*time.Second, "both KV shards primary on same node", func() bool {
+		rA := tc.nodes[primaryID].Replica(shardA)
+		rB := tc.nodes[primaryID].Replica(shardB)
+		return rA != nil && rA.IsOpen() && rA.Mode() == ModePrimary &&
+			rB != nil && rB.IsOpen() && rB.Mode() == ModePrimary
+	})
+
+	keyA := findKVKeysForShard(t, tc.coord.Table(), shardA, kvstore.KindValue, "iso_a", 1)[0]
+	keyB := findKVKeysForShard(t, tc.coord.Table(), shardB, kvstore.KindValue, "iso_b", 1)[0]
+	valB := bytes.Repeat([]byte("B"), 300<<10)
+
+	_, err := c.KVSet(ctx, kvstore.SetReq{Key: keyA, Value: []byte("seed-a")})
+	require.NoError(t, err)
+	_, err = c.KVSet(ctx, kvstore.SetReq{Key: keyB, Value: valB})
+	require.NoError(t, err)
+
+	primaryNode := tc.nodes[primaryID]
+	kvA := primaryNode.KVShard(shardA)
+	require.NotNil(t, kvA)
+	primaryNode.mu.RLock()
+	msA := primaryNode.replicas[shardA]
+	primaryNode.mu.RUnlock()
+	require.NotNil(t, msA)
+	require.Equal(t, defaultKVMaxConcurrentBulkReadsPerShard, cap(msA.kvBulkReadSem))
+
+	// Block replication of one write to keyA so keyA has an uncommitted overlay
+	// record, causing KVGet(keyA) handlers to stall in WaitCommitted.
+	origHook := kvA.getReplicationHook()
+	origWaiter := kvA.getReadCommitWaiter()
+	writeStaged := make(chan struct{})
+	var stageOnce sync.Once
+	unblockCh := make(chan struct{})
+	var activeInEngine atomic.Int32
+	var maxInEngine atomic.Int32
+
+	kvA.SetReplicationHook(idemRecordHook(func(hctx context.Context, r wal.Record) error {
+		stageOnce.Do(func() { close(writeStaged) })
+		select {
+		case <-unblockCh:
+		case <-hctx.Done():
+			return hctx.Err()
+		}
+		if origHook != nil {
+			return origHook.OnMutation(hctx, r)
+		}
+		return nil
+	}))
+	kvA.SetReadCommitWaiter(func(wctx context.Context, lsn uint64) error {
+		cur := activeInEngine.Add(1)
+		for {
+			prev := maxInEngine.Load()
+			if cur <= prev || maxInEngine.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer activeInEngine.Add(-1)
+		select {
+		case <-unblockCh:
+			if origWaiter != nil {
+				return origWaiter(wctx, lsn)
+			}
+			return nil
+		case <-wctx.Done():
+			return contextCauseOrErr(wctx)
+		}
+	})
+
+	writeCtx, writeCancel := context.WithCancel(ctx)
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		_, _ = c.KVSet(writeCtx, kvstore.SetReq{Key: keyA, Value: []byte("uncommitted-a")})
+	}()
+
+	select {
+	case <-writeStaged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for shard A write to stage")
+	}
+
+	// Launch 70 stalled bulk KVGet calls against shard A on primaryNode.
+	const stalledReads = 70
+	stallCtx, stallCancel := context.WithCancel(ctx)
+	var stallWG sync.WaitGroup
+	for range stalledReads {
+		stallWG.Add(1)
+		go func() {
+			defer stallWG.Done()
+			_, _, _ = c.KVGet(stallCtx, keyA)
+		}()
+	}
+
+	// Wait until shard A's per-shard semaphore is completely saturated (32 active
+	// inside the engine) while the remaining 38 wait on the semaphore.
+	kvClusterWaitUntil(t, 5*time.Second, "shard A bulk read semaphore saturated at 32", func() bool {
+		return activeInEngine.Load() == int32(defaultKVMaxConcurrentBulkReadsPerShard) &&
+			len(msA.kvBulkReadSem) == defaultKVMaxConcurrentBulkReadsPerShard
+	})
+	time.Sleep(30 * time.Millisecond)
+
+	// While all 70 bulk reads on shard A are stalled, healthy shard B on the
+	// exact same node must continue serving bulk KVGet requests cleanly.
+	var healthyWG sync.WaitGroup
+	healthyErrs := make(chan error, 20)
+	for range 20 {
+		healthyWG.Add(1)
+		go func() {
+			defer healthyWG.Done()
+			readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer readCancel()
+			_, gotVal, getErr := c.KVGet(readCtx, keyB)
+			if getErr != nil {
+				healthyErrs <- getErr
+				return
+			}
+			if !bytes.Equal(valB, gotVal) {
+				healthyErrs <- fmt.Errorf("shard B payload mismatch: got %d bytes", len(gotVal))
+			}
+		}()
+	}
+	healthyWG.Wait()
+	close(healthyErrs)
+	for hErr := range healthyErrs {
+		require.NoError(t, hErr, "healthy shard B bulk KVGet failed while shard A had 70 stalled reads")
+	}
+
+	require.LessOrEqual(t, maxInEngine.Load(), int32(defaultKVMaxConcurrentBulkReadsPerShard),
+		"shard A exceeded per-shard concurrent bulk read cap")
+
+	// Cleanly unwind all stalled reads and the staged write.
+	stallCancel()
+	writeCancel()
+	kvA.SetReplicationHook(origHook)
+	kvA.SetReadCommitWaiter(origWaiter)
+	close(unblockCh)
+	stallWG.Wait()
+	writerWG.Wait()
 }
