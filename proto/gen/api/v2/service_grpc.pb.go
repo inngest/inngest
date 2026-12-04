@@ -102,6 +102,8 @@ const (
 	V2_ListSessions_FullMethodName               = "/api.v2.V2/ListSessions"
 	V2_ListSessionRuns_FullMethodName            = "/api.v2.V2/ListSessionRuns"
 	V2_SubmitFeedback_FullMethodName             = "/api.v2.V2/SubmitFeedback"
+	V2_GetLoopInbox_FullMethodName               = "/api.v2.V2/GetLoopInbox"
+	V2_GetLoopState_FullMethodName               = "/api.v2.V2/GetLoopState"
 )
 
 // V2Client is the client API for V2 service.
@@ -193,6 +195,8 @@ type V2Client interface {
 	ListSessions(ctx context.Context, in *ListSessionsRequest, opts ...grpc.CallOption) (*ListSessionsResponse, error)
 	ListSessionRuns(ctx context.Context, in *ListSessionRunsRequest, opts ...grpc.CallOption) (*ListSessionRunsResponse, error)
 	SubmitFeedback(ctx context.Context, in *SubmitFeedbackRequest, opts ...grpc.CallOption) (*SubmitFeedbackResponse, error)
+	GetLoopInbox(ctx context.Context, in *GetLoopInboxRequest, opts ...grpc.CallOption) (*GetLoopInboxResponse, error)
+	GetLoopState(ctx context.Context, in *GetLoopStateRequest, opts ...grpc.CallOption) (*GetLoopStateResponse, error)
 }
 
 type v2Client struct {
@@ -1050,6 +1054,26 @@ func (c *v2Client) SubmitFeedback(ctx context.Context, in *SubmitFeedbackRequest
 	return out, nil
 }
 
+func (c *v2Client) GetLoopInbox(ctx context.Context, in *GetLoopInboxRequest, opts ...grpc.CallOption) (*GetLoopInboxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLoopInboxResponse)
+	err := c.cc.Invoke(ctx, V2_GetLoopInbox_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *v2Client) GetLoopState(ctx context.Context, in *GetLoopStateRequest, opts ...grpc.CallOption) (*GetLoopStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLoopStateResponse)
+	err := c.cc.Invoke(ctx, V2_GetLoopState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // V2Server is the server API for V2 service.
 // All implementations must embed UnimplementedV2Server
 // for forward compatibility.
@@ -1139,6 +1163,8 @@ type V2Server interface {
 	ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error)
 	ListSessionRuns(context.Context, *ListSessionRunsRequest) (*ListSessionRunsResponse, error)
 	SubmitFeedback(context.Context, *SubmitFeedbackRequest) (*SubmitFeedbackResponse, error)
+	GetLoopInbox(context.Context, *GetLoopInboxRequest) (*GetLoopInboxResponse, error)
+	GetLoopState(context.Context, *GetLoopStateRequest) (*GetLoopStateResponse, error)
 	mustEmbedUnimplementedV2Server()
 }
 
@@ -1394,6 +1420,12 @@ func (UnimplementedV2Server) ListSessionRuns(context.Context, *ListSessionRunsRe
 }
 func (UnimplementedV2Server) SubmitFeedback(context.Context, *SubmitFeedbackRequest) (*SubmitFeedbackResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SubmitFeedback not implemented")
+}
+func (UnimplementedV2Server) GetLoopInbox(context.Context, *GetLoopInboxRequest) (*GetLoopInboxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLoopInbox not implemented")
+}
+func (UnimplementedV2Server) GetLoopState(context.Context, *GetLoopStateRequest) (*GetLoopStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLoopState not implemented")
 }
 func (UnimplementedV2Server) mustEmbedUnimplementedV2Server() {}
 func (UnimplementedV2Server) testEmbeddedByValue()            {}
@@ -2871,6 +2903,42 @@ func _V2_SubmitFeedback_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _V2_GetLoopInbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLoopInboxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(V2Server).GetLoopInbox(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: V2_GetLoopInbox_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(V2Server).GetLoopInbox(ctx, req.(*GetLoopInboxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _V2_GetLoopState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLoopStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(V2Server).GetLoopState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: V2_GetLoopState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(V2Server).GetLoopState(ctx, req.(*GetLoopStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // V2_ServiceDesc is the grpc.ServiceDesc for V2 service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -3193,6 +3261,14 @@ var V2_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SubmitFeedback",
 			Handler:    _V2_SubmitFeedback_Handler,
+		},
+		{
+			MethodName: "GetLoopInbox",
+			Handler:    _V2_GetLoopInbox_Handler,
+		},
+		{
+			MethodName: "GetLoopState",
+			Handler:    _V2_GetLoopState_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

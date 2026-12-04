@@ -633,6 +633,73 @@ func TestListenerOnStepRunFailedCreatesStepSpan(t *testing.T) {
 	}
 }
 
+func TestListenerOnStepGatewayRequestFinishedCreatesStepSpan(t *testing.T) {
+	tests := []struct {
+		name       string
+		userErr    *statev1.UserError
+		status     enums.StepStatus
+		attempt    int
+		wantSpanID func(md sv2.Metadata, stepID string) string
+	}{
+		{
+			name:    "retryable error",
+			userErr: &statev1.UserError{Name: "GatewayError", Message: "boom"},
+			status:  enums.StepStatusErrored,
+			attempt: 2,
+			wantSpanID: func(md sv2.Metadata, stepID string) string {
+				return tracing.RetryStepSpanRefFromMetadataAndStepID(&md, stepID, 2).DynamicSpanID
+			},
+		},
+		{
+			name:    "final failure",
+			userErr: &statev1.UserError{Name: "GatewayError", Message: "boom"},
+			status:  enums.StepStatusFailed,
+			attempt: 3,
+			wantSpanID: func(md sv2.Metadata, stepID string) string {
+				return tracing.FinalizedStepSpanRefFromMetadataAndStepID(&md, stepID).DynamicSpanID
+			},
+		},
+		{
+			name:    "success",
+			userErr: nil,
+			status:  enums.StepStatusCompleted,
+			attempt: 0,
+			wantSpanID: func(md sv2.Metadata, stepID string) string {
+				return tracing.FinalizedStepSpanRefFromMetadataAndStepID(&md, stepID).DynamicSpanID
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+
+			md := testMetadata(t)
+			gen := statev1.GeneratorOpcode{ID: "gw-step-1", Name: "my-gw-step", Op: enums.OpcodeGateway}
+
+			l.OnStepGatewayRequestFinished(context.Background(), md, queue.Item{}, inngest.Edge{}, gen, nil, tt.userErr, tt.status, tt.attempt, time.Now())
+
+			require.Eventually(t, func() bool {
+				var count int
+				row := db.QueryRowContext(context.Background(), "SELECT count(*) FROM inngest.run_trace_spans WHERE name = ?;", tracingv3.SpanNameStep)
+				_ = row.Scan(&count)
+				return count == 1
+			}, 2*time.Second, 20*time.Millisecond, "executor.step span should land after a batch flush")
+
+			rows := selectRows(t, db, "SELECT span_id, attributes FROM inngest.run_trace_spans WHERE name = ?;", tracingv3.SpanNameStep)
+			require.Len(t, rows, 1)
+
+			attrs, ok := rows[0]["attributes"].(map[string]any)
+			require.True(t, ok, "attributes column should decode to a map, got %T", rows[0]["attributes"])
+			require.Equal(t, tt.status.String(), attrs[meta.Attrs.DynamicStatus.Key()])
+			require.EqualValues(t, tt.attempt, attrs[meta.Attrs.StepAttempt.Key()])
+			require.Equal(t, tt.wantSpanID(md, gen.ID), rows[0]["span_id"])
+		})
+	}
+}
+
 // TestListenerSetsSignalAttrsOnPauseStartedSpan mirrors the WaitForEvent
 // test above for OnWaitForSignal's step.signal.name attribute.
 func TestListenerSetsSignalAttrsOnPauseStartedSpan(t *testing.T) {
