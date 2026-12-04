@@ -995,6 +995,47 @@ func TestLogTATVersion(t *testing.T) {
 	require.EqualValues(t, 2, tat, "an older version does not replace a newer one")
 }
 
+func TestExportAllowsRateLimitCheck(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClockAt(replStart)
+	primary, _ := newReplPrimary(t, clock)
+	shape := replShapes(1)[2]
+	req := shape.acquire(clock, "export-check", 1)
+	req.CommitLevel = constraintapi.CommitLevelPrimary
+	resp, err := primary.Acquire(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, resp.Leases, 1)
+
+	check := &constraintapi.CapacityCheckRequest{
+		AccountID:     req.AccountID,
+		EnvID:         req.EnvID,
+		FunctionID:    req.FunctionID,
+		Configuration: req.Configuration,
+		Constraints:   req.Constraints,
+	}
+	var checkErr error
+	var checked bool
+	primary.Freeze(func() {
+		primary.Export(func(r Record) {
+			if r.Kind != RecTAT {
+				return
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, userErr, internalErr := primary.Check(ctx, check)
+				done <- errors.Join(userErr, internalErr)
+			}()
+			select {
+			case checkErr = <-done:
+				checked = true
+			case <-time.After(5 * time.Second):
+			}
+		})
+	})
+	require.True(t, checked, "check must finish while the rate limit record is being exported")
+	require.NoError(t, checkErr)
+}
+
 // TestExportHasSetWaitingForDrop checks the export has a set that left the
 // sets map while its RecSetDrop is not logged.  a request that loaded the
 // set before it left can still log a grant for it, and a follower built from

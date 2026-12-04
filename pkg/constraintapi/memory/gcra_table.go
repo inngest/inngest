@@ -181,15 +181,12 @@ func (t *gcraTable) apply(key cellKey, tat float64, expiresAt int64, version uin
 	}
 }
 
-// each visits every stored entry across all shards.  Used by Export under
-// Freeze.
+// each visits every entry while writes are stopped.  Export uses Freeze so
+// its callback can read the same GCRA shard.
 func (t *gcraTable) each(fn func(key cellKey, e gcraEntry)) {
 	for i := range t.shards {
-		sh := &t.shards[i]
-		sh.mu.Lock()
-		for k, e := range sh.m {
+		for k, e := range t.shards[i].m {
 			fn(k, e)
 		}
-		sh.mu.Unlock()
 	}
 }

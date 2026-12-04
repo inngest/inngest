@@ -318,6 +318,7 @@ func (m *Manager) FollowerHousekeepCells() {
 // to.
 func (m *Manager) Freeze(fn func()) {
 	m.hkMu.Lock()
+	m.applyMu.Lock()
 	for i := range m.locks {
 		m.locks[i].Lock()
 	}
@@ -329,6 +330,7 @@ func (m *Manager) Freeze(fn func()) {
 	for i := range m.locks {
 		m.locks[i].Unlock()
 	}
+	m.applyMu.Unlock()
 	m.hkMu.Unlock()
 }
 
