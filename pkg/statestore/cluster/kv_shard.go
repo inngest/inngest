@@ -135,6 +135,7 @@ type KVShard struct {
 
 	resetGen        atomic.Uint64
 	beforeApplyHook atomic.Pointer[func()]
+	afterApplyHook  atomic.Pointer[func()]
 
 	eng   kvstore.Engine
 	table atomic.Pointer[kvstore.Table]
@@ -281,19 +282,6 @@ var (
 	ErrNotFenced = errors.New("cluster: kv shard must be fenced before truncate")
 )
 
-func (s *KVShard) canRetryEmptyOpen() bool {
-	if s.wal == nil {
-		return true
-	}
-	if err := s.wal.Flush(); err != nil {
-		return false
-	}
-	walSt, _ := s.wal.ShardState(s.shardID)
-	return walSt.DurableLSN == 0 &&
-		s.wal.Checkpoint(s.shardID) <= 1 &&
-		s.wal.PersistedCommittedLSN(s.shardID) == 0
-}
-
 func (s *KVShard) openAndRecover() error {
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
@@ -320,15 +308,7 @@ func (s *KVShard) openAndRecover() error {
 
 	eng, err := s.backend.Open()
 	if err != nil {
-		if s.canRetryEmptyOpen() {
-			if wipeErr := s.backend.WipeLocal(); wipeErr != nil {
-				return errors.Join(err, wipeErr)
-			}
-			eng, err = s.backend.Open()
-		}
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	markerLSN := eng.AppliedLSN()
 
@@ -1363,28 +1343,29 @@ func (s *KVShard) applyPersistedWithGen(persistedLSN, gen uint64) error {
 		engApplied = eng.AppliedLSN()
 	}
 
+	// Publish the applied LSN under applyStateMu before releasing applyInFlight
+	// so pauseAndDrainApply waits for this update and a subsequent reset/wipe
+	// cannot be overwritten with a stale pre-reset LSN.
 	s.applyStateMu.Lock()
-	s.applyInFlight--
-	if s.applyInFlight == 0 {
-		s.applyCond.Broadcast()
-	}
 	stillCurrent := s.resetGen.Load() == gen && !s.closed.Load()
 	if stillCurrent {
 		if err == nil {
 			s.lastApplyErr = nil
+			s.advanceAppliedLSN(max(target, engApplied))
 		} else if !errors.Is(err, engine.ErrEngineClosed) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			s.lastApplyErr = err
 		}
 	}
+	s.applyInFlight--
+	if s.applyInFlight == 0 {
+		s.applyCond.Broadcast()
+	}
 	s.applyStateMu.Unlock()
 
-	if err != nil {
-		return err
+	if hookPtr := s.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)()
 	}
-	if stillCurrent {
-		s.advanceAppliedLSN(max(target, engApplied))
-	}
-	return nil
+	return err
 }
 
 // PersistAndApplyCommitted explicitly persists the current CommittedLSN in

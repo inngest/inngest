@@ -2730,10 +2730,11 @@ func TestKVShardFirstOpenCrashRetryOnEmptyShard(t *testing.T) {
 		require.Positive(t, corrupted, "expected at least one MANIFEST file to corrupt")
 	}
 
-	t.Run("pebble_empty_shard_wipes_corrupt_dir", func(t *testing.T) {
+	t.Run("pebble_interrupted_first_open_staging_dir_cleaned_up", func(t *testing.T) {
 		pfs := vfs.NewCrashableMem()
-		dir := "corrupt-first-open"
-		corruptPebbleDir(t, pfs, dir)
+		dir := "staged-first-open"
+		initDir := dir + ".init"
+		corruptPebbleDir(t, pfs, initDir)
 
 		base, err := NewPebbleKVSnapshotter(kvpebble.Options{
 			Dir:           dir,
@@ -2748,16 +2749,124 @@ func TestKVShardFirstOpenCrashRetryOnEmptyShard(t *testing.T) {
 			_ = sh.Close()
 			_ = coord.Close()
 		}()
-		require.Equal(t, int64(2), counting.openCalls.Load(), "expected initial failed Open + retry Open")
-		require.Equal(t, int64(1), counting.wipeCalls.Load(), "expected WipeLocal before retry")
+		require.Equal(t, int64(1), counting.openCalls.Load())
+		require.Equal(t, int64(0), counting.wipeCalls.Load())
 		require.False(t, sh.NeedsCatchup())
 
-		k1 := kvTestKey(t, kvstore.KindValue, "ns", "after-retry")
+		_, statErr := pfs.Stat(initDir)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+
+		k1 := kvTestKey(t, kvstore.KindValue, "ns", "after-staged-init")
 		_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("ok")})
 		require.NoError(t, err)
 		_, got, err := sh.Table().Get(ctx, k1, nil)
 		require.NoError(t, err)
 		require.Equal(t, []byte("ok"), got)
+	})
+
+	t.Run("pebble_precreated_empty_dir_with_leftover_staging_dir", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fs   vfs.FS
+			dir  func(t *testing.T) string
+		}{
+			{
+				name: "mem_vfs",
+				fs:   vfs.NewCrashableMem(),
+				dir: func(t *testing.T) string {
+					return "precreated-empty"
+				},
+			},
+			{
+				name: "os_vfs",
+				fs:   vfs.Default,
+				dir: func(t *testing.T) string {
+					return filepath.Join(t.TempDir(), "precreated-empty")
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := tc.dir(t)
+				initDir := dir + ".init"
+				require.NoError(t, tc.fs.MkdirAll(dir, 0o755))
+				corruptPebbleDir(t, tc.fs, initDir)
+
+				base, err := NewPebbleKVSnapshotter(kvpebble.Options{
+					Dir:           dir,
+					FS:            tc.fs,
+					MemTableBytes: 256 << 10,
+				})
+				require.NoError(t, err)
+				counting := &openCountingBackend{KVSnapshotEngine: base}
+
+				sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8332)), counting, nil)
+				require.Equal(t, int64(1), counting.openCalls.Load())
+				require.Equal(t, int64(0), counting.wipeCalls.Load())
+				require.False(t, sh.NeedsCatchup())
+
+				_, statErr := tc.fs.Stat(initDir)
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+
+				k1 := kvTestKey(t, kvstore.KindValue, "ns", "precreated")
+				_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("persisted")})
+				require.NoError(t, err)
+				require.NoError(t, sh.ReclaimWAL())
+				require.NoError(t, sh.Close())
+				require.NoError(t, coord.Close())
+
+				// Reopening the initialized directory in no-WAL mode preserves the flushed data.
+				base2, err := NewPebbleKVSnapshotter(kvpebble.Options{
+					Dir:           dir,
+					FS:            tc.fs,
+					MemTableBytes: 256 << 10,
+				})
+				require.NoError(t, err)
+				sh2, err := OpenKVShard(KVShardConfig{
+					ShardID: kvTestShard,
+					Clock:   clk,
+					Backend: base2,
+				})
+				require.NoError(t, err)
+				defer func() { _ = sh2.Close() }()
+
+				_, got, err := sh2.Table().Get(ctx, k1, nil)
+				require.NoError(t, err)
+				require.Equal(t, []byte("persisted"), got)
+			})
+		}
+	})
+
+	t.Run("corrupt_live_dir_not_wiped_even_with_empty_wal", func(t *testing.T) {
+		pfs := vfs.NewCrashableMem()
+		dir := "corrupt-live-empty-wal"
+		corruptPebbleDir(t, pfs, dir)
+
+		w, err := wal.Open(sim.NewSimFS(sim.NewRand(8333)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		defer func() { _ = coord.Close() }()
+
+		base, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		counting := &openCountingBackend{KVSnapshotEngine: base}
+
+		_, openErr := OpenKVShard(KVShardConfig{
+			ShardID:  kvTestShard,
+			Clock:    clk,
+			WALCoord: coord,
+			Backend:  counting,
+		})
+		require.Error(t, openErr)
+		require.Equal(t, int64(1), counting.openCalls.Load())
+		require.Equal(t, int64(0), counting.wipeCalls.Load())
+
+		names, listErr := pfs.List(dir)
+		require.NoError(t, listErr)
+		require.NotEmpty(t, names, "corrupt live directory must not be silently wiped")
 	})
 
 	t.Run("non_empty_wal_does_not_silently_wipe_corrupt_dir", func(t *testing.T) {
@@ -3900,4 +4009,409 @@ func TestKVShardFinishWithReplicationHookAcrossTruncate(t *testing.T) {
 			require.Equal(t, []byte("replacement-after-truncate"), got)
 		})
 	}
+}
+
+// appliedLSNHookEngine intercepts Engine.AppliedLSN once after Apply so tests
+// can deterministically pause right before applyPersistedWithGen acquires
+// applyStateMu to publish appliedLSN and release applyInFlight.
+type appliedLSNHookEngine struct {
+	kvstore.Engine
+	backend *appliedLSNHookBackend
+}
+
+func (e *appliedLSNHookEngine) AppliedLSN() uint64 {
+	e.backend.mu.Lock()
+	fn := e.backend.onAppliedLSN
+	e.backend.onAppliedLSN = nil
+	e.backend.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return e.Engine.AppliedLSN()
+}
+
+type appliedLSNHookBackend struct {
+	KVSnapshotEngine
+	mu           sync.Mutex
+	onAppliedLSN func()
+}
+
+func (b *appliedLSNHookBackend) Open() (kvstore.Engine, error) {
+	eng, err := b.KVSnapshotEngine.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &appliedLSNHookEngine{
+		Engine:  eng,
+		backend: b,
+	}, nil
+}
+
+func TestKVShardApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		t.Run("wipe_for_install_keeps_applied_lsn_zero", func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			h := newKVBackendHarness(t, kind, 9101)
+			hookBackend := &appliedLSNHookBackend{KVSnapshotEngine: h.newBackend(t)}
+			sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9102)), hookBackend, func(c *KVShardConfig) {
+				c.DeferEngineApply = true
+			})
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+
+			for i := 1; i <= 3; i++ {
+				k := kvTestKey(t, kvstore.KindValue, "ns", fmt.Sprintf("k-%d", i))
+				_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte(fmt.Sprintf("v-%d", i))})
+				require.NoError(t, err)
+			}
+			require.NoError(t, coord.WAL().PersistCommittedAll())
+			require.Equal(t, uint64(0), sh.AppliedLSN())
+
+			// Pause right after eng.Apply (inside eng.AppliedLSN) and again right
+			// after applyStateMu.Unlock so we deterministically verify both that
+			// WipeForInstall blocks until advanceAppliedLSN completes and that
+			// releasing ApplyPersisted afterwards cannot clobber the wiped LSN.
+			postApplyEntered := make(chan struct{})
+			postApplyRelease := make(chan struct{})
+			hookBackend.mu.Lock()
+			hookBackend.onAppliedLSN = func() {
+				close(postApplyEntered)
+				<-postApplyRelease
+			}
+			hookBackend.mu.Unlock()
+
+			afterUnlockEntered := make(chan struct{})
+			afterUnlockRelease := make(chan struct{})
+			var afterOnce sync.Once
+			afterHook := func() {
+				afterOnce.Do(func() {
+					close(afterUnlockEntered)
+					<-afterUnlockRelease
+				})
+			}
+			sh.afterApplyHook.Store(&afterHook)
+
+			applyDone := make(chan error, 1)
+			go func() {
+				applyDone <- sh.ApplyPersisted(3)
+			}()
+			<-postApplyEntered
+
+			wipeDone := make(chan error, 1)
+			go func() {
+				wipeDone <- sh.WipeForInstall()
+			}()
+
+			// WipeForInstall must wait while applyInFlight > 0 (before advanceAppliedLSN runs).
+			select {
+			case err := <-wipeDone:
+				t.Fatalf("WipeForInstall returned early before apply released applyInFlight (err=%v)", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			// Allow applyPersistedWithGen to publish appliedLSN under applyStateMu,
+			// decrement applyInFlight, and pause immediately after Unlock.
+			close(postApplyRelease)
+			<-afterUnlockEntered
+			sh.afterApplyHook.Store(nil)
+
+			// WipeForInstall now completes and resets AppliedLSN to 0 while the old
+			// apply worker has not yet returned from applyPersistedWithGen.
+			select {
+			case err := <-wipeDone:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("WipeForInstall timed out waiting for drained apply")
+			}
+			require.Equal(t, uint64(0), sh.AppliedLSN())
+
+			// Resuming the old apply worker must NOT clobber AppliedLSN back to 3.
+			close(afterUnlockRelease)
+			require.NoError(t, <-applyDone)
+			require.Equal(t, uint64(0), sh.AppliedLSN())
+		})
+
+		t.Run("reset_from_snapshot_at_lower_lsn_not_clobbered", func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			h := newKVBackendHarness(t, kind, 9103)
+			sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9104)), h.newBackend(t), func(c *KVShardConfig) {
+				c.DeferEngineApply = true
+			})
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+
+			for i := 1; i <= 3; i++ {
+				k := kvTestKey(t, kvstore.KindValue, "ns", fmt.Sprintf("pre-%d", i))
+				_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("pre-reset")})
+				require.NoError(t, err)
+			}
+			require.NoError(t, coord.WAL().PersistCommittedAll())
+
+			// Build a snapshot at a lower LSN (1 < 3) from a fresh primary shard.
+			srcH := newKVBackendHarness(t, kind, 9105)
+			srcSh, srcCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9106)), srcH.newBackend(t), nil)
+			defer func() {
+				_ = srcSh.Close()
+				_ = srcCoord.Close()
+			}()
+			kSnap := kvTestKey(t, kvstore.KindValue, "ns", "snap-only")
+			_, err := srcSh.Table().Set(ctx, kvstore.SetReq{Key: kSnap, Value: []byte("snap-v1")})
+			require.NoError(t, err)
+			require.NoError(t, srcSh.FlushForSnapshot(ctx, 1, 0))
+			pinnedLSN, files, unpin, err := srcSh.PinSnapshot(1)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), pinnedLSN)
+
+			afterUnlockEntered := make(chan struct{})
+			afterUnlockRelease := make(chan struct{})
+			var afterOnce sync.Once
+			afterHook := func() {
+				afterOnce.Do(func() {
+					close(afterUnlockEntered)
+					<-afterUnlockRelease
+				})
+			}
+			sh.afterApplyHook.Store(&afterHook)
+
+			applyDone := make(chan error, 1)
+			go func() {
+				applyDone <- sh.ApplyPersisted(3)
+			}()
+			<-afterUnlockEntered
+			sh.afterApplyHook.Store(nil)
+
+			// Complete WipeForInstall + ResetFromSnapshot at lower LSN 1 while the
+			// old worker is paused immediately after applyStateMu.Unlock.
+			require.NoError(t, sh.WipeForInstall())
+			buf := make([]byte, 4096)
+			for _, f := range files {
+				if f.Size == 0 {
+					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+					continue
+				}
+				for off := int64(0); off < f.Size; {
+					n, rErr := srcSh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						t.Fatalf("ReadSnapshotChunk: %v", rErr)
+					}
+					if n > 0 {
+						require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+						off += int64(n)
+					}
+					if errors.Is(rErr, io.EOF) {
+						break
+					}
+				}
+				require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+			}
+			unpin()
+
+			_, _, _, snapHash := srcSh.WALState()
+			require.NoError(t, sh.ResetFromSnapshot(2, pinnedLSN, snapHash))
+			require.Equal(t, uint64(1), sh.AppliedLSN())
+
+			// Resume old worker: AppliedLSN must remain at snapshot LSN 1, never 3.
+			close(afterUnlockRelease)
+			require.NoError(t, <-applyDone)
+			require.Equal(t, uint64(1), sh.AppliedLSN())
+			require.Equal(t, uint64(1), sh.EngineAppliedLSN())
+
+			sh.Unfence(2)
+			_, got, err := sh.Table().Get(ctx, kSnap, nil)
+			require.NoError(t, err)
+			require.Equal(t, []byte("snap-v1"), got)
+		})
+	})
+}
+
+type transientOpenErrBackend struct {
+	KVSnapshotEngine
+	failRemaining atomic.Int64
+	openErr       error
+	openCalls     atomic.Int64
+	wipeCalls     atomic.Int64
+}
+
+func (b *transientOpenErrBackend) Open() (kvstore.Engine, error) {
+	b.openCalls.Add(1)
+	if b.failRemaining.Add(-1) >= 0 {
+		return nil, b.openErr
+	}
+	return b.KVSnapshotEngine.Open()
+}
+
+func (b *transientOpenErrBackend) WipeLocal() error {
+	b.wipeCalls.Add(1)
+	return b.KVSnapshotEngine.WipeLocal()
+}
+
+func TestKVShardTransientOpenErrorPreservesSurvivingPebbleData(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	kSurvivor := kvTestKey(t, kvstore.KindValue, "ns", "survivor")
+
+	t.Run("empty_wal_after_wal_loss_quarantines_on_clean_reopen", func(t *testing.T) {
+		pfs := vfs.NewCrashableMem()
+		dir := "pebble-wal-loss-transient"
+
+		// Write and flush a durable key to Pebble alongside an initial WAL.
+		base1, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		sh1, coord1 := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9201)), base1, nil)
+		_, err = sh1.Table().Set(ctx, kvstore.SetReq{Key: kSurvivor, Value: []byte("important")})
+		require.NoError(t, err)
+		require.NoError(t, sh1.ReclaimWAL())
+		require.NoError(t, sh1.Close())
+		require.NoError(t, coord1.Close())
+
+		// Reopen with a brand-new empty WAL (simulating WAL loss) and one
+		// injected transient Open error. OpenKVShard must fail without wiping
+		// Pebble so the surviving data is preserved.
+		emptyWAL, err := wal.Open(sim.NewSimFS(sim.NewRand(9202)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		emptyCoord := wal.NewNodeWALCoordinator(emptyWAL, clk)
+		defer func() { _ = emptyCoord.Close() }()
+
+		base2, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		transientErr := errors.New("transient pebble open EIO")
+		faulty := &transientOpenErrBackend{
+			KVSnapshotEngine: base2,
+			openErr:          transientErr,
+		}
+		faulty.failRemaining.Store(1)
+
+		_, openErr := OpenKVShard(KVShardConfig{
+			ShardID:  kvTestShard,
+			Clock:    clk,
+			WALCoord: emptyCoord,
+			Backend:  faulty,
+		})
+		require.ErrorIs(t, openErr, transientErr)
+		require.Equal(t, int64(1), faulty.openCalls.Load())
+		require.Equal(t, int64(0), faulty.wipeCalls.Load())
+
+		names, listErr := pfs.List(dir)
+		require.NoError(t, listErr)
+		require.NotEmpty(t, names, "surviving Pebble DB must not be wiped on transient Open error")
+
+		// Clean reopen against the same empty WAL must detect Pebble ahead of
+		// the WAL, quarantine the surviving DB, and latch NeedsCatchup=true.
+		base3, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		sh3, err := OpenKVShard(KVShardConfig{
+			ShardID:  kvTestShard,
+			Clock:    clk,
+			WALCoord: emptyCoord,
+			Backend:  base3,
+		})
+		require.NoError(t, err)
+		defer func() { _ = sh3.Close() }()
+
+		require.True(t, sh3.NeedsCatchup())
+		require.True(t, sh3.IsFenced())
+
+		quarRoot := dir + ".quarantine"
+		quarEntries, qErr := pfs.List(quarRoot)
+		require.NoError(t, qErr)
+		require.Len(t, quarEntries, 1)
+
+		// Verify the quarantined Pebble DB still holds the surviving key.
+		qEng, qOpenErr := kvpebble.Open(kvpebble.Options{
+			Dir:           pfs.PathJoin(quarRoot, quarEntries[0]),
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, qOpenErr)
+		defer func() { _ = qEng.Close() }()
+		require.Equal(t, uint64(1), qEng.AppliedLSN())
+		_, pinned, found, gErr := qEng.Get(kSurvivor)
+		require.NoError(t, gErr)
+		require.True(t, found)
+		defer pinned.Release()
+		require.Equal(t, []byte("important"), pinned.Bytes)
+	})
+
+	t.Run("no_wal_mode_preserves_data_across_transient_open_error", func(t *testing.T) {
+		pfs := vfs.NewCrashableMem()
+		dir := "pebble-no-wal-transient"
+
+		base1, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		sh1, err := OpenKVShard(KVShardConfig{
+			ShardID: kvTestShard,
+			Clock:   clk,
+			Backend: base1,
+		})
+		require.NoError(t, err)
+		_, err = sh1.Table().Set(ctx, kvstore.SetReq{Key: kSurvivor, Value: []byte("no-wal-preserved")})
+		require.NoError(t, err)
+		require.NoError(t, sh1.FlushForSnapshot(ctx, 1, 0))
+		require.NoError(t, sh1.Close())
+
+		// Inject one transient Open error in no-WAL mode: must fail without wiping.
+		base2, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		transientErr := errors.New("transient no-wal pebble open EIO")
+		faulty := &transientOpenErrBackend{
+			KVSnapshotEngine: base2,
+			openErr:          transientErr,
+		}
+		faulty.failRemaining.Store(1)
+
+		_, openErr := OpenKVShard(KVShardConfig{
+			ShardID: kvTestShard,
+			Clock:   clk,
+			Backend: faulty,
+		})
+		require.ErrorIs(t, openErr, transientErr)
+		require.Equal(t, int64(1), faulty.openCalls.Load())
+		require.Equal(t, int64(0), faulty.wipeCalls.Load())
+
+		// Clean reopen in no-WAL mode must recover the preserved data intact.
+		base3, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:           dir,
+			FS:            pfs,
+			MemTableBytes: 256 << 10,
+		})
+		require.NoError(t, err)
+		sh3, err := OpenKVShard(KVShardConfig{
+			ShardID: kvTestShard,
+			Clock:   clk,
+			Backend: base3,
+		})
+		require.NoError(t, err)
+		defer func() { _ = sh3.Close() }()
+
+		require.False(t, sh3.NeedsCatchup())
+		_, got, err := sh3.Table().Get(ctx, kSurvivor, nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("no-wal-preserved"), got)
+	})
 }

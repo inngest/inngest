@@ -140,6 +140,10 @@ func (p *PebbleKVSnapshotter) markerPath() string {
 	return p.opts.Dir + ".install.inprogress"
 }
 
+func (p *PebbleKVSnapshotter) initDirPath() string {
+	return p.opts.Dir + ".init"
+}
+
 func (p *PebbleKVSnapshotter) installDirPath() string {
 	return p.opts.Dir + ".install"
 }
@@ -193,19 +197,75 @@ func syncParentDir(fs vfs.FS, dir string) error {
 
 func (p *PebbleKVSnapshotter) Open() (kvstore.Engine, error) {
 	p.cleanupLeftoverCheckpoints()
-	_, statErr := p.fs.Stat(p.opts.Dir)
-	created := errors.Is(statErr, os.ErrNotExist)
-	eng, err := kvpebble.Open(p.opts)
-	if err != nil {
-		return nil, err
+
+	// Remove any leftover staging directory from an interrupted first-time
+	// initialization. Existing non-empty database directories are never wiped.
+	initDir := p.initDirPath()
+	if _, err := p.fs.Stat(initDir); err == nil {
+		if rmErr := p.fs.RemoveAll(initDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("cluster: remove leftover kv init dir: %w", rmErr)
+		}
+		if syncErr := syncParentDir(p.fs, p.parentDir()); syncErr != nil && !errors.Is(syncErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("cluster: sync parent dir after removing leftover kv init dir: %w", syncErr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("cluster: stat kv init dir: %w", err)
 	}
-	if created {
+
+	needsInit := false
+	removeEmptyDir := false
+	info, statErr := p.fs.Stat(p.opts.Dir)
+	switch {
+	case errors.Is(statErr, os.ErrNotExist):
+		needsInit = true
+	case statErr != nil:
+		return nil, fmt.Errorf("cluster: stat kv dir: %w", statErr)
+	case info.IsDir():
+		names, listErr := p.fs.List(p.opts.Dir)
+		if listErr != nil {
+			return nil, fmt.Errorf("cluster: list kv dir: %w", listErr)
+		}
+		if len(names) == 0 {
+			needsInit = true
+			removeEmptyDir = true
+		}
+	}
+
+	if needsInit {
+		// Initialize brand-new databases in a sibling staging directory and
+		// rename atomically so a crash during initial Pebble creation cannot
+		// leave a corrupt partial database at opts.Dir.
+		initOpts := p.opts
+		initOpts.Dir = initDir
+		eng, err := kvpebble.Open(initOpts)
+		if err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, err
+		}
+		if err := eng.Close(); err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, fmt.Errorf("cluster: close staged kv init engine: %w", err)
+		}
+		if err := syncVFSDir(p.fs, initDir); err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, fmt.Errorf("cluster: sync staged kv init dir: %w", err)
+		}
+		if removeEmptyDir {
+			if err := p.fs.Remove(p.opts.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = p.fs.RemoveAll(initDir)
+				return nil, fmt.Errorf("cluster: remove empty kv dir before init rename: %w", err)
+			}
+		}
+		if err := p.fs.Rename(initDir, p.opts.Dir); err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, fmt.Errorf("cluster: rename staged kv init dir: %w", err)
+		}
 		if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			_ = eng.Close()
 			return nil, fmt.Errorf("cluster: sync parent dir after creating kv dir: %w", err)
 		}
 	}
-	return eng, nil
+
+	return kvpebble.Open(p.opts)
 }
 
 func (p *PebbleKVSnapshotter) HasInstallMarker() (bool, error) {
@@ -268,6 +328,9 @@ func (p *PebbleKVSnapshotter) HasLocalData() (bool, error) {
 
 func (p *PebbleKVSnapshotter) WipeLocal() error {
 	p.cleanupLeftoverCheckpoints()
+	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := p.fs.RemoveAll(p.installDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -546,6 +609,9 @@ func (p *PebbleKVSnapshotter) WipeForInstall() error {
 	defer p.mu.Unlock()
 
 	installDir := p.installDirPath()
+	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := p.fs.RemoveAll(installDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
