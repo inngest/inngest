@@ -168,6 +168,18 @@ func nodeCommand() *cli.Command {
 				Sources: env("KV_SHARDS"),
 				Usage:   "Number of KV shards to initialize on cluster bootstrap.",
 			},
+			&cli.Int64Flag{
+				Name:    "kv-cache-bytes",
+				Value:   cluster.DefaultKVCacheBytes,
+				Sources: env("KV_CACHE_BYTES"),
+				Usage:   "Shared Pebble block and memtable cache size in bytes across mounted KV shards.",
+			},
+			&cli.IntFlag{
+				Name:    "kv-memtable-bytes",
+				Value:   cluster.DefaultKVMemTableBytes,
+				Sources: env("KV_MEMTABLE_BYTES"),
+				Usage:   "Per-shard Pebble memtable size in bytes for mounted KV shards.",
+			},
 			&cli.IntFlag{
 				Name:    "rf",
 				Sources: env("RF"),
@@ -308,6 +320,8 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		ShardCount:        cmd.Int("shards"),
 		IdemShardCount:    cmd.Int("idem-shards"),
 		KVShardCount:      cmd.Int("kv-shards"),
+		KVCacheBytes:      cmd.Int64("kv-cache-bytes"),
+		KVMemTableBytes:   cmd.Int("kv-memtable-bytes"),
 		ReplicationFactor: cmd.Int("rf"),
 		BootstrapExpect:   cmd.Int("bootstrap-expect"),
 		KeyTTL:            cmd.Duration("key-ttl"),

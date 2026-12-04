@@ -170,15 +170,35 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
 	require.Equal(t, 0, cfg.KVShardCount)
 
-	_, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "24")...)
-	require.Error(t, err)
-	require.Equal(t, 2, code)
-	require.ErrorContains(t, err, "kv shards are not yet mountable on cluster nodes")
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "4")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
+	require.Equal(t, 4, cfg.KVShardCount)
+	require.Equal(t, cluster.DefaultKVCacheBytes, cfg.KVCacheBytes)
+	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.KVMemTableBytes)
 
-	_, code, err = parseNodeConfig(t, base("--kv-shards", "1")...)
+	cfg, code, err = parseNodeConfig(t, base(
+		"--shard-kinds", "kv",
+		"--kv-shards", "24",
+		"--kv-cache-bytes", fmt.Sprintf("%d", int64(2<<30)),
+		"--kv-memtable-bytes", fmt.Sprintf("%d", 20<<20),
+	)...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 24, cfg.KVShardCount)
+	require.Equal(t, int64(2<<30), cfg.KVCacheBytes)
+	require.Equal(t, 20<<20, cfg.KVMemTableBytes)
+
+	_, code, err = parseNodeConfig(t, base("--kv-shards", "1", "--kv-cache-bytes", fmt.Sprintf("%d", int64(128<<20)))...)
 	require.Error(t, err)
 	require.Equal(t, 2, code)
-	require.ErrorContains(t, err, "kv shards are not yet mountable on cluster nodes")
+	require.ErrorContains(t, err, "kv cache")
+
+	cfg, code, err = parseNodeConfig(t, base("--kv-shards", "1")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 1, cfg.KVShardCount)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem", "--shard-kinds", " run ")...)
 	require.NoError(t, err)

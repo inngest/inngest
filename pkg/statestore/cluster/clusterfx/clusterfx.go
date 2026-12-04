@@ -133,6 +133,16 @@ type Config struct {
 	// KVShardCount is the number of KV shards to initialize on cluster
 	// bootstrap. Zero disables KV shards.
 	KVShardCount int
+	// KVCacheBytes is the shared Pebble block and memtable cache size in bytes
+	// across all KV shards mounted on this node. Zero defaults to
+	// cluster.DefaultKVCacheBytes (1 GiB).
+	KVCacheBytes int64
+	// KVMemTableBytes is the per-shard Pebble memtable size in bytes for
+	// mounted KV shards. Zero defaults to cluster.DefaultKVMemTableBytes (20 MiB).
+	KVMemTableBytes int
+	// KVUseMemEngine mounts KV shards with an in-memory backend instead of
+	// Pebble (intended for tests and deterministic simulation).
+	KVUseMemEngine bool
 	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
 	// When ShardCount > 0 and ReplicationFactor == 0, it defaults to
 	// cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for single-node
@@ -222,8 +232,11 @@ func (c Config) Validate() error {
 	if c.KVShardCount < 0 {
 		return fmt.Errorf("clusterfx: KVShardCount must be >= 0, got %d", c.KVShardCount)
 	}
-	if c.KVShardCount > 0 {
-		return fmt.Errorf("clusterfx: KVShardCount=%d: kv shards are not yet mountable on cluster nodes", c.KVShardCount)
+	if c.KVCacheBytes < 0 {
+		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.KVCacheBytes)
+	}
+	if c.KVMemTableBytes < 0 {
+		return fmt.Errorf("clusterfx: KVMemTableBytes must be >= 0, got %d", c.KVMemTableBytes)
 	}
 	if c.ReplicationFactor < 0 || c.ReplicationFactor > 3 {
 		return fmt.Errorf("clusterfx: ReplicationFactor must be between 0 and 3, got %d", c.ReplicationFactor)
@@ -236,6 +249,24 @@ func (c Config) Validate() error {
 		rf := c.effectiveRF()
 		if expect < rf {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
+		}
+	}
+	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+		cacheBytes := c.KVCacheBytes
+		if cacheBytes == 0 {
+			cacheBytes = cluster.DefaultKVCacheBytes
+		}
+		memTableBytes := c.KVMemTableBytes
+		if memTableBytes == 0 {
+			memTableBytes = cluster.DefaultKVMemTableBytes
+		}
+		if err := cluster.ValidateKVCacheBudget(
+			cacheBytes,
+			int64(memTableBytes),
+			c.estimateKVReplicasPerNode(),
+			cluster.DefaultMinKVBlockCacheBytes,
+		); err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
 		}
 	}
 	if c.ReportInterval < 0 {
@@ -323,12 +354,37 @@ func (c Config) effectiveRF() int {
 	return 1
 }
 
+func (c Config) estimateKVReplicasPerNode() int {
+	if c.KVShardCount <= 0 {
+		return 0
+	}
+	rf := c.effectiveRF()
+	nodes := c.effectiveBootstrapExpect()
+	if nodes < rf {
+		nodes = rf
+	}
+	if nodes <= 0 {
+		return 1
+	}
+	est := (c.KVShardCount*rf + nodes - 1) / nodes
+	if est < 1 {
+		est = 1
+	}
+	return est
+}
+
 func (c Config) withDefaults() Config {
 	if c.Metrics == "" {
 		c.Metrics = MetricsPrometheus
 	}
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = defaultDrainTimeout
+	}
+	if c.KVCacheBytes == 0 {
+		c.KVCacheBytes = cluster.DefaultKVCacheBytes
+	}
+	if c.KVMemTableBytes == 0 {
+		c.KVMemTableBytes = cluster.DefaultKVMemTableBytes
 	}
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
@@ -667,6 +723,9 @@ func (s *Store) startLocked(ctx context.Context) error {
 		KeyTTL:          cfg.KeyTTL,
 		ClaimTTL:        cfg.ClaimTTL,
 		EngineOpts:      cfg.EngineOpts,
+		KVUseMemEngine:  cfg.KVUseMemEngine,
+		KVCacheBytes:    cfg.KVCacheBytes,
+		KVMemTableBytes: cfg.KVMemTableBytes,
 		AckTimeout:      cfg.AckTimeout,
 	}
 	node, err := cluster.NewNode(nodeCfg)

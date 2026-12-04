@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -68,6 +70,19 @@ type NodeConfig struct {
 
 	EngineOpts []engine.Option
 
+	KVUseMemEngine             bool
+	KVCacheBytes               int64
+	KVSharedCache              *pebble.Cache
+	KVMemTableBytes            int
+	KVMinBlockCacheBytes       int64
+	KVOverlayBytes             int64
+	KVOverlayPressureBytes     int64
+	KVCommitPersistInterval    time.Duration
+	KVCommitPersistMinInterval time.Duration
+	KVSweepInterval            time.Duration
+	KVSweepBatchLimit          int
+	KVPebbleFS                 vfs.FS
+
 	CatchupBandwidthBytesPerSec int64
 	AckTimeout                  time.Duration
 	SlowFollowerThresholdUS     uint64
@@ -88,7 +103,7 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	if c.ReportInterval <= 0 {
 		c.ReportInterval = defaultNodeReportInterval
 	}
-	return c
+	return c.withKVDefaults()
 }
 
 // reclaimableStore is implemented by shard stores that advance their
@@ -108,6 +123,7 @@ type mountedShard struct {
 	kind      ShardKind
 	eng       *engine.Engine
 	idem      *IdemStore
+	kv        *KVShard
 	store     shardStore
 	snap      FileSnapshotStore
 	reclaimer *DeferredReclaimer
@@ -134,6 +150,9 @@ func (ms *mountedShard) mountedStore() shardStore {
 	}
 	if ms.idem != nil {
 		return ms.idem
+	}
+	if ms.kv != nil {
+		return ms.kv
 	}
 	return nil
 }
@@ -197,7 +216,12 @@ type Node struct {
 	nodeCtx         context.Context
 	nodeCancel      context.CancelFunc
 	reportWakeCh    chan struct{}
+	kvPersistWakeCh chan struct{}
 	tombstoneCh     chan engine.DeletedTombstoneInfo
+
+	kvCacheMu     sync.Mutex
+	kvSharedCache *pebble.Cache
+	kvOwnedCache  bool
 
 	bgWG sync.WaitGroup
 }
@@ -216,6 +240,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.ClaimTTL <= 0 || cfg.ClaimTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.ClaimTTL must be > 0 (got %v): %w", cfg.ClaimTTL, statestore.ErrInvalidArg)
+	}
+	if err := cfg.validateKVConfig(); err != nil {
+		return nil, err
 	}
 	cfg = cfg.withDefaults()
 
@@ -267,6 +294,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		nodeCtx:         nodeCtx,
 		nodeCancel:      nodeCancel,
 		reportWakeCh:    make(chan struct{}, 1),
+		kvPersistWakeCh: make(chan struct{}, 1),
 		tombstoneCh:     make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneQueue),
 	}
 	for range defaultIdemTombstoneWorkers {
@@ -394,6 +422,12 @@ func (n *Node) Start(ctx context.Context) error {
 		if !n.startBGGoroutine(func() { n.walReclaimLoop(n.nodeCtx) }) {
 			return ErrReplicaClosed
 		}
+	}
+	if !n.startBGGoroutine(func() { n.kvCommitPersistLoop(n.nodeCtx) }) {
+		return ErrReplicaClosed
+	}
+	if !n.startBGGoroutine(func() { n.kvSweepLoop(n.nodeCtx) }) {
+		return ErrReplicaClosed
 	}
 	return nil
 }
@@ -1186,7 +1220,9 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		repCfg.IdemStore = idem
 
 	case ShardKindKV:
-		return nil, fmt.Errorf("%w: kv shard %d mounting is not yet configured on Node", ErrInvalidCommand, sr.ShardID)
+		if err := n.mountKVShard(sr, coldFS, ms, &repCfg); err != nil {
+			return nil, err
+		}
 
 	default:
 		return nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, sr.Kind, sr.ShardID)
@@ -1436,6 +1472,7 @@ func (n *Node) Close() error {
 			firstErr = err
 		}
 	}
+	n.closeKVCache()
 	if n.walCoord != nil {
 		if err := n.walCoord.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -1974,6 +2011,10 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
 		}
 		return n.handleIdemLookup(ctx, msgID, req)
+
+	case MsgKVGet, MsgKVSet, MsgKVDelete, MsgKVExtend,
+		MsgKVListPush, MsgKVListPeek, MsgKVListRemove, MsgKVListClear, MsgKVListStat:
+		return n.handleKVClientRPC(ctx, msgID, payload)
 
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)), nil

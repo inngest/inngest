@@ -55,8 +55,18 @@ const (
 	MsgDeferOp            uint8 = 49
 	MsgInboxOp            uint8 = 50
 	MsgFinalizationClaim  uint8 = 51
-	MsgIdemClaim          uint8 = 52
-	MsgIdemLookup         uint8 = 53
+	MsgIdemClaim  uint8 = 52
+	MsgIdemLookup uint8 = 53
+	MsgKVGet      uint8 = 54
+	// Wire ID 55 is MsgIncrementMetadataSize (defined in client_codec.go).
+	MsgKVSet        uint8 = 56
+	MsgKVDelete     uint8 = 57
+	MsgKVExtend     uint8 = 58
+	MsgKVListPush   uint8 = 59
+	MsgKVListPeek   uint8 = 60
+	MsgKVListRemove uint8 = 61
+	MsgKVListClear  uint8 = 62
+	MsgKVListStat   uint8 = 63
 
 	// Coordinator & Routing RPCs (64..95).
 	MsgReportReq               uint8 = 64

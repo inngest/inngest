@@ -8,6 +8,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -113,6 +114,13 @@ const (
 	WireErrCatchupStalled
 	WireErrCatchupAborted
 	WireErrTransferInProgress
+
+	// KV store sentinels.
+	WireErrKVConflict
+	WireErrKVFull
+	WireErrKVTooLarge
+	WireErrKVOverlayFull
+	WireErrKVInvalidKey
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -268,6 +276,16 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrCatchupAborted, Msg: err.Error()}
 	case errors.Is(err, ErrTransferInProgress):
 		return WireError{Code: WireErrTransferInProgress, Msg: err.Error()}
+	case errors.Is(err, kvstore.ErrConflict):
+		return WireError{Code: WireErrKVConflict, Msg: err.Error()}
+	case errors.Is(err, kvstore.ErrFull):
+		return WireError{Code: WireErrKVFull, Msg: err.Error()}
+	case errors.Is(err, kvstore.ErrTooLarge):
+		return WireError{Code: WireErrKVTooLarge, Msg: err.Error()}
+	case errors.Is(err, kvstore.ErrOverlayFull):
+		return WireError{Code: WireErrKVOverlayFull, Msg: err.Error()}
+	case errors.Is(err, kvstore.ErrInvalidKey):
+		return WireError{Code: WireErrKVInvalidKey, Msg: err.Error()}
 	default:
 		return WireError{Code: WireErrGeneric, Msg: err.Error()}
 	}
@@ -393,6 +411,16 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(ErrCatchupAborted, we.Msg)
 	case WireErrTransferInProgress:
 		return wrapSentinel(ErrTransferInProgress, we.Msg)
+	case WireErrKVConflict:
+		return wrapSentinel(kvstore.ErrConflict, we.Msg)
+	case WireErrKVFull:
+		return wrapSentinel(kvstore.ErrFull, we.Msg)
+	case WireErrKVTooLarge:
+		return wrapSentinel(kvstore.ErrTooLarge, we.Msg)
+	case WireErrKVOverlayFull:
+		return wrapSentinel(kvstore.ErrOverlayFull, we.Msg)
+	case WireErrKVInvalidKey:
+		return wrapSentinel(kvstore.ErrInvalidKey, we.Msg)
 	default:
 		if we.Msg == "" {
 			return errors.New("cluster: remote error")

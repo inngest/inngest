@@ -32,10 +32,39 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	require.ErrorContains(t, cfg.Validate(), "KVShardCount")
 
 	cfg.KVShardCount = 1
-	require.ErrorContains(t, cfg.Validate(), "kv shards are not yet mountable on cluster nodes")
-	cfg.KVShardCount = 24
-	require.ErrorContains(t, cfg.Validate(), "kv shards are not yet mountable on cluster nodes")
+	require.NoError(t, cfg.Validate())
 
+	cfg.KVCacheBytes = 128 << 20
+	require.ErrorContains(t, cfg.Validate(), "kv cache")
+
+	cfg.KVCacheBytes = 0
+	cfg.KVShardCount = 24
+	// 24 replicas on 1 node require 24*2*20 MiB + 256 MiB = 1216 MiB > default 1 GiB.
+	require.ErrorContains(t, cfg.Validate(), "kv cache")
+
+	cfg.KVCacheBytes = 2 << 30
+	require.NoError(t, cfg.Validate())
+
+	cfg.KVCacheBytes = 0
+	cfg.BootstrapExpect = 3
+	cfg.ReplicationFactor = 2
+	// ceil(24*2/3) = 16 replicas/node -> 16*40 MiB + 256 MiB = 896 MiB <= 1 GiB.
+	require.NoError(t, cfg.Validate())
+
+	cfg.BootstrapExpect = 0
+	cfg.ReplicationFactor = 1
+	cfg.KVUseMemEngine = true
+	require.NoError(t, cfg.Validate())
+
+	cfg.KVUseMemEngine = false
+	cfg.KVCacheBytes = -1
+	require.ErrorContains(t, cfg.Validate(), "KVCacheBytes")
+
+	cfg.KVCacheBytes = 0
+	cfg.KVMemTableBytes = -1
+	require.ErrorContains(t, cfg.Validate(), "KVMemTableBytes")
+
+	cfg.KVMemTableBytes = 0
 	cfg.KVShardCount = 0
 	require.NoError(t, cfg.Validate())
 }

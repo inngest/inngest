@@ -975,12 +975,14 @@ func TestKVPrereqFailClosedSwitches(t *testing.T) {
 	_, statErr = os.Stat(filepath.Join(dataDir, "shard-8"))
 	require.True(t, os.IsNotExist(statErr), "unknown shard kind must not create directories")
 
-	// mountShard returns explicit error for ShardKindKV (never opens a run engine)
-	// and for unknown ShardKind(99).
-	_, err = n.mountShard(ShardRow{ShardID: 9, Kind: ShardKindKV})
-	require.ErrorIs(t, err, ErrInvalidCommand)
+	// mountShard mounts a KVShard for ShardKindKV (never opens a run engine)
+	// and fails closed for unknown ShardKind(99).
+	ms9, err := n.mountShard(ShardRow{ShardID: 9, Kind: ShardKindKV})
+	require.NoError(t, err)
+	require.NotNil(t, ms9)
 	require.Nil(t, n.Engine(9))
-	require.Nil(t, n.Replica(9))
+	require.NotNil(t, n.KVShard(9))
+	require.NotNil(t, n.Replica(9))
 
 	_, err = n.mountShard(ShardRow{ShardID: 10, Kind: ShardKind(99)})
 	require.ErrorIs(t, err, ErrInvalidCommand)
