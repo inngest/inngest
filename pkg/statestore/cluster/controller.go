@@ -956,10 +956,19 @@ func (c *Controller) antiFlapHealthyLatencyUS(kind ShardKind) uint64 {
 	return c.cfg.AntiFlapHealthyLatencyUS
 }
 
+// CanMarkNodeDegraded reports whether marking nodeID degraded leaves a strict
+// majority of active (non-removed, non-draining) nodes healthy both cluster-wide
+// and within every shard-kind pool served by nodeID.
+func (c *Controller) CanMarkNodeDegraded(t *Table, nodeID string) bool {
+	return c.canMarkNodeDegraded(t, nodeID)
+}
+
 // canMarkNodeDegraded reports whether marking nodeID degraded leaves a strict
-// majority of active (non-removed, non-draining) nodes healthy and non-degraded.
-// This prevents a cluster-wide latency event from cascade-quarantining every
-// node and permanently wedging ISR expansion.
+// majority of active (non-removed, non-draining) nodes healthy and non-degraded
+// both globally and within every active shard-kind pool served by nodeID. This
+// prevents a latency event from cascade-quarantining an entire dedicated shard
+// pool (for example, a smaller KV pool in a mixed-pool cluster) and permanently
+// wedging ISR expansion or replica replacement.
 func (c *Controller) canMarkNodeDegraded(t *Table, nodeID string) bool {
 	if t == nil {
 		return false
@@ -979,11 +988,71 @@ func (c *Controller) canMarkNodeDegraded(t *Table, nodeID string) bool {
 			healthyCount++
 		}
 	}
-	if totalActive <= 1 {
+	if totalActive <= 1 || healthyCount-1 < totalActive/2+1 {
 		return false
 	}
-	minHealthy := totalActive/2 + 1
-	return healthyCount-1 >= minHealthy
+
+	allKinds := [3]ShardKind{ShardKindRun, ShardKindIdem, ShardKindKV}
+	var kindsToCheck [3]ShardKind
+	nKinds := 0
+	for _, kind := range allKinds {
+		if target.ShardKinds.Accepts(kind) && tableHasShardKind(t, kind) {
+			kindsToCheck[nKinds] = kind
+			nKinds++
+		}
+	}
+	if nKinds == 0 {
+		for _, kind := range allKinds {
+			if target.ShardKinds.Accepts(kind) {
+				kindsToCheck[nKinds] = kind
+				nKinds++
+			}
+		}
+	}
+	if nKinds == 0 {
+		return false
+	}
+
+	for _, kind := range kindsToCheck[:nKinds] {
+		poolActive := 0
+		poolHealthy := 0
+		for _, n := range t.Nodes {
+			if n.Removed || n.Drain || !n.ShardKinds.Accepts(kind) {
+				continue
+			}
+			poolActive++
+			if !n.Degraded {
+				poolHealthy++
+			}
+		}
+		if poolActive <= 1 || poolHealthy-1 < poolActive/2+1 {
+			return false
+		}
+	}
+	return true
+}
+
+func tableHasShardKind(t *Table, kind ShardKind) bool {
+	switch kind {
+	case ShardKindRun:
+		if len(t.RunShardIDs) > 0 {
+			return true
+		}
+	case ShardKindIdem:
+		if len(t.IdemShardIDs) > 0 {
+			return true
+		}
+	case ShardKindKV:
+		if len(t.KVShardIDs) > 0 {
+			return true
+		}
+	}
+	for _, s := range t.Shards {
+		if s.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // isClusterWideLatencySpike reports whether multiple distinct live follower

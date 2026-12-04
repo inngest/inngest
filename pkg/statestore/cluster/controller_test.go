@@ -2,6 +2,7 @@ package cluster_test
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -1368,4 +1369,402 @@ func TestClusterWideLatencySpikeBlocksShrinkAndDegradeCascade(t *testing.T) {
 	n2Row, _ := coord.Table().Node("n2")
 	require.False(t, n1Row.Degraded, "majority healthy nodes must be preserved")
 	require.False(t, n2Row.Degraded, "2nd node on 3-node cluster must not be auto-degraded")
+}
+
+func TestCanMarkNodeDegradedPerShardKindPool(t *testing.T) {
+	ctx := context.Background()
+	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+
+	setDegraded := func(t *testing.T, coord *cluster.MemCoordinator, nodeID string, degraded bool) {
+		t.Helper()
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:     cluster.CmdSetNodeDegraded,
+			NodeID:   nodeID,
+			Degraded: &degraded,
+		})
+		require.NoError(t, err)
+	}
+
+	t.Run("mixed dedicated pools 5 run-only and 3 KV-only", func(t *testing.T) {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		nodes := []cluster.NodeRow{
+			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+			{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+			{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+			{ID: "r5", Addr: "r5:9001", AZ: "az-b", BootID: "br5", Voter: true, ShardKinds: runOnly},
+			{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+			{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+			{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 4,
+			NumKVShards:  3,
+		})
+		require.NoError(t, err)
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+		// First KV node can be marked degraded (leaves 2/3 KV healthy, 7/8 global).
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"))
+		setDegraded(t, coord, "k1", true)
+
+		// Second KV node must be blocked (would leave 1/3 KV < 2 even though global is 6/8 >= 5).
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"), "already degraded node must return false")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "second KV node must be blocked to preserve KV pool majority")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k3"), "third KV node must be blocked to preserve KV pool majority")
+
+		// Run-only pool (5 nodes) can still degrade up to 2 nodes (leaving 3/5 run, 2/3 KV, 5/8 global).
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"))
+		setDegraded(t, coord, "r1", true)
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r2"))
+		setDegraded(t, coord, "r2", true)
+
+		// Third run-only node must be blocked (would leave 2/5 run < 3 and 4/8 global < 5).
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r3"))
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"))
+	})
+
+	t.Run("overlapping multi-kind node alongside dedicated pools", func(t *testing.T) {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		// Run pool = {r1, r2, m1} (size 3, minHealthy 2).
+		// KV pool  = {k1, k2, m1} (size 3, minHealthy 2).
+		nodes := []cluster.NodeRow{
+			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+			{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+			{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+			{ID: "m1", Addr: "m1:9001", AZ: "az-c", BootID: "bm1", Voter: true, ShardKinds: 0},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           2,
+			NumRunShards: 2,
+			NumKVShards:  2,
+		})
+		require.NoError(t, err)
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+		// Initially m1 serves both active pools at 3/3 healthy, so degrading m1 is allowed.
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "m1"))
+
+		// Once k1 is degraded (KV pool 2/3, Run pool 3/3, global 4/5), degrading m1 must be
+		// blocked because it would drop the KV pool to 1/3 healthy.
+		setDegraded(t, coord, "k1", true)
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "m1"), "multi-kind node must respect KV pool majority")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"))
+
+		// Run pool still has 3/3 healthy ({r1, r2, m1}), so r1 can still degrade (leaving Run 2/3, KV 2/3, global 3/5).
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"))
+		setDegraded(t, coord, "r1", true)
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r2"))
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "m1"))
+
+		// Recover k1 and r1, then degrade m1: both pools drop to 2/3, blocking any further degrade.
+		setDegraded(t, coord, "k1", false)
+		setDegraded(t, coord, "r1", false)
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "m1"))
+		setDegraded(t, coord, "m1", true)
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"), "Run pool already at 2/3 after multi-kind node degraded")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"), "KV pool already at 2/3 after multi-kind node degraded")
+	})
+
+	t.Run("unused shard kind does not falsely block multi-kind node", func(t *testing.T) {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		// 4 run-only nodes + 1 ShardKinds==0 node in a run-only cluster (0 KV shards, 0 Idem shards).
+		nodes := []cluster.NodeRow{
+			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+			{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+			{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+			{ID: "m1", Addr: "m1:9001", AZ: "az-b", BootID: "bm1", Voter: true, ShardKinds: 0},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           2,
+			NumRunShards: 4,
+			NumKVShards:  0,
+		})
+		require.NoError(t, err)
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+		// m1 is the sole node accepting KV/Idem, but 0 KV/Idem shards exist, so only the active
+		// 5-node Run pool governs degradation.
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "m1"))
+		setDegraded(t, coord, "m1", true)
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"))
+		setDegraded(t, coord, "r1", true)
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r2"))
+	})
+
+	t.Run("empty shard lists fall back to accepted shard kinds", func(t *testing.T) {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+		// Mixed pools with no shards provisioned yet.
+		tbl := cluster.NewTable()
+		for _, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
+			tbl.Nodes[id] = cluster.NodeRow{ID: id, ShardKinds: runOnly}
+		}
+		for _, id := range []string{"k1", "k2", "k3"} {
+			tbl.Nodes[id] = cluster.NodeRow{ID: id, ShardKinds: kvOnly}
+		}
+		require.True(t, ctrl.CanMarkNodeDegraded(tbl, "k1"))
+		k1 := tbl.Nodes["k1"]
+		k1.Degraded = true
+		tbl.Nodes["k1"] = k1
+		require.False(t, ctrl.CanMarkNodeDegraded(tbl, "k2"), "KV pool fallback must still protect 2/3 majority when no shards exist")
+		require.True(t, ctrl.CanMarkNodeDegraded(tbl, "r1"))
+
+		// Homogeneous 3-node ShardKinds==0 table with 0 shards.
+		hom := cluster.NewTable()
+		for _, id := range []string{"n1", "n2", "n3"} {
+			hom.Nodes[id] = cluster.NodeRow{ID: id, ShardKinds: 0}
+		}
+		require.True(t, ctrl.CanMarkNodeDegraded(hom, "n1"))
+		n1 := hom.Nodes["n1"]
+		n1.Degraded = true
+		hom.Nodes["n1"] = n1
+		require.False(t, ctrl.CanMarkNodeDegraded(hom, "n2"))
+	})
+
+	t.Run("draining and removed nodes excluded from pool majority", func(t *testing.T) {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		nodes := []cluster.NodeRow{
+			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+			{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+			{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+			{ID: "r5", Addr: "r5:9001", AZ: "az-b", BootID: "br5", Voter: true, ShardKinds: runOnly},
+			{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+			{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+			{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           2,
+			NumRunShards: 4,
+			NumKVShards:  3,
+		})
+		require.NoError(t, err)
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+		// Draining k3 leaves only 2 active KV nodes (k1, k2); neither may be auto-degraded.
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:   cluster.CmdSetNodeDegraded,
+			NodeID: "k3",
+			Drain:  new(true),
+		})
+		require.NoError(t, err)
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"), "draining k3 reduces active KV pool to 2")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"))
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"), "Run pool still has 5 active nodes")
+	})
+}
+
+func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+
+	nodes := []cluster.NodeRow{
+		{ID: "r1", Addr: "r1:9001", AZ: "us-east-2c", BootID: "br1", Voter: true, ShardKinds: runOnly},
+		{ID: "r2", Addr: "r2:9001", AZ: "us-east-2c", BootID: "br2", Voter: true, ShardKinds: runOnly},
+		{ID: "r3", Addr: "r3:9001", AZ: "us-east-2c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+		{ID: "r4", Addr: "r4:9001", AZ: "us-east-2c", BootID: "br4", Voter: true, ShardKinds: runOnly},
+		{ID: "r5", Addr: "r5:9001", AZ: "us-east-2c", BootID: "br5", Voter: true, ShardKinds: runOnly},
+		{ID: "k1", Addr: "k1:9001", AZ: "us-east-2c", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+		{ID: "k2", Addr: "k2:9001", AZ: "us-east-2c", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+		{ID: "k3", Addr: "k3:9001", AZ: "us-east-2c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 10,
+		NumKVShards:  9,
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapMaxShrinks:     2,
+		AntiFlapCooldown:       5 * time.Second,
+	})
+
+	for sid, sh := range coord.Table().Shards {
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	reportCluster := func(tick uint64, slowFollower string, slowAckUS uint64) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for sid, sh := range tbl.Shards {
+				if !slices.Contains(sh.Replicas, n.ID) {
+					continue
+				}
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == slowFollower {
+							acks[peer] = slowAckUS
+						} else {
+							acks[peer] = 2_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				} else {
+					shards[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Term:            sh.Term,
+						Role:            "follower",
+						DurableLSN:      tick * 100,
+						CommittedLSN:    tick * 100,
+						AppliedLSN:      tick * 100,
+						LocalApplyP99US: 2_000,
+					}
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// 1. Slow outlier KV node k3 is shrunk and auto-marked Degraded via Step
+	//    (leaves 2/3 KV healthy: k1, k2).
+	var tick uint64
+	for range 15 {
+		tick++
+		clk.Advance(time.Second)
+		reportCluster(tick, "k3", 800_000)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	k3Row, _ := coord.Table().Node("k3")
+	require.True(t, k3Row.Degraded, "first slow KV node k3 should be quarantined")
+
+	// 2. Drive ProposeLatencyShrink directly on >=2 KV shards where k2 is an
+	//    InSync follower so k2 crosses AntiFlapMaxShrinks while k3 is degraded.
+	tick++
+	clk.Advance(time.Second)
+	reportCluster(tick, "k2", 800_000)
+	shrunkK2Shards := make([]uint32, 0, 2)
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		if sh.Primary != "k2" && slices.Contains(sh.InSync, "k2") {
+			pErr := ctrl.ProposeLatencyShrink(ctx, sid, "k2", sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch)
+			if pErr == nil {
+				shrunkK2Shards = append(shrunkK2Shards, sid)
+			}
+			if len(shrunkK2Shards) >= 2 {
+				break
+			}
+		}
+	}
+	require.GreaterOrEqual(t, len(shrunkK2Shards), 2, "expected k2 to undergo >=2 latency shrinks to exercise quarantine guard")
+
+	// Also run sustained Step ticks with k2 slow.
+	for range 15 {
+		tick++
+		clk.Advance(time.Second)
+		reportCluster(tick, "k2", 800_000)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	// KV pool MUST still have >=2 healthy non-degraded nodes (k1 and k2), even
+	// though all 5 run-only nodes are healthy (global healthy count = 7/8).
+	k1Row, _ := coord.Table().Node("k1")
+	k2Row, _ := coord.Table().Node("k2")
+	require.False(t, k1Row.Degraded, "k1 must stay healthy")
+	require.False(t, k2Row.Degraded, "second KV node k2 must not be auto-degraded in 5-run + 3-KV cluster")
+
+	// After cooldown and healthy reports, k2 remains eligible for ISR expansion
+	// so the KV pool is never permanently wedged.
+	clk.Advance(6 * time.Second)
+	tick++
+	reportCluster(tick, "", 0)
+	require.True(t, ctrl.CanExpandInSync("k2", shrunkK2Shards[0], clk.MonoNow()), "healthy KV node k2 must remain eligible for ISR expansion")
+	require.True(t, ctrl.CanExpandInSync("k1", shrunkK2Shards[0], clk.MonoNow()), "healthy KV node k1 must remain eligible for ISR expansion")
+
+	// 3. Verify run-only pool can still auto-degrade up to 2 of 5 nodes while
+	//    blocking the 3rd run-only node and preserving >=2 healthy KV nodes.
+	for _, slowRun := range []string{"r4", "r5", "r3"} {
+		for range 15 {
+			tick++
+			clk.Advance(time.Second)
+			reportCluster(tick, slowRun, 50_000) // 50ms > 8ms run threshold
+			require.NoError(t, ctrl.Step(ctx))
+		}
+	}
+	tbl := coord.Table()
+	healthyKV := 0
+	for _, id := range []string{"k1", "k2", "k3"} {
+		if n, ok := tbl.Node(id); ok && !n.Degraded {
+			healthyKV++
+		}
+	}
+	require.GreaterOrEqual(t, healthyKV, 2, "KV pool must retain strict majority (>=2) healthy nodes")
+
+	healthyRun := 0
+	for _, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
+		if n, ok := tbl.Node(id); ok && !n.Degraded {
+			healthyRun++
+		}
+	}
+	require.Equal(t, 3, healthyRun, "5-node run pool should allow degrading 2 slow nodes and block the 3rd (leaving 3/5)")
 }
