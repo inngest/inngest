@@ -6330,7 +6330,7 @@ func (e *executor) createMetadataSpan(ctx context.Context, runCtx execution.RunC
 		attrs = tracing.GeneratorAttrs(op)
 		attempt := runCtx.AttemptCount()
 		meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
-		if op.Op == enums.OpcodeStepError && IsStepRetryable(op, runCtx) {
+		if isRetriedStepError(op, runCtx) {
 			parent = tracing.RetryStepSpanRefFromMetadataAndStepID(runMD, op.ID, attempt)
 		} else {
 			parent = tracing.FinalizedStepSpanRefFromMetadataAndStepID(runMD, op.ID)
@@ -6481,6 +6481,9 @@ func (e *executor) emitStepSpan(ctx context.Context, runCtx execution.RunContext
 		if gen.Error != nil {
 			if IsStepRetryable(gen, runCtx) {
 				meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusErrored))
+				// Same as OpcodeStepError: each retried attempt gets its own
+				// span, else every attempt overwrites the last one.
+				seed = tracing.RetryStepDynamicSeed(gen.ID, attempt)
 			} else {
 				meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusFailed))
 			}
