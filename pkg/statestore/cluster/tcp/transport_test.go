@@ -1895,3 +1895,130 @@ func TestLoopbackOnlyEnforcement(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPClientCancelPropagatesAndFreesBulkHandlers(t *testing.T) {
+	if def := (Config{}).withDefaults(); def.MaxConcurrentBulkHandlers != 256 {
+		t.Fatalf("default MaxConcurrentBulkHandlers = %d, want 256", def.MaxConcurrentBulkHandlers)
+	}
+
+	const abandonedCount = 70
+	var (
+		stalledActive    atomic.Int32
+		stalledCancelled atomic.Int32
+		stalledEntered   atomic.Int32
+		ctrlCancelled    atomic.Int32
+		ctrlEntered      = make(chan struct{}, 1)
+	)
+
+	_, addr := startEchoServer(t, Config{}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		switch msgID {
+		case 54: // Stalled bulk read
+			stalledActive.Add(1)
+			stalledEntered.Add(1)
+			defer stalledActive.Add(-1)
+			<-ctx.Done()
+			stalledCancelled.Add(1)
+			return 0, nil, ctx.Err()
+		case 56: // Healthy bulk RPC
+			return msgID, payload, nil
+		case 63: // Stalled control RPC
+			ctrlEntered <- struct{}{}
+			<-ctx.Done()
+			ctrlCancelled.Add(1)
+			return 0, nil, ctx.Err()
+		default:
+			return msgID, payload, nil
+		}
+	})
+
+	cli := New(Config{})
+	defer func() { _ = cli.Close() }()
+
+	// Warm up streams.
+	if _, _, err := cli.CallBulk(context.Background(), addr, 56, []byte("warm")); err != nil {
+		t.Fatalf("warmup CallBulk failed: %v", err)
+	}
+
+	// Launch 70 stalled bulk reads with a short client timeout. Even while all
+	// 70 are in flight, a healthy bulk read must succeed immediately because
+	// defaultMaxConcurrentBulkHandlers has headroom above 64.
+	var wg sync.WaitGroup
+	errCh := make(chan error, abandonedCount)
+	for i := range abandonedCount {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+			defer cancel()
+			_, _, err := cli.CallBulk(cctx, addr, 54, fmt.Appendf(nil, "stalled-%d", n))
+			if !errors.Is(err, context.DeadlineExceeded) {
+				errCh <- fmt.Errorf("stalled-%d: got %v, want DeadlineExceeded", n, err)
+			}
+		}(i)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for stalledEntered.Load() < abandonedCount && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Healthy bulk RPC succeeds while stalled reads are active.
+	hctx, hcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	_, resp, err := cli.CallBulk(hctx, addr, 56, []byte("healthy-during-stall"))
+	hcancel()
+	if err != nil || string(resp) != "healthy-during-stall" {
+		t.Fatalf("healthy CallBulk failed during stalled reads: err=%v resp=%q", err, resp)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Client timeouts must propagate flagCancel to the server so all 70 stalled
+	// handlers exit promptly and release their bulk handler slots.
+	deadline = time.Now().Add(2 * time.Second)
+	for (stalledActive.Load() > 0 || stalledCancelled.Load() < abandonedCount) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := stalledActive.Load(); got != 0 {
+		t.Fatalf("expected 0 active stalled bulk handlers after client cancel, got %d (cancelled=%d)",
+			got, stalledCancelled.Load())
+	}
+	if got := stalledCancelled.Load(); got != abandonedCount {
+		t.Fatalf("expected %d cancelled bulk handlers, got %d", abandonedCount, got)
+	}
+
+	// Verify control-lane cancellation propagation as well.
+	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
+	ctrlDone := make(chan error, 1)
+	go func() {
+		_, _, callErr := cli.Call(ctrlCtx, addr, 63, []byte("stalled-ctrl"))
+		ctrlDone <- callErr
+	}()
+	select {
+	case <-ctrlEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control handler never entered")
+	}
+	ctrlCancel()
+	if err := <-ctrlDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("control Call got %v, want context.Canceled", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for ctrlCancelled.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ctrlCancelled.Load() != 1 {
+		t.Fatalf("expected control handler ctx to be cancelled, count=%d", ctrlCancelled.Load())
+	}
+
+	// Both lanes remain healthy after cancellations.
+	if _, resp, err := cli.CallBulk(context.Background(), addr, 56, []byte("post-cancel-bulk")); err != nil || string(resp) != "post-cancel-bulk" {
+		t.Fatalf("post-cancel CallBulk failed: err=%v resp=%q", err, resp)
+	}
+	if _, resp, err := cli.Call(context.Background(), addr, 56, []byte("post-cancel-ctrl")); err != nil || string(resp) != "post-cancel-ctrl" {
+		t.Fatalf("post-cancel Call failed: err=%v resp=%q", err, resp)
+	}
+}

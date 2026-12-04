@@ -732,23 +732,26 @@ func TestKVClientWireSentinelErrorsPreserveErrorsIs(t *testing.T) {
 	listKey := testKVKey(t, kvstore.KindList, 2, "ns", "err_list")
 
 	cases := []struct {
-		name     string
-		sentinel error
-		call     func(c *Client) error
-		encode   func(we WireError) (uint8, []byte, error)
+		name      string
+		sentinel  error
+		wantCalls int
+		call      func(c *Client) error
+		encode    func(we WireError) (uint8, []byte, error)
 	}{
 		{
-			name:     "ErrNotFound",
-			sentinel: kvstore.ErrNotFound,
-			call:     func(c *Client) error { _, _, err := c.KVGet(context.Background(), valKey); return err },
+			name:      "ErrNotFound",
+			sentinel:  kvstore.ErrNotFound,
+			wantCalls: 1,
+			call:      func(c *Client) error { _, _, err := c.KVGet(context.Background(), valKey); return err },
 			encode: func(we WireError) (uint8, []byte, error) {
 				b, err := EncodeKVGetResp(KVGetResp{Err: we})
 				return MsgKVGet, b, err
 			},
 		},
 		{
-			name:     "ErrConflict",
-			sentinel: kvstore.ErrConflict,
+			name:      "ErrConflict",
+			sentinel:  kvstore.ErrConflict,
+			wantCalls: 1,
 			call: func(c *Client) error {
 				_, err := c.KVSet(context.Background(), kvstore.SetReq{Key: valKey})
 				return err
@@ -759,8 +762,9 @@ func TestKVClientWireSentinelErrorsPreserveErrorsIs(t *testing.T) {
 			},
 		},
 		{
-			name:     "ErrFull",
-			sentinel: kvstore.ErrFull,
+			name:      "ErrFull",
+			sentinel:  kvstore.ErrFull,
+			wantCalls: 1,
 			call: func(c *Client) error {
 				_, err := c.KVListPush(context.Background(), kvstore.PushReq{Key: listKey, Item: kvstore.Item{ID: "i1"}})
 				return err
@@ -771,8 +775,9 @@ func TestKVClientWireSentinelErrorsPreserveErrorsIs(t *testing.T) {
 			},
 		},
 		{
-			name:     "ErrTooLarge",
-			sentinel: kvstore.ErrTooLarge,
+			name:      "ErrTooLarge",
+			sentinel:  kvstore.ErrTooLarge,
+			wantCalls: 1,
 			call: func(c *Client) error {
 				_, err := c.KVSet(context.Background(), kvstore.SetReq{Key: valKey})
 				return err
@@ -783,18 +788,20 @@ func TestKVClientWireSentinelErrorsPreserveErrorsIs(t *testing.T) {
 			},
 		},
 		{
-			name:     "ErrOverlayFull",
-			sentinel: kvstore.ErrOverlayFull,
-			call:     func(c *Client) error { return c.KVDelete(context.Background(), kvstore.DeleteReq{Key: valKey}) },
+			name:      "ErrOverlayFull",
+			sentinel:  kvstore.ErrOverlayFull,
+			wantCalls: 5, // 1 initial attempt + MaxRetries(4) retries
+			call:      func(c *Client) error { return c.KVDelete(context.Background(), kvstore.DeleteReq{Key: valKey}) },
 			encode: func(we WireError) (uint8, []byte, error) {
 				b, err := EncodeKVDeleteResp(KVDeleteResp{Err: we})
 				return MsgKVDelete, b, err
 			},
 		},
 		{
-			name:     "ErrInvalidKey",
-			sentinel: kvstore.ErrInvalidKey,
-			call:     func(c *Client) error { _, err := c.KVListStat(context.Background(), listKey); return err },
+			name:      "ErrInvalidKey",
+			sentinel:  kvstore.ErrInvalidKey,
+			wantCalls: 1,
+			call:      func(c *Client) error { _, err := c.KVListStat(context.Background(), listKey); return err },
 			encode: func(we WireError) (uint8, []byte, error) {
 				b, err := EncodeKVListStatResp(KVListStatResp{Err: we})
 				return MsgKVListStat, b, err
@@ -816,8 +823,8 @@ func TestKVClientWireSentinelErrorsPreserveErrorsIs(t *testing.T) {
 			if !errors.Is(err, tc.sentinel) {
 				t.Fatalf("got err=%v, want errors.Is(..., %v)", err, tc.sentinel)
 			}
-			if calls != 1 {
-				t.Fatalf("domain error %s must not retry: got %d calls", tc.name, calls)
+			if calls != tc.wantCalls {
+				t.Fatalf("domain error %s: got %d calls, want %d", tc.name, calls, tc.wantCalls)
 			}
 		})
 	}
@@ -1011,4 +1018,161 @@ func TestKVClientRejectsOutOfBoundsKeyWithoutPanic(t *testing.T) {
 	if calls := tr.snapshot(); len(calls) != 0 {
 		t.Fatalf("expected 0 RPC calls for invalid key bounds, got %d", len(calls))
 	}
+}
+
+func TestKVClientLocalValueSizeCheck(t *testing.T) {
+	coord, _ := newTestKVCoord(t, 2)
+	valKey := testKVKey(t, kvstore.KindValue, 13, "ns", "oversize_val")
+	listKey := testKVKey(t, kvstore.KindList, 14, "ns", "oversize_list")
+
+	tr := &mockKVTransport{
+		handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+			switch msgID {
+			case MsgKVSet:
+				b, err := EncodeKVSetResp(KVSetResp{Meta: kvstore.Meta{Version: 1, ValueLen: kvstore.MaxValueBytes}})
+				return MsgKVSet, b, err
+			case MsgKVListPush:
+				b, err := EncodeKVListPushResp(KVListPushResp{Pushed: true})
+				return MsgKVListPush, b, err
+			default:
+				return 0, nil, fmt.Errorf("unexpected msgID %d", msgID)
+			}
+		},
+	}
+	client := newTestKVClient(t, tr, coord)
+	ctx := context.Background()
+
+	// 41 MiB (above MaxBulkFrameBytes) and MaxValueBytes+1 must both fail
+	// locally with kvstore.ErrTooLarge and zero RPCs sent.
+	oversized41MiB := make([]byte, 41<<20)
+	for _, sz := range []int{kvstore.MaxValueBytes + 1, 41 << 20} {
+		val := oversized41MiB[:sz]
+		tr.reset()
+		if meta, err := client.KVSet(ctx, kvstore.SetReq{Key: valKey, Value: val}); !errors.Is(err, kvstore.ErrTooLarge) || meta != (kvstore.Meta{}) {
+			t.Fatalf("KVSet(%d bytes): got meta=%+v err=%v, want zero meta and ErrTooLarge", sz, meta, err)
+		}
+		if calls := tr.snapshot(); len(calls) != 0 {
+			t.Fatalf("KVSet(%d bytes) sent %d RPCs, want 0", sz, len(calls))
+		}
+
+		tr.reset()
+		if pushed, err := client.KVListPush(ctx, kvstore.PushReq{
+			Key:  listKey,
+			Item: kvstore.Item{ID: "big", Value: val},
+		}); !errors.Is(err, kvstore.ErrTooLarge) || pushed {
+			t.Fatalf("KVListPush(%d bytes): got pushed=%v err=%v, want false and ErrTooLarge", sz, pushed, err)
+		}
+		if calls := tr.snapshot(); len(calls) != 0 {
+			t.Fatalf("KVListPush(%d bytes) sent %d RPCs, want 0", sz, len(calls))
+		}
+	}
+
+	// Exact MaxValueBytes boundary must still be forwarded to the transport.
+	exactMax := oversized41MiB[:kvstore.MaxValueBytes]
+	tr.reset()
+	if meta, err := client.KVSet(ctx, kvstore.SetReq{Key: valKey, Value: exactMax}); err != nil || meta.ValueLen != kvstore.MaxValueBytes {
+		t.Fatalf("KVSet(MaxValueBytes): got meta=%+v err=%v", meta, err)
+	}
+	if calls := tr.snapshot(); len(calls) != 1 || !calls[0].bulk {
+		t.Fatalf("KVSet(MaxValueBytes) expected 1 bulk RPC, got %+v", calls)
+	}
+
+	tr.reset()
+	if pushed, err := client.KVListPush(ctx, kvstore.PushReq{
+		Key:  listKey,
+		Item: kvstore.Item{ID: "exact", Value: exactMax},
+	}); err != nil || !pushed {
+		t.Fatalf("KVListPush(MaxValueBytes): got pushed=%v err=%v", pushed, err)
+	}
+	if calls := tr.snapshot(); len(calls) != 1 || !calls[0].bulk {
+		t.Fatalf("KVListPush(MaxValueBytes) expected 1 bulk RPC, got %+v", calls)
+	}
+}
+
+func TestKVClientRetriesOnErrOverlayFull(t *testing.T) {
+	coord, _ := newTestKVCoord(t, 2)
+	valKey := testKVKey(t, kvstore.KindValue, 15, "ns", "ovf_val")
+	listKey := testKVKey(t, kvstore.KindList, 16, "ns", "ovf_list")
+
+	t.Run("KVSet_transient_overlay_full_succeeds", func(t *testing.T) {
+		var attempts int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				if attempts <= 2 {
+					b, err := EncodeKVSetResp(KVSetResp{Err: EncodeWireError(kvstore.ErrOverlayFull)})
+					return msgID, b, err
+				}
+				b, err := EncodeKVSetResp(KVSetResp{Meta: kvstore.Meta{Version: 42, ValueLen: 5}})
+				return msgID, b, err
+			},
+		}
+		client := newTestKVClient(t, tr, coord)
+		meta, err := client.KVSet(context.Background(), kvstore.SetReq{Key: valKey, Value: []byte("hello")})
+		if err != nil {
+			t.Fatalf("KVSet retry after transient ErrOverlayFull failed: %v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts)
+		}
+		if meta.Version != 42 || meta.ValueLen != 5 {
+			t.Fatalf("unexpected meta after retry: %+v", meta)
+		}
+	})
+
+	t.Run("KVListPush_transient_overlay_full_succeeds", func(t *testing.T) {
+		var attempts int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				if attempts == 1 {
+					b, err := EncodeKVListPushResp(KVListPushResp{Err: EncodeWireError(kvstore.ErrOverlayFull)})
+					return msgID, b, err
+				}
+				b, err := EncodeKVListPushResp(KVListPushResp{Pushed: true})
+				return msgID, b, err
+			},
+		}
+		client := newTestKVClient(t, tr, coord)
+		pushed, err := client.KVListPush(context.Background(), kvstore.PushReq{
+			Key:  listKey,
+			Item: kvstore.Item{ID: "i1", Value: []byte("payload")},
+		})
+		if err != nil || !pushed {
+			t.Fatalf("KVListPush retry after transient ErrOverlayFull: pushed=%v err=%v", pushed, err)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts)
+		}
+	})
+
+	t.Run("context_cancel_stops_overlay_full_retry", func(t *testing.T) {
+		var attempts int
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				cancel()
+				b, err := EncodeKVSetResp(KVSetResp{Err: EncodeWireError(kvstore.ErrOverlayFull)})
+				return msgID, b, err
+			},
+		}
+		client, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  coord,
+			MaxRetries:   5,
+			RetryBackoff: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = client.KVSet(ctx, kvstore.SetReq{Key: valKey, Value: []byte("x")})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("expected 1 attempt before cancel, got %d", attempts)
+		}
+	})
 }

@@ -6,6 +6,12 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
+// MaxKVListPeekResponseBytes is the maximum encoded wire payload size for a
+// single KVListPeekResp (32 MiB), kept strictly below tcp.MaxBulkFrameBytes
+// (40 MiB) so oversized list peeks return a kvstore.ErrTooLarge wire error
+// instead of triggering a fatal transport frame-too-large error.
+const MaxKVListPeekResponseBytes = 32 << 20
+
 // Wire message payloads for the KV shard client RPCs (MsgKVGet, MsgKVSet,
 // MsgKVDelete, MsgKVExtend, MsgKVListPush, MsgKVListPeek, MsgKVListRemove,
 // MsgKVListClear, MsgKVListStat).

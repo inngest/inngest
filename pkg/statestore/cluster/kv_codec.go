@@ -645,28 +645,41 @@ func DecodeKVListPeekReq(b []byte) (KVListPeekReq, error) {
 	return req, nil
 }
 
-// EncodeKVListPeekResp encodes KVListPeekResp to compact binary form.
+// EncodeKVListPeekResp encodes KVListPeekResp to compact binary form. It
+// computes the exact encoded byte length in one pass and allocates once. If a
+// non-error response would exceed MaxKVListPeekResponseBytes, it encodes a
+// compact kvstore.ErrTooLarge wire error response instead of allocating an
+// oversized frame.
 func EncodeKVListPeekResp(resp KVListPeekResp) ([]byte, error) {
-	hint := wireErrHint(resp.Err)
-	if resp.Err.Code == WireErrNone {
-		if uint64(len(resp.Items)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: kv list item count %d exceeds uint32", ErrInvalidMessage, len(resp.Items))
-		}
-		hint += 4
-		for i := range resp.Items {
-			if uint64(len(resp.Items[i].ID)) > math.MaxUint32 || uint64(len(resp.Items[i].Value)) > math.MaxUint32 {
-				return nil, fmt.Errorf("%w: kv list item field exceeds uint32", ErrInvalidMessage)
-			}
-			hint += kvItemMinWireSize + len(resp.Items[i].ID) + len(resp.Items[i].Value)
-		}
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
 	}
-	w := newBinWriter(hint)
-	w.putWireError(resp.Err)
-	if resp.Err.Code == WireErrNone {
-		w.putUint32(uint32(len(resp.Items)))
-		for i := range resp.Items {
-			w.putKVItem(resp.Items[i])
+	if uint64(len(resp.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: kv list item count %d exceeds uint32", ErrInvalidMessage, len(resp.Items))
+	}
+	total := uint64(wireErrHint(resp.Err)) + 4
+	for i := range resp.Items {
+		idLen := uint64(len(resp.Items[i].ID))
+		valLen := uint64(len(resp.Items[i].Value))
+		if idLen > math.MaxUint32 || valLen > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: kv list item field exceeds uint32", ErrInvalidMessage)
 		}
+		itemBytes := uint64(kvItemMinWireSize) + idLen + valLen
+		if itemBytes > MaxKVListPeekResponseBytes || total > MaxKVListPeekResponseBytes-itemBytes {
+			we := EncodeWireError(fmt.Errorf("%w: kv list peek response exceeds %d bytes", kvstore.ErrTooLarge, MaxKVListPeekResponseBytes))
+			w := newBinWriter(wireErrHint(we))
+			w.putWireError(we)
+			return w.buf, nil
+		}
+		total += itemBytes
+	}
+	w := newBinWriter(int(total))
+	w.putWireError(resp.Err)
+	w.putUint32(uint32(len(resp.Items)))
+	for i := range resp.Items {
+		w.putKVItem(resp.Items[i])
 	}
 	return w.buf, nil
 }

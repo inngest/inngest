@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
@@ -791,5 +792,129 @@ func TestKVCodecWireErrorsPreserveErrorsIs(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestKVCodecClientMessageIDRange(t *testing.T) {
+	if MinClientMsgID != 32 || MaxClientMsgID != 63 {
+		t.Fatalf("primary client range = %d..%d, want 32..63", MinClientMsgID, MaxClientMsgID)
+	}
+	if MinExtClientMsgID != 128 || MaxExtClientMsgID != 191 {
+		t.Fatalf("extended client range = %d..%d, want 128..191", MinExtClientMsgID, MaxExtClientMsgID)
+	}
+	for id := range 256 {
+		msgID := uint8(id)
+		want := (msgID >= 32 && msgID <= 63) || (msgID >= 128 && msgID <= 191)
+		if got := IsClientMessageID(msgID); got != want {
+			t.Fatalf("IsClientMessageID(%d) = %v, want %v", msgID, got, want)
+		}
+	}
+}
+
+func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
+	if MaxKVListPeekResponseBytes != 32<<20 {
+		t.Fatalf("MaxKVListPeekResponseBytes = %d, want %d", MaxKVListPeekResponseBytes, 32<<20)
+	}
+	if MaxKVListPeekResponseBytes >= tcp.MaxBulkFrameBytes {
+		t.Fatalf("MaxKVListPeekResponseBytes (%d) must be strictly below tcp.MaxBulkFrameBytes (%d)",
+			MaxKVListPeekResponseBytes, tcp.MaxBulkFrameBytes)
+	}
+
+	// Verify single-pass exact allocation (no slice growth / doubling).
+	resp := KVListPeekResp{
+		Items: []kvstore.Item{
+			{ID: "item-0", Seq: 1, Value: bytes.Repeat([]byte("a"), 1024)},
+			{ID: "item-1", Seq: 2, Value: bytes.Repeat([]byte("b"), 4096)},
+			{ID: "item-2", Seq: 3, Value: bytes.Repeat([]byte("c"), 8192)},
+		},
+	}
+	wire, err := EncodeKVListPeekResp(resp)
+	if err != nil {
+		t.Fatalf("EncodeKVListPeekResp: %v", err)
+	}
+	if len(wire) != cap(wire) {
+		t.Fatalf("expected exact single-pass capacity: len=%d cap=%d", len(wire), cap(wire))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		b, encErr := EncodeKVListPeekResp(resp)
+		if encErr != nil || len(b) != len(wire) {
+			t.Fatalf("EncodeKVListPeekResp failed inside alloc check: err=%v len=%d", encErr, len(b))
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("EncodeKVListPeekResp allocs=%v, want <= 1", allocs)
+	}
+
+	// Exact boundary (MaxKVListPeekResponseBytes) must encode and round-trip cleanly.
+	const headerOverhead = 2 + 4 // WireErrNone(2) + ItemCount(4)
+	itemID := "it"
+	perItemOverhead := kvItemMinWireSize + len(itemID)
+	halfValLen := (MaxKVListPeekResponseBytes - headerOverhead - 2*perItemOverhead) / 2
+	exactResp := KVListPeekResp{
+		Items: []kvstore.Item{
+			{ID: itemID, Seq: 1, Value: make([]byte, halfValLen)},
+			{ID: itemID, Seq: 2, Value: make([]byte, MaxKVListPeekResponseBytes-headerOverhead-2*perItemOverhead-halfValLen)},
+		},
+	}
+	exactWire, err := EncodeKVListPeekResp(exactResp)
+	if err != nil {
+		t.Fatalf("EncodeKVListPeekResp(exact boundary): %v", err)
+	}
+	if len(exactWire) != MaxKVListPeekResponseBytes || cap(exactWire) != MaxKVListPeekResponseBytes {
+		t.Fatalf("exact boundary wire len=%d cap=%d, want %d", len(exactWire), cap(exactWire), MaxKVListPeekResponseBytes)
+	}
+	decodedExact, err := DecodeKVListPeekResp(exactWire)
+	if err != nil {
+		t.Fatalf("DecodeKVListPeekResp(exact boundary): %v", err)
+	}
+	if decodedExact.Err.Code != WireErrNone || len(decodedExact.Items) != 2 ||
+		len(decodedExact.Items[0].Value) != len(exactResp.Items[0].Value) ||
+		len(decodedExact.Items[1].Value) != len(exactResp.Items[1].Value) {
+		t.Fatalf("exact boundary decoded mismatch: err=%+v items=%d", decodedExact.Err, len(decodedExact.Items))
+	}
+
+	// Exceeding MaxKVListPeekResponseBytes by even 1 byte (or by multiple large
+	// items totaling 36 MiB) must produce a tiny kvstore.ErrTooLarge wire error
+	// response instead of an oversized frame.
+	oneOver := KVListPeekResp{
+		Items: []kvstore.Item{
+			exactResp.Items[0],
+			{ID: itemID, Seq: 2, Value: make([]byte, len(exactResp.Items[1].Value)+1)},
+		},
+	}
+	twelveMiB := make([]byte, 12<<20)
+	multiItemOversize := KVListPeekResp{
+		Items: []kvstore.Item{
+			{ID: "a", Seq: 1, Value: twelveMiB},
+			{ID: "b", Seq: 2, Value: twelveMiB},
+			{ID: "c", Seq: 3, Value: twelveMiB},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		in   KVListPeekResp
+	}{
+		{name: "one_byte_over", in: oneOver},
+		{name: "36MiB_multi_item", in: multiItemOversize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := EncodeKVListPeekResp(tc.in)
+			if err != nil {
+				t.Fatalf("EncodeKVListPeekResp(%s): %v", tc.name, err)
+			}
+			if len(b) >= 256 {
+				t.Fatalf("oversized response should encode compact wire error, got %d bytes", len(b))
+			}
+			got, err := DecodeKVListPeekResp(b)
+			if err != nil {
+				t.Fatalf("DecodeKVListPeekResp(%s): %v", tc.name, err)
+			}
+			if gotErr := DecodeWireError(got.Err); !errors.Is(gotErr, kvstore.ErrTooLarge) {
+				t.Fatalf("decoded error = %v, want kvstore.ErrTooLarge", gotErr)
+			}
+			if len(got.Items) != 0 {
+				t.Fatalf("expected 0 items in error response, got %d", len(got.Items))
+			}
+		})
 	}
 }

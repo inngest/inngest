@@ -290,6 +290,41 @@ func (s *streamBase) enqueueChunkCancel(msgID uint8, reqID uint64, baseFlags uin
 	}
 }
 
+// enqueueReqCancel sends a best-effort non-chunk cancel frame so the peer
+// cancels the in-flight handler context for reqID and releases its handler slot
+// promptly when the caller's context expires. Unlike enqueueChunkCancel, a
+// saturated writeCh drops the notification without tearing down the stream.
+func (s *streamBase) enqueueReqCancel(msgID uint8, reqID uint64) {
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+
+	bp, class := getFrameBuf(frameHeaderSize)
+	b := (*bp)[:frameHeaderSize]
+	encodeFrameHeader(b, 0, msgID, reqID, flagCancel)
+
+	select {
+	case s.writeCh <- writeItem{bp: bp, n: frameHeaderSize, poolClass: class}:
+		return
+	case <-s.closed:
+		putFrameBuf(bp, class)
+		return
+	default:
+	}
+
+	timer := acquireTimer(chunkCancelTimeout)
+	defer releaseTimer(timer)
+	select {
+	case s.writeCh <- writeItem{bp: bp, n: frameHeaderSize, poolClass: class}:
+	case <-s.closed:
+		putFrameBuf(bp, class)
+	case <-timer.C:
+		putFrameBuf(bp, class)
+	}
+}
+
 func (s *streamBase) readHeader(hasReassembly bool) error {
 	if hasReassembly {
 		needDeadline := s.readTimeout > 0 && s.br.Buffered() < len(s.readHdr)
@@ -381,6 +416,13 @@ func (s *streamBase) readNextMessage(
 		}
 
 		if flags&flagChunk == 0 {
+			if flags&flagCancel != 0 {
+				if bodyLen > 0 || expectResponse {
+					return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: cancel frame must be empty request"))
+				}
+				s.stats.bytesRecv.Add(uint64(frameLenSize + frameLen))
+				return msgID, reqID, flags, nil, nil, -1, nil
+			}
 			var body []byte
 			if bodyLen > 0 {
 				body = make([]byte, bodyLen)
@@ -627,13 +669,13 @@ func (cs *clientStream) readLoop() {
 	}
 }
 
-func (cs *clientStream) cancelPending(reqID uint64, w *pendingCall) {
+func (cs *clientStream) cancelPending(reqID uint64, w *pendingCall) bool {
 	cs.pendingMu.Lock()
 	if cur, ok := cs.pending[reqID]; ok && cur == w {
 		delete(cs.pending, reqID)
 		cs.pendingMu.Unlock()
 		waiterPool.Put(w)
-		return
+		return true
 	}
 	cs.pendingMu.Unlock()
 	// readLoop already delivered into w.ch while holding pendingMu; recycle
@@ -643,6 +685,7 @@ func (cs *clientStream) cancelPending(reqID uint64, w *pendingCall) {
 		putBulkRecvBuf(res.bp, res.poolClass)
 	default:
 	}
+	return false
 }
 
 func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, wantPooled bool) (uint8, []byte, func(), bool, error) {
@@ -679,11 +722,15 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 			return res.msgID, res.payload, release, true, res.err
 		case <-ctx.Done():
 			releaseTimer(timer)
-			cs.cancelPending(reqID, w)
+			if cs.cancelPending(reqID, w) {
+				cs.enqueueReqCancel(msgID, reqID)
+			}
 			return 0, nil, noopRelease, true, ctx.Err()
 		case <-timer.C:
 			releaseTimer(timer)
-			cs.cancelPending(reqID, w)
+			if cs.cancelPending(reqID, w) {
+				cs.enqueueReqCancel(msgID, reqID)
+			}
 			return 0, nil, noopRelease, true, context.DeadlineExceeded
 		}
 	}
@@ -697,7 +744,9 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 		}
 		return res.msgID, res.payload, release, true, res.err
 	case <-ctx.Done():
-		cs.cancelPending(reqID, w)
+		if cs.cancelPending(reqID, w) {
+			cs.enqueueReqCancel(msgID, reqID)
+		}
 		return 0, nil, noopRelease, true, ctx.Err()
 	}
 }
@@ -713,6 +762,9 @@ type serverStream struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	onClose        func(*serverStream)
+
+	inFlightMu sync.Mutex
+	inFlight   map[uint64]context.CancelFunc
 
 	closeOnce  sync.Once
 	handlersWG sync.WaitGroup
@@ -740,6 +792,7 @@ func newServerStream(
 		ctx:            ctx,
 		cancel:         cancel,
 		onClose:        onClose,
+		inFlight:       make(map[uint64]context.CancelFunc, 16),
 	}
 	stats.activeStreams.Add(1)
 	wg.Add(2)
@@ -752,6 +805,34 @@ func newServerStream(
 		ss.readLoop()
 	}()
 	return ss
+}
+
+func (ss *serverStream) registerInFlight(reqID uint64, cancel context.CancelFunc) {
+	ss.inFlightMu.Lock()
+	if prev, ok := ss.inFlight[reqID]; ok {
+		prev()
+	}
+	ss.inFlight[reqID] = cancel
+	ss.inFlightMu.Unlock()
+}
+
+func (ss *serverStream) cancelInFlight(reqID uint64) {
+	ss.inFlightMu.Lock()
+	cancel, ok := ss.inFlight[reqID]
+	if ok {
+		delete(ss.inFlight, reqID)
+	}
+	ss.inFlightMu.Unlock()
+	if ok {
+		cancel()
+	}
+}
+
+func (ss *serverStream) finishInFlight(reqID uint64, cancel context.CancelFunc) {
+	ss.inFlightMu.Lock()
+	delete(ss.inFlight, reqID)
+	ss.inFlightMu.Unlock()
+	cancel()
 }
 
 func (ss *serverStream) fail(err error) {
@@ -804,10 +885,14 @@ func (ss *serverStream) readLoop() {
 	}()
 	reassemblyBytes := 0
 	for {
-		msgID, reqID, _, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, false)
+		msgID, reqID, flags, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, false)
 		if err != nil {
 			ss.fail(err)
 			return
+		}
+		if flags&flagCancel != 0 {
+			ss.cancelInFlight(reqID)
+			continue
 		}
 
 		sem := ss.selectHandlerSem(msgID)
@@ -818,20 +903,23 @@ func (ss *serverStream) readLoop() {
 			return
 		}
 
+		reqCtx, reqCancel := context.WithCancel(ss.ctx)
+		ss.registerInFlight(reqID, reqCancel)
 		ss.handlersWG.Add(1)
-		go ss.handleRequest(sem, msgID, reqID, payload, bp, poolClass)
+		go ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass)
 	}
 }
 
-func (ss *serverStream) handleRequest(sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) {
+func (ss *serverStream) handleRequest(reqCtx context.Context, reqCancel context.CancelFunc, sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) {
 	defer func() {
+		ss.finishInFlight(reqID, reqCancel)
 		putBulkRecvBuf(bp, poolClass)
 		<-sem
 		ss.handlersWG.Done()
 	}()
 
-	respMsgID, respPayload, err := ss.handler(ss.ctx, msgID, payload)
-	if ss.ctx.Err() != nil {
+	respMsgID, respPayload, err := ss.handler(reqCtx, msgID, payload)
+	if reqCtx.Err() != nil {
 		return
 	}
 	if err != nil {

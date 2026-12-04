@@ -50,7 +50,7 @@ const (
 	defaultAuthTimeout               = 5 * time.Second
 	defaultMaxConcurrentHandlers     = 2048
 	defaultMaxConcurrentReplHandlers = 256
-	defaultMaxConcurrentBulkHandlers = 64
+	defaultMaxConcurrentBulkHandlers = 256
 	dialFailureCooldown              = 15 * time.Millisecond
 	chunkCancelTimeout               = 10 * time.Millisecond
 	maxActiveReassemblies            = 64

@@ -9,7 +9,9 @@ import (
 
 // callKV routes a KV shard RPC via Table.RouteKVKey, refreshing the routing
 // table when no KV shard is mapped and returning ErrShardNotFound when the
-// cluster has no KV shards configured.
+// cluster has no KV shards configured. It also retries transient
+// kvstore.ErrOverlayFull responses with backoff because overlay rejection
+// happens before WAL staging and leaves no side effects.
 func (c *Client) callKV(
 	ctx context.Context,
 	k kvstore.Key,
@@ -22,18 +24,39 @@ func (c *Client) callKV(
 	if err := validateKVKeyBounds(k); err != nil {
 		return err
 	}
-	var routeMissing bool
-	route := func(tbl *Table) (ShardRow, bool) {
-		sr, ok := tbl.RouteKVKey(k)
-		routeMissing = !ok
-		return sr, ok
-	}
-	_, err := c.routeAndCallWithPolicy(ctx, route, msgID, buildPayload, forceBulk, idempotent, decodeErr)
-	if err != nil {
-		if errors.Is(err, ErrWrongShard) && routeMissing {
-			return ErrShardNotFound
+	backoff := c.retryBackoff
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return err
+		var (
+			routeMissing bool
+			overlayFull  bool
+		)
+		route := func(tbl *Table) (ShardRow, bool) {
+			sr, ok := tbl.RouteKVKey(k)
+			routeMissing = !ok
+			return sr, ok
+		}
+		wrappedDecodeErr := func(respBytes []byte) (error, error) {
+			wErr, decErr := decodeErr(respBytes)
+			overlayFull = decErr == nil && errors.Is(wErr, kvstore.ErrOverlayFull)
+			return wErr, decErr
+		}
+		_, err := c.routeAndCallWithPolicy(ctx, route, msgID, buildPayload, forceBulk, idempotent, wrappedDecodeErr)
+		if err != nil {
+			if errors.Is(err, ErrWrongShard) && routeMissing {
+				return ErrShardNotFound
+			}
+			return err
+		}
+		if !overlayFull || attempt == c.maxRetries {
+			return nil
+		}
+		if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+			return sleepErr
+		}
+		backoff = min(backoff*2, maxClientRetryBackoff)
 	}
 	return nil
 }
@@ -73,9 +96,16 @@ func (c *Client) KVGet(ctx context.Context, k kvstore.Key) (kvstore.Meta, []byte
 }
 
 // KVSet writes a value on the owning KV shard and returns its committed
-// metadata. Encoded requests larger than MaxSmallFrameBytes automatically
-// travel over CallBulk.
+// metadata. Values exceeding kvstore.MaxValueBytes are rejected locally with
+// kvstore.ErrTooLarge before encoding or sending. Encoded requests larger than
+// MaxSmallFrameBytes automatically travel over CallBulk.
 func (c *Client) KVSet(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, error) {
+	if err := validateKVKeyBounds(req.Key); err != nil {
+		return kvstore.Meta{}, err
+	}
+	if len(req.Value) > kvstore.MaxValueBytes {
+		return kvstore.Meta{}, kvstore.ErrTooLarge
+	}
 	var resp KVSetResp
 	err := c.callKV(
 		ctx,
@@ -176,10 +206,17 @@ func (c *Client) KVExtend(ctx context.Context, k kvstore.Key, expiresAtMS int64)
 	return DecodeWireError(resp.Err)
 }
 
-// KVListPush appends or overwrites a list item on the owning KV shard.
-// Encoded requests larger than MaxSmallFrameBytes automatically travel over
-// CallBulk.
+// KVListPush appends or overwrites a list item on the owning KV shard. Item
+// values exceeding kvstore.MaxValueBytes are rejected locally with
+// kvstore.ErrTooLarge before encoding or sending. Encoded requests larger than
+// MaxSmallFrameBytes automatically travel over CallBulk.
 func (c *Client) KVListPush(ctx context.Context, req kvstore.PushReq) (bool, error) {
+	if err := validateKVKeyBounds(req.Key); err != nil {
+		return false, err
+	}
+	if len(req.Item.Value) > kvstore.MaxValueBytes {
+		return false, kvstore.ErrTooLarge
+	}
 	var resp KVListPushResp
 	err := c.callKV(
 		ctx,

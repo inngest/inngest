@@ -87,7 +87,29 @@ const (
 	MsgAdminDrainNode         uint8 = 100
 	MsgAdminForceRemoveMember uint8 = 101
 	MsgAdminForceElect        uint8 = 102
+
+	// Extended State Store Client RPCs (128..191) are reserved for future
+	// client RPCs beyond the primary 32..63 range.
 )
+
+const (
+	// MinClientMsgID and MaxClientMsgID bound the primary state-store client
+	// RPC message ID range (32..63).
+	MinClientMsgID uint8 = 32
+	MaxClientMsgID uint8 = 63
+
+	// MinExtClientMsgID and MaxExtClientMsgID bound the extended state-store
+	// client RPC message ID range (128..191).
+	MinExtClientMsgID uint8 = 128
+	MaxExtClientMsgID uint8 = 191
+)
+
+// IsClientMessageID reports whether msgID belongs to the primary (32..63) or
+// extended (128..191) state-store client RPC namespace.
+func IsClientMessageID(msgID uint8) bool {
+	return (msgID >= MinClientMsgID && msgID <= MaxClientMsgID) ||
+		(msgID >= MinExtClientMsgID && msgID <= MaxExtClientMsgID)
+}
 
 const (
 	// MaxSmallFrameBytes is the threshold separating latency-sensitive small
@@ -413,7 +435,7 @@ type IdemTombstoneRespMsg struct {
 }
 
 // ClientRPCEnvelope is the shared header for state-store client RPC payloads
-// (wire IDs 32..63).
+// (wire IDs 32..63 and 128..191).
 type ClientRPCEnvelope struct {
 	ShardID      uint32
 	TableVersion uint64
