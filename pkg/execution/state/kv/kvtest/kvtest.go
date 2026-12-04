@@ -78,8 +78,8 @@ func storeMonotonicVersion(t *testing.T, s kv.Store) {
 		require.Greater(t, e.Version, prev)
 		prev = e.Version
 
-		// Bump several times before deleting to ensure recreate does not
-		// collide with any prior version of the key.
+		// bump several times before deleting so recreate does not collide with
+		// an earlier version of the key.
 		for range 5 {
 			e, err = s.Set(ctx, kv.Entry{Key: k, Value: json.RawMessage(`2`)}, kv.WithExpected(prev))
 			require.NoError(t, err)
@@ -130,7 +130,7 @@ func storeExpiresAtAndExtend(t *testing.T, s kv.Store) {
 	t1 := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
 	t2 := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
 
-	// Missing key returns ErrNotFound and is not created.
+	// missing key returns ErrNotFound and is not created.
 	require.ErrorIs(t, s.Extend(ctx, k, t2), kv.ErrNotFound)
 	_, err := s.Get(ctx, k)
 	require.ErrorIs(t, err, kv.ErrNotFound)
@@ -143,7 +143,7 @@ func storeExpiresAtAndExtend(t *testing.T, s kv.Store) {
 	require.NoError(t, err)
 	require.Equal(t, set1, got)
 
-	// Extending later updates expiry without changing version or value.
+	// extending later updates expiry without changing version or value.
 	require.NoError(t, s.Extend(ctx, k, t2))
 	got, err = s.Get(ctx, k)
 	require.NoError(t, err)
@@ -151,19 +151,19 @@ func storeExpiresAtAndExtend(t *testing.T, s kv.Store) {
 	require.Equal(t, json.RawMessage(`1`), got.Value)
 	require.Equal(t, t2, got.ExpiresAt)
 
-	// Extending earlier or equal is a no-op.
+	// extending earlier or equal is a no-op.
 	require.NoError(t, s.Extend(ctx, k, t1))
 	require.NoError(t, s.Extend(ctx, k, t2))
 	got, err = s.Get(ctx, k)
 	require.NoError(t, err)
 	require.Equal(t, t2, got.ExpiresAt)
 
-	// CAS on pre-extend version still succeeds.
+	// compare and set on pre-extend version still succeeds.
 	set2, err := s.Set(ctx, kv.Entry{Key: k, Value: json.RawMessage(`2`)}, kv.WithExpected(set1.Version))
 	require.NoError(t, err)
 	require.True(t, set2.ExpiresAt.IsZero())
 
-	// Extending a key with no expiry is a no-op.
+	// extending a key with no expiry is a no-op.
 	require.NoError(t, s.Extend(ctx, k, t2))
 	got, err = s.Get(ctx, k)
 	require.NoError(t, err)
@@ -176,25 +176,25 @@ func storeDeleteExpectedExpiry(t *testing.T, s kv.Store) {
 	t1 := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
 	t2 := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
 
-	// Missing key has version 0 and zero expiry.
+	// missing key has version 0 and zero expiry.
 	require.ErrorIs(t, s.Delete(ctx, k, kv.WithExpectedExpiresAt(t1)), kv.ErrConflict)
 	require.NoError(t, s.Delete(ctx, k, kv.WithExpectedExpiresAt(time.Time{})))
 
 	e, err := s.Set(ctx, kv.Entry{Key: k, Value: json.RawMessage(`1`)}, kv.WithExpiresAt(t1))
 	require.NoError(t, err)
 
-	// Extend moves expiry; deleting with old expiry must conflict even though
-	// the version still matches.
+	// extending moves expiry, so deleting with the old expiry conflicts even
+	// when the version still matches.
 	require.NoError(t, s.Extend(ctx, k, t2))
 	require.ErrorIs(t, s.Delete(ctx, k, kv.WithExpected(e.Version), kv.WithExpectedExpiresAt(t1)), kv.ErrConflict)
 	require.ErrorIs(t, s.Delete(ctx, k, kv.WithExpected(e.Version), kv.WithExpectedExpiresAt(time.Time{})), kv.ErrConflict)
 
-	// Deleting with matching version and updated expiry succeeds.
+	// deleting with the matching version and updated expiry succeeds.
 	require.NoError(t, s.Delete(ctx, k, kv.WithExpected(e.Version), kv.WithExpectedExpiresAt(t2)))
 	_, err = s.Get(ctx, k)
 	require.ErrorIs(t, err, kv.ErrNotFound)
 
-	// Deleting a key with no expiry checks zero expiry.
+	// deleting a key with no expiry checks zero expiry.
 	eNoExp, err := s.Set(ctx, kv.Entry{Key: k, Value: json.RawMessage(`2`)})
 	require.NoError(t, err)
 	require.ErrorIs(t, s.Delete(ctx, k, kv.WithExpected(eNoExp.Version), kv.WithExpectedExpiresAt(t1)), kv.ErrConflict)

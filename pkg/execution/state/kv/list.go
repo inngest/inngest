@@ -49,13 +49,13 @@ type ListStore interface {
 	// when maxSeq is 0, no items are returned.  it does not write.  a missing
 	// list returns no items and no error.
 	PeekUpTo(ctx context.Context, k Key, maxSeq uint64, limit int) ([]Item, error)
-	// Stat returns metadata about the list (item count, total value bytes,
-	// last arrival number, and expiry) without reading its item values.
-	// a missing list returns the zero ListStat and no error.
+	// Stat returns metadata about the list without reading its item values.
+	// a missing or empty list returns the zero ListStat and no error.
 	Stat(ctx context.Context, k Key) (ListStat, error)
 	// Remove removes the items with the given ids.  ids that are not in the
-	// list are ignored, and a missing list is not an error.  a remove that
-	// removes an item sets the expiry of the list the same way a Push does.
+	// list are ignored, and a missing list is not an error.  removing the
+	// last item deletes the list.  otherwise a remove that removes an item
+	// sets the expiry of the list the same way a Push does.
 	Remove(ctx context.Context, k Key, ids []string, opts ...Option) error
 	// Clear deletes the list and all its items.  a missing list is not an
 	// error.

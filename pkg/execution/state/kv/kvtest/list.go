@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/domain"
@@ -299,7 +300,7 @@ func listStatAndPeekUpTo(t *testing.T, s kv.ListStore) {
 	ctx := context.Background()
 	k := newKey()
 
-	// Missing list returns zero stat and empty PeekUpTo.
+	// missing list returns zero stat and empty PeekUpTo.
 	st, err := s.Stat(ctx, k)
 	require.NoError(t, err)
 	require.Equal(t, kv.ListStat{}, st)
@@ -318,7 +319,7 @@ func listStatAndPeekUpTo(t *testing.T, s kv.ListStore) {
 	require.Greater(t, st12.LastSeq, uint64(0))
 	require.True(t, st12.ExpiresAt.IsZero())
 
-	// Push i3 after taking the watermark st12.LastSeq.
+	// push i3 after taking the watermark.
 	require.True(t, push(t, s, k, i3))
 	st123, err := s.Stat(ctx, k)
 	require.NoError(t, err)
@@ -326,7 +327,7 @@ func listStatAndPeekUpTo(t *testing.T, s kv.ListStore) {
 	require.Equal(t, int64(len(i1.Value)+len(i2.Value)+len(i3.Value)), st123.Bytes)
 	require.Greater(t, st123.LastSeq, st12.LastSeq)
 
-	// Peek returns items with strictly increasing Seq.
+	// peek returns items with strictly increasing arrival numbers.
 	all, err := s.Peek(ctx, k, 0)
 	require.NoError(t, err)
 	requireItems(t, []kv.Item{i1, i2, i3}, all)
@@ -336,22 +337,25 @@ func listStatAndPeekUpTo(t *testing.T, s kv.ListStore) {
 	require.Equal(t, st12.LastSeq, all[1].Seq)
 	require.Equal(t, st123.LastSeq, all[2].Seq)
 
-	// PeekUpTo(0, 0) returns no items.
+	// maxSeq of 0 returns no items even when the list has items.
 	none, err := s.PeekUpTo(ctx, k, 0, 0)
 	require.NoError(t, err)
 	require.Empty(t, none)
+	noneLimited, err := s.PeekUpTo(ctx, k, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, noneLimited)
 
-	// PeekUpTo(st12.LastSeq, 0) returns only i1 and i2, excluding i3.
+	// bounded peek excludes items pushed after the watermark.
 	bounded, err := s.PeekUpTo(ctx, k, st12.LastSeq, 0)
 	require.NoError(t, err)
 	requireItems(t, []kv.Item{i1, i2}, bounded)
 
-	// PeekUpTo respects limit.
+	// bounded peek respects limit.
 	limited, err := s.PeekUpTo(ctx, k, st12.LastSeq, 1)
 	require.NoError(t, err)
 	requireItems(t, []kv.Item{i1}, limited)
 
-	// Overwrite keeps the item's Seq and updates Bytes.
+	// overwrite keeps the item's arrival number and updates Bytes.
 	updated := kv.Item{ID: i1.ID, Value: []byte(`{"n":1,"extra":true}`)}
 	require.True(t, push(t, s, k, updated, kv.WithOverwrite()))
 	stUpd, err := s.Stat(ctx, k)
@@ -364,16 +368,27 @@ func listStatAndPeekUpTo(t *testing.T, s kv.ListStore) {
 	requireItems(t, []kv.Item{updated, i2}, bounded)
 	require.Equal(t, all[0].Seq, bounded[0].Seq)
 
-	// Remove updates Count and Bytes without lowering LastSeq.
-	require.NoError(t, s.Remove(ctx, k, []string{i1.ID, i2.ID}))
+	// partial remove updates Count and Bytes without lowering LastSeq.
+	require.NoError(t, s.Remove(ctx, k, []string{i1.ID, i2.ID}, kv.WithTTL(time.Hour)))
 	stAfterRem, err := s.Stat(ctx, k)
 	require.NoError(t, err)
 	require.Equal(t, 1, stAfterRem.Count)
 	require.Equal(t, int64(len(i3.Value)), stAfterRem.Bytes)
 	require.Equal(t, st123.LastSeq, stAfterRem.LastSeq)
+	require.False(t, stAfterRem.ExpiresAt.IsZero())
 	bounded, err = s.PeekUpTo(ctx, k, st12.LastSeq, 0)
 	require.NoError(t, err)
 	require.Empty(t, bounded)
+
+	// removing the last item deletes the list so Stat returns the zero value.
+	require.NoError(t, s.Remove(ctx, k, []string{i3.ID}, kv.WithTTL(time.Hour)))
+	stEmpty, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Zero(t, stEmpty.Count)
+	require.Zero(t, stEmpty.Bytes)
+	require.Zero(t, stEmpty.LastSeq)
+	require.True(t, stEmpty.ExpiresAt.IsZero())
+	require.Equal(t, kv.ListStat{}, stEmpty)
 }
 
 func listMonotonicSeqOnClear(t *testing.T, s kv.ListStore) {

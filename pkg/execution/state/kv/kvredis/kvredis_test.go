@@ -87,6 +87,72 @@ func TestStoreRoundTrip(t *testing.T) {
 	require.Greater(t, out3.Version, out2.Version)
 }
 
+func TestStoreMonotonicAcrossWorkersAndClockSkew(t *testing.T) {
+	ctx := context.Background()
+	w1, r := newStore(t, "kv:")
+	rc2, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(rc2.Close)
+	w2 := New(rc2, "kv:")
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	r.SetTime(now)
+	key := testKey()
+	rk := w1.redisKey(key)
+
+	e1, err := w1.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`1`)})
+	require.NoError(t, err)
+	prev := e1.Version
+	for range 10 {
+		e, err := w1.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`2`)}, kv.WithExpected(prev))
+		require.NoError(t, err)
+		prev = e.Version
+	}
+
+	// another worker deletes the key; only the version tombstone remains with a bounded TTL.
+	require.NoError(t, w2.Delete(ctx, key, kv.WithExpected(prev)))
+	require.Equal(t, tombstoneTTL, r.TTL(rk))
+	require.Empty(t, r.HGet(rk, fieldData))
+	require.Equal(t, strconv.FormatInt(prev, 10), r.HGet(rk, fieldVersion))
+
+	// tombstoned key behaves as missing for Get, Extend, and CAS checks.
+	_, err = w2.Get(ctx, key)
+	require.ErrorIs(t, err, kv.ErrNotFound)
+	require.ErrorIs(t, w2.Extend(ctx, key, now.Add(time.Hour)), kv.ErrNotFound)
+	_, err = w1.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`stale`)}, kv.WithExpected(prev))
+	require.ErrorIs(t, err, kv.ErrConflict)
+	require.ErrorIs(t, w1.Delete(ctx, key, kv.WithExpected(prev)), kv.ErrConflict)
+
+	// even if redis time steps backwards before recreate, the version advances past the tombstone.
+	r.SetTime(now.Add(-time.Minute))
+	e2, err := w2.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`3`)}, kv.WithExpected(0))
+	require.NoError(t, err)
+	require.Greater(t, e2.Version, prev)
+	require.Zero(t, r.TTL(rk))
+
+	// writing with an already-past expiry still advances the tombstoned version.
+	ePast, err := w1.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`4`)}, kv.WithExpiresAt(now.Add(-2*time.Minute)))
+	require.NoError(t, err)
+	require.Greater(t, ePast.Version, e2.Version)
+	_, err = w2.Get(ctx, key)
+	require.ErrorIs(t, err, kv.ErrNotFound)
+	e3, err := w2.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`5`)}, kv.WithExpected(0))
+	require.NoError(t, err)
+	require.Greater(t, e3.Version, ePast.Version)
+
+	// tombstone self-cleans after tombstoneTTL and a later recreate still moves forward.
+	require.NoError(t, w1.Delete(ctx, key, kv.WithExpected(e3.Version)))
+	r.SetTime(now.Add(tombstoneTTL + time.Second))
+	r.FastForward(tombstoneTTL + time.Second)
+	require.False(t, r.Exists(rk))
+	e4, err := w2.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`6`)}, kv.WithExpected(0))
+	require.NoError(t, err)
+	require.Greater(t, e4.Version, e3.Version)
+}
+
 func TestStoreEmptyValue(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newStore(t, "")
@@ -149,12 +215,15 @@ func TestStoreExpectedVersion(t *testing.T) {
 func TestStoreTTL(t *testing.T) {
 	ctx := context.Background()
 	s, r := newStore(t, "")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	r.SetTime(now)
 	key := testKey()
 
 	set, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`1`)}, kv.WithTTL(time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, time.Minute, r.TTL(key.String()))
-	require.WithinDuration(t, time.Now().Add(time.Minute), set.ExpiresAt, 5*time.Second)
+	require.Equal(t, now.Add(time.Minute), set.ExpiresAt)
+	require.Equal(t, strconv.FormatInt(set.ExpiresAt.UnixMilli(), 10), r.HGet(key.String(), fieldExpiresAt))
 
 	r.FastForward(30 * time.Second)
 	got, err := s.Get(ctx, key)

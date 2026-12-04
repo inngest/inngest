@@ -33,14 +33,15 @@ const (
 
 var _ kv.ListStore = (*Store)(nil)
 
-// pushScript adds or replaces one item.  ARGV[1] is the item id, ARGV[2] is
-// the item bytes, ARGV[3] is the most items or 0 for no limit, ARGV[4] is the
-// most value bytes or 0 for no limit, ARGV[5] is the ttl in milliseconds or
-// 0 for none, ARGV[6] is '1' to overwrite an existing item or '0' to ignore
-// duplicates, ARGV[7] is the absolute expiry in unix milliseconds or empty
-// for none, and ARGV[8] is a monotonic microsecond arrival sequence floor for
-// new lists.  it returns {1, seq} when added/replaced, {0, 0} when duplicate,
-// and {-1, 0} when full.
+// pushScript adds or replaces one item.  a new or emptied list seeds its
+// arrival number from the greater of redis server time in microseconds and any
+// tombstoned sequence + 1, and later items add 1.  ARGV[1] is the item id,
+// ARGV[2] is the item bytes, ARGV[3] is the most items or 0 for no limit,
+// ARGV[4] is the most value bytes or 0 for no limit, ARGV[5] is the ttl in
+// milliseconds or 0 for none, ARGV[6] is '1' to overwrite an existing item or
+// '0' to ignore duplicates, and ARGV[7] is the absolute expiry in unix
+// milliseconds or empty for none.  it returns 1 when added or replaced, 0 when
+// duplicate, and -1 when full.
 var pushScript = rueidis.NewLuaScript(`
 local function setExpiry(key, ttlArg, expArg)
 	if expArg ~= '' then
@@ -52,14 +53,20 @@ local function setExpiry(key, ttlArg, expArg)
 			redis.call('HSET', key, '` + fieldExp + `', expStr)
 			redis.call('PEXPIREAT', key, expStr)
 		else
+			local seq = redis.call('HGET', key, '` + fieldSeq + `')
 			redis.call('DEL', key)
+			if seq then
+				redis.call('HSET', key, '` + fieldSeq + `', seq)
+				redis.call('PEXPIRE', key, '` + tombstoneTTLMs + `')
+			end
 		end
 	elseif tonumber(ttlArg) > 0 then
 		local ttl = tonumber(ttlArg)
 		local t = redis.call('TIME')
 		local nowMs = math.floor((tonumber(t[1]) * 1000000 + tonumber(t[2])) / 1000)
-		redis.call('HSET', key, '` + fieldExp + `', string.format('%.0f', nowMs + ttl))
-		redis.call('PEXPIRE', key, ttlArg)
+		local expStr = string.format('%.0f', nowMs + ttl)
+		redis.call('HSET', key, '` + fieldExp + `', expStr)
+		redis.call('PEXPIREAT', key, expStr)
 	else
 		redis.call('HDEL', key, '` + fieldExp + `')
 		redis.call('PERSIST', key)
@@ -71,21 +78,21 @@ local size = tonumber(redis.call('HGET', KEYS[1], '` + fieldSize + `') or '0')
 local maxBytes = tonumber(ARGV[4])
 if existing then
 	if ARGV[6] ~= '1' then
-		return {0, 0}
+		return 0
 	end
 	local sep = string.find(existing, ':', 1, true)
 	local oldSeq = string.sub(existing, 1, sep - 1)
 	local oldSize = #existing - sep
 	local delta = #ARGV[2] - oldSize
 	if maxBytes > 0 and size + delta > maxBytes then
-		return {-1, 0}
+		return -1
 	end
 	redis.call('HSET', KEYS[1], ARGV[1], oldSeq .. ':' .. ARGV[2])
 	if delta ~= 0 then
 		redis.call('HINCRBY', KEYS[1], '` + fieldSize + `', delta)
 	end
 	setExpiry(KEYS[1], ARGV[5], ARGV[7])
-	return {1, tonumber(oldSeq)}
+	return 1
 end
 local n = redis.call('HLEN', KEYS[1])
 	- redis.call('HEXISTS', KEYS[1], '` + fieldSeq + `')
@@ -93,20 +100,18 @@ local n = redis.call('HLEN', KEYS[1])
 	- redis.call('HEXISTS', KEYS[1], '` + fieldExp + `')
 local maxItems = tonumber(ARGV[3])
 if maxItems > 0 and n >= maxItems then
-	return {-1, 0}
+	return -1
 end
 if maxBytes > 0 and size + #ARGV[2] > maxBytes then
-	return {-1, 0}
+	return -1
 end
 local curSeq = tonumber(redis.call('HGET', KEYS[1], '` + fieldSeq + `') or '0')
 local seq
-if curSeq == 0 then
+if n == 0 then
 	local t = redis.call('TIME')
 	local nowUs = tonumber(t[1]) * 1000000 + tonumber(t[2])
-	local floor = tonumber(ARGV[8])
-	if floor > nowUs then
-		seq = floor
-	else
+	seq = curSeq + 1
+	if nowUs > seq then
 		seq = nowUs
 	end
 	if seq < 1 then
@@ -119,14 +124,15 @@ local seqStr = string.format('%.0f', seq)
 redis.call('HSET', KEYS[1], '` + fieldSeq + `', seqStr, ARGV[1], seqStr .. ':' .. ARGV[2])
 redis.call('HINCRBY', KEYS[1], '` + fieldSize + `', #ARGV[2])
 setExpiry(KEYS[1], ARGV[5], ARGV[7])
-return {1, seq}
+return 1
 `)
 
 // removeScript removes items.  ARGV[1] is the ttl in milliseconds or 0 for
 // none, ARGV[2] is the absolute expiry in unix milliseconds or empty for none,
 // and every later argument is one item id.  it returns the number of items
-// that were removed.  the counter fields stay in the hash when the last item
-// is removed.
+// that were removed.  when the last item is removed, only the last arrival
+// number is kept as a short-lived tombstone so a later push gets a strictly
+// higher arrival number.
 var removeScript = rueidis.NewLuaScript(`
 local removed = 0
 local freed = 0
@@ -139,6 +145,19 @@ for i = 3, #ARGV do
 	end
 end
 if removed > 0 then
+	local n = redis.call('HLEN', KEYS[1])
+		- redis.call('HEXISTS', KEYS[1], '` + fieldSeq + `')
+		- redis.call('HEXISTS', KEYS[1], '` + fieldSize + `')
+		- redis.call('HEXISTS', KEYS[1], '` + fieldExp + `')
+	if n <= 0 then
+		redis.call('HDEL', KEYS[1], '` + fieldSize + `', '` + fieldExp + `')
+		if redis.call('HEXISTS', KEYS[1], '` + fieldSeq + `') == 1 then
+			redis.call('PEXPIRE', KEYS[1], '` + tombstoneTTLMs + `')
+		else
+			redis.call('DEL', KEYS[1])
+		end
+		return removed
+	end
 	redis.call('HINCRBY', KEYS[1], '` + fieldSize + `', -freed)
 	if ARGV[2] ~= '' then
 		local expAt = tonumber(ARGV[2])
@@ -149,14 +168,20 @@ if removed > 0 then
 			redis.call('HSET', KEYS[1], '` + fieldExp + `', expStr)
 			redis.call('PEXPIREAT', KEYS[1], expStr)
 		else
+			local seq = redis.call('HGET', KEYS[1], '` + fieldSeq + `')
 			redis.call('DEL', KEYS[1])
+			if seq then
+				redis.call('HSET', KEYS[1], '` + fieldSeq + `', seq)
+				redis.call('PEXPIRE', KEYS[1], '` + tombstoneTTLMs + `')
+			end
 		end
 	elseif tonumber(ARGV[1]) > 0 then
 		local ttl = tonumber(ARGV[1])
 		local t = redis.call('TIME')
 		local nowMs = math.floor((tonumber(t[1]) * 1000000 + tonumber(t[2])) / 1000)
-		redis.call('HSET', KEYS[1], '` + fieldExp + `', string.format('%.0f', nowMs + ttl))
-		redis.call('PEXPIRE', KEYS[1], ARGV[1])
+		local expStr = string.format('%.0f', nowMs + ttl)
+		redis.call('HSET', KEYS[1], '` + fieldExp + `', expStr)
+		redis.call('PEXPIREAT', KEYS[1], expStr)
 	else
 		redis.call('HDEL', KEYS[1], '` + fieldExp + `')
 		redis.call('PERSIST', KEYS[1])
@@ -165,8 +190,26 @@ end
 return removed
 `)
 
+// clearScript deletes all items and metadata of a list while keeping only its
+// last arrival number as a short-lived tombstone so recreating the list gets a
+// strictly higher arrival number.
+var clearScript = rueidis.NewLuaScript(`
+local seq = redis.call('HGET', KEYS[1], '` + fieldSeq + `')
+if not seq then
+	redis.call('DEL', KEYS[1])
+	return 0
+end
+if redis.call('HLEN', KEYS[1]) == 1 then
+	return 0
+end
+redis.call('DEL', KEYS[1])
+redis.call('HSET', KEYS[1], '` + fieldSeq + `', seq)
+redis.call('PEXPIRE', KEYS[1], '` + tombstoneTTLMs + `')
+return 1
+`)
+
 // statScript returns {count, bytes, lastSeq, expiresAtMS} without reading item
-// values.  a missing key returns {0, 0, 0, 0}.
+// values.  a missing or empty (tombstoned) list returns {0, 0, 0, 0}.
 var statScript = rueidis.NewLuaScript(`
 if redis.call('EXISTS', KEYS[1]) == 0 then
 	return {0, 0, 0, 0}
@@ -175,6 +218,9 @@ local n = redis.call('HLEN', KEYS[1])
 	- redis.call('HEXISTS', KEYS[1], '` + fieldSeq + `')
 	- redis.call('HEXISTS', KEYS[1], '` + fieldSize + `')
 	- redis.call('HEXISTS', KEYS[1], '` + fieldExp + `')
+if n <= 0 then
+	return {0, 0, 0, 0}
+end
 local size = tonumber(redis.call('HGET', KEYS[1], '` + fieldSize + `') or '0')
 local seq = tonumber(redis.call('HGET', KEYS[1], '` + fieldSeq + `') or '0')
 local exp = tonumber(redis.call('HGET', KEYS[1], '` + fieldExp + `') or '0')
@@ -202,30 +248,15 @@ func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Optio
 		strconv.FormatInt(o.TTL.Milliseconds(), 10),
 		overwrite,
 		expiresAtArg(o),
-		strconv.FormatUint(s.nextSeqFloor(), 10),
 	}
-	arr, err := pushScript.Exec(ctx, s.rc, []string{s.listKey(k)}, args).ToArray()
+	v, err := pushScript.Exec(ctx, s.rc, []string{s.listKey(k)}, args).AsInt64()
 	if err != nil {
 		return false, err
 	}
-	if len(arr) != 2 {
-		return false, fmt.Errorf("kv: unexpected push reply length %d", len(arr))
-	}
-	code, err := arr[0].AsInt64()
-	if err != nil {
-		return false, err
-	}
-	if code < 0 {
+	if v < 0 {
 		return false, kv.ErrFull
 	}
-	seq, err := arr[1].AsInt64()
-	if err != nil {
-		return false, err
-	}
-	if seq > 0 {
-		s.observeSeq(uint64(seq))
-	}
-	return code > 0, nil
+	return v > 0, nil
 }
 
 // Peek returns the first limit items of a list.  it reads the whole hash
@@ -349,7 +380,7 @@ func (s *Store) Clear(ctx context.Context, k kv.Key) error {
 	if err := k.Validate(); err != nil {
 		return err
 	}
-	return s.rc.Do(ctx, s.rc.B().Del().Key(s.listKey(k)).Build()).Error()
+	return clearScript.Exec(ctx, s.rc, []string{s.listKey(k)}, nil).Error()
 }
 
 // listKey returns the redis key of the list for k.

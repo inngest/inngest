@@ -23,6 +23,7 @@ import (
 func newInboxStore(t testing.TB) (InboxStore, *miniredis.Miniredis) {
 	t.Helper()
 	r := miniredis.RunT(t)
+	r.SetTime(time.Now().UTC().Truncate(time.Millisecond))
 	rc, err := rueidis.NewClient(rueidis.ClientOption{
 		InitAddress:  []string{r.Addr()},
 		DisableCache: true,
@@ -196,13 +197,20 @@ func TestInboxDelete(t *testing.T) {
 	require.NoError(t, s.Push(ctx, in, testEvent(1)))
 	require.Len(t, r.Keys(), 1)
 	require.NoError(t, s.Delete(ctx, in))
-	require.Empty(t, r.Keys())
+	st, err := s.Stat(ctx, in)
+	require.NoError(t, err)
+	require.Equal(t, InboxStat{}, st)
 	require.Empty(t, inboxIDs(t, s, in))
 
 	// a push after a delete starts a new inbox.
 	ev := testEvent(2)
 	require.NoError(t, s.Push(ctx, in, ev))
 	require.Equal(t, []ulid.ULID{ev.ID}, inboxIDs(t, s, in))
+
+	// the deletion tombstone expires cleanly.
+	require.NoError(t, s.Delete(ctx, in))
+	r.FastForward(time.Hour)
+	require.Empty(t, r.Keys())
 }
 
 func TestInboxTTL(t *testing.T) {
@@ -378,6 +386,7 @@ func TestSubscriptions(t *testing.T) {
 	names, err = s.Subscriptions(ctx, tenant, loopID)
 	require.NoError(t, err)
 	require.Empty(t, names)
+	r.FastForward(time.Hour)
 	require.Empty(t, r.Keys())
 }
 
@@ -605,5 +614,6 @@ func TestInboxSnapshot(t *testing.T) {
 	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
 	_, err = s.LoadSnapshot(ctx, tenant, runID)
 	require.ErrorIs(t, err, ErrSnapshotNotFound)
+	r.FastForward(time.Hour)
 	require.Empty(t, r.Keys())
 }
