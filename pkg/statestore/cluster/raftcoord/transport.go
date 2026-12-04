@@ -27,10 +27,34 @@ func IsLoopbackAddr(addr string) bool {
 	return clusternet.IsLoopbackAddr(addr)
 }
 
+// ValidateRaftMTLS verifies that when TLS is enabled for Raft, both sides are
+// configured for mutual TLS (server requires and verifies client certificates,
+// and client presents a certificate). A nil/nil pair disables Raft TLS and is
+// valid.
+func ValidateRaftMTLS(serverTLS, clientTLS *tls.Config) error {
+	if serverTLS == nil && clientTLS == nil {
+		return nil
+	}
+	if serverTLS == nil || clientTLS == nil {
+		return fmt.Errorf("raftcoord: raft TLS requires both server and client mTLS configs")
+	}
+	if serverTLS.ClientAuth != tls.RequireAndVerifyClientCert {
+		return fmt.Errorf("raftcoord: raft TLS requires mutual TLS (ClientAuth must be RequireAndVerifyClientCert)")
+	}
+	if serverTLS.ClientCAs == nil && serverTLS.GetConfigForClient == nil {
+		return fmt.Errorf("raftcoord: raft server mTLS config requires ClientCAs or GetConfigForClient")
+	}
+	if len(clientTLS.Certificates) == 0 && clientTLS.GetClientCertificate == nil {
+		return fmt.Errorf("raftcoord: raft client mTLS config requires Certificates or GetClientCertificate")
+	}
+	return nil
+}
+
 // effectiveRaftTLS resolves the cloned server and client TLS configurations
-// from cfg, falling back to cfg.TLSConfig when either side is unset and
-// enforcing TLS 1.3 minimum when MinVersion is zero.
-func effectiveRaftTLS(cfg Config) (serverTLS, clientTLS *tls.Config) {
+// from cfg, falling back to cfg.TLSConfig when either side is unset, enforcing
+// TLS 1.3 minimum when MinVersion is zero, and requiring mutual TLS whenever
+// TLS is enabled.
+func effectiveRaftTLS(cfg Config) (serverTLS, clientTLS *tls.Config, err error) {
 	srv := cfg.RaftServerTLS
 	if srv == nil {
 		srv = cfg.TLSConfig
@@ -39,7 +63,12 @@ func effectiveRaftTLS(cfg Config) (serverTLS, clientTLS *tls.Config) {
 	if cli == nil {
 		cli = cfg.TLSConfig
 	}
-	return tcp.CloneTLSConfig(srv), tcp.CloneTLSConfig(cli)
+	serverTLS = tcp.CloneTLSConfig(srv)
+	clientTLS = tcp.CloneTLSConfig(cli)
+	if err := ValidateRaftMTLS(serverTLS, clientTLS); err != nil {
+		return nil, nil, err
+	}
+	return serverTLS, clientTLS, nil
 }
 
 // tcpTransport builds a HashiCorp Raft TCP transport listening at addr. When
@@ -60,7 +89,10 @@ func tcpTransport(addr string, timeout time.Duration, logOut io.Writer, cfg Conf
 		timeout = defaultApplyTimeout
 	}
 
-	serverTLS, clientTLS := effectiveRaftTLS(cfg)
+	serverTLS, clientTLS, err := effectiveRaftTLS(cfg)
+	if err != nil {
+		return nil, err
+	}
 	if serverTLS == nil && clientTLS == nil && !cfg.LoopbackOnly {
 		return raft.NewTCPTransport(addr, advertise, 3, timeout, logOut)
 	}

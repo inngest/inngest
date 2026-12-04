@@ -274,6 +274,8 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		AuthToken:         authToken,
 		ServerTLS:         tlsCfg.server,
 		ClientTLS:         tlsCfg.client,
+		RaftServerTLS:     tlsCfg.raftServer,
+		RaftClientTLS:     tlsCfg.raftClient,
 		Logger:            logr,
 	}
 	if err := cfg.Validate(); err != nil {

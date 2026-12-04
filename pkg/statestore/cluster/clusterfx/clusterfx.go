@@ -242,6 +242,13 @@ func (c Config) Validate() error {
 	if c.AuthToken == "" && len(c.AcceptedAuthTokens) > 0 {
 		return errors.New("clusterfx: AcceptedAuthTokens requires AuthToken")
 	}
+	if c.RaftAddr != "" {
+		raftSrv := cmp.Or(c.RaftServerTLS, c.ServerTLS, c.TLSConfig)
+		raftCli := cmp.Or(c.RaftClientTLS, c.ClientTLS, c.TLSConfig)
+		if err := raftcoord.ValidateRaftMTLS(raftSrv, raftCli); err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
+		}
+	}
 	for i, p := range c.Peers {
 		if p.ID == "" {
 			return fmt.Errorf("clusterfx: Peers[%d].ID is required", i)

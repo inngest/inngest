@@ -318,3 +318,34 @@ func TestTLSFilesHotReload(t *testing.T) {
 
 	require.Equal(t, int64(202), dialSerial())
 }
+
+func TestCLITLSAlwaysEnforcesRaftMTLS(t *testing.T) {
+	dir := t.TempDir()
+	ca := newTestCA(t, "cli-raft-mtls-ca")
+	certPEM, keyPEM := ca.issueLeaf(t, 303, "statestore.local")
+
+	certFile := writeSecFile(t, dir, "tls.crt", certPEM)
+	keyFile := writeSecFile(t, dir, "tls.key", keyPEM)
+	caFile := writeSecFile(t, dir, "ca.crt", ca.certPEM)
+
+	// With --tls-mtls=false (default), RPC uses one-way TLS while Raft still requires mTLS.
+	cfg, code, err := parseNodeConfig(t,
+		"node",
+		"--node-id", "node-tls",
+		"--bind-addr", "127.0.0.1:7100",
+		"--raft-addr", "127.0.0.1:7101",
+		"--data-dir", t.TempDir(),
+		"--tls-cert", certFile,
+		"--tls-key", keyFile,
+		"--tls-ca", caFile,
+		"--tls-server-name", "statestore.local",
+	)
+	require.NoError(t, err)
+	require.Equal(t, 0, code)
+	require.NotNil(t, cfg.ServerTLS)
+	require.Equal(t, tls.NoClientCert, cfg.ServerTLS.ClientAuth, "RPC TLS should follow --tls-mtls=false")
+	require.NotNil(t, cfg.RaftServerTLS)
+	require.Equal(t, tls.RequireAndVerifyClientCert, cfg.RaftServerTLS.ClientAuth, "Raft must always require mTLS")
+	require.NotNil(t, cfg.RaftClientTLS)
+	require.NotNil(t, cfg.RaftClientTLS.GetClientCertificate, "Raft client must always present a client cert")
+}

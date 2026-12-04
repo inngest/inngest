@@ -3550,7 +3550,7 @@ func (e *Engine) mailboxCutWithColdBase(
 	maxCount *int,
 	hint uint32,
 ) (string, error) {
-	if len(ist.ItemTags) == 0 {
+	if mailbox == "" || len(ist.ItemTags) == 0 {
 		return "", nil
 	}
 	hotStack, err := e.readStackFromHeadLocked(headChunk, hdr, hint)
@@ -3581,7 +3581,7 @@ func (e *Engine) mailboxCutWithColdBase(
 
 	if maxCount == nil {
 		for i := len(fullStack) - 1; i >= startIdx; i-- {
-			if ist.ItemTags[fullStack[i]] == mailbox {
+			if tag, ok := ist.ItemTags[fullStack[i]]; ok && tag == mailbox {
 				return fullStack[i], nil
 			}
 		}
@@ -3593,7 +3593,7 @@ func (e *Engine) mailboxCutWithColdBase(
 	last := ""
 	count := 0
 	for i := startIdx; i < len(fullStack); i++ {
-		if ist.ItemTags[fullStack[i]] == mailbox {
+		if tag, ok := ist.ItemTags[fullStack[i]]; ok && tag == mailbox {
 			last = fullStack[i]
 			count++
 			if count >= *maxCount {

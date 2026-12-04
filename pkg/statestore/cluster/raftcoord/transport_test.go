@@ -128,9 +128,24 @@ func startProbeServer(t *testing.T, cfg Config) *probeServer {
 
 func probeAppendEntries(t *testing.T, target string, cfg Config) error {
 	t.Helper()
-	cfg.LoopbackOnly = true
-	trans, err := tcpTransport("127.0.0.1:0", 2*time.Second, nil, cfg)
-	require.NoError(t, err)
+	var trans raft.Transport
+	var err error
+	if cfg.RaftClientTLS != nil || cfg.TLSConfig != nil {
+		cliTLS := cfg.RaftClientTLS
+		if cliTLS == nil {
+			cliTLS = cfg.TLSConfig
+		}
+		layer, listenErr := rafttls.Listen("127.0.0.1:0", rafttls.Config{
+			ClientTLS:    cliTLS,
+			LoopbackOnly: true,
+		})
+		require.NoError(t, listenErr)
+		trans = raft.NewNetworkTransport(layer, 3, 2*time.Second, nil)
+	} else {
+		cfg.LoopbackOnly = true
+		trans, err = tcpTransport("127.0.0.1:0", 2*time.Second, nil, cfg)
+		require.NoError(t, err)
+	}
 	defer func() { _ = trans.(raft.WithClose).Close() }()
 
 	var resp raft.AppendEntriesResponse
@@ -139,6 +154,51 @@ func probeAppendEntries(t *testing.T, target string, cfg Config) error {
 			ProtocolVersion: raft.ProtocolVersionMax,
 		},
 	}, &resp)
+}
+
+func TestRaftTLSRequiresMTLS(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestRaftPKI(t, "statestore-raft")
+	mtlsServer, mtlsClient, err := tcp.PeerMTLSFromPEM(certPEM, keyPEM, caPEM, "statestore-raft")
+	require.NoError(t, err)
+	oneWayServer, oneWayClient, err := tcp.PeerTLSFromPEM(certPEM, keyPEM, caPEM, "statestore-raft")
+	require.NoError(t, err)
+
+	noCAsServer := mtlsServer.Clone()
+	noCAsServer.ClientCAs = nil
+	noCAsServer.GetConfigForClient = nil
+
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "server TLS without client TLS",
+			cfg:  Config{RaftServerTLS: mtlsServer},
+		},
+		{
+			name: "client TLS without server TLS",
+			cfg:  Config{RaftClientTLS: mtlsClient},
+		},
+		{
+			name: "one-way server TLS without RequireAndVerifyClientCert",
+			cfg:  Config{RaftServerTLS: oneWayServer, RaftClientTLS: mtlsClient},
+		},
+		{
+			name: "server mTLS without ClientCAs or GetConfigForClient",
+			cfg:  Config{RaftServerTLS: noCAsServer, RaftClientTLS: mtlsClient},
+		},
+		{
+			name: "client TLS without client certificate",
+			cfg:  Config{RaftServerTLS: mtlsServer, RaftClientTLS: oneWayClient},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.LoopbackOnly = true
+			_, err := tcpTransport("127.0.0.1:0", time.Second, nil, tc.cfg)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestMTLSRejectsUntrustedPeers(t *testing.T) {
@@ -173,6 +233,7 @@ func TestMTLSRejectsUntrustedPeers(t *testing.T) {
 	var logs syncLogBuf
 	s := startProbeServer(t, Config{
 		RaftServerTLS: serverTLS,
+		RaftClientTLS: clientTLS,
 		Logger:        logger.FromSlog(slog.New(slog.NewTextHandler(&logs, nil)), slog.LevelInfo),
 	})
 
@@ -221,6 +282,7 @@ func TestStalledPeerDoesNotBlockAccept(t *testing.T) {
 
 	s := startProbeServer(t, Config{
 		RaftServerTLS:        serverTLS,
+		RaftClientTLS:        clientTLS,
 		RaftHandshakeTimeout: 3 * time.Second,
 	})
 

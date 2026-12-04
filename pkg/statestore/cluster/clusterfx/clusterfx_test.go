@@ -5,10 +5,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -582,4 +584,87 @@ func TestFxModuleLifecycle(t *testing.T) {
 	require.Equal(t, statusReady, st.Status)
 
 	require.NoError(t, app.Stop(ctx))
+}
+
+func TestRaftRejectsPlaintextAndNonMTLS(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestPKI(t, "statestore")
+	serverTLS, clientTLS, err := tcp.PeerMTLSFromPEM(certPEM, keyPEM, caPEM, "statestore")
+	require.NoError(t, err)
+	oneWayServerTLS, oneWayClientTLS, err := tcp.PeerTLSFromPEM(certPEM, keyPEM, caPEM, "statestore")
+	require.NoError(t, err)
+
+	// Non-mTLS TLS config on a voter node must fail Validate().
+	badCfg := Config{
+		NodeID:     "node-bad-tls",
+		BindAddr:   "127.0.0.1:0",
+		RaftAddr:   "127.0.0.1:0",
+		DataDir:    t.TempDir(),
+		KeyTTL:     24 * time.Hour,
+		ClaimTTL:   24 * time.Hour,
+		ServerTLS:  oneWayServerTLS,
+		ClientTLS:  oneWayClientTLS,
+		EngineOpts: testEngineOpts(),
+	}
+	require.Error(t, badCfg.Validate(), "one-way TLS without Raft mTLS must be rejected")
+
+	raftAddr := reserveTCPAddr(t)
+	cfg := Config{
+		NodeID:            "node-mtls",
+		BindAddr:          "127.0.0.1:0",
+		RaftAddr:          raftAddr,
+		HTTPAddr:          "127.0.0.1:0",
+		DataDir:           t.TempDir(),
+		ShardCount:        2,
+		IdemShardCount:    1,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+		AuthToken:         "cluster-secret",
+		ServerTLS:         oneWayServerTLS,
+		ClientTLS:         oneWayClientTLS,
+		RaftServerTLS:     serverTLS,
+		RaftClientTLS:     clientTLS,
+		ReportInterval:    50 * time.Millisecond,
+		StepInterval:      100 * time.Millisecond,
+		EngineOpts:        testEngineOpts(),
+		TuneRaft:          fastTestRaft,
+		Logger:            logger.VoidLogger(),
+	}
+
+	s, err := New(cfg)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, s.Start(ctx))
+	t.Cleanup(func() {
+		s.CutDrain()
+		_ = s.Stop(context.Background())
+	})
+	require.NoError(t, s.WaitReady(ctx))
+
+	// Plaintext Raft RequestVote client must be rejected by Raft mTLS listener.
+	plainTrans, err := raft.NewTCPTransport("127.0.0.1:0", nil, 1, 2*time.Second, io.Discard)
+	require.NoError(t, err)
+	defer func() { _ = plainTrans.Close() }()
+
+	var resp raft.RequestVoteResponse
+	voteErr := plainTrans.RequestVote("node-mtls", raft.ServerAddress(raftAddr), &raft.RequestVoteRequest{
+		RPCHeader: raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax},
+		Term:      999,
+		Candidate: []byte("rogue"),
+	}, &resp)
+	require.Error(t, voteErr, "plaintext RequestVote must be rejected when Raft mTLS is configured")
+	require.True(t, s.RaftCoordinator().IsLeader(), "rejected plaintext RequestVote must not depose leader")
+
+	// TLS client without a client certificate must also be rejected.
+	conn, err := tls.Dial("tcp", raftAddr, oneWayClientTLS)
+	if err == nil {
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, writeErr := conn.Write([]byte("ping"))
+		buf := make([]byte, 16)
+		_, readErr := conn.Read(buf)
+		_ = conn.Close()
+		require.Error(t, errors.Join(writeErr, readErr), "TLS client without client cert must be rejected by Raft mTLS")
+	}
 }

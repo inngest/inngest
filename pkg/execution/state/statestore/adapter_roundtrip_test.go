@@ -1446,3 +1446,74 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyMailboxNameDoesNotWakeOnUntaggedStep(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC))
+	eng, err := engine.New(
+		engine.WithClock(clk),
+		engine.WithKeyTTL(24*time.Hour),
+		engine.WithClaimTTL(24*time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	svc := statestore.NewEngineService(eng)
+	id := statev2.ID{
+		RunID:      ulid.MustNew(uint64(clk.NowMS()), nil),
+		FunctionID: uuid.New(),
+		Tenant: statev2.Tenant{
+			AppID:     uuid.New(),
+			EnvID:     uuid.New(),
+			AccountID: uuid.New(),
+		},
+	}
+
+	_, err = svc.Create(ctx, statev2.CreateState{
+		Metadata: statev2.Metadata{ID: id},
+		Events:   []json.RawMessage{json.RawMessage(`{"name":"test/evt"}`)},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Save a tagged inbox message so ItemTags is non-empty, then a plain untagged step.
+	if _, err := svc.SaveInboxMessage(ctx, id, statev2.InboxMessage{
+		Inbox:  "x",
+		StepID: "msg-1",
+		Value:  []byte(`{"inngest/inbox":"x"}`),
+	}); err != nil {
+		t.Fatalf("SaveInboxMessage: %v", err)
+	}
+	if _, err := svc.SaveStep(ctx, id, "plain-step", []byte(`{"a":1}`)); err != nil {
+		t.Fatalf("SaveStep: %v", err)
+	}
+
+	// Recording a wait with an empty inbox name must NOT wake on the untagged plain step.
+	wake, err := svc.RecordInboxWait(ctx, id, statev2.InboxWait{
+		ID:    "w-empty",
+		Inbox: "",
+	})
+	if err != nil {
+		t.Fatalf("RecordInboxWait(empty): %v", err)
+	}
+	if wake != nil {
+		t.Fatalf("RecordInboxWait(Inbox:\"\") woke unexpectedly on plain step: %+v", wake)
+	}
+
+	// Also verify the bounded-batch (maxCount != nil) path does not match untagged steps.
+	maxOne := 1
+	wakeBatch, err := svc.RecordInboxWait(ctx, id, statev2.InboxWait{
+		ID:    "w-empty-batch",
+		Inbox: "",
+		Batch: &statev2.InboxBatch{Max: &maxOne},
+	})
+	if err != nil {
+		t.Fatalf("RecordInboxWait(empty batch): %v", err)
+	}
+	if wakeBatch != nil {
+		t.Fatalf("RecordInboxWait(Inbox:\"\", batch) woke unexpectedly on plain step: %+v", wakeBatch)
+	}
+}

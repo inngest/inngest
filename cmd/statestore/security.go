@@ -89,12 +89,16 @@ func readAuthToken(cmd *cli.Command) (string, error) {
 }
 
 type nodeTLS struct {
-	server *tls.Config
-	client *tls.Config
+	server     *tls.Config
+	client     *tls.Config
+	raftServer *tls.Config
+	raftClient *tls.Config
 }
 
 // readNodeTLS builds the node's server and client TLS 1.3 configs from the CLI
-// security flags. Both fields are nil when TLS is disabled.
+// security flags. Both fields are nil when TLS is disabled. When TLS is
+// enabled, Raft always uses mutual TLS even if --tls-mtls is disabled for
+// cluster RPC traffic.
 func readNodeTLS(cmd *cli.Command, logr logger.Logger) (nodeTLS, error) {
 	cert := cmd.String("tls-cert")
 	key := cmd.String("tls-key")
@@ -122,11 +126,15 @@ func readNodeTLS(cmd *cli.Command, logr logger.Logger) (nodeTLS, error) {
 
 	serverCfg, serverErr := files.ServerConfig(mtls)
 	clientCfg, clientErr := files.ClientConfig(serverName, mtls)
-	if err := errors.Join(serverErr, clientErr); err != nil {
+	raftServerCfg, raftServerErr := files.ServerConfig(true)
+	raftClientCfg, raftClientErr := files.ClientConfig(serverName, true)
+	if err := errors.Join(serverErr, clientErr, raftServerErr, raftClientErr); err != nil {
 		return nodeTLS{}, cli.Exit(err.Error(), 2)
 	}
 	return nodeTLS{
-		server: serverCfg,
-		client: clientCfg,
+		server:     serverCfg,
+		client:     clientCfg,
+		raftServer: raftServerCfg,
+		raftClient: raftClientCfg,
 	}, nil
 }
