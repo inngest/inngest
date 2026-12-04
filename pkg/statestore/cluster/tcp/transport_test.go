@@ -835,6 +835,72 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 		return msgID, payload, nil
 	})
 
+	// Proxy the first bulk connection so we can pause peer reads deterministically
+	// and create genuine TCP + writeCh backpressure without relying on server
+	// readLoop stalls; subsequent redialed connections forward transparently.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy net.Listen: %v", err)
+	}
+	var (
+		proxyWG      sync.WaitGroup
+		connCount    atomic.Int32
+		pauseFirst   atomic.Bool
+		unpauseFirst = make(chan struct{})
+		unpauseOnce  sync.Once
+	)
+	unpause := func() {
+		unpauseOnce.Do(func() { close(unpauseFirst) })
+	}
+	defer func() {
+		unpause()
+		_ = proxyLn.Close()
+		proxyWG.Wait()
+	}()
+
+	proxyWG.Add(1)
+	go func() {
+		defer proxyWG.Done()
+		for {
+			cliConn, acceptErr := proxyLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			srvConn, dialErr := net.Dial("tcp", addr)
+			if dialErr != nil {
+				_ = cliConn.Close()
+				return
+			}
+			isFirst := connCount.Add(1) == 1
+			proxyWG.Add(2)
+			go func() {
+				defer proxyWG.Done()
+				defer func() { _ = srvConn.Close() }()
+				buf := make([]byte, 32<<10)
+				for {
+					if isFirst && pauseFirst.Load() {
+						<-unpauseFirst
+					}
+					n, rerr := cliConn.Read(buf)
+					if n > 0 {
+						if _, werr := srvConn.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+					if rerr != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer proxyWG.Done()
+				defer func() { _ = cliConn.Close() }()
+				_, _ = io.Copy(cliConn, srvConn)
+			}()
+		}
+	}()
+	proxyAddr := proxyLn.Addr().String()
+
 	cli := New(Config{
 		BulkStreamsPerNode: 1,
 		BulkChunkThreshold: 1 << 20,
@@ -843,24 +909,23 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 	defer func() { _ = cli.Close() }()
 
 	// Establish the single bulk stream.
-	if _, resp, err := cli.CallBulk(context.Background(), addr, 2, []byte("warm")); err != nil || string(resp) != "warm" {
+	if _, resp, err := cli.CallBulk(context.Background(), proxyAddr, 2, []byte("warm")); err != nil || string(resp) != "warm" {
 		t.Fatalf("warmup CallBulk failed: err=%v resp=%q", err, resp)
 	}
 
 	cli.peersMu.RLock()
-	pool := cli.peers[addr]
+	pool := cli.peers[proxyAddr]
 	cli.peersMu.RUnlock()
 	cs1 := pool.bulk[0].stream.Load()
 	if cs1 == nil {
 		t.Fatal("expected live bulk clientStream after warmup")
 	}
 
-	// Occupy the single bulk handler slot, then send a second request so the
-	// server's readLoop parks waiting for bulkHandlerSem and stops reading from
-	// the TCP socket, creating genuine TCP + writeCh backpressure.
+	// Start an in-flight request on the stream, then pause peer reads on the
+	// proxy so TCP send buffers and client writeCh (cap 8) fill completely.
 	blocker1Done := make(chan error, 1)
 	go func() {
-		_, _, err := cli.CallBulk(context.Background(), addr, 1, []byte("hold-1"))
+		_, _, err := cli.CallBulk(context.Background(), proxyAddr, 1, []byte("hold-1"))
 		blocker1Done <- err
 	}()
 	select {
@@ -868,21 +933,14 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("first bulk handler never started")
 	}
-
-	blocker2Done := make(chan error, 1)
-	go func() {
-		_, _, err := cli.CallBulk(context.Background(), addr, 1, []byte("hold-2"))
-		blocker2Done <- err
-	}()
-	// Give the server readLoop a moment to read hold-2 and block on bulkHandlerSem.
-	time.Sleep(25 * time.Millisecond)
+	pauseFirst.Store(true)
 
 	// Send a large 32 MiB chunked payload (32 chunks of 1 MiB) that overflows
 	// loopback socket buffers and fills writeCh (cap 8), then cancel mid-send.
 	largePayload := makePattern(32<<20, 17)
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
-	_, _, err := cli.CallBulk(cancelCtx, addr, 2, largePayload)
+	_, _, err = cli.CallBulk(cancelCtx, proxyAddr, 2, largePayload)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on backpressured mid-chunk cancel, got %v", err)
 	}
@@ -893,17 +951,15 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 		t.Fatal("expected bulk clientStream to fail when cancel frame hits full writeCh backpressure")
 	}
 
+	unpause()
 	close(releaseBulk)
 	if b1Err := <-blocker1Done; !errors.Is(b1Err, ErrStreamBroken) {
 		t.Fatalf("expected blocker1 to fail with ErrStreamBroken after teardown, got %v", b1Err)
 	}
-	if b2Err := <-blocker2Done; b2Err != nil && !errors.Is(b2Err, ErrStreamBroken) {
-		t.Fatalf("unexpected blocker2 error after teardown: %v", b2Err)
-	}
 
 	// Subsequent CallBulk must transparently redial a fresh clean stream and succeed.
 	verifyPayload := makePattern(5<<20, 23)
-	id, resp, err := cli.CallBulk(context.Background(), addr, 2, verifyPayload)
+	id, resp, err := cli.CallBulk(context.Background(), proxyAddr, 2, verifyPayload)
 	if err != nil {
 		t.Fatalf("CallBulk after backpressured stream teardown failed: %v", err)
 	}

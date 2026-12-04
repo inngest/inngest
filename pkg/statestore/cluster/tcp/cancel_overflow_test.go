@@ -1,0 +1,835 @@
+package tcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func waitForPendingCount(t *testing.T, srv *Transport, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.srvMu.Lock()
+		var got int
+		for ss := range srv.srvStreams {
+			ss.normalPending.mu.Lock()
+			got += ss.normalPending.count
+			ss.normalPending.mu.Unlock()
+		}
+		srv.srvMu.Unlock()
+		if got >= want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for server pending count >= %d", want)
+}
+
+func waitForPendingBytes(t *testing.T, srv *Transport, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.srvMu.Lock()
+		var got int
+		for ss := range srv.srvStreams {
+			ss.normalPending.mu.Lock()
+			got += ss.normalPending.bytes
+			ss.normalPending.mu.Unlock()
+		}
+		srv.srvMu.Unlock()
+		if got >= want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for server pending bytes >= %d", want)
+}
+
+func TestCancelUnblocksBehindPendingCountOverflow(t *testing.T) {
+	const (
+		normalMsgID  = uint8(40)
+		pendingCount = 256
+	)
+
+	activeEntered := make(chan struct{}, 1)
+	activeCanceled := make(chan struct{}, 1)
+
+	srv, addr := startEchoServer(t, Config{
+		MaxConcurrentHandlers: 1,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == normalMsgID && string(payload) == "active-blocker" {
+			activeEntered <- struct{}{}
+			<-ctx.Done()
+			activeCanceled <- struct{}{}
+			return 0, nil, ctx.Err()
+		}
+		return msgID, payload, nil
+	})
+
+	cli := New(Config{ControlStreamsPerNode: 1})
+	defer func() { _ = cli.Close() }()
+
+	if _, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+		t.Fatalf("warmup Call failed: err=%v resp=%q", err, resp)
+	}
+
+	// 1. Occupy the single normal handler slot.
+	activeCtx, cancelActive := context.WithCancel(context.Background())
+	defer cancelActive()
+	activeDone := make(chan error, 1)
+	go func() {
+		_, _, err := cli.Call(activeCtx, addr, normalMsgID, []byte("active-blocker"))
+		activeDone <- err
+	}()
+	select {
+	case <-activeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active blocker never entered handler")
+	}
+
+	// 2. Fill all 256 pending slots on the single control stream.
+	pendingCtx, cancelPending := context.WithCancel(context.Background())
+	defer cancelPending()
+	var pendingWG sync.WaitGroup
+	for i := range pendingCount {
+		pendingWG.Add(1)
+		go func(n int) {
+			defer pendingWG.Done()
+			_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, fmt.Appendf(nil, "pending-%d", n))
+		}(i)
+	}
+	waitForPendingCount(t, srv, pendingCount)
+
+	// 3. Send an overflow request (#257). It must fail fast with ErrOverloaded
+	// rather than stalling serverStream.readLoop.
+	overflowCtx, cancelOverflow := context.WithTimeout(context.Background(), time.Second)
+	defer cancelOverflow()
+	start := time.Now()
+	_, _, err := cli.Call(overflowCtx, addr, normalMsgID, []byte("overflow-257"))
+	if !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("overflow Call err = %v, want ErrOverloaded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("overflow Call took %v, want fast fail <200ms", elapsed)
+	}
+
+	// 4. Cancel the active handler. The flagCancel frame must be read promptly
+	// behind the overflow request and cancel the active handler context.
+	cancelStart := time.Now()
+	cancelActive()
+	select {
+	case <-activeCanceled:
+		if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("active handler cancel took %v, want <200ms", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flagCancel stalled behind overflow request")
+	}
+	if err := <-activeDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("active Call err = %v, want context.Canceled", err)
+	}
+
+	cancelPending()
+	pendingWG.Wait()
+
+	// 5. Stream must remain healthy and framing intact for subsequent requests.
+	id, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("after-overflow"))
+	if err != nil {
+		t.Fatalf("post-overflow Call failed: %v", err)
+	}
+	if id != normalMsgID || string(resp) != "after-overflow" {
+		t.Fatalf("post-overflow response = (%d, %q), want (%d, %q)", id, resp, normalMsgID, "after-overflow")
+	}
+}
+
+func TestCancelUnblocksBehindPendingByteBudgetOverflow(t *testing.T) {
+	const (
+		normalMsgID      = uint8(41)
+		chunkPayloadSize = 256 << 10 // MaxSmallFrameBytes; 16 frames = 4 MiB maxPendingBytes
+		fillFrames       = 16
+	)
+
+	activeEntered := make(chan struct{}, 1)
+	activeCanceled := make(chan struct{}, 1)
+
+	srv, addr := startEchoServer(t, Config{
+		MaxConcurrentHandlers: 1,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == normalMsgID && string(payload) == "active-blocker" {
+			activeEntered <- struct{}{}
+			<-ctx.Done()
+			activeCanceled <- struct{}{}
+			return 0, nil, ctx.Err()
+		}
+		return msgID, payload, nil
+	})
+
+	cli := New(Config{ControlStreamsPerNode: 1})
+	defer func() { _ = cli.Close() }()
+
+	if _, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+		t.Fatalf("warmup Call failed: err=%v resp=%q", err, resp)
+	}
+
+	activeCtx, cancelActive := context.WithCancel(context.Background())
+	defer cancelActive()
+	activeDone := make(chan error, 1)
+	go func() {
+		_, _, err := cli.Call(activeCtx, addr, normalMsgID, []byte("active-blocker"))
+		activeDone <- err
+	}()
+	select {
+	case <-activeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active blocker never entered handler")
+	}
+
+	// Fill the 4 MiB control pending byte budget with 16 x 256 KiB frames
+	// (well below the 256-request pending count cap).
+	bigSmall := bytes.Repeat([]byte("b"), chunkPayloadSize)
+	pendingCtx, cancelPending := context.WithCancel(context.Background())
+	defer cancelPending()
+	var pendingWG sync.WaitGroup
+	for range fillFrames {
+		pendingWG.Add(1)
+		go func() {
+			defer pendingWG.Done()
+			_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, bigSmall)
+		}()
+	}
+	waitForPendingBytes(t, srv, fillFrames*chunkPayloadSize)
+
+	// Next large control frame exceeds maxPendingBytes and must be drained and
+	// rejected immediately with ErrOverloaded.
+	overflowCtx, cancelOverflow := context.WithTimeout(context.Background(), time.Second)
+	defer cancelOverflow()
+	start := time.Now()
+	_, _, err := cli.Call(overflowCtx, addr, normalMsgID, bigSmall)
+	if !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("byte-budget overflow Call err = %v, want ErrOverloaded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("byte-budget overflow Call took %v, want <200ms", elapsed)
+	}
+
+	cancelStart := time.Now()
+	cancelActive()
+	select {
+	case <-activeCanceled:
+		if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("active handler cancel took %v, want <200ms", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flagCancel stalled behind byte-budget overflow")
+	}
+	if err := <-activeDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("active Call err = %v, want context.Canceled", err)
+	}
+
+	cancelPending()
+	pendingWG.Wait()
+
+	id, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("post-byte-overflow"))
+	if err != nil {
+		t.Fatalf("post-byte-overflow Call failed: %v", err)
+	}
+	if id != normalMsgID || string(resp) != "post-byte-overflow" {
+		t.Fatalf("post-byte-overflow response = (%d, %q)", id, resp)
+	}
+}
+
+func TestPriorityFrameBehindOverflowRunsPromptly(t *testing.T) {
+	t.Run("control lane", func(t *testing.T) {
+		const (
+			normalMsgID   = uint8(42)
+			priorityMsgID = uint8(1)
+			coordMsgID    = uint8(64)
+			pendingCount  = 256
+		)
+
+		activeEntered := make(chan struct{}, 1)
+		releaseActive := make(chan struct{})
+
+		srv, addr := startEchoServer(t, Config{
+			MaxConcurrentHandlers:     1,
+			MaxConcurrentReplHandlers: 4,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == normalMsgID && string(payload) == "block" {
+				activeEntered <- struct{}{}
+				select {
+				case <-releaseActive:
+					return msgID, payload, nil
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				}
+			}
+			return msgID, payload, nil
+		})
+
+		cli := New(Config{ControlStreamsPerNode: 1})
+		defer func() { _ = cli.Close() }()
+
+		if _, resp, err := cli.Call(context.Background(), addr, priorityMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+			t.Fatalf("warmup failed: err=%v resp=%q", err, resp)
+		}
+
+		activeCtx, cancelActive := context.WithCancel(context.Background())
+		defer cancelActive()
+		activeDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.Call(activeCtx, addr, normalMsgID, []byte("block"))
+			activeDone <- err
+		}()
+		select {
+		case <-activeEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("active blocker never entered")
+		}
+
+		pendingCtx, cancelPending := context.WithCancel(context.Background())
+		defer cancelPending()
+		var pendingWG sync.WaitGroup
+		for i := range pendingCount {
+			pendingWG.Add(1)
+			go func(n int) {
+				defer pendingWG.Done()
+				_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, fmt.Appendf(nil, "p-%d", n))
+			}(i)
+		}
+		waitForPendingCount(t, srv, pendingCount)
+
+		// Send an overflow normal request, then immediately send priority
+		// replication and coordinator requests on the exact same control stream.
+		_, _, err := cli.Call(context.Background(), addr, normalMsgID, []byte("overflow"))
+		if !errors.Is(err, ErrOverloaded) {
+			t.Fatalf("normal overflow err = %v, want ErrOverloaded", err)
+		}
+
+		for _, pid := range []uint8{priorityMsgID, coordMsgID} {
+			pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			want := fmt.Appendf(nil, "priority-%d", pid)
+			start := time.Now()
+			respID, resp, perr := cli.Call(pctx, addr, pid, want)
+			pcancel()
+			if perr != nil {
+				t.Fatalf("priority msgID=%d behind overflow failed: %v", pid, perr)
+			}
+			if respID != pid || !bytes.Equal(resp, want) {
+				t.Fatalf("priority msgID=%d mismatch: got (%d, %q)", pid, respID, resp)
+			}
+			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+				t.Fatalf("priority msgID=%d took %v, want <100ms", pid, elapsed)
+			}
+		}
+
+		close(releaseActive)
+		cancelPending()
+		pendingWG.Wait()
+		if err := <-activeDone; err != nil {
+			t.Fatalf("active handler failed after release: %v", err)
+		}
+	})
+
+	t.Run("priority pending budget isolated from normal overflow", func(t *testing.T) {
+		const (
+			normalMsgID   = uint8(43)
+			priorityMsgID = uint8(2)
+			pendingCount  = 256
+		)
+
+		normalEntered := make(chan struct{}, 1)
+		replEntered := make(chan struct{}, 1)
+		releaseRepl := make(chan struct{})
+		releaseNormal := make(chan struct{})
+
+		srv, addr := startEchoServer(t, Config{
+			MaxConcurrentHandlers:     1,
+			MaxConcurrentReplHandlers: 1,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			switch {
+			case msgID == normalMsgID && string(payload) == "normal-block":
+				normalEntered <- struct{}{}
+				select {
+				case <-releaseNormal:
+					return msgID, payload, nil
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				}
+			case msgID == priorityMsgID && string(payload) == "repl-block":
+				replEntered <- struct{}{}
+				select {
+				case <-releaseRepl:
+					return msgID, payload, nil
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				}
+			default:
+				return msgID, payload, nil
+			}
+		})
+
+		cli := New(Config{ControlStreamsPerNode: 1})
+		defer func() { _ = cli.Close() }()
+
+		if _, resp, err := cli.Call(context.Background(), addr, priorityMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+			t.Fatalf("warmup failed: err=%v resp=%q", err, resp)
+		}
+
+		// Saturate normal handler + all 256 normal pending slots.
+		normalDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.Call(context.Background(), addr, normalMsgID, []byte("normal-block"))
+			normalDone <- err
+		}()
+		select {
+		case <-normalEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("normal blocker never entered")
+		}
+
+		pendingCtx, cancelPending := context.WithCancel(context.Background())
+		defer cancelPending()
+		var pendingWG sync.WaitGroup
+		for i := range pendingCount {
+			pendingWG.Add(1)
+			go func(n int) {
+				defer pendingWG.Done()
+				_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, fmt.Appendf(nil, "np-%d", n))
+			}(i)
+		}
+		waitForPendingCount(t, srv, pendingCount)
+
+		// Occupy the single priority slot, then send a second priority request.
+		// It must queue in replPending instead of being rejected by normal overflow.
+		replBlockDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.Call(context.Background(), addr, priorityMsgID, []byte("repl-block"))
+			replBlockDone <- err
+		}()
+		select {
+		case <-replEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("priority blocker never entered")
+		}
+
+		replQueuedDone := make(chan error, 1)
+		go func() {
+			_, resp, err := cli.Call(context.Background(), addr, priorityMsgID, []byte("repl-queued"))
+			if err != nil {
+				replQueuedDone <- err
+				return
+			}
+			if string(resp) != "repl-queued" {
+				replQueuedDone <- fmt.Errorf("unexpected resp %q", resp)
+				return
+			}
+			replQueuedDone <- nil
+		}()
+
+		// Give repl-queued a moment to enqueue on replPending, then release repl-block.
+		time.Sleep(25 * time.Millisecond)
+		close(releaseRepl)
+
+		if err := <-replBlockDone; err != nil {
+			t.Fatalf("repl-block failed: %v", err)
+		}
+		select {
+		case err := <-replQueuedDone:
+			if err != nil {
+				t.Fatalf("repl-queued failed despite isolated priority budget: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("repl-queued timed out")
+		}
+
+		close(releaseNormal)
+		cancelPending()
+		pendingWG.Wait()
+		if err := <-normalDone; err != nil {
+			t.Fatalf("normal-block failed: %v", err)
+		}
+	})
+}
+
+func TestZeroBodyAndMultiChunkOverflowDrainCleanly(t *testing.T) {
+	t.Run("zero-body overflow", func(t *testing.T) {
+		const (
+			normalMsgID  = uint8(44)
+			pendingCount = 256
+		)
+
+		activeEntered := make(chan struct{}, 1)
+		activeCanceled := make(chan struct{}, 1)
+
+		srv, addr := startEchoServer(t, Config{
+			MaxConcurrentHandlers: 1,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == normalMsgID && string(payload) == "block" {
+				activeEntered <- struct{}{}
+				<-ctx.Done()
+				activeCanceled <- struct{}{}
+				return 0, nil, ctx.Err()
+			}
+			return msgID, payload, nil
+		})
+
+		cli := New(Config{ControlStreamsPerNode: 1})
+		defer func() { _ = cli.Close() }()
+
+		if _, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+			t.Fatalf("warmup failed: err=%v resp=%q", err, resp)
+		}
+
+		activeCtx, cancelActive := context.WithCancel(context.Background())
+		defer cancelActive()
+		activeDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.Call(activeCtx, addr, normalMsgID, []byte("block"))
+			activeDone <- err
+		}()
+		select {
+		case <-activeEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("active blocker never entered")
+		}
+
+		// Fill all 256 pending slots with zero-body requests.
+		pendingCtx, cancelPending := context.WithCancel(context.Background())
+		defer cancelPending()
+		var pendingWG sync.WaitGroup
+		for range pendingCount {
+			pendingWG.Add(1)
+			go func() {
+				defer pendingWG.Done()
+				_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, nil)
+			}()
+		}
+		waitForPendingCount(t, srv, pendingCount)
+
+		// Overflow request with bodyLen == 0 must fail fast with ErrOverloaded
+		// and must not block readLoop.
+		start := time.Now()
+		_, _, err := cli.Call(context.Background(), addr, normalMsgID, nil)
+		if !errors.Is(err, ErrOverloaded) {
+			t.Fatalf("zero-body overflow Call err = %v, want ErrOverloaded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("zero-body overflow Call took %v, want <200ms", elapsed)
+		}
+
+		cancelStart := time.Now()
+		cancelActive()
+		select {
+		case <-activeCanceled:
+			if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+				t.Fatalf("cancel behind zero-body overflow took %v, want <200ms", elapsed)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("flagCancel stalled behind zero-body overflow")
+		}
+		if err := <-activeDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("active Call err = %v, want context.Canceled", err)
+		}
+
+		cancelPending()
+		pendingWG.Wait()
+
+		id, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("healthy"))
+		if err != nil {
+			t.Fatalf("post-zero-body-overflow Call failed: %v", err)
+		}
+		if id != normalMsgID || string(resp) != "healthy" {
+			t.Fatalf("post-zero-body-overflow response = (%d, %q)", id, resp)
+		}
+	})
+
+	t.Run("multi-chunk overflow", func(t *testing.T) {
+		const (
+			normalBulkMsgID = uint8(45)
+			replBulkMsgID   = uint8(1)
+		)
+
+		activeEntered := make(chan struct{}, 1)
+		activeCanceled := make(chan struct{}, 1)
+		var overflowExecuted atomic.Int32
+
+		srv, addr := startEchoServer(t, Config{
+			MaxConcurrentBulkHandlers: 1,
+			MaxConcurrentReplHandlers: 2,
+			BulkChunkThreshold:        1 << 20,
+			BulkChunkSize:             1 << 20,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == normalBulkMsgID {
+				if string(payload) == "bulk-block" {
+					activeEntered <- struct{}{}
+					<-ctx.Done()
+					activeCanceled <- struct{}{}
+					return 0, nil, ctx.Err()
+				}
+				if len(payload) == 5<<20 {
+					overflowExecuted.Add(1)
+				}
+			}
+			return msgID, payload, nil
+		})
+
+		cli := New(Config{
+			BulkStreamsPerNode: 1,
+			BulkChunkThreshold: 1 << 20,
+			BulkChunkSize:      1 << 20,
+		})
+		defer func() { _ = cli.Close() }()
+
+		if _, resp, err := cli.CallBulk(context.Background(), addr, normalBulkMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+			t.Fatalf("warmup CallBulk failed: err=%v resp=%q", err, resp)
+		}
+
+		// 1. Occupy the single normal bulk handler slot.
+		activeCtx, cancelActive := context.WithCancel(context.Background())
+		defer cancelActive()
+		activeDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.CallBulk(activeCtx, addr, normalBulkMsgID, []byte("bulk-block"))
+			activeDone <- err
+		}()
+		select {
+		case <-activeEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("active bulk blocker never entered")
+		}
+
+		// 2. Queue one 10 MiB chunked request to exhaust the bulk pending byte budget
+		// (maxPendingBytes = MaxBulkFrameBytes/4 = 10 MiB).
+		pendingPayload := makePattern(10<<20, 7)
+		pendingCtx, cancelPending := context.WithCancel(context.Background())
+		defer cancelPending()
+		pendingDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.CallBulk(pendingCtx, addr, normalBulkMsgID, pendingPayload)
+			pendingDone <- err
+		}()
+		waitForPendingBytes(t, srv, len(pendingPayload))
+
+		// 3. Send a 5 MiB multi-chunk overflow request (5 chunks of 1 MiB).
+		// All chunks must be drained without invoking the handler and return ErrOverloaded.
+		overflowPayload := makePattern(5<<20, 11)
+		overflowCtx, cancelOverflow := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelOverflow()
+		_, _, err := cli.CallBulk(overflowCtx, addr, normalBulkMsgID, overflowPayload)
+		if !errors.Is(err, ErrOverloaded) {
+			t.Fatalf("multi-chunk overflow CallBulk err = %v, want ErrOverloaded", err)
+		}
+		if got := overflowExecuted.Load(); got != 0 {
+			t.Fatalf("overloaded multi-chunk handler ran %d times, want 0", got)
+		}
+
+		// 4. Priority bulk request right behind multi-chunk overflow must succeed promptly.
+		replPayload := makePattern(2<<20, 19)
+		pctx, pcancel := context.WithTimeout(context.Background(), time.Second)
+		respID, resp, err := cli.CallBulk(pctx, addr, replBulkMsgID, replPayload)
+		pcancel()
+		if err != nil {
+			t.Fatalf("priority bulk CallBulk behind multi-chunk overflow failed: %v", err)
+		}
+		if respID != replBulkMsgID || !bytes.Equal(resp, replPayload) {
+			t.Fatalf("priority bulk mismatch: id=%d len=%d", respID, len(resp))
+		}
+
+		// 5. Cancel active blocker and queued request, then verify framing is intact.
+		cancelStart := time.Now()
+		cancelActive()
+		select {
+		case <-activeCanceled:
+			if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+				t.Fatalf("bulk active cancel took %v, want <200ms", elapsed)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("bulk flagCancel stalled behind multi-chunk overflow")
+		}
+		if err := <-activeDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("active Call err = %v, want context.Canceled", err)
+		}
+
+		cancelPending()
+		if err := <-pendingDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("pending CallBulk err = %v, want context.Canceled", err)
+		}
+
+		verifyPayload := makePattern(3<<20, 29)
+		respID, resp, err = cli.CallBulk(context.Background(), addr, normalBulkMsgID, verifyPayload)
+		if err != nil {
+			t.Fatalf("post-overflow CallBulk failed: %v", err)
+		}
+		if respID != normalBulkMsgID || !bytes.Equal(resp, verifyPayload) {
+			t.Fatalf("post-overflow CallBulk mismatch: id=%d len=%d", respID, len(resp))
+		}
+	})
+}
+
+func TestPipeInterleavedCancelDuringRejectedMultiChunk(t *testing.T) {
+	const (
+		normalBulkMsgID = uint8(46)
+		activeReqID     = uint64(1)
+		pendingReqID    = uint64(2)
+		overflowReqID   = uint64(3)
+		probeReqID      = uint64(4)
+	)
+
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+
+	cfg := (Config{
+		MaxConcurrentBulkHandlers: 1,
+		BulkChunkThreshold:        1 << 20,
+		BulkChunkSize:             1 << 20,
+		ReadTimeout:               2 * time.Second,
+		WriteTimeout:              2 * time.Second,
+	}).withDefaults()
+
+	activeEntered := make(chan struct{}, 1)
+	activeCanceled := make(chan struct{}, 1)
+
+	var (
+		stats transportStats
+		wg    sync.WaitGroup
+	)
+	ss := newServerStream(
+		serverConn,
+		laneBulk,
+		cfg,
+		&stats,
+		func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if string(payload) == "active" {
+				activeEntered <- struct{}{}
+				<-ctx.Done()
+				activeCanceled <- struct{}{}
+				return 0, nil, ctx.Err()
+			}
+			return msgID, payload, nil
+		},
+		make(chan struct{}, 1),
+		make(chan struct{}, 1),
+		nil,
+		&wg,
+	)
+	defer func() {
+		ss.closeStream()
+		_ = clientConn.Close()
+		wg.Wait()
+	}()
+
+	writeFrame := func(msgID uint8, reqID uint64, flags uint8, body []byte) {
+		t.Helper()
+		hdr := make([]byte, frameHeaderSize)
+		encodeFrameHeader(hdr, len(body), msgID, reqID, flags)
+		if _, err := clientConn.Write(hdr); err != nil {
+			t.Fatalf("write header reqID=%d: %v", reqID, err)
+		}
+		if len(body) > 0 {
+			if _, err := clientConn.Write(body); err != nil {
+				t.Fatalf("write body reqID=%d: %v", reqID, err)
+			}
+		}
+	}
+
+	readResp := func() (uint8, uint64, uint8, []byte) {
+		t.Helper()
+		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		defer func() { _ = clientConn.SetReadDeadline(time.Time{}) }()
+		var hdr [frameHeaderSize]byte
+		if _, err := io.ReadFull(clientConn, hdr[:]); err != nil {
+			t.Fatalf("read response header: %v", err)
+		}
+		frameLen := binary.BigEndian.Uint32(hdr[0:4])
+		msgID := hdr[4]
+		reqID := binary.BigEndian.Uint64(hdr[5:13])
+		flags := hdr[13]
+		body := make([]byte, int(frameLen)-frameMetaSize)
+		if len(body) > 0 {
+			if _, err := io.ReadFull(clientConn, body); err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
+		}
+		return msgID, reqID, flags, body
+	}
+
+	// 1. Occupy the single handler slot.
+	writeFrame(normalBulkMsgID, activeReqID, 0, []byte("active"))
+	select {
+	case <-activeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("active handler never entered")
+	}
+
+	// 2. Queue one large pending request that fills maxPendingBytes (10 MiB).
+	writeFrame(normalBulkMsgID, pendingReqID, 0, bytes.Repeat([]byte("p"), 10<<20))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ss.normalPending.mu.Lock()
+		n := ss.normalPending.count
+		ss.normalPending.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 3. Send chunk 1 of a 2-chunk overloaded request (totalSize = 2 MiB).
+	chunk1 := make([]byte, chunkHintSize+(1<<20))
+	binary.BigEndian.PutUint32(chunk1[:chunkHintSize], uint32(2<<20))
+	writeFrame(normalBulkMsgID, overflowReqID, flagChunk, chunk1)
+
+	// 4. Interleave a flagCancel for activeReqID BEFORE chunk 2 arrives.
+	// readLoop must have discarded chunk 1 without blocking and must process
+	// flagCancel immediately.
+	cancelStart := time.Now()
+	writeFrame(normalBulkMsgID, activeReqID, flagCancel, nil)
+	select {
+	case <-activeCanceled:
+		if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("interleaved cancel took %v, want <200ms", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("interleaved flagCancel stalled during rejected multi-chunk request")
+	}
+
+	// Also cancel pendingReqID so the slot frees cleanly.
+	writeFrame(normalBulkMsgID, pendingReqID, flagCancel, nil)
+
+	// 5. Send chunk 2 (flagFinalChunk) of the rejected request and a subsequent
+	// valid request. Expect ErrOverloaded for overflowReqID and echo for probeReqID.
+	chunk2 := make([]byte, 1<<20)
+	writeFrame(normalBulkMsgID, overflowReqID, flagChunk|flagFinalChunk, chunk2)
+	writeFrame(normalBulkMsgID, probeReqID, 0, []byte("probe-ok"))
+
+	gotOverload := false
+	gotProbe := false
+	for !gotOverload || !gotProbe {
+		_, reqID, flags, body := readResp()
+		switch reqID {
+		case overflowReqID:
+			if flags&(flagResponse|flagError) != (flagResponse | flagError) {
+				t.Fatalf("overflow flags = %#x, want flagResponse|flagError", flags)
+			}
+			if err := decodeRemoteError(body); !errors.Is(err, ErrOverloaded) {
+				t.Fatalf("overflow decoded error = %v, want ErrOverloaded", err)
+			}
+			gotOverload = true
+		case probeReqID:
+			if flags&flagError != 0 || string(body) != "probe-ok" {
+				t.Fatalf("probe response = (flags=%#x, body=%q), want ok 'probe-ok'", flags, body)
+			}
+			gotProbe = true
+		}
+	}
+}

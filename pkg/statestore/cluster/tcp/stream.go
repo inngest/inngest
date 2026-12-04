@@ -18,6 +18,11 @@ type writeItem struct {
 	poolClass int
 }
 
+type overloadResp struct {
+	msgID uint8
+	reqID uint64
+}
+
 type reassemblyEntry struct {
 	msgID     uint8
 	flags     uint8
@@ -41,6 +46,7 @@ type streamBase struct {
 	readTimeout    time.Duration
 	writeTimeout   time.Duration
 	writeCh        chan writeItem
+	overloadCh     chan overloadResp
 	closed         chan struct{}
 	stats          *transportStats
 	counter        *byteCounter
@@ -88,6 +94,15 @@ func newStreamBase(
 func (s *streamBase) writeLoop(failFn func(error)) {
 	var lastDeadline time.Time
 	refreshEvery := s.writeTimeout / 4
+	refreshDeadline := func() {
+		if s.writeTimeout > 0 {
+			now := time.Now()
+			if lastDeadline.IsZero() || now.Sub(lastDeadline) >= refreshEvery {
+				_ = s.conn.SetWriteDeadline(now.Add(s.writeTimeout))
+				lastDeadline = now
+			}
+		}
+	}
 
 	for {
 		select {
@@ -98,34 +113,40 @@ func (s *streamBase) writeLoop(failFn func(error)) {
 
 		select {
 		case item := <-s.writeCh:
-			if s.writeTimeout > 0 {
-				now := time.Now()
-				if lastDeadline.IsZero() || now.Sub(lastDeadline) >= refreshEvery {
-					_ = s.conn.SetWriteDeadline(now.Add(s.writeTimeout))
-					lastDeadline = now
-				}
-			}
+			refreshDeadline()
 			if err := s.writeOne(item); err != nil {
 				failFn(broken(err))
 				return
 			}
-			for drained := 0; drained < 64; drained++ {
-				select {
-				case next := <-s.writeCh:
-					if err := s.writeOne(next); err != nil {
-						failFn(broken(err))
-						return
-					}
-				default:
-					goto flush
-				}
-			}
-		flush:
-			if err := s.bw.Flush(); err != nil {
+		case ov := <-s.overloadCh:
+			refreshDeadline()
+			if err := s.writeOverloaded(ov); err != nil {
 				failFn(broken(err))
 				return
 			}
 		case <-s.closed:
+			return
+		}
+
+		for drained := 0; drained < 64; drained++ {
+			select {
+			case next := <-s.writeCh:
+				if err := s.writeOne(next); err != nil {
+					failFn(broken(err))
+					return
+				}
+			case ov := <-s.overloadCh:
+				if err := s.writeOverloaded(ov); err != nil {
+					failFn(broken(err))
+					return
+				}
+			default:
+				goto flush
+			}
+		}
+	flush:
+		if err := s.bw.Flush(); err != nil {
+			failFn(broken(err))
 			return
 		}
 	}
@@ -139,6 +160,19 @@ func (s *streamBase) writeOne(item writeItem) error {
 		return err
 	}
 	s.counter.sent.Add(int64(item.n))
+	return nil
+}
+
+func (s *streamBase) writeOverloaded(resp overloadResp) error {
+	var hdr [frameHeaderSize]byte
+	encodeFrameHeader(hdr[:], len(errOverloadedBytes), resp.msgID, resp.reqID, flagResponse|flagError)
+	if _, err := s.bw.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := s.bw.Write(errOverloadedBytes); err != nil {
+		return err
+	}
+	s.counter.sent.Add(int64(frameHeaderSize + len(errOverloadedBytes)))
 	return nil
 }
 
@@ -376,20 +410,48 @@ func (s *streamBase) readBody(dst []byte) error {
 	return nil
 }
 
+func (s *streamBase) discardBody(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	needDeadline := s.readTimeout > 0 && s.br.Buffered() < n
+	if needDeadline {
+		_ = s.conn.SetReadDeadline(time.Now().Add(s.readTimeout))
+	}
+	discarded, err := s.br.Discard(n)
+	if needDeadline {
+		_ = s.conn.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		return broken(err)
+	}
+	if discarded != n {
+		return broken(io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
 // readNextMessage reads frames until a complete logical message (single frame
 // or final chunk) is assembled. For chunked messages whose reassembly buffer
 // was allocated from bulkRecvPools, bufPtr and poolClass are returned so the
 // caller can recycle the buffer once done with payload.
+//
+// When canAccept returns false, readNextMessage drains the incoming frame body
+// without allocating payload memory, notifies onReject once the logical message
+// is drained, and continues reading so cancel and priority frames behind an
+// overloaded burst are never blocked.
 func (s *streamBase) readNextMessage(
 	reassembly map[uint64]*reassemblyEntry,
 	reassemblyBytes *int,
+	rejectedChunks map[uint64]int,
 	expectResponse bool,
-	beforeAlloc func(msgID uint8, incomingBytes int) bool,
+	canAccept func(msgID uint8, incomingBytes int) bool,
+	onReject func(msgID uint8, reqID uint64),
 ) (msgID uint8, reqID uint64, flags uint8, payload []byte, bufPtr *[]byte, poolClass int, err error) {
 	maxReassembly := max(4*s.maxPayload, 160<<20)
 
 	for {
-		if err = s.readHeader(len(reassembly) > 0); err != nil {
+		if err = s.readHeader(len(reassembly) > 0 || len(rejectedChunks) > 0); err != nil {
 			return 0, 0, 0, nil, nil, -1, err
 		}
 
@@ -420,11 +482,20 @@ func (s *streamBase) readNextMessage(
 				s.stats.cancelFramesRecv.Add(1)
 				return msgID, reqID, flags, nil, nil, -1, nil
 			}
+			if canAccept != nil && !canAccept(msgID, bodyLen) {
+				if bodyLen > 0 {
+					if err = s.discardBody(bodyLen); err != nil {
+						return 0, 0, 0, nil, nil, -1, err
+					}
+				}
+				s.counter.received.Add(int64(frameLenSize + frameLen))
+				if onReject != nil {
+					onReject(msgID, reqID)
+				}
+				continue
+			}
 			var body []byte
 			if bodyLen > 0 {
-				if beforeAlloc != nil && !beforeAlloc(msgID, bodyLen) {
-					return 0, 0, 0, nil, nil, -1, ErrClosed
-				}
 				body = make([]byte, bodyLen)
 				if err = s.readBody(body); err != nil {
 					return 0, 0, 0, nil, nil, -1, err
@@ -453,6 +524,31 @@ func (s *streamBase) readNextMessage(
 				putBulkRecvBuf(entry.bp, entry.poolClass)
 				delete(reassembly, reqID)
 			}
+			delete(rejectedChunks, reqID)
+			continue
+		}
+
+		if rem, rejected := rejectedChunks[reqID]; rejected {
+			if bodyLen == 0 && flags&flagFinalChunk == 0 {
+				return 0, 0, 0, nil, nil, -1, broken(errors.New("tcp: empty non-final chunk frame"))
+			}
+			if bodyLen > rem {
+				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
+			}
+			if bodyLen > 0 {
+				if err = s.discardBody(bodyLen); err != nil {
+					return 0, 0, 0, nil, nil, -1, err
+				}
+			}
+			s.counter.received.Add(int64(frameLenSize + frameLen))
+			if flags&flagFinalChunk != 0 {
+				delete(rejectedChunks, reqID)
+				if onReject != nil {
+					onReject(msgID, reqID)
+				}
+			} else {
+				rejectedChunks[reqID] = rem - bodyLen
+			}
 			continue
 		}
 
@@ -477,11 +573,20 @@ func (s *streamBase) readNextMessage(
 			}
 
 			if flags&flagFinalChunk != 0 {
+				if canAccept != nil && !canAccept(msgID, firstDataLen) {
+					if firstDataLen > 0 {
+						if err = s.discardBody(firstDataLen); err != nil {
+							return 0, 0, 0, nil, nil, -1, err
+						}
+					}
+					s.counter.received.Add(int64(frameLenSize + frameLen))
+					if onReject != nil {
+						onReject(msgID, reqID)
+					}
+					continue
+				}
 				var buf []byte
 				if firstDataLen > 0 {
-					if beforeAlloc != nil && !beforeAlloc(msgID, firstDataLen) {
-						return 0, 0, 0, nil, nil, -1, ErrClosed
-					}
 					buf = make([]byte, firstDataLen)
 					if err = s.readBody(buf); err != nil {
 						return 0, 0, 0, nil, nil, -1, err
@@ -491,15 +596,26 @@ func (s *streamBase) readNextMessage(
 				return msgID, reqID, flags, buf, nil, -1, nil
 			}
 
+			totalSize := int(rawTotal)
+			if canAccept != nil && !canAccept(msgID, totalSize) {
+				if len(rejectedChunks) >= maxRejectedChunks {
+					return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
+				}
+				if firstDataLen > 0 {
+					if err = s.discardBody(firstDataLen); err != nil {
+						return 0, 0, 0, nil, nil, -1, err
+					}
+				}
+				s.counter.received.Add(int64(frameLenSize + frameLen))
+				rejectedChunks[reqID] = totalSize - firstDataLen
+				continue
+			}
+
 			if len(reassembly) >= maxActiveReassemblies {
 				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
 			}
-			totalSize := int(rawTotal)
 			if *reassemblyBytes+totalSize > maxReassembly {
 				return 0, 0, 0, nil, nil, -1, ErrFrameTooLarge
-			}
-			if beforeAlloc != nil && !beforeAlloc(msgID, totalSize) {
-				return 0, 0, 0, nil, nil, -1, ErrClosed
 			}
 
 			bp, cls := getBulkRecvBuf(totalSize)
@@ -644,7 +760,7 @@ func (cs *clientStream) readLoop() {
 	}()
 	reassemblyBytes := 0
 	for {
-		msgID, reqID, flags, payload, bp, poolClass, err := cs.readNextMessage(reassembly, &reassemblyBytes, true, nil)
+		msgID, reqID, flags, payload, bp, poolClass, err := cs.readNextMessage(reassembly, &reassemblyBytes, nil, true, nil, nil)
 		if err != nil {
 			if err == io.EOF {
 				cs.fail(broken(io.EOF))
@@ -758,6 +874,40 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 	}
 }
 
+// pendingBudget bounds queued requests waiting for a handler semaphore slot.
+type pendingBudget struct {
+	mu       sync.Mutex
+	count    int
+	bytes    int
+	maxCount int
+	maxBytes int
+}
+
+func (b *pendingBudget) hasCapacity(cost int) bool {
+	b.mu.Lock()
+	ok := b.count == 0 || (b.count < b.maxCount && b.bytes+cost <= b.maxBytes)
+	b.mu.Unlock()
+	return ok
+}
+
+func (b *pendingBudget) tryAcquire(cost int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.count == 0 || (b.count < b.maxCount && b.bytes+cost <= b.maxBytes) {
+		b.count++
+		b.bytes += cost
+		return true
+	}
+	return false
+}
+
+func (b *pendingBudget) release(cost int) {
+	b.mu.Lock()
+	b.count--
+	b.bytes -= cost
+	b.mu.Unlock()
+}
+
 // serverStream handles full-duplex request reading, concurrent handler
 // execution, and serialized response writing for an accepted TCP connection.
 type serverStream struct {
@@ -773,12 +923,8 @@ type serverStream struct {
 	inFlightMu sync.Mutex
 	inFlight   map[uint64]context.CancelFunc
 
-	pendingMu       sync.Mutex
-	pendingCount    int
-	pendingBytes    int
-	maxPendingCount int
-	maxPendingBytes int
-	pendingWake     chan struct{}
+	normalPending pendingBudget
+	replPending   pendingBudget
 
 	closeOnce  sync.Once
 	handlersWG sync.WaitGroup
@@ -803,18 +949,29 @@ func newServerStream(
 	if lane == laneBulk {
 		maxPendingBytes = max(8<<20, cfg.MaxBulkFrameBytes/4)
 	}
+	replMaxPendingCount := maxPendingCount
+	if replHandlerSem != nil {
+		replMaxPendingCount = max(256, cap(replHandlerSem))
+	}
+	base := newStreamBase(conn, lane, cfg, stats)
+	base.overloadCh = make(chan overloadResp, overloadWriteQueueCap)
 	ss := &serverStream{
-		streamBase:      newStreamBase(conn, lane, cfg, stats),
-		handler:         handler,
-		handlerSem:      handlerSem,
-		replHandlerSem:  replHandlerSem,
-		ctx:             ctx,
-		cancel:          cancel,
-		onClose:         onClose,
-		inFlight:        make(map[uint64]context.CancelFunc, 16),
-		maxPendingCount: maxPendingCount,
-		maxPendingBytes: maxPendingBytes,
-		pendingWake:     make(chan struct{}, 1),
+		streamBase:     base,
+		handler:        handler,
+		handlerSem:     handlerSem,
+		replHandlerSem: replHandlerSem,
+		ctx:            ctx,
+		cancel:         cancel,
+		onClose:        onClose,
+		inFlight:       make(map[uint64]context.CancelFunc, 16),
+		normalPending: pendingBudget{
+			maxCount: maxPendingCount,
+			maxBytes: maxPendingBytes,
+		},
+		replPending: pendingBudget{
+			maxCount: replMaxPendingCount,
+			maxBytes: maxPendingBytes,
+		},
 	}
 	stats.connections.Add(1)
 	wg.Add(2)
@@ -883,59 +1040,36 @@ func (ss *serverStream) err() error {
 	return ErrStreamBroken
 }
 
-func (ss *serverStream) selectHandlerSem(msgID uint8) chan struct{} {
+func (ss *serverStream) selectHandlerPool(msgID uint8) (chan struct{}, *pendingBudget) {
 	if ss.replHandlerSem != nil {
 		if ss.lane == laneControl {
 			if isPriorityControlMsg(msgID) {
-				return ss.replHandlerSem
+				return ss.replHandlerSem, &ss.replPending
 			}
 		} else if isPriorityBulkMsg(msgID) {
-			return ss.replHandlerSem
+			return ss.replHandlerSem, &ss.replPending
 		}
 	}
-	return ss.handlerSem
+	return ss.handlerSem, &ss.normalPending
 }
 
-func (ss *serverStream) waitPendingBudget(msgID uint8, incomingBytes int) bool {
-	sem := ss.selectHandlerSem(msgID)
-	for {
-		if len(sem) < cap(sem) {
-			return true
-		}
-		ss.pendingMu.Lock()
-		ok := ss.pendingCount == 0 ||
-			(ss.pendingCount < ss.maxPendingCount && ss.pendingBytes+incomingBytes <= ss.maxPendingBytes)
-		ss.pendingMu.Unlock()
-		if ok {
-			return true
-		}
-		select {
-		case <-ss.pendingWake:
-		case <-ss.closed:
-			return false
-		}
-	}
-}
-
-func (ss *serverStream) tryAcquirePending(cost int) bool {
-	ss.pendingMu.Lock()
-	defer ss.pendingMu.Unlock()
-	if ss.pendingCount == 0 ||
-		(ss.pendingCount < ss.maxPendingCount && ss.pendingBytes+cost <= ss.maxPendingBytes) {
-		ss.pendingCount++
-		ss.pendingBytes += cost
+func (ss *serverStream) canAcceptRequest(msgID uint8, incomingBytes int) bool {
+	sem, budget := ss.selectHandlerPool(msgID)
+	if len(sem) < cap(sem) {
 		return true
 	}
-	return false
+	return budget.hasCapacity(incomingBytes)
 }
 
-func (ss *serverStream) releasePending(cost int) {
-	ss.pendingMu.Lock()
-	ss.pendingCount--
-	ss.pendingBytes -= cost
-	ss.pendingMu.Unlock()
+func (ss *serverStream) enqueueOverloaded(msgID uint8, reqID uint64) {
 	select {
-	case ss.pendingWake <- struct{}{}:
+	case <-ss.closed:
+		return
+	default:
+	}
+	ss.stats.errors.Add(1)
+	select {
+	case ss.overloadCh <- overloadResp{msgID: msgID, reqID: reqID}:
 	default:
 	}
 }
@@ -947,7 +1081,14 @@ func (ss *serverStream) startHandler(sem chan struct{}, msgID uint8, reqID uint6
 	go ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass)
 }
 
-func (ss *serverStream) enqueueOrHandle(sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) bool {
+func (ss *serverStream) enqueueOrHandle(sem chan struct{}, budget *pendingBudget, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int) bool {
+	select {
+	case <-ss.closed:
+		putBulkRecvBuf(bp, poolClass)
+		return false
+	default:
+	}
+
 	select {
 	case sem <- struct{}{}:
 		ss.startHandler(sem, msgID, reqID, payload, bp, poolClass)
@@ -956,32 +1097,27 @@ func (ss *serverStream) enqueueOrHandle(sem chan struct{}, msgID uint8, reqID ui
 	}
 
 	// Semaphore is saturated: queue the request in a bounded waiter so readLoop
-	// stays free to read incoming flagCancel frames and unblock stalled handlers.
+	// stays free to read incoming flagCancel and priority frames. When the
+	// pending budget is exhausted, reject immediately rather than blocking readLoop.
 	cost := len(payload)
-	for {
-		if ss.tryAcquirePending(cost) {
-			reqCtx, reqCancel := context.WithCancel(ss.ctx)
-			ss.registerInFlight(reqID, reqCancel)
-			ss.handlersWG.Add(1)
-			go ss.waitAndHandleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass, cost)
-			return true
-		}
-		select {
-		case sem <- struct{}{}:
-			ss.startHandler(sem, msgID, reqID, payload, bp, poolClass)
-			return true
-		case <-ss.pendingWake:
-		case <-ss.closed:
-			putBulkRecvBuf(bp, poolClass)
-			return false
-		}
+	if budget.tryAcquire(cost) {
+		reqCtx, reqCancel := context.WithCancel(ss.ctx)
+		ss.registerInFlight(reqID, reqCancel)
+		ss.handlersWG.Add(1)
+		go ss.waitAndHandleRequest(reqCtx, reqCancel, sem, budget, msgID, reqID, payload, bp, poolClass, cost)
+		return true
 	}
+
+	putBulkRecvBuf(bp, poolClass)
+	ss.enqueueOverloaded(msgID, reqID)
+	return true
 }
 
 func (ss *serverStream) waitAndHandleRequest(
 	reqCtx context.Context,
 	reqCancel context.CancelFunc,
 	sem chan struct{},
+	budget *pendingBudget,
 	msgID uint8,
 	reqID uint64,
 	payload []byte,
@@ -991,10 +1127,10 @@ func (ss *serverStream) waitAndHandleRequest(
 ) {
 	select {
 	case sem <- struct{}{}:
-		ss.releasePending(pendingCost)
+		budget.release(pendingCost)
 		ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass)
 	case <-reqCtx.Done():
-		ss.releasePending(pendingCost)
+		budget.release(pendingCost)
 		ss.finishInFlight(reqID, reqCancel)
 		putBulkRecvBuf(bp, poolClass)
 		ss.handlersWG.Done()
@@ -1010,10 +1146,12 @@ func (ss *serverStream) readLoop() {
 			putBulkRecvBuf(entry.bp, entry.poolClass)
 		}
 	}()
+	rejectedChunks := make(map[uint64]int)
 	reassemblyBytes := 0
-	waitBudget := ss.waitPendingBudget
+	canAccept := ss.canAcceptRequest
+	onReject := ss.enqueueOverloaded
 	for {
-		msgID, reqID, flags, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, false, waitBudget)
+		msgID, reqID, flags, payload, bp, poolClass, err := ss.readNextMessage(reassembly, &reassemblyBytes, rejectedChunks, false, canAccept, onReject)
 		if err != nil {
 			ss.fail(err)
 			return
@@ -1023,8 +1161,8 @@ func (ss *serverStream) readLoop() {
 			continue
 		}
 
-		sem := ss.selectHandlerSem(msgID)
-		if !ss.enqueueOrHandle(sem, msgID, reqID, payload, bp, poolClass) {
+		sem, budget := ss.selectHandlerPool(msgID)
+		if !ss.enqueueOrHandle(sem, budget, msgID, reqID, payload, bp, poolClass) {
 			return
 		}
 	}

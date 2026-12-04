@@ -54,6 +54,7 @@ const (
 	dialFailureCooldown              = 15 * time.Millisecond
 	chunkCancelTimeout               = 10 * time.Millisecond
 	maxActiveReassemblies            = 64
+	maxRejectedChunks                = 1024
 
 	// Wire frame layout:
 	//   [0:4]   uint32 BE frameLen = 10 + len(chunkBody)
@@ -90,8 +91,9 @@ const (
 	controlBufSize = 64 << 10
 	bulkBufSize    = 128 << 10
 
-	controlWriteQueueCap = 256
-	bulkWriteQueueCap    = 8
+	controlWriteQueueCap  = 256
+	bulkWriteQueueCap     = 8
+	overloadWriteQueueCap = 256
 
 	maxErrorPayloadBytes = 64 << 10
 )
@@ -114,7 +116,13 @@ var (
 
 	// ErrBadHandshake is returned when the peer sends an invalid stream handshake.
 	ErrBadHandshake = errors.New("tcp: invalid stream handshake")
+
+	// ErrOverloaded is returned when the peer's handler and pending queues are
+	// saturated and the request is rejected before execution.
+	ErrOverloaded = errors.New("tcp: server overloaded")
 )
+
+var errOverloadedBytes = []byte(ErrOverloaded.Error())
 
 // RemoteError represents an error returned by the remote Handler.
 type RemoteError struct {
@@ -134,8 +142,11 @@ func (e *RemoteError) Unwrap() error {
 
 func decodeRemoteError(body []byte) error {
 	msg := string(body)
-	if msg == ErrFrameTooLarge.Error() {
+	switch msg {
+	case ErrFrameTooLarge.Error():
 		return &RemoteError{Message: msg, cause: ErrFrameTooLarge}
+	case ErrOverloaded.Error():
+		return &RemoteError{Message: msg, cause: ErrOverloaded}
 	}
 	return &RemoteError{Message: msg}
 }

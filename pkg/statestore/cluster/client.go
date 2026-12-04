@@ -296,6 +296,9 @@ func isFatalTransportError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, tcp.ErrOverloaded) {
+		return false
+	}
 	if errors.Is(err, tcp.ErrAuthFailed) || errors.Is(err, tcp.ErrClosed) || errors.Is(err, tcp.ErrFrameTooLarge) {
 		return true
 	}
@@ -470,15 +473,18 @@ func (c *Client) routeAndCallWithPolicy(
 				return nil, rpcErr
 			}
 			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
-			// ClaimFinalization, Inbox writes) may only retry on pre-send dial
-			// failures where no request bytes were transmitted; never retry on
+			// ClaimFinalization, Inbox writes) may only retry on errors
+			// guaranteed to occur before handler execution (pre-send dial
+			// failures or server-side overload rejection); never retry on
 			// ambiguous post-send transport errors where the server may have
 			// already committed the mutation.
-			if !idempotent && !isPreSendDialError(rpcErr) {
+			if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
 				return nil, rpcErr
 			}
 			lastErr = rpcErr
-			_, _ = c.RefreshTable(ctx)
+			if !errors.Is(rpcErr, tcp.ErrOverloaded) {
+				_, _ = c.RefreshTable(ctx)
+			}
 			if attempt < c.maxRetries {
 				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
@@ -1280,7 +1286,7 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 				if isFatalTransportError(rpcErr) {
 					return nil, rpcErr
 				}
-				if !idempotent && !isPreSendDialError(rpcErr) {
+				if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
 					return nil, rpcErr
 				}
 				lastErr = rpcErr
