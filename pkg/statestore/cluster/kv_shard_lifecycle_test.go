@@ -155,6 +155,7 @@ type kvLifecycleRun struct {
 
 	valueKeys [][]kvLifecycleKey
 	listKeys  [][]kvLifecycleKey
+	sweepKeys []kvstore.Key
 
 	// stagedWrites counts acknowledged writes that put a record in the WAL.
 	// a write that changes nothing returns without the WAL, even on a fenced
@@ -165,6 +166,8 @@ type kvLifecycleRun struct {
 
 	reads             atomic.Int64
 	otherWrites       atomic.Int64
+	sweepOps          atomic.Int64
+	sweepDeleted      atomic.Int64
 	fencedErrs        atomic.Int64
 	unknownErrs       atomic.Int64
 	overlayFullErrs   atomic.Int64
@@ -255,6 +258,12 @@ func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed
 	for w := range writers {
 		writers[w] = newKVLifecycleWriter(t, r, w, rng.Derive("writer-"+strconv.Itoa(w)))
 	}
+	for i := range 6 {
+		r.sweepKeys = append(r.sweepKeys, kvTestKey(t, kvstore.KindValue, "sweep", fmt.Sprintf("sv-%d", i)))
+	}
+	for i := range 2 {
+		r.sweepKeys = append(r.sweepKeys, kvTestKey(t, kvstore.KindList, "sweep", fmt.Sprintf("sl-%d", i)))
+	}
 	steps := r.stepTable()
 	r.stepCounts = make([]atomic.Int64, len(steps))
 
@@ -279,6 +288,10 @@ func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed
 			r.reader(readerRNG)
 		})
 	}
+	sweepRNG := rng.Derive("sweeper")
+	clients.Go(func() {
+		r.sweeper(sweepRNG)
+	})
 	lifecycleRNG := rng.Derive("lifecycle")
 	lifecycle.Go(func() {
 		r.lifecycle(steps, lifecycleRNG)
@@ -292,7 +305,7 @@ func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed
 	for i := range steps {
 		counts = append(counts, fmt.Sprintf("%s=%d", steps[i].name, r.stepCounts[i].Load()))
 	}
-	t.Logf("staged writes %d, other writes %d, reads %d, checked reads %d", r.stagedWrites.Load(), r.otherWrites.Load(), r.reads.Load(), r.checkedReads.Load())
+	t.Logf("staged writes %d, other writes %d, reads %d, checked reads %d, sweep ops %d, sweep deleted %d", r.stagedWrites.Load(), r.otherWrites.Load(), r.reads.Load(), r.checkedReads.Load(), r.sweepOps.Load(), r.sweepDeleted.Load())
 	t.Logf("client errors: fenced %d, outcome unknown %d, overlay full %d, refused %d", r.fencedErrs.Load(), r.unknownErrs.Load(), r.overlayFullErrs.Load(), r.refused.Load())
 	t.Logf("lifecycle steps: %s", strings.Join(counts, " "))
 	t.Logf("truncated records %d, reclaimed WAL segments %d, PinSnapshot ErrCatchupAborted %d", r.truncated.Load(), r.reclaimedSegments.Load(), r.pinAborts.Load())
@@ -306,6 +319,7 @@ func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed
 		}
 	}
 	require.Positive(t, r.stagedWrites.Load())
+	require.Positive(t, r.sweepOps.Load())
 
 	r.settle(t)
 	checked, open := r.verify(t, writers)
@@ -529,12 +543,9 @@ func (r *kvLifecycleRun) stepTable() []kvLifecycleStep {
 			run:  (*kvLifecycleRun).stepTruncateSuffix,
 		},
 		{
-			// a read on a closed Pebble engine panics, and the clients read
-			// during the install.
-			name:    "snapshot_install",
-			every:   4,
-			memOnly: true,
-			run:     (*kvLifecycleRun).stepSnapshotInstall,
+			name:  "snapshot_install",
+			every: 4,
+			run:   (*kvLifecycleRun).stepSnapshotInstall,
 		},
 	}
 }
@@ -1067,7 +1078,12 @@ func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 	}
 
 	gen := r.installGen.Load()
-	meta, err := r.sh.Table().Set(r.ctx, req)
+	var meta kvstore.Meta
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		var sErr error
+		meta, sErr = tbl.Set(r.ctx, req)
+		return sErr
+	})
 	if r.duringInstall(gen) {
 		return
 	}
@@ -1110,7 +1126,9 @@ func (w *kvLifecycleWriter) del(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 	}
 
 	gen := r.installGen.Load()
-	err := r.sh.Table().Delete(r.ctx, req)
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		return tbl.Delete(r.ctx, req)
+	})
 	if r.duringInstall(gen) {
 		return
 	}
@@ -1146,7 +1164,9 @@ func (w *kvLifecycleWriter) extend(r *kvLifecycleRun, v *kvLifecycleValue) {
 	}
 
 	gen := r.installGen.Load()
-	err := r.sh.Table().Extend(r.ctx, v.key, exp)
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		return tbl.Extend(r.ctx, v.key, exp)
+	})
 	if r.duringInstall(gen) {
 		return
 	}
@@ -1189,7 +1209,15 @@ func (w *kvLifecycleWriter) extend(r *kvLifecycleRun, v *kvLifecycleValue) {
 // lifecycle steps must not change what the writer of a key reads from it.
 func (w *kvLifecycleWriter) readValue(r *kvLifecycleRun, v *kvLifecycleValue) {
 	gen := r.installGen.Load()
-	meta, val, err := r.sh.Table().Get(r.ctx, v.key, w.buf[:0])
+	var (
+		meta kvstore.Meta
+		val  []byte
+	)
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		var gErr error
+		meta, val, gErr = tbl.Get(r.ctx, v.key, w.buf[:0])
+		return gErr
+	})
 	w.buf = val[:0]
 	r.reads.Add(1)
 	if r.duringInstall(gen) {
@@ -1241,14 +1269,19 @@ func (w *kvLifecycleWriter) push(r *kvLifecycleRun, l *kvLifecycleList) {
 	overwrite := w.rng.IntN(4) == 0
 
 	gen := r.installGen.Load()
-	wrote, err := r.sh.Table().Push(r.ctx, kvstore.PushReq{
-		Key: l.key,
-		Item: kvstore.Item{
-			ID:    it.id,
-			Value: []byte(it.val),
-		},
-		Overwrite: overwrite,
-		MaxItems:  kvLifecycleMaxItems,
+	var wrote bool
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		var pErr error
+		wrote, pErr = tbl.Push(r.ctx, kvstore.PushReq{
+			Key: l.key,
+			Item: kvstore.Item{
+				ID:    it.id,
+				Value: []byte(it.val),
+			},
+			Overwrite: overwrite,
+			MaxItems:  kvLifecycleMaxItems,
+		})
+		return pErr
 	})
 	if r.duringInstall(gen) {
 		return
@@ -1294,9 +1327,11 @@ func (w *kvLifecycleWriter) remove(r *kvLifecycleRun, l *kvLifecycleList) {
 	}
 
 	gen := r.installGen.Load()
-	err := r.sh.Table().Remove(r.ctx, kvstore.RemoveReq{
-		Key: l.key,
-		IDs: ids,
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		return tbl.Remove(r.ctx, kvstore.RemoveReq{
+			Key: l.key,
+			IDs: ids,
+		})
 	})
 	if r.duringInstall(gen) {
 		return
@@ -1319,7 +1354,9 @@ func (w *kvLifecycleWriter) remove(r *kvLifecycleRun, l *kvLifecycleList) {
 
 func (w *kvLifecycleWriter) clear(r *kvLifecycleRun, l *kvLifecycleList) {
 	gen := r.installGen.Load()
-	err := r.sh.Table().Clear(r.ctx, l.key)
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		return tbl.Clear(r.ctx, l.key)
+	})
 	if r.duringInstall(gen) {
 		return
 	}
@@ -1338,11 +1375,19 @@ func (w *kvLifecycleWriter) clear(r *kvLifecycleRun, l *kvLifecycleList) {
 // readList is readValue for a list.
 func (w *kvLifecycleWriter) readList(r *kvLifecycleRun, l *kvLifecycleList) {
 	gen := r.installGen.Load()
-	items, err := r.sh.Table().Peek(r.ctx, l.key, 0, kvstore.NoMaxSeq)
-	var st kvstore.ListStat
-	if err == nil {
-		st, err = r.sh.Table().Stat(r.ctx, l.key)
-	}
+	var (
+		items []kvstore.Item
+		st    kvstore.ListStat
+	)
+	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		var pErr error
+		items, pErr = tbl.Peek(r.ctx, l.key, 0, kvstore.NoMaxSeq)
+		if pErr != nil {
+			return pErr
+		}
+		st, pErr = tbl.Stat(r.ctx, l.key)
+		return pErr
+	})
 	r.reads.Add(1)
 	if r.duringInstall(gen) {
 		return
@@ -1410,7 +1455,15 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 		switch rng.IntN(3) {
 		case 0:
 			k := r.valueKeys[w][rng.IntN(len(r.valueKeys[w]))]
-			meta, val, err := r.sh.Table().Get(r.ctx, k.key, buf[:0])
+			var (
+				meta kvstore.Meta
+				val  []byte
+			)
+			err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+				var gErr error
+				meta, val, gErr = tbl.Get(r.ctx, k.key, buf[:0])
+				return gErr
+			})
 			buf = val[:0]
 			switch {
 			case r.duringInstall(gen), errors.Is(err, kvstore.ErrNotFound):
@@ -1422,7 +1475,12 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 		case 1:
 			k := r.listKeys[w][rng.IntN(len(r.listKeys[w]))]
 			limit := rng.IntN(3)
-			items, err := r.sh.Table().Peek(r.ctx, k.key, limit, kvstore.NoMaxSeq)
+			var items []kvstore.Item
+			err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+				var pErr error
+				items, pErr = tbl.Peek(r.ctx, k.key, limit, kvstore.NoMaxSeq)
+				return pErr
+			})
 			switch {
 			case r.duringInstall(gen):
 			case err != nil:
@@ -1440,7 +1498,12 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 			}
 		default:
 			k := r.listKeys[w][rng.IntN(len(r.listKeys[w]))]
-			st, err := r.sh.Table().Stat(r.ctx, k.key)
+			var st kvstore.ListStat
+			err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+				var sErr error
+				st, sErr = tbl.Stat(r.ctx, k.key)
+				return sErr
+			})
 			switch {
 			case r.duringInstall(gen):
 			case err != nil:
@@ -1451,6 +1514,71 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 		}
 		r.reads.Add(1)
 		r.opGate.RUnlock()
+	}
+}
+
+// sweeper writes expired keys in a dedicated namespace and runs Table.Sweep
+// concurrently with client traffic and lifecycle steps to exercise the full
+// Sweep lock-ranking and engine-lifetime path.
+func (r *kvLifecycleRun) sweeper(rng *sim.Rand) {
+	var cursor []byte
+	for !r.stop.Load() {
+		r.opGate.RLock()
+		gen := r.installGen.Load()
+		expiredAt := r.clk.NowMS() - 1
+		if rng.IntN(2) == 0 {
+			k := r.sweepKeys[rng.IntN(len(r.sweepKeys))]
+			var err error
+			if k.Kind == kvstore.KindList {
+				err = r.sh.WithTable(func(tbl *kvstore.Table) error {
+					_, pErr := tbl.Push(r.ctx, kvstore.PushReq{
+						Key:         k,
+						Item:        kvstore.Item{ID: "exp", Value: []byte("sweep-item")},
+						ExpiresAtMS: expiredAt,
+						Overwrite:   true,
+					})
+					return pErr
+				})
+			} else {
+				err = r.sh.WithTable(func(tbl *kvstore.Table) error {
+					_, sErr := tbl.Set(r.ctx, kvstore.SetReq{
+						Key:         k,
+						Value:       []byte("sweep-val"),
+						ExpiresAtMS: expiredAt,
+					})
+					return sErr
+				})
+			}
+			if !r.duringInstall(gen) && err != nil && !errors.Is(err, kvstore.ErrOverlayFull) {
+				r.clientErr("sweeper seed", err)
+			}
+		}
+
+		var (
+			next    []byte
+			deleted int
+		)
+		err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+			var sErr error
+			next, deleted, sErr = tbl.Sweep(r.ctx, cursor, 8)
+			return sErr
+		})
+		r.sweepOps.Add(1)
+		if !r.duringInstall(gen) {
+			switch {
+			case err == nil:
+				cursor = next
+				r.sweepDeleted.Add(int64(deleted))
+			case errors.Is(err, kvstore.ErrOverlayFull):
+				r.overlayFullErrs.Add(1)
+			default:
+				r.clientErr("Sweep", err)
+			}
+		} else {
+			cursor = nil
+		}
+		r.opGate.RUnlock()
+		time.Sleep(500 * time.Microsecond)
 	}
 }
 

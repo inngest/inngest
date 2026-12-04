@@ -10,6 +10,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -121,7 +122,10 @@ type KVShard struct {
 	applyCond       *sync.Cond
 	applyPauseCount int
 	applyInFlight   int
+	opPauseCount    int
+	opActive        int
 	lastApplyErr    error
+	flushErr        error
 
 	applyWakeCh   chan struct{}
 	applyStopCh   chan struct{}
@@ -155,17 +159,31 @@ type KVShard struct {
 	commitTracking atomic.Bool
 	installing     atomic.Bool
 	needsCatchup   atomic.Bool
+	closing        atomic.Bool
 	closed         atomic.Bool
 }
 
+const defaultKVReclaimFlushTimeout = 10 * time.Second
+
+type flushContextEngine interface {
+	FlushContext(ctx context.Context) (uint64, error)
+}
+
+type bgErrorEngine interface {
+	BackgroundError() error
+}
+
 var (
-	_ shardStore         = (*KVShard)(nil)
-	_ followerStore      = (*KVShard)(nil)
-	_ commitTrackedStore = (*KVShard)(nil)
-	_ reclaimableStore   = (*KVShard)(nil)
-	_ io.Closer          = (*KVShard)(nil)
-	_ FileSnapshotStore  = (*KVShard)(nil)
-	_ kvstore.Log        = (*kvShardLog)(nil)
+	_ shardStore               = (*KVShard)(nil)
+	_ followerStore            = (*KVShard)(nil)
+	_ commitTrackedStore       = (*KVShard)(nil)
+	_ contextFlushPendingStore = (*KVShard)(nil)
+	_ healthCheckStore         = (*KVShard)(nil)
+	_ reclaimableStore         = (*KVShard)(nil)
+	_ io.Closer                = (*KVShard)(nil)
+	_ FileSnapshotStore        = (*KVShard)(nil)
+	_ PinnedSnapshotStore      = (*KVShard)(nil)
+	_ kvstore.Log              = (*kvShardLog)(nil)
 )
 
 // OpenKVShard opens a KVShard, checks for leftover install markers or an engine
@@ -250,6 +268,21 @@ func (s *KVShard) newTable(eng kvstore.Engine) (*kvstore.Table, error) {
 	return tbl, nil
 }
 
+var errMissingWALPrefix = errors.New("cluster: kv engine marker is behind retained wal prefix")
+
+func (s *KVShard) canRetryEmptyOpen() bool {
+	if s.wal == nil {
+		return true
+	}
+	if err := s.wal.Flush(); err != nil {
+		return false
+	}
+	walSt, _ := s.wal.ShardState(s.shardID)
+	return walSt.DurableLSN == 0 &&
+		s.wal.Checkpoint(s.shardID) <= 1 &&
+		s.wal.PersistedCommittedLSN(s.shardID) == 0
+}
+
 func (s *KVShard) openAndRecover() error {
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
@@ -276,7 +309,15 @@ func (s *KVShard) openAndRecover() error {
 
 	eng, err := s.backend.Open()
 	if err != nil {
-		return err
+		if s.canRetryEmptyOpen() {
+			if wipeErr := s.backend.WipeLocal(); wipeErr != nil {
+				return errors.Join(err, wipeErr)
+			}
+			eng, err = s.backend.Open()
+		}
+		if err != nil {
+			return err
+		}
 	}
 	markerLSN := eng.AppliedLSN()
 
@@ -327,6 +368,39 @@ func (s *KVShard) openAndRecover() error {
 		return s.resetToEmptyLocked()
 	}
 
+	ckpt := s.wal.Checkpoint(s.shardID)
+	wantFrom := markerLSN + 1
+	rstAnchor, hasReset := s.wal.ShardResetAnchor(s.shardID)
+
+	refuseMissingPrefix := func(reason string) error {
+		if err := s.backend.WriteInstallMarker(); err != nil {
+			_ = eng.Close()
+			return err
+		}
+		s.needsCatchup.Store(true)
+		s.fenced.Store(true)
+		if err := eng.Close(); err != nil {
+			return err
+		}
+		slog.Error("statestore: kv engine marker is behind retained wal prefix and requires catchup",
+			"cause", reason,
+			"shard_id", s.shardID,
+			"marker_lsn", markerLSN,
+			"wal_durable_lsn", walSt.DurableLSN,
+			"wal_checkpoint", ckpt)
+		if err := s.backend.WipeLocal(); err != nil {
+			return err
+		}
+		return s.resetToEmptyLocked()
+	}
+
+	if ckpt > wantFrom {
+		return refuseMissingPrefix("wal_checkpoint_ahead_of_engine")
+	}
+	if hasReset && rstAnchor.LSN > markerLSN {
+		return refuseMissingPrefix("wal_reset_ahead_of_engine")
+	}
+
 	tbl, err := s.newTable(eng)
 	if err != nil {
 		_ = eng.Close()
@@ -338,9 +412,53 @@ func (s *KVShard) openAndRecover() error {
 	}
 	lastSeenLSN := max(markerLSN, walSt.DurableLSN)
 
+	computeInitCommit := func(maxLSN uint64) uint64 {
+		if !s.commitTracking.Load() {
+			return maxLSN
+		}
+		c := s.wal.CommittedLSN(s.shardID)
+		if ckpt > 0 && ckpt-1 > c {
+			c = ckpt - 1
+		}
+		if markerLSN > c {
+			c = markerLSN
+		}
+		if c > maxLSN {
+			c = maxLSN
+		}
+		return c
+	}
+
+	initCommit := computeInitCommit(lastSeenLSN)
+	var persistedInitCommit uint64
+	ensureCommitPersisted := func(target uint64) error {
+		if target == 0 || persistedInitCommit >= target {
+			return nil
+		}
+		if err := s.wal.PersistCommittedLSN(s.shardID, target); err != nil {
+			return err
+		}
+		persistedInitCommit = target
+		return nil
+	}
+
+	drainThreshold := tbl.OverlayBudget() / 2
+	if drainThreshold <= 0 {
+		drainThreshold = 1
+	}
+
 	if walSt.DurableLSN > markerLSN {
-		fromLSN := max(s.wal.Checkpoint(s.shardID), markerLSN+1)
-		err := s.wal.ReplayShardRange(s.shardID, fromLSN, 0, func(rec wal.Record) error {
+		var sawAny bool
+		err := s.wal.ReplayShardRange(s.shardID, wantFrom, 0, func(rec wal.Record) error {
+			if !sawAny {
+				sawAny = true
+				if s.wal.PerShardLSN() && rec.LSN != wantFrom {
+					return errMissingWALPrefix
+				}
+				if !s.wal.PerShardLSN() && s.wal.OldestRetainedLSN() > wantFrom {
+					return errMissingWALPrefix
+				}
+			}
 			if rec.Term > s.term.Load() {
 				s.term.Store(rec.Term)
 			}
@@ -360,8 +478,25 @@ func (s *KVShard) openAndRecover() error {
 			if rec.Type != wal.RecKVOp {
 				return nil
 			}
-			return tbl.AddReplicated(rec.LSN, rec.Payload)
+			if err := tbl.AddReplicated(rec.LSN, rec.Payload); err != nil {
+				return err
+			}
+			// Drain committed records incrementally during startup replay so
+			// large WALs stay within the overlay memory budget while preserving
+			// the invariant that wal.ckpt is durable before any engine apply.
+			if rec.LSN <= initCommit && tbl.OverlayBytes() >= drainThreshold {
+				if err := ensureCommitPersisted(initCommit); err != nil {
+					return err
+				}
+				if err := tbl.Commit(rec.LSN); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
+		if errors.Is(err, errMissingWALPrefix) || (err == nil && !sawAny) {
+			return refuseMissingPrefix("wal_prefix_missing")
+		}
 		if err != nil {
 			_ = eng.Close()
 			return err
@@ -370,24 +505,9 @@ func (s *KVShard) openAndRecover() error {
 
 	tbl.SetLastLSN(lastSeenLSN)
 
-	var initCommit uint64
-	if s.commitTracking.Load() {
-		initCommit = s.wal.CommittedLSN(s.shardID)
-		if ckpt := s.wal.Checkpoint(s.shardID); ckpt > 0 && ckpt-1 > initCommit {
-			initCommit = ckpt - 1
-		}
-		if markerLSN > initCommit {
-			initCommit = markerLSN
-		}
-		if initCommit > lastSeenLSN {
-			initCommit = lastSeenLSN
-		}
-	} else {
-		initCommit = lastSeenLSN
-	}
-
+	initCommit = computeInitCommit(lastSeenLSN)
 	if initCommit > 0 {
-		if err := s.wal.PersistCommittedLSN(s.shardID, initCommit); err != nil {
+		if err := ensureCommitPersisted(initCommit); err != nil {
 			_ = eng.Close()
 			return err
 		}
@@ -399,6 +519,8 @@ func (s *KVShard) openAndRecover() error {
 
 	s.applyStateMu.Lock()
 	s.eng = eng
+	s.lastApplyErr = nil
+	s.flushErr = nil
 	s.applyStateMu.Unlock()
 	s.table.Store(tbl)
 	s.committedLSN.Store(initCommit)
@@ -471,10 +593,15 @@ func (s *KVShard) resetToEmptyLocked() error {
 	s.resetGen.Add(1)
 	s.stageGen.Add(1)
 	s.applyStateMu.Lock()
+	oldEng := s.eng
 	s.eng = eng
 	s.lastApplyErr = nil
-	s.applyStateMu.Unlock()
+	s.flushErr = nil
 	s.table.Store(tbl)
+	s.applyStateMu.Unlock()
+	if oldEng != nil {
+		_ = oldEng.Close()
+	}
 	s.term.Store(0)
 	s.appliedLSN.Store(0)
 	s.committedLSN.Store(0)
@@ -490,6 +617,57 @@ func (s *KVShard) ShardID() uint32 {
 // Table returns the active kvstore.Table backed by this shard's engine and WAL.
 func (s *KVShard) Table() *kvstore.Table {
 	return s.table.Load()
+}
+
+// WithTable runs fn against the shard's active kvstore.Table while pinning the
+// underlying engine open so concurrent snapshot installs or Close wait for fn
+// to return before closing the engine.
+func (s *KVShard) WithTable(fn func(tbl *kvstore.Table) error) error {
+	s.applyStateMu.Lock()
+	if s.closed.Load() || s.closing.Load() {
+		s.applyStateMu.Unlock()
+		return engine.ErrEngineClosed
+	}
+	tbl := s.table.Load()
+	if s.installing.Load() || s.opPauseCount > 0 || s.eng == nil || tbl == nil {
+		s.applyStateMu.Unlock()
+		return engine.ErrFenced
+	}
+	s.opActive++
+	s.applyStateMu.Unlock()
+
+	defer func() {
+		s.applyStateMu.Lock()
+		s.opActive--
+		if s.opActive == 0 {
+			s.applyCond.Broadcast()
+		}
+		s.applyStateMu.Unlock()
+	}()
+
+	return fn(tbl)
+}
+
+// pauseAndDrainOps blocks new WithTable calls and waits for all in-flight
+// WithTable calls to finish. Callers MUST NOT hold reclaimMu or applyMu when
+// calling pauseAndDrainOps, because an in-flight Table operation may acquire
+// applyMu on its commit path.
+func (s *KVShard) pauseAndDrainOps() {
+	s.applyStateMu.Lock()
+	s.opPauseCount++
+	for s.opActive > 0 {
+		s.applyCond.Wait()
+	}
+	s.applyStateMu.Unlock()
+}
+
+// resumeOps releases a pause acquired by pauseAndDrainOps.
+func (s *KVShard) resumeOps() {
+	s.applyStateMu.Lock()
+	if s.opPauseCount > 0 {
+		s.opPauseCount--
+	}
+	s.applyStateMu.Unlock()
 }
 
 // EngineAppliedLSN returns the underlying kvstore.Engine's AppliedLSN (the
@@ -604,11 +782,11 @@ func (l *kvShardLog) isCurrentTable() bool {
 
 func (l *kvShardLog) Stage(payload []byte) (kvstore.Staged, error) {
 	s := l.shard
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return kvstore.Staged{}, engine.ErrEngineClosed
 	}
 	s.stageMu.RLock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		s.stageMu.RUnlock()
 		return kvstore.Staged{}, engine.ErrEngineClosed
 	}
@@ -676,7 +854,7 @@ func (l *kvShardLog) Finish(ctx context.Context, st kvstore.Staged) error {
 	stale := func() bool {
 		return !l.isCurrentTable() || s.stageGen.Load() != st.Gen || s.term.Load() != st.Record.Term
 	}
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return wrapUnknown(engine.ErrEngineClosed)
 	}
 	if s.fenced.Load() || stale() {
@@ -785,7 +963,7 @@ func (s *KVShard) waitCommittedFor(ctx context.Context, lsn uint64, log *kvShard
 		}
 		return false
 	}
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return engine.ErrEngineClosed
 	}
 	if stale() {
@@ -823,6 +1001,10 @@ func (s *KVShard) waitCommittedFor(ctx context.Context, lsn uint64, log *kvShard
 	}
 	for {
 		s.commitWaitMu.Lock()
+		if s.closed.Load() || s.closing.Load() {
+			s.commitWaitMu.Unlock()
+			return engine.ErrEngineClosed
+		}
 		if stale() {
 			s.commitWaitMu.Unlock()
 			return engine.ErrFenced
@@ -830,10 +1012,6 @@ func (s *KVShard) waitCommittedFor(ctx context.Context, lsn uint64, log *kvShard
 		if s.committedLSN.Load() >= lsn {
 			s.commitWaitMu.Unlock()
 			return nil
-		}
-		if s.closed.Load() {
-			s.commitWaitMu.Unlock()
-			return engine.ErrEngineClosed
 		}
 		if s.fenced.Load() {
 			s.commitWaitMu.Unlock()
@@ -919,6 +1097,11 @@ func (s *KVShard) persistAndCommitLocked(lsn uint64) error {
 	tbl := s.table.Load()
 	if tbl != nil {
 		if err := tbl.Commit(lsn); err != nil {
+			s.applyStateMu.Lock()
+			if !s.closed.Load() {
+				s.lastApplyErr = err
+			}
+			s.applyStateMu.Unlock()
 			return err
 		}
 		s.applyStateMu.Lock()
@@ -992,6 +1175,44 @@ func (s *KVShard) LastApplyError() error {
 	err := s.lastApplyErr
 	s.applyStateMu.Unlock()
 	return err
+}
+
+// UnhealthyError returns a non-nil error if the shard has recorded an engine
+// apply/flush failure or its backing engine reports an active background error.
+func (s *KVShard) UnhealthyError() error {
+	s.applyStateMu.Lock()
+	defer s.applyStateMu.Unlock()
+	if s.lastApplyErr != nil {
+		return s.lastApplyErr
+	}
+	if s.flushErr != nil {
+		return s.flushErr
+	}
+	if bg, ok := s.eng.(bgErrorEngine); ok {
+		if err := bg.BackgroundError(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *KVShard) recordFlushErr(gen uint64, err error) {
+	if err == nil {
+		return
+	}
+	s.applyStateMu.Lock()
+	if s.resetGen.Load() == gen && !s.closed.Load() {
+		s.flushErr = err
+	}
+	s.applyStateMu.Unlock()
+}
+
+func (s *KVShard) clearFlushErr(gen uint64) {
+	s.applyStateMu.Lock()
+	if s.resetGen.Load() == gen && !s.closed.Load() {
+		s.flushErr = nil
+	}
+	s.applyStateMu.Unlock()
 }
 
 // HasPendingApply reports whether this shard has committed and durably
@@ -1190,10 +1411,10 @@ func (s *KVShard) ApplyWALRecords(recs []wal.Record) error {
 		s.pauseAndDrainApply()
 		defer s.resumeApply()
 	}
-	return s.applyWALRecordsLocked(recs)
+	return s.applyWALRecordsLocked(recs, false)
 }
 
-func (s *KVShard) applyWALRecordsLocked(recs []wal.Record) error {
+func (s *KVShard) applyWALRecordsLocked(recs []wal.Record, bounded bool) error {
 	tbl := s.table.Load()
 	for _, rec := range recs {
 		if rec.ShardID != s.shardID {
@@ -1209,6 +1430,7 @@ func (s *KVShard) applyWALRecordsLocked(recs []wal.Record) error {
 			s.broadcastCommitWaiters()
 			s.applyStateMu.Lock()
 			s.lastApplyErr = nil
+			s.flushErr = nil
 			s.applyStateMu.Unlock()
 			s.term.Store(rec.Term)
 			if tbl != nil {
@@ -1251,7 +1473,13 @@ func (s *KVShard) applyWALRecordsLocked(recs []wal.Record) error {
 			if tbl == nil {
 				return engine.ErrEngineClosed
 			}
-			if err := tbl.AddReplicated(rec.LSN, rec.Payload); err != nil {
+			var err error
+			if bounded {
+				err = tbl.AddReplicatedBounded(rec.LSN, rec.Payload)
+			} else {
+				err = tbl.AddReplicated(rec.LSN, rec.Payload)
+			}
+			if err != nil {
 				return err
 			}
 			s.advanceWALLastLSN(rec.LSN)
@@ -1274,6 +1502,77 @@ func (s *KVShard) ApplyReplicated(recs []wal.Record) error {
 	return s.ApplyReplicatedWithCommit(recs, math.MaxUint64)
 }
 
+func (s *KVShard) appendReplicatedToWALLocked(recs []wal.Record) error {
+	if s.wal == nil {
+		return nil
+	}
+
+	flushChunk := func(chunk []wal.Record) error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		s.stageMu.RLock()
+		if s.closed.Load() || s.closing.Load() {
+			s.stageMu.RUnlock()
+			return engine.ErrEngineClosed
+		}
+		sa, err := s.wal.AppendBatchStaged(chunk, true)
+		// Release stageMu BEFORE WaitDurable so Fence/Close/AppendTermBarrier
+		// are not blocked on WAL fsync.
+		s.stageMu.RUnlock()
+		if err != nil {
+			return err
+		}
+		return s.wal.WaitDurable(sa)
+	}
+
+	// Fast path: every record belongs to this shard and none is a reset.
+	fast := true
+	for i := range recs {
+		if recs[i].ShardID != s.shardID || recs[i].Type == wal.RecShardReset {
+			fast = false
+			break
+		}
+	}
+	if fast {
+		return flushChunk(recs)
+	}
+
+	var batch []wal.Record
+	for _, rec := range recs {
+		if rec.ShardID != s.shardID {
+			continue
+		}
+		if rec.Type == wal.RecShardReset {
+			if err := flushChunk(batch); err != nil {
+				return err
+			}
+			batch = batch[:0]
+
+			s.stageMu.RLock()
+			if s.closed.Load() || s.closing.Load() {
+				s.stageMu.RUnlock()
+				return engine.ErrEngineClosed
+			}
+			err := s.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash)
+			if err == nil && s.walCoord != nil {
+				var resetCkpt uint64
+				if rec.LSN > 0 {
+					resetCkpt = rec.LSN + 1
+				}
+				s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
+			}
+			s.stageMu.RUnlock()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		batch = append(batch, rec)
+	}
+	return flushChunk(batch)
+}
+
 // ApplyReplicatedWithCommit durably appends recs into the local WAL, adds
 // RecKVOp records to the table overlay (never directly to the engine), and
 // advances the commit watermark up to min(leaderCommittedLSN, durableLSN).
@@ -1283,66 +1582,49 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
 	}
+	if err := s.UnhealthyError(); err != nil {
+		return err
+	}
 
 	if len(recs) > 0 {
-		if s.hasResetOrTruncate(recs) {
+		hasResetOrTrunc := s.hasResetOrTruncate(recs)
+		if hasResetOrTrunc {
 			s.pauseAndDrainApply()
 			defer s.resumeApply()
-		}
-		s.stageMu.RLock()
-		if s.closed.Load() {
-			s.stageMu.RUnlock()
-			return engine.ErrEngineClosed
-		}
-		var walErr error
-		if s.wal != nil {
-			var lastSA wal.StagedAppend
-			hasStaged := false
+		} else if s.deferEngineApply {
+			var kvOpCount int64
+			var totalPayloadBytes int64
 			for _, rec := range recs {
-				if rec.ShardID != s.shardID {
-					continue
-				}
-				if rec.Type == wal.RecShardReset {
-					if hasStaged {
-						if err := s.wal.WaitDurable(lastSA); err != nil {
-							walErr = err
-							break
-						}
-						hasStaged = false
-					}
-					if err := s.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash); err != nil {
-						walErr = err
-						break
-					}
-					if s.walCoord != nil {
-						var resetCkpt uint64
-						if rec.LSN > 0 {
-							resetCkpt = rec.LSN + 1
-						}
-						s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
-					}
-					continue
-				}
-				sa, err := s.wal.AppendStagedSync(rec, true)
-				if err != nil {
-					walErr = err
-					break
-				}
-				lastSA = sa
-				hasStaged = true
-			}
-			if walErr == nil && hasStaged {
-				if err := s.wal.WaitDurable(lastSA); err != nil {
-					walErr = err
+				if rec.ShardID == s.shardID && rec.Type == wal.RecKVOp {
+					kvOpCount++
+					totalPayloadBytes += int64(len(rec.Payload))
 				}
 			}
-		}
-		s.stageMu.RUnlock()
-		if walErr != nil {
-			return walErr
+			if kvOpCount > 0 {
+				checkBytes := totalPayloadBytes
+				if kvOpCount > 1 {
+					// Account for fixed per-record overlay metadata beyond the
+					// first record so multi-record batches fail admission before
+					// appending to WAL rather than mid-batch after WAL append.
+					checkBytes += (kvOpCount - 1) * 128
+				}
+				if tbl := s.table.Load(); tbl != nil && !tbl.CanAdmitOverlay(checkBytes) {
+					if s.onOverlayPressure != nil {
+						s.onOverlayPressure()
+					}
+					return kvstore.ErrOverlayFull
+				}
+			}
 		}
 
-		if err := s.applyWALRecordsLocked(recs); err != nil {
+		if err := s.appendReplicatedToWALLocked(recs); err != nil {
+			return err
+		}
+
+		if err := s.applyWALRecordsLocked(recs, s.deferEngineApply); err != nil {
+			if errors.Is(err, kvstore.ErrOverlayFull) && s.onOverlayPressure != nil {
+				s.onOverlayPressure()
+			}
 			return err
 		}
 	}
@@ -1385,6 +1667,53 @@ func (s *KVShard) FlushPendingReplicated() error {
 		return nil
 	}
 	return s.persistAndCommitLocked(c)
+}
+
+func contextCauseOrErr(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return ctx.Err()
+}
+
+// FlushPendingReplicatedContext drains committed overlay records into the
+// underlying engine while respecting ctx cancellation so primary promotion
+// cannot hang indefinitely on a stalled storage engine.
+func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return contextCauseOrErr(ctx)
+	}
+	if s.closed.Load() {
+		return engine.ErrEngineClosed
+	}
+	if err := s.UnhealthyError(); err != nil {
+		return err
+	}
+
+	gen := s.resetGen.Load()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.FlushPendingReplicated()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			if !errors.Is(err, engine.ErrEngineClosed) && !errors.Is(err, context.Canceled) {
+				s.recordFlushErr(gen, err)
+			}
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		err := contextCauseOrErr(ctx)
+		if !errors.Is(err, context.Canceled) {
+			s.recordFlushErr(gen, err)
+		}
+		return err
+	}
 }
 
 func clampCheckpointLSN(targetLSN uint64) uint64 {
@@ -1508,6 +1837,7 @@ func (s *KVShard) AppendShardReset(term, lsn, prefixHash uint64) error {
 	s.broadcastCommitWaiters()
 	s.applyStateMu.Lock()
 	s.lastApplyErr = nil
+	s.flushErr = nil
 	s.applyStateMu.Unlock()
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, lsn, prefixHash); err != nil {
@@ -1731,12 +2061,61 @@ func (s *KVShard) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
 	return term, st.DurableLSN, stagedLSN, st.PrefixHash
 }
 
-// ReclaimWAL flushes the underlying kvstore.Engine to disk, persists the
-// committed LSN watermark, and advances the shard's WAL coordinator checkpoint
-// to at most flushedLSN+1. It enforces fenced, NeedsCatchup, and WAL/coordinator
-// reset-generation guards before and after flushing so a stale reclaim pass can
-// never advance past a reset, truncation, or unflushed memtable state.
+func flushEngineContext(ctx context.Context, eng kvstore.Engine) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fce, ok := eng.(flushContextEngine); ok {
+		lsn, err := fce.FlushContext(ctx)
+		if err != nil {
+			if cause := context.Cause(ctx); errors.Is(cause, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+				err = fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+			}
+		}
+		return lsn, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, contextCauseOrErr(ctx)
+	}
+	type flushResult struct {
+		lsn uint64
+		err error
+	}
+	done := make(chan flushResult, 1)
+	go func() {
+		lsn, err := eng.Flush()
+		done <- flushResult{lsn: lsn, err: err}
+	}()
+	select {
+	case res := <-done:
+		return res.lsn, res.err
+	case <-ctx.Done():
+		return 0, contextCauseOrErr(ctx)
+	}
+}
+
+// ReclaimWAL flushes the underlying kvstore.Engine to disk with a bounded
+// timeout, persists the committed LSN watermark, and advances the shard's WAL
+// coordinator checkpoint to at most flushedLSN+1.
 func (s *KVShard) ReclaimWAL() error {
+	ctx, cancel := withClockTimeout(context.Background(), s.clock, defaultKVReclaimFlushTimeout)
+	defer cancel()
+	return s.ReclaimWALContext(ctx)
+}
+
+// ReclaimWALContext flushes the underlying kvstore.Engine to disk while
+// respecting ctx cancellation, persists the committed LSN watermark, and
+// advances the shard's WAL coordinator checkpoint to at most flushedLSN+1. It
+// enforces fenced, NeedsCatchup, and WAL/coordinator reset-generation guards
+// before and after flushing so a stale reclaim pass can never advance past a
+// reset, truncation, or unflushed memtable state.
+func (s *KVShard) ReclaimWALContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return contextCauseOrErr(ctx)
+	}
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
 	}
@@ -1758,14 +2137,19 @@ func (s *KVShard) ReclaimWAL() error {
 	}
 	walResetGen := s.wal.ShardResetGen(s.shardID)
 	coordResetGen := s.walCoord.ShardResetGen(s.shardID)
+	gen := s.resetGen.Load()
 	eng := s.eng
 	s.applyMu.Unlock()
 
 	// Flush outside applyMu so concurrent follower applies do not wait on disk I/O.
-	flushedLSN, err := eng.Flush()
+	flushedLSN, err := flushEngineContext(ctx, eng)
 	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.recordFlushErr(gen, err)
+		}
 		return err
 	}
+	s.clearFlushErr(gen)
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -1815,8 +2199,11 @@ func (s *KVShard) NeedsCatchup() bool {
 // FlushForSnapshot ensures every committed record up to snapLSN is persisted in
 // wal.ckpt, applied to the engine, and flushed to disk.
 func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return contextCauseOrErr(ctx)
 	}
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
@@ -1846,7 +2233,7 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 	if eng == nil {
 		return engine.ErrEngineClosed
 	}
-	if _, err := eng.Flush(); err != nil {
+	if _, err := flushEngineContext(ctx, eng); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -1856,47 +2243,76 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 // engine at actualSnapLSN >= minSnapLSN and returns the actual snapshot LSN,
 // its files, and an idempotent unpin function.
 func (s *KVShard) PinSnapshot(minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+	_, pinnedLSN, files, unpin, err := s.pinSnapshot(minSnapLSN, false)
+	return pinnedLSN, files, unpin, err
+}
+
+// PinSnapshotWithHandle creates and pins a committed point-in-time snapshot of
+// the engine at actualSnapLSN >= minSnapLSN and returns an opaque pinID bound
+// to that snapshot along with the actual snapshot LSN, files, and an idempotent
+// unpin function.
+func (s *KVShard) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	return s.pinSnapshot(minSnapLSN, true)
+}
+
+func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint64, []SnapshotFile, func(), error) {
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
 	if s.closed.Load() {
-		return 0, nil, nil, engine.ErrEngineClosed
+		return 0, 0, nil, nil, engine.ErrEngineClosed
 	}
 	s.pauseAndDrainApply()
 	defer s.resumeApply()
 	if s.eng == nil {
-		return 0, nil, nil, engine.ErrEngineClosed
+		return 0, 0, nil, nil, engine.ErrEngineClosed
 	}
 	if minSnapLSN > 0 && s.commitTracking.Load() && s.committedLSN.Load() < minSnapLSN {
-		return 0, nil, nil, fmt.Errorf("%w: kv committed lsn %d < snap lsn %d", ErrCatchupAborted, s.committedLSN.Load(), minSnapLSN)
+		return 0, 0, nil, nil, fmt.Errorf("%w: kv committed lsn %d < snap lsn %d", ErrCatchupAborted, s.committedLSN.Load(), minSnapLSN)
 	}
 	if minSnapLSN > 0 {
 		if err := s.persistAndCommitLocked(minSnapLSN); err != nil {
-			return 0, nil, nil, err
+			return 0, 0, nil, nil, err
 		}
 	}
 	actualSnapLSN := s.eng.AppliedLSN()
 	if actualSnapLSN < minSnapLSN {
-		return 0, nil, nil, fmt.Errorf("%w: kv engine applied lsn %d < min snap lsn %d", ErrCatchupAborted, actualSnapLSN, minSnapLSN)
+		return 0, 0, nil, nil, fmt.Errorf("%w: kv engine applied lsn %d < min snap lsn %d", ErrCatchupAborted, actualSnapLSN, minSnapLSN)
 	}
 	if s.commitTracking.Load() && actualSnapLSN > s.committedLSN.Load() {
-		return 0, nil, nil, fmt.Errorf("%w: kv engine applied lsn %d exceeds committed lsn %d", ErrCatchupAborted, actualSnapLSN, s.committedLSN.Load())
+		return 0, 0, nil, nil, fmt.Errorf("%w: kv engine applied lsn %d exceeds committed lsn %d", ErrCatchupAborted, actualSnapLSN, s.committedLSN.Load())
 	}
-	pinnedLSN, files, unpin, err := s.backend.PinSnapshot(s.eng, actualSnapLSN)
+
+	var (
+		pinID     uint64
+		pinnedLSN uint64
+		files     []SnapshotFile
+		unpin     func()
+		err       error
+	)
+	if withHandle {
+		if pb, ok := s.backend.(PinnedKVSnapshotEngine); ok {
+			pinID, pinnedLSN, files, unpin, err = pb.PinSnapshotWithHandle(s.eng, actualSnapLSN)
+		} else {
+			pinnedLSN, files, unpin, err = s.backend.PinSnapshot(s.eng, actualSnapLSN)
+		}
+	} else {
+		pinnedLSN, files, unpin, err = s.backend.PinSnapshot(s.eng, actualSnapLSN)
+	}
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 	if pinnedLSN < minSnapLSN {
 		unpin()
-		return 0, nil, nil, fmt.Errorf("%w: kv pinned snapshot lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
+		return 0, 0, nil, nil, fmt.Errorf("%w: kv pinned snapshot lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
 	}
 	if s.commitTracking.Load() && pinnedLSN > s.committedLSN.Load() {
 		unpin()
-		return 0, nil, nil, fmt.Errorf("%w: kv pinned snapshot lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, s.committedLSN.Load())
+		return 0, 0, nil, nil, fmt.Errorf("%w: kv pinned snapshot lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, s.committedLSN.Load())
 	}
-	return pinnedLSN, files, unpin, nil
+	return pinID, pinnedLSN, files, unpin, nil
 }
 
 // ReadSnapshotChunk reads a chunk from a pinned snapshot file.
@@ -1907,15 +2323,33 @@ func (s *KVShard) ReadSnapshotChunk(family SnapshotFileFamily, name string, off 
 	return s.backend.ReadSnapshotChunk(family, name, off, buf)
 }
 
+// ReadSnapshotChunkForPin reads a chunk from a file belonging to the exact
+// snapshot identified by pinID.
+func (s *KVShard) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, engine.ErrEngineClosed
+	}
+	if pb, ok := s.backend.(PinnedKVSnapshotEngine); ok {
+		return pb.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
+	}
+	return s.backend.ReadSnapshotChunk(family, name, off, buf)
+}
+
 // WipeForInstall durably writes install.inprogress, marks NeedsCatchup, closes
 // the local engine, and wipes local engine files to prepare for chunk transfer.
 func (s *KVShard) WipeForInstall() error {
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return engine.ErrEngineClosed
 	}
 	s.fenced.Store(true)
 	s.stageGen.Add(1)
 	s.broadcastCommitWaiters()
+
+	// Drain in-flight WithTable operations BEFORE acquiring reclaimMu/applyMu
+	// so Table operations finishing their commit path cannot deadlock on applyMu.
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.stageMu.Lock()
 	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
 
@@ -1940,6 +2374,7 @@ func (s *KVShard) WipeForInstall() error {
 	oldEng := s.eng
 	s.eng = nil
 	s.lastApplyErr = nil
+	s.flushErr = nil
 	s.applyStateMu.Unlock()
 	if oldEng != nil {
 		if err := oldEng.Close(); err != nil {
@@ -1985,6 +2420,12 @@ func (s *KVShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) e
 // shard's WAL anchor to (term, snapLSN, prefixHash), rebuilds the kvstore.Table
 // on the newly opened engine, and removes install.inprogress.
 func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
@@ -2003,9 +2444,9 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	if err != nil {
 		return err
 	}
-	if engLSN := newEng.AppliedLSN(); engLSN > snapLSN {
+	if engLSN := newEng.AppliedLSN(); engLSN != snapLSN {
 		_ = newEng.Close()
-		return fmt.Errorf("cluster: installed kv snapshot applied lsn %d exceeds snap lsn %d", engLSN, snapLSN)
+		return fmt.Errorf("cluster: installed kv snapshot applied lsn %d does not match snap lsn %d", engLSN, snapLSN)
 	}
 
 	if s.wal != nil {
@@ -2049,10 +2490,15 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	s.resetGen.Add(1)
 	s.stageGen.Add(1)
 	s.applyStateMu.Lock()
+	oldEng := s.eng
 	s.eng = newEng
 	s.lastApplyErr = nil
-	s.applyStateMu.Unlock()
+	s.flushErr = nil
 	s.table.Store(newTbl)
+	s.applyStateMu.Unlock()
+	if oldEng != nil {
+		_ = oldEng.Close()
+	}
 	s.term.Store(term)
 	s.appliedLSN.Store(snapLSN)
 	s.committedLSN.Store(snapLSN)
@@ -2066,6 +2512,12 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 // AbortSnapshotInstall cleans up an aborted snapshot install while keeping
 // install.inprogress and NeedsCatchup latched.
 func (s *KVShard) AbortSnapshotInstall() {
+	s.stageGen.Add(1)
+	s.broadcastCommitWaiters()
+
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
@@ -2081,9 +2533,9 @@ func (s *KVShard) AbortSnapshotInstall() {
 	s.stageGen.Add(1)
 	s.applyStateMu.Lock()
 	s.lastApplyErr = nil
+	s.flushErr = nil
 	s.applyStateMu.Unlock()
 	s.backend.AbortInstall()
-	s.installing.Store(false)
 	s.needsCatchup.Store(true)
 
 	if !s.closed.Load() && s.eng == nil {
@@ -2091,22 +2543,31 @@ func (s *KVShard) AbortSnapshotInstall() {
 			if tbl, tErr := s.newTable(eng); tErr == nil {
 				s.applyStateMu.Lock()
 				s.eng = eng
-				s.applyStateMu.Unlock()
 				s.table.Store(tbl)
+				s.applyStateMu.Unlock()
 			} else {
 				_ = eng.Close()
 			}
 		}
 	}
+	s.installing.Store(false)
 }
 
-// Close fences the shard, drains in-flight staging, apply, and reclaim passes,
-// stops the background apply worker, closes the backing engine and snapshotter,
-// and unregisters the shard from the WAL coordinator without closing the shared
-// WAL.
+// Close fences the shard, drains in-flight operations, staging, apply, and
+// reclaim passes, stops the background apply worker, closes the backing engine
+// and snapshotter, and unregisters the shard from the WAL coordinator without
+// closing the shared WAL.
 func (s *KVShard) Close() error {
+	s.closing.Store(true)
 	s.fenced.Store(true)
+	s.stageGen.Add(1)
 	s.broadcastCommitWaiters()
+
+	// Drain in-flight WithTable operations BEFORE acquiring reclaimMu/applyMu
+	// so Table operations finishing their commit path cannot deadlock on applyMu.
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.stageMu.Lock()
 	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
 

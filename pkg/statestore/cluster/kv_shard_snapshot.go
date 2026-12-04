@@ -64,6 +64,14 @@ type KVSnapshotEngine interface {
 	Close() error
 }
 
+// PinnedKVSnapshotEngine is an optional extension of KVSnapshotEngine that
+// binds each snapshot pin to a unique handle so overlapping catchup sessions
+// always read chunks from their own pinned snapshot files.
+type PinnedKVSnapshotEngine interface {
+	PinSnapshotWithHandle(eng kvstore.Engine, minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
+	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
+}
+
 func validSnapshotFilename(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return false
@@ -80,6 +88,7 @@ type PebbleKVSnapshotter struct {
 	mu         sync.Mutex
 	nextPinID  uint64
 	pins       []*pebblePinnedSnapshot
+	pinsByID   map[uint64]*pebblePinnedSnapshot
 	installing bool
 	installDir string
 }
@@ -93,7 +102,10 @@ type pebblePinnedSnapshot struct {
 	unpinned bool
 }
 
-var _ KVSnapshotEngine = (*PebbleKVSnapshotter)(nil)
+var (
+	_ KVSnapshotEngine       = (*PebbleKVSnapshotter)(nil)
+	_ PinnedKVSnapshotEngine = (*PebbleKVSnapshotter)(nil)
+)
 
 // NewPebbleKVSnapshotter constructs a KVSnapshotEngine backed by kvpebble.Engine
 // at opts.Dir on opts.FS (defaulting to vfs.Default when opts.FS is nil).
@@ -163,9 +175,37 @@ func (p *PebbleKVSnapshotter) cleanupLeftoverCheckpoints() {
 	}
 }
 
+func syncParentDir(fs vfs.FS, dir string) error {
+	if fs == vfs.Default {
+		d, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		syncErr := d.Sync()
+		closeErr := d.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+		return closeErr
+	}
+	return syncVFSDir(fs, dir)
+}
+
 func (p *PebbleKVSnapshotter) Open() (kvstore.Engine, error) {
 	p.cleanupLeftoverCheckpoints()
-	return kvpebble.Open(p.opts)
+	_, statErr := p.fs.Stat(p.opts.Dir)
+	created := errors.Is(statErr, os.ErrNotExist)
+	eng, err := kvpebble.Open(p.opts)
+	if err != nil {
+		return nil, err
+	}
+	if created {
+		if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			_ = eng.Close()
+			return nil, fmt.Errorf("cluster: sync parent dir after creating kv dir: %w", err)
+		}
+	}
+	return eng, nil
 }
 
 func (p *PebbleKVSnapshotter) HasInstallMarker() (bool, error) {
@@ -322,10 +362,15 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	return syncVFSDir(p.fs, quarRoot)
 }
 
-func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
+func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+	_, lsn, files, unpin, err := p.PinSnapshotWithHandle(eng, minSnapLSN)
+	return lsn, files, unpin, err
+}
+
+func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvstore.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	pe, ok := eng.(*kvpebble.Engine)
 	if !ok || pe == nil {
-		return 0, nil, nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
+		return 0, 0, nil, nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
 	}
 
 	p.mu.Lock()
@@ -337,13 +382,13 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64,
 	lsn, err := pe.Checkpoint(ckptDir)
 	if err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 
 	names, err := p.fs.List(ckptDir)
 	if err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
-		return 0, nil, nil, fmt.Errorf("cluster: list pebble checkpoint %s: %w", ckptDir, err)
+		return 0, 0, nil, nil, fmt.Errorf("cluster: list pebble checkpoint %s: %w", ckptDir, err)
 	}
 	sort.Strings(names)
 
@@ -356,7 +401,7 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64,
 		info, err := p.fs.Stat(p.fs.PathJoin(ckptDir, name))
 		if err != nil {
 			_ = p.fs.RemoveAll(ckptDir)
-			return 0, nil, nil, fmt.Errorf("cluster: stat pebble checkpoint file %s: %w", name, err)
+			return 0, 0, nil, nil, fmt.Errorf("cluster: stat pebble checkpoint file %s: %w", name, err)
 		}
 		if info.IsDir() {
 			continue
@@ -376,7 +421,11 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64,
 		files: fileSet,
 	}
 	p.mu.Lock()
+	if p.pinsByID == nil {
+		p.pinsByID = make(map[uint64]*pebblePinnedSnapshot)
+	}
 	p.pins = append(p.pins, pin)
+	p.pinsByID[pinID] = pin
 	p.mu.Unlock()
 
 	var once sync.Once
@@ -385,7 +434,7 @@ func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64,
 			p.releasePin(pin)
 		})
 	}
-	return lsn, files, unpin, nil
+	return pinID, lsn, files, unpin, nil
 }
 
 func (p *PebbleKVSnapshotter) releasePin(pin *pebblePinnedSnapshot) {
@@ -403,12 +452,36 @@ func (p *PebbleKVSnapshotter) releasePin(pin *pebblePinnedSnapshot) {
 }
 
 func (p *PebbleKVSnapshotter) removePinLocked(target *pebblePinnedSnapshot) {
+	delete(p.pinsByID, target.id)
 	for i, pin := range p.pins {
 		if pin == target {
 			p.pins = append(p.pins[:i], p.pins[i+1:]...)
 			return
 		}
 	}
+}
+
+func (p *PebbleKVSnapshotter) readFromPin(pin *pebblePinnedSnapshot, name string, off int64, buf []byte) (int, error) {
+	defer func() {
+		var removeDir string
+		p.mu.Lock()
+		pin.refs--
+		if pin.unpinned && pin.refs == 0 {
+			removeDir = pin.dir
+			p.removePinLocked(pin)
+		}
+		p.mu.Unlock()
+		if removeDir != "" {
+			_ = p.fs.RemoveAll(removeDir)
+		}
+	}()
+
+	f, err := p.fs.Open(p.fs.PathJoin(pin.dir, name))
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	return f.ReadAt(buf, off)
 }
 
 func (p *PebbleKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
@@ -439,26 +512,33 @@ func (p *PebbleKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name 
 	if pin == nil {
 		return 0, fmt.Errorf("cluster: snapshot file %q is not pinned", name)
 	}
-	defer func() {
-		var removeDir string
-		p.mu.Lock()
-		pin.refs--
-		if pin.unpinned && pin.refs == 0 {
-			removeDir = pin.dir
-			p.removePinLocked(pin)
-		}
-		p.mu.Unlock()
-		if removeDir != "" {
-			_ = p.fs.RemoveAll(removeDir)
-		}
-	}()
+	return p.readFromPin(pin, name, off, buf)
+}
 
-	f, err := p.fs.Open(p.fs.PathJoin(pin.dir, name))
-	if err != nil {
-		return 0, err
+func (p *PebbleKVSnapshotter) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	if family != SnapshotFamilyBlock {
+		return 0, fmt.Errorf("cluster: pebble snapshot has no family %d", family)
 	}
-	defer func() { _ = f.Close() }()
-	return f.ReadAt(buf, off)
+	if !validSnapshotFilename(name) {
+		return 0, fmt.Errorf("cluster: invalid snapshot filename %q", name)
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("cluster: negative snapshot read offset %d", off)
+	}
+
+	p.mu.Lock()
+	cand := p.pinsByID[pinID]
+	if cand == nil || cand.unpinned {
+		p.mu.Unlock()
+		return 0, fmt.Errorf("cluster: snapshot pin %d is not active", pinID)
+	}
+	if _, ok := cand.files[name]; !ok {
+		p.mu.Unlock()
+		return 0, fmt.Errorf("cluster: snapshot file %q is not in pin %d", name, pinID)
+	}
+	cand.refs++
+	p.mu.Unlock()
+	return p.readFromPin(cand, name, off, buf)
 }
 
 func (p *PebbleKVSnapshotter) WipeForInstall() error {
@@ -597,6 +677,7 @@ func (p *PebbleKVSnapshotter) Close() error {
 	p.mu.Lock()
 	pins := p.pins
 	p.pins = nil
+	p.pinsByID = nil
 	dir := p.installDir
 	p.installing = false
 	p.installDir = ""
@@ -628,6 +709,7 @@ type MemKVSnapshotter struct {
 	memMarker  bool
 	nextPinID  uint64
 	pins       []*memPinnedSnapshot
+	pinsByID   map[uint64]*memPinnedSnapshot
 	installing bool
 	incoming   map[string][]byte
 	finalized  map[string]bool
@@ -638,7 +720,10 @@ type memPinnedSnapshot struct {
 	data []byte
 }
 
-var _ KVSnapshotEngine = (*MemKVSnapshotter)(nil)
+var (
+	_ KVSnapshotEngine       = (*MemKVSnapshotter)(nil)
+	_ PinnedKVSnapshotEngine = (*MemKVSnapshotter)(nil)
+)
 
 // NewMemKVSnapshotter constructs an in-memory KVSnapshotEngine wrapping eng
 // (or a fresh kvstore.NewMemEngine() when eng is nil).
@@ -791,26 +876,36 @@ func (m *MemKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Leve
 	return sys.QuarantineFile(m.metaFS, kvMemSnapFilename, lsn, now, level, attrs...)
 }
 
-func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
+func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+	_, lsn, files, unpin, err := m.PinSnapshotWithHandle(eng, minSnapLSN)
+	return lsn, files, unpin, err
+}
+
+func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvstore.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	if eng == nil {
-		return 0, nil, nil, errors.New("cluster: MemKVSnapshotter cannot pin nil engine")
+		return 0, 0, nil, nil, errors.New("cluster: MemKVSnapshotter cannot pin nil engine")
 	}
 	flushedLSN, err := eng.Flush()
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 	blob, err := encodeMemEngineSnapshot(eng, flushedLSN)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 
 	m.mu.Lock()
 	m.nextPinID++
+	pinID := m.nextPinID
 	pin := &memPinnedSnapshot{
-		id:   m.nextPinID,
+		id:   pinID,
 		data: blob,
 	}
+	if m.pinsByID == nil {
+		m.pinsByID = make(map[uint64]*memPinnedSnapshot)
+	}
 	m.pins = append(m.pins, pin)
+	m.pinsByID[pinID] = pin
 	m.mu.Unlock()
 
 	files := []SnapshotFile{
@@ -824,6 +919,7 @@ func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64, []
 	unpin := func() {
 		once.Do(func() {
 			m.mu.Lock()
+			delete(m.pinsByID, pin.id)
 			for i, p := range m.pins {
 				if p == pin {
 					m.pins = append(m.pins[:i], m.pins[i+1:]...)
@@ -833,7 +929,18 @@ func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, _ uint64) (uint64, []
 			m.mu.Unlock()
 		})
 	}
-	return flushedLSN, files, unpin, nil
+	return pinID, flushedLSN, files, unpin, nil
+}
+
+func copySnapshotChunk(data []byte, off int64, buf []byte) (int, error) {
+	if off >= int64(len(data)) {
+		return 0, io.EOF
+	}
+	n := copy(buf, data[off:])
+	if off+int64(n) >= int64(len(data)) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 func (m *MemKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
@@ -853,14 +960,28 @@ func (m *MemKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name str
 	if data == nil {
 		return 0, fmt.Errorf("cluster: snapshot file %q is not pinned", name)
 	}
-	if off >= int64(len(data)) {
-		return 0, io.EOF
+	return copySnapshotChunk(data, off, buf)
+}
+
+func (m *MemKVSnapshotter) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	if family != SnapshotFamilyBlock || name != kvMemSnapFilename {
+		return 0, fmt.Errorf("cluster: mem snapshot has no file %q in family %d", name, family)
 	}
-	n := copy(buf, data[off:])
-	if off+int64(n) >= int64(len(data)) {
-		return n, io.EOF
+	if off < 0 {
+		return 0, fmt.Errorf("cluster: negative snapshot read offset %d", off)
 	}
-	return n, nil
+
+	m.mu.Lock()
+	pin := m.pinsByID[pinID]
+	var data []byte
+	if pin != nil {
+		data = pin.data
+	}
+	m.mu.Unlock()
+	if data == nil {
+		return 0, fmt.Errorf("cluster: snapshot pin %d is not active", pinID)
+	}
+	return copySnapshotChunk(data, off, buf)
 }
 
 func (m *MemKVSnapshotter) WipeForInstall() error {
@@ -976,6 +1097,7 @@ func (m *MemKVSnapshotter) AbortInstall() {
 func (m *MemKVSnapshotter) Close() error {
 	m.mu.Lock()
 	m.pins = nil
+	m.pinsByID = nil
 	m.installing = false
 	m.incoming = nil
 	m.finalized = nil
