@@ -181,13 +181,19 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 			clock = sys.NewRealClock()
 		}
 	}
+	forgotten := make(map[uint32]struct{})
+	if w != nil {
+		for _, sid := range w.ForgottenShards() {
+			forgotten[sid] = struct{}{}
+		}
+	}
 	return &NodeWALCoordinator{
 		wal:            w,
 		clock:          clock,
 		drain:          NewDrainLimiter(DefaultDrainBytesPerSec, clock),
 		shards:         make(map[uint32]*shardCoordState),
 		resetGen:       make(map[uint32]uint64),
-		forgotten:      make(map[uint32]struct{}),
+		forgotten:      forgotten,
 		autoSyncShards: make(map[uint32]struct{}),
 	}
 }
@@ -216,14 +222,27 @@ func (c *NodeWALCoordinator) getOrCreateShardLocked(shardID uint32) *shardCoordS
 	return st
 }
 
-// RegisterShard registers shardID as actively mounted on this node.
+// RegisterShard registers shardID as actively mounted on this node. If
+// shardID was previously forgotten, its forgotten marker is durably cleared in
+// the underlying WAL as well.
 func (c *NodeWALCoordinator) RegisterShard(shardID uint32) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.resetGen[shardID]++
+	gen := c.resetGen[shardID]
+	_, wasForgotten := c.forgotten[shardID]
 	delete(c.forgotten, shardID)
 	st := c.getOrCreateShardLocked(shardID)
 	st.registered = true
+	w := c.wal
+	c.mu.Unlock()
+
+	if w != nil && (wasForgotten || w.IsShardForgotten(shardID)) {
+		_ = w.unforgetShardGuarded(shardID, func() bool {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			return c.resetGen[shardID] == gen
+		})
+	}
 }
 
 // UnregisterShard marks shardID as no longer mounted on this node. Unless
@@ -242,16 +261,27 @@ func (c *NodeWALCoordinator) UnregisterShard(shardID uint32) {
 	}
 }
 
-// ForgetShard explicitly marks shardID as decommissioned so its spans in older
-// sealed WAL segments no longer block segment reclamation. Calling
-// RegisterShard later clears the forgotten marker.
+// ForgetShard explicitly marks shardID as decommissioned and durably persists
+// that marker in the underlying WAL's checkpoint file so its spans in older
+// sealed WAL segments no longer block segment reclamation across restarts.
+// Calling RegisterShard later clears the forgotten marker.
 func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.resetGen[shardID]++
+	gen := c.resetGen[shardID]
 	delete(c.autoSyncShards, shardID)
 	delete(c.shards, shardID)
 	c.forgotten[shardID] = struct{}{}
+	w := c.wal
+	c.mu.Unlock()
+
+	if w != nil {
+		_ = w.forgetShardGuarded(shardID, func() bool {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			return c.resetGen[shardID] == gen
+		})
+	}
 }
 
 // ShardResetGen returns the current coordinator reset generation for shardID,
@@ -385,10 +415,11 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 		gen  uint64
 	}
 
-	// Snapshot per-shard WAL reset generations before reading coordinator
-	// checkpoints so any concurrent AppendShardReset invalidates this pass's
-	// checkpoint write even if it races after c.mu.RUnlock.
+	// Snapshot per-shard WAL reset generations and durable forgotten shards
+	// before reading coordinator checkpoints so any concurrent AppendShardReset
+	// invalidates this pass's checkpoint write even if it races after c.mu.RUnlock.
 	walResetGens := c.wal.ShardResetGens()
+	walForgottenList := c.wal.ForgottenShards()
 
 	c.mu.RLock()
 	snaps := make(map[uint32]shardSnap, len(c.shards))
@@ -406,9 +437,22 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 			ckptsToWrite[sid] = safe
 		}
 	}
-	forgottenGens := make(map[uint32]uint64, len(c.forgotten))
+	forgottenGens := make(map[uint32]uint64, len(c.forgotten)+len(walForgottenList))
 	for sid := range c.forgotten {
 		forgottenGens[sid] = c.resetGen[sid]
+	}
+	var walForgotten map[uint32]struct{}
+	if len(walForgottenList) > 0 {
+		walForgotten = make(map[uint32]struct{}, len(walForgottenList))
+		for _, sid := range walForgottenList {
+			if st, ok := c.shards[sid]; ok && st.registered {
+				continue
+			}
+			walForgotten[sid] = struct{}{}
+			if _, exists := forgottenGens[sid]; !exists {
+				forgottenGens[sid] = c.resetGen[sid]
+			}
+		}
 	}
 	c.mu.RUnlock()
 
@@ -449,6 +493,11 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 
 		st, ok := c.shards[shardID]
 		if !ok || !st.registered {
+			if _, walForg := walForgotten[shardID]; walForg {
+				if snapGen, wasForgotten := forgottenGens[shardID]; wasForgotten && c.resetGen[shardID] == snapGen {
+					return math.MaxUint64
+				}
+			}
 			// Unregistered (unmounted) shard: never truncate its WAL segments.
 			return 0
 		}

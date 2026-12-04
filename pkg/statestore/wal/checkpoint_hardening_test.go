@@ -1303,3 +1303,374 @@ func TestLoadCheckpoint_BackwardCompatLegacyV1Format(t *testing.T) {
 		t.Fatalf("CommittedLSN(2) after v2 upgrade = %d, want 0", got)
 	}
 }
+
+func hasWALCkptFile(t *testing.T, fs sys.FileStore) bool {
+	t.Helper()
+	names, err := fs.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, n := range names {
+		if n == "wal.ckpt" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCommitWatermarkPiggyback_ZeroCkptWritesAndPowerLossRecovery(t *testing.T) {
+	modes := []sim.PowerLossMode{
+		sim.PowerLossDropAll,
+		sim.PowerLossReorderSubset,
+		sim.PowerLossTornPage,
+	}
+	for _, lz4Enabled := range []bool{true, false} {
+		for mi, mode := range modes {
+			for _, sealed := range []bool{false, true} {
+				name := fmt.Sprintf("lz4=%v/mode=%d/sealed=%v", lz4Enabled, mi, sealed)
+				t.Run(name, func(t *testing.T) {
+					fs := sim.NewSimFS(sim.NewRand(uint64(8700 + mi*10)))
+					clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+					w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(lz4Enabled))
+					if err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+
+					for i := 1; i <= 5; i++ {
+						if _, err := w.Append(wal.Record{
+							Type:    wal.RecSaveStep,
+							ShardID: 1,
+							Term:    1,
+							Payload: []byte(fmt.Sprintf("s1-%d", i)),
+						}); err != nil {
+							t.Fatalf("append s1-%d: %v", i, err)
+						}
+					}
+					for i := 1; i <= 3; i++ {
+						if _, err := w.Append(wal.Record{
+							Type:    wal.RecSaveStep,
+							ShardID: 2,
+							Term:    1,
+							Payload: []byte(fmt.Sprintf("s2-%d", i)),
+						}); err != nil {
+							t.Fatalf("append s2-%d: %v", i, err)
+						}
+					}
+
+					// Mark shard 1 committed up to 4 and shard 2 committed up to 2.
+					w.RecordCommittedLSN(1, 4)
+					w.RecordCommittedLSN(2, 2)
+					if got := w.PersistedCommittedLSN(1); got != 0 {
+						t.Fatalf("PersistedCommittedLSN(1) before next batch = %d, want 0", got)
+					}
+
+					// Next write on shard 2 piggybacks BOTH shards' commit watermarks
+					// onto the regular WAL group-commit batch with zero wal.ckpt writes.
+					syncDirBefore := fs.Stats().SyncDirCount
+					if _, err := w.Append(wal.Record{
+						Type:    wal.RecSaveStep,
+						ShardID: 2,
+						Term:    1,
+						Payload: []byte("s2-4"),
+					}); err != nil {
+						t.Fatalf("append s2-4: %v", err)
+					}
+					if got := fs.Stats().SyncDirCount; got != syncDirBefore {
+						t.Fatalf("piggybacked commit triggered unexpected SyncDir: before=%d after=%d", syncDirBefore, got)
+					}
+					if hasWALCkptFile(t, fs) {
+						t.Fatalf("wal.ckpt should not have been created by piggybacked WAL batch")
+					}
+					if got := w.PersistedCommittedLSN(1); got != 4 {
+						t.Fatalf("PersistedCommittedLSN(1) after WAL batch = %d, want 4", got)
+					}
+					if got := w.PersistedCommittedLSN(2); got != 2 {
+						t.Fatalf("PersistedCommittedLSN(2) after WAL batch = %d, want 2", got)
+					}
+
+					// PersistCommittedAll and PersistCommittedLSN must now be zero-I/O no-ops.
+					statsBefore := fs.Stats()
+					if err := w.PersistCommittedAll(); err != nil {
+						t.Fatalf("PersistCommittedAll: %v", err)
+					}
+					if err := w.PersistCommittedLSN(1, 4); err != nil {
+						t.Fatalf("PersistCommittedLSN(1, 4): %v", err)
+					}
+					if err := w.PersistCommittedLSN(2, 2); err != nil {
+						t.Fatalf("PersistCommittedLSN(2, 2): %v", err)
+					}
+					if after := fs.Stats(); after.FdatasyncCount != statsBefore.FdatasyncCount || after.SyncDirCount != statsBefore.SyncDirCount {
+						t.Fatalf("PersistCommittedAll/LSN performed disk I/O after piggyback: before=%+v after=%+v", statsBefore, after)
+					}
+
+					if sealed {
+						if err := w.SealActiveSegment(); err != nil {
+							t.Fatalf("SealActiveSegment: %v", err)
+						}
+					}
+
+					// Power loss without ever writing wal.ckpt.
+					fs.Crash(mode)
+					_ = w.Close()
+
+					w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(lz4Enabled))
+					if err != nil {
+						t.Fatalf("reopen after power loss: %v", err)
+					}
+					defer func() { _ = w2.Close() }()
+
+					if got := w2.PersistedCommittedLSN(1); got != 4 {
+						t.Fatalf("recovered PersistedCommittedLSN(1) = %d, want 4", got)
+					}
+					if got := w2.CommittedLSN(1); got != 4 {
+						t.Fatalf("recovered CommittedLSN(1) = %d, want 4", got)
+					}
+					if got := w2.PersistedCommittedLSN(2); got != 2 {
+						t.Fatalf("recovered PersistedCommittedLSN(2) = %d, want 2", got)
+					}
+					if got := w2.CommittedLSN(2); got != 2 {
+						t.Fatalf("recovered CommittedLSN(2) = %d, want 2", got)
+					}
+
+					// Verify shard records, LSNs, and PrefixHashes were undisturbed.
+					var s1Count, s2Count int
+					if err := w2.ReplayShard(1, 1, func(r wal.Record) error {
+						s1Count++
+						if r.LSN != uint64(s1Count) {
+							return fmt.Errorf("shard 1 unexpected LSN %d at idx %d", r.LSN, s1Count)
+						}
+						return nil
+					}); err != nil {
+						t.Fatalf("ReplayShard(1): %v", err)
+					}
+					if s1Count != 5 {
+						t.Fatalf("shard 1 replayed %d records, want 5", s1Count)
+					}
+					if err := w2.ReplayShard(2, 1, func(r wal.Record) error {
+						s2Count++
+						if r.LSN != uint64(s2Count) {
+							return fmt.Errorf("shard 2 unexpected LSN %d at idx %d", r.LSN, s2Count)
+						}
+						return nil
+					}); err != nil {
+						t.Fatalf("ReplayShard(2): %v", err)
+					}
+					if s2Count != 4 {
+						t.Fatalf("shard 2 replayed %d records, want 4", s2Count)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCommitWatermarkPiggyback_ReclaimFlushesCkptBeforeDeletingSegment(t *testing.T) {
+	fs := newCkptFaultFS(8751)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Write records to shard 1 and piggyback commit watermark 8 into segment 1
+	// with zero wal.ckpt writes.
+	for i := 1; i <= 9; i++ {
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("s1-%d", i)),
+		}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+		if i == 8 {
+			w.RecordCommittedLSN(1, 8)
+		}
+	}
+	if hasWALCkptFile(t, fs.SimFS) {
+		t.Fatalf("expected no wal.ckpt before Reclaim")
+	}
+	if got := w.PersistedCommittedLSN(1); got != 8 {
+		t.Fatalf("PersistedCommittedLSN(1) = %d, want 8", got)
+	}
+
+	// Seal segment 1 and write a record into segment 2 (with no new commit watermark).
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+	if _, err := w.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    1,
+		Payload: []byte("s1-seg2"),
+	}); err != nil {
+		t.Fatalf("append seg2: %v", err)
+	}
+
+	// Reclaim segment 1. Because segment 1 holds commit watermark 8 and wal.ckpt
+	// has not persisted it yet, Reclaim MUST persist wal.ckpt BEFORE removing segment 1.
+	reclaimed, err := w.Reclaim(func(uint32) uint64 { return 10 }, 0)
+	if err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	if reclaimed != 1 {
+		t.Fatalf("reclaimed = %d, want 1", reclaimed)
+	}
+	if !hasWALCkptFile(t, fs.SimFS) {
+		t.Fatalf("expected Reclaim to persist wal.ckpt before deleting segment holding commit watermark")
+	}
+
+	fs.SimFS.Crash(sim.PowerLossDropAll)
+	_ = w.Close()
+
+	// Reopen after segment 1 is gone: PersistedCommittedLSN(1) must still be 8!
+	w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen after reclaim + crash: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	if got := w2.PersistedCommittedLSN(1); got != 8 {
+		t.Fatalf("PersistedCommittedLSN(1) after segment deletion = %d, want 8", got)
+	}
+	if got := w2.CommittedLSN(1); got != 8 {
+		t.Fatalf("CommittedLSN(1) after segment deletion = %d, want 8", got)
+	}
+}
+
+func TestCommitWatermarkPiggyback_ResetAndTruncateNotOverwrittenByInFlightBatch(t *testing.T) {
+	t.Run("in_flight_batch_vs_AppendShardReset", func(t *testing.T) {
+		fs := newCkptFaultFS(8761)
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		for i := 1; i <= 20; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("pre-%d", i)),
+			}); err != nil {
+				t.Fatalf("append pre %d: %v", i, err)
+			}
+		}
+		w.RecordCommittedLSN(1, 18)
+
+		// Pause the next WAL segment Fdatasync while it carries the dirty commit (18).
+		inSync := make(chan struct{})
+		releaseSync := make(chan struct{})
+		fs.mu.Lock()
+		fs.blockFdatasync = "wal-*"
+		fs.inFdatasync = inSync
+		fs.releaseFdatasync = releaseSync
+		fs.mu.Unlock()
+
+		appendDone := make(chan error, 1)
+		go func() {
+			_, aErr := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 2,
+				Term:    1,
+				Payload: []byte("trigger-piggyback"),
+			})
+			appendDone <- aErr
+		}()
+		<-inSync
+
+		// Concurrently start AppendShardReset(1, term=2, newLSN=5, hash=0xCAFE).
+		resetDone := make(chan error, 1)
+		go func() {
+			resetDone <- w.AppendShardReset(1, 2, 5, 0xCAFE)
+		}()
+
+		time.Sleep(10 * time.Millisecond)
+		close(releaseSync)
+
+		if err := <-appendDone; err != nil {
+			t.Fatalf("in-flight Append: %v", err)
+		}
+		if err := <-resetDone; err != nil {
+			t.Fatalf("AppendShardReset: %v", err)
+		}
+
+		// Post-reset committed LSN must be clamped to 5 (never overwritten by stale 18).
+		if got := w.CommittedLSN(1); got != 5 {
+			t.Fatalf("CommittedLSN(1) after reset = %d, want 5", got)
+		}
+		if got := w.PersistedCommittedLSN(1); got != 5 {
+			t.Fatalf("PersistedCommittedLSN(1) after reset = %d, want 5", got)
+		}
+
+		fs.SimFS.Crash(sim.PowerLossDropAll)
+		_ = w.Close()
+
+		w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if got := w2.PersistedCommittedLSN(1); got != 5 {
+			t.Fatalf("recovered PersistedCommittedLSN(1) = %d, want 5", got)
+		}
+		if got := w2.CommittedLSN(1); got != 5 {
+			t.Fatalf("recovered CommittedLSN(1) = %d, want 5", got)
+		}
+	})
+
+	t.Run("crash_after_reset_before_ckpt_clamps_piggybacked_commit", func(t *testing.T) {
+		fs := newCkptFaultFS(8762)
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		for i := 1; i <= 15; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("r-%d", i)),
+			}); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+			if i == 12 {
+				w.RecordCommittedLSN(1, 12)
+			}
+		}
+		if got := w.PersistedCommittedLSN(1); got != 12 {
+			t.Fatalf("PersistedCommittedLSN(1) = %d, want 12", got)
+		}
+		if hasWALCkptFile(t, fs.SimFS) {
+			t.Fatalf("wal.ckpt should not exist yet")
+		}
+
+		// Fail wal.ckpt.tmp so RecShardReset syncs to WAL but wal.ckpt rewrite fails.
+		fs.mu.Lock()
+		fs.failOpen = "wal.ckpt.tmp"
+		fs.mu.Unlock()
+		if err := w.AppendShardReset(1, 2, 4, 0xBEEF); !errors.Is(err, wal.ErrWALHalted) {
+			t.Fatalf("AppendShardReset err = %v, want ErrWALHalted", err)
+		}
+		_ = w.Close()
+
+		fs.mu.Lock()
+		fs.failOpen = ""
+		fs.mu.Unlock()
+
+		// Reopen must clamp the earlier piggybacked commit (12) down to reset baseLSN (4).
+		w2, err := wal.Open(fs.SimFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if got := w2.PersistedCommittedLSN(1); got != 4 {
+			t.Fatalf("recovered PersistedCommittedLSN(1) = %d, want 4", got)
+		}
+		if got := w2.CommittedLSN(1); got != 4 {
+			t.Fatalf("recovered CommittedLSN(1) = %d, want 4", got)
+		}
+	})
+}

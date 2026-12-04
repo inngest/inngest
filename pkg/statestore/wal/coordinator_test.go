@@ -1365,3 +1365,146 @@ func TestWALAppendShardTruncatePreservesPrefixAndDiscardsTailAcrossCrash(t *test
 		t.Fatalf("expected Reclaim to reclaim sealed segments whose only higher LSNs were truncated")
 	}
 }
+
+func TestNodeWALCoordinator_ForgetShardPersistsAcrossRestartAndRemount(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(8801))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	openPair := func() (*wal.WAL, *wal.NodeWALCoordinator) {
+		t.Helper()
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		return w, wal.NewNodeWALCoordinator(w, clk)
+	}
+
+	// Phase 1: Shard 1 and Shard 2 write records into segment 1; seal segment 1.
+	w1, coord1 := openPair()
+	coord1.RegisterShard(1)
+	coord1.RegisterShard(2)
+	for i := 1; i <= 5; i++ {
+		if _, err := w1.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("s1-seg1-%d", i)),
+		}); err != nil {
+			t.Fatalf("append s1 %d: %v", i, err)
+		}
+		if _, err := w1.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 2,
+			Term:    1,
+			Payload: []byte(fmt.Sprintf("s2-seg1-%d", i)),
+		}); err != nil {
+			t.Fatalf("append s2 %d: %v", i, err)
+		}
+	}
+	if err := w1.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment 1: %v", err)
+	}
+
+	// Shard 2 moves away from this node and is forgotten.
+	coord1.ForgetShard(2)
+	if !w1.IsShardForgotten(2) {
+		t.Fatalf("expected shard 2 to be marked forgotten on WAL")
+	}
+
+	// Close both WAL and coordinator (simulating node restart).
+	if err := coord1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+	// ForgetShard on a closed/nil WAL coordinator must not panic.
+	coord1.ForgetShard(2)
+	nilCoord := wal.NewNodeWALCoordinator(nil, clk)
+	nilCoord.ForgetShard(99)
+
+	// Phase 2: Reopen WAL + fresh NodeWALCoordinator. Only active Shard 1 is
+	// mounted; Shard 2 is never registered again.
+	w2, coord2 := openPair()
+	if !w2.IsShardForgotten(2) {
+		t.Fatalf("expected shard 2 forgotten marker to survive restart")
+	}
+	coord2.RegisterShard(1)
+	if _, err := w2.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    1,
+		Payload: []byte("s1-seg2-6"),
+	}); err != nil {
+		t.Fatalf("append s1 seg2: %v", err)
+	}
+	coord2.UpdateCheckpoint(1, 7)
+
+	// Reclaim MUST reclaim segment 1 instead of pinning it forever for forgotten shard 2!
+	reclaimed, err := coord2.Reclaim(0)
+	if err != nil {
+		t.Fatalf("Reclaim after restart: %v", err)
+	}
+	if reclaimed != 1 {
+		t.Fatalf("reclaimed = %d, want 1 (segment 1 must not be pinned by forgotten shard 2)", reclaimed)
+	}
+
+	// Phase 3: Shard 2 moves BACK to this node (re-mounted via RegisterShard).
+	coord2.RegisterShard(2)
+	if w2.IsShardForgotten(2) {
+		t.Fatalf("RegisterShard(2) must clear forgotten marker on WAL")
+	}
+	for i := 1; i <= 3; i++ {
+		if _, err := w2.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 2,
+			Term:    2,
+			Payload: []byte(fmt.Sprintf("s2-remount-%d", i)),
+		}); err != nil {
+			t.Fatalf("append remounted s2 %d: %v", i, err)
+		}
+	}
+	if err := w2.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment 2: %v", err)
+	}
+	if _, err := w2.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    1,
+		Payload: []byte("s1-seg3-7"),
+	}); err != nil {
+		t.Fatalf("append s1 seg3: %v", err)
+	}
+	if err := coord2.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+
+	// Phase 4: Reopen again. Un-forgetting shard 2 must have persisted across
+	// restart, so if shard 2 is not registered yet, segment 2 stays pinned!
+	w3, coord3 := openPair()
+	defer func() { _ = coord3.Close() }()
+	if w3.IsShardForgotten(2) {
+		t.Fatalf("remounted shard 2 must not be forgotten after restart")
+	}
+	coord3.RegisterShard(1)
+	coord3.UpdateCheckpoint(1, 100)
+	if n, err := coord3.Reclaim(0); err != nil || n != 0 {
+		t.Fatalf("unmounted remounted shard 2 must pin segment 2: n=%d err=%v", n, err)
+	}
+
+	// Replay shard 2's remounted records and verify all 3 are intact.
+	var replayed []string
+	if err := w3.ReplayShard(2, 1, func(r wal.Record) error {
+		replayed = append(replayed, string(r.Payload))
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShard(2): %v", err)
+	}
+	if len(replayed) != 3 {
+		t.Fatalf("remounted shard 2 replayed %d records (%v), want 3", len(replayed), replayed)
+	}
+
+	// Register shard 2 and advance its checkpoint -> segment 2 is now reclaimed.
+	coord3.RegisterShard(2)
+	coord3.UpdateCheckpoint(2, 100)
+	if n, err := coord3.Reclaim(0); err != nil || n != 1 {
+		t.Fatalf("Reclaim after checkpointing remounted shard 2: n=%d err=%v, want 1 nil", n, err)
+	}
+}

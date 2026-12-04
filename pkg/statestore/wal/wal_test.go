@@ -6027,3 +6027,490 @@ func TestWALSealedLastBatchCorruptionHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestWALForgetShardPersistenceAndRemount(t *testing.T) {
+	t.Run("direct_reclaim_after_restart_and_remount_paths", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8901))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		for _, sid := range []uint32{1, 2, 3} {
+			for i := 1; i <= 4; i++ {
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecSaveStep,
+					ShardID: sid,
+					Term:    1,
+					Payload: []byte(fmt.Sprintf("s%d-%d", sid, i)),
+				}); err != nil {
+					t.Fatalf("append s%d-%d: %v", sid, i, err)
+				}
+			}
+		}
+		if err := w.SetCheckpoint(2, 3); err != nil {
+			t.Fatalf("SetCheckpoint(2): %v", err)
+		}
+		if err := w.PersistCommittedLSN(2, 3); err != nil {
+			t.Fatalf("PersistCommittedLSN(2): %v", err)
+		}
+		if err := w.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("s1-seg2"),
+		}); err != nil {
+			t.Fatalf("append s1 seg2: %v", err)
+		}
+
+		// Forget shards 2 and 3; verify checkpoint/committed for shard 2 are cleared.
+		if err := w.ForgetShard(2); err != nil {
+			t.Fatalf("ForgetShard(2): %v", err)
+		}
+		if err := w.ForgetShard(3); err != nil {
+			t.Fatalf("ForgetShard(3): %v", err)
+		}
+		if got := w.Checkpoint(2); got != 0 {
+			t.Fatalf("Checkpoint(2) after ForgetShard = %d, want 0", got)
+		}
+		if got := w.CommittedLSN(2); got != 0 || w.PersistedCommittedLSN(2) != 0 {
+			t.Fatalf("committed(2) after ForgetShard = (%d, %d), want (0, 0)", got, w.PersistedCommittedLSN(2))
+		}
+
+		// Repeating ForgetShard on an already-forgotten shard must be a zero-I/O no-op.
+		syncBefore := fs.Stats().SyncDirCount
+		if err := w.ForgetShard(2); err != nil {
+			t.Fatalf("repeat ForgetShard(2): %v", err)
+		}
+		if fs.Stats().SyncDirCount != syncBefore {
+			t.Fatalf("repeat ForgetShard performed unexpected SyncDir")
+		}
+
+		// Power loss & reopen.
+		fs.Crash(sim.PowerLossDropAll)
+		_ = w.Close()
+
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen after ForgetShard: %v", err)
+		}
+		gotForg := w2.ForgottenShards()
+		if len(gotForg) != 2 || gotForg[0] != 2 || gotForg[1] != 3 {
+			t.Fatalf("ForgottenShards() = %v, want [2 3]", gotForg)
+		}
+
+		// Direct WAL.Reclaim ignores durably forgotten shards 2 & 3 even when callback returns 0 for them.
+		n, err := w2.Reclaim(func(sid uint32) uint64 {
+			if sid == 1 {
+				return 5
+			}
+			return 0
+		}, 0)
+		if err != nil || n != 1 {
+			t.Fatalf("Reclaim after restart: n=%d err=%v, want 1 nil", n, err)
+		}
+
+		// Re-mount shard 2 via bare Append and immediately crash without writing wal.ckpt:
+		// Open must detect durable LSN > forgottenAtLSN and auto-un-forget shard 2!
+		if _, err := w2.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 2,
+			Term:    2,
+			Payload: []byte("s2-after-remount"),
+		}); err != nil {
+			t.Fatalf("append remounted shard 2: %v", err)
+		}
+		if w2.IsShardForgotten(2) {
+			t.Fatalf("Append must clear forgotten marker in memory for shard 2")
+		}
+		// Re-mount shard 3 via AppendShardReset (durably clears forgotten marker in wal.ckpt).
+		if err := w2.AppendShardReset(3, 2, 0, 0); err != nil {
+			t.Fatalf("AppendShardReset(3): %v", err)
+		}
+		if w2.IsShardForgotten(3) {
+			t.Fatalf("AppendShardReset must clear forgotten marker for shard 3")
+		}
+
+		fs.Crash(sim.PowerLossDropAll)
+		_ = w2.Close()
+
+		w3, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen after remount: %v", err)
+		}
+		defer func() { _ = w3.Close() }()
+		if w3.IsShardForgotten(2) {
+			t.Fatalf("shard 2 must be auto-un-forgotten after crash recovery of post-forget Append")
+		}
+		if w3.IsShardForgotten(3) {
+			t.Fatalf("shard 3 must remain un-forgotten after AppendShardReset")
+		}
+		if len(w3.ForgottenShards()) != 0 {
+			t.Fatalf("ForgottenShards() = %v, want empty", w3.ForgottenShards())
+		}
+
+		// UnforgetShard on a non-forgotten shard is a zero-I/O no-op.
+		syncBefore = fs.Stats().SyncDirCount
+		if err := w3.UnforgetShard(2); err != nil {
+			t.Fatalf("UnforgetShard no-op: %v", err)
+		}
+		if fs.Stats().SyncDirCount != syncBefore {
+			t.Fatalf("UnforgetShard no-op performed unexpected SyncDir")
+		}
+	})
+
+	t.Run("unforget_via_set_checkpoint_and_unforget_method", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8902))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		for _, sid := range []uint32{1, 2} {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: sid,
+				Term:    1,
+				Payload: []byte("init"),
+			}); err != nil {
+				t.Fatalf("append s%d: %v", sid, err)
+			}
+		}
+		if err := w.ForgetShard(1); err != nil {
+			t.Fatalf("ForgetShard(1): %v", err)
+		}
+		if err := w.ForgetShard(2); err != nil {
+			t.Fatalf("ForgetShard(2): %v", err)
+		}
+		if err := w.SetCheckpoint(1, 2); err != nil {
+			t.Fatalf("SetCheckpoint(1, 2): %v", err)
+		}
+		if err := w.UnforgetShard(2); err != nil {
+			t.Fatalf("UnforgetShard(2): %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := w.ForgetShard(1); !errors.Is(err, wal.ErrWALClosed) {
+			t.Fatalf("ForgetShard on closed WAL = %v, want ErrWALClosed", err)
+		}
+		if err := w.UnforgetShard(1); !errors.Is(err, wal.ErrWALClosed) {
+			t.Fatalf("UnforgetShard on closed WAL = %v, want ErrWALClosed", err)
+		}
+
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if w2.IsShardForgotten(1) || w2.IsShardForgotten(2) {
+			t.Fatalf("expected both shards un-forgotten after reopen, got %v", w2.ForgottenShards())
+		}
+		if got := w2.Checkpoint(1); got != 2 {
+			t.Fatalf("Checkpoint(1) = %d, want 2", got)
+		}
+	})
+}
+
+func TestWALAppendBatchStaged(t *testing.T) {
+	t.Run("empty_single_multi_and_force_sync", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8911))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithWALDelay(100*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		// Empty batch: zero I/O, WaitDurable is a no-op.
+		statsBefore := fs.Stats()
+		saEmpty, err := w.AppendBatchStaged(nil, true)
+		if err != nil {
+			t.Fatalf("AppendBatchStaged(nil): %v", err)
+		}
+		if saEmpty.LSN != 0 {
+			t.Fatalf("empty sa.LSN = %d, want 0", saEmpty.LSN)
+		}
+		if err := w.WaitDurable(saEmpty); err != nil {
+			t.Fatalf("WaitDurable(empty): %v", err)
+		}
+		if after := fs.Stats(); after.FdatasyncCount != statsBefore.FdatasyncCount {
+			t.Fatalf("empty AppendBatchStaged performed disk I/O")
+		}
+
+		// Single-record batch with forceSync=false under T_wal > 0 stays buffered.
+		sa1, err := w.AppendBatchStaged([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("one")},
+		}, false)
+		if err != nil {
+			t.Fatalf("AppendBatchStaged(single, false): %v", err)
+		}
+		if sa1.LSN != 1 {
+			t.Fatalf("sa1.LSN = %d, want 1", sa1.LSN)
+		}
+		if err := w.WaitDurable(sa1); err != nil {
+			t.Fatalf("WaitDurable(sa1): %v", err)
+		}
+		if w.DurableLSN() != 0 {
+			t.Fatalf("expected forceSync=false under T_wal>0 to remain buffered, DurableLSN=%d", w.DurableLSN())
+		}
+
+		// Multi-record batch with forceSync=false stays buffered too.
+		sa2, err := w.AppendBatchStaged([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("two")},
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("three")},
+			{Type: wal.RecKVOp, ShardID: 2, Term: 1, Payload: []byte("s2-one")},
+		}, false)
+		if err != nil {
+			t.Fatalf("AppendBatchStaged(multi, false): %v", err)
+		}
+		if sa2.LSN != 1 { // last record is shard 2 LSN 1
+			t.Fatalf("sa2.LSN = %d, want 1", sa2.LSN)
+		}
+		if err := w.WaitDurable(sa2); err != nil {
+			t.Fatalf("WaitDurable(sa2): %v", err)
+		}
+		if w.DurableLSN() != 0 {
+			t.Fatalf("expected buffered DurableLSN=0, got %d", w.DurableLSN())
+		}
+		if w.ShardStagedLSN(1) != 3 || w.ShardStagedLSN(2) != 1 {
+			t.Fatalf("staged LSNs = (%d, %d), want (3, 1)", w.ShardStagedLSN(1), w.ShardStagedLSN(2))
+		}
+
+		// Multi-record batch with forceSync=true flushes everything immediately on WaitDurable.
+		sa3, err := w.AppendBatchStaged([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("four")},
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("five")},
+		}, true)
+		if err != nil {
+			t.Fatalf("AppendBatchStaged(multi, true): %v", err)
+		}
+		if sa3.LSN != 5 || sa3.Term != 1 || sa3.PrefixHash == 0 {
+			t.Fatalf("unexpected sa3 = %+v", sa3)
+		}
+		if err := w.WaitDurable(sa3); err != nil {
+			t.Fatalf("WaitDurable(sa3): %v", err)
+		}
+		if w.ShardDurableLSN(1) != 5 || w.ShardDurableLSN(2) != 1 {
+			t.Fatalf("durable LSNs = (%d, %d), want (5, 1)", w.ShardDurableLSN(1), w.ShardDurableLSN(2))
+		}
+		if st, ok := w.ShardState(1); !ok || st.PrefixHash != sa3.PrefixHash {
+			t.Fatalf("ShardState(1) = %+v ok=%v, want PrefixHash 0x%x", st, ok, sa3.PrefixHash)
+		}
+
+		fs.Crash(sim.PowerLossDropAll)
+		_ = w.Close()
+
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if w2.ShardDurableLSN(1) != 5 || w2.ShardDurableLSN(2) != 1 {
+			t.Fatalf("reopened durable LSNs = (%d, %d), want (5, 1)", w2.ShardDurableLSN(1), w2.ShardDurableLSN(2))
+		}
+		var s1Payloads []string
+		if err := w2.ReplayShard(1, 1, func(r wal.Record) error {
+			s1Payloads = append(s1Payloads, string(r.Payload))
+			return nil
+		}); err != nil {
+			t.Fatalf("ReplayShard(1): %v", err)
+		}
+		want := []string{"one", "two", "three", "four", "five"}
+		if len(s1Payloads) != len(want) {
+			t.Fatalf("replayed %v, want %v", s1Payloads, want)
+		}
+		for i := range want {
+			if s1Payloads[i] != want[i] {
+				t.Fatalf("replayed[%d] = %q, want %q", i, s1Payloads[i], want[i])
+			}
+		}
+	})
+
+	t.Run("error_atomicity_no_partial_staging", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8912))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(time.Second))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		// Seed shard 1 at LSN 2, Term 3.
+		saSeed, err := w.AppendBatchStaged([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 1, Payload: []byte("a")},
+			{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 2, Payload: []byte("b")},
+		}, true)
+		if err != nil {
+			t.Fatalf("seed AppendBatchStaged: %v", err)
+		}
+		if err := w.WaitDurable(saSeed); err != nil {
+			t.Fatalf("seed WaitDurable: %v", err)
+		}
+		seedState, _ := w.ShardState(1)
+
+		badBatches := []struct {
+			name    string
+			recs    []wal.Record
+			wantErr error
+		}{
+			{
+				name: "invalid_record_type_in_middle",
+				recs: []wal.Record{
+					{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 3, Payload: []byte("ok")},
+					{Type: 0, ShardID: 1, Term: 3, LSN: 4, Payload: []byte("bad")},
+				},
+				wantErr: wal.ErrInvalidRecord,
+			},
+			{
+				name: "non_monotonic_lsn_on_second_record",
+				recs: []wal.Record{
+					{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 3, Payload: []byte("ok")},
+					{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 3, Payload: []byte("dup")},
+				},
+				wantErr: wal.ErrNonMonotonicLSN,
+			},
+			{
+				name: "stale_term_on_second_record",
+				recs: []wal.Record{
+					{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 3, Payload: []byte("ok")},
+					{Type: wal.RecKVOp, ShardID: 1, Term: 2, LSN: 4, Payload: []byte("stale")},
+				},
+				wantErr: wal.ErrStaleTerm,
+			},
+			{
+				name: "prefix_hash_mismatch_on_second_record",
+				recs: []wal.Record{
+					{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 3, Payload: []byte("ok")},
+					{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 4, PrefixHash: 0xDEAD, Payload: []byte("bad-hash")},
+				},
+				wantErr: wal.ErrPrefixHashMismatch,
+			},
+		}
+
+		for _, tc := range badBatches {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := w.AppendBatchStaged(tc.recs, true); !errors.Is(err, tc.wantErr) {
+					t.Fatalf("AppendBatchStaged err = %v, want %v", err, tc.wantErr)
+				}
+				if w.ShardStagedLSN(1) != 2 || w.ShardDurableLSN(1) != 2 {
+					t.Fatalf("partial staging leaked: staged=%d durable=%d, want 2", w.ShardStagedLSN(1), w.ShardDurableLSN(1))
+				}
+				if st := w.Stats(); st.PendingRecords != 0 {
+					t.Fatalf("PendingRecords = %d, want 0", st.PendingRecords)
+				}
+				if st, _ := w.ShardState(1); st != seedState {
+					t.Fatalf("ShardState mutated: got %+v, want %+v", st, seedState)
+				}
+			})
+		}
+
+		// Subsequent valid batch must succeed cleanly from LSN 3.
+		saOK, err := w.AppendBatchStaged([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 3, Payload: []byte("c")},
+			{Type: wal.RecKVOp, ShardID: 1, Term: 3, LSN: 4, Payload: []byte("d")},
+		}, true)
+		if err != nil {
+			t.Fatalf("valid AppendBatchStaged after errors: %v", err)
+		}
+		if err := w.WaitDurable(saOK); err != nil {
+			t.Fatalf("WaitDurable: %v", err)
+		}
+		if w.ShardDurableLSN(1) != 4 {
+			t.Fatalf("ShardDurableLSN(1) = %d, want 4", w.ShardDurableLSN(1))
+		}
+	})
+
+	t.Run("concurrent_group_commit_race", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8913))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		const (
+			numShards = 6
+			batches   = 15
+			batchLen  = 4
+		)
+		errCh := make(chan error, numShards)
+		var wg sync.WaitGroup
+		for s := 1; s <= numShards; s++ {
+			wg.Add(1)
+			go func(shardID uint32) {
+				defer wg.Done()
+				for b := 0; b < batches; b++ {
+					recs := make([]wal.Record, batchLen)
+					for k := 0; k < batchLen; k++ {
+						recs[k] = wal.Record{
+							Type:    wal.RecKVOp,
+							ShardID: shardID,
+							Term:    1,
+							Payload: []byte(fmt.Sprintf("s%d-b%d-k%d", shardID, b, k)),
+						}
+					}
+					sa, err := w.AppendBatchStaged(recs, b%2 == 0)
+					if err != nil {
+						errCh <- fmt.Errorf("shard %d batch %d stage: %w", shardID, b, err)
+						return
+					}
+					if err := w.WaitDurable(sa); err != nil {
+						errCh <- fmt.Errorf("shard %d batch %d wait: %w", shardID, b, err)
+						return
+					}
+				}
+			}(uint32(s))
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Closed WAL rejects AppendBatchStaged.
+		if _, err := w.AppendBatchStaged([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("closed")},
+			{Type: wal.RecKVOp, ShardID: 1, Term: 1, Payload: []byte("closed2")},
+		}, true); !errors.Is(err, wal.ErrWALClosed) {
+			t.Fatalf("AppendBatchStaged on closed WAL = %v, want ErrWALClosed", err)
+		}
+
+		w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+
+		const wantPerShard = batches * batchLen
+		for s := uint32(1); s <= numShards; s++ {
+			if got := w2.ShardDurableLSN(s); got != wantPerShard {
+				t.Fatalf("shard %d DurableLSN = %d, want %d", s, got, wantPerShard)
+			}
+			var count int
+			if err := w2.ReplayShard(s, 1, func(r wal.Record) error {
+				count++
+				if r.LSN != uint64(count) {
+					return fmt.Errorf("shard %d LSN=%d, want %d", s, r.LSN, count)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("ReplayShard(%d): %v", s, err)
+			}
+			if count != wantPerShard {
+				t.Fatalf("shard %d replayed %d records, want %d", s, count, wantPerShard)
+			}
+		}
+	})
+}
