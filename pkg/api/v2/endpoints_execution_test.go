@@ -84,17 +84,16 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 	ev3 := loops.InboxEvent{ID: ulid.Make(), Event: json.RawMessage(`{"name":"app/order","data":{"n":3}}`)}
 	require.NoError(t, inboxStore.Push(ctx, in, ev1))
 	require.NoError(t, inboxStore.Push(ctx, in, ev2))
+	stat12, err := inboxStore.Stat(ctx, in)
+	require.NoError(t, err)
 	require.NoError(t, inboxStore.Push(ctx, in, ev3))
 
 	// the run saved ev1 and ev2.  ev3 arrived after its first request.
 	_, err = inboxStore.SaveSnapshot(ctx, tenant, runID, loops.InboxSnapshot{
 		LoopID: loopID,
-		Inboxes: map[string][]ulid.ULID{
-			"orders": {
-				ev1.ID,
-				ev2.ID,
-			},
-			"empty": {},
+		Inboxes: map[string]loops.InboxWatermark{
+			"orders": {Count: stat12.Count, MaxSeq: stat12.LastSeq},
+			"empty":  {},
 		},
 	})
 	require.NoError(t, err)

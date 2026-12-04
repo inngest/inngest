@@ -21,8 +21,8 @@ type fakeStore struct {
 	setOpts  Options
 	delOpts  Options
 
-	extendErr error
-	extendTTL time.Duration
+	extendErr       error
+	extendExpiresAt time.Time
 }
 
 func (f *fakeStore) Get(ctx context.Context, k Key) (Entry, error) {
@@ -48,8 +48,8 @@ func (f *fakeStore) Delete(ctx context.Context, k Key, opts ...Option) error {
 	return f.delErr
 }
 
-func (f *fakeStore) Extend(ctx context.Context, k Key, d time.Duration) error {
-	f.extendTTL = d
+func (f *fakeStore) Extend(ctx context.Context, k Key, expiresAt time.Time) error {
+	f.extendExpiresAt = expiresAt
 	return f.extendErr
 }
 
@@ -204,6 +204,7 @@ func TestInstrumentDelete(t *testing.T) {
 func TestInstrumentExtend(t *testing.T) {
 	ctx := context.Background()
 	key := testKey()
+	exp := time.Now().Add(time.Minute).UTC()
 
 	cases := []struct {
 		name   string
@@ -220,13 +221,13 @@ func TestInstrumentExtend(t *testing.T) {
 			rec := &recorder{}
 			s := Instrument(inner, rec)
 
-			err := s.Extend(ctx, key, time.Minute)
+			err := s.Extend(ctx, key, exp)
 			if c.err == nil {
 				require.NoError(t, err)
 			} else {
 				require.ErrorIs(t, err, c.err)
 			}
-			require.Equal(t, time.Minute, inner.extendTTL)
+			require.True(t, exp.Equal(inner.extendExpiresAt))
 
 			op := rec.last(t)
 			require.Equal(t, Operation{

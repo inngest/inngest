@@ -16,10 +16,12 @@ const (
 	OpDelete Op = "delete"
 	OpExtend Op = "extend"
 
-	OpPush   Op = "push"
-	OpPeek   Op = "peek"
-	OpRemove Op = "remove"
-	OpClear  Op = "clear"
+	OpPush     Op = "push"
+	OpPeek     Op = "peek"
+	OpPeekUpTo Op = "peek_up_to"
+	OpStat     Op = "stat"
+	OpRemove   Op = "remove"
+	OpClear    Op = "clear"
 )
 
 // Result names how one kv call ended.
@@ -43,9 +45,9 @@ type Operation struct {
 	Namespace string
 	Op        Op
 	Result    Result
-	// Bytes is the value length read by a successful Get or Peek, or written
-	// by a successful Set or by a Push that added its item.  it is zero for
-	// every other call.
+	// Bytes is the value length read by a successful Get, Peek, or PeekUpTo,
+	// or written by a successful Set or by a Push that added its item.  it
+	// is zero for every other call.
 	Bytes int64
 }
 

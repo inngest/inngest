@@ -152,35 +152,29 @@ func TestStoreCardCommitPreserveAndClear(t *testing.T) {
 
 	// Commit sets card.
 	snap, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		LoopID:  snap.LoopID,
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"step":1}`),
-		Card:    json.RawMessage(`{"status":"working"}`),
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"step":1}`),
+		Card:  json.RawMessage(`{"status":"working"}`),
 	})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"status":"working"}`, string(snap.Card))
 
 	// Commit with nil Card preserves existing card.
 	snap, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		LoopID:  snap.LoopID,
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"step":2}`),
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"step":2}`),
 	})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"status":"working"}`, string(snap.Card))
 
 	// Commit with "null" clears card.
 	snap, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		LoopID:  snap.LoopID,
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"step":3}`),
-		Card:    json.RawMessage(`null`),
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"step":3}`),
+		Card:  json.RawMessage(`null`),
 	})
 	require.NoError(t, err)
 	require.Nil(t, snap.Card)

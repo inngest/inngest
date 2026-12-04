@@ -312,10 +312,8 @@ func TestLoopExpireEnqueued(t *testing.T) {
 		require.NoError(t, err)
 		expiresAt := time.Now().Add(-2 * loopExpireMargin)
 		_, err = h.store.Commit(h.ctx, loops.Commit{
-			ID:        id,
+			Base:      snap,
 			RunID:     ulid.Make(),
-			LoopID:    snap.LoopID,
-			Counter:   snap.Counter,
 			ExpiresAt: expiresAt,
 		})
 		require.NoError(t, err)
@@ -545,10 +543,8 @@ func TestHandleLoopExpire(t *testing.T) {
 		require.NoError(t, err)
 		loopID := opened.LoopID
 		snap, err := h.store.Commit(h.ctx, loops.Commit{
-			ID:        h.loopID("user-1"),
+			Base:      opened,
 			RunID:     ulid.Make(),
-			LoopID:    loopID,
-			Counter:   0,
 			State:     json.RawMessage(`{}`),
 			ExpiresAt: time.Now().Add(3 * time.Hour),
 		})

@@ -68,39 +68,20 @@ func (p *stateLoopInboxProvider) GetLoopInbox(ctx context.Context, runID ulid.UL
 		return nil, fmt.Errorf("error loading loop inbox snapshot: %w", err)
 	}
 
-	ids := snap.Inboxes[inbox]
-	if len(ids) == 0 {
+	mark, ok := snap.Inboxes[inbox]
+	if !ok || mark.Count == 0 || mark.MaxSeq == 0 {
 		return []loops.InboxEvent{}, nil
 	}
 
-	// the saved events are the first ones in the inbox, unless a commit
-	// removed some of them.  only the saved ids are returned, so a run never
-	// gets an event that arrived after its first request.
-	peekLimit := len(ids)
-	if reqLimit > 0 && reqLimit < peekLimit {
-		peekLimit = reqLimit
-	}
-	events, err := p.loopInbox.Peek(ctx, loops.Inbox{
+	// Only events with arrival sequence <= mark.MaxSeq are returned, so a run
+	// never gets an event that arrived after its first request.
+	events, err := p.loopInbox.PeekUpTo(ctx, loops.Inbox{
 		Tenant: tenant,
 		LoopID: snap.LoopID,
 		Name:   inbox,
-	}, peekLimit)
+	}, mark.MaxSeq, reqLimit)
 	if err != nil {
 		return nil, fmt.Errorf("error reading loop inbox: %w", err)
 	}
-	saved := make(map[ulid.ULID]struct{}, len(ids))
-	for _, evID := range ids {
-		saved[evID] = struct{}{}
-	}
-	out := make([]loops.InboxEvent, 0, len(events))
-	for _, ev := range events {
-		if _, ok := saved[ev.ID]; !ok {
-			continue
-		}
-		if reqLimit > 0 && len(out) == reqLimit {
-			break
-		}
-		out = append(out, ev)
-	}
-	return out, nil
+	return events, nil
 }

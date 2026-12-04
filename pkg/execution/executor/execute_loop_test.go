@@ -75,11 +75,12 @@ func (h *loopHarness) execute(t *testing.T, id sv2.ID) (*state.DriverResponse, e
 func (h *loopHarness) openAndCommit(t *testing.T) {
 	t.Helper()
 	_, firstID := h.open(t)
-	_, err := h.store.Commit(h.ctx, loops.Commit{
-		ID:      h.loopID("user-1"),
-		RunID:   firstID.RunID,
-		Counter: 0,
-		State:   json.RawMessage(`{"n":1}`),
+	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	require.NoError(t, err)
+	_, err = h.store.Commit(h.ctx, loops.Commit{
+		Base:  snap,
+		RunID: firstID.RunID,
+		State: json.RawMessage(`{"n":1}`),
 	})
 	require.NoError(t, err)
 }
