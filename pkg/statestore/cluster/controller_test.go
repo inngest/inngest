@@ -1768,3 +1768,382 @@ func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
 	}
 	require.Equal(t, 3, healthyRun, "5-node run pool should allow degrading 2 slow nodes and block the 3rd (leaving 3/5)")
 }
+
+func TestPeriodicPrimaryRebalanceConvergesToBalanced(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9101", AZ: "az-a", BootID: "b1", Voter: true, ShardKinds: kvOnly},
+		{ID: "n2", Addr: "127.0.0.1:9102", AZ: "az-b", BootID: "b2", Voter: true, ShardKinds: kvOnly},
+		{ID: "n3", Addr: "127.0.0.1:9103", AZ: "az-c", BootID: "b3", Voter: true, ShardKinds: kvOnly},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		RF:          3,
+		NumKVShards: 18,
+		Nodes:       nodes,
+	})
+	require.NoError(t, err)
+
+	// Confirm initial term barriers, then consolidate all 18 KV primaries onto
+	// n2 (matching post-failover state).
+	initTbl := coord.Table()
+	for _, sid := range initTbl.KVShardIDs {
+		sh, ok := initTbl.Shard(sid)
+		require.True(t, ok)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != "n2" {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          "n2",
+				CandidateBootID: bootByID["n2"],
+			})
+			require.NoError(t, err)
+			cur, _ := coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  cur.Epoch,
+				ExpectedTerm:   cur.Term,
+				NodeID:         cur.Primary,
+				ProposerNodeID: cur.Primary,
+				ProposerBootID: cur.PrimaryBootID,
+				Term:           cur.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	var transfers int
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   30 * time.Second,
+		PrimaryRebalanceInterval: 15 * time.Second,
+		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sh, ok := coord.Table().Shard(shardID)
+			if !ok {
+				return cluster.ErrNotPrimary
+			}
+			next, pErr := coord.Propose(callCtx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr != nil {
+				return pErr
+			}
+			cur, _ := next.Shard(shardID)
+			_, pErr = coord.Propose(callCtx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        shardID,
+				ExpectedEpoch:  cur.Epoch,
+				ExpectedTerm:   cur.Term,
+				NodeID:         cur.Primary,
+				ProposerNodeID: cur.Primary,
+				ProposerBootID: cur.PrimaryBootID,
+				Term:           cur.Term,
+			})
+			if pErr == nil {
+				transfers++
+			}
+			return pErr
+		},
+	})
+
+	reportAllHealthy := func() {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]cluster.ShardReport, len(tbl.KVShardIDs))
+			for _, sid := range tbl.KVShardIDs {
+				sh, _ := tbl.Shard(sid)
+				role := "follower"
+				if sh.Primary == n.ID {
+					role = "primary"
+				}
+				sr[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					Role:            role,
+					Open:            sh.Primary == n.ID,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: 500,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// 1. Inside the 30s settle window: zero transfers.
+	for range 29 {
+		clk.Advance(time.Second)
+		reportAllHealthy()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	require.Equal(t, 0, transfers, "must not rebalance before PrimaryRebalanceSettle elapses")
+
+	// 2. At 30s settled: first rebalance executes, then extra steps within the
+	//    15s interval must not trigger a second transfer.
+	clk.Advance(2 * time.Second)
+	reportAllHealthy()
+	require.NoError(t, ctrl.Step(ctx))
+	require.Equal(t, 1, transfers)
+
+	for range 5 {
+		clk.Advance(time.Second)
+		reportAllHealthy()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	require.Equal(t, 1, transfers, "must pace at most 1 transfer per PrimaryRebalanceInterval")
+
+	// 3. Advance 11 more intervals to reach exact 6/6/6 balance (12 transfers total).
+	for range 11 {
+		clk.Advance(15 * time.Second)
+		reportAllHealthy()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	require.Equal(t, 12, transfers)
+
+	counts := map[string]int{}
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		counts[sh.Primary]++
+	}
+	require.Equal(t, map[string]int{"n1": 6, "n2": 6, "n3": 6}, counts)
+
+	// 4. Once balanced, 30 further intervals produce zero oscillation transfers.
+	for range 30 {
+		clk.Advance(15 * time.Second)
+		reportAllHealthy()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	require.Equal(t, 12, transfers, "balanced cluster must never oscillate")
+}
+
+func TestPeriodicPrimaryRebalanceHysteresisAndSafetyGates(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9201", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "127.0.0.1:9202", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "127.0.0.1:9203", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		RF:           3,
+		NumRunShards: 7, // 3/2/2 balanced (diff <= 1) -> zero transfers
+		NumKVShards:  6, // will consolidate 6/0/0 on n1
+		Nodes:        nodes,
+	})
+	require.NoError(t, err)
+
+	// Confirm initial term barriers, then consolidate all 6 KV shards on n1.
+	for sid := range coord.Table().Shards {
+		sh, _ := coord.Table().Shard(sid)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		if sh.Primary != "n1" {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          "n1",
+				CandidateBootID: bootByID["n1"],
+			})
+			require.NoError(t, err)
+			cur, _ := coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  cur.Epoch,
+				ExpectedTerm:   cur.Term,
+				NodeID:         cur.Primary,
+				ProposerNodeID: cur.Primary,
+				ProposerBootID: cur.PrimaryBootID,
+				Term:           cur.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	// Mark n3 Degraded so KV rebalance must stop at 3/3/0 on n1/n2 and never target n3.
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   "n3",
+		Degraded: new(true),
+	})
+	require.NoError(t, err)
+
+	var movedShards []uint32
+	var movedTargets []string
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   10 * time.Second,
+		PrimaryRebalanceInterval: 5 * time.Second,
+		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sh, _ := coord.Table().Shard(shardID)
+			next, pErr := coord.Propose(callCtx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr != nil {
+				return pErr
+			}
+			cur, _ := next.Shard(shardID)
+			_, pErr = coord.Propose(callCtx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        shardID,
+				ExpectedEpoch:  cur.Epoch,
+				ExpectedTerm:   cur.Term,
+				NodeID:         cur.Primary,
+				ProposerNodeID: cur.Primary,
+				ProposerBootID: cur.PrimaryBootID,
+				Term:           cur.Term,
+			})
+			if pErr == nil {
+				movedShards = append(movedShards, shardID)
+				movedTargets = append(movedTargets, toNodeID)
+			}
+			return pErr
+		},
+	})
+
+	reportAll := func(n2NeedsCatchup bool) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]cluster.ShardReport, len(tbl.Shards))
+			for sid, sh := range tbl.Shards {
+				role := "follower"
+				if sh.Primary == n.ID {
+					role = "primary"
+				}
+				sr[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					Role:            role,
+					Open:            sh.Primary == n.ID,
+					NeedsCatchup:    n.ID == "n2" && n2NeedsCatchup,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: 500,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// While n2 reports NeedsCatchup and n3 is Degraded, zero transfers happen.
+	for range 5 {
+		clk.Advance(5 * time.Second)
+		reportAll(true)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	require.Empty(t, movedShards, "must not transfer to NeedsCatchup or Degraded followers")
+
+	// Clear n2 NeedsCatchup -> KV shards rebalance from 6/0/0 to 3/3/0 on n1/n2 only.
+	for range 10 {
+		clk.Advance(5 * time.Second)
+		reportAll(false)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	kvCounts := map[string]int{}
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		kvCounts[sh.Primary]++
+	}
+	require.Equal(t, map[string]int{"n1": 3, "n2": 3}, kvCounts, "KV primaries should balance across healthy n1/n2 without touching degraded n3")
+	require.NotContains(t, movedTargets, "n3")
+
+	// Run shards (7 shards balanced across n1/n2/n3 with max-min <= 1) should not be rebalanced unnecessarily.
+	for _, sid := range movedShards {
+		sh, _ := coord.Table().Shard(sid)
+		require.Equal(t, cluster.ShardKindKV, sh.Kind, "balanced odd-count Run shards must not churn")
+	}
+
+	// Verify DisablePrimaryRebalance suppresses all rebalancing.
+	ctrlDisabled := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   time.Second,
+		PrimaryRebalanceInterval: time.Second,
+		DisablePrimaryRebalance:  true,
+		TransferPrimaryFunc: func(context.Context, string, uint32, string, uint64) error {
+			t.Fatal("transfer must not be called when DisablePrimaryRebalance is true")
+			return nil
+		},
+	})
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   "n3",
+		Degraded: new(false),
+	})
+	require.NoError(t, err)
+	for range 5 {
+		clk.Advance(5 * time.Second)
+		reportAll(false)
+		require.NoError(t, ctrlDisabled.Step(ctx))
+	}
+}

@@ -42,6 +42,9 @@ type ControllerConfig struct {
 	AntiFlapMaxShrinks             int
 	RF1CircuitBreakerRatio         float64
 	CorrelatedAZBrownoutThreshold  int
+	PrimaryRebalanceSettle         time.Duration
+	PrimaryRebalanceInterval       time.Duration
+	DisablePrimaryRebalance        bool
 	TransferPrimaryFunc            TransferPrimaryFunc
 	PrimaryShrinkFunc              PrimaryShrinkFunc
 	AllowUnfencedTransferForTest   bool
@@ -114,6 +117,12 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 	if cfg.CorrelatedAZBrownoutThreshold <= 0 {
 		cfg.CorrelatedAZBrownoutThreshold = 2
 	}
+	if cfg.PrimaryRebalanceSettle <= 0 {
+		cfg.PrimaryRebalanceSettle = 30 * time.Second
+	}
+	if cfg.PrimaryRebalanceInterval <= 0 {
+		cfg.PrimaryRebalanceInterval = 15 * time.Second
+	}
 	return cfg
 }
 
@@ -160,6 +169,9 @@ type Controller struct {
 	shrinkHistory         map[string][]time.Duration
 	lastShrinkAt          map[shardNodeKey]time.Duration
 	nodeDeadSince         map[string]time.Duration
+	kindHealthySince      map[ShardKind]time.Duration
+	lastRebalanceAt       time.Duration
+	hasRebalanced         bool
 
 	running bool
 	cancel  context.CancelFunc
@@ -179,6 +191,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		shrinkHistory:         map[string][]time.Duration{},
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
 		nodeDeadSince:         map[string]time.Duration{},
+		kindHealthySince:      map[ShardKind]time.Duration{},
 	}
 }
 
@@ -287,6 +300,7 @@ func (c *Controller) Step(ctx context.Context) error {
 		return err
 	}
 	if !c.coord.IsLeader() {
+		c.clearRebalanceHealth()
 		return nil
 	}
 
@@ -303,6 +317,7 @@ func (c *Controller) Step(ctx context.Context) error {
 	// mutating ownership or shrinking replicas so live nodes have time to
 	// report and prior-leader leases expire safely.
 	if nowMono < c.coord.LeaderGraceUntil() {
+		c.clearRebalanceHealth()
 		return nil
 	}
 
@@ -602,6 +617,13 @@ func (c *Controller) Step(ctx context.Context) error {
 		} else if ctx.Err() != nil {
 			return ctx.Err()
 		}
+	}
+
+	// Periodic primary rebalancing: once a shard-kind pool is fully healthy
+	// and settled, pace fenced primary transfers (at most one per interval) to
+	// eliminate post-failover consolidation whenever primary count skew >= 2.
+	if err := c.rebalancePrimaries(ctx, t, reports, nowMono); err != nil {
+		return err
 	}
 
 	return nil
@@ -1566,6 +1588,31 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 	}, true
 }
 
+func (c *Controller) isHealthyFollowerForTransfer(
+	t *Table,
+	shard ShardRow,
+	nodeID string,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) (ShardReport, bool) {
+	if nodeID == shard.Primary || !c.isNodeLive(t, reports, nodeID, nowMono) {
+		return ShardReport{}, false
+	}
+	node, ok := t.Nodes[nodeID]
+	if !ok || node.Degraded || node.Drain || node.Removed {
+		return ShardReport{}, false
+	}
+	sr, hasSR := reports[nodeID].Report.Shards[shard.ShardID]
+	if !hasSR || !c.reportBootMatches(t, reports, nodeID) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
+		return ShardReport{}, false
+	}
+	healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
+	if sr.LocalApplyP99US >= healthyLimit || sr.DiskReadP99US >= healthyLimit {
+		return ShardReport{}, false
+	}
+	return sr, true
+}
+
 func (c *Controller) pickHealthyFollowerForTransfer(
 	t *Table,
 	shard ShardRow,
@@ -1575,19 +1622,8 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 	bestNode := ""
 	var bestLatency uint64
 	for _, n := range shard.InSync {
-		if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) {
-			continue
-		}
-		node, ok := t.Nodes[n]
-		if !ok || node.Degraded || node.Drain || node.Removed {
-			continue
-		}
-		sr, hasSR := reports[n].Report.Shards[shard.ShardID]
-		if !hasSR || !c.reportBootMatches(t, reports, n) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
-			continue
-		}
-		healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
-		if sr.LocalApplyP99US >= healthyLimit || sr.DiskReadP99US >= healthyLimit {
+		sr, ok := c.isHealthyFollowerForTransfer(t, shard, n, reports, nowMono)
+		if !ok {
 			continue
 		}
 		if bestNode == "" || sr.LocalApplyP99US < bestLatency || (sr.LocalApplyP99US == bestLatency && n < bestNode) {
@@ -1596,6 +1632,180 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 		}
 	}
 	return bestNode
+}
+
+func (c *Controller) clearRebalanceHealth() {
+	c.mu.Lock()
+	clear(c.kindHealthySince)
+	c.mu.Unlock()
+}
+
+// rebalancePrimaries paces voluntary fenced primary transfers when a shard-kind
+// pool is fully healthy and settled (all shards at full RF InSync, no moves or
+// degradation) and primary counts are skewed by at least 2 across eligible
+// peers. At most one transfer is attempted per PrimaryRebalanceInterval.
+func (c *Controller) rebalancePrimaries(
+	ctx context.Context,
+	t *Table,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) error {
+	if c.cfg.DisablePrimaryRebalance || (c.cfg.TransferPrimaryFunc == nil && !c.cfg.AllowUnfencedTransferForTest) {
+		return nil
+	}
+	if t == nil || len(t.Shards) < 2 {
+		return nil
+	}
+
+	// Group shards by kind in deterministic ShardID order.
+	byKind := make(map[ShardKind][]ShardRow, 3)
+	for _, shardID := range sortedShardIDs(t) {
+		sh := t.Shards[shardID]
+		byKind[sh.Kind] = append(byKind[sh.Kind], sh)
+	}
+
+	var (
+		chosenShard ShardRow
+		chosenTo    string
+		chosenDiff  int
+		chosenFromC int
+		chosenToC   int
+	)
+
+	c.mu.Lock()
+	canTransferNow := !c.hasRebalanced || nowMono-c.lastRebalanceAt >= c.cfg.PrimaryRebalanceInterval
+
+	for _, kind := range [3]ShardKind{ShardKindRun, ShardKindIdem, ShardKindKV} {
+		shards := byKind[kind]
+		if len(shards) < 2 {
+			delete(c.kindHealthySince, kind)
+			continue
+		}
+		allHealthy := true
+		for _, sh := range shards {
+			if sh.Primary == "" || sh.MinCommittedTerm < sh.Term ||
+				len(sh.Replicas) != t.RF || len(sh.InSync) < t.RF ||
+				!c.isNodeLive(t, reports, sh.Primary, nowMono) {
+				allHealthy = false
+				break
+			}
+			pNode, exists := t.Nodes[sh.Primary]
+			if !exists || pNode.Degraded || pNode.Drain || pNode.Removed {
+				allHealthy = false
+				break
+			}
+			if _, ok := c.slowPrimarySince[sh.ShardID]; ok {
+				allHealthy = false
+				break
+			}
+			if _, ok := c.initPrimarySince[sh.ShardID]; ok {
+				allHealthy = false
+				break
+			}
+			if _, ok := c.unhealthyPrimarySince[sh.ShardID]; ok {
+				allHealthy = false
+				break
+			}
+		}
+		if !allHealthy {
+			delete(c.kindHealthySince, kind)
+			continue
+		}
+		since, ok := c.kindHealthySince[kind]
+		if !ok {
+			c.kindHealthySince[kind] = nowMono
+			continue
+		}
+		if !canTransferNow || nowMono-since < c.cfg.PrimaryRebalanceSettle {
+			continue
+		}
+
+		// Count primaries per node for this ShardKind.
+		primaryCounts := make(map[string]int, len(t.Nodes))
+		for id, n := range t.Nodes {
+			if !n.Removed && !n.Drain && !n.Degraded && n.ShardKinds.Accepts(kind) {
+				primaryCounts[id] = 0
+			}
+		}
+		for _, sh := range shards {
+			primaryCounts[sh.Primary]++
+		}
+
+		// Pick the single transfer maximizing (fromCount - toCount) >= 2.
+		for _, sh := range shards {
+			fromC := primaryCounts[sh.Primary]
+			for _, candidate := range sh.InSync {
+				if _, healthy := c.isHealthyFollowerForTransfer(t, sh, candidate, reports, nowMono); !healthy {
+					continue
+				}
+				toC := primaryCounts[candidate]
+				diff := fromC - toC
+				if diff < 2 {
+					continue
+				}
+				better := chosenTo == "" ||
+					diff > chosenDiff ||
+					(diff == chosenDiff && fromC > chosenFromC) ||
+					(diff == chosenDiff && fromC == chosenFromC && toC < chosenToC) ||
+					(diff == chosenDiff && fromC == chosenFromC && toC == chosenToC && sh.ShardID < chosenShard.ShardID) ||
+					(diff == chosenDiff && fromC == chosenFromC && toC == chosenToC && sh.ShardID == chosenShard.ShardID && candidate < chosenTo)
+				if better {
+					chosenShard = sh
+					chosenTo = candidate
+					chosenDiff = diff
+					chosenFromC = fromC
+					chosenToC = toC
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if chosenTo == "" {
+		return nil
+	}
+
+	if c.cfg.TransferPrimaryFunc != nil {
+		err := c.cfg.TransferPrimaryFunc(ctx, chosenShard.Primary, chosenShard.ShardID, chosenTo, chosenShard.Term)
+		c.mu.Lock()
+		c.lastRebalanceAt = nowMono
+		c.hasRebalanced = true
+		if err == nil {
+			delete(c.slowPrimarySince, chosenShard.ShardID)
+			delete(c.initPrimarySince, chosenShard.ShardID)
+			delete(c.unhealthyPrimarySince, chosenShard.ShardID)
+		}
+		c.mu.Unlock()
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	_, err := c.coord.Propose(ctx, Command{
+		Type:            CmdTransferPrimary,
+		ShardID:         chosenShard.ShardID,
+		ExpectedEpoch:   chosenShard.Epoch,
+		ExpectedTerm:    chosenShard.Term,
+		ProposerNodeID:  chosenShard.Primary,
+		ProposerBootID:  chosenShard.PrimaryBootID,
+		FromNode:        chosenShard.Primary,
+		ToNode:          chosenTo,
+		CandidateBootID: t.Nodes[chosenTo].BootID,
+	})
+	c.mu.Lock()
+	c.lastRebalanceAt = nowMono
+	c.hasRebalanced = true
+	if err == nil {
+		delete(c.slowPrimarySince, chosenShard.ShardID)
+		delete(c.initPrimarySince, chosenShard.ShardID)
+		delete(c.unhealthyPrimarySince, chosenShard.ShardID)
+	}
+	c.mu.Unlock()
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 func (c *Controller) updateDeadTracking(t *Table, reports map[string]NodeReportState, nowMono time.Duration) {
