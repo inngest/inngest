@@ -134,9 +134,6 @@ type kvLifecycleRun struct {
 	// then, because it waits for the locks of the goroutines that are stuck.
 	stalled bool
 
-	// opGate is read-locked by a client for one call.  the lifecycle goroutine
-	// write-locks it to wait until every call that is in progress returned.
-	opGate sync.RWMutex
 	// commitGate stops the committer while the lifecycle goroutine truncates
 	// or installs.  without it the committer commits an LSN that the truncate
 	// removed.
@@ -206,24 +203,17 @@ func (r *kvLifecycleRun) duringInstall(gen uint64) bool {
 }
 
 // clientErr counts an error that a client can get from a healthy shard and
-// records a failure for every other error.
+// records a failure for every other error. Check ErrMutationOutcomeUnknown
+// before ErrFenced because post-stage fence errors wrap both.
 func (r *kvLifecycleRun) clientErr(op string, err error) {
 	switch {
-	case errors.Is(err, engine.ErrFenced):
-		r.fencedErrs.Add(1)
 	case errors.Is(err, engine.ErrMutationOutcomeUnknown):
 		r.unknownErrs.Add(1)
+	case errors.Is(err, engine.ErrFenced):
+		r.fencedErrs.Add(1)
 	default:
 		r.failf("%s: unexpected error: %v", op, err)
 	}
-}
-
-// drainClients returns after every client call that was in progress returned.
-// the shard must be fenced.  a write that started before the fence can be
-// between Log.Stage and Log.Finish, and it must not finish after the unfence.
-func (r *kvLifecycleRun) drainClients() {
-	r.opGate.Lock()
-	r.opGate.Unlock() //nolint:staticcheck // the lock is the wait
 }
 
 func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed uint64, load time.Duration) {
@@ -320,6 +310,9 @@ func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed
 	}
 	require.Positive(t, r.stagedWrites.Load())
 	require.Positive(t, r.sweepOps.Load())
+	if r.mode.commitTracking && r.kind == kvBackendMem {
+		require.Positive(t, r.unknownErrs.Load(), "expected in-flight writes to surface ErrMutationOutcomeUnknown across lifecycle transitions")
+	}
 
 	r.settle(t)
 	checked, open := r.verify(t, writers)
@@ -737,7 +730,6 @@ func (r *kvLifecycleRun) stepTruncateSuffix(rng *sim.Rand) error {
 			return err
 		}
 	}
-	r.drainClients()
 
 	dropped := r.sh.DurableLSN() - anchorLSN
 	if rng.IntN(2) == 0 {
@@ -771,7 +763,6 @@ func (r *kvLifecycleRun) stepSnapshotInstall(rng *sim.Rand) error {
 	if err != nil {
 		return err
 	}
-	r.drainClients()
 	if err := r.sh.FlushForSnapshot(r.ctx, lsn, 0); err != nil {
 		return fmt.Errorf("FlushForSnapshot(%d): %w", lsn, err)
 	}
@@ -822,10 +813,6 @@ func (r *kvLifecycleRun) stepSnapshotInstall(rng *sim.Rand) error {
 		return fmt.Errorf("ResetFromSnapshot(%d): %w", lsn, err)
 	}
 	r.installGen.Add(1)
-	// a client that started during the install can have the Table of the
-	// engine that was wiped.  a write through that Table after the unfence
-	// is in the WAL and not in the new Table.
-	r.drainClients()
 
 	if r.sh.NeedsCatchup() {
 		return errors.New("NeedsCatchup is true after ResetFromSnapshot")
@@ -1010,9 +997,7 @@ func newKVLifecycleWriter(t *testing.T, r *kvLifecycleRun, id int, rng *sim.Rand
 
 func (w *kvLifecycleWriter) run(r *kvLifecycleRun) {
 	for !r.stop.Load() {
-		r.opGate.RLock()
 		w.step(r)
-		r.opGate.RUnlock()
 	}
 }
 
@@ -1085,6 +1070,35 @@ func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 		return sErr
 	})
 	if r.duringInstall(gen) {
+		switch {
+		case err == nil:
+			// Set always stages in the WAL, so err == nil means it ran on the
+			// live table (before Fence or after promote) rather than an aborted
+			// empty engine.
+			switch {
+			case wrong:
+				r.failf("Set %s with a wrong Expected %d returned nil during install, version is %d", v.tag, *req.Expected, v.ver)
+			case meta.Version <= v.maxVer:
+				r.failf("Set %s returned version %d during install, an earlier Set returned %d", v.tag, meta.Version, v.maxVer)
+			case v.verKnown && v.ver != 0 && meta.Version != v.ver+1:
+				r.failf("Set %s returned version %d after version %d during install", v.tag, meta.Version, v.ver)
+			case meta.ExpiresAtMS != next.exp:
+				r.failf("Set %s returned expiry %d during install, want %d", v.tag, meta.ExpiresAtMS, next.exp)
+			}
+			v.ack(next)
+			v.ver, v.verKnown, v.maxVer = meta.Version, true, meta.Version
+			r.stagedWrites.Add(1)
+		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
+			r.clientErr("Set", err)
+			v.maybe(next)
+			v.verKnown = false
+		case errors.Is(err, kvstore.ErrConflict):
+			r.refused.Add(1)
+		case errors.Is(err, kvstore.ErrOverlayFull):
+			r.overlayFullErrs.Add(1)
+		default:
+			r.clientErr("Set", err)
+		}
 		return
 	}
 	switch {
@@ -1111,8 +1125,10 @@ func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 		r.overlayFullErrs.Add(1)
 	default:
 		r.clientErr("Set", err)
-		v.maybe(next)
-		v.verKnown = false
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			v.maybe(next)
+			v.verKnown = false
+		}
 	}
 }
 
@@ -1130,6 +1146,24 @@ func (w *kvLifecycleWriter) del(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 		return tbl.Delete(r.ctx, req)
 	})
 	if r.duringInstall(gen) {
+		switch {
+		case err == nil:
+			// Could be a real delete on the live table or a no-op delete on
+			// an empty engine during AbortSnapshotInstall.
+			v.maybe(kvLifecycleValueState{})
+			v.verKnown = false
+			r.otherWrites.Add(1)
+		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
+			r.clientErr("Delete", err)
+			v.maybe(kvLifecycleValueState{})
+			v.verKnown = false
+		case errors.Is(err, kvstore.ErrConflict):
+			r.refused.Add(1)
+		case errors.Is(err, kvstore.ErrOverlayFull):
+			r.overlayFullErrs.Add(1)
+		default:
+			r.clientErr("Delete", err)
+		}
 		return
 	}
 	switch {
@@ -1149,8 +1183,10 @@ func (w *kvLifecycleWriter) del(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 		r.overlayFullErrs.Add(1)
 	default:
 		r.clientErr("Delete", err)
-		v.maybe(kvLifecycleValueState{})
-		v.verKnown = false
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			v.maybe(kvLifecycleValueState{})
+			v.verKnown = false
+		}
 	}
 }
 
@@ -1168,6 +1204,24 @@ func (w *kvLifecycleWriter) extend(r *kvLifecycleRun, v *kvLifecycleValue) {
 		return tbl.Extend(r.ctx, v.key, exp)
 	})
 	if r.duringInstall(gen) {
+		switch {
+		case err == nil:
+			r.otherWrites.Add(1)
+			for _, s := range slices.Clone(v.states) {
+				v.maybe(extended(s))
+			}
+		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
+			r.clientErr("Extend", err)
+			for _, s := range slices.Clone(v.states) {
+				v.maybe(extended(s))
+			}
+		case errors.Is(err, kvstore.ErrNotFound):
+			r.refused.Add(1)
+		case errors.Is(err, kvstore.ErrOverlayFull):
+			r.overlayFullErrs.Add(1)
+		default:
+			r.clientErr("Extend", err)
+		}
 		return
 	}
 	switch {
@@ -1199,8 +1253,10 @@ func (w *kvLifecycleWriter) extend(r *kvLifecycleRun, v *kvLifecycleValue) {
 		r.overlayFullErrs.Add(1)
 	default:
 		r.clientErr("Extend", err)
-		for _, s := range slices.Clone(v.states) {
-			v.maybe(extended(s))
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			for _, s := range slices.Clone(v.states) {
+				v.maybe(extended(s))
+			}
 		}
 	}
 }
@@ -1284,6 +1340,32 @@ func (w *kvLifecycleWriter) push(r *kvLifecycleRun, l *kvLifecycleList) {
 		return pErr
 	})
 	if r.duringInstall(gen) {
+		switch {
+		case err == nil && wrote:
+			// Push(wrote=true) always stages in the WAL, so it ran on the live table.
+			if !l.narrow(func(s []kvLifecycleItem) ([]kvLifecycleItem, bool) {
+				return kvLifecyclePush(s, it, overwrite)
+			}) {
+				r.failf("Push %s item %s overwrite %v during install returned (true, nil), which no state of the list allows", l.tag, id, overwrite)
+				l.open = true
+			}
+			r.stagedWrites.Add(1)
+		case err == nil:
+			r.refused.Add(1)
+		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
+			r.clientErr("Push", err)
+			for _, s := range slices.Clone(l.states) {
+				if next, ok := kvLifecyclePush(s, it, overwrite); ok {
+					l.maybe(next)
+				}
+			}
+		case errors.Is(err, kvstore.ErrFull):
+			r.refused.Add(1)
+		case errors.Is(err, kvstore.ErrOverlayFull):
+			r.overlayFullErrs.Add(1)
+		default:
+			r.clientErr("Push", err)
+		}
 		return
 	}
 	left := true
@@ -1308,9 +1390,11 @@ func (w *kvLifecycleWriter) push(r *kvLifecycleRun, l *kvLifecycleList) {
 		r.overlayFullErrs.Add(1)
 	default:
 		r.clientErr("Push", err)
-		for _, s := range slices.Clone(l.states) {
-			if next, ok := kvLifecyclePush(s, it, overwrite); ok {
-				l.maybe(next)
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			for _, s := range slices.Clone(l.states) {
+				if next, ok := kvLifecyclePush(s, it, overwrite); ok {
+					l.maybe(next)
+				}
 			}
 		}
 	}
@@ -1334,6 +1418,22 @@ func (w *kvLifecycleWriter) remove(r *kvLifecycleRun, l *kvLifecycleList) {
 		})
 	})
 	if r.duringInstall(gen) {
+		switch {
+		case err == nil:
+			r.otherWrites.Add(1)
+			for _, s := range slices.Clone(l.states) {
+				l.maybe(kvLifecycleRemove(s, ids))
+			}
+		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
+			r.clientErr("Remove", err)
+			for _, s := range slices.Clone(l.states) {
+				l.maybe(kvLifecycleRemove(s, ids))
+			}
+		case errors.Is(err, kvstore.ErrOverlayFull):
+			r.overlayFullErrs.Add(1)
+		default:
+			r.clientErr("Remove", err)
+		}
 		return
 	}
 	switch {
@@ -1346,8 +1446,10 @@ func (w *kvLifecycleWriter) remove(r *kvLifecycleRun, l *kvLifecycleList) {
 		r.overlayFullErrs.Add(1)
 	default:
 		r.clientErr("Remove", err)
-		for _, s := range slices.Clone(l.states) {
-			l.maybe(kvLifecycleRemove(s, ids))
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			for _, s := range slices.Clone(l.states) {
+				l.maybe(kvLifecycleRemove(s, ids))
+			}
 		}
 	}
 }
@@ -1358,6 +1460,18 @@ func (w *kvLifecycleWriter) clear(r *kvLifecycleRun, l *kvLifecycleList) {
 		return tbl.Clear(r.ctx, l.key)
 	})
 	if r.duringInstall(gen) {
+		switch {
+		case err == nil:
+			r.otherWrites.Add(1)
+			l.maybe(nil)
+		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
+			r.clientErr("Clear", err)
+			l.maybe(nil)
+		case errors.Is(err, kvstore.ErrOverlayFull):
+			r.overlayFullErrs.Add(1)
+		default:
+			r.clientErr("Clear", err)
+		}
 		return
 	}
 	switch {
@@ -1368,7 +1482,9 @@ func (w *kvLifecycleWriter) clear(r *kvLifecycleRun, l *kvLifecycleList) {
 		r.overlayFullErrs.Add(1)
 	default:
 		r.clientErr("Clear", err)
-		l.maybe(nil)
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			l.maybe(nil)
+		}
 	}
 }
 
@@ -1449,7 +1565,6 @@ func kvLifecycleListMismatch(states [][]kvLifecycleItem, anyState bool, items []
 func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 	var buf []byte
 	for !r.stop.Load() {
-		r.opGate.RLock()
 		w := rng.IntN(len(r.valueKeys))
 		gen := r.installGen.Load()
 		switch rng.IntN(3) {
@@ -1513,7 +1628,6 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 			}
 		}
 		r.reads.Add(1)
-		r.opGate.RUnlock()
 	}
 }
 
@@ -1523,7 +1637,6 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 func (r *kvLifecycleRun) sweeper(rng *sim.Rand) {
 	var cursor []byte
 	for !r.stop.Load() {
-		r.opGate.RLock()
 		gen := r.installGen.Load()
 		expiredAt := r.clk.NowMS() - 1
 		if rng.IntN(2) == 0 {
@@ -1577,7 +1690,6 @@ func (r *kvLifecycleRun) sweeper(rng *sim.Rand) {
 		} else {
 			cursor = nil
 		}
-		r.opGate.RUnlock()
 		time.Sleep(500 * time.Microsecond)
 	}
 }

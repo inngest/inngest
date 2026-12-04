@@ -274,7 +274,12 @@ func (s *KVShard) newTable(eng kvstore.Engine) (*kvstore.Table, error) {
 	return tbl, nil
 }
 
-var errMissingWALPrefix = errors.New("cluster: kv engine marker is behind retained wal prefix")
+var (
+	errMissingWALPrefix = errors.New("cluster: kv engine marker is behind retained wal prefix")
+	// ErrNotFenced is returned when a truncate operation is called on a shard
+	// whose primary writes are not fenced.
+	ErrNotFenced = errors.New("cluster: kv shard must be fenced before truncate")
+)
 
 func (s *KVShard) canRetryEmptyOpen() bool {
 	if s.wal == nil {
@@ -1562,11 +1567,12 @@ func (s *KVShard) appendReplicatedToWALLocked(recs []wal.Record) error {
 			}
 			batch = batch[:0]
 
-			s.stageMu.RLock()
+			s.stageMu.Lock()
 			if s.closed.Load() || s.closing.Load() {
-				s.stageMu.RUnlock()
+				s.stageMu.Unlock()
 				return engine.ErrEngineClosed
 			}
+			s.stageGen.Add(1)
 			err := s.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash)
 			if err == nil && s.walCoord != nil {
 				var resetCkpt uint64
@@ -1575,7 +1581,8 @@ func (s *KVShard) appendReplicatedToWALLocked(recs []wal.Record) error {
 				}
 				s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
 			}
-			s.stageMu.RUnlock()
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
 			if err != nil {
 				return err
 			}
@@ -1771,8 +1778,10 @@ func clampCheckpointLSN(targetLSN uint64) uint64 {
 
 // TruncateUnappliedSuffix clamps the WAL checkpoint, appends a durable
 // RecShardTruncate at anchorLSN, and drops overlay records above anchorLSN.
-// It returns engine.ErrSuffixAlreadyApplied when anchorLSN is below the
-// engine's applied LSN.
+// Primary writes must be blocked (fenced or follower-only) before truncating;
+// it returns ErrNotFenced on an unfenced primary and
+// engine.ErrSuffixAlreadyApplied when anchorLSN is below the engine's applied
+// LSN.
 func (s *KVShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -1781,27 +1790,35 @@ func (s *KVShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint
 	}
 	s.pauseAndDrainApply()
 	defer s.resumeApply()
-	if anchorLSN < s.appliedLSN.Load() || anchorLSN < s.engineAppliedLSNLocked() {
-		return engine.ErrSuffixAlreadyApplied
-	}
 
-	s.stageMu.RLock()
+	s.stageMu.Lock()
 	if s.closed.Load() {
-		s.stageMu.RUnlock()
+		s.stageMu.Unlock()
 		return engine.ErrEngineClosed
 	}
+	if !s.clientWritesBlocked() {
+		s.stageMu.Unlock()
+		return ErrNotFenced
+	}
+	if anchorLSN < s.appliedLSN.Load() || anchorLSN < s.engineAppliedLSNLocked() {
+		s.stageMu.Unlock()
+		return engine.ErrSuffixAlreadyApplied
+	}
+	// Bump stageGen before mutating the WAL so no writer staged prior to
+	// truncation can pass Finish even if AppendShardTruncate fails.
+	s.stageGen.Add(1)
 	if s.wal != nil {
 		if s.walCoord != nil {
 			s.walCoord.ClampShardCheckpoint(s.shardID, clampCheckpointLSN(anchorLSN))
 		}
 		if err := s.wal.AppendShardTruncate(s.shardID, anchorTerm, anchorLSN, anchorHash); err != nil {
-			s.stageMu.RUnlock()
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
 			return err
 		}
 	}
 	s.term.Store(anchorTerm)
-	s.stageGen.Add(1)
-	s.stageMu.RUnlock()
+	s.stageMu.Unlock()
 	s.broadcastCommitWaiters()
 
 	if tbl := s.table.Load(); tbl != nil {
@@ -1818,7 +1835,7 @@ func (s *KVShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint
 
 // TruncateWAL durably appends a RecShardTruncate record discarding WAL records
 // above targetLSN and drops overlay records above targetLSN without touching
-// the engine.
+// the engine. The shard must be fenced before calling TruncateWAL.
 func (s *KVShard) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -1827,23 +1844,31 @@ func (s *KVShard) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	}
 	s.pauseAndDrainApply()
 	defer s.resumeApply()
-	s.stageMu.RLock()
+
+	s.stageMu.Lock()
 	if s.closed.Load() {
-		s.stageMu.RUnlock()
+		s.stageMu.Unlock()
 		return engine.ErrEngineClosed
 	}
+	if !s.fenced.Load() {
+		s.stageMu.Unlock()
+		return ErrNotFenced
+	}
+	// Bump stageGen before mutating the WAL so no writer staged prior to
+	// truncation can pass Finish even if AppendShardTruncate fails.
+	s.stageGen.Add(1)
 	if s.wal != nil {
 		if s.walCoord != nil {
 			s.walCoord.ClampShardCheckpoint(s.shardID, clampCheckpointLSN(targetLSN))
 		}
 		if err := s.wal.AppendShardTruncate(s.shardID, targetTerm, targetLSN, targetHash); err != nil {
-			s.stageMu.RUnlock()
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
 			return err
 		}
 	}
 	s.term.Store(targetTerm)
-	s.stageGen.Add(1)
-	s.stageMu.RUnlock()
+	s.stageMu.Unlock()
 	s.broadcastCommitWaiters()
 
 	if tbl := s.table.Load(); tbl != nil {
@@ -1875,15 +1900,22 @@ func (s *KVShard) AppendShardReset(term, lsn, prefixHash uint64) error {
 	}
 	s.pauseAndDrainApply()
 	defer s.resumeApply()
-	s.resetGen.Add(1)
-	s.stageGen.Add(1)
-	s.broadcastCommitWaiters()
 	s.applyStateMu.Lock()
 	s.lastApplyErr = nil
 	s.flushErr = nil
 	s.applyStateMu.Unlock()
+
+	s.stageMu.Lock()
+	if s.closed.Load() {
+		s.stageMu.Unlock()
+		return engine.ErrEngineClosed
+	}
+	s.resetGen.Add(1)
+	s.stageGen.Add(1)
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, lsn, prefixHash); err != nil {
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
 			return err
 		}
 	}
@@ -1894,6 +1926,10 @@ func (s *KVShard) AppendShardReset(term, lsn, prefixHash uint64) error {
 		}
 		s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
 	}
+	s.term.Store(term)
+	s.stageMu.Unlock()
+	s.broadcastCommitWaiters()
+
 	if tbl := s.table.Load(); tbl != nil {
 		tbl.Truncate(lsn)
 		tbl.SetLastLSN(lsn)
@@ -1901,7 +1937,6 @@ func (s *KVShard) AppendShardReset(term, lsn, prefixHash uint64) error {
 			tbl.AdvanceCommit(lsn)
 		}
 	}
-	s.term.Store(term)
 	s.appliedLSN.Store(lsn)
 	s.committedLSN.Store(lsn)
 	s.walLastLSN.Store(lsn)
@@ -2037,7 +2072,9 @@ func (s *KVShard) AppendTermBarrier(term uint64) (uint64, error) {
 	}
 	if s.wal == nil {
 		s.term.Store(term)
+		s.stageGen.Add(1)
 		s.stageMu.Unlock()
+		s.broadcastCommitWaiters()
 		return 0, nil
 	}
 	if err := s.wal.Flush(); err != nil {
@@ -2051,7 +2088,9 @@ func (s *KVShard) AppendTermBarrier(term uint64) (uint64, error) {
 		return 0, err
 	}
 	s.term.Store(term)
+	s.stageGen.Add(1)
 	s.stageMu.Unlock()
+	s.broadcastCommitWaiters()
 
 	// Update Table and watermark strictly after releasing stageMu so no
 	// stageMu critical section ever calls into Table.
@@ -2493,13 +2532,19 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 		return fmt.Errorf("cluster: installed kv snapshot applied lsn %d does not match snap lsn %d", engLSN, snapLSN)
 	}
 
+	s.stageMu.Lock()
+	s.stageGen.Add(1)
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
 			_ = newEng.Close()
 			return err
 		}
 		if snapLSN > 0 {
 			if err := s.wal.PersistCommittedLSN(s.shardID, snapLSN); err != nil {
+				s.stageMu.Unlock()
+				s.broadcastCommitWaiters()
 				_ = newEng.Close()
 				return err
 			}
@@ -2512,6 +2557,7 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 		}
 		s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
 	}
+	s.stageMu.Unlock()
 
 	newTbl, err := s.newTable(newEng)
 	if err != nil {

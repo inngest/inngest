@@ -390,7 +390,7 @@ func TestKVShardSuffixTruncationDropsOverlayWithoutTouchingEngine(t *testing.T) 
 		}()
 		_, err := f.AppendTermBarrier(1)
 		require.NoError(t, err)
-		f.Unfence(1)
+		f.UnfenceFollower(1)
 
 		// Commit LSN 2..3 (k1, k2); keep LSN 4..6 uncommitted in overlay.
 		require.NoError(t, f.ApplyReplicatedWithCommit(recs, 3))
@@ -1838,6 +1838,7 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 
 		stopWriters := make(chan struct{})
 		errCh := make(chan error, numWorkers+1)
+		var succeeded atomic.Int64
 		var wg sync.WaitGroup
 
 		for w := range numWorkers {
@@ -1856,24 +1857,33 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 					}
 					switch iter % 3 {
 					case 0:
-						if _, err := sh.Table().Set(ctx, kvstore.SetReq{
+						_, err := sh.Table().Set(ctx, kvstore.SetReq{
 							Key:         k,
 							Value:       []byte(fmt.Sprintf("w%d-i%d", worker, iter)),
 							ExpiresAtMS: baseExp + int64(iter+1)*1000,
-						}); err != nil && !errors.Is(err, engine.ErrFenced) {
+						})
+						if err == nil {
+							succeeded.Add(1)
+						} else if !errors.Is(err, engine.ErrFenced) {
 							errCh <- fmt.Errorf("worker %d Set(%d): %w", worker, iter, err)
 							return
 						}
 					case 1:
-						if err := sh.Table().Extend(ctx, k, baseExp+int64(iter+2)*1000); err != nil && !errors.Is(err, engine.ErrFenced) {
+						err := sh.Table().Extend(ctx, k, baseExp+int64(iter+2)*1000)
+						if err == nil {
+							succeeded.Add(1)
+						} else if !errors.Is(err, engine.ErrFenced) {
 							errCh <- fmt.Errorf("worker %d Extend(%d): %w", worker, iter, err)
 							return
 						}
 					case 2:
-						if _, err := sh.Table().Push(ctx, kvstore.PushReq{
+						_, err := sh.Table().Push(ctx, kvstore.PushReq{
 							Key:  lk,
 							Item: kvstore.Item{ID: fmt.Sprintf("item-%d", iter), Value: []byte("p")},
-						}); err != nil && !errors.Is(err, engine.ErrFenced) {
+						})
+						if err == nil {
+							succeeded.Add(1)
+						} else if !errors.Is(err, engine.ErrFenced) {
 							errCh <- fmt.Errorf("worker %d Push(%d): %w", worker, iter, err)
 							return
 						}
@@ -1881,6 +1891,13 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 				}
 			}(w)
 		}
+
+		// Ensure concurrent writers are actively succeeding before starting the
+		// barrier loop so the test cannot trivially pass with all writes failing.
+		require.Eventually(t, func() bool {
+			return succeeded.Load() >= int64(numWorkers)
+		}, 2*time.Second, time.Millisecond)
+		writesBeforeBarriers := succeeded.Load()
 
 		barrierDone := make(chan struct{})
 		go func() {
@@ -1900,6 +1917,11 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 			t.Fatal("deadlock detected: AppendTermBarrier did not finish within 5s under concurrent Table writes")
 		}
 
+		// Let writers complete additional writes after the final barrier.
+		require.Eventually(t, func() bool {
+			return succeeded.Load() > writesBeforeBarriers
+		}, 2*time.Second, time.Millisecond)
+
 		close(stopWriters)
 		writersDone := make(chan struct{})
 		go func() {
@@ -1917,6 +1939,7 @@ func TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.Equal(t, uint64(numBarriers), sh.Term())
+		require.Greater(t, succeeded.Load(), writesBeforeBarriers, "expected concurrent writes to succeed alongside AppendTermBarrier")
 	})
 }
 
@@ -2356,9 +2379,12 @@ func TestKVShardOldTableCannotStageAfterResetFromSnapshot(t *testing.T) {
 	// and never append to the WAL.
 	_, err = oldTbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("ghost")})
 	require.ErrorIs(t, err, engine.ErrFenced)
+	require.False(t, errors.Is(err, engine.ErrMutationOutcomeUnknown), "rejection must happen in Stage before appending to WAL")
 
-	_, dur, _, _ := sh.WALState()
+	_, dur, staged, _ := sh.WALState()
 	require.Equal(t, uint64(0), dur)
+	require.Equal(t, uint64(0), staged)
+	require.Equal(t, uint64(0), sh.wal.ShardStagedLSN(sh.shardID))
 	_, _, err = newTbl.Get(ctx, k1, nil)
 	require.ErrorIs(t, err, kvstore.ErrNotFound)
 
@@ -3374,4 +3400,504 @@ func TestKVShardStalledFlushAndUnhealthyError(t *testing.T) {
 		require.ErrorIs(t, sh.UnhealthyError(), diskErr)
 		require.ErrorIs(t, sh.ApplyReplicatedWithCommit(nil, 1), diskErr)
 	})
+}
+
+func TestKVShardTruncateRequiresFencingAndPreservesAckedWrites(t *testing.T) {
+	t.Run("unfenced_primary_rejects_truncate_and_loses_zero_acked_writes", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		h := newKVBackendHarness(t, kvBackendMem, 8401)
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8400)), h.newBackend(t), nil)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		anchorLSN, err := sh.AppendTermBarrier(1)
+		require.NoError(t, err)
+		anchorTerm, _, _, anchorHash := sh.WALState()
+
+		const numWriters = 4
+		const writesPerWriter = 40
+		type ackedKV struct {
+			key kvstore.Key
+			val []byte
+		}
+		acked := make([]ackedKV, numWriters)
+		for i := range numWriters {
+			acked[i].key = kvTestKey(t, kvstore.KindValue, "trunc-fence", fmt.Sprintf("k-%d", i))
+		}
+
+		stopTrunc := make(chan struct{})
+		var truncAttempts atomic.Int64
+		truncErrCh := make(chan error, 4)
+		var truncWG sync.WaitGroup
+		truncWG.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stopTrunc:
+					return
+				default:
+				}
+				var tErr error
+				if i%2 == 0 {
+					tErr = sh.TruncateWAL(anchorTerm, anchorLSN, anchorHash)
+				} else {
+					tErr = sh.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash)
+				}
+				if !errors.Is(tErr, ErrNotFenced) {
+					truncErrCh <- fmt.Errorf("iter %d: got %v, want ErrNotFenced", i, tErr)
+					return
+				}
+				truncAttempts.Add(1)
+			}
+		})
+
+		writerErrCh := make(chan error, numWriters)
+		var writerWG sync.WaitGroup
+		for w := range numWriters {
+			id := w
+			writerWG.Go(func() {
+				for iter := range writesPerWriter {
+					val := []byte(fmt.Sprintf("w%d-v%d", id, iter))
+					if _, sErr := sh.Table().Set(ctx, kvstore.SetReq{
+						Key:   acked[id].key,
+						Value: val,
+					}); sErr != nil {
+						writerErrCh <- fmt.Errorf("writer %d iter %d: %w", id, iter, sErr)
+						return
+					}
+					acked[id].val = val
+				}
+			})
+		}
+
+		writerWG.Wait()
+		close(stopTrunc)
+		truncWG.Wait()
+		close(truncErrCh)
+		close(writerErrCh)
+		for wErr := range writerErrCh {
+			require.NoError(t, wErr)
+		}
+		for tErr := range truncErrCh {
+			require.NoError(t, tErr)
+		}
+		require.Positive(t, truncAttempts.Load())
+
+		for i := range numWriters {
+			_, got, gErr := sh.Table().Get(ctx, acked[i].key, nil)
+			require.NoError(t, gErr)
+			require.Equal(t, acked[i].val, got, "acknowledged write lost for writer %d", i)
+		}
+
+		// Follower mode (UnfenceFollower) blocks primary writes:
+		// TruncateUnappliedSuffix is allowed while TruncateWAL still requires Fence.
+		_, _, _, err = sh.Fence()
+		require.NoError(t, err)
+		sh.UnfenceFollower(1)
+		_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: acked[0].key, Value: []byte("blocked")})
+		require.ErrorIs(t, err, engine.ErrFenced)
+		_, dur, _, hash := sh.WALState()
+		require.ErrorIs(t, sh.TruncateWAL(1, dur, hash), ErrNotFenced)
+		require.NoError(t, sh.TruncateUnappliedSuffix(dur, 1, hash))
+	})
+
+	t.Run("fenced_truncate_rejects_inflight_finish_and_never_commits_stale_state", func(t *testing.T) {
+		for _, useUnapplied := range []bool{false, true} {
+			name := "TruncateWAL"
+			if useUnapplied {
+				name = "TruncateUnappliedSuffix"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+				h := newKVBackendHarness(t, kvBackendMem, 8405)
+				sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8404)), h.newBackend(t), func(c *KVShardConfig) {
+					c.CommitTracking = true
+				})
+				defer func() {
+					_ = sh.Close()
+					_ = coord.Close()
+				}()
+
+				kAnchor := kvTestKey(t, kvstore.KindValue, "inflight", "anchor")
+				kTarget := kvTestKey(t, kvstore.KindValue, "inflight", "target")
+
+				// Commit LSN 1 as durable anchor.
+				done1 := make(chan error, 1)
+				go func() {
+					_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kAnchor, Value: []byte("anchor")})
+					done1 <- err
+				}()
+				require.Eventually(t, func() bool {
+					return sh.DurableLSN() >= 1
+				}, 2*time.Second, time.Millisecond)
+				sh.SetCommittedLSN(1)
+				require.NoError(t, <-done1)
+
+				anchorTerm, anchorLSN, _, anchorHash := sh.WALState()
+				require.Equal(t, uint64(1), anchorLSN)
+
+				// Start a writer at LSN 2 that blocks in Finish waiting for commit.
+				staleDone := make(chan error, 1)
+				go func() {
+					_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kTarget, Value: []byte("stale-uncommitted")})
+					staleDone <- err
+				}()
+				require.Eventually(t, func() bool {
+					return sh.DurableLSN() >= 2
+				}, 2*time.Second, time.Millisecond)
+
+				genBefore := sh.stageGen.Load()
+				_, _, _, err := sh.Fence()
+				require.NoError(t, err)
+				if useUnapplied {
+					require.NoError(t, sh.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash))
+				} else {
+					require.NoError(t, sh.TruncateWAL(anchorTerm, anchorLSN, anchorHash))
+					require.NoError(t, sh.RebuildFromWAL(anchorLSN))
+				}
+				require.Greater(t, sh.stageGen.Load(), genBefore)
+
+				// The blocked writer must fail with ErrMutationOutcomeUnknown wrapping ErrFenced.
+				staleErr := <-staleDone
+				require.ErrorIs(t, staleErr, engine.ErrMutationOutcomeUnknown)
+				require.ErrorIs(t, staleErr, engine.ErrFenced)
+
+				// Unfence and commit a replacement write at reused LSN 2.
+				sh.Unfence(anchorTerm)
+				replDone := make(chan error, 1)
+				go func() {
+					_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kTarget, Value: []byte("replacement")})
+					replDone <- err
+				}()
+				require.Eventually(t, func() bool {
+					return sh.DurableLSN() >= 2
+				}, 2*time.Second, time.Millisecond)
+				sh.SetCommittedLSN(2)
+				require.NoError(t, <-replDone)
+
+				_, got, err := sh.Table().Get(ctx, kTarget, nil)
+				require.NoError(t, err)
+				require.Equal(t, []byte("replacement"), got)
+			})
+		}
+	})
+}
+
+func TestKVShardFinishRejectsTermMismatch(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	k1 := kvTestKey(t, kvstore.KindValue, "term-guard", "k1")
+	k2 := kvTestKey(t, kvstore.KindValue, "term-guard", "k2")
+
+	t.Run("direct_finish_after_term_advance_without_fence_or_stagegen_bump", func(t *testing.T) {
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8410)), NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+			c.CommitTracking = true
+		})
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		_, err := sh.AppendTermBarrier(1)
+		require.NoError(t, err)
+
+		curTbl := sh.Table()
+		log := &kvShardLog{shard: sh}
+		log.table.Store(curTbl)
+		staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
+			Op:    kvstore.OpPut,
+			Key:   k1,
+			Meta:  kvstore.Meta{Version: 1, ValueLen: 2},
+			Value: []byte("v1"),
+		}))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), staged.Record.Term)
+
+		// Advance term via SetTerm WITHOUT fencing, changing stageGen, or swapping
+		// the Table so only the term guard in Finish catches the stale write.
+		genBefore := sh.stageGen.Load()
+		sh.SetTerm(2)
+		require.Equal(t, genBefore, sh.stageGen.Load())
+		require.False(t, sh.IsFenced())
+		sh.SetCommittedLSN(staged.LSN)
+
+		err = log.Finish(ctx, staged)
+		require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, engine.ErrFenced)
+	})
+
+	t.Run("commit_wait_wakes_and_rejects_after_term_advance", func(t *testing.T) {
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8411)), NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+			c.CommitTracking = true
+		})
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		_, err := sh.AppendTermBarrier(1)
+		require.NoError(t, err)
+
+		curTbl := sh.Table()
+		log := &kvShardLog{shard: sh}
+		log.table.Store(curTbl)
+		staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
+			Op:    kvstore.OpPut,
+			Key:   k2,
+			Meta:  kvstore.Meta{Version: 1, ValueLen: 2},
+			Value: []byte("v2"),
+		}))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), staged.Record.Term)
+
+		finishDone := make(chan error, 1)
+		go func() {
+			finishDone <- log.Finish(ctx, staged)
+		}()
+
+		// Wait until WAL is durable and Finish is waiting in waitCommittedFor.
+		require.Eventually(t, func() bool {
+			return sh.DurableLSN() >= staged.LSN
+		}, 2*time.Second, time.Millisecond)
+		select {
+		case err := <-finishDone:
+			t.Fatalf("Finish returned before commit/term change: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+
+		// Advance term without fencing or bumping stageGen, then advance commit
+		// to wake waitCommittedFor: stale term check must reject Finish.
+		sh.SetTerm(2)
+		sh.SetCommittedLSN(staged.LSN)
+
+		err = <-finishDone
+		require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, engine.ErrFenced)
+	})
+}
+
+func TestKVShardStageGenDetectsResetTruncateAndInstall(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	kAnchor := kvTestKey(t, kvstore.KindValue, "gen-guard", "anchor")
+	kStale := kvTestKey(t, kvstore.KindValue, "gen-guard", "stale")
+
+	cases := []struct {
+		name string
+		op   func(t *testing.T, sh *KVShard, anchorTerm, anchorLSN, anchorHash uint64)
+	}{
+		{
+			name: "AppendShardReset",
+			op: func(t *testing.T, sh *KVShard, anchorTerm, anchorLSN, anchorHash uint64) {
+				require.NoError(t, sh.AppendShardReset(anchorTerm, anchorLSN, anchorHash))
+			},
+		},
+		{
+			name: "TruncateWAL",
+			op: func(t *testing.T, sh *KVShard, anchorTerm, anchorLSN, anchorHash uint64) {
+				_, _, _, err := sh.Fence()
+				require.NoError(t, err)
+				require.NoError(t, sh.TruncateWAL(anchorTerm, anchorLSN, anchorHash))
+				require.NoError(t, sh.RebuildFromWAL(anchorLSN))
+				sh.Unfence(anchorTerm)
+			},
+		},
+		{
+			name: "TruncateUnappliedSuffix",
+			op: func(t *testing.T, sh *KVShard, anchorTerm, anchorLSN, anchorHash uint64) {
+				_, _, _, err := sh.Fence()
+				require.NoError(t, err)
+				require.NoError(t, sh.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash))
+				sh.Unfence(anchorTerm)
+			},
+		},
+		{
+			name: "SnapshotInstall",
+			op: func(t *testing.T, sh *KVShard, anchorTerm, anchorLSN, anchorHash uint64) {
+				_, _, _, err := sh.Fence()
+				require.NoError(t, err)
+				require.NoError(t, sh.FlushForSnapshot(ctx, anchorLSN, 0))
+				pinned, files, unpin, err := sh.PinSnapshot(anchorLSN)
+				require.NoError(t, err)
+				require.Equal(t, anchorLSN, pinned)
+				defer unpin()
+
+				require.NoError(t, sh.WipeForInstall())
+				buf := make([]byte, 4096)
+				for _, f := range files {
+					for off := int64(0); off < f.Size; {
+						n, rErr := sh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+						if rErr != nil && !errors.Is(rErr, io.EOF) {
+							require.NoError(t, rErr)
+						}
+						if n > 0 {
+							require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+							off += int64(n)
+						}
+						if errors.Is(rErr, io.EOF) {
+							break
+						}
+					}
+					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+				}
+				require.NoError(t, sh.ResetFromSnapshot(anchorTerm, anchorLSN, anchorHash))
+				sh.Unfence(anchorTerm)
+			},
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8420+uint64(idx))), NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+				c.CommitTracking = true
+			})
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+
+			// Commit LSN 1 at term 1 as anchor.
+			_, err := sh.AppendTermBarrier(1)
+			require.NoError(t, err)
+			done1 := make(chan error, 1)
+			go func() {
+				_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kAnchor, Value: []byte("anchor")})
+				done1 <- err
+			}()
+			require.Eventually(t, func() bool {
+				return sh.DurableLSN() >= 2
+			}, 2*time.Second, time.Millisecond)
+			sh.SetCommittedLSN(2)
+			require.NoError(t, <-done1)
+
+			anchorTerm, anchorLSN, _, anchorHash := sh.WALState()
+			require.Equal(t, uint64(1), anchorTerm)
+			require.Equal(t, uint64(2), anchorLSN)
+
+			curTbl := sh.Table()
+			log := &kvShardLog{shard: sh}
+			log.table.Store(curTbl)
+			staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
+				Op:    kvstore.OpPut,
+				Key:   kStale,
+				Meta:  kvstore.Meta{Version: 1, ValueLen: 5},
+				Value: []byte("stale"),
+			}))
+			require.NoError(t, err)
+			genBefore := sh.stageGen.Load()
+
+			// Run the lifecycle mutation keeping the SAME term and leaving the
+			// shard unfenced, then advance committedLSN past staged.LSN.
+			tc.op(t, sh, anchorTerm, anchorLSN, anchorHash)
+			require.Greater(t, sh.stageGen.Load(), genBefore)
+			require.Equal(t, anchorTerm, sh.Term())
+			require.False(t, sh.IsFenced())
+
+			// Even if committedLSN advances to cover staged.LSN (e.g. LSN reuse),
+			// Finish must reject the pre-bump Staged handle.
+			sh.SetCommittedLSN(staged.LSN)
+			err = log.Finish(ctx, staged)
+			require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
+			require.ErrorIs(t, err, engine.ErrFenced)
+		})
+	}
+}
+
+func TestKVShardFinishWithReplicationHookAcrossTruncate(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	kAnchor := kvTestKey(t, kvstore.KindValue, "hook-trunc", "anchor")
+	kTarget := kvTestKey(t, kvstore.KindValue, "hook-trunc", "target")
+
+	for _, commitTracking := range []bool{false, true} {
+		modeName := "commit_on_finish"
+		if commitTracking {
+			modeName = "commit_tracking"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8430)), NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+				c.CommitTracking = commitTracking
+			})
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+
+			// Commit LSN 1 as durable anchor before installing the blocking hook.
+			if commitTracking {
+				done1 := make(chan error, 1)
+				go func() {
+					_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kAnchor, Value: []byte("anchor")})
+					done1 <- err
+				}()
+				require.Eventually(t, func() bool {
+					return sh.DurableLSN() >= 1
+				}, 2*time.Second, time.Millisecond)
+				sh.SetCommittedLSN(1)
+				require.NoError(t, <-done1)
+			} else {
+				_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kAnchor, Value: []byte("anchor")})
+				require.NoError(t, err)
+			}
+
+			anchorTerm, anchorLSN, _, anchorHash := sh.WALState()
+			require.Equal(t, uint64(1), anchorLSN)
+
+			hookEntered := make(chan uint64, 1)
+			hookRelease := make(chan struct{})
+			var blockFirst atomic.Bool
+			blockFirst.Store(true)
+			sh.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+				if blockFirst.CompareAndSwap(true, false) {
+					hookEntered <- rec.LSN
+					<-hookRelease
+				}
+				return nil
+			}))
+
+			// Start writer 1: stages LSN 2 and pauses inside ReplicationHook.OnMutation.
+			staleDone := make(chan error, 1)
+			go func() {
+				_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kTarget, Value: []byte("stale-hook-write")})
+				staleDone <- err
+			}()
+
+			stagedLSN := <-hookEntered
+			require.Equal(t, uint64(2), stagedLSN)
+
+			// While writer 1 is paused in the hook, fence, truncate back to LSN 1,
+			// unfence at the SAME term, and commit a replacement write at reused LSN 2.
+			_, _, _, err := sh.Fence()
+			require.NoError(t, err)
+			require.NoError(t, sh.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash))
+			sh.Unfence(anchorTerm)
+
+			replDone := make(chan error, 1)
+			go func() {
+				_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: kTarget, Value: []byte("replacement-after-truncate")})
+				replDone <- err
+			}()
+			if commitTracking {
+				require.Eventually(t, func() bool {
+					return sh.DurableLSN() >= 2
+				}, 2*time.Second, time.Millisecond)
+				sh.SetCommittedLSN(2)
+			}
+			require.NoError(t, <-replDone)
+
+			// Release writer 1's hook returning nil: post-hook stale check in Finish
+			// must reject writer 1 instead of acknowledging or committing stale state.
+			close(hookRelease)
+			staleErr := <-staleDone
+			require.ErrorIs(t, staleErr, engine.ErrMutationOutcomeUnknown)
+			require.ErrorIs(t, staleErr, engine.ErrFenced)
+
+			_, got, err := sh.Table().Get(ctx, kTarget, nil)
+			require.NoError(t, err)
+			require.Equal(t, []byte("replacement-after-truncate"), got)
+		})
+	}
 }
