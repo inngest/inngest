@@ -34,12 +34,12 @@ const (
 	defaultIdemTombstoneQueue    = 1024
 	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
 	// tombstones when an Idem shard gets a new primary or term.
-	idemRecoveryReemitWindow  = 10 * time.Minute
-	defaultWALReclaimInterval = 30 * time.Second
-	defaultShardReclaimTimeout   = 5 * time.Second
-	minReconcileRetryBackoff     = 250 * time.Millisecond
-	maxReconcileRetryBackoff     = 2 * time.Second
-	defaultTopKSampleRate        = 16
+	idemRecoveryReemitWindow   = 10 * time.Minute
+	defaultWALReclaimInterval  = 30 * time.Second
+	defaultShardReclaimTimeout = 5 * time.Second
+	minReconcileRetryBackoff   = 250 * time.Millisecond
+	maxReconcileRetryBackoff   = 2 * time.Second
+	defaultTopKSampleRate      = 16
 
 	// DefaultRunMaintInterval is the default background maintenance cadence
 	// wired on disk-backed Run shards when NodeConfig.RunMaintInterval == 0.
