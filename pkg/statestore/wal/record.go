@@ -201,7 +201,7 @@ func appendEncodedRecord(dst []byte, rec *Record) []byte {
 	return dst
 }
 
-func decodeRecordAt(raw []byte, off int) (Record, int, error) {
+func decodeRecordAt(raw []byte, off int, zeroCopy bool) (Record, int, error) {
 	if off < 0 || len(raw)-off < recordHeaderSize {
 		return Record{}, 0, errors.New("truncated record header")
 	}
@@ -220,8 +220,14 @@ func decodeRecordAt(raw []byte, off int) (Record, int, error) {
 	}
 	var payload []byte
 	if payloadLen > 0 {
-		payload = make([]byte, payloadLen)
-		copy(payload, raw[bodyOff:bodyOff+payloadLen])
+		if zeroCopy {
+			// Full 3-index slice caps capacity to payloadLen so callers cannot
+			// accidentally overwrite adjacent records via append.
+			payload = raw[bodyOff : bodyOff+payloadLen : bodyOff+payloadLen]
+		} else {
+			payload = make([]byte, payloadLen)
+			copy(payload, raw[bodyOff:bodyOff+payloadLen])
+		}
 	}
 	rec := Record{
 		Type:       recType,

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -709,30 +710,94 @@ type DeletedTombstoneInfo struct {
 	DeletedAtMS    int64
 }
 
+// recentDeleteRing is a fixed-capacity ring buffer of recently deleted
+// global-key tombstones. Memory is allocated lazily on the first global-key
+// deletion and overwrites the oldest entry in O(1) when full.
+type recentDeleteRing struct {
+	buf   []DeletedTombstoneInfo
+	head  int
+	count int
+}
+
+func (r *recentDeleteRing) push(info DeletedTombstoneInfo) {
+	if r.buf == nil {
+		r.buf = make([]DeletedTombstoneInfo, maxRecentDeletedTombstones)
+	}
+	if r.count < len(r.buf) {
+		idx := (r.head + r.count) % len(r.buf)
+		r.buf[idx] = info
+		r.count++
+		return
+	}
+	r.buf[r.head] = info
+	r.head = (r.head + 1) % len(r.buf)
+}
+
+func (r *recentDeleteRing) findLatest(runID ulid.ULID) (DeletedTombstoneInfo, bool) {
+	if r.count == 0 {
+		return DeletedTombstoneInfo{}, false
+	}
+	capN := len(r.buf)
+	for i := r.count - 1; i >= 0; i-- {
+		item := r.buf[(r.head+i)%capN]
+		if item.RunID == runID {
+			return item, true
+		}
+	}
+	return DeletedTombstoneInfo{}, false
+}
+
+func (r *recentDeleteRing) scanSince(sinceMS int64) []DeletedTombstoneInfo {
+	if r.count == 0 {
+		return nil
+	}
+	var out []DeletedTombstoneInfo
+	capN := len(r.buf)
+	for i := 0; i < r.count; i++ {
+		item := r.buf[(r.head+i)%capN]
+		if item.DeletedAtMS >= sinceMS {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (r *recentDeleteRing) snapshot() []DeletedTombstoneInfo {
+	if r.count == 0 {
+		return nil
+	}
+	out := make([]DeletedTombstoneInfo, r.count)
+	capN := len(r.buf)
+	for i := 0; i < r.count; i++ {
+		out[i] = r.buf[(r.head+i)%capN]
+	}
+	return out
+}
+
+func (r *recentDeleteRing) reset() {
+	clear(r.buf)
+	r.buf = nil
+	r.head = 0
+	r.count = 0
+}
+
 func (e *Engine) recordRecentDeletedTombstone(info DeletedTombstoneInfo) {
+	// Most runs have no global idempotency key, and primary tombstone
+	// re-emission only acts on runs with global keys. Return before taking
+	// recentDelMu to eliminate global mutex contention on keyless deletes.
+	if info.GlobalKey.Key == "" && len(info.PrevGlobalKeys) == 0 {
+		return
+	}
+	e.recentDelMu.Lock()
+	e.recentDeletes.push(info)
+	e.recentDelMu.Unlock()
+}
+
+// recentDeletedTombstone returns the newest recorded deletion of runID.
+func (e *Engine) recentDeletedTombstone(runID ulid.ULID) (DeletedTombstoneInfo, bool) {
 	e.recentDelMu.Lock()
 	defer e.recentDelMu.Unlock()
-
-	cutoff := info.DeletedAtMS - recentDeleteMaxAgeMS
-	if len(e.recentDeletes) >= maxRecentDeletedTombstones {
-		// Drop expired entries first; if still full, drop oldest quarter.
-		kept := e.recentDeletes[:0]
-		for _, item := range e.recentDeletes {
-			if item.DeletedAtMS >= cutoff {
-				kept = append(kept, item)
-			}
-		}
-		if len(kept) >= maxRecentDeletedTombstones {
-			drop := len(kept) / 4
-			if drop < 1 {
-				drop = 1
-			}
-			n := copy(kept, kept[drop:])
-			kept = kept[:n]
-		}
-		e.recentDeletes = kept
-	}
-	e.recentDeletes = append(e.recentDeletes, info)
+	return e.recentDeletes.findLatest(runID)
 }
 
 // ScanRecentDeletedTombstones returns all recorded run deletions with
@@ -741,19 +806,22 @@ func (e *Engine) ScanRecentDeletedTombstones(since time.Time) []DeletedTombstone
 	sinceMS := since.UnixMilli()
 	e.recentDelMu.Lock()
 	defer e.recentDelMu.Unlock()
-	if len(e.recentDeletes) == 0 {
-		return nil
-	}
-	var out []DeletedTombstoneInfo
-	for _, item := range e.recentDeletes {
-		if item.DeletedAtMS >= sinceMS {
-			out = append(out, item)
-		}
-	}
-	return out
+	return e.recentDeletes.scanSince(sinceMS)
 }
 
 // --- Thread-safe Follower ApplyReplicated & Shared WAL Record Applier ---
+
+// decodedWALRecord holds a pre-validated, pre-decoded WAL record payload so
+// ApplyReplicatedWithCommit decodes each record once instead of decoding during
+// validation, cloning raw bytes, and decoding again during apply.
+type decodedWALRecord struct {
+	rec         wal.Record
+	runID       ulid.ULID
+	hasRun      bool
+	payload     any
+	borrowed    bool
+	borrowedRaw []byte
+}
 
 func cloneEngineWALRecord(rec wal.Record) wal.Record {
 	if len(rec.Payload) == 0 {
@@ -791,16 +859,23 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	if e.snapshotInstalling.Load() {
 		return ErrFenced
 	}
+
+	headBlocked := len(e.pendingReplicated) > 0 &&
+		e.pendingReplicated[0].rec.Type != wal.RecShardReset &&
+		e.pendingReplicated[0].rec.LSN > leaderCommittedLSN
+
+	var decoded []decodedWALRecord
 	if len(recs) > 0 {
-		if err := e.validateReplicatedPayloads(recs); err != nil {
+		var err error
+		decoded, err = e.decodeReplicatedPayloads(recs, leaderCommittedLSN, headBlocked)
+		if err != nil {
 			return err
 		}
 	}
 
-	hasEligiblePending := len(e.pendingReplicated) > 0 &&
-		(e.pendingReplicated[0].Type == wal.RecShardReset || e.pendingReplicated[0].LSN <= leaderCommittedLSN)
+	hasEligiblePending := len(e.pendingReplicated) > 0 && !headBlocked
 	if len(recs) == 0 && !hasEligiblePending {
-		if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].Type != wal.RecShardReset {
+		if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].rec.Type != wal.RecShardReset {
 			if preCommit := min(leaderCommittedLSN, e.appliedLSN.Load()); preCommit > e.committedLSN.Load() {
 				e.advanceCommittedLSN(preCommit)
 			}
@@ -811,23 +886,23 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	// Collect records that will be applied to in-memory state during this call
 	// so concurrent cold flushes skip only those specific runs while WAL
 	// checkpoints remain capped at appliedLSN.
-	var toApplyPreview []wal.Record
-	for _, rec := range e.pendingReplicated {
+	pendingEligibleEnd := 0
+	for pendingEligibleEnd < len(e.pendingReplicated) {
+		rec := e.pendingReplicated[pendingEligibleEnd].rec
 		if rec.Type != wal.RecShardReset && rec.LSN > leaderCommittedLSN {
 			break
 		}
-		toApplyPreview = append(toApplyPreview, rec)
+		pendingEligibleEnd++
 	}
-	for _, rec := range recs {
-		if rec.ShardID != e.shardID {
-			continue
-		}
-		if rec.Type == wal.RecShardReset || rec.LSN <= leaderCommittedLSN {
-			toApplyPreview = append(toApplyPreview, rec)
+	hasNewEligible := false
+	for i := range decoded {
+		if decoded[i].rec.Type == wal.RecShardReset || decoded[i].rec.LSN <= leaderCommittedLSN {
+			hasNewEligible = true
+			break
 		}
 	}
-	if len(toApplyPreview) > 0 {
-		e.beginApplyingBatch(toApplyPreview)
+	if pendingEligibleEnd > 0 || hasNewEligible {
+		e.beginApplyingDecodedBatch(e.pendingReplicated[:pendingEligibleEnd], decoded, leaderCommittedLSN)
 		defer e.finishApplyingBatch()
 	}
 
@@ -857,14 +932,12 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 			// publish pendingMinLSN BEFORE releasing lifecycleMu so a
 			// concurrent AppendTermBarrier under lifecycleMu.LockAll always
 			// observes the pending floor.
-			for _, rec := range recs {
-				if rec.ShardID != e.shardID {
-					continue
+			for i := range decoded {
+				d := decoded[i]
+				if d.rec.Type == wal.RecShardReset {
+					e.trimPendingAfterLocked(d.rec.LSN)
 				}
-				if rec.Type == wal.RecShardReset {
-					e.trimPendingAfterLocked(rec.LSN)
-				}
-				e.pendingReplicated = append(e.pendingReplicated, cloneEngineWALRecord(rec))
+				e.pendingReplicated = append(e.pendingReplicated, d)
 			}
 			e.syncPendingMinLSNLocked()
 		}
@@ -875,7 +948,13 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	}
 
 	// Step 3: Drain from the front of pendingReplicated only committed records.
-	return e.drainPendingReplicatedLocked(leaderCommittedLSN)
+	err := e.drainPendingReplicatedLocked(leaderCommittedLSN)
+	if err != nil {
+		// If draining stopped early while borrowed records remain queued, detach
+		// them from the caller's input buffers before returning.
+		e.detachPendingBorrowedLocked()
+	}
+	return err
 }
 
 // FlushPendingReplicated drains all remaining durably replicated records in
@@ -892,7 +971,7 @@ func (e *Engine) FlushPendingReplicated() error {
 		return ErrFenced
 	}
 	if len(e.pendingReplicated) > 0 {
-		e.beginApplyingBatch(e.pendingReplicated)
+		e.beginApplyingDecodedBatch(e.pendingReplicated, nil, math.MaxUint64)
 		err := e.drainPendingReplicatedLocked(math.MaxUint64)
 		e.finishApplyingBatch()
 		if err != nil {
@@ -987,7 +1066,7 @@ func (e *Engine) syncPendingMinLSNLocked() {
 		e.pendingMinLSN.Store(0)
 		return
 	}
-	minLSN := e.pendingReplicated[0].LSN
+	minLSN := e.pendingReplicated[0].rec.LSN
 	if minLSN == 0 {
 		// Sentinel 1 maps minLSN-1 == 0 when a zero-LSN record sits at front.
 		minLSN = 1
@@ -1001,14 +1080,12 @@ func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 		return
 	}
 	kept := e.pendingReplicated[:0]
-	for _, rec := range e.pendingReplicated {
-		if rec.LSN <= anchorLSN {
-			kept = append(kept, rec)
+	for _, d := range e.pendingReplicated {
+		if d.rec.LSN <= anchorLSN {
+			kept = append(kept, d)
 		}
 	}
-	for i := len(kept); i < len(e.pendingReplicated); i++ {
-		e.pendingReplicated[i] = wal.Record{}
-	}
+	clear(e.pendingReplicated[len(kept):])
 	if len(kept) == 0 {
 		e.pendingReplicated = nil
 	} else {
@@ -1017,11 +1094,32 @@ func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 	e.syncPendingMinLSNLocked()
 }
 
+func (e *Engine) detachPendingBorrowedLocked() {
+	for i := range e.pendingReplicated {
+		if !e.pendingReplicated[i].borrowed {
+			continue
+		}
+		raw := e.pendingReplicated[i].borrowedRaw
+		meta := e.pendingReplicated[i].rec
+		if len(raw) > 0 {
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			meta.Payload = cp
+		}
+		if owned, err := decodeWALRecord(meta); err == nil {
+			e.pendingReplicated[i] = owned
+		} else {
+			e.pendingReplicated[i].borrowed = false
+			e.pendingReplicated[i].borrowedRaw = nil
+		}
+	}
+}
+
 func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
 	if e.snapshotInstalling.Load() {
 		return ErrFenced
 	}
-	if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].Type != wal.RecShardReset {
+	if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].rec.Type != wal.RecShardReset {
 		if preCommit := min(leaderCommittedLSN, e.appliedLSN.Load()); preCommit > e.committedLSN.Load() {
 			e.advanceCommittedLSN(preCommit)
 		}
@@ -1029,7 +1127,7 @@ func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
 
 	drainCount := 0
 	for drainCount < len(e.pendingReplicated) {
-		rec := e.pendingReplicated[drainCount]
+		rec := e.pendingReplicated[drainCount].rec
 		if rec.Type != wal.RecShardReset && rec.LSN > leaderCommittedLSN {
 			break
 		}
@@ -1045,7 +1143,7 @@ func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
 	ctx := context.Background()
 	applied := 0
 	for applied < drainCount {
-		rec := e.pendingReplicated[applied]
+		d := &e.pendingReplicated[applied]
 		if e.closed.Load() {
 			e.consumePendingLocked(applied)
 			return ErrEngineClosed
@@ -1054,24 +1152,24 @@ func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
 			e.consumePendingLocked(applied)
 			return ErrFenced
 		}
-		if err := e.applyWALRecord(ctx, rec, e.catchupColdFlushedLSN, false, false); err != nil {
+		if err := e.applyDecodedWALRecord(ctx, d, e.catchupColdFlushedLSN, false, false); err != nil {
 			e.consumePendingLocked(applied)
 			return err
 		}
-		if rec.Type == wal.RecShardReset {
+		if d.rec.Type == wal.RecShardReset {
 			e.catchupColdFlushedLSN = nil
 			e.catchupColdMaxFlushedLSN = 0
-			e.term.Store(rec.Term)
-			e.appliedLSN.Store(rec.LSN)
-			e.committedLSN.Store(rec.LSN)
+			e.term.Store(d.rec.Term)
+			e.appliedLSN.Store(d.rec.LSN)
+			e.committedLSN.Store(d.rec.LSN)
 			e.broadcastCommitWaiters()
 		} else {
-			if e.catchupColdFlushedLSN != nil && rec.LSN > e.catchupColdMaxFlushedLSN {
+			if e.catchupColdFlushedLSN != nil && d.rec.LSN > e.catchupColdMaxFlushedLSN {
 				e.catchupColdFlushedLSN = nil
 				e.catchupColdMaxFlushedLSN = 0
 			}
-			e.advanceAppliedLSN(rec.LSN)
-			e.advanceCommittedLSN(rec.LSN)
+			e.advanceAppliedLSN(d.rec.LSN)
+			e.advanceCommittedLSN(d.rec.LSN)
 		}
 		applied++
 		// a test runs background work here, between two records of one batch.
@@ -1093,73 +1191,169 @@ func (e *Engine) consumePendingLocked(n int) {
 		return
 	}
 	copy(e.pendingReplicated, e.pendingReplicated[n:])
-	for i := rem; i < len(e.pendingReplicated); i++ {
-		e.pendingReplicated[i] = wal.Record{}
-	}
+	clear(e.pendingReplicated[rem:])
 	e.pendingReplicated = e.pendingReplicated[:rem]
 	e.syncPendingMinLSNLocked()
 }
 
-func (e *Engine) validateReplicatedPayloads(recs []wal.Record) error {
+func (e *Engine) decodeReplicatedPayloads(recs []wal.Record, leaderCommittedLSN uint64, headBlocked bool) ([]decodedWALRecord, error) {
 	seenReset := false
+	out := make([]decodedWALRecord, 0, len(recs))
+	blocked := headBlocked
 	for _, rec := range recs {
 		if rec.ShardID != e.shardID {
 			continue
 		}
 		if seenReset {
-			return fmt.Errorf("%w: trailing record after shard reset at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+			return nil, fmt.Errorf("%w: trailing record after shard reset at lsn %d", wal.ErrInvalidRecord, rec.LSN)
 		}
 		if rec.Type == wal.RecShardReset {
 			seenReset = true
+			out = append(out, decodedWALRecord{
+				rec: wal.Record{
+					Type:       rec.Type,
+					ShardID:    rec.ShardID,
+					Term:       rec.Term,
+					LSN:        rec.LSN,
+					PrefixHash: rec.PrefixHash,
+				},
+			})
 			continue
 		}
-		if err := validateWALRecordPayload(rec); err != nil {
-			return err
+		willBuffer := blocked || rec.LSN > leaderCommittedLSN
+		if rec.LSN > leaderCommittedLSN {
+			blocked = true
 		}
+		var (
+			d   decodedWALRecord
+			err error
+		)
+		if willBuffer && len(rec.Payload) > 0 {
+			// Clone payload once before decoding so the queued decoded record
+			// never retains references into the caller's RPC buffer.
+			owned := cloneEngineWALRecord(rec)
+			d, err = decodeWALRecord(owned)
+		} else {
+			d, err = decodeWALRecord(rec)
+			if err == nil && len(rec.Payload) > 0 {
+				d.borrowed = true
+				d.borrowedRaw = rec.Payload
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
 	}
-	return nil
+	return out, nil
 }
 
-func validateWALRecordPayload(rec wal.Record) error {
+func decodeWALRecord(rec wal.Record) (decodedWALRecord, error) {
+	meta := wal.Record{
+		Type:       rec.Type,
+		ShardID:    rec.ShardID,
+		Term:       rec.Term,
+		LSN:        rec.LSN,
+		PrefixHash: rec.PrefixHash,
+	}
+	d := decodedWALRecord{rec: meta}
 	switch rec.Type {
 	case 0:
-		return fmt.Errorf("%w: zero record type at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+		return decodedWALRecord{}, fmt.Errorf("%w: zero record type at lsn %d", wal.ErrInvalidRecord, rec.LSN)
 	case wal.RecShardReset, wal.RecShardTruncate:
-		return nil
+		return d, nil
 	case wal.RecTermBarrier:
-		_, err := wal.DecodeTermBarrier(rec.Payload)
-		return err
+		tb, err := wal.DecodeTermBarrier(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.payload = tb
+		return d, nil
 	case wal.RecCheckpoint, wal.RecClaimFinalization, wal.RecReleaseFinalization:
-		return nil
+		return d, nil
 	case wal.RecCreateRun:
-		_, err := decodeWALCreateRun(rec.Payload)
-		return err
+		dec, err := decodeWALCreateRun(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.Req.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecSaveStep:
-		_, err := decodeWALSaveStep(rec.Payload)
-		return err
+		dec, err := decodeWALSaveStep(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecSavePending:
-		_, err := decodeWALSavePending(rec.Payload)
-		return err
+		dec, err := decodeWALSavePending(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecUpdateMeta:
-		_, err := decodeWALUpdateMeta(rec.Payload)
-		return err
+		dec, err := decodeWALUpdateMeta(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecIncrementMetaSize:
-		_, err := decodeWALIncrementMetaSize(rec.Payload)
-		return err
+		dec, err := decodeWALIncrementMetaSize(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecDeleteRun:
-		_, err := decodeWALDeleteRun(rec.Payload)
-		return err
+		dec, err := decodeWALDeleteRun(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecDeferOp:
-		_, err := decodeWALSubRecordOp(rec.Payload)
-		return err
+		dec, err := decodeWALSubRecordOp(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecInboxOp:
-		_, err := decodeWALMailboxOp(rec.Payload)
-		return err
+		dec, err := decodeWALMailboxOp(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	case wal.RecMigrateRun:
-		_, err := decodeWALMigrateRun(rec.Payload)
-		return err
+		dec, err := decodeWALMigrateRun(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.Req.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
 	default:
-		return nil
+		return d, nil
 	}
 }
 
@@ -1275,10 +1469,10 @@ func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
 	return nil
 }
 
-// applyWALRecord applies a single WAL record to in-memory engine state using an
-// explicit stack-allocated replayCtx passed through ctx (never mutating shared
-// replay fields on Engine). Used by startup recovery, RebuildFromWAL, and
-// follower ApplyReplicated.
+// applyWALRecord decodes and applies a single WAL record to in-memory engine
+// state using an explicit stack-allocated replayCtx passed through ctx (never
+// mutating shared replay fields on Engine). Used by startup recovery and
+// RebuildFromWAL.
 func (e *Engine) applyWALRecord(
 	baseCtx context.Context,
 	rec wal.Record,
@@ -1293,16 +1487,35 @@ func (e *Engine) applyWALRecord(
 		e.term.Store(rec.Term)
 		return nil
 	}
+	d, err := decodeWALRecord(rec)
+	if err != nil {
+		return err
+	}
+	return e.applyDecodedWALRecord(baseCtx, &d, coldFlushedLSN, skipTombFlush, holdLifecycle)
+}
+
+func (e *Engine) applyDecodedWALRecord(
+	baseCtx context.Context,
+	d *decodedWALRecord,
+	coldFlushedLSN map[ulid.ULID]uint64,
+	skipTombFlush bool,
+	holdLifecycle bool,
+) error {
+	rec := d.rec
+	if rec.ShardID != e.shardID {
+		return nil
+	}
+	if rec.Type == wal.RecShardReset {
+		e.term.Store(rec.Term)
+		return nil
+	}
 	if rec.Term > e.term.Load() {
 		e.term.Store(rec.Term)
 	}
 
 	switch rec.Type {
 	case wal.RecTermBarrier:
-		tb, err := wal.DecodeTermBarrier(rec.Payload)
-		if err != nil {
-			return err
-		}
+		tb := d.payload.(wal.TermBarrierPayload)
 		if tb.Term > e.term.Load() {
 			e.term.Store(tb.Term)
 		}
@@ -1314,10 +1527,7 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecCreateRun:
-		dec, err := decodeWALCreateRun(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALCreateRun)
 		runID := dec.Req.ID
 		expiresAtMS := dec.IdemExpiresAtMS
 		if expiresAtMS <= 0 {
@@ -1336,17 +1546,14 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		_, err = e.CreateRecord(withReplayCtx(baseCtx, &rc), dec.Req)
+		_, err := e.CreateRecord(withReplayCtx(baseCtx, &rc), dec.Req)
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
 		return nil
 
 	case wal.RecSaveStep:
-		dec, err := decodeWALSaveStep(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALSaveStep)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1354,7 +1561,7 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		sctx := withReplayCtx(baseCtx, &rc)
-		_, err = e.AppendItem(sctx, statestore.AppendItemReq{
+		_, err := e.AppendItem(sctx, statestore.AppendItemReq{
 			ID:            dec.ID,
 			ItemID:        dec.StepID,
 			Data:          dec.Data,
@@ -1370,61 +1577,49 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecSavePending:
-		dec, err := decodeWALSavePending(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALSavePending)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.SetPending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
+		err := e.SetPending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
 
 	case wal.RecUpdateMeta:
-		dec, err := decodeWALUpdateMeta(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALUpdateMeta)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.UpdateRecordMeta(withReplayCtx(baseCtx, &rc), dec.ID, dec.Patch)
+		err := e.UpdateRecordMeta(withReplayCtx(baseCtx, &rc), dec.ID, dec.Patch)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
 
 	case wal.RecIncrementMetaSize:
-		dec, err := decodeWALIncrementMetaSize(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALIncrementMetaSize)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.IncrementMetaSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
+		err := e.IncrementMetaSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
 
 	case wal.RecDeleteRun:
-		dec, err := decodeWALDeleteRun(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALDeleteRun)
 		if !dec.SkipOutbox {
 			expMS := dec.IdemExpiresAtMS
 			if expMS == 0 && len(dec.Tombs) > 0 {
@@ -1486,10 +1681,7 @@ func (e *Engine) applyWALRecord(
 		})
 
 	case wal.RecDeferOp:
-		dec, err := decodeWALSubRecordOp(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALSubRecordOp)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1499,7 +1691,7 @@ func (e *Engine) applyWALRecord(
 		dctx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
 		case subRecSubPut:
-			err = e.PutSubRecord(dctx, dec.ID, dec.PutReq)
+			err := e.PutSubRecord(dctx, dec.ID, dec.PutReq)
 			if err != nil &&
 				!errors.Is(err, statestore.ErrNotFound) &&
 				!errors.Is(err, statestore.ErrLimitExceeded) &&
@@ -1507,7 +1699,7 @@ func (e *Engine) applyWALRecord(
 				return err
 			}
 		case subRecSubSetStatus:
-			err = e.SetSubRecordStatus(dctx, dec.ID, dec.Key, dec.Status, dec.DropPayload)
+			err := e.SetSubRecordStatus(dctx, dec.ID, dec.Key, dec.Status, dec.DropPayload)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) && !errors.Is(err, statestore.ErrSubRecordNotFound) {
 				return err
 			}
@@ -1515,10 +1707,7 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecInboxOp:
-		dec, err := decodeWALMailboxOp(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALMailboxOp)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1528,7 +1717,7 @@ func (e *Engine) applyWALRecord(
 		ictx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
 		case mailboxSubSaveItem:
-			_, err = e.SaveMailboxItem(ictx, dec.ID, dec.Append)
+			_, err := e.SaveMailboxItem(ictx, dec.ID, dec.Append)
 			if err != nil &&
 				!errors.Is(err, statestore.ErrNotFound) &&
 				!errors.Is(err, statestore.ErrMailboxClosed) &&
@@ -1538,22 +1727,22 @@ func (e *Engine) applyWALRecord(
 				return err
 			}
 		case mailboxSubRecordWait:
-			_, err = e.RecordMailboxWait(ictx, dec.ID, dec.Wait)
+			_, err := e.RecordMailboxWait(ictx, dec.ID, dec.Wait)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case mailboxSubTimeoutWait:
-			_, err = e.TimeoutMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID, dec.Data)
+			_, err := e.TimeoutMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID, dec.Data)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case mailboxSubClose:
-			_, _, err = e.CloseMailbox(ictx, dec.ID, dec.Closing)
+			_, _, err := e.CloseMailbox(ictx, dec.ID, dec.Closing)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case mailboxSubDeleteWait:
-			err = e.DeleteMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID)
+			err := e.DeleteMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
@@ -1561,10 +1750,7 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecMigrateRun:
-		dec, err := decodeWALMigrateRun(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALMigrateRun)
 		runID := dec.Req.ID
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[runID]; ok && rec.LSN <= fLSN {
@@ -2258,7 +2444,7 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	e.tombMu.Unlock()
 
 	e.recentDelMu.Lock()
-	e.recentDeletes = nil
+	e.recentDeletes.reset()
 	e.recentDelMu.Unlock()
 
 	e.catchupColdFlushedLSN = nil
@@ -2291,7 +2477,7 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	}
 
 	e.recentDelMu.Lock()
-	prevRecentDeletes := e.recentDeletes
+	prevRecentDeletes := e.recentDeletes.snapshot()
 	e.recentDelMu.Unlock()
 
 	if err := e.resetInMemoryStateAllLocked(); err != nil {
@@ -2322,7 +2508,9 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 		}
 		if len(kept) > 0 {
 			e.recentDelMu.Lock()
-			e.recentDeletes = kept
+			for _, item := range kept {
+				e.recentDeletes.push(item)
+			}
 			e.recentDelMu.Unlock()
 		}
 	}
@@ -3295,48 +3483,37 @@ func (e *Engine) retainCatchupColdDedup(
 // walRecordRunID extracts the target RunID directly from a WAL record payload
 // without full decoding. Returns ok=false for non-run records (such as term
 // barriers, checkpoints, or finalization claims).
-func walRecordRunID(rec wal.Record) (ulid.ULID, bool) {
-	var off int
-	switch rec.Type {
-	case wal.RecCreateRun,
-		wal.RecSaveStep,
-		wal.RecSavePending,
-		wal.RecUpdateMeta,
-		wal.RecIncrementMetaSize,
-		wal.RecDeleteRun,
-		wal.RecMigrateRun:
-		off = 1 + 8
-	case wal.RecDeferOp, wal.RecInboxOp:
-		off = 1 + 1 + 8
-	default:
-		return ulid.ULID{}, false
-	}
-	if len(rec.Payload) < off+16 || rec.Payload[0] != walPayloadVersion {
-		return ulid.ULID{}, false
-	}
-	var rid ulid.ULID
-	copy(rid[:], rec.Payload[off:off+16])
-	return rid, true
-}
-
-func (e *Engine) beginApplyingBatch(recs []wal.Record) {
+func (e *Engine) beginApplyingDecodedBatch(pendingEligible []decodedWALRecord, newRecs []decodedWALRecord, leaderCommittedLSN uint64) {
 	e.applyingRunsMu.Lock()
 	if e.applyingRuns == nil {
-		e.applyingRuns = make(map[ulid.ULID]struct{}, len(recs))
+		e.applyingRuns = make(map[ulid.ULID]struct{}, len(pendingEligible)+len(newRecs))
 	} else {
 		clear(e.applyingRuns)
 	}
 	e.applyingAllRuns = false
-	for _, rec := range recs {
-		if rec.ShardID != e.shardID {
-			continue
-		}
-		if rec.Type == wal.RecShardReset {
+	for i := range pendingEligible {
+		d := &pendingEligible[i]
+		if d.rec.Type == wal.RecShardReset {
 			e.applyingAllRuns = true
 			break
 		}
-		if rid, ok := walRecordRunID(rec); ok {
-			e.applyingRuns[rid] = struct{}{}
+		if d.hasRun {
+			e.applyingRuns[d.runID] = struct{}{}
+		}
+	}
+	if !e.applyingAllRuns {
+		for i := range newRecs {
+			d := &newRecs[i]
+			if d.rec.Type != wal.RecShardReset && d.rec.LSN > leaderCommittedLSN {
+				continue
+			}
+			if d.rec.Type == wal.RecShardReset {
+				e.applyingAllRuns = true
+				break
+			}
+			if d.hasRun {
+				e.applyingRuns[d.runID] = struct{}{}
+			}
 		}
 	}
 	e.applyingRunsMu.Unlock()
@@ -3498,7 +3675,132 @@ func (e *Engine) waitColdDeleteEpochCtx(ctx context.Context, epoch uint64) error
 	return nil
 }
 
-const telemetryWindowSize = 64
+const (
+	telemetryWindowSize       = 64
+	telemetryStripes          = 64
+	telemetryStripeMask       = telemetryStripes - 1
+	telemetrySamplesPerStripe = 4
+	telemetryUSBits           = 32
+	telemetryUSMask           = (uint64(1) << telemetryUSBits) - 1
+)
+
+// telemetryStripe packs a stripe's in-flight mutation count and its 4 most
+// recent apply latency samples onto a single 64-byte cache line so parallel
+// primary mutations on distinct runs touch disjoint cache lines.
+type telemetryStripe struct {
+	inFlight atomic.Int64
+	count    atomic.Uint64
+	samples  [telemetrySamplesPerStripe]atomic.Uint64
+	_        [16]byte
+}
+
+// Compile-time assertion: telemetryStripe MUST be exactly 64 bytes (1 cache line).
+var _ [64]byte = [unsafe.Sizeof(telemetryStripe{})]byte{}
+
+func telemetryStripeFor(id ulid.ULID) uint32 {
+	// ULID bytes 6..15 are random entropy; mix the last two bytes for uniform
+	// distribution across all 64 stripes without reading Engine.index.
+	return (uint32(id[15]) ^ uint32(id[14])) & telemetryStripeMask
+}
+
+func (e *Engine) enterMutation(stripe uint32) {
+	e.telemetry[stripe&telemetryStripeMask].inFlight.Add(1)
+}
+
+func (e *Engine) leaveMutation(stripe uint32, startMono time.Duration) {
+	st := &e.telemetry[stripe&telemetryStripeMask]
+	st.inFlight.Add(-1)
+	now := e.clock.MonoNow()
+	d := now - startMono
+	if d < 0 {
+		d = 0
+	}
+	us := uint64(d / time.Microsecond)
+	if us > telemetryUSMask {
+		us = telemetryUSMask
+	}
+	tsMS := uint64(max(now/time.Millisecond, 0))
+	packed := (tsMS << telemetryUSBits) | us
+	idx := st.count.Add(1) - 1
+	st.samples[idx&(telemetrySamplesPerStripe-1)].Store(packed)
+}
+
+func (e *Engine) inFlightMutationCount() int64 {
+	var total int64
+	for i := range e.telemetry {
+		total += e.telemetry[i].inFlight.Load()
+	}
+	if total < 0 {
+		return 0
+	}
+	return total
+}
+
+func (e *Engine) applyLatencyP99US() uint64 {
+	type latSample struct {
+		tsMS uint32
+		us   uint64
+	}
+	var all [telemetryStripes * telemetrySamplesPerStripe]latSample
+	total := 0
+	for i := range e.telemetry {
+		st := &e.telemetry[i]
+		n := st.count.Load()
+		if n == 0 {
+			continue
+		}
+		if n > telemetrySamplesPerStripe {
+			n = telemetrySamplesPerStripe
+		}
+		for j := uint64(0); j < n; j++ {
+			packed := st.samples[j].Load()
+			all[total] = latSample{
+				tsMS: uint32(packed >> telemetryUSBits),
+				us:   packed & telemetryUSMask,
+			}
+			total++
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	// If more than telemetryWindowSize samples exist across stripes, keep the
+	// newest telemetryWindowSize samples by monotonic millisecond timestamp so
+	// stale slow samples on idle stripes cannot pin P99 indefinitely.
+	if total > telemetryWindowSize {
+		for i := 1; i < total; i++ {
+			v := all[i]
+			j := i - 1
+			for j >= 0 && int32(v.tsMS-all[j].tsMS) > 0 {
+				all[j+1] = all[j]
+				j--
+			}
+			all[j+1] = v
+		}
+		total = telemetryWindowSize
+	}
+	var buf [telemetryWindowSize]uint64
+	for i := 0; i < total; i++ {
+		buf[i] = all[i].us
+	}
+	for i := 1; i < total; i++ {
+		v := buf[i]
+		j := i - 1
+		for j >= 0 && buf[j] > v {
+			buf[j+1] = buf[j]
+			j--
+		}
+		buf[j+1] = v
+	}
+	p99Idx := (total*99+99)/100 - 1
+	if p99Idx < 0 {
+		p99Idx = 0
+	}
+	if p99Idx >= total {
+		p99Idx = total - 1
+	}
+	return buf[p99Idx]
+}
 
 // latencyRing is a fixed-size, lock-free sliding window for computing P99
 // latency in microseconds with zero heap allocations.
@@ -3556,12 +3858,9 @@ type EngineTelemetry struct {
 // Telemetry returns a point-in-time snapshot of local mutation apply P99
 // latency, cold disk read P99 latency, and active in-flight mutation count.
 func (e *Engine) Telemetry() EngineTelemetry {
-	depth := e.inFlightMutations.Load()
-	if depth < 0 {
-		depth = 0
-	}
+	depth := e.inFlightMutationCount()
 	return EngineTelemetry{
-		LocalApplyP99US: e.applyLatency.p99US(),
+		LocalApplyP99US: e.applyLatencyP99US(),
 		DiskReadP99US:   e.coldReadLatency.p99US(),
 		QueueDepth:      uint32(depth),
 	}
@@ -3573,11 +3872,6 @@ func (e *Engine) recordDurationUS(ring *latencyRing, start time.Duration) {
 		d = 0
 	}
 	ring.recordUS(uint64(d / time.Microsecond))
-}
-
-func (e *Engine) endPrimaryMutation(startMono time.Duration) {
-	e.inFlightMutations.Add(-1)
-	e.recordDurationUS(&e.applyLatency, startMono)
 }
 
 func (e *Engine) coldReadRun(loc cold.ColdLoc) (*cold.ColdRunData, error) {

@@ -342,7 +342,7 @@ type Node struct {
 
 	mu                     sync.RWMutex
 	replicas               map[uint32]*mountedShard
-	table                  *Table
+	tablePtr               atomic.Pointer[Table]
 	reconciledVer          uint64
 	reconcileFailVer       uint64
 	reconcileNextRetryMono time.Duration
@@ -622,11 +622,7 @@ func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) 
 		}
 	}
 	if err == nil && tbl != nil {
-		n.mu.Lock()
-		if n.table == nil || tbl.Version > n.table.Version {
-			n.table = tbl
-		}
-		n.mu.Unlock()
+		n.advanceTable(tbl, false)
 	}
 	return tbl, err
 }
@@ -790,8 +786,8 @@ func (n *Node) triggerAsyncReconcile(tbl *Table) {
 			}
 			n.mu.RLock()
 			var next *Table
-			if !n.closed && n.table != nil && n.table.Version > n.reconciledVer {
-				next = n.table
+			if curTbl := n.tablePtr.Load(); !n.closed && curTbl != nil && curTbl.Version > n.reconciledVer {
+				next = curTbl
 			}
 			n.mu.RUnlock()
 			if next == nil || next.Version <= cur.Version {
@@ -808,11 +804,11 @@ func (n *Node) triggerAsyncReconcile(tbl *Table) {
 func (n *Node) maybeRetryReconcile() {
 	nowMono := n.clock.MonoNow()
 	n.mu.RLock()
-	if n.closed || n.table == nil {
+	tbl := n.tablePtr.Load()
+	if n.closed || tbl == nil {
 		n.mu.RUnlock()
 		return
 	}
-	tbl := n.table
 	if n.reconcileFailVer == tbl.Version && nowMono < n.reconcileNextRetryMono {
 		n.mu.RUnlock()
 		return
@@ -1046,8 +1042,8 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		replicas = append(replicas, ms)
 	}
 	var knownVer uint64
-	if n.table != nil {
-		knownVer = n.table.Version
+	if curTbl := n.tablePtr.Load(); curTbl != nil {
+		knownVer = curTbl.Version
 	}
 	n.mu.RUnlock()
 
@@ -1104,9 +1100,10 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 
 	var adoptedTable *Table
 	n.mu.Lock()
-	if reply.Table != nil && (n.table == nil || reply.Table.Version > n.table.Version) {
-		n.table = reply.Table
-		adoptedTable = reply.Table
+	if reply.Table != nil {
+		if _, installed := n.advanceTable(reply.Table, false); installed {
+			adoptedTable = reply.Table
+		}
 	}
 	if reply.RaftLeaderNowMS > n.lastLeaderNowMS {
 		n.lastLeaderNowMS = reply.RaftLeaderNowMS
@@ -1241,12 +1238,12 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.mu.Unlock()
 		return nil
 	}
-	if tbl.Version > 0 && n.table != nil && n.table.Version > tbl.Version {
+	if curTbl := n.tablePtr.Load(); tbl.Version > 0 && curTbl != nil && curTbl.Version > tbl.Version {
 		// Reconcile the freshest known table rather than letting a delayed
 		// caller (e.g. an async SendReport goroutine) regress replicas.
-		tbl = n.table
-	} else if n.table == nil || tbl.Version >= n.table.Version {
-		n.table = tbl
+		tbl = curTbl
+	} else if curTbl == nil || tbl.Version >= curTbl.Version {
+		n.advanceTable(tbl, true)
 	}
 	leaderNowMS := n.lastLeaderNowMS
 	existing := make(map[uint32]*mountedShard, len(n.replicas))
@@ -1879,21 +1876,38 @@ func (n *Node) Close() error {
 	return firstErr
 }
 
+// advanceTable atomically advances n.tablePtr to tbl when tbl has a higher
+// version than the current table (or equal version when allowEqual is true).
+func (n *Node) advanceTable(tbl *Table, allowEqual bool) (*Table, bool) {
+	if tbl == nil {
+		return n.tablePtr.Load(), false
+	}
+	for {
+		cur := n.tablePtr.Load()
+		if cur != nil {
+			if tbl.Version < cur.Version || (!allowEqual && tbl.Version == cur.Version) {
+				return cur, false
+			}
+		}
+		if n.tablePtr.CompareAndSwap(cur, tbl) {
+			return tbl, true
+		}
+	}
+}
+
 func (n *Node) currentTable() *Table {
-	var coordTbl *Table
-	if n.coord != nil {
-		coordTbl = n.coord.Table()
+	cur := n.tablePtr.Load()
+	if n.coord == nil {
+		return cur
 	}
-	n.mu.Lock()
-	if coordTbl != nil && coordTbl.Version > 0 && (n.table == nil || coordTbl.Version > n.table.Version) {
-		n.table = coordTbl
+	coordTbl := n.coord.Table()
+	if coordTbl != nil && coordTbl.Version > 0 && (cur == nil || coordTbl.Version > cur.Version) {
+		cur, _ = n.advanceTable(coordTbl, false)
 	}
-	best := n.table
-	if best == nil {
-		best = coordTbl
+	if cur == nil {
+		return coordTbl
 	}
-	n.mu.Unlock()
-	return best
+	return cur
 }
 
 func (n *Node) resolveNodeAddrCurrent(nodeID string) string {

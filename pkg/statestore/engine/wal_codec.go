@@ -72,6 +72,25 @@ func readBytes32(src []byte, off int) ([]byte, int, error) {
 	return cp, off + int(n), nil
 }
 
+// readBytes32View returns a zero-copy 3-index subslice of src without
+// allocating. Callers must ensure src remains immutable for the lifetime of the
+// returned slice (or clone the source payload once before decoding).
+func readBytes32View(src []byte, off int) ([]byte, int, error) {
+	if len(src)-off < 4 {
+		return nil, off, ErrCorruptFrame
+	}
+	n := uint64(binary.LittleEndian.Uint32(src[off : off+4]))
+	off += 4
+	if n > uint64(len(src)-off) {
+		return nil, off, ErrCorruptFrame
+	}
+	if n == 0 {
+		return nil, off, nil
+	}
+	end := off + int(n)
+	return src[off:end:end], end, nil
+}
+
 func readUint64(src []byte, off int) (uint64, int, error) {
 	if len(src)-off < 8 {
 		return 0, off, ErrCorruptFrame
@@ -188,15 +207,15 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 		return decodedWALCreateRun{}, err
 	}
 
-	metaAux, off, err := readBytes32(src, off)
+	metaAux, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	encEvents, off, err := readBytes32(src, off)
+	encEvents, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	encStepInputs, off, err := readBytes32(src, off)
+	encStepInputs, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
@@ -252,7 +271,7 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 			if err != nil {
 				return decodedWALCreateRun{}, err
 			}
-			raw, nextOff, err := readBytes32(src, nextOff)
+			raw, nextOff, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALCreateRun{}, err
 			}
@@ -351,7 +370,7 @@ func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
-	data, off, err := readBytes32(src, off)
+	data, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
@@ -522,7 +541,7 @@ func decodeWALUpdateMeta(src []byte) (decodedWALUpdateMeta, error) {
 		off = nextOff
 	}
 	if flags&walMetaPatchReplaceBody != 0 {
-		body, _, err := readBytes32(src, off)
+		body, _, err := readBytes32View(src, off)
 		if err != nil {
 			return decodedWALUpdateMeta{}, err
 		}
@@ -848,14 +867,14 @@ func decodeWALSubRecordOp(src []byte) (decodedWALSubRecordOp, error) {
 		nextOff++
 		var meta []byte
 		if hasMeta {
-			m, n2, err := readBytes32(src, nextOff)
+			m, n2, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALSubRecordOp{}, err
 			}
 			meta = m
 			nextOff = n2
 		}
-		payload, nextOff, err := readBytes32(src, nextOff)
+		payload, nextOff, err := readBytes32View(src, nextOff)
 		if err != nil {
 			return decodedWALSubRecordOp{}, err
 		}
@@ -1034,7 +1053,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
-		val, nextOff, err := readBytes32(src, nextOff)
+		val, nextOff, err := readBytes32View(src, nextOff)
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
@@ -1060,7 +1079,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 		}
 		return res, nil
 	case mailboxSubRecordWait:
-		enc, _, err := readBytes32(src, off)
+		enc, _, err := readBytes32View(src, off)
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
@@ -1081,7 +1100,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
-		data, _, err := readBytes32(src, nextOff)
+		data, _, err := readBytes32View(src, nextOff)
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
@@ -1300,15 +1319,15 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		return decodedWALMigrateRun{}, err
 	}
 
-	metaAux, off, err := readBytes32(src, off)
+	metaAux, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	encEvents, off, err := readBytes32(src, off)
+	encEvents, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	encStepInputs, off, err := readBytes32(src, off)
+	encStepInputs, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
@@ -1363,7 +1382,7 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
-			v, nextOff, err := readBytes32(src, nextOff)
+			v, nextOff, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
@@ -1448,14 +1467,14 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			nextOff++
 			var meta []byte
 			if hasMeta {
-				m, n2, err := readBytes32(src, nextOff)
+				m, n2, err := readBytes32View(src, nextOff)
 				if err != nil {
 					return decodedWALMigrateRun{}, err
 				}
 				meta = m
 				nextOff = n2
 			}
-			payload, nextOff, err := readBytes32(src, nextOff)
+			payload, nextOff, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
@@ -1470,7 +1489,7 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		}
 	}
 
-	encMailbox, off, err := readBytes32(src, off)
+	encMailbox, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}

@@ -366,7 +366,7 @@ type Engine struct {
 	replayActive          atomic.Int32
 	inWALRecovery         atomic.Bool
 	recentDelMu           sync.Mutex
-	recentDeletes         []DeletedTombstoneInfo
+	recentDeletes         recentDeleteRing
 
 	// Catchup cold-dedup state preserved across ResetFromColdSnapshot -> ApplyReplicated
 	// (protected by applyMu).
@@ -375,15 +375,17 @@ type Engine struct {
 
 	// Unapplied durable replicated records buffered on followers until
 	// LeaderCommittedLSN advances or promotion flushes them (protected by applyMu).
-	pendingReplicated []wal.Record
-	// pendingMinLSN mirrors pendingReplicated[0].LSN (or 1 when front LSN is 0;
+	pendingReplicated []decodedWALRecord
+	// pendingMinLSN mirrors pendingReplicated[0].rec.LSN (or 1 when front LSN is 0;
 	// 0 when pendingReplicated is empty) so checkpoint/tombstone/barrier paths
 	// can atomically clamp strictly below the first unapplied record.
 	pendingMinLSN atomic.Uint64
 
-	// Run age at Delete histogram buckets for canary FlushAge tuning:
+	// Run age at Delete histogram buckets for canary FlushAge tuning, striped
+	// across 64 cache lines ([8]atomic.Uint64 == 64B per stripe) to eliminate
+	// cache-line bouncing on parallel Deletes:
 	// [0]<=1s, [1]<=10s, [2]<=60s, [3]<=5m, [4]<=15m, [5]<=1h, [6]<=24h, [7]>24h.
-	runAgeAtDelete [8]atomic.Uint64
+	runAgeAtDelete [telemetryStripes][8]atomic.Uint64
 
 	recovery recoveryStats
 
@@ -445,11 +447,11 @@ type Engine struct {
 	coldDelCond         *sync.Cond
 	coldDelEpoch        atomic.Uint64
 
-	// Slow-primary telemetry (fixed-size lock-free sliding windows and active
-	// primary mutation counter).
-	inFlightMutations atomic.Int32
-	applyLatency      latencyRing
-	coldReadLatency   latencyRing
+	// Slow-primary telemetry: 64 cache-line-padded stripes combining in-flight
+	// primary mutation counts and apply latency samples so parallel mutations
+	// touch disjoint cache lines, plus cold disk read latency ring.
+	telemetry       [telemetryStripes]telemetryStripe
+	coldReadLatency latencyRing
 
 	// Per-block Tombstone GC and unpersisted cold-delete tracking (leaf lock).
 	userCanReclaimTomb     func(slotIdx uint32, ent *RunIndexEntry) bool
@@ -1047,6 +1049,9 @@ func (e *Engine) walRetainedBytes(wst wal.Stats) int64 {
 	if e.wal == nil {
 		return 0
 	}
+	if e.wal.PerShardLSN() {
+		return e.wal.ShardRetainedBytes(e.shardID)
+	}
 	return wst.CurrentDiskBytes
 }
 
@@ -1055,8 +1060,10 @@ func (e *Engine) walRetainedBytes(wst wal.Stats) int64 {
 // [0]<=1s, [1]<=10s, [2]<=60s, [3]<=5m, [4]<=15m, [5]<=1h, [6]<=24h, [7]>24h.
 func (e *Engine) RunAgeAtDeleteHistogram() [8]uint64 {
 	var out [8]uint64
-	for i := range e.runAgeAtDelete {
-		out[i] = e.runAgeAtDelete[i].Load()
+	for s := range e.runAgeAtDelete {
+		for b := range out {
+			out[b] += e.runAgeAtDelete[s][b].Load()
+		}
 	}
 	return out
 }
@@ -1086,7 +1093,7 @@ func (e *Engine) recordRunAgeAtDelete(runID ulid.ULID, nowMS int64) {
 	default:
 		bucket = 7
 	}
-	e.runAgeAtDelete[bucket].Add(1)
+	e.runAgeAtDelete[telemetryStripeFor(runID)][bucket].Add(1)
 }
 
 // ReleaseIdleMemory drains allocator local caches and advises excess free
@@ -1272,14 +1279,15 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 	if req.ReplaceIfExists {
 		return statestore.RecordSections{}, e.migrateInternal(ctx, req, migrateIdem{})
 	}
-	rc := e.getReplayCtx(ctx)
-	if rc == nil {
-		e.inFlightMutations.Add(1)
-		defer e.endPrimaryMutation(e.clock.MonoNow())
-	}
 	id := req.ID
 	if id == (ulid.ULID{}) {
 		id = req.Meta.ID
+	}
+	rc := e.getReplayCtx(ctx)
+	if rc == nil {
+		stripe := telemetryStripeFor(id)
+		e.enterMutation(stripe)
+		defer e.leaveMutation(stripe, e.clock.MonoNow())
 	}
 	lockStripe := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
@@ -1740,8 +1748,9 @@ func (e *Engine) DeleteRecordWithInfo(ctx context.Context, req statestore.Delete
 func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bool, outInfo *[]DeletedTombstoneInfo) error {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
-		e.inFlightMutations.Add(1)
-		defer e.endPrimaryMutation(e.clock.MonoNow())
+		stripe := telemetryStripeFor(id)
+		e.enterMutation(stripe)
+		defer e.leaveMutation(stripe, e.clock.MonoNow())
 	}
 
 	var (
@@ -1784,6 +1793,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 	// detached hot handles directly to prevent re-entrant RLock self-deadlock.
 	hasHook = rc == nil && e.hasReclaimHook()
 
+	var repeatDelete bool
 	for {
 		sp, bi, ok := e.index.tryLockSprig(id)
 		if !ok {
@@ -1791,6 +1801,20 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			return ErrEngineClosed
 		}
 		slot, ent, found := sp.findLocked(bi, id)
+		if found && !ent.IsLive() {
+			// a failover truncates a Delete record that is not committed, and the
+			// run is then live again.  a retried Delete must not report success
+			// before the first Delete commits.
+			waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot)
+			if wErr != nil {
+				unlockLifecycle()
+				return wErr
+			}
+			if waited {
+				continue
+			}
+			repeatDelete = rc == nil
+		}
 		if !found || !ent.IsLive() {
 			sp.mu.Unlock()
 			break
@@ -1806,44 +1830,50 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			curInfo runIdemInfo
 			err     error
 		)
-		if ent.TierState == TierCold {
-			peekColdLoc := cold.ColdLoc(ent.ColdLoc)
-			sp.mu.Unlock()
-			peekInfo, pErr := e.extractIdemInfoFromCold(peekColdLoc)
-			if pErr != nil {
-				if errors.Is(pErr, cold.ErrInvalidColdLoc) {
+		// On WAL replay and follower ApplyReplicated (rc != nil), global key
+		// metadata is already decoded from RecDeleteRun and recorded by
+		// applyDecodedWALRecord before calling DeleteRecord; skip reading cold
+		// (or hot) metadata on replay/follower apply.
+		if rc == nil {
+			if ent.TierState == TierCold {
+				peekColdLoc := cold.ColdLoc(ent.ColdLoc)
+				sp.mu.Unlock()
+				peekInfo, pErr := e.extractIdemInfoFromCold(peekColdLoc)
+				if pErr != nil {
+					if errors.Is(pErr, cold.ErrInvalidColdLoc) {
+						continue
+					}
+					unlockLifecycle()
+					return pErr
+				}
+				sp, bi, ok = e.index.tryLockSprig(id)
+				if !ok {
+					unlockLifecycle()
+					return ErrEngineClosed
+				}
+				slot, ent, found = sp.findLocked(bi, id)
+				if !found || !ent.IsLive() {
+					sp.mu.Unlock()
+					break
+				}
+				if ent.TierState == TierFlushing {
+					epoch := e.flushEpoch.Load()
+					sp.mu.Unlock()
+					e.waitFlushEpoch(epoch)
 					continue
 				}
-				unlockLifecycle()
-				return pErr
-			}
-			sp, bi, ok = e.index.tryLockSprig(id)
-			if !ok {
-				unlockLifecycle()
-				return ErrEngineClosed
-			}
-			slot, ent, found = sp.findLocked(bi, id)
-			if !found || !ent.IsLive() {
-				sp.mu.Unlock()
-				break
-			}
-			if ent.TierState == TierFlushing {
-				epoch := e.flushEpoch.Load()
-				sp.mu.Unlock()
-				e.waitFlushEpoch(epoch)
-				continue
-			}
-			if ent.TierState != TierCold || cold.ColdLoc(ent.ColdLoc) != peekColdLoc {
-				sp.mu.Unlock()
-				continue
-			}
-			curInfo = peekInfo
-		} else {
-			curInfo, err = e.extractIdemInfoForEntryLocked(ent, hint)
-			if err != nil {
-				sp.mu.Unlock()
-				unlockLifecycle()
-				return err
+				if ent.TierState != TierCold || cold.ColdLoc(ent.ColdLoc) != peekColdLoc {
+					sp.mu.Unlock()
+					continue
+				}
+				curInfo = peekInfo
+			} else {
+				curInfo, err = e.extractIdemInfoForEntryLocked(ent, hint)
+				if err != nil {
+					sp.mu.Unlock()
+					unlockLifecycle()
+					return err
+				}
 			}
 		}
 
@@ -2023,6 +2053,14 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 	if outInfo != nil && wasLive && rc == nil && !skipOutbox {
 		*outInfo = append(*outInfo, delInfo)
 	}
+	if outInfo != nil && repeatDelete && !skipOutbox {
+		// the first Delete can fail after its WAL record is staged, and then it
+		// returns no tombstone info.  without this, the Idem shard never gets
+		// the global key tombstone for the run.
+		if info, ok := e.recentDeletedTombstone(id); ok {
+			*outInfo = append(*outInfo, info)
+		}
+	}
 	return nil
 }
 
@@ -2055,8 +2093,9 @@ func (e *Engine) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
 func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch statestore.MetaPatch) error {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
-		e.inFlightMutations.Add(1)
-		defer e.endPrimaryMutation(e.clock.MonoNow())
+		stripe := telemetryStripeFor(id)
+		e.enterMutation(stripe)
+		defer e.leaveMutation(stripe, e.clock.MonoNow())
 	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
@@ -2266,8 +2305,9 @@ func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 func (e *Engine) AppendItem(ctx context.Context, req statestore.AppendItemReq) (statestore.AppendItemResult, error) {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
-		e.inFlightMutations.Add(1)
-		defer e.endPrimaryMutation(e.clock.MonoNow())
+		stripe := telemetryStripeFor(req.ID)
+		e.enterMutation(stripe)
+		defer e.leaveMutation(stripe, e.clock.MonoNow())
 	}
 	hint := uint32(e.index.SprigFor(req.ID))
 	if rc == nil || !rc.holdLifecycle {
@@ -2531,8 +2571,9 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string) error {
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
-		e.inFlightMutations.Add(1)
-		defer e.endPrimaryMutation(e.clock.MonoNow())
+		stripe := telemetryStripeFor(id)
+		e.enterMutation(stripe)
+		defer e.leaveMutation(stripe, e.clock.MonoNow())
 	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
@@ -2710,10 +2751,18 @@ func (e *Engine) migrateInternal(
 	req statestore.CreateRecordReq,
 	idem migrateIdem,
 ) error {
+	id := req.ID
+	if id == (ulid.ULID{}) {
+		id = req.Meta.ID
+	}
+	req.ID = id
+	req.Meta.ID = id
+
 	rc := e.getReplayCtx(ctx)
 	if rc == nil {
-		e.inFlightMutations.Add(1)
-		defer e.endPrimaryMutation(e.clock.MonoNow())
+		stripe := telemetryStripeFor(id)
+		e.enterMutation(stripe)
+		defer e.leaveMutation(stripe, e.clock.MonoNow())
 	}
 	var (
 		oldHandle       SlabHandle
@@ -2725,13 +2774,6 @@ func (e *Engine) migrateInternal(
 		hasHook         bool
 		inFlightColdDel bool
 	)
-
-	id := req.ID
-	if id == (ulid.ULID{}) {
-		id = req.Meta.ID
-	}
-	req.ID = id
-	req.Meta.ID = id
 
 	hint := uint32(e.index.SprigFor(id))
 	holdLC := rc != nil && rc.holdLifecycle
