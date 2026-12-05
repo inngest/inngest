@@ -104,6 +104,25 @@ func Sum(t testing.TB, name string, tags map[string]string) int64 {
 	return sum
 }
 
+// HistogramSum returns the sum of every observation of the histogram name,
+// over all its series.
+func HistogramSum(t testing.TB, name string) int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, Reader().Collect(context.Background(), &rm))
+	var sum int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if d, ok := m.Data.(metricdata.Histogram[int64]); ok && m.Name == name {
+				for _, p := range d.DataPoints {
+					sum += p.Sum
+				}
+			}
+		}
+	}
+	return sum
+}
+
 // CheckTags fails the test when a series whose name starts with prefix has
 // a tag key outside allowed, or a tag value that contains one of forbidden.
 // node names and addresses go in forbidden.

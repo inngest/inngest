@@ -54,6 +54,9 @@ type pendingHandle struct {
 	lsn uint64
 	b   *memory.Batch
 	at  time.Time
+	// wrote is false for a drain cycle that found no record.  it waits on
+	// nobody, so it is no observation of the replication delay.
+	wrote bool
 }
 
 // followerConn is one follower's stream on the primary.
@@ -288,6 +291,7 @@ func (rp *replicator) encode(recs []memory.Record) []byte {
 // and queues the handle.  it does not keep recs.
 func (rp *replicator) appendLocked(recs []memory.Record, h *memory.Batch) {
 	now := time.Now()
+	wrote := len(recs) > 0
 	if len(recs) > 0 {
 		// a follower that had everything starts its silence now.
 		for node, acked := range rp.acks {
@@ -309,9 +313,10 @@ func (rp *replicator) appendLocked(recs []memory.Record, h *memory.Batch) {
 		}
 	}
 	rp.pending = append(rp.pending, pendingHandle{
-		lsn: rp.lastLSN,
-		b:   h,
-		at:  now,
+		lsn:   rp.lastLSN,
+		b:     h,
+		at:    now,
+		wrote: wrote,
 	})
 	if !rp.stopped {
 		rp.resolveLocked()
@@ -357,7 +362,20 @@ func (rp *replicator) marksLocked() (two, all uint64) {
 func (rp *replicator) resolveLocked() {
 	two, all := rp.marksLocked()
 	i := 0
+	// a primary with nobody to wait on resolves at once, and that is no
+	// replication delay.
+	hist := rp.r.n.metrics.replicationDelay
+	if len(rp.row.InSync) < 2 {
+		hist = nil
+	}
+	var now time.Time
 	for i < len(rp.pending) && rp.pending[i].lsn <= all {
+		if hist != nil && rp.pending[i].wrote {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			hist.Record(context.Background(), now.Sub(rp.pending[i].at).Microseconds())
+		}
 		rp.pending[i].b.AckAll()
 		rp.pending[i].b = nil
 		i++
