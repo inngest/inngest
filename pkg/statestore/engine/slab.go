@@ -807,6 +807,11 @@ func (s *SlabAllocator) Slice(h SlabHandle) ([]byte, error) {
 func (s *SlabAllocator) SliceHint(h SlabHandle, hint uint32) ([]byte, error) {
 	s.lifecycleMu.RLock(hint)
 	defer s.lifecycleMu.RUnlock(hint)
+	return s.sliceHintLocked(h)
+}
+
+// sliceHintLocked resolves h while the caller already holds s.lifecycleMu.RLock.
+func (s *SlabAllocator) sliceHintLocked(h SlabHandle) ([]byte, error) {
 	if s.closed.Load() {
 		return nil, ErrArenaClosed
 	}
@@ -848,6 +853,12 @@ func (s *SlabAllocator) FreeHint(h SlabHandle, hint uint32) error {
 func (s *SlabAllocator) freeInternal(h SlabHandle, hint uint32, updateHint bool) error {
 	s.lifecycleMu.RLock(hint)
 	defer s.lifecycleMu.RUnlock(hint)
+	return s.freeInternalLocked(h, hint, updateHint)
+}
+
+// freeInternalLocked returns h to the allocator while the caller already holds
+// s.lifecycleMu.RLock(hint).
+func (s *SlabAllocator) freeInternalLocked(h SlabHandle, hint uint32, updateHint bool) error {
 	if s.closed.Load() {
 		return ErrArenaClosed
 	}

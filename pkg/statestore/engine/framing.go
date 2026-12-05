@@ -298,7 +298,16 @@ func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, 
 	if head == InvalidHandle {
 		return nil, nil
 	}
-	first, err := alloc.SliceHint(head, hint)
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	return readBlobChainLocked(alloc, head)
+}
+
+func readBlobChainLocked(alloc *SlabAllocator, head SlabHandle) ([]byte, error) {
+	if head == InvalidHandle {
+		return nil, nil
+	}
+	first, err := alloc.sliceHintLocked(head)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +336,7 @@ func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, 
 		if hops >= maxChainHops {
 			return nil, ErrCorruptFrame
 		}
-		chunk, err := alloc.SliceHint(cur, hint)
+		chunk, err := alloc.sliceHintLocked(cur)
 		if err != nil {
 			return nil, err
 		}
@@ -352,7 +361,7 @@ func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, 
 	off := 0
 	cur = head
 	for cur != InvalidHandle {
-		chunk, err := alloc.SliceHint(cur, hint)
+		chunk, err := alloc.sliceHintLocked(cur)
 		if err != nil {
 			return nil, err
 		}
@@ -366,9 +375,18 @@ func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, 
 }
 
 func freeChunkChain(alloc *SlabAllocator, head SlabHandle, hint uint32) {
+	if alloc == nil || head == InvalidHandle {
+		return
+	}
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	freeChunkChainLocked(alloc, head, hint)
+}
+
+func freeChunkChainLocked(alloc *SlabAllocator, head SlabHandle, hint uint32) {
 	cur := head
 	for hops := 0; cur != InvalidHandle && hops < maxChainHops; hops++ {
-		chunk, err := alloc.SliceHint(cur, hint)
+		chunk, err := alloc.sliceHintLocked(cur)
 		if err != nil {
 			return
 		}
@@ -376,7 +394,7 @@ func freeChunkChain(alloc *SlabAllocator, head SlabHandle, hint uint32) {
 		if len(chunk) >= chunkHeaderSize {
 			next = SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
 		}
-		_ = alloc.FreeHint(cur, hint)
+		_ = alloc.freeInternalLocked(cur, hint, false)
 		cur = next
 	}
 }
@@ -2233,40 +2251,48 @@ func decodeMailboxState(buf []byte) (*storedMailboxState, error) {
 // freeRunChunks releases 100% of slab chunks owned by a run (including all
 // defer Input chains, step chunks, step dir, stack, pending, inbox, etc.).
 func freeRunChunks(alloc *SlabAllocator, headHandle SlabHandle, hint uint32) {
-	if headHandle == InvalidHandle {
+	if alloc == nil || headHandle == InvalidHandle {
 		return
 	}
-	headChunk, err := alloc.SliceHint(headHandle, hint)
+	// Pin alloc.lifecycleMu once across the entire traversal so mmap reads and
+	// frees cannot race with alloc.Close() even when called outside Engine.lifecycleMu
+	// (such as deferred reclaim release() callbacks).
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	if alloc.closed.Load() {
+		return
+	}
+	headChunk, err := alloc.sliceHintLocked(headHandle)
 	if err != nil {
 		return
 	}
 	hdr, err := decodeHotRunHeader(headChunk)
 	if err != nil {
-		_ = alloc.FreeHint(headHandle, hint)
+		_ = alloc.freeInternalLocked(headHandle, hint, false)
 		return
 	}
 
-	freeChunkChain(alloc, hdr.MetaAuxHandle, hint)
-	freeChunkChain(alloc, hdr.EventsHandle, hint)
-	freeChunkChain(alloc, hdr.StepInputsHandle, hint)
-	freeChunkChain(alloc, hdr.StepHeadHandle, hint)
+	freeChunkChainLocked(alloc, hdr.MetaAuxHandle, hint)
+	freeChunkChainLocked(alloc, hdr.EventsHandle, hint)
+	freeChunkChainLocked(alloc, hdr.StepInputsHandle, hint)
+	freeChunkChainLocked(alloc, hdr.StepHeadHandle, hint)
 	if hdr.StepDirHandle != InvalidHandle {
-		_ = alloc.FreeHint(hdr.StepDirHandle, hint)
+		_ = alloc.freeInternalLocked(hdr.StepDirHandle, hint, false)
 	}
-	freeChunkChain(alloc, hdr.StackHeadHandle, hint)
-	freeChunkChain(alloc, hdr.PendingHandle, hint)
+	freeChunkChainLocked(alloc, hdr.StackHeadHandle, hint)
+	freeChunkChainLocked(alloc, hdr.PendingHandle, hint)
 
 	if hdr.DefersHandle != InvalidHandle {
-		if defBuf, err := readBlobChain(alloc, hdr.DefersHandle, hint); err == nil {
+		if defBuf, err := readBlobChainLocked(alloc, hdr.DefersHandle); err == nil {
 			if recs, err := decodeStoredSubRecords(defBuf); err == nil {
 				for _, r := range recs {
-					freeChunkChain(alloc, r.PayloadHandle, hint)
+					freeChunkChainLocked(alloc, r.PayloadHandle, hint)
 				}
 			}
 		}
-		freeChunkChain(alloc, hdr.DefersHandle, hint)
+		freeChunkChainLocked(alloc, hdr.DefersHandle, hint)
 	}
 
-	freeChunkChain(alloc, hdr.InboxHandle, hint)
-	_ = alloc.FreeHint(headHandle, hint)
+	freeChunkChainLocked(alloc, hdr.InboxHandle, hint)
+	_ = alloc.freeInternalLocked(headHandle, hint, false)
 }

@@ -551,3 +551,246 @@ func TestRunIndexZeroMaxRunsMatchesEstimate(t *testing.T) {
 		t.Fatalf("Engine(WithMaxRuns(0)).AllocatedBytes = %d, want %d", got, estBytes)
 	}
 }
+
+type inlineReleaseSyncHook struct {
+	onLocalSync func(ctx context.Context, rec wal.Record, waitLocal func() error) error
+}
+
+func makeReclaimTestULID(ms int64, tag byte) ulid.ULID {
+	var ent [16]byte
+	for i := range ent {
+		ent[i] = tag
+	}
+	return ulid.MustNew(uint64(ms), bytes.NewReader(ent[:]))
+}
+
+func makeReclaimTestReq(id ulid.ULID, key string, evt []byte) statestore.CreateRecordReq {
+	return statestore.CreateRecordReq{
+		ID:     id,
+		Meta:   statestore.RecordMeta{ID: id, Body: []byte(`{"step":1}`)},
+		Events: [][]byte{evt},
+		Keys: statestore.RecordKeys{
+			GlobalKey: &statestore.GlobalKeyRef{Namespace: "acct", Key: key},
+		},
+	}
+}
+
+func (h *inlineReleaseSyncHook) OnMutation(context.Context, wal.Record) error { return nil }
+
+func (h *inlineReleaseSyncHook) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	if h.onLocalSync != nil {
+		return h.onLocalSync(ctx, rec, waitLocal)
+	}
+	if waitLocal != nil {
+		return waitLocal()
+	}
+	return nil
+}
+
+// TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll reproduces the
+// deadlock between an inline deferred slab release() inside
+// OnMutationWithLocalSync (called from finishWAL while holding a stripe of
+// e.lifecycleMu.RLock) and a concurrent e.lifecycleMu.LockAll() caller
+// (Close or RebuildFromWALAll).
+func TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		op    func(eng *Engine) error
+		close bool
+	}{
+		{
+			name:  "Close",
+			op:    func(eng *Engine) error { return eng.Close() },
+			close: true,
+		},
+		{
+			name:  "RebuildFromWALAll",
+			op:    func(eng *Engine) error { return eng.RebuildFromWALAll() },
+			close: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			walFS := sim.NewSimFS(sim.NewRand(7701))
+
+			var (
+				relMu      sync.Mutex
+				deferredFn func()
+			)
+			eng, err := New(
+				WithClock(clk),
+				WithShardID(1),
+				WithArenaBytes(4<<20),
+				WithMaxRuns(256),
+				WithNumSprigs(1), // force Run A and Run B onto the exact same lifecycleMu stripe
+				WithWALStore(walFS, wal.WithPerShardLSN(true)),
+				WithReclaimHookWithLSN(func(_ ulid.ULID, _ uint32, _ uint64, release func()) {
+					relMu.Lock()
+					deferredFn = release
+					relMu.Unlock()
+				}),
+				WithKeyTTL(time.Hour),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if !tc.close {
+				defer func() { _ = eng.Close() }()
+			}
+
+			// Create and delete run A so its hot chunks are queued for deferred reclaim.
+			idA := makeReclaimTestULID(clk.NowMS(), 0x51)
+			if _, err := eng.CreateRecord(ctx, makeReclaimTestReq(idA, "k-a", []byte(`{"n":1}`))); err != nil {
+				t.Fatalf("Create A: %v", err)
+			}
+			if err := eng.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: idA}); err != nil {
+				t.Fatalf("Delete A: %v", err)
+			}
+			relMu.Lock()
+			releaseA := deferredFn
+			relMu.Unlock()
+			if releaseA == nil {
+				t.Fatal("expected deferred release callback for deleted run A")
+			}
+
+			// Install a LocalSyncReplicationHook that simulates Replicator.OnMutationWithLocalSync:
+			// pause while holding the mutation's lifecycleMu.RLock stripe so Close/Rebuild
+			// blocks inside lifecycleMu.LockAll, then invoke releaseA() inline.
+			enteredHook := make(chan struct{})
+			proceedInlineRelease := make(chan struct{})
+			eng.SetReplicationHook(&inlineReleaseSyncHook{
+				onLocalSync: func(_ context.Context, _ wal.Record, waitLocal func() error) error {
+					if waitLocal != nil {
+						if err := waitLocal(); err != nil {
+							return err
+						}
+					}
+					close(enteredHook)
+					<-proceedInlineRelease
+					releaseA()
+					return nil
+				},
+			})
+
+			mutDone := make(chan error, 1)
+			go func() {
+				idB := makeReclaimTestULID(clk.NowMS()+1, 0x52)
+				_, err := eng.CreateRecord(ctx, makeReclaimTestReq(idB, "k-b", []byte(`{"n":2}`)))
+				mutDone <- err
+			}()
+
+			select {
+			case <-enteredHook:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for mutation to enter OnMutationWithLocalSync")
+			}
+
+			lockAllStarted := make(chan struct{})
+			lockAllDone := make(chan error, 1)
+			go func() {
+				close(lockAllStarted)
+				lockAllDone <- tc.op(eng)
+			}()
+			<-lockAllStarted
+			// Give the LockAll goroutine time to enter e.lifecycleMu.LockAll() and
+			// queue as a waiting writer on the same stripe held by the mutation.
+			time.Sleep(30 * time.Millisecond)
+
+			close(proceedInlineRelease)
+
+			select {
+			case err := <-mutDone:
+				if err != nil {
+					t.Fatalf("Create B failed: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("DEADLOCK: inline release() during OnMutationWithLocalSync blocked against %s", tc.name)
+			}
+
+			select {
+			case err := <-lockAllDone:
+				if err != nil {
+					t.Fatalf("%s failed: %v", tc.name, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("DEADLOCK: %s did not complete after inline release()", tc.name)
+			}
+		})
+	}
+}
+
+// TestReclaimReleaseConcurrentWithCloseAndRebuildSafe stresses deferred release()
+// closures running concurrently with RebuildFromWALAll and Close to verify
+// origAlloc.lifecycleMu prevents use-after-munmap / SIGSEGV without Engine.lifecycleMu.
+func TestReclaimReleaseConcurrentWithCloseAndRebuildSafe(t *testing.T) {
+	ctx := context.Background()
+	for iter := 0; iter < 10; iter++ {
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(uint64(8800 + iter)))
+
+		var (
+			mu       sync.Mutex
+			releases []func()
+		)
+		eng, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(16<<20),
+			WithMaxRuns(256),
+			WithNumSprigs(4),
+			WithWALStore(walFS, wal.WithPerShardLSN(true)),
+			WithReclaimHookWithLSN(func(_ ulid.ULID, _ uint32, _ uint64, release func()) {
+				mu.Lock()
+				releases = append(releases, release)
+				mu.Unlock()
+			}),
+			WithKeyTTL(time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("iter %d New: %v", iter, err)
+		}
+
+		bigEvt := bytes.Repeat([]byte("a"), 8192)
+		for i := 0; i < 32; i++ {
+			id := makeReclaimTestULID(clk.NowMS()+int64(i), byte(i+1))
+			req := makeReclaimTestReq(id, fmt.Sprintf("k-%d", i), bigEvt)
+			req.Items = []statestore.KeyedBlob{{ID: "step-1", Data: bytes.Repeat([]byte("b"), 4096)}}
+			if _, err := eng.CreateRecord(ctx, req); err != nil {
+				t.Fatalf("iter %d Create %d: %v", iter, i, err)
+			}
+			if err := eng.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+				t.Fatalf("iter %d Delete %d: %v", iter, i, err)
+			}
+		}
+
+		mu.Lock()
+		fns := append([]func(){}, releases...)
+		mu.Unlock()
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, fn := range fns {
+			fn := fn
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				fn()
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if iter%2 == 0 {
+				_ = eng.Close()
+			} else {
+				_ = eng.RebuildFromWALAll()
+				_ = eng.Close()
+			}
+		}()
+		close(start)
+		wg.Wait()
+	}
+}

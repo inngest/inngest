@@ -1197,11 +1197,13 @@ func (e *Engine) hasReclaimHook() bool {
 }
 
 // invokeReclaimHook runs an installed deferred reclaim callback OUTSIDE
-// lifecycleMu so synchronous or deferred release() calls can safely acquire
-// lifecycleMu.RLock without risking recursive-RLock deadlocks with Close().
-// origAlloc and hint MUST be captured while lifecycleMu.RLock is held so
-// release() skips freeing if RebuildFromWAL or ResetFromColdSnapshot swapped
-// e.alloc in the meantime.
+// lifecycleMu. The returned release() closure MUST NOT acquire e.lifecycleMu:
+// Replicator.OnMutationWithLocalSync can invoke release() inline from finishWAL
+// while a mutation holds a stripe of e.lifecycleMu.RLock, which would deadlock
+// against a concurrent e.lifecycleMu.LockAll() in Close(), RebuildFromWAL(), or
+// ResetFromColdSnapshot(). Instead, freeRunChunks pins origAlloc.lifecycleMu
+// directly; Close() and resetInMemoryStateAllLocked() close origAlloc so stale
+// release() calls safely observe ErrArenaClosed / closed and return.
 func (e *Engine) invokeReclaimHook(origAlloc *SlabAllocator, hint uint32, runID ulid.ULID, gen uint32, walLSN uint64, head SlabHandle) {
 	if head == InvalidHandle || !e.hasReclaimHook() {
 		return
@@ -1209,11 +1211,6 @@ func (e *Engine) invokeReclaimHook(origAlloc *SlabAllocator, hint uint32, runID 
 	var done atomic.Bool
 	release := func() {
 		if !done.CompareAndSwap(false, true) {
-			return
-		}
-		e.lifecycleMu.RLock(hint)
-		defer e.lifecycleMu.RUnlock(hint)
-		if e.closed.Load() || e.alloc != origAlloc {
 			return
 		}
 		freeRunChunks(origAlloc, head, hint)
