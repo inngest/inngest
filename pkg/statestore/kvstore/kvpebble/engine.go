@@ -52,6 +52,12 @@ const (
 	// valueSeparationRewriteMinAge is the age below which Pebble does not
 	// write a blob file again to free disk.
 	valueSeparationRewriteMinAge = 5 * time.Minute
+
+	// memTableStopWritesThreshold and l0StopWritesThreshold match Pebble's
+	// defaults and are configured explicitly so pre-flush write-stall checks
+	// always use the exact thresholds Pebble enforces.
+	memTableStopWritesThreshold = 2
+	l0StopWritesThreshold       = 12
 )
 
 // Options configures one Engine.
@@ -123,19 +129,34 @@ type Engine struct {
 	pendingFlushLSN  uint64
 	flushed          atomic.Uint64
 
-	// bgErr receives an error from a flush or a compaction that Pebble runs
-	// in the background.  Pebble tries a failed flush again forever, so
-	// without it a Flush on a broken disk never returns.  lastBgErr keeps
-	// the most recent background error and its monotonic generation visible
-	// for lock-free health inspection; bgJobMu serializes updates and tracks
-	// the error generation observed when each flush or compaction began so a
-	// later successful job clears only errors that preceded it.
-	bgErr      chan error
-	lastBgErr  atomic.Pointer[bgError]
-	bgJobMu    sync.Mutex
-	bgErrSeq   uint64
-	compactSeq map[int]uint64
-	flushSeq   map[int]uint64
+	// memStopWritesBytes and l0StopWritesThreshold match the thresholds
+	// configured on db so runFlush can avoid calling db.AsyncFlush when Pebble
+	// would block inside a write stall while holding its commit mutex.
+	memStopWritesBytes    uint64
+	l0StopWritesThreshold int32
+
+	// writeStallCount tracks active Pebble write stalls reported via
+	// WriteStallBegin/WriteStallEnd.  stallWake wakes a flush waiting for a
+	// transient write stall to clear.
+	writeStallCount atomic.Int32
+	stallWake       chan struct{}
+
+	// bgErr receives flush and uncategorized background errors reported by
+	// Pebble so an active FlushContext returns promptly instead of waiting
+	// while Pebble retries a failed flush.  Flush, compaction, and other
+	// background errors occupy separate slots so a healthy flush never clears
+	// an active compaction error (or vice versa).  bgJobMu serializes updates
+	// and tracks the error generation observed when each job began so a later
+	// successful job clears only errors that preceded it.
+	bgErr                  chan error
+	lastFlushErr           atomic.Pointer[bgError]
+	lastCompactionErr      atomic.Pointer[bgError]
+	lastOtherBgErr         atomic.Pointer[bgError]
+	bgJobMu                sync.Mutex
+	bgErrSeq               uint64
+	compactSeq             map[int]uint64
+	flushSeq               map[int]uint64
+	pendingCategorizedErrs []error
 }
 
 var (
@@ -149,30 +170,43 @@ func Open(opts Options) (*Engine, error) {
 }
 
 func open(opts Options, mustExist bool) (*Engine, error) {
+	memTableSize := opts.MemTableBytes
+	if memTableSize == 0 {
+		memTableSize = DefaultMemTableBytes
+	}
 	e := &Engine{
-		closed:     make(chan struct{}),
-		bgErr:      make(chan error, 1),
-		compactSeq: make(map[int]uint64),
-		flushSeq:   make(map[int]uint64),
+		closed:                make(chan struct{}),
+		stallWake:             make(chan struct{}, 1),
+		bgErr:                 make(chan error, 1),
+		compactSeq:            make(map[int]uint64),
+		flushSeq:              make(map[int]uint64),
+		memStopWritesBytes:    uint64(memTableStopWritesThreshold) * memTableSize,
+		l0StopWritesThreshold: l0StopWritesThreshold,
 	}
 	po := &pebble.Options{
-		FS:                 opts.FS,
-		Cache:              opts.Cache,
-		DisableWAL:         true,
-		ErrorIfNotExists:   mustExist,
-		FormatMajorVersion: pebble.FormatNewest,
-		Logger:             quietLogger{},
-		MemTableSize:       opts.MemTableBytes,
+		FS:                          opts.FS,
+		Cache:                       opts.Cache,
+		DisableWAL:                  true,
+		ErrorIfNotExists:            mustExist,
+		FormatMajorVersion:          pebble.FormatNewest,
+		Logger:                      quietLogger{},
+		MemTableSize:                memTableSize,
+		MemTableStopWritesThreshold: memTableStopWritesThreshold,
+		L0StopWritesThreshold:       l0StopWritesThreshold,
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {
 				if err == nil {
 					return
 				}
-				e.recordBgError(err)
+				if e.consumeCategorizedBgError(err) {
+					return
+				}
+				e.recordOtherBgError(err)
 				select {
 				case e.bgErr <- err:
 				default:
 				}
+				e.signalStallWake()
 			},
 			CompactionBegin: func(info pebble.CompactionInfo) {
 				e.bgJobMu.Lock()
@@ -183,12 +217,20 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 				e.bgJobMu.Lock()
 				startSeq, ok := e.compactSeq[info.JobID]
 				delete(e.compactSeq, info.JobID)
-				if info.Err == nil && ok {
-					if cur := e.lastBgErr.Load(); cur != nil && cur.seq <= startSeq {
-						e.lastBgErr.Store(nil)
+				if !isIgnoredCompactionErr(info.Err) {
+					e.bgErrSeq++
+					e.lastCompactionErr.Store(&bgError{err: info.Err, seq: e.bgErrSeq})
+					e.appendCategorizedErrLocked(info.Err)
+				} else if ok && info.Err == nil {
+					if cur := e.lastCompactionErr.Load(); cur != nil && cur.seq <= startSeq {
+						e.lastCompactionErr.Store(nil)
+					}
+					if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= startSeq {
+						e.lastOtherBgErr.Store(nil)
 					}
 				}
 				e.bgJobMu.Unlock()
+				e.signalStallWake()
 			},
 			FlushBegin: func(info pebble.FlushInfo) {
 				e.bgJobMu.Lock()
@@ -199,17 +241,41 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 				e.bgJobMu.Lock()
 				startSeq, ok := e.flushSeq[info.JobID]
 				delete(e.flushSeq, info.JobID)
-				if info.Err == nil && ok {
-					if cur := e.lastBgErr.Load(); cur != nil && cur.seq <= startSeq {
-						e.lastBgErr.Store(nil)
+				failed := !isIgnoredFlushErr(info.Err)
+				if failed {
+					e.bgErrSeq++
+					e.lastFlushErr.Store(&bgError{err: info.Err, seq: e.bgErrSeq})
+					e.appendCategorizedErrLocked(info.Err)
+				} else if ok {
+					if cur := e.lastFlushErr.Load(); cur != nil && cur.seq <= startSeq {
+						e.lastFlushErr.Store(nil)
+					}
+					if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= startSeq {
+						e.lastOtherBgErr.Store(nil)
 					}
 				}
 				e.bgJobMu.Unlock()
+				if failed {
+					select {
+					case e.bgErr <- info.Err:
+					default:
+					}
+				}
+				e.signalStallWake()
+			},
+			WriteStallBegin: func(pebble.WriteStallBeginInfo) {
+				e.writeStallCount.Add(1)
+			},
+			WriteStallEnd: func() {
+				for {
+					cur := e.writeStallCount.Load()
+					if cur <= 0 || e.writeStallCount.CompareAndSwap(cur, cur-1) {
+						break
+					}
+				}
+				e.signalStallWake()
 			},
 		},
-	}
-	if po.MemTableSize == 0 {
-		po.MemTableSize = DefaultMemTableBytes
 	}
 	// every level below takes the block sizes and the filter of the level
 	// above it.
@@ -378,25 +444,167 @@ func (e *Engine) AppliedLSN() uint64 {
 	return e.applied.Load()
 }
 
-func (e *Engine) recordBgError(err error) {
+func isIgnoredFlushErr(err error) bool {
+	// Pebble reports an unexported empty-table sentinel in FlushEnd when a
+	// successful flush produces zero output sstables.
+	return err == nil || err.Error() == "pebble: empty table"
+}
+
+func isIgnoredCompactionErr(err error) bool {
+	return err == nil || errors.Is(err, pebble.ErrCancelledCompaction)
+}
+
+func (e *Engine) appendCategorizedErrLocked(err error) {
+	const maxPendingCategorizedErrs = 16
+	if len(e.pendingCategorizedErrs) >= maxPendingCategorizedErrs {
+		copy(e.pendingCategorizedErrs, e.pendingCategorizedErrs[1:])
+		e.pendingCategorizedErrs[len(e.pendingCategorizedErrs)-1] = err
+		return
+	}
+	e.pendingCategorizedErrs = append(e.pendingCategorizedErrs, err)
+}
+
+func (e *Engine) consumeCategorizedBgError(err error) bool {
+	e.bgJobMu.Lock()
+	defer e.bgJobMu.Unlock()
+	for i, pending := range e.pendingCategorizedErrs {
+		if errors.Is(err, pending) || err.Error() == pending.Error() {
+			e.pendingCategorizedErrs = append(e.pendingCategorizedErrs[:i], e.pendingCategorizedErrs[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) recordFlushError(err error) {
 	e.bgJobMu.Lock()
 	e.bgErrSeq++
-	e.lastBgErr.Store(&bgError{err: err, seq: e.bgErrSeq})
+	e.lastFlushErr.Store(&bgError{err: err, seq: e.bgErrSeq})
 	e.bgJobMu.Unlock()
 }
 
-func (e *Engine) clearBgErrorBefore(maxSeq uint64) {
+func (e *Engine) clearFlushErrorBefore(maxSeq uint64) {
 	e.bgJobMu.Lock()
-	if cur := e.lastBgErr.Load(); cur != nil && cur.seq <= maxSeq {
-		e.lastBgErr.Store(nil)
+	if cur := e.lastFlushErr.Load(); cur != nil && cur.seq <= maxSeq {
+		e.lastFlushErr.Store(nil)
 	}
 	e.bgJobMu.Unlock()
 }
 
+func (e *Engine) recordCompactionError(err error) {
+	e.bgJobMu.Lock()
+	e.bgErrSeq++
+	e.lastCompactionErr.Store(&bgError{err: err, seq: e.bgErrSeq})
+	e.bgJobMu.Unlock()
+}
+
+func (e *Engine) clearCompactionErrorBefore(maxSeq uint64) {
+	e.bgJobMu.Lock()
+	if cur := e.lastCompactionErr.Load(); cur != nil && cur.seq <= maxSeq {
+		e.lastCompactionErr.Store(nil)
+	}
+	e.bgJobMu.Unlock()
+}
+
+func (e *Engine) recordOtherBgError(err error) {
+	e.bgJobMu.Lock()
+	e.bgErrSeq++
+	e.lastOtherBgErr.Store(&bgError{err: err, seq: e.bgErrSeq})
+	e.bgJobMu.Unlock()
+}
+
+func (e *Engine) clearOtherBgErrorBefore(maxSeq uint64) {
+	e.bgJobMu.Lock()
+	if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= maxSeq {
+		e.lastOtherBgErr.Store(nil)
+	}
+	e.bgJobMu.Unlock()
+}
+
+func (e *Engine) signalStallWake() {
+	select {
+	case e.stallWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) closedErr() error {
+	select {
+	case <-e.closed:
+		return pebble.ErrClosed
+	default:
+		return nil
+	}
+}
+
+func (e *Engine) wouldWriteStall() (stalled bool, reasonErr error) {
+	if e.writeStallCount.Load() > 0 {
+		return true, e.BackgroundError()
+	}
+	m := e.db.Metrics()
+	if m.MemTable.Size >= e.memStopWritesBytes {
+		if p := e.lastFlushErr.Load(); p != nil {
+			return true, p.err
+		}
+		if p := e.lastOtherBgErr.Load(); p != nil {
+			return true, p.err
+		}
+		return true, nil
+	}
+	if m.Levels[0].Sublevels >= e.l0StopWritesThreshold {
+		if p := e.lastCompactionErr.Load(); p != nil {
+			return true, p.err
+		}
+		if p := e.lastOtherBgErr.Load(); p != nil {
+			return true, p.err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (e *Engine) waitUntilFlushCanStart() error {
+	var ticker *time.Ticker
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	for {
+		if err := e.closedErr(); err != nil {
+			return err
+		}
+		stalled, stallErr := e.wouldWriteStall()
+		if !stalled {
+			return nil
+		}
+		if stallErr != nil {
+			return fmt.Errorf("statestore/kvpebble: flush: %w", stallErr)
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(10 * time.Millisecond)
+		}
+		select {
+		case <-e.closed:
+			return pebble.ErrClosed
+		case err := <-e.bgErr:
+			return fmt.Errorf("statestore/kvpebble: flush: %w", err)
+		case <-e.stallWake:
+		case <-ticker.C:
+		}
+	}
+}
+
 // BackgroundError returns the most recent background error reported by Pebble
-// (such as a failing flush or compaction), or nil if none is active.
+// (such as a failing compaction or flush), or nil if none is active.
 func (e *Engine) BackgroundError() error {
-	if p := e.lastBgErr.Load(); p != nil {
+	if p := e.lastCompactionErr.Load(); p != nil {
+		return p.err
+	}
+	if p := e.lastFlushErr.Load(); p != nil {
+		return p.err
+	}
+	if p := e.lastOtherBgErr.Load(); p != nil {
 		return p.err
 	}
 	return nil
@@ -454,18 +662,21 @@ func (e *Engine) FlushContext(ctx context.Context) (uint64, error) {
 
 		lsn := e.applied.Load()
 		flushed := e.flushed.Load()
-		prevBgErr := e.lastBgErr.Load()
-		if lsn == flushed && prevBgErr == nil {
-			// No Apply completed after the last flush and no background error
-			// needs a disk health probe.
+		if lsn == flushed {
+			// No Apply completed after the last flush.  Never call AsyncFlush
+			// as an idle probe because rotating memtables on a broken disk can
+			// trigger an uncancellable Pebble write stall.
 			e.flushMu.Unlock()
+			if bgErr := e.BackgroundError(); bgErr != nil {
+				return lsn, fmt.Errorf("statestore/kvpebble: flush: %w", bgErr)
+			}
 			return lsn, nil
 		}
 
 		af := &inFlightFlush{done: make(chan struct{})}
 		e.activeFlush = af
 		e.flushWG.Add(1)
-		go e.runFlush(af, lsn, prevBgErr)
+		go e.runFlush(af, lsn)
 		e.flushMu.Unlock()
 
 		select {
@@ -489,7 +700,7 @@ func (e *Engine) FlushContext(ctx context.Context) (uint64, error) {
 	}
 }
 
-func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
+func (e *Engine) runFlush(af *inFlightFlush, lsn uint64) {
 	var (
 		flushedLSN uint64
 		flushErr   error
@@ -506,11 +717,9 @@ func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
 		e.flushWG.Done()
 	}()
 
-	select {
-	case <-e.closed:
-		flushErr = pebble.ErrClosed
+	if err := e.closedErr(); err != nil {
+		flushErr = err
 		return
-	default:
 	}
 
 	// Drop any error queued before this flush wait started.
@@ -521,7 +730,6 @@ func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
 
 	done := e.pendingFlushDone
 	targetLSN := e.pendingFlushLSN
-	startedFresh := false
 
 	// If an earlier failed flush already completed in the background, reap its
 	// completion before deciding whether a fresh AsyncFlush is still needed.
@@ -540,9 +748,15 @@ func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
 
 	if done == nil {
 		curFlushed := e.flushed.Load()
-		prevBgErr = e.lastBgErr.Load()
-		if lsn <= curFlushed && prevBgErr == nil {
+		if lsn <= curFlushed {
 			flushedLSN = curFlushed
+			if bgErr := e.BackgroundError(); bgErr != nil {
+				flushErr = fmt.Errorf("statestore/kvpebble: flush: %w", bgErr)
+			}
+			return
+		}
+		if err := e.waitUntilFlushCanStart(); err != nil {
+			flushErr = err
 			return
 		}
 		var err error
@@ -554,7 +768,6 @@ func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
 		targetLSN = lsn
 		e.pendingFlushDone = done
 		e.pendingFlushLSN = targetLSN
-		startedFresh = true
 	}
 
 	select {
@@ -565,7 +778,7 @@ func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
 		case err := <-e.bgErr:
 			select {
 			case <-done:
-				// The flush completed and the error is from a compaction.
+				// The flush completed and the error came from an unrelated job.
 			default:
 				flushErr = fmt.Errorf("statestore/kvpebble: flush: %w", err)
 				return
@@ -580,9 +793,6 @@ func (e *Engine) runFlush(af *inFlightFlush, lsn uint64, prevBgErr *bgError) {
 	e.pendingFlushLSN = 0
 	if targetLSN > e.flushed.Load() {
 		e.flushed.Store(targetLSN)
-	}
-	if startedFresh && prevBgErr != nil {
-		e.clearBgErrorBefore(prevBgErr.seq)
 	}
 	flushedLSN = e.flushed.Load()
 }

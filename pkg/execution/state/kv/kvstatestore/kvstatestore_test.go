@@ -788,19 +788,24 @@ func TestStorePeekPagination(t *testing.T) {
 			},
 		}
 
-		store := kvstatestore.NewWithPeekPageForTest(func(_ context.Context, _ kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+		var statCalls int
+		store := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
 			idx := len(calls)
 			calls = append(calls, pageCall{limit: limit, minSeq: minSeq, maxSeq: maxSeq})
 			require.Less(t, idx, len(pages))
 			return pages[idx].items, pages[idx].truncated, nil
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			statCalls++
+			return kvstore.ListStat{Count: 5, LastSeq: 9}, nil
 		})
 
 		got, err := store.Peek(ctx, key, 0)
 		require.NoError(t, err)
+		require.Equal(t, 1, statCalls)
 		require.Equal(t, []pageCall{
 			{limit: 0, minSeq: 0, maxSeq: kvstore.NoMaxSeq},
-			{limit: 0, minSeq: 3, maxSeq: kvstore.NoMaxSeq},
-			{limit: 0, minSeq: 9, maxSeq: kvstore.NoMaxSeq},
+			{limit: 0, minSeq: 3, maxSeq: 9},
+			{limit: 0, minSeq: 9, maxSeq: 9},
 		}, calls)
 		require.Equal(t, []kv.Item{
 			{ID: "i1", Seq: 1, Value: json.RawMessage(`"v1"`)},
@@ -839,19 +844,21 @@ func TestStorePeekPagination(t *testing.T) {
 			},
 		}
 
-		store := kvstatestore.NewWithPeekPageForTest(func(_ context.Context, _ kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+		store := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
 			idx := len(calls)
 			calls = append(calls, pageCall{limit: limit, minSeq: minSeq, maxSeq: maxSeq})
 			require.Less(t, idx, len(pages))
 			return pages[idx].items, pages[idx].truncated, nil
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{Count: 6, LastSeq: 60}, nil
 		})
 
 		got, err := store.Peek(ctx, key, 5)
 		require.NoError(t, err)
 		require.Equal(t, []pageCall{
 			{limit: 5, minSeq: 0, maxSeq: kvstore.NoMaxSeq},
-			{limit: 3, minSeq: 21, maxSeq: kvstore.NoMaxSeq},
-			{limit: 1, minSeq: 41, maxSeq: kvstore.NoMaxSeq},
+			{limit: 3, minSeq: 21, maxSeq: 60},
+			{limit: 1, minSeq: 41, maxSeq: 60},
 		}, calls)
 		require.Len(t, got, 5)
 		require.Equal(t, uint64(50), got[4].Seq)
@@ -898,7 +905,7 @@ func TestStorePeekPagination(t *testing.T) {
 
 	t.Run("maxSeq MaxUint64 boundary does not overflow minSeq", func(t *testing.T) {
 		var calls []pageCall
-		store := kvstatestore.NewWithPeekPageForTest(func(_ context.Context, _ kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+		store := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
 			calls = append(calls, pageCall{limit: limit, minSeq: minSeq, maxSeq: maxSeq})
 			if len(calls) == 1 {
 				return []kvstore.Item{
@@ -908,6 +915,8 @@ func TestStorePeekPagination(t *testing.T) {
 			return []kvstore.Item{
 				{ID: "at-max", Seq: math.MaxUint64, Value: []byte(`2`)},
 			}, true, nil
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{Count: 2, LastSeq: math.MaxUint64}, nil
 		})
 
 		got, err := store.PeekUpTo(ctx, key, math.MaxUint64, 0)
@@ -931,13 +940,161 @@ func TestStorePeekPagination(t *testing.T) {
 		require.Empty(t, got)
 		require.Equal(t, 1, calls)
 
-		errStore := kvstatestore.NewWithPeekPageForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, _ uint64) ([]kvstore.Item, bool, error) {
+		errStore := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, _ uint64) ([]kvstore.Item, bool, error) {
 			if minSeq == 0 {
 				return []kvstore.Item{{ID: "i1", Seq: 1, Value: []byte(`1`)}}, true, nil
 			}
 			return nil, false, kvstore.ErrNotFound
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{Count: 2, LastSeq: 2}, nil
 		})
 		_, err = errStore.Peek(ctx, key, 0)
 		require.ErrorIs(t, err, kv.ErrNotFound)
+	})
+}
+
+func TestStorePeekPaginationDeduplicatesAndTerminatesUnderSustainedPush(t *testing.T) {
+	ctx := context.Background()
+	tenant := domain.NewTenant(uuid.New(), uuid.New())
+	key := kv.Key{Tenant: tenant, Namespace: "inbox", Key: "dedup-bounded"}
+
+	t.Run("single non-truncated page skips KVListStat fast path", func(t *testing.T) {
+		// NewWithPeekPageForTest panics if KVListStat is called.
+		store := kvstatestore.NewWithPeekPageForTest(func(_ context.Context, _ kvstore.Key, _ int, _, _ uint64) ([]kvstore.Item, bool, error) {
+			return []kvstore.Item{
+				{ID: "a", Seq: 1, Value: []byte(`"v1"`)},
+			}, false, nil
+		})
+		got, err := store.Peek(ctx, key, 0)
+		require.NoError(t, err)
+		require.Equal(t, []kv.Item{{ID: "a", Seq: 1, Value: json.RawMessage(`"v1"`)}}, got)
+	})
+
+	t.Run("deduplicates ID removed and re-pushed across pages", func(t *testing.T) {
+		var pageCalls int
+		store := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+			pageCalls++
+			switch pageCalls {
+			case 1:
+				require.EqualValues(t, 0, minSeq)
+				require.EqualValues(t, kvstore.NoMaxSeq, maxSeq)
+				return []kvstore.Item{
+					{ID: "a", Seq: 1, Value: []byte(`"a-v1"`)},
+					{ID: "b", Seq: 2, Value: []byte(`"b-v1"`)},
+				}, true, nil
+			case 2:
+				require.EqualValues(t, 3, minSeq)
+				require.EqualValues(t, 5, maxSeq)
+				// "a" was removed and re-pushed at seq 4 between pages.
+				return []kvstore.Item{
+					{ID: "a", Seq: 4, Value: []byte(`"a-v2"`)},
+					{ID: "c", Seq: 5, Value: []byte(`"c-v1"`)},
+				}, false, nil
+			default:
+				t.Fatalf("unexpected page call %d", pageCalls)
+				return nil, false, nil
+			}
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{Count: 3, LastSeq: 5}, nil
+		})
+
+		got, err := store.Peek(ctx, key, 0)
+		require.NoError(t, err)
+		require.Equal(t, []kv.Item{
+			{ID: "a", Seq: 1, Value: json.RawMessage(`"a-v1"`)},
+			{ID: "b", Seq: 2, Value: json.RawMessage(`"b-v1"`)},
+			{ID: "c", Seq: 5, Value: json.RawMessage(`"c-v1"`)},
+		}, got)
+
+		// PeekUpTo also deduplicates across pages without calling KVListStat.
+		var upToCalls int
+		upToStore := kvstatestore.NewWithPeekPageForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+			upToCalls++
+			require.EqualValues(t, 5, maxSeq)
+			if upToCalls == 1 {
+				return []kvstore.Item{{ID: "a", Seq: 1, Value: []byte(`1`)}}, true, nil
+			}
+			require.EqualValues(t, 2, minSeq)
+			return []kvstore.Item{
+				{ID: "a", Seq: 4, Value: []byte(`2`)},
+				{ID: "b", Seq: 5, Value: []byte(`3`)},
+			}, false, nil
+		})
+		gotUpTo, err := upToStore.PeekUpTo(ctx, key, 5, 0)
+		require.NoError(t, err)
+		require.Equal(t, []kv.Item{
+			{ID: "a", Seq: 1, Value: json.RawMessage(`1`)},
+			{ID: "b", Seq: 5, Value: json.RawMessage(`3`)},
+		}, gotUpTo)
+	})
+
+	t.Run("terminates under sustained pushes by pinning maxSeq via KVListStat", func(t *testing.T) {
+		// Simulate an ever-growing list where each page request appends two more
+		// items beyond the current tail.  Without pinning maxSeq via KVListStat,
+		// Peek(ctx, key, 0) would paginate forever.
+		nextSeq := uint64(6)
+		items := []kvstore.Item{
+			{ID: "i1", Seq: 1, Value: []byte(`1`)},
+			{ID: "i2", Seq: 2, Value: []byte(`2`)},
+			{ID: "i3", Seq: 3, Value: []byte(`3`)},
+			{ID: "i4", Seq: 4, Value: []byte(`4`)},
+			{ID: "i5", Seq: 5, Value: []byte(`5`)},
+		}
+		var pageCalls, statCalls int
+		const maxPageItems = 2
+
+		store := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+			pageCalls++
+			require.LessOrEqual(t, pageCalls, 10, "pagination did not terminate under sustained pushes")
+
+			// Append new items on every call to simulate sustained concurrent pushes.
+			for range 2 {
+				items = append(items, kvstore.Item{
+					ID:    fmt.Sprintf("i%d", nextSeq),
+					Seq:   nextSeq,
+					Value: []byte(`9`),
+				})
+				nextSeq++
+			}
+
+			var matching []kvstore.Item
+			for _, it := range items {
+				if it.Seq < minSeq || it.Seq > maxSeq {
+					continue
+				}
+				matching = append(matching, it)
+			}
+			if len(matching) > maxPageItems {
+				return matching[:maxPageItems], true, nil
+			}
+			return matching, false, nil
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			statCalls++
+			last := items[len(items)-1].Seq
+			return kvstore.ListStat{Count: uint32(len(items)), LastSeq: last}, nil
+		})
+
+		got, err := store.Peek(ctx, key, 0)
+		require.NoError(t, err)
+		require.Equal(t, 1, statCalls, "KVListStat must be called exactly once to pin maxSeq")
+		// After page 1, items had seqs 1..7 so KVListStat pinned maxSeq = 7.
+		require.Len(t, got, 7)
+		require.Equal(t, uint64(1), got[0].Seq)
+		require.Equal(t, uint64(7), got[len(got)-1].Seq)
+	})
+
+	t.Run("stops cleanly when list disappears before KVListStat", func(t *testing.T) {
+		var pageCalls int
+		store := kvstatestore.NewWithPeekAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, _, _ uint64) ([]kvstore.Item, bool, error) {
+			pageCalls++
+			return []kvstore.Item{{ID: "a", Seq: 2, Value: []byte(`1`)}}, true, nil
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{}, nil
+		})
+
+		got, err := store.Peek(ctx, key, 0)
+		require.NoError(t, err)
+		require.Equal(t, 1, pageCalls)
+		require.Equal(t, []kv.Item{{ID: "a", Seq: 2, Value: json.RawMessage(`1`)}}, got)
 	})
 }

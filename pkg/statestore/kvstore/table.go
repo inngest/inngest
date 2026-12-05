@@ -76,6 +76,10 @@ type Table struct {
 	used atomic.Int64
 	// committed is the highest LSN that AdvanceCommit or Commit was called with.
 	committed atomic.Uint64
+	// truncateGen increments on every Truncate so readers checking whether the
+	// commit point moved cannot miss a Truncate followed by a re-commit back to
+	// the same committed LSN.
+	truncateGen atomic.Uint64
 
 	// qmu guards the queue of overlay records in LSN order.  a write keeps it
 	// locked from Log.Stage until its record is in the queue, so the queue
@@ -233,35 +237,41 @@ func (t *Table) confirm(ctx context.Context, src uint64, known *uint64) (again b
 // record of the key, which is not committed.  the caller waits for it
 // without the lock and calls again with known set to it.  the second call
 // answers from the newest record up to known, so a stream of new writes
-// cannot make a read wait again.  committed is the commit point that the
-// choice was made with, for engineAhead.
-func (t *Table) readLocked(st *stripe, k *Key, known uint64) (r *rec, wait, committed uint64) {
+// cannot make a read wait again.  committed and truncGen are the commit point
+// and truncate generation the choice was made with, for engineAhead and
+// overlay merge staleness checks.
+func (t *Table) readLocked(st *stripe, k *Key, known uint64) (r *rec, wait, committed, truncGen uint64) {
+	truncGen = t.truncateGen.Load()
 	committed = t.committed.Load()
 	r = st.recs[*k]
 	if r == nil {
-		return nil, 0, committed
+		return nil, 0, committed, truncGen
 	}
 	c := max(known, committed)
 	if r.lsn <= c {
-		return r, 0, committed
+		return r, 0, committed, truncGen
 	}
 	if known == 0 {
-		return nil, r.lsn, committed
+		return nil, r.lsn, committed, truncGen
 	}
 	for r != nil && r.lsn > c {
 		r = r.older
 	}
-	return r, 0, committed
+	return r, 0, committed, truncGen
 }
 
 // engineAhead reports whether the engine can contain a record of the key
-// that is newer than r.  the caller has the stripe lock and got r and
-// committed from readLocked.  AdvanceCommit raises the commit point before
-// Apply writes a batch and unlinks the records after.  so a read that
-// answers from a record that is not the newest of its key, and takes the
-// value from the engine, can get the value of a newer record with the meta
-// of r.  such a read calls readLocked again.
-func (t *Table) engineAhead(st *stripe, r *rec, committed uint64) bool {
+// that is newer than r, or whether a Truncate occurred since readLocked.
+// the caller has the stripe lock and got r, committed and truncGen from
+// readLocked.  AdvanceCommit raises the commit point before Apply writes a
+// batch and unlinks the records after.  so a read that answers from a record
+// that is not the newest of its key, and takes the value from the engine,
+// can get the value of a newer record with the meta of r.  such a read calls
+// readLocked again.
+func (t *Table) engineAhead(st *stripe, r *rec, committed, truncGen uint64) bool {
+	if t.truncateGen.Load() != truncGen {
+		return true
+	}
 	return st.recs[r.key] != r && t.committed.Load() != committed
 }
 
@@ -317,7 +327,7 @@ func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byt
 	var known uint64
 	for {
 		st.mu.Lock()
-		r, wait, committed := t.readLocked(st, &k, known)
+		r, wait, committed, truncGen := t.readLocked(st, &k, known)
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {
@@ -350,7 +360,7 @@ func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byt
 		}
 		meta := r.meta
 		val, pin, err := t.valueLocked(r)
-		if t.engineAhead(st, r, committed) {
+		if t.engineAhead(st, r, committed, truncGen) {
 			pin.Release()
 			st.mu.Unlock()
 			continue

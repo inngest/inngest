@@ -1,6 +1,9 @@
 package kvpebble
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // Checkpoint writes a copy of the database to destDir and returns the
 // applied LSN that the copy contains.  destDir must not exist.  it must be on
@@ -22,17 +25,32 @@ import "fmt"
 //
 // Pebble makes the empty log file at every open, also with its WAL off.
 func (e *Engine) Checkpoint(destDir string) (appliedLSN uint64, err error) {
-	if _, err := e.Flush(); err != nil {
+	if err := e.closedErr(); err != nil {
+		return 0, err
+	}
+	if stalled, stallErr := e.wouldWriteStall(); stalled && stallErr != nil {
+		return 0, fmt.Errorf("statestore/kvpebble: checkpoint to %s: %w", destDir, stallErr)
+	}
+	if _, err := e.FlushContext(context.Background()); err != nil {
 		return 0, err
 	}
 
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
+	if err := e.closedErr(); err != nil {
+		return 0, err
+	}
 	// a checkpoint does not contain the memtable.  no Apply can run now, so
 	// after this flush the sstables contain exactly the applied LSN.
-	lsn, err := e.Flush()
+	lsn, err := e.FlushContext(context.Background())
 	if err != nil {
 		return 0, err
+	}
+	if err := e.closedErr(); err != nil {
+		return 0, err
+	}
+	if stalled, stallErr := e.wouldWriteStall(); stalled && stallErr != nil {
+		return 0, fmt.Errorf("statestore/kvpebble: checkpoint to %s: %w", destDir, stallErr)
 	}
 	if err := e.db.Checkpoint(destDir); err != nil {
 		return 0, fmt.Errorf("statestore/kvpebble: checkpoint to %s: %w", destDir, err)

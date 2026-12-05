@@ -190,6 +190,8 @@ func (s *Store) PeekUpTo(ctx context.Context, k kv.Key, maxSeq uint64, limit int
 func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uint64) ([]kv.Item, error) {
 	items := make([]kv.Item, 0)
 	var minSeq uint64
+	var seen map[string]struct{}
+	pinnedMax := maxSeq != kvstore.NoMaxSeq
 	for {
 		remaining := 0
 		if limit > 0 {
@@ -202,22 +204,56 @@ func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uin
 		if err != nil {
 			return nil, mapErr(err)
 		}
+		skippedDup := false
 		for _, it := range page {
+			if seen != nil {
+				if _, dup := seen[it.ID]; dup {
+					skippedDup = true
+					continue
+				}
+				seen[it.ID] = struct{}{}
+			}
 			items = append(items, kv.Item{
 				ID:    it.ID,
 				Seq:   it.Seq,
 				Value: json.RawMessage(it.Value),
 			})
+			if limit > 0 && len(items) >= limit {
+				break
+			}
 		}
-		if !truncated || len(page) == 0 {
+		if len(page) == 0 {
 			break
 		}
 		if limit > 0 && len(items) >= limit {
 			break
 		}
+		needMoreForLimit := skippedDup && limit > 0 && len(page) >= remaining
+		if !truncated && !needMoreForLimit {
+			break
+		}
 		lastSeq := page[len(page)-1].Seq
+		if !pinnedMax {
+			// Pin an upper sequence bound once pagination begins so unbounded
+			// Peek calls terminate even under sustained concurrent pushes.
+			stat, err := s.client.KVListStat(ctx, key)
+			if err != nil {
+				return nil, mapErr(err)
+			}
+			pinnedMax = true
+			if stat.Count == 0 || stat.LastSeq <= lastSeq {
+				break
+			}
+			maxSeq = stat.LastSeq
+		}
 		if lastSeq >= maxSeq || lastSeq == math.MaxUint64 {
 			break
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(items))
+			for _, it := range items {
+				seen[it.ID] = struct{}{}
+			}
 		}
 		minSeq = lastSeq + 1
 	}

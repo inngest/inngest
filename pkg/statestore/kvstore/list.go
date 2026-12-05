@@ -210,7 +210,7 @@ func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, 
 	var known uint64
 	for {
 		st.mu.Lock()
-		r, wait, committed := t.readLocked(st, &k, known)
+		r, wait, committed, truncGen := t.readLocked(st, &k, known)
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {
@@ -244,7 +244,7 @@ func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, 
 		items, truncated, err := t.mergeOverlayAndEngine(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap)
 		st.mu.Lock()
 		cur := st.recs[k]
-		stale := t.committed.Load() != committed && (cur != r || cur.lsn != rLSN)
+		stale := t.truncateGen.Load() != truncGen || (t.committed.Load() != committed && (cur != r || cur.lsn != rLSN))
 		st.mu.Unlock()
 		if stale {
 			continue
@@ -733,7 +733,7 @@ func (t *Table) Stat(ctx context.Context, k Key) (ListStat, error) {
 	var known uint64
 	for {
 		st.mu.Lock()
-		r, wait, _ := t.readLocked(st, &k, known)
+		r, wait, _, _ := t.readLocked(st, &k, known)
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {

@@ -766,4 +766,8 @@ func (t *Table) Truncate(lsn uint64) {
 	if dropFirst != nil {
 		t.unlinkAndReleaseRange(dropFirst, dropLast)
 	}
+	// Advance truncateGen after unlinking while still holding cmu so any reader
+	// that observed pre-truncate overlay or commit state sees a changed
+	// generation even if a subsequent re-commit restores the same committed LSN.
+	t.truncateGen.Add(1)
 }

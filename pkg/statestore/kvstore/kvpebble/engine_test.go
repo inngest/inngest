@@ -1315,18 +1315,23 @@ func TestBackgroundErrorClearsAfterRecoveredCompactionAndIdleFlush(t *testing.T)
 			MemTableBytes:          64 << 10,
 			DisableValueSeparation: true,
 		})
-		var lsn uint64
-		for i := range 6 {
-			k := mustKey(t, 1, kvstore.KindValue, "ns", fmt.Sprintf("k-%02d", i))
-			lsn++
-			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, bytes.Repeat([]byte("v"), 4<<10))}, lsn))
-			flushed, err := e.Flush()
-			require.NoError(t, err)
-			require.Equal(t, lsn, flushed)
-		}
+		// Seed one L6 table and one overlapping L0 table for the same key so
+		// L0 stays below Pebble's automatic compaction threshold while manual
+		// Compact must merge and write a new sstable.
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "compact-key")
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, bytes.Repeat([]byte("a"), 4<<10))}, 1))
+		flushed, err := e.Flush()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, flushed)
+		require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
+
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, bytes.Repeat([]byte("b"), 4<<10))}, 2))
+		flushed, err = e.Flush()
+		require.NoError(t, err)
+		require.EqualValues(t, 2, flushed)
 
 		fs.fail.Store(true)
-		err := e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
+		err = e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
 		require.Error(t, err)
 		require.ErrorIs(t, e.BackgroundError(), errInjected)
 
@@ -1337,37 +1342,50 @@ func TestBackgroundErrorClearsAfterRecoveredCompactionAndIdleFlush(t *testing.T)
 		require.NoError(t, e.BackgroundError())
 	})
 
-	t.Run("idle FlushContext probes disk and clears stale BackgroundError", func(t *testing.T) {
+	t.Run("idle FlushContext does not call AsyncFlush while compaction error is latched", func(t *testing.T) {
 		fs := &faultFS{FS: vfs.NewMem()}
 		e := memEngine(t, Options{
 			FS:                     fs,
 			MemTableBytes:          64 << 10,
 			DisableValueSeparation: true,
 		})
-		var lsn uint64
-		for i := range 4 {
-			k := mustKey(t, 1, kvstore.KindValue, "ns", fmt.Sprintf("idle-%02d", i))
-			lsn++
-			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, bytes.Repeat([]byte("w"), 4<<10))}, lsn))
-			flushed, err := e.Flush()
-			require.NoError(t, err)
-			require.Equal(t, lsn, flushed)
-		}
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "idle-compact-key")
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 1, bytes.Repeat([]byte("w"), 4<<10))}, 1))
+		flushed, err := e.Flush()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, flushed)
+		require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
+
+		require.NoError(t, e.Apply([]kvstore.Mutation{put(k, 2, bytes.Repeat([]byte("x"), 4<<10))}, 2))
+		flushed, err = e.Flush()
+		require.NoError(t, err)
+		require.EqualValues(t, 2, flushed)
 
 		// Inject a transient compaction error while lsn == flushed.
 		fs.fail.Store(true)
-		err := e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
+		err = e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
 		require.Error(t, err)
 		require.ErrorIs(t, e.BackgroundError(), errInjected)
 		require.Equal(t, e.AppliedLSN(), e.flushed.Load())
 
-		// Restore disk and call FlushContext while still idle (lsn == flushed).
-		// FlushContext must not short-circuit and must clear BackgroundError.
+		// Idle FlushContext must not call AsyncFlush as a health probe; it
+		// surfaces the active background error without rotating memtables.
+		flushesBefore := e.db.Metrics().Flush.Count
+		flushed, err = e.FlushContext(context.Background())
+		require.ErrorIs(t, err, errInjected)
+		require.EqualValues(t, 2, flushed)
+		require.Equal(t, flushesBefore, e.db.Metrics().Flush.Count)
+
+		// Recovery compaction clears the compaction error via CompactionEnd,
+		// after which idle FlushContext succeeds without calling AsyncFlush.
 		fs.fail.Store(false)
-		flushed, err := e.FlushContext(context.Background())
-		require.NoError(t, err)
-		require.Equal(t, lsn, flushed)
+		require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
 		require.NoError(t, e.BackgroundError())
+
+		flushed, err = e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.EqualValues(t, 2, flushed)
+		require.Equal(t, flushesBefore, e.db.Metrics().Flush.Count)
 	})
 
 	t.Run("older job completion does not clobber newer BackgroundError", func(t *testing.T) {
@@ -1375,21 +1393,288 @@ func TestBackgroundErrorClearsAfterRecoveredCompactionAndIdleFlush(t *testing.T)
 		errOld := errors.New("old error")
 		errNew := errors.New("new error")
 
-		e.recordBgError(errOld)
+		e.recordFlushError(errOld)
 		e.bgJobMu.Lock()
-		oldSeq := e.bgErrSeq
+		oldFlushSeq := e.bgErrSeq
 		e.bgJobMu.Unlock()
 
-		e.recordBgError(errNew)
-		e.clearBgErrorBefore(oldSeq)
+		e.recordFlushError(errNew)
+		e.clearFlushErrorBefore(oldFlushSeq)
 		require.ErrorIs(t, e.BackgroundError(), errNew)
 
 		e.bgJobMu.Lock()
-		newSeq := e.bgErrSeq
+		newFlushSeq := e.bgErrSeq
 		e.bgJobMu.Unlock()
-		e.clearBgErrorBefore(newSeq)
+		e.clearFlushErrorBefore(newFlushSeq)
+		require.NoError(t, e.BackgroundError())
+
+		e.recordCompactionError(errOld)
+		e.bgJobMu.Lock()
+		oldCompactSeq := e.bgErrSeq
+		e.bgJobMu.Unlock()
+
+		e.recordCompactionError(errNew)
+		e.clearCompactionErrorBefore(oldCompactSeq)
+		require.ErrorIs(t, e.BackgroundError(), errNew)
+
+		e.bgJobMu.Lock()
+		newCompactSeq := e.bgErrSeq
+		e.bgJobMu.Unlock()
+		e.clearCompactionErrorBefore(newCompactSeq)
+		require.NoError(t, e.BackgroundError())
+
+		e.recordOtherBgError(errOld)
+		e.bgJobMu.Lock()
+		oldOtherSeq := e.bgErrSeq
+		e.bgJobMu.Unlock()
+
+		e.recordOtherBgError(errNew)
+		e.clearOtherBgErrorBefore(oldOtherSeq)
+		require.ErrorIs(t, e.BackgroundError(), errNew)
+
+		e.bgJobMu.Lock()
+		newOtherSeq := e.bgErrSeq
+		e.bgJobMu.Unlock()
+		e.clearOtherBgErrorBefore(newOtherSeq)
 		require.NoError(t, e.BackgroundError())
 	})
+}
+
+// delayedFaultFS delays and then fails sstable creation while fail is set.
+type delayedFaultFS struct {
+	vfs.FS
+	fail  atomic.Bool
+	delay time.Duration
+}
+
+func (f *delayedFaultFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if f.fail.Load() && strings.HasSuffix(name, ".sst") {
+		if f.delay > 0 {
+			time.Sleep(f.delay)
+		}
+		return nil, errInjected
+	}
+	return f.FS.Create(name, category)
+}
+
+func TestEngineCloseDoesNotDeadlockUnderPermanentWriteStall(t *testing.T) {
+	t.Run("permanent SST failure at write stall threshold", func(t *testing.T) {
+		fs := &faultFS{FS: vfs.NewMem()}
+		const memBytes = 256 << 10
+		e := mustOpen(t, Options{
+			Dir:                    "shard",
+			FS:                     fs,
+			Cache:                  testCache(t),
+			MemTableBytes:          memBytes,
+			DisableValueSeparation: true,
+		})
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "perm-stall")
+		payload := bytes.Repeat([]byte("p"), 100<<10)
+
+		var lsn uint64
+		for range 4 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+		flushed, err := e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, flushed)
+
+		// Permanently break SST creation and fill memtables to Pebble's write
+		// stall threshold so AsyncFlush would block forever in maybeInduceWriteStall.
+		fs.fail.Store(true)
+		for range 3 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		gotLSN, err := e.FlushContext(ctx)
+		require.Error(t, err)
+		require.Equal(t, flushed, gotLSN)
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+
+		// Checkpoint must also fail fast rather than hanging.
+		_, ckptErr := e.Checkpoint("ckpt-stalled")
+		require.Error(t, ckptErr)
+
+		// Close must complete promptly while the disk fault is still active.
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- e.Close()
+		}()
+		select {
+		case cerr := <-closeDone:
+			require.NoError(t, cerr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Engine.Close deadlocked under permanent write stall")
+		}
+	})
+
+	t.Run("timed out FlushContext during delayed permanent SST failure", func(t *testing.T) {
+		fs := &delayedFaultFS{
+			FS:    vfs.NewMem(),
+			delay: 80 * time.Millisecond,
+		}
+		const memBytes = 256 << 10
+		e := mustOpen(t, Options{
+			Dir:                    "shard-delayed",
+			FS:                     fs,
+			Cache:                  testCache(t),
+			MemTableBytes:          memBytes,
+			DisableValueSeparation: true,
+		})
+		k := mustKey(t, 1, kvstore.KindValue, "ns", "delayed-stall")
+		payload := bytes.Repeat([]byte("d"), 100<<10)
+
+		var lsn uint64
+		for range 4 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+		flushed, err := e.FlushContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, lsn, flushed)
+
+		fs.fail.Store(true)
+		for range 3 {
+			lsn++
+			require.NoError(t, e.Apply([]kvstore.Mutation{put(k, lsn, payload)}, lsn))
+		}
+
+		// FlushContext times out before the delayed SST error returns, leaving
+		// runFlush waiting in the stall loop while Close is called.
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		gotLSN, err := e.FlushContext(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, flushed, gotLSN)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- e.Close()
+		}()
+		select {
+		case cerr := <-closeDone:
+			require.NoError(t, cerr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Engine.Close deadlocked after timed-out FlushContext under permanent write stall")
+		}
+	})
+}
+
+// categoryFaultFS injects disk errors selectively for memtable flushes and/or
+// compactions based on Pebble's DiskWriteCategory.
+type categoryFaultFS struct {
+	vfs.FS
+	failFlush      atomic.Bool
+	failCompaction atomic.Bool
+}
+
+var (
+	errFlushInjected      = errors.New("injected flush error")
+	errCompactionInjected = errors.New("injected compaction error")
+)
+
+func (f *categoryFaultFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if strings.HasSuffix(name, ".sst") {
+		if category == "pebble-memtable-flush" {
+			if f.failFlush.Load() {
+				return nil, errFlushInjected
+			}
+		} else if f.failCompaction.Load() {
+			return nil, errCompactionInjected
+		}
+	}
+	return f.FS.Create(name, category)
+}
+
+func TestSeparateFlushAndCompactionBackgroundErrors(t *testing.T) {
+	fs := &categoryFaultFS{FS: vfs.NewMem()}
+	e := memEngine(t, Options{
+		FS:                     fs,
+		MemTableBytes:          64 << 10,
+		DisableValueSeparation: true,
+	})
+
+	// Seed one L6 table and one overlapping L0 table so manual Compact merges
+	// and writes a new sstable without triggering automatic L0 compaction.
+	kCompact := mustKey(t, 1, kvstore.KindValue, "ns", "sep-compact")
+	lsn := uint64(1)
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(kCompact, lsn, bytes.Repeat([]byte("a"), 4<<10))}, lsn))
+	flushed, err := e.Flush()
+	require.NoError(t, err)
+	require.Equal(t, lsn, flushed)
+	require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
+
+	lsn++
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(kCompact, lsn, bytes.Repeat([]byte("b"), 4<<10))}, lsn))
+	flushed, err = e.Flush()
+	require.NoError(t, err)
+	require.Equal(t, lsn, flushed)
+
+	// Inject a persistent compaction error while flushes stay healthy.
+	fs.failCompaction.Store(true)
+	err = e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false)
+	require.ErrorIs(t, err, errCompactionInjected)
+	require.ErrorIs(t, e.BackgroundError(), errCompactionInjected)
+
+	// A successful small memtable flush must NOT clear the active compaction error.
+	kSmall := mustKey(t, 1, kvstore.KindValue, "ns", "small-flush")
+	lsn++
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(kSmall, lsn, []byte("ok"))}, lsn))
+	flushed, err = e.FlushContext(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, lsn, flushed)
+	require.ErrorIs(t, e.BackgroundError(), errCompactionInjected)
+
+	// Once compaction succeeds, the compaction error clears.
+	fs.failCompaction.Store(false)
+	require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
+	require.NoError(t, e.BackgroundError())
+
+	// Also verify the reverse: a healthy compaction on a disjoint key range must
+	// not clear an active flush error until a subsequent flush succeeds.
+	kLow := mustKey(t, 1, kvstore.KindValue, "ns", "rev-a")
+	kHigh := mustKey(t, 1, kvstore.KindValue, "ns", "rev-b")
+	if bytes.Compare(physKey(kLow, suffixMeta), physKey(kHigh, suffixMeta)) > 0 {
+		kLow, kHigh = kHigh, kLow
+	}
+	lsn++
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(kLow, lsn, bytes.Repeat([]byte("r"), 4<<10))}, lsn))
+	flushed, err = e.Flush()
+	require.NoError(t, err)
+	require.Equal(t, lsn, flushed)
+	require.NoError(t, e.db.Compact(context.Background(), []byte{0x00}, []byte{0xff}, false))
+
+	lsn++
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(kLow, lsn, bytes.Repeat([]byte("s"), 4<<10))}, lsn))
+	flushed, err = e.Flush()
+	require.NoError(t, err)
+	require.Equal(t, lsn, flushed)
+
+	fs.failFlush.Store(true)
+	lsn++
+	require.NoError(t, e.Apply([]kvstore.Mutation{put(kHigh, lsn, []byte("fail-flush"))}, lsn))
+	_, err = e.Flush()
+	require.ErrorIs(t, err, errFlushInjected)
+	require.ErrorIs(t, e.BackgroundError(), errFlushInjected)
+
+	// Compact only kLow's physical key range so DB.Compact does not block on
+	// kHigh's failing memtable flush.
+	compactStart := physKey(kLow, suffixMeta)
+	compactEnd := physKey(kLow, suffixValue+1)
+	require.NoError(t, e.db.Compact(context.Background(), compactStart, compactEnd, false))
+	require.ErrorIs(t, e.BackgroundError(), errFlushInjected)
+
+	fs.failFlush.Store(false)
+	require.Eventually(t, func() bool {
+		got, ferr := e.Flush()
+		return ferr == nil && got == lsn
+	}, 10*time.Second, time.Millisecond)
+	require.NoError(t, e.BackgroundError())
 }
 
 func TestScanListWithMeta(t *testing.T) {

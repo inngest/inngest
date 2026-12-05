@@ -501,6 +501,10 @@ func (e *atomicPeekProbeEngine) GetMeta(k Key) (Meta, bool, error) {
 
 func (e *atomicPeekProbeEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
 	e.scanCalls.Add(1)
+	if f := e.beforeScan; f != nil {
+		e.beforeScan = nil
+		f()
+	}
 	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
 }
 
@@ -657,4 +661,84 @@ func TestPeekAtomicMetaAndItemsNoExpiredLeak(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestPeekRangeBoundedDetectsTruncateRecommitABA(t *testing.T) {
+	clk := newFakeClock(10_000)
+	eng := &atomicPeekProbeEngine{MemEngine: NewMemEngine()}
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	k := listKey(t, 1, "aba-list")
+
+	// Seed LSN 1 in the engine.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "e1", Value: []byte("base")}})
+	mustCommit(t, tbl, log.last())
+	if eng.AppliedLSN() != 1 || tbl.committed.Load() != 1 {
+		t.Fatalf("unexpected initial state: applied=%d committed=%d", eng.AppliedLSN(), tbl.committed.Load())
+	}
+
+	// Stage LSN 2 and raise the in-memory commit point without applying to the
+	// engine so PeekRangeBounded enters the r != nil overlay-merge path.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "old_overlay", Value: []byte("pre-truncate")}})
+	if log.last() != 2 {
+		t.Fatalf("log.last() = %d, want 2", log.last())
+	}
+	tbl.AdvanceCommit(2)
+	if eng.AppliedLSN() != 1 || tbl.committed.Load() != 2 {
+		t.Fatalf("unexpected pre-ABA state: applied=%d committed=%d", eng.AppliedLSN(), tbl.committed.Load())
+	}
+
+	// Pause PeekRangeBounded inside mergeOverlayAndEngine (right after it
+	// snapshotted the pre-truncate overlay record and released the stripe lock),
+	// then Truncate back to LSN 1 and re-commit a different LSN 2 so tbl.committed
+	// returns to the exact same value (2) it had before the Truncate.
+	hookRan := false
+	eng.beforeScan = func() {
+		hookRan = true
+		tbl.Truncate(1)
+		log.mu.Lock()
+		log.committed = 1
+		log.mu.Unlock()
+		log.truncateTo(1)
+		mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "new_committed", Value: []byte("post-truncate")}})
+		if log.last() != 2 {
+			t.Errorf("post-truncate log.last() = %d, want 2", log.last())
+		}
+		mustCommit(t, tbl, 2)
+		if got := tbl.committed.Load(); got != 2 {
+			t.Errorf("committed after Truncate+re-commit = %d, want 2 (ABA)", got)
+		}
+	}
+
+	items, trunc, err := tbl.PeekRangeBounded(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil {
+		t.Fatalf("PeekRangeBounded: %v", err)
+	}
+	if trunc {
+		t.Fatalf("expected non-truncated result, got trunc=true")
+	}
+	if !hookRan {
+		t.Fatalf("expected ScanListItems hook to run on overlay-merge path")
+	}
+	if eng.scanCalls.Load() != 1 || eng.snapCalls.Load() != 1 {
+		t.Fatalf("expected 1 stale overlay merge scan followed by 1 engine retry, got scan=%d snap=%d",
+			eng.scanCalls.Load(), eng.snapCalls.Load())
+	}
+
+	gotIDs := make([]string, len(items))
+	for i, it := range items {
+		gotIDs[i] = it.ID
+		if it.ID == "old_overlay" {
+			t.Fatalf("PeekRangeBounded returned pre-truncate overlay item %+v in hybrid list %+v", it, items)
+		}
+	}
+	if len(gotIDs) != 2 || gotIDs[0] != "e1" || gotIDs[1] != "new_committed" {
+		t.Fatalf("PeekRangeBounded IDs = %v, want [e1 new_committed]", gotIDs)
+	}
+	if !bytes.Equal(items[1].Value, []byte("post-truncate")) {
+		t.Fatalf("item[1].Value = %q, want post-truncate", items[1].Value)
+	}
 }
