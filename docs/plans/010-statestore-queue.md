@@ -135,10 +135,10 @@ vshard while slashing RAM footprint by >10×–50×:
   - [ ] **5.4 Wire protocol, codecs, server & client**: assign `MsgQueue*` (`128..148` in reserved `128..191` ext-client range) & `WireErrQueue*` sentinels; implement `queue_messages.go`, `queue_codec.go`, `node_queue.go` handlers (with `CheckPrimaryWrite`/`recheckRead`/bulk semaphore), `queue_client.go` (`Call`/`CallBulk`, `ErrMutationOutcomeUnknown` non-retry, `ErrOverlayFull` backoff), **`MsgQueueClaimWork`** (primary-side long-poll with 25/75 priority selector + provisional leases), `MsgQueueSetScopePriority`, and optional `MsgQueueWatchReady` (admin/debug). Add `queue_codec_test.go` & `queue_client_test.go`.
   - [ ] **5.5 Multi-node SimNet / SimFS / TCP failover & catchup verification**: implement `queue_prereq_test.go` & `queue_cluster_test.go` (workload-isolated nodes, 3-node RF=2/3 replication, primary kill with active-lease survival & `WatchReady` `FullSync` resync, planned transfer, network partition with in-band truncation & 3-phase cold snapshot catchup under concurrent writes, WAL EIO failover, `-tags lockrank` + `TestImportGuard` + `statestore-tla-all`).
 - [ ] **Stage 6: `pkg/execution/queue/ssqueue` Domain Adapter (DX-First)** *(see detailed blueprint below)*
-  - [ ] **6.1 Small storage primitives (`pkg/statestore/queue` & `coldqueue`)**: `GetItem(itemIDHash)` (`coldqueue.ReadAt(ColdLocHint)`), non-destructive `PeekPointer` (`coldqueue.PeekFIFO`) + `ScopeStats(scope, level)`, unleased `MutateItemByID`, `PauseScope`/`UnpauseScope`, and atomic 30-min pointer-free `seenRing` on `OpAckLease`/`OpCommitLease` (`IdempotencyTTLMS`).
-  - [ ] **6.2 `queue.ShadowNoop{}` & `devserver` interface cleanup**: add `ShadowNoop{}` in `pkg/execution/queue` (zero `monorepo` impact) and type `devserver`'s Fx `Shard` as `queue.QueueShard` instead of concrete `redis_state.RedisQueueShard`.
-  - [ ] **6.3 Core `ssqueue` shard & `QueueScanner`**: implement `pkg/execution/queue/ssqueue` (`NewEmbedded(dir, opts...)`, `NewCluster(client, opts...)`, `QueueShard`, `QueueScanner`, `QueueScannerRoleProvider`, `CapacityReleaseNotifier`, `QueueItemToProto` codec, `ULID ↔ (Slot, LeaseToken, ExpiresAtMS)` packing, `ClaimWork → ItemLeaseConstraintCheck → ConfirmLease / UnclaimAndPark → Dispatch`).
-  - [ ] **6.4 `kvstore`-backed domain extensions**: wire `DebounceOperations` (10 methods), `SingletonOperations`, `RoleLease`/`ShardLease`, and `MigrationLocker` onto `pkg/statestore/kvstore` (embedded or clustered).
+  - [x] **6.1 Small storage primitives (`pkg/statestore/queue` & `coldqueue`)**: `GetItem(itemIDHash)` (`coldqueue.ReadAt(ColdLocHint)`), non-destructive `PeekPointer` (`coldqueue.PeekFIFO`) + `ScopeStats(scope, level)`, unleased `MutateItemByID`, `PauseScope`/`UnpauseScope`, and atomic 30-min pointer-free `seenRing` on `OpAckLease`/`OpCommitLease` (`IdempotencyTTLMS`).
+  - [x] **6.2 `queue.ShadowNoop{}` & `devserver` interface cleanup**: add `ShadowNoop{}` in `pkg/execution/queue` (zero `monorepo` impact) and type `devserver`'s Fx `Shard` as `queue.QueueShard` instead of concrete `redis_state.RedisQueueShard`.
+  - [x] **6.3 Core `ssqueue` shard & `QueueScanner`**: implement `pkg/execution/queue/ssqueue` (`NewEmbedded(dir, opts...)`, `NewCluster(client, opts...)`, `QueueShard`, `QueueScanner`, `QueueScannerRoleProvider`, `CapacityReleaseNotifier`, `QueueItemToProto` codec, `ULID ↔ (Slot, LeaseToken, ExpiresAtMS)` packing, `ClaimWork → ItemLeaseConstraintCheck → ConfirmLease / UnclaimAndPark → Dispatch`, plus `WithBucketCountFunc` / `WithBucketFunc` tenant-aware key-queue bucketing).
+  - [x] **6.4 `kvstore`-backed domain extensions**: wire `DebounceOperations` (10 methods), `SingletonOperations`, `RoleLease`/`ShardLease`, and `MigrationLocker` onto `pkg/statestore/kvstore` (embedded or clustered).
   - [ ] **6.5 Conformance matrix, `devserver` wiring & `debugapi` inspection**: extract backend-agnostic `QueueShard` conformance harness (running ~68 `redis_state` behavioral tests + `debounce` 20 tests against both Redis and `ssqueue`), wire `UseStatestoreQueue` into `devserver` for 100% zero-`miniredis` `inngest dev`, and expose `Inspect()` (`GroupSketches`, `ClientDeathStats`, `TelemetrySnapshot`) in `debugapi`.
 - [ ] **Stage 7: Live Migration & Linux NVMe / Raft Chaos Hardening**
   - [ ] `monorepo/pkg/queue_proxy` routing + account-level live drain/cutover + shadow verification
@@ -180,18 +180,22 @@ mirrors `KVShard` for `ShardKindQueue` with zero changes to the PacificA protoco
      RPCs (blocking via `withClockTimeout` when idle; waking **1** waiting executor per ready
      pointer → zero polling, zero thundering herd, **0% partition contention**, 1 RTT instead of
      2).
-   - **Simple 1-boolean provisional hold (`P.awaitingConfirm`)**: when `ClaimWork` selects pointer
-     `P` and commits `OpClaim` (`Provisional: true`) via WAL+ISR, `readyHub` sets
-     `P.awaitingConfirm = true` in DRAM (removing `P` from the ready pool with 0 extra WAL
-     writes). During the `~5–10 ms` `constraintapi` RTT, other executors calling `ClaimWork`
-     immediately receive other pointers with zero wasted constraint calls:
-     - **`ConfirmLease`** clears `P.awaitingConfirm = false` (back in the ready pool immediately
-       — still `6,400–12,800 items/s` per pointer at 64–128 items/batch, and `100K+/s` across
-       pointers).
+   - **Table-owned provisional hold (`ps.provisionalCount` → `ReadyEvent.AwaitingConfirm`)**: when
+     `ClaimWork` selects pointer `P` and commits `OpClaim` (`Provisional: true`) via WAL+ISR,
+     `queue.Table` tracks `ps.provisionalCount` and `ps.provisionalHoldUntilMS` atomically across
+     all lease lifecycle paths and emits `ReadyEvent{AwaitingConfirm: true, HoldUntilMS}` to
+     `readyHub` (`ReadyEventObserver`), removing `P` from the ready pool with 0 extra WAL writes
+     and zero shadow provisional-hold maps in the dispatcher. During the `~5–10 ms` `constraintapi`
+     RTT, other executors calling `ClaimWork` immediately receive other pointers with zero wasted
+     constraint calls:
+     - **`ConfirmLease`** decrements `ps.provisionalCount` to 0 and emits
+       `ReadyEvent{AwaitingConfirm: false}` (back in the ready pool immediately — still
+       `6,400–12,800 items/s` per pointer at 64–128 items/batch, and `100K+/s` across pointers).
      - **`UnclaimAndPark(P, wakeAtMS)`** transitions `P` straight to parked until `wakeAtMS` or
-       early `CapacityReleaseNotifier → UnparkBucket(P)` / `WakeGroup(L4)` (zero attempt burn).
-     - **Executor crash / dropped response**: `awaitingConfirm` auto-clears when short
-       `ProvisionalTTL` expires and `Scavenge` reclaims the lease (`LeaseToken` fenced).
+       early `CapacityReleaseNotifier → WakeGroup(L4)` (zero attempt burn).
+     - **Executor crash / `Scavenge` / `MutateItemByID(Delete)` / `CancelGroup`**: `Table`
+       decrements `ps.provisionalCount` atomically and emits `ReadyEvent{AwaitingConfirm: false}`
+       so provisional holds can never leak.
      - *(Deferred unless prod needs it: `ParkScope(L4)` for function-wide limits across thousands
        of tenant pointers.)*
    - `MsgQueueWatchReady` (coalesced cursor long-poll) remains available as an optional admin /
@@ -288,8 +292,9 @@ the wire by Stage 5's `cluster.Client`.
 1. **Package Path & Constructors (`pkg/execution/queue/ssqueue`, imported as `ssqueue`)**:
    - Mirror `pkg/execution/state/statestore` DX with focused, zero-boilerplate constructors:
      - `ssqueue.NewEmbedded(dir string, opts ...Option)` — in-memory if `dir == ""`, durable
-       WAL + `coldqueue` + embedded `kvstore` if `dir != ""`, native `sys.Clock` for deterministic
-       tests, **zero `miniredis`**.
+       WAL + `coldqueue` + `OpenFileMemKV` (JSON snapshot persisted on `Close()`, or
+       caller-provided `WithKV(NewKVStoreBackend(...))` for WAL-backed `kvstore`) if `dir != ""`,
+       native `sys.Clock` for deterministic tests, **zero `miniredis`**.
      - `ssqueue.NewCluster(queueClient, kvClient, opts ...Option)` — same adapter over Stage 5
        replicated `cluster.Client`.
    - Clean up the 3-line concrete `redis_state.RedisQueueShard` leak in `pkg/devserver/queue.go`
@@ -307,28 +312,47 @@ the wire by Stage 5's `cluster.Client`.
    - Embed a new `queue.ShadowNoop{}` struct (in `pkg/execution/queue`) to satisfy the 15 legacy
      `ShadowProcessingOperations` methods with **zero breaking changes to `monorepo`**.
 
-3. **30-Minute Atomic Post-Ack Idempotency (`seenRing`) in `pkg/statestore/queue`**:
-   - Default post-dequeue idempotency window shortened to **30 minutes** (`IdempotencyTTL`,
-     overridable per item via `Item.IdempotencyPeriod`, capped at e.g. `1h` in-queue with
-     optional `kvstore` fallback for rare longer TTLs).
+3. **Single 30-Minute Atomic Post-Dequeue Idempotency Contract (`seenRing`) in `pkg/statestore/queue`**:
+   - Post-dequeue idempotency is handled exclusively by `stqueue`'s atomic bounded `seenRing`,
+     defaulting to **30 minutes** (`DefaultIdempotencyTTL`, overridable per item via
+     `Item.IdempotencyPeriod`) and hard-capped at **30 minutes maximum**
+     (`stqueue.MaxSeenRingTTLMS = 30 * 60 * 1000` ms). There is **zero KV `idemp:` fallback**;
+     any deduplication window longer than 30 minutes is caller-managed outside the queue (e.g.,
+     run IDs).
    - Stored inside `queue.Table` as a **pointer-free (`noscan`) 1-minute time-bucketed ring**
      (`~16–20 B/entry` → `~45–55 MB` at prod `1,500 jobs/s × 30 min`, `0 ns` GC scan overhead,
      O(1) per-minute bucket drop).
-   - Written **atomically inside `OpAckLease` / `OpCommitLease`** (exact parity with Redis's
-     atomic `dequeue.lua`, zero extra RPCs on `Enqueue` or `Ack`, replicated via the shard's WAL
-     and `0x13` checkpoints). Live duplicates continue returning `ErrDuplicateItem` (mapped to
+   - Written **atomically inside `OpAckLease`, `OpCommitLease`, and `OpMutateItemByID(Delete)`**
+     (only when the target item actually existed, so deleting nonexistent IDs never poisons
+     `seenRing`; zero extra RPCs on `Enqueue` or `Ack`; replicated via the shard's WAL and `0x13`
+     checkpoints). Live duplicates continue returning `ErrDuplicateItem` (mapped to
      `QueueItemExistsError{JobID, RunID: liveRunID}`); `seenRing` hits return
      `QueueItemExistsError{JobID, RunID: nil}`.
 
-4. **Clean Storage Boundary (`queue` vs. `kvstore`)**:
-   - **5 small primitives added to `pkg/statestore/queue` (`store.go`)**:
-     1. `ClaimWork` + `readyHub` (`awaitingConfirm` + 25/75 weighted priority selector).
+4. **Stateless `ssqueue.Shard` & Clean Storage Boundary (`queue` vs. `kvstore`)**:
+   - **`ssqueue.Shard` holds zero per-item Go heap maps**: all live-item, lease, pointer, and
+     idempotency state lives authoritatively in `pkg/statestore/queue`. `LeaseID (ulid.ULID)`
+     packs `(expiresAtMS [48b], slot [16b], leaseToken [64b])` so `ExtendLease`, `Dequeue`, and
+     `Requeue` operate directly on `ItemIDHash` + `LeaseToken`; `Peek` / `PartitionPeek` /
+     `AccountPeek` / `PeekAccountPartitions` / `StatusCount` query `ListPointers(scope, level)`
+     directly (discovering L0-future, parked, paused, and sequential-busy pointers across restarts
+     and cluster nodes).
+   - **First-class caller-controlled `Attempt`, `AtMS`, and `ScavengeCount`**: `EnqueueItem`
+     passes `Attempt`, leased `Requeue` replaces payload and updates `Attempt` under an active
+     `LeaseToken`, and `DecodeStoredItem` / `DecodeClaimedItem` overlay authoritative `AtMS`
+     (updating `WallTimeMS` when rescheduled), `Attempt`, and `ScavengeCount`.
+   - **Small primitives in `pkg/statestore/queue` (`store.go`)**:
+     1. `ClaimWork` + `readyHub` (`ReadyEventObserver` consuming `Table`-owned `AwaitingConfirm` /
+        `HoldUntilMS` + 25/75 weighted priority selector).
      2. `SetScopePriority` + pre-stage deduplicated `EnqueueReq.PriorityHint`.
      3. `GetItem(itemIDHash)` (`inProg → HeadWindow → L0 → coldqueue.ReadAt(ColdLocHint)`).
-     4. Non-destructive `PeekPointer` (`coldqueue.PeekFIFO`) + `ScopeStats(scope, level)` for O(1)
-        `RunningCount` / `StatusCount` / `PartitionSize` / `PartitionByID`.
-     5. Unleased `MutateItemByID` (reschedule / replace payload / reset attempt / delete by
-        `ItemIDHash`) + `PauseScope` / `UnpauseScope` + `AckLeaseReq.IdempotencyTTLMS`.
+     4. Non-destructive `PeekPointer` (`coldqueue.PeekFIFO`), `ListPointers(scope, level)`, and
+        `ScopeStats(scope, level)` for O(1) `RunningCount` / `StatusCount` / `PartitionSize` /
+        `PartitionByID`.
+     5. Unleased metadata-only `MutateItemByID` (reschedule `HasAtMS` / `ResetAttempt` / `Delete`
+        with optional `IdempotencyTTLMS` — intentionally no payload replacement; payload
+        replacement requires an active `LeaseToken` via leased `Requeue`) + `PauseScope` /
+        `UnpauseScope` + `AckLeaseReq.IdempotencyTTLMS`.
    - **Lives in `pkg/statestore/kvstore` (native CAS + ms TTL)**:
      - `DebounceOperations` (all 10 methods), `SingletonOperations`, `RoleLease` / `ShardLease`,
        and `MigrationLocker`.
@@ -338,12 +362,38 @@ the wire by Stage 5's `cluster.Client`.
      deterministic hash of `"system:" + *QueueName`).
    - `PointerKey`: `BucketVer = FunctionVersion`, `BucketID = hash(IsStart, ConcurrencyExprs,
      ThrottleExpr)`, `KeyHash = xxhash64(canonicalKeyValues)`.
+   - **Custom key-queue bucketing (`WithBucketCountFunc` & `WithBucketFunc`)**: callers can
+     configure per-tenant bucket counts (`BucketCountFunc`, e.g. `4` for Free, `16` for `$99`,
+     `64` for `$499`, `1<<16..1<<21` for Enterprise — lazily created on first enqueue and pruned
+     immediately when empty for 0 cost when idle, folding `N` into `BucketID` so plan upgrades
+     never collide with legacy buckets) or override any `BucketKey` field via `BucketFunc`.
+     Leased ops (`LeaseToken`), unleased mutations (`MutateItemByID`), and `CapacityReleased`
+     (waking `GroupScope` when dynamic bucketing is enabled) keep Free → Paid → Enterprise
+     transitions 100% safe while legacy buckets drain and auto-prune.
    - `GroupID = RunID`; `Payload` uses existing `QueueItemToProto`/`QueueItemFromProto`
      (`convert.go:17`); `ConstraintKeys` stored alongside item; `LeaseID (ulid.ULID)` packs
      `48-bit LeaseExpiresAtMS + 16-bit Slot/ShardID + 64-bit LeaseToken`.
    - First-class `Inspect()` / `debugapi` integration surfacing `GroupSketches` (Top-K noisy keys,
      HLL unique keys, log depth histogram), `ClientDeathStats`, `TelemetrySnapshot` (Little's
      Law), parked pointers, and hot vs. cold depth.
+   - **Per-bucket telemetry & 5-RPC `DiagnosticsClient` API (`ssqueue/diagnostics.go`)**:
+     `ssqueue` passes un-modulo'd `EnqueueReq.RawKeyHash` into `pkg/statestore/queue` so group HLL,
+     lazy per-bucket HLL/Space-Saving Top-K, and per-bucket burndown/ETA telemetry observe true
+     distinct raw keys even inside bounded Free/Pro buckets (`WithBucketCountFunc`). `*ssqueue.Shard`
+     implements the pure-value, JSON-serializable `DiagnosticsClient` interface (ready for operator
+     UIs, debugging agents / MCP tools, and Stage 5 `cluster.Client` wire RPCs):
+     1. `GetQueueOverview` — global or `ScopePath`-filtered (`L1..L4`) stats, `GroupCardinality`,
+        `TopBucketsByDepth` / `TopBucketsByCardinality` / `TopBucketsByBurndown`, hot keys, dead
+        clients, and optional Little's Law & histograms.
+     2. `InspectBucket` — resolves by exact `PointerKey` or real/synthetic `QueueItem` (with
+        `ConfiguredBuckets`, bucket-level `WaitReasons`, and optional non-destructive `SampleItems`).
+     3. `InspectItem` — item tier location (`in_progress`/`hot`/`l0`/`cold`), 0-based queue position
+        ahead across Hot/L0/Cold, start/finish ETA, owning `BucketOverview`, and deterministic
+        `WaitReasons` (`running`, `scheduled_future`, `scope_paused`, `bucket_parked`,
+        `bucket_backlog`, `shared_bucket_contention`, `stalled_no_completions`).
+     4. `InspectRun` — inspects all live queue items for a run, sorted deterministically by
+        `(AtMS, JobID)`.
+     5. `PeekBucket` — non-destructive decoded item peek across Hot, L0, and Cold tiers.
    - Compatibility verification: Tier-1 `pkg/execution/queue/*_test.go` (80+ tests), Tier-2
      extracted backend-agnostic `QueueShard` conformance harness (~68 behavioral tests from
      `redis_state/queue*_test.go`), and Tier-3 `debounce` (20 tests) + zero-Redis `devserver`
