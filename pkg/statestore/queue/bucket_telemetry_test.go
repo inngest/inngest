@@ -827,3 +827,217 @@ func TestBucketTelemetry_ConsolidatedSidebandAndClientDeaths(t *testing.T) {
 		t.Fatalf("async InspectBucket TopKeys = %+v, want immutable-sample-copy", biAsync.TopKeys)
 	}
 }
+
+func requireApplyTelemetryFlushed(t *testing.T, tbl *Table, step string) {
+	t.Helper()
+	tbl.cmu.Lock()
+	n := len(tbl.applyTelem)
+	tbl.cmu.Unlock()
+	if n != 0 {
+		t.Fatalf("%s left %d buffered telemetry entries", step, n)
+	}
+}
+
+func TestBucketTelemetry_ApplyBufferFlushedAfterEachOp(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newTestTable(t)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+	ptr := makePtr(1, 1, 1)
+	other := makePtr(1, 1, 2)
+
+	for i := 0; i < 8; i++ {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("it-%d", i)),
+			GroupID: gid,
+			AtMS:    now,
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+		requireApplyTelemetryFlushed(t, tbl, "Enqueue")
+	}
+	claimed, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+		Pointer:  ptr,
+		MaxItems: 6,
+		ClientID: "worker-1",
+	})
+	if err != nil || len(claimed.Items) != 6 {
+		t.Fatalf("ClaimBatch = %d items, err %v", len(claimed.Items), err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "ClaimBatch")
+
+	it := claimed.Items
+	if err := tbl.AckLease(ctx, AckLeaseReq{
+		ItemIDHash: it[0].ItemIDHash,
+		LeaseToken: it[0].LeaseToken,
+		ClientID:   "worker-1",
+	}); err != nil {
+		t.Fatalf("AckLease: %v", err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "AckLease")
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: it[1].ItemIDHash,
+		LeaseToken: it[1].LeaseToken,
+		NewAtMS:    now,
+		NewPointer: &other,
+		ClientID:   "worker-1",
+	}); err != nil {
+		t.Fatalf("Requeue: %v", err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "Requeue")
+	if _, err := tbl.CommitLease(ctx, CommitLeaseReq{
+		Ack: AckLeaseReq{
+			ItemIDHash: it[2].ItemIDHash,
+			LeaseToken: it[2].LeaseToken,
+			ClientID:   "worker-1",
+		},
+		Next: []EnqueueReq{{
+			Pointer: other,
+			ItemID:  []byte("next-1"),
+			GroupID: gid,
+			AtMS:    now,
+		}},
+	}); err != nil {
+		t.Fatalf("CommitLease: %v", err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "CommitLease")
+	if err := tbl.CancelItem(ctx, CancelItemReq{
+		Pointer:    ptr,
+		ItemIDHash: HashItemID([]byte("it-7")),
+		GroupID:    gid,
+	}); err != nil {
+		t.Fatalf("CancelItem: %v", err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "CancelItem")
+	clk.Advance(time.Duration(10*DefaultLeaseTTLMS) * time.Millisecond)
+	if _, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 64}); err != nil {
+		t.Fatalf("Scavenge: %v", err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "Scavenge")
+	if err := tbl.CancelPointer(ctx, other); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	requireApplyTelemetryFlushed(t, tbl, "CancelPointer")
+
+	for _, c := range tbl.ClientDeathStats().Clients {
+		if c.ActiveLeases != 0 {
+			t.Fatalf("client %s ActiveLeases = %d after every lease ended", c.ClientID, c.ActiveLeases)
+		}
+	}
+}
+
+// TestBucketTelemetry_LargeDrainMatchesPerOpApply commits more records in one
+// drain than the telemetry buffer keeps.  the group telemetry must match a
+// table that applies each record on its own.
+func TestBucketTelemetry_LargeDrainMatchesPerOpApply(t *testing.T) {
+	ctx := context.Background()
+	perOp, _, clk, _, _ := newTestTable(t)
+	batched, batchedLog, _, _, _ := newTestTable(t)
+	batchedLog.AutoCommit = false
+	batchedLog.AutoPersist = false
+
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+	n := 3*applyTelemetryFlushLen + 17
+	var last uint64
+	for _, tbl := range []*Table{perOp, batched} {
+		for i := 0; i < n; i++ {
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: makePtr(1, 1, uint64(i%5)),
+				ItemID:  []byte(fmt.Sprintf("it-%d", i)),
+				GroupID: gid,
+				AtMS:    now + int64(i),
+			})
+			if err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+			last = resp.LSN
+		}
+	}
+	batchedLog.CommitUpTo(last, true)
+	requireApplyTelemetryFlushed(t, batched, "CommitUpTo")
+
+	scope := makePtr(1, 1, 0).Scope.L4
+	want, ok := perOp.GroupSketches(scope)
+	if !ok {
+		t.Fatal("per-op table has no group sketch")
+	}
+	got, ok := batched.GroupSketches(scope)
+	if !ok {
+		t.Fatal("batched table has no group sketch")
+	}
+	if got.BacklogSize != int64(n) || want.BacklogSize != int64(n) {
+		t.Fatalf("BacklogSize batched=%d per-op=%d, want %d", got.BacklogSize, want.BacklogSize, n)
+	}
+	if got.DepthHistogram != want.DepthHistogram {
+		t.Fatalf("DepthHistogram batched=%v per-op=%v", got.DepthHistogram, want.DepthHistogram)
+	}
+}
+
+func TestBucketTelemetry_ConcurrentApplyFlush(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newTestTable(t)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+	const workers = 8
+	const perWorker = 200
+
+	errc := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		go func(w int) {
+			ptr := makePtr(1, 1, uint64(w))
+			client := fmt.Sprintf("worker-%d", w)
+			for i := 0; i < perWorker; i++ {
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptr,
+					ItemID:  []byte(fmt.Sprintf("w%d-%d", w, i)),
+					GroupID: gid,
+					AtMS:    now,
+				}); err != nil {
+					errc <- err
+					return
+				}
+				res, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+					Pointer:  ptr,
+					MaxItems: 1,
+					ClientID: client,
+				})
+				if err != nil {
+					errc <- err
+					return
+				}
+				for _, it := range res.Items {
+					if err := tbl.AckLease(ctx, AckLeaseReq{
+						ItemIDHash: it.ItemIDHash,
+						LeaseToken: it.LeaseToken,
+						ClientID:   client,
+					}); err != nil {
+						errc <- err
+						return
+					}
+				}
+			}
+			errc <- nil
+		}(w)
+	}
+	for w := 0; w < workers; w++ {
+		if err := <-errc; err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireApplyTelemetryFlushed(t, tbl, "concurrent workload")
+
+	gs, ok := tbl.GroupSketches(makePtr(1, 1, 0).Scope.L4)
+	if !ok {
+		t.Fatal("no group sketch")
+	}
+	if gs.BacklogSize != tbl.Stats().BacklogSize {
+		t.Fatalf("telemetry BacklogSize = %d, Stats().BacklogSize = %d", gs.BacklogSize, tbl.Stats().BacklogSize)
+	}
+	for _, c := range tbl.ClientDeathStats().Clients {
+		if c.ActiveLeases != 0 {
+			t.Fatalf("client %s ActiveLeases = %d after every lease was acked", c.ClientID, c.ActiveLeases)
+		}
+	}
+}

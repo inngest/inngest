@@ -359,6 +359,13 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 // failed record remains at the head of the overlay, appliedLSN does NOT
 // advance, and LastApplyError() surfaces the failure until retried via Apply.
 func (t *Table) AdvanceCommit(lsn uint64) {
+	// appliedLSN never passes committed, so committed is already at least lsn
+	// and the record at lsn is applied.  drainCommittedLocked stores its outcome
+	// and sends its ready events before it stores appliedLSN, so a caller that
+	// returns here sees both.
+	if t.appliedLSN.Load() >= lsn {
+		return
+	}
 	t.cmu.Lock()
 	// Advance committed inside QueueCommit so a goroutine blocked on cmu
 	// cannot have its LSN drained early by an earlier caller before the
@@ -371,7 +378,7 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 		}
 	}
 	_ = t.drainCommittedLocked(t.committed.Load())
-	t.cmu.Unlock()
+	t.unlockCommit()
 	t.tryDrainPendingColdOps()
 }
 
@@ -389,14 +396,14 @@ func (t *Table) Apply(lsn uint64) error {
 		return nil
 	}
 	if err := t.drainCommittedLocked(target); err != nil {
-		t.cmu.Unlock()
+		t.unlockCommit()
 		return err
 	}
 	if t.appliedLSN.Load() < target {
 		t.appliedLSN.Store(target)
 		t.SetLastLSN(target)
 	}
-	t.cmu.Unlock()
+	t.unlockCommit()
 	t.tryDrainPendingColdOps()
 	return nil
 }
@@ -416,7 +423,7 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 	}
 	t.cmu.Lock()
 	drainErr := t.drainCommittedLocked(min(lsn, t.committed.Load()))
-	t.cmu.Unlock()
+	t.unlockCommit()
 	t.tryDrainPendingColdOps()
 	if out := r.outcome.Load(); out != nil {
 		return out

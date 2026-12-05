@@ -289,6 +289,11 @@ type Table struct {
 	applyDecode  []Mutation
 	lastApplyErr atomic.Pointer[error]
 
+	// applyTelem is guarded by cmu.  applyTelemSpare is guarded by
+	// telemetry.mu and is the slice that unlockCommit gives back after a replay.
+	applyTelem      []applyTelemetry
+	applyTelemSpare []applyTelemetry
+
 	lastLSN            atomic.Uint64
 	committed          atomic.Uint64
 	persistedCommitLSN atomic.Uint64
@@ -3940,7 +3945,7 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 	newDepth := ps.backlog()
 	st.mu.Unlock()
 
-	t.telemetry.UpdateBucketDepth(m.Pointer.Scope.L4, oldDepth, newDepth)
+	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
 }
 
@@ -4121,7 +4126,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	newDepth := ps.backlog()
 	st.mu.Unlock()
 
-	t.telemetry.UpdateBucketDepth(m.Pointer.Scope.L4, oldDepth, newDepth)
+	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
 	return nil
 }
@@ -4445,7 +4450,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			count:      1,
 		})
 	}
-	t.telemetry.RecordApplyTransition(m.Pointer.Scope.L4, oldDepth, newDepth, claimClientKey, 1)
+	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, claimClientKey, 1)
 	t.emitEvents(events)
 	return nil
 }
@@ -4513,7 +4518,7 @@ func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool) (bool, Pointer
 	_ = t.arena.Free(removed.ArenaHandle)
 	t.inProgCount.Add(-1)
 	if removed.ClientIDLen > 0 {
-		t.telemetry.AdjustClientActiveKey(removed.clientKey(), -1)
+		t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), -1)
 	}
 
 	t.trackerMu.Lock()
@@ -4684,7 +4689,7 @@ func (t *Table) reinsertFromInProgLocked(
 	}
 	t.inProgCount.Add(-1)
 	if removed.ClientIDLen > 0 {
-		t.telemetry.AdjustClientActiveKey(removed.clientKey(), -1)
+		t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), -1)
 	}
 	if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 		if psOld.inProgCount > 0 {
@@ -4734,7 +4739,7 @@ func (t *Table) reinsertFromInProgLocked(
 			t.inProg.Put(removed)
 			t.inProgCount.Add(1)
 			if removed.ClientIDLen > 0 {
-				t.telemetry.AdjustClientActiveKey(removed.clientKey(), 1)
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), 1)
 			}
 			if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 				psOld.inProgCount++
@@ -4753,7 +4758,7 @@ func (t *Table) reinsertFromInProgLocked(
 			t.inProg.Put(removed)
 			t.inProgCount.Add(1)
 			if removed.ClientIDLen > 0 {
-				t.telemetry.AdjustClientActiveKey(removed.clientKey(), 1)
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), 1)
 			}
 			if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 				psOld.inProgCount++
@@ -4870,7 +4875,7 @@ func (t *Table) reinsertFromInProgLocked(
 	t.updatePointerReadinessLocked(ps, &events)
 	stDst.mu.Unlock()
 
-	t.telemetry.UpdateBucketDepth(targetPtr.Scope.L4, oldDepth, newDepth)
+	t.bufferTelemetryLocked(targetPtr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
 	return true, false, nil
 }
@@ -5020,7 +5025,7 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32,
 			}
 			t.inProgCount.Add(-1)
 			if removed.ClientIDLen > 0 {
-				t.telemetry.AdjustClientActiveKey(removed.clientKey(), -1)
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), -1)
 			}
 		}
 	case ref.StateFlags&jobFlagInCold != 0:
@@ -5054,7 +5059,7 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32,
 	st.mu.Unlock()
 
 	if ps != nil {
-		t.telemetry.UpdateBucketDepth(ptr.Scope.L4, oldDepth, newDepth)
+		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	}
 	t.emitEvents(events)
 	return coldBlockID, coldBlockEpoch, decColdBlock
@@ -5120,7 +5125,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			}
 			t.inProgCount.Add(-1)
 			if ip.ClientIDLen > 0 {
-				t.telemetry.AdjustClientActiveKey(ip.clientKey(), -1)
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, ip.clientKey(), -1)
 			}
 			t.trackerMu.Lock()
 			t.tracker.RemoveItem(ip.ItemIDHash)
@@ -5165,7 +5170,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 	st.mu.Unlock()
 
 	if oldDepth > 0 {
-		t.telemetry.UpdateBucketDepth(m.Pointer.Scope.L4, oldDepth, 0)
+		t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, 0, clientKey{}, 0)
 	}
 	t.emitEvents(events)
 
@@ -5290,7 +5295,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			}
 			t.inProgCount.Add(-1)
 			if ip.ClientIDLen > 0 {
-				t.telemetry.AdjustClientActiveKey(ip.clientKey(), -1)
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, ip.clientKey(), -1)
 			}
 			t.trackerMu.Lock()
 			t.tracker.RemoveItem(ip.ItemIDHash)
@@ -5327,7 +5332,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
 
-		t.telemetry.UpdateBucketDepth(ptr.Scope.L4, oldDepth, newDepth)
+		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 		t.emitEvents(events)
 	}
 
@@ -5733,7 +5738,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 			t.inProgCount.Add(-1)
 			if removed.ClientIDLen > 0 {
-				t.telemetry.AdjustClientActiveKey(removed.clientKey(), -1)
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), -1)
 			}
 			ps := t.getOrCreatePointerLocked(st, cur.Pointer)
 			if ps.inProgCount > 0 {
@@ -5796,7 +5801,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			newDepth := ps.backlog()
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
-			t.telemetry.UpdateBucketDepth(cur.Pointer.Scope.L4, oldDepth, newDepth)
+			t.bufferTelemetryLocked(cur.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 			t.emitEvents(events)
 			return nil
 
@@ -5942,7 +5947,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					count:      1,
 				})
 			}
-			t.telemetry.UpdateBucketDepth(ptr.Scope.L4, oldDepth, newDepth)
+			t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 			t.emitEvents(events)
 			return nil
 

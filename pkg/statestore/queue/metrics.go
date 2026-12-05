@@ -1080,19 +1080,68 @@ func (tt *telemetryTracker) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth
 	tt.mu.Unlock()
 }
 
-func (tt *telemetryTracker) RecordApplyTransition(scope [16]byte, oldDepth, newDepth int64, client clientKey, activeDelta int64) {
-	hasDepth := oldDepth != newDepth
-	hasClient := !client.isEmpty() && activeDelta != 0
-	if !hasDepth && !hasClient {
+// applyTelemetry is one bucket depth change and one client lease change made
+// by apply while cmu is locked.  each update clamps at zero and moves entries
+// on and off the idle lists, so entries replayed out of order corrupt the
+// group and client telemetry.
+type applyTelemetry struct {
+	scope    [16]byte
+	oldDepth int64
+	newDepth int64
+	client   clientKey
+	delta    int64
+}
+
+// applyTelemetryFlushLen caps the buffer so a large drain, such as replay at
+// startup, does not grow it without limit.
+const applyTelemetryFlushLen = 256
+
+// bufferTelemetryLocked adds one entry to t.applyTelem.  the caller locks cmu.
+// unlockCommit replays the entries after cmu is unlocked.
+func (t *Table) bufferTelemetryLocked(scope [16]byte, oldDepth, newDepth int64, client clientKey, delta int64) {
+	if oldDepth == newDepth && (client.isEmpty() || delta == 0) {
 		return
 	}
+	if len(t.applyTelem) >= applyTelemetryFlushLen {
+		t.telemetry.mu.Lock()
+		t.telemetry.replayApplyLocked(t.applyTelem)
+		t.telemetry.mu.Unlock()
+		t.applyTelem = t.applyTelem[:0]
+	}
+	t.applyTelem = append(t.applyTelem, applyTelemetry{
+		scope:    scope,
+		oldDepth: oldDepth,
+		newDepth: newDepth,
+		client:   client,
+		delta:    delta,
+	})
+}
+
+func (tt *telemetryTracker) replayApplyLocked(buf []applyTelemetry) {
+	for i := range buf {
+		e := &buf[i]
+		tt.updateBucketDepthLocked(e.scope, e.oldDepth, e.newDepth)
+		tt.adjustClientActiveLocked(e.client, e.delta)
+	}
+}
+
+// unlockCommit unlocks cmu and replays the telemetry that apply buffered while
+// cmu was locked.  tt.mu is locked before cmu is unlocked, so the next drain
+// cannot replay its entries ahead of these.  every cmu unlock after a drain
+// must use it, or the buffered entries reach the tracker late.
+func (t *Table) unlockCommit() {
+	if len(t.applyTelem) == 0 {
+		t.cmu.Unlock()
+		return
+	}
+	tt := t.telemetry
 	tt.mu.Lock()
-	if hasDepth {
-		tt.updateBucketDepthLocked(scope, oldDepth, newDepth)
-	}
-	if hasClient {
-		tt.adjustClientActiveLocked(client, activeDelta)
-	}
+	buf := t.applyTelem
+	t.applyTelem = t.applyTelemSpare[:0]
+	t.applyTelemSpare = nil
+	t.cmu.Unlock()
+	tt.replayApplyLocked(buf)
+	t.applyTelemSpare = buf[:0]
 	tt.mu.Unlock()
 }
 
