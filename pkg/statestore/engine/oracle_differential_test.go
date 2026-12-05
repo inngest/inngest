@@ -880,7 +880,10 @@ func (h *oracleEngineHarness) background() {
 	h.stats[strings.FieldsFunc(name, func(r rune) bool {
 		return r == '(' || r == '='
 	})[0]]++
-	hits, crashed := h.plan.disarm()
+	h.plan.mu.Lock()
+	crashed := h.plan.crashed
+	hits := append([]string(nil), h.plan.hits...)
+	h.plan.mu.Unlock()
 	if len(hits) > 0 {
 		h.note("%s faults: %v", name, hits)
 		h.stats["fault"]++
@@ -889,9 +892,23 @@ func (h *oracleEngineHarness) background() {
 		// the process died inside the action, or a store stopped after a
 		// failed sync.  a new process starts from the files.
 		h.stats["crash-point"]++
+		if *oracleFaults && h.faultRNG.IntN(2) == 0 {
+			// Exercise Close() while faultPlan is STILL armed/crashed without
+			// calling plan.disarm() first, then power-loss crash and reopen.
+			h.note("Close under active faultPlan (crashed=%v halted=%v)", crashed, storeHalted(e))
+			h.closeEngineUnderWatchdog("background fault close", true)
+			h.stats["close-under-fault"]++
+			h.walFS.Crash(sim.PowerLossDropAll)
+			h.coldFS.Crash(sim.PowerLossDropAll)
+			h.auxFS.Crash(sim.PowerLossDropAll)
+			h.reopenAfterStop()
+			return
+		}
+		h.plan.disarm()
 		h.restart(true)
 		return
 	}
+	h.plan.disarm()
 	if err != nil && !errors.Is(err, errOracleWouldBlock) && !errors.Is(err, sim.ErrInjectedIO) {
 		h.fail("%s: unexpected error %v", name, err)
 	}
@@ -904,6 +921,10 @@ func (h *oracleEngineHarness) background() {
 // --- restart, truncate and snapshot ---
 
 func (h *oracleEngineHarness) crashOrClose() {
+	if h.rng.IntN(4) == 0 {
+		h.doubleCrash()
+		return
+	}
 	h.restart(h.rng.IntN(2) != 0)
 }
 
@@ -913,21 +934,59 @@ func storeHalted(e *Engine) bool {
 	return (e.wal != nil && e.wal.Halted()) || (e.cold != nil && e.cold.Halted())
 }
 
+// closeEngineUnderWatchdog calls h.eng.Close() and fails if it blocks beyond 5s.
+func (h *oracleEngineHarness) closeEngineUnderWatchdog(label string, allowErr bool) {
+	h.t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil && !allowErr {
+			h.fail("%s: Close: %v", label, err)
+		}
+	case <-time.After(5 * time.Second):
+		h.fail("%s: Close deadlocked (exceeded 5s watchdog)", label)
+	}
+}
+
 // restart stops the engine with a power loss when hard, else with a clean
-// close, and opens it again from its files.
+// close (or close under an active faultPlan on a subset of fault-enabled
+// restarts), and opens it again from its files.
 func (h *oracleEngineHarness) restart(hard bool) {
 	if !hard {
-		h.note("Close")
-		if err := h.eng.Close(); err != nil {
-			h.fail("Close: %v", err)
+		if *oracleFaults && h.faultRNG.IntN(3) == 0 {
+			// Arm a sticky faultPlan without disarming before Close() to verify
+			// Engine.Close() completes within 5s under active I/O failure.
+			if h.faultRNG.IntN(2) == 0 {
+				failOp := []string{"fsync", "cold-write", "aux-write", "rename"}[h.faultRNG.IntN(4)]
+				h.plan.arm(failOp, 1<<20, 0)
+				h.note("Close under active faultPlan(%s)", failOp)
+			} else {
+				h.plan.arm("", 0, 1)
+				h.note("Close under active faultPlan(crashIn=1)")
+			}
+			h.closeEngineUnderWatchdog("restart close under active fault", true)
+			h.stats["close-under-fault"]++
+			h.walFS.Crash(sim.PowerLossDropAll)
+			h.coldFS.Crash(sim.PowerLossDropAll)
+			h.auxFS.Crash(sim.PowerLossDropAll)
+		} else {
+			h.note("Close")
+			h.closeEngineUnderWatchdog("clean close", false)
+			h.stats["close"]++
 		}
-		h.stats["close"]++
 	} else {
 		h.note("hard crash")
 		hardCrash(h.t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
 		h.auxFS.Crash(sim.PowerLossDropAll)
 		h.stats["crash"]++
 	}
+	h.reopenAfterStop()
+}
+
+func (h *oracleEngineHarness) reopenAfterStop() {
 	h.eng = nil
 	h.eng = h.open(h.t, h.walFS, h.coldFS, h.auxFS, true)
 	_, durable, staged, _ := h.eng.WALState()
@@ -949,6 +1008,44 @@ func (h *oracleEngineHarness) restart(hard bool) {
 	default:
 		h.eng.Unfence(h.term)
 	}
+}
+
+// doubleCrash executes a 2-crash double-restart sequence:
+// Crash #1 -> Reopen #1 -> short recovery/write/background burst -> Crash #2 -> Reopen #2.
+func (h *oracleEngineHarness) doubleCrash() {
+	h.note("double-crash: crash #1")
+	h.restart(true)
+	if h.eng.IsFenced() {
+		h.eng.Unfence(h.term)
+	}
+	burst := 2 + h.rng.IntN(4)
+	for i := 0; i < burst; i++ {
+		h.opN++
+		h.clk.Advance(time.Duration(1+h.rng.IntN(5)) * time.Millisecond)
+		switch roll := h.rng.IntN(100); {
+		case roll < 25:
+			h.opCreate()
+		case roll < 45:
+			h.opSaveStep()
+		case roll < 60:
+			h.opDelete()
+		case roll < 75:
+			h.opCommit()
+		default:
+			h.background()
+		}
+		if h.eng.IsFenced() {
+			h.eng.Unfence(h.term)
+		}
+	}
+	h.note("double-crash: crash #2")
+	h.restart(true)
+	if h.eng.IsFenced() {
+		h.eng.Unfence(h.term)
+	}
+	h.commit(h.tail)
+	h.compare(h.eng, h.tail, "double crash")
+	h.stats["double-crash"]++
 }
 
 // truncate fences the engine, truncates the WAL to a target at or above the
@@ -1365,7 +1462,7 @@ func (h *oracleEngineHarness) finish() {
 	h.opN++
 	h.commit(h.tail)
 	h.compare(h.eng, h.tail, "final commit")
-	h.crashOrClose()
+	h.doubleCrash()
 	if h.eng.IsFenced() {
 		h.eng.Unfence(h.term)
 	}
