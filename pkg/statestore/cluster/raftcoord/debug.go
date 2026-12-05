@@ -237,15 +237,16 @@ func (c *RaftCoordinator) DebugReports() ReportsDebug {
 	)
 	if c.IsLeader() {
 		c.leaderMu.Lock()
-		if c.isLeader.Load() {
-			isLeader = true
-			leaderSince = c.leaderSinceMono
+		if _, active := c.activeLeaderTerm(); active && c.leases != nil {
+			snap := c.leases.Snapshot()
+			if snap.IsLeader {
+				isLeader = true
+				leaderSince = c.leaderSinceMono
+				reports = snap.Reports
+				graceUntil = snap.GraceUntil
+			}
 		}
 		c.leaderMu.Unlock()
-	}
-	if isLeader && c.leases != nil {
-		reports = c.leases.LatestReports()
-		graceUntil = c.leases.LeaderGraceUntil()
 	}
 
 	c.mu.Lock()
@@ -392,10 +393,28 @@ type DiscoveryDebug struct {
 	Error      string      `json:"error,omitempty"`
 }
 
+type discoverFlight struct {
+	done chan struct{}
+	out  DiscoveryDebug
+}
+
+func cloneDiscoveryDebug(in DiscoveryDebug) DiscoveryDebug {
+	out := in
+	out.Seeds = slices.Clone(in.Seeds)
+	if len(in.Replies) > 0 {
+		out.Replies = make([]SeedReply, len(in.Replies))
+		for i, r := range in.Replies {
+			r.Reply.Fresh = slices.Clone(r.Reply.Fresh)
+			out.Replies[i] = r
+		}
+	}
+	return out
+}
+
 // DiscoverRound probes every address resolved from the coordinator's
-// configured Join seeds without joining or bootstrapping a cluster. When Join
-// seeds are not configured, it returns an empty DiscoveryDebug with
-// Configured=false.
+// configured Join seeds without joining or bootstrapping a cluster. Concurrent
+// callers coalesce onto a single in-flight probe round. When Join seeds are
+// not configured, it returns an empty DiscoveryDebug with Configured=false.
 func (c *RaftCoordinator) DiscoverRound(ctx context.Context) DiscoveryDebug {
 	if c == nil || len(c.cfg.Join) == 0 {
 		return DiscoveryDebug{}
@@ -415,30 +434,68 @@ func (c *RaftCoordinator) DiscoverRound(ctx context.Context) DiscoveryDebug {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	timeout := c.cfg.DiscoveryTimeout
-	if timeout <= 0 {
-		timeout = min(defaultDiscoveryTimeout, c.applyTimeout)
-	}
-	if timeout <= 0 {
-		timeout = defaultDiscoveryTimeout
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if c.ctx != nil {
-		stop := context.AfterFunc(c.ctx, cancel)
-		defer stop()
-	}
-
-	replies := c.askSeeds(probeCtx)
-	if len(replies) == 0 {
+	if err := ctx.Err(); err != nil {
+		out.Error = err.Error()
 		return out
 	}
-	out.Replies = make([]SeedReply, 0, len(replies))
-	for _, addr := range slices.Sorted(maps.Keys(replies)) {
-		out.Replies = append(out.Replies, SeedReply{
-			Addr:  addr,
-			Reply: replies[addr],
-		})
+
+	c.discoverRoundMu.Lock()
+	f := c.discoverRoundFlight
+	startFlight := false
+	if f == nil {
+		f = &discoverFlight{done: make(chan struct{})}
+		c.discoverRoundFlight = f
+		startFlight = true
 	}
-	return out
+	c.discoverRoundMu.Unlock()
+
+	if startFlight {
+		timeout := c.cfg.DiscoveryTimeout
+		if timeout <= 0 {
+			timeout = min(defaultDiscoveryTimeout, c.applyTimeout)
+		}
+		if timeout <= 0 {
+			timeout = defaultDiscoveryTimeout
+		}
+		parentCtx := context.Background()
+		if c.ctx != nil {
+			parentCtx = c.ctx
+		}
+		probeCtx, cancel := context.WithTimeout(parentCtx, timeout)
+		go func() {
+			defer cancel()
+			replies := c.askSeeds(probeCtx)
+			res := DiscoveryDebug{
+				Configured: true,
+				Seeds:      slices.Clone(c.cfg.Join),
+			}
+			if len(replies) > 0 {
+				res.Replies = make([]SeedReply, 0, len(replies))
+				for _, addr := range slices.Sorted(maps.Keys(replies)) {
+					res.Replies = append(res.Replies, SeedReply{
+						Addr:  addr,
+						Reply: replies[addr],
+					})
+				}
+			}
+			f.out = res
+			c.discoverRoundMu.Lock()
+			if c.discoverRoundFlight == f {
+				c.discoverRoundFlight = nil
+			}
+			c.discoverRoundMu.Unlock()
+			close(f.done)
+		}()
+	}
+
+	select {
+	case <-f.done:
+		return cloneDiscoveryDebug(f.out)
+	case <-ctx.Done():
+		out.Error = ctx.Err().Error()
+		return out
+	case <-c.stopCh:
+		out.Error = "coordinator closed"
+		return out
+	}
 }

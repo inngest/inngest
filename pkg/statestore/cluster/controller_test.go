@@ -2774,3 +2774,576 @@ func TestExecuteTransferPrimaryRespectsCallerCtxCancel(t *testing.T) {
 		require.True(t, p.replica.IsOpen())
 	})
 }
+
+func TestRebalancerNeverTransfersKVPrimaryToRunOnlyNode(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9601", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "127.0.0.1:9602", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "127.0.0.1:9603", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		RF:          3,
+		NumKVShards: 6,
+		Nodes:       nodes,
+	})
+	require.NoError(t, err)
+
+	// Confirm term barriers and consolidate all 6 KV primaries onto n1.
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != "n1" {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          "n1",
+				CandidateBootID: bootByID["n1"],
+			})
+			require.NoError(t, err)
+			sh, _ = coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	// Re-register n2 as run-only while it remains an InSync follower on all 6 KV shards.
+	n2Row, ok := coord.Table().Node("n2")
+	require.True(t, ok)
+	n2Row.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: n2Row,
+	})
+	require.NoError(t, err)
+
+	var transferredTargets []string
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   30 * time.Second,
+		PrimaryRebalanceInterval: 15 * time.Second,
+		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			transferredTargets = append(transferredTargets, toNodeID)
+			sh, _ := coord.Table().Shard(shardID)
+			_, pErr := coord.Propose(callCtx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr != nil {
+				return pErr
+			}
+			sh, _ = coord.Table().Shard(shardID)
+			_, pErr = coord.Propose(callCtx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        shardID,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			return pErr
+		},
+	})
+
+	reportAll := func() {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]cluster.ShardReport, len(tbl.KVShardIDs))
+			for _, sid := range tbl.KVShardIDs {
+				sh, _ := tbl.Shard(sid)
+				role := "follower"
+				if sh.Primary == n.ID {
+					role = "primary"
+				}
+				sr[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					LastTerm:        sh.Term,
+					Role:            role,
+					Open:            sh.Primary == n.ID,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: 500,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// Step through settle + several rebalance intervals.
+	for range 120 {
+		clk.Advance(time.Second)
+		reportAll()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	require.NotContains(t, transferredTargets, "n2", "rebalancer must never transfer a KV primary to a run-only node")
+	counts := map[string]int{}
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		counts[sh.Primary]++
+	}
+	require.Equal(t, 3, counts["n1"])
+	require.Equal(t, 0, counts["n2"])
+	require.Equal(t, 3, counts["n3"])
+}
+
+func TestPeriodicPrimaryRebalanceRF2MultiHop765To666(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9701", AZ: "az-a", BootID: "b1", Voter: true, ShardKinds: kvOnly},
+		{ID: "n2", Addr: "127.0.0.1:9702", AZ: "az-b", BootID: "b2", Voter: true, ShardKinds: kvOnly},
+		{ID: "n3", Addr: "127.0.0.1:9703", AZ: "az-c", BootID: "b3", Voter: true, ShardKinds: kvOnly},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		RF:          2,
+		NumKVShards: 18,
+		Nodes:       nodes,
+	})
+	require.NoError(t, err)
+
+	confirmBarrier := func(sid uint32) {
+		sh, _ := coord.Table().Shard(sid)
+		if sh.MinCommittedTerm == sh.Term {
+			return
+		}
+		_, cErr := coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, cErr)
+	}
+
+	placeShardPair := func(sid uint32, wantPrimary, wantFollower string) {
+		confirmBarrier(sid)
+		for _, target := range []string{wantPrimary, wantFollower} {
+			sh, _ := coord.Table().Shard(sid)
+			if !slices.Contains(sh.Replicas, target) {
+				_, pErr := coord.Propose(ctx, cluster.Command{
+					Type:          cluster.CmdAddReplica,
+					ShardID:       sid,
+					ExpectedEpoch: sh.Epoch,
+					NodeID:        target,
+				})
+				require.NoError(t, pErr)
+				sh, _ = coord.Table().Shard(sid)
+			}
+			if !slices.Contains(sh.InSync, target) {
+				_, pErr := coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdBeginExpand,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: bootByID[target],
+					NodeID:          target,
+				})
+				require.NoError(t, pErr)
+				sh, _ = coord.Table().Shard(sid)
+				_, pErr = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdExpandInSync,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: bootByID[target],
+					NodeID:          target,
+				})
+				require.NoError(t, pErr)
+			}
+		}
+		sh, _ := coord.Table().Shard(sid)
+		if sh.Primary != wantPrimary {
+			_, pErr := coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          wantPrimary,
+				CandidateBootID: bootByID[wantPrimary],
+			})
+			require.NoError(t, pErr)
+			confirmBarrier(sid)
+		}
+		sh, _ = coord.Table().Shard(sid)
+		for _, r := range slices.Clone(sh.Replicas) {
+			if r == wantPrimary || r == wantFollower {
+				continue
+			}
+			sh, _ = coord.Table().Shard(sid)
+			if slices.Contains(sh.InSync, r) {
+				_, pErr := coord.Propose(ctx, cluster.Command{
+					Type:           cluster.CmdShrinkInSync,
+					ShardID:        sid,
+					ExpectedEpoch:  sh.Epoch,
+					ExpectedTerm:   sh.Term,
+					ProposerNodeID: sh.Primary,
+					ProposerBootID: sh.PrimaryBootID,
+					NodeID:         r,
+				})
+				require.NoError(t, pErr)
+				sh, _ = coord.Table().Shard(sid)
+			}
+			_, pErr := coord.Propose(ctx, cluster.Command{
+				Type:          cluster.CmdRemoveReplica,
+				ShardID:       sid,
+				ExpectedEpoch: sh.Epoch,
+				NodeID:        r,
+			})
+			require.NoError(t, pErr)
+		}
+		sh, _ = coord.Table().Shard(sid)
+		require.Equal(t, wantPrimary, sh.Primary)
+		require.ElementsMatch(t, []string{wantPrimary, wantFollower}, sh.Replicas)
+		require.ElementsMatch(t, []string{wantPrimary, wantFollower}, sh.InSync)
+	}
+
+	// Arrange 18 RF=2 shards in a 7/6/5 topology where n1 ONLY shares shards
+	// with n2 (no direct n1 -> n3 edge) and n2 shares shards with n3.
+	sids := slices.Clone(coord.Table().KVShardIDs)
+	require.Len(t, sids, 18)
+	for i, sid := range sids {
+		switch {
+		case i < 7:
+			placeShardPair(sid, "n1", "n2")
+		case i < 13:
+			placeShardPair(sid, "n2", "n3")
+		default:
+			placeShardPair(sid, "n3", "n2")
+		}
+	}
+
+	countPrimaries := func() map[string]int {
+		counts := map[string]int{"n1": 0, "n2": 0, "n3": 0}
+		for _, sid := range coord.Table().KVShardIDs {
+			sh, _ := coord.Table().Shard(sid)
+			counts[sh.Primary]++
+		}
+		return counts
+	}
+	require.Equal(t, map[string]int{"n1": 7, "n2": 6, "n3": 5}, countPrimaries())
+
+	type moveRecord struct {
+		from string
+		to   string
+	}
+	var moves []moveRecord
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   30 * time.Second,
+		PrimaryRebalanceInterval: 15 * time.Second,
+		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sh, _ := coord.Table().Shard(shardID)
+			_, pErr := coord.Propose(callCtx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr != nil {
+				return pErr
+			}
+			confirmBarrier(shardID)
+			moves = append(moves, moveRecord{from: fromNodeID, to: toNodeID})
+			return nil
+		},
+	})
+
+	reportAll := func() {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]cluster.ShardReport, len(tbl.KVShardIDs))
+			for _, sid := range tbl.KVShardIDs {
+				sh, _ := tbl.Shard(sid)
+				if !slices.Contains(sh.Replicas, n.ID) {
+					continue
+				}
+				role := "follower"
+				if sh.Primary == n.ID {
+					role = "primary"
+				}
+				sr[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					LastTerm:        sh.Term,
+					Role:            role,
+					Open:            sh.Primary == n.ID,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: 500,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// Step 1s at a time across 200 seconds (well past settle + multiple intervals).
+	for range 200 {
+		clk.Advance(time.Second)
+		reportAll()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	// Must execute the 2-hop augmenting path in exactly 2 transfers (n2->n3 then n1->n2)
+	// and stop at 6/6/6 with zero oscillation.
+	require.Equal(t, []moveRecord{
+		{from: "n2", to: "n3"},
+		{from: "n1", to: "n2"},
+	}, moves)
+	require.Equal(t, map[string]int{"n1": 6, "n2": 6, "n3": 6}, countPrimaries())
+}
+
+func TestAsyncRebalanceDoesNotBlockPlanElectInControllerLoop(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+	coord := cluster.NewMemCoordinatorWithConfig(cluster.MemCoordinatorConfig{
+		Clock:    clk,
+		LeaseTTL: 100 * time.Millisecond,
+		MaxDrift: 10 * time.Millisecond,
+	})
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9801", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "127.0.0.1:9802", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "127.0.0.1:9803", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		RF:           3,
+		NumRunShards: 1,
+		NumKVShards:  6,
+		Nodes:        nodes,
+	})
+	require.NoError(t, err)
+
+	confirmAndTransfer := func(sid uint32, target string) {
+		sh, _ := coord.Table().Shard(sid)
+		_, cErr := coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, cErr)
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != target {
+			_, tErr := coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          target,
+				CandidateBootID: bootByID[target],
+			})
+			require.NoError(t, tErr)
+			sh, _ = coord.Table().Shard(sid)
+			_, cErr = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, cErr)
+		}
+	}
+
+	// Put all 6 KV primaries on n1 (triggers voluntary rebalance) and the Run shard primary on n3.
+	for _, sid := range coord.Table().KVShardIDs {
+		confirmAndTransfer(sid, "n1")
+	}
+	runSID := coord.Table().RunShardIDs[0]
+	confirmAndTransfer(runSID, "n3")
+
+	rebalanceStarted := make(chan struct{})
+	var (
+		startOnce      sync.Once
+		rebalanceCalls atomic.Int32
+		observedCancel atomic.Bool
+	)
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		LeaseTTL:                 100 * time.Millisecond,
+		MaxDrift:                 10 * time.Millisecond,
+		StepInterval:             15 * time.Millisecond,
+		NodeDeadAfter:            120 * time.Millisecond,
+		PrimaryRebalanceSettle:   40 * time.Millisecond,
+		PrimaryRebalanceInterval: 40 * time.Millisecond,
+		TransferPrimaryFunc: func(callCtx context.Context, _ string, _ uint32, _ string, _ uint64) error {
+			rebalanceCalls.Add(1)
+			startOnce.Do(func() { close(rebalanceStarted) })
+			<-callCtx.Done()
+			observedCancel.Store(true)
+			return callCtx.Err()
+		},
+	})
+
+	var killN3 atomic.Bool
+	repCtx, stopReports := context.WithCancel(ctx)
+	var repWG sync.WaitGroup
+	repWG.Add(1)
+	go func() {
+		defer repWG.Done()
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		send := func() {
+			tbl := coord.Table()
+			for _, n := range nodes {
+				if n.ID == "n3" && killN3.Load() {
+					continue
+				}
+				sr := make(map[uint32]cluster.ShardReport, len(tbl.Shards))
+				for sid, sh := range tbl.Shards {
+					role := "follower"
+					if sh.Primary == n.ID {
+						role = "primary"
+					}
+					sr[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Term:            sh.Term,
+						LastTerm:        sh.Term,
+						Role:            role,
+						Open:            sh.Primary == n.ID,
+						DurableLSN:      100,
+						CommittedLSN:    100,
+						AppliedLSN:      100,
+						LocalApplyP99US: 500,
+						DiskReadP99US:   500,
+					}
+				}
+				_, _ = coord.Report(repCtx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			}
+		}
+		send()
+		for {
+			select {
+			case <-repCtx.Done():
+				return
+			case <-ticker.C:
+				send()
+			}
+		}
+	}()
+	defer func() {
+		stopReports()
+		repWG.Wait()
+	}()
+
+	ctrl.Start(ctx)
+
+	select {
+	case <-rebalanceStarted:
+	case <-time.After(2 * time.Second):
+		ctrl.Stop()
+		t.Fatal("timed out waiting for async voluntary rebalance to start")
+	}
+
+	// Kill n3 while TransferPrimaryFunc is hung on an unrelated KV rebalance.
+	// PlanElect on Controller.loop must fail over runSID promptly without waiting
+	// for the 2s rebalance transfer timeout.
+	killStart := time.Now()
+	killN3.Store(true)
+	require.Eventually(t, func() bool {
+		sh, ok := coord.Table().Shard(runSID)
+		return ok && sh.Primary != "n3"
+	}, 1*time.Second, 15*time.Millisecond, "PlanElect must fail over dead primary n3 even while voluntary rebalance is hung")
+	require.Less(t, time.Since(killStart), 1500*time.Millisecond)
+	require.Equal(t, int32(1), rebalanceCalls.Load(), "single-flight must prevent spawning concurrent voluntary rebalances")
+
+	// Stop must cancel the hung async rebalance goroutine and return promptly.
+	stopDone := make(chan struct{})
+	go func() {
+		ctrl.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Controller.Stop hung waiting on async voluntary rebalance")
+	}
+	require.True(t, observedCancel.Load(), "Stop must cancel the in-flight rebalance context")
+}

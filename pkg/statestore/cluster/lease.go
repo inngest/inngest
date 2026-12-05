@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"maps"
+	"math"
 	"sync"
 	"time"
 )
@@ -82,6 +83,8 @@ func (l *LeaseTracker) Revoke() {
 // windows on the coordinator leader using monotonic time.
 type CoordinatorLeaseBook struct {
 	mu               sync.Mutex
+	isLeader         bool
+	leaderGen        uint64
 	leaseTTL         time.Duration
 	maxDrift         time.Duration
 	becomeLeaderAt   time.Duration
@@ -100,6 +103,7 @@ func NewCoordinatorLeaseBook(leaseTTL, maxDrift time.Duration) *CoordinatorLease
 		maxDrift = DefaultMaxLeaseDrift
 	}
 	return &CoordinatorLeaseBook{
+		isLeader:     true,
 		leaseTTL:     leaseTTL,
 		maxDrift:     maxDrift,
 		grantedUntil: map[string]time.Duration{},
@@ -118,7 +122,7 @@ func (b *CoordinatorLeaseBook) SetBounds(leaseTTL, maxDrift time.Duration) {
 	if maxDrift > 0 {
 		b.maxDrift = maxDrift
 	}
-	if b.leaderGraceUntil > 0 {
+	if b.isLeader && b.leaderGraceUntil > 0 {
 		b.leaderGraceUntil = max(b.leaderGraceUntil, b.becomeLeaderAt+b.leaseTTL+b.maxDrift)
 	}
 	b.mu.Unlock()
@@ -145,6 +149,8 @@ func (b *CoordinatorLeaseBook) MaxDrift() time.Duration {
 func (b *CoordinatorLeaseBook) OnBecomeLeader(nowMono time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.isLeader = true
+	b.leaderGen++
 	b.reports = map[string]NodeReportState{}
 	b.grantedUntil = map[string]time.Duration{}
 	b.becomeLeaderAt = nowMono
@@ -156,6 +162,8 @@ func (b *CoordinatorLeaseBook) OnBecomeLeader(nowMono time.Duration) {
 func (b *CoordinatorLeaseBook) OnLoseLeadership() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.isLeader = false
+	b.leaderGen++
 	b.reports = map[string]NodeReportState{}
 	b.grantedUntil = map[string]time.Duration{}
 	b.becomeLeaderAt = 0
@@ -172,6 +180,9 @@ func (b *CoordinatorLeaseBook) RecordReport(t *Table, rep NodeReport, nowMono ti
 	cloned := cloneNodeReport(rep)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !b.isLeader {
+		return 0, false, nil
+	}
 
 	if t != nil && t.Version > 0 {
 		node, ok := t.Nodes[rep.NodeID]
@@ -234,11 +245,89 @@ func (b *CoordinatorLeaseBook) RecordReport(t *Table, rep NodeReport, nowMono ti
 }
 
 // LeaderGraceUntil returns the monotonic instant after which this leader may
-// safely elect primaries.
+// safely elect primaries. Returns 0 when no grace window is active.
 func (b *CoordinatorLeaseBook) LeaderGraceUntil() time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.leaderGraceUntil
+}
+
+// GraceState returns the active leader's grace deadline and true when this
+// lease book holds leadership. When not leader it fails closed by returning
+// (math.MaxInt64, false) so callers never mistake a cleared grace deadline for
+// an elapsed grace window.
+func (b *CoordinatorLeaseBook) GraceState() (time.Duration, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isLeader {
+		return math.MaxInt64, false
+	}
+	return b.leaderGraceUntil, true
+}
+
+// LeaseBookSnapshot is an atomic point-in-time snapshot of leader lease state.
+type LeaseBookSnapshot struct {
+	IsLeader   bool
+	LeaderGen  uint64
+	GraceUntil time.Duration
+	Reports    map[string]NodeReportState
+}
+
+// Snapshot captures leadership status, grace deadline, and latest reports
+// under a single lock acquisition. When not leader, GraceUntil is
+// math.MaxInt64 and Reports is nil.
+func (b *CoordinatorLeaseBook) Snapshot() LeaseBookSnapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isLeader {
+		return LeaseBookSnapshot{
+			IsLeader:   false,
+			LeaderGen:  b.leaderGen,
+			GraceUntil: math.MaxInt64,
+		}
+	}
+	out := make(map[string]NodeReportState, len(b.reports))
+	for id, st := range b.reports {
+		st.Report = cloneNodeReport(st.Report)
+		out[id] = st
+	}
+	return LeaseBookSnapshot{
+		IsLeader:   true,
+		LeaderGen:  b.leaderGen,
+		GraceUntil: b.leaderGraceUntil,
+		Reports:    out,
+	}
+}
+
+// PruneRemoved deletes report and lease entries for nodes marked Removed in t
+// once their tracked lease upper bound has elapsed at nowMono.
+func (b *CoordinatorLeaseBook) PruneRemoved(t *Table, nowMono time.Duration) int {
+	if t == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	pruned := 0
+	for id, granted := range b.grantedUntil {
+		row, ok := t.Nodes[id]
+		if !ok || !row.Removed || nowMono < granted {
+			continue
+		}
+		delete(b.grantedUntil, id)
+		delete(b.reports, id)
+		pruned++
+	}
+	for id := range b.reports {
+		row, ok := t.Nodes[id]
+		if !ok || !row.Removed {
+			continue
+		}
+		if granted, hasGranted := b.grantedUntil[id]; !hasGranted || nowMono >= granted {
+			delete(b.reports, id)
+			pruned++
+		}
+	}
+	return pruned
 }
 
 // GrantedUntil returns the tracked lease upper bound for nodeID.

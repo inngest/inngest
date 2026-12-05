@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -155,6 +156,11 @@ type RaftCoordinator struct {
 	barrierRunning *barrierFlight
 	barrierNext    *barrierFlight
 
+	discoverRoundMu     sync.Mutex
+	discoverRoundFlight *discoverFlight
+
+	onBeforeFSMApply atomic.Pointer[func(*raft.Log)]
+
 	metrics coordMetrics
 
 	mu      sync.Mutex
@@ -193,6 +199,9 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		addrs:        map[raft.ServerID]string{},
 		changed:      make(chan struct{}),
 	}
+	// Start the lease book in non-leader mode until Raft elects this node and
+	// finishes its leadership barrier.
+	c.leases.OnLoseLeadership()
 	if cfg.DiscoveryClient != nil {
 		c.discoveryClient = cfg.DiscoveryClient
 	} else if cfg.Transport != nil {
@@ -357,34 +366,78 @@ func (c *RaftCoordinator) onRaftObservation(o *raft.Observation) bool {
 }
 
 func (c *RaftCoordinator) onBecomeLeader() {
-	c.leaderMu.Lock()
-	defer c.leaderMu.Unlock()
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		term := c.raft.CurrentTerm()
+		if term == 0 || c.raft.State() != raft.Leader {
+			return
+		}
+		if c.leaderTerm.Load() == term && c.isLeader.Load() {
+			return
+		}
 
-	term := c.raft.CurrentTerm()
-	if term == 0 || c.raft.State() != raft.Leader {
+		// Ensure the local FSM has applied every committed log entry through
+		// this term before advertising leadership or accepting reports.
+		if err := c.barrierLeader(c.ctx); err != nil {
+			if c.ctx.Err() != nil || c.raft.State() != raft.Leader {
+				return
+			}
+			if c.raft.CurrentTerm() != term {
+				continue
+			}
+			if errors.Is(err, cluster.ErrNotLeader) {
+				return
+			}
+			select {
+			case <-c.stopCh:
+				return
+			case <-c.ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+				continue
+			}
+		}
+
+		c.leaderMu.Lock()
+		if c.ctx.Err() != nil || c.raft.State() != raft.Leader {
+			c.leaderMu.Unlock()
+			return
+		}
+		curTerm := c.raft.CurrentTerm()
+		if curTerm != term {
+			// Leadership flipped to a newer term while waiting on Barrier;
+			// run a fresh barrier for the new term before advertising leader.
+			c.leaderMu.Unlock()
+			continue
+		}
+		if c.leaderTerm.Load() == term && c.isLeader.Load() {
+			c.leaderMu.Unlock()
+			return
+		}
+
+		nowMono := c.clock.MonoNow()
+		c.leases.OnBecomeLeader(nowMono)
+
+		// Re-check after initializing the grace window in case Raft stepped down
+		// just before its observer acquired leaderMu.
+		if c.raft.State() != raft.Leader || c.raft.CurrentTerm() != term {
+			c.leaderTerm.Store(0)
+			c.leaderSinceMono = 0
+			c.isLeader.Store(false)
+			c.leases.OnLoseLeadership()
+			c.leaderMu.Unlock()
+			return
+		}
+
+		c.leaderSinceMono = nowMono
+		c.leaderTerm.Store(term)
+		if !c.isLeader.Swap(true) {
+			c.metrics.events.Inc(evLeaderChanges, "gained", "")
+		}
+		c.leaderMu.Unlock()
 		return
-	}
-	if c.leaderTerm.Load() == term && c.isLeader.Load() {
-		return
-	}
-
-	nowMono := c.clock.MonoNow()
-	c.leases.OnBecomeLeader(nowMono)
-
-	// Re-check after initializing the grace window in case Raft stepped down
-	// just before its observer acquired leaderMu.
-	if c.raft.State() != raft.Leader || c.raft.CurrentTerm() != term {
-		c.leaderTerm.Store(0)
-		c.leaderSinceMono = 0
-		c.isLeader.Store(false)
-		c.leases.OnLoseLeadership()
-		return
-	}
-
-	c.leaderSinceMono = nowMono
-	c.leaderTerm.Store(term)
-	if !c.isLeader.Swap(true) {
-		c.metrics.events.Inc(evLeaderChanges, "gained", "")
 	}
 }
 
@@ -439,7 +492,7 @@ func (c *RaftCoordinator) publishLocked(next *cluster.Table) {
 		c.leases.SetBounds(leaseTTL, maxDrift)
 	}
 	for id, n := range next.Nodes {
-		if n.Addr != "" {
+		if !n.Removed && n.Addr != "" {
 			c.addrs[raft.ServerID(id)] = n.Addr
 		}
 	}
@@ -485,6 +538,22 @@ func (c *RaftCoordinator) Watch(ctx context.Context, afterVersion uint64) (*clus
 // table once committed. Returns cluster.ErrNotLeader when called on a
 // non-leader node.
 func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl *cluster.Table, err error) {
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		kind := string(cmd.Type)
+		if kind == "" {
+			kind = "unknown"
+		}
+		c.metrics.events.Inc(evProposals, kind, proposeStatusOf(cluster.ErrNotLeader))
+		return nil, cluster.ErrNotLeader
+	}
+	return c.ProposeForTerm(ctx, term, cmd)
+}
+
+// ProposeForTerm replicates cmd through Raft only if this node remains the
+// active Raft leader for expectedTerm. This prevents decisions computed under
+// one leadership term from committing after a rapid step-down and re-election.
+func (c *RaftCoordinator) ProposeForTerm(ctx context.Context, expectedTerm uint64, cmd cluster.Command) (tbl *cluster.Table, err error) {
 	defer func() {
 		kind := string(cmd.Type)
 		if kind == "" {
@@ -496,7 +565,7 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !c.IsLeader() {
+	if !c.isLeaderForTerm(expectedTerm) {
 		return nil, cluster.ErrNotLeader
 	}
 	if cmd.Type == cluster.CmdAddEpoch {
@@ -507,6 +576,9 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl
 	data, err := cluster.EncodeCommand(cmd)
 	if err != nil {
 		return nil, err
+	}
+	if !c.isLeaderForTerm(expectedTerm) {
+		return nil, cluster.ErrNotLeader
 	}
 
 	start := time.Now()
@@ -622,6 +694,30 @@ func (c *RaftCoordinator) isLeaderForTermLocked(term uint64) bool {
 		return false
 	}
 	return c.raft.State() == raft.Leader && c.raft.CurrentTerm() == term
+}
+
+func (c *RaftCoordinator) isLeaderForTerm(term uint64) bool {
+	c.leaderMu.Lock()
+	ok := c.isLeaderForTermLocked(term)
+	c.leaderMu.Unlock()
+	return ok
+}
+
+// LeaderSnapshot atomically captures the active Raft leader term, committed
+// routing table, and lease-book snapshot under leaderMu. When this node is not
+// the active leader, ok is false and snap.GraceUntil is math.MaxInt64.
+func (c *RaftCoordinator) LeaderSnapshot() (uint64, *cluster.Table, cluster.LeaseBookSnapshot, bool) {
+	c.leaderMu.Lock()
+	defer c.leaderMu.Unlock()
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		return 0, nil, cluster.LeaseBookSnapshot{GraceUntil: math.MaxInt64}, false
+	}
+	snap := c.leases.Snapshot()
+	if !snap.IsLeader {
+		return 0, nil, snap, false
+	}
+	return term, c.Table(), snap, true
 }
 
 // IsLeader reports whether this node is the active Raft leader and has
@@ -899,7 +995,53 @@ func (c *RaftCoordinator) RemoveServer(ctx context.Context, id string) error {
 	}
 	err := c.waitIndexFuture(ctx, c.raft.RemoveServer(raft.ServerID(id), 0, c.applyTimeout))
 	c.metrics.events.Inc(evMembership, "remove_server", resultOf(err))
+	if err == nil {
+		if c.progress != nil {
+			c.progress.resetPeer(raft.ServerID(id))
+		}
+		c.pruneRemovedAddrs()
+	}
 	return err
+}
+
+func (c *RaftCoordinator) pruneRemovedAddrs() {
+	if c == nil || c.raft == nil {
+		return
+	}
+	cfg, err := c.Configuration()
+	if err != nil {
+		return
+	}
+	inRaft := make(map[raft.ServerID]struct{}, len(cfg.Servers))
+	for _, s := range cfg.Servers {
+		inRaft[s.ID] = struct{}{}
+	}
+	if c.progress != nil {
+		c.progress.prunePeers(inRaft)
+	}
+	c.mu.Lock()
+	tbl := c.table
+	if tbl != nil {
+		for id := range c.addrs {
+			if _, member := inRaft[id]; member {
+				continue
+			}
+			if row, ok := tbl.Nodes[string(id)]; ok && row.Removed {
+				delete(c.addrs, id)
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *RaftCoordinator) pruneRemovedState(nowMono time.Duration) {
+	if c == nil {
+		return
+	}
+	if c.leases != nil {
+		c.leases.PruneRemoved(c.Table(), nowMono)
+	}
+	c.pruneRemovedAddrs()
 }
 
 // Snapshot triggers an immediate Raft snapshot of the current routing table.

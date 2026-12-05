@@ -1591,6 +1591,9 @@ func (t *Table) applyTransferPrimary(cmd Command) error {
 	if toNode.Removed || toNode.Degraded || toNode.Drain {
 		return fmt.Errorf("%w: target %q is removed, degraded, or draining", ErrInvalidCommand, cmd.ToNode)
 	}
+	if !toNode.ShardKinds.Accepts(shard.Kind) {
+		return fmt.Errorf("%w: target %q does not accept %s shards", ErrInvalidCommand, cmd.ToNode, shard.Kind)
+	}
 	if !slices.Contains(shard.InSync, cmd.ToNode) {
 		return fmt.Errorf("%w: target %q is not in sync on shard %d", ErrInvalidCommand, cmd.ToNode, cmd.ShardID)
 	}

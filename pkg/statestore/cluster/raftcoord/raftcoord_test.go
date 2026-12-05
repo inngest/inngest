@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -909,4 +910,116 @@ func TestRaftLeaderTurnoverResetsGraceAndReports(t *testing.T) {
 	require.Empty(t, leader1.coord.LatestReports())
 	require.Greater(t, leader1.coord.LeaderGraceUntil(), tc.clk.MonoNow())
 	require.Greater(t, leader1.coord.LeaderGraceUntil(), grace1)
+}
+
+func TestOnLoseLeadershipReturnsInfiniteGraceAndPreventsElectionBypass(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Unit check on CoordinatorLeaseBook: losing leadership fails closed via
+	// GraceState() == (math.MaxInt64, false) and Snapshot().GraceUntil == math.MaxInt64
+	// while keeping backward-compatible LeaderGraceUntil() == 0 for non-leader replicas.
+	lb := cluster.NewCoordinatorLeaseBook(1*time.Second, 20*time.Millisecond)
+	lb.OnBecomeLeader(10 * time.Second)
+	grace, isLeader := lb.GraceState()
+	require.True(t, isLeader)
+	require.Equal(t, 11*time.Second+20*time.Millisecond, grace)
+
+	lb.OnLoseLeadership()
+	grace, isLeader = lb.GraceState()
+	require.False(t, isLeader)
+	require.Equal(t, time.Duration(math.MaxInt64), grace)
+	snap := lb.Snapshot()
+	require.False(t, snap.IsLeader)
+	require.Equal(t, time.Duration(math.MaxInt64), snap.GraceUntil)
+	require.Nil(t, snap.Reports)
+	_, granted, _ := lb.RecordReport(nil, cluster.NodeReport{NodeID: "n1", BootID: "b1"}, 20*time.Second)
+	require.False(t, granted, "RecordReport must reject reports while not leader")
+
+	// Multi-node Raft check: rapid leadership flip T -> lose -> T+1 must not
+	// allow a stale term-T decision to commit inside term-(T+1)'s grace window,
+	// and a non-leader coordinator must fail closed in PlanElect and Step.
+	tc := newRaftTestCluster(t, 3)
+	leader1 := tc.waitLeader()
+	var other *raftNode
+	for _, n := range tc.nodes {
+		if n != leader1 {
+			other = n
+			break
+		}
+	}
+	require.NotNil(t, other)
+
+	initNodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "10.0.1.1:7000", AZ: "az-a", BootID: "boot-1", Voter: true},
+		{ID: "n2", Addr: "10.0.2.1:7000", AZ: "az-b", BootID: "boot-2", Voter: true},
+		{ID: "n3", Addr: "10.0.3.1:7000", AZ: "az-c", BootID: "boot-3", Voter: true},
+	}
+	tbl, err := leader1.coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        initNodes,
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	shard, _ := tbl.Shard(tbl.RunShardIDs[0])
+
+	// Advance past initial grace window on leader1 and capture its leader term.
+	tc.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 100*time.Millisecond)
+	oldTerm, _, oldSnap, ok := leader1.coord.LeaderSnapshot()
+	require.True(t, ok)
+	require.True(t, oldSnap.IsLeader)
+
+	// Non-leader follower must fail closed in LeaderSnapshot, GraceState, and PlanElect.
+	_, _, followerSnap, followerOK := other.coord.LeaderSnapshot()
+	require.False(t, followerOK)
+	require.Equal(t, time.Duration(math.MaxInt64), followerSnap.GraceUntil)
+	fGrace, fIsLeader := other.coord.LeaseBook().GraceState()
+	require.False(t, fIsLeader)
+	require.Equal(t, time.Duration(math.MaxInt64), fGrace)
+
+	followerCtrl := cluster.NewController(other.coord, cluster.ControllerConfig{Clock: tc.clk})
+	require.Empty(t, followerCtrl.PlanElect(ctx, tbl, map[string]cluster.NodeReportState{}, tc.clk.MonoNow()+time.Hour))
+
+	// Flip leadership: leader1 -> other -> leader1 (new term).
+	require.NoError(t, leader1.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.id), raft.ServerAddress(other.raddr)).Error())
+	require.Eventually(t, func() bool {
+		return other.coord.IsLeader() && !leader1.coord.IsLeader()
+	}, 10*time.Second, 10*time.Millisecond)
+
+	// While leader1 is stepped down, GraceState fails closed with math.MaxInt64.
+	lostGrace, lostLeader := leader1.coord.LeaseBook().GraceState()
+	require.False(t, lostLeader)
+	require.Equal(t, time.Duration(math.MaxInt64), lostGrace)
+
+	tc.clk.Advance(100 * time.Millisecond)
+	require.NoError(t, other.coord.Raft().LeadershipTransferToServer(raft.ServerID(leader1.id), raft.ServerAddress(leader1.raddr)).Error())
+	require.Eventually(t, func() bool {
+		return leader1.coord.IsLeader()
+	}, 10*time.Second, 10*time.Millisecond)
+
+	newTerm, _, newSnap, newOK := leader1.coord.LeaderSnapshot()
+	require.True(t, newOK)
+	require.Greater(t, newTerm, oldTerm)
+	require.Greater(t, newSnap.GraceUntil, tc.clk.MonoNow())
+
+	// A stale ProposeForTerm from oldTerm MUST be rejected with ErrNotLeader
+	// even though leader1 is leader again in newTerm (inside newTerm's grace window!).
+	followerID := shard.Replicas[1]
+	_, err = leader1.coord.ProposeForTerm(ctx, oldTerm, cluster.Command{
+		Type:            cluster.CmdElectPrimary,
+		ShardID:         shard.ShardID,
+		ExpectedEpoch:   shard.Epoch,
+		NodeID:          followerID,
+		CandidateBootID: tbl.Nodes[followerID].BootID,
+		CandidateTerm:   shard.Term,
+		NewInSync:       []string{followerID},
+	})
+	require.ErrorIs(t, err, cluster.ErrNotLeader)
+
+	// And Controller.Step inside newTerm's grace window must NOT elect even with empty reports.
+	ctrl1 := cluster.NewController(leader1.coord, cluster.ControllerConfig{Clock: tc.clk})
+	require.NoError(t, ctrl1.Step(ctx))
+	after, _ := leader1.coord.Table().Shard(shard.ShardID)
+	require.Equal(t, shard.Primary, after.Primary)
 }

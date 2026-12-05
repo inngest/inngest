@@ -28,6 +28,16 @@ func (t *progressTracker) resetPeer(id raft.ServerID) {
 	t.mu.Unlock()
 }
 
+func (t *progressTracker) prunePeers(keep map[raft.ServerID]struct{}) {
+	t.mu.Lock()
+	for id := range t.matched {
+		if _, ok := keep[id]; !ok {
+			delete(t.matched, id)
+		}
+	}
+	t.mu.Unlock()
+}
+
 func (t *progressTracker) recordIndex(id raft.ServerID, idx uint64) {
 	if idx == 0 {
 		return

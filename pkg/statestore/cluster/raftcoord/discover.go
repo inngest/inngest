@@ -25,6 +25,7 @@ const (
 
 	defaultDiscoveryInterval = 250 * time.Millisecond
 	defaultDiscoveryTimeout  = 2 * time.Second
+	maxAskSeedsConcurrency   = 8
 )
 
 var (
@@ -272,6 +273,17 @@ func (c *RaftCoordinator) HandleJoin(ctx context.Context, req JoinRequest) JoinR
 }
 
 func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, appAddr string) error {
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		return cluster.ErrNotLeader
+	}
+	if err := c.barrierLeader(ctx); err != nil {
+		return err
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+
 	c.mu.Lock()
 	if row, ok := c.table.Nodes[id]; ok && row.Removed {
 		c.mu.Unlock()
@@ -300,8 +312,6 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 	// reuses a dead server's Raft address, evict the dead entry first while
 	// never evicting the leader itself, a live server, or any server while the
 	// leader is still within its leadership grace window.
-	nowMono := c.clock.MonoNow()
-	graceUntil := c.leases.LeaderGraceUntil()
 	for _, s := range cfg.Servers {
 		if string(s.Address) != raftAddr || string(s.ID) == id {
 			continue
@@ -309,6 +319,15 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 		oldID := string(s.ID)
 		if oldID == c.cfg.ID {
 			return fmt.Errorf("%w: raft address %q is in use by active leader %q", ErrJoinRejected, raftAddr, oldID)
+		}
+		nowMono := c.clock.MonoNow()
+		c.leaderMu.Lock()
+		stillLeader := c.isLeaderForTermLocked(term)
+		graceUntil, leaseLeader := c.leases.GraceState()
+		grantedUntil, hasGranted := c.leases.GrantedUntil(oldID)
+		c.leaderMu.Unlock()
+		if !stillLeader || !leaseLeader {
+			return cluster.ErrNotLeader
 		}
 		c.mu.Lock()
 		oldRow, hasOldRow := c.table.Nodes[oldID]
@@ -318,17 +337,27 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 			if nowMono < graceUntil {
 				return fmt.Errorf("%w: raft address %q is in use by %q during leader grace window", ErrJoinRejected, raftAddr, oldID)
 			}
-			if grantedUntil, ok := c.leases.GrantedUntil(oldID); ok && nowMono < grantedUntil {
+			if hasGranted && nowMono < grantedUntil {
 				return fmt.Errorf("%w: raft address %q is in use by live node %q", ErrJoinRejected, raftAddr, oldID)
 			}
+		}
+		if !c.isLeaderForTerm(term) {
+			return cluster.ErrNotLeader
 		}
 		rmErr := c.waitIndexFuture(ctx, c.raft.RemoveServer(s.ID, 0, c.applyTimeout))
 		c.metrics.events.Inc(evMembership, "remove_address_reuse", resultOf(rmErr))
 		if rmErr != nil {
 			return rmErr
 		}
+		if c.progress != nil {
+			c.progress.resetPeer(s.ID)
+		}
+		c.pruneRemovedAddrs()
 	}
 
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
 	return c.AddNonvoterWithAddr(ctx, id, raftAddr, appAddr)
 }
 
@@ -447,6 +476,9 @@ func (c *RaftCoordinator) discoverOnce() string {
 			Address:  raft.ServerAddress(r.RaftAddr),
 		})
 	}
+	if c.ctx.Err() != nil {
+		return "waiting"
+	}
 	if err := c.raft.BootstrapCluster(raft.Configuration{Servers: servers}).Error(); err != nil {
 		return "bootstrap_failed"
 	}
@@ -477,12 +509,20 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply
 	var (
 		mu      sync.Mutex
 		wg      sync.WaitGroup
+		sem     = make(chan struct{}, maxAskSeedsConcurrency)
 		replies = make(map[string]DiscoverReply, len(addrs))
 	)
 	for _, addr := range addrs {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return replies
+		}
 		wg.Add(1)
 		go func(target string) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			reply, err := c.discoveryClient.Discover(ctx, target)
 			if err != nil {
 				return

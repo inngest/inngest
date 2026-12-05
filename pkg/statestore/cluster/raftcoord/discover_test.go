@@ -615,3 +615,344 @@ func TestDiscoverAddressReuseAndJoinRejections(t *testing.T) {
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
 }
+
+func TestOnBecomeLeaderWaitsForBarrierBeforeAdvertisingLeadership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	n0 := h.startNode("n0", "10.40.0.1", "raft-n0", nil)
+	n1 := h.startNode("n1", "10.40.0.2", "raft-n1", nil)
+	n2 := h.startNode("n2", "10.40.0.3", "raft-n2", nil)
+	h.waitMembers(map[string]bool{"n0": true, "n1": true, "n2": true})
+	lead := h.waitLeader()
+
+	var target *discNode
+	for _, n := range []*discNode{n0, n1, n2} {
+		if n != lead {
+			target = n
+			break
+		}
+	}
+	require.NotNil(t, target)
+
+	// Commit version 1 and wait for target to apply it.
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: n0.id, Addr: n0.addr, AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: n1.id, Addr: n1.addr, AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: n2.id, Addr: n2.addr, AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	tbl1, err := target.coord.Watch(ctx, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), tbl1.Version)
+
+	// Pause target's FSM right before applying version 2.
+	fsmBlocked := make(chan struct{})
+	unblockFSM := make(chan struct{})
+	var blockOnce sync.Once
+	hook := func(_ *raft.Log) {
+		blockOnce.Do(func() {
+			close(fsmBlocked)
+			select {
+			case <-unblockFSM:
+			case <-target.coord.ctx.Done():
+			}
+		})
+	}
+	target.coord.onBeforeFSMApply.Store(&hook)
+	defer target.coord.onBeforeFSMApply.Store(nil)
+
+	// Commit version 2 across quorum (lead + third voter); target receives the
+	// log entry and blocks inside its FSM apply.
+	tbl2, err := lead.coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdSetNodeDegraded,
+		NodeID: n0.id,
+		Drain:  new(true),
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), tbl2.Version)
+
+	select {
+	case <-fsmBlocked:
+	case <-time.After(5 * time.Second):
+		close(unblockFSM)
+		t.Fatal("timed out waiting for target FSM to block before version 2 apply")
+	}
+	require.Equal(t, uint64(1), target.coord.Table().Version)
+
+	// Transfer Raft leadership to target while its FSM is still behind at v1.
+	require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(raft.ServerID(target.id), raft.ServerAddress(target.raddr)).Error())
+	require.Eventually(t, func() bool {
+		return target.coord.Raft().State() == raft.Leader
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Even though Raft has transitioned target to Leader state, IsLeader()
+	// MUST stay false until Barrier finishes applying version 2.
+	time.Sleep(100 * time.Millisecond)
+	require.False(t, target.coord.IsLeader(), "IsLeader must remain false until raft.Barrier completes FSM catch-up")
+	require.Equal(t, uint64(1), target.coord.Table().Version)
+
+	// Unblock FSM: Barrier completes and IsLeader() flips true with Table at v2.
+	close(unblockFSM)
+	require.Eventually(t, target.coord.IsLeader, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, uint64(2), target.coord.Table().Version, "Table must be fully caught up when IsLeader becomes true")
+
+	// Verify Close() cancels cleanly if a new leader is blocked in Barrier.
+	var secondTarget *discNode
+	for _, n := range []*discNode{n0, n1, n2} {
+		if n != target {
+			secondTarget = n
+			break
+		}
+	}
+	require.NotNil(t, secondTarget)
+	_, err = secondTarget.coord.Watch(ctx, 1)
+	require.NoError(t, err)
+
+	fsmBlocked2 := make(chan struct{})
+	var blockOnce2 sync.Once
+	hook2 := func(_ *raft.Log) {
+		blockOnce2.Do(func() {
+			close(fsmBlocked2)
+			<-secondTarget.coord.ctx.Done()
+		})
+	}
+	secondTarget.coord.onBeforeFSMApply.Store(&hook2)
+
+	_, err = target.coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdSetNodeDegraded,
+		NodeID: n0.id,
+		Drain:  new(false),
+	})
+	require.NoError(t, err)
+	select {
+	case <-fsmBlocked2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for secondTarget FSM to block")
+	}
+	require.NoError(t, target.coord.Raft().LeadershipTransferToServer(raft.ServerID(secondTarget.id), raft.ServerAddress(secondTarget.raddr)).Error())
+	require.Eventually(t, func() bool {
+		return secondTarget.coord.Raft().State() == raft.Leader
+	}, 5*time.Second, 10*time.Millisecond)
+	require.False(t, secondTarget.coord.IsLeader())
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- secondTarget.coord.Close()
+	}()
+	select {
+	case closeErr := <-closeDone:
+		require.NoError(t, closeErr)
+		secondTarget.killed = true
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close hung while onBecomeLeader was blocked in Barrier")
+	}
+}
+
+func TestRemovedNodesPrunedFromLeaseBookAndProgress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	n0 := h.startNode("n0", "10.50.0.1", "raft-n0", nil)
+	n1 := h.startNode("n1", "10.50.0.2", "raft-n1", nil)
+	n2 := h.startNode("n2", "10.50.0.3", "raft-n2", nil)
+	h.waitMembers(map[string]bool{"n0": true, "n1": true, "n2": true})
+	lead := h.waitLeader()
+
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: n0.id, Addr: n0.addr, AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: n1.id, Addr: n1.addr, AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: n2.id, Addr: n2.addr, AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+
+	// Add a 4th node as a non-voting learner and register it in the Table.
+	n3 := h.startNode("n3", "10.50.0.4", "raft-n3", nil)
+	h.waitMembers(map[string]bool{
+		"n0": true,
+		"n1": true,
+		"n2": true,
+		"n3": false,
+	})
+	_, err = lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{ID: "n3", Addr: n3.addr, AZ: "az-a", BootID: "b3"},
+	})
+	require.NoError(t, err)
+	_, err = n3.coord.Watch(ctx, 1)
+	require.NoError(t, err)
+
+	// Record a heartbeat report for n3 on the leader.
+	_, err = lead.coord.Report(ctx, cluster.NodeReport{NodeID: "n3", BootID: "b3"})
+	require.NoError(t, err)
+
+	// Confirm n3 is tracked in progress, addrs, and lease book before removal.
+	require.Eventually(t, func() bool {
+		lead.coord.progress.mu.Lock()
+		_, hasMatched := lead.coord.progress.matched[raft.ServerID("n3")]
+		lead.coord.progress.mu.Unlock()
+		return hasMatched
+	}, 5*time.Second, 15*time.Millisecond, "leader must track replication progress for learner n3")
+
+	lead.coord.mu.Lock()
+	_, hasAddr := lead.coord.addrs[raft.ServerID("n3")]
+	lead.coord.mu.Unlock()
+	require.True(t, hasAddr)
+	_, hasLease := lead.coord.LeaseBook().GrantedUntil("n3")
+	require.True(t, hasLease)
+	require.Contains(t, lead.coord.LatestReports(), "n3")
+
+	// Mark n3 removed in the Table and remove it from Raft configuration.
+	_, err = lead.coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdRemoveNode,
+		NodeID: "n3",
+	})
+	require.NoError(t, err)
+	require.NoError(t, lead.coord.RemoveServer(ctx, "n3"))
+	h.kill(n3)
+
+	// progress.matched and addrs must be pruned immediately on RemoveServer.
+	lead.coord.progress.mu.Lock()
+	_, hasMatchedAfter := lead.coord.progress.matched[raft.ServerID("n3")]
+	lead.coord.progress.mu.Unlock()
+	require.False(t, hasMatchedAfter, "progressTracker.matched must be pruned on RemoveServer")
+
+	lead.coord.mu.Lock()
+	_, hasAddrAfter := lead.coord.addrs[raft.ServerID("n3")]
+	lead.coord.mu.Unlock()
+	require.False(t, hasAddrAfter, "RaftCoordinator.addrs must be pruned once removed and absent from Raft config")
+
+	// While n3's lease upper bound has not yet elapsed, the lease book retains it.
+	lead.coord.pruneRemovedState(h.clk.MonoNow())
+	_, stillHasLease := lead.coord.LeaseBook().GrantedUntil("n3")
+	require.True(t, stillHasLease, "lease book must retain removed node until grantedUntil elapses")
+
+	// Once monotonic clock advances past grantedUntil, pruning removes both
+	// grantedUntil and reports entries for n3.
+	h.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + time.Second)
+	lead.coord.FlushMetrics(ctx)
+	_, leaseAfterExpiry := lead.coord.LeaseBook().GrantedUntil("n3")
+	require.False(t, leaseAfterExpiry, "removed node grantedUntil must be pruned after lease expiry")
+	require.NotContains(t, lead.coord.LatestReports(), "n3", "removed node report must be pruned after lease expiry")
+}
+
+type boundedProbeClient struct {
+	blocking    atomic.Bool
+	gate        chan struct{}
+	calls       atomic.Int64
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+}
+
+func (b *boundedProbeClient) Discover(ctx context.Context, addr string) (DiscoverReply, error) {
+	b.calls.Add(1)
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer b.inFlight.Add(-1)
+
+	if b.blocking.Load() {
+		select {
+		case <-b.gate:
+		case <-ctx.Done():
+			return DiscoverReply{}, ctx.Err()
+		}
+	}
+	return DiscoverReply{
+		ID:       "peer-" + addr,
+		RaftAddr: "raft-" + addr,
+		Addr:     addr,
+	}, nil
+}
+
+func (b *boundedProbeClient) Join(_ context.Context, _ string, _ JoinRequest) (JoinReply, error) {
+	return JoinReply{}, errors.New("unexpected join")
+}
+
+func TestDiscoverRoundCoalescesConcurrentProbesAndBoundsAskSeeds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const numSeeds = 20
+	seedAddrs := make([]string, numSeeds)
+	for i := range numSeeds {
+		seedAddrs[i] = fmt.Sprintf("10.60.0.%d:7000", i+1)
+	}
+
+	client := &boundedProbeClient{gate: make(chan struct{})}
+	_, trans := NewInmemTransport("raft-coalesce")
+	coord, err := New(Config{
+		ID:                "probe-node",
+		Addr:              "10.60.0.100:7000",
+		RaftAddr:          "raft-coalesce",
+		Join:              []string{"seeds.local:7000"},
+		BootstrapExpect:   0,
+		DiscoveryInterval: time.Hour,
+		DiscoveryTimeout:  5 * time.Second,
+		Resolve: func(_ context.Context, _ string) ([]string, error) {
+			return seedAddrs, nil
+		},
+		DiscoveryClient: client,
+		InMemory:        true,
+		RaftTransport:   trans,
+		TuneRaft:        fastInternalRaft,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = coord.Close() })
+
+	// Wait for the initial background discoverLoop round to finish and enter its
+	// 1h sleep so measurements reflect only our concurrent DiscoverRound batch.
+	require.Eventually(t, func() bool {
+		return client.calls.Load() == numSeeds && client.inFlight.Load() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+	client.calls.Store(0)
+	client.maxInFlight.Store(0)
+	client.blocking.Store(true)
+
+	const callers = 6
+	results := make([]DiscoveryDebug, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := range callers {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = coord.DiscoverRound(ctx)
+		}(i)
+	}
+
+	// Wait until all 8 semaphore slots are filled by the single in-flight probe,
+	// then give the remaining callers time to coalesce before releasing gate.
+	require.Eventually(t, func() bool {
+		return client.inFlight.Load() == maxAskSeedsConcurrency
+	}, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
+
+	close(client.gate)
+	wg.Wait()
+
+	for i, res := range results {
+		require.True(t, res.Configured, "caller %d", i)
+		require.Empty(t, res.Error, "caller %d", i)
+		require.Len(t, res.Replies, numSeeds, "caller %d", i)
+	}
+	require.LessOrEqual(t, client.maxInFlight.Load(), int64(maxAskSeedsConcurrency),
+		"askSeeds must cap concurrent probe workers to semaphore limit")
+	require.Equal(t, int64(numSeeds), client.calls.Load(),
+		"concurrent DiscoverRound callers must coalesce onto a single probe flight")
+}
