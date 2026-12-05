@@ -159,6 +159,9 @@ func (p *PebbleKVSnapshotter) quarantineRoot() string {
 
 func syncVFSDir(fs vfs.FS, dir string) error {
 	d, err := fs.OpenDir(dir)
+	if err != nil && dir == "." && errors.Is(err, os.ErrNotExist) {
+		d, err = fs.OpenDir("")
+	}
 	if err != nil {
 		return err
 	}
@@ -174,13 +177,32 @@ func (p *PebbleKVSnapshotter) cleanupLeftoverCheckpoints() {
 	parent := p.parentDir()
 	prefix := p.baseName() + ".ckpt-"
 	names, err := p.fs.List(parent)
+	if err != nil && parent == "." && errors.Is(err, os.ErrNotExist) {
+		names, err = p.fs.List("")
+	}
 	if err != nil {
 		return
 	}
+	p.mu.Lock()
+	active := make(map[string]struct{}, len(p.pins))
+	for _, pin := range p.pins {
+		active[p.fs.PathBase(pin.dir)] = struct{}{}
+	}
+	p.mu.Unlock()
+	removed := false
 	for _, name := range names {
-		if strings.HasPrefix(name, prefix) {
-			_ = p.fs.RemoveAll(p.fs.PathJoin(parent, name))
+		if !strings.HasPrefix(name, prefix) {
+			continue
 		}
+		if _, pinned := active[name]; pinned {
+			continue
+		}
+		if rmErr := p.fs.RemoveAll(p.fs.PathJoin(parent, name)); rmErr == nil {
+			removed = true
+		}
+	}
+	if removed {
+		_ = syncParentDir(p.fs, parent)
 	}
 }
 
@@ -478,6 +500,7 @@ func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvstore.Engine, _ uint64
 	p.mu.Unlock()
 
 	ckptDir := fmt.Sprintf("%s.ckpt-%d", p.opts.Dir, pinID)
+	_ = p.fs.RemoveAll(ckptDir)
 	lsn, err := pe.Checkpoint(ckptDir)
 	if err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
@@ -547,6 +570,7 @@ func (p *PebbleKVSnapshotter) releasePin(pin *pebblePinnedSnapshot) {
 	p.mu.Unlock()
 	if removeDir != "" {
 		_ = p.fs.RemoveAll(removeDir)
+		_ = syncParentDir(p.fs, p.parentDir())
 	}
 }
 

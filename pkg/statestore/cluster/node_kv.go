@@ -320,9 +320,10 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		if err := syncVFSDir(pfs, parentDir); err != nil {
 			return fmt.Errorf("cluster: sync kv parent dir for shard %d: %w", sr.ShardID, err)
 		}
-		if n.cfg.DataDir != "" && pfs == vfs.Default {
-			if err := syncOSDir(n.cfg.DataDir); err != nil {
-				return fmt.Errorf("cluster: sync kv data dir for shard %d: %w", sr.ShardID, err)
+		grandparentDir := pfs.PathDir(parentDir)
+		if grandparentDir != "" && grandparentDir != parentDir {
+			if err := syncParentDir(pfs, grandparentDir); err != nil {
+				return fmt.Errorf("cluster: sync kv grandparent dir for shard %d: %w", sr.ShardID, err)
 			}
 		}
 		sharedCache := n.getOrCreateKVCache()
