@@ -19,7 +19,6 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore/kvpebble"
 	"github.com/inngest/inngest/pkg/statestore/sys"
-	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
@@ -833,9 +832,8 @@ func acquireKVBulkReadSem(ctx context.Context, ms *mountedShard) (func(), error)
 func kvOutcomeForKey(k kvstore.Key) clientRPCOutcome {
 	return clientRPCOutcome{
 		shardKind: ShardKindKV,
-		tenant:    topk.FormatTenantBytes(k.Tenant),
-		namespace: string(k.NS[:k.NSLen]),
-		key:       string(k.Name[:k.NameLen]),
+		kvKey:     k,
+		hasKVKey:  true,
 	}
 }
 

@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -892,6 +893,12 @@ func (n *Node) flushTransportMetrics(
 	counter(metrics.IncrStatestoreTransportDialsCounter, deltas.DialsAuthFailed, map[string]any{"result": "auth_failed"})
 	counter(metrics.IncrStatestoreTransportCancelFramesCounter, deltas.CancelFramesSent, map[string]any{"direction": "sent"})
 	counter(metrics.IncrStatestoreTransportCancelFramesCounter, deltas.CancelFramesRecv, map[string]any{"direction": "received"})
+	if deltas.Overloaded > 0 {
+		counter(metrics.IncrStatestoreRejectionsCounter, deltas.Overloaded, map[string]any{
+			"shard_kind": "transport",
+			"reason":     rejectionReasonNames[rejOverloaded],
+		})
+	}
 }
 
 func (n *Node) flushShardAndStorageMetrics(
@@ -1008,66 +1015,48 @@ func (n *Node) flushShardAndStorageMetrics(
 				}]++
 			}
 		}
+	}
 
-		m.flushMu.Lock()
-		if m.prevColdPreads == nil {
-			m.prevColdPreads = make(map[uint32]int64)
-			m.prevColdPwrites = make(map[uint32]int64)
-			m.prevColdWriteBytes = make(map[uint32]int64)
-			m.prevColdDefragged = make(map[uint32]int64)
+	if !closed {
+		type coldShardSnap struct {
+			shardID uint32
+			stats   cold.StoreStats
 		}
-		mountedRunIDs := make(map[uint32]struct{})
+		coldSnaps := make([]coldShardSnap, 0, len(replicas))
+
 		for _, ms := range replicas {
+			if ms.eng != nil {
+				cs := ms.eng.ColdStats()
+				coldSnaps = append(coldSnaps, coldShardSnap{shardID: ms.shardID, stats: cs})
+
+				if open {
+					rs := ms.eng.ResourceStats()
+					liveRunRecords += rs.LiveRuns
+
+					ss := ms.eng.SlabStats()
+					hotSlabBytes += ss.AllocatedBytes
+					hotSlabFreeSlabs += int64(ss.FreeSlabs)
+
+					coldDiskBytes += cs.AllocatedColdBlocks * cold.BlockSize
+					jumboDiskBytes += cs.AllocatedJumboBlocks * cold.BlockSize
+					coldBlocksAlloc += cs.AllocatedColdBlocks
+					coldBlocksJumbo += cs.AllocatedJumboBlocks
+					coldBlocksFree += cs.FreeBlocks
+
+					as := ms.eng.AuxSpillStats()
+					auxIdemSegs += int64(as.IdemSegments)
+					auxClaimSegs += int64(as.ClaimSegments)
+					auxIdemEntries += as.IdemEntries
+					auxClaimEntries += as.ClaimEntries
+					auxDiskBytes += as.DiskBytes
+				}
+			}
+			if !open {
+				continue
+			}
+
 			if ms.replica != nil && ms.replica.storeUnhealthy() != nil {
 				degraded = true
-			}
-			if ms.eng != nil {
-				mountedRunIDs[ms.shardID] = struct{}{}
-				rs := ms.eng.ResourceStats()
-				liveRunRecords += rs.LiveRuns
-
-				ss := ms.eng.SlabStats()
-				hotSlabBytes += ss.AllocatedBytes
-				hotSlabFreeSlabs += int64(ss.FreeSlabs)
-
-				cs := ms.eng.ColdStats()
-				coldDiskBytes += cs.AllocatedColdBlocks * cold.BlockSize
-				jumboDiskBytes += cs.AllocatedJumboBlocks * cold.BlockSize
-				coldBlocksAlloc += cs.AllocatedColdBlocks
-				coldBlocksJumbo += cs.AllocatedJumboBlocks
-				coldBlocksFree += cs.FreeBlocks
-
-				if prev, ok := m.prevColdPreads[ms.shardID]; ok && cs.PreadCount >= prev {
-					coldReadsDelta += cs.PreadCount - prev
-				} else if !ok {
-					coldReadsDelta += cs.PreadCount
-				}
-				if prev, ok := m.prevColdPwrites[ms.shardID]; ok && cs.PwriteCount >= prev {
-					coldFlushesDelta += cs.PwriteCount - prev
-				} else if !ok {
-					coldFlushesDelta += cs.PwriteCount
-				}
-				if prev, ok := m.prevColdWriteBytes[ms.shardID]; ok && cs.BytesWritten >= prev {
-					coldFlushBytes += cs.BytesWritten - prev
-				} else if !ok {
-					coldFlushBytes += cs.BytesWritten
-				}
-				if prev, ok := m.prevColdDefragged[ms.shardID]; ok && cs.DefraggedBlocks >= prev {
-					coldDefragsDelta += cs.DefraggedBlocks - prev
-				} else if !ok {
-					coldDefragsDelta += cs.DefraggedBlocks
-				}
-				m.prevColdPreads[ms.shardID] = cs.PreadCount
-				m.prevColdPwrites[ms.shardID] = cs.PwriteCount
-				m.prevColdWriteBytes[ms.shardID] = cs.BytesWritten
-				m.prevColdDefragged[ms.shardID] = cs.DefraggedBlocks
-
-				as := ms.eng.AuxSpillStats()
-				auxIdemSegs += int64(as.IdemSegments)
-				auxClaimSegs += int64(as.ClaimSegments)
-				auxIdemEntries += as.IdemEntries
-				auxClaimEntries += as.ClaimEntries
-				auxDiskBytes += as.DiskBytes
 			}
 
 			// Collect follower replication lag across shards led by this node.
@@ -1083,7 +1072,12 @@ func (n *Node) flushShardAndStorageMetrics(
 						if !p.InSync && !p.Expanding {
 							continue
 						}
-						lagLSN := int64(p.LagLSN)
+						var lagLSN int64
+						if p.LagLSN >= math.MaxInt64 {
+							lagLSN = math.MaxInt64
+						} else {
+							lagLSN = int64(p.LagLSN)
+						}
 						lagBytes := estimateLagBytes(p.AckedLSN, p.LagLSN, tailStats)
 						if lagLSN > lagLSNMax[kIdx] {
 							lagLSNMax[kIdx] = lagLSN
@@ -1100,6 +1094,46 @@ func (n *Node) flushShardAndStorageMetrics(
 					}
 				}
 			}
+		}
+
+		// Hold flushMu only while computing and updating cold-tier counter delta
+		// baselines (never across engine stats, peer stats, or OTel recording).
+		// Runs even when open is false so final cold-tier deltas flush on shutdown.
+		m.flushMu.Lock()
+		if m.prevColdPreads == nil {
+			m.prevColdPreads = make(map[uint32]int64, len(coldSnaps))
+			m.prevColdPwrites = make(map[uint32]int64, len(coldSnaps))
+			m.prevColdWriteBytes = make(map[uint32]int64, len(coldSnaps))
+			m.prevColdDefragged = make(map[uint32]int64, len(coldSnaps))
+		}
+		mountedRunIDs := make(map[uint32]struct{}, len(coldSnaps))
+		for _, snap := range coldSnaps {
+			mountedRunIDs[snap.shardID] = struct{}{}
+			cs := snap.stats
+			if prev, ok := m.prevColdPreads[snap.shardID]; ok && cs.PreadCount >= prev {
+				coldReadsDelta += cs.PreadCount - prev
+			} else if !ok {
+				coldReadsDelta += cs.PreadCount
+			}
+			if prev, ok := m.prevColdPwrites[snap.shardID]; ok && cs.PwriteCount >= prev {
+				coldFlushesDelta += cs.PwriteCount - prev
+			} else if !ok {
+				coldFlushesDelta += cs.PwriteCount
+			}
+			if prev, ok := m.prevColdWriteBytes[snap.shardID]; ok && cs.BytesWritten >= prev {
+				coldFlushBytes += cs.BytesWritten - prev
+			} else if !ok {
+				coldFlushBytes += cs.BytesWritten
+			}
+			if prev, ok := m.prevColdDefragged[snap.shardID]; ok && cs.DefraggedBlocks >= prev {
+				coldDefragsDelta += cs.DefraggedBlocks - prev
+			} else if !ok {
+				coldDefragsDelta += cs.DefraggedBlocks
+			}
+			m.prevColdPreads[snap.shardID] = cs.PreadCount
+			m.prevColdPwrites[snap.shardID] = cs.PwriteCount
+			m.prevColdWriteBytes[snap.shardID] = cs.BytesWritten
+			m.prevColdDefragged[snap.shardID] = cs.DefraggedBlocks
 		}
 		for sid := range m.prevColdPreads {
 			if _, ok := mountedRunIDs[sid]; !ok {
@@ -1175,12 +1209,21 @@ func estimateLagBytes(ackedLSN, lagLSN uint64, ts TailStats) int64 {
 	if lagLSN == 0 || ts.Records <= 0 || ts.Bytes <= 0 {
 		return 0
 	}
-	est := int64(lagLSN) * int64(ts.Bytes) / int64(ts.Records)
+	estF := float64(lagLSN) * float64(ts.Bytes) / float64(ts.Records)
+	var est int64
+	switch {
+	case math.IsNaN(estF) || estF <= 0:
+		est = 1
+	case estF >= float64(math.MaxInt64):
+		est = math.MaxInt64
+	default:
+		est = int64(estF)
+		if est <= 0 {
+			est = 1
+		}
+	}
 	if ts.MinLSN > 0 && ackedLSN < ts.MinLSN && int64(ts.Bytes) > est {
 		return int64(ts.Bytes)
-	}
-	if est <= 0 {
-		return 1
 	}
 	return est
 }

@@ -107,12 +107,26 @@ func (c *Client) Table(ctx context.Context, addr string) (*cluster.Table, error)
 	return nil, lastErr
 }
 
+type bulkCaller interface {
+	CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error)
+}
+
+func (c *Client) callRPC(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	respID, respBytes, err := c.tr.Call(ctx, addr, msgID, payload)
+	if err != nil && errors.Is(err, tcp.ErrFrameTooLarge) {
+		if bc, ok := c.tr.(bulkCaller); ok {
+			return bc.CallBulk(ctx, addr, msgID, payload)
+		}
+	}
+	return respID, respBytes, err
+}
+
 func (c *Client) fetchTableOne(ctx context.Context, addr string) (*cluster.Table, error) {
 	callCtx, cancel := withTimeout(ctx, c.timeout())
 	defer cancel()
 
 	reqBytes := cluster.EncodeGetTableReq(cluster.GetTableReq{})
-	respID, respBytes, err := c.tr.Call(callCtx, addr, cluster.MsgGetTableReq, reqBytes)
+	respID, respBytes, err := c.callRPC(callCtx, addr, cluster.MsgGetTableReq, reqBytes)
 	if err != nil {
 		return nil, fmt.Errorf("admin: get table from %s: %w", addr, err)
 	}
@@ -188,7 +202,7 @@ func callJSON[Resp any](
 	callCtx, cancel := withTimeout(ctx, timeout)
 	defer cancel()
 
-	respID, respBytes, err := c.tr.Call(callCtx, addr, msgID, payload)
+	respID, respBytes, err := c.callRPC(callCtx, addr, msgID, payload)
 	if err != nil {
 		return zero, fmt.Errorf("admin: rpc %d to %s: %w", msgID, addr, err)
 	}
@@ -222,14 +236,12 @@ func (c *Client) discoverPeers(ctx context.Context, addr string) ([]peerTarget, 
 	}
 
 	var tbl *cluster.Table
-	var lastTableErr error
 	for _, target := range candidates {
 		t, err := c.fetchTableOne(ctx, target)
 		if err == nil && t != nil {
 			tbl = t
 			break
 		}
-		lastTableErr = err
 	}
 
 	byAddr := make(map[string]peerTarget)
@@ -270,9 +282,6 @@ func (c *Client) discoverPeers(ctx context.Context, addr string) ([]peerTarget, 
 
 	// Final fallback: query the caller-supplied target / seeds directly.
 	if len(byAddr) == 0 {
-		if lastTableErr != nil && len(candidates) == 0 {
-			return nil, nil, lastTableErr
-		}
 		for _, target := range candidates {
 			byAddr[target] = peerTarget{
 				NodeID: target,

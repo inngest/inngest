@@ -73,9 +73,12 @@ type ShardDebugResponse struct {
 }
 
 // ShardsDebugRequest asks one node for all mounted shard replicas (optionally
-// filtered by Kind: "run", "idem", or "kv").
+// filtered by Kind: "run", "idem", or "kv"). By default each shard's
+// TopKSummary omits heavy-hitter lists to keep multi-shard responses compact;
+// set Detailed to include Top-5 heavy-hitter lists per shard.
 type ShardsDebugRequest struct {
-	Kind string `json:"kind,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	Detailed bool   `json:"detailed,omitempty"`
 }
 
 // ShardsDebugResponse is the JSON payload returned by MsgAdminDebugShards.
@@ -103,11 +106,12 @@ type ReadyResponse struct {
 // payload histograms. When ShardID <= 0 (including omitted 0 or -1), all open
 // primary shards are sampled.
 type TopKRequest struct {
-	TopN       int    `json:"top_n,omitempty"`
-	ShardID    int    `json:"shard_id,omitempty"`
-	Tenant     string `json:"tenant,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	SingleNode bool   `json:"single_node,omitempty"`
+	TopN          int    `json:"top_n,omitempty"`
+	ShardID       int    `json:"shard_id,omitempty"`
+	Tenant        string `json:"tenant,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	SingleNode    bool   `json:"single_node,omitempty"`
+	PrimariesOnly bool   `json:"primaries_only,omitempty"`
 }
 
 // TopKResponse is the JSON payload returned by MsgAdminDebugTopK.
@@ -122,35 +126,42 @@ type TopKResponse struct {
 // When ShardID <= 0 (including omitted 0 or -1), all open primary shards are
 // sampled.
 type TenantRequest struct {
-	Tenant     string `json:"tenant"`
-	TopN       int    `json:"top_n,omitempty"`
-	ShardID    int    `json:"shard_id,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	SingleNode bool   `json:"single_node,omitempty"`
+	Tenant        string `json:"tenant"`
+	TopN          int    `json:"top_n,omitempty"`
+	ShardID       int    `json:"shard_id,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	SingleNode    bool   `json:"single_node,omitempty"`
+	PrimariesOnly bool   `json:"primaries_only,omitempty"`
 }
 
 // TenantSummary aggregates tenant-scoped traffic metrics and hot keys derived
-// from a tenant-filtered TopKSnapshot.
+// from a tenant-filtered TopKSnapshot. Total* counters report guaranteed
+// observed counts while Total*Error fields report the Space-Saving upper-bound
+// error so the true total lies in [Total, Total + TotalError].
 type TenantSummary struct {
-	Tenant              string                    `json:"tenant"`
-	WindowSeconds       float64                   `json:"window_seconds"`
-	TotalOps            int64                     `json:"total_ops"`
-	TotalReads          int64                     `json:"total_reads"`
-	TotalWrites         int64                     `json:"total_writes"`
-	TotalErrors         int64                     `json:"total_errors"`
-	TotalReadBytes      int64                     `json:"total_read_bytes"`
-	TotalWriteBytes     int64                     `json:"total_write_bytes"`
-	MaxPayloadBytes     int64                     `json:"max_payload_bytes"`
-	EstRPS              float64                   `json:"est_rps"`
-	EstWriteBytesPerSec float64                   `json:"est_write_bytes_per_sec"`
-	EstReadBytesPerSec  float64                   `json:"est_read_bytes_per_sec"`
-	EstErrorRPS         float64                   `json:"est_error_rps"`
-	LastErrReason       string                    `json:"last_err_reason,omitempty"`
-	ByKind              []topk.TenantTrafficEntry `json:"by_kind,omitempty"`
+	Tenant               string                    `json:"tenant"`
+	WindowSeconds        float64                   `json:"window_seconds"`
+	TotalOps             int64                     `json:"total_ops"`
+	TotalOpsError        int64                     `json:"total_ops_error,omitempty"`
+	TotalReads           int64                     `json:"total_reads"`
+	TotalWrites          int64                     `json:"total_writes"`
+	TotalErrors          int64                     `json:"total_errors"`
+	TotalErrorsError     int64                     `json:"total_errors_error,omitempty"`
+	TotalReadBytes       int64                     `json:"total_read_bytes"`
+	TotalReadBytesError  int64                     `json:"total_read_bytes_error,omitempty"`
+	TotalWriteBytes      int64                     `json:"total_write_bytes"`
+	TotalWriteBytesError int64                     `json:"total_write_bytes_error,omitempty"`
+	MaxPayloadBytes      int64                     `json:"max_payload_bytes"`
+	EstRPS               float64                   `json:"est_rps"`
+	EstWriteBytesPerSec  float64                   `json:"est_write_bytes_per_sec"`
+	EstReadBytesPerSec   float64                   `json:"est_read_bytes_per_sec"`
+	EstErrorRPS          float64                   `json:"est_error_rps"`
+	LastErrReason        string                    `json:"last_err_reason,omitempty"`
+	ByKind               []topk.TenantTrafficEntry `json:"by_kind,omitempty"`
 	// PayloadBytesBins holds the shard-wide payload size histogram across the
 	// scanned shards (all tenants), since payload bins are tracked per shard.
-	PayloadBytesBins [16]int64 `json:"payload_bytes_bins"`
-	TopHotKeys          []topk.HotKeyEntry        `json:"top_hot_keys,omitempty"`
+	PayloadBytesBins [16]int64          `json:"payload_bytes_bins"`
+	TopHotKeys       []topk.HotKeyEntry `json:"top_hot_keys,omitempty"`
 }
 
 // TenantResponse is the JSON payload returned by MsgAdminDebugTenant.
@@ -321,7 +332,12 @@ func (s *Server) handleDebugShards(payload []byte) ShardsDebugResponse {
 		}
 	}
 	st := s.node.Status()
-	shards := s.node.AllShardsDebug()
+	var shards []cluster.ShardDebug
+	if req.Detailed {
+		shards = s.node.AllShardsDebug()
+	} else {
+		shards = s.node.AllShardsDebugLite()
+	}
 	if req.Kind != "" {
 		filtered := make([]cluster.ShardDebug, 0, len(shards))
 		for _, sd := range shards {
@@ -361,7 +377,7 @@ func (s *Server) handleDebugReady() ReadyResponse {
 		return resp
 	}
 
-	shards := s.node.AllShardsDebug()
+	shards := s.node.AllShardsDebugLite()
 	ready, reason, details := defaultReadiness(st, shards, s.coord)
 	resp.Ready = ready
 	resp.Reason = reason
@@ -392,7 +408,7 @@ func (s *Server) handleDebugTopK(payload []byte) TopKResponse {
 		Tenant:    req.Tenant,
 		ShardKind: req.Kind,
 	}
-	snap, count, err := s.node.TopK(opts, shardArg)
+	snap, count, err := s.node.TopKWithMode(opts, shardArg, req.PrimariesOnly)
 	if err != nil {
 		return TopKResponse{
 			NodeID: s.node.ID(),
@@ -437,7 +453,7 @@ func (s *Server) handleDebugTenant(payload []byte) TenantResponse {
 		Tenant:    tenant,
 		ShardKind: req.Kind,
 	}
-	snap, count, err := s.node.TopK(opts, shardArg)
+	snap, count, err := s.node.TopKWithMode(opts, shardArg, req.PrimariesOnly)
 	if err != nil {
 		return TenantResponse{
 			NodeID: s.node.ID(),

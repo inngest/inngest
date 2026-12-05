@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -238,4 +239,202 @@ func TestTopKAndInspectTenantClusterFanoutMerge(t *testing.T) {
 	require.NoError(t, tc.nodes["n1"].transport.Close())
 	_, err = tc.adminClient.TopK(ctx, tc.nodes["n1"].addr, admin.TopKRequest{TopN: 10})
 	require.Error(t, err)
+}
+
+func TestOverCapacityTopKMergeBuildSummaryAndRender(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tr1 := topk.NewTracker(topk.TrackerOptions{Window: 5 * time.Minute, SampleRate: 1, Now: now})
+	tr2 := topk.NewTracker(topk.TrackerOptions{Window: 5 * time.Minute, SampleRate: 1, Now: now})
+
+	// Feed 180 distinct background tenants (>64 Space-Saving capacity) on both
+	// trackers so eviction slots accumulate non-zero upper-bound errors.
+	for i := range 180 {
+		ten := fmt.Sprintf("bg-tenant-%03d", i)
+		for range 5 {
+			tr1.Record(now, topk.Event{
+				Tenant:     ten,
+				Namespace:  "ns",
+				Key:        fmt.Sprintf("k-%d", i),
+				ShardKind:  "kv",
+				IsWrite:    true,
+				WriteBytes: 256,
+			})
+			tr2.Record(now, topk.Event{
+				Tenant:    ten,
+				Namespace: "ns",
+				Key:       fmt.Sprintf("k-%d", i),
+				ShardKind: "kv",
+				IsWrite:   false,
+				ReadBytes: 128,
+			})
+		}
+	}
+
+	// Now record a target tenant that enters via eviction (inheriting non-zero
+	// Space-Saving error) and then accrues known reads, writes, and errors.
+	const target = "late-heavy-tenant"
+	for range 20 {
+		tr1.Record(now, topk.Event{
+			Tenant:     target,
+			Namespace:  "cache",
+			Key:        "hot-late",
+			ShardKind:  "kv",
+			IsWrite:    true,
+			WriteBytes: 1024,
+		})
+	}
+	for range 12 {
+		tr2.Record(now, topk.Event{
+			Tenant:    target,
+			Namespace: "cache",
+			Key:       "hot-late",
+			ShardKind: "kv",
+			IsWrite:   false,
+			ReadBytes: 512,
+		})
+	}
+	for range 3 {
+		tr1.Record(now, topk.Event{
+			Tenant:    target,
+			Namespace: "cache",
+			Key:       "hot-late",
+			ShardKind: "kv",
+			IsWrite:   true,
+			IsError:   true,
+			ErrReason: "overlay_full",
+		})
+	}
+
+	snap1 := tr1.Snapshot(now.Add(10*time.Second), topk.TopKOptions{TopN: 100})
+	snap2 := tr2.Snapshot(now.Add(10*time.Second), topk.TopKOptions{TopN: 100})
+	merged := topk.MergeTopK([]topk.TopKSnapshot{snap1, snap2}, topk.TopKOptions{TopN: 100})
+
+	// Every entry in TopTenantsByOps preserves exact EstOps == EstReads + EstWrites.
+	require.NotEmpty(t, merged.TopTenantsByOps)
+	for _, e := range merged.TopTenantsByOps {
+		require.Equal(t, e.EstReads+e.EstWrites, e.EstOps, "tenant %s EstOps must equal EstReads+EstWrites", e.Tenant)
+	}
+
+	summary := admin.BuildTenantSummary(target, merged)
+	require.Equal(t, int64(35), summary.TotalOps)
+	require.Equal(t, int64(12), summary.TotalReads)
+	require.Equal(t, int64(23), summary.TotalWrites)
+	require.Equal(t, summary.TotalReads+summary.TotalWrites, summary.TotalOps)
+	require.Equal(t, int64(3), summary.TotalErrors)
+	require.Greater(t, summary.TotalOpsError, int64(0), "over-capacity evicted slot should surface TotalOpsError > 0")
+
+	var tenantOut bytes.Buffer
+	require.NoError(t, admin.RenderTenant(&tenantOut, admin.ClusterTenantResult{
+		Tenant:         target,
+		Nodes:          2,
+		ShardsIncluded: 2,
+		Summary:        summary,
+		Snapshot:       merged,
+	}, false))
+	tenantText := tenantOut.String()
+	require.Contains(t, tenantText, fmt.Sprintf("total ops:         %d (upper <=%d;", summary.TotalOps, summary.TotalOps+summary.TotalOpsError))
+	require.Contains(t, tenantText, "reads=12 writes=23")
+
+	var topKOut bytes.Buffer
+	require.NoError(t, admin.RenderTopK(&topKOut, admin.ClusterTopKResult{
+		Nodes:          2,
+		ShardsIncluded: 2,
+		Snapshot:       merged,
+	}, false))
+	require.Contains(t, topKOut.String(), fmt.Sprintf("%d (<=%d)", summary.TotalOps, summary.TotalOps+summary.TotalOpsError))
+
+	// Fallback consistency: when a tenant is absent from TopTenantsByOps and only
+	// appears in disjoint write-bytes and read-bytes lists, BuildTenantSummary must
+	// not drop read ops from TotalOps.
+	fallbackSnap := topk.TopKSnapshot{
+		WindowSeconds: 60,
+		TopTenantsByWriteBytes: []topk.TenantTrafficEntry{{
+			Tenant:             "evicted-tenant",
+			ShardKind:          "kv",
+			EstOps:             5,
+			EstWrites:          5,
+			EstWriteBytes:      5 << 10,
+			EstWriteBytesError: 1 << 10,
+		}},
+		TopTenantsByReadBytes: []topk.TenantTrafficEntry{{
+			Tenant:            "evicted-tenant",
+			ShardKind:         "kv",
+			EstOps:            3,
+			EstReads:          3,
+			EstReadBytes:      3 << 10,
+			EstReadBytesError: 512,
+		}},
+	}
+	fb := admin.BuildTenantSummary("evicted-tenant", fallbackSnap)
+	require.Equal(t, int64(8), fb.TotalOps)
+	require.Equal(t, int64(3), fb.TotalReads)
+	require.Equal(t, int64(5), fb.TotalWrites)
+	require.Equal(t, int64(5<<10), fb.TotalWriteBytes)
+	require.Equal(t, int64(1<<10), fb.TotalWriteBytesError)
+	require.Equal(t, int64(3<<10), fb.TotalReadBytes)
+	require.Equal(t, int64(512), fb.TotalReadBytesError)
+}
+
+func TestClusterFanoutPrimariesOnlySkipsZeroPrimaryFollower(t *testing.T) {
+	// 2-node RF=2 cluster with a single KV shard so one node owns the open primary
+	// and the second node is a 0-primary follower.
+	tc := newTestTCPCluster(t, 2, 2, 0, 0, 1, nil)
+	ctx := context.Background()
+	leader, _ := tc.raftLeaderAndFollower()
+	require.NotNil(t, leader)
+
+	tbl := leader.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 1)
+	sr, ok := tbl.Shard(tbl.KVShardIDs[0])
+	require.True(t, ok)
+
+	followerID := "n1"
+	if sr.Primary == "n1" {
+		followerID = "n2"
+	}
+	followerNode := tc.nodes[followerID]
+
+	key := makeTenantKVKey(kvstore.KindValue, "solo-tenant", "ns", "k1")
+	for i := range 7 {
+		_, err := tc.storeClient.KVSet(ctx, kvstore.SetReq{
+			Key:   key,
+			Value: []byte(fmt.Sprintf("val-%d", i)),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, err)
+	}
+
+	// Cluster-wide TopK fan-out sends PrimariesOnly=true so the 0-primary follower
+	// returns ShardsIncluded=0 and does not inflate ShardsIncluded to 2.
+	topKRes, err := tc.adminClient.TopK(ctx, followerNode.addr, admin.TopKRequest{
+		TopN: 10,
+		Kind: "kv",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, topKRes.Nodes)
+	require.Equal(t, 1, topKRes.ShardsIncluded)
+	require.Equal(t, int64(7), topKRes.Snapshot.TotalOps)
+
+	// Cluster-wide InspectTenant likewise skips the 0-primary follower.
+	tenantRes, err := tc.adminClient.InspectTenant(ctx, followerNode.addr, admin.TenantRequest{
+		Tenant: "solo-tenant",
+		TopN:   10,
+		Kind:   "kv",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, tenantRes.Nodes)
+	require.Equal(t, 1, tenantRes.ShardsIncluded)
+	require.Equal(t, int64(7), tenantRes.Summary.TotalOps)
+
+	// SingleNode + PrimariesOnly directly against the 0-primary follower returns 0 shards.
+	directFollower, err := tc.adminClient.TopK(ctx, followerNode.addr, admin.TopKRequest{
+		TopN:          10,
+		Kind:          "kv",
+		SingleNode:    true,
+		PrimariesOnly: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, directFollower.Nodes)
+	require.Equal(t, 0, directFollower.ShardsIncluded)
+	require.Equal(t, int64(0), directFollower.Snapshot.TotalOps)
 }

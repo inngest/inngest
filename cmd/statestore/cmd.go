@@ -73,7 +73,9 @@ The first SIGINT or SIGTERM drains primary shard ownership for at most
 /health on --http-addr returns 200 while the node is alive. /ready returns 200
 once the routing table is initialized, the node is registered, and all assigned
 shards are mounted and healthy. With --metrics prometheus, /metrics serves
-Prometheus metrics on --http-addr.`
+Prometheus metrics on --http-addr. JSON /debug/* inspection endpoints are also
+served on --http-addr (unless --disable-debug-http is set) and require Bearer
+or X-Statestore-Auth-Token authentication whenever --auth-token is configured.`
 
 func nodeCommand() *cli.Command {
 	return &cli.Command{
@@ -116,7 +118,12 @@ func nodeCommand() *cli.Command {
 				Name:    "http-addr",
 				Value:   ":8080",
 				Sources: env("HTTP_ADDR"),
-				Usage:   "HTTP address serving /health, /ready, and /metrics. Empty disables the HTTP server.",
+				Usage:   "HTTP address serving /health, /ready, /metrics, and /debug/* (authenticated via --auth-token when set). Empty disables the HTTP server.",
+			},
+			&cli.BoolFlag{
+				Name:    "disable-debug-http",
+				Sources: env("DISABLE_DEBUG_HTTP"),
+				Usage:   "Disable JSON /debug/* inspection endpoints on --http-addr.",
 			},
 			&cli.StringFlag{
 				Name:      "data-dir",
@@ -330,6 +337,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		AdvertiseAddr:     cmd.String("advertise-addr"),
 		RaftAddr:          cmd.String("raft-addr"),
 		HTTPAddr:          cmd.String("http-addr"),
+		DisableDebugHTTP:  cmd.Bool("disable-debug-http"),
 		Pprof:             cmd.Bool("pprof"),
 		Metrics:           cmd.String("metrics"),
 		DataDir:           cmd.String("data-dir"),

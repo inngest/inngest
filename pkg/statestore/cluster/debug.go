@@ -146,12 +146,25 @@ func (n *Node) ShardDebug(shardID uint32) (ShardDebug, bool) {
 	if ms == nil {
 		return ShardDebug{}, false
 	}
-	return n.buildShardDebug(ms, n.currentTable()), true
+	return n.buildShardDebug(ms, n.currentTable(), true), true
 }
 
 // AllShardsDebug returns read-only debug snapshots for every shard mounted on
-// this node, sorted in ascending order by ShardID.
+// this node, sorted in ascending order by ShardID, including Top-5 heavy-hitter
+// lists in each shard's TopKSummary.
 func (n *Node) AllShardsDebug() []ShardDebug {
+	return n.allShardsDebug(true)
+}
+
+// AllShardsDebugLite returns read-only debug snapshots for every shard mounted
+// on this node, sorted in ascending order by ShardID, with summary-only Top-K
+// totals/rates/bins (omitting per-tenant and hot-key lists to keep multi-shard
+// admin responses compact).
+func (n *Node) AllShardsDebugLite() []ShardDebug {
+	return n.allShardsDebug(false)
+}
+
+func (n *Node) allShardsDebug(includeTopKLists bool) []ShardDebug {
 	if n == nil {
 		return nil
 	}
@@ -165,7 +178,7 @@ func (n *Node) AllShardsDebug() []ShardDebug {
 	tbl := n.currentTable()
 	out := make([]ShardDebug, 0, len(replicas))
 	for _, ms := range replicas {
-		out = append(out, n.buildShardDebug(ms, tbl))
+		out = append(out, n.buildShardDebug(ms, tbl, includeTopKLists))
 	}
 	slices.SortFunc(out, func(a, b ShardDebug) int {
 		return cmp.Compare(a.ShardID, b.ShardID)
@@ -173,7 +186,7 @@ func (n *Node) AllShardsDebug() []ShardDebug {
 	return out
 }
 
-func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table) ShardDebug {
+func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bool) ShardDebug {
 	sd := ShardDebug{
 		ShardID: ms.shardID,
 		Kind:    ms.kind.String(),
@@ -252,7 +265,11 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table) ShardDebug {
 	}
 
 	if ms.topk != nil {
-		snap := ms.topk.Snapshot(n.clock.Now(), topk.TopKOptions{TopN: 5})
+		opts := topk.TopKOptions{TopN: 5}
+		if !includeTopKLists {
+			opts = topk.TopKOptions{SummaryOnly: true}
+		}
+		snap := ms.topk.Snapshot(n.clock.Now(), opts)
 		if snap.TotalOps > 0 {
 			sd.TopKSummary = &snap
 		}
@@ -265,8 +282,17 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table) ShardDebug {
 // sampled. When shardID >= 0, only that mounted shard is queried (returning
 // ErrShardNotFound if not mounted). When shardID < 0, open primary shards are
 // queried and merged (falling back to all mounted shards when none are open
-// primaries) so cluster-wide fan-out avoids double-counting followers.
+// primaries).
 func (n *Node) TopK(opts topk.TopKOptions, shardID int) (topk.TopKSnapshot, int, error) {
+	return n.TopKWithMode(opts, shardID, false)
+}
+
+// TopKWithMode returns a rolling heavy-hitter traffic snapshot and the number
+// of shards sampled. When shardID < 0 and primariesOnly is true, only open
+// primary shards are included (returning an empty snapshot and 0 shards on
+// nodes that host no open primaries, preventing follower double-counting and
+// shard-count inflation during cluster-wide fan-out).
+func (n *Node) TopKWithMode(opts topk.TopKOptions, shardID int, primariesOnly bool) (topk.TopKSnapshot, int, error) {
 	if n == nil {
 		return topk.TopKSnapshot{}, 0, ErrReplicaClosed
 	}
@@ -307,6 +333,9 @@ func (n *Node) TopK(opts topk.TopKOptions, shardID int) (topk.TopKSnapshot, int,
 	}
 	selected := openPrimaries
 	if len(selected) == 0 {
+		if primariesOnly {
+			return topk.TopKSnapshot{}, 0, nil
+		}
 		selected = replicas
 	}
 

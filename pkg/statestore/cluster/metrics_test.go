@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -759,4 +761,249 @@ func TestNodeMetricsOverlayFullDegradedSingleCopyAndRetries(t *testing.T) {
 	if got, ok := clusterGaugeValue(t, "inngest_statestore_shards_single_copy", map[string]string{"shard_kind": "kv"}); !ok || got != 0 {
 		t.Fatalf("expected shards_single_copy == 0 after shutdown flush, got %d (ok=%v)", got, ok)
 	}
+}
+
+func TestEstimateLagBytesOverflow(t *testing.T) {
+	tests := []struct {
+		name     string
+		ackedLSN uint64
+		lagLSN   uint64
+		ts       TailStats
+		want     int64
+		minWant  int64
+	}{
+		{
+			name:   "zero lag",
+			lagLSN: 0,
+			ts:     TailStats{Records: 10, Bytes: 1024},
+			want:   0,
+		},
+		{
+			name:   "empty tail",
+			lagLSN: 100,
+			ts:     TailStats{Records: 0, Bytes: 0},
+			want:   0,
+		},
+		{
+			name:     "normal proportional estimate",
+			ackedLSN: 50,
+			lagLSN:   10,
+			ts:       TailStats{MinLSN: 40, Records: 20, Bytes: 4000},
+			want:     2000,
+		},
+		{
+			name:     "acked behind tail min floors to tail bytes",
+			ackedLSN: 5,
+			lagLSN:   2,
+			ts:       TailStats{MinLSN: 10, Records: 100, Bytes: 8192},
+			want:     8192,
+		},
+		{
+			name:     "huge lagLSN times bytes clamps to MaxInt64",
+			ackedLSN: 1,
+			lagLSN:   1 << 40,
+			ts:       TailStats{MinLSN: 10, Records: 1, Bytes: 1 << 30},
+			want:     math.MaxInt64,
+		},
+		{
+			name:     "max uint64 lag clamps to MaxInt64",
+			ackedLSN: 0,
+			lagLSN:   math.MaxUint64,
+			ts:       TailStats{MinLSN: 1, Records: 1, Bytes: 1024},
+			want:     math.MaxInt64,
+		},
+		{
+			name:     "large intermediate product that fits after division does not overflow",
+			ackedLSN: 1,
+			lagLSN:   1 << 45,
+			ts:       TailStats{MinLSN: 1, Records: 1000, Bytes: 1 << 24},
+			minWant:  1 << 58,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := estimateLagBytes(tc.ackedLSN, tc.lagLSN, tc.ts)
+			if tc.minWant > 0 {
+				if got < tc.minWant {
+					t.Fatalf("estimateLagBytes() = %d, want >= %d", got, tc.minWant)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("estimateLagBytes() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOverloadedRejectionMetric(t *testing.T) {
+	clk := sys.NewRealClock()
+	coord := NewMemCoordinator(clk)
+
+	var handlerMu sync.RWMutex
+	var nodeHandler Handler
+
+	srvTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 1,
+		BulkStreamsPerNode:    1,
+		MaxConcurrentHandlers: 1,
+	})
+	addr, err := srvTr.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		handlerMu.RLock()
+		h := nodeHandler
+		handlerMu.RUnlock()
+		if h == nil {
+			return 0, nil, ErrPeerUnavailable
+		}
+		return h(ctx, msgID, payload)
+	})
+	if err != nil {
+		t.Fatalf("tcp listen: %v", err)
+	}
+	t.Cleanup(func() { _ = srvTr.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := coord.Propose(ctx, Command{
+		Type:         CmdInit,
+		RF:           1,
+		NumKVShards:  1,
+		NumRunShards: 0,
+		Nodes: []NodeRow{
+			{ID: "n1", Addr: addr, AZ: "az-a", BootID: "n1-overload-1", Voter: true},
+		},
+	}); err != nil {
+		t.Fatalf("CmdInit: %v", err)
+	}
+
+	node, err := NewNode(NodeConfig{
+		NodeID:         "n1",
+		Addr:           addr,
+		AZ:             "az-a",
+		BootID:         "n1-overload-1",
+		Voter:          true,
+		DataDir:        t.TempDir(),
+		Clock:          clk,
+		Coordinator:    coord,
+		Transport:      srvTr,
+		ReportInterval: 50 * time.Millisecond,
+		KeyTTL:         time.Hour,
+		ClaimTTL:       time.Minute,
+		KVUseMemEngine: true,
+		KVOverlayBytes: 4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	handlerMu.Lock()
+	nodeHandler = node.HandleRPC
+	handlerMu.Unlock()
+	t.Cleanup(func() { _ = node.Close() })
+
+	activeEntered := make(chan struct{}, 1)
+	releaseActive := make(chan struct{})
+	node.SetAdminDebugHandler(func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if string(payload) == "block" {
+			select {
+			case activeEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseActive:
+				return msgID, payload, nil
+			case <-hctx.Done():
+				return 0, nil, hctx.Err()
+			}
+		}
+		return msgID, payload, nil
+	})
+
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	cliTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 1,
+		BulkStreamsPerNode:    1,
+	})
+	t.Cleanup(func() { _ = cliTr.Close() })
+
+	// Warm up the control stream connection.
+	if _, _, err := cliTr.Call(ctx, addr, MsgAdminStatus, []byte("warm")); err != nil {
+		t.Fatalf("warmup Call: %v", err)
+	}
+
+	beforeOverloaded, _ := clusterMetricValue(t, "inngest_statestore_rejections_total", map[string]string{
+		"shard_kind": "transport",
+		"reason":     "overloaded",
+	})
+
+	// Occupy the single concurrent handler slot.
+	activeDone := make(chan error, 1)
+	go func() {
+		_, _, callErr := cliTr.Call(ctx, addr, MsgAdminStatus, []byte("block"))
+		activeDone <- callErr
+	}()
+	select {
+	case <-activeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocking handler to enter")
+	}
+
+	// Flood more requests than the 256-slot pending queue so tcp.Transport
+	// rejects overflow requests with tcp.ErrOverloaded.
+	const totalBurst = 272
+	burstCtx, cancelBurst := context.WithCancel(ctx)
+	var (
+		overloadedErrs atomic.Int64
+		burstWG        sync.WaitGroup
+	)
+	for range totalBurst {
+		burstWG.Add(1)
+		go func() {
+			defer burstWG.Done()
+			_, _, callErr := cliTr.Call(burstCtx, addr, MsgAdminStatus, []byte("burst"))
+			if errors.Is(callErr, tcp.ErrOverloaded) {
+				overloadedErrs.Add(1)
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for overloadedErrs.Load() < 8 {
+		if time.Now().After(deadline) {
+			cancelBurst()
+			close(releaseActive)
+			burstWG.Wait()
+			t.Fatalf("timed out waiting for tcp.ErrOverloaded rejections; got %d (transport snapshot=%+v)", overloadedErrs.Load(), srvTr.MetricsSnapshot())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Flush metrics on the real Node and verify statestore_rejections_total{reason="overloaded"} incremented.
+	node.FlushMetrics(ctx, true)
+
+	gotOverloaded, found := clusterMetricValue(t, "inngest_statestore_rejections_total", map[string]string{
+		"shard_kind": "transport",
+		"reason":     "overloaded",
+	})
+	if !found || gotOverloaded <= beforeOverloaded {
+		t.Fatalf("expected inngest_statestore_rejections_total{shard_kind=transport,reason=overloaded} > %d, got %d (found=%v, errCount=%d)",
+			beforeOverloaded, gotOverloaded, found, overloadedErrs.Load())
+	}
+	if delta := gotOverloaded - beforeOverloaded; delta < 8 {
+		t.Fatalf("expected overloaded rejection delta >= 8, got %d", delta)
+	}
+
+	assertLowCardinalityTags(t)
+
+	// Cleanly release the blocked handler and pending calls.
+	cancelBurst()
+	close(releaseActive)
+	if err := <-activeDone; err != nil {
+		t.Fatalf("active blocker Call: %v", err)
+	}
+	burstWG.Wait()
 }

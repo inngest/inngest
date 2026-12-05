@@ -122,31 +122,38 @@ func TestHeavyHitterAccuracy(t *testing.T) {
 	topWB := snap.TopTenantsByWriteBytes[0]
 	require.Equal(t, giantWriter, topWB.Tenant)
 	require.Equal(t, "kv", topWB.ShardKind)
-	require.GreaterOrEqual(t, topWB.EstWriteBytes-topWB.EstWriteBytesError, int64(10*eightMiB))
+	require.Equal(t, int64(10*eightMiB), topWB.EstWriteBytes)
+	require.Greater(t, topWB.EstWriteBytesError, int64(0))
+	require.Equal(t, topWB.EstOps, topWB.EstReads+topWB.EstWrites)
 	require.Equal(t, int64(eightMiB), topWB.MaxPayloadBytes)
-	require.Greater(t, topWB.EstWriteBytesPerSec, float64(10*eightMiB)/61.0)
+	require.InDelta(t, float64(10*eightMiB)/60.0, topWB.EstWriteBytesPerSec, 1e-6)
 
 	// TopTenantsByOps #1 must be hotReader.
 	require.NotEmpty(t, snap.TopTenantsByOps)
 	topOps := snap.TopTenantsByOps[0]
 	require.Equal(t, hotReader, topOps.Tenant)
-	require.GreaterOrEqual(t, topOps.EstOps-topOps.EstOpsError, int64(5000))
+	require.Equal(t, int64(5000), topOps.EstOps)
+	require.Greater(t, topOps.EstOpsError, int64(0))
 	require.Equal(t, int64(5000), topOps.EstReads)
+	require.Equal(t, topOps.EstOps, topOps.EstReads+topOps.EstWrites)
 	require.InDelta(t, float64(topOps.EstOps)/60.0, topOps.EstRPS, 1e-6)
 
 	// TopTenantsByReadBytes #1 must be hotReader.
 	require.NotEmpty(t, snap.TopTenantsByReadBytes)
 	topRB := snap.TopTenantsByReadBytes[0]
 	require.Equal(t, hotReader, topRB.Tenant)
-	require.GreaterOrEqual(t, topRB.EstReadBytes-topRB.EstReadBytesError, int64(5000*512))
+	require.Equal(t, int64(5000*512), topRB.EstReadBytes)
+	require.Greater(t, topRB.EstReadBytesError, int64(0))
+	require.Equal(t, topRB.EstOps, topRB.EstReads+topRB.EstWrites)
 
 	// TopTenantsByErrors #1 must be errTenant with LastErrReason == "overlay_full".
 	require.NotEmpty(t, snap.TopTenantsByErrors)
 	topErr := snap.TopTenantsByErrors[0]
 	require.Equal(t, errTenant, topErr.Tenant)
-	require.GreaterOrEqual(t, topErr.EstErrors-topErr.EstErrorsError, int64(250))
+	require.Equal(t, int64(250), topErr.EstErrors)
+	require.Greater(t, topErr.EstErrorsError, int64(0))
 	require.Equal(t, "overlay_full", topErr.LastErrReason)
-	require.Greater(t, topErr.EstErrorRPS, 4.0)
+	require.InDelta(t, 250.0/60.0, topErr.EstErrorRPS, 1e-6)
 
 	// TopHotKeys #1 must be super-hot-key (1000 hits vs 80 hits for other read keys).
 	require.NotEmpty(t, snap.TopHotKeys)
@@ -154,7 +161,9 @@ func TestHeavyHitterAccuracy(t *testing.T) {
 	require.Equal(t, hotReader, topKey.Tenant)
 	require.Equal(t, "cache", topKey.Namespace)
 	require.Equal(t, "super-hot-key", topKey.Key)
-	require.GreaterOrEqual(t, topKey.EstOps-topKey.EstOpsError, int64(1000))
+	require.Equal(t, int64(1000), topKey.EstOps)
+	require.Greater(t, topKey.EstOpsError, int64(0))
+	require.InDelta(t, 1000.0/60.0, topKey.EstRPS, 1e-6)
 
 	// Verify JSON marshaling round-trips cleanly.
 	raw, err := json.Marshal(snap)
@@ -644,4 +653,208 @@ func TestConcurrentRaceStress(t *testing.T) {
 
 	snap := tr.Snapshot(time.Now(), TopKOptions{TopN: 10})
 	require.GreaterOrEqual(t, snap.WindowSeconds, 0.0)
+}
+
+func TestSpaceSavingObservedVsUpperBoundHighCardinality(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	const (
+		numShards         = 18
+		backgroundTenants = 160 // > 2x topKCapacity (64) to trigger heavy evictions on every shard
+		heavyReadsPerShd  = 200
+		heavyWritesPerShd = 100
+		heavyOpsPerShd    = heavyReadsPerShd + heavyWritesPerShd
+		heavyTenant       = "tenant-heavy-steady"
+		heavyKey          = "hot-key-steady"
+	)
+
+	snaps := make([]TopKSnapshot, 0, numShards)
+	for s := 0; s < numShards; s++ {
+		tr := NewTracker(TrackerOptions{Now: t0})
+
+		// First saturate the 64-slot sketches with 160 distinct background tenants
+		// doing 50 ops each so evictions accumulate substantial Space-Saving error.
+		for i := 0; i < backgroundTenants; i++ {
+			tenant := fmt.Sprintf("bg-tenant-%03d", i)
+			for j := 0; j < 25; j++ {
+				tr.Record(t0.Add(time.Second), Event{
+					Tenant:    tenant,
+					Namespace: "ns",
+					Key:       fmt.Sprintf("bg-rkey-%03d", i),
+					ShardKind: "kv",
+					Op:        "kv_get",
+					IsWrite:   false,
+					ReadBytes: 128,
+				})
+				tr.Record(t0.Add(time.Second), Event{
+					Tenant:     tenant,
+					Namespace:  "ns",
+					Key:        fmt.Sprintf("bg-wkey-%03d", i),
+					ShardKind:  "kv",
+					Op:         "kv_set",
+					IsWrite:    true,
+					WriteBytes: 256,
+				})
+			}
+		}
+
+		// Now add the heavy tenant AFTER evictions are active so it inherits a
+		// non-zero Space-Saving upper-bound error on every single shard.
+		for j := 0; j < heavyReadsPerShd; j++ {
+			tr.Record(t0.Add(10*time.Second), Event{
+				Tenant:    heavyTenant,
+				Namespace: "cache",
+				Key:       heavyKey,
+				ShardKind: "kv",
+				Op:        "kv_get",
+				IsWrite:   false,
+				ReadBytes: 512,
+			})
+		}
+		for j := 0; j < heavyWritesPerShd; j++ {
+			tr.Record(t0.Add(10*time.Second), Event{
+				Tenant:     heavyTenant,
+				Namespace:  "cache",
+				Key:        heavyKey,
+				ShardKind:  "kv",
+				Op:         "kv_set",
+				IsWrite:    true,
+				WriteBytes: 1024,
+			})
+		}
+
+		snap := tr.Snapshot(t0.Add(60*time.Second), TopKOptions{TopN: 20})
+		for _, e := range snap.TopTenantsByOps {
+			require.Equal(t, e.EstReads+e.EstWrites, e.EstOps, "shard %d tenant %s: EstOps must equal EstReads+EstWrites", s, e.Tenant)
+			require.InDelta(t, float64(e.EstOps)/60.0, e.EstRPS, 1e-6)
+		}
+		for _, e := range snap.TopTenantsByWriteBytes {
+			require.Equal(t, e.EstReads+e.EstWrites, e.EstOps)
+			require.InDelta(t, float64(e.EstWriteBytes)/60.0, e.EstWriteBytesPerSec, 1e-6)
+		}
+		for _, e := range snap.TopTenantsByReadBytes {
+			require.Equal(t, e.EstReads+e.EstWrites, e.EstOps)
+			require.InDelta(t, float64(e.EstReadBytes)/60.0, e.EstReadBytesPerSec, 1e-6)
+		}
+		require.NotEmpty(t, snap.TopTenantsByOps)
+		require.Equal(t, heavyTenant, snap.TopTenantsByOps[0].Tenant)
+		require.Equal(t, int64(heavyOpsPerShd), snap.TopTenantsByOps[0].EstOps)
+		require.Greater(t, snap.TopTenantsByOps[0].EstOpsError, int64(0))
+
+		require.NotEmpty(t, snap.TopHotKeys)
+		require.Equal(t, heavyKey, snap.TopHotKeys[0].Key)
+		require.Equal(t, int64(heavyOpsPerShd), snap.TopHotKeys[0].EstOps)
+		require.Greater(t, snap.TopHotKeys[0].EstOpsError, int64(0))
+
+		snaps = append(snaps, snap)
+	}
+
+	merged := MergeTopK(snaps, TopKOptions{TopN: 20})
+	require.NotEmpty(t, merged.TopTenantsByOps)
+	for _, e := range merged.TopTenantsByOps {
+		require.Equal(t, e.EstReads+e.EstWrites, e.EstOps, "merged tenant %s: EstOps must equal EstReads+EstWrites", e.Tenant)
+		require.InDelta(t, float64(e.EstOps)/60.0, e.EstRPS, 1e-6)
+	}
+
+	top := merged.TopTenantsByOps[0]
+	expectedHeavyOps := int64(numShards * heavyOpsPerShd)
+	require.Equal(t, heavyTenant, top.Tenant)
+	// Merged observed ops must match the true 5,400 ops without eviction error inflation.
+	require.Equal(t, expectedHeavyOps, top.EstOps)
+	require.Equal(t, int64(numShards*heavyReadsPerShd), top.EstReads)
+	require.Equal(t, int64(numShards*heavyWritesPerShd), top.EstWrites)
+	require.Greater(t, top.EstOpsError, int64(0))
+	require.InDelta(t, float64(expectedHeavyOps)/60.0, top.EstRPS, 1e-6)
+	require.LessOrEqual(t, top.EstOps, merged.TotalOps)
+
+	// True count lies in [EstOps, EstOps + EstOpsError] for hot keys too.
+	require.NotEmpty(t, merged.TopHotKeys)
+	topKey := merged.TopHotKeys[0]
+	require.Equal(t, heavyKey, topKey.Key)
+	require.Equal(t, expectedHeavyOps, topKey.EstOps)
+	require.Greater(t, topKey.EstOpsError, int64(0))
+	require.InDelta(t, float64(expectedHeavyOps)/60.0, topKey.EstRPS, 1e-6)
+}
+
+func TestShouldSampleRecordSampledAndSummaryOnly(t *testing.T) {
+	var nilTr *Tracker
+	w, ok := nilTr.ShouldSample(false)
+	require.False(t, ok)
+	require.Zero(t, w)
+	nilTr.RecordSampled(time.Now(), Event{Tenant: "t"}, 1)
+
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tr := NewTracker(TrackerOptions{
+		Now:             t0,
+		SampleRate:      16,
+		ErrorSampleRate: 1,
+	})
+
+	sampled := 0
+	for i := 0; i < 64; i++ {
+		weight, selected := tr.ShouldSample(false)
+		if selected {
+			require.Equal(t, int64(16), weight)
+			sampled++
+			tr.RecordSampled(t0.Add(time.Second), Event{
+				Tenant:     "t-fast",
+				Namespace:  "ns",
+				Key:        "k1",
+				ShardKind:  "kv",
+				IsWrite:    true,
+				WriteBytes: 256,
+			}, weight)
+		} else {
+			require.Zero(t, weight)
+		}
+	}
+	require.Equal(t, 4, sampled)
+
+	// Errors are always sampled with weight 1 when ErrorSampleRate == 1.
+	for i := 0; i < 5; i++ {
+		weight, selected := tr.ShouldSample(true)
+		require.True(t, selected)
+		require.Equal(t, int64(1), weight)
+		tr.RecordSampled(t0.Add(2*time.Second), Event{
+			Tenant:    "t-fast",
+			Namespace: "ns",
+			Key:       "k1",
+			ShardKind: "kv",
+			IsWrite:   true,
+			IsError:   true,
+			ErrReason: "overlay_full",
+		}, weight)
+	}
+
+	full := tr.Snapshot(t0.Add(10*time.Second), TopKOptions{TopN: 10})
+	require.Equal(t, int64(69), full.TotalOps)
+	require.Equal(t, int64(5), full.TotalErrors)
+	require.Equal(t, int64(64*256), full.TotalWriteBytes)
+	require.Len(t, full.TopTenantsByOps, 1)
+	require.Equal(t, int64(69), full.TopTenantsByOps[0].EstOps)
+	require.Equal(t, int64(9), full.TopTenantsByOps[0].Samples)
+
+	// SummaryOnly preserves totals, rates, bins, and cardinality while omitting lists.
+	summary := tr.Snapshot(t0.Add(10*time.Second), TopKOptions{SummaryOnly: true})
+	require.Equal(t, full.TotalOps, summary.TotalOps)
+	require.Equal(t, full.TotalWrites, summary.TotalWrites)
+	require.Equal(t, full.TotalErrors, summary.TotalErrors)
+	require.Equal(t, full.TotalWriteBytes, summary.TotalWriteBytes)
+	require.Equal(t, full.RollingUniqueKeys, summary.RollingUniqueKeys)
+	require.Equal(t, full.PayloadBytesBins, summary.PayloadBytesBins)
+	require.Nil(t, summary.TopTenantsByOps)
+	require.Nil(t, summary.TopTenantsByWriteBytes)
+	require.Nil(t, summary.TopTenantsByReadBytes)
+	require.Nil(t, summary.TopTenantsByErrors)
+	require.Nil(t, summary.TopHotKeys)
+
+	mergedSummary := MergeTopK([]TopKSnapshot{full, full}, TopKOptions{SummaryOnly: true})
+	require.Equal(t, 2*full.TotalOps, mergedSummary.TotalOps)
+	require.Nil(t, mergedSummary.TopTenantsByOps)
+	require.Nil(t, mergedSummary.TopHotKeys)
+
+	// Verify ShouldSample allocates zero memory.
+	allocs := testing.AllocsPerRun(1000, func() {
+		_, _ = tr.ShouldSample(false)
+	})
+	require.Zero(t, allocs)
 }

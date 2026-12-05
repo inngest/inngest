@@ -14,8 +14,10 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -66,6 +68,7 @@ func startTestStoreForCLI(t *testing.T, authToken string) (*clusterfx.Store, str
 		StepInterval:      100 * time.Millisecond,
 		Metrics:           clusterfx.MetricsNone,
 		AuthToken:         authToken,
+		TopKSampleRate:    1,
 		EngineOpts:        smallEngineOptsForCLI(),
 		TuneRaft:          fastRaftForCLI,
 		Logger:            logger.VoidLogger(),
@@ -288,6 +291,14 @@ func TestStatusAndDebugCLICommands(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 2, code)
 
+	_, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "topk", "--shard", "0")
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+
+	_, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "tenant", tenantID, "--shard", "0")
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+
 	// 9. debug tenant (positional & --tenant flag, human & JSON)
 	out, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "tenant", tenantID)
 	require.NoError(t, err)
@@ -357,4 +368,63 @@ func TestDebugCLIAuthTokenFlag(t *testing.T) {
 	var resp admin.StatusResponse
 	require.NoError(t, json.Unmarshal([]byte(out), &resp))
 	require.Equal(t, "cli-debug-node-1", resp.Status.NodeID)
+}
+
+func TestDebugCLIReadyNotReadyReturnsExitCode1(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	clk := sys.NewRealClock()
+	coord := cluster.NewMemCoordinator(clk)
+
+	tr := tcp.New(tcp.Config{ControlStreamsPerNode: 2, BulkStreamsPerNode: 2})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	var node *cluster.Node
+	addr, err := tr.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if node == nil {
+			return 0, nil, cluster.ErrPeerUnavailable
+		}
+		return node.HandleRPC(ctx, msgID, payload)
+	})
+	require.NoError(t, err)
+
+	node, err = cluster.NewNode(cluster.NodeConfig{
+		NodeID:         "draining-node-1",
+		Addr:           addr,
+		BootID:         "boot-1",
+		DataDir:        t.TempDir(),
+		Clock:          clk,
+		Coordinator:    coord,
+		Transport:      tr,
+		KeyTTL:         time.Hour,
+		ClaimTTL:       time.Minute,
+		EngineOpts:     smallEngineOptsForCLI(),
+		KVUseMemEngine: true,
+		TopKSampleRate: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+
+	admin.NewServer(node, nil, func() (bool, map[string]any) {
+		return false, map[string]any{
+			"status":   "not_ready",
+			"draining": true,
+			"reason":   "node is draining",
+		}
+	}).Register()
+
+	// Text mode renders the not-ready diagnostic and exits with code 1.
+	out, code, err := runStatestoreCLI(t, "--node-addr", addr, "debug", "ready")
+	require.Error(t, err)
+	require.Equal(t, 1, code)
+	require.Contains(t, out, "draining-node-1 is not ready: node is draining")
+
+	// JSON mode still outputs valid JSON with ready=false and exits with code 1.
+	out, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "ready", "--json")
+	require.Error(t, err)
+	require.Equal(t, 1, code)
+	var readyResp admin.ReadyResponse
+	require.NoError(t, json.Unmarshal([]byte(out), &readyResp), "output must remain valid JSON:\n%s", out)
+	require.False(t, readyResp.Ready)
+	require.Equal(t, "draining-node-1", readyResp.NodeID)
+	require.Equal(t, "node is draining", readyResp.Reason)
 }

@@ -68,9 +68,27 @@ func debugCommand() *cli.Command {
 			{
 				Name:  "ready",
 				Usage: "Show whether the node is ready and diagnostic details, as /ready does.",
-				Action: debugAction(func(ctx context.Context, cl *admin.Client, target string, _ *cli.Command) (admin.ReadyResponse, error) {
-					return cl.Ready(ctx, target)
-				}, admin.RenderReady),
+				Action: func(ctx context.Context, cmd *cli.Command) error {
+					cl, target, err := targetClient(cmd)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = cl.Close() }()
+
+					callCtx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
+					defer cancel()
+					resp, err := cl.Ready(callCtx, target)
+					if err != nil {
+						return err
+					}
+					if err := admin.RenderReady(outWriter(cmd), resp, asJSON(cmd)); err != nil {
+						return err
+					}
+					if !resp.Ready {
+						return cli.Exit("", 1)
+					}
+					return nil
+				},
 			},
 			debugTopKCommand(),
 			debugTenantCommand(),
@@ -229,8 +247,8 @@ func parseTopKRequestFlags(cmd *cli.Command) (admin.TopKRequest, error) {
 		return admin.TopKRequest{}, cli.Exit("--top must be > 0", 2)
 	}
 	shard := cmd.Int("shard")
-	if shard < -1 {
-		return admin.TopKRequest{}, cli.Exit("--shard must be >= -1", 2)
+	if shard < -1 || shard == 0 {
+		return admin.TopKRequest{}, cli.Exit("--shard must be -1 (all primary shards) or >= 1", 2)
 	}
 	kind := strings.TrimSpace(cmd.String("kind"))
 	if kind != "" {

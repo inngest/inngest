@@ -131,12 +131,18 @@ type TopKOptions struct {
 	Tenant string `json:"tenant,omitempty"`
 	// ShardKind filters all Top-K lists to that shard kind when non-empty.
 	ShardKind string `json:"shard_kind,omitempty"`
+	// SummaryOnly omits the per-tenant and hot-key heavy-hitter lists,
+	// returning only aggregate totals, rates, cardinality, and payload bins.
+	SummaryOnly bool `json:"summary_only,omitempty"`
 }
 
 // TenantTrafficEntry is one tenant (scoped by ShardKind) in a rolling Top-K
-// traffic sketch. Space-Saving guarantees that the observed weight for the
-// list's ranking dimension lies in [Est - EstError, Est]; Samples is the raw
-// sample count observed since the entry entered the sketch.
+// traffic sketch. EstOps, EstWriteBytes, EstReadBytes, and EstErrors report
+// guaranteed observed counts (so EstOps == EstReads + EstWrites always holds),
+// and the corresponding *Error fields report the Space-Saving upper-bound
+// error, so the true weight for the list's ranking dimension lies in
+// [Est, Est + EstError]. Samples is the raw sample count observed since the
+// entry entered the sketch.
 type TenantTrafficEntry struct {
 	Tenant              string  `json:"tenant"`
 	ShardKind           string  `json:"shard_kind,omitempty"`
@@ -161,7 +167,10 @@ type TenantTrafficEntry struct {
 	LastErrReason       string  `json:"last_err_reason,omitempty"`
 }
 
-// HotKeyEntry is one hot key in the rolling Top-K traffic sketch.
+// HotKeyEntry is one hot key in the rolling Top-K traffic sketch. EstOps
+// reports the guaranteed observed op count since the entry entered the sketch
+// and EstOpsError reports the Space-Saving upper-bound error, so the true op
+// count lies in [EstOps, EstOps + EstOpsError].
 type HotKeyEntry struct {
 	Tenant              string  `json:"tenant"`
 	Namespace           string  `json:"namespace,omitempty"`
@@ -314,8 +323,9 @@ func (s *tenantSketch) add(key tenantKey, primaryDelta int64, delta tenantDelta)
 
 type hotKeyEntry struct {
 	key        hotKey
-	ops        int64
-	opsErr     int64
+	primary    int64 // Space-Saving upper bound (ops + opsErr) used for eviction ordering
+	ops        int64 // guaranteed observed ops since entry entered sketch
+	opsErr     int64 // Space-Saving upper-bound error inherited on eviction
 	readBytes  int64
 	writeBytes int64
 	errors     int64
@@ -331,6 +341,7 @@ func (s *hotKeySketch) add(key hotKey, opsDelta, readBytesDelta, writeBytesDelta
 	for i := 0; i < s.n; i++ {
 		if s.entries[i].key == key {
 			e := &s.entries[i]
+			e.primary += opsDelta
 			e.ops += opsDelta
 			e.readBytes += readBytesDelta
 			e.writeBytes += writeBytesDelta
@@ -342,6 +353,7 @@ func (s *hotKeySketch) add(key hotKey, opsDelta, readBytesDelta, writeBytesDelta
 	if s.n < topKCapacity {
 		s.entries[s.n] = hotKeyEntry{
 			key:        key,
+			primary:    opsDelta,
 			ops:        opsDelta,
 			readBytes:  readBytesDelta,
 			writeBytes: writeBytesDelta,
@@ -353,15 +365,16 @@ func (s *hotKeySketch) add(key hotKey, opsDelta, readBytesDelta, writeBytesDelta
 	}
 	minIdx := 0
 	for i := 1; i < topKCapacity; i++ {
-		if s.entries[i].ops < s.entries[minIdx].ops ||
-			(s.entries[i].ops == s.entries[minIdx].ops && s.entries[i].errors < s.entries[minIdx].errors) {
+		if s.entries[i].primary < s.entries[minIdx].primary ||
+			(s.entries[i].primary == s.entries[minIdx].primary && s.entries[i].errors < s.entries[minIdx].errors) {
 			minIdx = i
 		}
 	}
-	inherited := s.entries[minIdx].ops
+	inherited := s.entries[minIdx].primary
 	s.entries[minIdx] = hotKeyEntry{
 		key:        key,
-		ops:        inherited + opsDelta,
+		primary:    inherited + opsDelta,
+		ops:        opsDelta,
 		opsErr:     inherited,
 		readBytes:  readBytesDelta,
 		writeBytes: writeBytesDelta,
@@ -533,26 +546,62 @@ func (t *Tracker) rotateLocked(nowMS int64) {
 	}
 }
 
-// Record ingests a single statestore operation into the rolling window.
+// ShouldSample decides lock-free whether an operation should be recorded into
+// the Tracker. When selected, it returns the sample weight (> 0) and true;
+// when skipped, it returns (0, false) without acquiring locks or reading a clock.
+// Callers on hot paths can gate string formatting and clock reads behind
+// ShouldSample and pass the returned weight to RecordSampled.
+func (t *Tracker) ShouldSample(isError bool) (weight int64, ok bool) {
+	if t == nil {
+		return 0, false
+	}
+	if isError {
+		if t.errorSampleRate <= 1 {
+			return 1, true
+		}
+		if (t.errSeq.Add(1)-1)%uint64(t.errorSampleRate) != 0 {
+			return 0, false
+		}
+		return t.errorSampleRate, true
+	}
+	if t.sampleRate <= 1 {
+		return 1, true
+	}
+	if (t.sampleSeq.Add(1)-1)%uint64(t.sampleRate) != 0 {
+		return 0, false
+	}
+	return t.sampleRate, true
+}
+
+// Record ingests a single statestore operation into the rolling window,
+// applying the tracker's configured sampling rates.
 // Safe for concurrent callers; performs zero heap allocations in steady state.
 func (t *Tracker) Record(now time.Time, ev Event) {
 	if t == nil {
 		return
 	}
-
-	var weight int64
-	if ev.IsError {
-		if t.errorSampleRate > 1 && (t.errSeq.Add(1)-1)%uint64(t.errorSampleRate) != 0 {
-			return
-		}
-		weight = t.errorSampleRate
-	} else {
-		if t.sampleRate > 1 && (t.sampleSeq.Add(1)-1)%uint64(t.sampleRate) != 0 {
-			return
-		}
-		weight = t.sampleRate
+	weight, ok := t.ShouldSample(ev.IsError)
+	if !ok {
+		return
 	}
+	t.recordWithWeight(now, ev, weight)
+}
 
+// RecordSampled ingests a pre-sampled statestore operation with the given
+// positive sample weight (typically obtained from ShouldSample). If weight <= 0
+// it defaults to 1. Safe for concurrent callers; performs zero heap allocations
+// in steady state.
+func (t *Tracker) RecordSampled(now time.Time, ev Event, weight int64) {
+	if t == nil {
+		return
+	}
+	if weight <= 0 {
+		weight = 1
+	}
+	t.recordWithWeight(now, ev, weight)
+}
+
+func (t *Tracker) recordWithWeight(now time.Time, ev Event, weight int64) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -660,7 +709,6 @@ const (
 )
 
 type tenantAccum struct {
-	primary         int64
 	primaryErr      int64
 	ops             int64
 	reads           int64
@@ -693,7 +741,6 @@ func buildTenantEntries(cur, prev *tenantSketch, hasPrev bool, mode rankMode, op
 				continue
 			}
 			a := accMap[e.key]
-			a.primary += e.primary
 			a.primaryErr += e.primaryErr
 			a.ops += e.ops
 			a.reads += e.reads
@@ -739,16 +786,12 @@ func buildTenantEntries(cur, prev *tenantSketch, hasPrev bool, mode rankMode, op
 		}
 		switch mode {
 		case rankByOps:
-			entry.EstOps = a.primary
 			entry.EstOpsError = a.primaryErr
 		case rankByWriteBytes:
-			entry.EstWriteBytes = a.primary
 			entry.EstWriteBytesError = a.primaryErr
 		case rankByReadBytes:
-			entry.EstReadBytes = a.primary
 			entry.EstReadBytesError = a.primaryErr
 		case rankByErrors:
-			entry.EstErrors = a.primary
 			entry.EstErrorsError = a.primaryErr
 		}
 		computeTenantRates(&entry, windowSec)
@@ -847,6 +890,10 @@ func (t *Tracker) Snapshot(now time.Time, opts TopKOptions) TopKSnapshot {
 	snap.EstWriteBytesPerSec = float64(snap.TotalWriteBytes) / windowSec
 	snap.EstReadBytesPerSec = float64(snap.TotalReadBytes) / windowSec
 	snap.EstErrorRPS = float64(snap.TotalErrors) / windowSec
+
+	if opts.SummaryOnly {
+		return snap
+	}
 
 	snap.TopTenantsByOps = buildTenantEntries(&cur.tenantsByOps, &prev.tenantsByOps, hasPrev, rankByOps, opts, topN, windowSec)
 	snap.TopTenantsByWriteBytes = buildTenantEntries(&cur.tenantsByWriteBytes, &prev.tenantsByWriteBytes, hasPrev, rankByWriteBytes, opts, topN, windowSec)
@@ -1005,6 +1052,10 @@ func MergeTopK(snaps []TopKSnapshot, opts TopKOptions) TopKSnapshot {
 			out.MaxPayloadBytes = s.MaxPayloadBytes
 		}
 
+		if opts.SummaryOnly {
+			continue
+		}
+
 		mergeTenantList(byOps, s.TopTenantsByOps, opts)
 		mergeTenantList(byWriteBytes, s.TopTenantsByWriteBytes, opts)
 		mergeTenantList(byReadBytes, s.TopTenantsByReadBytes, opts)
@@ -1047,6 +1098,10 @@ func MergeTopK(snaps []TopKSnapshot, opts TopKOptions) TopKSnapshot {
 	out.EstReadBytesPerSec = float64(out.TotalReadBytes) / rateWindow
 	out.EstErrorRPS = float64(out.TotalErrors) / rateWindow
 
+	if opts.SummaryOnly {
+		return out
+	}
+
 	out.TopTenantsByOps = finalizeTenantList(byOps, rankByOps, topN, rateWindow)
 	out.TopTenantsByWriteBytes = finalizeTenantList(byWriteBytes, rankByWriteBytes, topN, rateWindow)
 	out.TopTenantsByReadBytes = finalizeTenantList(byReadBytes, rankByReadBytes, topN, rateWindow)
@@ -1068,15 +1123,15 @@ func MergeTopK(snaps []TopKSnapshot, opts TopKOptions) TopKSnapshot {
 	return out
 }
 
-func compareLowerBound(aVal, aErr, aSamples, bVal, bErr, bSamples int64) int {
-	// Rank by guaranteed lower bound (val - err) first so a quiet key that
-	// just evicted a busy slot cannot outrank genuinely heavy keys.
-	aMin := aVal - aErr
-	bMin := bVal - bErr
-	if c := cmp.Compare(bMin, aMin); c != 0 {
+func compareObserved(aVal, aErr, aSamples, bVal, bErr, bSamples int64) int {
+	// Rank by guaranteed observed count first so a quiet key that just evicted
+	// a busy slot cannot outrank genuinely heavy keys. When observed counts tie,
+	// break ties by the Space-Saving upper bound (val + err, equivalent to
+	// comparing err without overflow risk) and then raw sample count.
+	if c := cmp.Compare(bVal, aVal); c != 0 {
 		return c
 	}
-	if c := cmp.Compare(bVal, aVal); c != 0 {
+	if c := cmp.Compare(bErr, aErr); c != 0 {
 		return c
 	}
 	return cmp.Compare(bSamples, aSamples)
@@ -1087,13 +1142,13 @@ func sortTenantEntries(s []TenantTrafficEntry, mode rankMode) {
 		var c int
 		switch mode {
 		case rankByOps:
-			c = compareLowerBound(a.EstOps, a.EstOpsError, a.Samples, b.EstOps, b.EstOpsError, b.Samples)
+			c = compareObserved(a.EstOps, a.EstOpsError, a.Samples, b.EstOps, b.EstOpsError, b.Samples)
 		case rankByWriteBytes:
-			c = compareLowerBound(a.EstWriteBytes, a.EstWriteBytesError, a.Samples, b.EstWriteBytes, b.EstWriteBytesError, b.Samples)
+			c = compareObserved(a.EstWriteBytes, a.EstWriteBytesError, a.Samples, b.EstWriteBytes, b.EstWriteBytesError, b.Samples)
 		case rankByReadBytes:
-			c = compareLowerBound(a.EstReadBytes, a.EstReadBytesError, a.Samples, b.EstReadBytes, b.EstReadBytesError, b.Samples)
+			c = compareObserved(a.EstReadBytes, a.EstReadBytesError, a.Samples, b.EstReadBytes, b.EstReadBytesError, b.Samples)
 		case rankByErrors:
-			c = compareLowerBound(a.EstErrors, a.EstErrorsError, a.Samples, b.EstErrors, b.EstErrorsError, b.Samples)
+			c = compareObserved(a.EstErrors, a.EstErrorsError, a.Samples, b.EstErrors, b.EstErrorsError, b.Samples)
 		}
 		if c != 0 {
 			return c
@@ -1107,7 +1162,7 @@ func sortTenantEntries(s []TenantTrafficEntry, mode rankMode) {
 
 func sortHotKeys(s []HotKeyEntry) {
 	slices.SortFunc(s, func(a, b HotKeyEntry) int {
-		if c := compareLowerBound(a.EstOps, a.EstOpsError, a.Samples, b.EstOps, b.EstOpsError, b.Samples); c != 0 {
+		if c := compareObserved(a.EstOps, a.EstOpsError, a.Samples, b.EstOps, b.EstOpsError, b.Samples); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(b.EstErrors, a.EstErrors); c != 0 {

@@ -32,6 +32,7 @@ func TestAdminServerWiredOverTCP(t *testing.T) {
 		ReportInterval:    50 * time.Millisecond,
 		StepInterval:      100 * time.Millisecond,
 		Metrics:           MetricsNone,
+		TopKSampleRate:    1,
 		EngineOpts:        testEngineOpts(),
 		TuneRaft:          fastTestRaft,
 		Logger:            logger.VoidLogger(),

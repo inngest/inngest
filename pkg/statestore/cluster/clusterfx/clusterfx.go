@@ -85,8 +85,13 @@ type Config struct {
 	RaftAddr string
 	// HTTPAddr is the TCP address for the HTTP server serving /health, /ready,
 	// /metrics, JSON /debug/* inspection endpoints, and optional /debug/pprof.
-	// Empty disables the HTTP server.
+	// Empty disables the HTTP server. When AuthToken or AcceptedAuthTokens is
+	// configured, /debug/* endpoints require a matching Bearer or
+	// X-Statestore-Auth-Token header.
 	HTTPAddr string
+	// DisableDebugHTTP disables registering the JSON /debug/* inspection
+	// endpoints on HTTPAddr (/health, /ready, and /metrics remain unaffected).
+	DisableDebugHTTP bool
 	// Pprof enables /debug/pprof endpoints on HTTPAddr.
 	Pprof bool
 	// Metrics controls metrics exposition (MetricsNone, MetricsPrometheus, or
@@ -174,6 +179,7 @@ type Config struct {
 	MetricsInterval time.Duration
 	WALSegmentBytes int64
 	DisableLZ4WAL   bool
+	TopKSampleRate  int64
 	EngineOpts      []engine.Option
 	TuneRaft        func(*raft.Config)
 	SkipDrain       bool
@@ -301,6 +307,9 @@ func (c Config) Validate() error {
 	}
 	if c.WALSegmentBytes < 0 {
 		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
+	}
+	if c.TopKSampleRate < 0 {
+		return fmt.Errorf("clusterfx: TopKSampleRate must be >= 0, got %d", c.TopKSampleRate)
 	}
 	if c.LoopbackOnly {
 		if !tcp.IsLoopbackAddr(c.BindAddr) {
@@ -772,6 +781,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		KVCacheBytes:    cfg.KVCacheBytes,
 		KVMemTableBytes: cfg.KVMemTableBytes,
 		AckTimeout:      cfg.AckTimeout,
+		TopKSampleRate:  cfg.TopKSampleRate,
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {

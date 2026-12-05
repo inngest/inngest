@@ -56,6 +56,7 @@ func TestDebugHTTPEndpoints(t *testing.T) {
 		ReportInterval:    50 * time.Millisecond,
 		StepInterval:      100 * time.Millisecond,
 		Metrics:           MetricsNone,
+		TopKSampleRate:    1,
 		EngineOpts:        testEngineOpts(),
 		TuneRaft:          fastTestRaft,
 		Logger:            logger.VoidLogger(),
@@ -342,6 +343,7 @@ func TestDebugHTTPNonVoterNodeWithoutRaftCoord(t *testing.T) {
 		ReportInterval:    50 * time.Millisecond,
 		StepInterval:      100 * time.Millisecond,
 		Metrics:           MetricsNone,
+		TopKSampleRate:    1,
 		EngineOpts:        testEngineOpts(),
 		TuneRaft:          fastTestRaft,
 		Logger:            logger.VoidLogger(),
@@ -406,4 +408,155 @@ func TestDebugHTTPNonVoterNodeWithoutRaftCoord(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, "debug-nonvoter", shards.NodeID)
 	require.NotNil(t, shards.Shards)
+}
+
+func TestDebugHTTPAuthAndDisable(t *testing.T) {
+	const (
+		primaryToken = "debug-primary-token-secret"
+		rotatedToken = "debug-rotated-token-secret"
+	)
+
+	cfg := Config{
+		NodeID:             "debug-auth-node",
+		AZ:                 "az-a",
+		BindAddr:           "127.0.0.1:0",
+		RaftAddr:           reserveTCPAddr(t),
+		HTTPAddr:           "127.0.0.1:0",
+		Pprof:              true,
+		DataDir:            t.TempDir(),
+		ShardCount:         1,
+		IdemShardCount:     1,
+		KVShardCount:       1,
+		KVUseMemEngine:     true,
+		ReplicationFactor:  1,
+		KeyTTL:             24 * time.Hour,
+		ClaimTTL:           24 * time.Hour,
+		ReportInterval:     50 * time.Millisecond,
+		StepInterval:       100 * time.Millisecond,
+		Metrics:            MetricsPrometheus,
+		AuthToken:          primaryToken,
+		AcceptedAuthTokens: []string{rotatedToken},
+		TopKSampleRate:     1,
+		EngineOpts:         testEngineOpts(),
+		TuneRaft:           fastTestRaft,
+		Logger:             logger.VoidLogger(),
+	}
+
+	s, err := New(cfg)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, s.Start(ctx))
+	t.Cleanup(func() {
+		s.CutDrain()
+		_ = s.Stop(context.Background())
+	})
+	require.NoError(t, s.WaitReady(ctx))
+
+	baseURL := "http://" + s.HTTPAddr()
+	tbl := s.Coordinator().Table()
+	require.NotNil(t, tbl)
+	require.NotEmpty(t, tbl.KVShardIDs)
+	validShardID := tbl.KVShardIDs[0]
+
+	debugPaths := []string{
+		"/debug/status",
+		"/debug/raft",
+		"/debug/reports",
+		"/debug/shards",
+		fmt.Sprintf("/debug/shard?id=%d", validShardID),
+		"/debug/table",
+		"/debug/topk",
+		"/debug/tenant?tenant=t1",
+	}
+
+	doReq := func(path string, headers map[string]string) *http.Response {
+		t.Helper()
+		req, reqErr := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		require.NoError(t, reqErr)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		return resp
+	}
+
+	// Probes and Prometheus scrapes remain reachable without auth.
+	for _, probePath := range []string{"/health", "/ready", "/metrics"} {
+		resp := doReq(probePath, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "GET %s without auth", probePath)
+		require.NoError(t, resp.Body.Close())
+	}
+
+	// Negative security tests: all 8 /debug/* endpoints and /debug/pprof/ return
+	// 401 Unauthorized JSON with WWW-Authenticate: Bearer on missing or invalid tokens.
+	invalidHeaders := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "no-header", headers: nil},
+		{name: "wrong-bearer", headers: map[string]string{"Authorization": "Bearer wrong-secret"}},
+		{name: "empty-bearer", headers: map[string]string{"Authorization": "Bearer   "}},
+		{name: "non-bearer-scheme", headers: map[string]string{"Authorization": "Basic dGVzdDp0ZXN0"}},
+		{name: "wrong-custom-header", headers: map[string]string{"X-Statestore-Auth-Token": "wrong-secret"}},
+	}
+	protectedPaths := append(append([]string(nil), debugPaths...), "/debug/pprof/")
+	for _, tc := range invalidHeaders {
+		for _, p := range protectedPaths {
+			resp := doReq(p, tc.headers)
+			require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "%s GET %s", tc.name, p)
+			require.Equal(t, "Bearer", resp.Header.Get("WWW-Authenticate"), "%s GET %s", tc.name, p)
+			require.Equal(t, "application/json", resp.Header.Get("Content-Type"), "%s GET %s", tc.name, p)
+			var body debugErrorResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body), "%s GET %s", tc.name, p)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, "unauthorized", body.Error, "%s GET %s", tc.name, p)
+		}
+	}
+
+	// Positive auth tests: primary and rotated AcceptedAuthTokens work via both
+	// Authorization: Bearer and X-Statestore-Auth-Token on all 8 /debug/* endpoints.
+	validHeaders := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "bearer-primary", headers: map[string]string{"Authorization": "Bearer " + primaryToken}},
+		{name: "bearer-rotated", headers: map[string]string{"Authorization": "Bearer " + rotatedToken}},
+		{name: "custom-primary", headers: map[string]string{"X-Statestore-Auth-Token": primaryToken}},
+		{name: "custom-rotated", headers: map[string]string{"X-Statestore-Auth-Token": rotatedToken}},
+	}
+	for _, tc := range validHeaders {
+		for _, p := range debugPaths {
+			resp := doReq(p, tc.headers)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "%s GET %s", tc.name, p)
+			require.Equal(t, "application/json", resp.Header.Get("Content-Type"), "%s GET %s", tc.name, p)
+			require.NoError(t, resp.Body.Close())
+		}
+	}
+
+	// DisableDebugHTTP suppresses all /debug/* handlers while keeping /health and /ready.
+	disabledStore, err := New(Config{
+		NodeID:           "debug-disabled-node",
+		BindAddr:         "127.0.0.1:0",
+		RaftAddr:         reserveTCPAddr(t),
+		HTTPAddr:         "127.0.0.1:0",
+		DisableDebugHTTP: true,
+		DataDir:          t.TempDir(),
+		KeyTTL:           24 * time.Hour,
+		ClaimTTL:         24 * time.Hour,
+		Metrics:          MetricsNone,
+		Logger:           logger.VoidLogger(),
+	})
+	require.NoError(t, err)
+	disabledHandler := disabledStore.Handler()
+	for _, p := range debugPaths {
+		rec := httptest.NewRecorder()
+		disabledHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		require.Equal(t, http.StatusNotFound, rec.Code, "DisableDebugHTTP GET %s", p)
+	}
+	healthRec := httptest.NewRecorder()
+	disabledHandler.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	require.Equal(t, http.StatusOK, healthRec.Code)
 }

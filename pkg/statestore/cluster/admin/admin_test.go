@@ -221,6 +221,7 @@ func newTestTCPCluster(
 			EngineOpts:     testSmallEngineOpts(),
 			KVUseMemEngine: true,
 			KVOverlayBytes: 16 << 20,
+			TopKSampleRate: 1,
 		})
 		require.NoError(t, err)
 		tn.node = node
@@ -517,6 +518,7 @@ func TestAdminCrossNodeShardLookupAndNilCoord(t *testing.T) {
 			EngineOpts:     testSmallEngineOpts(),
 			KVUseMemEngine: true,
 			KVOverlayBytes: 8 << 20,
+			TopKSampleRate: 1,
 		})
 		require.NoError(t, err)
 		nodes[id] = n
@@ -586,4 +588,147 @@ func TestAdminCrossNodeShardLookupAndNilCoord(t *testing.T) {
 	require.Equal(t, 1, sh.Nodes)
 	require.Contains(t, sh.NodeErrors, "n2")
 	require.NotEmpty(t, sh.Shards)
+}
+
+func TestAdminClientCallBulkFallbackOnFrameTooLarge(t *testing.T) {
+	// Configure a tiny control-lane frame cap (512 bytes) while leaving the bulk
+	// lane at its default 16 MiB cap so Table, Shards, and TopK responses exceed
+	// MaxSmallFrameBytes and must transparently fall back to CallBulk.
+	const smallFrameCap = 512
+
+	clk := sys.NewRealClock()
+	coord := cluster.NewMemCoordinator(clk)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 2,
+		BulkStreamsPerNode:    2,
+		MaxSmallFrameBytes:    smallFrameCap,
+	})
+	t.Cleanup(func() { _ = srvTr.Close() })
+
+	var node *cluster.Node
+	addr, err := srvTr.Listen("127.0.0.1:0", func(rctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if node == nil {
+			return 0, nil, cluster.ErrPeerUnavailable
+		}
+		return node.HandleRPC(rctx, msgID, payload)
+	})
+	require.NoError(t, err)
+
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdInit,
+		RF:            1,
+		NumRunShards:  2,
+		NumIdemShards: 1,
+		NumKVShards:   4,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: addr, AZ: "az-a", BootID: "n1-b1", Voter: true},
+		},
+	})
+	require.NoError(t, err)
+
+	node, err = cluster.NewNode(cluster.NodeConfig{
+		NodeID:         "n1",
+		Addr:           addr,
+		AZ:             "az-a",
+		BootID:         "n1-b1",
+		Voter:          true,
+		DataDir:        t.TempDir(),
+		Clock:          clk,
+		Coordinator:    coord,
+		Transport:      srvTr,
+		ReportInterval: 50 * time.Millisecond,
+		KeyTTL:         time.Hour,
+		ClaimTTL:       time.Minute,
+		EngineOpts:     testSmallEngineOpts(),
+		KVUseMemEngine: true,
+		KVOverlayBytes: 8 << 20,
+		TopKSampleRate: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+
+	admin.NewServer(node, nil, nil).Register()
+	require.NoError(t, node.Start(ctx))
+
+	require.Eventually(t, func() bool {
+		tbl := coord.Table()
+		for _, sr := range tbl.Shards {
+			rep := node.Replica(sr.ShardID)
+			if rep == nil || !rep.IsOpen() {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// Populate KV traffic across several tenants so TopK responses are well over 512 bytes.
+	storeTr := tcp.New(tcp.Config{ControlStreamsPerNode: 2, BulkStreamsPerNode: 2})
+	t.Cleanup(func() { _ = storeTr.Close() })
+	storeClient, err := cluster.NewClient(cluster.ClientConfig{
+		Transport:   storeTr,
+		Coordinator: coord,
+		Clock:       clk,
+	})
+	require.NoError(t, err)
+	for i := range 10 {
+		k := makeTenantKVKey(kvstore.KindValue, fmt.Sprintf("bulk-tenant-%02d", i), "ns", fmt.Sprintf("key-%d", i))
+		_, setErr := storeClient.KVSet(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: []byte("value-payload"),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, setErr)
+	}
+
+	cliTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 2,
+		BulkStreamsPerNode:    2,
+		MaxSmallFrameBytes:    smallFrameCap,
+	})
+	t.Cleanup(func() { _ = cliTr.Close() })
+
+	// Prove the control lane rejects the oversized responses directly with ErrFrameTooLarge.
+	_, _, rawErr := cliTr.Call(ctx, addr, cluster.MsgAdminDebugShards, []byte(`{}`))
+	require.ErrorIs(t, rawErr, tcp.ErrFrameTooLarge)
+
+	_, _, rawErr = cliTr.Call(ctx, addr, cluster.MsgAdminDebugTopK, []byte(`{"top_n":10}`))
+	require.ErrorIs(t, rawErr, tcp.ErrFrameTooLarge)
+
+	_, _, rawErr = cliTr.Call(ctx, addr, cluster.MsgGetTableReq, cluster.EncodeGetTableReq(cluster.GetTableReq{}))
+	require.ErrorIs(t, rawErr, tcp.ErrFrameTooLarge)
+
+	// admin.Client transparently retries on the bulk lane and succeeds for all three.
+	cli := admin.NewClient(cliTr, addr)
+
+	beforeBulk := cliTr.Stats().BulkRequests
+
+	tbl, err := cli.Table(ctx, addr)
+	require.NoError(t, err)
+	require.Len(t, tbl.Shards, 7)
+
+	shardsRes, err := cli.Shards(ctx, addr, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, shardsRes.Nodes)
+	require.Len(t, shardsRes.Shards, 7)
+	// Default Shards uses AllShardsDebugLite: keeps TotalOps while omitting heavy-hitter lists.
+	sawSummaryOps := false
+	for _, ns := range shardsRes.Shards {
+		if ns.Shard.TopKSummary != nil {
+			require.Greater(t, ns.Shard.TopKSummary.TotalOps, int64(0))
+			require.Empty(t, ns.Shard.TopKSummary.TopTenantsByOps)
+			require.Empty(t, ns.Shard.TopKSummary.TopHotKeys)
+			sawSummaryOps = true
+		}
+	}
+	require.True(t, sawSummaryOps, "expected at least one shard with TopKSummary.TotalOps")
+
+	topKRes, err := cli.TopK(ctx, addr, admin.TopKRequest{TopN: 10, SingleNode: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, topKRes.Nodes)
+	require.GreaterOrEqual(t, len(topKRes.Snapshot.TopTenantsByOps), 10)
+
+	require.GreaterOrEqual(t, cliTr.Stats().BulkRequests, beforeBulk+3)
 }

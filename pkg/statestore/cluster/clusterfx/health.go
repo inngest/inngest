@@ -1,6 +1,7 @@
 package clusterfx
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/prometheus/client_golang/prometheus"
@@ -88,13 +91,20 @@ type DebugTopKResponse struct {
 }
 
 // DebugTenantSummary aggregates per-tenant rolling heavy-hitter totals across
-// shard kinds present in the filtered Top-K snapshot.
+// shard kinds present in the filtered Top-K snapshot. Counts report guaranteed
+// observed values while *Error fields report Space-Saving upper-bound error.
 type DebugTenantSummary struct {
-	Ops        int64              `json:"ops"`
-	WriteBytes int64              `json:"write_bytes"`
-	ReadBytes  int64              `json:"read_bytes"`
-	Errors     int64              `json:"errors"`
-	HotKeys    []topk.HotKeyEntry `json:"hot_keys"`
+	Ops             int64              `json:"ops"`
+	OpsError        int64              `json:"ops_error,omitempty"`
+	Reads           int64              `json:"reads"`
+	Writes          int64              `json:"writes"`
+	WriteBytes      int64              `json:"write_bytes"`
+	WriteBytesError int64              `json:"write_bytes_error,omitempty"`
+	ReadBytes       int64              `json:"read_bytes"`
+	ReadBytesError  int64              `json:"read_bytes_error,omitempty"`
+	Errors          int64              `json:"errors"`
+	ErrorsError     int64              `json:"errors_error,omitempty"`
+	HotKeys         []topk.HotKeyEntry `json:"hot_keys"`
 }
 
 // DebugTenantResponse is the JSON payload served by GET /debug/tenant.
@@ -261,25 +271,62 @@ func (s *Store) Handler() http.Handler {
 		}
 		writeJSON(w, code, st)
 	})
-	mux.HandleFunc("/debug/status", debugGET(s.handleDebugStatus))
-	mux.HandleFunc("/debug/raft", debugGET(s.handleDebugRaft))
-	mux.HandleFunc("/debug/reports", debugGET(s.handleDebugReports))
-	mux.HandleFunc("/debug/shards", debugGET(s.handleDebugShards))
-	mux.HandleFunc("/debug/shard", debugGET(s.handleDebugShard))
-	mux.HandleFunc("/debug/table", debugGET(s.handleDebugTable))
-	mux.HandleFunc("/debug/topk", debugGET(s.handleDebugTopK))
-	mux.HandleFunc("/debug/tenant", debugGET(s.handleDebugTenant))
+	authDigests := clusternet.PasswordDigests(s.cfg.AuthToken, s.cfg.AcceptedAuthTokens)
+	if !s.cfg.DisableDebugHTTP {
+		mux.HandleFunc("/debug/status", requireDebugAuth(authDigests, debugGET(s.handleDebugStatus)))
+		mux.HandleFunc("/debug/raft", requireDebugAuth(authDigests, debugGET(s.handleDebugRaft)))
+		mux.HandleFunc("/debug/reports", requireDebugAuth(authDigests, debugGET(s.handleDebugReports)))
+		mux.HandleFunc("/debug/shards", requireDebugAuth(authDigests, debugGET(s.handleDebugShards)))
+		mux.HandleFunc("/debug/shard", requireDebugAuth(authDigests, debugGET(s.handleDebugShard)))
+		mux.HandleFunc("/debug/table", requireDebugAuth(authDigests, debugGET(s.handleDebugTable)))
+		mux.HandleFunc("/debug/topk", requireDebugAuth(authDigests, debugGET(s.handleDebugTopK)))
+		mux.HandleFunc("/debug/tenant", requireDebugAuth(authDigests, debugGET(s.handleDebugTenant)))
+	}
 	if s.cfg.Metrics == MetricsPrometheus {
 		mux.Handle("GET /metrics", metricsHandler(prometheus.DefaultGatherer))
 	}
 	if s.cfg.Pprof {
-		mux.HandleFunc("GET /debug/pprof/", pprof.Index)
-		mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
-		mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
-		mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
-		mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+		mux.HandleFunc("GET /debug/pprof/", requireDebugAuth(authDigests, pprof.Index))
+		mux.HandleFunc("GET /debug/pprof/cmdline", requireDebugAuth(authDigests, pprof.Cmdline))
+		mux.HandleFunc("GET /debug/pprof/profile", requireDebugAuth(authDigests, pprof.Profile))
+		mux.HandleFunc("GET /debug/pprof/symbol", requireDebugAuth(authDigests, pprof.Symbol))
+		mux.HandleFunc("GET /debug/pprof/trace", requireDebugAuth(authDigests, pprof.Trace))
 	}
 	return mux
+}
+
+func requireDebugAuth(digests [][sha256.Size]byte, next http.HandlerFunc) http.HandlerFunc {
+	if len(digests) == 0 {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := extractDebugAuthToken(r)
+		if !ok || !clusternet.MatchSecretDigest([]byte(token), digests) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, debugErrorResponse{
+				Error: "unauthorized",
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func extractDebugAuthToken(r *http.Request) (string, bool) {
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		scheme, token, ok := strings.Cut(strings.TrimSpace(auth), " ")
+		if ok && strings.EqualFold(scheme, "Bearer") {
+			token = strings.TrimSpace(token)
+			if token != "" {
+				return token, true
+			}
+		}
+		return "", false
+	}
+	if tok := r.Header.Get("X-Statestore-Auth-Token"); tok != "" {
+		return tok, true
+	}
+	return "", false
 }
 
 func debugGET(fn http.HandlerFunc) http.HandlerFunc {
@@ -479,7 +526,7 @@ func (s *Store) handleDebugTenant(w http.ResponseWriter, r *http.Request) {
 		NodeID:         s.cfg.NodeID,
 		Tenant:         opts.Tenant,
 		ShardsIncluded: shardsIncluded,
-		Summary:        summarizeTenantSnapshot(snap),
+		Summary:        summarizeTenantSnapshot(opts.Tenant, snap),
 		Snapshot:       snap,
 	})
 }
@@ -538,51 +585,25 @@ func parseTopKQuery(r *http.Request, requireTenant bool) (topk.TopKOptions, int,
 	return opts, shardID, nil
 }
 
-func summarizeTenantSnapshot(snap topk.TopKSnapshot) DebugTenantSummary {
-	type kindTotals struct {
-		ops        int64
-		writeBytes int64
-		readBytes  int64
-		errors     int64
-	}
-	byKind := make(map[string]kindTotals, 3)
-	merge := func(entries []topk.TenantTrafficEntry) {
-		for _, e := range entries {
-			t := byKind[e.ShardKind]
-			if e.EstOps > t.ops {
-				t.ops = e.EstOps
-			}
-			if e.EstWriteBytes > t.writeBytes {
-				t.writeBytes = e.EstWriteBytes
-			}
-			if e.EstReadBytes > t.readBytes {
-				t.readBytes = e.EstReadBytes
-			}
-			if e.EstErrors > t.errors {
-				t.errors = e.EstErrors
-			}
-			byKind[e.ShardKind] = t
-		}
-	}
-	merge(snap.TopTenantsByOps)
-	merge(snap.TopTenantsByWriteBytes)
-	merge(snap.TopTenantsByReadBytes)
-	merge(snap.TopTenantsByErrors)
-
-	hotKeys := snap.TopHotKeys
+func summarizeTenantSnapshot(tenant string, snap topk.TopKSnapshot) DebugTenantSummary {
+	s := admin.BuildTenantSummary(tenant, snap)
+	hotKeys := s.TopHotKeys
 	if hotKeys == nil {
 		hotKeys = []topk.HotKeyEntry{}
 	}
-	summary := DebugTenantSummary{
-		HotKeys: hotKeys,
+	return DebugTenantSummary{
+		Ops:             s.TotalOps,
+		OpsError:        s.TotalOpsError,
+		Reads:           s.TotalReads,
+		Writes:          s.TotalWrites,
+		WriteBytes:      s.TotalWriteBytes,
+		WriteBytesError: s.TotalWriteBytesError,
+		ReadBytes:       s.TotalReadBytes,
+		ReadBytesError:  s.TotalReadBytesError,
+		Errors:          s.TotalErrors,
+		ErrorsError:     s.TotalErrorsError,
+		HotKeys:         hotKeys,
 	}
-	for _, t := range byKind {
-		summary.Ops += t.ops
-		summary.WriteBytes += t.writeBytes
-		summary.ReadBytes += t.readBytes
-		summary.Errors += t.errors
-	}
-	return summary
 }
 
 func parseBoolQuery(raw string) bool {

@@ -120,6 +120,20 @@ func FormatRate(rps float64) string {
 	}
 }
 
+func formatBoundedCount(val, errBound int64) string {
+	if errBound > 0 {
+		return fmt.Sprintf("%d (<=%d)", val, val+errBound)
+	}
+	return fmt.Sprintf("%d", val)
+}
+
+func formatBoundedBytes(val, errBound int64) string {
+	if errBound > 0 {
+		return fmt.Sprintf("%s (<=%s)", FormatBytes(val), FormatBytes(val+errBound))
+	}
+	return FormatBytes(val)
+}
+
 // RenderStatus writes a single node's operational status.
 func RenderStatus(w io.Writer, resp StatusResponse, asJSON bool) error {
 	if asJSON {
@@ -571,8 +585,9 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "TENANT\tKIND\tEST OPS\tREADS\tWRITES\tERRORS\tRATE\tWRITE BYTES\tREAD BYTES")
 		for _, e := range s.TopTenantsByOps {
-			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
-				e.Tenant, orDash(e.ShardKind), e.EstOps, e.EstReads, e.EstWrites, e.EstErrors,
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\n",
+				e.Tenant, orDash(e.ShardKind), formatBoundedCount(e.EstOps, e.EstOpsError),
+				e.EstReads, e.EstWrites, e.EstErrors,
 				FormatRate(e.EstRPS), FormatBytes(e.EstWriteBytes), FormatBytes(e.EstReadBytes))
 		}
 		if err := tw.Flush(); err != nil {
@@ -586,7 +601,7 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 		fmt.Fprintln(tw, "TENANT\tKIND\tWRITE BYTES\tWRITE RATE\tMAX PAYLOAD\tWRITES\tOPS")
 		for _, e := range s.TopTenantsByWriteBytes {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\n",
-				e.Tenant, orDash(e.ShardKind), FormatBytes(e.EstWriteBytes),
+				e.Tenant, orDash(e.ShardKind), formatBoundedBytes(e.EstWriteBytes, e.EstWriteBytesError),
 				FormatBytesPerSec(e.EstWriteBytesPerSec), FormatBytes(e.MaxPayloadBytes),
 				e.EstWrites, e.EstOps)
 		}
@@ -601,7 +616,7 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 		fmt.Fprintln(tw, "TENANT\tKIND\tREAD BYTES\tREAD RATE\tREADS\tOPS")
 		for _, e := range s.TopTenantsByReadBytes {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\n",
-				e.Tenant, orDash(e.ShardKind), FormatBytes(e.EstReadBytes),
+				e.Tenant, orDash(e.ShardKind), formatBoundedBytes(e.EstReadBytes, e.EstReadBytesError),
 				FormatBytesPerSec(e.EstReadBytesPerSec), e.EstReads, e.EstOps)
 		}
 		if err := tw.Flush(); err != nil {
@@ -614,8 +629,8 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "TENANT\tKIND\tERRORS\tERR RATE\tOPS\tLAST REASON")
 		for _, e := range s.TopTenantsByErrors {
-			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%d\t%s\n",
-				e.Tenant, orDash(e.ShardKind), e.EstErrors,
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
+				e.Tenant, orDash(e.ShardKind), formatBoundedCount(e.EstErrors, e.EstErrorsError),
 				FormatRate(e.EstErrorRPS), e.EstOps, orDash(e.LastErrReason))
 		}
 		if err := tw.Flush(); err != nil {
@@ -637,10 +652,29 @@ func RenderTenant(w io.Writer, res ClusterTenantResult, asJSON bool) error {
 	fmt.Fprintf(w, "nodes:             %d\n", res.Nodes)
 	fmt.Fprintf(w, "shards:            %d\n", res.ShardsIncluded)
 	fmt.Fprintf(w, "window:            %.1fs\n", s.WindowSeconds)
-	fmt.Fprintf(w, "total ops:         %d (%s; reads=%d writes=%d errors=%d)\n",
-		s.TotalOps, FormatRate(s.EstRPS), s.TotalReads, s.TotalWrites, s.TotalErrors)
-	fmt.Fprintf(w, "write bytes:       %s (%s)\n", FormatBytes(s.TotalWriteBytes), FormatBytesPerSec(s.EstWriteBytesPerSec))
-	fmt.Fprintf(w, "read bytes:        %s (%s)\n", FormatBytes(s.TotalReadBytes), FormatBytesPerSec(s.EstReadBytesPerSec))
+	if s.TotalOpsError > 0 {
+		fmt.Fprintf(w, "total ops:         %d (upper <=%d; %s; reads=%d writes=%d errors=%s)\n",
+			s.TotalOps, s.TotalOps+s.TotalOpsError, FormatRate(s.EstRPS),
+			s.TotalReads, s.TotalWrites, formatBoundedCount(s.TotalErrors, s.TotalErrorsError))
+	} else {
+		fmt.Fprintf(w, "total ops:         %d (%s; reads=%d writes=%d errors=%s)\n",
+			s.TotalOps, FormatRate(s.EstRPS),
+			s.TotalReads, s.TotalWrites, formatBoundedCount(s.TotalErrors, s.TotalErrorsError))
+	}
+	if s.TotalWriteBytesError > 0 {
+		fmt.Fprintf(w, "write bytes:       %s (upper <=%s; %s)\n",
+			FormatBytes(s.TotalWriteBytes), FormatBytes(s.TotalWriteBytes+s.TotalWriteBytesError),
+			FormatBytesPerSec(s.EstWriteBytesPerSec))
+	} else {
+		fmt.Fprintf(w, "write bytes:       %s (%s)\n", FormatBytes(s.TotalWriteBytes), FormatBytesPerSec(s.EstWriteBytesPerSec))
+	}
+	if s.TotalReadBytesError > 0 {
+		fmt.Fprintf(w, "read bytes:        %s (upper <=%s; %s)\n",
+			FormatBytes(s.TotalReadBytes), FormatBytes(s.TotalReadBytes+s.TotalReadBytesError),
+			FormatBytesPerSec(s.EstReadBytesPerSec))
+	} else {
+		fmt.Fprintf(w, "read bytes:        %s (%s)\n", FormatBytes(s.TotalReadBytes), FormatBytesPerSec(s.EstReadBytesPerSec))
+	}
 	fmt.Fprintf(w, "max payload:       %s\n", FormatBytes(s.MaxPayloadBytes))
 	if s.LastErrReason != "" {
 		fmt.Fprintf(w, "last error:        %s\n", s.LastErrReason)
@@ -658,9 +692,14 @@ func RenderTenant(w io.Writer, res ClusterTenantResult, asJSON bool) error {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "KIND\tOPS\tREADS\tWRITES\tERRORS\tRATE\tWRITE BYTES\tREAD BYTES\tLAST ERR")
 		for _, e := range s.ByKind {
-			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n",
-				orDash(e.ShardKind), e.EstOps, e.EstReads, e.EstWrites, e.EstErrors,
-				FormatRate(e.EstRPS), FormatBytes(e.EstWriteBytes), FormatBytes(e.EstReadBytes),
+			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
+				orDash(e.ShardKind),
+				formatBoundedCount(e.EstOps, e.EstOpsError),
+				e.EstReads, e.EstWrites,
+				formatBoundedCount(e.EstErrors, e.EstErrorsError),
+				FormatRate(e.EstRPS),
+				formatBoundedBytes(e.EstWriteBytes, e.EstWriteBytesError),
+				formatBoundedBytes(e.EstReadBytes, e.EstReadBytesError),
 				orDash(e.LastErrReason))
 		}
 		if err := tw.Flush(); err != nil {
@@ -705,9 +744,9 @@ func renderHotKeys(w io.Writer, keys []topk.HotKeyEntry) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "TENANT\tKIND\tNAMESPACE\tKEY\tOPS\tERRORS\tRATE\tWRITE BYTES\tREAD BYTES")
 	for _, k := range keys {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			k.Tenant, orDash(k.ShardKind), orDash(k.Namespace), k.Key,
-			k.EstOps, k.EstErrors, FormatRate(k.EstRPS),
+			formatBoundedCount(k.EstOps, k.EstOpsError), k.EstErrors, FormatRate(k.EstRPS),
 			FormatBytes(k.EstWriteBytes), FormatBytes(k.EstReadBytes))
 	}
 	return tw.Flush()

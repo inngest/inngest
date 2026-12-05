@@ -55,6 +55,7 @@ func TestNodeTopKHeavyHittersAndMerge(t *testing.T) {
 		EngineOpts:     testSmallEngineOpts(),
 		KVUseMemEngine: true,
 		KVOverlayBytes: 32 << 20,
+		TopKSampleRate: 1,
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
@@ -372,5 +373,190 @@ func TestNodeDebugStatusShardsAndAdminHandler(t *testing.T) {
 	}
 	if wErr := DecodeErrorResp(respBytes); !errors.Is(wErr, ErrInvalidMessage) {
 		t.Fatalf("expected ErrInvalidMessage after clearing handler, got %v", wErr)
+	}
+}
+
+func TestNodeTopKPrimariesOnlyAndAllShardsDebugLite(t *testing.T) {
+	// 2-node cluster with 1 KV shard (RF=2): exactly one node hosts the open KV
+	// primary and the other hosts only the KV follower (0 open KV primaries).
+	c := newMetricsTCPCluster(t, 1, 0, 1, 16<<20)
+	ctx := context.Background()
+
+	k := makeTestTenantKey(kvstore.KindValue, "tenant-primaries-only", "ns", "k1")
+	for range 32 {
+		if _, err := c.client.KVSet(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: []byte("payload"),
+			TTL:   time.Hour,
+		}); err != nil {
+			t.Fatalf("KVSet: %v", err)
+		}
+	}
+
+	kvSR, ok := c.coord.Table().RouteKVKey(k)
+	if !ok {
+		t.Fatalf("RouteKVKey failed")
+	}
+	primaryNode := c.nodes[kvSR.Primary]
+	followerID := "n2"
+	if kvSR.Primary == "n2" {
+		followerID = "n1"
+	}
+	followerNode := c.nodes[followerID]
+
+	// On the follower node (0 open KV primaries), primariesOnly=true must return
+	// an empty snapshot with shardsIncluded=0 instead of falling back to the follower.
+	snapPrimOnly, countPrimOnly, err := followerNode.TopKWithMode(topk.TopKOptions{TopN: 10, ShardKind: "kv"}, -1, true)
+	if err != nil {
+		t.Fatalf("follower TopKWithMode(primariesOnly=true): %v", err)
+	}
+	if countPrimOnly != 0 || snapPrimOnly.TotalOps != 0 {
+		t.Fatalf("expected (empty, 0) on follower with primariesOnly=true, got count=%d totalOps=%d", countPrimOnly, snapPrimOnly.TotalOps)
+	}
+
+	// Without primariesOnly, querying the follower falls back to its mounted KV shard.
+	_, countFallback, err := followerNode.TopKWithMode(topk.TopKOptions{TopN: 10, ShardKind: "kv"}, -1, false)
+	if err != nil {
+		t.Fatalf("follower TopKWithMode(primariesOnly=false): %v", err)
+	}
+	if countFallback != 1 {
+		t.Fatalf("expected fallback count=1 on follower with primariesOnly=false, got %d", countFallback)
+	}
+
+	// On the primary node, primariesOnly=true returns the primary shard's traffic.
+	snapPrimary, countPrimary, err := primaryNode.TopKWithMode(topk.TopKOptions{TopN: 10, ShardKind: "kv"}, -1, true)
+	if err != nil {
+		t.Fatalf("primary TopKWithMode(primariesOnly=true): %v", err)
+	}
+	if countPrimary != 1 || snapPrimary.TotalOps == 0 {
+		t.Fatalf("expected count=1 and TotalOps>0 on primary, got count=%d totalOps=%d", countPrimary, snapPrimary.TotalOps)
+	}
+
+	// AllShardsDebugLite preserves TopKSummary totals while omitting heavy-hitter lists.
+	liteShards := primaryNode.AllShardsDebugLite()
+	fullShards := primaryNode.AllShardsDebug()
+	if len(liteShards) != len(fullShards) {
+		t.Fatalf("lite shard count %d != full shard count %d", len(liteShards), len(fullShards))
+	}
+	var foundLiteKV, foundFullKV bool
+	for _, sd := range liteShards {
+		if sd.ShardID != kvSR.ShardID {
+			continue
+		}
+		foundLiteKV = true
+		if sd.TopKSummary == nil || sd.TopKSummary.TotalOps == 0 {
+			t.Fatalf("expected non-empty TopKSummary.TotalOps in AllShardsDebugLite, got %+v", sd.TopKSummary)
+		}
+		if len(sd.TopKSummary.TopTenantsByOps) != 0 ||
+			len(sd.TopKSummary.TopTenantsByWriteBytes) != 0 ||
+			len(sd.TopKSummary.TopTenantsByReadBytes) != 0 ||
+			len(sd.TopKSummary.TopTenantsByErrors) != 0 ||
+			len(sd.TopKSummary.TopHotKeys) != 0 {
+			t.Fatalf("expected heavy-hitter lists omitted in AllShardsDebugLite, got %+v", sd.TopKSummary)
+		}
+	}
+	for _, sd := range fullShards {
+		if sd.ShardID != kvSR.ShardID {
+			continue
+		}
+		foundFullKV = true
+		if sd.TopKSummary == nil || len(sd.TopKSummary.TopTenantsByOps) == 0 {
+			t.Fatalf("expected TopTenantsByOps populated in AllShardsDebug, got %+v", sd.TopKSummary)
+		}
+	}
+	if !foundLiteKV || !foundFullKV {
+		t.Fatalf("KV shard %d missing from AllShardsDebug results", kvSR.ShardID)
+	}
+}
+
+func TestNodeRecordTopKOutcomeZeroAllocUnsampled(t *testing.T) {
+	if got := (NodeConfig{}).withDefaults().TopKSampleRate; got != 16 {
+		t.Fatalf("default TopKSampleRate = %d, want 16", got)
+	}
+
+	clk := sys.NewRealClock()
+	n := &Node{clock: clk}
+
+	// KV unsampled path: after the first sampled event (seq 0), the next 15
+	// non-error outcomes must perform zero allocations and skip formatting.
+	kvTracker := topk.NewTracker(topk.TrackerOptions{
+		Now:             clk.Now(),
+		SampleRate:      16,
+		ErrorSampleRate: 1,
+	})
+	kvMS := &mountedShard{shardID: 1, kind: ShardKindKV, topk: kvTracker}
+	kvKey := makeTestTenantKey(kvstore.KindValue, "tenant-zero-alloc", "ns-hot", "key-hot")
+	kvOut := kvOutcomeForKey(kvKey)
+	kvOut.ms = kvMS
+	kvOut.readBytes = 256
+
+	// Event #1 is sampled (seq 0 -> weight 16).
+	n.recordTopKOutcome(&kvOut, opKVGet, shardKindIdxKV, statusOK, false)
+
+	// Events #2..#16 (seq 1 warmup + seq 2..15 measured by AllocsPerRun(14))
+	// are all unsampled -> must allocate 0 allocs/op.
+	kvAllocs := testing.AllocsPerRun(14, func() {
+		out := kvOutcomeForKey(kvKey)
+		out.ms = kvMS
+		out.readBytes = 256
+		n.recordTopKOutcome(&out, opKVGet, shardKindIdxKV, statusOK, false)
+	})
+	if kvAllocs != 0 {
+		t.Fatalf("unsampled KV recordTopKOutcome allocs/op = %.2f, want 0", kvAllocs)
+	}
+	// Verify none of those 15 unsampled events mutated TotalOps (still 16 from seq 0).
+	if got := kvTracker.Snapshot(clk.Now().Add(time.Second), topk.TopKOptions{SummaryOnly: true}).TotalOps; got != 16 {
+		t.Fatalf("expected TotalOps=16 after 15 unsampled events, got %d", got)
+	}
+
+	// Run unsampled path: storing ulid.ULID without eager .String() must also be 0 allocs/op.
+	runTracker := topk.NewTracker(topk.TrackerOptions{
+		Now:             clk.Now(),
+		SampleRate:      16,
+		ErrorSampleRate: 1,
+	})
+	runMS := &mountedShard{shardID: 2, kind: ShardKindRun, topk: runTracker}
+	runID := ulid.Make()
+	firstRunOut := clientRPCOutcome{
+		ms:        runMS,
+		shardKind: ShardKindRun,
+		namespace: "run",
+		runID:     runID,
+		hasRunID:  true,
+		readBytes: 128,
+	}
+	n.recordTopKOutcome(&firstRunOut, opLoadSteps, shardKindIdxRun, statusOK, false)
+
+	runAllocs := testing.AllocsPerRun(14, func() {
+		out := clientRPCOutcome{
+			ms:        runMS,
+			shardKind: ShardKindRun,
+			namespace: "run",
+			runID:     runID,
+			hasRunID:  true,
+			readBytes: 128,
+		}
+		n.recordTopKOutcome(&out, opLoadSteps, shardKindIdxRun, statusOK, false)
+	})
+	if runAllocs != 0 {
+		t.Fatalf("unsampled Run recordTopKOutcome allocs/op = %.2f, want 0", runAllocs)
+	}
+
+	// Errors are always sampled (1-in-1) and formatted properly.
+	errOut := kvOutcomeForKey(kvKey)
+	errOut.ms = kvMS
+	n.recordTopKOutcome(&errOut, opKVSet, shardKindIdxKV, statusOverlayFull, true)
+
+	kvSnap := kvTracker.Snapshot(clk.Now().Add(time.Second), topk.TopKOptions{TopN: 10})
+	if len(kvSnap.TopTenantsByOps) != 1 || kvSnap.TopTenantsByOps[0].Tenant != "tenant-zero-alloc" {
+		t.Fatalf("unexpected KV snapshot tenants: %+v", kvSnap.TopTenantsByOps)
+	}
+	if kvSnap.TotalErrors != 1 || len(kvSnap.TopTenantsByErrors) != 1 || kvSnap.TopTenantsByErrors[0].LastErrReason != "overlay_full" {
+		t.Fatalf("expected error always recorded on KV tracker, got %+v", kvSnap.TopTenantsByErrors)
+	}
+
+	runSnap := runTracker.Snapshot(clk.Now().Add(time.Second), topk.TopKOptions{TopN: 10})
+	if len(runSnap.TopHotKeys) != 1 || runSnap.TopHotKeys[0].Key != runID.String() {
+		t.Fatalf("expected Run ULID formatted on sampled event, got %+v", runSnap.TopHotKeys)
 	}
 }

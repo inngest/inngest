@@ -62,10 +62,16 @@ func BuildTenantSummary(tenant string, snap topk.TopKSnapshot) TenantSummary {
 
 	absorbFallback := func(acc *kindAcc, e topk.TenantTrafficEntry) {
 		if !acc.hasOps {
-			acc.entry.EstOps = max(acc.entry.EstOps, e.EstOps)
-			acc.entry.EstOpsError = max(acc.entry.EstOpsError, e.EstOpsError)
 			acc.entry.EstReads = max(acc.entry.EstReads, e.EstReads)
 			acc.entry.EstWrites = max(acc.entry.EstWrites, e.EstWrites)
+			acc.entry.EstOps = max(acc.entry.EstOps, e.EstOps)
+			// When a tenant was evicted from the ops sketch and only appears in
+			// disjoint byte/error sketches (e.g., write-only and read-only),
+			// keep EstOps consistent with observed reads + writes.
+			if sum := acc.entry.EstReads + acc.entry.EstWrites; sum > acc.entry.EstOps {
+				acc.entry.EstOps = sum
+			}
+			acc.entry.EstOpsError = max(acc.entry.EstOpsError, e.EstOpsError)
 		}
 		if !acc.hasWriteB {
 			acc.entry.EstWriteBytes = max(acc.entry.EstWriteBytes, e.EstWriteBytes)
@@ -161,11 +167,15 @@ func BuildTenantSummary(tenant string, snap topk.TopKSnapshot) TenantSummary {
 			summary.ByKind = append(summary.ByKind, e)
 
 			summary.TotalOps += e.EstOps
+			summary.TotalOpsError += e.EstOpsError
 			summary.TotalReads += e.EstReads
 			summary.TotalWrites += e.EstWrites
 			summary.TotalErrors += e.EstErrors
+			summary.TotalErrorsError += e.EstErrorsError
 			summary.TotalReadBytes += e.EstReadBytes
+			summary.TotalReadBytesError += e.EstReadBytesError
 			summary.TotalWriteBytes += e.EstWriteBytes
+			summary.TotalWriteBytesError += e.EstWriteBytesError
 			if e.MaxPayloadBytes > summary.MaxPayloadBytes {
 				summary.MaxPayloadBytes = e.MaxPayloadBytes
 			}
@@ -248,6 +258,7 @@ func (c *Client) TopK(ctx context.Context, addr string, req TopKRequest) (Cluste
 
 	nodeReq := req
 	nodeReq.SingleNode = true
+	nodeReq.PrimariesOnly = true
 	outcomes := fanoutPeers(ctx, c.concurrencyLimit(), peers, func(callCtx context.Context, p peerTarget) (TopKResponse, error) {
 		return c.topKOne(callCtx, p.Addr, nodeReq)
 	})
@@ -350,6 +361,7 @@ func (c *Client) InspectTenant(ctx context.Context, addr string, req TenantReque
 
 	nodeReq := req
 	nodeReq.SingleNode = true
+	nodeReq.PrimariesOnly = true
 	outcomes := fanoutPeers(ctx, c.concurrencyLimit(), peers, func(callCtx context.Context, p peerTarget) (TenantResponse, error) {
 		return c.tenantOne(callCtx, p.Addr, nodeReq)
 	})

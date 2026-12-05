@@ -19,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -34,6 +35,7 @@ const (
 	defaultShardReclaimTimeout   = 5 * time.Second
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
+	defaultTopKSampleRate        = 16
 )
 
 // ShardFSFactory constructs isolated FileStore instances for one shard mounted
@@ -92,6 +94,11 @@ type NodeConfig struct {
 	SlowFollowerThresholdUS     uint64
 	SlowFollowerDuration        time.Duration
 
+	// TopKSampleRate configures 1-in-N non-error sampling on per-shard rolling
+	// Top-K trackers (errors are always recorded 1-in-1). Values <= 0 default
+	// to 16; set to 1 to record every operation without sampling.
+	TopKSampleRate int64
+
 	TraceSink func(TraceEvent)
 }
 
@@ -106,6 +113,9 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.ReportInterval <= 0 {
 		c.ReportInterval = defaultNodeReportInterval
+	}
+	if c.TopKSampleRate <= 0 {
+		c.TopKSampleRate = defaultTopKSampleRate
 	}
 	return c.withKVDefaults()
 }
@@ -1249,7 +1259,11 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		shardID:   sr.ShardID,
 		kind:      sr.Kind,
 		catchupFS: catchupFS,
-		topk:      topk.NewTracker(topk.TrackerOptions{Now: n.clock.Now()}),
+		topk: topk.NewTracker(topk.TrackerOptions{
+			Now:             n.clock.Now(),
+			SampleRate:      n.cfg.TopKSampleRate,
+			ErrorSampleRate: 1,
+		}),
 	}
 
 	repCfg := ReplicaConfig{
@@ -1978,6 +1992,46 @@ type clientRPCOutcome struct {
 	tenant     string
 	namespace  string
 	key        string
+	kvKey      kvstore.Key
+	hasKVKey   bool
+	runID      ulid.ULID
+	hasRunID   bool
+}
+
+func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, status rpcStatus, isError bool) {
+	if out.ms == nil || out.ms.topk == nil {
+		return
+	}
+	weight, ok := out.ms.topk.ShouldSample(isError)
+	if !ok {
+		return
+	}
+	tenant := out.tenant
+	namespace := out.namespace
+	key := out.key
+	if out.hasKVKey {
+		tenant = topk.FormatTenantBytes(out.kvKey.Tenant)
+		namespace = string(out.kvKey.NS[:out.kvKey.NSLen])
+		key = string(out.kvKey.Name[:out.kvKey.NameLen])
+	} else if out.hasRunID && key == "" {
+		key = out.runID.String()
+	}
+	var errReason string
+	if isError {
+		errReason = statusNames[status]
+	}
+	out.ms.topk.RecordSampled(n.clock.Now(), topk.Event{
+		Tenant:     tenant,
+		Namespace:  namespace,
+		Key:        key,
+		ShardKind:  shardKindNames[kindIdx],
+		Op:         opNames[op],
+		IsWrite:    opIsWrite[op],
+		IsError:    isError,
+		ErrReason:  errReason,
+		ReadBytes:  out.readBytes,
+		WriteBytes: out.writeBytes,
+	}, weight)
 }
 
 func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -1999,25 +2053,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		kindIdx = shardKindIndex(out.shardKind)
 	}
 	status, _ := n.metrics.recordClientRPC(op, kindIdx, effErr, durUS, out.readBytes, out.writeBytes)
-
-	if out.ms != nil && out.ms.topk != nil {
-		var errReason string
-		if effErr != nil {
-			errReason = statusNames[status]
-		}
-		out.ms.topk.Record(n.clock.Now(), topk.Event{
-			Tenant:     out.tenant,
-			Namespace:  out.namespace,
-			Key:        out.key,
-			ShardKind:  shardKindNames[kindIdx],
-			Op:         opNames[op],
-			IsWrite:    opIsWrite[op],
-			IsError:    effErr != nil,
-			ErrReason:  errReason,
-			ReadBytes:  out.readBytes,
-			WriteBytes: out.writeBytes,
-		})
-	}
+	n.recordTopKOutcome(&out, op, kindIdx, status, effErr != nil)
 	return respID, respBytes, encErr
 }
 
@@ -2038,7 +2074,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			writeBytes: int64(len(payload)),
 			tenant:     tenant,
 			namespace:  "run",
-			key:        req.Req.ID.String(),
+			runID:      req.Req.ID,
+			hasRunID:   true,
 		}
 		ms, tbl, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
@@ -2092,7 +2129,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out := clientRPCOutcome{
 			shardKind: ShardKindRun,
 			namespace: "run",
-			key:       req.ID.String(),
+			runID:     req.ID,
+			hasRunID:  true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
@@ -2120,7 +2158,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out := clientRPCOutcome{
 			shardKind: ShardKindRun,
 			namespace: "run",
-			key:       req.ID.String(),
+			runID:     req.ID,
+			hasRunID:  true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
@@ -2149,7 +2188,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out := clientRPCOutcome{
 			shardKind: ShardKindRun,
 			namespace: "run",
-			key:       req.ID.String(),
+			runID:     req.ID,
+			hasRunID:  true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
@@ -2174,7 +2214,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out := clientRPCOutcome{
 			shardKind: ShardKindRun,
 			namespace: "run",
-			key:       req.ID.String(),
+			runID:     req.ID,
+			hasRunID:  true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
@@ -2200,7 +2241,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			shardKind:  ShardKindRun,
 			writeBytes: int64(len(payload)),
 			namespace:  "run",
-			key:        req.Req.ID.String(),
+			runID:      req.Req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
@@ -2222,7 +2264,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			shardKind:  ShardKindRun,
 			writeBytes: int64(len(payload)),
 			namespace:  "run",
-			key:        req.ID.String(),
+			runID:      req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
@@ -2243,7 +2286,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			shardKind:  ShardKindRun,
 			writeBytes: int64(len(payload)),
 			namespace:  "run",
-			key:        req.ID.String(),
+			runID:      req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
@@ -2264,7 +2308,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			shardKind:  ShardKindRun,
 			writeBytes: int64(len(payload)),
 			namespace:  "run",
-			key:        req.ID.String(),
+			runID:      req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
@@ -2285,7 +2330,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			shardKind:  ShardKindRun,
 			writeBytes: int64(len(payload)),
 			namespace:  "run",
-			key:        req.ID.String(),
+			runID:      req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
@@ -2306,7 +2352,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			shardKind:  ShardKindRun,
 			writeBytes: int64(len(payload)),
 			namespace:  "run",
-			key:        req.Req.ID.String(),
+			runID:      req.Req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
@@ -2336,7 +2383,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			writeBytes: int64(len(payload)),
 			tenant:     tenant,
 			namespace:  "run",
-			key:        req.Req.ID.String(),
+			runID:      req.Req.ID,
+			hasRunID:   true,
 		}
 		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
@@ -2416,7 +2464,8 @@ func (n *Node) dispatchSubRecordOp(ctx context.Context, msgID uint8, payload []b
 		shardKind:  ShardKindRun,
 		writeBytes: int64(len(payload)),
 		namespace:  "run",
-		key:        req.ID.String(),
+		runID:      req.ID,
+		hasRunID:   true,
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	out.ms = ms
@@ -2450,7 +2499,8 @@ func (n *Node) dispatchMailboxOp(ctx context.Context, msgID uint8, payload []byt
 		shardKind:  ShardKindRun,
 		writeBytes: int64(len(payload)),
 		namespace:  "run",
-		key:        req.ID.String(),
+		runID:      req.ID,
+		hasRunID:   true,
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	out.ms = ms
@@ -2496,7 +2546,8 @@ func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, paylo
 		shardKind:  ShardKindRun,
 		writeBytes: int64(len(payload)),
 		namespace:  "run",
-		key:        req.RouteID.String(),
+		runID:      req.RouteID,
+		hasRunID:   true,
 	}
 	// every node answers the reserved renew sub-op with an error, so the
 	// request never changes a claim and is not sent to another node.
@@ -2576,15 +2627,15 @@ func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLook
 
 	// Fallback when looking up directly on a run shard (e.g., when the cluster
 	// has no dedicated idempotency shards or for migrated runs).
-	key := req.Key
-	if key == "" && req.RouteID != (ulid.ULID{}) {
-		key = req.RouteID.String()
-	}
 	out := clientRPCOutcome{
 		shardKind: ShardKindRun,
 		tenant:    req.Namespace,
 		namespace: "run",
-		key:       key,
+		key:       req.Key,
+	}
+	if out.key == "" && req.RouteID != (ulid.ULID{}) {
+		out.runID = req.RouteID
+		out.hasRunID = true
 	}
 	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, false)
 	out.ms = ms
