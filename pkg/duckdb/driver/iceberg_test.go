@@ -60,7 +60,7 @@ func TestIcebergBootstrapStmts(t *testing.T) {
 
 // TestIcebergAttachReadWrite covers what dual-write and the federated reads
 // need from the lake: format-version 3 tables w/ VARIANT, partitioning by
-// account + time, deletes, and pinned (time travel) reads.
+// month, deletes, and pinned (time travel) reads.
 func TestIcebergAttachReadWrite(t *testing.T) {
 	binPath := RequireDuckDBBinary(t)
 	db, err := Open(t.Context(), Options{BinaryPath: binPath, DBFile: ":memory:", Iceberg: testIceberg(t)})
@@ -69,8 +69,8 @@ func TestIcebergAttachReadWrite(t *testing.T) {
 	ctx := t.Context()
 
 	for _, q := range []string{
-		"CREATE TABLE inngest.t (account_id UUID NOT NULL, ts TIMESTAMPTZ NOT NULL, tags VARCHAR[], v VARIANT) PARTITIONED BY (account_id, month(ts)) WITH ('format-version' = '3');",
-		"ALTER TABLE inngest.t SET SORTED BY (account_id, ts);",
+		"CREATE TABLE inngest.t (account_id UUID NOT NULL, ts TIMESTAMPTZ NOT NULL, tags VARCHAR[], v VARIANT) PARTITIONED BY (month(ts)) WITH ('format-version' = '3');",
+		"ALTER TABLE inngest.t SET SORTED BY (month(ts), account_id, ts);",
 		"INSERT INTO inngest.t VALUES ('00000000-0000-0000-0000-000000000001', '2026-01-01T00:00:00Z', ['a'], '{\"x\":1}'::JSON::VARIANT), ('00000000-0000-0000-0000-000000000002', '2026-02-01T00:00:00Z', [], 2::VARIANT);",
 	} {
 		_, err := db.ExecContext(ctx, q)
