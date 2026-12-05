@@ -47,7 +47,8 @@ var _ kv.ListStore = (*Store)(nil)
 // absolute expiry in unix milliseconds or empty for none, and ARGV[8] is the
 // fallback counter key when KEYS[2] is omitted.  it returns 1 when added or
 // replaced, 0 when duplicate, and -1 when full.
-var pushScript = rueidis.NewLuaScript(`
+const pushScriptSrc = `
+if redis.replicate_commands then redis.replicate_commands() end
 local function setExpiry(key, ttlArg, expArg)
 	if expArg ~= '' then
 		local expAt = tonumber(expArg)
@@ -125,13 +126,16 @@ redis.call('HSET', KEYS[1], '` + fieldSeq + `', seqStr, ARGV[1], seqStr .. ':' .
 redis.call('HINCRBY', KEYS[1], '` + fieldSize + `', #ARGV[2])
 setExpiry(KEYS[1], ARGV[5], ARGV[7])
 return 1
-`)
+`
+
+var pushScript = rueidis.NewLuaScript(pushScriptSrc)
 
 // removeScript removes items.  ARGV[1] is the ttl in milliseconds or 0 for
 // none, ARGV[2] is the absolute expiry in unix milliseconds or empty for none,
 // and every later argument is one item id.  it returns the number of items
 // that were removed.  the key is deleted when the last item is removed.
-var removeScript = rueidis.NewLuaScript(`
+const removeScriptSrc = `
+if redis.replicate_commands then redis.replicate_commands() end
 local removed = 0
 local freed = 0
 for i = 3, #ARGV do
@@ -176,11 +180,13 @@ if removed > 0 then
 	end
 end
 return removed
-`)
+`
+
+var removeScript = rueidis.NewLuaScript(removeScriptSrc)
 
 // statScript returns {count, bytes, lastSeq, expiresAtMS} without reading item
 // values.  a missing key returns {0, 0, 0, 0}.
-var statScript = rueidis.NewLuaScript(`
+const statScriptSrc = `
 if redis.call('EXISTS', KEYS[1]) == 0 then
 	return {0, 0, 0, 0}
 end
@@ -192,7 +198,9 @@ local size = tonumber(redis.call('HGET', KEYS[1], '` + fieldSize + `') or '0')
 local seq = tonumber(redis.call('HGET', KEYS[1], '` + fieldSeq + `') or '0')
 local exp = tonumber(redis.call('HGET', KEYS[1], '` + fieldExp + `') or '0')
 return {n, size, seq, exp}
-`)
+`
+
+var statScript = rueidis.NewLuaScript(statScriptSrc)
 
 // Push adds one item to the end of a list.
 func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Option) (bool, error) {

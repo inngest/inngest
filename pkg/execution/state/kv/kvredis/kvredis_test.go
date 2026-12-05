@@ -3,7 +3,13 @@ package kvredis
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -480,4 +486,77 @@ func TestStoreMonotonicVersionUpgradeFromExistingKey(t *testing.T) {
 	recreated, err := s.Set(ctx, kv.Entry{Key: key, Value: json.RawMessage(`"recreated"`)})
 	require.NoError(t, err)
 	require.Greater(t, recreated.Version, updated.Version)
+}
+
+func TestLuaScriptsReplicateCommandsBeforeTime(t *testing.T) {
+	scripts := map[string]string{
+		"setScript":    setScriptSrc,
+		"deleteScript": deleteScriptSrc,
+		"extendScript": extendScriptSrc,
+		"pushScript":   pushScriptSrc,
+		"removeScript": removeScriptSrc,
+		"statScript":   statScriptSrc,
+	}
+
+	// Ensure every rueidis.NewLuaScript* declaration in the package is covered above.
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err)
+	discovered := map[string]struct{}{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		require.NoError(t, err)
+		ast.Inspect(file, func(n ast.Node) bool {
+			spec, ok := n.(*ast.ValueSpec)
+			if !ok {
+				return true
+			}
+			for i, val := range spec.Values {
+				call, ok := val.(*ast.CallExpr)
+				if !ok {
+					continue
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || !strings.HasPrefix(sel.Sel.Name, "NewLuaScript") {
+					continue
+				}
+				if i < len(spec.Names) {
+					discovered[spec.Names[i].Name] = struct{}{}
+				}
+			}
+			return true
+		})
+	}
+	require.Len(t, discovered, len(scripts), "all package Lua scripts must be registered in this test")
+	for name := range discovered {
+		require.Contains(t, scripts, name)
+	}
+
+	timeCallRe := regexp.MustCompile(`(?i)redis\.p?call\(\s*['"]TIME['"]`)
+	writeCallRe := regexp.MustCompile(`(?i)redis\.p?call\(\s*['"](SET|MSET|HSET|HDEL|DEL|UNLINK|HINCRBY|INCR|DECR|PEXPIREAT|EXPIREAT|PEXPIRE|EXPIRE|PERSIST|LPUSH|RPUSH|SADD|SREM|ZADD|ZREM)['"]`)
+	replicateCallRe := regexp.MustCompile(`redis\.replicate_commands\s*\(\s*\)`)
+
+	var checkedMutatingTimeScripts []string
+	for name, src := range scripts {
+		timeLoc := timeCallRe.FindStringIndex(src)
+		writeLoc := writeCallRe.FindStringIndex(src)
+		if timeLoc == nil || writeLoc == nil {
+			continue
+		}
+		checkedMutatingTimeScripts = append(checkedMutatingTimeScripts, name)
+
+		// Redis 5.x/6.x rejects write commands after non-deterministic commands
+		// such as TIME unless redis.replicate_commands() is called before both
+		// TIME and the first write command.
+		repLoc := replicateCallRe.FindStringIndex(src)
+		require.NotNil(t, repLoc, "%s calls TIME with writes and must invoke redis.replicate_commands()", name)
+		require.Less(t, repLoc[0], timeLoc[0], "%s must call redis.replicate_commands() before TIME", name)
+		require.Less(t, repLoc[0], writeLoc[0], "%s must call redis.replicate_commands() before any write command", name)
+	}
+
+	require.ElementsMatch(t, []string{"setScript", "pushScript", "removeScript"}, checkedMutatingTimeScripts)
 }

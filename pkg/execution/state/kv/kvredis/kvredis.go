@@ -40,7 +40,8 @@ const (
 // is the fallback counter key when KEYS[2] is omitted.  it returns
 // {newVersion, expiresAtMS}, or {-1, 0} when the expected version does not
 // match.
-var setScript = rueidis.NewLuaScript(`
+const setScriptSrc = `
+if redis.replicate_commands then redis.replicate_commands() end
 local cur = tonumber(redis.call('HGET', KEYS[1], '` + fieldVersion + `') or '0')
 if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= cur then
 	return {-1, 0}
@@ -83,13 +84,15 @@ else
 	redis.call('PERSIST', KEYS[1])
 end
 return {nv, expAt}
-`)
+`
+
+var setScript = rueidis.NewLuaScript(setScriptSrc)
 
 // deleteScript removes the key.  ARGV[1] is the expected version or empty
 // for none, and ARGV[2] is the expected expiry in unix milliseconds ('0' for
 // no expiry or missing) or empty for none.  it returns 0, or -1 when a check
 // does not match.
-var deleteScript = rueidis.NewLuaScript(`
+const deleteScriptSrc = `
 local cur = tonumber(redis.call('HGET', KEYS[1], '` + fieldVersion + `') or '0')
 if ARGV[1] ~= '' and tonumber(ARGV[1]) ~= cur then
 	return -1
@@ -102,12 +105,14 @@ if ARGV[2] ~= '' then
 end
 redis.call('DEL', KEYS[1])
 return 0
-`)
+`
+
+var deleteScript = rueidis.NewLuaScript(deleteScriptSrc)
 
 // extendScript moves the expiry to an absolute unix millisecond timestamp when
 // strictly later than the current expiry.  ARGV[1] is the new expiry in unix
 // milliseconds (0 for none).  it returns 0, or -1 when the key is missing.
-var extendScript = rueidis.NewLuaScript(`
+const extendScriptSrc = `
 if redis.call('EXISTS', KEYS[1]) == 0 then
 	return -1
 end
@@ -119,7 +124,9 @@ if curExp > 0 and newExp > curExp then
 	redis.call('PEXPIREAT', KEYS[1], expStr)
 end
 return 0
-`)
+`
+
+var extendScript = rueidis.NewLuaScript(extendScriptSrc)
 
 // Store is a kv.Store backed by redis.
 type Store struct {
