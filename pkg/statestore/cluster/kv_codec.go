@@ -304,6 +304,13 @@ func DecodeKVGetReq(b []byte) (KVGetReq, error) {
 	return req, nil
 }
 
+// kvGetRespEncodedLen returns the exact wire byte length of a non-error
+// KVGetResp for a value of valLen bytes:
+// WireErrNone(2) + Meta(kvMetaWireSize) + ValueLen(4) + valLen.
+func kvGetRespEncodedLen(valLen int) int {
+	return 2 + kvMetaWireSize + 4 + valLen
+}
+
 // EncodeKVGetResp encodes KVGetResp to compact binary form.
 func EncodeKVGetResp(resp KVGetResp) ([]byte, error) {
 	if uint64(len(resp.Value)) > math.MaxUint32 {
@@ -765,6 +772,7 @@ func EncodeKVListPeekResp(resp KVListPeekResp) ([]byte, error) {
 	w := newBinWriter(int(total))
 	w.putWireError(resp.Err)
 	w.putBool(resp.Truncated)
+	w.putUint64(resp.Version)
 	w.putUint32(uint32(len(resp.Items)))
 	for i := range resp.Items {
 		w.putKVItem(resp.Items[i])
@@ -782,6 +790,9 @@ func DecodeKVListPeekResp(b []byte) (KVListPeekResp, error) {
 	}
 	if resp.Err.Code == WireErrNone {
 		if resp.Truncated, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		if resp.Version, err = r.getUint64(); err != nil {
 			return resp, err
 		}
 		n, err := r.getUint32()

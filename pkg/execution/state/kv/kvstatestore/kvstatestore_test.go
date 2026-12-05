@@ -1098,3 +1098,160 @@ func TestStorePeekPaginationDeduplicatesAndTerminatesUnderSustainedPush(t *testi
 		require.Equal(t, []kv.Item{{ID: "a", Seq: 2, Value: json.RawMessage(`1`)}}, got)
 	})
 }
+
+type testImmediateKVLog struct {
+	mu   sync.Mutex
+	next uint64
+}
+
+func (l *testImmediateKVLog) Stage([]byte) (kvstore.Staged, error) {
+	l.mu.Lock()
+	l.next++
+	lsn := l.next
+	l.mu.Unlock()
+	return kvstore.Staged{LSN: lsn}, nil
+}
+
+func (l *testImmediateKVLog) Finish(context.Context, kvstore.Staged) error { return nil }
+func (l *testImmediateKVLog) WaitCommitted(context.Context, uint64) error  { return nil }
+
+func TestStorePeekRetriesOnClearAndRecreateAcrossPages(t *testing.T) {
+	ctx := context.Background()
+	tenant := domain.NewTenant(uuid.New(), uuid.New())
+	key := kv.Key{Tenant: tenant, Namespace: "inbox", Key: "clear-recreate"}
+
+	t.Run("mock version change across Clear and Push retries cleanly and returns only new list", func(t *testing.T) {
+		var pageCalls int
+		store := kvstatestore.NewWithPeekVersionAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error) {
+			pageCalls++
+			switch pageCalls {
+			case 1:
+				require.EqualValues(t, 0, minSeq)
+				require.EqualValues(t, kvstore.NoMaxSeq, maxSeq)
+				return []kvstore.Item{
+					{ID: "old1", Seq: 1, Value: []byte(`"old"`)},
+				}, 5, true, nil
+			case 2:
+				// Between page 1 and page 2 the list was cleared and recreated with new1.
+				require.EqualValues(t, 2, minSeq)
+				require.EqualValues(t, 10, maxSeq)
+				return []kvstore.Item{
+					{ID: "new1", Seq: 10, Value: []byte(`"new"`)},
+				}, 10, false, nil
+			case 3:
+				// Retry must reset minSeq = 0 and unpin maxSeq back to NoMaxSeq.
+				require.EqualValues(t, 0, minSeq)
+				require.EqualValues(t, kvstore.NoMaxSeq, maxSeq)
+				return []kvstore.Item{
+					{ID: "new1", Seq: 10, Value: []byte(`"new"`)},
+				}, 10, false, nil
+			default:
+				t.Fatalf("unexpected page call %d", pageCalls)
+				return nil, 0, false, nil
+			}
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{Count: 1, LastSeq: 10}, nil
+		})
+
+		got, err := store.Peek(ctx, key, 0)
+		require.NoError(t, err)
+		require.Equal(t, 3, pageCalls)
+		require.Equal(t, []kv.Item{
+			{ID: "new1", Seq: 10, Value: json.RawMessage(`"new"`)},
+		}, got)
+	})
+
+	t.Run("real kvstore.Table Clear and Push between pages never returns mixed old1 and new1", func(t *testing.T) {
+		eng := kvstore.NewMemEngine()
+		log := &testImmediateKVLog{}
+		tbl, err := kvstore.NewTable(kvstore.TableOptions{
+			Engine: eng,
+			Log:    log,
+			Clock:  sys.NewRealClock(),
+		})
+		require.NoError(t, err)
+
+		kvKey, err := kvstore.NewKey([32]byte(tenant), kvstore.KindList, key.Namespace, key.Key)
+		require.NoError(t, err)
+
+		// Push two items whose values force page 1 to truncate at 1 item under pageBudget.
+		val1 := []byte(`"old-item-1"`)
+		val2 := []byte(`"old-item-2"`)
+		_, err = tbl.Push(ctx, kvstore.PushReq{Key: kvKey, Item: kvstore.Item{ID: "old1", Value: val1}})
+		require.NoError(t, err)
+		_, err = tbl.Push(ctx, kvstore.PushReq{Key: kvKey, Item: kvstore.Item{ID: "old2", Value: val2}})
+		require.NoError(t, err)
+		tbl.AdvanceCommit(100)
+
+		pageBudget := len(val1) + 1 // fits one item per page so page 1 sets truncated=true
+		var (
+			pageCalls int
+			mutated   bool
+		)
+		store := kvstatestore.NewWithPeekVersionAndStatForTest(func(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error) {
+			pageCalls++
+			if pageCalls == 2 && !mutated {
+				// Clear and recreate the list right between page 1 and page 2.
+				mutated = true
+				require.NoError(t, tbl.Clear(ctx, k))
+				_, err := tbl.Push(ctx, kvstore.PushReq{Key: k, Item: kvstore.Item{ID: "new1", Value: []byte(`"new-item-1"`)}})
+				require.NoError(t, err)
+				tbl.AdvanceCommit(200)
+			}
+			return tbl.PeekRangeBoundedWithVersion(ctx, k, limit, minSeq, maxSeq, pageBudget, 0)
+		}, func(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error) {
+			return tbl.Stat(ctx, k)
+		})
+
+		got, err := store.Peek(ctx, key, 0)
+		require.NoError(t, err)
+		require.True(t, mutated)
+		require.Equal(t, 3, pageCalls)
+		require.Len(t, got, 1)
+		require.Equal(t, "new1", got[0].ID)
+		require.Equal(t, json.RawMessage(`"new-item-1"`), got[0].Value)
+	})
+
+	t.Run("PeekUpTo retries and returns empty when list is cleared between pages", func(t *testing.T) {
+		var pageCalls int
+		store := kvstatestore.NewWithPeekVersionAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error) {
+			pageCalls++
+			switch pageCalls {
+			case 1:
+				require.EqualValues(t, 0, minSeq)
+				require.EqualValues(t, 10, maxSeq)
+				return []kvstore.Item{{ID: "old1", Seq: 1, Value: []byte(`1`)}}, 5, true, nil
+			case 2:
+				// List was cleared before page 2: version drops to 0.
+				require.EqualValues(t, 2, minSeq)
+				require.EqualValues(t, 10, maxSeq)
+				return nil, 0, false, nil
+			case 3:
+				require.EqualValues(t, 0, minSeq)
+				require.EqualValues(t, 10, maxSeq)
+				return nil, 0, false, nil
+			default:
+				t.Fatalf("unexpected page call %d", pageCalls)
+				return nil, 0, false, nil
+			}
+		}, nil)
+
+		got, err := store.PeekUpTo(ctx, key, 10, 0)
+		require.NoError(t, err)
+		require.Equal(t, 3, pageCalls)
+		require.Empty(t, got)
+	})
+
+	t.Run("exhausted version retries returns ErrConflict", func(t *testing.T) {
+		var ver uint64
+		store := kvstatestore.NewWithPeekVersionAndStatForTest(func(_ context.Context, _ kvstore.Key, _ int, _, _ uint64) ([]kvstore.Item, uint64, bool, error) {
+			ver++
+			return []kvstore.Item{{ID: fmt.Sprintf("i%d", ver), Seq: ver, Value: []byte(`1`)}}, ver, true, nil
+		}, func(context.Context, kvstore.Key) (kvstore.ListStat, error) {
+			return kvstore.ListStat{Count: 100, LastSeq: ver + 10}, nil
+		})
+
+		_, err := store.Peek(ctx, key, 0)
+		require.ErrorIs(t, err, kv.ErrConflict)
+	})
+}

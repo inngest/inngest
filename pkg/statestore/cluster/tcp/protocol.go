@@ -127,6 +127,29 @@ var (
 
 var errOverloadedBytes = []byte(ErrOverloaded.Error())
 
+type maxResponseBytesKey struct{}
+
+// withMaxResponseBytes attaches the stream's maximum response payload size to
+// ctx once when a server stream is created.
+func withMaxResponseBytes(ctx context.Context, limit int) context.Context {
+	return context.WithValue(ctx, maxResponseBytesKey{}, limit)
+}
+
+// MaxResponseBytes returns the maximum response payload size in bytes allowed
+// on the active TCP server stream, or 0 if ctx has no configured limit.
+// Handlers can check this before allocating or encoding large responses that
+// would be rejected with ErrFrameTooLarge on the control lane.
+func MaxResponseBytes(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(maxResponseBytesKey{}).(int)
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 // RemoteError represents an error returned by the remote Handler.
 type RemoteError struct {
 	Message string

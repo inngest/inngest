@@ -1099,9 +1099,6 @@ func newServerStream(
 	onClose func(*serverStream),
 	wg *sync.WaitGroup,
 ) *serverStream {
-	// Use a stream-scoped context rather than the transport's base context so
-	// Transport.Close() can close the socket before canceling in-flight handlers.
-	ctx, cancel := context.WithCancel(context.Background())
 	maxPendingCount := max(256, cap(handlerSem))
 	maxPendingBytes := max(4<<20, 16*cfg.MaxSmallFrameBytes)
 	if lane == laneBulk {
@@ -1113,6 +1110,10 @@ func newServerStream(
 	}
 	base := newStreamBase(conn, lane, cfg, stats)
 	base.overload = newOverloadQueue(maxOverloadQueue)
+	// Use a stream-scoped context rather than the transport's base context so
+	// Transport.Close() can close the socket before canceling in-flight handlers.
+	// Attach base.maxPayload once per stream to avoid per-request allocations.
+	ctx, cancel := context.WithCancel(withMaxResponseBytes(context.Background(), base.maxPayload))
 	ss := &serverStream{
 		streamBase:     base,
 		handler:        handler,

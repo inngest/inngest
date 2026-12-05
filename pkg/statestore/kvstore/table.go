@@ -40,18 +40,18 @@ type TableOptions struct {
 	// large enough for the largest write the shard accepts, or that write
 	// never succeeds.  zero means DefaultOverlayBytes.
 	OverlayBytes int64
-	// ApplyBatchBytes bounds the value bytes that Apply gives to one
-	// Engine.Apply call.  one WAL record is never split, so a record larger
-	// than the bound is a batch of its own.  zero means
-	// DefaultApplyBatchBytes.
+	// ApplyBatchBytes bounds the estimated mutation bytes (value length plus
+	// per-mutation overhead) that Apply gives to one Engine.Apply call.  one
+	// WAL record is never split, so a record larger than the bound is a batch
+	// of its own.  zero means DefaultApplyBatchBytes.
 	ApplyBatchBytes int
 }
 
 // stripe is one key lock and the overlay records of the keys it guards.
 type stripe struct {
 	mu lockrank.Mutex[lockrank.KVStripe]
-	// recs maps a key to its newest overlay record.  rec.older links the
-	// earlier records of the same key.
+	// recs maps a key to its newest overlay record.  rec.older and rec.newer
+	// doubly-link the records of the same key.
 	recs map[Key]*rec
 }
 

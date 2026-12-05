@@ -273,6 +273,15 @@ func (c *Client) KVListPeek(ctx context.Context, k kvstore.Key, limit int, maxSe
 // from items[len(items)-1].Seq + 1. It always uses the bulk transport lane
 // because responses can exceed MaxSmallFrameBytes.
 func (c *Client) KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+	items, _, truncated, err := c.KVListPeekPageWithVersion(ctx, k, limit, minSeq, maxSeq)
+	return items, truncated, err
+}
+
+// KVListPeekPageWithVersion behaves like KVListPeekPage and also returns the
+// list metadata version observed at the snapshot for this page. Paginating
+// callers can compare versions across pages to detect concurrent mutations,
+// clears, or recreations.
+func (c *Client) KVListPeekPageWithVersion(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error) {
 	var resp KVListPeekResp
 	err := c.callKV(
 		ctx,
@@ -299,12 +308,12 @@ func (c *Client) KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, m
 		},
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return nil, false, wErr
+		return nil, 0, false, wErr
 	}
-	return resp.Items, resp.Truncated, nil
+	return resp.Items, resp.Version, resp.Truncated, nil
 }
 
 // KVListRemove removes the named item IDs from a list on the owning KV shard.

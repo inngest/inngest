@@ -15,6 +15,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore/kvpebble"
@@ -865,14 +866,20 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		defer release()
+		maxResp := tcp.MaxResponseBytes(ctx)
 		var (
-			encoded []byte
-			encErr  error
-			valLen  int64
+			encoded  []byte
+			encErr   error
+			valLen   int64
+			tooLarge bool
 		)
 		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
 			return kvTbl.GetView(ctx, req.Key, func(meta kvstore.Meta, val []byte) error {
 				valLen = int64(len(val))
+				if maxResp > 0 && kvGetRespEncodedLen(len(val)) > maxResp {
+					tooLarge = true
+					return nil
+				}
 				encoded, encErr = EncodeKVGetResp(KVGetResp{
 					Meta:  meta,
 					Value: val,
@@ -887,6 +894,9 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 				Err: EncodeWireError(err),
 			})
 			return msgID, b, out, errEnc
+		}
+		if tooLarge {
+			return msgID, nil, out, tcp.ErrFrameTooLarge
 		}
 		out.readBytes = valLen
 		return msgID, encoded, out, encErr
@@ -1040,11 +1050,12 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		defer release()
 		var (
 			items     []kvstore.Item
+			version   uint64
 			truncated bool
 		)
 		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
 			var peekErr error
-			items, truncated, peekErr = kvTbl.PeekRangeBounded(
+			items, version, truncated, peekErr = kvTbl.PeekRangeBoundedWithVersion(
 				ctx,
 				req.Key,
 				req.Limit,
@@ -1057,6 +1068,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		})
 		if err = recheckRead(ms, err); err != nil {
 			items = nil
+			version = 0
 			truncated = false
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1071,6 +1083,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		b, encErr := EncodeKVListPeekResp(KVListPeekResp{
 			Err:       EncodeWireError(err),
 			Items:     items,
+			Version:   version,
 			Truncated: truncated,
 		})
 		return msgID, b, out, encErr

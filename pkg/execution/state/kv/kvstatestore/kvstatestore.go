@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -20,7 +21,7 @@ type kvClient interface {
 	KVDelete(ctx context.Context, req kvstore.DeleteReq) error
 	KVExtend(ctx context.Context, k kvstore.Key, expiresAtMS int64) error
 	KVListPush(ctx context.Context, req kvstore.PushReq) (bool, error)
-	KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error)
+	KVListPeekPageWithVersion(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error)
 	KVListStat(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error)
 	KVListRemove(ctx context.Context, req kvstore.RemoveReq) error
 	KVListClear(ctx context.Context, k kvstore.Key) error
@@ -187,11 +188,19 @@ func (s *Store) PeekUpTo(ctx context.Context, k kv.Key, maxSeq uint64, limit int
 	return s.peek(ctx, key, limit, maxSeq)
 }
 
-func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uint64) ([]kv.Item, error) {
+const maxPeekVersionRetries = 8
+
+func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, origMaxSeq uint64) ([]kv.Item, error) {
 	items := make([]kv.Item, 0)
-	var minSeq uint64
-	var seen map[string]struct{}
-	pinnedMax := maxSeq != kvstore.NoMaxSeq
+	var (
+		minSeq         uint64
+		maxSeq         = origMaxSeq
+		pinnedMax      = origMaxSeq != kvstore.NoMaxSeq
+		seen           map[string]struct{}
+		pageVersion    uint64
+		hasPageVersion bool
+		retries        int
+	)
 	for {
 		remaining := 0
 		if limit > 0 {
@@ -200,9 +209,29 @@ func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uin
 				break
 			}
 		}
-		page, truncated, err := s.client.KVListPeekPage(ctx, key, remaining, minSeq, maxSeq)
+		page, version, truncated, err := s.client.KVListPeekPageWithVersion(ctx, key, remaining, minSeq, maxSeq)
 		if err != nil {
 			return nil, mapErr(err)
+		}
+		if !hasPageVersion {
+			pageVersion = version
+			hasPageVersion = true
+		} else if version != pageVersion {
+			// The list was mutated, cleared, or recreated between pages;
+			// discard partial results and restart from minSeq = 0 so callers
+			// only observe an atomic point-in-time snapshot.
+			if retries >= maxPeekVersionRetries {
+				return nil, fmt.Errorf("kvstatestore: list modified concurrently during paginated peek: %w", kv.ErrConflict)
+			}
+			retries++
+			items = items[:0]
+			minSeq = 0
+			maxSeq = origMaxSeq
+			pinnedMax = origMaxSeq != kvstore.NoMaxSeq
+			seen = nil
+			pageVersion = 0
+			hasPageVersion = false
+			continue
 		}
 		skippedDup := false
 		for _, it := range page {

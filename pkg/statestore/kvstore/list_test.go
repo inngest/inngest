@@ -742,3 +742,64 @@ func TestPeekRangeBoundedDetectsTruncateRecommitABA(t *testing.T) {
 		t.Fatalf("item[1].Value = %q, want post-truncate", items[1].Value)
 	}
 }
+
+func TestPeekRangeBoundedWithVersionMonotonicAcrossClearAndRecreate(t *testing.T) {
+	clk := newFakeClock(1000)
+	tbl, _, log := newTestTable(t, clk)
+	k := listKey(t, 1, "ver-list")
+
+	// Missing list returns version 0.
+	items, ver0, trunc, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || trunc || len(items) != 0 || ver0 != 0 {
+		t.Fatalf("missing list = (%v, ver=%d, trunc=%v, err=%v), want empty ver=0", items, ver0, trunc, err)
+	}
+
+	// Overlay-only list returns non-zero version.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "a", Value: []byte("1")}})
+	items, ver1, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 1 || ver1 == 0 {
+		t.Fatalf("overlay push 1 = (len=%d, ver=%d, err=%v), want len=1 ver>0", len(items), ver1, err)
+	}
+
+	// Engine-only list preserves the exact same version after Commit.
+	mustCommit(t, tbl, log.last())
+	items, ver1Eng, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 1 || ver1Eng != ver1 {
+		t.Fatalf("engine peek = (len=%d, ver=%d, err=%v), want len=1 ver=%d", len(items), ver1Eng, err, ver1)
+	}
+
+	// Merged overlay + engine increments version strictly.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "b", Value: []byte("2")}})
+	items, ver2, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 2 || ver2 <= ver1 {
+		t.Fatalf("merged peek = (len=%d, ver=%d, err=%v), want len=2 ver>%d", len(items), ver2, err, ver1)
+	}
+
+	// Clear resets visible version to 0 (both overlay and after commit).
+	if err := tbl.Clear(bg, k); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	items, verCleared, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 0 || verCleared != 0 {
+		t.Fatalf("cleared overlay peek = (len=%d, ver=%d, err=%v), want empty ver=0", len(items), verCleared, err)
+	}
+
+	// Recreate on overlay cleared-barrier gets a strictly higher version than before Clear.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "new1", Value: []byte("3")}})
+	items, ver3, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 1 || items[0].ID != "new1" || ver3 <= ver2 {
+		t.Fatalf("recreated overlay peek = (items=%v, ver=%d, err=%v), want [new1] ver>%d", items, ver3, err, ver2)
+	}
+
+	// Empty sequence range on a live list still returns the live version so
+	// paginated callers notice version changes even when a page returns 0 items.
+	emptyInRange, verEmptyRange, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, items[0].Seq+1, NoMaxSeq, 0, 0)
+	if err != nil || len(emptyInRange) != 0 || verEmptyRange != ver3 {
+		t.Fatalf("empty range overlay peek = (len=%d, ver=%d, err=%v), want len=0 ver=%d", len(emptyInRange), verEmptyRange, err, ver3)
+	}
+	mustCommit(t, tbl, log.last())
+	emptyInRangeEng, verEmptyRangeEng, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, items[0].Seq+1, NoMaxSeq, 0, 0)
+	if err != nil || len(emptyInRangeEng) != 0 || verEmptyRangeEng != ver3 {
+		t.Fatalf("empty range engine peek = (len=%d, ver=%d, err=%v), want len=0 ver=%d", len(emptyInRangeEng), verEmptyRangeEng, err, ver3)
+	}
+}

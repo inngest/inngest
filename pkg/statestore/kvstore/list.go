@@ -200,11 +200,22 @@ func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64
 // can resume from items[len(items)-1].Seq + 1.  if the very first matching
 // item exceeds maxBytes it returns (nil, false, ErrTooLarge).
 func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
+	items, _, truncated, err := t.PeekRangeBoundedWithVersion(ctx, k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
+	return items, truncated, err
+}
+
+// PeekRangeBoundedWithVersion behaves like PeekRangeBounded and also returns
+// the list metadata version observed for the snapshot (0 when the list is
+// missing, expired, or the requested sequence range is empty).  Meta.Version
+// increases monotonically across mutations, clears, expiries, and recreations,
+// so paginated callers can compare versions across pages to guarantee a
+// consistent point-in-time snapshot.
+func (t *Table) PeekRangeBoundedWithVersion(ctx context.Context, k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, uint64, bool, error) {
 	if !validKey(&k, KindList) {
-		return nil, false, ErrInvalidKey
+		return nil, 0, false, ErrInvalidKey
 	}
 	if maxSeq == 0 || minSeq > maxSeq {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	st := t.stripeOf(&k)
 	var known uint64
@@ -214,7 +225,7 @@ func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, 
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {
-				return nil, false, err
+				return nil, 0, false, err
 			}
 			known = wait
 			continue
@@ -226,19 +237,20 @@ func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, 
 
 		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
 			st.mu.Unlock()
-			return nil, false, nil
+			return nil, 0, false, nil
 		}
 
 		// copy staged mutations under the stripe lock so the engine scan runs
 		// without holding the lock and never touches a released overlay rec.
 		rLSN := r.lsn
+		version := r.meta.Version
 		snap := snapshotOverlayLocked(r, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
 		st.mu.Unlock()
 		if snap.cleared {
 			if snap.tooLarge {
-				return nil, false, ErrTooLarge
+				return nil, 0, false, ErrTooLarge
 			}
-			return snap.items, snap.truncated, nil
+			return snap.items, version, snap.truncated, nil
 		}
 
 		items, truncated, err := t.mergeOverlayAndEngine(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap)
@@ -249,7 +261,10 @@ func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, 
 		if stale {
 			continue
 		}
-		return items, truncated, err
+		if err != nil {
+			return nil, 0, false, err
+		}
+		return items, version, truncated, nil
 	}
 }
 
@@ -260,12 +275,13 @@ func peekItemCost(idLen, valLen, perItemOverhead int) int {
 	return valLen
 }
 
-func (t *Table) scanEngineListWithMeta(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
+func (t *Table) scanEngineListWithMeta(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, uint64, bool, error) {
 	now := t.clock.NowMS()
 	var out []Item
 	var totalBytes int
 	var tooLarge bool
 	var truncated bool
+	var version uint64
 	visit := func(seq uint64, id string, val []byte) bool {
 		cost := peekItemCost(len(id), len(val), perItemOverhead)
 		if maxBytes > 0 && totalBytes+cost > maxBytes {
@@ -289,27 +305,29 @@ func (t *Table) scanEngineListWithMeta(k Key, limit int, minSeq, maxSeq uint64, 
 			return !expired(m.ExpiresAtMS, now)
 		}, visit)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if !found || expired(meta.ExpiresAtMS, now) {
-			return nil, false, nil
+			return nil, 0, false, nil
 		}
+		version = meta.Version
 	} else {
 		meta, found, err := t.eng.GetMeta(k)
 		if err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 		if !found || expired(meta.ExpiresAtMS, now) {
-			return nil, false, nil
+			return nil, 0, false, nil
 		}
+		version = meta.Version
 		if err := t.eng.ScanListItems(k, minSeq, maxSeq, visit); err != nil {
-			return nil, false, err
+			return nil, 0, false, err
 		}
 	}
 	if tooLarge {
-		return nil, false, ErrTooLarge
+		return nil, 0, false, ErrTooLarge
 	}
-	return out, truncated, nil
+	return out, version, truncated, nil
 }
 
 type overlayListItem struct {
