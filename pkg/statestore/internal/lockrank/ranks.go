@@ -45,23 +45,26 @@ type (
 	QueueReclaim [15]struct{}
 	// QueueApply serializes committed record drains into hot DRAM / cold storage.
 	QueueApply [16]struct{}
+	// QueueColdGate serializes non-WAL cold transitions (refill, wheel promotion,
+	// spills, and deferred cold block drops) against checkpoint FlushUpTo/WriteCheckpoint.
+	QueueColdGate [17]struct{}
 	// QueueCommit serializes overlay commit and truncation drains.
-	QueueCommit [17]struct{}
+	QueueCommit [18]struct{}
 	// QueueStripe is one of the 256 per-pointer stripe locks in queue.Table.
 	// A goroutine never holds two QueueStripe locks simultaneously.
-	QueueStripe [18]struct{}
+	QueueStripe [19]struct{}
 	// QueueInProg protects active lease maps and the 100ms in-progress wheel.
-	QueueInProg [19]struct{}
+	QueueInProg [20]struct{}
 	// QueueTracker protects GroupJobTracker and off-heap tombstone/cancel tables.
-	QueueTracker [20]struct{}
+	QueueTracker [21]struct{}
 	// QueueWheel protects the DRAM L0 timing wheel and parked-bucket wakeups.
-	QueueWheel [21]struct{}
+	QueueWheel [22]struct{}
 	// QueueOrder is queue.Table.qmu, held across Log.Stage and overlay enqueue.
-	QueueOrder [22]struct{}
+	QueueOrder [23]struct{}
 	// QueueStage is the queue WAL staging lock.
-	QueueStage [23]struct{}
+	QueueStage [24]struct{}
 	// QueueCold protects ODirectFIFOWheelStore block/chain/wheel metadata.
-	QueueCold [24]struct{}
+	QueueCold [25]struct{}
 	// QueueColdIO protects ODirectFIFOWheelStore file handle LRU cache.
-	QueueColdIO [25]struct{}
+	QueueColdIO [26]struct{}
 )

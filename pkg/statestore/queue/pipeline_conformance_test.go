@@ -535,6 +535,11 @@ type qpHarness struct {
 	quorumCommit int
 	// True only while synchronously paused inside the "queue.pop.after_detach" hook.
 	popDetached bool
+	// True only while synchronously paused inside an in-flight checkpoint cut
+	// ("coldqueue.checkpoint.before_commit_footer"), between BeginCheckpointCut
+	// and FinishWriteCheckpoint.
+	ckptCutActive bool
+	ckptCutLSN    int
 
 	// Live receiver shard used to project ExportSnapshot directly from the
 	// receiver's installed state and receiverColdFS (NEVER from the source table!).
@@ -976,12 +981,38 @@ func (h *qpHarness) observe(action string) {
 			"dramHot":         dramHot,
 			"inTransit":       inTransit,
 			"coldDisk":        coldDisk,
+			"ckptCutActive":   h.ckptCutActive,
+			"ckptCutLSN":      h.ckptCutLSN,
 			"snap":            snap,
 			"installMarker":   installMarker,
 			"needsCatchup":    needsCatchup,
 			"installPhase":    installPhase,
 		},
 	})
+}
+
+func (h *qpHarness) flushAndCheckpointObserved(ctx context.Context, wantLSN uint64) {
+	h.t.Helper()
+	var hooked atomic.Bool
+	sim.SetPointHook(func(point string) {
+		if point != "coldqueue.checkpoint.before_commit_footer" || !hooked.CompareAndSwap(false, true) {
+			return
+		}
+		h.ckptCutActive = true
+		h.ckptCutLSN = int(wantLSN)
+		h.observe("BeginCheckpointCut")
+	})
+	ckptLSN, err := h.sh.FlushAndCheckpoint(ctx)
+	sim.SetPointHook(nil)
+	if err != nil || ckptLSN != wantLSN {
+		h.t.Fatalf("FlushAndCheckpoint(%d): ckpt=%d err=%v", wantLSN, ckptLSN, err)
+	}
+	if !hooked.Load() {
+		h.t.Fatalf("expected coldqueue.checkpoint.before_commit_footer point hook to fire for ckptLSN=%d", wantLSN)
+	}
+	h.ckptCutActive = false
+	h.ckptCutLSN = 0
+	h.observe("FinishWriteCheckpoint")
 }
 
 func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) {
@@ -992,6 +1023,8 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 	h.sh = nil
 	h.cold = nil
 	h.w = nil
+	h.ckptCutActive = false
+	h.ckptCutLSN = 0
 	h.installPhase = "none"
 
 	w, err := wal.Open(h.walFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
@@ -1044,6 +1077,7 @@ func TestQueuePipelineConform(t *testing.T) {
 	var scenario3Obs []qpObs
 	var scenario6Obs []qpObs
 	var scenario7Obs []qpObs
+	var scenario8Obs []qpObs
 
 	// Scenario 1: Enqueue -> Commit -> Persist -> Spill -> WriteCheckpoint(1) ->
 	// PopColdDetach (via sim.SetPointHook on "queue.pop.after_detach") ->
@@ -1102,14 +1136,11 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.observe("SpillToCold")
 
-		// Write 0x13 checkpoint at LSN 1 and hold a snapshot pin across the pop/checkpoint
-		// so we can observe WriteCheckpoint (block still physically retained on disk)
-		// and RetireColdBlock (physical block recycled on unpin) as distinct real disk states!
-		ckpt1, err := h.sh.FlushAndCheckpoint(ctx)
-		if err != nil || ckpt1 != 1 {
-			t.Fatalf("FlushAndCheckpoint(1): ckpt=%d err=%v", ckpt1, err)
-		}
-		h.observe("WriteCheckpoint")
+		// Write 0x13 checkpoint at LSN 1 (BeginCheckpointCut -> FinishWriteCheckpoint)
+		// and hold a snapshot pin across the pop/checkpoint so we can observe
+		// FinishWriteCheckpoint (block still physically retained on disk) and
+		// RetireColdBlock (physical block recycled on unpin) as distinct real disk states!
+		h.flushAndCheckpointObserved(ctx, 1)
 
 		_, pinLSN, _, unpin, err := h.sh.PinSnapshotWithHandle(1)
 		if err != nil || pinLSN != 1 {
@@ -1185,17 +1216,14 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.observe("PersistCommit")
 
-		// WriteCheckpoint (0x13 rotating checkpoint at LSN 2 via Shard.FlushAndCheckpoint).
-		// Because pinID still pins the 0x11 block, the segment stays physically on disk
-		// with segPendingRetire=true until unpin() triggers deferred recycle!
-		ckpt2, err := h.sh.FlushAndCheckpoint(ctx)
-		if err != nil || ckpt2 != 2 {
-			t.Fatalf("FlushAndCheckpoint(2): ckpt=%d err=%v", ckpt2, err)
-		}
+		// BeginCheckpointCut -> FinishWriteCheckpoint (0x13 rotating checkpoint at
+		// LSN 2 via Shard.FlushAndCheckpoint). Because pinID still pins the 0x11
+		// block, the segment stays physically on disk with segPendingRetire=true
+		// until unpin() triggers deferred recycle!
+		h.flushAndCheckpointObserved(ctx, 2)
 		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found {
 			t.Fatalf("expected pinned 0x11 block still present until unpin")
 		}
-		h.observe("WriteCheckpoint")
 
 		// RetireColdBlock: release snapshot pin -> coldqueue physically recycles the
 		// deferred 0x11 block to BlockTypeFree now that 0x13 checkpoint at LSN 2 is durable!
@@ -1328,12 +1356,8 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.observe("SpillToCold")
 
-		// WriteCheckpoint(3) via Shard.FlushAndCheckpoint.
-		ckptLSN, err := h.sh.FlushAndCheckpoint(ctx)
-		if err != nil || ckptLSN != 3 {
-			t.Fatalf("FlushAndCheckpoint(3): lsn=%d err=%v", ckptLSN, err)
-		}
-		h.observe("WriteCheckpoint")
+		// BeginCheckpointCut -> FinishWriteCheckpoint (3) via Shard.FlushAndCheckpoint.
+		h.flushAndCheckpointObserved(ctx, 3)
 
 		// SimFS.Crash + OpenShard reopen!
 		h.crashAndReopen(ctx, sim.PowerLossDropAll)
@@ -1420,16 +1444,12 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.observe("AdvanceCommit")
 
-		// PersistCommit(3) -> WriteCheckpoint(3) via Shard.
+		// PersistCommit(3) -> BeginCheckpointCut -> FinishWriteCheckpoint (3) via Shard.
 		if err := h.sh.PersistCommit(3); err != nil {
 			t.Fatalf("PersistCommit(3): %v", err)
 		}
 		h.observe("PersistCommit")
-		ckptLSN, err := h.sh.FlushAndCheckpoint(ctx)
-		if err != nil || ckptLSN != 3 {
-			t.Fatalf("FlushAndCheckpoint(3): lsn=%d err=%v", ckptLSN, err)
-		}
-		h.observe("WriteCheckpoint")
+		h.flushAndCheckpointObserved(ctx, 3)
 
 		// Verify Shard rejects too-new PinSnapshotWithHandle(persisted+1) with ErrSnapshotTooNew!
 		persisted := h.sh.PersistedCommittedLSN()
@@ -2078,11 +2098,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.observe("SpillToCold")
 
-		ckpt1, err := h.sh.FlushAndCheckpoint(ctx)
-		if err != nil || ckpt1 != 1 {
-			t.Fatalf("FlushAndCheckpoint(1): ckpt=%d err=%v", ckpt1, err)
-		}
-		h.observe("WriteCheckpoint")
+		h.flushAndCheckpointObserved(ctx, 1)
 
 		// Volatile cold refill WITHOUT writing a new 0x13 checkpoint!
 		// Detaches the cold item and moves its 0x11 block to PendingRecycle
@@ -2247,12 +2263,166 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 	})
 
-	// Negative Controls: mutate valid traces in 10 distinct ways and assert
+	// Scenario 8: Enqueue(1) -> Commit(1) -> Persist(1) -> SpillToCold ->
+	// BeginCheckpointCut(1) (paused at "coldqueue.checkpoint.before_commit_footer"
+	// with Table.cmu released) -> concurrent StageCancel(2) + AdvanceCommit(2)
+	// (UNPERSISTED: persistedCommit stays 1!) -> FinishWriteCheckpoint(1) ->
+	// prove 0x13 checkpoint at LSN 1 preserves cut (ckptStatus="queued",
+	// ckptPopped=false, segHasItem=true, maxLSN=1 <= persistedCommit=1) ->
+	// SimFS.Crash + OpenShard -> TruncateWAL(1)/TruncateOverlay -> prove
+	// queued item survives crash cleanly!
+	t.Run("checkpoint_cut_concurrent_cancel_preserves_cut", func(t *testing.T) {
+		h := newQPHarness(t, 7007)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> Commit(1) -> PersistCommit(1) -> SpillToCold.
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("ckpt-cut-concurrent-cancel-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		h.tbl().spillPointerUpTo(h.ptr, 0, h.sh.PersistedCommittedLSN())
+		if err := h.cold.FlushUpTo(ctx, queueConformVShard, 1); err != nil {
+			t.Fatalf("FlushUpTo(1): %v", err)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected physical cold segment on coldFS, got %+v", disk)
+		}
+		h.observe("SpillToCold")
+
+		// BeginCheckpointCut(1) -> interleave concurrent UNPERSISTED StageCancel(2) +
+		// AdvanceCommit(2) on a separate goroutine while checkpoint I/O is paused
+		// right before Page-1023 commit footer -> FinishWriteCheckpoint(1)!
+		var hooked atomic.Bool
+		var hookErr error
+		sim.SetPointHook(func(point string) {
+			if point != "coldqueue.checkpoint.before_commit_footer" || !hooked.CompareAndSwap(false, true) {
+				return
+			}
+			if _, ok := h.cold.LatestCheckpoint(queueConformVShard); ok {
+				hookErr = errors.New("checkpoint already visible before Page-1023 commit footer")
+				return
+			}
+			h.ckptCutActive = true
+			h.ckptCutLSN = 1
+			h.observe("BeginCheckpointCut")
+
+			// Run concurrent CancelItem(2) + AdvanceCommit(2) on a separate goroutine
+			// (exercising true concurrency off Table.cmu while FlushAndCheckpoint
+			// holds reclaimMu + coldGateMu).
+			done := make(chan error, 1)
+			go func() {
+				if cerr := h.tbl().CancelItem(ctx, CancelItemReq{
+					Pointer:    h.ptr,
+					ItemIDHash: h.trackedHash,
+					GroupID:    h.trackedGID,
+				}); cerr != nil {
+					done <- fmt.Errorf("concurrent CancelItem: %w", cerr)
+					return
+				}
+				h.observe("StageCancel")
+
+				h.quorumCommit = 2
+				h.sh.AdvanceCommit(2)
+				if st := h.tbl().Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 {
+					done <- fmt.Errorf("expected BacklogSize=0 after concurrent cancel commit, got %+v", st)
+					return
+				}
+				if p := h.sh.PersistedCommittedLSN(); p != 1 {
+					done <- fmt.Errorf("expected persistedCommit=1 (cancel still unpersisted), got %d", p)
+					return
+				}
+				h.observe("AdvanceCommit")
+				done <- nil
+			}()
+			hookErr = <-done
+		})
+		ckpt1, err := h.sh.FlushAndCheckpoint(ctx)
+		sim.SetPointHook(nil)
+		if err != nil || ckpt1 != 1 {
+			t.Fatalf("FlushAndCheckpoint(1): ckpt=%d err=%v", ckpt1, err)
+		}
+		if hookErr != nil {
+			t.Fatalf("hook error: %v", hookErr)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected coldqueue.checkpoint.before_commit_footer point hook to fire")
+		}
+		h.ckptCutActive = false
+		h.ckptCutLSN = 0
+
+		// Verify the durable 0x13 checkpoint at LSN 1 preserved the cut cleanly:
+		// physical 0x11 block MUST still exist on coldFS, ckptStatus="queued",
+		// ckptPopped=false, and maxLSN=1 <= persistedCommit=1!
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("post-cut concurrent cancel prematurely recycled cold block: %+v", disk)
+		}
+		cd := h.readColdDisk(h.readWAL())
+		if cd.CkptLSN != 1 || cd.CkptStatus != "queued" || cd.CkptPopped || !cd.SegHasItem || cd.MaxLSN != 1 {
+			t.Fatalf("in-flight checkpoint cut corrupted by concurrent cancel: %+v", cd)
+		}
+		h.observe("FinishWriteCheckpoint")
+
+		// SimFS.Crash + OpenShard reopen at persistedCommit=1 (with unpersisted LSN 2
+		// Cancel still in WAL tail): recovery MUST restore the LSN 1 queued item in cold
+		// and leave LSN 2 Cancel uncommitted in overlay!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		if st := h.tbl().Stats(); st.CheckpointLSN != 1 || st.BacklogSize != 1 || st.ColdItemCount != 1 || st.OverlayBytes == 0 {
+			t.Fatalf("unexpected post-crash state after concurrent cancel during checkpoint cut: %+v", st)
+		}
+		h.observe("CrashAndRecover")
+
+		// Truncate uncommitted LSN 2 Cancel from WAL + overlay -> item remains queued!
+		h.quorumCommit = 1
+		if err := h.sh.TruncateWAL(1); err != nil {
+			t.Fatalf("Shard.TruncateWAL(1): %v", err)
+		}
+		if err := h.sh.RebuildFromWAL(1); err != nil {
+			t.Fatalf("Shard.RebuildFromWAL(1): %v", err)
+		}
+		if st := h.tbl().Stats(); st.OverlayBytes != 0 || st.BacklogSize != 1 || st.ColdItemCount != 1 {
+			t.Fatalf("expected queued cold item preserved after truncating unpersisted cancel, got %+v", st)
+		}
+		h.observe("TruncateOverlay")
+
+		scenario8Obs = h.observations
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+
+		// Post-conformance live verification: unfence & claim the recovered item!
+		h.sh.Unfence()
+		h.sh.SetStageOnly(false)
+		clm, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "post-ckpt-cut-claim",
+		})
+		if err != nil || len(clm.Items) != 1 || string(clm.Items[0].Payload) != "ckpt-cut-concurrent-cancel-payload" {
+			t.Fatalf("failed to claim item after concurrent-cancel checkpoint crash recovery: items=%+v err=%v", clm.Items, err)
+		}
+	})
+
+	// Negative Controls: mutate valid traces in 11 distinct ways and assert
 	// everystate conform REJECTS every mutated trace (exit 12 or 20)!
 	t.Run("negative_controls", func(t *testing.T) {
-		if len(scenario1Obs) < 10 || len(scenario2Obs) < 8 || len(scenario3Obs) < 8 || len(scenario6Obs) < 7 || len(scenario7Obs) < 8 {
-			t.Fatalf("prerequisite scenario traces incomplete: s1=%d s2=%d s3=%d s6=%d s7=%d",
-				len(scenario1Obs), len(scenario2Obs), len(scenario3Obs), len(scenario6Obs), len(scenario7Obs))
+		if len(scenario1Obs) < 10 || len(scenario2Obs) < 8 || len(scenario3Obs) < 8 || len(scenario6Obs) < 7 || len(scenario7Obs) < 8 || len(scenario8Obs) < 9 {
+			t.Fatalf("prerequisite scenario traces incomplete: s1=%d s2=%d s3=%d s6=%d s7=%d s8=%d",
+				len(scenario1Obs), len(scenario2Obs), len(scenario3Obs), len(scenario6Obs), len(scenario7Obs), len(scenario8Obs))
 		}
 
 		cloneQPObs := func(src []qpObs) []qpObs {
@@ -2454,6 +2624,34 @@ func TestQueuePipelineConform(t *testing.T) {
 			snapMap["item"] = qpEmptyHot()
 			assertRejected(t, "qp_mut_snapshot_drops_pending_recycle_block", mut)
 		})
+
+		t.Run("concurrent_cold_drop_corrupts_checkpoint", func(t *testing.T) {
+			// From scenario 8 at FinishWriteCheckpoint(1) after an unpersisted
+			// concurrent Cancel(2) during BeginCheckpointCut(1): tamper coldDisk
+			// so the post-cut cold drop bakes ckptPopped=true, recycles the block
+			// still required by cutLSN=1 (segHasItem=false), and leaks maxLSN=2
+			// above persistedCommit=1! Must be rejected by everystate conform (exit 20).
+			finishIdx := findActionIdx(scenario8Obs, "FinishWriteCheckpoint", 1)
+			mut := cloneQPObs(scenario8Obs[:finishIdx+1])
+			coldMap := mut[finishIdx].State["coldDisk"].(map[string]any)
+			coldMap["segHasItem"] = false
+			coldMap["segEnqLSN"] = 0
+			coldMap["segLastMutLSN"] = 0
+			coldMap["segPendingRetire"] = false
+			coldMap["ckptPopped"] = true
+			coldMap["maxLSN"] = 2
+
+			tracePath := writeQueueTrace(t, "qp_mut_concurrent_cold_drop_corrupts_checkpoint", mut)
+			out, err := runQueueConform(t, everystateBin, "QueuePipeline.tla", "QueuePipeline_Conformance.cfg", tracePath, queuePipelineConformHiddenSteps)
+			if err == nil {
+				t.Fatalf("expected everystate conform to REJECT mutated trace (exit 20), but it succeeded:\n%s", out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 20 {
+				t.Fatalf("expected exit 20 for qp_mut_concurrent_cold_drop_corrupts_checkpoint, got err=%v:\n%s", err, out)
+			}
+			t.Logf("negative control qp_mut_concurrent_cold_drop_corrupts_checkpoint rejected as expected (exit %d): %s", exitErr.ExitCode(), strings.TrimSpace(out))
+		})
 	})
 }
 
@@ -2512,6 +2710,7 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueuePipeline.tla", "QueuePipeline_BugSpillUnpersistedRequeue.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugRemoveMarkerBeforeWALReset.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugSnapshotDropsPendingBlock.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugConcurrentColdDropCorruptsCheckpoint.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugProvisionalBurnsAttempt.cfg"},

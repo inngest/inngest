@@ -64,8 +64,8 @@ type ShardOptions struct {
 //
 // Locking follows pkg/statestore/internal/lockrank/ranks.go strictly:
 //
-//	QueueReclaim (reclaimMu) < QueueApply (applyMu) < Table.cmu (QueueCommit)
-//	< Table stripes/inProg/tracker/l0/qmu < QueueStage (stageMu) < QueueCold.
+//	QueueReclaim (reclaimMu) < QueueApply (applyMu) < Table.coldGateMu (QueueColdGate)
+//	< Table.cmu (QueueCommit) < Table stripes/inProg/tracker/l0/qmu < QueueStage (stageMu) < QueueCold.
 type Shard struct {
 	shardID    uint32
 	vshard     coldqueue.VShardID
@@ -671,6 +671,28 @@ func (s *Shard) FlushAndCheckpoint(ctx context.Context) (uint64, error) {
 	return s.flushAndCheckpointLocked(ctx)
 }
 
+// currentDurablePersistedBound computes the live upper bound on checkpointable
+// LSNs for this shard: min(wal.PersistedCommittedLSN, committedLSN, wal.ShardDurableLSN).
+// Returns 0 if the shard is closed, fenced, awaiting catchup, or installing.
+func (s *Shard) currentDurablePersistedBound() uint64 {
+	if s.closed.Load() || s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
+		return 0
+	}
+	var persistedLSN uint64
+	if s.wal != nil {
+		persistedLSN = s.wal.PersistedCommittedLSN(s.shardID)
+	} else {
+		persistedLSN = s.committedLSN.Load()
+	}
+	bound := min(persistedLSN, s.committedLSN.Load())
+	if s.wal != nil {
+		if dur := s.wal.ShardDurableLSN(s.shardID); dur < bound {
+			bound = dur
+		}
+	}
+	return bound
+}
+
 // flushAndCheckpointLocked implements FlushAndCheckpoint. Caller holds reclaimMu.
 func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
@@ -692,20 +714,11 @@ func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
 		return 0, nil
 	}
 	var walResetGen uint64
-	var persistedLSN uint64
 	if s.wal != nil {
 		walResetGen = s.wal.ShardResetGen(s.shardID)
-		persistedLSN = s.wal.PersistedCommittedLSN(s.shardID)
-	} else {
-		persistedLSN = s.committedLSN.Load()
 	}
 	resetGen := s.resetGen.Load()
-	cutLSN := min(persistedLSN, s.committedLSN.Load())
-	if s.wal != nil {
-		if dur := s.wal.ShardDurableLSN(s.shardID); dur < cutLSN {
-			cutLSN = dur
-		}
-	}
+	cutLSN := s.currentDurablePersistedBound()
 	s.applyMu.Unlock()
 
 	if cutLSN == 0 {
@@ -714,7 +727,10 @@ func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
 
 	// Perform cold flush & 0x13 checkpoint strictly OFF applyMu so concurrent
 	// follower applies and truncations are never blocked on cold disk I/O.
-	ckpt, wrote, err := tbl.spillAndCheckpointUnlocked(ctx, cutLSN)
+	// Re-read the shard's live durable/persisted upper bound so FlushAndCheckpoint
+	// NEVER checkpoints above ShardDurableLSN or committedLSN while still
+	// advancing smoothly under continuous load.
+	ckpt, wrote, err := tbl.spillAndCheckpointUnlocked(ctx, cutLSN, s.currentDurablePersistedBound)
 	if err != nil {
 		return 0, err
 	}

@@ -16,6 +16,7 @@ const (
 	jobFlagInProg     uint8 = 1 << 3
 	jobFlagHasColdLoc uint8 = 1 << 4
 	jobFlagCanceled   uint8 = 1 << 5
+	jobFlagInColdFIFO uint8 = 1 << 6
 
 	// Off-heap mmap slot layout for GroupJobTracker:
 	//   [0]       state (0=empty, 1=occupied, 2=tombstone)

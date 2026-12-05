@@ -304,7 +304,6 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 // advance, and LastApplyError() surfaces the failure until retried via Apply.
 func (t *Table) AdvanceCommit(lsn uint64) {
 	t.cmu.Lock()
-	defer t.cmu.Unlock()
 	// Advance committed inside QueueCommit so a goroutine blocked on cmu
 	// cannot have its LSN drained early by an earlier caller before the
 	// higher-LSN caller can reach SetPersistedCommitLSN (and so concurrent
@@ -316,6 +315,8 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 		}
 	}
 	_ = t.drainCommittedLocked(t.committed.Load())
+	t.cmu.Unlock()
+	t.tryDrainPendingColdOps()
 }
 
 // Apply drains committed overlay records up to min(lsn, committed) into
@@ -325,19 +326,22 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 // replayable.
 func (t *Table) Apply(lsn uint64) error {
 	t.cmu.Lock()
-	defer t.cmu.Unlock()
 
 	target := min(lsn, t.committed.Load())
 	if target == 0 {
+		t.cmu.Unlock()
 		return nil
 	}
 	if err := t.drainCommittedLocked(target); err != nil {
+		t.cmu.Unlock()
 		return err
 	}
 	if t.appliedLSN.Load() < target {
 		t.appliedLSN.Store(target)
 		t.SetLastLSN(target)
 	}
+	t.cmu.Unlock()
+	t.tryDrainPendingColdOps()
 	return nil
 }
 
@@ -357,6 +361,7 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 	t.cmu.Lock()
 	drainErr := t.drainCommittedLocked(min(lsn, t.committed.Load()))
 	t.cmu.Unlock()
+	t.tryDrainPendingColdOps()
 	if out := r.outcome.Load(); out != nil {
 		return out
 	}
@@ -441,6 +446,7 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 		p = next
 	}
 	t.clearPendingAboveLSN(lsn)
+	t.truncatePendingColdOpsLocked(lsn)
 	return nil
 }
 
@@ -451,9 +457,10 @@ func (t *Table) SetPersistedCommitLSN(lsn uint64) {
 	for {
 		cur := t.persistedCommitLSN.Load()
 		if lsn <= cur || t.persistedCommitLSN.CompareAndSwap(cur, lsn) {
-			return
+			break
 		}
 	}
+	t.tryDrainPendingColdOps()
 }
 
 // drainCommittedLocked pops committed overlay records up to target from the

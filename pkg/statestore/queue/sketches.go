@@ -379,9 +379,12 @@ func (r *sketchRegistry) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth in
 			r.mu.Unlock()
 			return
 		}
-	} else {
-		r.moveToFrontLocked(gs)
+		gs.hist.UpdateDepth(0, newDepth)
+		gs.backlog = newDepth
+		r.mu.Unlock()
+		return
 	}
+	r.moveToFrontLocked(gs)
 	gs.hist.UpdateDepth(oldDepth, newDepth)
 	gs.backlog += newDepth - oldDepth
 	if gs.backlog < 0 {

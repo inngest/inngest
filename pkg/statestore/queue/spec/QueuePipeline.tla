@@ -50,6 +50,14 @@
  *                    and 0x13 rotating checkpoint (ckptLSN, ckptStatus,
  *                    ckptEnqLSN, ckptLastMutLSN, ckptLeaseGen, ckptTombLSN,
  *                    ckptPopped, ckptAlreadyDec, maxLSN)
+ *   ckptCutActive    TRUE between BeginCheckpointCut and FinishWriteCheckpoint
+ *                    while checkpoint disk I/O (FlushUpTo + WriteCheckpoint)
+ *                    is in flight off Table.cmu
+ *   ckptCutLSN       captured applied/commit LSN of the in-flight checkpoint
+ *                    cut (0 when ckptCutActive = FALSE)
+ *   ckptCut          captured hot/cold snapshot state at BeginCheckpointCut
+ *                    (pinned against concurrent cold cancel/drop until
+ *                    FinishWriteCheckpoint completes or aborts)
  *   qReclaim         one QueueShard.ReclaimWAL pass (lsn = durable checkpoint
  *                    LSN, stale = WAL.ShardResetGen changed during pass)
  *   snap             last completed ExportSnapshot catchup snapshot
@@ -88,8 +96,15 @@
  *   RetireColdBlock                   ColdQueueStore.RetireBlock: physically
  *                                     remove 0x10-0x12 segment ONLY after a
  *                                     durable 0x13 checkpoint supersedes it
- *   WriteCheckpoint                   ColdQueueStore.WriteCheckpoint (0x13
- *                                     rotating checkpoint <= persistedCommit)
+ *   BeginCheckpointCut                Table.spillAndCheckpointUnlocked phase 1:
+ *                                     captures hot+cold snapshot cut at
+ *                                     ckptCutLSN <= persistedCommit under cmu,
+ *                                     pins live cold blocks against concurrent
+ *                                     cancel/drop, and releases cmu
+ *   FinishWriteCheckpoint             Table.spillAndCheckpointUnlocked phase 2:
+ *                                     commits durable 0x13 checkpoint at
+ *                                     ckptCutLSN, updates cold block pins, and
+ *                                     recycles superseded PendingRecycle blocks
  *   StartReclaim / FinishReclaim      QueueShard.ReclaimWAL (fence + gen check)
  *   ExportSnapshot                    QueueShard.PinSnapshotWithHandle (at
  *                                     coldDisk.ckptLSN <= persistedCommit,
@@ -142,7 +157,8 @@ CONSTANTS
   BugRetireColdBeforeReplacement,    \* PopColdDetach wipes coldDisk.segHasItem before a replacement 0x13 checkpoint
   BugSpillUnpersistedRequeue,        \* SpillToCold checks only enqLSN <= persistedCommit while lastMutLSN > persistedCommit
   BugRemoveMarkerBeforeWALReset,     \* ReloadSnapshotFiles removes installMarker BEFORE AppendShardReset completes
-  BugSnapshotDropsPendingBlock       \* ExportSnapshot omits checkpoint-pinned PendingRecycle blocks (segPendingRetire)
+  BugSnapshotDropsPendingBlock,      \* ExportSnapshot omits checkpoint-pinned PendingRecycle blocks (segPendingRetire)
+  BugConcurrentColdDropCorruptsCheckpoint \* concurrent cold Cancel during in-flight checkpoint mutates cut pop state / recycles block needed by ckptCutLSN
 
 VARIABLES
   wal,
@@ -157,6 +173,9 @@ VARIABLES
   dramHot,
   inTransit,
   coldDisk,
+  ckptCutActive,
+  ckptCutLSN,
+  ckptCut,
   qReclaim,
   snap,
   installMarker,
@@ -167,8 +186,8 @@ VARIABLES
 
 vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
           truncTarget, justRecovered, overlay, dramHot, inTransit, coldDisk,
-          qReclaim, snap, installMarker, needsCatchup, mustCatchup, quarPhase,
-          installPhase>>
+          ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
+          needsCatchup, mustCatchup, quarPhase, installPhase>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
@@ -209,6 +228,22 @@ EmptyCold == [
   ckptAlreadyDec   |-> FALSE,
   maxLSN           |-> 0
 ]
+
+EmptyCkptCut == [
+  status     |-> "none",
+  enqLSN     |-> 0,
+  lastMutLSN |-> 0,
+  leaseGen   |-> 0,
+  tombLSN    |-> 0,
+  popped     |-> FALSE,
+  alreadyDec |-> FALSE,
+  droppedLSN |-> 0
+]
+
+AbortCkptCut ==
+  /\ ckptCutActive' = FALSE
+  /\ ckptCutLSN' = 0
+  /\ ckptCut' = EmptyCkptCut
 
 IdleReclaim == [active |-> FALSE, lsn |-> 0, stale |-> FALSE]
 
@@ -285,7 +320,7 @@ ExpectedBacklog(s) == IF s.status = "queued" THEN 1 ELSE 0
 RecoverFromCold(hasSeg) ==
   IF coldDisk.ckptLSN = 0 THEN
     EmptyHot
-  ELSE IF coldDisk.ckptStatus = "queued" /\ ~hasSeg THEN
+  ELSE IF coldDisk.ckptStatus = "queued" /\ (~hasSeg \/ coldDisk.ckptPopped) THEN
     EmptyHot
   ELSE
     [status             |-> coldDisk.ckptStatus,
@@ -328,6 +363,9 @@ Init ==
   /\ dramHot = EmptyHot
   /\ inTransit = FALSE
   /\ coldDisk = EmptyCold
+  /\ ckptCutActive = FALSE
+  /\ ckptCutLSN = 0
+  /\ ckptCut = EmptyCkptCut
   /\ qReclaim = IdleReclaim
   /\ snap = EmptySnap
   /\ installMarker = FALSE
@@ -347,9 +385,9 @@ StageRec(r) ==
   /\ overlay' = IF overlay[k] = NoRec THEN [overlay EXCEPT ![k] = r] ELSE overlay
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, dramHot, inTransit, coldDisk, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 truncTarget, dramHot, inTransit, coldDisk, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase>>
 
 StageEnqueue ==
   /\ Normal /\ Len(wal) < MaxLSN
@@ -406,26 +444,39 @@ StageOther ==
 AdvanceCommit ==
   /\ Usable
   /\ (commitLSN < Min(quorumCommit, Len(wal)) \/ quorumCommit < Len(wal))
-  /\ LET localCatchup == commitLSN < Min(quorumCommit, Len(wal))
-         nextQ        == IF localCatchup THEN quorumCommit ELSE quorumCommit + 1
-         c            == IF localCatchup THEN commitLSN + 1 ELSE Max(commitLSN, quorumCommit + 1)
+  /\ LET localCatchup    == commitLSN < Min(quorumCommit, Len(wal))
+         nextQ           == IF localCatchup THEN quorumCommit ELSE quorumCommit + 1
+         c               == IF localCatchup THEN commitLSN + 1 ELSE Max(commitLSN, quorumCommit + 1)
+         nextHot         == FoldHot(overlay, commitLSN + 1, c, dramHot)
+         coldDropCorrupt == /\ BugConcurrentColdDropCorruptsCheckpoint
+                            /\ ckptCutActive
+                            /\ coldDisk.segHasItem
+                            /\ dramHot.status = "queued"
+                            /\ dramHot.inCold
+                            /\ nextHot.status = "canceled"
      IN
      /\ quorumCommit' = nextQ
      /\ commitLSN' = c
-     /\ dramHot' = FoldHot(overlay, commitLSN + 1, c, dramHot)
+     /\ dramHot' = nextHot
      /\ overlay' = [i \in LSNs |-> IF i <= c THEN NoRec ELSE overlay[i]]
+     /\ ckptCut' = IF coldDropCorrupt
+                   THEN [ckptCut EXCEPT !.popped     = TRUE,
+                                        !.droppedLSN = nextHot.tombstoneLSN]
+                   ELSE ckptCut
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<wal, walCkpt, persistedCommit, fenced, truncTarget, inTransit,
-                 coldDisk, qReclaim, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase>>
 
 PersistCommit ==
   /\ Usable
   /\ persistedCommit < commitLSN
   /\ persistedCommit' = commitLSN
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, fenced, truncTarget,
-                 justRecovered, overlay, dramHot, inTransit, coldDisk, qReclaim,
-                 snap, installMarker, needsCatchup, mustCatchup, quarPhase,
+                 justRecovered, overlay, dramHot, inTransit, coldDisk,
+                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
                  installPhase>>
 
 -----------------------------------------------------------------------------
@@ -437,6 +488,7 @@ PersistCommit ==
 \* initial Enqueue and subsequent Requeue/Unclaim mutations).
 SpillToCold ==
   /\ Normal
+  /\ ~ckptCutActive
   /\ dramHot.status = "queued"
   /\ ~dramHot.inCold /\ ~inTransit
   /\ ~coldDisk.segHasItem
@@ -451,9 +503,9 @@ SpillToCold ==
                                   !.maxLSN           = Max(coldDisk.maxLSN, dramHot.lastMutLSN)]
   /\ dramHot' = [dramHot EXCEPT !.inCold = TRUE]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, inTransit, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 truncTarget, justRecovered, overlay, inTransit, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase>>
 
 \* PopColdDetach detaches a cold item into an in-transit state while retaining
 \* the physical 0x10-0x12 cold segment intact on disk (segHasItem = TRUE,
@@ -462,6 +514,7 @@ SpillToCold ==
 \* physical cold segment before a replacement 0x13 checkpoint commits.
 PopColdDetach ==
   /\ Normal
+  /\ ~ckptCutActive
   /\ dramHot.inCold
   /\ ~inTransit
   /\ coldDisk.segHasItem
@@ -474,15 +527,16 @@ PopColdDetach ==
                                        !.segPendingRetire = FALSE]
                  ELSE [coldDisk EXCEPT !.segPendingRetire = TRUE]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 truncTarget, justRecovered, overlay, dramHot, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase>>
 
 \* PopColdPublish publishes the in-transit item into hot DRAM, or cleanly
 \* discards it without double-decrementing backlogCount if it was canceled in
 \* cold or while in-transit (concurrent StageCancel + AdvanceCommit).
 PopColdPublish ==
   /\ Normal
+  /\ ~ckptCutActive
   /\ inTransit
   /\ dramHot.status \in {"queued", "canceled"}
   /\ inTransit' = FALSE
@@ -496,15 +550,16 @@ PopColdPublish ==
                                             THEN dramHot.backlogCount - 1
                                             ELSE dramHot.backlogCount]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, coldDisk, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 truncTarget, justRecovered, overlay, coldDisk, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase>>
 
 \* RetireColdBlock physically removes the 0x10-0x12 cold segment ONLY AFTER a
 \* durable 0x13 checkpoint has superseded it (ckptLSN >= segLastMutLSN, checkpoint
 \* no longer depends on the queued cold payload, and ~inTransit).
 RetireColdBlock ==
   /\ Normal
+  /\ ~ckptCutActive
   /\ coldDisk.segHasItem
   /\ coldDisk.segPendingRetire
   /\ ~inTransit
@@ -517,31 +572,80 @@ RetireColdBlock ==
                                   !.segPendingRetire = FALSE]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 qReclaim, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase>>
+                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase>>
 
-\* WriteCheckpoint writes a rotating 0x13 checkpoint at commitLSN (which must be
-\* <= persistedCommit).  it captures pop offsets, active tombstones, active
-\* leases, and acked completion state.  an unspilled hot queued item pins the
-\* WAL and cannot be checkpointed until spilled, claimed, or canceled.
-WriteCheckpoint ==
+\* BeginCheckpointCut (phase 1 of rotating 0x13 checkpoint): captures an
+\* in-flight hot+cold snapshot cut at commitLSN (<= persistedCommit), pins live
+\* cold blocks against concurrent cancel/drop, and releases Table.cmu so
+\* foreground commits (including Cancel / BulkCancel) can proceed concurrently
+\* while FlushUpTo + WriteCheckpoint disk I/O is in flight.  an unspilled hot
+\* queued item pins the WAL and cannot be checkpointed until spilled, claimed,
+\* or canceled.
+BeginCheckpointCut ==
   /\ Normal
+  /\ ~ckptCutActive
+  /\ ~qReclaim.active
   /\ commitLSN > coldDisk.ckptLSN
   /\ (commitLSN <= persistedCommit \/ BugCheckpointAbovePersistedCommit)
   /\ ~(dramHot.status = "queued" /\ ~dramHot.inCold)
-  /\ LET popped == coldDisk.segHasItem /\ ~dramHot.inCold
-         resurrectBug == BugAckedItemResurrected /\ coldDisk.segHasItem /\ dramHot.status = "done"
+  /\ LET popped == coldDisk.segHasItem /\ ~dramHot.inCold IN
+     /\ ckptCutActive' = TRUE
+     /\ ckptCutLSN' = commitLSN
+     /\ ckptCut' = [
+          status     |-> dramHot.status,
+          enqLSN     |-> dramHot.enqLSN,
+          lastMutLSN |-> dramHot.lastMutLSN,
+          leaseGen   |-> dramHot.leaseGen,
+          tombLSN    |-> dramHot.tombstoneLSN,
+          popped     |-> popped,
+          alreadyDec |-> dramHot.alreadyDecremented,
+          droppedLSN |-> 0
+        ]
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
+                 truncTarget, justRecovered, overlay, dramHot, inTransit,
+                 coldDisk, qReclaim, snap, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase>>
+
+\* FinishWriteCheckpoint (phase 2 of rotating 0x13 checkpoint): commits the
+\* durable 0x13 checkpoint at ckptCutLSN, clears ckptCutActive, updates cold
+\* block pins, and optionally recycles a superseded PendingRecycle cold block
+\* (when unpinned; pinned blocks defer recycle to RetireColdBlock).
+\* When BugConcurrentColdDropCorruptsCheckpoint fired during the in-flight cut
+\* (ckptCut.droppedLSN > 0), the post-cut cold drop leaks into the ckptCutLSN
+\* checkpoint (ckptPopped = TRUE, maxLSN >= droppedLSN) and recycles the block
+\* still required by ckptCutLSN.
+FinishWriteCheckpoint ==
+  /\ Normal
+  /\ ckptCutActive
+  /\ LET resurrectBug   == BugAckedItemResurrected /\ coldDisk.segHasItem /\ ckptCut.status = "done"
+         corrupted      == ckptCut.droppedLSN > 0
+         nextCkptStatus == IF resurrectBug THEN "queued" ELSE ckptCut.status
+         canRecycle     == /\ ~corrupted
+                           /\ coldDisk.segHasItem
+                           /\ coldDisk.segPendingRetire
+                           /\ ~inTransit
+                           /\ ~dramHot.inCold
+                           /\ ckptCutLSN >= coldDisk.segLastMutLSN
+                           /\ nextCkptStatus # "queued"
      IN
-     coldDisk' = [coldDisk EXCEPT
-                    !.ckptLSN        = commitLSN,
-                    !.ckptStatus     = IF resurrectBug THEN "queued" ELSE dramHot.status,
-                    !.ckptEnqLSN     = IF resurrectBug THEN coldDisk.segEnqLSN ELSE dramHot.enqLSN,
-                    !.ckptLastMutLSN = IF resurrectBug THEN coldDisk.segLastMutLSN ELSE dramHot.lastMutLSN,
-                    !.ckptLeaseGen   = IF resurrectBug THEN 0 ELSE dramHot.leaseGen,
-                    !.ckptTombLSN    = IF resurrectBug THEN 0 ELSE dramHot.tombstoneLSN,
-                    !.ckptPopped     = IF resurrectBug THEN FALSE ELSE popped,
-                    !.ckptAlreadyDec = IF resurrectBug THEN FALSE ELSE dramHot.alreadyDecremented,
-                    !.maxLSN         = Max(coldDisk.maxLSN, commitLSN)]
+     \E recycle \in (IF canRecycle THEN {FALSE, TRUE} ELSE {FALSE}) :
+       coldDisk' = [coldDisk EXCEPT
+                      !.segHasItem       = IF corrupted \/ recycle THEN FALSE ELSE coldDisk.segHasItem,
+                      !.segEnqLSN        = IF corrupted \/ recycle THEN 0 ELSE coldDisk.segEnqLSN,
+                      !.segLastMutLSN    = IF corrupted \/ recycle THEN 0 ELSE coldDisk.segLastMutLSN,
+                      !.segPendingRetire = IF corrupted \/ recycle THEN FALSE ELSE coldDisk.segPendingRetire,
+                      !.ckptLSN          = ckptCutLSN,
+                      !.ckptStatus       = nextCkptStatus,
+                      !.ckptEnqLSN       = IF resurrectBug THEN coldDisk.segEnqLSN ELSE ckptCut.enqLSN,
+                      !.ckptLastMutLSN   = IF resurrectBug THEN coldDisk.segLastMutLSN ELSE ckptCut.lastMutLSN,
+                      !.ckptLeaseGen     = IF resurrectBug THEN 0 ELSE ckptCut.leaseGen,
+                      !.ckptTombLSN      = IF resurrectBug THEN 0 ELSE ckptCut.tombLSN,
+                      !.ckptPopped       = IF resurrectBug THEN FALSE ELSE ckptCut.popped,
+                      !.ckptAlreadyDec   = IF resurrectBug THEN FALSE ELSE ckptCut.alreadyDec,
+                      !.maxLSN           = Max(coldDisk.maxLSN, Max(ckptCutLSN, ckptCut.droppedLSN))]
+  /\ AbortCkptCut
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
                  qReclaim, snap, installMarker, needsCatchup, mustCatchup,
@@ -552,15 +656,16 @@ WriteCheckpoint ==
 
 \* reclaim phase 1: capture durable checkpoint LSN (or erroneously commitLSN).
 StartReclaim ==
-  /\ ~qReclaim.active /\ ~needsCatchup /\ ~mustCatchup /\ quarPhase = "none"
+  /\ ~qReclaim.active /\ ~ckptCutActive /\ ~needsCatchup /\ ~mustCatchup /\ quarPhase = "none"
   /\ (~fenced \/ BugReclaimIgnoresFenceOrGen)
   /\ LET reclaimLSN == IF BugReclaimPastUnflushed THEN commitLSN ELSE coldDisk.ckptLSN IN
      /\ reclaimLSN + 1 > walCkpt
      /\ qReclaim' = [active |-> TRUE, lsn |-> reclaimLSN, stale |-> FALSE]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase>>
 
 \* reclaim phase 2: re-check fence and reset generation before advancing walCkpt.
 FinishReclaim ==
@@ -575,9 +680,9 @@ FinishReclaim ==
        /\ persistedCommit' = Max(persistedCommit, Min(Len(wal), commitLSN))
        /\ qReclaim' = IdleReclaim
   /\ UNCHANGED <<wal, quorumCommit, commitLSN, fenced, truncTarget,
-                 justRecovered, overlay, dramHot, inTransit, coldDisk, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 justRecovered, overlay, dramHot, inTransit, coldDisk,
+                 ckptCutActive, ckptCutLSN, ckptCut, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase>>
 
 \* ExportSnapshot pins committed state at the durable 0x13 checkpoint cut
 \* coldDisk.ckptLSN (<= persistedCommit and >= coldDisk.maxLSN).  The exported
@@ -588,6 +693,7 @@ FinishReclaim ==
 \* BugSnapshotDropsPendingBlock omits PendingRecycle blocks from the snapshot block set.
 ExportSnapshot ==
   /\ Normal
+  /\ ~ckptCutActive
   /\ LET snapLSN  == IF BugSnapshotAbovePersistedCommit THEN commitLSN ELSE coldDisk.ckptLSN
          hasSeg   == coldDisk.segHasItem /\ (~BugSnapshotDropsPendingBlock \/ ~coldDisk.segPendingRetire)
          snapItem == IF BugSnapshotAbovePersistedCommit /\ coldDisk.ckptLSN < commitLSN
@@ -601,8 +707,9 @@ ExportSnapshot ==
      /\ snap' = [valid |-> TRUE, lsn |-> snapLSN, hasSeg |-> hasSeg, item |-> snapItem]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, qReclaim, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase>>
 
 -----------------------------------------------------------------------------
 \* fencing, truncation, crash recovery, quarantine, and install.
@@ -612,16 +719,18 @@ FenceStore ==
   /\ fenced' = TRUE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, qReclaim, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase>>
 
 UnfenceStore ==
   /\ fenced /\ Usable
   /\ fenced' = FALSE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, qReclaim, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase>>
 
 \* TruncateWAL never truncates below max(commitLSN, persistedCommit).
 TruncateWAL ==
@@ -632,6 +741,7 @@ TruncateWAL ==
        /\ walCkpt' = Min(walCkpt, target + 1)
        /\ quorumCommit' = Min(quorumCommit, target)
        /\ truncTarget' = target
+  /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<commitLSN, persistedCommit, fenced, overlay, dramHot,
@@ -643,6 +753,7 @@ TruncateWAL ==
 \* is ahead of target, the shard must enter full catchup.
 TruncateOverlay ==
   /\ fenced /\ quarPhase = "none" /\ truncTarget >= 0
+  /\ AbortCkptCut
   /\ LET target == truncTarget
          extAhead == \/ coldDisk.maxLSN > target
                      \/ coldDisk.ckptLSN > target
@@ -668,12 +779,13 @@ TruncateOverlay ==
                       installMarker, needsCatchup, mustCatchup, quarPhase,
                       installPhase>>
 
-\* crash and restart.  discards volatile dramHot, inTransit, and overlay,
-\* recovers coldDisk (0x10-0x13), and replays WAL from coldDisk.ckptLSN+1..Len(wal):
-\* records <= persistedCommit promote into dramHot; records > persistedCommit
-\* remain uncommitted in overlay.
+\* crash and restart.  discards volatile dramHot, inTransit, in-flight ckptCut,
+\* and overlay, recovers coldDisk (0x10-0x13), and replays WAL from
+\* coldDisk.ckptLSN+1..Len(wal): records <= persistedCommit promote into
+\* dramHot; records > persistedCommit remain uncommitted in overlay.
 CrashAndRecover ==
   /\ quarPhase \in {"none", "marked", "wiped"}
+  /\ AbortCkptCut
   /\ IF installMarker THEN
        \* an install or quarantine was in progress: wipe local state and keep
        \* installMarker set across double crashes until CompleteSnapshotInstall.
@@ -749,6 +861,7 @@ WALExternalLoss ==
   /\ overlay' = EmptyOverlay
   /\ dramHot' = EmptyHot
   /\ inTransit' = FALSE
+  /\ AbortCkptCut
   /\ qReclaim' = IdleReclaim
   /\ mustCatchup' = TRUE
   /\ needsCatchup' = FALSE
@@ -771,7 +884,8 @@ QuarantineStep1 ==
        /\ UNCHANGED <<installMarker, needsCatchup>>
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 qReclaim, mustCatchup, installPhase>>
+                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, mustCatchup,
+                 installPhase>>
 
 QuarantineStep2 ==
   /\ quarPhase \in {"marked", "wiped"}
@@ -787,7 +901,8 @@ QuarantineStep2 ==
        /\ UNCHANGED <<coldDisk, snap>>
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 qReclaim, mustCatchup, installPhase>>
+                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, mustCatchup,
+                 installPhase>>
 
 \* full catchup begins on a running process; in-flight reclaim must observe the
 \* reset generation change.
@@ -796,6 +911,7 @@ BeginInstall ==
   /\ installMarker' = TRUE
   /\ needsCatchup' = TRUE
   /\ mustCatchup' = TRUE
+  /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
@@ -823,6 +939,7 @@ ReloadSnapshotFiles ==
   /\ dramHot' = EmptyHot
   /\ inTransit' = FALSE
   /\ coldDisk' = EmptyCold
+  /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ installMarker' = IF BugRemoveMarkerBeforeWALReset THEN FALSE ELSE installMarker
   /\ installPhase' = "files_loaded"
@@ -840,7 +957,8 @@ AppendShardReset ==
   /\ snap' = EmptySnap
   /\ installPhase' = "wal_reset"
   /\ UNCHANGED <<fenced, truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, installMarker, needsCatchup, mustCatchup, quarPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, installMarker,
+                 needsCatchup, mustCatchup, quarPhase>>
 
 CompleteSnapshotInstall ==
   /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "wal_reset"
@@ -850,14 +968,15 @@ CompleteSnapshotInstall ==
   /\ installPhase' = "none"
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, qReclaim, snap, quarPhase>>
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 quarPhase>>
 
 Next ==
   \/ StageEnqueue \/ StageClaim \/ StageAck \/ StageUnclaim \/ StageRequeue
   \/ StageCancel \/ StageBulkCancel \/ StageOther
   \/ AdvanceCommit \/ PersistCommit
   \/ SpillToCold \/ PopColdDetach \/ PopColdPublish \/ RetireColdBlock
-  \/ WriteCheckpoint
+  \/ BeginCheckpointCut \/ FinishWriteCheckpoint
   \/ StartReclaim \/ FinishReclaim \/ ExportSnapshot
   \/ FenceStore \/ UnfenceStore \/ TruncateWAL \/ TruncateOverlay
   \/ CrashAndRecover \/ WALExternalLoss \/ QuarantineStep1 \/ QuarantineStep2
