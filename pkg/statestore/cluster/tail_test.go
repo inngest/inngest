@@ -244,11 +244,10 @@ func TestCodecRoundTrips(t *testing.T) {
 	startIn := cluster.CatchupStartRespMsg{
 		ShardID: 7, OK: true, SessionID: 99, Term: 2, SnapLSN: 40, PrefixHash: 777,
 		ColdBlocks:   []cluster.CatchupBlockInfo{{BlockID: 1, Filename: "blk_000001.dat", Size: 4096, IsJumbo: false, BlockEpoch: 3}},
-		AuxSegments:  []cluster.CatchupAuxInfo{{Filename: "idem_001.seg", Size: 512, Kind: "idem", SegID: 1}},
 		IdemSnapshot: []byte{1, 2, 3},
 	}
 	startOut, err := cluster.DecodeCatchupStartResp(cluster.EncodeCatchupStartResp(startIn))
-	if err != nil || startOut.SessionID != 99 || len(startOut.ColdBlocks) != 1 || len(startOut.AuxSegments) != 1 || !bytes.Equal(startOut.IdemSnapshot, startIn.IdemSnapshot) {
+	if err != nil || startOut.SessionID != 99 || len(startOut.ColdBlocks) != 1 || !bytes.Equal(startOut.IdemSnapshot, startIn.IdemSnapshot) {
 		t.Fatalf("CatchupStartResp mismatch: out=%+v err=%v", startOut, err)
 	}
 

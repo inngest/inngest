@@ -25,6 +25,11 @@ const (
 
 var (
 	_ statestore.Store = (*Client)(nil)
+
+	// ErrNoIdemShards is returned when an operation requires a global
+	// idempotency key (explicit GlobalKey on CreateRecord/Migrate or LookupKey)
+	// against a cluster table with zero ShardKindIdem shards configured.
+	ErrNoIdemShards = errors.New("cluster: global idempotency key requires at least one IdemShard")
 )
 
 // ClientConfig configures a State Store cluster Client.
@@ -583,7 +588,51 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 	}
 	req.Meta.ID = req.ID
 
+	tbl, err := c.ensureTable(ctx)
+	if err != nil {
+		return statestore.RecordSections{}, err
+	}
+
+	hasGlobalKey := req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != ""
+	if hasGlobalKey && len(tbl.IdemShardIDs) == 0 {
+		return statestore.RecordSections{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
+	}
+
 	if req.ReplaceIfExists {
+		if hasGlobalKey {
+			ns := req.Keys.GlobalKey.Namespace
+			gk := req.Keys.GlobalKey.Key
+			var claimResp IdemClaimResp
+			_, err := c.routeAndCall(
+				ctx,
+				c.routeIdemFunc(ns, gk),
+				MsgIdemClaim,
+				func(_ []byte, hdr ClientHeader) ([]byte, error) {
+					return EncodeIdemClaimReq(IdemClaimReq{
+						Header:    hdr,
+						AccountID: ns,
+						IdemKey:   gk,
+						RunID:     req.ID,
+					}), nil
+				},
+				false,
+				func(b []byte) (error, error) {
+					var decErr error
+					claimResp, decErr = DecodeIdemClaimResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(claimResp.Err), nil
+				},
+			)
+			if err != nil {
+				return statestore.RecordSections{}, err
+			}
+			if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
+				return statestore.RecordSections{}, claimErr
+			}
+		}
+
 		var outErr error
 		_, err := c.routeAndCall(
 			ctx,
@@ -607,13 +656,8 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		return statestore.RecordSections{}, outErr
 	}
 
-	tbl, err := c.ensureTable(ctx)
-	if err != nil {
-		return statestore.RecordSections{}, err
-	}
-
 	forceBulk := false
-	if req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != "" && len(tbl.IdemShardIDs) > 0 {
+	if hasGlobalKey {
 		ns := req.Keys.GlobalKey.Namespace
 		gk := req.Keys.GlobalKey.Key
 		var claimResp IdemClaimResp
@@ -924,7 +968,7 @@ func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, _ *
 		return statestore.TTLKeyResult{}, err
 	}
 	if len(tbl.IdemShardIDs) == 0 {
-		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+		return statestore.TTLKeyResult{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
 	}
 
 	var resp IdemClaimResp

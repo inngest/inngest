@@ -265,6 +265,9 @@ func (c Config) Validate() error {
 	if c.IdemShardCount < 0 {
 		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
 	}
+	if c.ShardCount > 0 && c.IdemShardCount == 0 {
+		return fmt.Errorf("clusterfx: Run shards (ShardCount=%d) require IdemShardCount > 0: %w", c.ShardCount, statestore.ErrInvalidArg)
+	}
 	if c.KVShardCount < 0 {
 		return fmt.Errorf("clusterfx: KVShardCount must be >= 0, got %d", c.KVShardCount)
 	}
@@ -287,18 +290,49 @@ func (c Config) Validate() error {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
 		}
 	}
-	if c.RunIndexBudgetBytes > 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
-		estReplicas := c.estimateRunReplicasPerNode()
-		if estReplicas < 1 {
-			estReplicas = 1
+	if c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		opts := make([]engine.Option, 0, len(c.EngineOpts)+3)
+		opts = append(opts, c.EngineOpts...)
+		if c.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
 		}
-		if err := cluster.ValidateRunIndexBudget(
-			c.RunIndexBudgetBytes,
-			c.RunMaxRuns,
-			c.RunIndexSprigs,
-			estReplicas,
-		); err != nil {
+		if c.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+		}
+		if c.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+		}
+		maxRuns, numSprigs, arenaBytes := engine.ResolveRunSizing(opts...)
+		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+			return fmt.Errorf("clusterfx: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+		}
+		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
 			return fmt.Errorf("clusterfx: %w", err)
+		}
+		if c.RunIndexBudgetBytes > 0 {
+			estReplicas := c.estimateRunReplicasPerNode()
+			if estReplicas < 1 {
+				estReplicas = 1
+			}
+			if err := cluster.ValidateRunIndexBudget(
+				c.RunIndexBudgetBytes,
+				maxRuns,
+				numSprigs,
+				estReplicas,
+			); err != nil {
+				return fmt.Errorf("clusterfx: %w", err)
+			}
+		}
+	} else {
+		if c.RunMaxRuns > 0 || c.RunIndexSprigs > 0 {
+			if _, err := engine.EstimateRunIndexBytes(c.RunMaxRuns, c.RunIndexSprigs); err != nil {
+				return fmt.Errorf("clusterfx: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		}
+		if c.RunArenaBytes > 0 {
+			if err := engine.ValidateArenaBytes(c.RunArenaBytes); err != nil {
+				return fmt.Errorf("clusterfx: %w", err)
+			}
 		}
 	}
 	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {

@@ -153,6 +153,21 @@ type NodeConfig struct {
 
 var bootIDSeq atomic.Uint64
 
+func (c NodeConfig) effectiveRunSizing() (maxRuns, numSprigs, arenaBytes int) {
+	opts := make([]engine.Option, 0, len(c.EngineOpts)+3)
+	opts = append(opts, c.EngineOpts...)
+	if c.RunMaxRuns != 0 {
+		opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
+	}
+	if c.RunIndexSprigs != 0 {
+		opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+	}
+	if c.RunArenaBytes != 0 {
+		opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+	}
+	return engine.ResolveRunSizing(opts...)
+}
+
 func (c NodeConfig) validateRunConfig() error {
 	if c.RunMaxRuns < 0 {
 		return fmt.Errorf("cluster: NodeConfig.RunMaxRuns must be >= 0 (got %d): %w", c.RunMaxRuns, statestore.ErrInvalidArg)
@@ -172,9 +187,29 @@ func (c NodeConfig) validateRunConfig() error {
 	if c.RunIndexBudgetBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.RunIndexBudgetBytes > 0 {
-		if err := ValidateRunIndexBudget(c.RunIndexBudgetBytes, c.RunMaxRuns, c.RunIndexSprigs, 1); err != nil {
-			return err
+	if c.ShardKinds.Accepts(ShardKindRun) {
+		maxRuns, numSprigs, arenaBytes := c.effectiveRunSizing()
+		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+		}
+		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
+			return fmt.Errorf("cluster: %w", err)
+		}
+		if c.RunIndexBudgetBytes > 0 {
+			if err := ValidateRunIndexBudget(c.RunIndexBudgetBytes, maxRuns, numSprigs, 1); err != nil {
+				return err
+			}
+		}
+	} else {
+		if c.RunMaxRuns > 0 || c.RunIndexSprigs > 0 {
+			if _, err := engine.EstimateRunIndexBytes(c.RunMaxRuns, c.RunIndexSprigs); err != nil {
+				return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		}
+		if c.RunArenaBytes > 0 {
+			if err := engine.ValidateArenaBytes(c.RunArenaBytes); err != nil {
+				return fmt.Errorf("cluster: %w", err)
+			}
 		}
 	}
 	return nil
@@ -321,6 +356,9 @@ type Node struct {
 	reportWakeCh           chan struct{}
 	kvPersistWakeCh        chan struct{}
 	tombstoneCh            chan engine.DeletedTombstoneInfo
+	tombstonePending       atomic.Int64
+	tombstoneDrainMu       sync.Mutex
+	tombstoneDrainCh       chan struct{}
 
 	kvCacheMu     sync.Mutex
 	kvSharedCache *pebble.Cache
@@ -1350,6 +1388,28 @@ func (n *Node) mountedRunCount() int {
 }
 
 func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
+	// Validate effective RunIndex sizing and memory budget BEFORE creating
+	// per-shard directories or performing any disk I/O in openShardFS.
+	if sr.Kind == ShardKindRun {
+		maxRuns, numSprigs, arenaBytes := n.cfg.effectiveRunSizing()
+		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+			return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
+			return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+		}
+		if n.cfg.RunIndexBudgetBytes > 0 {
+			if err := ValidateRunIndexBudget(
+				n.cfg.RunIndexBudgetBytes,
+				maxRuns,
+				numSprigs,
+				n.mountedRunCount()+1,
+			); err != nil {
+				return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+			}
+		}
+	}
+
 	coldFS, _, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
 	if err != nil {
 		return nil, err
@@ -1401,18 +1461,24 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 
 	switch sr.Kind {
 	case ShardKindRun:
-		if n.cfg.RunIndexBudgetBytes > 0 {
-			if err := ValidateRunIndexBudget(
-				n.cfg.RunIndexBudgetBytes,
-				n.cfg.RunMaxRuns,
-				n.cfg.RunIndexSprigs,
-				n.mountedRunCount()+1,
-			); err != nil {
-				return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
-			}
-		}
 		reclaimer := NewDeferredReclaimer()
 		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+18)
+		if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval == 0 {
+			nodeID := n.cfg.NodeID
+			shardID := sr.ShardID
+			opts = append(opts,
+				engine.WithBackgroundMaintenance(DefaultRunMaintInterval),
+				engine.WithMaintenanceErrorHandler(func(err error) {
+					slog.Warn("cluster: run engine maintenance error",
+						"node_id", nodeID,
+						"shard_id", shardID,
+						"err", err)
+				}),
+			)
+		}
+		// Apply EngineOpts first so explicit NodeConfig.Run* overrides and
+		// node-owned invariants take precedence consistently with validation.
+		opts = append(opts, n.cfg.EngineOpts...)
 		if n.cfg.RunMaxRuns > 0 {
 			opts = append(opts, engine.WithMaxRuns(n.cfg.RunMaxRuns))
 		}
@@ -1428,15 +1494,13 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		if n.cfg.RunHighWaterMark > 0 {
 			opts = append(opts, engine.WithHighWaterMark(n.cfg.RunHighWaterMark))
 		}
-		if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval >= 0 {
-			maintInterval := n.cfg.RunMaintInterval
-			if maintInterval == 0 {
-				maintInterval = DefaultRunMaintInterval
-			}
+		if n.cfg.RunMaintInterval < 0 {
+			opts = append(opts, engine.WithBackgroundMaintenance(0))
+		} else if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval > 0 {
 			nodeID := n.cfg.NodeID
 			shardID := sr.ShardID
 			opts = append(opts,
-				engine.WithBackgroundMaintenance(maintInterval),
+				engine.WithBackgroundMaintenance(n.cfg.RunMaintInterval),
 				engine.WithMaintenanceErrorHandler(func(err error) {
 					slog.Warn("cluster: run engine maintenance error",
 						"node_id", nodeID,
@@ -1445,7 +1509,6 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 				}),
 			)
 		}
-		opts = append(opts, n.cfg.EngineOpts...)
 		opts = append(opts,
 			engine.WithClock(n.clock),
 			engine.WithShardID(sr.ShardID),
@@ -1917,17 +1980,6 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			return 0, nil, err
 		}
 		return MsgCatchupBlockChunkResp, EncodeCatchupChunkResp(CatchupChunkRespMsg{
-			ShardID:   shardID,
-			SessionID: req.SessionID,
-			OK:        false,
-			ErrMsg:    ErrWrongShard.Error(),
-		}), nil
-	case MsgCatchupAuxChunkReq:
-		req, err := DecodeCatchupChunkReq(payload)
-		if err != nil {
-			return 0, nil, err
-		}
-		return MsgCatchupAuxChunkResp, EncodeCatchupChunkResp(CatchupChunkRespMsg{
 			ShardID:   shardID,
 			SessionID: req.SessionID,
 			OK:        false,
@@ -2731,59 +2783,28 @@ func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, paylo
 }
 
 func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLookupReq) (uint8, []byte, clientRPCOutcome, error) {
-	n.mu.RLock()
-	ms := n.replicas[req.Header.ShardID]
-	n.mu.RUnlock()
-
-	if ms != nil && ms.idem != nil {
-		out := clientRPCOutcome{
-			shardKind: ShardKindIdem,
-			tenant:    req.Namespace,
-			namespace: "idem",
-			key:       req.Key,
-		}
-		ms, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
-		out.ms = ms
-		if err != nil {
-			out.wireErr = err
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
-		}
-		runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
-		if err = recheckRead(ms, err); err != nil {
-			err = n.mapFencedError(req.Header.ShardID, err)
-			out.wireErr = err
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
-		}
-		b := EncodeIdemClaimResp(IdemClaimResp{
-			RunID:  runID,
-			Status: status,
-		})
-		out.readBytes = int64(len(b))
-		return msgID, b, out, nil
+	out := clientRPCOutcome{
+		shardKind: ShardKindIdem,
+		tenant:    req.Namespace,
+		namespace: "idem",
+		key:       req.Key,
 	}
-
-	// Non-idem shards no longer store local idempotency keys; return NotFound
-	// for rolling-upgrade callers routed to a run shard, or ErrWrongShard if the
-	// shard is not mounted here.
-	if ms == nil {
-		out := clientRPCOutcome{
-			shardKind: ShardKindIdem,
-			tenant:    req.Namespace,
-			namespace: "idem",
-			key:       req.Key,
-		}
-		_, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
+	ms, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
+	out.ms = ms
+	if err != nil {
 		out.wireErr = err
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
-	out := clientRPCOutcome{
-		ms:        ms,
-		shardKind: ms.kind,
-		tenant:    req.Namespace,
-		namespace: "run",
-		key:       req.Key,
+	runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
+	if err = recheckRead(ms, err); err != nil {
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
-	b := EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound})
+	b := EncodeIdemClaimResp(IdemClaimResp{
+		RunID:  runID,
+		Status: status,
+	})
 	out.readBytes = int64(len(b))
 	return msgID, b, out, nil
 }
@@ -2797,6 +2818,47 @@ func (n *Node) tombstoneWorkerLoop() {
 			return
 		case item := <-n.tombstoneCh:
 			n.deliverIdemTombstoneWithRetry(n.nodeCtx, item)
+			n.finishPendingTombstone()
+		}
+	}
+}
+
+func (n *Node) finishPendingTombstone() {
+	if n.tombstonePending.Add(-1) == 0 {
+		n.tombstoneDrainMu.Lock()
+		if n.tombstoneDrainCh != nil {
+			close(n.tombstoneDrainCh)
+			n.tombstoneDrainCh = nil
+		}
+		n.tombstoneDrainMu.Unlock()
+	}
+}
+
+// DrainTombstones waits until all queued and in-flight async Delete -> IdemShard
+// tombstones have finished delivery, or until ctx or the node context ends.
+func (n *Node) DrainTombstones(ctx context.Context) error {
+	for {
+		if n.tombstonePending.Load() == 0 {
+			return nil
+		}
+		n.tombstoneDrainMu.Lock()
+		if n.tombstonePending.Load() == 0 {
+			n.tombstoneDrainMu.Unlock()
+			return nil
+		}
+		ch := n.tombstoneDrainCh
+		if ch == nil {
+			ch = make(chan struct{})
+			n.tombstoneDrainCh = ch
+		}
+		n.tombstoneDrainMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.nodeCtx.Done():
+			return n.nodeCtx.Err()
 		}
 	}
 }
@@ -2819,11 +2881,14 @@ func (n *Node) enqueueDeletedIdemTombstones(infos []engine.DeletedTombstoneInfo)
 }
 
 func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
+	n.tombstonePending.Add(1)
 	select {
 	case <-n.nodeCtx.Done():
+		n.finishPendingTombstone()
 		return
 	case n.tombstoneCh <- item:
 	default:
+		n.finishPendingTombstone()
 		// Drop gracefully under extreme backlog; promotion rescan provides
 		// defense-in-depth re-emission.
 		n.metrics.recordTombstoneRetry("dropped")

@@ -264,7 +264,9 @@ func WithHighWaterMark(ratio float64) Option {
 // Default 0 disables background maintenance.
 func WithBackgroundMaintenance(interval time.Duration) Option {
 	return func(c *engineConfig) {
-		if interval > 0 {
+		if interval <= 0 {
+			c.maintInterval = 0
+		} else {
 			c.maintInterval = interval
 		}
 	}
@@ -475,6 +477,22 @@ type recoveryStats struct {
 	// coldMetaReads counts the cold runs whose metadata recovery read from
 	// disk because their footer summary did not have all fields.
 	coldMetaReads int
+}
+
+// ResolveRunSizing applies opts onto the default engine sizing configuration
+// and returns the effective (maxRuns, numSprigs, arenaBytes) values.
+func ResolveRunSizing(opts ...Option) (maxRuns, numSprigs, arenaBytes int) {
+	cfg := engineConfig{
+		arenaBytes: DefaultArenaBytes,
+		maxRuns:    DefaultMaxRuns,
+		numSprigs:  DefaultIndexSprigs,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg.maxRuns, cfg.numSprigs, cfg.arenaBytes
 }
 
 // New constructs an off-heap tiered Engine with the provided options.

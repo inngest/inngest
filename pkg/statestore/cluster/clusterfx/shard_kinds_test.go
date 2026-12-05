@@ -17,6 +17,7 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 		RaftAddr:          "127.0.0.1:9002",
 		DataDir:           t.TempDir(),
 		ShardCount:        4,
+		IdemShardCount:    1,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
 		ClaimTTL:          24 * time.Hour,
@@ -28,6 +29,8 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	require.ErrorContains(t, cfg.Validate(), "unknown shard kind")
 
 	cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+	cfg.ShardCount = 0
+	cfg.IdemShardCount = 0
 	cfg.KVShardCount = -1
 	require.ErrorContains(t, cfg.Validate(), "KVShardCount")
 
@@ -117,18 +120,18 @@ func TestInitHasNodes(t *testing.T) {
 	require.True(t, initHasNodes(drainingKV, 2, 4, 0))
 }
 
-// the test starts one node that accepts only run shards and reads the node
+// the test starts one node with a restricted ShardKinds set and reads the node
 // row from the Raft table, which is the row that placement uses.
 func TestShardKindsReachTheNodeRow(t *testing.T) {
-	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	idemOnly := cluster.NewShardKindSet(cluster.ShardKindIdem)
 	cfg := Config{
-		NodeID:            "node-run",
-		ShardKinds:        runOnly,
+		NodeID:            "node-idem",
+		ShardKinds:        idemOnly,
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          reserveTCPAddr(t),
 		DataDir:           t.TempDir(),
-		ShardCount:        2,
-		IdemShardCount:    0,
+		ShardCount:        0,
+		IdemShardCount:    2,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
 		ClaimTTL:          24 * time.Hour,
@@ -149,9 +152,9 @@ func TestShardKindsReachTheNodeRow(t *testing.T) {
 	require.NoError(t, s.WaitReady(ctx))
 
 	tbl := s.Coordinator().Table()
-	row, ok := tbl.Node("node-run")
+	row, ok := tbl.Node("node-idem")
 	require.True(t, ok)
-	require.Equal(t, runOnly, row.ShardKinds)
-	require.Len(t, tbl.RunShardIDs, 2)
-	require.Empty(t, tbl.IdemShardIDs)
+	require.Equal(t, idemOnly, row.ShardKinds)
+	require.Len(t, tbl.IdemShardIDs, 2)
+	require.Empty(t, tbl.RunShardIDs)
 }

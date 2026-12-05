@@ -1427,9 +1427,8 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	nowMS := uint64(time.Now().UnixMilli())
 	id := makeNowRunID(nowMS, 73)
 	cfg := statev2.Config{
-		Idempotency: "delta-and-bulk-key",
-		StartedAt:   time.Unix(int64(nowMS/1000), 0).UTC(),
-		EventIDs:    []ulid.ULID{id.RunID},
+		StartedAt: time.Unix(int64(nowMS/1000), 0).UTC(),
+		EventIDs:  []ulid.ULID{id.RunID},
 	}
 	statev2.InitConfig(&cfg)
 	if _, err := extCreate(ctx, c, statev2.CreateState{
@@ -1461,9 +1460,8 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	// real TCP transport must transparently fall back once to CallBulk!
 	bigID := makeNowRunID(nowMS+1, 74)
 	bigCfg := statev2.Config{
-		Idempotency: "oversized-meta-key",
-		StartedAt:   time.Unix(int64(nowMS/1000), 0).UTC(),
-		EventIDs:    []ulid.ULID{bigID.RunID},
+		StartedAt: time.Unix(int64(nowMS/1000), 0).UTC(),
+		EventIDs:  []ulid.ULID{bigID.RunID},
 		Context: map[string]any{
 			"blob": strings.Repeat("Z", 300<<10), // > 256 KiB MaxSmallFrameBytes
 		},
@@ -1548,7 +1546,7 @@ func TestClientRefreshTableUsesRemoteCoordinator(t *testing.T) {
 
 	// Verify a normal Client operation also succeeds using the refreshed table.
 	id := makeNowRunID(uint64(time.Now().UnixMilli()), 81)
-	if _, err := extCreate(ctx, cli, makeClusterCreateState(id, "remote-coord-refresh")); err != nil {
+	if _, err := extCreate(ctx, cli, makeClusterCreateState(id, "")); err != nil {
 		t.Fatalf("Create via RemoteCoordinator-backed client: %v", err)
 	}
 

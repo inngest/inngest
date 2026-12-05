@@ -71,7 +71,7 @@ func (s *fakeFileStore) PinSnapshot(snapLSN uint64) (uint64, []cluster.SnapshotF
 		name:   fakeStateFile,
 	}
 	extraKey := fakeFileKey{
-		family: cluster.SnapshotFamilyAux,
+		family: cluster.SnapshotFamilyBlock,
 		name:   fakeExtraFile,
 	}
 	s.mu.Lock()
@@ -144,7 +144,7 @@ func (s *fakeFileStore) ResetFromSnapshot(term, snapLSN, prefixHash uint64) erro
 		name:   fakeStateFile,
 	}
 	extraKey := fakeFileKey{
-		family: cluster.SnapshotFamilyAux,
+		family: cluster.SnapshotFamilyBlock,
 		name:   fakeExtraFile,
 	}
 	s.mu.Lock()

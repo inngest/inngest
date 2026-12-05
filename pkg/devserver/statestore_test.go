@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -291,4 +292,48 @@ func TestOptionsGraphWithStatestore(t *testing.T) {
 		UseStatestore: true,
 	}
 	require.NoError(t, fx.ValidateApp(options(t.Context(), opts, experiments{})))
+}
+
+func TestNewEmbeddedStatestoreDoesNotStartDuringFxProvide(t *testing.T) {
+	dir := t.TempDir()
+	var runSvc sv2.RunService
+	app := fx.New(
+		fx.NopLogger,
+		fx.Supply(StartOpts{
+			UseStatestore: true,
+			StatestoreDir: dir,
+		}),
+		fx.Provide(
+			func() context.Context { return t.Context() },
+			func() logger.Logger { return logger.VoidLogger() },
+			newRedisClients,
+			newRedisState,
+		),
+		fx.Populate(&runSvc),
+	)
+	require.NoError(t, app.Err())
+	require.NotNil(t, runSvc)
+
+	// Before app.Start runs OnStart hooks, StatestoreDir must remain untouched
+	// (no WAL directory, no wal.lock, no background node started during Provide).
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "embedded statestore must not open disk storage during Fx Provide")
+
+	startCtx, cancelStart := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelStart()
+	require.NoError(t, app.Start(startCtx))
+	defer func() {
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelStop()
+		require.NoError(t, app.Stop(stopCtx))
+	}()
+
+	entriesAfterStart, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.NotEmpty(t, entriesAfterStart, "embedded statestore should initialize storage during Fx OnStart")
+
+	cs := testCreateState(ulid.Make())
+	_, err = runSvc.Create(t.Context(), cs)
+	require.NoError(t, err)
 }

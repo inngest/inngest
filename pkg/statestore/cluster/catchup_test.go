@@ -597,11 +597,11 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		deltaIDs = append(deltaIDs, id)
 	}
 
-	// Heal partition and count any MsgCatchupBlockChunkReq / MsgCatchupAuxChunkReq RPCs.
+	// Heal partition and count any MsgCatchupBlockChunkReq RPCs.
 	mt.Heal(n1.addr, n2.addr)
 	var chunkRPCs atomic.Int32
 	mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
-		if msgID == cluster.MsgCatchupBlockChunkReq || msgID == cluster.MsgCatchupAuxChunkReq {
+		if msgID == cluster.MsgCatchupBlockChunkReq {
 			chunkRPCs.Add(1)
 		}
 		return nil

@@ -53,7 +53,6 @@ type primaryCatchupSession struct {
 	hasPinID         bool
 	unpin            func()
 	allowedBlocks    map[string]int64
-	allowedAux       map[string]int64
 	servedFiles      map[string]bool
 	lastActivityMono time.Duration
 	lastReplayLSN    int64
@@ -417,20 +416,12 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 
 		allowedBlocks := make(map[string]int64, len(files))
-		allowedAux := make(map[string]int64)
 		var blocks []CatchupBlockInfo
-		var auxSegs []CatchupAuxInfo
 		for _, f := range files {
 			switch f.Family {
 			case SnapshotFamilyBlock:
 				allowedBlocks[f.Name] = f.Size
 				blocks = append(blocks, CatchupBlockInfo{
-					Filename: f.Name,
-					Size:     f.Size,
-				})
-			case SnapshotFamilyAux:
-				allowedAux[f.Name] = f.Size
-				auxSegs = append(auxSegs, CatchupAuxInfo{
 					Filename: f.Name,
 					Size:     f.Size,
 				})
@@ -482,8 +473,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		sess.hasPinID = hasPinID
 		sess.unpin = unpin
 		sess.allowedBlocks = allowedBlocks
-		sess.allowedAux = allowedAux
-		sess.servedFiles = make(map[string]bool, len(allowedBlocks)+len(allowedAux))
+		sess.servedFiles = make(map[string]bool, len(allowedBlocks))
 		// Zero-byte snapshot files (such as Pebble marker and empty log files)
 		// require no chunk RPCs, so pre-mark them as served to allow the stall
 		// timeout to relax cleanly once all non-empty files finish streaming.
@@ -492,20 +482,14 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				sess.servedFiles["b:"+name] = true
 			}
 		}
-		for name, sz := range allowedAux {
-			if sz == 0 {
-				sess.servedFiles["a:"+name] = true
-			}
-		}
 		sess.lastActivityMono = r.cfg.Clock.MonoNow()
-		if len(sess.servedFiles) >= len(allowedBlocks)+len(allowedAux) {
+		if len(sess.servedFiles) >= len(allowedBlocks) {
 			sess.allFilesServed = true
 		}
 		sess.mu.Unlock()
 
 		resp.EngineTag = r.snap.SnapshotEngineTag()
 		resp.ColdBlocks = blocks
-		resp.AuxSegments = auxSegs
 	} else if r.idem != nil {
 		if snapLSN > 0 {
 			if waitErr := r.waitCommittedForCatchup(ctx, sess, snapLSN); waitErr != nil {
@@ -1040,12 +1024,6 @@ func (r *Replica) HandleCatchupBlockChunk(req CatchupChunkReqMsg) CatchupChunkRe
 	return r.handleCatchupChunk(req, SnapshotFamilyBlock)
 }
 
-// HandleCatchupAuxChunk serves a raw byte range from a pinned aux spill segment
-// during catchup.
-func (r *Replica) HandleCatchupAuxChunk(req CatchupChunkReqMsg) CatchupChunkRespMsg {
-	return r.handleCatchupChunk(req, SnapshotFamilyAux)
-}
-
 func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFileFamily) CatchupChunkRespMsg {
 	if req.ShardID != r.shardID {
 		return CatchupChunkRespMsg{
@@ -1100,13 +1078,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 
 	sess.mu.Lock()
-	var fileSize int64
-	var allowed bool
-	if family == SnapshotFamilyAux {
-		fileSize, allowed = sess.allowedAux[req.Filename]
-	} else {
-		fileSize, allowed = sess.allowedBlocks[req.Filename]
-	}
+	fileSize, allowed := sess.allowedBlocks[req.Filename]
 	pinID := sess.pinID
 	hasPinID := sess.hasPinID
 	sess.lastActivityMono = r.cfg.Clock.MonoNow()
@@ -1169,13 +1141,10 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 	if eof {
 		fileKey := "b:" + req.Filename
-		if family == SnapshotFamilyAux {
-			fileKey = "a:" + req.Filename
-		}
 		sess.mu.Lock()
 		if sess.servedFiles != nil {
 			sess.servedFiles[fileKey] = true
-			if len(sess.servedFiles) >= len(sess.allowedBlocks)+len(sess.allowedAux) {
+			if len(sess.servedFiles) >= len(sess.allowedBlocks) {
 				sess.allFilesServed = true
 				sess.lastActivityMono = r.cfg.Clock.MonoNow()
 			}
@@ -1872,19 +1841,12 @@ type catchupFileTask struct {
 }
 
 func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, resp CatchupStartRespMsg, transferredBytes *atomic.Int64) error {
-	tasks := make([]catchupFileTask, 0, len(resp.ColdBlocks)+len(resp.AuxSegments))
+	tasks := make([]catchupFileTask, 0, len(resp.ColdBlocks))
 	for _, b := range resp.ColdBlocks {
 		tasks = append(tasks, catchupFileTask{
 			filename: b.Filename,
 			size:     b.Size,
 			family:   SnapshotFamilyBlock,
-		})
-	}
-	for _, a := range resp.AuxSegments {
-		tasks = append(tasks, catchupFileTask{
-			filename: a.Filename,
-			size:     a.Size,
-			family:   SnapshotFamilyAux,
 		})
 	}
 	if len(tasks) == 0 {
@@ -1966,10 +1928,6 @@ func (r *Replica) copyOneSnapshotFile(
 	var offset int64
 	reqMsgID := MsgCatchupBlockChunkReq
 	wantRespID := MsgCatchupBlockChunkResp
-	if task.family == SnapshotFamilyAux {
-		reqMsgID = MsgCatchupAuxChunkReq
-		wantRespID = MsgCatchupAuxChunkResp
-	}
 
 	for offset < task.size {
 		if err := ctx.Err(); err != nil {

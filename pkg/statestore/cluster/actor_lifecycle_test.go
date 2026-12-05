@@ -447,7 +447,7 @@ func TestBeginExpandDoesNotRestartCatchup(t *testing.T) {
 	}
 	require.NotEmpty(t, x)
 	runID := gateRunID(uint64(gc.clk.NowMS()), 1)
-	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "hygiene-expand", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "", 0))
 	require.NoError(t, err)
 	for i := 0; i < 10; i++ {
 		_, err := extSvc(gc.client).SaveStep(ctx, runID, fmt.Sprintf("s%d", i), []byte(`"v"`))
@@ -534,7 +534,7 @@ func TestIdleShardDoesNotExpandDeadPeer(t *testing.T) {
 	}
 	require.NotEmpty(t, x)
 	runID := gateRunID(uint64(gc.clk.NowMS()), 2)
-	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "hygiene-dead-expand", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "", 0))
 	require.NoError(t, err)
 
 	var dead atomic.Bool
@@ -748,7 +748,7 @@ func TestRestartedIdleFollowerCatchesUpCommit(t *testing.T) {
 		fol = "n2"
 	}
 	runID := gateRunID(uint64(gc.clk.NowMS()), 3)
-	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "hygiene-idle-commit", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(runID, "", 0))
 	require.NoError(t, err)
 	for i := 0; i < 8; i++ {
 		_, err := extSvc(gc.client).SaveStep(ctx, runID, fmt.Sprintf("s%d", i), []byte(`"v"`))

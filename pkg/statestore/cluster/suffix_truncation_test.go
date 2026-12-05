@@ -542,7 +542,7 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		engine.WithColdStore(savedColdFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(wcRestart),
 		engine.WithReclaimHookWithLSN(recRestart.Hook),
-
+		engine.WithCommitTracking(true),
 		engine.WithKeyTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
@@ -575,12 +575,15 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 	defer f1Restarted.close()
 	mt.Register(f1Restarted.addr, f1Restarted.replica.HandleRPC)
 
-	// Confirm restart replayed uncommitted LSN 4..5 into memory!
+	// Confirm restart replayed uncommitted LSN 4..5 into memory while keeping
+	// CommittedLSN at the persisted commit point (3) so uncommitted reads wait!
 	require.Equal(t, uint64(5), f1Restarted.eng.DurableLSN())
 	require.Equal(t, uint64(5), f1Restarted.eng.AppliedLSN())
-	ex4Before, err := f1Restarted.eng.RecordExists(ctx, uncommRun4.RunID)
-	require.NoError(t, err)
-	require.True(t, ex4Before, "restart WAL replay must have applied uncommitted LSN 4 to memory")
+	require.Equal(t, uint64(3), f1Restarted.eng.CommittedLSN())
+	shortCtx, shortCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	_, err = f1Restarted.eng.RecordExists(shortCtx, uncommRun4.RunID)
+	shortCancel()
+	require.ErrorIs(t, err, context.DeadlineExceeded, "restart WAL replay must have applied uncommitted LSN 4 to memory (and gated reads on commit)")
 
 	// Elect F2 at Term 2 with NewInSync = [F2, F1]. When F2 replicates Term 2
 	// barrier, restarted F1 hits ErrSuffixAlreadyApplied and cleanly truncates

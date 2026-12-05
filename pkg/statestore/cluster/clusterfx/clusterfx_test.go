@@ -210,6 +210,7 @@ func TestConfigValidate(t *testing.T) {
 
 		cfg = validBase()
 		cfg.ShardCount = 4
+		cfg.IdemShardCount = 1
 		cfg.RunMaxRuns = 1024
 		cfg.RunIndexSprigs = 4
 		cfg.RunIndexBudgetBytes = 1024 // far too small for 4 run replicas

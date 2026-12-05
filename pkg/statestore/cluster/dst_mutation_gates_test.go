@@ -353,7 +353,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	id1 := gateRunID(uint64(gc.clk.NowMS()), 1)
 	var err error
 	runWithClock(func() {
-		_, err = extCreate(ctx, gc.client, gateCreateState(id1, "stale-read-1", 64))
+		_, err = extCreate(ctx, gc.client, gateCreateState(id1, "", 64))
 		if err == nil {
 			_, err = extSvc(gc.client).SaveStep(ctx, id1, "s1", []byte(`"v1"`))
 		}
@@ -390,7 +390,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	id2 := gateRunID(uint64(gc.clk.NowMS()), 2)
 	runWithClock(func() {
 		_, _ = gc.client.RefreshTable(ctx)
-		_, err = extCreate(ctx, gc.client, gateCreateState(id2, "stale-read-2", 64))
+		_, err = extCreate(ctx, gc.client, gateCreateState(id2, "", 64))
 		if err == nil {
 			_, err = extSvc(gc.client).SaveStep(ctx, id2, "s2", []byte(`"v2"`))
 		}

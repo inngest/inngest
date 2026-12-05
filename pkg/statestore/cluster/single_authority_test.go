@@ -46,7 +46,7 @@ func TestRF3PrimaryCrashAtomicallyPrunesDeadPrimaryViaNewInSync(t *testing.T) {
 
 	// Write a committed run at RF=3 before crashing the primary.
 	id1 := gateRunID(uint64(gc.clk.NowMS()), 1)
-	_, err := extCreate(ctx, gc.client, gateCreateState(id1, "rf3-prune-1", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(id1, "", 0))
 	require.NoError(t, err)
 
 	// Crash primary and advance past NodeDeadAfter while both survivors report.
@@ -95,7 +95,7 @@ func TestRF3PrimaryCrashAtomicallyPrunesDeadPrimaryViaNewInSync(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 	id2 := gateRunID(uint64(gc.clk.NowMS()), 2)
-	_, err = extCreate(ctx, gc.client, gateCreateState(id2, "rf3-prune-2", 0))
+	_, err = extCreate(ctx, gc.client, gateCreateState(id2, "", 0))
 	require.NoError(t, err)
 }
 
@@ -404,7 +404,7 @@ func TestMoveShardRoutesShrinkThroughLivePrimary(t *testing.T) {
 
 	// Write a run before moving the shard.
 	runID := gateRunID(uint64(clk.NowMS()), 10)
-	_, err = extCreate(ctx, client, gateCreateState(runID, "move-shrink-primary", 0))
+	_, err = extCreate(ctx, client, gateCreateState(runID, "", 0))
 	require.NoError(t, err)
 
 	sr0, _ := coordLeader.Table().Shard(sid)
@@ -504,7 +504,7 @@ func TestOperatorForceRemoveMemberAndForceElectEndToEnd(t *testing.T) {
 
 	// Write a committed run on all 3 replicas.
 	id1 := gateRunID(uint64(gc.clk.NowMS()), 1)
-	_, err := extCreate(ctx, gc.client, gateCreateState(id1, "force-escape-1", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(id1, "", 0))
 	require.NoError(t, err)
 
 	// ForceRemoveMember MUST reject removing the current primary.
@@ -554,7 +554,7 @@ func TestOperatorForceRemoveMemberAndForceElectEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 	id2 := gateRunID(uint64(gc.clk.NowMS()), 2)
-	_, err = extCreate(ctx, gc.client, gateCreateState(id2, "force-escape-2", 0))
+	_, err = extCreate(ctx, gc.client, gateCreateState(id2, "", 0))
 	require.NoError(t, err)
 }
 

@@ -1132,27 +1132,27 @@ func (n *Node) flushShardAndStorageMetrics(
 			cs := snap.coldStats
 			if prev, ok := m.prevColdPreads[snap.shardID]; ok && cs.PreadCount >= prev {
 				coldReadsDelta += cs.PreadCount - prev
-			} else if !ok {
+			} else {
 				coldReadsDelta += cs.PreadCount
 			}
 			if prev, ok := m.prevColdPwrites[snap.shardID]; ok && cs.PwriteCount >= prev {
 				coldFlushesDelta += cs.PwriteCount - prev
-			} else if !ok {
+			} else {
 				coldFlushesDelta += cs.PwriteCount
 			}
 			if prev, ok := m.prevColdWriteBytes[snap.shardID]; ok && cs.BytesWritten >= prev {
 				coldFlushBytes += cs.BytesWritten - prev
-			} else if !ok {
+			} else {
 				coldFlushBytes += cs.BytesWritten
 			}
 			if prev, ok := m.prevColdDefragged[snap.shardID]; ok && cs.DefraggedBlocks >= prev {
 				coldDefragsDelta += cs.DefraggedBlocks - prev
-			} else if !ok {
+			} else {
 				coldDefragsDelta += cs.DefraggedBlocks
 			}
 			if prev, ok := m.prevEarlyTombEvictions[snap.shardID]; ok && snap.earlyTombEvictions >= prev {
 				earlyTombEvictionsDelta += int64(snap.earlyTombEvictions - prev)
-			} else if !ok {
+			} else {
 				earlyTombEvictionsDelta += int64(snap.earlyTombEvictions)
 			}
 			m.prevColdPreads[snap.shardID] = cs.PreadCount

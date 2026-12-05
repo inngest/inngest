@@ -4651,14 +4651,6 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		resp := r.HandleCatchupBlockChunk(req)
 		return MsgCatchupBlockChunkResp, EncodeCatchupChunkResp(resp), nil
 
-	case MsgCatchupAuxChunkReq:
-		req, err := DecodeCatchupChunkReq(payload)
-		if err != nil {
-			return 0, nil, err
-		}
-		resp := r.HandleCatchupAuxChunk(req)
-		return MsgCatchupAuxChunkResp, EncodeCatchupChunkResp(resp), nil
-
 	case MsgCatchupDoneReq:
 		req, err := DecodeCatchupDoneReq(payload)
 		if err != nil {

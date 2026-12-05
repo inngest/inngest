@@ -22,8 +22,6 @@ const (
 	MsgCatchupLiveAck        uint8 = 8
 	MsgCatchupBlockChunkReq  uint8 = 9
 	MsgCatchupBlockChunkResp uint8 = 10
-	MsgCatchupAuxChunkReq    uint8 = 11
-	MsgCatchupAuxChunkResp   uint8 = 12
 	MsgCatchupDoneReq        uint8 = 13
 	MsgCatchupDoneResp       uint8 = 14
 	// Wire IDs 15 and 16 are reserved.
@@ -265,15 +263,6 @@ type CatchupBlockInfo struct {
 	BlockEpoch uint32
 }
 
-// CatchupAuxInfo describes one pinned aux spill segment file in a catchup
-// snapshot.
-type CatchupAuxInfo struct {
-	Filename string
-	Size     int64
-	Kind     string
-	SegID    uint64
-}
-
 // CatchupStartReqMsg initiates a catchup session from a follower to a primary.
 // When NeedsFullSnapshot is false and LocalLSN > 0 with a non-zero
 // LocalPrefixHash, the primary may satisfy catchup via a fast WAL delta if the
@@ -305,7 +294,6 @@ type CatchupStartRespMsg struct {
 	PrefixHash   uint64
 	EngineTag    string
 	ColdBlocks   []CatchupBlockInfo
-	AuxSegments  []CatchupAuxInfo
 	IdemSnapshot []byte
 	ErrMsg       string
 	DeltaMode    bool

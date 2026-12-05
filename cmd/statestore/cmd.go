@@ -354,13 +354,14 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 
 	// When --shard-kinds restricts a node away from run or idem shards, do not
 	// apply the built-in non-zero defaults for those kinds unless explicitly
-	// set via flag or environment variable.
+	// set via flag or environment variable. Keep the default idem-shards when
+	// run shards are still enabled so Run clusters always bootstrap Idem shards.
 	shardCount := cmd.Int("shards")
 	if !cmd.IsSet("shards") && !shardKinds.Accepts(cluster.ShardKindRun) {
 		shardCount = 0
 	}
 	idemShardCount := cmd.Int("idem-shards")
-	if !cmd.IsSet("idem-shards") && !shardKinds.Accepts(cluster.ShardKindIdem) {
+	if !cmd.IsSet("idem-shards") && !shardKinds.Accepts(cluster.ShardKindIdem) && shardCount == 0 {
 		idemShardCount = 0
 	}
 

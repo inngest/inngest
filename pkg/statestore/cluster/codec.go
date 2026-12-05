@@ -513,13 +513,6 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 		w.putBool(blk.IsJumbo)
 		w.putUint32(blk.BlockEpoch)
 	}
-	w.putUint32(uint32(len(m.AuxSegments)))
-	for _, seg := range m.AuxSegments {
-		w.putString(seg.Filename)
-		w.putInt64(seg.Size)
-		w.putString(seg.Kind)
-		w.putUint64(seg.SegID)
-	}
 	w.putBytes(m.IdemSnapshot)
 	w.putString(m.ErrMsg)
 	w.putBool(m.DeltaMode)
@@ -583,32 +576,6 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 				return m, err
 			}
 			m.ColdBlocks[i] = blk
-		}
-	}
-	numAux, err := r.getUint32()
-	if err != nil {
-		return m, err
-	}
-	if uint64(numAux) > uint64(r.remaining()/24+1) {
-		return m, fmt.Errorf("%w: implausible aux count %d", ErrInvalidMessage, numAux)
-	}
-	if numAux > 0 {
-		m.AuxSegments = make([]CatchupAuxInfo, numAux)
-		for i := range numAux {
-			var seg CatchupAuxInfo
-			if seg.Filename, err = r.getString(); err != nil {
-				return m, err
-			}
-			if seg.Size, err = r.getInt64(); err != nil {
-				return m, err
-			}
-			if seg.Kind, err = r.getString(); err != nil {
-				return m, err
-			}
-			if seg.SegID, err = r.getUint64(); err != nil {
-				return m, err
-			}
-			m.AuxSegments[i] = seg
 		}
 	}
 	if m.IdemSnapshot, err = r.getBytes(); err != nil {

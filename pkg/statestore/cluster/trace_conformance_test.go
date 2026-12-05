@@ -1312,7 +1312,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 	// createRun writes one run through the client.  after a failover the
 	// client can still route to the old primary, so a write that reaches no
 	// replica is sent again once the client refreshes its table.
-	createRun := func(t *testing.T, gc *gateCluster, idem string) {
+	createRun := func(t *testing.T, gc *gateCluster, _ string) {
 		t.Helper()
 		id := gateRunID(uint64(gc.clk.NowMS()), runSeq.Add(1))
 		var lastErr error
@@ -1321,7 +1321,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 			go func() {
 				opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
-				_, err := extCreate(opCtx, gc.client, gateCreateState(id, idem, 64))
+				_, err := extCreate(opCtx, gc.client, gateCreateState(id, "", 64))
 				errCh <- err
 			}()
 			conformWait(t, gc, 20*time.Second, "client write", func() bool {

@@ -1000,7 +1000,7 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 		term1Runs := make([]statev2.ID, 4)
 		for i := range term1Runs {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
-			if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("t1-run-%d", i), 0)); err != nil {
+			if _, err := gc.svc.Create(ctx, gateCreateState(id, "", 0)); err != nil {
 				t.Fatalf("Create Term 1 run %d: %v", i, err)
 			}
 			if _, err := gc.svc.SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"term":1,"i":%d}`, i))); err != nil {
@@ -1165,7 +1165,7 @@ func TestGateDualCrashRecTermBarrierAndNoBootIDWipe(t *testing.T) {
 		term2Runs := make([]statev2.ID, 4)
 		for i := range term2Runs {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(100+i))
-			if _, err := gc.svc.Create(ctx, gateCreateState(id, fmt.Sprintf("t2-run-%d", i), 0)); err != nil {
+			if _, err := gc.svc.Create(ctx, gateCreateState(id, "", 0)); err != nil {
 				t.Fatalf("Create Term 2 run %d: %v", i, err)
 			}
 			if _, err := gc.svc.SaveStep(ctx, id, "s2", []byte(fmt.Sprintf(`{"term":2,"i":%d}`, i))); err != nil {

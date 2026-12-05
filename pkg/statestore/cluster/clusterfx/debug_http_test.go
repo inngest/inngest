@@ -337,6 +337,7 @@ func TestDebugHTTPNonVoterNodeWithoutRaftCoord(t *testing.T) {
 		HTTPAddr:          "127.0.0.1:0",
 		DataDir:           t.TempDir(),
 		ShardCount:        2,
+		IdemShardCount:    1,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
 		ClaimTTL:          24 * time.Hour,

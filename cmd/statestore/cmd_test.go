@@ -173,7 +173,7 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun), cfg.ShardKinds)
 	require.Equal(t, 16, cfg.ShardCount)
-	require.Equal(t, 0, cfg.IdemShardCount)
+	require.Equal(t, 4, cfg.IdemShardCount)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem")...)
 	require.NoError(t, err)
@@ -248,14 +248,22 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, 2, cfg.IdemShardCount)
 	require.Equal(t, 6, cfg.KVShardCount)
 
+	// Explicitly enabling Run shards with zero Idem shards must fail validation.
+	_, code, err = parseNodeConfig(t, base("--shards", "8", "--idem-shards", "0")...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "IdemShardCount")
+
 	t.Setenv(envPrefix+"SHARDS", "8")
+	t.Setenv(envPrefix+"IDEM_SHARDS", "2")
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--kv-shards", "6")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, 8, cfg.ShardCount)
-	require.Equal(t, 0, cfg.IdemShardCount)
+	require.Equal(t, 2, cfg.IdemShardCount)
 	require.Equal(t, 6, cfg.KVShardCount)
 	t.Setenv(envPrefix+"SHARDS", "")
+	t.Setenv(envPrefix+"IDEM_SHARDS", "")
 
 	cfg, code, err = parseNodeConfig(t, base(
 		"--shard-kinds", "kv",

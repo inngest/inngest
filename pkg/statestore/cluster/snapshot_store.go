@@ -11,9 +11,6 @@ const (
 	// SnapshotFamilyBlock files are listed in CatchupStartRespMsg.ColdBlocks
 	// and move with MsgCatchupBlockChunkReq.
 	SnapshotFamilyBlock SnapshotFileFamily = iota
-	// SnapshotFamilyAux files are listed in CatchupStartRespMsg.AuxSegments
-	// and move with MsgCatchupAuxChunkReq.
-	SnapshotFamilyAux
 )
 
 // SnapshotFile is one file of a pinned snapshot.  Name is unique in its

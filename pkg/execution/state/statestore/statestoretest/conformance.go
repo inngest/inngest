@@ -998,6 +998,27 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if len(dstDef) != len(srcDef) || string(dstDef["mig-d1"].Input) != `{"k":"v"}` {
 			t.Fatalf("Migrate defers mismatch: %+v", dstDef)
 		}
+		if !cfg.runOnlyEngine && !cfg.redisCompatMode {
+			// Migrating with an explicit idempotency key must register it on
+			// ShardKindIdem so LookupIdempotency finds it and duplicate Create
+			// with a different RunID is rejected.
+			ent, err := svc.LookupIdempotency(ctx, dstID, "mig-dst-1")
+			if err != nil {
+				t.Fatalf("LookupIdempotency after Migrate: %v", err)
+			}
+			if ent == nil || ent.RunID != dstID.RunID || ent.IsTombstone {
+				t.Fatalf("LookupIdempotency after Migrate = %+v, want live entry for %s", ent, dstID.RunID)
+			}
+			dupID := dstID
+			dupID.RunID = rng.NewULID(uint64(clock.NowMS()) + 99)
+			dupCS := basicCreateState(dupID, clock)
+			dupCS.Metadata.Config.Idempotency = "mig-dst-1"
+			dupSt, err := svc.Create(ctx, dupCS)
+			if !errors.Is(err, state.ErrIdentifierExists) || dupSt.Metadata.ID.RunID != dstID.RunID {
+				t.Fatalf("Create(dupID, idem=mig-dst-1) after Migrate = (RunID=%v, err=%v), want (RunID=%v, ErrIdentifierExists)",
+					dupSt.Metadata.ID.RunID, err, dstID.RunID)
+			}
+		}
 	})
 
 	t.Run("MigratePreservesExistingIdempotencyKey", func(t *testing.T) {
@@ -1286,7 +1307,11 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 
 	clock := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	root := sim.NewRand(cfg.Seed)
-	oracle := NewOracle(clock, root.Derive("oracle"))
+	var oracleOpts []OracleOption
+	if cfg.RunOnlyEngine {
+		oracleOpts = append(oracleOpts, WithRunIndexTombstoneTTL(300*time.Second))
+	}
+	oracle := NewOracle(clock, root.Derive("oracle"), oracleOpts...)
 	target := newTarget(t, clock, root.Derive("target"), nil)
 	work := root.Derive("workload")
 	ctx := context.Background()
@@ -1350,7 +1375,7 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 			if len(pool) > 0 && work.Chance(0.15) {
 				// Retry an existing/deleted run's exact ID with empty Idempotency to fuzz tombstones.
 				existing := pool[work.IntN(len(pool))]
-				if existing.idemKey == "" && !cfg.RunOnlyEngine {
+				if existing.idemKey == "" {
 					id = existing.id
 				}
 			} else if !cfg.RunOnlyEngine && work.Chance(0.6) {

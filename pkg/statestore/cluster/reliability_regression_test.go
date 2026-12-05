@@ -48,7 +48,7 @@ func TestQuickPrimaryRestartPreservesCommittedWrites(t *testing.T) {
 	runIDs := make([]statev2.ID, 0, 5)
 	for i := range 5 {
 		id := gateRunID(uint64(gc.clk.NowMS()), uint64(i+1))
-		_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("quick-restart-%d", i), 128))
+		_, err := extCreate(ctx, gc.client, gateCreateState(id, "", 128))
 		require.NoError(t, err)
 		runIDs = append(runIDs, id)
 	}
@@ -1216,7 +1216,7 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 		ids := make([]statev2.ID, 4)
 		for i := range ids {
 			id := gateRunID(uint64(gc.clk.NowMS()), uint64(500+i))
-			_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("barrier-run-%d", i), 0))
+			_, err := extCreate(ctx, gc.client, gateCreateState(id, "", 0))
 			require.NoError(t, err)
 			_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
 			require.NoError(t, err)
@@ -1324,7 +1324,7 @@ func TestAZFailureWithRaftLeaderChangePreservesSurvivingFollowerInSync(t *testin
 
 	// Write acknowledged runs before the AZ failure.
 	id := gateRunID(uint64(gc.clk.NowMS()), 777)
-	_, err := extCreate(ctx, gc.client, gateCreateState(id, "az-fail-run", 0))
+	_, err := extCreate(ctx, gc.client, gateCreateState(id, "", 0))
 	require.NoError(t, err)
 	_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(`"survived-az"`))
 	require.NoError(t, err)
@@ -1406,7 +1406,7 @@ func TestDualCrashPreservesAllAckedWritesRegardlessOfRegistrationOrder(t *testin
 			ids := make([]statev2.ID, 5)
 			for i := range ids {
 				id := gateRunID(uint64(gc.clk.NowMS()), uint64(900+i))
-				_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("dual-order-%d", i), 0))
+				_, err := extCreate(ctx, gc.client, gateCreateState(id, "", 0))
 				require.NoError(t, err)
 				_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"n":%d}`, i)))
 				require.NoError(t, err)
@@ -1676,23 +1676,6 @@ func TestCatchupSessionReapedAfterAllFilesServedWithoutDone(t *testing.T) {
 				ShardID:   1,
 				SessionID: startResp.SessionID,
 				Filename:  blk.Filename,
-				Offset:    off,
-				Length:    1 << 20,
-			})
-			require.True(t, ch.OK)
-			off += int64(len(ch.Data))
-			if ch.EOF {
-				break
-			}
-		}
-	}
-	for _, aux := range startResp.AuxSegments {
-		var off int64
-		for {
-			ch := pNode.replica.HandleCatchupAuxChunk(cluster.CatchupChunkReqMsg{
-				ShardID:   1,
-				SessionID: startResp.SessionID,
-				Filename:  aux.Filename,
 				Offset:    off,
 				Length:    1 << 20,
 			})

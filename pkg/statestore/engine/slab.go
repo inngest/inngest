@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
@@ -19,6 +20,10 @@ const (
 	// mmap, demand-paged with zero physical RSS until touched, sized to hold
 	// DefaultMaxRuns = 131,072 small runs).
 	DefaultArenaBytes = 512 << 20
+
+	// MaxArenaBytes is the maximum supported slab arena size in bytes
+	// ((handleSlabMask + 1) * SlabSize = 4 TiB).
+	MaxArenaBytes int64 = int64(handleSlabMask+1) * int64(SlabSize)
 
 	// NumSizeClasses is the number of slab size classes (4 KB .. 4 MB).
 	NumSizeClasses = 6
@@ -338,6 +343,26 @@ type SlabAllocator struct {
 	shardHint   [numCachedClasses]paddedUint32
 
 	counters [numLifecycleStripes]paddedSlabCounters
+}
+
+// ValidateArenaBytes validates arenaBytes against the slab allocator's bounds
+// (0 selects DefaultArenaBytes).
+func ValidateArenaBytes(arenaBytes int) error {
+	if arenaBytes < 0 {
+		return fmt.Errorf("engine: negative arenaBytes %d: %w", arenaBytes, statestore.ErrInvalidArg)
+	}
+	if arenaBytes == 0 {
+		return nil
+	}
+	eff := arenaBytes
+	if eff < SlabSize {
+		eff = SlabSize
+	}
+	numSlabs := (eff-1)/SlabSize + 1
+	if numSlabs > int(handleSlabMask)+1 {
+		return fmt.Errorf("engine: arena slabs %d exceeds max %d (max %d bytes): %w", numSlabs, handleSlabMask+1, MaxArenaBytes, statestore.ErrInvalidArg)
+	}
+	return nil
 }
 
 // NewSlabAllocator creates an anonymous mmap arena of at least arenaBytes
