@@ -237,3 +237,52 @@ func TestCommitRuleTruncateChainKeepsDiscardedRecordOut(t *testing.T) {
 		t.Fatalf("step s1 from discarded LSN 2 is visible after restart with WAL tip %d and no catchup latch", dur)
 	}
 }
+
+// TestFollowerRejectsRecordTypesItCannotApply checks that a Run shard
+// follower rejects a record type that no Run shard writes.  the follower does
+// not write the record to its WAL or advance its applied LSN.
+func TestFollowerRejectsRecordTypesItCannotApply(t *testing.T) {
+	types := []wal.RecordType{
+		wal.RecCheckpoint,
+		wal.RecConsumePause,
+		wal.RecClaimFinalization,
+		wal.RecReleaseFinalization,
+		wal.RecKVOp,
+		wal.RecordType(99),
+	}
+	for _, typ := range types {
+		t.Run(typ.String(), func(t *testing.T) {
+			clk := sim.NewSimClock(time.Unix(1_760_400_000, 0))
+			recs := commitRuleRecords(t, clk, makeRepRunID(9101))
+			last := recs[len(recs)-1]
+			lsn := last.LSN + 1
+			payload := []byte{0xde, 0xad}
+			recs = append(recs, wal.Record{
+				Type:       typ,
+				ShardID:    1,
+				Term:       last.Term,
+				LSN:        lsn,
+				PrefixHash: wal.NextPrefixHash(last.PrefixHash, last.Term, lsn, typ, payload),
+				Payload:    payload,
+			})
+			walFS := sim.NewSimFS(sim.NewRand(9102))
+			coldFS := sim.NewSimFS(sim.NewRand(9103))
+
+			fol := openCommitRuleFollower(t, clk, walFS, coldFS)
+			err := fol.ApplyReplicatedWithCommit(recs, lsn)
+			if !errors.Is(err, wal.ErrInvalidRecord) {
+				t.Fatalf("apply record type %s: err = %v, want wal.ErrInvalidRecord", typ, err)
+			}
+			if got := fol.AppliedLSN(); got >= lsn {
+				t.Fatalf("applied LSN = %d after a rejected record at LSN %d", got, lsn)
+			}
+			_ = fol.Close()
+
+			fol = openCommitRuleFollower(t, clk, walFS, coldFS)
+			defer func() { _ = fol.Close() }()
+			if got := fol.AppliedLSN(); got >= lsn {
+				t.Fatalf("applied LSN after reopen = %d, want below the rejected record at LSN %d", got, lsn)
+			}
+		})
+	}
+}

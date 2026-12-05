@@ -188,3 +188,106 @@ func TestEmbedded_PersistedRestartPreservesRunAndIdemTombstone(t *testing.T) {
 		t.Fatalf("recreate k-del after restart = %v, want ErrTombstoned", err)
 	}
 }
+
+// TestEmbedded_MigrateChecksGlobalKeyClaim checks that a Migrate does not
+// bring back a deleted run.  a Migrate of a live run onto its own key or a
+// free key succeeds, and a key that another live run owns stays with that run.
+func TestEmbedded_MigrateChecksGlobalKeyClaim(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_760_000_000, 0))
+	rng := sim.NewRand(7731)
+	emb, err := cluster.NewEmbedded(ctx, cluster.EmbeddedConfig{
+		KeyTTL: 24 * time.Hour,
+		Clock:  clk,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(8 << 20),
+			engine.WithMaxRuns(256),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedded: %v", err)
+	}
+	defer func() { _ = emb.Close() }()
+	c := emb.Client()
+
+	migrateReq := func(id ulid.ULID, key string) statestore.CreateRecordReq {
+		req := embeddedCreateReq(id, "acct", key)
+		req.ReplaceIfExists = true
+		return req
+	}
+	lookup := func(key string) statestore.TTLKeyResult {
+		t.Helper()
+		res, err := c.LookupKey(ctx, statestore.GlobalKeyRef{
+			Namespace: "acct",
+			Key:       key,
+		}, nil)
+		if err != nil {
+			t.Fatalf("LookupKey(%s): %v", key, err)
+		}
+		return res
+	}
+
+	t.Run("live run keeps its key", func(t *testing.T) {
+		id := rng.NewULID(uint64(clk.NowMS()))
+		if _, err := c.CreateRecord(ctx, embeddedCreateReq(id, "acct", "k-own")); err != nil {
+			t.Fatalf("CreateRecord: %v", err)
+		}
+		if _, err := c.CreateRecord(ctx, migrateReq(id, "k-own")); err != nil {
+			t.Fatalf("Migrate onto its own key: %v", err)
+		}
+		if _, err := c.CreateRecord(ctx, migrateReq(id, "k-free")); err != nil {
+			t.Fatalf("Migrate onto a free key: %v", err)
+		}
+		if res := lookup("k-free"); res.Status != statestore.TTLKeyExists || res.Value != id {
+			t.Fatalf("LookupKey(k-free) = %+v, want Exists(%s)", res, id)
+		}
+	})
+
+	t.Run("deleted run stays deleted", func(t *testing.T) {
+		id := rng.NewULID(uint64(clk.NowMS()))
+		if _, err := c.CreateRecord(ctx, embeddedCreateReq(id, "acct", "k-deleted")); err != nil {
+			t.Fatalf("CreateRecord: %v", err)
+		}
+		if err := c.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+			t.Fatalf("DeleteRecord: %v", err)
+		}
+		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := emb.Node().DrainTombstones(dctx); err != nil {
+			t.Fatalf("DrainTombstones: %v", err)
+		}
+		if res := lookup("k-deleted"); res.Status != statestore.TTLKeyTombstone {
+			t.Fatalf("LookupKey(k-deleted) = %+v, want a tombstone", res)
+		}
+
+		// the second Migrate runs after the 300 s RunIndex tombstone expires,
+		// so only the Idem shard tombstone remains.
+		for _, adv := range []time.Duration{0, 6 * time.Minute} {
+			clk.Advance(adv)
+			sec, err := c.CreateRecord(ctx, migrateReq(id, "k-deleted"))
+			if !errors.Is(err, statestore.ErrTombstoned) || sec.TombstoneID != id {
+				t.Fatalf("Migrate of a deleted run after +%v = (TombstoneID=%s, err=%v), want (%s, ErrTombstoned)", adv, sec.TombstoneID, err, id)
+			}
+			if ok, err := c.RecordExists(ctx, id); err != nil || ok {
+				t.Fatalf("deleted run after Migrate +%v: exists=%v err=%v", adv, ok, err)
+			}
+		}
+	})
+
+	t.Run("key of another live run", func(t *testing.T) {
+		owner := rng.NewULID(uint64(clk.NowMS()))
+		if _, err := c.CreateRecord(ctx, embeddedCreateReq(owner, "acct", "k-taken")); err != nil {
+			t.Fatalf("CreateRecord(owner): %v", err)
+		}
+		other := rng.NewULID(uint64(clk.NowMS()) + 1)
+		if _, err := c.CreateRecord(ctx, embeddedCreateReq(other, "acct", "k-other")); err != nil {
+			t.Fatalf("CreateRecord(other): %v", err)
+		}
+		if _, err := c.CreateRecord(ctx, migrateReq(other, "k-taken")); err != nil {
+			t.Fatalf("Migrate onto another run's key: %v", err)
+		}
+		if res := lookup("k-taken"); res.Status != statestore.TTLKeyExists || res.Value != owner {
+			t.Fatalf("LookupKey(k-taken) = %+v, want Exists(%s)", res, owner)
+		}
+	})
+}

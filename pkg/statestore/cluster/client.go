@@ -580,8 +580,9 @@ func (c *Client) Close() error {
 // When ReplaceIfExists is false and req.Keys.GlobalKey is non-nil on a cluster
 // with IdemShards[], CreateRecord runs the 2-step global TTL key claim with
 // phantom-key recovery before routing to the owning record shard. When
-// ReplaceIfExists is true, global key claiming is skipped and the full record
-// snapshot is installed over the bulk lane.
+// ReplaceIfExists is true, CreateRecord claims the global key for req.ID,
+// returns ErrTombstoned when the key belongs to a deleted run, and installs
+// the full record snapshot over the bulk lane.
 func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordReq) (statestore.RecordSections, error) {
 	if req.ID == (ulid.ULID{}) {
 		req.ID = req.Meta.ID
@@ -630,6 +631,12 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			}
 			if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
 				return statestore.RecordSections{}, claimErr
+			}
+			// a Migrate onto a tombstoned key brings a deleted run back.  a key
+			// that another live run owns stays with that run, and deleting the
+			// migrated run does not tombstone it.
+			if claimResp.Status == IdemClaimTombstone {
+				return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
 			}
 		}
 

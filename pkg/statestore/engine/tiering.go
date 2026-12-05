@@ -2507,6 +2507,18 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 		}
 		var found bool
 		slot, ent, found = sp.findLocked(bi, runID)
+		if found && !ent.IsLive() {
+			// a Delete that is not committed can be truncated by a failover.  a
+			// caller that gets not-found before that commit drops work for a
+			// run that is live again.
+			waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot)
+			if wErr != nil {
+				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, wErr
+			}
+			if waited {
+				continue
+			}
+		}
 		if !found || !ent.IsLive() {
 			sp.mu.Unlock()
 			return nil, NilSlot, nil, InvalidHandle, nil, 0, false, nil
@@ -2573,8 +2585,10 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 			}
 			slot, ent, found = sp.findLocked(bi, runID)
 			if !found || !ent.IsLive() {
+				// a Delete can write its tombstone during the cold read.  the
+				// check at the top of the loop waits until that Delete commits.
 				sp.mu.Unlock()
-				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, nil
+				continue
 			}
 			if ent.TierState == TierCold && ent.ColdLoc == uint64(loc) && ent.Generation == gen {
 				headH, headChunk, err = e.materializeColdDeltaHeadLocked(cm, deferBytes, hint)

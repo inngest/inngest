@@ -4099,6 +4099,160 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 	}
 }
 
+// writeCompactedManifestRun writes a large run and 255 deltas.  the last
+// AppendDelta compacts the run into a new manifest in its own sealed block.
+// it returns the run and the loc and generation of that manifest.
+func writeCompactedManifestRun(t *testing.T, st *cold.Store, clk *sim.SimClock, rng *sim.Rand) (*cold.ColdRunData, cold.ColdLoc, uint32) {
+	t.Helper()
+	run := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 256, 256, 512, []int{300 << 10})
+	loc, err := st.WriteRun(run)
+	if err != nil {
+		t.Fatalf("WriteRun: %v", err)
+	}
+	gen := uint32(1)
+	appendOne := func(i int) {
+		gen++
+		step := cold.ColdStep{
+			ID:   fmt.Sprintf("d-%03d", i),
+			Data: rng.Bytes(1024),
+		}
+		next, err := st.AppendDelta(loc, gen, rng.Bytes(512), nil, []cold.ColdStep{step}, cold.Summary{})
+		if err != nil {
+			t.Fatalf("AppendDelta %d: %v", i, err)
+		}
+		loc = next
+	}
+	// 254 deltas give 255 segments, so the next AppendDelta compacts.
+	for i := 0; i < 254; i++ {
+		appendOne(i)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(before compaction): %v", err)
+	}
+	preCompactLoc := loc
+	appendOne(254)
+	if loc.BlockID() == preCompactLoc.BlockID() {
+		t.Fatalf("setup: compacted manifest is in block %d with the previous manifest", loc.BlockID())
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(compacted manifest): %v", err)
+	}
+	return run, loc, gen
+}
+
+// defragDeletedRunBlock pins every other sealed block so DefragOneBlock picks
+// target.  the callbacks report every run as not live, as the engine does once
+// the WAL record of a Delete is durable.
+func defragDeletedRunBlock(t *testing.T, st *cold.Store, target uint32) (cold.DefragResult, error) {
+	t.Helper()
+	for id := uint32(1); id < 256; id++ {
+		if id == target {
+			continue
+		}
+		if m, ok := st.BlockMetaCopy(id); ok && m.State == cold.BlockSealed {
+			if err := st.PinBlock(id); err != nil {
+				t.Fatalf("PinBlock(%d): %v", id, err)
+			}
+			defer st.UnpinBlock(id)
+		}
+	}
+	return st.DefragOneBlock(cold.DefragCallbacks{
+		IsLive: func(ulid.ULID, uint32, cold.ColdLoc) bool { return false },
+		LookupCurrentLoc: func(ulid.ULID) (cold.ColdLoc, uint32, bool) {
+			return 0, 0, false
+		},
+		IsTombstoneNeeded: func(id ulid.ULID, _ uint32) bool {
+			return st.HasOnDiskBlocks(id)
+		},
+	})
+}
+
+// TestColdDefragKeepsManifestOfDeletedRunUntilTombstoneDurable checks that
+// defrag does not recycle the block with the newest manifest of a deleted run
+// while its tombstone is pending.  the older manifest references compacted
+// deltas, so Recover fails after a crash if that block is recycled.
+func TestColdDefragKeepsManifestOfDeletedRunUntilTombstoneDurable(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 424_242)
+	run, manLoc, manGen := writeCompactedManifestRun(t, st, clk, rng)
+
+	if _, _, err := st.DeleteRun(run.RunID, manGen+1, manLoc); err != nil {
+		t.Fatalf("DeleteRun: %v", err)
+	}
+	if got := st.PendingTombstones(); got != 1 {
+		t.Fatalf("PendingTombstones = %d, want 1", got)
+	}
+
+	if _, err := defragDeletedRunBlock(t, st, manLoc.BlockID()); !errors.Is(err, cold.ErrDefragAborted) {
+		t.Fatalf("DefragOneBlock with a pending tombstone err = %v, want ErrDefragAborted", err)
+	}
+	if meta, ok := st.BlockMetaCopy(manLoc.BlockID()); !ok || meta.State != cold.BlockSealed {
+		t.Fatalf("manifest block meta = (%+v, %v), want BlockSealed", meta, ok)
+	}
+
+	// the crash loses the pending tombstone.  the WAL replays the Delete.
+	fs.Crash(sim.PowerLossDropAll)
+	st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
+	if err != nil {
+		t.Fatalf("Open after crash: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	rec, err := st2.Recover()
+	if err != nil {
+		t.Fatalf("Recover after crash: %v", err)
+	}
+	rr, ok := rec.LiveRuns[run.RunID]
+	if !ok || rr.Generation != manGen || rr.Loc != manLoc {
+		t.Fatalf("recovered run = (%+v, %v), want generation %d at %v", rr, ok, manGen, manLoc)
+	}
+	got, err := st2.ReadRun(rr.Loc)
+	if err != nil {
+		t.Fatalf("ReadRun after crash: %v", err)
+	}
+	if want := len(run.Steps) + 255; len(got.Steps) != want {
+		t.Fatalf("recovered run has %d steps, want %d", len(got.Steps), want)
+	}
+}
+
+// TestColdDefragDropsManifestOfDeletedRunOnceTombstoneDurable checks that
+// defrag drops the newest manifest of a deleted run and recycles its block
+// once the tombstone is durable, and that the run stays deleted after a crash.
+func TestColdDefragDropsManifestOfDeletedRunOnceTombstoneDurable(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 424_243)
+	run, manLoc, manGen := writeCompactedManifestRun(t, st, clk, rng)
+
+	if _, _, err := st.DeleteRun(run.RunID, manGen+1, manLoc); err != nil {
+		t.Fatalf("DeleteRun: %v", err)
+	}
+	if _, err := st.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+
+	res, err := defragDeletedRunBlock(t, st, manLoc.BlockID())
+	if err != nil {
+		t.Fatalf("DefragOneBlock with a durable tombstone: %v", err)
+	}
+	if res.BlockID != manLoc.BlockID() || res.RecordsDropped == 0 || res.NewEpoch <= res.OldEpoch {
+		t.Fatalf("defrag result = %+v, want block %d recycled with its manifest dropped", res, manLoc.BlockID())
+	}
+	if meta, ok := st.BlockMetaCopy(manLoc.BlockID()); !ok || meta.State != cold.BlockFree {
+		t.Fatalf("manifest block meta = (%+v, %v), want BlockFree", meta, ok)
+	}
+
+	fs.Crash(sim.PowerLossDropAll)
+	st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
+	if err != nil {
+		t.Fatalf("Open after crash: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	rec, err := st2.Recover()
+	if err != nil {
+		t.Fatalf("Recover after crash: %v", err)
+	}
+	if _, ok := rec.LiveRuns[run.RunID]; ok {
+		t.Fatalf("deleted run %v came back after defrag dropped its manifest", run.RunID)
+	}
+}
+
 // TestColdDefragCoalescedBatchAndOffLockReads checks that DefragOneBlock
 // coalesces live RecNormalRun reads and writes into chunks of at most 1 MiB,
 // and that ReadMetadata, ReadRun, Stats and HasOnDiskBlocks run off s.mu while

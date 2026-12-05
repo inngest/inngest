@@ -456,9 +456,10 @@ func TestColdDoubleCrashLifecycleFuzz(t *testing.T) {
 							t.Fatalf("%s op %d SealActiveBlock: %v", phase, i, err)
 						}
 					case roll < 97:
-						// Defrag an eligible sealed block.
+						// Defrag an eligible sealed block.  defrag aborts while the block
+						// has a manifest or delta of a run whose tombstone is pending.
 						_, err := st.DefragOneBlock(defragCallbacks())
-						if err != nil && !errors.Is(err, cold.ErrNoEligibleBlock) {
+						if err != nil && !errors.Is(err, cold.ErrNoEligibleBlock) && !errors.Is(err, cold.ErrDefragAborted) {
 							t.Fatalf("%s op %d DefragOneBlock: %v", phase, i, err)
 						}
 					default:

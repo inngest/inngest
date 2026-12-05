@@ -1269,8 +1269,6 @@ func decodeWALRecord(rec wal.Record) (decodedWALRecord, error) {
 		}
 		d.payload = tb
 		return d, nil
-	case wal.RecCheckpoint, wal.RecClaimFinalization, wal.RecReleaseFinalization:
-		return d, nil
 	case wal.RecCreateRun:
 		dec, err := decodeWALCreateRun(rec.Payload)
 		if err != nil {
@@ -1353,7 +1351,9 @@ func decodeWALRecord(rec wal.Record) (decodedWALRecord, error) {
 		d.payload = &dec
 		return d, nil
 	default:
-		return d, nil
+		// a Run shard that accepts a record it cannot apply still advances its
+		// LSN and replays the record after a restart.
+		return decodedWALRecord{}, fmt.Errorf("%w: record type %s is not a Run shard record at lsn %d", wal.ErrInvalidRecord, rec.Type, rec.LSN)
 	}
 }
 
@@ -1521,9 +1521,7 @@ func (e *Engine) applyDecodedWALRecord(
 		}
 		return nil
 
-	case wal.RecCheckpoint, wal.RecClaimFinalization, wal.RecReleaseFinalization:
-		// Legacy aux checkpoint and finalization claim WAL records are safe
-		// no-ops now that local idemStore/claimStore/auxSpill have been removed.
+	case wal.RecShardTruncate:
 		return nil
 
 	case wal.RecCreateRun:
@@ -1767,7 +1765,7 @@ func (e *Engine) applyDecodedWALRecord(
 		return e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.Req, dec.Idem)
 
 	default:
-		return nil
+		return fmt.Errorf("%w: record type %s is not a Run shard record at lsn %d", wal.ErrInvalidRecord, rec.Type, rec.LSN)
 	}
 }
 

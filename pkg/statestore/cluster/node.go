@@ -32,7 +32,10 @@ const (
 	defaultIdemTombstoneAttempts = 10
 	defaultIdemTombstoneWorkers  = 4
 	defaultIdemTombstoneQueue    = 1024
-	defaultWALReclaimInterval    = 30 * time.Second
+	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
+	// tombstones when an Idem shard gets a new primary or term.
+	idemRecoveryReemitWindow  = 10 * time.Minute
+	defaultWALReclaimInterval = 30 * time.Second
 	defaultShardReclaimTimeout   = 5 * time.Second
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
@@ -360,6 +363,13 @@ type Node struct {
 	tombstoneDrainMu       sync.Mutex
 	tombstoneDrainCh       chan struct{}
 
+	// idemReemitPending holds the Idem shards that got a new primary or term
+	// since idemRecoveryReemitLoop last ran.  advanceTable adds to it and must
+	// not take n.mu, because ReconcileTable calls it with n.mu locked.
+	idemReemitMu      sync.Mutex
+	idemReemitPending map[uint32]struct{}
+	idemReemitWake    chan struct{}
+
 	kvCacheMu     sync.Mutex
 	kvSharedCache *pebble.Cache
 	kvOwnedCache  bool
@@ -445,10 +455,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		reportWakeCh:    make(chan struct{}, 1),
 		kvPersistWakeCh: make(chan struct{}, 1),
 		tombstoneCh:     make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneQueue),
+		idemReemitWake:  make(chan struct{}, 1),
 	}
 	for range defaultIdemTombstoneWorkers {
 		n.startBGGoroutine(n.tombstoneWorkerLoop)
 	}
+	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
 	if n.coord != nil {
 		if tbl := n.coord.Table(); tbl != nil && tbl.Version > 0 {
@@ -1890,6 +1902,7 @@ func (n *Node) advanceTable(tbl *Table, allowEqual bool) (*Table, bool) {
 			}
 		}
 		if n.tablePtr.CompareAndSwap(cur, tbl) {
+			n.noteRecoveredIdemShards(cur, tbl)
 			return tbl, true
 		}
 	}
@@ -2924,24 +2937,26 @@ func (n *Node) onReemitIdemTombstone(ctx context.Context, info engine.DeletedTom
 	}
 }
 
-func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.DeletedTombstoneInfo) {
+// deliverIdemTombstoneWithRetry reports whether the Idem shard acked the
+// tombstone.
+func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.DeletedTombstoneInfo) bool {
 	if info.GlobalKey.Key == "" || n.transport == nil {
-		return
+		return true
 	}
 	backoff := 20 * time.Millisecond
 
 	for attempt := range defaultIdemTombstoneAttempts {
 		if ctx.Err() != nil || n.nodeCtx.Err() != nil {
-			return
+			return false
 		}
 		tbl := n.currentTable()
 		if tbl == nil || len(tbl.IdemShardIDs) == 0 {
-			return
+			return true
 		}
 		idemRow, ok := tbl.RouteIdem(info.GlobalKey.Namespace, info.GlobalKey.Key)
 		if !ok || idemRow.Primary == "" {
 			if err := sleepClock(ctx, n.clock, backoff); err != nil {
-				return
+				return false
 			}
 			continue
 		}
@@ -2959,17 +2974,123 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 		if err == nil && respID == MsgIdemTombstoneResp {
 			if resp, decErr := DecodeIdemTombstoneResp(respBytes); decErr == nil && resp.OK {
 				n.metrics.recordTombstoneDelivered()
-				return
+				return true
 			}
 		}
 		if attempt+1 < defaultIdemTombstoneAttempts {
 			n.metrics.recordTombstoneRetry("retry")
 			if err := sleepClock(ctx, n.clock, backoff); err != nil {
-				return
+				return false
 			}
 			backoff = min(backoff*2, 500*time.Millisecond)
 		} else {
 			n.metrics.recordTombstoneRetry("exhausted")
+		}
+	}
+	// the Idem shard keeps the key live for the deleted run, so a duplicate
+	// event can create the run again.
+	slog.Error("cluster: idem tombstone delivery failed",
+		"run_id", info.RunID,
+		"namespace", info.GlobalKey.Namespace,
+		"attempts", defaultIdemTombstoneAttempts,
+	)
+	return false
+}
+
+// noteRecoveredIdemShards marks each Idem shard whose primary or term differs
+// between cur and next.  idemRecoveryReemitLoop then resends recent Idem
+// tombstones to it.  tombstones that failed while that shard had no reachable
+// primary are otherwise lost.
+func (n *Node) noteRecoveredIdemShards(cur, next *Table) {
+	if cur == nil || next == nil {
+		return
+	}
+	var marked bool
+	for _, sid := range next.IdemShardIDs {
+		row, ok := next.Shard(sid)
+		if !ok || row.Primary == "" {
+			continue
+		}
+		old, ok := cur.Shard(sid)
+		if ok && old.Primary == row.Primary && old.Term == row.Term {
+			continue
+		}
+		n.idemReemitMu.Lock()
+		if n.idemReemitPending == nil {
+			n.idemReemitPending = make(map[uint32]struct{})
+		}
+		n.idemReemitPending[sid] = struct{}{}
+		n.idemReemitMu.Unlock()
+		marked = true
+	}
+	if marked {
+		select {
+		case n.idemReemitWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (n *Node) idemRecoveryReemitLoop() {
+	for {
+		select {
+		case <-n.nodeCtx.Done():
+			return
+		case <-n.idemReemitWake:
+		}
+		n.idemReemitMu.Lock()
+		pending := n.idemReemitPending
+		n.idemReemitPending = nil
+		n.idemReemitMu.Unlock()
+		for sid := range pending {
+			n.reemitIdemTombstonesForShard(sid)
+		}
+	}
+}
+
+// reemitIdemTombstonesForShard resends the Idem tombstones of keyed deletes
+// from the last idemRecoveryReemitWindow, from every Run shard this node is
+// primary for, to Idem shard idemShardID.  the Idem shard ignores a tombstone
+// it already has.
+func (n *Node) reemitIdemTombstonesForShard(idemShardID uint32) {
+	since := n.clock.Now().Add(-idemRecoveryReemitWindow)
+	n.mu.RLock()
+	engines := make([]*engine.Engine, 0, len(n.replicas))
+	for _, ms := range n.replicas {
+		if ms.kind == ShardKindRun && ms.eng != nil && ms.replica != nil && ms.replica.Mode() == ModePrimary {
+			engines = append(engines, ms.eng)
+		}
+	}
+	n.mu.RUnlock()
+
+	for _, eng := range engines {
+		for _, info := range eng.ScanRecentDeletedTombstones(since) {
+			keys := make([]statestore.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
+			if info.GlobalKey.Key != "" {
+				keys = append(keys, info.GlobalKey)
+			}
+			for _, k := range info.PrevGlobalKeys {
+				if k.Key != "" && k != info.GlobalKey {
+					keys = append(keys, k)
+				}
+			}
+			for _, k := range keys {
+				if n.nodeCtx.Err() != nil {
+					return
+				}
+				row, ok := n.currentTable().RouteIdem(k.Namespace, k.Key)
+				if !ok || row.ShardID != idemShardID {
+					continue
+				}
+				item := info
+				item.GlobalKey = k
+				item.PrevGlobalKeys = nil
+				// a failed delivery means the Idem shard is down again.  the next
+				// primary or term change starts the resend again.
+				if !n.deliverIdemTombstoneWithRetry(n.nodeCtx, item) {
+					return
+				}
+			}
 		}
 	}
 }

@@ -472,10 +472,26 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 	}
 
 	// Step 3: Relocate live RecManifest entries off s.mu.
+	//
+	// keepDeadManifest reports whether the manifest e must stay in targetID
+	// although its record is not live.  a manifest of a run that is not live
+	// can be the newest copy of a deleted run, which Recover reads after a
+	// crash until a durable tombstone covers it.
+	keepDeadManifest := func(e FooterEntry) bool {
+		if cb.LookupCurrentLoc != nil {
+			if _, _, runLive := cb.LookupCurrentLoc(e.RunID); runLive {
+				return false
+			}
+		}
+		return s.deadRecordNeeded(e.RunID, e.Generation)
+	}
 	for _, e := range manifestEntries {
 		oldLoc := EncodeColdLoc(targetID, e.PageOff, e.PageCnt, true, oldBlockGen)
 		if cb.IsLive != nil {
 			if !cb.IsLive(e.RunID, e.Generation, oldLoc) {
+				if keepDeadManifest(e) {
+					return restoreOnErr(ErrDefragAborted)
+				}
 				res.RecordsDropped++
 				continue
 			}
@@ -507,7 +523,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		s.mu.RUnlock()
 		if !hasOldAcct {
 			s.writeMu.Unlock()
-			if cb.IsLive != nil && cb.IsLive(e.RunID, e.Generation, oldLoc) {
+			if cb.IsLive != nil && (cb.IsLive(e.RunID, e.Generation, oldLoc) || keepDeadManifest(e)) {
 				return restoreOnErr(ErrDefragAborted)
 			}
 			res.RecordsDropped++
@@ -556,7 +572,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 				curOld.relocPeer = 0
 			}
 			s.mu.Unlock()
-			if cb.IsLive != nil && cb.IsLive(rh.RunID, rh.Generation, oldLoc) {
+			if cb.IsLive != nil && (cb.IsLive(rh.RunID, rh.Generation, oldLoc) || keepDeadManifest(e)) {
 				return restoreOnErr(ErrDefragAborted)
 			}
 			res.RecordsDropped++
@@ -623,7 +639,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 			// delta's creation generation). Until every pending tombstone for
 			// runID is durable and a durable tombstone covers e.Generation,
 			// recycling the delta would make Recover fail for the run after a crash.
-			if !curLive && (s.hasPendingTombstone(e.RunID) || !s.hasDurableTombstone(e.RunID, e.Generation)) {
+			if !curLive && s.deadRecordNeeded(e.RunID, e.Generation) {
 				return true
 			}
 			s.writeMu.Lock()
@@ -980,6 +996,14 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 	s.mu.Unlock()
 	res.NewEpoch = newEpoch
 	return res, nil
+}
+
+// deadRecordNeeded reports whether a record of runID at gen must stay on disk
+// after the run is no longer live.  until every pending tombstone of runID is
+// durable and a durable tombstone covers gen, Recover reads the record after a
+// crash and fails if its block was recycled.
+func (s *Store) deadRecordNeeded(runID ulid.ULID, gen uint32) bool {
+	return s.hasPendingTombstone(runID) || !s.hasDurableTombstone(runID, gen)
 }
 
 // hasDurableTombstone reports whether a durable tombstone deletes runID at gen

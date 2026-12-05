@@ -100,9 +100,12 @@ type RecordSections struct {
 //     (RecordSections{TombstoneID: origID}, ErrTombstoned).
 //
 // When ReplaceIfExists is true:
-//   - Global key shard claiming is skipped and the record is written directly
-//     on its record shard, preserving any live local/global keys previously
-//     owned by the record for subsequent deletion tombstoning.
+//   - If Keys.GlobalKey belongs to a deleted record, CreateRecord returns
+//     (RecordSections{TombstoneID: origID}, ErrTombstoned).
+//   - Otherwise the record is written on its record shard, preserving any
+//     live local/global keys previously owned by the record for subsequent
+//     deletion tombstoning.  a global key that another live record owns
+//     stays with that record.
 type CreateRecordReq struct {
 	ID              ulid.ULID
 	Meta            RecordMeta

@@ -868,7 +868,7 @@ func TestKVCatchupPhase3ReplayKeepalivePreventsStallTimeout(t *testing.T) {
 		followerOverlayBytes int64  = 2 << 20               // 2 MiB tight overlay forces many drains
 		liveWriteCount              = 16
 		liveValueBytes              = 512 << 10 // 16 x 512 KiB = 8 MiB
-		perDrainDelay               = 55 * time.Millisecond
+		perDrainDelay               = 90 * time.Millisecond // at least 4 drains x 90ms exceeds the 320ms watchdog limit
 	)
 
 	chunkStarted := make(chan struct{})
