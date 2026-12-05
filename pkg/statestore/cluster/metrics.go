@@ -300,6 +300,8 @@ type rejectionReason uint8
 const (
 	rejOverlayFull rejectionReason = iota
 	rejLimitExceeded
+	rejIndexFull
+	rejSlabOOM
 	rejNotPrimary
 	rejWrongShard
 	rejFenced
@@ -313,6 +315,8 @@ const (
 var rejectionReasonNames = [rejectionReasonCount]string{
 	rejOverlayFull:   "overlay_full",
 	rejLimitExceeded: "limit_exceeded",
+	rejIndexFull:     "index_full",
+	rejSlabOOM:       "slab_oom",
 	rejNotPrimary:    "not_primary",
 	rejWrongShard:    "wrong_shard",
 	rejFenced:        "fenced",
@@ -340,11 +344,13 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 		return statusConflict, 0, false
 	case errors.Is(err, kvstore.ErrOverlayFull):
 		return statusOverlayFull, rejOverlayFull, true
+	case errors.Is(err, engine.ErrIndexFull):
+		return statusLimitExceeded, rejIndexFull, true
+	case errors.Is(err, engine.ErrOutOfMemory):
+		return statusLimitExceeded, rejSlabOOM, true
 	case errors.Is(err, statestore.ErrLimitExceeded),
 		errors.Is(err, statestore.ErrAggregateExceeded),
-		errors.Is(err, kvstore.ErrFull),
-		errors.Is(err, engine.ErrIndexFull),
-		errors.Is(err, engine.ErrOutOfMemory):
+		errors.Is(err, kvstore.ErrFull):
 		return statusLimitExceeded, rejLimitExceeded, true
 	case errors.Is(err, ErrNotPrimary),
 		errors.Is(err, ErrNotLeader):
@@ -464,10 +470,11 @@ type nodeMetrics struct {
 	prevWALLZ4Batches  int64
 	prevWALRawBatches  int64
 	prevKVMetrics      KVNodeMetrics
-	prevColdPreads     map[uint32]int64
-	prevColdPwrites    map[uint32]int64
-	prevColdWriteBytes map[uint32]int64
-	prevColdDefragged  map[uint32]int64
+	prevColdPreads         map[uint32]int64
+	prevColdPwrites        map[uint32]int64
+	prevColdWriteBytes     map[uint32]int64
+	prevColdDefragged      map[uint32]int64
+	prevEarlyTombEvictions map[uint32]uint64
 }
 
 func (m *nodeMetrics) prepare(ctx context.Context) {
@@ -919,18 +926,25 @@ func (n *Node) flushShardAndStorageMetrics(
 	n.mu.RUnlock()
 
 	var (
-		liveRunRecords   int64
-		hotSlabBytes     int64
-		hotSlabFreeSlabs int64
-		coldDiskBytes    int64
-		jumboDiskBytes   int64
-		coldBlocksAlloc  int64
-		coldBlocksJumbo  int64
-		coldBlocksFree   int64
-		coldReadsDelta   int64
-		coldFlushesDelta int64
-		coldFlushBytes   int64
-		coldDefragsDelta int64
+		liveRunRecords               int64
+		runIndexLive                 int64
+		runIndexTombstones           int64
+		runIndexCapacity             int64
+		runIndexBytes                int64
+		runIndexMaxSprigFillPermille int64
+		earlyTombEvictionsDelta      int64
+		hotSlabBytes                 int64
+		hotSlabCapacityBytes         int64
+		hotSlabFreeSlabs             int64
+		coldDiskBytes                int64
+		jumboDiskBytes               int64
+		coldBlocksAlloc              int64
+		coldBlocksJumbo              int64
+		coldBlocksFree               int64
+		coldReadsDelta               int64
+		coldFlushesDelta             int64
+		coldFlushBytes               int64
+		coldDefragsDelta             int64
 
 		tableVersion     int64
 		degraded         bool
@@ -1011,23 +1025,42 @@ func (n *Node) flushShardAndStorageMetrics(
 	}
 
 	if !closed {
-		type coldShardSnap struct {
-			shardID uint32
-			stats   cold.StoreStats
+		type runShardSnap struct {
+			shardID            uint32
+			coldStats          cold.StoreStats
+			earlyTombEvictions uint64
 		}
-		coldSnaps := make([]coldShardSnap, 0, len(replicas))
+		runSnaps := make([]runShardSnap, 0, len(replicas))
 
 		for _, ms := range replicas {
 			if ms.eng != nil {
 				cs := ms.eng.ColdStats()
-				coldSnaps = append(coldSnaps, coldShardSnap{shardID: ms.shardID, stats: cs})
+				ist := ms.eng.IndexStats()
+				runSnaps = append(runSnaps, runShardSnap{
+					shardID:            ms.shardID,
+					coldStats:          cs,
+					earlyTombEvictions: ist.EarlyTombEvictions,
+				})
 
 				if open {
-					rs := ms.eng.ResourceStats()
-					liveRunRecords += rs.LiveRuns
+					liveRunRecords += ist.LiveRuns
+					runIndexLive += ist.LiveRuns
+					runIndexTombstones += ist.Tombstones
+					runIndexCapacity += ist.Capacity
+					runIndexBytes += ist.AllocatedBytes
+					permille := int64(math.Round(ist.MaxSprigFillRatio * 1000))
+					if permille < 0 {
+						permille = 0
+					} else if permille > 1000 {
+						permille = 1000
+					}
+					if permille > runIndexMaxSprigFillPermille {
+						runIndexMaxSprigFillPermille = permille
+					}
 
 					ss := ms.eng.SlabStats()
 					hotSlabBytes += ss.AllocatedBytes
+					hotSlabCapacityBytes += int64(ss.TotalSlabs) * engine.SlabSize
 					hotSlabFreeSlabs += int64(ss.FreeSlabs)
 
 					coldDiskBytes += cs.AllocatedColdBlocks * cold.BlockSize
@@ -1082,20 +1115,21 @@ func (n *Node) flushShardAndStorageMetrics(
 			}
 		}
 
-		// Hold flushMu only while computing and updating cold-tier counter delta
+		// Hold flushMu only while computing and updating per-shard counter delta
 		// baselines (never across engine stats, peer stats, or OTel recording).
-		// Runs even when open is false so final cold-tier deltas flush on shutdown.
+		// Runs even when open is false so final deltas flush on shutdown.
 		m.flushMu.Lock()
 		if m.prevColdPreads == nil {
-			m.prevColdPreads = make(map[uint32]int64, len(coldSnaps))
-			m.prevColdPwrites = make(map[uint32]int64, len(coldSnaps))
-			m.prevColdWriteBytes = make(map[uint32]int64, len(coldSnaps))
-			m.prevColdDefragged = make(map[uint32]int64, len(coldSnaps))
+			m.prevColdPreads = make(map[uint32]int64, len(runSnaps))
+			m.prevColdPwrites = make(map[uint32]int64, len(runSnaps))
+			m.prevColdWriteBytes = make(map[uint32]int64, len(runSnaps))
+			m.prevColdDefragged = make(map[uint32]int64, len(runSnaps))
+			m.prevEarlyTombEvictions = make(map[uint32]uint64, len(runSnaps))
 		}
-		mountedRunIDs := make(map[uint32]struct{}, len(coldSnaps))
-		for _, snap := range coldSnaps {
+		mountedRunIDs := make(map[uint32]struct{}, len(runSnaps))
+		for _, snap := range runSnaps {
 			mountedRunIDs[snap.shardID] = struct{}{}
-			cs := snap.stats
+			cs := snap.coldStats
 			if prev, ok := m.prevColdPreads[snap.shardID]; ok && cs.PreadCount >= prev {
 				coldReadsDelta += cs.PreadCount - prev
 			} else if !ok {
@@ -1116,10 +1150,16 @@ func (n *Node) flushShardAndStorageMetrics(
 			} else if !ok {
 				coldDefragsDelta += cs.DefraggedBlocks
 			}
+			if prev, ok := m.prevEarlyTombEvictions[snap.shardID]; ok && snap.earlyTombEvictions >= prev {
+				earlyTombEvictionsDelta += int64(snap.earlyTombEvictions - prev)
+			} else if !ok {
+				earlyTombEvictionsDelta += int64(snap.earlyTombEvictions)
+			}
 			m.prevColdPreads[snap.shardID] = cs.PreadCount
 			m.prevColdPwrites[snap.shardID] = cs.PwriteCount
 			m.prevColdWriteBytes[snap.shardID] = cs.BytesWritten
 			m.prevColdDefragged[snap.shardID] = cs.DefraggedBlocks
+			m.prevEarlyTombEvictions[snap.shardID] = snap.earlyTombEvictions
 		}
 		for sid := range m.prevColdPreads {
 			if _, ok := mountedRunIDs[sid]; !ok {
@@ -1127,6 +1167,7 @@ func (n *Node) flushShardAndStorageMetrics(
 				delete(m.prevColdPwrites, sid)
 				delete(m.prevColdWriteBytes, sid)
 				delete(m.prevColdDefragged, sid)
+				delete(m.prevEarlyTombEvictions, sid)
 			}
 		}
 		m.flushMu.Unlock()
@@ -1170,9 +1211,16 @@ func (n *Node) flushShardAndStorageMetrics(
 	gauge(metrics.GaugeStatestoreTableVersion, tableVersion, nil)
 	gauge(metrics.GaugeStatestoreTombstoneOutboxDepth, tombstoneDepth, nil)
 
-	// Storage engine, cold tier, and aux spill gauges/counters.
+	// Storage engine, RunIndex, hot slab, and cold tier gauges/counters.
 	gauge(metrics.GaugeStatestoreLiveRecords, liveRunRecords, map[string]any{"tier": "all", "shard_kind": "run"})
+	gauge(metrics.GaugeStatestoreRunIndexEntries, runIndexLive, map[string]any{"state": "live"})
+	gauge(metrics.GaugeStatestoreRunIndexEntries, runIndexTombstones, map[string]any{"state": "tombstone"})
+	gauge(metrics.GaugeStatestoreRunIndexCapacity, runIndexCapacity, nil)
+	gauge(metrics.GaugeStatestoreRunIndexBytes, runIndexBytes, nil)
+	gauge(metrics.GaugeStatestoreRunIndexMaxSprigFillPermille, runIndexMaxSprigFillPermille, nil)
+	counter(metrics.IncrStatestoreRunIndexEarlyTombEvictionsCounter, earlyTombEvictionsDelta, nil)
 	gauge(metrics.GaugeStatestoreHotSlabBytes, hotSlabBytes, map[string]any{"shard_kind": "run"})
+	gauge(metrics.GaugeStatestoreHotSlabCapacityBytes, hotSlabCapacityBytes, map[string]any{"shard_kind": "run"})
 	gauge(metrics.GaugeStatestoreHotSlabFreeSlabs, hotSlabFreeSlabs, nil)
 	gauge(metrics.GaugeStatestoreColdDiskBytes, coldDiskBytes, map[string]any{"block_kind": "cold"})
 	gauge(metrics.GaugeStatestoreColdDiskBytes, jumboDiskBytes, map[string]any{"block_kind": "jumbo"})

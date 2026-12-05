@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -164,9 +165,20 @@ type Config struct {
 	// KeyTTL is the retention TTL for idempotency keys and tombstones across
 	// all mounted shards. Required (> 0).
 	KeyTTL time.Duration
-	// ClaimTTL is the retention TTL for fencing leases across all mounted run
-	// shards. Required (> 0).
+	// ClaimTTL is deprecated and ignored; durable per-run claim leases were
+	// removed from the Run engine.
 	ClaimTTL time.Duration
+
+	// Run engine sizing and maintenance tuning forwarded to cluster.NodeConfig.
+	// Zero values use engine/node defaults; negative RunMaintInterval disables
+	// background maintenance on mounted Run shards.
+	RunMaxRuns          int
+	RunIndexSprigs      int
+	RunArenaBytes       int
+	RunFlushAge         time.Duration
+	RunHighWaterMark    float64
+	RunMaintInterval    time.Duration
+	RunIndexBudgetBytes int64
 
 	// Tuning options forwarded to the underlying node, controller, and Raft
 	// coordinator. Zero values use package defaults.
@@ -221,8 +233,23 @@ func (c Config) Validate() error {
 	if c.KeyTTL <= 0 || c.KeyTTL.Milliseconds() <= 0 {
 		return fmt.Errorf("clusterfx: KeyTTL must be > 0 (got %v): %w", c.KeyTTL, statestore.ErrInvalidArg)
 	}
-	if c.ClaimTTL <= 0 || c.ClaimTTL.Milliseconds() <= 0 {
-		return fmt.Errorf("clusterfx: ClaimTTL must be > 0 (got %v): %w", c.ClaimTTL, statestore.ErrInvalidArg)
+	if c.RunMaxRuns < 0 {
+		return fmt.Errorf("clusterfx: RunMaxRuns must be >= 0 (got %d): %w", c.RunMaxRuns, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexSprigs < 0 {
+		return fmt.Errorf("clusterfx: RunIndexSprigs must be >= 0 (got %d): %w", c.RunIndexSprigs, statestore.ErrInvalidArg)
+	}
+	if c.RunArenaBytes < 0 {
+		return fmt.Errorf("clusterfx: RunArenaBytes must be >= 0 (got %d): %w", c.RunArenaBytes, statestore.ErrInvalidArg)
+	}
+	if c.RunFlushAge < 0 {
+		return fmt.Errorf("clusterfx: RunFlushAge must be >= 0 (got %v): %w", c.RunFlushAge, statestore.ErrInvalidArg)
+	}
+	if math.IsNaN(c.RunHighWaterMark) || c.RunHighWaterMark < 0 || c.RunHighWaterMark > 1 {
+		return fmt.Errorf("clusterfx: RunHighWaterMark must be in [0, 1] (got %v): %w", c.RunHighWaterMark, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
 	}
 	switch c.Metrics {
 	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
@@ -258,6 +285,20 @@ func (c Config) Validate() error {
 		rf := c.effectiveRF()
 		if expect < rf {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
+		}
+	}
+	if c.RunIndexBudgetBytes > 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		estReplicas := c.estimateRunReplicasPerNode()
+		if estReplicas < 1 {
+			estReplicas = 1
+		}
+		if err := cluster.ValidateRunIndexBudget(
+			c.RunIndexBudgetBytes,
+			c.RunMaxRuns,
+			c.RunIndexSprigs,
+			estReplicas,
+		); err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
 		}
 	}
 	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
@@ -368,6 +409,28 @@ func (c Config) effectiveRF() int {
 		return cluster.DefaultRF
 	}
 	return 1
+}
+
+func (c Config) estimateRunReplicasPerNode() int {
+	if c.ShardCount <= 0 {
+		return 0
+	}
+	if (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0 {
+		return 1
+	}
+	rf := c.effectiveRF()
+	nodes := c.effectiveBootstrapExpect()
+	if nodes < rf {
+		nodes = rf
+	}
+	if nodes <= 0 {
+		return 1
+	}
+	est := (c.ShardCount*rf + nodes - 1) / nodes
+	if est < 1 {
+		est = 1
+	}
+	return est
 }
 
 func (c Config) estimateKVReplicasPerNode() int {
@@ -774,9 +837,16 @@ func (s *Store) startLocked(ctx context.Context) error {
 		WALSegmentBytes: cfg.WALSegmentBytes,
 		DisableLZ4WAL:   cfg.DisableLZ4WAL,
 		ReportInterval:  cfg.ReportInterval,
-		KeyTTL:          cfg.KeyTTL,
-		ClaimTTL:        cfg.ClaimTTL,
-		EngineOpts:      cfg.EngineOpts,
+		KeyTTL:              cfg.KeyTTL,
+		ClaimTTL:            cfg.ClaimTTL,
+		RunMaxRuns:          cfg.RunMaxRuns,
+		RunIndexSprigs:      cfg.RunIndexSprigs,
+		RunArenaBytes:       cfg.RunArenaBytes,
+		RunFlushAge:         cfg.RunFlushAge,
+		RunHighWaterMark:    cfg.RunHighWaterMark,
+		RunMaintInterval:    cfg.RunMaintInterval,
+		RunIndexBudgetBytes: cfg.RunIndexBudgetBytes,
+		EngineOpts:          cfg.EngineOpts,
 		KVUseMemEngine:  cfg.KVUseMemEngine,
 		KVCacheBytes:    cfg.KVCacheBytes,
 		KVMemTableBytes: cfg.KVMemTableBytes,

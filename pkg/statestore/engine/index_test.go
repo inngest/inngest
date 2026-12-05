@@ -722,9 +722,9 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 		if !ok {
 			t.Fatalf("tryLockSprig failed")
 		}
-		if sp.tombCount != 2 {
+		if sp.tombCount.Load() != 2 {
 			sp.mu.Unlock()
-			t.Fatalf("tombCount before stale overwrite = %d, want 2", sp.tombCount)
+			t.Fatalf("tombCount before stale overwrite = %d, want 2", sp.tombCount.Load())
 		}
 
 		// Simulate stale non-tombstone link at head; reclaimExpiredLocked must
@@ -732,9 +732,9 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 		head0 := sp.tombHead
 		sp.entries[head0].TierState = TierHot
 		sp.reclaimExpiredLocked(120, idx.tombstoneTTLSec, maxTombReclaimPerAlloc, false)
-		if sp.tombCount != 1 {
+		if sp.tombCount.Load() != 1 {
 			sp.mu.Unlock()
-			t.Fatalf("tombCount after reclaimExpiredLocked stale cleanup = %d, want 1", sp.tombCount)
+			t.Fatalf("tombCount after reclaimExpiredLocked stale cleanup = %d, want 1", sp.tombCount.Load())
 		}
 
 		// Simulate stale non-tombstone link on the second entry; evictWithinTTLLocked
@@ -742,9 +742,9 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 		head1 := sp.tombHead
 		sp.entries[head1].TierState = TierHot
 		sp.evictWithinTTLLocked(maxTombForceEvict, false)
-		if sp.tombCount != 0 || sp.tombHead != NilSlot {
+		if sp.tombCount.Load() != 0 || sp.tombHead != NilSlot {
 			sp.mu.Unlock()
-			t.Fatalf("after evictWithinTTLLocked stale cleanup: tombCount=%d tombHead=%d, want 0 and NilSlot", sp.tombCount, sp.tombHead)
+			t.Fatalf("after evictWithinTTLLocked stale cleanup: tombCount=%d tombHead=%d, want 0 and NilSlot", sp.tombCount.Load(), sp.tombHead)
 		}
 		sp.mu.Unlock()
 	})
@@ -930,4 +930,142 @@ func TestRunIndexPreFaultLifecycle(t *testing.T) {
 
 	// Post-close PreFault must be a safe no-op.
 	idx.PreFault()
+}
+
+func TestRunIndexStatsAndEarlyTombEvictions(t *testing.T) {
+	// Single sprig with exact capacity of 8 slots, TTL = 300s.
+	const capSlots = 8
+	estBytes, err := EstimateRunIndexBytes(capSlots, 1)
+	if err != nil {
+		t.Fatalf("EstimateRunIndexBytes: %v", err)
+	}
+	idx, err := NewRunIndex(capSlots, 1, 300)
+	if err != nil {
+		t.Fatalf("NewRunIndex: %v", err)
+	}
+
+	st := idx.Stats()
+	if st.LiveRuns != 0 || st.Tombstones != 0 || st.Capacity != capSlots || st.NumSprigs != 1 || st.MaxSprigCapacity != capSlots || st.MaxSprigUsed != 0 || st.MaxSprigFillRatio != 0 || st.EarlyTombEvictions != 0 {
+		t.Fatalf("initial Stats = %+v, unexpected", st)
+	}
+	if st.AllocatedBytes != estBytes || st.AllocatedBytes <= 0 {
+		t.Fatalf("AllocatedBytes = %d, want exact EstimateRunIndexBytes %d (> 0)", st.AllocatedBytes, estBytes)
+	}
+
+	rng := sim.NewRand(20261205)
+	insert := func(id ulid.ULID, nowSec uint32) error {
+		sp, bi, ok := idx.tryLockSprig(id)
+		if !ok {
+			return ErrIndexClosed
+		}
+		defer sp.mu.Unlock()
+		slot, err := sp.allocSlotLocked(nowSec, idx.tombstoneTTLSec)
+		if err != nil {
+			return err
+		}
+		sp.insertNewLocked(bi, slot, RunIndexEntry{
+			RunID:        id,
+			HotHandle:    1,
+			Generation:   1,
+			TierState:    TierHot,
+			LastTouchSec: nowSec,
+		})
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
+		return nil
+	}
+
+	ids := make([]ulid.ULID, capSlots)
+	for i := range ids {
+		ids[i] = rng.NewULID(uint64(1_700_000_000_000 + i*1000))
+		if err := insert(ids[i], 100); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	st = idx.Stats()
+	if st.LiveRuns != capSlots || st.Tombstones != 0 || st.MaxSprigUsed != capSlots || st.MaxSprigFillRatio != 1.0 {
+		t.Fatalf("full-live Stats = %+v", st)
+	}
+
+	// Delete 3 runs within TTL -> 5 live + 3 tombstones, still 100% sprig fill.
+	for i := 0; i < 3; i++ {
+		idx.Delete(ids[i], 110+uint32(i))
+	}
+	st = idx.Stats()
+	if st.LiveRuns != 5 || st.Tombstones != 3 || st.MaxSprigUsed != 8 || st.MaxSprigFillRatio != 1.0 || st.EarlyTombEvictions != 0 {
+		t.Fatalf("after 3 deletes Stats = %+v", st)
+	}
+
+	// Inserting a new run at t=120 (< TTL) must trigger early within-TTL
+	// tombstone eviction of all 3 reclaimable tombstones (maxTombForceEvict=8).
+	extraID := rng.NewULID(1_700_001_000_000)
+	if err := insert(extraID, 120); err != nil {
+		t.Fatalf("insert triggering early eviction: %v", err)
+	}
+	st = idx.Stats()
+	if st.LiveRuns != 6 || st.Tombstones != 0 || st.MaxSprigUsed != 6 || st.MaxSprigFillRatio != 0.75 || st.EarlyTombEvictions != 3 {
+		t.Fatalf("after early eviction Stats = %+v, want Live=6 Tomb=0 Used=6 Ratio=0.75 EarlyEvict=3", st)
+	}
+
+	// Closing must zero Stats() cleanly without racing.
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if closedStats := idx.Stats(); closedStats != (RunIndexStats{}) {
+		t.Fatalf("post-close Stats = %+v, want zero", closedStats)
+	}
+}
+
+func TestEngineIndexStatsAndMaintenanceReleaseIdleSlabs(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	rng := sim.NewRand(20261206)
+
+	// 8 slabs (32 MiB) so keepFree = max(8/4, 4) = 4, leaving 4 idle slabs eligible for release.
+	eng, err := New(
+		WithClock(clk),
+		WithArenaBytes(8*SlabSize),
+		WithMaxRuns(64),
+		WithNumSprigs(4),
+		WithKeyTTL(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	id1 := rng.NewULID(uint64(clk.NowMS()))
+	id2 := rng.NewULID(uint64(clk.NowMS()) + 1)
+	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id1, "k1")); err != nil {
+		t.Fatalf("CreateRecord id1: %v", err)
+	}
+	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id2, "k2")); err != nil {
+		t.Fatalf("CreateRecord id2: %v", err)
+	}
+	if err := engDelete(ctx, eng, id2); err != nil {
+		t.Fatalf("Delete id2: %v", err)
+	}
+
+	ist := eng.IndexStats()
+	if ist.LiveRuns != 1 || ist.Tombstones != 1 || ist.NumSprigs != 4 || ist.Capacity < 64 || ist.AllocatedBytes <= 0 {
+		t.Fatalf("Engine.IndexStats = %+v", ist)
+	}
+	if ist.MaxSprigFillRatio <= 0 || ist.MaxSprigFillRatio > 1 {
+		t.Fatalf("MaxSprigFillRatio = %v, want in (0, 1]", ist.MaxSprigFillRatio)
+	}
+
+	// Delete id1 so all slabs become free, then verify runMaintenanceOnce releases
+	// excess idle slabs both when unfenced and when fenced (follower mode).
+	if err := engDelete(ctx, eng, id1); err != nil {
+		t.Fatalf("Delete id1: %v", err)
+	}
+	if _, _, _, err := eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	eng.runMaintenanceOnce()
+	ss := eng.SlabStats()
+	if ss.ReleasedSlabs == 0 {
+		t.Fatalf("expected fenced runMaintenanceOnce to release excess idle slabs (TotalSlabs=%d FreeSlabs=%d ReleasedSlabs=%d)",
+			ss.TotalSlabs, ss.FreeSlabs, ss.ReleasedSlabs)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,7 +37,38 @@ const (
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
 	defaultTopKSampleRate        = 16
+
+	// DefaultRunMaintInterval is the default background maintenance cadence
+	// wired on disk-backed Run shards when NodeConfig.RunMaintInterval == 0.
+	DefaultRunMaintInterval = 5 * time.Second
 )
+
+// ValidateRunIndexBudget verifies that the combined off-heap RunIndex mmap
+// footprint for replicasPerNode mounted Run shards (configured with maxRuns
+// and numSprigs) fits within budgetBytes. A zero budgetBytes disables the
+// check.
+func ValidateRunIndexBudget(budgetBytes int64, maxRuns, numSprigs, replicasPerNode int) error {
+	if budgetBytes < 0 || maxRuns < 0 || numSprigs < 0 || replicasPerNode < 0 {
+		return fmt.Errorf("cluster: run index budget arguments must be non-negative: %w", statestore.ErrInvalidArg)
+	}
+	if budgetBytes == 0 || replicasPerNode == 0 {
+		return nil
+	}
+	perReplica, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs)
+	if err != nil {
+		return fmt.Errorf("cluster: estimate run index bytes: %v: %w", err, statestore.ErrInvalidArg)
+	}
+	if perReplica > 0 && int64(replicasPerNode) > math.MaxInt64/perReplica {
+		return fmt.Errorf("cluster: run index budget overflow for %d replicas * %d bytes: %w",
+			replicasPerNode, perReplica, statestore.ErrInvalidArg)
+	}
+	required := int64(replicasPerNode) * perReplica
+	if required > budgetBytes {
+		return fmt.Errorf("cluster: run index budget %d bytes < required %d bytes (%d replicas * %d bytes): %w",
+			budgetBytes, required, replicasPerNode, perReplica, statestore.ErrInvalidArg)
+	}
+	return nil
+}
 
 // ShardFSFactory constructs isolated FileStore instances for one shard mounted
 // on a Node. For ShardKindIdem shards, coldFS and auxFS may be nil.
@@ -80,6 +112,17 @@ type NodeConfig struct {
 	// removed from the Run engine.
 	ClaimTTL time.Duration
 
+	// Run engine sizing & maintenance configuration. Zero values use engine/node
+	// defaults; negative RunMaintInterval explicitly disables background
+	// maintenance on Run shards.
+	RunMaxRuns          int
+	RunIndexSprigs      int
+	RunArenaBytes       int
+	RunFlushAge         time.Duration
+	RunHighWaterMark    float64
+	RunMaintInterval    time.Duration
+	RunIndexBudgetBytes int64
+
 	EngineOpts []engine.Option
 
 	KVUseMemEngine             bool
@@ -109,6 +152,33 @@ type NodeConfig struct {
 }
 
 var bootIDSeq atomic.Uint64
+
+func (c NodeConfig) validateRunConfig() error {
+	if c.RunMaxRuns < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunMaxRuns must be >= 0 (got %d): %w", c.RunMaxRuns, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexSprigs < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunIndexSprigs must be >= 0 (got %d): %w", c.RunIndexSprigs, statestore.ErrInvalidArg)
+	}
+	if c.RunArenaBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunArenaBytes must be >= 0 (got %d): %w", c.RunArenaBytes, statestore.ErrInvalidArg)
+	}
+	if c.RunFlushAge < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunFlushAge must be >= 0 (got %v): %w", c.RunFlushAge, statestore.ErrInvalidArg)
+	}
+	if math.IsNaN(c.RunHighWaterMark) || c.RunHighWaterMark < 0 || c.RunHighWaterMark > 1 {
+		return fmt.Errorf("cluster: NodeConfig.RunHighWaterMark must be in [0, 1] (got %v): %w", c.RunHighWaterMark, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexBudgetBytes > 0 {
+		if err := ValidateRunIndexBudget(c.RunIndexBudgetBytes, c.RunMaxRuns, c.RunIndexSprigs, 1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (c NodeConfig) withDefaults() NodeConfig {
 	if c.Clock == nil {
@@ -274,6 +344,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.KeyTTL <= 0 || cfg.KeyTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.KeyTTL must be > 0 (got %v): %w", cfg.KeyTTL, statestore.ErrInvalidArg)
+	}
+	if err := cfg.validateRunConfig(); err != nil {
+		return nil, err
 	}
 	if err := cfg.validateKVConfig(); err != nil {
 		return nil, err
@@ -1264,6 +1337,18 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	return firstErr
 }
 
+func (n *Node) mountedRunCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	count := 0
+	for _, ms := range n.replicas {
+		if ms.kind == ShardKindRun && ms.eng != nil {
+			count++
+		}
+	}
+	return count
+}
+
 func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 	coldFS, _, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
 	if err != nil {
@@ -1316,8 +1401,50 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 
 	switch sr.Kind {
 	case ShardKindRun:
+		if n.cfg.RunIndexBudgetBytes > 0 {
+			if err := ValidateRunIndexBudget(
+				n.cfg.RunIndexBudgetBytes,
+				n.cfg.RunMaxRuns,
+				n.cfg.RunIndexSprigs,
+				n.mountedRunCount()+1,
+			); err != nil {
+				return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+			}
+		}
 		reclaimer := NewDeferredReclaimer()
-		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+12)
+		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+18)
+		if n.cfg.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(n.cfg.RunMaxRuns))
+		}
+		if n.cfg.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(n.cfg.RunIndexSprigs))
+		}
+		if n.cfg.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(n.cfg.RunArenaBytes))
+		}
+		if n.cfg.RunFlushAge > 0 {
+			opts = append(opts, engine.WithFlushAge(n.cfg.RunFlushAge))
+		}
+		if n.cfg.RunHighWaterMark > 0 {
+			opts = append(opts, engine.WithHighWaterMark(n.cfg.RunHighWaterMark))
+		}
+		if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval >= 0 {
+			maintInterval := n.cfg.RunMaintInterval
+			if maintInterval == 0 {
+				maintInterval = DefaultRunMaintInterval
+			}
+			nodeID := n.cfg.NodeID
+			shardID := sr.ShardID
+			opts = append(opts,
+				engine.WithBackgroundMaintenance(maintInterval),
+				engine.WithMaintenanceErrorHandler(func(err error) {
+					slog.Warn("cluster: run engine maintenance error",
+						"node_id", nodeID,
+						"shard_id", shardID,
+						"err", err)
+				}),
+			)
+		}
 		opts = append(opts, n.cfg.EngineOpts...)
 		opts = append(opts,
 			engine.WithClock(n.clock),

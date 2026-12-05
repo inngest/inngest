@@ -807,9 +807,20 @@ func (e *Engine) maintenanceLoop() {
 	}
 }
 
+func (e *Engine) releaseIdleSlabs() {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.alloc == nil {
+		return
+	}
+	st := e.alloc.Stats()
+	keepFree := max(st.TotalSlabs/4, 4)
+	e.alloc.ReleaseIdleSlabs(keepFree)
+}
+
 func (e *Engine) runMaintenanceOnce() {
-	stopped := func() bool {
-		if e.closed.Load() || e.persistencePaused() || e.fenced.Load() {
+	maintStopped := func() bool {
+		if e.closed.Load() || e.persistencePaused() {
 			return true
 		}
 		if e.maintStop == nil {
@@ -822,7 +833,17 @@ func (e *Engine) runMaintenanceOnce() {
 			return false
 		}
 	}
-	if stopped() {
+	stopped := func() bool {
+		return maintStopped() || e.fenced.Load()
+	}
+	if maintStopped() {
+		return
+	}
+	if e.fenced.Load() {
+		// Fenced followers skip all persistent cold/WAL maintenance, but still
+		// advise excess free hot slabs back to the OS so idle follower shards
+		// release unused RSS cleanly.
+		e.releaseIdleSlabs()
 		return
 	}
 	if e.cold != nil {
@@ -878,6 +899,9 @@ func (e *Engine) runMaintenanceOnce() {
 		}
 		_, err := e.DefragStep()
 		e.reportMaintErr(err)
+	}
+	if !maintStopped() {
+		e.releaseIdleSlabs()
 	}
 }
 
@@ -992,6 +1016,16 @@ func (e *Engine) SlabStats() SlabStats {
 		return SlabStats{}
 	}
 	return e.alloc.Stats()
+}
+
+// IndexStats returns a lock-free operational snapshot of the off-heap RunIndex.
+func (e *Engine) IndexStats() RunIndexStats {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.index == nil {
+		return RunIndexStats{}
+	}
+	return e.index.Stats()
 }
 
 // WALStats returns a point-in-time snapshot of WAL metrics (zero value if no

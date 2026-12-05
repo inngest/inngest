@@ -56,8 +56,8 @@ func TestStatestoreMetrics(t *testing.T) {
 		"cold_flush_bytes_total":           {fn: IncrStatestoreColdFlushBytesCounter, unit: "By"},
 		"cold_defrags_total":               {fn: IncrStatestoreColdDefragsCounter},
 		"wal_bytes_written_total":          {fn: IncrStatestoreWALBytesWrittenCounter, unit: "By"},
-		"wal_batches_total":                {fn: IncrStatestoreWALBatchesCounter},
-		"aux_spills_total":                 {fn: IncrStatestoreAuxSpillsCounter},
+		"wal_batches_total":                    {fn: IncrStatestoreWALBatchesCounter},
+		"run_index_early_tomb_evictions_total": {fn: IncrStatestoreRunIndexEarlyTombEvictionsCounter},
 		"kv_overlay_pressure_wakes_total":  {fn: IncrStatestoreKVOverlayPressureWakesCounter},
 		"kv_persist_errors_total":          {fn: IncrStatestoreKVPersistErrorsCounter},
 		"kv_sweep_runs_total":              {fn: IncrStatestoreKVSweepRunsCounter},
@@ -82,15 +82,17 @@ func TestStatestoreMetrics(t *testing.T) {
 		"rpc_connections":                {fn: GaugeStatestoreRPCConnections},
 		"transport_handler_slots_in_use": {fn: GaugeStatestoreTransportHandlerSlotsInUse},
 		"live_records":                   {fn: GaugeStatestoreLiveRecords},
-		"hot_slab_bytes":                 {fn: GaugeStatestoreHotSlabBytes, unit: "By"},
-		"hot_slab_free_slabs":            {fn: GaugeStatestoreHotSlabFreeSlabs},
-		"cold_disk_bytes":                {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
-		"cold_blocks":                    {fn: GaugeStatestoreColdBlocks},
-		"wal_bytes":                      {fn: GaugeStatestoreWALBytes, unit: "By"},
-		"wal_segments":                   {fn: GaugeStatestoreWALSegments},
-		"aux_spill_segments":             {fn: GaugeStatestoreAuxSpillSegments},
-		"aux_spill_entries":              {fn: GaugeStatestoreAuxSpillEntries},
-		"aux_spill_disk_bytes":           {fn: GaugeStatestoreAuxSpillDiskBytes, unit: "By"},
+		"hot_slab_bytes":                    {fn: GaugeStatestoreHotSlabBytes, unit: "By"},
+		"hot_slab_capacity_bytes":           {fn: GaugeStatestoreHotSlabCapacityBytes, unit: "By"},
+		"hot_slab_free_slabs":               {fn: GaugeStatestoreHotSlabFreeSlabs},
+		"run_index_entries":                 {fn: GaugeStatestoreRunIndexEntries},
+		"run_index_capacity":                {fn: GaugeStatestoreRunIndexCapacity},
+		"run_index_bytes":                   {fn: GaugeStatestoreRunIndexBytes, unit: "By"},
+		"run_index_max_sprig_fill_permille": {fn: GaugeStatestoreRunIndexMaxSprigFillPermille},
+		"cold_disk_bytes":                   {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
+		"cold_blocks":                       {fn: GaugeStatestoreColdBlocks},
+		"wal_bytes":                         {fn: GaugeStatestoreWALBytes, unit: "By"},
+		"wal_segments":                      {fn: GaugeStatestoreWALSegments},
 		"kv_overlay_bytes":               {fn: GaugeStatestoreKVOverlayBytes, unit: "By"},
 		"kv_overlay_budget_bytes":        {fn: GaugeStatestoreKVOverlayBudgetBytes, unit: "By"},
 		"kv_apply_lag_lsn":               {fn: GaugeStatestoreKVApplyLagLSN},
@@ -305,7 +307,13 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 
 	GaugeStatestoreLiveRecords(ctx, 10, gOpt)
 	GaugeStatestoreHotSlabBytes(ctx, 4096, gOpt)
+	GaugeStatestoreHotSlabCapacityBytes(ctx, 16384, gOpt)
 	GaugeStatestoreHotSlabFreeSlabs(ctx, 4, gOpt)
+	GaugeStatestoreRunIndexEntries(ctx, 10, gOpt)
+	GaugeStatestoreRunIndexCapacity(ctx, 1024, gOpt)
+	GaugeStatestoreRunIndexBytes(ctx, 65536, gOpt)
+	GaugeStatestoreRunIndexMaxSprigFillPermille(ctx, 250, gOpt)
+	IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx, 1, cOpt)
 	GaugeStatestoreColdDiskBytes(ctx, 8192, gOpt)
 	GaugeStatestoreColdBlocks(ctx, 2, gOpt)
 	IncrStatestoreColdReadsCounter(ctx, 1, cOpt)
@@ -320,10 +328,6 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreWALBytesWrittenCounter(ctx, 512, cOpt)
 	IncrStatestoreWALBatchesCounter(ctx, 1, cOpt)
 	HistogramStatestoreWALFsyncDuration(ctx, 200*time.Microsecond, hOpt)
-	GaugeStatestoreAuxSpillSegments(ctx, 1, gOpt)
-	GaugeStatestoreAuxSpillEntries(ctx, 50, gOpt)
-	GaugeStatestoreAuxSpillDiskBytes(ctx, 2048, gOpt)
-	IncrStatestoreAuxSpillsCounter(ctx, 1, cOpt)
 
 	GaugeStatestoreKVOverlayBytes(ctx, 4096, gOpt)
 	GaugeStatestoreKVOverlayBudgetBytes(ctx, 65536, gOpt)
@@ -364,12 +368,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (67 statestore metrics + target_info).
+	// Expect every metric family to gather cleanly (69 statestore metrics + target_info).
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
 	}
-	require.Equal(t, 67, statestoreCount)
+	require.Equal(t, 69, statestoreCount)
 }

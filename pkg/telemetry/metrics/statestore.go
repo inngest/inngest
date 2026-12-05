@@ -192,8 +192,32 @@ func GaugeStatestoreHotSlabBytes(ctx context.Context, val int64, opts GaugeOpt) 
 	statestoreGauge(ctx, val, "hot_slab_bytes", "Bytes currently allocated in the hot off-heap slab arena, tagged by shard_kind", "By", opts)
 }
 
+func GaugeStatestoreHotSlabCapacityBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "hot_slab_capacity_bytes", "Total capacity of the hot off-heap slab arena in bytes, tagged by shard_kind", "By", opts)
+}
+
 func GaugeStatestoreHotSlabFreeSlabs(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "hot_slab_free_slabs", "Free slabs available in the hot slab allocator pool", "", opts)
+}
+
+func GaugeStatestoreRunIndexEntries(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_entries", "Entries in the off-heap RunIndex, tagged by state", "", opts)
+}
+
+func GaugeStatestoreRunIndexCapacity(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_capacity", "Total entry slot capacity across mounted RunIndex tables", "", opts)
+}
+
+func GaugeStatestoreRunIndexBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_bytes", "Off-heap anonymous mmap bytes allocated for mounted RunIndex tables", "By", opts)
+}
+
+func GaugeStatestoreRunIndexMaxSprigFillPermille(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_max_sprig_fill_permille", "Maximum RunIndex sprig occupancy across mounted Run shards in permille (0..1000)", "", opts)
+}
+
+func IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_index_early_tomb_evictions_total", "Within-TTL RunIndex tombstones evicted early due to sprig pressure", "", opts)
 }
 
 func GaugeStatestoreColdDiskBytes(ctx context.Context, val int64, opts GaugeOpt) {
@@ -314,22 +338,6 @@ func HistogramStatestoreWALFsyncDuration(ctx context.Context, dur time.Duration,
 // (unit: microseconds) to opts.Tags once for hot-path recording.
 func PrepareStatestoreWALFsyncDuration(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
 	return PrepareHistogram(ctx, statestoreWALFsyncDurationOpt(opts))
-}
-
-func GaugeStatestoreAuxSpillSegments(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "aux_spill_segments", "Immutable auxiliary spill segments on disk, tagged by kind", "", opts)
-}
-
-func GaugeStatestoreAuxSpillEntries(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "aux_spill_entries", "Entries stored in auxiliary spill segments on disk, tagged by kind", "", opts)
-}
-
-func GaugeStatestoreAuxSpillDiskBytes(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "aux_spill_disk_bytes", "Disk bytes occupied by auxiliary spill segments", "By", opts)
-}
-
-func IncrStatestoreAuxSpillsCounter(ctx context.Context, n int64, opts CounterOpt) {
-	statestoreCounter(ctx, n, "aux_spills_total", "Auxiliary table spill flushes to disk, tagged by kind and result", "", opts)
 }
 
 // ========================

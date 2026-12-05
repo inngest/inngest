@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/topk"
@@ -558,5 +559,89 @@ func TestNodeRecordTopKOutcomeZeroAllocUnsampled(t *testing.T) {
 	runSnap := runTracker.Snapshot(clk.Now().Add(time.Second), topk.TopKOptions{TopN: 10})
 	if len(runSnap.TopHotKeys) != 1 || runSnap.TopHotKeys[0].Key != runID.String() {
 		t.Fatalf("expected Run ULID formatted on sampled event, got %+v", runSnap.TopHotKeys)
+	}
+}
+
+func TestShardDebugIncludesRunEngineStats(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	emb, err := NewEmbedded(ctx, EmbeddedConfig{
+		KeyTTL: time.Hour,
+		EngineOpts: []engine.Option{
+			engine.WithMaxRuns(64),
+			engine.WithNumSprigs(4),
+			engine.WithArenaBytes(2 * engine.SlabSize),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedded: %v", err)
+	}
+	defer func() { _ = emb.Close() }()
+
+	cli := emb.Client()
+	id1 := ulid.Make()
+	id2 := ulid.Make()
+	for _, id := range []ulid.ULID{id1, id2} {
+		req := statestore.CreateRecordReq{
+			ID: id,
+			Meta: statestore.RecordMeta{
+				ID:           id,
+				AuxVersion:   1,
+				StartedAtSet: true,
+				StartedAtMS:  time.Now().UnixMilli(),
+				Body:         []byte(`{"ok":true}`),
+			},
+			Events: [][]byte{[]byte(`{"name":"debug/test"}`)},
+		}
+		if _, err := cli.CreateRecord(ctx, req); err != nil {
+			t.Fatalf("CreateRecord(%s): %v", id, err)
+		}
+	}
+	if err := cli.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id2}); err != nil {
+		t.Fatalf("DeleteRecord(%s): %v", id2, err)
+	}
+
+	shards := emb.Node().AllShardsDebug()
+	var runSD *ShardDebug
+	for i := range shards {
+		if shards[i].Kind == ShardKindRun.String() {
+			runSD = &shards[i]
+			break
+		}
+	}
+	if runSD == nil {
+		t.Fatalf("expected Run shard in AllShardsDebug, got %+v", shards)
+	}
+	if runSD.RunIndexLive != 1 || runSD.RunIndexTombstones != 1 {
+		t.Fatalf("RunIndex live/tomb = %d/%d, want 1/1 (sd=%+v)", runSD.RunIndexLive, runSD.RunIndexTombstones, runSD)
+	}
+	if runSD.RunIndexCapacity < 64 || runSD.RunIndexBytes <= 0 || runSD.RunIndexMaxSprigFillRatio <= 0 {
+		t.Fatalf("unexpected RunIndex stats in ShardDebug: %+v", runSD)
+	}
+	if runSD.HotSlabBytes <= 0 || runSD.HotSlabCapacity != 2*engine.SlabSize {
+		t.Fatalf("HotSlab bytes/capacity = %d/%d, want >0 / %d", runSD.HotSlabBytes, runSD.HotSlabCapacity, 2*engine.SlabSize)
+	}
+
+	raw, err := json.Marshal(runSD)
+	if err != nil {
+		t.Fatalf("json.Marshal(ShardDebug): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	for _, key := range []string{
+		"run_index_live",
+		"run_index_tombstones",
+		"run_index_capacity",
+		"run_index_bytes",
+		"run_index_max_sprig_fill_ratio",
+		"hot_slab_bytes",
+		"hot_slab_capacity",
+	} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("expected JSON field %q in ShardDebug JSON: %s", key, string(raw))
+		}
 	}
 }

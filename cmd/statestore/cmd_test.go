@@ -90,6 +90,13 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--rf", "3",
 		"--key-ttl", "48h",
 		"--claim-ttl", "12h",
+		"--run-max-runs", "262144",
+		"--run-index-sprigs", "64",
+		"--run-arena-bytes", "33554432",
+		"--run-flush-age", "45s",
+		"--run-high-watermark", "0.75",
+		"--run-maint-interval", "2s",
+		"--run-index-budget-bytes", "4294967296",
 		"--report-interval", "250ms",
 		"--ack-timeout", "400ms",
 		"--drain-timeout", "15s",
@@ -125,6 +132,13 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, 3, cfg.ReplicationFactor)
 	require.Equal(t, 48*time.Hour, cfg.KeyTTL)
 	require.Equal(t, 12*time.Hour, cfg.ClaimTTL)
+	require.Equal(t, 262144, cfg.RunMaxRuns)
+	require.Equal(t, 64, cfg.RunIndexSprigs)
+	require.Equal(t, 33554432, cfg.RunArenaBytes)
+	require.Equal(t, 45*time.Second, cfg.RunFlushAge)
+	require.Equal(t, 0.75, cfg.RunHighWaterMark)
+	require.Equal(t, 2*time.Second, cfg.RunMaintInterval)
+	require.Equal(t, int64(4294967296), cfg.RunIndexBudgetBytes)
 	require.Equal(t, 250*time.Millisecond, cfg.ReportInterval)
 	require.Equal(t, 400*time.Millisecond, cfg.AckTimeout)
 	require.Equal(t, 15*time.Second, cfg.DrainTimeout)
@@ -330,8 +344,20 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 		require.Equal(t, 2, code)
 	})
 
-	t.Run("zero claim-ttl", func(t *testing.T) {
-		_, code, _ := parseNodeConfig(t, base("--claim-ttl", "0s")...)
+	t.Run("zero claim-ttl is accepted as deprecated no-op", func(t *testing.T) {
+		cfg, code, err := parseNodeConfig(t, base("--claim-ttl", "0s")...)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Zero(t, cfg.ClaimTTL)
+	})
+
+	t.Run("invalid run high-watermark", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--run-high-watermark", "1.5")...)
+		require.Equal(t, 2, code)
+	})
+
+	t.Run("run index budget too small", func(t *testing.T) {
+		_, code, _ := parseNodeConfig(t, base("--run-index-budget-bytes", "1024")...)
 		require.Equal(t, 2, code)
 	})
 
@@ -437,6 +463,13 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"DATA_DIR", dataDir)
 	t.Setenv(envPrefix+"KEY_TTL", "6h")
 	t.Setenv(envPrefix+"CLAIM_TTL", "3h")
+	t.Setenv(envPrefix+"RUN_MAX_RUNS", "4096")
+	t.Setenv(envPrefix+"RUN_INDEX_SPRIGS", "16")
+	t.Setenv(envPrefix+"RUN_ARENA_BYTES", "16777216")
+	t.Setenv(envPrefix+"RUN_FLUSH_AGE", "20s")
+	t.Setenv(envPrefix+"RUN_HIGH_WATERMARK", "0.8")
+	t.Setenv(envPrefix+"RUN_MAINT_INTERVAL", "-1s")
+	t.Setenv(envPrefix+"RUN_INDEX_BUDGET_BYTES", "536870912")
 
 	cfg, code, err := parseNodeConfig(t, "node")
 	require.NoError(t, err)
@@ -446,6 +479,13 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, "127.0.0.1:9102", cfg.RaftAddr)
 	require.Equal(t, 6*time.Hour, cfg.KeyTTL)
 	require.Equal(t, 3*time.Hour, cfg.ClaimTTL)
+	require.Equal(t, 4096, cfg.RunMaxRuns)
+	require.Equal(t, 16, cfg.RunIndexSprigs)
+	require.Equal(t, 16777216, cfg.RunArenaBytes)
+	require.Equal(t, 20*time.Second, cfg.RunFlushAge)
+	require.Equal(t, 0.8, cfg.RunHighWaterMark)
+	require.Equal(t, -time.Second, cfg.RunMaintInterval)
+	require.Equal(t, int64(536870912), cfg.RunIndexBudgetBytes)
 }
 
 func TestExitCode(t *testing.T) {

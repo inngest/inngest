@@ -530,8 +530,26 @@ func TestNodeMetricsRunIdemKVAndTransport(t *testing.T) {
 	if got, ok := clusterGaugeValue(t, "inngest_statestore_live_records", map[string]string{"tier": "all", "shard_kind": "run"}); !ok || got < 1 {
 		t.Fatalf("expected live_records >= 1, got %d (ok=%v)", got, ok)
 	}
+	if got, ok := clusterGaugeValue(t, "inngest_statestore_run_index_entries", map[string]string{"state": "live"}); !ok || got < 1 {
+		t.Fatalf("expected run_index_entries{state=live} >= 1, got %d (ok=%v)", got, ok)
+	}
+	if _, ok := clusterGaugeValue(t, "inngest_statestore_run_index_entries", map[string]string{"state": "tombstone"}); !ok {
+		t.Fatalf("expected run_index_entries{state=tombstone} gauge")
+	}
+	if got, ok := clusterGaugeValue(t, "inngest_statestore_run_index_capacity", nil); !ok || got <= 0 {
+		t.Fatalf("expected run_index_capacity > 0, got %d (ok=%v)", got, ok)
+	}
+	if got, ok := clusterGaugeValue(t, "inngest_statestore_run_index_bytes", nil); !ok || got <= 0 {
+		t.Fatalf("expected run_index_bytes > 0, got %d (ok=%v)", got, ok)
+	}
+	if got, ok := clusterGaugeValue(t, "inngest_statestore_run_index_max_sprig_fill_permille", nil); !ok || got < 0 || got > 1000 {
+		t.Fatalf("expected run_index_max_sprig_fill_permille in [0, 1000], got %d (ok=%v)", got, ok)
+	}
 	if got, ok := clusterGaugeValue(t, "inngest_statestore_hot_slab_bytes", map[string]string{"shard_kind": "run"}); !ok || got <= 0 {
 		t.Fatalf("expected hot_slab_bytes > 0, got %d (ok=%v)", got, ok)
+	}
+	if got, ok := clusterGaugeValue(t, "inngest_statestore_hot_slab_capacity_bytes", map[string]string{"shard_kind": "run"}); !ok || got < engine.SlabSize {
+		t.Fatalf("expected hot_slab_capacity_bytes >= %d, got %d (ok=%v)", engine.SlabSize, got, ok)
 	}
 	if got, ok := clusterGaugeValue(t, "inngest_statestore_kv_overlay_budget_bytes", nil); !ok || got <= 0 {
 		t.Fatalf("expected kv_overlay_budget_bytes > 0, got %d (ok=%v)", got, ok)
@@ -580,7 +598,13 @@ func TestNodeMetricsRunIdemKVAndTransport(t *testing.T) {
 		{"inngest_statestore_kv_apply_lag_lsn", nil},
 		{"inngest_statestore_kv_persist_latency_us", nil},
 		{"inngest_statestore_live_records", map[string]string{"tier": "all", "shard_kind": "run"}},
+		{"inngest_statestore_run_index_entries", map[string]string{"state": "live"}},
+		{"inngest_statestore_run_index_entries", map[string]string{"state": "tombstone"}},
+		{"inngest_statestore_run_index_capacity", nil},
+		{"inngest_statestore_run_index_bytes", nil},
+		{"inngest_statestore_run_index_max_sprig_fill_permille", nil},
 		{"inngest_statestore_hot_slab_bytes", map[string]string{"shard_kind": "run"}},
+		{"inngest_statestore_hot_slab_capacity_bytes", map[string]string{"shard_kind": "run"}},
 		{"inngest_statestore_table_version", nil},
 		{"inngest_statestore_node_degraded", nil},
 		{"inngest_statestore_shards_single_copy", map[string]string{"shard_kind": "kv"}},
@@ -1005,4 +1029,60 @@ func TestOverloadedRejectionMetric(t *testing.T) {
 		t.Fatalf("active blocker Call: %v", err)
 	}
 	burstWG.Wait()
+}
+
+func TestClassifyRPCErrorRunRejections(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus rpcStatus
+		wantRej    rejectionReason
+		wantName   string
+		wantIsRej  bool
+	}{
+		{
+			name:       "index_full",
+			err:        engine.ErrIndexFull,
+			wantStatus: statusLimitExceeded,
+			wantRej:    rejIndexFull,
+			wantName:   "index_full",
+			wantIsRej:  true,
+		},
+		{
+			name:       "slab_oom",
+			err:        engine.ErrOutOfMemory,
+			wantStatus: statusLimitExceeded,
+			wantRej:    rejSlabOOM,
+			wantName:   "slab_oom",
+			wantIsRej:  true,
+		},
+		{
+			name:       "limit_exceeded",
+			err:        statestore.ErrLimitExceeded,
+			wantStatus: statusLimitExceeded,
+			wantRej:    rejLimitExceeded,
+			wantName:   "limit_exceeded",
+			wantIsRej:  true,
+		},
+		{
+			name:       "kv_full",
+			err:        kvstore.ErrFull,
+			wantStatus: statusLimitExceeded,
+			wantRej:    rejLimitExceeded,
+			wantName:   "limit_exceeded",
+			wantIsRej:  true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, rej, isRej := classifyRPCError(tc.err)
+			if st != tc.wantStatus || rej != tc.wantRej || isRej != tc.wantIsRej {
+				t.Fatalf("classifyRPCError(%v) = (%v, %v, %v), want (%v, %v, %v)",
+					tc.err, st, rej, isRej, tc.wantStatus, tc.wantRej, tc.wantIsRej)
+			}
+			if got := rejectionReasonNames[rej]; got != tc.wantName {
+				t.Fatalf("rejectionReasonNames[%v] = %q, want %q", rej, got, tc.wantName)
+			}
+		})
+	}
 }

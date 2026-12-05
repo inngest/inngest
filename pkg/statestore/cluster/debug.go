@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -64,12 +65,21 @@ type ShardDebug struct {
 	ApplyLagLSN     uint64             `json:"apply_lag_lsn"`
 	NeedsCatchup    bool               `json:"needs_catchup,omitempty"`
 	UnhealthyErr    string             `json:"unhealthy_err,omitempty"`
-	TailBytes       int                `json:"tail_bytes,omitempty"`
-	TailRecords     int                `json:"tail_records,omitempty"`
-	KVOverlayBytes  int64              `json:"kv_overlay_bytes,omitempty"`
-	KVOverlayBudget int64              `json:"kv_overlay_budget,omitempty"`
-	Peers           []PeerReplDebug    `json:"peers,omitempty"`
-	TopKSummary     *topk.TopKSnapshot `json:"topk_summary,omitempty"`
+	TailBytes                  int                `json:"tail_bytes,omitempty"`
+	TailRecords                int                `json:"tail_records,omitempty"`
+	RunIndexLive               int64              `json:"run_index_live,omitempty"`
+	RunIndexTombstones         int64              `json:"run_index_tombstones,omitempty"`
+	RunIndexCapacity           int64              `json:"run_index_capacity,omitempty"`
+	RunIndexBytes              int64              `json:"run_index_bytes,omitempty"`
+	RunIndexMaxSprigFillRatio  float64            `json:"run_index_max_sprig_fill_ratio,omitempty"`
+	RunIndexEarlyTombEvictions uint64             `json:"run_index_early_tomb_evictions,omitempty"`
+	HotSlabBytes               int64              `json:"hot_slab_bytes,omitempty"`
+	HotSlabCapacity            int64              `json:"hot_slab_capacity,omitempty"`
+	ColdBlocks                 int64              `json:"cold_blocks,omitempty"`
+	KVOverlayBytes             int64              `json:"kv_overlay_bytes,omitempty"`
+	KVOverlayBudget            int64              `json:"kv_overlay_budget,omitempty"`
+	Peers                      []PeerReplDebug    `json:"peers,omitempty"`
+	TopKSummary                *topk.TopKSnapshot `json:"topk_summary,omitempty"`
 }
 
 // Status returns a read-only operational snapshot of this node.
@@ -247,6 +257,23 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 				sd.Epoch = sr.Epoch
 			}
 		}
+	}
+
+	if ms.eng != nil {
+		ist := ms.eng.IndexStats()
+		sd.RunIndexLive = ist.LiveRuns
+		sd.RunIndexTombstones = ist.Tombstones
+		sd.RunIndexCapacity = ist.Capacity
+		sd.RunIndexBytes = ist.AllocatedBytes
+		sd.RunIndexMaxSprigFillRatio = ist.MaxSprigFillRatio
+		sd.RunIndexEarlyTombEvictions = ist.EarlyTombEvictions
+
+		ss := ms.eng.SlabStats()
+		sd.HotSlabBytes = ss.AllocatedBytes
+		sd.HotSlabCapacity = int64(ss.TotalSlabs) * engine.SlabSize
+
+		cs := ms.eng.ColdStats()
+		sd.ColdBlocks = cs.AllocatedColdBlocks + cs.AllocatedJumboBlocks
 	}
 
 	if ms.kv != nil {

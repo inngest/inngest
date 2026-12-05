@@ -175,14 +175,47 @@ func TestConfigValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects zero or negative ClaimTTL", func(t *testing.T) {
+	t.Run("accepts zero or negative ClaimTTL as deprecated no-op", func(t *testing.T) {
 		for _, ttl := range []time.Duration{0, -time.Second, 500 * time.Microsecond} {
 			cfg := validBase()
 			cfg.ClaimTTL = ttl
-			err := cfg.Validate()
-			require.ErrorIs(t, err, statestore.ErrInvalidArg)
-			require.ErrorContains(t, err, "ClaimTTL")
+			require.NoError(t, cfg.Validate())
 		}
+	})
+
+	t.Run("validates Run engine sizing and budget fields", func(t *testing.T) {
+		cfg := validBase()
+		cfg.RunMaxRuns = -1
+		require.ErrorContains(t, cfg.Validate(), "RunMaxRuns")
+
+		cfg = validBase()
+		cfg.RunIndexSprigs = -1
+		require.ErrorContains(t, cfg.Validate(), "RunIndexSprigs")
+
+		cfg = validBase()
+		cfg.RunArenaBytes = -1
+		require.ErrorContains(t, cfg.Validate(), "RunArenaBytes")
+
+		cfg = validBase()
+		cfg.RunFlushAge = -time.Second
+		require.ErrorContains(t, cfg.Validate(), "RunFlushAge")
+
+		cfg = validBase()
+		cfg.RunHighWaterMark = 1.1
+		require.ErrorContains(t, cfg.Validate(), "RunHighWaterMark")
+
+		cfg = validBase()
+		cfg.RunMaintInterval = -time.Second // negative explicitly disables maintenance
+		require.NoError(t, cfg.Validate())
+
+		cfg = validBase()
+		cfg.ShardCount = 4
+		cfg.RunMaxRuns = 1024
+		cfg.RunIndexSprigs = 4
+		cfg.RunIndexBudgetBytes = 1024 // far too small for 4 run replicas
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "run index budget")
 	})
 
 	t.Run("rejects invalid replication factor", func(t *testing.T) {
