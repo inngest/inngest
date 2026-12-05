@@ -707,7 +707,7 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 		return batchHeader{}, fmt.Errorf("%w: unknown batch flags 0x%x", errUnsupportedBatchFormat, h.Flags)
 	}
 	if h.Reserved != 0 {
-		return batchHeader{}, errors.New("non-zero batch reserved bytes")
+		return batchHeader{}, fmt.Errorf("%w: non-zero batch reserved bytes", errUnsupportedBatchFormat)
 	}
 	if h.RecordCount == 0 || h.RawLen == 0 || h.CompressedLen == 0 {
 		return batchHeader{}, errors.New("empty batch dimensions")

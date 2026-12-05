@@ -1184,3 +1184,85 @@ func TestCheckpointAndCommitFlagCompatMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestReservedNonZeroFailsClosed(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(9301))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := Open(fs, WithClock(clk), WithLZ4(false))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for i := 1; i <= 2; i++ {
+		if _, err := w.Append(Record{
+			Type:    RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("valid"),
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+	st1, _ := w.ShardState(1)
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Build a valid 3rd batch frame with a non-zero Reserved field and a valid
+	// SegmentID-salted CRC32C, simulating a future format using Reserved bytes.
+	rec3 := Record{
+		Type:    RecSaveStep,
+		ShardID: 1,
+		Term:    1,
+		LSN:     3,
+		Payload: []byte("future-reserved"),
+	}
+	rec3.PrefixHash = NextPrefixHash(st1.PrefixHash, rec3.Term, rec3.LSN, rec3.Type, rec3.Payload)
+
+	var scratch batchEncoderScratch
+	frame, _, _, err := encodeBatchFrameFullWithScratch(1, []Record{rec3}, nil, false, false, &scratch)
+	if err != nil {
+		t.Fatalf("encodeBatchFrameFullWithScratch: %v", err)
+	}
+	futureFrame := append([]byte(nil), frame...)
+	binary.LittleEndian.PutUint16(futureFrame[6:8], 0x0001)
+	crc := computeBatchCRC32C(1, futureFrame[4:36], futureFrame[BatchHeaderSize:])
+	binary.LittleEndian.PutUint32(futureFrame[36:40], crc)
+
+	if _, err := decodeBatchHeader(futureFrame[:BatchHeaderSize]); !errors.Is(err, errUnsupportedBatchFormat) {
+		t.Fatalf("decodeBatchHeader(Reserved!=0) = %v, want errUnsupportedBatchFormat", err)
+	}
+
+	segName := segmentFilename(1)
+	origBytes := fs.DurableSnapshot()[segName]
+	withFuture := append(append([]byte(nil), origBytes...), futureFrame...)
+	writeRawSegment(t, fs, segName, withFuture)
+
+	// Open must fail closed with ErrCorruptBatch and must NOT truncate the segment.
+	if w2, err := Open(fs, WithClock(clk), WithLZ4(false)); !errors.Is(err, ErrCorruptBatch) {
+		if w2 != nil {
+			_ = w2.Close()
+		}
+		t.Fatalf("Open with CRC-valid Reserved!=0 batch = %v, want ErrCorruptBatch", err)
+	}
+	afterBytes := fs.DurableSnapshot()[segName]
+	if len(afterBytes) != len(withFuture) {
+		t.Fatalf("segment size changed from %d to %d (must fail closed without truncation)", len(withFuture), len(afterBytes))
+	}
+
+	// Contrast: a torn crash tail with non-zero Reserved and an invalid CRC32C
+	// is still safely truncated during recovery.
+	tornFrame := append([]byte(nil), futureFrame...)
+	tornFrame[36] ^= 0xFF
+	withTorn := append(append([]byte(nil), origBytes...), tornFrame...)
+	writeRawSegment(t, fs, segName, withTorn)
+
+	w3, err := Open(fs, WithClock(clk), WithLZ4(false))
+	if err != nil {
+		t.Fatalf("Open with CRC-invalid torn tail: %v", err)
+	}
+	defer func() { _ = w3.Close() }()
+	if got := w3.DurableLSN(); got != 2 {
+		t.Fatalf("recovered DurableLSN after torn tail = %d, want 2", got)
+	}
+}
