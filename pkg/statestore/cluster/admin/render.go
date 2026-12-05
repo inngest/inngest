@@ -562,7 +562,7 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 		}
 	}
 
-	if err := renderPayloadBins(w, s.PayloadBytesBins); err != nil {
+	if err := renderPayloadBins(w, "payload size histogram:", s.PayloadBytesBins); err != nil {
 		return err
 	}
 
@@ -627,7 +627,7 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 }
 
 // RenderTenant writes tenant-scoped rolling traffic totals, per-shard-kind
-// breakdown, payload histogram, and hot keys.
+// breakdown, shard-wide payload histogram, and hot keys.
 func RenderTenant(w io.Writer, res ClusterTenantResult, asJSON bool) error {
 	if asJSON {
 		return writeJSON(w, res)
@@ -668,13 +668,13 @@ func RenderTenant(w io.Writer, res ClusterTenantResult, asJSON bool) error {
 		}
 	}
 
-	if err := renderPayloadBins(w, s.PayloadBytesBins); err != nil {
+	if err := renderPayloadBins(w, "shard payload size histogram (all tenants):", s.PayloadBytesBins); err != nil {
 		return err
 	}
 	return renderHotKeys(w, s.TopHotKeys)
 }
 
-func renderPayloadBins(w io.Writer, bins [16]int64) error {
+func renderPayloadBins(w io.Writer, heading string, bins [16]int64) error {
 	hasBins := false
 	for _, n := range bins {
 		if n > 0 {
@@ -685,7 +685,7 @@ func renderPayloadBins(w io.Writer, bins [16]int64) error {
 	if !hasBins {
 		return nil
 	}
-	fmt.Fprintln(w, "\npayload size histogram:")
+	fmt.Fprintf(w, "\n%s\n", heading)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "BUCKET\tCOUNT")
 	for i, n := range bins {

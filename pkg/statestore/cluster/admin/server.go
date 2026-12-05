@@ -147,7 +147,9 @@ type TenantSummary struct {
 	EstErrorRPS         float64                   `json:"est_error_rps"`
 	LastErrReason       string                    `json:"last_err_reason,omitempty"`
 	ByKind              []topk.TenantTrafficEntry `json:"by_kind,omitempty"`
-	PayloadBytesBins    [16]int64                 `json:"payload_bytes_bins"`
+	// PayloadBytesBins holds the shard-wide payload size histogram across the
+	// scanned shards (all tenants), since payload bins are tracked per shard.
+	PayloadBytesBins [16]int64 `json:"payload_bytes_bins"`
 	TopHotKeys          []topk.HotKeyEntry        `json:"top_hot_keys,omitempty"`
 }
 

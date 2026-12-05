@@ -412,7 +412,7 @@ func TestRenderAllFunctionsTextAndJSON(t *testing.T) {
 			render: func(w *bytes.Buffer, asJSON bool) error { return admin.RenderTenant(w, tenantRes, asJSON) },
 			contains: []string{
 				"tenant:", "tenant-alpha", "100.00 MiB", "40.00 MiB",
-				"by shard kind:", "payload size histogram:", "top hot keys:", "user:42",
+				"by shard kind:", "shard payload size histogram (all tenants):", "top hot keys:", "user:42",
 			},
 		},
 	}
