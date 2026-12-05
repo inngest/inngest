@@ -303,6 +303,40 @@ func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, 
 	return readBlobChainLocked(alloc, head)
 }
 
+// readBlobChainView returns a zero-copy 3-index subslice into the mmap slab
+// when the blob fits in a single chunk, and falls back to readBlobChainLocked
+// for multi-chunk chains. Callers must keep the run's chunks pinned and
+// immutable (e.g. TierFlushing + Engine.lifecycleMu.RLock) for the lifetime of
+// the returned slice.
+func readBlobChainView(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, error) {
+	if head == InvalidHandle {
+		return nil, nil
+	}
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	first, err := alloc.sliceHintLocked(head)
+	if err != nil {
+		return nil, err
+	}
+	if len(first) < chunkHeaderSize {
+		return nil, ErrCorruptFrame
+	}
+	firstNext := SlabHandle(binary.LittleEndian.Uint64(first[0:8]))
+	if firstNext == InvalidHandle {
+		totalLen := uint64(binary.LittleEndian.Uint32(first[12:16]))
+		firstUsed := uint64(binary.LittleEndian.Uint32(first[8:12]))
+		if firstUsed > uint64(len(first)-chunkHeaderSize) || firstUsed != totalLen {
+			return nil, ErrCorruptFrame
+		}
+		if totalLen == 0 {
+			return nil, nil
+		}
+		end := chunkHeaderSize + int(firstUsed)
+		return first[chunkHeaderSize:end:end], nil
+	}
+	return readBlobChainLocked(alloc, head)
+}
+
 func readBlobChainLocked(alloc *SlabAllocator, head SlabHandle) ([]byte, error) {
 	if head == InvalidHandle {
 		return nil, nil

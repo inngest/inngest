@@ -200,7 +200,7 @@ func (s *Store) Wipe() error {
 
 	s.mu.Lock()
 	s.blocks = make(map[uint32]*blockSlot)
-	s.largeRuns = make(map[ColdLoc]*largeRunAccounting)
+	s.resetLargeRunsLocked()
 	s.freeBlocks = nil
 	s.recycledMaxEpoch = make(map[uint32]uint64)
 	s.runBlocks = make(map[ulid.ULID]runBlockSet)
@@ -309,13 +309,20 @@ func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 // rebuilding the block table, free list, and active block state, and returns
 // all live recovered runs sorted by RunID.
 func (s *Store) Reload() ([]RecoveredRun, error) {
-	rec, err := s.Recover()
+	var runs []RecoveredRun
+	_, _, _, err := s.recoverInternal(
+		false,
+		func(liveCount int) {
+			runs = make([]RecoveredRun, 0, liveCount)
+		},
+		func(rr RecoveredRun) error {
+			runs = append(runs, rr)
+			return nil
+		},
+		nil,
+	)
 	if err != nil {
 		return nil, err
-	}
-	runs := make([]RecoveredRun, 0, len(rec.LiveRuns))
-	for _, rr := range rec.LiveRuns {
-		runs = append(runs, rr)
 	}
 	sort.Slice(runs, func(i, j int) bool {
 		return runs[i].RunID.Compare(runs[j].RunID) < 0

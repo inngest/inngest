@@ -382,6 +382,29 @@ func appendRecordFrame(dst []byte, h RecordHeader, payload []byte) []byte {
 	return dst
 }
 
+// appendNormalRunRecordFrame encodes a Layout 1 RecNormalRun directly into the
+// page-aligned frame buffer dst without allocating an intermediate payload slice.
+func appendNormalRunRecordFrame(dst []byte, h RecordHeader, data *ColdRunData, payloadLen int) ([]byte, error) {
+	totalBytes := alignUpPage(RecordHeaderSize + payloadLen)
+	start := len(dst)
+	if cap(dst)-start < totalBytes {
+		grown := make([]byte, start+totalBytes)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+totalBytes]
+	}
+	frame := dst[start : start+totalBytes]
+	h.PageCount = uint16(totalBytes / PageSize)
+	h.PayloadLen = uint32(payloadLen)
+	if err := encodeNormalRunPayloadInto(frame[RecordHeaderSize:RecordHeaderSize+payloadLen], data); err != nil {
+		return dst[:start], err
+	}
+	clear(frame[RecordHeaderSize+payloadLen:])
+	stampRecordHeader(frame, h)
+	return dst, nil
+}
+
 // stampRecordHeader writes h into the first RecordHeaderSize bytes of buf and
 // sets RecordCRC32C over the header bytes after the CRC field, the header
 // bytes before it and the payload.
@@ -565,6 +588,10 @@ func decodeBlockTrailer(page1023 []byte) (BlockTrailer, error) {
 }
 
 func decodeFooterEntries(footerBuf []byte, bt BlockTrailer) ([]FooterEntry, error) {
+	return decodeFooterEntriesInto(nil, footerBuf, bt)
+}
+
+func decodeFooterEntriesInto(dst []FooterEntry, footerBuf []byte, bt BlockTrailer) ([]FooterEntry, error) {
 	if len(footerBuf) != int(bt.FooterPageCount)*PageSize {
 		return nil, ErrCorruptData
 	}
@@ -577,7 +604,13 @@ func decodeFooterEntries(footerBuf []byte, bt BlockTrailer) ([]FooterEntry, erro
 	if crc32c(footerBuf[entriesOff:trailerOff]) != bt.FooterCRC32C {
 		return nil, ErrCorruptData
 	}
-	entries := make([]FooterEntry, bt.EntryCount)
+	n := int(bt.EntryCount)
+	var entries []FooterEntry
+	if cap(dst) >= n {
+		entries = dst[:n]
+	} else {
+		entries = make([]FooterEntry, n)
+	}
 	for i := range entries {
 		entries[i] = decodeFooterEntry(footerBuf[entriesOff+i*FooterEntrySize:])
 	}

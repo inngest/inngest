@@ -156,6 +156,21 @@ type RecoveredState struct {
 	UnsealedBlocksScanned int
 }
 
+// RecoverStats summarizes recovery scan counts produced by Store.RecoverInto.
+type RecoverStats struct {
+	LiveRunsCount         int
+	TombstonesCount       int
+	OrphanJumboReclaimed  int
+	SealedBlocksScanned   int
+	UnsealedBlocksScanned int
+}
+
+type deltaRefKey struct {
+	blockID    uint32
+	blockEpoch uint64
+	pageOff    uint16
+}
+
 type cachedHandle struct {
 	blockID  uint32
 	file     sys.File
@@ -366,6 +381,8 @@ type Store struct {
 	closed            bool
 	blocks            map[uint32]*blockSlot
 	largeRuns         map[ColdLoc]*largeRunAccounting
+	jumboRefCount     map[BlockRef]int
+	deltaRefCount     map[deltaRefKey]int
 	freeBlocks        []uint32
 	recycledMaxEpoch  map[uint32]uint64
 	runBlocks         map[ulid.ULID]runBlockSet
@@ -442,6 +459,8 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		closingCh:            make(chan struct{}),
 		blocks:               make(map[uint32]*blockSlot),
 		largeRuns:            make(map[ColdLoc]*largeRunAccounting),
+		jumboRefCount:        make(map[BlockRef]int),
+		deltaRefCount:        make(map[deltaRefKey]int),
 		recycledMaxEpoch:     make(map[uint32]uint64),
 		runBlocks:            make(map[ulid.ULID]runBlockSet),
 		blockRuns:            make(map[uint32][]ulid.ULID),
@@ -1239,6 +1258,8 @@ type batchRecordSpec struct {
 	flags          uint8
 	summary        Summary
 	payload        []byte
+	normalData     *ColdRunData // when non-nil, encoded directly into batchWriteBuf
+	payloadLen     int          // exact encoded length of normalData
 	pageCnt        uint16
 	countLiveBytes bool
 }
@@ -1374,7 +1395,10 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 	startPage := s.activeCursor
 	s.mu.RUnlock()
 
-	reserved := packBatchReserved(startPage, uint16(len(specs)))
+	var reserved uint32
+	if len(specs) > 1 {
+		reserved = packBatchReserved(startPage, uint16(len(specs)))
+	}
 	batchBuf := s.batchWriteBuf[:0]
 	results := make([]batchRecordResult, len(specs))
 	writeSeqs := make([]uint64, len(specs))
@@ -1383,7 +1407,7 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 		s.nextWriteSeq++
 		ws := s.nextWriteSeq
 		writeSeqs[i] = ws
-		batchBuf = appendRecordFrame(batchBuf, RecordHeader{
+		hdr := RecordHeader{
 			BlockEpoch: blockEpoch,
 			RecordType: sp.recType,
 			Flags:      sp.flags,
@@ -1392,7 +1416,16 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 			Reserved:   reserved,
 			WriteSeq:   ws,
 			Summary:    sp.summary,
-		}, sp.payload)
+		}
+		if sp.normalData != nil {
+			var encErr error
+			batchBuf, encErr = appendNormalRunRecordFrame(batchBuf, hdr, sp.normalData, sp.payloadLen)
+			if encErr != nil {
+				return nil, encErr
+			}
+		} else {
+			batchBuf = appendRecordFrame(batchBuf, hdr, sp.payload)
+		}
 		results[i] = batchRecordResult{
 			blockID:    blockID,
 			blockEpoch: blockEpoch,
@@ -1799,62 +1832,121 @@ func (s *Store) lookupLargeRunByDeltaLocked(runID ulid.ULID, blockID uint32, blo
 	return bestLoc, bestGen, found
 }
 
-func (s *Store) isJumboReferencedElsewhereLocked(ref BlockRef, excludeLoc ColdLoc) bool {
-	var peer ColdLoc
-	if acct, ok := s.largeRuns[excludeLoc]; ok {
-		peer = acct.relocPeer
+func (s *Store) resetLargeRunsLocked() {
+	s.largeRuns = make(map[ColdLoc]*largeRunAccounting)
+	s.jumboRefCount = make(map[BlockRef]int)
+	s.deltaRefCount = make(map[deltaRefKey]int)
+}
+
+func (s *Store) incLargeRunRefsLocked(acct *largeRunAccounting) {
+	if acct == nil {
+		return
 	}
-	for loc, acct := range s.largeRuns {
-		if loc == excludeLoc || (peer != 0 && loc == peer) {
-			continue
+	for _, jb := range acct.JumboBlocks {
+		s.jumboRefCount[jb]++
+	}
+	for _, dr := range acct.DeltaRefs {
+		k := deltaRefKey{blockID: dr.BlockID, blockEpoch: dr.BlockEpoch, pageOff: dr.PageOff}
+		s.deltaRefCount[k]++
+	}
+}
+
+func (s *Store) decLargeRunRefsLocked(acct *largeRunAccounting) {
+	if acct == nil {
+		return
+	}
+	for _, jb := range acct.JumboBlocks {
+		if n := s.jumboRefCount[jb] - 1; n <= 0 {
+			delete(s.jumboRefCount, jb)
+		} else {
+			s.jumboRefCount[jb] = n
 		}
+	}
+	for _, dr := range acct.DeltaRefs {
+		k := deltaRefKey{blockID: dr.BlockID, blockEpoch: dr.BlockEpoch, pageOff: dr.PageOff}
+		if n := s.deltaRefCount[k] - 1; n <= 0 {
+			delete(s.deltaRefCount, k)
+		} else {
+			s.deltaRefCount[k] = n
+		}
+	}
+}
+
+func (s *Store) putLargeRunLocked(loc ColdLoc, acct *largeRunAccounting) {
+	if prev, ok := s.largeRuns[loc]; ok {
+		s.decLargeRunRefsLocked(prev)
+	}
+	s.largeRuns[loc] = acct
+	s.incLargeRunRefsLocked(acct)
+}
+
+func (s *Store) deleteLargeRunLocked(loc ColdLoc) (*largeRunAccounting, bool) {
+	acct, ok := s.largeRuns[loc]
+	if !ok {
+		return nil, false
+	}
+	delete(s.largeRuns, loc)
+	s.decLargeRunRefsLocked(acct)
+	return acct, true
+}
+
+func (s *Store) isJumboReferencedElsewhereLocked(ref BlockRef, excludeLoc ColdLoc) bool {
+	total := s.jumboRefCount[ref]
+	if total == 0 {
+		return false
+	}
+	selfRefs := 0
+	if acct, ok := s.largeRuns[excludeLoc]; ok {
 		for _, jb := range acct.JumboBlocks {
 			if jb == ref {
-				return true
+				selfRefs++
+			}
+		}
+		if peer := acct.relocPeer; peer != 0 && peer != excludeLoc {
+			if peerAcct, pok := s.largeRuns[peer]; pok {
+				for _, jb := range peerAcct.JumboBlocks {
+					if jb == ref {
+						selfRefs++
+					}
+				}
 			}
 		}
 	}
-	return false
+	return total > selfRefs
 }
 
 func (s *Store) isJumboReferencedAnyLocked(ref BlockRef) bool {
-	for _, acct := range s.largeRuns {
-		for _, jb := range acct.JumboBlocks {
-			if jb == ref {
-				return true
-			}
-		}
-	}
-	return false
+	return s.jumboRefCount[ref] > 0
 }
 
 func (s *Store) isDeltaReferencedAnyLocked(dr deltaBlockRef) bool {
-	for _, acct := range s.largeRuns {
-		for _, other := range acct.DeltaRefs {
-			if other.BlockID == dr.BlockID && other.BlockEpoch == dr.BlockEpoch && other.PageOff == dr.PageOff {
-				return true
-			}
-		}
-	}
-	return false
+	return s.deltaRefCount[deltaRefKey{blockID: dr.BlockID, blockEpoch: dr.BlockEpoch, pageOff: dr.PageOff}] > 0
 }
 
 func (s *Store) isDeltaReferencedElsewhereLocked(dr deltaBlockRef, excludeLoc ColdLoc) bool {
-	var peer ColdLoc
-	if acct, ok := s.largeRuns[excludeLoc]; ok {
-		peer = acct.relocPeer
+	k := deltaRefKey{blockID: dr.BlockID, blockEpoch: dr.BlockEpoch, pageOff: dr.PageOff}
+	total := s.deltaRefCount[k]
+	if total == 0 {
+		return false
 	}
-	for loc, acct := range s.largeRuns {
-		if loc == excludeLoc || (peer != 0 && loc == peer) {
-			continue
-		}
+	selfRefs := 0
+	if acct, ok := s.largeRuns[excludeLoc]; ok {
 		for _, other := range acct.DeltaRefs {
 			if other.BlockID == dr.BlockID && other.BlockEpoch == dr.BlockEpoch && other.PageOff == dr.PageOff {
-				return true
+				selfRefs++
+			}
+		}
+		if peer := acct.relocPeer; peer != 0 && peer != excludeLoc {
+			if peerAcct, pok := s.largeRuns[peer]; pok {
+				for _, other := range peerAcct.DeltaRefs {
+					if other.BlockID == dr.BlockID && other.BlockEpoch == dr.BlockEpoch && other.PageOff == dr.PageOff {
+						selfRefs++
+					}
+				}
 			}
 		}
 	}
-	return false
+	return total > selfRefs
 }
 
 func (s *Store) decLiveBytesLocked(blockID uint32, blockGen uint32, pageCnt uint16) {
@@ -1901,9 +1993,9 @@ func (s *Store) WriteRun(data *ColdRunData) (ColdLoc, error) {
 		return 0, err
 	}
 
-	var payload []byte
+	var payloadLen int
 	if useNormal {
-		payload, err = encodeNormalRunPayload(data)
+		payloadLen, err = normalRunPayloadSize(data)
 		if err != nil {
 			return 0, err
 		}
@@ -1916,13 +2008,49 @@ func (s *Store) WriteRun(data *ColdRunData) (ColdLoc, error) {
 	}
 
 	if useNormal {
-		blockID, blockEpoch, pageOff, pageCnt, err := s.appendStandardRecordWriteLocked(
-			RecNormalRun, data.RunID, data.Generation, 0, &data.Summary, payload, true,
-		)
+		pageCnt := pagesForBytes(RecordHeaderSize + payloadLen)
+		if int(pageCnt) > BlockPages-2 {
+			return 0, ErrRunTooLarge
+		}
+		s.mu.RLock()
+		needSeal := false
+		if s.activeBlockID != 0 {
+			neededFooterPages := footerPagesForEntries(len(s.activeEntries) + 1)
+			footerCursor := BlockPages - int(neededFooterPages)
+			if int(s.activeCursor)+int(pageCnt) > footerCursor {
+				needSeal = true
+			}
+		}
+		hasActive := s.activeBlockID != 0
+		s.mu.RUnlock()
+		if needSeal {
+			if err := s.sealActiveBlockWriteLocked(); err != nil {
+				return 0, err
+			}
+			hasActive = false
+		}
+		if !hasActive {
+			if err := s.initStandardBlockWriteLocked(); err != nil {
+				return 0, err
+			}
+		}
+		var spec [1]batchRecordSpec
+		spec[0] = batchRecordSpec{
+			recType:        RecNormalRun,
+			runID:          data.RunID,
+			gen:            data.Generation,
+			summary:        data.Summary,
+			normalData:     data,
+			payloadLen:     payloadLen,
+			pageCnt:        pageCnt,
+			countLiveBytes: true,
+		}
+		results, err := s.flushStandardBatchChunkWriteLocked(spec[:], nil)
 		if err != nil {
 			return 0, err
 		}
-		return EncodeColdLoc(blockID, pageOff, pageCnt, false, epochToBlockGen(blockEpoch)), nil
+		res := results[0]
+		return EncodeColdLoc(res.blockID, res.pageOff, res.pageCnt, false, epochToBlockGen(res.blockEpoch)), nil
 	}
 
 	return s.writeManifestRunWriteLocked(data)
@@ -2002,12 +2130,12 @@ func (s *Store) WriteRunsBatch(runs []*ColdRunData) ([]ColdLoc, error) {
 			continue
 		}
 
-		payload, err := encodeNormalRunPayload(data)
+		payloadLen, err := normalRunPayloadSize(data)
 		if err != nil {
 			_ = flushStaged()
 			return locs, err
 		}
-		pageCnt := pagesForBytes(RecordHeaderSize + len(payload))
+		pageCnt := pagesForBytes(RecordHeaderSize + payloadLen)
 		if int(pageCnt) > BlockPages-2 {
 			_ = flushStaged()
 			return locs, ErrRunTooLarge
@@ -2053,7 +2181,8 @@ func (s *Store) WriteRunsBatch(runs []*ColdRunData) ([]ColdLoc, error) {
 			runID:          data.RunID,
 			gen:            data.Generation,
 			summary:        data.Summary,
-			payload:        payload,
+			normalData:     data,
+			payloadLen:     payloadLen,
 			pageCnt:        pageCnt,
 			countLiveBytes: true,
 		})
@@ -2239,12 +2368,12 @@ func (s *Store) writeManifestRunWriteLocked(data *ColdRunData) (ColdLoc, error) 
 	}
 	loc := EncodeColdLoc(blockID, pageOff, pageCnt, true, epochToBlockGen(blockEpoch))
 	s.mu.Lock()
-	s.largeRuns[loc] = &largeRunAccounting{
+	s.putLargeRunLocked(loc, &largeRunAccounting{
 		RunID:       data.RunID,
 		ManifestLoc: loc,
 		Generation:  data.Generation,
 		JumboBlocks: jumboRefs,
-	}
+	})
 	s.mu.Unlock()
 	return loc, nil
 }
@@ -2425,14 +2554,13 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		// Manifest/DeltaSegment LiveBytes and collect old unreferenced Jumbos.
 		s.mu.Lock()
 		s.decLiveBytesLocked(oldBlockID, oldBlockGen, oldPageCnt)
-		oldAcct, hasOldAcct := s.largeRuns[oldLoc]
+		oldAcct, hasOldAcct := s.deleteLargeRunLocked(oldLoc)
 		if hasOldAcct {
 			peer := oldAcct.relocPeer
-			delete(s.largeRuns, oldLoc)
 			if peer != 0 {
 				if peerAcct, pok := s.largeRuns[peer]; pok && peerAcct.relocPeer == oldLoc {
 					peerAcct.relocPeer = 0
-					delete(s.largeRuns, peer)
+					s.deleteLargeRunLocked(peer)
 				}
 			}
 		} else {
@@ -2640,26 +2768,25 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	s.mu.Lock()
 	s.decLiveBytesLocked(oldBlockID, oldBlockGen, oldPageCnt)
 
-	if oldAcct, ok := s.largeRuns[oldLoc]; ok {
+	if oldAcct, ok := s.deleteLargeRunLocked(oldLoc); ok {
 		peer := oldAcct.relocPeer
-		delete(s.largeRuns, oldLoc)
 		if peer != 0 {
 			if peerAcct, pok := s.largeRuns[peer]; pok && peerAcct.relocPeer == oldLoc {
 				peerAcct.relocPeer = 0
-				delete(s.largeRuns, peer)
+				s.deleteLargeRunLocked(peer)
 			}
 		}
 		jumbos := append(append([]BlockRef(nil), oldAcct.JumboBlocks...), newJumboRefs...)
 		deltas := append(append([]deltaBlockRef(nil), oldAcct.DeltaRefs...), newDeltaRefs...)
-		s.largeRuns[newLoc] = &largeRunAccounting{
+		s.putLargeRunLocked(newLoc, &largeRunAccounting{
 			RunID:       oldMan.RunID,
 			ManifestLoc: newLoc,
 			Generation:  newGen,
 			JumboBlocks: jumbos,
 			DeltaRefs:   deltas,
-		}
+		})
 	} else {
-		s.largeRuns[newLoc] = buildLargeRunAccounting(oldMan.RunID, newLoc, newGen, segments)
+		s.putLargeRunLocked(newLoc, buildLargeRunAccounting(oldMan.RunID, newLoc, newGen, segments))
 	}
 	s.mu.Unlock()
 	return newLoc, nil
@@ -3787,14 +3914,14 @@ func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLS
 
 		// Step 1: Defer Jumbo freeing until FlushTombstones persists the
 		// tombstone with Fdatasync so crashing before FlushTombstones leaves
-		// the live Manifest + Jumbo run 100% recoverable.
+		// the live Manifest + Jumbo run 100% recoverable. Keep acct.JumboBlocks
+		// intact until deleteLargeRunLocked decrements jumboRefCount below.
 		if acct != nil {
 			for _, jb := range acct.JumboBlocks {
 				if !s.isJumboReferencedElsewhereLocked(jb, loc) {
 					s.pendingFreeJumbos = append(s.pendingFreeJumbos, pendingFreeJumbo{ref: jb, walLSN: walLSN})
 				}
 			}
-			acct.JumboBlocks = nil
 		}
 
 		// Step 2: Atomically decrement LiveBytes and collect target blocks.
@@ -3816,7 +3943,7 @@ func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLS
 			}
 			if inMap {
 				peer := acct.relocPeer
-				delete(s.largeRuns, loc)
+				s.deleteLargeRunLocked(loc)
 				if peer != 0 {
 					if peerAcct, pok := s.largeRuns[peer]; pok && peerAcct.relocPeer == loc {
 						if acct.isRelocTarget {
@@ -3831,10 +3958,11 @@ func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLS
 							}
 						}
 						peerAcct.relocPeer = 0
-						delete(s.largeRuns, peer)
+						s.deleteLargeRunLocked(peer)
 					}
 				}
 			}
+			acct.JumboBlocks = nil
 		}
 	}
 
@@ -4340,59 +4468,70 @@ func (s *Store) hasValidRecordAfterLocked(f sys.File, size int64, blockEpoch uin
 // per-run block ownership (runBlocks) and TombstoneTargets, and reclaims any
 // orphan Jumbo blocks whose Manifest never committed before a crash.
 func (s *Store) Recover() (*RecoveredState, error) {
-	if err := s.beginOp(); err != nil {
-		return nil, err
-	}
-	defer s.endOp()
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrStoreClosed
-	}
-	if s.halted.Load() {
-		return nil, ErrColdHalted
-	}
-
-	// Close any stale open handles from before recovery.
-	s.handleMu.Lock()
-	for id, h := range s.handles {
-		_ = h.file.Close()
-		delete(s.handles, id)
-	}
-	s.handleMu.Unlock()
-
-	names, err := s.fs.List()
+	var liveRuns map[ulid.ULID]RecoveredRun
+	stats, tombTargets, allTombs, err := s.recoverInternal(
+		true,
+		func(liveCount int) {
+			liveRuns = make(map[ulid.ULID]RecoveredRun, liveCount)
+		},
+		func(rr RecoveredRun) error {
+			liveRuns[rr.RunID] = rr
+			return nil
+		},
+		nil,
+	)
 	if err != nil {
 		return nil, err
 	}
+	if liveRuns == nil {
+		liveRuns = make(map[ulid.ULID]RecoveredRun)
+	}
+	return &RecoveredState{
+		LiveRuns:              liveRuns,
+		Tombstones:            allTombs,
+		TombstoneTargets:      tombTargets,
+		OrphanJumboReclaimed:  stats.OrphanJumboReclaimed,
+		SealedBlocksScanned:   stats.SealedBlocksScanned,
+		UnsealedBlocksScanned: stats.UnsealedBlocksScanned,
+	}, nil
+}
 
-	s.blocks = make(map[uint32]*blockSlot)
-	s.largeRuns = make(map[ColdLoc]*largeRunAccounting)
-	s.freeBlocks = nil
-	s.recycledMaxEpoch = make(map[uint32]uint64)
-	s.runBlocks = make(map[ulid.ULID]runBlockSet)
-	s.blockRuns = make(map[uint32][]ulid.ULID)
-	s.runTombBlocks = make(map[ulid.ULID]runTombSet)
-	s.blockTombRuns = make(map[uint32][]ulid.ULID)
-	s.nextBlockID = 1
-	s.activeBlockID = 0
-	s.activeCursor = 0
-	s.activeEntries = nil
-	s.activeMaxWriteSeq = 0
-	s.pendingTombstones = nil
-	s.pendingFreeJumbos = nil
-	s.tombInFlight = 0
-	s.recycleQueue = nil
+// RecoverInto scans all blk-*.dat files in FileStore, rebuilds Store metadata,
+// and streams each winning live run to onLive and each non-live tombstoned run
+// to onTomb without allocating an intermediate map[ulid.ULID]RecoveredRun.
+//
+// Callbacks are invoked AFTER s.mu and s.writeMu are released so callers may
+// safely acquire engine sprig locks or call ReadMetadataBatch without lock
+// ordering inversions.
+func (s *Store) RecoverInto(
+	onLive func(RecoveredRun) error,
+	onTomb func(ulid.ULID, uint32) error,
+) (RecoverStats, error) {
+	stats, _, _, err := s.recoverInternal(false, nil, onLive, onTomb)
+	return stats, err
+}
+
+func (s *Store) recoverInternal(
+	collectTombTargets bool,
+	onLiveCount func(int),
+	onLive func(RecoveredRun) error,
+	onDeadTomb func(ulid.ULID, uint32) error,
+) (RecoverStats, map[ulid.ULID][]BlockRef, map[ulid.ULID]uint32, error) {
+	if err := s.beginOp(); err != nil {
+		return RecoverStats{}, nil, nil, err
+	}
+	defer s.endOp()
 
 	type recCand struct {
 		blockID    uint32
 		blockEpoch uint64
-		entry      FooterEntry
-		writeSeq   uint64
+		pageOff    uint16
+		pageCnt    uint16
+		recordType RecordType
 		hasSeq     bool
+		generation uint32
+		writeSeq   uint64
+		summary    Summary
 	}
 	type unsealedCand struct {
 		blockID     uint32
@@ -4403,661 +4542,694 @@ func (s *Store) Recover() (*RecoveredState, error) {
 	type corruptJumboInfo struct {
 		epoch uint64
 	}
-
-	var (
-		jumboBlocks       []BlockHeader
-		jumboHeaders      = make(map[uint32]BlockHeader)
-		jumboSizeOK       = make(map[uint32]bool)
-		corruptJumbos     = make(map[uint32]corruptJumboInfo)
-		uncommittedOrFree = make(map[uint32]struct{})
-		allRecords        []recCand
-		tombstones        = make(map[ulid.ULID]uint32)
-		unsealed          []unsealedCand
-		maxWriteSeq       uint64
-		res               = &RecoveredState{
-			LiveRuns:         make(map[ulid.ULID]RecoveredRun),
-			Tombstones:       tombstones,
-			TombstoneTargets: make(map[ulid.ULID][]BlockRef),
-		}
-	)
-
-	applyTombstones := func(blockID uint32, blockEpoch uint64, entries []TombstoneEntry) {
-		s.recordTombstoneBatchLocked(blockID, blockEpoch, entries)
-		for _, te := range entries {
-			if prev, ok := tombstones[te.RunID]; !ok || te.Generation > prev {
-				tombstones[te.RunID] = te.Generation
-			}
-		}
+	type blockFile struct {
+		id   uint32
+		name string
 	}
 
-	// Phase 1: Scan all block files, deferring torn/corrupt Jumbo candidates
-	// and <PageSize uncommitted files to Phase 2 so we only fail closed if a
-	// committed RecManifest actually references them.
-	for _, name := range names {
-		blockID, ok := parseBlockFileName(name)
-		if !ok {
-			continue
+	var (
+		stats       RecoverStats
+		bestByRun   map[ulid.ULID]recCand
+		tombstones  map[ulid.ULID]uint32
+		tombTargets map[ulid.ULID][]BlockRef
+	)
+
+	err := func() error {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return ErrStoreClosed
 		}
-		if blockID >= s.nextBlockID {
-			s.nextBlockID = blockID + 1
+		if s.halted.Load() {
+			return ErrColdHalted
 		}
 
-		h, err := s.acquireHandle(blockID)
-		if err != nil {
-			return nil, err
+		// Close any stale open handles from before recovery.
+		s.handleMu.Lock()
+		for id, h := range s.handles {
+			_ = h.file.Close()
+			delete(s.handles, id)
 		}
-		size, err := h.file.Size()
+		s.handleMu.Unlock()
+
+		names, err := s.fs.List()
 		if err != nil {
-			s.releaseHandle(h)
-			return nil, err
-		}
-		if size < PageSize {
-			// Uncommitted brand-new block file (0-byte or partial header before
-			// Page 0 was durable); reset cleanly in Phase 2 unless referenced.
-			s.releaseHandle(h)
-			uncommittedOrFree[blockID] = struct{}{}
-			continue
+			return err
 		}
 
-		page0 := make([]byte, PageSize)
-		n, err := s.io.Pread(h.file, page0, 0)
-		if err != nil && !errors.Is(err, io.EOF) {
-			s.releaseHandle(h)
-			return nil, err
-		}
-		var hdr BlockHeader
-		headerOK := n == PageSize
-		if headerOK {
-			hdr, err = decodeBlockHeader(page0)
-			if err != nil || hdr.BlockID != blockID || hdr.BlockEpoch == 0 {
-				headerOK = false
+		blockFiles := make([]blockFile, 0, len(names))
+		for _, name := range names {
+			if bid, ok := parseBlockFileName(name); ok {
+				blockFiles = append(blockFiles, blockFile{id: bid, name: name})
 			}
 		}
-		if !headerOK {
-			if size < 2*PageSize {
-				// Uncommitted brand-new or recycling block whose Page 0 tore
-				// before Page 1 was written.
+		sort.Slice(blockFiles, func(i, j int) bool { return blockFiles[i].id < blockFiles[j].id })
+
+		s.blocks = make(map[uint32]*blockSlot, len(blockFiles))
+		s.resetLargeRunsLocked()
+		s.freeBlocks = nil
+		s.recycledMaxEpoch = make(map[uint32]uint64)
+		s.runBlocks = make(map[ulid.ULID]runBlockSet)
+		s.blockRuns = make(map[uint32][]ulid.ULID, len(blockFiles))
+		s.runTombBlocks = make(map[ulid.ULID]runTombSet)
+		s.blockTombRuns = make(map[uint32][]ulid.ULID)
+		s.nextBlockID = 1
+		s.activeBlockID = 0
+		s.activeCursor = 0
+		s.activeEntries = nil
+		s.activeMaxWriteSeq = 0
+		s.pendingTombstones = nil
+		s.pendingFreeJumbos = nil
+		s.tombInFlight = 0
+		s.recycleQueue = nil
+
+		var (
+			jumboBlocks       []BlockHeader
+			jumboHeaders      = make(map[uint32]BlockHeader)
+			jumboSizeOK       = make(map[uint32]bool)
+			corruptJumbos     = make(map[uint32]corruptJumboInfo)
+			uncommittedOrFree = make(map[uint32]struct{})
+			tieByRun          map[ulid.ULID][]recCand
+			unsealed          []unsealedCand
+			maxWriteSeq       uint64
+			mapsPresized      bool
+			page0             = make([]byte, PageSize)
+			page1023          = make([]byte, PageSize)
+			footerScratch     []FooterEntry
+		)
+		tombstones = make(map[ulid.ULID]uint32)
+		bestByRun = make(map[ulid.ULID]recCand)
+
+		applyTombstones := func(blockID uint32, blockEpoch uint64, entries []TombstoneEntry) {
+			s.recordTombstoneBatchLocked(blockID, blockEpoch, entries)
+			for _, te := range entries {
+				if prev, ok := tombstones[te.RunID]; !ok || te.Generation > prev {
+					tombstones[te.RunID] = te.Generation
+				}
+			}
+		}
+
+		presizeRunMaps := func(entryHint, remainingBlocks int) {
+			if mapsPresized || entryHint <= 0 {
+				return
+			}
+			mapsPresized = true
+			if len(s.runBlocks) > 0 || len(bestByRun) > 0 {
+				return
+			}
+			est := entryHint * max(remainingBlocks, 1)
+			if est < entryHint {
+				est = entryHint
+			}
+			s.runBlocks = make(map[ulid.ULID]runBlockSet, est)
+			bestByRun = make(map[ulid.ULID]recCand, est)
+		}
+
+		recordCandidate := func(runID ulid.ULID, rc recCand) {
+			cur, exists := bestByRun[runID]
+			if !exists {
+				bestByRun[runID] = rc
+				return
+			}
+			if rc.generation > cur.generation {
+				bestByRun[runID] = rc
+				if tieByRun != nil {
+					delete(tieByRun, runID)
+				}
+				return
+			}
+			if rc.generation == cur.generation {
+				if tieByRun == nil {
+					tieByRun = make(map[ulid.ULID][]recCand)
+				}
+				if _, hasTie := tieByRun[runID]; !hasTie {
+					tieByRun[runID] = []recCand{cur, rc}
+				} else {
+					tieByRun[runID] = append(tieByRun[runID], rc)
+				}
+			}
+		}
+
+		// Phase 1: Scan all block files, deferring torn/corrupt Jumbo candidates
+		// and <PageSize uncommitted files to Phase 2 so we only fail closed if a
+		// committed RecManifest actually references them.
+		for fileIdx, bf := range blockFiles {
+			blockID := bf.id
+			if blockID >= s.nextBlockID {
+				s.nextBlockID = blockID + 1
+			}
+
+			h, err := s.acquireHandle(blockID)
+			if err != nil {
+				return err
+			}
+			size, err := h.file.Size()
+			if err != nil {
+				s.releaseHandle(h)
+				return err
+			}
+			if size < PageSize {
+				// Uncommitted brand-new block file (0-byte or partial header before
+				// Page 0 was durable); reset cleanly in Phase 2 unless referenced.
 				s.releaseHandle(h)
 				uncommittedOrFree[blockID] = struct{}{}
 				continue
 			}
-			// size >= 2*PageSize with corrupt/torn Page 0: inspect Page 1.
-			page1 := make([]byte, PageSize)
-			n1, err1 := s.io.Pread(h.file, page1, PageSize)
-			if err1 != nil && !errors.Is(err1, io.EOF) {
-				s.releaseHandle(h)
-				return nil, err1
-			}
-			s.releaseHandle(h)
-			if n1 == PageSize {
-				if page1[0] == recordMagic[0] && page1[1] == recordMagic[1] &&
-					page1[2] == recordMagic[2] && page1[3] == recordMagic[3] {
-					// Committed standard block whose Page 0 suffered bit-rot.
-					return nil, ErrCorruptData
-				}
-				if size == 2*PageSize {
-					allZero := true
-					for _, b := range page1 {
-						if b != 0 {
-							allZero = false
-							break
-						}
-					}
-					if allZero {
-						// Uncommitted initStandardBlockWriteLocked (8 KiB Page 0 + zeroed Page 1).
-						uncommittedOrFree[blockID] = struct{}{}
-						continue
-					}
-				}
-			}
-			// Non-recordMagic data pages with torn/corrupt Page 0: either an
-			// uncommitted in-flight Jumbo write whose data pages hit disk before
-			// Page 0 under PowerLossReorderSubset, or a committed Jumbo with
-			// Page-0 bit-rot. Park for Phase 2 Manifest cross-check.
-			corruptJumbos[blockID] = corruptJumboInfo{epoch: 0}
-			continue
-		}
 
-		// Case 1: Jumbo block.
-		if hdr.Flags&FlagBlockJumbo != 0 {
-			if hdr.Flags != FlagBlockJumbo || hdr.PayloadLen > JumboUsableBytes ||
-				hdr.StepSpanCount == 0 || hdr.StepSpanSeq >= hdr.StepSpanCount {
+			n, err := s.io.Pread(h.file, page0, 0)
+			if err != nil && !errors.Is(err, io.EOF) {
 				s.releaseHandle(h)
-				corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
-				continue
+				return err
 			}
-			alignedPayload := int64(0)
-			if hdr.PayloadLen > 0 {
-				alignedPayload = int64(alignUpPage(int(hdr.PayloadLen)))
-			}
-			if size < int64(PageSize)+alignedPayload {
-				// Truncated Jumbo payload; defer to Phase 2 Manifest cross-check.
-				s.releaseHandle(h)
-				corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
-				continue
-			}
-			// Verify PayloadCRC32C in bounded 256 KiB 4 KiB-aligned chunks so
-			// torn uncommitted Jumbo payloads are parked in corruptJumbos
-			// rather than causing startup failures if unreferenced.
-			crcOK := true
-			if hdr.PayloadLen > 0 {
-				const verifyChunkBytes = 256 << 10
-				bufSize := alignedPayload
-				if bufSize > verifyChunkBytes {
-					bufSize = verifyChunkBytes
+			var hdr BlockHeader
+			headerOK := n == PageSize
+			if headerOK {
+				hdr, err = decodeBlockHeader(page0)
+				if err != nil || hdr.BlockID != blockID || hdr.BlockEpoch == 0 {
+					headerOK = false
 				}
-				vBuf := make([]byte, bufSize)
-				var gotCRC uint32
-				remainingPayload := int64(hdr.PayloadLen)
-				for off := int64(0); off < alignedPayload; {
-					chunk := alignedPayload - off
-					if chunk > int64(len(vBuf)) {
-						chunk = int64(len(vBuf))
-					}
-					nr, rErr := s.io.Pread(h.file, vBuf[:chunk], int64(PageSize)+off)
-					if rErr != nil && !errors.Is(rErr, io.EOF) {
-						s.releaseHandle(h)
-						return nil, rErr
-					}
-					if int64(nr) != chunk {
-						crcOK = false
-						break
-					}
-					hashLen := chunk
-					if hashLen > remainingPayload {
-						hashLen = remainingPayload
-					}
-					if hashLen > 0 {
-						gotCRC = crc32.Update(gotCRC, crc32cTable, vBuf[:hashLen])
-						remainingPayload -= hashLen
-					}
-					off += chunk
-				}
-				if crcOK && gotCRC != hdr.PayloadCRC32C {
-					crcOK = false
-				}
-			} else if hdr.PayloadCRC32C != crc32c(nil) {
-				crcOK = false
 			}
-			s.releaseHandle(h)
-			if !crcOK {
-				corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
-				continue
-			}
-			jumboBlocks = append(jumboBlocks, hdr)
-			jumboHeaders[blockID] = hdr
-			jumboSizeOK[blockID] = true
-			s.blocks[blockID] = &blockSlot{
-				BlockMeta: BlockMeta{
-					BlockID:    blockID,
-					State:      BlockJumbo,
-					BlockEpoch: hdr.BlockEpoch,
-					CreatedSec: hdr.CreatedSec,
-					OwnerRunID: hdr.RunID,
-					OwnerGen:   hdr.Generation,
-					LiveBytes:  uint32(PageSize + int(alignedPayload)),
-				},
-			}
-			continue
-		}
-
-		// Case 2: Sealed standard block — read ONLY Page 1023 (+ remaining footer pages).
-		if hdr.Flags&FlagBlockSealed != 0 {
-			if hdr.Flags != FlagBlockSealed {
-				s.releaseHandle(h)
-				return nil, ErrCorruptData
-			}
-			res.SealedBlocksScanned++
-			if size < BlockSize {
-				s.releaseHandle(h)
-				return nil, ErrCorruptData
-			}
-			page1023 := make([]byte, PageSize)
-			n, err := s.io.Pread(h.file, page1023, int64(BlockPages-1)*PageSize)
-			if err != nil || n != PageSize {
-				s.releaseHandle(h)
-				if err != nil && !errors.Is(err, io.EOF) {
-					return nil, err
-				}
-				return nil, ErrCorruptData
-			}
-			bt, err := decodeBlockTrailer(page1023)
-			if err != nil || bt.BlockEpoch != hdr.BlockEpoch {
-				s.releaseHandle(h)
-				return nil, ErrCorruptData
-			}
-			if bt.MaxWriteSeq > maxWriteSeq {
-				maxWriteSeq = bt.MaxWriteSeq
-			}
-			footerBuf := page1023
-			if bt.FooterPageCount > 1 {
-				extra := int(bt.FooterPageCount-1) * PageSize
-				footerBuf = make([]byte, int(bt.FooterPageCount)*PageSize)
-				startPage := BlockPages - int(bt.FooterPageCount)
-				n2, err := s.io.Pread(h.file, footerBuf[:extra], int64(startPage)*PageSize)
-				if err != nil || n2 != extra {
+			if !headerOK {
+				if size < 2*PageSize {
+					// Uncommitted brand-new or recycling block whose Page 0 tore
+					// before Page 1 was written.
 					s.releaseHandle(h)
-					if err != nil && !errors.Is(err, io.EOF) {
-						return nil, err
-					}
-					return nil, ErrCorruptData
-				}
-				copy(footerBuf[extra:], page1023)
-			}
-			entries, err := decodeFooterEntries(footerBuf, bt)
-			if err != nil {
-				s.releaseHandle(h)
-				return nil, ErrCorruptData
-			}
-			s.releaseHandle(h)
-
-			s.blocks[blockID] = &blockSlot{
-				BlockMeta: BlockMeta{
-					BlockID:    blockID,
-					State:      BlockSealed,
-					BlockEpoch: hdr.BlockEpoch,
-					CreatedSec: hdr.CreatedSec,
-				},
-			}
-			for _, e := range entries {
-				if e.RecordType == RecTombstoneBatch {
-					_, payload, err := s.readRecordFrameLocked(blockID, hdr.BlockEpoch, e.PageOff, e.PageCnt)
-					if err != nil {
-						return nil, err
-					}
-					ts, err := decodeTombstoneBatch(payload)
-					if err != nil {
-						return nil, err
-					}
-					applyTombstones(blockID, hdr.BlockEpoch, ts)
+					uncommittedOrFree[blockID] = struct{}{}
 					continue
 				}
-				allRecords = append(allRecords, recCand{
-					blockID:    blockID,
-					blockEpoch: hdr.BlockEpoch,
-					entry:      e,
-				})
-			}
-			continue
-		}
-
-		// Case 3: Unsealed standard block — recycled empty block or active block
-		// requiring forward scan from Page 1.
-		if hdr.Flags != 0 {
-			s.releaseHandle(h)
-			return nil, ErrCorruptData
-		}
-		if size == PageSize {
-			s.releaseHandle(h)
-			meta := &blockSlot{
-				BlockMeta: BlockMeta{
-					BlockID:    blockID,
-					State:      BlockFree,
-					BlockEpoch: hdr.BlockEpoch,
-				},
-			}
-			s.blocks[blockID] = meta
-			if hdr.BlockEpoch >= MaxBlockGen {
-				if err := s.retireBlockLocked(meta, hdr.BlockEpoch); err != nil {
-					return nil, err
-				}
-			} else {
-				s.freeBlocks = append(s.freeBlocks, blockID)
-			}
-			continue
-		}
-
-		res.UnsealedBlocksScanned++
-		var (
-			pageOff     uint16 = 1
-			entries     []FooterEntry
-			blockMaxSeq uint64
-			stoppedBad  bool
-		)
-		for int64(pageOff+1)*PageSize <= size && int(pageOff) < BlockPages {
-			pBuf := make([]byte, PageSize)
-			nr, err := s.io.Pread(h.file, pBuf, int64(pageOff)*PageSize)
-			if err != nil || nr != PageSize {
-				if err != nil && !errors.Is(err, io.EOF) {
+				// size >= 2*PageSize with corrupt/torn Page 0: inspect Page 1.
+				page1 := make([]byte, PageSize)
+				n1, err1 := s.io.Pread(h.file, page1, PageSize)
+				if err1 != nil && !errors.Is(err1, io.EOF) {
 					s.releaseHandle(h)
-					return nil, err
+					return err1
 				}
-				stoppedBad = true
-				break
+				s.releaseHandle(h)
+				if n1 == PageSize {
+					if page1[0] == recordMagic[0] && page1[1] == recordMagic[1] &&
+						page1[2] == recordMagic[2] && page1[3] == recordMagic[3] {
+						// Committed standard block whose Page 0 suffered bit-rot.
+						return ErrCorruptData
+					}
+					if size == 2*PageSize {
+						allZero := true
+						for _, b := range page1 {
+							if b != 0 {
+								allZero = false
+								break
+							}
+						}
+						if allZero {
+							// Uncommitted initStandardBlockWriteLocked (8 KiB Page 0 + zeroed Page 1).
+							uncommittedOrFree[blockID] = struct{}{}
+							continue
+						}
+					}
+				}
+				// Non-recordMagic data pages with torn/corrupt Page 0: either an
+				// uncommitted in-flight Jumbo write whose data pages hit disk before
+				// Page 0 under PowerLossReorderSubset, or a committed Jumbo with
+				// Page-0 bit-rot. Park for Phase 2 Manifest cross-check.
+				corruptJumbos[blockID] = corruptJumboInfo{epoch: 0}
+				continue
 			}
-			rh, err := decodeRecordHeader(pBuf)
-			if err != nil || rh.BlockEpoch != hdr.BlockEpoch {
-				stoppedBad = true
-				break
+
+			// Case 1: Jumbo block.
+			if hdr.Flags&FlagBlockJumbo != 0 {
+				if hdr.Flags != FlagBlockJumbo || hdr.PayloadLen > JumboUsableBytes ||
+					hdr.StepSpanCount == 0 || hdr.StepSpanSeq >= hdr.StepSpanCount {
+					s.releaseHandle(h)
+					corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
+					continue
+				}
+				alignedPayload := int64(0)
+				if hdr.PayloadLen > 0 {
+					alignedPayload = int64(alignUpPage(int(hdr.PayloadLen)))
+				}
+				if size < int64(PageSize)+alignedPayload {
+					// Truncated Jumbo payload; defer to Phase 2 Manifest cross-check.
+					s.releaseHandle(h)
+					corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
+					continue
+				}
+				// Verify PayloadCRC32C in bounded 256 KiB 4 KiB-aligned chunks so
+				// torn uncommitted Jumbo payloads are parked in corruptJumbos
+				// rather than causing startup failures if unreferenced.
+				crcOK := true
+				if hdr.PayloadLen > 0 {
+					const verifyChunkBytes = 256 << 10
+					bufSize := alignedPayload
+					if bufSize > verifyChunkBytes {
+						bufSize = verifyChunkBytes
+					}
+					vBuf := make([]byte, bufSize)
+					var gotCRC uint32
+					remainingPayload := int64(hdr.PayloadLen)
+					for off := int64(0); off < alignedPayload; {
+						chunk := alignedPayload - off
+						if chunk > int64(len(vBuf)) {
+							chunk = int64(len(vBuf))
+						}
+						nr, rErr := s.io.Pread(h.file, vBuf[:chunk], int64(PageSize)+off)
+						if rErr != nil && !errors.Is(rErr, io.EOF) {
+							s.releaseHandle(h)
+							return rErr
+						}
+						if int64(nr) != chunk {
+							crcOK = false
+							break
+						}
+						hashLen := chunk
+						if hashLen > remainingPayload {
+							hashLen = remainingPayload
+						}
+						if hashLen > 0 {
+							gotCRC = crc32.Update(gotCRC, crc32cTable, vBuf[:hashLen])
+							remainingPayload -= hashLen
+						}
+						off += chunk
+					}
+					if crcOK && gotCRC != hdr.PayloadCRC32C {
+						crcOK = false
+					}
+				} else if hdr.PayloadCRC32C != crc32c(nil) {
+					crcOK = false
+				}
+				s.releaseHandle(h)
+				if !crcOK {
+					corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
+					continue
+				}
+				jumboBlocks = append(jumboBlocks, hdr)
+				jumboHeaders[blockID] = hdr
+				jumboSizeOK[blockID] = true
+				s.blocks[blockID] = &blockSlot{
+					BlockMeta: BlockMeta{
+						BlockID:    blockID,
+						State:      BlockJumbo,
+						BlockEpoch: hdr.BlockEpoch,
+						CreatedSec: hdr.CreatedSec,
+						OwnerRunID: hdr.RunID,
+						OwnerGen:   hdr.Generation,
+						LiveBytes:  uint32(PageSize + int(alignedPayload)),
+					},
+				}
+				continue
 			}
-			if int(pageOff)+int(rh.PageCount) > BlockPages || int64(pageOff+rh.PageCount)*PageSize > size {
-				stoppedBad = true
-				break
+
+			// Case 2: Sealed standard block — read ONLY Page 1023 (+ remaining footer pages).
+			if hdr.Flags&FlagBlockSealed != 0 {
+				if hdr.Flags != FlagBlockSealed {
+					s.releaseHandle(h)
+					return ErrCorruptData
+				}
+				stats.SealedBlocksScanned++
+				if size < BlockSize {
+					s.releaseHandle(h)
+					return ErrCorruptData
+				}
+				n, err := s.io.Pread(h.file, page1023, int64(BlockPages-1)*PageSize)
+				if err != nil || n != PageSize {
+					s.releaseHandle(h)
+					if err != nil && !errors.Is(err, io.EOF) {
+						return err
+					}
+					return ErrCorruptData
+				}
+				bt, err := decodeBlockTrailer(page1023)
+				if err != nil || bt.BlockEpoch != hdr.BlockEpoch {
+					s.releaseHandle(h)
+					return ErrCorruptData
+				}
+				if bt.MaxWriteSeq > maxWriteSeq {
+					maxWriteSeq = bt.MaxWriteSeq
+				}
+				footerBuf := page1023
+				if bt.FooterPageCount > 1 {
+					extra := int(bt.FooterPageCount-1) * PageSize
+					footerBuf = make([]byte, int(bt.FooterPageCount)*PageSize)
+					startPage := BlockPages - int(bt.FooterPageCount)
+					n2, err := s.io.Pread(h.file, footerBuf[:extra], int64(startPage)*PageSize)
+					if err != nil || n2 != extra {
+						s.releaseHandle(h)
+						if err != nil && !errors.Is(err, io.EOF) {
+							return err
+						}
+						return ErrCorruptData
+					}
+					copy(footerBuf[extra:], page1023)
+				}
+				var entries []FooterEntry
+				entries, err = decodeFooterEntriesInto(footerScratch, footerBuf, bt)
+				if err != nil {
+					s.releaseHandle(h)
+					return ErrCorruptData
+				}
+				footerScratch = entries[:0]
+				s.releaseHandle(h)
+
+				s.blocks[blockID] = &blockSlot{
+					BlockMeta: BlockMeta{
+						BlockID:    blockID,
+						State:      BlockSealed,
+						BlockEpoch: hdr.BlockEpoch,
+						CreatedSec: hdr.CreatedSec,
+					},
+				}
+				presizeRunMaps(len(entries), len(blockFiles)-fileIdx)
+				ref := BlockRef{BlockID: blockID, BlockEpoch: hdr.BlockEpoch}
+				blockRunList := make([]ulid.ULID, 0, len(entries))
+				for i := range entries {
+					e := &entries[i]
+					if e.RecordType == RecTombstoneBatch {
+						_, payload, err := s.readRecordFrameLocked(blockID, hdr.BlockEpoch, e.PageOff, e.PageCnt)
+						if err != nil {
+							return err
+						}
+						ts, err := decodeTombstoneBatch(payload)
+						if err != nil {
+							return err
+						}
+						applyTombstones(blockID, hdr.BlockEpoch, ts)
+						continue
+					}
+					if e.RecordType == RecNormalRun || e.RecordType == RecManifest || e.RecordType == RecDeltaSegment {
+						set, exists := s.runBlocks[e.RunID]
+						if !exists {
+							s.runBlocks[e.RunID] = runBlockSet{first: ref}
+							blockRunList = append(blockRunList, e.RunID)
+						} else if set.add(ref) {
+							s.runBlocks[e.RunID] = set
+							blockRunList = append(blockRunList, e.RunID)
+						}
+					}
+					if e.RecordType == RecNormalRun || e.RecordType == RecManifest {
+						recordCandidate(e.RunID, recCand{
+							blockID:    blockID,
+							blockEpoch: hdr.BlockEpoch,
+							pageOff:    e.PageOff,
+							pageCnt:    e.PageCnt,
+							recordType: e.RecordType,
+							generation: e.Generation,
+							summary:    e.Summary,
+						})
+					}
+				}
+				if len(blockRunList) > 0 {
+					s.blockRuns[blockID] = blockRunList
+				}
+				continue
 			}
-			full := pBuf
-			if rh.PageCount > 1 {
-				full = make([]byte, int(rh.PageCount)*PageSize)
-				copy(full[:PageSize], pBuf)
-				extra := int(rh.PageCount-1) * PageSize
-				nr2, err := s.io.Pread(h.file, full[PageSize:], int64(pageOff+1)*PageSize)
-				if err != nil || nr2 != extra {
+
+			// Case 3: Unsealed standard block — recycled empty block or active block
+			// requiring forward scan from Page 1.
+			if hdr.Flags != 0 {
+				s.releaseHandle(h)
+				return ErrCorruptData
+			}
+			if size == PageSize {
+				s.releaseHandle(h)
+				meta := &blockSlot{
+					BlockMeta: BlockMeta{
+						BlockID:    blockID,
+						State:      BlockFree,
+						BlockEpoch: hdr.BlockEpoch,
+					},
+				}
+				s.blocks[blockID] = meta
+				if hdr.BlockEpoch >= MaxBlockGen {
+					if err := s.retireBlockLocked(meta, hdr.BlockEpoch); err != nil {
+						return err
+					}
+				} else {
+					s.freeBlocks = append(s.freeBlocks, blockID)
+				}
+				continue
+			}
+
+			stats.UnsealedBlocksScanned++
+			var (
+				pageOff      uint16 = 1
+				entries      []FooterEntry
+				blockMaxSeq  uint64
+				stoppedBad   bool
+				blockRunList []ulid.ULID
+				ref          = BlockRef{BlockID: blockID, BlockEpoch: hdr.BlockEpoch}
+			)
+			for int64(pageOff+1)*PageSize <= size && int(pageOff) < BlockPages {
+				nr, err := s.io.Pread(h.file, page1023, int64(pageOff)*PageSize)
+				if err != nil || nr != PageSize {
 					if err != nil && !errors.Is(err, io.EOF) {
 						s.releaseHandle(h)
-						return nil, err
+						return err
 					}
 					stoppedBad = true
 					break
 				}
-			}
-			vrh, payload, err := verifyRecordFrame(full)
-			if err != nil {
-				stoppedBad = true
-				break
-			}
-			if vrh.RecordType == RecTombstoneBatch {
-				ts, err := decodeTombstoneBatch(payload)
+				rh, err := decodeRecordHeader(page1023)
+				if err != nil || rh.BlockEpoch != hdr.BlockEpoch {
+					stoppedBad = true
+					break
+				}
+				if int(pageOff)+int(rh.PageCount) > BlockPages || int64(pageOff+rh.PageCount)*PageSize > size {
+					stoppedBad = true
+					break
+				}
+				full := page1023
+				if rh.PageCount > 1 {
+					full = make([]byte, int(rh.PageCount)*PageSize)
+					copy(full[:PageSize], page1023)
+					extra := int(rh.PageCount-1) * PageSize
+					nr2, err := s.io.Pread(h.file, full[PageSize:], int64(pageOff+1)*PageSize)
+					if err != nil || nr2 != extra {
+						if err != nil && !errors.Is(err, io.EOF) {
+							s.releaseHandle(h)
+							return err
+						}
+						stoppedBad = true
+						break
+					}
+				}
+				vrh, payload, err := verifyRecordFrame(full)
 				if err != nil {
 					stoppedBad = true
 					break
 				}
-				applyTombstones(blockID, hdr.BlockEpoch, ts)
+				if vrh.RecordType == RecTombstoneBatch {
+					ts, err := decodeTombstoneBatch(payload)
+					if err != nil {
+						stoppedBad = true
+						break
+					}
+					applyTombstones(blockID, hdr.BlockEpoch, ts)
+				}
+				fe := FooterEntry{
+					RunID:      vrh.RunID,
+					PageOff:    pageOff,
+					PageCnt:    vrh.PageCount,
+					RecordType: vrh.RecordType,
+					Flags:      vrh.Flags,
+					Generation: vrh.Generation,
+					Summary:    vrh.Summary,
+				}
+				entries = append(entries, fe)
+				if vrh.WriteSeq > blockMaxSeq {
+					blockMaxSeq = vrh.WriteSeq
+				}
+				if vrh.WriteSeq > maxWriteSeq {
+					maxWriteSeq = vrh.WriteSeq
+				}
+				if vrh.RecordType == RecNormalRun || vrh.RecordType == RecManifest || vrh.RecordType == RecDeltaSegment {
+					set, exists := s.runBlocks[vrh.RunID]
+					if !exists {
+						s.runBlocks[vrh.RunID] = runBlockSet{first: ref}
+						blockRunList = append(blockRunList, vrh.RunID)
+					} else if set.add(ref) {
+						s.runBlocks[vrh.RunID] = set
+						blockRunList = append(blockRunList, vrh.RunID)
+					}
+				}
+				if vrh.RecordType == RecNormalRun || vrh.RecordType == RecManifest {
+					recordCandidate(vrh.RunID, recCand{
+						blockID:    blockID,
+						blockEpoch: hdr.BlockEpoch,
+						pageOff:    pageOff,
+						pageCnt:    vrh.PageCount,
+						recordType: vrh.RecordType,
+						generation: vrh.Generation,
+						writeSeq:   vrh.WriteSeq,
+						hasSeq:     true,
+						summary:    vrh.Summary,
+					})
+				}
+				pageOff += vrh.PageCount
 			}
-			fe := FooterEntry{
-				RunID:      vrh.RunID,
-				PageOff:    pageOff,
-				PageCnt:    vrh.PageCount,
-				RecordType: vrh.RecordType,
-				Flags:      vrh.Flags,
-				Generation: vrh.Generation,
-				Summary:    vrh.Summary,
+			if stoppedBad {
+				hasLater, probeErr := s.hasValidRecordAfterLocked(h.file, size, hdr.BlockEpoch, int(pageOff))
+				if probeErr != nil {
+					s.releaseHandle(h)
+					return probeErr
+				}
+				if hasLater {
+					s.releaseHandle(h)
+					return ErrCorruptData
+				}
 			}
-			entries = append(entries, fe)
-			if vrh.WriteSeq > blockMaxSeq {
-				blockMaxSeq = vrh.WriteSeq
+			if len(entries) > 0 {
+				validBytes := int64(pageOff) * PageSize
+				if validBytes < size {
+					if err := s.io.Truncate(h.file, validBytes); err != nil {
+						s.releaseHandle(h)
+						return s.latchHalt(err)
+					}
+				}
+				// Re-dirty all valid pages [0 .. validBytes) in 256 KiB 4 KiB-aligned
+				// chunks via Pwrite + Fdatasync before Recover returns. Adopting an
+				// unsealed block from OS page cache after a kill or failed Fdatasync
+				// (Linux fsyncgate) without re-dirtying and syncing would lose those
+				// runs on a subsequent power loss once WAL segments are reclaimed.
+				const redirtyChunkBytes = 256 << 10
+				bufSize := validBytes
+				if bufSize > redirtyChunkBytes {
+					bufSize = redirtyChunkBytes
+				}
+				redirtyBuf := make([]byte, bufSize)
+				for off := int64(0); off < validBytes; {
+					chunk := validBytes - off
+					if chunk > int64(len(redirtyBuf)) {
+						chunk = int64(len(redirtyBuf))
+					}
+					nr, rErr := s.io.Pread(h.file, redirtyBuf[:chunk], off)
+					if rErr != nil || int64(nr) != chunk {
+						s.releaseHandle(h)
+						if rErr != nil && !errors.Is(rErr, io.EOF) {
+							return rErr
+						}
+						return ErrCorruptData
+					}
+					if err := s.pwriteFull(h.file, redirtyBuf[:chunk], off); err != nil {
+						s.releaseHandle(h)
+						return err
+					}
+					off += chunk
+				}
+				if err := s.io.Fdatasync(h.file); err != nil {
+					s.releaseHandle(h)
+					return s.latchHalt(err)
+				}
 			}
-			if vrh.WriteSeq > maxWriteSeq {
-				maxWriteSeq = vrh.WriteSeq
-			}
-			if vrh.RecordType != RecTombstoneBatch {
-				allRecords = append(allRecords, recCand{
-					blockID:    blockID,
-					blockEpoch: hdr.BlockEpoch,
-					entry:      fe,
-					writeSeq:   vrh.WriteSeq,
-					hasSeq:     true,
+			s.releaseHandle(h)
+
+			if len(entries) == 0 {
+				// Recycle & truncate unsealed size > PageSize block with 0 valid records.
+				meta := &blockSlot{
+					BlockMeta: BlockMeta{
+						BlockID:    blockID,
+						State:      BlockActive,
+						BlockEpoch: hdr.BlockEpoch,
+						CreatedSec: hdr.CreatedSec,
+					},
+				}
+				s.blocks[blockID] = meta
+				if _, err := s.recycleBlockLocked(meta); err != nil {
+					return err
+				}
+			} else {
+				if len(blockRunList) > 0 {
+					s.blockRuns[blockID] = blockRunList
+				}
+				s.blocks[blockID] = &blockSlot{
+					BlockMeta: BlockMeta{
+						BlockID:    blockID,
+						State:      BlockActive,
+						BlockEpoch: hdr.BlockEpoch,
+						CreatedSec: hdr.CreatedSec,
+					},
+				}
+				unsealed = append(unsealed, unsealedCand{
+					blockID:     blockID,
+					cursor:      pageOff,
+					entries:     entries,
+					maxWriteSeq: blockMaxSeq,
 				})
 			}
-			pageOff += vrh.PageCount
 		}
-		if stoppedBad {
-			hasLater, probeErr := s.hasValidRecordAfterLocked(h.file, size, hdr.BlockEpoch, int(pageOff))
-			if probeErr != nil {
-				s.releaseHandle(h)
-				return nil, probeErr
-			}
-			if hasLater {
-				s.releaseHandle(h)
-				return nil, ErrCorruptData
-			}
-		}
-		if len(entries) > 0 {
-			validBytes := int64(pageOff) * PageSize
-			if validBytes < size {
-				if err := s.io.Truncate(h.file, validBytes); err != nil {
-					s.releaseHandle(h)
-					return nil, s.latchHalt(err)
+
+		// Keep highest-ID unsealed block as activeBlock; seal any older unsealed blocks.
+		if len(unsealed) > 0 {
+			sort.Slice(unsealed, func(i, j int) bool { return unsealed[i].blockID < unsealed[j].blockID })
+			for i := 0; i < len(unsealed)-1; i++ {
+				u := unsealed[i]
+				s.activeBlockID = u.blockID
+				s.activeCursor = u.cursor
+				s.activeEntries = u.entries
+				s.activeMaxWriteSeq = u.maxWriteSeq
+				if err := s.sealActiveBlockLocked(); err != nil {
+					return err
 				}
 			}
-			// Re-dirty all valid pages [0 .. validBytes) in 256 KiB 4 KiB-aligned
-			// chunks via Pwrite + Fdatasync before Recover returns. Adopting an
-			// unsealed block from OS page cache after a kill or failed Fdatasync
-			// (Linux fsyncgate) without re-dirtying and syncing would lose those
-			// runs on a subsequent power loss once WAL segments are reclaimed.
-			const redirtyChunkBytes = 256 << 10
-			bufSize := validBytes
-			if bufSize > redirtyChunkBytes {
-				bufSize = redirtyChunkBytes
-			}
-			redirtyBuf := make([]byte, bufSize)
-			for off := int64(0); off < validBytes; {
-				chunk := validBytes - off
-				if chunk > int64(len(redirtyBuf)) {
-					chunk = int64(len(redirtyBuf))
-				}
-				nr, rErr := s.io.Pread(h.file, redirtyBuf[:chunk], off)
-				if rErr != nil || int64(nr) != chunk {
-					s.releaseHandle(h)
-					if rErr != nil && !errors.Is(rErr, io.EOF) {
-						return nil, rErr
-					}
-					return nil, ErrCorruptData
-				}
-				if err := s.pwriteFull(h.file, redirtyBuf[:chunk], off); err != nil {
-					s.releaseHandle(h)
-					return nil, err
-				}
-				off += chunk
-			}
-			if err := s.io.Fdatasync(h.file); err != nil {
-				s.releaseHandle(h)
-				return nil, s.latchHalt(err)
-			}
+			last := unsealed[len(unsealed)-1]
+			s.activeBlockID = last.blockID
+			s.activeCursor = last.cursor
+			s.activeEntries = last.entries
+			s.activeMaxWriteSeq = last.maxWriteSeq
 		}
-		s.releaseHandle(h)
 
-		if len(entries) == 0 {
-			// Recycle & truncate unsealed size > PageSize block with 0 valid records.
-			meta := &blockSlot{
-				BlockMeta: BlockMeta{
-					BlockID:    blockID,
-					State:      BlockActive,
-					BlockEpoch: hdr.BlockEpoch,
-					CreatedSec: hdr.CreatedSec,
-				},
+		resolveWriteSeq := func(rc *recCand) (uint64, error) {
+			if rc.hasSeq {
+				return rc.writeSeq, nil
 			}
-			s.blocks[blockID] = meta
-			if _, err := s.recycleBlockLocked(meta); err != nil {
-				return nil, err
-			}
-		} else {
-			s.blocks[blockID] = &blockSlot{
-				BlockMeta: BlockMeta{
-					BlockID:    blockID,
-					State:      BlockActive,
-					BlockEpoch: hdr.BlockEpoch,
-					CreatedSec: hdr.CreatedSec,
-				},
-			}
-			unsealed = append(unsealed, unsealedCand{
-				blockID:     blockID,
-				cursor:      pageOff,
-				entries:     entries,
-				maxWriteSeq: blockMaxSeq,
-			})
-		}
-	}
-
-	// Keep highest-ID unsealed block as activeBlock; seal any older unsealed blocks.
-	if len(unsealed) > 0 {
-		sort.Slice(unsealed, func(i, j int) bool { return unsealed[i].blockID < unsealed[j].blockID })
-		for i := 0; i < len(unsealed)-1; i++ {
-			u := unsealed[i]
-			s.activeBlockID = u.blockID
-			s.activeCursor = u.cursor
-			s.activeEntries = u.entries
-			s.activeMaxWriteSeq = u.maxWriteSeq
-			if err := s.sealActiveBlockLocked(); err != nil {
-				return nil, err
-			}
-		}
-		last := unsealed[len(unsealed)-1]
-		s.activeBlockID = last.blockID
-		s.activeCursor = last.cursor
-		s.activeEntries = last.entries
-		s.activeMaxWriteSeq = last.maxWriteSeq
-	}
-
-	// Record complete per-run on-disk block ownership (runBlocks) for EVERY
-	// valid RecNormalRun, RecManifest, and RecDeltaSegment across every
-	// non-free block (regardless of generation or tombstone presence), and
-	// populate TombstoneTargets for already-tombstoned runs.
-	tombTargetSeen := make(map[ulid.ULID]map[BlockRef]struct{})
-	for i := range allRecords {
-		rc := allRecords[i]
-		bm, ok := s.blocks[rc.blockID]
-		if !ok || bm.State == BlockFree || bm.BlockEpoch != rc.blockEpoch {
-			continue
-		}
-		ref := BlockRef{BlockID: rc.blockID, BlockEpoch: rc.blockEpoch}
-		if rc.entry.RecordType == RecNormalRun || rc.entry.RecordType == RecManifest || rc.entry.RecordType == RecDeltaSegment {
-			s.recordRunBlockLocked(rc.entry.RunID, ref)
-		}
-		if tGen, deleted := tombstones[rc.entry.RunID]; deleted && rc.entry.Generation <= tGen {
-			seenMap := tombTargetSeen[rc.entry.RunID]
-			if seenMap == nil {
-				seenMap = make(map[BlockRef]struct{})
-				tombTargetSeen[rc.entry.RunID] = seenMap
-			}
-			if _, dup := seenMap[ref]; !dup {
-				seenMap[ref] = struct{}{}
-				res.TombstoneTargets[rc.entry.RunID] = append(res.TombstoneTargets[rc.entry.RunID], ref)
-			}
-		}
-	}
-
-	// Collect ALL non-tombstoned RecNormalRun / RecManifest candidates per RunID.
-	// defrag can leave more than one copy of the newest generation, and only
-	// some of them reference blocks that still exist.
-	resolveWriteSeq := func(rc *recCand) (uint64, error) {
-		if rc.hasSeq {
-			return rc.writeSeq, nil
-		}
-		h, err := s.acquireHandle(rc.blockID)
-		if err != nil {
-			return 0, err
-		}
-		defer s.releaseHandle(h)
-		p0 := make([]byte, PageSize)
-		n, err := s.io.Pread(h.file, p0, int64(rc.entry.PageOff)*PageSize)
-		if err != nil || n != PageSize {
-			if err != nil && !errors.Is(err, io.EOF) {
+			h, err := s.acquireHandle(rc.blockID)
+			if err != nil {
 				return 0, err
 			}
-			return 0, ErrCorruptData
-		}
-		rh, err := decodeRecordHeader(p0)
-		if err != nil {
-			return 0, err
-		}
-		if rh.BlockEpoch != rc.blockEpoch {
-			return 0, ErrCorruptData
-		}
-		rc.writeSeq = rh.WriteSeq
-		rc.hasSeq = true
-		if rh.WriteSeq > maxWriteSeq {
-			maxWriteSeq = rh.WriteSeq
-		}
-		return rc.writeSeq, nil
-	}
-
-	candsByRun := make(map[ulid.ULID][]recCand)
-	for i := range allRecords {
-		rc := allRecords[i]
-		if rc.entry.RecordType != RecNormalRun && rc.entry.RecordType != RecManifest {
-			continue
-		}
-		if tGen, deleted := tombstones[rc.entry.RunID]; deleted && rc.entry.Generation <= tGen {
-			continue
-		}
-		candsByRun[rc.entry.RunID] = append(candsByRun[rc.entry.RunID], rc)
-	}
-
-	// Sort each run's candidates descending by (Generation, WriteSeq, BlockID, PageOff),
-	// resolving WriteSeq lazily only when multiple candidates tie on Generation
-	// across different blocks.
-	for runID, cands := range candsByRun {
-		if len(cands) <= 1 {
-			continue
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].entry.Generation != cands[j].entry.Generation {
-				return cands[i].entry.Generation > cands[j].entry.Generation
-			}
-			if cands[i].blockID != cands[j].blockID {
-				return cands[i].blockID > cands[j].blockID
-			}
-			return cands[i].entry.PageOff > cands[j].entry.PageOff
-		})
-		for start := 0; start < len(cands); {
-			end := start + 1
-			multiBlock := false
-			for end < len(cands) && cands[end].entry.Generation == cands[start].entry.Generation {
-				if cands[end].blockID != cands[start].blockID {
-					multiBlock = true
+			defer s.releaseHandle(h)
+			n, err := s.io.Pread(h.file, page0, int64(rc.pageOff)*PageSize)
+			if err != nil || n != PageSize {
+				if err != nil && !errors.Is(err, io.EOF) {
+					return 0, err
 				}
-				end++
+				return 0, ErrCorruptData
 			}
-			if multiBlock {
-				for k := start; k < end; k++ {
-					if _, err := resolveWriteSeq(&cands[k]); err != nil {
-						return nil, err
-					}
-				}
-				sub := cands[start:end]
-				sort.Slice(sub, func(i, j int) bool {
-					if sub[i].writeSeq != sub[j].writeSeq {
-						return sub[i].writeSeq > sub[j].writeSeq
-					}
-					if sub[i].blockID != sub[j].blockID {
-						return sub[i].blockID > sub[j].blockID
-					}
-					return sub[i].entry.PageOff > sub[j].entry.PageOff
-				})
+			rh, err := decodeRecordHeader(page0)
+			if err != nil {
+				return 0, err
 			}
-			start = end
+			if rh.BlockEpoch != rc.blockEpoch {
+				return 0, ErrCorruptData
+			}
+			rc.writeSeq = rh.WriteSeq
+			rc.hasSeq = true
+			if rh.WriteSeq > maxWriteSeq {
+				maxWriteSeq = rh.WriteSeq
+			}
+			return rc.writeSeq, nil
 		}
-		candsByRun[runID] = cands
-	}
-	s.nextWriteSeq = maxWriteSeq
 
-	// Phase 2: Reconstruct LiveBytes, LargeRunBlocks (keyed by ColdLoc), and
-	// referenced Jumbo blocks by picking the highest-ranked valid candidate at
-	// each run's newest generation.  a Jumbo is durable before its Manifest,
-	// and the Jumbos of an older generation are freed only after a newer
-	// generation or a tombstone is durable.  so when no copy of the newest
-	// generation is valid, the run lost acknowledged data, and Recover fails
-	// instead of restoring an older generation.  torn uncommitted Jumbos that
-	// no Manifest references are recycled to BlockFree.
-	referencedJumbos := make(map[uint32]bool)
-	// suspectJumbos are the Jumbo blocks that a Manifest which failed
-	// validation references.  Recover never recycles them, so the data stays
-	// on disk for repair.
-	suspectJumbos := make(map[uint32]bool)
-	for runID, cands := range candsByRun {
-		topGen := cands[0].entry.Generation
-		var badErr error
-		var badBlock uint32
-		recovered := false
-		for _, rc := range cands {
-			if rc.entry.Generation != topGen {
-				break
-			}
-			isMan := rc.entry.RecordType == RecManifest
+		// Phase 2: Reconcile tombstones, resolve rare same-generation ties
+		// (e.g. concurrent defrag copies), reconstruct LiveBytes, largeRuns,
+		// and referenced Jumbo blocks.
+		referencedJumbos := make(map[uint32]bool, len(jumboBlocks))
+		suspectJumbos := make(map[uint32]bool)
+
+		validateAndCommit := func(runID ulid.ULID, rc recCand) (bool, uint32, error) {
+			isMan := rc.recordType == RecManifest
 			loc := EncodeColdLoc(
 				rc.blockID,
-				rc.entry.PageOff,
-				rc.entry.PageCnt,
+				rc.pageOff,
+				rc.pageCnt,
 				isMan,
 				epochToBlockGen(rc.blockEpoch),
 			)
 			if isMan {
-				m, err := s.readManifestLocked(rc.blockID, rc.blockEpoch, rc.entry.PageOff, rc.entry.PageCnt)
+				m, err := s.readManifestLocked(rc.blockID, rc.blockEpoch, rc.pageOff, rc.pageCnt)
 				if err != nil {
-					return nil, err
+					return false, 0, err
 				}
-				// Verify all referenced segments exist with matching BlockEpoch,
-				// BlockState, OwnerRunID, file size, and span sequence.
 				valid := true
+				var badBlock uint32
 				for segIdx, seg := range m.Segments {
 					if seg.Flags&SegFlagJumbo != 0 {
 						_, isCorrupt := corruptJumbos[seg.BlockID]
@@ -5077,52 +5249,45 @@ func (s *Store) Recover() (*RecoveredState, error) {
 					switch {
 					case seg.Flags&SegFlagJumbo != 0:
 						if seg.Flags&SegFlagDelta != 0 || bm.State != BlockJumbo {
-							return nil, ErrCorruptData
+							return false, 0, ErrCorruptData
 						}
 						jh, jOk := jumboHeaders[seg.BlockID]
 						if !jOk || !jumboSizeOK[seg.BlockID] || jh.RunID != runID {
-							return nil, ErrCorruptData
+							return false, 0, ErrCorruptData
 						}
 						if seg.Flags&SegFlagSpanCont != 0 {
 							if segIdx == 0 || jh.StepSpanSeq == 0 {
-								return nil, ErrCorruptData
+								return false, 0, ErrCorruptData
 							}
 							prevSeg := m.Segments[segIdx-1]
 							prevJH, prevOK := jumboHeaders[prevSeg.BlockID]
 							if prevSeg.Flags&SegFlagJumbo == 0 || !prevOK ||
 								prevJH.StepSpanCount != jh.StepSpanCount ||
 								prevJH.StepSpanSeq+1 != jh.StepSpanSeq {
-								return nil, ErrCorruptData
+								return false, 0, ErrCorruptData
 							}
 						} else if jh.StepSpanSeq != 0 {
-							return nil, ErrCorruptData
+							return false, 0, ErrCorruptData
 						}
 					case seg.Flags&SegFlagDelta != 0:
 						if bm.State == BlockJumbo || seg.PageOff == 0 || seg.PageCnt == 0 ||
 							int(seg.PageOff)+int(seg.PageCnt) > BlockPages {
-							return nil, ErrCorruptData
+							return false, 0, ErrCorruptData
 						}
 					default:
-						return nil, ErrCorruptData
+						return false, 0, ErrCorruptData
 					}
 				}
 				if !valid {
-					// another copy at the same generation can still be valid.
 					for _, seg := range m.Segments {
 						if seg.Flags&SegFlagJumbo != 0 {
 							suspectJumbos[seg.BlockID] = true
 						}
 					}
-					if badErr == nil {
-						badErr = fmt.Errorf(
-							"%w: run %s generation %d has no valid copy: manifest in block %d page %d references missing or invalid block %d",
-							ErrCorruptData, runID, topGen, rc.blockID, rc.entry.PageOff, badBlock,
-						)
-					}
-					continue
+					return false, badBlock, nil
 				}
-				acct := buildLargeRunAccounting(runID, loc, rc.entry.Generation, m.Segments)
-				s.largeRuns[loc] = acct
+				acct := buildLargeRunAccounting(runID, loc, rc.generation, m.Segments)
+				s.putLargeRunLocked(loc, acct)
 				for _, jb := range acct.JumboBlocks {
 					referencedJumbos[jb.BlockID] = true
 				}
@@ -5133,109 +5298,228 @@ func (s *Store) Recover() (*RecoveredState, error) {
 				}
 			}
 			if bm, ok := s.blocks[rc.blockID]; ok {
-				bm.LiveBytes += uint32(rc.entry.PageCnt) * PageSize
+				bm.LiveBytes += uint32(rc.pageCnt) * PageSize
 			}
-			res.LiveRuns[runID] = RecoveredRun{
-				RunID:      runID,
-				Loc:        loc,
-				Generation: rc.entry.Generation,
-				IsManifest: isMan,
-				Summary:    rc.entry.Summary,
-			}
-			recovered = true
-			break
+			return true, 0, nil
 		}
-		if !recovered {
-			return nil, badErr
-		}
-	}
 
-	// Reclaim orphan Jumbo blocks whose Manifest never committed or was deleted.
-	for _, jb := range jumboBlocks {
-		if referencedJumbos[jb.BlockID] || suspectJumbos[jb.BlockID] {
-			continue
-		}
-		meta := s.blocks[jb.BlockID]
-		if meta == nil || meta.State != BlockJumbo {
-			continue
-		}
-		if _, err := s.recycleBlockLocked(meta); err != nil {
-			return nil, err
-		}
-		res.OrphanJumboReclaimed++
-	}
-
-	// Recycle uncommitted torn Jumbo blocks (not referenced by any winning
-	// committed RecManifest) cleanly back to BlockFree.
-	if len(corruptJumbos) > 0 {
-		corruptIDs := make([]uint32, 0, len(corruptJumbos))
-		for id := range corruptJumbos {
-			if !suspectJumbos[id] {
-				corruptIDs = append(corruptIDs, id)
-			}
-		}
-		sort.Slice(corruptIDs, func(i, j int) bool { return corruptIDs[i] < corruptIDs[j] })
-		for _, id := range corruptIDs {
-			info := corruptJumbos[id]
-			if info.epoch == 0 {
-				// Page 0 was torn or unparseable, so the prior BlockEpoch is
-				// unknown; retire the block ID rather than resetting its epoch
-				// back to 1 and risking epoch reuse against recycled blocks.
-				if err := s.retireBlockIO(id); err != nil {
-					return nil, err
-				}
-				res.OrphanJumboReclaimed++
+		for runID, best := range bestByRun {
+			if tGen, deleted := tombstones[runID]; deleted && best.generation <= tGen {
+				delete(bestByRun, runID)
 				continue
 			}
-			newEpoch := info.epoch + 1
-			if err := s.recycleBlockIO(id, newEpoch); err != nil {
-				return nil, err
+
+			if ties, hasTies := tieByRun[runID]; hasTies {
+				multiBlock := false
+				for k := 1; k < len(ties); k++ {
+					if ties[k].blockID != ties[0].blockID {
+						multiBlock = true
+						break
+					}
+				}
+				if multiBlock {
+					for k := range ties {
+						if _, err := resolveWriteSeq(&ties[k]); err != nil {
+							return err
+						}
+					}
+					sort.Slice(ties, func(i, j int) bool {
+						if ties[i].writeSeq != ties[j].writeSeq {
+							return ties[i].writeSeq > ties[j].writeSeq
+						}
+						if ties[i].blockID != ties[j].blockID {
+							return ties[i].blockID > ties[j].blockID
+						}
+						return ties[i].pageOff > ties[j].pageOff
+					})
+				} else {
+					sort.Slice(ties, func(i, j int) bool {
+						if ties[i].blockID != ties[j].blockID {
+							return ties[i].blockID > ties[j].blockID
+						}
+						return ties[i].pageOff > ties[j].pageOff
+					})
+				}
+				var badErr error
+				recovered := false
+				for _, rc := range ties {
+					ok, badBlock, err := validateAndCommit(runID, rc)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						if badErr == nil {
+							badErr = fmt.Errorf(
+								"%w: run %s generation %d has no valid copy: manifest in block %d page %d references missing or invalid block %d",
+								ErrCorruptData, runID, rc.generation, rc.blockID, rc.pageOff, badBlock,
+							)
+						}
+						continue
+					}
+					bestByRun[runID] = rc
+					recovered = true
+					break
+				}
+				if !recovered {
+					return badErr
+				}
+				continue
 			}
-			if info.epoch > s.recycledMaxEpoch[id] {
-				s.recycledMaxEpoch[id] = info.epoch
+
+			ok, badBlock, err := validateAndCommit(runID, best)
+			if err != nil {
+				return err
 			}
-			if newEpoch >= MaxBlockGen {
+			if !ok {
+				return fmt.Errorf(
+					"%w: run %s generation %d has no valid copy: manifest in block %d page %d references missing or invalid block %d",
+					ErrCorruptData, runID, best.generation, best.blockID, best.pageOff, badBlock,
+				)
+			}
+		}
+		s.nextWriteSeq = maxWriteSeq
+
+		// Reclaim orphan Jumbo blocks whose Manifest never committed or was deleted.
+		for _, jb := range jumboBlocks {
+			if referencedJumbos[jb.BlockID] || suspectJumbos[jb.BlockID] {
+				continue
+			}
+			meta := s.blocks[jb.BlockID]
+			if meta == nil || meta.State != BlockJumbo {
+				continue
+			}
+			if _, err := s.recycleBlockLocked(meta); err != nil {
+				return err
+			}
+			stats.OrphanJumboReclaimed++
+		}
+
+		// Recycle uncommitted torn Jumbo blocks (not referenced by any winning
+		// committed RecManifest) cleanly back to BlockFree.
+		if len(corruptJumbos) > 0 {
+			corruptIDs := make([]uint32, 0, len(corruptJumbos))
+			for id := range corruptJumbos {
+				if !suspectJumbos[id] {
+					corruptIDs = append(corruptIDs, id)
+				}
+			}
+			sort.Slice(corruptIDs, func(i, j int) bool { return corruptIDs[i] < corruptIDs[j] })
+			for _, id := range corruptIDs {
+				info := corruptJumbos[id]
+				if info.epoch == 0 {
+					if err := s.retireBlockIO(id); err != nil {
+						return err
+					}
+					stats.OrphanJumboReclaimed++
+					continue
+				}
+				newEpoch := info.epoch + 1
+				if err := s.recycleBlockIO(id, newEpoch); err != nil {
+					return err
+				}
+				if info.epoch > s.recycledMaxEpoch[id] {
+					s.recycledMaxEpoch[id] = info.epoch
+				}
+				if newEpoch >= MaxBlockGen {
+					if err := s.retireBlockIO(id); err != nil {
+						return err
+					}
+				} else {
+					s.blocks[id] = &blockSlot{
+						BlockMeta: BlockMeta{
+							BlockID:    id,
+							State:      BlockFree,
+							BlockEpoch: newEpoch,
+						},
+					}
+					s.freeBlocks = append(s.freeBlocks, id)
+				}
+				stats.OrphanJumboReclaimed++
+			}
+		}
+
+		// Retire uncommitted or torn-Page-0 block files whose prior BlockEpoch
+		// could not be parsed instead of resetting their BlockEpoch back to 1.
+		if len(uncommittedOrFree) > 0 {
+			freeIDs := make([]uint32, 0, len(uncommittedOrFree))
+			for id := range uncommittedOrFree {
+				if !suspectJumbos[id] {
+					freeIDs = append(freeIDs, id)
+				}
+			}
+			sort.Slice(freeIDs, func(i, j int) bool { return freeIDs[i] < freeIDs[j] })
+			for _, id := range freeIDs {
 				if err := s.retireBlockIO(id); err != nil {
-					return nil, err
+					return err
 				}
-			} else {
-				s.blocks[id] = &blockSlot{
-					BlockMeta: BlockMeta{
-						BlockID:    id,
-						State:      BlockFree,
-						BlockEpoch: newEpoch,
-					},
+			}
+		}
+
+		// Sync directory entries for all recovered files and mark them DirSynced.
+		if err := s.io.SyncDir(s.fs); err != nil {
+			return s.latchHalt(err)
+		}
+		for _, m := range s.blocks {
+			m.DirSynced = true
+		}
+
+		if collectTombTargets {
+			tombTargets = make(map[ulid.ULID][]BlockRef, len(tombstones))
+			for runID := range tombstones {
+				if _, isLive := bestByRun[runID]; isLive {
+					continue
 				}
-				s.freeBlocks = append(s.freeBlocks, id)
+				if owned, ok := s.runBlocks[runID]; ok {
+					refs := make([]BlockRef, 0, owned.len())
+					refs = append(refs, owned.first)
+					refs = append(refs, owned.extra...)
+					tombTargets[runID] = refs
+				}
 			}
-			res.OrphanJumboReclaimed++
+		}
+		return nil
+	}()
+	if err != nil {
+		return RecoverStats{}, nil, nil, err
+	}
+
+	stats.LiveRunsCount = len(bestByRun)
+	stats.TombstonesCount = len(tombstones)
+
+	if onLiveCount != nil {
+		onLiveCount(len(bestByRun))
+	}
+	if onLive != nil {
+		for runID, rc := range bestByRun {
+			isMan := rc.recordType == RecManifest
+			loc := EncodeColdLoc(
+				rc.blockID,
+				rc.pageOff,
+				rc.pageCnt,
+				isMan,
+				epochToBlockGen(rc.blockEpoch),
+			)
+			if err := onLive(RecoveredRun{
+				RunID:      runID,
+				Loc:        loc,
+				Generation: rc.generation,
+				IsManifest: isMan,
+				Summary:    rc.summary,
+			}); err != nil {
+				return stats, nil, nil, err
+			}
+		}
+	}
+	if onDeadTomb != nil {
+		for runID, gen := range tombstones {
+			if _, isLive := bestByRun[runID]; isLive {
+				continue
+			}
+			if err := onDeadTomb(runID, gen); err != nil {
+				return stats, nil, nil, err
+			}
 		}
 	}
 
-	// Retire uncommitted or torn-Page-0 block files whose prior BlockEpoch
-	// could not be parsed instead of resetting their BlockEpoch back to 1.
-	if len(uncommittedOrFree) > 0 {
-		freeIDs := make([]uint32, 0, len(uncommittedOrFree))
-		for id := range uncommittedOrFree {
-			if !suspectJumbos[id] {
-				freeIDs = append(freeIDs, id)
-			}
-		}
-		sort.Slice(freeIDs, func(i, j int) bool { return freeIDs[i] < freeIDs[j] })
-		for _, id := range freeIDs {
-			if err := s.retireBlockIO(id); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Sync directory entries for all recovered files and mark them DirSynced.
-	if err := s.io.SyncDir(s.fs); err != nil {
-		return nil, s.latchHalt(err)
-	}
-	for _, m := range s.blocks {
-		m.DirSynced = true
-	}
-
-	return res, nil
+	return stats, tombTargets, tombstones, nil
 }

@@ -541,7 +541,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 			isRelocTarget: true,
 		}
 		oldAcct.relocPeer = newLoc
-		s.largeRuns[newLoc] = newAcct
+		s.putLargeRunLocked(newLoc, newAcct)
 		s.mu.Unlock()
 		s.writeMu.Unlock()
 
@@ -550,7 +550,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 			s.decLiveBytesByEpochLocked(newBID, newBEpoch, newPCnt)
 			if curNew, ok := s.largeRuns[newLoc]; ok && curNew == newAcct {
 				curNew.relocPeer = 0
-				delete(s.largeRuns, newLoc)
+				s.deleteLargeRunLocked(newLoc)
 			}
 			if curOld, ok := s.largeRuns[oldLoc]; ok && curOld == oldAcct {
 				curOld.relocPeer = 0
@@ -567,7 +567,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		s.decLiveBytesByEpochLocked(targetID, oldEpoch, e.PageCnt)
 		if curOld, ok := s.largeRuns[oldLoc]; ok && curOld == oldAcct {
 			curOld.relocPeer = 0
-			delete(s.largeRuns, oldLoc)
+			s.deleteLargeRunLocked(oldLoc)
 		}
 		if curNew, ok := s.largeRuns[newLoc]; ok && curNew == newAcct {
 			curNew.relocPeer = 0
@@ -809,7 +809,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 					isRelocTarget: true,
 				}
 				oldAcct.relocPeer = newManLoc
-				s.largeRuns[newManLoc] = newAcct
+				s.putLargeRunLocked(newManLoc, newAcct)
 				s.mu.Unlock()
 			}
 			s.writeMu.Unlock()
@@ -822,7 +822,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 				s.decLiveBytesByEpochLocked(targetID, oldEpoch, e.PageCnt)
 				if curOld, ok := s.largeRuns[curManLoc]; ok && curOld == oldAcct {
 					curOld.relocPeer = 0
-					delete(s.largeRuns, curManLoc)
+					s.deleteLargeRunLocked(curManLoc)
 				}
 				if curNew, ok := s.largeRuns[newManLoc]; ok && curNew == newAcct {
 					curNew.relocPeer = 0
@@ -848,7 +848,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 				s.decLiveBytesByEpochLocked(newMBID, newMEpoch, newMPCnt)
 				if curNew, ok := s.largeRuns[newManLoc]; ok && curNew == newAcct {
 					curNew.relocPeer = 0
-					delete(s.largeRuns, newManLoc)
+					s.deleteLargeRunLocked(newManLoc)
 				}
 				if curOld, ok := s.largeRuns[curManLoc]; ok && curOld == oldAcct {
 					curOld.relocPeer = 0

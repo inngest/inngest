@@ -1960,69 +1960,22 @@ func (e *Engine) recoverFromDisk() error {
 }
 
 func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
-	rec, err := e.cold.Recover()
-	if err != nil {
-		return nil, false, err
-	}
+	var (
+		coldFlushedLSN    map[ulid.ULID]uint64
+		legacyRuns        []cold.RecoveredRun
+		hasColdTombstones bool
+	)
+	spPtr := e.index.sprigs.Load()
 
-	// 1. Re-populate recovered live cold runs from their block footer summaries.
-	// Only legacy blocks lacking a valid footer summary read their metadata in
-	// one coalesced batch.
-	type recoveredLive struct {
-		rr  cold.RecoveredRun
-		sum coldSummary
-	}
-	lives := make([]recoveredLive, 0, len(rec.LiveRuns))
-	var metaIdx []int
-	for _, rr := range rec.LiveRuns {
-		sum, ok := decodeColdSummary(&rr.Summary)
-		if !ok {
-			metaIdx = append(metaIdx, len(lives))
-		}
-		lives = append(lives, recoveredLive{
-			rr:  rr,
-			sum: sum,
-		})
-	}
-	if len(metaIdx) > 0 {
-		locs := make([]cold.ColdLoc, len(metaIdx))
-		for i, li := range metaIdx {
-			locs[i] = lives[li].rr.Loc
-		}
-		rawMetas, err := e.cold.ReadMetadataBatch(locs)
-		if err != nil {
-			return nil, false, fmt.Errorf("read cold metadata batch (%d runs): %w", len(locs), err)
-		}
-		if len(rawMetas) != len(locs) {
-			return nil, false, fmt.Errorf("read cold metadata batch: got %d entries, want %d", len(rawMetas), len(locs))
-		}
-		for i, li := range metaIdx {
-			item := &lives[li]
-			if rawMetas[i] == nil {
-				return nil, false, fmt.Errorf("read cold metadata for %s: nil metadata", item.rr.RunID)
-			}
-			cm, err := decodeColdMetaBytes(rawMetas[i].MetaBytes)
-			if err != nil {
-				return nil, false, fmt.Errorf("decode cold metadata for %s: %w", item.rr.RunID, err)
-			}
-			item.sum = newColdSummary(item.rr.RunID, cm, e.keyTTL.Milliseconds())
-		}
-		e.recovery.coldMetaReads += len(metaIdx)
-	}
-
-	coldFlushedLSN := make(map[ulid.ULID]uint64, len(lives))
-	for _, item := range lives {
-		rr := item.rr
-		sum := &item.sum
-
+	insertRecovered := func(rr cold.RecoveredRun, sum *coldSummary) error {
 		sp, bi, ok := e.index.tryLockSprig(rr.RunID)
 		if !ok {
-			return nil, false, ErrEngineClosed
+			return ErrEngineClosed
 		}
 		slot, err := sp.allocSlotLocked(0, e.index.tombstoneTTLSec)
 		if err != nil {
 			sp.mu.Unlock()
-			return nil, false, err
+			return err
 		}
 		gen := rr.Generation
 		if gen == 0 {
@@ -2050,26 +2003,70 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 		if sum.flushedLSN > 0 {
+			if coldFlushedLSN == nil {
+				coldFlushedLSN = make(map[ulid.ULID]uint64)
+			}
 			coldFlushedLSN[rr.RunID] = sum.flushedLSN
 			advanceAtomicMax(&e.coldMaxFlushedLSN, sum.flushedLSN)
 		}
+		return nil
 	}
 
-	// 2. Track recovered cold tombstones WITHOUT inserting them into RunIndex
-	// slots so reopening with the exact same WithMaxRuns never hits ErrIndexFull
-	// even after millions of historical cold deletes.
-	hasColdTombstones := false
-	spPtr := e.index.sprigs.Load()
-	for runID := range rec.Tombstones {
-		if _, isLive := rec.LiveRuns[runID]; isLive {
-			continue
+	// Stream recovered live runs directly into RunIndex without allocating an
+	// intermediate map[ulid.ULID]cold.RecoveredRun or staging slice. Only legacy
+	// blocks lacking a valid footer summary are deferred to one ReadMetadataBatch.
+	_, err := e.cold.RecoverInto(
+		func(rr cold.RecoveredRun) error {
+			sum, ok := decodeColdSummary(&rr.Summary)
+			if !ok {
+				legacyRuns = append(legacyRuns, rr)
+				return nil
+			}
+			return insertRecovered(rr, &sum)
+		},
+		func(runID ulid.ULID, _ uint32) error {
+			// Track recovered cold tombstones WITHOUT inserting them into RunIndex
+			// slots so reopening with the exact same WithMaxRuns never hits
+			// ErrIndexFull even after millions of historical cold deletes.
+			hasColdTombstones = true
+			if spPtr != nil {
+				sprigs := *spPtr
+				si := e.index.SprigFor(runID)
+				sprigs[si].earlyTombEvicted.Store(true)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if len(legacyRuns) > 0 {
+		locs := make([]cold.ColdLoc, len(legacyRuns))
+		for i, rr := range legacyRuns {
+			locs[i] = rr.Loc
 		}
-		hasColdTombstones = true
-		if spPtr != nil {
-			sprigs := *spPtr
-			si := e.index.SprigFor(runID)
-			sprigs[si].earlyTombEvicted.Store(true)
+		rawMetas, err := e.cold.ReadMetadataBatch(locs)
+		if err != nil {
+			return nil, false, fmt.Errorf("read cold metadata batch (%d runs): %w", len(locs), err)
 		}
+		if len(rawMetas) != len(locs) {
+			return nil, false, fmt.Errorf("read cold metadata batch: got %d entries, want %d", len(rawMetas), len(locs))
+		}
+		for i, rr := range legacyRuns {
+			if rawMetas[i] == nil {
+				return nil, false, fmt.Errorf("read cold metadata for %s: nil metadata", rr.RunID)
+			}
+			cm, err := decodeColdMetaBytes(rawMetas[i].MetaBytes)
+			if err != nil {
+				return nil, false, fmt.Errorf("decode cold metadata for %s: %w", rr.RunID, err)
+			}
+			sum := newColdSummary(rr.RunID, cm, e.keyTTL.Milliseconds())
+			if err := insertRecovered(rr, &sum); err != nil {
+				return nil, false, err
+			}
+		}
+		e.recovery.coldMetaReads += len(legacyRuns)
 	}
 
 	return coldFlushedLSN, hasColdTombstones, nil

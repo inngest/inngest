@@ -171,6 +171,11 @@ func encodeStepFrame(step ColdStep) ([]byte, error) {
 		return nil, ErrCorruptData
 	}
 	buf := make([]byte, stepFrameSize(step))
+	encodeStepFrameInto(buf, step)
+	return buf, nil
+}
+
+func encodeStepFrameInto(buf []byte, step ColdStep) int {
 	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(step.ID)))
 	copy(buf[2:2+len(step.ID)], step.ID)
 	off := 2 + len(step.ID)
@@ -179,7 +184,7 @@ func encodeStepFrame(step ColdStep) ([]byte, error) {
 	copy(buf[off:off+len(step.Data)], step.Data)
 	off += len(step.Data)
 	binary.LittleEndian.PutUint32(buf[off:off+4], crc32c(buf[:off]))
-	return buf, nil
+	return off + 4
 }
 
 func decodeStepFrame(buf []byte) (string, []byte, error) {
@@ -207,15 +212,18 @@ func decodeStepFrame(buf []byte) (string, []byte, error) {
 	return id, data, nil
 }
 
-func encodeStackIDs(ids []string) ([]byte, error) {
+func stackIDsEncodedSize(ids []string) (int, error) {
 	total := 4
 	for _, id := range ids {
 		if len(id) > math.MaxUint16 {
-			return nil, ErrCorruptData
+			return 0, ErrCorruptData
 		}
 		total += 2 + len(id)
 	}
-	buf := make([]byte, total)
+	return total, nil
+}
+
+func encodeStackIDsInto(buf []byte, ids []string) int {
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(ids)))
 	off := 4
 	for _, id := range ids {
@@ -224,6 +232,16 @@ func encodeStackIDs(ids []string) ([]byte, error) {
 		copy(buf[off:off+len(id)], id)
 		off += len(id)
 	}
+	return off
+}
+
+func encodeStackIDs(ids []string) ([]byte, error) {
+	total, err := stackIDsEncodedSize(ids)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, total)
+	encodeStackIDsInto(buf, ids)
 	return buf, nil
 }
 
@@ -383,38 +401,41 @@ func shouldUseNormalRun(data *ColdRunData) (bool, error) {
 	return true, nil
 }
 
-// encodeNormalRunPayload serializes a ColdRunData into Layout 1 RecNormalRun
-// payload bytes (without the 112-byte RecordHeader).
-func encodeNormalRunPayload(data *ColdRunData) ([]byte, error) {
-	stackBytes, err := encodeStackIDs(data.StackIDs)
+// normalRunPayloadSize validates data and returns the exact encoded byte length
+// of a Layout 1 RecNormalRun payload (without the 112-byte RecordHeader).
+func normalRunPayloadSize(data *ColdRunData) (int, error) {
+	stackLen, err := stackIDsEncodedSize(data.StackIDs)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-
-	stepDir := make([]StepDirEntry, 0, len(data.Steps))
-	var stepsBytes []byte
+	stepsLen := 0
 	for _, st := range data.Steps {
-		frame, err := encodeStepFrame(st)
-		if err != nil {
-			return nil, err
+		if len(st.Data) > MaxStepBytes {
+			return 0, ErrStepTooLarge
 		}
-		stepDir = append(stepDir, StepDirEntry{
-			StepIDHash:  xxhash.Sum64String(st.ID),
-			SegIdx:      0,
-			OffsetInSeg: uint32(len(stepsBytes)),
-			Len:         uint32(len(frame)),
-			CRC32C:      crc32c(frame),
-			StackIndex:  st.StackIndex,
-			Flags:       st.Flags,
-		})
-		stepsBytes = append(stepsBytes, frame...)
+		if len(st.ID) > math.MaxUint16 {
+			return 0, ErrCorruptData
+		}
+		stepsLen += stepFrameSize(st)
 	}
-	sortStepDir(stepDir)
+	return NeedleHeaderSize +
+		len(data.MetaBytes) +
+		len(data.DeferBytes) +
+		len(data.StepInBytes) +
+		len(data.EventsBytes) +
+		stackLen +
+		len(data.Steps)*StepDirEntrySize +
+		stepsLen, nil
+}
 
-	stepDirBytes := make([]byte, len(stepDir)*StepDirEntrySize)
-	for i, e := range stepDir {
-		encodeStepDirEntry(stepDirBytes[i*StepDirEntrySize:], e)
+// encodeNormalRunPayloadInto serializes data directly into dst (whose length
+// must equal normalRunPayloadSize(data)) with zero intermediate payload copies.
+func encodeNormalRunPayloadInto(dst []byte, data *ColdRunData) error {
+	stackLen, err := stackIDsEncodedSize(data.StackIDs)
+	if err != nil {
+		return err
 	}
+	stepDirLen := len(data.Steps) * StepDirEntrySize
 
 	metaPages := pagesForBytes(RecordHeaderSize + NeedleHeaderSize + len(data.MetaBytes))
 	off := NeedleHeaderSize + len(data.MetaBytes)
@@ -437,27 +458,73 @@ func encodeNormalRunPayload(data *ColdRunData) ([]byte, error) {
 	off += len(data.EventsBytes)
 
 	nh.StackOff = uint32(off)
-	nh.StackLen = uint32(len(stackBytes))
-	off += len(stackBytes)
+	nh.StackLen = uint32(stackLen)
+	off += stackLen
 
 	nh.StepDirOff = uint32(off)
-	nh.StepDirLen = uint32(len(stepDirBytes))
-	off += len(stepDirBytes)
+	nh.StepDirLen = uint32(stepDirLen)
+	off += stepDirLen
 
 	nh.StepsOff = uint32(off)
-	nh.StepsLen = uint32(len(stepsBytes))
-	nh.StepCount = uint32(len(stepDir))
-	off += len(stepsBytes)
+	nh.StepCount = uint32(len(data.Steps))
 
-	payload := make([]byte, off)
-	copy(payload[NeedleHeaderSize:NeedleHeaderSize+len(data.MetaBytes)], data.MetaBytes)
-	copy(payload[nh.DeferOff:nh.DeferOff+nh.DeferLen], data.DeferBytes)
-	copy(payload[nh.StepInOff:nh.StepInOff+nh.StepInLen], data.StepInBytes)
-	copy(payload[nh.EventsOff:nh.EventsOff+nh.EventsLen], data.EventsBytes)
-	copy(payload[nh.StackOff:nh.StackOff+nh.StackLen], stackBytes)
-	copy(payload[nh.StepDirOff:nh.StepDirOff+nh.StepDirLen], stepDirBytes)
-	copy(payload[nh.StepsOff:nh.StepsOff+nh.StepsLen], stepsBytes)
-	encodeNeedleHeader(payload[0:NeedleHeaderSize], nh, data.MetaBytes)
+	var stepDirStack [32]StepDirEntry
+	var stepDir []StepDirEntry
+	if len(data.Steps) <= len(stepDirStack) {
+		stepDir = stepDirStack[:0]
+	} else {
+		stepDir = make([]StepDirEntry, 0, len(data.Steps))
+	}
+
+	stepRelOff := 0
+	for _, st := range data.Steps {
+		if len(st.Data) > MaxStepBytes {
+			return ErrStepTooLarge
+		}
+		if len(st.ID) > math.MaxUint16 {
+			return ErrCorruptData
+		}
+		fsize := stepFrameSize(st)
+		frame := dst[off+stepRelOff : off+stepRelOff+fsize]
+		encodeStepFrameInto(frame, st)
+		stepDir = append(stepDir, StepDirEntry{
+			StepIDHash:  xxhash.Sum64String(st.ID),
+			SegIdx:      0,
+			OffsetInSeg: uint32(stepRelOff),
+			Len:         uint32(fsize),
+			CRC32C:      crc32c(frame),
+			StackIndex:  st.StackIndex,
+			Flags:       st.Flags,
+		})
+		stepRelOff += fsize
+	}
+	nh.StepsLen = uint32(stepRelOff)
+
+	sortStepDir(stepDir)
+	for i, e := range stepDir {
+		encodeStepDirEntry(dst[int(nh.StepDirOff)+i*StepDirEntrySize:], e)
+	}
+
+	copy(dst[NeedleHeaderSize:NeedleHeaderSize+len(data.MetaBytes)], data.MetaBytes)
+	copy(dst[nh.DeferOff:nh.DeferOff+nh.DeferLen], data.DeferBytes)
+	copy(dst[nh.StepInOff:nh.StepInOff+nh.StepInLen], data.StepInBytes)
+	copy(dst[nh.EventsOff:nh.EventsOff+nh.EventsLen], data.EventsBytes)
+	encodeStackIDsInto(dst[nh.StackOff:nh.StackOff+nh.StackLen], data.StackIDs)
+	encodeNeedleHeader(dst[0:NeedleHeaderSize], nh, data.MetaBytes)
+	return nil
+}
+
+// encodeNormalRunPayload serializes a ColdRunData into Layout 1 RecNormalRun
+// payload bytes (without the 112-byte RecordHeader).
+func encodeNormalRunPayload(data *ColdRunData) ([]byte, error) {
+	total, err := normalRunPayloadSize(data)
+	if err != nil {
+		return nil, err
+	}
+	payload := make([]byte, total)
+	if err := encodeNormalRunPayloadInto(payload, data); err != nil {
+		return nil, err
+	}
 	return payload, nil
 }
 

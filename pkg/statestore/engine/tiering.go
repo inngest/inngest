@@ -487,11 +487,11 @@ func decodeColdSubRecords(src []byte) ([]coldSubRecordEntry, error) {
 	return out, nil
 }
 
-func (e *Engine) extractColdSubRecordsFromHotLocked(hdr *hotRunHeader, hint uint32) ([]byte, error) {
+func (e *Engine) extractColdSubRecordsFromHotOffLock(hdr *hotRunHeader, hint uint32) ([]byte, error) {
 	if hdr.DefersHandle == InvalidHandle {
 		return []byte{}, nil
 	}
-	buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+	buf, err := readBlobChainView(e.alloc, hdr.DefersHandle, hint)
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +503,7 @@ func (e *Engine) extractColdSubRecordsFromHotLocked(hdr *hotRunHeader, hint uint
 	for _, sr := range stored {
 		var payload []byte
 		if sr.PayloadHandle != InvalidHandle {
-			inBytes, err := readBlobChain(e.alloc, sr.PayloadHandle, hint)
+			inBytes, err := readBlobChainView(e.alloc, sr.PayloadHandle, hint)
 			if err != nil {
 				return nil, err
 			}
@@ -523,31 +523,41 @@ func (e *Engine) extractColdSubRecordsFromHotLocked(hdr *hotRunHeader, hint uint
 	return encodeColdSubRecords(entries)
 }
 
-// extractHotStepsLocked extracts all framed steps from headChunk / StepHeadHandle
-// as cold.ColdStep slices in deterministic insertion order.
-func (e *Engine) extractHotStepsLocked(headChunk []byte, hdr *hotRunHeader, stackIDs []string, hint uint32) ([]cold.ColdStep, error) {
-	stackIdxByID := make(map[string]uint16, len(stackIDs))
-	for i, sid := range stackIDs {
-		if _, exists := stackIdxByID[sid]; !exists {
-			if i <= math.MaxUint16 {
-				stackIdxByID[sid] = uint16(i)
-			} else {
-				stackIdxByID[sid] = math.MaxUint16
+// extractHotStepsOffLock extracts all framed steps from a TierFlushing run's
+// immutable headChunk / StepHeadHandle as zero-copy cold.ColdStep views in
+// deterministic insertion order. Callers must keep the run in TierFlushing
+// under lifecycleMu.RLock until cold serialization completes.
+func (e *Engine) extractHotStepsOffLock(headChunk []byte, hdr *hotRunHeader, stackIDs []string, hint uint32) ([]cold.ColdStep, error) {
+	var stackIdxByID map[string]uint16
+	if len(stackIDs) > 0 {
+		stackIdxByID = make(map[string]uint16, len(stackIDs))
+		for i, sid := range stackIDs {
+			if _, exists := stackIdxByID[sid]; !exists {
+				if i <= math.MaxUint16 {
+					stackIdxByID[sid] = uint16(i)
+				} else {
+					stackIdxByID[sid] = math.MaxUint16
+				}
 			}
 		}
 	}
 
 	var out []cold.ColdStep
+	if hdr.StepCount > 0 {
+		out = make([]cold.ColdStep, 0, hdr.StepCount)
+	}
 	appendStep := func(sid string, data []byte) {
 		idx, ok := stackIdxByID[sid]
 		if !ok {
 			idx = math.MaxUint16
 		}
-		cp := make([]byte, len(data))
-		copy(cp, data)
+		var view []byte
+		if len(data) > 0 {
+			view = data[:len(data):len(data)]
+		}
 		out = append(out, cold.ColdStep{
 			ID:         sid,
-			Data:       cp,
+			Data:       view,
 			StackIndex: idx,
 		})
 	}
@@ -665,27 +675,29 @@ func (e *Engine) extractHotStepsLocked(headChunk []byte, hdr *hotRunHeader, stac
 	return out, nil
 }
 
-func (e *Engine) extractRawMetaAuxPendingInboxLocked(headChunk []byte, hdr *hotRunHeader, hint uint32) (metaAux, pending, inbox []byte, err error) {
+func (e *Engine) extractRawMetaAuxPendingInboxOffLock(headChunk []byte, hdr *hotRunHeader, hint uint32) (metaAux, pending, inbox []byte, err error) {
 	if hdr.MetaAuxHandle != InvalidHandle {
-		metaAux, err = readBlobChain(e.alloc, hdr.MetaAuxHandle, hint)
+		metaAux, err = readBlobChainView(e.alloc, hdr.MetaAuxHandle, hint)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	} else if hdr.InlineMetaAuxLen > 0 {
-		metaAux = append([]byte(nil), headChunk[hotRunHeaderSize:hotRunHeaderSize+int(hdr.InlineMetaAuxLen)]...)
+		end := hotRunHeaderSize + int(hdr.InlineMetaAuxLen)
+		metaAux = headChunk[hotRunHeaderSize:end:end]
 	}
 
 	if hdr.PendingHandle != InvalidHandle {
-		pending, err = readBlobChain(e.alloc, hdr.PendingHandle, hint)
+		pending, err = readBlobChainView(e.alloc, hdr.PendingHandle, hint)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	} else if hdr.InlinePendingLen > 0 {
-		pending = append([]byte(nil), headChunk[len(headChunk)-int(hdr.InlinePendingLen):]...)
+		start := len(headChunk) - int(hdr.InlinePendingLen)
+		pending = headChunk[start:len(headChunk):len(headChunk)]
 	}
 
 	if hdr.InboxHandle != InvalidHandle {
-		inbox, err = readBlobChain(e.alloc, hdr.InboxHandle, hint)
+		inbox, err = readBlobChainView(e.alloc, hdr.InboxHandle, hint)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -700,44 +712,59 @@ func runCreatedAtMS(runID ulid.ULID, lastTouchSec uint32) int64 {
 	return int64(lastTouchSec) * 1000
 }
 
-func (e *Engine) buildColdRunDataLocked(
-	headChunk []byte,
-	hdr *hotRunHeader,
+// buildColdRunDataOffLock builds a cold.ColdRunData referencing immutable
+// TierFlushing hot chunks directly (zero-copy for inline and single-chunk
+// blobs/steps) completely off sp.mu. Callers must hold lifecycleMu.RLock and
+// keep the run in TierFlushing until cold.WriteRun / cold.WriteRunsBatch finishes.
+func (e *Engine) buildColdRunDataOffLock(
+	hotHandle SlabHandle,
 	lastTouchSec uint32,
 	gen uint32,
 	flushedLSN uint64,
 	hint uint32,
 ) (*cold.ColdRunData, error) {
-	metaAux, pendingBytes, inboxBytes, err := e.extractRawMetaAuxPendingInboxLocked(headChunk, hdr, hint)
+	if hotHandle == InvalidHandle {
+		return nil, ErrCorruptFrame
+	}
+	headChunk, err := e.alloc.SliceHint(hotHandle, hint)
 	if err != nil {
 		return nil, err
 	}
-	deferBytes, err := e.extractColdSubRecordsFromHotLocked(hdr, hint)
+	hdr, err := decodeHotRunHeader(headChunk)
+	if err != nil {
+		return nil, err
+	}
+	metaAux, pendingBytes, inboxBytes, err := e.extractRawMetaAuxPendingInboxOffLock(headChunk, &hdr, hint)
+	if err != nil {
+		return nil, err
+	}
+	deferBytes, err := e.extractColdSubRecordsFromHotOffLock(&hdr, hint)
 	if err != nil {
 		return nil, err
 	}
 	var stepInBytes []byte
 	if hdr.StepInputsHandle != InvalidHandle {
-		stepInBytes, err = readBlobChain(e.alloc, hdr.StepInputsHandle, hint)
+		stepInBytes, err = readBlobChainView(e.alloc, hdr.StepInputsHandle, hint)
 		if err != nil {
 			return nil, err
 		}
 	}
 	var eventsBytes []byte
 	if hdr.EventsHandle != InvalidHandle {
-		eventsBytes, err = readBlobChain(e.alloc, hdr.EventsHandle, hint)
+		eventsBytes, err = readBlobChainView(e.alloc, hdr.EventsHandle, hint)
 		if err != nil {
 			return nil, err
 		}
 	} else if hdr.InlineEventsLen > 0 {
 		off := hotRunHeaderSize + int(hdr.InlineMetaAuxLen)
-		eventsBytes = append([]byte(nil), headChunk[off:off+int(hdr.InlineEventsLen)]...)
+		end := off + int(hdr.InlineEventsLen)
+		eventsBytes = headChunk[off:end:end]
 	}
-	stackIDs, err := e.readStackFromHeadLocked(headChunk, hdr, hint)
+	stackIDs, err := e.readStackFromHeadLocked(headChunk, &hdr, hint)
 	if err != nil {
 		return nil, err
 	}
-	steps, err := e.extractHotStepsLocked(headChunk, hdr, stackIDs, hint)
+	steps, err := e.extractHotStepsOffLock(headChunk, &hdr, stackIDs, hint)
 	if err != nil {
 		return nil, err
 	}
@@ -800,26 +827,36 @@ type hotDeltaSnapshot struct {
 	deltaSteps []cold.ColdStep
 }
 
-func (e *Engine) extractHotDeltaSnapshotLocked(
-	headChunk []byte,
-	hdr *hotRunHeader,
+func (e *Engine) extractHotDeltaSnapshotOffLock(
+	hotHandle SlabHandle,
 	lastTouchSec uint32,
 	flushedLSN uint64,
 	hint uint32,
 ) (*hotDeltaSnapshot, error) {
-	metaAux, pendingBytes, inboxBytes, err := e.extractRawMetaAuxPendingInboxLocked(headChunk, hdr, hint)
+	if hotHandle == InvalidHandle {
+		return nil, ErrCorruptFrame
+	}
+	headChunk, err := e.alloc.SliceHint(hotHandle, hint)
 	if err != nil {
 		return nil, err
 	}
-	deferBytes, err := e.extractColdSubRecordsFromHotLocked(hdr, hint)
+	hdr, err := decodeHotRunHeader(headChunk)
 	if err != nil {
 		return nil, err
 	}
-	deltaStack, err := e.readStackFromHeadLocked(headChunk, hdr, hint)
+	metaAux, pendingBytes, inboxBytes, err := e.extractRawMetaAuxPendingInboxOffLock(headChunk, &hdr, hint)
 	if err != nil {
 		return nil, err
 	}
-	deltaSteps, err := e.extractHotStepsLocked(headChunk, hdr, deltaStack, hint)
+	deferBytes, err := e.extractColdSubRecordsFromHotOffLock(&hdr, hint)
+	if err != nil {
+		return nil, err
+	}
+	deltaStack, err := e.readStackFromHeadLocked(headChunk, &hdr, hint)
+	if err != nil {
+		return nil, err
+	}
+	deltaSteps, err := e.extractHotStepsOffLock(headChunk, &hdr, deltaStack, hint)
 	if err != nil {
 		return nil, err
 	}
@@ -1020,32 +1057,15 @@ func (e *Engine) flushRunWithOpts(
 			flushedLSN = lastMutLSN
 		}
 
-		_, headChunk, err := e.hotHeadLocked(ent, hint)
-		if err != nil {
+		// Capture hotHandle and transition to TierFlushing BEFORE releasing sp.mu
+		// so all hot chunk reads and serialization happen completely off the sprig
+		// lock while TierFlushing blocks concurrent mutators (and keeps hot chunks
+		// immutable for concurrent readers and this flush).
+		hotHandle := SlabHandle(ent.HotHandle)
+		if hotHandle == InvalidHandle {
 			sp.mu.Unlock()
 			e.cold.UnpinBlocks(pinnedIDs)
-			return false, err
-		}
-		hdr, err := decodeHotRunHeader(headChunk)
-		if err != nil {
-			sp.mu.Unlock()
-			e.cold.UnpinBlocks(pinnedIDs)
-			return false, err
-		}
-
-		var (
-			runData   *cold.ColdRunData
-			deltaSnap *hotDeltaSnapshot
-		)
-		if prevTier == TierHot {
-			runData, err = e.buildColdRunDataLocked(headChunk, &hdr, lastTouchSec, coldVer, flushedLSN, hint)
-		} else {
-			deltaSnap, err = e.extractHotDeltaSnapshotLocked(headChunk, &hdr, lastTouchSec, flushedLSN, hint)
-		}
-		if err != nil {
-			sp.mu.Unlock()
-			e.cold.UnpinBlocks(pinnedIDs)
-			return false, err
+			return false, ErrCorruptFrame
 		}
 
 		// Record the local cold record version in SlotSyncMeta without mutating
@@ -1054,11 +1074,21 @@ func (e *Engine) flushRunWithOpts(
 		ent.TierState = TierFlushing
 		sp.mu.Unlock()
 
+		var (
+			runData   *cold.ColdRunData
+			deltaSnap *hotDeltaSnapshot
+			writeErr  error
+		)
+		if prevTier == TierHot {
+			runData, writeErr = e.buildColdRunDataOffLock(hotHandle, lastTouchSec, coldVer, flushedLSN, hint)
+		} else {
+			deltaSnap, writeErr = e.extractHotDeltaSnapshotOffLock(hotHandle, lastTouchSec, flushedLSN, hint)
+		}
+
 		// Ensure this run's flushedLSN is durable in the WAL and the commit
 		// point is durably persisted in wal.ckpt before writing to cold so cold
 		// state never overtakes WAL durability or the persisted commit point.
-		var writeErr error
-		if e.wal != nil && flushedLSN > e.shardDurableLSN() {
+		if writeErr == nil && e.wal != nil && flushedLSN > e.shardDurableLSN() {
 			writeErr = e.wal.Flush()
 		}
 		if writeErr == nil && e.wal != nil && commitPoint > 0 {
@@ -1353,8 +1383,14 @@ func (e *Engine) flushRunsBatch(
 			continue
 		}
 
-		// TierHot: snapshot under sprig lock, and flush the current chunk
-		// before marking this run TierFlushing if adding it would exceed 1 MiB.
+		// TierHot: capture hotHandle and transition to TierFlushing under sp.mu,
+		// then build ColdRunData completely off the sprig lock.
+		hotHandle := SlabHandle(ent.HotHandle)
+		if hotHandle == InvalidHandle {
+			sp.mu.Unlock()
+			_ = flushChunk()
+			return flushed, ErrCorruptFrame
+		}
 		gen := ent.Generation
 		coldVer := e.nextColdWriteVer(runID, 0, gen)
 		lastTouchSec := ent.LastTouchSec
@@ -1362,35 +1398,41 @@ func (e *Engine) flushRunsBatch(
 		if e.wal != nil {
 			flushedLSN = lastMutLSN
 		}
-		_, headChunk, err := e.hotHeadLocked(ent, hint)
-		if err != nil {
-			sp.mu.Unlock()
-			_ = flushChunk()
-			return flushed, err
+		sp.syncMeta[slot].setColdBlockVer(coldVer)
+		ent.TierState = TierFlushing
+		sp.mu.Unlock()
+
+		item := stagedItem{
+			runID:      runID,
+			hint:       hint,
+			gen:        gen,
+			coldVer:    coldVer,
+			flushedLSN: flushedLSN,
 		}
-		hdr, err := decodeHotRunHeader(headChunk)
-		if err != nil {
-			sp.mu.Unlock()
-			_ = flushChunk()
-			return flushed, err
+		revertItem := func() {
+			if rsp, rbi, rok := e.index.tryLockSprig(item.runID); rok {
+				if rslot, rent, rfound := rsp.findLocked(rbi, item.runID); rfound &&
+					rent.TierState == TierFlushing && rent.Generation == item.gen && rent.ColdLoc == 0 {
+					rent.TierState = TierHot
+					rsp.syncMeta[rslot].setColdBlockVer(0)
+				}
+				rsp.mu.Unlock()
+			}
+			e.notifyFlushDone()
 		}
-		runData, err := e.buildColdRunDataLocked(headChunk, &hdr, lastTouchSec, coldVer, flushedLSN, hint)
+
+		runData, err := e.buildColdRunDataOffLock(hotHandle, lastTouchSec, coldVer, flushedLSN, hint)
 		if err != nil {
-			sp.mu.Unlock()
+			revertItem()
 			_ = flushChunk()
 			return flushed, err
 		}
 		estPages := estColdRunPages(runData)
 		if len(batch) > 0 && batchPages+estPages > coldFlushChunkMaxPages {
-			sp.mu.Unlock()
 			if err := flushChunk(); err != nil {
+				revertItem()
 				return flushed, err
 			}
-			if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
-				break
-			}
-			i--
-			continue
 		}
 		if e.wal != nil && flushedLSN > walDurable {
 			walDurable = e.shardDurableLSN()
@@ -1398,20 +1440,10 @@ func (e *Engine) flushRunsBatch(
 				chunkNeedsWALFlush = true
 			}
 		}
-		sp.syncMeta[slot].setColdBlockVer(coldVer)
-		ent.TierState = TierFlushing
-		sp.mu.Unlock()
-
 		if commitPoint > chunkCommitPoint {
 			chunkCommitPoint = commitPoint
 		}
-		batch = append(batch, stagedItem{
-			runID:      runID,
-			hint:       hint,
-			gen:        gen,
-			coldVer:    coldVer,
-			flushedLSN: flushedLSN,
-		})
+		batch = append(batch, item)
 		datas = append(datas, runData)
 		batchPages += estPages
 
