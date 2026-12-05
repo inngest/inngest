@@ -3,6 +3,7 @@ package tcp
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
 	"sync"
@@ -631,5 +632,115 @@ func TestTransportMetricsConcurrentRace(t *testing.T) {
 	}
 	if snap.Connections != 6 {
 		t.Fatalf("expected 6 active connections (4 ctrl + 2 bulk), got %d", snap.Connections)
+	}
+}
+
+func TestTransportMetricsOverloaded(t *testing.T) {
+	const (
+		normalMsgID  = uint8(50)
+		pendingCount = 256
+		rejectCount  = 12
+	)
+
+	activeEntered := make(chan struct{}, 1)
+	releaseActive := make(chan struct{})
+
+	srv := New(Config{MaxConcurrentHandlers: 1})
+	addr, err := srv.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if string(payload) == "block" {
+			activeEntered <- struct{}{}
+			select {
+			case <-releaseActive:
+				return msgID, payload, nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		return msgID, payload, nil
+	})
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	cli := New(Config{ControlStreamsPerNode: 1})
+	defer func() { _ = cli.Close() }()
+
+	if _, _, err := cli.Call(context.Background(), addr, normalMsgID, []byte("warm")); err != nil {
+		t.Fatalf("warmup Call: %v", err)
+	}
+
+	activeDone := make(chan error, 1)
+	go func() {
+		_, _, err := cli.Call(context.Background(), addr, normalMsgID, []byte("block"))
+		activeDone <- err
+	}()
+	select {
+	case <-activeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active blocker never entered")
+	}
+
+	pendingCtx, cancelPending := context.WithCancel(context.Background())
+	defer cancelPending()
+	var pendingWG sync.WaitGroup
+	for range pendingCount {
+		pendingWG.Add(1)
+		go func() {
+			defer pendingWG.Done()
+			_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, []byte("p"))
+		}()
+	}
+	waitForPendingCount(t, srv, pendingCount)
+
+	// Baseline snapshot and drain must start at 0 overloaded.
+	if got := srv.MetricsSnapshot().Overloaded; got != 0 {
+		t.Fatalf("initial Overloaded = %d, want 0", got)
+	}
+	_ = srv.DrainMetricDeltas()
+
+	for i := range rejectCount {
+		_, _, err := cli.Call(context.Background(), addr, normalMsgID, []byte("overflow"))
+		if !errors.Is(err, ErrOverloaded) {
+			t.Fatalf("overflow call %d err = %v, want ErrOverloaded", i, err)
+		}
+	}
+
+	snap := srv.MetricsSnapshot()
+	if snap.Overloaded != rejectCount {
+		t.Fatalf("MetricsSnapshot().Overloaded = %d, want %d", snap.Overloaded, rejectCount)
+	}
+
+	// Verify JSON serialization uses the "overloaded" field name.
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal(TransportMetricsSnapshot): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if v, ok := decoded["overloaded"].(float64); !ok || int64(v) != rejectCount {
+		t.Fatalf("json overloaded = %v (ok=%v), want %d", decoded["overloaded"], ok, rejectCount)
+	}
+
+	d1 := srv.DrainMetricDeltas()
+	if d1.Overloaded != rejectCount {
+		t.Fatalf("first DrainMetricDeltas().Overloaded = %d, want %d", d1.Overloaded, rejectCount)
+	}
+	d2 := srv.DrainMetricDeltas()
+	if d2.Overloaded != 0 {
+		t.Fatalf("second DrainMetricDeltas().Overloaded = %d, want 0", d2.Overloaded)
+	}
+	// Draining deltas must not mutate cumulative MetricsSnapshot.
+	if after := srv.MetricsSnapshot().Overloaded; after != rejectCount {
+		t.Fatalf("MetricsSnapshot().Overloaded after drain = %d, want %d", after, rejectCount)
+	}
+
+	close(releaseActive)
+	cancelPending()
+	pendingWG.Wait()
+	if err := <-activeDone; err != nil {
+		t.Fatalf("active blocker err = %v, want nil", err)
 	}
 }

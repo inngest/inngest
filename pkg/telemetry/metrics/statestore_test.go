@@ -272,6 +272,7 @@ func TestStatestoreMetrics(t *testing.T) {
 	}
 
 	require.Len(t, got, len(counters)+len(gauges)+len(histograms))
+	require.Equal(t, "Latency of state store operations in microseconds, tagged by op and shard_kind", got["inngest_statestore_op_duration"].Description)
 }
 
 // TestStatestoreMetricsPrometheusGather verifies that every statestore metric

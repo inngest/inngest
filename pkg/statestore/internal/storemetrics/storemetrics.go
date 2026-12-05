@@ -98,16 +98,21 @@ func (e *Events) Snapshot(ev *Event) map[[2]string]int64 {
 // the overflow bucket.
 const maxBuckets = 32
 
-// maxFlushRecords caps the number of p.Record calls one Hist.Flush executes.
-// When total observations exceed this cap, non-empty buckets are scaled down
-// proportionally so percentiles stay accurate while bounding flush CPU.
-const maxFlushRecords = 4096
+// maxFlushRecords caps the target number of p.Record calls one Hist.Flush
+// executes. When total observations exceed this cap, bucket counts are scaled
+// proportionally using deterministic per-bucket fractional carry so quantiles
+// stay unbiased while bounding flush CPU.
+const maxFlushRecords = 16384
 
 // Hist counts observations in fixed buckets using one atomic add per sample.
 // Callers on the hot path record with no locks and no heap allocations; Flush
 // drains the buckets into a PreparedHistogram configured with the same bounds.
 type Hist struct {
 	counts [maxBuckets]atomic.Int64
+
+	// flushMu protects frac across Flush calls; Observe never acquires it.
+	flushMu sync.Mutex
+	frac    [maxBuckets]float64
 }
 
 // Observe increments the first bucket whose upper bound is at or above v.
@@ -126,9 +131,10 @@ func (h *Hist) Observe(bounds []float64, v int64) {
 // Flush drains all bucket counts and records representative bucket values into
 // p. When total observations are at most maxFlushRecords, every observation is
 // recorded verbatim so bucket counts are exact. When the total exceeds
-// maxFlushRecords, non-empty buckets are scaled proportionally (retaining at
-// least 1 observation per non-empty bucket) to bound CPU while preserving
-// percentile shape. A nil p drains and drops the counts.
+// maxFlushRecords, buckets are scaled proportionally with per-bucket fractional
+// carry across flushes so rare tail outliers are emitted at their true rate
+// rather than amplified by a per-bucket minimum floor. A nil p drains and
+// drops the counts.
 func (h *Hist) Flush(ctx context.Context, bounds []float64, p *metrics.PreparedHistogram) {
 	nBuckets := min(len(bounds)+1, maxBuckets)
 	var snap [maxBuckets]int64
@@ -138,20 +144,97 @@ func (h *Hist) Flush(ctx context.Context, bounds []float64, p *metrics.PreparedH
 		snap[i] = n
 		total += n
 	}
-	if total == 0 || p == nil {
+	if total == 0 {
 		return
 	}
-	flushBuckets(ctx, bounds, snap[:nBuckets], total, p.Record)
+	if p == nil {
+		h.flushMu.Lock()
+		clear(h.frac[:nBuckets])
+		h.flushMu.Unlock()
+		return
+	}
+	var scaled [maxBuckets]int64
+	if total > maxFlushRecords {
+		h.flushMu.Lock()
+		scaleBucketsWithCarry(snap[:nBuckets], total, h.frac[:nBuckets], scaled[:nBuckets])
+		h.flushMu.Unlock()
+	} else {
+		copy(scaled[:nBuckets], snap[:nBuckets])
+	}
+	emitBuckets(ctx, bounds, scaled[:nBuckets], p.Record)
 }
 
 func flushBuckets(ctx context.Context, bounds []float64, counts []int64, total int64, record func(context.Context, int64)) {
-	scale := total > maxFlushRecords
+	var scaled [maxBuckets]int64
+	n := min(len(counts), maxBuckets)
+	scaleBucketsWithCarry(counts[:n], total, nil, scaled[:n])
+	emitBuckets(ctx, bounds, scaled[:n], record)
+}
+
+// scaleBucketsWithCarry scales counts proportionally to maxFlushRecords when
+// total > maxFlushRecords. When carry is non-nil, fractional remainders are
+// accumulated across flushes per bucket so sub-1 tail buckets emit only when
+// their accumulated scaled mass reaches >= 1. When carry is nil, largest-
+// remainder proportional rounding distributes the exact maxFlushRecords budget
+// without artificially flooring sub-1 buckets up to 1.
+func scaleBucketsWithCarry(counts []int64, total int64, carry []float64, out []int64) {
+	if total <= maxFlushRecords {
+		copy(out, counts)
+		return
+	}
+	scale := float64(maxFlushRecords) / float64(total)
+	if carry != nil {
+		for i, n := range counts {
+			if n == 0 {
+				out[i] = 0
+				continue
+			}
+			exact := float64(n)*scale + carry[i]
+			emit := int64(exact)
+			rem := exact - float64(emit)
+			if rem < 0 {
+				rem = 0
+			}
+			carry[i] = rem
+			out[i] = emit
+		}
+		return
+	}
+
+	var rems [maxBuckets]float64
+	var allocated int64
 	for i, n := range counts {
 		if n == 0 {
+			out[i] = 0
 			continue
 		}
-		if scale {
-			n = max(1, int64(float64(n)*float64(maxFlushRecords)/float64(total)))
+		exact := float64(n) * scale
+		emit := int64(exact)
+		out[i] = emit
+		rems[i] = exact - float64(emit)
+		allocated += emit
+	}
+	for leftover := int64(maxFlushRecords) - allocated; leftover > 0; leftover-- {
+		best := -1
+		bestRem := -1.0
+		for i := range counts {
+			if counts[i] > 0 && rems[i] > bestRem {
+				best = i
+				bestRem = rems[i]
+			}
+		}
+		if best < 0 {
+			break
+		}
+		out[best]++
+		rems[best] = -1
+	}
+}
+
+func emitBuckets(ctx context.Context, bounds []float64, counts []int64, record func(context.Context, int64)) {
+	for i, n := range counts {
+		if n <= 0 {
+			continue
 		}
 		v := BucketValue(bounds, i)
 		for range n {

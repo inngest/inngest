@@ -91,9 +91,12 @@ const (
 	controlBufSize = 64 << 10
 	bulkBufSize    = 128 << 10
 
-	controlWriteQueueCap  = 256
-	bulkWriteQueueCap     = 8
-	overloadWriteQueueCap = 256
+	controlWriteQueueCap = 256
+	bulkWriteQueueCap    = 8
+	// maxOverloadQueue caps pending ErrOverloaded replies per server stream
+	// (16,384 * 16 B = 256 KiB). Exceeding it fails the stream instead of
+	// silently dropping replies.
+	maxOverloadQueue = 16384
 
 	maxErrorPayloadBytes = 64 << 10
 )
@@ -168,8 +171,22 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 		timeout = defaultAuthTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	usedCtxDeadline := false
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
+		usedCtxDeadline = true
+	}
+	mapHandshakeIOErr := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if usedCtxDeadline {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return context.DeadlineExceeded
+			}
+		}
+		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
 	}
 	var (
 		deadlineMu   sync.Mutex
@@ -205,18 +222,12 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 	copy(buf[10:], token)
 
 	if _, err := conn.Write(buf); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		return mapHandshakeIOErr(err)
 	}
 
 	var ack [1]byte
 	if _, err := io.ReadFull(conn, ack[:]); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		return mapHandshakeIOErr(err)
 	}
 
 	// Synchronize with AfterFunc before clearing the deadline so a late context

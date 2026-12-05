@@ -49,16 +49,18 @@ type transportStats struct {
 	dials            [dialResultCount]atomic.Int64
 	cancelFramesSent atomic.Int64
 	cancelFramesRecv atomic.Int64
+	overloaded       atomic.Int64
 
 	// drainMu serializes DrainMetricDeltas so periodic OTel/Prometheus export
 	// observes exact counter deltas without resetting cumulative totals read
 	// by MetricsSnapshot or Stats.
-	drainMu        sync.Mutex
-	drainedSent    int64
-	drainedRecv    int64
-	drainedDials   [dialResultCount]int64
-	drainedCanSent int64
-	drainedCanRecv int64
+	drainMu           sync.Mutex
+	drainedSent       int64
+	drainedRecv       int64
+	drainedDials      [dialResultCount]int64
+	drainedCanSent    int64
+	drainedCanRecv    int64
+	drainedOverloaded int64
 }
 
 // counter returns a cache-line-padded byte counter stripe for a new stream.
@@ -107,6 +109,7 @@ type TransportMetricsSnapshot struct {
 	DialsAuthFailed    int64
 	CancelFramesSent   int64
 	CancelFramesRecv   int64
+	Overloaded         int64 `json:"overloaded"`
 	ControlSlotsInUse  int
 	ControlSlotsCap    int
 	ReplSlotsInUse     int
@@ -128,6 +131,7 @@ type TransportMetricDeltas struct {
 	DialsAuthFailed  int64
 	CancelFramesSent int64
 	CancelFramesRecv int64
+	Overloaded       int64
 }
 
 // MetricsSnapshot returns a non-destructive snapshot of cumulative transport
@@ -144,6 +148,7 @@ func (t *Transport) MetricsSnapshot() TransportMetricsSnapshot {
 		DialsAuthFailed:    t.stats.dials[dialAuthFailed].Load(),
 		CancelFramesSent:   t.stats.cancelFramesSent.Load(),
 		CancelFramesRecv:   t.stats.cancelFramesRecv.Load(),
+		Overloaded:         t.stats.overloaded.Load(),
 		ControlSlotsInUse:  len(t.controlHandlerSem),
 		ControlSlotsCap:    cap(t.controlHandlerSem),
 		ReplSlotsInUse:     len(t.replHandlerSem),
@@ -170,6 +175,7 @@ func (t *Transport) DrainMetricDeltas() TransportMetricDeltas {
 	}
 	canSent := s.cancelFramesSent.Load()
 	canRecv := s.cancelFramesRecv.Load()
+	overloaded := s.overloaded.Load()
 
 	deltas := TransportMetricDeltas{
 		SentBytes:        sent - s.drainedSent,
@@ -180,6 +186,7 @@ func (t *Transport) DrainMetricDeltas() TransportMetricDeltas {
 		DialsAuthFailed:  dials[dialAuthFailed] - s.drainedDials[dialAuthFailed],
 		CancelFramesSent: canSent - s.drainedCanSent,
 		CancelFramesRecv: canRecv - s.drainedCanRecv,
+		Overloaded:       overloaded - s.drainedOverloaded,
 	}
 
 	s.drainedSent = sent
@@ -187,5 +194,6 @@ func (t *Transport) DrainMetricDeltas() TransportMetricDeltas {
 	s.drainedDials = dials
 	s.drainedCanSent = canSent
 	s.drainedCanRecv = canRecv
+	s.drainedOverloaded = overloaded
 	return deltas
 }

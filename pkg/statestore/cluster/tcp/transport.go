@@ -640,6 +640,14 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 			t.stats.dials[dialCanceled].Add(1)
 			return nil, ctx.Err()
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			if ctxD, ok := ctx.Deadline(); ok {
+				if dialD, dok := dialCtx.Deadline(); dok && !ctxD.After(dialD) {
+					t.stats.dials[dialCanceled].Add(1)
+					return nil, context.DeadlineExceeded
+				}
+			}
+		}
 		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
 		return nil, err

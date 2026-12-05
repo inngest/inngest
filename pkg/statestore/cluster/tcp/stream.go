@@ -23,6 +23,104 @@ type overloadResp struct {
 	reqID uint64
 }
 
+// overloadQueue buffers pending ErrOverloaded replies for a serverStream up to
+// a bounded cap so readLoop never blocks on writeLoop and replies are never
+// silently dropped under burst shedding.
+type overloadQueue struct {
+	mu   sync.Mutex
+	q    []overloadResp
+	head int
+	cap  int
+	wake chan struct{}
+}
+
+func newOverloadQueue(capLimit int) *overloadQueue {
+	return &overloadQueue{
+		cap:  capLimit,
+		wake: make(chan struct{}, 1),
+	}
+}
+
+func (oq *overloadQueue) wakeCh() <-chan struct{} {
+	if oq == nil {
+		return nil
+	}
+	return oq.wake
+}
+
+func (oq *overloadQueue) signalWake() {
+	select {
+	case oq.wake <- struct{}{}:
+	default:
+	}
+}
+
+// enqueue appends resp unless closed is already closed or the queue has
+// reached its hard cap. It reports whether resp was queued and whether the
+// queue was saturated.
+func (oq *overloadQueue) enqueue(resp overloadResp, closed <-chan struct{}) (queued, saturated bool) {
+	oq.mu.Lock()
+	select {
+	case <-closed:
+		oq.mu.Unlock()
+		return false, false
+	default:
+	}
+	limit := oq.cap
+	if limit <= 0 {
+		limit = maxOverloadQueue
+	}
+	n := len(oq.q) - oq.head
+	if n >= limit {
+		oq.mu.Unlock()
+		return false, true
+	}
+	if oq.head > 0 && len(oq.q) == cap(oq.q) {
+		copy(oq.q, oq.q[oq.head:])
+		oq.q = oq.q[:n]
+		oq.head = 0
+	}
+	oq.q = append(oq.q, resp)
+	oq.mu.Unlock()
+	oq.signalWake()
+	return true, false
+}
+
+// takeBatch pops up to maxItems queued responses into dst and reports whether
+// additional items remain queued.
+func (oq *overloadQueue) takeBatch(dst []overloadResp, maxItems int) ([]overloadResp, bool) {
+	oq.mu.Lock()
+	avail := len(oq.q) - oq.head
+	if avail == 0 {
+		oq.mu.Unlock()
+		return dst[:0], false
+	}
+	take := min(avail, maxItems)
+	dst = append(dst[:0], oq.q[oq.head:oq.head+take]...)
+	oq.head += take
+	more := oq.head < len(oq.q)
+	if !more {
+		if cap(oq.q) > 1024 {
+			oq.q = nil
+		} else {
+			oq.q = oq.q[:0]
+		}
+		oq.head = 0
+	}
+	oq.mu.Unlock()
+	return dst, more
+}
+
+func (oq *overloadQueue) clear() {
+	if oq == nil {
+		return
+	}
+	oq.mu.Lock()
+	oq.q = nil
+	oq.head = 0
+	oq.mu.Unlock()
+}
+
 type reassemblyEntry struct {
 	msgID     uint8
 	flags     uint8
@@ -46,7 +144,7 @@ type streamBase struct {
 	readTimeout    time.Duration
 	writeTimeout   time.Duration
 	writeCh        chan writeItem
-	overloadCh     chan overloadResp
+	overload       *overloadQueue
 	closed         chan struct{}
 	stats          *transportStats
 	counter        *byteCounter
@@ -104,6 +202,30 @@ func (s *streamBase) writeLoop(failFn func(error)) {
 		}
 	}
 
+	var overloadBatch []overloadResp
+	overloadWake := s.overload.wakeCh()
+	if overloadWake != nil {
+		overloadBatch = make([]overloadResp, 0, 64)
+	}
+
+	drainOverloads := func(maxItems int) (int, error) {
+		var more bool
+		overloadBatch, more = s.overload.takeBatch(overloadBatch, maxItems)
+		if more {
+			s.overload.signalWake()
+		}
+		if len(overloadBatch) == 0 {
+			return 0, nil
+		}
+		refreshDeadline()
+		for _, ov := range overloadBatch {
+			if err := s.writeOverloaded(ov); err != nil {
+				return 0, err
+			}
+		}
+		return len(overloadBatch), nil
+	}
+
 	for {
 		select {
 		case <-s.closed:
@@ -111,43 +233,64 @@ func (s *streamBase) writeLoop(failFn func(error)) {
 		default:
 		}
 
-		select {
-		case item := <-s.writeCh:
-			refreshDeadline()
-			if err := s.writeOne(item); err != nil {
-				failFn(broken(err))
+		// Prioritize one bounded batch of overload replies before blocking so
+		// rejected callers fail fast without starving normal responses on writeCh.
+		wrote := 0
+		if overloadWake != nil {
+			select {
+			case <-overloadWake:
+				n, err := drainOverloads(64)
+				if err != nil {
+					failFn(broken(err))
+					return
+				}
+				wrote += n
+			default:
+			}
+		}
+
+		if wrote == 0 {
+			select {
+			case item := <-s.writeCh:
+				refreshDeadline()
+				if err := s.writeOne(item); err != nil {
+					failFn(broken(err))
+					return
+				}
+				wrote = 1
+			case <-overloadWake:
+				n, err := drainOverloads(64)
+				if err != nil {
+					failFn(broken(err))
+					return
+				}
+				wrote += n
+			case <-s.closed:
 				return
 			}
-		case ov := <-s.overloadCh:
-			refreshDeadline()
-			if err := s.writeOverloaded(ov); err != nil {
-				failFn(broken(err))
-				return
-			}
-		case <-s.closed:
-			return
 		}
 
 		for drained := 0; drained < 64; drained++ {
 			select {
 			case next := <-s.writeCh:
+				if wrote == 0 {
+					refreshDeadline()
+				}
 				if err := s.writeOne(next); err != nil {
 					failFn(broken(err))
 					return
 				}
-			case ov := <-s.overloadCh:
-				if err := s.writeOverloaded(ov); err != nil {
-					failFn(broken(err))
-					return
-				}
+				wrote++
 			default:
 				goto flush
 			}
 		}
 	flush:
-		if err := s.bw.Flush(); err != nil {
-			failFn(broken(err))
-			return
+		if wrote > 0 {
+			if err := s.bw.Flush(); err != nil {
+				failFn(broken(err))
+				return
+			}
 		}
 	}
 }
@@ -492,6 +635,11 @@ func (s *streamBase) readNextMessage(
 				if onReject != nil {
 					onReject(msgID, reqID)
 				}
+				select {
+				case <-s.closed:
+					return 0, 0, 0, nil, nil, -1, ErrStreamBroken
+				default:
+				}
 				continue
 			}
 			var body []byte
@@ -546,6 +694,11 @@ func (s *streamBase) readNextMessage(
 				if onReject != nil {
 					onReject(msgID, reqID)
 				}
+				select {
+				case <-s.closed:
+					return 0, 0, 0, nil, nil, -1, ErrStreamBroken
+				default:
+				}
 			} else {
 				rejectedChunks[reqID] = rem - bodyLen
 			}
@@ -582,6 +735,11 @@ func (s *streamBase) readNextMessage(
 					s.counter.received.Add(int64(frameLenSize + frameLen))
 					if onReject != nil {
 						onReject(msgID, reqID)
+					}
+					select {
+					case <-s.closed:
+						return 0, 0, 0, nil, nil, -1, ErrStreamBroken
+					default:
 					}
 					continue
 				}
@@ -954,7 +1112,7 @@ func newServerStream(
 		replMaxPendingCount = max(256, cap(replHandlerSem))
 	}
 	base := newStreamBase(conn, lane, cfg, stats)
-	base.overloadCh = make(chan overloadResp, overloadWriteQueueCap)
+	base.overload = newOverloadQueue(maxOverloadQueue)
 	ss := &serverStream{
 		streamBase:     base,
 		handler:        handler,
@@ -1023,6 +1181,7 @@ func (ss *serverStream) fail(err error) {
 		// contexts so handlers exiting on ctx.Done() cannot race error responses
 		// onto a dying connection.
 		close(ss.closed)
+		ss.overload.clear()
 		_ = ss.conn.Close()
 		ss.cancel()
 		ss.stats.connections.Add(-1)
@@ -1068,9 +1227,13 @@ func (ss *serverStream) enqueueOverloaded(msgID uint8, reqID uint64) {
 	default:
 	}
 	ss.stats.errors.Add(1)
-	select {
-	case ss.overloadCh <- overloadResp{msgID: msgID, reqID: reqID}:
-	default:
+	ss.stats.overloaded.Add(1)
+	_, saturated := ss.overload.enqueue(overloadResp{msgID: msgID, reqID: reqID}, ss.closed)
+	if saturated {
+		// Peer is not draining overload replies quickly enough to stay within
+		// the per-stream cap; fail the stream so waiting callers get a
+		// transport error instead of hanging until RPC timeout.
+		ss.fail(ErrStreamBroken)
 	}
 }
 

@@ -2,6 +2,8 @@ package storemetrics
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -9,6 +11,8 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
+
+var tailTestSeq atomic.Int64
 
 // bucketOf returns the bucket index a histogram places v into.
 func bucketOf(bounds []float64, v int64) int {
@@ -208,20 +212,92 @@ func TestHistFlushExactAndScaled(t *testing.T) {
 	require.Equal(t, int64(15), recorded[BucketValue(bounds, 2)])
 	require.Equal(t, int64(5), recorded[BucketValue(bounds, 3)])
 
-	// Above maxFlushRecords: proportionally scaled down and bounded.
-	huge := []int64{750_000, 249_990, 0, 10}
+	// Above maxFlushRecords: proportionally scaled down and bounded without
+	// inflating sub-1 tail counts.
+	huge := []int64{750_000, 249_000, 0, 1_000}
 	recorded = map[int64]int64{}
 	var totalRecorded int64
 	flushBuckets(ctx, bounds, huge, 1_000_000, func(_ context.Context, v int64) {
 		recorded[v]++
 		totalRecorded++
 	})
-	require.LessOrEqual(t, totalRecorded, int64(maxFlushRecords+maxBuckets))
-	require.InDelta(t, float64(maxFlushRecords)*0.75, float64(recorded[BucketValue(bounds, 0)]), 2)
-	require.InDelta(t, float64(maxFlushRecords)*0.25, float64(recorded[BucketValue(bounds, 1)]), 2)
+	require.Equal(t, int64(maxFlushRecords), totalRecorded)
+	require.InDelta(t, float64(maxFlushRecords)*0.75, float64(recorded[BucketValue(bounds, 0)]), 1)
+	require.InDelta(t, float64(maxFlushRecords)*0.249, float64(recorded[BucketValue(bounds, 1)]), 1)
 	require.Zero(t, recorded[BucketValue(bounds, 2)])
-	// Small non-empty tail bucket keeps at least 1 observation.
-	require.Equal(t, int64(1), recorded[BucketValue(bounds, 3)])
+	// 0.1% tail bucket scales proportionally (~16 out of 16384).
+	require.InDelta(t, float64(maxFlushRecords)*0.001, float64(recorded[BucketValue(bounds, 3)]), 1)
+}
+
+func TestHistFlushScalingDoesNotInflateSingleTailOutlier(t *testing.T) {
+	ctx := context.Background()
+	bounds := metrics.StatestoreLatencyBoundaries
+	tailBucket := len(bounds)
+
+	// 1. Single flush via Hist.Flush into a real OTel PreparedHistogram:
+	// 160,000 fast samples (<= 25us) + 1 extreme tail outlier (> 5s).
+	// True tail share is 1/160,001 (~0.000625%), so p99.9 must stay in bucket 0
+	// and the tail share must not be artificially inflated ~40x.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		_ = mp.Shutdown(context.Background())
+	})
+
+	p, err := metrics.PrepareHistogram(ctx, metrics.HistogramOpt{
+		PkgName:    PkgName,
+		MetricName: fmt.Sprintf("storemetrics_tail_outlier_test_%d", tailTestSeq.Add(1)),
+		Boundaries: bounds,
+		Meter:      mp.Meter("storemetrics_tail_test"),
+		Tags:       map[string]any{"op": "get", "shard_kind": "run"},
+	})
+	require.NoError(t, err)
+
+	var h Hist
+	h.counts[0].Store(160_000)
+	h.counts[tailBucket].Store(1)
+	h.Flush(ctx, bounds, p)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(ctx, &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+	histData, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[int64])
+	require.True(t, ok)
+	require.Len(t, histData.DataPoints, 1)
+	dp := histData.DataPoints[0]
+
+	require.LessOrEqual(t, dp.Count, uint64(maxFlushRecords+maxBuckets))
+	require.Greater(t, dp.BucketCounts[0], uint64(0))
+	tailShare := float64(dp.BucketCounts[tailBucket]) / float64(dp.Count)
+	require.Less(t, tailShare, 0.0001, "single 1-in-160k outlier must not inflate tail share (got %.6f)", tailShare)
+	// p99.9 must remain in bucket 0 (fast path), not the tail bucket.
+	require.GreaterOrEqual(t, float64(dp.BucketCounts[0])/float64(dp.Count), 0.999)
+
+	// 2. Across 10 repeated identical flushes (1,600,000 fast + 10 tail outliers),
+	// fractional carry accumulates mass and emits the outlier at its true ~1/160k rate.
+	for range 9 {
+		h.counts[0].Store(160_000)
+		h.counts[tailBucket].Store(1)
+		h.Flush(ctx, bounds, p)
+	}
+	var rm10 metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(ctx, &rm10))
+	dp10 := rm10.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[int64]).DataPoints[0]
+	require.Equal(t, uint64(1), dp10.BucketCounts[tailBucket], "expected 10 flushes of 1/160k mass (~1.024) to emit exactly 1 tail record")
+	multiTailShare := float64(dp10.BucketCounts[tailBucket]) / float64(dp10.Count)
+	require.InDelta(t, 1.0/160_001.0, multiTailShare, 2e-6)
+
+	// 3. Stateless flushBuckets also does not inflate a single 1-in-160k outlier.
+	counts := make([]int64, len(bounds)+1)
+	counts[0] = 160_000
+	counts[tailBucket] = 1
+	recorded := map[int64]int64{}
+	flushBuckets(ctx, bounds, counts, 160_001, func(_ context.Context, v int64) {
+		recorded[v]++
+	})
+	require.Equal(t, int64(maxFlushRecords), recorded[BucketValue(bounds, 0)])
+	require.Zero(t, recorded[BucketValue(bounds, tailBucket)])
 }
 
 func TestBits(t *testing.T) {

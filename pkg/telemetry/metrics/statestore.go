@@ -101,7 +101,7 @@ func IncrStatestoreOpCounter(ctx context.Context, n int64, opts CounterOpt) {
 func statestoreOpDurationOpt(opts HistogramOpt) HistogramOpt {
 	return statestoreHistogramOpt(
 		"op_duration",
-		"Latency of state store operations in microseconds, tagged by op, status, and shard_kind",
+		"Latency of state store operations in microseconds, tagged by op and shard_kind",
 		"us",
 		StatestoreLatencyBoundaries,
 		opts,

@@ -833,3 +833,497 @@ func TestPipeInterleavedCancelDuringRejectedMultiChunk(t *testing.T) {
 		}
 	}
 }
+
+// writeGatedConn wraps a net.Conn so tests can pause Write calls (simulating
+// TCP send backpressure) while Read continues draining incoming frames.
+type writeGatedConn struct {
+	net.Conn
+	mu     sync.Mutex
+	paused bool
+	resume chan struct{}
+	closed chan struct{}
+}
+
+func newWriteGatedConn(c net.Conn) *writeGatedConn {
+	return &writeGatedConn{
+		Conn:   c,
+		closed: make(chan struct{}),
+	}
+}
+
+func (g *writeGatedConn) PauseWrites() {
+	g.mu.Lock()
+	if !g.paused {
+		g.paused = true
+		g.resume = make(chan struct{})
+	}
+	g.mu.Unlock()
+}
+
+func (g *writeGatedConn) ResumeWrites() {
+	g.mu.Lock()
+	if g.paused {
+		g.paused = false
+		close(g.resume)
+		g.resume = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *writeGatedConn) Write(p []byte) (int, error) {
+	for {
+		g.mu.Lock()
+		ch := g.resume
+		g.mu.Unlock()
+		if ch == nil {
+			break
+		}
+		select {
+		case <-ch:
+		case <-g.closed:
+			return 0, net.ErrClosed
+		}
+	}
+	return g.Conn.Write(p)
+}
+
+func (g *writeGatedConn) Close() error {
+	g.mu.Lock()
+	select {
+	case <-g.closed:
+	default:
+		close(g.closed)
+	}
+	g.mu.Unlock()
+	return g.Conn.Close()
+}
+
+func startGatedServer(t *testing.T, cfg Config, handler Handler) (*Transport, string, <-chan *writeGatedConn) {
+	t.Helper()
+	srv := New(cfg)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	accepted := make(chan *writeGatedConn, 4)
+	var acceptWG sync.WaitGroup
+	acceptWG.Add(1)
+	go func() {
+		defer acceptWG.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			gc := newWriteGatedConn(c)
+			select {
+			case accepted <- gc:
+			default:
+			}
+			srv.wg.Add(1)
+			go func() {
+				defer srv.wg.Done()
+				srv.handleAcceptedConn(gc, handler)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		acceptWG.Wait()
+		_ = srv.Close()
+	})
+	return srv, ln.Addr().String(), accepted
+}
+
+func singleServerStream(t *testing.T, srv *Transport) *serverStream {
+	t.Helper()
+	srv.srvMu.Lock()
+	defer srv.srvMu.Unlock()
+	for ss := range srv.srvStreams {
+		return ss
+	}
+	t.Fatal("expected an active serverStream")
+	return nil
+}
+
+func TestOverloadBurstBeyond256DoesNotDropReplies(t *testing.T) {
+	const (
+		normalMsgID  = uint8(47)
+		pendingCount = 256
+		burstCount   = 450
+	)
+
+	activeEntered := make(chan struct{}, 1)
+	releaseActive := make(chan struct{})
+
+	srv, addr, accepted := startGatedServer(t, Config{
+		MaxConcurrentHandlers: 1,
+		WriteTimeout:          10 * time.Second,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == normalMsgID && string(payload) == "active-blocker" {
+			activeEntered <- struct{}{}
+			select {
+			case <-releaseActive:
+				return msgID, payload, nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		return msgID, payload, nil
+	})
+
+	cli := New(Config{
+		ControlStreamsPerNode: 1,
+		ReadTimeout:           5 * time.Second,
+	})
+	defer func() { _ = cli.Close() }()
+
+	if _, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+		t.Fatalf("warmup Call failed: err=%v resp=%q", err, resp)
+	}
+	gc := <-accepted
+	ss := singleServerStream(t, srv)
+
+	// 1. Occupy the single normal handler slot and all 256 pending slots.
+	activeDone := make(chan error, 1)
+	go func() {
+		_, _, err := cli.Call(context.Background(), addr, normalMsgID, []byte("active-blocker"))
+		activeDone <- err
+	}()
+	select {
+	case <-activeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active blocker never entered handler")
+	}
+
+	pendingCtx, cancelPending := context.WithCancel(context.Background())
+	defer cancelPending()
+	var pendingWG sync.WaitGroup
+	for i := range pendingCount {
+		pendingWG.Add(1)
+		go func(n int) {
+			defer pendingWG.Done()
+			_, _, _ = cli.Call(pendingCtx, addr, normalMsgID, fmt.Appendf(nil, "pending-%d", n))
+		}(i)
+	}
+	waitForPendingCount(t, srv, pendingCount)
+
+	// Drain any baseline deltas before the overflow burst.
+	_ = srv.DrainMetricDeltas()
+
+	// 2. Backpressure server writes so overload replies accumulate well past
+	// 256 in the server stream's overload queue before writeLoop can flush.
+	gc.PauseWrites()
+	defer gc.ResumeWrites()
+
+	burstCtx, cancelBurst := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelBurst()
+
+	errs := make([]error, burstCount)
+	var burstWG sync.WaitGroup
+	for i := range burstCount {
+		burstWG.Add(1)
+		go func(idx int) {
+			defer burstWG.Done()
+			_, _, errs[idx] = cli.Call(burstCtx, addr, normalMsgID, fmt.Appendf(nil, "burst-%d", idx))
+		}(i)
+	}
+
+	// Wait until all burstCount requests have been read and rejected while
+	// server writes are still paused.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.MetricsSnapshot().Overloaded >= burstCount {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := srv.MetricsSnapshot().Overloaded; got < burstCount {
+		t.Fatalf("server Overloaded while paused = %d, want >= %d", got, burstCount)
+	}
+
+	ss.overload.mu.Lock()
+	queued := len(ss.overload.q) - ss.overload.head
+	ss.overload.mu.Unlock()
+	if queued <= 256 {
+		t.Fatalf("expected >256 replies buffered in overload queue while writeLoop paused, got %d", queued)
+	}
+
+	// 3. Release write backpressure and verify EVERY caller gets ErrOverloaded.
+	gc.ResumeWrites()
+	burstWG.Wait()
+
+	for i, err := range errs {
+		if !errors.Is(err, ErrOverloaded) {
+			t.Fatalf("burst caller %d err = %v, want ErrOverloaded", i, err)
+		}
+	}
+
+	delta := srv.DrainMetricDeltas()
+	if delta.Overloaded < burstCount {
+		t.Fatalf("DrainMetricDeltas().Overloaded = %d, want >= %d", delta.Overloaded, burstCount)
+	}
+	if again := srv.DrainMetricDeltas(); again.Overloaded != 0 {
+		t.Fatalf("second DrainMetricDeltas().Overloaded = %d, want 0", again.Overloaded)
+	}
+	if snap := srv.MetricsSnapshot(); snap.Overloaded < burstCount {
+		t.Fatalf("MetricsSnapshot().Overloaded = %d, want >= %d", snap.Overloaded, burstCount)
+	}
+
+	// 4. Clean up and verify the stream remains healthy after draining the burst.
+	close(releaseActive)
+	cancelPending()
+	pendingWG.Wait()
+	if err := <-activeDone; err != nil {
+		t.Fatalf("active blocker err = %v, want nil", err)
+	}
+
+	id, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("after-burst"))
+	if err != nil {
+		t.Fatalf("post-burst Call failed: %v", err)
+	}
+	if id != normalMsgID || string(resp) != "after-burst" {
+		t.Fatalf("post-burst response = (%d, %q), want (%d, %q)", id, resp, normalMsgID, "after-burst")
+	}
+}
+
+func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
+	t.Run("waiting callers fail fast instead of hanging", func(t *testing.T) {
+		const (
+			normalMsgID  = uint8(48)
+			pendingCount = 256
+			smallCap     = 64
+			burstCount   = 200
+		)
+
+		activeEntered := make(chan struct{}, 1)
+		srv, addr, accepted := startGatedServer(t, Config{
+			MaxConcurrentHandlers: 1,
+			WriteTimeout:          10 * time.Second,
+		}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == normalMsgID && string(payload) == "active-blocker" {
+				activeEntered <- struct{}{}
+				<-ctx.Done()
+				return 0, nil, ctx.Err()
+			}
+			return msgID, payload, nil
+		})
+
+		cli := New(Config{
+			ControlStreamsPerNode: 1,
+			ReadTimeout:           5 * time.Second,
+		})
+		defer func() { _ = cli.Close() }()
+
+		if _, resp, err := cli.Call(context.Background(), addr, normalMsgID, []byte("warm")); err != nil || string(resp) != "warm" {
+			t.Fatalf("warmup Call failed: err=%v resp=%q", err, resp)
+		}
+		gc := <-accepted
+		ss := singleServerStream(t, srv)
+
+		cli.peersMu.RLock()
+		cs := cli.peers[addr].control[0].stream.Load()
+		cli.peersMu.RUnlock()
+		if cs == nil {
+			t.Fatal("expected active control clientStream")
+		}
+
+		ss.overload.mu.Lock()
+		if ss.overload.cap != maxOverloadQueue {
+			got := ss.overload.cap
+			ss.overload.mu.Unlock()
+			t.Fatalf("default overload cap = %d, want %d", got, maxOverloadQueue)
+		}
+		ss.overload.cap = smallCap
+		ss.overload.mu.Unlock()
+
+		// Saturate active slot and all pending slots.
+		activeCtx, cancelActive := context.WithCancel(context.Background())
+		defer cancelActive()
+		activeDone := make(chan error, 1)
+		go func() {
+			_, _, err := cli.Call(activeCtx, addr, normalMsgID, []byte("active-blocker"))
+			activeDone <- err
+		}()
+		select {
+		case <-activeEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("active blocker never entered handler")
+		}
+
+		pendingCtx, cancelPending := context.WithCancel(context.Background())
+		defer cancelPending()
+		var pendingWG sync.WaitGroup
+		for i := range pendingCount {
+			pendingWG.Add(1)
+			go func(n int) {
+				defer pendingWG.Done()
+				_, _, _, _, _ = cs.call(pendingCtx, normalMsgID, fmt.Appendf(nil, "pending-%d", n), false)
+			}(i)
+		}
+		waitForPendingCount(t, srv, pendingCount)
+
+		// Pause writes so the overload queue hits its hard cap and triggers
+		// ss.fail(ErrStreamBroken) instead of silently dropping replies.
+		gc.PauseWrites()
+		defer gc.ResumeWrites()
+
+		burstCtx, cancelBurst := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelBurst()
+
+		errs := make([]error, burstCount)
+		var burstWG sync.WaitGroup
+		start := time.Now()
+		for i := range burstCount {
+			burstWG.Add(1)
+			go func(idx int) {
+				defer burstWG.Done()
+				_, _, _, _, errs[idx] = cs.call(burstCtx, normalMsgID, fmt.Appendf(nil, "cap-%d", idx), false)
+			}(i)
+		}
+
+		select {
+		case <-ss.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("serverStream did not fail when overload queue exceeded cap")
+		}
+
+		burstWG.Wait()
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("burst callers took %v to unblock after cap failure", elapsed)
+		}
+
+		var brokenCount int
+		for i, err := range errs {
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("caller %d hung until timeout instead of failing fast: %v", i, err)
+			}
+			if errors.Is(err, ErrStreamBroken) {
+				brokenCount++
+			} else if !errors.Is(err, ErrOverloaded) {
+				t.Fatalf("caller %d unexpected err = %v, want ErrStreamBroken or ErrOverloaded", i, err)
+			}
+		}
+		if brokenCount == 0 {
+			t.Fatalf("expected callers to observe ErrStreamBroken after overload queue cap exceeded")
+		}
+
+		cancelActive()
+		cancelPending()
+		pendingWG.Wait()
+		if err := <-activeDone; err == nil {
+			t.Fatal("expected active blocker to return an error after stream failure")
+		}
+	})
+
+	t.Run("default maxOverloadQueue cap fails stalled pipe stream", func(t *testing.T) {
+		const (
+			normalMsgID  = uint8(49)
+			pendingCount = 256
+		)
+
+		clientConn, serverConn := net.Pipe()
+		defer func() { _ = clientConn.Close() }()
+		defer func() { _ = serverConn.Close() }()
+
+		cfg := (Config{
+			MaxConcurrentHandlers: 1,
+			ReadTimeout:           5 * time.Second,
+			WriteTimeout:          5 * time.Second,
+		}).withDefaults()
+
+		activeEntered := make(chan struct{}, 1)
+		var (
+			stats transportStats
+			wg    sync.WaitGroup
+		)
+		ss := newServerStream(
+			serverConn,
+			laneControl,
+			cfg,
+			&stats,
+			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+				if string(payload) == "active" {
+					activeEntered <- struct{}{}
+					<-ctx.Done()
+					return 0, nil, ctx.Err()
+				}
+				return msgID, payload, nil
+			},
+			make(chan struct{}, 1),
+			make(chan struct{}, 1),
+			nil,
+			&wg,
+		)
+		defer func() {
+			ss.closeStream()
+			_ = clientConn.Close()
+			wg.Wait()
+		}()
+
+		var reqID uint64
+		writeBatch := func(n int, body []byte) error {
+			frameLen := frameHeaderSize + len(body)
+			buf := make([]byte, n*frameLen)
+			for i := range n {
+				reqID++
+				off := i * frameLen
+				encodeFrameHeader(buf[off:], len(body), normalMsgID, reqID, 0)
+				copy(buf[off+frameHeaderSize:], body)
+			}
+			_, err := clientConn.Write(buf)
+			return err
+		}
+
+		if err := writeBatch(1, []byte("active")); err != nil {
+			t.Fatalf("write active: %v", err)
+		}
+		select {
+		case <-activeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("active handler never entered")
+		}
+
+		if err := writeBatch(pendingCount, nil); err != nil {
+			t.Fatalf("write pending batch: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			ss.normalPending.mu.Lock()
+			n := ss.normalPending.count
+			ss.normalPending.mu.Unlock()
+			if n >= pendingCount {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Never read from clientConn so writeLoop blocks once its 64 KiB
+		// bufio.Writer fills (~1820 replies). Sending more than maxOverloadQueue
+		// additional overflow frames must fail the stream cleanly.
+		writeErrCh := make(chan error, 1)
+		go func() {
+			const batchSize = 256
+			const maxBatches = (maxOverloadQueue + 4096) / batchSize
+			for range maxBatches {
+				if err := writeBatch(batchSize, nil); err != nil {
+					writeErrCh <- err
+					return
+				}
+			}
+			writeErrCh <- nil
+		}()
+
+		select {
+		case <-ss.closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("serverStream did not close after exceeding default maxOverloadQueue")
+		}
+		if err := <-writeErrCh; err == nil {
+			t.Fatal("expected client pipe write to fail once serverStream closed on cap overflow")
+		}
+		if got := stats.overloaded.Load(); got <= maxOverloadQueue {
+			t.Fatalf("stats.overloaded = %d, want > %d", got, maxOverloadQueue)
+		}
+	})
+}
