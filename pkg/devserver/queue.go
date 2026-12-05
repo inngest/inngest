@@ -95,7 +95,7 @@ type queueParams struct {
 type queueResult struct {
 	fx.Out
 
-	Shard     redis_state.RedisQueueShard
+	Shard     queue.QueueShard
 	Registry  queue.ShardRegistryController
 	Queue     queueProcessor
 	Retry     retryPolicy
@@ -183,7 +183,7 @@ type queueManagersParams struct {
 	Log         logger.Logger
 	Clients     *redisClients
 	Sharded     *redis_state.ShardedClient
-	Shard       redis_state.RedisQueueShard
+	Shard       queue.QueueShard
 	Registry    queue.ShardRegistryController
 	Queue       queueProcessor
 }

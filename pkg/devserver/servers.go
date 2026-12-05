@@ -41,7 +41,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/runner"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
-	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/metrics"
@@ -77,7 +76,7 @@ type apiParams struct {
 	Clients        *redisClients
 	RunService     sv2.RunService
 	Broadcaster    realtime.Broadcaster
-	Shard          redis_state.RedisQueueShard
+	Shard          queue.QueueShard
 	Registry       queue.ShardRegistryController
 	Queue          queueProcessor
 	Retry          retryPolicy
