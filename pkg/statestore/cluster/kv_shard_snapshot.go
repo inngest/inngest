@@ -117,6 +117,11 @@ func NewPebbleKVSnapshotter(opts kvpebble.Options) (*PebbleKVSnapshotter, error)
 	if fs == nil {
 		fs = vfs.Default
 	}
+	opts.Dir = fs.PathJoin(opts.Dir)
+	if opts.Dir == "" || opts.Dir == "." || opts.Dir == "/" ||
+		strings.HasSuffix(opts.Dir, "/") || strings.HasSuffix(opts.Dir, string(os.PathSeparator)) {
+		return nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires a non-root Dir: %w", statestore.ErrInvalidArg)
+	}
 	opts.FS = fs
 	return &PebbleKVSnapshotter{
 		opts: opts,
@@ -386,8 +391,12 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	entry := baseEntry
 	dest := p.fs.PathJoin(quarRoot, entry)
 	for suffix := 1; ; suffix++ {
-		if _, err := p.fs.Stat(dest); errors.Is(err, os.ErrNotExist) {
+		_, err := p.fs.Stat(dest)
+		if errors.Is(err, os.ErrNotExist) {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		entry = fmt.Sprintf("%s-%d", baseEntry, suffix)
 		dest = p.fs.PathJoin(quarRoot, entry)
@@ -405,11 +414,38 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	if err != nil {
 		return err
 	}
-	unixTS := func(n string) int64 {
-		v, _ := strconv.ParseInt(n[strings.LastIndex(n, "-")+1:], 10, 64)
-		return v
+	prefix := p.baseName() + "-"
+	parseQuarantineOrder := func(n string) (int64, int64) {
+		var tsField, suffixField string
+		if rest, ok := strings.CutPrefix(n, prefix); ok {
+			parts := strings.SplitN(rest, "-", 3)
+			if len(parts) >= 2 {
+				tsField = parts[1]
+			}
+			if len(parts) >= 3 {
+				suffixField = parts[2]
+			}
+		} else {
+			parts := strings.Split(n, "-")
+			if len(parts) >= 3 {
+				tsField = parts[2]
+			}
+			if len(parts) >= 4 {
+				suffixField = parts[3]
+			}
+		}
+		ts, _ := strconv.ParseInt(tsField, 10, 64)
+		sfx, _ := strconv.ParseInt(suffixField, 10, 64)
+		return ts, sfx
 	}
-	slices.SortFunc(names, func(a, b string) int { return cmp.Compare(unixTS(b), unixTS(a)) })
+	slices.SortFunc(names, func(a, b string) int {
+		aTS, aSfx := parseQuarantineOrder(a)
+		bTS, bSfx := parseQuarantineOrder(b)
+		if c := cmp.Compare(bTS, aTS); c != 0 {
+			return c
+		}
+		return cmp.Compare(bSfx, aSfx)
+	})
 	var total int64
 	for _, n := range names {
 		full := p.fs.PathJoin(quarRoot, n)

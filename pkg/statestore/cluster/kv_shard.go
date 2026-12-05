@@ -446,7 +446,13 @@ func (s *KVShard) openAndRecover() error {
 				if s.wal.PerShardLSN() && rec.LSN != wantFrom {
 					return errMissingWALPrefix
 				}
-				if !s.wal.PerShardLSN() && s.wal.OldestRetainedLSN() > wantFrom {
+				if !s.wal.PerShardLSN() && ckpt < wantFrom && (!hasReset || rstAnchor.LSN != markerLSN) && s.wal.OldestRetainedLSN() > wantFrom {
+					// In global-LSN mode, another shard's writes and segment
+					// reclamation can advance OldestRetainedLSN past wantFrom
+					// without losing any record of this shard once wal.ckpt
+					// durably covers wantFrom (or a reset anchor at markerLSN
+					// is still retained). Refuse only when neither proves the
+					// prefix is intact.
 					return errMissingWALPrefix
 				}
 			}
@@ -1574,6 +1580,119 @@ func (s *KVShard) appendReplicatedToWALLocked(recs []wal.Record) error {
 	return flushChunk(batch)
 }
 
+func (s *KVShard) validateAndAdmitReplicatedBatchLocked(recs []wal.Record, hasResetOrTrunc bool) error {
+	tbl := s.table.Load()
+
+	if !hasResetOrTrunc {
+		var payloadBuf [64][]byte
+		payloads := payloadBuf[:0]
+		for i := range recs {
+			rec := &recs[i]
+			if rec.ShardID != s.shardID {
+				continue
+			}
+			switch rec.Type {
+			case wal.RecTermBarrier:
+				if len(rec.Payload) > 0 {
+					if _, err := wal.DecodeTermBarrier(rec.Payload); err != nil {
+						return err
+					}
+				}
+			case wal.RecKVOp:
+				if tbl == nil {
+					return engine.ErrEngineClosed
+				}
+				payloads = append(payloads, rec.Payload)
+			}
+		}
+		if len(payloads) == 0 {
+			return nil
+		}
+		if s.deferEngineApply {
+			ok, err := tbl.CanAdmitReplicatedBatch(payloads)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return kvstore.ErrOverlayFull
+			}
+			return nil
+		}
+		_, err := tbl.ReplicatedBatchOverlayCost(payloads)
+		return err
+	}
+
+	type batchOverlayItem struct {
+		lsn  uint64
+		cost int64
+	}
+	var (
+		baseUsed    int64
+		budget      int64
+		inBatchBuf  [32]batchOverlayItem
+		inBatch     = inBatchBuf[:0]
+		inBatchCost int64
+		onePayload  [1][]byte
+	)
+	if tbl != nil {
+		baseUsed = tbl.OverlayBytes()
+		budget = tbl.OverlayBudget()
+	}
+
+	truncateTracked := func(targetLSN uint64) {
+		kept := inBatch[:0]
+		var keptCost int64
+		for _, item := range inBatch {
+			if item.lsn <= targetLSN {
+				kept = append(kept, item)
+				keptCost += item.cost
+			}
+		}
+		inBatch = kept
+		inBatchCost = keptCost
+		// Truncate(0) is guaranteed to drop every pre-existing overlay record.
+		// For targetLSN > 0, keep baseUsed as a conservative upper bound so
+		// post-truncate overlay admission can never fail after WAL append.
+		if targetLSN == 0 {
+			baseUsed = 0
+		}
+	}
+
+	for i := range recs {
+		rec := &recs[i]
+		if rec.ShardID != s.shardID {
+			continue
+		}
+		switch rec.Type {
+		case wal.RecShardReset, wal.RecShardTruncate:
+			truncateTracked(rec.LSN)
+		case wal.RecTermBarrier:
+			if len(rec.Payload) > 0 {
+				if _, err := wal.DecodeTermBarrier(rec.Payload); err != nil {
+					return err
+				}
+			}
+		case wal.RecKVOp:
+			if tbl == nil {
+				return engine.ErrEngineClosed
+			}
+			onePayload[0] = rec.Payload
+			cost, err := tbl.ReplicatedBatchOverlayCost(onePayload[:])
+			if err != nil {
+				return err
+			}
+			if s.deferEngineApply {
+				if cost > budget || baseUsed > budget-cost || inBatchCost > budget-cost-baseUsed {
+					return kvstore.ErrOverlayFull
+				}
+				inBatch = append(inBatch, batchOverlayItem{lsn: rec.LSN, cost: cost})
+				inBatchCost += cost
+			}
+		}
+	}
+	return nil
+}
+
 // ApplyReplicatedWithCommit durably appends recs into the local WAL, adds
 // RecKVOp records to the table overlay (never directly to the engine), and
 // advances the commit watermark up to min(leaderCommittedLSN, durableLSN).
@@ -1592,28 +1711,12 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 		if hasResetOrTrunc {
 			s.pauseAndDrainApply()
 			defer s.resumeApply()
-		} else if s.deferEngineApply {
-			var payloadBuf [64][]byte
-			payloads := payloadBuf[:0]
-			for i := range recs {
-				if recs[i].ShardID == s.shardID && recs[i].Type == wal.RecKVOp {
-					payloads = append(payloads, recs[i].Payload)
-				}
+		}
+		if err := s.validateAndAdmitReplicatedBatchLocked(recs, hasResetOrTrunc); err != nil {
+			if errors.Is(err, kvstore.ErrOverlayFull) && s.onOverlayPressure != nil {
+				s.onOverlayPressure()
 			}
-			if len(payloads) > 0 {
-				if tbl := s.table.Load(); tbl != nil {
-					ok, err := tbl.CanAdmitReplicatedBatch(payloads)
-					if err != nil {
-						return err
-					}
-					if !ok {
-						if s.onOverlayPressure != nil {
-							s.onOverlayPressure()
-						}
-						return kvstore.ErrOverlayFull
-					}
-				}
-			}
+			return err
 		}
 
 		if err := s.appendReplicatedToWALLocked(recs); err != nil {
@@ -1623,6 +1726,13 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 		if err := s.applyWALRecordsLocked(recs, s.deferEngineApply); err != nil {
 			if errors.Is(err, kvstore.ErrOverlayFull) && s.onOverlayPressure != nil {
 				s.onOverlayPressure()
+			}
+			if !s.closed.Load() && !errors.Is(err, engine.ErrEngineClosed) {
+				slog.Error("statestore: failed to apply replicated WAL records to kv table after durable WAL append",
+					"shard_id", s.shardID, "err", err)
+				s.applyStateMu.Lock()
+				s.lastApplyErr = err
+				s.applyStateMu.Unlock()
 			}
 			return err
 		}
@@ -2276,26 +2386,33 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 
-	s.applyMu.Lock()
-	if s.closed.Load() {
-		s.applyMu.Unlock()
-		return engine.ErrEngineClosed
-	}
-	if snapLSN > 0 {
-		if s.wal != nil && snapLSN > s.DurableLSN() {
-			s.applyMu.Unlock()
-			return fmt.Errorf("%w: kv snap lsn %d exceeds durable wal lsn %d", ErrCatchupAborted, snapLSN, s.DurableLSN())
+	var eng kvstore.Engine
+	if err := func() error {
+		s.applyMu.Lock()
+		defer s.applyMu.Unlock()
+		if s.closed.Load() {
+			return engine.ErrEngineClosed
 		}
-		if err := s.persistAndCommitLocked(snapLSN); err != nil {
-			s.applyMu.Unlock()
-			return err
+		s.pauseAndDrainApply()
+		defer s.resumeApply()
+		if s.eng == nil {
+			return engine.ErrEngineClosed
 		}
-	}
-	eng := s.eng
-	s.applyMu.Unlock()
-
-	if eng == nil {
-		return engine.ErrEngineClosed
+		if snapLSN > 0 {
+			if s.commitTracking.Load() && s.committedLSN.Load() < snapLSN {
+				return fmt.Errorf("%w: kv committed lsn %d < snap lsn %d", ErrCatchupAborted, s.committedLSN.Load(), snapLSN)
+			}
+			if s.wal != nil && snapLSN > s.DurableLSN() {
+				return fmt.Errorf("%w: kv snap lsn %d exceeds durable wal lsn %d", ErrCatchupAborted, snapLSN, s.DurableLSN())
+			}
+			if err := s.persistAndCommitLocked(snapLSN); err != nil {
+				return err
+			}
+		}
+		eng = s.eng
+		return nil
+	}(); err != nil {
+		return err
 	}
 	if _, err := flushEngineContext(ctx, eng); err != nil {
 		return err
@@ -2608,8 +2725,16 @@ func (s *KVShard) AbortSnapshotInstall() {
 	s.applyStateMu.Unlock()
 	s.backend.AbortInstall()
 	s.needsCatchup.Store(true)
+	// WipeLocal also removes any unverified snapshot DB that CommitInstall may
+	// have swapped into the live directory before a later step in
+	// ResetFromSnapshot failed, while preserving install.inprogress.
+	wipeErr := s.backend.WipeLocal()
+	if wipeErr != nil {
+		slog.Error("statestore: failed to wipe local kv engine during aborted snapshot install",
+			"shard_id", s.shardID, "err", wipeErr)
+	}
 
-	if !s.closed.Load() && s.eng == nil {
+	if wipeErr == nil && !s.closed.Load() && s.eng == nil {
 		if eng, err := s.backend.Open(); err == nil {
 			if tbl, tErr := s.newTable(eng); tErr == nil {
 				s.applyStateMu.Lock()

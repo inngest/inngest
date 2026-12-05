@@ -763,6 +763,9 @@ func (r *kvLifecycleRun) stepSnapshotInstall(rng *sim.Rand) error {
 	if err != nil {
 		return err
 	}
+	if r.mode.commitTracking {
+		r.sh.SetCommittedLSN(lsn)
+	}
 	if err := r.sh.FlushForSnapshot(r.ctx, lsn, 0); err != nil {
 		return fmt.Errorf("FlushForSnapshot(%d): %w", lsn, err)
 	}
