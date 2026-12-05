@@ -154,12 +154,13 @@ func WithPerShardLSN(enabled bool) Option {
 // and staging the record in memory (without blocking on disk Fdatasync).
 // Call WaitDurable(sa) AFTER releasing caller shard/sprig locks.
 type StagedAppend struct {
-	LSN        uint64
-	Term       uint64
-	PrefixHash uint64
-	seq        uint64
-	done       <-chan struct{}
-	needWait   bool
+	LSN          uint64
+	Term         uint64
+	PrefixHash   uint64
+	seq          uint64
+	done         <-chan struct{}
+	needWait     bool
+	waitForBatch bool
 }
 
 // Stats reports WAL operational and conservation metrics.
@@ -363,6 +364,7 @@ type WAL struct {
 	pendingPooled       []*[]byte
 	pendingBytes        int
 	pendingDone         chan struct{}
+	pendingAutoCommits  map[uint32]uint64
 	pendingLeaderWaiter bool
 	firstPendingMono    time.Duration
 	recyclePending      []Record
@@ -1485,6 +1487,21 @@ func (w *WAL) AppendStagedSync(rec Record, forceSync bool) (StagedAppend, error)
 // blocking on disk Fdatasync. Callers holding shard/sprig locks should release
 // them before calling WaitDurable(sa).
 func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
+	return w.appendStaged(rec, forceSync, false)
+}
+
+// AppendStagedAutoCommit stages a standalone record and requests a commit
+// watermark in its WAL batch.  WaitDurable waits for the sync even with a WAL
+// delay.  call PersistCommittedLSN before applying to cover batches without
+// room for the watermark or batches that contain a reset for the shard.
+func (w *WAL) AppendStagedAutoCommit(rec Record, forceSync bool) (StagedAppend, error) {
+	if rec.Type == RecShardReset || rec.Type == RecShardTruncate {
+		return StagedAppend{}, fmt.Errorf("%w: cannot auto-commit a shard reset or truncate", ErrInvalidRecord)
+	}
+	return w.appendStaged(rec, forceSync, true)
+}
+
+func (w *WAL) appendStaged(rec Record, forceSync, autoCommit bool) (StagedAppend, error) {
 	var (
 		clonedPayload  []byte
 		pooledBuf      *[]byte
@@ -1502,14 +1519,14 @@ func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 		}
 	}
 
-	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, clonedPayload, pooledBuf, payloadHash, hasPrecomputed)
+	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, autoCommit, clonedPayload, pooledBuf, payloadHash, hasPrecomputed)
 	if err != nil && pooledBuf != nil {
 		putWALBuf(pooledBuf)
 	}
 	return sa, err
 }
 
-func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool) (StagedAppend, error) {
+func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool) (StagedAppend, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1640,18 +1657,26 @@ func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync bool, clonedPay
 		delete(w.forgotten, r.ShardID)
 	}
 
-	return w.planFlushLocked(r.LSN, r.Term, r.PrefixHash, mySeq, doneCh, forceSync), nil
+	sa := w.planFlushLocked(r.LSN, r.Term, r.PrefixHash, mySeq, doneCh, forceSync)
+	if autoCommit {
+		if w.pendingAutoCommits == nil {
+			w.pendingAutoCommits = make(map[uint32]uint64)
+		}
+		w.pendingAutoCommits[r.ShardID] = r.LSN
+		sa.waitForBatch = true
+	}
+	return sa, nil
 }
 
-// WaitDurable waits for a StagedAppend returned by AppendStaged to become
-// durable on disk (dynamically electing a flush leader if none is active).
-// Followers block solely on the per-batch completion channel and check
-// durableSeqAtomic lock-free on wakeup, eliminating thundering-herd contention
-// on w.mu. When sa.needWait is false (staged under T_wal > 0 before deadline),
-// WaitDurable returns nil immediately.
+// WaitDurable waits for the staged record's WAL batch to sync.  buffered appends
+// can return immediately, but auto-commit appends wait for the flush timer so
+// callers cannot acknowledge a commit before the record is durable.
 func (w *WAL) WaitDurable(sa StagedAppend) error {
 	if !sa.needWait {
-		return nil
+		if !sa.waitForBatch {
+			return nil
+		}
+		<-sa.done
 	}
 	if w.durableSeqAtomic.Load() >= sa.seq {
 		return nil
@@ -2652,10 +2677,9 @@ func (w *WAL) leadFlushLocked() error {
 	lz4Enabled := w.lz4Enabled
 	perShardLSN := w.perShardLSN
 
-	// Piggyback any dirty per-shard commit watermarks onto this group-commit
-	// batch so steady-state writes make committed LSNs durable in the same
-	// Fdatasync with zero extra wal.ckpt rewrites. Skip shards that are being
-	// reset/truncated in this batch or are forgotten.
+	// store commit watermarks in the same WAL batch as the records so foreground
+	// writes can skip rewriting wal.ckpt.  skip shards with a reset or truncate
+	// in this batch so recovery cannot restore a watermark from the old prefix.
 	var resetShards map[uint32]struct{}
 	batchRawBytes := 0
 	for i := range batch {
@@ -2672,22 +2696,19 @@ func (w *WAL) leadFlushLocked() error {
 		resetGen uint64
 	}
 	var dirtyCommits []dirtyCommit
-	w.commitMu.RLock()
-	for sid, lsn := range w.committed {
+	addDirtyCommit := func(sid uint32, lsn uint64) {
 		if lsn <= w.persistedCommitted[sid] {
-			continue
+			return
 		}
 		if _, isReset := resetShards[sid]; isReset {
-			continue
+			return
 		}
 		if _, isForg := w.forgotten[sid]; isForg {
-			continue
+			return
 		}
-		// Never emit a commit watermark above what this shard will have
-		// durably on disk once this batch lands.
 		if st, hasShard := w.stagedShards[sid]; hasShard && lsn > st.DurableLSN {
 			if st.DurableLSN <= w.persistedCommitted[sid] {
-				continue
+				return
 			}
 			lsn = st.DurableLSN
 		}
@@ -2696,7 +2717,17 @@ func (w *WAL) leadFlushLocked() error {
 			resetGen: w.shardResetGen[sid],
 		})
 	}
+	w.commitMu.RLock()
+	for sid, lsn := range w.committed {
+		addDirtyCommit(sid, max(lsn, w.pendingAutoCommits[sid]))
+	}
+	for sid, lsn := range w.pendingAutoCommits {
+		if _, recorded := w.committed[sid]; !recorded {
+			addDirtyCommit(sid, lsn)
+		}
+	}
 	w.commitMu.RUnlock()
+	clear(w.pendingAutoCommits)
 
 	var batchCommits []checkpointEntry
 	if len(dirtyCommits) > 0 {
@@ -2880,6 +2911,9 @@ func (w *WAL) leadFlushLocked() error {
 			}
 			if _, isForg := w.forgotten[sid]; isForg {
 				continue
+			}
+			if dc.entry.LSN > w.committed[sid] {
+				w.committed[sid] = dc.entry.LSN
 			}
 			if dc.entry.LSN > w.persistedCommitted[sid] {
 				w.persistedCommitted[sid] = dc.entry.LSN
@@ -3968,8 +4002,8 @@ func (w *WAL) CommittedLSN(shardID uint32) uint64 {
 	return lsn
 }
 
-// PersistedCommittedLSN returns the highest committed LSN for shardID that is
-// durably persisted in wal.ckpt.
+// PersistedCommittedLSN returns the highest commit watermark for shardID
+// stored in a synced WAL batch or wal.ckpt.
 func (w *WAL) PersistedCommittedLSN(shardID uint32) uint64 {
 	w.commitMu.RLock()
 	lsn := w.persistedCommitted[shardID]
@@ -3999,10 +4033,9 @@ func (w *WAL) RecordCommittedLSN(shardID uint32, lsn uint64) {
 	w.mu.RUnlock()
 }
 
-// PersistCommittedLSN monotonically raises the committed LSN watermark for
-// shardID to at least lsn and durably persists it in wal.ckpt. When wal.ckpt
-// already durably records >= lsn for shardID, PersistCommittedLSN is a fast
-// no-op performing zero disk I/O. Any I/O failure halts the WAL.
+// PersistCommittedLSN stores the commit watermark for shardID in wal.ckpt
+// unless a synced WAL batch or wal.ckpt already covers lsn.  an I/O failure
+// halts the WAL.
 func (w *WAL) PersistCommittedLSN(shardID uint32, lsn uint64) error {
 	if w.closedAtomic.Load() {
 		return ErrWALClosed

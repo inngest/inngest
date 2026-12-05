@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -1316,6 +1317,101 @@ func hasWALCkptFile(t *testing.T, fs sys.FileStore) bool {
 		}
 	}
 	return false
+}
+
+func TestAutoCommitWaitsForWALBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failSync bool
+	}{
+		{name: "synced"},
+		{name: "sync_failed", failSync: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const delay = 10 * time.Millisecond
+				fs := newCkptFaultFS(8699)
+				clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(delay))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Close()
+				rec := wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1}
+				if _, err := w.AppendSync(rec); err != nil {
+					t.Fatal(err)
+				}
+				w.RecordCommittedLSN(1, 1)
+				before := fs.Stats()
+
+				var appends [2]wal.StagedAppend
+				for i := range appends {
+					appends[i], err = w.AppendStagedAutoCommit(rec, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				rec.ShardID = 2
+				if _, err := w.AppendStaged(rec, false); err != nil {
+					t.Fatal(err)
+				}
+				results := make(chan error, len(appends))
+				for _, sa := range appends {
+					go func() { results <- w.WaitDurable(sa) }()
+				}
+				synctest.Wait()
+				if len(results) != 0 || w.ShardDurableLSN(1) != 1 || w.PersistedCommittedLSN(1) != 0 {
+					t.Fatal("auto-commit escaped before the batch sync")
+				}
+
+				if tc.failSync {
+					fs.failFdatasync = "wal-*"
+				}
+				clk.Advance(delay)
+				for range appends {
+					err := <-results
+					if tc.failSync {
+						if !errors.Is(err, wal.ErrWALHalted) {
+							t.Fatalf("WaitDurable error = %v, want ErrWALHalted", err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.failSync {
+					if w.ShardDurableLSN(1) != 1 || w.CommittedLSN(1) != 1 || w.PersistedCommittedLSN(1) != 0 {
+						t.Fatal("failed sync published an auto-commit")
+					}
+					return
+				}
+
+				after := fs.Stats()
+				if after.FdatasyncCount != before.FdatasyncCount+1 || after.SyncDirCount != before.SyncDirCount {
+					t.Fatalf("want one batch sync and no directory sync, before=%+v after=%+v", before, after)
+				}
+				if w.ShardDurableLSN(1) != 3 || w.CommittedLSN(1) != 3 || w.PersistedCommittedLSN(1) != 3 {
+					t.Fatal("successful sync did not commit the auto-commit records")
+				}
+				if w.ShardDurableLSN(2) != 1 || w.PersistedCommittedLSN(2) != 0 {
+					t.Fatal("auto-commit affected the other shard")
+				}
+				if hasWALCkptFile(t, fs) {
+					t.Fatal("auto-commit rewrote wal.ckpt")
+				}
+
+				fs.SimFS.Crash(sim.PowerLossDropAll)
+				_ = w.Close()
+				reopened, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				if got := reopened.PersistedCommittedLSN(1); got != 3 {
+					t.Fatalf("recovered commit watermark = %d, want 3", got)
+				}
+			})
+		})
+	}
 }
 
 func TestCommitWatermarkPiggyback_ZeroCkptWritesAndPowerLossRecovery(t *testing.T) {

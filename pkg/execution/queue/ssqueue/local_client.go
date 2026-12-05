@@ -138,7 +138,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 			Cold:                    cold,
 			Clock:                   o.clock,
 			Observer:                hub,
-			AutoPersist:             true,
+			AutoPersistInWAL:        true,
 			DefaultProvisionalTTLMS: o.provisionalLeaseTTL.Milliseconds(),
 			DefaultLeaseTTLMS:       o.leaseTTL.Milliseconds(),
 		}

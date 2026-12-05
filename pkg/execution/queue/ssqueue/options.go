@@ -347,9 +347,8 @@ func WithTableOptions(t stqueue.TableOptions) Option {
 	}
 }
 
-// WithWALDelay configures optional WAL group-commit coalescing delay (T_wal)
-// for durable embedded shards (dir != ""). Defaults to 0 (immediate fsync per
-// commit for strict zero-loss durability).
+// WithWALDelay sets how long the WAL can collect writes before syncing a batch.
+// durable embedded shards wait for that sync before returning success.
 func WithWALDelay(d time.Duration) Option {
 	return func(o *options) {
 		if d > 0 {

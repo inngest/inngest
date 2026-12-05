@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -904,6 +905,7 @@ func TestDurableCrashRecovery(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	require.NoFileExists(t, filepath.Join(dir, "wal", "wal.ckpt"))
 	ckptLSN, err := shard1.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
 	require.Greater(t, ckptLSN, uint64(0))

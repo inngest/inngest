@@ -44,6 +44,9 @@ type ShardOptions struct {
 	// Log.Finish. When false (default), Finish promotes volatile DRAM via
 	// AdvanceCommit with zero wal.ckpt I/O.
 	AutoPersist bool
+	// AutoPersistInWAL commits standalone mutations with their WAL batch.
+	// it also enables AutoPersist so recovery can persist older WAL records.
+	AutoPersistInWAL bool
 
 	// Table tuning options forwarded to NewTable.
 	OverlayBytes            int64
@@ -92,13 +95,14 @@ type Shard struct {
 	lastCheckpointLSN atomic.Uint64
 	walLastLSN        atomic.Uint64
 
-	commitTracking atomic.Bool
-	stageOnly      atomic.Bool
-	autoPersist    atomic.Bool
-	fenced         atomic.Bool
-	needsCatchup   atomic.Bool
-	installing     atomic.Bool
-	closed         atomic.Bool
+	commitTracking   atomic.Bool
+	stageOnly        atomic.Bool
+	autoPersist      atomic.Bool
+	autoPersistInWAL bool
+	fenced           atomic.Bool
+	needsCatchup     atomic.Bool
+	installing       atomic.Bool
+	closed           atomic.Bool
 }
 
 var _ Log = (*Shard)(nil)
@@ -128,14 +132,15 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 	}
 
 	s := &Shard{
-		shardID:      opts.ShardID,
-		vshard:       opts.VShard,
-		clock:        clk,
-		wal:          w,
-		walCoord:     opts.WALCoord,
-		cold:         opts.Cold,
-		recordType:   recType,
-		commitWaitCh: make(chan struct{}),
+		shardID:          opts.ShardID,
+		vshard:           opts.VShard,
+		clock:            clk,
+		wal:              w,
+		walCoord:         opts.WALCoord,
+		cold:             opts.Cold,
+		recordType:       recType,
+		autoPersistInWAL: opts.AutoPersistInWAL,
+		commitWaitCh:     make(chan struct{}),
 		baseOpts: TableOptions{
 			VShard:                  opts.VShard,
 			Clock:                   clk,
@@ -155,7 +160,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 	}
 	s.commitTracking.Store(opts.CommitTracking)
 	s.stageOnly.Store(opts.StageOnly)
-	s.autoPersist.Store(opts.AutoPersist)
+	s.autoPersist.Store(opts.AutoPersist || opts.AutoPersistInWAL)
 	s.fenced.Store(opts.StartFenced)
 	if opts.Term > 0 {
 		s.term.Store(opts.Term)
@@ -472,7 +477,8 @@ func (s *Shard) DurableLSN() uint64 {
 	return s.wal.ShardDurableLSN(s.shardID)
 }
 
-// PersistedCommittedLSN returns the shard's durable committed LSN from wal.ckpt.
+// PersistedCommittedLSN returns the shard's commit watermark from a synced WAL
+// batch or wal.ckpt.
 func (s *Shard) PersistedCommittedLSN() uint64 {
 	if s.wal == nil {
 		return s.committedLSN.Load()
@@ -523,7 +529,13 @@ func (s *Shard) Stage(payload []byte) (Staged, error) {
 		Term:    term,
 		Payload: bytes.Clone(payload),
 	}
-	sa, err := s.wal.AppendStagedSync(rec, forceSync)
+	var sa wal.StagedAppend
+	var err error
+	if s.autoPersistInWAL && !s.stageOnly.Load() && !s.commitTracking.Load() {
+		sa, err = s.wal.AppendStagedAutoCommit(rec, forceSync)
+	} else {
+		sa, err = s.wal.AppendStagedSync(rec, forceSync)
+	}
 	s.stageMu.RUnlock()
 	if err != nil {
 		return Staged{}, err
@@ -577,9 +589,9 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 		return s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq)
 	}
 	if s.autoPersist.Load() {
-		// Persist commit to wal.ckpt and raise Table.persistedCommitLSN BEFORE
-		// AdvanceCommit promotes DRAM so appliedLSN never outruns
-		// persistedCommitLSN under continuous concurrent writes.
+		// raise the table's persisted commit limit before applying the record
+		// so concurrent writes cannot starve checkpoints.  PersistCommit skips
+		// the wal.ckpt write when the WAL batch already holds the watermark.
 		if err := s.PersistCommit(st.LSN); err != nil {
 			return err
 		}
@@ -672,9 +684,8 @@ func (s *Shard) AdvanceCommit(lsn uint64) {
 	s.broadcastCommitWaiters()
 }
 
-// PersistCommit durably persists lsn in wal.ckpt via WAL.PersistCommittedLSN
-// and raises Table's persisted-commit gate so cold spills and 0x13 checkpoints
-// may materialize records up to lsn.
+// PersistCommit ensures the WAL has a durable commit watermark at or above lsn.
+// it raises the table's limit so cold spills and checkpoints can use the records.
 func (s *Shard) PersistCommit(lsn uint64) error {
 	if s.closed.Load() {
 		return ErrClosed
