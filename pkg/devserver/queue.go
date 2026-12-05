@@ -3,6 +3,7 @@ package devserver
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/debounce"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/queue/ssqueue"
 	"github.com/inngest/inngest/pkg/execution/ratelimit"
 	"github.com/inngest/inngest/pkg/execution/singleton"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
@@ -90,6 +92,7 @@ type queueParams struct {
 	Unsharded   *redis_state.UnshardedClient
 	RunService  sv2.RunService
 	Capacity    constraintapi.CapacityManager
+	Lifecycle   fx.Lifecycle
 }
 
 type queueResult struct {
@@ -155,7 +158,27 @@ func newQueue(p queueParams) (queueResult, error) {
 		queueOpts = append(queueOpts, queue.WithBackoffFunc(retry.backoff))
 	}
 
-	shard := redis_state.NewQueueShard(consts.DefaultQueueShardName, p.Unsharded.Queue(), queueOpts...)
+	var shard queue.QueueShard
+	if p.Opts.UseSSQueue {
+		queueDir := ""
+		if p.Opts.StatestoreDir != "" {
+			queueDir = filepath.Join(p.Opts.StatestoreDir, "queue")
+		}
+		ssShard, err := ssqueue.NewEmbedded(
+			queueDir,
+			ssqueue.WithName(consts.DefaultQueueShardName),
+			ssqueue.WithLogger(p.Log),
+			ssqueue.WithQueueOptions(queueOpts...),
+		)
+		if err != nil {
+			return queueResult{}, fmt.Errorf("could not create embedded ssqueue shard: %w", err)
+		}
+		p.Lifecycle.Append(fx.StopHook(ssShard.Close))
+		p.Log.Info("using embedded statestore queue (ssqueue)", "dir", queueDir)
+		shard = ssShard
+	} else {
+		shard = redis_state.NewQueueShard(consts.DefaultQueueShardName, p.Unsharded.Queue(), queueOpts...)
+	}
 	registry, err := queue.NewSingleShardRegistry(shard)
 	if err != nil {
 		return queueResult{}, fmt.Errorf("could not create shard registry: %w", err)

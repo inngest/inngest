@@ -125,13 +125,22 @@ type StartOpts struct {
 	// default, independent of EnableDuckDB's own default.
 	EnableDuckDBReads bool `json:"enable_duckdb_reads"`
 
+	// UseConstraintAPI opts into the in-process, loopback-only in-memory
+	// constraint store (pkg/constraintapi/cluster) instead of Redis. Off by
+	// default (also enabled via INNGEST_DEV_IN_MEMORY_CONSTRAINT_STORE=true).
+	UseConstraintAPI bool `json:"use_constraintapi"`
+
 	// UseStatestore opts into the embedded single-node statestore engine as
 	// the RunService backend instead of Redis. Off by default.
 	UseStatestore bool `json:"use_statestore"`
 
+	// UseSSQueue opts into the embedded statestore queue (ssqueue) as the
+	// QueueShard backend instead of Redis. Off by default.
+	UseSSQueue bool `json:"use_ssqueue"`
+
 	// StatestoreDir optionally configures the on-disk directory for the
-	// embedded statestore WAL and cold storage when UseStatestore is true.
-	// When empty, the embedded statestore runs purely in memory.
+	// embedded statestore WAL and cold storage when UseStatestore or UseSSQueue
+	// is true. When empty, the embedded stores run purely in memory.
 	StatestoreDir string `json:"statestore_dir"`
 
 	// Debug API
@@ -150,6 +159,9 @@ func New(ctx context.Context, opts StartOpts) error {
 	}
 
 	exp := readExperiments()
+	if opts.UseConstraintAPI {
+		exp.inMemoryConstraintStore = true
+	}
 	if err := validateDuckDBPersistenceFlags(opts.Persist, opts.EnableDuckDB, exp.duckDBPersistence); err != nil {
 		return err
 	}

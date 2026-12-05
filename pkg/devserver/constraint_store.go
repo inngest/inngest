@@ -103,7 +103,7 @@ func validateInMemoryConstraintStore(enabled, persist bool, redisURI string) err
 		return nil
 	}
 	if persist || redisURI != "" {
-		return fmt.Errorf("%s works only with inngest dev without --persist.  the in-memory constraint store loses its leases and semaphore capacities on a restart, and a persisted queue keeps items that refer to them.  unset %s, or run without --persist and without an external Redis", EnvInMemoryConstraintStore, EnvInMemoryConstraintStore)
+		return fmt.Errorf("--constraintapi / %s works only with inngest dev without --persist.  the in-memory constraint store loses its leases and semaphore capacities on a restart, and a persisted queue keeps items that refer to them.  disable --constraintapi / unset %s, or run without --persist and without an external Redis", EnvInMemoryConstraintStore, EnvInMemoryConstraintStore)
 	}
 	return nil
 }

@@ -126,8 +126,20 @@ func Command() *cli.Command {
 			},
 			&cli.BoolFlag{
 				Category: "Advanced",
+				Name:     "constraintapi",
+				Usage:    "Use the embedded in-memory constraint API store instead of Redis",
+				Value:    false,
+			},
+			&cli.BoolFlag{
+				Category: "Advanced",
 				Name:     "statestore",
 				Usage:    "Use the embedded statestore engine for function run state",
+				Value:    false,
+			},
+			&cli.BoolFlag{
+				Category: "Advanced",
+				Name:     "ssqueue",
+				Usage:    "Use the embedded statestore queue (ssqueue) instead of Redis",
 				Value:    false,
 			},
 			&cli.StringFlag{

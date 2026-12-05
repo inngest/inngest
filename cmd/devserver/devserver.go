@@ -57,7 +57,9 @@ func action(ctx context.Context, cmd *cli.Command) error {
 		SQLiteDir:               localconfig.GetValue(cmd, "sqlite-dir", ""),
 		EnableDuckDB:            localconfig.GetBoolValue(cmd, "duckdb", false),
 		EnableDuckDBReads:       localconfig.GetBoolValue(cmd, "duckdb-reads", false),
+		UseConstraintAPI:        localconfig.GetBoolValue(cmd, "constraintapi", false),
 		UseStatestore:           localconfig.GetBoolValue(cmd, "statestore", false),
+		UseSSQueue:              localconfig.GetBoolValue(cmd, "ssqueue", false),
 		StatestoreDir:           localconfig.GetValue(cmd, "statestore-dir", ""),
 		PostgresURI:             localconfig.GetValue(cmd, "postgres-uri", ""),
 		PostgresMaxIdleConns:    localconfig.GetIntValue(cmd, "postgres-max-idle-conns", 10),
@@ -69,10 +71,10 @@ func action(ctx context.Context, cmd *cli.Command) error {
 
 	// a second signal always exits at once.  without --duckdb or a disk-backed
 	// statestore, the first signal exits at once too, because nothing needs to
-	// flush.  with --duckdb or --statestore --statestore-dir, the first signal
-	// stops the server gracefully so buffered writes flush before exit.
+	// flush.  with --duckdb or --statestore/--ssqueue --statestore-dir, the first
+	// signal stops the server gracefully so buffered writes flush before exit.
 	signals := 1
-	if opts.EnableDuckDB || (opts.UseStatestore && opts.StatestoreDir != "") {
+	if opts.EnableDuckDB || ((opts.UseStatestore || opts.UseSSQueue) && opts.StatestoreDir != "") {
 		signals = 2
 	}
 	server.ExitAfterSignals(signals)
