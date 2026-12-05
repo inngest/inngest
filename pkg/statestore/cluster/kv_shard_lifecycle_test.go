@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"runtime/pprof"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -52,6 +54,12 @@ const (
 	// kvLifecycleOverlayBytes is small, so writes get ErrOverlayFull when the
 	// engine apply is behind.
 	kvLifecycleOverlayBytes = 48 << 10
+	// kvLifecycleCompoundOverlayBytes is a tight overlay budget for the Pebble
+	// compound-boundary test (small enough that mixed large values trigger
+	// overlay pressure and ErrOverlayFull, large enough that 64-384 KiB values
+	// commit and replicate).
+	kvLifecycleCompoundOverlayBytes = 512 << 10
+	kvLifecycleCompoundPhaseLoad    = 750 * time.Millisecond
 )
 
 type kvLifecycleMode struct {
@@ -117,12 +125,15 @@ type kvLifecycleKey struct {
 }
 
 type kvLifecycleRun struct {
-	kind  kvBackendKind
-	mode  kvLifecycleMode
-	ctx   context.Context
-	clk   *sim.SimClock
-	sh    *KVShard
-	coord *wal.NodeWALCoordinator
+	kind          kvBackendKind
+	mode          kvLifecycleMode
+	overlayBytes  int64
+	mixedPayloads bool
+	largePad      string
+	ctx           context.Context
+	clk           *sim.SimClock
+	sh            *KVShard
+	coord         *wal.NodeWALCoordinator
 
 	// stopLifecycle ends the lifecycle goroutine and stop ends the clients
 	// too.  bgStop ends the committer and the node loop, which must run until
@@ -157,9 +168,10 @@ type kvLifecycleRun struct {
 	// stagedWrites counts acknowledged writes that put a record in the WAL.
 	// a write that changes nothing returns without the WAL, even on a fenced
 	// shard, so it is not counted.
-	stagedWrites atomic.Int64
-	stepsDone    atomic.Int64
-	currentStep  atomic.Pointer[string]
+	stagedWrites     atomic.Int64
+	largeValueWrites atomic.Int64
+	stepsDone        atomic.Int64
+	currentStep      atomic.Pointer[string]
 
 	reads             atomic.Int64
 	otherWrites       atomic.Int64
@@ -1047,7 +1059,37 @@ func (w *kvLifecycleWriter) expected(v *kvLifecycleValue) (*uint64, bool) {
 
 func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditional bool) {
 	v.seq++
-	val := v.tag + strconv.Itoa(v.seq) + "_" + strings.Repeat("x", w.rng.IntN(64)<<w.rng.IntN(5))
+	var val string
+	if r.mixedPayloads {
+		var padLen int
+		switch w.rng.IntN(12) {
+		case 0, 1:
+			// Large value (64 KiB .. 320 KiB) exercising Pebble value separation,
+			// tight overlay pressure, RecKVOp, Truncate, and SnapshotInstall.
+			padLen = (64 << 10) + w.rng.IntN(256<<10)
+		case 2:
+			// Oversized boundary value (> 512 KiB overlay budget) testing
+			// immediate ErrOverlayFull rejection without corrupting state.
+			padLen = (520 << 10) + w.rng.IntN(64<<10)
+		case 3:
+			// Medium value (4 KiB .. 32 KiB).
+			padLen = (4 << 10) + w.rng.IntN(28<<10)
+		case 4:
+			// Tiny boundary value (just tag + seq).
+			padLen = 0
+		default:
+			// Small value (1 B .. 1 KiB).
+			padLen = 1 + w.rng.IntN(1024)
+		}
+		if padLen == 0 {
+			val = v.tag + strconv.Itoa(v.seq)
+		} else {
+			seqStr := strconv.Itoa(v.seq)
+			val = v.tag + seqStr + "_" + r.largePad[:padLen] + "_e" + seqStr
+		}
+	} else {
+		val = v.tag + strconv.Itoa(v.seq) + "_" + strings.Repeat("x", w.rng.IntN(64)<<w.rng.IntN(5))
+	}
 	req := kvstore.SetReq{
 		Key:   v.key,
 		Value: []byte(val),
@@ -1091,6 +1133,9 @@ func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 			v.ack(next)
 			v.ver, v.verKnown, v.maxVer = meta.Version, true, meta.Version
 			r.stagedWrites.Add(1)
+			if len(req.Value) >= 64<<10 {
+				r.largeValueWrites.Add(1)
+			}
 		case errors.Is(err, engine.ErrMutationOutcomeUnknown):
 			r.clientErr("Set", err)
 			v.maybe(next)
@@ -1119,6 +1164,9 @@ func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 		v.ack(next)
 		v.ver, v.verKnown, v.maxVer = meta.Version, true, meta.Version
 		r.stagedWrites.Add(1)
+		if len(req.Value) >= 64<<10 {
+			r.largeValueWrites.Add(1)
+		}
 	case errors.Is(err, kvstore.ErrConflict):
 		if !wrong {
 			r.failf("Set %s returned ErrConflict, Expected %v, version known %v is %d", v.tag, req.Expected != nil, v.verKnown, v.ver)
@@ -1321,9 +1369,32 @@ func kvLifecycleValueMismatch(v *kvLifecycleValue, meta kvstore.Meta, val []byte
 func (w *kvLifecycleWriter) push(r *kvLifecycleRun, l *kvLifecycleList) {
 	l.seq++
 	id := "i" + strconv.Itoa(w.rng.IntN(kvLifecycleItemIDs))
+	var itemVal string
+	if r.mixedPayloads {
+		var padLen int
+		switch w.rng.IntN(8) {
+		case 0:
+			// Large list item (32 KiB .. 96 KiB).
+			padLen = (32 << 10) + w.rng.IntN(64<<10)
+		case 1:
+			// Medium list item (4 KiB .. 16 KiB).
+			padLen = (4 << 10) + w.rng.IntN(12<<10)
+		default:
+			// Small list item (0 .. 512 B).
+			padLen = w.rng.IntN(512)
+		}
+		seqStr := strconv.Itoa(l.seq)
+		if padLen == 0 {
+			itemVal = l.tag + id + "_" + seqStr
+		} else {
+			itemVal = l.tag + id + "_" + seqStr + "_" + r.largePad[:padLen] + "_e" + seqStr
+		}
+	} else {
+		itemVal = l.tag + id + "_" + strconv.Itoa(l.seq) + "_" + strings.Repeat("y", w.rng.IntN(200))
+	}
 	it := kvLifecycleItem{
 		id:  id,
-		val: l.tag + id + "_" + strconv.Itoa(l.seq) + "_" + strings.Repeat("y", w.rng.IntN(200)),
+		val: itemVal,
 	}
 	overwrite := w.rng.IntN(4) == 0
 
@@ -1799,4 +1870,212 @@ func (r *kvLifecycleRun) verify(t *testing.T, writers []*kvLifecycleWriter) (che
 		}
 	}
 	return checked, open
+}
+
+// TestKVShardLifecyclePebbleCompoundBoundary exercises real Pebble backed by a
+// crashable MemFS under a tight overlay budget with mixed small (1 B - 1 KiB)
+// and large (64 KiB - 320 KiB, plus >512 KiB oversized) values across
+// concurrent RecKVOp traffic, Truncate, SnapshotInstall, and multiple
+// power-loss CrashClone reopens followed by full oracle verification.
+func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
+	seed := kvLifecycleDefaultSeed + 77
+	if v := os.Getenv(kvLifecycleSeedEnv); v != "" {
+		parsed, err := strconv.ParseUint(v, 10, 64)
+		require.NoError(t, err)
+		seed = parsed
+	}
+	phaseLoad := kvLifecycleCompoundPhaseLoad
+	if v := os.Getenv(kvLifecycleDurationEnv); v != "" {
+		parsed, err := time.ParseDuration(v)
+		require.NoError(t, err)
+		phaseLoad = parsed / 2
+		if phaseLoad < 100*time.Millisecond {
+			phaseLoad = 100 * time.Millisecond
+		}
+	}
+
+	rng := sim.NewRand(seed).Derive("pebble-compound-boundary")
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(rng.Derive("wal-fs"))
+	h := newKVBackendHarness(t, kvBackendPebble, rng.Uint64())
+
+	mode := kvLifecycleModes[0] // commit_tracking_deferred_apply
+	r := &kvLifecycleRun{
+		kind:          kvBackendPebble,
+		mode:          mode,
+		overlayBytes:  kvLifecycleCompoundOverlayBytes,
+		mixedPayloads: true,
+		largePad:      strings.Repeat("x", 640<<10),
+		ctx:           context.Background(),
+		clk:           clk,
+		nodeWake:      make(chan struct{}, 1),
+	}
+
+	openShard := func() {
+		t.Helper()
+		r.sh, r.coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+			c.CommitTracking = mode.commitTracking
+			c.DeferEngineApply = mode.deferApply
+			c.OverlayBytes = r.overlayBytes
+			c.OverlayPressureBytes = r.overlayBytes / 4
+			c.OnOverlayPressure = func() {
+				select {
+				case r.nodeWake <- struct{}{}:
+				default:
+				}
+			}
+		})
+		require.Equal(t, KVPebbleSnapshotEngineTag, r.sh.SnapshotEngineTag())
+	}
+
+	openShard()
+	defer r.close(t)
+
+	_, err := r.sh.AppendTermBarrier(1)
+	require.NoError(t, err)
+	r.term = 1
+
+	const compoundWriters = 4
+	const compoundReaders = 2
+	writers := make([]*kvLifecycleWriter, compoundWriters)
+	for w := range writers {
+		writers[w] = newKVLifecycleWriter(t, r, w, rng.Derive("writer-"+strconv.Itoa(w)))
+	}
+	for i := range 4 {
+		r.sweepKeys = append(r.sweepKeys, kvTestKey(t, kvstore.KindValue, "sweep", fmt.Sprintf("sv-%d", i)))
+	}
+	for i := range 2 {
+		r.sweepKeys = append(r.sweepKeys, kvTestKey(t, kvstore.KindList, "sweep", fmt.Sprintf("sl-%d", i)))
+	}
+	probeKey := kvTestKey(t, kvstore.KindValue, "compound_probe", "unflushed")
+
+	steps := r.stepTable()
+	r.stepCounts = make([]atomic.Int64, len(steps))
+
+	runPhase := func(phaseName string) {
+		t.Helper()
+		r.stopLifecycle.Store(false)
+		r.stop.Store(false)
+		r.bgStop.Store(false)
+
+		var clients, lifecycle, background sync.WaitGroup
+		background.Go(r.committer)
+		nodeRNG := rng.Derive(phaseName + "-node-loop")
+		background.Go(func() {
+			r.nodeLoop(nodeRNG)
+		})
+		for _, w := range writers {
+			clients.Go(func() {
+				w.run(r)
+			})
+		}
+		for i := range compoundReaders {
+			readerRNG := rng.Derive(phaseName + "-reader-" + strconv.Itoa(i))
+			clients.Go(func() {
+				r.reader(readerRNG)
+			})
+		}
+		sweepRNG := rng.Derive(phaseName + "-sweeper")
+		clients.Go(func() {
+			r.sweeper(sweepRNG)
+		})
+		lifecycleRNG := rng.Derive(phaseName + "-lifecycle")
+		lifecycle.Go(func() {
+			r.lifecycle(steps, lifecycleRNG)
+		})
+
+		r.watch(t, phaseLoad, &lifecycle, &clients)
+		r.bgStop.Store(true)
+		r.join(t, phaseName+" committer and node loop", &background)
+
+		if failures := r.takeFailures(); len(failures) > 0 {
+			t.Fatalf("%s: %d failures, first ones:\n%s", phaseName, len(failures), strings.Join(failures, "\n"))
+		}
+	}
+
+	writeUnflushedLargeProbe := func(tag string) []byte {
+		t.Helper()
+		r.sh.Unfence(r.term)
+		payload := []byte(tag + "_" + r.largePad[:128<<10] + "_" + tag)
+		prevDurable := r.sh.DurableLSN()
+		done := make(chan error, 1)
+		go func() {
+			_, sErr := r.sh.Table().Set(r.ctx, kvstore.SetReq{
+				Key:   probeKey,
+				Value: payload,
+				TTL:   time.Hour,
+			})
+			done <- sErr
+		}()
+		require.Eventually(t, func() bool {
+			return r.sh.DurableLSN() > prevDurable
+		}, 2*time.Second, time.Millisecond)
+		r.sh.SetCommittedLSN(r.sh.DurableLSN())
+		require.NoError(t, <-done)
+		require.NoError(t, r.coord.WAL().PersistCommittedAll())
+		require.NoError(t, r.sh.ApplyPersisted(r.sh.CommittedLSN()))
+		return payload
+	}
+
+	crashAndReopen := func(cfg vfs.CrashCloneCfg, wantProbe []byte) {
+		t.Helper()
+		// Crash-clone Pebble BEFORE closing so unflushed memtable state is
+		// genuinely discarded on the power-loss filesystem image.
+		h.crashWithConfig(cfg)
+		require.NoError(t, r.sh.Close())
+		require.NoError(t, r.coord.Close())
+		walFS.Crash(sim.PowerLossDropAll)
+
+		openShard()
+		require.False(t, r.sh.NeedsCatchup(), "crash recovery must not falsely latch NeedsCatchup")
+		r.settle(t)
+
+		_, gotProbe, gErr := r.sh.Table().Get(r.ctx, probeKey, nil)
+		require.NoError(t, gErr, "unflushed probe key must recover from WAL replay after Pebble CrashClone")
+		require.Equal(t, wantProbe, gotProbe)
+		r.verify(t, writers)
+	}
+
+	// Phase 1: concurrent mixed-size load + Truncate + SnapshotInstall -> full power-loss crash.
+	runPhase("phase1")
+	require.Positive(t, r.stagedWrites.Load())
+	require.Positive(t, r.largeValueWrites.Load(), "expected large (>=64 KiB) values to commit")
+	require.Positive(t, r.overlayFullErrs.Load(), "expected tight overlay budget to exercise ErrOverlayFull")
+	probe1 := writeUnflushedLargeProbe("crash1")
+	crashAndReopen(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}, probe1)
+
+	// Phase 2: continue concurrent load on the crash-recovered shard -> partial power-loss crash.
+	r.term++
+	_, err = r.sh.AppendTermBarrier(r.term)
+	require.NoError(t, err)
+	phase1Writes := r.stagedWrites.Load()
+	runPhase("phase2")
+	require.Greater(t, r.stagedWrites.Load(), phase1Writes, "expected phase 2 to commit additional writes")
+	for i := range steps {
+		if !steps[i].skip(r) {
+			require.Positive(t, r.stepCounts[i].Load(), "lifecycle step %s did not run across phases", steps[i].name)
+		}
+	}
+
+	probe2 := writeUnflushedLargeProbe("crash2")
+	crashAndReopen(vfs.CrashCloneCfg{
+		UnsyncedDataPercent: 50,
+		RNG:                 rand.New(rand.NewPCG(seed, 5050)),
+	}, probe2)
+
+	// Final clean flush + close + reopen verifies all data survives in Pebble
+	// SSTs/blobs with zero WAL replay required.
+	require.NoError(t, r.sh.ReclaimWAL())
+	require.NoError(t, r.sh.Close())
+	require.NoError(t, r.coord.Close())
+	openShard()
+	r.sh.Unfence(r.term)
+	require.False(t, r.sh.NeedsCatchup())
+	require.Zero(t, r.sh.Table().OverlayBytes())
+	_, gotProbe, err := r.sh.Table().Get(r.ctx, probeKey, nil)
+	require.NoError(t, err)
+	require.Equal(t, probe2, gotProbe)
+	checked, open := r.verify(t, writers)
+	t.Logf("pebble compound boundary passed: staged=%d large=%d overlayFull=%d truncated=%d checked=%d open=%d",
+		r.stagedWrites.Load(), r.largeValueWrites.Load(), r.overlayFullErrs.Load(), r.truncated.Load(), checked, open)
 }

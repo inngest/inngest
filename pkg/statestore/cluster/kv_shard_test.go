@@ -97,8 +97,31 @@ func (h *kvBackendHarness) newBackend(t *testing.T) KVSnapshotEngine {
 }
 
 func (h *kvBackendHarness) crashDropUnsynced() {
-	if h.kind == kvBackendMem && h.simFS != nil {
-		h.simFS.Crash(sim.PowerLossDropAll)
+	h.crashWithConfig(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+}
+
+func (h *kvBackendHarness) crashWithConfig(cfg vfs.CrashCloneCfg) {
+	switch h.kind {
+	case kvBackendMem:
+		if h.simFS != nil {
+			mode := sim.PowerLossDropAll
+			if cfg.UnsyncedDataPercent > 0 {
+				mode = sim.PowerLossReorderSubset
+			}
+			h.simFS.Crash(mode)
+		}
+	case kvBackendPebble:
+		if h.pebbleFS == nil {
+			return
+		}
+		memFS, ok := h.pebbleFS.(*vfs.MemFS)
+		if !ok {
+			panic(fmt.Sprintf("kvBackendHarness.crashWithConfig requires crashable *vfs.MemFS, got %T", h.pebbleFS))
+		}
+		// CrashClone captures a crash-consistent snapshot of synced files and
+		// directories in a fresh crashable MemFS. Any live engine handle stays
+		// bound to the abandoned pre-crash FS until closed by the caller.
+		h.pebbleFS = memFS.CrashClone(cfg)
 	}
 }
 
@@ -312,8 +335,10 @@ func TestKVShardRestartAndWALReplayPreservesUncommittedOverlay(t *testing.T) {
 		require.Equal(t, uint64(4), f.CommittedLSN())
 		require.Equal(t, uint64(4), f.EngineAppliedLSN())
 
+		h.crashDropUnsynced()
 		require.NoError(t, f.Close())
 		require.NoError(t, coord.Close())
+		walFS.Crash(sim.PowerLossDropAll)
 
 		// Reopen: LSN 4 is committed and applied to engine; LSN 5..6 stay in
 		// overlay uncommitted and must not leak to the engine.
@@ -2976,9 +3001,12 @@ func TestKVShardBoundedStartupWALReplay(t *testing.T) {
 			require.NoError(t, <-done)
 		}
 		require.NoError(t, coord.WAL().PersistCommittedAll())
-		// Close without flushing the engine so markerLSN stays 0 on reopen.
+		// Crash without flushing the engine so unsynced memtable/SST state is
+		// dropped and markerLSN stays 0 on reopen.
+		h.crashDropUnsynced()
 		require.NoError(t, sh.Close())
 		require.NoError(t, coord.Close())
+		walFS.Crash(sim.PowerLossDropAll)
 
 		// Reopen with OverlayBytes=16 KiB (~1/4 of WAL payload) and a huge
 		// ApplyBatchBytes=1 MiB so multiple intermediate eng.Apply calls prove
@@ -4979,5 +5007,255 @@ func TestKVShardAbortSnapshotInstallAfterCommitInstallDoesNotMountUnverifiedDB(t
 		require.Equal(t, uint64(0), reopened.EngineAppliedLSN())
 		_, _, err = reopened.Table().Get(ctx, k1, nil)
 		require.ErrorIs(t, err, kvstore.ErrNotFound)
+	})
+}
+
+// pebblePermanentFaultFS wraps a vfs.FS and permanently fails SST creation
+// (with an optional delay) while fail is set.
+type pebblePermanentFaultFS struct {
+	vfs.FS
+	fail  atomic.Bool
+	delay time.Duration
+	err   error
+}
+
+func (f *pebblePermanentFaultFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if f.fail.Load() && strings.HasSuffix(name, ".sst") {
+		if f.delay > 0 {
+			time.Sleep(f.delay)
+		}
+		return nil, f.err
+	}
+	return f.FS.Create(name, category)
+}
+
+func TestKVShardHarnessCrashDropUnsyncedPebble(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9401))
+	h := newKVBackendHarness(t, kvBackendPebble, 9402)
+
+	// Write an unsynced file directly to pebbleFS and confirm crashDropUnsynced
+	// drops it (proving CrashClone actually discards unsynced FS mutations).
+	f, err := h.pebbleFS.Create("unsynced-probe.tmp", vfs.WriteCategoryUnspecified)
+	require.NoError(t, err)
+	_, err = f.Write([]byte("ephemeral"))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	h.crashDropUnsynced()
+	_, err = h.pebbleFS.Stat("unsynced-probe.tmp")
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	k1 := kvTestKey(t, kvstore.KindValue, "crash_probe", "k1")
+	k2 := kvTestKey(t, kvstore.KindValue, "crash_probe", "k2")
+
+	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), nil)
+	_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("flushed-v1")})
+	require.NoError(t, err)
+	require.NoError(t, sh.ReclaimWAL())
+	flushedLSN := sh.EngineAppliedLSN()
+	require.Equal(t, uint64(1), flushedLSN)
+
+	// Apply k2 to Pebble's memtable WITHOUT flushing to disk, then power-loss crash.
+	_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("unflushed-v2")})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), sh.EngineAppliedLSN())
+
+	h.crashDropUnsynced()
+	require.NoError(t, sh.Close())
+	require.NoError(t, coord.Close())
+	walFS.Crash(sim.PowerLossDropAll)
+
+	// Opening the raw Pebble engine directly on the crash-cloned FS must show
+	// only the flushed LSN (k2 was dropped from the unflushed memtable).
+	rawBackend := h.newBackend(t)
+	rawEng, err := rawBackend.Open()
+	require.NoError(t, err)
+	require.Equal(t, flushedLSN, rawEng.AppliedLSN())
+	_, pin, ok, err := rawEng.Get(k2)
+	require.NoError(t, err)
+	pin.Release()
+	require.False(t, ok, "unflushed memtable key must not survive Pebble CrashClone")
+	require.NoError(t, rawEng.Close())
+	require.NoError(t, rawBackend.Close())
+
+	// Opening the full KVShard must replay k2 from the surviving WAL.
+	sh2, coord2 := openKVTestShard(t, clk, walFS, h.newBackend(t), nil)
+	defer func() {
+		_ = sh2.Close()
+		_ = coord2.Close()
+	}()
+	require.Equal(t, uint64(2), sh2.EngineAppliedLSN())
+	_, val1, err := sh2.Table().Get(ctx, k1, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("flushed-v1"), val1)
+	_, val2, err := sh2.Table().Get(ctx, k2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("unflushed-v2"), val2)
+}
+
+func TestKVShardCloseUnderPermanentPebbleAndWALFault(t *testing.T) {
+	assertCloseBounded := func(t *testing.T, sh *KVShard, coord *wal.NodeWALCoordinator) {
+		t.Helper()
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- sh.Close()
+		}()
+		select {
+		case closeErr := <-closeDone:
+			// Under a permanently faulted disk, Close may return a disk error
+			// or nil; the invariant being verified is bounded non-deadlocking return.
+			t.Logf("KVShard.Close returned under permanent fault: %v", closeErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("KVShard.Close deadlocked under permanent disk fault")
+		}
+		coordDone := make(chan error, 1)
+		go func() {
+			coordDone <- coord.Close()
+		}()
+		select {
+		case coordErr := <-coordDone:
+			t.Logf("NodeWALCoordinator.Close returned under permanent fault: %v", coordErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("NodeWALCoordinator.Close deadlocked under permanent disk fault")
+		}
+	}
+
+	t.Run("permanent_pebble_sst_fault_with_timed_out_reclaim_and_flush", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9501))
+		pebbleErr := errors.New("permanent pebble SST EIO")
+		faultFS := &pebblePermanentFaultFS{
+			FS:    vfs.NewCrashableMem(),
+			delay: 60 * time.Millisecond,
+			err:   pebbleErr,
+		}
+		backend, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:                    "kv-perm-fault",
+			FS:                     faultFS,
+			MemTableBytes:          256 << 10,
+			DisableValueSeparation: true,
+		})
+		require.NoError(t, err)
+
+		sh, coord := openKVTestShard(t, clk, walFS, backend, func(c *KVShardConfig) {
+			c.CommitTracking = false
+		})
+
+		k := kvTestKey(t, kvstore.KindValue, "perm_fault", "k")
+		payload := bytes.Repeat([]byte("p"), 100<<10)
+
+		// Establish a baseline flush before injecting permanent SST errors.
+		for range 4 {
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: payload})
+			require.NoError(t, err)
+		}
+		require.NoError(t, sh.ReclaimWALContext(ctx))
+
+		// Permanently fail Pebble SST creation and fill memtables toward the
+		// Pebble write-stall threshold.
+		faultFS.fail.Store(true)
+		for range 3 {
+			_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: payload})
+			require.NoError(t, err)
+		}
+
+		// ReclaimWALContext times out promptly while SST creation is failing.
+		reclaimCtx, reclaimCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		err = sh.ReclaimWALContext(reclaimCtx)
+		reclaimCancel()
+		require.Error(t, err)
+
+		// FlushForSnapshot also fails/times out promptly under the same fault.
+		flushCtx, flushCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		err = sh.FlushForSnapshot(flushCtx, sh.DurableLSN(), 0)
+		flushCancel()
+		require.Error(t, err)
+
+		// Keep faultFS.fail permanently true and verify KVShard.Close returns promptly.
+		require.True(t, faultFS.fail.Load())
+		assertCloseBounded(t, sh, coord)
+	})
+
+	t.Run("permanent_pebble_and_wal_sync_fault_simultaneous", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9502))
+		walErr := errors.New("permanent WAL sync EIO")
+		pebbleErr := errors.New("permanent pebble SST EIO")
+		faultFS := &pebblePermanentFaultFS{
+			FS:    vfs.NewCrashableMem(),
+			delay: 50 * time.Millisecond,
+			err:   pebbleErr,
+		}
+		backend, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir:                    "kv-dual-fault",
+			FS:                     faultFS,
+			MemTableBytes:          256 << 10,
+			DisableValueSeparation: true,
+		})
+		require.NoError(t, err)
+
+		sh, coord := openKVTestShard(t, clk, walFS, backend, func(c *KVShardConfig) {
+			c.CommitTracking = true
+			c.DeferEngineApply = true
+		})
+		sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error {
+			return nil
+		}))
+
+		k := kvTestKey(t, kvstore.KindValue, "dual_fault", "k")
+		payload := bytes.Repeat([]byte("w"), 100<<10)
+
+		writeAndCommit := func(n int) {
+			for range n {
+				done := make(chan error, 1)
+				prev := sh.DurableLSN()
+				go func() {
+					_, sErr := sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: payload})
+					done <- sErr
+				}()
+				require.Eventually(t, func() bool {
+					return sh.DurableLSN() > prev
+				}, 2*time.Second, time.Millisecond)
+				sh.SetCommittedLSN(sh.DurableLSN())
+				require.NoError(t, <-done)
+			}
+		}
+
+		writeAndCommit(3)
+		require.NoError(t, coord.WAL().PersistCommittedAll())
+		require.NoError(t, sh.ApplyPersisted(sh.CommittedLSN()))
+		require.NoError(t, sh.ReclaimWALContext(ctx))
+
+		// Permanently break Pebble SST creation, apply enough committed data to
+		// trigger background flush attempts, and then permanently break WAL syncs too.
+		faultFS.fail.Store(true)
+		writeAndCommit(3)
+		require.NoError(t, coord.WAL().PersistCommittedAll())
+		require.NoError(t, sh.ApplyPersisted(sh.CommittedLSN()))
+
+		walFS.InjectSyncError(walErr, 1_000_000)
+
+		// Subsequent WAL-backed writes fail cleanly on WAL sync.
+		_, writeErr := sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("after-wal-fault")})
+		require.Error(t, writeErr)
+
+		// ReclaimWALContext and FlushForSnapshot both fail/timeout cleanly.
+		reclaimCtx, reclaimCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		err = sh.ReclaimWALContext(reclaimCtx)
+		reclaimCancel()
+		require.Error(t, err)
+
+		flushCtx, flushCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		err = sh.FlushForSnapshot(flushCtx, sh.CommittedLSN(), 0)
+		flushCancel()
+		require.Error(t, err)
+
+		// Notify background apply worker while WAL sync and Pebble SST faults are
+		// both permanently active, then close immediately.
+		sh.NotifyPersistedCommit()
+		assertCloseBounded(t, sh, coord)
 	})
 }

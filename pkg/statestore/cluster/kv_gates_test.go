@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -949,18 +950,36 @@ type kvGateShardFS struct {
 }
 
 type kvGateNodeDisk struct {
-	mu     sync.Mutex
-	seed   uint64
-	walFS  *sim.SimFS
-	shards map[uint32]*kvGateShardFS
+	mu       sync.Mutex
+	seed     uint64
+	walFS    *sim.SimFS
+	shards   map[uint32]*kvGateShardFS
+	pebbleFS *vfs.MemFS
 }
 
 func newKVGateNodeDisk(seed uint64) *kvGateNodeDisk {
-	return &kvGateNodeDisk{
+	return newKVGateNodeDiskWithPebble(seed, false)
+}
+
+func newKVGateNodeDiskWithPebble(seed uint64, usePebble bool) *kvGateNodeDisk {
+	d := &kvGateNodeDisk{
 		seed:   seed,
 		walFS:  sim.NewSimFS(sim.NewRand(seed)),
 		shards: make(map[uint32]*kvGateShardFS),
 	}
+	if usePebble {
+		d.pebbleFS = vfs.NewCrashableMem()
+	}
+	return d
+}
+
+func (d *kvGateNodeDisk) currentPebbleFS() vfs.FS {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pebbleFS == nil {
+		return nil
+	}
+	return d.pebbleFS
 }
 
 func (d *kvGateNodeDisk) shardFactory() ShardFSFactory {
@@ -998,6 +1017,14 @@ func (d *kvGateNodeDisk) kvSimFS(shardID uint32) *sim.SimFS {
 func (d *kvGateNodeDisk) crashAll(mode sim.PowerLossMode) {
 	d.walFS.Crash(mode)
 	d.mu.Lock()
+	if d.pebbleFS != nil {
+		cfg := vfs.CrashCloneCfg{UnsyncedDataPercent: 0}
+		if mode != sim.PowerLossDropAll {
+			cfg.UnsyncedDataPercent = 50
+			cfg.RNG = rand.New(rand.NewPCG(d.seed, uint64(mode)+1))
+		}
+		d.pebbleFS = d.pebbleFS.CrashClone(cfg)
+	}
 	shards := make([]*kvGateShardFS, 0, len(d.shards))
 	for _, s := range d.shards {
 		shards = append(shards, s)
@@ -1095,6 +1122,10 @@ type kvSimClusterOpts struct {
 	startController         bool
 	nodeDeadAfter           time.Duration
 	stepInterval            time.Duration
+	usePebble               bool
+	kvOverlayBytes          int64
+	kvOverlayPressureBytes  int64
+	kvMemTableBytes         int
 }
 
 type kvSimCluster struct {
@@ -1217,7 +1248,7 @@ func newKVSimCluster(t *testing.T, opts kvSimClusterOpts) *kvSimCluster {
 	}
 
 	for i, id := range nodeOrder {
-		sc.disks[id] = newKVGateNodeDisk(opts.seed + uint64((i+1)*1000))
+		sc.disks[id] = newKVGateNodeDiskWithPebble(opts.seed+uint64((i+1)*1000), opts.usePebble)
 		sc.nodePart[id] = &atomic.Bool{}
 		sc.bootSeq[id] = 1
 		require.NoError(t, sc.createAndStartNode(id, fmt.Sprintf("%s-boot-1", id)))
@@ -1293,6 +1324,10 @@ func (sc *kvSimCluster) pickLiveNode() *Node {
 
 func (sc *kvSimCluster) createAndStartNode(id, bootID string) error {
 	disk := sc.disks[id]
+	memTableBytes := sc.opts.kvMemTableBytes
+	if memTableBytes == 0 {
+		memTableBytes = 4 << 20
+	}
 	ncfg := NodeConfig{
 		NodeID:                     id,
 		Addr:                       sc.addrs[id],
@@ -1306,10 +1341,13 @@ func (sc *kvSimCluster) createAndStartNode(id, bootID string) error {
 		ReportInterval:             sc.opts.reportInterval,
 		KeyTTL:                     24 * time.Hour,
 		ClaimTTL:                   24 * time.Hour,
-		KVUseMemEngine:             true,
+		KVUseMemEngine:             !sc.opts.usePebble,
+		KVPebbleFS:                 disk.currentPebbleFS(),
 		KVCacheBytes:               64 << 20,
-		KVMemTableBytes:            4 << 20,
+		KVMemTableBytes:            memTableBytes,
 		KVMinBlockCacheBytes:       8 << 20,
+		KVOverlayBytes:             sc.opts.kvOverlayBytes,
+		KVOverlayPressureBytes:     sc.opts.kvOverlayPressureBytes,
 		KVCommitPersistInterval:    sc.opts.kvCommitPersistInterval,
 		KVCommitPersistMinInterval: 5 * time.Millisecond,
 		KVSweepInterval:            sc.opts.kvSweepInterval,
@@ -1670,10 +1708,71 @@ func isChaosTransientErr(err error) bool {
 		strings.Contains(err.Error(), "context canceled")
 }
 
-func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
-	seeds := []uint64{101, 202, 303}
+type kvChaosGateConfig struct {
+	seeds                  []uint64
+	usePebble              bool
+	kvOverlayBytes         int64
+	kvOverlayPressureBytes int64
+	kvMemTableBytes        int
+	mixedPayloads          bool
+}
 
-	for _, seed := range seeds {
+func makeKVChaosPayload(prefix []byte, rng *rand.Rand, maxLarge int, mixed bool) []byte {
+	if !mixed {
+		return prefix
+	}
+	var padLen int
+	switch rng.IntN(8) {
+	case 0, 1:
+		// Large payload exercising Pebble value separation, overlay pressure,
+		// and multi-chunk snapshot catchup.
+		minLarge := maxLarge / 3
+		padLen = minLarge + rng.IntN(maxLarge-minLarge+1)
+	case 2:
+		// Medium payload (4 KiB .. 16 KiB).
+		padLen = (4 << 10) + rng.IntN(12<<10)
+	case 3:
+		// Tiny boundary payload.
+		return prefix
+	default:
+		// Small payload (64 B .. 1 KiB).
+		padLen = 64 + rng.IntN(960)
+	}
+	suffix := fmt.Appendf(nil, "|%08x", rng.Uint32())
+	out := make([]byte, len(prefix)+padLen+len(suffix))
+	copy(out, prefix)
+	fill := byte('a' + rng.IntN(26))
+	for i := len(prefix); i < len(prefix)+padLen; i++ {
+		out[i] = fill
+	}
+	copy(out[len(prefix)+padLen:], suffix)
+	return out
+}
+
+func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
+	runGateKVChaosFailoverCatchupLinearizability(t, kvChaosGateConfig{
+		seeds: []uint64{101, 202, 303},
+	})
+}
+
+func TestGateKVChaosFailoverCatchupLinearizabilityPebble(t *testing.T) {
+	runGateKVChaosFailoverCatchupLinearizability(t, kvChaosGateConfig{
+		seeds:                  []uint64{404, 505},
+		usePebble:              true,
+		kvOverlayBytes:         512 << 10,
+		kvOverlayPressureBytes: 128 << 10,
+		kvMemTableBytes:        1 << 20,
+		mixedPayloads:          true,
+	})
+}
+
+func runGateKVChaosFailoverCatchupLinearizability(t *testing.T, cfg kvChaosGateConfig) {
+	opTimeout := 400 * time.Millisecond
+	if cfg.usePebble {
+		opTimeout = 800 * time.Millisecond
+	}
+
+	for _, seed := range cfg.seeds {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
 			sc := newKVSimCluster(t, kvSimClusterOpts{
 				seed:                    seed,
@@ -1687,11 +1786,24 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 				startController:         true,
 				nodeDeadAfter:           300 * time.Millisecond,
 				stepInterval:            25 * time.Millisecond,
+				usePebble:               cfg.usePebble,
+				kvOverlayBytes:          cfg.kvOverlayBytes,
+				kvOverlayPressureBytes:  cfg.kvOverlayPressureBytes,
+				kvMemTableBytes:         cfg.kvMemTableBytes,
 			})
 			ctx := context.Background()
 			c := sc.client
 			tbl := sc.coord.Table()
 			require.Len(t, tbl.KVShardIDs, 4)
+			if cfg.usePebble {
+				for _, sid := range tbl.KVShardIDs {
+					sr, ok := tbl.Shard(sid)
+					require.True(t, ok)
+					pKV := sc.node(sr.Primary).KVShard(sid)
+					require.NotNil(t, pKV)
+					require.Equal(t, KVPebbleSnapshotEngineTag, pKV.SnapshotEngineTag(), "expected real Pebble backend on shard %d", sid)
+				}
+			}
 
 			// Allocate 2 value keys and 1 list key per KV shard.
 			valKeys := make([]kvstore.Key, 0, 8)
@@ -1862,7 +1974,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 						idx := owned[iter%len(owned)]
 						k := valKeys[idx]
 						h := valHist[idx]
-						opCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+						opCtx, cancel := context.WithTimeout(ctx, opTimeout)
 
 						h.mu.Lock()
 						needReconcile := h.pending != nil
@@ -1882,7 +1994,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 						if !cur.present {
 							// Recreate with Expected == 0; new version MUST strictly
 							// exceed every previous version observed for this key.
-							newVal := fmt.Appendf(nil, "w%d-recreate-%d-%d", workerID, iter, rng.Uint32())
+							newVal := makeKVChaosPayload(fmt.Appendf(nil, "w%d-recreate-%d-%d", workerID, iter, rng.Uint32()), rng, 128<<10, cfg.mixedPayloads)
 							newExp := baseExp + int64((iter+1)*1000)
 							cand := kvExpectedValState{
 								present:     true,
@@ -1934,7 +2046,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 						switch rng.IntN(5) {
 						case 0, 1:
 							// CAS update with Expected == cur.version.
-							newVal := fmt.Appendf(nil, "w%d-v%d-i%d-%d", workerID, cur.version+1, iter, rng.Uint32())
+							newVal := makeKVChaosPayload(fmt.Appendf(nil, "w%d-v%d-i%d-%d", workerID, cur.version+1, iter, rng.Uint32()), rng, 128<<10, cfg.mixedPayloads)
 							newExp := cur.expiresAtMS + int64(500+rng.IntN(2000))
 							cand := kvExpectedValState{
 								present:     true,
@@ -2149,7 +2261,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 						default:
 						}
 						iter++
-						opCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+						opCtx, cancel := context.WithTimeout(ctx, opTimeout)
 
 						h.mu.Lock()
 						needReconcile := h.pending != nil
@@ -2195,7 +2307,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 							}
 
 							id := fmt.Sprintf("it-%d-%d", iter, rng.IntN(10000))
-							val := fmt.Appendf(nil, "l%d-v%d", listIdx, iter)
+							val := makeKVChaosPayload(fmt.Appendf(nil, "l%d-v%d", listIdx, iter), rng, 64<<10, cfg.mixedPayloads)
 							exp := baseExp + int64((iter+1)*1000)
 
 							cand := cur.clone()
@@ -2257,7 +2369,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 							// Overwrite existing item: must preserve arrival position and Seq.
 							targetIdx := rng.IntN(len(cur.items))
 							target := cur.items[targetIdx]
-							newVal := fmt.Appendf(nil, "ow-%d-%d", listIdx, iter)
+							newVal := makeKVChaosPayload(fmt.Appendf(nil, "ow-%d-%d", listIdx, iter), rng, 64<<10, cfg.mixedPayloads)
 							exp := baseExp + int64((iter+1)*1000)
 							cand := cur.clone()
 							cand.items[targetIdx].value = newVal
@@ -2558,7 +2670,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 				}
 				require.NotEmpty(t, fromFollower)
 				require.NotEmpty(t, toThird)
-				mvCtx, mvCancel := context.WithTimeout(ctx, 10*time.Second)
+				mvCtx, mvCancel := context.WithTimeout(ctx, 15*time.Second)
 				require.NoError(t, c.MoveShard(mvCtx, sid, fromFollower, toThird))
 				mvCancel()
 				persistAndReclaimAll()
@@ -2588,7 +2700,7 @@ func TestGateKVChaosFailoverCatchupLinearizability(t *testing.T) {
 				time.Sleep(100 * time.Millisecond)
 				sc.restartNode(crashedNode)
 
-				kvClusterWaitUntil(t, 8*time.Second, "restarted node completes WAL replay and rejoins InSync", func() bool {
+				kvClusterWaitUntil(t, 12*time.Second, "restarted node completes WAL replay and rejoins InSync", func() bool {
 					curTbl := sc.coord.Table()
 					for _, ksid := range curTbl.KVShardIDs {
 						cur, exists := curTbl.Shard(ksid)
