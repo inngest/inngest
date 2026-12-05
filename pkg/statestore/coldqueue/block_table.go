@@ -370,6 +370,10 @@ type ODirectFIFOWheelStore struct {
 	nextPinID uint64
 	pins      map[uint64]*snapshotPin
 
+	// Per-vshard ColdLocUpdate observers (invoked strictly outside s.mu).
+	locHandlers       map[VShardID]func([]ColdLocUpdate)
+	pendingLocUpdates []ColdLocUpdate
+
 	// Open handle LRU (protected exclusively by ioMu)
 	ioClosed   bool
 	handles    map[uint32]*openHandle

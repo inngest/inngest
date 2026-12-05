@@ -96,8 +96,15 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 		return nil, fmt.Errorf("%w: invalid lane %d", ErrInvalidArg, lane)
 	}
 
+	var locUpdates locUpdateBatch
+	defer func() {
+		s.dispatchLocUpdates(locUpdates)
+	}()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		locUpdates = s.takePendingLocUpdatesLocked()
+		s.mu.Unlock()
+	}()
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, err
 	}
@@ -1312,6 +1319,26 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			wb.segs = append(wb.segs, seg)
 			wb.tier1Segs++
 		}
+	}
+
+	if s.hasLocHandlerLocked(slab.vshard) && slab.payloadLen > 0 {
+		hint := ColdLocHint{
+			BlockID:    seg.blockID,
+			BlockEpoch: seg.blockEpoch,
+			SlotOrPage: seg.slotIdx,
+			BlockType:  BlockTypeFIFOSharedSlab,
+			Valid:      true,
+		}
+		scanColdItemKeys(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], func(itemIDHash, enqLSN, mutLSN uint64) {
+			s.recordLocUpdateLocked(ColdLocUpdate{
+				VShard:     slab.vshard,
+				OwnerKind:  slab.ownerKind,
+				ItemIDHash: itemIDHash,
+				EnqueueLSN: enqLSN,
+				MutLSN:     mutLSN,
+				Hint:       hint,
+			})
+		})
 	}
 
 	s.detachStagingSlabLocked(slab)
@@ -2640,7 +2667,9 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				}
 				if m, ok := s.blocks[blockID]; ok && m == meta {
 					m.LiveItems -= int32(localPopped)
-					s.clampBlockLiveItemsLocked(m)
+					if m.LiveItems < 0 {
+						m.LiveItems = 0
+					}
 
 					segDrained := seg.consumedIdx >= seg.totalItems ||
 						(seg.blockType == BlockTypeFIFODedicated && m.LiveItems <= 0)
@@ -2884,7 +2913,6 @@ func (s *ODirectFIFOWheelStore) retireSegInternalLocked(seg *coldSegRef, deferUn
 				meta.LiveSlots--
 			}
 		}
-		s.clampBlockLiveItemsLocked(meta)
 		if meta.LiveSlots <= 0 {
 			return s.freeBlockLocked(meta.BlockID, deferUntilCkpt)
 		}
@@ -3220,8 +3248,15 @@ func (s *ODirectFIFOWheelStore) FlushUpTo(ctx context.Context, vshard VShardID, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var locUpdates locUpdateBatch
+	defer func() {
+		s.dispatchLocUpdates(locUpdates)
+	}()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		locUpdates = s.takePendingLocUpdatesLocked()
+		s.mu.Unlock()
+	}()
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}

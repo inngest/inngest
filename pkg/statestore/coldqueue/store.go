@@ -310,6 +310,30 @@ type CheckpointCutPruner interface {
 	PruneToCheckpoint(ctx context.Context, vshard VShardID) error
 }
 
+// ColdLocUpdate describes a physical location transition for a cold item
+// (staging slab flushed to a 0x11 shared block, wheel cascade/reinsert, or
+// defrag compaction). When OldBlockID != 0 and Hint.Valid is false, the item
+// has been removed from OldBlockID/OldBlockEpoch (which may still be live for
+// other slots) and moved into an unflushed RAM staging slab.
+type ColdLocUpdate struct {
+	VShard        VShardID
+	OwnerKind     uint8 // SlotOwnerFIFO or SlotOwnerWheel
+	ItemIDHash    uint64
+	EnqueueLSN    uint64
+	MutLSN        uint64
+	OldBlockID    uint32
+	OldBlockEpoch uint64
+	Hint          ColdLocHint
+}
+
+// ColdLocObserver is an optional extension interface implemented by
+// ODirectFIFOWheelStore that delivers ColdLocUpdate batches strictly outside
+// QueueCold (s.mu) whenever cold items flush from RAM staging slabs to disk or
+// move across physical blocks (wheel cascade or defrag compaction).
+type ColdLocObserver interface {
+	SetLocUpdateHandler(vshard VShardID, fn func(updates []ColdLocUpdate))
+}
+
 // ColdInspectionStore is an optional extension interface implemented by
 // ODirectFIFOWheelStore for O(1) cold payload lookup and non-destructive peek.
 type ColdInspectionStore interface {

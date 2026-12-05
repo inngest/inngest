@@ -5,11 +5,18 @@
  * the other queue specs keep one location per item.  this spec keeps every
  * copy that coldqueue stores, the block that stores it, and the LiveItems
  * count of each block.  a cold MutateItemByID moves the item to hot and
- * decrements its block once, but the copy stays in the block.  when the item
+ * queues one decrement for its block, but the copy stays in the block.  when the item
  * spills again, a second copy exists.  PopFIFO and AdvanceWheel must skip the
  * old copy without a second decrement.  a second decrement frees the block
  * while another item in it is unread, and the tracker still says that item is
  * cold.
+ *
+ * the decrement of a cold mutate does not run with the mutate.  the Table
+ * queues it in pendingColdOps and runs it after the WAL persists the mutate.
+ * PopFIFO can read the old copy before that.  it skips the copy and leaves
+ * its count in LiveItems for the pending decrement.  if a pop lowers LiveItems
+ * to the number of unread copies, the pending decrement takes the count of
+ * another unread item, and the block is freed with that item in it.
  *
  * st.tier[i]     tracker state of item i ("Absent", "Hot", "Cold", "Done")
  * st.mutLSN[i]   tracker LastMutLSN of item i
@@ -21,12 +28,13 @@
  *                every unread copy in it is gone
  * st.decd        every <<block, item, mutLSN>> copy that was decremented
  * st.overDec     a copy was decremented a second time
+ * st.pend        every <<block, item, mutLSN>> copy whose decrement is queued
  *
  * a checkpoint stores st and empties the WAL.  a crash restores st from the
  * checkpoint, the tracker and the coldqueue blocks together, and replays the
  * WAL.  spills and pops do not write WAL records, so replay applies a mutate
  * to the restored tier of the item.  the tracker always knows the block of a
- * cold item, so every cold mutate and delete decrements that block.
+ * cold item, so every cold mutate and delete queues a decrement for it.
  *
  * run model checks with everystate.
  *   everystate -workers auto -deadlock -config QueueColdCopies.cfg QueueColdCopies.tla
@@ -48,7 +56,8 @@ CONSTANTS
   MaxCrashes,
   LeaderMutatesColdItems,
   BugPopCheckIgnoresMutLSN,
-  BugWheelCheckIgnoresMutLSN
+  BugWheelCheckIgnoresMutLSN,
+  BugPopClampsLiveItems   \* a pop lowers LiveItems to the unread copies
 
 VARIABLES lsn, wal, rp, ckpt, crashes, st
 vars == <<lsn, wal, rp, ckpt, crashes, st>>
@@ -70,7 +79,8 @@ EmptyState == [
   freed   |-> [b \in Blocks |-> FALSE],
   sealed  |-> [b \in Blocks |-> FALSE],
   decd    |-> {},
-  overDec |-> FALSE
+  overDec |-> FALSE,
+  pend    |-> {}
 ]
 
 Init ==
@@ -100,12 +110,14 @@ Dec(s, b, c) ==
 \* CurCopy is the copy of item i that the tracker points at.
 CurCopy(s, i) == <<i, s.mutLSN[i]>>
 
+\* a cold mutate queues the decrement of the current copy.  DrainDec runs it.
 ApplyRec(s, r) ==
   LET i == r.item IN
   CASE r.op = "Enqueue" ->
          [s EXCEPT !.tier[i] = "Hot", !.mutLSN[i] = r.lsn, !.due[i] = r.due]
     [] r.op = "Mutate" /\ s.tier[i] = "Cold" ->
-         [Dec(s, s.loc[i], CurCopy(s, i)) EXCEPT
+         [s EXCEPT
+           !.pend = @ \cup {<<s.loc[i], i, s.mutLSN[i]>>},
            !.tier[i] = IF r.kind = "Delete" THEN "Done" ELSE "Hot",
            !.loc[i] = NoBlock,
            !.mutLSN[i] = r.lsn,
@@ -167,17 +179,30 @@ IsLive(s, c, bug) ==
   /\ s.tier[c[1]] = "Cold"
   /\ (bug \/ c[2] = s.mutLSN[c[1]])
 
+\* Clamp is the bug.  it lowers LiveItems to the number of unread copies, and
+\* that number does not include a skipped copy whose decrement is queued.
+Clamp(s, b) ==
+  IF BugPopClampsLiveItems /\ s.live[b] > Cardinality(s.slots[b])
+    THEN [s EXCEPT !.live[b] = Cardinality(s.slots[b])]
+    ELSE s
+
+\* Retire frees block b when no unread copy is left in it.  every slot of the
+\* block is retired, and coldqueue frees the block with LiveItems above 0.
+Retire(s, b) ==
+  IF s.slots[b] = {} THEN [s EXCEPT !.freed[b] = TRUE] ELSE s
+
 \* Read takes one unread copy c from block b.  a live copy moves its item to
 \* hot and decrements the block.  a stale copy is dropped without a decrement.
 Read(b, c, bug, newDue) ==
   LET i == c[1]
       s0 == [st EXCEPT !.slots[b] = @ \ {c}, !.sealed[b] = TRUE]
-  IN st' = IF IsLive(st, c, bug)
-             THEN [Dec(s0, b, c) EXCEPT
-                    !.tier[i] = "Hot",
-                    !.loc[i] = NoBlock,
-                    !.due[i] = newDue]
-             ELSE s0
+      s1 == IF IsLive(st, c, bug)
+              THEN [Dec(s0, b, c) EXCEPT
+                     !.tier[i] = "Hot",
+                     !.loc[i] = NoBlock,
+                     !.due[i] = newDue]
+              ELSE s0
+  IN st' = Retire(Clamp(s1, b), b)
 
 \* PopFIFO for pointer p reads only p's copies.
 Pop(p, b) ==
@@ -195,11 +220,26 @@ Promote(b) ==
   /\ \E c \in st.slots[b] : Read(b, c, BugWheelCheckIgnoresMutLSN, "Now")
   /\ UNCHANGED <<lsn, wal, rp, ckpt, crashes>>
 
+\* DrainDec runs the queued decrement of copy <<b, i, m>> of item i.  the store
+\* ignores a decrement for a freed block, because the block epoch changed.
+DrainDec(b, i) ==
+  /\ Running
+  /\ \E d \in st.pend :
+       /\ d[1] = b /\ d[2] = i
+       /\ st' = IF st.freed[b]
+                 THEN [st EXCEPT !.pend = @ \ {d}, !.decd = @ \cup {d}]
+                 ELSE [Dec(st, b, <<i, d[3]>>) EXCEPT !.pend = @ \ {d}]
+  /\ UNCHANGED <<lsn, wal, rp, ckpt, crashes>>
+
 -----------------------------------------------------------------------------
 \* checkpoint, crash, and replay.
 
+\* the checkpoint path runs every pending decrement at or below its cut before
+\* it takes the snapshot.  here the cut is the last LSN, so no decrement is
+\* pending.  a crash loses the queued decrements, and replay queues them again.
 Checkpoint ==
   /\ Running /\ crashes < MaxCrashes
+  /\ st.pend = {}
   /\ ckpt' = st
   /\ wal' = <<>>
   /\ rp' = 0
@@ -226,6 +266,7 @@ Next ==
   \/ \E i \in Items, b \in Blocks : Spill(i, b)
   \/ \E p \in Pointers, b \in Blocks : Pop(p, b)
   \/ \E b \in Blocks : Promote(b)
+  \/ \E b \in Blocks, i \in Items : DrainDec(b, i)
   \/ Checkpoint
   \/ Crash
   \/ Replay
@@ -253,6 +294,7 @@ NextBugCrashKeepsPostCheckpointCold ==
   \/ \E i \in Items, b \in Blocks : Spill(i, b)
   \/ \E p \in Pointers, b \in Blocks : Pop(p, b)
   \/ \E b \in Blocks : Promote(b)
+  \/ \E b \in Blocks, i \in Items : DrainDec(b, i)
   \/ Checkpoint
   \/ CrashKeepsPostCkpt
   \/ Replay
@@ -278,10 +320,12 @@ InvNoLostColdItem ==
     /\ CurCopy(st, i) \in st.slots[st.loc[i]]
 
 \* the LiveItems of a block that is not freed equals the number of cold items
-\* whose current copy is in that block.
+\* whose current copy is in that block, plus the queued decrements for it.
 InvBlockLiveCount ==
   \A b \in Blocks : ~st.freed[b] =>
-    st.live[b] = Cardinality({i \in Items : st.tier[i] = "Cold" /\ st.loc[i] = b})
+    st.live[b] =
+      Cardinality({i \in Items : st.tier[i] = "Cold" /\ st.loc[i] = b})
+        + Cardinality({d \in st.pend : d[1] = b})
 
 \* every item has at most one live (current-mutLSN) unread copy across all
 \* non-freed blocks; a post-checkpoint orphan copy must never resurrect
@@ -291,9 +335,9 @@ InvUniqueLiveCopy ==
     \A b \in Blocks : (~st.freed[b] /\ CurCopy(st, i) \in st.slots[b]) => b = st.loc[i]
 
 \* no copy is decremented twice, and every copy in a freed block was
-\* decremented.
+\* decremented or has a queued decrement.
 InvCopyDecrementedOnce ==
   /\ ~st.overDec
   /\ \A b \in Blocks : st.freed[b] =>
-       \A c \in st.written[b] : <<b, c[1], c[2]>> \in st.decd
+       \A c \in st.written[b] : <<b, c[1], c[2]>> \in st.decd \cup st.pend
 =============================================================================

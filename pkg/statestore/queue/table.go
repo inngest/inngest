@@ -252,6 +252,7 @@ type Table struct {
 	tracker       *groupJobTracker
 	tombstones    *tombstoneStore
 	inTransitCold map[uint64]inTransitColdItem
+	ckptFlushLocs map[coldFlushLocKey]coldqueue.ColdLocHint
 
 	stripes [StripeCount]stripe
 
@@ -397,7 +398,90 @@ func NewTable(o TableOptions) (*Table, error) {
 		t.stripes[i].pendingClaims = make(map[uint64]uint64)
 		t.stripes[i].pendingSeqClaim = make(map[PointerKey]uint64)
 	}
+	if obs, ok := o.Cold.(coldqueue.ColdLocObserver); ok {
+		obs.SetLocUpdateHandler(o.VShard, t.applyColdLocUpdates)
+	}
 	return t, nil
+}
+
+type coldFlushLocKey struct {
+	itemIDHash uint64
+	enqueueLSN uint64
+	mutLSN     uint64
+	isFIFO     bool
+}
+
+// applyColdLocUpdates updates tracker ColdLocHints when ColdQueueStore flushes
+// RAM staging slabs to 0x11 shared blocks or relocates items across physical
+// blocks (wheel cascade/reinsert or defrag compaction). Invoked strictly
+// outside QueueCold (s.mu).
+func (t *Table) applyColdLocUpdates(updates []coldqueue.ColdLocUpdate) {
+	if len(updates) == 0 || t.closed.Load() {
+		return
+	}
+	t.trackerMu.Lock()
+	defer t.trackerMu.Unlock()
+	if t.closed.Load() {
+		return
+	}
+	for _, u := range updates {
+		if u.VShard != t.vshard {
+			continue
+		}
+		isFIFO := u.OwnerKind == coldqueue.SlotOwnerFIFO
+		if t.ckptFlushLocs != nil && u.OldBlockID == 0 && u.Hint.Valid {
+			t.ckptFlushLocs[coldFlushLocKey{
+				itemIDHash: u.ItemIDHash,
+				enqueueLSN: u.EnqueueLSN,
+				mutLSN:     u.MutLSN,
+				isFIFO:     isFIFO,
+			}] = u.Hint
+		}
+		if _, inTransit := t.inTransitCold[u.ItemIDHash]; inTransit {
+			continue
+		}
+		t.tracker.UpdateItem(u.ItemIDHash, func(r *JobRef) {
+			if r.StateFlags&jobFlagInCold == 0 || r.StateFlags&jobFlagCanceled != 0 {
+				return
+			}
+			if r.EnqueueLSN != u.EnqueueLSN || r.mutLSN() != u.MutLSN {
+				return
+			}
+			if (r.StateFlags&jobFlagInColdFIFO != 0) != isFIFO {
+				return
+			}
+			if u.OldBlockID != 0 {
+				// Relocation from a physical block (wheel cascade or defrag).
+				if r.StateFlags&jobFlagHasColdLoc != 0 {
+					if r.ColdBlockID != u.OldBlockID || r.ColdBlockEpoch != u.OldBlockEpoch {
+						return
+					}
+				} else if !u.Hint.Valid {
+					return
+				}
+			} else {
+				// Flush from RAM staging slab or deferred L0 reinsert: only
+				// backfill when the tracker has no block hint yet so a delayed
+				// flush notification never overwrites a newer relocation.
+				if !u.Hint.Valid || r.StateFlags&jobFlagHasColdLoc != 0 {
+					return
+				}
+			}
+			if u.Hint.Valid {
+				r.StateFlags |= jobFlagHasColdLoc
+				r.ColdBlockID = u.Hint.BlockID
+				r.ColdBlockEpoch = u.Hint.BlockEpoch
+				r.ColdSlot = u.Hint.SlotOrPage
+				r.ColdBlkType = u.Hint.BlockType
+			} else {
+				r.StateFlags &^= jobFlagHasColdLoc
+				r.ColdBlockID = 0
+				r.ColdBlockEpoch = 0
+				r.ColdSlot = 0
+				r.ColdBlkType = 0
+			}
+		})
+	}
 }
 
 // SetLastLSN monotonically raises the table's last-seen LSN floor.
@@ -3300,6 +3384,9 @@ func (t *Table) Stats() QueueStats {
 func (t *Table) Close() error {
 	if !t.closed.CompareAndSwap(false, true) {
 		return nil
+	}
+	if obs, ok := t.cold.(coldqueue.ColdLocObserver); ok {
+		obs.SetLocUpdateHandler(t.vshard, nil)
 	}
 	// Release any remaining uncommitted overlay records under coldGateMu -> cmu
 	// so any in-flight off-cmu spill/refill completes before teardown.
@@ -7297,7 +7384,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 							}
 							updated := false
 							t.tracker.UpdateItem(ci.ItemIDHash, func(r *JobRef) {
-								if r.StateFlags&jobFlagInCold == 0 {
+								if r.StateFlags&jobFlagInCold == 0 || r.EnqueueLSN != ci.EnqueueLSN || coldItemMutLSN(&ci) < r.mutLSN() {
 									return
 								}
 								updated = true
@@ -7808,8 +7895,49 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 	}
 	if t.cold != nil && applied > 0 {
-		if err := t.cold.FlushUpTo(ctx, t.vshard, applied); err != nil {
-			return coldqueue.CheckpointData{}, false, err
+		needFlushLocs := false
+		for i := range snap.ColdRefs {
+			if snap.ColdRefs[i].Ref.StateFlags&jobFlagHasColdLoc == 0 {
+				needFlushLocs = true
+				break
+			}
+		}
+		if needFlushLocs {
+			t.trackerMu.Lock()
+			t.ckptFlushLocs = make(map[coldFlushLocKey]coldqueue.ColdLocHint)
+			t.trackerMu.Unlock()
+		}
+		flushErr := t.cold.FlushUpTo(ctx, t.vshard, applied)
+		var flushedLocs map[coldFlushLocKey]coldqueue.ColdLocHint
+		if needFlushLocs {
+			t.trackerMu.Lock()
+			flushedLocs = t.ckptFlushLocs
+			t.ckptFlushLocs = nil
+			t.trackerMu.Unlock()
+		}
+		if flushErr != nil {
+			return coldqueue.CheckpointData{}, false, flushErr
+		}
+		if len(flushedLocs) > 0 {
+			for i := range snap.ColdRefs {
+				r := &snap.ColdRefs[i].Ref
+				if r.StateFlags&jobFlagHasColdLoc != 0 {
+					continue
+				}
+				k := coldFlushLocKey{
+					itemIDHash: r.ItemIDHash,
+					enqueueLSN: r.EnqueueLSN,
+					mutLSN:     r.mutLSN(),
+					isFIFO:     r.StateFlags&jobFlagInColdFIFO != 0,
+				}
+				if hint, ok := flushedLocs[k]; ok && hint.Valid {
+					r.StateFlags |= jobFlagHasColdLoc
+					r.ColdBlockID = hint.BlockID
+					r.ColdBlockEpoch = hint.BlockEpoch
+					r.ColdSlot = hint.SlotOrPage
+					r.ColdBlkType = hint.BlockType
+				}
+			}
 		}
 	}
 

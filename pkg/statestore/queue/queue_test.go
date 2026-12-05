@@ -240,9 +240,13 @@ func (f *fakeColdQueueStore) DropPointerFIFO(vshard coldqueue.VShardID, ptr cold
 		kept := list[:0]
 		for _, ent := range list {
 			if ent.item.EnqueueLSN <= upToLSN {
+				// Items may already have had liveItems decremented by Cancel/Mutate;
+				// decrement only remEntries so shared blocks are never double-decremented
+				// and free once all their entries are removed.
 				if blk := f.blocks[ent.blockID]; blk != nil && !blk.freed {
-					blk.liveItems--
-					if blk.liveItems <= 0 {
+					blk.remEntries--
+					if blk.remEntries <= 0 {
+						blk.liveItems = 0
 						blk.freed = true
 						freed++
 						f.blocksFreedTotal++
@@ -258,14 +262,16 @@ func (f *fakeColdQueueStore) DropPointerFIFO(vshard coldqueue.VShardID, ptr cold
 			f.fifos[k] = kept
 		}
 	}
-	// Also drop matching future items for this pointer.
+	// Also drop matching future items for this pointer without double-decrementing
+	// shared wheel blocks that still hold other pointers' items.
 	fut := f.future[vshard]
 	keptF := fut[:0]
 	for _, ent := range fut {
 		if ent.item.PointerHash == ptr && ent.item.EnqueueLSN <= upToLSN {
 			if blk := f.blocks[ent.blockID]; blk != nil && !blk.freed {
-				blk.liveItems--
-				if blk.liveItems <= 0 {
+				blk.remEntries--
+				if blk.remEntries <= 0 {
+					blk.liveItems = 0
 					blk.freed = true
 					freed++
 					f.blocksFreedTotal++

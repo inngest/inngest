@@ -290,6 +290,27 @@ func effectiveItemLSN(item ColdItem) uint64 {
 	return item.EnqueueLSN
 }
 
+// scanColdItemKeys iterates packed ColdItem records in src without allocating
+// payload slices, passing each item's (ItemIDHash, EnqueueLSN, effectiveMutLSN)
+// to fn.
+func scanColdItemKeys(src []byte, fn func(itemIDHash, enqLSN, mutLSN uint64)) {
+	off := 0
+	for off+ItemRecordOverhead <= len(src) {
+		totalLen := int(binary.LittleEndian.Uint32(src[off : off+4]))
+		if totalLen < ItemRecordOverhead || off+totalLen > len(src) {
+			break
+		}
+		itemIDHash := binary.LittleEndian.Uint64(src[off+4 : off+12])
+		enqLSN := binary.LittleEndian.Uint64(src[off+44 : off+52])
+		mutLSN := binary.LittleEndian.Uint64(src[off+52 : off+60])
+		if mutLSN < enqLSN {
+			mutLSN = enqLSN
+		}
+		fn(itemIDHash, enqLSN, mutLSN)
+		off += totalLen
+	}
+}
+
 // encodedColdItemSize returns the exact packed byte size for item or ErrItemTooLarge.
 func encodedColdItemSize(item ColdItem) (int, error) {
 	if len(item.ItemID) > math.MaxUint16 || len(item.ConstraintKeys) > math.MaxUint16 {

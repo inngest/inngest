@@ -534,3 +534,80 @@ func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 		t.Fatalf("items left after drain: %+v", st)
 	}
 }
+
+// A FIFO item and a far-future wheel item share one 0x11 shared block. When
+// PromoteDue cascades the wheel item to L0 (still future, not yet due), its
+// tracker location hint must move off the shared block so (a) LiveItems never
+// drops below tracker refs naming the block and (b) canceling the cascaded
+// wheel item later does not double-decrement and free the shared block out from
+// under the unread FIFO item.
+func TestColdStaleCopy_WheelCascadeUpdatesLocHintAndKeepsSharedBlockmate(t *testing.T) {
+	ctx := context.Background()
+	sh, tbl, clk, _ := openStaleCopyShard(t, 2, 64<<10, 256<<10)
+	ptrFIFO := makeScopedPtr(3, 4, 5, 6, 1, 77)
+	ptrWheel := makeScopedPtr(3, 4, 5, 6, 1, 78)
+	base := clk.NowMS()
+	payload := bytes.Repeat([]byte("w"), 512)
+
+	// Enqueue 3 immediate items on ptrFIFO (2 stay hot, 1 spills to cold FIFO
+	// staging) and 1 far-future item on ptrWheel (lands in L1 wheel staging).
+	fifoIDs := staleCopyEnqueue(t, tbl, ptrFIFO, "F", 3, base, 10, payload)
+	// Put W 75s in the future so it spills into an L1 (60s) bucket and stays
+	// >5s in the future when that L1 bucket cascades into L0.
+	wheelID := staleCopyEnqueue(t, tbl, ptrWheel, "W", 1, base+75_000, 0, payload)[0]
+
+	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("FlushAndCheckpoint: %v", err)
+	}
+
+	fRef, ok := staleCopyRef(tbl, fifoIDs[2])
+	if !ok || fRef.StateFlags&jobFlagHasColdLoc == 0 || fRef.ColdBlkType != coldqueue.BlockTypeFIFOSharedSlab {
+		t.Fatalf("cold FIFO item missing 0x11 hint: ok=%v flags=%08b type=%#x", ok, fRef.StateFlags, fRef.ColdBlkType)
+	}
+	wRef, ok := staleCopyRef(tbl, wheelID)
+	if !ok || wRef.StateFlags&jobFlagHasColdLoc == 0 || wRef.ColdBlkType != coldqueue.BlockTypeFIFOSharedSlab {
+		t.Fatalf("cold wheel item missing 0x11 hint: ok=%v flags=%08b type=%#x", ok, wRef.StateFlags, wRef.ColdBlkType)
+	}
+	if fRef.ColdBlockID != wRef.ColdBlockID || fRef.ColdBlockEpoch != wRef.ColdBlockEpoch {
+		t.Fatalf("FIFO (%d/%d) and wheel (%d/%d) did not share a 0x11 block",
+			fRef.ColdBlockID, fRef.ColdBlockEpoch, wRef.ColdBlockID, wRef.ColdBlockEpoch)
+	}
+	sharedBlkID, sharedBlkEpoch := fRef.ColdBlockID, fRef.ColdBlockEpoch
+
+	// Advance into the L1 bucket containing W while keeping W > 5s in the future
+	// so AdvanceWheel cascades W from the shared 0x11 block into L0 without
+	// promoting W to hot.
+	clk.Advance(60 * time.Second)
+	if _, err := tbl.PromoteDue(ctx, clk.NowMS()); err != nil {
+		t.Fatalf("PromoteDue: %v", err)
+	}
+	if _, err := checkColdCopies(ctx, tbl); err != nil {
+		t.Fatalf("post-cascade checkColdCopies: %v", err)
+	}
+	wAfter, ok := staleCopyRef(tbl, wheelID)
+	if !ok || wAfter.StateFlags&jobFlagInCold == 0 {
+		t.Fatalf("W is no longer cold after cascade: ok=%v flags=%08b", ok, wAfter.StateFlags)
+	}
+	if wAfter.StateFlags&jobFlagHasColdLoc != 0 && wAfter.ColdBlockID == sharedBlkID && wAfter.ColdBlockEpoch == sharedBlkEpoch {
+		t.Fatalf("W still names old shared block %d/%d after wheel cascade", sharedBlkID, sharedBlkEpoch)
+	}
+
+	// Cancel W after cascade: must not double-decrement or free sharedBlkID.
+	if err := tbl.CancelItem(ctx, CancelItemReq{
+		Pointer:    ptrWheel,
+		ItemIDHash: wheelID,
+		GroupID:    makeGroupIDWithTS(base+75_000, 1),
+	}); err != nil {
+		t.Fatalf("CancelItem W: %v", err)
+	}
+	if _, err := checkColdCopies(ctx, tbl); err != nil {
+		t.Fatalf("post-cancel checkColdCopies: %v", err)
+	}
+
+	got := map[string]int{}
+	staleCopyDrain(t, tbl, ptrFIFO, got)
+	staleCopyExpect(t, got, "F", 3, nil)
+	if st := tbl.Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 {
+		t.Fatalf("items left after drain: %+v", st)
+	}
+}

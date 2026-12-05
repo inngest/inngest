@@ -74,6 +74,11 @@ type ccHarness struct {
 	blockOrder  []coldCopyBlockKey
 	obs         []ccObs
 	prev        *ccSnap
+
+	// drain is the DrainDec step of the next observation.  AutoPersist
+	// persists a mutate before MutateItemByID returns, so the decrement of a
+	// cold item runs in the same call.
+	drain *ccObs
 }
 
 // newCCHarness opens a shard whose store keeps one open 0x10 block.  a spill
@@ -194,6 +199,15 @@ func (h *ccHarness) mutate(name string, req MutateItemByIDReq) {
 	req.UnleasedOnly = true
 	if err := h.tbl.MutateItemByID(h.ctx, req); err != nil {
 		h.t.Fatalf("MutateItemByID %s: %v", name, err)
+	}
+	if h.prev.tier[it.idx-1] == "Cold" {
+		h.drain = &ccObs{
+			Action: "DrainDec",
+			Params: map[string]any{
+				"b": h.prev.loc[it.idx-1],
+				"i": it.idx,
+			},
+		}
 	}
 	h.bindLSN(it)
 	kind := "ResetAttempt"
@@ -367,8 +381,10 @@ func (h *ccHarness) observe(action string, params map[string]any, opFirst bool) 
 		h.obs = append(h.obs, ccObs{State: h.stateOf(cur)})
 		return
 	}
+	// a mutate moves its cold item out of the cold tier with no pop.  a claim
+	// pops its item first, so a claimed item gets a Pop step.
 	mutated := 0
-	if action == "Mutate" {
+	if action == "Mutate" && opFirst {
 		mutated = params["i"].(int)
 	}
 	var steps []ccObs
@@ -377,6 +393,10 @@ func (h *ccHarness) observe(action string, params map[string]any, opFirst bool) 
 			Action: action,
 			Params: params,
 		})
+	}
+	if h.drain != nil {
+		steps = append(steps, *h.drain)
+		h.drain = nil
 	}
 	for i := range cur.tier {
 		if prev.tier[i] == "Cold" && cur.tier[i] != "Cold" && i+1 != mutated {
