@@ -511,10 +511,14 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.wheel = make(map[wheelBucketKey]*wheelBucketState)
 	s.wheelSeqWatermarks = make(map[wheelBucketKey]uint64)
 	s.activeShared = make(map[sharedActiveKey]*sharedBlockWriter)
+	s.allocatingShared = make(map[sharedActiveKey]chan struct{})
 	s.stagingHead = nil
 	s.stagingTail = nil
 	s.stagingCount = 0
+	s.dedicatedHead = nil
+	s.dedicatedTail = nil
 	s.allocatedDedicatedBufs = 0
+	s.notifyDedicatedWaitLocked()
 	s.ckptBlocks = make(map[VShardID][]uint32)
 	s.ckptData = make(map[VShardID]CheckpointData)
 	s.ckptSeq = make(map[VShardID]uint64)
@@ -1044,50 +1048,50 @@ func segIsNewer(cand, cur *coldSegRef) bool {
 }
 
 func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
+	var allLosers []*coldSegRef
+
 	for _, st := range s.fifos {
 		bySeq := make(map[uint64]*coldSegRef, len(st.segs))
-		var losers []*coldSegRef
 		for _, seg := range st.segs {
 			if !seg.live {
 				continue
 			}
 			if prev, exists := bySeq[seg.seqNum]; exists {
 				if segIsNewer(seg, prev) {
-					losers = append(losers, prev)
+					allLosers = append(allLosers, prev)
 					bySeq[seg.seqNum] = seg
 				} else {
-					losers = append(losers, seg)
+					allLosers = append(allLosers, seg)
 				}
 			} else {
 				bySeq[seg.seqNum] = seg
 			}
 		}
-		for _, loser := range losers {
-			s.retireSegImmediateLocked(loser)
-		}
 	}
 
 	for _, wb := range s.wheel {
 		bySeq := make(map[uint64]*coldSegRef, len(wb.segs))
-		var losers []*coldSegRef
 		for _, seg := range wb.segs {
 			if !seg.live {
 				continue
 			}
 			if prev, exists := bySeq[seg.seqNum]; exists {
 				if segIsNewer(seg, prev) {
-					losers = append(losers, prev)
+					allLosers = append(allLosers, prev)
 					bySeq[seg.seqNum] = seg
 				} else {
-					losers = append(losers, seg)
+					allLosers = append(allLosers, seg)
 				}
 			} else {
 				bySeq[seg.seqNum] = seg
 			}
 		}
-		for _, loser := range losers {
-			s.retireSegImmediateLocked(loser)
-		}
+	}
+
+	// Retire losers outside map iteration because retireSegImmediateLocked may
+	// release s.mu while recycling a block on disk.
+	for _, loser := range allLosers {
+		s.retireSegImmediateLocked(loser)
 	}
 }
 

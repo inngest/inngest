@@ -86,7 +86,7 @@ func computeWheelTier2BytesLocked(wb *wheelBucketState) int64 {
 }
 
 func (s *ODirectFIFOWheelStore) maybePruneWheelBucketLocked(wb *wheelBucketState) {
-	if wb != nil && len(wb.segs) == 0 && wb.staging == nil && wb.dedicated == nil {
+	if wb != nil && len(wb.segs) == 0 && wb.staging == nil && wb.dedicated == nil && wb.allocatingDedicated == nil {
 		wk := wheelBucketKey{vshard: wb.vshard, level: wb.level, bucketTimeSec: wb.bucketTimeSec}
 		if wb.nextSeqNum > 1 {
 			if used := wb.nextSeqNum - 1; used > s.wheelSeqWatermarks[wk] {
@@ -97,7 +97,85 @@ func (s *ODirectFIFOWheelStore) maybePruneWheelBucketLocked(wb *wheelBucketState
 	}
 }
 
+func (s *ODirectFIFOWheelStore) waitWheelBucketReadyLocked(vshard VShardID, level uint8, bucketSec int64) (*wheelBucketState, error) {
+	wk := wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bucketSec}
+	for {
+		if err := s.checkOpenLocked(); err != nil {
+			return nil, err
+		}
+		if wb := s.wheel[wk]; wb != nil {
+			if wb.staging != nil && wb.staging.popping && wb.staging.popDone != nil {
+				ch := wb.staging.popDone
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+			if wb.dedicated != nil && wb.dedicated.flushing && wb.dedicated.flushDone != nil {
+				ch := wb.dedicated.flushDone
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+			if wb.allocatingDedicated != nil {
+				ch := wb.allocatingDedicated
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+		}
+		return s.getOrCreateWheelBucketLocked(vshard, level, bucketSec), nil
+	}
+}
+
 func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) error {
+	for wb.allocatingDedicated != nil {
+		ch := wb.allocatingDedicated
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+		if wb.dedicated != nil {
+			return nil
+		}
+	}
+	if wb.dedicated != nil {
+		return nil
+	}
+
+	allocCh := make(chan struct{})
+	wb.allocatingDedicated = allocCh
+	defer func() {
+		wb.allocatingDedicated = nil
+		close(allocCh)
+		s.maybePruneWheelBucketLocked(wb)
+	}()
+
+	// Strictly enforce MaxDedicatedBuffers via LRU eviction (flush & seal oldest)
+	// before reserving a dedicated buffer slot.
+	for s.allocatedDedicatedBufs >= s.maxDedicatedBuffers {
+		if err := s.evictOneDedicatedLocked(); err != nil {
+			return err
+		}
+		if wb.dedicated != nil {
+			return nil
+		}
+	}
+	s.allocatedDedicatedBufs++
+	reserved := true
+	defer func() {
+		if reserved {
+			if s.allocatedDedicatedBufs > 0 {
+				s.allocatedDedicatedBufs--
+			}
+			s.notifyDedicatedWaitLocked()
+		}
+	}()
+
 	seq := wb.nextSeqNum
 	wb.nextSeqNum++
 	prevID := NoPrevBlockID
@@ -114,9 +192,17 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 	}
 	meta, err := s.allocateBlockLocked(hdr)
 	if err != nil {
-		wb.nextSeqNum--
+		if wb.nextSeqNum == seq+1 {
+			wb.nextSeqNum = seq
+		}
 		return err
 	}
+	wk := wheelBucketKey{vshard: wb.vshard, level: wb.level, bucketTimeSec: wb.bucketTimeSec}
+	if s.wheel[wk] != wb {
+		s.freeBlockLocked(meta.BlockID, false)
+		return ErrNeedsCatchup
+	}
+
 	seg := &coldSegRef{
 		blockID:       meta.BlockID,
 		blockEpoch:    meta.BlockEpoch,
@@ -138,7 +224,9 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 
 	db := newDedicatedBuf(SlotOwnerWheel, wb.vshard, 0, 0, wb.level, wb.bucketTimeSec, meta, seg)
 	wb.dedicated = db
-	s.allocatedDedicatedBufs++
+	s.addDedicatedLRUReservedLocked(db)
+	reserved = false
+	s.notifyDedicatedWaitLocked()
 	return nil
 }
 
@@ -164,19 +252,6 @@ func (s *ODirectFIFOWheelStore) PutFuture(vshard VShardID, items []ColdItem) ([]
 	for i, item := range items {
 		level := selectWheelLevel(item.AtMS, nowMS)
 		bsec := bucketTimeSecFor(level, item.AtMS)
-		for {
-			wbCur := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bsec}]
-			if wbCur == nil || wbCur.staging == nil || !wbCur.staging.popping || wbCur.staging.popDone == nil {
-				break
-			}
-			ch := wbCur.staging.popDone
-			s.mu.Unlock()
-			<-ch
-			s.mu.Lock()
-			if err := s.checkOpenLocked(); err != nil {
-				return nil, err
-			}
-		}
 		hint, err := s.putWheelItemLocked(vshard, level, bsec, item, i, hints, slabBatch)
 		if err != nil {
 			return nil, err
@@ -199,14 +274,85 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 	if err != nil {
 		return ColdLocHint{}, err
 	}
-	wb := s.getOrCreateWheelBucketLocked(vshard, level, bucketSec)
 
-	shouldPromote := wb.dedicated == nil &&
-		(recSize > SharedSlotPayloadCap ||
-			wb.tier2Bytes >= s.promoteThresholdBytes ||
-			wb.tier1Segs >= defaultPromoteThresholdSegs)
-	if shouldPromote && (s.allocatedDedicatedBufs < s.maxDedicatedBuffers || recSize > SharedSlotPayloadCap) {
-		if wb.staging != nil {
+	for {
+		wb, err := s.waitWheelBucketReadyLocked(vshard, level, bucketSec)
+		if err != nil {
+			return ColdLocHint{}, err
+		}
+
+		shouldPromote := wb.dedicated == nil &&
+			(recSize > SharedSlotPayloadCap ||
+				wb.tier2Bytes >= s.promoteThresholdBytes ||
+				wb.tier1Segs >= defaultPromoteThresholdSegs)
+		if shouldPromote && (s.allocatedDedicatedBufs < s.maxDedicatedBuffers || recSize > SharedSlotPayloadCap) {
+			if wb.staging != nil {
+				oldSlab := wb.staging
+				seg, err := s.flushStagingSlabLocked(oldSlab, false)
+				if err != nil {
+					return ColdLocHint{}, err
+				}
+				if seg != nil && slabBatch != nil {
+					for _, idx := range slabBatch[oldSlab] {
+						hints[idx] = ColdLocHint{
+							BlockID:    seg.blockID,
+							BlockEpoch: seg.blockEpoch,
+							SlotOrPage: seg.slotIdx,
+							BlockType:  BlockTypeFIFOSharedSlab,
+							Valid:      true,
+						}
+					}
+					delete(slabBatch, oldSlab)
+				}
+				continue
+			}
+			if err := s.openDedicatedWheelLocked(wb); err != nil {
+				return ColdLocHint{}, err
+			}
+			continue
+		}
+
+		if wb.dedicated != nil {
+			hint, ok, err := s.appendToDedicatedLocked(wb.dedicated, item)
+			if err != nil {
+				return ColdLocHint{}, err
+			}
+			if !ok {
+				if wb.dedicated.totalItems == 0 {
+					return ColdLocHint{}, ErrItemTooLarge
+				}
+				if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
+					return ColdLocHint{}, err
+				}
+				wb, err = s.waitWheelBucketReadyLocked(vshard, level, bucketSec)
+				if err != nil {
+					return ColdLocHint{}, err
+				}
+				if wb.dedicated == nil {
+					if err := s.openDedicatedWheelLocked(wb); err != nil {
+						return ColdLocHint{}, err
+					}
+				}
+				continue
+			}
+			wb.tier2Bytes += int64(recSize)
+			return hint, nil
+		}
+
+		// Tier-1 staging slab -> 0x11 shared block.
+		if wb.staging == nil {
+			slab, err := s.allocStagingSlabLocked(SlotOwnerWheel, vshard, 0, 0, false, level, bucketSec)
+			if err != nil {
+				return ColdLocHint{}, err
+			}
+			wbCur := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bucketSec}]
+			if wbCur == nil || wbCur != wb || wbCur.staging != nil || wbCur.dedicated != nil {
+				s.detachStagingSlabLocked(slab)
+				continue
+			}
+			wb.staging = slab
+		}
+		if wb.staging.payloadLen+recSize > SharedSlotPayloadCap {
 			oldSlab := wb.staging
 			seg, err := s.flushStagingSlabLocked(oldSlab, false)
 			if err != nil {
@@ -224,93 +370,19 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 				}
 				delete(slabBatch, oldSlab)
 			}
+			continue
 		}
-		if err := s.openDedicatedWheelLocked(wb); err != nil {
-			return ColdLocHint{}, err
-		}
-	}
 
-	if wb.dedicated != nil {
-		hint, ok, err := s.appendToDedicatedLocked(wb.dedicated, item)
-		if err != nil {
+		if err := appendToStagingSlab(wb.staging, item); err != nil {
 			return ColdLocHint{}, err
 		}
-		if !ok {
-			if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
-				return ColdLocHint{}, err
-			}
-			if err := s.openDedicatedWheelLocked(wb); err != nil {
-				return ColdLocHint{}, err
-			}
-			hint, ok, err = s.appendToDedicatedLocked(wb.dedicated, item)
-			if err != nil {
-				return ColdLocHint{}, err
-			}
-			if !ok {
-				return ColdLocHint{}, ErrItemTooLarge
-			}
-		}
+		s.touchStagingLRULocked(wb.staging)
 		wb.tier2Bytes += int64(recSize)
-		return hint, nil
-	}
-
-	// Tier-1 staging slab -> 0x11 shared block.
-	if wb.staging == nil {
-		slab, err := s.allocStagingSlabLocked(SlotOwnerWheel, vshard, 0, 0, false, level, bucketSec)
-		if err != nil {
-			return ColdLocHint{}, err
+		if slabBatch != nil && itemIdx >= 0 {
+			slabBatch[wb.staging] = append(slabBatch[wb.staging], itemIdx)
 		}
-		wb.staging = slab
+		return ColdLocHint{}, nil
 	}
-	if wb.staging.payloadLen+recSize > SharedSlotPayloadCap {
-		oldSlab := wb.staging
-		seg, err := s.flushStagingSlabLocked(oldSlab, false)
-		if err != nil {
-			return ColdLocHint{}, err
-		}
-		if seg != nil && slabBatch != nil {
-			for _, idx := range slabBatch[oldSlab] {
-				hints[idx] = ColdLocHint{
-					BlockID:    seg.blockID,
-					BlockEpoch: seg.blockEpoch,
-					SlotOrPage: seg.slotIdx,
-					BlockType:  BlockTypeFIFOSharedSlab,
-					Valid:      true,
-				}
-			}
-			delete(slabBatch, oldSlab)
-		}
-		if (wb.tier2Bytes >= s.promoteThresholdBytes || wb.tier1Segs >= defaultPromoteThresholdSegs) &&
-			s.allocatedDedicatedBufs < s.maxDedicatedBuffers {
-			if err := s.openDedicatedWheelLocked(wb); err != nil {
-				return ColdLocHint{}, err
-			}
-			hint, ok, err := s.appendToDedicatedLocked(wb.dedicated, item)
-			if err != nil {
-				return ColdLocHint{}, err
-			}
-			if !ok {
-				return ColdLocHint{}, ErrItemTooLarge
-			}
-			wb.tier2Bytes += int64(recSize)
-			return hint, nil
-		}
-		slab, err := s.allocStagingSlabLocked(SlotOwnerWheel, vshard, 0, 0, false, level, bucketSec)
-		if err != nil {
-			return ColdLocHint{}, err
-		}
-		wb.staging = slab
-	}
-
-	if err := appendToStagingSlab(wb.staging, item); err != nil {
-		return ColdLocHint{}, err
-	}
-	s.touchStagingLRULocked(wb.staging)
-	wb.tier2Bytes += int64(recSize)
-	if slabBatch != nil && itemIdx >= 0 {
-		slabBatch[wb.staging] = append(slabBatch[wb.staging], itemIdx)
-	}
-	return ColdLocHint{}, nil
 }
 
 // AdvanceWheel cascades L3->L2->L1 (using zero-copy whole-block fast-forward
@@ -353,7 +425,7 @@ func (s *ODirectFIFOWheelStore) AdvanceWheel(
 
 	// Phase 3: Stream due L1 and L0 buckets one block/slot at a time to onDue.
 	for _, level := range []uint8{WheelLevelL1, WheelLevelL0} {
-		p, sk, pBytes, err := s.promoteDueLevel(
+		p, sk, pBytes, byteCapHit, err := s.promoteDueLevel(
 			ctx, vshard, level, deadlineMS, deadlineSec,
 			budget, promoted, promotedBytes, isCanceled, onDue,
 		)
@@ -362,6 +434,9 @@ func (s *ODirectFIFOWheelStore) AdvanceWheel(
 		promotedBytes += pBytes
 		if err != nil {
 			return promoted, skipped, err
+		}
+		if byteCapHit {
+			break
 		}
 		if budget.MaxItems > 0 && promoted >= budget.MaxItems {
 			break
@@ -475,6 +550,16 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				var items []ColdItem
 				hasItems := false
 				if wb.dedicated != nil && wb.dedicated.seg == seg {
+					if wb.dedicated.flushing && wb.dedicated.flushDone != nil {
+						ch := wb.dedicated.flushDone
+						s.mu.Unlock()
+						select {
+						case <-ch:
+							continue
+						case <-ctx.Done():
+							return skipped, ctx.Err()
+						}
+					}
 					// Decode RAM items and seal+detach wb.dedicated BEFORE unlocking s.mu
 					// so concurrent PutFuture opens a fresh wb.dedicated and newly appended
 					// items are never destroyed by retireSegLocked(seg).
@@ -492,6 +577,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						s.mu.Unlock()
 						continue
 					}
+					meta = s.blocks[seg.blockID]
+					if meta == nil || (meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+						seg.live = false
+						s.mu.Unlock()
+						continue
+					}
+					consumedIdx = seg.consumedIdx
 					hasItems = true
 				}
 				meta.ReadPins++
@@ -588,16 +680,22 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				}
 
 				s.mu.Lock()
-				slab.popping = false
-				slab.popDone = nil
-				close(popDone)
+				releasePop := func() {
+					if slab.popDone == popDone {
+						slab.popping = false
+						slab.popDone = nil
+						close(popDone)
+					}
+				}
 				if err := s.checkOpenLocked(); err != nil {
+					releasePop()
 					s.mu.Unlock()
 					return skipped, err
 				}
 				for _, li := range liveItems {
 					childSec := bucketTimeSecFor(dstLevel, li.item.AtMS)
 					if _, err := s.putWheelItemLocked(vshard, dstLevel, childSec, li.item, -1, nil, nil); err != nil {
+						releasePop()
 						s.mu.Unlock()
 						return skipped, err
 					}
@@ -615,6 +713,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						s.maybePruneWheelBucketLocked(curWB)
 					}
 				}
+				releasePop()
 				s.mu.Unlock()
 				continue
 			}
@@ -638,12 +737,16 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 	alreadyBytes int64,
 	isCanceled TombstoneCheck,
 	onDue func(batch []ColdItem, stormMode bool) error,
-) (int, int, int64, error) {
+) (int, int, int64, bool, error) {
 	promoted := 0
 	skipped := 0
 	var promotedBytes int64
+	byteBudgetHit := false
 
 	budgetHit := func() bool {
+		if byteBudgetHit {
+			return true
+		}
 		if budget.MaxItems > 0 && alreadyPromoted+promoted >= budget.MaxItems {
 			return true
 		}
@@ -656,7 +759,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
 		s.mu.Unlock()
-		return 0, 0, 0, err
+		return 0, 0, 0, false, err
 	}
 	type bucketInfo struct {
 		sec       int64
@@ -747,6 +850,16 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					var items []ColdItem
 					hasItems := false
 					if wb.dedicated != nil && wb.dedicated.seg == seg {
+						if wb.dedicated.flushing && wb.dedicated.flushDone != nil {
+							ch := wb.dedicated.flushDone
+							s.mu.Unlock()
+							select {
+							case <-ch:
+								continue
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
 						// Seal & detach wb.dedicated BEFORE unlocking s.mu so concurrent
 						// PutFuture opens a fresh wb.dedicated and cannot lose items.
 						var ramErr error
@@ -763,6 +876,13 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							s.mu.Unlock()
 							continue
 						}
+						meta = s.blocks[seg.blockID]
+						if meta == nil || (meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+							seg.live = false
+							s.mu.Unlock()
+							continue
+						}
+						consumedIdx = seg.consumedIdx
 						hasItems = true
 					}
 					meta.ReadPins++
@@ -803,6 +923,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						}
 						itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
 						if budget.MaxBytes > 0 && alreadyPromoted+promoted+len(dueBatch) > 0 && alreadyBytes+promotedBytes+localBytes+itBytes > budget.MaxBytes {
+							byteBudgetHit = true
 							break
 						}
 						dueBatch = append(dueBatch, it)
@@ -913,6 +1034,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						}
 						itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
 						if budget.MaxBytes > 0 && alreadyPromoted+promoted+len(dueBatch) > 0 && alreadyBytes+promotedBytes+localBytes+itBytes > budget.MaxBytes {
+							byteBudgetHit = true
 							break
 						}
 						dueBatch = append(dueBatch, it)
@@ -939,9 +1061,13 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					promotedBytes += localBytes
 
 					s.mu.Lock()
-					slab.popping = false
-					slab.popDone = nil
-					close(popDone)
+					releasePop := func() {
+						if slab.popDone == popDone {
+							slab.popping = false
+							slab.popDone = nil
+							close(popDone)
+						}
+					}
 					for _, fit := range futureItems {
 						fsec := bucketTimeSecFor(WheelLevelL0, fit.AtMS)
 						if level == WheelLevelL0 && fsec == binfo.sec {
@@ -949,6 +1075,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							continue
 						}
 						if _, err := s.putWheelItemLocked(vshard, WheelLevelL0, fsec, fit, -1, nil, nil); err != nil {
+							releasePop()
 							s.mu.Unlock()
 							return err
 						}
@@ -963,6 +1090,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							s.maybePruneWheelBucketLocked(curWB)
 						}
 					}
+					releasePop()
 					s.mu.Unlock()
 					break
 				}
@@ -973,9 +1101,9 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 			}
 			return reinsertDeferred()
 		}(); err != nil {
-			return promoted, skipped, promotedBytes, err
+			return promoted, skipped, promotedBytes, byteBudgetHit, err
 		}
 	}
 
-	return promoted, skipped, promotedBytes, nil
+	return promoted, skipped, promotedBytes, byteBudgetHit, nil
 }

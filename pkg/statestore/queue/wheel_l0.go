@@ -48,6 +48,11 @@ type parkEntry struct {
 	WakeAtMS int64
 }
 
+type l0Loc struct {
+	slot int // [0..59] for wheel, l0IndexFarFuture (-1) for farFuture, l0IndexInTransit (-2) for inTransit
+	pos  int // index within slots[slot].entries or farFuture (unused for inTransit)
+}
+
 // l0Wheel implements the 60 x 1s DRAM L0 timing wheel (5s..60s) with per-slot
 // byte-cap overflow tracking plus the parked-bucket wakeup wheel enforcing
 // MaxParkTTLMS.
@@ -58,10 +63,14 @@ type l0Wheel struct {
 	maxParkTTLMS int64
 
 	slots     [l0SlotCount]l0Slot
-	farFuture []l0Entry           // items > 60s ahead or slot-overflow awaiting cold spill / promotion
-	inTransit map[uint64]l0Entry  // items detached by CollectDue* awaiting HeadWindow handoff
-	// index maps ItemIDHash -> slot index ([0..59] for wheel, -1 for farFuture, -2 for inTransit)
-	index map[uint64]int
+	farFuture []l0Entry          // items > 60s ahead or slot-overflow awaiting cold spill / promotion
+	inTransit map[uint64]l0Entry // items detached by CollectDue* awaiting HeadWindow handoff
+	// index maps ItemIDHash -> exact (slot, pos) for O(1) lookup and swap-remove.
+	index map[uint64]l0Loc
+	// byPtr indexes ItemIDHashes belonging to each PointerKey (including
+	// farFuture and inTransit) so per-pointer operations are O(ptr's L0 items)
+	// instead of scanning the entire shard wheel. Empty maps are deleted.
+	byPtr map[PointerKey]map[uint64]struct{}
 	count int64
 
 	// Parked buckets indexed by PointerKey for O(1) update/unpark + scan for expiry.
@@ -79,7 +88,8 @@ func newL0Wheel(slotMaxBytes, maxParkTTLMS int64) *l0Wheel {
 		slotMaxBytes: slotMaxBytes,
 		maxParkTTLMS: maxParkTTLMS,
 		inTransit:    make(map[uint64]l0Entry),
-		index:        make(map[uint64]int),
+		index:        make(map[uint64]l0Loc),
+		byPtr:        make(map[PointerKey]map[uint64]struct{}),
 		parked:       make(map[PointerKey]int64),
 	}
 }
@@ -91,6 +101,98 @@ func l0SlotIndex(atMS int64) int {
 		idx += l0SlotCount
 	}
 	return idx
+}
+
+func (w *l0Wheel) addByPtrLocked(ptr PointerKey, id uint64) {
+	m := w.byPtr[ptr]
+	if m == nil {
+		m = make(map[uint64]struct{}, 4)
+		w.byPtr[ptr] = m
+	}
+	m[id] = struct{}{}
+}
+
+func (w *l0Wheel) delByPtrLocked(ptr PointerKey, id uint64) {
+	m := w.byPtr[ptr]
+	if m == nil {
+		return
+	}
+	delete(m, id)
+	if len(m) == 0 {
+		delete(w.byPtr, ptr)
+	}
+}
+
+func (w *l0Wheel) getByLocLocked(id uint64, lc l0Loc) (l0Entry, bool) {
+	switch lc.slot {
+	case l0IndexInTransit:
+		ent, ok := w.inTransit[id]
+		return ent, ok
+	case l0IndexFarFuture:
+		if lc.pos >= 0 && lc.pos < len(w.farFuture) && w.farFuture[lc.pos].Entry.ItemIDHash == id {
+			return w.farFuture[lc.pos], true
+		}
+		return l0Entry{}, false
+	default:
+		if lc.slot >= 0 && lc.slot < l0SlotCount {
+			sl := &w.slots[lc.slot]
+			if lc.pos >= 0 && lc.pos < len(sl.entries) && sl.entries[lc.pos].Entry.ItemIDHash == id {
+				return sl.entries[lc.pos], true
+			}
+		}
+		return l0Entry{}, false
+	}
+}
+
+// removeFromStorageLocked swap-removes id from its current bucket (slot,
+// farFuture, or inTransit) in O(1), keeping w.index[movedID].pos accurate.
+// Caller is responsible for updating w.index[id], w.byPtr, and w.count.
+func (w *l0Wheel) removeFromStorageLocked(id uint64, lc l0Loc) (l0Entry, bool) {
+	switch lc.slot {
+	case l0IndexInTransit:
+		ent, exists := w.inTransit[id]
+		if !exists {
+			return l0Entry{}, false
+		}
+		delete(w.inTransit, id)
+		return ent, true
+	case l0IndexFarFuture:
+		if lc.pos < 0 || lc.pos >= len(w.farFuture) || w.farFuture[lc.pos].Entry.ItemIDHash != id {
+			return l0Entry{}, false
+		}
+		ent := w.farFuture[lc.pos]
+		last := len(w.farFuture) - 1
+		if lc.pos != last {
+			moved := w.farFuture[last]
+			w.farFuture[lc.pos] = moved
+			w.index[moved.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: lc.pos}
+		}
+		w.farFuture[last] = l0Entry{}
+		w.farFuture = w.farFuture[:last]
+		return ent, true
+	default:
+		if lc.slot < 0 || lc.slot >= l0SlotCount {
+			return l0Entry{}, false
+		}
+		sl := &w.slots[lc.slot]
+		if lc.pos < 0 || lc.pos >= len(sl.entries) || sl.entries[lc.pos].Entry.ItemIDHash != id {
+			return l0Entry{}, false
+		}
+		ent := sl.entries[lc.pos]
+		sl.bytes -= int64(ent.Entry.EncodedLen) + 64
+		if sl.bytes < 0 {
+			sl.bytes = 0
+		}
+		last := len(sl.entries) - 1
+		if lc.pos != last {
+			moved := sl.entries[last]
+			sl.entries[lc.pos] = moved
+			w.index[moved.Entry.ItemIDHash] = l0Loc{slot: lc.slot, pos: lc.pos}
+		}
+		sl.entries[last] = l0Entry{}
+		sl.entries = sl.entries[:last]
+		return ent, true
+	}
 }
 
 // Add inserts an entry into the L0 wheel (or far-future overflow list if
@@ -105,8 +207,10 @@ func (w *l0Wheel) Add(ptr PointerKey, e hotEntry, farFuture bool) (added bool, o
 	}
 	itemBytes := int64(e.EncodedLen) + 64
 	if farFuture {
+		pos := len(w.farFuture)
 		w.farFuture = append(w.farFuture, l0Entry{Pointer: ptr, Entry: e, farFuture: true})
-		w.index[e.ItemIDHash] = -1
+		w.index[e.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: pos}
+		w.addByPtrLocked(ptr, e.ItemIDHash)
 		w.count++
 		return true, true
 	}
@@ -114,14 +218,18 @@ func (w *l0Wheel) Add(ptr PointerKey, e hotEntry, farFuture bool) (added bool, o
 	idx := l0SlotIndex(e.AtMS)
 	sl := &w.slots[idx]
 	if sl.bytes+itemBytes > w.slotMaxBytes && len(sl.entries) > 0 {
+		pos := len(w.farFuture)
 		w.farFuture = append(w.farFuture, l0Entry{Pointer: ptr, Entry: e, farFuture: true})
-		w.index[e.ItemIDHash] = -1
+		w.index[e.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: pos}
+		w.addByPtrLocked(ptr, e.ItemIDHash)
 		w.count++
 		return true, true
 	}
+	pos := len(sl.entries)
 	sl.entries = append(sl.entries, l0Entry{Pointer: ptr, Entry: e})
 	sl.bytes += itemBytes
-	w.index[e.ItemIDHash] = idx
+	w.index[e.ItemIDHash] = l0Loc{slot: idx, pos: pos}
+	w.addByPtrLocked(ptr, e.ItemIDHash)
 	w.count++
 	return true, false
 }
@@ -134,57 +242,23 @@ func (w *l0Wheel) Has(itemIDHash uint64) bool {
 	return ok
 }
 
-// Remove deletes itemIDHash from L0 (including in-transit entries) if present
-// and returns its entry.
+// Remove deletes itemIDHash from L0 (including in-transit entries) in O(1) if
+// present and returns its entry.
 func (w *l0Wheel) Remove(itemIDHash uint64) (l0Entry, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	idx, ok := w.index[itemIDHash]
+	lc, ok := w.index[itemIDHash]
 	if !ok {
 		return l0Entry{}, false
 	}
 	delete(w.index, itemIDHash)
-	if idx == l0IndexInTransit {
-		ent, exists := w.inTransit[itemIDHash]
-		if !exists {
-			return l0Entry{}, false
-		}
-		delete(w.inTransit, itemIDHash)
-		w.count--
-		return ent, true
-	}
-	if idx == l0IndexFarFuture {
-		for i := range w.farFuture {
-			if w.farFuture[i].Entry.ItemIDHash == itemIDHash {
-				ent := w.farFuture[i]
-				last := len(w.farFuture) - 1
-				w.farFuture[i] = w.farFuture[last]
-				w.farFuture[last] = l0Entry{}
-				w.farFuture = w.farFuture[:last]
-				w.count--
-				return ent, true
-			}
-		}
+	ent, removed := w.removeFromStorageLocked(itemIDHash, lc)
+	if !removed {
 		return l0Entry{}, false
 	}
-	sl := &w.slots[idx]
-	for i := range sl.entries {
-		if sl.entries[i].Entry.ItemIDHash == itemIDHash {
-			ent := sl.entries[i]
-			itemBytes := int64(ent.Entry.EncodedLen) + 64
-			sl.bytes -= itemBytes
-			if sl.bytes < 0 {
-				sl.bytes = 0
-			}
-			last := len(sl.entries) - 1
-			sl.entries[i] = sl.entries[last]
-			sl.entries[last] = l0Entry{}
-			sl.entries = sl.entries[:last]
-			w.count--
-			return ent, true
-		}
-	}
-	return l0Entry{}, false
+	w.delByPtrLocked(ent.Pointer, itemIDHash)
+	w.count--
+	return ent, true
 }
 
 // HasEarlierForPointer reports whether L0 (including far-future and in-transit)
@@ -196,23 +270,16 @@ func (w *l0Wheel) HasEarlierForPointer(ptr PointerKey, atMS int64, itemIDHash ui
 }
 
 func (w *l0Wheel) hasEarlierForPointerLocked(ptr PointerKey, atMS int64, itemIDHash uint64) bool {
-	if w.count == 0 {
+	ids := w.byPtr[ptr]
+	if len(ids) == 0 {
 		return false
 	}
-	for s := 0; s < l0SlotCount; s++ {
-		for _, ent := range w.slots[s].entries {
-			if ent.Pointer == ptr && hotEntryCompareKey(ent.Entry, atMS, itemIDHash) < 0 {
-				return true
-			}
+	for id := range ids {
+		lc, ok := w.index[id]
+		if !ok {
+			continue
 		}
-	}
-	for _, ent := range w.farFuture {
-		if ent.Pointer == ptr && hotEntryCompareKey(ent.Entry, atMS, itemIDHash) < 0 {
-			return true
-		}
-	}
-	for _, ent := range w.inTransit {
-		if ent.Pointer == ptr && hotEntryCompareKey(ent.Entry, atMS, itemIDHash) < 0 {
+		if ent, ok := w.getByLocLocked(id, lc); ok && hotEntryCompareKey(ent.Entry, atMS, itemIDHash) < 0 {
 			return true
 		}
 	}
@@ -225,76 +292,78 @@ func (w *l0Wheel) hasEarlierForPointerLocked(ptr PointerKey, atMS int64, itemIDH
 func (w *l0Wheel) RemoveIf(itemIDHash uint64, sequential bool, match func(l0Entry) bool) (l0Entry, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	idx, ok := w.index[itemIDHash]
+	lc, ok := w.index[itemIDHash]
 	if !ok {
 		return l0Entry{}, false
 	}
-	if idx == l0IndexInTransit {
-		ent, exists := w.inTransit[itemIDHash]
-		if !exists || (match != nil && !match(ent)) {
-			return l0Entry{}, false
-		}
-		if sequential && w.hasEarlierForPointerLocked(ent.Pointer, ent.Entry.AtMS, ent.Entry.ItemIDHash) {
-			return l0Entry{}, false
-		}
-		delete(w.index, itemIDHash)
-		delete(w.inTransit, itemIDHash)
-		w.count--
-		return ent, true
-	}
-	if idx == l0IndexFarFuture {
-		for i := range w.farFuture {
-			if w.farFuture[i].Entry.ItemIDHash == itemIDHash {
-				ent := w.farFuture[i]
-				if match != nil && !match(ent) {
-					return l0Entry{}, false
-				}
-				if sequential && w.hasEarlierForPointerLocked(ent.Pointer, ent.Entry.AtMS, ent.Entry.ItemIDHash) {
-					return l0Entry{}, false
-				}
-				delete(w.index, itemIDHash)
-				last := len(w.farFuture) - 1
-				w.farFuture[i] = w.farFuture[last]
-				w.farFuture[last] = l0Entry{}
-				w.farFuture = w.farFuture[:last]
-				w.count--
-				return ent, true
-			}
-		}
+	ent, exists := w.getByLocLocked(itemIDHash, lc)
+	if !exists || (match != nil && !match(ent)) {
 		return l0Entry{}, false
 	}
-	sl := &w.slots[idx]
-	for i := range sl.entries {
-		if sl.entries[i].Entry.ItemIDHash == itemIDHash {
-			ent := sl.entries[i]
-			if match != nil && !match(ent) {
-				return l0Entry{}, false
-			}
-			if sequential && w.hasEarlierForPointerLocked(ent.Pointer, ent.Entry.AtMS, ent.Entry.ItemIDHash) {
-				return l0Entry{}, false
-			}
-			delete(w.index, itemIDHash)
-			itemBytes := int64(ent.Entry.EncodedLen) + 64
-			sl.bytes -= itemBytes
-			if sl.bytes < 0 {
-				sl.bytes = 0
-			}
-			last := len(sl.entries) - 1
-			sl.entries[i] = sl.entries[last]
-			sl.entries[last] = l0Entry{}
-			sl.entries = sl.entries[:last]
-			w.count--
-			return ent, true
-		}
+	if sequential && w.hasEarlierForPointerLocked(ent.Pointer, ent.Entry.AtMS, ent.Entry.ItemIDHash) {
+		return l0Entry{}, false
 	}
-	return l0Entry{}, false
+	delete(w.index, itemIDHash)
+	w.removeFromStorageLocked(itemIDHash, lc)
+	w.delByPtrLocked(ent.Pointer, itemIDHash)
+	w.count--
+	return ent, true
 }
 
-// RemoveByPointer removes and returns all L0 entries belonging to ptr.
+// RemoveByPointer removes and returns all L0 entries belonging to ptr in
+// O(ptr's L0 items) time.
 func (w *l0Wheel) RemoveByPointer(ptr PointerKey) []l0Entry {
-	return w.RemoveMatching(func(ent l0Entry) bool {
-		return ent.Pointer == ptr
-	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ids := w.byPtr[ptr]
+	if len(ids) == 0 {
+		return nil
+	}
+	removed := make([]l0Entry, 0, len(ids))
+	for id := range ids {
+		lc, ok := w.index[id]
+		if !ok {
+			continue
+		}
+		delete(w.index, id)
+		if ent, ok := w.removeFromStorageLocked(id, lc); ok {
+			removed = append(removed, ent)
+			w.count--
+		}
+	}
+	delete(w.byPtr, ptr)
+	return removed
+}
+
+// RemoveMatchingForPointer atomically removes and returns all L0 entries
+// belonging to ptr matching pred in O(ptr's L0 items) time.
+func (w *l0Wheel) RemoveMatchingForPointer(ptr PointerKey, pred func(l0Entry) bool) []l0Entry {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ids := w.byPtr[ptr]
+	if len(ids) == 0 {
+		return nil
+	}
+	var removed []l0Entry
+	for id := range ids {
+		lc, ok := w.index[id]
+		if !ok {
+			continue
+		}
+		ent, exists := w.getByLocLocked(id, lc)
+		if !exists || !pred(ent) {
+			continue
+		}
+		delete(w.index, id)
+		w.removeFromStorageLocked(id, lc)
+		delete(ids, id)
+		w.count--
+		removed = append(removed, ent)
+	}
+	if len(ids) == 0 {
+		delete(w.byPtr, ptr)
+	}
+	return removed
 }
 
 // RemoveMatching atomically removes and returns all L0 entries matching pred
@@ -311,10 +380,12 @@ func (w *l0Wheel) RemoveMatching(pred func(l0Entry) bool) []l0Entry {
 			if pred(ent) {
 				removed = append(removed, ent)
 				delete(w.index, ent.Entry.ItemIDHash)
+				w.delByPtrLocked(ent.Pointer, ent.Entry.ItemIDHash)
 				sl.bytes -= int64(ent.Entry.EncodedLen) + 64
 				w.count--
 			} else {
 				sl.entries[n] = ent
+				w.index[ent.Entry.ItemIDHash] = l0Loc{slot: s, pos: n}
 				n++
 			}
 		}
@@ -330,9 +401,11 @@ func (w *l0Wheel) RemoveMatching(pred func(l0Entry) bool) []l0Entry {
 		if pred(ent) {
 			removed = append(removed, ent)
 			delete(w.index, ent.Entry.ItemIDHash)
+			w.delByPtrLocked(ent.Pointer, ent.Entry.ItemIDHash)
 			w.count--
 		} else {
 			w.farFuture[n] = ent
+			w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: n}
 			n++
 		}
 	}
@@ -343,6 +416,7 @@ func (w *l0Wheel) RemoveMatching(pred func(l0Entry) bool) []l0Entry {
 			removed = append(removed, ent)
 			delete(w.inTransit, id)
 			delete(w.index, id)
+			w.delByPtrLocked(ent.Pointer, id)
 			w.count--
 		}
 	}
@@ -361,6 +435,7 @@ func (w *l0Wheel) TakeInTransit(itemIDHash uint64) (l0Entry, bool) {
 	}
 	delete(w.inTransit, itemIDHash)
 	delete(w.index, itemIDHash)
+	w.delByPtrLocked(ent.Pointer, itemIDHash)
 	w.count--
 	return ent, true
 }
@@ -386,10 +461,11 @@ func (w *l0Wheel) CollectDueL0(horizonMS int64) []l0Entry {
 			if ent.Entry.AtMS <= horizonMS {
 				due = append(due, ent)
 				w.inTransit[ent.Entry.ItemIDHash] = ent
-				w.index[ent.Entry.ItemIDHash] = l0IndexInTransit
+				w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexInTransit}
 				sl.bytes -= int64(ent.Entry.EncodedLen) + 64
 			} else {
 				sl.entries[n] = ent
+				w.index[ent.Entry.ItemIDHash] = l0Loc{slot: s, pos: n}
 				n++
 			}
 		}
@@ -406,9 +482,10 @@ func (w *l0Wheel) CollectDueL0(horizonMS int64) []l0Entry {
 			if ent.Entry.AtMS <= horizonMS {
 				due = append(due, ent)
 				w.inTransit[ent.Entry.ItemIDHash] = ent
-				w.index[ent.Entry.ItemIDHash] = l0IndexInTransit
+				w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexInTransit}
 			} else {
 				w.farFuture[n] = ent
+				w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: n}
 				n++
 			}
 		}
@@ -420,52 +497,29 @@ func (w *l0Wheel) CollectDueL0(horizonMS int64) []l0Entry {
 
 // CollectDueForPointer detaches all L0 entries belonging to ptr whose
 // AtMS <= horizonMS into inTransit until TakeInTransit completes handoff.
+// Scans only ptr's indexed entries in O(ptr's L0 items) time.
 func (w *l0Wheel) CollectDueForPointer(ptr PointerKey, horizonMS int64) []l0Entry {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.count == 0 {
+	ids := w.byPtr[ptr]
+	if len(ids) == 0 {
 		return nil
 	}
 	var due []l0Entry
-	for s := 0; s < l0SlotCount; s++ {
-		sl := &w.slots[s]
-		if len(sl.entries) == 0 {
+	for id := range ids {
+		lc, ok := w.index[id]
+		if !ok || lc.slot == l0IndexInTransit {
 			continue
 		}
-		n := 0
-		for i := range sl.entries {
-			ent := sl.entries[i]
-			if ent.Pointer == ptr && ent.Entry.AtMS <= horizonMS {
-				due = append(due, ent)
-				w.inTransit[ent.Entry.ItemIDHash] = ent
-				w.index[ent.Entry.ItemIDHash] = l0IndexInTransit
-				sl.bytes -= int64(ent.Entry.EncodedLen) + 64
-			} else {
-				sl.entries[n] = ent
-				n++
-			}
+		ent, exists := w.getByLocLocked(id, lc)
+		if !exists || ent.Entry.AtMS > horizonMS {
+			continue
 		}
-		clear(sl.entries[n:])
-		sl.entries = sl.entries[:n]
-		if sl.bytes < 0 {
-			sl.bytes = 0
+		if detached, ok := w.removeFromStorageLocked(id, lc); ok {
+			w.inTransit[id] = detached
+			w.index[id] = l0Loc{slot: l0IndexInTransit}
+			due = append(due, detached)
 		}
-	}
-	if len(w.farFuture) > 0 {
-		n := 0
-		for i := range w.farFuture {
-			ent := w.farFuture[i]
-			if ent.Pointer == ptr && ent.Entry.AtMS <= horizonMS {
-				due = append(due, ent)
-				w.inTransit[ent.Entry.ItemIDHash] = ent
-				w.index[ent.Entry.ItemIDHash] = l0IndexInTransit
-			} else {
-				w.farFuture[n] = ent
-				n++
-			}
-		}
-		clear(w.farFuture[n:])
-		w.farFuture = w.farFuture[:n]
 	}
 	return due
 }
@@ -488,9 +542,10 @@ func (w *l0Wheel) CollectSpillableFuture(maxItems int, persistedCommitLSN uint64
 		if len(out) < maxItems && ent.Entry.mutLSN() <= persistedCommitLSN {
 			out = append(out, ent)
 			w.inTransit[ent.Entry.ItemIDHash] = ent
-			w.index[ent.Entry.ItemIDHash] = l0IndexInTransit
+			w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexInTransit}
 		} else {
 			w.farFuture[n] = ent
+			w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: n}
 			n++
 		}
 	}
@@ -508,8 +563,9 @@ func (w *l0Wheel) PutBackInTransit(ent l0Entry) bool {
 		return false
 	}
 	delete(w.inTransit, ent.Entry.ItemIDHash)
+	pos := len(w.farFuture)
 	w.farFuture = append(w.farFuture, ent)
-	w.index[ent.Entry.ItemIDHash] = l0IndexFarFuture
+	w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: pos}
 	return true
 }
 
@@ -528,9 +584,11 @@ func (w *l0Wheel) PopSpillableFuture(maxItems int, persistedCommitLSN uint64) []
 		if len(out) < maxItems && ent.Entry.mutLSN() <= persistedCommitLSN {
 			out = append(out, ent)
 			delete(w.index, ent.Entry.ItemIDHash)
+			w.delByPtrLocked(ent.Pointer, ent.Entry.ItemIDHash)
 			w.count--
 		} else {
 			w.farFuture[n] = ent
+			w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: n}
 			n++
 		}
 	}
@@ -574,6 +632,7 @@ func (w *l0Wheel) Clear() []l0Entry {
 	}
 	clear(w.inTransit)
 	clear(w.index)
+	clear(w.byPtr)
 	w.count = 0
 	clear(w.parked)
 	return out

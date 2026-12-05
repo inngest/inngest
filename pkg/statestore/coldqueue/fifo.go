@@ -40,8 +40,47 @@ func (s *ODirectFIFOWheelStore) getOrCreateFIFOLocked(vshard VShardID, ptr Point
 }
 
 func (s *ODirectFIFOWheelStore) maybePruneFIFOLocked(st *ptrFIFOState) {
-	if st != nil && len(st.segs) == 0 && st.staging == nil && st.dedicated == nil {
+	if st != nil && len(st.segs) == 0 && st.staging == nil && st.dedicated == nil && st.allocatingDedicated == nil {
 		delete(s.fifos, ptrLaneKey{vshard: st.vshard, ptr: st.ptr, lane: st.lane})
+	}
+}
+
+func (s *ODirectFIFOWheelStore) waitFIFOStateReadyLocked(vshard VShardID, ptr PointerHash, lane LaneID, parked bool) (*ptrFIFOState, error) {
+	k := ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}
+	for {
+		if err := s.checkOpenLocked(); err != nil {
+			return nil, err
+		}
+		if st := s.fifos[k]; st != nil {
+			if st.staging != nil && st.staging.popping && st.staging.popDone != nil {
+				ch := st.staging.popDone
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+			if st.dedicated != nil && st.dedicated.flushing && st.dedicated.flushDone != nil {
+				ch := st.dedicated.flushDone
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+			if st.allocatingDedicated != nil {
+				ch := st.allocatingDedicated
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+		}
+		s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}] = parked
+		st := s.getOrCreateFIFOLocked(vshard, ptr, lane, parked)
+		st.parked = parked
+		if st.staging != nil {
+			st.staging.parked = parked
+		}
+		return st, nil
 	}
 }
 
@@ -63,33 +102,10 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 		return nil, err
 	}
 
-	// Wait if a concurrent PopFIFO is actively draining this lane's staging slab
-	// so we never mutate or flush a popping slab out from under it.
-	for {
-		stCur := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
-		if stCur == nil || stCur.staging == nil || !stCur.staging.popping || stCur.staging.popDone == nil {
-			break
-		}
-		ch := stCur.staging.popDone
-		s.mu.Unlock()
-		<-ch
-		s.mu.Lock()
-		if err := s.checkOpenLocked(); err != nil {
-			return nil, err
-		}
-	}
-
-	s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}] = parked
-	st := s.getOrCreateFIFOLocked(vshard, ptr, lane, parked)
-	st.parked = parked
-	if st.staging != nil {
-		st.staging.parked = parked
-	}
-
 	hints := make([]ColdLocHint, len(items))
-	// Track indices of items placed into the current staging slab so if it flushes
+	// Track indices of items placed into each staging slab so if it flushes
 	// during this AppendFIFO call, we can backfill their exact 0x11 ColdLocHints.
-	var stagingBatchIdx []int
+	var stagingBatchIdx map[*stagingSlab][]int
 
 	for i, item := range items {
 		recSize, err := encodedColdItemSize(item)
@@ -97,19 +113,97 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 			return nil, err
 		}
 
-		// Decide whether to promote to Tier 2 (dedicated 4 MiB 0x10 block).
-		shouldPromote := st.dedicated == nil &&
-			(recSize > SharedSlotPayloadCap ||
-				st.tier2Bytes >= s.promoteThresholdBytes ||
-				st.tier1Segs >= defaultPromoteThresholdSegs)
-		if shouldPromote && (s.allocatedDedicatedBufs < s.maxDedicatedBuffers || recSize > SharedSlotPayloadCap) {
-			if st.staging != nil {
-				seg, err := s.flushStagingSlabLocked(st.staging, false)
+		for {
+			st, err := s.waitFIFOStateReadyLocked(vshard, ptr, lane, parked)
+			if err != nil {
+				return nil, err
+			}
+
+			// Decide whether to promote to Tier 2 (dedicated 4 MiB 0x10 block).
+			// Large records (> SharedSlotPayloadCap) ALWAYS promote and strictly
+			// enforce MaxDedicatedBuffers via LRU eviction inside openDedicatedFIFOLocked.
+			shouldPromote := st.dedicated == nil &&
+				(recSize > SharedSlotPayloadCap ||
+					st.tier2Bytes >= s.promoteThresholdBytes ||
+					st.tier1Segs >= defaultPromoteThresholdSegs)
+			if shouldPromote && (s.allocatedDedicatedBufs < s.maxDedicatedBuffers || recSize > SharedSlotPayloadCap) {
+				if st.staging != nil {
+					oldSlab := st.staging
+					seg, err := s.flushStagingSlabLocked(oldSlab, false)
+					if err != nil {
+						return nil, err
+					}
+					if seg != nil && stagingBatchIdx != nil {
+						for _, idx := range stagingBatchIdx[oldSlab] {
+							hints[idx] = ColdLocHint{
+								BlockID:    seg.blockID,
+								BlockEpoch: seg.blockEpoch,
+								SlotOrPage: seg.slotIdx,
+								BlockType:  BlockTypeFIFOSharedSlab,
+								Valid:      true,
+							}
+						}
+						delete(stagingBatchIdx, oldSlab)
+					}
+					continue
+				}
+				if err := s.openDedicatedFIFOLocked(st); err != nil {
+					return nil, err
+				}
+				continue
+			}
+
+			if st.dedicated != nil {
+				hint, ok, err := s.appendToDedicatedLocked(st.dedicated, item)
 				if err != nil {
 					return nil, err
 				}
-				if seg != nil {
-					for _, idx := range stagingBatchIdx {
+				if !ok {
+					if st.dedicated.totalItems == 0 {
+						return nil, ErrItemTooLarge
+					}
+					// Current 0x10 block is full: flush & seal, then retry to open next 0x10 block.
+					if err := s.flushDedicatedLocked(st.dedicated, true); err != nil {
+						return nil, err
+					}
+					st, err = s.waitFIFOStateReadyLocked(vshard, ptr, lane, parked)
+					if err != nil {
+						return nil, err
+					}
+					if st.dedicated == nil {
+						if err := s.openDedicatedFIFOLocked(st); err != nil {
+							return nil, err
+						}
+					}
+					continue
+				}
+				st.tier2Bytes += int64(recSize)
+				hints[i] = hint
+				break
+			}
+
+			// Tier-1 path: append into 64 KiB staging slab -> 0x11 shared block.
+			if st.staging == nil {
+				slab, err := s.allocStagingSlabLocked(SlotOwnerFIFO, vshard, ptr, lane, parked, 0, 0)
+				if err != nil {
+					return nil, err
+				}
+				// Re-validate after potential unlock during LRU staging eviction.
+				stCur := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+				if stCur == nil || stCur != st || stCur.staging != nil || stCur.dedicated != nil {
+					s.detachStagingSlabLocked(slab)
+					continue
+				}
+				st.staging = slab
+			}
+			if st.staging.payloadLen+recSize > SharedSlotPayloadCap {
+				oldSlab := st.staging
+				seg, err := s.flushStagingSlabLocked(oldSlab, false)
+				if err != nil {
+					return nil, err
+				}
+				if seg != nil && stagingBatchIdx != nil {
+					for _, idx := range stagingBatchIdx[oldSlab] {
 						hints[idx] = ColdLocHint{
 							BlockID:    seg.blockID,
 							BlockEpoch: seg.blockEpoch,
@@ -118,96 +212,22 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 							Valid:      true,
 						}
 					}
-					stagingBatchIdx = stagingBatchIdx[:0]
+					delete(stagingBatchIdx, oldSlab)
 				}
-			}
-			if err := s.openDedicatedFIFOLocked(st); err != nil {
-				return nil, err
-			}
-		}
-
-		if st.dedicated != nil {
-			hint, ok, err := s.appendToDedicatedLocked(st.dedicated, item)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				// Current 0x10 block is full: flush & seal, then allocate next 0x10 block.
-				if err := s.flushDedicatedLocked(st.dedicated, true); err != nil {
-					return nil, err
-				}
-				if err := s.openDedicatedFIFOLocked(st); err != nil {
-					return nil, err
-				}
-				hint, ok, err = s.appendToDedicatedLocked(st.dedicated, item)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					return nil, ErrItemTooLarge
-				}
-			}
-			st.tier2Bytes += int64(recSize)
-			hints[i] = hint
-			continue
-		}
-
-		// Tier-1 path: append into 64 KiB staging slab -> 0x11 shared block.
-		if st.staging == nil {
-			slab, err := s.allocStagingSlabLocked(SlotOwnerFIFO, vshard, ptr, lane, parked, 0, 0)
-			if err != nil {
-				return nil, err
-			}
-			st.staging = slab
-			stagingBatchIdx = stagingBatchIdx[:0]
-		}
-		if st.staging.payloadLen+recSize > SharedSlotPayloadCap {
-			seg, err := s.flushStagingSlabLocked(st.staging, false)
-			if err != nil {
-				return nil, err
-			}
-			if seg != nil {
-				for _, idx := range stagingBatchIdx {
-					hints[idx] = ColdLocHint{
-						BlockID:    seg.blockID,
-						BlockEpoch: seg.blockEpoch,
-						SlotOrPage: seg.slotIdx,
-						BlockType:  BlockTypeFIFOSharedSlab,
-						Valid:      true,
-					}
-				}
-				stagingBatchIdx = stagingBatchIdx[:0]
-			}
-			// Re-check promotion right after slab flush.
-			if (st.tier2Bytes >= s.promoteThresholdBytes || st.tier1Segs >= defaultPromoteThresholdSegs) &&
-				s.allocatedDedicatedBufs < s.maxDedicatedBuffers {
-				if err := s.openDedicatedFIFOLocked(st); err != nil {
-					return nil, err
-				}
-				hint, ok, err := s.appendToDedicatedLocked(st.dedicated, item)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					return nil, ErrItemTooLarge
-				}
-				st.tier2Bytes += int64(recSize)
-				hints[i] = hint
 				continue
 			}
-			slab, err := s.allocStagingSlabLocked(SlotOwnerFIFO, vshard, ptr, lane, parked, 0, 0)
-			if err != nil {
+
+			if err := appendToStagingSlab(st.staging, item); err != nil {
 				return nil, err
 			}
-			st.staging = slab
+			s.touchStagingLRULocked(st.staging)
+			st.tier2Bytes += int64(recSize)
+			if stagingBatchIdx == nil {
+				stagingBatchIdx = make(map[*stagingSlab][]int)
+			}
+			stagingBatchIdx[st.staging] = append(stagingBatchIdx[st.staging], i)
+			break
 		}
-
-		if err := appendToStagingSlab(st.staging, item); err != nil {
-			return nil, err
-		}
-		s.touchStagingLRULocked(st.staging)
-		st.tier2Bytes += int64(recSize)
-		stagingBatchIdx = append(stagingBatchIdx, i)
 	}
 
 	return hints, nil
@@ -287,6 +307,51 @@ func repackStagingSlab(slab *stagingSlab, sortByPriority bool) error {
 }
 
 func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error {
+	for st.allocatingDedicated != nil {
+		ch := st.allocatingDedicated
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+		if st.dedicated != nil {
+			return nil
+		}
+	}
+	if st.dedicated != nil {
+		return nil
+	}
+
+	allocCh := make(chan struct{})
+	st.allocatingDedicated = allocCh
+	defer func() {
+		st.allocatingDedicated = nil
+		close(allocCh)
+		s.maybePruneFIFOLocked(st)
+	}()
+
+	// Strictly enforce MaxDedicatedBuffers via LRU eviction (flush & seal oldest)
+	// before reserving a dedicated buffer slot.
+	for s.allocatedDedicatedBufs >= s.maxDedicatedBuffers {
+		if err := s.evictOneDedicatedLocked(); err != nil {
+			return err
+		}
+		if st.dedicated != nil {
+			return nil
+		}
+	}
+	s.allocatedDedicatedBufs++
+	reserved := true
+	defer func() {
+		if reserved {
+			if s.allocatedDedicatedBufs > 0 {
+				s.allocatedDedicatedBufs--
+			}
+			s.notifyDedicatedWaitLocked()
+		}
+	}()
+
 	seq := st.nextSeqNum
 	st.nextSeqNum++
 	prevID := NoPrevBlockID
@@ -303,9 +368,17 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 	}
 	meta, err := s.allocateBlockLocked(hdr)
 	if err != nil {
-		st.nextSeqNum--
+		if st.nextSeqNum == seq+1 {
+			st.nextSeqNum = seq
+		}
 		return err
 	}
+	k := ptrLaneKey{vshard: st.vshard, ptr: st.ptr, lane: st.lane}
+	if s.fifos[k] != st {
+		s.freeBlockLocked(meta.BlockID, false)
+		return ErrNeedsCatchup
+	}
+
 	seg := &coldSegRef{
 		blockID:       meta.BlockID,
 		blockEpoch:    meta.BlockEpoch,
@@ -327,7 +400,9 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 
 	db := newDedicatedBuf(SlotOwnerFIFO, st.vshard, st.ptr, st.lane, 0, 0, meta, seg)
 	st.dedicated = db
-	s.allocatedDedicatedBufs++
+	s.addDedicatedLRUReservedLocked(db)
+	reserved = false
+	s.notifyDedicatedWaitLocked()
 	return nil
 }
 
@@ -446,6 +521,15 @@ func (s *ODirectFIFOWheelStore) appendToDedicatedLocked(db *dedicatedBuf, item C
 		}
 	}
 
+	if db.lane == LanePriority {
+		if db.totalItems > 0 && !db.sortedDirty {
+			if item.AtMS < db.lastAtMS || (item.AtMS == db.lastAtMS && item.ItemIDHash < db.lastItemIDHash) {
+				db.sortedDirty = true
+			}
+		}
+		db.lastAtMS = item.AtMS
+		db.lastItemIDHash = item.ItemIDHash
+	}
 	db.totalItems++
 	db.totalValidBytes += uint32(len(recBytes))
 	if item.AtMS < db.minAtMS {
@@ -497,6 +581,7 @@ func (s *ODirectFIFOWheelStore) appendToDedicatedLocked(db *dedicatedBuf, item C
 		meta.MinEnqueueLSN = db.minEnqueueLSN
 		meta.MaxEnqueueLSN = db.maxEnqueueLSN
 	}
+	s.touchDedicatedLRULocked(db)
 
 	return ColdLocHint{
 		BlockID:    db.blockID,
@@ -509,15 +594,27 @@ func (s *ODirectFIFOWheelStore) appendToDedicatedLocked(db *dedicatedBuf, item C
 
 // sortDedicatedUnflushedLocked sorts unconsumed items [consumedIdx:] of an
 // unflushed LanePriority 0x10 dedicated buffer by (AtMS, ItemIDHash) in place.
+// It is a no-op when no out-of-order appends occurred since the last sort.
 func (s *ODirectFIFOWheelStore) sortDedicatedUnflushedLocked(db *dedicatedBuf, consumedIdx uint32) error {
-	if db == nil || db.flushedPages > 0 || db.totalItems <= 1 {
+	if db == nil || db.flushedPages > 0 || !db.sortedDirty {
+		return nil
+	}
+	if db.totalItems <= 1 {
+		db.sortedDirty = false
 		return nil
 	}
 	items, err := decodeDedicatedRAMItems(db.buf, db.curPage, db.curPageOff)
 	if err != nil {
 		return err
 	}
+	if len(items) == 0 {
+		db.sortedDirty = false
+		return nil
+	}
 	if int(consumedIdx) >= len(items)-1 {
+		db.lastAtMS = items[len(items)-1].AtMS
+		db.lastItemIDHash = items[len(items)-1].ItemIDHash
+		db.sortedDirty = false
 		return nil
 	}
 	rem := items[consumedIdx:]
@@ -529,6 +626,9 @@ func (s *ODirectFIFOWheelStore) sortDedicatedUnflushedLocked(db *dedicatedBuf, c
 		}
 	}
 	if sorted {
+		db.lastAtMS = items[len(items)-1].AtMS
+		db.lastItemIDHash = items[len(items)-1].ItemIDHash
+		db.sortedDirty = false
 		return nil
 	}
 	sort.Slice(rem, func(i, j int) bool { return comparePriorityItems(rem[i], rem[j]) })
@@ -543,18 +643,25 @@ func (s *ODirectFIFOWheelStore) sortDedicatedUnflushedLocked(db *dedicatedBuf, c
 	for i := range db.pageFirstRecOff {
 		db.pageFirstRecOff[i] = NoFirstRecOff
 	}
-	for _, it := range items {
-		recBytes, err := encodeColdItem(nil, it)
+	newReadPage := uint16(1)
+	newReadBaseIdx := uint32(0)
+	var recBuf []byte
+	for idx, it := range items {
+		recBuf, err = encodeColdItem(recBuf[:0], it)
 		if err != nil {
 			return err
 		}
 		written := 0
 		isFirstChunk := true
-		for written < len(recBytes) {
+		for written < len(recBuf) {
 			db.ensurePageCapacity(db.curPage)
 			if isFirstChunk {
 				if db.curPageFirst == NoFirstRecOff {
 					db.curPageFirst = db.curPageOff
+					if uint32(idx) <= consumedIdx {
+						newReadPage = db.curPage
+						newReadBaseIdx = uint32(idx)
+					}
 				}
 				db.curPageItems++
 				if it.AtMS > db.curPageMaxAtMS {
@@ -564,11 +671,11 @@ func (s *ODirectFIFOWheelStore) sortDedicatedUnflushedLocked(db *dedicatedBuf, c
 			}
 			pageBase := int(db.curPage-1) * PageSize
 			space := PagePayloadCapacity - int(db.curPageOff)
-			take := len(recBytes) - written
+			take := len(recBuf) - written
 			if take > space {
 				take = space
 			}
-			copy(db.buf[pageBase+PageFrameSize+int(db.curPageOff):pageBase+PageFrameSize+int(db.curPageOff)+take], recBytes[written:written+take])
+			copy(db.buf[pageBase+PageFrameSize+int(db.curPageOff):pageBase+PageFrameSize+int(db.curPageOff)+take], recBuf[written:written+take])
 			db.curPageOff += uint16(take)
 			written += take
 			if int(db.curPageOff) == PagePayloadCapacity {
@@ -589,15 +696,38 @@ func (s *ODirectFIFOWheelStore) sortDedicatedUnflushedLocked(db *dedicatedBuf, c
 			}
 		}
 	}
+	db.lastAtMS = items[len(items)-1].AtMS
+	db.lastItemIDHash = items[len(items)-1].ItemIDHash
+	db.sortedDirty = false
+	if db.seg != nil {
+		db.seg.readPage = newReadPage
+		db.seg.readPageBaseIdx = newReadBaseIdx
+		db.seg.layoutGen++
+	}
 	return nil
 }
 
 // flushDedicatedLocked performs an incremental 4 KiB page-aligned append of all
 // newly dirty pages without rewriting Page 0. If seal is true (or all 1022 data
 // pages have been filled), it writes Page 1023 QueueFIFOSealFooter, Fdatasyncs,
-// and releases the dedicated write buffer.
+// and releases the dedicated write buffer. All disk I/O runs strictly OUTSIDE s.mu.
 func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool) error {
 	if db == nil {
+		return nil
+	}
+	for db.flushing {
+		ch := db.flushDone
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+		if db.detached {
+			return nil
+		}
+	}
+	if db.detached {
 		return nil
 	}
 	meta, ok := s.blocks[db.blockID]
@@ -636,50 +766,26 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 		return nil
 	}
 
-	h, err := s.acquireHandle(db.blockID)
-	if err != nil {
-		return err
+	if mustSeal && db.totalItems == 0 {
+		s.detachDedicatedLocked(db)
+		s.unlinkSegLocked(db.seg)
+		s.freeBlockLocked(db.blockID, false)
+		return nil
 	}
 
+	blockID := db.blockID
+	startPage := db.flushedPages + 1
+	var writeSlice []byte
 	if needWrite {
-		startPage := db.flushedPages + 1
 		startOff := int(startPage-1) * PageSize
 		endOff := int(endPage) * PageSize
-		if err := s.pwriteFull(h.file, db.buf[startOff:endOff], int64(startPage)*PageSize); err != nil {
-			s.releaseHandle(h)
-			return err
-		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			s.releaseHandle(h)
-			return err
-		}
-		s.bytesWritten += int64(endOff - startOff)
-
-		db.flushedPages = endPage
-		db.seg.usedPages = endPage
-		meta.UsedPages = endPage
-		if hasPartial {
-			// Advance to a fresh page so subsequent incremental appends NEVER
-			// overwrite an already-durable page (torn-page safety).
-			db.curPage = endPage + 1
-			db.curPageOff = 0
-			db.curPageFirst = NoFirstRecOff
-			db.curPageItems = 0
-			db.curPageMaxAtMS = math.MinInt64
-		}
-		if db.unflushedMaxLSN > s.maxPersistedLSN {
-			s.maxPersistedLSN = db.unflushedMaxLSN
-		}
-		db.unflushedMinLSN = 0
+		writeSlice = db.buf[startOff:endOff]
 	}
-
+	var footerPage [PageSize]byte
 	if mustSeal {
-		if db.totalItems == 0 {
-			s.releaseHandle(h)
-			s.detachDedicatedLocked(db)
-			s.unlinkSegLocked(db.seg)
-			s.freeBlockLocked(db.blockID, false)
-			return nil
+		usedPages := db.flushedPages
+		if needWrite {
+			usedPages = endPage
 		}
 		footer := QueueFIFOSealFooter{
 			BlockEpoch:      db.blockEpoch,
@@ -691,34 +797,103 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 			MaxEnqueueLSN:   db.maxEnqueueLSN,
 			TotalItemCount:  db.totalItems,
 			TotalValidBytes: db.totalValidBytes,
-			UsedPages:       db.flushedPages,
+			UsedPages:       usedPages,
 			PageFirstRecOff: db.pageFirstRecOff,
 		}
-		footerPage := encodeSealFooterPage(footer)
-		if err := s.pwriteFull(h.file, footerPage[:], int64(SealFooterPageIdx)*PageSize); err != nil {
-			s.releaseHandle(h)
-			return err
+		footerPage = encodeSealFooterPage(footer)
+	}
+	unflushedMaxLSN := db.unflushedMaxLSN
+
+	db.flushing = true
+	flushDone := make(chan struct{})
+	db.flushDone = flushDone
+	meta.ReadPins++
+	s.mu.Unlock()
+
+	var dataSynced bool
+	var footerSynced bool
+	var ioErr error
+	h, err := s.acquireHandle(blockID)
+	if err != nil {
+		ioErr = err
+	} else {
+		if needWrite {
+			ioErr = s.pwriteFull(h.file, writeSlice, int64(startPage)*PageSize)
+			if ioErr == nil {
+				ioErr = s.io.Fdatasync(h.file)
+			}
+			if ioErr == nil {
+				dataSynced = true
+			}
 		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			s.releaseHandle(h)
-			return err
+		if ioErr == nil && mustSeal {
+			ioErr = s.pwriteFull(h.file, footerPage[:], int64(SealFooterPageIdx)*PageSize)
+			if ioErr == nil {
+				ioErr = s.io.Fdatasync(h.file)
+			}
+			if ioErr == nil {
+				footerSynced = true
+			}
 		}
-		s.bytesWritten += PageSize
-		meta.State = BlockStateSealed
-		db.seg.sealed = true
 		s.releaseHandle(h)
-		s.detachDedicatedLocked(db)
-		return nil
 	}
 
-	s.releaseHandle(h)
-	return nil
+	s.mu.Lock()
+	db.flushing = false
+	db.flushDone = nil
+	close(flushDone)
+
+	curMeta, metaExists := s.blocks[blockID]
+	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
+		curMeta.ReadPins--
+	}
+
+	if dataSynced {
+		s.bytesWritten += int64(len(writeSlice))
+		db.flushedPages = endPage
+		db.seg.usedPages = endPage
+		if metaExists && curMeta == meta {
+			curMeta.UsedPages = endPage
+		}
+		if hasPartial {
+			// Advance to a fresh page so subsequent incremental appends NEVER
+			// overwrite an already-durable page (torn-page safety).
+			db.curPage = endPage + 1
+			db.curPageOff = 0
+			db.curPageFirst = NoFirstRecOff
+			db.curPageItems = 0
+			db.curPageMaxAtMS = math.MinInt64
+		}
+		if unflushedMaxLSN > s.maxPersistedLSN {
+			s.maxPersistedLSN = unflushedMaxLSN
+		}
+		db.unflushedMinLSN = 0
+	}
+
+	if footerSynced {
+		s.bytesWritten += PageSize
+		if metaExists && curMeta == meta && curMeta.State == BlockStateActive {
+			curMeta.State = BlockStateSealed
+		}
+		db.seg.sealed = true
+		s.detachDedicatedLocked(db)
+	}
+
+	if metaExists && curMeta == meta {
+		s.maybeRecycleDeferredLocked(curMeta)
+	}
+	if ioErr != nil {
+		return ioErr
+	}
+	return s.checkOpenLocked()
 }
 
 func (s *ODirectFIFOWheelStore) detachDedicatedLocked(db *dedicatedBuf) {
-	if db == nil {
+	if db == nil || db.detached {
 		return
 	}
+	db.detached = true
+	s.unlinkDedicatedLRULocked(db)
 	if db.ownerKind == SlotOwnerFIFO {
 		if st, ok := s.fifos[ptrLaneKey{vshard: db.vshard, ptr: db.ptr, lane: db.lane}]; ok && st.dedicated == db {
 			st.dedicated = nil
@@ -732,13 +907,27 @@ func (s *ODirectFIFOWheelStore) detachDedicatedLocked(db *dedicatedBuf) {
 	if s.allocatedDedicatedBufs > 0 {
 		s.allocatedDedicatedBufs--
 	}
+	s.notifyDedicatedWaitLocked()
 }
 
 // flushStagingSlabLocked writes slab as a 64 KiB self-describing slot into the
-// vshard's active (parked-segregated) 0x11 shared block.
+// vshard's active (parked-segregated) 0x11 shared block. All disk I/O runs
+// strictly OUTSIDE s.mu.
 func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceSync bool) (*coldSegRef, error) {
-	if slab == nil {
+	if slab == nil || slab.detached {
 		return nil, nil
+	}
+	for slab.popping && slab.popDone != nil {
+		ch := slab.popDone
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return nil, err
+		}
+		if slab.detached {
+			return nil, nil
+		}
 	}
 	// If all items were already consumed in RAM, simply drop the slab.
 	if slab.consumedIdx >= slab.itemCount {
@@ -753,6 +942,37 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		if err := repackStagingSlab(slab, sortPrio); err != nil {
 			return nil, err
 		}
+	}
+
+	// Pin slab via popping=true before getOrOpenSharedWriterLocked (which may
+	// release s.mu to allocate a new 0x11 block or wait on writer I/O).
+	slab.popping = true
+	popDone := make(chan struct{})
+	slab.popDone = popDone
+	releaseSlabPop := func() {
+		if slab.popDone == popDone {
+			slab.popping = false
+			slab.popDone = nil
+			close(popDone)
+		}
+	}
+	defer releaseSlabPop()
+
+	parked := slab.ownerKind == SlotOwnerFIFO && slab.parked
+	w, err := s.getOrOpenSharedWriterLocked(slab.vshard, parked)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	if slab.detached || slab.consumedIdx >= slab.itemCount {
+		s.detachStagingSlabLocked(slab)
+		return nil, nil
+	}
+	meta, ok := s.blocks[w.blockID]
+	if !ok {
+		return nil, ErrNeedsCatchup
 	}
 
 	var seq uint64
@@ -775,13 +995,6 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 				wb.nextSeqNum = seq
 			}
 		}
-	}
-
-	parked := slab.ownerKind == SlotOwnerFIFO && slab.parked
-	w, err := s.getOrOpenSharedWriterLocked(slab.vshard, parked)
-	if err != nil {
-		rollbackSeq()
-		return nil, err
 	}
 
 	slotIdx := w.nextSlot
@@ -819,19 +1032,6 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 	clear(slab.buf[SlotHeaderSize+slab.payloadLen:])
 	encodeSharedSlot(slab.buf, slotHdr)
 
-	h, err := s.acquireHandle(w.blockID)
-	if err != nil {
-		rollbackSeq()
-		return nil, err
-	}
-	slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
-	if err := s.pwriteFull(h.file, slab.buf[:SharedSlotSize], slotOff); err != nil {
-		s.releaseHandle(h)
-		rollbackSeq()
-		return nil, err
-	}
-	s.bytesWritten += SharedSlotSize
-
 	lsnSpan := uint32(slotDirLSNSpanMax)
 	if slab.maxEnqueueLSN >= slab.minEnqueueLSN {
 		diff := slab.maxEnqueueLSN - slab.minEnqueueLSN
@@ -839,7 +1039,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			lsnSpan = uint32(diff)
 		}
 	}
-	w.entries[slotIdx] = SlotDirEntry{
+	newEntry := SlotDirEntry{
 		OwnerKind:     slab.ownerKind,
 		LaneOrLevel:   laneOrLevel,
 		VShard:        slab.vshard,
@@ -854,35 +1054,117 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		MaxEnqueueLSN: slab.maxEnqueueLSN,
 		LSNSpan:       lsnSpan,
 	}
-	w.nextSlot++
 
-	shouldSeal := w.nextSlot >= SharedSlotsPerBlock
-	if forceSync || shouldSeal {
-		if w.needsRewrite && w.syncedSlot < slotIdx {
-			tmpBuf := make([]byte, SharedSlotSize)
-			for slot := w.syncedSlot; slot < slotIdx; slot++ {
-				off := int64(PageSize) + int64(slot)*SharedSlotSize
-				if _, rerr := s.preadFull(h.file, tmpBuf, off); rerr != nil {
-					w.nextSlot--
-					s.releaseHandle(h)
-					rollbackSeq()
-					return nil, rerr
+	shouldSeal := slotIdx+1 >= SharedSlotsPerBlock
+	needSync := forceSync || shouldSeal
+	needsRewrite := w.needsRewrite
+	syncedSlot := w.syncedSlot
+	blockID := w.blockID
+	slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
+	slotData := slab.buf[:SharedSlotSize]
+
+	var dirPage [PageSize]byte
+	if shouldSeal {
+		var dirFlags uint16
+		if parked {
+			dirFlags = uint16(BlockFlagParked)
+		}
+		var dirEntries [SharedSlotsPerBlock]SlotDirEntry
+		copy(dirEntries[:slotIdx], w.entries[:slotIdx])
+		dirEntries[slotIdx] = newEntry
+		dirPage = encodeSlotDirPage(w.blockEpoch, dirFlags, dirEntries[:slotIdx+1])
+	}
+
+	w.ioBusy = true
+	ioDone := make(chan struct{})
+	w.ioDone = ioDone
+	meta.ReadPins++
+	s.mu.Unlock()
+
+	var slotWritten bool
+	var slotSynced bool
+	var dirSynced bool
+	var syncFailed bool
+	var ioErr error
+	h, err := s.acquireHandle(blockID)
+	if err != nil {
+		ioErr = err
+	} else {
+		if werr := s.pwriteFull(h.file, slotData, slotOff); werr != nil {
+			ioErr = werr
+		} else {
+			slotWritten = true
+		}
+		if ioErr == nil && needSync {
+			if needsRewrite && syncedSlot < slotIdx {
+				tmpBuf := make([]byte, SharedSlotSize)
+				for slot := syncedSlot; slot < slotIdx; slot++ {
+					off := int64(PageSize) + int64(slot)*SharedSlotSize
+					if _, rerr := s.preadFull(h.file, tmpBuf, off); rerr != nil {
+						ioErr = rerr
+						break
+					}
+					if werr := s.pwriteFull(h.file, tmpBuf, off); werr != nil {
+						ioErr = werr
+						break
+					}
 				}
-				if werr := s.pwriteFull(h.file, tmpBuf, off); werr != nil {
-					w.nextSlot--
-					s.releaseHandle(h)
-					rollbackSeq()
-					return nil, werr
+			}
+			if ioErr == nil {
+				if serr := s.io.Fdatasync(h.file); serr != nil {
+					ioErr = serr
+					syncFailed = true
+				} else {
+					slotSynced = true
 				}
 			}
 		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			w.needsRewrite = true
-			w.nextSlot--
-			s.releaseHandle(h)
-			rollbackSeq()
-			return nil, err
+		if ioErr == nil && shouldSeal {
+			if werr := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); werr != nil {
+				ioErr = werr
+			} else if serr := s.io.Fdatasync(h.file); serr != nil {
+				ioErr = serr
+				syncFailed = true
+			} else {
+				dirSynced = true
+			}
 		}
+		s.releaseHandle(h)
+	}
+
+	s.mu.Lock()
+	w.ioBusy = false
+	w.ioDone = nil
+	close(ioDone)
+
+	curMeta, metaExists := s.blocks[blockID]
+	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
+		curMeta.ReadPins--
+	}
+
+	if !metaExists || curMeta != meta {
+		return nil, ErrNeedsCatchup
+	}
+
+	if !slotWritten {
+		rollbackSeq()
+		s.maybeRecycleDeferredLocked(curMeta)
+		return nil, ioErr
+	}
+	s.bytesWritten += SharedSlotSize
+
+	if needSync && !slotSynced {
+		if syncFailed {
+			w.needsRewrite = true
+		}
+		rollbackSeq()
+		s.maybeRecycleDeferredLocked(curMeta)
+		return nil, ioErr
+	}
+
+	w.entries[slotIdx] = newEntry
+	w.nextSlot = slotIdx + 1
+	if slotSynced {
 		w.needsRewrite = false
 		for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
 			if w.entries[slot].MaxEnqueueLSN > s.maxPersistedLSN {
@@ -892,8 +1174,9 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		w.syncedSlot = w.nextSlot
 	}
 
-	// Record slot in meta.Slots and owner's segment list BEFORE sealing Page 1023
-	// so a Page-1023 write/fsync error on slot 61 never orphans slot 61 or double-flushes slab.
+	// Record slot in meta.Slots and owner's segment list BEFORE handling Page 1023
+	// seal result so a Page-1023 write/fsync error on slot 61 never orphans slot 61
+	// or double-flushes slab.
 	seg := &coldSegRef{
 		blockID:       w.blockID,
 		blockEpoch:    w.blockEpoch,
@@ -919,31 +1202,29 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		live:          true,
 	}
 
-	if meta, ok := s.blocks[w.blockID]; ok {
-		meta.Slots[slotIdx] = seg
-		meta.TotalSlots++
-		meta.LiveSlots++
-		meta.TotalItems += int32(slab.itemCount)
-		meta.LiveItems += int32(slab.itemCount)
-		meta.ValidBytes += int64(slab.payloadLen)
-		if slab.minAtMS < meta.MinAtMS {
-			meta.MinAtMS = slab.minAtMS
-		}
-		if slab.maxAtMS > meta.MaxAtMS {
-			meta.MaxAtMS = slab.maxAtMS
-		}
-		if slab.minGroupTS < meta.MinGroupTS {
-			meta.MinGroupTS = slab.minGroupTS
-		}
-		if slab.maxGroupTS > meta.MaxGroupTS {
-			meta.MaxGroupTS = slab.maxGroupTS
-		}
-		if slab.minEnqueueLSN < meta.MinEnqueueLSN {
-			meta.MinEnqueueLSN = slab.minEnqueueLSN
-		}
-		if slab.maxEnqueueLSN > meta.MaxEnqueueLSN {
-			meta.MaxEnqueueLSN = slab.maxEnqueueLSN
-		}
+	curMeta.Slots[slotIdx] = seg
+	curMeta.TotalSlots++
+	curMeta.LiveSlots++
+	curMeta.TotalItems += int32(slab.itemCount)
+	curMeta.LiveItems += int32(slab.itemCount)
+	curMeta.ValidBytes += int64(slab.payloadLen)
+	if slab.minAtMS < curMeta.MinAtMS {
+		curMeta.MinAtMS = slab.minAtMS
+	}
+	if slab.maxAtMS > curMeta.MaxAtMS {
+		curMeta.MaxAtMS = slab.maxAtMS
+	}
+	if slab.minGroupTS < curMeta.MinGroupTS {
+		curMeta.MinGroupTS = slab.minGroupTS
+	}
+	if slab.maxGroupTS > curMeta.MaxGroupTS {
+		curMeta.MaxGroupTS = slab.maxGroupTS
+	}
+	if slab.minEnqueueLSN < curMeta.MinEnqueueLSN {
+		curMeta.MinEnqueueLSN = slab.minEnqueueLSN
+	}
+	if slab.maxEnqueueLSN > curMeta.MaxEnqueueLSN {
+		curMeta.MaxEnqueueLSN = slab.maxEnqueueLSN
 	}
 
 	if slab.ownerKind == SlotOwnerFIFO {
@@ -963,37 +1244,35 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 	s.detachStagingSlabLocked(slab)
 
 	if shouldSeal {
-		var dirFlags uint16
-		if parked {
-			dirFlags = uint16(BlockFlagParked)
-		}
-		dirPage := encodeSlotDirPage(w.blockEpoch, dirFlags, w.entries[:w.nextSlot])
-		if err := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); err != nil {
-			s.releaseHandle(h)
-			return seg, err
-		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			w.needsRewrite = true
-			s.releaseHandle(h)
-			return seg, err
-		}
-		s.bytesWritten += PageSize
-		if meta, ok := s.blocks[w.blockID]; ok {
-			meta.State = BlockStateSealed
-		}
-		ak := sharedActiveKey{vshard: w.vshard, parked: parked}
-		if s.activeShared[ak] == w {
-			delete(s.activeShared, ak)
+		if dirSynced {
+			s.bytesWritten += PageSize
+			if curMeta.State == BlockStateActive {
+				curMeta.State = BlockStateSealed
+			}
+			ak := sharedActiveKey{vshard: w.vshard, parked: parked}
+			if s.activeShared[ak] == w {
+				delete(s.activeShared, ak)
+			}
+		} else {
+			if syncFailed {
+				w.needsRewrite = true
+			}
+			s.maybeRecycleDeferredLocked(curMeta)
+			return seg, ioErr
 		}
 	}
-	s.releaseHandle(h)
+	s.maybeRecycleDeferredLocked(curMeta)
+	if err := s.checkOpenLocked(); err != nil {
+		return seg, err
+	}
 	return seg, nil
 }
 
 func (s *ODirectFIFOWheelStore) detachStagingSlabLocked(slab *stagingSlab) {
-	if slab == nil {
+	if slab == nil || slab.detached {
 		return
 	}
+	slab.detached = true
 	if slab.ownerKind == SlotOwnerFIFO {
 		if st, ok := s.fifos[ptrLaneKey{vshard: slab.vshard, ptr: slab.ptr, lane: slab.lane}]; ok && st.staging == slab {
 			st.staging = nil
@@ -1008,37 +1287,166 @@ func (s *ODirectFIFOWheelStore) detachStagingSlabLocked(slab *stagingSlab) {
 
 func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, parked bool) (*sharedBlockWriter, error) {
 	ak := sharedActiveKey{vshard: vshard, parked: parked}
-	if w, ok := s.activeShared[ak]; ok {
-		if w.nextSlot < SharedSlotsPerBlock {
-			return w, nil
-		}
-		// Previous writer reached 62 slots but failed sealing Page 1023; retry sealing first.
-		if err := s.sealSharedWriterLocked(w); err != nil {
+	for {
+		if err := s.checkOpenLocked(); err != nil {
 			return nil, err
 		}
+		if w, ok := s.activeShared[ak]; ok {
+			if w.ioBusy {
+				ch := w.ioDone
+				s.mu.Unlock()
+				<-ch
+				s.mu.Lock()
+				continue
+			}
+			if w.nextSlot < SharedSlotsPerBlock {
+				return w, nil
+			}
+			// Previous writer reached 62 slots but failed sealing Page 1023; retry sealing first.
+			if err := s.sealSharedWriterLocked(w); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if ch, ok := s.allocatingShared[ak]; ok {
+			s.mu.Unlock()
+			<-ch
+			s.mu.Lock()
+			continue
+		}
+
+		allocCh := make(chan struct{})
+		s.allocatingShared[ak] = allocCh
+
+		var flags uint8
+		if parked {
+			flags = BlockFlagParked
+		}
+		hdr := BlockHeader{
+			BlockType:   BlockTypeFIFOSharedSlab,
+			Flags:       flags,
+			VShardID:    vshard,
+			PrevBlockID: NoPrevBlockID,
+		}
+		meta, err := s.allocateBlockLocked(hdr)
+		if s.allocatingShared[ak] == allocCh {
+			delete(s.allocatingShared, ak)
+		}
+		close(allocCh)
+		if err != nil {
+			return nil, err
+		}
+		w := &sharedBlockWriter{
+			vshard:     vshard,
+			parked:     parked,
+			blockID:    meta.BlockID,
+			blockEpoch: meta.BlockEpoch,
+		}
+		s.activeShared[ak] = w
+		return w, nil
 	}
-	var flags uint8
-	if parked {
-		flags = BlockFlagParked
+}
+
+func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) error {
+	if w == nil {
+		return nil
 	}
-	hdr := BlockHeader{
-		BlockType:   BlockTypeFIFOSharedSlab,
-		Flags:       flags,
-		VShardID:    vshard,
-		PrevBlockID: NoPrevBlockID,
+	for w.ioBusy {
+		ch := w.ioDone
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
 	}
-	meta, err := s.allocateBlockLocked(hdr)
+	if w.nextSlot >= SharedSlotsPerBlock {
+		return s.sealSharedWriterLocked(w)
+	}
+	if w.syncedSlot >= w.nextSlot {
+		return nil
+	}
+	meta, ok := s.blocks[w.blockID]
+	if !ok || meta.State != BlockStateActive {
+		return nil
+	}
+
+	blockID := w.blockID
+	syncedSlot := w.syncedSlot
+	nextSlot := w.nextSlot
+	needsRewrite := w.needsRewrite
+
+	w.ioBusy = true
+	ioDone := make(chan struct{})
+	w.ioDone = ioDone
+	meta.ReadPins++
+	s.mu.Unlock()
+
+	var synced bool
+	var syncFailed bool
+	var ioErr error
+	h, err := s.acquireHandle(blockID)
 	if err != nil {
-		return nil, err
+		ioErr = err
+	} else {
+		if needsRewrite {
+			// Fsyncgate safety: a prior Fdatasync error cleared dirty flags; re-dirty
+			// all unsynced slots before retrying Fdatasync so no slot is lost on crash.
+			slotBuf := make([]byte, SharedSlotSize)
+			for slot := syncedSlot; slot < nextSlot; slot++ {
+				off := int64(PageSize) + int64(slot)*SharedSlotSize
+				if _, rerr := s.preadFull(h.file, slotBuf, off); rerr != nil {
+					ioErr = rerr
+					break
+				}
+				if werr := s.pwriteFull(h.file, slotBuf, off); werr != nil {
+					ioErr = werr
+					break
+				}
+			}
+		}
+		if ioErr == nil {
+			if serr := s.io.Fdatasync(h.file); serr != nil {
+				ioErr = serr
+				syncFailed = true
+			} else {
+				synced = true
+			}
+		}
+		s.releaseHandle(h)
 	}
-	w := &sharedBlockWriter{
-		vshard:     vshard,
-		parked:     parked,
-		blockID:    meta.BlockID,
-		blockEpoch: meta.BlockEpoch,
+
+	s.mu.Lock()
+	w.ioBusy = false
+	w.ioDone = nil
+	close(ioDone)
+
+	curMeta, metaExists := s.blocks[blockID]
+	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
+		curMeta.ReadPins--
 	}
-	s.activeShared[ak] = w
-	return w, nil
+
+	if synced {
+		w.needsRewrite = false
+		for slot := w.syncedSlot; slot < nextSlot; slot++ {
+			if w.entries[slot].MaxEnqueueLSN > s.maxPersistedLSN {
+				s.maxPersistedLSN = w.entries[slot].MaxEnqueueLSN
+			}
+		}
+		if nextSlot > w.syncedSlot {
+			w.syncedSlot = nextSlot
+		}
+	} else if syncFailed {
+		w.needsRewrite = true
+	}
+
+	if metaExists && curMeta == meta {
+		s.maybeRecycleDeferredLocked(curMeta)
+	}
+	if ioErr != nil {
+		return ioErr
+	}
+	return s.checkOpenLocked()
 }
 
 func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) error {
@@ -1047,8 +1455,22 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 	}
 	ak := sharedActiveKey{vshard: w.vshard, parked: w.parked}
 
+	for w.ioBusy {
+		ch := w.ioDone
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+	}
+
 	meta, ok := s.blocks[w.blockID]
-	if !ok || meta.State == BlockStateFree || meta.State == BlockStatePendingRecycle {
+	if !ok ||
+		meta.State == BlockStateFree ||
+		meta.State == BlockStatePendingRecycle ||
+		meta.State == BlockStateRecycling ||
+		meta.State == BlockStateSealed {
 		if s.activeShared[ak] == w {
 			delete(s.activeShared, ak)
 		}
@@ -1062,59 +1484,107 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		return nil
 	}
 
-	h, err := s.acquireHandle(w.blockID)
-	if err != nil {
-		return err
-	}
-	if w.syncedSlot < w.nextSlot {
-		if w.needsRewrite {
-			slotBuf := make([]byte, SharedSlotSize)
-			for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
-				off := int64(PageSize) + int64(slot)*SharedSlotSize
-				if _, rerr := s.preadFull(h.file, slotBuf, off); rerr != nil {
-					s.releaseHandle(h)
-					return rerr
-				}
-				if werr := s.pwriteFull(h.file, slotBuf, off); werr != nil {
-					s.releaseHandle(h)
-					return werr
-				}
-			}
-		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			w.needsRewrite = true
-			s.releaseHandle(h)
-			return err
-		}
-		w.needsRewrite = false
-		for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
-			if w.entries[slot].MaxEnqueueLSN > s.maxPersistedLSN {
-				s.maxPersistedLSN = w.entries[slot].MaxEnqueueLSN
-			}
-		}
-		w.syncedSlot = w.nextSlot
-	}
+	blockID := w.blockID
+	syncedSlot := w.syncedSlot
+	nextSlot := w.nextSlot
+	needsRewrite := w.needsRewrite
 	var dirFlags uint16
 	if w.parked {
 		dirFlags = uint16(BlockFlagParked)
 	}
-	dirPage := encodeSlotDirPage(w.blockEpoch, dirFlags, w.entries[:w.nextSlot])
-	if err := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); err != nil {
+	dirPage := encodeSlotDirPage(w.blockEpoch, dirFlags, w.entries[:nextSlot])
+
+	w.ioBusy = true
+	ioDone := make(chan struct{})
+	w.ioDone = ioDone
+	meta.ReadPins++
+	s.mu.Unlock()
+
+	var slotsSynced bool
+	var dirSynced bool
+	var syncFailed bool
+	var ioErr error
+	h, err := s.acquireHandle(blockID)
+	if err != nil {
+		ioErr = err
+	} else {
+		if syncedSlot < nextSlot {
+			if needsRewrite {
+				slotBuf := make([]byte, SharedSlotSize)
+				for slot := syncedSlot; slot < nextSlot; slot++ {
+					off := int64(PageSize) + int64(slot)*SharedSlotSize
+					if _, rerr := s.preadFull(h.file, slotBuf, off); rerr != nil {
+						ioErr = rerr
+						break
+					}
+					if werr := s.pwriteFull(h.file, slotBuf, off); werr != nil {
+						ioErr = werr
+						break
+					}
+				}
+			}
+			if ioErr == nil {
+				if serr := s.io.Fdatasync(h.file); serr != nil {
+					ioErr = serr
+					syncFailed = true
+				} else {
+					slotsSynced = true
+				}
+			}
+		}
+		if ioErr == nil {
+			if werr := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); werr != nil {
+				ioErr = werr
+			} else if serr := s.io.Fdatasync(h.file); serr != nil {
+				ioErr = serr
+				syncFailed = true
+			} else {
+				dirSynced = true
+			}
+		}
 		s.releaseHandle(h)
-		return err
 	}
-	if err := s.io.Fdatasync(h.file); err != nil {
+
+	s.mu.Lock()
+	w.ioBusy = false
+	w.ioDone = nil
+	close(ioDone)
+
+	curMeta, metaExists := s.blocks[blockID]
+	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
+		curMeta.ReadPins--
+	}
+
+	if slotsSynced {
+		w.needsRewrite = false
+		for slot := w.syncedSlot; slot < nextSlot; slot++ {
+			if w.entries[slot].MaxEnqueueLSN > s.maxPersistedLSN {
+				s.maxPersistedLSN = w.entries[slot].MaxEnqueueLSN
+			}
+		}
+		if nextSlot > w.syncedSlot {
+			w.syncedSlot = nextSlot
+		}
+	}
+	if syncFailed {
 		w.needsRewrite = true
-		s.releaseHandle(h)
-		return err
 	}
-	s.releaseHandle(h)
-	s.bytesWritten += PageSize
-	meta.State = BlockStateSealed
-	if s.activeShared[ak] == w {
-		delete(s.activeShared, ak)
+	if dirSynced {
+		s.bytesWritten += PageSize
+		if metaExists && curMeta == meta && curMeta.State == BlockStateActive {
+			curMeta.State = BlockStateSealed
+		}
+		if s.activeShared[ak] == w {
+			delete(s.activeShared, ak)
+		}
 	}
-	return nil
+	if metaExists && curMeta == meta {
+		s.maybeRecycleDeferredLocked(curMeta)
+	}
+	if ioErr != nil {
+		return ioErr
+	}
+	return s.checkOpenLocked()
 }
 
 // --- Segment Reading (runs WITHOUT holding s.mu!) ---
@@ -1130,7 +1600,7 @@ func decodeDedicatedRAMItems(buf []byte, curPage uint16, curPageOff uint16) ([]C
 	if lastPage == 0 {
 		return nil, nil
 	}
-	var stream []byte
+	stream := make([]byte, 0, int(lastPage)*PagePayloadCapacity)
 	for p := uint16(1); p <= lastPage; p++ {
 		pageBase := int(p-1) * PageSize
 		var valid int
@@ -1146,6 +1616,282 @@ func decodeDedicatedRAMItems(buf []byte, curPage uint16, curPageOff uint16) ([]C
 		stream = append(stream, buf[pageBase+PageFrameSize:pageBase+PageFrameSize+valid]...)
 	}
 	return decodeColdItemStream(stream)
+}
+
+type ramPageAnchor struct {
+	pageIdx   uint16
+	streamOff int
+}
+
+type ramDedicatedChunk struct {
+	stream      []byte
+	anchors     []ramPageAnchor
+	baseIdx     uint32
+	consumedIdx uint32
+	reachedEnd  bool
+}
+
+// pageMeta returns (FirstRecOff, ValidBytes, ItemCount) for 1-based page p in db.buf.
+// For the open unfinalized page (p == db.curPage && db.curPageOff > 0), live writer
+// fields are authoritative rather than any stale page frame header in db.buf.
+func (db *dedicatedBuf) pageMeta(p uint16) (firstRecOff uint16, validBytes int, itemCount uint16) {
+	if p == db.curPage && db.curPageOff > 0 {
+		return db.curPageFirst, int(db.curPageOff), db.curPageItems
+	}
+	pageBase := int(p-1) * PageSize
+	firstRecOff = uint16(db.buf[pageBase+14]) | uint16(db.buf[pageBase+15])<<8
+	validBytes = int(uint16(db.buf[pageBase+16]) | uint16(db.buf[pageBase+17])<<8)
+	itemCount = uint16(db.buf[pageBase+18]) | uint16(db.buf[pageBase+19])<<8
+	return firstRecOff, validBytes, itemCount
+}
+
+// snapshotDedicatedRAMChunkLocked copies a bounded window of unread payload bytes
+// starting at startPage (whose FirstRecOff begins item baseIdx) from db.buf under
+// s.mu without decoding any ColdItems. The copied chunk contains complete records
+// covering the pop budget (plus any multi-page record tail) so decoding and
+// isCanceled evaluation run strictly outside s.mu in O(batchSize).
+func snapshotDedicatedRAMChunkLocked(
+	db *dedicatedBuf,
+	startPage uint16,
+	baseIdx uint32,
+	consumedIdx uint32,
+	maxItems int,
+	maxBytes int64,
+	needLookahead bool,
+) (ramDedicatedChunk, error) {
+	if db == nil || db.curPage == 0 {
+		return ramDedicatedChunk{baseIdx: baseIdx, consumedIdx: consumedIdx, reachedEnd: true}, nil
+	}
+	lastPage := db.curPage
+	if db.curPageOff == 0 {
+		lastPage = db.curPage - 1
+	}
+	if lastPage == 0 {
+		return ramDedicatedChunk{baseIdx: baseIdx, consumedIdx: consumedIdx, reachedEnd: true}, nil
+	}
+	if startPage < 1 {
+		startPage = 1
+		baseIdx = 0
+	}
+	if startPage > lastPage {
+		return ramDedicatedChunk{baseIdx: baseIdx, consumedIdx: consumedIdx, reachedEnd: true}, nil
+	}
+
+	const maxRAMChunkPages uint16 = 64 // cap per-iteration copy under s.mu to ~256 KiB
+
+	skipItems := uint32(0)
+	if consumedIdx > baseIdx {
+		skipItems = consumedIdx - baseIdx
+	}
+	wantItems := uint32(0)
+	if maxItems > 0 {
+		wantItems = skipItems + uint32(maxItems)
+		if needLookahead {
+			wantItems++
+		}
+	}
+
+	startFirst, startValid, _ := db.pageMeta(startPage)
+	if startValid > PagePayloadCapacity {
+		return ramDedicatedChunk{}, fmt.Errorf("%w: invalid RAM page %d ValidBytes=%d", ErrCorruptData, startPage, startValid)
+	}
+	if startFirst == NoFirstRecOff || int(startFirst) >= startValid {
+		return ramDedicatedChunk{}, fmt.Errorf("%w: invalid RAM startPage %d FirstRecOff=%d ValidBytes=%d", ErrCorruptData, startPage, startFirst, startValid)
+	}
+
+	// Phase 1: Walk page headers in O(batchPages) to select [startPage .. endPage].
+	endPage := startPage
+	var itemsInWindow uint32
+	var bytesAfterSkip int64
+	totalCopyBytes := 0
+	pagesSelected := uint16(0)
+
+	for p := startPage; p <= lastPage; p++ {
+		firstOff, valid, itemCnt := db.pageMeta(p)
+		if valid > PagePayloadCapacity {
+			return ramDedicatedChunk{}, fmt.Errorf("%w: invalid RAM page %d ValidBytes=%d", ErrCorruptData, p, valid)
+		}
+		pageBytes := valid
+		if p == startPage {
+			pageBytes = valid - int(firstOff)
+		}
+		totalCopyBytes += pageBytes
+
+		prevItems := itemsInWindow
+		itemsInWindow += uint32(itemCnt)
+		if prevItems >= skipItems {
+			bytesAfterSkip += int64(pageBytes)
+		} else if itemsInWindow > skipItems && skipItems == 0 {
+			bytesAfterSkip += int64(pageBytes)
+		}
+		endPage = p
+		pagesSelected++
+
+		if itemsInWindow <= skipItems {
+			continue
+		}
+		if wantItems > 0 && itemsInWindow >= wantItems {
+			break
+		}
+		if maxBytes > 0 && bytesAfterSkip >= maxBytes+PagePayloadCapacity {
+			if !needLookahead || itemsInWindow > skipItems+1 {
+				break
+			}
+		}
+		if pagesSelected >= maxRAMChunkPages {
+			// For LanePriority, avoid stopping right at maxItems without +1 lookahead.
+			if !needLookahead || wantItems == 0 || itemsInWindow != wantItems-1 {
+				break
+			}
+		}
+	}
+
+	// Phase 2: Include continuation bytes of any record that started in
+	// [startPage .. endPage] and spills into subsequent page(s).
+	tailPage := uint16(0)
+	tailBytes := 0
+	hasTailAnchor := false
+	nextP := endPage + 1
+	for nextP <= lastPage {
+		firstOff, valid, _ := db.pageMeta(nextP)
+		if valid > PagePayloadCapacity {
+			return ramDedicatedChunk{}, fmt.Errorf("%w: invalid RAM page %d ValidBytes=%d", ErrCorruptData, nextP, valid)
+		}
+		if firstOff == 0 {
+			// Previous record ended cleanly at endPage; nextP starts a new record at offset 0.
+			if valid > 0 {
+				tailPage = nextP
+				hasTailAnchor = true
+			}
+			break
+		}
+		if firstOff == NoFirstRecOff {
+			// Entire nextP is continuation bytes of the spilling record.
+			endPage = nextP
+			totalCopyBytes += valid
+			nextP++
+			continue
+		}
+		if int(firstOff) > valid {
+			return ramDedicatedChunk{}, fmt.Errorf("%w: invalid RAM page %d FirstRecOff=%d ValidBytes=%d", ErrCorruptData, nextP, firstOff, valid)
+		}
+		// Bytes [0:firstOff) complete the spilling record; a new record starts at firstOff.
+		tailPage = nextP
+		tailBytes = int(firstOff)
+		totalCopyBytes += tailBytes
+		if int(firstOff) < valid {
+			hasTailAnchor = true
+		}
+		break
+	}
+
+	reachedEnd := nextP > lastPage || (!hasTailAnchor && nextP >= lastPage)
+
+	// Phase 3: Copy selected payload bytes into a single contiguous buffer.
+	stream := make([]byte, 0, totalCopyBytes)
+	anchors := make([]ramPageAnchor, 0, int(endPage-startPage)+2)
+	for p := startPage; p <= endPage; p++ {
+		firstOff, valid, _ := db.pageMeta(p)
+		pageBase := int(p-1) * PageSize
+		if p == startPage {
+			anchors = append(anchors, ramPageAnchor{pageIdx: p, streamOff: 0})
+			stream = append(stream, db.buf[pageBase+PageFrameSize+int(firstOff):pageBase+PageFrameSize+valid]...)
+		} else {
+			if firstOff != NoFirstRecOff && int(firstOff) < valid {
+				anchors = append(anchors, ramPageAnchor{pageIdx: p, streamOff: len(stream) + int(firstOff)})
+			}
+			stream = append(stream, db.buf[pageBase+PageFrameSize:pageBase+PageFrameSize+valid]...)
+		}
+	}
+	if tailPage > 0 {
+		if tailBytes > 0 {
+			pageBase := int(tailPage-1) * PageSize
+			stream = append(stream, db.buf[pageBase+PageFrameSize:pageBase+PageFrameSize+tailBytes]...)
+		}
+		if hasTailAnchor {
+			anchors = append(anchors, ramPageAnchor{pageIdx: tailPage, streamOff: len(stream)})
+		}
+	}
+
+	return ramDedicatedChunk{
+		stream:      stream,
+		anchors:     anchors,
+		baseIdx:     baseIdx,
+		consumedIdx: consumedIdx,
+		reachedEnd:  reachedEnd,
+	}, nil
+}
+
+// decodeDedicatedRAMChunk decodes a copied RAM page window strictly outside s.mu,
+// skipping already-consumed prefix records (< consumedIdx) without allocating
+// ColdItem byte slices or verifying their CRCs.
+func decodeDedicatedRAMChunk(chunk ramDedicatedChunk) (items []ColdItem, itemBaseIdx uint32, anchorsOut []pageItemAnchor, reachedEnd bool, err error) {
+	itemBaseIdx = chunk.baseIdx
+	if chunk.consumedIdx > itemBaseIdx {
+		itemBaseIdx = chunk.consumedIdx
+	}
+	if len(chunk.stream) == 0 {
+		return nil, itemBaseIdx, nil, chunk.reachedEnd, nil
+	}
+
+	stream := chunk.stream
+	anchors := chunk.anchors
+	decodedOff := 0
+	decodedCount := uint32(0)
+	anchorCursor := 0
+
+	for decodedOff < len(stream) {
+		if len(stream)-decodedOff < ItemRecordHeaderSize {
+			return nil, itemBaseIdx, nil, false, fmt.Errorf("%w: truncated RAM item header", ErrCorruptData)
+		}
+		recLen := int(uint32(stream[decodedOff]) | uint32(stream[decodedOff+1])<<8 |
+			uint32(stream[decodedOff+2])<<16 | uint32(stream[decodedOff+3])<<24)
+		if recLen < ItemRecordOverhead || recLen > MaxDedicatedRecordBytes {
+			return nil, itemBaseIdx, nil, false, fmt.Errorf("%w: invalid RAM item TotalLen=%d", ErrCorruptData, recLen)
+		}
+		if decodedOff+recLen > len(stream) {
+			return nil, itemBaseIdx, nil, false, fmt.Errorf("%w: truncated RAM item body", ErrCorruptData)
+		}
+
+		itemIdx := chunk.baseIdx + decodedCount
+		for anchorCursor < len(anchors) && anchors[anchorCursor].streamOff < decodedOff {
+			anchorCursor++
+		}
+		if anchorCursor < len(anchors) && anchors[anchorCursor].streamOff == decodedOff {
+			anchorsOut = append(anchorsOut, pageItemAnchor{
+				pageIdx: anchors[anchorCursor].pageIdx,
+				itemIdx: itemIdx,
+			})
+		}
+
+		if itemIdx < chunk.consumedIdx {
+			decodedOff += recLen
+			decodedCount++
+			continue
+		}
+
+		it, consumed, derr := decodeColdItem(stream[decodedOff : decodedOff+recLen])
+		if derr != nil {
+			return nil, itemBaseIdx, nil, false, derr
+		}
+		items = append(items, it)
+		decodedOff += consumed
+		decodedCount++
+	}
+
+	// Emit trailing page anchor at stream end when the final decoded record ended
+	// on the boundary of the next page.
+	for anchorCursor < len(anchors) && anchors[anchorCursor].streamOff < decodedOff {
+		anchorCursor++
+	}
+	if anchorCursor < len(anchors) && anchors[anchorCursor].streamOff == decodedOff {
+		anchorsOut = append(anchorsOut, pageItemAnchor{
+			pageIdx: anchors[anchorCursor].pageIdx,
+			itemIdx: chunk.baseIdx + decodedCount,
+		})
+	}
+
+	return items, itemBaseIdx, anchorsOut, chunk.reachedEnd, nil
 }
 
 type pageItemAnchor struct {
@@ -1184,7 +1930,16 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	}
 	defer s.releaseHandle(h)
 
-	const chunkPages uint16 = 64 // 256 KiB sequential O_DIRECT read chunks
+	const maxChunkPages uint16 = 64 // 256 KiB sequential O_DIRECT read chunks
+	chunkPages := maxChunkPages
+	if maxItems > 0 {
+		switch {
+		case maxItems <= 16:
+			chunkPages = 4 // 16 KiB initial read for small pops; doubles up to 64 pages
+		case maxItems <= 64:
+			chunkPages = 16 // 64 KiB initial read for 17..64-item pops; doubles up to 64 pages
+		}
+	}
 
 	type pageAnchor struct {
 		pageIdx   uint16
@@ -1290,6 +2045,12 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 			}
 			if maxBytes > 0 && availBytes >= maxBytes {
 				break
+			}
+		}
+		if chunkPages < maxChunkPages {
+			chunkPages *= 2
+			if chunkPages > maxChunkPages {
+				chunkPages = maxChunkPages
 			}
 		}
 	}
@@ -1501,16 +2262,50 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			usedPages := seg.usedPages
 			readPage := seg.readPage
 			readPageBaseIdx := seg.readPageBaseIdx
+			layoutGen := seg.layoutGen
 
-			var items []ColdItem
-			var ramDecodeErr error
+			var ramChunk ramDedicatedChunk
+			var ramSnapErr error
 			fromRAM := false
 			if st.dedicated != nil && st.dedicated.seg == seg {
-				if lane == LanePriority && st.dedicated.flushedPages == 0 {
-					ramDecodeErr = s.sortDedicatedUnflushedLocked(st.dedicated, consumedIdx)
+				if st.dedicated.flushing && st.dedicated.flushDone != nil {
+					ch := st.dedicated.flushDone
+					s.mu.Unlock()
+					select {
+					case <-ch:
+						continue
+					case <-ctx.Done():
+						finalizeStats()
+						return stats, ctx.Err()
+					}
 				}
-				if ramDecodeErr == nil {
-					items, ramDecodeErr = decodeDedicatedRAMItems(st.dedicated.buf, st.dedicated.curPage, st.dedicated.curPageOff)
+				if lane == LanePriority && st.dedicated.flushedPages == 0 {
+					ramSnapErr = s.sortDedicatedUnflushedLocked(st.dedicated, consumedIdx)
+					readPage = seg.readPage
+					readPageBaseIdx = seg.readPageBaseIdx
+					layoutGen = seg.layoutGen
+				}
+				if ramSnapErr == nil {
+					remMaxItems := 0
+					if maxItems > 0 {
+						remMaxItems = maxItems - stats.ItemsPopped
+					}
+					remMaxBytes := int64(0)
+					if maxBytes > 0 {
+						remMaxBytes = maxBytes - poppedBytes
+						if remMaxBytes < 1 {
+							remMaxBytes = 1
+						}
+					}
+					ramChunk, ramSnapErr = snapshotDedicatedRAMChunkLocked(
+						st.dedicated,
+						readPage,
+						readPageBaseIdx,
+						consumedIdx,
+						remMaxItems,
+						remMaxBytes,
+						lane == LanePriority,
+					)
 				}
 				fromRAM = true
 			} else {
@@ -1518,7 +2313,8 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			}
 			s.mu.Unlock()
 
-			// Step 2: Outside s.mu, read from disk (if needed) and evaluate isCanceled.
+			// Step 2: Outside s.mu, decode RAM chunk or read from disk, and evaluate isCanceled.
+			var items []ColdItem
 			var bytesRead int64
 			var readErr error
 			itemBaseIdx := uint32(0)
@@ -1528,13 +2324,20 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			nextReadBaseIdx := readPageBaseIdx
 
 			if fromRAM {
-				readErr = ramDecodeErr
+				if ramSnapErr != nil {
+					readErr = ramSnapErr
+				} else {
+					items, itemBaseIdx, pageAnchors, reachedSegEnd, readErr = decodeDedicatedRAMChunk(ramChunk)
+				}
 			} else if blockType == BlockTypeFIFODedicated {
-				// Sequential 256 KiB chunked read starting at readPage for ~1.0x read amp,
+				// Sequential chunked read starting at readPage for low read amp,
 				// keeping budget active even when isCanceled != nil (outer loop refills if needed).
 				remMaxItems := 0
 				if maxItems > 0 {
 					remMaxItems = maxItems - stats.ItemsPopped
+					if lane == LanePriority {
+						remMaxItems++ // +1 lookahead so nextMinAtMS stays exact on partial pops
+					}
 				}
 				remMaxBytes := int64(0)
 				if maxBytes > 0 {
@@ -1661,7 +2464,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				if newConsumedLSN > seg.consumedLSN {
 					seg.consumedLSN = newConsumedLSN
 				}
-				if nextReadPage > seg.readPage {
+				if seg.layoutGen == layoutGen && nextReadPage > seg.readPage && nextReadBaseIdx <= seg.consumedIdx {
 					seg.readPage = nextReadPage
 					seg.readPageBaseIdx = nextReadBaseIdx
 				}
@@ -1730,8 +2533,18 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			}
 			consumedIdx := slab.consumedIdx
 			origItemCount := slab.itemCount
-			items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+slab.payloadLen])
+			payloadLen := slab.payloadLen
+			slab.popping = true
+			popDone := make(chan struct{})
+			slab.popDone = popDone
+			s.mu.Unlock()
+
+			items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+payloadLen])
 			if decErr != nil {
+				s.mu.Lock()
+				slab.popping = false
+				slab.popDone = nil
+				close(popDone)
 				if !s.closed && !s.needsCatchup {
 					stats.NewWatermarkMS = s.coldWatermarkLocked(vshard, ptr, lane)
 					stats.ColdEmpty = stats.NewWatermarkMS == EmptyWatermarkMS
@@ -1739,10 +2552,6 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				s.mu.Unlock()
 				return stats, decErr
 			}
-			slab.popping = true
-			popDone := make(chan struct{})
-			slab.popDone = popDone
-			s.mu.Unlock()
 
 			var slabItems []ColdItem
 			var slabPoppedBytes int64
@@ -2312,86 +3121,53 @@ func (s *ODirectFIFOWheelStore) flushVShardUpToLocked(ctx context.Context, vshar
 		if !ok {
 			continue
 		}
-		if w.nextSlot >= SharedSlotsPerBlock {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := s.sealSharedWriterLocked(w); err != nil {
-				return err
-			}
-			continue
-		}
-		if w.syncedSlot >= w.nextSlot {
-			continue
-		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		h, err := s.acquireHandle(w.blockID)
-		if err != nil {
+		if err := s.syncSharedWriterLocked(w); err != nil {
 			return err
 		}
-		if w.needsRewrite {
-			// Fsyncgate safety: a prior Fdatasync error cleared dirty flags; re-dirty
-			// all unsynced slots before retrying Fdatasync so no slot is lost on crash.
-			slotBuf := make([]byte, SharedSlotSize)
-			for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
-				off := int64(PageSize) + int64(slot)*SharedSlotSize
-				if _, rerr := s.preadFull(h.file, slotBuf, off); rerr != nil {
-					s.releaseHandle(h)
-					return rerr
-				}
-				if werr := s.pwriteFull(h.file, slotBuf, off); werr != nil {
-					s.releaseHandle(h)
-					return werr
-				}
-			}
-		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			w.needsRewrite = true
-			s.releaseHandle(h)
-			return err
-		}
-		w.needsRewrite = false
-		s.releaseHandle(h)
-		for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
-			if w.entries[slot].MaxEnqueueLSN > s.maxPersistedLSN {
-				s.maxPersistedLSN = w.entries[slot].MaxEnqueueLSN
-			}
-		}
-		w.syncedSlot = w.nextSlot
 	}
 
 	// 3. Incrementally flush 4 KiB pages on active 0x10 FIFO dedicated buffers.
+	// Collect targets into a slice before calling flushDedicatedLocked because
+	// disk I/O runs outside s.mu.
 	// LanePriority dedicated buffers seal on flush so on-disk blocks remain strictly
 	// sorted by (AtMS, ItemIDHash).
+	type flushDedicatedTarget struct {
+		db   *dedicatedBuf
+		seal bool
+	}
+	var dedicatedTargets []flushDedicatedTarget
 	for _, st := range s.fifos {
 		if st.vshard != vshard || st.dedicated == nil {
 			continue
 		}
 		if st.dedicated.unflushedMinLSN != 0 && st.dedicated.unflushedMinLSN <= targetLSN {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			seal := st.lane == LanePriority
-			if err := s.flushDedicatedLocked(st.dedicated, seal); err != nil {
-				return err
-			}
+			dedicatedTargets = append(dedicatedTargets, flushDedicatedTarget{
+				db:   st.dedicated,
+				seal: st.lane == LanePriority,
+			})
 		}
 	}
-
 	// 4. Incrementally flush 4 KiB pages on active 0x12 Wheel dedicated buffers.
 	for _, wb := range s.wheel {
 		if wb.vshard != vshard || wb.dedicated == nil {
 			continue
 		}
 		if wb.dedicated.unflushedMinLSN != 0 && wb.dedicated.unflushedMinLSN <= targetLSN {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := s.flushDedicatedLocked(wb.dedicated, false); err != nil {
-				return err
-			}
+			dedicatedTargets = append(dedicatedTargets, flushDedicatedTarget{
+				db:   wb.dedicated,
+				seal: false,
+			})
+		}
+	}
+	for _, t := range dedicatedTargets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.flushDedicatedLocked(t.db, t.seal); err != nil {
+			return err
 		}
 	}
 

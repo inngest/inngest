@@ -19,7 +19,7 @@ const (
 	defaultTopN = 20
 	maxTopN     = 100
 
-	maxTrackedEntities = 4096
+	maxTelemetryScopes = 1024
 )
 
 // KeysPerFunctionBinLabels are the human-readable labels for the 16 log-scale
@@ -392,20 +392,68 @@ type littlesAccum struct {
 	sumSojournWaitMS int64
 	sumQueueWaitMS   int64
 	sumExecTimeMS    int64
+	prev             *littlesAccum
+	next             *littlesAccum
+}
+
+type littlesLRU struct {
+	head *littlesAccum
+	tail *littlesAccum
+}
+
+func (l *littlesLRU) unlink(a *littlesAccum) {
+	if a.prev != nil {
+		a.prev.next = a.next
+	} else if l.head == a {
+		l.head = a.next
+	}
+	if a.next != nil {
+		a.next.prev = a.prev
+	} else if l.tail == a {
+		l.tail = a.prev
+	}
+	a.prev = nil
+	a.next = nil
+}
+
+func (l *littlesLRU) pushFront(a *littlesAccum) {
+	a.prev = nil
+	a.next = l.head
+	if l.head != nil {
+		l.head.prev = a
+	} else {
+		l.tail = a
+	}
+	l.head = a
+}
+
+func (l *littlesLRU) moveToFront(a *littlesAccum) {
+	if l.head == a {
+		return
+	}
+	l.unlink(a)
+	l.pushFront(a)
+}
+
+func (l *littlesLRU) reset() {
+	l.head = nil
+	l.tail = nil
 }
 
 type telemetryHalfWindow struct {
-	hll        HLL
-	accounts   ssTraffic[[16]byte]
-	envs       ssTraffic[envScopeKey]
-	funcs      ssTraffic[ScopePath]
-	hotKeys    ssTraffic[PointerKey]
-	clients    ssClientTraffic
-	sysLat     [16]int64
-	sojLat     [16]int64
-	execDur    [16]int64
-	envLL      map[envScopeKey]*littlesAccum
-	funcLL     map[ScopePath]*littlesAccum
+	hll      HLL
+	accounts ssTraffic[[16]byte]
+	envs     ssTraffic[envScopeKey]
+	funcs    ssTraffic[ScopePath]
+	hotKeys  ssTraffic[PointerKey]
+	clients  ssClientTraffic
+	sysLat   [16]int64
+	sojLat   [16]int64
+	execDur  [16]int64
+	envLL    map[envScopeKey]*littlesAccum
+	envLRU   littlesLRU
+	funcLL   map[ScopePath]*littlesAccum
+	funcLRU  littlesLRU
 }
 
 func newTelemetryHalfWindow() *telemetryHalfWindow {
@@ -426,36 +474,53 @@ func (w *telemetryHalfWindow) reset() {
 	clear(w.sojLat[:])
 	clear(w.execDur[:])
 	clear(w.envLL)
+	w.envLRU.reset()
 	clear(w.funcLL)
+	w.funcLRU.reset()
 }
 
 func (w *telemetryHalfWindow) envAccum(sc ScopePath) *littlesAccum {
 	k := envScopeKey{L1: sc.L1, L2: sc.L2}
-	a, ok := w.envLL[k]
-	if !ok {
-		if len(w.envLL) >= maxTrackedEntities {
+	if a, ok := w.envLL[k]; ok {
+		w.envLRU.moveToFront(a)
+		return a
+	}
+	if len(w.envLL) >= maxTelemetryScopes {
+		if victim := w.envLRU.tail; victim != nil {
+			w.envLRU.unlink(victim)
+			delete(w.envLL, envScopeKey{L1: victim.scope.L1, L2: victim.scope.L2})
+		} else {
 			return nil
 		}
-		a = &littlesAccum{scope: ScopePath{L1: sc.L1, L2: sc.L2}}
-		w.envLL[k] = a
 	}
+	a := &littlesAccum{scope: ScopePath{L1: sc.L1, L2: sc.L2}}
+	w.envLL[k] = a
+	w.envLRU.pushFront(a)
 	return a
 }
 
 func (w *telemetryHalfWindow) funcAccum(sc ScopePath) *littlesAccum {
-	a, ok := w.funcLL[sc]
-	if !ok {
-		if len(w.funcLL) >= maxTrackedEntities {
+	if a, ok := w.funcLL[sc]; ok {
+		w.funcLRU.moveToFront(a)
+		return a
+	}
+	if len(w.funcLL) >= maxTelemetryScopes {
+		if victim := w.funcLRU.tail; victim != nil {
+			w.funcLRU.unlink(victim)
+			delete(w.funcLL, victim.scope)
+		} else {
 			return nil
 		}
-		a = &littlesAccum{scope: sc}
-		w.funcLL[sc] = a
 	}
+	a := &littlesAccum{scope: sc}
+	w.funcLL[sc] = a
+	w.funcLRU.pushFront(a)
 	return a
 }
 
 // log16Bin maps a non-negative integer value into a 16-bin log2 histogram:
-//   bin 0: <=1, bin 1: 2, bin 2: 3..4, bin 3: 5..8, ..., bin 15: >= 16385.
+//
+//	bin 0: <=1, bin 1: 2, bin 2: 3..4, bin 3: 5..8, ..., bin 15: >= 16385.
 func log16Bin(v int64) int {
 	if v <= 1 {
 		return 0

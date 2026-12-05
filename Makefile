@@ -126,6 +126,7 @@ clean: ## Remove build artifacts
 EVERYSTATE ?= everystate
 TLA_WORKERS ?= auto
 STATESTORE_SPEC_DIR := pkg/statestore/cluster/spec
+STATESTORE_QUEUE_SPEC_DIR := pkg/statestore/queue/spec
 STATESTORE_CHAOS_SEEDS ?= 5
 
 .PHONY: statestore-tla
@@ -149,6 +150,15 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec"; \
 	done
+	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
+	for pair in \
+		"QueuePipeline.cfg:QueuePipeline.tla" \
+		"QueueSemantics.cfg:QueueSemantics.tla" \
+		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla"; do \
+		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
+		echo "==> Checking $$cfg ($$spec)"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec"; \
+	done
 
 .PHONY: statestore-tla-bugs
 statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with safety/liveness violations
@@ -169,11 +179,28 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with s
 		fi; \
 	done; \
 	exit $$failed
+	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
+	failed=0; \
+	for cfg in *_Bug*.cfg; do \
+		spec="$${cfg%%_Bug*}.tla"; \
+		set +e; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec" >/dev/null 2>&1; \
+		code=$$?; \
+		set -e; \
+		if [ "$$code" -eq 12 ] || [ "$$code" -eq 13 ]; then \
+			echo "OK (violation code=$$code): $$cfg"; \
+		else \
+			echo "FAIL (expected exit 12 or 13, got $$code): $$cfg"; \
+			failed=1; \
+		fi; \
+	done; \
+	exit $$failed
 
 .PHONY: statestore-tla-conform
-statestore-tla-conform: ## Run Go trace conformance tests against StateStoreProtocol.tla, ReplicaActor.tla & KVPipeline.tla
+statestore-tla-conform: ## Run Go trace conformance tests against cluster & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform' ./pkg/statestore/cluster
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestCommitLeaseAtomicityConform' ./pkg/statestore/queue
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
@@ -185,6 +212,7 @@ statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_S
 statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ## Run all statestore TLA+ model checks, bug checks, and trace conformance
 
 .PHONY: statestore-lockrank
-statestore-lockrank: ## Run the statestore KV tests with the lock-order checker of pkg/statestore/internal/lockrank
+statestore-lockrank: ## Run the statestore KV & queue tests with the lock-order checker of pkg/statestore/internal/lockrank
 	go test -count=1 -race -tags lockrank ./pkg/statestore/internal/lockrank/ ./pkg/statestore/kvstore/
 	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform' ./pkg/statestore/cluster/
+	go test -count=1 -race -tags lockrank ./pkg/statestore/queue/ ./pkg/statestore/coldqueue/

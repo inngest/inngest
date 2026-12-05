@@ -530,12 +530,15 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 	if s.commitTracking.Load() {
 		return s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq)
 	}
-	s.AdvanceCommit(st.LSN)
 	if s.autoPersist.Load() {
+		// Persist commit to wal.ckpt and raise Table.persistedCommitLSN BEFORE
+		// AdvanceCommit promotes DRAM so appliedLSN never outruns
+		// persistedCommitLSN under continuous concurrent writes.
 		if err := s.PersistCommit(st.LSN); err != nil {
 			return err
 		}
 	}
+	s.AdvanceCommit(st.LSN)
 	return nil
 }
 
@@ -640,6 +643,7 @@ func (s *Shard) PersistCommit(lsn uint64) error {
 		if err := s.wal.PersistCommittedLSN(s.shardID, lsn); err != nil {
 			return err
 		}
+		lsn = s.wal.PersistedCommittedLSN(s.shardID)
 	}
 	if tbl := s.table.Load(); tbl != nil {
 		tbl.SetPersistedCommitLSN(lsn)
@@ -710,7 +714,7 @@ func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
 
 	// Perform cold flush & 0x13 checkpoint strictly OFF applyMu so concurrent
 	// follower applies and truncations are never blocked on cold disk I/O.
-	ckpt, wrote, err := tbl.spillAndCheckpointUnlocked(ctx, cutLSN, persistedLSN)
+	ckpt, wrote, err := tbl.spillAndCheckpointUnlocked(ctx, cutLSN)
 	if err != nil {
 		return 0, err
 	}

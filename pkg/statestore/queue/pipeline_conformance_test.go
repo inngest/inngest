@@ -322,9 +322,10 @@ type qpSpecCold struct {
 }
 
 type qpSpecSnap struct {
-	Valid bool      `json:"valid"`
-	LSN   int       `json:"lsn"`
-	Item  qpSpecHot `json:"item"`
+	Valid  bool      `json:"valid"`
+	LSN    int       `json:"lsn"`
+	HasSeg bool      `json:"hasSeg"`
+	Item   qpSpecHot `json:"item"`
 }
 
 type qpObs struct {
@@ -353,7 +354,7 @@ func qpEmptyCold() qpSpecCold {
 }
 
 func qpEmptySnap() qpSpecSnap {
-	return qpSpecSnap{Valid: false, LSN: 0, Item: qpEmptyHot()}
+	return qpSpecSnap{Valid: false, LSN: 0, HasSeg: false, Item: qpEmptyHot()}
 }
 
 func writeQueueTrace(t *testing.T, name string, obs any) string {
@@ -536,10 +537,14 @@ type qpHarness struct {
 	popDetached bool
 
 	// Live receiver shard used to project ExportSnapshot directly from the
-	// receiver's installed state (NEVER from the source table!).
-	receiverSh   *Shard
-	receiverCold *coldqueue.ODirectFIFOWheelStore
-	receiverWAL  *wal.WAL
+	// receiver's installed state and receiverColdFS (NEVER from the source table!).
+	receiverSh     *Shard
+	receiverCold   *coldqueue.ODirectFIFOWheelStore
+	receiverColdFS *sim.SimFS
+	receiverWAL    *wal.WAL
+
+	// Phased snapshot install progress ("none", "files_loaded", "wal_reset").
+	installPhase string
 
 	observations []qpObs
 }
@@ -617,6 +622,7 @@ func (h *qpHarness) closeReceiver() {
 		_ = h.receiverCold.Close()
 		h.receiverCold = nil
 	}
+	h.receiverColdFS = nil
 	if h.receiverWAL != nil {
 		_ = h.receiverWAL.Close()
 		h.receiverWAL = nil
@@ -896,7 +902,7 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 }
 
 // projectSnapFromReceiver projects ExportSnapshot strictly from the live
-// receiver Shard's installed state (NEVER from the source table!).
+// receiver Shard's installed state and receiverColdFS (NEVER from the source table!).
 func (h *qpHarness) projectSnapFromReceiver(walRecs []qpSpecRec) qpSpecSnap {
 	h.t.Helper()
 	if h.receiverSh == nil {
@@ -904,10 +910,12 @@ func (h *qpHarness) projectSnapFromReceiver(walRecs []qpSpecRec) qpSpecSnap {
 	}
 	snapLSN := int(h.receiverSh.CommittedLSN())
 	item, _ := h.projectHotFromTable(h.receiverSh.Table(), h.receiverCold, walRecs, snapLSN, false)
+	hasSeg := scanColdFSForTrackedItem(h.receiverColdFS, h.trackedHash).Found
 	return qpSpecSnap{
-		Valid: snapLSN > 0,
-		LSN:   snapLSN,
-		Item:  item,
+		Valid:  snapLSN > 0,
+		LSN:    snapLSN,
+		HasSeg: hasSeg,
+		Item:   item,
 	}
 }
 
@@ -949,6 +957,10 @@ func (h *qpHarness) observe(action string) {
 	if !needsCatchup && h.cold != nil && h.cold.NeedsCatchup() {
 		needsCatchup = true
 	}
+	installPhase := h.installPhase
+	if installPhase == "" {
+		installPhase = "none"
+	}
 
 	h.observations = append(h.observations, qpObs{
 		Action: action,
@@ -967,6 +979,7 @@ func (h *qpHarness) observe(action string) {
 			"snap":            snap,
 			"installMarker":   installMarker,
 			"needsCatchup":    needsCatchup,
+			"installPhase":    installPhase,
 		},
 	})
 }
@@ -979,6 +992,7 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 	h.sh = nil
 	h.cold = nil
 	h.w = nil
+	h.installPhase = "none"
 
 	w, err := wal.Open(h.walFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
 	if err != nil {
@@ -1028,6 +1042,8 @@ func TestQueuePipelineConform(t *testing.T) {
 	var scenario1Obs []qpObs
 	var scenario2Obs []qpObs
 	var scenario3Obs []qpObs
+	var scenario6Obs []qpObs
+	var scenario7Obs []qpObs
 
 	// Scenario 1: Enqueue -> Commit -> Persist -> Spill -> WriteCheckpoint(1) ->
 	// PopColdDetach (via sim.SetPointHook on "queue.pop.after_detach") ->
@@ -1471,6 +1487,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.receiverWAL = recvWAL
 		h.receiverCold = recvCold
+		h.receiverColdFS = recvColdFS
 		h.receiverSh = recvSh
 
 		// Real receiver lifecycle: WipeForInstall -> chunk copy -> FinalizeSnapshotFile ->
@@ -1550,8 +1567,8 @@ func TestQueuePipelineConform(t *testing.T) {
 			t.Fatalf("expected ErrTruncateBelowCommitted from RebuildFromWAL(%d), got %v", persisted-1, err)
 		}
 
-		// Exercise BeginInstall (Shard.WipeForInstall) -> CompleteCatchupRestore
-		// (Shard.ResetFromSnapshot + Unfence) on the primary shard!
+		// Exercise BeginInstall (Shard.WipeForInstall) -> phased ResetFromSnapshot
+		// (ReloadSnapshotFiles -> AppendShardReset -> CompleteSnapshotInstall) -> UnfenceStore!
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("primary Shard.WipeForInstall: %v", err)
 		}
@@ -1561,16 +1578,20 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":        h.sh.IsFenced(),
 				"installMarker": h.cold.HasInstallMarker(),
 				"needsCatchup":  h.sh.NeedsCatchup(),
+				"installPhase":  "none",
 			},
 		})
 
 		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
 			t.Fatalf("primary Shard.ResetFromSnapshot: %v", err)
 		}
-		h.sh.Unfence()
 		h.closeReceiver()
 		h.quorumCommit = 0
-		h.observe("CompleteCatchupRestore")
+		h.installPhase = "none"
+		h.observe("CompleteSnapshotInstall")
+
+		h.sh.Unfence()
+		h.observe("UnfenceStore")
 
 		scenario3Obs = h.observations
 		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
@@ -1832,28 +1853,406 @@ func TestQueuePipelineConform(t *testing.T) {
 			},
 		})
 
-		// Snapshot install (WipeForInstall -> ResetFromSnapshot) + Unfence -> catchup complete!
+		// Snapshot install (WipeForInstall -> phased ResetFromSnapshot) + Unfence -> catchup complete!
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("Shard.WipeForInstall: %v", err)
 		}
 		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
 			t.Fatalf("Shard.ResetFromSnapshot: %v", err)
 		}
-		h.sh.Unfence()
-		if h.sh.NeedsCatchup() || h.sh.IsFenced() || h.cold.HasInstallMarker() || h.cold.NeedsCatchup() {
-			t.Fatalf("expected marker/needsCatchup/fence cleared after ResetFromSnapshot + Unfence")
+		if h.sh.NeedsCatchup() || !h.sh.IsFenced() || h.cold.HasInstallMarker() || h.cold.NeedsCatchup() {
+			t.Fatalf("expected marker/needsCatchup cleared and shard still fenced after ResetFromSnapshot")
 		}
-		h.observe("CompleteCatchupRestore")
+		h.installPhase = "none"
+		h.observe("CompleteSnapshotInstall")
+
+		h.sh.Unfence()
+		if h.sh.IsFenced() {
+			t.Fatalf("expected fence cleared after Unfence")
+		}
+		h.observe("UnfenceStore")
 
 		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
 	})
 
-	// Negative Controls: mutate valid traces in 7 distinct ways and assert
+	// Scenario 6: Phased snapshot catch-up restore with crashes between
+	// ReloadSnapshotFiles -> AppendShardReset AND between AppendShardReset ->
+	// CompleteSnapshotInstall, proving installMarker & NeedsCatchup survive
+	// reopen at BOTH fault boundaries, followed by successful full restore!
+	t.Run("phased_catchup_crash_after_reload_and_wal_reset_then_restore", func(t *testing.T) {
+		h := newQPHarness(t, 5005)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> Commit -> PersistCommit so the shard WAL is non-empty.
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("phased-install-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		// Fence and begin install (Shard.WipeForInstall writes durable install marker).
+		h.sh.Fence()
+		h.observe("FenceStore")
+
+		if err := h.sh.WipeForInstall(); err != nil {
+			t.Fatalf("Shard.WipeForInstall: %v", err)
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "BeginInstall",
+			State: map[string]any{
+				"fenced":        h.sh.IsFenced(),
+				"installMarker": h.cold.HasInstallMarker(),
+				"needsCatchup":  h.sh.NeedsCatchup(),
+				"installPhase":  "none",
+			},
+		})
+
+		// Fault boundary A.1: Inject WAL write+sync failure so ResetFromSnapshot
+		// completes ReloadSnapshotFiles but fails at AppendShardReset!
+		walErr := errors.New("injected wal reset io failure")
+		h.walFS.InjectWriteError(walErr, 8)
+		h.walFS.InjectSyncError(walErr, 8)
+		resetErr := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0)
+		h.walFS.InjectWriteError(nil, 0)
+		h.walFS.InjectSyncError(nil, 0)
+		if resetErr == nil {
+			t.Fatalf("expected ResetFromSnapshot to fail on injected WAL reset error")
+		}
+		if !h.cold.HasInstallMarker() || !h.sh.NeedsCatchup() || !h.cold.NeedsCatchup() {
+			t.Fatalf("install marker and NeedsCatchup must remain latched after WAL reset failure: marker=%v sh=%v cold=%v",
+				h.cold.HasInstallMarker(), h.sh.NeedsCatchup(), h.cold.NeedsCatchup())
+		}
+		if gotDur := h.w.ShardDurableLSN(queueConformShardID); gotDur != 1 {
+			t.Fatalf("expected WAL durable LSN still 1 before AppendShardReset, got %d", gotDur)
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "ReloadSnapshotFiles",
+			State: map[string]any{
+				"wal":             h.readWAL(),
+				"fenced":          h.sh.IsFenced(),
+				"dramHot":         qpEmptyHot(),
+				"inTransit":       false,
+				"coldDisk":        h.readColdDisk(h.readWAL()),
+				"installMarker":   h.cold.HasInstallMarker(),
+				"needsCatchup":    h.sh.NeedsCatchup(),
+				"installPhase":    "files_loaded",
+			},
+		})
+
+		// Crash right after ReloadSnapshotFiles (before AppendShardReset):
+		// reopen MUST keep NeedsCatchup=true and HasInstallMarker=true!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		h.quorumCommit = 0
+		if !h.sh.NeedsCatchup() || !h.sh.IsFenced() || !h.cold.HasInstallMarker() || !h.cold.NeedsCatchup() {
+			t.Fatalf("expected NeedsCatchup & installMarker to survive crash after ReloadSnapshotFiles (sh=%v fenced=%v marker=%v cold=%v)",
+				h.sh.NeedsCatchup(), h.sh.IsFenced(), h.cold.HasInstallMarker(), h.cold.NeedsCatchup())
+		}
+		h.observe("CrashAndRecover")
+
+		// Fault boundary A.2: Restart install, inject coldFS SyncDir error so
+		// ReloadSnapshotFiles + AppendShardReset succeed durably on WAL, while
+		// CompleteSnapshotInstall fails BEFORE durably removing installMarker!
+		if err := h.sh.WipeForInstall(); err != nil {
+			t.Fatalf("Shard.WipeForInstall (retry 1): %v", err)
+		}
+		syncErr := errors.New("injected coldFS syncdir failure during CompleteSnapshotInstall")
+		h.coldFS.InjectSyncError(syncErr, 1)
+		resetErr2 := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0)
+		h.coldFS.InjectSyncError(nil, 0)
+		if resetErr2 == nil {
+			t.Fatalf("expected ResetFromSnapshot to fail on injected CompleteSnapshotInstall SyncDir error")
+		}
+		if !h.sh.NeedsCatchup() || !h.cold.NeedsCatchup() {
+			t.Fatalf("expected NeedsCatchup=true after CompleteSnapshotInstall SyncDir failure (sh=%v cold=%v)",
+				h.sh.NeedsCatchup(), h.cold.NeedsCatchup())
+		}
+		if _, durableMarker := h.coldFS.DurableSnapshot()[coldqueue.InstallMarkerFile]; !durableMarker {
+			t.Fatalf("expected durable install marker still on coldFS after failed SyncDir")
+		}
+		if gotDur := h.w.ShardDurableLSN(queueConformShardID); gotDur != 0 {
+			t.Fatalf("expected WAL durably reset to 0 by AppendShardReset, got %d", gotDur)
+		}
+		h.observations = append(h.observations, qpObs{
+			Action: "AppendShardReset",
+			State: map[string]any{
+				"wal":             h.readWAL(),
+				"walCkpt":         1,
+				"quorumCommit":    0,
+				"commitLSN":       0,
+				"persistedCommit": 0,
+				"fenced":          h.sh.IsFenced(),
+				"dramHot":         qpEmptyHot(),
+				"inTransit":       false,
+				"coldDisk":        qpEmptyCold(),
+				"snap":            qpEmptySnap(),
+				"installMarker":   true,
+				"needsCatchup":    h.sh.NeedsCatchup(),
+				"installPhase":    "wal_reset",
+			},
+		})
+
+		// Crash right after AppendShardReset (before durable CompleteSnapshotInstall):
+		// PowerLossDropAll drops the unsynced marker unlink, so reopen MUST STILL
+		// keep NeedsCatchup=true and HasInstallMarker=true!
+		h.crashAndReopen(ctx, sim.PowerLossDropAll)
+		h.quorumCommit = 0
+		if !h.sh.NeedsCatchup() || !h.sh.IsFenced() || !h.cold.HasInstallMarker() || !h.cold.NeedsCatchup() {
+			t.Fatalf("expected NeedsCatchup & installMarker to survive crash after AppendShardReset (sh=%v fenced=%v marker=%v cold=%v)",
+				h.sh.NeedsCatchup(), h.sh.IsFenced(), h.cold.HasInstallMarker(), h.cold.NeedsCatchup())
+		}
+		h.observe("CrashAndRecover")
+
+		// Now perform a clean full phased restore (ReloadSnapshotFiles ->
+		// AppendShardReset -> CompleteSnapshotInstall) + UnfenceStore!
+		if err := h.sh.WipeForInstall(); err != nil {
+			t.Fatalf("Shard.WipeForInstall (final): %v", err)
+		}
+		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
+			t.Fatalf("Shard.ResetFromSnapshot (final): %v", err)
+		}
+		if h.sh.NeedsCatchup() || !h.sh.IsFenced() || h.cold.HasInstallMarker() || h.cold.NeedsCatchup() {
+			t.Fatalf("expected clean state after final ResetFromSnapshot (sh=%v fenced=%v marker=%v cold=%v)",
+				h.sh.NeedsCatchup(), h.sh.IsFenced(), h.cold.HasInstallMarker(), h.cold.NeedsCatchup())
+		}
+		h.installPhase = "none"
+		h.observe("CompleteSnapshotInstall")
+
+		h.sh.Unfence()
+		h.observe("UnfenceStore")
+
+		scenario6Obs = h.observations
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 7: Enqueue -> Commit -> Persist -> SpillToCold -> WriteCheckpoint(1) ->
+	// volatile cold refill (PopColdDetach -> PopColdPublish WITHOUT new checkpoint,
+	// transitioning the 0x11 block to PendingRecycle while still pinned by ckptLSN=1) ->
+	// PinSnapshotWithHandle(1) -> install into REAL receiver Shard -> prove exported
+	// snapshot manifest includes the PendingRecycle block (snap.hasSeg=true) and
+	// follower recovers and claims the queued item!
+	t.Run("snapshot_export_includes_checkpoint_pinned_pending_recycle_block", func(t *testing.T) {
+		h := newQPHarness(t, 6006)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> Commit -> Persist -> SpillToCold -> WriteCheckpoint(1).
+		if _, err := h.tbl().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("pending-recycle-snap-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.quorumCommit = 1
+		h.sh.AdvanceCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.sh.PersistCommit(1); err != nil {
+			t.Fatalf("PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		h.tbl().spillPointerUpTo(h.ptr, 0, h.sh.PersistedCommittedLSN())
+		if err := h.cold.FlushUpTo(ctx, queueConformVShard, 1); err != nil {
+			t.Fatalf("FlushUpTo(1): %v", err)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected physical cold segment on coldFS, got %+v", disk)
+		}
+		h.observe("SpillToCold")
+
+		ckpt1, err := h.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckpt1 != 1 {
+			t.Fatalf("FlushAndCheckpoint(1): ckpt=%d err=%v", ckpt1, err)
+		}
+		h.observe("WriteCheckpoint")
+
+		// Volatile cold refill WITHOUT writing a new 0x13 checkpoint!
+		// Detaches the cold item and moves its 0x11 block to PendingRecycle
+		// (segHasItem=true, segPendingRetire=true), STILL pinned by ckptLSN=1.
+		var hooked atomic.Bool
+		var hookErr error
+		sim.SetPointHook(func(point string) {
+			if point != "queue.pop.after_detach" || !hooked.CompareAndSwap(false, true) {
+				return
+			}
+			h.popDetached = true
+			defer func() { h.popDetached = false }()
+			if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found {
+				hookErr = errors.New("physical cold segment vanished during volatile refill detach")
+				return
+			}
+			h.observe("PopColdDetach")
+		})
+		refillErr := h.tbl().refillPointerFromCold(ctx, h.ptr, 4, 1)
+		sim.SetPointHook(nil)
+		if refillErr != nil {
+			t.Fatalf("refillPointerFromCold: %v", refillErr)
+		}
+		if hookErr != nil {
+			t.Fatalf("hook error: %v", hookErr)
+		}
+		if !hooked.Load() {
+			t.Fatalf("expected queue.pop.after_detach hook to fire")
+		}
+		if st := h.tbl().Stats(); st.HotItemCount != 1 || st.ColdItemCount != 0 || st.BacklogSize != 1 {
+			t.Fatalf("expected item refilled into hot DRAM, got %+v", st)
+		}
+		if disk := scanColdFSForTrackedItem(h.coldFS, h.trackedHash); !disk.Found {
+			t.Fatalf("expected checkpoint-pinned PendingRecycle block still on coldFS after volatile refill")
+		}
+		h.observe("PopColdPublish")
+
+		// Export snapshot at ckptLSN=1: PinSnapshotWithHandle MUST include the
+		// checkpoint-pinned PendingRecycle 0x11 data block alongside the 0x13 checkpoint!
+		pinID, actualSnapLSN, files, unpin, err := h.sh.PinSnapshotWithHandle(1)
+		if err != nil {
+			t.Fatalf("PinSnapshotWithHandle(1): %v", err)
+		}
+		if actualSnapLSN != 1 {
+			unpin()
+			t.Fatalf("expected actualSnapLSN=1, got %d", actualSnapLSN)
+		}
+		hasDataBlock := false
+		hasCkptBlock := false
+		for _, sf := range files {
+			switch sf.BlockType {
+			case coldqueue.BlockTypeFIFOSharedSlab, coldqueue.BlockTypeFIFODedicated, coldqueue.BlockTypeWheelBucket:
+				hasDataBlock = true
+			case coldqueue.BlockTypeCheckpointMeta:
+				hasCkptBlock = true
+			}
+		}
+		if !hasDataBlock || !hasCkptBlock {
+			unpin()
+			t.Fatalf("expected snapshot manifest to include both PendingRecycle data block and checkpoint block, got %+v", files)
+		}
+
+		// Install into a REAL receiver Shard and verify follower recovers the item!
+		recvWALFS := sim.NewSimFS(sim.NewRand(6098))
+		recvColdFS := sim.NewSimFS(sim.NewRand(6099))
+		recvColdFS.SetRequireAlignedIO(coldqueue.PageSize)
+		recvWAL, err := wal.Open(recvWALFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			unpin()
+			t.Fatalf("open receiver wal: %v", err)
+		}
+		recvCold, err := coldqueue.Open(coldqueue.Options{
+			FS:     recvColdFS,
+			Clock:  h.clk,
+			SyncIO: true,
+		})
+		if err != nil {
+			unpin()
+			_ = recvWAL.Close()
+			t.Fatalf("open receiver cold: %v", err)
+		}
+		recvSh, err := OpenShard(ctx, ShardOptions{
+			ShardID:    queueConformShardID,
+			VShard:     queueConformVShard,
+			WAL:        recvWAL,
+			Cold:       recvCold,
+			Clock:      h.clk,
+			RecordType: DefaultQueueRecordType,
+			Term:       queueConformTerm,
+			StageOnly:  true,
+		})
+		if err != nil {
+			unpin()
+			_ = recvCold.Close()
+			_ = recvWAL.Close()
+			t.Fatalf("open receiver shard: %v", err)
+		}
+		h.receiverWAL = recvWAL
+		h.receiverCold = recvCold
+		h.receiverColdFS = recvColdFS
+		h.receiverSh = recvSh
+
+		if err := recvSh.WipeForInstall(); err != nil {
+			unpin()
+			t.Fatalf("receiver WipeForInstall: %v", err)
+		}
+		chunkBuf := make([]byte, 64<<10)
+		for _, sf := range files {
+			var off int64
+			for off < sf.Size {
+				n, rerr := h.sh.ReadSnapshotChunkForPin(pinID, sf.Name, off, chunkBuf)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					unpin()
+					t.Fatalf("ReadSnapshotChunkForPin(%s, %d): %v", sf.Name, off, rerr)
+				}
+				if n > 0 {
+					if werr := recvSh.WriteSnapshotChunk(sf.Name, off, chunkBuf[:n]); werr != nil {
+						unpin()
+						t.Fatalf("WriteSnapshotChunk(%s, %d): %v", sf.Name, off, werr)
+					}
+					off += int64(n)
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+			}
+			if ferr := recvSh.FinalizeSnapshotFile(sf.Name); ferr != nil {
+				unpin()
+				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, ferr)
+			}
+		}
+		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
+			unpin()
+			t.Fatalf("receiver ResetFromSnapshot: %v", err)
+		}
+		unpin()
+
+		if disk := scanColdFSForTrackedItem(recvColdFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected checkpoint-pinned PendingRecycle data block installed on receiver coldFS, got %+v", disk)
+		}
+		if rst := recvSh.Table().Stats(); rst.BacklogSize != 1 || rst.ColdItemCount != 1 || rst.CheckpointLSN != 1 {
+			t.Fatalf("unexpected receiver restored stats: %+v", rst)
+		}
+
+		// Observe ExportSnapshot directly from receiverSh + receiverColdFS!
+		h.observe("ExportSnapshot")
+
+		scenario7Obs = h.observations
+		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
+
+		// Post-conformance live receiver verification: unfence & claim the recovered item!
+		recvSh.Unfence()
+		recvSh.SetStageOnly(false)
+		clm, err := recvSh.Table().ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "follower-claim",
+		})
+		if err != nil || len(clm.Items) != 1 || string(clm.Items[0].Payload) != "pending-recycle-snap-payload" {
+			t.Fatalf("follower failed to claim item from PendingRecycle snapshot block: items=%+v err=%v", clm.Items, err)
+		}
+	})
+
+	// Negative Controls: mutate valid traces in 10 distinct ways and assert
 	// everystate conform REJECTS every mutated trace (exit 12 or 20)!
 	t.Run("negative_controls", func(t *testing.T) {
-		if len(scenario1Obs) < 10 || len(scenario2Obs) < 8 || len(scenario3Obs) < 8 {
-			t.Fatalf("prerequisite scenario traces incomplete: s1=%d s2=%d s3=%d",
-				len(scenario1Obs), len(scenario2Obs), len(scenario3Obs))
+		if len(scenario1Obs) < 10 || len(scenario2Obs) < 8 || len(scenario3Obs) < 8 || len(scenario6Obs) < 7 || len(scenario7Obs) < 8 {
+			t.Fatalf("prerequisite scenario traces incomplete: s1=%d s2=%d s3=%d s6=%d s7=%d",
+				len(scenario1Obs), len(scenario2Obs), len(scenario3Obs), len(scenario6Obs), len(scenario7Obs))
 		}
 
 		cloneQPObs := func(src []qpObs) []qpObs {
@@ -1994,9 +2393,10 @@ func TestQueuePipelineConform(t *testing.T) {
 				State: map[string]any{
 					"persistedCommit": 0,
 					"snap": map[string]any{
-						"valid": true,
-						"lsn":   3,
-						"item":  mut[ackCommitIdx].State["dramHot"],
+						"valid":  true,
+						"lsn":    3,
+						"hasSeg": false,
+						"item":   mut[ackCommitIdx].State["dramHot"],
 					},
 				},
 			})
@@ -2010,6 +2410,49 @@ func TestQueuePipelineConform(t *testing.T) {
 			mut[persistIdx].Action = ""
 			mut[persistIdx].State["walCkpt"] = 2
 			assertRejected(t, "qp_mut_wal_reclaim_past_checkpoint", mut)
+		})
+
+		t.Run("remove_marker_before_wal_reset", func(t *testing.T) {
+			// From scenario 6: tamper ReloadSnapshotFiles to clear installMarker=false
+			// BEFORE AppendShardReset, and tamper the subsequent CrashAndRecover to
+			// reopen with needsCatchup=false while WAL was never reset!
+			reloadIdx := findActionIdx(scenario6Obs, "ReloadSnapshotFiles", 1)
+			crashIdx := findActionIdx(scenario6Obs, "CrashAndRecover", 1)
+			mut := cloneQPObs(scenario6Obs[:crashIdx+1])
+			mut[reloadIdx].State["installMarker"] = false
+			mut[crashIdx].State["installMarker"] = false
+			mut[crashIdx].State["needsCatchup"] = false
+			assertRejected(t, "qp_mut_remove_marker_before_wal_reset", mut)
+		})
+
+		t.Run("clear_needs_catchup_before_append_shard_reset", func(t *testing.T) {
+			// From scenario 6 right after ReloadSnapshotFiles (installPhase="files_loaded",
+			// WAL still has length 1): illegally jump to CompleteSnapshotInstall clearing
+			// needsCatchup=false and installMarker=false BEFORE AppendShardReset!
+			reloadIdx := findActionIdx(scenario6Obs, "ReloadSnapshotFiles", 1)
+			mut := cloneQPObs(scenario6Obs[:reloadIdx+1])
+			mut = append(mut, qpObs{
+				Action: "CompleteSnapshotInstall",
+				State: map[string]any{
+					"wal":           mut[reloadIdx].State["wal"],
+					"installMarker": false,
+					"needsCatchup":  false,
+					"installPhase":  "none",
+				},
+			})
+			assertRejected(t, "qp_mut_clear_needs_catchup_before_wal_reset", mut)
+		})
+
+		t.Run("snapshot_drops_pending_recycle_block", func(t *testing.T) {
+			// From scenario 7 at ExportSnapshot (ckptLSN=1, segPendingRetire=true):
+			// tamper the snapshot manifest to drop the checkpoint-pinned PendingRecycle
+			// block (hasSeg=false, item=EmptyHot) while advertising lsn=1!
+			snapIdx := findActionIdx(scenario7Obs, "ExportSnapshot", 1)
+			mut := cloneQPObs(scenario7Obs[:snapIdx+1])
+			snapMap := mut[snapIdx].State["snap"].(map[string]any)
+			snapMap["hasSeg"] = false
+			snapMap["item"] = qpEmptyHot()
+			assertRejected(t, "qp_mut_snapshot_drops_pending_recycle_block", mut)
 		})
 	})
 }
@@ -2067,6 +2510,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueuePipeline.tla", "QueuePipeline_BugDoubleDecrementOnColdCancel.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugRetireColdBeforeReplacement.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugSpillUnpersistedRequeue.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugRemoveMarkerBeforeWALReset.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugSnapshotDropsPendingBlock.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugProvisionalBurnsAttempt.cfg"},

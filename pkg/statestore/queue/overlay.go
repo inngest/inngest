@@ -303,14 +303,18 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 // failed record remains at the head of the overlay, appliedLSN does NOT
 // advance, and LastApplyError() surfaces the failure until retried via Apply.
 func (t *Table) AdvanceCommit(lsn uint64) {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+	// Advance committed inside QueueCommit so a goroutine blocked on cmu
+	// cannot have its LSN drained early by an earlier caller before the
+	// higher-LSN caller can reach SetPersistedCommitLSN (and so concurrent
+	// Truncate strictly serializes with AdvanceCommit).
 	for {
 		c := t.committed.Load()
 		if lsn <= c || t.committed.CompareAndSwap(c, lsn) {
 			break
 		}
 	}
-	t.cmu.Lock()
-	defer t.cmu.Unlock()
 	_ = t.drainCommittedLocked(t.committed.Load())
 }
 

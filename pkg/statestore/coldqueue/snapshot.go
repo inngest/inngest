@@ -109,7 +109,8 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 			}
 		}
 
-		// 1. Flush all in-RAM staging slabs across all vshards.
+		// 1. Collect and flush all in-RAM staging slabs across all vshards
+		// (disk writes & Fdatasync run strictly outside s.mu).
 		var slabs []*stagingSlab
 		for slab := s.stagingHead; slab != nil; slab = slab.lruNext {
 			slabs = append(slabs, slab)
@@ -120,8 +121,9 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 			}
 		}
 
-		// 2. Seal all active 0x11 shared writers so future writes allocate new blocks
-		// and never mutate any block pinned by this snapshot.
+		// 2. Collect and seal all active 0x11 shared writers so future writes allocate
+		// new blocks and never mutate any block pinned by this snapshot
+		// (disk writes & Fdatasync run strictly outside s.mu).
 		var sharedWriters []*sharedBlockWriter
 		for _, w := range s.activeShared {
 			sharedWriters = append(sharedWriters, w)
@@ -132,22 +134,18 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 			}
 		}
 
-		// 3. Seal all active 0x10 FIFO and 0x12 Wheel dedicated write buffers.
-		for _, st := range s.fifos {
-			if st.dedicated != nil {
-				if err := s.flushDedicatedLocked(st.dedicated, true); err != nil {
-					return err
-				}
+		// 3. Collect and seal all active 0x10 FIFO and 0x12 Wheel dedicated write buffers
+		// into a slice before releasing s.mu for disk writes & Fdatasync.
+		var dbs []*dedicatedBuf
+		for db := s.dedicatedHead; db != nil; db = db.lruNext {
+			dbs = append(dbs, db)
+		}
+		for _, db := range dbs {
+			if err := s.flushDedicatedLocked(db, true); err != nil {
+				return err
 			}
 		}
-		for _, wb := range s.wheel {
-			if wb.dedicated != nil {
-				if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return s.checkOpenLocked()
 	}
 
 	computeSnapLSNLocked := func() (uint64, bool) {

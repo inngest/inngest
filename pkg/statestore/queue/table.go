@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
@@ -43,15 +45,16 @@ type TableOptions struct {
 }
 
 type pointerState struct {
-	ptr              PointerKey
-	hw               headWindow
-	l0Count          int64
-	coldCount        int64
-	inProgCount      int64
-	parked           bool
-	wakeAtMS         int64
-	lastUnparkedAtMS int64
-	sequential       bool
+	ptr               PointerKey
+	hw                headWindow
+	l0Count           int64
+	coldCount         int64
+	inProgCount       int64
+	normPoppedMaxAtMS int64 // highest AtMS popped from monotonic LaneNormal since last empty
+	parked            bool
+	wakeAtMS          int64
+	lastUnparkedAtMS  int64
+	sequential        bool
 
 	isReady        bool
 	lastReadyMinAt int64
@@ -59,9 +62,26 @@ type pointerState struct {
 
 func newPointerState(ptr PointerKey) *pointerState {
 	return &pointerState{
-		ptr: ptr,
-		hw:  newHeadWindow(),
+		ptr:               ptr,
+		hw:                newHeadWindow(),
+		normPoppedMaxAtMS: emptyColdTailMaxMS,
 	}
+}
+
+// effectiveNormalWatermarkMS returns a sound lower bound on remaining items in
+// LaneNormal. Because Table enforces strictly non-decreasing AtMS on LaneNormal
+// appends and FIFO pop order, every remaining item in LaneNormal has
+// AtMS >= max(rawWM1, ps.normPoppedMaxAtMS). This prevents stale block-head
+// watermarks from partial dedicated-block reads from triggering false
+// coldEarlierThanTarget / needRefill loops.
+func (ps *pointerState) effectiveNormalWatermarkMS(rawWM1 int64) int64 {
+	if rawWM1 == coldqueue.EmptyWatermarkMS {
+		return coldqueue.EmptyWatermarkMS
+	}
+	if ps != nil && ps.normPoppedMaxAtMS != emptyColdTailMaxMS && ps.normPoppedMaxAtMS > rawWM1 {
+		return ps.normPoppedMaxAtMS
+	}
+	return rawWM1
 }
 
 func (ps *pointerState) backlog() int64 {
@@ -139,8 +159,14 @@ type Table struct {
 	stripes [StripeCount]stripe
 
 	reclaimMu lockrank.Mutex[lockrank.QueueReclaim]
-	cmu       lockrank.Mutex[lockrank.QueueCommit]
-	qmu       lockrank.Mutex[lockrank.QueueOrder]
+	// coldGateMu serializes non-WAL cold transitions (refill, wheel promotion,
+	// spills) against checkpoint WriteCheckpoint so Table.cmu can be released
+	// before checkpoint encoding and disk fsyncs while keeping ColdQueueStore
+	// pop offsets consistent with the captured snapshot.
+	// Lock order: QueueReclaim (15) < QueueApply (16) < coldGateMu < QueueCommit (17).
+	coldGateMu sync.Mutex
+	cmu        lockrank.Mutex[lockrank.QueueCommit]
+	qmu        lockrank.Mutex[lockrank.QueueOrder]
 
 	overlayHead *overlayRec
 	overlayTail *overlayRec
@@ -155,6 +181,7 @@ type Table struct {
 	persistedCommitLSN atomic.Uint64
 	appliedLSN         atomic.Uint64
 	checkpointLSN      atomic.Uint64
+	restoreGen         atomic.Uint64
 	nextLeaseToken     atomic.Uint64
 
 	backlogSize       atomic.Int64
@@ -356,6 +383,26 @@ func (t *Table) getOrCreatePointerLocked(st *stripe, ptr PointerKey) *pointerSta
 		st.ptrs[ptr] = ps
 	}
 	return ps
+}
+
+// maybePrunePointerLocked removes a completely idle, unparked, non-sequential
+// pointer entry from st.ptrs so transient drained pointers do not accumulate
+// unboundedly in DRAM. Caller holds st.mu.
+func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
+	if ps == nil {
+		return false
+	}
+	if ps.backlog() != 0 || ps.inProgCount != 0 || ps.l0Count != 0 || ps.coldCount != 0 {
+		return false
+	}
+	if ps.parked || ps.isReady || ps.sequential {
+		return false
+	}
+	if _, hasPendingSeq := st.pendingSeqClaim[ps.ptr]; hasPendingSeq {
+		return false
+	}
+	delete(st.ptrs, ps.ptr)
+	return true
 }
 
 func (t *Table) clearPendingAboveLSN(lsn uint64) {
@@ -608,23 +655,32 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 	claimCutoffMS := nowMS + req.LookaheadMS
 
 	// 1. Promote any due L0 items for this pointer (off QueueOrder).
-	if t.l0.Len() > 0 {
-		t.promoteDueForPointer(req.Pointer, horizonMS)
+	// Short-circuit immediately when shard or pointer has 0 L0 items without
+	// even acquiring QueueWheel.
+	st := t.stripeOf(req.Pointer)
+	if t.l0ItemCount.Load() > 0 {
+		st.mu.Lock()
+		hasL0 := false
+		if ps := st.ptrs[req.Pointer]; ps != nil && ps.l0Count > 0 {
+			hasL0 = true
+		}
+		st.mu.Unlock()
+		if hasL0 {
+			t.promoteDueForPointer(req.Pointer, horizonMS)
+		}
 	}
 
 	// 2. Cold refill runs strictly OFF QueueStripe and QueueOrder locks!
 	if t.cold != nil {
 		kHot := t.AdaptiveKHot()
 		ptrHash := req.Pointer.PointerHash()
-		coldMinWM := min(
-			t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority),
-			t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal),
-		)
-		st := t.stripeOf(req.Pointer)
+		coldWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+		coldWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
 		st.mu.Lock()
 		ps := st.ptrs[req.Pointer]
 		needRefill := false
 		if ps != nil && ps.coldCount > 0 {
+			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
 			floor := min(ps.hw.coldFloorMS, coldMinWM)
 			if ps.hw.Len() < kHot/2 || ps.hw.Len() < req.MaxItems {
 				needRefill = true
@@ -665,7 +721,6 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 	}
 	leaseExpMS := nowMS + ttlMS
 
-	st := t.stripeOf(req.Pointer)
 	st.mu.Lock()
 	ps := st.ptrs[req.Pointer]
 	if ps == nil {
@@ -745,8 +800,24 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 		muts = append(muts, unparkMut)
 	}
 
+	// Exact fixed OpClaim wire overhead (excluding e.EncodedLen which equals
+	// idLen(2)+id+ckLen(4)+ck+plLen(4)+pl, and optional ExpectedMutLSN(8)).
+	cidLen := min(len(req.ClientID), MaxClientIDBytes)
+	baseClaimFixed := 1 + pointerKeyWireLen + 8 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
+		16 + 8 + 8 + 2 + 4 + 4 + 4
+	if req.LookaheadMS != 0 {
+		baseClaimFixed += 8
+	}
+
 	claimed := make([]ClaimedItem, 0, len(due))
 	for _, e := range due {
+		estLen := baseClaimFixed + int(e.EncodedLen)
+		if e.mutLSN() != 0 {
+			estLen += 8
+		}
+		if len(claimed) > 0 && batchWire+estLen > maxBatchWire {
+			break
+		}
 		idBytes, ckBytes, plBytes, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
 		if err != nil {
 			st.mu.Unlock()
@@ -806,15 +877,15 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 		})
 	}
 
-	// Encode mutations BEFORE taking qmu (QueueOrder).
+	// Release QueueStripe BEFORE encoding the WAL batch and buggify yield so
+	// large payload serialization and concurrent ParkBucket/ClaimBatch never
+	// hold st.mu unnecessarily.
+	st.mu.Unlock()
+
 	rec, err := t.prepareOverlayRec(muts, true)
 	if err != nil {
-		st.mu.Unlock()
 		return ClaimBatchResp{}, err
 	}
-	// Release QueueStripe BEFORE buggify yield so concurrent ParkBucket or
-	// competing ClaimBatch can interleave without deadlocking on st.mu.
-	st.mu.Unlock()
 	sim.BuggifyYield("queue.claim.before_stage")
 
 	st.mu.Lock()
@@ -2335,13 +2406,9 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 	if pLSN, ok := st.pendingEnqueues[m.ItemIDHash]; ok && pLSN <= lsn {
 		delete(st.pendingEnqueues, m.ItemIDHash)
 	}
-	ps := t.getOrCreatePointerLocked(st, m.Pointer)
-	if m.Sequential {
-		ps.sequential = true
-	}
-
-	// Skip duplicate or already-canceled entries deterministically.
-	if ps.hw.HasID(m.ItemIDHash) {
+	// Skip duplicate or already-canceled entries deterministically before
+	// allocating or mutating pointerState.
+	if ps := st.ptrs[m.Pointer]; ps != nil && ps.hw.HasID(m.ItemIDHash) {
 		st.mu.Unlock()
 		if out != nil {
 			out.err = ErrDuplicateItem
@@ -2399,7 +2466,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 		}
 		return err
 	}
-	t.tracker.RegisterPointer(m.Pointer)
 	t.trackerMu.Unlock()
 
 	h, encLen, err := t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
@@ -2412,6 +2478,11 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			out.err = err
 		}
 		return err
+	}
+
+	ps := t.getOrCreatePointerLocked(st, m.Pointer)
+	if m.Sequential {
+		ps.sequential = true
 	}
 
 	entry := hotEntry{
@@ -2433,6 +2504,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 		added, _ := t.l0.Add(m.Pointer, entry, farFuture)
 		if !added {
 			_ = t.arena.Free(h)
+			t.maybePrunePointerLocked(st, ps)
 			st.mu.Unlock()
 			if out != nil {
 				out.err = ErrDuplicateItem
@@ -2443,6 +2515,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 		t.l0ItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
+		t.tracker.RegisterPointer(m.Pointer)
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
 			PointerHash: m.Pointer.PointerHash(),
@@ -2455,6 +2528,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 	} else {
 		if !ps.hw.Insert(entry) {
 			_ = t.arena.Free(h)
+			t.maybePrunePointerLocked(st, ps)
 			st.mu.Unlock()
 			if out != nil {
 				out.err = ErrDuplicateItem
@@ -2464,6 +2538,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
+		t.tracker.RegisterPointer(m.Pointer)
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
 			PointerHash: m.Pointer.PointerHash(),
@@ -2685,6 +2760,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		if ps.coldCount == 0 {
 			ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 			ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+			ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 		}
 		t.coldItemCount.Add(-1)
 	default:
@@ -2848,6 +2924,7 @@ func (t *Table) applyAckLeaseLocked(m *Mutation) bool {
 			unparkCold = true
 		}
 		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
 	}
 	st.mu.Unlock()
 
@@ -3036,6 +3113,7 @@ func (t *Table) reinsertFromInProgLocked(
 		_ = t.arena.Free(removed.ArenaHandle)
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 			t.updatePointerReadinessLocked(psOld, &events)
+			t.maybePrunePointerLocked(stOld, psOld)
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
@@ -3078,6 +3156,7 @@ func (t *Table) reinsertFromInProgLocked(
 	if movePtr {
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 			t.updatePointerReadinessLocked(psOld, &events)
+			t.maybePrunePointerLocked(stOld, psOld)
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
@@ -3193,13 +3272,16 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 		t.trackerMu.Unlock()
 		return err
 	}
-	refs := t.tracker.RemoveGroup(m.GroupID)
-	resolved := make([]resolvedRef, 0, len(refs))
-	for _, r := range refs {
+	// Resolve pointer mappings BEFORE RemoveGroup because RemoveGroup prunes
+	// zero-reference pointers from ptrByHash.
+	preRefs := t.tracker.GetGroup(m.GroupID)
+	resolved := make([]resolvedRef, 0, len(preRefs))
+	for _, r := range preRefs {
 		delete(t.inTransitCold, r.ItemIDHash)
 		ptr, ok := t.tracker.LookupPointer(r.PointerHash)
 		resolved = append(resolved, resolvedRef{ptr: ptr, has: ok, ref: r})
 	}
+	_ = t.tracker.RemoveGroup(m.GroupID)
 	t.trackerMu.Unlock()
 
 	// 2. Cancel each live item locking ONE QueueStripe at a time, collecting cold
@@ -3228,13 +3310,13 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 		return err
 	}
 	delete(t.inTransitCold, m.ItemIDHash)
-	ref, _, found := t.tracker.RemoveItem(m.ItemIDHash)
 	ptr := m.Pointer
-	if found {
-		if p, ok := t.tracker.LookupPointer(ref.PointerHash); ok {
+	if preRef, _, ok := t.tracker.GetByItem(m.ItemIDHash); ok {
+		if p, pok := t.tracker.LookupPointer(preRef.PointerHash); pok {
 			ptr = p
 		}
 	}
+	ref, _, found := t.tracker.RemoveItem(m.ItemIDHash)
 	t.trackerMu.Unlock()
 
 	if !found {
@@ -3291,6 +3373,7 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32,
 			if ps.coldCount == 0 {
 				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 			}
 		}
 		t.coldItemCount.Add(-1)
@@ -3305,6 +3388,7 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32,
 	if ps != nil {
 		newDepth = ps.backlog()
 		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
 	}
 	st.mu.Unlock()
 
@@ -3391,6 +3475,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 		if ps.coldCount == 0 {
 			ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 			ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+			ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 		}
 		if ps.parked {
 			ps.parked = false
@@ -3398,6 +3483,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			t.l0.ClearParked(m.Pointer)
 		}
 		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
 	}
 	st.mu.Unlock()
 
@@ -3480,9 +3566,9 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			}
 		}
 
-		// Atomically remove matching L0 entries for this pointer under a single QueueWheel lock.
-		l0Ents := t.l0.RemoveMatching(func(ent l0Entry) bool {
-			if ent.Pointer != ptr || ent.Entry.EnqueueLSN > lsn {
+		// Atomically remove matching L0 entries for this pointer in O(ptr's L0 items).
+		l0Ents := t.l0.RemoveMatchingForPointer(ptr, func(ent l0Entry) bool {
+			if ent.Entry.EnqueueLSN > lsn {
 				return false
 			}
 			ts := coldqueue.GroupTimestampMS(ent.Entry.GroupID)
@@ -3533,6 +3619,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			if ps.coldCount == 0 {
 				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 			}
 			t.coldItemCount.Add(-nCold)
 			t.backlogSize.Add(-nCold)
@@ -3540,6 +3627,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 
 		newDepth := ps.backlog()
 		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
 
 		t.sketches.UpdateBucketDepth(ptr.Scope.L4, oldDepth, newDepth)
@@ -3606,6 +3694,7 @@ func (t *Table) applyUnparkBucketLocked(m *Mutation) {
 			ps.lastUnparkedAtMS = m.NowMS
 			t.l0.ClearParked(ptr)
 			t.updatePointerReadinessLocked(ps, &events)
+			t.maybePrunePointerLocked(st, ps)
 			unparked = true
 		}
 		st.mu.Unlock()
@@ -3640,18 +3729,20 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 
 	if t.cold != nil {
 		var coldEvents []ReadyEvent
+		t.coldGateMu.Lock()
 		t.cmu.Lock()
 		tombCheck := t.makeColdTombstoneCheck()
 		_, _, err := t.cold.AdvanceWheel(ctx, t.vshard, nowMS, coldqueue.CascadeBudget{
 			MaxItems:          4096,
 			MaxBytes:          16 << 20,
 			PromoteDeadlineMS: horizonMS,
-		}, tombCheck, func(batch []coldqueue.ColdItem, _ bool) error {
-			n, bErr := t.insertPromotedColdBatchLocked(batch, &coldEvents)
+		}, tombCheck, func(batch []coldqueue.ColdItem, stormMode bool) error {
+			n, bErr := t.insertPromotedColdBatchLocked(batch, stormMode, &coldEvents)
 			promoted += n
 			return bErr
 		})
 		t.cmu.Unlock()
+		t.coldGateMu.Unlock()
 		t.emitEvents(coldEvents)
 		if err != nil {
 			return promoted, err
@@ -3716,6 +3807,7 @@ func (t *Table) insertPromotedL0Entry(ent l0Entry) bool {
 		_ = t.arena.Free(claimedEnt.Entry.ArenaHandle)
 		t.backlogSize.Add(-1)
 		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
 		t.cmu.Unlock()
 		t.emitEvents(events)
@@ -3726,6 +3818,7 @@ func (t *Table) insertPromotedL0Entry(ent l0Entry) bool {
 		t.trackerMu.Unlock()
 		_ = t.arena.Free(claimedEnt.Entry.ArenaHandle)
 		t.backlogSize.Add(-1)
+		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
 		t.cmu.Unlock()
 		return false
@@ -3747,12 +3840,15 @@ func (t *Table) insertPromotedL0Entry(ent l0Entry) bool {
 	return true
 }
 
-// insertPromotedColdBatchLocked atomically pre-allocates arena handles for all
-// live promoted cold items in batch before mutating HeadWindow, coldCount, or
-// GroupJobTracker. Returning ErrArenaFull before any mutation ensures
+// insertPromotedColdBatchLocked promotes due wheel items into hot HeadWindows
+// (and, when stormMode is true, caps per-pointer HeadWindow insertions at K_hot
+// while streaming excess due items directly into ColdFIFO via AppendFIFO with
+// zero hot Arena allocations).
+//
+// In non-storm mode, returning ErrArenaFull before any mutation ensures
 // ColdQueueStore.AdvanceWheel does NOT consume or retire the wheel segment.
-// Caller holds cmu (QueueCommit).
-func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, events *[]ReadyEvent) (int, error) {
+// Caller holds coldGateMu and cmu (QueueCommit).
+func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormMode bool, events *[]ReadyEvent) (int, error) {
 	type livePromo struct {
 		ptr    PointerKey
 		ci     *coldqueue.ColdItem
@@ -3781,6 +3877,245 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, events
 
 	if len(live) == 0 {
 		return 0, nil
+	}
+
+	if stormMode && t.cold != nil {
+		// Group by pointer and sort each pointer's due items ascending so the
+		// earliest items fill HeadWindow up to K_hot and excess items stream
+		// directly into ColdFIFO without allocating hot arena pages.
+		byPtr := make(map[PointerKey][]livePromo)
+		ptrOrder := make([]PointerKey, 0, 8)
+		for _, lp := range live {
+			if _, exists := byPtr[lp.ptr]; !exists {
+				ptrOrder = append(ptrOrder, lp.ptr)
+			}
+			byPtr[lp.ptr] = append(byPtr[lp.ptr], lp)
+		}
+
+		kHot := t.AdaptiveKHot()
+		if kHot < 1 {
+			kHot = 1
+		}
+		promoted := 0
+		for _, ptr := range ptrOrder {
+			items := byPtr[ptr]
+			sort.Slice(items, func(i, j int) bool {
+				if items[i].ci.AtMS != items[j].ci.AtMS {
+					return items[i].ci.AtMS < items[j].ci.AtMS
+				}
+				return items[i].ci.ItemIDHash < items[j].ci.ItemIDHash
+			})
+
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			ps := t.getOrCreatePointerLocked(st, ptr)
+			hwLen := ps.hw.Len()
+			parked := ps.parked
+			coldFloor := ps.hw.coldFloorMS
+			coldTailMax := ps.hw.coldTailMaxAtMS
+			normPoppedMax := ps.normPoppedMaxAtMS
+			st.mu.Unlock()
+
+			hotRoom := kHot - hwLen
+			if hotRoom < 0 {
+				hotRoom = 0
+			}
+			if hotRoom > len(items) {
+				hotRoom = len(items)
+			}
+
+			hotSlice := items[:hotRoom]
+			coldSlice := items[hotRoom:]
+
+			// Allocate hot arena handles up to hotRoom; if arena headroom runs
+			// out in storm mode, overflow the remainder directly to coldSlice.
+			hotAllocated := 0
+			for i := range hotSlice {
+				ci := hotSlice[i].ci
+				h, encLen, err := t.arena.AllocPackedItemRespectingReserved(ci.ItemID, ci.ConstraintKeys, ci.Payload)
+				if err != nil {
+					if errors.Is(err, errArenaOutOfMemory) {
+						rem := make([]livePromo, 0, len(hotSlice)-i+len(coldSlice))
+						rem = append(rem, hotSlice[i:]...)
+						rem = append(rem, coldSlice...)
+						hotSlice = hotSlice[:i]
+						coldSlice = rem
+						break
+					}
+					for j := 0; j < hotAllocated; j++ {
+						_ = t.arena.Free(hotSlice[j].handle)
+					}
+					return promoted, err
+				}
+				hotSlice[i].handle = h
+				hotSlice[i].encLen = encLen
+				hotAllocated++
+			}
+
+			// Route excess storm items straight into ColdFIFO OFF QueueStripe.
+			var prioItems, normItems []coldqueue.ColdItem
+			var prioHints, normHints []coldqueue.ColdLocHint
+			minColdAtMS := coldqueue.EmptyWatermarkMS
+			maxNormAtMS := emptyColdTailMaxMS
+			if len(coldSlice) > 0 {
+				for i := range coldSlice {
+					ci := *coldSlice[i].ci
+					routePriority := (coldFloor != coldqueue.EmptyWatermarkMS && ci.AtMS < coldFloor) ||
+						(coldTailMax != emptyColdTailMaxMS && ci.AtMS < coldTailMax) ||
+						(normPoppedMax != emptyColdTailMaxMS && ci.AtMS < normPoppedMax)
+					if routePriority {
+						prioItems = append(prioItems, ci)
+					} else {
+						normItems = append(normItems, ci)
+						if ci.AtMS > coldTailMax {
+							coldTailMax = ci.AtMS
+						}
+						if ci.AtMS > maxNormAtMS {
+							maxNormAtMS = ci.AtMS
+						}
+					}
+					if ci.AtMS < minColdAtMS {
+						minColdAtMS = ci.AtMS
+					}
+					if ci.AtMS < coldFloor {
+						coldFloor = ci.AtMS
+					}
+				}
+				ptrHash := ptr.PointerHash()
+				if len(prioItems) > 0 {
+					var err error
+					prioHints, err = t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LanePriority, parked, prioItems)
+					if err != nil {
+						for j := 0; j < hotAllocated; j++ {
+							_ = t.arena.Free(hotSlice[j].handle)
+						}
+						return promoted, err
+					}
+				}
+				if len(normItems) > 0 {
+					var err error
+					normHints, err = t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LaneNormal, parked, normItems)
+					if err != nil {
+						for j := 0; j < hotAllocated; j++ {
+							_ = t.arena.Free(hotSlice[j].handle)
+						}
+						return promoted, err
+					}
+				}
+			}
+
+			st.mu.Lock()
+			ps = t.getOrCreatePointerLocked(st, ptr)
+
+			// Commit hotSlice items into HeadWindow.
+			for i := range hotSlice {
+				p := &hotSlice[i]
+				ci := p.ci
+				t.trackerMu.Lock()
+				ref, _, stillTracked := t.tracker.GetByItem(ci.ItemIDHash)
+				stillLiveCold := stillTracked && ref.StateFlags&jobFlagInCold != 0 &&
+					ref.EnqueueLSN == ci.EnqueueLSN && coldItemMutLSN(ci) >= ref.mutLSN()
+				if stillLiveCold {
+					mutLSN := coldItemMutLSN(ci)
+					t.tracker.UpdateItem(ci.ItemIDHash, func(r *JobRef) {
+						r.StateFlags = jobFlagInHot
+						if mutLSN > r.LastMutLSN {
+							r.LastMutLSN = mutLSN
+						}
+						r.ColdBlockID = 0
+						r.ColdBlockEpoch = 0
+						r.ColdSlot = 0
+						r.ColdBlkType = 0
+					})
+				}
+				t.trackerMu.Unlock()
+				if !stillLiveCold {
+					_ = t.arena.Free(p.handle)
+					continue
+				}
+				if ps.coldCount > 0 {
+					ps.coldCount--
+					if ps.coldCount == 0 {
+						ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+						ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+						ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+					}
+				}
+				t.coldItemCount.Add(-1)
+				if !ps.hw.Insert(hotEntry{
+					AtMS:                ci.AtMS,
+					ItemIDHash:          ci.ItemIDHash,
+					GroupID:             ci.GroupID,
+					EnqueueLSN:          ci.EnqueueLSN,
+					LastMutLSN:          coldItemMutLSN(ci),
+					Flags:               ci.Flags,
+					Attempt:             ci.Attempt,
+					ScavengeCount:       ci.ScavengeCount,
+					ProvisionalExpiries: ci.ProvisionalExpiries,
+					ArenaHandle:         p.handle,
+					EncodedLen:          p.encLen,
+				}) {
+					_ = t.arena.Free(p.handle)
+					t.backlogSize.Add(-1)
+					continue
+				}
+				t.hotItemCount.Add(1)
+				promoted++
+			}
+
+			// Update ColdLocHint and pointer watermarks for coldSlice items
+			// streamed directly into ColdFIFO (coldCount & backlogSize stay
+			// unchanged because they remain cold items).
+			if len(coldSlice) > 0 {
+				updateColdHints := func(cis []coldqueue.ColdItem, hints []coldqueue.ColdLocHint) {
+					for i := range cis {
+						ci := &cis[i]
+						var hint coldqueue.ColdLocHint
+						if i < len(hints) {
+							hint = hints[i]
+						}
+						mutLSN := coldItemMutLSN(ci)
+						t.tracker.UpdateItem(ci.ItemIDHash, func(r *JobRef) {
+							if r.StateFlags&jobFlagInCold == 0 {
+								return
+							}
+							if mutLSN > r.LastMutLSN {
+								r.LastMutLSN = mutLSN
+							}
+							if hint.Valid {
+								r.StateFlags = jobFlagInCold | jobFlagHasColdLoc
+								r.ColdBlockID = hint.BlockID
+								r.ColdBlockEpoch = hint.BlockEpoch
+								r.ColdSlot = hint.SlotOrPage
+								r.ColdBlkType = hint.BlockType
+							} else {
+								r.StateFlags = jobFlagInCold
+								r.ColdBlockID = 0
+								r.ColdBlockEpoch = 0
+								r.ColdSlot = 0
+								r.ColdBlkType = 0
+							}
+						})
+					}
+				}
+				t.trackerMu.Lock()
+				updateColdHints(prioItems, prioHints)
+				updateColdHints(normItems, normHints)
+				t.trackerMu.Unlock()
+
+				if minColdAtMS < ps.hw.coldFloorMS {
+					ps.hw.coldFloorMS = minColdAtMS
+				}
+				if maxNormAtMS > ps.hw.coldTailMaxAtMS {
+					ps.hw.coldTailMaxAtMS = maxNormAtMS
+				}
+				promoted += len(coldSlice)
+			}
+
+			t.updatePointerReadinessLocked(ps, events)
+			st.mu.Unlock()
+		}
+		return promoted, nil
 	}
 
 	// Pre-allocate ALL arena handles before mutating ANY item, honoring bytes
@@ -3838,6 +4173,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, events
 			if ps.coldCount == 0 {
 				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 			}
 		}
 		t.coldItemCount.Add(-1)
@@ -3858,6 +4194,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, events
 		if !inserted {
 			_ = t.arena.Free(p.handle)
 			t.backlogSize.Add(-1)
+			t.maybePrunePointerLocked(st, ps)
 			st.mu.Unlock()
 			continue
 		}
@@ -3869,27 +4206,19 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, events
 	return promoted, nil
 }
 
-// makeColdTombstoneCheck snapshots live cold items under QueueTracker (rank 20)
-// BEFORE calling into ColdQueueStore (rank 24), returning a 100% lock-free
-// TombstoneCheck so ColdQueueStore callbacks never invert QueueCold -> QueueTracker.
+// makeColdTombstoneCheck returns an O(1), zero-allocation TombstoneCheck backed
+// by GroupJobTracker's leaf-locked coldLive index (zero full-shard scan and
+// zero QueueCold -> QueueTracker lockrank inversions).
 func (t *Table) makeColdTombstoneCheck() coldqueue.TombstoneCheck {
-	t.trackerMu.Lock()
-	liveCold := t.tracker.SnapshotLiveColdItems(false, 0)
-	t.trackerMu.Unlock()
 	return func(_ [16]byte, itemIDHash uint64, enqueueLSN uint64) bool {
-		lsn, live := liveCold[itemIDHash]
-		return !live || lsn != enqueueLSN
+		return !t.tracker.IsLiveColdItem(false, 0, itemIDHash, enqueueLSN)
 	}
 }
 
 func (t *Table) makePointerTombstoneCheck(ptr PointerKey) coldqueue.TombstoneCheck {
 	ptrHash := ptr.PointerHash()
-	t.trackerMu.Lock()
-	liveCold := t.tracker.SnapshotLiveColdItems(true, ptrHash)
-	t.trackerMu.Unlock()
 	return func(_ [16]byte, itemIDHash uint64, enqueueLSN uint64) bool {
-		lsn, live := liveCold[itemIDHash]
-		return !live || lsn != enqueueLSN
+		return !t.tracker.IsLiveColdItem(true, ptrHash, itemIDHash, enqueueLSN)
 	}
 }
 
@@ -3906,10 +4235,34 @@ func (t *Table) maybeSpillPointer(ptr PointerKey) {
 		return
 	}
 	kHot := t.AdaptiveKHot()
-	t.spillPointerUpTo(ptr, kHot, persistedLSN)
+	// Fast path: skip coldGateMu/cmu entirely when HeadWindow is within K_hot.
+	st := t.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	needSpill := ps != nil && ps.hw.Len() > kHot
+	st.mu.Unlock()
+	if !needSpill {
+		return
+	}
+	// Opportunistic spill must never block foreground Enqueue/CommitLease on a
+	// background checkpoint WriteCheckpoint fsync.
+	if !t.coldGateMu.TryLock() {
+		return
+	}
+	defer t.coldGateMu.Unlock()
+	t.spillPointerUpToLocked(ptr, kHot, persistedLSN)
 }
 
 func (t *Table) spillPointerUpTo(ptr PointerKey, kHot int, persistedLSN uint64) {
+	if t.cold == nil || persistedLSN == 0 {
+		return
+	}
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	t.spillPointerUpToLocked(ptr, kHot, persistedLSN)
+}
+
+func (t *Table) spillPointerUpToLocked(ptr PointerKey, kHot int, persistedLSN uint64) {
 	if t.cold == nil || persistedLSN == 0 {
 		return
 	}
@@ -3951,8 +4304,12 @@ func (t *Table) spillPointerUpTo(ptr PointerKey, kHot int, persistedLSN uint64) 
 	hadCold := ps.coldCount > 0
 	parked := ps.parked
 
-	// Build ColdItems in ascending AtMS order before releasing QueueStripe.
-	sort.Slice(evicted, func(i, j int) bool { return hotEntryLess(evicted[i], evicted[j]) })
+	// PopEvictableTail returns entries in descending (AtMS, ItemIDHash) order;
+	// reverse in place into ascending order so NormalColdFIFO receives strictly
+	// non-decreasing AtMS without falsely routing monotonic batches to LanePriority.
+	for i, j := 0, len(evicted)-1; i < j; i, j = i+1, j-1 {
+		evicted[i], evicted[j] = evicted[j], evicted[i]
+	}
 
 	var prioItems, normItems []coldqueue.ColdItem
 	var prioHandles, normHandles []ArenaHandle
@@ -3979,9 +4336,11 @@ func (t *Table) spillPointerUpTo(ptr PointerKey, kHot int, persistedLSN uint64) 
 			Payload:             plB,
 		}
 		// Route to LanePriority whenever appending to NormalColdFIFO would
-		// violate non-decreasing AtMS order (e.AtMS < coldFloor or e.AtMS < coldTailMaxAtMS).
+		// violate non-decreasing AtMS order (e.AtMS < coldFloor, < coldTailMaxAtMS,
+		// or < normPoppedMaxAtMS).
 		routePriority := (coldFloor != coldqueue.EmptyWatermarkMS && e.AtMS < coldFloor) ||
-			(hadCold && ps.hw.coldTailMaxAtMS != emptyColdTailMaxMS && e.AtMS < ps.hw.coldTailMaxAtMS)
+			(hadCold && ps.hw.coldTailMaxAtMS != emptyColdTailMaxMS && e.AtMS < ps.hw.coldTailMaxAtMS) ||
+			(hadCold && ps.normPoppedMaxAtMS != emptyColdTailMaxMS && e.AtMS < ps.normPoppedMaxAtMS)
 		if routePriority {
 			prioItems = append(prioItems, ci)
 			prioHandles = append(prioHandles, e.ArenaHandle)
@@ -4065,6 +4424,7 @@ func (t *Table) spillPointerUpTo(ptr PointerKey, kHot int, persistedLSN uint64) 
 					if ps2.coldCount == 0 {
 						ps2.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 						ps2.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+						ps2.normPoppedMaxAtMS = emptyColdTailMaxMS
 					}
 				}
 				t.coldItemCount.Add(-1)
@@ -4143,13 +4503,14 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 		need = 1
 	}
 	parked := ps.parked
+	normPoppedMax := ps.normPoppedMaxAtMS
 	st.mu.Unlock()
 
 	insertedTotal := 0
 
 	// Helper that inserts items registered in inTransitCold into HeadWindow.
 	// Returns (insertedCount, arenaFull, coldEarlierThanTarget, uninserted).
-	insertBatch := func(batch []coldqueue.ColdItem, updateWatermarks bool, newFloor int64, normEmpty bool) (int, bool, bool, []coldqueue.ColdItem) {
+	insertBatch := func(batch []coldqueue.ColdItem, updateWatermarks bool, newFloor int64, normEmpty bool, newNormPoppedMax int64) (int, bool, bool, []coldqueue.ColdItem) {
 		var events []ReadyEvent
 		inserted := 0
 		var uninserted []coldqueue.ColdItem
@@ -4166,6 +4527,9 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 			ps.hw.coldFloorMS = newFloor
 			if normEmpty {
 				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+			} else if newNormPoppedMax > ps.normPoppedMaxAtMS {
+				ps.normPoppedMaxAtMS = newNormPoppedMax
 			}
 		}
 		for i := range batch {
@@ -4211,6 +4575,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 					if ps.coldCount == 0 {
 						ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 						ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+						ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 					}
 				}
 				t.coldItemCount.Add(-1)
@@ -4274,7 +4639,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 			}
 			return pendingInTransit[i].ItemIDHash < pendingInTransit[j].ItemIDHash
 		})
-		n, full, _, _ := insertBatch(pendingInTransit, false, 0, false)
+		n, full, _, _ := insertBatch(pendingInTransit, false, 0, false, emptyColdTailMaxMS)
 		insertedTotal += n
 		if full || insertedTotal >= need {
 			return nil
@@ -4303,32 +4668,40 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 		var newWM0, newWM1 int64
 
 		// Serialize (single-lane PopFIFO + inTransitCold registration) with
-		// SpillAndCheckpoint via QueueCommit (rank 17), then release BEFORE
-		// buggify yield and HeadWindow insertion.
+		// SpillAndCheckpoint via coldGateMu + QueueCommit (rank 17), then
+		// release BOTH before buggify yield and HeadWindow insertion.
+		t.coldGateMu.Lock()
 		t.cmu.Lock()
 		wm0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
 		wm1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
 		if wm0 == coldqueue.EmptyWatermarkMS && wm1 == coldqueue.EmptyWatermarkMS {
 			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
 			st.mu.Lock()
 			if ps := st.ptrs[ptr]; ps != nil {
 				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
 			}
 			st.mu.Unlock()
 			return nil
 		}
 
+		effWM1 := wm1
+		if effWM1 != coldqueue.EmptyWatermarkMS && normPoppedMax != emptyColdTailMaxMS && normPoppedMax > effWM1 {
+			effWM1 = normPoppedMax
+		}
+
 		// Pick strictly ONE lane per iteration so already-popped items from
 		// Lane 0 are always registered and inserted before attempting Lane 1.
 		// When BOTH lanes are non-empty, pop 1 item per iteration and re-check
-		// wm0 vs wm1 after each pop so skipping a canceled head item in
+		// wm0 vs effWM1 after each pop so skipping a canceled head item in
 		// LaneNormal never jumps past an earlier item in LanePriority.
 		var lane coldqueue.LaneID
 		batchSize := rem
 		if wm0 != coldqueue.EmptyWatermarkMS && wm1 != coldqueue.EmptyWatermarkMS {
 			batchSize = 1
-			if wm0 <= wm1 {
+			if wm0 <= effWM1 {
 				lane = coldqueue.LanePriority
 			} else {
 				lane = coldqueue.LaneNormal
@@ -4347,11 +4720,21 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 		stats, popErr := t.cold.PopFIFO(ctx, t.vshard, ptrHash, lane, batchSize, remBytes, tombCheck, &roundPopped)
 		if popErr != nil && len(roundPopped) == 0 {
 			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
 			return popErr
 		}
 
 		newWM0 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
 		newWM1 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+		if newWM1 == coldqueue.EmptyWatermarkMS {
+			normPoppedMax = emptyColdTailMaxMS
+		} else if lane == coldqueue.LaneNormal && len(roundPopped) > 0 {
+			for i := range roundPopped {
+				if roundPopped[i].AtMS > normPoppedMax {
+					normPoppedMax = roundPopped[i].AtMS
+				}
+			}
+		}
 		var validPopped []coldqueue.ColdItem
 		staleSkipped := 0
 		if len(roundPopped) > 0 {
@@ -4386,6 +4769,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 			t.trackerMu.Unlock()
 		}
 		t.cmu.Unlock()
+		t.coldGateMu.Unlock()
 
 		// Yield OFF all locks so concurrent Cancel or SpillAndCheckpoint can
 		// interleave cleanly across the in-transit window.
@@ -4393,8 +4777,12 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 			sim.BuggifyYield("queue.pop.after_detach")
 		}
 
-		newFloor := min(newWM0, newWM1)
-		n, full, earlier, uninserted := insertBatch(validPopped, true, newFloor, newWM1 == coldqueue.EmptyWatermarkMS)
+		effNewWM1 := newWM1
+		if effNewWM1 != coldqueue.EmptyWatermarkMS && normPoppedMax != emptyColdTailMaxMS && normPoppedMax > effNewWM1 {
+			effNewWM1 = normPoppedMax
+		}
+		newFloor := min(newWM0, effNewWM1)
+		n, full, earlier, uninserted := insertBatch(validPopped, true, newFloor, newWM1 == coldqueue.EmptyWatermarkMS, normPoppedMax)
 		insertedTotal += n
 		coldEarlierThanTarget = earlier
 
@@ -4418,6 +4806,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 				}
 				t.trackerMu.Unlock()
 				if len(stillLive) > 0 {
+					t.coldGateMu.Lock()
 					if hints, err := t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LanePriority, parked, stillLive); err == nil {
 						minAt := stillLive[0].AtMS
 						for _, ci := range stillLive[1:] {
@@ -4461,6 +4850,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 							t.cold.DecrementBlockLiveItems(dec.id, dec.epoch, 1)
 						}
 					}
+					t.coldGateMu.Unlock()
 				}
 			}
 			return nil
@@ -4495,10 +4885,12 @@ func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 		return nil
 	}
 	for {
+		t.coldGateMu.Lock()
 		t.cmu.Lock()
 		batch := t.l0.CollectSpillableFuture(256, persistedLSN)
 		if len(batch) == 0 {
 			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
 			return nil
 		}
 		coldItems := make([]coldqueue.ColdItem, 0, len(batch))
@@ -4528,6 +4920,7 @@ func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 		}
 		if len(coldItems) == 0 {
 			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
 			return nil
 		}
 		hints, err := t.cold.PutFuture(t.vshard, coldItems)
@@ -4536,6 +4929,7 @@ func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 				t.l0.PutBackInTransit(ent)
 			}
 			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
 			return err
 		}
 		var canceledDecs []coldBlockDec
@@ -4606,6 +5000,7 @@ func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 			t.cold.DecrementBlockLiveItems(dec.id, dec.epoch, 1)
 		}
 		t.cmu.Unlock()
+		t.coldGateMu.Unlock()
 	}
 }
 
@@ -4619,25 +5014,29 @@ func (t *Table) SpillAndCheckpoint(ctx context.Context, persistedCommitLSN uint6
 	t.reclaimMu.Lock()
 	defer t.reclaimMu.Unlock()
 
-	t.SetPersistedCommitLSN(persistedCommitLSN)
-	pLSN := t.persistedCommitLSN.Load()
-	return t.spillAndCheckpointUnlocked(ctx, pLSN, pLSN)
+	if persistedCommitLSN > 0 {
+		t.SetPersistedCommitLSN(persistedCommitLSN)
+	}
+	return t.spillAndCheckpointUnlocked(ctx, t.persistedCommitLSN.Load())
 }
 
-// spillAndCheckpointUnlocked performs cold spilling, FlushUpTo(cutLSN), and
-// 0x13 checkpoint serialization. Caller must already hold QueueReclaim
+// spillAndCheckpointUnlocked performs cold spilling, captures a consistent
+// in-memory checkpoint cut at applied <= current persistedCommitLSN, flushes
+// ColdQueueStore up to applied under coldGateMu (off QueueCommit), and writes
+// the durable 0x13 checkpoint. Caller must already hold QueueReclaim
 // (Table.reclaimMu for standalone Tables or Shard.reclaimMu for Shards).
-func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, cutLSN, persistedCommitLSN uint64) (coldqueue.CheckpointData, bool, error) {
+func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitLSN uint64) (coldqueue.CheckpointData, bool, error) {
 	if t.closed.Load() {
 		return coldqueue.CheckpointData{}, false, ErrClosed
 	}
 	if persistedCommitLSN > 0 {
 		t.SetPersistedCommitLSN(persistedCommitLSN)
 	}
-	pLSN := min(cutLSN, t.persistedCommitLSN.Load())
 
-	// 1. Spill eligible hot tail and far-future L0 items strictly <= pLSN.
-	if t.cold != nil && pLSN > 0 {
+	// 1. Spill eligible hot tail and far-future L0 items strictly <= current
+	//    persistedCommitLSN. Re-read persistedCommitLSN per pointer so spills
+	//    never exceed persistedCommitLSN while remaining fresh under load.
+	if t.cold != nil && t.persistedCommitLSN.Load() > 0 {
 		kHot := t.AdaptiveKHot()
 		var activePtrs []PointerKey
 		for i := range t.stripes {
@@ -4651,25 +5050,41 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, cutLSN, persiste
 			st.mu.Unlock()
 		}
 		for _, ptr := range activePtrs {
-			t.spillPointerUpTo(ptr, kHot, pLSN)
+			t.spillPointerUpTo(ptr, kHot, t.persistedCommitLSN.Load())
 		}
-		if err := t.spillFutureUpTo(pLSN); err != nil {
-			return coldqueue.CheckpointData{}, false, err
-		}
-		if err := t.cold.FlushUpTo(ctx, t.vshard, pLSN); err != nil {
+		if err := t.spillFutureUpTo(t.persistedCommitLSN.Load()); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
 
-	// 2. Serialize a consistent checkpoint cut only when appliedLSN <= pLSN
-	//    (guaranteeing zero unpersisted-commit mutations enter the 0x13 block).
-	t.cmu.Lock()
-	defer t.cmu.Unlock()
+	sim.BuggifyYield("queue.checkpoint.before_capture")
 
+	// 2. Capture a consistent in-memory checkpoint cut under coldGateMu + cmu,
+	//    re-reading persistedCommitLSN atomically inside cmu (preserving
+	//    NothingOutsideWALAbovePersistedCommit without starving on a stale
+	//    pre-scan pLSN snapshot), then RELEASE cmu BEFORE FlushUpTo, payload
+	//    encoding, and WriteCheckpoint so foreground commits never stall on
+	//    cold disk I/O.
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+
+	t.cmu.Lock()
 	applied := t.appliedLSN.Load()
-	if applied > pLSN {
+	curPersisted := t.persistedCommitLSN.Load()
+	// Close the sub-microsecond handoff window when a concurrent Log.Finish
+	// (e.g. LocalLog / BenchLog) just released cmu in AdvanceCommit(lsn) and
+	// is about to execute lock-free SetPersistedCommitLSN(lsn). While we hold
+	// cmu, applied cannot advance further; if persistedCommit genuinely lags
+	// (unpersisted commit), curPersisted stays < applied and we refuse.
+	for retries := 0; applied > curPersisted && retries < 512; retries++ {
+		runtime.Gosched()
+		curPersisted = t.persistedCommitLSN.Load()
+	}
+	if applied > curPersisted {
+		t.cmu.Unlock()
 		return coldqueue.CheckpointData{}, false, nil
 	}
+	restoreGen := t.restoreGen.Load()
 
 	snap := ckptSnapshot{
 		NextLeaseToken: t.nextLeaseToken.Load(),
@@ -4850,10 +5265,25 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, cutLSN, persiste
 		})
 	}
 
+	// All mutable DRAM state has been deep-copied into snap: release QueueCommit
+	// now so foreground commits proceed immediately during cold flush, encoding,
+	// and checkpoint disk sync.
+	t.cmu.Unlock()
+
+	// 3. While still holding coldGateMu (preventing any concurrent spill,
+	//    refill, or promotion from mutating ColdQueueStore between snapshot
+	//    capture and WriteCheckpoint) and OFF cmu, durably flush all cold
+	//    blocks up to applied (<= curPersisted) BEFORE committing 0x13.
+	if t.cold != nil && applied > 0 {
+		if err := t.cold.FlushUpTo(ctx, t.vshard, applied); err != nil {
+			return coldqueue.CheckpointData{}, false, err
+		}
+	}
+
 	payload := encodeCheckpointPayload(&snap)
 	ckpt := coldqueue.CheckpointData{
 		CheckpointLSN:      applied,
-		PersistedCommitLSN: pLSN,
+		PersistedCommitLSN: curPersisted,
 		Payload:            payload,
 	}
 	if t.cold != nil {
@@ -4861,7 +5291,12 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, cutLSN, persiste
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
-	t.checkpointLSN.Store(applied)
+
+	t.cmu.Lock()
+	if !t.closed.Load() && t.restoreGen.Load() == restoreGen && applied > t.checkpointLSN.Load() {
+		t.checkpointLSN.Store(applied)
+	}
+	t.cmu.Unlock()
 	return ckpt, true, nil
 }
 
@@ -4876,6 +5311,7 @@ func (t *Table) RestoreFromCheckpoint(ckpt coldqueue.CheckpointData) error {
 func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) error {
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
+	t.restoreGen.Add(1)
 
 	var snap *ckptSnapshot
 	if len(ckpt.Payload) > 0 {

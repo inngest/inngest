@@ -222,7 +222,8 @@ func (s *SpaceSavingTopK) Merge(other []TopKeyEntry) {
 }
 
 // DepthHistogram is a 16-bin log-scale histogram of per-bucket BacklogSize:
-//   bin 0: 0, bin 1: 1, bin 2: 2..3, bin 3: 4..7, ..., bin 15: >= 16384.
+//
+//	bin 0: 0, bin 1: 1, bin 2: 2..3, bin 3: 4..7, ..., bin 15: >= 16384.
 type DepthHistogram struct {
 	Bins [DepthHistBins]uint64
 }
@@ -262,17 +263,27 @@ func (d *DepthHistogram) Merge(other [DepthHistBins]uint64) {
 	}
 }
 
+const maxSketchGroups = 1024
+
 type groupSketch struct {
+	scope   [16]byte
 	hll     RotatingHLL
 	topK    SpaceSavingTopK
 	hist    DepthHistogram
 	backlog int64
+
+	// Intrusive LRU pointers (lruHead = MRU, lruTail = LRU).
+	prev *groupSketch
+	next *groupSketch
 }
 
 // sketchRegistry manages per-GroupScope observability sketches in DRAM (0 WAL/NVMe).
+// Bounded to maxSketchGroups entries via LRU eviction of idle (backlog == 0) groups.
 type sketchRegistry struct {
-	mu     sync.Mutex
-	groups map[[16]byte]*groupSketch
+	mu      sync.Mutex
+	groups  map[[16]byte]*groupSketch
+	lruHead *groupSketch
+	lruTail *groupSketch
 }
 
 func newSketchRegistry() *sketchRegistry {
@@ -281,21 +292,73 @@ func newSketchRegistry() *sketchRegistry {
 	}
 }
 
-func (r *sketchRegistry) getOrCreateLocked(scope [16]byte) *groupSketch {
-	gs, ok := r.groups[scope]
-	if !ok {
-		gs = &groupSketch{}
-		r.groups[scope] = gs
+func (r *sketchRegistry) unlinkLocked(gs *groupSketch) {
+	if gs.prev != nil {
+		gs.prev.next = gs.next
+	} else if r.lruHead == gs {
+		r.lruHead = gs.next
 	}
+	if gs.next != nil {
+		gs.next.prev = gs.prev
+	} else if r.lruTail == gs {
+		r.lruTail = gs.prev
+	}
+	gs.prev = nil
+	gs.next = nil
+}
+
+func (r *sketchRegistry) pushFrontLocked(gs *groupSketch) {
+	gs.prev = nil
+	gs.next = r.lruHead
+	if r.lruHead != nil {
+		r.lruHead.prev = gs
+	} else {
+		r.lruTail = gs
+	}
+	r.lruHead = gs
+}
+
+func (r *sketchRegistry) moveToFrontLocked(gs *groupSketch) {
+	if r.lruHead == gs {
+		return
+	}
+	r.unlinkLocked(gs)
+	r.pushFrontLocked(gs)
+}
+
+func (r *sketchRegistry) getOrCreateLocked(scope [16]byte) *groupSketch {
+	if gs, ok := r.groups[scope]; ok {
+		r.moveToFrontLocked(gs)
+		return gs
+	}
+	if len(r.groups) >= maxSketchGroups {
+		// Evict least-recently-used idle (backlog == 0) group sketch.
+		var victim *groupSketch
+		for cur := r.lruTail; cur != nil; cur = cur.prev {
+			if cur.backlog <= 0 {
+				victim = cur
+				break
+			}
+		}
+		if victim == nil {
+			return nil
+		}
+		r.unlinkLocked(victim)
+		delete(r.groups, victim.scope)
+	}
+	gs := &groupSketch{scope: scope}
+	r.groups[scope] = gs
+	r.pushFrontLocked(gs)
 	return gs
 }
 
 // ObserveEnqueue records a key hash and sample into the group's HLL and Top-K sketches.
 func (r *sketchRegistry) ObserveEnqueue(scope [16]byte, keyHash uint64, keySample []byte) {
 	r.mu.Lock()
-	gs := r.getOrCreateLocked(scope)
-	gs.hll.AddHash(keyHash)
-	gs.topK.Observe(keyHash, keySample, 1)
+	if gs := r.getOrCreateLocked(scope); gs != nil {
+		gs.hll.AddHash(keyHash)
+		gs.topK.Observe(keyHash, keySample, 1)
+	}
 	r.mu.Unlock()
 }
 
@@ -305,7 +368,20 @@ func (r *sketchRegistry) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth in
 		return
 	}
 	r.mu.Lock()
-	gs := r.getOrCreateLocked(scope)
+	gs, ok := r.groups[scope]
+	if !ok {
+		if newDepth <= 0 {
+			r.mu.Unlock()
+			return
+		}
+		gs = r.getOrCreateLocked(scope)
+		if gs == nil {
+			r.mu.Unlock()
+			return
+		}
+	} else {
+		r.moveToFrontLocked(gs)
+	}
 	gs.hist.UpdateDepth(oldDepth, newDepth)
 	gs.backlog += newDepth - oldDepth
 	if gs.backlog < 0 {
@@ -346,6 +422,8 @@ func (r *sketchRegistry) Snapshot(groupScope [16]byte) (GroupSketchesSnapshot, b
 func (r *sketchRegistry) Clear() {
 	r.mu.Lock()
 	clear(r.groups)
+	r.lruHead = nil
+	r.lruTail = nil
 	r.mu.Unlock()
 }
 

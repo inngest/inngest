@@ -10,12 +10,6 @@ const (
 
 	// DefaultLeaseTTLMS is the default 20-second TTL for confirmed leases.
 	DefaultLeaseTTLMS int64 = 20_000
-
-	// inProgTickMS is the 100ms granularity of the InProgWheel.
-	inProgTickMS int64 = 100
-
-	// inProgWheelSlots is 600 × 100ms = 60 seconds of ring buckets.
-	inProgWheelSlots = 600
 )
 
 // InProgEntry tracks one actively leased queue item in DRAM.
@@ -41,8 +35,7 @@ type InProgEntry struct {
 	ClientID            [MaxClientIDBytes]byte
 	Provisional         bool
 
-	wheelSlot int // [0..inProgWheelSlots-1] or -1 for overflow
-	wheelPos  int // index within its bucket slice for O(1) swap-remove
+	heapIdx int // 0-based index in inProgStore.expHeap, or -1 if not present
 }
 
 func (e *InProgEntry) clientIDString() string {
@@ -73,13 +66,15 @@ type ExpiredLease struct {
 	ClientID         string
 }
 
-// inProgStore manages InProgMap + the 100ms DRAM InProgWheel under QueueInProg.
+// inProgStore manages InProgMap + an intrusive expiry min-heap under QueueInProg.
+// Maintaining an exact min-heap ordered by (LeaseExpiresAtMS, ItemIDHash) lets
+// DetectExpiredLeases return nil in O(1) whenever no lease is due and visit
+// only expired leases in O(k) when leases are due.
 type inProgStore struct {
 	mu lockrank.Mutex[lockrank.QueueInProg]
 
-	byID     map[uint64]*InProgEntry
-	slots    [inProgWheelSlots][]*InProgEntry
-	overflow []*InProgEntry
+	byID    map[uint64]*InProgEntry
+	expHeap []*InProgEntry
 }
 
 func newInProgStore() *inProgStore {
@@ -88,63 +83,99 @@ func newInProgStore() *inProgStore {
 	}
 }
 
-func inProgSlotFor(expiresAtMS int64) int {
-	tick := expiresAtMS / inProgTickMS
-	s := int(tick % inProgWheelSlots)
-	if s < 0 {
-		s += inProgWheelSlots
+func inProgHeapLess(a, b *InProgEntry) bool {
+	if a.LeaseExpiresAtMS != b.LeaseExpiresAtMS {
+		return a.LeaseExpiresAtMS < b.LeaseExpiresAtMS
 	}
-	return s
+	return a.ItemIDHash < b.ItemIDHash
 }
 
-func (s *inProgStore) addToWheelLocked(e *InProgEntry) {
-	slot := inProgSlotFor(e.LeaseExpiresAtMS)
-	e.wheelSlot = slot
-	e.wheelPos = len(s.slots[slot])
-	s.slots[slot] = append(s.slots[slot], e)
+func (s *inProgStore) heapSwapLocked(i, j int) {
+	s.expHeap[i], s.expHeap[j] = s.expHeap[j], s.expHeap[i]
+	s.expHeap[i].heapIdx = i
+	s.expHeap[j].heapIdx = j
 }
 
-func (s *inProgStore) removeFromWheelLocked(e *InProgEntry) {
-	slot := e.wheelSlot
-	pos := e.wheelPos
-	if slot < 0 {
-		if pos >= 0 && pos < len(s.overflow) && s.overflow[pos] == e {
-			last := len(s.overflow) - 1
-			if pos != last {
-				moved := s.overflow[last]
-				s.overflow[pos] = moved
-				moved.wheelPos = pos
-			}
-			s.overflow[last] = nil
-			s.overflow = s.overflow[:last]
+func (s *inProgStore) heapUpLocked(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if !inProgHeapLess(s.expHeap[i], s.expHeap[p]) {
+			break
 		}
-		e.wheelPos = -1
+		s.heapSwapLocked(i, p)
+		i = p
+	}
+}
+
+func (s *inProgStore) heapDownLocked(i int) bool {
+	i0 := i
+	n := len(s.expHeap)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && inProgHeapLess(s.expHeap[right], s.expHeap[left]) {
+			smallest = right
+		}
+		if !inProgHeapLess(s.expHeap[smallest], s.expHeap[i]) {
+			break
+		}
+		s.heapSwapLocked(i, smallest)
+		i = smallest
+	}
+	return i > i0
+}
+
+func (s *inProgStore) heapPushLocked(e *InProgEntry) {
+	idx := len(s.expHeap)
+	e.heapIdx = idx
+	s.expHeap = append(s.expHeap, e)
+	s.heapUpLocked(idx)
+}
+
+func (s *inProgStore) heapRemoveLocked(e *InProgEntry) {
+	idx := e.heapIdx
+	n := len(s.expHeap)
+	if idx < 0 || idx >= n || s.expHeap[idx] != e {
+		e.heapIdx = -1
 		return
 	}
-	b := s.slots[slot]
-	if pos >= 0 && pos < len(b) && b[pos] == e {
-		last := len(b) - 1
-		if pos != last {
-			moved := b[last]
-			b[pos] = moved
-			moved.wheelPos = pos
-		}
-		b[last] = nil
-		s.slots[slot] = b[:last]
+	last := n - 1
+	if idx != last {
+		s.heapSwapLocked(idx, last)
 	}
-	e.wheelPos = -1
+	s.expHeap[last] = nil
+	s.expHeap = s.expHeap[:last]
+	e.heapIdx = -1
+	if idx < len(s.expHeap) {
+		if !s.heapDownLocked(idx) {
+			s.heapUpLocked(idx)
+		}
+	}
 }
 
-// Put inserts or replaces an active lease in InProgMap and InProgWheel.
+func (s *inProgStore) heapFixLocked(e *InProgEntry) {
+	idx := e.heapIdx
+	if idx < 0 || idx >= len(s.expHeap) || s.expHeap[idx] != e {
+		return
+	}
+	if !s.heapDownLocked(idx) {
+		s.heapUpLocked(idx)
+	}
+}
+
+// Put inserts or replaces an active lease in InProgMap and the expiry min-heap.
 func (s *inProgStore) Put(e *InProgEntry) (prev *InProgEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, exists := s.byID[e.ItemIDHash]; exists {
-		s.removeFromWheelLocked(old)
+		s.heapRemoveLocked(old)
 		prev = old
 	}
 	s.byID[e.ItemIDHash] = e
-	s.addToWheelLocked(e)
+	s.heapPushLocked(e)
 	return prev
 }
 
@@ -182,7 +213,6 @@ func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64
 	if e.LeaseToken != leaseToken {
 		return true, false
 	}
-	s.removeFromWheelLocked(e)
 	e.LeaseExpiresAtMS = newExpiresAtMS
 	e.LeaseVersion++
 	if lsn > e.LastMutLSN {
@@ -191,7 +221,7 @@ func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64
 	if confirm {
 		e.Provisional = false
 	}
-	s.addToWheelLocked(e)
+	s.heapFixLocked(e)
 	return true, true
 }
 
@@ -208,7 +238,7 @@ func (s *inProgStore) Remove(itemIDHash, leaseToken uint64, requireToken bool) (
 		return nil, true, false
 	}
 	delete(s.byID, itemIDHash)
-	s.removeFromWheelLocked(e)
+	s.heapRemoveLocked(e)
 	return e, true, true
 }
 
@@ -229,7 +259,7 @@ func (s *inProgStore) RemoveMatching(pred func(*InProgEntry) bool) []*InProgEntr
 	for id, e := range s.byID {
 		if pred(e) {
 			delete(s.byID, id)
-			s.removeFromWheelLocked(e)
+			s.heapRemoveLocked(e)
 			removed = append(removed, e)
 		}
 	}
@@ -241,50 +271,40 @@ func (s *inProgStore) RemoveMatching(pred func(*InProgEntry) bool) []*InProgEntr
 func (s *inProgStore) DetectExpiredLeases(nowMS int64, maxItems int) []ExpiredLease {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.byID) == 0 || maxItems <= 0 {
+	n := len(s.expHeap)
+	if n == 0 || maxItems <= 0 || s.expHeap[0].LeaseExpiresAtMS > nowMS {
 		return nil
 	}
 	var out []ExpiredLease
-	for i := 0; i < inProgWheelSlots; i++ {
-		for _, e := range s.slots[i] {
-			if e.LeaseExpiresAtMS <= nowMS {
-				out = append(out, ExpiredLease{
-					Pointer:          e.Pointer,
-					ItemIDHash:       e.ItemIDHash,
-					GroupID:          e.GroupID,
-					LeaseToken:       e.LeaseToken,
-					LeaseVersion:     e.LeaseVersion,
-					LeaseExpiresAtMS: e.LeaseExpiresAtMS,
-					AtMS:             e.AtMS,
-					EnqueueLSN:       e.EnqueueLSN,
-					Attempt:          e.Attempt,
-					Provisional:      e.Provisional,
-					ClientID:         e.clientIDString(),
-				})
-				if len(out) >= maxItems {
-					return out
-				}
-			}
+	var stackBuf [64]int
+	stack := append(stackBuf[:0], 0)
+	for len(stack) > 0 && len(out) < maxItems {
+		idx := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		e := s.expHeap[idx]
+		if e.LeaseExpiresAtMS > nowMS {
+			continue
 		}
-	}
-	for _, e := range s.overflow {
-		if e.LeaseExpiresAtMS <= nowMS {
-			out = append(out, ExpiredLease{
-				Pointer:          e.Pointer,
-				ItemIDHash:       e.ItemIDHash,
-				GroupID:          e.GroupID,
-				LeaseToken:       e.LeaseToken,
-				LeaseVersion:     e.LeaseVersion,
-				LeaseExpiresAtMS: e.LeaseExpiresAtMS,
-				AtMS:             e.AtMS,
-				EnqueueLSN:       e.EnqueueLSN,
-				Attempt:          e.Attempt,
-				Provisional:      e.Provisional,
-				ClientID:         e.clientIDString(),
-			})
-			if len(out) >= maxItems {
-				return out
-			}
+		out = append(out, ExpiredLease{
+			Pointer:          e.Pointer,
+			ItemIDHash:       e.ItemIDHash,
+			GroupID:          e.GroupID,
+			LeaseToken:       e.LeaseToken,
+			LeaseVersion:     e.LeaseVersion,
+			LeaseExpiresAtMS: e.LeaseExpiresAtMS,
+			AtMS:             e.AtMS,
+			EnqueueLSN:       e.EnqueueLSN,
+			Attempt:          e.Attempt,
+			Provisional:      e.Provisional,
+			ClientID:         e.clientIDString(),
+		})
+		right := 2*idx + 2
+		if right < n && s.expHeap[right].LeaseExpiresAtMS <= nowMS {
+			stack = append(stack, right)
+		}
+		left := 2*idx + 1
+		if left < n && s.expHeap[left].LeaseExpiresAtMS <= nowMS {
+			stack = append(stack, left)
 		}
 	}
 	return out
@@ -308,15 +328,12 @@ func (s *inProgStore) Clear() []*InProgEntry {
 	defer s.mu.Unlock()
 	out := make([]*InProgEntry, 0, len(s.byID))
 	for _, e := range s.byID {
+		e.heapIdx = -1
 		out = append(out, e)
 	}
 	clear(s.byID)
-	for i := 0; i < inProgWheelSlots; i++ {
-		clear(s.slots[i])
-		s.slots[i] = s.slots[i][:0]
-	}
-	clear(s.overflow)
-	s.overflow = s.overflow[:0]
+	clear(s.expHeap)
+	s.expHeap = s.expHeap[:0]
 	return out
 }
 

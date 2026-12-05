@@ -54,16 +54,27 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 	chunkIDs := make([]uint32, 0, totalChunks)
 	chunkValidBytes := make([]int64, 0, totalChunks)
 
+	unpinChunksLocked := func() {
+		for _, m := range chunkMetas {
+			if cur, ok := s.blocks[m.BlockID]; ok && cur == m && cur.ReadPins > 0 {
+				cur.ReadPins--
+			}
+		}
+	}
 	cleanupChunksLocked := func() {
-		for _, id := range chunkIDs {
-			s.freeBlockLocked(id, false)
+		for i, id := range chunkIDs {
+			if cur, ok := s.blocks[id]; ok && cur == chunkMetas[i] {
+				s.freeBlockLocked(id, false)
+			}
 		}
 	}
 
-	// Step 1: Allocate and durably write data pages for chunks 0..N-1 (Fdatasync each).
+	// Step 1: Allocate and durably write data pages for chunks 0..N-1 (Fdatasync each)
+	// strictly OUTSIDE s.mu so slow disk syncs never stall concurrent operations.
 	prevID := NoPrevBlockID
 	for c := 0; c < totalChunks; c++ {
 		if err := ctx.Err(); err != nil {
+			unpinChunksLocked()
 			cleanupChunksLocked()
 			return err
 		}
@@ -75,9 +86,11 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		}
 		meta, err := s.allocateBlockLocked(hdr)
 		if err != nil {
+			unpinChunksLocked()
 			cleanupChunksLocked()
 			return err
 		}
+		meta.ReadPins++
 		chunkMetas = append(chunkMetas, meta)
 		chunkIDs = append(chunkIDs, meta.BlockID)
 
@@ -94,59 +107,68 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 			writeBuf = aligned
 		}
 
-		h, err := s.acquireHandle(meta.BlockID)
+		blockID := meta.BlockID
+		s.mu.Unlock()
+		var ioErr error
+		h, err := s.acquireHandle(blockID)
 		if err != nil {
-			cleanupChunksLocked()
-			return err
-		}
-		if err := s.pwriteFull(h.file, writeBuf, PageSize); err != nil {
+			ioErr = err
+		} else {
+			ioErr = s.pwriteFull(h.file, writeBuf, PageSize)
+			if ioErr == nil {
+				ioErr = s.io.Fdatasync(h.file)
+			}
 			s.releaseHandle(h)
+		}
+		s.mu.Lock()
+
+		if ioErr != nil {
+			unpinChunksLocked()
 			cleanupChunksLocked()
+			return ioErr
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			unpinChunksLocked()
+			if !s.closed {
+				cleanupChunksLocked()
+			}
 			return err
 		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			s.releaseHandle(h)
-			cleanupChunksLocked()
-			return err
+		if s.blocks[blockID] != meta {
+			unpinChunksLocked()
+			return ErrNeedsCatchup
 		}
-		s.releaseHandle(h)
 		s.bytesWritten += int64(len(writeBuf))
 		chunkValidBytes = append(chunkValidBytes, int64(len(chunkSlice)))
-		prevID = meta.BlockID
+		prevID = blockID
 	}
 
 	// Yield strictly outside s.mu right before writing the atomic Page-1023 commit footer.
-	// Hold ReadPins on in-flight chunks across the yield so nothing can disturb them.
-	for _, m := range chunkMetas {
-		m.ReadPins++
-	}
+	// ReadPins are already held on all in-flight chunks so nothing can disturb them.
 	func() {
 		s.mu.Unlock()
 		defer s.mu.Lock()
 		sim.BuggifyYield("coldqueue.checkpoint.before_commit_footer")
 	}()
-	for _, m := range chunkMetas {
-		if m.ReadPins > 0 {
-			m.ReadPins--
-		}
-	}
 	if err := s.checkOpenLocked(); err != nil {
+		unpinChunksLocked()
 		if !s.closed {
 			cleanupChunksLocked()
 		}
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		unpinChunksLocked()
 		cleanupChunksLocked()
 		return err
 	}
 
-	// Step 2: Write Page 1023 commit footer on final chunk N-1, Fdatasync, and SyncDir.
+	// Step 2: Write Page 1023 commit footer on final chunk N-1, Fdatasync, and SyncDir
+	// strictly OUTSIDE s.mu.
 	finalMeta := chunkMetas[len(chunkMetas)-1]
-	h, err := s.acquireHandle(finalMeta.BlockID)
-	if err != nil {
-		cleanupChunksLocked()
-		return err
+	if s.blocks[finalMeta.BlockID] != finalMeta {
+		unpinChunksLocked()
+		return ErrNeedsCatchup
 	}
 	commitPage := encodeCheckpointCommitPage(
 		finalMeta.BlockEpoch,
@@ -155,23 +177,40 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		uint16(totalChunks-1),
 		uint16(totalChunks),
 	)
-	if err := s.pwriteFull(h.file, commitPage[:], int64(SealFooterPageIdx)*PageSize); err != nil {
-		s.releaseHandle(h)
-		cleanupChunksLocked()
-		return err
-	}
-	if err := s.io.Fdatasync(h.file); err != nil {
-		s.releaseHandle(h)
-		cleanupChunksLocked()
-		return err
-	}
-	s.releaseHandle(h)
-	s.bytesWritten += PageSize
+	finalBlockID := finalMeta.BlockID
 
-	if err := s.io.SyncDir(s.fs); err != nil {
+	s.mu.Unlock()
+	var commitErr error
+	h, err := s.acquireHandle(finalBlockID)
+	if err != nil {
+		commitErr = err
+	} else {
+		commitErr = s.pwriteFull(h.file, commitPage[:], int64(SealFooterPageIdx)*PageSize)
+		if commitErr == nil {
+			commitErr = s.io.Fdatasync(h.file)
+		}
+		s.releaseHandle(h)
+		if commitErr == nil {
+			commitErr = s.io.SyncDir(s.fs)
+		}
+	}
+	s.mu.Lock()
+
+	unpinChunksLocked()
+	if commitErr != nil {
 		cleanupChunksLocked()
+		return commitErr
+	}
+	if err := s.checkOpenLocked(); err != nil {
+		if !s.closed {
+			cleanupChunksLocked()
+		}
 		return err
 	}
+	if s.blocks[finalBlockID] != finalMeta {
+		return ErrNeedsCatchup
+	}
+	s.bytesWritten += PageSize
 
 	// If a concurrent checkpoint with a higher SeqNum already committed while we
 	// yielded, discard our superseded chain without regressing state.

@@ -3,6 +3,7 @@ package queue
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
@@ -103,10 +104,16 @@ func decodeJobRefV1(src []byte) JobRef {
 	}
 }
 
+type coldLiveEntry struct {
+	ptrHash    coldqueue.PointerHash
+	enqueueLSN uint64
+}
+
 // groupJobTracker is an off-heap mmap open-addressed hash table mapping
 // GroupID [16]byte -> inline 2×JobRef + overflow for groups with > 2 live jobs.
 //
-// All methods must be called while holding Table.trackerMu (QueueTracker).
+// All methods (except IsLiveColdItem, which uses the leaf coldLiveMu lock)
+// must be called while holding Table.trackerMu (QueueTracker).
 type groupJobTracker struct {
 	tbl       *mmapTable
 	occupied  int
@@ -119,7 +126,17 @@ type groupJobTracker struct {
 	itemToGroup map[uint64][16]byte
 	// ptrByHash maps active PointerHash -> PointerKey so CancelGroup/BulkCancel
 	// and ItemsByGroup can resolve stripes and full PointerKeys in O(1).
-	ptrByHash map[coldqueue.PointerHash]PointerKey
+	// Entries are reference-counted by ptrRefCount and pruned when 0 live jobs
+	// remain on the pointer.
+	ptrByHash   map[coldqueue.PointerHash]PointerKey
+	ptrRefCount map[coldqueue.PointerHash]int64
+
+	// coldLive mirrors the exact set of tracked items with jobFlagInCold set,
+	// guarded by a strict leaf RWMutex (never acquires any other lock) so
+	// ColdQueueStore TombstoneCheck callbacks evaluate liveness in O(1) with
+	// zero full-shard scan, zero allocations, and zero lockrank inversions.
+	coldLiveMu sync.RWMutex
+	coldLive   map[uint64]coldLiveEntry
 }
 
 func newGroupJobTracker() (*groupJobTracker, error) {
@@ -131,11 +148,63 @@ func newGroupJobTracker() (*groupJobTracker, error) {
 		tbl:         tbl,
 		itemToGroup: make(map[uint64][16]byte),
 		ptrByHash:   make(map[coldqueue.PointerHash]PointerKey),
+		ptrRefCount: make(map[coldqueue.PointerHash]int64),
+		coldLive:    make(map[uint64]coldLiveEntry),
 	}, nil
 }
 
 func (g *groupJobTracker) RegisterPointer(ptr PointerKey) {
 	g.ptrByHash[ptr.PointerHash()] = ptr
+}
+
+func (g *groupJobTracker) UnregisterPointerIfUnused(ptr PointerKey) {
+	h := ptr.PointerHash()
+	if g.ptrRefCount[h] <= 0 {
+		delete(g.ptrRefCount, h)
+		delete(g.ptrByHash, h)
+	}
+}
+
+func (g *groupJobTracker) incPtrRefLocked(h coldqueue.PointerHash) {
+	g.ptrRefCount[h]++
+}
+
+func (g *groupJobTracker) decPtrRefLocked(h coldqueue.PointerHash) {
+	c := g.ptrRefCount[h]
+	if c <= 1 {
+		delete(g.ptrRefCount, h)
+		delete(g.ptrByHash, h)
+		return
+	}
+	g.ptrRefCount[h] = c - 1
+}
+
+func (g *groupJobTracker) setColdLive(itemIDHash uint64, ptrHash coldqueue.PointerHash, enqueueLSN uint64) {
+	g.coldLiveMu.Lock()
+	g.coldLive[itemIDHash] = coldLiveEntry{ptrHash: ptrHash, enqueueLSN: enqueueLSN}
+	g.coldLiveMu.Unlock()
+}
+
+func (g *groupJobTracker) delColdLive(itemIDHash uint64) {
+	g.coldLiveMu.Lock()
+	delete(g.coldLive, itemIDHash)
+	g.coldLiveMu.Unlock()
+}
+
+// IsLiveColdItem reports in O(1) (0 allocs, leaf RLock) whether itemIDHash is
+// currently tracked as a live cold item with matching enqueueLSN (and matching
+// ptrHash when filterPtr is true).
+func (g *groupJobTracker) IsLiveColdItem(filterPtr bool, ptrHash coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64) bool {
+	g.coldLiveMu.RLock()
+	ent, ok := g.coldLive[itemIDHash]
+	g.coldLiveMu.RUnlock()
+	if !ok || ent.enqueueLSN != enqueueLSN {
+		return false
+	}
+	if filterPtr && ent.ptrHash != ptrHash {
+		return false
+	}
+	return true
 }
 
 func (g *groupJobTracker) LookupPointer(h coldqueue.PointerHash) (PointerKey, bool) {
@@ -270,6 +339,10 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 		copy(sl[8:24], groupID[:])
 		encodeJobRef(sl[trackerJob0Off:trackerJob0Off+trackerJobRefBytes], ref)
 		g.occupied++
+		g.incPtrRefLocked(ref.PointerHash)
+		if ref.StateFlags&jobFlagInCold != 0 {
+			g.setColdLive(ref.ItemIDHash, ref.PointerHash, ref.EnqueueLSN)
+		}
 		return nil
 	}
 
@@ -279,6 +352,17 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 		cur := decodeJobRef(sl[off : off+trackerJobRefBytes])
 		if cur.ItemIDHash == ref.ItemIDHash {
 			encodeJobRef(sl[off:off+trackerJobRefBytes], ref)
+			if cur.PointerHash != ref.PointerHash {
+				g.decPtrRefLocked(cur.PointerHash)
+				g.incPtrRefLocked(ref.PointerHash)
+			}
+			wasCold := cur.StateFlags&jobFlagInCold != 0
+			isCold := ref.StateFlags&jobFlagInCold != 0
+			if isCold {
+				g.setColdLive(ref.ItemIDHash, ref.PointerHash, ref.EnqueueLSN)
+			} else if wasCold {
+				g.delColdLive(ref.ItemIDHash)
+			}
 			return nil
 		}
 	}
@@ -287,7 +371,19 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 		list := g.overflows[ovfIdx-1]
 		for k := range list {
 			if list[k].ItemIDHash == ref.ItemIDHash {
+				cur := list[k]
 				list[k] = ref
+				if cur.PointerHash != ref.PointerHash {
+					g.decPtrRefLocked(cur.PointerHash)
+					g.incPtrRefLocked(ref.PointerHash)
+				}
+				wasCold := cur.StateFlags&jobFlagInCold != 0
+				isCold := ref.StateFlags&jobFlagInCold != 0
+				if isCold {
+					g.setColdLive(ref.ItemIDHash, ref.PointerHash, ref.EnqueueLSN)
+				} else if wasCold {
+					g.delColdLive(ref.ItemIDHash)
+				}
 				return nil
 			}
 		}
@@ -298,6 +394,10 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 		off := trackerJob0Off + inlineN*trackerJobRefBytes
 		encodeJobRef(sl[off:off+trackerJobRefBytes], ref)
 		sl[1] = uint8(inlineN + 1)
+		g.incPtrRefLocked(ref.PointerHash)
+		if ref.StateFlags&jobFlagInCold != 0 {
+			g.setColdLive(ref.ItemIDHash, ref.PointerHash, ref.EnqueueLSN)
+		}
 		return nil
 	}
 	if ovfIdx == 0 {
@@ -312,6 +412,10 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 		binary.LittleEndian.PutUint32(sl[4:8], ovfIdx)
 	} else {
 		g.overflows[ovfIdx-1] = append(g.overflows[ovfIdx-1], ref)
+	}
+	g.incPtrRefLocked(ref.PointerHash)
+	if ref.StateFlags&jobFlagInCold != 0 {
+		g.setColdLive(ref.ItemIDHash, ref.PointerHash, ref.EnqueueLSN)
 	}
 	return nil
 }
@@ -362,8 +466,22 @@ func (g *groupJobTracker) UpdateItem(itemIDHash uint64, fn func(*JobRef)) bool {
 		off := trackerJob0Off + k*trackerJobRefBytes
 		cur := decodeJobRef(sl[off : off+trackerJobRefBytes])
 		if cur.ItemIDHash == itemIDHash {
+			oldPtrHash := cur.PointerHash
+			oldFlags := cur.StateFlags
+			oldLSN := cur.EnqueueLSN
 			fn(&cur)
 			encodeJobRef(sl[off:off+trackerJobRefBytes], cur)
+			if cur.PointerHash != oldPtrHash {
+				g.decPtrRefLocked(oldPtrHash)
+				g.incPtrRefLocked(cur.PointerHash)
+			}
+			wasCold := oldFlags&jobFlagInCold != 0
+			isCold := cur.StateFlags&jobFlagInCold != 0
+			if isCold && (!wasCold || cur.PointerHash != oldPtrHash || cur.EnqueueLSN != oldLSN) {
+				g.setColdLive(cur.ItemIDHash, cur.PointerHash, cur.EnqueueLSN)
+			} else if wasCold && !isCold {
+				g.delColdLive(cur.ItemIDHash)
+			}
 			return true
 		}
 	}
@@ -372,7 +490,22 @@ func (g *groupJobTracker) UpdateItem(itemIDHash uint64, fn func(*JobRef)) bool {
 		list := g.overflows[ovfIdx-1]
 		for k := range list {
 			if list[k].ItemIDHash == itemIDHash {
+				oldPtrHash := list[k].PointerHash
+				oldFlags := list[k].StateFlags
+				oldLSN := list[k].EnqueueLSN
 				fn(&list[k])
+				cur := list[k]
+				if cur.PointerHash != oldPtrHash {
+					g.decPtrRefLocked(oldPtrHash)
+					g.incPtrRefLocked(cur.PointerHash)
+				}
+				wasCold := oldFlags&jobFlagInCold != 0
+				isCold := cur.StateFlags&jobFlagInCold != 0
+				if isCold && (!wasCold || cur.PointerHash != oldPtrHash || cur.EnqueueLSN != oldLSN) {
+					g.setColdLive(cur.ItemIDHash, cur.PointerHash, cur.EnqueueLSN)
+				} else if wasCold && !isCold {
+					g.delColdLive(cur.ItemIDHash)
+				}
 				return true
 			}
 		}
@@ -423,6 +556,10 @@ func (g *groupJobTracker) RemoveItem(itemIDHash uint64) (JobRef, [16]byte, bool)
 					g.deleted++
 				}
 			}
+			g.decPtrRefLocked(cur.PointerHash)
+			if cur.StateFlags&jobFlagInCold != 0 {
+				g.delColdLive(cur.ItemIDHash)
+			}
 			return cur, gid, true
 		}
 	}
@@ -439,6 +576,10 @@ func (g *groupJobTracker) RemoveItem(itemIDHash uint64) (JobRef, [16]byte, bool)
 				if len(list) == 0 {
 					binary.LittleEndian.PutUint32(sl[4:8], 0)
 					g.freeOvf = append(g.freeOvf, ovfIdx)
+				}
+				g.decPtrRefLocked(cur.PointerHash)
+				if cur.StateFlags&jobFlagInCold != 0 {
+					g.delColdLive(cur.ItemIDHash)
 				}
 				return cur, gid, true
 			}
@@ -485,11 +626,19 @@ func (g *groupJobTracker) RemoveGroup(groupID [16]byte) []JobRef {
 		off := trackerJob0Off + k*trackerJobRefBytes
 		ref := decodeJobRef(sl[off : off+trackerJobRefBytes])
 		delete(g.itemToGroup, ref.ItemIDHash)
+		g.decPtrRefLocked(ref.PointerHash)
+		if ref.StateFlags&jobFlagInCold != 0 {
+			g.delColdLive(ref.ItemIDHash)
+		}
 		out = append(out, ref)
 	}
 	if ovfIdx > 0 {
 		for _, ref := range g.overflows[ovfIdx-1] {
 			delete(g.itemToGroup, ref.ItemIDHash)
+			g.decPtrRefLocked(ref.PointerHash)
+			if ref.StateFlags&jobFlagInCold != 0 {
+				g.delColdLive(ref.ItemIDHash)
+			}
 			out = append(out, ref)
 		}
 		g.overflows[ovfIdx-1] = g.overflows[ovfIdx-1][:0]
@@ -542,36 +691,6 @@ func (g *groupJobTracker) RemoveMatchingCold(pred func(groupID [16]byte, ref Job
 	return out
 }
 
-// SnapshotLiveColdItems returns a lock-free map of ItemIDHash -> EnqueueLSN
-// for live cold items (filtered to ptrHash when filterPtr is true).
-// Caller holds trackerMu.
-func (g *groupJobTracker) SnapshotLiveColdItems(filterPtr bool, ptrHash coldqueue.PointerHash) map[uint64]uint64 {
-	out := make(map[uint64]uint64)
-	for i := 0; i < g.tbl.slots; i++ {
-		sl := g.tbl.slot(i)
-		if sl[0] != trackerSlotOccupied {
-			continue
-		}
-		inlineN := int(sl[1])
-		for k := 0; k < inlineN; k++ {
-			off := trackerJob0Off + k*trackerJobRefBytes
-			ref := decodeJobRef(sl[off : off+trackerJobRefBytes])
-			if ref.StateFlags&jobFlagInCold != 0 && (!filterPtr || ref.PointerHash == ptrHash) {
-				out[ref.ItemIDHash] = ref.EnqueueLSN
-			}
-		}
-		ovfIdx := binary.LittleEndian.Uint32(sl[4:8])
-		if ovfIdx > 0 {
-			for _, ref := range g.overflows[ovfIdx-1] {
-				if ref.StateFlags&jobFlagInCold != 0 && (!filterPtr || ref.PointerHash == ptrHash) {
-					out[ref.ItemIDHash] = ref.EnqueueLSN
-				}
-			}
-		}
-	}
-	return out
-}
-
 // Clear resets all entries in the off-heap mmap table without unmapping it.
 func (g *groupJobTracker) Clear() {
 	if g.tbl != nil {
@@ -583,6 +702,10 @@ func (g *groupJobTracker) Clear() {
 	g.freeOvf = g.freeOvf[:0]
 	clear(g.itemToGroup)
 	clear(g.ptrByHash)
+	clear(g.ptrRefCount)
+	g.coldLiveMu.Lock()
+	clear(g.coldLive)
+	g.coldLiveMu.Unlock()
 }
 
 // Close unmaps the off-heap mmap table.

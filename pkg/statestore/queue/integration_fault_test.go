@@ -20,18 +20,21 @@ import (
 // ============================================================================
 
 type e2eOracleItem struct {
-	Pointer          PointerKey
-	ItemID           []byte
-	ItemIDHash       uint64
-	GroupID          [16]byte
-	AtMS             int64
-	EnqueueLSN       uint64
-	Payload          []byte
-	InProg           bool
-	LeaseToken       uint64
-	LeaseExpiresAtMS int64
-	Provisional      bool
-	ClientID         string
+	Pointer             PointerKey
+	ItemID              []byte
+	ItemIDHash          uint64
+	GroupID             [16]byte
+	AtMS                int64
+	EnqueueLSN          uint64
+	Payload             []byte
+	Attempt             uint32
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	InProg              bool
+	LeaseToken          uint64
+	LeaseExpiresAtMS    int64
+	Provisional         bool
+	ClientID            string
 }
 
 type e2eZombieHandle struct {
@@ -42,20 +45,20 @@ type e2eZombieHandle struct {
 }
 
 type e2eOracle struct {
-	items           map[uint64]*e2eOracleItem
-	acked           map[uint64]bool
-	canceledItems   map[uint64]bool
-	canceledGroups  map[[16]byte]uint64
-	parked          map[PointerKey]int64
-	sequential      map[PointerKey]bool
-	bulkRules       []BulkCancelRule
-	maxAtMS         int64
-	maxParkTTLMS    int64
-	totalEnqueued   int
-	totalAcked      int
-	totalCanceled   int
-	zombies         []e2eZombieHandle
-	zombieRejected  int
+	items          map[uint64]*e2eOracleItem
+	acked          map[uint64]bool
+	canceledItems  map[uint64]bool
+	canceledGroups map[[16]byte]uint64
+	parked         map[PointerKey]int64
+	sequential     map[PointerKey]bool
+	bulkRules      []BulkCancelRule
+	maxAtMS        int64
+	maxParkTTLMS   int64
+	totalEnqueued  int
+	totalAcked     int
+	totalCanceled  int
+	zombies        []e2eZombieHandle
+	zombieRejected int
 }
 
 func newE2EOracle(maxParkTTLMS int64) *e2eOracle {
@@ -115,8 +118,12 @@ func (o *e2eOracle) recordZombie(it *e2eOracleItem) {
 	}
 }
 
-func (o *e2eOracle) verifyParity(t *testing.T, label string, tbl *Table, nowMS int64) {
+func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS int64) {
 	t.Helper()
+	if sh.NeedsCatchup() {
+		t.Fatalf("%s: Shard unexpectedly entered NeedsCatchup", label)
+	}
+	tbl := sh.Table()
 	st := tbl.Stats()
 	if st.BacklogSize != o.backlogCount() {
 		t.Fatalf("%s: BacklogSize mismatch: table=%d oracle=%d (hot=%d l0=%d cold=%d)",
@@ -134,18 +141,101 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, tbl *Table, nowMS i
 			t.Fatalf("%s: sequential pointer %+v has %d in-progress items", label, ptr, o.inProgForPointer(ptr))
 		}
 	}
-	// Verify ItemsByGroup parity for all live groups.
-	groups := make(map[[16]byte]int)
+	// Verify exact ItemsByGroup parity (exact item IDs, pointers, AtMS, EnqueueLSN, InProg).
+	groupItems := make(map[[16]byte]map[uint64]*e2eOracleItem)
 	for _, it := range o.items {
-		groups[it.GroupID]++
+		m := groupItems[it.GroupID]
+		if m == nil {
+			m = make(map[uint64]*e2eOracleItem)
+			groupItems[it.GroupID] = m
+		}
+		m[it.ItemIDHash] = it
 	}
-	for gid, want := range groups {
+	for gid, wantMap := range groupItems {
 		resp, err := tbl.ItemsByGroup(context.Background(), gid)
 		if err != nil {
 			t.Fatalf("%s: ItemsByGroup: %v", label, err)
 		}
-		if len(resp.Items) != want {
-			t.Fatalf("%s: ItemsByGroup(%x) len=%d want %d", label, gid[:8], len(resp.Items), want)
+		if len(resp.Items) != len(wantMap) {
+			t.Fatalf("%s: ItemsByGroup(%x) len=%d want %d", label, gid[:8], len(resp.Items), len(wantMap))
+		}
+		seen := make(map[uint64]bool, len(resp.Items))
+		for _, got := range resp.Items {
+			if seen[got.ItemIDHash] {
+				t.Fatalf("%s: ItemsByGroup(%x) duplicate item %x", label, gid[:8], got.ItemIDHash)
+			}
+			seen[got.ItemIDHash] = true
+			want, ok := wantMap[got.ItemIDHash]
+			if !ok {
+				t.Fatalf("%s: ItemsByGroup(%x) returned unexpected item %x", label, gid[:8], got.ItemIDHash)
+			}
+			if got.Pointer != want.Pointer {
+				t.Fatalf("%s: item %x pointer mismatch: got %+v want %+v", label, got.ItemIDHash, got.Pointer, want.Pointer)
+			}
+			if got.AtMS != want.AtMS {
+				t.Fatalf("%s: item %x AtMS mismatch: got %d want %d", label, got.ItemIDHash, got.AtMS, want.AtMS)
+			}
+			if got.EnqueueLSN != want.EnqueueLSN {
+				t.Fatalf("%s: item %x EnqueueLSN mismatch: got %d want %d", label, got.ItemIDHash, got.EnqueueLSN, want.EnqueueLSN)
+			}
+			if got.InProg != want.InProg {
+				t.Fatalf("%s: item %x InProg mismatch: got %v want %v", label, got.ItemIDHash, got.InProg, want.InProg)
+			}
+		}
+	}
+	// Verify exact recovered revisions, item IDs, and payloads for every live
+	// hot/in-progress item directly against the oracle.
+	for _, oi := range o.items {
+		if oi.InProg {
+			ip, ok := tbl.inProg.Get(oi.ItemIDHash)
+			if !ok {
+				t.Fatalf("%s: oracle InProg item %x missing from table.inProg", label, oi.ItemIDHash)
+			}
+			if ip.Pointer != oi.Pointer || ip.GroupID != oi.GroupID || ip.LeaseToken != oi.LeaseToken ||
+				ip.Provisional != oi.Provisional || ip.AtMS != oi.AtMS ||
+				ip.Attempt != oi.Attempt || ip.ScavengeCount != oi.ScavengeCount ||
+				ip.ProvisionalExpiries != oi.ProvisionalExpiries {
+				t.Fatalf("%s: InProg item %x metadata mismatch: got(ptr=%v tok=%d prov=%v at=%d att=%d scav=%d pexp=%d) want(ptr=%v tok=%d prov=%v at=%d att=%d scav=%d pexp=%d)",
+					label, oi.ItemIDHash,
+					ip.Pointer, ip.LeaseToken, ip.Provisional, ip.AtMS, ip.Attempt, ip.ScavengeCount, ip.ProvisionalExpiries,
+					oi.Pointer, oi.LeaseToken, oi.Provisional, oi.AtMS, oi.Attempt, oi.ScavengeCount, oi.ProvisionalExpiries)
+			}
+			idB, _, plB, err := tbl.arena.ReadPackedItemCopy(ip.ArenaHandle, ip.EncodedLen)
+			if err != nil {
+				t.Fatalf("%s: ReadPackedItemCopy(InProg %x): %v", label, oi.ItemIDHash, err)
+			}
+			if !bytes.Equal(idB, oi.ItemID) || !bytes.Equal(plB, oi.Payload) {
+				t.Fatalf("%s: InProg item %x content mismatch: got(id=%q pl=%q) want(id=%q pl=%q)",
+					label, oi.ItemIDHash, idB, plB, oi.ItemID, oi.Payload)
+			}
+			continue
+		}
+		stripe := tbl.stripeOf(oi.Pointer)
+		stripe.mu.Lock()
+		ps := stripe.ptrs[oi.Pointer]
+		var hot hotEntry
+		var inHot bool
+		if ps != nil {
+			hot, inHot = ps.hw.GetByID(oi.ItemIDHash)
+		}
+		stripe.mu.Unlock()
+		if inHot {
+			if hot.AtMS != oi.AtMS || hot.GroupID != oi.GroupID ||
+				hot.Attempt != oi.Attempt || hot.ScavengeCount != oi.ScavengeCount ||
+				hot.ProvisionalExpiries != oi.ProvisionalExpiries {
+				t.Fatalf("%s: Hot item %x metadata mismatch: got(at=%d att=%d scav=%d pexp=%d) want(at=%d att=%d scav=%d pexp=%d)",
+					label, oi.ItemIDHash,
+					hot.AtMS, hot.Attempt, hot.ScavengeCount, hot.ProvisionalExpiries,
+					oi.AtMS, oi.Attempt, oi.ScavengeCount, oi.ProvisionalExpiries)
+			}
+			idB, _, plB, err := tbl.arena.ReadPackedItemCopy(hot.ArenaHandle, hot.EncodedLen)
+			if err != nil {
+				t.Fatalf("%s: ReadPackedItemCopy(Hot %x): %v", label, oi.ItemIDHash, err)
+			}
+			if !bytes.Equal(idB, oi.ItemID) || !bytes.Equal(plB, oi.Payload) {
+				t.Fatalf("%s: Hot item %x content mismatch: got(id=%q pl=%q) want(id=%q pl=%q)",
+					label, oi.ItemIDHash, idB, plB, oi.ItemID, oi.Payload)
+			}
 		}
 	}
 	if viols := tbl.VerifyWatchdogInvariants(nowMS); len(viols) != 0 {
@@ -253,7 +343,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		maxParkTTLMS int64              = 5000
 	)
 
-	openStack := func() (*wal.WAL, *coldqueue.ODirectFIFOWheelStore, *walQueueLog, *Table) {
+	openStack := func() (*wal.WAL, *coldqueue.ODirectFIFOWheelStore, *Shard) {
 		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		if err != nil {
 			t.Fatalf("wal.Open: %v", err)
@@ -268,17 +358,16 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		if err != nil {
 			t.Fatalf("coldqueue.Open: %v", err)
 		}
-		if err := cold.Recover(ctx); err != nil {
-			t.Fatalf("cold.Recover: %v", err)
-		}
-		qlog := newWALQueueLog(w, shardID, 1, true, true)
 		obs := &recordingObserver{}
-		tbl, err := NewTable(TableOptions{
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:                 shardID,
 			VShard:                  vshard,
-			Log:                     qlog,
-			Clock:                   clk,
+			WAL:                     w,
 			Cold:                    cold,
+			Clock:                   clk,
 			Observer:                obs,
+			Term:                    1,
+			AutoPersist:             true,
 			MaxKHot:                 5,
 			MinKHot:                 2,
 			L0SlotMaxBytes:          1024,
@@ -288,16 +377,16 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			PoisonOnFree:            true,
 		})
 		if err != nil {
-			t.Fatalf("NewTable: %v", err)
+			t.Fatalf("OpenShard: %v", err)
 		}
-		qlog.BindTable(tbl)
-		return w, cold, qlog, tbl
+		return w, cold, sh
 	}
 
-	w, cold, qlog, tbl := openStack()
+	w, cold, sh := openStack()
+	tbl := sh.Table()
 	defer func() {
-		if tbl != nil {
-			_ = tbl.Close()
+		if sh != nil {
+			_ = sh.Close()
 		}
 		if cold != nil {
 			_ = cold.Close()
@@ -352,45 +441,19 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 
 	crashAndReplay := func(step int) {
 		t.Helper()
-		// Abrupt power loss without calling Close on WAL or ColdQueueStore!
+		// Abrupt power loss without calling Close on Shard, WAL, or ColdQueueStore!
 		walFS.Crash(crashMode)
 		coldFS.Crash(crashMode)
+		sh = nil
 		tbl = nil
 		cold = nil
 		w = nil
 
-		w, cold, qlog, tbl = openStack()
-
-		var ckptLSN uint64
-		if ckpt, ok := cold.LatestCheckpoint(vshard); ok {
-			if err := tbl.RestoreFromCheckpoint(ckpt); err != nil {
-				t.Fatalf("step %d: RestoreFromCheckpoint: %v", step, err)
-			}
-			ckptLSN = ckpt.CheckpointLSN
-		}
-
-		persisted := w.PersistedCommittedLSN(shardID)
-		durable := w.ShardDurableLSN(shardID)
-		replayEnd := min(persisted, durable)
-		if replayEnd > ckptLSN {
-			err := w.ReplayShardRange(shardID, ckptLSN+1, replayEnd, func(rec wal.Record) error {
-				if rec.Type != recQueueOp {
-					return nil
-				}
-				if err := tbl.AddReplicated(rec.LSN, rec.Payload); err != nil {
-					return err
-				}
-				if err := tbl.Commit(rec.LSN); err != nil {
-					return err
-				}
-				tbl.SetPersistedCommitLSN(rec.LSN)
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("step %d: WAL replay (%d..%d): %v", step, ckptLSN+1, replayEnd, err)
-			}
-		}
-		oracle.verifyParity(t, fmt.Sprintf("step=%d(post-crash)", step), tbl, clk.NowMS())
+		// Real queue.Shard recovery: ColdQueueStore.Recover + install-marker/WAL-loss
+		// checks + 0x13 checkpoint restore + bounded WAL replay strictly > ckptLSN.
+		w, cold, sh = openStack()
+		tbl = sh.Table()
+		oracle.verifyParity(t, fmt.Sprintf("step=%d(post-crash)", step), sh, clk.NowMS())
 	}
 
 	crashes := 0
@@ -494,7 +557,14 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 					t.Fatalf("step %d: sequential pointer overlapped in-progress item", step)
 				}
 			}
-			for _, ci := range resp.Items {
+			for idx, ci := range resp.Items {
+				if idx > 0 {
+					prev := resp.Items[idx-1]
+					if ci.AtMS < prev.AtMS || (ci.AtMS == prev.AtMS && ci.ItemIDHash <= prev.ItemIDHash) {
+						t.Fatalf("step %d: ClaimBatch out-of-order: prev=(%d,%x) cur=(%d,%x)",
+							step, prev.AtMS, prev.ItemIDHash, ci.AtMS, ci.ItemIDHash)
+					}
+				}
 				if oracle.canceledItems[ci.ItemIDHash] || oracle.acked[ci.ItemIDHash] {
 					t.Fatalf("step %d: canceled or already-acked item %x was claimed!", step, ci.ItemIDHash)
 				}
@@ -502,8 +572,19 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				if !ok || oi.InProg {
 					t.Fatalf("step %d: ClaimBatch returned unknown or already-inprog item %x", step, ci.ItemIDHash)
 				}
+				if !bytes.Equal(oi.ItemID, ci.ItemID) {
+					t.Fatalf("step %d: ItemID mismatch: got %q want %q", step, ci.ItemID, oi.ItemID)
+				}
 				if !bytes.Equal(oi.Payload, ci.Payload) {
 					t.Fatalf("step %d: payload mismatch: got %q want %q", step, ci.Payload, oi.Payload)
+				}
+				if ci.GroupID != oi.GroupID || ci.AtMS != oi.AtMS || ci.EnqueueLSN != oi.EnqueueLSN ||
+					ci.Attempt != oi.Attempt || ci.ScavengeCount != oi.ScavengeCount ||
+					ci.ProvisionalExpiries != oi.ProvisionalExpiries {
+					t.Fatalf("step %d: claimed item %x revision/meta mismatch: got(at=%d lsn=%d att=%d scav=%d pexp=%d) want(at=%d lsn=%d att=%d scav=%d pexp=%d)",
+						step, ci.ItemIDHash,
+						ci.AtMS, ci.EnqueueLSN, ci.Attempt, ci.ScavengeCount, ci.ProvisionalExpiries,
+						oi.AtMS, oi.EnqueueLSN, oi.Attempt, oi.ScavengeCount, oi.ProvisionalExpiries)
 				}
 				oi.InProg = true
 				oi.LeaseToken = ci.LeaseToken
@@ -512,9 +593,37 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				oi.ClientID = cid
 			}
 
-		case op < 51: // ExtendLease / ConfirmLease
+		case op < 51: // ExtendLease / ConfirmLease / Requeue (with payload replacement)
 			oi := pickLeased()
 			if oi == nil {
+				break
+			}
+			if op == 50 {
+				newPayload := []byte(fmt.Sprintf("requeued-pl-%d-%d-att%d", seed, step, oi.Attempt+1))
+				newAt := now + int64(rng.Intn(1000))
+				if oracle.sequential[oi.Pointer] {
+					newAt = oi.AtMS
+				}
+				if err := tbl.Requeue(ctx, RequeueReq{
+					ItemIDHash:     oi.ItemIDHash,
+					LeaseToken:     oi.LeaseToken,
+					NewAtMS:        newAt,
+					Payload:        newPayload,
+					ReplacePayload: true,
+					ClientID:       oi.ClientID,
+				}); err != nil {
+					t.Fatalf("step %d: Requeue: %v", step, err)
+				}
+				oracle.recordZombie(oi)
+				oi.InProg = false
+				oi.LeaseToken = 0
+				oi.Provisional = false
+				oi.Attempt++
+				oi.AtMS = newAt
+				oi.Payload = newPayload
+				if newAt > oracle.maxAtMS {
+					oracle.maxAtMS = newAt
+				}
 				break
 			}
 			newTTL := int64(2500 + rng.Intn(4000))
@@ -643,8 +752,14 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 					oracle.recordZombie(it)
 					it.InProg = false
 					it.LeaseToken = 0
-					if !it.Provisional && !oracle.sequential[it.Pointer] {
-						it.AtMS = now
+					if it.Provisional {
+						it.ProvisionalExpiries++
+					} else {
+						it.Attempt++
+						it.ScavengeCount++
+						if !oracle.sequential[it.Pointer] {
+							it.AtMS = now
+						}
 					}
 					it.Provisional = false
 					wantRequeued++
@@ -761,36 +876,34 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			}
 			defrags++
 
-		case op < 96: // SpillAndCheckpoint (0x13 checkpoint) + coherence check
-			pLSN := w.PersistedCommittedLSN(shardID)
-			if pLSN > 0 {
-				ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, pLSN)
-				if err != nil {
-					t.Fatalf("step %d: SpillAndCheckpoint: %v", step, err)
+		case op < 96: // Shard.FlushAndCheckpoint (0x13 checkpoint) + ReclaimWAL + coherence check
+			ckptLSN, err := sh.FlushAndCheckpoint(ctx)
+			if err != nil {
+				t.Fatalf("step %d: FlushAndCheckpoint: %v", step, err)
+			}
+			if ckptLSN > 0 {
+				checkpoints++
+				if err := sh.ReclaimWAL(ctx); err != nil {
+					t.Fatalf("step %d: ReclaimWAL: %v", step, err)
 				}
-				if wrote {
-					checkpoints++
-					gen := w.ShardResetGen(shardID)
-					if err := qlog.ReclaimWAL(ckpt.CheckpointLSN, gen); err != nil {
-						t.Fatalf("step %d: ReclaimWAL: %v", step, err)
-					}
-					oracle.verifyParity(t, fmt.Sprintf("step=%d(checkpoint)", step), tbl, now)
-					verifyTelemetryAndDeathsCoherent(t, fmt.Sprintf("step=%d(checkpoint)", step), tbl, now, nil)
-				}
+				oracle.verifyParity(t, fmt.Sprintf("step=%d(checkpoint)", step), sh, now)
+				verifyTelemetryAndDeathsCoherent(t, fmt.Sprintf("step=%d(checkpoint)", step), tbl, now, nil)
 			}
 
-		default: // Abrupt SimFS Crash + Reopen + RestoreFromCheckpoint + WAL Replay!
+		default: // Abrupt SimFS Crash + Reopen via queue.Shard + Exact Oracle Verification!
 			crashAndReplay(step)
 			crashes++
 		}
 
-		oracle.verifyParity(t, fmt.Sprintf("step=%d", step), tbl, clk.NowMS())
+		oracle.verifyParity(t, fmt.Sprintf("step=%d", step), sh, clk.NowMS())
 	}
 
 	// Ensure at least one mid-workload checkpoint, defrag, and crash executed for every seed.
-	if pLSN := w.PersistedCommittedLSN(shardID); pLSN > 0 {
-		if _, _, err := tbl.SpillAndCheckpoint(ctx, pLSN); err != nil {
-			t.Fatalf("pre-quiescence SpillAndCheckpoint: %v", err)
+	if ckptLSN, err := sh.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("pre-quiescence FlushAndCheckpoint: %v", err)
+	} else if ckptLSN > 0 {
+		if err := sh.ReclaimWAL(ctx); err != nil {
+			t.Fatalf("pre-quiescence ReclaimWAL: %v", err)
 		}
 		checkpoints++
 	}
@@ -800,7 +913,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}
 
 	// ========================================================================
-	// FDB-Style Quiescence Conservation Check
+	// FDB-Style Quiescence Conservation & Exact Order/Revision/Payload Check
 	// ========================================================================
 	// Advance SimClock past max(AtMS) + 2 days so L3 (1d) -> L2 (1h) -> L1 (1m) -> L0
 	// cascades, parks, and leases all expire completely!
@@ -810,17 +923,19 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}
 	now := clk.NowMS()
 
-	// Repeatedly promote due items (cascading L3 -> L2 -> L1 -> head), unpark, scavenge,
-	// and drain every pointer until completely quiescent.
-	for pass := 0; pass < 32; pass++ {
-		if _, err := tbl.PromoteDue(ctx, now); err != nil {
+	// Promote ALL due L0 + cold wheel items, unpark all buckets, and scavenge all
+	// expired leases BEFORE draining so every live item is claimable and we can
+	// verify exact global (AtMS, ItemIDHash) claim order and backlog count parity.
+	for pass := 0; pass < 64; pass++ {
+		p, err := tbl.PromoteDue(ctx, now)
+		if err != nil {
 			t.Fatalf("quiescence PromoteDue pass %d: %v", pass, err)
 		}
 		if _, err := tbl.UnparkExpired(ctx, now); err != nil {
 			t.Fatalf("quiescence UnparkExpired pass %d: %v", pass, err)
 		}
-		for p := range oracle.parked {
-			delete(oracle.parked, p)
+		for ptr := range oracle.parked {
+			delete(oracle.parked, ptr)
 		}
 		if _, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10000}); err != nil {
 			t.Fatalf("quiescence Scavenge pass %d: %v", pass, err)
@@ -829,62 +944,121 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			if it.InProg && it.LeaseExpiresAtMS <= now {
 				it.InProg = false
 				it.LeaseToken = 0
+				if it.Provisional {
+					it.ProvisionalExpiries++
+				} else {
+					it.Attempt++
+					it.ScavengeCount++
+					if !oracle.sequential[it.Pointer] {
+						it.AtMS = now
+					}
+				}
 				it.Provisional = false
 			}
 		}
-
-		if viols := tbl.VerifyWatchdogInvariants(now); len(viols) != 0 {
-			t.Fatalf("quiescence watchdog violations pass %d: %+v", pass, viols)
-		}
-
-		drainedAny := false
-		for _, ptr := range ptrs {
-			for {
-				c, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
-					Pointer:    ptr,
-					MaxItems:   32,
-					LeaseTTLMS: 60_000,
-					ClientID:   "quiescence-drainer",
-				})
-				if err != nil {
-					t.Fatalf("quiescence ClaimBatch: %v", err)
-				}
-				if len(c.Items) == 0 {
-					break
-				}
-				drainedAny = true
-				for _, it := range c.Items {
-					if oracle.canceledItems[it.ItemIDHash] {
-						t.Fatalf("quiescence: canceled item %x was claimed!", it.ItemIDHash)
-					}
-					if oracle.acked[it.ItemIDHash] {
-						t.Fatalf("quiescence: duplicate claim/ack for item %x!", it.ItemIDHash)
-					}
-					oi, ok := oracle.items[it.ItemIDHash]
-					if !ok {
-						t.Fatalf("quiescence: unknown item %x claimed!", it.ItemIDHash)
-					}
-					if !bytes.Equal(oi.Payload, it.Payload) {
-						t.Fatalf("quiescence: payload mismatch for %x", it.ItemIDHash)
-					}
-					if err := tbl.AckLease(ctx, AckLeaseReq{
-						ItemIDHash: it.ItemIDHash,
-						LeaseToken: it.LeaseToken,
-						ClientID:   "quiescence-drainer",
-					}); err != nil {
-						t.Fatalf("quiescence AckLease: %v", err)
-					}
-					oracle.acked[it.ItemIDHash] = true
-					oracle.totalAcked++
-					delete(oracle.items, it.ItemIDHash)
-				}
+		if p == 0 && tbl.Stats().InProgCount == 0 {
+			p2, err := tbl.PromoteDue(ctx, now)
+			if err != nil {
+				t.Fatalf("quiescence PromoteDue confirm pass %d: %v", pass, err)
+			}
+			if p2 == 0 {
+				break
 			}
 		}
+	}
 
-		st := tbl.Stats()
-		if !drainedAny && st.BacklogSize == 0 && st.InProgCount == 0 {
-			break
+	oracle.verifyParity(t, "quiescence(pre-drain)", sh, now)
+	preDrainStats := tbl.Stats()
+	if preDrainStats.InProgCount != 0 {
+		t.Fatalf("quiescence(pre-drain): expected 0 in-progress items, got %d", preDrainStats.InProgCount)
+	}
+	if preDrainStats.BacklogSize != int64(len(oracle.items)) {
+		t.Fatalf("quiescence(pre-drain): BacklogSize=%d != claimable oracle items=%d",
+			preDrainStats.BacklogSize, len(oracle.items))
+	}
+
+	// Drain every pointer and verify exact ascending (AtMS, ItemIDHash) order,
+	// exact ItemID, exact Payload, exact Attempt/ScavengeCount/ProvisionalExpiries,
+	// and exact claimable count matching preDrainStats.BacklogSize.
+	var totalClaimedDuringDrain int64
+	for _, ptr := range ptrs {
+		var wantOrder []*e2eOracleItem
+		for _, it := range oracle.items {
+			if it.Pointer == ptr {
+				wantOrder = append(wantOrder, it)
+			}
 		}
+		sort.Slice(wantOrder, func(i, j int) bool {
+			if wantOrder[i].AtMS != wantOrder[j].AtMS {
+				return wantOrder[i].AtMS < wantOrder[j].AtMS
+			}
+			return wantOrder[i].ItemIDHash < wantOrder[j].ItemIDHash
+		})
+
+		gotIdx := 0
+		for {
+			c, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+				Pointer:    ptr,
+				MaxItems:   32,
+				LeaseTTLMS: 60_000,
+				ClientID:   "quiescence-drainer",
+			})
+			if err != nil {
+				t.Fatalf("quiescence ClaimBatch: %v", err)
+			}
+			if len(c.Items) == 0 {
+				break
+			}
+			for _, it := range c.Items {
+				if oracle.canceledItems[it.ItemIDHash] {
+					t.Fatalf("quiescence: canceled item %x was claimed!", it.ItemIDHash)
+				}
+				if oracle.acked[it.ItemIDHash] {
+					t.Fatalf("quiescence: duplicate claim/ack for item %x!", it.ItemIDHash)
+				}
+				if gotIdx >= len(wantOrder) {
+					t.Fatalf("quiescence: pointer %+v claimed extra item %x beyond wantOrder(%d)", ptr, it.ItemIDHash, len(wantOrder))
+				}
+				want := wantOrder[gotIdx]
+				gotIdx++
+				if it.ItemIDHash != want.ItemIDHash || it.AtMS != want.AtMS {
+					t.Fatalf("quiescence: pointer %+v claim order mismatch at idx %d: got(id=%q hash=%x at=%d) want(id=%q hash=%x at=%d)",
+						ptr, gotIdx-1, it.ItemID, it.ItemIDHash, it.AtMS, want.ItemID, want.ItemIDHash, want.AtMS)
+				}
+				if !bytes.Equal(want.ItemID, it.ItemID) {
+					t.Fatalf("quiescence: ItemID mismatch for %x: got %q want %q", it.ItemIDHash, it.ItemID, want.ItemID)
+				}
+				if !bytes.Equal(want.Payload, it.Payload) {
+					t.Fatalf("quiescence: payload mismatch for %x: got %q want %q", it.ItemIDHash, it.Payload, want.Payload)
+				}
+				if it.GroupID != want.GroupID || it.EnqueueLSN != want.EnqueueLSN ||
+					it.Attempt != want.Attempt || it.ScavengeCount != want.ScavengeCount ||
+					it.ProvisionalExpiries != want.ProvisionalExpiries {
+					t.Fatalf("quiescence: item %x revision mismatch: got(lsn=%d att=%d scav=%d pexp=%d) want(lsn=%d att=%d scav=%d pexp=%d)",
+						it.ItemIDHash,
+						it.EnqueueLSN, it.Attempt, it.ScavengeCount, it.ProvisionalExpiries,
+						want.EnqueueLSN, want.Attempt, want.ScavengeCount, want.ProvisionalExpiries)
+				}
+				if err := tbl.AckLease(ctx, AckLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					ClientID:   "quiescence-drainer",
+				}); err != nil {
+					t.Fatalf("quiescence AckLease: %v", err)
+				}
+				oracle.acked[it.ItemIDHash] = true
+				oracle.totalAcked++
+				totalClaimedDuringDrain++
+				delete(oracle.items, it.ItemIDHash)
+			}
+		}
+		if gotIdx != len(wantOrder) {
+			t.Fatalf("quiescence: pointer %+v claimed %d items, want %d", ptr, gotIdx, len(wantOrder))
+		}
+	}
+	if totalClaimedDuringDrain != preDrainStats.BacklogSize {
+		t.Fatalf("quiescence: actual claimable jobs (%d) != pre-drain BacklogSize (%d)",
+			totalClaimedDuringDrain, preDrainStats.BacklogSize)
 	}
 
 	// Exact oracle conservation: every committed non-canceled item completed, zero
@@ -939,10 +1113,11 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	if _, err := cold.DefragStep(ctx, now+120_000, tombCheck); err != nil {
 		t.Fatalf("quiescence DefragStep: %v", err)
 	}
-	if pLSN := w.PersistedCommittedLSN(shardID); pLSN > 0 {
-		if _, _, err := tbl.SpillAndCheckpoint(ctx, pLSN); err != nil {
-			t.Fatalf("quiescence final SpillAndCheckpoint: %v", err)
-		}
+	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("quiescence final FlushAndCheckpoint: %v", err)
+	}
+	if err := sh.ReclaimWAL(ctx); err != nil {
+		t.Fatalf("quiescence final ReclaimWAL: %v", err)
 	}
 
 	// Verify final Table + ColdQueueStore FDB-style Quiescence Conservation!

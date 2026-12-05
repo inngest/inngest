@@ -196,6 +196,14 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		}
 		newSeg, err := s.writeCompactedSharedSlotLocked(orig, res.surviving)
 		if newSeg != nil {
+			// Re-verify orig wasn't concurrently consumed/retired while writeCompactedSharedSlotLocked unlocked s.mu.
+			if !orig.live || orig.consumedIdx != res.snap.consumedIdx || s.blocks[blockID] != meta {
+				s.retireSegLocked(newSeg)
+				meta.ReadPins--
+				s.maybeRecycleDeferredLocked(meta)
+				s.mu.Unlock()
+				return false, err
+			}
 			s.replaceSegLocked(orig, newSeg)
 			orig.live = false
 			meta.Slots[res.snap.slotIdx] = nil
@@ -323,20 +331,42 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 	if err != nil {
 		if newSeg != nil {
-			// Slot data is already durable and recorded in destination meta.Slots;
-			// complete pointer swap so destination slot is never orphaned.
-			s.replaceSegLocked(orig, newSeg)
-			orig.live = false
-			meta.Seg = nil
-			meta.ReadPins--
-			s.freeBlockLocked(blockID, true)
+			// Re-check whether orig is still unchanged before swapping.
+			if curMeta, exists := s.blocks[blockID]; exists && curMeta == meta && orig.live && orig.consumedIdx == snapConsumed {
+				// Slot data is already durable and recorded in destination meta.Slots;
+				// complete pointer swap so destination slot is never orphaned.
+				s.replaceSegLocked(orig, newSeg)
+				orig.live = false
+				meta.Seg = nil
+				meta.ReadPins--
+				s.freeBlockLocked(blockID, true)
+			} else {
+				s.retireSegLocked(newSeg)
+				if curMeta, exists := s.blocks[blockID]; exists && curMeta == meta {
+					meta.ReadPins--
+					s.maybeRecycleDeferredLocked(meta)
+				}
+			}
 			s.mu.Unlock()
 			return false, err
 		}
-		meta.ReadPins--
-		s.maybeRecycleDeferredLocked(meta)
+		if curMeta, exists := s.blocks[blockID]; exists && curMeta == meta {
+			meta.ReadPins--
+			s.maybeRecycleDeferredLocked(meta)
+		}
 		s.mu.Unlock()
 		return false, err
+	}
+
+	// Re-check orig wasn't concurrently consumed/retired while writing replacement off s.mu.
+	if curMeta, exists := s.blocks[blockID]; !exists || curMeta != meta || meta.State != BlockStateSealed || meta.PinnedCount > 0 || !orig.live || orig.consumedIdx != snapConsumed {
+		s.retireSegLocked(newSeg)
+		if exists && curMeta == meta {
+			meta.ReadPins--
+			s.maybeRecycleDeferredLocked(meta)
+		}
+		s.mu.Unlock()
+		return false, nil
 	}
 
 	s.replaceSegLocked(orig, newSeg)
@@ -453,43 +483,16 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 		Flags:         slotFlags,
 	})
 
-	h, err := s.acquireHandle(w.blockID)
-	if err != nil {
-		return nil, err
+	destMeta, ok := s.blocks[w.blockID]
+	if !ok {
+		return nil, ErrNeedsCatchup
 	}
-	slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
-	if err := s.pwriteFull(h.file, buf, slotOff); err != nil {
-		s.releaseHandle(h)
-		return nil, err
-	}
-	if w.needsRewrite && w.syncedSlot < slotIdx {
-		tmpBuf := make([]byte, SharedSlotSize)
-		for slot := w.syncedSlot; slot < slotIdx; slot++ {
-			off := int64(PageSize) + int64(slot)*SharedSlotSize
-			if _, rerr := s.preadFull(h.file, tmpBuf, off); rerr != nil {
-				s.releaseHandle(h)
-				return nil, rerr
-			}
-			if werr := s.pwriteFull(h.file, tmpBuf, off); werr != nil {
-				s.releaseHandle(h)
-				return nil, werr
-			}
-		}
-	}
-	// Fdatasync destination BEFORE caller recycles the source block (crash-atomic!).
-	if err := s.io.Fdatasync(h.file); err != nil {
-		w.needsRewrite = true
-		s.releaseHandle(h)
-		return nil, err
-	}
-	w.needsRewrite = false
-	s.bytesWritten += SharedSlotSize
 
 	lsnSpan := uint32(slotDirLSNSpanMax)
 	if maxLSN >= minLSN && maxLSN-minLSN < slotDirLSNSpanMax {
 		lsnSpan = uint32(maxLSN - minLSN)
 	}
-	w.entries[slotIdx] = SlotDirEntry{
+	newEntry := SlotDirEntry{
 		OwnerKind:     orig.ownerKind,
 		LaneOrLevel:   laneOrLevel,
 		VShard:        orig.vshard,
@@ -504,7 +507,100 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 		MaxEnqueueLSN: maxLSN,
 		LSNSpan:       lsnSpan,
 	}
-	w.nextSlot++
+
+	shouldSeal := slotIdx+1 >= SharedSlotsPerBlock
+	needsRewrite := w.needsRewrite
+	syncedSlot := w.syncedSlot
+	destBlockID := w.blockID
+	slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
+	var dirPage [PageSize]byte
+	if shouldSeal {
+		var dirFlags uint16
+		if parked {
+			dirFlags = uint16(BlockFlagParked)
+		}
+		var dirEntries [SharedSlotsPerBlock]SlotDirEntry
+		copy(dirEntries[:slotIdx], w.entries[:slotIdx])
+		dirEntries[slotIdx] = newEntry
+		dirPage = encodeSlotDirPage(w.blockEpoch, dirFlags, dirEntries[:slotIdx+1])
+	}
+
+	w.ioBusy = true
+	ioDone := make(chan struct{})
+	w.ioDone = ioDone
+	destMeta.ReadPins++
+	s.mu.Unlock()
+
+	var slotSynced bool
+	var dirSynced bool
+	var syncFailed bool
+	var ioErr error
+	h, err := s.acquireHandle(destBlockID)
+	if err != nil {
+		ioErr = err
+	} else {
+		ioErr = s.pwriteFull(h.file, buf, slotOff)
+		if ioErr == nil && needsRewrite && syncedSlot < slotIdx {
+			tmpBuf := make([]byte, SharedSlotSize)
+			for slot := syncedSlot; slot < slotIdx; slot++ {
+				off := int64(PageSize) + int64(slot)*SharedSlotSize
+				if _, rerr := s.preadFull(h.file, tmpBuf, off); rerr != nil {
+					ioErr = rerr
+					break
+				}
+				if werr := s.pwriteFull(h.file, tmpBuf, off); werr != nil {
+					ioErr = werr
+					break
+				}
+			}
+		}
+		// Fdatasync destination BEFORE caller recycles the source block (crash-atomic!).
+		if ioErr == nil {
+			if serr := s.io.Fdatasync(h.file); serr != nil {
+				ioErr = serr
+				syncFailed = true
+			} else {
+				slotSynced = true
+			}
+		}
+		if ioErr == nil && shouldSeal {
+			if werr := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); werr != nil {
+				ioErr = werr
+			} else if serr := s.io.Fdatasync(h.file); serr != nil {
+				ioErr = serr
+				syncFailed = true
+			} else {
+				dirSynced = true
+			}
+		}
+		s.releaseHandle(h)
+	}
+
+	s.mu.Lock()
+	w.ioBusy = false
+	w.ioDone = nil
+	close(ioDone)
+
+	curDestMeta, destExists := s.blocks[destBlockID]
+	if destExists && curDestMeta == destMeta && curDestMeta.ReadPins > 0 {
+		curDestMeta.ReadPins--
+	}
+	if !destExists || curDestMeta != destMeta {
+		return nil, ErrNeedsCatchup
+	}
+
+	if !slotSynced {
+		if syncFailed {
+			w.needsRewrite = true
+		}
+		s.maybeRecycleDeferredLocked(curDestMeta)
+		return nil, ioErr
+	}
+
+	w.needsRewrite = false
+	s.bytesWritten += SharedSlotSize
+	w.entries[slotIdx] = newEntry
+	w.nextSlot = slotIdx + 1
 	for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
 		if w.entries[slot].MaxEnqueueLSN > s.maxPersistedLSN {
 			s.maxPersistedLSN = w.entries[slot].MaxEnqueueLSN
@@ -512,8 +608,8 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 	}
 	w.syncedSlot = w.nextSlot
 
-	// Record slot in meta.Slots BEFORE sealing Page 1023 so a Page-1023 write/fsync
-	// error on slot 61 never orphans slot 61.
+	// Record slot in meta.Slots BEFORE handling Page 1023 seal result so a
+	// Page-1023 write/fsync error on slot 61 never orphans slot 61.
 	newSeg := &coldSegRef{
 		blockID:       w.blockID,
 		blockEpoch:    w.blockEpoch,
@@ -538,58 +634,53 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 		sealed:        true,
 		live:          true,
 	}
-	if m, ok := s.blocks[w.blockID]; ok {
-		m.Slots[slotIdx] = newSeg
-		m.TotalSlots++
-		m.LiveSlots++
-		m.TotalItems += int32(len(items))
-		m.LiveItems += int32(len(items))
-		m.ValidBytes += int64(payloadLen)
-		if minAtMS < m.MinAtMS {
-			m.MinAtMS = minAtMS
-		}
-		if maxAtMS > m.MaxAtMS {
-			m.MaxAtMS = maxAtMS
-		}
-		if minGroupTS < m.MinGroupTS {
-			m.MinGroupTS = minGroupTS
-		}
-		if maxGroupTS > m.MaxGroupTS {
-			m.MaxGroupTS = maxGroupTS
-		}
-		if minLSN < m.MinEnqueueLSN {
-			m.MinEnqueueLSN = minLSN
-		}
-		if maxLSN > m.MaxEnqueueLSN {
-			m.MaxEnqueueLSN = maxLSN
-		}
+	curDestMeta.Slots[slotIdx] = newSeg
+	curDestMeta.TotalSlots++
+	curDestMeta.LiveSlots++
+	curDestMeta.TotalItems += int32(len(items))
+	curDestMeta.LiveItems += int32(len(items))
+	curDestMeta.ValidBytes += int64(payloadLen)
+	if minAtMS < curDestMeta.MinAtMS {
+		curDestMeta.MinAtMS = minAtMS
+	}
+	if maxAtMS > curDestMeta.MaxAtMS {
+		curDestMeta.MaxAtMS = maxAtMS
+	}
+	if minGroupTS < curDestMeta.MinGroupTS {
+		curDestMeta.MinGroupTS = minGroupTS
+	}
+	if maxGroupTS > curDestMeta.MaxGroupTS {
+		curDestMeta.MaxGroupTS = maxGroupTS
+	}
+	if minLSN < curDestMeta.MinEnqueueLSN {
+		curDestMeta.MinEnqueueLSN = minLSN
+	}
+	if maxLSN > curDestMeta.MaxEnqueueLSN {
+		curDestMeta.MaxEnqueueLSN = maxLSN
 	}
 
-	if w.nextSlot >= SharedSlotsPerBlock {
-		var dirFlags uint16
-		if parked {
-			dirFlags = uint16(BlockFlagParked)
-		}
-		dirPage := encodeSlotDirPage(w.blockEpoch, dirFlags, w.entries[:w.nextSlot])
-		if err := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); err != nil {
-			s.releaseHandle(h)
-			return newSeg, err
-		}
-		if err := s.io.Fdatasync(h.file); err != nil {
-			w.needsRewrite = true
-			s.releaseHandle(h)
-			return newSeg, err
-		}
-		s.bytesWritten += PageSize
-		if m, ok := s.blocks[w.blockID]; ok {
-			m.State = BlockStateSealed
-		}
-		ak := sharedActiveKey{vshard: orig.vshard, parked: parked}
-		if s.activeShared[ak] == w {
-			delete(s.activeShared, ak)
+	if shouldSeal {
+		if dirSynced {
+			s.bytesWritten += PageSize
+			if curDestMeta.State == BlockStateActive {
+				curDestMeta.State = BlockStateSealed
+			}
+			ak := sharedActiveKey{vshard: orig.vshard, parked: parked}
+			if s.activeShared[ak] == w {
+				delete(s.activeShared, ak)
+			}
+		} else {
+			if syncFailed {
+				w.needsRewrite = true
+			}
+			s.maybeRecycleDeferredLocked(curDestMeta)
+			return newSeg, ioErr
 		}
 	}
-	s.releaseHandle(h)
+	s.maybeRecycleDeferredLocked(curDestMeta)
+	if err := s.checkOpenLocked(); err != nil {
+		return newSeg, err
+	}
 	return newSeg, nil
 }
 
@@ -597,6 +688,23 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	if orig.ownerKind == SlotOwnerFIFO && orig.lane == LanePriority && len(items) > 1 {
 		sort.Slice(items, func(i, j int) bool { return comparePriorityItems(items[i], items[j]) })
 	}
+
+	for s.allocatedDedicatedBufs >= s.maxDedicatedBuffers {
+		if err := s.evictOneDedicatedLocked(); err != nil {
+			return nil, err
+		}
+	}
+	s.allocatedDedicatedBufs++
+	reserved := true
+	defer func() {
+		if reserved {
+			if s.allocatedDedicatedBufs > 0 {
+				s.allocatedDedicatedBufs--
+			}
+			s.notifyDedicatedWaitLocked()
+		}
+	}()
+
 	hdr := BlockHeader{
 		BlockType:   BlockTypeFIFODedicated,
 		LaneID:      orig.lane,
@@ -627,7 +735,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	}
 	meta.Seg = seg
 	db := newDedicatedBuf(SlotOwnerFIFO, orig.vshard, orig.ptr, orig.lane, 0, 0, meta, seg)
-	s.allocatedDedicatedBufs++
+	reserved = false
 
 	for _, it := range items {
 		_, ok, err := s.appendToDedicatedLocked(db, it)
