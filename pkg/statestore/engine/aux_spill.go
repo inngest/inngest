@@ -1085,9 +1085,13 @@ func (s *auxSpillStore) compactPrefix(kind uint16, k int, nowMS int64) (bool, er
 	// crash or reordered unlink can never remove a newer release tombstone
 	// while an older active segment remains.
 	needsSync := false
+	var firstRmErr error
 	for i, seg := range retired {
 		rmErr := s.fs.Remove(seg.name)
 		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if firstRmErr == nil {
+				firstRmErr = fmt.Errorf("statestore/engine: remove compacted aux spill %s: %w", seg.name, rmErr)
+			}
 			if droppedReleased {
 				break
 			}
@@ -1107,6 +1111,9 @@ func (s *auxSpillStore) compactPrefix(kind uint16, k int, nowMS int64) (bool, er
 		if err := s.fs.SyncDir(); err != nil {
 			return true, fmt.Errorf("statestore/engine: sync dir after aux spill compaction: %w", err)
 		}
+	}
+	if firstRmErr != nil {
+		return true, firstRmErr
 	}
 	return true, nil
 }
@@ -1365,6 +1372,9 @@ func (s *auxSpillStore) insertSegment(seg *auxSpillSegment) {
 		s.idemGen.Add(1)
 	} else {
 		s.claimSegs = insertSegmentDesc(s.claimSegs, seg)
+		if seg.maxToken > s.maxClaimToken {
+			s.maxClaimToken = seg.maxToken
+		}
 		s.claimGen.Add(1)
 	}
 }
@@ -1390,10 +1400,13 @@ func (s *auxSpillStore) ClaimGen() uint64 {
 	return s.claimGen.Load()
 }
 
-// MaxClaimToken returns the highest finalization claim token recovered from
-// unexpired spilled claim segments on open.
+// MaxClaimToken returns the highest finalization claim token recorded across
+// unexpired spilled claim segments.
 func (s *auxSpillStore) MaxClaimToken() uint64 {
-	return s.maxClaimToken
+	s.mu.RLock()
+	v := s.maxClaimToken
+	s.mu.RUnlock()
+	return v
 }
 
 // MayContainIdem performs a pure-RAM Bloom + expiry pre-check under s.mu.RLock()

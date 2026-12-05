@@ -787,6 +787,14 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if e.snapshotInstalling.Load() {
+		return ErrFenced
+	}
+	if len(recs) > 0 {
+		if err := e.validateReplicatedPayloads(recs); err != nil {
+			return err
+		}
+	}
 
 	hasEligiblePending := len(e.pendingReplicated) > 0 &&
 		(e.pendingReplicated[0].Type == wal.RecShardReset || e.pendingReplicated[0].LSN <= leaderCommittedLSN)
@@ -835,9 +843,16 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 			e.lifecycleMu.RUnlock(0)
 			return ErrEngineClosed
 		}
+		if e.snapshotInstalling.Load() {
+			e.lifecycleMu.RUnlock(0)
+			return ErrFenced
+		}
 		var walErr error
 		if e.wal != nil {
-			walErr = e.appendReplicatedToWALLocked(recs)
+			walErr = e.validateReplicatedWALChainLocked(recs)
+			if walErr == nil {
+				walErr = e.appendReplicatedToWALLocked(recs)
+			}
 		}
 		if walErr == nil {
 			// Step 2: Queue durably persisted records in strict order and
@@ -874,6 +889,9 @@ func (e *Engine) FlushPendingReplicated() error {
 	defer e.applyMu.Unlock()
 	if e.closed.Load() {
 		return ErrEngineClosed
+	}
+	if e.snapshotInstalling.Load() {
+		return ErrFenced
 	}
 	if len(e.pendingReplicated) > 0 {
 		e.beginApplyingBatch(e.pendingReplicated)
@@ -1033,6 +1051,9 @@ func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 }
 
 func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
+	if e.snapshotInstalling.Load() {
+		return ErrFenced
+	}
 	// Materialize any claim ops parked during WAL recovery whose LSNs are now
 	// covered by leaderCommittedLSN before applying newer replicated records.
 	if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].Type != wal.RecShardReset {
@@ -1068,6 +1089,10 @@ func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
 		if e.closed.Load() {
 			e.consumePendingLocked(applied)
 			return ErrEngineClosed
+		}
+		if e.snapshotInstalling.Load() {
+			e.consumePendingLocked(applied)
+			return ErrFenced
 		}
 		if err := e.applyWALRecord(ctx, rec, e.catchupColdFlushedLSN, nil, nil, false, false); err != nil {
 			e.consumePendingLocked(applied)
@@ -1113,6 +1138,145 @@ func (e *Engine) consumePendingLocked(n int) {
 	}
 	e.pendingReplicated = e.pendingReplicated[:rem]
 	e.syncPendingMinLSNLocked()
+}
+
+func (e *Engine) validateReplicatedPayloads(recs []wal.Record) error {
+	seenReset := false
+	for _, rec := range recs {
+		if rec.ShardID != e.shardID {
+			continue
+		}
+		if seenReset {
+			return fmt.Errorf("%w: trailing record after shard reset at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+		}
+		if rec.Type == wal.RecShardReset {
+			seenReset = true
+			continue
+		}
+		if err := validateWALRecordPayload(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateWALRecordPayload(rec wal.Record) error {
+	switch rec.Type {
+	case 0:
+		return fmt.Errorf("%w: zero record type at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+	case wal.RecShardReset, wal.RecShardTruncate:
+		return nil
+	case wal.RecTermBarrier:
+		_, err := wal.DecodeTermBarrier(rec.Payload)
+		return err
+	case wal.RecCheckpoint:
+		_, _, err := decodeWALCheckpoint(rec.Payload)
+		return err
+	case wal.RecClaimFinalization:
+		_, _, _, err := decodeWALClaimFinalization(rec.Payload)
+		return err
+	case wal.RecReleaseFinalization:
+		_, _, err := decodeWALReleaseFinalization(rec.Payload)
+		return err
+	case wal.RecCreateRun:
+		_, err := decodeWALCreateRun(rec.Payload)
+		return err
+	case wal.RecSaveStep:
+		_, err := decodeWALSaveStep(rec.Payload)
+		return err
+	case wal.RecSavePending:
+		_, err := decodeWALSavePending(rec.Payload)
+		return err
+	case wal.RecUpdateMeta:
+		_, err := decodeWALUpdateMeta(rec.Payload)
+		return err
+	case wal.RecIncrementMetaSize:
+		_, err := decodeWALIncrementMetaSize(rec.Payload)
+		return err
+	case wal.RecDeleteRun:
+		_, err := decodeWALDeleteRun(rec.Payload)
+		return err
+	case wal.RecDeferOp:
+		_, err := decodeWALSubRecordOp(rec.Payload)
+		return err
+	case wal.RecInboxOp:
+		_, err := decodeWALMailboxOp(rec.Payload)
+		return err
+	case wal.RecMigrateRun:
+		_, err := decodeWALMigrateRun(rec.Payload)
+		return err
+	default:
+		return nil
+	}
+}
+
+// validateReplicatedWALChainLocked pre-validates LSN monotonicity, term
+// invariants, and the per-shard PrefixHash chain across recs before any record
+// in the batch is staged into the local WAL, preventing partial-batch WAL
+// appends from diverging from in-memory pendingReplicated state.
+func (e *Engine) validateReplicatedWALChainLocked(recs []wal.Record) error {
+	prevSt, _ := e.wal.ShardState(e.shardID)
+	perShardLSN := e.wal.PerShardLSN()
+	globalLSN := e.wal.StagedLSN()
+	havePrev := e.wal.ShardStagedLSN(e.shardID) == prevSt.DurableLSN
+
+	for _, rec := range recs {
+		if rec.ShardID != e.shardID {
+			continue
+		}
+		if rec.Type == wal.RecShardReset || rec.Type == wal.RecShardTruncate {
+			prevSt = wal.ShardState{
+				ShardID:    e.shardID,
+				LastTerm:   rec.Term,
+				DurableLSN: rec.LSN,
+				PrefixHash: rec.PrefixHash,
+			}
+			havePrev = true
+			continue
+		}
+		if !havePrev {
+			continue
+		}
+		if rec.LSN > 0 {
+			if perShardLSN {
+				if rec.LSN <= prevSt.DurableLSN {
+					return fmt.Errorf("%w: shard %d got %d, last %d", wal.ErrNonMonotonicLSN, rec.ShardID, rec.LSN, prevSt.DurableLSN)
+				}
+			} else if rec.LSN <= globalLSN {
+				return fmt.Errorf("%w: got %d, last %d", wal.ErrNonMonotonicLSN, rec.LSN, globalLSN)
+			}
+		}
+		if rec.Type == wal.RecTermBarrier {
+			tb, err := wal.DecodeTermBarrier(rec.Payload)
+			if err != nil {
+				return err
+			}
+			if tb.Term != rec.Term || tb.Term <= prevSt.LastTerm || tb.PrevTerm != prevSt.LastTerm || tb.PrevLSN != prevSt.DurableLSN {
+				return fmt.Errorf("%w: shard %d record term %d barrier %+v, shard last term %d last lsn %d",
+					wal.ErrInvalidTermBarrier, rec.ShardID, rec.Term, tb, prevSt.LastTerm, prevSt.DurableLSN)
+			}
+		} else if rec.Term < prevSt.LastTerm {
+			return fmt.Errorf("%w: shard %d term %d, last term %d", wal.ErrStaleTerm, rec.ShardID, rec.Term, prevSt.LastTerm)
+		}
+		if rec.LSN > 0 {
+			expectedHash := wal.NextPrefixHash(prevSt.PrefixHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+			if rec.PrefixHash != 0 && rec.PrefixHash != expectedHash {
+				return fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x",
+					wal.ErrPrefixHashMismatch, rec.ShardID, rec.LSN, rec.PrefixHash, expectedHash)
+			}
+			prevSt.DurableLSN = rec.LSN
+			prevSt.PrefixHash = expectedHash
+			if !perShardLSN {
+				globalLSN = rec.LSN
+			}
+		} else {
+			havePrev = false
+		}
+		if rec.Term > prevSt.LastTerm {
+			prevSt.LastTerm = rec.Term
+		}
+	}
+	return nil
 }
 
 func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
@@ -1332,7 +1496,7 @@ func (e *Engine) applyWALRecord(
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
 		}
-		if err == nil && expiresAtMS > 0 && len(dec.Req.Keys.LocalKeys) > 0 {
+		if (err == nil || errors.Is(err, statestore.ErrAlreadyExists)) && expiresAtMS > 0 && len(dec.Req.Keys.LocalKeys) > 0 {
 			if !holdLifecycle {
 				e.lifecycleMu.RLock(0)
 				defer e.lifecycleMu.RUnlock(0)
@@ -1857,7 +2021,7 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if e.snapshotInstalling.Load() {
+		if e.persistencePaused() {
 			return ErrFenced
 		}
 		if e.applyingBatch.Load() > 0 {
@@ -2226,6 +2390,9 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
+	if snapLSN > 0 && e.commitTrackingEnabled.Load() && e.committedLSN.Load() < snapLSN {
+		return nil, ErrFenced
+	}
 
 	var (
 		blocks    []cold.BlockFileInfo
@@ -2388,10 +2555,12 @@ func RemoveInstallMarker(fs sys.FileStore) error {
 // drains any in-flight maintenance passes, writes a durable crash marker
 // ("install.inprogress"), and deletes all local cold block files and aux spill
 // segment files so incoming raw catchup snapshot files can be written cleanly.
-// Background maintenance remains paused until ResetFromColdSnapshot succeeds
-// or AbortSnapshotInstall is called.
+// Background maintenance and WAL reclamation remain paused until
+// ResetFromColdSnapshot succeeds.
 func (e *Engine) WipeColdAndAuxForInstall() error {
 	e.snapshotInstalling.Store(true)
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	e.lifecycleMu.LockAll()
 	defer e.lifecycleMu.UnlockAll()
 	if e.closed.Load() {
@@ -2420,9 +2589,37 @@ func (e *Engine) WipeColdAndAuxForInstall() error {
 	return nil
 }
 
-// AbortSnapshotInstall resumes background maintenance and cold/aux flushes
-// after a failed or aborted catchup snapshot installation.
+// AbortSnapshotInstall cleans up a failed or aborted catchup snapshot
+// installation by re-wiping any partially transferred cold/aux files while
+// preserving the install.inprogress marker and NeedsCatchup latch so
+// maintenance, flushes, and WAL reclamation stay paused until
+// ResetFromColdSnapshot succeeds.
 func (e *Engine) AbortSnapshotInstall() {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	e.lifecycleMu.LockAll()
+	defer e.lifecycleMu.UnlockAll()
+	if e.closed.Load() {
+		e.snapshotInstalling.Store(false)
+		return
+	}
+	if e.snapshotInstalling.Load() || e.needsCatchup.Load() {
+		e.needsCatchup.Store(true)
+		if e.cold != nil {
+			if err := e.cold.Wipe(); err != nil {
+				slog.Error("statestore: failed to wipe cold store during aborted snapshot install",
+					"shard_id", e.shardID, "err", err)
+			}
+		}
+		e.coldMaxFlushedLSN.Store(0)
+		if e.auxSpill != nil {
+			if err := e.auxSpill.Wipe(); err != nil {
+				slog.Error("statestore: failed to wipe aux spill store during aborted snapshot install",
+					"shard_id", e.shardID, "err", err)
+			}
+		}
+		e.auxSpillMaxLSN.Store(0)
+	}
 	e.snapshotInstalling.Store(false)
 }
 
@@ -2870,7 +3067,7 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return 0, nil
 	}
 	lcLocked := false
@@ -2893,7 +3090,7 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 	if err := lockLC(); err != nil {
 		return 0, err
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return 0, nil
 	}
 	if e.wal != nil {
@@ -2965,6 +3162,9 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 			}
 			if err := lockLC(); err != nil {
 				return flushedTotal, err
+			}
+			if e.persistencePaused() {
+				return flushedTotal, nil
 			}
 		}
 	}

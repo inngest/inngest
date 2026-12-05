@@ -2692,6 +2692,127 @@ func TestAuxSpillFullCompactionSyncDirErrorStopsBeforeUnlinkingNewerTombstones(t
 // BenchmarkAuxSpillMayContainParallel probes 28 live idem segments from
 // GOMAXPROCS goroutines with keys that are not in the store.  this is the
 // check Create runs under an idempotency stripe lock.
+func TestAuxSpillInsertAdvancesMaxClaimToken(t *testing.T) {
+	t.Run("insert_advances_monotonically_without_compaction_or_reopen", func(t *testing.T) {
+		rng := sim.NewRand(9821)
+		baseMS := int64(1_700_000_000_000)
+		expMS := baseMS + 2*auxSpillHourBucketMS
+		clock := sim.NewSimClock(time.UnixMilli(baseMS))
+		simFS := sim.NewSimFS(rng)
+
+		store, err := openAuxSpillStore(simFS, clock)
+		if err != nil {
+			t.Fatalf("openAuxSpillStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		if got := store.MaxClaimToken(); got != 0 {
+			t.Fatalf("initial MaxClaimToken = %d, want 0", got)
+		}
+
+		k1 := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k1, Token: 42, ExpiresAtMS: expMS},
+		}); err != nil {
+			t.Fatalf("SpillClaims(42): %v", err)
+		}
+		if got := store.MaxClaimToken(); got != 42 {
+			t.Fatalf("MaxClaimToken after first SpillClaims = %d, want 42", got)
+		}
+
+		// Lower token must not regress MaxClaimToken.
+		k2 := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k2, Token: 17, ExpiresAtMS: expMS},
+		}); err != nil {
+			t.Fatalf("SpillClaims(17): %v", err)
+		}
+		if got := store.MaxClaimToken(); got != 42 {
+			t.Fatalf("MaxClaimToken regressed to %d after lower token, want 42", got)
+		}
+
+		// Higher token advances MaxClaimToken immediately.
+		k3 := makeRandomDigest(rng)
+		if err := store.SpillClaims([]spilledClaimEntry{
+			{Key: k3, Token: 99, ExpiresAtMS: expMS, IsReleased: true},
+		}); err != nil {
+			t.Fatalf("SpillClaims(99): %v", err)
+		}
+		if got := store.MaxClaimToken(); got != 99 {
+			t.Fatalf("MaxClaimToken after higher token = %d, want 99", got)
+		}
+	})
+
+	t.Run("compact_prefix_returns_remove_error", func(t *testing.T) {
+		for _, droppedReleased := range []bool{false, true} {
+			name := "active_only"
+			if droppedReleased {
+				name = "dropped_released"
+			}
+			t.Run(name, func(t *testing.T) {
+				rng := sim.NewRand(9822)
+				baseMS := int64(1_700_000_000_000)
+				expMS := baseMS + 2*auxSpillHourBucketMS
+				clock := sim.NewSimClock(time.UnixMilli(baseMS))
+				simFS := sim.NewSimFS(rng)
+
+				var failRemove atomic.Bool
+				wrappedFS := &auxSpillRemoveFailFS{
+					FileStore:  simFS,
+					failRemove: &failRemove,
+				}
+				store, err := openAuxSpillStore(wrappedFS, clock)
+				if err != nil {
+					t.Fatalf("openAuxSpillStore: %v", err)
+				}
+				defer func() { _ = store.Close() }()
+
+				k1 := makeRandomDigest(rng)
+				k2 := makeRandomDigest(rng)
+				if err := store.SpillClaims([]spilledClaimEntry{
+					{Key: k1, Token: 10, ExpiresAtMS: expMS},
+				}); err != nil {
+					t.Fatalf("SpillClaims 1: %v", err)
+				}
+				if droppedReleased {
+					if err := store.SpillClaims([]spilledClaimEntry{
+						{Key: k1, Token: 10, ExpiresAtMS: expMS, IsReleased: true},
+						{Key: k2, Token: 20, ExpiresAtMS: expMS},
+					}); err != nil {
+						t.Fatalf("SpillClaims 2 (release): %v", err)
+					}
+				} else {
+					if err := store.SpillClaims([]spilledClaimEntry{
+						{Key: k2, Token: 20, ExpiresAtMS: expMS},
+					}); err != nil {
+						t.Fatalf("SpillClaims 2: %v", err)
+					}
+				}
+
+				failRemove.Store(true)
+				store.writeMu.Lock()
+				err = store.compactPrefixWriteLocked(auxSpillKindClaim, 2, baseMS)
+				store.writeMu.Unlock()
+				if !errors.Is(err, sim.ErrInjectedIO) {
+					t.Fatalf("compactPrefixWriteLocked err = %v, want ErrInjectedIO", err)
+				}
+			})
+		}
+	})
+}
+
+type auxSpillRemoveFailFS struct {
+	sys.FileStore
+	failRemove *atomic.Bool
+}
+
+func (f *auxSpillRemoveFailFS) Remove(name string) error {
+	if f.failRemove.Load() {
+		return sim.ErrInjectedIO
+	}
+	return f.FileStore.Remove(name)
+}
+
 func BenchmarkAuxSpillMayContainParallel(b *testing.B) {
 	rng := sim.NewRand(9600)
 	baseMS := int64(1_700_000_000_000)

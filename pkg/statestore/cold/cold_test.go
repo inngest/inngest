@@ -2496,8 +2496,8 @@ func TestColdRecoverTwoPageBlockBitRot(t *testing.T) {
 		if _, err := st2.Recover(); err != nil {
 			t.Fatalf("Recover(uncommitted zero Page 1) unexpected err = %v", err)
 		}
-		if m, ok := st2.BlockMetaCopy(1); !ok || m.State != cold.BlockFree {
-			t.Fatalf("block 1 meta = (%+v, %v), want BlockFree", m, ok)
+		if m, ok := st2.BlockMetaCopy(1); ok {
+			t.Fatalf("block 1 meta = (%+v, %v), want retired (removed)", m, ok)
 		}
 	})
 }
@@ -4884,8 +4884,8 @@ func TestColdRecoverTornUncommittedJumboStartsCleanly(t *testing.T) {
 			t.Fatalf("recovered %d runs, want 1", len(rec.LiveRuns))
 		}
 		for _, id := range []uint32{10, 11, 12} {
-			if m, ok := st2.BlockMetaCopy(id); !ok || m.State != cold.BlockFree {
-				t.Fatalf("block %d meta = (%+v, %v), want BlockFree", id, m, ok)
+			if m, ok := st2.BlockMetaCopy(id); ok {
+				t.Fatalf("block %d meta = (%+v, %v), want retired (removed)", id, m, ok)
 			}
 		}
 	})
@@ -6470,4 +6470,155 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 		t.Fatalf("ReadRun(M3): %v", err)
 	}
 	assertRunDataEqual(t, got, &want)
+}
+
+func TestColdRecoverDoesNotResetRecycledBlockEpochToOne(t *testing.T) {
+	cases := []struct {
+		name      string
+		writeTorn func(t *testing.T, fs *sim.SimFS, filename string)
+	}{
+		{
+			name: "short_torn_page0_under_2_pages",
+			writeTorn: func(t *testing.T, fs *sim.SimFS, filename string) {
+				t.Helper()
+				f, err := fs.Open(filename)
+				if err != nil {
+					t.Fatalf("Open(%s): %v", filename, err)
+				}
+				torn := make([]byte, cold.PageSize)
+				copy(torn[0:4], []byte("TORN"))
+				if _, err := f.Pwrite(torn, 0); err != nil {
+					t.Fatalf("Pwrite(%s): %v", filename, err)
+				}
+				if err := f.Truncate(cold.PageSize); err != nil {
+					t.Fatalf("Truncate(%s): %v", filename, err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync(%s): %v", filename, err)
+				}
+				_ = f.Close()
+			},
+		},
+		{
+			name: "two_page_torn_page0_zero_page1",
+			writeTorn: func(t *testing.T, fs *sim.SimFS, filename string) {
+				t.Helper()
+				f, err := fs.Open(filename)
+				if err != nil {
+					t.Fatalf("Open(%s): %v", filename, err)
+				}
+				torn := make([]byte, 2*cold.PageSize)
+				copy(torn[0:4], []byte("TORN"))
+				if _, err := f.Pwrite(torn, 0); err != nil {
+					t.Fatalf("Pwrite(%s): %v", filename, err)
+				}
+				if err := f.Truncate(2 * cold.PageSize); err != nil {
+					t.Fatalf("Truncate(%s): %v", filename, err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync(%s): %v", filename, err)
+				}
+				_ = f.Close()
+			},
+		},
+		{
+			name: "jumbo_sized_torn_page0_non_record_page1",
+			writeTorn: func(t *testing.T, fs *sim.SimFS, filename string) {
+				t.Helper()
+				f, err := fs.Open(filename)
+				if err != nil {
+					t.Fatalf("Open(%s): %v", filename, err)
+				}
+				torn := make([]byte, 64<<10)
+				copy(torn[0:4], []byte("TORN"))
+				copy(torn[cold.PageSize:cold.PageSize+8], []byte("JUMBODAT"))
+				if _, err := f.Pwrite(torn, 0); err != nil {
+					t.Fatalf("Pwrite(%s): %v", filename, err)
+				}
+				if err := f.Truncate(int64(len(torn))); err != nil {
+					t.Fatalf("Truncate(%s): %v", filename, err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync(%s): %v", filename, err)
+				}
+				_ = f.Close()
+			},
+		},
+	}
+
+	for ci, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, fs, clk, rng := newTestEnv(t, uint64(98_300+ci))
+
+			// Write a run to block 1 (epoch 1), seal it, delete it, and defrag so
+			// block 1 recycles to BlockEpoch >= 2.
+			run1 := makeRunData(rng, uint64(clk.NowMS()), 1, 256, 128, 128, 256, []int{2048})
+			loc1, err := st.WriteRun(run1)
+			if err != nil {
+				t.Fatalf("WriteRun(run1): %v", err)
+			}
+			block1 := loc1.BlockID()
+			if err := st.SealActiveBlock(); err != nil {
+				t.Fatalf("SealActiveBlock: %v", err)
+			}
+			if _, _, err := st.DeleteRun(run1.RunID, run1.Generation, loc1); err != nil {
+				t.Fatalf("DeleteRun: %v", err)
+			}
+			if _, err := st.FlushTombstones(); err != nil {
+				t.Fatalf("FlushTombstones: %v", err)
+			}
+			if _, err := st.DefragOneBlock(cold.DefragCallbacks{
+				IsLive:            func(ulid.ULID, uint32, cold.ColdLoc) bool { return false },
+				IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return false },
+			}); err != nil {
+				t.Fatalf("DefragOneBlock: %v", err)
+			}
+			metaBefore, ok := st.BlockMetaCopy(block1)
+			if !ok || metaBefore.State != cold.BlockFree || metaBefore.BlockEpoch < 2 {
+				t.Fatalf("recycled block %d meta = (%+v, %v), want BlockFree with BlockEpoch >= 2", block1, metaBefore, ok)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Tear Page 0 of the recycled block file so Recover cannot parse its prior epoch.
+			blockName := fmt.Sprintf("blk-%06d.dat", block1)
+			tc.writeTorn(t, fs, blockName)
+			if err := fs.SyncDir(); err != nil {
+				t.Fatalf("SyncDir: %v", err)
+			}
+
+			st2, rec, err := recoverFresh(t, fs, clk)
+			if err != nil {
+				t.Fatalf("Recover: %v", err)
+			}
+			if len(rec.LiveRuns) != 0 {
+				t.Fatalf("LiveRuns = %d, want 0", len(rec.LiveRuns))
+			}
+
+			// The torn recycled block must be retired (removed) rather than reset to BlockEpoch == 1.
+			if m, exists := st2.BlockMetaCopy(block1); exists {
+				t.Fatalf("torn recycled block %d was kept with meta %+v (epoch=%d), want retired", block1, m, m.BlockEpoch)
+			}
+			names, err := fs.List()
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			for _, name := range names {
+				if name == blockName {
+					t.Fatalf("torn recycled block file %s still exists on disk after Recover", blockName)
+				}
+			}
+
+			// Subsequent writes must allocate a fresh BlockID > block1, never reusing block1@epoch1.
+			run2 := makeRunData(rng, uint64(clk.NowMS()+1), 1, 256, 128, 128, 256, []int{2048})
+			loc2, err := st2.WriteRun(run2)
+			if err != nil {
+				t.Fatalf("WriteRun(run2): %v", err)
+			}
+			if loc2.BlockID() == block1 {
+				t.Fatalf("subsequent WriteRun reused retired torn block %d (loc=%v)", block1, loc2)
+			}
+		})
+	}
 }

@@ -495,6 +495,9 @@ type Engine struct {
 	// completes.
 	snapshotInstalling atomic.Bool
 	needsCatchup       atomic.Bool
+	// coldCloseMu is a leaf lock protecting the cold store pointer between
+	// signalColdClosing (before stopMaintenance) and AbandonAfterCrash's detach.
+	coldCloseMu sync.Mutex
 
 	// Brief write-pause coordination used only when FlushDirtyForSnapshot sees
 	// repeated concurrent uncommitted mutations on a run it must flush.
@@ -696,6 +699,12 @@ func New(opts ...Option) (*Engine, error) {
 				return walStore.ShardDurableLSN(cfg.shardID)
 			}
 			return walStore.DurableLSN()
+		}), cold.OnTombstonesFlushed(func(flushed []cold.TombstoneEntry) {
+			if eng := engRef.Load(); eng != nil {
+				if maxTombLSN := eng.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
+					advanceAtomicMax(&eng.coldMaxFlushedLSN, maxTombLSN)
+				}
+			}
 		}))
 		if usedDataDir {
 			cOpts = append(cOpts, cold.WithDefragMaxBytesPerSec(defaultDataDirDefragMaxBytesPerSec))
@@ -940,11 +949,27 @@ func (e *Engine) stopMaintenance() {
 	e.maintWG.Wait()
 }
 
+// persistencePaused reports whether cold/aux persistence, background
+// maintenance, and WAL reclamation must remain paused because a snapshot
+// install is in progress or local cold/aux state requires catchup.
+func (e *Engine) persistencePaused() bool {
+	return e.snapshotInstalling.Load() || e.needsCatchup.Load()
+}
+
+func (e *Engine) signalColdClosing() {
+	e.coldCloseMu.Lock()
+	c := e.cold
+	e.coldCloseMu.Unlock()
+	if c != nil {
+		c.SignalClosing()
+	}
+}
+
 func (e *Engine) reportMaintErr(err error) {
 	if err == nil || e.maintErrHandler == nil {
 		return
 	}
-	if errors.Is(err, ErrEngineClosed) || errors.Is(err, ErrFenced) || errors.Is(err, cold.ErrNoEligibleBlock) {
+	if errors.Is(err, ErrEngineClosed) || errors.Is(err, ErrFenced) || errors.Is(err, cold.ErrNoEligibleBlock) || errors.Is(err, cold.ErrStoreClosed) {
 		return
 	}
 	e.maintErrHandler(err)
@@ -975,7 +1000,7 @@ func (e *Engine) maintenanceLoop() {
 
 func (e *Engine) runMaintenanceOnce() {
 	stopped := func() bool {
-		if e.closed.Load() || e.snapshotInstalling.Load() || e.fenced.Load() {
+		if e.closed.Load() || e.persistencePaused() || e.fenced.Load() {
 			return true
 		}
 		if e.maintStop == nil {
@@ -1032,7 +1057,7 @@ func (e *Engine) runMaintenanceOnce() {
 			wst := e.WALStats()
 			if e.walRetainedBytes(wst) > e.walCheckpointBudget && wst.SealedSegments == 0 {
 				e.lifecycleMu.RLock(0)
-				if !e.closed.Load() && !e.fenced.Load() && e.wal != nil {
+				if !e.closed.Load() && !e.fenced.Load() && !e.persistencePaused() && e.wal != nil {
 					e.reportMaintErr(e.wal.SealActiveSegment())
 				}
 				e.lifecycleMu.RUnlock(0)
@@ -1058,6 +1083,7 @@ func (e *Engine) runMaintenanceOnce() {
 // after waiting for all in-flight operations to complete. It is idempotent and
 // safe to call concurrently with any Engine method.
 func (e *Engine) Close() error {
+	e.signalColdClosing()
 	e.stopMaintenance()
 	e.broadcastCommitWaiters()
 	e.notifySnapshotPauseChanged()
@@ -1069,7 +1095,7 @@ func (e *Engine) Close() error {
 	if e.closed.Swap(true) {
 		return nil
 	}
-	if e.auxSpill != nil && !e.fenced.Load() && (e.wal == nil || !e.wal.Halted()) && e.hasPendingClaimReleaseOverrides() {
+	if e.auxSpill != nil && !e.fenced.Load() && !e.persistencePaused() && (e.wal == nil || !e.wal.Halted()) && e.hasPendingClaimReleaseOverrides() {
 		e.auxSpillMu.Lock()
 		_ = e.drainPendingClaimReleaseOverridesLocked()
 		e.auxSpillMu.Unlock()
@@ -1127,6 +1153,7 @@ func (e *Engine) Close() error {
 // so crash-recovery tests do not leak virtual memory mappings while preserving
 // true post-crash disk state.
 func (e *Engine) AbandonAfterCrash() {
+	e.signalColdClosing()
 	e.stopMaintenance()
 	e.broadcastCommitWaiters()
 	e.notifySnapshotPauseChanged()
@@ -1141,7 +1168,9 @@ func (e *Engine) AbandonAfterCrash() {
 	// Intentionally detach e.wal, e.cold, and e.auxSpill WITHOUT calling Close()
 	// because Close() flushes and Fdatasyncs pending WAL/tombstone buffers to disk.
 	e.wal = nil
+	e.coldCloseMu.Lock()
 	e.cold = nil
+	e.coldCloseMu.Unlock()
 	e.auxSpill = nil
 	_ = e.index.Close()
 	_ = e.alloc.Close()
@@ -1301,7 +1330,7 @@ func (e *Engine) recordRunAgeAtDelete(runID ulid.ULID, nowMS int64) {
 // whenever any hot aux stripe exceeds 70% occupancy and always pruning expired
 // 24h spill files.
 func (e *Engine) maybeSpillAuxMaintenance() error {
-	if e.auxSpill == nil || e.snapshotInstalling.Load() {
+	if e.auxSpill == nil || e.persistencePaused() {
 		return nil
 	}
 	nowMS := e.nowMS()
@@ -2211,7 +2240,14 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		nextSlot := ent.NextSlot
 		*ent = entry
 		ent.NextSlot = nextSlot
-		sp.syncMeta[reuseSlot] = SlotSyncMeta{FirstUnflushedLSN: walLSN, LastMutLSN: walLSN}
+		firstLSN := walLSN
+		if prev := sp.syncMeta[reuseSlot].FirstUnflushedLSN; prev > 0 && prev < walLSN &&
+			e.commitTrackingEnabled.Load() &&
+			sp.syncMeta[reuseSlot].DeleteLSN > e.committedLSN.Load() &&
+			(rc == nil || (rc.skipTombFlush && walLSN > e.committedLSN.Load())) {
+			firstLSN = prev
+		}
+		sp.syncMeta[reuseSlot] = SlotSyncMeta{FirstUnflushedLSN: firstLSN, LastMutLSN: walLSN}
 		targetSlot = reuseSlot
 	} else {
 		sp.insertNewLocked(bi, slot, entry)

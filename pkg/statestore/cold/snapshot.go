@@ -46,6 +46,11 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 	}
 	defer s.endOp()
 
+	var flushed []TombstoneEntry
+	defer func() {
+		s.notifyTombstonesFlushed(flushed)
+	}()
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -53,7 +58,9 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 		return nil, nil, err
 	}
 
-	if err := s.sealActiveBlockUpToWriteLocked(maxWALlsn, maxWALlsn > 0); err != nil {
+	var err error
+	flushed, err = s.sealActiveBlockUpToWriteLocked(maxWALlsn, maxWALlsn > 0)
+	if err != nil {
 		return nil, nil, err
 	}
 

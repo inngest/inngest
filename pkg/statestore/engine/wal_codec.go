@@ -2019,7 +2019,7 @@ func (e *Engine) FlushWAL() error {
 // recovery replays from that LSN, so the segments that keepReplayBytes keeps
 // for followers add no replay work and no hot memory at startup.
 func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
-	if e.snapshotInstalling.Load() || e.fenced.Load() {
+	if e.persistencePaused() || e.fenced.Load() {
 		return 0, nil
 	}
 	// a replayed release keeps its record pinned until it is applied.
@@ -2031,12 +2031,12 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil || e.snapshotInstalling.Load() || e.fenced.Load() {
+	if e.wal == nil || e.persistencePaused() || e.fenced.Load() {
 		return 0, nil
 	}
 	e.reclaimMu.Lock()
 	defer e.reclaimMu.Unlock()
-	if e.snapshotInstalling.Load() || e.fenced.Load() {
+	if e.persistencePaused() || e.fenced.Load() {
 		return 0, nil
 	}
 
@@ -2055,7 +2055,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	}
 	reclaimPass := func(keepBytes int64, minRequiredCP uint64) (reclaimed int, wroteCkpt bool, ckptLSN uint64, err error) {
 		e.walCkptMu.Lock()
-		if e.snapshotInstalling.Load() || e.fenced.Load() {
+		if e.persistencePaused() || e.fenced.Load() {
 			e.walCkptMu.Unlock()
 			return 0, false, 0, nil
 		}
@@ -2070,7 +2070,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 		}
 
 		commitAndReclaim := func(cutoff uint64) (int, error) {
-			if e.fenced.Load() || e.snapshotInstalling.Load() {
+			if e.fenced.Load() || e.persistencePaused() {
 				return 0, nil
 			}
 			if e.wal.ShardResetGen(e.shardID) != walResetGen {
@@ -2085,7 +2085,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 				map[uint32]uint64{e.shardID: cutoff},
 				expectedGens,
 				func(_ uint32, lsn uint64) (uint64, bool) {
-					if e.fenced.Load() || e.snapshotInstalling.Load() {
+					if e.fenced.Load() || e.persistencePaused() {
 						return 0, false
 					}
 					return lsn, true
@@ -2093,12 +2093,12 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			); err != nil {
 				return 0, err
 			}
-			if e.fenced.Load() || e.snapshotInstalling.Load() || e.wal.ShardResetGen(e.shardID) != walResetGen {
+			if e.fenced.Load() || e.persistencePaused() || e.wal.ShardResetGen(e.shardID) != walResetGen {
 				return 0, nil
 			}
 			return e.wal.ReclaimGuarded(func(shardID uint32) uint64 {
 				if shardID == e.shardID {
-					if e.fenced.Load() || e.snapshotInstalling.Load() {
+					if e.fenced.Load() || e.persistencePaused() {
 						return 0
 					}
 					return cutoff

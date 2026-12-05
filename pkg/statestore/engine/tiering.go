@@ -951,7 +951,7 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return nil
 	}
 	if e.cold == nil {
@@ -969,7 +969,7 @@ func (e *Engine) flushRunWithOpts(
 	minAgeSec uint32,
 ) (bool, error) {
 	for {
-		if e.snapshotInstalling.Load() || e.isRunInApplyingBatch(runID) {
+		if e.persistencePaused() || e.isRunInApplyingBatch(runID) {
 			return false, nil
 		}
 		sp, bi, ok := e.index.tryLockSprig(runID)
@@ -1229,7 +1229,7 @@ func (e *Engine) flushRunsBatch(
 	minAgeSec uint32,
 	stopUnderBytes int64,
 ) (int, error) {
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return 0, nil
 	}
 	type stagedItem struct {
@@ -1483,7 +1483,7 @@ func (e *Engine) FlushAgedRuns() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.cold == nil || e.snapshotInstalling.Load() {
+	if e.cold == nil || e.persistencePaused() {
 		return 0, nil
 	}
 	nowSec := e.nowSec()
@@ -1524,7 +1524,7 @@ func (e *Engine) FlushForPressure() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.cold == nil || e.snapshotInstalling.Load() {
+	if e.cold == nil || e.persistencePaused() {
 		return 0, nil
 	}
 	threshold := int64(float64(e.alloc.ArenaBytes()) * e.highWaterMark)
@@ -1583,7 +1583,7 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil || e.cold == nil || e.walCheckpointBudget <= 0 || e.snapshotInstalling.Load() {
+	if e.wal == nil || e.cold == nil || e.walCheckpointBudget <= 0 || e.persistencePaused() {
 		return 0, nil
 	}
 	wst := e.wal.Stats()
@@ -1665,7 +1665,7 @@ func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
 	if e.closed.Load() {
 		return 0, 0, ErrEngineClosed
 	}
-	if e.auxSpill == nil || e.snapshotInstalling.Load() {
+	if e.auxSpill == nil || e.persistencePaused() {
 		return 0, 0, nil
 	}
 
@@ -2466,7 +2466,7 @@ func (e *Engine) replayClaimWithSpillChecked(ck claimKey, token uint64, expiresA
 // open for at least flushAgeSec so sparse/idle blocks become eligible for
 // defragmentation and reclamation.
 func (e *Engine) maybeSealIdleColdBlock() error {
-	if e.cold == nil || e.snapshotInstalling.Load() {
+	if e.cold == nil || e.persistencePaused() {
 		return nil
 	}
 	cst := e.cold.Stats()
@@ -2510,7 +2510,7 @@ func (e *Engine) FlushTombstones() error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return nil
 	}
 	return e.flushColdTombstonesUnlocked(true)
@@ -2598,6 +2598,9 @@ func (e *Engine) SealActiveColdBlock() error {
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
+	if e.persistencePaused() {
+		return nil
+	}
 	if err := e.flushColdTombstonesUnlocked(true); err != nil {
 		return err
 	}
@@ -2638,7 +2641,7 @@ func (e *Engine) tombFlushPass() {
 
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() || e.snapshotInstalling.Load() || e.fenced.Load() || e.cold == nil || e.cold.Halted() {
+	if e.closed.Load() || e.persistencePaused() || e.fenced.Load() || e.cold == nil || e.cold.Halted() {
 		return
 	}
 	err := e.flushColdTombstonesUnlocked(e.cold.PendingTombstones() >= coldTombHardCap)
@@ -2704,7 +2707,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 	if e.cold == nil {
 		return cold.DefragResult{}, ErrColdNotConfigured
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return cold.DefragResult{}, nil
 	}
 	cb := cold.DefragCallbacks{

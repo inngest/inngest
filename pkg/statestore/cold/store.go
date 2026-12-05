@@ -38,6 +38,27 @@ type storeConfig struct {
 	maxOpenHandles       int
 	defragMaxBytesPerSec int64
 	durableLSN           func() uint64
+	onTombstonesFlushed  func([]TombstoneEntry)
+}
+
+// OnTombstonesFlushed registers a callback invoked outside writeMu after any
+// tombstone batch is durably flushed to disk by FlushTombstones,
+// FlushTombstonesUpTo, SealActiveBlock, SealActiveBlockUpTo, SnapshotBlocks,
+// SnapshotBlocksUpTo, or Close. Multiple registrations compose in order.
+func OnTombstonesFlushed(fn func([]TombstoneEntry)) Option {
+	return func(cfg *storeConfig) {
+		if fn == nil {
+			return
+		}
+		if prev := cfg.onTombstonesFlushed; prev != nil {
+			cfg.onTombstonesFlushed = func(flushed []TombstoneEntry) {
+				prev(flushed)
+				fn(flushed)
+			}
+			return
+		}
+		cfg.onTombstonesFlushed = fn
+	}
 }
 
 // WithDurableLSN sets fn to report the highest WAL LSN that is durable.
@@ -314,6 +335,7 @@ type Store struct {
 	io                   *IOPool
 	defragMaxBytesPerSec int64
 	durableLSN           func() uint64
+	onTombstonesFlushed  func([]TombstoneEntry)
 
 	// flushWaitHook runs when a tombstone flush caller must wait for writeMu.
 	// only tests set it.
@@ -323,11 +345,12 @@ type Store struct {
 	haltMu  sync.Mutex
 	haltErr error
 
-	closeMu   sync.Mutex
-	opMu      sync.Mutex
-	closing   bool
-	closingCh chan struct{}
-	opWG      sync.WaitGroup
+	closeMu       sync.Mutex
+	opMu          sync.Mutex
+	closing       bool
+	closingChOnce sync.Once
+	closingCh     chan struct{}
+	opWG          sync.WaitGroup
 
 	unpinMu      sync.Mutex
 	unpinCond    *sync.Cond
@@ -415,6 +438,7 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		io:                   NewIOPool(cfg.ioWorkers, syncMode),
 		defragMaxBytesPerSec: cfg.defragMaxBytesPerSec,
 		durableLSN:           cfg.durableLSN,
+		onTombstonesFlushed:  cfg.onTombstonesFlushed,
 		closingCh:            make(chan struct{}),
 		blocks:               make(map[uint32]*blockSlot),
 		largeRuns:            make(map[ColdLoc]*largeRunAccounting),
@@ -446,6 +470,23 @@ func (s *Store) endOp() {
 	s.opWG.Done()
 }
 
+func (s *Store) notifyTombstonesFlushed(flushed []TombstoneEntry) {
+	if len(flushed) == 0 || s.onTombstonesFlushed == nil {
+		return
+	}
+	s.onTombstonesFlushed(flushed)
+}
+
+// SignalClosing closes the store's closing signal channel without flushing or
+// modifying disk state, unblocking any paced defragmentation wait before the
+// caller stops background maintenance or abandons the store. SignalClosing is
+// idempotent and safe to call concurrently.
+func (s *Store) SignalClosing() {
+	s.closingChOnce.Do(func() {
+		close(s.closingCh)
+	})
+}
+
 // Close flushes pending tombstones (when not halted), recycles freed Jumbo
 // blocks, waits for all active operations (including DefragOneBlock and I/O
 // reads/writes) to finish, closes all cached open file handles, and stops any
@@ -460,20 +501,25 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closing = true
-	close(s.closingCh)
+	s.SignalClosing()
 	s.opMu.Unlock()
 
 	// Drain all active top-level operations before flushing final tombstones
 	// and closing file handles or the IOPool.
 	s.opWG.Wait()
 
-	var firstErr error
+	var (
+		firstErr error
+		flushed  []TombstoneEntry
+	)
 	s.writeMu.Lock()
 	s.mu.RLock()
 	needFlush := !s.closed && !s.halted.Load() && (len(s.pendingTombstones) > 0 || len(s.pendingFreeJumbos) > 0)
 	s.mu.RUnlock()
 	if needFlush {
-		if _, err := s.flushTombstonesWriteLocked(); err != nil && !errors.Is(err, ErrStoreClosed) {
+		var err error
+		flushed, err = s.flushTombstonesWriteLocked()
+		if err != nil && !errors.Is(err, ErrStoreClosed) {
 			firstErr = err
 		}
 	}
@@ -486,6 +532,7 @@ func (s *Store) Close() error {
 	s.closed = true
 	s.mu.Unlock()
 	s.writeMu.Unlock()
+	s.notifyTombstonesFlushed(flushed)
 
 	s.handleMu.Lock()
 	s.handlesClosed = true
@@ -1037,19 +1084,27 @@ func (s *Store) sealActiveBlockWithFence(maxWALlsn uint64, hasLimit bool) error 
 	}
 	defer s.endOp()
 
+	var flushed []TombstoneEntry
+	defer func() {
+		s.notifyTombstonesFlushed(flushed)
+	}()
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := s.checkWritable(); err != nil {
 		return err
 	}
-	return s.sealActiveBlockUpToWriteLocked(maxWALlsn, hasLimit)
+	var err error
+	flushed, err = s.sealActiveBlockUpToWriteLocked(maxWALlsn, hasLimit)
+	return err
 }
 
-func (s *Store) sealActiveBlockUpToWriteLocked(maxWALlsn uint64, hasLimit bool) error {
-	if _, err := s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit); err != nil {
-		return err
+func (s *Store) sealActiveBlockUpToWriteLocked(maxWALlsn uint64, hasLimit bool) ([]TombstoneEntry, error) {
+	flushed, err := s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit)
+	if err != nil {
+		return flushed, err
 	}
-	return s.sealActiveBlockWriteLocked()
+	return flushed, s.sealActiveBlockWriteLocked()
 }
 
 func (s *Store) sealBlockIO(
@@ -3918,6 +3973,10 @@ func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) ([]Tom
 	if s.flushWaitHook != nil {
 		s.flushWaitHook()
 	}
+	var flushed []TombstoneEntry
+	defer func() {
+		s.notifyTombstonesFlushed(flushed)
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.RLock()
@@ -3930,7 +3989,9 @@ func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) ([]Tom
 	if !need {
 		return nil, nil
 	}
-	return s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit)
+	var err error
+	flushed, err = s.flushTombstonesUpToWriteLocked(maxWALlsn, hasLimit)
+	return flushed, err
 }
 
 func (s *Store) recordRunBlockLocked(runID ulid.ULID, ref BlockRef) {
@@ -5116,14 +5177,21 @@ func (s *Store) Recover() (*RecoveredState, error) {
 		sort.Slice(corruptIDs, func(i, j int) bool { return corruptIDs[i] < corruptIDs[j] })
 		for _, id := range corruptIDs {
 			info := corruptJumbos[id]
-			newEpoch := info.epoch + 1
-			if newEpoch == 0 {
-				newEpoch = 1
+			if info.epoch == 0 {
+				// Page 0 was torn or unparseable, so the prior BlockEpoch is
+				// unknown; retire the block ID rather than resetting its epoch
+				// back to 1 and risking epoch reuse against recycled blocks.
+				if err := s.retireBlockIO(id); err != nil {
+					return nil, err
+				}
+				res.OrphanJumboReclaimed++
+				continue
 			}
+			newEpoch := info.epoch + 1
 			if err := s.recycleBlockIO(id, newEpoch); err != nil {
 				return nil, err
 			}
-			if info.epoch > 0 && info.epoch > s.recycledMaxEpoch[id] {
+			if info.epoch > s.recycledMaxEpoch[id] {
 				s.recycledMaxEpoch[id] = info.epoch
 			}
 			if newEpoch >= MaxBlockGen {
@@ -5144,8 +5212,8 @@ func (s *Store) Recover() (*RecoveredState, error) {
 		}
 	}
 
-	// Reset uncommitted brand-new (<PageSize or all-zero Page 1) block files
-	// cleanly to BlockFree.
+	// Retire uncommitted or torn-Page-0 block files whose prior BlockEpoch
+	// could not be parsed instead of resetting their BlockEpoch back to 1.
 	if len(uncommittedOrFree) > 0 {
 		freeIDs := make([]uint32, 0, len(uncommittedOrFree))
 		for id := range uncommittedOrFree {
@@ -5155,17 +5223,9 @@ func (s *Store) Recover() (*RecoveredState, error) {
 		}
 		sort.Slice(freeIDs, func(i, j int) bool { return freeIDs[i] < freeIDs[j] })
 		for _, id := range freeIDs {
-			if err := s.recycleBlockIO(id, 1); err != nil {
+			if err := s.retireBlockIO(id); err != nil {
 				return nil, err
 			}
-			s.blocks[id] = &blockSlot{
-				BlockMeta: BlockMeta{
-					BlockID:    id,
-					State:      BlockFree,
-					BlockEpoch: 1,
-				},
-			}
-			s.freeBlocks = append(s.freeBlocks, id)
 		}
 	}
 
