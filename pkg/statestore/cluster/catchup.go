@@ -519,10 +519,10 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			}
 			// WaitCommitted confirmed replicator.CommittedLSN() >= snapLSN; sync
 			// the store watermark before snapshotting so an asynchronous
-			// OnCommitted callback cannot lag behind SnapshotUpTo.
+			// OnCommitted callback cannot lag behind SnapshotUpToWithLSN.
 			r.idem.SetCommittedLSN(snapLSN)
 		}
-		idemData, err := r.idem.SnapshotUpTo(snapLSN)
+		idemData, actualSnapLSN, err := r.idem.SnapshotUpToWithLSN(snapLSN)
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
 			return CatchupStartRespMsg{
@@ -531,6 +531,46 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				OK:        false,
 				ErrMsg:    fmt.Sprintf("snapshot idem store: %v", err),
 			}
+		}
+		if actualSnapLSN < snapLSN {
+			abortErr := fmt.Errorf("%w: idem snapshot lsn %d < requested snap lsn %d", ErrCatchupAborted, actualSnapLSN, snapLSN)
+			r.abortCatchupSession(sessionID, abortErr)
+			return CatchupStartRespMsg{
+				ShardID:   r.shardID,
+				SessionID: sessionID,
+				OK:        false,
+				ErrMsg:    abortErr.Error(),
+			}
+		}
+		if actualSnapLSN > snapLSN {
+			if waitErr := r.waitCommittedForCatchup(ctx, sess, actualSnapLSN); waitErr != nil {
+				r.abortCatchupSession(sessionID, waitErr)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    fmt.Sprintf("wait committed for idem snapshot: %v", waitErr),
+				}
+			}
+			actualTerm, actualHash, ok := r.lookupRecordState(actualSnapLSN)
+			if !ok || actualTerm > curTerm {
+				abortErr := fmt.Errorf("%w: cannot resolve idem snapshot state at lsn %d (found=%v term=%d curTerm=%d)",
+					ErrCatchupAborted, actualSnapLSN, ok, actualTerm, curTerm)
+				r.abortCatchupSession(sessionID, abortErr)
+				return CatchupStartRespMsg{
+					ShardID:   r.shardID,
+					SessionID: sessionID,
+					OK:        false,
+					ErrMsg:    abortErr.Error(),
+				}
+			}
+			snapLSN = actualSnapLSN
+			snapPrefixHash = actualHash
+			if actualTerm > 0 {
+				snapTerm = actualTerm
+			}
+			resp.SnapLSN = snapLSN
+			resp.PrefixHash = snapPrefixHash
 		}
 		aborted, cause := sess.isAborted()
 		notPrimary := r.Mode() != ModePrimary
@@ -554,6 +594,11 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				ErrMsg:    err.Error(),
 			}
 		}
+		sess.mu.Lock()
+		sess.snapTerm = snapTerm
+		sess.snapLSN = snapLSN
+		sess.snapPrefixHash = snapPrefixHash
+		sess.mu.Unlock()
 		resp.IdemSnapshot = idemData
 		sess.markAllFilesServed(r.cfg.Clock.MonoNow())
 	} else {

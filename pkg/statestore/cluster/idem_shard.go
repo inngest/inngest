@@ -115,6 +115,13 @@ type IdemStore struct {
 	// WipeDiskSnapshot and Close lock reclaimMu before applyMu.
 	reclaimMu sync.Mutex
 
+	// snapFloorMu guards activeSnapFloors; minSnapFloor stores floorLSN+1
+	// (0 when no SnapshotUpTo is active) so concurrent ReclaimWAL and
+	// overwrites retain older entry versions needed by active snapshots.
+	snapFloorMu      sync.Mutex
+	activeSnapFloors []uint64
+	minSnapFloor     atomic.Uint64
+
 	hookMu     sync.RWMutex
 	repHook    engine.ReplicationHook
 	waiterMu   sync.RWMutex
@@ -302,7 +309,8 @@ func (s *IdemStore) Claim(
 		expiresAtMS := nowMS + ttl.Milliseconds()
 
 		st.mu.Lock()
-		if cur, ok := st.entries[mk]; ok {
+		cur, hadCur := st.entries[mk]
+		if hadCur {
 			if s.needsCommitWait(cur.walLSN) {
 				waitLSN := cur.walLSN
 				st.mu.Unlock()
@@ -318,7 +326,6 @@ func (s *IdemStore) Claim(
 				}
 				return cur.runID, IdemClaimExists, nil
 			}
-			delete(st.entries, mk)
 		}
 
 		payload := encodeIdemWALPayload(idemWALOpClaim, accountID, key, runID, expiresAtMS)
@@ -328,12 +335,19 @@ func (s *IdemStore) Claim(
 			return ulid.ULID{}, IdemClaimNotFound, err
 		}
 
-		st.entries[mk] = idemEntry{
+		nextEnt := idemEntry{
 			runID:       runID,
 			expiresAtMS: expiresAtMS,
 			tombstoned:  false,
 			walLSN:      sa.LSN,
 		}
+		if hadCur {
+			pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
+			if cur.walLSN > pruneLSN {
+				nextEnt.prevs = idemPrevVersions(cur, pruneLSN)
+			}
+		}
+		st.entries[mk] = nextEnt
 		st.mu.Unlock()
 
 		if err := s.finishWAL(ctx, sa, rec); err != nil {
@@ -382,8 +396,15 @@ func (s *IdemStore) TombstoneWithRunID(
 			}
 			continue
 		}
+		hadExpiredCur := false
+		var expiredCur idemEntry
 		if exists && nowMS >= cur.expiresAtMS {
-			delete(st.entries, mk)
+			expiredCur = cur
+			hadExpiredCur = true
+			pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
+			if cur.walLSN <= pruneLSN {
+				delete(st.entries, mk)
+			}
 			exists = false
 		}
 
@@ -420,8 +441,11 @@ func (s *IdemStore) TombstoneWithRunID(
 			tombstoned:  true,
 			walLSN:      sa.LSN,
 		}
+		pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
 		if exists {
-			nextEnt.prevs = idemPrevVersions(cur, s.committedLSN.Load())
+			nextEnt.prevs = idemPrevVersions(cur, pruneLSN)
+		} else if hadExpiredCur && expiredCur.walLSN > pruneLSN {
+			nextEnt.prevs = idemPrevVersions(expiredCur, pruneLSN)
 		}
 		st.entries[mk] = nextEnt
 		st.mu.Unlock()
@@ -504,8 +528,10 @@ func (s *IdemStore) SweepExpired() int {
 	for i := range s.stripes {
 		st := &s.stripes[i]
 		st.mu.Lock()
+		hasSnapPin := s.minSnapFloor.Load() > 0
+		pruneLSN := s.versionPruneCutoff(safeLSN)
 		for k, ent := range st.entries {
-			if trackCommit && ent.walLSN > safeLSN {
+			if (trackCommit || hasSnapPin) && ent.walLSN > pruneLSN {
 				continue
 			}
 			if cutoffMS >= ent.expiresAtMS {
@@ -534,20 +560,83 @@ func effectiveCommittedIdemEntry(ent idemEntry, safeLSN uint64, trackCommit bool
 // keeps every version down to the newest one at or below committedLSN.  the
 // commit point can later stop between two of these versions, and idem.snap
 // then needs the version at that point.
-func idemPrevVersions(cur idemEntry, committedLSN uint64) []idemEntry {
+func idemPrevVersions(cur idemEntry, pruneCutoffLSN uint64) []idemEntry {
 	flat := cur
 	flat.prevs = nil
 	out := []idemEntry{flat}
-	if cur.walLSN <= committedLSN {
+	if cur.walLSN <= pruneCutoffLSN {
 		return out
 	}
 	for _, p := range cur.prevs {
 		out = append(out, p)
-		if p.walLSN <= committedLSN {
+		if p.walLSN <= pruneCutoffLSN {
 			break
 		}
 	}
 	return out
+}
+
+func (s *IdemStore) recomputeMinSnapFloorLocked() {
+	var minEncoded uint64
+	for _, encoded := range s.activeSnapFloors {
+		if minEncoded == 0 || encoded < minEncoded {
+			minEncoded = encoded
+		}
+	}
+	s.minSnapFloor.Store(minEncoded)
+}
+
+func encodeSnapFloor(lsn uint64) uint64 {
+	if lsn == math.MaxUint64 {
+		return math.MaxUint64
+	}
+	return lsn + 1
+}
+
+// pinSnapFloor pins a snapshot version floor before reading committedLSN so
+// concurrent ReclaimWAL and overwrites retain older entry versions needed by
+// this SnapshotUpTo call.
+func (s *IdemStore) pinSnapFloor() (uint64, func()) {
+	const provisionalEncoded uint64 = 1 // encodes LSN 0
+	s.snapFloorMu.Lock()
+	s.activeSnapFloors = append(s.activeSnapFloors, provisionalEncoded)
+	s.recomputeMinSnapFloorLocked()
+	s.snapFloorMu.Unlock()
+
+	safeLSN := s.committedLSN.Load()
+	encoded := encodeSnapFloor(safeLSN)
+
+	s.snapFloorMu.Lock()
+	for i := len(s.activeSnapFloors) - 1; i >= 0; i-- {
+		if s.activeSnapFloors[i] == provisionalEncoded {
+			s.activeSnapFloors[i] = encoded
+			break
+		}
+	}
+	s.recomputeMinSnapFloorLocked()
+	s.snapFloorMu.Unlock()
+
+	return safeLSN, func() {
+		s.snapFloorMu.Lock()
+		for i, v := range s.activeSnapFloors {
+			if v == encoded {
+				s.activeSnapFloors[i] = s.activeSnapFloors[len(s.activeSnapFloors)-1]
+				s.activeSnapFloors = s.activeSnapFloors[:len(s.activeSnapFloors)-1]
+				break
+			}
+		}
+		s.recomputeMinSnapFloorLocked()
+		s.snapFloorMu.Unlock()
+	}
+}
+
+func (s *IdemStore) versionPruneCutoff(safeLSN uint64) uint64 {
+	if encoded := s.minSnapFloor.Load(); encoded > 0 {
+		if floor := encoded - 1; floor < safeLSN {
+			return floor
+		}
+	}
+	return safeLSN
 }
 
 type localSyncReplicationHook interface {
@@ -563,6 +652,10 @@ func (s *IdemStore) clientWritesBlocked() bool {
 
 func (s *IdemStore) stageWAL(payload []byte) (wal.StagedAppend, wal.Record, error) {
 	s.stageMu.RLock()
+	if s.closed.Load() {
+		s.stageMu.RUnlock()
+		return wal.StagedAppend{}, wal.Record{}, engine.ErrEngineClosed
+	}
 	if s.clientWritesBlocked() {
 		s.stageMu.RUnlock()
 		return wal.StagedAppend{}, wal.Record{}, engine.ErrFenced
@@ -702,6 +795,7 @@ func (s *IdemStore) ReclaimWAL() error {
 		for i := range s.stripes {
 			st := &s.stripes[i]
 			st.mu.Lock()
+			pruneLSN := s.versionPruneCutoff(safeLSN)
 			for k, ent := range st.entries {
 				eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
 				if !ok {
@@ -709,12 +803,14 @@ func (s *IdemStore) ReclaimWAL() error {
 				}
 				if ent.walLSN <= safeLSN {
 					if cutoffMS >= eff.expiresAtMS {
-						delete(st.entries, k)
+						if ent.walLSN <= pruneLSN {
+							delete(st.entries, k)
+						}
 						continue
 					}
 					// the entry is committed, so its older versions are not
-					// read again.
-					if ent.prevs != nil {
+					// read again once no active snapshot needs an earlier LSN.
+					if ent.prevs != nil && ent.walLSN <= pruneLSN {
 						ent.prevs = nil
 						st.entries[k] = ent
 					}
@@ -799,6 +895,7 @@ func (s *IdemStore) ReclaimWAL() error {
 	for i := range s.stripes {
 		st := &s.stripes[i]
 		st.mu.Lock()
+		pruneLSN := s.versionPruneCutoff(safeLSN)
 		for k, ent := range st.entries {
 			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
 			if !ok {
@@ -806,10 +903,12 @@ func (s *IdemStore) ReclaimWAL() error {
 			}
 			if ent.walLSN <= safeLSN {
 				if cutoffMS >= eff.expiresAtMS {
-					delete(st.entries, k)
+					if ent.walLSN <= pruneLSN {
+						delete(st.entries, k)
+					}
 					continue
 				}
-				if ent.prevs != nil {
+				if ent.prevs != nil && ent.walLSN <= pruneLSN {
 					ent.prevs = nil
 					st.entries[k] = ent
 				}
@@ -875,6 +974,24 @@ func (s *IdemStore) ApplyReplicated(recs []wal.Record) error {
 	return s.ApplyReplicatedWithCommit(recs, math.MaxUint64)
 }
 
+func validateIdemWALRecord(rec wal.Record) error {
+	switch rec.Type {
+	case wal.RecTermBarrier:
+		if _, err := wal.DecodeTermBarrier(rec.Payload); err != nil {
+			return fmt.Errorf("%w: invalid term barrier payload: %w", ErrInvalidMessage, err)
+		}
+	case wal.RecUpdateMeta:
+		op, _, _, _, _, err := decodeIdemWALPayload(rec.Payload)
+		if err != nil {
+			return err
+		}
+		if op != idemWALOpClaim && op != idemWALOpTombstone {
+			return fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
+		}
+	}
+	return nil
+}
+
 // ApplyReplicatedWithCommit durably appends and Fdatasyncs recs into the local
 // WAL, queues them into pendingReplicated, and drains only committed records
 // (rec.LSN <= leaderCommittedLSN or RecShardReset) into in-memory stripes.
@@ -892,16 +1009,34 @@ func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitted
 	}
 
 	if len(recs) > 0 {
+		// Validate every record for this shard BEFORE touching the WAL so
+		// malformed payloads can never be appended to durable storage.
+		for _, rec := range recs {
+			if rec.ShardID != s.shardID {
+				continue
+			}
+			if err := validateIdemWALRecord(rec); err != nil {
+				return err
+			}
+		}
+
 		s.stageMu.RLock()
 		if s.closed.Load() {
 			s.stageMu.RUnlock()
 			return engine.ErrEngineClosed
 		}
-		var walErr error
+		var (
+			walErr      error
+			stagedRecs  []wal.Record
+			stagedCount int
+		)
 		if s.wal != nil {
 			const forceSync = true
-			var lastSA wal.StagedAppend
-			hasStaged := false
+			var (
+				lastSA        wal.StagedAppend
+				hasStaged     bool
+				waitAttempted bool
+			)
 			for _, rec := range recs {
 				if rec.ShardID != s.shardID {
 					continue
@@ -910,6 +1045,7 @@ func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitted
 					if hasStaged {
 						if err := s.wal.WaitDurable(lastSA); err != nil {
 							walErr = err
+							waitAttempted = true
 							break
 						}
 						hasStaged = false
@@ -925,6 +1061,8 @@ func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitted
 						}
 						s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
 					}
+					stagedRecs = append(stagedRecs, rec)
+					stagedCount++
 					continue
 				}
 				sa, err := s.wal.AppendStagedSync(rec, forceSync)
@@ -934,25 +1072,56 @@ func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitted
 				}
 				lastSA = sa
 				hasStaged = true
+				stagedRecs = append(stagedRecs, rec)
+				stagedCount++
 			}
 			if walErr == nil && hasStaged {
 				if err := s.wal.WaitDurable(lastSA); err != nil {
 					walErr = err
 				}
+			} else if walErr != nil && hasStaged && !waitAttempted {
+				// Flush any prefix records already staged into the WAL buffer
+				// before recording the durable prefix in pendingReplicated.
+				_ = s.wal.WaitDurable(lastSA)
 			}
-		}
-
-		if walErr == nil {
+		} else {
 			for _, rec := range recs {
 				if rec.ShardID != s.shardID {
 					continue
 				}
+				stagedRecs = append(stagedRecs, rec)
+				stagedCount++
+			}
+		}
+
+		if walErr == nil {
+			for _, rec := range stagedRecs {
 				if rec.Type == wal.RecShardReset {
 					s.trimPendingAfterLocked(rec.LSN)
 				}
 				s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
 			}
 			s.syncPendingMinLSNLocked()
+		} else if stagedCount > 0 {
+			// Retain any durably persisted prefix from the failed batch in
+			// pendingReplicated so those WAL records are never silently lost.
+			durLSN := s.DurableLSN()
+			queuedAny := false
+			for _, rec := range stagedRecs[:stagedCount] {
+				if rec.Type == wal.RecShardReset {
+					s.trimPendingAfterLocked(rec.LSN)
+					s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
+					queuedAny = true
+					continue
+				}
+				if rec.LSN <= durLSN {
+					s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
+					queuedAny = true
+				}
+			}
+			if queuedAny {
+				s.syncPendingMinLSNLocked()
+			}
 		}
 		s.stageMu.RUnlock()
 		if walErr != nil {
@@ -964,7 +1133,8 @@ func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitted
 }
 
 // FlushPendingReplicated drains all remaining durably replicated records into
-// in-memory idempotency state, advancing appliedLSN and committedLSN.
+// in-memory idempotency state, advancing appliedLSN and committedLSN only
+// across records verified as applied.
 func (s *IdemStore) FlushPendingReplicated() error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -976,8 +1146,39 @@ func (s *IdemStore) FlushPendingReplicated() error {
 			return err
 		}
 	}
-	if dur := s.DurableLSN(); dur > s.appliedLSN.Load() {
-		s.advanceAppliedLSN(dur)
+	if s.wal != nil {
+		shardDur := s.wal.ShardDurableLSN(s.shardID)
+		if applied := s.appliedLSN.Load(); shardDur > applied {
+			fromLSN := applied + 1
+			err := s.wal.ReplayShardRange(s.shardID, fromLSN, shardDur, func(rec wal.Record) error {
+				if err := validateIdemWALRecord(rec); err != nil {
+					return err
+				}
+				if s.wal.PerShardLSN() && rec.Type != wal.RecShardReset {
+					if cur := s.appliedLSN.Load(); rec.LSN != cur+1 {
+						return fmt.Errorf("%w: idem WAL gap during flush (applied=%d, next=%d)", ErrNeedCatchup, cur, rec.LSN)
+					}
+				}
+				if err := s.applyRecordMemory(rec); err != nil {
+					return err
+				}
+				if rec.Type == wal.RecShardReset {
+					s.term.Store(rec.Term)
+					s.appliedLSN.Store(rec.LSN)
+					s.committedLSN.Store(rec.LSN)
+				} else {
+					s.advanceAppliedLSN(rec.LSN)
+					s.advanceCommittedLSN(rec.LSN)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			if s.appliedLSN.Load() < shardDur {
+				return fmt.Errorf("%w: unapplied idem WAL gap (%d, %d] missing records", ErrNeedCatchup, applied, shardDur)
+			}
+		}
 	}
 	return nil
 }
@@ -1203,7 +1404,7 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record) error {
 		return fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
 	}
 	if exists {
-		next.prevs = idemPrevVersions(cur, s.committedLSN.Load())
+		next.prevs = idemPrevVersions(cur, s.versionPruneCutoff(s.committedLSN.Load()))
 	}
 	st.entries[mk] = next
 	return nil
@@ -1220,13 +1421,26 @@ func (s *IdemStore) Snapshot() ([]byte, error) {
 // unexpired committed idempotency claims and tombstones into a compact binary
 // slice for catchup transfer.
 func (s *IdemStore) SnapshotUpTo(minCommittedLSN uint64) ([]byte, error) {
+	data, _, err := s.SnapshotUpToWithLSN(minCommittedLSN)
+	return data, err
+}
+
+// SnapshotUpToWithLSN pins an active snapshot version floor before capturing
+// safeLSN, verifies that committedLSN has reached at least minCommittedLSN
+// (when commit tracking is active and minCommittedLSN > 0), and serializes all
+// unexpired committed idempotency claims and tombstones as of actualSnapLSN.
+func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64, error) {
 	if s.closed.Load() {
-		return nil, engine.ErrEngineClosed
+		return nil, 0, engine.ErrEngineClosed
 	}
 	trackCommit := s.commitTracking.Load()
-	safeLSN := s.committedLSN.Load()
+	safeLSN, unpin := s.pinSnapFloor()
+	defer unpin()
+	if !trackCommit {
+		safeLSN = max(safeLSN, s.appliedLSN.Load())
+	}
 	if minCommittedLSN > 0 && trackCommit && safeLSN < minCommittedLSN {
-		return nil, fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, safeLSN, minCommittedLSN)
+		return nil, 0, fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, safeLSN, minCommittedLSN)
 	}
 	cutoffMS := s.sweepCutoffMS()
 	w := newBinWriter(256)
@@ -1256,7 +1470,7 @@ func (s *IdemStore) SnapshotUpTo(minCommittedLSN uint64) ([]byte, error) {
 		w.putInt64(it.ent.expiresAtMS)
 		w.putBool(it.ent.tombstoned)
 	}
-	return w.buf, nil
+	return w.buf, safeLSN, nil
 }
 
 // Restore replaces all in-memory idempotency state from a Snapshot blob,
@@ -1350,15 +1564,17 @@ func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, p
 		return fmt.Errorf("cluster: cannot restore idem shard %d snapshot (lsn=%d entries=%d) without SnapFS", s.shardID, snapLSN, len(items))
 	}
 
-	// Stage and fsync idem.snap.tmp BEFORE AppendShardReset, then append the
-	// durable RecShardReset, promote idem.snap.tmp to idem.snap, and only
-	// afterwards update the WAL coordinator checkpoint. A crash before
-	// AppendShardReset rolls back cleanly to the old snapshot/WAL, while a
-	// crash between AppendShardReset and Rename rolls forward by matching
-	// idem.snap.tmp against the durable WAL baseline.
+	// Stage and fsync idem.snap.tmp (including directory entry) and write the
+	// durable install.inprogress marker BEFORE AppendShardReset, then append
+	// the durable RecShardReset, promote idem.snap.tmp to idem.snap, and only
+	// afterwards update the WAL coordinator checkpoint (with Restore removing
+	// install.inprogress only after commitDiskSnapshotLocked succeeds).
 	sim.BuggifyYield("idem.restore.before_stage")
 	if s.snapFS != nil {
 		if err := s.stageDiskSnapshotLocked(term, snapLSN, prefixHash, items); err != nil {
+			return err
+		}
+		if err := engine.WriteInstallMarker(s.snapFS); err != nil {
 			return err
 		}
 	}
@@ -1462,6 +1678,9 @@ func (s *IdemStore) stageDiskSnapshotLocked(term, snapLSN, prefixHash uint64, it
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("cluster: close %s: %w", idemSnapTmpFilename, err)
 	}
+	if err := s.snapFS.SyncDir(); err != nil {
+		return fmt.Errorf("cluster: sync dir for %s: %w", idemSnapTmpFilename, err)
+	}
 	return nil
 }
 
@@ -1478,36 +1697,61 @@ func (s *IdemStore) commitDiskSnapshotLocked() error {
 	return nil
 }
 
-func (s *IdemStore) loadDiskSnapshotLocked() (term, snapLSN, prefixHash uint64, items []idemSnapItem, found bool, err error) {
+func (s *IdemStore) snapMatchesWALResetLocked(term, snapLSN, prefixHash uint64) bool {
+	if s.wal == nil || snapLSN == 0 {
+		return false
+	}
+	if rst, ok := s.wal.ShardResetAnchor(s.shardID); ok && rst.LSN > 0 {
+		return rst.Term == term && rst.LSN == snapLSN && rst.PrefixHash == prefixHash
+	}
+	return false
+}
+
+func (s *IdemStore) loadDiskSnapshotLocked() (term, snapLSN, prefixHash uint64, items []idemSnapItem, found bool, promotedTmp bool, err error) {
 	if s.snapFS == nil {
-		return 0, 0, 0, nil, false, nil
+		return 0, 0, 0, nil, false, false, nil
 	}
 	names, err := s.snapFS.List()
 	if err != nil {
-		return 0, 0, 0, nil, false, fmt.Errorf("cluster: list idem snap dir: %w", err)
+		return 0, 0, 0, nil, false, false, fmt.Errorf("cluster: list idem snap dir: %w", err)
 	}
 	if slices.Contains(names, idemSnapTmpFilename) {
 		if s.wal != nil {
 			tmpTerm, tmpLSN, tmpHash, tmpItems, tmpErr := s.readDiskSnapshotFileLocked(idemSnapTmpFilename)
 			if tmpErr == nil {
+				matchesWAL := false
 				if walSt, ok := s.wal.ShardState(s.shardID); ok && walSt.LastTerm == tmpTerm && walSt.DurableLSN == tmpLSN && walSt.PrefixHash == tmpHash {
-					if err := s.commitDiskSnapshotLocked(); err != nil {
-						return 0, 0, 0, nil, false, err
-					}
-					return tmpTerm, tmpLSN, tmpHash, tmpItems, true, nil
+					matchesWAL = true
+				} else if s.snapMatchesWALResetLocked(tmpTerm, tmpLSN, tmpHash) {
+					matchesWAL = true
 				}
+				if matchesWAL {
+					if err := s.commitDiskSnapshotLocked(); err != nil {
+						return 0, 0, 0, nil, false, false, err
+					}
+					return tmpTerm, tmpLSN, tmpHash, tmpItems, true, true, nil
+				}
+			} else if !errors.Is(tmpErr, ErrInvalidMessage) {
+				// Propagate I/O errors without deleting idem.snap.tmp so a
+				// transient read failure never destroys a recoverable snapshot.
+				return 0, 0, 0, nil, false, false, tmpErr
 			}
 		}
-		_ = s.snapFS.Remove(idemSnapTmpFilename)
+		if err := s.snapFS.Remove(idemSnapTmpFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return 0, 0, 0, nil, false, false, fmt.Errorf("cluster: remove stale %s: %w", idemSnapTmpFilename, err)
+		}
+		if err := s.snapFS.SyncDir(); err != nil {
+			return 0, 0, 0, nil, false, false, fmt.Errorf("cluster: sync dir after removing %s: %w", idemSnapTmpFilename, err)
+		}
 	}
 	if !slices.Contains(names, idemSnapFilename) {
-		return 0, 0, 0, nil, false, nil
+		return 0, 0, 0, nil, false, false, nil
 	}
 	term, snapLSN, prefixHash, items, err = s.readDiskSnapshotFileLocked(idemSnapFilename)
 	if err != nil {
-		return 0, 0, 0, nil, false, err
+		return 0, 0, 0, nil, false, false, err
 	}
-	return term, snapLSN, prefixHash, items, true, nil
+	return term, snapLSN, prefixHash, items, true, false, nil
 }
 
 func (s *IdemStore) readDiskSnapshotFileLocked(filename string) (term, snapLSN, prefixHash uint64, items []idemSnapItem, err error) {
@@ -1620,16 +1864,29 @@ func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) e
 	}
 	s.needsCatchup.Store(true)
 	level, cause := slog.LevelError, "wal_lost_or_damaged"
-	if rst, ok := s.wal.ShardResetAnchor(s.shardID); bounded {
+	if bounded {
 		cause = "truncate"
-	} else if ok && rst.LSN == walLSN {
-		level, cause = slog.LevelInfo, "reset"
+	} else if s.wal != nil {
+		if rst, ok := s.wal.ShardResetAnchor(s.shardID); ok && rst.LSN == walLSN {
+			level, cause = slog.LevelInfo, "reset"
+		}
 	}
 	err := sys.QuarantineFile(s.snapFS, idemSnapFilename, snapLSN, s.clock.Now(), level,
 		"cause", cause, "fork", bounded, "shard_id", s.shardID, "snapshot_lsn", snapLSN, "wal_durable_lsn", walLSN)
 	if err != nil {
 		return err
 	}
+	return s.installSnapshotLocked(nil, 0, 0, 0)
+}
+
+func (s *IdemStore) resetIncompleteSnapshotLocked(snapFound bool, snapLSN, walLSN uint64, bounded bool) error {
+	if snapFound {
+		return s.quarantineSnapLocked(snapLSN, walLSN, bounded)
+	}
+	if err := engine.WriteInstallMarker(s.snapFS); err != nil {
+		return err
+	}
+	s.needsCatchup.Store(true)
 	return s.installSnapshotLocked(nil, 0, 0, 0)
 }
 
@@ -1663,30 +1920,74 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	var (
 		snapTerm  uint64
 		snapLSN   uint64
+		snapHash  uint64
 		snapItems []idemSnapItem
 		snapFound bool
 	)
 	if s.snapFS != nil {
-		if marked, err := engine.HasInstallMarker(s.snapFS); err != nil {
-			return err
-		} else if marked {
-			s.needsCatchup.Store(true)
-		}
-		var err error
-		snapTerm, snapLSN, _, snapItems, snapFound, err = s.loadDiskSnapshotLocked()
+		marked, err := engine.HasInstallMarker(s.snapFS)
 		if err != nil {
 			return err
 		}
-		if snapFound && s.wal != nil {
-			if walSt, _ := s.wal.ShardState(s.shardID); snapLSN > walSt.DurableLSN {
+		var promotedTmp bool
+		snapTerm, snapLSN, snapHash, snapItems, snapFound, promotedTmp, err = s.loadDiskSnapshotLocked()
+		if err != nil {
+			return err
+		}
+		if marked {
+			// If a previous Restore crashed after AppendShardReset with a
+			// valid snapshot matching the WAL baseline (either promoted from
+			// idem.snap.tmp or already committed to idem.snap), finish the
+			// install cleanly by removing the marker.
+			if snapFound && snapLSN > 0 && (promotedTmp || s.snapMatchesWALResetLocked(snapTerm, snapLSN, snapHash)) {
+				if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
+					return err
+				}
+				s.needsCatchup.Store(false)
+				marked = false
+			} else {
+				s.needsCatchup.Store(true)
+			}
+		}
+		if s.wal != nil {
+			walSt, _ := s.wal.ShardState(s.shardID)
+			if snapFound && snapLSN > walSt.DurableLSN {
 				if err := s.quarantineSnapLocked(snapLSN, walSt.DurableLSN, bounded); err != nil {
 					return err
 				}
 				if bounded {
 					return fmt.Errorf("%w: idempotency snapshot lsn %d exceeds wal lsn %d", ErrNeedCatchup, snapLSN, walSt.DurableLSN)
 				}
-				snapTerm, snapLSN, snapItems = 0, 0, nil
+				snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
+				marked = false
 			}
+			rst, hasRst := s.wal.ShardResetAnchor(s.shardID)
+			ckpt := s.wal.Checkpoint(s.shardID)
+			if (hasRst && rst.LSN > 0 && (!snapFound || snapLSN < rst.LSN)) ||
+				(ckpt > 1 && (!snapFound || snapLSN+1 < ckpt)) {
+				if err := s.resetIncompleteSnapshotLocked(snapFound, snapLSN, walSt.DurableLSN, bounded); err != nil {
+					return err
+				}
+				if bounded {
+					return fmt.Errorf("%w: idempotency snapshot behind wal baseline (snap=%d reset=%d ckpt=%d)", ErrNeedCatchup, snapLSN, rst.LSN, ckpt)
+				}
+				snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
+				marked = false
+			}
+			if marked && ((snapFound && (snapLSN > 0 || len(snapItems) > 0)) || walSt.DurableLSN > 0) {
+				if err := s.resetIncompleteSnapshotLocked(snapFound, snapLSN, walSt.DurableLSN, bounded); err != nil {
+					return err
+				}
+				if bounded {
+					return fmt.Errorf("%w: incomplete idempotency snapshot install marker present", ErrNeedCatchup)
+				}
+				snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
+			}
+		} else if marked && snapFound && (snapLSN > 0 || len(snapItems) > 0) {
+			if err := s.resetIncompleteSnapshotLocked(snapFound, snapLSN, 0, bounded); err != nil {
+				return err
+			}
+			snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
 		}
 		if snapFound && bounded && snapLSN > maxLSN {
 			// The persisted snapshot already advanced past the requested
@@ -1951,9 +2252,12 @@ func (s *IdemStore) Close() error {
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	s.stageMu.Lock()
 	if !s.closed.CompareAndSwap(false, true) {
+		s.stageMu.Unlock()
 		return nil
 	}
+	s.stageMu.Unlock()
 	clear(s.pendingReplicated)
 	s.pendingReplicated = nil
 	s.pendingMinLSN.Store(0)
@@ -1975,7 +2279,7 @@ func encodeIdemWALPayload(op uint8, accountID, key string, runID ulid.ULID, expi
 
 func decodeIdemWALPayload(b []byte) (op uint8, accountID, key string, runID ulid.ULID, expiresAtMS int64, err error) {
 	if len(b) < 25 {
-		return 0, "", "", ulid.ULID{}, 0, errors.New("cluster: truncated idem WAL payload")
+		return 0, "", "", ulid.ULID{}, 0, fmt.Errorf("%w: truncated idem WAL payload", ErrInvalidMessage)
 	}
 	r := newBinReader(b)
 	if op, err = r.getUint8(); err != nil {
