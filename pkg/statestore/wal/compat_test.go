@@ -144,7 +144,7 @@ func TestOpenFailsClosedOnCRCValidSemanticCorruption(t *testing.T) {
 		}
 	})
 
-	t.Run("sole_batch_v2_hash_missing_v2_flag", func(t *testing.T) {
+	t.Run("sole_batch_bad_prefix_hash_unflagged", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(8102))
 		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 
@@ -167,7 +167,7 @@ func TestOpenFailsClosedOnCRCValidSemanticCorruption(t *testing.T) {
 			ShardID:    1,
 			Term:       1,
 			LSN:        1,
-			PrefixHash: st.PrefixHash, // v2 hash, but flags omit batchFlagPrefixHashV2
+			PrefixHash: ^st.PrefixHash, // matches neither v1 nor v2
 			Payload:    []byte("only-batch"),
 		}
 		badFrame := buildCustomBatchFrame(1, batchVersion, 0, 1, 1, []Record{rec}, nil)
@@ -175,10 +175,106 @@ func TestOpenFailsClosedOnCRCValidSemanticCorruption(t *testing.T) {
 		writeRawSegment(t, fs, segName, corruptSeg)
 
 		if _, err := Open(fs, WithClock(clk), WithLZ4(false)); !errors.Is(err, ErrCorruptBatch) {
-			t.Fatalf("Open with v2 hash and v1 flags: got %v, want ErrCorruptBatch", err)
+			t.Fatalf("Open with unflagged corrupt PrefixHash: got %v, want ErrCorruptBatch", err)
 		}
 		if after := fs.DurableSnapshot()[segName]; !bytes.Equal(after, corruptSeg) {
 			t.Fatalf("Open mutated/truncated segment: len=%d, want %d", len(after), len(corruptSeg))
+		}
+	})
+
+	t.Run("sole_batch_v1_hash_with_v2_flag", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8111))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+		w, err := Open(fs, WithClock(clk), WithLZ4(false))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := w.Append(Record{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("only-batch")}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		origSeg := fs.DurableSnapshot()[segName]
+		hdrBytes := append([]byte(nil), origSeg[:SegmentHeaderSize]...)
+		rec := Record{
+			Type:       RecSaveStep,
+			ShardID:    1,
+			Term:       1,
+			LSN:        1,
+			PrefixHash: LegacyNextPrefixHash(0, 1, 1, RecSaveStep, []byte("only-batch")),
+			Payload:    []byte("only-batch"),
+		}
+		// batchFlagPrefixHashV2 is set, so v1 hashes MUST be rejected.
+		badFrame := buildCustomBatchFrame(1, batchVersion, batchFlagPrefixHashV2, 1, 1, []Record{rec}, nil)
+		corruptSeg := append(hdrBytes, badFrame...)
+		writeRawSegment(t, fs, segName, corruptSeg)
+
+		if _, err := Open(fs, WithClock(clk), WithLZ4(false)); !errors.Is(err, ErrCorruptBatch) {
+			t.Fatalf("Open with v1 hash and batchFlagPrefixHashV2 set: got %v, want ErrCorruptBatch", err)
+		}
+		if after := fs.DurableSnapshot()[segName]; !bytes.Equal(after, corruptSeg) {
+			t.Fatalf("Open mutated/truncated segment: len=%d, want %d", len(after), len(corruptSeg))
+		}
+	})
+
+	t.Run("mixed_v1_v2_prefix_hash_single_batch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			firstV2  bool
+			secondV2 bool
+		}{
+			{name: "v2_then_v1", firstV2: true, secondV2: false},
+			{name: "v1_then_v2", firstV2: false, secondV2: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fs := sim.NewSimFS(sim.NewRand(8112))
+				clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+				w, err := Open(fs, WithClock(clk), WithLZ4(false))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				if _, err := w.Append(Record{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("init")}); err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				origSeg := fs.DurableSnapshot()[segName]
+				hdrBytes := append([]byte(nil), origSeg[:SegmentHeaderSize]...)
+
+				p1 := []byte("mixed-rec-1")
+				p2 := []byte("mixed-rec-2")
+				var h1, h2 uint64
+				if tc.firstV2 {
+					h1 = NextPrefixHash(0, 1, 1, RecSaveStep, p1)
+				} else {
+					h1 = LegacyNextPrefixHash(0, 1, 1, RecSaveStep, p1)
+				}
+				if tc.secondV2 {
+					h2 = NextPrefixHash(h1, 1, 2, RecSaveStep, p2)
+				} else {
+					h2 = LegacyNextPrefixHash(h1, 1, 2, RecSaveStep, p2)
+				}
+				mixedRecs := []Record{
+					{Type: RecSaveStep, ShardID: 1, Term: 1, LSN: 1, PrefixHash: h1, Payload: p1},
+					{Type: RecSaveStep, ShardID: 1, Term: 1, LSN: 2, PrefixHash: h2, Payload: p2},
+				}
+				badFrame := buildCustomBatchFrame(1, batchVersion, 0, 1, 2, mixedRecs, nil)
+				corruptSeg := append(hdrBytes, badFrame...)
+				writeRawSegment(t, fs, segName, corruptSeg)
+
+				if _, err := Open(fs, WithClock(clk), WithLZ4(false)); !errors.Is(err, ErrCorruptBatch) {
+					t.Fatalf("Open with mixed v1/v2 batch (%s): got %v, want ErrCorruptBatch", tc.name, err)
+				}
+				if after := fs.DurableSnapshot()[segName]; !bytes.Equal(after, corruptSeg) {
+					t.Fatalf("Open mutated/truncated segment on mixed batch (%s): len=%d, want %d", tc.name, len(after), len(corruptSeg))
+				}
+			})
 		}
 	})
 
@@ -721,16 +817,18 @@ func TestGoldenLegacyV1SegmentUpgradeCompat(t *testing.T) {
 		}
 
 		// Reopen the mixed v1+v2 unsealed segment and verify all 3 records survive.
+		// Default Open leaves batchFlagPrefixHashV2 clear for rollback safety while
+		// still writing v2 PrefixHashes on new batches.
 		segAfter := fs.DurableSnapshot()["wal-00000001.seg"]
 		offs := findBatchOffsetsInSegment(t, segAfter, 3)
 		if segAfter[offs[0]+5]&batchFlagPrefixHashV2 != 0 || segAfter[offs[1]+5]&batchFlagPrefixHashV2 != 0 {
 			t.Fatalf("legacy batches unexpectedly gained v2 flag")
 		}
-		if segAfter[offs[2]+5]&batchFlagPrefixHashV2 == 0 {
-			t.Fatalf("new batch 3 missing batchFlagPrefixHashV2 (flags=0x%x)", segAfter[offs[2]+5])
+		if segAfter[offs[2]+5]&batchFlagPrefixHashV2 != 0 {
+			t.Fatalf("default Open unexpectedly set batchFlagPrefixHashV2 on batch 3 (flags=0x%x)", segAfter[offs[2]+5])
 		}
 
-		w2, err := Open(fs, WithClock(clk), WithLZ4(false))
+		w2, err := Open(fs, WithClock(clk), WithLZ4(false), WithEmitPrefixHashV2Flag(true))
 		if err != nil {
 			t.Fatalf("Reopen mixed v1+v2 unsealed segment: %v", err)
 		}
@@ -756,7 +854,7 @@ func TestGoldenLegacyV1SegmentUpgradeCompat(t *testing.T) {
 			}
 		}
 
-		// Seal the mixed v1+v2 segment, append a record to segment 2, and reopen.
+		// Seal the mixed v1+v2 segment, append a flagged-v2 record to segment 2, and reopen.
 		if err := w2.SealActiveSegment(); err != nil {
 			t.Fatalf("SealActiveSegment: %v", err)
 		}
@@ -765,6 +863,11 @@ func TestGoldenLegacyV1SegmentUpgradeCompat(t *testing.T) {
 		}
 		if err := w2.Close(); err != nil {
 			t.Fatalf("Close w2: %v", err)
+		}
+		seg2Bytes := fs.DurableSnapshot()["wal-00000002.seg"]
+		seg2Offs := findBatchOffsetsInSegment(t, seg2Bytes, 1)
+		if seg2Bytes[seg2Offs[0]+5]&batchFlagPrefixHashV2 == 0 {
+			t.Fatalf("batch in seg2 with WithEmitPrefixHashV2Flag(true) missing batchFlagPrefixHashV2 (flags=0x%x)", seg2Bytes[seg2Offs[0]+5])
 		}
 
 		w3, err := Open(fs, WithClock(clk), WithLZ4(false))
@@ -810,64 +913,330 @@ func TestGoldenLegacyV1SegmentUpgradeCompat(t *testing.T) {
 	})
 }
 
+// TestUpgradeAndRollbackWith1890a9753UnflaggedV2WAL verifies two-way
+// compatibility with pre-flag v2 WAL segments (written by commit 1890a9753 with
+// v2 PrefixHashes and batchFlagPrefixHashV2 clear):
+//  1. Opening a checked-in golden unflagged-v2 WAL preserves all records LSN 1..N.
+//  2. Default writes leave batchFlagPrefixHashV2 clear so a strict 1890a9753
+//     decoder rejecting any flags outside 0x07 accepts the segment intact on
+//     rollback, while WithEmitPrefixHashV2Flag(true) stamps bit 3 and reopens
+//     cleanly on current binaries.
+func TestUpgradeAndRollbackWith1890a9753UnflaggedV2WAL(t *testing.T) {
+	const (
+		wantHashLSN1 = uint64(0x96a368cdbe28dcdb)
+		wantHashLSN2 = uint64(0x348c9c5b9689c462)
+		wantHashLSN3 = uint64(0x4e298730b3583291)
+
+		// Golden binary fixture: unsealed 2-batch unflagged-v2 WAL segment matching
+		// commit 1890a9753 (flags=0x00, v2 PrefixHash on every record).
+		// Batch 1: LSN 1 ("v2-unflagged-step-1"), LSN 2 ("v2-unflagged-step-2").
+		// Batch 2: LSN 3 ("v2-unflagged-step-3").
+		unflaggedV2SegHex = "" +
+			"4957414c02000000010000000000000000f15365000000000000000000000000" +
+			"c8baa08a00000000080706050403020149424154010000006e0000006e000000" +
+			"0200000001000000000000000200000000000000873f1ab30200000001000000" +
+			"01000000000000000100000000000000dbdc28becd68a3961300000076322d75" +
+			"6e666c61676765642d737465702d310200000001000000010000000000000002" +
+			"0000000000000062c489965b9c8c341300000076322d756e666c61676765642d" +
+			"737465702d324942415401000000370000003700000001000000030000000000" +
+			"00000300000000000000d974a7b8020000000100000001000000000000000300" +
+			"000000000000913258b33087294e1300000076322d756e666c61676765642d73" +
+			"7465702d33"
+	)
+
+	// strict1890a9753DecodeSegment mirrors commit 1890a9753's batch decoder:
+	// it accepts only flags within 0x07 (LZ4 | PerShardLSN | HasCommits) and
+	// validates every record's v2 PrefixHash chain.
+	strict1890a9753DecodeSegment := func(segID uint64, segBytes []byte) ([]Record, error) {
+		hdr, err := decodeSegmentHeader(segBytes[:SegmentHeaderSize+headerStateLen(segBytes[:SegmentHeaderSize])])
+		if err != nil {
+			return nil, err
+		}
+		const allowed1890a9753Flags = batchFlagLZ4 | batchFlagPerShardLSN | batchFlagHasCommits
+		pos := int64(SegmentHeaderSize) + headerStateLen(segBytes[:SegmentHeaderSize])
+		shardHashes := make(map[uint32]uint64, len(hdr.States))
+		for _, st := range hdr.States {
+			shardHashes[st.ShardID] = st.PrefixHash
+		}
+		var all []Record
+		for pos < int64(len(segBytes)) {
+			hdrRaw := segBytes[pos : pos+BatchHeaderSize]
+			bhdr, err := decodeBatchHeader(hdrRaw)
+			if err != nil {
+				return nil, err
+			}
+			if bhdr.Flags & ^allowed1890a9753Flags != 0 {
+				return nil, errors.New("unknown batch flags for 1890a9753")
+			}
+			payloadEnd := pos + BatchHeaderSize + int64(bhdr.CompressedLen)
+			recs, _, err := decodeBatchPayloadWithCommits(segID, hdrRaw, bhdr, segBytes[pos+BatchHeaderSize:payloadEnd])
+			if err != nil {
+				return nil, err
+			}
+			for _, rec := range recs {
+				want := NextPrefixHash(shardHashes[rec.ShardID], rec.Term, rec.LSN, rec.Type, rec.Payload)
+				if rec.PrefixHash != want {
+					return nil, errors.New("prefix hash mismatch for 1890a9753")
+				}
+				shardHashes[rec.ShardID] = rec.PrefixHash
+				all = append(all, rec)
+			}
+			pos = payloadEnd
+		}
+		return all, nil
+	}
+
+	t.Run("upgrade_golden_unflagged_v2_fixture", func(t *testing.T) {
+		rawSeg, err := hex.DecodeString(unflaggedV2SegHex)
+		if err != nil {
+			t.Fatalf("hex.DecodeString: %v", err)
+		}
+		offs := findBatchOffsetsInSegment(t, rawSeg, 2)
+		for i, off := range offs {
+			if rawSeg[off+5]&batchFlagPrefixHashV2 != 0 {
+				t.Fatalf("fixture batch %d unexpectedly has batchFlagPrefixHashV2 set (flags=0x%x)", i, rawSeg[off+5])
+			}
+		}
+
+		// Sanity-check that the fixture itself is accepted by the 1890a9753 decoder.
+		if recs, err := strict1890a9753DecodeSegment(1, rawSeg); err != nil || len(recs) != 3 {
+			t.Fatalf("strict 1890a9753 decode of fixture: len=%d err=%v, want 3, nil", len(recs), err)
+		}
+
+		fs := sim.NewSimFS(sim.NewRand(8251))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		writeRawSegment(t, fs, "wal-00000001.seg", rawSeg)
+
+		w, err := Open(fs, WithClock(clk), WithLZ4(false))
+		if err != nil {
+			t.Fatalf("Open unflagged-v2 golden segment: %v", err)
+		}
+		if got := w.DurableLSN(); got != 3 {
+			t.Fatalf("DurableLSN = %d, want 3", got)
+		}
+		st, ok := w.ShardState(1)
+		if !ok || st.DurableLSN != 3 || st.PrefixHash != wantHashLSN3 {
+			t.Fatalf("ShardState(1) = (%+v, %v), want LSN=3 PrefixHash=0x%016x", st, ok, wantHashLSN3)
+		}
+
+		var replayed []Record
+		if err := w.Replay(1, func(r Record) error {
+			replayed = append(replayed, r)
+			return nil
+		}); err != nil {
+			t.Fatalf("Replay: %v", err)
+		}
+		wantPayloads := []string{"v2-unflagged-step-1", "v2-unflagged-step-2", "v2-unflagged-step-3"}
+		wantHashes := []uint64{wantHashLSN1, wantHashLSN2, wantHashLSN3}
+		if len(replayed) != 3 {
+			t.Fatalf("replayed %d records, want 3", len(replayed))
+		}
+		for i, r := range replayed {
+			if r.LSN != uint64(i+1) || string(r.Payload) != wantPayloads[i] || r.PrefixHash != wantHashes[i] {
+				t.Fatalf("record %d mismatch: got (lsn=%d payload=%q hash=0x%016x), want (lsn=%d payload=%q hash=0x%016x)",
+					i, r.LSN, r.Payload, r.PrefixHash, i+1, wantPayloads[i], wantHashes[i])
+			}
+		}
+
+		// Append LSN 4 after upgrade and verify reopen preserves LSN 1..4.
+		lsn4, err := w.Append(Record{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("post-upgrade-step-4")})
+		if err != nil || lsn4 != 4 {
+			t.Fatalf("Append LSN 4: lsn=%d err=%v", lsn4, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		w2, err := Open(fs, WithClock(clk), WithLZ4(false))
+		if err != nil {
+			t.Fatalf("Reopen after upgrade+append: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		if got := w2.DurableLSN(); got != 4 {
+			t.Fatalf("reopened DurableLSN = %d, want 4", got)
+		}
+	})
+
+	t.Run("default_head_rollback_to_1890a9753_and_opt_in_v2_flag", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(8252))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+		// Default HEAD (EmitPrefixHashV2Flag: false) writes v2 hashes with bit 3 clear.
+		w, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(true))
+		if err != nil {
+			t.Fatalf("Open default HEAD: %v", err)
+		}
+		payloads := [][]byte{
+			[]byte("rollback-step-1"),
+			bytes.Repeat([]byte("compressible-rollback-step-2-"), 32),
+		}
+		for i, p := range payloads {
+			if _, err := w.Append(Record{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: p}); err != nil {
+				t.Fatalf("Append %d: %v", i+1, err)
+			}
+		}
+		w.RecordCommittedLSN(1, 2)
+		if _, err := w.Append(Record{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("rollback-step-3-with-commit")}); err != nil {
+			t.Fatalf("Append 3: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		segBytes := fs.DurableSnapshot()["wal-00000001.seg"]
+		offs := findBatchOffsetsInSegment(t, segBytes, 3)
+		for i, off := range offs {
+			if segBytes[off+5]&batchFlagPrefixHashV2 != 0 {
+				t.Fatalf("default HEAD batch %d set batchFlagPrefixHashV2 (flags=0x%x), breaking rollback to 1890a9753", i, segBytes[off+5])
+			}
+		}
+
+		// A strict 1890a9753 decoder (rejecting any flag outside 0x07) must accept
+		// every batch written by default HEAD and preserve LSN 1..3 intact.
+		gotRecs, err := strict1890a9753DecodeSegment(1, segBytes)
+		if err != nil {
+			t.Fatalf("strict 1890a9753 decoder rejected default HEAD segment: %v", err)
+		}
+		if len(gotRecs) != 3 || gotRecs[0].LSN != 1 || gotRecs[1].LSN != 2 || gotRecs[2].LSN != 3 {
+			t.Fatalf("strict 1890a9753 decoder recovered %d records, want LSN 1..3", len(gotRecs))
+		}
+
+		// Opt-in WithEmitPrefixHashV2Flag(true) stamps bit 3 on new batches while
+		// reopening cleanly on HEAD alongside the earlier unflagged-v2 batches.
+		w2, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false), WithEmitPrefixHashV2Flag(true))
+		if err != nil {
+			t.Fatalf("Open with WithEmitPrefixHashV2Flag(true): %v", err)
+		}
+		if _, err := w2.Append(Record{Type: RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("phase2-flagged-v2-step-4")}); err != nil {
+			t.Fatalf("Append 4: %v", err)
+		}
+		if err := w2.Close(); err != nil {
+			t.Fatalf("Close w2: %v", err)
+		}
+
+		segAfter := fs.DurableSnapshot()["wal-00000001.seg"]
+		offsAfter := findBatchOffsetsInSegment(t, segAfter, 4)
+		if segAfter[offsAfter[3]+5]&batchFlagPrefixHashV2 == 0 {
+			t.Fatalf("batch 4 with WithEmitPrefixHashV2Flag(true) missing bit 3 (flags=0x%x)", segAfter[offsAfter[3]+5])
+		}
+		if _, err := strict1890a9753DecodeSegment(1, segAfter); err == nil {
+			t.Fatalf("expected strict 1890a9753 decoder to reject flagged-v2 batch 4")
+		}
+
+		w3, err := Open(fs, WithClock(clk), WithPerShardLSN(true), WithLZ4(false))
+		if err != nil {
+			t.Fatalf("HEAD reopen of mixed unflagged-v2 + flagged-v2 segment: %v", err)
+		}
+		defer func() { _ = w3.Close() }()
+		st, ok := w3.ShardState(1)
+		if !ok || st.DurableLSN != 4 {
+			t.Fatalf("ShardState(1) = (%+v, %v), want DurableLSN=4", st, ok)
+		}
+	})
+}
+
 // TestCheckpointAndCommitFlagCompatMatrix exercises the wire format matrix for
 // wal.ckpt (v1, v2, v3), batchFlagHasCommits, trailerFlagHasCommits, and
 // unknown-flag / unknown-version rejection across segment, batch, and trailer
 // decoders.
 func TestCheckpointAndCommitFlagCompatMatrix(t *testing.T) {
 	t.Run("checkpoint_v1_v2_v3_codec_matrix", func(t *testing.T) {
+		const (
+			// Frozen golden hex fixtures for wal.ckpt v1, v2, and v3 wire layouts.
+			// Any accidental change to header layout, section ordering, or CRC32C
+			// framing will fail these byte-exact assertions immediately.
+			goldenCkptV1Hex = "" +
+				"4957434b0100000002000000010000000a00000000000000030000001e000000" +
+				"000000008313f9aa"
+			goldenCkptV2Hex = "" +
+				"4957434b0200000002000000010000000a00000000000000030000001e000000" +
+				"0000000002000000010000000c00000000000000020000001900000000000000" +
+				"2276888f"
+			goldenCkptV3Hex = "" +
+				"4957434b0300000002000000010000000a00000000000000030000001e000000" +
+				"0000000002000000010000000c00000000000000020000001900000000000000" +
+				"010000000400000028000000000000003a8e80cc"
+			goldenCkptV3ForgottenOnlyHex = "" +
+				"4957434b03000000000000000000000001000000040000002800000000000000" +
+				"eea8fdf2"
+		)
+
+		mustDecodeHex := func(s string) []byte {
+			t.Helper()
+			b, err := hex.DecodeString(s)
+			if err != nil {
+				t.Fatalf("hex.DecodeString: %v", err)
+			}
+			return b
+		}
+
 		ckpts := []checkpointEntry{{ShardID: 1, LSN: 10}, {ShardID: 3, LSN: 30}}
 		commits := []checkpointEntry{{ShardID: 1, LSN: 12}, {ShardID: 2, LSN: 25}}
 		forgotten := []checkpointEntry{{ShardID: 4, LSN: 40}}
 
 		// v1: checkpoints only (no commits, no forgotten).
+		goldenV1 := mustDecodeHex(goldenCkptV1Hex)
 		v1Buf := encodeCheckpointV3(ckpts, nil, nil)
-		if gotVer := binary.LittleEndian.Uint16(v1Buf[4:6]); gotVer != checkpointVersion {
-			t.Fatalf("encodeCheckpointV3(ckpts, nil, nil) version = %d, want %d", gotVer, checkpointVersion)
+		if !bytes.Equal(v1Buf, goldenV1) {
+			t.Fatalf("encodeCheckpointV3(v1) drifted from golden fixture:\n got=%x\nwant=%x", v1Buf, goldenV1)
 		}
-		gotCkpts, gotCommits, gotForgotten, ok := decodeCheckpointV3(v1Buf)
+		if gotVer := binary.LittleEndian.Uint16(goldenV1[4:6]); gotVer != checkpointVersion {
+			t.Fatalf("golden v1 version = %d, want %d", gotVer, checkpointVersion)
+		}
+		gotCkpts, gotCommits, gotForgotten, ok := decodeCheckpointV3(goldenV1)
 		if !ok {
-			t.Fatalf("decodeCheckpointV3(v1) failed")
+			t.Fatalf("decodeCheckpointV3(golden v1) failed")
 		}
 		if len(gotCkpts) != 2 || gotCkpts[0] != ckpts[0] || gotCkpts[1] != ckpts[1] ||
 			len(gotCommits) != 0 || len(gotForgotten) != 0 {
-			t.Fatalf("v1 round-trip mismatch: ckpts=%v commits=%v forgotten=%v", gotCkpts, gotCommits, gotForgotten)
+			t.Fatalf("v1 golden decode mismatch: ckpts=%v commits=%v forgotten=%v", gotCkpts, gotCommits, gotForgotten)
 		}
 
 		// v2: checkpoints + commits, len(forgotten)==0 MUST emit v2 (not v3) for clean rollback.
+		goldenV2 := mustDecodeHex(goldenCkptV2Hex)
 		v2Buf := encodeCheckpointV3(ckpts, commits, nil)
-		if gotVer := binary.LittleEndian.Uint16(v2Buf[4:6]); gotVer != checkpointVersionV2 {
-			t.Fatalf("encodeCheckpointV3(ckpts, commits, nil) version = %d, want %d", gotVer, checkpointVersionV2)
+		if !bytes.Equal(v2Buf, goldenV2) {
+			t.Fatalf("encodeCheckpointV3(v2) drifted from golden fixture:\n got=%x\nwant=%x", v2Buf, goldenV2)
 		}
-		gotCkpts, gotCommits, gotForgotten, ok = decodeCheckpointV3(v2Buf)
+		if gotVer := binary.LittleEndian.Uint16(goldenV2[4:6]); gotVer != checkpointVersionV2 {
+			t.Fatalf("golden v2 version = %d, want %d", gotVer, checkpointVersionV2)
+		}
+		gotCkpts, gotCommits, gotForgotten, ok = decodeCheckpointV3(goldenV2)
 		if !ok {
-			t.Fatalf("decodeCheckpointV3(v2) failed")
+			t.Fatalf("decodeCheckpointV3(golden v2) failed")
 		}
 		if len(gotCkpts) != 2 || len(gotCommits) != 2 || gotCommits[1] != commits[1] || len(gotForgotten) != 0 {
-			t.Fatalf("v2 round-trip mismatch: ckpts=%v commits=%v forgotten=%v", gotCkpts, gotCommits, gotForgotten)
+			t.Fatalf("v2 golden decode mismatch: ckpts=%v commits=%v forgotten=%v", gotCkpts, gotCommits, gotForgotten)
 		}
 
 		// v3: len(forgotten) > 0 emits v3 and preserves all three sections.
+		goldenV3 := mustDecodeHex(goldenCkptV3Hex)
 		v3Buf := encodeCheckpointV3(ckpts, commits, forgotten)
-		if gotVer := binary.LittleEndian.Uint16(v3Buf[4:6]); gotVer != checkpointVersionV3 {
-			t.Fatalf("encodeCheckpointV3(ckpts, commits, forgotten) version = %d, want %d", gotVer, checkpointVersionV3)
+		if !bytes.Equal(v3Buf, goldenV3) {
+			t.Fatalf("encodeCheckpointV3(v3) drifted from golden fixture:\n got=%x\nwant=%x", v3Buf, goldenV3)
 		}
-		gotCkpts, gotCommits, gotForgotten, ok = decodeCheckpointV3(v3Buf)
+		if gotVer := binary.LittleEndian.Uint16(goldenV3[4:6]); gotVer != checkpointVersionV3 {
+			t.Fatalf("golden v3 version = %d, want %d", gotVer, checkpointVersionV3)
+		}
+		gotCkpts, gotCommits, gotForgotten, ok = decodeCheckpointV3(goldenV3)
 		if !ok {
-			t.Fatalf("decodeCheckpointV3(v3) failed")
+			t.Fatalf("decodeCheckpointV3(golden v3) failed")
 		}
 		if len(gotCkpts) != 2 || len(gotCommits) != 2 || len(gotForgotten) != 1 || gotForgotten[0] != forgotten[0] {
-			t.Fatalf("v3 round-trip mismatch: ckpts=%v commits=%v forgotten=%v", gotCkpts, gotCommits, gotForgotten)
+			t.Fatalf("v3 golden decode mismatch: ckpts=%v commits=%v forgotten=%v", gotCkpts, gotCommits, gotForgotten)
 		}
 
 		// v3 with empty ckpts and empty commits, non-empty forgotten.
+		goldenV3ForgottenOnly := mustDecodeHex(goldenCkptV3ForgottenOnlyHex)
 		v3ForgottenOnly := encodeCheckpointV3(nil, nil, forgotten)
-		if gotVer := binary.LittleEndian.Uint16(v3ForgottenOnly[4:6]); gotVer != checkpointVersionV3 {
-			t.Fatalf("v3 forgotten-only version = %d, want %d", gotVer, checkpointVersionV3)
+		if !bytes.Equal(v3ForgottenOnly, goldenV3ForgottenOnly) {
+			t.Fatalf("encodeCheckpointV3(v3 forgotten-only) drifted from golden fixture:\n got=%x\nwant=%x", v3ForgottenOnly, goldenV3ForgottenOnly)
 		}
-		gotCkpts, gotCommits, gotForgotten, ok = decodeCheckpointV3(v3ForgottenOnly)
+		if gotVer := binary.LittleEndian.Uint16(goldenV3ForgottenOnly[4:6]); gotVer != checkpointVersionV3 {
+			t.Fatalf("golden v3 forgotten-only version = %d, want %d", gotVer, checkpointVersionV3)
+		}
+		gotCkpts, gotCommits, gotForgotten, ok = decodeCheckpointV3(goldenV3ForgottenOnly)
 		if !ok || len(gotCkpts) != 0 || len(gotCommits) != 0 || len(gotForgotten) != 1 || gotForgotten[0] != forgotten[0] {
-			t.Fatalf("v3 forgotten-only round-trip mismatch: ok=%v ckpts=%v commits=%v forgotten=%v", ok, gotCkpts, gotCommits, gotForgotten)
+			t.Fatalf("v3 forgotten-only golden decode mismatch: ok=%v ckpts=%v commits=%v forgotten=%v", ok, gotCkpts, gotCommits, gotForgotten)
 		}
 
 		// Negative checks: unknown checkpoint versions (0, 4) with valid CRC32C must be rejected.
@@ -1035,35 +1404,38 @@ func TestCheckpointAndCommitFlagCompatMatrix(t *testing.T) {
 		rec.PrefixHash = NextPrefixHash(0, 1, 1, RecSaveStep, rec.Payload)
 		commits := []checkpointEntry{{ShardID: 1, LSN: 1}, {ShardID: 2, LSN: 5}}
 
-		for _, useLZ4 := range []bool{false, true} {
-			frame, _, _, err := encodeBatchFrameFullWithScratch(7, []Record{rec}, commits, useLZ4, true, &scratch)
-			if err != nil {
-				t.Fatalf("encodeBatchFrameFullWithScratch(lz4=%v): %v", useLZ4, err)
-			}
-			bhdr, err := decodeBatchHeader(frame[:BatchHeaderSize])
-			if err != nil {
-				t.Fatalf("decodeBatchHeader(lz4=%v): %v", useLZ4, err)
-			}
-			if bhdr.Flags&batchFlagHasCommits == 0 {
-				t.Fatalf("expected batchFlagHasCommits set (lz4=%v), got flags=0x%x", useLZ4, bhdr.Flags)
-			}
-			if bhdr.Flags&batchFlagPrefixHashV2 == 0 {
-				t.Fatalf("expected batchFlagPrefixHashV2 set (lz4=%v), got flags=0x%x", useLZ4, bhdr.Flags)
-			}
-			gotRecs, gotCommits, err := decodeBatchPayloadWithCommits(7, frame[:BatchHeaderSize], bhdr, frame[BatchHeaderSize:])
-			if err != nil {
-				t.Fatalf("decodeBatchPayloadWithCommits(lz4=%v): %v", useLZ4, err)
-			}
-			if len(gotRecs) != 1 || gotRecs[0].PrefixHash != rec.PrefixHash {
-				t.Fatalf("decoded records mismatch (lz4=%v): %+v", useLZ4, gotRecs)
-			}
-			if len(gotCommits) != 2 || gotCommits[0] != commits[0] || gotCommits[1] != commits[1] {
-				t.Fatalf("decoded commits mismatch (lz4=%v): %+v", useLZ4, gotCommits)
+		for _, emitV2Flag := range []bool{false, true} {
+			for _, useLZ4 := range []bool{false, true} {
+				frame, _, _, err := encodeBatchFrameFullWithScratch(7, []Record{rec}, commits, useLZ4, true, emitV2Flag, &scratch)
+				if err != nil {
+					t.Fatalf("encodeBatchFrameFullWithScratch(lz4=%v emitV2=%v): %v", useLZ4, emitV2Flag, err)
+				}
+				bhdr, err := decodeBatchHeader(frame[:BatchHeaderSize])
+				if err != nil {
+					t.Fatalf("decodeBatchHeader(lz4=%v emitV2=%v): %v", useLZ4, emitV2Flag, err)
+				}
+				if bhdr.Flags&batchFlagHasCommits == 0 {
+					t.Fatalf("expected batchFlagHasCommits set (lz4=%v emitV2=%v), got flags=0x%x", useLZ4, emitV2Flag, bhdr.Flags)
+				}
+				gotV2Flag := bhdr.Flags&batchFlagPrefixHashV2 != 0
+				if gotV2Flag != emitV2Flag {
+					t.Fatalf("batchFlagPrefixHashV2 = %v, want %v (lz4=%v flags=0x%x)", gotV2Flag, emitV2Flag, useLZ4, bhdr.Flags)
+				}
+				gotRecs, gotCommits, err := decodeBatchPayloadWithCommits(7, frame[:BatchHeaderSize], bhdr, frame[BatchHeaderSize:])
+				if err != nil {
+					t.Fatalf("decodeBatchPayloadWithCommits(lz4=%v emitV2=%v): %v", useLZ4, emitV2Flag, err)
+				}
+				if len(gotRecs) != 1 || gotRecs[0].PrefixHash != rec.PrefixHash {
+					t.Fatalf("decoded records mismatch (lz4=%v emitV2=%v): %+v", useLZ4, emitV2Flag, gotRecs)
+				}
+				if len(gotCommits) != 2 || gotCommits[0] != commits[0] || gotCommits[1] != commits[1] {
+					t.Fatalf("decoded commits mismatch (lz4=%v emitV2=%v): %+v", useLZ4, emitV2Flag, gotCommits)
+				}
 			}
 		}
 
 		// Batch without commits must NOT set batchFlagHasCommits.
-		noCommitFrame, _, _, err := encodeBatchFrameFullWithScratch(7, []Record{rec}, nil, false, false, &scratch)
+		noCommitFrame, _, _, err := encodeBatchFrameFullWithScratch(7, []Record{rec}, nil, false, false, false, &scratch)
 		if err != nil {
 			t.Fatalf("encodeBatchFrameFullWithScratch(no commits): %v", err)
 		}
@@ -1220,7 +1592,7 @@ func TestReservedNonZeroFailsClosed(t *testing.T) {
 	rec3.PrefixHash = NextPrefixHash(st1.PrefixHash, rec3.Term, rec3.LSN, rec3.Type, rec3.Payload)
 
 	var scratch batchEncoderScratch
-	frame, _, _, err := encodeBatchFrameFullWithScratch(1, []Record{rec3}, nil, false, false, &scratch)
+	frame, _, _, err := encodeBatchFrameFullWithScratch(1, []Record{rec3}, nil, false, false, false, &scratch)
 	if err != nil {
 		t.Fatalf("encodeBatchFrameFullWithScratch: %v", err)
 	}

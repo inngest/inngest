@@ -59,12 +59,13 @@ const lockName = "wal.lock"
 type Option func(*walConfig)
 
 type walConfig struct {
-	clock         sys.Clock
-	segmentBytes  int64
-	maxBatchBytes int
-	lz4Enabled    bool
-	walDelay      time.Duration
-	perShardLSN   bool
+	clock                sys.Clock
+	segmentBytes         int64
+	maxBatchBytes        int
+	lz4Enabled           bool
+	walDelay             time.Duration
+	perShardLSN          bool
+	emitPrefixHashV2Flag bool
 }
 
 func defaultConfig() walConfig {
@@ -147,6 +148,18 @@ func WithStripes(int) Option {
 func WithPerShardLSN(enabled bool) Option {
 	return func(cfg *walConfig) {
 		cfg.perShardLSN = enabled
+	}
+}
+
+// WithEmitPrefixHashV2Flag controls whether newly encoded batch frames set
+// batchFlagPrefixHashV2 (bit 3) in the batch header flags. Defaults to false
+// for safe two-phase rollouts: newly written batches always compute v2 prefix
+// hashes while leaving bit 3 clear so older binaries that only accept flags
+// 0x07 can cleanly reopen the active segment on rollback without truncating its
+// tip. Enable once all deployed binaries understand bit 3.
+func WithEmitPrefixHashV2Flag(enabled bool) Option {
+	return func(cfg *walConfig) {
+		cfg.emitPrefixHashV2Flag = enabled
 	}
 }
 
@@ -356,14 +369,15 @@ type WAL struct {
 	activeReplays  int
 	closing        bool
 
-	fs            sys.FileStore
-	lock          io.Closer // lockName on fs, nil when fs is not a sys.Locker
-	clock         sys.Clock
-	segmentBytes  int64
-	maxBatchBytes int
-	lz4Enabled    bool
-	perShardLSN   bool
-	walDelayNS    atomic.Int64
+	fs                   sys.FileStore
+	lock                 io.Closer // lockName on fs, nil when fs is not a sys.Locker
+	clock                sys.Clock
+	segmentBytes         int64
+	maxBatchBytes        int
+	lz4Enabled           bool
+	perShardLSN          bool
+	emitPrefixHashV2Flag bool
+	walDelayNS           atomic.Int64
 
 	segments  []*segmentMeta
 	active    *segmentMeta
@@ -501,25 +515,26 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 	})
 
 	w := &WAL{
-		fs:                 fs,
-		lock:               lock,
-		clock:              cfg.clock,
-		segmentBytes:       cfg.segmentBytes,
-		maxBatchBytes:      cfg.maxBatchBytes,
-		lz4Enabled:         cfg.lz4Enabled,
-		perShardLSN:        cfg.perShardLSN,
-		nextSegID:          1,
-		durableShards:      make(map[uint32]ShardState),
-		stagedShards:       make(map[uint32]ShardState),
-		shardResetPos:      make(map[uint32]shardResetLoc),
-		shardResetAnchors:  make(map[uint32]Record),
-		shardResetGen:      make(map[uint32]uint64),
-		shardTruncates:     make(map[uint32][]shardTruncateRule),
-		forgotten:          make(map[uint32]uint64),
-		ckpts:              make(map[uint32]uint64),
-		committed:          make(map[uint32]uint64),
-		persistedCommitted: make(map[uint32]uint64),
-		ckptCommitted:      make(map[uint32]uint64),
+		fs:                   fs,
+		lock:                 lock,
+		clock:                cfg.clock,
+		segmentBytes:         cfg.segmentBytes,
+		maxBatchBytes:        cfg.maxBatchBytes,
+		lz4Enabled:           cfg.lz4Enabled,
+		perShardLSN:          cfg.perShardLSN,
+		emitPrefixHashV2Flag: cfg.emitPrefixHashV2Flag,
+		nextSegID:            1,
+		durableShards:        make(map[uint32]ShardState),
+		stagedShards:         make(map[uint32]ShardState),
+		shardResetPos:        make(map[uint32]shardResetLoc),
+		shardResetAnchors:    make(map[uint32]Record),
+		shardResetGen:        make(map[uint32]uint64),
+		shardTruncates:       make(map[uint32][]shardTruncateRule),
+		forgotten:            make(map[uint32]uint64),
+		ckpts:                make(map[uint32]uint64),
+		committed:            make(map[uint32]uint64),
+		persistedCommitted:   make(map[uint32]uint64),
+		ckptCommitted:        make(map[uint32]uint64),
 	}
 	w.leaderCond = sync.NewCond(&w.mu)
 	w.walDelayNS.Store(int64(cfg.walDelay))
@@ -1322,7 +1337,19 @@ func (w *WAL) verifyBatchPerShardLSNs(recs []Record) bool {
 }
 
 func (w *WAL) verifyBatchPrefixHashes(recs []Record, batchFlags uint8, isFirstEverSegment bool) bool {
-	useV2 := batchFlags&batchFlagPrefixHashV2 != 0
+	if batchFlags&batchFlagPrefixHashV2 != 0 {
+		return w.verifyBatchPrefixHashesWithVersion(recs, true, isFirstEverSegment)
+	}
+	// Batches without batchFlagPrefixHashV2 may come from either pre-flag v2
+	// writers (which emitted v2 prefix hashes with bit 3 clear) or legacy v1
+	// writers. Require every verifiable non-anchor record in the batch to match
+	// a single consistent formula (all v2 or all v1); mixed or corrupt hashes
+	// fail closed.
+	return w.verifyBatchPrefixHashesWithVersion(recs, true, isFirstEverSegment) ||
+		w.verifyBatchPrefixHashesWithVersion(recs, false, isFirstEverSegment)
+}
+
+func (w *WAL) verifyBatchPrefixHashesWithVersion(recs []Record, useV2 bool, isFirstEverSegment bool) bool {
 	local := make(map[uint32]uint64, len(recs))
 	for i := range recs {
 		rec := &recs[i]
@@ -2795,6 +2822,7 @@ func (w *WAL) leadFlushLocked() error {
 	batchOff := w.active.writeOff
 	lz4Enabled := w.lz4Enabled
 	perShardLSN := w.perShardLSN
+	emitPrefixHashV2Flag := w.emitPrefixHashV2Flag
 
 	// Piggyback any dirty per-shard commit watermarks onto this group-commit
 	// batch so steady-state writes make committed LSNs durable in the same
@@ -2863,7 +2891,7 @@ func (w *WAL) leadFlushLocked() error {
 	w.mu.Unlock()
 
 	var ioErr error
-	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, &w.encScratch)
+	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, emitPrefixHashV2Flag, &w.encScratch)
 	if len(batchPooled) > 0 {
 		// Payloads are now copied into encScratch.rawBuf (or encoding failed).
 		// Drop payload refs and return pooled buffers off-lock before Pwrite /

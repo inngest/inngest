@@ -573,10 +573,10 @@ func computeBatchCRC32C(segID uint64, hdrFields []byte, payload []byte) uint32 {
 }
 
 func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
-	return encodeBatchFrameFullWithScratch(segID, recs, nil, useLZ4, false, sc)
+	return encodeBatchFrameFullWithScratch(segID, recs, nil, useLZ4, false, false, sc)
 }
 
-func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
+func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, emitPrefixHashV2Flag bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
 	if len(recs) == 0 {
 		return nil, 0, false, errors.New("empty batch")
 	}
@@ -629,7 +629,10 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 	frameBuf := sc.ensureFrameBuf(neededFrameCap)
 
 	var payloadLen int
-	flags := batchFlagPrefixHashV2
+	var flags uint8
+	if emitPrefixHashV2Flag {
+		flags |= batchFlagPrefixHashV2
+	}
 	if perShardMode || hasReset {
 		flags |= batchFlagPerShardLSN
 	}

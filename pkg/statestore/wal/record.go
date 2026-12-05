@@ -121,7 +121,7 @@ func DecodeTermBarrier(b []byte) (TermBarrierPayload, error) {
 }
 
 // LegacyNextPrefixHash computes the v1 per-shard prefix hash chain used by
-// batch frames without batchFlagPrefixHashV2:
+// legacy batch frames written before the v2 payload-hash prefix chain:
 // xxhash64(prevHash || term || lsn || type || payload).
 func LegacyNextPrefixHash(prevHash, term, lsn uint64, recType RecordType, payload []byte) uint64 {
 	const (
