@@ -200,16 +200,149 @@ func TestDeleteColdRunReplayZeroColdReads(t *testing.T) {
 	}
 }
 
-// TestPerShardWALBudgetIsolation verifies that in shared-WAL PerShardLSN mode,
-// one shard exceeding the per-engine WAL checkpoint budget does not inflate
-// another shard's walRetainedBytes or trigger early cold flushes on the quiet
-// shard (even when the quiet shard has records in sealed WAL segments).
-func TestPerShardWALBudgetIsolation(t *testing.T) {
+// TestSharedWALQuietPinningShardBoundedGrowth verifies that a quiet shard with
+// a single continuously-touched run in the oldest WAL segment still flushes
+// that pinning run when the shared node WAL exceeds budget, allowing old WAL
+// segments to reclaim so node WAL disk usage stays bounded.
+func TestSharedWALQuietPinningShardBoundedGrowth(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
 	walFS := sim.NewSimFS(sim.NewRand(7201))
 	coldFS1 := sim.NewSimFS(sim.NewRand(7202))
 	coldFS2 := sim.NewSimFS(sim.NewRand(7203))
+
+	const segBytes = int64(32 << 10)
+	const budget = int64(128 << 10)
+
+	sharedW, err := wal.Open(walFS,
+		wal.WithClock(clk),
+		wal.WithPerShardLSN(true),
+		wal.WithSegmentBytes(segBytes),
+		wal.WithLZ4(false),
+	)
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = sharedW.Close() }()
+	coord := wal.NewNodeWALCoordinator(sharedW, clk)
+
+	eng1, err := New(
+		WithClock(clk),
+		WithShardID(1),
+		WithSharedWAL(coord),
+		WithColdStore(coldFS1, cold.WithSyncIO(true)),
+		WithArenaBytes(8<<20),
+		WithMaxRuns(512),
+		WithFlushAge(time.Hour),
+		WithWALCheckpointBudget(budget),
+		WithKeyTTL(24*time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("new eng1: %v", err)
+	}
+	defer func() { _ = eng1.Close() }()
+
+	eng2, err := New(
+		WithClock(clk),
+		WithShardID(2),
+		WithSharedWAL(coord),
+		WithColdStore(coldFS2, cold.WithSyncIO(true)),
+		WithArenaBytes(8<<20),
+		WithMaxRuns(512),
+		WithFlushAge(time.Hour),
+		WithWALCheckpointBudget(budget),
+		WithKeyTTL(24*time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("new eng2: %v", err)
+	}
+	defer func() { _ = eng2.Close() }()
+
+	// Quiet Shard 2 creates a single small run in segment 1 and keeps saving
+	// steps to it so FlushAgedRuns will never age it out.
+	r2 := ulid.MustNew(uint64(clk.Now().UnixMilli()), bytes.NewReader([]byte("s2-quiet-pin-001")))
+	if _, err := eng2.CreateRecord(ctx, statestore.CreateRecordReq{
+		ID:     r2,
+		Meta:   statestore.RecordMeta{ID: r2, Body: []byte(`{"shard":2}`)},
+		Events: [][]byte{[]byte(`{"e":"quiet"}`)},
+	}); err != nil {
+		t.Fatalf("eng2 CreateRecord: %v", err)
+	}
+
+	blob := bytes.Repeat([]byte("B"), 14<<10)
+	var maxDiskBytes int64
+	quietFlushes := 0
+	for round := 0; round < 12; round++ {
+		// Continuously touch r2 so it stays hot/fresh.
+		clk.Advance(time.Second)
+		if _, err := eng2.AppendItem(ctx, statestore.AppendItemReq{
+			ID:     r2,
+			ItemID: fmt.Sprintf("step-%d", round),
+			Data:   []byte(`{"ok":true}`),
+		}); err != nil {
+			t.Fatalf("eng2 AppendItem round %d: %v", round, err)
+		}
+
+		// Busy Shard 1 writes ~112 KiB per round (~1.3 MiB total = >10x budget).
+		for j := 0; j < 8; j++ {
+			id := ulid.MustNew(uint64(clk.Now().UnixMilli())+uint64(round*100+j+1), bytes.NewReader([]byte(fmt.Sprintf("s1-r%02d-j%02d-0000", round, j))))
+			if _, err := eng1.CreateRecord(ctx, statestore.CreateRecordReq{
+				ID:     id,
+				Meta:   statestore.RecordMeta{ID: id, Body: []byte(`{"shard":1}`)},
+				Events: [][]byte{blob},
+			}); err != nil {
+				t.Fatalf("eng1 CreateRecord r=%d j=%d: %v", round, j, err)
+			}
+		}
+
+		if _, err := eng1.FlushForWALBudget(); err != nil {
+			t.Fatalf("eng1.FlushForWALBudget round %d: %v", round, err)
+		}
+		if n, err := eng2.FlushForWALBudget(); err != nil {
+			t.Fatalf("eng2.FlushForWALBudget round %d: %v", round, err)
+		} else {
+			quietFlushes += n
+		}
+		if _, err := eng1.ReclaimWAL(0); err != nil {
+			t.Fatalf("eng1.ReclaimWAL round %d: %v", round, err)
+		}
+		if _, err := eng2.ReclaimWAL(0); err != nil {
+			t.Fatalf("eng2.ReclaimWAL round %d: %v", round, err)
+		}
+		if _, err := coord.Reclaim(0); err != nil {
+			t.Fatalf("coord.Reclaim round %d: %v", round, err)
+		}
+
+		if cur := sharedW.Stats().CurrentDiskBytes; cur > maxDiskBytes {
+			maxDiskBytes = cur
+		}
+	}
+
+	wst := sharedW.Stats()
+	if quietFlushes == 0 {
+		t.Fatal("expected quiet pinning Shard 2 to flush its pinning run to unblock shared WAL reclaim")
+	}
+	if wst.ReclaimedSegments == 0 {
+		t.Fatal("expected shared WAL to reclaim sealed segments")
+	}
+	// Shared WAL must stay bounded near budget (<= 2x budget after each pass),
+	// never growing linearly to 10x+ budget.
+	if maxDiskBytes > 2*budget {
+		t.Fatalf("shared WAL grew to %d bytes (> 2x budget %d); quiet shard pinned WAL", maxDiskBytes, 2*budget)
+	}
+}
+
+// TestSharedWALNonPinningShardDoesNotFlushEarly verifies that when Busy Shard 1
+// pushes the shared WAL over budget across old sealed segments, Quiet Shard 2
+// whose unflushed hot runs only live in recent tail segments within budget
+// does NOT flush early (ShardExcessSealedMaxLSN == 0), while per-shard
+// ShardRetainedBytes stays isolated across WAL reopen.
+func TestSharedWALNonPinningShardDoesNotFlushEarly(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(7211))
+	coldFS1 := sim.NewSimFS(sim.NewRand(7212))
+	coldFS2 := sim.NewSimFS(sim.NewRand(7213))
 
 	const segBytes = int64(32 << 10)
 	const budget = int64(128 << 10)
@@ -254,18 +387,7 @@ func TestPerShardWALBudgetIsolation(t *testing.T) {
 		t.Fatalf("new eng2: %v", err)
 	}
 
-	// Write a small hot run on Shard 2 (~2 KiB) so it sits inside segment 1.
-	r2 := ulid.MustNew(uint64(clk.Now().UnixMilli()), bytes.NewReader([]byte("s2-quiet-run-001")))
-	if _, err := eng2.CreateRecord(ctx, statestore.CreateRecordReq{
-		ID:     r2,
-		Meta:   statestore.RecordMeta{ID: r2, Body: []byte(`{"shard":2}`)},
-		Events: [][]byte{bytes.Repeat([]byte("q"), 2<<10)},
-	}); err != nil {
-		t.Fatalf("eng2 CreateRecord: %v", err)
-	}
-
-	// Write > 2x budget (~280 KiB) on Shard 1, sealing segment 1 (which also holds
-	// Shard 2's record!) and several more segments.
+	// Write > 2x budget (~280 KiB) on Shard 1 across old sealed segments first.
 	blob := bytes.Repeat([]byte("B"), 14<<10)
 	for i := 0; i < 20; i++ {
 		id := ulid.MustNew(uint64(clk.Now().UnixMilli())+uint64(i+1), bytes.NewReader([]byte(fmt.Sprintf("s1-heavy-%07d", i))))
@@ -278,25 +400,36 @@ func TestPerShardWALBudgetIsolation(t *testing.T) {
 		}
 	}
 
+	// Now write a small hot run on Shard 2 (~2 KiB) in the newest tail segment
+	// (within budget of the WAL head) and seal it so Shard 2 even has a sealed
+	// segment, just not an excess one.
+	r2 := ulid.MustNew(uint64(clk.Now().UnixMilli())+500, bytes.NewReader([]byte("s2-tail-run-0001")))
+	if _, err := eng2.CreateRecord(ctx, statestore.CreateRecordReq{
+		ID:     r2,
+		Meta:   statestore.RecordMeta{ID: r2, Body: []byte(`{"shard":2}`)},
+		Events: [][]byte{bytes.Repeat([]byte("q"), 2<<10)},
+	}); err != nil {
+		t.Fatalf("eng2 CreateRecord: %v", err)
+	}
+	if err := sharedW.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+
 	wst := sharedW.Stats()
 	if wst.CurrentDiskBytes <= budget {
 		t.Fatalf("whole WAL CurrentDiskBytes=%d, want > budget %d", wst.CurrentDiskBytes, budget)
 	}
 	if sharedW.ShardSealedMaxLSN(2) == 0 {
-		t.Fatal("expected Shard 2 to have a record in a sealed segment")
+		t.Fatal("expected Shard 2 to have a record in a sealed tail segment")
+	}
+	if got := sharedW.ShardExcessSealedMaxLSN(2, budget); got != 0 {
+		t.Fatalf("ShardExcessSealedMaxLSN(2, budget) = %d, want 0 (Shard 2 is only in tail within budget)", got)
+	}
+	if got := sharedW.ShardExcessSealedMaxLSN(1, budget); got == 0 {
+		t.Fatal("expected ShardExcessSealedMaxLSN(1, budget) > 0")
 	}
 
-	s1Bytes := eng1.walRetainedBytes(wst)
-	s2Bytes := eng2.walRetainedBytes(wst)
-	if s1Bytes <= budget {
-		t.Fatalf("Shard 1 walRetainedBytes=%d, want > budget %d", s1Bytes, budget)
-	}
-	if s2Bytes >= 16<<10 {
-		t.Fatalf("Shard 2 walRetainedBytes=%d, want < 16 KiB (actual ~2 KiB)", s2Bytes)
-	}
-
-	// Shard 2 must NOT flush its hot run early despite whole-node WAL >> budget
-	// and despite Shard 2 having ShardSealedMaxLSN(2) > 0.
+	// Non-pinning Shard 2 must NOT flush its hot run early despite whole-node WAL >> budget.
 	if flushed, err := eng2.FlushForWALBudget(); err != nil || flushed != 0 {
 		t.Fatalf("eng2.FlushForWALBudget() = (%d, %v), want (0, nil)", flushed, err)
 	}

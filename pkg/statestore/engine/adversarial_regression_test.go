@@ -434,9 +434,8 @@ func TestSharedWALMaintenancePostReclaimNoThrashAndPerShardSealedLSN(t *testing.
 	if postReclaim.CurrentDiskBytes > budget {
 		t.Fatalf("expected CurrentDiskBytes (%d) <= budget (%d) after reclaim", postReclaim.CurrentDiskBytes, budget)
 	}
-	wantShard1Retained := sharedW.ShardRetainedBytes(1)
-	if got := eng1.walRetainedBytes(postReclaim); got != wantShard1Retained || got > postReclaim.CurrentDiskBytes {
-		t.Fatalf("walRetainedBytes = %d, want ShardRetainedBytes(1)=%d <= CurrentDiskBytes=%d (not DiskBytesWritten %d)", got, wantShard1Retained, postReclaim.CurrentDiskBytes, postReclaim.DiskBytesWritten)
+	if got := eng1.walRetainedBytes(postReclaim); got != postReclaim.CurrentDiskBytes {
+		t.Fatalf("walRetainedBytes = %d, want CurrentDiskBytes=%d (not DiskBytesWritten %d)", got, postReclaim.CurrentDiskBytes, postReclaim.DiskBytesWritten)
 	}
 
 	// Create a new hot run on shard 1 and run maintenance ticks: zero spurious

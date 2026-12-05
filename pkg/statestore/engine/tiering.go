@@ -1597,6 +1597,20 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 		return 0, nil
 	}
 
+	var cutoffLSN uint64
+	if wst.SealedSegments > 0 {
+		// Only flush runs that actually pin sealed WAL segments pushing the
+		// shared/local WAL over budget. Shards whose unflushed runs live only
+		// in newer tail segments within budget get cutoffLSN == 0 and exit
+		// without scanning RunIndex or flushing early.
+		cutoffLSN = e.wal.ShardExcessSealedMaxLSN(e.shardID, e.walCheckpointBudget)
+		if cutoffLSN == 0 {
+			return 0, nil
+		}
+	} else if e.wal.PerShardLSN() && e.wal.ShardRetainedBytes(e.shardID) == 0 {
+		return 0, nil
+	}
+
 	spPtr := e.index.sprigs.Load()
 	if spPtr == nil {
 		return 0, nil
@@ -1620,7 +1634,7 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 			if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
 				continue
 			}
-			if lsn := sp.syncMeta[slot].FirstUnflushedLSN; lsn > 0 {
+			if lsn := sp.syncMeta[slot].FirstUnflushedLSN; lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
 				cands = append(cands, walCand{runID: ent.RunID, firstLSN: lsn})
 			}
 		}
@@ -1638,28 +1652,12 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	})
 
 	var ids []ulid.ULID
-	if wst.SealedSegments > 0 {
-		sealedMax := wst.SealedMaxLSN
-		if e.wal.PerShardLSN() {
-			sealedMax = e.wal.ShardSealedMaxLSN(e.shardID)
+	if cutoffLSN > 0 {
+		ids = make([]ulid.ULID, len(cands))
+		for i, c := range cands {
+			ids[i] = c.runID
 		}
-		if sealedMax > 0 {
-			for _, c := range cands {
-				if c.firstLSN <= sealedMax {
-					ids = append(ids, c.runID)
-				} else {
-					break
-				}
-			}
-		}
-		if e.wal.PerShardLSN() && len(ids) == 0 {
-			// This shard has no unflushed runs in any sealed segment, so
-			// flushing its active-segment runs will not unpin any sealed
-			// segments in a shared WAL.
-			return 0, nil
-		}
-	}
-	if len(ids) == 0 {
+	} else {
 		n := len(cands) / 4
 		if n < 1 {
 			n = 1

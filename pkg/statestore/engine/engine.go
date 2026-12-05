@@ -1049,9 +1049,6 @@ func (e *Engine) walRetainedBytes(wst wal.Stats) int64 {
 	if e.wal == nil {
 		return 0
 	}
-	if e.wal.PerShardLSN() {
-		return e.wal.ShardRetainedBytes(e.shardID)
-	}
 	return wst.CurrentDiskBytes
 }
 
@@ -1853,8 +1850,10 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 				}
 				slot, ent, found = sp.findLocked(bi, id)
 				if !found || !ent.IsLive() {
+					// a Delete can write its tombstone during the cold read.  the
+					// check at the top of the loop waits until that Delete commits.
 					sp.mu.Unlock()
-					break
+					continue
 				}
 				if ent.TierState == TierFlushing {
 					epoch := e.flushEpoch.Load()

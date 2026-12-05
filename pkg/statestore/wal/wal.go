@@ -5000,6 +5000,73 @@ func (w *WAL) ShardSealedMaxLSN(shardID uint32) uint64 {
 	return maxL
 }
 
+// ShardExcessSealedMaxLSN returns the highest non-superseded LSN for shardID
+// present in the oldest sealed segments that push total on-disk WAL bytes above
+// budget. It returns 0 when total WAL bytes <= budget, when no sealed segments
+// are excess, or when shardID has no non-superseded records in those excess
+// segments.
+//
+// In a shared multi-shard WAL, a quiet shard holding even one old record pins
+// the oldest sealed segment and blocks reclamation of all newer segments.
+// Targeting excess sealed segments ensures any pinning shard flushes the runs
+// blocking reclaim while non-pinning shards with hot runs only in recent tail
+// segments skip flushing entirely.
+func (w *WAL) ShardExcessSealedMaxLSN(shardID uint32, budget int64) uint64 {
+	if budget <= 0 {
+		return 0
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var tailBytes int64
+	excessIdx := -1
+	for i := len(w.segments) - 1; i >= 0; i-- {
+		tailBytes += w.segments[i].fileSize
+		if tailBytes > budget && w.segments[i].sealed {
+			excessIdx = i
+			break
+		}
+	}
+	if excessIdx < 0 {
+		return 0
+	}
+
+	var maxL uint64
+	if !w.perShardLSN {
+		for j := 0; j <= excessIdx; j++ {
+			seg := w.segments[j]
+			if seg.sealed && seg.maxLSN > maxL {
+				maxL = seg.maxLSN
+			}
+		}
+		return maxL
+	}
+
+	resetLoc, hasReset := w.shardResetPos[shardID]
+	truncRules := w.shardTruncates[shardID]
+	for j := 0; j <= excessIdx; j++ {
+		seg := w.segments[j]
+		if !seg.sealed {
+			continue
+		}
+		if hasReset && seg.id < resetLoc.segID {
+			continue
+		}
+		if sp, ok := seg.findSpan(shardID); ok {
+			effMax := sp.MaxLSN
+			for _, r := range truncRules {
+				if r.segID > seg.id && r.targetLSN < effMax {
+					effMax = r.targetLSN
+				}
+			}
+			if effMax > maxL {
+				maxL = effMax
+			}
+		}
+	}
+	return maxL
+}
+
 // AllShardStates returns a copy of all known durable per-shard states.
 func (w *WAL) AllShardStates() map[uint32]ShardState {
 	w.mu.RLock()
