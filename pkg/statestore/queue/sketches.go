@@ -4,7 +4,6 @@ import (
 	"math"
 	"math/bits"
 	"sort"
-	"sync"
 )
 
 const (
@@ -23,6 +22,16 @@ const (
 // hllAlphaM is the bias correction constant for m = 4096 registers.
 const hllAlphaM = 0.7213 / (1.0 + 1.079/float64(HLLRegisters))
 
+// hllInvPow2 precomputes 2^(-i) for i in [0..63] so HLL estimation avoids
+// per-register math.Ldexp calls (~20x faster).
+var hllInvPow2 [64]float64
+
+func init() {
+	for i := range hllInvPow2 {
+		hllInvPow2[i] = math.Ldexp(1.0, -i)
+	}
+}
+
 // HLL implements a HyperLogLog cardinality sketch with p=12 (4096 byte
 // registers) supporting element-wise max Merge across nodes.
 type HLL struct {
@@ -31,6 +40,10 @@ type HLL struct {
 
 // AddHash observes a 64-bit uniformly hashed value.
 func (h *HLL) AddHash(hash uint64) {
+	_ = h.addHashChanged(hash)
+}
+
+func (h *HLL) addHashChanged(hash uint64) bool {
 	idx := hash >> (64 - HLLPrecision)
 	// Keep the remaining 52 bits shifted left, set sentinel bit at bit 11 so
 	// rho is strictly in [1..53].
@@ -38,7 +51,9 @@ func (h *HLL) AddHash(hash uint64) {
 	rho := uint8(bits.LeadingZeros64(w) + 1)
 	if rho > h.Regs[idx] {
 		h.Regs[idx] = rho
+		return true
 	}
+	return false
 }
 
 // Estimate returns the estimated distinct cardinality.
@@ -63,7 +78,11 @@ func estimateHLLRegs(regs *[HLLRegisters]uint8) float64 {
 		if v == 0 {
 			zeros++
 		}
-		sum += math.Ldexp(1.0, -int(v))
+		if int(v) < len(hllInvPow2) {
+			sum += hllInvPow2[v]
+		} else {
+			sum += math.Ldexp(1.0, -int(v))
+		}
 	}
 	m := float64(HLLRegisters)
 	est := hllAlphaM * m * m / sum
@@ -77,8 +96,9 @@ func estimateHLLRegs(regs *[HLLRegisters]uint8) float64 {
 // RotatingHLL maintains a cur/prev rotating HyperLogLog window so rolling
 // cardinality estimates never drop to zero on rotation.
 type RotatingHLL struct {
-	Cur  HLL
-	Prev HLL
+	Cur     HLL
+	Prev    HLL
+	hasPrev bool
 }
 
 // AddHash records hash into the current window.
@@ -86,14 +106,22 @@ func (r *RotatingHLL) AddHash(hash uint64) {
 	r.Cur.AddHash(hash)
 }
 
+func (r *RotatingHLL) addHashChanged(hash uint64) bool {
+	return r.Cur.addHashChanged(hash)
+}
+
 // Rotate moves Cur to Prev and clears Cur.
 func (r *RotatingHLL) Rotate() {
 	r.Prev = r.Cur
 	clear(r.Cur.Regs[:])
+	r.hasPrev = true
 }
 
 // Estimate returns the combined distinct cardinality across Cur U Prev.
 func (r *RotatingHLL) Estimate() float64 {
+	if !r.hasPrev {
+		return estimateHLLRegs(&r.Cur.Regs)
+	}
 	var combined [HLLRegisters]uint8
 	for i := 0; i < HLLRegisters; i++ {
 		combined[i] = max(r.Cur.Regs[i], r.Prev.Regs[i])
@@ -263,171 +291,30 @@ func (d *DepthHistogram) Merge(other [DepthHistBins]uint64) {
 	}
 }
 
-const maxSketchGroups = 1024
+const (
+	maxSketchGroups   = 1024
+	maxTrackedClients = 4096
+)
 
 type groupSketch struct {
-	scope   [16]byte
-	hll     RotatingHLL
-	topK    SpaceSavingTopK
-	hist    DepthHistogram
-	backlog int64
+	scope         [16]byte
+	hll           RotatingHLL
+	topK          SpaceSavingTopK
+	hist          DepthHistogram
+	backlog       int64
+	totalObserved uint64
 
-	// Intrusive LRU pointers (lruHead = MRU, lruTail = LRU).
-	prev *groupSketch
-	next *groupSketch
-}
+	// Cached HLL estimate so TelemetrySnapshot skips clean groups and computes
+	// dirty groups strictly outside telemetryTracker.mu.
+	cachedEst float64
+	hllGen    uint64
+	estDirty  bool
 
-// sketchRegistry manages per-GroupScope observability sketches in DRAM (0 WAL/NVMe).
-// Bounded to maxSketchGroups entries via LRU eviction of idle (backlog == 0) groups.
-type sketchRegistry struct {
-	mu      sync.Mutex
-	groups  map[[16]byte]*groupSketch
-	lruHead *groupSketch
-	lruTail *groupSketch
-}
-
-func newSketchRegistry() *sketchRegistry {
-	return &sketchRegistry{
-		groups: make(map[[16]byte]*groupSketch),
-	}
-}
-
-func (r *sketchRegistry) unlinkLocked(gs *groupSketch) {
-	if gs.prev != nil {
-		gs.prev.next = gs.next
-	} else if r.lruHead == gs {
-		r.lruHead = gs.next
-	}
-	if gs.next != nil {
-		gs.next.prev = gs.prev
-	} else if r.lruTail == gs {
-		r.lruTail = gs.prev
-	}
-	gs.prev = nil
-	gs.next = nil
-}
-
-func (r *sketchRegistry) pushFrontLocked(gs *groupSketch) {
-	gs.prev = nil
-	gs.next = r.lruHead
-	if r.lruHead != nil {
-		r.lruHead.prev = gs
-	} else {
-		r.lruTail = gs
-	}
-	r.lruHead = gs
-}
-
-func (r *sketchRegistry) moveToFrontLocked(gs *groupSketch) {
-	if r.lruHead == gs {
-		return
-	}
-	r.unlinkLocked(gs)
-	r.pushFrontLocked(gs)
-}
-
-func (r *sketchRegistry) getOrCreateLocked(scope [16]byte) *groupSketch {
-	if gs, ok := r.groups[scope]; ok {
-		r.moveToFrontLocked(gs)
-		return gs
-	}
-	if len(r.groups) >= maxSketchGroups {
-		// Evict least-recently-used idle (backlog == 0) group sketch.
-		var victim *groupSketch
-		for cur := r.lruTail; cur != nil; cur = cur.prev {
-			if cur.backlog <= 0 {
-				victim = cur
-				break
-			}
-		}
-		if victim == nil {
-			return nil
-		}
-		r.unlinkLocked(victim)
-		delete(r.groups, victim.scope)
-	}
-	gs := &groupSketch{scope: scope}
-	r.groups[scope] = gs
-	r.pushFrontLocked(gs)
-	return gs
-}
-
-// ObserveEnqueue records a key hash and sample into the group's HLL and Top-K sketches.
-func (r *sketchRegistry) ObserveEnqueue(scope [16]byte, keyHash uint64, keySample []byte) {
-	r.mu.Lock()
-	if gs := r.getOrCreateLocked(scope); gs != nil {
-		gs.hll.AddHash(keyHash)
-		gs.topK.Observe(keyHash, keySample, 1)
-	}
-	r.mu.Unlock()
-}
-
-// UpdateBucketDepth adjusts the group's log-scale depth histogram and total backlog.
-func (r *sketchRegistry) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth int64) {
-	if oldDepth == newDepth {
-		return
-	}
-	r.mu.Lock()
-	gs, ok := r.groups[scope]
-	if !ok {
-		if newDepth <= 0 {
-			r.mu.Unlock()
-			return
-		}
-		gs = r.getOrCreateLocked(scope)
-		if gs == nil {
-			r.mu.Unlock()
-			return
-		}
-		gs.hist.UpdateDepth(0, newDepth)
-		gs.backlog = newDepth
-		r.mu.Unlock()
-		return
-	}
-	r.moveToFrontLocked(gs)
-	gs.hist.UpdateDepth(oldDepth, newDepth)
-	gs.backlog += newDepth - oldDepth
-	if gs.backlog < 0 {
-		gs.backlog = 0
-	}
-	r.mu.Unlock()
-}
-
-// RotateHLL rotates Cur -> Prev for all active groups (e.g. on periodic window tick).
-func (r *sketchRegistry) RotateHLL() {
-	r.mu.Lock()
-	for _, gs := range r.groups {
-		gs.hll.Rotate()
-	}
-	r.mu.Unlock()
-}
-
-// Snapshot returns a copy of the sketches for groupScope.
-func (r *sketchRegistry) Snapshot(groupScope [16]byte) (GroupSketchesSnapshot, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	gs, ok := r.groups[groupScope]
-	if !ok {
-		return GroupSketchesSnapshot{}, false
-	}
-	return GroupSketchesSnapshot{
-		GroupScope:          groupScope,
-		HLLCur:              gs.hll.Cur.Regs,
-		HLLPrev:             gs.hll.Prev.Regs,
-		EstimatedUniqueKeys: gs.hll.Estimate(),
-		TopKeys:             gs.topK.TopK(TopKCapacity),
-		DepthHistogram:      gs.hist.Bins,
-		BacklogSize:         gs.backlog,
-	}, true
-}
-
-// Clear drops all DRAM sketches.
-func (r *sketchRegistry) Clear() {
-	r.mu.Lock()
-	clear(r.groups)
-	r.lruHead = nil
-	r.lruTail = nil
-	r.mu.Unlock()
+	// Intrusive idle-only LRU pointers (linked iff backlog <= 0).
+	// idleGroupHead = MRU idle, idleGroupTail = LRU idle (O(1) eviction victim).
+	idlePrev *groupSketch
+	idleNext *groupSketch
+	inIdle   bool
 }
 
 // MergeGroupSketches merges per-node GroupSketchesSnapshots into a cluster-wide
@@ -451,6 +338,7 @@ func MergeGroupSketches(snaps ...GroupSketchesSnapshot) GroupSketchesSnapshot {
 			}
 		}
 		topK.Merge(s.TopKeys)
+		out.TotalObserved += s.TotalObserved
 		hist.Merge(s.DepthHistogram)
 		out.BacklogSize += s.BacklogSize
 	}
@@ -462,147 +350,6 @@ func MergeGroupSketches(snaps ...GroupSketchesSnapshot) GroupSketchesSnapshot {
 	out.TopKeys = topK.TopK(TopKCapacity)
 	out.DepthHistogram = hist.Bins
 	return out
-}
-
-const maxTrackedClients = 4096
-
-// clientDeathTracker tracks bounded DRAM telemetry around client death,
-// provisional lease expiry, and zombie stale-token rejections (0 NVMe/WAL).
-type clientDeathTracker struct {
-	mu                 sync.Mutex
-	topDead            SpaceSavingTopK
-	topProvisionalDead SpaceSavingTopK
-	topZombie          SpaceSavingTopK
-	clients            map[string]*ClientDeathEntry
-}
-
-func newClientDeathTracker() *clientDeathTracker {
-	return &clientDeathTracker{
-		clients: make(map[string]*ClientDeathEntry),
-	}
-}
-
-func (c *clientDeathTracker) getOrCreateLocked(clientID string) *ClientDeathEntry {
-	if ent, ok := c.clients[clientID]; ok {
-		return ent
-	}
-	if len(c.clients) >= maxTrackedClients {
-		// Evict an idle entry (ActiveLeases == 0) with the oldest LastDeathAtMS.
-		var evictKey string
-		var evictTS int64 = math.MaxInt64
-		for k, v := range c.clients {
-			if v.ActiveLeases <= 0 && v.LastDeathAtMS <= evictTS {
-				evictKey = k
-				evictTS = v.LastDeathAtMS
-			}
-		}
-		if evictKey != "" {
-			delete(c.clients, evictKey)
-		} else {
-			return nil
-		}
-	}
-	ent := &ClientDeathEntry{ClientID: clientID}
-	c.clients[clientID] = ent
-	return ent
-}
-
-func (c *clientDeathTracker) AdjustActive(clientID string, delta int64) {
-	if clientID == "" || delta == 0 {
-		return
-	}
-	c.mu.Lock()
-	if ent := c.getOrCreateLocked(clientID); ent != nil {
-		ent.ActiveLeases += delta
-		if ent.ActiveLeases < 0 {
-			ent.ActiveLeases = 0
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *clientDeathTracker) RecordConfirmedDeath(clientID string, nowMS int64) {
-	if clientID == "" {
-		return
-	}
-	b := []byte(clientID)
-	h := HashItemID(b)
-	c.mu.Lock()
-	c.topDead.Observe(h, b, 1)
-	if ent := c.getOrCreateLocked(clientID); ent != nil {
-		ent.ConfirmedDeaths++
-		if nowMS > ent.LastDeathAtMS {
-			ent.LastDeathAtMS = nowMS
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *clientDeathTracker) RecordProvisionalDeath(clientID string, nowMS int64) {
-	if clientID == "" {
-		return
-	}
-	b := []byte(clientID)
-	h := HashItemID(b)
-	c.mu.Lock()
-	c.topProvisionalDead.Observe(h, b, 1)
-	if ent := c.getOrCreateLocked(clientID); ent != nil {
-		ent.ProvisionalDeaths++
-		if nowMS > ent.LastDeathAtMS {
-			ent.LastDeathAtMS = nowMS
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *clientDeathTracker) RecordStaleTokenReject(clientID string, nowMS int64) {
-	if clientID == "" {
-		return
-	}
-	b := []byte(clientID)
-	h := HashItemID(b)
-	c.mu.Lock()
-	c.topZombie.Observe(h, b, 1)
-	if ent := c.getOrCreateLocked(clientID); ent != nil {
-		ent.StaleTokenRejects++
-		if nowMS > ent.LastDeathAtMS {
-			ent.LastDeathAtMS = nowMS
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *clientDeathTracker) Snapshot() ClientDeathSnapshot {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	clients := make([]ClientDeathEntry, 0, len(c.clients))
-	for _, ent := range c.clients {
-		clients = append(clients, *ent)
-	}
-	sort.Slice(clients, func(i, j int) bool {
-		if clients[i].ConfirmedDeaths != clients[j].ConfirmedDeaths {
-			return clients[i].ConfirmedDeaths > clients[j].ConfirmedDeaths
-		}
-		if clients[i].StaleTokenRejects != clients[j].StaleTokenRejects {
-			return clients[i].StaleTokenRejects > clients[j].StaleTokenRejects
-		}
-		return clients[i].ClientID < clients[j].ClientID
-	})
-	return ClientDeathSnapshot{
-		TopDeadClients:             c.topDead.TopK(TopKCapacity),
-		TopProvisionalDeathClients: c.topProvisionalDead.TopK(TopKCapacity),
-		TopZombieClients:           c.topZombie.TopK(TopKCapacity),
-		Clients:                    clients,
-	}
-}
-
-func (c *clientDeathTracker) Clear() {
-	c.mu.Lock()
-	c.topDead = SpaceSavingTopK{}
-	c.topProvisionalDead = SpaceSavingTopK{}
-	c.topZombie = SpaceSavingTopK{}
-	clear(c.clients)
-	c.mu.Unlock()
 }
 
 // MergeClientDeathSnapshots merges per-shard / per-node ClientDeathSnapshots

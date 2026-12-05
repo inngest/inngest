@@ -815,7 +815,7 @@ func TestNew11_12_StagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 			emptyRounds := 0
 			for {
 				var batch []ColdItem
-				ps, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 3, 0, func(_ [16]byte, _ uint64, _ uint64) bool {
+				ps, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 3, 0, func(_ *ColdItem) bool {
 					time.Sleep(50 * time.Microsecond)
 					return false
 				}, &batch)
@@ -896,7 +896,7 @@ func TestNew11_12_StagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		}()
 
 		var closedOnce sync.Once
-		_, _, err := s.AdvanceWheel(ctx, 1, targetMS-4*60*1000, CascadeBudget{}, func(_ [16]byte, _ uint64, _ uint64) bool {
+		_, _, err := s.AdvanceWheel(ctx, 1, targetMS-4*60*1000, CascadeBudget{}, func(_ *ColdItem) bool {
 			closedOnce.Do(func() { close(startCh) })
 			time.Sleep(100 * time.Microsecond)
 			return false
@@ -1181,7 +1181,7 @@ func TestNew30_PopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	// Pop 10 items with a non-nil isCanceled callback (0% canceled): must read ~256 KiB!
 	readsBefore := fs.Stats().BytesRead
 	var dst []ColdItem
-	ps, err := s.PopFIFO(ctx, 1, 888, LaneNormal, 10, 0, func(_ [16]byte, _ uint64, _ uint64) bool {
+	ps, err := s.PopFIFO(ctx, 1, 888, LaneNormal, 10, 0, func(_ *ColdItem) bool {
 		return false
 	}, &dst)
 	if err != nil {
@@ -1200,8 +1200,8 @@ func TestNew30_PopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	// Pop 40 live items with 50% canceled: exercises multi-chunk refill while still reading << 4 MiB!
 	readsBefore = fs.Stats().BytesRead
 	dst = dst[:0]
-	ps, err = s.PopFIFO(ctx, 1, 888, LaneNormal, 40, 0, func(_ [16]byte, _ uint64, enqueueLSN uint64) bool {
-		return enqueueLSN%2 == 0
+	ps, err = s.PopFIFO(ctx, 1, 888, LaneNormal, 40, 0, func(it *ColdItem) bool {
+		return it.EnqueueLSN%2 == 0
 	}, &dst)
 	if err != nil {
 		t.Fatalf("PopFIFO 50%% canceled: %v", err)
@@ -1279,10 +1279,10 @@ func TestP1_Round2_1_PopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T
 
 	var partialEIO []ColdItem
 	injected := false
-	psEIO, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 10, 0, func(_ [16]byte, _ uint64, enqueueLSN uint64) bool {
+	psEIO, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 10, 0, func(it *ColdItem) bool {
 		// Inject a single read EIO right after segment 1's last item is evaluated
 		// so segment 1 commits and segment 2's disk read fails.
-		if enqueueLSN == 5 && !injected {
+		if it.EnqueueLSN == 5 && !injected {
 			injected = true
 			fs.InjectReadError(sim.ErrInjectedIO, 1)
 		}
@@ -1340,8 +1340,8 @@ func TestP1_Round2_1_PopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T
 
 	cancelCtx, cancel := context.WithCancel(ctx)
 	var partialCancel []ColdItem
-	psCancel, err := s.PopFIFO(cancelCtx, 1, 43, LaneNormal, 10, 0, func(_ [16]byte, _ uint64, enqueueLSN uint64) bool {
-		if enqueueLSN == 15 {
+	psCancel, err := s.PopFIFO(cancelCtx, 1, 43, LaneNormal, 10, 0, func(it *ColdItem) bool {
+		if it.EnqueueLSN == 15 {
 			cancel()
 		}
 		return false

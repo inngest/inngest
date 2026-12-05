@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
@@ -1091,7 +1093,7 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	const trials = 400
 	var lowPicks, highPicks int
 	for range trials {
-		ptr, _, _, ok := hub.SelectNext(nowMS, 0)
+		ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
 		require.True(t, ok)
 		switch ptr {
 		case ptrLow:
@@ -1226,3 +1228,1624 @@ func (l kvTestLog) Finish(_ context.Context, s kvstore.Staged) error {
 }
 
 func (l kvTestLog) WaitCommitted(_ context.Context, _ uint64) error { return nil }
+
+// -----------------------------------------------------------------------------
+// Stage 6.1 Wave 2: Cold GetItem, PeekPointer, ScopeStats, MutateItemByID,
+// Atomic 30m seenRing, Replicated Scope Priority/Pause, and Custom Bucketing
+// -----------------------------------------------------------------------------
+
+func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+	dir := t.TempDir()
+
+	shard, err := ssqueue.NewEmbedded(dir,
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithTableOptions(stqueue.TableOptions{
+			MaxKHot: 4,
+			MinKHot: 4,
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+	runA := ulid.Make()
+	runB := ulid.Make()
+
+	const total = 25
+	baseAt := clk.Now()
+	enqueued := make([]queue.QueueItem, 0, total)
+	for i := range total {
+		runID := runA
+		if i%2 == 1 {
+			runID = runB
+		}
+		jid := fmt.Sprintf("cold-job-%02d", i)
+		it := makeItem(acctID, envID, fnID, runID, jid, queue.KindEdge)
+		it.GroupID = fmt.Sprintf("payload-tag-%02d", i)
+		at := baseAt.Add(time.Duration(i) * time.Millisecond)
+		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+			ID:          jid,
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data:        it,
+		}, at, queue.EnqueueOpts{})
+		require.NoError(t, err)
+		enqueued = append(enqueued, qi)
+	}
+
+	// Advance clock so all 25 items are due, then flush & checkpoint to spill >KHot=4 into coldqueue.
+	clk.Advance(time.Second)
+	ckptLSN, err := shard.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+	require.Greater(t, ckptLSN, uint64(0))
+
+	st := shard.Client().Stats()
+	require.Greater(t, st.ColdItemCount, int64(0), "expected items beyond MaxKHot=4 to spill to coldqueue")
+	require.Equal(t, int64(total), st.BacklogSize)
+
+	// Locate at least one confirmed cold-spilled item and verify LoadQueueItem + ItemExists.
+	coldCount := 0
+	for i, qi := range enqueued {
+		raw, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+		require.NoError(t, err)
+		if raw.Location == stqueue.ItemLocCold {
+			coldCount++
+		}
+		loaded, err := shard.LoadQueueItem(ctx, qi.ID)
+		require.NoError(t, err)
+		require.Equal(t, qi.ID, loaded.ID)
+		require.Equal(t, fmt.Sprintf("payload-tag-%02d", i), loaded.Data.GroupID)
+		require.Equal(t, qi.Data.Identifier.RunID, loaded.Data.Identifier.RunID)
+
+		exists, err := shard.ItemExists(ctx, scope, qi.ID)
+		require.NoError(t, err)
+		require.True(t, exists)
+	}
+	require.Greater(t, coldCount, 0, "expected cold-located items readable via LoadQueueItem")
+
+	missingExists, err := shard.ItemExists(ctx, scope, "does-not-exist")
+	require.NoError(t, err)
+	require.False(t, missingExists)
+
+	// ItemsByRunID and RunJobs must decode full payloads across Hot and Cold items.
+	runAItems, err := shard.ItemsByRunID(ctx, scope, runA)
+	require.NoError(t, err)
+	require.Len(t, runAItems, 13) // indices 0,2,...,24
+	for _, it := range runAItems {
+		require.Equal(t, runA, it.Data.Identifier.RunID)
+		require.True(t, strings.HasPrefix(it.Data.GroupID, "payload-tag-"))
+	}
+	jobsB, err := shard.RunJobs(ctx, scope, runB, 50, 0)
+	require.NoError(t, err)
+	require.Len(t, jobsB, 12) // indices 1,3,...,23
+	for _, j := range jobsB {
+		rawQI, ok := j.Raw.(*queue.QueueItem)
+		require.True(t, ok)
+		require.Equal(t, runB, rawQI.Data.Identifier.RunID)
+		require.True(t, strings.HasPrefix(rawQI.Data.GroupID, "payload-tag-"))
+	}
+
+	// Non-destructive Peek & ItemsByPartition across Hot + Cold.
+	part := &queue.QueuePartition{
+		ID:         fnID.String(),
+		AccountID:  acctID,
+		EnvID:      &envID,
+		FunctionID: &fnID,
+	}
+	peeked, err := shard.Peek(ctx, part, clk.Now().Add(time.Hour), 50)
+	require.NoError(t, err)
+	require.Len(t, peeked, total)
+	for i := 1; i < len(peeked); i++ {
+		require.LessOrEqual(t, peeked[i-1].AtMS, peeked[i].AtMS, "Peek must return items sorted by AtMS")
+	}
+
+	seq, err := shard.ItemsByPartition(ctx, scope, fnID.String(), time.Time{}, time.Time{})
+	require.NoError(t, err)
+	var iterCount int
+	for it := range seq {
+		require.NotEmpty(t, it.ID)
+		iterCount++
+	}
+	require.Equal(t, total, iterCount)
+
+	// Verify ScopeStats / PartitionSize / StatusCount / PartitionByID / RunningCount.
+	scopePath := ssqueue.ScopePathForScope(scope, "")
+	ss := shard.ScopeStats(scopePath, stqueue.ScopeLevelL4)
+	require.Equal(t, int64(total), ss.ReadyCount+ss.ColdCount+ss.FutureCount)
+	require.Greater(t, ss.ColdCount, int64(0))
+	require.Equal(t, int64(0), ss.InProgCount)
+
+	partSize, err := shard.PartitionSize(ctx, scope, fnID.String(), clk.Now().Add(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, int64(total), partSize)
+
+	readyStatus, err := shard.StatusCount(ctx, scope, "ready")
+	require.NoError(t, err)
+	require.Equal(t, int64(total), readyStatus)
+
+	// Lease 1 item and check RunningCount & PartitionByID reflect InProgCount == 1.
+	lid, err := shard.Lease(ctx, enqueued[0], 10*time.Second, clk.Now())
+	require.NoError(t, err)
+	running, err := shard.RunningCount(ctx, scope)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), running)
+
+	partInfo, err := shard.PartitionByID(ctx, scope, fnID.String())
+	require.NoError(t, err)
+	require.Equal(t, 1, partInfo.InProgress)
+	require.Equal(t, total-1, partInfo.Ready)
+
+	// Dequeue the leased item, then drain all remaining 24 items cleanly (proving
+	// Peek / LoadQueueItem / ItemsByPartition were 100% non-destructive!).
+	enqueued[0].LeaseID = lid
+	require.NoError(t, shard.Dequeue(ctx, enqueued[0]))
+
+	drained := 1
+	for drained < total {
+		cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{
+			MaxItems: 8,
+			Timeout:  50 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, cw.Items, "expected remaining cold+hot items to drain cleanly (drained=%d/%d)", drained, total)
+		for _, ci := range cw.Items {
+			qi, err := ssqueue.DecodeQueueItem(ci.Payload)
+			require.NoError(t, err)
+			lid := ssqueue.EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+			qi.LeaseID = &lid
+			require.NoError(t, shard.Dequeue(ctx, qi))
+			drained++
+		}
+	}
+	require.Equal(t, total, drained)
+
+	depth, err := shard.TotalSystemQueueDepth(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), depth)
+}
+
+func TestSSQueue_UnleasedMutateItemByID_HotAndCold(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+	dir := t.TempDir()
+
+	shard, err := ssqueue.NewEmbedded(dir,
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithTableOptions(stqueue.TableOptions{
+			MaxKHot: 4,
+			MinKHot: 4,
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+	baseAt := clk.Now()
+
+	const total = 14
+	rawIDs := make([]string, total)
+	items := make([]queue.QueueItem, total)
+	for i := range total {
+		rawIDs[i] = fmt.Sprintf("mut-job-%02d", i)
+		it := makeItem(acctID, envID, fnID, ulid.Make(), rawIDs[i], queue.KindEdge)
+		it.Attempt = 2
+		it.GroupID = rawIDs[i]
+		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+			ID:          rawIDs[i],
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data:        it,
+		}, baseAt.Add(time.Duration(i)*time.Millisecond), queue.EnqueueOpts{})
+		require.NoError(t, err)
+		items[i] = qi
+	}
+
+	clk.Advance(time.Second)
+	_, err = shard.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+
+	// Partition indices into verified hot vs cold items.
+	var hotIdxs, coldIdxs []int
+	for i, qi := range items {
+		si, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+		require.NoError(t, err)
+		switch si.Location {
+		case stqueue.ItemLocHot:
+			hotIdxs = append(hotIdxs, i)
+		case stqueue.ItemLocCold:
+			coldIdxs = append(coldIdxs, i)
+		}
+	}
+	require.GreaterOrEqual(t, len(hotIdxs), 3, "need at least 3 hot items")
+	require.GreaterOrEqual(t, len(coldIdxs), 4, "need at least 4 cold items")
+
+	hotResched, hotReset, hotRemove := hotIdxs[0], hotIdxs[1], hotIdxs[2]
+	coldResched, coldReset, coldDequeue, coldRemove := coldIdxs[0], coldIdxs[1], coldIdxs[2], coldIdxs[3]
+
+	// 1. RequeueByJobID on both hot and cold items pushes AtMS 30s into the future.
+	futureAt := clk.Now().Add(30 * time.Second)
+	require.NoError(t, shard.RequeueByJobID(ctx, rawIDs[hotResched], futureAt))
+	require.NoError(t, shard.RequeueByJobID(ctx, rawIDs[coldResched], futureAt))
+
+	gotHotResched, err := shard.LoadQueueItem(ctx, items[hotResched].ID)
+	require.NoError(t, err)
+	require.Equal(t, futureAt.UnixMilli(), gotHotResched.AtMS)
+
+	gotColdResched, err := shard.LoadQueueItem(ctx, items[coldResched].ID)
+	require.NoError(t, err)
+	require.Equal(t, futureAt.UnixMilli(), gotColdResched.AtMS)
+
+	// 2. ResetAttemptsByJobID on both hot and cold items resets Data.Attempt and StoredItem.Attempt to 0.
+	require.NoError(t, shard.ResetAttemptsByJobID(ctx, scope, items[hotReset].ID))
+	require.NoError(t, shard.ResetAttemptsByJobID(ctx, scope, items[coldReset].ID))
+
+	gotHotReset, err := shard.LoadQueueItem(ctx, items[hotReset].ID)
+	require.NoError(t, err)
+	require.Equal(t, 0, gotHotReset.Data.Attempt)
+
+	gotColdReset, err := shard.LoadQueueItem(ctx, items[coldReset].ID)
+	require.NoError(t, err)
+	require.Equal(t, 0, gotColdReset.Data.Attempt)
+
+	// 3. DequeueByJobID (cold) and RemoveQueueItem (hot & cold).
+	require.NoError(t, shard.DequeueByJobID(ctx, items[coldDequeue].ID))
+	require.NoError(t, shard.RemoveQueueItem(ctx, scope, fnID.String(), items[hotRemove].ID))
+	require.NoError(t, shard.RemoveQueueItem(ctx, scope, fnID.String(), items[coldRemove].ID))
+
+	for _, delIdx := range []int{coldDequeue, hotRemove, coldRemove} {
+		exists, err := shard.ItemExists(ctx, scope, items[delIdx].ID)
+		require.NoError(t, err)
+		require.False(t, exists)
+		_, err = shard.LoadQueueItem(ctx, items[delIdx].ID)
+		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
+	}
+
+	// 4. Drain all currently due items: rescheduled items must NOT appear yet, deleted must NOT appear.
+	deletedSet := map[string]bool{
+		rawIDs[coldDequeue]: true,
+		rawIDs[hotRemove]:   true,
+		rawIDs[coldRemove]:  true,
+	}
+	reschedSet := map[string]bool{
+		rawIDs[hotResched]:  true,
+		rawIDs[coldResched]: true,
+	}
+	seenNow := make(map[string]bool)
+	for {
+		cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 8, Timeout: 20 * time.Millisecond})
+		require.NoError(t, err)
+		if len(cw.Items) == 0 {
+			break
+		}
+		for _, ci := range cw.Items {
+			qi, err := ssqueue.DecodeQueueItem(ci.Payload)
+			require.NoError(t, err)
+			require.False(t, deletedSet[qi.Data.GroupID], "deleted item %s must not be claimed", qi.Data.GroupID)
+			require.False(t, reschedSet[qi.Data.GroupID], "future-rescheduled item %s must not be claimed early", qi.Data.GroupID)
+			seenNow[qi.Data.GroupID] = true
+			lid := ssqueue.EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+			qi.LeaseID = &lid
+			require.NoError(t, shard.Dequeue(ctx, qi))
+		}
+	}
+	require.Len(t, seenNow, total-len(deletedSet)-len(reschedSet))
+
+	// 5. Advance clock past futureAt, promote due L0 items, and verify both rescheduled items claim cleanly.
+	clk.Advance(31 * time.Second)
+	_, err = shard.PromoteDue(ctx)
+	require.NoError(t, err)
+
+	seenLater := make(map[string]bool)
+	for len(seenLater) < len(reschedSet) {
+		cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 4, Timeout: 50 * time.Millisecond})
+		require.NoError(t, err)
+		require.NotEmpty(t, cw.Items, "expected rescheduled items to become due after clock advance")
+		for _, ci := range cw.Items {
+			qi, err := ssqueue.DecodeQueueItem(ci.Payload)
+			require.NoError(t, err)
+			seenLater[qi.Data.GroupID] = true
+			lid := ssqueue.EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+			qi.LeaseID = &lid
+			require.NoError(t, shard.Dequeue(ctx, qi))
+		}
+	}
+	require.True(t, seenLater[rawIDs[hotResched]])
+	require.True(t, seenLater[rawIDs[coldResched]])
+
+	depth, err := shard.TotalSystemQueueDepth(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), depth)
+}
+
+type spyingKV struct {
+	inner     ssqueue.KVBackend
+	idemGets  atomic.Int64
+	idemPuts  atomic.Int64
+}
+
+func (s *spyingKV) Get(ctx context.Context, key string) (ssqueue.KVEntry, bool, error) {
+	if strings.HasPrefix(key, "idemp:") {
+		s.idemGets.Add(1)
+	}
+	return s.inner.Get(ctx, key)
+}
+
+func (s *spyingKV) Put(ctx context.Context, key string, value []byte, ttl time.Duration, expectedVersion int64) (uint64, error) {
+	if strings.HasPrefix(key, "idemp:") {
+		s.idemPuts.Add(1)
+	}
+	return s.inner.Put(ctx, key, value, ttl, expectedVersion)
+}
+
+func (s *spyingKV) Delete(ctx context.Context, key string, expectedVersion int64) error {
+	return s.inner.Delete(ctx, key, expectedVersion)
+}
+
+func (s *spyingKV) Close() error { return s.inner.Close() }
+
+func TestSSQueue_AtomicSeenRingSurvivesCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+	dir := t.TempDir()
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	runLive := ulid.Make()
+	runCkpt := ulid.Make()
+	runWAL := ulid.Make()
+
+	// Session 1: enqueue + live dup check + atomic 30m seenRing ack (both checkpointed & WAL-only).
+	kv1 := &spyingKV{inner: ssqueue.NewMemKV(clk)}
+	shard1, err := ssqueue.NewEmbedded(dir,
+		ssqueue.WithClock(clk),
+		ssqueue.WithKV(kv1),
+		ssqueue.WithIdempotencyTTL(30*time.Minute),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
+	require.NoError(t, err)
+
+	// 1. Live item duplicate returns QueueItemExistsError with existing RunID.
+	_, err = shard1.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "seen-live",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, runLive, "seen-live", queue.KindStart),
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	_, err = shard1.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "seen-live",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), "seen-live", queue.KindStart),
+	}, clk.Now(), queue.EnqueueOpts{})
+	var liveDupErr queue.QueueItemExistsError
+	require.ErrorAs(t, err, &liveDupErr)
+	require.ErrorIs(t, err, queue.ErrQueueItemExists)
+	require.NotNil(t, liveDupErr.RunID)
+	require.Equal(t, runLive, *liveDupErr.RunID)
+
+	// 2. Enqueue -> Lease -> Dequeue "seen-ckpt" (30m seenRing) -> Checkpoint.
+	qiCkpt, err := shard1.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "seen-ckpt",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, runCkpt, "seen-ckpt", queue.KindStart),
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+	lidCkpt, err := shard1.Lease(ctx, qiCkpt, 10*time.Second, clk.Now())
+	require.NoError(t, err)
+	qiCkpt.LeaseID = lidCkpt
+	require.NoError(t, shard1.Dequeue(ctx, qiCkpt))
+
+	_, err = shard1.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+
+	// 3. Enqueue -> Lease -> Dequeue "seen-wal" in WAL tail after checkpoint.
+	qiWAL, err := shard1.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "seen-wal",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, runWAL, "seen-wal", queue.KindStart),
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+	lidWAL, err := shard1.Lease(ctx, qiWAL, 10*time.Second, clk.Now())
+	require.NoError(t, err)
+	qiWAL.LeaseID = lidWAL
+	require.NoError(t, shard1.Dequeue(ctx, qiWAL))
+
+	// Zero KV reads and zero KV writes for <=1h post-dequeue idempotency!
+	require.Equal(t, int64(0), kv1.idemPuts.Load(), "30m seenRing must not write KV tombstones")
+	require.Equal(t, int64(0), kv1.idemGets.Load(), "30m seenRing must not read KV on enqueue")
+
+	require.NoError(t, shard1.Close())
+
+	// Session 2: reopen same dir with a brand-new empty KV (proving recovery is 100% from WAL/checkpoint seenRing).
+	kv2 := &spyingKV{inner: ssqueue.NewMemKV(clk)}
+	shard2, err := ssqueue.NewEmbedded(dir,
+		ssqueue.WithClock(clk),
+		ssqueue.WithKV(kv2),
+		ssqueue.WithIdempotencyTTL(30*time.Minute),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard2.Close()) })
+
+	for _, jid := range []string{"seen-ckpt", "seen-wal"} {
+		_, err := shard2.EnqueueItem(ctx, queue.QueueItem{
+			ID:          jid,
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data:        makeItem(acctID, envID, fnID, ulid.Make(), jid, queue.KindStart),
+		}, clk.Now(), queue.EnqueueOpts{})
+		var idemErr queue.QueueItemExistsError
+		require.ErrorAs(t, err, &idemErr)
+		require.ErrorIs(t, err, queue.ErrQueueItemExists)
+		require.Nil(t, idemErr.RunID, "seenRing duplicate %s must have nil RunID", jid)
+	}
+	require.Equal(t, int64(0), kv2.idemGets.Load(), "seenRing recovery check must require 0 KV reads")
+
+	// Live item also still reports its original RunID after recovery.
+	_, err = shard2.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "seen-live",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), "seen-live", queue.KindStart),
+	}, clk.Now(), queue.EnqueueOpts{})
+	var liveDupAfter queue.QueueItemExistsError
+	require.ErrorAs(t, err, &liveDupAfter)
+	require.NotNil(t, liveDupAfter.RunID)
+	require.Equal(t, runLive, *liveDupAfter.RunID)
+
+	// Advance past 30m TTL -> both seenRing entries expire and can be re-enqueued.
+	clk.Advance(31 * time.Minute)
+	for _, jid := range []string{"seen-ckpt", "seen-wal"} {
+		_, err := shard2.EnqueueItem(ctx, queue.QueueItem{
+			ID:          jid,
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data:        makeItem(acctID, envID, fnID, ulid.Make(), jid, queue.KindStart),
+		}, clk.Now(), queue.EnqueueOpts{})
+		require.NoError(t, err, "expired seenRing item %s should re-enqueue after 31m", jid)
+	}
+}
+
+func TestSSQueue_ReplicatedScopePriorityAndPauseSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+	dir := t.TempDir()
+
+	acctID, envID := uuid.New(), uuid.New()
+	fnPaused, fnLow, fnHigh, fnHinted := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+
+	// Session 1: configure priorities (via hint & explicit) + pause fnPaused, enqueue, checkpoint, close.
+	shard1, err := ssqueue.NewEmbedded(dir,
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithPriorityWeightFunc(func(_ context.Context, item queue.QueueItem) uint16 {
+			if item.FunctionID == fnHinted {
+				return 333
+			}
+			return 0
+		}),
+	)
+	require.NoError(t, err)
+
+	now := clk.Now()
+	enqueueFn := func(sh *ssqueue.Shard, fn uuid.UUID, jid string) {
+		it := makeItem(acctID, envID, fn, ulid.Make(), jid, queue.KindStart)
+		it.GroupID = jid
+		_, err := sh.EnqueueItem(ctx, queue.QueueItem{
+			ID:          jid,
+			FunctionID:  fn,
+			WorkspaceID: envID,
+			Data:        it,
+		}, now, queue.EnqueueOpts{})
+		require.NoError(t, err)
+	}
+
+	enqueueFn(shard1, fnPaused, "job-paused")
+	enqueueFn(shard1, fnLow, "job-low")
+	enqueueFn(shard1, fnHigh, "job-high")
+	enqueueFn(shard1, fnHinted, "job-hinted-1")
+
+	// Verify WithPriorityWeightFunc set fnHinted's priority via EnqueueReq.PriorityHint.
+	ptrHinted, _ := ssqueue.PointerKeyForItem(queue.QueueItem{
+		FunctionID:  fnHinted,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnHinted, ulid.Make(), "job-hinted-1", queue.KindStart),
+	})
+	require.Equal(t, uint16(333), shard1.LocalBackend().ReadyHub().EffectivePriority(ptrHinted))
+
+	// Explicit override beats hint, and subsequent lower-version hint does NOT clobber explicit override.
+	require.NoError(t, shard1.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL1, ScopeID: acctID, Priority: 50, Explicit: true,
+	}))
+	require.NoError(t, shard1.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnLow, Priority: 10, Explicit: true,
+	}))
+	require.NoError(t, shard1.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnHigh, Priority: 1000, Explicit: true,
+	}))
+	require.NoError(t, shard1.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnHinted, Priority: 500, Version: 10, Explicit: true,
+	}))
+	enqueueFn(shard1, fnHinted, "job-hinted-2") // hint=333 (version 0) must not overwrite explicit 500 (version 10)
+	require.Equal(t, uint16(500), shard1.LocalBackend().ReadyHub().EffectivePriority(ptrHinted))
+
+	// Pause fnPaused via replicated PauseScope.
+	require.NoError(t, shard1.PauseScope(ctx, stqueue.PauseScopeReq{
+		Level:   stqueue.ScopeLevelL4,
+		ScopeID: fnPaused,
+	}))
+	require.True(t, shard1.IsScopePaused(stqueue.ScopeLevelL4, fnPaused))
+
+	_, err = shard1.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+	require.NoError(t, shard1.Close())
+
+	// Session 2: reopen same dir; paused state & priorities must survive restart!
+	shard2, err := ssqueue.NewEmbedded(dir,
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard2.Close()) })
+
+	require.True(t, shard2.IsScopePaused(stqueue.ScopeLevelL4, fnPaused))
+	hub2 := shard2.LocalBackend().ReadyHub()
+	require.Equal(t, uint16(10), hub2.EffectivePriority(stqueue.PointerKey{Scope: stqueue.ScopePath{L1: acctID, L2: envID, L4: fnLow}}))
+	require.Equal(t, uint16(1000), hub2.EffectivePriority(stqueue.PointerKey{Scope: stqueue.ScopePath{L1: acctID, L2: envID, L4: fnHigh}}))
+	require.Equal(t, uint16(500), hub2.EffectivePriority(stqueue.PointerKey{Scope: stqueue.ScopePath{L1: acctID, L2: envID, L4: fnHinted}}))
+	require.Equal(t, uint16(50), hub2.EffectivePriority(stqueue.PointerKey{Scope: stqueue.ScopePath{L1: acctID, L2: envID, L4: uuid.New()}}))
+
+	// Drain all ready items: fnLow, fnHigh, fnHinted dispatch; fnPaused MUST NOT dispatch!
+	claimed := make(map[string]bool)
+	for {
+		cw, err := shard2.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 8, Timeout: 30 * time.Millisecond})
+		require.NoError(t, err)
+		if len(cw.Items) == 0 {
+			break
+		}
+		for _, ci := range cw.Items {
+			qi, err := ssqueue.DecodeQueueItem(ci.Payload)
+			require.NoError(t, err)
+			require.NotEqual(t, fnPaused, qi.FunctionID, "paused function must not dispatch before UnpauseScope")
+			claimed[qi.Data.GroupID] = true
+			lid := ssqueue.EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+			qi.LeaseID = &lid
+			require.NoError(t, shard2.Dequeue(ctx, qi))
+		}
+	}
+	require.Equal(t, map[string]bool{
+		"job-low":      true,
+		"job-high":     true,
+		"job-hinted-1": true,
+		"job-hinted-2": true,
+	}, claimed)
+
+	// Unpause fnPaused via UnpauseFunction -> immediately dispatches!
+	require.NoError(t, shard2.UnpauseFunction(ctx, queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnPaused}))
+	require.False(t, shard2.IsScopePaused(stqueue.ScopeLevelL4, fnPaused))
+
+	cw, err := shard2.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 4, Timeout: 100 * time.Millisecond})
+	require.NoError(t, err)
+	require.Len(t, cw.Items, 1)
+	qi, err := ssqueue.DecodeQueueItem(cw.Items[0].Payload)
+	require.NoError(t, err)
+	require.Equal(t, "job-paused", qi.Data.GroupID)
+	lid := ssqueue.EncodeLeaseID(cw.Items[0].LeaseExpiresAtMS, cw.Items[0].Pointer.Slot(), cw.Items[0].LeaseToken)
+	qi.LeaseID = &lid
+	require.NoError(t, shard2.Dequeue(ctx, qi))
+
+	depth, err := shard2.TotalSystemQueueDepth(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), depth)
+}
+
+func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	vipAcctID, vipFnID := uuid.New(), uuid.New()
+
+	var tierBuckets atomic.Uint32
+	tierBuckets.Store(4) // Start on Free plan: 4 buckets
+
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithBucketCountFunc(func(_ context.Context, scope stqueue.ScopePath, _ queue.QueueItem) uint32 {
+			if uuid.UUID(scope.L1) == acctID {
+				return tierBuckets.Load()
+			}
+			return 0
+		}),
+		ssqueue.WithBucketFunc(func(_ context.Context, _ queue.QueueItem, def ssqueue.BucketKey) ssqueue.BucketKey {
+			if uuid.UUID(def.Scope.L1) == vipAcctID {
+				def.BucketVer = 42
+				return def
+			}
+			return def
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	enqueueKeyed := func(acct, fn uuid.UUID, rawID, concKey string, at time.Time) queue.QueueItem {
+		it := makeItem(acct, envID, fn, ulid.Make(), rawID, queue.KindStart)
+		it.GroupID = rawID
+		it.CustomConcurrencyKeys = []state.CustomConcurrency{
+			{Key: concKey, Hash: "event.data.tenant", Limit: 1},
+		}
+		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+			ID:          rawID,
+			FunctionID:  fn,
+			WorkspaceID: envID,
+			Data:        it,
+		}, at, queue.EnqueueOpts{})
+		require.NoError(t, err)
+		return qi
+	}
+
+	now := clk.Now()
+	fnScope := stqueue.ScopePath{L1: acctID, L2: envID, L4: fnID}
+
+	// Verify WithBucketFunc custom tenant override sets BucketVer=42 for vipAcctID.
+	vipQI := enqueueKeyed(vipAcctID, vipFnID, "vip-job", "vip-key-1", now)
+	vipStored, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(vipQI.ID))
+	require.NoError(t, err)
+	require.Equal(t, uint32(42), vipStored.Pointer.BucketVer)
+	require.NoError(t, shard.DequeueByJobID(ctx, vipQI.ID))
+
+	// Phase 1: Free plan (4 buckets) — enqueue 20 distinct concurrency keys.
+	const freeCount = 20
+	freeRawIDs := make([]string, freeCount)
+	freeItems := make([]queue.QueueItem, freeCount)
+	for i := range freeCount {
+		freeRawIDs[i] = fmt.Sprintf("free-job-%02d", i)
+		freeItems[i] = enqueueKeyed(acctID, fnID, freeRawIDs[i], fmt.Sprintf("tenant-key-%02d", i), now)
+	}
+
+	freeStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	require.LessOrEqual(t, freeStats.PointerCount, int64(4), "Free plan (N=4) must fold 20 distinct keys into <= 4 buckets")
+	require.Greater(t, freeStats.PointerCount, int64(0))
+	freePtrCount := freeStats.PointerCount
+
+	// Park one of the Free-tier pointers (simulating constraint exhaustion under Free tier).
+	freeStored0, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(freeItems[0].ID))
+	require.NoError(t, err)
+	parkedFreePtr := freeStored0.Pointer
+	require.NoError(t, shard.Client().ParkBucket(ctx, stqueue.ParkBucketReq{
+		Pointer:  parkedFreePtr,
+		WakeAtMS: clk.Now().Add(10 * time.Minute).UnixMilli(),
+	}))
+	require.Equal(t, int64(1), shard.ScopeStats(fnScope, stqueue.ScopeLevelL4).ParkedCount)
+
+	// Phase 2a: Upgrade to $99 plan (16 buckets) and enqueue 4 distinct keys.
+	tierBuckets.Store(16)
+	const proCount = 4
+	for i := range proCount {
+		enqueueKeyed(acctID, fnID, fmt.Sprintf("pro-job-%02d", i), fmt.Sprintf("pro-key-%02d", i), now)
+	}
+	proStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	require.LessOrEqual(t, proStats.PointerCount, freePtrCount+proCount)
+
+	// Phase 2b: Upgrade to Enterprise plan (2^21 = 2,097,152 buckets!) and enqueue 5 distinct keys.
+	tierBuckets.Store(1 << 21)
+	const entCount = 5
+	var lastEntItem queue.QueueItem
+	for i := range entCount {
+		lastEntItem = enqueueKeyed(acctID, fnID, fmt.Sprintf("ent-job-%02d", i), fmt.Sprintf("ent-key-%02d", i), now)
+	}
+	entStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	require.LessOrEqual(t, entStats.PointerCount, proStats.PointerCount+entCount,
+		"Enterprise 2^21 bucket space must allocate pointers lazily (<= 5 new pointers for 5 keys, 0 cost for empty buckets)")
+
+	// Verify MutateItemByID operations (RequeueByJobID & DequeueByJobID) still work
+	// on legacy Free-tier items even after upgrading to Enterprise tier!
+	require.NoError(t, shard.RequeueByJobID(ctx, freeRawIDs[1], now.Add(time.Millisecond)))
+	gotFree1, err := shard.LoadQueueItem(ctx, freeItems[1].ID)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(time.Millisecond).UnixMilli(), gotFree1.AtMS)
+
+	require.NoError(t, shard.DequeueByJobID(ctx, freeItems[2].ID))
+	existsFree2, err := shard.ItemExists(ctx, queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}, freeItems[2].ID)
+	require.NoError(t, err)
+	require.False(t, existsFree2)
+
+	// Phase 3: CapacityReleased called with an Enterprise-tier item MUST wake the
+	// parked legacy Free-tier bucket immediately!
+	shard.CapacityReleased(ctx, lastEntItem)
+	require.Equal(t, int64(0), shard.ScopeStats(fnScope, stqueue.ScopeLevelL4).ParkedCount,
+		"CapacityReleased must wake parked legacy Free-tier buckets after plan upgrade")
+
+	// Advance clock by 2ms so rescheduled free-job-01 is also due, then drain ALL items.
+	clk.Advance(5 * time.Millisecond)
+	expectedTotal := (freeCount - 1) + proCount + entCount
+	seen := make(map[string]bool)
+	for len(seen) < expectedTotal {
+		cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 16, Timeout: 50 * time.Millisecond})
+		require.NoError(t, err)
+		require.NotEmpty(t, cw.Items, "expected all legacy Free + $99 + Enterprise items to drain (got %d/%d)", len(seen), expectedTotal)
+		for _, ci := range cw.Items {
+			qi, err := ssqueue.DecodeQueueItem(ci.Payload)
+			require.NoError(t, err)
+			seen[qi.Data.GroupID] = true
+			lid := ssqueue.EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+			qi.LeaseID = &lid
+			require.NoError(t, shard.Dequeue(ctx, qi))
+		}
+	}
+	require.Len(t, seen, expectedTotal)
+	require.False(t, seen[freeRawIDs[2]], "dequeued legacy item must not execute")
+	require.True(t, seen[freeRawIDs[0]], "unparked legacy item must execute")
+	require.True(t, seen[freeRawIDs[1]], "rescheduled legacy item must execute")
+
+	// All legacy and new buckets must auto-prune back to 0 active pointers!
+	finalStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	require.Equal(t, int64(0), finalStats.PointerCount, "drained legacy + upgraded buckets must prune to 0 pointers")
+	require.Equal(t, int64(0), finalStats.ReadyCount+finalStats.ColdCount+finalStats.FutureCount+finalStats.InProgCount)
+}
+
+func TestSSQueue_FirstClassAttemptLifecycleAndResetWithoutPayloadRewrite(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 17, 0, 0, 0, time.UTC))
+
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+	now := clk.Now()
+
+	// 1. EnqueueItem with Attempt == 2 -> StoredItem.Attempt & LoadQueueItem & InspectItem all match 2.
+	it := makeItem(acctID, envID, fnID, ulid.Make(), "attempt-job-1", queue.KindEdge)
+	it.Attempt = 2
+	qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "attempt-job-1",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        it,
+	}, now, queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	loaded, err := shard.LoadQueueItem(ctx, qi.ID)
+	require.NoError(t, err)
+	require.Equal(t, 2, loaded.Data.Attempt)
+
+	insp, err := shard.InspectItem(ctx, ssqueue.InspectItemReq{JobID: qi.ID})
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), insp.Attempt)
+	require.Equal(t, 2, insp.Item.Data.Attempt)
+
+	// 2. Leased Requeue incrementing Attempt (2 -> 3).
+	lid, err := shard.Lease(ctx, *loaded, 30*time.Second, clk.Now())
+	require.NoError(t, err)
+	loaded.LeaseID = lid
+	loaded.Data.Attempt = 3
+	requeueAt1 := now.Add(5 * time.Second)
+	require.NoError(t, shard.Requeue(ctx, *loaded, requeueAt1))
+
+	loaded, err = shard.LoadQueueItem(ctx, qi.ID)
+	require.NoError(t, err)
+	require.Equal(t, 3, loaded.Data.Attempt)
+	require.Equal(t, requeueAt1.UnixMilli(), loaded.AtMS)
+	require.Equal(t, requeueAt1.UnixMilli(), loaded.WallTimeMS)
+
+	insp, err = shard.InspectItem(ctx, ssqueue.InspectItemReq{JobID: qi.ID})
+	require.NoError(t, err)
+	require.Equal(t, uint32(3), insp.Attempt)
+	require.Equal(t, 3, insp.Item.Data.Attempt)
+
+	// 3. Leased Requeue with unchanged Attempt (simulating AlwaysRetryError: stays 3).
+	clk.Advance(6 * time.Second)
+	lid2, err := shard.Lease(ctx, *loaded, 30*time.Second, clk.Now())
+	require.NoError(t, err)
+	loaded.LeaseID = lid2
+	requeueAt2 := clk.Now().Add(2 * time.Second)
+	require.NoError(t, shard.Requeue(ctx, *loaded, requeueAt2))
+
+	loaded, err = shard.LoadQueueItem(ctx, qi.ID)
+	require.NoError(t, err)
+	require.Equal(t, 3, loaded.Data.Attempt)
+
+	// 4. ResetAttemptsByJobID updates authoritative Attempt -> 0 without payload rewrite,
+	//    and DecodeStoredItem / InspectItem / DecodeClaimedItem all surface Attempt == 0.
+	beforeRaw, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+	require.NoError(t, err)
+
+	require.NoError(t, shard.ResetAttemptsByJobID(ctx, scope, qi.ID))
+
+	afterRaw, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+	require.NoError(t, err)
+	require.Equal(t, uint32(0), afterRaw.Attempt)
+	require.Equal(t, beforeRaw.Payload, afterRaw.Payload, "ResetAttemptsByJobID must not rewrite payload bytes")
+
+	loaded, err = shard.LoadQueueItem(ctx, qi.ID)
+	require.NoError(t, err)
+	require.Equal(t, 0, loaded.Data.Attempt)
+
+	insp, err = shard.InspectItem(ctx, ssqueue.InspectItemReq{JobID: qi.ID})
+	require.NoError(t, err)
+	require.Equal(t, uint32(0), insp.Attempt)
+	require.Equal(t, 0, insp.Item.Data.Attempt)
+
+	// Claim and decode via DecodeClaimedItem -> Attempt is 0.
+	clk.Advance(3 * time.Second)
+	cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Timeout: 50 * time.Millisecond})
+	require.NoError(t, err)
+	require.Len(t, cw.Items, 1)
+	claimedQI, err := ssqueue.DecodeClaimedItem(cw.Items[0])
+	require.NoError(t, err)
+	require.Equal(t, 0, claimedQI.Data.Attempt)
+}
+
+func TestSSQueue_PauseNilUUID_LeaseOver32_IdempotencyCap_UTF8Sample(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC))
+	kv := &spyingKV{inner: ssqueue.NewMemKV(clk)}
+
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithKV(kv),
+		ssqueue.WithIdempotencyTTL(2*time.Hour), // Exceeds 30m cap -> must cap at 30m in seenRing with 0 KV ops.
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	// 1. PauseFunction / UnpauseFunction reject uuid.Nil.
+	require.ErrorIs(t, shard.PauseFunction(ctx, queue.Scope{FunctionID: uuid.Nil}), stqueue.ErrInvalidArg)
+	require.ErrorIs(t, shard.UnpauseFunction(ctx, queue.Scope{FunctionID: uuid.Nil}), stqueue.ErrInvalidArg)
+
+	// 2. Lease item positioned beyond 32 items in a shared bucket (verifies 32-item ceiling fix).
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	now := clk.Now()
+	var items []queue.QueueItem
+	for i := range 45 {
+		it := makeItem(acctID, envID, fnID, ulid.Make(), fmt.Sprintf("deep-lease-%02d", i), queue.KindEdge)
+		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+			ID:          fmt.Sprintf("deep-lease-%02d", i),
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data:        it,
+		}, now.Add(time.Duration(i)*time.Millisecond), queue.EnqueueOpts{})
+		require.NoError(t, err)
+		items = append(items, qi)
+	}
+	target := items[40]
+	lid, err := shard.Lease(ctx, target, 30*time.Second, clk.Now())
+	require.NoError(t, err)
+	require.NotNil(t, lid)
+
+	// All 44 bystanders must have been unclaimed back into the queue (InProgCount == 1).
+	require.Equal(t, int64(1), shard.Client().Stats().InProgCount)
+	require.Equal(t, int64(44), shard.Client().Stats().BacklogSize)
+
+	// 3. Dequeue with WithIdempotencyTTL(2h) caps at 30m in seenRing with ZERO KV idemp: calls.
+	target.LeaseID = lid
+	require.NoError(t, shard.Dequeue(ctx, target))
+	require.Equal(t, int64(0), kv.idemPuts.Load(), "idempotency must never write KV idemp: keys")
+	require.Equal(t, int64(0), kv.idemGets.Load(), "idempotency must never read KV idemp: keys")
+
+	// Within 30m -> duplicate rejected.
+	clk.Advance(25 * time.Minute)
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "deep-lease-40",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), "deep-lease-40", queue.KindEdge),
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.ErrorIs(t, err, queue.ErrQueueItemExists)
+
+	// Past 30m cap (at 32m, even though WithIdempotencyTTL was 2h) -> allowed.
+	clk.Advance(7 * time.Minute)
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "deep-lease-40",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), "deep-lease-40", queue.KindEdge),
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), kv.idemPuts.Load())
+	require.Equal(t, int64(0), kv.idemGets.Load())
+
+	// 4. DefaultBucketKeyForItem trims multi-byte UTF-8 KeySample cleanly on rune boundaries <= 64 bytes.
+	longUTF8Key := strings.Repeat("a", 62) + "€€€"
+	itUTF8 := makeItem(acctID, envID, fnID, ulid.Make(), "utf8-job", queue.KindStart)
+	itUTF8.CustomConcurrencyKeys = []state.CustomConcurrency{
+		{Key: longUTF8Key, Hash: "event.data.k", Limit: 1},
+	}
+	bk := ssqueue.DefaultBucketKeyForItem(queue.QueueItem{
+		ID:          "utf8-job",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        itUTF8,
+	})
+	require.LessOrEqual(t, len(bk.KeySample), 64)
+	require.True(t, utf8.Valid(bk.KeySample), "KeySample must never split a multi-byte UTF-8 rune")
+	require.Equal(t, strings.Repeat("a", 62), string(bk.KeySample))
+}
+
+func TestSSQueue_RequeueByJobIDRejectsActiveLease(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+
+	shard, err := ssqueue.NewEmbedded("", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+	require.NoError(t, err)
+	defer func() { _ = shard.Close() }()
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	rawID := "requeue-active-lease-job"
+	qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          rawID,
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), rawID, queue.KindEdge),
+	}, baseTime, queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	// Worker 1 leases the item.
+	lid, err := shard.Lease(ctx, qi, 30*time.Second, clk.Now())
+	require.NoError(t, err)
+	require.NotNil(t, lid)
+
+	// RequeueByJobID MUST reject an actively leased item (both raw and hashed IDs).
+	require.ErrorIs(t, shard.RequeueByJobID(ctx, rawID, baseTime.Add(time.Minute)), queue.ErrQueueItemAlreadyLeased)
+	require.ErrorIs(t, shard.RequeueByJobID(ctx, qi.ID, baseTime.Add(time.Minute)), queue.ErrQueueItemAlreadyLeased)
+
+	// Unleased Requeue (LeaseID == nil) MUST also reject an actively leased item.
+	unleased := qi
+	unleased.LeaseID = nil
+	require.ErrorIs(t, shard.Requeue(ctx, unleased, baseTime.Add(time.Minute)), queue.ErrQueueItemAlreadyLeased)
+	require.ErrorIs(t, shard.Requeue(ctx, unleased, baseTime.Add(time.Minute), queue.RequeueMatchItemLease()), queue.ErrQueueItemLeaseMismatch)
+
+	// No second concurrent lease may be issued.
+	_, err = shard.Lease(ctx, qi, 30*time.Second, clk.Now())
+	require.ErrorIs(t, err, queue.ErrQueueItemAlreadyLeased)
+	cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{
+		MaxItems:   1,
+		LeaseTTLMS: 5000,
+		ClientID:   "w2",
+		Timeout:    25 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.Empty(t, cw.Items)
+
+	// Original worker's ExtendLease and Dequeue(MatchItemLease) MUST still succeed!
+	nextLid, err := shard.ExtendLease(ctx, qi, *lid, 45*time.Second)
+	require.NoError(t, err)
+	require.NotNil(t, nextLid)
+
+	qi.LeaseID = nextLid
+	require.NoError(t, shard.Dequeue(ctx, qi, queue.DequeueMatchItemLease()))
+	require.Equal(t, int64(0), shard.Client().Stats().InProgCount)
+	require.Equal(t, int64(0), shard.Client().Stats().BacklogSize)
+}
+
+func TestSSQueue_ItemsByPartition_YieldsOver5000Items(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+
+	t.Run("distinct_and_clustered_5500_items", func(t *testing.T) {
+		clk := sim.NewSimClock(baseTime)
+		shard, err := ssqueue.NewEmbedded("",
+			ssqueue.WithClock(clk),
+			ssqueue.WithMaintenanceInterval(time.Hour),
+		)
+		require.NoError(t, err)
+		defer func() { _ = shard.Close() }()
+
+		acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+		const total = 5500
+		expected := make(map[string]struct{}, total)
+		for i := 0; i < total; i++ {
+			// Cluster 10 items per millisecond so boundary deduplication is exercised too.
+			at := baseTime.Add(time.Duration(i/10) * time.Millisecond)
+			jobID := fmt.Sprintf("iter-5500-%05d", i)
+			qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+				ID:          jobID,
+				FunctionID:  fnID,
+				WorkspaceID: envID,
+				Data:        makeItem(acctID, envID, fnID, ulid.Make(), jobID, queue.KindEdge),
+			}, at, queue.EnqueueOpts{})
+			require.NoError(t, err)
+			expected[qi.ID] = struct{}{}
+		}
+
+		scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+		seq, err := shard.ItemsByPartition(ctx, scope, fnID.String(), time.Time{}, baseTime.Add(time.Hour))
+		require.NoError(t, err)
+
+		seen := make(map[string]struct{}, total)
+		for it := range seq {
+			_, dup := seen[it.ID]
+			require.False(t, dup, "duplicate item %q yielded by ItemsByPartition", it.ID)
+			seen[it.ID] = struct{}{}
+		}
+		require.Equal(t, total, len(seen), "ItemsByPartition must yield all %d items without 5,000 truncation", total)
+		for id := range expected {
+			_, ok := seen[id]
+			require.True(t, ok, "missing item %q", id)
+		}
+
+		// Verify early termination stops cleanly.
+		seq2, err := shard.ItemsByPartition(ctx, scope, fnID.String(), time.Time{}, baseTime.Add(time.Hour))
+		require.NoError(t, err)
+		earlyCount := 0
+		for range seq2 {
+			earlyCount++
+			if earlyCount == 10 {
+				break
+			}
+		}
+		require.Equal(t, 10, earlyCount)
+	})
+
+	t.Run("same_millisecond_over_5000_items", func(t *testing.T) {
+		clk := sim.NewSimClock(baseTime)
+		shard, err := ssqueue.NewEmbedded("",
+			ssqueue.WithClock(clk),
+			ssqueue.WithMaintenanceInterval(time.Hour),
+		)
+		require.NoError(t, err)
+		defer func() { _ = shard.Close() }()
+
+		acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+		const total = 5200
+		for i := 0; i < total; i++ {
+			jobID := fmt.Sprintf("same-ms-%05d", i)
+			_, err := shard.EnqueueItem(ctx, queue.QueueItem{
+				ID:          jobID,
+				FunctionID:  fnID,
+				WorkspaceID: envID,
+				Data:        makeItem(acctID, envID, fnID, ulid.Make(), jobID, queue.KindEdge),
+			}, baseTime, queue.EnqueueOpts{})
+			require.NoError(t, err)
+		}
+
+		scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+		seq, err := shard.ItemsByPartition(ctx, scope, fnID.String(), time.Time{}, baseTime.Add(time.Second))
+		require.NoError(t, err)
+
+		seen := make(map[string]struct{}, total)
+		for it := range seq {
+			_, dup := seen[it.ID]
+			require.False(t, dup, "duplicate item %q yielded in same-ms pagination", it.ID)
+			seen[it.ID] = struct{}{}
+		}
+		require.Equal(t, total, len(seen), "ItemsByPartition must yield all %d same-millisecond items", total)
+	})
+}
+
+func TestSSQueue_DequeueByJobIDReleasesSingletonAndMatchItemLease(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 5, 17, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithIdempotencyTTL(30*time.Minute),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
+	require.NoError(t, err)
+	defer func() { _ = shard.Close() }()
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+
+	// 1. DequeueByJobID releases singleton lock AND honors per-item IdempotencyPeriod.
+	run1 := ulid.Make()
+	item1 := makeItem(acctID, envID, fnID, run1, "sgl-job-1", queue.KindStart)
+	item1.Singleton = &queue.Singleton{Key: "sgl-dequeue-by-id"}
+	shortTTL := 2 * time.Second
+	qi1, err := shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "sgl-job-1",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        item1,
+	}, baseTime, queue.EnqueueOpts{IdempotencyPeriod: &shortTTL})
+	require.NoError(t, err)
+
+	// Competing run with same singleton key is blocked while run1 is live.
+	run2 := ulid.Make()
+	item2 := makeItem(acctID, envID, fnID, run2, "sgl-job-2", queue.KindStart)
+	item2.Singleton = &queue.Singleton{Key: "sgl-dequeue-by-id"}
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "sgl-job-2",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        item2,
+	}, baseTime, queue.EnqueueOpts{})
+	require.ErrorIs(t, err, queue.ErrQueueItemSingletonExists)
+
+	// Dequeue run1 via DequeueByJobID -> MUST release singleton lock!
+	require.NoError(t, shard.DequeueByJobID(ctx, qi1.ID))
+
+	// Competing run2 now succeeds!
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "sgl-job-2",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        item2,
+	}, baseTime, queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	// Per-item IdempotencyPeriod (2s) was honored (not overwritten with 30m default).
+	clk.Advance(1 * time.Second)
+	item1Retry := makeItem(acctID, envID, fnID, ulid.Make(), "sgl-job-1", queue.KindStart)
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "sgl-job-1",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        item1Retry,
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.ErrorIs(t, err, queue.ErrQueueItemExists)
+
+	clk.Advance(3 * time.Second)
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "sgl-job-1",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        item1Retry,
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	// 2. MatchItemLease edge cases:
+	//    - Dequeue / Requeue with leaseToken == 0 & MatchItemLease MUST return ErrQueueItemLeaseMismatch
+	//      (never delete an actively leased item or leak raw stqueue.ErrInvalidArg).
+	//    - Unleased Requeue with MatchItemLease succeeds on an unleased item.
+	qi3, err := shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "match-lease-job-3",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), "match-lease-job-3", queue.KindEdge),
+	}, clk.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	// Unleased Requeue + MatchItemLease succeeds on an unleased item!
+	qi3Unleased := qi3
+	qi3Unleased.LeaseID = nil
+	reschedAt := clk.Now().Add(5 * time.Second)
+	require.NoError(t, shard.Requeue(ctx, qi3Unleased, reschedAt, queue.RequeueMatchItemLease()))
+	loaded3, err := shard.LoadQueueItem(ctx, qi3.ID)
+	require.NoError(t, err)
+	require.Equal(t, reschedAt.UnixMilli(), loaded3.AtMS)
+
+	// Lease qi3, then attempt Dequeue & Requeue with a future ULID whose leaseToken == 0.
+	clk.Advance(6 * time.Second)
+	realLid, err := shard.Lease(ctx, qi3, 30*time.Second, clk.Now())
+	require.NoError(t, err)
+	require.NotNil(t, realLid)
+
+	zeroTokenLease := ssqueue.EncodeLeaseID(clk.Now().Add(time.Minute).UnixMilli(), 0, 0)
+	fakeItem := qi3
+	fakeItem.LeaseID = &zeroTokenLease
+
+	require.ErrorIs(t, shard.Dequeue(ctx, fakeItem, queue.DequeueMatchItemLease()), queue.ErrQueueItemLeaseMismatch)
+	require.ErrorIs(t, shard.Requeue(ctx, fakeItem, clk.Now().Add(time.Minute), queue.RequeueMatchItemLease()), queue.ErrQueueItemLeaseMismatch)
+	require.ErrorIs(t, shard.Requeue(ctx, fakeItem, clk.Now().Add(time.Minute)), queue.ErrQueueItemNotFound)
+
+	// The real lease MUST still be intact!
+	qi3.LeaseID = realLid
+	require.NoError(t, shard.Dequeue(ctx, qi3, queue.DequeueMatchItemLease()))
+}
+
+func TestSSQueue_P2Fixes(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+
+	shard, err := ssqueue.NewEmbedded("", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+	require.NoError(t, err)
+	defer func() { _ = shard.Close() }()
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+
+	// 1. EnqueueItem preserves caller's distinct WallTimeMS even when input i.AtMS != at.
+	schedAt := baseTime.Add(10 * time.Second)
+	wallMS := baseTime.Add(25 * time.Second).UnixMilli()
+	qiWall, err := shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "walltime-preserve-1",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		AtMS:        baseTime.UnixMilli(), // differs from schedAt
+		WallTimeMS:  wallMS,               // distinct from schedAt
+		Data:        makeItem(acctID, envID, fnID, ulid.Make(), "walltime-preserve-1", queue.KindEdge),
+	}, schedAt, queue.EnqueueOpts{})
+	require.NoError(t, err)
+	loadedWall, err := shard.LoadQueueItem(ctx, qiWall.ID)
+	require.NoError(t, err)
+	require.Equal(t, schedAt.UnixMilli(), loadedWall.AtMS)
+	require.Equal(t, wallMS, loadedWall.WallTimeMS, "caller WallTimeMS must be preserved on initial enqueue")
+
+	// 2. PartitionByID checks L2 (EnvID) pause alongside L4 and L1.
+	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+	infoBefore, err := shard.PartitionByID(ctx, scope, fnID.String())
+	require.NoError(t, err)
+	require.False(t, infoBefore.Paused)
+
+	require.NoError(t, shard.PauseScope(ctx, stqueue.PauseScopeReq{
+		Level:   stqueue.ScopeLevelL2,
+		ScopeID: envID,
+	}))
+	infoL2Paused, err := shard.PartitionByID(ctx, scope, fnID.String())
+	require.NoError(t, err)
+	require.True(t, infoL2Paused.Paused, "PartitionByID must report Paused when L2 EnvID scope is paused")
+	require.NoError(t, shard.UnpauseScope(ctx, stqueue.PauseScopeReq{
+		Level:   stqueue.ScopeLevelL2,
+		ScopeID: envID,
+	}))
+
+	// 3. PartitionPeek recovers system queue metadata (ID, QueueName, FunctionID == nil).
+	sysName := "sys-cron-queue"
+	sysItem := queue.Item{
+		Kind:      queue.KindScheduleBatch,
+		QueueName: &sysName,
+		Identifier: state.Identifier{
+			RunID: ulid.Make(),
+		},
+	}
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:        "sys-job-1",
+		QueueName: &sysName,
+		Data:      sysItem,
+	}, baseTime, queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	parts, err := shard.PartitionPeek(ctx, false, baseTime.Add(time.Minute), 100)
+	require.NoError(t, err)
+	var foundSys *queue.QueuePartition
+	for _, p := range parts {
+		if p.Queue() == sysName {
+			foundSys = p
+			break
+		}
+	}
+	require.NotNil(t, foundSys, "PartitionPeek must discover system queue by canonical QueueName")
+	require.Equal(t, sysName, foundSys.ID)
+	require.NotNil(t, foundSys.QueueName)
+	require.Equal(t, sysName, *foundSys.QueueName)
+	require.Nil(t, foundSys.FunctionID)
+
+	// 4. PartitionSize with bounded until=now does NOT count far-future Cold-Wheel items.
+	dir := t.TempDir()
+	coldShard, err := ssqueue.NewEmbedded(dir, ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+	require.NoError(t, err)
+	defer func() { _ = coldShard.Close() }()
+
+	coldFn := uuid.New()
+	coldScope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: coldFn}
+	// Enqueue 1 far-future item (> 1h into the future -> Cold Timing Wheel 0x12).
+	farFuture := baseTime.Add(2 * time.Hour)
+	_, err = coldShard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "cold-wheel-future-1",
+		FunctionID:  coldFn,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, coldFn, ulid.Make(), "cold-wheel-future-1", queue.KindSleep),
+	}, farFuture, queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	dueNow, err := coldShard.PartitionSize(ctx, coldScope, coldFn.String(), baseTime)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), dueNow, "far-future Cold-Wheel item must not be counted as due at until=now")
+
+	totalUnbounded, err := coldShard.PartitionSize(ctx, coldScope, coldFn.String(), time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), totalUnbounded)
+}
+
+func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithReadySelectorConfig(64, 4),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	hub := shard.LocalBackend().ReadyHub()
+	acctID, envID := uuid.New(), uuid.New()
+	nowMS := clk.NowMS()
+
+	// 1. Expired holds release in strict ascending confirmDeadlineMS order, and
+	//    heldHeap stays in sync across OnReadyEvent / EvictIfVersion /
+	//    MarkTransientHoldIfVersion / SyncReady.
+	fnHold := uuid.New()
+	mkPtr := func(fn uuid.UUID, bucketID uint64) stqueue.PointerKey {
+		return stqueue.PointerKey{
+			Scope:    stqueue.ScopePath{L1: acctID, L2: envID, L4: fn},
+			BucketID: bucketID,
+		}
+	}
+
+	deadlines := []int64{nowMS + 500, nowMS + 100, nowMS + 300, nowMS + 200, nowMS + 400}
+	ptrs := make([]stqueue.PointerKey, len(deadlines))
+	for i, dl := range deadlines {
+		ptrs[i] = mkPtr(fnHold, uint64(i+1))
+		hub.OnReadyEvent(stqueue.ReadyEvent{
+			Kind:            stqueue.ReadyEventReady,
+			Pointer:         ptrs[i],
+			MinAtMS:         nowMS - 1000,
+			Count:           1,
+			AwaitingConfirm: true,
+			HoldUntilMS:     dl,
+		})
+		require.NoError(t, hub.VerifyInvariants())
+	}
+
+	// Nothing due yet; nextWakeMS must equal the earliest confirmDeadlineMS (nowMS + 100).
+	_, _, nextWakeMS, _, ok := hub.SelectNext(nowMS, 0)
+	require.False(t, ok)
+	require.Equal(t, nowMS+100, nextWakeMS)
+
+	// Extend ptrs[1] (deadline nowMS+100) to nowMS+350 via OnReadyEvent -> earliest becomes nowMS+200.
+	hub.OnReadyEvent(stqueue.ReadyEvent{
+		Kind:            stqueue.ReadyEventReady,
+		Pointer:         ptrs[1],
+		MinAtMS:         nowMS - 1000,
+		Count:           1,
+		AwaitingConfirm: true,
+		HoldUntilMS:     nowMS + 350,
+	})
+	require.NoError(t, hub.VerifyInvariants())
+	_, _, nextWakeMS, _, ok = hub.SelectNext(nowMS, 0)
+	require.False(t, ok)
+	require.Equal(t, nowMS+200, nextWakeMS)
+
+	// Advance to nowMS+200 -> only ptrs[3] (deadline nowMS+200) releases.
+	gotPtr, _, _, snapVer, ok := hub.SelectNext(nowMS+200, 0)
+	require.True(t, ok)
+	require.Equal(t, ptrs[3], gotPtr)
+	require.False(t, hub.IsAwaitingConfirm(ptrs[3]))
+	require.NoError(t, hub.VerifyInvariants())
+
+	// Stale version EvictIfVersion must be a no-op; matching version evicts cleanly.
+	require.False(t, hub.EvictIfVersion(ptrs[3], snapVer+999))
+	require.True(t, hub.EvictIfVersion(ptrs[3], snapVer))
+	require.NoError(t, hub.VerifyInvariants())
+
+	// Release remaining holds one by one in strict confirmDeadlineMS order:
+	// ptrs[2] (+300), ptrs[1] (+350), ptrs[4] (+400), ptrs[0] (+500).
+	expectedOrder := []struct {
+		atMS int64
+		ptr  stqueue.PointerKey
+	}{
+		{nowMS + 300, ptrs[2]},
+		{nowMS + 350, ptrs[1]},
+		{nowMS + 400, ptrs[4]},
+		{nowMS + 500, ptrs[0]},
+	}
+	for _, step := range expectedOrder {
+		p, _, _, ver, selected := hub.SelectNext(step.atMS, 0)
+		require.True(t, selected, "expected hold release at %d", step.atMS)
+		require.Equal(t, step.ptr, p)
+		require.NoError(t, hub.VerifyInvariants())
+		require.True(t, hub.EvictIfVersion(p, ver))
+		require.NoError(t, hub.VerifyInvariants())
+	}
+
+	// Verify MarkTransientHoldIfVersion + extending awaitingConfirm hold + OnReadyEvent(Empty) while held.
+	pA := mkPtr(fnHold, 100)
+	pB := mkPtr(fnHold, 101)
+	hub.OnPointerReady(pA, nowMS-500, 1)
+	pSel, _, _, verA, ok := hub.SelectNext(nowMS, 0)
+	require.True(t, ok)
+	require.Equal(t, pA, pSel)
+	require.True(t, hub.MarkTransientHoldIfVersion(pA, nowMS+250, verA))
+	require.NoError(t, hub.VerifyInvariants())
+	require.False(t, hub.HasDueWork(nowMS, 0))
+
+	// Put pB in awaitingConfirm with deadline +100, then bump via MarkTransientHold to +600.
+	hub.OnReadyEvent(stqueue.ReadyEvent{
+		Kind:            stqueue.ReadyEventReady,
+		Pointer:         pB,
+		MinAtMS:         nowMS - 500,
+		Count:           1,
+		AwaitingConfirm: true,
+		HoldUntilMS:     nowMS + 100,
+	})
+	hub.MarkTransientHold(pB, nowMS+600)
+	require.NoError(t, hub.VerifyInvariants())
+	_, _, nextWakeMS, _, ok = hub.SelectNext(nowMS, 0)
+	require.False(t, ok)
+	require.Equal(t, nowMS+250, nextWakeMS, "pB deadline was bumped to +600 so pA (+250) must be earliest")
+
+	// Empty event while held removes from both held map and heldHeap.
+	hub.OnReadyEvent(stqueue.ReadyEvent{Kind: stqueue.ReadyEventEmpty, Pointer: pB})
+	require.NoError(t, hub.VerifyInvariants())
+	require.False(t, hub.IsAwaitingConfirm(pB))
+
+	// SyncReady replaces mixed held/unheld state cleanly and preserves invariants.
+	hub.SyncReady([]stqueue.ReadyEvent{
+		{Kind: stqueue.ReadyEventReady, Pointer: pA, MinAtMS: nowMS - 100, Count: 1, AwaitingConfirm: true, HoldUntilMS: nowMS + 900},
+		{Kind: stqueue.ReadyEventReady, Pointer: pB, MinAtMS: nowMS - 200, Count: 1},
+	})
+	require.NoError(t, hub.VerifyInvariants())
+	require.True(t, hub.IsAwaitingConfirm(pA))
+	require.True(t, hub.HasDueWork(nowMS, 0))
+
+	// Clear everything via SyncReady(nil).
+	hub.SyncReady(nil)
+	require.NoError(t, hub.VerifyInvariants())
+	require.False(t, hub.HasDueWork(nowMS, 0))
+
+	// 2. Two-level 25/75 priority fairness + scopeCap across multi-function workloads.
+	//    fnFlood has 100 ready pointers (prio=100, scopeCap=4 -> capped group weight=400).
+	//    fnSingle has 1 ready pointer (prio=100 -> group weight=100).
+	//    fnOldLow has 1 earliest-due pointer (prio=10 -> guaranteed 25% SLA).
+	fnFlood, fnSingle, fnOldLow := uuid.New(), uuid.New(), uuid.New()
+	require.NoError(t, shard.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnFlood, Priority: 100, Explicit: true,
+	}))
+	require.NoError(t, shard.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnSingle, Priority: 100, Explicit: true,
+	}))
+	require.NoError(t, shard.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnOldLow, Priority: 10, Explicit: true,
+	}))
+
+	for i := range 100 {
+		hub.OnPointerReady(mkPtr(fnFlood, uint64(i+1)), nowMS-1000+int64(i), 1)
+	}
+	hub.OnPointerReady(mkPtr(fnSingle, 1), nowMS-1000, 1)
+	hub.OnPointerReady(mkPtr(fnOldLow, 1), nowMS-5000, 1) // globally earliest
+	require.NoError(t, hub.VerifyInvariants())
+
+	const trials = 4000
+	var floodPicks, singlePicks, oldLowPicks int
+	for range trials {
+		p, _, _, _, selected := hub.SelectNext(nowMS, 0)
+		require.True(t, selected)
+		switch p.Scope.L4 {
+		case [16]byte(fnFlood):
+			floodPicks++
+		case [16]byte(fnSingle):
+			singlePicks++
+		case [16]byte(fnOldLow):
+			oldLowPicks++
+		default:
+			t.Fatalf("unexpected scope %x", p.Scope.L4)
+		}
+	}
+	require.NoError(t, hub.VerifyInvariants())
+
+	// Expected shares out of 4000:
+	// - 25% earliest-due SLA = 1000 picks for fnOldLow (+ ~10/510 of 3000 ≈ 59 -> ~1059).
+	// - 75% weighted shuffle (3000 picks, total weight = 400 + 100 + 10 = 510):
+	//   - fnFlood: ~400/510 * 3000 ≈ 2353 (capped by scopeCap=4, NOT 100:1!)
+	//   - fnSingle: ~100/510 * 3000 ≈ 588
+	require.GreaterOrEqual(t, oldLowPicks, 1000, "25%% earliest-due SLA must prevent starvation (got %d/%d)", oldLowPicks, trials)
+	require.LessOrEqual(t, oldLowPicks, 1150, "low-priority should not dominate weighted share (got %d/%d)", oldLowPicks, trials)
+	require.GreaterOrEqual(t, singlePicks, 450, "scopeCap=4 must protect 1-pointer function against 100-pointer flood (got %d/%d)", singlePicks, trials)
+	require.LessOrEqual(t, singlePicks, 750, "singlePicks outside expected scopeCap=4 range (got %d/%d)", singlePicks, trials)
+	require.GreaterOrEqual(t, floodPicks, 2150, "floodPicks outside expected scopeCap=4 range (got %d/%d)", floodPicks, trials)
+	require.LessOrEqual(t, floodPicks, 2550, "floodPicks outside expected scopeCap=4 range (got %d/%d)", floodPicks, trials)
+
+	// 3. Per-pointer priority override within a multi-pointer function.
+	hub.SyncReady(nil)
+	fnIntra := uuid.New()
+	pBoost := mkPtr(fnIntra, 1)
+	require.NoError(t, shard.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityL4, ScopeID: fnIntra, Priority: 10, Explicit: true,
+	}))
+	require.NoError(t, shard.SetScopePriority(ctx, ssqueue.SetScopePriorityReq{
+		Level: ssqueue.ScopePriorityPointer, Pointer: &pBoost, Priority: 1000, Explicit: true,
+	}))
+	// Put pBoost slightly later than bucket 2 so bucket 2 gets the 25% earliest SLA
+	// while pBoost dominates the 75% weighted intra-group picks.
+	hub.OnPointerReady(mkPtr(fnIntra, 2), nowMS-2000, 1)
+	hub.OnPointerReady(pBoost, nowMS-1500, 1)
+	hub.OnPointerReady(mkPtr(fnIntra, 3), nowMS-1400, 1)
+	hub.OnPointerReady(mkPtr(fnIntra, 4), nowMS-1300, 1)
+	require.NoError(t, hub.VerifyInvariants())
+
+	var boostPicks int
+	for range 400 {
+		p, _, _, _, selected := hub.SelectNext(nowMS, 0)
+		require.True(t, selected)
+		if p == pBoost {
+			boostPicks++
+		}
+	}
+	require.NoError(t, hub.VerifyInvariants())
+	// ~1000/1030 * 300 ≈ 291 picks for pBoost.
+	require.GreaterOrEqual(t, boostPicks, 250, "per-pointer priority override must dominate intra-group weighted picks (got %d/400)", boostPicks)
+}
+
+func BenchmarkReadyHub_SelectNext_20kPointersOneFn(b *testing.B) {
+	baseTime := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithReadySelectorConfig(64, 4),
+	)
+	require.NoError(b, err)
+	defer func() { _ = shard.Close() }()
+
+	hub := shard.LocalBackend().ReadyHub()
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	nowMS := clk.NowMS()
+
+	for i := range 20_000 {
+		ptr := stqueue.PointerKey{
+			Scope:    stqueue.ScopePath{L1: acctID, L2: envID, L4: fnID},
+			BucketID: uint64(i + 1),
+		}
+		hub.OnPointerReady(ptr, nowMS-int64(20_000-i), 1)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			b.Fatal("expected ready pointer")
+		}
+	}
+}
+
+func BenchmarkReadyHub_SelectNext_5kHeldPointers(b *testing.B) {
+	baseTime := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+		ssqueue.WithReadySelectorConfig(64, 4),
+	)
+	require.NoError(b, err)
+	defer func() { _ = shard.Close() }()
+
+	hub := shard.LocalBackend().ReadyHub()
+	acctID, envID := uuid.New(), uuid.New()
+	nowMS := clk.NowMS()
+
+	for i := range 5_000 {
+		fnID := uuid.New()
+		ptr := stqueue.PointerKey{
+			Scope:    stqueue.ScopePath{L1: acctID, L2: envID, L4: fnID},
+			BucketID: uint64(i + 1),
+		}
+		hub.OnReadyEvent(stqueue.ReadyEvent{
+			Kind:            stqueue.ReadyEventReady,
+			Pointer:         ptr,
+			MinAtMS:         nowMS - 1000,
+			Count:           1,
+			AwaitingConfirm: true,
+			HoldUntilMS:     nowMS + 60_000 + int64(i),
+		})
+	}
+	for i := range 100 {
+		fnID := uuid.New()
+		ptr := stqueue.PointerKey{
+			Scope:    stqueue.ScopePath{L1: acctID, L2: envID, L4: fnID},
+			BucketID: uint64(i + 1),
+		}
+		hub.OnPointerReady(ptr, nowMS-int64(100-i), 1)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			b.Fatal("expected ready pointer")
+		}
+	}
+}

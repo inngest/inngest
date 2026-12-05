@@ -83,6 +83,16 @@ func (s *ODirectFIFOWheelStore) DefragStep(
 	return reclaimed, nil
 }
 
+// defragCopyRecoverableLocked reports whether a compacted copy of seg can
+// replace seg after a crash.  a compacted copy starts at seg's consumed index.
+// recovery keeps the original copy when it belongs to the latest 0x13
+// checkpoint's LiveBlockCuts or when a pop offset in that checkpoint names it,
+// so a copy cut past a consumed index that no checkpoint records would lose the
+// items in between.
+func (s *ODirectFIFOWheelStore) defragCopyRecoverableLocked(seg *coldSegRef) bool {
+	return seg.consumedIdx == 0 || s.checkpointCutIncludesSegLocked(seg) || s.checkpointNamesSegLocked(seg)
+}
+
 func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, isCanceled TombstoneCheck) (bool, error) {
 	type slotSnap struct {
 		seg         *coldSegRef
@@ -206,10 +216,17 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		return false, nil
 	}
 
-	// Check no concurrent pop/drop invalidated our snapshot mid-defrag.
+	// Check no concurrent pop/drop invalidated our snapshot mid-defrag, and
+	// verify every slot that will emit a compacted copy is crash-recoverable.
 	for _, res := range results {
 		if res.snap.seg.live && res.snap.seg.consumedIdx != res.snap.consumedIdx {
 			// Concurrent consumer progressed this slot; skip this block for now.
+			meta.ReadPins--
+			s.maybeRecycleDeferredLocked(meta)
+			s.mu.Unlock()
+			return false, nil
+		}
+		if res.snap.seg.live && len(res.surviving) > 0 && !s.defragCopyRecoverableLocked(res.snap.seg) {
 			meta.ReadPins--
 			s.maybeRecycleDeferredLocked(meta)
 			s.mu.Unlock()
@@ -430,6 +447,13 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		}
 		s.mu.Unlock()
 		return freed, nil
+	}
+
+	if !s.defragCopyRecoverableLocked(orig) {
+		meta.ReadPins--
+		s.maybeRecycleDeferredLocked(meta)
+		s.mu.Unlock()
+		return false, nil
 	}
 
 	var newSeg *coldSegRef

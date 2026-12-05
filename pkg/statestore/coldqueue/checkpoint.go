@@ -473,6 +473,82 @@ func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in 
 		out.RetiredSlots = nil
 	}
 
+	// Capture exact per-block durable cuts for every live data block belonging
+	// to vshard so PruneToCheckpoint can deterministically discard any blocks,
+	// 0x11 shared slots, or trailing 0x10/0x12 pages flushed after this
+	// checkpoint cut (preventing post-crash orphan cold copies from resurrecting
+	// ahead of later spills and inverting LaneNormal FIFO order).
+	activeSharedSynced := make(map[uint32]uint16)
+	for ak, w := range s.activeShared {
+		if ak.vshard == vshard && w != nil {
+			activeSharedSynced[w.blockID] = w.syncedSlot
+		}
+	}
+	activeDedFlushed := make(map[uint32]uint16)
+	for k, st := range s.fifos {
+		if k.vshard == vshard && st.dedicated != nil {
+			activeDedFlushed[st.dedicated.blockID] = st.dedicated.flushedPages
+		}
+	}
+	for wk, wb := range s.wheel {
+		if wk.vshard == vshard && wb.dedicated != nil {
+			activeDedFlushed[wb.dedicated.blockID] = wb.dedicated.flushedPages
+		}
+	}
+
+	var cuts []LiveBlockCut
+	for id, m := range s.blocks {
+		if m.VShard != vshard || m.BlockType == BlockTypeCheckpointMeta {
+			continue
+		}
+		if m.State != BlockStateActive && m.State != BlockStateSealed {
+			continue
+		}
+		switch m.BlockType {
+		case BlockTypeFIFOSharedSlab:
+			limit := uint16(SharedSlotsPerBlock)
+			if synced, isActive := activeSharedSynced[id]; isActive {
+				limit = synced
+			}
+			var maxLivePlus1 uint16
+			for slotIdx := uint16(0); slotIdx < limit && int(slotIdx) < len(m.Slots); slotIdx++ {
+				if seg := m.Slots[slotIdx]; seg != nil && seg.live {
+					maxLivePlus1 = slotIdx + 1
+				}
+			}
+			if maxLivePlus1 > 0 {
+				cuts = append(cuts, LiveBlockCut{
+					BlockID:    id,
+					BlockEpoch: m.BlockEpoch,
+					ValidLimit: maxLivePlus1,
+				})
+			}
+		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
+			if m.Seg == nil || !m.Seg.live {
+				continue
+			}
+			validPages := m.UsedPages
+			if flushed, isActive := activeDedFlushed[id]; isActive {
+				validPages = flushed
+			}
+			if validPages > 0 {
+				cuts = append(cuts, LiveBlockCut{
+					BlockID:    id,
+					BlockEpoch: m.BlockEpoch,
+					ValidLimit: validPages,
+				})
+			}
+		}
+	}
+	sort.Slice(cuts, func(i, j int) bool {
+		if cuts[i].BlockID != cuts[j].BlockID {
+			return cuts[i].BlockID < cuts[j].BlockID
+		}
+		return cuts[i].BlockEpoch < cuts[j].BlockEpoch
+	})
+	out.LiveBlockCuts = cuts
+	out.HasBlockCuts = true
+
 	return out
 }
 

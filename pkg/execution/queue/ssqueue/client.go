@@ -11,11 +11,11 @@ import (
 type ScopePriorityLevel uint8
 
 const (
-	ScopePriorityL1      ScopePriorityLevel = 1 // Account
-	ScopePriorityL2      ScopePriorityLevel = 2 // Env / Workspace
-	ScopePriorityL3      ScopePriorityLevel = 3 // App
-	ScopePriorityL4      ScopePriorityLevel = 4 // Function / System queue
-	ScopePriorityPointer ScopePriorityLevel = 5 // Exact PointerKey override
+	ScopePriorityL1      ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelL1)      // Account
+	ScopePriorityL2      ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelL2)      // Env / Workspace
+	ScopePriorityL3      ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelL3)      // App
+	ScopePriorityL4      ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelL4)      // Function / System queue
+	ScopePriorityPointer ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelPointer) // Exact PointerKey override
 )
 
 // SetScopePriorityReq updates the out-of-band scheduling weight for a scope or
@@ -32,14 +32,26 @@ type SetScopePriorityReq struct {
 	Explicit bool
 }
 
-// EnqueueReq extends stqueue.EnqueueReq with an optional out-of-band L4
-// priority hint deduplicated on the primary with zero extra WAL overhead when
-// unchanged.
-type EnqueueReq struct {
-	stqueue.EnqueueReq
-	PriorityHint    uint16
-	PriorityVersion uint64
+func (r SetScopePriorityReq) toStoreReq() (stqueue.SetScopePriorityReq, error) {
+	if r.Level == ScopePriorityPointer && r.Pointer == nil {
+		return stqueue.SetScopePriorityReq{}, stqueue.ErrInvalidArg
+	}
+	req := stqueue.SetScopePriorityReq{
+		Level:    uint8(r.Level),
+		ScopeID:  r.ScopeID,
+		Priority: r.Priority,
+		Version:  r.Version,
+		Explicit: r.Explicit,
+	}
+	if r.Pointer != nil {
+		req.Pointer = *r.Pointer
+	}
+	return req, nil
 }
+
+// EnqueueReq aliases stqueue.EnqueueReq (which carries optional out-of-band
+// PriorityHint / PriorityVersion / PriorityScopeLevel with pre-stage dedup).
+type EnqueueReq = stqueue.EnqueueReq
 
 // ClaimWorkReq long-polls the backend for ready work from the highest-priority
 // or earliest-due ready pointer selected by readyHub's 25/75 policy.
@@ -90,7 +102,18 @@ type QueueClient interface {
 	GroupSketches(groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool)
 	TelemetrySnapshot(nowMS int64, opts stqueue.TopKOptions) stqueue.TopKSnapshot
 	ClientDeathStats() stqueue.ClientDeathSnapshot
-	SetScopePriority(ctx context.Context, req SetScopePriorityReq) error
+	InspectBucket(ptr stqueue.PointerKey) (stqueue.BucketInspection, bool)
+	InspectItem(ctx context.Context, itemIDHash uint64) (stqueue.ItemInspection, error)
+	SetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error
+	PauseScope(ctx context.Context, req stqueue.PauseScopeReq) error
+	UnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error
+	IsScopePaused(level uint8, scopeID [16]byte) bool
+	GetItem(ctx context.Context, itemIDHash uint64) (stqueue.StoredItem, error)
+	PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) ([]stqueue.StoredItem, error)
+	ScopeStats(scope stqueue.ScopePath, level uint8) stqueue.ScopeStatsResp
+	ListPointers(scope stqueue.ScopePath, level uint8) []stqueue.PointerSummary
+	ReadyPointers() []stqueue.ReadyEvent
+	MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error
 	Close() error
 }
 

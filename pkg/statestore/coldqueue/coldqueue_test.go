@@ -28,6 +28,17 @@ func makeGroupID(tsMS int64, salt uint64) [16]byte {
 	return g
 }
 
+// asItemCheck adapts a TombstoneCheck to the ItemTombstoneCheck that PopFIFO
+// and AdvanceWheel take.
+func asItemCheck(c TombstoneCheck) ItemTombstoneCheck {
+	if c == nil {
+		return nil
+	}
+	return func(it *ColdItem) bool {
+		return c(it.GroupID, it.ItemIDHash, it.EnqueueLSN)
+	}
+}
+
 func makeTestItem(id uint64, ptr PointerHash, atMS int64, groupTSMS int64, lsn uint64, payloadSize int) ColdItem {
 	payload := make([]byte, payloadSize)
 	for i := range payload {
@@ -747,7 +758,7 @@ func TestDefragSharedAndSparseDedicatedBlocks(t *testing.T) {
 	// Drain ptr 999 and verify exact surviving items.
 	var popped []ColdItem
 	for {
-		ps, err := s.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, isCanceled, &popped)
+		ps, err := s.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, asItemCheck(isCanceled), &popped)
 		if err != nil {
 			t.Fatalf("PopFIFO ptr 999: %v", err)
 		}

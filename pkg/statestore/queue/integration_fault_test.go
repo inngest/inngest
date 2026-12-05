@@ -57,6 +57,11 @@ type e2eOracle struct {
 	totalEnqueued  int
 	totalAcked     int
 	totalCanceled  int
+	totalDeleted   int
+	deleted        map[uint64]bool
+	totalDropped   int
+	dropped        map[uint64]bool
+	scopes         *scopeControlModel
 	zombies        []e2eZombieHandle
 	zombieRejected int
 }
@@ -70,6 +75,9 @@ func newE2EOracle(maxParkTTLMS int64) *e2eOracle {
 		parked:         make(map[PointerKey]int64),
 		sequential:     make(map[PointerKey]bool),
 		maxParkTTLMS:   maxParkTTLMS,
+		deleted:        make(map[uint64]bool),
+		dropped:        make(map[uint64]bool),
+		scopes:         newScopeControlModel(),
 	}
 }
 
@@ -116,6 +124,14 @@ func (o *e2eOracle) recordZombie(it *e2eOracleItem) {
 	if len(o.zombies) > 64 {
 		o.zombies = o.zombies[len(o.zombies)-64:]
 	}
+}
+
+// drop removes an item that Scavenge deleted after its ScavengeCount reached
+// scavengeDropLimit.  the item counts as finished in the conservation check.
+func (o *e2eOracle) drop(it *e2eOracleItem) {
+	o.dropped[it.ItemIDHash] = true
+	o.totalDropped++
+	delete(o.items, it.ItemIDHash)
 }
 
 func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS int64) {
@@ -312,24 +328,38 @@ func TestEndToEndSimFSFaultAndQuiescence(t *testing.T) {
 		{"PowerLossTornPage", sim.PowerLossTornPage},
 	}
 
-	seeds := []int64{42, 101, 1337, 2026}
-
 	for _, tc := range modes {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			seeds, steps := oracleBudget(endToEndFaultSeeds, endToEndFaultSteps)
 			for _, seed := range seeds {
 				seed := seed
 				t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-					runEndToEndFaultSeed(t, seed, tc.mode, 260)
+					runEndToEndFaultSeed(t, seed, tc.mode, steps)
 				})
 			}
 		})
 	}
 }
 
-func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode, steps int) {
+var (
+	endToEndFaultSeeds = []int64{42, 101, 1337, 2026}
+	endToEndFaultSteps = 260
+)
+
+// runEndToEndFaultSeed returns the count of every op in the queue records of
+// the real WAL, which TestOpCoverageGate reads.
+func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode, steps int) *opCounts {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(seed))
+	enableOraclePlacementBuggify(t, seed)
+	// xrng drives the scope, mutate and lease-variant operations.  it is a
+	// separate stream, so the base workload of each seed does not change.
+	xrng := rand.New(rand.NewSource(seed*7919 + int64(crashMode)))
+	ops := &opCounts{}
+	var tail walOpTail
+	var prioVersion uint64
+	mutates, coldMutates := 0, 0
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 
 	walFS := sim.NewSimFS(sim.NewRand(uint64(seed)*31337 + uint64(crashMode) + 1))
@@ -397,6 +427,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}()
 
 	oracle := newE2EOracle(maxParkTTLMS)
+	scopes := oracle.scopes
 
 	ptrs := []PointerKey{
 		makePtr(1, 0, 10), // sequential
@@ -441,6 +472,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 
 	crashAndReplay := func(step int) {
 		t.Helper()
+		tail.drain(w, shardID, ops)
 		// Abrupt power loss without calling Close on Shard, WAL, or ColdQueueStore!
 		walFS.Crash(crashMode)
 		coldFS.Crash(crashMode)
@@ -454,6 +486,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		w, cold, sh = openStack()
 		tbl = sh.Table()
 		oracle.verifyParity(t, fmt.Sprintf("step=%d(post-crash)", step), sh, clk.NowMS())
+		requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step=%d(post-crash)", step))
 	}
 
 	crashes := 0
@@ -463,6 +496,89 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	for step := 0; step < steps; step++ {
 		clk.Advance(time.Duration(250+rng.Intn(1200)) * time.Millisecond)
 		now := clk.NowMS()
+
+		switch x := xrng.Intn(100); {
+		case x < 14: // MutateItemByID, mostly on a cold item
+			leased := x >= 11
+			oi := pickE2EX(xrng, tbl, oracle, leased, !leased)
+			if oi == nil {
+				break
+			}
+			wasCold := false
+			if gi, err := tbl.GetItem(ctx, oi.ItemIDHash); err == nil && gi.Location == ItemLocCold {
+				wasCold = true
+			}
+			req := randomMutateReq(xrng, oi.ItemIDHash, func() int64 {
+				switch xrng.Intn(3) {
+				case 0:
+					return now + int64(xrng.Intn(400))
+				case 1:
+					return now + 7_000 + int64(xrng.Intn(15_000))
+				default:
+					return now + 90_000 + int64(xrng.Intn(180_000))
+				}
+			})
+			if !leased {
+				req.UnleasedOnly = true
+			}
+			err := tbl.MutateItemByID(ctx, req)
+			if leased && req.UnleasedOnly {
+				if !errors.Is(err, ErrItemLeased) {
+					t.Fatalf("step %d: UnleasedOnly MutateItemByID on leased %q: got %v, want ErrItemLeased", step, oi.ItemID, err)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: MutateItemByID(%q, %+v): %v", step, oi.ItemID, req, err)
+			}
+			mutates++
+			if wasCold {
+				coldMutates++
+			}
+			if req.Delete {
+				oracle.recordZombie(oi)
+				oracle.deleted[oi.ItemIDHash] = true
+				oracle.totalDeleted++
+				delete(oracle.items, oi.ItemIDHash)
+				if req.IdempotencyTTLMS > 0 {
+					_, err := tbl.Enqueue(ctx, EnqueueReq{
+						Pointer: oi.Pointer,
+						ItemID:  oi.ItemID,
+						GroupID: oi.GroupID,
+						AtMS:    now,
+						Payload: oi.Payload,
+					})
+					if !errors.Is(err, ErrIdempotentDuplicate) {
+						t.Fatalf("step %d: Enqueue after delete with IdempotencyTTLMS: got %v, want ErrIdempotentDuplicate", step, err)
+					}
+				}
+				break
+			}
+			if req.HasAtMS {
+				oi.AtMS = req.NewAtMS
+				oracle.maxAtMS = max(oracle.maxAtMS, oi.AtMS)
+				if oi.InProg {
+					oracle.recordZombie(oi)
+					oi.InProg = false
+					oi.LeaseToken = 0
+					oi.Provisional = false
+				}
+			}
+			if req.ResetAttempt {
+				oi.Attempt = 0
+			}
+
+		case x < 18: // PauseScope or UnpauseScope
+			scopes.pauseOrUnpause(t, fmt.Sprintf("step %d", step), tbl, ptrs[xrng.Intn(len(ptrs))], xrng.Intn(8))
+
+		case x < 21: // explicit SetScopePriority, or a clear
+			prioVersion++
+			prio := uint16(1 + xrng.Intn(300))
+			if xrng.Intn(5) == 0 {
+				prio = 0
+			}
+			scopes.setRandomPriority(t, fmt.Sprintf("step %d", step), tbl, ptrs[xrng.Intn(len(ptrs))], prio, prioVersion, xrng.Intn(3) == 0)
+		}
 
 		op := rng.Intn(100)
 		switch {
@@ -488,14 +604,18 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			}
 
 			isSeq := seqPtr[ptr]
-			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+			req := EnqueueReq{
 				Pointer:    ptr,
 				ItemID:     id,
 				GroupID:    gid,
 				AtMS:       atMS,
 				Sequential: isSeq,
 				Payload:    payload,
-			})
+			}
+			if xrng.Intn(3) == 0 {
+				req.PriorityHint, req.PriorityVersion = randomPriorityHint(xrng, &prioVersion)
+			}
+			resp, err := tbl.Enqueue(ctx, req)
 			_, grpCanceled := oracle.canceledGroups[gid]
 			if grpCanceled {
 				if !errors.Is(err, ErrCanceled) {
@@ -505,6 +625,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			}
 			if err != nil {
 				t.Fatalf("step %d: Enqueue: %v", step, err)
+			}
+			if req.PriorityHint > 0 {
+				scopes.setPriority(ScopeLevelL4, ptr.Scope.L4, ptr, req.PriorityHint, req.PriorityVersion, false)
 			}
 			if isSeq {
 				oracle.sequential[ptr] = true
@@ -538,6 +661,12 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			if err != nil {
 				t.Fatalf("step %d: ClaimBatch: %v", step, err)
 			}
+			if scopes.pointerPaused(ptr) {
+				if len(resp.Items) != 0 {
+					t.Fatalf("step %d: ClaimBatch returned %d items from a paused scope", step, len(resp.Items))
+				}
+				break
+			}
 			if wake, parked := oracle.parked[ptr]; parked {
 				if now < wake {
 					if !resp.Parked || len(resp.Items) != 0 {
@@ -565,8 +694,8 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 							step, prev.AtMS, prev.ItemIDHash, ci.AtMS, ci.ItemIDHash)
 					}
 				}
-				if oracle.canceledItems[ci.ItemIDHash] || oracle.acked[ci.ItemIDHash] {
-					t.Fatalf("step %d: canceled or already-acked item %x was claimed!", step, ci.ItemIDHash)
+				if oracle.canceledItems[ci.ItemIDHash] || oracle.acked[ci.ItemIDHash] || oracle.deleted[ci.ItemIDHash] || oracle.dropped[ci.ItemIDHash] {
+					t.Fatalf("step %d: canceled, deleted, dropped or already-acked item %x was claimed!", step, ci.ItemIDHash)
 				}
 				oi, ok := oracle.items[ci.ItemIDHash]
 				if !ok || oi.InProg {
@@ -604,14 +733,19 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				if oracle.sequential[oi.Pointer] {
 					newAt = oi.AtMS
 				}
-				if err := tbl.Requeue(ctx, RequeueReq{
+				req := RequeueReq{
 					ItemIDHash:     oi.ItemIDHash,
 					LeaseToken:     oi.LeaseToken,
 					NewAtMS:        newAt,
 					Payload:        newPayload,
 					ReplacePayload: true,
 					ClientID:       oi.ClientID,
-				}); err != nil {
+				}
+				if xrng.Intn(2) == 0 {
+					a := uint32(xrng.Intn(5))
+					req.Attempt = &a
+				}
+				if err := tbl.Requeue(ctx, req); err != nil {
 					t.Fatalf("step %d: Requeue: %v", step, err)
 				}
 				oracle.recordZombie(oi)
@@ -619,6 +753,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				oi.LeaseToken = 0
 				oi.Provisional = false
 				oi.Attempt++
+				if req.Attempt != nil {
+					oi.Attempt = *req.Attempt
+				}
 				oi.AtMS = newAt
 				oi.Payload = newPayload
 				if newAt > oracle.maxAtMS {
@@ -658,10 +795,15 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			if oracle.acked[oi.ItemIDHash] {
 				t.Fatalf("step %d: duplicate ack attempt on %x", step, oi.ItemIDHash)
 			}
+			var idemTTL int64
+			if xrng.Intn(3) == 0 {
+				idemTTL = 60_000
+			}
 			if err := tbl.AckLease(ctx, AckLeaseReq{
-				ItemIDHash: oi.ItemIDHash,
-				LeaseToken: oi.LeaseToken,
-				ClientID:   oi.ClientID,
+				ItemIDHash:       oi.ItemIDHash,
+				LeaseToken:       oi.LeaseToken,
+				ClientID:         oi.ClientID,
+				IdempotencyTTLMS: idemTTL,
 			}); err != nil {
 				t.Fatalf("step %d: AckLease: %v", step, err)
 			}
@@ -670,6 +812,18 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			oracle.totalAcked++
 			delete(oracle.items, oi.ItemIDHash)
 			delete(oracle.parked, oi.Pointer)
+			if idemTTL > 0 {
+				_, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: oi.Pointer,
+					ItemID:  oi.ItemID,
+					GroupID: oi.GroupID,
+					AtMS:    now,
+					Payload: oi.Payload,
+				})
+				if !errors.Is(err, ErrIdempotentDuplicate) {
+					t.Fatalf("step %d: Enqueue after ack with IdempotencyTTLMS: got %v, want ErrIdempotentDuplicate", step, err)
+				}
+			}
 
 		case op < 67: // CommitLease (atomic ack + enqueue follow-up)
 			oi := pickLeased()
@@ -755,8 +909,12 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 					if it.Provisional {
 						it.ProvisionalExpiries++
 					} else {
-						it.Attempt++
-						it.ScavengeCount++
+						var dropped bool
+						it.Attempt, it.ScavengeCount, dropped = scavengeConfirmed(it.Attempt, it.ScavengeCount)
+						if dropped {
+							oracle.drop(it)
+							continue
+						}
 						if !oracle.sequential[it.Pointer] {
 							it.AtMS = now
 						}
@@ -877,6 +1035,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			defrags++
 
 		case op < 96: // Shard.FlushAndCheckpoint (0x13 checkpoint) + ReclaimWAL + coherence check
+			tail.drain(w, shardID, ops)
 			ckptLSN, err := sh.FlushAndCheckpoint(ctx)
 			if err != nil {
 				t.Fatalf("step %d: FlushAndCheckpoint: %v", step, err)
@@ -887,6 +1046,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 					t.Fatalf("step %d: ReclaimWAL: %v", step, err)
 				}
 				oracle.verifyParity(t, fmt.Sprintf("step=%d(checkpoint)", step), sh, now)
+				requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step=%d(checkpoint)", step))
 				verifyTelemetryAndDeathsCoherent(t, fmt.Sprintf("step=%d(checkpoint)", step), tbl, now, nil)
 			}
 
@@ -896,6 +1056,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		}
 
 		oracle.verifyParity(t, fmt.Sprintf("step=%d", step), sh, clk.NowMS())
+		scopes.verify(t, fmt.Sprintf("step=%d", step), tbl, ptrs)
+		requireColdCopies(t, ctx, tbl, step)
+		tail.drain(w, shardID, ops)
 	}
 
 	// Ensure at least one mid-workload checkpoint, defrag, and crash executed for every seed.
@@ -923,6 +1086,10 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}
 	now := clk.NowMS()
 
+	// a paused scope keeps its items out of ClaimBatch, so the drain below
+	// would leave them behind.
+	scopes.unpauseAll(t, "quiescence", tbl)
+
 	// Promote ALL due L0 + cold wheel items, unpark all buckets, and scavenge all
 	// expired leases BEFORE draining so every live item is claimable and we can
 	// verify exact global (AtMS, ItemIDHash) claim order and backlog count parity.
@@ -947,8 +1114,12 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				if it.Provisional {
 					it.ProvisionalExpiries++
 				} else {
-					it.Attempt++
-					it.ScavengeCount++
+					var dropped bool
+					it.Attempt, it.ScavengeCount, dropped = scavengeConfirmed(it.Attempt, it.ScavengeCount)
+					if dropped {
+						oracle.drop(it)
+						continue
+					}
 					if !oracle.sequential[it.Pointer] {
 						it.AtMS = now
 					}
@@ -968,6 +1139,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}
 
 	oracle.verifyParity(t, "quiescence(pre-drain)", sh, now)
+	requireColdCopiesAt(t, ctx, tbl, "quiescence(pre-drain)")
 	preDrainStats := tbl.Stats()
 	if preDrainStats.InProgCount != 0 {
 		t.Fatalf("quiescence(pre-drain): expected 0 in-progress items, got %d", preDrainStats.InProgCount)
@@ -1013,8 +1185,8 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				if oracle.canceledItems[it.ItemIDHash] {
 					t.Fatalf("quiescence: canceled item %x was claimed!", it.ItemIDHash)
 				}
-				if oracle.acked[it.ItemIDHash] {
-					t.Fatalf("quiescence: duplicate claim/ack for item %x!", it.ItemIDHash)
+				if oracle.acked[it.ItemIDHash] || oracle.deleted[it.ItemIDHash] || oracle.dropped[it.ItemIDHash] {
+					t.Fatalf("quiescence: duplicate claim/ack or deleted or dropped item %x!", it.ItemIDHash)
 				}
 				if gotIdx >= len(wantOrder) {
 					t.Fatalf("quiescence: pointer %+v claimed extra item %x beyond wantOrder(%d)", ptr, it.ItemIDHash, len(wantOrder))
@@ -1073,9 +1245,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		}
 		t.Fatalf("quiescence: %d oracle items never completed! tblStats=%+v coldStats=%+v", len(oracle.items), tbl.Stats(), cold.Stats())
 	}
-	if oracle.totalAcked+oracle.totalCanceled != oracle.totalEnqueued {
-		t.Fatalf("item conservation violation: acked(%d)+canceled(%d) != enqueued(%d)",
-			oracle.totalAcked, oracle.totalCanceled, oracle.totalEnqueued)
+	if oracle.totalAcked+oracle.totalCanceled+oracle.totalDeleted+oracle.totalDropped != oracle.totalEnqueued {
+		t.Fatalf("item conservation violation: acked(%d)+canceled(%d)+deleted(%d)+dropped(%d) != enqueued(%d)",
+			oracle.totalAcked, oracle.totalCanceled, oracle.totalDeleted, oracle.totalDropped, oracle.totalEnqueued)
 	}
 
 	// Sweep any lazily-canceled or pre-crash orphaned cold entries via PopFIFO +
@@ -1085,7 +1257,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
 			for {
 				var dummy []coldqueue.ColdItem
-				ps, err := cold.PopFIFO(ctx, vshard, ptr.PointerHash(), lane, 256, 16<<20, tombCheck, &dummy)
+				ps, err := cold.PopFIFO(ctx, vshard, ptr.PointerHash(), lane, 256, 16<<20, tbl.makeWheelCopyCheck(), &dummy)
 				if err != nil {
 					t.Fatalf("quiescence cold drain PopFIFO: %v", err)
 				}
@@ -1102,7 +1274,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		MaxItems:          10000,
 		MaxBytes:          64 << 20,
 		PromoteDeadlineMS: now,
-	}, tombCheck, func(batch []coldqueue.ColdItem, _ bool) error {
+	}, tbl.makeWheelCopyCheck(), func(batch []coldqueue.ColdItem, _ bool) error {
 		if len(batch) > 0 {
 			return fmt.Errorf("unexpected %d live wheel items at quiescence", len(batch))
 		}
@@ -1113,6 +1285,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	if _, err := cold.DefragStep(ctx, now+120_000, tombCheck); err != nil {
 		t.Fatalf("quiescence DefragStep: %v", err)
 	}
+	tail.drain(w, shardID, ops)
 	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
 		t.Fatalf("quiescence final FlushAndCheckpoint: %v", err)
 	}
@@ -1138,7 +1311,34 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}
 	verifyTelemetryAndDeathsCoherent(t, "quiescence", tbl, now, nil)
 
-	t.Logf("seed=%d mode=%v: enqueued=%d acked=%d canceled=%d zombiesRejected=%d checkpoints=%d defrags=%d crashes=%d coldLiveBlocks=%d(ckpt=%d)",
-		seed, crashMode, oracle.totalEnqueued, oracle.totalAcked, oracle.totalCanceled,
-		oracle.zombieRejected, checkpoints, defrags, crashes, cs.LiveBlocks, cs.CheckpointBlocks)
+	t.Logf("seed=%d mode=%v: enqueued=%d acked=%d canceled=%d deleted=%d mutates=%d(cold=%d) zombiesRejected=%d checkpoints=%d defrags=%d crashes=%d coldLiveBlocks=%d(ckpt=%d)",
+		seed, crashMode, oracle.totalEnqueued, oracle.totalAcked, oracle.totalCanceled, oracle.totalDeleted,
+		mutates, coldMutates, oracle.zombieRejected, checkpoints, defrags, crashes, cs.LiveBlocks, cs.CheckpointBlocks)
+	return ops
+}
+
+// pickE2EX returns a random oracle item that is leased or queued as asked.
+// with preferCold it picks from the items that GetItem reports in the cold
+// tier when there are any.
+func pickE2EX(r *rand.Rand, tbl *Table, o *e2eOracle, leased, preferCold bool) *e2eOracleItem {
+	var all, cold []*e2eOracleItem
+	for _, it := range o.items {
+		if it.InProg != leased {
+			continue
+		}
+		all = append(all, it)
+		if preferCold {
+			if gi, err := tbl.GetItem(context.Background(), it.ItemIDHash); err == nil && gi.Location == ItemLocCold {
+				cold = append(cold, it)
+			}
+		}
+	}
+	if len(cold) > 0 {
+		all = cold
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash < all[j].ItemIDHash })
+	return all[r.Intn(len(all))]
 }

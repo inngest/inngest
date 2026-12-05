@@ -61,6 +61,17 @@ func (t *Table) VerifyWatchdogInvariants(nowMS int64) []WatchdogViolation {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
+			if ps.inProgCount > 0 || ps.provisionalCount != 0 {
+				actualProv, _ := t.inProg.ProvisionalStatsForPointer(ptr)
+				if ps.provisionalCount != actualProv {
+					violations = append(violations, WatchdogViolation{
+						Pointer: ptr,
+						Backlog: ps.backlog(),
+						Parked:  ps.parked,
+						Reason:  "provisionalCount mismatch with active provisional leases",
+					})
+				}
+			}
 			backlog := ps.backlog()
 			if backlog <= 0 {
 				continue
@@ -84,6 +95,10 @@ func (t *Table) VerifyWatchdogInvariants(nowMS int64) []WatchdogViolation {
 			}
 			if ps.sequential && ps.inProgCount > 0 {
 				// Sequential pointers validly suppress readiness while 1 item is in-progress.
+				continue
+			}
+			if t.scopeCtrl.IsPointerPaused(ptr) {
+				// Paused scopes validly suppress readiness until unpaused.
 				continue
 			}
 			if !ps.isReady {
@@ -110,6 +125,17 @@ func (t *Table) RepairWatchdog(nowMS int64) []WatchdogViolation {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
+			if ps.inProgCount > 0 || ps.provisionalCount != 0 {
+				actualProv, _ := t.inProg.ProvisionalStatsForPointer(ptr)
+				if ps.provisionalCount != actualProv {
+					violations = append(violations, WatchdogViolation{
+						Pointer: ptr,
+						Backlog: ps.backlog(),
+						Parked:  ps.parked,
+						Reason:  "provisionalCount mismatch with active provisional leases",
+					})
+				}
+			}
 			backlog := ps.backlog()
 			if backlog <= 0 {
 				continue
@@ -137,6 +163,10 @@ func (t *Table) RepairWatchdog(nowMS int64) []WatchdogViolation {
 				// Sequential pointers validly suppress readiness while 1 item is in-progress.
 				continue
 			}
+			if t.scopeCtrl.IsPointerPaused(ptr) {
+				// Paused scopes validly suppress readiness until unpaused.
+				continue
+			}
 			if !ps.isReady {
 				violations = append(violations, WatchdogViolation{
 					Pointer: ptr,
@@ -147,21 +177,23 @@ func (t *Table) RepairWatchdog(nowMS int64) []WatchdogViolation {
 				})
 				ps.isReady = true
 				ps.lastReadyMinAt = minAt
+				ps.lastReadyAwaiting = ps.provisionalCount > 0
+				ps.lastReadyHoldUntilMS = ps.provisionalHoldUntilMS
 				t.readyPointerCount.Add(1)
 				notifyReady = append(notifyReady, ReadyEvent{
-					Kind:    ReadyEventReady,
-					Pointer: ptr,
-					MinAtMS: minAt,
-					Count:   backlog,
+					Kind:             ReadyEventReady,
+					Pointer:          ptr,
+					MinAtMS:          minAt,
+					Count:            backlog,
+					Priority:         t.scopeCtrl.ResolvePriority(ptr),
+					ProvisionalCount: ps.provisionalCount,
+					AwaitingConfirm:  ps.provisionalCount > 0,
+					HoldUntilMS:      ps.provisionalHoldUntilMS,
 				})
 			}
 		}
 		st.mu.Unlock()
 	}
-	if t.observer != nil {
-		for _, ev := range notifyReady {
-			t.observer.OnPointerReady(ev.Pointer, ev.MinAtMS, ev.Count)
-		}
-	}
+	t.emitEvents(notifyReady)
 	return violations
 }

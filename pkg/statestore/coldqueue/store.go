@@ -124,6 +124,14 @@ func GroupTimestampMS(groupID [16]byte) int64 {
 // BacklogSize a second time.
 type TombstoneCheck func(groupID [16]byte, itemIDHash uint64, enqueueLSN uint64) (canceled bool)
 
+// ItemTombstoneCheck returns true when PopFIFO or AdvanceWheel must skip this
+// physical copy of an item without a LiveItems decrement, because the item is
+// canceled or the copy's LastMutLSN is older than the item's latest mutation.
+// That cancel or mutation decrements the copy's block itself when the caller
+// knows the block location.  A second decrement frees the block while another
+// item in it is unread, and that item is lost.
+type ItemTombstoneCheck func(item *ColdItem) (skip bool)
+
 // PopStats summarizes one PopFIFO refill batch.
 type PopStats struct {
 	ItemsPopped    int
@@ -174,6 +182,24 @@ type RetiredSlotEntry struct {
 	SlotIdx    uint16
 }
 
+// LiveBlockCut records the exact durable boundary of a live data block
+// (0x10/0x11/0x12) at the moment a 0x13 checkpoint cut was persisted:
+//   - BlockTypeFIFOSharedSlab (0x11): ValidLimit is the number of durable slots
+//     (slot indices 0..ValidLimit-1); any slot >= ValidLimit flushed after the
+//     checkpoint is pruned on recovery.
+//   - BlockTypeFIFODedicated (0x10) and BlockTypeWheelBucket (0x12): ValidLimit
+//     is the durable flushed page count (pages 1..ValidLimit); any page >
+//     ValidLimit flushed after the checkpoint is truncated on recovery.
+//
+// Any data block belonging to the vshard whose (BlockID, BlockEpoch) is absent
+// from LiveBlockCuts was allocated after the checkpoint and is retired and
+// recycled when PruneToCheckpoint runs.
+type LiveBlockCut struct {
+	BlockID    uint32
+	BlockEpoch uint64
+	ValidLimit uint16
+}
+
 // CheckpointData is stored durably inside a rotating 0x13 QueueCheckpointMeta
 // block. Payload is opaque caller-owned bytes (e.g. active tombstones,
 // BulkCancelRules, InProg leases, parked buckets).
@@ -183,6 +209,8 @@ type CheckpointData struct {
 	PopOffsets         []PopOffsetEntry
 	WheelFastForwards  []WheelFastForwardEntry
 	RetiredSlots       []RetiredSlotEntry
+	LiveBlockCuts      []LiveBlockCut
+	HasBlockCuts       bool
 	Payload            []byte
 }
 
@@ -225,7 +253,7 @@ type ColdQueueStore interface {
 	// Per-Pointer Cold FIFO
 	AppendFIFO(vshard VShardID, ptr PointerHash, lane LaneID, parked bool, items []ColdItem) ([]ColdLocHint, error)
 	PopFIFO(ctx context.Context, vshard VShardID, ptr PointerHash, lane LaneID,
-		maxItems int, maxBytes int64, isCanceled TombstoneCheck, dst *[]ColdItem) (PopStats, error)
+		maxItems int, maxBytes int64, isCanceled ItemTombstoneCheck, dst *[]ColdItem) (PopStats, error)
 	DropPointerFIFO(vshard VShardID, ptr PointerHash, upToLSN uint64) (blocksFreed int, err error)
 	DropBlocksInGroupTSRange(vshard VShardID, ptr PointerHash, startMS, endMS int64) (blocksFreed int, itemsDropped int64, err error)
 	DecrementBlockLiveItems(blockID uint32, expectedEpoch uint64, count int32) (freed bool)
@@ -235,7 +263,7 @@ type ColdQueueStore interface {
 	// Future Jobs (Disk Timing Wheel: L1 1m, L2 1h, L3 1d + L0 overflow)
 	PutFuture(vshard VShardID, items []ColdItem) ([]ColdLocHint, error)
 	AdvanceWheel(ctx context.Context, vshard VShardID, nowMS int64, budget CascadeBudget,
-		isCanceled TombstoneCheck, onDue func(batch []ColdItem, stormMode bool) error) (promoted, skipped int, err error)
+		isCanceled ItemTombstoneCheck, onDue func(batch []ColdItem, stormMode bool) error) (promoted, skipped int, err error)
 
 	// WAL Checkpointing, Defrag & Recovery
 	MinUnflushedLSN(vshard VShardID) uint64
@@ -271,4 +299,55 @@ type ColdQueueStore interface {
 type InstallPhasedColdStore interface {
 	ReloadSnapshotFiles(ctx context.Context) error
 	CompleteSnapshotInstall() error
+}
+
+// CheckpointCutPruner is an optional extension interface implemented by
+// ODirectFIFOWheelStore that trims any post-checkpoint cold writes (blocks,
+// 0x11 shared slots, and trailing 0x10/0x12 pages flushed after the winning
+// 0x13 checkpoint, or all data blocks for vshard when no checkpoint exists yet)
+// so cold storage matches the exact checkpoint cut restored by the caller.
+type CheckpointCutPruner interface {
+	PruneToCheckpoint(ctx context.Context, vshard VShardID) error
+}
+
+// ColdInspectionStore is an optional extension interface implemented by
+// ODirectFIFOWheelStore for O(1) cold payload lookup and non-destructive peek.
+type ColdInspectionStore interface {
+	// ReadItemAt looks up a specific item (by itemIDHash + enqueueLSN) in cold
+	// storage using its ColdLocHint (and falling back to the pointer's open RAM
+	// staging slab, dedicated RAM buffer, or live segments when hint is unset or
+	// RAM-staged). Returns (item, true, nil) if found, (zero, false, nil) if not
+	// found or retired. Never advances read cursors or mutates block state.
+	// mutLSN is the effective LSN of the current copy and atMS is its due
+	// time.  with mutLSN set, older copies do not match and the search stops at
+	// the first match.  with atMS set, the wheel search reads one bucket per
+	// level.  0 means unknown for both.
+	ReadItemAt(ctx context.Context, vshard VShardID, ptr PointerHash, itemIDHash uint64, enqueueLSN uint64,
+		mutLSN uint64, atMS int64, hint ColdLocHint) (ColdItem, bool, error)
+
+	// PeekFIFO non-destructively reads up to maxItems live (non-canceled) items
+	// for (vshard, ptr, lane) whose AtMS falls within [fromMS, untilMS] (0 means
+	// unbounded on either end) without advancing read cursors or mutating block
+	// state. For LanePriority, returned items are ordered by (AtMS, ItemIDHash).
+	// items that isCanceled rejects do not count toward maxItems.
+	PeekFIFO(ctx context.Context, vshard VShardID, ptr PointerHash, lane LaneID,
+		fromMS, untilMS int64, maxItems int, isCanceled func(item ColdItem) bool) ([]ColdItem, error)
+
+	// EstimatePositionFIFO returns the number of unconsumed, non-canceled items
+	// strictly ahead of (itemIDHash, enqueueLSN) in (vshard, ptr)'s cold FIFO
+	// queues (LanePriority followed by LaneNormal).
+	//
+	// It sums live item counts of preceding segments in O(segments) from RAM
+	// metadata (zero disk I/O for preceding segments) and reads only the target
+	// segment (outside s.mu, holding ReadPins + activeOffLockIO) to determine
+	// the exact offset within that segment.
+	EstimatePositionFIFO(
+		ctx context.Context,
+		vshard VShardID,
+		ptr PointerHash,
+		itemIDHash uint64,
+		enqueueLSN uint64,
+		hint ColdLocHint,
+		isCanceled func(item ColdItem) bool,
+	) (ahead int64, exact bool, found bool, err error)
 }

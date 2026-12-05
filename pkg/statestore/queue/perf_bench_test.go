@@ -490,9 +490,9 @@ func BenchmarkDrainedPointersAndSketchesRetention(b *testing.B) {
 			ptrCount += int64(len(tbl.stripes[i].ptrs))
 			tbl.stripes[i].mu.Unlock()
 		}
-		tbl.sketches.mu.Lock()
-		skCount := int64(len(tbl.sketches.groups))
-		tbl.sketches.mu.Unlock()
+		tbl.telemetry.mu.Lock()
+		skCount := int64(len(tbl.telemetry.groups))
+		tbl.telemetry.mu.Unlock()
 		retainedPtrs = ptrCount
 		retainedSketches = skCount
 		_ = tbl.Close()

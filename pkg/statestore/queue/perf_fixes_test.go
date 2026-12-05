@@ -332,7 +332,7 @@ func TestPerfFix4_InProgMinHeapCorrectnessAndFastPath(t *testing.T) {
 	}
 
 	// Extend earliest lease (id=1, 5000 -> 6000); new min must immediately be 5001!
-	if found, matched := ip.Extend(1, 1, 6000, true, 10); !found || !matched {
+	if found, matched, _, _, _ := ip.Extend(1, 1, 6000, true, 10); !found || !matched {
 		t.Fatalf("Extend(1) failed: found=%v matched=%v", found, matched)
 	}
 	if got := ip.DetectExpiredLeases(5000, 10); len(got) != 0 {
@@ -702,17 +702,14 @@ func TestPerfFix6C_BoundedDrainedPointersTrackerSketchesTelemetry(t *testing.T) 
 		t.Fatalf("expected 0 retained pointers in tracker, got ptrByHash=%d ptrRefCount=%d", ptrByHashLen, ptrRefLen)
 	}
 
-	tbl.sketches.mu.Lock()
-	skLen := len(tbl.sketches.groups)
-	tbl.sketches.mu.Unlock()
-	if skLen > maxSketchGroups {
-		t.Fatalf("expected sketch groups <= %d, got %d", maxSketchGroups, skLen)
-	}
-
 	tbl.telemetry.mu.Lock()
+	skLen := len(tbl.telemetry.groups)
 	envLen := len(tbl.telemetry.cur.envLL)
 	fnLen := len(tbl.telemetry.cur.funcLL)
 	tbl.telemetry.mu.Unlock()
+	if skLen > maxSketchGroups {
+		t.Fatalf("expected sketch groups <= %d, got %d", maxSketchGroups, skLen)
+	}
 	if envLen > maxTelemetryScopes || fnLen > maxTelemetryScopes {
 		t.Fatalf("expected telemetry scopes <= %d, got env=%d func=%d", maxTelemetryScopes, envLen, fnLen)
 	}
@@ -2182,12 +2179,12 @@ func TestP1_ShardFlushAndCheckpointClampsToDurableAndCommittedBound(t *testing.T
 func TestP2_SketchRegistryNewGroupInitAndTrackerPtrByHashNoLeak(t *testing.T) {
 	// 1. Verify P2 #9: UpdateBucketDepth on a brand-new groupSketch initializes
 	//    backlog=newDepth and hist.UpdateDepth(0, newDepth) instead of drifting.
-	reg := newSketchRegistry()
+	reg := newTelemetryTracker()
 	var scope [16]byte
 	scope[0] = 0xAA
 
 	reg.UpdateBucketDepth(scope, 5, 6)
-	snap, ok := reg.Snapshot(scope)
+	snap, ok := reg.GroupSketches(scope)
 	if !ok {
 		t.Fatal("expected sketch snapshot for scope")
 	}
@@ -2196,7 +2193,7 @@ func TestP2_SketchRegistryNewGroupInitAndTrackerPtrByHashNoLeak(t *testing.T) {
 	}
 	reg.Clear()
 	reg.UpdateBucketDepth(scope, 5, 4)
-	snap2, ok := reg.Snapshot(scope)
+	snap2, ok := reg.GroupSketches(scope)
 	if !ok {
 		t.Fatal("expected sketch snapshot after Clear")
 	}

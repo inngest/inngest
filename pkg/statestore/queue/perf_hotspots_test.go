@@ -1,0 +1,874 @@
+package queue
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+)
+
+// TestProvisionalBatchConfirm_O1NoFullInProgScan verifies that confirming a
+// 128-item provisional batch while 5,000 unrelated in-progress leases exist on
+// the shard completes in O(1) per confirm without scanning inProg, and clears
+// provisionalCount and provisionalHoldUntilMS to 0 when the last item confirms.
+func TestProvisionalBatchConfirm_O1NoFullInProgScan(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	const numNoise = 5_000
+	noisePtr := makePtr(1, 1, 100)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+	for i := 0; i < numNoise; i++ {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: noisePtr,
+			ItemID:  []byte(fmt.Sprintf("noise-%05d", i)),
+			GroupID: gid,
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			t.Fatalf("Enqueue noise %d: %v", i, err)
+		}
+	}
+	// Claim all 5,000 noise items in batches of 256 so inProg has 5,000 entries.
+	noiseClaimed := 0
+	for noiseClaimed < numNoise {
+		cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    noisePtr,
+			MaxItems:   256,
+			LeaseTTLMS: 60_000,
+			ClientID:   "noise-worker",
+		})
+		if err != nil {
+			t.Fatalf("ClaimBatch noise: %v", err)
+		}
+		if len(cl.Items) == 0 {
+			break
+		}
+		noiseClaimed += len(cl.Items)
+	}
+	if noiseClaimed != numNoise {
+		t.Fatalf("noiseClaimed = %d, want %d", noiseClaimed, numNoise)
+	}
+
+	// Enqueue & provisionally claim 128 items on target pointer.
+	const batchN = 128
+	targetPtr := makePtr(2, 2, 200)
+	for i := 0; i < batchN; i++ {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: targetPtr,
+			ItemID:  []byte(fmt.Sprintf("prov-batch-%03d", i)),
+			GroupID: gid,
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			t.Fatalf("Enqueue prov %d: %v", i, err)
+		}
+	}
+	provCl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+		Pointer:     targetPtr,
+		MaxItems:    batchN,
+		LeaseTTLMS:  5_000,
+		Provisional: true,
+		ClientID:    "prov-worker",
+	})
+	if err != nil || len(provCl.Items) != batchN {
+		t.Fatalf("ClaimBatch provisional: err=%v len=%d want %d", err, len(provCl.Items), batchN)
+	}
+
+	// Confirm all 128 items and measure elapsed time (must be O(1) per confirm).
+	start := time.Now()
+	for i, it := range provCl.Items {
+		if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{
+			ItemIDHash: it.ItemIDHash,
+			LeaseToken: it.LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "prov-worker",
+		}); err != nil {
+			t.Fatalf("ConfirmLease %d: %v", i, err)
+		}
+	}
+	elapsed := time.Since(start)
+	// Even under -race -tags lockrank, 128 O(1) confirms take only a few ms
+	// (vs hundreds of ms / seconds with 127 x 5,000 full-shard inProg scans).
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("128 provisional confirms with 5k inProg took %v (expected O(1) << 250ms)", elapsed)
+	}
+
+	st := tbl.stripeOf(targetPtr)
+	st.mu.Lock()
+	ps := st.ptrs[targetPtr]
+	if ps == nil {
+		st.mu.Unlock()
+		t.Fatal("target pointerState unexpectedly nil")
+	}
+	provCnt := ps.provisionalCount
+	holdUntil := ps.provisionalHoldUntilMS
+	st.mu.Unlock()
+	if provCnt != 0 || holdUntil != 0 {
+		t.Fatalf("after confirming all 128 provisional items: provisionalCount=%d holdUntil=%d, want 0, 0", provCnt, holdUntil)
+	}
+}
+
+func BenchmarkProvisionalBatchConfirmWith5kInProg(b *testing.B) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk})
+	if err != nil {
+		b.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	const numNoise = 5_000
+	noisePtr := makePtr(1, 1, 100)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+	for i := 0; i < numNoise; i++ {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: noisePtr,
+			ItemID:  []byte(fmt.Sprintf("bnoise-%05d", i)),
+			GroupID: gid,
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			b.Fatalf("Enqueue noise: %v", err)
+		}
+	}
+	for claimed := 0; claimed < numNoise; {
+		cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    noisePtr,
+			MaxItems:   256,
+			LeaseTTLMS: 600_000,
+			ClientID:   "noise-w",
+		})
+		if err != nil || len(cl.Items) == 0 {
+			b.Fatalf("ClaimBatch noise: err=%v len=%d", err, len(cl.Items))
+		}
+		claimed += len(cl.Items)
+	}
+
+	const batchN = 128
+	targetPtr := makePtr(2, 2, 200)
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		b.StopTimer()
+		for i := 0; i < batchN; i++ {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: targetPtr,
+				ItemID:  []byte(fmt.Sprintf("bprov-%d-%03d", iter, i)),
+				GroupID: gid,
+				AtMS:    clk.NowMS(),
+			}); err != nil {
+				b.Fatalf("Enqueue: %v", err)
+			}
+		}
+		cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:     targetPtr,
+			MaxItems:    batchN,
+			LeaseTTLMS:  5_000,
+			Provisional: true,
+			ClientID:    "prov-w",
+		})
+		if err != nil || len(cl.Items) != batchN {
+			b.Fatalf("ClaimBatch: err=%v len=%d", err, len(cl.Items))
+		}
+		b.StartTimer()
+		for _, it := range cl.Items {
+			if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+				LeaseTTLMS: 30_000,
+				ClientID:   "prov-w",
+			}); err != nil {
+				b.Fatalf("ConfirmLease: %v", err)
+			}
+		}
+		b.StopTimer()
+		for _, it := range cl.Items {
+			_ = tbl.AckLease(ctx, AckLeaseReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+				ClientID:   "prov-w",
+			})
+		}
+		b.StartTimer()
+	}
+}
+
+// TestHeadWindow_LazyByIDAndPooledNodes exercises the inline small-leaf path
+// (<= hwInlineByIDMax items with nil byID), promotion to map at 9+ items,
+// B-tree split/merge across 200 items, and verifies pooled 1-item insert+pop
+// performs 0 heap allocations.
+func TestHeadWindow_LazyByIDAndPooledNodes(t *testing.T) {
+	hw := newHeadWindow()
+
+	// 1. Up to hwInlineByIDMax items stay map-free.
+	for i := 1; i <= hwInlineByIDMax; i++ {
+		e := hotEntry{AtMS: int64(1000 + i*10), ItemIDHash: uint64(i)}
+		if !hw.Insert(e) {
+			t.Fatalf("Insert %d failed", i)
+		}
+		if hw.Insert(e) {
+			t.Fatalf("duplicate Insert %d succeeded", i)
+		}
+		if hw.byID != nil {
+			t.Fatalf("expected nil byID at count=%d", hw.Len())
+		}
+		if !hw.HasID(uint64(i)) {
+			t.Fatalf("HasID(%d) = false", i)
+		}
+		got, ok := hw.GetByID(uint64(i))
+		if !ok || got.AtMS != e.AtMS {
+			t.Fatalf("GetByID(%d) = (%+v, %v)", i, got, ok)
+		}
+	}
+	// Delete middle entry while inline.
+	if del, ok := hw.DeleteByID(4); !ok || del.ItemIDHash != 4 {
+		t.Fatalf("DeleteByID(4) = (%+v, %v)", del, ok)
+	}
+	if hw.HasID(4) || hw.Len() != hwInlineByIDMax-1 {
+		t.Fatalf("after inline delete: HasID(4)=%v len=%d", hw.HasID(4), hw.Len())
+	}
+
+	// 2. Grow past hwInlineByIDMax and past hwMaxItems (triggering map promotion + B-tree splits).
+	for i := 100; i < 300; i++ {
+		if !hw.Insert(hotEntry{AtMS: int64(500 + (i%37)*10), ItemIDHash: uint64(i)}) {
+			t.Fatalf("Insert %d failed", i)
+		}
+	}
+	if hw.byID == nil {
+		t.Fatal("expected byID to be allocated above hwInlineByIDMax")
+	}
+	// Drain all via PopMin in strictly ascending (AtMS, ItemIDHash) order.
+	var prev hotEntry
+	hasPrev := false
+	for hw.Len() > 0 {
+		cur, ok := hw.PopMin()
+		if !ok {
+			t.Fatal("PopMin returned false with Len > 0")
+		}
+		if hasPrev && !hotEntryLess(prev, cur) {
+			t.Fatalf("order violation: prev=%+v cur=%+v", prev, cur)
+		}
+		prev = cur
+		hasPrev = true
+	}
+	if hw.root != nil {
+		t.Fatal("expected nil root after draining headWindow")
+	}
+
+	// 3. Verify 0 allocations per 1-item insert+pop cycle once hwNodePool is warmed.
+	hw2 := newHeadWindow()
+	e := hotEntry{AtMS: 42, ItemIDHash: 99}
+	hw2.Insert(e)
+	hw2.PopMin()
+	allocs := testing.AllocsPerRun(200, func() {
+		hw2.Insert(e)
+		hw2.PopMin()
+	})
+	if allocs != 0 {
+		t.Fatalf("1-item headWindow Insert+PopMin allocs = %.1f, want 0", allocs)
+	}
+}
+
+func makeHotspotScopeID(i int) [16]byte {
+	var s [16]byte
+	binary.LittleEndian.PutUint64(s[:8], uint64(i+1))
+	binary.LittleEndian.PutUint64(s[8:], 0xABCD)
+	return s
+}
+
+// TestTelemetry_O1IdleGroupEviction_1500ActiveGroups verifies that once
+// maxSketchGroups (1,024) groups are all active (backlog > 0), extra groups
+// fail fast in O(1) without walking a 1,024-node list, and once a group drains
+// to backlog == 0 it immediately becomes the O(1) eviction victim and is reused
+// in-place with zero allocations.
+func TestTelemetry_O1IdleGroupEviction_1500ActiveGroups(t *testing.T) {
+	tt := newTelemetryTracker()
+	nowMS := int64(1_700_000_000_000)
+
+	// Populate 1,024 active groups (backlog = 1).
+	for i := 0; i < maxSketchGroups; i++ {
+		sc := makeHotspotScopeID(i)
+		tt.UpdateBucketDepth(sc, 0, 1)
+	}
+	if len(tt.groups) != maxSketchGroups {
+		t.Fatalf("groups len = %d, want %d", len(tt.groups), maxSketchGroups)
+	}
+	if tt.idleGroupTail != nil || tt.idleGroupHead != nil {
+		t.Fatal("expected empty idle group list when all 1,024 groups have backlog > 0")
+	}
+
+	// Touch 476 additional groups (total 1,500 functions): must stay O(1) and bounded.
+	start := time.Now()
+	for i := maxSketchGroups; i < 1500; i++ {
+		sc := makeHotspotScopeID(i)
+		ptr := PointerKey{Scope: ScopePath{L1: makeHotspotScopeID(1), L2: makeHotspotScopeID(2), L3: makeHotspotScopeID(3), L4: sc}, KeyHash: uint64(i)}
+		tt.UpdateBucketDepth(sc, 0, 1)
+		tt.RecordEnqueue(nowMS, ptr, uint64(i), nil)
+	}
+	elapsed := time.Since(start)
+	if len(tt.groups) != maxSketchGroups {
+		t.Fatalf("groups len grew to %d, want %d", len(tt.groups), maxSketchGroups)
+	}
+	// 476 iterations of UpdateBucketDepth + RecordEnqueue must take << 20ms even under -race.
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("476 active-overflow group updates took %v (expected O(1) fast fail)", elapsed)
+	}
+
+	// Drain group 0 to backlog == 0 -> immediately becomes idleGroupTail and is reused in-place.
+	sc0 := makeHotspotScopeID(0)
+	tt.UpdateBucketDepth(sc0, 1, 0)
+	if tt.idleGroupTail == nil || tt.idleGroupTail.scope != sc0 {
+		t.Fatalf("expected group 0 at idleGroupTail after draining to backlog 0")
+	}
+	victimPtr := tt.idleGroupTail
+
+	scNew := makeHotspotScopeID(9999)
+	tt.UpdateBucketDepth(scNew, 0, 1)
+	if _, stillZero := tt.groups[sc0]; stillZero {
+		t.Fatal("expected idle group 0 to be evicted")
+	}
+	if got := tt.groups[scNew]; got != victimPtr {
+		t.Fatalf("expected evicted groupSketch to be reused in-place (%p != %p)", got, victimPtr)
+	}
+	if tt.idleGroupTail != nil {
+		t.Fatal("expected idleGroupTail == nil after reused group became active")
+	}
+}
+
+func BenchmarkEnqueue_1500ActiveGroups(b *testing.B) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk})
+	if err != nil {
+		b.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	ptrs := make([]PointerKey, 1500)
+	for i := 0; i < 1500; i++ {
+		ptrs[i] = PointerKey{
+			Scope: ScopePath{
+				L1: makeHotspotScopeID(1),
+				L2: makeHotspotScopeID(2),
+				L3: makeHotspotScopeID(3),
+				L4: makeHotspotScopeID(i),
+			},
+			KeyHash: uint64(i + 1),
+		}
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptrs[i],
+			ItemID:  []byte(fmt.Sprintf("seed-%d", i)),
+			GroupID: makeGroupIDWithTS(clk.NowMS(), uint64(i+1)),
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			b.Fatalf("seed Enqueue %d: %v", i, err)
+		}
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ptr := ptrs[1024+(i%476)]
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("bench-%d", i)),
+			GroupID: makeGroupIDWithTS(clk.NowMS(), uint64(10_000+i)),
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			b.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+}
+
+// TestTelemetrySnapshot_1024GroupsOffLockFast verifies that TelemetrySnapshot
+// with 1,024 populated dirty groups computes HLL estimates strictly outside
+// telemetryTracker.mu (blocking concurrent writers for < 1ms instead of ~24ms)
+// and caches clean estimates for subsequent snapshots.
+func TestTelemetrySnapshot_1024GroupsOffLockFast(t *testing.T) {
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	nowMS := clk.NowMS()
+	for i := 0; i < maxSketchGroups; i++ {
+		sc := makeHotspotScopeID(i)
+		ptr := PointerKey{
+			Scope:   ScopePath{L1: makeHotspotScopeID(1), L2: makeHotspotScopeID(2), L3: makeHotspotScopeID(3), L4: sc},
+			KeyHash: uint64(i + 1),
+		}
+		tbl.telemetry.UpdateBucketDepth(sc, 0, 1)
+		for k := 0; k < 4; k++ {
+			tbl.telemetry.RecordEnqueue(nowMS, ptr, HashItemID([]byte(fmt.Sprintf("g%d-k%d", i, k))), nil)
+		}
+	}
+
+	// Measure max lock stall experienced by a concurrent foreground writer
+	// calling UpdateBucketDepth while TelemetrySnapshot runs on 1,024 dirty groups.
+	var maxWaitNS atomic.Int64
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sc := makeHotspotScopeID(0)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			t0 := time.Now()
+			tbl.telemetry.mu.Lock()
+			tbl.telemetry.mu.Unlock()
+			w := time.Since(t0).Nanoseconds()
+			for {
+				cur := maxWaitNS.Load()
+				if w <= cur || maxWaitNS.CompareAndSwap(cur, w) {
+					break
+				}
+			}
+			_ = sc
+		}
+	}()
+
+	snap1 := tbl.TelemetrySnapshot(nowMS, TopKOptions{TopN: 10})
+	snap2 := tbl.TelemetrySnapshot(nowMS, TopKOptions{TopN: 10})
+	close(stop)
+	wg.Wait()
+
+	if snap1.MaxFunctionKeys <= 0 || snap2.MaxFunctionKeys != snap1.MaxFunctionKeys {
+		t.Fatalf("unexpected cached HLL snapshot mismatch: snap1=%d snap2=%d", snap1.MaxFunctionKeys, snap2.MaxFunctionKeys)
+	}
+	// Under -race on shared CI, allow 15ms; without -race it's < 0.5ms (vs 24ms previously).
+	maxWait := time.Duration(maxWaitNS.Load())
+	if maxWait > 15*time.Millisecond {
+		t.Fatalf("TelemetrySnapshot held telemetry.mu for %v (expected off-lock HLL estimation)", maxWait)
+	}
+}
+
+func BenchmarkTelemetrySnapshot_1024Groups(b *testing.B) {
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk})
+	if err != nil {
+		b.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	nowMS := clk.NowMS()
+	for i := 0; i < maxSketchGroups; i++ {
+		sc := makeHotspotScopeID(i)
+		ptr := PointerKey{
+			Scope:   ScopePath{L1: makeHotspotScopeID(1), L2: makeHotspotScopeID(2), L3: makeHotspotScopeID(3), L4: sc},
+			KeyHash: uint64(i + 1),
+		}
+		tbl.telemetry.UpdateBucketDepth(sc, 0, 1)
+		tbl.telemetry.RecordEnqueue(nowMS, ptr, HashItemID([]byte(fmt.Sprintf("bg-%d", i))), nil)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Mark all 1,024 groups dirty every iteration to benchmark worst-case dirty snapshot.
+		tbl.telemetry.mu.Lock()
+		for _, gs := range tbl.telemetry.groups {
+			gs.estDirty = true
+			gs.hllGen++
+		}
+		tbl.telemetry.mu.Unlock()
+		_ = tbl.TelemetrySnapshot(nowMS, TopKOptions{TopN: 10})
+	}
+}
+
+// TestTelemetry_ClientKeyZeroAllocAndO1IdleEviction_4096Clients verifies that
+// once 4,096 clients are tracked, AdjustClientActiveKey runs in O(1) with
+// 0 allocations/op for both eviction of idle clients and fast-fail when all
+// 4,096 clients are active.
+func TestTelemetry_ClientKeyZeroAllocAndO1IdleEviction_4096Clients(t *testing.T) {
+	tt := newTelemetryTracker()
+
+	keys := make([]clientKey, maxTrackedClients+64)
+	for i := range keys {
+		keys[i] = clientKeyFromString(fmt.Sprintf("worker-client-%05d", i))
+	}
+
+	// Fill all 4,096 slots as idle (active 1 -> 0).
+	for i := 0; i < maxTrackedClients; i++ {
+		tt.AdjustClientActiveKey(keys[i], 1)
+		tt.AdjustClientActiveKey(keys[i], -1)
+	}
+	if len(tt.clients) != maxTrackedClients {
+		t.Fatalf("clients len = %d, want %d", len(tt.clients), maxTrackedClients)
+	}
+
+	// Evicting idle clients and reusing their struct in-place must allocate 0 bytes.
+	idx := 0
+	allocsIdleEvict := testing.AllocsPerRun(500, func() {
+		k := keys[maxTrackedClients+(idx%64)]
+		idx++
+		tt.AdjustClientActiveKey(k, 1)
+		tt.AdjustClientActiveKey(k, -1)
+	})
+	if allocsIdleEvict != 0 {
+		t.Fatalf("AdjustClientActiveKey idle-eviction allocs = %.1f, want 0", allocsIdleEvict)
+	}
+
+	// Now make all 4,096 tracked clients active (ActiveLeases = 1).
+	tt.Clear()
+	for i := 0; i < maxTrackedClients; i++ {
+		tt.AdjustClientActiveKey(keys[i], 1)
+	}
+	if tt.idleClientTail != nil {
+		t.Fatal("expected idleClientTail == nil when all 4,096 clients are active")
+	}
+
+	// Overflow clients must fail fast in O(1) with 0 allocs.
+	overflowKey := keys[maxTrackedClients]
+	allocsOverflow := testing.AllocsPerRun(500, func() {
+		tt.AdjustClientActiveKey(overflowKey, 1)
+		tt.AdjustClientActiveKey(overflowKey, -1)
+	})
+	if allocsOverflow != 0 {
+		t.Fatalf("AdjustClientActiveKey overflow allocs = %.1f, want 0", allocsOverflow)
+	}
+
+	// Snapshot must still decode client IDs back to strings accurately.
+	snap := tt.ClientDeathSnapshot()
+	if len(snap.Clients) != maxTrackedClients {
+		t.Fatalf("ClientDeathSnapshot len = %d, want %d", len(snap.Clients), maxTrackedClients)
+	}
+	if snap.Clients[0].ClientID == "" {
+		t.Fatal("ClientDeathSnapshot returned empty ClientID")
+	}
+}
+
+func BenchmarkAdjustClientActive_4096Clients(b *testing.B) {
+	tt := newTelemetryTracker()
+	keys := make([]clientKey, maxTrackedClients+256)
+	for i := range keys {
+		keys[i] = clientKeyFromString(fmt.Sprintf("bench-client-%05d", i))
+	}
+	for i := 0; i < maxTrackedClients; i++ {
+		tt.AdjustClientActiveKey(keys[i], 1)
+		tt.AdjustClientActiveKey(keys[i], -1)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		k := keys[maxTrackedClients+(i%256)]
+		tt.AdjustClientActiveKey(k, 1)
+		tt.AdjustClientActiveKey(k, -1)
+	}
+}
+
+// TestOffCMUColdSpillAndRefill_ConcurrentCancelConservation stress-tests
+// off-cmu spillPointerUpToLocked and refillPointerFromCold concurrently with
+// foreground Enqueue, CancelItem, CancelGroup, MutateItemByID, ClaimBatch, and
+// SpillAndCheckpoint under -race -tags lockrank, asserting 0 leaked cold blocks
+// and exact LiveItems == 0 conservation after draining.
+func TestOffCMUColdSpillAndRefill_ConcurrentCancelConservation(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	fs := sim.NewSimFS(sim.NewRand(4242))
+	fs.SetRequireAlignedIO(coldqueue.PageSize)
+	cold, err := coldqueue.Open(coldqueue.Options{FS: fs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = cold.Close() }()
+
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:  1,
+		Log:     log,
+		Clock:   clk,
+		Cold:    cold,
+		MaxKHot: 16,
+		MinKHot: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	const (
+		numPtrs    = 4
+		itemsPerPt = 160
+	)
+	ptrs := make([]PointerKey, numPtrs)
+	for p := 0; p < numPtrs; p++ {
+		ptrs[p] = makePtr(1, 1, uint64(p+1))
+	}
+
+	// Enqueue items across 4 pointers so each pointer spills heavily to cold.
+	hashesByPtr := make([][]uint64, numPtrs)
+	gidsByPtr := make([][][16]byte, numPtrs)
+	payload := make([]byte, 256)
+	for p := 0; p < numPtrs; p++ {
+		for i := 0; i < itemsPerPt; i++ {
+			gid := makeGroupIDWithTS(clk.NowMS(), uint64(p*1000+i/4+1))
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptrs[p],
+				ItemID:  []byte(fmt.Sprintf("p%d-item-%04d", p, i)),
+				GroupID: gid,
+				AtMS:    clk.NowMS() + int64(i),
+				Payload: payload,
+			})
+			if err != nil {
+				t.Fatalf("Enqueue p=%d i=%d: %v", p, i, err)
+			}
+			hashesByPtr[p] = append(hashesByPtr[p], resp.ItemIDHash)
+			gidsByPtr[p] = append(gidsByPtr[p], gid)
+		}
+		tbl.SetPersistedCommitLSN(tbl.Stats().AppliedLSN)
+		tbl.maybeSpillPointer(ptrs[p])
+	}
+
+	clk.Advance(time.Second)
+
+	// Concurrently cancel some items/groups, claim+ack items (driving off-cmu
+	// refillPointerFromCold), and run SpillAndCheckpoint!
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	// Goroutine 1: cancel every 3rd item across all pointers concurrently with refills.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for p := 0; p < numPtrs; p++ {
+			for i := 0; i < len(hashesByPtr[p]); i += 3 {
+				_ = tbl.CancelItem(ctx, CancelItemReq{
+					Pointer:    ptrs[p],
+					ItemIDHash: hashesByPtr[p][i],
+					GroupID:    gidsByPtr[p][i],
+				})
+				tbl.SetPersistedCommitLSN(tbl.Stats().AppliedLSN)
+			}
+		}
+	}()
+
+	// Goroutine 2: background checkpoints + spills.
+	stopCkpt := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCkpt:
+				return
+			default:
+			}
+			applied := tbl.Stats().AppliedLSN
+			tbl.SetPersistedCommitLSN(applied)
+			if _, _, err := tbl.SpillAndCheckpoint(ctx, applied); err != nil {
+				errCh <- fmt.Errorf("SpillAndCheckpoint: %w", err)
+				return
+			}
+		}
+	}()
+
+	// Goroutines 3..6: claim & ack all remaining items per pointer (concurrent refills).
+	var claimWG sync.WaitGroup
+	for p := 0; p < numPtrs; p++ {
+		claimWG.Add(1)
+		go func(ptr PointerKey) {
+			defer claimWG.Done()
+			for {
+				cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
+					Pointer:  ptr,
+					MaxItems: 16,
+					ClientID: "drain-worker",
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("ClaimBatch: %w", err)
+					return
+				}
+				if len(cl.Items) == 0 {
+					// Check if pointer still has backlog; if so retry briefly while cancels finish.
+					st := tbl.stripeOf(ptr)
+					st.mu.Lock()
+					ps := st.ptrs[ptr]
+					bl := int64(0)
+					if ps != nil {
+						bl = ps.backlog()
+					}
+					st.mu.Unlock()
+					if bl == 0 {
+						return
+					}
+					continue
+				}
+				for _, it := range cl.Items {
+					_ = tbl.AckLease(ctx, AckLeaseReq{
+						ItemIDHash: it.ItemIDHash,
+						LeaseToken: it.LeaseToken,
+						ClientID:   "drain-worker",
+					})
+				}
+				tbl.SetPersistedCommitLSN(tbl.Stats().AppliedLSN)
+			}
+		}(ptrs[p])
+	}
+
+	claimWG.Wait()
+	close(stopCkpt)
+	wg.Wait()
+
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	// Final drain of any remaining items + pending cold ops.
+	for p := 0; p < numPtrs; p++ {
+		for {
+			cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrs[p], MaxItems: 32, ClientID: "final"})
+			if err != nil {
+				t.Fatalf("final ClaimBatch: %v", err)
+			}
+			if len(cl.Items) == 0 {
+				break
+			}
+			for _, it := range cl.Items {
+				_ = tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken, ClientID: "final"})
+			}
+		}
+	}
+	applied := tbl.Stats().AppliedLSN
+	tbl.SetPersistedCommitLSN(applied)
+	if _, _, err := tbl.SpillAndCheckpoint(ctx, applied); err != nil {
+		t.Fatalf("final SpillAndCheckpoint: %v", err)
+	}
+
+	st := tbl.Stats()
+	if st.BacklogSize != 0 || st.ColdItemCount != 0 || st.InProgCount != 0 {
+		t.Fatalf("table not cleanly drained: %+v", st)
+	}
+	// Verify cold store has ZERO live items remaining across all pointers and
+	// that sweeping any tail tombstoned staging-slab items frees all data blocks.
+	tombCheck := tbl.makeWheelCopyCheck()
+	for _, ptr := range ptrs {
+		for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+			var popped []coldqueue.ColdItem
+			_, err := cold.PopFIFO(ctx, 1, ptr.PointerHash(), lane, 256, 4<<20, tombCheck, &popped)
+			if err != nil {
+				t.Fatalf("tail PopFIFO sweep: %v", err)
+			}
+			if len(popped) != 0 {
+				t.Fatalf("unexpected %d live items left in cold for ptr %v lane %d", len(popped), ptr, lane)
+			}
+		}
+	}
+	cs := cold.Stats()
+	dataBlocks := cs.DedicatedBlocks + cs.SharedSlabBlocks + cs.WheelBlocks
+	if cs.LiveItems != 0 || dataBlocks != 0 {
+		t.Fatalf("cold store conservation violation: LiveItems=%d dataBlocks=%d (ded=%d shared=%d wheel=%d)",
+			cs.LiveItems, dataBlocks, cs.DedicatedBlocks, cs.SharedSlabBlocks, cs.WheelBlocks)
+	}
+	tbl.coldGateMu.Lock()
+	dedupLen := len(tbl.poppedByRefillDedup)
+	tbl.coldGateMu.Unlock()
+	if dedupLen != 0 {
+		t.Fatalf("poppedByRefillDedup leaked %d entries after full drain", dedupLen)
+	}
+}
+
+// TestPoppedByRefillDedup_NoDoubleDecrement directly verifies that when an item
+// was already popped by refillPointerFromCold (which decremented LiveItems) and
+// recorded in poppedByRefillDedup, a concurrently queued coldOpDecLive for that
+// exact (itemIDHash, enqueueLSN, mutLSN) is skipped by drainPendingColdOps
+// rather than double-decrementing BlockTable[BlockID].liveItems of a sibling item.
+func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	fs := sim.NewSimFS(sim.NewRand(9001))
+	fs.SetRequireAlignedIO(coldqueue.PageSize)
+	cold, err := coldqueue.Open(coldqueue.Options{FS: fs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = cold.Close() }()
+
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk, Cold: cold})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	// Append 2 items directly into a dedicated cold block (>64 KiB total so AppendFIFO
+	// promotes immediately and returns valid ColdLocHints with LiveItems == 2).
+	ptr := makePtr(9, 9, 9)
+	bigPayload := make([]byte, 40*1024)
+	items := []coldqueue.ColdItem{
+		{ItemIDHash: 101, EnqueueLSN: 1, LastMutLSN: 1, AtMS: clk.NowMS(), ItemID: []byte("i1"), Payload: bigPayload},
+		{ItemIDHash: 102, EnqueueLSN: 2, LastMutLSN: 2, AtMS: clk.NowMS() + 1, ItemID: []byte("i2"), Payload: bigPayload},
+	}
+	hints, err := cold.AppendFIFO(1, ptr.PointerHash(), coldqueue.LaneNormal, false, items)
+	if err != nil || len(hints) != 2 || !hints[0].Valid {
+		t.Fatalf("AppendFIFO: err=%v hints=%+v", err, hints)
+	}
+	if got := cold.Stats().LiveItems; got != 2 {
+		t.Fatalf("initial LiveItems = %d, want 2", got)
+	}
+
+	// Simulate PopFIFO having popped item 101 (LiveItems 2 -> 1) and recording it
+	// in poppedByRefillDedup while a concurrent CancelItem queued coldOpDecLive.
+	var popped []coldqueue.ColdItem
+	_, err = cold.PopFIFO(ctx, 1, ptr.PointerHash(), coldqueue.LaneNormal, 1, 1<<20, nil, &popped)
+	if err != nil || len(popped) != 1 || popped[0].ItemIDHash != 101 {
+		t.Fatalf("PopFIFO: err=%v popped=%+v", err, popped)
+	}
+	if got := cold.Stats().LiveItems; got != 1 {
+		t.Fatalf("LiveItems after PopFIFO(1) = %d, want 1", got)
+	}
+
+	tbl.coldGateMu.Lock()
+	tbl.poppedByRefillDedup = map[poppedDedupKey]int{
+		{itemIDHash: 101, enqueueLSN: 1, mutLSN: 1}: 1,
+	}
+	tbl.cmu.Lock()
+	tbl.enqueuePendingColdOpLocked(pendingColdOp{
+		lsn:        3,
+		kind:       coldOpDecLive,
+		itemIDHash: 101,
+		enqueueLSN: 1,
+		mutLSN:     1,
+		blockID:    hints[0].BlockID,
+		blockEpoch: hints[0].BlockEpoch,
+		count:      1,
+	})
+	tbl.cmu.Unlock()
+	tbl.persistedCommitLSN.Store(3)
+	tbl.drainPendingColdOpsUnderGateLocked()
+	dedupAfter := len(tbl.poppedByRefillDedup)
+	tbl.coldGateMu.Unlock()
+
+	// Sibling item 102's block MUST still have LiveItems == 1 (NOT 0 / prematurely freed!).
+	if got := cold.Stats().LiveItems; got != 1 {
+		t.Fatalf("LiveItems after deduped coldOpDecLive = %d, want 1 (double decrement!)", got)
+	}
+	if dedupAfter != 0 {
+		t.Fatalf("poppedByRefillDedup still has %d entries after drain, want 0", dedupAfter)
+	}
+}

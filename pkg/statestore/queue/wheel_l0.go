@@ -242,6 +242,48 @@ func (w *l0Wheel) Has(itemIDHash uint64) bool {
 	return ok
 }
 
+// Get returns a copy of the L0 entry for itemIDHash if present (including
+// far-future and in-transit entries).
+func (w *l0Wheel) Get(itemIDHash uint64) (l0Entry, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lc, ok := w.index[itemIDHash]
+	if !ok {
+		return l0Entry{}, false
+	}
+	return w.getByLocLocked(itemIDHash, lc)
+}
+
+// PeekForPointer returns a non-destructive snapshot of all L0 entries belonging
+// to ptr whose AtMS lies within [fromMS, untilMS] (0 = unbounded).
+func (w *l0Wheel) PeekForPointer(ptr PointerKey, fromMS, untilMS int64) []l0Entry {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ids := w.byPtr[ptr]
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]l0Entry, 0, len(ids))
+	for id := range ids {
+		lc, ok := w.index[id]
+		if !ok {
+			continue
+		}
+		ent, exists := w.getByLocLocked(id, lc)
+		if !exists {
+			continue
+		}
+		if fromMS != 0 && ent.Entry.AtMS < fromMS {
+			continue
+		}
+		if untilMS != 0 && ent.Entry.AtMS > untilMS {
+			continue
+		}
+		out = append(out, ent)
+	}
+	return out
+}
+
 // Remove deletes itemIDHash from L0 (including in-transit entries) in O(1) if
 // present and returns its entry.
 func (w *l0Wheel) Remove(itemIDHash uint64) (l0Entry, bool) {

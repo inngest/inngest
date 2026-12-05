@@ -757,7 +757,7 @@ func TestQueueStrictNormalColdOrderingAndRetryCounters(t *testing.T) {
 	if _, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10}); err != nil {
 		t.Fatalf("Scavenge prov: %v", err)
 	}
-	// Confirmed claim -> expire -> scavenge => ProvisionalExpiries = 1, Attempt = 1, ScavengeCount = 1.
+	// Confirmed claim -> expire -> scavenge => ProvisionalExpiries = 1, Attempt = 0, ScavengeCount = 1.
 	c2, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 1, Provisional: false, LeaseTTLMS: 500, ClientID: "w1"})
 	if err != nil || len(c2.Items) != 1 {
 		t.Fatalf("Claim conf: %+v err=%v", c2, err)
@@ -795,8 +795,8 @@ func TestQueueStrictNormalColdOrderingAndRetryCounters(t *testing.T) {
 	if found == nil {
 		t.Fatalf("retry-item not recovered from cold")
 	}
-	if found.Attempt != 1 || found.ScavengeCount != 1 || found.ProvisionalExpiries != 1 {
-		t.Fatalf("retry counters lost across cold spill/refill: Attempt=%d Scavenge=%d ProvExp=%d (want 1/1/1)",
+	if found.Attempt != 0 || found.ScavengeCount != 1 || found.ProvisionalExpiries != 1 {
+		t.Fatalf("retry counters lost across cold spill/refill: Attempt=%d Scavenge=%d ProvExp=%d (want 0/1/1)",
 			found.Attempt, found.ScavengeCount, found.ProvisionalExpiries)
 	}
 }

@@ -14,8 +14,13 @@ const (
 	OpCancelItem    Op = 8
 	OpCancelPointer Op = 9
 	OpBulkCancel    Op = 10
-	OpParkBucket    Op = 11
-	OpUnparkBucket  Op = 12
+	OpParkBucket       Op = 11
+	OpUnparkBucket     Op = 12
+	OpSetScopePriority Op = 13
+	OpPauseScope       Op = 14
+	OpUnpauseScope     Op = 15
+	OpMutateItemByID   Op = 16
+	OpRequeueV2        Op = 17
 )
 
 // Mutation is one resolved queue state change written to the WAL by the primary
@@ -51,6 +56,7 @@ type Mutation struct {
 	Confirm        bool
 	HasPointer        bool
 	HasFlags          bool
+	HasAttempt        bool
 	ReplacePayload    bool
 	ProvisionalExpiry       bool
 	ConfirmedScavenge       bool
@@ -62,4 +68,15 @@ type Mutation struct {
 	WakeAtMS                int64
 	StartMS                 int64
 	EndMS                   int64
+	IdempotencyTTLMS        int64
+	ScopeLevel              uint8
+	ScopeID                 [16]byte
+	Priority                uint16
+	PriorityVersion         uint64
+	Explicit                bool
+	MutateDelete            bool
+	MutateHasAtMS           bool
+	MutateResetAttempt      bool
+	MutateHasSnapshot       bool
+	MutateUnleasedOnly      bool
 }

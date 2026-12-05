@@ -3,6 +3,7 @@ package queue
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -28,6 +29,7 @@ type oracleItem struct {
 	Flags            uint16
 	Payload          []byte
 	Attempt          uint32
+	ScavengeCount    uint32
 	InProg           bool
 	LeaseToken       uint64
 	LeaseExpiresAtMS int64
@@ -35,14 +37,14 @@ type oracleItem struct {
 }
 
 type oracleModel struct {
-	items           map[uint64]*oracleItem
-	canceledGroups  map[[16]byte]uint64
-	canceledItems   map[uint64]uint64
-	parked          map[PointerKey]int64
-	sequential      map[PointerKey]bool
-	bulkRules       []BulkCancelRule
-	maxAtMS         int64
-	maxParkTTLMS    int64
+	items          map[uint64]*oracleItem
+	canceledGroups map[[16]byte]uint64
+	canceledItems  map[uint64]uint64
+	parked         map[PointerKey]int64
+	sequential     map[PointerKey]bool
+	bulkRules      []BulkCancelRule
+	maxAtMS        int64
+	maxParkTTLMS   int64
 }
 
 func newOracleModel(maxParkTTLMS int64) *oracleModel {
@@ -118,18 +120,30 @@ func (o *oracleModel) verifyParity(t *testing.T, step int, tbl *Table) {
 	}
 }
 
+var (
+	differentialOracleSeeds = []int64{1, 42, 1337, 2026}
+	differentialOracleSteps = 350
+)
+
 func TestConformanceDifferentialOracleAndQuiescence(t *testing.T) {
-	seeds := []int64{1, 42, 1337, 2026}
+	seeds, steps := oracleBudget(differentialOracleSeeds, differentialOracleSteps)
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			runDifferentialOracleSeed(t, seed, 350)
+			runDifferentialOracleSeed(t, seed, steps)
 		})
 	}
 }
 
-func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
+// runDifferentialOracleSeed returns the count of every op in the committed
+// LocalLog records, which TestOpCoverageGate reads.
+func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(seed))
+	// xrng drives the scope, mutate and lease-variant operations.  it is a
+	// separate stream, so the base workload of each seed does not change.
+	xrng := rand.New(rand.NewSource(seed*7919 + 1))
+	scopes := newScopeControlModel()
+	var prioVersion uint64
 	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	log := NewLocalLog()
 	cold := newFakeColdQueueStore()
@@ -138,16 +152,16 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 	const maxParkTTLMS int64 = 5000
 	newOpts := func(l *LocalLog, c *fakeColdQueueStore) TableOptions {
 		return TableOptions{
-			VShard:          1,
-			Log:             l,
-			Clock:           clk,
-			Cold:            c,
-			Observer:        obs,
-			MaxKHot:         6, // low K_hot so cold spilling/refilling triggers heavily!
-			MinKHot:         2,
-			L0SlotMaxBytes:  1024,
-			MaxParkTTLMS:    maxParkTTLMS,
-			PoisonOnFree:    true,
+			VShard:         1,
+			Log:            l,
+			Clock:          clk,
+			Cold:           c,
+			Observer:       obs,
+			MaxKHot:        6, // low K_hot so cold spilling/refilling triggers heavily!
+			MinKHot:        2,
+			L0SlotMaxBytes: 1024,
+			MaxParkTTLMS:   maxParkTTLMS,
+			PoisonOnFree:   true,
 		}
 	}
 
@@ -205,6 +219,29 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 		return list[rng.Intn(len(list))]
 	}
 
+	pickX := func(leased bool, preferCold bool) *oracleItem {
+		var all, cold []*oracleItem
+		for _, it := range oracle.items {
+			if it.InProg != leased {
+				continue
+			}
+			all = append(all, it)
+			if preferCold {
+				if gi, err := tbl.GetItem(ctx, it.ItemIDHash); err == nil && gi.Location == ItemLocCold {
+					cold = append(cold, it)
+				}
+			}
+		}
+		if len(cold) > 0 {
+			all = cold
+		}
+		if len(all) == 0 {
+			return nil
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash < all[j].ItemIDHash })
+		return all[xrng.Intn(len(all))]
+	}
+
 	var lastCheckpoint coldqueue.CheckpointData
 	hasCheckpoint := false
 
@@ -212,6 +249,82 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 		// Advance virtual clock stochastically.
 		clk.Advance(time.Duration(rng.Intn(1500)) * time.Millisecond)
 		now := clk.NowMS()
+
+		switch x := xrng.Intn(100); {
+		case x < 18: // MutateItemByID, mostly on a cold item, then a spill so the item goes back to cold
+			leased := x >= 15
+			oi := pickX(leased, !leased)
+			if oi == nil {
+				break
+			}
+			wasCold := false
+			if gi, err := tbl.GetItem(ctx, oi.ItemIDHash); err == nil && gi.Location == ItemLocCold {
+				wasCold = true
+			}
+			req := randomMutateReq(xrng, oi.ItemIDHash, func() int64 { return now + int64(xrng.Intn(4000)) - 500 })
+			if !leased {
+				req.UnleasedOnly = true
+			}
+			err := tbl.MutateItemByID(ctx, req)
+			if leased && req.UnleasedOnly {
+				if !errors.Is(err, ErrItemLeased) {
+					t.Fatalf("step %d: UnleasedOnly MutateItemByID on leased %q: got %v, want ErrItemLeased", step, oi.ItemID, err)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: MutateItemByID(%q, %+v): %v", step, oi.ItemID, req, err)
+			}
+			if req.Delete {
+				delete(oracle.items, oi.ItemIDHash)
+				if req.IdempotencyTTLMS > 0 {
+					_, err := tbl.Enqueue(ctx, EnqueueReq{
+						Pointer: oi.Pointer,
+						ItemID:  oi.ItemID,
+						GroupID: oi.GroupID,
+						AtMS:    now,
+						Payload: oi.Payload,
+					})
+					if !errors.Is(err, ErrIdempotentDuplicate) {
+						t.Fatalf("step %d: Enqueue after delete with IdempotencyTTLMS: got %v, want ErrIdempotentDuplicate", step, err)
+					}
+				}
+				break
+			}
+			if req.HasAtMS {
+				oi.AtMS = req.NewAtMS
+				oracle.maxAtMS = max(oracle.maxAtMS, oi.AtMS)
+				if oi.InProg {
+					oi.InProg = false
+					oi.LeaseToken = 0
+					oi.Provisional = false
+				}
+			}
+			if req.ResetAttempt {
+				oi.Attempt = 0
+			}
+			if wasCold && xrng.Intn(2) == 0 {
+				ckpt, ok, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+				if err != nil {
+					t.Fatalf("step %d: SpillAndCheckpoint after mutate: %v", step, err)
+				}
+				if ok {
+					lastCheckpoint = ckpt
+					hasCheckpoint = true
+				}
+			}
+
+		case x < 22: // PauseScope or UnpauseScope
+			scopes.pauseOrUnpause(t, fmt.Sprintf("step %d", step), tbl, ptrs[xrng.Intn(len(ptrs))], xrng.Intn(8))
+
+		case x < 25: // explicit SetScopePriority, or a clear
+			prioVersion++
+			prio := uint16(1 + xrng.Intn(300))
+			if xrng.Intn(5) == 0 {
+				prio = 0
+			}
+			scopes.setRandomPriority(t, fmt.Sprintf("step %d", step), tbl, ptrs[xrng.Intn(len(ptrs))], prio, prioVersion, xrng.Intn(3) == 0)
+		}
 
 		op := rng.Intn(100)
 		switch {
@@ -231,14 +344,18 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 				atMS = now + 70_000 + int64(rng.Intn(30_000)) // far-future
 			}
 			isSeq := seqPtr[ptr]
-			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+			req := EnqueueReq{
 				Pointer:    ptr,
 				ItemID:     id,
 				GroupID:    gid,
 				AtMS:       atMS,
 				Sequential: isSeq,
 				Payload:    payload,
-			})
+			}
+			if xrng.Intn(3) == 0 {
+				req.PriorityHint, req.PriorityVersion = randomPriorityHint(xrng, &prioVersion)
+			}
+			resp, err := tbl.Enqueue(ctx, req)
 			_, grpCanceled := oracle.canceledGroups[gid]
 			if grpCanceled {
 				if err != ErrCanceled {
@@ -248,6 +365,9 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 			if err != nil {
 				t.Fatalf("step %d: Enqueue: %v", step, err)
+			}
+			if req.PriorityHint > 0 {
+				scopes.setPriority(ScopeLevelL4, ptr.Scope.L4, ptr, req.PriorityHint, req.PriorityVersion, false)
 			}
 			if isSeq {
 				oracle.sequential[ptr] = true
@@ -278,6 +398,12 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 			})
 			if err != nil {
 				t.Fatalf("step %d: ClaimBatch: %v", step, err)
+			}
+			if scopes.pointerPaused(ptr) {
+				if len(resp.Items) != 0 {
+					t.Fatalf("step %d: ClaimBatch returned %d items from a paused scope", step, len(resp.Items))
+				}
+				break
 			}
 			if wake, parked := oracle.parked[ptr]; parked {
 				if now < wake {
@@ -318,7 +444,15 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 				break
 			}
 			newTTL := int64(2000 + rng.Intn(5000))
-			if err := tbl.ExtendLease(ctx, ExtendLeaseReq{
+			if oi.Provisional && xrng.Intn(2) == 0 {
+				if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{
+					ItemIDHash: oi.ItemIDHash,
+					LeaseToken: oi.LeaseToken,
+					LeaseTTLMS: newTTL,
+				}); err != nil {
+					t.Fatalf("step %d: ConfirmLease: %v", step, err)
+				}
+			} else if err := tbl.ExtendLease(ctx, ExtendLeaseReq{
 				ItemIDHash:    oi.ItemIDHash,
 				LeaseToken:    oi.LeaseToken,
 				NewLeaseTTLMS: newTTL,
@@ -334,11 +468,27 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 			if oi == nil {
 				break
 			}
-			if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: oi.ItemIDHash, LeaseToken: oi.LeaseToken}); err != nil {
+			var idemTTL int64
+			if xrng.Intn(3) == 0 {
+				idemTTL = 60_000
+			}
+			if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: oi.ItemIDHash, LeaseToken: oi.LeaseToken, IdempotencyTTLMS: idemTTL}); err != nil {
 				t.Fatalf("step %d: AckLease: %v", step, err)
 			}
 			delete(oracle.items, oi.ItemIDHash)
 			delete(oracle.parked, oi.Pointer) // auto-unpark on AckLease
+			if idemTTL > 0 {
+				_, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: oi.Pointer,
+					ItemID:  oi.ItemID,
+					GroupID: oi.GroupID,
+					AtMS:    now,
+					Payload: oi.Payload,
+				})
+				if !errors.Is(err, ErrIdempotentDuplicate) {
+					t.Fatalf("step %d: Enqueue after ack with IdempotencyTTLMS: got %v, want ErrIdempotentDuplicate", step, err)
+				}
+			}
 
 		case op < 72: // CommitLease (atomic ack + enqueue next)
 			oi := pickLeased()
@@ -412,13 +562,18 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 			newAt := now + int64(rng.Intn(4000))
 			newPl := []byte(fmt.Sprintf("requeued-%d", step))
-			if err := tbl.Requeue(ctx, RequeueReq{
+			req := RequeueReq{
 				ItemIDHash:     oi.ItemIDHash,
 				LeaseToken:     oi.LeaseToken,
 				NewAtMS:        newAt,
 				Payload:        newPl,
 				ReplacePayload: true,
-			}); err != nil {
+			}
+			if xrng.Intn(3) == 0 {
+				a := uint32(xrng.Intn(5))
+				req.Attempt = &a
+			}
+			if err := tbl.Requeue(ctx, req); err != nil {
 				t.Fatalf("step %d: Requeue: %v", step, err)
 			}
 			oi.InProg = false
@@ -426,6 +581,9 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 			oi.AtMS = newAt
 			oi.Payload = newPl
 			oi.Attempt++
+			if req.Attempt != nil {
+				oi.Attempt = *req.Attempt
+			}
 			if newAt > oracle.maxAtMS {
 				oracle.maxAtMS = newAt
 			}
@@ -444,7 +602,12 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 						it.AtMS = now
 					}
 					if !it.Provisional {
-						it.Attempt++
+						var dropped bool
+						it.Attempt, it.ScavengeCount, dropped = scavengeConfirmed(it.Attempt, it.ScavengeCount)
+						if dropped {
+							delete(oracle.items, it.ItemIDHash)
+							continue
+						}
 					}
 					it.Provisional = false
 					expectedRequeued++
@@ -572,6 +735,8 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 
 		// Verify strict oracle parity after every single step.
 		oracle.verifyParity(t, step, tbl)
+		scopes.verify(t, fmt.Sprintf("step %d", step), tbl, ptrs)
+		requireColdCopies(t, ctx, tbl, step)
 	}
 
 	// ========================================================================
@@ -586,6 +751,9 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 	}
 	now := clk.NowMS()
 
+	// a paused scope keeps its items out of ClaimBatch, so the drain below
+	// would leave them behind.
+	scopes.unpauseAll(t, "quiescence", tbl)
 	if _, err := tbl.PromoteDue(ctx, now); err != nil {
 		t.Fatalf("quiescence PromoteDue: %v", err)
 	}
@@ -599,6 +767,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 	if viols := tbl.VerifyWatchdogInvariants(now); len(viols) != 0 {
 		t.Fatalf("quiescence watchdog violations before drain: %+v", viols)
 	}
+	requireColdCopiesAt(t, ctx, tbl, "quiescence pre-drain")
 
 	// Drain every pointer until empty.
 	for _, ptr := range ptrs {
@@ -617,6 +786,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 		}
 	}
+	requireColdCopiesAt(t, ctx, tbl, "quiescence post-drain")
 
 	st := tbl.Stats()
 	if st.BacklogSize != 0 || st.InProgCount != 0 || st.ReadyPointerCount != 0 ||
@@ -630,6 +800,11 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) {
 	if viols := tbl.VerifyWatchdogInvariants(clk.NowMS()); len(viols) != 0 {
 		t.Fatalf("quiescence watchdog violations after drain: %+v", viols)
 	}
+	ops := &opCounts{}
+	for _, r := range log.RecordsAfter(0) {
+		ops.addPayload(r.Payload)
+	}
+	return ops
 }
 
 // ============================================================================
@@ -687,6 +862,7 @@ type realColdLedger struct {
 	lastLeaseToken uint64
 	maxAtMS        int64
 	maxParkTTLMS   int64
+	scopes         *scopeControlModel
 }
 
 func newRealColdLedger(maxParkTTLMS int64) *realColdLedger {
@@ -696,6 +872,7 @@ func newRealColdLedger(maxParkTTLMS int64) *realColdLedger {
 		parked:         make(map[PointerKey]int64),
 		sequential:     make(map[PointerKey]bool),
 		maxParkTTLMS:   maxParkTTLMS,
+		scopes:         newScopeControlModel(),
 	}
 }
 
@@ -820,6 +997,13 @@ func (l *realColdLedger) verifyAndApplyClaimBatch(
 		wmNorm := cold.ColdWatermarkMS(17, ph, coldqueue.LaneNormal)
 		return fmt.Sprintf("diag[target=%x tracked=%v flags=0x%x refAt=%d inL0=%v inProg=%v hw=%v coldCnt=%d coldFloor=%d coldTailMax=%d wmPrio=%d wmNorm=%d]",
 			targetHash, tracked, ref.StateFlags, ref.AtMS, inL0, inProg, hwItems, coldCnt, coldFloor, coldTailMax, wmPrio, wmNorm)
+	}
+
+	if l.scopes.pointerPaused(ptr) {
+		if len(resp.Items) != 0 {
+			t.Fatalf("%s: ClaimBatch returned %d items from a paused scope", label, len(resp.Items))
+		}
+		return 0
 	}
 
 	if wake, parked := l.parked[ptr]; parked {
@@ -1032,22 +1216,37 @@ func (e *realColdOracleEnv) crashAndReopen(ctx context.Context) {
 	e.sh = sh
 }
 
+var (
+	realColdOracleSeeds = []int64{1, 42, 1337, 2026, 9001}
+	realColdOracleSteps = 320
+)
+
 func TestConformanceRealColdOracleExactOrderAndCounters(t *testing.T) {
-	seeds := []int64{1, 42, 1337, 2026, 9001}
+	seeds, steps := oracleBudget(realColdOracleSeeds, realColdOracleSteps)
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			runRealColdOracleSeed(t, seed, 320)
+			runRealColdOracleSeed(t, seed, steps)
 		})
 	}
 }
 
-func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
+// runRealColdOracleSeed returns the count of every op in the queue records of
+// the real WAL, which TestOpCoverageGate reads.
+func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(seed))
+	enableOraclePlacementBuggify(t, seed)
+	// xrng drives the scope, mutate and lease-variant operations.  it is a
+	// separate stream, so the base workload of each seed does not change.
+	xrng := rand.New(rand.NewSource(seed*7919 + 1))
 	const maxParkTTLMS int64 = 4000
 
 	env := openRealColdOracleEnv(t, seed, maxParkTTLMS)
 	ledger := newRealColdLedger(maxParkTTLMS)
+	scopes := ledger.scopes
+	var prioVersion uint64
+	ops := &opCounts{}
+	var tail walOpTail
 
 	// 4 pointers across 2 groups: pointers 0 & 2 are sequential FIFO;
 	// pointers 1 & 3 are parallel FIFO. Small pointer count + MaxKHot=2 ensures
@@ -1110,6 +1309,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 		totalCheckpoints    int
 		totalDefrags        int
 		totalCrashes        int
+		totalMutates        int
 		sawColdSpill        bool
 		sawPriorityLane     bool
 		sawNormalLane       bool
@@ -1146,6 +1346,65 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			t.Fatalf("step %d: PromoteDue: %v", step, err)
 		}
 
+		switch x := xrng.Intn(100); {
+		case x < 14: // MutateItemByID, mostly on a cold item
+			leased := x >= 11
+			it := pickLedgerX(xrng, tbl, ledger, leased, !leased)
+			if it == nil {
+				break
+			}
+			req := randomMutateReq(xrng, it.ItemIDHash, func() int64 {
+				switch xrng.Intn(4) {
+				case 0:
+					return now - int64(1+xrng.Intn(600))
+				case 1:
+					return now + int64(xrng.Intn(2500))
+				case 2:
+					return now + 7_000 + int64(xrng.Intn(8_000))
+				default:
+					return now + 65_000 + int64(xrng.Intn(20_000))
+				}
+			})
+			if !leased {
+				req.UnleasedOnly = true
+			}
+			err := tbl.MutateItemByID(ctx, req)
+			if leased && req.UnleasedOnly {
+				if !errors.Is(err, ErrItemLeased) {
+					t.Fatalf("step %d: UnleasedOnly MutateItemByID on leased %q: got %v, want ErrItemLeased", step, it.ItemID, err)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: MutateItemByID(%q, %+v): %v", step, it.ItemID, req, err)
+			}
+			totalMutates++
+			ledger.applyMutate(it, req)
+			if req.Delete && req.IdempotencyTTLMS > 0 {
+				_, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: it.Pointer,
+					ItemID:  it.ItemID,
+					GroupID: it.GroupID,
+					AtMS:    now,
+					Payload: it.Payload,
+				})
+				if !errors.Is(err, ErrIdempotentDuplicate) {
+					t.Fatalf("step %d: Enqueue after delete with IdempotencyTTLMS: got %v, want ErrIdempotentDuplicate", step, err)
+				}
+			}
+
+		case x < 18: // PauseScope or UnpauseScope
+			scopes.pauseOrUnpause(t, fmt.Sprintf("step %d", step), tbl, ptrs[xrng.Intn(len(ptrs))], xrng.Intn(8))
+
+		case x < 21: // explicit SetScopePriority, or a clear
+			prioVersion++
+			prio := uint16(1 + xrng.Intn(300))
+			if xrng.Intn(5) == 0 {
+				prio = 0
+			}
+			scopes.setRandomPriority(t, fmt.Sprintf("step %d", step), tbl, ptrs[xrng.Intn(len(ptrs))], prio, prioVersion, xrng.Intn(3) == 0)
+		}
+
 		op := rng.Intn(100)
 		switch {
 		case op < 30: // Enqueue with out-of-order AtMS deadlines (backdated, immediate, L0, far-future Tier-2)
@@ -1166,14 +1425,18 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 				atMS = now + 65_000 + int64(rng.Intn(20_000))
 			}
 			isSeq := seqPtr[ptr]
-			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+			req := EnqueueReq{
 				Pointer:    ptr,
 				ItemID:     id,
 				GroupID:    gid,
 				AtMS:       atMS,
 				Sequential: isSeq,
 				Payload:    payload,
-			})
+			}
+			if xrng.Intn(3) == 0 {
+				req.PriorityHint, req.PriorityVersion = randomPriorityHint(xrng, &prioVersion)
+			}
+			resp, err := tbl.Enqueue(ctx, req)
 			if ledger.canceledGroups[gid] {
 				if err != ErrCanceled {
 					t.Fatalf("step %d: expected ErrCanceled for canceled group, got %v", step, err)
@@ -1182,6 +1445,9 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 			if err != nil {
 				t.Fatalf("step %d: Enqueue: %v", step, err)
+			}
+			if req.PriorityHint > 0 {
+				scopes.setPriority(ScopeLevelL4, ptr.Scope.L4, ptr, req.PriorityHint, req.PriorityVersion, false)
 			}
 			if isSeq {
 				ledger.sequential[ptr] = true
@@ -1227,7 +1493,15 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 			newTTL := int64(1500 + rng.Intn(4000))
 			confirm := it.Provisional && rng.Intn(2) == 0
-			if err := tbl.ExtendLease(ctx, ExtendLeaseReq{
+			if confirm && xrng.Intn(2) == 0 {
+				if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					LeaseTTLMS: newTTL,
+				}); err != nil {
+					t.Fatalf("step %d: ConfirmLease: %v", step, err)
+				}
+			} else if err := tbl.ExtendLease(ctx, ExtendLeaseReq{
 				ItemIDHash:    it.ItemIDHash,
 				LeaseToken:    it.LeaseToken,
 				NewLeaseTTLMS: newTTL,
@@ -1245,9 +1519,14 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			if it == nil {
 				break
 			}
+			var idemTTL int64
+			if xrng.Intn(3) == 0 {
+				idemTTL = 60_000
+			}
 			if err := tbl.AckLease(ctx, AckLeaseReq{
-				ItemIDHash: it.ItemIDHash,
-				LeaseToken: it.LeaseToken,
+				ItemIDHash:       it.ItemIDHash,
+				LeaseToken:       it.LeaseToken,
+				IdempotencyTTLMS: idemTTL,
 			}); err != nil {
 				t.Fatalf("step %d: AckLease: %v", step, err)
 			}
@@ -1256,6 +1535,18 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			it.ExpiresAtMS = 0
 			it.Provisional = false
 			delete(ledger.parked, it.Pointer)
+			if idemTTL > 0 {
+				_, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: it.Pointer,
+					ItemID:  it.ItemID,
+					GroupID: it.GroupID,
+					AtMS:    now,
+					Payload: it.Payload,
+				})
+				if !errors.Is(err, ErrIdempotentDuplicate) {
+					t.Fatalf("step %d: Enqueue after ack with IdempotencyTTLMS: got %v, want ErrIdempotentDuplicate", step, err)
+				}
+			}
 
 		case op < 70: // CommitLease (atomic ack + enqueue successor)
 			it := pickInProg()
@@ -1344,13 +1635,18 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 				newAt = now + 70_000 + int64(rng.Intn(10_000)) // far-future requeue into L0/Tier-2!
 			}
 			newPl := []byte(fmt.Sprintf("v%d-requeued-step-%d", it.Attempt+2, step))
-			if err := tbl.Requeue(ctx, RequeueReq{
+			req := RequeueReq{
 				ItemIDHash:     it.ItemIDHash,
 				LeaseToken:     it.LeaseToken,
 				NewAtMS:        newAt,
 				Payload:        newPl,
 				ReplacePayload: true,
-			}); err != nil {
+			}
+			if xrng.Intn(3) == 0 {
+				a := uint32(xrng.Intn(5))
+				req.Attempt = &a
+			}
+			if err := tbl.Requeue(ctx, req); err != nil {
 				t.Fatalf("step %d: Requeue: %v", step, err)
 			}
 			it.State = ledgerQueued
@@ -1360,6 +1656,9 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			it.AtMS = newAt
 			it.Payload = append([]byte(nil), newPl...)
 			it.Attempt++
+			if req.Attempt != nil {
+				it.Attempt = *req.Attempt
+			}
 			if newAt > ledger.maxAtMS {
 				ledger.maxAtMS = newAt
 			}
@@ -1381,8 +1680,12 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 						it.ProvisionalExpiries++
 						wantProv++
 					} else {
-						it.Attempt++
-						it.ScavengeCount++
+						var dropped bool
+						it.Attempt, it.ScavengeCount, dropped = scavengeConfirmed(it.Attempt, it.ScavengeCount)
+						if dropped {
+							it.State = ledgerDone
+							continue
+						}
 						if !ledger.sequential[it.Pointer] {
 							it.AtMS = now
 						}
@@ -1449,6 +1752,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 
 		case op < 97: // FlushAndCheckpoint + DefragStep
+			tail.drain(env.w, env.shOpts.ShardID, ops)
 			l0Before := tbl.Stats().L0ItemCount
 			if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
 				t.Fatalf("step %d: FlushAndCheckpoint: %v", step, err)
@@ -1463,8 +1767,10 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			}
 			totalDefrags++
 			ledger.verifyParity(t, fmt.Sprintf("step %d post-checkpoint+defrag", step), now, tbl)
+			requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step %d post-checkpoint+defrag", step))
 
 		default: // Abrupt SimFS.Crash(PowerLossDropAll) + OpenShard recovery!
+			tail.drain(env.w, env.shOpts.ShardID, ops)
 			if rng.Intn(2) == 0 {
 				l0Before := tbl.Stats().L0ItemCount
 				if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
@@ -1480,10 +1786,16 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 			totalCrashes++
 			tbl = env.sh.Table()
 			ledger.verifyParity(t, fmt.Sprintf("step %d post-crash-recovery", step), now, tbl)
+			requireLaneNormalMonotonicAndUnique(t, ctx, fmt.Sprintf("step %d post-crash-recovery", step), tbl, env.cold, env.shOpts.VShard, ptrs)
+			requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step %d post-crash-recovery", step))
 		}
 
 		recordColdCoverage()
 		ledger.verifyParity(t, fmt.Sprintf("step %d", step), now, env.sh.Table())
+		requireLaneNormalMonotonicAndUnique(t, ctx, fmt.Sprintf("step %d", step), env.sh.Table(), env.cold, env.shOpts.VShard, ptrs)
+		scopes.verify(t, fmt.Sprintf("step %d", step), env.sh.Table(), ptrs)
+		requireColdCopies(t, ctx, env.sh.Table(), step)
+		tail.drain(env.w, env.shOpts.ShardID, ops)
 	}
 
 	if !sawColdSpill || !sawNormalLane || !sawPriorityLane || !sawTier2Wheel {
@@ -1505,6 +1817,9 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 	now := env.clk.NowMS()
 	tbl := env.sh.Table()
 
+	// a paused scope keeps its items out of ClaimBatch, so the drain below
+	// would leave them behind.
+	scopes.unpauseAll(t, "quiescence", tbl)
 	if _, err := tbl.PromoteDue(ctx, now); err != nil {
 		t.Fatalf("quiescence PromoteDue: %v", err)
 	}
@@ -1529,8 +1844,12 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 				it.ProvisionalExpiries++
 				wantProv++
 			} else {
-				it.Attempt++
-				it.ScavengeCount++
+				var dropped bool
+				it.Attempt, it.ScavengeCount, dropped = scavengeConfirmed(it.Attempt, it.ScavengeCount)
+				if dropped {
+					it.State = ledgerDone
+					continue
+				}
 				if !ledger.sequential[it.Pointer] {
 					it.AtMS = now
 				}
@@ -1543,6 +1862,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 	}
 
 	ledger.verifyParity(t, "quiescence pre-drain", now, tbl)
+	requireColdCopiesAt(t, ctx, tbl, "quiescence pre-drain")
 
 	// Drain EVERY pointer to completion while verifying exact (AtMS, ItemIDHash)
 	// order, exact Payload, and exact Attempt/ScavengeCount/ProvisionalExpiries!
@@ -1610,6 +1930,64 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) {
 		t.Fatalf("quiescence watchdog violations after drain: %+v", viols)
 	}
 
-	t.Logf("seed=%d PASSED: claims_verified=%d requeues=%d ckpts=%d defrags=%d crashes=%d",
-		seed, totalClaimsVerified, totalRequeues, totalCheckpoints, totalDefrags, totalCrashes)
+	tail.drain(env.w, env.shOpts.ShardID, ops)
+	t.Logf("seed=%d PASSED: claims_verified=%d requeues=%d mutates=%d ckpts=%d defrags=%d crashes=%d",
+		seed, totalClaimsVerified, totalRequeues, totalMutates, totalCheckpoints, totalDefrags, totalCrashes)
+	return ops
+}
+
+// applyMutate updates the ledger for a MutateItemByID request that the table
+// accepted.  a delete finishes the item.  a reschedule of a leased item ends
+// the lease and queues the item at the new time.
+func (l *realColdLedger) applyMutate(it *realColdLedgerItem, req MutateItemByIDReq) {
+	if req.Delete {
+		it.State = ledgerDone
+		it.LeaseToken = 0
+		it.ExpiresAtMS = 0
+		it.Provisional = false
+		return
+	}
+	if req.HasAtMS {
+		it.AtMS = req.NewAtMS
+		l.maxAtMS = max(l.maxAtMS, it.AtMS)
+		if it.State == ledgerInProg {
+			it.State = ledgerQueued
+			it.LeaseToken = 0
+			it.ExpiresAtMS = 0
+			it.Provisional = false
+		}
+	}
+	if req.ResetAttempt {
+		it.Attempt = 0
+	}
+}
+
+// pickLedgerX returns a random live item that is leased or queued as asked.
+// with preferCold it picks from the items that GetItem reports in the cold
+// tier when there are any.
+func pickLedgerX(r *rand.Rand, tbl *Table, l *realColdLedger, leased, preferCold bool) *realColdLedgerItem {
+	want := ledgerQueued
+	if leased {
+		want = ledgerInProg
+	}
+	var all, cold []*realColdLedgerItem
+	for _, it := range l.items {
+		if it.State != want {
+			continue
+		}
+		all = append(all, it)
+		if preferCold {
+			if gi, err := tbl.GetItem(context.Background(), it.ItemIDHash); err == nil && gi.Location == ItemLocCold {
+				cold = append(cold, it)
+			}
+		}
+	}
+	if len(cold) > 0 {
+		all = cold
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash < all[j].ItemIDHash })
+	return all[r.Intn(len(all))]
 }

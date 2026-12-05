@@ -38,6 +38,46 @@ type InProgEntry struct {
 	heapIdx int // 0-based index in inProgStore.expHeap, or -1 if not present
 }
 
+// clientKey is a fixed-size, comparable, zero-allocation key for per-client
+// active lease and death tracking.
+type clientKey struct {
+	buf [MaxClientIDBytes]byte
+	n   uint8
+}
+
+func clientKeyFromBytes(buf [MaxClientIDBytes]byte, n uint8) clientKey {
+	if int(n) > MaxClientIDBytes {
+		n = MaxClientIDBytes
+	}
+	var k clientKey
+	copy(k.buf[:n], buf[:n])
+	k.n = n
+	return k
+}
+
+func clientKeyFromString(s string) clientKey {
+	var k clientKey
+	n := min(len(s), MaxClientIDBytes)
+	copy(k.buf[:n], s[:n])
+	k.n = uint8(n)
+	return k
+}
+
+func (k clientKey) isEmpty() bool {
+	return k.n == 0
+}
+
+func (k clientKey) String() string {
+	if k.n == 0 {
+		return ""
+	}
+	return string(k.buf[:k.n])
+}
+
+func (e *InProgEntry) clientKey() clientKey {
+	return clientKey{buf: e.ClientID, n: e.ClientIDLen}
+}
+
 func (e *InProgEntry) clientIDString() string {
 	if e.ClientIDLen == 0 {
 		return ""
@@ -48,6 +88,7 @@ func (e *InProgEntry) clientIDString() string {
 func setFixedClientID(dst *[MaxClientIDBytes]byte, src []byte) uint8 {
 	n := min(len(src), MaxClientIDBytes)
 	copy(dst[:n], src[:n])
+	clear(dst[n:])
 	return uint8(n)
 }
 
@@ -190,6 +231,33 @@ func (s *inProgStore) Get(itemIDHash uint64) (InProgEntry, bool) {
 	return *e, true
 }
 
+// WithEntry invokes fn with a value copy of the active lease for itemIDHash
+// while holding QueueInProg so concurrent AckLease/Cancel/Requeue cannot remove
+// the entry or free its ArenaHandle before fn finishes reading from the arena.
+func (s *inProgStore) WithEntry(itemIDHash uint64, fn func(InProgEntry)) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.byID[itemIDHash]
+	if !ok {
+		return false
+	}
+	fn(*e)
+	return true
+}
+
+// WithValidatedEntry invokes fn while holding QueueInProg if itemIDHash is
+// actively leased with leaseToken.
+func (s *inProgStore) WithValidatedEntry(itemIDHash, leaseToken uint64, fn func(InProgEntry)) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.byID[itemIDHash]
+	if !ok || e.LeaseToken != leaseToken {
+		return false
+	}
+	fn(*e)
+	return true
+}
+
 // Validate checks that itemIDHash is leased with leaseToken and returns a copy.
 func (s *inProgStore) Validate(itemIDHash, leaseToken uint64) (InProgEntry, bool) {
 	s.mu.Lock()
@@ -203,16 +271,17 @@ func (s *inProgStore) Validate(itemIDHash, leaseToken uint64) (InProgEntry, bool
 
 // Extend updates an active lease's expiry, LastMutLSN, LeaseVersion, and
 // provisional/confirmed state if leaseToken matches.
-func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64, confirm bool, lsn uint64) (bool, bool) {
+func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64, confirm bool, lsn uint64) (found bool, matched bool, ptr PointerKey, wasProvisional bool, stillProvisional bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
 	if !ok {
-		return false, false
+		return false, false, PointerKey{}, false, false
 	}
 	if e.LeaseToken != leaseToken {
-		return true, false
+		return true, false, e.Pointer, e.Provisional, e.Provisional
 	}
+	wasProvisional = e.Provisional
 	e.LeaseExpiresAtMS = newExpiresAtMS
 	e.LeaseVersion++
 	if lsn > e.LastMutLSN {
@@ -222,7 +291,20 @@ func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64
 		e.Provisional = false
 	}
 	s.heapFixLocked(e)
-	return true, true
+	return true, true, e.Pointer, wasProvisional, e.Provisional
+}
+
+// Mutate updates an active lease in place under QueueInProg (for unleased
+// MutateItemByID updates to Attempt/Payload/LastMutLSN). Returns false if not found.
+func (s *inProgStore) Mutate(itemIDHash uint64, fn func(*InProgEntry)) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.byID[itemIDHash]
+	if !ok {
+		return false
+	}
+	fn(e)
+	return true
 }
 
 // Remove deletes itemIDHash if leaseToken matches (or if requireToken is false).
@@ -335,6 +417,22 @@ func (s *inProgStore) Clear() []*InProgEntry {
 	clear(s.expHeap)
 	s.expHeap = s.expHeap[:0]
 	return out
+}
+
+// ProvisionalStatsForPointer returns the exact number of active provisional
+// leases and their maximum LeaseExpiresAtMS for ptr.
+func (s *inProgStore) ProvisionalStatsForPointer(ptr PointerKey) (count int64, maxExpMS int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.byID {
+		if e.Pointer == ptr && e.Provisional {
+			count++
+			if e.LeaseExpiresAtMS > maxExpMS {
+				maxExpMS = e.LeaseExpiresAtMS
+			}
+		}
+	}
+	return count, maxExpMS
 }
 
 // Len returns the number of currently active leases.

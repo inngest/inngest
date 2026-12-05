@@ -295,7 +295,17 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 		}
 	}
 
-	// 4. Build Table and restore latest 0x13 checkpoint.
+	// 4. Prune any post-checkpoint cold writes (blocks, 0x11 shared slots, or
+	//    trailing 0x10/0x12 pages flushed after the winning checkpoint — or all
+	//    data blocks when no checkpoint exists yet) so ColdQueueStore matches
+	//    the exact checkpoint cut restored below before WAL replay runs.
+	if pruner, ok := s.cold.(coldqueue.CheckpointCutPruner); ok {
+		if err := pruner.PruneToCheckpoint(ctx, s.vshard); err != nil {
+			return err
+		}
+	}
+
+	// 5. Build Table and restore latest 0x13 checkpoint.
 	tbl, err := s.newTable()
 	if err != nil {
 		return err
@@ -389,6 +399,42 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 // Table returns the shard's active *Table.
 func (s *Shard) Table() *Table {
 	return s.table.Load()
+}
+
+// ListPointers delegates active pointer enumeration to the shard's active Table.
+func (s *Shard) ListPointers(scope ScopePath, level uint8) []PointerSummary {
+	if s.closed.Load() {
+		return nil
+	}
+	tbl := s.table.Load()
+	if tbl == nil {
+		return nil
+	}
+	return tbl.ListPointers(scope, level)
+}
+
+// InspectBucket delegates point bucket inspection to the shard's active Table.
+func (s *Shard) InspectBucket(ptr PointerKey) (BucketInspection, bool) {
+	if s.closed.Load() {
+		return BucketInspection{}, false
+	}
+	tbl := s.table.Load()
+	if tbl == nil {
+		return BucketInspection{}, false
+	}
+	return tbl.InspectBucket(ptr)
+}
+
+// InspectItem delegates point item position & ETA inspection to the shard's active Table.
+func (s *Shard) InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspection, error) {
+	if s.closed.Load() {
+		return ItemInspection{}, ErrClosed
+	}
+	tbl := s.table.Load()
+	if tbl == nil {
+		return ItemInspection{}, ErrClosed
+	}
+	return tbl.InspectItem(ctx, itemIDHash)
 }
 
 // SetStageOnly toggles whether Log.Finish skips automatic commit promotion.
@@ -1240,6 +1286,12 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 	} else if s.cold != nil {
 		if c, ok := s.cold.LatestCheckpoint(s.vshard); ok && c.CheckpointLSN != 0 {
 			return fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d does not match snap lsn 0", c.CheckpointLSN)
+		}
+	}
+
+	if pruner, ok := s.cold.(coldqueue.CheckpointCutPruner); ok {
+		if err := pruner.PruneToCheckpoint(ctx, s.vshard); err != nil {
+			return err
 		}
 	}
 

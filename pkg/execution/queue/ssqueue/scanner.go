@@ -24,31 +24,22 @@ func (s *Shard) QueueScannerRoles() []queue.QueueRole {
 
 // CapacityReleased implements queue.CapacityReleaseNotifier.
 //
-// When a job releases a Constraint API capacity lease, any pointer parked on
-// that constraint wakes immediately instead of waiting for its retry delay.
+// When a job releases a Constraint API capacity lease, any parked pointer under
+// the function's L4 scope wakes immediately instead of waiting for its retry
+// delay (WakeGroup is O(parked-under-L4) and a fast no-op when nothing is
+// parked).
 func (s *Shard) CapacityReleased(ctx context.Context, item queue.QueueItem) {
-	ptr, _ := PointerKeyForItem(item)
-
-	s.mu.Lock()
-	fnWide := s.fnWideParked[ptr.Scope.L4]
-	if fnWide {
-		delete(s.fnWideParked, ptr.Scope.L4)
-	}
-	s.mu.Unlock()
-
-	if fnWide {
-		// Function/account/app-wide constraint was hit: wake all parked pointers
-		// belonging to this function so any waiting tenant can resume.
-		_ = s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
-			GroupScope: ptr.Scope.L4,
-		})
-		return
-	}
+	ptr, _ := s.pointerKeyForItem(ctx, item)
+	defScope := ScopePathForItem(item)
 
 	_ = s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
 		GroupScope: ptr.Scope.L4,
-		Pointer:    &ptr,
 	})
+	if defScope.L4 != ptr.Scope.L4 {
+		_ = s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
+			GroupScope: defScope.L4,
+		})
+	}
 }
 
 // Run implements queue.QueueScanner.
@@ -93,11 +84,17 @@ func (s *Shard) Run(ctx context.Context, rt queue.QueueScannerRuntime) error {
 			maxItems = 1
 		}
 
+		useProvisional := hasQP && qp.Options() != nil && qp.Options().CapacityManager != nil
+		claimTTLMS := s.opts.leaseTTL.Milliseconds()
+		if useProvisional {
+			claimTTLMS = s.opts.provisionalLeaseTTL.Milliseconds()
+		}
+
 		resp, err := s.client.ClaimWork(ctx, ClaimWorkReq{
 			MaxItems:    maxItems,
 			LookaheadMS: 0,
-			LeaseTTLMS:  s.opts.provisionalLeaseTTL.Milliseconds(),
-			Provisional: true,
+			LeaseTTLMS:  claimTTLMS,
+			Provisional: useProvisional,
 			OwnerID:     s.ownerID,
 			ClientID:    s.opts.clientID,
 			Timeout:     s.opts.claimPollTimeout,
@@ -131,7 +128,7 @@ func (s *Shard) processClaimedBatch(
 	items := resp.Items
 	ptr := resp.Pointer
 
-	unclaimRemaining := func(startIdx int, parkWakeAtMS int64, fnWide bool) {
+	unclaimRemaining := func(startIdx int, parkWakeAtMS int64) {
 		if startIdx >= len(items) {
 			return
 		}
@@ -142,30 +139,12 @@ func (s *Shard) processClaimedBatch(
 				LeaseToken: items[j].LeaseToken,
 				ClientID:   s.opts.clientID,
 			})
-			s.mu.Lock()
-			delete(s.activeLeases, items[j].LeaseToken)
-			if id, ok := s.liveByHash[items[j].ItemIDHash]; ok {
-				if rec, ok := s.liveByID[id]; ok {
-					rec.item.LeaseID = nil
-				}
-			}
-			s.mu.Unlock()
 		}
-		if fnWide && parkWakeAtMS > 0 {
-			s.mu.Lock()
-			s.fnWideParked[ptr.Scope.L4] = true
-			s.mu.Unlock()
-		}
-		_ = s.client.UnclaimAndPark(context.WithoutCancel(ctx), stqueue.UnclaimAndParkReq{
-			Pointer:      ptr,
-			Items:        reqs,
-			ParkWakeAtMS: parkWakeAtMS,
-			ClientID:     s.opts.clientID,
-		})
+		s.unclaimItemsBestEffort(context.WithoutCancel(ctx), ptr, reqs, parkWakeAtMS, 0)
 	}
 
 	for idx, ci := range items {
-		qi, err := DecodeQueueItem(ci.Payload)
+		qi, err := DecodeClaimedItem(ci)
 		if err != nil {
 			s.opts.log.Error("ssqueue: failed to decode claimed item payload", "error", err, "item_hash", ci.ItemIDHash)
 			_ = s.client.AckLease(context.WithoutCancel(ctx), stqueue.AckLeaseReq{
@@ -175,39 +154,39 @@ func (s *Shard) processClaimedBatch(
 			})
 			continue
 		}
-
 		slot := ci.Pointer.Slot()
-		provLeaseID := EncodeLeaseID(ci.LeaseExpiresAtMS, slot, ci.LeaseToken)
-		qi.LeaseID = &provLeaseID
-		qi.ScavengeCount = int(ci.ScavengeCount)
-		qi.Data.At = time.UnixMilli(qi.AtMS)
-		qi.Data.EnqueuedAt = time.UnixMilli(qi.EnqueuedAt)
-		s.recordClaimed(ci, qi)
 
 		now := s.clock.Now()
 
 		// 1. Check AllowQueues / DenyQueues / ExclusiveAccounts.
 		if !s.isItemAllowedByFilters(ctx, qi, qopts) {
-			unclaimRemaining(idx, now.Add(queue.PartitionRequeueExtension).UnixMilli(), false)
+			unclaimRemaining(idx, now.Add(queue.PartitionRequeueExtension).UnixMilli())
 			return
 		}
 
-		// 2. Check PartitionPausedGetter (from queueProcessor options or shard options).
+		// 2a. Check replicated scope pause (unclaim without parking so
+		// UnpauseScope resumes immediately).
+		if s.isPointerScopePaused(ptr) {
+			unclaimRemaining(idx, 0)
+			return
+		}
+
+		// 2b. Check external PartitionPausedGetter (from queueProcessor or shard options).
 		if s.isItemPaused(ctx, qi, qopts) {
-			unclaimRemaining(idx, now.Add(queue.PartitionPausedRequeueExtension).UnixMilli(), true)
+			unclaimRemaining(idx, now.Add(queue.PartitionPausedRequeueExtension).UnixMilli())
 			return
 		}
 
 		// 3. Check migration lock.
 		scope := queue.ScopeFromQueueItem(qi)
 		if lockUntil, err := s.IsMigrationLocked(ctx, scope); err == nil && lockUntil != nil && lockUntil.After(now) {
-			unclaimRemaining(idx, lockUntil.UnixMilli(), true)
+			unclaimRemaining(idx, lockUntil.UnixMilli())
 			return
 		}
 
 		// 4. Acquire 1 local worker semaphore slot before constraint check / dispatch.
 		if rt.WorkerSemaphore != nil && !rt.WorkerSemaphore.TryAcquire(1) {
-			unclaimRemaining(idx, 0, false)
+			unclaimRemaining(idx, 0)
 			return
 		}
 		releaseSem := func() {
@@ -227,35 +206,37 @@ func (s *Shard) processClaimedBatch(
 			if err != nil {
 				releaseSem()
 				s.opts.log.Error("ssqueue: constraint check failed", "error", err, "item_id", qi.ID)
-				unclaimRemaining(idx, now.Add(time.Second).UnixMilli(), false)
+				unclaimRemaining(idx, now.Add(time.Second).UnixMilli())
 				return
 			}
 			if res.LimitingConstraint != enums.QueueConstraintNotLimited {
 				releaseSem()
 				wakeAtMS := wakeAtMSForConstraint(now, res.LimitingConstraint, res.RetryAfter)
-				fnWide := isFunctionWideConstraint(res.LimitingConstraint, res.ExhaustedSemaphores)
-				unclaimRemaining(idx, wakeAtMS, fnWide)
+				unclaimRemaining(idx, wakeAtMS)
 				return
 			}
 			capLease = res.CapacityLease
 		}
 
 		// 6. Confirm the provisional lease (clears awaitingConfirm hold on readyHub).
-		if err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
-			ItemIDHash: ci.ItemIDHash,
-			LeaseToken: ci.LeaseToken,
-			LeaseTTLMS: s.opts.leaseTTL.Milliseconds(),
-			ClientID:   s.opts.clientID,
-		}); err != nil {
-			releaseSem()
-			s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease)
-			continue
-		}
+		// When CapacityManager is nil, ClaimWork already acquired a confirmed lease
+		// with full LeaseTTLMS, skipping an extra per-item WAL fsync round-trip.
+		if ci.Provisional {
+			if err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+				ItemIDHash: ci.ItemIDHash,
+				LeaseToken: ci.LeaseToken,
+				LeaseTTLMS: s.opts.leaseTTL.Milliseconds(),
+				ClientID:   s.opts.clientID,
+			}); err != nil {
+				releaseSem()
+				s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease)
+				continue
+			}
 
-		confirmedExpiryMS := s.clock.NowMS() + s.opts.leaseTTL.Milliseconds()
-		confirmedLeaseID := EncodeLeaseID(confirmedExpiryMS, slot, ci.LeaseToken)
-		qi.LeaseID = &confirmedLeaseID
-		s.updateLeaseRecord(qi.ID, ci.ItemIDHash, ci.LeaseToken, confirmedLeaseID)
+			confirmedExpiryMS := s.clock.NowMS() + s.opts.leaseTTL.Milliseconds()
+			confirmedLeaseID := EncodeLeaseID(confirmedExpiryMS, slot, ci.LeaseToken)
+			qi.LeaseID = &confirmedLeaseID
+		}
 
 		// 7. Dispatch to queueProcessor worker pool. Once Dispatch succeeds,
 		// worker.go owns releasing rt.WorkerSemaphore on ProcessItem exit.
@@ -268,7 +249,7 @@ func (s *Shard) processClaimedBatch(
 		if err != nil {
 			releaseSem()
 			s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease)
-			unclaimRemaining(idx, 0, false)
+			unclaimRemaining(idx, 0)
 			return
 		}
 	}
@@ -298,6 +279,13 @@ func (s *Shard) isItemAllowedByFilters(ctx context.Context, qi queue.QueueItem, 
 		return false
 	}
 	return true
+}
+
+func (s *Shard) isPointerScopePaused(ptr stqueue.PointerKey) bool {
+	return s.client.IsScopePaused(stqueue.ScopeLevelL4, ptr.Scope.L4) ||
+		s.client.IsScopePaused(stqueue.ScopeLevelL3, ptr.Scope.L3) ||
+		s.client.IsScopePaused(stqueue.ScopeLevelL2, ptr.Scope.L2) ||
+		s.client.IsScopePaused(stqueue.ScopeLevelL1, ptr.Scope.L1)
 }
 
 func (s *Shard) isItemPaused(ctx context.Context, qi queue.QueueItem, qopts *queue.QueueOptions) bool {
@@ -341,22 +329,6 @@ func wakeAtMSForConstraint(now time.Time, c enums.QueueConstraint, retryAfter ti
 		return now.Add(queue.PartitionSemaphoreLimitRequeueExtension).UnixMilli()
 	default:
 		return now.Add(queue.PartitionConcurrencyLimitRequeueExtension).UnixMilli()
-	}
-}
-
-func isFunctionWideConstraint(c enums.QueueConstraint, exhaustedSems []constraintapi.SemaphoreConstraint) bool {
-	switch c {
-	case enums.QueueConstraintAccountConcurrency, enums.QueueConstraintFunctionConcurrency:
-		return true
-	case enums.QueueConstraintSemaphore:
-		for _, sem := range exhaustedSems {
-			if sem.Kind() == constraintapi.SemaphoreKindApp {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+
+	"github.com/inngest/inngest/pkg/statestore/sim"
 )
 
 const (
@@ -294,7 +296,8 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 		shouldPromote := wb.dedicated == nil &&
 			(recSize > SharedSlotPayloadCap ||
 				wb.tier2Bytes >= s.promoteThresholdBytes ||
-				wb.tier1Segs >= defaultPromoteThresholdSegs)
+				wb.tier1Segs >= defaultPromoteThresholdSegs ||
+				sim.BuggifyHit("coldqueue.wheel.promote_early", 0.05))
 		if shouldPromote && (s.allocatedDedicatedBufs < s.maxDedicatedBuffers || recSize > SharedSlotPayloadCap) {
 			if wb.staging != nil {
 				oldSlab := wb.staging
@@ -323,6 +326,15 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 		}
 
 		if wb.dedicated != nil {
+			// in simulation only, seal a 0x12 block early.  the next item in the
+			// bucket opens a new block, so a later copy of an item can land in a
+			// different block from its older copy.
+			if wb.dedicated.totalItems > 0 && sim.BuggifyHit("coldqueue.wheel.seal_dedicated_early", 0.05) {
+				if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
+					return ColdLocHint{}, err
+				}
+				continue
+			}
 			hint, ok, err := s.appendToDedicatedLocked(wb.dedicated, item)
 			if err != nil {
 				return ColdLocHint{}, err
@@ -356,7 +368,10 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 			}
 			wb.staging = slab
 		}
-		if wb.staging.payloadLen+recSize > SharedSlotPayloadCap {
+		// in simulation only, flush a staging slab before it is full, so the
+		// items after it go to a new 0x11 slot.
+		if wb.staging.payloadLen+recSize > SharedSlotPayloadCap ||
+			(wb.staging.itemCount > 0 && sim.BuggifyHit("coldqueue.wheel.flush_staging_early", 0.1)) {
 			oldSlab := wb.staging
 			seg, err := s.flushStagingSlabLocked(oldSlab, false)
 			if err != nil {
@@ -397,7 +412,7 @@ func (s *ODirectFIFOWheelStore) AdvanceWheel(
 	vshard VShardID,
 	nowMS int64,
 	budget CascadeBudget,
-	isCanceled TombstoneCheck,
+	isCanceled ItemTombstoneCheck,
 	onDue func(batch []ColdItem, stormMode bool) error,
 ) (int, int, error) {
 	if onDue == nil {
@@ -459,7 +474,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 	srcLevel uint8,
 	dstLevel uint8,
 	maxBucketSec int64,
-	isCanceled TombstoneCheck,
+	isCanceled ItemTombstoneCheck,
 ) (int, error) {
 	skipped := 0
 
@@ -628,7 +643,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				var liveItems []ColdItem
 				for idx := int(consumedIdx); idx < len(items); idx++ {
 					it := items[idx]
-					if isCanceled != nil && isCanceled(it.GroupID, it.ItemIDHash, it.EnqueueLSN) {
+					if isCanceled != nil && isCanceled(&items[idx]) {
 						skipped++
 						continue
 					}
@@ -715,7 +730,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				var liveItems []indexedItem
 				for idx := int(consumedIdx); idx < len(items); idx++ {
 					it := items[idx]
-					if isCanceled != nil && isCanceled(it.GroupID, it.ItemIDHash, it.EnqueueLSN) {
+					if isCanceled != nil && isCanceled(&items[idx]) {
 						skipped++
 						continue
 					}
@@ -778,7 +793,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 	budget CascadeBudget,
 	alreadyPromoted int,
 	alreadyBytes int64,
-	isCanceled TombstoneCheck,
+	isCanceled ItemTombstoneCheck,
 	onDue func(batch []ColdItem, stormMode bool) error,
 ) (int, int, int64, bool, error) {
 	promoted := 0
@@ -971,7 +986,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 
 					for idx := int(consumedIdx); idx < len(items); idx++ {
 						it := items[idx]
-						if isCanceled != nil && isCanceled(it.GroupID, it.ItemIDHash, it.EnqueueLSN) {
+						if isCanceled != nil && isCanceled(&items[idx]) {
 							localSkipped++
 							newConsumedIdx = uint32(idx + 1)
 							continue
@@ -1103,7 +1118,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 
 					for idx := int(consumedIdx); idx < len(items); idx++ {
 						it := items[idx]
-						if isCanceled != nil && isCanceled(it.GroupID, it.ItemIDHash, it.EnqueueLSN) {
+						if isCanceled != nil && isCanceled(&items[idx]) {
 							localSkipped++
 							newConsumedIdx = uint32(idx + 1)
 							continue

@@ -23,6 +23,17 @@ const (
 	// PointerFlagSequential opts a pointer into strict sequential FIFO mode:
 	// at most 1 item may be in-progress at a time for that pointer.
 	PointerFlagSequential uint16 = 1 << 0
+
+	// DefaultScopePriority is the default dispatch priority resolved when no
+	// pointer or ancestor scope priority override is active.
+	DefaultScopePriority uint16 = 100
+
+	// Scope level constants for hierarchical priority resolution, pausing, and stats.
+	ScopeLevelL1      uint8 = 1
+	ScopeLevelL2      uint8 = 2
+	ScopeLevelL3      uint8 = 3
+	ScopeLevelL4      uint8 = 4
+	ScopeLevelPointer uint8 = 5
 )
 
 // ScopePath is a fixed-size, pointer-free, stack-allocated, comparable opaque
@@ -106,13 +117,18 @@ const (
 	ReadyEventParked
 )
 
-// ReadyEvent describes a pointer transition emitted to a ReadyObserver.
+// ReadyEvent describes a pointer transition emitted to a ReadyObserver or
+// returned by ReadyPointers.
 type ReadyEvent struct {
-	Kind     ReadyEventKind
-	Pointer  PointerKey
-	MinAtMS  int64
-	Count    int64
-	WakeAtMS int64
+	Kind             ReadyEventKind
+	Pointer          PointerKey
+	MinAtMS          int64
+	Count            int64
+	WakeAtMS         int64
+	Priority         uint16
+	ProvisionalCount int64
+	AwaitingConfirm  bool
+	HoldUntilMS      int64
 }
 
 // ReadyObserver receives synchronous DRAM notifications when pointers become
@@ -122,4 +138,13 @@ type ReadyObserver interface {
 	OnPointerReady(ptr PointerKey, minAtMS int64, count int64)
 	OnPointerEmpty(ptr PointerKey)
 	OnPointerParked(ptr PointerKey, wakeAtMS int64)
+}
+
+// ReadyEventObserver is an optional extension of ReadyObserver. When a Table's
+// Observer implements ReadyEventObserver, emitEvents delivers full ReadyEvent
+// payloads (including Priority, ProvisionalCount, AwaitingConfirm, and
+// HoldUntilMS) instead of the 3-argument callbacks.
+type ReadyEventObserver interface {
+	ReadyObserver
+	OnReadyEvent(ev ReadyEvent)
 }

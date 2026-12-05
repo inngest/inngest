@@ -1,0 +1,1435 @@
+package coldqueue
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+)
+
+var _ ColdInspectionStore = (*ODirectFIFOWheelStore)(nil)
+
+func matchColdItem(it ColdItem, itemIDHash uint64, enqueueLSN uint64) bool {
+	if it.ItemIDHash != itemIDHash {
+		return false
+	}
+	if enqueueLSN != 0 && it.EnqueueLSN != enqueueLSN {
+		return false
+	}
+	return true
+}
+
+// itemLookup identifies the copy of one item that ReadItemAt returns.
+type itemLookup struct {
+	itemIDHash uint64
+	enqueueLSN uint64
+	// mutLSN is the effective LSN of the current copy of the item.  when it is
+	// 0, every copy matches and the copy with the highest effective LSN wins,
+	// so the search reads every candidate segment.
+	mutLSN uint64
+	// atMS is the due time of the item.  when it is 0, the wheel search reads
+	// every bucket of the vshard instead of the one bucket per level for atMS.
+	atMS int64
+}
+
+func (q itemLookup) match(it ColdItem) bool {
+	if !matchColdItem(it, q.itemIDHash, q.enqueueLSN) {
+		return false
+	}
+	return q.mutLSN == 0 || effectiveItemLSN(it) >= q.mutLSN
+}
+
+// prunes reports whether a segment or slab whose highest effective LSN is
+// maxLSN cannot hold a matching copy.  a copy is written after its last
+// mutation, so its segment has a max enqueue LSN of at least that mutation
+// LSN.  maxLSN 0 means unknown.
+func (q itemLookup) prunes(maxLSN uint64) bool {
+	minLSN := max(q.enqueueLSN, q.mutLSN)
+	return minLSN != 0 && maxLSN != 0 && minLSN > maxLSN
+}
+
+// pick returns the matching item in items with the highest effective LSN, or
+// best when no item in items has a higher one.
+func (q itemLookup) pick(items []ColdItem, best ColdItem, found bool) (ColdItem, bool) {
+	var bestEffLSN uint64
+	if found {
+		bestEffLSN = effectiveItemLSN(best)
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if !q.match(it) {
+			continue
+		}
+		if eff := effectiveItemLSN(it); !found || eff > bestEffLSN {
+			best = it
+			bestEffLSN = eff
+			found = true
+		}
+	}
+	return best, found
+}
+
+// done reports whether a found copy ends the search.  with a known mutLSN the
+// first match is the current copy, and the search reads no more segments.
+func (q itemLookup) done(found bool) bool {
+	return found && q.mutLSN != 0
+}
+
+func sortPriorityIfNeeded(items []ColdItem) {
+	if len(items) <= 1 {
+		return
+	}
+	for i := 1; i < len(items); i++ {
+		if comparePriorityItems(items[i], items[i-1]) {
+			sort.Slice(items, func(a, b int) bool { return comparePriorityItems(items[a], items[b]) })
+			return
+		}
+	}
+}
+
+// decodeStagingSnap decodes the records of a copied staging slab from record
+// consumedIdx on.  consumed records are skipped without a CRC check.
+func decodeStagingSnap(stream []byte, consumedIdx uint32) ([]ColdItem, error) {
+	items, _, _, _, err := decodeDedicatedRAMChunk(ramDedicatedChunk{
+		stream:      stream,
+		consumedIdx: consumedIdx,
+	})
+	return items, err
+}
+
+// findDedicatedBufLocked returns the live open dedicatedBuf backing meta if one
+// is currently attached in RAM (for either FIFO 0x10 or Wheel 0x12).
+func (s *ODirectFIFOWheelStore) findDedicatedBufLocked(meta *BlockMeta) *dedicatedBuf {
+	if meta == nil {
+		return nil
+	}
+	switch meta.BlockType {
+	case BlockTypeFIFODedicated:
+		if st := s.fifos[ptrLaneKey{vshard: meta.VShard, ptr: meta.PointerHash, lane: meta.Lane}]; st != nil &&
+			st.dedicated != nil && st.dedicated.blockID == meta.BlockID && !st.dedicated.detached && st.dedicated.buf != nil {
+			return st.dedicated
+		}
+	case BlockTypeWheelBucket:
+		level, bsec := meta.WheelLevel, meta.BucketTimeSec
+		if meta.Seg != nil {
+			level, bsec = meta.Seg.wheelLevel, meta.Seg.bucketTimeSec
+		}
+		if wb := s.wheel[wheelBucketKey{vshard: meta.VShard, level: level, bucketTimeSec: bsec}]; wb != nil &&
+			wb.dedicated != nil && wb.dedicated.blockID == meta.BlockID && !wb.dedicated.detached && wb.dedicated.buf != nil {
+			return wb.dedicated
+		}
+	}
+	return nil
+}
+
+// snapshotStagingRAMStreamLocked copies the live encoded bytes of a Tier-1 RAM
+// staging slab under s.mu so decoding and callbacks run strictly outside s.mu.
+func snapshotStagingRAMStreamLocked(slab *stagingSlab) ([]byte, uint32) {
+	if slab == nil || slab.detached || slab.consumedIdx >= slab.itemCount || slab.payloadLen <= 0 {
+		return nil, 0
+	}
+	cp := make([]byte, slab.payloadLen)
+	copy(cp, slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen])
+	return cp, slab.consumedIdx
+}
+
+// segRefLocator identifies both the snapshotted physical location of a segment
+// and its logical owner + SeqNum so readers can relocate the segment if a
+// concurrent DefragStep compacts it into a new block/slot between Step 1 and Step 2.
+type segRefLocator struct {
+	ownerKind     uint8 // SlotOwnerFIFO or SlotOwnerWheel
+	vshard        VShardID
+	ptr           PointerHash
+	lane          LaneID
+	wheelLevel    uint8
+	bucketTimeSec int64
+	seqNum        uint64
+	blockID       uint32
+	blockEpoch    uint64
+	blockType     BlockType
+	slotIdx       uint16
+}
+
+func makeSegRefLocator(seg *coldSegRef) segRefLocator {
+	return segRefLocator{
+		ownerKind:     seg.ownerKind,
+		vshard:        seg.vshard,
+		ptr:           seg.ptr,
+		lane:          seg.lane,
+		wheelLevel:    seg.wheelLevel,
+		bucketTimeSec: seg.bucketTimeSec,
+		seqNum:        seg.seqNum,
+		blockID:       seg.blockID,
+		blockEpoch:    seg.blockEpoch,
+		blockType:     seg.blockType,
+		slotIdx:       seg.slotIdx,
+	}
+}
+
+// segVisit receives the unconsumed items of one read window of a segment and
+// runs outside s.mu.  restart is true when the segment moved to another block
+// or its RAM pages were re-sorted, and the items that earlier windows of this
+// segment gave are then out of date.  it returns true to stop the read.
+type segVisit func(items []ColdItem, restart bool) (stop bool)
+
+// liveSegMetaLocked returns the live block that owns seg, or nil when seg was
+// retired or moved to another block.  the caller holds s.mu.
+func (s *ODirectFIFOWheelStore) liveSegMetaLocked(seg *coldSegRef) *BlockMeta {
+	if seg == nil || !seg.live {
+		return nil
+	}
+	meta := s.blocks[seg.blockID]
+	if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+		(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+		return nil
+	}
+	if meta.BlockType == BlockTypeFIFOSharedSlab {
+		if int(seg.slotIdx) >= SharedSlotsPerBlock || meta.Slots[seg.slotIdx] != seg {
+			return nil
+		}
+	} else if meta.Seg != seg {
+		return nil
+	}
+	return meta
+}
+
+// pinForReadLocked takes a read pin on meta and counts one off-lock I/O.  the
+// returned func adds n to bytesRead and drops both under s.mu.  without the pin
+// a retired block can be recycled and reused while the read runs, and the read
+// returns records of another owner.  the caller holds s.mu.
+func (s *ODirectFIFOWheelStore) pinForReadLocked(meta *BlockMeta) (release func(n int64)) {
+	blockID := meta.BlockID
+	snapGen := s.resetGen
+	meta.ReadPins++
+	s.beginOffLockIOLocked()
+	return func(n int64) {
+		s.mu.Lock()
+		s.endOffLockIOLocked()
+		if s.resetGen == snapGen {
+			s.bytesRead += n
+			if m, ok := s.blocks[blockID]; ok && m == meta {
+				m.ReadPins--
+				s.maybeRecycleDeferredLocked(m)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+// readSharedSlotLocked reads the unconsumed items of one 64 KiB slot of a 0x11
+// shared slab from disk.  the caller holds s.mu, and the method releases it.
+func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldSegRef) ([]ColdItem, error) {
+	blockID := meta.BlockID
+	blockEpoch := meta.BlockEpoch
+	slotIdx := seg.slotIdx
+	consumedIdx := seg.consumedIdx
+	release := s.pinForReadLocked(meta)
+	s.mu.Unlock()
+
+	items, n, err := s.readDiskSegmentItems(blockID, blockEpoch, BlockTypeFIFOSharedSlab, slotIdx, 0)
+	release(n)
+	if err != nil || int(consumedIdx) >= len(items) {
+		return nil, err
+	}
+	return items[consumedIdx:], nil
+}
+
+// dedWindow holds the result of one bounded read of a 0x10 or 0x12 block.
+type dedWindow struct {
+	items      []ColdItem       // records at index skipIdx and later
+	anchors    []pageItemAnchor // pages whose first record the read decoded
+	nextIdx    uint32           // index of the first record after the window
+	reachedEnd bool
+}
+
+// readDedWindowLocked reads one window of a 0x10 or 0x12 block that starts at
+// page, whose first record is item baseIdx, and keeps the records from skipIdx
+// on.  an open RAM buffer is copied under s.mu for at most 64 pages plus the
+// rest of a record that spills past them.  a disk block is read in 64-page
+// chunks until the records from skipIdx on hold maxBytes, or to its last used
+// page when maxBytes is 0.  the caller holds s.mu, and the method releases it.
+func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSegRef, page uint16, baseIdx, skipIdx uint32, maxBytes int64) (dedWindow, error) {
+	if db := s.findDedicatedBufLocked(meta); db != nil {
+		chunk, err := snapshotDedicatedRAMChunkLocked(db, page, baseIdx, skipIdx, 0, 0, false)
+		s.mu.Unlock()
+		if err != nil {
+			return dedWindow{}, err
+		}
+		items, itemBaseIdx, anchors, reachedEnd, err := decodeDedicatedRAMChunk(chunk)
+		if err != nil {
+			return dedWindow{}, err
+		}
+		return dedWindow{
+			items:      items,
+			anchors:    anchors,
+			nextIdx:    itemBaseIdx + uint32(len(items)),
+			reachedEnd: reachedEnd,
+		}, nil
+	}
+
+	blockID := meta.BlockID
+	blockEpoch := meta.BlockEpoch
+	usedPages := seg.usedPages
+	if usedPages == 0 {
+		usedPages = meta.UsedPages
+	}
+	release := s.pinForReadLocked(meta)
+	s.mu.Unlock()
+
+	all, anchors, reachedEnd, n, err := s.readDiskDedicatedChunk(blockID, blockEpoch, usedPages, page, baseIdx, skipIdx, 0, maxBytes, false)
+	release(n)
+	if err != nil {
+		return dedWindow{}, err
+	}
+	w := dedWindow{
+		anchors:    anchors,
+		nextIdx:    baseIdx + uint32(len(all)),
+		reachedEnd: reachedEnd,
+	}
+	if skipIdx < w.nextIdx {
+		w.items = all
+		if skipIdx > baseIdx {
+			w.items = all[skipIdx-baseIdx:]
+		}
+	}
+	return w, nil
+}
+
+// scanValidatedSegLocked passes the unconsumed items of a live (meta, seg) pair
+// to visit.  the caller holds s.mu, and the method releases it.  a 0x10 or 0x12
+// block is read window by window from the segment read cursor, and s.mu is
+// taken again between windows.  a disk window holds at least one page of
+// records, or all records to the end of the block when readAll is true.  a
+// caller sets readAll when visit never stops the read, because each disk
+// window reads again the pages of the record that the window before it cut.
+// when hintPage is not 0, the method reads one window from hintPage, or from
+// the read cursor when it is on hintPage or a later page.  the records of a
+// window that starts at hintPage are returned without a consumed check,
+// because the index of their first record is not known.
+func (s *ODirectFIFOWheelStore) scanValidatedSegLocked(meta *BlockMeta, seg *coldSegRef, hintPage uint16, readAll, restart bool, visit segVisit) error {
+	if seg.consumedIdx >= seg.totalItems {
+		s.mu.Unlock()
+		if restart {
+			visit(nil, true)
+		}
+		return nil
+	}
+	if seg.blockType == BlockTypeFIFOSharedSlab {
+		items, err := s.readSharedSlotLocked(meta, seg)
+		if err == nil && (len(items) > 0 || restart) {
+			visit(items, restart)
+		}
+		return err
+	}
+	// a LanePriority 0x10 block is re-sorted in RAM before its first flush.  the
+	// sort moves records off the pages that their hints name.
+	if meta.BlockType == BlockTypeFIFODedicated && meta.Lane == LanePriority {
+		hintPage = 0
+	}
+
+	loc := makeSegRefLocator(seg)
+	layoutGen := seg.layoutGen
+	page, baseIdx := seg.readPage, seg.readPageBaseIdx
+	if page < 1 {
+		page, baseIdx = 1, 0
+	}
+	skipIdx := seg.consumedIdx
+	if hintPage > page {
+		page, baseIdx, skipIdx = hintPage, 0, 0
+	}
+	maxBytes := int64(PagePayloadCapacity)
+	if readAll {
+		maxBytes = 0
+	}
+	for {
+		w, err := s.readDedWindowLocked(meta, seg, page, baseIdx, skipIdx, maxBytes)
+		if err != nil {
+			return err
+		}
+		skipIdx = max(skipIdx, w.nextIdx)
+		for _, a := range w.anchors {
+			if a.pageIdx > page {
+				page, baseIdx = a.pageIdx, a.itemIdx
+			}
+		}
+		if (len(w.items) > 0 || restart) && visit(w.items, restart) {
+			return nil
+		}
+		restart = false
+		if w.reachedEnd || hintPage != 0 {
+			return nil
+		}
+
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if s.liveSegMetaLocked(seg) != meta || seg.layoutGen != layoutGen {
+			// defrag moved the segment or a sort rebuilt its pages, so the read
+			// cursor no longer matches the block and the segment is read again.
+			nseg := s.findLiveSegBySeqLocked(loc)
+			nmeta := s.liveSegMetaLocked(nseg)
+			if nmeta == nil {
+				s.mu.Unlock()
+				return nil
+			}
+			return s.scanValidatedSegLocked(nmeta, nseg, 0, readAll, true, visit)
+		}
+		if seg.consumedIdx >= seg.totalItems {
+			s.mu.Unlock()
+			return nil
+		}
+		skipIdx = max(skipIdx, seg.consumedIdx)
+	}
+}
+
+// readPinnedSegment verifies under s.mu that (blockID, blockEpoch, slotIdx)
+// refers to a live data segment and passes its unconsumed items to visit, as
+// scanValidatedSegLocked does.  hintPage is the start page of a record in a
+// 0x10 or 0x12 block, and 0 reads the whole segment.  matched false means the
+// block, epoch or slot is no longer live or does not match.
+func (s *ODirectFIFOWheelStore) readPinnedSegment(
+	vshard VShardID,
+	checkVShard bool,
+	blockID uint32,
+	blockEpoch uint64,
+	wantBlockType BlockType,
+	slotIdx uint16,
+	hintPage uint16,
+	readAll bool,
+	visit segVisit,
+) (bool, error) {
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return false, err
+	}
+	meta := s.blocks[blockID]
+	if meta == nil || meta.BlockEpoch != blockEpoch ||
+		(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+		s.mu.Unlock()
+		return false, nil
+	}
+	if checkVShard && meta.VShard != vshard {
+		s.mu.Unlock()
+		return false, nil
+	}
+	if wantBlockType != 0 && meta.BlockType != wantBlockType {
+		s.mu.Unlock()
+		return false, nil
+	}
+	if meta.BlockType != BlockTypeFIFOSharedSlab &&
+		meta.BlockType != BlockTypeFIFODedicated &&
+		meta.BlockType != BlockTypeWheelBucket {
+		s.mu.Unlock()
+		return false, nil
+	}
+
+	var seg *coldSegRef
+	if meta.BlockType == BlockTypeFIFOSharedSlab {
+		if int(slotIdx) >= SharedSlotsPerBlock {
+			s.mu.Unlock()
+			return false, nil
+		}
+		seg = meta.Slots[slotIdx]
+	} else {
+		seg = meta.Seg
+	}
+	if seg == nil || !seg.live {
+		s.mu.Unlock()
+		return false, nil
+	}
+
+	return true, s.scanValidatedSegLocked(meta, seg, hintPage, readAll, false, visit)
+}
+
+func (s *ODirectFIFOWheelStore) findLiveSegBySeqLocked(loc segRefLocator) *coldSegRef {
+	if loc.seqNum == 0 {
+		return nil
+	}
+	var segs []*coldSegRef
+	switch loc.ownerKind {
+	case SlotOwnerFIFO:
+		st := s.fifos[ptrLaneKey{vshard: loc.vshard, ptr: loc.ptr, lane: loc.lane}]
+		if st == nil {
+			return nil
+		}
+		segs = st.segs
+	case SlotOwnerWheel:
+		wb := s.wheel[wheelBucketKey{vshard: loc.vshard, level: loc.wheelLevel, bucketTimeSec: loc.bucketTimeSec}]
+		if wb == nil {
+			return nil
+		}
+		segs = wb.segs
+	default:
+		return nil
+	}
+	for _, seg := range segs {
+		if seg.live && seg.seqNum == loc.seqNum {
+			return seg
+		}
+	}
+	return nil
+}
+
+// readSegmentWithDefragRetry passes the unconsumed items of the segment at loc
+// to visit.  if a concurrent DefragStep retired the old block or slot before
+// the read, it finds the replacement segment with the same loc.seqNum under
+// s.mu and reads that one.  readAll is passed to scanValidatedSegLocked.
+func (s *ODirectFIFOWheelStore) readSegmentWithDefragRetry(loc segRefLocator, readAll bool, visit segVisit) (bool, error) {
+	matched, err := s.readPinnedSegment(loc.vshard, true, loc.blockID, loc.blockEpoch, loc.blockType, loc.slotIdx, 0, readAll, visit)
+	if err != nil || matched || loc.seqNum == 0 {
+		return matched, err
+	}
+
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return false, err
+	}
+	seg := s.findLiveSegBySeqLocked(loc)
+	meta := s.liveSegMetaLocked(seg)
+	if meta == nil {
+		s.mu.Unlock()
+		return false, nil
+	}
+	return true, s.scanValidatedSegLocked(meta, seg, 0, readAll, false, visit)
+}
+
+// readSegmentItems returns every unconsumed item of the segment at loc.
+func (s *ODirectFIFOWheelStore) readSegmentItems(loc segRefLocator) ([]ColdItem, bool, error) {
+	var out []ColdItem
+	matched, err := s.readSegmentWithDefragRetry(loc, true, func(items []ColdItem, restart bool) bool {
+		if restart {
+			out = out[:0]
+		}
+		out = append(out, items...)
+		return false
+	})
+	return out, matched, err
+}
+
+type ramInspectSnap struct {
+	stream        []byte
+	consumedIdx   uint32
+	maxEnqueueLSN uint64
+}
+
+type diskSegTarget struct {
+	loc           segRefLocator
+	maxEnqueueLSN uint64
+}
+
+func hintMatchesSeg(hint ColdLocHint, seg *coldSegRef) bool {
+	if !hint.Valid || seg == nil {
+		return false
+	}
+	if seg.blockID != hint.BlockID || seg.blockEpoch != hint.BlockEpoch {
+		return false
+	}
+	if hint.BlockType != 0 && seg.blockType != hint.BlockType {
+		return false
+	}
+	// For 0x11 shared slabs, SlotOrPage identifies the 64 KiB slot index.
+	// For 0x10/0x12 dedicated blocks, SlotOrPage records the startPage within the
+	// block while the entire block is one coldSegRef (meta.Seg).
+	if seg.blockType == BlockTypeFIFOSharedSlab && seg.slotIdx != hint.SlotOrPage {
+		return false
+	}
+	return true
+}
+
+// ReadItemAt looks up a specific item (by itemIDHash + enqueueLSN) in cold
+// storage using its ColdLocHint (and falling back to the pointer's open RAM
+// staging slab, dedicated RAM buffer, or live segments when hint is unset or
+// RAM-staged). Returns (item, true, nil) if found, (zero, false, nil) if not
+// found or retired. Never advances read cursors or mutates block state.
+//
+// mutLSN is the effective LSN of the current copy of the item, and atMS is its
+// due time.  with mutLSN set, copies with a lower effective LSN do not match,
+// and the search stops at the first match.  with atMS set, the wheel search
+// reads one bucket per level.  0 means unknown for both.
+func (s *ODirectFIFOWheelStore) ReadItemAt(
+	ctx context.Context,
+	vshard VShardID,
+	ptr PointerHash,
+	itemIDHash uint64,
+	enqueueLSN uint64,
+	mutLSN uint64,
+	atMS int64,
+	hint ColdLocHint,
+) (ColdItem, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ColdItem{}, false, err
+	}
+
+	q := itemLookup{
+		itemIDHash: itemIDHash,
+		enqueueLSN: enqueueLSN,
+		mutLSN:     mutLSN,
+		atMS:       atMS,
+	}
+	var skipHint ColdLocHint
+
+	// Fast path: direct O(1) lookup via ColdLocHint when block & epoch match.
+	// for a 0x10 or 0x12 block, SlotOrPage is the page where the record starts.
+	if hint.Valid {
+		var best ColdItem
+		found := false
+		matched, err := s.readPinnedSegment(vshard, true, hint.BlockID, hint.BlockEpoch, hint.BlockType, hint.SlotOrPage, hint.SlotOrPage, false,
+			func(items []ColdItem, _ bool) bool {
+				best, found = q.pick(items, best, found)
+				return q.done(found)
+			})
+		if err != nil {
+			return ColdItem{}, false, err
+		}
+		if found {
+			return best, true, nil
+		}
+		if matched {
+			// Item was not in the hinted live segment (e.g., AdvanceWheel partially
+			// promoted it into L0 while the source wheel block stayed live). Fall
+			// through to FIFO/wheel fallbacks, skipping the already-read segment.
+			skipHint = hint
+		}
+	}
+
+	// Fallback path: scan (vshard, ptr) open RAM staging slabs, dedicated RAM
+	// buffers, and live segments across both LanePriority and LaneNormal.
+	best, found, err := s.readFallbackFIFO(ctx, vshard, ptr, q, skipHint)
+	if err != nil {
+		return ColdItem{}, false, err
+	}
+	if q.done(found) {
+		return best, true, nil
+	}
+
+	// Wheel fallback when hint is unset or points to an unspecified / wheel /
+	// shared-slab block. Pass FIFO's (best, found) into readFallbackWheel so a
+	// newer mutated copy in the cold wheel beats a stale cold-FIFO copy while
+	// older wheel buckets/segments are pruned via maxEnqueueLSN without I/O.
+	if !hint.Valid || hint.BlockType == 0 || hint.BlockType == BlockTypeWheelBucket || hint.BlockType == BlockTypeFIFOSharedSlab {
+		return s.readFallbackWheel(ctx, vshard, q, skipHint, best, found)
+	}
+
+	return best, found, nil
+}
+
+func (s *ODirectFIFOWheelStore) readFallbackFIFO(
+	ctx context.Context,
+	vshard VShardID,
+	ptr PointerHash,
+	q itemLookup,
+	skipHint ColdLocHint,
+) (ColdItem, bool, error) {
+	var ramSnaps []ramInspectSnap
+	var diskTargets []diskSegTarget
+
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return ColdItem{}, false, err
+	}
+	for _, lane := range [2]LaneID{LanePriority, LaneNormal} {
+		st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+		if st == nil {
+			continue
+		}
+		if st.staging != nil && !st.staging.detached && st.staging.consumedIdx < st.staging.itemCount {
+			if !q.prunes(st.staging.maxEnqueueLSN) {
+				if raw, cidx := snapshotStagingRAMStreamLocked(st.staging); len(raw) > 0 {
+					ramSnaps = append(ramSnaps, ramInspectSnap{
+						stream:        raw,
+						consumedIdx:   cidx,
+						maxEnqueueLSN: st.staging.maxEnqueueLSN,
+					})
+				}
+			}
+		}
+		for _, seg := range st.segs {
+			if !seg.live || seg.consumedIdx >= seg.totalItems {
+				continue
+			}
+			if skipHint.Valid && hintMatchesSeg(skipHint, seg) {
+				continue
+			}
+			if q.prunes(seg.maxEnqueueLSN) {
+				continue
+			}
+			meta := s.blocks[seg.blockID]
+			if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+				(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+				continue
+			}
+			diskTargets = append(diskTargets, diskSegTarget{
+				loc:           makeSegRefLocator(seg),
+				maxEnqueueLSN: seg.maxEnqueueLSN,
+			})
+		}
+	}
+	s.mu.Unlock()
+
+	return s.searchInspectTargets(ctx, ramSnaps, diskTargets, q, ColdItem{}, false)
+}
+
+func (s *ODirectFIFOWheelStore) readFallbackWheel(
+	ctx context.Context,
+	vshard VShardID,
+	q itemLookup,
+	skipHint ColdLocHint,
+	best ColdItem,
+	found bool,
+) (ColdItem, bool, error) {
+	type bucketEntry struct {
+		key    wheelBucketKey
+		maxLSN uint64
+	}
+
+	var bestEffLSN uint64
+	if found {
+		bestEffLSN = effectiveItemLSN(best)
+	}
+
+	// Scan wheel levels strictly in cascade order (L3 -> L2 -> L1 -> L0),
+	// snapshotting each level's buckets right before scanning it. Because
+	// AdvanceWheel only ever cascades items downward (L3 -> L2 -> L1 -> L0),
+	// any item cascaded out of level L during level L's scan is guaranteed to
+	// appear when lower levels are snapshotted next.
+	for _, level := range [4]uint8{WheelLevelL3, WheelLevelL2, WheelLevelL1, WheelLevelL0} {
+		if err := ctx.Err(); err != nil {
+			return ColdItem{}, false, err
+		}
+
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return ColdItem{}, false, err
+		}
+		if len(s.wheel) == 0 {
+			s.mu.Unlock()
+			return best, found, nil
+		}
+		var entries []bucketEntry
+		addBucket := func(wk wheelBucketKey, wb *wheelBucketState) {
+			var maxLSN uint64
+			hasLive := false
+			hasUnknownLSN := false
+			if wb.staging != nil && !wb.staging.detached && wb.staging.consumedIdx < wb.staging.itemCount {
+				hasLive = true
+				if wb.staging.maxEnqueueLSN == 0 {
+					hasUnknownLSN = true
+				} else if wb.staging.maxEnqueueLSN > maxLSN {
+					maxLSN = wb.staging.maxEnqueueLSN
+				}
+			}
+			for _, seg := range wb.segs {
+				if seg.live && seg.consumedIdx < seg.totalItems {
+					hasLive = true
+					if seg.maxEnqueueLSN == 0 {
+						hasUnknownLSN = true
+					} else if seg.maxEnqueueLSN > maxLSN {
+						maxLSN = seg.maxEnqueueLSN
+					}
+				}
+			}
+			if !hasLive {
+				return
+			}
+			if hasUnknownLSN {
+				maxLSN = 0
+			}
+			if q.prunes(maxLSN) {
+				return
+			}
+			if found && maxLSN != 0 && maxLSN <= bestEffLSN {
+				return
+			}
+			entries = append(entries, bucketEntry{key: wk, maxLSN: maxLSN})
+		}
+		if q.atMS != 0 {
+			// each level files an item under the bucket for its AtMS, so one map
+			// lookup per level finds the only bucket that can hold it.
+			wk := wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bucketTimeSecFor(level, q.atMS)}
+			if wb := s.wheel[wk]; wb != nil {
+				addBucket(wk, wb)
+			}
+		} else {
+			for wk, wb := range s.wheel {
+				if wk.vshard != vshard || wk.level != level || wb == nil {
+					continue
+				}
+				addBucket(wk, wb)
+			}
+		}
+		s.mu.Unlock()
+
+		if len(entries) == 0 {
+			continue
+		}
+
+		// Visit buckets with highest maxEnqueueLSN first so newer mutated copies are
+		// found early and older buckets can be pruned without disk I/O.
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].maxLSN != entries[j].maxLSN {
+				return entries[i].maxLSN > entries[j].maxLSN
+			}
+			return entries[i].key.bucketTimeSec < entries[j].key.bucketTimeSec
+		})
+
+		// Snapshot and search one bucket at a time so s.mu is never held across
+		// copying all wheel buckets in RAM and cancellation is checked per bucket.
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return ColdItem{}, false, err
+			}
+			if found && entry.maxLSN != 0 && entry.maxLSN <= bestEffLSN {
+				continue
+			}
+
+			var ramSnaps []ramInspectSnap
+			var diskTargets []diskSegTarget
+
+			s.mu.Lock()
+			if err := s.checkOpenLocked(); err != nil {
+				s.mu.Unlock()
+				return ColdItem{}, false, err
+			}
+			wb := s.wheel[entry.key]
+			if wb != nil {
+				if wb.staging != nil && !wb.staging.detached && wb.staging.consumedIdx < wb.staging.itemCount {
+					maxLSN := wb.staging.maxEnqueueLSN
+					if !q.prunes(maxLSN) && (!found || maxLSN == 0 || maxLSN > bestEffLSN) {
+						if raw, cidx := snapshotStagingRAMStreamLocked(wb.staging); len(raw) > 0 {
+							ramSnaps = append(ramSnaps, ramInspectSnap{
+								stream:        raw,
+								consumedIdx:   cidx,
+								maxEnqueueLSN: maxLSN,
+							})
+						}
+					}
+				}
+				for _, seg := range wb.segs {
+					if !seg.live || seg.consumedIdx >= seg.totalItems {
+						continue
+					}
+					if skipHint.Valid && hintMatchesSeg(skipHint, seg) {
+						continue
+					}
+					if q.prunes(seg.maxEnqueueLSN) {
+						continue
+					}
+					if found && seg.maxEnqueueLSN != 0 && seg.maxEnqueueLSN <= bestEffLSN {
+						continue
+					}
+					meta := s.blocks[seg.blockID]
+					if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+						(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+						continue
+					}
+					diskTargets = append(diskTargets, diskSegTarget{
+						loc:           makeSegRefLocator(seg),
+						maxEnqueueLSN: seg.maxEnqueueLSN,
+					})
+				}
+			}
+			s.mu.Unlock()
+
+			if len(ramSnaps) == 0 && len(diskTargets) == 0 {
+				continue
+			}
+			var err error
+			best, found, err = s.searchInspectTargets(ctx, ramSnaps, diskTargets, q, best, found)
+			if err != nil {
+				return ColdItem{}, false, err
+			}
+			if q.done(found) {
+				return best, true, nil
+			}
+			if found {
+				bestEffLSN = effectiveItemLSN(best)
+			}
+		}
+	}
+
+	return best, found, nil
+}
+
+// searchInspectTargets searches ramSnaps first and diskTargets after them and
+// returns the matching item with the highest effectiveItemLSN, so a stale
+// pre-mutation copy in an older segment can never shadow a live mutated copy.
+// with q.mutLSN set, the disk targets are read oldest first and the search
+// stops at the first match, so the head item of a long FIFO costs one segment
+// read.  without it, they are read newest first so a found copy prunes every
+// older target.
+func (s *ODirectFIFOWheelStore) searchInspectTargets(
+	ctx context.Context,
+	ramSnaps []ramInspectSnap,
+	diskTargets []diskSegTarget,
+	q itemLookup,
+	best ColdItem,
+	found bool,
+) (ColdItem, bool, error) {
+	var bestEffLSN uint64
+	if found {
+		bestEffLSN = effectiveItemLSN(best)
+	}
+	oldestFirst := q.mutLSN != 0
+
+	if len(ramSnaps) > 1 {
+		sort.Slice(ramSnaps, func(i, j int) bool {
+			return ramSnaps[i].maxEnqueueLSN > ramSnaps[j].maxEnqueueLSN
+		})
+	}
+	for _, snap := range ramSnaps {
+		if err := ctx.Err(); err != nil {
+			return ColdItem{}, false, err
+		}
+		if found && snap.maxEnqueueLSN != 0 && snap.maxEnqueueLSN <= bestEffLSN {
+			continue
+		}
+		items, err := decodeStagingSnap(snap.stream, snap.consumedIdx)
+		if err != nil {
+			return ColdItem{}, false, err
+		}
+		best, found = q.pick(items, best, found)
+		if q.done(found) {
+			return best, true, nil
+		}
+		if found {
+			bestEffLSN = effectiveItemLSN(best)
+		}
+	}
+
+	if len(diskTargets) > 1 {
+		sort.Slice(diskTargets, func(i, j int) bool {
+			a, b := diskTargets[i], diskTargets[j]
+			if oldestFirst {
+				a, b = b, a
+			}
+			if a.maxEnqueueLSN != b.maxEnqueueLSN {
+				return a.maxEnqueueLSN > b.maxEnqueueLSN
+			}
+			return a.loc.seqNum > b.loc.seqNum
+		})
+	}
+	for _, tgt := range diskTargets {
+		if err := ctx.Err(); err != nil {
+			return ColdItem{}, false, err
+		}
+		if found && tgt.maxEnqueueLSN != 0 && tgt.maxEnqueueLSN <= bestEffLSN {
+			continue
+		}
+		_, err := s.readSegmentWithDefragRetry(tgt.loc, !oldestFirst, func(items []ColdItem, _ bool) bool {
+			best, found = q.pick(items, best, found)
+			return q.done(found)
+		})
+		if err != nil {
+			return ColdItem{}, false, err
+		}
+		if q.done(found) {
+			return best, true, nil
+		}
+		if found {
+			bestEffLSN = effectiveItemLSN(best)
+		}
+	}
+
+	return best, found, nil
+}
+
+type peekSource struct {
+	isRAM       bool
+	ramStream   []byte
+	consumedIdx uint32
+	loc         segRefLocator
+	minAtMS     int64
+	seqNum      uint64
+	// sorted is true when the unconsumed records of the segment are in
+	// (AtMS, ItemIDHash) order, so a LanePriority peek stops reading it after
+	// maxItems accepted items.
+	sorted bool
+}
+
+func rangeOverlaps(minAtMS, maxAtMS, fromMS, untilMS int64) bool {
+	if untilMS != 0 && minAtMS != EmptyWatermarkMS && minAtMS > untilMS {
+		return false
+	}
+	if fromMS != 0 && maxAtMS != math.MinInt64 && maxAtMS < fromMS {
+		return false
+	}
+	return true
+}
+
+// PeekFIFO non-destructively reads up to maxItems live (non-canceled) items
+// for (vshard, ptr, lane) whose AtMS falls within [fromMS, untilMS] (0 means
+// unbounded on either end) without advancing read cursors or mutating block
+// state. For LanePriority, returned items are ordered by (AtMS, ItemIDHash).
+// items that isCanceled rejects do not count toward maxItems.
+func (s *ODirectFIFOWheelStore) PeekFIFO(
+	ctx context.Context,
+	vshard VShardID,
+	ptr PointerHash,
+	lane LaneID,
+	fromMS, untilMS int64,
+	maxItems int,
+	isCanceled func(item ColdItem) bool,
+) ([]ColdItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if lane != LanePriority && lane != LaneNormal {
+		return nil, fmt.Errorf("%w: invalid lane %d", ErrInvalidArg, lane)
+	}
+	if maxItems <= 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var sources []peekSource
+
+	// Step 1: Under s.mu, snapshot live segment descriptors and copy only small
+	// (<= 64 KiB) RAM staging bytes. step 2 reads open 4 MiB dedicated buffers
+	// through readSegmentWithDefragRetry, which copies at most 64 pages under
+	// s.mu at a time.
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if fromMS != 0 && untilMS != 0 && fromMS > untilMS {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+	if st == nil {
+		s.mu.Unlock()
+		return nil, nil
+	}
+
+	sources = make([]peekSource, 0, len(st.segs)+1)
+	for _, seg := range st.segs {
+		if !seg.live || seg.consumedIdx >= seg.totalItems {
+			continue
+		}
+		meta := s.blocks[seg.blockID]
+		if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+			(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+			continue
+		}
+		if !rangeOverlaps(seg.minAtMS, seg.maxAtMS, fromMS, untilMS) {
+			continue
+		}
+		// a LanePriority 0x10 block is sorted on disk, and in RAM until an
+		// out-of-order append sets sortedDirty.
+		ramDirty := st.dedicated != nil && st.dedicated.seg == seg && st.dedicated.sortedDirty
+		sources = append(sources, peekSource{
+			isRAM:   false,
+			loc:     makeSegRefLocator(seg),
+			minAtMS: seg.minAtMS,
+			seqNum:  seg.seqNum,
+			sorted:  seg.blockType == BlockTypeFIFODedicated && !ramDirty,
+		})
+	}
+
+	if st.staging != nil && !st.staging.detached && st.staging.consumedIdx < st.staging.itemCount {
+		if rangeOverlaps(st.staging.minAtMS, st.staging.maxAtMS, fromMS, untilMS) {
+			if raw, cidx := snapshotStagingRAMStreamLocked(st.staging); len(raw) > 0 {
+				sources = append(sources, peekSource{
+					isRAM:       true,
+					ramStream:   raw,
+					consumedIdx: cidx,
+					minAtMS:     st.staging.minAtMS,
+					seqNum:      math.MaxUint64,
+				})
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if len(sources) == 0 {
+		return nil, nil
+	}
+
+	// For LanePriority, order candidate segments by (minAtMS, seqNum) so we can
+	// stop reading once remaining segments cannot enter the top maxItems.
+	if lane == LanePriority && len(sources) > 1 {
+		sort.Slice(sources, func(i, j int) bool {
+			if sources[i].minAtMS != sources[j].minAtMS {
+				return sources[i].minAtMS < sources[j].minAtMS
+			}
+			return sources[i].seqNum < sources[j].seqNum
+		})
+	}
+
+	// Step 2: Strictly outside s.mu and outside activeOffLockIO, decode each
+	// source, apply [fromMS, untilMS] filtering, and invoke isCanceled.
+	initCap := maxItems
+	if initCap > 256 {
+		initCap = 256
+	}
+	out := make([]ColdItem, 0, initCap)
+	for _, src := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		if lane == LanePriority && len(out) >= maxItems {
+			sort.Slice(out, func(i, j int) bool { return comparePriorityItems(out[i], out[j]) })
+			if len(out) > maxItems {
+				clear(out[maxItems:])
+				out = out[:maxItems]
+			}
+			if src.minAtMS != EmptyWatermarkMS && src.minAtMS > out[maxItems-1].AtMS {
+				break
+			}
+		}
+
+		segStart := len(out)
+		full := false
+		accept := func(items []ColdItem) (stop bool) {
+			for _, it := range items {
+				if fromMS != 0 && it.AtMS < fromMS {
+					continue
+				}
+				if untilMS != 0 && it.AtMS > untilMS {
+					continue
+				}
+				if isCanceled != nil && isCanceled(it) {
+					continue
+				}
+				out = append(out, it)
+				if lane == LaneNormal && len(out) >= maxItems {
+					full = true
+					return true
+				}
+				if lane == LanePriority && src.sorted && len(out)-segStart >= maxItems {
+					return true
+				}
+			}
+			return false
+		}
+		if src.isRAM {
+			items, err := decodeStagingSnap(src.ramStream, src.consumedIdx)
+			if err != nil {
+				return nil, err
+			}
+			accept(items)
+		} else {
+			readAll := lane == LanePriority && !src.sorted
+			_, err := s.readSegmentWithDefragRetry(src.loc, readAll, func(items []ColdItem, restart bool) bool {
+				if restart {
+					clear(out[segStart:])
+					out = out[:segStart]
+				}
+				return accept(items)
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if full {
+			return out, nil
+		}
+	}
+
+	if lane == LanePriority && len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool { return comparePriorityItems(out[i], out[j]) })
+	}
+	if len(out) > maxItems {
+		clear(out[maxItems:])
+		out = out[:maxItems]
+	}
+	if cap(out) > len(out)*2 && cap(out) > 256 {
+		shrunk := make([]ColdItem, len(out))
+		copy(shrunk, out)
+		out = shrunk
+	}
+	return out, nil
+}
+
+type posSegSource struct {
+	lane          LaneID
+	isStaging     bool
+	ramStream     []byte
+	consumedIdx   uint32
+	liveCount     int64
+	maxEnqueueLSN uint64
+	minAtMS       int64
+	maxAtMS       int64
+	seqNum        uint64
+	loc           segRefLocator
+}
+
+// snapshotFIFOPositionSourcesLocked collects live FIFO segments for (vshard, ptr)
+// (LanePriority followed by LaneNormal). Open 4 MiB dedicated buffers are NOT
+// copied under s.mu here; readSegmentItems copies them later, at most 64 pages
+// per s.mu acquisition.
+// LanePriority staging slabs (<= 64 KiB) are always snapshotted so cross-segment
+// AtMS overlap comparisons have consistent RAM bytes. Caller holds s.mu.
+func (s *ODirectFIFOWheelStore) snapshotFIFOPositionSourcesLocked(
+	vshard VShardID,
+	ptr PointerHash,
+	enqueueLSN uint64,
+	hint ColdLocHint,
+	useHint bool,
+) ([]posSegSource, int) {
+	var sources []posSegSource
+	hintIdx := -1
+
+	for _, lane := range [2]LaneID{LanePriority, LaneNormal} {
+		st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+		if st == nil {
+			continue
+		}
+		for _, seg := range st.segs {
+			if !seg.live || seg.consumedIdx >= seg.totalItems {
+				continue
+			}
+			meta := s.blocks[seg.blockID]
+			if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+				(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+				continue
+			}
+			if useHint && hintIdx < 0 && hintMatchesSeg(hint, seg) {
+				hintIdx = len(sources)
+			}
+			sources = append(sources, posSegSource{
+				lane:          lane,
+				isStaging:     false,
+				consumedIdx:   seg.consumedIdx,
+				liveCount:     int64(seg.totalItems - seg.consumedIdx),
+				maxEnqueueLSN: seg.maxEnqueueLSN,
+				minAtMS:       seg.minAtMS,
+				maxAtMS:       seg.maxAtMS,
+				seqNum:        seg.seqNum,
+				loc:           makeSegRefLocator(seg),
+			})
+		}
+
+		if st.staging != nil && !st.staging.detached && st.staging.consumedIdx < st.staging.itemCount {
+			src := posSegSource{
+				lane:          lane,
+				isStaging:     true,
+				consumedIdx:   st.staging.consumedIdx,
+				liveCount:     int64(st.staging.itemCount - st.staging.consumedIdx),
+				maxEnqueueLSN: st.staging.maxEnqueueLSN,
+				minAtMS:       st.staging.minAtMS,
+				maxAtMS:       st.staging.maxAtMS,
+				seqNum:        math.MaxUint64,
+			}
+			needCopy := lane == LanePriority ||
+				(hintIdx < 0 && (enqueueLSN == 0 || st.staging.maxEnqueueLSN == 0 || enqueueLSN <= st.staging.maxEnqueueLSN))
+			if needCopy {
+				raw, cidx := snapshotStagingRAMStreamLocked(st.staging)
+				src.ramStream = raw
+				src.consumedIdx = cidx
+			}
+			sources = append(sources, src)
+		}
+	}
+
+	return sources, hintIdx
+}
+
+func (s *ODirectFIFOWheelStore) readPosSegItems(src posSegSource) ([]ColdItem, bool, error) {
+	if src.isStaging {
+		if len(src.ramStream) == 0 {
+			return nil, false, nil
+		}
+		items, err := decodeStagingSnap(src.ramStream, src.consumedIdx)
+		if err != nil {
+			return nil, false, err
+		}
+		return items, true, nil
+	}
+	return s.readSegmentItems(src.loc)
+}
+
+func (s *ODirectFIFOWheelStore) scanPosSegSource(
+	src posSegSource,
+	itemIDHash uint64,
+	enqueueLSN uint64,
+	isCanceled func(item ColdItem) bool,
+) (target ColdItem, inSegAhead int64, nonCanceledTotal int64, found bool, err error) {
+	items, matched, err := s.readPosSegItems(src)
+	if err != nil || !matched {
+		return ColdItem{}, 0, 0, false, err
+	}
+	if src.lane == LanePriority {
+		sortPriorityIfNeeded(items)
+	}
+	var count int64
+	for _, it := range items {
+		// Evaluate isCanceled before matchColdItem so stale pre-mutation copies
+		// (older LastMutLSN) are skipped instead of falsely matching or counting.
+		if isCanceled != nil && isCanceled(it) {
+			continue
+		}
+		if matchColdItem(it, itemIDHash, enqueueLSN) {
+			return it, count, count, true, nil
+		}
+		count++
+	}
+	return ColdItem{}, 0, count, false, nil
+}
+
+// computeLanePriorityAhead computes the global count of items strictly ahead of
+// targetIt across all LanePriority sources under PopFIFO's global
+// (AtMS, ItemIDHash) priority ordering, reading only segments whose
+// [minAtMS, maxAtMS] range overlaps targetIt.AtMS.
+func (s *ODirectFIFOWheelStore) computeLanePriorityAhead(
+	ctx context.Context,
+	sources []posSegSource,
+	matchIdx int,
+	targetIt ColdItem,
+	inSegAhead int64,
+	isCanceled func(item ColdItem) bool,
+) (ahead int64, exact bool, err error) {
+	ahead = inSegAhead
+	exact = true
+	for i, other := range sources {
+		if i == matchIdx || other.lane != LanePriority || other.liveCount <= 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		hasBounds := other.minAtMS != EmptyWatermarkMS && other.maxAtMS != math.MinInt64
+		if hasBounds && other.maxAtMS < targetIt.AtMS {
+			ahead += other.liveCount
+			if isCanceled != nil {
+				exact = false
+			}
+			continue
+		}
+		if hasBounds && other.minAtMS > targetIt.AtMS {
+			continue
+		}
+		items, matched, err := s.readPosSegItems(other)
+		if err != nil {
+			return 0, false, err
+		}
+		if !matched {
+			continue
+		}
+		for _, it := range items {
+			if isCanceled != nil && isCanceled(it) {
+				continue
+			}
+			if comparePriorityItems(it, targetIt) {
+				ahead++
+			}
+		}
+	}
+	return ahead, exact, nil
+}
+
+// EstimatePositionFIFO returns the number of unconsumed, non-canceled items
+// strictly ahead of (itemIDHash, enqueueLSN) in (vshard, ptr)'s cold FIFO
+// queues (LanePriority followed by LaneNormal).
+//
+// For LaneNormal targets, it sums live item counts of preceding segments in
+// O(segments) from RAM metadata (zero disk I/O for preceding segments) and
+// reads only the target segment. For LanePriority targets, it evaluates global
+// (AtMS, ItemIDHash) ordering across all LanePriority segments, using RAM
+// [minAtMS, maxAtMS] bounds for disjoint segments and reading only segments
+// overlapping target.AtMS.
+func (s *ODirectFIFOWheelStore) EstimatePositionFIFO(
+	ctx context.Context,
+	vshard VShardID,
+	ptr PointerHash,
+	itemIDHash uint64,
+	enqueueLSN uint64,
+	hint ColdLocHint,
+	isCanceled func(item ColdItem) bool,
+) (ahead int64, exact bool, found bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, false, err
+	}
+
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return 0, false, false, err
+	}
+	sources, hintIdx := s.snapshotFIFOPositionSourcesLocked(vshard, ptr, enqueueLSN, hint, hint.Valid)
+	s.mu.Unlock()
+	if len(sources) == 0 {
+		return 0, false, false, nil
+	}
+
+	// Fast path: hint matched a live segment.
+	if hintIdx >= 0 {
+		targetIt, inSegAhead, _, ok, err := s.scanPosSegSource(sources[hintIdx], itemIDHash, enqueueLSN, isCanceled)
+		if err != nil {
+			return 0, false, false, err
+		}
+		if ok {
+			if sources[hintIdx].lane == LanePriority {
+				prioAhead, prioExact, err := s.computeLanePriorityAhead(ctx, sources, hintIdx, targetIt, inSegAhead, isCanceled)
+				if err != nil {
+					return 0, false, false, err
+				}
+				return prioAhead, prioExact, true, nil
+			}
+			var earlierCount int64
+			for i := 0; i < hintIdx; i++ {
+				earlierCount += sources[i].liveCount
+			}
+			isExact := earlierCount == 0 || isCanceled == nil
+			return earlierCount + inSegAhead, isExact, true, nil
+		}
+		// Hinted segment didn't contain a live match (e.g., stale hint or
+		// pre-mutation copy skipped by isCanceled); fall back to full scan.
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return 0, false, false, err
+		}
+		sources, _ = s.snapshotFIFOPositionSourcesLocked(vshard, ptr, enqueueLSN, ColdLocHint{}, false)
+		s.mu.Unlock()
+	}
+
+	// Fallback path: scan segments in lane order, skipping segments whose
+	// maxEnqueueLSN < enqueueLSN using RAM metadata alone (0 disk I/O).
+	var totalAhead int64
+	allExact := true
+	for idx, src := range sources {
+		if err := ctx.Err(); err != nil {
+			return 0, false, false, err
+		}
+		if enqueueLSN != 0 && src.maxEnqueueLSN != 0 && enqueueLSN > src.maxEnqueueLSN {
+			totalAhead += src.liveCount
+			if isCanceled != nil && src.liveCount > 0 {
+				allExact = false
+			}
+			continue
+		}
+		targetIt, inSegAhead, nonCanceledTotal, ok, err := s.scanPosSegSource(src, itemIDHash, enqueueLSN, isCanceled)
+		if err != nil {
+			return 0, false, false, err
+		}
+		if ok {
+			if src.lane == LanePriority {
+				prioAhead, prioExact, err := s.computeLanePriorityAhead(ctx, sources, idx, targetIt, inSegAhead, isCanceled)
+				if err != nil {
+					return 0, false, false, err
+				}
+				return prioAhead, prioExact, true, nil
+			}
+			return totalAhead + inSegAhead, allExact, true, nil
+		}
+		totalAhead += nonCanceledTotal
+	}
+	return 0, false, false, nil
+}

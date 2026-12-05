@@ -32,10 +32,37 @@ var KeysPerFunctionBinLabels = [16]string{
 
 // TopKOptions configures Table.TelemetrySnapshot.
 type TopKOptions struct {
-	// TopN limits each returned Top-K list (defaults to 20, capped at 100).
+	// TopN limits each returned Top-K list (defaults to 20, capped at 100;
+	// bucket rankings default to 16 when TopN <= 0).
 	TopN int
 	// FilterAccount optionally restricts returned entries to Scope.L1 == FilterAccount.
 	FilterAccount *[16]byte
+	// FilterScope optionally restricts bucket rankings to pointers matching
+	// FilterScope at FilterLevel (ScopeLevelL1..ScopeLevelL4). Zero means all.
+	FilterScope *ScopePath
+	FilterLevel uint8
+}
+
+// BucketRankingEntry is one active queue bucket (pointer) in the live Top-K
+// depth, cardinality, or burndown rankings.
+type BucketRankingEntry struct {
+	Pointer        PointerKey
+	Depth          int64
+	HotCount       int64
+	L0Count        int64
+	ColdCount      int64
+	InProgCount    int64
+	Parked         bool
+	ParkWakeAtMS   int64
+	NextAtMS       int64
+	EstCardinality float64
+	TopKeys        []TopKeyEntry
+	TotalObserved  uint64
+	MeanExecTimeMS float64
+	CompletionRate float64
+	EstBurndownSec float64
+	BurndownKnown  bool
+	BurndownSource string
 }
 
 // AccountTrafficEntry is one account (Scope.L1) in the rolling Top-K sketch.
@@ -226,6 +253,11 @@ type TopKSnapshot struct {
 	TopFunctions   []FunctionTrafficEntry
 	TopHotKeys     []HotKeyEntry
 	TopDeadClients []ClientTrafficEntry
+
+	// Live per-bucket Top-K rankings:
+	TopBucketsByDepth       []BucketRankingEntry
+	TopBucketsByCardinality []BucketRankingEntry
+	TopBucketsByBurndown    []BucketRankingEntry
 
 	// Little's Law (L = λ · W) per Env (Scope.L2) and per Function (Scope.L4):
 	EnvLittlesLaw      []LittlesLawMetrics
@@ -532,20 +564,335 @@ func log16Bin(v int64) int {
 	return b
 }
 
-// telemetryTracker maintains rolling 5-10m half-window sketches, latency
-// histograms, and Little's Law accumulators in pure DRAM (0 WAL/NVMe).
+type trackedClient struct {
+	key               clientKey
+	confirmedDeaths   uint64
+	provisionalDeaths uint64
+	staleTokenRejects uint64
+	activeLeases      int64
+	lastDeathAtMS     int64
+
+	// Intrusive idle-only LRU list (linked iff activeLeases <= 0).
+	// idleClientHead = MRU idle, idleClientTail = LRU idle (O(1) eviction victim).
+	idlePrev *trackedClient
+	idleNext *trackedClient
+	inIdle   bool
+}
+
+// telemetryTracker maintains all pure-DRAM observability state (rolling 5-10m
+// half-window sketches, latency histograms, Little's Law accumulators, per-L4
+// group sketches, and client death/zombie state) under a single leaf mutex
+// (0 WAL/NVMe, never acquires any other lock while held).
 type telemetryTracker struct {
 	mu         sync.Mutex
 	cur        *telemetryHalfWindow
 	prev       *telemetryHalfWindow
 	curStartMS int64
 	hasPrev    bool
+
+	// Per-GroupScope (L4) observability sketches, bounded to maxSketchGroups
+	// via O(1) intrusive LRU eviction of idle (backlog <= 0) groups.
+	groups        map[[16]byte]*groupSketch
+	idleGroupHead *groupSketch
+	idleGroupTail *groupSketch
+
+	// Per-client death, provisional expiry, and zombie rejection telemetry,
+	// bounded to maxTrackedClients via O(1) intrusive LRU eviction of idle
+	// (activeLeases <= 0) entries, keyed by fixed-size clientKey (0 allocs).
+	topDead            SpaceSavingTopK
+	topProvisionalDead SpaceSavingTopK
+	topZombie          SpaceSavingTopK
+	clients            map[clientKey]*trackedClient
+	idleClientHead     *trackedClient
+	idleClientTail     *trackedClient
 }
 
 func newTelemetryTracker() *telemetryTracker {
 	return &telemetryTracker{
-		cur:  newTelemetryHalfWindow(),
-		prev: newTelemetryHalfWindow(),
+		cur:     newTelemetryHalfWindow(),
+		prev:    newTelemetryHalfWindow(),
+		groups:  make(map[[16]byte]*groupSketch),
+		clients: make(map[clientKey]*trackedClient),
+	}
+}
+
+func (tt *telemetryTracker) unlinkIdleGroupLocked(gs *groupSketch) {
+	if !gs.inIdle {
+		return
+	}
+	if gs.idlePrev != nil {
+		gs.idlePrev.idleNext = gs.idleNext
+	} else if tt.idleGroupHead == gs {
+		tt.idleGroupHead = gs.idleNext
+	}
+	if gs.idleNext != nil {
+		gs.idleNext.idlePrev = gs.idlePrev
+	} else if tt.idleGroupTail == gs {
+		tt.idleGroupTail = gs.idlePrev
+	}
+	gs.idlePrev = nil
+	gs.idleNext = nil
+	gs.inIdle = false
+}
+
+func (tt *telemetryTracker) pushFrontIdleGroupLocked(gs *groupSketch) {
+	if gs.inIdle {
+		return
+	}
+	gs.idlePrev = nil
+	gs.idleNext = tt.idleGroupHead
+	if tt.idleGroupHead != nil {
+		tt.idleGroupHead.idlePrev = gs
+	} else {
+		tt.idleGroupTail = gs
+	}
+	tt.idleGroupHead = gs
+	gs.inIdle = true
+}
+
+func (tt *telemetryTracker) moveIdleGroupToFrontLocked(gs *groupSketch) {
+	if !gs.inIdle || tt.idleGroupHead == gs {
+		return
+	}
+	tt.unlinkIdleGroupLocked(gs)
+	tt.pushFrontIdleGroupLocked(gs)
+}
+
+func (tt *telemetryTracker) getOrCreateGroupLocked(scope [16]byte) *groupSketch {
+	if gs, ok := tt.groups[scope]; ok {
+		if gs.inIdle {
+			tt.moveIdleGroupToFrontLocked(gs)
+		}
+		return gs
+	}
+	var gs *groupSketch
+	if len(tt.groups) >= maxSketchGroups {
+		// O(1) eviction of least-recently-used idle (backlog <= 0) group sketch,
+		// reusing the ~8.5 KiB struct in-place to eliminate allocation churn.
+		victim := tt.idleGroupTail
+		if victim == nil {
+			return nil
+		}
+		tt.unlinkIdleGroupLocked(victim)
+		delete(tt.groups, victim.scope)
+		*victim = groupSketch{scope: scope}
+		gs = victim
+	} else {
+		gs = &groupSketch{scope: scope}
+	}
+	tt.groups[scope] = gs
+	tt.pushFrontIdleGroupLocked(gs)
+	return gs
+}
+
+func (tt *telemetryTracker) unlinkIdleClientLocked(ent *trackedClient) {
+	if !ent.inIdle {
+		return
+	}
+	if ent.idlePrev != nil {
+		ent.idlePrev.idleNext = ent.idleNext
+	} else if tt.idleClientHead == ent {
+		tt.idleClientHead = ent.idleNext
+	}
+	if ent.idleNext != nil {
+		ent.idleNext.idlePrev = ent.idlePrev
+	} else if tt.idleClientTail == ent {
+		tt.idleClientTail = ent.idlePrev
+	}
+	ent.idlePrev = nil
+	ent.idleNext = nil
+	ent.inIdle = false
+}
+
+func (tt *telemetryTracker) pushFrontIdleClientLocked(ent *trackedClient) {
+	if ent.inIdle {
+		return
+	}
+	ent.idlePrev = nil
+	ent.idleNext = tt.idleClientHead
+	if tt.idleClientHead != nil {
+		tt.idleClientHead.idlePrev = ent
+	} else {
+		tt.idleClientTail = ent
+	}
+	tt.idleClientHead = ent
+	ent.inIdle = true
+}
+
+func (tt *telemetryTracker) moveIdleClientToFrontLocked(ent *trackedClient) {
+	if !ent.inIdle || tt.idleClientHead == ent {
+		return
+	}
+	tt.unlinkIdleClientLocked(ent)
+	tt.pushFrontIdleClientLocked(ent)
+}
+
+func (tt *telemetryTracker) getOrCreateClientLocked(key clientKey) *trackedClient {
+	if ent, ok := tt.clients[key]; ok {
+		if ent.inIdle {
+			tt.moveIdleClientToFrontLocked(ent)
+		}
+		return ent
+	}
+	var ent *trackedClient
+	if len(tt.clients) >= maxTrackedClients {
+		// O(1) eviction of least-recently-used idle (activeLeases <= 0) client,
+		// reusing the struct in-place with zero allocations.
+		victim := tt.idleClientTail
+		if victim == nil {
+			return nil
+		}
+		tt.unlinkIdleClientLocked(victim)
+		delete(tt.clients, victim.key)
+		*victim = trackedClient{key: key}
+		ent = victim
+	} else {
+		ent = &trackedClient{key: key}
+	}
+	tt.clients[key] = ent
+	tt.pushFrontIdleClientLocked(ent)
+	return ent
+}
+
+func (tt *telemetryTracker) updateBucketDepthLocked(scope [16]byte, oldDepth, newDepth int64) {
+	if oldDepth == newDepth {
+		return
+	}
+	gs, ok := tt.groups[scope]
+	if !ok {
+		if newDepth <= 0 {
+			return
+		}
+		if len(tt.groups) >= maxSketchGroups && tt.idleGroupTail == nil {
+			return
+		}
+		gs = tt.getOrCreateGroupLocked(scope)
+		if gs == nil {
+			return
+		}
+		gs.hist.UpdateDepth(0, newDepth)
+		gs.backlog = newDepth
+		if gs.backlog > 0 {
+			tt.unlinkIdleGroupLocked(gs)
+		}
+		return
+	}
+	prevBacklog := gs.backlog
+	gs.hist.UpdateDepth(oldDepth, newDepth)
+	gs.backlog += newDepth - oldDepth
+	if gs.backlog < 0 {
+		gs.backlog = 0
+	}
+	if prevBacklog <= 0 && gs.backlog > 0 {
+		tt.unlinkIdleGroupLocked(gs)
+	} else if prevBacklog > 0 && gs.backlog <= 0 {
+		tt.pushFrontIdleGroupLocked(gs)
+	} else if gs.backlog <= 0 {
+		tt.moveIdleGroupToFrontLocked(gs)
+	}
+}
+
+func (tt *telemetryTracker) adjustClientActiveLocked(key clientKey, delta int64) {
+	if key.isEmpty() || delta == 0 {
+		return
+	}
+	ent, ok := tt.clients[key]
+	if !ok {
+		if delta < 0 {
+			return
+		}
+		if len(tt.clients) >= maxTrackedClients && tt.idleClientTail == nil {
+			return
+		}
+		ent = tt.getOrCreateClientLocked(key)
+		if ent == nil {
+			return
+		}
+	}
+	prevActive := ent.activeLeases
+	ent.activeLeases += delta
+	if ent.activeLeases < 0 {
+		ent.activeLeases = 0
+	}
+	if prevActive <= 0 && ent.activeLeases > 0 {
+		tt.unlinkIdleClientLocked(ent)
+	} else if prevActive > 0 && ent.activeLeases <= 0 {
+		tt.pushFrontIdleClientLocked(ent)
+	} else if ent.activeLeases <= 0 {
+		tt.moveIdleClientToFrontLocked(ent)
+	}
+}
+
+func (tt *telemetryTracker) recordEnqueueLocked(ptr PointerKey, keyHash uint64, keySample []byte) {
+	w := tt.cur
+	w.hll.AddHash(keyHash)
+	w.accounts.add(ptr.Scope.L1, 1, 0, 0, 0, 0)
+	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 1, 0, 0, 0, 0)
+	w.funcs.add(ptr.Scope, 1, 0, 0, 0, 0)
+	w.hotKeys.add(ptr, 1, 0, 0, 0, 0)
+	if a := w.envAccum(ptr.Scope); a != nil {
+		a.enqueues++
+	}
+	if a := w.funcAccum(ptr.Scope); a != nil {
+		a.enqueues++
+	}
+	if gs := tt.getOrCreateGroupLocked(ptr.Scope.L4); gs != nil {
+		if gs.hll.addHashChanged(keyHash) {
+			gs.hllGen++
+			gs.estDirty = true
+		}
+		gs.topK.Observe(keyHash, keySample, 1)
+		gs.totalObserved++
+	}
+}
+
+func (tt *telemetryTracker) recordClaimLocked(ptr PointerKey, sysLatMS, sojLatMS int64) {
+	if sysLatMS < 0 {
+		sysLatMS = 0
+	}
+	if sojLatMS < 0 {
+		sojLatMS = 0
+	}
+	qWait := sysLatMS + sojLatMS
+
+	w := tt.cur
+	w.accounts.add(ptr.Scope.L1, 0, 1, 0, 0, 0)
+	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 1, 0, 0, 0)
+	w.funcs.add(ptr.Scope, 0, 1, 0, 0, 0)
+	w.hotKeys.add(ptr, 0, 1, 0, 0, 0)
+	w.sysLat[log16Bin(sysLatMS)]++
+	w.sojLat[log16Bin(sojLatMS)]++
+	if a := w.envAccum(ptr.Scope); a != nil {
+		a.claims++
+		a.sumSystemWaitMS += sysLatMS
+		a.sumSojournWaitMS += sojLatMS
+		a.sumQueueWaitMS += qWait
+	}
+	if a := w.funcAccum(ptr.Scope); a != nil {
+		a.claims++
+		a.sumSystemWaitMS += sysLatMS
+		a.sumSojournWaitMS += sojLatMS
+		a.sumQueueWaitMS += qWait
+	}
+}
+
+func (tt *telemetryTracker) recordAckLocked(ptr PointerKey, execDurMS int64) {
+	if execDurMS < 0 {
+		execDurMS = 0
+	}
+	w := tt.cur
+	w.accounts.add(ptr.Scope.L1, 0, 0, 1, 0, 0)
+	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 0, 1, 0, 0)
+	w.funcs.add(ptr.Scope, 0, 0, 1, 0, 0)
+	w.hotKeys.add(ptr, 0, 0, 1, 0, 0)
+	w.execDur[log16Bin(execDurMS)]++
+	if a := w.envAccum(ptr.Scope); a != nil {
+		a.acks++
+		a.sumExecTimeMS += execDurMS
+	}
+	if a := w.funcAccum(ptr.Scope); a != nil {
+		a.acks++
+		a.sumExecTimeMS += execDurMS
 	}
 }
 
@@ -589,76 +936,45 @@ func (tt *telemetryTracker) windowSecondsLocked(nowMS int64) float64 {
 	return float64(elapsed) / 1000.0
 }
 
-func (tt *telemetryTracker) RecordEnqueue(nowMS int64, ptr PointerKey, keyHash uint64) {
+func (tt *telemetryTracker) RecordEnqueue(nowMS int64, ptr PointerKey, keyHash uint64, keySample []byte) {
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
-	w := tt.cur
-	w.hll.AddHash(keyHash)
-	w.accounts.add(ptr.Scope.L1, 1, 0, 0, 0, 0)
-	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 1, 0, 0, 0, 0)
-	w.funcs.add(ptr.Scope, 1, 0, 0, 0, 0)
-	w.hotKeys.add(ptr, 1, 0, 0, 0, 0)
-	if a := w.envAccum(ptr.Scope); a != nil {
-		a.enqueues++
-	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
-		a.enqueues++
-	}
+	tt.recordEnqueueLocked(ptr, keyHash, keySample)
 	tt.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordClaim(nowMS int64, ptr PointerKey, sysLatMS, sojLatMS int64) {
-	if sysLatMS < 0 {
-		sysLatMS = 0
-	}
-	if sojLatMS < 0 {
-		sojLatMS = 0
-	}
-	qWait := sysLatMS + sojLatMS
-
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
-	w := tt.cur
-	w.accounts.add(ptr.Scope.L1, 0, 1, 0, 0, 0)
-	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 1, 0, 0, 0)
-	w.funcs.add(ptr.Scope, 0, 1, 0, 0, 0)
-	w.hotKeys.add(ptr, 0, 1, 0, 0, 0)
-	w.sysLat[log16Bin(sysLatMS)]++
-	w.sojLat[log16Bin(sojLatMS)]++
-	if a := w.envAccum(ptr.Scope); a != nil {
-		a.claims++
-		a.sumSystemWaitMS += sysLatMS
-		a.sumSojournWaitMS += sojLatMS
-		a.sumQueueWaitMS += qWait
+	tt.recordClaimLocked(ptr, sysLatMS, sojLatMS)
+	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) RecordClaimBatch(nowMS int64, ptr PointerKey, items []ClaimedItem) {
+	if len(items) == 0 {
+		return
 	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
-		a.claims++
-		a.sumSystemWaitMS += sysLatMS
-		a.sumSojournWaitMS += sojLatMS
-		a.sumQueueWaitMS += qWait
+	tt.mu.Lock()
+	tt.advanceLocked(nowMS)
+	for i := range items {
+		tt.recordClaimLocked(ptr, items[i].SystemLatencyMS, items[i].SojournLatencyMS)
 	}
 	tt.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordAck(nowMS int64, ptr PointerKey, execDurMS int64) {
-	if execDurMS < 0 {
-		execDurMS = 0
-	}
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
-	w := tt.cur
-	w.accounts.add(ptr.Scope.L1, 0, 0, 1, 0, 0)
-	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 0, 1, 0, 0)
-	w.funcs.add(ptr.Scope, 0, 0, 1, 0, 0)
-	w.hotKeys.add(ptr, 0, 0, 1, 0, 0)
-	w.execDur[log16Bin(execDurMS)]++
-	if a := w.envAccum(ptr.Scope); a != nil {
-		a.acks++
-		a.sumExecTimeMS += execDurMS
-	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
-		a.acks++
-		a.sumExecTimeMS += execDurMS
+	tt.recordAckLocked(ptr, execDurMS)
+	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) RecordCommitLease(nowMS int64, ackPtr PointerKey, ackExecMS int64, next []EnqueueReq, obsHashes []uint64) {
+	tt.mu.Lock()
+	tt.advanceLocked(nowMS)
+	tt.recordAckLocked(ackPtr, ackExecMS)
+	for i := range next {
+		tt.recordEnqueueLocked(next[i].Pointer, obsHashes[i], next[i].KeySample)
 	}
 	tt.mu.Unlock()
 }
@@ -675,6 +991,12 @@ func (tt *telemetryTracker) RecordPark(nowMS int64, ptr PointerKey) {
 }
 
 func (tt *telemetryTracker) RecordScavenge(nowMS int64, ptr PointerKey, clientID string, provisional bool) {
+	var cidBytes []byte
+	var cidHash uint64
+	if clientID != "" {
+		cidBytes = []byte(clientID)
+		cidHash = HashItemID(cidBytes)
+	}
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
 	w := tt.cur
@@ -693,17 +1015,172 @@ func (tt *telemetryTracker) RecordScavenge(nowMS int64, ptr PointerKey, clientID
 	if a := w.funcAccum(ptr.Scope); a != nil {
 		a.scavenges++
 	}
+	if clientID != "" {
+		if provisional {
+			tt.topProvisionalDead.Observe(cidHash, cidBytes, 1)
+		} else {
+			tt.topDead.Observe(cidHash, cidBytes, 1)
+		}
+		if ent := tt.getOrCreateClientLocked(clientKeyFromString(clientID)); ent != nil {
+			if provisional {
+				ent.provisionalDeaths++
+			} else {
+				ent.confirmedDeaths++
+			}
+			if nowMS > ent.lastDeathAtMS {
+				ent.lastDeathAtMS = nowMS
+			}
+		}
+	}
 	tt.mu.Unlock()
 }
 
-func (tt *telemetryTracker) RecordZombie(nowMS int64, clientID string) {
+func (tt *telemetryTracker) RecordStaleTokenReject(nowMS int64, clientID string) {
 	if clientID == "" {
 		return
 	}
+	b := []byte(clientID)
+	h := HashItemID(b)
+	ck := clientKeyFromString(clientID)
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
 	tt.cur.clients.add(clientID, 0, 0, 1)
+	tt.topZombie.Observe(h, b, 1)
+	if ent := tt.getOrCreateClientLocked(ck); ent != nil {
+		ent.staleTokenRejects++
+		if nowMS > ent.lastDeathAtMS {
+			ent.lastDeathAtMS = nowMS
+		}
+	}
 	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) AdjustClientActiveKey(key clientKey, delta int64) {
+	if key.isEmpty() || delta == 0 {
+		return
+	}
+	tt.mu.Lock()
+	tt.adjustClientActiveLocked(key, delta)
+	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) AdjustClientActive(clientID string, delta int64) {
+	if clientID == "" || delta == 0 {
+		return
+	}
+	tt.AdjustClientActiveKey(clientKeyFromString(clientID), delta)
+}
+
+func (tt *telemetryTracker) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth int64) {
+	if oldDepth == newDepth {
+		return
+	}
+	tt.mu.Lock()
+	tt.updateBucketDepthLocked(scope, oldDepth, newDepth)
+	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) RecordApplyTransition(scope [16]byte, oldDepth, newDepth int64, client clientKey, activeDelta int64) {
+	hasDepth := oldDepth != newDepth
+	hasClient := !client.isEmpty() && activeDelta != 0
+	if !hasDepth && !hasClient {
+		return
+	}
+	tt.mu.Lock()
+	if hasDepth {
+		tt.updateBucketDepthLocked(scope, oldDepth, newDepth)
+	}
+	if hasClient {
+		tt.adjustClientActiveLocked(client, activeDelta)
+	}
+	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) RotateHLL() {
+	tt.mu.Lock()
+	for _, gs := range tt.groups {
+		gs.hll.Rotate()
+		gs.hllGen++
+		gs.estDirty = true
+	}
+	tt.mu.Unlock()
+}
+
+func (tt *telemetryTracker) GroupSketches(groupScope [16]byte) (GroupSketchesSnapshot, bool) {
+	tt.mu.Lock()
+	gs, ok := tt.groups[groupScope]
+	if !ok {
+		tt.mu.Unlock()
+		return GroupSketchesSnapshot{}, false
+	}
+	snap := GroupSketchesSnapshot{
+		GroupScope:    groupScope,
+		HLLCur:        gs.hll.Cur.Regs,
+		HLLPrev:       gs.hll.Prev.Regs,
+		TopKeys:       gs.topK.TopK(TopKCapacity),
+		TotalObserved: gs.totalObserved,
+		DepthHistogram: gs.hist.Bins,
+		BacklogSize:   gs.backlog,
+	}
+	hasPrev := gs.hll.hasPrev
+	dirty := gs.estDirty
+	cachedEst := gs.cachedEst
+	gen := gs.hllGen
+	tt.mu.Unlock()
+
+	if !dirty {
+		snap.EstimatedUniqueKeys = cachedEst
+		return snap, true
+	}
+	var est float64
+	if !hasPrev {
+		est = estimateHLLRegs(&snap.HLLCur)
+	} else {
+		var combined [HLLRegisters]uint8
+		for i := 0; i < HLLRegisters; i++ {
+			combined[i] = max(snap.HLLCur[i], snap.HLLPrev[i])
+		}
+		est = estimateHLLRegs(&combined)
+	}
+	snap.EstimatedUniqueKeys = est
+	tt.mu.Lock()
+	if cur := tt.groups[groupScope]; cur == gs && cur.hllGen == gen {
+		cur.cachedEst = est
+		cur.estDirty = false
+	}
+	tt.mu.Unlock()
+	return snap, true
+}
+
+func (tt *telemetryTracker) ClientDeathSnapshot() ClientDeathSnapshot {
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	clients := make([]ClientDeathEntry, 0, len(tt.clients))
+	for _, ent := range tt.clients {
+		clients = append(clients, ClientDeathEntry{
+			ClientID:          ent.key.String(),
+			ConfirmedDeaths:   ent.confirmedDeaths,
+			ProvisionalDeaths: ent.provisionalDeaths,
+			StaleTokenRejects: ent.staleTokenRejects,
+			ActiveLeases:      ent.activeLeases,
+			LastDeathAtMS:     ent.lastDeathAtMS,
+		})
+	}
+	sort.Slice(clients, func(i, j int) bool {
+		if clients[i].ConfirmedDeaths != clients[j].ConfirmedDeaths {
+			return clients[i].ConfirmedDeaths > clients[j].ConfirmedDeaths
+		}
+		if clients[i].StaleTokenRejects != clients[j].StaleTokenRejects {
+			return clients[i].StaleTokenRejects > clients[j].StaleTokenRejects
+		}
+		return clients[i].ClientID < clients[j].ClientID
+	})
+	return ClientDeathSnapshot{
+		TopDeadClients:             tt.topDead.TopK(TopKCapacity),
+		TopProvisionalDeathClients: tt.topProvisionalDead.TopK(TopKCapacity),
+		TopZombieClients:           tt.topZombie.TopK(TopKCapacity),
+		Clients:                    clients,
+	}
 }
 
 func (tt *telemetryTracker) Clear() {
@@ -712,7 +1189,44 @@ func (tt *telemetryTracker) Clear() {
 	tt.prev.reset()
 	tt.curStartMS = 0
 	tt.hasPrev = false
+	clear(tt.groups)
+	tt.idleGroupHead = nil
+	tt.idleGroupTail = nil
+	tt.topDead = SpaceSavingTopK{}
+	tt.topProvisionalDead = SpaceSavingTopK{}
+	tt.topZombie = SpaceSavingTopK{}
+	clear(tt.clients)
+	tt.idleClientHead = nil
+	tt.idleClientTail = nil
 	tt.mu.Unlock()
+}
+
+// FunctionRates returns the rolling mean execution time (ms) and completion
+// rate (acks/sec) for scope across the active cur+prev telemetry windows.
+func (tt *telemetryTracker) FunctionRates(nowMS int64, scope ScopePath) (meanExecMS float64, completionRate float64) {
+	tt.mu.Lock()
+	tt.advanceLocked(nowMS)
+	winSec := tt.windowSecondsLocked(nowMS)
+	var acks, sumExecMS int64
+	if a := tt.cur.funcLL[scope]; a != nil {
+		acks += a.acks
+		sumExecMS += a.sumExecTimeMS
+	}
+	if tt.hasPrev {
+		if a := tt.prev.funcLL[scope]; a != nil {
+			acks += a.acks
+			sumExecMS += a.sumExecTimeMS
+		}
+	}
+	tt.mu.Unlock()
+	if acks > 0 {
+		meanExecMS = float64(sumExecMS) / float64(acks)
+		if winSec <= 0 {
+			winSec = 1.0
+		}
+		completionRate = float64(acks) / winSec
+	}
+	return meanExecMS, completionRate
 }
 
 func normalizeTopN(n int) int {
@@ -725,126 +1239,167 @@ func normalizeTopN(n int) int {
 	return n
 }
 
+func normalizeBucketTopN(n int) int {
+	if n <= 0 {
+		return defaultBucketTopN
+	}
+	if n > maxTopN {
+		return maxTopN
+	}
+	return n
+}
+
+func bucketDepthBetter(a, b BucketRankingEntry) bool {
+	if a.Depth != b.Depth {
+		return a.Depth > b.Depth
+	}
+	return a.Pointer.RouteHash() < b.Pointer.RouteHash()
+}
+
+func bucketCardBetter(a, b BucketRankingEntry) bool {
+	if a.EstCardinality != b.EstCardinality {
+		return a.EstCardinality > b.EstCardinality
+	}
+	if a.Depth != b.Depth {
+		return a.Depth > b.Depth
+	}
+	return a.Pointer.RouteHash() < b.Pointer.RouteHash()
+}
+
+func bucketBurndownBetter(a, b BucketRankingEntry) bool {
+	if a.EstBurndownSec != b.EstBurndownSec {
+		return a.EstBurndownSec > b.EstBurndownSec
+	}
+	if a.Depth != b.Depth {
+		return a.Depth > b.Depth
+	}
+	return a.Pointer.RouteHash() < b.Pointer.RouteHash()
+}
+
+// topNBuckets maintains a bounded top-N slice without heap allocations for
+// non-qualifying candidates.
+type topNBuckets struct {
+	items    []BucketRankingEntry
+	limit    int
+	better   func(a, b BucketRankingEntry) bool
+	worstIdx int
+}
+
+func newTopNBuckets(limit int, better func(a, b BucketRankingEntry) bool) topNBuckets {
+	return topNBuckets{
+		items:    make([]BucketRankingEntry, 0, limit),
+		limit:    limit,
+		better:   better,
+		worstIdx: -1,
+	}
+}
+
+func (tb *topNBuckets) wouldAccept(cand BucketRankingEntry) bool {
+	if tb.limit <= 0 {
+		return false
+	}
+	if len(tb.items) < tb.limit {
+		return true
+	}
+	return tb.better(cand, tb.items[tb.worstIdx])
+}
+
+func (tb *topNBuckets) recomputeWorst() {
+	if len(tb.items) == 0 {
+		tb.worstIdx = -1
+		return
+	}
+	w := 0
+	for i := 1; i < len(tb.items); i++ {
+		if tb.better(tb.items[w], tb.items[i]) {
+			w = i
+		}
+	}
+	tb.worstIdx = w
+}
+
+func (tb *topNBuckets) insert(entry BucketRankingEntry) {
+	if tb.limit <= 0 {
+		return
+	}
+	if len(tb.items) < tb.limit {
+		tb.items = append(tb.items, entry)
+		if len(tb.items) == tb.limit {
+			tb.recomputeWorst()
+		}
+		return
+	}
+	if tb.better(entry, tb.items[tb.worstIdx]) {
+		tb.items[tb.worstIdx] = entry
+		tb.recomputeWorst()
+	}
+}
+
+func (tb *topNBuckets) finalize() []BucketRankingEntry {
+	if len(tb.items) == 0 {
+		return nil
+	}
+	sort.Slice(tb.items, func(i, j int) bool {
+		return tb.better(tb.items[i], tb.items[j])
+	})
+	return tb.items
+}
+
+func envMatchesScopeFilter(k envScopeKey, scope ScopePath, level uint8) bool {
+	var zero [16]byte
+	switch level {
+	case ScopeLevelL1:
+		return k.L1 == scope.L1
+	case ScopeLevelL2:
+		if k.L2 != scope.L2 {
+			return false
+		}
+		return scope.L1 == zero || k.L1 == scope.L1
+	case ScopeLevelL3, ScopeLevelL4:
+		if scope.L1 != zero && k.L1 != scope.L1 {
+			return false
+		}
+		return scope.L2 == zero || k.L2 == scope.L2
+	default:
+		return false
+	}
+}
+
+func accountMatchesScopeFilter(acct [16]byte, scope ScopePath, level uint8) bool {
+	var zero [16]byte
+	if level == ScopeLevelL1 {
+		return acct == scope.L1
+	}
+	return scope.L1 == zero || acct == scope.L1
+}
+
 // TelemetrySnapshot returns a pure-DRAM, cross-shard mergeable snapshot of
-// rolling Top-K traffic, 16-bin histograms, and per-Env / per-Function
-// Little's Law (L = λ · W) diagnostics.
+// rolling Top-K traffic, 16-bin histograms, per-bucket Top-K rankings, and
+// per-Env / per-Function Little's Law (L = λ · W) diagnostics.
 func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 	if nowMS <= 0 {
 		nowMS = t.clock.NowMS()
 	}
 	topN := normalizeTopN(opts.TopN)
+	bucketTopN := normalizeBucketTopN(opts.TopN)
+	hasScopeFilter := opts.FilterScope != nil && isValidScopeLevel(opts.FilterLevel)
 
-	// 1. Collect live L (BacklogSize, InProgCount) per Env & Function and live
-	//    BucketDepthBins by locking one QueueStripe at a time.
-	type liveL struct {
-		scope   ScopePath
-		backlog int64
-		inProg  int64
-	}
-	envLive := make(map[envScopeKey]*liveL)
-	funcLive := make(map[ScopePath]*liveL)
-	funcBuckets := make(map[ScopePath]int64)
-	var bucketDepthBins [16]int64
-	var totalBacklog, totalInProg int64
-
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for ptr, ps := range st.ptrs {
-			if opts.FilterAccount != nil && ptr.Scope.L1 != *opts.FilterAccount {
-				continue
-			}
-			bl := ps.backlog()
-			ip := ps.inProgCount
-			if bl <= 0 && ip <= 0 {
-				continue
-			}
-			totalBacklog += bl
-			totalInProg += ip
-			if bl > 0 {
-				bucketDepthBins[log16Bin(bl)]++
-				funcBuckets[ptr.Scope]++
-			}
-			ek := envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}
-			el := envLive[ek]
-			if el == nil {
-				el = &liveL{scope: ScopePath{L1: ptr.Scope.L1, L2: ptr.Scope.L2}}
-				envLive[ek] = el
-			}
-			el.backlog += bl
-			el.inProg += ip
-
-			fl := funcLive[ptr.Scope]
-			if fl == nil {
-				fl = &liveL{scope: ptr.Scope}
-				funcLive[ptr.Scope] = fl
-			}
-			fl.backlog += bl
-			fl.inProg += ip
-		}
-		st.mu.Unlock()
-	}
-
-	// KeysPerFunctionBins from per-group HLL estimates (falling back to live bucket count).
-	var keysPerFuncBins [16]int64
-	var maxFuncKeys int64
-	t.sketches.mu.Lock()
-	seenFuncGroup := make(map[[16]byte]bool)
-	for grp, gs := range t.sketches.groups {
-		est := int64(math.Round(gs.hll.Estimate()))
-		if est <= 0 {
-			continue
-		}
-		if opts.FilterAccount != nil {
-			// Check if grp belongs to any live function in FilterAccount.
-			matched := false
-			for sc := range funcLive {
-				if sc.L4 == grp {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		seenFuncGroup[grp] = true
-		keysPerFuncBins[log16Bin(est)]++
-		if est > maxFuncKeys {
-			maxFuncKeys = est
-		}
-	}
-	t.sketches.mu.Unlock()
-	for sc, cnt := range funcBuckets {
-		if seenFuncGroup[sc.L4] || cnt <= 0 {
-			continue
-		}
-		keysPerFuncBins[log16Bin(cnt)]++
-		if cnt > maxFuncKeys {
-			maxFuncKeys = cnt
-		}
-	}
-
-	// 2. Snapshot rolling cur + prev windows under telemetry mutex.
+	// 1. Snapshot rolling cur + prev windows under telemetry mutex first so
+	//    per-function rolling rates (fnLLMap) are available as fallbacks when
+	//    computing per-bucket burndown during the stripe walk.
 	t.telemetry.mu.Lock()
 	t.telemetry.advanceLocked(nowMS)
 	winSec := t.telemetry.windowSecondsLocked(nowMS)
 
 	var snap TopKSnapshot
 	snap.WindowSeconds = winSec
-	snap.BacklogSize = totalBacklog
-	snap.InProgCount = totalInProg
-	snap.TotalWIP = totalBacklog + totalInProg
-	snap.BucketDepthBins = bucketDepthBins
-	snap.KeysPerFunctionBins = keysPerFuncBins
-	snap.MaxFunctionKeys = maxFuncKeys
 
 	windows := []*telemetryHalfWindow{t.telemetry.cur}
 	if t.telemetry.hasPrev {
 		windows = append(windows, t.telemetry.prev)
 	}
 
-	// Combine HLL + histograms.
+	// Combine HLL + histograms (HLL estimation runs strictly outside tt.mu).
 	for _, w := range windows {
 		for i := 0; i < HLLRegisters; i++ {
 			if w.hll.Regs[i] > snap.HLLRegs[i] {
@@ -857,7 +1412,6 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 			snap.ExecDurationBinsMS[i] += w.execDur[i]
 		}
 	}
-	snap.RollingUniqueKeys = uint64(math.Round(estimateHLLRegs(&snap.HLLRegs)))
 
 	// Merge Top-K accounts, envs, functions, hot keys, clients across cur+prev.
 	acctMap := make(map[[16]byte]*AccountTrafficEntry)
@@ -873,6 +1427,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 		for i := 0; i < w.accounts.n; i++ {
 			e := &w.accounts.entries[i]
 			if opts.FilterAccount != nil && e.key != *opts.FilterAccount {
+				continue
+			}
+			if hasScopeFilter && !accountMatchesScopeFilter(e.key, *opts.FilterScope, opts.FilterLevel) {
 				continue
 			}
 			cur := acctMap[e.key]
@@ -894,6 +1451,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 			if opts.FilterAccount != nil && e.key.L1 != *opts.FilterAccount {
 				continue
 			}
+			if hasScopeFilter && !envMatchesScopeFilter(e.key, *opts.FilterScope, opts.FilterLevel) {
+				continue
+			}
 			cur := envMap[e.key]
 			if cur == nil {
 				cur = &EnvTrafficEntry{AccountID: e.key.L1, EnvID: e.key.L2}
@@ -913,6 +1473,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 			if opts.FilterAccount != nil && e.key.L1 != *opts.FilterAccount {
 				continue
 			}
+			if hasScopeFilter && !pointerMatchesScopePath(PointerKey{Scope: e.key}, *opts.FilterScope, opts.FilterLevel) {
+				continue
+			}
 			cur := fnMap[e.key]
 			if cur == nil {
 				cur = &FunctionTrafficEntry{Scope: e.key}
@@ -930,6 +1493,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 		for i := 0; i < w.hotKeys.n; i++ {
 			e := &w.hotKeys.entries[i]
 			if opts.FilterAccount != nil && e.key.Scope.L1 != *opts.FilterAccount {
+				continue
+			}
+			if hasScopeFilter && !pointerMatchesScopePath(e.key, *opts.FilterScope, opts.FilterLevel) {
 				continue
 			}
 			cur := hkMap[e.key]
@@ -964,6 +1530,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 			if opts.FilterAccount != nil && k.L1 != *opts.FilterAccount {
 				continue
 			}
+			if hasScopeFilter && !envMatchesScopeFilter(k, *opts.FilterScope, opts.FilterLevel) {
+				continue
+			}
 			m := envLLMap[k]
 			if m == nil {
 				m = &LittlesLawMetrics{Scope: acc.scope}
@@ -982,6 +1551,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 			if opts.FilterAccount != nil && sc.L1 != *opts.FilterAccount {
 				continue
 			}
+			if hasScopeFilter && !pointerMatchesScopePath(PointerKey{Scope: sc}, *opts.FilterScope, opts.FilterLevel) {
+				continue
+			}
 			m := fnLLMap[sc]
 			if m == nil {
 				m = &LittlesLawMetrics{Scope: sc}
@@ -997,7 +1569,218 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 			m.SumExecTimeMS += acc.sumExecTimeMS
 		}
 	}
+	type groupEst struct {
+		grp [16]byte
+		est int64
+	}
+	type dirtyGroupSnap struct {
+		grp     [16]byte
+		gs      *groupSketch
+		gen     uint64
+		prevIdx int
+		cur     [HLLRegisters]uint8
+		estF    float64
+	}
+	var groupEsts []groupEst
+	var dirtyGroups []dirtyGroupSnap
+	var dirtyPrevRegs [][HLLRegisters]uint8
+	if len(t.telemetry.groups) > 0 {
+		groupEsts = make([]groupEst, 0, len(t.telemetry.groups))
+		for grp, gs := range t.telemetry.groups {
+			if !gs.estDirty {
+				if est := int64(math.Round(gs.cachedEst)); est > 0 {
+					groupEsts = append(groupEsts, groupEst{grp: grp, est: est})
+				}
+				continue
+			}
+			prevIdx := -1
+			if gs.hll.hasPrev {
+				prevIdx = len(dirtyPrevRegs)
+				dirtyPrevRegs = append(dirtyPrevRegs, gs.hll.Prev.Regs)
+			}
+			dirtyGroups = append(dirtyGroups, dirtyGroupSnap{
+				grp:     grp,
+				gs:      gs,
+				gen:     gs.hllGen,
+				prevIdx: prevIdx,
+				cur:     gs.hll.Cur.Regs,
+			})
+		}
+	}
 	t.telemetry.mu.Unlock()
+
+	// Run all HLL estimations strictly OUTSIDE telemetryTracker.mu so
+	// TelemetrySnapshot never blocks foreground Enqueue/Claim/Ack apply.
+	snap.RollingUniqueKeys = uint64(math.Round(estimateHLLRegs(&snap.HLLRegs)))
+	if len(dirtyGroups) > 0 {
+		for i := range dirtyGroups {
+			d := &dirtyGroups[i]
+			if d.prevIdx >= 0 {
+				prev := &dirtyPrevRegs[d.prevIdx]
+				for r := 0; r < HLLRegisters; r++ {
+					if prev[r] > d.cur[r] {
+						d.cur[r] = prev[r]
+					}
+				}
+			}
+			d.estF = estimateHLLRegs(&d.cur)
+			if est := int64(math.Round(d.estF)); est > 0 {
+				groupEsts = append(groupEsts, groupEst{grp: d.grp, est: est})
+			}
+		}
+		t.telemetry.mu.Lock()
+		for i := range dirtyGroups {
+			d := &dirtyGroups[i]
+			if cur := t.telemetry.groups[d.grp]; cur == d.gs && cur.hllGen == d.gen {
+				cur.cachedEst = d.estF
+				cur.estDirty = false
+			}
+		}
+		t.telemetry.mu.Unlock()
+	}
+
+	// 2. Collect live L (BacklogSize, InProgCount) per Env & Function, live
+	//    BucketDepthBins, and Top-K bucket rankings (Depth, Cardinality,
+	//    Burndown) by locking one QueueStripe at a time (never nesting locks).
+	type liveL struct {
+		scope   ScopePath
+		backlog int64
+		inProg  int64
+	}
+	envLive := make(map[envScopeKey]*liveL)
+	funcLive := make(map[ScopePath]*liveL)
+	funcBuckets := make(map[ScopePath]int64)
+	var bucketDepthBins [16]int64
+	var totalBacklog, totalInProg int64
+
+	topByDepth := newTopNBuckets(bucketTopN, bucketDepthBetter)
+	topByCard := newTopNBuckets(bucketTopN, bucketCardBetter)
+	topByBurndown := newTopNBuckets(bucketTopN, bucketBurndownBetter)
+
+	effWinSec := winSec
+	if effWinSec <= 0 {
+		effWinSec = 1.0
+	}
+
+	for i := range t.stripes {
+		st := &t.stripes[i]
+		st.mu.Lock()
+		for ptr, ps := range st.ptrs {
+			if opts.FilterAccount != nil && ptr.Scope.L1 != *opts.FilterAccount {
+				continue
+			}
+			if hasScopeFilter && !pointerMatchesScopePath(ptr, *opts.FilterScope, opts.FilterLevel) {
+				continue
+			}
+			bl := ps.backlog()
+			ip := ps.inProgCount
+			estCard := ps.estCardinalityLocked()
+
+			if bl > 0 || estCard > 0 {
+				var fnMeanExecMS, fnCompRate float64
+				if fm := fnLLMap[ptr.Scope]; fm != nil && fm.AckCount > 0 {
+					fnMeanExecMS = float64(fm.SumExecTimeMS) / float64(fm.AckCount)
+					fnCompRate = float64(fm.AckCount) / effWinSec
+				}
+				var burndownSec float64
+				var burndownKnown bool
+				if bl > 0 {
+					burndownSec, burndownKnown, _ = ps.computeBurndownLocked(nowMS, fnMeanExecMS, fnCompRate)
+				}
+				probe := BucketRankingEntry{
+					Pointer:        ptr,
+					Depth:          bl,
+					EstCardinality: estCard,
+					EstBurndownSec: burndownSec,
+					BurndownKnown:  burndownKnown,
+				}
+				wantDepth := bl > 0 && topByDepth.wouldAccept(probe)
+				wantCard := estCard > 0 && topByCard.wouldAccept(probe)
+				wantBurndown := bl > 0 && burndownKnown && topByBurndown.wouldAccept(probe)
+				if wantDepth || wantCard || wantBurndown {
+					full := ps.bucketRankingEntryLocked(nowMS, fnMeanExecMS, fnCompRate, bucketRankingTopKeysCap)
+					if wantDepth {
+						topByDepth.insert(full)
+					}
+					if wantCard {
+						topByCard.insert(full)
+					}
+					if wantBurndown {
+						topByBurndown.insert(full)
+					}
+				}
+			}
+
+			if bl <= 0 && ip <= 0 {
+				continue
+			}
+			totalBacklog += bl
+			totalInProg += ip
+			if bl > 0 {
+				bucketDepthBins[log16Bin(bl)]++
+				funcBuckets[ptr.Scope]++
+			}
+			ek := envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}
+			el := envLive[ek]
+			if el == nil {
+				el = &liveL{scope: ScopePath{L1: ptr.Scope.L1, L2: ptr.Scope.L2}}
+				envLive[ek] = el
+			}
+			el.backlog += bl
+			el.inProg += ip
+
+			fl := funcLive[ptr.Scope]
+			if fl == nil {
+				fl = &liveL{scope: ptr.Scope}
+				funcLive[ptr.Scope] = fl
+			}
+			fl.backlog += bl
+			fl.inProg += ip
+		}
+		st.mu.Unlock()
+	}
+
+	// KeysPerFunctionBins from per-group HLL estimates captured under step 1's
+	// single telemetry lock (falling back to live bucket count).
+	var keysPerFuncBins [16]int64
+	var maxFuncKeys int64
+	seenFuncGroup := make(map[[16]byte]bool, len(groupEsts))
+	for _, ge := range groupEsts {
+		if opts.FilterAccount != nil || hasScopeFilter {
+			// Check if grp belongs to any live function matching the filter.
+			matched := false
+			for sc := range funcLive {
+				if sc.L4 == ge.grp {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		seenFuncGroup[ge.grp] = true
+		keysPerFuncBins[log16Bin(ge.est)]++
+		if ge.est > maxFuncKeys {
+			maxFuncKeys = ge.est
+		}
+	}
+	for sc, cnt := range funcBuckets {
+		if seenFuncGroup[sc.L4] || cnt <= 0 {
+			continue
+		}
+		keysPerFuncBins[log16Bin(cnt)]++
+		if cnt > maxFuncKeys {
+			maxFuncKeys = cnt
+		}
+	}
+
+	snap.BacklogSize = totalBacklog
+	snap.InProgCount = totalInProg
+	snap.TotalWIP = totalBacklog + totalInProg
+	snap.BucketDepthBins = bucketDepthBins
+	snap.KeysPerFunctionBins = keysPerFuncBins
+	snap.MaxFunctionKeys = maxFuncKeys
 
 	// Fold live L into Env and Function Little's Law maps (even for idle-rate queues with stuck backlog!).
 	for k, l := range envLive {
@@ -1025,6 +1808,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot {
 	snap.TopFunctions = finalizeFunctionTraffic(fnMap, winSec, topN)
 	snap.TopHotKeys = finalizeHotKeyTraffic(hkMap, winSec, topN)
 	snap.TopDeadClients = finalizeClientTraffic(clMap, winSec, topN)
+	snap.TopBucketsByDepth = topByDepth.finalize()
+	snap.TopBucketsByCardinality = topByCard.finalize()
+	snap.TopBucketsByBurndown = topByBurndown.finalize()
 	snap.EnvLittlesLaw = finalizeLittlesLaw(envLLMap, winSec)
 	snap.FunctionLittlesLaw = finalizeLittlesLaw(fnLLMap, winSec)
 
@@ -1176,6 +1962,9 @@ func MergeTopKSnapshots(snaps ...TopKSnapshot) TopKSnapshot {
 	clMap := make(map[string]*ClientTrafficEntry)
 	envLLMap := make(map[envScopeKey]*LittlesLawMetrics)
 	fnLLMap := make(map[ScopePath]*LittlesLawMetrics)
+	depthBuckets := make(map[PointerKey]*BucketRankingEntry)
+	cardBuckets := make(map[PointerKey]*BucketRankingEntry)
+	burndownBuckets := make(map[PointerKey]*BucketRankingEntry)
 
 	for i := range snaps {
 		s := &snaps[i]
@@ -1291,6 +2080,9 @@ func MergeTopKSnapshots(snaps ...TopKSnapshot) TopKSnapshot {
 			}
 			mergeLittlesTotals(cur, &e)
 		}
+		mergeBucketRankingInto(depthBuckets, s.TopBucketsByDepth)
+		mergeBucketRankingInto(cardBuckets, s.TopBucketsByCardinality)
+		mergeBucketRankingInto(burndownBuckets, s.TopBucketsByBurndown)
 	}
 
 	if out.WindowSeconds <= 0 {
@@ -1303,8 +2095,105 @@ func MergeTopKSnapshots(snaps ...TopKSnapshot) TopKSnapshot {
 	out.TopFunctions = finalizeFunctionTraffic(fnMap, out.WindowSeconds, telemetryTopKCap)
 	out.TopHotKeys = finalizeHotKeyTraffic(hkMap, out.WindowSeconds, telemetryTopKCap)
 	out.TopDeadClients = finalizeClientTraffic(clMap, out.WindowSeconds, telemetryTopKCap)
+	out.TopBucketsByDepth = finalizeMergedBuckets(depthBuckets, bucketDepthBetter, false, telemetryTopKCap)
+	out.TopBucketsByCardinality = finalizeMergedBuckets(cardBuckets, bucketCardBetter, false, telemetryTopKCap)
+	out.TopBucketsByBurndown = finalizeMergedBuckets(burndownBuckets, bucketBurndownBetter, true, telemetryTopKCap)
 	out.EnvLittlesLaw = finalizeLittlesLaw(envLLMap, out.WindowSeconds)
 	out.FunctionLittlesLaw = finalizeLittlesLaw(fnLLMap, out.WindowSeconds)
+	return out
+}
+
+func cloneBucketRankingEntry(e BucketRankingEntry) BucketRankingEntry {
+	cp := e
+	if len(e.TopKeys) > 0 {
+		cp.TopKeys = make([]TopKeyEntry, len(e.TopKeys))
+		for i, k := range e.TopKeys {
+			cp.TopKeys[i] = TopKeyEntry{
+				KeyHash:   k.KeyHash,
+				KeySample: cloneBytes(k.KeySample),
+				Count:     k.Count,
+				Error:     k.Error,
+			}
+		}
+	}
+	return cp
+}
+
+func mergeBucketRankingInto(dst map[PointerKey]*BucketRankingEntry, src []BucketRankingEntry) {
+	for _, e := range src {
+		cur := dst[e.Pointer]
+		if cur == nil {
+			cp := cloneBucketRankingEntry(e)
+			dst[e.Pointer] = &cp
+			continue
+		}
+		cur.Depth += e.Depth
+		cur.HotCount += e.HotCount
+		cur.L0Count += e.L0Count
+		cur.ColdCount += e.ColdCount
+		cur.InProgCount += e.InProgCount
+		if e.Parked {
+			cur.Parked = true
+			if e.ParkWakeAtMS > cur.ParkWakeAtMS {
+				cur.ParkWakeAtMS = e.ParkWakeAtMS
+			}
+		}
+		if e.NextAtMS != 0 && (cur.NextAtMS == 0 || e.NextAtMS < cur.NextAtMS) {
+			cur.NextAtMS = e.NextAtMS
+		}
+		if e.EstCardinality > cur.EstCardinality {
+			cur.EstCardinality = e.EstCardinality
+		}
+		if len(e.TopKeys) > 0 {
+			var merged SpaceSavingTopK
+			merged.Merge(cur.TopKeys)
+			merged.Merge(e.TopKeys)
+			cur.TopKeys = merged.TopK(bucketRankingTopKeysCap)
+		}
+		cur.TotalObserved += e.TotalObserved
+		if e.MeanExecTimeMS > cur.MeanExecTimeMS {
+			cur.MeanExecTimeMS = e.MeanExecTimeMS
+		}
+		cur.CompletionRate += e.CompletionRate
+		if cur.BurndownKnown || e.BurndownKnown {
+			if cur.Depth <= 0 {
+				cur.EstBurndownSec = 0
+			} else if cur.CompletionRate > 0 {
+				cur.EstBurndownSec = float64(cur.Depth) / cur.CompletionRate
+			} else if cur.MeanExecTimeMS > 0 {
+				conc := max(int64(1), cur.InProgCount)
+				cur.EstBurndownSec = (float64(cur.Depth) * cur.MeanExecTimeMS / 1000.0) / float64(conc)
+			} else if !cur.BurndownKnown || e.EstBurndownSec > cur.EstBurndownSec {
+				cur.EstBurndownSec = e.EstBurndownSec
+			}
+			cur.BurndownKnown = true
+			if cur.BurndownSource == "" || cur.BurndownSource == "unknown" || cur.BurndownSource == "empty" {
+				cur.BurndownSource = e.BurndownSource
+			}
+		}
+	}
+}
+
+func finalizeMergedBuckets(m map[PointerKey]*BucketRankingEntry, better func(a, b BucketRankingEntry) bool, onlyKnownBurndown bool, topN int) []BucketRankingEntry {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]BucketRankingEntry, 0, len(m))
+	for _, e := range m {
+		if onlyKnownBurndown && (!e.BurndownKnown || e.Depth <= 0) {
+			continue
+		}
+		out = append(out, *e)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return better(out[i], out[j])
+	})
+	if topN > 0 && len(out) > topN {
+		out = out[:topN]
+	}
 	return out
 }
 

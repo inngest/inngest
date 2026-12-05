@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
@@ -76,14 +78,14 @@ func queueNameForItem(item queue.QueueItem) string {
 	return ""
 }
 
-// PointerKeyForItem computes the deterministic statestore PointerKey and
-// optional KeySample for observability sketches.
+// DefaultBucketKeyForItem computes the default key-queue routing BucketKey
+// (and optional KeySample for observability sketches) for item.
 //
 // BucketVer is WorkflowVersion. BucketID hashes (isStart, concurrency exprs,
 // throttle expr). KeyHash hashes the canonical evaluated concurrency/throttle
 // key values so items sharing the same flow-control key bucket together while
 // unrelated keys never head-of-line block each other.
-func PointerKeyForItem(item queue.QueueItem) (stqueue.PointerKey, []byte) {
+func DefaultBucketKeyForItem(item queue.QueueItem) BucketKey {
 	scope := ScopePathForItem(item)
 	var bucketVer uint32
 	if item.Data.Identifier.WorkflowVersion > 0 {
@@ -92,12 +94,13 @@ func PointerKeyForItem(item queue.QueueItem) (stqueue.PointerKey, []byte) {
 
 	// System queues map to a single bucket per queue name.
 	if qn := queueNameForItem(item); qn != "" {
-		return stqueue.PointerKey{
+		return BucketKey{
 			Scope:     scope,
 			BucketVer: 0,
 			BucketID:  xxhash.Sum64String("system:" + qn),
 			KeyHash:   0,
-		}, []byte(qn)
+			KeySample: []byte(qn),
+		}
 	}
 
 	isStart := item.Data.Kind == queue.KindStart
@@ -161,19 +164,51 @@ func PointerKeyForItem(item queue.QueueItem) (stqueue.PointerKey, []byte) {
 		}
 		ks := keyBuilder.String()
 		keyHash = xxhash.Sum64String(ks)
-		if len(ks) > 64 {
-			keySample = []byte(ks[:64])
-		} else {
-			keySample = []byte(ks)
-		}
+		keySample = trimUTF8Bytes(ks, 64)
 	}
 
-	return stqueue.PointerKey{
+	return BucketKey{
 		Scope:     scope,
 		BucketVer: bucketVer,
 		BucketID:  xxhash.Sum64String(bucketBuilder.String()),
 		KeyHash:   keyHash,
-	}, keySample
+		KeySample: keySample,
+	}
+}
+
+// trimUTF8Bytes returns a byte slice prefix of s at most maxBytes long without
+// splitting a multi-byte UTF-8 rune.
+func trimUTF8Bytes(s string, maxBytes int) []byte {
+	if len(s) <= maxBytes {
+		return []byte(s)
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return []byte(s[:n])
+}
+
+// PointerKeyForItem computes the deterministic statestore PointerKey and
+// optional KeySample for observability sketches.
+func PointerKeyForItem(item queue.QueueItem) (stqueue.PointerKey, []byte) {
+	bk := DefaultBucketKeyForItem(item)
+	return bk.PointerKey(), bk.KeySample
+}
+
+// mixBucketCount folds bucketCount into bucketID without heap allocations so
+// bucket-count transitions (e.g. Free 4 -> Paid 16 -> Enterprise 2^21) never
+// collide with legacy buckets while legacy buckets drain and auto-prune cleanly.
+func mixBucketCount(bucketID uint64, bucketCount uint32) uint64 {
+	var buf [12]byte
+	binary.LittleEndian.PutUint64(buf[0:8], bucketID)
+	binary.LittleEndian.PutUint32(buf[8:12], bucketCount)
+	return xxhash.Sum64(buf[:])
+}
+
+// ItemIDHash returns the 64-bit statestore hash for a queue item's stored ID.
+func ItemIDHash(itemID string) uint64 {
+	return stqueue.HashItemID([]byte(itemID))
 }
 
 // GroupIDForItem returns the 16-byte GroupID (RunID) for item.
@@ -234,6 +269,76 @@ func DecodeQueueItem(raw []byte) (queue.QueueItem, error) {
 		item.Data.JobID = &id
 	}
 	return item, nil
+}
+
+// DecodeStoredItem decodes a statestore StoredItem snapshot (from Hot, L0,
+// Cold, or InProg) into a *queue.QueueItem with authoritative schedule time,
+// attempt count, scavenge count, and active lease metadata restored.
+func DecodeStoredItem(stored stqueue.StoredItem) (*queue.QueueItem, error) {
+	qi, err := DecodeQueueItem(stored.Payload)
+	if err != nil {
+		return nil, err
+	}
+	if qi.ID == "" && len(stored.ItemID) > 0 {
+		qi.ID = string(stored.ItemID)
+	}
+	if qi.Data.JobID == nil && qi.ID != "" {
+		id := qi.ID
+		qi.Data.JobID = &id
+	}
+	payloadAtMS := qi.AtMS
+	qi.AtMS = stored.AtMS
+	if qi.WallTimeMS == 0 || stored.AtMS != payloadAtMS {
+		qi.WallTimeMS = stored.AtMS
+	}
+	qi.Data.At = time.UnixMilli(stored.AtMS)
+	if qi.EnqueuedAt > 0 {
+		qi.Data.EnqueuedAt = time.UnixMilli(qi.EnqueuedAt)
+	}
+	qi.Data.Attempt = int(stored.Attempt)
+	qi.ScavengeCount = int(stored.ScavengeCount)
+	if stored.InProgress && stored.LeaseToken != 0 {
+		lid := EncodeLeaseID(stored.LeaseExpiresAtMS, stored.Pointer.Slot(), stored.LeaseToken)
+		qi.LeaseID = &lid
+	} else {
+		qi.LeaseID = nil
+	}
+	return &qi, nil
+}
+
+// DecodeClaimedItem decodes a statestore ClaimedItem into a queue.QueueItem
+// with authoritative schedule time, attempt count, scavenge count, and active
+// lease metadata restored.
+func DecodeClaimedItem(ci stqueue.ClaimedItem) (queue.QueueItem, error) {
+	qi, err := DecodeQueueItem(ci.Payload)
+	if err != nil {
+		return queue.QueueItem{}, err
+	}
+	if qi.ID == "" && len(ci.ItemID) > 0 {
+		qi.ID = string(ci.ItemID)
+	}
+	if qi.Data.JobID == nil && qi.ID != "" {
+		id := qi.ID
+		qi.Data.JobID = &id
+	}
+	payloadAtMS := qi.AtMS
+	qi.AtMS = ci.AtMS
+	if qi.WallTimeMS == 0 || ci.AtMS != payloadAtMS {
+		qi.WallTimeMS = ci.AtMS
+	}
+	qi.Data.At = time.UnixMilli(ci.AtMS)
+	if qi.EnqueuedAt > 0 {
+		qi.Data.EnqueuedAt = time.UnixMilli(qi.EnqueuedAt)
+	}
+	qi.Data.Attempt = int(ci.Attempt)
+	qi.ScavengeCount = int(ci.ScavengeCount)
+	if ci.LeaseToken != 0 {
+		lid := EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+		qi.LeaseID = &lid
+	} else {
+		qi.LeaseID = nil
+	}
+	return qi, nil
 }
 
 // ConstraintKeysPayload is the compact metadata blob stored in

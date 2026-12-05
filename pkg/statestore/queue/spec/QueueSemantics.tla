@@ -47,7 +47,7 @@
  *                          done, and canceled (loc, at, priority, tombstoned,
  *                          canceledInFlight, inColdSeg, alreadyDec, provisional,
  *                          token, expiresAt, owner, confirmedClaims,
- *                          confirmedScavenges)
+ *                          confirmedScavenges, attempt)
  *   execLease              per-executor held lease handle (item, token, paused)
  *                          modeling live workers and paused/crashed zombies
  *   backlogSize            Pointer.BacklogSize (live queued head + cold count)
@@ -66,6 +66,15 @@
  *                          parked = TRUE (must always be FALSE)
  *   prematureUnparkOccurred ghost latch: TRUE if ApplyConditionalUnpark wiped a
  *                          fresh park whose parkedUntil > now (must always be FALSE)
+ *   activePointerListed    whether Table.ListPointers returns the pointer
+ *   seenRing               items in the Table seen ring (seen_ring.go)
+ *   durableSeen            seen ring entries that the last checkpoint plus the
+ *                          WAL tail rebuild on restart
+ *   hubHasPtr, hubWaiting  readyHub entry in pkg/execution/queue/ssqueue and its
+ *                          transient wait.  the Go trace in this package has no
+ *                          readyHub, so it leaves these out
+ *   claimSpinCount         empty ClaimWork passes since the last ready event or
+ *                          clock advance
  *
  * action-to-Go mapping (for everystate conform)
  *   Enqueue                QueueShard.Enqueue (headWindow vs coldFIFO by
@@ -93,7 +102,8 @@
  *                          now >= expiresAt and stage pendingScavenge
  *   ApplyScavenge          QueueShard.ScavengeExpired apply phase: re-check
  *                          now >= expiresAt /\ token match; drop if renewed,
- *                          else requeue or drop canceled and fence old token
+ *                          else requeue, drop canceled, or delete at
+ *                          ScavengeDropLimit, and fence old token
  *   CancelItem             QueueShard.Cancel across head/cold/inProg
  *   CancelGroup            QueueShard.BulkCancel across head/cold/inProg
  *   AdvanceTime            virtual clock advance (promotes newly-due pointer)
@@ -102,6 +112,10 @@
  *   ApplyConditionalUnpark ConditionalUnpark apply phase: re-check parked /\
  *                          now >= parkedUntil; drop if freshly parked, else unpark
  *   WakePointer            instant pointer unpark
+ *   TakeCheckpoint         Table.SpillAndCheckpoint
+ *   CrashRestart           NewTable + RestoreFromCheckpoint + WAL tail replay
+ *   RetryDuplicateEnqueue  Table.Enqueue of an acked or deleted item ID
+ *   ClaimWorkPollUnclaimable one ClaimWork pass that gets an empty ClaimBatch
  *
  * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended design, and everystate must find no error.
@@ -125,17 +139,27 @@ CONSTANTS
   LeaseTTL,
   MaxParkTTL,
   MaxToken,
-  BugSequentialOverlap,          \* Claim on sequential pointer ignores non-empty inProg
-  BugSequentialSkipHead,         \* Claim on sequential pointer skips an earlier queued item
-  BugStaleTokenAck,              \* Ack ignores leaseToken check, letting a zombie ack an item
-  BugZombieRequeueCanceled,      \* Scavenge/Unclaim re-enqueues an in-flight canceled item
-  BugDoubleDecrementColdCancel,  \* RefillColdToHead decrements backlogSize again on tombstoned cold item
-  BugUnboundedPark,              \* UnclaimAndPark ignores MaxParkTTL cap
-  BugProvisionalBurnsAttempt,    \* ApplyScavenge increments confirmedScavenges for provisional expiry
-  BugSequentialStrandedAfterAck, \* AckLease forgets to re-register sequential pointer in ready queue
-  BugScavengeIgnoresRenewal,     \* ApplyScavenge skips now >= expiresAt re-check, evicting renewed lease
-  BugClaimIgnoresConcurrentPark, \* ApplyClaim skips ~parked re-check, claiming while parked
-  BugUnparkWipesFreshPark        \* ApplyConditionalUnpark skips now >= parkedUntil re-check, wiping a fresh park
+  MaxHubVer,
+  ScavengeDropLimit,                         \* confirmedScavenges at which ApplyScavenge deletes the item
+  BugSequentialOverlap,                      \* Claim on sequential pointer ignores non-empty inProg
+  BugSequentialSkipHead,                     \* Claim on sequential pointer skips an earlier queued item
+  BugStaleTokenAck,                          \* Ack ignores leaseToken check, letting a zombie ack an item
+  BugZombieRequeueCanceled,                  \* Scavenge/Unclaim re-enqueues an in-flight canceled item
+  BugDoubleDecrementColdCancel,              \* RefillColdToHead decrements backlogSize again on tombstoned cold item
+  BugUnboundedPark,                          \* UnclaimAndPark ignores MaxParkTTL cap
+  BugProvisionalBurnsAttempt,                \* ApplyScavenge increments confirmedScavenges for provisional expiry
+  BugSequentialStrandedAfterAck,             \* AckLease forgets to re-register sequential pointer in ready queue
+  BugScavengeIgnoresRenewal,                 \* ApplyScavenge skips now >= expiresAt re-check, evicting renewed lease
+  BugClaimIgnoresConcurrentPark,             \* ApplyClaim skips ~parked re-check, claiming while parked
+  BugUnparkWipesFreshPark,                   \* ApplyConditionalUnpark skips now >= parkedUntil re-check, wiping a fresh park
+  BugClaimIgnoresPausedScope,                \* ClaimBatch ignores scopePaused and claims items from a paused scope (P0 #4)
+  BugReadyOnlyHidesNonReadyWork,             \* ListPointers lists only ready pointers and hides parked, leased, and future work
+  BugUnleasedDeleteLosesIdempotency,         \* unleased Delete adds its seen ring entry in memory only, so a restart loses it
+  BugProvisionalHoldLeaksOnCancelOrScavenge, \* Provisional hold counter leaks when provisional lease is scavenged/canceled (P0 #8)
+  BugClaimSpinsOnUnclaimablePointer,         \* ClaimWork leaves an unclaimable pointer selectable with no transient wait
+  BugStaleClaimEvictsFreshReady,             \* Stale empty/parked ClaimBatchResp evicts a newer ready pointer from hub
+  BugScavengeBurnsAttempt,                   \* ApplyScavenge increments attempt for a confirmed lease expiry
+  BugScavengeIgnoresDropLimit                \* ApplyScavenge requeues an item at ScavengeDropLimit
 
 VARIABLES
   sequential,
@@ -155,12 +179,29 @@ VARIABLES
   staleMutationOccurred,
   renewedLeaseEvicted,
   claimedWhileParked,
-  prematureUnparkOccurred
+  prematureUnparkOccurred,
+  scopePaused,
+  claimedWhilePaused,
+  seenRing,
+  durableSeen,
+  dupEnqSucceeded,
+  provHoldCount,
+  claimSpinCount,
+  activePointerListed,
+  hubHasPtr,
+  hubWaiting,
+  hubVer,
+  staleClaimPending,
+  staleClaimSnapVer
 
 vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           parked, parkStart, parkedUntil, pointerReady, pendingScavenge,
           pendingClaim, pendingUnpark, staleMutationOccurred,
-          renewedLeaseEvicted, claimedWhileParked, prematureUnparkOccurred>>
+          renewedLeaseEvicted, claimedWhileParked, prematureUnparkOccurred,
+          scopePaused, claimedWhilePaused, seenRing, durableSeen,
+          dupEnqSucceeded, provHoldCount, claimSpinCount,
+          activePointerListed, hubHasPtr, hubWaiting, hubVer,
+          staleClaimPending, staleClaimSnapVer>>
 
 Items == 1..MaxItems
 
@@ -180,7 +221,8 @@ EmptyItem == [
   expiresAt          |-> 0,
   owner              |-> "none",
   confirmedClaims    |-> 0,
-  confirmedScavenges |-> 0
+  confirmedScavenges |-> 0,
+  attempt            |-> 0
 ]
 
 IdleExec == [item |-> 0, token |-> 0, paused |-> FALSE]
@@ -233,11 +275,40 @@ IsEarliestIn(m, i, S) == i \in S /\ \A j \in S : j = i \/ Earlier(m, i, j)
 IsLatestIn(m, i, S)   == i \in S /\ \A j \in S : j = i \/ Earlier(m, j, i)
 
 \* whether the pointer should be in the ready dispatch queue at time t.
-ShouldBeReady(m, isParked, t) ==
+ShouldBeReady(m, isParked, isPaused, t) ==
   /\ ~isParked
+  /\ ~isPaused
   /\ ~(sequential /\ InProgSetOf(m) # {})
   /\ LiveQueuedOf(m) # {}
   /\ MinAtOf(m, LiveQueuedOf(m)) <= t
+
+HasLiveWork == LiveQueued # {} \/ InProgSet # {}
+
+\* ListedOf is what Table.ListPointers returns for the pointer.  it lists a
+\* pointer that has queued work, leased work, or a park.  with
+\* BugReadyOnlyHidesNonReadyWork it lists only a ready pointer.
+ListedOf(m, isParked, isReady) ==
+  IF BugReadyOnlyHidesNonReadyWork
+  THEN isReady
+  ELSE LiveQueuedOf(m) # {} \/ InProgSetOf(m) # {} \/ isParked
+
+NextHubHasPtr(curHub, m, readyNow) ==
+  IF readyNow THEN TRUE
+  ELSE IF LiveQueuedOf(m) = {} THEN FALSE
+  ELSE curHub
+
+\* HubAfter is how the ready hub in pkg/execution/queue/ssqueue applies a Table
+\* event.  a ready event puts the entry back in the selection heap and ends a
+\* transient wait.  a pointer with no queued work loses its entry.
+HubAfter(m, readyNow) ==
+  /\ hubHasPtr' = NextHubHasPtr(hubHasPtr, m, readyNow)
+  /\ hubWaiting' = IF readyNow \/ LiveQueuedOf(m) = {} THEN FALSE ELSE hubWaiting
+  /\ claimSpinCount' = IF readyNow THEN 0 ELSE claimSpinCount
+
+NextHubVer(curVer, wasReady, readyNow, pending) ==
+  IF pending /\ ~wasReady /\ readyNow
+  THEN Min(curVer + 1, MaxHubVer)
+  ELSE curVer
 
 Init ==
   /\ sequential \in {TRUE, FALSE}
@@ -258,6 +329,19 @@ Init ==
   /\ renewedLeaseEvicted = FALSE
   /\ claimedWhileParked = FALSE
   /\ prematureUnparkOccurred = FALSE
+  /\ scopePaused = FALSE
+  /\ claimedWhilePaused = FALSE
+  /\ seenRing = {}
+  /\ durableSeen = {}
+  /\ dupEnqSucceeded = FALSE
+  /\ provHoldCount = 0
+  /\ claimSpinCount = 0
+  /\ activePointerListed = FALSE
+  /\ hubHasPtr = FALSE
+  /\ hubWaiting = FALSE
+  /\ hubVer = 0
+  /\ staleClaimPending = FALSE
+  /\ staleClaimSnapVer = 0
 
 -----------------------------------------------------------------------------
 \* enqueue and hot/cold tier movement.
@@ -266,6 +350,7 @@ Init ==
 \* at >= ColdWatermark (and not urgent/priority) go to coldFIFO; urgent items
 \* (at < ColdWatermark or priority = TRUE) enter headWindow directly.
 Enqueue ==
+  /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
   /\ nextEnq <= MaxItems
   /\ LET i == nextEnq
          allowedAt ==
@@ -287,19 +372,27 @@ Enqueue ==
                            !.priority  = prio,
                            !.inColdSeg = toCold]
              m2 == [item EXCEPT ![i] = newItem]
+             readyNow == ShouldBeReady(m2, parked, scopePaused, now)
          IN
          /\ item' = m2
          /\ nextEnq' = nextEnq + 1
          /\ backlogSize' = backlogSize + 1
-         /\ pointerReady' = ShouldBeReady(m2, parked, now)
+         /\ pointerReady' = readyNow
+         /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+         /\ HubAfter(m2, readyNow)
+         /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
          /\ UNCHANGED <<sequential, now, nextToken, execLease, parked,
                         parkStart, parkedUntil, pendingScavenge, pendingClaim,
                         pendingUnpark, staleMutationOccurred,
                         renewedLeaseEvicted, claimedWhileParked,
-                        prematureUnparkOccurred>>
+                        prematureUnparkOccurred, scopePaused,
+                        claimedWhilePaused, seenRing, durableSeen,
+                        dupEnqSucceeded, provHoldCount,
+                        staleClaimPending, staleClaimSnapVer>>
 
 \* SpillHeadToCold spills the tail (latest) item from headWindow into coldFIFO.
 SpillHeadToCold ==
+  /\ ~staleClaimPending
   /\ HeadSet # {}
   /\ \E i \in HeadSet :
        /\ IsLatestIn(item, i, HeadSet)
@@ -308,11 +401,15 @@ SpillHeadToCold ==
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* RefillColdToHead pops the earliest item from coldFIFO into headWindow, or
 \* discards a lazily tombstoned cold item without double-decrementing backlogSize.
 RefillColdToHead ==
+  /\ ~staleClaimPending
   /\ ColdSegSetOf(item) # {}
   /\ \E i \in ColdSegSetOf(item) :
        /\ IsEarliestIn(item, i, ColdSegSetOf(item))
@@ -330,17 +427,22 @@ RefillColdToHead ==
                  parkStart, parkedUntil, pointerReady, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
 \* claim (stage vs apply), confirm, extend, ack, unclaim+park, and park pointer.
 
-\* ObserveClaim stages a pending claim after observing unparked ready eligibility.
-\* a concurrent ParkPointer or UnclaimAndPark (or cancel/spill) may commit before
-\* ApplyClaim runs.
+\* ObserveClaim stages a pending claim after observing unparked, unpaused ready
+\* eligibility.  a concurrent ParkPointer, PauseScope, or UnclaimAndPark (or
+\* cancel/spill) may commit before ApplyClaim runs.
 ObserveClaim ==
+  /\ ~staleClaimPending
   /\ ~pendingClaim.active
   /\ ~parked
+  /\ (~scopePaused \/ BugClaimIgnoresPausedScope)
   /\ nextToken <= MaxToken
   /\ HeadSet # {}
   /\ (~sequential \/ InProgSet = {} \/ BugSequentialOverlap)
@@ -362,22 +464,28 @@ ObserveClaim ==
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
 
-\* ApplyClaim re-checks ~parked, sequential InProgSet = {}, head eligibility,
-\* and ordering at apply time.  if a concurrent ParkPointer / UnclaimAndPark /
-\* cancel / spill invalidated eligibility, ApplyClaim aborts cleanly (unless
-\* BugClaimIgnoresConcurrentPark skips the ~parked check).
+\* ApplyClaim re-checks ~parked, ~scopePaused, sequential InProgSet = {}, head
+\* eligibility, and ordering at apply time.  if a concurrent ParkPointer /
+\* PauseScope / UnclaimAndPark / cancel / spill invalidated eligibility,
+\* ApplyClaim aborts cleanly (unless BugClaimIgnoresConcurrentPark or
+\* BugClaimIgnoresPausedScope skips the check).
 ApplyClaim ==
   /\ pendingClaim.active
-  /\ LET e      == pendingClaim.exec
-         i      == pendingClaim.item
-         prov   == pendingClaim.provisional
-         parkOK == ~parked \/ BugClaimIgnoresConcurrentPark
-         seqOK  == ~sequential \/ InProgSet = {} \/ BugSequentialOverlap
-         ordOK  == ~sequential \/ BugSequentialSkipHead \/ IsEarliestIn(item, i, LiveQueued)
+  /\ LET e       == pendingClaim.exec
+         i       == pendingClaim.item
+         prov    == pendingClaim.provisional
+         parkOK  == ~parked \/ BugClaimIgnoresConcurrentPark
+         pauseOK == ~scopePaused \/ BugClaimIgnoresPausedScope
+         seqOK   == ~sequential \/ InProgSet = {} \/ BugSequentialOverlap
+         ordOK   == ~sequential \/ BugSequentialSkipHead \/ IsEarliestIn(item, i, LiveQueued)
          canCommit ==
            /\ parkOK
+           /\ pauseOK
            /\ nextToken <= MaxToken
            /\ execLease[e].item = 0
            /\ item[i].loc = "head"
@@ -397,25 +505,38 @@ ApplyClaim ==
                      ![i].confirmedClaims = IF prov
                                             THEN item[i].confirmedClaims
                                             ELSE item[i].confirmedClaims + 1]
+           readyNow == ShouldBeReady(m2, parked, scopePaused, now)
        IN
        /\ item' = m2
        /\ nextToken' = nextToken + 1
        /\ execLease' = [execLease EXCEPT
                           ![e] = [item |-> i, token |-> tok, paused |-> FALSE]]
        /\ backlogSize' = backlogSize - 1
-       /\ pointerReady' = ShouldBeReady(m2, parked, now)
+       /\ pointerReady' = readyNow
+       /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+       /\ hubHasPtr' = readyNow
+       /\ hubWaiting' = FALSE
+       /\ claimSpinCount' = IF readyNow THEN 0 ELSE claimSpinCount
+       /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
        /\ pendingClaim' = NoPendingClaim
        /\ claimedWhileParked' = (claimedWhileParked \/ parked)
+       /\ claimedWhilePaused' = (claimedWhilePaused \/ scopePaused)
+       /\ provHoldCount' = IF prov THEN provHoldCount + 1 ELSE provHoldCount
      ELSE
        /\ pendingClaim' = NoPendingClaim
        /\ UNCHANGED <<item, nextToken, execLease, backlogSize, pointerReady,
-                      claimedWhileParked>>
+                      activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                      claimedWhileParked, claimedWhilePaused, provHoldCount,
+                      claimSpinCount>>
   /\ UNCHANGED <<sequential, now, nextEnq, parked, parkStart, parkedUntil,
                  pendingScavenge, pendingUnpark, staleMutationOccurred,
-                 renewedLeaseEvicted, prematureUnparkOccurred>>
+                 renewedLeaseEvicted, prematureUnparkOccurred, scopePaused,
+                 seenRing, durableSeen, dupEnqSucceeded,
+                 staleClaimPending, staleClaimSnapVer>>
 
 \* ConfirmLease promotes a provisional lease to a confirmed lease with LeaseTTL.
 ConfirmLease ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ ~execLease[e].paused
@@ -429,16 +550,21 @@ ConfirmLease ==
                         ![i].provisional     = FALSE,
                         ![i].expiresAt       = now + LeaseTTL,
                         ![i].confirmedClaims = item[i].confirmedClaims + 1]
+          /\ provHoldCount' = provHoldCount - 1
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, backlogSize,
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
 
 \* ExtendLease extends expiresAt for a matching active lease token (Option A:
 \* may commit even after ObserveScavenge observed now >= expiresAt, before
 \* ApplyScavenge commits).
 ExtendLease ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ ~execLease[e].paused
@@ -456,12 +582,16 @@ ExtendLease ==
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* AckLease completes an in-progress item if the leaseToken matches (Option A),
-\* unparks the pointer, and re-activates pointerReady so a sequential pointer
-\* can dispatch its next queued item.
+\* records it in durable seenRing, unparks the pointer, and re-activates
+\* pointerReady so a sequential pointer can dispatch its next queued item.
 AckLease ==
+  /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ ~execLease[e].paused
@@ -471,6 +601,7 @@ AckLease ==
           /\ item[i].loc = "inprog"
           /\ item[i].token = tok
           /\ LET finalLoc == IF item[i].tombstoned THEN "canceled" ELSE "done"
+                 wasProv  == item[i].provisional
                  m2 == [item EXCEPT
                           ![i].loc              = finalLoc,
                           ![i].canceledInFlight = FALSE,
@@ -478,24 +609,34 @@ AckLease ==
                           ![i].token            = 0,
                           ![i].expiresAt        = 0,
                           ![i].owner            = "none"]
+                 readyNow == IF BugSequentialStrandedAfterAck /\ sequential
+                             THEN pointerReady
+                             ELSE ShouldBeReady(m2, FALSE, scopePaused, now)
              IN
              /\ item' = m2
              /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
              /\ parked' = FALSE
              /\ parkStart' = 0
              /\ parkedUntil' = 0
-             /\ pointerReady' = IF BugSequentialStrandedAfterAck /\ sequential
-                                THEN pointerReady
-                                ELSE ShouldBeReady(m2, FALSE, now)
+             /\ pointerReady' = readyNow
+             /\ activePointerListed' = ListedOf(m2, FALSE, readyNow)
+             /\ HubAfter(m2, readyNow)
+             /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+             /\ seenRing' = IF finalLoc = "done" THEN seenRing \cup {i} ELSE seenRing
+             /\ durableSeen' = IF finalLoc = "done" THEN durableSeen \cup {i} ELSE durableSeen
+             /\ provHoldCount' = IF wasProv THEN provHoldCount - 1 ELSE provHoldCount
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, backlogSize,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, dupEnqSucceeded,
+                 staleClaimPending, staleClaimSnapVer>>
 
 \* UnclaimAndPark returns an in-progress item to headWindow (or finalizes it
 \* as canceled if tombstoned in-flight) and parks the pointer capped at
 \* now + MaxParkTTL.
 UnclaimAndPark ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ ~execLease[e].paused
@@ -506,6 +647,7 @@ UnclaimAndPark ==
           /\ item[i].token = tok
           /\ \E d \in 1..MaxParkTTL :
                LET requeue == ~item[i].tombstoned \/ BugZombieRequeueCanceled
+                   wasProv == item[i].provisional
                    m2 == IF requeue
                          THEN [item EXCEPT
                                  ![i].loc              = "head",
@@ -532,16 +674,24 @@ UnclaimAndPark ==
                /\ parkStart' = now
                /\ parkedUntil' = parkTarget
                /\ pointerReady' = FALSE
+               /\ activePointerListed' = ListedOf(m2, TRUE, FALSE)
+               /\ hubHasPtr' = FALSE
+               /\ hubWaiting' = FALSE
+               /\ provHoldCount' = IF wasProv THEN provHoldCount - 1 ELSE provHoldCount
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, claimSpinCount,
+                 hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* ParkPointer parks an unparked (or already-expired) pointer bounded by
 \* now + MaxParkTTL (e.g. concurrency/throttle backoff).  can commit between
 \* ObserveClaim and ApplyClaim, or between ObserveExpiredPark and
 \* ApplyConditionalUnpark.
 ParkPointer ==
+  /\ ~staleClaimPending
+  /\ ~scopePaused
   /\ (~parked \/ now >= parkedUntil)
   /\ LiveQueued # {}
   /\ \E d \in 1..MaxParkTTL :
@@ -553,16 +703,23 @@ ParkPointer ==
        /\ parkStart' = now
        /\ parkedUntil' = parkTarget
        /\ pointerReady' = FALSE
+       /\ activePointerListed' = ListedOf(item, TRUE, FALSE)
+       /\ hubHasPtr' = IF InProgSet = {} THEN hubHasPtr ELSE FALSE
+       /\ hubWaiting' = IF InProgSet = {} THEN hubWaiting ELSE FALSE
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
 \* executor crash / GC pause, zombie stale-token attempts, and lease scavenge
 \* (stage vs apply).
 
 ExecutorDieOrPause ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ ~execLease[e].paused
@@ -571,11 +728,15 @@ ExecutorDieOrPause ==
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* zombie executor wakes up with a stale token and tries to Ack.
 \* normally rejected; BugStaleTokenAck erroneously accepts it.
 StaleZombieAck ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ execLease[e].paused
@@ -585,6 +746,7 @@ StaleZombieAck ==
           /\ (item[i].loc # "inprog" \/ item[i].token # tok)
           /\ IF BugStaleTokenAck /\ item[i].loc \in {"head", "inprog"} THEN
                LET wasHead == item[i].loc = "head"
+                   wasProv == item[i].loc = "inprog" /\ item[i].provisional
                    m2 == [item EXCEPT
                             ![i].loc              = "done",
                             ![i].canceledInFlight = FALSE,
@@ -593,22 +755,34 @@ StaleZombieAck ==
                             ![i].expiresAt        = 0,
                             ![i].owner            = "none"]
                IN
+               LET readyNow == ShouldBeReady(m2, parked, scopePaused, now) IN
                /\ item' = m2
                /\ backlogSize' = IF wasHead THEN backlogSize - 1 ELSE backlogSize
-               /\ pointerReady' = ShouldBeReady(m2, parked, now)
+               /\ pointerReady' = readyNow
+               /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+               /\ HubAfter(m2, readyNow)
+               /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
                /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
                /\ staleMutationOccurred' = TRUE
+               /\ seenRing' = seenRing \cup {i}
+               /\ durableSeen' = durableSeen \cup {i}
+               /\ provHoldCount' = IF wasProv THEN provHoldCount - 1 ELSE provHoldCount
              ELSE
                \* stale token properly rejected; no state change to item.
                /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
-               /\ UNCHANGED <<item, backlogSize, pointerReady, staleMutationOccurred>>
+               /\ UNCHANGED <<item, backlogSize, pointerReady,
+                              activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                              staleMutationOccurred, seenRing, durableSeen,
+                              provHoldCount, claimSpinCount>>
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, parked, parkStart,
                  parkedUntil, pendingScavenge, pendingClaim, pendingUnpark,
                  renewedLeaseEvicted, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 dupEnqSucceeded, staleClaimPending, staleClaimSnapVer>>
 
 \* zombie executor wakes up with a stale token and tries to Extend -> rejected.
 StaleZombieExtend ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ execLease[e].paused
@@ -621,10 +795,14 @@ StaleZombieExtend ==
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* zombie executor wakes up with a stale token and tries to Unclaim -> rejected.
 StaleZombieUnclaim ==
+  /\ ~staleClaimPending
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ execLease[e].paused
@@ -637,13 +815,17 @@ StaleZombieUnclaim ==
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* ObserveScavenge observes an expired lease (now >= expiresAt) and stages a
 \* pending scavenge (item, token) without immediately removing the lease.
 \* a concurrent ExtendLease, ConfirmLease, AckLease, or UnclaimAndPark can
 \* commit before ApplyScavenge runs.
 ObserveScavenge ==
+  /\ ~staleClaimPending
   /\ ~pendingScavenge.active
   /\ \E i \in InProgSet :
        /\ now >= item[i].expiresAt
@@ -654,15 +836,21 @@ ObserveScavenge ==
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
 
 \* ApplyScavenge re-checks now >= item[i].expiresAt /\ item[i].token = tok at
 \* apply time.  if ExtendLease or ConfirmLease committed first and raised
 \* expiresAt > now, ApplyScavenge drops the stale pending scavenge without
 \* evicting the renewed lease (unless BugScavengeIgnoresRenewal skips the
 \* deadline re-check).  otherwise it requeues to headWindow (or drops canceled
-\* in-flight), fences the old token, and bumps confirmedScavenges ONLY for
-\* confirmed leases.
+\* in-flight), fences the old token, releases provHoldCount on provisional
+\* leases (unless BugProvisionalHoldLeaksOnCancelOrScavenge leaks it), and bumps
+\* confirmedScavenges ONLY for confirmed leases.  attempt does not change.  the
+\* confirmed scavenge that raises confirmedScavenges to ScavengeDropLimit deletes
+\* the item and adds it to the seen ring, the same as AckLease.
 ApplyScavenge ==
   /\ pendingScavenge.active
   /\ LET i              == pendingScavenge.item
@@ -672,11 +860,17 @@ ApplyScavenge ==
          evict          == stillSameLease /\ (stillExpired \/ BugScavengeIgnoresRenewal)
      IN
      IF evict THEN
-       LET requeue     == ~item[i].tombstoned \/ BugZombieRequeueCanceled
-           burnAttempt == ~item[i].provisional \/ BugProvisionalBurnsAttempt
+       LET wasProv     == item[i].provisional
+           burnAttempt == ~wasProv \/ BugProvisionalBurnsAttempt
            newScav     == IF burnAttempt
                           THEN item[i].confirmedScavenges + 1
                           ELSE item[i].confirmedScavenges
+           newAttempt  == IF ~wasProv /\ BugScavengeBurnsAttempt
+                          THEN item[i].attempt + 1
+                          ELSE item[i].attempt
+           atLimit     == ~wasProv /\ newScav >= ScavengeDropLimit /\ ~BugScavengeIgnoresDropLimit
+           requeue     == (~item[i].tombstoned \/ BugZombieRequeueCanceled) /\ ~atLimit
+           dropAtLimit == atLimit /\ ~item[i].tombstoned
            m2 == IF requeue
                  THEN [item EXCEPT
                          ![i].loc                = "head",
@@ -685,19 +879,24 @@ ApplyScavenge ==
                          ![i].token              = 0,
                          ![i].expiresAt          = 0,
                          ![i].owner              = "none",
-                         ![i].confirmedScavenges = newScav]
+                         ![i].confirmedScavenges = newScav,
+                         ![i].attempt            = newAttempt]
                  ELSE [item EXCEPT
-                         ![i].loc                = "canceled",
+                         ![i].loc                = IF dropAtLimit THEN "done" ELSE "canceled",
                          ![i].canceledInFlight   = FALSE,
                          ![i].provisional        = FALSE,
                          ![i].token              = 0,
                          ![i].expiresAt          = 0,
                          ![i].owner              = "none",
                          ![i].confirmedScavenges = newScav]
+           readyNow == ShouldBeReady(m2, parked, scopePaused, now)
        IN
        /\ item' = m2
        /\ backlogSize' = IF requeue THEN backlogSize + 1 ELSE backlogSize
-       /\ pointerReady' = ShouldBeReady(m2, parked, now)
+       /\ pointerReady' = readyNow
+       /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+       /\ HubAfter(m2, readyNow)
+       /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
        \* note: owner's execLease handle is NOT cleared here if paused,
        \* so the zombie executor retains its stale token and can attempt
        \* StaleZombieAck / StaleZombieExtend / StaleZombieUnclaim later!
@@ -707,17 +906,25 @@ ApplyScavenge ==
                           ELSE execLease[e]]
        /\ pendingScavenge' = NoPendingScavenge
        /\ renewedLeaseEvicted' = (renewedLeaseEvicted \/ ~stillExpired)
+       /\ provHoldCount' = IF wasProv /\ ~BugProvisionalHoldLeaksOnCancelOrScavenge
+                           THEN provHoldCount - 1
+                           ELSE provHoldCount
+       /\ seenRing' = IF dropAtLimit THEN seenRing \cup {i} ELSE seenRing
+       /\ durableSeen' = IF dropAtLimit THEN durableSeen \cup {i} ELSE durableSeen
      ELSE
        /\ pendingScavenge' = NoPendingScavenge
-       /\ UNCHANGED <<item, backlogSize, pointerReady, execLease,
-                      renewedLeaseEvicted>>
+       /\ UNCHANGED <<item, backlogSize, pointerReady, activePointerListed,
+                      hubHasPtr, hubWaiting, hubVer, execLease, renewedLeaseEvicted,
+                      provHoldCount, claimSpinCount, seenRing, durableSeen>>
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, parked, parkStart,
                  parkedUntil, pendingClaim, pendingUnpark,
                  staleMutationOccurred, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 dupEnqSucceeded,
+                 staleClaimPending, staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
-\* multi-tier cancels (headWindow, coldFIFO, and inProg).
+\* multi-tier cancels (headWindow, coldFIFO, and inProg) and unleased deletes.
 
 CancelOne(st) ==
   CASE st.loc = "head" ->
@@ -733,53 +940,281 @@ CancelOne(st) ==
     [] OTHER -> st
 
 CancelItem ==
+  /\ ~staleClaimPending
   /\ \E i \in Items :
        /\ item[i].loc \in {"head", "cold", "inprog"}
        /\ ~item[i].tombstoned
        /\ LET dec == IF item[i].loc \in {"head", "cold"} THEN 1 ELSE 0
               m2  == [item EXCEPT ![i] = CancelOne(item[i])]
+              readyNow == ShouldBeReady(m2, parked, scopePaused, now)
           IN
           /\ item' = m2
           /\ backlogSize' = backlogSize - dec
-          /\ pointerReady' = ShouldBeReady(m2, parked, now)
+          /\ pointerReady' = readyNow
+          /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+          /\ HubAfter(m2, readyNow)
+          /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
 
 CancelGroup ==
+  /\ ~staleClaimPending
   /\ LET targets == {i \in Items : item[i].loc \in {"head", "cold", "inprog"}
                                    /\ ~item[i].tombstoned}
          queuedTargets == {i \in targets : item[i].loc \in {"head", "cold"}}
          m2 == [i \in Items |-> IF i \in targets THEN CancelOne(item[i]) ELSE item[i]]
+         readyNow == ShouldBeReady(m2, parked, scopePaused, now)
      IN
      /\ Cardinality(targets) >= 2
      /\ item' = m2
      /\ backlogSize' = backlogSize - Cardinality(queuedTargets)
-     /\ pointerReady' = ShouldBeReady(m2, parked, now)
+     /\ pointerReady' = readyNow
+     /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+     /\ HubAfter(m2, readyNow)
+     /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
+
+\* UnleasedDelete models MutateItemByID(Delete: true) on a queued item.  the
+\* seen ring gets the item in memory, and the WAL record carries the same entry
+\* so a restart rebuilds it.  BugUnleasedDeleteLosesIdempotency leaves the
+\* entry out of what a restart rebuilds.
+UnleasedDelete ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ \E i \in LiveQueued :
+       LET m2 == IF item[i].loc = "head"
+                 THEN [item EXCEPT ![i].loc = "canceled", ![i].tombstoned = FALSE]
+                 ELSE [item EXCEPT ![i].loc = "canceled",
+                                   ![i].tombstoned = FALSE,
+                                   ![i].inColdSeg = TRUE,
+                                   ![i].alreadyDec = TRUE]
+           readyNow == ShouldBeReady(m2, parked, scopePaused, now)
+       IN
+       /\ item' = m2
+       /\ backlogSize' = backlogSize - 1
+       /\ pointerReady' = readyNow
+       /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+       /\ HubAfter(m2, readyNow)
+       /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+       /\ seenRing' = seenRing \cup {i}
+       /\ durableSeen' = IF BugUnleasedDeleteLosesIdempotency
+                         THEN durableSeen
+                         ELSE durableSeen \cup {i}
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
+                 parkStart, parkedUntil, pendingScavenge, pendingClaim,
+                 pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, dupEnqSucceeded, provHoldCount,
+                 staleClaimPending, staleClaimSnapVer>>
+
+\* TakeCheckpoint models Table.SpillAndCheckpoint.  the checkpoint holds the
+\* seen ring in memory, and the WAL before it is truncated.  durableSeen is the
+\* set of seen ring entries that the checkpoint plus the WAL tail can rebuild.
+TakeCheckpoint ==
+  /\ ~staleClaimPending
+  /\ durableSeen' = seenRing
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer>>
+
+\* CrashRestart models a process restart that rebuilds the Table from the last
+\* checkpoint and then replays the WAL tail.  the seen ring after the restart
+\* holds only the entries in durableSeen.
+CrashRestart ==
+  /\ ~staleClaimPending
+  /\ seenRing' = durableSeen
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer>>
+
+\* RetryDuplicateEnqueue models a retry Enqueue of an item that was acked or
+\* deleted without a lease.  Table.Enqueue rejects the item when the seen ring
+\* holds it.  otherwise the duplicate goes into the queue again.
+RetryDuplicateEnqueue ==
+  /\ ~staleClaimPending
+  /\ ~dupEnqSucceeded
+  /\ \E i \in Items :
+       /\ (item[i].loc = "done" \/ (item[i].loc = "canceled" /\ ~item[i].tombstoned))
+       /\ dupEnqSucceeded' = (i \notin seenRing)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, provHoldCount,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting,
+                 hubVer, staleClaimPending, staleClaimSnapVer>>
+
+-----------------------------------------------------------------------------
+\* scope pause / unpause, dispatch no-spin check, and 2-step stale ClaimWork race.
+
+PauseScope ==
+  /\ ~staleClaimPending
+  /\ ~scopePaused
+  /\ ~parked
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ LiveQueued # {}
+  /\ scopePaused' = TRUE
+  /\ pointerReady' = FALSE
+  /\ activePointerListed' = ListedOf(item, parked, FALSE)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pendingScavenge,
+                 pendingClaim, pendingUnpark, staleMutationOccurred,
+                 renewedLeaseEvicted, claimedWhileParked,
+                 prematureUnparkOccurred, claimedWhilePaused, seenRing,
+                 durableSeen, dupEnqSucceeded, provHoldCount, claimSpinCount,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer>>
+
+UnpauseScope ==
+  /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
+  /\ scopePaused
+  /\ LET readyNow == ShouldBeReady(item, parked, FALSE, now) IN
+     /\ scopePaused' = FALSE
+     /\ pointerReady' = readyNow
+     /\ activePointerListed' = ListedOf(item, parked, readyNow)
+     /\ HubAfter(item, readyNow)
+     /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pendingScavenge,
+                 pendingClaim, pendingUnpark, staleMutationOccurred,
+                 renewedLeaseEvicted, claimedWhileParked,
+                 prematureUnparkOccurred, claimedWhilePaused, seenRing,
+                 durableSeen, dupEnqSucceeded, provHoldCount,
+                 staleClaimPending, staleClaimSnapVer>>
+
+\* ClaimWorkPollUnclaimable is one ClaimWork pass in
+\* pkg/execution/queue/ssqueue/local_client.go that gets an empty ClaimBatch
+\* response.  an empty, parked, or paused pointer loses its hub entry, and a
+\* pointer with queued work keeps its entry with a 10 ms transient wait.  with
+\* BugClaimSpinsOnUnclaimablePointer the entry stays selectable, so the next
+\* pass selects the same pointer with nothing changed.
+ClaimWorkPollUnclaimable ==
+  /\ hubHasPtr
+  /\ ~hubWaiting
+  /\ ~ShouldBeReady(item, parked, scopePaused, now)
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ ~(\E e \in Executors : execLease[e].paused)
+  /\ ColdSegSetOf(item) = {}
+  /\ claimSpinCount < 2
+  /\ claimSpinCount' = claimSpinCount + 1
+  /\ IF LiveQueued # {} /\ ~parked /\ ~scopePaused THEN
+       /\ hubWaiting' = ~BugClaimSpinsOnUnclaimablePointer
+       /\ UNCHANGED hubHasPtr
+     ELSE
+       /\ hubHasPtr' = FALSE
+       /\ UNCHANGED hubWaiting
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, activePointerListed, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
+
+\* StartStaleClaim models Worker B receiving an empty/paused/parked
+\* ClaimBatchResp at snapshot version hubVer before reconciling readyHub.
+StartStaleClaim ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ ~(\E e \in Executors : execLease[e].paused)
+  /\ ColdSegSetOf(item) = {}
+  /\ hubHasPtr
+  /\ ~hubWaiting
+  /\ ~ShouldBeReady(item, parked, scopePaused, now)
+  /\ hubVer < MaxHubVer
+  /\ staleClaimPending' = TRUE
+  /\ staleClaimSnapVer' = hubVer
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer>>
+
+\* FinishStaleClaim models Worker B reconciling that stale ClaimBatchResp into
+\* readyHub. Clean design only clears hubHasPtr if hubVer = staleClaimSnapVer
+\* (so a newer OnReadyEvent is never evicted); BugStaleClaimEvictsFreshReady
+\* unconditionally clears hubHasPtr and strands the ready pointer.
+FinishStaleClaim ==
+  /\ staleClaimPending
+  /\ staleClaimPending' = FALSE
+  /\ staleClaimSnapVer' = 0
+  /\ hubVer' = 0
+  /\ LET keep == ~BugStaleClaimEvictsFreshReady /\ hubVer # staleClaimSnapVer IN
+     /\ hubHasPtr' = (keep /\ hubHasPtr)
+     /\ hubWaiting' = (keep /\ hubWaiting)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, claimSpinCount, activePointerListed>>
 
 -----------------------------------------------------------------------------
 \* virtual clock advance, conditional unpark (stage vs apply), and instant wake.
 
 AdvanceTime ==
+  /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
   /\ now < MaxTime
-  /\ LET t == now + 1 IN
+  /\ LET t == now + 1
+         readyNow == ShouldBeReady(item, parked, scopePaused, t)
+     IN
      /\ now' = t
-     /\ pointerReady' = ShouldBeReady(item, parked, t)
+     /\ pointerReady' = readyNow
+     /\ activePointerListed' = ListedOf(item, parked, readyNow)
+     /\ hubHasPtr' = NextHubHasPtr(hubHasPtr, item, readyNow)
+     \* the transient wait in the hub is 10 ms, so it always ends before the
+     \* next tick.
+     /\ hubWaiting' = FALSE
+     /\ claimSpinCount' = 0
+     /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
   /\ UNCHANGED <<sequential, nextToken, nextEnq, item, execLease, backlogSize,
                  parked, parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
 
 \* ObserveExpiredPark observes an expired park (parked /\ now >= parkedUntil)
 \* and stages pendingUnpark.  a concurrent ParkPointer or UnclaimAndPark may
 \* freshly park the pointer with parkedUntil > now before ApplyConditionalUnpark
 \* runs.
 ObserveExpiredPark ==
+  /\ ~staleClaimPending
   /\ ~pendingUnpark
   /\ parked
   /\ now >= parkedUntil
@@ -788,7 +1223,10 @@ ObserveExpiredPark ==
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
-                 prematureUnparkOccurred>>
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
 
 \* ApplyConditionalUnpark re-checks parked /\ now >= parkedUntil at apply time.
 \* if a fresh ParkPointer or UnclaimAndPark moved parkedUntil > now, it drops
@@ -800,31 +1238,45 @@ ApplyConditionalUnpark ==
          doUnpark     == parked /\ (stillExpired \/ BugUnparkWipesFreshPark)
      IN
      IF doUnpark THEN
+       LET readyNow == ShouldBeReady(item, FALSE, scopePaused, now) IN
        /\ parked' = FALSE
        /\ parkStart' = 0
        /\ parkedUntil' = 0
-       /\ pointerReady' = ShouldBeReady(item, FALSE, now)
+       /\ pointerReady' = readyNow
+       /\ activePointerListed' = ListedOf(item, FALSE, readyNow)
+       /\ HubAfter(item, readyNow)
+       /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
        /\ pendingUnpark' = FALSE
        /\ prematureUnparkOccurred' = (prematureUnparkOccurred \/ ~stillExpired)
      ELSE
        /\ pendingUnpark' = FALSE
        /\ UNCHANGED <<parked, parkStart, parkedUntil, pointerReady,
-                      prematureUnparkOccurred>>
+                      activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                      prematureUnparkOccurred, claimSpinCount>>
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, pendingScavenge, pendingClaim,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked>>
+                 claimedWhileParked, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 staleClaimPending, staleClaimSnapVer>>
 
 WakePointer ==
+  /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
   /\ parked
-  /\ parked' = FALSE
-  /\ parkStart' = 0
-  /\ parkedUntil' = 0
-  /\ pointerReady' = ShouldBeReady(item, FALSE, now)
+  /\ LET readyNow == ShouldBeReady(item, FALSE, scopePaused, now) IN
+     /\ parked' = FALSE
+     /\ parkStart' = 0
+     /\ parkedUntil' = 0
+     /\ pointerReady' = readyNow
+     /\ activePointerListed' = ListedOf(item, FALSE, readyNow)
+     /\ HubAfter(item, readyNow)
+     /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
-                 claimedWhileParked, prematureUnparkOccurred>>
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
 
 Next ==
   \/ Enqueue \/ SpillHeadToCold \/ RefillColdToHead
@@ -832,7 +1284,10 @@ Next ==
   \/ AckLease \/ UnclaimAndPark \/ ParkPointer
   \/ ExecutorDieOrPause \/ StaleZombieAck \/ StaleZombieExtend \/ StaleZombieUnclaim
   \/ ObserveScavenge \/ ApplyScavenge
-  \/ CancelItem \/ CancelGroup
+  \/ CancelItem \/ CancelGroup \/ UnleasedDelete
+  \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue
+  \/ PauseScope \/ UnpauseScope \/ ClaimWorkPollUnclaimable
+  \/ StartStaleClaim \/ FinishStaleClaim
   \/ AdvanceTime \/ ObserveExpiredPark \/ ApplyConditionalUnpark \/ WakePointer
 
 Spec == Init /\ [][Next]_vars
@@ -892,16 +1347,23 @@ ParkBoundedByMaxTTL ==
   parked => parkedUntil <= parkStart + MaxParkTTL
 
 \* 8. watchdog invariant: if live backlog is due (at <= now), the pointer must
-\*    be ready, bounded-parked, or sequential-blocked by an active in-prog item.
+\*    be ready, paused by scope control, bounded-parked, or sequential-blocked
+\*    by an active in-prog item.
 NoStrandedReadyPointer ==
   (backlogSize > 0 /\ MinQueuedAt <= now) =>
     (pointerReady
+     \/ scopePaused
      \/ (parked /\ parkedUntil <= parkStart + MaxParkTTL)
      \/ (sequential /\ InProgSet # {}))
 
-\* 9. provisional lease expiry never burns a confirmed delivery attempt.
-ProvisionalExpiryDoesNotBurnAttempt ==
-  \A i \in Items : item[i].confirmedScavenges <= item[i].confirmedClaims
+\* 9. a lease that ends by expiry never uses up an attempt.  a provisional
+\*    expiry does not raise confirmedScavenges, and no expiry raises attempt.
+\*    the model has no worker requeue, which is the only action that raises
+\*    attempt, so attempt stays 0.
+LeaseExpiryDoesNotBurnAttempt ==
+  \A i \in Items :
+    /\ item[i].confirmedScavenges <= item[i].confirmedClaims
+    /\ item[i].attempt = 0
 
 \* 10. ApplyScavenge never evicts a lease whose expiresAt was renewed (> now).
 NoEvictionOfRenewedLease ==
@@ -914,4 +1376,39 @@ NoClaimWhileParked ==
 \* 12. ApplyConditionalUnpark never wipes out a fresh park whose parkedUntil > now.
 NoPrematureUnpark ==
   ~prematureUnparkOccurred
+
+\* 13. ApplyClaim never commits a claim while any ancestor scope is paused (P0 #4).
+InvPausedScopeNeverClaimed ==
+  ~claimedWhilePaused
+
+\* 14. ListPointers lists the pointer whenever it has queued or leased work, also
+\*     when the work is parked, paused, sequential-busy, or not yet due.
+InvAllLiveWorkDiscoverable ==
+  HasLiveWork => activePointerListed
+
+\* 15. a retry Enqueue of an acked item or an item deleted without a lease is
+\*     rejected as a duplicate, also after a restart.
+InvIdempotencySurvivesCrash ==
+  ~dupEnqSucceeded
+
+\* 16. Provisional hold count equals the exact number of live provisional leases
+\*     (zero drift; never leaks on scavenge/delete/cancel) (P0 #8).
+InvProvisionalHoldConservation ==
+  provHoldCount = Cardinality({i \in Items : item[i].loc = "inprog" /\ item[i].provisional})
+
+\* 17. ClaimWork sends at most one empty ClaimBatch for the pointer between two
+\*     ready events or clock advances.
+InvDispatchNoSpin ==
+  claimSpinCount <= 1
+
+\* 18. Ready hub never strands a pointer that Table considers ready (even under
+\*     a racing 2-step stale empty/parked ClaimBatchResp).
+InvHubNeverStrandsReadyPointer ==
+  ShouldBeReady(item, parked, scopePaused, now) => (hubHasPtr /\ ~hubWaiting)
+
+\* 19. no queued or leased item has reached ScavengeDropLimit.  the confirmed
+\*     scavenge that reaches the limit deletes the item instead of requeueing it.
+NoRequeueAtScavengeDropLimit ==
+  \A i \in Items :
+    item[i].loc \in {"head", "cold", "inprog"} => item[i].confirmedScavenges < ScavengeDropLimit
 =============================================================================

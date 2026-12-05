@@ -429,9 +429,9 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		return ErrStoreClosed
 	}
 
-	// Deduplicate any segments sharing the same (owner, SeqNum) (crash mid-defrag);
-	// keep the higher BlockEpoch copy (breaking same-block ties by higher slotIdx)
-	// and retire the older one.
+	// deduplicate segments that share an owner and a SeqNum.  keep the copy that
+	// a checkpoint pop offset names, else the copy with the higher BlockEpoch and
+	// then the higher slotIdx, and retire the other copy.
 	s.dedupRecoveredSegsLocked()
 	if s.closed {
 		return ErrStoreClosed
@@ -1083,8 +1083,86 @@ func segIsNewer(cand, cur *coldSegRef) bool {
 	return cand.slotIdx > cur.slotIdx
 }
 
+// checkpointNamesSegLocked reports whether a pop offset in the latest 0x13
+// checkpoint for seg's vshard names this exact copy of seg.  the consumed index
+// in that pop offset counts items of this copy only, so another copy of the
+// same SeqNum cannot use it.
+func (s *ODirectFIFOWheelStore) checkpointNamesSegLocked(seg *coldSegRef) bool {
+	if seg.ownerKind != SlotOwnerFIFO {
+		return false
+	}
+	pos := s.ckptData[seg.vshard].PopOffsets
+	i := sort.Search(len(pos), func(i int) bool {
+		po := pos[i]
+		if po.VShard != seg.vshard {
+			return po.VShard > seg.vshard
+		}
+		if po.PointerHash != seg.ptr {
+			return po.PointerHash > seg.ptr
+		}
+		if po.Lane != seg.lane {
+			return po.Lane > seg.lane
+		}
+		return po.SeqNum >= seg.seqNum
+	})
+	for ; i < len(pos); i++ {
+		po := pos[i]
+		if po.VShard != seg.vshard || po.PointerHash != seg.ptr || po.Lane != seg.lane || po.SeqNum != seg.seqNum {
+			return false
+		}
+		if po.ConsumedIdx != math.MaxUint32 && po.BlockID == seg.blockID && po.BlockEpoch == seg.blockEpoch && po.SlotIdx == seg.slotIdx {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ODirectFIFOWheelStore) checkpointCutIncludesSegLocked(seg *coldSegRef) bool {
+	if seg == nil {
+		return false
+	}
+	ckpt, ok := s.ckptData[seg.vshard]
+	if !ok || !ckpt.HasBlockCuts {
+		return false
+	}
+	cuts := ckpt.LiveBlockCuts
+	i := sort.Search(len(cuts), func(i int) bool {
+		if cuts[i].BlockID != seg.blockID {
+			return cuts[i].BlockID > seg.blockID
+		}
+		return cuts[i].BlockEpoch >= seg.blockEpoch
+	})
+	if i >= len(cuts) || cuts[i].BlockID != seg.blockID || cuts[i].BlockEpoch != seg.blockEpoch {
+		return false
+	}
+	if cuts[i].ValidLimit == 0 {
+		return false
+	}
+	if seg.blockType == BlockTypeFIFOSharedSlab {
+		return seg.slotIdx < cuts[i].ValidLimit
+	}
+	return true
+}
+
 func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 	var allLosers []*coldSegRef
+
+	// A copy included in the winning checkpoint's LiveBlockCuts (or named by a
+	// checkpoint PopOffset) is the exact copy the checkpoint counted. A newer
+	// copy of the same SeqNum comes from a DefragStep after that checkpoint,
+	// and keeping it loses items it dropped or shifts consumedIdx onto the
+	// wrong items.
+	keepCand := func(cand, cur *coldSegRef) bool {
+		candInCut := s.checkpointCutIncludesSegLocked(cand)
+		if candInCut != s.checkpointCutIncludesSegLocked(cur) {
+			return candInCut
+		}
+		candNamed := s.checkpointNamesSegLocked(cand)
+		if candNamed != s.checkpointNamesSegLocked(cur) {
+			return candNamed
+		}
+		return segIsNewer(cand, cur)
+	}
 
 	for _, st := range s.fifos {
 		bySeq := make(map[uint64]*coldSegRef, len(st.segs))
@@ -1093,7 +1171,7 @@ func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 				continue
 			}
 			if prev, exists := bySeq[seg.seqNum]; exists {
-				if segIsNewer(seg, prev) {
+				if keepCand(seg, prev) {
 					allLosers = append(allLosers, prev)
 					bySeq[seg.seqNum] = seg
 				} else {
@@ -1112,7 +1190,7 @@ func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 				continue
 			}
 			if prev, exists := bySeq[seg.seqNum]; exists {
-				if segIsNewer(seg, prev) {
+				if keepCand(seg, prev) {
 					allLosers = append(allLosers, prev)
 					bySeq[seg.seqNum] = seg
 				} else {
@@ -1221,4 +1299,339 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 			}
 		}
 	}
+}
+
+// PruneToCheckpoint trims every post-checkpoint cold write for vshard so cold
+// storage matches the exact durable 0x13 checkpoint cut restored by the caller
+// (or empty if vshard has no durable checkpoint yet):
+//   - Any 0x10/0x11/0x12 data block allocated after the checkpoint (absent from
+//     LiveBlockCuts) is retired and physically recycled.
+//   - Any 0x11 shared slot with slotIdx >= ValidLimit is retired and recorded
+//     in retiredSlots so future checkpoints never resurrect it.
+//   - Any 0x10/0x12 dedicated block with trailing pages > ValidLimit is
+//     truncated back to pages 1..ValidLimit with recomputed metadata.
+//
+// Safe to call during crash recovery or snapshot install (even while
+// needsCatchup is still set) and idempotent across repeated crashes before the
+// next checkpoint.
+func (s *ODirectFIFOWheelStore) PruneToCheckpoint(ctx context.Context, vshard VShardID) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+
+	ckpt, hasCkpt := s.ckptData[vshard]
+	if hasCkpt && !ckpt.HasBlockCuts {
+		// Legacy v1 checkpoint without per-block cut metadata.
+		return nil
+	}
+
+	type cutKey struct {
+		blockID    uint32
+		blockEpoch uint64
+	}
+	cuts := make(map[cutKey]uint16, len(ckpt.LiveBlockCuts))
+	if hasCkpt {
+		for _, lc := range ckpt.LiveBlockCuts {
+			cuts[cutKey{blockID: lc.BlockID, blockEpoch: lc.BlockEpoch}] = lc.ValidLimit
+		}
+	}
+
+	dropSegWithoutWatermarkLocked := func(seg *coldSegRef) {
+		if seg == nil || !seg.live {
+			return
+		}
+		seg.live = false
+		s.unlinkSegLocked(seg)
+	}
+
+	var blockIDs []uint32
+	for id, m := range s.blocks {
+		if m.VShard != vshard || m.BlockType == BlockTypeCheckpointMeta {
+			continue
+		}
+		if m.State == BlockStateActive || m.State == BlockStateSealed {
+			blockIDs = append(blockIDs, id)
+		}
+	}
+	sort.Slice(blockIDs, func(i, j int) bool { return blockIDs[i] < blockIDs[j] })
+
+	for _, bid := range blockIDs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if s.closed {
+			return ErrStoreClosed
+		}
+		m, ok := s.blocks[bid]
+		if !ok || m.VShard != vshard || (m.State != BlockStateActive && m.State != BlockStateSealed) {
+			continue
+		}
+		validLimit, keep := cuts[cutKey{blockID: m.BlockID, blockEpoch: m.BlockEpoch}]
+		if !keep || validLimit == 0 {
+			switch m.BlockType {
+			case BlockTypeFIFOSharedSlab:
+				for slotIdx, seg := range m.Slots {
+					if seg != nil {
+						dropSegWithoutWatermarkLocked(seg)
+						m.Slots[slotIdx] = nil
+					}
+				}
+				m.LiveSlots = 0
+				m.LiveItems = 0
+			case BlockTypeFIFODedicated, BlockTypeWheelBucket:
+				if m.Seg != nil {
+					dropSegWithoutWatermarkLocked(m.Seg)
+				}
+				delete(s.wheelFastFwds, m.BlockID)
+				m.LiveItems = 0
+			}
+			m.CkptPinnedSeq = 0
+			s.freeBlockLocked(m.BlockID, false)
+			continue
+		}
+
+		switch m.BlockType {
+		case BlockTypeFIFOSharedSlab:
+			prunedAny := false
+			for slotIdx := int(validLimit); slotIdx < len(m.Slots); slotIdx++ {
+				seg := m.Slots[slotIdx]
+				if seg == nil {
+					continue
+				}
+				prunedAny = true
+				dropSegWithoutWatermarkLocked(seg)
+				m.Slots[slotIdx] = nil
+				s.recordRetiredSlotLocked(m.BlockID, m.BlockEpoch, uint16(slotIdx))
+			}
+			if !prunedAny {
+				continue
+			}
+			m.MinAtMS = EmptyWatermarkMS
+			m.MaxAtMS = math.MinInt64
+			m.MinGroupTS = math.MaxInt64
+			m.MaxGroupTS = 0
+			m.MinEnqueueLSN = math.MaxUint64
+			m.MaxEnqueueLSN = 0
+			m.TotalItems = 0
+			m.LiveItems = 0
+			m.LiveSlots = 0
+			m.ValidBytes = 0
+			for slotIdx := 0; slotIdx < int(validLimit) && slotIdx < len(m.Slots); slotIdx++ {
+				seg := m.Slots[slotIdx]
+				if seg == nil || !seg.live {
+					continue
+				}
+				m.LiveSlots++
+				m.TotalItems += int32(seg.totalItems)
+				if seg.consumedIdx < seg.totalItems {
+					m.LiveItems += int32(seg.totalItems - seg.consumedIdx)
+				}
+				m.ValidBytes += seg.validBytes
+				if seg.minAtMS < m.MinAtMS {
+					m.MinAtMS = seg.minAtMS
+				}
+				if seg.maxAtMS > m.MaxAtMS {
+					m.MaxAtMS = seg.maxAtMS
+				}
+				if seg.minGroupTS < m.MinGroupTS {
+					m.MinGroupTS = seg.minGroupTS
+				}
+				if seg.maxGroupTS > m.MaxGroupTS {
+					m.MaxGroupTS = seg.maxGroupTS
+				}
+				if seg.minEnqueueLSN < m.MinEnqueueLSN {
+					m.MinEnqueueLSN = seg.minEnqueueLSN
+				}
+				if seg.maxEnqueueLSN > m.MaxEnqueueLSN {
+					m.MaxEnqueueLSN = seg.maxEnqueueLSN
+				}
+			}
+			if m.LiveSlots == 0 || m.LiveItems <= 0 {
+				m.CkptPinnedSeq = 0
+				s.freeBlockLocked(m.BlockID, false)
+			}
+
+		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
+			seg := m.Seg
+			if seg == nil || !seg.live || seg.usedPages <= validLimit {
+				continue
+			}
+			gen := s.resetGen
+			blkID, blkEpoch, blkType := m.BlockID, m.BlockEpoch, m.BlockType
+			m.ReadPins++
+			s.beginOffLockIOLocked()
+			s.mu.Unlock()
+			items, nRead, readErr := s.readDiskSegmentItems(blkID, blkEpoch, blkType, 0, validLimit)
+			s.mu.Lock()
+			s.endOffLockIOLocked()
+			s.bytesRead += nRead
+			if curM, exists := s.blocks[blkID]; exists && curM == m && curM.ReadPins > 0 {
+				curM.ReadPins--
+			}
+			if readErr != nil {
+				return readErr
+			}
+			if s.closed {
+				return ErrStoreClosed
+			}
+			if s.resetGen != gen {
+				return ErrNeedsCatchup
+			}
+			curM, exists := s.blocks[blkID]
+			if !exists || curM != m || m.Seg == nil || !m.Seg.live {
+				continue
+			}
+
+			var totalValidBytes int64
+			minAtMS := EmptyWatermarkMS
+			maxAtMS := int64(math.MinInt64)
+			minGroupTS := int64(math.MaxInt64)
+			maxGroupTS := int64(0)
+			minLSN := uint64(math.MaxUint64)
+			var maxLSN uint64
+			for i := range items {
+				it := &items[i]
+				if sz, err := encodedColdItemSize(*it); err == nil {
+					totalValidBytes += int64(sz)
+				}
+				if it.AtMS < minAtMS {
+					minAtMS = it.AtMS
+				}
+				if it.AtMS > maxAtMS {
+					maxAtMS = it.AtMS
+				}
+				gts := GroupTimestampMS(it.GroupID)
+				if gts < minGroupTS {
+					minGroupTS = gts
+				}
+				if gts > maxGroupTS {
+					maxGroupTS = gts
+				}
+				effLSN := effectiveItemLSN(*it)
+				if effLSN < minLSN {
+					minLSN = effLSN
+				}
+				if effLSN > maxLSN {
+					maxLSN = effLSN
+				}
+			}
+
+			totalItems := uint32(len(items))
+			seg.usedPages = validLimit
+			seg.totalItems = totalItems
+			seg.validBytes = totalValidBytes
+			seg.minAtMS = minAtMS
+			seg.maxAtMS = maxAtMS
+			seg.minGroupTS = minGroupTS
+			seg.maxGroupTS = maxGroupTS
+			seg.minEnqueueLSN = minLSN
+			seg.maxEnqueueLSN = maxLSN
+
+			m.UsedPages = validLimit
+			m.TotalItems = int32(totalItems)
+			m.ValidBytes = totalValidBytes
+			m.MinAtMS = minAtMS
+			m.MaxAtMS = maxAtMS
+			m.MinGroupTS = minGroupTS
+			m.MaxGroupTS = maxGroupTS
+			m.MinEnqueueLSN = minLSN
+			m.MaxEnqueueLSN = maxLSN
+
+			if totalItems == 0 || seg.consumedIdx >= totalItems {
+				dropSegWithoutWatermarkLocked(seg)
+				delete(s.wheelFastFwds, m.BlockID)
+				m.LiveItems = 0
+				m.CkptPinnedSeq = 0
+				s.freeBlockLocked(m.BlockID, false)
+			} else {
+				m.LiveItems = int32(totalItems - seg.consumedIdx)
+			}
+		}
+	}
+
+	if !hasCkpt {
+		for k := range s.popWatermarks {
+			if k.vshard == vshard {
+				delete(s.popWatermarks, k)
+			}
+		}
+		for wk := range s.wheelSeqWatermarks {
+			if wk.vshard == vshard {
+				delete(s.wheelSeqWatermarks, wk)
+			}
+		}
+		for id, ff := range s.wheelFastFwds {
+			if ff.VShard == vshard {
+				delete(s.wheelFastFwds, id)
+			}
+		}
+		for rk := range s.retiredSlots {
+			if m, ok := s.blocks[rk.blockID]; !ok || m.VShard == vshard {
+				delete(s.retiredSlots, rk)
+			}
+		}
+	}
+
+	// Recompute per-FIFO and per-wheel derived counters for vshard and
+	// recompute store-wide maxPersistedLSN so pruned post-checkpoint LSNs do
+	// not linger.
+	for k, st := range s.fifos {
+		if k.vshard != vshard {
+			continue
+		}
+		st.tier1Segs = 0
+		for _, seg := range st.segs {
+			if seg.live && seg.blockType == BlockTypeFIFOSharedSlab {
+				st.tier1Segs++
+			}
+		}
+		st.tier2Bytes = computeFIFOTier2BytesLocked(st)
+		s.maybePruneFIFOLocked(st)
+	}
+	for wk, wb := range s.wheel {
+		if wk.vshard != vshard {
+			continue
+		}
+		wb.tier1Segs = 0
+		for _, seg := range wb.segs {
+			if seg.live && seg.blockType == BlockTypeFIFOSharedSlab {
+				wb.tier1Segs++
+			}
+		}
+		wb.tier2Bytes = computeWheelTier2BytesLocked(wb)
+		s.maybePruneWheelBucketLocked(wb)
+	}
+
+	var maxPersisted uint64
+	for _, c := range s.ckptData {
+		if c.CheckpointLSN > maxPersisted {
+			maxPersisted = c.CheckpointLSN
+		}
+	}
+	for _, st := range s.fifos {
+		for _, seg := range st.segs {
+			if seg.live && seg.maxEnqueueLSN > maxPersisted {
+				maxPersisted = seg.maxEnqueueLSN
+			}
+		}
+	}
+	for _, wb := range s.wheel {
+		for _, seg := range wb.segs {
+			if seg.live && seg.maxEnqueueLSN > maxPersisted {
+				maxPersisted = seg.maxEnqueueLSN
+			}
+		}
+	}
+	s.maxPersistedLSN = maxPersisted
+
+	return nil
 }

@@ -126,7 +126,7 @@ type arenaJumbo struct {
 // (4 KiB, 16 KiB, 64 KiB, 256 KiB) plus jumbo fallback. Stored item bytes live
 // entirely outside the Go heap (zero GC scanning).
 type Arena struct {
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	maxBytes     int64
 	poisonOnFree bool
 	closed       bool
@@ -390,13 +390,19 @@ func (a *Arena) allocJumboLocked(size int, respectReserved bool) (ArenaHandle, [
 
 // Read returns a slice view of the first length bytes stored in h.
 // Returns errArenaInvalidHandle on stale, freed, or invalid handles.
+// Callers must ensure h cannot be freed concurrently while the returned slice
+// is accessed; prefer ReadPackedItemCopy for safe concurrent reads.
 func (a *Arena) Read(h ArenaHandle, length int) ([]byte, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.readLocked(h, length)
+}
+
+func (a *Arena) readLocked(h ArenaHandle, length int) ([]byte, error) {
 	class, slabIdx, chunkIdx, tag, ok := decodeArenaHandle(h)
 	if !ok {
 		return nil, errArenaInvalidHandle
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed {
 		return nil, errArenaClosed
 	}
@@ -435,14 +441,50 @@ func (a *Arena) Free(h ArenaHandle) error {
 	if h == InvalidArenaHandle {
 		return nil
 	}
-	class, slabIdx, chunkIdx, tag, ok := decodeArenaHandle(h)
-	if !ok {
-		return errArenaInvalidHandle
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return nil
+	}
+	return a.freeLocked(h)
+}
+
+func (a *Arena) validateHandleLocked(h ArenaHandle) (class int, chunkBytes int64, ok bool) {
+	class, slabIdx, chunkIdx, tag, valid := decodeArenaHandle(h)
+	if !valid {
+		return 0, 0, false
+	}
+	if class == arenaJumboClass {
+		if int(slabIdx) >= len(a.jumbos) {
+			return 0, 0, false
+		}
+		jb := &a.jumbos[slabIdx]
+		if !jb.used || jb.tag != tag {
+			return 0, 0, false
+		}
+		return class, int64(len(jb.data)), true
+	}
+	if int(slabIdx) >= len(a.slabs[class]) {
+		return 0, 0, false
+	}
+	sl := a.slabs[class][slabIdx]
+	if int(chunkIdx) >= len(sl.meta) {
+		return 0, 0, false
+	}
+	m := sl.meta[chunkIdx]
+	if m&arenaChunkAllocBit == 0 || (m&arenaChunkTagMask) != tag {
+		return 0, 0, false
+	}
+	return class, int64(arenaClassSizes[class]), true
+}
+
+func (a *Arena) freeLocked(h ArenaHandle) error {
+	if h == InvalidArenaHandle {
+		return nil
+	}
+	class, slabIdx, chunkIdx, tag, ok := decodeArenaHandle(h)
+	if !ok {
+		return errArenaInvalidHandle
 	}
 	if class == arenaJumboClass {
 		if int(slabIdx) >= len(a.jumbos) {
@@ -493,6 +535,171 @@ func (a *Arena) Free(h ArenaHandle) error {
 	return nil
 }
 
+func (a *Arena) hasFreeSlabChunkLocked(class int) bool {
+	for len(a.nonEmpty[class]) > 0 {
+		last := len(a.nonEmpty[class]) - 1
+		idx := a.nonEmpty[class][last]
+		if len(a.slabs[class][idx].freeList) > 0 {
+			return true
+		}
+		a.nonEmpty[class] = a.nonEmpty[class][:last]
+	}
+	return false
+}
+
+func (a *Arena) ensureSlabChunkLocked(class int) error {
+	if a.hasFreeSlabChunkLocked(class) {
+		return nil
+	}
+	if len(a.slabs[class]) >= int(arenaSlabMask) {
+		return errArenaOutOfMemory
+	}
+	mem, err := mmapAnon(arenaSlabSize)
+	if err != nil {
+		return err
+	}
+	n := int(arenaChunksPerSlab[class])
+	free := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		free[i] = uint16(n - 1 - i)
+	}
+	sl := &arenaSlab{
+		class:    class,
+		data:     mem,
+		meta:     make([]uint32, n),
+		freeList: free,
+	}
+	slabIdx := len(a.slabs[class])
+	a.slabs[class] = append(a.slabs[class], sl)
+	a.nonEmpty[class] = append(a.nonEmpty[class], slabIdx)
+	a.mappedBytes.Add(arenaSlabSize)
+	return nil
+}
+
+// ReallocPackedItem atomically replaces oldHandle with a newly packed
+// (itemID, constraintKeys, payload) chunk.
+//
+// It first attempts allocation while oldHandle remains live. If maxBytes
+// capacity is tight, ReallocPackedItem holds a.mu continuously across checking
+// whether freeing oldHandle provides sufficient capacity, pre-mapping any new
+// slab/jumbo backing memory, freeing oldHandle, and allocating the new chunk.
+// No concurrent goroutine can steal the freed chunk, and if capacity is still
+// insufficient (or any error occurs), oldHandle is NEVER freed and remains
+// 100% valid.
+func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
+	total := packedItemHeaderLen + len(itemID) + len(constraintKeys) + len(payload)
+	maxAllowed := MaxItemPayloadBytes + MaxConstraintKeysBytes + MaxItemIDBytes + packedItemHeaderLen
+	if total > maxAllowed {
+		return InvalidArenaHandle, 0, errArenaTooLarge
+	}
+	allocSize := total
+	if allocSize == 0 {
+		allocSize = 1
+	}
+	newClass := arenaClassForSize(allocSize)
+
+	packInto := func(dst []byte) {
+		binary.LittleEndian.PutUint16(dst[0:2], uint16(len(itemID)))
+		binary.LittleEndian.PutUint32(dst[2:6], uint32(len(constraintKeys)))
+		binary.LittleEndian.PutUint32(dst[6:10], uint32(len(payload)))
+		off := packedItemHeaderLen
+		copy(dst[off:], itemID)
+		off += len(itemID)
+		copy(dst[off:], constraintKeys)
+		off += len(constraintKeys)
+		copy(dst[off:], payload)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return InvalidArenaHandle, 0, errArenaClosed
+	}
+
+	var oldClass int
+	var oldChunkBytes int64
+	if oldHandle != InvalidArenaHandle {
+		var ok bool
+		oldClass, oldChunkBytes, ok = a.validateHandleLocked(oldHandle)
+		if !ok {
+			return InvalidArenaHandle, 0, errArenaInvalidHandle
+		}
+	}
+
+	// Fast path: allocate replacement while oldHandle is still live.
+	var nh ArenaHandle
+	var dst []byte
+	var err error
+	if newClass == arenaJumboClass {
+		nh, dst, err = a.allocJumboLocked(allocSize, false)
+	} else {
+		nh, dst, err = a.allocClassLocked(newClass, allocSize, false)
+	}
+	if err == nil {
+		packInto(dst)
+		if oldHandle != InvalidArenaHandle {
+			_ = a.freeLocked(oldHandle)
+		}
+		return nh, uint32(total), nil
+	}
+	if !errors.Is(err, errArenaOutOfMemory) || oldHandle == InvalidArenaHandle {
+		return InvalidArenaHandle, 0, err
+	}
+
+	// Atomic in-place capacity reuse under a.mu: verify freeing oldHandle
+	// yields enough headroom and pre-allocate any backing mmap BEFORE freeing
+	// oldHandle so failure leaves oldHandle 100% intact.
+	newChunkBytes := arenaChunkBytes(allocSize)
+	if a.maxBytes > 0 && a.allocBytes.Load()-oldChunkBytes+newChunkBytes > a.maxBytes {
+		return InvalidArenaHandle, 0, errArenaOutOfMemory
+	}
+
+	if newClass == arenaJumboClass {
+		mapped := (allocSize + 4095) &^ 4095
+		if len(a.freeJumbo) == 0 && len(a.jumbos) >= int(arenaSlabMask) {
+			return InvalidArenaHandle, 0, errArenaOutOfMemory
+		}
+		mem, mmapErr := mmapAnon(mapped)
+		if mmapErr != nil {
+			return InvalidArenaHandle, 0, mmapErr
+		}
+		_ = a.freeLocked(oldHandle)
+		var idx int
+		var tag uint32
+		if n := len(a.freeJumbo); n > 0 {
+			idx = a.freeJumbo[n-1]
+			a.freeJumbo = a.freeJumbo[:n-1]
+			tag = (a.jumbos[idx].tag + 1) & arenaChunkTagMask
+			if tag == 0 {
+				tag = 1
+			}
+			a.jumbos[idx] = arenaJumbo{data: mem, tag: tag, used: true}
+		} else {
+			idx = len(a.jumbos)
+			tag = 1
+			a.jumbos = append(a.jumbos, arenaJumbo{data: mem, tag: tag, used: true})
+		}
+		a.allocChunks.Add(1)
+		a.allocBytes.Add(int64(mapped))
+		a.mappedBytes.Add(int64(mapped))
+		packInto(mem[:allocSize:mapped])
+		return encodeArenaHandle(arenaJumboClass, uint32(idx), 0, tag), uint32(total), nil
+	}
+
+	if newClass != oldClass {
+		if prepErr := a.ensureSlabChunkLocked(newClass); prepErr != nil {
+			return InvalidArenaHandle, 0, prepErr
+		}
+	}
+	_ = a.freeLocked(oldHandle)
+	nh, dst, err = a.allocClassLocked(newClass, allocSize, false)
+	if err != nil {
+		return InvalidArenaHandle, 0, err
+	}
+	packInto(dst)
+	return nh, uint32(total), nil
+}
+
 // AllocPackedItem packs (itemID, constraintKeys, payload) contiguously into
 // one off-heap chunk with zero Go-heap payload retention. Used by committed
 // apply paths that already reserved their bytes (or during checkpoint restore).
@@ -528,13 +735,18 @@ func (a *Arena) allocPackedItem(itemID, constraintKeys, payload []byte, respectR
 
 // ReadPackedItemCopy copies (itemID, constraintKeys, payload) out of an
 // off-heap chunk into freshly allocated slices safe to return to callers.
+// Holds a.mu.RLock across both validation and byte copy so concurrent Free/
+// munmapAnon/Close cannot unmap or overwrite the backing memory mid-copy.
 func (a *Arena) ReadPackedItemCopy(h ArenaHandle, encodedLen uint32) (itemID, constraintKeys, payload []byte, err error) {
-	raw, err := a.Read(h, int(encodedLen))
+	a.mu.RLock()
+	raw, err := a.readLocked(h, int(encodedLen))
 	if err != nil {
+		a.mu.RUnlock()
 		return nil, nil, nil, err
 	}
 	idSlice, ckSlice, plSlice, err := unpackItemSlices(raw)
 	if err != nil {
+		a.mu.RUnlock()
 		return nil, nil, nil, err
 	}
 	if len(idSlice) > 0 {
@@ -549,6 +761,7 @@ func (a *Arena) ReadPackedItemCopy(h ArenaHandle, encodedLen uint32) (itemID, co
 		payload = make([]byte, len(plSlice))
 		copy(payload, plSlice)
 	}
+	a.mu.RUnlock()
 	return itemID, constraintKeys, payload, nil
 }
 

@@ -285,7 +285,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		poppedTotal := 0
 		for {
 			dst = dst[:0]
-			ps, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 1000, 0, isCanceled, &dst)
+			ps, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 1000, 0, asItemCheck(isCanceled), &dst)
 			if err != nil {
 				b.Fatalf("PopFIFO: %v", err)
 			}

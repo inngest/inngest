@@ -846,8 +846,9 @@ func TestP1_DedicatedRAMPopDoesNotHoldLockDuringDecode(t *testing.T) {
 		}
 	}
 
-	makeReentrantCheck := func(st *ODirectFIFOWheelStore, ptr PointerHash, lane LaneID, cancelEven bool, calls *atomic.Int64) TombstoneCheck {
-		return func(_ [16]byte, itemHash uint64, _ uint64) bool {
+	makeReentrantCheck := func(st *ODirectFIFOWheelStore, ptr PointerHash, lane LaneID, cancelEven bool, calls *atomic.Int64) ItemTombstoneCheck {
+		return func(it *ColdItem) bool {
+			itemHash := it.ItemIDHash
 			calls.Add(1)
 			// Both Stats() and ColdWatermarkMS() acquire s.mu; holding s.mu across
 			// isCanceled would deadlock immediately (or panic under -tags lockrank).

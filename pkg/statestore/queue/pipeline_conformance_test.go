@@ -673,41 +673,22 @@ func (h *qpHarness) readWAL() []qpSpecRec {
 				return decErr
 			}
 			specRec := qpSpecRec{Op: "Other", Gen: 0}
-			for _, m := range muts {
-				switch m.Op {
-				case OpEnqueue:
-					if m.ItemIDHash == h.trackedHash {
-						specRec = qpSpecRec{Op: "Enqueue", Gen: 0}
-					}
-				case OpClaim:
-					if m.ItemIDHash == h.trackedHash {
-						claimGen++
-						specRec = qpSpecRec{Op: "Claim", Gen: claimGen}
-					}
-				case OpAckLease:
-					if m.ItemIDHash == h.trackedHash {
-						specRec = qpSpecRec{Op: "Ack", Gen: claimGen}
-					}
-				case OpUnclaim:
-					if m.ItemIDHash == h.trackedHash {
-						specRec = qpSpecRec{Op: "Unclaim", Gen: claimGen}
-					}
-				case OpRequeue:
-					if m.ItemIDHash == h.trackedHash {
-						specRec = qpSpecRec{Op: "Requeue", Gen: claimGen}
-					}
-				case OpCancelItem:
-					if m.ItemIDHash == h.trackedHash {
-						specRec = qpSpecRec{Op: "Cancel", Gen: 0}
-					}
-				case OpCancelGroup:
-					if m.GroupID == h.trackedGID {
-						specRec = qpSpecRec{Op: "Cancel", Gen: 0}
-					}
-				case OpBulkCancel:
-					if m.GroupScope == h.ptr.Scope.L4 {
-						specRec = qpSpecRec{Op: "BulkCancel", Gen: 0}
-					}
+			for i := range muts {
+				name, mapped, touches := qpSpecOpForMutation(&muts[i], h.trackedHash, h.trackedGID, h.ptr)
+				if !touches {
+					continue
+				}
+				if !mapped {
+					return fmt.Errorf("WAL record %d has op %d on the tracked item, which QueuePipeline.tla does not model", rec.LSN, muts[i].Op)
+				}
+				switch name {
+				case "Claim":
+					claimGen++
+					specRec = qpSpecRec{Op: name, Gen: claimGen}
+				case "Ack", "Unclaim", "Requeue":
+					specRec = qpSpecRec{Op: name, Gen: claimGen}
+				default:
+					specRec = qpSpecRec{Op: name, Gen: 0}
 				}
 			}
 			recs = append(recs, specRec)
@@ -723,6 +704,36 @@ func (h *qpHarness) readWAL() []qpSpecRec {
 		h.t.Fatalf("WAL replay length %d != DurableLSN %d", len(recs), st.DurableLSN)
 	}
 	return recs
+}
+
+// qpSpecOpForMutation returns the QueuePipeline.tla action for one WAL
+// mutation.  mapped is false for an op that the spec has no action for.
+// touches reports whether the mutation changes the tracked item.  readWAL
+// fails on an unmapped op that touches the tracked item, and the op coverage
+// gate in op_coverage_test.go calls this function for every declared op.
+func qpSpecOpForMutation(m *Mutation, trackedHash uint64, trackedGID [16]byte, ptr PointerKey) (name string, mapped, touches bool) {
+	switch m.Op {
+	case OpEnqueue:
+		return "Enqueue", true, m.ItemIDHash == trackedHash
+	case OpClaim:
+		return "Claim", true, m.ItemIDHash == trackedHash
+	case OpAckLease:
+		return "Ack", true, m.ItemIDHash == trackedHash
+	case OpUnclaim:
+		return "Unclaim", true, m.ItemIDHash == trackedHash
+	case OpRequeue, OpRequeueV2:
+		return "Requeue", true, m.ItemIDHash == trackedHash
+	case OpCancelItem:
+		return "Cancel", true, m.ItemIDHash == trackedHash
+	case OpCancelGroup:
+		return "Cancel", true, m.GroupID == trackedGID
+	case OpBulkCancel:
+		return "BulkCancel", true, m.GroupScope == ptr.Scope.L4
+	}
+	touches = m.ItemIDHash == trackedHash ||
+		(m.ItemIDHash == 0 && m.GroupID == trackedGID) ||
+		(m.Op == OpCancelPointer && m.Pointer == ptr)
+	return "Other", false, touches
 }
 
 func evalWALPrefixMeta(walRecs []qpSpecRec, upto int) (enqLSN, lastMutLSN, leaseGen int, acked bool) {
@@ -1962,14 +1973,14 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observations = append(h.observations, qpObs{
 			Action: "ReloadSnapshotFiles",
 			State: map[string]any{
-				"wal":             h.readWAL(),
-				"fenced":          h.sh.IsFenced(),
-				"dramHot":         qpEmptyHot(),
-				"inTransit":       false,
-				"coldDisk":        h.readColdDisk(h.readWAL()),
-				"installMarker":   h.cold.HasInstallMarker(),
-				"needsCatchup":    h.sh.NeedsCatchup(),
-				"installPhase":    "files_loaded",
+				"wal":           h.readWAL(),
+				"fenced":        h.sh.IsFenced(),
+				"dramHot":       qpEmptyHot(),
+				"inTransit":     false,
+				"coldDisk":      h.readColdDisk(h.readWAL()),
+				"installMarker": h.cold.HasInstallMarker(),
+				"needsCatchup":  h.sh.NeedsCatchup(),
+				"installPhase":  "files_loaded",
 			},
 		})
 
@@ -2695,6 +2706,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics.cfg", 0)
 	})
 
+	t.Run("QueueSemantics_ScavengeDrop_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics_ScavengeDrop.cfg", 0)
+	})
+
 	t.Run("CommitLeaseAtomicity_clean", func(t *testing.T) {
 		runModelCheck(t, "CommitLeaseAtomicity.tla", "CommitLeaseAtomicity.cfg", 0)
 	})
@@ -2717,6 +2732,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueSemantics.tla", "QueueSemantics_BugScavengeIgnoresRenewal.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugClaimIgnoresConcurrentPark.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugUnparkWipesFreshPark.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugScavengeBurnsAttempt.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugScavengeIgnoresDropLimit.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
 	}

@@ -972,7 +972,7 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 
 		var popped []ColdItem
 		for {
-			ps, err := s2.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, isCanceled, &popped)
+			ps, err := s2.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, asItemCheck(isCanceled), &popped)
 			if err != nil {
 				t.Fatalf("PopFIFO after defrag crash: %v", err)
 			}

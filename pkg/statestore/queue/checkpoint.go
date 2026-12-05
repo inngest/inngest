@@ -9,7 +9,7 @@ import (
 
 const (
 	ckptMagic   uint32 = 0x51434B50 // "QCKP"
-	ckptVersion uint16 = 3
+	ckptVersion uint16 = 5
 )
 
 var errBadCheckpoint = errors.New("statestore/queue: corrupt checkpoint payload")
@@ -82,6 +82,10 @@ type ckptSnapshot struct {
 	L0Items          []ckptHotItem
 	InProgItems      []ckptInProgItem
 	ColdRefs         []ckptColdRef
+	SeenMaxSec       uint32
+	SeenEntries      []seenRingEntry
+	ScopePriorities  []ckptScopePriority
+	PausedScopes     []ckptPausedScope
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -222,6 +226,40 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = append(dst, refBuf[:]...)
 	}
 
+	// SeenRing maxSeenSec + entries (v4+)
+	dst = binary.LittleEndian.AppendUint32(dst, s.SeenMaxSec)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.SeenEntries)))
+	for _, se := range s.SeenEntries {
+		dst = binary.LittleEndian.AppendUint64(dst, se.ItemIDHash)
+		dst = binary.LittleEndian.AppendUint32(dst, se.ExpSec)
+	}
+
+	// Scope priorities (v4+)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ScopePriorities)))
+	for _, sp := range s.ScopePriorities {
+		dst = append(dst, sp.Level)
+		dst = binary.LittleEndian.AppendUint16(dst, sp.Priority)
+		dst = binary.LittleEndian.AppendUint64(dst, sp.Version)
+		if sp.Explicit {
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
+		}
+		if sp.Level == ScopeLevelPointer {
+			sp.Pointer.encodeCanonical(&ptrBuf)
+			dst = append(dst, ptrBuf[:]...)
+		} else {
+			dst = append(dst, sp.ScopeID[:]...)
+		}
+	}
+
+	// Paused scopes (v4+)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.PausedScopes)))
+	for _, ps := range s.PausedScopes {
+		dst = append(dst, ps.Level)
+		dst = append(dst, ps.ScopeID[:]...)
+	}
+
 	return dst
 }
 
@@ -233,7 +271,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != 1 && ver != 2 && ver != ckptVersion {
+	if ver != 1 && ver != 2 && ver != 3 && ver != 4 && ver != ckptVersion {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -623,6 +661,105 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			s.ColdRefs[i].Ref = decodeJobRef(rb)
 		} else {
 			s.ColdRefs[i].Ref = decodeJobRefV1(rb)
+		}
+		// a checkpoint before version 5 can have a cold FIFO ref without
+		// jobFlagInColdFIFO, so a FIFO block hint marks it as FIFO.  version 5
+		// stores the flag for every FIFO ref.  the hint is not used there,
+		// because a wheel slot in a 0x11 shared slab has the same hint.
+		if r := &s.ColdRefs[i].Ref; ver < 5 &&
+			r.StateFlags&jobFlagInCold != 0 &&
+			r.StateFlags&jobFlagHasColdLoc != 0 &&
+			(r.ColdBlkType == coldqueue.BlockTypeFIFODedicated || r.ColdBlkType == coldqueue.BlockTypeFIFOSharedSlab) {
+			r.StateFlags |= jobFlagInColdFIFO
+		}
+	}
+
+	if ver >= 4 {
+		// SeenRing maxSeenSec (4 bytes) + entries (12 bytes/entry: itemIDHash(8) + expSec(4))
+		if s.SeenMaxSec, ok = readU32(); !ok {
+			return nil, errBadCheckpoint
+		}
+		if n, ok = readU32(); !ok {
+			return nil, errBadCheckpoint
+		}
+		if uint64(n)*12 > uint64(len(p)-off) {
+			return nil, errBadCheckpoint
+		}
+		if n > 0 {
+			s.SeenEntries = make([]seenRingEntry, n)
+			for i := range s.SeenEntries {
+				if s.SeenEntries[i].ItemIDHash, ok = readU64(); !ok {
+					return nil, errBadCheckpoint
+				}
+				if s.SeenEntries[i].ExpSec, ok = readU32(); !ok {
+					return nil, errBadCheckpoint
+				}
+			}
+		}
+
+		// Scope priorities (min 28 bytes/entry: level(1) + prio(2) + ver(8) + exp(1) + scopeID(16))
+		if n, ok = readU32(); !ok {
+			return nil, errBadCheckpoint
+		}
+		if uint64(n)*28 > uint64(len(p)-off) {
+			return nil, errBadCheckpoint
+		}
+		if n > 0 {
+			s.ScopePriorities = make([]ckptScopePriority, n)
+			for i := range s.ScopePriorities {
+				lvlB, ok := readBytes(1)
+				if !ok || !isValidPriorityLevel(lvlB[0]) {
+					return nil, errBadCheckpoint
+				}
+				s.ScopePriorities[i].Level = lvlB[0]
+				if s.ScopePriorities[i].Priority, ok = readU16(); !ok {
+					return nil, errBadCheckpoint
+				}
+				if s.ScopePriorities[i].Version, ok = readU64(); !ok {
+					return nil, errBadCheckpoint
+				}
+				expB, ok := readBytes(1)
+				if !ok || expB[0] > 1 {
+					return nil, errBadCheckpoint
+				}
+				s.ScopePriorities[i].Explicit = expB[0] != 0
+				if s.ScopePriorities[i].Level == ScopeLevelPointer {
+					pb, ok := readBytes(pointerKeyWireLen)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					s.ScopePriorities[i].Pointer = decodePointerKey(pb)
+				} else {
+					sb, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(s.ScopePriorities[i].ScopeID[:], sb)
+				}
+			}
+		}
+
+		// Paused scopes (17 bytes/entry: level(1) + scopeID(16))
+		if n, ok = readU32(); !ok {
+			return nil, errBadCheckpoint
+		}
+		if uint64(n)*17 > uint64(len(p)-off) {
+			return nil, errBadCheckpoint
+		}
+		if n > 0 {
+			s.PausedScopes = make([]ckptPausedScope, n)
+			for i := range s.PausedScopes {
+				lvlB, ok := readBytes(1)
+				if !ok || !isValidScopeLevel(lvlB[0]) {
+					return nil, errBadCheckpoint
+				}
+				s.PausedScopes[i].Level = lvlB[0]
+				sb, ok := readBytes(16)
+				if !ok {
+					return nil, errBadCheckpoint
+				}
+				copy(s.PausedScopes[i].ScopeID[:], sb)
+			}
 		}
 	}
 

@@ -31,7 +31,7 @@ func (w *partialErrColdWrapper) PopFIFO(
 	lane coldqueue.LaneID,
 	maxItems int,
 	maxBytes int64,
-	isCanceled coldqueue.TombstoneCheck,
+	isCanceled coldqueue.ItemTombstoneCheck,
 	dst *[]coldqueue.ColdItem,
 ) (coldqueue.PopStats, error) {
 	call := w.popCalls.Add(1)

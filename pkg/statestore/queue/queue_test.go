@@ -167,7 +167,7 @@ func (f *fakeColdQueueStore) AppendFIFO(vshard coldqueue.VShardID, ptr coldqueue
 	return hints, nil
 }
 
-func (f *fakeColdQueueStore) PopFIFO(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, lane coldqueue.LaneID, maxItems int, _ int64, isCanceled coldqueue.TombstoneCheck, dst *[]coldqueue.ColdItem) (coldqueue.PopStats, error) {
+func (f *fakeColdQueueStore) PopFIFO(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, lane coldqueue.LaneID, maxItems int, _ int64, isCanceled coldqueue.ItemTombstoneCheck, dst *[]coldqueue.ColdItem) (coldqueue.PopStats, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -186,7 +186,7 @@ func (f *fakeColdQueueStore) PopFIFO(_ context.Context, vshard coldqueue.VShardI
 			stats.ItemsSkipped++
 			continue
 		}
-		if isCanceled != nil && isCanceled(ent.item.GroupID, ent.item.ItemIDHash, ent.item.EnqueueLSN) {
+		if isCanceled != nil && isCanceled(&ent.item) {
 			// liveItems was already decremented by Cancel/Claim; do NOT double-
 			// decrement liveItems, only decrement remEntries so the block frees
 			// once all its entries are consumed.
@@ -391,7 +391,7 @@ func (f *fakeColdQueueStore) PutFuture(vshard coldqueue.VShardID, items []coldqu
 	return hints, nil
 }
 
-func (f *fakeColdQueueStore) AdvanceWheel(_ context.Context, vshard coldqueue.VShardID, nowMS int64, budget coldqueue.CascadeBudget, isCanceled coldqueue.TombstoneCheck, onDue func(batch []coldqueue.ColdItem, stormMode bool) error) (int, int, error) {
+func (f *fakeColdQueueStore) AdvanceWheel(_ context.Context, vshard coldqueue.VShardID, nowMS int64, budget coldqueue.CascadeBudget, isCanceled coldqueue.ItemTombstoneCheck, onDue func(batch []coldqueue.ColdItem, stormMode bool) error) (int, int, error) {
 	f.mu.Lock()
 	deadline := budget.PromoteDeadlineMS
 	if deadline <= 0 {
@@ -412,7 +412,7 @@ func (f *fakeColdQueueStore) AdvanceWheel(_ context.Context, vshard coldqueue.VS
 			continue
 		}
 		if ent.item.AtMS <= deadline && len(due) < maxItems {
-			if isCanceled != nil && isCanceled(ent.item.GroupID, ent.item.ItemIDHash, ent.item.EnqueueLSN) {
+			if isCanceled != nil && isCanceled(&ent.item) {
 				skipped++
 				if blk != nil {
 					blk.remEntries--
@@ -573,6 +573,105 @@ func (f *fakeColdQueueStore) Stats() coldqueue.StoreStats {
 	st.BlocksFreed = f.blocksFreedTotal
 	return st
 }
+func (f *fakeColdQueueStore) ReadItemAt(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64, _ uint64, _ int64, hint coldqueue.ColdLocHint) (coldqueue.ColdItem, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return coldqueue.ColdItem{}, false, coldqueue.ErrStoreClosed
+	}
+	if hint.Valid {
+		if blk := f.blocks[hint.BlockID]; blk == nil || blk.freed || blk.epoch != hint.BlockEpoch {
+			return coldqueue.ColdItem{}, false, nil
+		}
+	}
+	for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+		k := fakeColdKey{vshard: vshard, ptr: ptr, lane: lane}
+		for _, ent := range f.fifos[k] {
+			if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+				continue
+			}
+			if hint.Valid && ent.blockID != hint.BlockID {
+				continue
+			}
+			if ent.item.ItemIDHash == itemIDHash && (enqueueLSN == 0 || ent.item.EnqueueLSN == enqueueLSN) {
+				return cloneColdItem(ent.item), true, nil
+			}
+		}
+	}
+	for _, ent := range f.future[vshard] {
+		if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+			continue
+		}
+		if hint.Valid && ent.blockID != hint.BlockID {
+			continue
+		}
+		if ent.item.PointerHash == ptr && ent.item.ItemIDHash == itemIDHash && (enqueueLSN == 0 || ent.item.EnqueueLSN == enqueueLSN) {
+			return cloneColdItem(ent.item), true, nil
+		}
+	}
+	return coldqueue.ColdItem{}, false, nil
+}
+
+func (f *fakeColdQueueStore) PeekFIFO(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, lane coldqueue.LaneID,
+	fromMS, untilMS int64, maxItems int, isCanceled func(item coldqueue.ColdItem) bool) ([]coldqueue.ColdItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return nil, coldqueue.ErrStoreClosed
+	}
+	if maxItems <= 0 {
+		return nil, nil
+	}
+	k := fakeColdKey{vshard: vshard, ptr: ptr, lane: lane}
+	list := f.fifos[k]
+	var out []coldqueue.ColdItem
+	for _, ent := range list {
+		if len(out) >= maxItems {
+			break
+		}
+		if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+			continue
+		}
+		if isCanceled != nil && isCanceled(ent.item) {
+			continue
+		}
+		if fromMS != 0 && ent.item.AtMS < fromMS {
+			continue
+		}
+		if untilMS != 0 && ent.item.AtMS > untilMS {
+			continue
+		}
+		out = append(out, cloneColdItem(ent.item))
+	}
+	return out, nil
+}
+
+func (f *fakeColdQueueStore) EstimatePositionFIFO(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash,
+	itemIDHash uint64, enqueueLSN uint64, _ coldqueue.ColdLocHint, isCanceled func(item coldqueue.ColdItem) bool) (int64, bool, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0, false, false, coldqueue.ErrStoreClosed
+	}
+	var ahead int64
+	for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+		k := fakeColdKey{vshard: vshard, ptr: ptr, lane: lane}
+		for _, ent := range f.fifos[k] {
+			if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+				continue
+			}
+			if ent.item.ItemIDHash == itemIDHash && (enqueueLSN == 0 || ent.item.EnqueueLSN == enqueueLSN) {
+				return ahead, true, true, nil
+			}
+			if isCanceled != nil && isCanceled(ent.item) {
+				continue
+			}
+			ahead++
+		}
+	}
+	return 0, false, false, nil
+}
+
 func (f *fakeColdQueueStore) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1650,7 +1749,7 @@ func TestProvisionalVsConfirmedScavengeAndZombieFencing(t *testing.T) {
 		t.Fatalf("zombie mutated state: %+v", tbl.Stats())
 	}
 
-	// 4. Confirmed lease expires (client-exec died mid-execution) -> ScavengeCount=1, Attempt=1!
+	// 4. Confirmed lease expires (client-exec died mid-execution) -> ScavengeCount=1, Attempt=0!
 	clk.Advance(11 * time.Second)
 	scav2, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10})
 	if err != nil {
@@ -1663,7 +1762,7 @@ func TestProvisionalVsConfirmedScavengeAndZombieFencing(t *testing.T) {
 	if err != nil || len(c3.Items) != 1 {
 		t.Fatalf("ClaimBatch 3: %+v err=%v", c3, err)
 	}
-	if c3.Items[0].ScavengeCount != 1 || c3.Items[0].ProvisionalExpiries != 1 || c3.Items[0].Attempt != 1 {
+	if c3.Items[0].ScavengeCount != 1 || c3.Items[0].ProvisionalExpiries != 1 || c3.Items[0].Attempt != 0 {
 		t.Fatalf("confirmed expiry metadata wrong: %+v", c3.Items[0])
 	}
 

@@ -9,9 +9,11 @@ import (
 
 // Sentinel errors returned by QueueStore, Table, and Shard operations.
 var (
-	ErrNotFound      = errors.New("statestore/queue: not found")
-	ErrDuplicateItem = errors.New("statestore/queue: duplicate item")
-	ErrInvalidLease  = errors.New("statestore/queue: invalid or expired lease")
+	ErrNotFound            = errors.New("statestore/queue: not found")
+	ErrDuplicateItem       = errors.New("statestore/queue: duplicate item")
+	ErrIdempotentDuplicate = errors.New("statestore/queue: idempotent duplicate item")
+	ErrInvalidLease        = errors.New("statestore/queue: invalid or expired lease")
+	ErrItemLeased          = errors.New("statestore/queue: item is actively leased")
 	ErrOverlayFull   = errors.New("statestore/queue: overlay budget exhausted")
 	ErrArenaFull     = errors.New("statestore/queue: arena capacity exhausted")
 	ErrInvalidArg    = errors.New("statestore/queue: invalid argument")
@@ -43,19 +45,37 @@ type EnqueueReq struct {
 	GroupID        [16]byte
 	AtMS           int64
 	Flags          uint16
+	Attempt        uint32
 	PointerFlags   uint16
 	Sequential     bool
 	ConstraintKeys []byte
 	Payload        []byte
+	// RawKeyHash optionally provides the un-modulo'd 64-bit hash of the raw
+	// concurrency/throttle key before bucketing (e.g. when Pointer.KeyHash =
+	// rawKeyHash % N for bounded N-bucket key queues). When 0, observability
+	// falls back to xxhash(KeySample) if non-empty, else Pointer.KeyHash.
+	RawKeyHash uint64
 	// KeySample is an optional opaque key representation recorded in the
 	// group's Top-K observability sketch (defaults to Pointer.KeyHash when empty).
 	KeySample []byte
+	// PriorityHint optionally piggybacks a non-explicit scope priority hint
+	// when > 0. Pre-stage deduplication emits 0 extra WAL mutations if unchanged
+	// or superseded by an explicit override.
+	PriorityHint uint16
+	// PriorityVersion is the monotonic version associated with PriorityHint.
+	PriorityVersion uint64
+	// PriorityScopeLevel selects the scope level for PriorityHint (defaults to
+	// ScopeLevelL4 when 0 and PriorityHint > 0).
+	PriorityScopeLevel uint8
 }
 
 // EnqueueResp is returned by Enqueue and CommitLease.
 type EnqueueResp struct {
 	LSN        uint64
 	ItemIDHash uint64
+	// ExistingGroupID is populated when Enqueue rejects a live duplicate with
+	// ErrDuplicateItem (zero on ErrIdempotentDuplicate or successful enqueue).
+	ExistingGroupID [16]byte
 }
 
 // ClaimBatchReq leases up to MaxItems due items from Pointer.
@@ -126,6 +146,10 @@ type AckLeaseReq struct {
 	ItemIDHash uint64
 	LeaseToken uint64
 	ClientID   string
+	// IdempotencyTTLMS optionally records ItemIDHash in the replicated seenRing
+	// atomically with the ack (capped at MaxSeenRingTTLMS) so post-ack retries
+	// fail deterministically with ErrIdempotentDuplicate.
+	IdempotencyTTLMS int64
 }
 
 // CommitLeaseReq atomically acknowledges an active lease and enqueues zero or
@@ -155,6 +179,7 @@ type RequeueReq struct {
 	NewAtMS        int64
 	NewPointer     *PointerKey
 	Flags          *uint16
+	Attempt        *uint32
 	Payload        []byte
 	ReplacePayload bool
 	ClientID       string
@@ -209,6 +234,9 @@ type ScavengeResp struct {
 	ProvisionalRequeued int
 	ConfirmedRequeued   int
 	DroppedCanceled     int
+	// ScavengeDropped counts items deleted because this scavenge raised their
+	// ScavengeCount to ScavengeDropLimit.  Requeued does not include them.
+	ScavengeDropped int
 }
 
 // GroupJobSummary describes one tracked live job for a GroupID.
@@ -246,6 +274,7 @@ type GroupSketchesSnapshot struct {
 	HLLPrev             [HLLRegisters]uint8
 	EstimatedUniqueKeys float64
 	TopKeys             []TopKeyEntry
+	TotalObserved       uint64
 	DepthHistogram      [DepthHistBins]uint64
 	BacklogSize         int64
 }
@@ -271,6 +300,9 @@ type QueueStats struct {
 	CanceledItems      int64
 	CanceledPointers   int64
 	BulkCancelRules    int64
+	// ScavengeDropped counts items that a confirmed scavenge deleted at
+	// ScavengeDropLimit since the table opened.  it starts at 0 after a restart.
+	ScavengeDropped int64
 }
 
 // ClientDeathEntry holds bounded DRAM lease-expiry and zombie-rejection
@@ -291,6 +323,137 @@ type ClientDeathSnapshot struct {
 	TopProvisionalDeathClients []TopKeyEntry
 	TopZombieClients           []TopKeyEntry
 	Clients                    []ClientDeathEntry
+}
+
+// SetScopePriorityReq configures or clears a replicated dispatch priority for a
+// scope (ScopeLevelL1..ScopeLevelL4 via ScopeID) or pointer (ScopeLevelPointer via Pointer).
+type SetScopePriorityReq struct {
+	Level    uint8
+	ScopeID  [16]byte
+	Pointer  PointerKey
+	Priority uint16
+	Version  uint64
+	Explicit bool
+}
+
+// PauseScopeReq pauses or unpauses readiness dispatch for a scope (ScopeLevelL1..ScopeLevelL4).
+type PauseScopeReq struct {
+	Level   uint8
+	ScopeID [16]byte
+}
+
+// ItemLocation identifies which storage tier currently holds a live StoredItem.
+type ItemLocation uint8
+
+const (
+	ItemLocHot ItemLocation = iota + 1
+	ItemLocL0
+	ItemLocCold
+	ItemLocInProg
+)
+
+// StoredItem is a complete read snapshot of one live queue item across any tier
+// (HeadWindow, L0 wheel, ColdQueueStore, or InProg).
+type StoredItem struct {
+	Pointer             PointerKey
+	ItemID              []byte
+	ItemIDHash          uint64
+	GroupID             [16]byte
+	AtMS                int64
+	EnqueueLSN          uint64
+	Flags               uint16
+	ConstraintKeys      []byte
+	Payload             []byte
+	Attempt             uint32
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	InProgress          bool
+	LeaseToken          uint64
+	LeaseExpiresAtMS    int64
+	ClientID            string
+	Provisional         bool
+	Location            ItemLocation
+}
+
+// PeekPointerReq requests a non-destructive sorted slice of queued items for Pointer.
+type PeekPointerReq struct {
+	Pointer  PointerKey
+	FromMS   int64
+	UntilMS  int64
+	MaxItems int
+}
+
+// ScopeStatsResp aggregates per-scope queue counts across all 256 stripes.
+// ReadyCount counts hot items due at or before nowMS; FutureCount counts hot
+// future items plus L0 items; ColdCount counts cold-tier items; InProgCount
+// counts actively leased items; ParkedCount counts parked pointers; PointerCount
+// counts active pointers matching the scope.
+type ScopeStatsResp struct {
+	ReadyCount   int64
+	FutureCount  int64
+	InProgCount  int64
+	ParkedCount  int64
+	ColdCount    int64
+	PointerCount int64
+}
+
+// PointerSummary describes one active queue pointer on a shard.
+type PointerSummary struct {
+	Pointer          PointerKey
+	MinAtMS          int64
+	HotCount         int64
+	L0Count          int64
+	ColdCount        int64
+	ColdWheelCount   int64
+	InProgCount      int64
+	ProvisionalCount int64
+	AwaitingConfirm  bool
+	HoldUntilMS      int64
+	Parked           bool
+	ParkWakeAtMS     int64
+	Paused           bool
+	Sequential       bool
+}
+
+// MutateItemByIDReq mutates or deletes an item by ItemIDHash without requiring
+// a LeaseToken or PointerKey, across HeadWindow, L0, Cold, or InProg.
+//
+// MutateItemByID intentionally does NOT support payload replacement; callers
+// needing to replace an item's payload must hold an active LeaseToken and use
+// Requeue(ReplacePayload: true).
+type MutateItemByIDReq struct {
+	ItemIDHash       uint64
+	Delete           bool
+	IdempotencyTTLMS int64
+	HasAtMS          bool
+	NewAtMS          int64
+	ResetAttempt     bool
+	UnleasedOnly     bool
+}
+
+// BucketInspection is a point-in-time diagnostic snapshot of one active queue
+// bucket (pointer), combining depth/cardinality/burndown telemetry with
+// resolved hierarchical priority and pause state.
+type BucketInspection struct {
+	BucketRankingEntry
+	Priority uint16
+	Paused   bool
+}
+
+// ItemInspection is a point-in-time diagnostic snapshot of one live item
+// combining its StoredItem, its bucket's telemetry, its 0-based queue position
+// ahead in its bucket, and estimated start/finish ETAs.
+type ItemInspection struct {
+	Item            StoredItem
+	Bucket          BucketInspection
+	Position        int64   // 0-based items ahead of this item in its bucket (0 if InProg)
+	PositionExact   bool
+	ScheduledWaitMS int64   // max(0, Item.AtMS - nowMS)
+	EstQueueWaitSec float64 // estimated wait due to items ahead in bucket
+	EstStartETASec  float64 // max(ScheduledWaitMS/1000, EstQueueWaitSec)
+	EstFinishETASec float64 // EstStartETASec + estExecSec
+	ETAKnown        bool
+	ETASource       string
 }
 
 // QueueStore is the domain-agnostic per-shard hot queue storage interface.
@@ -318,11 +481,23 @@ type QueueStore interface {
 	BulkCancel(ctx context.Context, req BulkCancelReq) error
 	ParkBucket(ctx context.Context, req ParkBucketReq) error
 	WakeGroup(ctx context.Context, req WakeGroupReq) error
+	SetScopePriority(ctx context.Context, req SetScopePriorityReq) error
+	PauseScope(ctx context.Context, req PauseScopeReq) error
+	UnpauseScope(ctx context.Context, req PauseScopeReq) error
+	IsScopePaused(level uint8, scopeID [16]byte) bool
+	GetItem(ctx context.Context, itemIDHash uint64) (StoredItem, error)
+	PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredItem, error)
+	ScopeStats(scope ScopePath, level uint8) ScopeStatsResp
+	ListPointers(scope ScopePath, level uint8) []PointerSummary
+	ReadyPointers() []ReadyEvent
+	MutateItemByID(ctx context.Context, req MutateItemByIDReq) error
 	Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, error)
 	ItemsByGroup(ctx context.Context, groupID [16]byte) (ItemsByGroupResp, error)
 	GroupSketches(groupScope [16]byte) (GroupSketchesSnapshot, bool)
 	ClientDeathStats() ClientDeathSnapshot
 	TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot
+	InspectBucket(ptr PointerKey) (BucketInspection, bool)
+	InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspection, error)
 	Stats() QueueStats
 	Close() error
 }

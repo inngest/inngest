@@ -520,7 +520,7 @@ func TestP0_PopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 		}
 
 		var firstOut []ColdItem
-		if _, err := st.PopFIFO(ctx, 0, ptr, LanePriority, 1, 0, isCanceled, &firstOut); err != nil {
+		if _, err := st.PopFIFO(ctx, 0, ptr, LanePriority, 1, 0, asItemCheck(isCanceled), &firstOut); err != nil {
 			t.Fatalf("PopFIFO #1: %v", err)
 		}
 		if len(firstOut) != 1 {
@@ -652,7 +652,7 @@ func TestP0_ConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 			defer wg.Done()
 			chk := makeBarrierCheck()
 			for {
-				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, chk, &outA)
+				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, asItemCheck(chk), &outA)
 				if err != nil {
 					errA = err
 					return
@@ -666,7 +666,7 @@ func TestP0_ConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 			defer wg.Done()
 			chk := makeBarrierCheck()
 			for {
-				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, chk, &outB)
+				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, asItemCheck(chk), &outB)
 				if err != nil {
 					errB = err
 					return

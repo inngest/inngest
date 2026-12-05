@@ -99,13 +99,46 @@
 //   - Control & cancel: CancelItem, CancelPointer, CancelGroup, BulkCancel,
 //     ParkBucket, WakeGroup.
 //
-//   - Inspection & telemetry: ItemsByGroup, Stats, GroupSketches,
-//     TelemetrySnapshot, ClientDeathStats.
+//   - Inspection & telemetry: ListPointers, ScopeStats, ReadyPointers,
+//     ItemsByGroup, Stats, GroupSketches, TelemetrySnapshot, InspectBucket,
+//     InspectItem, ClientDeathStats.
 //
-//   - ReadyObserver [types.go]:
+// # Metadata vs. Payload Mutation Contract
+//
+// Attempt, AtMS, ScavengeCount, and ProvisionalExpiries are first-class
+// replicated item metadata fields managed directly by this engine:
+//
+//   - EnqueueReq.Attempt sets an item's initial Attempt (persisted in WAL
+//     OpEnqueue, default 0).
+//   - RequeueReq.Attempt (*uint32) lets a lease holder explicitly set Attempt
+//     (when nil, non-provisional Requeue preserves the default Attempt++).
+//   - MutateItemByID performs unleased metadata/lifecycle operations ONLY
+//     (Delete with optional atomic IdempotencyTTLMS, HasAtMS/NewAtMS, and
+//     ResetAttempt), fenced by ExpectedMutLSN so Hot leaders and Cold
+//     followers always converge to identical logical state.
+//   - MutateItemByID intentionally omits payload replacement. Replacing an
+//     item's payload requires holding a valid LeaseToken via
+//     Requeue(ReplacePayload: true), which uses atomic Arena.ReallocPackedItem
+//     and lease-token fencing to prevent unleased read-modify-write lost
+//     updates and cross-tier divergence.
+//
+// # Post-Dequeue Idempotency & Provisional Holds
+//
+//   - SeenRing (AckLeaseReq.IdempotencyTTLMS, MutateItemByIDReq.IdempotencyTTLMS)
+//     provides atomic, replicated, crash-safe post-dequeue idempotency capped
+//     at MaxSeenRingTTLMS (30 minutes) and MaxSeenRingEntries (1,000,000).
+//     Callers requiring deduplication windows longer than 30 minutes must
+//     enforce them externally.
+//   - Table tracks active provisional leases per pointer directly on
+//     pointerState (provisionalCount, provisionalHoldUntilMS) and surfaces
+//     AwaitingConfirm / HoldUntilMS on ReadyEvent, ReadyPointers, and
+//     ListPointers so dispatchers never need shadow provisional-hold maps.
+//
+//   - ReadyObserver / ReadyEventObserver [types.go]:
 //     Synchronous, non-blocking push callbacks (OnPointerReady, OnPointerEmpty,
-//     OnPointerParked) emitted outside Table locks whenever a pointer's readiness
-//     changes, allowing dispatchers to wake immediately without polling.
+//     OnPointerParked, or full OnReadyEvent) emitted outside Table locks
+//     whenever a pointer's readiness or provisional-hold state changes,
+//     allowing dispatchers to wake immediately without polling.
 //
 // # Reading map (Smallest-to-Largest)
 //

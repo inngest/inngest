@@ -14,6 +14,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )
@@ -31,7 +32,7 @@ type KVEntry struct {
 
 // KVBackend is the minimal CAS + millisecond-TTL key-value surface used by
 // ssqueue for DebounceOperations, SingletonOperations, RoleLease, ShardLease,
-// MigrationLocker, and post-dequeue idempotency tombstones.
+// and MigrationLocker.
 //
 // It is satisfied in-process by MemKV (with optional file persistence for
 // NewEmbedded(dir)) and by KVStoreBackend wrapping pkg/statestore/kvstore.
@@ -330,26 +331,11 @@ func kvKeyMigrationLock(scope queue.Scope) string {
 	return "mig:lock:" + scope.FunctionID.String()
 }
 
-func kvKeyIdempotency(itemID string) string {
-	return "idemp:" + itemID
-}
-
 // -----------------------------------------------------------------------------
-// Post-dequeue idempotency tombstones
+// Post-dequeue idempotency helpers (atomic seenRing capped at 30m)
 // -----------------------------------------------------------------------------
 
-func (s *Shard) hasIdempotencyTombstone(ctx context.Context, itemID string) (bool, error) {
-	if s.kv == nil || itemID == "" {
-		return false, nil
-	}
-	_, ok, err := s.kv.Get(ctx, kvKeyIdempotency(itemID))
-	return ok, err
-}
-
-func (s *Shard) setIdempotencyTombstone(ctx context.Context, item queue.QueueItem) {
-	if s.kv == nil || item.ID == "" {
-		return
-	}
+func (s *Shard) idempotencyTTLMSForItem(ctx context.Context, item queue.QueueItem) int64 {
 	ttl := s.opts.idempotencyTTL
 	if item.IdempotencyPeriod != nil {
 		ttl = *item.IdempotencyPeriod
@@ -357,9 +343,9 @@ func (s *Shard) setIdempotencyTombstone(ctx context.Context, item queue.QueueIte
 		ttl = s.qopts.IdempotencyTTLFunc(ctx, item)
 	}
 	if ttl <= 0 {
-		return
+		return 0
 	}
-	_, _ = s.kv.Put(ctx, kvKeyIdempotency(item.ID), []byte{1}, ttl, -1)
+	return min(ttl.Milliseconds(), stqueue.MaxSeenRingTTLMS)
 }
 
 // -----------------------------------------------------------------------------
@@ -475,7 +461,11 @@ func (s *Shard) DebounceUpdate(
 	}
 
 	// Inspect the debounce timeout queue item (if present and whether leased).
-	liveItem, exists := s.lookupLiveItem(jobID)
+	liveItem, loadErr := s.LoadQueueItem(ctx, jobID)
+	exists := loadErr == nil && liveItem != nil
+	if loadErr != nil && !errors.Is(loadErr, queue.ErrQueueItemNotFound) {
+		return 0, 0, fmt.Errorf("error loading debounce timeout job: %w", loadErr)
+	}
 	if !exists {
 		cappedSec, updatedItem := applyTimeoutCap(item)
 		ptrTTL := time.Duration(cappedSec) * time.Second

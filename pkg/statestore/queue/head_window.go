@@ -2,6 +2,7 @@ package queue
 
 import (
 	"math"
+	"sync"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
@@ -20,7 +21,32 @@ const (
 	hwDegree   = 16
 	hwMaxItems = 2*hwDegree - 1
 	hwMinItems = hwDegree - 1
+
+	// hwInlineByIDMax is the threshold up to which headWindow avoids allocating
+	// the byID map and scans its single root leaf inline. Must stay strictly
+	// below hwMaxItems so root is guaranteed to be a single leaf whenever byID == nil.
+	hwInlineByIDMax = 8
 )
+
+var hwNodePool = sync.Pool{
+	New: func() any {
+		return new(hwNode)
+	},
+}
+
+func allocHWNode(leaf bool) *hwNode {
+	n := hwNodePool.Get().(*hwNode)
+	n.leaf = leaf
+	return n
+}
+
+func freeHWNode(n *hwNode) {
+	if n == nil {
+		return
+	}
+	*n = hwNode{}
+	hwNodePool.Put(n)
+}
 
 // hotEntry is a pointer-free entry stored in a pointer's HeadWindow B-tree or
 // L0 timing wheel. All variable-length bytes (ItemID, ConstraintKeys, Payload)
@@ -134,51 +160,105 @@ func (hw *headWindow) Len() int {
 }
 
 func (hw *headWindow) HasID(itemIDHash uint64) bool {
-	if hw.byID == nil {
+	if hw.count == 0 {
 		return false
 	}
-	_, ok := hw.byID[itemIDHash]
-	return ok
+	if hw.byID != nil {
+		_, ok := hw.byID[itemIDHash]
+		return ok
+	}
+	if hw.root != nil && hw.root.leaf {
+		for i := 0; i < hw.root.n; i++ {
+			if hw.root.items[i].ItemIDHash == itemIDHash {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (hw *headWindow) GetByID(itemIDHash uint64) (hotEntry, bool) {
-	if hw.byID == nil || hw.root == nil {
+	if hw.root == nil || hw.count == 0 {
 		return hotEntry{}, false
 	}
-	atMS, ok := hw.byID[itemIDHash]
-	if !ok {
-		return hotEntry{}, false
+	if hw.byID != nil {
+		atMS, ok := hw.byID[itemIDHash]
+		if !ok {
+			return hotEntry{}, false
+		}
+		return hw.root.find(atMS, itemIDHash)
 	}
-	return hw.root.find(atMS, itemIDHash)
+	if hw.root.leaf {
+		for i := 0; i < hw.root.n; i++ {
+			if hw.root.items[i].ItemIDHash == itemIDHash {
+				return hw.root.items[i], true
+			}
+		}
+	}
+	return hotEntry{}, false
 }
 
 // Insert adds e to the B-tree. Returns false if an entry with the same
 // ItemIDHash already exists.
 func (hw *headWindow) Insert(e hotEntry) bool {
-	if hw.byID == nil {
-		hw.byID = make(map[uint64]int64, 8)
-	}
-	if _, exists := hw.byID[e.ItemIDHash]; exists {
-		return false
+	if hw.byID != nil {
+		if _, exists := hw.byID[e.ItemIDHash]; exists {
+			return false
+		}
+	} else if hw.root != nil && hw.root.leaf {
+		for i := 0; i < hw.root.n; i++ {
+			if hw.root.items[i].ItemIDHash == e.ItemIDHash {
+				return false
+			}
+		}
+		if hw.count >= hwInlineByIDMax {
+			hw.byID = make(map[uint64]int64, hwInlineByIDMax*2)
+			for i := 0; i < hw.root.n; i++ {
+				hw.byID[hw.root.items[i].ItemIDHash] = hw.root.items[i].AtMS
+			}
+		}
 	}
 	if hw.root == nil {
-		hw.root = &hwNode{leaf: true}
+		hw.root = allocHWNode(true)
 	}
 	if hw.root.n == hwMaxItems {
-		newRoot := &hwNode{leaf: false}
+		newRoot := allocHWNode(false)
 		newRoot.children[0] = hw.root
 		newRoot.splitChild(0)
 		hw.root = newRoot
 	}
 	hw.root.insertNonFull(e)
-	hw.byID[e.ItemIDHash] = e.AtMS
+	if hw.byID != nil {
+		hw.byID[e.ItemIDHash] = e.AtMS
+	}
 	hw.count++
 	return true
 }
 
 // DeleteByID removes the entry with itemIDHash from the B-tree.
 func (hw *headWindow) DeleteByID(itemIDHash uint64) (hotEntry, bool) {
-	if hw.byID == nil || hw.root == nil {
+	if hw.root == nil || hw.count == 0 {
+		return hotEntry{}, false
+	}
+	if hw.byID == nil {
+		if !hw.root.leaf {
+			return hotEntry{}, false
+		}
+		n := hw.root
+		for i := 0; i < n.n; i++ {
+			if n.items[i].ItemIDHash == itemIDHash {
+				e := n.items[i]
+				copy(n.items[i:n.n-1], n.items[i+1:n.n])
+				n.items[n.n-1] = hotEntry{}
+				n.n--
+				hw.count--
+				if n.n == 0 {
+					hw.root = nil
+					freeHWNode(n)
+				}
+				return e, true
+			}
+		}
 		return hotEntry{}, false
 	}
 	atMS, ok := hw.byID[itemIDHash]
@@ -189,7 +269,8 @@ func (hw *headWindow) DeleteByID(itemIDHash uint64) (hotEntry, bool) {
 	if removed {
 		delete(hw.byID, itemIDHash)
 		hw.count--
-		if hw.count == 0 {
+		if hw.count == 0 && hw.root != nil {
+			freeHWNode(hw.root)
 			hw.root = nil
 		}
 	}
@@ -205,11 +286,13 @@ func (hw *headWindow) deleteKey(atMS int64, itemIDHash uint64) (hotEntry, bool) 
 		return hotEntry{}, false
 	}
 	if hw.root.n == 0 {
+		oldRoot := hw.root
 		if hw.root.leaf {
 			hw.root = nil
 		} else {
 			hw.root = hw.root.children[0]
 		}
+		freeHWNode(oldRoot)
 	}
 	return e, true
 }
@@ -336,7 +419,8 @@ func (n *hwNode) search(atMS int64, itemIDHash uint64) int {
 
 func (n *hwNode) splitChild(i int) {
 	y := n.children[i]
-	z := &hwNode{leaf: y.leaf, n: hwMinItems}
+	z := allocHWNode(y.leaf)
+	z.n = hwMinItems
 	copy(z.items[:hwMinItems], y.items[hwDegree:hwMaxItems])
 	if !y.leaf {
 		copy(z.children[:hwDegree], y.children[hwDegree:hwMaxItems+1])
@@ -485,6 +569,7 @@ func (n *hwNode) mergeChildren(i int) {
 	copy(n.children[i+1:n.n], n.children[i+2:n.n+1])
 	n.children[n.n] = nil
 	n.n--
+	freeHWNode(sibling)
 }
 
 func (n *hwNode) forEach(fn func(hotEntry) bool) bool {

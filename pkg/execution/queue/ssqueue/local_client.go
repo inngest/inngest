@@ -1,6 +1,7 @@
 package ssqueue
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"errors"
@@ -21,8 +22,8 @@ import (
 //   - a zero-disk in-memory *stqueue.Table + *stqueue.LocalLog (dir == ""), or
 //   - a durable *stqueue.Shard backed by wal.WAL + coldqueue.ODirectFIFOWheelStore (dir != "").
 //
-// It owns an in-process readyHub (implementing stqueue.ReadyObserver) with
-// 1-boolean provisional awaitingConfirm holds, out-of-band hierarchical scope
+// It owns an in-process readyHub (implementing stqueue.ReadyEventObserver) with
+// Table-driven provisional awaitingConfirm holds, out-of-band hierarchical scope
 // priorities, a 25% earliest-due / 75% scope-capped top-N weighted-priority
 // selector, a FIFO idle waiter queue, and background leader maintenance.
 type LocalBackend struct {
@@ -37,12 +38,6 @@ type LocalBackend struct {
 	wal      *wal.WAL
 	walCoord *wal.NodeWALCoordinator
 	localLog *stqueue.LocalLog
-
-	// Provisional lease tracking so ConfirmLease/AckLease/Requeue/CancelItem
-	// can release awaitingConfirm on the owning pointer in O(1).
-	provMu     sync.Mutex
-	provByItem map[uint64]stqueue.PointerKey
-	provByPtr  map[stqueue.PointerKey]int
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -66,12 +61,10 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 
 	hub := newReadyHub(o.readySelectorTopN, o.readySelectorScopeCap)
 	lb := &LocalBackend{
-		clk:        o.clock,
-		opts:       o,
-		hub:        hub,
-		provByItem: make(map[uint64]stqueue.PointerKey),
-		provByPtr:  make(map[stqueue.PointerKey]int),
-		stopCh:     make(chan struct{}),
+		clk:    o.clock,
+		opts:   o,
+		hub:    hub,
+		stopCh: make(chan struct{}),
 	}
 
 	if dir == "" {
@@ -115,7 +108,14 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		if err != nil {
 			return nil, fmt.Errorf("ssqueue: open cold dir: %w", err)
 		}
-		w, err := wal.Open(walFS, wal.WithClock(o.clock), wal.WithPerShardLSN(true))
+		walOpts := []wal.Option{
+			wal.WithClock(o.clock),
+			wal.WithPerShardLSN(true),
+		}
+		if o.walDelay > 0 {
+			walOpts = append(walOpts, wal.WithWALDelay(o.walDelay))
+		}
+		w, err := wal.Open(walFS, walOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("ssqueue: open wal: %w", err)
 		}
@@ -164,6 +164,11 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		lb.shard = sh
 		lb.table = sh.Table()
 	}
+
+	// Bind readyHub directly to the replicated scopeControl inside Table and
+	// seed all recovered ready pointers (excluding paused/parked scopes).
+	hub.SetPriorityResolver(lb.table.ResolvePriority)
+	hub.SyncReady(lb.table.ReadyPointers())
 
 	lb.wg.Add(1)
 	go lb.maintenanceLoop()
@@ -233,18 +238,65 @@ func (b *LocalBackend) ReadyHub() *readyHub {
 	return b.hub
 }
 
-func (b *LocalBackend) Enqueue(ctx context.Context, req EnqueueReq) (stqueue.EnqueueResp, error) {
-	if req.PriorityHint > 0 {
-		// Pre-stage deduplication: only updates scopePriority when changed and
-		// not overridden by a newer explicit SetScopePriority call.
-		b.hub.ApplyEnqueueHint(req.Pointer.Scope.L4, req.PriorityHint, req.PriorityVersion)
-	}
-	return b.table.Enqueue(ctx, req.EnqueueReq)
+// Table exposes the underlying *stqueue.Table.
+func (b *LocalBackend) Table() *stqueue.Table {
+	return b.table
 }
 
-func (b *LocalBackend) SetScopePriority(_ context.Context, req SetScopePriorityReq) error {
-	b.hub.SetScopePriority(req)
-	return nil
+// Shard exposes the underlying durable *stqueue.Shard (nil in memory mode).
+func (b *LocalBackend) Shard() *stqueue.Shard {
+	return b.shard
+}
+
+func (b *LocalBackend) Enqueue(ctx context.Context, req EnqueueReq) (stqueue.EnqueueResp, error) {
+	return b.table.Enqueue(ctx, req)
+}
+
+func (b *LocalBackend) SetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error {
+	return b.table.SetScopePriority(ctx, req)
+}
+
+func (b *LocalBackend) PauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
+	return b.table.PauseScope(ctx, req)
+}
+
+func (b *LocalBackend) UnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
+	return b.table.UnpauseScope(ctx, req)
+}
+
+func (b *LocalBackend) IsScopePaused(level uint8, scopeID [16]byte) bool {
+	return b.table.IsScopePaused(level, scopeID)
+}
+
+func (b *LocalBackend) isPointerPaused(ptr stqueue.PointerKey) bool {
+	return b.table.IsScopePaused(stqueue.ScopeLevelL4, ptr.Scope.L4) ||
+		b.table.IsScopePaused(stqueue.ScopeLevelL3, ptr.Scope.L3) ||
+		b.table.IsScopePaused(stqueue.ScopeLevelL2, ptr.Scope.L2) ||
+		b.table.IsScopePaused(stqueue.ScopeLevelL1, ptr.Scope.L1)
+}
+
+func (b *LocalBackend) GetItem(ctx context.Context, itemIDHash uint64) (stqueue.StoredItem, error) {
+	return b.table.GetItem(ctx, itemIDHash)
+}
+
+func (b *LocalBackend) PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) ([]stqueue.StoredItem, error) {
+	return b.table.PeekPointer(ctx, req)
+}
+
+func (b *LocalBackend) ScopeStats(scope stqueue.ScopePath, level uint8) stqueue.ScopeStatsResp {
+	return b.table.ScopeStats(scope, level)
+}
+
+func (b *LocalBackend) ListPointers(scope stqueue.ScopePath, level uint8) []stqueue.PointerSummary {
+	return b.table.ListPointers(scope, level)
+}
+
+func (b *LocalBackend) ReadyPointers() []stqueue.ReadyEvent {
+	return b.table.ReadyPointers()
+}
+
+func (b *LocalBackend) MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {
+	return b.table.MutateItemByID(ctx, req)
 }
 
 func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error) {
@@ -258,10 +310,16 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 	deadlineMS := int64(0)
 	var wallDeadline time.Time
 	if req.Timeout > 0 {
-		deadlineMS = b.clk.NowMS() + req.Timeout.Milliseconds()
+		timeoutMS := req.Timeout.Milliseconds()
+		if timeoutMS <= 0 {
+			timeoutMS = 1
+		}
+		deadlineMS = b.clk.NowMS() + timeoutMS
 		wallDeadline = time.Now().Add(req.Timeout)
 	}
 
+	attempts := 0
+	finalCheck := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return ClaimWorkResp{}, err
@@ -271,12 +329,20 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 		}
 
 		nowMS := b.clk.NowMS()
-		ptr, prio, nextWakeMS, ok := b.hub.SelectNext(nowMS, req.LookaheadMS)
+		expired := deadlineMS > 0 && (nowMS >= deadlineMS || (!wallDeadline.IsZero() && !time.Now().Before(wallDeadline)))
+		if attempts > 0 && expired && !finalCheck {
+			// Give the caller one last selection before returning empty on timeout
+			// so work that arrived concurrently with deadline expiry is never missed.
+			finalCheck = true
+		}
+		attempts++
+
+		ptr, prio, nextWakeMS, snapVer, ok := b.hub.SelectNext(nowMS, req.LookaheadMS)
 		if !ok {
-			// Check if due L0 or parked items can be promoted right now before parking.
+			// Check if due L0, cold-wheel, or parked items can be promoted right now before parking.
 			st := b.table.Stats()
 			promoted := 0
-			if st.L0ItemCount > 0 {
+			if st.L0ItemCount > 0 || st.ColdItemCount > 0 {
 				n, _ := b.table.PromoteDue(ctx, nowMS)
 				promoted += n
 			}
@@ -285,11 +351,18 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 				promoted += n
 			}
 			if promoted > 0 {
-				ptr, prio, nextWakeMS, ok = b.hub.SelectNext(nowMS, req.LookaheadMS)
+				ptr, prio, nextWakeMS, snapVer, ok = b.hub.SelectNext(nowMS, req.LookaheadMS)
 			}
 		}
 
 		if ok {
+			if b.isPointerPaused(ptr) {
+				b.hub.ParkIfVersion(ptr, 0, snapVer)
+				if finalCheck {
+					return ClaimWorkResp{}, nil
+				}
+				continue
+			}
 			resp, err := b.table.ClaimBatch(ctx, stqueue.ClaimBatchReq{
 				Pointer:     ptr,
 				MaxItems:    req.MaxItems,
@@ -303,8 +376,14 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 				return ClaimWorkResp{}, err
 			}
 			if len(resp.Items) > 0 {
-				if req.Provisional {
-					b.trackProvisional(ptr, resp.Items)
+				// If this claim left due work behind (either on ptr or on another
+				// ready pointer), wake the next sleeping ClaimWork waiter so it
+				// doesn't sleep its full timeout after an edge-triggered enqueue
+				// with the same AtMS.
+				if (resp.RemainingCount > 0 && !resp.Parked && !req.Provisional &&
+					(resp.NextAtMS == 0 || resp.NextAtMS <= nowMS+req.LookaheadMS)) ||
+					b.hub.HasDueWork(nowMS, req.LookaheadMS) {
+					b.hub.WakeOne()
 				}
 				return ClaimWorkResp{
 					Pointer:        ptr,
@@ -314,16 +393,32 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 					Priority:       prio,
 				}, nil
 			}
-			// Pointer yielded 0 claimable items (e.g. race with cancel or only
-			// future items remain). Synchronize readyHub and retry immediately.
+			// Pointer yielded 0 claimable items (e.g. race with cancel, L0-only,
+			// sequential busy, or transient pendingClaims). Synchronize readyHub
+			// using version-gated transitions so a stale ClaimBatch response can
+			// never evict/park a concurrently re-readied pointer.
 			if resp.Parked {
-				b.hub.OnPointerParked(ptr, resp.WakeAtMS)
-			} else if resp.RemainingCount == 0 {
-				b.hub.OnPointerEmpty(ptr)
+				b.hub.ParkIfVersion(ptr, resp.WakeAtMS, snapVer)
+			} else if resp.RemainingCount == 0 || resp.NextAtMS == 0 {
+				b.hub.EvictIfVersion(ptr, snapVer)
 			} else if resp.NextAtMS > nowMS+req.LookaheadMS {
-				b.hub.OnPointerReady(ptr, resp.NextAtMS, resp.RemainingCount)
+				b.hub.UpdateMinAtIfVersion(ptr, resp.NextAtMS, resp.RemainingCount, snapVer)
+			} else if b.isPointerPaused(ptr) {
+				b.hub.ParkIfVersion(ptr, 0, snapVer)
+			} else {
+				// Sequential pointer busy with in-progress item or transient
+				// pendingClaims: hold briefly so ClaimWork never spins 100% CPU
+				// while waking immediately on Table ReadyEvents.
+				b.hub.MarkTransientHoldIfVersion(ptr, nowMS+10, snapVer)
+			}
+			if finalCheck {
+				return ClaimWorkResp{}, nil
 			}
 			continue
+		}
+
+		if finalCheck {
+			return ClaimWorkResp{}, nil
 		}
 
 		// Nothing claimable right now: check remaining timeout.
@@ -335,10 +430,12 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 			}
 			waitDur = time.Duration(remMS) * time.Millisecond
 		}
-		if err := b.hub.WaitForReady(ctx, nextWakeMS, waitDur, b.clk); err != nil {
+		if err := b.hub.WaitForReady(ctx, req.LookaheadMS, nextWakeMS, waitDur, b.clk); err != nil {
 			if errors.Is(err, errWaitTimeout) {
 				if deadlineMS > 0 && (b.clk.NowMS() >= deadlineMS || (!wallDeadline.IsZero() && !time.Now().Before(wallDeadline))) {
-					return ClaimWorkResp{}, nil
+					// Perform one final selection before returning empty on timeout.
+					finalCheck = true
+					continue
 				}
 				continue
 			}
@@ -347,114 +444,36 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 	}
 }
 
-func (b *LocalBackend) trackProvisional(ptr stqueue.PointerKey, items []stqueue.ClaimedItem) {
-	if len(items) == 0 {
-		return
-	}
-	var maxExpiry int64
-	b.provMu.Lock()
-	for _, it := range items {
-		b.provByItem[it.ItemIDHash] = ptr
-		b.provByPtr[ptr]++
-		if it.LeaseExpiresAtMS > maxExpiry {
-			maxExpiry = it.LeaseExpiresAtMS
-		}
-	}
-	b.provMu.Unlock()
-	if maxExpiry <= 0 {
-		maxExpiry = b.clk.NowMS() + b.opts.provisionalLeaseTTL.Milliseconds()
-	}
-	b.hub.MarkAwaitingConfirm(ptr, maxExpiry)
-}
-
-func (b *LocalBackend) untrackProvisionalItem(itemHash uint64, clearHold bool) {
-	b.provMu.Lock()
-	ptr, ok := b.provByItem[itemHash]
-	var release bool
-	if ok {
-		delete(b.provByItem, itemHash)
-		b.provByPtr[ptr]--
-		if b.provByPtr[ptr] <= 0 {
-			delete(b.provByPtr, ptr)
-			release = true
-		}
-	}
-	b.provMu.Unlock()
-	if release && clearHold {
-		b.hub.ClearAwaitingConfirm(ptr)
-	}
-}
-
 func (b *LocalBackend) ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error) {
-	resp, err := b.table.ClaimBatch(ctx, req)
-	if err == nil && req.Provisional && len(resp.Items) > 0 {
-		b.trackProvisional(req.Pointer, resp.Items)
-	}
-	return resp, err
+	return b.table.ClaimBatch(ctx, req)
 }
 
 func (b *LocalBackend) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) error {
-	err := b.table.ConfirmLease(ctx, req)
-	if err == nil {
-		b.untrackProvisionalItem(req.ItemIDHash, true)
-	}
-	return err
+	return b.table.ConfirmLease(ctx, req)
 }
 
 func (b *LocalBackend) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) error {
-	err := b.table.ExtendLease(ctx, req)
-	if err == nil && req.Confirm {
-		b.untrackProvisionalItem(req.ItemIDHash, true)
-	}
-	return err
+	return b.table.ExtendLease(ctx, req)
 }
 
 func (b *LocalBackend) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
-	err := b.table.AckLease(ctx, req)
-	if err == nil {
-		b.untrackProvisionalItem(req.ItemIDHash, true)
-	}
-	return err
+	return b.table.AckLease(ctx, req)
 }
 
 func (b *LocalBackend) CommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error) {
-	resps, err := b.table.CommitLease(ctx, req)
-	if err == nil {
-		b.untrackProvisionalItem(req.Ack.ItemIDHash, true)
-	}
-	return resps, err
+	return b.table.CommitLease(ctx, req)
 }
 
 func (b *LocalBackend) UnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error {
-	err := b.table.UnclaimAndPark(ctx, req)
-	if err == nil {
-		parked := req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0
-		for _, it := range req.Items {
-			// If parked, OnPointerParked already removed ptr from readyHub; if not
-			// parked, clearing awaitingConfirm puts ptr back into the ready heap.
-			b.untrackProvisionalItem(it.ItemIDHash, !parked)
-		}
-		if !parked {
-			b.hub.ClearAwaitingConfirm(req.Pointer)
-		}
-	}
-	return err
+	return b.table.UnclaimAndPark(ctx, req)
 }
 
 func (b *LocalBackend) Requeue(ctx context.Context, req stqueue.RequeueReq) error {
-	err := b.table.Requeue(ctx, req)
-	if err == nil {
-		b.untrackProvisionalItem(req.ItemIDHash, true)
-	}
-	return err
+	return b.table.Requeue(ctx, req)
 }
 
 func (b *LocalBackend) CancelItem(ctx context.Context, req stqueue.CancelItemReq) error {
-	err := b.table.CancelItem(ctx, req)
-	if err == nil {
-		b.untrackProvisionalItem(req.ItemIDHash, true)
-	}
-	return err
+	return b.table.CancelItem(ctx, req)
 }
 
 func (b *LocalBackend) CancelPointer(ctx context.Context, ptr stqueue.PointerKey) error {
@@ -505,6 +524,20 @@ func (b *LocalBackend) ClientDeathStats() stqueue.ClientDeathSnapshot {
 	return b.table.ClientDeathStats()
 }
 
+func (b *LocalBackend) InspectBucket(ptr stqueue.PointerKey) (stqueue.BucketInspection, bool) {
+	if b.shard != nil {
+		return b.shard.InspectBucket(ptr)
+	}
+	return b.table.InspectBucket(ptr)
+}
+
+func (b *LocalBackend) InspectItem(ctx context.Context, itemIDHash uint64) (stqueue.ItemInspection, error) {
+	if b.shard != nil {
+		return b.shard.InspectItem(ctx, itemIDHash)
+	}
+	return b.table.InspectItem(ctx, itemIDHash)
+}
+
 func (b *LocalBackend) Close() error {
 	b.closed.Store(true)
 	b.stopOnce.Do(func() {
@@ -546,11 +579,15 @@ var errWaitTimeout = errors.New("ssqueue: readyHub wait timeout")
 
 type readyEntry struct {
 	ptr               stqueue.PointerKey
+	routeHash         uint64
 	minAtMS           int64
 	count             int64
+	priority          uint16
 	awaitingConfirm   bool
 	confirmDeadlineMS int64
-	heapIdx           int
+	ver               uint64
+	heapIdx           int // index in owning l4ReadyGroup.ptrs (-1 if not in heap)
+	heldIdx           int // index in readyHub.heldHeap (-1 if not in heap)
 }
 
 type readyMinHeap []*readyEntry
@@ -560,7 +597,7 @@ func (h readyMinHeap) Less(i, j int) bool {
 	if h[i].minAtMS != h[j].minAtMS {
 		return h[i].minAtMS < h[j].minAtMS
 	}
-	return h[i].ptr.RouteHash() < h[j].ptr.RouteHash()
+	return h[i].routeHash < h[j].routeHash
 }
 func (h readyMinHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
@@ -582,10 +619,85 @@ func (h *readyMinHeap) Pop() any {
 	return e
 }
 
-type priorityEntry struct {
-	priority uint16
-	version  uint64
-	explicit bool
+type l4ReadyGroup struct {
+	l4      [16]byte
+	ptrs    readyMinHeap // min-heap of unheld *readyEntry for this L4 scope
+	minAtMS int64        // cached ptrs[0].minAtMS
+	heapIdx int          // index in readyHub.scopeHeap (-1 if not in heap)
+}
+
+type l4ScopeHeap []*l4ReadyGroup
+
+func (h l4ScopeHeap) Len() int { return len(h) }
+func (h l4ScopeHeap) Less(i, j int) bool {
+	if h[i].minAtMS != h[j].minAtMS {
+		return h[i].minAtMS < h[j].minAtMS
+	}
+	return bytes.Compare(h[i].l4[:], h[j].l4[:]) < 0
+}
+func (h l4ScopeHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+func (h *l4ScopeHeap) Push(x any) {
+	g := x.(*l4ReadyGroup)
+	g.heapIdx = len(*h)
+	*h = append(*h, g)
+}
+func (h *l4ScopeHeap) Pop() any {
+	old := *h
+	n := len(old)
+	g := old[n-1]
+	old[n-1] = nil
+	g.heapIdx = -1
+	*h = old[:n-1]
+	return g
+}
+
+type heldEntryHeap []*readyEntry
+
+func (h heldEntryHeap) Len() int { return len(h) }
+func (h heldEntryHeap) Less(i, j int) bool {
+	if h[i].confirmDeadlineMS != h[j].confirmDeadlineMS {
+		return h[i].confirmDeadlineMS < h[j].confirmDeadlineMS
+	}
+	if h[i].routeHash != h[j].routeHash {
+		return h[i].routeHash < h[j].routeHash
+	}
+	if h[i].ptr.BucketID != h[j].ptr.BucketID {
+		return h[i].ptr.BucketID < h[j].ptr.BucketID
+	}
+	return h[i].ptr.KeyHash < h[j].ptr.KeyHash
+}
+func (h heldEntryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heldIdx = i
+	h[j].heldIdx = j
+}
+func (h *heldEntryHeap) Push(x any) {
+	e := x.(*readyEntry)
+	e.heldIdx = len(*h)
+	*h = append(*h, e)
+}
+func (h *heldEntryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.heldIdx = -1
+	*h = old[:n-1]
+	return e
+}
+
+type scopeCandidate struct {
+	group  *l4ReadyGroup
+	weight uint64
+}
+
+type ptrCandidate struct {
+	entry  *readyEntry
+	weight uint16
 }
 
 type readyWaiter struct {
@@ -599,22 +711,30 @@ type readyHub struct {
 	topN     int
 	scopeCap int
 
-	ready   map[stqueue.PointerKey]*readyEntry
-	held    map[stqueue.PointerKey]*readyEntry
-	minHeap readyMinHeap
-	waiters []*readyWaiter
+	ready       map[stqueue.PointerKey]*readyEntry
+	held        map[stqueue.PointerKey]*readyEntry
+	heldHeap    heldEntryHeap
+	groups      map[[16]byte]*l4ReadyGroup
+	scopeHeap   l4ScopeHeap
+	unheldCount int
+	waiters     []*readyWaiter
 
-	ptrPriority map[stqueue.PointerKey]priorityEntry
-	l4Priority  map[[16]byte]priorityEntry
-	l3Priority  map[[16]byte]priorityEntry
-	l2Priority  map[[16]byte]priorityEntry
-	l1Priority  map[[16]byte]priorityEntry
+	// Reusable scratch buffers for zero-alloc SelectNext (guarded by mu).
+	selectPoppedGroups []*l4ReadyGroup
+	selectCandidates   []scopeCandidate
+	selectPoppedPtrs   []ptrCandidate
 
+	resolvePriority func(stqueue.PointerKey) uint16
+
+	nextVer   uint64
 	selectSeq uint64
 	rng       *rand.Rand
 }
 
-var _ stqueue.ReadyObserver = (*readyHub)(nil)
+var (
+	_ stqueue.ReadyObserver      = (*readyHub)(nil)
+	_ stqueue.ReadyEventObserver = (*readyHub)(nil)
+)
 
 func newReadyHub(topN, scopeCap int) *readyHub {
 	if topN <= 0 {
@@ -624,16 +744,311 @@ func newReadyHub(topN, scopeCap int) *readyHub {
 		scopeCap = defaultReadySelectorScopeCap
 	}
 	return &readyHub{
-		topN:        topN,
-		scopeCap:    scopeCap,
-		ready:       make(map[stqueue.PointerKey]*readyEntry),
-		held:        make(map[stqueue.PointerKey]*readyEntry),
-		ptrPriority: make(map[stqueue.PointerKey]priorityEntry),
-		l4Priority:  make(map[[16]byte]priorityEntry),
-		l3Priority:  make(map[[16]byte]priorityEntry),
-		l2Priority:  make(map[[16]byte]priorityEntry),
-		l1Priority:  make(map[[16]byte]priorityEntry),
-		rng:         rand.New(rand.NewPCG(0x5eed1234, 0x9e3779b9)),
+		topN:               topN,
+		scopeCap:           scopeCap,
+		ready:              make(map[stqueue.PointerKey]*readyEntry),
+		held:               make(map[stqueue.PointerKey]*readyEntry),
+		groups:             make(map[[16]byte]*l4ReadyGroup),
+		selectPoppedGroups: make([]*l4ReadyGroup, 0, topN),
+		selectCandidates:   make([]scopeCandidate, 0, topN),
+		selectPoppedPtrs:   make([]ptrCandidate, 0, scopeCap),
+		rng:                rand.New(rand.NewPCG(0x5eed1234, 0x9e3779b9)),
+	}
+}
+
+func (h *readyHub) pushUnheldLocked(e *readyEntry) {
+	if e.heapIdx >= 0 {
+		h.fixUnheldLocked(e)
+		return
+	}
+	l4 := e.ptr.Scope.L4
+	g, ok := h.groups[l4]
+	if !ok {
+		g = &l4ReadyGroup{
+			l4:      l4,
+			minAtMS: e.minAtMS,
+			heapIdx: -1,
+		}
+		h.groups[l4] = g
+		heap.Push(&g.ptrs, e)
+		heap.Push(&h.scopeHeap, g)
+		h.unheldCount++
+		return
+	}
+	heap.Push(&g.ptrs, e)
+	h.unheldCount++
+	if newMin := g.ptrs[0].minAtMS; newMin != g.minAtMS {
+		g.minAtMS = newMin
+		heap.Fix(&h.scopeHeap, g.heapIdx)
+	}
+}
+
+func (h *readyHub) fixUnheldLocked(e *readyEntry) {
+	if e.heapIdx < 0 {
+		return
+	}
+	g := h.groups[e.ptr.Scope.L4]
+	if g == nil {
+		return
+	}
+	heap.Fix(&g.ptrs, e.heapIdx)
+	if newMin := g.ptrs[0].minAtMS; newMin != g.minAtMS {
+		g.minAtMS = newMin
+		heap.Fix(&h.scopeHeap, g.heapIdx)
+	}
+}
+
+func (h *readyHub) removeUnheldLocked(e *readyEntry) {
+	if e.heapIdx < 0 {
+		return
+	}
+	g := h.groups[e.ptr.Scope.L4]
+	if g == nil {
+		e.heapIdx = -1
+		return
+	}
+	heap.Remove(&g.ptrs, e.heapIdx)
+	h.unheldCount--
+	if len(g.ptrs) == 0 {
+		if g.heapIdx >= 0 {
+			heap.Remove(&h.scopeHeap, g.heapIdx)
+		}
+		delete(h.groups, g.l4)
+		return
+	}
+	if newMin := g.ptrs[0].minAtMS; newMin != g.minAtMS {
+		g.minAtMS = newMin
+		heap.Fix(&h.scopeHeap, g.heapIdx)
+	}
+}
+
+func (h *readyHub) addOrUpdateHeldLocked(e *readyEntry) {
+	if existing, ok := h.held[e.ptr]; ok && existing != e {
+		if existing.heldIdx >= 0 {
+			heap.Remove(&h.heldHeap, existing.heldIdx)
+		}
+	}
+	h.held[e.ptr] = e
+	if e.heldIdx >= 0 {
+		heap.Fix(&h.heldHeap, e.heldIdx)
+	} else {
+		heap.Push(&h.heldHeap, e)
+	}
+}
+
+func (h *readyHub) removeHeldLocked(e *readyEntry) {
+	if e == nil {
+		return
+	}
+	if cur, ok := h.held[e.ptr]; ok && cur == e {
+		delete(h.held, e.ptr)
+	}
+	if e.heldIdx >= 0 {
+		heap.Remove(&h.heldHeap, e.heldIdx)
+	}
+}
+
+func (h *readyHub) removeHeldByPtrLocked(ptr stqueue.PointerKey) {
+	if existing, ok := h.held[ptr]; ok {
+		h.removeHeldLocked(existing)
+	}
+}
+
+// VerifyInvariants checks internal consistency of readyHub's two-level scope
+// heap and held-entry min-heap. Intended for white-box tests and diagnostics.
+func (h *readyHub) VerifyInvariants() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if len(h.held) != len(h.heldHeap) {
+		return fmt.Errorf("readyHub: held map len (%d) != heldHeap len (%d)", len(h.held), len(h.heldHeap))
+	}
+	for i, e := range h.heldHeap {
+		if e.heldIdx != i {
+			return fmt.Errorf("readyHub: heldHeap[%d].heldIdx = %d", i, e.heldIdx)
+		}
+		if cur, ok := h.held[e.ptr]; !ok || cur != e {
+			return fmt.Errorf("readyHub: heldHeap[%d] not in held map", i)
+		}
+		if e.heapIdx >= 0 {
+			return fmt.Errorf("readyHub: held entry also has heapIdx=%d", e.heapIdx)
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.heldHeap.Less(i, parent) {
+				return fmt.Errorf("readyHub: heldHeap order violated at %d < parent %d", i, parent)
+			}
+		}
+	}
+
+	if len(h.groups) != len(h.scopeHeap) {
+		return fmt.Errorf("readyHub: groups len (%d) != scopeHeap len (%d)", len(h.groups), len(h.scopeHeap))
+	}
+	totalUnheld := 0
+	for i, g := range h.scopeHeap {
+		if g.heapIdx != i {
+			return fmt.Errorf("readyHub: scopeHeap[%d].heapIdx = %d", i, g.heapIdx)
+		}
+		if cur, ok := h.groups[g.l4]; !ok || cur != g {
+			return fmt.Errorf("readyHub: scopeHeap[%d] not in groups map", i)
+		}
+		if len(g.ptrs) == 0 {
+			return fmt.Errorf("readyHub: empty l4ReadyGroup %x still in scopeHeap", g.l4)
+		}
+		if g.minAtMS != g.ptrs[0].minAtMS {
+			return fmt.Errorf("readyHub: group minAtMS (%d) != ptrs[0].minAtMS (%d)", g.minAtMS, g.ptrs[0].minAtMS)
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.scopeHeap.Less(i, parent) {
+				return fmt.Errorf("readyHub: scopeHeap order violated at %d < parent %d", i, parent)
+			}
+		}
+		for j, e := range g.ptrs {
+			if e.heapIdx != j {
+				return fmt.Errorf("readyHub: group ptrs[%d].heapIdx = %d", j, e.heapIdx)
+			}
+			if e.heldIdx >= 0 {
+				return fmt.Errorf("readyHub: unheld entry has heldIdx=%d", e.heldIdx)
+			}
+			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+				return fmt.Errorf("readyHub: group ptrs[%d] not in ready map", j)
+			}
+			if j > 0 {
+				parent := (j - 1) / 2
+				if g.ptrs.Less(j, parent) {
+					return fmt.Errorf("readyHub: group ptrs order violated at %d < parent %d", j, parent)
+				}
+			}
+		}
+		totalUnheld += len(g.ptrs)
+	}
+	if totalUnheld != h.unheldCount {
+		return fmt.Errorf("readyHub: unheldCount (%d) != sum(group.ptrs) (%d)", h.unheldCount, totalUnheld)
+	}
+	if totalUnheld+len(h.held) != len(h.ready) {
+		return fmt.Errorf("readyHub: unheld (%d) + held (%d) != ready (%d)", totalUnheld, len(h.held), len(h.ready))
+	}
+	return nil
+}
+
+// SetPriorityResolver binds readyHub to Table's replicated scopeControl
+// priority resolver so readyHub never duplicates unpersisted priority state.
+func (h *readyHub) SetPriorityResolver(fn func(stqueue.PointerKey) uint16) {
+	h.mu.Lock()
+	h.resolvePriority = fn
+	h.mu.Unlock()
+}
+
+// SyncReady replaces the ready set with the authoritative snapshot returned by
+// Table.ReadyPointers() (used on startup / crash recovery), honoring
+// Table-owned AwaitingConfirm provisional holds.
+func (h *readyHub) SyncReady(events []stqueue.ReadyEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	clear(h.ready)
+	clear(h.held)
+	clear(h.groups)
+	clear(h.scopeHeap)
+	h.scopeHeap = h.scopeHeap[:0]
+	clear(h.heldHeap)
+	h.heldHeap = h.heldHeap[:0]
+	h.unheldCount = 0
+
+	for _, ev := range events {
+		if ev.Kind != stqueue.ReadyEventReady {
+			continue
+		}
+		prio := ev.Priority
+		if prio == 0 {
+			prio = stqueue.DefaultScopePriority
+		}
+		h.nextVer++
+		e := &readyEntry{
+			ptr:               ev.Pointer,
+			routeHash:         ev.Pointer.RouteHash(),
+			minAtMS:           ev.MinAtMS,
+			count:             ev.Count,
+			priority:          prio,
+			awaitingConfirm:   ev.AwaitingConfirm,
+			confirmDeadlineMS: ev.HoldUntilMS,
+			ver:               h.nextVer,
+			heapIdx:           -1,
+			heldIdx:           -1,
+		}
+		h.ready[ev.Pointer] = e
+		if ev.AwaitingConfirm {
+			h.addOrUpdateHeldLocked(e)
+			continue
+		}
+		h.pushUnheldLocked(e)
+		h.wakeOneLocked()
+	}
+}
+
+// OnReadyEvent implements stqueue.ReadyEventObserver, applying Table-owned
+// readiness transitions and authoritative AwaitingConfirm / HoldUntilMS state.
+func (h *readyHub) OnReadyEvent(ev stqueue.ReadyEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+
+	switch ev.Kind {
+	case stqueue.ReadyEventReady:
+		prio := ev.Priority
+		if prio == 0 {
+			prio = stqueue.DefaultScopePriority
+		}
+		h.nextVer++
+		e, ok := h.ready[ev.Pointer]
+		if !ok {
+			e = &readyEntry{
+				ptr:       ev.Pointer,
+				routeHash: ev.Pointer.RouteHash(),
+				minAtMS:   ev.MinAtMS,
+				count:     ev.Count,
+				priority:  prio,
+				ver:       h.nextVer,
+				heapIdx:   -1,
+				heldIdx:   -1,
+			}
+			h.ready[ev.Pointer] = e
+		} else {
+			e.minAtMS = ev.MinAtMS
+			e.count = ev.Count
+			e.priority = prio
+			e.ver = h.nextVer
+		}
+
+		if ev.AwaitingConfirm {
+			e.awaitingConfirm = true
+			e.confirmDeadlineMS = ev.HoldUntilMS
+			h.removeUnheldLocked(e)
+			h.addOrUpdateHeldLocked(e)
+			return
+		}
+
+		h.removeHeldByPtrLocked(ev.Pointer)
+		e.awaitingConfirm = false
+		e.confirmDeadlineMS = 0
+		if e.heapIdx >= 0 {
+			h.fixUnheldLocked(e)
+		} else {
+			h.pushUnheldLocked(e)
+		}
+		h.wakeOneLocked()
+
+	case stqueue.ReadyEventEmpty, stqueue.ReadyEventParked:
+		if e, ok := h.ready[ev.Pointer]; ok {
+			h.removeUnheldLocked(e)
+			delete(h.ready, ev.Pointer)
+		}
+		h.removeHeldByPtrLocked(ev.Pointer)
 	}
 }
 
@@ -644,34 +1059,39 @@ func (h *readyHub) OnPointerReady(ptr stqueue.PointerKey, minAtMS int64, count i
 		return
 	}
 
+	h.nextVer++
 	e, ok := h.ready[ptr]
 	if !ok {
 		e = &readyEntry{
-			ptr:     ptr,
-			minAtMS: minAtMS,
-			count:   count,
-			heapIdx: -1,
+			ptr:       ptr,
+			routeHash: ptr.RouteHash(),
+			minAtMS:   minAtMS,
+			count:     count,
+			ver:       h.nextVer,
+			heapIdx:   -1,
+			heldIdx:   -1,
 		}
 		if held, isHeld := h.held[ptr]; isHeld {
-			e.awaitingConfirm = true
+			e.awaitingConfirm = held.awaitingConfirm
 			e.confirmDeadlineMS = held.confirmDeadlineMS
-			h.held[ptr] = e
+			h.addOrUpdateHeldLocked(e)
 			h.ready[ptr] = e
 			return
 		}
 		h.ready[ptr] = e
-		heap.Push(&h.minHeap, e)
+		h.pushUnheldLocked(e)
 		h.wakeOneLocked()
 		return
 	}
 
 	e.minAtMS = minAtMS
 	e.count = count
-	if !e.awaitingConfirm {
+	e.ver = h.nextVer
+	if _, isHeld := h.held[ptr]; !isHeld {
 		if e.heapIdx >= 0 {
-			heap.Fix(&h.minHeap, e.heapIdx)
+			h.fixUnheldLocked(e)
 		} else {
-			heap.Push(&h.minHeap, e)
+			h.pushUnheldLocked(e)
 		}
 		h.wakeOneLocked()
 	}
@@ -680,69 +1100,112 @@ func (h *readyHub) OnPointerReady(ptr stqueue.PointerKey, minAtMS int64, count i
 func (h *readyHub) OnPointerEmpty(ptr stqueue.PointerKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	e, ok := h.ready[ptr]
-	if !ok {
-		return
+	if e, ok := h.ready[ptr]; ok {
+		h.removeUnheldLocked(e)
+		delete(h.ready, ptr)
 	}
-	if e.heapIdx >= 0 {
-		heap.Remove(&h.minHeap, e.heapIdx)
-	}
-	delete(h.ready, ptr)
+	h.removeHeldByPtrLocked(ptr)
 }
 
 func (h *readyHub) OnPointerParked(ptr stqueue.PointerKey, _ int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
-		if e.heapIdx >= 0 {
-			heap.Remove(&h.minHeap, e.heapIdx)
-		}
+		h.removeUnheldLocked(e)
 		delete(h.ready, ptr)
 	}
-	delete(h.held, ptr)
+	h.removeHeldByPtrLocked(ptr)
 }
 
-// MarkAwaitingConfirm holds ptr out of the ready selection heap while the
-// executor runs its provisional constraint check, until ClearAwaitingConfirm
-// or deadlineMS expires.
-func (h *readyHub) MarkAwaitingConfirm(ptr stqueue.PointerKey, deadlineMS int64) {
+// EvictIfVersion removes ptr from the ready set only if its current version
+// still equals snapVer. If a concurrent ReadyEventReady bumped the pointer's
+// version after SelectNext, this is a clean no-op.
+func (h *readyHub) EvictIfVersion(ptr stqueue.PointerKey, snapVer uint64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e, ok := h.ready[ptr]
+	if !ok || e.ver != snapVer {
+		return false
+	}
+	h.removeUnheldLocked(e)
+	delete(h.ready, ptr)
+	h.removeHeldByPtrLocked(ptr)
+	return true
+}
+
+// ParkIfVersion removes ptr from the ready set only if its current version
+// still equals snapVer.
+func (h *readyHub) ParkIfVersion(ptr stqueue.PointerKey, _ int64, snapVer uint64) bool {
+	return h.EvictIfVersion(ptr, snapVer)
+}
+
+// UpdateMinAtIfVersion updates ptr's minAtMS/count only if its current version
+// still equals snapVer.
+func (h *readyHub) UpdateMinAtIfVersion(ptr stqueue.PointerKey, minAtMS int64, count int64, snapVer uint64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	e, ok := h.ready[ptr]
+	if !ok || e.ver != snapVer {
+		return false
+	}
+	e.minAtMS = minAtMS
+	e.count = count
+	if _, isHeld := h.held[ptr]; !isHeld {
+		if e.heapIdx >= 0 {
+			h.fixUnheldLocked(e)
+		} else {
+			h.pushUnheldLocked(e)
+		}
+		h.wakeOneLocked()
+	}
+	return true
+}
+
+// MarkTransientHoldIfVersion places a brief transient hold on ptr only if its
+// current version still equals snapVer.
+func (h *readyHub) MarkTransientHoldIfVersion(ptr stqueue.PointerKey, deadlineMS int64, snapVer uint64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e, ok := h.ready[ptr]
+	if !ok || e.ver != snapVer {
+		return false
+	}
+	if existing, isHeld := h.held[ptr]; isHeld && existing.awaitingConfirm {
+		if deadlineMS > existing.confirmDeadlineMS {
+			existing.confirmDeadlineMS = deadlineMS
+			h.addOrUpdateHeldLocked(existing)
+		}
+		return true
+	}
+	e.confirmDeadlineMS = deadlineMS
+	h.removeUnheldLocked(e)
+	h.addOrUpdateHeldLocked(e)
+	return true
+}
+
+// MarkTransientHold briefly holds ptr out of the ready selection heap without
+// marking it as awaitingConfirm so ClaimWork never spins on a temporarily
+// unclaimable pointer (e.g. sequential-busy or concurrent pendingClaims).
+func (h *readyHub) MarkTransientHold(ptr stqueue.PointerKey, deadlineMS int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e, ok := h.ready[ptr]
 	if !ok {
-		e = &readyEntry{
-			ptr:               ptr,
-			awaitingConfirm:   true,
-			confirmDeadlineMS: deadlineMS,
-			heapIdx:           -1,
+		return
+	}
+	if existing, isHeld := h.held[ptr]; isHeld && existing.awaitingConfirm {
+		if deadlineMS > existing.confirmDeadlineMS {
+			existing.confirmDeadlineMS = deadlineMS
+			h.addOrUpdateHeldLocked(existing)
 		}
-		h.held[ptr] = e
 		return
 	}
-	e.awaitingConfirm = true
 	e.confirmDeadlineMS = deadlineMS
-	if e.heapIdx >= 0 {
-		heap.Remove(&h.minHeap, e.heapIdx)
-	}
-	h.held[ptr] = e
-}
-
-// ClearAwaitingConfirm immediately returns ptr to the ready selection heap if
-// it still has ready work and wakes one idle waiter.
-func (h *readyHub) ClearAwaitingConfirm(ptr stqueue.PointerKey) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	e, ok := h.held[ptr]
-	if !ok {
-		return
-	}
-	delete(h.held, ptr)
-	e.awaitingConfirm = false
-	e.confirmDeadlineMS = 0
-	if _, stillReady := h.ready[ptr]; stillReady && e.heapIdx < 0 {
-		heap.Push(&h.minHeap, e)
-		h.wakeOneLocked()
-	}
+	h.removeUnheldLocked(e)
+	h.addOrUpdateHeldLocked(e)
 }
 
 // ReleaseExpiredHolds releases any awaitingConfirm holds whose provisional
@@ -750,131 +1213,65 @@ func (h *readyHub) ClearAwaitingConfirm(ptr stqueue.PointerKey) {
 func (h *readyHub) ReleaseExpiredHolds(nowMS int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	before := len(h.minHeap)
+	before := h.unheldCount
 	h.releaseExpiredHoldsLocked(nowMS)
-	for i := before; i < len(h.minHeap); i++ {
+	for i := before; i < h.unheldCount; i++ {
 		h.wakeOneLocked()
 	}
 }
 
 func (h *readyHub) releaseExpiredHoldsLocked(nowMS int64) int64 {
-	var earliest int64
-	for ptr, e := range h.held {
-		if e.confirmDeadlineMS <= nowMS {
-			delete(h.held, ptr)
-			e.awaitingConfirm = false
-			e.confirmDeadlineMS = 0
-			if _, stillReady := h.ready[ptr]; stillReady && e.heapIdx < 0 {
-				heap.Push(&h.minHeap, e)
-			}
-			continue
-		}
-		if earliest == 0 || e.confirmDeadlineMS < earliest {
-			earliest = e.confirmDeadlineMS
+	for len(h.heldHeap) > 0 && h.heldHeap[0].confirmDeadlineMS <= nowMS {
+		e := heap.Pop(&h.heldHeap).(*readyEntry)
+		delete(h.held, e.ptr)
+		e.awaitingConfirm = false
+		e.confirmDeadlineMS = 0
+		if cur, stillReady := h.ready[e.ptr]; stillReady && cur == e && e.heapIdx < 0 {
+			h.nextVer++
+			e.ver = h.nextVer
+			h.pushUnheldLocked(e)
 		}
 	}
-	return earliest
+	if len(h.heldHeap) > 0 {
+		return h.heldHeap[0].confirmDeadlineMS
+	}
+	return 0
 }
 
 // IsAwaitingConfirm reports whether ptr is currently held in awaitingConfirm.
 func (h *readyHub) IsAwaitingConfirm(ptr stqueue.PointerKey) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, ok := h.held[ptr]
-	return ok
+	e, ok := h.held[ptr]
+	return ok && e.awaitingConfirm
 }
 
-// SetScopePriority applies an explicit or hint scope priority update.
-func (h *readyHub) SetScopePriority(req SetScopePriorityReq) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	applyMap := func(m map[[16]byte]priorityEntry, key [16]byte) {
-		cur, exists := m[key]
-		if req.Explicit {
-			if req.Priority == 0 {
-				delete(m, key)
-				return
-			}
-			m[key] = priorityEntry{priority: req.Priority, version: req.Version, explicit: true}
-			return
-		}
-		if req.Priority == 0 {
-			return
-		}
-		if !exists || !cur.explicit || req.Version > cur.version {
-			m[key] = priorityEntry{priority: req.Priority, version: req.Version, explicit: false}
+func (h *readyHub) entryPriorityLocked(e *readyEntry) uint16 {
+	if h.resolvePriority != nil {
+		if p := h.resolvePriority(e.ptr); p > 0 {
+			return p
 		}
 	}
-
-	switch req.Level {
-	case ScopePriorityPointer:
-		if req.Pointer == nil {
-			return
-		}
-		cur, exists := h.ptrPriority[*req.Pointer]
-		if req.Explicit {
-			if req.Priority == 0 {
-				delete(h.ptrPriority, *req.Pointer)
-				return
-			}
-			h.ptrPriority[*req.Pointer] = priorityEntry{priority: req.Priority, version: req.Version, explicit: true}
-		} else if req.Priority > 0 && (!exists || !cur.explicit || req.Version > cur.version) {
-			h.ptrPriority[*req.Pointer] = priorityEntry{priority: req.Priority, version: req.Version, explicit: false}
-		}
-	case ScopePriorityL4:
-		applyMap(h.l4Priority, req.ScopeID)
-	case ScopePriorityL3:
-		applyMap(h.l3Priority, req.ScopeID)
-	case ScopePriorityL2:
-		applyMap(h.l2Priority, req.ScopeID)
-	case ScopePriorityL1:
-		applyMap(h.l1Priority, req.ScopeID)
+	if e.priority > 0 {
+		return e.priority
 	}
-}
-
-// ApplyEnqueueHint updates L4 priority with pre-stage deduplication: returns
-// true only when the stored priority actually changed.
-func (h *readyHub) ApplyEnqueueHint(l4 [16]byte, priority uint16, version uint64) bool {
-	if priority == 0 {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	cur, exists := h.l4Priority[l4]
-	if exists {
-		if cur.priority == priority && (!cur.explicit || version <= cur.version) {
-			return false
-		}
-		if cur.explicit && version <= cur.version {
-			return false
-		}
-	}
-	h.l4Priority[l4] = priorityEntry{priority: priority, version: version, explicit: false}
-	return true
+	return stqueue.DefaultScopePriority
 }
 
 func (h *readyHub) effectivePriorityLocked(ptr stqueue.PointerKey) uint16 {
-	if e, ok := h.ptrPriority[ptr]; ok && e.priority > 0 {
+	if h.resolvePriority != nil {
+		if p := h.resolvePriority(ptr); p > 0 {
+			return p
+		}
+	}
+	if e, ok := h.ready[ptr]; ok && e.priority > 0 {
 		return e.priority
 	}
-	if e, ok := h.l4Priority[ptr.Scope.L4]; ok && e.priority > 0 {
-		return e.priority
-	}
-	if e, ok := h.l3Priority[ptr.Scope.L3]; ok && e.priority > 0 {
-		return e.priority
-	}
-	if e, ok := h.l2Priority[ptr.Scope.L2]; ok && e.priority > 0 {
-		return e.priority
-	}
-	if e, ok := h.l1Priority[ptr.Scope.L1]; ok && e.priority > 0 {
-		return e.priority
-	}
-	return DefaultPriorityWeight
+	return stqueue.DefaultScopePriority
 }
 
 // EffectivePriority returns the resolved scheduling weight for ptr
-// (Pointer -> L4 -> L3 -> L2 -> L1 -> DefaultPriorityWeight).
+// (Pointer -> L4 -> L3 -> L2 -> L1 -> DefaultScopePriority).
 func (h *readyHub) EffectivePriority(ptr stqueue.PointerKey) uint16 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -882,23 +1279,24 @@ func (h *readyHub) EffectivePriority(ptr stqueue.PointerKey) uint16 {
 }
 
 // SelectNext picks the next due ready pointer using the 25% earliest-due /
-// 75% scope-capped top-N weighted-priority shuffle policy.
-func (h *readyHub) SelectNext(nowMS, lookaheadMS int64) (stqueue.PointerKey, uint16, int64, bool) {
+// 75% scope-capped top-N weighted-priority shuffle policy and returns its
+// current readiness version for version-gated ClaimWork synchronization.
+func (h *readyHub) SelectNext(nowMS, lookaheadMS int64) (stqueue.PointerKey, uint16, int64, uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	earliestHoldMS := h.releaseExpiredHoldsLocked(nowMS)
 	cutoffMS := nowMS + lookaheadMS
 
-	if len(h.minHeap) == 0 || h.minHeap[0].minAtMS > cutoffMS {
+	if len(h.scopeHeap) == 0 || h.scopeHeap[0].minAtMS > cutoffMS {
 		var nextWakeMS int64
-		if len(h.minHeap) > 0 {
-			nextWakeMS = h.minHeap[0].minAtMS
+		if len(h.scopeHeap) > 0 {
+			nextWakeMS = h.scopeHeap[0].minAtMS - lookaheadMS
 		}
 		if earliestHoldMS > 0 && (nextWakeMS == 0 || earliestHoldMS < nextWakeMS) {
 			nextWakeMS = earliestHoldMS
 		}
-		return stqueue.PointerKey{}, 0, nextWakeMS, false
+		return stqueue.PointerKey{}, 0, nextWakeMS, 0, false
 	}
 
 	seq := h.selectSeq
@@ -907,60 +1305,125 @@ func (h *readyHub) SelectNext(nowMS, lookaheadMS int64) (stqueue.PointerKey, uin
 	// 25% of selections: global earliest-due SLA (prevents starvation of
 	// low-priority functions and guarantees oldest-work tail latency).
 	if seq%4 == 0 {
-		e := h.minHeap[0]
-		return e.ptr, h.effectivePriorityLocked(e.ptr), 0, true
+		e := h.scopeHeap[0].ptrs[0]
+		return e.ptr, h.entryPriorityLocked(e), 0, e.ver, true
 	}
 
-	// 75% of selections: scope-capped top-N weighted-priority shuffle.
-	type candidate struct {
-		entry  *readyEntry
-		weight uint16
-	}
-	maxPop := max(h.topN*16, 1024)
-	popped := make([]*readyEntry, 0, min(len(h.minHeap), h.topN*2))
-	candidates := make([]candidate, 0, min(len(h.minHeap), h.topN))
-	l4Counts := make(map[[16]byte]int, 16)
-	var totalWeight uint64
+	// 75% of selections: 2-level scope-capped top-N weighted-priority shuffle.
+	var winG *l4ReadyGroup
+	if len(h.scopeHeap) == 1 {
+		winG = h.scopeHeap[0]
+	} else {
+		poppedGroups := h.selectPoppedGroups[:0]
+		candidates := h.selectCandidates[:0]
+		var totalWeight uint64
 
-	for len(h.minHeap) > 0 && len(candidates) < h.topN && len(popped) < maxPop {
-		if h.minHeap[0].minAtMS > cutoffMS {
-			break
+		for len(h.scopeHeap) > 0 && len(candidates) < h.topN {
+			if h.scopeHeap[0].minAtMS > cutoffMS {
+				break
+			}
+			g := heap.Pop(&h.scopeHeap).(*l4ReadyGroup)
+			poppedGroups = append(poppedGroups, g)
+
+			w := h.entryPriorityLocked(g.ptrs[0])
+			if w == 0 {
+				w = 1
+			}
+			gw := uint64(w) * uint64(min(len(g.ptrs), h.scopeCap))
+			candidates = append(candidates, scopeCandidate{group: g, weight: gw})
+			totalWeight += gw
 		}
-		e := heap.Pop(&h.minHeap).(*readyEntry)
-		popped = append(popped, e)
-		if l4Counts[e.ptr.Scope.L4] >= h.scopeCap {
-			continue
+		for _, g := range poppedGroups {
+			heap.Push(&h.scopeHeap, g)
 		}
-		l4Counts[e.ptr.Scope.L4]++
-		w := h.effectivePriorityLocked(e.ptr)
+
+		if len(candidates) == 0 {
+			winG = h.scopeHeap[0]
+		} else if len(candidates) == 1 {
+			winG = candidates[0].group
+		} else {
+			target := h.rng.Uint64N(totalWeight)
+			var acc uint64
+			winG = candidates[len(candidates)-1].group
+			for _, c := range candidates {
+				acc += c.weight
+				if target < acc {
+					winG = c.group
+					break
+				}
+			}
+		}
+
+		clear(poppedGroups)
+		h.selectPoppedGroups = poppedGroups[:0]
+		clear(candidates)
+		h.selectCandidates = candidates[:0]
+	}
+
+	if len(winG.ptrs) == 1 || h.scopeCap <= 1 {
+		e := winG.ptrs[0]
+		w := h.entryPriorityLocked(e)
 		if w == 0 {
 			w = 1
 		}
-		candidates = append(candidates, candidate{entry: e, weight: w})
-		totalWeight += uint64(w)
-	}
-	for _, e := range popped {
-		heap.Push(&h.minHeap, e)
+		return e.ptr, w, 0, e.ver, true
 	}
 
-	if len(candidates) == 0 {
-		e := h.minHeap[0]
-		return e.ptr, h.effectivePriorityLocked(e.ptr), 0, true
+	// Pop up to scopeCap due entries from winG.ptrs and select weighted by
+	// each entry's effective priority (honoring per-pointer overrides).
+	poppedPtrs := h.selectPoppedPtrs[:0]
+	var ptrTotalWeight uint64
+	for len(winG.ptrs) > 0 && len(poppedPtrs) < h.scopeCap {
+		if winG.ptrs[0].minAtMS > cutoffMS {
+			break
+		}
+		e := heap.Pop(&winG.ptrs).(*readyEntry)
+		w := h.entryPriorityLocked(e)
+		if w == 0 {
+			w = 1
+		}
+		poppedPtrs = append(poppedPtrs, ptrCandidate{entry: e, weight: w})
+		ptrTotalWeight += uint64(w)
 	}
-	if len(candidates) == 1 {
-		return candidates[0].entry.ptr, candidates[0].weight, 0, true
+	for _, c := range poppedPtrs {
+		heap.Push(&winG.ptrs, c.entry)
 	}
 
-	target := h.rng.Uint64N(totalWeight)
-	var acc uint64
-	for _, c := range candidates {
-		acc += uint64(c.weight)
-		if target < acc {
-			return c.entry.ptr, c.weight, 0, true
+	var chosen ptrCandidate
+	if len(poppedPtrs) == 1 {
+		chosen = poppedPtrs[0]
+	} else {
+		target := h.rng.Uint64N(ptrTotalWeight)
+		var acc uint64
+		chosen = poppedPtrs[len(poppedPtrs)-1]
+		for _, c := range poppedPtrs {
+			acc += uint64(c.weight)
+			if target < acc {
+				chosen = c
+				break
+			}
 		}
 	}
-	last := candidates[len(candidates)-1]
-	return last.entry.ptr, last.weight, 0, true
+
+	clear(poppedPtrs)
+	h.selectPoppedPtrs = poppedPtrs[:0]
+
+	return chosen.entry.ptr, chosen.weight, 0, chosen.entry.ver, true
+}
+
+// HasDueWork reports whether readyHub currently has at least one unheld
+// pointer due within lookaheadMS at nowMS.
+func (h *readyHub) HasDueWork(nowMS, lookaheadMS int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.scopeHeap) > 0 && h.scopeHeap[0].minAtMS <= nowMS+lookaheadMS
+}
+
+// WakeOne wakes the oldest sleeping WaitForReady caller, if any.
+func (h *readyHub) WakeOne() {
+	h.mu.Lock()
+	h.wakeOneLocked()
+	h.mu.Unlock()
 }
 
 func (h *readyHub) wakeOneLocked() {
@@ -976,16 +1439,17 @@ func (h *readyHub) wakeOneLocked() {
 	}
 }
 
-// WaitForReady parks the caller in FIFO order until a pointer becomes ready,
-// wakeAtMS / timeout elapses, ctx is canceled, or the hub closes.
-func (h *readyHub) WaitForReady(ctx context.Context, wakeAtMS int64, timeout time.Duration, clk sys.Clock) error {
+// WaitForReady parks the caller in FIFO order until a pointer becomes ready
+// within lookaheadMS, wakeAtMS / timeout elapses, ctx is canceled, or the hub
+// closes.
+func (h *readyHub) WaitForReady(ctx context.Context, lookaheadMS, wakeAtMS int64, timeout time.Duration, clk sys.Clock) error {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return stqueue.ErrClosed
 	}
 	nowMS := clk.NowMS()
-	if len(h.minHeap) > 0 && h.minHeap[0].minAtMS <= nowMS {
+	if len(h.scopeHeap) > 0 && h.scopeHeap[0].minAtMS <= nowMS+lookaheadMS {
 		h.mu.Unlock()
 		return nil
 	}

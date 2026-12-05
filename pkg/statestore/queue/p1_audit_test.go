@@ -1529,7 +1529,7 @@ func TestP1_9_OutOfOrderColdSpillExactOrder_10_30_50_40_45_35_AndRetryCounters(t
 		t.Fatalf("provisional Scavenge: %+v err=%v", sc, err)
 	}
 
-	// Claim confirmed, expire, and scavenge -> ScavengeCount=1, Attempt=1; then requeue back to base+10.
+	// Claim confirmed, expire, and scavenge -> ScavengeCount=1, Attempt=0; then requeue back to base+10.
 	cConf, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
 		Pointer: ptr, MaxItems: 1, Provisional: false, LeaseTTLMS: 100, ClientID: "c2",
 	})
@@ -1543,7 +1543,7 @@ func TestP1_9_OutOfOrderColdSpillExactOrder_10_30_50_40_45_35_AndRetryCounters(t
 	if sc, err := tbl.Scavenge(ctx, ScavengeReq{MaxItems: 10}); err != nil || sc.ConfirmedRequeued != 1 {
 		t.Fatalf("confirmed Scavenge: %+v err=%v", sc, err)
 	}
-	// Claim at-10 and requeue it back to base+10 (Attempt becomes 2, ScavengeCount=1, ProvisionalExpiries=1).
+	// Claim at-10 and requeue it back to base+10 (Attempt stays 0, ScavengeCount=1, ProvisionalExpiries=1).
 	env.clk.Advance(time.Second)
 	cRe, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1})
 	if err != nil || len(cRe.Items) != 1 {
@@ -1655,8 +1655,8 @@ func TestP1_9_OutOfOrderColdSpillExactOrder_10_30_50_40_45_35_AndRetryCounters(t
 	if foundRetry == nil {
 		t.Fatalf("retry-job lost after cold spill + crash recovery")
 	}
-	if foundRetry.Attempt != 1 || foundRetry.ScavengeCount != 1 || foundRetry.ProvisionalExpiries != 1 {
-		t.Fatalf("retry counters did not survive cold spill + crash: Attempt=%d ScavengeCount=%d ProvisionalExpiries=%d (want 1/1/1)",
+	if foundRetry.Attempt != 0 || foundRetry.ScavengeCount != 1 || foundRetry.ProvisionalExpiries != 1 {
+		t.Fatalf("retry counters did not survive cold spill + crash: Attempt=%d ScavengeCount=%d ProvisionalExpiries=%d (want 0/1/1)",
 			foundRetry.Attempt, foundRetry.ScavengeCount, foundRetry.ProvisionalExpiries)
 	}
 }

@@ -26,6 +26,26 @@
 // constraint-limited pointers via UnclaimAndPark until either the retry delay
 // expires or CapacityReleaseNotifier.CapacityReleased wakes the pointer.
 //
+// # Stateless Adapter & Authoritative Engine State
+//
+// Shard is a thin, stateless adapter with zero per-item Go heap maps:
+//   - LeaseID packs (expiresAtMS [48b], slot [16b], leaseToken [64b]) so
+//     ExtendLease, Dequeue, and Requeue operate directly on ItemIDHash +
+//     LeaseToken with zero local lease caches.
+//   - Provisional holds (AwaitingConfirm / HoldUntilMS) are owned atomically
+//     by stqueue.Table and pushed to readyHub via ReadyEventObserver.
+//   - Active pointer enumeration (Peek, PartitionPeek, AccountPeek,
+//     PeekAccountPartitions, StatusCount) queries Table.ListPointers directly,
+//     covering L0-future, parked, paused, and sequential-busy pointers across
+//     restarts and cluster nodes.
+//   - Post-dequeue idempotency uses a single contract: stqueue's atomic
+//     bounded seenRing capped at 30 minutes (stqueue.MaxSeenRingTTLMS), with
+//     zero KV idemp: fallback; longer deduplication windows are caller-managed.
+//   - Attempt, AtMS, and ScavengeCount are first-class engine fields:
+//     EnqueueItem passes Attempt, leased Requeue updates Attempt + payload,
+//     and unleased MutateItemByID performs metadata-only reschedules, attempt
+//     resets, and deletes with zero payload rewrites.
+//
 // # Domain Mapping
 //
 //   - ScopePath: L1 = AccountID, L2 = WorkspaceID/EnvID, L3 = AppID,
@@ -37,6 +57,5 @@
 //   - LeaseID: standard ULID packing 48-bit LeaseExpiresAtMS, 16-bit Slot, and
 //     64-bit LeaseToken.
 //   - KV extensions: DebounceOperations, SingletonOperations, RoleLease,
-//     ShardLease, ReleaseShardLease, MigrationLocker, and post-dequeue
-//     idempotency tombstones live on KVBackend.
+//     ShardLease, ReleaseShardLease, and MigrationLocker live on KVBackend.
 package ssqueue

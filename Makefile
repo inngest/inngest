@@ -154,7 +154,11 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 	for pair in \
 		"QueuePipeline.cfg:QueuePipeline.tla" \
 		"QueueSemantics.cfg:QueueSemantics.tla" \
-		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla"; do \
+		"QueueSemantics_ScavengeDrop.cfg:QueueSemantics.tla" \
+		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla" \
+		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
+		"QueueColdCopies.cfg:QueueColdCopies.tla" \
+		"QueueColdCopies_Crash.cfg:QueueColdCopies.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec"; \
@@ -200,7 +204,7 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with s
 statestore-tla-conform: ## Run Go trace conformance tests against cluster & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform' ./pkg/statestore/cluster
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestCommitLeaseAtomicityConform' ./pkg/statestore/queue
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/statestore/queue
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
@@ -210,6 +214,10 @@ statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_S
 
 .PHONY: statestore-tla-all
 statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ## Run all statestore TLA+ model checks, bug checks, and trace conformance
+
+.PHONY: statestore-queue-oracles-long
+statestore-queue-oracles-long: ## Run the three randomized queue oracles for seeds 1 to 40 at 1000 steps each, with the coldqueue placement points on
+	QUEUE_ORACLE_LONG=1 QUEUE_PLACEMENT_BUGGIFY=1 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestConformanceDifferentialOracleAndQuiescence|TestConformanceRealColdOracleExactOrderAndCounters|TestEndToEndSimFSFaultAndQuiescence|TestColdCopyPlacement_' ./pkg/statestore/queue
 
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV & queue tests with the lock-order checker of pkg/statestore/internal/lockrank

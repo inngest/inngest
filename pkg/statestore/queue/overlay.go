@@ -60,13 +60,23 @@ type obuf struct {
 // overlayRec.outcome before the overlay reference is released.
 type applyOutcome struct {
 	err                 error
+	existingGroupID     [16]byte
 	claimed             []ClaimedItem
 	scavenged           int
 	provisionalRequeued int
 	confirmedRequeued   int
 	droppedCanceled     int
+	scavengeDropped     int
 	scavengedIDs        []uint64
 	acked               bool
+}
+
+// enqueueObs carries non-replicated DRAM per-bucket key-observability sideband
+// data (NEVER serialized to WAL) so applyEnqueueLocked / commitPreallocatedEnqueueLocked
+// can call ps.observeRawKeyLocked while ALREADY holding st.mu.
+type enqueueObs struct {
+	rawKeyHash uint64
+	keySample  []byte
 }
 
 // overlayRec represents one staged or replicated WAL record (containing 1+
@@ -85,6 +95,46 @@ type overlayRec struct {
 	hasCaller          bool
 	outcome            atomic.Pointer[applyOutcome]
 	next               *overlayRec
+
+	// Non-replicated DRAM sideband for per-bucket observeRawKeyLocked (0 on WAL replay).
+	// Single-enqueue (Enqueue and 1-successor CommitLease) uses the inline fixed
+	// buffer to avoid heap allocations and caller-slice aliasing races.
+	obsRawKeyHash uint64
+	obsSampleLen  uint8
+	obsSample     [bucketKeySampleMaxLen]byte
+	obsMulti      []enqueueObs
+}
+
+func (r *overlayRec) setSingleEnqueueObs(rawKeyHash uint64, keySample []byte) {
+	r.obsRawKeyHash = rawKeyHash
+	n := min(len(keySample), bucketKeySampleMaxLen)
+	r.obsSampleLen = uint8(n)
+	if n > 0 {
+		copy(r.obsSample[:n], keySample[:n])
+	}
+}
+
+func (r *overlayRec) obsSampleSlice() []byte {
+	if r.obsSampleLen == 0 {
+		return nil
+	}
+	return r.obsSample[:r.obsSampleLen]
+}
+
+func (r *overlayRec) enqueueObsAt(idx int) (uint64, []byte) {
+	if r == nil {
+		return 0, nil
+	}
+	if len(r.obsMulti) > 0 {
+		if idx >= 0 && idx < len(r.obsMulti) {
+			return r.obsMulti[idx].rawKeyHash, r.obsMulti[idx].keySample
+		}
+		return 0, nil
+	}
+	if idx == 0 && r.obsRawKeyHash != 0 {
+		return r.obsRawKeyHash, r.obsSampleSlice()
+	}
+	return 0, nil
 }
 
 var (
@@ -172,6 +222,9 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 		r.refs = 1
 	}
 	r.next = nil
+	r.obsRawKeyHash = 0
+	r.obsSampleLen = 0
+	r.obsMulti = nil
 	return r, nil
 }
 
@@ -280,6 +333,9 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	r.hasCaller = false
 	r.outcome.Store(nil)
 	r.next = nil
+	r.obsRawKeyHash = 0
+	r.obsSampleLen = 0
+	r.obsMulti = nil
 
 	t.qmu.Lock()
 	last := t.lastLSN.Load()
@@ -495,7 +551,7 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 			muts, decErr := DecodeMutations(t.applyDecode[:0], r.payload)
 			if decErr == nil {
 				t.applyDecode = muts
-				out, applyErr := t.applyRecordLocked(r.lsn, muts, r.hasCaller)
+				out, applyErr := t.applyRecordLocked(r.lsn, muts, r.hasCaller, r)
 				clear(muts)
 				if applyErr != nil {
 					if r.hasCaller {
