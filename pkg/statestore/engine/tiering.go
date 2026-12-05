@@ -1606,13 +1606,25 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	})
 
 	var ids []ulid.ULID
-	if wst.SealedSegments > 0 && wst.SealedMaxLSN > 0 {
-		for _, c := range cands {
-			if c.firstLSN <= wst.SealedMaxLSN {
-				ids = append(ids, c.runID)
-			} else {
-				break
+	if wst.SealedSegments > 0 {
+		sealedMax := wst.SealedMaxLSN
+		if e.wal.PerShardLSN() {
+			sealedMax = e.wal.ShardSealedMaxLSN(e.shardID)
+		}
+		if sealedMax > 0 {
+			for _, c := range cands {
+				if c.firstLSN <= sealedMax {
+					ids = append(ids, c.runID)
+				} else {
+					break
+				}
 			}
+		}
+		if e.wal.PerShardLSN() && len(ids) == 0 {
+			// This shard has no unflushed runs in any sealed segment, so
+			// flushing its active-segment runs will not unpin any sealed
+			// segments in a shared WAL.
+			return 0, nil
 		}
 	}
 	if len(ids) == 0 {

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -333,7 +332,6 @@ type Engine struct {
 	walCoord            *wal.NodeWALCoordinator
 	sharedWAL           bool
 	walFS               sys.FileStore
-	walInitialBytes     int64
 	coldFS              sys.FileStore
 	cold                *cold.Store
 	keyTTL              time.Duration
@@ -650,7 +648,6 @@ func New(opts ...Option) (*Engine, error) {
 		walCoord:               cfg.walCoord,
 		sharedWAL:              sharedWAL,
 		walFS:                  walFS,
-		walInitialBytes:        sumWALSegmentBytes(walFS),
 		coldFS:                 coldFS,
 		cold:                   coldStore,
 		keyTTL:                 cfg.keyTTL,
@@ -1028,46 +1025,11 @@ func (e *Engine) IndexStats() RunIndexStats {
 	return e.index.Stats()
 }
 
-// WALStats returns a point-in-time snapshot of WAL metrics (zero value if no
-// WAL is configured).
-func sumWALSegmentBytes(fs sys.FileStore) int64 {
-	if fs == nil {
-		return 0
-	}
-	names, err := fs.List()
-	if err != nil {
-		return 0
-	}
-	var total int64
-	for _, name := range names {
-		if !strings.HasPrefix(name, "wal-") || !strings.HasSuffix(name, ".seg") {
-			continue
-		}
-		f, oErr := fs.Open(name)
-		if oErr != nil {
-			continue
-		}
-		if sz, sErr := f.Size(); sErr == nil && sz > 0 {
-			total += sz
-		}
-		_ = f.Close()
-	}
-	return total
-}
-
 func (e *Engine) walRetainedBytes(wst wal.Stats) int64 {
 	if e.wal == nil {
 		return 0
 	}
-	if wst.ReclaimedSegments == 0 {
-		return e.walInitialBytes + wst.DiskBytesWritten
-	}
-	if e.walFS != nil {
-		if total := sumWALSegmentBytes(e.walFS); total > 0 || wst.Segments == 0 {
-			return total
-		}
-	}
-	return wst.DiskBytesWritten
+	return wst.CurrentDiskBytes
 }
 
 // RunAgeAtDeleteHistogram returns the 8-bucket run lifetime distribution at
@@ -1423,12 +1385,17 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		sp        *indexSprig
 		bi        uint32
 		reuseSlot uint32
+		curSec    uint32
 	)
 	for {
 		var ok bool
 		sp, bi, ok = e.index.tryLockSprig(id)
 		if !ok {
 			return statestore.RecordSections{}, ErrEngineClosed
+		}
+		curSec = nowSec
+		if rc == nil {
+			curSec = uint32(max(e.nowMSFor(nil)/1000, 0))
 		}
 
 		reuseSlot = NilSlot
@@ -1473,8 +1440,8 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			}
 			if existingEnt.TierState == TierTombstone {
 				if rc == nil {
-					unexpired := nowSec >= existingEnt.LastTouchSec && nowSec-existingEnt.LastTouchSec < e.index.tombstoneTTLSec
-					if unexpired || (e.userCanReclaimTomb != nil && !e.userCanReclaimTomb(existingSlot, existingEnt)) {
+					expired := curSec >= existingEnt.LastTouchSec && curSec-existingEnt.LastTouchSec >= e.index.tombstoneTTLSec
+					if !expired || (e.userCanReclaimTomb != nil && !e.userCanReclaimTomb(existingSlot, existingEnt)) {
 						sp.mu.Unlock()
 						return statestore.RecordSections{TombstoneID: id}, statestore.ErrTombstoned
 					}
@@ -1487,7 +1454,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 
 	slot := NilSlot
 	if reuseSlot == NilSlot {
-		slot, err = sp.allocSlotLocked(nowSec, e.index.tombstoneTTLSec)
+		slot, err = sp.allocSlotLocked(curSec, e.index.tombstoneTTLSec)
 		if err != nil {
 			sp.mu.Unlock()
 			return statestore.RecordSections{}, err
@@ -2696,22 +2663,26 @@ func containsGlobalKey(keys []statestore.GlobalKeyRef, target statestore.GlobalK
 // global key tombstones for all previous global keys to ShardKindIdem.
 func buildMigrateIdem(info runIdemInfo, newGlobalKey *statestore.GlobalKeyRef, nowMS int64, keyTTL time.Duration) migrateIdem {
 	var out migrateIdem
-	out.expiresAtMS = info.idemExpiresAtMS
-	if out.expiresAtMS <= 0 && newGlobalKey != nil && newGlobalKey.Key != "" {
-		out.expiresAtMS = nowMS + keyTTL.Milliseconds()
-	}
-	var seenGlobals []statestore.GlobalKeyRef
-	addPrevGlobal := func(gk *statestore.GlobalKeyRef) {
-		if gk == nil || gk.Key == "" || sameGlobalKey(gk, newGlobalKey) || containsGlobalKey(seenGlobals, *gk) {
-			return
+	if info.idemExpiresAtMS > nowMS {
+		out.expiresAtMS = info.idemExpiresAtMS
+		var seenGlobals []statestore.GlobalKeyRef
+		addPrevGlobal := func(gk *statestore.GlobalKeyRef) {
+			if gk == nil || gk.Key == "" || sameGlobalKey(gk, newGlobalKey) || containsGlobalKey(seenGlobals, *gk) {
+				return
+			}
+			cp := *gk
+			seenGlobals = append(seenGlobals, cp)
+			out.prevKeys = append(out.prevKeys, prevKeyPair{Global: &cp})
 		}
-		cp := *gk
-		seenGlobals = append(seenGlobals, cp)
-		out.prevKeys = append(out.prevKeys, prevKeyPair{Global: &cp})
+		addPrevGlobal(info.globalKey)
+		for _, pk := range info.prevKeys {
+			addPrevGlobal(pk.Global)
+		}
 	}
-	addPrevGlobal(info.globalKey)
-	for _, pk := range info.prevKeys {
-		addPrevGlobal(pk.Global)
+	if newGlobalKey != nil && newGlobalKey.Key != "" {
+		if freshExp := nowMS + keyTTL.Milliseconds(); freshExp > out.expiresAtMS {
+			out.expiresAtMS = freshExp
+		}
 	}
 	return out
 }

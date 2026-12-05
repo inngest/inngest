@@ -214,6 +214,9 @@ func computeRunIndexLayout(maxRuns int, numSprigs int) (runIndexLayout, error) {
 	if numSprigs < 0 || maxRuns < 0 {
 		return runIndexLayout{}, fmt.Errorf("engine: invalid run index bounds (maxRuns=%d, numSprigs=%d)", maxRuns, numSprigs)
 	}
+	if maxRuns == 0 {
+		maxRuns = DefaultMaxRuns
+	}
 	if numSprigs == 0 {
 		numSprigs = DefaultIndexSprigs
 	}
@@ -321,9 +324,6 @@ func computeRunIndexLayout(maxRuns int, numSprigs int) (runIndexLayout, error) {
 // footprint of a RunIndex configured with maxRuns (0 = DefaultMaxRuns) and
 // numSprigs (0 = DefaultIndexSprigs).
 func EstimateRunIndexBytes(maxRuns int, numSprigs int) (int64, error) {
-	if maxRuns == 0 {
-		maxRuns = DefaultMaxRuns
-	}
 	layout, err := computeRunIndexLayout(maxRuns, numSprigs)
 	if err != nil {
 		return 0, err
@@ -367,7 +367,7 @@ func NewRunIndex(maxRuns int, numSprigs int, tombstoneTTLSec uint32) (*RunIndex,
 	idx := &RunIndex{
 		mmapRegion:      region,
 		syncMetaMmap:    syncMetaMmap,
-		allocatedBytes:  int64(len(region) + len(syncMetaMmap)),
+		allocatedBytes:  int64(len(region)) + int64(len(syncMetaMmap)),
 		slotsPerSprig:   layout.slotsPerSprig,
 		numSprigs:       layout.numSprigs,
 		sprigMask:       uint64(layout.numSprigs - 1),

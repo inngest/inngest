@@ -113,24 +113,33 @@ func WithStartFenced(enabled bool) Option {
 func (e *Engine) SetReplicationHook(hook ReplicationHook) {
 	e.hookMu.Lock()
 	e.repHook = hook
-	e.refreshCommitTrackingLocked()
+	enabled := e.refreshCommitTrackingLocked()
 	e.hookMu.Unlock()
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
 // SetMutationObserver replaces the engine's MutationObserver at runtime.
 func (e *Engine) SetMutationObserver(fn MutationObserver) {
 	e.hookMu.Lock()
 	e.mutObserver = fn
-	e.refreshCommitTrackingLocked()
+	enabled := e.refreshCommitTrackingLocked()
 	e.hookMu.Unlock()
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
 // SetReadCommitWaiter replaces the engine's ReadCommitWaiter at runtime.
 func (e *Engine) SetReadCommitWaiter(fn ReadCommitWaiter) {
 	e.hookMu.Lock()
 	e.readCommitWaiter = fn
-	e.refreshCommitTrackingLocked()
+	enabled := e.refreshCommitTrackingLocked()
 	e.hookMu.Unlock()
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
 // EnableCommitTracking explicitly enables or disables persistent commit
@@ -138,13 +147,26 @@ func (e *Engine) SetReadCommitWaiter(fn ReadCommitWaiter) {
 // while fenced until unfenced or commit tracking is disabled).
 func (e *Engine) EnableCommitTracking(enabled bool) {
 	e.commitTrackingEnabled.Store(enabled)
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
-func (e *Engine) refreshCommitTrackingLocked() {
+func (e *Engine) refreshCommitTrackingLocked() bool {
 	enabled := e.repHook != nil || e.mutObserver != nil || e.readCommitWaiter != nil
 	e.commitWaitEnabled.Store(enabled)
 	if enabled {
 		e.commitTrackingEnabled.Store(true)
+	}
+	return enabled
+}
+
+func (e *Engine) syncCommittedToWAL() {
+	if e.wal == nil || !e.commitTrackingEnabled.Load() {
+		return
+	}
+	if cur := e.committedLSN.Load(); cur > 0 {
+		e.wal.RecordCommittedLSN(e.shardID, cur)
 	}
 }
 
@@ -2465,7 +2487,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		}
 		if commitLSN > 0 {
 			e.committedLSN.Store(commitLSN)
-			if e.wal != nil {
+			if e.wal != nil && e.commitTrackingEnabled.Load() {
 				e.wal.RecordCommittedLSN(e.shardID, commitLSN)
 			}
 		} else {
