@@ -27,10 +27,24 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		return ErrStoreClosed
 	}
 
+	s.waitLifecycleQuiescentLocked()
+	if s.closed {
+		return ErrStoreClosed
+	}
+
 	if !allowInstallMarker && s.fileExists(InstallMarkerFile) {
 		s.needsCatchup = true
 		return ErrNeedsCatchup
 	}
+
+	s.inRecover = true
+	defer func() {
+		s.inRecover = false
+		if s.recoverDone != nil {
+			close(s.recoverDone)
+			s.recoverDone = nil
+		}
+	}()
 
 	s.closeAllHandles()
 	s.resetInMemoryLocked()
@@ -404,21 +418,36 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 	// segments so an already-retired older 0x11 slot can never beat a newer live
 	// slot in the same shared block.
 	for _, vs := range ckptVShards {
+		if s.closed {
+			return ErrStoreClosed
+		}
 		if ckpt, ok := s.ckptData[vs]; ok {
 			s.applyRecoveredRetiredSlotsLocked(ckpt)
 		}
+	}
+	if s.closed {
+		return ErrStoreClosed
 	}
 
 	// Deduplicate any segments sharing the same (owner, SeqNum) (crash mid-defrag);
 	// keep the higher BlockEpoch copy (breaking same-block ties by higher slotIdx)
 	// and retire the older one.
 	s.dedupRecoveredSegsLocked()
+	if s.closed {
+		return ErrStoreClosed
+	}
 
 	// Apply latest valid 0x13 checkpoints (WheelFastForwards & PopOffsets).
 	for _, vs := range ckptVShards {
+		if s.closed {
+			return ErrStoreClosed
+		}
 		if ckpt, ok := s.ckptData[vs]; ok {
 			s.applyRecoveredCheckpointLocked(ckpt)
 		}
+	}
+	if s.closed {
+		return ErrStoreClosed
 	}
 
 	// Sort all FIFO & Wheel segment chains by SeqNum ascending and compute derived state.
@@ -478,9 +507,15 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 
 	// Physically recycle any aborted/empty/obsolete blocks collected above.
 	for _, bid := range toRecycle {
+		if s.closed {
+			return ErrStoreClosed
+		}
 		if meta, ok := s.blocks[bid]; ok && meta.State == BlockStatePendingRecycle {
 			s.recycleBlockLocked(meta)
 		}
+	}
+	if s.closed {
+		return ErrStoreClosed
 	}
 
 	// Pin all recovered live data blocks to their vshard's recovered durable
@@ -501,6 +536,7 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 }
 
 func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
+	s.resetGen++
 	s.blocks = make(map[uint32]*BlockMeta)
 	s.freeBlocks = nil
 	s.nextBlockID = 1
@@ -1091,6 +1127,9 @@ func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 	// Retire losers outside map iteration because retireSegImmediateLocked may
 	// release s.mu while recycling a block on disk.
 	for _, loser := range allLosers {
+		if s.closed {
+			return
+		}
 		s.retireSegImmediateLocked(loser)
 	}
 }
@@ -1099,6 +1138,9 @@ func (s *ODirectFIFOWheelStore) applyRecoveredRetiredSlotsLocked(ckpt Checkpoint
 	// Retire any mid-chain dropped/canceled/defragged/deferred 0x11 slots inside
 	// still-live shared blocks so they never resurrect or shadow newer slots.
 	for _, rs := range ckpt.RetiredSlots {
+		if s.closed {
+			return
+		}
 		meta, ok := s.blocks[rs.BlockID]
 		if !ok || meta.BlockType != BlockTypeFIFOSharedSlab || meta.BlockEpoch != rs.BlockEpoch {
 			continue
@@ -1150,6 +1192,9 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 		}
 		segsCopy := append([]*coldSegRef(nil), st.segs...)
 		for _, seg := range segsCopy {
+			if s.closed {
+				return
+			}
 			if !seg.live {
 				continue
 			}

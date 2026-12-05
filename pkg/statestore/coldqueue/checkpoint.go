@@ -50,11 +50,15 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		totalChunks = 1
 	}
 
+	ckptGen := s.resetGen
 	chunkMetas := make([]*BlockMeta, 0, totalChunks)
 	chunkIDs := make([]uint32, 0, totalChunks)
 	chunkValidBytes := make([]int64, 0, totalChunks)
 
 	unpinChunksLocked := func() {
+		if s.resetGen != ckptGen {
+			return
+		}
 		for _, m := range chunkMetas {
 			if cur, ok := s.blocks[m.BlockID]; ok && cur == m && cur.ReadPins > 0 {
 				cur.ReadPins--
@@ -62,6 +66,9 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		}
 	}
 	cleanupChunksLocked := func() {
+		if s.resetGen != ckptGen {
+			return
+		}
 		for i, id := range chunkIDs {
 			if cur, ok := s.blocks[id]; ok && cur == chunkMetas[i] {
 				s.freeBlockLocked(id, false)
@@ -108,6 +115,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		}
 
 		blockID := meta.BlockID
+		s.beginOffLockIOLocked()
 		s.mu.Unlock()
 		var ioErr error
 		h, err := s.acquireHandle(blockID)
@@ -121,6 +129,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 			s.releaseHandle(h)
 		}
 		s.mu.Lock()
+		s.endOffLockIOLocked()
 
 		if ioErr != nil {
 			unpinChunksLocked()
@@ -134,7 +143,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 			}
 			return err
 		}
-		if s.blocks[blockID] != meta {
+		if s.resetGen != ckptGen || s.blocks[blockID] != meta {
 			unpinChunksLocked()
 			return ErrNeedsCatchup
 		}
@@ -166,7 +175,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 	// Step 2: Write Page 1023 commit footer on final chunk N-1, Fdatasync, and SyncDir
 	// strictly OUTSIDE s.mu.
 	finalMeta := chunkMetas[len(chunkMetas)-1]
-	if s.blocks[finalMeta.BlockID] != finalMeta {
+	if s.resetGen != ckptGen || s.blocks[finalMeta.BlockID] != finalMeta {
 		unpinChunksLocked()
 		return ErrNeedsCatchup
 	}
@@ -179,6 +188,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 	)
 	finalBlockID := finalMeta.BlockID
 
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 	var commitErr error
 	h, err := s.acquireHandle(finalBlockID)
@@ -195,6 +205,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		}
 	}
 	s.mu.Lock()
+	s.endOffLockIOLocked()
 
 	unpinChunksLocked()
 	if commitErr != nil {
@@ -207,7 +218,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		}
 		return err
 	}
-	if s.blocks[finalBlockID] != finalMeta {
+	if s.resetGen != ckptGen || s.blocks[finalBlockID] != finalMeta {
 		return ErrNeedsCatchup
 	}
 	s.bytesWritten += PageSize
@@ -235,13 +246,9 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		s.maxPersistedLSN = merged.CheckpointLSN
 	}
 
-	for _, oldID := range oldBlocks {
-		s.freeBlockLocked(oldID, false)
-	}
-
 	// Pin all currently-live data blocks for vshard to the new durable checkpoint
-	// seq so they are never physically recycled before a newer checkpoint commits,
-	// and immediately recycle any blocks that were deferred for superseded checkpoints.
+	// seq monotonically and collect deferred blocks BEFORE calling freeBlockLocked
+	// on oldBlocks (which releases s.mu during off-lock recycle I/O).
 	var deferred []uint32
 	for id, m := range s.blocks {
 		if m.VShard != vshard || m.BlockType == BlockTypeCheckpointMeta {
@@ -249,13 +256,23 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		}
 		switch m.State {
 		case BlockStateActive, BlockStateSealed:
-			m.CkptPinnedSeq = seq
+			if seq > m.CkptPinnedSeq {
+				m.CkptPinnedSeq = seq
+			}
 		case BlockStatePendingRecycle:
 			deferred = append(deferred, id)
 		}
 	}
+
+	for _, oldID := range oldBlocks {
+		s.freeBlockLocked(oldID, false)
+	}
+
 	sort.Slice(deferred, func(i, j int) bool { return deferred[i] < deferred[j] })
 	for _, id := range deferred {
+		if s.resetGen != ckptGen {
+			break
+		}
 		if m, ok := s.blocks[id]; ok {
 			s.maybeRecycleDeferredLocked(m)
 		}

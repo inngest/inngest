@@ -162,18 +162,11 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 					if st.dedicated.totalItems == 0 {
 						return nil, ErrItemTooLarge
 					}
-					// Current 0x10 block is full: flush & seal, then retry to open next 0x10 block.
+					// Current 0x10 block is full (or a LanePriority block had a partial flush):
+					// flush & seal, then restart the loop so waitFIFOStateReadyLocked and
+					// promotion flush any concurrent staging slab before opening a fresh 0x10 block.
 					if err := s.flushDedicatedLocked(st.dedicated, true); err != nil {
 						return nil, err
-					}
-					st, err = s.waitFIFOStateReadyLocked(vshard, ptr, lane, parked)
-					if err != nil {
-						return nil, err
-					}
-					if st.dedicated == nil {
-						if err := s.openDedicatedFIFOLocked(st); err != nil {
-							return nil, err
-						}
 					}
 					continue
 				}
@@ -190,7 +183,7 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 				}
 				// Re-validate after potential unlock during LRU staging eviction.
 				stCur := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
-				if stCur == nil || stCur != st || stCur.staging != nil || stCur.dedicated != nil {
+				if stCur == nil || stCur != st || stCur.staging != nil || stCur.dedicated != nil || stCur.allocatingDedicated != nil {
 					s.detachStagingSlabLocked(slab)
 					continue
 				}
@@ -323,12 +316,15 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 		return nil
 	}
 
+	startGen := s.resetGen
 	allocCh := make(chan struct{})
 	st.allocatingDedicated = allocCh
 	defer func() {
 		st.allocatingDedicated = nil
 		close(allocCh)
-		s.maybePruneFIFOLocked(st)
+		if s.resetGen == startGen {
+			s.maybePruneFIFOLocked(st)
+		}
 	}()
 
 	// Strictly enforce MaxDedicatedBuffers via LRU eviction (flush & seal oldest)
@@ -337,15 +333,19 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 		if err := s.evictOneDedicatedLocked(); err != nil {
 			return err
 		}
+		if s.resetGen != startGen {
+			return ErrNeedsCatchup
+		}
 		if st.dedicated != nil {
 			return nil
 		}
 	}
+	allocGen := s.resetGen
 	s.allocatedDedicatedBufs++
 	reserved := true
 	defer func() {
 		if reserved {
-			if s.allocatedDedicatedBufs > 0 {
+			if s.resetGen == allocGen && s.allocatedDedicatedBufs > 0 {
 				s.allocatedDedicatedBufs--
 			}
 			s.notifyDedicatedWaitLocked()
@@ -368,14 +368,16 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 	}
 	meta, err := s.allocateBlockLocked(hdr)
 	if err != nil {
-		if st.nextSeqNum == seq+1 {
+		if s.resetGen == allocGen && st.nextSeqNum == seq+1 {
 			st.nextSeqNum = seq
 		}
 		return err
 	}
 	k := ptrLaneKey{vshard: st.vshard, ptr: st.ptr, lane: st.lane}
-	if s.fifos[k] != st {
-		s.freeBlockLocked(meta.BlockID, false)
+	if s.resetGen != allocGen || s.fifos[k] != st {
+		if s.resetGen == allocGen {
+			s.freeBlockLocked(meta.BlockID, false)
+		}
 		return ErrNeedsCatchup
 	}
 
@@ -399,6 +401,7 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 	st.segs = append(st.segs, seg)
 
 	db := newDedicatedBuf(SlotOwnerFIFO, st.vshard, st.ptr, st.lane, 0, 0, meta, seg)
+	db.resetGen = allocGen
 	st.dedicated = db
 	s.addDedicatedLRUReservedLocked(db)
 	reserved = false
@@ -461,6 +464,13 @@ func (s *ODirectFIFOWheelStore) appendToDedicatedLocked(db *dedicatedBuf, item C
 	recSize, err := encodedColdItemSize(item)
 	if err != nil {
 		return ColdLocHint{}, false, err
+	}
+	// Preserve strict (AtMS, ItemIDHash) ordering for LanePriority 0x10 blocks:
+	// if a prior FlushUpTo synced data pages (flushedPages > 0) but failed sealing
+	// Page 1023, refuse further appends so the caller retries sealing db and opens
+	// a fresh dedicated buffer with flushedPages == 0.
+	if db.ownerKind == SlotOwnerFIFO && db.lane == LanePriority && db.flushedPages > 0 {
+		return ColdLocHint{}, false, nil
 	}
 	if db.curPage > DataPagesPerBlock {
 		return ColdLocHint{}, false, nil
@@ -804,10 +814,12 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	}
 	unflushedMaxLSN := db.unflushedMaxLSN
 
+	ioGen := s.resetGen
 	db.flushing = true
 	flushDone := make(chan struct{})
 	db.flushDone = flushDone
 	meta.ReadPins++
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
 	var dataSynced bool
@@ -839,9 +851,23 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	}
 
 	s.mu.Lock()
+	s.endOffLockIOLocked()
 	db.flushing = false
 	db.flushDone = nil
 	close(flushDone)
+	// Always wake waiters in evictOneDedicatedLocked (even for seal=false or error)
+	// so callers waiting for an in-flight flush to become evictable never deadlock.
+	s.notifyDedicatedWaitLocked()
+
+	if s.resetGen != ioGen {
+		if ioErr != nil {
+			return ioErr
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+		return ErrNeedsCatchup
+	}
 
 	curMeta, metaExists := s.blocks[blockID]
 	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
@@ -893,6 +919,10 @@ func (s *ODirectFIFOWheelStore) detachDedicatedLocked(db *dedicatedBuf) {
 		return
 	}
 	db.detached = true
+	db.buf = nil
+	if s.resetGen != db.resetGen {
+		return
+	}
 	s.unlinkDedicatedLRULocked(db)
 	if db.ownerKind == SlotOwnerFIFO {
 		if st, ok := s.fifos[ptrLaneKey{vshard: db.vshard, ptr: db.ptr, lane: db.lane}]; ok && st.dedicated == db {
@@ -903,7 +933,6 @@ func (s *ODirectFIFOWheelStore) detachDedicatedLocked(db *dedicatedBuf) {
 			wb.dedicated = nil
 		}
 	}
-	db.buf = nil
 	if s.allocatedDedicatedBufs > 0 {
 		s.allocatedDedicatedBufs--
 	}
@@ -971,7 +1000,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		return nil, nil
 	}
 	meta, ok := s.blocks[w.blockID]
-	if !ok {
+	if !ok || meta.State != BlockStateActive {
 		return nil, ErrNeedsCatchup
 	}
 
@@ -1075,10 +1104,12 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		dirPage = encodeSlotDirPage(w.blockEpoch, dirFlags, dirEntries[:slotIdx+1])
 	}
 
+	ioGen := s.resetGen
 	w.ioBusy = true
 	ioDone := make(chan struct{})
 	w.ioDone = ioDone
 	meta.ReadPins++
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
 	var slotWritten bool
@@ -1133,9 +1164,20 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 	}
 
 	s.mu.Lock()
+	s.endOffLockIOLocked()
 	w.ioBusy = false
 	w.ioDone = nil
 	close(ioDone)
+
+	if s.resetGen != ioGen {
+		if ioErr != nil {
+			return nil, ioErr
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNeedsCatchup
+	}
 
 	curMeta, metaExists := s.blocks[blockID]
 	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
@@ -1145,10 +1187,23 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 	if !metaExists || curMeta != meta {
 		return nil, ErrNeedsCatchup
 	}
+	// Defense-in-depth: never attach a slot or detach slab if the target block
+	// is no longer BlockStateActive.
+	if curMeta.State != BlockStateActive {
+		rollbackSeq()
+		s.finishPendingFreeAfterIOLocked(curMeta)
+		if ioErr != nil {
+			return nil, ioErr
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNeedsCatchup
+	}
 
 	if !slotWritten {
 		rollbackSeq()
-		s.maybeRecycleDeferredLocked(curMeta)
+		s.finishPendingFreeAfterIOLocked(curMeta)
 		return nil, ioErr
 	}
 	s.bytesWritten += SharedSlotSize
@@ -1158,9 +1213,14 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			w.needsRewrite = true
 		}
 		rollbackSeq()
-		s.maybeRecycleDeferredLocked(curMeta)
+		s.finishPendingFreeAfterIOLocked(curMeta)
 		return nil, ioErr
 	}
+
+	// Slot write succeeded: the block now holds a new live slot, cancelling any
+	// deferred-free request raised while earlier slots drained during w.ioBusy.
+	curMeta.pendingFreeAfterIO = false
+	curMeta.pendingFreeDeferCkpt = false
 
 	w.entries[slotIdx] = newEntry
 	w.nextSlot = slotIdx + 1
@@ -1253,6 +1313,9 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			if s.activeShared[ak] == w {
 				delete(s.activeShared, ak)
 			}
+			if curMeta.activeWriter == w {
+				curMeta.activeWriter = nil
+			}
 		} else {
 			if syncFailed {
 				w.needsRewrite = true
@@ -1273,6 +1336,9 @@ func (s *ODirectFIFOWheelStore) detachStagingSlabLocked(slab *stagingSlab) {
 		return
 	}
 	slab.detached = true
+	if s.resetGen != slab.resetGen {
+		return
+	}
 	if slab.ownerKind == SlotOwnerFIFO {
 		if st, ok := s.fifos[ptrLaneKey{vshard: slab.vshard, ptr: slab.ptr, lane: slab.lane}]; ok && st.staging == slab {
 			st.staging = nil
@@ -1299,6 +1365,10 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 				s.mu.Lock()
 				continue
 			}
+			if m, exists := s.blocks[w.blockID]; !exists || m.State != BlockStateActive {
+				delete(s.activeShared, ak)
+				continue
+			}
 			if w.nextSlot < SharedSlotsPerBlock {
 				return w, nil
 			}
@@ -1315,6 +1385,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 			continue
 		}
 
+		allocGen := s.resetGen
 		allocCh := make(chan struct{})
 		s.allocatingShared[ak] = allocCh
 
@@ -1329,12 +1400,15 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 			PrevBlockID: NoPrevBlockID,
 		}
 		meta, err := s.allocateBlockLocked(hdr)
-		if s.allocatingShared[ak] == allocCh {
+		if s.resetGen == allocGen && s.allocatingShared[ak] == allocCh {
 			delete(s.allocatingShared, ak)
 		}
 		close(allocCh)
 		if err != nil {
 			return nil, err
+		}
+		if s.resetGen != allocGen {
+			return nil, ErrNeedsCatchup
 		}
 		w := &sharedBlockWriter{
 			vshard:     vshard,
@@ -1342,6 +1416,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 			blockID:    meta.BlockID,
 			blockEpoch: meta.BlockEpoch,
 		}
+		meta.activeWriter = w
 		s.activeShared[ak] = w
 		return w, nil
 	}
@@ -1376,10 +1451,12 @@ func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) err
 	nextSlot := w.nextSlot
 	needsRewrite := w.needsRewrite
 
+	ioGen := s.resetGen
 	w.ioBusy = true
 	ioDone := make(chan struct{})
 	w.ioDone = ioDone
 	meta.ReadPins++
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
 	var synced bool
@@ -1417,9 +1494,20 @@ func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) err
 	}
 
 	s.mu.Lock()
+	s.endOffLockIOLocked()
 	w.ioBusy = false
 	w.ioDone = nil
 	close(ioDone)
+
+	if s.resetGen != ioGen {
+		if ioErr != nil {
+			return ioErr
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+		return ErrNeedsCatchup
+	}
 
 	curMeta, metaExists := s.blocks[blockID]
 	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
@@ -1441,7 +1529,7 @@ func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) err
 	}
 
 	if metaExists && curMeta == meta {
-		s.maybeRecycleDeferredLocked(curMeta)
+		s.finishPendingFreeAfterIOLocked(curMeta)
 	}
 	if ioErr != nil {
 		return ioErr
@@ -1474,11 +1562,17 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		if s.activeShared[ak] == w {
 			delete(s.activeShared, ak)
 		}
+		if ok && meta.activeWriter == w {
+			meta.activeWriter = nil
+		}
 		return nil
 	}
 	if w.nextSlot == 0 {
 		if s.activeShared[ak] == w {
 			delete(s.activeShared, ak)
+		}
+		if meta.activeWriter == w {
+			meta.activeWriter = nil
 		}
 		s.freeBlockLocked(w.blockID, false)
 		return nil
@@ -1494,10 +1588,12 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 	}
 	dirPage := encodeSlotDirPage(w.blockEpoch, dirFlags, w.entries[:nextSlot])
 
+	ioGen := s.resetGen
 	w.ioBusy = true
 	ioDone := make(chan struct{})
 	w.ioDone = ioDone
 	meta.ReadPins++
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
 	var slotsSynced bool
@@ -1546,9 +1642,20 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 	}
 
 	s.mu.Lock()
+	s.endOffLockIOLocked()
 	w.ioBusy = false
 	w.ioDone = nil
 	close(ioDone)
+
+	if s.resetGen != ioGen {
+		if ioErr != nil {
+			return ioErr
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			return err
+		}
+		return ErrNeedsCatchup
+	}
 
 	curMeta, metaExists := s.blocks[blockID]
 	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
@@ -1577,9 +1684,12 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		if s.activeShared[ak] == w {
 			delete(s.activeShared, ak)
 		}
+		if metaExists && curMeta == meta && curMeta.activeWriter == w {
+			curMeta.activeWriter = nil
+		}
 	}
 	if metaExists && curMeta == meta {
-		s.maybeRecycleDeferredLocked(curMeta)
+		s.finishPendingFreeAfterIOLocked(curMeta)
 	}
 	if ioErr != nil {
 		return ioErr
@@ -1912,6 +2022,7 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	consumedIdx uint32,
 	maxItems int,
 	maxBytes int64,
+	needLookahead bool,
 ) (items []ColdItem, anchorsOut []pageItemAnchor, reachedEnd bool, bytesRead int64, err error) {
 	if usedPages == 0 {
 		return nil, nil, true, 0, nil
@@ -1953,6 +2064,7 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	decodedOff := 0
 	anchorCursor := 0
 	var availBytes int64
+	var prevAvailBytes int64
 
 	needItems := 0
 	if maxItems > 0 {
@@ -2032,6 +2144,7 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 				return nil, nil, false, bytesRead, derr
 			}
 			if itemIdx >= consumedIdx {
+				prevAvailBytes = availBytes
 				availBytes += int64(consumed)
 			}
 			items = append(items, it)
@@ -2043,8 +2156,13 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 			if needItems > 0 && availAfterConsumed >= needItems {
 				break
 			}
-			if maxBytes > 0 && availBytes >= maxBytes {
-				break
+			if maxBytes > 0 {
+				if !needLookahead && availBytes >= maxBytes {
+					break
+				}
+				if needLookahead && (prevAvailBytes >= maxBytes || (availBytes > maxBytes && availAfterConsumed >= 2)) {
+					break
+				}
 			}
 		}
 		if chunkPages < maxChunkPages {
@@ -2264,9 +2382,11 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			readPageBaseIdx := seg.readPageBaseIdx
 			layoutGen := seg.layoutGen
 
+			snapGen := s.resetGen
 			var ramChunk ramDedicatedChunk
 			var ramSnapErr error
 			fromRAM := false
+			ioActive := false
 			if st.dedicated != nil && st.dedicated.seg == seg {
 				if st.dedicated.flushing && st.dedicated.flushDone != nil {
 					ch := st.dedicated.flushDone
@@ -2310,6 +2430,8 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				fromRAM = true
 			} else {
 				meta.ReadPins++
+				s.beginOffLockIOLocked()
+				ioActive = true
 			}
 			s.mu.Unlock()
 
@@ -2351,7 +2473,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 					itemBaseIdx = 0
 				}
 				items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
-					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx, remMaxItems, remMaxBytes,
+					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx, remMaxItems, remMaxBytes, lane == LanePriority,
 				)
 			} else {
 				items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
@@ -2359,11 +2481,17 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			if readErr != nil {
 				stats.BytesRead += bytesRead
 				s.mu.Lock()
-				s.bytesRead += bytesRead
-				if !fromRAM {
-					if m, ok := s.blocks[blockID]; ok {
-						m.ReadPins--
-						s.maybeRecycleDeferredLocked(m)
+				if ioActive {
+					s.endOffLockIOLocked()
+					ioActive = false
+				}
+				if s.resetGen == snapGen {
+					s.bytesRead += bytesRead
+					if !fromRAM {
+						if m, ok := s.blocks[blockID]; ok && m == meta {
+							m.ReadPins--
+							s.maybeRecycleDeferredLocked(m)
+						}
 					}
 				}
 				if !s.closed && !s.needsCatchup {
@@ -2372,6 +2500,14 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				}
 				s.mu.Unlock()
 				return stats, readErr
+			}
+			// Release activeOffLockIO before invoking user-supplied isCanceled callback
+			// so reentrant lifecycle calls cannot self-deadlock on activeOffLockIO.
+			if ioActive && isCanceled != nil {
+				s.mu.Lock()
+				s.endOffLockIOLocked()
+				ioActive = false
+				s.mu.Unlock()
 			}
 
 			var segItems []ColdItem
@@ -2444,13 +2580,23 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			// so an error on a subsequent segment/chunk never drops already-popped items.
 			retiredBlock := false
 			s.mu.Lock()
-			s.bytesRead += bytesRead
-			if !fromRAM {
-				if m, ok := s.blocks[blockID]; ok {
-					m.ReadPins--
+			if ioActive {
+				s.endOffLockIOLocked()
+				ioActive = false
+			}
+			if s.resetGen == snapGen {
+				s.bytesRead += bytesRead
+				if !fromRAM {
+					if m, ok := s.blocks[blockID]; ok && m == meta {
+						m.ReadPins--
+					}
 				}
 			}
-			if seg.live {
+			// Only commit popped items & cursor progress if neither a concurrent PopFIFO
+			// (consumedIdx change) nor a concurrent LanePriority re-sort (layoutGen change)
+			// nor a lifecycle reset invalidated our off-lock snapshot.
+			if !s.closed && !s.needsCatchup && s.resetGen == snapGen && s.blocks[blockID] == meta &&
+				seg.live && seg.consumedIdx == consumedIdx && seg.layoutGen == layoutGen {
 				localPopped := len(segItems)
 				if localPopped > 0 {
 					*dst = append(*dst, segItems...)
@@ -2464,7 +2610,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				if newConsumedLSN > seg.consumedLSN {
 					seg.consumedLSN = newConsumedLSN
 				}
-				if seg.layoutGen == layoutGen && nextReadPage > seg.readPage && nextReadBaseIdx <= seg.consumedIdx {
+				if nextReadPage > seg.readPage && nextReadBaseIdx <= seg.consumedIdx {
 					seg.readPage = nextReadPage
 					seg.readPageBaseIdx = nextReadBaseIdx
 				}
@@ -2475,7 +2621,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 						seg.minAtMS = nextMinAtMS
 					}
 				}
-				if m, ok := s.blocks[blockID]; ok {
+				if m, ok := s.blocks[blockID]; ok && m == meta {
 					m.LiveItems -= int32(localPopped)
 					s.clampBlockLiveItemsLocked(m)
 
@@ -2492,8 +2638,8 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			} else {
 				byteBudgetHit = false
 			}
-			if !fromRAM {
-				if m, ok := s.blocks[blockID]; ok {
+			if !fromRAM && s.resetGen == snapGen {
+				if m, ok := s.blocks[blockID]; ok && m == meta {
 					s.maybeRecycleDeferredLocked(m)
 				}
 			}

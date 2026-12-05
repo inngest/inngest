@@ -146,6 +146,12 @@ type BlockMeta struct {
 	Seg *coldSegRef
 	// For 0x11: per-slot segment references (nil if unused or freed).
 	Slots [SharedSlotsPerBlock]*coldSegRef
+	// For active 0x11 blocks: writer currently owning appends to this block, plus
+	// deferred-free state when all existing slots drain while an off-lock slot write
+	// or sync/seal is in flight (w.ioBusy == true).
+	activeWriter         *sharedBlockWriter
+	pendingFreeAfterIO   bool
+	pendingFreeDeferCkpt bool
 }
 
 // stagingSlab is an in-RAM Tier-1 64 KiB staging buffer for either a FIFO
@@ -180,6 +186,7 @@ type stagingSlab struct {
 	popping  bool
 	popDone  chan struct{}
 	detached bool
+	resetGen uint64
 }
 
 // sharedBlockWriter tracks an active 0x11 block receiving 64 KiB slots.
@@ -245,6 +252,7 @@ type dedicatedBuf struct {
 	flushing  bool
 	flushDone chan struct{}
 	detached  bool
+	resetGen  uint64
 }
 
 type ptrFIFOState struct {
@@ -312,6 +320,13 @@ type ODirectFIFOWheelStore struct {
 	closed       bool
 	needsCatchup bool
 
+	// Lifecycle fencing for off-lock disk I/O and state resets (protected by mu).
+	activeOffLockIO int
+	offLockIODone   chan struct{}
+	resetGen        uint64
+	inRecover       bool
+	recoverDone     chan struct{}
+
 	// BlockTable & allocator
 	blocks         map[uint32]*BlockMeta
 	freeBlocks     []uint32
@@ -356,6 +371,7 @@ type ODirectFIFOWheelStore struct {
 	pins      map[uint64]*snapshotPin
 
 	// Open handle LRU (protected exclusively by ioMu)
+	ioClosed   bool
 	handles    map[uint32]*openHandle
 	handleHead *openHandle
 	handleTail *openHandle
@@ -468,9 +484,13 @@ func (s *ODirectFIFOWheelStore) Close() error {
 		s.mu.Lock()
 		s.closed = true
 		s.notifyDedicatedWaitLocked()
+		s.waitOffLockIOLocked()
+		toClose := s.detachAllHandlesLocked(true)
 		s.mu.Unlock()
 
-		s.closeAllHandles()
+		for _, f := range toClose {
+			_ = f.Close()
+		}
 		if s.ownsIOPool && s.io != nil {
 			s.io.Close()
 		}
@@ -479,6 +499,52 @@ func (s *ODirectFIFOWheelStore) Close() error {
 		}
 	})
 	return closeErr
+}
+
+func (s *ODirectFIFOWheelStore) beginOffLockIOLocked() {
+	s.activeOffLockIO++
+}
+
+func (s *ODirectFIFOWheelStore) endOffLockIOLocked() {
+	if s.activeOffLockIO > 0 {
+		s.activeOffLockIO--
+	}
+	if s.activeOffLockIO == 0 && s.offLockIODone != nil {
+		close(s.offLockIODone)
+		s.offLockIODone = nil
+	}
+}
+
+func (s *ODirectFIFOWheelStore) waitOffLockIOLocked() {
+	for s.activeOffLockIO > 0 {
+		if s.offLockIODone == nil {
+			s.offLockIODone = make(chan struct{})
+		}
+		ch := s.offLockIODone
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+	}
+}
+
+func (s *ODirectFIFOWheelStore) waitLifecycleQuiescentLocked() {
+	for s.activeOffLockIO > 0 || s.inRecover {
+		var ch chan struct{}
+		if s.activeOffLockIO > 0 {
+			if s.offLockIODone == nil {
+				s.offLockIODone = make(chan struct{})
+			}
+			ch = s.offLockIODone
+		} else {
+			if s.recoverDone == nil {
+				s.recoverDone = make(chan struct{})
+			}
+			ch = s.recoverDone
+		}
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+	}
 }
 
 func (s *ODirectFIFOWheelStore) checkOpenLocked() error {
@@ -525,6 +591,10 @@ func (s *ODirectFIFOWheelStore) unlinkHandleLocked(h *openHandle) {
 
 func (s *ODirectFIFOWheelStore) acquireHandle(blockID uint32) (*openHandle, error) {
 	s.ioMu.Lock()
+	if s.ioClosed {
+		s.ioMu.Unlock()
+		return nil, ErrStoreClosed
+	}
 	if h, ok := s.handles[blockID]; ok {
 		h.inUse++
 		s.moveHandleToFrontLocked(h)
@@ -540,6 +610,11 @@ func (s *ODirectFIFOWheelStore) acquireHandle(blockID uint32) (*openHandle, erro
 
 	var toClose []sys.File
 	s.ioMu.Lock()
+	if s.ioClosed {
+		s.ioMu.Unlock()
+		_ = f.Close()
+		return nil, ErrStoreClosed
+	}
 	if existing, ok := s.handles[blockID]; ok {
 		existing.inUse++
 		s.moveHandleToFrontLocked(existing)
@@ -614,9 +689,12 @@ func (s *ODirectFIFOWheelStore) closeHandle(blockID uint32) {
 	}
 }
 
-func (s *ODirectFIFOWheelStore) closeAllHandles() {
+func (s *ODirectFIFOWheelStore) detachAllHandlesLocked(markClosed bool) []sys.File {
 	var toClose []sys.File
 	s.ioMu.Lock()
+	if markClosed {
+		s.ioClosed = true
+	}
 	for id, h := range s.handles {
 		delete(s.handles, id)
 		h.prev = nil
@@ -629,7 +707,11 @@ func (s *ODirectFIFOWheelStore) closeAllHandles() {
 	s.handleHead = nil
 	s.handleTail = nil
 	s.ioMu.Unlock()
-	for _, f := range toClose {
+	return toClose
+}
+
+func (s *ODirectFIFOWheelStore) closeAllHandles() {
+	for _, f := range s.detachAllHandlesLocked(false) {
 		_ = f.Close()
 	}
 }
@@ -730,6 +812,8 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 	s.blocks[blockID] = meta
 
 	page0 := encodeBlockHeaderPage(hdr)
+	allocGen := s.resetGen
+	s.beginOffLockIOLocked()
 
 	// Perform all file creation, Page 0 write, truncate, Fdatasync, and SyncDir
 	// strictly OUTSIDE s.mu so slow disk syncs never stall concurrent operations.
@@ -757,9 +841,10 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 	}
 
 	s.mu.Lock()
+	s.endOffLockIOLocked()
 
 	rollbackAllocLocked := func() {
-		if s.blocks[blockID] != meta {
+		if s.resetGen != allocGen || s.blocks[blockID] != meta {
 			return
 		}
 		if reused {
@@ -803,7 +888,7 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 		rollbackAllocLocked()
 		return nil, err
 	}
-	if s.blocks[blockID] != meta {
+	if s.resetGen != allocGen || s.blocks[blockID] != meta {
 		return nil, ErrNeedsCatchup
 	}
 
@@ -833,6 +918,37 @@ func (s *ODirectFIFOWheelStore) isCheckpointPinnedLocked(meta *BlockMeta) bool {
 	return false
 }
 
+func (s *ODirectFIFOWheelStore) isSharedWriterBusyLocked(meta *BlockMeta) bool {
+	if meta == nil || meta.BlockType != BlockTypeFIFOSharedSlab {
+		return false
+	}
+	if meta.activeWriter != nil && meta.activeWriter.ioBusy {
+		return true
+	}
+	ak := sharedActiveKey{vshard: meta.VShard, parked: (meta.Flags & BlockFlagParked) != 0}
+	if w, exists := s.activeShared[ak]; exists && w.blockID == meta.BlockID && w.ioBusy {
+		return true
+	}
+	return false
+}
+
+// finishPendingFreeAfterIOLocked completes a deferred free of a 0x11 shared
+// block whose existing slots all drained while a sharedBlockWriter had ioBusy
+// set, if the finished I/O did not leave any live slots in the block.
+func (s *ODirectFIFOWheelStore) finishPendingFreeAfterIOLocked(meta *BlockMeta) {
+	if meta == nil {
+		return
+	}
+	if meta.pendingFreeAfterIO && meta.LiveSlots <= 0 && meta.LiveItems <= 0 {
+		deferCkpt := meta.pendingFreeDeferCkpt
+		meta.pendingFreeAfterIO = false
+		meta.pendingFreeDeferCkpt = false
+		s.freeBlockLocked(meta.BlockID, deferCkpt)
+		return
+	}
+	s.maybeRecycleDeferredLocked(meta)
+}
+
 // freeBlockLocked logically frees blockID and physically recycles it immediately
 // if PinnedCount == 0 && ReadPins == 0 && not pinned by the current/next 0x13
 // checkpoint. When deferUntilCkpt is true for a data block, physical recycling
@@ -848,13 +964,26 @@ func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt b
 		meta.State == BlockStateRecycling {
 		return false
 	}
+	// Never transition an active 0x11 shared block to PendingRecycle while its
+	// writer is performing off-lock slot write/sync/seal I/O; defer the free
+	// check until w.ioBusy clears so an in-flight next slot is never lost.
+	if s.isSharedWriterBusyLocked(meta) {
+		meta.pendingFreeAfterIO = true
+		if deferUntilCkpt {
+			meta.pendingFreeDeferCkpt = true
+		}
+		return false
+	}
 	// If this was an active 0x11 writer, detach it.
 	if meta.BlockType == BlockTypeFIFOSharedSlab {
 		ak := sharedActiveKey{vshard: meta.VShard, parked: (meta.Flags & BlockFlagParked) != 0}
 		if w, exists := s.activeShared[ak]; exists && w.blockID == blockID {
 			delete(s.activeShared, ak)
 		}
+		meta.activeWriter = nil
 	}
+	meta.pendingFreeAfterIO = false
+	meta.pendingFreeDeferCkpt = false
 	delete(s.wheelFastFwds, blockID)
 
 	if deferUntilCkpt && meta.BlockType != BlockTypeCheckpointMeta {
@@ -902,6 +1031,9 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 	if meta == nil || meta.State != BlockStatePendingRecycle {
 		return
 	}
+	if s.closed || (s.needsCatchup && !s.inRecover) || s.blocks[meta.BlockID] != meta {
+		return
+	}
 	if meta.PinnedCount > 0 || meta.ReadPins > 0 || s.isCheckpointPinnedLocked(meta) {
 		return
 	}
@@ -923,6 +1055,8 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 		PrevBlockID: NoPrevBlockID,
 	}
 	page0 := encodeBlockHeaderPage(hdr)
+	recycleGen := s.resetGen
+	s.beginOffLockIOLocked()
 
 	// Perform recycle Page-0 overwrite, truncate, and Fdatasync strictly OUTSIDE s.mu.
 	s.mu.Unlock()
@@ -943,7 +1077,8 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 	}
 
 	s.mu.Lock()
-	if s.blocks[blockID] != meta {
+	s.endOffLockIOLocked()
+	if s.resetGen != recycleGen || s.blocks[blockID] != meta {
 		return
 	}
 	if ioErr != nil {
@@ -1071,6 +1206,7 @@ func (s *ODirectFIFOWheelStore) allocStagingSlabLocked(ownerKind uint8, vshard V
 		minGroupTS:    math.MaxInt64,
 		maxGroupTS:    0,
 		minEnqueueLSN: math.MaxUint64,
+		resetGen:      s.resetGen,
 	}
 	s.addStagingLRULocked(slab)
 	return slab, nil

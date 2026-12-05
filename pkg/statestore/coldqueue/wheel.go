@@ -147,12 +147,15 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 		return nil
 	}
 
+	startGen := s.resetGen
 	allocCh := make(chan struct{})
 	wb.allocatingDedicated = allocCh
 	defer func() {
 		wb.allocatingDedicated = nil
 		close(allocCh)
-		s.maybePruneWheelBucketLocked(wb)
+		if s.resetGen == startGen {
+			s.maybePruneWheelBucketLocked(wb)
+		}
 	}()
 
 	// Strictly enforce MaxDedicatedBuffers via LRU eviction (flush & seal oldest)
@@ -161,15 +164,19 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 		if err := s.evictOneDedicatedLocked(); err != nil {
 			return err
 		}
+		if s.resetGen != startGen {
+			return ErrNeedsCatchup
+		}
 		if wb.dedicated != nil {
 			return nil
 		}
 	}
+	allocGen := s.resetGen
 	s.allocatedDedicatedBufs++
 	reserved := true
 	defer func() {
 		if reserved {
-			if s.allocatedDedicatedBufs > 0 {
+			if s.resetGen == allocGen && s.allocatedDedicatedBufs > 0 {
 				s.allocatedDedicatedBufs--
 			}
 			s.notifyDedicatedWaitLocked()
@@ -192,14 +199,16 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 	}
 	meta, err := s.allocateBlockLocked(hdr)
 	if err != nil {
-		if wb.nextSeqNum == seq+1 {
+		if s.resetGen == allocGen && wb.nextSeqNum == seq+1 {
 			wb.nextSeqNum = seq
 		}
 		return err
 	}
 	wk := wheelBucketKey{vshard: wb.vshard, level: wb.level, bucketTimeSec: wb.bucketTimeSec}
-	if s.wheel[wk] != wb {
-		s.freeBlockLocked(meta.BlockID, false)
+	if s.resetGen != allocGen || s.wheel[wk] != wb {
+		if s.resetGen == allocGen {
+			s.freeBlockLocked(meta.BlockID, false)
+		}
 		return ErrNeedsCatchup
 	}
 
@@ -223,6 +232,7 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 	wb.segs = append(wb.segs, seg)
 
 	db := newDedicatedBuf(SlotOwnerWheel, wb.vshard, 0, 0, wb.level, wb.bucketTimeSec, meta, seg)
+	db.resetGen = allocGen
 	wb.dedicated = db
 	s.addDedicatedLRUReservedLocked(db)
 	reserved = false
@@ -321,17 +331,11 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 				if wb.dedicated.totalItems == 0 {
 					return ColdLocHint{}, ErrItemTooLarge
 				}
+				// Current 0x12 block is full: flush & seal, then restart the loop so
+				// waitWheelBucketReadyLocked and promotion flush any concurrent staging
+				// slab before opening a fresh 0x12 block.
 				if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
 					return ColdLocHint{}, err
-				}
-				wb, err = s.waitWheelBucketReadyLocked(vshard, level, bucketSec)
-				if err != nil {
-					return ColdLocHint{}, err
-				}
-				if wb.dedicated == nil {
-					if err := s.openDedicatedWheelLocked(wb); err != nil {
-						return ColdLocHint{}, err
-					}
 				}
 				continue
 			}
@@ -346,7 +350,7 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 				return ColdLocHint{}, err
 			}
 			wbCur := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bucketSec}]
-			if wbCur == nil || wbCur != wb || wbCur.staging != nil || wbCur.dedicated != nil {
+			if wbCur == nil || wbCur != wb || wbCur.staging != nil || wbCur.dedicated != nil || wbCur.allocatingDedicated != nil {
 				s.detachStagingSlabLocked(slab)
 				continue
 			}
@@ -586,7 +590,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					consumedIdx = seg.consumedIdx
 					hasItems = true
 				}
+				snapGen := s.resetGen
+				origMeta := meta
+				ioActive := !hasItems
 				meta.ReadPins++
+				if ioActive {
+					s.beginOffLockIOLocked()
+				}
 				s.mu.Unlock()
 
 				var bytesRead int64
@@ -596,12 +606,23 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				}
 				if readErr != nil {
 					s.mu.Lock()
-					if m, ok := s.blocks[blockID]; ok {
-						m.ReadPins--
-						s.maybeRecycleDeferredLocked(m)
+					if ioActive {
+						s.endOffLockIOLocked()
+					}
+					if s.resetGen == snapGen {
+						if m, ok := s.blocks[blockID]; ok && m == origMeta {
+							m.ReadPins--
+							s.maybeRecycleDeferredLocked(m)
+						}
 					}
 					s.mu.Unlock()
 					return skipped, readErr
+				}
+				if ioActive && isCanceled != nil {
+					s.mu.Lock()
+					s.endOffLockIOLocked()
+					ioActive = false
+					s.mu.Unlock()
 				}
 
 				var liveItems []ColdItem
@@ -615,25 +636,47 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				}
 
 				s.mu.Lock()
-				s.bytesRead += bytesRead
-				if m, ok := s.blocks[blockID]; ok {
-					m.ReadPins--
+				if ioActive {
+					s.endOffLockIOLocked()
+				}
+				if s.resetGen == snapGen {
+					s.bytesRead += bytesRead
+					if m, ok := s.blocks[blockID]; ok && m == origMeta {
+						m.ReadPins--
+					}
+				}
+				if err := s.checkOpenLocked(); err != nil {
+					if s.resetGen == snapGen {
+						if m, ok := s.blocks[blockID]; ok && m == origMeta {
+							s.maybeRecycleDeferredLocked(m)
+						}
+					}
+					s.mu.Unlock()
+					return skipped, err
+				}
+				if s.resetGen != snapGen {
+					s.mu.Unlock()
+					return skipped, ErrNeedsCatchup
 				}
 				for _, it := range liveItems {
 					childSec := bucketTimeSecFor(dstLevel, it.AtMS)
 					if _, err := s.putWheelItemLocked(vshard, dstLevel, childSec, it, -1, nil, nil); err != nil {
-						if m, ok := s.blocks[blockID]; ok {
-							s.maybeRecycleDeferredLocked(m)
+						if s.resetGen == snapGen {
+							if m, ok := s.blocks[blockID]; ok && m == origMeta {
+								s.maybeRecycleDeferredLocked(m)
+							}
 						}
 						s.mu.Unlock()
 						return skipped, err
 					}
 				}
-				if seg.live {
+				if s.resetGen == snapGen && seg.live {
 					s.retireSegLocked(seg)
 				}
-				if m, ok := s.blocks[blockID]; ok {
-					s.maybeRecycleDeferredLocked(m)
+				if s.resetGen == snapGen {
+					if m, ok := s.blocks[blockID]; ok && m == origMeta {
+						s.maybeRecycleDeferredLocked(m)
+					}
 				}
 				s.mu.Unlock()
 				continue
@@ -885,7 +928,13 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						consumedIdx = seg.consumedIdx
 						hasItems = true
 					}
+					snapGen := s.resetGen
+					origMeta := meta
+					ioActive := !hasItems
 					meta.ReadPins++
+					if ioActive {
+						s.beginOffLockIOLocked()
+					}
 					s.mu.Unlock()
 
 					var bytesRead int64
@@ -895,12 +944,23 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					}
 					if readErr != nil {
 						s.mu.Lock()
-						if m, ok := s.blocks[blockID]; ok {
-							m.ReadPins--
-							s.maybeRecycleDeferredLocked(m)
+						if ioActive {
+							s.endOffLockIOLocked()
+						}
+						if s.resetGen == snapGen {
+							if m, ok := s.blocks[blockID]; ok && m == origMeta {
+								m.ReadPins--
+								s.maybeRecycleDeferredLocked(m)
+							}
 						}
 						s.mu.Unlock()
 						return readErr
+					}
+					if ioActive {
+						// Always end activeOffLockIO before isCanceled/onDue callbacks.
+						s.mu.Lock()
+						s.endOffLockIOLocked()
+						s.mu.Unlock()
 					}
 
 					var dueBatch []ColdItem
@@ -938,9 +998,11 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					if len(dueBatch) > 0 {
 						if err := onDue(dueBatch, binfo.stormMode); err != nil {
 							s.mu.Lock()
-							if m, ok := s.blocks[blockID]; ok {
-								m.ReadPins--
-								s.maybeRecycleDeferredLocked(m)
+							if s.resetGen == snapGen {
+								if m, ok := s.blocks[blockID]; ok && m == origMeta {
+									m.ReadPins--
+									s.maybeRecycleDeferredLocked(m)
+								}
 							}
 							s.mu.Unlock()
 							return err
@@ -952,9 +1014,24 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					promotedBytes += localBytes
 
 					s.mu.Lock()
-					s.bytesRead += bytesRead
-					if m, ok := s.blocks[blockID]; ok {
-						m.ReadPins--
+					if s.resetGen == snapGen {
+						s.bytesRead += bytesRead
+						if m, ok := s.blocks[blockID]; ok && m == origMeta {
+							m.ReadPins--
+						}
+					}
+					if err := s.checkOpenLocked(); err != nil {
+						if s.resetGen == snapGen {
+							if m, ok := s.blocks[blockID]; ok && m == origMeta {
+								s.maybeRecycleDeferredLocked(m)
+							}
+						}
+						s.mu.Unlock()
+						return err
+					}
+					if s.resetGen != snapGen {
+						s.mu.Unlock()
+						return ErrNeedsCatchup
 					}
 					// Re-insert any items whose AtMS > deadlineMS into L0 (1s buckets).
 					for _, fit := range futureItems {
@@ -964,18 +1041,20 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							continue
 						}
 						if _, err := s.putWheelItemLocked(vshard, WheelLevelL0, fsec, fit, -1, nil, nil); err != nil {
-							if m, ok := s.blocks[blockID]; ok {
-								s.maybeRecycleDeferredLocked(m)
+							if s.resetGen == snapGen {
+								if m, ok := s.blocks[blockID]; ok && m == origMeta {
+									s.maybeRecycleDeferredLocked(m)
+								}
 							}
 							s.mu.Unlock()
 							return err
 						}
 					}
-					if seg.live {
+					if s.resetGen == snapGen && seg.live {
 						if newConsumedIdx > seg.consumedIdx {
 							seg.consumedIdx = newConsumedIdx
 						}
-						if m, ok := s.blocks[blockID]; ok {
+						if m, ok := s.blocks[blockID]; ok && m == origMeta {
 							m.LiveItems -= int32(len(dueBatch) + len(futureItems))
 							s.clampBlockLiveItemsLocked(m)
 							if seg.consumedIdx >= seg.totalItems || (seg.blockType == BlockTypeWheelBucket && m.LiveItems <= 0) {
@@ -983,8 +1062,10 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							}
 						}
 					}
-					if m, ok := s.blocks[blockID]; ok {
-						s.maybeRecycleDeferredLocked(m)
+					if s.resetGen == snapGen {
+						if m, ok := s.blocks[blockID]; ok && m == origMeta {
+							s.maybeRecycleDeferredLocked(m)
+						}
 					}
 					s.mu.Unlock()
 					continue

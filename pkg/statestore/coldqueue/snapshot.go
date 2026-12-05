@@ -37,13 +37,21 @@ func (s *ODirectFIFOWheelStore) WriteInstallMarker() error {
 		s.mu.Unlock()
 		return ErrStoreClosed
 	}
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	if err := s.writeInstallMarkerFile(); err != nil {
-		return err
-	}
+	err := s.writeInstallMarkerFile()
 
 	s.mu.Lock()
+	s.endOffLockIOLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return ErrStoreClosed
+	}
 	s.needsCatchup = true
 	s.mu.Unlock()
 	return nil
@@ -89,60 +97,75 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	}
 
 	flushAndSealLocked := func() error {
-		// Wait for any in-flight staging-slab pop outside s.mu so flushed slabs never double-deliver.
-		for {
-			var waitCh chan struct{}
-			for slab := s.stagingHead; slab != nil; slab = slab.lruNext {
-				if slab.popping && slab.popDone != nil {
-					waitCh = slab.popDone
-					break
-				}
-			}
-			if waitCh == nil {
-				break
-			}
-			s.mu.Unlock()
-			<-waitCh
-			s.mu.Lock()
+		// Run bounded passes so slabs/writers/dedicated buffers opened while
+		// earlier passes ran off-lock are also sealed before pinning, without
+		// risking starvation under continuous concurrent writers.
+		const maxSealPasses = 4
+		for pass := 0; pass < maxSealPasses; pass++ {
 			if err := s.checkOpenLocked(); err != nil {
 				return err
 			}
-		}
+			// Wait for any in-flight staging-slab pop outside s.mu so flushed slabs never double-deliver.
+			for {
+				var waitCh chan struct{}
+				for slab := s.stagingHead; slab != nil; slab = slab.lruNext {
+					if slab.popping && slab.popDone != nil {
+						waitCh = slab.popDone
+						break
+					}
+				}
+				if waitCh == nil {
+					break
+				}
+				s.mu.Unlock()
+				<-waitCh
+				s.mu.Lock()
+				if err := s.checkOpenLocked(); err != nil {
+					return err
+				}
+			}
 
-		// 1. Collect and flush all in-RAM staging slabs across all vshards
-		// (disk writes & Fdatasync run strictly outside s.mu).
-		var slabs []*stagingSlab
-		for slab := s.stagingHead; slab != nil; slab = slab.lruNext {
-			slabs = append(slabs, slab)
-		}
-		for _, slab := range slabs {
-			if _, err := s.flushStagingSlabLocked(slab, false); err != nil {
+			// 1. Collect and flush all in-RAM staging slabs across all vshards
+			// (disk writes & Fdatasync run strictly outside s.mu).
+			var slabs []*stagingSlab
+			for slab := s.stagingHead; slab != nil; slab = slab.lruNext {
+				slabs = append(slabs, slab)
+			}
+			for _, slab := range slabs {
+				if _, err := s.flushStagingSlabLocked(slab, false); err != nil {
+					return err
+				}
+			}
+
+			// 2. Collect and seal all active 0x11 shared writers so future writes allocate
+			// new blocks and never mutate any block pinned by this snapshot
+			// (disk writes & Fdatasync run strictly outside s.mu).
+			var sharedWriters []*sharedBlockWriter
+			for _, w := range s.activeShared {
+				sharedWriters = append(sharedWriters, w)
+			}
+			for _, w := range sharedWriters {
+				if err := s.sealSharedWriterLocked(w); err != nil {
+					return err
+				}
+			}
+
+			// 3. Collect and seal all active 0x10 FIFO and 0x12 Wheel dedicated write buffers
+			// into a slice before releasing s.mu for disk writes & Fdatasync.
+			var dbs []*dedicatedBuf
+			for db := s.dedicatedHead; db != nil; db = db.lruNext {
+				dbs = append(dbs, db)
+			}
+			for _, db := range dbs {
+				if err := s.flushDedicatedLocked(db, true); err != nil {
+					return err
+				}
+			}
+			if err := s.checkOpenLocked(); err != nil {
 				return err
 			}
-		}
-
-		// 2. Collect and seal all active 0x11 shared writers so future writes allocate
-		// new blocks and never mutate any block pinned by this snapshot
-		// (disk writes & Fdatasync run strictly outside s.mu).
-		var sharedWriters []*sharedBlockWriter
-		for _, w := range s.activeShared {
-			sharedWriters = append(sharedWriters, w)
-		}
-		for _, w := range sharedWriters {
-			if err := s.sealSharedWriterLocked(w); err != nil {
-				return err
-			}
-		}
-
-		// 3. Collect and seal all active 0x10 FIFO and 0x12 Wheel dedicated write buffers
-		// into a slice before releasing s.mu for disk writes & Fdatasync.
-		var dbs []*dedicatedBuf
-		for db := s.dedicatedHead; db != nil; db = db.lruNext {
-			dbs = append(dbs, db)
-		}
-		for _, db := range dbs {
-			if err := s.flushDedicatedLocked(db, true); err != nil {
-				return err
+			if s.stagingHead == nil && len(s.activeShared) == 0 && s.dedicatedHead == nil {
+				return nil
 			}
 		}
 		return s.checkOpenLocked()
@@ -237,24 +260,22 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 		}
 	}
 
-	// 5. Pin every live block plus any PendingRecycle data block still pinned
-	// by the selected durable 0x13 checkpoint so followers recover the exact
-	// checkpoint-consistent block set and physical recycling stays deferred
-	// until unpin() runs.
+	// 5. Pin ONLY immutable BlockStateSealed blocks plus any PendingRecycle data
+	// block still pinned by the selected durable 0x13 checkpoint. Never pin a
+	// concurrently opened unsealed BlockStateActive block whose bytes/size are
+	// still being mutated by an active writer.
 	type snapMeta struct {
 		blockID    uint32
 		blockType  BlockType
 		blockEpoch uint64
+		meta       *BlockMeta
 	}
 	var live []snapMeta
 	var pinnedIDs []uint32
 	for id, meta := range s.blocks {
-		isLive := meta.State == BlockStateActive || meta.State == BlockStateSealed
+		isSealed := meta.State == BlockStateSealed
 		isCkptPinnedPending := meta.State == BlockStatePendingRecycle && s.isCheckpointPinnedLocked(meta)
-		if !isLive && !isCkptPinnedPending {
-			continue
-		}
-		if meta.BlockType == BlockTypeCheckpointMeta && meta.State != BlockStateSealed {
+		if !isSealed && !isCkptPinnedPending {
 			continue
 		}
 		meta.PinnedCount++
@@ -263,29 +284,47 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 			blockID:    id,
 			blockType:  meta.BlockType,
 			blockEpoch: meta.BlockEpoch,
+			meta:       meta,
 		})
 	}
 	pinID := s.nextPinID
 	s.nextPinID++
+	pinGen := s.resetGen
+	s.beginOffLockIOLocked()
 	muLocked = false
 	s.mu.Unlock()
 
 	sort.Slice(live, func(i, j int) bool { return live[i].blockID < live[j].blockID })
 
+	unpinLiveLocked := func() {
+		if s.resetGen != pinGen {
+			return
+		}
+		for _, ent := range live {
+			if cur, ok := s.blocks[ent.blockID]; ok && cur == ent.meta {
+				if cur.PinnedCount > 0 {
+					cur.PinnedCount--
+				}
+				s.maybeRecycleDeferredLocked(cur)
+			}
+		}
+	}
+
 	// 6. Stat each pinned block file outside s.mu.
 	files := make([]SnapshotFile, 0, len(live))
 	fileMap := make(map[string]SnapshotFile, len(live))
+	var statErr error
 	for _, ent := range live {
 		h, err := s.acquireHandle(ent.blockID)
 		if err != nil {
-			s.unpinBlockIDs(pinnedIDs)
-			return 0, 0, nil, nil, fmt.Errorf("coldqueue: open pinned block %d: %w", ent.blockID, err)
+			statErr = fmt.Errorf("coldqueue: open pinned block %d: %w", ent.blockID, err)
+			break
 		}
 		sz, err := h.file.Size()
 		s.releaseHandle(h)
 		if err != nil {
-			s.unpinBlockIDs(pinnedIDs)
-			return 0, 0, nil, nil, fmt.Errorf("coldqueue: stat pinned block %d: %w", ent.blockID, err)
+			statErr = fmt.Errorf("coldqueue: stat pinned block %d: %w", ent.blockID, err)
+			break
 		}
 		sf := SnapshotFile{
 			Name:       blockFileName(ent.blockID),
@@ -299,10 +338,20 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	}
 
 	s.mu.Lock()
-	if s.closed {
+	s.endOffLockIOLocked()
+	if statErr != nil {
+		unpinLiveLocked()
 		s.mu.Unlock()
-		s.unpinBlockIDs(pinnedIDs)
-		return 0, 0, nil, nil, ErrStoreClosed
+		return 0, 0, nil, nil, statErr
+	}
+	if err := s.checkOpenLocked(); err != nil {
+		unpinLiveLocked()
+		s.mu.Unlock()
+		return 0, 0, nil, nil, err
+	}
+	if s.resetGen != pinGen {
+		s.mu.Unlock()
+		return 0, 0, nil, nil, ErrNeedsCatchup
 	}
 	s.pins[pinID] = &snapshotPin{
 		pinID:    pinID,
@@ -318,19 +367,6 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 		})
 	}
 	return pinID, actualSnapLSN, files, unpin, nil
-}
-
-func (s *ODirectFIFOWheelStore) unpinBlockIDs(blockIDs []uint32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, id := range blockIDs {
-		if meta, ok := s.blocks[id]; ok {
-			if meta.PinnedCount > 0 {
-				meta.PinnedCount--
-			}
-			s.maybeRecycleDeferredLocked(meta)
-		}
-	}
 }
 
 func (s *ODirectFIFOWheelStore) releasePin(pinID uint64) {
@@ -358,9 +394,9 @@ func (s *ODirectFIFOWheelStore) ReadSnapshotChunkForPin(pinID uint64, name strin
 		return 0, fmt.Errorf("%w: negative offset %d", ErrInvalidArg, off)
 	}
 	s.mu.Lock()
-	if s.closed {
+	if err := s.checkOpenLocked(); err != nil {
 		s.mu.Unlock()
-		return 0, ErrStoreClosed
+		return 0, err
 	}
 	pin, ok := s.pins[pinID]
 	if !ok {
@@ -372,18 +408,24 @@ func (s *ODirectFIFOWheelStore) ReadSnapshotChunkForPin(pinID uint64, name strin
 		s.mu.Unlock()
 		return 0, fmt.Errorf("%w: file %q not in pin %d", ErrSnapshotNotFound, name, pinID)
 	}
-	if meta, exists := s.blocks[sf.BlockID]; exists {
-		meta.ReadPins++
+	readGen := s.resetGen
+	origMeta := s.blocks[sf.BlockID]
+	if origMeta != nil {
+		origMeta.ReadPins++
 	}
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		if meta, exists := s.blocks[sf.BlockID]; exists {
-			if meta.ReadPins > 0 {
-				meta.ReadPins--
+		s.endOffLockIOLocked()
+		if s.resetGen == readGen && origMeta != nil {
+			if meta, exists := s.blocks[sf.BlockID]; exists && meta == origMeta {
+				if meta.ReadPins > 0 {
+					meta.ReadPins--
+				}
+				s.maybeRecycleDeferredLocked(meta)
 			}
-			s.maybeRecycleDeferredLocked(meta)
 		}
 		s.mu.Unlock()
 	}()
@@ -410,7 +452,9 @@ func (s *ODirectFIFOWheelStore) ReadSnapshotChunkForPin(pinID uint64, name strin
 	if off%PageSize == 0 && want%PageSize == 0 {
 		n, err := s.preadFull(h.file, buf[:want], off)
 		s.mu.Lock()
-		s.bytesRead += int64(n)
+		if s.resetGen == readGen {
+			s.bytesRead += int64(n)
+		}
 		s.mu.Unlock()
 		if err != nil && err != io.EOF {
 			return n, err
@@ -427,7 +471,9 @@ func (s *ODirectFIFOWheelStore) ReadSnapshotChunkForPin(pinID uint64, name strin
 	tmp := make([]byte, alignedEnd-alignedStart)
 	n, err := s.preadFull(h.file, tmp, alignedStart)
 	s.mu.Lock()
-	s.bytesRead += int64(n)
+	if s.resetGen == readGen {
+		s.bytesRead += int64(n)
+	}
 	s.mu.Unlock()
 	if err != nil && err != io.EOF {
 		return 0, err
@@ -465,6 +511,11 @@ func (s *ODirectFIFOWheelStore) WipeForInstall() error {
 	if s.closed {
 		return ErrStoreClosed
 	}
+	s.needsCatchup = true
+	s.waitLifecycleQuiescentLocked()
+	if s.closed {
+		return ErrStoreClosed
+	}
 
 	s.closeAllHandles()
 	names, err := s.fs.List()
@@ -499,11 +550,19 @@ func (s *ODirectFIFOWheelStore) WriteSnapshotChunk(name string, off int64, data 
 		return fmt.Errorf("%w: negative offset %d", ErrInvalidArg, off)
 	}
 	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.closed {
+		s.mu.Unlock()
 		return ErrStoreClosed
 	}
+	writeGen := s.resetGen
+	s.beginOffLockIOLocked()
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.endOffLockIOLocked()
+		s.mu.Unlock()
+	}()
 
 	h, err := s.acquireHandle(blockID)
 	if err != nil {
@@ -518,7 +577,9 @@ func (s *ODirectFIFOWheelStore) WriteSnapshotChunk(name string, off int64, data 
 		return err
 	}
 	s.mu.Lock()
-	s.bytesWritten += int64(len(data))
+	if s.resetGen == writeGen {
+		s.bytesWritten += int64(len(data))
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -531,11 +592,18 @@ func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string) error {
 		return fmt.Errorf("%w: invalid snapshot filename %q", ErrInvalidArg, name)
 	}
 	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.closed {
+		s.mu.Unlock()
 		return ErrStoreClosed
 	}
+	s.beginOffLockIOLocked()
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.endOffLockIOLocked()
+		s.mu.Unlock()
+	}()
 
 	h, err := s.acquireHandle(blockID)
 	if err != nil {
@@ -575,15 +643,25 @@ func (s *ODirectFIFOWheelStore) CompleteSnapshotInstall() error {
 		s.mu.Unlock()
 		return ErrStoreClosed
 	}
+	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	if err := removeFileIgnoreNotExist(s.fs, InstallMarkerFile); err != nil {
-		return fmt.Errorf("coldqueue: remove install marker: %w", err)
+	rmErr := removeFileIgnoreNotExist(s.fs, InstallMarkerFile)
+	var syncErr error
+	if rmErr == nil {
+		syncErr = s.io.SyncDir(s.fs)
 	}
-	if err := s.io.SyncDir(s.fs); err != nil {
-		return fmt.Errorf("coldqueue: syncdir after removing install marker: %w", err)
-	}
+
 	s.mu.Lock()
+	s.endOffLockIOLocked()
+	if rmErr != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("coldqueue: remove install marker: %w", rmErr)
+	}
+	if syncErr != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("coldqueue: syncdir after removing install marker: %w", syncErr)
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return ErrStoreClosed
@@ -608,6 +686,11 @@ func (s *ODirectFIFOWheelStore) ResetFromSnapshot(ctx context.Context) error {
 func (s *ODirectFIFOWheelStore) AbortSnapshotInstall() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	s.needsCatchup = true
+	s.waitLifecycleQuiescentLocked()
 	if s.closed {
 		return ErrStoreClosed
 	}
