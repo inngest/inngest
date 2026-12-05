@@ -1327,3 +1327,214 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 		}
 	})
 }
+
+func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
+	t.Run("readNextMessage returns ErrFrameTooLarge at cap+1", func(t *testing.T) {
+		const (
+			normalBulkMsgID = uint8(47)
+			totalSize       = 64
+			firstDataLen    = 16
+		)
+
+		clientConn, serverConn := net.Pipe()
+		defer func() { _ = clientConn.Close() }()
+		defer func() { _ = serverConn.Close() }()
+
+		var stats transportStats
+		cfg := (Config{
+			ReadTimeout:  2 * time.Second,
+			WriteTimeout: 2 * time.Second,
+		}).withDefaults()
+		sb := newStreamBase(serverConn, laneBulk, cfg, &stats)
+
+		// Build a non-final first chunk frame: [4B totalSize][firstDataLen bytes].
+		chunkBody := make([]byte, chunkHintSize+firstDataLen)
+		binary.BigEndian.PutUint32(chunkBody[:chunkHintSize], totalSize)
+
+		writeDone := make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			var hdr [frameHeaderSize]byte
+			for i := range maxRejectedChunks + 1 {
+				reqID := uint64(i + 1)
+				encodeFrameHeader(hdr[:], len(chunkBody), normalBulkMsgID, reqID, flagChunk)
+				if _, err := clientConn.Write(hdr[:]); err != nil {
+					return
+				}
+				if _, err := clientConn.Write(chunkBody); err != nil {
+					return
+				}
+			}
+		}()
+
+		reassembly := make(map[uint64]*reassemblyEntry)
+		rejectedChunks := make(map[uint64]int)
+		reassemblyBytes := 0
+		_, _, _, _, _, _, err := sb.readNextMessage(
+			reassembly,
+			&reassemblyBytes,
+			rejectedChunks,
+			false,
+			func(uint8, int) bool { return false },
+			nil,
+		)
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("readNextMessage err = %v, want ErrFrameTooLarge", err)
+		}
+		if len(rejectedChunks) != maxRejectedChunks {
+			t.Fatalf("len(rejectedChunks) = %d, want %d", len(rejectedChunks), maxRejectedChunks)
+		}
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+		<-writeDone
+	})
+
+	t.Run("serverStream fails cleanly at cap+1 without hang or leak", func(t *testing.T) {
+		const (
+			normalBulkMsgID = uint8(48)
+			activeReqID     = uint64(1)
+			pendingReqID    = uint64(2)
+			firstRejectID   = uint64(100)
+			totalSize       = 64
+			firstDataLen    = 16
+		)
+
+		clientConn, serverConn := net.Pipe()
+		defer func() { _ = clientConn.Close() }()
+		defer func() { _ = serverConn.Close() }()
+
+		cfg := (Config{
+			MaxConcurrentBulkHandlers: 1,
+			BulkChunkThreshold:        1 << 20,
+			BulkChunkSize:             1 << 20,
+			ReadTimeout:               2 * time.Second,
+			WriteTimeout:              2 * time.Second,
+		}).withDefaults()
+
+		activeEntered := make(chan struct{}, 1)
+		activeCanceled := make(chan struct{}, 1)
+
+		var (
+			stats transportStats
+			wg    sync.WaitGroup
+		)
+		ss := newServerStream(
+			serverConn,
+			laneBulk,
+			cfg,
+			&stats,
+			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+				if string(payload) == "active" {
+					activeEntered <- struct{}{}
+					<-ctx.Done()
+					activeCanceled <- struct{}{}
+					return 0, nil, ctx.Err()
+				}
+				return msgID, payload, nil
+			},
+			make(chan struct{}, 1),
+			make(chan struct{}, 1),
+			nil,
+			&wg,
+		)
+		defer func() {
+			ss.closeStream()
+			_ = clientConn.Close()
+			wg.Wait()
+		}()
+
+		writeFrame := func(msgID uint8, reqID uint64, flags uint8, body []byte) error {
+			var hdr [frameHeaderSize]byte
+			encodeFrameHeader(hdr[:], len(body), msgID, reqID, flags)
+			if _, err := clientConn.Write(hdr[:]); err != nil {
+				return err
+			}
+			if len(body) > 0 {
+				if _, err := clientConn.Write(body); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		// 1. Saturate the single bulk handler slot.
+		if err := writeFrame(normalBulkMsgID, activeReqID, 0, []byte("active")); err != nil {
+			t.Fatalf("write active frame: %v", err)
+		}
+		select {
+		case <-activeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("active handler never entered")
+		}
+
+		// 2. Fill the bulk pending byte budget (maxPendingBytes = MaxBulkFrameBytes/4 = 10 MiB)
+		// so every subsequent normal request is rejected by canAcceptRequest.
+		if err := writeFrame(normalBulkMsgID, pendingReqID, 0, bytes.Repeat([]byte("p"), 10<<20)); err != nil {
+			t.Fatalf("write pending frame: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			ss.normalPending.mu.Lock()
+			n := ss.normalPending.count
+			ss.normalPending.mu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// 3. Send maxRejectedChunks (1024) distinct non-final chunk frames.
+		// All 1024 fit within the cap and leave the stream open.
+		chunkBody := make([]byte, chunkHintSize+firstDataLen)
+		binary.BigEndian.PutUint32(chunkBody[:chunkHintSize], totalSize)
+		for i := range maxRejectedChunks {
+			if err := writeFrame(normalBulkMsgID, firstRejectID+uint64(i), flagChunk, chunkBody); err != nil {
+				t.Fatalf("write rejected chunk %d/%d: %v", i+1, maxRejectedChunks, err)
+			}
+		}
+		select {
+		case <-ss.closed:
+			t.Fatalf("serverStream closed prematurely at %d rejected chunks (cap=%d)", maxRejectedChunks, maxRejectedChunks)
+		default:
+		}
+
+		// 4. Send the 1025th distinct non-final chunk. readLoop must hit
+		// maxRejectedChunks, fail the stream cleanly with ErrFrameTooLarge,
+		// cancel the active handler, and close the connection.
+		writeCapDone := make(chan struct{})
+		go func() {
+			defer close(writeCapDone)
+			_ = writeFrame(normalBulkMsgID, firstRejectID+uint64(maxRejectedChunks), flagChunk, chunkBody)
+		}()
+
+		select {
+		case <-ss.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("serverStream did not close after exceeding maxRejectedChunks")
+		}
+		select {
+		case <-activeCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("active handler was not canceled when stream failed on rejectedChunks cap")
+		}
+		if stats.errors.Load() == 0 {
+			t.Fatal("expected stats.errors > 0 on rejectedChunks cap overflow")
+		}
+
+		// Closing the client side unblocks any partial pipe write and verifies
+		// all stream goroutines exit cleanly.
+		_ = clientConn.Close()
+		<-writeCapDone
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("serverStream goroutines did not exit cleanly after rejectedChunks cap failure")
+		}
+	})
+}

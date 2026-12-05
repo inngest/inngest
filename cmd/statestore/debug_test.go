@@ -428,3 +428,197 @@ func TestDebugCLIReadyNotReadyReturnsExitCode1(t *testing.T) {
 	require.Equal(t, "draining-node-1", readyResp.NodeID)
 	require.Equal(t, "node is draining", readyResp.Reason)
 }
+
+func TestCLIExitCodeMatrix(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	const token = "cli-exit-matrix-token"
+
+	s, tenantID, kvShardID := startTestStoreForCLI(t, token)
+	healthyAddr := s.AdvertiseAddr()
+	unreachableAddr := reserveLocalTCPAddr(t)
+
+	// Stand up a minimal not-ready node for verifying debug ready exit code 1.
+	clk := sys.NewRealClock()
+	coord := cluster.NewMemCoordinator(clk)
+	nrTr := tcp.New(tcp.Config{ControlStreamsPerNode: 1, BulkStreamsPerNode: 1})
+	t.Cleanup(func() { _ = nrTr.Close() })
+
+	var nrNode *cluster.Node
+	notReadyAddr, err := nrTr.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if nrNode == nil {
+			return 0, nil, cluster.ErrPeerUnavailable
+		}
+		return nrNode.HandleRPC(ctx, msgID, payload)
+	})
+	require.NoError(t, err)
+
+	nrNode, err = cluster.NewNode(cluster.NodeConfig{
+		NodeID:         "matrix-not-ready",
+		Addr:           notReadyAddr,
+		BootID:         "boot-nr",
+		DataDir:        t.TempDir(),
+		Clock:          clk,
+		Coordinator:    coord,
+		Transport:      nrTr,
+		KeyTTL:         time.Hour,
+		ClaimTTL:       time.Minute,
+		EngineOpts:     smallEngineOptsForCLI(),
+		KVUseMemEngine: true,
+		TopKSampleRate: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = nrNode.Close() })
+
+	admin.NewServer(nrNode, nil, func() (bool, map[string]any) {
+		return false, map[string]any{
+			"status": "not_ready",
+			"reason": "shards warming",
+		}
+	}).Register()
+
+	shardArg := fmt.Sprintf("%d", kvShardID)
+
+	type subcmdSpec struct {
+		name           string
+		healthyArgs    []string
+		badArgCases    [][]string
+		unreachableCmd []string
+	}
+
+	subcommands := []subcmdSpec{
+		{
+			name:        "status",
+			healthyArgs: []string{"status"},
+			badArgCases: [][]string{
+				{"status"}, // missing --node-addr / --seeds
+			},
+			unreachableCmd: []string{"status", "--timeout", "400ms"},
+		},
+		{
+			name:        "debug_ready",
+			healthyArgs: []string{"debug", "ready"},
+			badArgCases: [][]string{
+				{"debug", "ready"}, // missing --node-addr / --seeds
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "ready"},
+		},
+		{
+			name:        "debug_raft",
+			healthyArgs: []string{"debug", "raft"},
+			badArgCases: [][]string{
+				{"debug", "raft"}, // missing --node-addr / --seeds
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "raft"},
+		},
+		{
+			name:        "debug_shards",
+			healthyArgs: []string{"debug", "shards"},
+			badArgCases: [][]string{
+				{"debug", "shards"}, // missing --node-addr / --seeds
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "shards"},
+		},
+		{
+			name:        "debug_shard",
+			healthyArgs: []string{"debug", "shard", shardArg},
+			badArgCases: [][]string{
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "shard"},
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "shard", "bad-id"},
+				{"debug", "shard", shardArg}, // missing target
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "shard", shardArg},
+		},
+		{
+			name:        "debug_table",
+			healthyArgs: []string{"debug", "table"},
+			badArgCases: [][]string{
+				{"debug", "table"}, // missing --node-addr / --seeds
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "table"},
+		},
+		{
+			name:        "debug_topk",
+			healthyArgs: []string{"debug", "topk", "--single-node"},
+			badArgCases: [][]string{
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "topk", "--shard", "0"},
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "topk", "--top", "0"},
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "topk", "--kind", "invalid"},
+				{"debug", "topk"}, // missing target
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "topk", "--single-node"},
+		},
+		{
+			name:        "debug_tenant",
+			healthyArgs: []string{"debug", "tenant", tenantID, "--single-node"},
+			badArgCases: [][]string{
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "tenant"},
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "tenant", tenantID, "--shard", "0"},
+				{"--node-addr", healthyAddr, "--auth-token", token, "debug", "tenant", "--tenant", "a", "b"},
+				{"debug", "tenant", tenantID}, // missing target
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "tenant", tenantID, "--single-node"},
+		},
+		{
+			name:        "debug_reports",
+			healthyArgs: []string{"debug", "reports"},
+			badArgCases: [][]string{
+				{"debug", "reports"}, // missing --node-addr / --seeds
+			},
+			unreachableCmd: []string{"debug", "--timeout", "400ms", "reports"},
+		},
+	}
+
+	for _, sc := range subcommands {
+		t.Run(sc.name, func(t *testing.T) {
+			// Healthy node: text mode -> exit 0.
+			textArgs := append([]string{"--node-addr", healthyAddr, "--auth-token", token}, sc.healthyArgs...)
+			out, code, err := runStatestoreCLI(t, textArgs...)
+			require.NoError(t, err, "healthy text args=%v out=%s", textArgs, out)
+			require.Equal(t, 0, code)
+			require.NotEmpty(t, out)
+
+			// Healthy node: JSON mode -> exit 0 and valid JSON.
+			jsonArgs := append([]string{"--node-addr", healthyAddr, "--auth-token", token, "--json"}, sc.healthyArgs...)
+			out, code, err = runStatestoreCLI(t, jsonArgs...)
+			require.NoError(t, err, "healthy json args=%v out=%s", jsonArgs, out)
+			require.Equal(t, 0, code)
+			require.True(t, json.Valid([]byte(out)), "expected valid JSON for %v, got:\n%s", jsonArgs, out)
+
+			// Bad arguments -> exit 2.
+			for _, badArgs := range sc.badArgCases {
+				_, code, err = runStatestoreCLI(t, badArgs...)
+				require.Error(t, err, "bad args=%v should fail", badArgs)
+				require.Equal(t, 2, code, "bad args=%v exit code", badArgs)
+			}
+
+			// Unreachable node -> non-zero exit.
+			unreachArgs := append([]string{"--node-addr", unreachableAddr}, sc.unreachableCmd...)
+			_, code, err = runStatestoreCLI(t, unreachArgs...)
+			require.Error(t, err, "unreachable args=%v should fail", unreachArgs)
+			require.NotEqual(t, 0, code, "unreachable args=%v must return non-zero exit", unreachArgs)
+
+			// Auth failure (missing token against auth-enabled store) -> non-zero exit.
+			unauthArgs := append([]string{"--node-addr", healthyAddr}, sc.unreachableCmd...)
+			_, code, err = runStatestoreCLI(t, unauthArgs...)
+			require.Error(t, err, "unauthenticated args=%v should fail", unauthArgs)
+			require.NotEqual(t, 0, code, "unauthenticated args=%v must return non-zero exit", unauthArgs)
+		})
+	}
+
+	// Not-ready node: debug ready exits with code 1 in both text and JSON modes.
+	t.Run("debug_ready_not_ready", func(t *testing.T) {
+		out, code, err := runStatestoreCLI(t, "--node-addr", notReadyAddr, "debug", "ready")
+		require.Error(t, err)
+		require.Equal(t, 1, code)
+		require.Contains(t, out, "matrix-not-ready is not ready")
+
+		out, code, err = runStatestoreCLI(t, "--node-addr", notReadyAddr, "--json", "debug", "ready")
+		require.Error(t, err)
+		require.Equal(t, 1, code)
+		require.True(t, json.Valid([]byte(out)), "not-ready JSON output must be valid JSON:\n%s", out)
+		var resp admin.ReadyResponse
+		require.NoError(t, json.Unmarshal([]byte(out), &resp))
+		require.False(t, resp.Ready)
+		require.Equal(t, "matrix-not-ready", resp.NodeID)
+	})
+}

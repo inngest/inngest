@@ -490,8 +490,9 @@ func TestDebugHTTPAuthAndDisable(t *testing.T) {
 		require.NoError(t, resp.Body.Close())
 	}
 
-	// Negative security tests: all 8 /debug/* endpoints and /debug/pprof/ return
-	// 401 Unauthorized JSON with WWW-Authenticate: Bearer on missing or invalid tokens.
+	// Negative security tests: all 8 /debug/* endpoints and all /debug/pprof/*
+	// subpaths return 401 Unauthorized JSON with WWW-Authenticate: Bearer on
+	// missing or invalid tokens.
 	invalidHeaders := []struct {
 		name    string
 		headers map[string]string
@@ -502,7 +503,19 @@ func TestDebugHTTPAuthAndDisable(t *testing.T) {
 		{name: "non-bearer-scheme", headers: map[string]string{"Authorization": "Basic dGVzdDp0ZXN0"}},
 		{name: "wrong-custom-header", headers: map[string]string{"X-Statestore-Auth-Token": "wrong-secret"}},
 	}
-	protectedPaths := append(append([]string(nil), debugPaths...), "/debug/pprof/")
+	pprofPositivePaths := []string{
+		"/debug/pprof/",
+		"/debug/pprof/cmdline",
+		"/debug/pprof/symbol",
+		"/debug/pprof/heap",
+		"/debug/pprof/goroutine",
+	}
+	pprofNegativePaths := append(
+		append([]string(nil), pprofPositivePaths...),
+		"/debug/pprof/profile",
+		"/debug/pprof/trace",
+	)
+	protectedPaths := append(append([]string(nil), debugPaths...), pprofNegativePaths...)
 	for _, tc := range invalidHeaders {
 		for _, p := range protectedPaths {
 			resp := doReq(p, tc.headers)
@@ -517,7 +530,8 @@ func TestDebugHTTPAuthAndDisable(t *testing.T) {
 	}
 
 	// Positive auth tests: primary and rotated AcceptedAuthTokens work via both
-	// Authorization: Bearer and X-Statestore-Auth-Token on all 8 /debug/* endpoints.
+	// Authorization: Bearer and X-Statestore-Auth-Token on all 8 /debug/* endpoints
+	// and all fast /debug/pprof/* subpaths.
 	validHeaders := []struct {
 		name    string
 		headers map[string]string
@@ -532,6 +546,11 @@ func TestDebugHTTPAuthAndDisable(t *testing.T) {
 			resp := doReq(p, tc.headers)
 			require.Equal(t, http.StatusOK, resp.StatusCode, "%s GET %s", tc.name, p)
 			require.Equal(t, "application/json", resp.Header.Get("Content-Type"), "%s GET %s", tc.name, p)
+			require.NoError(t, resp.Body.Close())
+		}
+		for _, p := range pprofPositivePaths {
+			resp := doReq(p, tc.headers)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "%s GET %s", tc.name, p)
 			require.NoError(t, resp.Body.Close())
 		}
 	}
