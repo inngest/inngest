@@ -1310,7 +1310,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 				// Deliver the verified commit watermark even when the new batch
 				// cannot enter a full overlay so already-durable records on
 				// this follower can drain and clear overlay space.
-				if verifiedCommit := f.commitLimitLocked(batch); verifiedCommit > f.store.CommittedLSN() {
+				if verifiedCommit := f.commitLimitLocked(batch); verifiedCommit > f.store.CommittedLSN() || verifiedCommit > f.appliedLSN {
 					_ = f.store.ApplyReplicatedWithCommit(nil, verifiedCommit)
 				}
 				f.appliedLSN = f.store.AppliedLSN()

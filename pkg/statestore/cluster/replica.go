@@ -2878,13 +2878,30 @@ func (r *Replica) ExecuteTransferPrimary(ctx context.Context, toNodeID string, e
 		}
 		return ErrReplicaClosed
 	}
-	// Wait for the control event loop to deliver the transfer outcome (including
-	// any pre-fence unwind triggered by caller ctx cancellation).
+	// Wait for the control event loop to deliver the transfer outcome. When the
+	// caller cancels ctx, allow a brief grace for fast in-process pre-fence
+	// unwind so pre-fence callers observe the restored primary state without
+	// blocking on post-fence restore retries or slow RPCs.
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	select {
 	case err := <-replyCh:
 		return err
 	case <-r.evStopCh:
 		return ErrReplicaClosed
+	case <-ctxDone:
+		timer := time.NewTimer(10 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case err := <-replyCh:
+			return err
+		case <-r.evStopCh:
+			return ErrReplicaClosed
+		case <-timer.C:
+			return ctx.Err()
+		}
 	}
 }
 
@@ -2974,11 +2991,25 @@ func (r *Replica) runTransferTask(
 	}
 	defer releaseTransferTask()
 
-	replied := false
+	var replyOnce sync.Once
 	replyCaller := func(err error) {
-		if !replied {
-			replied = true
+		replyOnce.Do(func() {
 			replyCh <- err
+		})
+	}
+	restoreAbort := func(maxTransferEpoch uint64, abortErr error) {
+		if callerCtx != nil {
+			if callerCtx.Err() != nil {
+				replyCaller(abortErr)
+			} else {
+				stopWatch := context.AfterFunc(callerCtx, func() {
+					replyCaller(callerCtx.Err())
+				})
+				defer stopWatch()
+			}
+		}
+		if r.restoreAfterTransferAbort(opID, opCtx, curTerm, maxTransferEpoch, abortErr, func() { replyCaller(abortErr) }) {
+			taskReleased = true
 		}
 	}
 
@@ -3048,9 +3079,8 @@ func (r *Replica) runTransferTask(
 		// Fence marks the store fenced before flushing the WAL; route a flush
 		// failure through the fenced abort/restore path so the primary never
 		// remains stuck in ModePrimary with a fenced store.
-		if r.enterFencedTransferFollower(opID, curTerm, committedLSN) &&
-			r.restoreAfterTransferAbort(opID, opCtx, curTerm, 0, err, func() { replyCaller(err) }) {
-			taskReleased = true
+		if r.enterFencedTransferFollower(opID, curTerm, committedLSN) {
+			restoreAbort(0, err)
 		}
 		releaseTransferTask()
 		replyCaller(err)
@@ -3064,9 +3094,8 @@ func (r *Replica) runTransferTask(
 			if flushErr := rep.FlushPeersUpTo(flushCtx, committedLSN); flushErr != nil {
 				// the store is fenced.  revoke the lease and step down, then
 				// restore only if the table confirms this primary.
-				if r.enterFencedTransferFollower(opID, curTerm, committedLSN) &&
-					r.restoreAfterTransferAbort(opID, opCtx, curTerm, 0, flushErr, func() { replyCaller(flushErr) }) {
-					taskReleased = true
+				if r.enterFencedTransferFollower(opID, curTerm, committedLSN) {
+					restoreAbort(0, flushErr)
 				}
 				releaseTransferTask()
 				replyCaller(flushErr)
@@ -3080,7 +3109,7 @@ func (r *Replica) runTransferTask(
 	sim.BuggifyYield("replica.transfer.before_enter_follower")
 	if !r.enterFencedTransferFollower(opID, curTerm, committedLSN) {
 		releaseTransferTask()
-		replyCh <- ErrTermStale
+		replyCaller(ErrTermStale)
 		return
 	}
 
@@ -3119,7 +3148,7 @@ func (r *Replica) runTransferTask(
 		}
 		if sr.Primary != r.nodeID || sr.Term != curTerm {
 			releaseTransferTask()
-			replyCh <- ErrTermStale
+			replyCaller(ErrTermStale)
 			return
 		}
 		if !slices.Contains(sr.InSync, toNodeID) {
@@ -3158,7 +3187,7 @@ func (r *Replica) runTransferTask(
 			if curTbl != nil {
 				if curSR, has := curTbl.Shard(r.shardID); !has || curSR.Term != curTerm || curSR.Primary != r.nodeID {
 					releaseTransferTask()
-					replyCh <- ErrTermStale
+					replyCaller(ErrTermStale)
 					return
 				} else if attempt < 3 && slices.Contains(curSR.InSync, toNodeID) {
 					if sleepErr := sleepClock(taskCtx, r.cfg.Clock, 10*time.Millisecond); sleepErr != nil {
@@ -3176,9 +3205,7 @@ func (r *Replica) runTransferTask(
 	// the transfer did not commit, or its outcome is not known.  a rejection,
 	// an ambiguous error and a cancelled caller all go to the table, which
 	// decides if this node restores itself.
-	if r.restoreAfterTransferAbort(opID, opCtx, curTerm, maxTransferEpoch, lastErr, func() { replyCaller(lastErr) }) {
-		taskReleased = true
-	}
+	restoreAbort(maxTransferEpoch, lastErr)
 	releaseTransferTask()
 	replyCaller(lastErr)
 }

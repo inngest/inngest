@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -161,17 +162,19 @@ type Controller struct {
 	coord Coordinator
 	cfg   ControllerConfig
 
-	mu                    sync.Mutex
-	slowPrimarySince      map[uint32]termTimer
-	initPrimarySince      map[uint32]termTimer
-	unhealthyPrimarySince map[uint32]termTimer
-	slowFollowerSince     map[shardNodeKey]slowFollowerTimer
-	shrinkHistory         map[string][]time.Duration
-	lastShrinkAt          map[shardNodeKey]time.Duration
-	nodeDeadSince         map[string]time.Duration
-	kindHealthySince      map[ShardKind]time.Duration
-	lastRebalanceAt       time.Duration
-	hasRebalanced         bool
+	mu                      sync.Mutex
+	slowPrimarySince        map[uint32]termTimer
+	initPrimarySince        map[uint32]termTimer
+	unhealthyPrimarySince   map[uint32]termTimer
+	slowFollowerSince       map[shardNodeKey]slowFollowerTimer
+	shrinkHistory           map[string][]time.Duration
+	lastShrinkAt            map[shardNodeKey]time.Duration
+	nodeDeadSince           map[string]time.Duration
+	kindHealthySince        map[ShardKind]time.Duration
+	lastRebalanceAt         time.Duration
+	hasRebalanced           bool
+	lastRebalanceShardID    uint32
+	lastRebalanceTargetTerm uint64
 
 	running bool
 	cancel  context.CancelFunc
@@ -343,8 +346,41 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 	}
 
+	const stepSyncRPCBudget = 2 * time.Second
+	stepStart := nowMono
+	syncBudgetExceeded := func() bool {
+		return c.cfg.Clock.MonoNow()-stepStart >= stepSyncRPCBudget
+	}
+	var failedSyncNodes map[string]struct{}
+	markFailedSyncNode := func(nodeID string, err error) {
+		if nodeID == "" || err == nil {
+			return
+		}
+		if errors.Is(err, ErrTermStale) ||
+			errors.Is(err, ErrEpochMismatch) ||
+			errors.Is(err, ErrTransferInProgress) ||
+			errors.Is(err, ErrInvalidCommand) ||
+			errors.Is(err, ErrNotPrimary) {
+			return
+		}
+		if failedSyncNodes == nil {
+			failedSyncNodes = make(map[string]struct{}, 2)
+		}
+		failedSyncNodes[nodeID] = struct{}{}
+	}
+	nodeSyncFailed := func(nodeID string) bool {
+		if failedSyncNodes == nil {
+			return false
+		}
+		_, failed := failedSyncNodes[nodeID]
+		return failed
+	}
+
 	// Latency-triggered slow follower ShrinkInSync (gated by circuit breaker).
 	for _, shardID := range sortedShardIDs(t) {
+		if syncBudgetExceeded() {
+			break
+		}
 		shard := t.Shards[shardID]
 		if shard.Primary == "" || shard.MinCommittedTerm != shard.Term || len(shard.InSync) <= 1 || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !t.IsPrimaryBootCurrent(shardID) || !c.reportBootMatches(t, reports, shard.Primary) {
 			continue
@@ -397,10 +433,17 @@ func (c *Controller) Step(ctx context.Context) error {
 					if c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) && c.AllowLatencyShrink(t, shard.ShardID, followerID, nowMono) {
 						var shrinkErr error
 						if c.cfg.PrimaryShrinkFunc != nil {
+							if syncBudgetExceeded() || nodeSyncFailed(shard.Primary) {
+								break
+							}
 							shrinkErr = c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, shard.ShardID, followerID, shard.Term, shard.Epoch)
+							if shrinkErr != nil {
+								markFailedSyncNode(shard.Primary, shrinkErr)
+							}
 							if shrinkErr == nil && c.RecordSlowShrink(followerID, shard.ShardID, nowMono) {
 								if curTbl := c.coord.Table(); curTbl != nil {
-									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegraded(curTbl, followerID) {
+									curReports := c.coord.LatestReports()
+									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
 										_, _ = c.coord.Propose(ctx, Command{
 											Type:     CmdSetNodeDegraded,
 											NodeID:   followerID,
@@ -428,6 +471,9 @@ func (c *Controller) Step(ctx context.Context) error {
 						} else if ctx.Err() != nil {
 							return ctx.Err()
 						}
+						if syncBudgetExceeded() {
+							break
+						}
 					}
 				}
 			} else {
@@ -438,8 +484,15 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 	}
 
+	if syncBudgetExceeded() {
+		return nil
+	}
+
 	// Slow primary detection -> zero-RF-dip TransferPrimary.
 	for _, shardID := range sortedShardIDs(t) {
+		if syncBudgetExceeded() {
+			break
+		}
 		shard := t.Shards[shardID]
 		if shard.Primary == "" || shard.MinCommittedTerm < shard.Term || !c.isNodeLive(t, reports, shard.Primary, nowMono) {
 			c.mu.Lock()
@@ -473,6 +526,9 @@ func (c *Controller) Step(ctx context.Context) error {
 			continue
 		}
 		if c.cfg.TransferPrimaryFunc != nil {
+			if nodeSyncFailed(shard.Primary) {
+				continue
+			}
 			if err := c.cfg.TransferPrimaryFunc(ctx, shard.Primary, shard.ShardID, target, shard.Term); err == nil {
 				c.mu.Lock()
 				delete(c.slowPrimarySince, shardID)
@@ -484,6 +540,11 @@ func (c *Controller) Step(ctx context.Context) error {
 				}
 			} else if ctx.Err() != nil {
 				return ctx.Err()
+			} else {
+				markFailedSyncNode(shard.Primary, err)
+			}
+			if syncBudgetExceeded() {
+				break
 			}
 			continue
 		}
@@ -513,9 +574,16 @@ func (c *Controller) Step(ctx context.Context) error {
 		}
 	}
 
+	if syncBudgetExceeded() {
+		return nil
+	}
+
 	// Planned RF+1 replica moves for degraded, draining, removed, or long-dead
 	// nodes (past ReplaceAfter).
 	for _, shardID := range sortedShardIDs(t) {
+		if syncBudgetExceeded() {
+			break
+		}
 		shard := t.Shards[shardID]
 		unhealthy := c.replicasNeedingReplacement(t, shard, nowMono)
 		if len(unhealthy) == 0 {
@@ -568,13 +636,23 @@ func (c *Controller) Step(ctx context.Context) error {
 			if c.cfg.PrimaryShrinkFunc == nil {
 				continue
 			}
+			if nodeSyncFailed(shard.Primary) {
+				continue
+			}
 			if err := c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, cmd.ShardID, cmd.NodeID, shard.Term, shard.Epoch); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				markFailedSyncNode(shard.Primary, err)
+				if syncBudgetExceeded() {
+					break
+				}
 				continue
 			}
 			t = c.coord.Table()
+			if syncBudgetExceeded() {
+				break
+			}
 			continue
 		}
 		if cmd.Type == CmdTransferPrimary {
@@ -584,6 +662,9 @@ func (c *Controller) Step(ctx context.Context) error {
 				}
 			}
 			if c.cfg.TransferPrimaryFunc != nil {
+				if nodeSyncFailed(cmd.FromNode) {
+					continue
+				}
 				if err := c.cfg.TransferPrimaryFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ToNode, shard.Term); err == nil {
 					c.mu.Lock()
 					delete(c.initPrimarySince, cmd.ShardID)
@@ -595,6 +676,11 @@ func (c *Controller) Step(ctx context.Context) error {
 					}
 				} else if ctx.Err() != nil {
 					return ctx.Err()
+				} else {
+					markFailedSyncNode(cmd.FromNode, err)
+				}
+				if syncBudgetExceeded() {
+					break
 				}
 				continue
 			}
@@ -617,6 +703,10 @@ func (c *Controller) Step(ctx context.Context) error {
 		} else if ctx.Err() != nil {
 			return ctx.Err()
 		}
+	}
+
+	if syncBudgetExceeded() {
+		return nil
 	}
 
 	// Periodic primary rebalancing: once a shard-kind pool is fully healthy
@@ -980,18 +1070,33 @@ func (c *Controller) antiFlapHealthyLatencyUS(kind ShardKind) uint64 {
 
 // CanMarkNodeDegraded reports whether marking nodeID degraded leaves a strict
 // majority of active (non-removed, non-draining) nodes healthy both cluster-wide
-// and within every shard-kind pool served by nodeID.
+// and within every shard-kind pool served by nodeID. When live coordinator
+// reports are available, dead or silent nodes are not counted as healthy.
 func (c *Controller) CanMarkNodeDegraded(t *Table, nodeID string) bool {
-	return c.canMarkNodeDegraded(t, nodeID)
+	if c.coord != nil {
+		if reports := c.coord.LatestReports(); len(reports) > 0 {
+			return c.canMarkNodeDegradedLive(t, reports, c.cfg.Clock.MonoNow(), nodeID)
+		}
+	}
+	return c.canMarkNodeDegradedLive(t, nil, 0, nodeID)
 }
 
-// canMarkNodeDegraded reports whether marking nodeID degraded leaves a strict
-// majority of active (non-removed, non-draining) nodes healthy and non-degraded
-// both globally and within every active shard-kind pool served by nodeID. This
-// prevents a latency event from cascade-quarantining an entire dedicated shard
-// pool (for example, a smaller KV pool in a mixed-pool cluster) and permanently
-// wedging ISR expansion or replica replacement.
-func (c *Controller) canMarkNodeDegraded(t *Table, nodeID string) bool {
+// CanMarkNodeDegradedWithReports reports whether marking nodeID degraded leaves
+// a strict majority of active (non-removed, non-draining) nodes live and
+// non-degraded both cluster-wide and within every shard-kind pool served by
+// nodeID, evaluating liveness against reports at nowMono.
+func (c *Controller) CanMarkNodeDegradedWithReports(t *Table, reports map[string]NodeReportState, nowMono time.Duration, nodeID string) bool {
+	return c.canMarkNodeDegradedLive(t, reports, nowMono, nodeID)
+}
+
+// canMarkNodeDegradedLive reports whether marking nodeID degraded leaves a
+// strict majority of active (non-removed, non-draining) nodes healthy, live
+// (when reports != nil), and non-degraded both globally and within every active
+// shard-kind pool served by nodeID. This prevents a latency event from
+// cascade-quarantining an entire dedicated shard pool (for example, a smaller
+// KV pool in a mixed-pool cluster or a 3-node pool with one dead peer) and
+// permanently wedging ISR expansion or replica replacement.
+func (c *Controller) canMarkNodeDegradedLive(t *Table, reports map[string]NodeReportState, nowMono time.Duration, nodeID string) bool {
 	if t == nil {
 		return false
 	}
@@ -999,18 +1104,27 @@ func (c *Controller) canMarkNodeDegraded(t *Table, nodeID string) bool {
 	if !ok || target.Removed || target.Drain || target.Degraded {
 		return false
 	}
+	isRemainingHealthy := func(n NodeRow) bool {
+		if n.ID == nodeID || n.Degraded {
+			return false
+		}
+		if reports != nil {
+			return c.isNodeLive(t, reports, n.ID, nowMono)
+		}
+		return true
+	}
 	totalActive := 0
-	healthyCount := 0
+	remainingHealthy := 0
 	for _, n := range t.Nodes {
 		if n.Removed || n.Drain {
 			continue
 		}
 		totalActive++
-		if !n.Degraded {
-			healthyCount++
+		if isRemainingHealthy(n) {
+			remainingHealthy++
 		}
 	}
-	if totalActive <= 1 || healthyCount-1 < totalActive/2+1 {
+	if totalActive <= 1 || remainingHealthy < totalActive/2+1 {
 		return false
 	}
 
@@ -1037,17 +1151,17 @@ func (c *Controller) canMarkNodeDegraded(t *Table, nodeID string) bool {
 
 	for _, kind := range kindsToCheck[:nKinds] {
 		poolActive := 0
-		poolHealthy := 0
+		poolRemainingHealthy := 0
 		for _, n := range t.Nodes {
 			if n.Removed || n.Drain || !n.ShardKinds.Accepts(kind) {
 				continue
 			}
 			poolActive++
-			if !n.Degraded {
-				poolHealthy++
+			if isRemainingHealthy(n) {
+				poolRemainingHealthy++
 			}
 		}
-		if poolActive <= 1 || poolHealthy-1 < poolActive/2+1 {
+		if poolActive <= 1 || poolRemainingHealthy < poolActive/2+1 {
 			return false
 		}
 	}
@@ -1352,7 +1466,8 @@ func (c *Controller) ProposeLatencyShrink(
 
 	if c.RecordSlowShrink(followerID, shardID, nowMono) {
 		if curTbl := c.coord.Table(); curTbl != nil {
-			if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegraded(curTbl, followerID) {
+			curReports := c.coord.LatestReports()
+			if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
 				_, _ = c.coord.Propose(ctx, Command{
 					Type:     CmdSetNodeDegraded,
 					NodeID:   followerID,
@@ -1637,6 +1752,8 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 func (c *Controller) clearRebalanceHealth() {
 	c.mu.Lock()
 	clear(c.kindHealthySince)
+	c.lastRebalanceShardID = 0
+	c.lastRebalanceTargetTerm = 0
 	c.mu.Unlock()
 }
 
@@ -1672,6 +1789,8 @@ func (c *Controller) rebalancePrimaries(
 		chosenToC   int
 	)
 
+	const rebalanceConfirmGrace = 5 * time.Second
+
 	c.mu.Lock()
 	canTransferNow := !c.hasRebalanced || nowMono-c.lastRebalanceAt >= c.cfg.PrimaryRebalanceInterval
 
@@ -1682,8 +1801,23 @@ func (c *Controller) rebalancePrimaries(
 			continue
 		}
 		allHealthy := true
+		pendingConfirm := false
 		for _, sh := range shards {
-			if sh.Primary == "" || sh.MinCommittedTerm < sh.Term ||
+			// Allow the single shard just transferred by the rebalancer a brief
+			// grace window to confirm its new term barrier without resetting the
+			// pool-wide settle timer back to PrimaryRebalanceSettle.
+			inConfirmGrace := c.hasRebalanced &&
+				c.lastRebalanceShardID == sh.ShardID &&
+				c.lastRebalanceTargetTerm == sh.Term &&
+				nowMono-c.lastRebalanceAt < rebalanceConfirmGrace
+			if sh.MinCommittedTerm < sh.Term {
+				if !inConfirmGrace {
+					allHealthy = false
+					break
+				}
+				pendingConfirm = true
+			}
+			if sh.Primary == "" ||
 				len(sh.Replicas) != t.RF || len(sh.InSync) < t.RF ||
 				!c.isNodeLive(t, reports, sh.Primary, nowMono) {
 				allHealthy = false
@@ -1698,13 +1832,15 @@ func (c *Controller) rebalancePrimaries(
 				allHealthy = false
 				break
 			}
-			if _, ok := c.initPrimarySince[sh.ShardID]; ok {
-				allHealthy = false
-				break
-			}
-			if _, ok := c.unhealthyPrimarySince[sh.ShardID]; ok {
-				allHealthy = false
-				break
+			if !inConfirmGrace {
+				if _, ok := c.initPrimarySince[sh.ShardID]; ok {
+					allHealthy = false
+					break
+				}
+				if _, ok := c.unhealthyPrimarySince[sh.ShardID]; ok {
+					allHealthy = false
+					break
+				}
 			}
 		}
 		if !allHealthy {
@@ -1716,7 +1852,7 @@ func (c *Controller) rebalancePrimaries(
 			c.kindHealthySince[kind] = nowMono
 			continue
 		}
-		if !canTransferNow || nowMono-since < c.cfg.PrimaryRebalanceSettle {
+		if pendingConfirm || !canTransferNow || nowMono-since < c.cfg.PrimaryRebalanceSettle {
 			continue
 		}
 
@@ -1767,10 +1903,21 @@ func (c *Controller) rebalancePrimaries(
 
 	if c.cfg.TransferPrimaryFunc != nil {
 		err := c.cfg.TransferPrimaryFunc(ctx, chosenShard.Primary, chosenShard.ShardID, chosenTo, chosenShard.Term)
+		var targetTerm uint64
+		if err == nil {
+			targetTerm = chosenShard.Term + 1
+			if curTbl := c.coord.Table(); curTbl != nil {
+				if curSh, ok := curTbl.Shard(chosenShard.ShardID); ok && curSh.Term > chosenShard.Term {
+					targetTerm = curSh.Term
+				}
+			}
+		}
 		c.mu.Lock()
 		c.lastRebalanceAt = nowMono
 		c.hasRebalanced = true
 		if err == nil {
+			c.lastRebalanceShardID = chosenShard.ShardID
+			c.lastRebalanceTargetTerm = targetTerm
 			delete(c.slowPrimarySince, chosenShard.ShardID)
 			delete(c.initPrimarySince, chosenShard.ShardID)
 			delete(c.unhealthyPrimarySince, chosenShard.ShardID)
@@ -1782,7 +1929,7 @@ func (c *Controller) rebalancePrimaries(
 		return nil
 	}
 
-	_, err := c.coord.Propose(ctx, Command{
+	next, err := c.coord.Propose(ctx, Command{
 		Type:            CmdTransferPrimary,
 		ShardID:         chosenShard.ShardID,
 		ExpectedEpoch:   chosenShard.Epoch,
@@ -1793,10 +1940,21 @@ func (c *Controller) rebalancePrimaries(
 		ToNode:          chosenTo,
 		CandidateBootID: t.Nodes[chosenTo].BootID,
 	})
+	var targetTerm uint64
+	if err == nil {
+		targetTerm = chosenShard.Term + 1
+		if next != nil {
+			if curSh, ok := next.Shard(chosenShard.ShardID); ok && curSh.Term > chosenShard.Term {
+				targetTerm = curSh.Term
+			}
+		}
+	}
 	c.mu.Lock()
 	c.lastRebalanceAt = nowMono
 	c.hasRebalanced = true
 	if err == nil {
+		c.lastRebalanceShardID = chosenShard.ShardID
+		c.lastRebalanceTargetTerm = targetTerm
 		delete(c.slowPrimarySince, chosenShard.ShardID)
 		delete(c.initPrimarySince, chosenShard.ShardID)
 		delete(c.unhealthyPrimarySince, chosenShard.ShardID)

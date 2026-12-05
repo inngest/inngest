@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -603,15 +604,25 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 	flappyNode := s.Replicas[1]
 	flappyBoot := coord.Table().Nodes[flappyNode].BootID
 	reportPrimary := func() {
-		curShard, _ := coord.Table().Shard(s.ShardID)
-		_, rErr := coord.Report(ctx, cluster.NodeReport{
-			NodeID: curShard.Primary,
-			BootID: curShard.PrimaryBootID,
-			Shards: map[uint32]cluster.ShardReport{
-				curShard.ShardID: {ShardID: curShard.ShardID, Term: curShard.Term, Role: "primary", Open: true},
-			},
-		})
-		require.NoError(t, rErr)
+		tbl := coord.Table()
+		curShard, _ := tbl.Shard(s.ShardID)
+		for _, n := range tbl.Nodes {
+			if n.ID == flappyNode {
+				continue
+			}
+			var shards map[uint32]cluster.ShardReport
+			if n.ID == curShard.Primary {
+				shards = map[uint32]cluster.ShardReport{
+					curShard.ShardID: {ShardID: curShard.ShardID, Term: curShard.Term, Role: "primary", Open: true},
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
 	}
 	reportPrimary()
 
@@ -2146,4 +2157,620 @@ func TestPeriodicPrimaryRebalanceHysteresisAndSafetyGates(t *testing.T) {
 		reportAll(false)
 		require.NoError(t, ctrlDisabled.Step(ctx))
 	}
+}
+
+func TestCanMarkNodeDegradedCountsDeadNodeAsUnhealthy(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+
+	nodes := []cluster.NodeRow{
+		{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+		{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+		{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+		{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+		{ID: "r5", Addr: "r5:9001", AZ: "az-b", BootID: "br5", Voter: true, ShardKinds: runOnly},
+		{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+		{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+		{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 4,
+		NumKVShards:  6,
+	})
+	require.NoError(t, err)
+
+	for sid, sh := range coord.Table().Shards {
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	const nodeDeadAfter = 10 * time.Second
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		NodeDeadAfter:          nodeDeadAfter,
+		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapMaxShrinks:     2,
+		AntiFlapCooldown:       5 * time.Second,
+	})
+
+	reportLive := func(tick uint64, deadID string, slowFollower string, slowAckUS uint64) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			if n.ID == deadID {
+				continue
+			}
+			shards := make(map[uint32]cluster.ShardReport)
+			for sid, sh := range tbl.Shards {
+				if !slices.Contains(sh.Replicas, n.ID) {
+					continue
+				}
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == slowFollower {
+							acks[peer] = slowAckUS
+						} else {
+							acks[peer] = 2_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				} else {
+					shards[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Term:            sh.Term,
+						Role:            "follower",
+						DurableLSN:      tick * 100,
+						CommittedLSN:    tick * 100,
+						AppliedLSN:      tick * 100,
+						LocalApplyP99US: 2_000,
+					}
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// All nodes report initially, then k3 goes silent past NodeDeadAfter
+	// (still !Degraded, !Removed, !Drain in the table).
+	reportLive(1, "", "", 0)
+	require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "with all 3 KV nodes live, degrading k2 is allowed")
+
+	clk.Advance(nodeDeadAfter + time.Second)
+	reportLive(2, "k3", "k2", 800_000)
+
+	k3Row, ok := coord.Table().Node("k3")
+	require.True(t, ok)
+	require.False(t, k3Row.Degraded)
+	require.False(t, k3Row.Removed)
+	require.False(t, k3Row.Drain)
+
+	// Because k3 is dead/silent, degrading k2 (or k1) would leave only 1 live
+	// healthy KV node (RF=1 wedge) and MUST be blocked.
+	require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "dead k3 must not count as healthy")
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k2"))
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k1"))
+	// Marking the already-dead k3 itself degraded still leaves 2/3 live healthy KV nodes ({k1, k2}).
+	require.True(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k3"))
+
+	// Even if k2 crosses AntiFlapMaxShrinks via ProposeLatencyShrink and Step
+	// while k3 is dead, k2 must NOT be marked Degraded.
+	shrunkK2 := 0
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		if sh.Primary == "k1" && slices.Contains(sh.InSync, "k2") {
+			if err := ctrl.ProposeLatencyShrink(ctx, sid, "k2", sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch); err == nil {
+				shrunkK2++
+			}
+			if shrunkK2 >= 2 {
+				break
+			}
+		}
+	}
+	require.GreaterOrEqual(t, shrunkK2, 2, "expected >=2 latency shrinks on k2 to cross AntiFlapMaxShrinks")
+
+	for tick := uint64(3); tick <= 18; tick++ {
+		clk.Advance(time.Second)
+		reportLive(tick, "k3", "k2", 800_000)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	k1Row, _ := coord.Table().Node("k1")
+	k2Row, _ := coord.Table().Node("k2")
+	require.False(t, k1Row.Degraded, "k1 must stay non-degraded")
+	require.False(t, k2Row.Degraded, "k2 must NOT be auto-degraded while k3 is dead/silent")
+
+	// Once k3 recovers and reports live again, degrading k2 is allowed again.
+	clk.Advance(time.Second)
+	reportLive(19, "", "", 0)
+	require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "recovered live k3 restores 3/3 KV health")
+}
+
+func TestControllerStepBoundsStalledTransferSoPlanElectRuns(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9301", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "127.0.0.1:9302", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "127.0.0.1:9303", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 16,
+	})
+	require.NoError(t, err)
+
+	// Confirm term barriers and place 12 primaries on n1 and 4 primaries on n3.
+	n1Shards := make([]uint32, 0, 12)
+	n3Shards := make([]uint32, 0, 4)
+	for i, sid := range coord.Table().RunShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+
+		targetPrimary := "n1"
+		if i >= 12 {
+			targetPrimary = "n3"
+			n3Shards = append(n3Shards, sid)
+		} else {
+			n1Shards = append(n1Shards, sid)
+		}
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != targetPrimary {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          targetPrimary,
+				CandidateBootID: bootByID[targetPrimary],
+			})
+			require.NoError(t, err)
+			sh, _ = coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+	require.Len(t, n1Shards, 12)
+	require.Len(t, n3Shards, 4)
+
+	const nodeDeadAfter = 10 * time.Second
+	var stalledTransferCalls atomic.Int32
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                   clk,
+		NodeDeadAfter:           nodeDeadAfter,
+		SlowPrimaryDuration:     5 * time.Second,
+		DisablePrimaryRebalance: true,
+		TransferPrimaryFunc: func(_ context.Context, fromNodeID string, _ uint32, _ string, _ uint64) error {
+			if fromNodeID == "n1" {
+				stalledTransferCalls.Add(1)
+				// Simulate a 5s RPC timeout against a blackholed/stalled primary.
+				clk.Advance(5 * time.Second)
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+	})
+
+	reportNodes := func(includeN3 bool, n1Slow bool) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			if n.ID == "n3" && !includeN3 {
+				continue
+			}
+			shards := make(map[uint32]cluster.ShardReport, len(tbl.RunShardIDs))
+			for _, sid := range tbl.RunShardIDs {
+				sh, _ := tbl.Shard(sid)
+				role := "follower"
+				if sh.Primary == n.ID {
+					role = "primary"
+				}
+				lat := uint64(500)
+				if n.ID == "n1" && n1Slow && sh.Primary == "n1" {
+					lat = 50_000 // > SlowPrimaryThresholdUS (10ms)
+				}
+				shards[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					LastTerm:        sh.Term,
+					Role:            role,
+					Open:            sh.Primary == n.ID,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: lat,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// Arm slowPrimarySince on all 12 n1 primaries.
+	reportNodes(true, true)
+	require.NoError(t, ctrl.Step(ctx))
+	require.Zero(t, stalledTransferCalls.Load())
+
+	// Cross SlowPrimaryDuration: Step must bound stalled transfers on n1 to a
+	// single timed-out RPC rather than stalling across all 12 shards serially.
+	clk.Advance(6 * time.Second)
+	reportNodes(true, true)
+	beforeMono := clk.MonoNow()
+	require.NoError(t, ctrl.Step(ctx))
+	require.Equal(t, int32(1), stalledTransferCalls.Load(), "Step must not serially invoke TransferPrimaryFunc across all 12 stalled shards")
+	require.Equal(t, 5*time.Second, clk.MonoNow()-beforeMono, "Step must yield after the first stalled transfer exceeds the per-step budget")
+
+	// Now kill n3 (no live reports past NodeDeadAfter) while n1 still has 12
+	// stalled slow primaries. The next Step must run PlanElect first and fail
+	// over all 4 n3 shards immediately while still bounding n1's stalled RPCs.
+	clk.Advance(nodeDeadAfter + time.Second)
+	reportNodes(false, true)
+	stalledTransferCalls.Store(0)
+	require.NoError(t, ctrl.Step(ctx))
+
+	for _, sid := range n3Shards {
+		sh, ok := coord.Table().Shard(sid)
+		require.True(t, ok)
+		require.NotEqual(t, "n3", sh.Primary, "PlanElect must fail over dead primary n3 on shard %d despite n1's stalled transfers", sid)
+	}
+	require.LessOrEqual(t, stalledTransferCalls.Load(), int32(1), "stalled primary transfers must remain bounded to at most 1 RPC per Step")
+}
+
+func TestPeriodicPrimaryRebalancePacesAtIntervalAcrossConfirmWindow(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9401", AZ: "az-a", BootID: "b1", Voter: true, ShardKinds: kvOnly},
+		{ID: "n2", Addr: "127.0.0.1:9402", AZ: "az-b", BootID: "b2", Voter: true, ShardKinds: kvOnly},
+		{ID: "n3", Addr: "127.0.0.1:9403", AZ: "az-c", BootID: "b3", Voter: true, ShardKinds: kvOnly},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		RF:          3,
+		NumKVShards: 18,
+		Nodes:       nodes,
+	})
+	require.NoError(t, err)
+
+	// Confirm initial term barriers and consolidate all 18 KV primaries onto n2.
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != "n2" {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          "n2",
+				CandidateBootID: bootByID["n2"],
+			})
+			require.NoError(t, err)
+			cur, _ := coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  cur.Epoch,
+				ExpectedTerm:   cur.Term,
+				NodeID:         cur.Primary,
+				ProposerNodeID: cur.Primary,
+				ProposerBootID: cur.PrimaryBootID,
+				Term:           cur.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	type pendingConfirm struct {
+		shardID   uint32
+		confirmAt time.Duration
+	}
+	var (
+		transferTimes []time.Duration
+		pending       *pendingConfirm
+		confirmDelay  = 2 * time.Second
+	)
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   30 * time.Second,
+		PrimaryRebalanceInterval: 15 * time.Second,
+		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sh, ok := coord.Table().Shard(shardID)
+			if !ok {
+				return cluster.ErrNotPrimary
+			}
+			// Propose ONLY CmdTransferPrimary (leaving MinCommittedTerm < Term
+			// until the new primary asynchronously confirms its term barrier).
+			_, pErr := coord.Propose(callCtx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr == nil {
+				now := clk.MonoNow()
+				transferTimes = append(transferTimes, now)
+				pending = &pendingConfirm{shardID: shardID, confirmAt: now + confirmDelay}
+			}
+			return pErr
+		},
+	})
+
+	reportAll := func() {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]cluster.ShardReport, len(tbl.KVShardIDs))
+			for _, sid := range tbl.KVShardIDs {
+				sh, _ := tbl.Shard(sid)
+				role := "follower"
+				open := false
+				term := sh.Term
+				if sh.Primary == n.ID {
+					if sh.MinCommittedTerm < sh.Term {
+						role = "init"
+						open = false
+					} else {
+						role = "primary"
+						open = true
+					}
+				}
+				sr[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            term,
+					Role:            role,
+					Open:            open,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: 500,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	stepOnce := func() {
+		clk.Advance(time.Second)
+		if pending != nil && clk.MonoNow() >= pending.confirmAt {
+			sh, _ := coord.Table().Shard(pending.shardID)
+			_, cErr := coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sh.ShardID,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, cErr)
+			pending = nil
+		}
+		reportAll()
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	// Step 1s at a time across 65 seconds:
+	// - First transfer happens once 30s settle elapses.
+	// - Subsequent transfers happen every 15s (PrimaryRebalanceInterval) even
+	//   though each transferred shard spends 2s in MinCommittedTerm < Term / init.
+	for range 65 {
+		stepOnce()
+	}
+	require.GreaterOrEqual(t, len(transferTimes), 3, "expected at least 3 rebalance transfers within 65s (got %v)", transferTimes)
+	require.Equal(t, 15*time.Second, transferTimes[1]-transferTimes[0], "second transfer must pace at 15s PrimaryRebalanceInterval, not reset 30s settle")
+	require.Equal(t, 15*time.Second, transferTimes[2]-transferTimes[1], "third transfer must pace at 15s PrimaryRebalanceInterval, not reset 30s settle")
+
+	// Safety gate: if a transferred shard stays unconfirmed past the 5s grace
+	// window (here 7s), the settle timer MUST reset so the next transfer waits
+	// for a full 30s settle after confirmation.
+	confirmDelay = 7 * time.Second
+	beforeSlow := len(transferTimes)
+	for range 60 {
+		stepOnce()
+		if len(transferTimes) >= beforeSlow+2 {
+			break
+		}
+	}
+	require.GreaterOrEqual(t, len(transferTimes), beforeSlow+2, "expected stalled-confirm transfer followed by post-reset transfer")
+	gapAfterStalledConfirm := transferTimes[beforeSlow+1] - transferTimes[beforeSlow]
+	require.GreaterOrEqual(t, gapAfterStalledConfirm, 30*time.Second, "exceeding confirm grace must reset the 30s settle timer")
+}
+
+func TestExecuteTransferPrimaryRespectsCallerCtxCancel(t *testing.T) {
+	t.Run("canceled during propose unblocks before LeaseTTL abort restore", func(t *testing.T) {
+		clk, coord, p, f, row := newTransferPair(t, 9511)
+
+		proposeEntered := make(chan struct{})
+		releaseConfirm := make(chan struct{})
+		var confirmCalls atomic.Int32
+		coord.setOnPropose(func(cmd cluster.Command) (bool, *cluster.Table, error) {
+			switch cmd.Type {
+			case cluster.CmdTransferPrimary:
+				close(proposeEntered)
+				return true, nil, context.Canceled
+			case cluster.CmdConfirmTermBarrier:
+				confirmCalls.Add(1)
+				<-releaseConfirm
+				return false, nil, nil
+			default:
+				return false, nil, nil
+			}
+		})
+
+		trCtx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- p.replica.ExecuteTransferPrimary(trCtx, f.id, row.Term)
+		}()
+
+		<-proposeEntered
+		cancel()
+
+		// ExecuteTransferPrimary must return context.Canceled promptly even while
+		// confirmTransferAbort is blocked on releaseConfirm (no LeaseTTL wait!).
+		select {
+		case err := <-errCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(250 * time.Millisecond):
+			close(releaseConfirm)
+			t.Fatal("ExecuteTransferPrimary blocked on confirmTransferAbort after caller ctx cancel")
+		}
+
+		// Releasing confirmTransferAbort allows the background restore task to
+		// cleanly restore primary state under single-owner actor control.
+		close(releaseConfirm)
+		waitUntil(t, 3*time.Second, "background restore finishes cleanly", func() bool {
+			return p.replica.Mode() == cluster.ModePrimary && !p.replica.HasPlannedTransfer(0)
+		})
+		require.GreaterOrEqual(t, confirmCalls.Load(), int32(1))
+		clk.Advance(time.Millisecond)
+		grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
+		require.True(t, p.replica.IsOpen())
+	})
+
+	t.Run("canceled mid confirmTransferAbort unblocks immediately", func(t *testing.T) {
+		clk, coord, p, f, row := newTransferPair(t, 9521)
+
+		confirmEntered := make(chan struct{})
+		releaseConfirm := make(chan struct{})
+		var enterOnce sync.Once
+		coord.setOnPropose(func(cmd cluster.Command) (bool, *cluster.Table, error) {
+			switch cmd.Type {
+			case cluster.CmdTransferPrimary:
+				return true, nil, cluster.ErrNotLeader
+			case cluster.CmdConfirmTermBarrier:
+				enterOnce.Do(func() { close(confirmEntered) })
+				<-releaseConfirm
+				return false, nil, nil
+			default:
+				return false, nil, nil
+			}
+		})
+
+		trCtx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- p.replica.ExecuteTransferPrimary(trCtx, f.id, row.Term)
+		}()
+
+		select {
+		case <-confirmEntered:
+		case <-time.After(2 * time.Second):
+			cancel()
+			close(releaseConfirm)
+			t.Fatal("timed out waiting for confirmTransferAbort to enter propose")
+		}
+
+		// Cancel caller ctx while confirmTransferAbort is actively blocked.
+		cancel()
+		select {
+		case err := <-errCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(250 * time.Millisecond):
+			close(releaseConfirm)
+			t.Fatal("ExecuteTransferPrimary ignored caller ctx cancel during confirmTransferAbort")
+		}
+
+		close(releaseConfirm)
+		waitUntil(t, 3*time.Second, "background restore completes after mid-confirm cancel", func() bool {
+			return p.replica.Mode() == cluster.ModePrimary && !p.replica.HasPlannedTransfer(0)
+		})
+		clk.Advance(time.Millisecond)
+		grantLease(p.replica, clk, cluster.DefaultLeaseTTL)
+		require.True(t, p.replica.IsOpen())
+	})
 }

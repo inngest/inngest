@@ -56,6 +56,7 @@ type primaryCatchupSession struct {
 	allowedAux       map[string]int64
 	servedFiles      map[string]bool
 	lastActivityMono time.Duration
+	lastReplayLSN    int64
 	aborted          bool
 	abortErr         error
 	closed           bool
@@ -943,7 +944,8 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 			if ack.ErrMsg == catchupClosingReason {
 				// Follower finished copying cold files and is switching to
 				// replay/expanding mode; stop streaming cleanly without
-				// aborting the session.
+				// aborting the session and mark Phase 3 active from now.
+				sess.markAllFilesServed(r.cfg.Clock.MonoNow())
 				return
 			}
 			abortLiveStream(fmt.Errorf("%w: %s", ErrCatchupAborted, ack.ErrMsg))
@@ -1030,6 +1032,25 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 			SessionID: req.SessionID,
 			OK:        false,
 			ErrMsg:    msg,
+		}
+	}
+
+	if req.Filename == "" && req.Length == 0 {
+		// Lightweight replay progress keepalive: refresh the session watchdog
+		// only when the follower reports strictly advancing LSN progress so a
+		// wedged replay still trips ErrCatchupStalled.
+		nowMono := r.cfg.Clock.MonoNow()
+		sess.mu.Lock()
+		if req.Offset > sess.lastReplayLSN {
+			sess.lastReplayLSN = req.Offset
+			sess.lastActivityMono = nowMono
+		}
+		sess.mu.Unlock()
+		return CatchupChunkRespMsg{
+			ShardID:   r.shardID,
+			SessionID: req.SessionID,
+			OK:        true,
+			EOF:       true,
 		}
 	}
 
@@ -1603,6 +1624,10 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		return catchupCtx.Err()
 	}
 
+	replayKeepalive := func(progressLSN uint64) error {
+		return r.sendCatchupReplayKeepalive(catchupCtx, primaryAddr, startResp.SessionID, progressLSN)
+	}
+
 	sim.BuggifyYield("replica.catchup.before_install")
 	// Apply fast WAL delta records directly when matched, or copy raw cold
 	// blocks and aux spill segments in parallel / restore the idempotency snapshot.
@@ -1618,7 +1643,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				return fmt.Errorf("cluster: apply catchup delta commit: %w", err)
 			}
 		} else {
-			batcher := newCatchupReplayBatcher(r, catchupCtx, startResp.SnapLSN)
+			batcher := newCatchupReplayBatcher(r, catchupCtx, startResp.SnapLSN, replayKeepalive)
 			for i := range startResp.DeltaRecords {
 				if err := batcher.Add(startResp.DeltaRecords[i]); err != nil {
 					r.follower.SetNeedsCatchup(true)
@@ -1688,7 +1713,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 
 	appliedLSN := startResp.SnapLSN
 	if initialized {
-		batcher := newCatchupReplayBatcher(r, catchupCtx, leaderCommittedLSN)
+		batcher := newCatchupReplayBatcher(r, catchupCtx, leaderCommittedLSN, replayKeepalive)
 		err := catchupWAL.ReplayShard(r.shardID, startResp.SnapLSN+1, func(rec wal.Record) error {
 			return batcher.Add(rec)
 		})
@@ -1965,16 +1990,47 @@ type catchupReplayBatcher struct {
 	batch              []wal.Record
 	batchBytes         int
 	lastLSN            uint64
+	onProgress         func(appliedLSN uint64) error
+	lastKeepaliveMono  time.Duration
+	keepaliveInterval  time.Duration
 }
 
-func newCatchupReplayBatcher(r *Replica, ctx context.Context, leaderCommittedLSN uint64) *catchupReplayBatcher {
+func newCatchupReplayBatcher(
+	r *Replica,
+	ctx context.Context,
+	leaderCommittedLSN uint64,
+	onProgress func(appliedLSN uint64) error,
+) *catchupReplayBatcher {
+	timeout := r.cfg.CatchupStallTimeout
+	if timeout <= 0 {
+		timeout = defaultCatchupStallTimeout
+	}
+	keepaliveInterval := max(timeout/2, 10*time.Millisecond)
 	return &catchupReplayBatcher{
 		replica:            r,
 		ctx:                ctx,
 		leaderCommittedLSN: leaderCommittedLSN,
 		maxBatchBytes:      r.catchupReplayMaxBatchBytes(),
 		batch:              make([]wal.Record, 0, catchupReplayMaxBatchRecords),
+		onProgress:         onProgress,
+		lastKeepaliveMono:  r.cfg.Clock.MonoNow(),
+		keepaliveInterval:  keepaliveInterval,
 	}
+}
+
+func (b *catchupReplayBatcher) maybeReportProgress(lsn uint64) error {
+	if b.onProgress == nil || lsn == 0 {
+		return nil
+	}
+	nowMono := b.replica.cfg.Clock.MonoNow()
+	if nowMono-b.lastKeepaliveMono < b.keepaliveInterval {
+		return nil
+	}
+	if err := b.onProgress(lsn); err != nil {
+		return err
+	}
+	b.lastKeepaliveMono = b.replica.cfg.Clock.MonoNow()
+	return nil
 }
 
 func (b *catchupReplayBatcher) Add(rec wal.Record) error {
@@ -1996,13 +2052,46 @@ func (b *catchupReplayBatcher) Flush() error {
 	if len(b.batch) == 0 {
 		return nil
 	}
-	if err := b.replica.applyCatchupBatchWithDrain(b.ctx, b.batch, b.leaderCommittedLSN); err != nil {
+	if err := b.replica.applyCatchupBatchWithDrain(b.ctx, b.batch, b.leaderCommittedLSN, b.maybeReportProgress); err != nil {
 		return err
 	}
 	b.lastLSN = b.batch[len(b.batch)-1].LSN
 	clear(b.batch)
 	b.batch = b.batch[:0]
 	b.batchBytes = 0
+	return b.maybeReportProgress(b.lastLSN)
+}
+
+func (r *Replica) sendCatchupReplayKeepalive(ctx context.Context, primaryAddr string, sessionID, appliedLSN uint64) error {
+	if r.cfg.Transport == nil || primaryAddr == "" || appliedLSN == 0 {
+		return nil
+	}
+	timeout := r.cfg.CatchupStallTimeout
+	if timeout <= 0 {
+		timeout = defaultCatchupStallTimeout
+	}
+	callCtx, cancel := withClockTimeout(ctx, r.cfg.Clock, timeout)
+	defer cancel()
+	payload := EncodeCatchupChunkReq(CatchupChunkReqMsg{
+		ShardID:   r.shardID,
+		SessionID: sessionID,
+		Offset:    int64(appliedLSN),
+		Length:    0,
+	})
+	respID, respPayload, err := r.cfg.Transport.Call(callCtx, primaryAddr, MsgCatchupBlockChunkReq, payload)
+	if err != nil {
+		return err
+	}
+	if respID != MsgCatchupBlockChunkResp {
+		return fmt.Errorf("%w: unexpected catchup keepalive response id %d", ErrInvalidMessage, respID)
+	}
+	resp, err := DecodeCatchupChunkResp(respPayload)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return fmt.Errorf("%w: %s", ErrCatchupAborted, resp.ErrMsg)
+	}
 	return nil
 }
 
@@ -2049,7 +2138,12 @@ func (r *Replica) drainCatchupOverlay(ctx context.Context, leaderCommittedLSN ui
 	return r.store.FlushPendingReplicated()
 }
 
-func (r *Replica) applyCatchupBatchWithDrain(ctx context.Context, batch []wal.Record, leaderCommittedLSN uint64) error {
+func (r *Replica) applyCatchupBatchWithDrain(
+	ctx context.Context,
+	batch []wal.Record,
+	leaderCommittedLSN uint64,
+	onProgress func(uint64) error,
+) error {
 	if len(batch) == 0 {
 		return nil
 	}
@@ -2090,6 +2184,11 @@ func (r *Replica) applyCatchupBatchWithDrain(ctx context.Context, batch []wal.Re
 				return drainErr
 			}
 			if err := r.store.ApplyReplicatedWithCommit(single, leaderCommittedLSN); err != nil {
+				return err
+			}
+		}
+		if onProgress != nil {
+			if err := onProgress(single[0].LSN); err != nil {
 				return err
 			}
 		}

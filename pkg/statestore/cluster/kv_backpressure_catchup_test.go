@@ -216,6 +216,24 @@ func TestKVFollowerBackpressureAdvancesVerifiedCommit(t *testing.T) {
 	require.Equal(t, durableTip.LSN, followerShard.CommittedLSN(), "verified rejected batch must advance CommittedLSN")
 	require.Greater(t, pressureCalls.Load(), pressureBefore, "overlay pressure callback must fire")
 
+	// Probe (a2): A subsequent verified rejected batch when CommittedLSN is
+	// ALREADY raised to durableTip.LSN (while AppliedLSN still lags at 0) must
+	// still kick apply drain / overlay pressure so the follower never stalls.
+	pressureBeforeSecond := pressureCalls.Load()
+	verifiedAgainAck := fol.HandleBatch(ReplBatchMsg{
+		ShardID:            shardID,
+		Epoch:              1,
+		Term:               1,
+		PrevLSN:            durableTip.LSN,
+		PrevPrefixHash:     durableTip.PrefixHash,
+		LeaderCommittedLSN: durableTip.LSN,
+		Records:            []wal.Record{nextRec},
+	})
+	require.False(t, verifiedAgainAck.OK)
+	require.False(t, verifiedAgainAck.NeedCatchup)
+	require.Contains(t, verifiedAgainAck.ErrMsg, kvstore.ErrOverlayFull.Error())
+	require.Greater(t, pressureCalls.Load(), pressureBeforeSecond, "overlay pressure callback must still fire when CommittedLSN >= verifiedCommit > AppliedLSN")
+
 	// Probe (b): Draining committed records frees the overlay and the retry succeeds.
 	require.NoError(t, followerShard.FlushPendingReplicated())
 	require.Equal(t, durableTip.LSN, followerShard.AppliedLSN())
@@ -799,4 +817,249 @@ func TestKVOverlayFullAckDetection(t *testing.T) {
 	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, NeedCatchup: true, ErrMsg: err.Error()}))
 	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, NeedTruncate: true, ErrMsg: err.Error()}))
 	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, ErrMsg: "io error"}))
+}
+
+type slowApplyKVSnapshotEngine struct {
+	*MemKVSnapshotter
+	delayEnabled atomic.Bool
+	applyDelay   time.Duration
+	applyCalls   atomic.Int32
+}
+
+type slowApplyKVEngine struct {
+	kvstore.Engine
+	owner *slowApplyKVSnapshotEngine
+}
+
+func (e *slowApplyKVEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+	if e.owner.delayEnabled.Load() && e.owner.applyDelay > 0 {
+		e.owner.applyCalls.Add(1)
+		time.Sleep(e.owner.applyDelay)
+	}
+	return e.Engine.Apply(muts, lsn)
+}
+
+func (e *slowApplyKVSnapshotEngine) Open() (kvstore.Engine, error) {
+	eng, err := e.MemKVSnapshotter.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &slowApplyKVEngine{Engine: eng, owner: e}, nil
+}
+
+func (e *slowApplyKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvstore.Engine, error) {
+	eng, err := e.MemKVSnapshotter.CommitInstall(snapLSN)
+	if err != nil {
+		return nil, err
+	}
+	return &slowApplyKVEngine{Engine: eng, owner: e}, nil
+}
+
+func TestKVCatchupPhase3ReplayKeepalivePreventsStallTimeout(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+	coord := NewMemCoordinator(clk)
+	t.Cleanup(func() { _ = coord.Close() })
+	mt := NewMemTransport(clk)
+
+	const (
+		shardID              uint32 = 1
+		stallTimeout                = 80 * time.Millisecond // Phase 3 watchdog limit = 4 * 80ms = 320ms
+		followerOverlayBytes int64  = 2 << 20               // 2 MiB tight overlay forces many drains
+		liveWriteCount              = 16
+		liveValueBytes              = 512 << 10 // 16 x 512 KiB = 8 MiB
+		perDrainDelay               = 55 * time.Millisecond
+	)
+
+	chunkStarted := make(chan struct{})
+	releaseChunk := make(chan struct{})
+	var (
+		pauseOnce      sync.Once
+		keepalivesSeen atomic.Int32
+	)
+
+	openNode := func(
+		nodeID string,
+		addr string,
+		overlayBytes int64,
+		deferApply bool,
+		backend KVSnapshotEngine,
+		onIntercept func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error),
+	) *kvCatchupReplicaNode {
+		t.Helper()
+		wfs := sim.NewSimFS(sim.NewRand(uint64(shardID) + 9101 + uint64(len(nodeID))))
+		w, err := wal.Open(wfs,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(32<<20),
+		)
+		require.NoError(t, err)
+		wCoord := wal.NewNodeWALCoordinator(w, clk)
+		sh, err := OpenKVShard(KVShardConfig{
+			ShardID:          shardID,
+			Clock:            clk,
+			WALCoord:         wCoord,
+			WAL:              w,
+			Backend:          backend,
+			OverlayBytes:     overlayBytes,
+			CommitTracking:   true,
+			DeferEngineApply: deferApply,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = sh.Close()
+			_ = w.Close()
+		})
+		rep, err := NewReplica(ReplicaConfig{
+			ShardID:             shardID,
+			Kind:                ShardKindKV,
+			NodeID:              nodeID,
+			BootID:              nodeID + "-boot",
+			SelfAddr:            addr,
+			Clock:               clk,
+			WALCoord:            wCoord,
+			Coordinator:         coord,
+			Transport:           mt,
+			Store:               sh,
+			TailMaxBytes:        64 << 20,
+			TailMaxRecords:      4096,
+			CatchupLiveBufSize:  2048,
+			CatchupStallTimeout: stallTimeout,
+			ResolveAddr: func(id string) string {
+				return id + ":9000"
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(rep.Stop)
+
+		mt.Register(addr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if onIntercept != nil {
+				return onIntercept(msgID, payload, func() (uint8, []byte, error) {
+					return rep.HandleRPC(rpcCtx, msgID, payload)
+				})
+			}
+			return rep.HandleRPC(rpcCtx, msgID, payload)
+		})
+		return &kvCatchupReplicaNode{
+			id:       nodeID,
+			addr:     addr,
+			shard:    sh,
+			walCoord: wCoord,
+			replica:  rep,
+		}
+	}
+
+	n1 := openNode("n1", "n1:9000", 64<<20, false, NewMemKVSnapshotter(nil),
+		func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error) {
+			if msgID == MsgCatchupBlockChunkReq {
+				if req, decErr := DecodeCatchupChunkReq(payload); decErr == nil && req.Filename == "" && req.Length == 0 && req.Offset > 0 {
+					keepalivesSeen.Add(1)
+				} else {
+					pauseOnce.Do(func() {
+						close(chunkStarted)
+						<-releaseChunk
+					})
+				}
+			}
+			return next()
+		},
+	)
+	slowBackend := &slowApplyKVSnapshotEngine{
+		MemKVSnapshotter: NewMemKVSnapshotter(nil),
+		applyDelay:       perDrainDelay,
+	}
+	n2 := openNode("n2", "n2:9000", followerOverlayBytes, true, slowBackend, nil)
+
+	_, err := coord.Propose(ctx, Command{
+		Type: CmdInit,
+		Nodes: []NodeRow{
+			{ID: "n1", Addr: n1.addr, AZ: "az-a", BootID: "n1-boot", Voter: true},
+		},
+		RF:          1,
+		NumKVShards: 1,
+	})
+	require.NoError(t, err)
+	tbl, err := coord.Propose(ctx, Command{
+		Type: CmdRegisterNode,
+		Node: NodeRow{ID: "n2", Addr: n2.addr, AZ: "az-b", BootID: "n2-boot", Voter: true},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, n1.replica.ApplyTable(ctx, tbl))
+	grantKVTestLease(n1.replica, clk, 60*time.Second)
+
+	initialKeys := make(map[string][]byte, 2)
+	for i := range 2 {
+		name := fmt.Sprintf("init-%d", i)
+		val := makeDeterministicVal(128<<10, byte(i+1))
+		initialKeys[name] = val
+		recordKVSetOnPrimary(t, ctx, n1.shard, makeKVTestKey("p3", name), val)
+	}
+	require.NoError(t, n1.shard.FlushPendingReplicated())
+
+	curRow, _ := coord.Table().Shard(shardID)
+	tbl, err = coord.Propose(ctx, Command{
+		Type:          CmdAddReplica,
+		ShardID:       shardID,
+		ExpectedEpoch: curRow.Epoch,
+		NodeID:        n2.id,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n1.replica.ApplyTable(ctx, tbl))
+	require.NoError(t, n2.replica.ApplyTable(ctx, tbl))
+
+	catchupFS := sim.NewSimFS(sim.NewRand(789))
+	catchupErrCh := make(chan error, 1)
+	go func() {
+		catchupErrCh <- n2.replica.RunFullCatchup(ctx, n1.addr, catchupFS)
+	}()
+
+	select {
+	case <-chunkStarted:
+	case err := <-catchupErrCh:
+		t.Fatalf("catchup exited before snapshot chunk transfer started: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for snapshot chunk transfer to start")
+	}
+
+	liveKeys := make(map[string][]byte, liveWriteCount)
+	for i := range liveWriteCount {
+		name := fmt.Sprintf("live-%02d", i)
+		val := makeDeterministicVal(liveValueBytes, byte(i+30))
+		liveKeys[name] = val
+		recordKVSetOnPrimary(t, ctx, n1.shard, makeKVTestKey("p3", name), val)
+	}
+
+	// Enable per-drain latency right before Phase 3 replay begins so multi-drain
+	// replay takes > 4 * CatchupStallTimeout (320ms).
+	slowBackend.delayEnabled.Store(true)
+	phase3Start := time.Now()
+	close(releaseChunk)
+
+	select {
+	case err := <-catchupErrCh:
+		require.NoError(t, err, "active Phase 3 replay exceeding 4*CatchupStallTimeout must stay alive via progress keepalives")
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for RunFullCatchup to finish")
+	}
+	phase3Elapsed := time.Since(phase3Start)
+	slowBackend.delayEnabled.Store(false)
+
+	require.Greater(t, phase3Elapsed, 4*stallTimeout, "expected Phase 3 replay duration (%v) to exceed 4*CatchupStallTimeout (%v)", phase3Elapsed, 4*stallTimeout)
+	require.GreaterOrEqual(t, slowBackend.applyCalls.Load(), int32(4), "expected multiple overlay drains during Phase 3 replay")
+	require.GreaterOrEqual(t, keepalivesSeen.Load(), int32(2), "expected replay progress keepalives to refresh the primary watchdog")
+
+	primaryCommitted := n1.shard.CommittedLSN()
+	n2.shard.SetCommittedLSN(primaryCommitted)
+	require.NoError(t, n2.shard.FlushPendingReplicated())
+	for name, want := range initialKeys {
+		_, got, err := n2.shard.Table().Get(ctx, makeKVTestKey("p3", name), nil)
+		require.NoError(t, err, "missing initial key %s", name)
+		require.True(t, bytes.Equal(want, got), "initial key %s mismatch", name)
+	}
+	for name, want := range liveKeys {
+		_, got, err := n2.shard.Table().Get(ctx, makeKVTestKey("p3", name), nil)
+		require.NoError(t, err, "missing live key %s", name)
+		require.True(t, bytes.Equal(want, got), "live key %s mismatch", name)
+	}
 }
