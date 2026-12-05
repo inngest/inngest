@@ -778,6 +778,7 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	badPeek = binary.LittleEndian.AppendUint16(badPeek, uint16(WireErrNone))
 	badPeek = append(badPeek, 0)                                   // Truncated = false
 	badPeek = binary.LittleEndian.AppendUint64(badPeek, 1)         // Version = 1
+	badPeek = binary.LittleEndian.AppendUint64(badPeek, 1)         // LastSeq = 1
 	badPeek = binary.LittleEndian.AppendUint32(badPeek, 1_000_000) // claims 1M items with 0 bytes remaining
 	if _, err := DecodeKVListPeekResp(badPeek); !errors.Is(err, ErrInvalidMessage) {
 		t.Fatalf("DecodeKVListPeekResp(implausible count): got %v, want ErrInvalidMessage", err)
@@ -1381,11 +1382,13 @@ func TestKVCodecGoldenWireLayout(t *testing.T) {
 				{ID: "p2", Seq: 0x5152535455565758, Value: []byte("v22")},
 			},
 			Version:   0x6162636465666768,
+			LastSeq:   0x7172737475767778,
 			Truncated: true,
 		}
 		respWant := appendOK(nil)
 		respWant = append(respWant, 1) // Truncated = true
 		respWant = binary.LittleEndian.AppendUint64(respWant, respIn.Version)
+		respWant = binary.LittleEndian.AppendUint64(respWant, respIn.LastSeq)
 		respWant = binary.LittleEndian.AppendUint32(respWant, 2)
 		for _, it := range respIn.Items {
 			respWant = appendStr(respWant, it.ID)

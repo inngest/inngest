@@ -487,16 +487,22 @@ func TestPeekRangeBounded(t *testing.T) {
 }
 
 type atomicPeekProbeEngine struct {
-	*MemEngine
+	Engine
+	mem          *MemEngine
 	beforeScan   func()
 	getMetaCalls atomic.Int64
 	scanCalls    atomic.Int64
 	snapCalls    atomic.Int64
 }
 
+func newAtomicPeekProbeEngine() *atomicPeekProbeEngine {
+	m := NewMemEngine()
+	return &atomicPeekProbeEngine{Engine: m, mem: m}
+}
+
 func (e *atomicPeekProbeEngine) GetMeta(k Key) (Meta, bool, error) {
 	e.getMetaCalls.Add(1)
-	return e.MemEngine.GetMeta(k)
+	return e.mem.GetMeta(k)
 }
 
 func (e *atomicPeekProbeEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
@@ -505,7 +511,7 @@ func (e *atomicPeekProbeEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn f
 		e.beforeScan = nil
 		f()
 	}
-	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
+	return e.mem.ScanListItems(k, minSeq, maxSeq, fn)
 }
 
 func (e *atomicPeekProbeEngine) ScanListWithMeta(
@@ -519,13 +525,13 @@ func (e *atomicPeekProbeEngine) ScanListWithMeta(
 		e.beforeScan = nil
 		f()
 	}
-	return e.MemEngine.ScanListWithMeta(k, minSeq, maxSeq, checkMeta, fn)
+	return e.mem.ScanListWithMeta(k, minSeq, maxSeq, checkMeta, fn)
 }
 
 func TestPeekAtomicMetaAndItemsNoExpiredLeak(t *testing.T) {
 	t.Run("deterministic overwrite with elapsed expiry before engine scan", func(t *testing.T) {
 		clk := newFakeClock(10_000)
-		eng := &atomicPeekProbeEngine{MemEngine: NewMemEngine()}
+		eng := newAtomicPeekProbeEngine()
 		log := newFakeLog()
 		tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
 		if err != nil {
@@ -665,7 +671,7 @@ func TestPeekAtomicMetaAndItemsNoExpiredLeak(t *testing.T) {
 
 func TestPeekRangeBoundedDetectsTruncateRecommitABA(t *testing.T) {
 	clk := newFakeClock(10_000)
-	eng := &atomicPeekProbeEngine{MemEngine: NewMemEngine()}
+	eng := newAtomicPeekProbeEngine()
 	log := newFakeLog()
 	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
 	if err != nil {

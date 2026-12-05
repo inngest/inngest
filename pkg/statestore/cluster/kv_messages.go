@@ -18,8 +18,8 @@ const (
 	KVListPeekItemWireOverhead = 16
 
 	// KVListPeekRespHeaderBytes is the fixed wire header size in bytes for a
-	// non-error KVListPeekResp: WireErrNone(2) + Truncated(1) + Version(8) + ItemCount(4).
-	KVListPeekRespHeaderBytes = 2 + 1 + 8 + 4
+	// non-error KVListPeekResp: WireErrNone(2) + Truncated(1) + Version(8) + LastSeq(8) + ItemCount(4).
+	KVListPeekRespHeaderBytes = 2 + 1 + 8 + 8 + 4
 )
 
 // Wire message payloads for the KV shard client RPCs (MsgKVGet, MsgKVSet,
@@ -109,6 +109,7 @@ type KVListPeekResp struct {
 	Err       WireError
 	Items     []kvstore.Item
 	Version   uint64
+	LastSeq   uint64
 	Truncated bool
 }
 

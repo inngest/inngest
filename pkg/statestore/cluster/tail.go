@@ -525,6 +525,20 @@ func (t *Tail) ResetWithState(baseTerm, baseLSN, basePrefixHash uint64) {
 	}
 }
 
+// MaxBytes returns the configured maximum byte capacity of the tail ring.
+func (t *Tail) MaxBytes() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.maxBytes
+}
+
+// MaxRecords returns the configured maximum record capacity of the tail ring.
+func (t *Tail) MaxRecords() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.maxRecords
+}
+
 // MinLSN returns the lowest LSN currently retained in the ring, or 0 if empty.
 func (t *Tail) MinLSN() uint64 {
 	t.mu.Lock()

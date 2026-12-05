@@ -21,7 +21,7 @@ type kvClient interface {
 	KVDelete(ctx context.Context, req kvstore.DeleteReq) error
 	KVExtend(ctx context.Context, k kvstore.Key, expiresAtMS int64) error
 	KVListPush(ctx context.Context, req kvstore.PushReq) (bool, error)
-	KVListPeekPageWithVersion(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error)
+	KVListPeekPageWithMeta(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, kvstore.Meta, bool, error)
 	KVListStat(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error)
 	KVListRemove(ctx context.Context, req kvstore.RemoveReq) error
 	KVListClear(ctx context.Context, k kvstore.Key) error
@@ -209,14 +209,21 @@ func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, origMaxSeq
 				break
 			}
 		}
-		page, version, truncated, err := s.client.KVListPeekPageWithVersion(ctx, key, remaining, minSeq, maxSeq)
+		page, meta, truncated, err := s.client.KVListPeekPageWithMeta(ctx, key, remaining, minSeq, maxSeq)
 		if err != nil {
 			return nil, mapErr(err)
 		}
 		if !hasPageVersion {
-			pageVersion = version
+			pageVersion = meta.Version
 			hasPageVersion = true
-		} else if version != pageVersion {
+			if !pinnedMax && meta.LastSeq > 0 {
+				// Pin the upper sequence bound directly from the first page's
+				// snapshot metadata so unbounded Peek terminates under
+				// concurrent pushes without a racy separate KVListStat call.
+				maxSeq = meta.LastSeq
+				pinnedMax = true
+			}
+		} else if meta.Version != pageVersion {
 			// The list was mutated, cleared, or recreated between pages;
 			// discard partial results and restart from minSeq = 0 so callers
 			// only observe an atomic point-in-time snapshot.
@@ -262,19 +269,6 @@ func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, origMaxSeq
 			break
 		}
 		lastSeq := page[len(page)-1].Seq
-		if !pinnedMax {
-			// Pin an upper sequence bound once pagination begins so unbounded
-			// Peek calls terminate even under sustained concurrent pushes.
-			stat, err := s.client.KVListStat(ctx, key)
-			if err != nil {
-				return nil, mapErr(err)
-			}
-			pinnedMax = true
-			if stat.Count == 0 || stat.LastSeq <= lastSeq {
-				break
-			}
-			maxSeq = stat.LastSeq
-		}
 		if lastSeq >= maxSeq || lastSeq == math.MaxUint64 {
 			break
 		}

@@ -1093,9 +1093,10 @@ func TestStagedPayloadStableUntilFinish(t *testing.T) {
 }
 
 // hookEngine calls onGet/onScan one time before a Get/ScanListItems, and sends
-// on applied after each Apply.
+// on applied after each Apply. It intentionally embeds Engine (not *MemEngine)
+// so it exercises the non-ListSnapshotter fallback scan path.
 type hookEngine struct {
-	*MemEngine
+	Engine
 	onGet   func()
 	onScan  func()
 	applied chan struct{}
@@ -1106,7 +1107,7 @@ func (e *hookEngine) Get(k Key) (Meta, Pinned, bool, error) {
 		e.onGet = nil
 		f()
 	}
-	return e.MemEngine.Get(k)
+	return e.Engine.Get(k)
 }
 
 func (e *hookEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
@@ -1114,11 +1115,11 @@ func (e *hookEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uin
 		e.onScan = nil
 		f()
 	}
-	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
+	return e.Engine.ScanListItems(k, minSeq, maxSeq, fn)
 }
 
 func (e *hookEngine) Apply(muts []Mutation, lsn uint64) error {
-	err := e.MemEngine.Apply(muts, lsn)
+	err := e.Engine.Apply(muts, lsn)
 	if e.applied != nil {
 		e.applied <- struct{}{}
 	}
@@ -1131,7 +1132,7 @@ func (e *hookEngine) Apply(muts []Mutation, lsn uint64) error {
 // the new value.
 func TestReadDuringCommit(t *testing.T) {
 	clk := newFakeClock(1000)
-	eng := &hookEngine{MemEngine: NewMemEngine()}
+	eng := &hookEngine{Engine: NewMemEngine()}
 	log := newFakeLog()
 	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
 	if err != nil {
@@ -1631,7 +1632,7 @@ func TestListOverlayMergePeekAndRemove(t *testing.T) {
 // Commit advances the engine past the snapshotted overlay record.
 func TestPeekReleasesStripeLockAndRetriesOnCommit(t *testing.T) {
 	clk := newFakeClock(10_000)
-	eng := &hookEngine{MemEngine: NewMemEngine()}
+	eng := &hookEngine{Engine: NewMemEngine()}
 	log := newFakeLog()
 	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
 	if err != nil {

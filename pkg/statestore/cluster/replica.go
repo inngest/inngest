@@ -2784,54 +2784,158 @@ func (r *Replica) durableWALState() (term, durableLSN, prefixHash uint64) {
 // durable WAL records ending at walPrevLSN during promotion so a recently
 // deposed primary whose committedLSN lagged by in-flight batches can stream
 // the missing suffix directly from Tail without requiring a full cold catchup.
+//
+// Memory during WAL replay is strictly bounded by the tail's byte and record
+// budgets so shards with large KV payloads cannot buffer gigabytes of records
+// before Tail eviction runs.
 func (r *Replica) seedTailFromWAL(walPrevTerm, walPrevLSN, walPrevHash uint64) {
+	_ = r.seedTailFromWALWithStats(walPrevTerm, walPrevLSN, walPrevHash)
+}
+
+func (r *Replica) seedTailFromWALWithStats(walPrevTerm, walPrevLSN, walPrevHash uint64) (peakBufferedBytes int) {
 	if walPrevLSN == 0 || r.cfg.WALCoord == nil || r.cfg.WALCoord.WAL() == nil {
 		r.tail.ResetWithState(walPrevTerm, walPrevLSN, walPrevHash)
-		return
+		return 0
 	}
 	const maxSeedRecords = 1024
 	w := r.cfg.WALCoord.WAL()
+	maxBytes := r.tail.MaxBytes()
+	if maxBytes <= 0 {
+		maxBytes = defaultTailMaxBytes
+	}
+	maxRecords := r.tail.MaxRecords()
+	if maxRecords <= 0 || maxRecords > maxSeedRecords {
+		maxRecords = maxSeedRecords
+	}
+
 	var seedFrom uint64 = 1
-	if walPrevLSN > maxSeedRecords {
-		seedFrom = walPrevLSN - maxSeedRecords + 1
+	if walPrevLSN > uint64(maxRecords) {
+		seedFrom = walPrevLSN - uint64(maxRecords) + 1
 	}
 	anchorFrom := seedFrom
 	if anchorFrom > 1 {
 		anchorFrom--
 	}
-	var recs []wal.Record
-	err := w.ReplayShardRange(r.shardID, anchorFrom, walPrevLSN, func(rec wal.Record) error {
-		if rec.Type == wal.RecShardReset {
-			recs = append(recs[:0], rec)
-			return nil
+
+	// Bounded FIFO ring keeping only the maximum suffix that fits within
+	// (maxBytes, maxRecords). Evicted entries immediately advance the anchor
+	// and release their payload references.
+	var (
+		queue         []wal.Record
+		head          int
+		count         int
+		bufferedBytes int
+		hasAnchor     bool
+		anchorTerm    uint64
+		anchorLSN     uint64
+		anchorHash    uint64
+		lastLSN       uint64
+	)
+	clearQueue := func() {
+		for i := range count {
+			queue[(head+i)%len(queue)] = wal.Record{}
 		}
-		recs = append(recs, rec)
-		return nil
-	})
-	if err != nil || len(recs) == 0 || recs[len(recs)-1].LSN != walPrevLSN {
-		r.tail.ResetWithState(walPrevTerm, walPrevLSN, walPrevHash)
-		return
+		head = 0
+		count = 0
+		bufferedBytes = 0
+	}
+	popFront := func() {
+		ev := queue[head]
+		queue[head] = wal.Record{}
+		head = (head + 1) % len(queue)
+		count--
+		bufferedBytes -= tailRecordSize(ev)
+		anchorTerm = ev.Term
+		anchorLSN = ev.LSN
+		anchorHash = ev.PrefixHash
+		hasAnchor = true
+	}
+	pushBack := func(rec wal.Record) {
+		recSz := tailRecordSize(rec)
+		for count > 0 && (bufferedBytes+recSz > maxBytes || count >= maxRecords) {
+			popFront()
+		}
+		if count == len(queue) {
+			newCap := len(queue) * 2
+			if newCap == 0 {
+				newCap = min(64, maxRecords)
+				if newCap < 1 {
+					newCap = 1
+				}
+			}
+			if newCap > maxRecords {
+				newCap = maxRecords
+			}
+			grown := make([]wal.Record, newCap)
+			for i := range count {
+				grown[i] = queue[(head+i)%len(queue)]
+			}
+			queue = grown
+			head = 0
+		}
+		queue[(head+count)%len(queue)] = cloneWALRecord(rec)
+		count++
+		bufferedBytes += recSz
+		if bufferedBytes > peakBufferedBytes {
+			peakBufferedBytes = bufferedBytes
+		}
 	}
 
-	startIdx := 0
-	if recs[0].Type == wal.RecShardReset {
-		r.tail.ResetWithState(recs[0].Term, recs[0].LSN, recs[0].PrefixHash)
-		startIdx = 1
-	} else if recs[0].LSN == 1 {
-		r.tail.ResetWithState(0, 0, 0)
-	} else if anchor, ok := walShardResetAnchor(w, r.shardID); ok && anchor.LSN+1 == recs[0].LSN {
-		r.tail.ResetWithState(anchor.Term, anchor.LSN, anchor.PrefixHash)
-		startIdx = 0
-	} else {
-		r.tail.ResetWithState(recs[0].Term, recs[0].LSN, recs[0].PrefixHash)
-		startIdx = 1
+	err := w.ReplayShardRange(r.shardID, anchorFrom, walPrevLSN, func(rec wal.Record) error {
+		if rec.Type == wal.RecShardReset {
+			clearQueue()
+			hasAnchor = true
+			anchorTerm = rec.Term
+			anchorLSN = rec.LSN
+			anchorHash = rec.PrefixHash
+			lastLSN = rec.LSN
+			return nil
+		}
+		if !hasAnchor && count == 0 {
+			if rec.LSN == 1 {
+				hasAnchor = true
+				anchorTerm, anchorLSN, anchorHash = 0, 0, 0
+				pushBack(rec)
+				lastLSN = rec.LSN
+				return nil
+			}
+			if anchor, ok := walShardResetAnchor(w, r.shardID); ok && anchor.LSN+1 == rec.LSN {
+				hasAnchor = true
+				anchorTerm, anchorLSN, anchorHash = anchor.Term, anchor.LSN, anchor.PrefixHash
+				pushBack(rec)
+				lastLSN = rec.LSN
+				return nil
+			}
+			// First record above LSN 1 serves solely as the prefix anchor;
+			// drop its payload immediately.
+			hasAnchor = true
+			anchorTerm = rec.Term
+			anchorLSN = rec.LSN
+			anchorHash = rec.PrefixHash
+			lastLSN = rec.LSN
+			return nil
+		}
+		pushBack(rec)
+		lastLSN = rec.LSN
+		return nil
+	})
+	if err != nil || !hasAnchor || lastLSN != walPrevLSN {
+		clearQueue()
+		r.tail.ResetWithState(walPrevTerm, walPrevLSN, walPrevHash)
+		return peakBufferedBytes
 	}
-	for i := startIdx; i < len(recs); i++ {
-		r.tail.Append(recs[i])
+
+	r.tail.ResetWithState(anchorTerm, anchorLSN, anchorHash)
+	for i := range count {
+		idx := (head + i) % len(queue)
+		rec := queue[idx]
+		queue[idx] = wal.Record{}
+		r.tail.Append(rec)
 	}
 	if r.tail.MaxLSN() != walPrevLSN {
 		r.tail.ResetWithState(walPrevTerm, walPrevLSN, walPrevHash)
 	}
+	return peakBufferedBytes
 }
 
 func (r *Replica) flushStoreWAL() error {

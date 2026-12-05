@@ -773,6 +773,7 @@ func EncodeKVListPeekResp(resp KVListPeekResp) ([]byte, error) {
 	w.putWireError(resp.Err)
 	w.putBool(resp.Truncated)
 	w.putUint64(resp.Version)
+	w.putUint64(resp.LastSeq)
 	w.putUint32(uint32(len(resp.Items)))
 	for i := range resp.Items {
 		w.putKVItem(resp.Items[i])
@@ -793,6 +794,9 @@ func DecodeKVListPeekResp(b []byte) (KVListPeekResp, error) {
 			return resp, err
 		}
 		if resp.Version, err = r.getUint64(); err != nil {
+			return resp, err
+		}
+		if resp.LastSeq, err = r.getUint64(); err != nil {
 			return resp, err
 		}
 		n, err := r.getUint32()

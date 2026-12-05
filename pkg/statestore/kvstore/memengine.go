@@ -378,6 +378,10 @@ func (e *MemEngine) GetMeta(k Key) (Meta, bool, error) {
 }
 
 func (e *MemEngine) Get(k Key) (Meta, Pinned, bool, error) {
+	return e.GetWithMaxBytes(k, -1)
+}
+
+func (e *MemEngine) GetWithMaxBytes(k Key, maxValBytes int) (Meta, Pinned, bool, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.closed {
@@ -386,6 +390,13 @@ func (e *MemEngine) Get(k Key) (Meta, Pinned, bool, error) {
 	ent, ok := e.live[k]
 	if !ok {
 		return Meta{}, Pinned{}, false, nil
+	}
+	valLen := ent.meta.ValueLen
+	if valLen == 0 && len(ent.val) > 0 {
+		valLen = uint32(len(ent.val))
+	}
+	if maxValBytes >= 0 && uint64(valLen) > uint64(maxValBytes) {
+		return ent.meta, Pinned{}, true, ErrTooLarge
 	}
 	return ent.meta, NewPinned(ent.val, nil), true, nil
 }
@@ -408,6 +419,56 @@ type memListScanRow struct {
 	seq uint64
 	id  string
 	val []byte
+}
+
+type memListSnapshot struct {
+	rows []memListScanRow
+}
+
+func (s *memListSnapshot) ScanListItems(_ Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	if maxSeq == 0 || minSeq > maxSeq {
+		return nil
+	}
+	for i := range s.rows {
+		row := &s.rows[i]
+		if row.seq < minSeq {
+			continue
+		}
+		if row.seq > maxSeq {
+			break
+		}
+		if !fn(row.seq, row.id, row.val) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *memListSnapshot) Close() error { return nil }
+
+func (e *MemEngine) NewListSnapshot(k Key) (ListSnapshot, error) {
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return nil, errMemEngineClosed
+	}
+	ml := e.liveLists[k]
+	var rows []memListScanRow
+	if ml != nil && len(ml.items) > 0 {
+		rows = make([]memListScanRow, 0, len(ml.items))
+		for seq, it := range ml.items {
+			rows = append(rows, memListScanRow{
+				seq: seq,
+				id:  it.id,
+				val: it.val,
+			})
+		}
+	}
+	e.mu.RUnlock()
+	slices.SortFunc(rows, func(a, b memListScanRow) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	return &memListSnapshot{rows: rows}, nil
 }
 
 func (e *MemEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {

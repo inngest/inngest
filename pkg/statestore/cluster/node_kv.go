@@ -868,6 +868,15 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		defer release()
 		maxResp := tcp.MaxResponseBytes(ctx)
+		maxValBytes := -1
+		if maxResp > 0 {
+			headerBytes := kvGetRespEncodedLen(0)
+			if maxResp >= headerBytes {
+				maxValBytes = maxResp - headerBytes
+			} else {
+				maxValBytes = 0
+			}
+		}
 		var (
 			encoded  []byte
 			encErr   error
@@ -875,7 +884,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			tooLarge bool
 		)
 		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
-			return kvTbl.GetView(ctx, req.Key, func(meta kvstore.Meta, val []byte) error {
+			getErr := kvTbl.GetViewWithMaxBytes(ctx, req.Key, maxValBytes, func(meta kvstore.Meta, val []byte) error {
 				valLen = int64(len(val))
 				if maxResp > 0 && kvGetRespEncodedLen(len(val)) > maxResp {
 					tooLarge = true
@@ -887,6 +896,11 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 				})
 				return nil
 			})
+			if maxResp > 0 && errors.Is(getErr, kvstore.ErrTooLarge) {
+				tooLarge = true
+				return nil
+			}
+			return getErr
 		})
 		if err = recheckRead(ms, err); err != nil {
 			err = n.mapFencedError(req.Header.ShardID, err)
@@ -1051,12 +1065,12 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		defer release()
 		var (
 			items     []kvstore.Item
-			version   uint64
+			meta      kvstore.Meta
 			truncated bool
 		)
 		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
 			var peekErr error
-			items, version, truncated, peekErr = kvTbl.PeekRangeBoundedWithVersion(
+			items, meta, truncated, peekErr = kvTbl.PeekRangeBoundedWithMeta(
 				ctx,
 				req.Key,
 				req.Limit,
@@ -1069,7 +1083,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		})
 		if err = recheckRead(ms, err); err != nil {
 			items = nil
-			version = 0
+			meta = kvstore.Meta{}
 			truncated = false
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1084,7 +1098,8 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		b, encErr := EncodeKVListPeekResp(KVListPeekResp{
 			Err:       EncodeWireError(err),
 			Items:     items,
-			Version:   version,
+			Version:   meta.Version,
+			LastSeq:   meta.LastSeq,
 			Truncated: truncated,
 		})
 		return msgID, b, out, encErr

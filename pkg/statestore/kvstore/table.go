@@ -102,6 +102,11 @@ type Table struct {
 	smu         lockrank.Mutex[lockrank.KVSweep]
 	sweepKeys   []Key
 	sweepStaged []sweepStaged
+
+	// peekScanRetries counts how many times PeekRangeBoundedWithMeta had to
+	// discard and retry an engine scan (expected 0 when Engine implements
+	// ListSnapshotter).
+	peekScanRetries atomic.Int64
 }
 
 var _ Committer = (*Table)(nil)
@@ -320,6 +325,15 @@ func (t *Table) Get(ctx context.Context, k Key, dst []byte) (Meta, []byte, error
 // not retain val past fn's return, must not block inside fn, and must not call
 // back into the Table from fn. A missing or expired key returns ErrNotFound.
 func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byte) error) error {
+	return t.GetViewWithMaxBytes(ctx, k, -1, fn)
+}
+
+// GetViewWithMaxBytes behaves like GetView while rejecting live values whose
+// byte length exceeds maxValBytes (when maxValBytes >= 0) with ErrTooLarge.
+// When the underlying Engine implements ValueGetterWithMaxBytes, oversized
+// values are rejected from metadata in the same snapshot without reading the
+// value blob from the engine.
+func (t *Table) GetViewWithMaxBytes(ctx context.Context, k Key, maxValBytes int, fn func(meta Meta, val []byte) error) error {
 	if !validKey(&k, KindValue) {
 		return ErrInvalidKey
 	}
@@ -340,13 +354,32 @@ func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byt
 			// The key has no record in the overlay, so the engine has its
 			// newest committed state. The engine read does not need the lock.
 			st.mu.Unlock()
-			meta, pin, ok, err := t.eng.Get(k)
-			if err != nil {
+			var (
+				meta Meta
+				pin  Pinned
+				ok   bool
+				err  error
+			)
+			if maxValBytes >= 0 {
+				if getter, hasBounded := t.eng.(ValueGetterWithMaxBytes); hasBounded {
+					meta, pin, ok, err = getter.GetWithMaxBytes(k, maxValBytes)
+				} else {
+					meta, pin, ok, err = t.eng.Get(k)
+				}
+			} else {
+				meta, pin, ok, err = t.eng.Get(k)
+			}
+			if err != nil && !errors.Is(err, ErrTooLarge) {
+				pin.Release()
 				return err
 			}
 			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
 				pin.Release()
 				return ErrNotFound
+			}
+			if errors.Is(err, ErrTooLarge) || (maxValBytes >= 0 && len(pin.Bytes) > maxValBytes) {
+				pin.Release()
+				return ErrTooLarge
 			}
 			meta.ValueLen = uint32(len(pin.Bytes))
 			fnErr := fn(meta, pin.Bytes)
@@ -359,6 +392,10 @@ func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byt
 			return ErrNotFound
 		}
 		meta := r.meta
+		if maxValBytes >= 0 && uint64(meta.ValueLen) > uint64(maxValBytes) {
+			st.mu.Unlock()
+			return ErrTooLarge
+		}
 		val, pin, err := t.valueLocked(r)
 		if t.engineAhead(st, r, committed, truncGen) {
 			pin.Release()
@@ -368,6 +405,11 @@ func (t *Table) GetView(ctx context.Context, k Key, fn func(meta Meta, val []byt
 		if err != nil {
 			st.mu.Unlock()
 			return err
+		}
+		if maxValBytes >= 0 && len(val) > maxValBytes {
+			pin.Release()
+			st.mu.Unlock()
+			return ErrTooLarge
 		}
 		meta.ValueLen = uint32(len(val))
 		fnErr := fn(meta, val)

@@ -282,6 +282,16 @@ func (c *Client) KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, m
 // callers can compare versions across pages to detect concurrent mutations,
 // clears, or recreations.
 func (c *Client) KVListPeekPageWithVersion(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error) {
+	items, meta, truncated, err := c.KVListPeekPageWithMeta(ctx, k, limit, minSeq, maxSeq)
+	return items, meta.Version, truncated, err
+}
+
+// KVListPeekPageWithMeta behaves like KVListPeekPage and also returns the
+// list metadata (Version and LastSeq) observed from the exact same point-in-time
+// snapshot as the returned page. Paginating callers can pin maxSeq from
+// meta.LastSeq on page 1 without a separate KVListStat round-trip and compare
+// meta.Version across pages to preserve linearizability across concurrent clears.
+func (c *Client) KVListPeekPageWithMeta(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, kvstore.Meta, bool, error) {
 	var resp KVListPeekResp
 	err := c.callKV(
 		ctx,
@@ -308,12 +318,12 @@ func (c *Client) KVListPeekPageWithVersion(ctx context.Context, k kvstore.Key, l
 		},
 	)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, kvstore.Meta{}, false, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return nil, 0, false, wErr
+		return nil, kvstore.Meta{}, false, wErr
 	}
-	return resp.Items, resp.Version, resp.Truncated, nil
+	return resp.Items, kvstore.Meta{Version: resp.Version, LastSeq: resp.LastSeq}, resp.Truncated, nil
 }
 
 // KVListRemove removes the named item IDs from a list on the owning KV shard.

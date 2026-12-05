@@ -125,6 +125,7 @@ type Engine struct {
 	isClosed         bool
 	closed           chan struct{}
 	flushWG          sync.WaitGroup
+	snapWG           sync.WaitGroup
 	pendingFlushDone <-chan struct{}
 	pendingFlushLSN  uint64
 	flushed          atomic.Uint64
@@ -157,11 +158,17 @@ type Engine struct {
 	compactSeq             map[int]uint64
 	flushSeq               map[int]uint64
 	pendingCategorizedErrs []error
+
+	// valueReads counts how many times Get/GetWithMaxBytes seeked and read a
+	// suffixValue record from Pebble.
+	valueReads atomic.Int64
 }
 
 var (
-	_ kvstore.Engine          = (*Engine)(nil)
-	_ kvstore.ListMetaScanner = (*Engine)(nil)
+	_ kvstore.Engine                = (*Engine)(nil)
+	_ kvstore.ListMetaScanner       = (*Engine)(nil)
+	_ kvstore.ListSnapshotter       = (*Engine)(nil)
+	_ kvstore.ValueGetterWithMaxBytes = (*Engine)(nil)
 )
 
 // Open opens the database in opts.Dir and creates it when it does not exist.
@@ -845,10 +852,22 @@ func (e *Engine) GetMeta(k kvstore.Key) (kvstore.Meta, bool, error) {
 	return m, err == nil, err
 }
 
+// ValueReads returns the number of suffixValue reads performed on Pebble.
+func (e *Engine) ValueReads() int64 {
+	return e.valueReads.Load()
+}
+
 // Get reads the meta record and the value record of k through one iterator,
 // so both are from the same Apply.  the returned bytes are Pebble's own and
 // stay valid until Release, which closes the iterator.
 func (e *Engine) Get(k kvstore.Key) (kvstore.Meta, kvstore.Pinned, bool, error) {
+	return e.GetWithMaxBytes(k, -1)
+}
+
+// GetWithMaxBytes reads the meta record of k and, when maxValBytes >= 0 and
+// meta.ValueLen exceeds maxValBytes, returns (meta, Pinned{}, true,
+// kvstore.ErrTooLarge) without seeking or loading the value record from Pebble.
+func (e *Engine) GetWithMaxBytes(k kvstore.Key, maxValBytes int) (kvstore.Meta, kvstore.Pinned, bool, error) {
 	r := readerPool.Get().(*reader)
 	n := encodeKeyPrefix(r.metaKey[:], k)
 	r.metaKey[n] = suffixMeta
@@ -879,7 +898,14 @@ func (e *Engine) Get(k kvstore.Key) (kvstore.Meta, kvstore.Pinned, bool, error) 
 		_ = r.Close()
 		return kvstore.Meta{}, kvstore.Pinned{}, false, err
 	}
+	if maxValBytes >= 0 && uint64(m.ValueLen) > uint64(maxValBytes) {
+		if cerr := r.Close(); cerr != nil {
+			return kvstore.Meta{}, kvstore.Pinned{}, false, cerr
+		}
+		return m, kvstore.Pinned{}, true, kvstore.ErrTooLarge
+	}
 
+	e.valueReads.Add(1)
 	if !it.SeekPrefixGE(r.valueKey[:n+1]) {
 		err := it.Error()
 		if err == nil {
@@ -921,9 +947,55 @@ func (e *Engine) GetListItemSeq(k kvstore.Key, itemID string) (uint64, uint32, b
 	return seq, valLen, true, nil
 }
 
+type pebbleListSnapshot struct {
+	snap    *pebble.Snapshot
+	onClose func()
+}
+
+func (s *pebbleListSnapshot) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	return scanPebbleListItems(s.snap, k, minSeq, maxSeq, fn)
+}
+
+func (s *pebbleListSnapshot) Close() error {
+	if s.snap == nil {
+		return nil
+	}
+	snap := s.snap
+	s.snap = nil
+	err := snap.Close()
+	if s.onClose != nil {
+		s.onClose()
+		s.onClose = nil
+	}
+	return err
+}
+
+// NewListSnapshot captures an immutable Pebble snapshot for scanning list items
+// off-lock without retrying on concurrent writes. It synchronizes with Close
+// via flushMu + snapWG so db.Close never races an open snapshot.
+func (e *Engine) NewListSnapshot(_ kvstore.Key) (kvstore.ListSnapshot, error) {
+	e.flushMu.Lock()
+	if e.isClosed {
+		e.flushMu.Unlock()
+		return nil, pebble.ErrClosed
+	}
+	e.snapWG.Add(1)
+	snap := e.db.NewSnapshot()
+	e.flushMu.Unlock()
+	return &pebbleListSnapshot{snap: snap, onClose: e.snapWG.Done}, nil
+}
+
+type pebbleIterFactory interface {
+	NewIter(o *pebble.IterOptions) (*pebble.Iterator, error)
+}
+
 // ScanListItems scans list k's items with minSeq <= seq <= maxSeq in
 // ascending arrival order, stopping early when fn returns false.
-func (e *Engine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) (err error) {
+func (e *Engine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	return scanPebbleListItems(e.db, k, minSeq, maxSeq, fn)
+}
+
+func scanPebbleListItems(src pebbleIterFactory, k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) (err error) {
 	if maxSeq == 0 || minSeq > maxSeq {
 		return nil
 	}
@@ -946,7 +1018,7 @@ func (e *Engine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq
 		upper = r.valueKey[:prefixLen+1+seqLen]
 	}
 
-	it, err := e.db.NewIter(&pebble.IterOptions{
+	it, err := src.NewIter(&pebble.IterOptions{
 		LowerBound: lower,
 		UpperBound: upper,
 	})
@@ -1164,6 +1236,7 @@ func (e *Engine) Close() error {
 	}
 	e.flushMu.Unlock()
 	e.flushWG.Wait()
+	e.snapWG.Wait()
 
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
